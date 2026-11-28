@@ -154,6 +154,65 @@ async function eventFor(owner: string) {
   ).rows[0]!;
 }
 
+it('reuses all five transaction connections for concurrent terminal and repeated cancellation receipts', async () => {
+  const cases = await Promise.all(
+    ['ready', 'failed', 'cancelled', 'submitted', 'materializing'].map(async (status) => {
+      const f = await job();
+      await providers.query('UPDATE mio_audio_jobs SET status=$2,cancel_requested=$3 WHERE id=$1', [
+        f.row.id,
+        status,
+        status === 'submitted' || status === 'materializing',
+      ]);
+      return { ...f, expected: await audio.owned(f.owner, f.row.id) };
+    }),
+  );
+  const limited = new Pool({
+    connectionString: providersDB.url,
+    max: 5,
+    connectionTimeoutMillis: 250,
+  });
+  const connections = await Promise.all(Array.from({ length: 5 }, () => limited.connect()));
+  for (const client of connections) client.release();
+  let poolReads = 0;
+  const pooledQuery: Parameters<typeof createAudioStore>[0] = (sql, values) => {
+    poolReads++;
+    return limited.query(sql, values);
+  };
+  const occupied = Promise.withResolvers<void>();
+  let acquired = 0;
+  const limitedAudio = createAudioStore(pooledQuery, async (run) => {
+    const client = await limited.connect();
+    try {
+      await client.query('BEGIN');
+      if (++acquired === 5) occupied.resolve();
+      await occupied.promise;
+      const result = await run(client.query.bind(client));
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  });
+  try {
+    const results = await Promise.allSettled(
+      cases.map((f) => limitedAudio.cancel(f.owner, f.row.id)),
+    );
+    expect(results).toEqual(cases.map((f) => ({ status: 'fulfilled', value: f.expected })));
+    expect(poolReads).toBe(0);
+    expect(limited.totalCount).toBe(5);
+    expect(limited.idleCount).toBe(5);
+    expect(limited.waitingCount).toBe(0);
+  } finally {
+    await limited.end();
+    await providers.query('DELETE FROM mio_audio_jobs WHERE id=ANY($1::uuid[])', [
+      cases.map((f) => f.row.id),
+    ]);
+  }
+});
+
 it('commits a ready record and media event together, preserving real completion time and stable output identity', async () => {
   const f = await job();
   await providers.query(`CREATE FUNCTION reject_audio_asset_event() RETURNS trigger LANGUAGE plpgsql AS $$

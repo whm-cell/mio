@@ -35,6 +35,7 @@ import { ProviderError, supportsChatReasoning } from '../providers/contracts.ts'
 import type { ProviderService } from '../providers/service.ts';
 import type { ChatReasoningEffort, ChatRuntimeSnapshot } from '../providers/contracts.ts';
 import { AssetError } from '../assets/contracts.ts';
+import type { StorageHolderSnapshot } from '../assets/storage.ts';
 
 const log = createLogger('app', 'conversations');
 const IMAGE_PREPARATION_CONCURRENCY = 2;
@@ -71,13 +72,17 @@ export function createConversationService(
       engine.retainedAssetIds(nativeId),
       store.storageAudioSampleIds(owner, id),
     ]);
+    if (nativeIds === null) return null;
     return [...new Set([...nativeIds, ...sampleIds])];
   };
   const syncAssetHolds = async (actor: Principal, id: string, nativeId: string) => {
     if (!syncStorageHolders || !engine.retainedAssetIds) return;
     await syncStorageHolders(actor.userId, id, async () => {
       const row = await store.owned(actor, id);
-      return row.archived_at ? [] : readAssetIds(actor.userId, id, nativeId);
+      if (row.archived_at) return [];
+      const assetIds = await readAssetIds(actor.userId, id, nativeId);
+      if (assetIds === null) throw new Error('CONVERSATION_STORAGE_UNAVAILABLE');
+      return assetIds;
     });
   };
   const pending = new Map<string, Promise<void>>();
@@ -433,13 +438,13 @@ export function createConversationService(
       return ownerWork.run(owner, async () => {
         if (!engine.retainedAssetIds) throw new Error('CONVERSATION_STORAGE_UNAVAILABLE');
         const rows = await store.storageConversations(owner);
-        const holders = [];
-        for (const row of rows)
-          holders.push({
-            type: 'conversation',
-            id: row.id,
-            assetIds: await readAssetIds(owner, row.id, row.dsh_session_id),
-          });
+        const holders: StorageHolderSnapshot[] = [];
+        for (const row of rows) {
+          const assetIds = await readAssetIds(owner, row.id, row.dsh_session_id);
+          if (assetIds === null && row.state !== 'creating')
+            throw new Error('CONVERSATION_STORAGE_UNAVAILABLE');
+          holders.push({ type: 'conversation', id: row.id, assetIds });
+        }
         return holders;
       });
     },

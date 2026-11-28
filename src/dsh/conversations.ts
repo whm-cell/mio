@@ -15,6 +15,7 @@ import {
 import type { RequestMessage, UserMessage } from '@deepseek-ai/dsh-llm';
 import { isAppendSurfaceEvent } from '@deepseek-ai/dsh-session';
 import type { Session, SessionEvent, SessionSeq, TurnEndReason } from '@deepseek-ai/dsh-session';
+import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence';
 import { normalizeSessionTitle } from '@deepseek-ai/dsh-session-title';
 import { PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
@@ -247,7 +248,12 @@ export function createDshConversationEngine(
     },
     async retainedAssetIds(id) {
       // The complete persisted history remains reopenable after context compaction or image offload.
-      const { events } = await ctx.mioKernel.readPersistedHistory(id);
+      const stored = await ctx.mioKernel.readPersistedHistory(id).catch((error: unknown) => {
+        if (error instanceof SessionPersistenceNotFoundError) return null;
+        throw error;
+      });
+      if (stored === null) return null;
+      const { events } = stored;
       const ids = new Set<string>();
       const calls = new Map<string, SessionEvent<'tool/call'>['data']>();
       for (const event of events) {

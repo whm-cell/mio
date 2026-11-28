@@ -102,9 +102,9 @@ export interface AudioRecordRow {
 }
 
 export function createAudioStore(query: AudioQuery, transaction: Transaction, whitelist = false) {
-  const owned = async (owner: string, id: string) => {
+  const owned = async (owner: string, id: string, q = query) => {
     const row = (
-      await query<AudioJobViewRow>(
+      await q<AudioJobViewRow>(
         `SELECT ${viewColumns} FROM mio_audio_jobs WHERE id=$1 AND owner_id=$2`,
         [id, owner],
       )
@@ -388,7 +388,7 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
             ownerId: owner,
             holders: [{ holderType: 'audio_job', holderId: id, assetIds: [] }],
           });
-        return cancelled ?? owned(owner, id);
+        return cancelled ?? owned(owner, id, q);
       });
     },
     publish(job: AudioJobRow, inspection: AudioInspection) {

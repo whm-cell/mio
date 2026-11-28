@@ -334,12 +334,22 @@ async function videoFixture() {
     }),
     async (_url, _signal, consume) => consume(new Response(bytes)),
   );
-  async function create(inputIds: string[] = []) {
+  async function create(
+    inputIds: string[] = [],
+    mode: 'text_to_video' | 'video_edit' = 'text_to_video',
+  ) {
     const request: VideoCreateRequest = {
       requestId: randomUUID(),
       modelRef: 'onelink:model:' + randomUUID(),
       expectedCapabilitiesVersion: 'fixture-version',
-      parameters: { mode: 'text_to_video', prompt: '用户可见的视频提示词', durationSeconds: 4 },
+      parameters: {
+        mode,
+        prompt: mode === 'video_edit' ? 'Remove the object' : '用户可见的视频提示词',
+        durationSeconds: 4,
+        ...(mode === 'video_edit'
+          ? { references: inputIds.map((assetId) => ({ assetId, mediaType: 'video' as const })) }
+          : {}),
+      },
     };
     return store.create(
       f.ownerId,
@@ -347,7 +357,10 @@ async function videoFixture() {
       request.requestId,
       {
         request,
-        inputSnapshot: inputIds.map((assetId) => ({ assetId, mediaType: 'image' })),
+        inputSnapshot: inputIds.map((assetId) => ({
+          assetId,
+          mediaType: mode === 'video_edit' ? 'video' : 'image',
+        })),
       },
       {},
       {},
@@ -462,6 +475,57 @@ it('H04-H05: real video materialization registers successful outputs independent
     ).rows,
   ).toEqual([{ holder_type: 'video_output', holder_id: job.jobId }]);
   expect((await f.service.history(f.actor, historyQuery)).items).toEqual([]);
+});
+
+it('registers video_edit as an edit without a prompt and preserves ordinary video generation prompts', async () => {
+  const f = await videoFixture();
+  const source = await f.asset(f.ownerId, 'video/mp4');
+  const signal = new AbortController().signal;
+  const edit = await f.create([source], 'video_edit');
+  const row = await f.prepare(edit.jobId);
+  const output = await f.materialize(
+    row,
+    { url: 'https://provider.invalid/fixture.mp4' },
+    0,
+    signal,
+  );
+  expect(await f.execution.writeOutput(row, 0, output, signal)).toBe('registered');
+  const history = (
+    await f.pool.query('SELECT * FROM mio_asset_history WHERE business_task_id=$1', [edit.jobId])
+  ).rows[0]!;
+  expect(history).toMatchObject({
+    display_prompt: null,
+    source_snapshot: { name: '视频编辑', modelId: 'fixture-video-model' },
+    asset_id: output.assetId,
+  });
+  expect(history.display_name).toMatch(/^视频编辑_\d{8}_1\.mp4$/);
+  expect(await f.execution.writeOutput(row, 0, output, signal)).toBe('registered');
+  expect(
+    (await f.pool.query('SELECT * FROM mio_asset_history WHERE business_task_id=$1', [edit.jobId]))
+      .rows,
+  ).toEqual([history]);
+
+  const generated = await f.create();
+  const generationRow = await f.prepare(generated.jobId);
+  const generatedOutput = await f.materialize(
+    generationRow,
+    { url: 'https://provider.invalid/fixture.mp4' },
+    0,
+    signal,
+  );
+  expect(await f.execution.writeOutput(generationRow, 0, generatedOutput, signal)).toBe(
+    'registered',
+  );
+  const generatedHistory = (
+    await f.pool.query('SELECT * FROM mio_asset_history WHERE business_task_id=$1', [
+      generated.jobId,
+    ])
+  ).rows[0]!;
+  expect(generatedHistory).toMatchObject({
+    display_prompt: '用户可见的视频提示词',
+    source_snapshot: { name: '视频生成', modelId: 'fixture-video-model' },
+  });
+  expect(generatedHistory.display_name).toMatch(/^用户可见_\d{8}_2\.mp4$/);
 });
 
 it('video confirmation rolls back with history and rejects unverified COS; failure and cancellation create no history', async () => {

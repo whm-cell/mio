@@ -565,6 +565,7 @@ export class VideoExecutionStore {
              VALUES($1,$2,'video_output',$3)`,
             [row.owner_id, output.assetId, row.id],
           );
+          const edit = row.command.request.parameters.mode === 'video_edit';
           await registerAssetHistory(client, {
             ownerId: row.owner_id,
             producerKind: 'video',
@@ -573,11 +574,14 @@ export class VideoExecutionStore {
             assetId: output.assetId,
             mediaType: 'video',
             completedAt: utcISOString(),
-            outputKind: 'generation',
-            displayPrompt: row.command.request.parameters.prompt,
+            outputKind: edit ? 'edit' : 'generation',
+            displayPrompt: edit ? null : row.command.request.parameters.prompt,
             transcript: null,
-            sourceLabel: '生视频',
-            sourceSnapshot: { name: '视频生成', modelId: row.route_snapshot.modelId },
+            sourceLabel: edit ? '视频编辑' : '生视频',
+            sourceSnapshot: {
+              name: edit ? '视频编辑' : '视频生成',
+              modelId: row.route_snapshot.modelId,
+            },
             width: output.width,
             height: output.height,
             durationSeconds: output.durationMs / 1000,

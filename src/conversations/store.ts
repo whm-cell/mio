@@ -568,8 +568,8 @@ export class ConversationStore {
   async storageConversations(owner: string) {
     this.assertActive();
     return (
-      await this.pool.query<{ id: string; dsh_session_id: string }>(
-        `SELECT id,dsh_session_id FROM mio_conversations WHERE owner_id=$1 AND archived_at IS NULL
+      await this.pool.query<{ id: string; dsh_session_id: string; state: Conversation['state'] }>(
+        `SELECT id,dsh_session_id,state FROM mio_conversations WHERE owner_id=$1 AND archived_at IS NULL
          AND (state='ready' OR (state='creating' AND forked_from_conversation_id IS NOT NULL)) ORDER BY id`,
         [owner],
       )

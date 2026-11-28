@@ -185,6 +185,25 @@ it('retains typed persisted media outputs and successful known inputs without sc
   }
 });
 
+it('distinguishes an unmaterialized native log from an empty log and propagates read failures', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'mio-retained-missing-'));
+  const ctx = await kernelRuntime(root, new ScriptedModel([]));
+  const engine = createDshConversationEngine(ctx, { databaseURL: 'unused', ...modelOptions });
+  try {
+    expect(await engine.retainedAssetIds!('unmaterialized')).toBeNull();
+    const readFailure = new Error('native log read failed');
+    const read = vi.spyOn(ctx.mioKernel, 'readPersistedHistory').mockRejectedValueOnce(readFailure);
+    await expect(engine.retainedAssetIds!('unmaterialized')).rejects.toBe(readFailure);
+    read.mockRestore();
+    await engine.create('unmaterialized');
+    expect(await engine.retainedAssetIds!('unmaterialized')).toEqual([]);
+  } finally {
+    await engine.close();
+    await ctx.fiber.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it('reads only the persisted visual prefix and retains prior images after model-surface replacement', async () => {
   const root = await mkdtemp(join(tmpdir(), 'mio-retained-visual-'));
   const ctx = await kernelRuntime(root, new ScriptedModel([]));

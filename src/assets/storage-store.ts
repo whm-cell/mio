@@ -3,7 +3,12 @@ import type { PoolClient } from 'pg';
 import { createLogger } from '@mio/foundation/logging';
 import { checkStorageSchema } from './storage-schema.ts';
 import { storageReminderVersion, storageStatus, StorageError } from './storage.ts';
-import type { StorageHolder, StoragePolicy, StorageUsage } from './storage.ts';
+import type {
+  StorageHolder,
+  StorageHolderSnapshot,
+  StoragePolicy,
+  StorageUsage,
+} from './storage.ts';
 import { lockAssetOwner, replaceAssetHolders } from '../asset-library/references.ts';
 
 const log = createLogger('app', 'storage-accounting');
@@ -119,7 +124,7 @@ export class StorageAccounting {
     owner: string,
     sources: readonly {
       type: string;
-      read: (owner: string) => Promise<readonly StorageHolder[]>;
+      read: (owner: string) => Promise<readonly StorageHolderSnapshot[]>;
     }[] = [],
   ): Promise<void> {
     await this.updatePolicy();
@@ -129,7 +134,12 @@ export class StorageAccounting {
         for (const holder of holders) {
           if (holder.type !== source.type) throw new Error('STORAGE_HOLDER_SOURCE_INVALID');
         }
-        await replaceAssetHolders(client, owner, holders);
+        // Null snapshots keep a known, not-yet-materialized position without blocking its siblings.
+        await replaceAssetHolders(
+          client,
+          owner,
+          holders.filter((holder): holder is StorageHolder => holder.assetIds !== null),
+        );
         await client.query(
           `DELETE FROM mio_asset_holders WHERE owner_id=$1 AND holder_type=$2 AND NOT(holder_id=ANY($3::text[]))`,
           [owner, source.type, holders.map((holder) => holder.id)],

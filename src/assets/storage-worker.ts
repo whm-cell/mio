@@ -1,12 +1,12 @@
 import { monotonicMs } from '@mio/foundation/time';
 import { createLogger } from '@mio/foundation/logging';
 import type { StorageAccounting } from './storage-store.ts';
-import type { StorageHolder } from './storage.ts';
+import type { StorageHolderSnapshot } from './storage.ts';
 
 const log = createLogger('app', 'storage-reconciliation');
 export type StorageHolderSource = {
   type: string;
-  read: (owner: string) => Promise<readonly StorageHolder[]>;
+  read: (owner: string) => Promise<readonly StorageHolderSnapshot[]>;
 };
 
 /** Keyset batches, one pass at a time. Source failures retain existing durable references. */

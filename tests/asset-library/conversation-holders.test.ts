@@ -1,4 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import { AttachmentId } from '@deepseek-ai/dsh-attachment';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import type { ConversationEngine } from '../../src/conversations/contracts.ts';
 import { conversationSchemaSQL } from '../../src/conversations/schema.ts';
@@ -7,6 +14,9 @@ import { createConversationStore } from '../../src/conversations/store.ts';
 import { StorageAccounting } from '../../src/assets/storage-store.ts';
 import { defaultStoragePolicy } from '../../src/assets/storage.ts';
 import { handoffAssetBootstrap } from '../../src/asset-library/references.ts';
+import { createDshConversationEngine } from '../../src/dsh/conversations.ts';
+import * as mixedPersistence from '../../src/dsh/mixed-session-persistence.ts';
+import { kernelRuntime, modelOptions, ScriptedModel } from '../support/kernel-runtime.ts';
 import { libraryFixture } from './fixture.ts';
 
 async function conversationFixture() {
@@ -281,6 +291,181 @@ it('rechecks archive in the trusted callback and does not recreate holds from a 
     expect(await f.service.storageHolders(f.ownerId)).toEqual([]);
   } finally {
     release.resolve();
+  }
+});
+
+it('reconciles ready conversations and avatars after restart while preserving an unmaterialized fork reservation', async () => {
+  const f = await libraryFixture();
+  await f.pool.query(conversationSchemaSQL);
+  const storage = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+  const root = await mkdtemp(join(tmpdir(), 'mio-fork-holder-restart-'));
+  const startRuntime = () =>
+    kernelRuntime(root, new ScriptedModel([]), (ctx) =>
+      ctx.plugin(mixedPersistence, {
+        legacyRoot: join(root, 'sessions'),
+        compressedRoot: join(root, 'sessions-zstd'),
+      }),
+    );
+  let ctx = await startRuntime();
+  let store = await createConversationStore(f.database.url);
+  let engine = createDshConversationEngine(ctx, { databaseURL: f.database.url, ...modelOptions });
+  const sync = (owner: string, id: string, read: () => Promise<string[]>) =>
+    storage.replaceHolder(owner, async () => ({
+      type: 'conversation',
+      id,
+      assetIds: await read(),
+    }));
+  let service = createConversationService(
+    store,
+    engine,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    sync,
+  );
+  try {
+    const sourceAsset = await f.asset();
+    const retained = await f.asset();
+    const avatar = await f.asset();
+    const stale = await f.asset();
+    const source = await service.create(f.actor);
+    const empty = await service.create(f.actor);
+    const sourceNative = (await store.owned(f.actor, source.id)).dsh_session_id;
+    const handle = await ctx.mioKernel.resume(sourceNative, modelOptions);
+    try {
+      const session = handle.agent.session;
+      session.append('turn/start', { turn: 1 });
+      session.append('step/start', { turn: 1, step: 1 });
+      session.append(
+        'user/message',
+        createUserMessage({
+          source: { kind: 'user' },
+          content: [
+            {
+              type: 'image',
+              attachment: {
+                attachmentId: AttachmentId(
+                  `mio-v1:${sourceAsset}:${'a'.repeat(64)}:${'b'.repeat(64)}:${'c'.repeat(64)}`,
+                ),
+                mediaType: 'image/png',
+                width: 2,
+                height: 2,
+                bytes: 10,
+              },
+            },
+          ],
+        }),
+        { surfaceOp: 'append' },
+      );
+      session.append('step/end', { turn: 1, step: 1 });
+      session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+      await ctx.mioKernel.flush(session);
+    } finally {
+      await handle.dispose();
+    }
+    const requestId = randomUUID();
+    const reservation = await store.reserveFork(f.actor, source.id, requestId, undefined, (id) =>
+      engine.resolveForkBoundary!(id),
+    );
+    const targetNative = (await store.owned(f.actor, reservation.targetId)).dsh_session_id;
+    await expect(ctx.mioKernel.readPersistedHistory(targetNative)).rejects.toBeInstanceOf(
+      SessionPersistenceNotFoundError,
+    );
+    await storage.replaceHolder(f.ownerId, {
+      type: 'conversation',
+      id: reservation.targetId,
+      assetIds: [retained],
+    });
+    await storage.replaceHolder(f.ownerId, {
+      type: 'conversation',
+      id: empty.id,
+      assetIds: [stale],
+    });
+
+    await service.close();
+    await ctx.fiber.dispose();
+    ctx = await startRuntime();
+    store = await createConversationStore(f.database.url);
+    engine = createDshConversationEngine(ctx, { databaseURL: f.database.url, ...modelOptions });
+    service = createConversationService(
+      store,
+      engine,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      sync,
+    );
+    expect((await store.owned(f.actor, reservation.targetId)).state).toBe('creating');
+    expect(await ctx.sessionPersistence.stat(SessionId(targetNative))).toBeUndefined();
+    expect(await service.storageHolders(f.ownerId)).toContainEqual({
+      type: 'conversation',
+      id: reservation.targetId,
+      assetIds: null,
+    });
+    const sources = [
+      { type: 'avatar', read: async () => [{ type: 'avatar', id: f.ownerId, assetIds: [avatar] }] },
+      { type: 'conversation', read: (owner: string) => service.storageHolders(owner) },
+    ];
+    await storage.reconcileOwner(f.ownerId, sources);
+    const saved = async () =>
+      (
+        await f.pool.query(
+          "SELECT holder_type,holder_id,asset_id FROM mio_asset_holders WHERE owner_id=$1 AND holder_type<>'asset' ORDER BY holder_type,holder_id,asset_id",
+          [f.ownerId],
+        )
+      ).rows;
+    expect(await saved()).toEqual(
+      expect.arrayContaining([
+        { holder_type: 'avatar', holder_id: f.ownerId, asset_id: avatar },
+        { holder_type: 'conversation', holder_id: source.id, asset_id: sourceAsset },
+        { holder_type: 'conversation', holder_id: reservation.targetId, asset_id: retained },
+      ]),
+    );
+    expect((await saved()).some((row) => row.holder_id === empty.id)).toBe(false);
+
+    const realRead = engine.retainedAssetIds!;
+    const read = vi.spyOn(engine, 'retainedAssetIds');
+    read.mockImplementation(async (id) => {
+      if (id === targetNative) throw new Error('native log unreadable');
+      return realRead(id);
+    });
+    const before = await saved();
+    const changedAvatar = await f.asset();
+    sources[0]!.read = async () => [{ type: 'avatar', id: f.ownerId, assetIds: [changedAvatar] }];
+    await expect(storage.reconcileOwner(f.ownerId, sources)).rejects.toThrow(
+      'native log unreadable',
+    );
+    expect(await saved()).toEqual(before);
+    read.mockImplementation(async (id) => {
+      if (id === sourceNative) return null;
+      return realRead(id);
+    });
+    await expect(storage.reconcileOwner(f.ownerId, sources)).rejects.toThrow(
+      'CONVERSATION_STORAGE_UNAVAILABLE',
+    );
+    expect(await saved()).toEqual(before);
+    read.mockRestore();
+
+    const fork = await service.fork(f.actor, source.id, requestId);
+    expect(fork).toMatchObject({
+      created: true,
+      conversation: { id: reservation.targetId, state: 'ready' },
+    });
+    expect((await saved()).filter((row) => row.holder_id === reservation.targetId)).toEqual([
+      { holder_type: 'conversation', holder_id: reservation.targetId, asset_id: sourceAsset },
+    ]);
+    await storage.reconcileOwner(f.ownerId, sources);
+    expect(await saved()).toContainEqual({
+      holder_type: 'avatar',
+      holder_id: f.ownerId,
+      asset_id: changedAvatar,
+    });
+  } finally {
+    await service.close();
+    await ctx.fiber.dispose();
+    await rm(root, { recursive: true, force: true });
   }
 });
 

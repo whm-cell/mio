@@ -23,7 +23,11 @@ import type {
 import { checkComputeCapacity, lockComputeCapacity } from '../capacity.ts';
 import { computeTransaction } from '../database.ts';
 import { registerAssetHistory } from '../../asset-library/history.ts';
-import { handoffAssetBootstrap, lockAssetOwner } from '../../asset-library/references.ts';
+import {
+  handoffAssetBootstrap,
+  lockAssetOwner,
+  replaceAssetHolders,
+} from '../../asset-library/references.ts';
 import {
   canonicalMedia,
   MediaError,
@@ -370,11 +374,7 @@ async function insertMedia(
       ],
     )
   ).rows[0]!;
-  await client.query(
-    `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
-      SELECT $1,id,'media:input',$2 FROM unnest($3::uuid[]) id ON CONFLICT DO NOTHING`,
-    [owner, job.id, ids],
-  );
+  await replaceAssetHolders(client, owner, [{ type: 'media:input', id: job.id, assetIds: ids }]);
   await enqueueMedia(client, job);
   return job;
 }

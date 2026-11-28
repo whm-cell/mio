@@ -161,25 +161,36 @@ export class AssetStore {
 
   /** The job owns the output ID; replay accepts only the same ready asset. */
   async publishAudio(input: AudioPublication): Promise<void> {
-    const result = await this.pool.query(
-      `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,expires_at,staging_deleted_at)
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await lockAssetOwner(client, input.ownerId);
+      const result = await client.query(
+        `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,expires_at,staging_deleted_at)
        VALUES($1,$2,$3,$4,$5,$6,$6,'ready',$7,now(),now())
        ON CONFLICT(id) DO UPDATE SET id=EXCLUDED.id
        WHERE mio_assets.owner_id=EXCLUDED.owner_id AND mio_assets.state='ready'
          AND mio_assets.raw_key=EXCLUDED.raw_key AND mio_assets.source_etag=EXCLUDED.source_etag
          AND mio_assets.size_bytes=EXCLUDED.size_bytes AND mio_assets.content_type=EXCLUDED.content_type
          AND mio_assets.filename=EXCLUDED.filename`,
-      [
-        input.assetId,
-        input.ownerId,
-        input.filename,
-        input.contentType,
-        input.sizeBytes,
-        input.key,
-        input.etag,
-      ],
-    );
-    if (!result.rowCount) throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+        [
+          input.assetId,
+          input.ownerId,
+          input.filename,
+          input.contentType,
+          input.sizeBytes,
+          input.key,
+          input.etag,
+        ],
+      );
+      if (!result.rowCount) throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   /** One-way audio outbox consumer: receipt, history and holder transfer commit together. */
@@ -236,8 +247,12 @@ export class AssetStore {
     source: AssetRow,
     output: { assetId: string; key: string; filename: string; sizeBytes: number; etag: string },
   ): Promise<void> {
-    const result = await this.pool.query(
-      `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,expires_at,staging_deleted_at)
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await lockAssetOwner(client, source.owner_id);
+      const result = await client.query(
+        `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,expires_at,staging_deleted_at)
        SELECT $1,s.owner_id,$3,'image/webp',$4,$2,$2,'ready',$5,now(),now() FROM mio_assets s
        WHERE s.id=$6 AND s.owner_id=$7 AND s.state='ready' AND s.raw_key=$8
          AND s.size_bytes=$9 AND s.content_type=$10 AND s.source_etag IS NOT DISTINCT FROM $11
@@ -246,21 +261,28 @@ export class AssetStore {
          AND mio_assets.raw_key=EXCLUDED.raw_key AND mio_assets.source_etag=EXCLUDED.source_etag
          AND mio_assets.size_bytes=EXCLUDED.size_bytes AND mio_assets.content_type=EXCLUDED.content_type
          AND mio_assets.filename=EXCLUDED.filename`,
-      [
-        output.assetId,
-        output.key,
-        output.filename,
-        output.sizeBytes,
-        output.etag,
-        source.id,
-        source.owner_id,
-        source.raw_key,
-        source.size_bytes,
-        source.content_type,
-        source.source_etag,
-      ],
-    );
-    if (!result.rowCount) throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+        [
+          output.assetId,
+          output.key,
+          output.filename,
+          output.sizeBytes,
+          output.etag,
+          source.id,
+          source.owner_id,
+          source.raw_key,
+          source.size_bytes,
+          source.content_type,
+          source.source_etag,
+        ],
+      );
+      if (!result.rowCount) throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   async claim(id: string, owner: string, etag: string, lease: string): Promise<AssetRow | null> {

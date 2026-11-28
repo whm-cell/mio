@@ -16,6 +16,7 @@ import {
 import { HLS_PLAYLIST_CONTENT_TYPE } from './hls.ts';
 import { MediaError } from './model.ts';
 import { ComputeError } from '../errors.ts';
+import { AssetLibraryError } from '../../asset-library/contracts.ts';
 import type { createMediaService } from './service.ts';
 
 export function createMediaHandler(
@@ -90,6 +91,7 @@ export function createMediaHandler(
       if (
         error instanceof MediaError ||
         error instanceof ComputeError ||
+        error instanceof AssetLibraryError ||
         error instanceof RequestBodyError
       )
         return fail(error.status, error.code);

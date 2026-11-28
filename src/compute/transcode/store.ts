@@ -15,7 +15,11 @@ import { ComputeError } from '../errors.ts';
 import { checkComputeCapacity, lockComputeCapacity } from '../capacity.ts';
 import { computeTransaction } from '../database.ts';
 import { registerAssetHistory } from '../../asset-library/history.ts';
-import { handoffAssetBootstrap, lockAssetOwner } from '../../asset-library/references.ts';
+import {
+  handoffAssetBootstrap,
+  lockAssetOwner,
+  replaceAssetHolders,
+} from '../../asset-library/references.ts';
 const log = createLogger('app', 'compute-store');
 
 export interface JobRow {
@@ -137,11 +141,9 @@ export class ComputeStore {
           [id, owner, requestId, assetId, key, size, etag, attemptId, commandId],
         )
       ).rows[0]!;
-      await client.query(
-        `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
-          VALUES($1,$2,'compute:input',$3)`,
-        [owner, assetId, id],
-      );
+      await replaceAssetHolders(client, owner, [
+        { type: 'compute:input', id, assetIds: [assetId] },
+      ]);
       await client.query('INSERT INTO mio_compute_outbox(id,job_id,command) VALUES($1,$2,$3)', [
         commandId,
         id,

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
 import { Pool } from 'pg';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import type {
@@ -14,6 +15,9 @@ import { ComputeBroker } from '../../src/integrations/rabbitmq.ts';
 import { ComputeStore } from '../../src/compute/transcode/store.ts';
 import type { JobRow } from '../../src/compute/transcode/store.ts';
 import { createComputeService } from '../../src/compute/transcode/service.ts';
+import { createComputeHandler } from '../../src/compute/transcode/http.ts';
+import { createMediaHandler } from '../../src/compute/media/http.ts';
+import { listenLoopback } from '../support/http-server.ts';
 import { lockComputeCapacity } from '../../src/compute/capacity.ts';
 import { MediaStore } from '../../src/compute/media/store.ts';
 import type { MediaJobRow } from '../../src/compute/media/model.ts';
@@ -180,6 +184,78 @@ async function producers() {
 }
 
 const primary = { name: 'result.mp4', role: 'primary', contentType: 'video/mp4' } as const;
+
+it.each(['pending', 'deleting', 'deleted'] as const)(
+  'returns 404 for GC-%s ready compute inputs and rolls back tasks, outboxes and input holds',
+  async (state) => {
+    const f = await producers();
+    const key = (
+      await f.pool.query<{ raw_key: string }>('SELECT raw_key FROM mio_assets WHERE id=$1', [
+        f.assetId,
+      ])
+    ).rows[0]!.raw_key;
+    await f.pool.query(
+      'INSERT INTO mio_asset_gc_objects(object_key,owner_id,state) VALUES($1,$2,$3)',
+      [key, f.ownerId, state],
+    );
+    const origin = 'https://app.invalid';
+    const identity = async () => f.actor;
+    const transcode = createComputeHandler(f.transcodeService, identity, [origin]);
+    const media = createMediaHandler(f.mediaService, identity, [origin]);
+    const server = createServer((request, response) => {
+      void (request.url === '/api/v1/compute/jobs' ? transcode : media)(request, response);
+    });
+    const address = await listenLoopback(server);
+    onTestFinished(
+      () =>
+        new Promise<void>((resolve, reject) =>
+          server.close((error) => (error ? reject(error) : resolve())),
+        ),
+    );
+    const before = (
+      await f.pool.query(
+        'SELECT holder_type,holder_id,asset_id FROM mio_asset_holders WHERE owner_id=$1 ORDER BY holder_type,holder_id,asset_id',
+        [f.ownerId],
+      )
+    ).rows;
+    for (const [path, body] of [
+      ['/api/v1/compute/jobs', { requestId: randomUUID(), assetId: f.assetId }],
+      [
+        '/api/v1/compute/media',
+        {
+          requestId: randomUUID(),
+          operation: 'video.trim',
+          inputs: [{ assetId: f.assetId }],
+          parameters: { startSeconds: 0, endSeconds: 1 },
+        },
+      ],
+    ] as const) {
+      const response = await fetch(`http://127.0.0.1:${address.port}${path}`, {
+        method: 'POST',
+        headers: { origin, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      expect(response.status).toBe(404);
+      expect(await response.json()).toMatchObject({ error: { code: 'ASSET_NOT_FOUND' } });
+    }
+    expect(f.head).toHaveBeenCalledTimes(2);
+    for (const table of [
+      'mio_compute_jobs',
+      'mio_compute_outbox',
+      'mio_media_jobs',
+      'mio_media_outbox',
+    ])
+      expect((await f.pool.query(`SELECT * FROM ${table}`)).rows).toEqual([]);
+    expect(
+      (
+        await f.pool.query(
+          'SELECT holder_type,holder_id,asset_id FROM mio_asset_holders WHERE owner_id=$1 ORDER BY holder_type,holder_id,asset_id',
+          [f.ownerId],
+        )
+      ).rows,
+    ).toEqual(before);
+  },
+);
 
 it('registers verified single transcode output atomically and retains business holds after history deletion', async () => {
   const f = await producers();

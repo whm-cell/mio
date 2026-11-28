@@ -1,0 +1,69 @@
+import { HttpError } from '@mio/foundation/errors';
+
+export type MediaType = 'image' | 'video' | 'audio';
+export type HistoryState = 'active' | 'recycled' | 'purged';
+export interface HistoryContext {
+  readonly projectId: string;
+  readonly contextType: string;
+  readonly contextId: string;
+}
+export interface HistoryRegistration {
+  readonly ownerId: string;
+  readonly producerKind: string;
+  readonly businessTaskId: string;
+  readonly outputIndex: number;
+  readonly assetId: string;
+  readonly mediaType: MediaType;
+  /** Real per-output completion time supplied by the producing domain; never inferred. */
+  readonly completedAt: string;
+  readonly outputKind: 'generation' | 'edit' | 'export';
+  readonly displayPrompt: string | null;
+  readonly transcript: string | null;
+  readonly displayName?: string;
+  readonly sourceLabel: string;
+  readonly sourceSnapshot: Readonly<Record<string, unknown>>;
+  readonly context?: HistoryContext;
+  readonly width: number | null;
+  readonly height: number | null;
+  readonly durationSeconds: number | null;
+}
+export interface HistoryCursor {
+  readonly ownerId: string;
+  readonly mediaType: MediaType | null;
+  readonly completedAt: string | null;
+  readonly historySeq: string;
+}
+export interface HistoryQuery {
+  readonly mediaType: MediaType | null;
+  readonly limit: number;
+  readonly cursor: HistoryCursor | null;
+}
+export interface HistoryDeletion {
+  readonly requestId: string;
+  readonly historyIds: readonly string[];
+}
+export interface ResolveContext {
+  readonly type: 'canvas' | 'drama_project';
+  readonly id: string;
+}
+export interface ResolveInput {
+  readonly assetIds: readonly string[];
+  readonly materialIds: readonly string[];
+  readonly context: ResolveContext | null;
+}
+export interface AssetPreview {
+  readonly originalUrl: string;
+  readonly downloadUrl: string;
+  readonly thumbnailUrl: string | null;
+  readonly posterUrl: string | null;
+  readonly previewVideoUrl: string | null;
+  readonly hlsUrl: string | null;
+  readonly width: number | null;
+  readonly height: number | null;
+  readonly durationSeconds: number | null;
+  readonly transcript: string | null;
+  readonly expiresIn: 300;
+}
+export type AssetLibraryErrorCode =
+  'HISTORY_NOT_FOUND' | 'HISTORY_NOT_ACTIVE' | 'IDEMPOTENCY_CONFLICT' | 'ASSET_NOT_FOUND';
+export class AssetLibraryError extends HttpError<AssetLibraryErrorCode> {}

@@ -8,6 +8,8 @@
 
 认证包的生产导入限定于 `src/auth/`；PG 驱动另允许精确的 `src/conversations/store.ts`、`src/conversations/schema.ts`、`src/providers/store.ts`、`src/providers/schema.ts`、`src/assets/store.ts`、`src/assets/schema.ts`、`src/compute/transcode/store.ts`、`src/compute/schema.ts`、`src/compute/media/schema.ts`、`src/compute/media/store.ts`、`src/compute/observability/control.ts`、`src/compute/observability/queries.ts`、`src/compute/observability/schema.ts`、`src/compute/observability/store.ts`、`src/compute/database.ts`、`src/compute/capacity.ts`、`src/generations/image/store.ts`、`src/generations/video/store.ts`、`src/generations/video/execution-store.ts`、`src/generations/schema.ts`、`src/generations/transaction.ts`、`src/materials/store.ts` 与 `src/materials/schema.ts`、`src/materials/auth-store.ts` 与 `src/materials/auth-schema.ts`，不放开整个业务目录。认证包和数据库包分别按导入名称、解析包身份及真实归属判定，PG 身份不能豁免同时识别出的认证身份。服务迁移与部署声明入口的精确导入集合见 developmentDependencies；不授予认证内部池或护栏模块权限。合法 PG/部署别名及临近非法目录、type-only、跨职责反例进入 `tests/harness/guardrails.test.ts`。
 
+PG 驱动另精确允许资产库的 `src/asset-library/schema.ts`、`store.ts`、`history-store.ts`、`history.ts` 和 `references.ts`：独立池/结构检查归存储入口，历史与引用登记只接收调用方同库 `PoolClient`。`http.ts`、`service.ts`、邻近文件和邻近目录仍不允许导入 PG；数据库别名与冒充 PG 的认证包按真实身份核对，正反例沿 `tests/harness/guardrails.test.ts`。服务迁移工具只新增精确的资产库 schema 开发依赖，不放开整个目录。
+
 根服务 A 中 COS SDK 包仅允许 `src/integrations/cos.ts` 导入，开发工具和其他 A 模块不得直接或经别名导入；B 的精确适配器按下述多项目声明约束。检查按导入名称、解析包身份和真实归属识别。类型、别名及邻近非法文件反例见同一 fixture；运行权限仍由 COS 凭据、桶策略与实际测试保证。
 
 正式 Profile 薄入口 `src/profile.ts` 可指向 `src/plugin.ts`，用于在不改变独立插件装载条件的前提下声明内核依赖；其他生产模块不得依赖这两个入口。AST 检查解析后的导入和重导出，合法组合边与业务、邻近模块的反例由 guardrail fixture 覆盖。

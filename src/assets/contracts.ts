@@ -20,7 +20,8 @@ export interface AssetObjectStore {
     signal: AbortSignal,
   ): AsyncIterable<{ userId: string; finalizedAt: string }>;
   uploadUrl(key: string, size: number, acl?: 'private'): string;
-  downloadUrl(key: string): string;
+  downloadUrl(key: string, filename?: string): string;
+  originalUrl?(key: string, contentType: string): string;
   avatarInlineUrl?(key: string, contentType: string): string;
   audioPlaybackUrl?(key: string, contentType: string): string;
   hlsSegmentUrl?(key: string, expiresIn: number): string;

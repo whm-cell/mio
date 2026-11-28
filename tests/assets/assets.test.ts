@@ -11,6 +11,7 @@ import { Pool } from 'pg';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import * as Mio from '../../src/plugin.ts';
 import * as AssetServices from '../../src/assets/service.ts';
+import { registerAssetHistory } from '../../src/asset-library/history.ts';
 import { authDatabase } from '../support/auth-database.ts';
 
 const cloud = vi.hoisted(() => ({
@@ -33,6 +34,7 @@ vi.mock('../../src/integrations/cos.ts', () => ({
       return `${cloud.origin}/${key}`;
     },
     downloadUrl: (key: string) => `${cloud.origin}/${key}`,
+    originalUrl: (key: string) => `${cloud.origin}/${key}`,
     async head(key: string) {
       const value = cloud.bytes.get(key);
       if (!value) throw { statusCode: 404 };
@@ -246,6 +248,61 @@ it('enforces cookie, Origin, ownership and input boundaries through the register
   const repeated = await call(`/api/v1/assets/${asset.assetId}/complete`, {});
   expect((await repeated.json()) as object).toEqual(result);
   expect((await call(`/api/v1/assets/${asset.assetId}`)).status).toBe(200);
+});
+
+it('registers U1 history, deletion and resolve before the generic assets/API fallback', async () => {
+  const asset = await create(Buffer.from('U1 registered result'));
+  expect((await call(`/api/v1/assets/${asset.assetId}/complete`, {})).status).toBe(200);
+  const owner = (
+    await observer.query<{ owner_id: string }>('SELECT owner_id FROM mio_assets WHERE id=$1', [
+      asset.assetId,
+    ])
+  ).rows[0]!.owner_id;
+  const client = await observer.connect();
+  let historyId: string;
+  try {
+    await client.query('BEGIN');
+    const record = await registerAssetHistory(client, {
+      ownerId: owner,
+      producerKind: 'plugin-test',
+      businessTaskId: asset.assetId,
+      outputIndex: 0,
+      assetId: asset.assetId,
+      mediaType: 'video',
+      completedAt: '2026-11-28T12:00:00Z',
+      outputKind: 'generation',
+      displayPrompt: '测试结果',
+      transcript: null,
+      sourceLabel: '视频',
+      sourceSnapshot: { name: '插件注册回归' },
+      width: null,
+      height: null,
+      durationSeconds: null,
+    });
+    historyId = record.historyId;
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+  const listed = await call('/api/v1/asset-history');
+  expect(listed.status).toBe(200);
+  expect((await listed.json()).items).toEqual([
+    expect.objectContaining({ historyId, assetId: asset.assetId }),
+  ]);
+  const resolved = await call('/api/v1/assets/resolve', { assetIds: [asset.assetId] });
+  expect(resolved.status).toBe(200);
+  expect((await resolved.json()).assets[0].available).toBe(true);
+  const deletion = await call('/api/v1/asset-history/deletions', {
+    requestId: asset.assetId,
+    historyIds: [historyId],
+  });
+  expect(deletion.status).toBe(200);
+  expect((await call('/api/v1/asset-history').then((r) => r.json())).items).toEqual([]);
+  const denied = await call('/api/v1/assets/resolve', { assetIds: [asset.assetId] });
+  expect((await denied.json()).assets).toEqual([{ assetId: asset.assetId, available: false }]);
 });
 
 it('freezes source and recovers after a failed copy, rejecting changed source and wrong size', async () => {

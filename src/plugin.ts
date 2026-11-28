@@ -72,6 +72,9 @@ import { createAudioMediaClient } from './audio/media.ts';
 import { createAssetService } from './assets/service.ts';
 import { startAssetDerivatives } from './assets/derivatives.ts';
 import { createAssetHandler } from './assets/http.ts';
+import { createAssetLibraryStore } from './asset-library/store.ts';
+import { createAssetLibraryService } from './asset-library/service.ts';
+import { createAssetLibraryHandler } from './asset-library/http.ts';
 import { createCosStorage } from './integrations/cos.ts';
 import { readComputeConfig } from './compute/config.ts';
 import { createComputeStore } from './compute/transcode/store.ts';
@@ -326,6 +329,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     };
     let materials: MaterialService | undefined;
     let assets: ReturnType<typeof createAssetService> | undefined;
+    let assetLibrary: ReturnType<typeof createAssetLibraryService> | undefined;
     let storage: Awaited<ReturnType<typeof createStorageAccounting>> | undefined;
     let storageWorker: ReturnType<typeof startStorageReconciliation> | undefined;
     let storageClosing: Promise<void> | undefined;
@@ -380,6 +384,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         const objects = createCosStorage(assetConfig);
         assetResources = { store, objects };
         const acquired = (assets = createAssetService(store, objects));
+        const libraryStore = await createAssetLibraryStore(assetConfig.databaseURL);
+        const library = (assetLibrary = createAssetLibraryService(libraryStore, objects));
         vision = createConversationVision((owner, id, expected, signal) =>
           acquired.readVisionSource(owner, id, expected, signal),
         );
@@ -391,11 +397,26 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
                 () => materials?.close(),
                 () => audio?.close(),
                 () => derivatives?.close(),
+                () => library.close(),
                 closeStorage,
               ],
               () => acquired.close(),
             ),
         );
+        const libraryHandler = createAssetLibraryHandler(
+          library,
+          auth.identity,
+          authConfig.origins,
+        );
+        for (const path of [
+          '/api/v1/asset-history',
+          '/api/v1/asset-history/deletions',
+          '/api/v1/assets/resolve',
+        ]) {
+          ctx.effect(() =>
+            ctx.webServer.register({ kind: 'exact', path, handler: libraryHandler }),
+          );
+        }
         ctx.effect(() =>
           ctx.webServer.register({
             kind: 'prefix',
@@ -404,8 +425,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           }),
         );
       } catch (error) {
-        await closeStorage();
-        await (assets ? assets.close() : store.close());
+        await closeMioResources(
+          () => assetLibrary?.close(),
+          closeStorage,
+          () => (assets ? assets.close() : store.close()),
+        );
         throw error;
       }
     }

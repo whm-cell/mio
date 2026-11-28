@@ -87,3 +87,43 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 错误：404 ASSET_NOT_FOUND；其余见共同约定。
 
 副作用：读取本人元数据；ready 时在服务端签发下载地址，不读取或代理视频字节。
+
+## GET /api/v1/asset-history
+
+身份：当前登录用户，只返回本人的活动生成历史。随完整资产配置注册，先显式执行 `assets:migrate --apply`；生产域成功结果的接入不由此读取接口触发。
+
+输入：仅接受 `mediaType`（可选 `image`、`video`、`audio`）、`cursor`、`limit`（1..100，默认 20）。未知参数、重复参数和无效值均拒绝，不支持名称、提示词、项目、来源或日期筛选。游标是不透明字符串，绑定当前用户和媒体类型，客户端原样回传，不得跨账号或切换筛选复用。
+
+成功：200 `{items,nextCursor}`。条目为 `{historyId,assetId,mediaType,displayName,displayPrompt,transcript,completedAt,sourceSnapshot,sourceDeleted,available,preview}`；`preview` 不可用时为 null，否则为下述预览结构。仅列出 `state=active`，按真实单输出 `completedAt DESC NULLS LAST, historySeq DESC` 排序，游标保留 PG 微秒精度。只有旧库迁移可有 `completedAt=null`，统一排在已知时间之后，不用创建或恢复时间替代；`nextCursor=null` 表示无下一页。来源已删除仍保留历史及只读来源快照，以 `sourceDeleted=true` 表示不可跳转，不内连接活跃项目过滤历史。
+
+错误：400 QUERY_INVALID；其余沿本域共同约定。
+
+副作用：只读，不创建生成历史或任何持久引用，不调 COS HEAD 或读取文件字节。项目/画布内部按已核实的 `projectId/contextType/contextId` 复用同源查询服务，返回同一 `historyId` 与删除状态，不另建历史副本。
+
+预览结构为 `{originalUrl,downloadUrl,thumbnailUrl,posterUrl,previewVideoUrl,hlsUrl,width,height,durationSeconds,transcript,expiresIn:300}`。原件地址为 inline，下载地址为 attachment 并使用逻辑名称；派生预览各自独立，不存在时为 null，不以原件冒充缩略图。`hlsUrl` 沿现行私有 HLS 播放入口重新鉴权；其余为私有 COS 短期签名。缺失元数据为 null，合法 `durationSeconds=0` 保留。派生未完成或失败不影响原件可用和下载。
+
+历史只读，不提供改名。未沿用业务命名时，名称为 `<displayPrompt前4个有效字符>_<YYYYMMDD>_<序号>.<ext>`：有效字符取 Unicode 字母/数字（含汉字），忽略空白、控制符、路径分隔符和纯符号；空提示词或无有效字符用生产域来源简称。日期取实际完成时间的 UTC+8 自然日，序号按本人当日从 1 原子递增。二次编辑/导出固定 `displayPrompt=null`，配音另保留 transcript；不登记私有入模词 providerPrompt。
+
+## POST /api/v1/asset-history/deletions
+
+身份：当前登录用户；只删除本人历史的列表可见性，不删除作品、个人库或认证素材。
+
+输入：无查询参数，仅 `{requestId,historyIds}`；`requestId` 为稳定 UUID v4，`historyIds` 为 1..200 个不同 UUID v4。重复 ID 直接返回 400，不静默去重。幂等作用域为本人及本接口，输入顺序属于请求内容；同键同输入回放原结果，同键异输入返回 409。
+
+成功：200 `{items:[{historyId,recycleBatchId}]}`，按请求顺序返回。每条活动历史产生一个 `open` 回收批次，冻结来源和名称，`expiresAt=deletedAt+30天`；历史同事务转 `recycled`。同根对象最多一个开放批次，即使换 requestId 并发删除也不产生双批次。
+
+错误：400 BODY_INVALID（含重复 ID、数组超长）；404 HISTORY_NOT_FOUND（不存在与非本人统一）；409 HISTORY_NOT_ACTIVE（本人条目已非活动态）或 IDEMPOTENCY_CONFLICT（同键异参）；其余沿共同约定。混入无效项整笔回滚。
+
+副作用：单数据库事务内冻结成员、添加回收批次持有，再释放对应历史持有并保存幂等响应。不触碰其他持有位置，不删除或代理 COS 字节。本接口不开放恢复、彻底删除、清空或物理 GC。
+
+## POST /api/v1/assets/resolve
+
+身份：当前登录用户；Cookie 决定归属，客户端上下文 ID 不能单独授予权限。
+
+输入：无查询参数，仅 `{assetIds,materialIds?,canvasId?,dramaProjectId?}`。`assetIds` 必填数组（可空），`materialIds` 省略时为空；两数组总数为 1..200，每个数组内的重复 ID 返回 400，ID 均为 UUID v4。两个上下文至多提供一个，且必须为 UUID v4；未知字段和旧参数别名不兼容。
+
+成功：200 `{assets,materials}`，分别保持各自输入顺序。可用资产为 `{assetId,available:true,contentType,size,...预览结构}`；缺失、他人、无合法来源、非 ready 或已被 GC 认领的资产一律 `{assetId,available:false}`，不返回归属详情。选材（无上下文）须存在本人的活动历史、活动个人库持有或有效认证素材；只有回收批次或旧 `asset` 引导持有不能用于新选材。重开（有上下文）须存在该账号和该上下文对应的已保存作品持有，即使来源历史已回收或 purged 也可重签；另一张未绑定作品不能借旧 assetId 重开。
+
+错误：400 BODY_INVALID（含数组重复 ID、总数超限、空请求、无效或冲突上下文）、400 QUERY_INVALID；鉴权及基础设施错误沿共同约定。单项不可用通过上述 available 返回，不泄露不存在与他人的区别。
+
+副作用：只读查询与短期签名，不建立业务持有，不读取或中转文件字节。有效素材须本人 `active` 且组 `ready`；带本地原件的返回 `{materialId,previewUnavailable:false,...可用资产结构}`，不依赖原历史存活；remote-only 返回 `{materialId,available:true,previewUnavailable:true}`，不伪造预览；无效或无权素材返回 `{materialId,available:false}`。严禁返回上游 supplier_asset_id / upstream_asset_id。

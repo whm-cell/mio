@@ -43,7 +43,7 @@ export async function libraryFixture(derivatives = false) {
       throw new Error('history deletion must not delete objects');
     },
   };
-  const service = createAssetLibraryService(store, objects);
+  const service = createAssetLibraryService(store, objects, derivatives);
   const origin = 'https://app.invalid';
   const handler = createAssetLibraryHandler(
     service,

@@ -385,7 +385,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         assetResources = { store, objects };
         const acquired = (assets = createAssetService(store, objects));
         const libraryStore = await createAssetLibraryStore(assetConfig.databaseURL);
-        const library = (assetLibrary = createAssetLibraryService(libraryStore, objects));
+        const library = (assetLibrary = createAssetLibraryService(
+          libraryStore,
+          objects,
+          Boolean(computeConfig),
+        ));
         vision = createConversationVision((owner, id, expected, signal) =>
           acquired.readVisionSource(owner, id, expected, signal),
         );

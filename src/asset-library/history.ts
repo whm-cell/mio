@@ -119,7 +119,7 @@ function extension(contentType: string): string {
     'audio/aac': 'aac',
     'audio/ogg': 'ogg',
   };
-  const value = extensions[contentType];
+  const value = extensions[contentType.toLowerCase()];
   if (value === undefined) throw new Error('HISTORY_MEDIA_CONTENT_TYPE_UNSUPPORTED');
   return value;
 }

@@ -58,7 +58,7 @@ export class AssetLibraryStore {
          ORDER BY completed_at DESC NULLS LAST,history_seq DESC LIMIT 1
        ) h ON true
        WHERE a.owner_id=$1 AND a.id=ANY($2::uuid[]) AND a.state='ready' AND a.raw_key IS NOT NULL
-         AND a.content_type ~ '^(image|video|audio)/'
+         AND a.content_type ~* '^(image|video|audio)/'
          AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
            AND gc.state IN ('pending','deleting','deleted'))
          AND CASE WHEN $3::text IS NOT NULL THEN EXISTS(

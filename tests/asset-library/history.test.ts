@@ -170,6 +170,66 @@ it('allocates owner-local UTC+8 names atomically, falls back for symbols and nev
   expect(byId.get(other.historyId).display_name).toBe('一只可爱_20261128_1.png');
 });
 
+it.each([
+  ['VIDEO/MP4', 'video', 'mp4'],
+  ['Image/PNg', 'image', 'png'],
+  ['AuDiO/MpEg', 'audio', 'mp3'],
+] as const)(
+  'uses case-insensitive MIME for default naming and history previews: %s',
+  async (contentType, mediaType, extension) => {
+    const f = await libraryFixture();
+    const assetId = await f.asset(f.ownerId, contentType);
+    const history = await f.history({ assetId, mediaType });
+    const response = await f.call('/api/v1/asset-history');
+    expect(response.status).toBe(200);
+    expect((await response.json()).items).toEqual([
+      expect.objectContaining({
+        historyId: history.historyId,
+        assetId,
+        available: true,
+        displayName: `一只可爱_20261128_1.${extension}`,
+        preview: expect.objectContaining({
+          originalUrl: expect.stringContaining(`/mio/raw/${assetId}/`),
+        }),
+      }),
+    ]);
+    expect(
+      (await f.pool.query('SELECT content_type FROM mio_assets WHERE id=$1', [assetId])).rows,
+    ).toEqual([{ content_type: contentType }]);
+  },
+);
+
+it.each(['VIDEO/MP4', 'Image/PNg', 'AuDiO/MpEg'])(
+  'resolves a saved business reference without history for a legal mixed-case MIME: %s',
+  async (contentType) => {
+    const f = await libraryFixture();
+    const assetId = await f.asset(f.ownerId, contentType);
+    const context = { type: 'canvas', id: randomUUID() } as const;
+    await f.transaction((client) =>
+      replaceBusinessAssetReference(client, f.ownerId, {
+        context,
+        positionId: 'node/output',
+        assetIds: [assetId],
+      }),
+    );
+    const response = await f.call('/api/v1/assets/resolve', {
+      assetIds: [assetId],
+      canvasId: context.id,
+    });
+    expect(response.status).toBe(200);
+    expect((await response.json()).assets).toEqual([
+      expect.objectContaining({
+        assetId,
+        contentType,
+        available: true,
+        originalUrl: expect.stringContaining(`/mio/raw/${assetId}/`),
+        downloadUrl: expect.stringContaining(`/mio/raw/${assetId}/`),
+      }),
+    ]);
+    expect((await f.pool.query('SELECT id FROM mio_asset_history')).rows).toEqual([]);
+  },
+);
+
 it('L01-L05/L14: deleting history transfers only its hold and saved positions still re-sign after tombstoning', async () => {
   const f = await libraryFixture();
   const first = await f.history({

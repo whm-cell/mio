@@ -17,6 +17,7 @@ import type { AccountCredentialSnapshot } from '../providers/contracts.ts';
 import { MaterialAuthStore, withMaterialTransaction } from './auth-store.ts';
 import { checkMaterialAuthSchema } from './auth-schema.ts';
 import { checkMaterialSchema } from './schema.ts';
+import { lockAssetOwner } from '../asset-library/references.ts';
 
 const log = createLogger('app', 'material-store');
 const missing = () => new MaterialError(HTTP_STATUS.NOT_FOUND, 'MATERIAL_NOT_FOUND');
@@ -163,6 +164,7 @@ export class MaterialStore {
     if (!existing) throw missing();
     if (!existing.lease_expired) return existing;
     return withMaterialTransaction(this.pool, async (client) => {
+      await lockAssetOwner(client, owner);
       // Targets are immutable once the admitting transaction commits. Lock the group before
       // re-reading the operation, so completion and failure settlement share G -> O -> M.
       if (existing.target_group_id) await this.group(client, owner, existing.target_group_id, true);
@@ -223,6 +225,8 @@ export class MaterialStore {
     credential: AccountCredentialSnapshot,
   ): Promise<{ operation: OperationRow; fresh: boolean }> {
     return withMaterialTransaction(this.pool, async (client) => {
+      // Holder triggers take GC-key locks; accounting must precede the asset and group locks.
+      await lockAssetOwner(client, owner);
       const current = await this.group(client, owner, group.id, true);
       const previous = (
         await client.query<OperationRow>(
@@ -297,6 +301,7 @@ export class MaterialStore {
     requestId: string | null,
   ): Promise<void> {
     await withMaterialTransaction(this.pool, async (client) => {
+      await lockAssetOwner(client, owner);
       await this.group(client, owner, op.target_group_id!, true);
       const group = await client.query(
         "SELECT 1 FROM mio_material_groups WHERE owner_id=$1 AND id=$2 AND state='ready' AND sync_lease_id=$3 AND sync_lease_until>clock_timestamp() AND upstream_group_id=$4",
@@ -414,6 +419,7 @@ export class MaterialStore {
     knownCreate?: { id: string; requestId: string | null },
   ): Promise<void> {
     await withMaterialTransaction(this.pool, async (client) => {
+      await lockAssetOwner(client, owner);
       if (operation.target_group_id)
         await this.group(client, owner, operation.target_group_id, true);
       const row = (
@@ -540,6 +546,7 @@ export class MaterialStore {
     credentialVersion: number,
   ): Promise<void> {
     await withMaterialTransaction(this.pool, async (client) => {
+      await lockAssetOwner(client, owner);
       const current = await client.query(
         `SELECT 1 FROM mio_material_groups WHERE owner_id=$1 AND id=$2 AND provider_type='onelink'
          AND upstream_group_id=$4 AND state='ready' AND sync_lease_id=$3 AND sync_lease_until>clock_timestamp()
@@ -605,6 +612,7 @@ export class MaterialStore {
     revision: number,
   ): Promise<GroupRow | MaterialRow> {
     return withMaterialTransaction(this.pool, async (client) => {
+      await lockAssetOwner(client, owner);
       const material = kind === 'material' ? await this.material(client, owner, id) : undefined;
       const group = await this.group(client, owner, material?.group_id ?? id, true);
       const row = material ? await this.material(client, owner, id, true) : group;
@@ -687,6 +695,7 @@ export class MaterialStore {
     groupCheck?: { upstreamId: string; confirmCascade: boolean },
   ): Promise<{ operation: OperationRow; fresh: boolean }> {
     return withMaterialTransaction(this.pool, async (client) => {
+      await lockAssetOwner(client, owner);
       const opKind: OperationKind =
         kind === 'group' ? 'delete_group_upstream' : 'delete_material_upstream';
       const previous = (
@@ -800,6 +809,7 @@ export class MaterialStore {
     requestId: string | null = null,
   ): Promise<void> {
     await withMaterialTransaction(this.pool, async (client) => {
+      await lockAssetOwner(client, owner);
       await this.group(client, owner, op.target_group_id!, true);
       const claim = (
         await client.query<OperationRow>(
@@ -869,6 +879,7 @@ export class MaterialStore {
     item: UpstreamMaterial | null,
   ): Promise<MaterialRow> {
     return withMaterialTransaction(this.pool, async (client) => {
+      await lockAssetOwner(client, owner);
       const current = await this.group(client, owner, group.id, true);
       const valid = await client.query(
         "SELECT 1 FROM mio_material_groups WHERE owner_id=$1 AND id=$2 AND state='ready' AND sync_lease_id=$3 AND sync_lease_until>clock_timestamp()",
@@ -961,6 +972,7 @@ export class MaterialStore {
     material?: UpstreamMaterial,
   ): Promise<void> {
     await withMaterialTransaction(this.pool, async (client) => {
+      await lockAssetOwner(client, owner);
       await this.group(client, owner, op.target_group_id!, true);
       const group = await client.query(
         'SELECT 1 FROM mio_material_groups WHERE owner_id=$1 AND id=$2 AND sync_lease_id=$3 AND sync_lease_until>clock_timestamp()',

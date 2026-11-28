@@ -11,7 +11,11 @@ import type { AssetDerivative, AssetLibraryStore, ResolvableAsset } from './stor
 import type { HistoryRow } from './history.ts';
 
 /** Signing is metadata-only: no HEAD, file reads, new holds, or supplier identifiers. */
-export function createAssetLibraryService(store: AssetLibraryStore, objects: AssetObjectStore) {
+export function createAssetLibraryService(
+  store: AssetLibraryStore,
+  objects: AssetObjectStore,
+  hlsEnabled: boolean,
+) {
   function preview(
     asset: ResolvableAsset,
     derived: readonly AssetDerivative[],
@@ -29,7 +33,7 @@ export function createAssetLibraryService(store: AssetLibraryStore, objects: Ass
       thumbnailUrl: signRole('thumbnail'),
       posterUrl: signRole('poster'),
       previewVideoUrl: signRole('preview'),
-      hlsUrl: hls ? mediaHlsPath(hls.job_id) : null,
+      hlsUrl: hlsEnabled && hls ? mediaHlsPath(hls.job_id) : null,
       width: asset.width,
       height: asset.height,
       durationSeconds: asset.duration_seconds,

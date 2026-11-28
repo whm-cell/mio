@@ -16,11 +16,14 @@ import type {
   MediaControl,
   MediaInputSnapshot,
   MediaManifest,
+  MediaOperation,
   MediaRequest,
   MediaResult,
 } from '@mio/compute-contracts';
 import { checkComputeCapacity, lockComputeCapacity } from '../capacity.ts';
 import { computeTransaction } from '../database.ts';
+import { registerAssetHistory } from '../../asset-library/history.ts';
+import { handoffAssetBootstrap, lockAssetOwner } from '../../asset-library/references.ts';
 import {
   canonicalMedia,
   MediaError,
@@ -32,6 +35,24 @@ import type { MediaHlsPackage } from './hls.ts';
 import type { MediaCommandLane, MediaInputRow, MediaJobViewRow, MediaJobRow } from './model.ts';
 
 const log = createLogger('app', 'media-store');
+const historySources: Readonly<Record<MediaOperation, string | null>> = {
+  'video.trim': '剪辑',
+  'frames.extract': '抽帧',
+  'video.split': '视频分段',
+  'audio.extract': '提取音频',
+  'audio.remux': '音频封装',
+  'audio.concat': '音频合成',
+  'media.export': '导出',
+  'subtitle.burn': '字幕合成',
+  'composition.render': '合成',
+  'video.mix': '混剪',
+  'video.narration_render': '解说合成',
+  'video.reference_prepare': '视频处理',
+  'video.derivatives': null,
+  'media.probe': null,
+  'scenes.detect': null,
+  'audio.waveform': null,
+};
 const ownerViewSQL = `
   WITH selected AS (SELECT * FROM mio_media_jobs WHERE id=$1 AND owner_id=$2), output_groups AS (
     SELECT f.job_id,jsonb_agg(jsonb_build_object(
@@ -313,6 +334,7 @@ async function insertMedia(
   hash: string,
   inputs: MediaInputSnapshot[],
 ) {
+  await lockAssetOwner(client, owner);
   // Lock assets in stable order without changing the order of the input snapshot.
   const ids = inputs.map((input) => input.assetId).sort();
   const assets = (
@@ -348,6 +370,11 @@ async function insertMedia(
       ],
     )
   ).rows[0]!;
+  await client.query(
+    `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+      SELECT $1,id,'media:input',$2 FROM unnest($3::uuid[]) id ON CONFLICT DO NOTHING`,
+    [owner, job.id, ids],
+  );
   await enqueueMedia(client, job);
   return job;
 }
@@ -431,8 +458,9 @@ async function registerFiles(
   job: MediaJobRow,
   manifest: MediaManifest,
 ): Promise<void> {
+  await lockAssetOwner(client, job.owner_id);
+  const ids = manifest.files.map(() => createId());
   if (manifest.files.length) {
-    const ids = manifest.files.map(() => createId());
     const names = manifest.files.map((f) => f.name),
       keys = manifest.files.map((f) => f.key);
     const sizes = manifest.files.map((f) => f.sizeBytes),
@@ -451,7 +479,10 @@ async function registerFiles(
         keys,
         etags,
         manifest.files.map((f) =>
-          ['preview', 'poster', 'hls', 'segment'].includes(f.role) ? 'internal' : 'content',
+          ['preview', 'poster', 'hls'].includes(f.role) ||
+          (f.role === 'segment' && job.operation !== 'video.split')
+            ? 'internal'
+            : 'content',
         ),
       ],
     );
@@ -472,11 +503,52 @@ async function registerFiles(
         types,
       ],
     );
+    await client.query(
+      `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+        SELECT $1,id,'media:result',$2 FROM unnest($3::uuid[]) id`,
+      [job.owner_id, job.id, ids],
+    );
   }
-  await client.query(
-    "UPDATE mio_media_jobs SET state='succeeded',data=$2,error_code=NULL,progress=1,updated_at=now() WHERE id=$1",
-    [job.id, JSON.stringify(manifest.data)],
-  );
+  const completed = (
+    await client.query<{ completed_at: string }>(
+      `UPDATE mio_media_jobs SET state='succeeded',data=$2,error_code=NULL,progress=1,
+        updated_at=clock_timestamp() WHERE id=$1 RETURNING updated_at::text AS completed_at`,
+      [job.id, JSON.stringify(manifest.data)],
+    )
+  ).rows[0]!;
+  const sourceLabel = historySources[job.operation];
+  if (sourceLabel !== null) {
+    // Keep the manifest ordinal, including gaps left by internal files, as output identity.
+    for (const [outputIndex, file] of manifest.files.entries()) {
+      if (
+        !['primary', 'frame', 'audio'].includes(file.role) &&
+        !(job.operation === 'video.split' && file.role === 'segment')
+      )
+        continue;
+      const mediaType = file.contentType.split('/')[0];
+      if (mediaType !== 'image' && mediaType !== 'video' && mediaType !== 'audio')
+        throw new MediaError(HTTP_STATUS.CONFLICT, 'MEDIA_MANIFEST_MISMATCH');
+      await registerAssetHistory(client, {
+        ownerId: job.owner_id,
+        producerKind: 'compute.media',
+        businessTaskId: job.id,
+        outputIndex,
+        assetId: ids[outputIndex]!,
+        mediaType,
+        completedAt: completed.completed_at,
+        outputKind: job.operation === 'media.export' ? 'export' : 'edit',
+        displayPrompt: null,
+        transcript: null,
+        sourceLabel,
+        sourceSnapshot: { name: sourceLabel, operation: job.operation, jobId: job.id },
+        // Manifest probe data describes the input, not each processed output.
+        width: null,
+        height: null,
+        durationSeconds: null,
+      });
+    }
+  }
+  await handoffAssetBootstrap(client, job.owner_id, ids);
 }
 async function acceptMedia(
   client: PoolClient,

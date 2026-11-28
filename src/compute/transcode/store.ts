@@ -14,6 +14,8 @@ import { checkComputeSchema } from '../schema.ts';
 import { ComputeError } from '../errors.ts';
 import { checkComputeCapacity, lockComputeCapacity } from '../capacity.ts';
 import { computeTransaction } from '../database.ts';
+import { registerAssetHistory } from '../../asset-library/history.ts';
+import { handoffAssetBootstrap, lockAssetOwner } from '../../asset-library/references.ts';
 const log = createLogger('app', 'compute-store');
 
 export interface JobRow {
@@ -116,6 +118,7 @@ export class ComputeStore {
         return { job: existing, created: false };
       }
       await checkComputeCapacity(client, owner);
+      await lockAssetOwner(client, owner);
       const asset = (
         await client.query<{ raw_key: string; size_bytes: string }>(
           "SELECT raw_key,size_bytes FROM mio_assets WHERE id=$1 AND owner_id=$2 AND state='ready' AND asset_kind='original' FOR SHARE",
@@ -134,6 +137,11 @@ export class ComputeStore {
           [id, owner, requestId, assetId, key, size, etag, attemptId, commandId],
         )
       ).rows[0]!;
+      await client.query(
+        `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+          VALUES($1,$2,'compute:input',$3)`,
+        [owner, assetId, id],
+      );
       await client.query('INSERT INTO mio_compute_outbox(id,job_id,command) VALUES($1,$2,$3)', [
         commandId,
         id,
@@ -233,16 +241,44 @@ export class ComputeStore {
       )
         return;
       if (result.state === 'succeeded') {
+        await lockAssetOwner(client, job.owner_id);
         const asset = createId();
         await client.query(
           `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at,staging_deleted_at,asset_kind)
           VALUES($1,$2,'transcoded.mp4','video/mp4',$3,NULL,$4,'ready',now(),now(),'derived')`,
           [asset, job.owner_id, result.output.sizeBytes, result.output.key],
         );
+        const completed = (
+          await client.query<{ completed_at: string }>(
+            `UPDATE mio_compute_jobs SET state='succeeded',result_asset_id=$2,error_code=NULL,
+              updated_at=clock_timestamp() WHERE id=$1 RETURNING updated_at::text AS completed_at`,
+            [job.id, asset],
+          )
+        ).rows[0]!;
         await client.query(
-          "UPDATE mio_compute_jobs SET state='succeeded',result_asset_id=$2,error_code=NULL,updated_at=now() WHERE id=$1",
-          [job.id, asset],
+          `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+            VALUES($1,$2,'compute:result',$3)`,
+          [job.owner_id, asset, job.id],
         );
+        await registerAssetHistory(client, {
+          ownerId: job.owner_id,
+          producerKind: 'compute.transcode',
+          businessTaskId: job.id,
+          outputIndex: 0,
+          assetId: asset,
+          mediaType: 'video',
+          // The worker has no completion timestamp; persist the verified A-side confirmation.
+          completedAt: completed.completed_at,
+          outputKind: 'edit',
+          displayPrompt: null,
+          transcript: null,
+          sourceLabel: '转码',
+          sourceSnapshot: { name: '视频转码', jobId: job.id },
+          width: null,
+          height: null,
+          durationSeconds: null,
+        });
+        await handoffAssetBootstrap(client, job.owner_id, [asset]);
       } else if (result.state === 'failed' && retryable.has(result.errorCode) && job.attempt < 3) {
         const next = (
           await client.query<JobRow>(

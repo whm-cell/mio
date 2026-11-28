@@ -38,6 +38,7 @@
       "src/providers/state.ts",
       "src/providers/audio-admission.ts",
       "src/audio/voices/contracts.ts",
+      "src/audio/jobs/asset-outbox.ts",
       "src/auth/admin-password.ts",
       "src/admin/config.ts",
       "src/admin/contracts.ts",

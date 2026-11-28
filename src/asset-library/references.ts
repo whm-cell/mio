@@ -2,6 +2,7 @@ import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { AssetLibraryError } from './contracts.ts';
 import type { ResolveContext } from './contracts.ts';
+import type { StorageHolder } from '../assets/storage.ts';
 
 /** The calling domain has already verified this context and the specific persisted position. */
 export interface BusinessAssetReference {
@@ -27,19 +28,20 @@ export async function lockAssetOwner(client: PoolClient, ownerId: string): Promi
   ]);
 }
 
-/** Same-media-database transaction only. Add before removing, retaining every other location. */
-export async function replaceBusinessAssetReference(
+/** Same-media-database transaction only. Install every new location before releasing any old one. */
+export async function replaceAssetHolders(
   client: PoolClient,
   ownerId: string,
-  reference: BusinessAssetReference,
+  holders: readonly StorageHolder[],
 ): Promise<void> {
   await lockAssetOwner(client, ownerId);
+  const ids = [...new Set(holders.flatMap((holder) => holder.assetIds))];
   const assets = await client.query<{ id: string; raw_key: string }>(
     `SELECT id,raw_key FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[])
       AND state='ready' AND raw_key IS NOT NULL ORDER BY id FOR UPDATE`,
-    [ownerId, reference.assetIds],
+    [ownerId, ids],
   );
-  if (assets.rowCount !== reference.assetIds.length)
+  if (assets.rowCount !== ids.length)
     throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
   // Match the existing GC key protocol, mapping an already claimed key to the public 404.
   for (const asset of assets.rows) {
@@ -53,17 +55,33 @@ export async function replaceBusinessAssetReference(
     [assets.rows.map((asset) => asset.raw_key)],
   );
   if (claimed.rowCount) throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
-  const type = businessHolderType(reference.context);
-  await client.query(
-    `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
-      SELECT $1,id,$3,$4 FROM unnest($2::uuid[]) id ON CONFLICT DO NOTHING`,
-    [ownerId, reference.assetIds, type, reference.positionId],
-  );
-  await client.query(
-    `DELETE FROM mio_asset_holders WHERE owner_id=$1 AND holder_type=$2 AND holder_id=$3
-      AND NOT(asset_id=ANY($4::uuid[]))`,
-    [ownerId, type, reference.positionId, reference.assetIds],
-  );
+  for (const holder of holders)
+    await client.query(
+      `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+        SELECT $1,id,$3,$4 FROM unnest($2::uuid[]) id ON CONFLICT DO NOTHING`,
+      [ownerId, holder.assetIds, holder.type, holder.id],
+    );
+  for (const holder of holders)
+    await client.query(
+      `DELETE FROM mio_asset_holders WHERE owner_id=$1 AND holder_type=$2 AND holder_id=$3
+        AND NOT(asset_id=ANY($4::uuid[]))`,
+      [ownerId, holder.type, holder.id, holder.assetIds],
+    );
+}
+
+/** The calling domain has already authorized the context and exact saved position. */
+export function replaceBusinessAssetReference(
+  client: PoolClient,
+  ownerId: string,
+  reference: BusinessAssetReference,
+): Promise<void> {
+  return replaceAssetHolders(client, ownerId, [
+    {
+      type: businessHolderType(reference.context),
+      id: reference.positionId,
+      assetIds: reference.assetIds,
+    },
+  ]);
 }
 
 /** Query exact saved positions; neither selection nor URL signing calls the mutation above. */

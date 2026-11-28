@@ -1,8 +1,11 @@
 import { recordGenerationCreationLog } from '../creation-log.ts';
 import type { Pool, PoolClient } from 'pg';
 import { createId } from '@mio/foundation/identifiers';
+import { utcISOString } from '@mio/foundation/time';
 import { GenerationError } from '../errors.ts';
 import { transaction } from '../transaction.ts';
+import { registerAssetHistory } from '../../asset-library/history.ts';
+import { handoffAssetBootstrap, lockAssetOwner } from '../../asset-library/references.ts';
 import type { VideoJobState } from './contracts.ts';
 import type {
   VideoExecution,
@@ -515,7 +518,8 @@ export class VideoExecutionStore {
           [row.id, index],
         );
         if (registered.rowCount) return 'registered';
-        if (output)
+        if (output) {
+          await lockAssetOwner(client, row.owner_id);
           await client.query(
             `INSERT INTO mio_assets
           (id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,
@@ -531,6 +535,7 @@ export class VideoExecutionStore {
               output.etag,
             ],
           );
+        }
         await client.query(
           `INSERT INTO mio_video_outputs
         (job_id,output_index,asset_id,phase,error_code,content_type,size_bytes,sha256,width,height,duration_ms,has_audio)
@@ -554,6 +559,31 @@ export class VideoExecutionStore {
             output?.hasAudio ?? null,
           ],
         );
+        if (output) {
+          await client.query(
+            `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+             VALUES($1,$2,'video_output',$3)`,
+            [row.owner_id, output.assetId, row.id],
+          );
+          await registerAssetHistory(client, {
+            ownerId: row.owner_id,
+            producerKind: 'video',
+            businessTaskId: row.id,
+            outputIndex: index,
+            assetId: output.assetId,
+            mediaType: 'video',
+            completedAt: utcISOString(),
+            outputKind: 'generation',
+            displayPrompt: row.command.request.parameters.prompt,
+            transcript: null,
+            sourceLabel: '生视频',
+            sourceSnapshot: { name: '视频生成', modelId: row.route_snapshot.modelId },
+            width: output.width,
+            height: output.height,
+            durationSeconds: output.durationMs / 1000,
+          });
+          await handoffAssetBootstrap(client, row.owner_id, [output.assetId]);
+        }
         if (row.checkpoint?.recoveryQuery?.refreshed?.[index] === 'pending')
           await client.query(
             `UPDATE mio_video_executions SET checkpoint=jsonb_set(checkpoint,

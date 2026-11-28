@@ -1,4 +1,5 @@
 import { createAudioCreationOutbox, enqueueAudioCreationLog } from './creation-outbox.ts';
+import { createAudioAssetOutbox, enqueueAudioAssetEvent } from './asset-outbox.ts';
 import { createId } from '@mio/foundation/identifiers';
 import { AudioError } from '../contracts.ts';
 import type {
@@ -126,6 +127,7 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
       );
     },
     creationOutbox: createAudioCreationOutbox(query),
+    assetOutbox: createAudioAssetOutbox(query),
     owned,
     request,
     create(
@@ -220,6 +222,17 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
             ],
           )
         ).rows[0]!;
+        if (kind === 'clone')
+          await enqueueAudioAssetEvent(
+            q,
+            {
+              ownerId: owner,
+              holders: [
+                { holderType: 'audio_job', holderId: id, assetIds: [input.sampleAssetId!] },
+              ],
+            },
+            id,
+          );
         return { created: true, job: row };
       });
     },
@@ -246,6 +259,9 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
                SELECT id FROM mio_audio_jobs WHERE status IN ('queued','materializing')
                AND (lease_until IS NULL OR lease_until<=now())
                AND (NOT cancel_requested OR status='materializing') AND error_code IS NULL AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=mio_audio_jobs.owner_id)
+               AND (kind<>'clone' OR EXISTS(
+                 SELECT 1 FROM mio_audio_asset_outbox admission
+                 WHERE admission.event_id=mio_audio_jobs.id AND admission.delivered_at IS NOT NULL))
                ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED
              ) RETURNING ${executionColumns}`,
             [createId()],
@@ -297,7 +313,12 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
       code: string | null,
     ) {
       await transaction(async (q) => {
-        const changed = await q<{ id: string }>(
+        const changed = await q<{
+          id: string;
+          kind: AudioOperation;
+          status: string;
+          upstream_voice_id: string | null;
+        }>(
           `UPDATE mio_audio_jobs SET status=CASE WHEN status='materializing' AND $3='unknown'
              THEN 'materializing' ELSE $3 END,
            error_code=CASE WHEN status='materializing' AND $3='unknown'
@@ -306,16 +327,18 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
             output_url=CASE WHEN $3='failed' THEN NULL ELSE output_url END,
             lease_id=NULL,lease_until=NULL,updated_at=now()
            WHERE id=$1 AND lease_id=$2 AND status NOT IN ('ready','failed','cancelled','unknown')
-           RETURNING id`,
+           RETURNING id,kind,status,upstream_voice_id`,
           [job.id, job.lease_id, status, code],
         );
-        if (changed.rowCount && status === 'failed') {
-          const definitive = await q(
-            `SELECT id FROM mio_audio_jobs WHERE id=$1 AND status='failed'
-             AND output_bytes IS NULL AND output_url IS NULL AND upstream_voice_id IS NULL`,
-            [job.id],
-          );
-          if (definitive.rowCount) await enqueueAudioCreationLog(q, job.id, 'failed');
+        const final = changed.rows[0];
+        if (final?.status === 'failed' && !final.upstream_voice_id) {
+          if (final.kind === 'clone')
+            await enqueueAudioAssetEvent(q, {
+              ownerId: job.owner_id,
+              holders: [{ holderType: 'audio_job', holderId: job.id, assetIds: [] }],
+            });
+          // The failed update above clears both output checkpoint columns atomically.
+          await enqueueAudioCreationLog(q, job.id, 'failed');
         }
       });
     },
@@ -339,22 +362,34 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
       return updated.rows[0] ?? owned(owner, id);
     },
     async cancel(owner: string, id: string) {
-      const finish = `(status='queued' OR
-        (status='materializing' AND lease_id IS NULL AND error_code IS NOT NULL))`;
-      const updated = await query<AudioJobViewRow>(
-        `UPDATE mio_audio_jobs SET cancel_requested=true,
-         status=CASE WHEN ${finish} THEN 'cancelled' ELSE status END,
-         output_bytes=CASE WHEN ${finish} THEN NULL ELSE output_bytes END,
-         output_url=CASE WHEN ${finish} THEN NULL ELSE output_url END,
-         lease_id=CASE WHEN ${finish} THEN NULL ELSE lease_id END,
-         lease_until=CASE WHEN ${finish} THEN NULL ELSE lease_until END,updated_at=now()
-         WHERE id=$1 AND owner_id=$2 AND status NOT IN ('ready','failed','cancelled')
-         AND (NOT cancel_requested OR
-           (status='materializing' AND lease_id IS NULL AND error_code IS NOT NULL))
-         RETURNING ${viewColumns}`,
-        [id, owner],
-      );
-      return updated.rows[0] ?? owned(owner, id);
+      return transaction(async (q) => {
+        const finish = `(status='queued' OR
+          (status='materializing' AND lease_id IS NULL AND error_code IS NOT NULL))`;
+        const updated = await q<AudioJobViewRow>(
+          `UPDATE mio_audio_jobs SET cancel_requested=true,
+           status=CASE WHEN ${finish} THEN 'cancelled' ELSE status END,
+           output_bytes=CASE WHEN ${finish} THEN NULL ELSE output_bytes END,
+           output_url=CASE WHEN ${finish} THEN NULL ELSE output_url END,
+           lease_id=CASE WHEN ${finish} THEN NULL ELSE lease_id END,
+           lease_until=CASE WHEN ${finish} THEN NULL ELSE lease_until END,updated_at=now()
+           WHERE id=$1 AND owner_id=$2 AND status NOT IN ('ready','failed','cancelled')
+           AND (NOT cancel_requested OR
+             (status='materializing' AND lease_id IS NULL AND error_code IS NOT NULL))
+           RETURNING ${viewColumns}`,
+          [id, owner],
+        );
+        const cancelled = updated.rows[0];
+        if (
+          cancelled?.kind === 'clone' &&
+          cancelled.status === 'cancelled' &&
+          !cancelled.upstream_confirmed
+        )
+          await enqueueAudioAssetEvent(q, {
+            ownerId: owner,
+            holders: [{ holderType: 'audio_job', holderId: id, assetIds: [] }],
+          });
+        return cancelled ?? owned(owner, id);
+      });
     },
     publish(job: AudioJobRow, inspection: AudioInspection) {
       return transaction((q) => publish(q, job, inspection));
@@ -420,12 +455,12 @@ async function publish(q: AudioQuery, job: AudioJobRow, inspection: AudioInspect
     voiceRef = voice.id;
   }
   const record = (
-    await q<{ id: string }>(
-      `INSERT INTO mio_audio_records(id,job_id,owner_id,asset_id,kind,text,parameters,voice_ref,voice_snapshot,model_ref,duration_ms,format)
-       VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9::jsonb,$10,$11,$12)
+    await q<{ id: string; completed_at: Date }>(
+      `INSERT INTO mio_audio_records(id,job_id,owner_id,asset_id,kind,text,parameters,voice_ref,voice_snapshot,model_ref,duration_ms,format,completed_at)
+       VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9::jsonb,$10,$11,$12,clock_timestamp())
        ON CONFLICT(job_id) DO UPDATE SET job_id=EXCLUDED.job_id
        WHERE mio_audio_records.owner_id=EXCLUDED.owner_id AND mio_audio_records.asset_id=EXCLUDED.asset_id
-       RETURNING id`,
+       RETURNING id,completed_at`,
       [
         createId(),
         job.id,
@@ -453,4 +488,38 @@ async function publish(q: AudioQuery, job: AudioJobRow, inspection: AudioInspect
     [job.id, job.lease_id, record.id, voiceRef, JSON.stringify(inspection)],
   );
   await enqueueAudioCreationLog(q, job.id, 'completed');
+  await enqueueAudioAssetEvent(q, {
+    ownerId: job.owner_id,
+    bootstrapAssetIds: [job.output_asset_id],
+    history: {
+      ownerId: job.owner_id,
+      producerKind: 'audio',
+      businessTaskId: job.id,
+      outputIndex: 0,
+      assetId: job.output_asset_id,
+      mediaType: 'audio',
+      completedAt: record.completed_at.toISOString(),
+      outputKind: 'generation',
+      displayPrompt: job.input.text,
+      transcript: job.input.text,
+      sourceLabel: job.kind === 'clone' ? '复刻试听' : '配音',
+      sourceSnapshot: { kind: job.kind, modelRef: job.input.modelRef, voiceRef },
+      width: null,
+      height: null,
+      durationSeconds: inspection.durationMs / 1000,
+    },
+    holders: [
+      { holderType: 'audio_record', holderId: record.id, assetIds: [job.output_asset_id] },
+      ...(job.kind === 'clone'
+        ? [
+            {
+              holderType: 'provider_voice' as const,
+              holderId: voiceRef!,
+              assetIds: [job.output_asset_id, job.input.sampleAssetId!],
+            },
+            { holderType: 'audio_job' as const, holderId: job.id, assetIds: [] },
+          ]
+        : []),
+    ],
+  });
 }

@@ -7,6 +7,7 @@ export const assetLibraryTables = [
   'mio_recycle_batches',
   'mio_recycle_members',
   'mio_asset_library_requests',
+  'mio_audio_asset_receipts',
 ] as const;
 
 /** Extension tables live beside mio_assets. Purged history retains its production identity only. */
@@ -67,6 +68,9 @@ CREATE TABLE IF NOT EXISTS mio_asset_library_requests (
   input jsonb NOT NULL, response jsonb NOT NULL,
   PRIMARY KEY(owner_id,scope,request_id)
 );
+CREATE TABLE IF NOT EXISTS mio_audio_asset_receipts (
+  owner_id text NOT NULL, event_id uuid NOT NULL, PRIMARY KEY(owner_id,event_id)
+);
 ${accountClosureSchemaSQL(assetLibraryTables.map((table) => [table, 'owner_id']))}
 `;
 
@@ -83,6 +87,7 @@ export async function checkAssetLibrarySchema(pool: Pick<Pool, 'query'>): Promis
   await pool.query(
     'SELECT owner_id,scope,request_id,input,response FROM mio_asset_library_requests LIMIT 0',
   );
+  await pool.query('SELECT owner_id,event_id FROM mio_audio_asset_receipts LIMIT 0');
   const fences = await pool.query<{ count: string }>(
     `SELECT count(*) FROM pg_trigger WHERE NOT tgisinternal AND tgenabled='O'
       AND tgname='mio_closed_account_write' AND tgrelid=ANY($1::regclass[])`,

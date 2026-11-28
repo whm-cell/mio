@@ -112,7 +112,9 @@ CREATE OR REPLACE TRIGGER mio_storage_asset_changed
 DO $$ BEGIN
   IF to_regclass('mio_media_files') IS NOT NULL THEN
     EXECUTE 'UPDATE mio_assets a SET storage_class=''internal'' FROM mio_media_files f
-      WHERE f.asset_id=a.id AND f.role IN (''preview'',''poster'',''hls'',''segment'')
+      JOIN mio_media_jobs j ON j.id=f.job_id
+      WHERE f.asset_id=a.id AND (f.role IN (''preview'',''poster'',''hls'')
+        OR (f.role=''segment'' AND j.operation<>''video.split''))
         AND a.storage_class<>''internal''';
   END IF;
 END $$;

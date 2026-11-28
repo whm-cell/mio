@@ -1,6 +1,9 @@
 import { creationLogSchemaSQL, checkCreationLogSchema } from '../notifications/creation-schema.ts';
 import type { Pool } from 'pg';
 import { accountClosureSchemaSQL } from '../account-deletion/domain-schema.ts';
+import { checkAssetLibrarySchema } from '../asset-library/schema.ts';
+import { checkStorageSchema } from '../assets/storage-schema.ts';
+import { checkAssetGcSchema } from '../assets/gc-schema.ts';
 
 /** The media database is retained; this migration never rebuilds jobs or assets. */
 export const generationSchemaSQL = `${creationLogSchemaSQL}
@@ -120,6 +123,9 @@ ${accountClosureSchemaSQL([
 
 export async function checkGenerationSchema(database: Pick<Pool, 'query'>): Promise<void> {
   await checkCreationLogSchema(database);
+  await checkStorageSchema(database);
+  await checkAssetGcSchema(database);
+  await checkAssetLibrarySchema(database);
   await database.query('SELECT asset_kind FROM mio_assets LIMIT 0');
   await database.query(
     'SELECT id,owner_id,request_id,input_hash,command,admitted,error_code,state,created_at,active_recovery_id,active_recovery_seq,upstream_task_id,query_attempt,async_max_queries,async_deadline,next_query_at,route_snapshot FROM mio_image_jobs LIMIT 0',

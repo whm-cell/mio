@@ -270,9 +270,16 @@ export function createAudioJobService(
         const name = audioText(body.name, 100, 1000);
         const text = audioText(body.auditionText, 1000);
         const hash = digest('clone', body);
-        const replay = (row: RequestRow) => {
+        const replay = async (row: RequestRow, created = false) => {
           if (row.digest !== hash) throw new AudioError(409, 'REQUEST_CONFLICT');
-          return { created: false, job: view(row) };
+          if (row.status === 'queued')
+            await store.assetOutbox
+              .admit(row.id, (id, event) => assets.applyAudioAssetEvent(id, event))
+              .catch(() => {
+                throw new AudioError(503, 'AUDIO_STORAGE_UNAVAILABLE');
+              });
+          void poll();
+          return { created, job: view(row) };
         };
         const prior = await store.request(actor.userId, requestId);
         if (prior) return replay(prior);
@@ -311,9 +318,7 @@ export function createAudioJobService(
           },
           admission,
         );
-        if (!result.created) return replay(result.job);
-        void poll();
-        return { created: true, job: view(result.job) };
+        return replay(result.job, result.created);
       });
     },
     get(actor: { userId: string }, id: string) {

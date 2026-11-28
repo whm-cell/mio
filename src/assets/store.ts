@@ -4,6 +4,13 @@ import { Pool } from 'pg';
 import { checkAssetSchema } from './schema.ts';
 import { AssetError } from './contracts.ts';
 import { mediaHlsPath } from '../compute/media/hls.ts';
+import type { AudioAssetEvent } from '../asset-library/contracts.ts';
+import { registerAssetHistory } from '../asset-library/history.ts';
+import {
+  handoffAssetBootstrap,
+  lockAssetOwner,
+  replaceAssetHolders,
+} from '../asset-library/references.ts';
 
 const log = createLogger('app', 'asset-store');
 
@@ -173,6 +180,55 @@ export class AssetStore {
       ],
     );
     if (!result.rowCount) throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+  }
+
+  /** One-way audio outbox consumer: receipt, history and holder transfer commit together. */
+  async applyAudioAssetEvent(eventId: string, event: AudioAssetEvent): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended('mio:closed-account:'||$1,0))",
+        [event.ownerId],
+      );
+      if (
+        (await client.query('SELECT 1 FROM mio_closed_accounts WHERE user_id=$1', [event.ownerId]))
+          .rowCount
+      ) {
+        // Acknowledging an event for a closed account must not recreate even its usage row.
+        await client.query('COMMIT');
+        return;
+      }
+      await lockAssetOwner(client, event.ownerId);
+      const receipt = await client.query(
+        `INSERT INTO mio_audio_asset_receipts(owner_id,event_id) VALUES($1,$2)
+          ON CONFLICT DO NOTHING RETURNING event_id`,
+        [event.ownerId, eventId],
+      );
+      if (receipt.rowCount) {
+        await replaceAssetHolders(
+          client,
+          event.ownerId,
+          event.holders.map((holder) => ({
+            type: holder.holderType,
+            id: holder.holderId,
+            assetIds: holder.assetIds,
+          })),
+        );
+        if (event.history) await registerAssetHistory(client, event.history);
+        const bootstrapIds = [
+          ...(event.history ? [event.history.assetId] : []),
+          ...(event.bootstrapAssetIds ?? []),
+        ];
+        if (bootstrapIds.length) await handoffAssetBootstrap(client, event.ownerId, bootstrapIds);
+      }
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   /** Publish the immutable first-frame result only while the same owned original remains ready. */

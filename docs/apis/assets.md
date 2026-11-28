@@ -32,9 +32,9 @@ AssetView 是 `{assetId,status,filename,contentType,size,createdAt,downloadUrl?,
 
 GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库、不加行锁、不扫描资产或跨表实时去重。新账号返回零用量而不建行，查询失败不返回假零。管理配额和阈值由装配层传入只读短快照，多实例遵循管理域至多 5 秒的快照有效期。查询同一快照中的媒体策略投影并核对配置版本及生效值；不一致时只读返回 `503 STORAGE_UNAVAILABLE`，不提前展示计量触发器尚未采用的新版本提醒。管理保存结果以管理库事务为准，已提交后的媒体投影同步失败记录日志并由现有后台恢复，不把已成功保存误报为失败。
 
-媒体库中的 `mio_asset_holders(owner_id,asset_id,holder_type,holder_id)` 按实际持有位置保存可扩展引用，使用库内 `(owner_id,asset_id)` 外键约束归属。`mio_storage_objects` 按 `(owner_id,object_key)` 物化去重，用户汇总保存字节数、底层对象数、`waterline_epoch`、确认版本和计算时间。ready 上传及图片／视频／音频成品登记自动建立 `asset` 持有；头像、DSH 当前持久模型表面的非 offloaded 视觉输入／工具图片、本地非 deleted 素材的 `source_asset_id` 分别建立持有。内部 preview、poster、HLS 清单／分片、staging、未完成上传和仅供应商托管的对象不计。目录副本、作品和回收站可作为独立持有方复用对象，只计一次，最后一处有效持有释放才扣减。完整目录库与正式媒体物理 GC 不在本单元内实施。
+媒体库中的 `mio_asset_holders(owner_id,asset_id,holder_type,holder_id)` 按实际持有位置保存可扩展引用，使用库内 `(owner_id,asset_id)` 外键约束归属。`mio_storage_objects` 按 `(owner_id,object_key)` 物化去重，用户汇总保存字节数、底层对象数、`waterline_epoch`、确认版本和计算时间。ready 上传及成品登记先建立 `asset` 引导持有；已接入生产者在历史和独立任务输入／结果持有安装后交接成品引导持有，上传输入仍保留原上传保护。头像、未归档对话的持久视觉／媒体工具输入输出与冻结复刻样本、本地非 deleted 素材的 `source_asset_id` 各有独立持有；对话 offload 或压缩不释放仍可重开的持久历史引用。内部 preview、poster、HLS 清单／分片、staging、未完成上传和仅供应商托管的对象不计；`video.split` 独立 MP4 片段不当作内部 HLS 分片。目录副本、作品和回收站可作为独立持有方复用对象，只计一次，最后一处有效持有释放才扣减。完整目录库与正式媒体物理 GC 不在本单元内实施。
 
-资产及本地素材变更在媒体库同事务维护计量。跨认证／对话库通过装配层读取回调同步持有，不建立跨库外键或事务。头像提交后的同步失败不阻断读取、仅改昵称或清空头像；后台恢复已提交事实。DSH 读取复用当前持久模型表面，包含工具图片和分叉，不从历史文本猜测引用。周期对账按账号主键分页，每批至多 10 个账号；源读取失败保留已有持有。策略投影每秒独立刷新，不被某个账号的慢对账阻塞，关闭时等待两类在途工作。后台修复与扫描不进入 GET 路径。
+资产及本地素材变更在媒体库同事务维护计量。跨认证／对话库通过装配层读取回调同步持有，不建立跨库外键或事务。头像提交后的同步失败不阻断读取、仅改昵称或清空头像；后台恢复已提交事实。对话持有读取完整持久事件中的图片附件、经既有解析器识别的图片／视频／音频任务卡与成功工具输入，以及对话库冻结的样本字段，不从用户文本或任意 JSON 猜测引用；归档主动释放，分叉在 ready 前安装目标引用。周期对账按账号主键分页，每批至多 10 个账号；源读取失败保留已有持有。策略投影每秒独立刷新，不被某个账号的慢对账阻塞，关闭时等待两类在途工作。后台修复与扫描不进入 GET 路径。
 
 资产持有变更或后台对账导致任一下降（`full → warning`、`full → safe`、`warning → safe`）时推进持久化 `waterline_epoch`。`reminderVersion=storage:v1:{status}:{configRevision}:{waterlineEpoch}`，由三者确定性生成。仅 warning/full 且当前版本未确认时 `thresholdReminderPending=true`，满额提醒优先。相同区域内刷新、清理或保存同值配置不重复提醒；实际配置变化或降级后再次升入提醒／满额时产生新版本。
 
@@ -103,6 +103,10 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 预览结构为 `{originalUrl,downloadUrl,thumbnailUrl,posterUrl,previewVideoUrl,hlsUrl,width,height,durationSeconds,transcript,expiresIn:300}`。原件地址为 inline，下载地址为 attachment 并使用逻辑名称；派生预览各自独立，不存在时为 null，不以原件冒充缩略图。`hlsUrl` 仅在当前计算配置启用、私有 HLS 播放入口已注册时返回并重新鉴权；计算关闭时为 null，已登记封面和预览视频的直接 COS 签名仍可用；其余为私有 COS 短期签名。缺失元数据为 null，合法 `durationSeconds=0` 保留。派生未完成或失败不影响原件可用和下载。
 
 历史只读，不提供改名。未沿用业务命名时，名称为 `<displayPrompt前4个有效字符>_<YYYYMMDD>_<序号>.<ext>`：有效字符取 Unicode 字母/数字（含汉字），忽略空白、控制符、路径分隔符和纯符号；空提示词或无有效字符用生产域来源简称。日期取实际完成时间的 UTC+8 自然日，序号按本人当日从 1 原子递增。二次编辑/导出固定 `displayPrompt=null`，配音另保留 transcript；不登记私有入模词 providerPrompt。
+
+图片／视频在已核验对象并确认单个 ready 输出的既有媒体库事务中登记历史；部分成功逐输出保留，后续失败不撤销已确认结果。单路视频转码和通用媒体的独立结果（裁剪、抽帧、分段、混剪、配音渲染及导出）沿同一确认事务登记，保留原输出序号。`video.derivatives`、探测、场景检测、波形与无新结果的参考准备不登记；内部预览、封面和 HLS 不混入历史。失败／取消／文本输出不登记。生产身份 `(ownerId,producerKind,businessTaskId,outputIndex)` 重放返回原行，已回收或 purged 的历史不复活，不重分配名称或完成时间。
+
+音频发布在 providers 库的记录确认事务内保存真实 `completed_at` 和单向资产 outbox；媒体库独立事务原子提交 event_id 回执、音频历史（含 transcript）及记录／音色／在途样本持有。媒体保护投递不采用通知 TTL 或死信丢弃，未确认事件保持可重试；同账号按持久序号投递替换，克隆样本 pin 确认前任务不可执行。试听导入只同步音色持有，不生成历史。关闭账号事件直接确认但不重建媒体行；存量音频只回填真实持有，不推测旧完成时间或补造生成历史。
 
 ## POST /api/v1/asset-history/deletions
 

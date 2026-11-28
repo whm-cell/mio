@@ -202,6 +202,7 @@ async function fixture() {
         owned: (id, owner) => assets.owned(id, owner),
         checkAudioPublicationIdentity: (input) => assets.checkAudioPublicationIdentity(input),
         publishAudio,
+        applyAudioAssetEvent: (id, event) => assets.applyAudioAssetEvent(id, event),
       },
       { submit, download, pollMs: 5 },
     );

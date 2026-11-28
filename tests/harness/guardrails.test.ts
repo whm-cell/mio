@@ -836,6 +836,26 @@ it('keeps service tooling access to generation contracts exact in the checked-in
   }
 });
 
+it('allows the exact audio outbox bridge for preview import tooling without opening adjacent business modules', async () => {
+  const importer = 'scripts/service/voice-preview-migration.ts';
+  const root = await fixture({
+    [importer]: "import '../../src/audio/jobs/asset-outbox.ts';",
+    'src/audio/jobs/asset-outbox.ts': 'export const bridge = 1;',
+    'src/audio/jobs/service.ts': 'export const service = 1;',
+    'src/audio/jobs/creation-outbox.ts': 'export const notifications = 1;',
+  });
+  const config = legacyHarness();
+  config.developmentDependencies = (await loadConfig(project)).developmentDependencies;
+  await writeFile(join(root, 'harness.config.json'), JSON.stringify(config));
+  const allowed = await check(root);
+  expect(allowed.status, allowed.output).toBe(0);
+  for (const path of ['src/audio/jobs/service.ts', 'src/audio/jobs/creation-outbox.ts']) {
+    await writeFile(join(root, importer), "import '../../" + path + "';");
+    const forbidden = await check(root);
+    expect(forbidden.output).toContain('DEVELOPMENT_DEPENDENCY ' + importer + ': ' + path);
+  }
+});
+
 it('checks aliases and dynamic targets across development boundaries, and includes development cycles', async () => {
   const root = await fixture({
     // Keep resolution independent of the enclosing worktree's package type.

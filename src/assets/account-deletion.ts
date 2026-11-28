@@ -33,6 +33,11 @@ export function releaseDeletedAccountHolds(store: AccountDomainStore, owner: str
       [owner],
     );
     await client.query(
+      `DELETE FROM mio_audio_asset_receipts WHERE ctid IN
+        (SELECT ctid FROM mio_audio_asset_receipts WHERE owner_id=$1 LIMIT 100)`,
+      [owner],
+    );
+    await client.query(
       `DELETE FROM mio_asset_holders WHERE ctid IN
       (SELECT ctid FROM mio_asset_holders WHERE owner_id=$1 LIMIT 100)`,
       [owner],
@@ -45,7 +50,8 @@ export function releaseDeletedAccountHolds(store: AccountDomainStore, owner: str
             +(SELECT count(*) FROM mio_recycle_members WHERE owner_id=$1)
             +(SELECT count(*) FROM mio_recycle_batches WHERE owner_id=$1)
             +(SELECT count(*) FROM mio_asset_name_counters WHERE owner_id=$1)
-            +(SELECT count(*) FROM mio_asset_library_requests WHERE owner_id=$1) AS count`,
+            +(SELECT count(*) FROM mio_asset_library_requests WHERE owner_id=$1)
+            +(SELECT count(*) FROM mio_audio_asset_receipts WHERE owner_id=$1) AS count`,
           [owner],
         )
       ).rows[0]!.count,

@@ -6,13 +6,13 @@
 
 [认证服务](../../src/auth/service.ts)、[对话存储](../../src/conversations/store.ts)、[供应商存储](../../src/providers/store.ts)、[资产存储](../../src/assets/store.ts)、[计算任务存储](../../src/compute/transcode/store.ts)、[素材存储](../../src/materials/store.ts)和[图片生成存储](../../src/generations/image/store.ts)各持有自己的池，装配由[插件入口](../../src/plugin.ts)负责。对话的专用租约连接及各域显式迁移见业务规范；没有共享认证内部池或通用数据层。资产迁移由 `pnpm assets:migrate --apply` 显式执行，只读取资产数据库 URL，不连接 COS。计算任务使用同一媒体数据库的独立池，先执行资产迁移，再执行 `pnpm compute:migrate --apply`；增量迁移保留已有资产并允许结果资产没有 staging 对象。任务与待发布命令在一个事务中写入，结果事件去重、结果资产及任务终态也在一个事务中提交；消息 broker 与 COS 不在该事务中。图片生成独立执行 `pnpm generations:migrate --apply`，增量复用 `mio_image_jobs`、`mio_image_outputs` 并增加 A 内部执行记录；没有 A 执行行的旧任务不会重新提交。A 通过原子认领和短事务持久化提交意图、查询预算及文件检查点，外部网络请求不持长事务，图片不写入 MQ。单 A 的执行器锁只防止同库重复启动，不提供多副本接管保证。
 
-统一资产库 [存储入口](../../src/asset-library/store.ts) 同驻 `MIO_ASSETS_DATABASE_URL`，独立池最多 5 连接，连接/语句等待 5 秒、查询读取等待 8 秒。`assets:migrate --apply` 在原有迁移事务中安装历史、按日命名计数、回收批次/冻结成员和幂等请求五张扩展表及账号关闭栅栏，不改 `mio_assets` 核心列或通用 1 GiB 上限。启动只读检查结构、栅栏和开放根唯一索引；不自动建表、回填或修复。
+统一资产库 [存储入口](../../src/asset-library/store.ts) 同驻 `MIO_ASSETS_DATABASE_URL`，独立池最多 5 连接，连接/语句等待 5 秒、查询读取等待 8 秒。`assets:migrate --apply` 在原有迁移事务中安装历史、按日命名计数、回收批次/冻结成员、幂等请求及音频资产事件回执扩展表与账号关闭栅栏，不改 `mio_assets` 核心列或通用 1 GiB 上限。图片／视频与计算域启动同时核对历史、计量和 GC 结构；启动只读检查，不自动建表、回填或修复。
 
 历史使用 `(owner_id,producer_kind,business_task_id,output_index)` 唯一键和同一行 `active/recycled/purged` 生命周期，不增加历史 revision 或第二套输出/墓碑表。在线登记必须传真实完成时间；列可空仅供旧库迁移，列表按 `completed_at DESC NULLS LAST,history_seq DESC` 保留微秒分页。来源快照与业务存活无内连接依赖；`purged` 不建立持有，资产关联允许物理删除时置空，不阻止最后引用解除后的 GC。
 
 同库业务通过 [引用原语](../../src/asset-library/references.ts) 直接传入调用方 `PoolClient`，在已核实账号、上下文与具体业务位置的事务中登记/替换/释放 `mio_asset_holders`，按 `canvas:<canvasId>` 或 `drama_project:<projectId>` 的类型和独立位置 ID 区分所有保留版本。先加新持有再移除旧持有，失败随所属业务回滚；不改其他位置，也不因解析或预览建持有。历史删除原子转交 `history` 到 `recycle_batch` 持有。显式引导持有交接仅由接入完成的生产方调用：全部真实持有已安装后才能移除该资产的 `asset` 引导持有；未接入旧消费者继续保留既有保护，删除历史不擅自代其释放。
 
-上述事务先取得账号关闭共享栅栏及计量账号行锁，再取得所需资产行与精确 COS 键的 GC 锁；素材登记、状态结算、同步、删除与恢复等会触发本地素材持有变更的短事务也复用同一账号计量锁，在组/素材行及 GC 锁之前取得，避免历史回收与素材持有写入交叉等待。组内仍保持组 → 操作 → 素材的原有次序，不用失败重试绕过锁顺序。保留计量触发器和 `mio_gc_live_key` 防护，被认领资产统一拒绝为 404。注销在原有 assets 域分批删除历史和冻结成员，再删除不再有子项的批次，以及命名计数、幂等回执和全部持有；每表每轮最多 100，剩余数包含全部五张表，未收敛不推进正式对象清理。
+上述事务先取得账号关闭共享栅栏及计量账号行锁，再取得所需资产行与精确 COS 键的 GC 锁；素材登记、状态结算、同步、删除与恢复等会触发本地素材持有变更的短事务也复用同一账号计量锁，在组/素材行及 GC 锁之前取得，避免历史回收与素材持有写入交叉等待。组内仍保持组 → 操作 → 素材的原有次序，不用失败重试绕过锁顺序。保留计量触发器和 `mio_gc_live_key` 防护，被认领资产统一拒绝为 404。注销在原有 assets 域分批删除历史和冻结成员，再删除不再有子项的批次，以及命名计数、幂等请求、音频资产事件回执和全部持有；每表每轮最多 100，剩余数包含全部扩展表，未收敛不推进正式对象清理。providers 域同样分批清除音频资产 outbox，媒体回执不建立跨库外键。
 
 素材库在同一 `MIO_ASSETS_DATABASE_URL` 独立持最多 5 个连接，连接与语句等待各 5 秒，查询读取等待 8 秒。先迁移 assets，再显式 `pnpm materials:migrate --apply`；管理/登记三表为 groups/materials/operations，不变更 mio_assets 核心列、不建跨供应商或认证库外键。启动只读核验列与确切全局部分唯一索引；现行素材状态、墓碑、租约和恢复见[素材 HTTP](../apis/materials.md)。网络在短事务外，迟到同步/刷新及操作终态在同一事务按当前租约和生命周期提交。
 

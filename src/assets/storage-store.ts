@@ -4,6 +4,7 @@ import { createLogger } from '@mio/foundation/logging';
 import { checkStorageSchema } from './storage-schema.ts';
 import { storageReminderVersion, storageStatus, StorageError } from './storage.ts';
 import type { StorageHolder, StoragePolicy, StorageUsage } from './storage.ts';
+import { lockAssetOwner, replaceAssetHolders } from '../asset-library/references.ts';
 
 const log = createLogger('app', 'storage-accounting');
 interface UsageRow {
@@ -89,11 +90,7 @@ export class StorageAccounting {
     }
     try {
       await client.query('BEGIN');
-      await client.query(
-        'INSERT INTO mio_storage_usage(owner_id) VALUES($1) ON CONFLICT DO NOTHING',
-        [owner],
-      );
-      await client.query('SELECT 1 FROM mio_storage_usage WHERE owner_id=$1 FOR UPDATE', [owner]);
+      await lockAssetOwner(client, owner);
       const result = await work(client);
       await client.query('COMMIT');
       return result;
@@ -106,26 +103,6 @@ export class StorageAccounting {
     }
   }
 
-  private async replace(client: PoolClient, owner: string, holder: StorageHolder) {
-    const ids = [...new Set(holder.assetIds)];
-    const assets = await client.query(
-      `SELECT id FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND state='ready'`,
-      [owner, ids],
-    );
-    if (assets.rowCount !== ids.length) throw new StorageError(404, 'ASSET_NOT_FOUND');
-    // Add before removing: replacing a location with another alias cannot momentarily release both.
-    await client.query(
-      `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
-       SELECT $1,id,$3,$4 FROM unnest($2::uuid[]) AS id ON CONFLICT DO NOTHING`,
-      [owner, ids, holder.type, holder.id],
-    );
-    await client.query(
-      `DELETE FROM mio_asset_holders WHERE owner_id=$1 AND holder_type=$2 AND holder_id=$3
-         AND NOT(asset_id=ANY($4::uuid[]))`,
-      [owner, holder.type, holder.id, ids],
-    );
-  }
-
   /** Trusted consumer bridge. No caller-supplied owner or holder IDs reach an HTTP route. */
   async replaceHolder(
     owner: string,
@@ -133,7 +110,7 @@ export class StorageAccounting {
   ): Promise<void> {
     await this.updatePolicy();
     await this.transaction(owner, async (client) =>
-      this.replace(client, owner, typeof holder === 'function' ? await holder() : holder),
+      replaceAssetHolders(client, owner, [typeof holder === 'function' ? await holder() : holder]),
     );
   }
 
@@ -151,8 +128,8 @@ export class StorageAccounting {
         const holders = await source.read(owner);
         for (const holder of holders) {
           if (holder.type !== source.type) throw new Error('STORAGE_HOLDER_SOURCE_INVALID');
-          await this.replace(client, owner, holder);
         }
+        await replaceAssetHolders(client, owner, holders);
         await client.query(
           `DELETE FROM mio_asset_holders WHERE owner_id=$1 AND holder_type=$2 AND NOT(holder_id=ANY($3::text[]))`,
           [owner, source.type, holders.map((holder) => holder.id)],

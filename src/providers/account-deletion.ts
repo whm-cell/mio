@@ -52,6 +52,11 @@ export async function deleteProviderAccount(
       jobs.map((row) => row.output_key),
     );
   return store.batch(userId, 'providers', async (client) => {
+    await client.query(
+      `DELETE FROM mio_audio_asset_outbox WHERE ctid IN
+       (SELECT ctid FROM mio_audio_asset_outbox WHERE owner_id=$1 LIMIT 100)`,
+      [userId],
+    );
     const ids = jobs.map((row) => row.id);
     await client.query('DELETE FROM mio_audio_records WHERE job_id=ANY($1::uuid[])', [ids]);
     await client.query('DELETE FROM mio_audio_jobs WHERE owner_id=$1 AND id=ANY($2::uuid[])', [
@@ -94,6 +99,7 @@ export async function deleteProviderAccount(
       await client.query<{ remaining: number }>(
         `SELECT (
       (SELECT count(*) FROM mio_audio_jobs WHERE owner_id=$1)+
+      (SELECT count(*) FROM mio_audio_asset_outbox WHERE owner_id=$1)+
       (SELECT count(*) FROM mio_provider_configs WHERE owner_id=$1))::integer AS remaining`,
         [userId],
       )

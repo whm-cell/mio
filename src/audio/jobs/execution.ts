@@ -21,7 +21,11 @@ export interface AudioInspector {
 
 export type AudioAssets = Pick<
   AssetStore,
-  'owned' | 'publishAudio' | 'checkAudioPublicationIdentity' | 'rememberObject'
+  | 'owned'
+  | 'publishAudio'
+  | 'checkAudioPublicationIdentity'
+  | 'rememberObject'
+  | 'applyAudioAssetEvent'
 >;
 
 async function materialize(

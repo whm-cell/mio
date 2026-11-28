@@ -4,6 +4,7 @@ import { createId } from '@mio/foundation/identifiers';
 import { GenerationError } from '../errors.ts';
 import { transaction } from '../transaction.ts';
 import { VideoExecutionStore } from './execution-store.ts';
+import { replaceAssetHolders } from '../../asset-library/references.ts';
 import {
   hasVideoResultUrl,
   VIDEO_EXECUTOR_QUERY_INTERVAL_MS,
@@ -207,6 +208,13 @@ export class VideoGenerationStore {
           "INSERT INTO mio_video_executions(job_id,phase,snapshot) VALUES($1,'ready',$2)",
           [jobId, JSON.stringify(snapshot)],
         );
+        const inputIds = command.inputSnapshot.map((input) => input.assetId);
+        if (inputIds.length) {
+          signal?.throwIfAborted();
+          await replaceAssetHolders(client, ownerId, [
+            { type: 'video_input', id: jobId, assetIds: inputIds },
+          ]);
+        }
         return { jobId, created: true };
       },
       signal,

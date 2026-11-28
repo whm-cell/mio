@@ -259,6 +259,7 @@ it.each(['uppercase', 'compact', 'braced'] as const)(
 
 it('keeps native rename, activity projection, settlement and archive in the same order', async () => {
   const id = await ready();
+  const activityTime = (await store.owned(actor, id)).created_at.getTime() + 1000;
   await store.receive(actor, id, 'turn', 'digest', async () => undefined);
   const entered = gate();
   const release = gate();
@@ -272,9 +273,7 @@ it('keeps native rename, activity projection, settlement and archive in the same
     }),
   );
   await entered.promise;
-  const activity = track(
-    store.inputAdmitted(id, 'turn', Date.parse('2026-11-28T00:00:00Z'), 'Auto'),
-  );
+  const activity = track(store.inputAdmitted(id, 'turn', activityTime, 'Auto'));
   const finish = track(store.finish(id, 'turn', 'completed'));
   const secondNative = vi.fn(async () => {
     nativeTitles.push('Second');
@@ -292,7 +291,7 @@ it('keeps native rename, activity projection, settlement and archive in the same
     title: 'Second',
     title_pinned: true,
     active_request: null,
-    updated_at: new Date('2026-11-28T00:00:00Z'),
+    updated_at: new Date(activityTime),
     archived_at: expect.any(Date),
   });
   expect(await store.request(actor, id, 'turn')).toMatchObject({ status: 'completed' });

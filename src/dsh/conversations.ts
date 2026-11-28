@@ -18,6 +18,8 @@ import type { Session, SessionEvent, SessionSeq, TurnEndReason } from '@deepseek
 import { normalizeSessionTitle } from '@deepseek-ai/dsh-session-title';
 import { PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { isUuidV4 } from '@mio/foundation/identifiers';
+import { isPlainJsonRecord } from '@deepseek-ai/dsh-tools';
 import type { ConversationConfig } from '../conversations/config.ts';
 import {
   ConversationError,
@@ -244,14 +246,47 @@ export function createDshConversationEngine(
       });
     },
     async retainedAssetIds(id) {
-      const view = await ctx.mioKernel.readPersistedView(id);
+      // The complete persisted history remains reopenable after context compaction or image offload.
+      const { events } = await ctx.mioKernel.readPersistedHistory(id);
       const ids = new Set<string>();
-      for (const message of view.deriveMessages()) {
-        for (const block of message.content) {
-          if (block.type !== 'image' || block.offloaded === true) continue;
+      const calls = new Map<string, SessionEvent<'tool/call'>['data']>();
+      for (const event of events) {
+        if (event.type === 'tool/call') {
+          if (event.data.name === 'inspect_image_asset' || event.data.name === 'submit_image_job')
+            calls.set(event.data.callId, event.data);
+          continue;
+        }
+        const content =
+          event.type === 'user/message' && event.data.source.kind === 'user'
+            ? event.data.content
+            : event.type === 'tool/result' && !event.data.message.isError
+              ? event.data.message.content
+              : [];
+        for (const block of content) {
+          if (block.type !== 'image') continue;
           const assetId = conversationImageAssetId(String(block.attachment.attachmentId));
           if (assetId) ids.add(assetId);
         }
+        if (event.type !== 'tool/result') continue;
+        const call = calls.get(event.data.message.toolCallId);
+        calls.delete(event.data.message.toolCallId);
+        if (event.data.message.isError || !isAppendSurfaceEvent(event)) continue;
+        const card =
+          parseImageJobPresentationMeta(event.data.meta) ??
+          parseAudioJobPresentationMeta(event.data.meta);
+        for (const assetId of card?.job.assetIds ?? []) ids.add(assetId);
+        const video = parseVideoJobPresentationMeta(event.data.meta);
+        for (const output of video?.job.outputs ?? []) if (output.assetId) ids.add(output.assetId);
+        if (!call) continue;
+        // Only a successful owner-authorized tool invocation can establish input references.
+        const args: unknown = JSON.parse(call.arguments);
+        if (!isPlainJsonRecord(args)) continue;
+        const inputs =
+          call.name === 'inspect_image_asset'
+            ? [args.assetId]
+            : [...(Array.isArray(args.imageAssetIds) ? args.imageAssetIds : []), args.maskAssetId];
+        for (const assetId of inputs)
+          if (typeof assetId === 'string' && isUuidV4(assetId)) ids.add(assetId);
       }
       return [...ids];
     },

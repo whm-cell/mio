@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS mio_audio_records (
  created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS mio_audio_records_owner ON mio_audio_records(owner_id,created_at DESC,id DESC);
+-- Legacy records have no asserted completion time; only new verified publications fill this column.
+ALTER TABLE mio_audio_records ADD COLUMN IF NOT EXISTS completed_at timestamptz;
 CREATE TABLE IF NOT EXISTS mio_audio_creation_outbox (
  event_id uuid PRIMARY KEY, owner_id text NOT NULL,
  job_id uuid NOT NULL REFERENCES mio_audio_jobs(id) ON DELETE CASCADE,
@@ -37,12 +39,49 @@ CREATE TABLE IF NOT EXISTS mio_audio_creation_outbox (
 );
 CREATE INDEX IF NOT EXISTS mio_audio_creation_outbox_pending
  ON mio_audio_creation_outbox(occurred_at,event_id) WHERE delivered_at IS NULL AND dead_lettered_at IS NULL;
+CREATE TABLE IF NOT EXISTS mio_audio_asset_outbox (
+ event_id uuid PRIMARY KEY, event_seq bigserial NOT NULL UNIQUE, owner_id text NOT NULL,
+ payload jsonb NOT NULL CHECK(jsonb_typeof(payload)='object'),
+ next_attempt_at timestamptz NOT NULL DEFAULT now(),
+ lease_id uuid, lease_until timestamptz, delivered_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS mio_audio_asset_outbox_pending
+ ON mio_audio_asset_outbox(owner_id,event_seq) WHERE delivered_at IS NULL;
 
 ${accountClosureSchemaSQL([
   ['mio_audio_jobs', 'owner_id'],
   ['mio_audio_records', 'owner_id'],
   ['mio_audio_creation_outbox', 'owner_id'],
-])}`;
+  ['mio_audio_asset_outbox', 'owner_id'],
+])}
+-- Protect existing provider-local facts without inventing legacy production history or timestamps.
+-- Stable identities preserve acknowledgement across migration reruns; live replacements use new events.
+INSERT INTO mio_audio_asset_outbox(event_id,owner_id,payload)
+ SELECT j.id,j.owner_id,jsonb_build_object('ownerId',j.owner_id,'holders',jsonb_build_array(
+   jsonb_build_object('holderType','audio_job','holderId',j.id,'assetIds',jsonb_build_array(j.input->>'sampleAssetId'))))
+ FROM mio_audio_jobs j WHERE j.kind='clone' AND j.input->>'sampleAssetId' IS NOT NULL
+ AND (j.status IN ('queued','submitted','unknown','materializing')
+   OR (j.status IN ('failed','cancelled') AND j.upstream_voice_id IS NOT NULL))
+ AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=j.owner_id)
+ ORDER BY j.created_at,j.id ON CONFLICT(event_id) DO NOTHING;
+INSERT INTO mio_audio_asset_outbox(event_id,owner_id,payload)
+ SELECT md5('mio:audio-record-holder:'||r.id::text)::uuid,r.owner_id,
+   jsonb_build_object('ownerId',r.owner_id,'holders',jsonb_build_array(
+     jsonb_build_object('holderType','audio_record','holderId',r.id,'assetIds',jsonb_build_array(r.asset_id))))
+ FROM mio_audio_records r WHERE r.completed_at IS NULL
+ AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=r.owner_id)
+ ORDER BY r.created_at,r.id ON CONFLICT(event_id) DO NOTHING;
+INSERT INTO mio_audio_asset_outbox(event_id,owner_id,payload)
+ SELECT md5('mio:audio-voice-holder:'||v.id::text)::uuid,p.owner_id,
+   jsonb_build_object('ownerId',p.owner_id,'bootstrapAssetIds',
+     to_jsonb(array_remove(ARRAY[v.preview_asset_id::text],NULL)),'holders',jsonb_build_array(
+     jsonb_build_object('holderType','provider_voice','holderId',v.id,'assetIds',
+       to_jsonb(array_remove(ARRAY[v.preview_asset_id::text,j.input->>'sampleAssetId'],NULL)))))
+ FROM mio_provider_voices v JOIN mio_provider_configs p ON p.id=v.provider_id
+ LEFT JOIN mio_audio_jobs j ON j.id=v.local_clone_job_id AND j.owner_id=p.owner_id
+ WHERE (v.preview_asset_id IS NOT NULL OR j.input->>'sampleAssetId' IS NOT NULL)
+ AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=p.owner_id)
+ ORDER BY v.created_at,v.id ON CONFLICT(event_id) DO NOTHING;`;
 
 export async function checkAudioSchema(database: Pick<Pool, 'query'>): Promise<void> {
   for (const [sql, types] of [
@@ -54,12 +93,16 @@ export async function checkAudioSchema(database: Pick<Pool, 'query'>): Promise<v
       ],
     ],
     [
-      'SELECT id,job_id,owner_id,asset_id,kind,text,parameters,voice_ref,voice_snapshot,model_ref,duration_ms,format,created_at FROM mio_audio_records LIMIT 0',
-      [2950, 2950, 25, 2950, 25, 25, 3802, 2950, 3802, 25, 23, 25, 1184],
+      'SELECT id,job_id,owner_id,asset_id,kind,text,parameters,voice_ref,voice_snapshot,model_ref,duration_ms,format,created_at,completed_at FROM mio_audio_records LIMIT 0',
+      [2950, 2950, 25, 2950, 25, 25, 3802, 2950, 3802, 25, 23, 25, 1184, 1184],
     ],
     [
       'SELECT event_id,owner_id,job_id,event_kind,occurred_at,payload,next_attempt_at,lease_id,lease_until,delivered_at,dead_lettered_at FROM mio_audio_creation_outbox LIMIT 0',
       [2950, 25, 2950, 25, 1184, 3802, 1184, 2950, 1184, 1184, 1184],
+    ],
+    [
+      'SELECT event_id,event_seq,owner_id,payload,next_attempt_at,lease_id,lease_until,delivered_at FROM mio_audio_asset_outbox LIMIT 0',
+      [2950, 20, 25, 3802, 1184, 2950, 1184, 1184],
     ],
   ] as const) {
     const result = await database.query(sql);
@@ -89,4 +132,24 @@ export async function checkAudioSchema(database: Pick<Pool, 'query'>): Promise<v
     )
   )
     throw new Error('PROVIDER_SCHEMA: missing audio creation outbox index');
+  const assetConstraints = await database.query<{ definition: string }>(
+    `SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conrelid='mio_audio_asset_outbox'::regclass`,
+  );
+  for (const definition of ['PRIMARY KEY (event_id)', 'UNIQUE (event_seq)']) {
+    if (!assetConstraints.rows.some((row) => row.definition === definition))
+      throw new Error('PROVIDER_SCHEMA: missing audio asset event identity');
+  }
+  const assetIndexes = await database.query<{ definition: string; valid: boolean }>(
+    `SELECT pg_get_indexdef(indexrelid) AS definition,indisvalid AS valid FROM pg_index
+     WHERE indrelid='mio_audio_asset_outbox'::regclass`,
+  );
+  if (
+    !assetIndexes.rows.some(
+      (row) =>
+        row.valid &&
+        row.definition.includes('(owner_id, event_seq)') &&
+        row.definition.endsWith('WHERE (delivered_at IS NULL)'),
+    )
+  )
+    throw new Error('PROVIDER_SCHEMA: missing audio asset outbox index');
 }

@@ -9,6 +9,7 @@ import type { StorageHolderSource } from './assets/storage-worker.ts';
 import { createCreationLogStore } from './notifications/creation-store.ts';
 import { createCreationLogHandler } from './notifications/creation-http.ts';
 import { startAudioCreationDelivery } from './audio/jobs/creation-outbox.ts';
+import { startAudioAssetDelivery } from './audio/jobs/asset-outbox.ts';
 import { monotonicMs } from '@mio/foundation/time';
 import { createLogger } from '@mio/foundation/logging';
 import { createId } from '@mio/foundation/identifiers';
@@ -357,6 +358,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       })) ?? Promise.resolve();
     let derivatives: ReturnType<typeof startAssetDerivatives> | undefined;
     let audio: AudioJobService | undefined;
+    let audioAssetDelivery: ReturnType<typeof startAudioAssetDelivery> | undefined;
+    const closeAudioAssetDelivery = () => audioAssetDelivery?.close();
     let assetResources: { store: AssetStore; objects: AssetObjectStore } | undefined;
     let vision: ReturnType<typeof createConversationVision> | undefined;
     const authHandler = createAuthHandler(
@@ -400,6 +403,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
                 () => conversations?.close(),
                 () => materials?.close(),
                 () => audio?.close(),
+                closeAudioAssetDelivery,
                 () => derivatives?.close(),
                 () => library.close(),
                 closeStorage,
@@ -571,6 +575,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       // Both normal teardown and startup failure join the same drain before touching the pool.
       const closeProviders = () =>
         (providerClosing ??= closeMioResources(
+          closeAudioAssetDelivery,
           () => prompts?.close(),
           () => (ownedProviders ? ownedProviders.close() : store.close()),
         ));
@@ -596,6 +601,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             assetResources.objects,
             createAudioMediaClient(computeConfig),
             assetResources.store,
+          );
+        }
+        if (assetResources) {
+          const mediaAssets = assetResources.store;
+          audioAssetDelivery = startAudioAssetDelivery(
+            acquired.audioStore.assetOutbox,
+            (eventId, event) => mediaAssets.applyAudioAssetEvent(eventId, event),
           );
         }
         const ownedAudio = audio;

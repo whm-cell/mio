@@ -114,6 +114,11 @@ it('fences every new owned table and cleans history/member children in bounded p
   const records = [];
   for (let index = 0; index < 205; index++)
     records.push(await f.history({ assetId, outputIndex: index }));
+  await f.pool.query(
+    `INSERT INTO mio_audio_asset_receipts(owner_id,event_id)
+     SELECT $1,gen_random_uuid() FROM generate_series(1,205)`,
+    [f.ownerId],
+  );
   await f.service.deleteHistory(f.actor, {
     requestId: randomUUID(),
     historyIds: records.slice(0, 200).map((row) => row.historyId),
@@ -127,7 +132,7 @@ it('fences every new owned table and cleans history/member children in bounded p
       [assetLibraryTables],
     )
   ).rows;
-  expect(fences).toHaveLength(5);
+  expect(fences).toHaveLength(assetLibraryTables.length);
   const first = records[0]!;
   await expect(
     f.transaction((client) =>
@@ -171,7 +176,7 @@ it('fences every new owned table and cleans history/member children in bounded p
   }
   expect(done).toBe(true);
   expect(passes).toBeGreaterThan(1);
-  expect(previous).toEqual([0, 0, 0, 0, 0]);
+  expect(previous).toEqual(assetLibraryTables.map(() => 0));
   expect(
     (await f.pool.query('SELECT * FROM mio_asset_holders WHERE owner_id=$1', [f.ownerId])).rows,
   ).toEqual([]);

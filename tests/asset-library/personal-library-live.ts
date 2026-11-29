@@ -86,6 +86,10 @@ type ReadObservation = {
 };
 type HttpCall = <T>(path: string, body?: unknown, expected?: number, method?: string) => Promise<T>;
 
+// Run independent upload/compute checks before the final strict inline-preview gate.
+// Signed URLs stay in memory only, never in retained evidence.
+const inlineChecks: { asset: Resolved; size: number; digest: string }[] = [];
+
 const report = {
   runId,
   candidate: null as { commit: string; contractRevision: number } | null,
@@ -260,9 +264,20 @@ async function download(
   disposition: 'inline' | 'attachment',
 ) {
   const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(60_000) });
-  await record({ action: `direct-${disposition}`, assetId, status: response.status });
+  await record({
+    action: `direct-${disposition}`,
+    assetId,
+    status: response.status,
+    contentDisposition: response.headers.get('content-disposition'),
+    forceDownload: response.headers.get('x-cos-force-download'),
+  });
   assert.equal(response.status, 200, 'PERSONAL_LIBRARY_LIVE_DOWNLOAD_FAILED');
-  assert(response.headers.get('content-disposition')?.startsWith(disposition));
+  assert(
+    response.headers.get('content-disposition')?.startsWith(disposition),
+    disposition === 'inline'
+      ? 'PERSONAL_LIBRARY_LIVE_INLINE_PREVIEW_BLOCKED'
+      : 'PERSONAL_LIBRARY_LIVE_ATTACHMENT_REQUIRED',
+  );
   assert(response.body, 'PERSONAL_LIBRARY_LIVE_DOWNLOAD_BODY');
   const hash = createHash('sha256');
   let size = 0;
@@ -392,13 +407,11 @@ async function positiveUploads(
     );
   }
   const original = resolved.assets[0]!;
-  await download(
-    original.originalUrl,
-    original.assetId,
-    files[0]!.bytes.length,
-    sha256(files[0]!.bytes),
-    'inline',
-  );
+  inlineChecks.push({
+    asset: original,
+    size: files[0]!.bytes.length,
+    digest: sha256(files[0]!.bytes),
+  });
   const privateUrl = new URL(original.originalUrl);
   privateUrl.search = '';
   const anonymous = await fetch(privateUrl, {
@@ -727,13 +740,11 @@ async function computeClosure(
     });
     const output = resolved.assets[0]!;
     assert.equal(output.available, true);
-    await download(
-      output.originalUrl,
-      output.assetId,
-      success.output.sizeBytes,
-      success.output.sha256,
-      'inline',
-    );
+    inlineChecks.push({
+      asset: output,
+      size: success.output.sizeBytes,
+      digest: success.output.sha256,
+    });
     await download(
       output.downloadUrl,
       output.assetId,
@@ -826,7 +837,11 @@ try {
   await record({ action: 'database-target', status: 'configured-media-database-confirmed' });
   auth = await createAuthentication(authConfig);
   const objects = observeReads(createCosStorage(config));
-  const library = new AssetLibraryStore(pool, { materials: false, derivatives: true });
+  const library = new AssetLibraryStore(pool, {
+    materials: false,
+    derivatives: true,
+    automaticDerivatives: true,
+  });
   uploads = createPersonalUploads(new PersonalUploadStore(pool, true), objects);
   const personalHandler = createPersonalLibraryHandler(
     library.personal,
@@ -948,6 +963,15 @@ try {
     auth.identity,
     dev.origin,
   );
+  report.phase = 'inline-preview';
+  for (const check of inlineChecks)
+    await download(
+      check.asset.originalUrl,
+      check.asset.assetId,
+      check.size,
+      check.digest,
+      'inline',
+    );
   report.phase = 'complete';
   report.status = 'pass';
   await save();

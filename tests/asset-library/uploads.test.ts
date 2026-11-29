@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import sharp from 'sharp';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { startAssetDerivatives } from '../../src/assets/derivatives.ts';
+import { createAssetLibraryStore } from '../../src/asset-library/store.ts';
+import { createPersonalUploads } from '../../src/personal-library/uploads.ts';
 import { MediaError } from '../../src/compute/media/model.ts';
 import type {
   Folder,
@@ -700,3 +702,38 @@ it('does not let generic /assets/:id/complete bypass personal content verificati
   expect((await f.pool.query('SELECT * FROM mio_personal_items')).rows).toEqual([]);
   await failure(complete(f, receipt.assetId), 409, 'ASSET_INPUT_INVALID');
 });
+
+it.each([false, true])(
+  'uses configured automatic derivatives=%s rather than existing compute tables',
+  async (automaticDerivatives) => {
+    const f = await uploadsFixture();
+    const library = await createAssetLibraryStore(f.database.url, automaticDerivatives);
+    const uploads = createPersonalUploads(library.uploads, f.objects);
+    onTestFinished(async () => {
+      await uploads.close();
+      await library.close();
+    });
+    const video = (await uploadSamples())[3]!;
+    const receipt = (
+      await uploads.create(f.ownerId, {
+        targetFolderId: null,
+        files: [description(video)],
+      })
+    ).items[0]!;
+    f.stage(receipt.assetId, video.bytes, video.contentType);
+    const result = await uploads.complete(f.ownerId, receipt.assetId);
+    expect(result).toMatchObject({ status: 'completed', item: { assetId: receipt.assetId } });
+    expect(
+      (await f.pool.query('SELECT state FROM mio_assets WHERE id=$1', [receipt.assetId])).rows,
+    ).toEqual([{ state: 'ready' }]);
+    const intents = (
+      await f.pool.query(
+        'SELECT asset_id,profile FROM mio_asset_derivative_intents WHERE asset_id=$1',
+        [receipt.assetId],
+      )
+    ).rows;
+    expect(intents).toEqual(
+      automaticDerivatives ? [{ asset_id: receipt.assetId, profile: 'ordinary' }] : [],
+    );
+  },
+);

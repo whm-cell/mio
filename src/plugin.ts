@@ -388,7 +388,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         const objects = createCosStorage(assetConfig);
         assetResources = { store, objects };
         const acquired = (assets = createAssetService(store, objects));
-        const libraryStore = await createAssetLibraryStore(assetConfig.databaseURL);
+        const libraryStore = await createAssetLibraryStore(
+          assetConfig.databaseURL,
+          Boolean(computeConfig),
+        );
         const library = (assetLibrary = createAssetLibraryService(
           libraryStore,
           objects,

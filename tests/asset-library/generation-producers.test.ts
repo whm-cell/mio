@@ -26,6 +26,7 @@ async function imageFixture() {
     new AssetLibraryStore(new Pool({ connectionString: f.database.url }), {
       materials: false,
       derivatives: false,
+      automaticDerivatives: false,
     }),
     {
       ...f.objects,

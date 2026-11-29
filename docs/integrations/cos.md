@@ -2,7 +2,7 @@
 
 ## 适用范围与接入事实
 
-用户资产和计算结果使用项目独立私有桶，服务端通过固定的 `cos-nodejs-sdk-v5 3.0.0` 接入；A 的源码入口为 [COS 适配器](../../src/integrations/cos.ts)，消费者为[素材登记](../apis/materials.md)、[用户资产](../apis/assets.md)与[计算任务](../apis/compute.md)。此能力不启用公开桶，也不复用旧项目的桶或 Root 凭据。实际桶、最小权限、CORS 和真云行为须在目标环境单独验证。
+用户资产和计算结果使用项目独立私有桶，服务端通过固定的 `cos-nodejs-sdk-v5 3.0.0` 接入；A 的源码入口为 [COS 适配器](../../src/integrations/cos.ts)，消费者为[素材登记](../apis/materials.md)、[用户资产](../apis/assets.md)与[计算任务](../apis/compute.md)。此能力不启用公开桶，也不复用旧项目的桶或 Root 凭据。实际桶、最小权限、CORS 和真云行为须在目标环境单独验证。腾讯云对 2024 年 1 月 1 日后创建的桶限制默认域名浏览器预览，可能强制返回 `x-cos-force-download: true` 和 `Content-Disposition: attachment`；签入 `response-content-disposition=inline` 不等于实际支持预览。需要预览的部署须按[官方域名限制](https://cloud.tencent.com/document/product/436/96243)准备支持 HTTPS、私有签名与精确 Origin CORS 的自定义域名并独立验收，不得改用公开桶、后端代理字节或把 attachment 观察算作 inline 通过。
 
 ## 必须遵守的约束
 

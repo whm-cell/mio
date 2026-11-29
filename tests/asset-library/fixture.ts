@@ -25,7 +25,11 @@ export async function libraryFixture(derivatives = false) {
   await pool.query(materialSchemaSQL);
   if (derivatives) await pool.query(computeSchemaSQL);
   await checkAssetSchema(pool);
-  const store = new AssetLibraryStore(pool, { materials: true, derivatives });
+  const store = new AssetLibraryStore(pool, {
+    materials: true,
+    derivatives,
+    automaticDerivatives: derivatives,
+  });
   const objects: AssetObjectStore = {
     uploadUrl: () => {
       throw new Error('unexpected PUT signing');

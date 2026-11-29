@@ -40,11 +40,14 @@ export class AssetLibraryStore {
   private readonly pool: Pool;
   private readonly materials: boolean;
   private readonly derivatives: boolean;
-  constructor(pool: Pool, installed: { materials: boolean; derivatives: boolean }) {
+  constructor(
+    pool: Pool,
+    installed: { materials: boolean; derivatives: boolean; automaticDerivatives: boolean },
+  ) {
     this.pool = pool;
     this.history = new HistoryStore(pool);
     this.personal = new PersonalLibraryStore(pool);
-    this.uploads = new PersonalUploadStore(pool, installed.derivatives);
+    this.uploads = new PersonalUploadStore(pool, installed.automaticDerivatives);
     this.materials = installed.materials;
     this.derivatives = installed.derivatives;
   }
@@ -121,7 +124,10 @@ export class AssetLibraryStore {
   }
 }
 
-export async function createAssetLibraryStore(databaseURL: string): Promise<AssetLibraryStore> {
+export async function createAssetLibraryStore(
+  databaseURL: string,
+  automaticDerivatives: boolean,
+): Promise<AssetLibraryStore> {
   const pool = new Pool({
     connectionString: databaseURL,
     max: 5,
@@ -139,7 +145,7 @@ export async function createAssetLibraryStore(databaseURL: string): Promise<Asse
         to_regclass('mio_media_jobs') IS NOT NULL AND to_regclass('mio_media_files') IS NOT NULL AS derivatives`,
       )
     ).rows[0]!;
-    return new AssetLibraryStore(pool, installed);
+    return new AssetLibraryStore(pool, { ...installed, automaticDerivatives });
   } catch (error) {
     await pool.end();
     throw error;

@@ -1,5 +1,10 @@
 import { createId } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { AssetLibraryError } from '../../asset-library/contracts.ts';
+import { AudioError } from '../contracts.ts';
+import { enqueueAudioCreationLog } from './creation-outbox.ts';
+import type { AudioJobStatus } from '../contracts.ts';
 import type { AudioAssetEvent } from '../../asset-library/contracts.ts';
 import type { CreationQuery } from '../../notifications/creation-contracts.ts';
 
@@ -45,9 +50,51 @@ export async function enqueueAudioVoiceAssets(
   });
 }
 
-/** Durable media protection has no notification TTL: failures remain retryable until acknowledged. */
-export function createAudioAssetOutbox(query: CreationQuery) {
+/** Durable media protection has no notification TTL: transient failures remain retryable. */
+export function createAudioAssetOutbox(
+  query: CreationQuery,
+  transaction: <T>(run: (query: CreationQuery) => Promise<T>) => Promise<T>,
+) {
   let running: Promise<void> | undefined;
+  // Settle only the admission identity of an unsent clone. Publication and uncertain
+  // supplier events must keep retrying, even when their current assets are inaccessible.
+  const rejectAdmission = (eventId: string) =>
+    transaction(async (q) => {
+      const job = (
+        await q<{ id: string; owner_id: string; status: AudioJobStatus }>(
+          `SELECT j.id,j.owner_id,j.status FROM mio_audio_jobs j JOIN mio_audio_asset_outbox o
+         ON o.event_id=j.id AND o.owner_id=j.owner_id
+         WHERE o.event_id=$1 AND j.kind='clone' AND j.upstream_voice_id IS NULL
+           AND j.output_bytes IS NULL AND j.output_url IS NULL
+           AND ((o.delivered_at IS NULL AND j.status IN ('queued','cancelled'))
+             OR (j.status='failed' AND j.error_code='ASSET_NOT_FOUND'))
+           AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=j.owner_id)
+         FOR UPDATE OF j,o`,
+          [eventId],
+        )
+      ).rows[0];
+      if (!job) return false;
+      if (job.status === 'queued') {
+        await q(
+          `UPDATE mio_audio_jobs SET status='failed',error_code='ASSET_NOT_FOUND',
+         lease_id=NULL,lease_until=NULL,updated_at=clock_timestamp() WHERE id=$1`,
+          [job.id],
+        );
+        await enqueueAudioCreationLog(q, job.id, 'failed');
+        // A concurrent retry can install the pin before this providers rejection commits.
+        // Reuse the normal ordered release event rather than leaving that failed job pinned.
+        await enqueueAudioAssetEvent(q, {
+          ownerId: job.owner_id,
+          holders: [{ holderType: 'audio_job', holderId: job.id, assetIds: [] }],
+        });
+      }
+      await q(
+        `UPDATE mio_audio_asset_outbox SET delivered_at=clock_timestamp(),lease_id=NULL,lease_until=NULL
+       WHERE event_id=$1 AND delivered_at IS NULL`,
+        [eventId],
+      );
+      return true;
+    });
   const deliverRows = async (receive: Receive) => {
     const lease = createId();
     const { rows } = await query<{ event_id: string; payload: AudioAssetEvent }>(
@@ -84,7 +131,13 @@ export function createAudioAssetOutbox(query: CreationQuery) {
            WHERE event_id=$1 AND lease_id=$2`,
           [row.event_id, lease],
         );
-      } catch {
+      } catch (error) {
+        if (
+          error instanceof AssetLibraryError &&
+          error.code === 'ASSET_NOT_FOUND' &&
+          (await rejectAdmission(row.event_id))
+        )
+          continue;
         await query(
           `UPDATE mio_audio_asset_outbox o SET next_attempt_at=now()+interval '1 minute',lease_id=NULL,lease_until=NULL
            WHERE event_id=$1 AND lease_id=$2
@@ -104,17 +157,34 @@ export function createAudioAssetOutbox(query: CreationQuery) {
     /** A clone is not runnable until its persisted sample pin has reached the media database. */
     async admit(jobId: string, receive: Receive): Promise<void> {
       const admission = (
-        await query<{ payload: AudioAssetEvent; delivered_at: Date | null }>(
-          `SELECT payload,delivered_at FROM mio_audio_asset_outbox o WHERE event_id=$1
+        await query<{
+          payload: AudioAssetEvent;
+          delivered_at: Date | null;
+          status: AudioJobStatus;
+          error_code: string | null;
+        }>(
+          `SELECT o.payload,o.delivered_at,j.status,j.error_code FROM mio_audio_asset_outbox o
+           JOIN mio_audio_jobs j ON j.id=o.event_id AND j.owner_id=o.owner_id
+           WHERE o.event_id=$1
            AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=o.owner_id)`,
           [jobId],
         )
       ).rows[0];
       if (!admission) throw new Error('AUDIO_SAMPLE_HOLD_MISSING');
+      if (admission.status === 'failed' && admission.error_code === 'ASSET_NOT_FOUND')
+        throw new AudioError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
       if (admission.delivered_at) return;
       // This new job ID has no earlier replacement. A concurrent delivery of this same event
       // is safe through the media receipt; no queued clone can release its pin before this ack.
-      await receive(jobId, admission.payload);
+      try {
+        await receive(jobId, admission.payload);
+      } catch (error) {
+        if (error instanceof AssetLibraryError && error.code === 'ASSET_NOT_FOUND') {
+          await rejectAdmission(jobId);
+          throw new AudioError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+        }
+        throw error;
+      }
       await query(
         `DELETE FROM mio_audio_asset_outbox o WHERE event_id=$1
          AND EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=o.owner_id)`,

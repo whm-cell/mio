@@ -127,7 +127,7 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
       );
     },
     creationOutbox: createAudioCreationOutbox(query),
-    assetOutbox: createAudioAssetOutbox(query),
+    assetOutbox: createAudioAssetOutbox(query, transaction),
     owned,
     request,
     create(

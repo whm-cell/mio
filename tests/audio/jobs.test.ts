@@ -15,6 +15,7 @@ import type { AudioJobRow } from '../../src/audio/jobs/store.ts';
 import { AudioError } from '../../src/audio/contracts.ts';
 import type { AudioInspectionInput, AudioInspection } from '@mio/compute-contracts';
 import { AudioMediaError } from '../../src/audio/media.ts';
+import { enqueueAudioAssetEvent } from '../../src/audio/jobs/asset-outbox.ts';
 
 const parameters = { speed: 1, volume: 1, pitch: 0, format: 'wav' as const };
 const capabilities = {
@@ -870,6 +871,261 @@ it('checks ownership and rejects undeclared parameters, oversized text and missi
     code: 'AUDIO_JOB_NOT_FOUND',
   });
 });
+it.each(['owner', 'pending', 'deleting', 'deleted'] as const)(
+  'settles a deterministic %s sample admission refusal and replays the same failed clone without blocking later asset delivery',
+  async (failure) => {
+    const f = await fixture();
+    const sampleAssetId = await f.sample();
+    const body = f.cloneBody(sampleAssetId);
+    const before = f.headObject;
+    let changed = false;
+    f.head.mockImplementation(async (key) => {
+      const result = await before(key);
+      if (!changed) {
+        changed = true;
+        if (failure === 'owner')
+          await assetPool.query('UPDATE mio_assets SET owner_id=$2 WHERE id=$1', [
+            sampleAssetId,
+            randomUUID(),
+          ]);
+        else
+          await assetPool.query(
+            'INSERT INTO mio_asset_gc_objects(object_key,owner_id,state) VALUES($1,$2,$3)',
+            [key, f.actor.userId, failure],
+          );
+      }
+      return result;
+    });
+    await expect(f.jobs.clone(f.actor, body)).rejects.toMatchObject({
+      status: 404,
+      code: 'ASSET_NOT_FOUND',
+    });
+    const persisted = (
+      await pool.query<{ id: string }>(
+        'SELECT id FROM mio_audio_jobs WHERE owner_id=$1 AND request_id=$2',
+        [f.actor.userId, body.requestId],
+      )
+    ).rows[0]!;
+    const failed = await f.jobs.get(f.actor, persisted.id);
+    expect(failed).toMatchObject({
+      status: 'failed',
+      errorCode: 'ASSET_NOT_FOUND',
+      upstreamConfirmed: false,
+    });
+    const replay = vi.fn((id: string, event: Parameters<AssetStore['applyAudioAssetEvent']>[1]) =>
+      f.assets.applyAudioAssetEvent(id, event),
+    );
+    await expect(f.baseStore.assetOutbox.admit(persisted.id, replay)).rejects.toMatchObject({
+      status: 404,
+      code: 'ASSET_NOT_FOUND',
+    });
+    expect(replay).not.toHaveBeenCalled();
+    expect(await f.jobs.clone(f.actor, body)).toEqual({ created: false, job: failed });
+    await expect(f.jobs.clone(f.actor, { ...body, name: 'changed' })).rejects.toMatchObject({
+      status: 409,
+      code: 'REQUEST_CONFLICT',
+    });
+    expect(f.head).toHaveBeenCalledTimes(1);
+    expect(f.submit).not.toHaveBeenCalled();
+    expect(
+      (
+        await pool.query(
+          'SELECT event_id FROM mio_audio_asset_outbox WHERE event_id=$1 AND delivered_at IS NULL',
+          [persisted.id],
+        )
+      ).rows,
+    ).toEqual([]);
+    const laterAssetId = await f.sample();
+    const later = await enqueueAudioAssetEvent(pool.query.bind(pool), {
+      ownerId: f.actor.userId,
+      holders: [{ holderType: 'provider_voice', holderId: f.voiceRef, assetIds: [laterAssetId] }],
+    });
+    // Rejection also queues the normal empty job holder replacement before the later voice event.
+    await f.baseStore.assetOutbox.deliver((id, event) => f.assets.applyAudioAssetEvent(id, event));
+    await f.baseStore.assetOutbox.deliver((id, event) => f.assets.applyAudioAssetEvent(id, event));
+    expect(
+      (
+        await pool.query(
+          'SELECT event_id FROM mio_audio_asset_outbox WHERE event_id=$1 AND delivered_at IS NOT NULL',
+          [later],
+        )
+      ).rows,
+    ).toEqual([{ event_id: later }]);
+    expect(
+      (
+        await assetPool.query(
+          "SELECT * FROM mio_asset_holders WHERE owner_id=$1 AND holder_type='audio_job'",
+          [f.actor.userId],
+        )
+      ).rows,
+    ).toEqual([]);
+  },
+);
+
+it.each(['owner', 'pending', 'deleting', 'deleted'] as const)(
+  'settles background %s sample rejection after a transient synchronous admission failure and unblocks later history',
+  async (failure) => {
+    const f = await fixture();
+    const sampleAssetId = await f.sample();
+    const body = f.cloneBody(sampleAssetId);
+    const apply = vi
+      .spyOn(f.assets, 'applyAudioAssetEvent')
+      .mockRejectedValueOnce(new Error('media unavailable'));
+    await expect(f.jobs.clone(f.actor, body)).rejects.toMatchObject({
+      status: 503,
+      code: 'AUDIO_STORAGE_UNAVAILABLE',
+    });
+    const persisted = (
+      await pool.query<{ id: string }>(
+        'SELECT id FROM mio_audio_jobs WHERE owner_id=$1 AND request_id=$2',
+        [f.actor.userId, body.requestId],
+      )
+    ).rows[0]!;
+    expect(await f.jobs.get(f.actor, persisted.id)).toMatchObject({ status: 'queued' });
+    const source = (
+      await assetPool.query<{ raw_key: string }>('SELECT raw_key FROM mio_assets WHERE id=$1', [
+        sampleAssetId,
+      ])
+    ).rows[0]!;
+    if (failure === 'owner')
+      await assetPool.query('UPDATE mio_assets SET owner_id=$2 WHERE id=$1', [
+        sampleAssetId,
+        randomUUID(),
+      ]);
+    else
+      await assetPool.query(
+        'INSERT INTO mio_asset_gc_objects(object_key,owner_id,state) VALUES($1,$2,$3)',
+        [source.raw_key, f.actor.userId, failure],
+      );
+    const laterJob = await f.jobs.create(f.actor, f.body);
+    await f.settled(laterJob.job.jobId, 'ready');
+    await f.baseStore.assetOutbox.deliver((id, event) => f.assets.applyAudioAssetEvent(id, event));
+    const failed = await f.jobs.get(f.actor, persisted.id);
+    expect(failed).toMatchObject({
+      status: 'failed',
+      errorCode: 'ASSET_NOT_FOUND',
+      upstreamConfirmed: false,
+    });
+    expect(await f.jobs.clone(f.actor, body)).toEqual({ created: false, job: failed });
+    await f.baseStore.assetOutbox.deliver((id, event) => f.assets.applyAudioAssetEvent(id, event));
+    expect(
+      (
+        await assetPool.query(
+          'SELECT business_task_id,transcript FROM mio_asset_history WHERE owner_id=$1',
+          [f.actor.userId],
+        )
+      ).rows,
+    ).toEqual([{ business_task_id: laterJob.job.jobId, transcript: f.body.text }]);
+    expect(f.submit).toHaveBeenCalledTimes(1);
+    expect(apply.mock.calls.filter(([id]) => id === persisted.id)).toHaveLength(2);
+    expect(
+      (
+        await pool.query(
+          'SELECT event_id FROM mio_audio_asset_outbox WHERE event_id=$1 AND delivered_at IS NULL',
+          [persisted.id],
+        )
+      ).rows,
+    ).toEqual([]);
+  },
+);
+
+it('retries a transient sample admission failure under the same request identity and submits the clone only once', async () => {
+  const f = await fixture();
+  const sampleAssetId = await f.sample();
+  const body = f.cloneBody(sampleAssetId);
+  f.submit.mockImplementation(async (_admission, _key, input) => ({
+    bytes: f.output,
+    voiceId: input.voiceId!,
+  }));
+  const apply = vi
+    .spyOn(f.assets, 'applyAudioAssetEvent')
+    .mockRejectedValueOnce(new Error('media unavailable'));
+  const snapshot = vi.spyOn(f.providers, 'snapshotAudio');
+  await expect(f.jobs.clone(f.actor, body)).rejects.toMatchObject({
+    status: 503,
+    code: 'AUDIO_STORAGE_UNAVAILABLE',
+  });
+  const queued = (
+    await pool.query<{ id: string }>(
+      'SELECT id FROM mio_audio_jobs WHERE owner_id=$1 AND request_id=$2',
+      [f.actor.userId, body.requestId],
+    )
+  ).rows[0]!;
+  expect(await f.jobs.get(f.actor, queued.id)).toMatchObject({ status: 'queued', errorCode: null });
+  const retry = await f.jobs.clone(f.actor, body);
+  expect(retry).toMatchObject({ created: false, job: { jobId: queued.id } });
+  const ready = await f.settled(queued.id, 'ready');
+  expect(await f.jobs.clone(f.actor, body)).toEqual({ created: false, job: ready });
+  expect(snapshot).toHaveBeenCalledTimes(1);
+  expect(f.submit).toHaveBeenCalledTimes(1);
+  expect(apply.mock.calls.filter(([id]) => id === queued.id)).toHaveLength(2);
+  expect(
+    (
+      await pool.query('SELECT id FROM mio_audio_jobs WHERE owner_id=$1 AND request_id=$2', [
+        f.actor.userId,
+        body.requestId,
+      ])
+    ).rows,
+  ).toEqual([{ id: queued.id }]);
+});
+
+it('rolls back a rejected sample admission if its failure record cannot be committed and settles it on retry', async () => {
+  const f = await fixture();
+  const sampleAssetId = await f.sample();
+  const body = f.cloneBody(sampleAssetId);
+  f.head.mockImplementation(async (key) => {
+    const head = await f.headObject(key);
+    await assetPool.query(
+      "INSERT INTO mio_asset_gc_objects(object_key,owner_id,state) VALUES($1,$2,'pending') ON CONFLICT DO NOTHING",
+      [key, f.actor.userId],
+    );
+    return head;
+  });
+  await pool.query(`CREATE FUNCTION reject_sample_admission_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'failure record unavailable'; END $$;
+    CREATE TRIGGER reject_sample_admission_failure BEFORE INSERT ON mio_audio_creation_outbox
+    FOR EACH ROW WHEN (NEW.owner_id='${f.actor.userId}') EXECUTE FUNCTION reject_sample_admission_failure()`);
+  try {
+    await expect(f.jobs.clone(f.actor, body)).rejects.toMatchObject({
+      status: 503,
+      code: 'AUDIO_STORAGE_UNAVAILABLE',
+    });
+    expect(
+      (
+        await pool.query(
+          'SELECT status,error_code FROM mio_audio_jobs WHERE owner_id=$1 AND request_id=$2',
+          [f.actor.userId, body.requestId],
+        )
+      ).rows,
+    ).toEqual([{ status: 'queued', error_code: null }]);
+    expect(
+      (
+        await pool.query('SELECT delivered_at FROM mio_audio_asset_outbox WHERE owner_id=$1', [
+          f.actor.userId,
+        ])
+      ).rows,
+    ).toEqual([{ delivered_at: null }]);
+  } finally {
+    await pool.query(
+      'DROP TRIGGER reject_sample_admission_failure ON mio_audio_creation_outbox; DROP FUNCTION reject_sample_admission_failure()',
+    );
+  }
+  await expect(f.jobs.clone(f.actor, body)).rejects.toMatchObject({
+    status: 404,
+    code: 'ASSET_NOT_FOUND',
+  });
+  const failed = await f.baseStore.request(f.actor.userId, body.requestId);
+  expect(failed).toMatchObject({ status: 'failed', error_code: 'ASSET_NOT_FOUND' });
+  expect(
+    (
+      await pool.query('SELECT event_kind FROM mio_audio_creation_outbox WHERE owner_id=$1', [
+        f.actor.userId,
+      ])
+    ).rows,
+  ).toEqual([{ event_kind: 'failed' }]);
+  expect(f.submit).not.toHaveBeenCalled();
+});
+
 it('clones an authorized ready sample then reuses its stable voice reference for TTS', async () => {
   const f = await fixture(),
     sampleAssetId = await f.sample();

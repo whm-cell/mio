@@ -24,6 +24,20 @@ let providers: Pool;
 let media: Pool;
 let assets: AssetStore;
 let audio: ReturnType<typeof createAudioStore>;
+const providersTransaction: Parameters<typeof createAudioAssetOutbox>[1] = async (run) => {
+  const client = await providers.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await run(client.query.bind(client));
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+};
 
 beforeAll(async () => {
   providersDB = await authDatabase();
@@ -33,20 +47,7 @@ beforeAll(async () => {
   await providers.query(providerSchemaSQL);
   await media.query(assetSchemaSQL);
   assets = new AssetStore(media);
-  audio = createAudioStore(providers.query.bind(providers), async (run) => {
-    const client = await providers.connect();
-    try {
-      await client.query('BEGIN');
-      const result = await run(client.query.bind(client));
-      await client.query('COMMIT');
-      return result;
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally {
-      client.release();
-    }
-  });
+  audio = createAudioStore(providers.query.bind(providers), providersTransaction);
 }, 30000);
 afterAll(async () => {
   await providers?.end();
@@ -333,7 +334,9 @@ it('replays an ambiguous media commit once without changing completion time, cou
     'UPDATE mio_audio_asset_outbox SET next_attempt_at=now() WHERE owner_id=$1',
     [f.owner],
   );
-  await createAudioAssetOutbox(providers.query.bind(providers)).deliver(receive);
+  await createAudioAssetOutbox(providers.query.bind(providers), providersTransaction).deliver(
+    receive,
+  );
   expect(
     (await media.query('SELECT * FROM mio_asset_history WHERE owner_id=$1', [f.owner])).rows,
   ).toEqual([original]);
@@ -487,7 +490,7 @@ it('keeps replacement delivery ordered per owner across failures and leases, wit
   });
   await entered.promise;
   const next = vi.fn(receive);
-  await createAudioAssetOutbox(providers.query.bind(providers)).deliver(next);
+  await createAudioAssetOutbox(providers.query.bind(providers), providersTransaction).deliver(next);
   expect(next.mock.calls.some(([id]) => id === newer)).toBe(false);
   release.resolve();
   await pending;
@@ -537,6 +540,135 @@ it('releases cancelled and definitive failed clone pins, while an uncertain subm
     ).toBe(0);
   }
 });
+
+it.each(['queued', 'cancelled'] as const)(
+  'settles concurrent sample admission rejection once without changing a %s clone terminal decision',
+  async (status) => {
+    const f = await job('clone');
+    await providers.query(
+      `UPDATE mio_audio_jobs SET status='queued',upstream_voice_id=NULL,output_bytes=NULL,
+       output_url=NULL,lease_id=NULL,lease_until=NULL WHERE id=$1`,
+      [f.row.id],
+    );
+    await enqueueAudioAssetEvent(
+      providers.query.bind(providers),
+      {
+        ownerId: f.owner,
+        holders: [{ holderType: 'audio_job', holderId: f.row.id, assetIds: [f.sample] }],
+      },
+      f.row.id,
+    );
+    if (status === 'cancelled') await audio.cancel(f.owner, f.row.id);
+    await media.query('UPDATE mio_assets SET owner_id=$2 WHERE id=$1', [f.sample, randomUUID()]);
+    const both = Promise.withResolvers<void>();
+    let calls = 0;
+    const concurrentReceive = async (id: string, event: AudioAssetEvent) => {
+      if (id === f.row.id) {
+        if (++calls === 2) both.resolve();
+        await both.promise;
+      }
+      await receive(id, event);
+    };
+    const settled = await Promise.allSettled([
+      audio.assetOutbox.admit(f.row.id, concurrentReceive),
+      audio.assetOutbox.deliver(concurrentReceive),
+    ]);
+    expect(settled[0]).toMatchObject({
+      status: 'rejected',
+      reason: { status: 404, code: 'ASSET_NOT_FOUND' },
+    });
+    expect(settled[1]).toEqual({ status: 'fulfilled', value: undefined });
+    expect(await audio.owned(f.owner, f.row.id)).toMatchObject({
+      status: status === 'queued' ? 'failed' : 'cancelled',
+      error_code: status === 'queued' ? 'ASSET_NOT_FOUND' : null,
+    });
+    const original = (
+      await providers.query(
+        'SELECT delivered_at,lease_id,lease_until FROM mio_audio_asset_outbox WHERE event_id=$1',
+        [f.row.id],
+      )
+    ).rows[0]!;
+    expect(original).toEqual({ delivered_at: expect.any(Date), lease_id: null, lease_until: null });
+    expect(
+      (
+        await providers.query('SELECT event_kind FROM mio_audio_creation_outbox WHERE job_id=$1', [
+          f.row.id,
+        ])
+      ).rows,
+    ).toEqual(status === 'queued' ? [{ event_kind: 'failed' }] : []);
+    expect(
+      (
+        await providers.query(
+          'SELECT payload FROM mio_audio_asset_outbox WHERE owner_id=$1 AND event_id<>$2',
+          [f.owner, f.row.id],
+        )
+      ).rows,
+    ).toEqual([
+      {
+        payload: {
+          ownerId: f.owner,
+          holders: [{ holderType: 'audio_job', holderId: f.row.id, assetIds: [] }],
+        },
+      },
+    ]);
+    const laterId = await enqueueAudioAssetEvent(providers.query.bind(providers), {
+      ownerId: f.owner,
+      bootstrapAssetIds: [f.output],
+      holders: [{ holderType: 'provider_voice', holderId: f.providerId, assetIds: [f.output] }],
+    });
+    await audio.assetOutbox.deliver(receive);
+    await audio.assetOutbox.deliver(receive);
+    expect(
+      (
+        await providers.query('SELECT delivered_at FROM mio_audio_asset_outbox WHERE event_id=$1', [
+          laterId,
+        ])
+      ).rows[0]!.delivered_at,
+    ).toBeInstanceOf(Date);
+    expect(await holders(f.owner)).toEqual([
+      { asset_id: f.output, holder_type: 'provider_voice', holder_id: f.providerId },
+    ]);
+  },
+);
+
+it.each(['submitted', 'unknown', 'materializing'] as const)(
+  'keeps %s clone admission delivery retryable rather than treating an inaccessible sample as a pre-submit rejection',
+  async (status) => {
+    const f = await job('clone');
+    await providers.query(
+      `UPDATE mio_audio_jobs SET status=$2,upstream_voice_id=NULL,output_bytes=NULL,output_url=NULL,
+       lease_id=NULL,lease_until=NULL WHERE id=$1`,
+      [f.row.id, status],
+    );
+    const payload: AudioAssetEvent = {
+      ownerId: f.owner,
+      holders: [{ holderType: 'audio_job', holderId: f.row.id, assetIds: [f.sample] }],
+    };
+    await enqueueAudioAssetEvent(providers.query.bind(providers), payload, f.row.id);
+    await media.query('UPDATE mio_assets SET owner_id=$2 WHERE id=$1', [f.sample, randomUUID()]);
+    try {
+      await audio.assetOutbox.deliver(receive);
+      expect(await audio.owned(f.owner, f.row.id)).toMatchObject({ status, error_code: null });
+      const event = (
+        await providers.query(
+          'SELECT payload,delivered_at,lease_id,next_attempt_at>now() AS deferred FROM mio_audio_asset_outbox WHERE event_id=$1',
+          [f.row.id],
+        )
+      ).rows[0]!;
+      expect(event).toEqual({ payload, delivered_at: null, lease_id: null, deferred: true });
+      expect(
+        (
+          await providers.query('SELECT event_id FROM mio_audio_creation_outbox WHERE job_id=$1', [
+            f.row.id,
+          ])
+        ).rows,
+      ).toEqual([]);
+    } finally {
+      await providers.query('DELETE FROM mio_audio_asset_outbox WHERE owner_id=$1', [f.owner]);
+      await providers.query('DELETE FROM mio_audio_jobs WHERE id=$1', [f.row.id]);
+    }
+  },
+);
 
 it('blocks closed-account source delivery and acknowledges media closure without recreating receipts, holds, or history', async () => {
   const source = await job();

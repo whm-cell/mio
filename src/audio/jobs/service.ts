@@ -3,6 +3,7 @@ import { sha256Utf8 } from '@mio/foundation/hash';
 import { isDeepStrictEqual } from 'node:util';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { AudioError, audioText, audioParameters, AUDIO_SAMPLE_BYTES } from '../contracts.ts';
 import type { AudioContext, AudioJobView, AudioOperation } from '../contracts.ts';
 import type { ProviderService } from '../../providers/service.ts';
@@ -275,8 +276,9 @@ export function createAudioJobService(
           if (row.status === 'queued')
             await store.assetOutbox
               .admit(row.id, (id, event) => assets.applyAudioAssetEvent(id, event))
-              .catch(() => {
-                throw new AudioError(503, 'AUDIO_STORAGE_UNAVAILABLE');
+              .catch((error: unknown) => {
+                if (error instanceof AudioError && error.code === 'ASSET_NOT_FOUND') throw error;
+                throw new AudioError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'AUDIO_STORAGE_UNAVAILABLE');
               });
           void poll();
           return { created, job: view(row) };

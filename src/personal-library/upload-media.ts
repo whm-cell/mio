@@ -20,12 +20,13 @@ export async function inspectPersonalUpload(
       throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
     const prefix = await objects.readPrefix(key, head.etag, head.size, 4096, signal);
     const bytes = Buffer.from(prefix.buffer, prefix.byteOffset, prefix.byteLength);
+    // Latin-1 preserves every byte; ASCII would mask high bits and accept forged magic.
     const valid =
       contentType === 'video/mp4'
         ? bytes.length >= 12 &&
-          bytes.toString('ascii', 4, 8) === 'ftyp' &&
+          bytes.toString('latin1', 4, 8) === 'ftyp' &&
           bytes.readUInt32BE(0) >= 12
-        : (bytes.length >= 10 && bytes.toString('ascii', 0, 3) === 'ID3') ||
+        : (bytes.length >= 10 && bytes.toString('latin1', 0, 3) === 'ID3') ||
           (bytes.length >= 4 &&
             bytes[0] === 0xff &&
             (bytes[1]! & 0xe0) === 0xe0 &&

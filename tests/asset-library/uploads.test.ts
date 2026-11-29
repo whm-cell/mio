@@ -456,6 +456,60 @@ it('U03: rejects forged MP4/MP3 magic and reads only a 4096-byte prefix, never f
   expect(f.objects.readAudio).not.toHaveBeenCalled();
 });
 
+it.each([
+  {
+    filename: 'high-bit.mp4',
+    contentType: 'video/mp4' as const,
+    bytes: Buffer.from('00000018e6f4f9f069736f6d0000000069736f6d6d703432', 'hex'),
+  },
+  {
+    filename: 'high-bit.mp3',
+    contentType: 'audio/mpeg' as const,
+    bytes: Buffer.from('c9c4b30400000000000000000000', 'hex'),
+  },
+])('U03: rejects high-bit forged magic in $filename without publishing', async (file) => {
+  const f = await uploadsFixture();
+  const receipt = await stage(f, file);
+  // Mirror COS's strict subrange for a small object, retaining every magic byte.
+  f.objects.readPrefix.mockResolvedValueOnce(file.bytes.subarray(0, file.bytes.length - 1));
+  await failure(complete(f, receipt.assetId), 409, 'ASSET_INPUT_INVALID');
+  expect(f.objects.readPrefix).toHaveBeenCalledExactlyOnceWith(
+    `mio/staging/${receipt.assetId}`,
+    `"staging-${receipt.assetId}"`,
+    file.bytes.length,
+    4096,
+    expect.any(AbortSignal),
+  );
+  expect(f.objects.readImage).not.toHaveBeenCalled();
+  expect(f.objects.readMedia).not.toHaveBeenCalled();
+  expect(f.objects.readAudio).not.toHaveBeenCalled();
+  expect(f.objects.ensureAudioPrivate).not.toHaveBeenCalled();
+  expect(f.objects.copy).not.toHaveBeenCalled();
+  expect(
+    (
+      await f.pool.query('SELECT state,raw_key,content_type FROM mio_assets WHERE id=$1', [
+        receipt.assetId,
+      ])
+    ).rows,
+  ).toEqual([{ state: 'pending', raw_key: null, content_type: file.contentType }]);
+  expect(
+    (
+      await f.pool.query(
+        'SELECT state,library_item_id FROM mio_personal_uploads WHERE asset_id=$1',
+        [receipt.assetId],
+      )
+    ).rows,
+  ).toEqual([{ state: 'pending', library_item_id: null }]);
+  expect((await f.pool.query('SELECT * FROM mio_personal_items')).rows).toEqual([]);
+  expect(
+    (await f.pool.query('SELECT * FROM mio_asset_holders WHERE asset_id=$1', [receipt.assetId]))
+      .rows,
+  ).toEqual([]);
+  expect((await f.pool.query('SELECT * FROM mio_asset_derivative_intents')).rows).toEqual([]);
+  expect((await f.pool.query('SELECT * FROM mio_asset_history')).rows).toEqual([]);
+  expect([...f.stored.keys()]).toEqual([`mio/staging/${receipt.assetId}`]);
+});
+
 it.each(['readImage', 'readPrefix', 'copy'] as const)(
   'U03: maps conditional %s source changes to a conflict without publishing',
   async (operation) => {

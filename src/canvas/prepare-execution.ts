@@ -10,22 +10,42 @@ export async function readExecutionSources(
   owner: string,
   canvasId: string,
   nodeId: string,
+  videoOrder: boolean,
 ): Promise<readonly FrozenSource[]> {
+  // Video source arrays use field-local binding orders. Preserve the editor's ordering across fields.
   const { rows } = await client.query<
     Omit<FrozenSource, 'resultId'> & { resultId: string | null; oversized: boolean }
   >(
     `SELECT n.node_id AS "nodeId",n.current_result_id AS "resultId",n.output_version AS "outputVersion",
       CASE WHEN COALESCE(sum(octet_length(r.text_body)) OVER (),0)<=$4 THEN r.text_body END AS text,
       COALESCE(sum(octet_length(r.text_body)) OVER (),0)>$4 AS oversized,
-      r.asset_id AS "assetId",r.material_id AS "materialId"
-      FROM mio_canvases c CROSS JOIN LATERAL jsonb_array_elements(c.document->'businessBindings')
+      r.asset_id AS "assetId",r.material_id AS "materialId",n.node_type AS "nodeType"
+      FROM mio_canvases c
+      LEFT JOIN LATERAL (
+        SELECT jsonb_object_agg(i.source_id,jsonb_build_array(i.rank,i.position) ORDER BY i.rank DESC) AS sources
+        FROM (
+          SELECT value->'props' AS props FROM jsonb_array_elements(c.document->'records')
+          WHERE $5 AND value->>'id'=$3 LIMIT 1
+        ) target CROSS JOIN LATERAL (
+          SELECT source_id,0 AS rank,ordinal AS position
+            FROM jsonb_array_elements_text(target.props->'videoSourceIds') WITH ORDINALITY v(source_id,ordinal)
+          UNION ALL
+          SELECT source_id,1,ordinal
+            FROM jsonb_array_elements_text(target.props->'textSourceIds') WITH ORDINALITY t(source_id,ordinal)
+          UNION ALL
+          SELECT item->>'sourceId',2,(item->>'slot')::integer
+            FROM jsonb_array_elements(target.props->'referenceInputs') item
+        ) i
+      ) target ON true
+      CROSS JOIN LATERAL jsonb_array_elements(c.document->'businessBindings')
         WITH ORDINALITY b(edge,ord)
       JOIN mio_canvas_nodes n ON n.owner_id=c.owner_id AND n.canvas_id=c.id AND n.node_id=b.edge->>'fromId' AND NOT n.removed
       LEFT JOIN mio_canvas_results r ON r.owner_id=n.owner_id AND r.canvas_id=n.canvas_id
         AND r.node_id=n.node_id AND r.id=n.current_result_id
+      CROSS JOIN LATERAL (SELECT target.sources->n.node_id AS position) s
       WHERE c.owner_id=$1 AND c.id=$2 AND b.edge->>'toId'=$3 AND (b.edge->>'enabled')::boolean
-      ORDER BY (b.edge->>'order')::integer,b.ord`,
-    [owner, canvasId, nodeId, 2 * 1024 * 1024],
+      ORDER BY (s.position->>0)::integer,(s.position->>1)::bigint,(b.edge->>'order')::integer,b.ord`,
+    [owner, canvasId, nodeId, 2 * 1024 * 1024, videoOrder],
   );
   return rows.map(({ resultId, oversized, ...source }) => {
     if (oversized)
@@ -36,7 +56,7 @@ export async function readExecutionSources(
 }
 
 export function visibleImagePrompt(
-  prepared: Extract<PreparedExecution, { modelRef: string }>,
+  prepared: Extract<PreparedExecution, { selectedSlots: readonly unknown[] }>,
 ): string {
   return [
     ...(prepared.displayPrompt === null ? [] : [prepared.displayPrompt]),

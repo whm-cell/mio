@@ -1,4 +1,6 @@
 import type { PoolClient } from 'pg';
+import { lockAssetOwner } from '../asset-library/references.ts';
+import { transaction } from '../generations/transaction.ts';
 import type { ModelObservation } from '../providers/contracts.ts';
 import type { ExecutionRow } from './execution-contracts.ts';
 import type { CanvasStore } from './store.ts';
@@ -12,6 +14,40 @@ export async function beginTextExecution(store: CanvasStore, row: ExecutionRow):
     [row.id, row.owner_id, row.lease_id],
   );
   return Boolean(result.rowCount);
+}
+
+/**
+ * Linearize handoff with a committed cancellation. Hold the row only through immediate local
+ * runtime admission; observe and await the model after that transaction releases the locks.
+ */
+export async function dispatchTextIfCurrent<T>(
+  store: CanvasStore,
+  row: ExecutionRow,
+  launch: () => Promise<T> | undefined,
+): Promise<{ cancelled: boolean; result?: Promise<T> }> {
+  let result: Promise<T> | undefined;
+  try {
+    return await transaction(store.pool, async (client) => {
+      await lockAssetOwner(client, row.owner_id);
+      const live = (
+        await client.query<{ cancel_requested: boolean; text_abort_cause: string | null }>(
+          `SELECT cancel_requested,text_abort_cause FROM mio_canvas_executions
+          WHERE owner_id=$1 AND id=$2 AND lease_id=$3 AND status='running'
+            AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=$1) FOR UPDATE`,
+          [row.owner_id, row.id, row.lease_id],
+        )
+      ).rows[0];
+      if (!live || live.text_abort_cause === 'shutdown') return { cancelled: false };
+      if (live.cancel_requested) return { cancelled: true };
+      result = launch();
+      // If the gate connection fails after handoff, the model Promise remains authoritative.
+      if (result) void result.catch(() => undefined);
+      return result ? { cancelled: false, result } : { cancelled: false };
+    });
+  } catch (error) {
+    if (!result) throw error;
+    return { cancelled: false, result };
+  }
 }
 
 export async function recordTextObservation(

@@ -11,8 +11,9 @@ import type {
   ParsedDocument,
 } from './contracts.ts';
 
-const MAX_RECORDS = 2400;
-const MAX_BINDINGS = 4800;
+export const MAX_DOCUMENT_REQUEST_BYTES = 2 * 1024 * 1024;
+export const MAX_RECORDS = 2400;
+export const MAX_BINDINGS = 4800;
 // Keep document serialization within the safe nesting depth of the JS and PG JSON encoders.
 const MAX_PROPS_DEPTH = 512;
 const nodeIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/;
@@ -215,7 +216,7 @@ function parseBindings(
   return byTarget;
 }
 
-const sourceFields = {
+export const sourceFields = {
   referenceInputs: null,
   textSourceIds: 'text',
   imageSourceIds: 'image',

@@ -182,16 +182,20 @@ export async function appendExecutionBatch(
   client: PoolClient,
   execution: ExecutionRow,
   outputs: readonly ExecutionOutput[],
+  destination?: { node: NodeRow; expectedOutputVersion: number },
 ) {
-  const { owner_id: owner, canvas_id: canvasId, node_id: nodeId } = execution;
-  const node = (
-    await client.query<NodeRow>(
-      `SELECT node_id,node_type,current_result_id,output_version,generation FROM mio_canvas_nodes
+  const { owner_id: owner, canvas_id: canvasId } = execution;
+  const nodeId = destination?.node.node_id ?? execution.node_id;
+  const node =
+    destination?.node ??
+    (
+      await client.query<NodeRow>(
+        `SELECT node_id,node_type,current_result_id,output_version,generation FROM mio_canvas_nodes
         WHERE owner_id=$1 AND canvas_id=$2 AND node_id=$3 AND NOT removed`,
-      [owner, canvasId, nodeId],
-    )
-  ).rows[0];
-  if (!node || node.generation !== execution.node_generation) return [];
+        [owner, canvasId, nodeId],
+      )
+    ).rows[0];
+  if (!node || (!destination && node.generation !== execution.node_generation)) return [];
 
   await client.query(
     `INSERT INTO mio_canvas_result_batches(id,owner_id,canvas_id,node_id,used_inputs)
@@ -235,7 +239,10 @@ export async function appendExecutionBatch(
   const results = added
     .sort((left, right) => left.output_index - right.output_index)
     .map((row) => ({ ...row, used_inputs: execution.used_inputs }));
-  if (node.output_version === execution.expected_output_version)
+  if (
+    node.output_version ===
+    (destination?.expectedOutputVersion ?? execution.expected_output_version)
+  )
     await setCurrent(client, owner, canvasId, node, results[0]!);
   return results.map(resultView);
 }

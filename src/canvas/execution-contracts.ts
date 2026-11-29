@@ -1,14 +1,25 @@
+import type { MediaRequest } from '@mio/compute-contracts';
 import type { ImageRequestParameters } from '../generations/image/contracts.ts';
 import type { ChatSelection, ModelObservation } from '../providers/contracts.ts';
-import type { CanvasResult, UsedInput } from './contracts.ts';
+import type { CanvasResult, NodeKind, UsedInput } from './contracts.ts';
 
 export const remoteImageOperations = ['image.generate', 'image.edit', 'image.outpaint'] as const;
 export type RemoteImageOperation = (typeof remoteImageOperations)[number];
-export type CanvasOperation = RemoteImageOperation | 'image.transform' | 'text.generate';
+export type MediaEditOperation = 'video.extract_frame' | 'video.trim';
+export type MediaOperation = 'video.generate' | 'audio.generate' | MediaEditOperation;
+export type CanvasOperation =
+  RemoteImageOperation | 'image.transform' | 'text.generate' | MediaOperation;
+export const mediaOperations = [
+  'video.generate',
+  'audio.generate',
+  'video.extract_frame',
+  'video.trim',
+] as const;
+
 export type CanvasExecutionStatus =
   'queued' | 'running' | 'succeeded' | 'partial' | 'failed' | 'unknown' | 'cancelled';
 
-interface ExecutionRequestIdentity {
+export interface ExecutionRequestIdentity {
   readonly requestId: string;
   readonly nodeId: string;
   readonly baseRevision: number;
@@ -17,31 +28,100 @@ interface ExecutionRequestIdentity {
 export type CanvasImageParameters = Omit<ImageRequestParameters, 'prompt' | 'operation'> & {
   readonly prompt?: string;
 };
-export type ExecutionInput = ExecutionRequestIdentity &
+export interface MediaEditTargetInput {
+  readonly targetNodeId: string;
+  readonly expectedTargetOutputVersion?: number;
+}
+export type MediaExecutionInput = ExecutionRequestIdentity &
   (
     | {
-        readonly operation: RemoteImageOperation;
+        readonly operation: 'video.generate';
         readonly modelRef: string;
-        readonly parameters: CanvasImageParameters;
+        readonly expectedCapabilitiesVersion: string;
+        readonly parameters: Readonly<Record<string, unknown>>;
       }
     | {
-        readonly operation: 'image.transform';
-        readonly parameters: { readonly sourceAssetId: string; readonly assetId: string };
+        readonly operation: 'audio.generate';
+        readonly modelRef: string;
+        readonly parameters: {
+          readonly voiceRef: string;
+          readonly text?: string;
+          readonly parameters?: Readonly<Record<string, string | number>>;
+        };
       }
     | {
-        readonly operation: 'text.generate';
-        readonly modelRef?: string;
-        readonly parameters: { readonly prompt?: string };
+        readonly operation: 'video.extract_frame';
+        readonly parameters: MediaEditTargetInput & { readonly timestampSeconds: number };
+      }
+    | {
+        readonly operation: 'video.trim';
+        readonly parameters: MediaEditTargetInput & {
+          readonly startSeconds: number;
+          readonly endSeconds: number;
+        };
       }
   );
+export type ExecutionInput =
+  | MediaExecutionInput
+  | (ExecutionRequestIdentity &
+      (
+        | {
+            readonly operation: RemoteImageOperation;
+            readonly modelRef: string;
+            readonly parameters: CanvasImageParameters;
+          }
+        | {
+            readonly operation: 'image.transform';
+            readonly parameters: { readonly sourceAssetId: string; readonly assetId: string };
+          }
+        | {
+            readonly operation: 'text.generate';
+            readonly modelRef?: string;
+            readonly parameters: { readonly prompt?: string };
+          }
+      ));
 
 export interface FrozenSource extends UsedInput {
+  readonly nodeType: NodeKind;
   readonly text: string | null;
   readonly assetId: string | null;
   readonly materialId: string | null;
 }
 
+export interface MediaEditTarget {
+  readonly nodeId: string;
+  readonly nodeType: 'image' | 'video';
+  readonly generation: number | null;
+  readonly expectedOutputVersion: number | null;
+}
+
+export type PreparedMediaExecution =
+  | {
+      readonly operation: 'video.generate';
+      readonly requestJson: string;
+      readonly displayPrompt: string;
+      readonly inputAssetIds: readonly string[];
+    }
+  | {
+      readonly operation: 'audio.generate';
+      readonly request: {
+        readonly requestId: string;
+        readonly modelRef: string;
+        readonly mode: 'standard';
+        readonly voiceRef: string;
+        readonly text: string;
+        readonly parameters?: Readonly<Record<string, string | number>>;
+      };
+    }
+  | {
+      readonly operation: MediaEditOperation;
+      readonly request: Extract<MediaRequest, { operation: 'video.trim' | 'frames.extract' }>;
+      readonly destination: MediaEditTarget;
+      readonly inputAssetIds: readonly string[];
+    };
+
 export type PreparedExecution =
+  | PreparedMediaExecution
   | {
       readonly operation: RemoteImageOperation;
       readonly modelRef: string;
@@ -78,6 +158,7 @@ export interface ExecutionRow {
   readonly canvas_id: string;
   readonly node_id: string;
   readonly node_generation: number;
+  readonly result_node_id: string | null;
   readonly expected_output_version: number;
   readonly prepared: PreparedExecution;
   readonly operation: CanvasOperation;
@@ -86,7 +167,8 @@ export interface ExecutionRow {
   readonly downstream_id: string | null;
   readonly can_recover: boolean;
   readonly current_can_recover?: boolean;
-  readonly recovery_checkpoint: ImageRecoveryCheckpoint | null;
+  readonly recovery_checkpoint:
+    ImageRecoveryCheckpoint | { readonly nativeRevision: string } | null;
   readonly error_code: string | null;
   readonly cancel_requested: boolean;
   readonly text_abort_cause: 'user' | 'shutdown' | null;

@@ -13,6 +13,7 @@ import { textActor, textBindingFingerprint, textPrompt } from './text-prompt.ts'
 import type { CanvasTextPorts } from './text-prompt.ts';
 import {
   beginTextExecution,
+  dispatchTextIfCurrent,
   markTextShutdown,
   readTextControls,
   recordTextObservation,
@@ -67,30 +68,25 @@ async function runText(
     task.control.signal.throwIfAborted();
     if (textBindingFingerprint(snapshot) !== prepared.bindingFingerprint)
       return finish('failed', 'CANVAS_TEXT_BINDING_CHANGED');
+    const input = textPrompt(prepared);
     began = await beginTextExecution(store, row);
     if (!began) return;
-    const control = (await readTextControls(store, [row])).get(row.id);
-    if (control?.cancel) {
-      task.userCancelled = true;
-      task.control.abort();
-    } else if (!control?.active) {
-      task.control.abort();
-    }
-    if (signal.aborted || closing()) {
-      return finish(
-        task.userCancelled ? 'cancelled' : 'unknown',
-        task.userCancelled ? null : 'CANVAS_TEXT_INTERRUPTED',
-      );
-    }
-
-    const result = await ports.runtime.executeTextPrompt({
-      ownerId: row.owner_id,
-      snapshot,
-      signal,
-      evidence: 'canvas:' + row.id,
-      input: textPrompt(prepared),
-      observe: (observation) => recordTextObservation(store, row, observation),
+    const dispatched = await dispatchTextIfCurrent(store, row, () => {
+      if (signal.aborted || closing()) return undefined;
+      return ports.runtime.executeTextPrompt({
+        ownerId: row.owner_id,
+        snapshot,
+        signal,
+        evidence: 'canvas:' + row.id,
+        input,
+        observe: (observation) => recordTextObservation(store, row, observation),
+      });
     });
+    if (!dispatched.result) {
+      if (dispatched.cancelled || task.userCancelled) return finish('cancelled', null);
+      return finish('unknown', 'CANVAS_TEXT_INTERRUPTED');
+    }
+    const result = await dispatched.result;
     if (result.status === 'succeeded') {
       return isStorableText(result.value)
         ? finish('succeeded', null, [{ index: 0, text: result.value }])

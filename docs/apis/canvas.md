@@ -200,21 +200,25 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 身份：本人登录 Cookie。
 
-输入：`{requestId,nodeId,baseRevision,expectedOutputVersion,operation,modelRef?,parameters}`。支持下列操作。
+输入：`{requestId,nodeId,baseRevision,expectedOutputVersion,operation,modelRef?,expectedCapabilitiesVersion?,parameters}`。支持下列操作。
 
 - `text.generate` 在文本节点执行单轮无会话文本请求。可传 `modelRef`，否则采用本人默认聊天模型。参数只接受可选 `prompt`。
 - `image.generate` 以已选文本及请求提示词生成图片，按路由能力接受参考图。
 - `image.edit` 使用参考图编辑，按路由能力接受 `maskAssetId` 的 PNG 蒙版。
 - `image.outpaint` 使用 `geometry` 的 `left,top,right,bottom` 四个整数，模型路由须显式开放 `allowOutpaintGeometry`。
 - `image.transform` 登记浏览器裁剪或翻转的已确认私有 PNG。输入 `parameters: {sourceAssetId,assetId}`，二者为不同的本人资产。省略 `modelRef`。
+- `video.generate` 在视频节点生成。提供 `modelRef`、`expectedCapabilitiesVersion` 及原生视频模式参数。上游正文可提供 `prompt`，详情见下文。
+- `audio.generate` 在配音节点生成。提供 `modelRef` 和 `parameters: {voiceRef,text?,parameters?}`，其中内层参数为可选 `speed,volume,pitch,format`。上游文本连线可提供台词。
+- `video.extract_frame` 从已选的源视频提取一帧。顶层 `nodeId` 和 `expectedOutputVersion` 指源，`parameters: {timestampSeconds,targetNodeId,expectedTargetOutputVersion?}` 指时间和图片目标，0 秒有效。
+- `video.trim` 从已选的源视频裁剪时段。顶层字段同抽帧，`parameters: {startSeconds,endSeconds,targetNodeId,expectedTargetOutputVersion?}` 指时间段和视频目标，0 秒可为起点。
 
 远端图片操作传 `modelRef` 并可传 `prompt`。文本以已选正文或请求提示词提供。参考输入可使用 `imageAssetId` 或 `imageAssetIds`。路由参数采用 `async,n,background,moderation,quality,size,aspectRatio,outputFormat,outputCompression,user`，取值和能力由图片服务准入决定。
 
-成功：202 执行视图。远端操作初始阶段为 `queued`，浏览器变换在媒体验证和事务提交后返回 `succeeded`。执行视图包含 `executionId,canvasId,nodeId,operation,status,usedInputs,displayPrompt,outputs,errorCode,canCancel,canRecover,createdAt,updatedAt`。输出中 `index` 保留底层序号，每个成功结果有 `resultId` 及 `assetId`。
+成功：202 执行视图。远端操作初始阶段为 `queued`，浏览器变换在媒体验证和事务提交后返回 `succeeded`。执行视图包含 `executionId,canvasId,nodeId,operation,status,usedInputs,displayPrompt,outputs,errorCode,canCancel,canRecover,createdAt,updatedAt`。输出中 `index` 保留底层序号，成功结果含 `resultId` 及 `assetId` 或 `text`。配音输出同时含 `assetId` 与 `transcript`。视频编辑同时返回 `targetNodeId`。
 
-错误：非法字段或结构返回 400。资源、引用或账号权限不匹配沿用本域 404；版本冲突、归档或缺少已选上游结果返回 409。图片服务未配置时远端操作返回 503。底层能力和参数拒绝通过执行的终态与 `errorCode` 查询。
+错误：非法字段、结构或同步可识别的参数错误返回 400。资源、引用或账号权限不匹配沿用本域 404。版本冲突、归档或缺少已选上游结果返回 409。所需原生服务未配置时返回 503。底层路由、模型能力及运行错误通过执行状态与 `errorCode` 查询。
 
-副作用：远端图片将冻结输入和执行意图原子保存，以该执行 ID 幂等受理图片任务。浏览器变换以 COS 条件读取核对已确认原件的 PNG 文件头、尺寸和文件头校验码，再在短事务核对同一原件及版本，写入一批结果和一条编辑历史。结果可用时持有媒体，在等版本未变的情况下更新当前结果。
+副作用：原子保存输入快照和执行意图。图片、配音、视频和媒体计算以画布执行 ID 幂等受理原生任务。浏览器变换以 COS 条件读取核对已确认原件的 PNG 文件头、尺寸和文件头校验码，再在短事务核对同一原件及版本，写入一批结果和一条编辑历史。结果可用时持有媒体，目标输出版本未变时更新当前结果。
 
 ## GET /api/v1/canvases/{id}/executions
 
@@ -222,11 +226,11 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 输入：画布 UUIDv4，可选 `limit`、`cursor`。
 
-成功：200 `{items,nextCursor}`，执行按受理次序倒序。视图反映 `queued`、`running`、`succeeded`、`partial`、`failed` 、`unknown` 或 `cancelled`。
+成功：200 `{items,nextCursor}`，执行按受理次序倒序。每页最多 4,000 个上游输入标识，超出该页预算可用游标接着读，列表保留 `usedInputs` 与输出的 `index,resultId,assetId` 等标识。视图反映 `queued`、`running`、`succeeded`、`partial`、`failed`、`unknown` 或 `cancelled`。
 
 错误：404 `CANVAS_NOT_FOUND`，游标非法返回 400 `QUERY_INVALID`。
 
-副作用：只读。已归档画布保留在途和已结算任务查询。使用执行详情读取 `displayPrompt` 与 `modelObservation`。
+副作用：只读。已归档画布保留在途和已结算任务查询。使用执行详情读取 `displayPrompt`、`modelObservation`、文本输出与配音转录。
 
 ## GET /api/v1/canvases/{id}/executions/{executionId}
 
@@ -238,7 +242,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 错误：404 `EXECUTION_NOT_FOUND`。
 
-副作用：只读。图片执行 `canCancel` 为 false。`canRecover` 取决于原任务可用的物化检查点、上游身份和剩余恢复窗口。
+副作用：只读。`canCancel` 表示文本协作取消仍可受理。`canRecover` 取决于原任务可用的物化检查点、上游身份和剩余恢复窗口。
 
 ## POST /api/v1/canvases/{id}/executions/{executionId}/recover
 
@@ -248,9 +252,9 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 成功：202 原执行视图。对可恢复任务登记恢复意图，界面通过原 ID 查询结果。
 
-错误：404 `EXECUTION_NOT_FOUND`，不满足已有任务的恢复条件返回 409 `EXECUTION_NOT_RECOVERABLE`，图片服务未配置返回 503。
+错误：404 `EXECUTION_NOT_FOUND`，不满足已有任务的恢复条件返回 409 `EXECUTION_NOT_RECOVERABLE`，所需下游服务未配置返回 503。
 
-副作用：恢复使用底层既有任务查询或原物化检查点。按已经消耗的查询轮次与物化恢复代数识别已执行的恢复。提交结果未知且缺少上游身份的任务保持 `unknown`。
+副作用：恢复使用底层既有任务查询或原物化检查点。图像和视频读取原任务检查点。音频恢复在进程越过跨库调用前先消费该意图。若进程在调用前退出，可在原音频任务仍显示可恢复时再次请求。提交结果未知且缺少原生恢复记录的任务保持 `unknown`。
 
 ### 文本节点
 
@@ -270,4 +274,16 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 错误：404 `EXECUTION_NOT_FOUND`。其他执行类型返回 409 `EXECUTION_CANCEL_UNSUPPORTED`。
 
-副作用：原子登记用户取消意图，提交成功后通知本进程，其他实例从同一持久状态调和。删节点保存采用同样的取消操作。尚未交给提示词运行时的执行无需外部观测；已进入原生调用的执行通过 AbortSignal 协作停止，保留真实模型观测。用户取消与进程关闭以先写入的原因裁决。观测到用户主动中止时保存 `aborted`，进程或网络中断导致结果未知时保存 `unknown`，同一执行不会再次提交模型。
+副作用：原子登记用户取消意图，提交成功后通知本进程，其他实例从同一持久状态调和。删节点保存采用同样的取消操作。持久调用标记建立后，数据库行锁将运行时交接与取消序列化。先提交的取消阻止交接，外部观测为空。交接后，AbortSignal 在共享运行时内协作停止，物理 HTTP 请求由共享运行时发出。模型如果已经以 `stop` 成功结束，保留实际正文。用户取消与进程关闭以先写入的原因裁决。观测到用户主动中止时保存 `aborted`，进程或网络中断导致结果未知时保存 `unknown`，同一执行提交模型至多一次。
+
+### 视频、配音和媒体编辑
+
+视频沿用 `GET /api/v1/compute/video-capabilities/{modelRef}` 和路由参数。前端将所读的能力版本随画布请求提交。直接上游的已选正文保留原字节，支持普通图片、视频和配音资产。按画布保存的拖线源、文本源、按槽排序的参考输入读取，后续再改选择不会改变已经提交的任务。首尾帧可显式指定 `firstFrame:{assetId}` 和 `lastFrame:{assetId}`。画布选择按顺序填入其余帧位置。多参考模式接受原生 `references:[{assetId,mediaType?,role?}]`，同一显式引用数组重复 ID 返回 400。模型准入与具体范围由视频底座判断。[视频能力与计算接口](compute.md#get-apiv1computevideo-capabilitiesmodelref)
+
+携带认证 `materialId` 的选择可保存、解析和重开，视频执行在下游受理前返回 409 `CANVAS_VIDEO_MATERIAL_UNSUPPORTED`。认证媒体提交能力留待后续接线。
+
+配音以冻结的选中正文和请求台词提交本人已选音色。已就绪输出以原始台词保存 `transcript`，可再次作为视频的普通音频参考。视频和配音使用既有原生任务、结果和唯一的统一媒体历史。视频远端历史沿用生成服务的现有来源记录。画布专属来源及私有提示词分层留待后续接线。
+
+抽帧和裁剪以源节点当前已选的普通视频提交原生媒体计算。新目标由给定的 `targetNodeId` 原子创建。活动目标须提供与当前一致的 `expectedTargetOutputVersion`，并具备匹配的节点类型。结算在最新保存的文档上添加所需的下游边、节点、结果与媒体持有，源节点及其结果保持原样。目标手选已变更时，只追加新批次。若源或目标的生命周期在执行期间改变，执行以 `CANVAS_MEDIA_TARGET_CHANGED` 收敛。若新增边会形成启用连线环或使文档超出保存规模，执行分别以 `CANVAS_MEDIA_EDGE_CYCLE` 或 `CANVAS_MEDIA_DOCUMENT_LIMIT` 收敛，原文档无增量。媒体计算已确认的产物继续通过原生统一历史查询，编辑历史的 `displayPrompt` 为 null。[媒体计算接口](compute.md#post-apiv1computemedia)
+
+生成及裁剪视频挂入画布时触发幂等的 `video.derivatives (profile=canvas)`。已确认的 6 秒分片经原有 `/api/v1/compute/media/{id}/hls` 鉴权消费。资产解析按画布返回可用播放入口。HLS 附属派生文件无独立生成历史。

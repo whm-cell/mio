@@ -21,7 +21,12 @@ import type {
   ResultValue,
   SelectResult,
 } from './contracts.ts';
-import { isNodeId, isStorableText, parseCanvasDocument } from './document.ts';
+import {
+  isNodeId,
+  isStorableText,
+  MAX_DOCUMENT_REQUEST_BYTES,
+  parseCanvasDocument,
+} from './document.ts';
 import { IMAGE_GEOMETRY_EDGES } from '../generations/image/contracts.ts';
 import { remoteImageOperations } from './execution-contracts.ts';
 import type {
@@ -29,9 +34,9 @@ import type {
   ExecutionInput,
   RemoteImageOperation,
 } from './execution-contracts.ts';
+import { parseMediaExecution } from './media-input.ts';
 import type { CanvasService } from './service.ts';
 
-const MAX_DOCUMENT_REQUEST_BYTES = 2 * 1024 * 1024;
 type Body = Readonly<Record<string, unknown>>;
 type Route =
   | { kind: 'projects' | 'canvases'; methods: readonly ['GET', 'POST'] }
@@ -201,6 +206,7 @@ function executionInput(body: Body): ExecutionInput {
     'expectedOutputVersion',
     'operation',
     'modelRef',
+    'expectedCapabilitiesVersion',
     'parameters',
   ]);
   if (
@@ -217,6 +223,9 @@ function executionInput(body: Body): ExecutionInput {
     expectedOutputVersion: version(body.expectedOutputVersion),
   };
   const parameters = body.parameters as Body;
+  const media = parseMediaExecution(body, identity, parameters);
+  if (media) return media;
+  if (body.expectedCapabilitiesVersion !== undefined) invalidBody();
   if (body.operation === 'text.generate') {
     const { prompt } = parameters;
     if (

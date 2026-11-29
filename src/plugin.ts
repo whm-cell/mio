@@ -82,6 +82,8 @@ import { createCanvasService } from './canvas/service.ts';
 import { openCanvasStore } from './canvas/store.ts';
 import { withCanvasAssetResolution } from './canvas/resolve.ts';
 import { startCanvasDerivatives } from './canvas/derivatives.ts';
+import { startCanvasMediaExecutions } from './canvas/media-worker.ts';
+import type { CanvasMediaPorts } from './canvas/media-worker.ts';
 import { startCanvasExecutions } from './canvas/execution-worker.ts';
 import type { CanvasTextPorts } from './canvas/text-prompt.ts';
 import { startCanvasTextExecutions } from './canvas/text-worker.ts';
@@ -343,6 +345,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     let canvasStore: Awaited<ReturnType<typeof openCanvasStore>>;
     let canvasDerivatives: ReturnType<typeof startCanvasDerivatives> | undefined;
     let canvasExecutions: ReturnType<typeof startCanvasExecutions> | undefined;
+    let canvasMediaExecutions: ReturnType<typeof startCanvasMediaExecutions> | undefined;
+    let canvasMedia: CanvasMediaPorts = {};
+    let canvasComputeMedia: CanvasMediaPorts['media'];
     let canvasTextExecutions: ReturnType<typeof startCanvasTextExecutions> | undefined;
     let canvasText: CanvasTextPorts | undefined;
     let storage: Awaited<ReturnType<typeof createStorageAccounting>> | undefined;
@@ -426,6 +431,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
                 () => derivatives?.close(),
                 () => canvasDerivatives?.close(),
                 () => canvasExecutions?.close(),
+                () => canvasMediaExecutions?.close(),
                 () => canvasTextExecutions?.close(),
                 () => canvas?.close(),
                 () => library.close(),
@@ -441,11 +447,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               () => Boolean(generations),
               () => {
                 canvasExecutions?.wake();
+                canvasMediaExecutions?.wake();
                 canvasTextExecutions?.wake();
               },
               objects,
               () => canvasText,
               (id) => canvasTextExecutions?.cancelLocal(id),
+              () => canvasMedia,
             ),
             auth.identity,
             authConfig.origins,
@@ -552,7 +560,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           },
         ));
         derivatives = startAssetDerivatives(assetResources.store, acquired);
-        if (canvasStore) canvasDerivatives = startCanvasDerivatives(canvasStore, acquired);
+        if (canvasStore) {
+          canvasComputeMedia = acquired;
+          canvasDerivatives = startCanvasDerivatives(canvasStore, acquired);
+        }
         ctx.effect(() => () => {
           const scheduler = derivatives?.close();
           const canvasScheduler = canvasDerivatives?.close();
@@ -968,6 +979,14 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         }
         throw error;
       }
+    }
+    if (canvasStore) {
+      canvasMedia = {
+        video: generationConfig?.videoEnabled && compute ? videoGenerations : undefined,
+        audio,
+        media: canvasComputeMedia,
+      };
+      canvasMediaExecutions = startCanvasMediaExecutions(canvasStore, canvasMedia);
     }
     // Publish a single creation feed only when all three production paths and retention policy exist.
     if (

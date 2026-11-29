@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { startCanvasExecutions } from '../../src/canvas/execution-worker.ts';
 import { generationFixture } from '../generations/fixture.ts';
 import { document, node, serveCanvas } from './fixture.ts';
@@ -284,7 +284,13 @@ it('keeps sparse output indexes, uses the checkpoint recovery path, and does not
       (await get(sparse.executionId)).outputs.map((output: { index: number }) => output.index),
     ).toEqual([0, 2]);
 
-    f.setOffline(true);
+    const storage = vi.mocked(f.objects.putImage!);
+    const putImage = storage.getMockImplementation()!;
+    let blocked = true;
+    storage.mockImplementation(async (...args) => {
+      if (blocked && args[0].includes('/images/1-')) throw new Error('slot 1 storage unavailable');
+      return putImage(...args);
+    });
     const accepted = await api.request(executions, 'POST', {
       requestId: randomUUID(),
       nodeId: 'image',
@@ -292,13 +298,16 @@ it('keeps sparse output indexes, uses the checkpoint recovery path, and does not
       expectedOutputVersion: 1,
       operation: 'image.generate',
       modelRef: f.modelRef,
-      parameters: { prompt: 'recoverable checkpoint' },
+      parameters: { n: 2, prompt: 'recoverable checkpoint' },
     });
     expect(accepted.status).toBe(202);
     const failed = await accepted.json();
     await expect
       .poll(async () => (await get(failed.executionId)).canRecover, { timeout: 9000 })
       .toBe(true);
+    const original = (await get(failed.executionId)).outputs[0];
+    expect(original).toMatchObject({ index: 0, resultId: expect.any(String) });
+    expect((await get(failed.executionId)).status).toBe('partial');
     await api.stopExecutions();
     const recovery = executions + '/' + failed.executionId + '/recover';
     const body = { requestId: randomUUID() };
@@ -319,17 +328,22 @@ it('keeps sparse output indexes, uses the checkpoint recovery path, and does not
         ).rows[0]?.rank;
       expect(await seq()).toBe(1);
       expect(await (await api.request(recovery, 'POST', body)).json()).toEqual(receipt);
-      f.setOffline(false);
+      blocked = false;
       expect((await api.request(recovery, 'POST', { requestId: randomUUID() })).status).toBe(202);
       await expect
         .poll(async () => (await get(failed.executionId)).status, { timeout: 9000 })
         .toBe('succeeded');
       expect(await seq()).toBe(2);
       expect(f.transport).toHaveBeenCalledTimes(4);
-      expect((await get(failed.executionId)).outputs).toHaveLength(1);
+      expect((await get(failed.executionId)).outputs).toEqual([
+        original,
+        { index: 1, resultId: expect.any(String), assetId: expect.any(String) },
+      ]);
+      const selected = await (await api.request(canvas + '/nodes/image/results')).json();
+      expect(selected.currentResultId).toBe(original.resultId);
       expect(
         (await f.pool.query('SELECT count(*)::int AS count FROM mio_asset_history')).rows[0]?.count,
-      ).toBe(3);
+      ).toBe(4);
     } finally {
       await reopened.close();
     }

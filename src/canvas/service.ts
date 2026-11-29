@@ -6,7 +6,8 @@ import { canonicalMedia } from '../compute/media/model.ts';
 import { CanvasError } from './contracts.ts';
 import type { AppendResult, CanvasPatch, PageInput, SelectResult } from './contracts.ts';
 import { saveCanvasPositions } from './document-store.ts';
-import type { ExecutionInput } from './execution-contracts.ts';
+import { mediaOperations } from './execution-contracts.ts';
+import type { CanvasOperation, ExecutionInput, MediaOperation } from './execution-contracts.ts';
 import {
   cancelExecution,
   createExecution,
@@ -14,6 +15,8 @@ import {
   readExecution,
   requestExecutionRecovery,
 } from './execution-store.ts';
+import { mediaAvailable } from './media-worker.ts';
+import type { CanvasMediaPorts } from './media-worker.ts';
 import { appendManualResult, readNodeResults, selectCurrentResult } from './results.ts';
 import { ownedCanvas, requireActive } from './store.ts';
 import type { CanvasStore } from './store.ts';
@@ -34,7 +37,14 @@ export function createCanvasService(
   objects?: AssetObjectStore,
   text: () => CanvasTextPorts | undefined = () => undefined,
   cancelLocalText: (id: string) => void = () => {},
+  media: () => CanvasMediaPorts = () => ({}),
 ) {
+  const available = (operation: CanvasOperation) =>
+    mediaOperations.some((entry) => entry === operation)
+      ? mediaAvailable(media(), operation as MediaOperation)
+      : operation === 'text.generate'
+        ? Boolean(text())
+        : operation === 'image.transform' || imageAvailable();
   return {
     createProject(owner: string, requestId: string, name: string) {
       return store.write(owner, 'POST projects', requestId, fingerprint(name), (client) =>
@@ -155,7 +165,7 @@ export function createCanvasService(
           owner,
           canvasId,
           input,
-          imageAvailable(),
+          available,
           transformProof,
           textSnapshot,
         ),
@@ -173,7 +183,7 @@ export function createCanvasService(
         'POST execution recover:' + canvasId + ':' + id,
         requestId,
         '',
-        (client) => requestExecutionRecovery(client, owner, canvasId, id, imageAvailable()),
+        (client) => requestExecutionRecovery(client, owner, canvasId, id, available),
       );
       wakeExecutions();
       return result;

@@ -4,6 +4,8 @@ import { onTestFinished } from 'vitest';
 import type { AssetObjectStore, AssetPrincipal } from '../../src/assets/contracts.ts';
 import type { AssetLibraryService } from '../../src/asset-library/service.ts';
 import { startCanvasExecutions } from '../../src/canvas/execution-worker.ts';
+import type { CanvasMediaPorts } from '../../src/canvas/media-worker.ts';
+import { startCanvasMediaExecutions } from '../../src/canvas/media-worker.ts';
 import type { CanvasImages } from '../../src/canvas/execution-worker.ts';
 import type { CanvasTextPorts } from '../../src/canvas/text-prompt.ts';
 import { startCanvasTextExecutions } from '../../src/canvas/text-worker.ts';
@@ -47,12 +49,15 @@ export async function serveCanvas(
   images?: CanvasImages,
   objects?: AssetObjectStore,
   text?: { ports: CanvasTextPorts; start?: false },
+  media?: { ports: CanvasMediaPorts; start?: false },
 ) {
   await migrateCanvasSchema(databaseURL);
   const store = (await openCanvasStore(databaseURL, derivatives))!;
   const executions = images && startCanvasExecutions(store, images);
   const textExecutions =
     text && text.start !== false ? startCanvasTextExecutions(store, text.ports) : undefined;
+  const mediaExecutions =
+    media && media.start !== false ? startCanvasMediaExecutions(store, media.ports) : undefined;
   const localFetch = fetch;
   const identity = async (headers: Headers) => {
     const cookie = headers.get('cookie');
@@ -70,10 +75,12 @@ export async function serveCanvas(
       () => {
         executions?.wake();
         textExecutions?.wake();
+        mediaExecutions?.wake();
       },
       objects ?? library?.objects,
       () => text?.ports,
       (id) => textExecutions?.cancelLocal(id),
+      () => media?.ports ?? {},
     ),
     identity,
     [origin],
@@ -94,6 +101,7 @@ export async function serveCanvas(
     await new Promise<void>((done, failed) =>
       server.close((error) => (error ? failed(error) : done())),
     );
+    await mediaExecutions?.close();
     await executions?.close();
     await textExecutions?.close();
     await store.close();
@@ -131,6 +139,7 @@ export async function serveCanvas(
     project,
     stopExecutions: () => executions?.close(),
     stopTextExecutions: () => textExecutions?.close(),
+    stopMediaExecutions: () => mediaExecutions?.close(),
   };
 }
 

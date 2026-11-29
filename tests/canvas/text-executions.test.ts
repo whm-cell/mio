@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import type { PoolClient } from 'pg';
 import { expect, it, vi } from 'vitest';
 import { callPromptModel } from '../../src/dsh/prompt-caller.ts';
+import type { PromptRuntime } from '../../src/prompts/runner.ts';
 import { createPromptRuntime } from '../../src/prompts/runner.ts';
 import { startCanvasTextExecutions } from '../../src/canvas/text-worker.ts';
 import { generationFixture } from '../generations/fixture.ts';
@@ -564,3 +566,199 @@ it.each(['user', 'shutdown'] as const)(
     }
   },
 );
+
+it('linearizes the final runtime handoff with cross-instance cancellation and retains a real stop', async () => {
+  const f = await canvasFixture();
+  const binding = snapshot('openai-chat', { contextWindow: 4096 });
+  const launch = Promise.withResolvers<void>();
+  const complete = Promise.withResolvers<void>();
+  const observation = { finish: 'stop', status: 200, purpose: 'prompt-text' as const };
+  const executeTextPrompt = vi.fn<PromptRuntime['executeTextPrompt']>(async (request) => {
+    launch.resolve();
+    await complete.promise;
+    await request.observe(observation);
+    return { status: 'succeeded', value: '已实际完成', observations: [observation] };
+  });
+  const ports = {
+    runtime: { executeTextPrompt },
+    provider: { selectChat: async () => binding, resolveChat: async () => binding },
+  };
+  const a = await serveCanvas(
+    f.database.url,
+    f.actor,
+    f.otherId,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    { ports, start: false },
+  );
+  const app = 'canvas-gate-' + randomUUID().slice(0, 8);
+  const otherDatabase = new URL(f.database.url);
+  otherDatabase.searchParams.set('application_name', app);
+  const b = await serveCanvas(
+    otherDatabase.href,
+    f.actor,
+    f.otherId,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    { ports, start: false },
+  );
+  const { firstCanvasId } = await a.project();
+  const canvas = 'canvases/' + firstCanvasId;
+  const path = canvas + '/executions';
+  expect(
+    (
+      await a.request(canvas, 'PATCH', {
+        requestId: randomUUID(),
+        baseRevision: 0,
+        document: document([node('race', 'text')]),
+      })
+    ).status,
+  ).toBe(200);
+  const accepted = await (
+    await a.request(path, 'POST', {
+      requestId: randomUUID(),
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      nodeId: 'race',
+      operation: 'text.generate',
+      parameters: { prompt: 'real completion' },
+    })
+  ).json();
+  const atGate = Promise.withResolvers<void>();
+  const resumeGate = Promise.withResolvers<void>();
+  const connect = a.store.pool.connect.bind(a.store.pool);
+  const intercept = vi.spyOn(a.store.pool, 'connect').mockImplementation(((...args: unknown[]) => {
+    const result = Reflect.apply(connect, a.store.pool, args);
+    if (args.length > 0) return result;
+    return (result as Promise<PoolClient>).then((client) => {
+      const query = client.query;
+      client.query = ((...queryArgs: unknown[]) => {
+        const reply = Reflect.apply(query, client, queryArgs);
+        if (
+          typeof queryArgs[0] !== 'string' ||
+          !queryArgs[0].includes(
+            'SELECT cancel_requested,text_abort_cause FROM mio_canvas_executions',
+          )
+        )
+          return reply;
+        client.query = query;
+        return Promise.resolve(reply).then(async (value) => {
+          atGate.resolve();
+          await resumeGate.promise;
+          return value;
+        });
+      }) as typeof client.query;
+      return client;
+    });
+  }) as typeof a.store.pool.connect);
+  const worker = startCanvasTextExecutions(a.store, ports);
+  try {
+    await atGate.promise;
+    const pending = b.request(path + '/' + accepted.executionId + '/cancel', 'POST', {
+      requestId: randomUUID(),
+    });
+    await expect
+      .poll(
+        async () =>
+          (
+            await f.pool.query(
+              'SELECT 1 FROM pg_stat_activity WHERE application_name=$1 AND wait_event_type=$2',
+              [app, 'Lock'],
+            )
+          ).rowCount,
+      )
+      .toBe(1);
+    expect(executeTextPrompt).not.toHaveBeenCalled();
+    resumeGate.resolve();
+    await launch.promise;
+    const response = await pending;
+    expect(response.status).toBe(202);
+    expect(await response.json()).toMatchObject({ status: 'running', canCancel: false });
+    complete.resolve();
+    const detail = async () => (await b.request(path + '/' + accepted.executionId)).json();
+    await expect.poll(async () => (await detail()).status).toBe('succeeded');
+    expect(await detail()).toMatchObject({
+      modelObservation: observation,
+      outputs: [{ index: 0, text: '已实际完成' }],
+    });
+    const late = await b.request(path + '/' + accepted.executionId + '/cancel', 'POST', {
+      requestId: randomUUID(),
+    });
+    expect(await late.json()).toMatchObject({ status: 'succeeded', canCancel: false });
+    expect(executeTextPrompt).toHaveBeenCalledOnce();
+  } finally {
+    resumeGate.resolve();
+    complete.resolve();
+    await worker.close();
+    intercept.mockRestore();
+  }
+}, 12000);
+
+it('pages a large execution list by input identities without loading result bodies into the response', async () => {
+  const f = await canvasFixture();
+  const { firstCanvasId } = await f.project();
+  const canvas = 'canvases/' + firstCanvasId;
+  expect(
+    (
+      await f.request(canvas, 'PATCH', {
+        requestId: randomUUID(),
+        baseRevision: 0,
+        document: document([node('target', 'text')]),
+      })
+    ).status,
+  ).toBe(200);
+  const ids = Array.from({ length: 4 }, () => randomUUID());
+  const long = '完整正文。'.repeat(3000);
+  await f.pool.query(
+    `WITH input AS (
+      SELECT jsonb_agg(jsonb_build_object('nodeId','upstream-'||i,'resultId',gen_random_uuid(),'outputVersion',1)) AS value
+      FROM generate_series(1,2399) i
+    )
+    INSERT INTO mio_canvas_executions(id,owner_id,canvas_id,node_id,node_generation,
+      expected_output_version,prepared,used_inputs,status)
+      SELECT id,$1,$2,'target',0,0,jsonb_build_object('operation','text.generate','prompt',$4::text),
+        input.value,'succeeded' FROM unnest($3::uuid[]) WITH ORDINALITY e(id,ord) CROSS JOIN input ORDER BY e.ord`,
+    [f.ownerId, firstCanvasId, ids, long],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_canvas_result_batches(id,owner_id,canvas_id,node_id)
+      SELECT id,owner_id,canvas_id,node_id FROM mio_canvas_executions WHERE canvas_id=$1`,
+    [firstCanvasId],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_canvas_results(id,owner_id,canvas_id,node_id,batch_id,output_index,text_body)
+      SELECT gen_random_uuid(),owner_id,canvas_id,node_id,id,0,$2
+      FROM mio_canvas_result_batches WHERE canvas_id=$1`,
+    [firstCanvasId, long],
+  );
+  const root = canvas + '/executions';
+  let next: string | null = null;
+  for (const expectedId of ids.toReversed()) {
+    const response = await f.request(root + '?limit=100' + (next ? '&cursor=' + next : ''));
+    expect(response.status).toBe(200);
+    const responseBody = await response.text();
+    expect(Buffer.byteLength(responseBody)).toBeLessThan(300_000);
+    expect(responseBody).not.toContain('完整正文');
+    const page: {
+      items: { executionId: string; usedInputs: unknown[]; outputs: unknown[] }[];
+      nextCursor: string | null;
+    } = JSON.parse(responseBody);
+    expect(page.items).toHaveLength(1);
+    expect(page.items[0]).toMatchObject({
+      executionId: expectedId,
+      outputs: [{ index: 0, resultId: expect.any(String) }],
+    });
+    expect(page.items[0]!.usedInputs).toHaveLength(2399);
+    next = page.nextCursor;
+    if (expectedId !== ids[0]) expect(next).toBeTruthy();
+  }
+  expect(next).toBeNull();
+  expect(await (await f.request(root + '/' + ids[0])).json()).toMatchObject({
+    displayPrompt: long,
+    outputs: [{ index: 0, text: long }],
+  });
+});

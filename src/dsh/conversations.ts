@@ -515,13 +515,16 @@ export function createDshConversationEngine(
               event.data.turn === turn &&
               (event.data.reason.kind === 'completed' ||
                 event.data.reason.kind === outputTruncation.reason)
-            )
+            ) {
+              const body = text.join('');
+              if (body.trim().length === 0) break;
               return {
-                text: text.join(''),
+                text: body,
                 ...(event.data.reason.kind === outputTruncation.reason
                   ? { truncation: outputTruncation }
                   : {}),
               };
+            }
             break;
           }
           turn = undefined;

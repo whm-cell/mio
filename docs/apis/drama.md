@@ -305,7 +305,7 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 成功：200 `{stage,text,revision,conversationId,structure}`，structure 为更新后的 Structure，进入 structured 并追加 manual 修订。
 
-错误：404 STRUCTURE_ITEM_NOT_FOUND；409 STRUCTURE_REQUIRED/STRUCTURE_ITEM_CONFLICT/STRUCTURE_ORDER_CONFLICT/STRUCTURE_EPISODE_LIMIT/SCRIPT_PUBLISHED；其余见共同约定。
+错误：404 STRUCTURE_ITEM_NOT_FOUND；409 STRUCTURE_REQUIRED/STRUCTURE_ITEM_CONFLICT/STRUCTURE_ORDER_CONFLICT/STRUCTURE_EPISODE_LIMIT/SCRIPT_PUBLISHED；编辑后的完整结构超出大小限额为 413 STRUCTURE_TOO_LARGE，不写入工作区或修订；其余见共同约定。
 
 副作用：事务性修改草稿，不修改已发布分集或资产持有，不调用模型。
 

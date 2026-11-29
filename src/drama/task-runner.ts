@@ -2,6 +2,7 @@ import { createLogger } from '@mio/foundation/logging';
 import type { PromptRuntime } from '../prompts/runner.ts';
 import type { ScriptStructure, TaskRow } from './script-contracts.ts';
 import { structureSpec } from './structure-spec.ts';
+import { structureFitsBudget } from './structure-limits.ts';
 import type { DramaTaskStore } from './tasks.ts';
 import type { ClaimedTask, DramaProviders } from './tasks.ts';
 
@@ -86,14 +87,7 @@ export class DramaTaskRunner {
       return;
     }
     const value = combine(output);
-    if (
-      Buffer.byteLength(JSON.stringify(value)) > 1024 * 1024 ||
-      value.subjects.length > 54 ||
-      value.items.some(
-        (item) =>
-          Buffer.byteLength(item.text) > 256 * 1024 || Array.from(item.summary).length > 3000,
-      )
-    ) {
+    if (!structureFitsBudget(value)) {
       await this.store.settle(task, 'failed', value, 'STRUCTURE_OUTPUT_TOO_LARGE');
       return;
     }

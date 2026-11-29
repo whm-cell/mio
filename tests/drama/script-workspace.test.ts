@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm';
 import { dramaFixture } from './fixture.ts';
 import { protocolResponse } from '../onelink/fixture.ts';
 import type { ProjectRow, WorkspaceRow, EpisodeRow } from '../../src/drama/contracts.ts';
@@ -671,6 +672,210 @@ it('rejects oversized context and invalid HTTP fields before model dispatch', as
   );
   expect(await json(await call(path))).toMatchObject({ conversationId: null });
   expect(f.modelRequests.length - before).toBe(1);
+});
+
+it('rejects a final edited structure over 1 MiB without saving any revision', async () => {
+  const p = await project();
+  const path = `${base(p.id)}/script`;
+  await confirm(p.id, 2, 5);
+  const before = await json<WorkspaceRow & { structure: ActiveStructure }>(await call(path));
+  const revisions = await json(await call(`${path}/revisions`));
+  const operations = before.structure.data.items.map(({ itemId }) => ({
+    op: 'update',
+    itemId,
+    changes: { text: 'x'.repeat(230 * 1024) },
+  }));
+  await error(
+    await call(
+      `${path}/structure`,
+      {
+        requestId: randomUUID(),
+        baseRevision: before.revision,
+        operations,
+      },
+      'PATCH',
+    ),
+    413,
+    'STRUCTURE_TOO_LARGE',
+  );
+  expect(await json(await call(path))).toEqual(before);
+  expect(await json(await call(`${path}/revisions`))).toEqual(revisions);
+});
+
+it.each(['worldbuilding', 'scriptDesign'] as const)(
+  'fails a chunked task whose combined %s exceeds 64 KiB',
+  async (field) => {
+    const p = await project('剧情'.repeat(22000));
+    const path = `${base(p.id)}/script`;
+    const before = await json(await call(path));
+    const revisions = await json(await call(`${path}/revisions`));
+    const countBefore = f.modelRequests.length;
+    const held = vi.spyOn(DramaTaskRunner.prototype, 'round').mockResolvedValue();
+    let accepted: TaskRow;
+    let chunks: StructurePromptInput[];
+    try {
+      accepted = await json<TaskRow>(
+        await call(`${path}/confirm`, {
+          requestId: randomUUID(),
+          baseRevision: 2,
+          modelRef: chat.modelRef,
+        }),
+        202,
+      );
+      chunks = (
+        await f.pool.query<{ input: StructurePromptInput[] }>(
+          'SELECT input FROM mio_drama_tasks WHERE id=$1',
+          [accepted.id],
+        )
+      ).rows[0]!.input;
+      expect(chunks.length).toBeGreaterThan(1);
+      for (let index = 0; index < chunks.length; index++) {
+        const value = JSON.parse(output()) as { worldbuilding: string; scriptDesign: string };
+        value[field] = 's'.repeat(40 * 1024);
+        f.respond(JSON.stringify(value));
+      }
+    } finally {
+      held.mockRestore();
+    }
+    f.drama.wake();
+    const result = await task(p.id, accepted.id);
+    expect(result).toMatchObject({
+      state: 'failed',
+      errorCode: 'STRUCTURE_OUTPUT_TOO_LARGE',
+      settledRevision: null,
+    });
+    expect(Buffer.byteLength(result.output![field])).toBeGreaterThan(64 * 1024);
+    expect(Buffer.byteLength(JSON.stringify(result.output))).toBeLessThan(1024 * 1024);
+    expect(f.modelRequests.length - countBefore).toBe(chunks.length);
+    expect(await json(await call(path))).toEqual(before);
+    expect(await json(await call(`${path}/revisions`))).toEqual(revisions);
+  },
+);
+
+it('checks the full structure after regenerating one individually valid item', async () => {
+  const p = await project();
+  const path = `${base(p.id)}/script`;
+  await confirm(p.id, 2, 5);
+  const structure = await json<ActiveStructure>(await call(`${path}/structure`));
+  await json(
+    await call(
+      `${path}/structure`,
+      {
+        requestId: randomUUID(),
+        baseRevision: 3,
+        operations: structure.data.items.slice(1).map(({ itemId }) => ({
+          op: 'update',
+          itemId,
+          changes: { text: 'x'.repeat(240 * 1024) },
+        })),
+      },
+      'PATCH',
+    ),
+  );
+  const before = await json(await call(path));
+  const revisions = await json(await call(`${path}/revisions`));
+  const value = JSON.parse(output(1)) as { items: { text: string }[] };
+  value.items[0]!.text = 'y'.repeat(128 * 1024);
+  f.respond(JSON.stringify(value));
+  const countBefore = f.modelRequests.length;
+  const accepted = await json<TaskRow>(
+    await call(`${path}/structure/items/${structure.data.items[0]!.itemId}/regenerate`, {
+      requestId: randomUUID(),
+      baseRevision: 4,
+      modelRef: chat.modelRef,
+    }),
+    202,
+  );
+  const result = await task(p.id, accepted.id);
+  expect(result).toMatchObject({
+    state: 'failed',
+    errorCode: 'STRUCTURE_OUTPUT_TOO_LARGE',
+    settledRevision: null,
+  });
+  expect(result.output!.items[0]!.text).toBe(value.items[0]!.text);
+  expect(f.modelRequests.length - countBefore).toBe(1);
+  expect(await json(await call(path))).toEqual(before);
+  expect(await json(await call(`${path}/revisions`))).toEqual(revisions);
+});
+
+it('rejects completed turns without body text and leaves the draft, structure and revisions unchanged', async () => {
+  const p = await project();
+  const path = `${base(p.id)}/script`;
+  await confirm(p.id);
+  const { conversationId } = await json<{ conversationId: string }>(
+    await call(`${path}/dialogue`, { modelRef: chat.modelRef }),
+    201,
+  );
+  const before = await json<WorkspaceRow>(await call(path));
+  const revisions = await json(await call(`${path}/revisions`));
+  const historyCount = (await f.pool.query('SELECT count(*) FROM mio_asset_history')).rows[0]!
+    .count;
+  const nativeId = (
+    await f.pool.query<{ id: string }>(
+      'SELECT dsh_session_id AS id FROM mio_conversations WHERE id=$1',
+      [conversationId],
+    )
+  ).rows[0]!.id;
+  // A completed receipt does not prove that the persisted turn has usable text.
+  // Seed valid native log/receipt pairs: the wire adapter itself may reject empty output.
+  for (const [index, [turnRequestId, text]] of [
+    ['empty-body', ''],
+    ['whitespace-body', ' \n\t'],
+  ].entries()) {
+    const input = createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '继续写剧本' }],
+    });
+    const handle = await f.ctx.mioKernel.resume(nativeId, {});
+    try {
+      const session = handle.agent.session;
+      const turn = index + 1;
+      session.append('turn/start', { turn });
+      session.append('step/start', { turn, step: 1 });
+      session.append('user/message', input, { surfaceOp: 'append' });
+      session.append(
+        'assistant/message',
+        {
+          turn,
+          step: 1,
+          message: createAssistantMessage({
+            source: { provider: 'mio-test-only', model: 'scripted' },
+            content: [{ type: 'text', text: text! }],
+          }),
+          stream: [],
+        },
+        { surfaceOp: 'append' },
+      );
+      session.append('step/end', { turn, step: 1 });
+      session.append('turn/end', { turn, reason: { kind: 'completed' } });
+      await f.ctx.mioKernel.flush(session);
+    } finally {
+      await handle.dispose();
+    }
+    await f.pool.query(
+      `INSERT INTO mio_conversation_requests(conversation_id,request_id,digest,status,input_message_id)
+      VALUES($1,$2,'fixture','completed',$3)`,
+      [conversationId, turnRequestId, input.id],
+    );
+    expect(
+      await json(await call(`/api/v1/conversations/${conversationId}/requests/${turnRequestId}`)),
+    ).toMatchObject({ status: 'completed' });
+    await error(
+      await call(`${path}/adoptions`, {
+        requestId: randomUUID(),
+        baseRevision: before.revision,
+        conversationId,
+        turnRequestId,
+      }),
+      409,
+      'CONVERSATION_TURN_UNAVAILABLE',
+    );
+    expect(await json(await call(path))).toEqual(before);
+    expect(await json(await call(`${path}/revisions`))).toEqual(revisions);
+  }
+  expect((await f.pool.query('SELECT count(*) FROM mio_asset_history')).rows[0]!.count).toBe(
+    historyCount,
+  );
 });
 
 it('binds drama-script context with exactly three keys, adopts an explicit completed old turn and adds no media history', async () => {

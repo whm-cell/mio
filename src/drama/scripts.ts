@@ -6,6 +6,7 @@ import { editable } from './script-workspace.ts';
 import type { ScriptWorkspace } from './script-workspace.ts';
 import { publishStructure } from './script-publish.ts';
 import type { PublishInput } from './script-contracts.ts';
+import { structureFitsBudget } from './structure-limits.ts';
 
 export class ScriptStore {
   readonly workspace: ScriptWorkspace;
@@ -97,6 +98,8 @@ export class ScriptStore {
         if (items.length < 1 || items.length > 10)
           throw new DramaError(HTTP_STATUS.CONFLICT, 'STRUCTURE_EPISODE_LIMIT');
         const structure = { ...current.data, items };
+        if (!structureFitsBudget(structure))
+          throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'STRUCTURE_TOO_LARGE');
         const saved = await this.workspace.save(client, ownerId, projectId, {
           text: workspace.text,
           stage: 'structured',

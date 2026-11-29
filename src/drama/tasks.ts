@@ -13,6 +13,7 @@ import { editable } from './script-workspace.ts';
 import type { ScriptStructure, TaskAction, TaskInput, TaskRow } from './script-contracts.ts';
 import { structureSpec } from './structure-spec.ts';
 import { planStructure } from './task-plan.ts';
+import { structureFitsBudget } from './structure-limits.ts';
 
 export const taskColumns = `id,owner_id AS "ownerId",project_id AS "projectId",request_id AS "requestId",base_revision AS "baseRevision",action,item_id AS "itemId",state,model_ref AS "modelRef",template_version AS "templateVersion",snapshot,input,output,observations,error_code AS "errorCode",settled_revision AS "settledRevision"`;
 export type DramaProviders = Pick<
@@ -163,6 +164,7 @@ export class DramaTaskStore {
       const project = await db.project(client, task.ownerId, task.projectId);
       const workspace = await db.workspace(client, task.projectId);
       let finalState: TaskRow['state'] = state;
+      let finalError = error;
       let revision: number | null = null;
       if (state === 'succeeded' && output !== null) {
         if (project.status === 'archived' || workspace.revision !== task.baseRevision)
@@ -181,14 +183,19 @@ export class DramaTaskStore {
                     item.itemId === task.itemId ? output.items[0]! : item,
                   ),
                 };
-          revision = (
-            await this.workspace.save(client, task.ownerId, task.projectId, {
-              text: workspace.text,
-              stage: 'structured',
-              source: 'confirm',
-              structure,
-            })
-          ).revision;
+          if (current !== null && !structureFitsBudget(structure)) {
+            finalState = 'failed';
+            finalError = 'STRUCTURE_OUTPUT_TOO_LARGE';
+          } else {
+            revision = (
+              await this.workspace.save(client, task.ownerId, task.projectId, {
+                text: workspace.text,
+                stage: 'structured',
+                source: 'confirm',
+                structure,
+              })
+            ).revision;
+          }
         }
       }
       await client.query(
@@ -198,7 +205,7 @@ export class DramaTaskStore {
           task.id,
           finalState,
           output === null ? null : JSON.stringify(output),
-          error,
+          finalError,
           revision,
         ],
       );

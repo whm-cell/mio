@@ -188,6 +188,64 @@ it('extracts only original non-interrupted assistant text, not tool, reasoning, 
   });
 });
 
+it.each(['absent', 'reasoning', 'empty', 'whitespace', 'interrupted'] as const)(
+  'rejects a successfully ended turn without usable assistant text (%s)',
+  async (kind) => {
+    const { ctx, engine } = await setup([]);
+    for (const ending of ['completed', 'max-tokens'] as const) {
+      const id = `empty-body-${ending}`;
+      const handle = await ctx.mioKernel.create(id, {});
+      const input = createUserMessage({
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: 'prompt' }],
+      });
+      try {
+        const session = handle.agent.session;
+        session.append('turn/start', { turn: 1 });
+        session.append('step/start', { turn: 1, step: 1 });
+        session.append('user/message', input, { surfaceOp: 'append' });
+        if (kind !== 'absent')
+          session.append(
+            'assistant/message',
+            {
+              turn: 1,
+              step: 1,
+              ...(kind === 'interrupted' ? { interrupted: true as const } : {}),
+              message: createAssistantMessage({
+                source: { provider: 'mio-test-only', model: 'scripted' },
+                content:
+                  kind === 'reasoning'
+                    ? [{ type: 'reasoning', text: 'private reasoning only' }]
+                    : [
+                        {
+                          type: 'text',
+                          text:
+                            kind === 'whitespace'
+                              ? ' \n\t'
+                              : kind === 'interrupted'
+                                ? 'discarded'
+                                : '',
+                        },
+                      ],
+              }),
+              stream: [],
+            },
+            { surfaceOp: 'append' },
+          );
+        session.append('step/end', { turn: 1, step: 1 });
+        session.append('turn/end', { turn: 1, reason: { kind: ending } });
+        await ctx.mioKernel.flush(session);
+      } finally {
+        await handle.dispose();
+      }
+      await expect(engine.readCompletedTurnText!(id, input.id)).rejects.toMatchObject({
+        status: 409,
+        code: 'CONVERSATION_TURN_UNAVAILABLE',
+      });
+    }
+  },
+);
+
 it.each<TurnEndReason | undefined>([
   undefined,
   { kind: 'interrupted' },

@@ -1,7 +1,11 @@
 import type { Pool } from 'pg';
 import { accountClosureSchemaSQL } from '../account-deletion/domain-schema.ts';
 
-export const personalLibraryTables = ['mio_personal_folders', 'mio_personal_items'] as const;
+export const personalLibraryTables = [
+  'mio_personal_folders',
+  'mio_personal_items',
+  'mio_personal_uploads',
+] as const;
 
 /** pg_trgm lives outside disposable fixture schemas; only explicit asset migrations install it. */
 export const personalLibrarySchemaSQL = `
@@ -38,6 +42,15 @@ CREATE INDEX IF NOT EXISTS mio_personal_item_page
   ON mio_personal_items(owner_id,folder_id,name COLLATE "C",id) WHERE state='active';
 CREATE INDEX IF NOT EXISTS mio_personal_item_name_search
   ON mio_personal_items USING gin(name public.gin_trgm_ops) WHERE state='active';
+CREATE TABLE IF NOT EXISTS mio_personal_uploads (
+  asset_id uuid PRIMARY KEY REFERENCES mio_assets(id), owner_id text NOT NULL,
+  target_folder_id uuid, state text NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','completed','cancelled')),
+  library_item_id uuid,
+  FOREIGN KEY(owner_id,asset_id) REFERENCES mio_assets(owner_id,id),
+  FOREIGN KEY(owner_id,target_folder_id) REFERENCES mio_personal_folders(owner_id,id),
+  FOREIGN KEY(owner_id,library_item_id) REFERENCES mio_personal_items(owner_id,id),
+  CHECK((state='completed')=(library_item_id IS NOT NULL))
+);
 ${accountClosureSchemaSQL(personalLibraryTables.map((table) => [table, 'owner_id']))}
 `;
 
@@ -80,6 +93,12 @@ export async function checkPersonalLibrarySchema(pool: Pick<Pool, 'query'>): Pro
       [2950, 25, 2950, 25, 2950, 25, 3802, 23, 25, 2950, 23, 23, 701, 25],
       [true, true, false, true, true, true, true, true, true, false, false, false, false, false],
     ],
+    [
+      'mio_personal_uploads',
+      ['asset_id', 'owner_id', 'target_folder_id', 'state', 'library_item_id'],
+      [2950, 25, 2950, 25, 2950],
+      [true, true, false, true, false],
+    ],
   ] as const;
   for (const [table, names, types, required] of columns) {
     const result = await pool.query<{ name: string; type: number; required: boolean }>(
@@ -98,6 +117,31 @@ export async function checkPersonalLibrarySchema(pool: Pick<Pool, 'query'>): Pro
     )
       throw new Error('PERSONAL_LIBRARY_SCHEMA: incompatible columns');
   }
+  const uploadIntegrity = await pool.query<{
+    primary: boolean;
+    foreign_keys: string[];
+    terminal: boolean;
+  }>(
+    `SELECT
+      EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='mio_personal_uploads'::regclass AND contype='p'
+        AND pg_get_constraintdef(oid)='PRIMARY KEY (asset_id)') AS primary,
+      ARRAY(SELECT pg_get_constraintdef(oid) FROM pg_constraint
+        WHERE conrelid='mio_personal_uploads'::regclass AND contype='f' AND convalidated) AS foreign_keys,
+      EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='mio_personal_uploads'::regclass AND contype='c'
+        AND convalidated AND pg_get_constraintdef(oid) LIKE '%state = ''completed''::text%library_item_id IS NOT NULL%') AS terminal`,
+  );
+  const upload = uploadIntegrity.rows[0]!;
+  if (
+    !upload.primary ||
+    !upload.terminal ||
+    ![
+      'FOREIGN KEY (asset_id) REFERENCES mio_assets(id)',
+      'FOREIGN KEY (owner_id, asset_id) REFERENCES mio_assets(owner_id, id)',
+      'FOREIGN KEY (owner_id, target_folder_id) REFERENCES mio_personal_folders(owner_id, id)',
+      'FOREIGN KEY (owner_id, library_item_id) REFERENCES mio_personal_items(owner_id, id)',
+    ].every((definition) => upload.foreign_keys.includes(definition))
+  )
+    throw new Error('PERSONAL_LIBRARY_SCHEMA: upload identity and terminal constraints required');
   const fences = await pool.query<{ count: string }>(
     `SELECT count(*) FROM pg_trigger WHERE NOT tgisinternal AND tgenabled='O'
       AND tgname='mio_closed_account_write' AND tgtype=23 AND tgqual IS NULL AND tgnargs=1

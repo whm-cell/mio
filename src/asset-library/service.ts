@@ -9,6 +9,7 @@ import type {
 } from './contracts.ts';
 import type { AssetDerivative, AssetLibraryStore, ResolvableAsset } from './store.ts';
 import type { HistoryRow } from './history.ts';
+import { createPersonalUploads } from '../personal-library/uploads.ts';
 
 /** Signing is metadata-only: no HEAD, file reads, new holds, or supplier identifiers. */
 export function createAssetLibraryService(
@@ -16,6 +17,7 @@ export function createAssetLibraryService(
   objects: AssetObjectStore,
   hlsEnabled: boolean,
 ) {
+  const uploads = createPersonalUploads(store.uploads, objects);
   function preview(
     asset: ResolvableAsset,
     derived: readonly AssetDerivative[],
@@ -91,6 +93,7 @@ export function createAssetLibraryService(
   }
 
   return {
+    uploads,
     history: (actor: AssetPrincipal, query: HistoryQuery) => historyView(actor, query),
     /** context has already been authorized by the calling project/canvas domain. */
     contextHistory: (actor: AssetPrincipal, query: HistoryQuery, context: HistoryContext) =>
@@ -145,7 +148,10 @@ export function createAssetLibraryService(
         }),
       };
     },
-    close: () => store.close(),
+    close: async () => {
+      await uploads.close();
+      await store.close();
+    },
   };
 }
 export type AssetLibraryService = ReturnType<typeof createAssetLibraryService>;

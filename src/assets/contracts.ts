@@ -75,7 +75,9 @@ export interface AssetObjectStore {
     etag: string,
     acl: 'private' | undefined,
     options: { signal: AbortSignal } & (
-      { contentType: string; sha256: string } | { contentType?: never; sha256?: never }
+      | { contentType: string; sha256: string }
+      | { contentType: string; sha256?: never }
+      | { contentType?: never; sha256?: never }
     ),
   ): Promise<{ etag: string } | void>;
   delete(key: string, signal: AbortSignal): Promise<void>;
@@ -115,7 +117,8 @@ export type AssetErrorCode =
   | 'ASSET_SIZE_MISMATCH'
   | 'ASSET_SOURCE_CHANGED'
   | 'ASSET_BUSY'
-  | 'ASSET_FINALIZE_SUPERSEDED';
+  | 'ASSET_FINALIZE_SUPERSEDED'
+  | 'ASSET_CANCELLED';
 
 export interface VisionSource {
   readonly assetId: string;

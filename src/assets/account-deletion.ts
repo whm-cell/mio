@@ -5,8 +5,15 @@ export function releaseDeletedAccountHolds(store: AccountDomainStore, owner: str
   return store.batch(owner, 'asset-holds', async (client) => {
     // Children first; deleting a batch must not cascade beyond the per-table batch bound.
     await client.query(
-      `DELETE FROM mio_personal_items WHERE ctid IN
-        (SELECT ctid FROM mio_personal_items WHERE owner_id=$1 LIMIT 100)`,
+      `DELETE FROM mio_personal_uploads WHERE ctid IN
+        (SELECT ctid FROM mio_personal_uploads WHERE owner_id=$1 LIMIT 100)`,
+      [owner],
+    );
+    await client.query(
+      `DELETE FROM mio_personal_items i WHERE i.ctid IN
+        (SELECT p.ctid FROM mio_personal_items p WHERE p.owner_id=$1
+          AND NOT EXISTS(SELECT 1 FROM mio_personal_uploads u WHERE u.owner_id=p.owner_id AND u.library_item_id=p.id)
+          LIMIT 100)`,
       [owner],
     );
     // A pass removes leaves only, including recycled descendants with independent open batches.
@@ -15,6 +22,7 @@ export function releaseDeletedAccountHolds(store: AccountDomainStore, owner: str
         (SELECT f.id FROM mio_personal_folders f WHERE f.owner_id=$1
           AND NOT EXISTS(SELECT 1 FROM mio_personal_folders c WHERE c.owner_id=f.owner_id AND c.parent_id=f.id)
           AND NOT EXISTS(SELECT 1 FROM mio_personal_items i WHERE i.owner_id=f.owner_id AND i.folder_id=f.id)
+          AND NOT EXISTS(SELECT 1 FROM mio_personal_uploads u WHERE u.owner_id=f.owner_id AND u.target_folder_id=f.id)
           ORDER BY f.id LIMIT 100)`,
       [owner],
     );
@@ -63,6 +71,7 @@ export function releaseDeletedAccountHolds(store: AccountDomainStore, owner: str
         await client.query<{ count: string }>(
           `SELECT (SELECT count(*) FROM mio_asset_holders WHERE owner_id=$1)
             +(SELECT count(*) FROM mio_asset_history WHERE owner_id=$1)
+            +(SELECT count(*) FROM mio_personal_uploads WHERE owner_id=$1)
             +(SELECT count(*) FROM mio_personal_items WHERE owner_id=$1)
             +(SELECT count(*) FROM mio_personal_folders WHERE owner_id=$1)
             +(SELECT count(*) FROM mio_recycle_members WHERE owner_id=$1)

@@ -111,7 +111,7 @@ it('enforces depth/revision/lifecycle/media constraints and same-owner folder, a
       f.pool.query('UPDATE mio_personal_folders SET display_depth=$1 WHERE id=$2', [depth, folder]),
     ).rejects.toMatchObject({ code: '23514' });
   await f.pool.query('UPDATE mio_personal_folders SET display_depth=2 WHERE id=$1', [folder]);
-  for (const table of personalLibraryTables) {
+  for (const table of ['mio_personal_folders', 'mio_personal_items']) {
     await expect(
       f.pool.query(`UPDATE ${table} SET revision=0 WHERE owner_id=$1`, [f.ownerId]),
     ).rejects.toMatchObject({ code: '23514' });
@@ -149,7 +149,7 @@ it('enforces depth/revision/lifecycle/media constraints and same-owner folder, a
     );
     batches.push(id);
   }
-  for (const table of personalLibraryTables) {
+  for (const table of ['mio_personal_folders', 'mio_personal_items']) {
     await expect(
       f.pool.query(`UPDATE ${table} SET recycle_batch_id=$2 WHERE owner_id=$1`, [
         f.ownerId,
@@ -316,7 +316,7 @@ it('fences inserts and updates and removes closed owners in bounded FK-safe pass
   ).rows[0]!.id;
   const domain = new AccountDomainStore(f.pool);
   await domain.closeAccount(f.ownerId, new Date('2026-11-29T12:00:00Z'));
-  for (const table of personalLibraryTables) {
+  for (const table of ['mio_personal_folders', 'mio_personal_items']) {
     expect(accountClosureTables.some(([registered]) => registered === table)).toBe(true);
     await expect(
       f.pool.query(`UPDATE ${table} SET revision=revision+1 WHERE owner_id=$1`, [f.ownerId]),
@@ -361,7 +361,7 @@ it('fences inserts and updates and removes closed owners in bounded FK-safe pass
       expect(previous[index]! - count).toBeLessThanOrEqual(100);
     });
     if (passes === 0) {
-      expect(current.slice(0, 4)).toEqual([107, 105, 312, 2]);
+      expect(current.slice(0, 5)).toEqual([107, 105, 0, 312, 2]);
       expect(slice.done).toBe(false);
     }
     if (current.some((count) => count !== 0)) expect(slice.done).toBe(false);

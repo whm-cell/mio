@@ -5,6 +5,7 @@ import type { ResolveInput } from './contracts.ts';
 import { businessHolderType } from './references.ts';
 import { HistoryStore } from './history-store.ts';
 import { PersonalLibraryStore } from '../personal-library/store.ts';
+import { PersonalUploadStore } from '../personal-library/upload-store.ts';
 
 const log = createLogger('app', 'asset-library');
 export interface ResolvableAsset {
@@ -35,6 +36,7 @@ export interface AssetDerivative {
 export class AssetLibraryStore {
   readonly history: HistoryStore;
   readonly personal: PersonalLibraryStore;
+  readonly uploads: PersonalUploadStore;
   private readonly pool: Pool;
   private readonly materials: boolean;
   private readonly derivatives: boolean;
@@ -42,6 +44,7 @@ export class AssetLibraryStore {
     this.pool = pool;
     this.history = new HistoryStore(pool);
     this.personal = new PersonalLibraryStore(pool);
+    this.uploads = new PersonalUploadStore(pool, installed.derivatives);
     this.materials = installed.materials;
     this.derivatives = installed.derivatives;
   }
@@ -54,12 +57,16 @@ export class AssetLibraryStore {
       : '';
     const { rows } = await this.pool.query<ResolvableAsset>(
       `SELECT a.id,a.raw_key,a.content_type,a.filename,a.size_bytes,
-        h.display_name,h.transcript,h.width,h.height,h.duration_seconds
+        h.display_name,CASE WHEN h.id IS NOT NULL THEN h.transcript ELSE p.transcript END AS transcript,
+        CASE WHEN h.id IS NOT NULL THEN h.width ELSE p.width END AS width,
+        CASE WHEN h.id IS NOT NULL THEN h.height ELSE p.height END AS height,
+        CASE WHEN h.id IS NOT NULL THEN h.duration_seconds ELSE p.duration_seconds END AS duration_seconds
        FROM mio_assets a LEFT JOIN LATERAL (
-         SELECT display_name,transcript,width,height,duration_seconds FROM mio_asset_history
+         SELECT id,display_name,transcript,width,height,duration_seconds FROM mio_asset_history
          WHERE owner_id=a.owner_id AND asset_id=a.id
          ORDER BY completed_at DESC NULLS LAST,history_seq DESC LIMIT 1
-       ) h ON true
+       ) h ON true LEFT JOIN mio_personal_uploads u ON u.asset_id=a.id AND u.owner_id=a.owner_id
+       LEFT JOIN mio_personal_items p ON p.id=u.library_item_id AND p.owner_id=u.owner_id
        WHERE a.owner_id=$1 AND a.id=ANY($2::uuid[]) AND a.state='ready' AND a.raw_key IS NOT NULL
          AND a.content_type ~* '^(image|video|audio)/'
          AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key

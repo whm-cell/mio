@@ -434,6 +434,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               libraryStore.personal,
               auth.identity,
               authConfig.origins,
+              library.uploads,
             ),
           }),
         );
@@ -1127,7 +1128,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               deleteEnabled: process.env.MIO_ASSETS_GC_DELETE_ENABLED === 'true',
               ...(generationConfig ? { generationDirectory: generationConfig.dataDirectory } : {}),
               cleanStaging: () => assets!.cleanup(),
-              drainAssets: (owner: string) => assets!.drainAccount(owner),
+              drainAssets: async (owner: string) => {
+                await Promise.all([
+                  assets!.drainAccount(owner),
+                  assetLibrary!.uploads.drainAccount(owner),
+                ]);
+              },
               async drainGenerations(owner: string, kinds: readonly ('image' | 'video')[]) {
                 if (kinds.includes('image')) {
                   if (!generations) throw new Error('LOCAL_GENERATION_VOLUME_NOT_OWNED');

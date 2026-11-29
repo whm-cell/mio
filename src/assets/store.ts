@@ -29,6 +29,7 @@ export interface AssetRow {
   created_at: Date;
   expires_at: Date;
   upload_expired?: boolean;
+  personal_upload?: boolean;
 }
 
 interface AudioPublication {
@@ -112,7 +113,9 @@ export class AssetStore {
   async owned(id: string, owner: string): Promise<AssetRow> {
     const row = (
       await this.pool.query<AssetRow>(
-        'SELECT *, expires_at<=now() AS upload_expired FROM mio_assets WHERE id=$1 AND owner_id=$2',
+        `SELECT a.*, a.expires_at<=now() AS upload_expired,
+          EXISTS(SELECT 1 FROM mio_personal_uploads u WHERE u.asset_id=a.id) AS personal_upload
+         FROM mio_assets a WHERE a.id=$1 AND a.owner_id=$2`,
         [id, owner],
       )
     ).rows[0];

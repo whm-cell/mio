@@ -3,13 +3,22 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { AssetPrincipal } from '../assets/contracts.ts';
 import { AssetLibraryError } from '../asset-library/contracts.ts';
+import { AssetError } from '../assets/contracts.ts';
+import type { PersonalUploads } from './uploads.ts';
 import { readJsonBody, RequestBodyError } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
-import { PERSONAL_SELECTION_LIMIT, PersonalLibraryError } from './contracts.ts';
+import {
+  PERSONAL_SELECTION_LIMIT,
+  PERSONAL_UPLOAD_LIMIT,
+  PERSONAL_UPLOAD_MAX_BYTES,
+  PersonalLibraryError,
+} from './contracts.ts';
 import type {
   FolderCreate,
   PersonalCursor,
   PersonalQuery,
+  PersonalUploadFile,
+  PersonalUploadInput,
   RenameInput,
   SaveInput,
   SaveSource,
@@ -25,12 +34,23 @@ type Action =
   | { readonly kind: 'folder'; readonly method: 'GET'; readonly id: string }
   | { readonly kind: 'createFolder'; readonly method: 'POST' }
   | { readonly kind: 'renameFolder' | 'renameItem'; readonly method: 'PATCH'; readonly id: string }
-  | { readonly kind: 'moves' | 'copies' | 'deletions' | 'saves'; readonly method: 'POST' };
+  | {
+      readonly kind: 'moves' | 'copies' | 'deletions' | 'saves' | 'uploads';
+      readonly method: 'POST';
+    }
+  | { readonly kind: 'completeUpload'; readonly method: 'POST'; readonly id: string }
+  | { readonly kind: 'cancelUpload'; readonly method: 'DELETE'; readonly id: string };
 
 function routes(path: string): readonly Action[] | undefined {
   if (path === `${BASE}/nodes`) return [{ kind: 'nodes', method: 'GET' }];
   if (path === `${BASE}/search`) return [{ kind: 'search', method: 'GET' }];
   if (path === `${BASE}/folders`) return [{ kind: 'createFolder', method: 'POST' }];
+  if (path === `${BASE}/uploads`) return [{ kind: 'uploads', method: 'POST' }];
+  const upload = path.match(/^\/api\/v1\/personal-library\/uploads\/([^/]+)(\/complete)?$/);
+  if (upload?.[1] && isUuidV4(upload[1]))
+    return upload[2]
+      ? [{ kind: 'completeUpload', method: 'POST', id: upload[1] }]
+      : [{ kind: 'cancelUpload', method: 'DELETE', id: upload[1] }];
   for (const kind of ['moves', 'copies', 'deletions', 'saves'] as const)
     if (path === `${BASE}/${kind}`) return [{ kind, method: 'POST' }];
   const match = path.match(/^\/api\/v1\/personal-library\/(folders|items)\/([^/]+)$/);
@@ -208,10 +228,48 @@ function parseSave(value: Record<string, unknown>): SaveInput {
   return { requestId, targetFolderId: target(value.targetFolderId), sources };
 }
 
+function parseUploadFile(input: unknown): PersonalUploadFile {
+  const value = object(input);
+  keys(value, ['filename', 'contentType', 'size']);
+  const filename = name(value.filename);
+  if (Buffer.byteLength(filename) > 255) bodyInvalid();
+  const extension = filename.slice(filename.lastIndexOf('.') + 1).toLowerCase();
+  const types: Readonly<Record<string, PersonalUploadFile['contentType']>> = {
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    png: 'image/png',
+    mp4: 'video/mp4',
+    mp3: 'audio/mpeg',
+  };
+  const contentType = types[extension];
+  if (
+    filename.lastIndexOf('.') < 1 ||
+    contentType === undefined ||
+    value.contentType !== contentType ||
+    typeof value.size !== 'number' ||
+    !Number.isSafeInteger(value.size) ||
+    value.size < 1 ||
+    value.size > PERSONAL_UPLOAD_MAX_BYTES
+  )
+    bodyInvalid();
+  return { filename, contentType, size: value.size };
+}
+function parseUploads(value: Record<string, unknown>): PersonalUploadInput {
+  keys(value, ['targetFolderId', 'files']);
+  if (
+    !Array.isArray(value.files) ||
+    value.files.length === 0 ||
+    value.files.length > PERSONAL_UPLOAD_LIMIT
+  )
+    bodyInvalid();
+  return { targetFolderId: target(value.targetFolderId), files: value.files.map(parseUploadFile) };
+}
+
 export function createPersonalLibraryHandler(
   personal: PersonalLibraryStore,
   identity: (headers: Headers) => Promise<AssetPrincipal | null>,
   origins: readonly string[],
+  uploads?: PersonalUploads,
 ) {
   const allowed = new Set(origins);
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
@@ -250,7 +308,11 @@ export function createPersonalLibraryHandler(
       if (!listing && url.search) throw new QueryError();
       const writing = action.method !== 'GET';
       if (writing && origin === undefined) return fail(HTTP_STATUS.FORBIDDEN, 'ORIGIN_REQUIRED');
-      if (writing && request.headers['content-type']?.split(';')[0]?.trim() !== 'application/json')
+      if (
+        writing &&
+        action.method !== 'DELETE' &&
+        request.headers['content-type']?.split(';')[0]?.trim() !== 'application/json'
+      )
         return fail(HTTP_STATUS.UNSUPPORTED_MEDIA_TYPE, 'JSON_REQUIRED');
       const headers = new Headers();
       if (request.headers.cookie) headers.set('cookie', request.headers.cookie);
@@ -263,12 +325,30 @@ export function createPersonalLibraryHandler(
           parseQuery(url.searchParams, actor.userId, action.kind === 'search'),
         );
       else if (action.kind === 'folder') result = await personal.folder(actor.userId, action.id);
-      else {
+      else if (action.kind === 'cancelUpload') {
+        if (!uploads) return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
+        if (
+          (request.headers['content-length'] !== undefined &&
+            request.headers['content-length'] !== '0') ||
+          request.headers['transfer-encoding'] !== undefined
+        )
+          bodyInvalid();
+        result = await uploads.cancel(actor.userId, action.id);
+      } else {
         // 200 sources with 255-character position IDs fit without reducing the contract batch cap.
         const body = await readJsonBody(request, 512 * 1024, true);
         actor = await identity(headers);
         if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
         switch (action.kind) {
+          case 'uploads':
+            if (!uploads) return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
+            result = await uploads.create(actor.userId, parseUploads(body));
+            break;
+          case 'completeUpload':
+            keys(body, []);
+            if (!uploads) return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
+            result = await uploads.complete(actor.userId, action.id);
+            break;
           case 'createFolder':
             result = await personal.createFolder(actor.userId, parseFolder(body));
             break;
@@ -291,13 +371,16 @@ export function createPersonalLibraryHandler(
             );
         }
       }
-      response.writeHead(HTTP_STATUS.OK, { 'content-type': 'application/json' });
+      response.writeHead(action.kind === 'uploads' ? HTTP_STATUS.CREATED : HTTP_STATUS.OK, {
+        'content-type': 'application/json',
+      });
       response.end(JSON.stringify(result));
     } catch (error) {
       if (error instanceof QueryError) return fail(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
       if (
         error instanceof RequestBodyError ||
         error instanceof PersonalLibraryError ||
+        error instanceof AssetError ||
         error instanceof AssetLibraryError
       )
         return fail(error.status, error.code);

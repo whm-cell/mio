@@ -509,6 +509,7 @@ export async function checkSource(root: string, files: readonly string[], harnes
         'src/personal-library/tree.ts',
         'src/personal-library/operations.ts',
         'src/personal-library/saves.ts',
+        'src/personal-library/upload-store.ts',
         'src/compute/transcode/store.ts',
         'src/compute/observability/store.ts',
         'src/compute/observability/control.ts',

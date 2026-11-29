@@ -4,6 +4,17 @@ import type { MediaType, ResolveContext } from '../asset-library/contracts.ts';
 export const PERSONAL_SELECTION_LIMIT = 200;
 export const PERSONAL_SUBTREE_LIMIT = 500;
 export const PERSONAL_MAX_DEPTH = 10;
+export const PERSONAL_UPLOAD_LIMIT = 20;
+export const PERSONAL_UPLOAD_MAX_BYTES = 20 * 1024 * 1024;
+export interface PersonalUploadFile {
+  readonly filename: string;
+  readonly contentType: 'image/jpeg' | 'image/png' | 'video/mp4' | 'audio/mpeg';
+  readonly size: number;
+}
+export interface PersonalUploadInput {
+  readonly targetFolderId: string | null;
+  readonly files: readonly PersonalUploadFile[];
+}
 export type PersonalErrorCode =
   | 'FOLDER_NOT_FOUND'
   | 'ITEM_NOT_FOUND'

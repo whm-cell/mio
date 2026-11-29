@@ -800,8 +800,10 @@ try {
   const dev = await preparePersistentDevEnvironment(['auth', 'assets', 'compute']);
   const config = readAssetConfig(dev.runtimeEnv);
   assert(config, 'PERSONAL_LIBRARY_LIVE_COS_CONFIG_REQUIRED');
-  assert.equal(config.databaseURL, dev.databaseUrl, 'PERSONAL_LIBRARY_LIVE_SHARED_DEV_DATABASE');
-  assert.equal(new URL(config.databaseURL).pathname, '/mio_dev');
+  // The retained dev environment keeps auth in mio_dev and media in its configured assets DB.
+  // Do not redirect media into auth or require the two domains to share a database.
+  assert.equal(new URL(dev.databaseUrl).pathname, '/mio_dev');
+  const mediaDatabase = decodeURIComponent(new URL(config.databaseURL).pathname.slice(1));
   const authConfig = readAuthConfig({
     ...dev.runtimeEnv,
     MIO_AUTH_ALLOWED_ORIGINS: '[]',
@@ -820,7 +822,8 @@ try {
     process.exitCode = 1;
   });
   const db = await pool.query<{ database: string }>('SELECT current_database() AS database');
-  assert.equal(db.rows[0]!.database, 'mio_dev');
+  assert.equal(db.rows[0]!.database, mediaDatabase);
+  await record({ action: 'database-target', status: 'configured-media-database-confirmed' });
   auth = await createAuthentication(authConfig);
   const objects = observeReads(createCosStorage(config));
   const library = new AssetLibraryStore(pool, { materials: false, derivatives: true });

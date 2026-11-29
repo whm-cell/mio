@@ -2,7 +2,7 @@ import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { replaceAssetHolders } from '../asset-library/references.ts';
 import { CanvasError, invalidBody } from './contracts.ts';
-import type { ExecutionInput, FrozenImageInput, PreparedExecution } from './execution-contracts.ts';
+import type { ExecutionInput, FrozenSource, PreparedExecution } from './execution-contracts.ts';
 import { authorizeCanvasMedia } from './media-bindings.ts';
 
 export async function readExecutionSources(
@@ -10,12 +10,14 @@ export async function readExecutionSources(
   owner: string,
   canvasId: string,
   nodeId: string,
-): Promise<readonly FrozenImageInput[]> {
+): Promise<readonly FrozenSource[]> {
   const { rows } = await client.query<
-    Omit<FrozenImageInput, 'resultId'> & { resultId: string | null }
+    Omit<FrozenSource, 'resultId'> & { resultId: string | null; oversized: boolean }
   >(
     `SELECT n.node_id AS "nodeId",n.current_result_id AS "resultId",n.output_version AS "outputVersion",
-      r.text_body AS text,r.asset_id AS "assetId",r.material_id AS "materialId"
+      CASE WHEN COALESCE(sum(octet_length(r.text_body)) OVER (),0)<=$4 THEN r.text_body END AS text,
+      COALESCE(sum(octet_length(r.text_body)) OVER (),0)>$4 AS oversized,
+      r.asset_id AS "assetId",r.material_id AS "materialId"
       FROM mio_canvases c CROSS JOIN LATERAL jsonb_array_elements(c.document->'businessBindings')
         WITH ORDINALITY b(edge,ord)
       JOIN mio_canvas_nodes n ON n.owner_id=c.owner_id AND n.canvas_id=c.id AND n.node_id=b.edge->>'fromId' AND NOT n.removed
@@ -23,9 +25,11 @@ export async function readExecutionSources(
         AND r.node_id=n.node_id AND r.id=n.current_result_id
       WHERE c.owner_id=$1 AND c.id=$2 AND b.edge->>'toId'=$3 AND (b.edge->>'enabled')::boolean
       ORDER BY (b.edge->>'order')::integer,b.ord`,
-    [owner, canvasId, nodeId],
+    [owner, canvasId, nodeId, 2 * 1024 * 1024],
   );
-  return rows.map(({ resultId, ...source }) => {
+  return rows.map(({ resultId, oversized, ...source }) => {
+    if (oversized)
+      throw new CanvasError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'CANVAS_EXECUTION_SNAPSHOT_TOO_LARGE');
     if (resultId === null) throw new CanvasError(HTTP_STATUS.CONFLICT, 'UPSTREAM_RESULT_REQUIRED');
     return { resultId, ...source };
   });
@@ -45,8 +49,8 @@ export async function prepareImage(
   owner: string,
   canvasId: string,
   executionId: string,
-  input: Extract<ExecutionInput, { modelRef: string }>,
-  sources: readonly FrozenImageInput[],
+  input: Extract<ExecutionInput, { operation: 'image.generate' | 'image.edit' | 'image.outpaint' }>,
+  sources: readonly FrozenSource[],
   materialsInstalled: boolean,
 ): Promise<PreparedExecution> {
   if (sources.some((source) => source.materialId !== null))

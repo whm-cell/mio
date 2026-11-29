@@ -9,7 +9,7 @@ import {
 } from '../asset-library/references.ts';
 import type { AppendResult, ResultBatch, SelectResult, UsedInput } from './contracts.ts';
 import { CanvasError, invalidBody } from './contracts.ts';
-import type { ExecutionRow } from './execution-contracts.ts';
+import type { ExecutionOutput, ExecutionRow } from './execution-contracts.ts';
 import { authorizeCanvasMedia, enqueueCanvasDerivatives } from './media-bindings.ts';
 import type { NodeRow, ResultRow } from './rows.ts';
 import { resultJsonSQL, resultView } from './rows.ts';
@@ -181,7 +181,7 @@ export async function selectCurrentResult(
 export async function appendExecutionBatch(
   client: PoolClient,
   execution: ExecutionRow,
-  outputs: readonly { index: number; assetId: string }[],
+  outputs: readonly ExecutionOutput[],
 ) {
   const { owner_id: owner, canvas_id: canvasId, node_id: nodeId } = execution;
   const node = (
@@ -200,8 +200,9 @@ export async function appendExecutionBatch(
   );
   const added = (
     await client.query<Omit<ResultRow, 'used_inputs'>>(
-      `INSERT INTO mio_canvas_results(id,owner_id,canvas_id,node_id,batch_id,output_index,asset_id)
-        SELECT id,$1,$2,$3,$4,ordinal,asset FROM unnest($5::uuid[],$6::integer[],$7::uuid[]) o(id,ordinal,asset)
+      `INSERT INTO mio_canvas_results(id,owner_id,canvas_id,node_id,batch_id,output_index,asset_id,text_body,transcript)
+        SELECT id,$1,$2,$3,$4,ordinal,asset,body,transcript
+        FROM unnest($5::uuid[],$6::integer[],$7::uuid[],$8::text[],$9::text[]) o(id,ordinal,asset,body,transcript)
         ON CONFLICT(owner_id,canvas_id,node_id,batch_id,output_index) DO NOTHING
         RETURNING id,output_index,asset_id,text_body,material_id,transcript`,
       [
@@ -211,21 +212,26 @@ export async function appendExecutionBatch(
         execution.id,
         outputs.map(() => createId()),
         outputs.map((output) => output.index),
-        outputs.map((output) => output.assetId),
+        outputs.map((output) => ('assetId' in output ? output.assetId : null)),
+        outputs.map((output) => ('text' in output ? output.text : null)),
+        outputs.map((output) => ('assetId' in output ? (output.transcript ?? null) : null)),
       ],
     )
   ).rows;
   if (added.length === 0) return [];
   const holderType = businessHolderType({ type: 'canvas', id: canvasId });
-  await replaceAssetHolders(
-    client,
-    owner,
-    added.map((row) => ({
-      type: holderType,
-      id: 'result:' + row.id,
-      assetIds: [row.asset_id!],
-    })),
+  const holds = added.flatMap((row) =>
+    row.asset_id === null
+      ? []
+      : [
+          {
+            type: holderType,
+            id: 'result:' + row.id,
+            assetIds: [row.asset_id],
+          },
+        ],
   );
+  if (holds.length > 0) await replaceAssetHolders(client, owner, holds);
   const results = added
     .sort((left, right) => left.output_index - right.output_index)
     .map((row) => ({ ...row, used_inputs: execution.used_inputs }));

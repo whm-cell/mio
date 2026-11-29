@@ -1,5 +1,6 @@
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import type { ChatRuntimeSnapshot } from '../providers/contracts.ts';
 import type { AssetObjectStore } from '../assets/contracts.ts';
 import { canonicalMedia } from '../compute/media/model.ts';
 import { CanvasError } from './contracts.ts';
@@ -7,6 +8,7 @@ import type { AppendResult, CanvasPatch, PageInput, SelectResult } from './contr
 import { saveCanvasPositions } from './document-store.ts';
 import type { ExecutionInput } from './execution-contracts.ts';
 import {
+  cancelExecution,
   createExecution,
   listExecutions,
   readExecution,
@@ -17,6 +19,8 @@ import { ownedCanvas, requireActive } from './store.ts';
 import type { CanvasStore } from './store.ts';
 import type { ExecutionView } from './execution-store.ts';
 import type { BrowserTransformProof } from './transform-image.ts';
+import { textActor } from './text-prompt.ts';
+import type { CanvasTextPorts } from './text-prompt.ts';
 import { verifyBrowserTransform } from './transform-image.ts';
 
 function fingerprint(input: unknown): string {
@@ -28,6 +32,8 @@ export function createCanvasService(
   imageAvailable: () => boolean = () => false,
   wakeExecutions: () => void = () => {},
   objects?: AssetObjectStore,
+  text: () => CanvasTextPorts | undefined = () => undefined,
+  cancelLocalText: (id: string) => void = () => {},
 ) {
   return {
     createProject(owner: string, requestId: string, name: string) {
@@ -64,14 +70,15 @@ export function createCanvasService(
     canvases: (owner: string, projectId: string, query: PageInput) =>
       store.canvases(owner, projectId, query),
     canvas: (owner: string, canvasId: string) => store.canvas(owner, canvasId),
-    patchCanvas(owner: string, canvasId: string, input: CanvasPatch) {
+    async patchCanvas(owner: string, canvasId: string, input: CanvasPatch) {
       const { requestId, baseRevision, title, parsed } = input;
       const inputHash = fingerprint({
         baseRevision,
         title: title ?? null,
         document: parsed?.document ?? null,
       });
-      return store.write(
+      let stopped: readonly string[] = [];
+      const result = await store.write(
         owner,
         'PATCH canvas:' + canvasId,
         requestId,
@@ -82,10 +89,19 @@ export function createCanvasService(
           if (canvas.revision !== baseRevision)
             throw new CanvasError(HTTP_STATUS.CONFLICT, 'REVISION_CONFLICT');
           if (parsed)
-            await saveCanvasPositions(client, owner, canvasId, parsed, store.materialsInstalled);
+            stopped = await saveCanvasPositions(
+              client,
+              owner,
+              canvasId,
+              parsed,
+              store.materialsInstalled,
+            );
           return store.saveCanvas(client, owner, canvas, title, parsed?.document);
         },
       );
+      for (const id of stopped) cancelLocalText(id);
+      if (stopped.length > 0) wakeExecutions();
+      return result;
     },
     archiveCanvas(owner: string, canvasId: string, requestId: string) {
       return store.write(owner, 'DELETE canvas:' + canvasId, requestId, '', (client) =>
@@ -108,19 +124,41 @@ export function createCanvasService(
       const scope = 'POST execution:' + canvasId;
       const hash = fingerprint(input);
       let transformProof: BrowserTransformProof | undefined;
-      if (input.operation === 'image.transform') {
-        const replay = await store.replay<ExecutionView>(
-          store.pool,
-          owner,
-          scope,
-          input.requestId,
-          hash,
-        );
+      let textSnapshot: ChatRuntimeSnapshot | undefined;
+      if (input.operation === 'image.transform' || input.operation === 'text.generate') {
+        const previous = () =>
+          store.replay<ExecutionView>(store.pool, owner, scope, input.requestId, hash);
+        const replay = await previous();
         if (replay !== undefined) return replay;
-        transformProof = await verifyBrowserTransform(store, owner, canvasId, input, objects);
+        try {
+          if (input.operation === 'image.transform') {
+            transformProof = await verifyBrowserTransform(store, owner, canvasId, input, objects);
+          } else {
+            requireActive(await ownedCanvas(store.pool, owner, canvasId));
+            const ports = text();
+            if (!ports)
+              throw new CanvasError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'CANVAS_TEXT_UNAVAILABLE');
+            const actor = textActor(owner);
+            const selection = await ports.provider.selectChat(actor, input.modelRef);
+            textSnapshot = await ports.provider.resolveChat(actor, selection);
+          }
+        } catch (error) {
+          const concurrent = await previous();
+          if (concurrent !== undefined) return concurrent;
+          throw error;
+        }
       }
       const result = await store.write(owner, scope, input.requestId, hash, (client) =>
-        createExecution(store, client, owner, canvasId, input, imageAvailable(), transformProof),
+        createExecution(
+          store,
+          client,
+          owner,
+          canvasId,
+          input,
+          imageAvailable(),
+          transformProof,
+          textSnapshot,
+        ),
       );
       wakeExecutions();
       return result;
@@ -137,6 +175,23 @@ export function createCanvasService(
         '',
         (client) => requestExecutionRecovery(client, owner, canvasId, id, imageAvailable()),
       );
+      wakeExecutions();
+      return result;
+    },
+    async cancelExecution(owner: string, canvasId: string, id: string, requestId: string) {
+      let signal = false;
+      const result = await store.write(
+        owner,
+        'POST execution cancel:' + canvasId + ':' + id,
+        requestId,
+        '',
+        async (client) => {
+          const requested = await cancelExecution(client, owner, canvasId, id);
+          signal = requested.signal;
+          return requested.view;
+        },
+      );
+      if (signal) cancelLocalText(id);
       wakeExecutions();
       return result;
     },

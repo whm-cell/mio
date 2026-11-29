@@ -1,10 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { HttpError } from '@mio/foundation/errors';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { AssetPrincipal } from '../assets/contracts.ts';
-import { AssetLibraryError } from '../asset-library/contracts.ts';
-import { RequestBodyError } from '../http-request.ts';
 import {
   allowJsonWrite,
   allowRouteMethod,
@@ -41,7 +40,7 @@ type Route =
   | { kind: 'selection'; id: string; nodeId: string; methods: readonly ['PUT'] }
   | { kind: 'executions'; id: string; methods: readonly ['GET', 'POST'] }
   | { kind: 'execution'; id: string; executionId: string; methods: readonly ['GET'] }
-  | { kind: 'recovery'; id: string; executionId: string; methods: readonly ['POST'] };
+  | { kind: 'recovery' | 'cancel'; id: string; executionId: string; methods: readonly ['POST'] };
 
 function pathNodeId(segment: string | undefined): string | undefined {
   if (segment === undefined) return undefined;
@@ -76,8 +75,13 @@ function route(path: string): Route | undefined {
     if (!segment || !isUuidV4(segment)) return undefined;
     if (parts.length === 7)
       return { kind: 'execution', id, executionId: segment, methods: ['GET'] };
-    if (parts.length === 8 && action === 'recover')
-      return { kind: 'recovery', id, executionId: segment, methods: ['POST'] };
+    if (parts.length === 8 && (action === 'recover' || action === 'cancel'))
+      return {
+        kind: action === 'recover' ? 'recovery' : 'cancel',
+        id,
+        executionId: segment,
+        methods: ['POST'],
+      };
   }
   return undefined;
 }
@@ -213,6 +217,26 @@ function executionInput(body: Body): ExecutionInput {
     expectedOutputVersion: version(body.expectedOutputVersion),
   };
   const parameters = body.parameters as Body;
+  if (body.operation === 'text.generate') {
+    const { prompt } = parameters;
+    if (
+      Object.keys(parameters).some((key) => key !== 'prompt') ||
+      (prompt !== undefined && !isStorableText(prompt))
+    )
+      invalidBody();
+    const modelRef = body.modelRef;
+    if (
+      modelRef !== undefined &&
+      (!isStorableText(modelRef) || !/^onelink:model:[a-z0-9-]{1,256}$/.test(modelRef))
+    )
+      invalidBody();
+    return {
+      ...identity,
+      operation: 'text.generate',
+      ...(modelRef === undefined ? {} : { modelRef }),
+      parameters: prompt === undefined ? {} : { prompt },
+    };
+  }
   if (body.operation === 'image.transform') {
     if (
       body.modelRef !== undefined ||
@@ -354,6 +378,8 @@ function write(service: CanvasService, owner: string, method: string, target: Ro
       return service.startExecution(owner, target.id, executionInput(body));
     case 'recovery':
       return service.recoverExecution(owner, target.id, target.executionId, requestBody(body, []));
+    case 'cancel':
+      return service.cancelExecution(owner, target.id, target.executionId, requestBody(body, []));
     case 'execution':
       throw new Error('CANVAS_WRITE_ROUTE_UNREACHABLE');
   }
@@ -399,7 +425,7 @@ export function createCanvasHandler(
       const status =
         method !== 'POST'
           ? HTTP_STATUS.OK
-          : target.kind === 'executions' || target.kind === 'recovery'
+          : target.kind === 'executions' || target.kind === 'recovery' || target.kind === 'cancel'
             ? HTTP_STATUS.ACCEPTED
             : HTTP_STATUS.CREATED;
       response.writeHead(status, {
@@ -407,12 +433,7 @@ export function createCanvasHandler(
       });
       response.end(JSON.stringify(result));
     } catch (error) {
-      if (
-        error instanceof RequestBodyError ||
-        error instanceof CanvasError ||
-        error instanceof AssetLibraryError
-      )
-        return fail(error.status, error.code);
+      if (error instanceof HttpError) return fail(error.status, error.code);
       if (
         error instanceof Error &&
         'code' in error &&

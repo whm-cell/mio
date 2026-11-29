@@ -92,8 +92,17 @@ CREATE TABLE IF NOT EXISTS mio_canvas_executions (
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   FOREIGN KEY(owner_id,canvas_id) REFERENCES mio_canvases(owner_id,id)
 );
+ALTER TABLE mio_canvas_executions DROP CONSTRAINT IF EXISTS mio_canvas_executions_status_check;
+ALTER TABLE mio_canvas_executions ADD CONSTRAINT mio_canvas_executions_status_check
+  CHECK(status IN ('queued','running','succeeded','partial','failed','unknown','cancelled'));
+ALTER TABLE mio_canvas_executions ADD COLUMN IF NOT EXISTS operation text GENERATED ALWAYS AS (prepared->>'operation') STORED;
+ALTER TABLE mio_canvas_executions ADD COLUMN IF NOT EXISTS cancel_requested boolean NOT NULL DEFAULT false;
+ALTER TABLE mio_canvas_executions ADD COLUMN IF NOT EXISTS text_abort_cause text
+  CHECK(text_abort_cause IN ('user','shutdown'));
+ALTER TABLE mio_canvas_executions ADD COLUMN IF NOT EXISTS model_observation jsonb;
 CREATE INDEX IF NOT EXISTS mio_canvas_executions_page ON mio_canvas_executions(owner_id,canvas_id,list_order DESC);
-CREATE INDEX IF NOT EXISTS mio_canvas_executions_pending ON mio_canvas_executions(run_after,list_order)
+DROP INDEX IF EXISTS mio_canvas_executions_pending;
+CREATE INDEX IF NOT EXISTS mio_canvas_executions_operation_due ON mio_canvas_executions(operation,run_after,list_order)
   WHERE status IN ('queued','running');
 ${accountClosureSchemaSQL(canvasTables.map((table) => [table, 'owner_id']))}
 `;
@@ -111,7 +120,7 @@ const expectedColumns = {
   mio_canvas_requests: 'owner_id,scope,request_id,fingerprint,response',
   mio_canvas_derivatives: 'owner_id,asset_id,request_id,job_id,error_code,next_attempt_at',
   mio_canvas_executions:
-    'id,owner_id,canvas_id,node_id,node_generation,expected_output_version,prepared,used_inputs,status,downstream_id,can_recover,recovery_until,recovery_checkpoint,error_code,lease_id,lease_until,run_after,list_order,created_at,updated_at',
+    'id,owner_id,canvas_id,node_id,node_generation,expected_output_version,prepared,used_inputs,status,operation,downstream_id,can_recover,recovery_until,recovery_checkpoint,error_code,cancel_requested,text_abort_cause,model_observation,lease_id,lease_until,run_after,list_order,created_at,updated_at',
 } satisfies Record<(typeof canvasTables)[number], string>;
 
 /** Startup only discovers installations and reads their schema. */

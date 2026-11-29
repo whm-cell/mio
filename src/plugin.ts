@@ -83,6 +83,8 @@ import { openCanvasStore } from './canvas/store.ts';
 import { withCanvasAssetResolution } from './canvas/resolve.ts';
 import { startCanvasDerivatives } from './canvas/derivatives.ts';
 import { startCanvasExecutions } from './canvas/execution-worker.ts';
+import type { CanvasTextPorts } from './canvas/text-prompt.ts';
+import { startCanvasTextExecutions } from './canvas/text-worker.ts';
 import { createCosStorage } from './integrations/cos.ts';
 import { readComputeConfig } from './compute/config.ts';
 import { createComputeStore } from './compute/transcode/store.ts';
@@ -341,6 +343,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     let canvasStore: Awaited<ReturnType<typeof openCanvasStore>>;
     let canvasDerivatives: ReturnType<typeof startCanvasDerivatives> | undefined;
     let canvasExecutions: ReturnType<typeof startCanvasExecutions> | undefined;
+    let canvasTextExecutions: ReturnType<typeof startCanvasTextExecutions> | undefined;
+    let canvasText: CanvasTextPorts | undefined;
     let storage: Awaited<ReturnType<typeof createStorageAccounting>> | undefined;
     let storageWorker: ReturnType<typeof startStorageReconciliation> | undefined;
     let storageClosing: Promise<void> | undefined;
@@ -422,6 +426,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
                 () => derivatives?.close(),
                 () => canvasDerivatives?.close(),
                 () => canvasExecutions?.close(),
+                () => canvasTextExecutions?.close(),
                 () => canvas?.close(),
                 () => library.close(),
                 closeStorage,
@@ -434,8 +439,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             createCanvasService(
               canvas,
               () => Boolean(generations),
-              () => canvasExecutions?.wake(),
+              () => {
+                canvasExecutions?.wake();
+                canvasTextExecutions?.wake();
+              },
               objects,
+              () => canvasText,
+              (id) => canvasTextExecutions?.cancelLocal(id),
             ),
             auth.identity,
             authConfig.origins,
@@ -626,6 +636,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       const closeProviders = () =>
         (providerClosing ??= closeMioResources(
           closeAudioAssetDelivery,
+          () => canvasTextExecutions?.close(),
           () => prompts?.close(),
           () => (ownedProviders ? ownedProviders.close() : store.close()),
         ));
@@ -644,6 +655,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           recordVerification: (ownerId, snapshot, evidence) =>
             acquired.recordVerification({ userId: ownerId }, snapshot, evidence),
         });
+        if (canvasStore) {
+          canvasText = { runtime: prompts, provider: acquired };
+          canvasTextExecutions = startCanvasTextExecutions(canvasStore, canvasText);
+        }
         if (computeConfig && assetResources) {
           audio = createAudioJobService(
             acquired.audioStore,
@@ -666,6 +681,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           () => () =>
             closeWithVideo(
               [
+                () => canvasTextExecutions?.close(),
                 () => prompts!.close(),
                 closeCreationLogs,
                 () => notifications?.close(),
@@ -703,6 +719,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       } catch (error) {
         try {
           await closeMioResources(
+            () => canvasTextExecutions?.close(),
             () => prompts?.close(),
             () => audio?.close(),
             closeProviders,

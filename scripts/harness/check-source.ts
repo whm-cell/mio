@@ -517,6 +517,7 @@ export async function checkSource(root: string, files: readonly string[], harnes
         'src/canvas/results.ts',
         'src/canvas/prepare-execution.ts',
         'src/canvas/execution-store.ts',
+        'src/canvas/text-state.ts',
         'src/canvas/account-deletion.ts',
         'src/compute/transcode/store.ts',
         'src/compute/observability/store.ts',

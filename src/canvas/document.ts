@@ -121,7 +121,9 @@ function scanProps(
       mediaType: path.depth === 0 ? record.props.nodeType : null,
     });
   }
-  for (const [key, child] of Object.entries(value)) {
+  // Named positions have the same order before and after PostgreSQL canonicalizes JSON objects.
+  for (const key of Object.keys(value).sort()) {
+    const child = value[key];
     if (key === 'assetId' || key === 'materialId') continue;
     if (!urlFreeText(key) || forbiddenProp.test(key) || mediaIdKey.test(key)) invalidBody();
     scanProps(child, { parent: path, segment: key, depth: path.depth + 1 }, record, inputs);

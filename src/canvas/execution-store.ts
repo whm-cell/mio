@@ -8,12 +8,15 @@ import {
   lockAssetOwner,
   replaceAssetHolders,
 } from '../asset-library/references.ts';
+import type { ChatRuntimeSnapshot } from '../providers/contracts.ts';
 import { transaction } from '../generations/transaction.ts';
 import { CanvasError, invalidBody } from './contracts.ts';
 import type { PageInput, UsedInput } from './contracts.ts';
 import type {
   CanvasExecutionStatus,
+  CanvasOperation,
   ExecutionInput,
+  ExecutionOutput,
   ExecutionRow,
   ImageRecoveryCheckpoint,
   PreparedExecution,
@@ -23,6 +26,8 @@ import { prepareImage, readExecutionSources, visibleImagePrompt } from './prepar
 import { appendExecutionBatch } from './results.ts';
 import { resultJsonSQL } from './rows.ts';
 import { ownedCanvas, ownedNode, page, requireActive } from './store.ts';
+import { prepareText } from './text-prompt.ts';
+import { requestTextCancellation } from './text-state.ts';
 import type { BrowserTransformProof } from './transform-image.ts';
 import type { CanvasStore } from './store.ts';
 
@@ -32,22 +37,58 @@ const outputProjection = `COALESCE((
 ),'[]'::jsonb) AS outputs,
   (e.can_recover AND (e.recovery_until IS NULL OR e.recovery_until>statement_timestamp())) AS current_can_recover`;
 
-function executionView(row: ExecutionRow) {
-  const prepared = row.prepared;
+type ExecutionSummaryRow = Pick<
+  ExecutionRow,
+  | 'id'
+  | 'canvas_id'
+  | 'node_id'
+  | 'operation'
+  | 'status'
+  | 'used_inputs'
+  | 'outputs'
+  | 'error_code'
+  | 'cancel_requested'
+  | 'text_abort_cause'
+  | 'model_observation'
+  | 'can_recover'
+  | 'current_can_recover'
+  | 'created_at'
+  | 'updated_at'
+  | 'list_order'
+>;
+
+function executionSummary(row: ExecutionSummaryRow) {
   return {
     executionId: row.id,
     canvasId: row.canvas_id,
     nodeId: row.node_id,
-    operation: prepared.operation,
+    operation: row.operation,
     status: row.status,
     usedInputs: row.used_inputs,
-    displayPrompt: prepared.operation === 'image.generate' ? visibleImagePrompt(prepared) : null,
     outputs: row.outputs ?? [],
     errorCode: row.error_code,
-    canCancel: false,
+    canCancel:
+      row.operation === 'text.generate' &&
+      row.text_abort_cause === null &&
+      row.model_observation?.finish !== 'stop' &&
+      (row.status === 'queued' || row.status === 'running'),
     canRecover: row.current_can_recover ?? row.can_recover,
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
+  };
+}
+
+function executionView(row: ExecutionRow) {
+  const prepared = row.prepared;
+  return {
+    ...executionSummary(row),
+    displayPrompt:
+      prepared.operation === 'image.generate'
+        ? visibleImagePrompt(prepared)
+        : prepared.operation === 'text.generate'
+          ? prepared.prompt
+          : null,
+    modelObservation: row.model_observation,
   };
 }
 
@@ -59,6 +100,7 @@ export async function createExecution(
   input: ExecutionInput,
   imageAvailable: boolean,
   transformProof?: BrowserTransformProof,
+  textSnapshot?: ChatRuntimeSnapshot,
 ) {
   const canvas = await ownedCanvas(client, owner, canvasId);
   requireActive(canvas);
@@ -67,11 +109,11 @@ export async function createExecution(
   const node = await ownedNode(client, owner, canvasId, input.nodeId);
   if (node.output_version !== input.expectedOutputVersion)
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'OUTPUT_VERSION_CONFLICT');
-  if (node.node_type !== 'image') invalidBody();
+  const { operation } = input;
+  if (node.node_type !== (operation === 'text.generate' ? 'text' : 'image')) invalidBody();
 
   const id = createId();
-  const { operation } = input;
-  if (operation !== 'image.transform' && !imageAvailable)
+  if (operation !== 'image.transform' && operation !== 'text.generate' && !imageAvailable)
     throw new CanvasError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'CANVAS_IMAGE_UNAVAILABLE');
   const sources =
     operation === 'image.transform'
@@ -85,7 +127,9 @@ export async function createExecution(
   const prepared: PreparedExecution =
     operation === 'image.transform'
       ? { operation, ...input.parameters }
-      : await prepareImage(client, owner, canvasId, id, input, sources, store.materialsInstalled);
+      : operation === 'text.generate'
+        ? prepareText(input, sources, textSnapshot!)
+        : await prepareImage(client, owner, canvasId, id, input, sources, store.materialsInstalled);
   const row = (
     await client.query<ExecutionRow>(
       `INSERT INTO mio_canvas_executions(id,owner_id,canvas_id,node_id,node_generation,
@@ -178,13 +222,15 @@ export async function listExecutions(
   query: PageInput,
 ) {
   await ownedCanvas(store.pool, owner, canvasId);
-  const { rows } = await store.pool.query<ExecutionRow>(
-    `SELECT e.*,${outputProjection} FROM mio_canvas_executions e
+  const { rows } = await store.pool.query<ExecutionSummaryRow>(
+    `SELECT e.id,e.canvas_id,e.node_id,e.operation,e.status,e.used_inputs,e.error_code,
+      e.cancel_requested,e.text_abort_cause,e.model_observation,e.can_recover,e.created_at,e.updated_at,e.list_order,${outputProjection}
+      FROM mio_canvas_executions e
       WHERE e.owner_id=$1 AND e.canvas_id=$2 AND ($3::bigint IS NULL OR e.list_order<$3)
       ORDER BY e.list_order DESC LIMIT $4`,
     [owner, canvasId, query.after, query.limit + 1],
   );
-  return page(rows, query, executionView);
+  return page(rows, query, executionSummary);
 }
 
 export async function requestExecutionRecovery(
@@ -220,18 +266,41 @@ export async function requestExecutionRecovery(
   return executionView({ ...next, ...(row.outputs === undefined ? {} : { outputs: row.outputs }) });
 }
 
-export async function claimExecution(store: CanvasStore) {
+export async function cancelExecution(
+  client: PoolClient,
+  owner: string,
+  canvasId: string,
+  id: string,
+) {
+  const row = (
+    await client.query<ExecutionRow>(
+      `SELECT e.*,${outputProjection} FROM mio_canvas_executions e
+        WHERE e.owner_id=$1 AND e.canvas_id=$2 AND e.id=$3`,
+      [owner, canvasId, id],
+    )
+  ).rows[0];
+  if (!row) throw new CanvasError(HTTP_STATUS.NOT_FOUND, 'EXECUTION_NOT_FOUND');
+  if (row.operation !== 'text.generate')
+    throw new CanvasError(HTTP_STATUS.CONFLICT, 'EXECUTION_CANCEL_UNSUPPORTED');
+  const [changed] = await requestTextCancellation(client, owner, canvasId, { executionId: id });
+  return {
+    view: executionView(changed ? { ...row, ...changed } : row),
+    signal: changed !== undefined,
+  };
+}
+
+export async function claimExecution(store: CanvasStore, operations: readonly CanvasOperation[]) {
   return (
     await store.pool.query<ExecutionRow>(
       `WITH due AS (
         SELECT id FROM mio_canvas_executions e
-        WHERE status IN ('queued','running') AND run_after<=now()
+        WHERE operation=ANY($2::text[]) AND status IN ('queued','running') AND run_after<=now()
           AND (lease_until IS NULL OR lease_until<=now())
           AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=e.owner_id)
         ORDER BY run_after,list_order LIMIT 1 FOR UPDATE SKIP LOCKED
       ) UPDATE mio_canvas_executions e SET lease_id=$1,lease_until=now()+interval '5 minutes'
         FROM due WHERE e.id=due.id RETURNING e.*`,
-      [createId()],
+      [createId(), operations],
     )
   ).rows[0];
 }
@@ -248,7 +317,7 @@ export async function deferExecution(store: CanvasStore, row: ExecutionRow, seco
 export interface ExecutionOutcome {
   readonly status: CanvasExecutionStatus;
   readonly downstreamId: string | null;
-  readonly outputs: readonly { index: number; assetId: string }[];
+  readonly outputs: readonly ExecutionOutput[];
   readonly errorCode: string | null;
   readonly canRecover: boolean;
   readonly recoveryUntil: Date | null;
@@ -289,21 +358,26 @@ export async function readImageRecovery(
 export function settleExecution(store: CanvasStore, row: ExecutionRow, outcome: ExecutionOutcome) {
   return transaction(store.pool, async (client) => {
     await lockAssetOwner(client, row.owner_id);
-    const live = await client.query(
-      `SELECT 1 FROM mio_canvas_executions WHERE id=$1 AND owner_id=$2 AND lease_id=$3 FOR UPDATE`,
-      [row.id, row.owner_id, row.lease_id],
-    );
-    if (!live.rowCount) return;
-    if (outcome.outputs.length > 0) await appendExecutionBatch(client, row, outcome.outputs);
+    const live = (
+      await client.query<{ cancel_requested: boolean }>(
+        `SELECT cancel_requested FROM mio_canvas_executions WHERE id=$1 AND owner_id=$2 AND lease_id=$3 FOR UPDATE`,
+        [row.id, row.owner_id, row.lease_id],
+      )
+    ).rows[0];
+    if (!live) return;
+    const cancelled =
+      row.operation === 'text.generate' && live.cancel_requested && outcome.status === 'succeeded';
+    if (!cancelled && outcome.outputs.length > 0)
+      await appendExecutionBatch(client, row, outcome.outputs);
     await client.query(
       `UPDATE mio_canvas_executions SET status=$2,downstream_id=$3,error_code=$4,can_recover=$5,recovery_until=$6,
         recovery_checkpoint=NULL,lease_id=NULL,lease_until=NULL,run_after=now()+interval '1 second',updated_at=now()
         WHERE id=$1`,
       [
         row.id,
-        outcome.status,
+        cancelled ? 'cancelled' : outcome.status,
         outcome.downstreamId,
-        outcome.errorCode,
+        cancelled ? null : outcome.errorCode,
         outcome.canRecover,
         outcome.recoveryUntil,
       ],
@@ -311,7 +385,7 @@ export function settleExecution(store: CanvasStore, row: ExecutionRow, outcome: 
     if (
       row.downstream_id === null &&
       (outcome.downstreamId !== null || (!outcome.canRecover && outcome.status !== 'running')) &&
-      row.prepared.operation !== 'image.transform' &&
+      'inputAssetIds' in row.prepared &&
       row.prepared.inputAssetIds.length > 0
     )
       await replaceAssetHolders(client, row.owner_id, [

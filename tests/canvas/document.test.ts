@@ -118,3 +118,20 @@ describe('canvas document parsing', () => {
     );
   });
 });
+
+it('gives named inputs one canonical order across JSONB object ordering while preserving arrays', () => {
+  const left = randomUUID();
+  const right = randomUUID();
+  const first = {
+    folder: { z: { assetId: right }, alphabetical: { assetId: left } },
+    references: [{ assetId: right }, { assetId: left }],
+  };
+  const reopened = {
+    references: [{ assetId: right }, { assetId: left }],
+    folder: { alphabetical: { assetId: left }, z: { assetId: right } },
+  };
+  const before = parseCanvasDocument(document([node('image', 'image', first)])).inputs;
+  const after = parseCanvasDocument(document([node('image', 'image', reopened)])).inputs;
+  expect(before.map((item) => item.selection.assetId)).toEqual([left, right, right, left]);
+  expect(after).toEqual(before);
+});

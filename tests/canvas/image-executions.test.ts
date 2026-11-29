@@ -257,6 +257,16 @@ it('keeps sparse output indexes, uses the checkpoint recovery path, and does not
     ).toBe(409);
     expect(f.transport).toHaveBeenCalledTimes(1);
 
+    f.transport.mockResolvedValueOnce(Response.json({ data: [] }));
+    const empty = await (await invoke('no output')).json();
+    await expect
+      .poll(async () => (await get(empty.executionId)).status, { timeout: 7000 })
+      .toBe('failed');
+    expect(await get(empty.executionId)).toMatchObject({
+      outputs: [],
+      errorCode: 'IMAGE_NO_OUTPUTS',
+    });
+
     f.transport.mockResolvedValueOnce(
       Response.json({
         data: [
@@ -315,7 +325,7 @@ it('keeps sparse output indexes, uses the checkpoint recovery path, and does not
         .poll(async () => (await get(failed.executionId)).status, { timeout: 9000 })
         .toBe('succeeded');
       expect(await seq()).toBe(2);
-      expect(f.transport).toHaveBeenCalledTimes(3);
+      expect(f.transport).toHaveBeenCalledTimes(4);
       expect((await get(failed.executionId)).outputs).toHaveLength(1);
       expect(
         (await f.pool.query('SELECT count(*)::int AS count FROM mio_asset_history')).rows[0]?.count,
@@ -335,10 +345,19 @@ it('uses stored slot order, delegates a PNG mask, and records a client transform
     const images = await f.start();
     const otherId = randomUUID();
     const prefixKeys: string[] = [];
+    let failPrefix = false;
+    const reading = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
     api = await serveCanvas(f.database.url, f.actor, otherId, false, undefined, images, {
       ...f.objects,
       async readPrefix(key, etag, size, count) {
         prefixKeys.push(key);
+        if (failPrefix) {
+          failPrefix = false;
+          reading.resolve();
+          await resume.promise;
+          throw new Error('controlled prefix failure');
+        }
         const object = f.stored.get(key);
         if (!object || object.etag !== etag || object.bytes.length !== size)
           throw new Error('fixture changed');
@@ -447,7 +466,11 @@ it('uses stored slot order, delegates a PNG mask, and records a client transform
       expect(denied.status).toBe(status);
     }
     expect(prefixKeys).toEqual([mislabeled!.key]);
+    failPrefix = true;
+    const concurrent = api.request(executions, 'POST', transform);
+    await reading.promise;
     const created = await api.request(executions, 'POST', transform);
+    resume.resolve();
     expect(created.status).toBe(202);
     const transformedView = await created.json();
     expect(transformedView).toMatchObject({
@@ -458,7 +481,8 @@ it('uses stored slot order, delegates a PNG mask, and records a client transform
     expect(await (await api.request(executions, 'POST', transform)).json()).toEqual(
       transformedView,
     );
-    expect(prefixKeys).toEqual([mislabeled!.key, transformed!.key]);
+    expect(await (await concurrent).json()).toEqual(transformedView);
+    expect(prefixKeys).toEqual([mislabeled!.key, transformed!.key, transformed!.key]);
     const duplicate = await api.request(executions, 'POST', {
       ...transform,
       requestId: randomUUID(),

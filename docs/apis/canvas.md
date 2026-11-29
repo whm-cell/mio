@@ -200,14 +200,15 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 身份：本人登录 Cookie。
 
-输入：`{requestId,nodeId,baseRevision,expectedOutputVersion,operation,modelRef?,parameters}`。图片节点支持下列操作。
+输入：`{requestId,nodeId,baseRevision,expectedOutputVersion,operation,modelRef?,parameters}`。支持下列操作。
 
+- `text.generate` 在文本节点执行单轮无会话文本请求。可传 `modelRef`，否则采用本人默认聊天模型。参数只接受可选 `prompt`。
 - `image.generate` 以已选文本及请求提示词生成图片，按路由能力接受参考图。
 - `image.edit` 使用参考图编辑，按路由能力接受 `maskAssetId` 的 PNG 蒙版。
 - `image.outpaint` 使用 `geometry` 的 `left,top,right,bottom` 四个整数，模型路由须显式开放 `allowOutpaintGeometry`。
 - `image.transform` 登记浏览器裁剪或翻转的已确认私有 PNG。输入 `parameters: {sourceAssetId,assetId}`，二者为不同的本人资产。省略 `modelRef`。
 
-远端操作传 `modelRef` 并可传 `prompt`。文本以已选正文或请求提示词提供。参考输入可使用 `imageAssetId` 或 `imageAssetIds`。路由参数采用 `async,n,background,moderation,quality,size,aspectRatio,outputFormat,outputCompression,user`，取值和能力由图片服务准入决定。
+远端图片操作传 `modelRef` 并可传 `prompt`。文本以已选正文或请求提示词提供。参考输入可使用 `imageAssetId` 或 `imageAssetIds`。路由参数采用 `async,n,background,moderation,quality,size,aspectRatio,outputFormat,outputCompression,user`，取值和能力由图片服务准入决定。
 
 成功：202 执行视图。远端操作初始阶段为 `queued`，浏览器变换在媒体验证和事务提交后返回 `succeeded`。执行视图包含 `executionId,canvasId,nodeId,operation,status,usedInputs,displayPrompt,outputs,errorCode,canCancel,canRecover,createdAt,updatedAt`。输出中 `index` 保留底层序号，每个成功结果有 `resultId` 及 `assetId`。
 
@@ -221,11 +222,11 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 输入：画布 UUIDv4，可选 `limit`、`cursor`。
 
-成功：200 `{items,nextCursor}`，执行按受理次序倒序。视图反映 `queued`、`running`、`succeeded`、`partial`、`failed` 或 `unknown`。
+成功：200 `{items,nextCursor}`，执行按受理次序倒序。视图反映 `queued`、`running`、`succeeded`、`partial`、`failed` 、`unknown` 或 `cancelled`。
 
 错误：404 `CANVAS_NOT_FOUND`，游标非法返回 400 `QUERY_INVALID`。
 
-副作用：只读。已归档画布保留在途和已结算任务查询。
+副作用：只读。已归档画布保留在途和已结算任务查询。使用执行详情读取 `displayPrompt` 与 `modelObservation`。
 
 ## GET /api/v1/canvases/{id}/executions/{executionId}
 
@@ -250,3 +251,23 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 错误：404 `EXECUTION_NOT_FOUND`，不满足已有任务的恢复条件返回 409 `EXECUTION_NOT_RECOVERABLE`，图片服务未配置返回 503。
 
 副作用：恢复使用底层既有任务查询或原物化检查点。按已经消耗的查询轮次与物化恢复代数识别已执行的恢复。提交结果未知且缺少上游身份的任务保持 `unknown`。
+
+### 文本节点
+
+`text.generate` 通过无会话提示词运行时执行。文本节点从直接上游读取已选正文字节，按连接顺序冻结正文和 `usedInputs`。提供 `parameters.prompt` 时，这段原文单独作为指令，上游正文各进入隔离信封。省略提示词时，将有序正文拼接成一个隔离数据块，配合固定的文本任务指令。该运行时使用本人 BYOK，按选定路由的上下文窗口估算输入和预留输出预算，默认省略推理强度，并只保存文本块。
+
+画布的持久输入快照将直接上游正文限制在共 2 MiB，避免提交合法节点数量的极端图时复制数十 MiB 正文。这项限制与模型接口的参数和预算独立。执行列表仅返回摘要，冻结提示词和模型观测在单个执行详情中查询。
+
+排队文本任务持久化无密钥的路由和凭据版本标识。重新认领排队任务时，只有有效绑定仍一致才在请求内恢复运行时快照。已越过调用标记的执行若失去持有者，按已有持久观测收敛状态，缺少可证实结果时记 `unknown`。模型凭据始终留在内存，执行不会创建 DSH 会话或媒体生成历史。
+
+## POST /api/v1/canvases/{id}/executions/{executionId}/cancel
+
+身份：本人登录 Cookie。
+
+输入：画布 UUIDv4、执行 UUIDv4 和 `{requestId}`。仅支持 `text.generate`。
+
+成功：202 原执行视图。排队执行直接进入 `cancelled`，在途执行接受取消信号后收敛。若已经记录模型的成功结束观测，保留原执行的结算。
+
+错误：404 `EXECUTION_NOT_FOUND`。其他执行类型返回 409 `EXECUTION_CANCEL_UNSUPPORTED`。
+
+副作用：原子登记用户取消意图，提交成功后通知本进程，其他实例从同一持久状态调和。删节点保存采用同样的取消操作。尚未交给提示词运行时的执行无需外部观测；已进入原生调用的执行通过 AbortSignal 协作停止，保留真实模型观测。用户取消与进程关闭以先写入的原因裁决。观测到用户主动中止时保存 `aborted`，进程或网络中断导致结果未知时保存 `unknown`，同一执行不会再次提交模型。

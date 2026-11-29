@@ -2,6 +2,7 @@ import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createLogger } from '@mio/foundation/logging';
 import type { GenerationService } from '../generations/image/service.ts';
+import { remoteImageOperations } from './execution-contracts.ts';
 import type { ExecutionRow } from './execution-contracts.ts';
 import {
   claimExecution,
@@ -27,7 +28,9 @@ function imageOutcome(
     job.status === 'completed'
       ? 'succeeded'
       : job.status === 'partial'
-        ? 'partial'
+        ? readable
+          ? 'partial'
+          : 'failed'
         : job.status === 'unknown'
           ? 'unknown'
           : job.status === 'failed' ||
@@ -41,7 +44,7 @@ function imageOutcome(
     status,
     downstreamId: job.jobId,
     outputs: job.outputs,
-    errorCode: job.errorCode,
+    errorCode: job.status === 'partial' && !readable ? 'IMAGE_NO_OUTPUTS' : job.errorCode,
     ...recovery,
   };
 }
@@ -53,7 +56,7 @@ async function imageExecution(
   signal: AbortSignal,
 ): Promise<ExecutionOutcome> {
   const request = row.prepared;
-  if (request.operation === 'image.transform') throw new Error('CANVAS_TRANSFORM_ALREADY_SETTLED');
+  if (!('modelRef' in request)) throw new Error('CANVAS_IMAGE_OPERATION_INVALID');
   const actor = { userId: row.owner_id, sessionId: 'canvas-execution' };
   // The canvas execution ID is the downstream admission key, including after a lost reply.
   const job =
@@ -104,7 +107,7 @@ export function startCanvasExecutions(store: CanvasStore, image: CanvasImages) {
     if (stop.signal.aborted || working) return;
     working = (async () => {
       for (let count = 0; count < 10 && !stop.signal.aborted; count++) {
-        const row = await claimExecution(store);
+        const row = await claimExecution(store, remoteImageOperations);
         if (!row) return;
         try {
           stop.signal.throwIfAborted();

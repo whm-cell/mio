@@ -9,6 +9,7 @@ import type { StorageHolder } from '../assets/storage.ts';
 import type { InputPosition, NodeKind, ParsedDocument } from './contracts.ts';
 import { CanvasError } from './contracts.ts';
 import { authorizeCanvasMedia, enqueueCanvasDerivatives } from './media-bindings.ts';
+import { requestTextCancellation } from './text-state.ts';
 
 interface ExistingInput {
   readonly position_id: string;
@@ -76,7 +77,7 @@ export async function saveCanvasPositions(
   canvasId: string,
   parsed: ParsedDocument,
   materialsInstalled: boolean,
-): Promise<void> {
+): Promise<readonly string[]> {
   const removedNodes = await syncNodes(client, owner, canvasId, parsed.nodes);
   const old = (
     await client.query<ExistingInput>(
@@ -154,10 +155,15 @@ export async function saveCanvasPositions(
       [owner, canvasId, moved.map(({ id }) => id), moved.map(({ order }) => order)],
     );
   if (removedNodes.length > 0) {
+    const stopped = await requestTextCancellation(client, owner, canvasId, {
+      nodeIds: removedNodes,
+    });
     await client.query(
       `UPDATE mio_canvas_nodes SET removed=true,current_result_id=NULL,output_version=output_version+1,generation=generation+1
         WHERE owner_id=$1 AND canvas_id=$2 AND node_id=ANY($3::text[])`,
       [owner, canvasId, removedNodes],
     );
+    return stopped.map((row) => row.id);
   }
+  return [];
 }

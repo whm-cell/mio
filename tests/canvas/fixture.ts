@@ -5,6 +5,8 @@ import type { AssetObjectStore, AssetPrincipal } from '../../src/assets/contract
 import type { AssetLibraryService } from '../../src/asset-library/service.ts';
 import { startCanvasExecutions } from '../../src/canvas/execution-worker.ts';
 import type { CanvasImages } from '../../src/canvas/execution-worker.ts';
+import type { CanvasTextPorts } from '../../src/canvas/text-prompt.ts';
+import { startCanvasTextExecutions } from '../../src/canvas/text-worker.ts';
 import { createAssetLibraryHandler } from '../../src/asset-library/http.ts';
 import { createCanvasHandler } from '../../src/canvas/http.ts';
 import { withCanvasAssetResolution } from '../../src/canvas/resolve.ts';
@@ -44,10 +46,14 @@ export async function serveCanvas(
   library?: { service: AssetLibraryService; objects: AssetObjectStore },
   images?: CanvasImages,
   objects?: AssetObjectStore,
+  text?: { ports: CanvasTextPorts; start?: false },
 ) {
   await migrateCanvasSchema(databaseURL);
   const store = (await openCanvasStore(databaseURL, derivatives))!;
   const executions = images && startCanvasExecutions(store, images);
+  const textExecutions =
+    text && text.start !== false ? startCanvasTextExecutions(store, text.ports) : undefined;
+  const localFetch = fetch;
   const identity = async (headers: Headers) => {
     const cookie = headers.get('cookie');
     return cookie === 'alice'
@@ -61,8 +67,13 @@ export async function serveCanvas(
     createCanvasService(
       store,
       () => Boolean(images),
-      () => executions?.wake(),
+      () => {
+        executions?.wake();
+        textExecutions?.wake();
+      },
       objects ?? library?.objects,
+      () => text?.ports,
+      (id) => textExecutions?.cancelLocal(id),
     ),
     identity,
     [origin],
@@ -84,6 +95,7 @@ export async function serveCanvas(
       server.close((error) => (error ? failed(error) : done())),
     );
     await executions?.close();
+    await textExecutions?.close();
     await store.close();
   });
 
@@ -94,7 +106,7 @@ export async function serveCanvas(
     cookie = 'alice',
     requestOrigin = origin,
   ) =>
-    fetch('http://127.0.0.1:' + port + '/api/v1/' + path, {
+    localFetch('http://127.0.0.1:' + port + '/api/v1/' + path, {
       method,
       headers: {
         cookie,
@@ -113,7 +125,13 @@ export async function serveCanvas(
     if (!response.ok) throw new Error('create project returned ' + (await response.text()));
     return response.json() as Promise<{ projectId: string; firstCanvasId: string }>;
   }
-  return { store, request, project, stopExecutions: () => executions?.close() };
+  return {
+    store,
+    request,
+    project,
+    stopExecutions: () => executions?.close(),
+    stopTextExecutions: () => textExecutions?.close(),
+  };
 }
 
 export async function canvasFixture(derivatives = false) {

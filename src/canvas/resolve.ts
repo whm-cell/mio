@@ -1,0 +1,85 @@
+import type { AssetLibraryService } from '../asset-library/service.ts';
+import type { AssetObjectStore } from '../assets/contracts.ts';
+import { mediaHlsPath } from '../compute/media/hls.ts';
+import type { CanvasStore } from './store.ts';
+
+interface Derivative {
+  readonly asset_id: string;
+  readonly role: 'thumbnail' | 'poster' | 'preview' | 'hls';
+  readonly job_id: string;
+  readonly raw_key: string;
+  readonly content_type: string;
+}
+
+/** Extend the canvas context only. The asset library still owns authorization and original signing. */
+export function withCanvasAssetResolution(
+  library: AssetLibraryService,
+  store: CanvasStore,
+  objects: AssetObjectStore,
+): AssetLibraryService {
+  return {
+    ...library,
+    async resolve(actor, input) {
+      if (input.context?.type !== 'canvas') return library.resolve(actor, input);
+      const materialIds = input.materialIds;
+      const bound =
+        materialIds.length === 0
+          ? new Set<string>()
+          : await store.materialPositions(actor.userId, input.context.id, materialIds);
+      const resolved = await library.resolve(actor, {
+        ...input,
+        materialIds: materialIds.filter((id) => bound.has(id)),
+      });
+      const materialsById = new Map(resolved.materials.map((item) => [item.materialId, item]));
+      const materials = materialIds.map(
+        (id) => materialsById.get(id) ?? { materialId: id, available: false as const },
+      );
+      if (!store.derivativesEnabled || !objects.originalUrl) return { ...resolved, materials };
+
+      const videos = resolved.assets.flatMap((item) =>
+        item.available && item.contentType.startsWith('video/') ? [item.assetId] : [],
+      );
+      if (videos.length === 0) return { ...resolved, materials };
+      const { rows } = await store.pool.query<Derivative>(
+        `SELECT DISTINCT ON(d.asset_id,f.role) d.asset_id,f.role,j.id AS job_id,a.raw_key,a.content_type
+          FROM mio_canvas_derivatives d JOIN mio_media_jobs j ON j.owner_id=d.owner_id AND j.request_id=d.request_id
+            AND j.state='succeeded' AND j.operation='video.derivatives'
+            AND j.inputs->0->>'assetId'=d.asset_id::text AND j.parameters->>'profile'='canvas'
+          JOIN mio_media_files f ON f.job_id=j.id
+          JOIN mio_assets a ON a.id=f.asset_id AND a.owner_id=d.owner_id AND a.state='ready'
+          WHERE d.owner_id=$1 AND d.asset_id=ANY($2::uuid[]) AND a.raw_key IS NOT NULL
+            AND f.role IN ('thumbnail','poster','preview','hls')
+            AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects g WHERE g.object_key=a.raw_key
+              AND g.state IN ('pending','deleting','deleted'))
+          ORDER BY d.asset_id,f.role,f.ordinal,f.name`,
+        [actor.userId, videos],
+      );
+      const byAsset = new Map<string, Map<Derivative['role'], Derivative>>();
+      for (const item of rows) {
+        let roles = byAsset.get(item.asset_id);
+        if (!roles) byAsset.set(item.asset_id, (roles = new Map()));
+        roles.set(item.role, item);
+      }
+      return {
+        materials,
+        assets: resolved.assets.map((item) => {
+          if (!item.available) return item;
+          const roles = byAsset.get(item.assetId);
+          if (!roles) return item;
+          const signRole = (role: Derivative['role'], fallback: string | null) => {
+            const file = roles.get(role);
+            return file ? objects.originalUrl!(file.raw_key, file.content_type) : fallback;
+          };
+          const hls = roles.get('hls');
+          return {
+            ...item,
+            thumbnailUrl: signRole('thumbnail', item.thumbnailUrl),
+            posterUrl: signRole('poster', item.posterUrl),
+            previewVideoUrl: signRole('preview', item.previewVideoUrl),
+            hlsUrl: hls ? mediaHlsPath(hls.job_id) : item.hlsUrl,
+          };
+        }),
+      };
+    },
+  };
+}

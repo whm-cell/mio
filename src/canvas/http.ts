@@ -1,0 +1,257 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { sha256Utf8 } from '@mio/foundation/hash';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { isUuidV4 } from '@mio/foundation/identifiers';
+import type { AssetPrincipal } from '../assets/contracts.ts';
+import { AssetLibraryError } from '../asset-library/contracts.ts';
+import { RequestBodyError } from '../http-request.ts';
+import {
+  allowJsonWrite,
+  allowRouteMethod,
+  applyAllowedOrigin,
+  readJsonAndRecheck,
+  replyToPreflight,
+  requestCookieHeaders,
+} from '../http-route-guard.ts';
+import { startHttpResponse, writeApiError } from '../http-response.ts';
+import { CanvasError, invalidBody } from './contracts.ts';
+import type {
+  AppendResult,
+  CanvasPatch,
+  PageInput,
+  ResultValue,
+  SelectResult,
+} from './contracts.ts';
+import { isNodeId, isStorableText, parseCanvasDocument } from './document.ts';
+import type { CanvasService } from './service.ts';
+
+const MAX_DOCUMENT_REQUEST_BYTES = 2 * 1024 * 1024;
+type Body = Readonly<Record<string, unknown>>;
+type Route =
+  | { kind: 'projects' | 'canvases'; methods: readonly ['GET', 'POST'] }
+  | { kind: 'project' | 'canvas'; id: string; methods: readonly ['GET', 'PATCH', 'DELETE'] }
+  | { kind: 'results'; id: string; nodeId: string; methods: readonly ['GET', 'POST'] }
+  | { kind: 'selection'; id: string; nodeId: string; methods: readonly ['PUT'] };
+
+function route(path: string): Route | undefined {
+  if (path === '/api/v1/canvas-projects') return { kind: 'projects', methods: ['GET', 'POST'] };
+  if (path === '/api/v1/canvases') return { kind: 'canvases', methods: ['GET', 'POST'] };
+  const parts = path.split('/');
+  const [, , , resource, id, nodes, nodeId, action] = parts;
+  if (!id || !isUuidV4(id)) return undefined;
+  if (parts.length === 5) {
+    if (resource === 'canvas-projects')
+      return { kind: 'project', id, methods: ['GET', 'PATCH', 'DELETE'] };
+    if (resource === 'canvases') return { kind: 'canvas', id, methods: ['GET', 'PATCH', 'DELETE'] };
+  }
+  if (parts.length === 8 && resource === 'canvases' && nodes === 'nodes' && isNodeId(nodeId)) {
+    if (action === 'results') return { kind: 'results', id, nodeId, methods: ['GET', 'POST'] };
+    if (action === 'current-result') return { kind: 'selection', id, nodeId, methods: ['PUT'] };
+  }
+  return undefined;
+}
+
+function queryError(): never {
+  throw new CanvasError(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
+}
+function queryFields(params: URLSearchParams, fields: readonly string[]): void {
+  const keys = new Set<string>();
+  for (const key of params.keys()) {
+    if (!fields.includes(key) || keys.has(key)) queryError();
+    keys.add(key);
+  }
+}
+function pagination(params: URLSearchParams, scope: string): PageInput {
+  const rawLimit = params.get('limit');
+  if (rawLimit !== null && !/^(?:[1-9]|[1-9][0-9]|100)$/.test(rawLimit)) queryError();
+  const limit = rawLimit === null ? 20 : Number(rawLimit);
+  const cursor = params.get('cursor');
+  if (cursor === null) return { scope, limit, after: null };
+  try {
+    if (!/^[a-zA-Z0-9_-]{1,256}$/.test(cursor)) queryError();
+    const bytes = Buffer.from(cursor, 'base64url');
+    if (bytes.toString('base64url') !== cursor) queryError();
+    const value: unknown = JSON.parse(bytes.toString('utf8'));
+    if (
+      !value ||
+      typeof value !== 'object' ||
+      !('scope' in value) ||
+      value.scope !== scope ||
+      !('after' in value) ||
+      typeof value.after !== 'string' ||
+      !/^[1-9][0-9]{0,18}$/.test(value.after) ||
+      BigInt(value.after) > 9223372036854775807n ||
+      Object.keys(value).length !== 2
+    )
+      queryError();
+    return { scope, limit, after: value.after };
+  } catch {
+    return queryError();
+  }
+}
+function requestBody(body: Body, fields: readonly string[]): string {
+  if (Object.keys(body).some((key) => key !== 'requestId' && !fields.includes(key))) invalidBody();
+  return uuid(body.requestId);
+}
+function uuid(value: unknown): string {
+  if (typeof value !== 'string' || !isUuidV4(value)) return invalidBody();
+  return value;
+}
+function label(value: unknown): string {
+  if (!isStorableText(value)) invalidBody();
+  const text = value.trim();
+  if (text.length === 0 || text.length > 128 || /[\x00-\x1f\x7f]/.test(text)) invalidBody();
+  return text;
+}
+function version(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > 2147483647)
+    return invalidBody();
+  return value;
+}
+function parsePatch(body: Body): CanvasPatch {
+  const requestId = requestBody(body, ['baseRevision', 'title', 'document']);
+  const baseRevision = version(body.baseRevision);
+  if (body.title === undefined && body.document === undefined) invalidBody();
+  return {
+    requestId,
+    baseRevision,
+    ...(body.title === undefined ? {} : { title: label(body.title) }),
+    ...(body.document === undefined ? {} : { parsed: parseCanvasDocument(body.document) }),
+  };
+}
+function resultInput(body: Body): AppendResult {
+  const requestId = requestBody(body, ['expectedOutputVersion', 'text', 'assetId', 'materialId']);
+  const expectedOutputVersion = version(body.expectedOutputVersion);
+  const fields = ['text', 'assetId', 'materialId'].filter((field) => Object.hasOwn(body, field));
+  if (fields.length !== 1) invalidBody();
+  let value: ResultValue;
+  if (fields[0] === 'text') {
+    if (!isStorableText(body.text)) invalidBody();
+    value = { text: body.text };
+  } else if (fields[0] === 'assetId') value = { assetId: uuid(body.assetId) };
+  else value = { materialId: uuid(body.materialId) };
+  return { requestId, expectedOutputVersion, value };
+}
+function selectInput(body: Body): SelectResult {
+  const requestId = requestBody(body, ['expectedOutputVersion', 'resultId']);
+  return {
+    requestId,
+    expectedOutputVersion: version(body.expectedOutputVersion),
+    resultId: uuid(body.resultId),
+  };
+}
+
+function read(service: CanvasService, owner: string, params: URLSearchParams, target: Route) {
+  if (target.kind === 'projects') {
+    queryFields(params, ['q', 'cursor', 'limit']);
+    const search = params.get('q')?.trim() ?? null;
+    if (search !== null && (!isStorableText(search) || search.length === 0 || search.length > 128))
+      queryError();
+    return service.projects(
+      owner,
+      pagination(params, sha256Utf8(JSON.stringify([owner, 'projects', search]))),
+      search,
+    );
+  }
+  if (target.kind === 'canvases') {
+    queryFields(params, ['projectId', 'cursor', 'limit']);
+    const projectId = params.get('projectId');
+    if (projectId === null || !isUuidV4(projectId)) queryError();
+    return service.canvases(
+      owner,
+      projectId,
+      pagination(params, sha256Utf8(JSON.stringify([owner, 'canvases', projectId]))),
+    );
+  }
+  queryFields(params, []);
+  if (target.kind === 'project') return service.project(owner, target.id);
+  if (target.kind === 'canvas') return service.canvas(owner, target.id);
+  if (target.kind === 'results') return service.results(owner, target.id, target.nodeId);
+  throw new Error('CANVAS_READ_ROUTE_UNREACHABLE');
+}
+
+function write(service: CanvasService, owner: string, method: string, target: Route, body: Body) {
+  switch (target.kind) {
+    case 'projects':
+      return service.createProject(owner, requestBody(body, ['name']), label(body.name));
+    case 'canvases':
+      return service.createCanvas(
+        owner,
+        requestBody(body, ['projectId', 'title']),
+        uuid(body.projectId),
+        label(body.title),
+      );
+    case 'project':
+      return method === 'DELETE'
+        ? service.archiveProject(owner, target.id, requestBody(body, []))
+        : service.renameProject(owner, target.id, requestBody(body, ['name']), label(body.name));
+    case 'canvas':
+      return method === 'DELETE'
+        ? service.archiveCanvas(owner, target.id, requestBody(body, []))
+        : service.patchCanvas(owner, target.id, parsePatch(body));
+    case 'results':
+      return service.appendResult(owner, target.id, target.nodeId, resultInput(body));
+    case 'selection':
+      return service.selectResult(owner, target.id, target.nodeId, selectInput(body));
+  }
+}
+
+export function createCanvasHandler(
+  service: CanvasService,
+  identity: (headers: Headers) => Promise<AssetPrincipal | null>,
+  origins: readonly string[],
+) {
+  const allowed = new Set(origins);
+  return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
+    const requestId = startHttpResponse(response);
+    const fail = (status: number, code: string) =>
+      writeApiError(response, status, { code, message: code, requestId }, 'application/json');
+    try {
+      if (!applyAllowedOrigin(request, response, allowed, fail)) return;
+      const url = new URL(request.url ?? '', 'http://mio.invalid');
+      const target = route(url.pathname);
+      if (!target) return fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
+      if (request.method === 'OPTIONS')
+        return replyToPreflight(request, response, target.methods, fail);
+      if (!allowRouteMethod(request, response, target.methods, fail)) return;
+      const method = request.method!;
+      const reading = method === 'GET';
+      if (!reading) {
+        queryFields(url.searchParams, []);
+        if (!allowJsonWrite(request, fail)) return;
+      }
+      const headers = requestCookieHeaders(request);
+      const actor = await identity(headers);
+      if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
+      let result: unknown;
+      if (reading) result = await read(service, actor.userId, url.searchParams, target);
+      else {
+        const limit =
+          target.kind === 'canvas' && method === 'PATCH' ? MAX_DOCUMENT_REQUEST_BYTES : 8192;
+        const parsed = await readJsonAndRecheck(request, limit, () => identity(headers), true);
+        if (!parsed.actor || parsed.actor.userId !== actor.userId)
+          return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
+        result = await write(service, parsed.actor.userId, method, target, parsed.body);
+      }
+      response.writeHead(method === 'POST' ? HTTP_STATUS.CREATED : HTTP_STATUS.OK, {
+        'content-type': 'application/json',
+      });
+      response.end(JSON.stringify(result));
+    } catch (error) {
+      if (
+        error instanceof RequestBodyError ||
+        error instanceof CanvasError ||
+        error instanceof AssetLibraryError
+      )
+        return fail(error.status, error.code);
+      if (
+        error instanceof Error &&
+        'code' in error &&
+        error.code === 'P0001' &&
+        error.message === 'ACCOUNT_DELETED'
+      )
+        return fail(HTTP_STATUS.UNAUTHORIZED, 'ACCOUNT_DELETED');
+      return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'CANVAS_UNAVAILABLE');
+    }
+  };
+}

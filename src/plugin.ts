@@ -77,6 +77,11 @@ import { createAssetLibraryStore } from './asset-library/store.ts';
 import { createAssetLibraryService } from './asset-library/service.ts';
 import { createAssetLibraryHandler } from './asset-library/http.ts';
 import { createPersonalLibraryHandler } from './personal-library/http.ts';
+import { createCanvasHandler } from './canvas/http.ts';
+import { createCanvasService } from './canvas/service.ts';
+import { openCanvasStore } from './canvas/store.ts';
+import { withCanvasAssetResolution } from './canvas/resolve.ts';
+import { startCanvasDerivatives } from './canvas/derivatives.ts';
 import { createCosStorage } from './integrations/cos.ts';
 import { readComputeConfig } from './compute/config.ts';
 import { createComputeStore } from './compute/transcode/store.ts';
@@ -332,6 +337,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     let materials: MaterialService | undefined;
     let assets: ReturnType<typeof createAssetService> | undefined;
     let assetLibrary: ReturnType<typeof createAssetLibraryService> | undefined;
+    let canvasStore: Awaited<ReturnType<typeof openCanvasStore>>;
+    let canvasDerivatives: ReturnType<typeof startCanvasDerivatives> | undefined;
     let storage: Awaited<ReturnType<typeof createStorageAccounting>> | undefined;
     let storageWorker: ReturnType<typeof startStorageReconciliation> | undefined;
     let storageClosing: Promise<void> | undefined;
@@ -397,6 +404,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           objects,
           Boolean(computeConfig),
         ));
+        canvasStore = await openCanvasStore(assetConfig.databaseURL, Boolean(computeConfig));
+        const canvas = canvasStore;
         vision = createConversationVision((owner, id, expected, signal) =>
           acquired.readVisionSource(owner, id, expected, signal),
         );
@@ -409,14 +418,26 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
                 () => audio?.close(),
                 closeAudioAssetDelivery,
                 () => derivatives?.close(),
+                () => canvasDerivatives?.close(),
+                () => canvas?.close(),
                 () => library.close(),
                 closeStorage,
               ],
               () => acquired.close(),
             ),
         );
+        if (canvas) {
+          const handler = createCanvasHandler(
+            createCanvasService(canvas),
+            auth.identity,
+            authConfig.origins,
+          );
+          for (const path of ['/api/v1/canvas-projects', '/api/v1/canvases']) {
+            ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path, handler }));
+          }
+        }
         const libraryHandler = createAssetLibraryHandler(
-          library,
+          canvas ? withCanvasAssetResolution(library, canvas, objects) : library,
           auth.identity,
           authConfig.origins,
         );
@@ -450,6 +471,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         );
       } catch (error) {
         await closeMioResources(
+          () => canvasStore?.close(),
           () => assetLibrary?.close(),
           closeStorage,
           () => (assets ? assets.close() : store.close()),
@@ -512,11 +534,14 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           },
         ));
         derivatives = startAssetDerivatives(assetResources.store, acquired);
+        if (canvasStore) canvasDerivatives = startCanvasDerivatives(canvasStore, acquired);
         ctx.effect(() => () => {
           const scheduler = derivatives?.close();
+          const canvasScheduler = canvasDerivatives?.close();
           return closeMioResources(
             () => acquired.close(),
             () => scheduler,
+            () => canvasScheduler,
           );
         });
         ctx.effect(() =>
@@ -529,6 +554,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       } catch (error) {
         const scheduler = derivatives?.close();
         await closeMioResources(
+          () => canvasDerivatives?.close(),
           () => (media ? media.close() : store.close()),
           () => scheduler,
         );

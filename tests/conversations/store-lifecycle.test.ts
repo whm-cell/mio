@@ -41,6 +41,29 @@ async function startStore() {
   return (store = await createConversationStore(database!.url));
 }
 
+it('requires the nullable native input correlation column without migrating during schema checks', async () => {
+  await pool.query(conversationSchemaSQL);
+  expect(
+    (
+      await pool.query(`SELECT data_type,is_nullable,column_default FROM information_schema.columns
+    WHERE table_schema=current_schema() AND table_name='mio_conversation_requests'
+      AND column_name='input_message_id'`)
+    ).rows,
+  ).toEqual([{ data_type: 'text', is_nullable: 'YES', column_default: null }]);
+  await pool.query('ALTER TABLE mio_conversation_requests DROP COLUMN input_message_id');
+  await expect(checkConversationSchema(pool)).rejects.toThrow('input_message_id');
+  await expect(createConversationStore(database!.url)).rejects.toThrow('CONVERSATION_SCHEMA');
+  expect(
+    (
+      await pool.query(`SELECT column_name FROM information_schema.columns
+    WHERE table_schema=current_schema() AND table_name='mio_conversation_requests'
+      AND column_name='input_message_id'`)
+    ).rows,
+  ).toEqual([]);
+  await pool.query(conversationSchemaSQL);
+  await checkConversationSchema(pool);
+});
+
 it('migrates pre-lifecycle metadata and preserves activity and receipts on repeat', async () => {
   await pool.query(`
     CREATE TABLE mio_conversations (
@@ -177,7 +200,11 @@ it('migrates pre-lifecycle metadata and preserves activity and receipts on repea
   );
   expect(
     (await pool.query('SELECT to_jsonb(r) AS row FROM mio_conversation_requests r')).rows,
-  ).toEqual(originalRequests.map(({ row }) => ({ row: { ...row, audio_context: null } })));
+  ).toEqual(
+    originalRequests.map(({ row }) => ({
+      row: { ...row, audio_context: null, input_message_id: null },
+    })),
+  );
   await checkConversationSchema(pool);
   store = await createConversationStore(database!.url);
   const created = await store.create(owner, randomUUID());

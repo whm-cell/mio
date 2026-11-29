@@ -467,6 +467,33 @@ export function createConversationService(
         return engine.history(row.dsh_session_id, after, limit, stopped);
       });
     },
+    readCompletedTurnText(actor: Principal, id: string, requestId: string, signal?: AbortSignal) {
+      return admit(actor, async () => {
+        const stopped = AbortSignal.any([admissionStop.signal, ...(signal ? [signal] : [])]);
+        stopped.throwIfAborted();
+        const input = await store.turnInput(actor, id, requestId);
+        stopped.throwIfAborted();
+        if (input.row.purpose !== 'drama-script')
+          throw new ConversationError(HTTP_STATUS.CONFLICT, 'CONVERSATION_PURPOSE_INVALID');
+        if (input.receipt.status !== 'completed')
+          throw new ConversationError(HTTP_STATUS.CONFLICT, 'CONVERSATION_TURN_NOT_COMPLETED');
+        if (!input.inputMessageId)
+          throw new ConversationError(
+            HTTP_STATUS.CONFLICT,
+            'CONVERSATION_TURN_CORRELATION_MISSING',
+          );
+        if (!engine.readCompletedTurnText)
+          throw new ConversationError(
+            HTTP_STATUS.SERVICE_UNAVAILABLE,
+            'CONVERSATION_TURN_UNAVAILABLE',
+          );
+        return engine.readCompletedTurnText(
+          input.row.dsh_session_id,
+          input.inputMessageId,
+          stopped,
+        );
+      });
+    },
     compact(actor: Principal, id: string, requestId: string) {
       return receiveInOrder(actor, id, requestId, async () => {
         const received = await receive(actor, id, requestId, COMPACTION_DIGEST, async (row) => {
@@ -666,8 +693,8 @@ export function createConversationService(
               nativeId,
               requestId,
               text,
-              async () => {
-                await store.inputPersisted(id, requestId);
+              async (inputMessageId) => {
+                await store.inputPersisted(id, requestId, inputMessageId);
                 await syncAssetHolds(actor, id, nativeId).catch(() =>
                   log.warn('CONVERSATION_STORAGE_HOLDERS_UNAVAILABLE'),
                 );

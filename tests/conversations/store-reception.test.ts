@@ -6,6 +6,73 @@ import { conversationSchemaSQL } from '../../src/conversations/schema.ts';
 import { createConversationStore } from '../../src/conversations/store.ts';
 import { authDatabase } from '../support/auth-database.ts';
 
+it('persists exact native input identity at the input barrier without exposing it or replacing it on replay', async () => {
+  const database = await authDatabase();
+  const pool = new Pool({ connectionString: database.url });
+  let store: Awaited<ReturnType<typeof createConversationStore>> | undefined;
+  const actor = { userId: randomUUID(), sessionId: 'fixture' };
+  const id = randomUUID();
+  const inputMessageId = 'native-message:exact-CaSe';
+  try {
+    await pool.query(conversationSchemaSQL);
+    store = await createConversationStore(database.url);
+    await store.create(actor, id, undefined, 'drama-script');
+    await store.setReady(id, true);
+    await store.receive(actor, id, 'request', 'digest', async () => undefined);
+    expect(await store.turnInput(actor, id, 'request')).toMatchObject({ inputMessageId: null });
+    await store.inputPersisted(id, 'request', inputMessageId);
+    expect(await store.turnInput(actor, id, 'request')).toMatchObject({
+      inputMessageId,
+      receipt: { status: 'input-persisted' },
+    });
+    await store.inputPersisted(id, 'request', 'different-id');
+    await store.finish(id, 'request', 'completed');
+    await store.inputPersisted(id, 'request');
+    const resolve = vi.fn(async () => undefined);
+    expect(await store.receive(actor, id, 'request', 'digest', resolve)).toMatchObject({
+      fresh: false,
+    });
+    expect(resolve).not.toHaveBeenCalled();
+    expect(await store.request(actor, id, 'request')).toEqual({
+      conversationId: id,
+      requestId: 'request',
+      status: 'completed',
+    });
+    expect(JSON.stringify(await store.snapshot(actor, id))).not.toContain(inputMessageId);
+    await expect(
+      store.turnInput({ ...actor, userId: 'outsider' }, id, 'request'),
+    ).rejects.toMatchObject({
+      status: 404,
+      code: 'CONVERSATION_NOT_FOUND',
+    });
+    await expect(store.turnInput(actor, id, 'missing')).rejects.toMatchObject({
+      code: 'REQUEST_NOT_FOUND',
+    });
+    await store.close();
+    store = await createConversationStore(database.url);
+    expect(await store.turnInput(actor, id, 'request')).toMatchObject({
+      inputMessageId,
+      receipt: { status: 'completed' },
+    });
+    await store.receive(actor, id, 'legacy', 'digest', async () => undefined);
+    await store.inputPersisted(id, 'legacy');
+    await store.finish(id, 'legacy', 'completed');
+    expect(await store.turnInput(actor, id, 'legacy')).toMatchObject({ inputMessageId: null });
+    expect(
+      (
+        await pool.query(
+          'SELECT input_message_id FROM mio_conversation_requests WHERE request_id=$1',
+          ['request'],
+        )
+      ).rows,
+    ).toEqual([{ input_message_id: inputMessageId }]);
+  } finally {
+    await store?.close();
+    await pool.end();
+    await database.close();
+  }
+});
+
 it('admits a legacy callback once and replays the original receipt without resolving the model', async () => {
   const database = await authDatabase();
   const pool = new Pool({ connectionString: database.url });

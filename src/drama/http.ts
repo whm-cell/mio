@@ -18,6 +18,16 @@ import type {
   StylePatch,
 } from './contracts.ts';
 import type { DramaService } from './service.ts';
+import type {
+  AdoptionInput,
+  PublishInput,
+  RestoreInput,
+  RevisionInput,
+  StructureOperation,
+  StructurePatch,
+  TaskInput,
+} from './script-contracts.ts';
+import type { ProviderPrincipal } from '../providers/contracts.ts';
 
 function invalid(): never {
   throw new RequestBodyError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
@@ -156,13 +166,123 @@ function patchEpisode(body: Record<string, unknown>): EpisodePatch {
 }
 function scriptInput(body: Record<string, unknown>): ScriptInput {
   keys(body, ['requestId', 'baseRevision', 'text']);
-  const value = text(body.text, 256 * 1024);
-  if (Buffer.byteLength(value) > 256 * 1024) invalid();
   return {
     requestId: uuid(body.requestId),
     baseRevision: revision(body.baseRevision),
-    text: value,
+    text: scriptText(body.text),
   };
+}
+function revisionInput(body: Record<string, unknown>): RevisionInput {
+  return { requestId: uuid(body.requestId), baseRevision: revision(body.baseRevision) };
+}
+function taskInput(body: Record<string, unknown>): TaskInput {
+  keys(body, [
+    'requestId',
+    'baseRevision',
+    'modelRef',
+    'episodeCount',
+    'episodeDurationSeconds',
+    'instruction',
+  ]);
+  const count = body.episodeCount;
+  const duration = body.episodeDurationSeconds;
+  if (
+    count !== undefined &&
+    (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > 10)
+  )
+    invalid();
+  if (
+    duration !== undefined &&
+    (typeof duration !== 'number' || !Number.isInteger(duration) || duration < 1 || duration > 3600)
+  )
+    invalid();
+  return {
+    ...revisionInput(body),
+    modelRef: text(body.modelRef, 512, true),
+    ...(count === undefined ? {} : { episodeCount: count as number }),
+    ...(duration === undefined ? {} : { episodeDurationSeconds: duration as number }),
+    ...(body.instruction === undefined ? {} : { instruction: text(body.instruction, 3000) }),
+  };
+}
+function object(value: unknown): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) invalid();
+  return value as Record<string, unknown>;
+}
+function scriptText(value: unknown): string {
+  if (typeof value === 'string' && Buffer.byteLength(value) > 256 * 1024)
+    throw new RequestBodyError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'BODY_TOO_LARGE');
+  return text(value, 256 * 1024);
+}
+function structureOperation(value: unknown): StructureOperation {
+  const operation = object(value);
+  const op = choice(operation.op, ['add', 'update', 'remove', 'reorder']);
+  if (op === 'add') {
+    keys(operation, ['op', 'item', 'index']);
+    const item = object(operation.item);
+    keys(item, ['itemId', 'title', 'summary', 'text']);
+    if (
+      typeof operation.index !== 'number' ||
+      !Number.isInteger(operation.index) ||
+      operation.index < 0 ||
+      operation.index > 10
+    )
+      invalid();
+    return {
+      op,
+      index: operation.index,
+      item: {
+        itemId: uuid(item.itemId),
+        title: text(item.title, 100, true),
+        summary: text(item.summary, 3000),
+        text: scriptText(item.text),
+      },
+    };
+  }
+  if (op === 'reorder') {
+    keys(operation, ['op', 'itemIds']);
+    if (!Array.isArray(operation.itemIds) || operation.itemIds.length > 10) invalid();
+    return { op, itemIds: operation.itemIds.map(uuid) };
+  }
+  if (op === 'remove') {
+    keys(operation, ['op', 'itemId']);
+    return { op, itemId: uuid(operation.itemId) };
+  }
+  keys(operation, ['op', 'itemId', 'changes']);
+  const changes = object(operation.changes);
+  keys(changes, ['title', 'summary', 'text']);
+  if (Object.keys(changes).length === 0) invalid();
+  return {
+    op,
+    itemId: uuid(operation.itemId),
+    changes: {
+      ...(changes.title === undefined ? {} : { title: text(changes.title, 100, true) }),
+      ...(changes.summary === undefined ? {} : { summary: text(changes.summary, 3000) }),
+      ...(changes.text === undefined ? {} : { text: scriptText(changes.text) }),
+    },
+  };
+}
+function structurePatch(body: Record<string, unknown>): StructurePatch {
+  keys(body, ['requestId', 'baseRevision', 'operations']);
+  if (!Array.isArray(body.operations) || body.operations.length < 1 || body.operations.length > 100)
+    invalid();
+  return { ...revisionInput(body), operations: body.operations.map(structureOperation) };
+}
+function publishInput(body: Record<string, unknown>): PublishInput {
+  keys(body, ['requestId', 'baseRevision', 'impactPolicy']);
+  return {
+    ...revisionInput(body),
+    impactPolicy: choice(body.impactPolicy, ['preserve_downstream', 'archive_removed']),
+  };
+}
+function adoptionInput(body: Record<string, unknown>): AdoptionInput {
+  keys(body, ['requestId', 'baseRevision', 'conversationId', 'turnRequestId']);
+  const turnRequestId = text(body.turnRequestId, 80, true);
+  if (!/^[A-Za-z0-9_-]+$/.test(turnRequestId)) invalid();
+  return { ...revisionInput(body), conversationId: uuid(body.conversationId), turnRequestId };
+}
+function restoreInput(body: Record<string, unknown>): RestoreInput {
+  keys(body, ['requestId', 'baseRevision', 'revisionId']);
+  return { ...revisionInput(body), revisionId: uuid(body.revisionId) };
 }
 function createStyle(body: Record<string, unknown>): StyleCreate {
   keys(body, ['requestId', 'name', 'profile']);
@@ -254,13 +374,63 @@ type Kind =
   | 'script'
   | 'styles'
   | 'style'
-  | 'operation';
+  | 'operation'
+  | 'workspace'
+  | 'workspace-text'
+  | 'confirm'
+  | 'structure'
+  | 'resplit'
+  | 'regenerate'
+  | 'publish'
+  | 'reopen'
+  | 'revisions'
+  | 'revision'
+  | 'restore'
+  | 'dialogue'
+  | 'adoptions'
+  | 'task';
 interface Route {
   readonly kind: Kind;
   readonly id: string;
   readonly methods: readonly string[];
+  readonly childId?: string;
 }
 function route(path: string): Route | undefined {
+  const nested = path.match(
+    /^\/api\/v1\/drama-projects\/([^/]+)\/(script(?:\/.*)?|tasks\/([^/]+))$/,
+  );
+  if (nested?.[1] && isUuidV4(nested[1])) {
+    const id = nested[1];
+    const suffix = nested[2];
+    if (nested[3] && isUuidV4(nested[3]))
+      return { kind: 'task', id, childId: nested[3], methods: ['GET'] };
+    const routes: Readonly<Record<string, { kind: Kind; methods: readonly string[] }>> = {
+      script: { kind: 'workspace', methods: ['GET'] },
+      'script/text': { kind: 'workspace-text', methods: ['PUT'] },
+      'script/confirm': { kind: 'confirm', methods: ['POST'] },
+      'script/structure': { kind: 'structure', methods: ['GET', 'PATCH'] },
+      'script/structure/resplit': { kind: 'resplit', methods: ['POST'] },
+      'script/structure/publish': { kind: 'publish', methods: ['POST'] },
+      'script/reopen': { kind: 'reopen', methods: ['POST'] },
+      'script/revisions': { kind: 'revisions', methods: ['GET'] },
+      'script/restore': { kind: 'restore', methods: ['POST'] },
+      'script/dialogue': { kind: 'dialogue', methods: ['POST'] },
+      'script/adoptions': { kind: 'adoptions', methods: ['POST'] },
+    };
+    const selected = suffix === undefined ? undefined : routes[suffix];
+    if (selected) return { ...selected, id };
+    const child = suffix?.match(
+      /^script\/(?:revisions\/([^/]+)|structure\/items\/([^/]+)\/regenerate)$/,
+    );
+    const childId = child?.[1] ?? child?.[2];
+    if (childId && isUuidV4(childId))
+      return {
+        kind: child?.[1] === undefined ? 'regenerate' : 'revision',
+        id,
+        childId,
+        methods: child?.[1] === undefined ? ['POST'] : ['GET'],
+      };
+  }
   if (path === '/api/v1/drama-projects')
     return { kind: 'projects', id: '', methods: ['GET', 'POST'] };
   if (path === '/api/v1/visual-styles') return { kind: 'styles', id: '', methods: ['GET', 'POST'] };
@@ -291,9 +461,51 @@ async function dispatch(
   ownerId: string,
   url: URL,
   body: Record<string, unknown>,
+  actor: ProviderPrincipal,
 ): Promise<unknown> {
   const id = selected.id;
   switch (selected.kind) {
+    case 'workspace':
+      return service.run((store) => store.scripts.get(ownerId, id));
+    case 'workspace-text':
+      return service.run((store) => store.scripts.text(ownerId, id, scriptInput(body)));
+    case 'confirm':
+      return service.createTask(actor, id, 'script_confirm', null, taskInput(body));
+    case 'resplit':
+      return service.createTask(actor, id, 'script_resplit', null, taskInput(body));
+    case 'regenerate':
+      return service.createTask(
+        actor,
+        id,
+        'episode_regenerate',
+        selected.childId!,
+        taskInput(body),
+      );
+    case 'structure':
+      if (method === 'GET') return service.run((store) => store.scripts.structure(ownerId, id));
+      return service.run((store) => store.scripts.patch(ownerId, id, structurePatch(body)));
+    case 'publish':
+      return service.run((store) => store.scripts.publish(ownerId, id, publishInput(body)));
+    case 'reopen':
+      keys(body, ['requestId', 'baseRevision']);
+      return service.run((store) => store.scripts.reopen(ownerId, id, revisionInput(body)));
+    case 'revisions':
+      return service.run((store) => store.scripts.revisions(ownerId, id));
+    case 'revision':
+      return service.run((store) => store.scripts.revision(ownerId, id, selected.childId!));
+    case 'restore':
+      return service.run((store) => store.scripts.restore(ownerId, id, restoreInput(body)));
+    case 'task':
+      return service.run((store) => store.tasks.get(ownerId, id, selected.childId!));
+    case 'dialogue':
+      keys(body, ['modelRef']);
+      return service.dialogue(
+        actor,
+        id,
+        body.modelRef === undefined ? undefined : text(body.modelRef, 512, true),
+      );
+    case 'adoptions':
+      return service.adopt(actor, id, adoptionInput(body));
     case 'projects':
       if (method === 'GET')
         return service.run((store) =>
@@ -381,9 +593,13 @@ export function createDramaHandler(
       const body = writing ? await readJsonBody(request, 2 * 1024 * 1024, true) : {};
       if (writing) actor = await identity(headers);
       if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
-      const result = await dispatch(service, selected, method, actor.userId, url, body);
+      const result = await dispatch(service, selected, method, actor.userId, url, body, actor);
+      const asyncTask =
+        selected.kind === 'confirm' ||
+        selected.kind === 'resplit' ||
+        selected.kind === 'regenerate';
       const status =
-        selected.kind === 'copies'
+        selected.kind === 'copies' || asyncTask
           ? HTTP_STATUS.ACCEPTED
           : method === 'POST'
             ? HTTP_STATUS.CREATED
@@ -391,7 +607,7 @@ export function createDramaHandler(
       response
         .writeHead(status, { 'content-type': 'application/json' })
         .end(JSON.stringify(result));
-      if (selected.kind === 'copies') service.wake();
+      if (selected.kind === 'copies' || asyncTask) service.wake();
     } catch (error) {
       if (error instanceof HttpError) return fail(error.status, error.code);
       const pg = error as { code?: string; constraint?: string; message?: string };

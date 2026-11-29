@@ -91,6 +91,20 @@ it('fences every owned table after closure and bounds cleanup without parent cas
     SELECT $1,$2,gen_random_uuid(),'{}' FROM generate_series(1,150)`,
     [owner, project],
   );
+  await f.pool.query(
+    `INSERT INTO mio_drama_tasks(owner_id,project_id,request_id,base_revision,action,model_ref,template_version,snapshot,credential_snapshot,input)
+    SELECT $1,$2,gen_random_uuid(),1,'script_confirm','fixture','drama.script_confirm@v1','{}','{}','[]' FROM generate_series(1,150)`,
+    [owner, project],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_drama_script_revisions(owner_id,project_id,revision,source,text,stage)
+    SELECT $1,$2,n,'manual','private script','draft' FROM generate_series(1,150) n`,
+    [owner, project],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_drama_structures(owner_id,project_id,revision,data) VALUES($1,$2,1,'{}')`,
+    [owner, project],
+  );
   const domain = new AccountDomainStore(f.pool);
   await domain.closeAccount(owner, new Date('2026-11-30T00:00:00Z'));
   const tables = [
@@ -100,6 +114,9 @@ it('fences every owned table after closure and bounds cleanup without parent cas
     'mio_visual_styles',
     'mio_drama_requests',
     'mio_drama_operations',
+    'mio_drama_tasks',
+    'mio_drama_script_revisions',
+    'mio_drama_structures',
   ];
   for (const table of tables)
     await expect(
@@ -107,7 +124,7 @@ it('fences every owned table after closure and bounds cleanup without parent cas
     ).rejects.toMatchObject({ message: 'ACCOUNT_DELETED' });
   expect(accountDeletionDomainNames([], new Set(tables))).toContain('drama');
   const first = await deleteDramaAccount(domain, owner);
-  expect(first).toEqual({ done: false, remaining: 256 });
+  expect(first).toEqual({ done: false, remaining: 356 });
   expect(
     (await f.pool.query('SELECT count(*) FROM mio_drama_episodes WHERE owner_id=$1', [owner]))
       .rows[0]!.count,

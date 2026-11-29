@@ -4,6 +4,9 @@ import type { AccountDomainStore } from '../account-deletion/domain-store.ts';
 export function deleteDramaAccount(store: AccountDomainStore, ownerId: string) {
   return store.batch(ownerId, 'drama', async (client) => {
     for (const table of [
+      'mio_drama_tasks',
+      'mio_drama_script_revisions',
+      'mio_drama_structures',
       'mio_drama_operations',
       'mio_drama_requests',
       'mio_drama_episodes',
@@ -20,6 +23,9 @@ export function deleteDramaAccount(store: AccountDomainStore, ownerId: string) {
       `DELETE FROM mio_drama_projects WHERE id IN (
       SELECT p.id FROM mio_drama_projects p WHERE p.owner_id=$1
         AND NOT EXISTS(SELECT 1 FROM mio_drama_operations o WHERE o.source_project_id=p.id)
+        AND NOT EXISTS(SELECT 1 FROM mio_drama_tasks t WHERE t.project_id=p.id)
+        AND NOT EXISTS(SELECT 1 FROM mio_drama_script_revisions r WHERE r.project_id=p.id)
+        AND NOT EXISTS(SELECT 1 FROM mio_drama_structures s WHERE s.project_id=p.id)
         AND NOT EXISTS(SELECT 1 FROM mio_drama_episodes e WHERE e.project_id=p.id)
         AND NOT EXISTS(SELECT 1 FROM mio_drama_script_workspaces w WHERE w.project_id=p.id)
       ORDER BY p.id LIMIT 100)`,
@@ -28,6 +34,9 @@ export function deleteDramaAccount(store: AccountDomainStore, ownerId: string) {
     return (
       await client.query<{ remaining: number }>(
         `SELECT (
+      (SELECT count(*) FROM mio_drama_tasks WHERE owner_id=$1)+
+      (SELECT count(*) FROM mio_drama_script_revisions WHERE owner_id=$1)+
+      (SELECT count(*) FROM mio_drama_structures WHERE owner_id=$1)+
       (SELECT count(*) FROM mio_drama_operations WHERE owner_id=$1)+
       (SELECT count(*) FROM mio_drama_requests WHERE owner_id=$1)+
       (SELECT count(*) FROM mio_drama_episodes WHERE owner_id=$1)+

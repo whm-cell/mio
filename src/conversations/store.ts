@@ -551,6 +551,18 @@ export class ConversationStore {
     if (!row) throw new ConversationError(HTTP_STATUS.NOT_FOUND, 'REQUEST_NOT_FOUND');
     return receipt(row);
   }
+  /** Internal request correlation; never included in public receipts or snapshots. */
+  async turnInput(actor: Principal, id: string, requestId: string) {
+    const row = await this.owned(actor, id);
+    const request = (
+      await this.pool.query<ReceiptRow & { input_message_id: string | null }>(
+        `SELECT ${receiptColumns}, input_message_id FROM mio_conversation_requests WHERE conversation_id=$1 AND request_id=$2`,
+        [id, requestId],
+      )
+    ).rows[0];
+    if (!request) throw new ConversationError(HTTP_STATUS.NOT_FOUND, 'REQUEST_NOT_FOUND');
+    return { row, receipt: receipt(request), inputMessageId: request.input_message_id };
+  }
   /** Authorize and check an existing request before any mutable provider or asset lookup. */
   async existing(
     actor: Principal,
@@ -713,11 +725,11 @@ export class ConversationStore {
       [id, requestId, JSON.stringify([observation])],
     );
   }
-  async inputPersisted(id: string, requestId: string): Promise<void> {
+  async inputPersisted(id: string, requestId: string, inputMessageId?: string): Promise<void> {
     this.assertActive();
     await this.pool.query(
-      `UPDATE mio_conversation_requests SET status='input-persisted',updated_at=now() WHERE conversation_id=$1 AND request_id=$2 AND status='accepted'`,
-      [id, requestId],
+      `UPDATE mio_conversation_requests SET status='input-persisted',input_message_id=$3,updated_at=now() WHERE conversation_id=$1 AND request_id=$2 AND status='accepted'`,
+      [id, requestId, inputMessageId ?? null],
     );
   }
   async inputAdmitted(

@@ -1,4 +1,7 @@
 import { spawnSync } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { Context } from '@deepseek-ai/cordis';
 import Tools from '@deepseek-ai/dsh-tools';
@@ -16,12 +19,17 @@ import { makeAudioRouteFixture } from '../providers/fixtures/onelink-audio-route
 import { authDatabase } from '../support/auth-database.ts';
 import { registerAssetHistory } from '../../src/asset-library/history.ts';
 import { transaction } from '../../src/generations/transaction.ts';
+import { makeChatRouteFixture } from '../providers/fixtures/onelink-routes-fixture.ts';
+import { kernelRuntime, ScriptedModel } from '../support/kernel-runtime.ts';
+import { conversationSchemaSQL } from '../../src/conversations/schema.ts';
+import { protocolResponse } from '../onelink/fixture.ts';
 
 /** Real plugin, auth, media PostgreSQL and HTTP; COS/provider transports are counted substitutes. */
-export async function dramaFixture() {
+export async function dramaFixture(options: { dialogue?: boolean } = {}) {
   const database = await authDatabase();
   const pool = new Pool({ connectionString: database.url });
-  const ctx = new Context();
+  const root = options.dialogue ? await mkdtemp(join(tmpdir(), 'mio-drama-dialogue-')) : undefined;
+  const ctx = root === undefined ? new Context() : await kernelRuntime(root, new ScriptedModel([]));
   let plugin: ReturnType<Context['plugin']> | undefined;
   const objects = {
     uploadUrl: vi.fn(() => {
@@ -43,14 +51,18 @@ export async function dramaFixture() {
       await ctx.fiber.dispose();
     } finally {
       vi.restoreAllMocks();
+      vi.unstubAllGlobals();
       vi.unstubAllEnvs();
       await pool.end();
       await database.close();
+      if (root !== undefined) await rm(root, { recursive: true, force: true });
     }
   };
   try {
-    await ctx.plugin(SystemPrompt);
-    await ctx.plugin(Tools);
+    if (!options.dialogue) {
+      await ctx.plugin(SystemPrompt);
+      await ctx.plugin(Tools);
+    }
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 });
     const origin = ctx.webServer.getOrigin();
     for (const key of [
@@ -92,6 +104,24 @@ export async function dramaFixture() {
       expect(result.status, result.stdout + result.stderr).toBe(0);
     }
     await pool.query(providerSchemaSQL);
+    if (options.dialogue) {
+      await pool.query(conversationSchemaSQL);
+      vi.stubEnv('MIO_CONVERSATIONS_DATABASE_URL', database.url);
+    }
+    const modelRequests: { request: Request; body: Record<string, unknown> }[] = [];
+    const modelResponses: ((request: Request) => Response | Promise<Response>)[] = [];
+    const localFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      if (new URL(request.url).origin === origin) return localFetch(input, init);
+      modelRequests.push({
+        request,
+        body: (await request.clone().json()) as Record<string, unknown>,
+      });
+      const respond = modelResponses.shift();
+      if (!respond) throw new Error('unexpected model request');
+      return respond(request);
+    });
     const providerConfig = {
       databaseURL: database.url,
       masterKey: randomBytes(32),
@@ -111,9 +141,9 @@ export async function dramaFixture() {
     let drama: ReturnType<typeof Drama.createDramaService>;
     let dramaStore: Parameters<typeof Drama.createDramaService>[0];
     const createDrama = Drama.createDramaService;
-    vi.spyOn(Drama, 'createDramaService').mockImplementation((store) => {
+    vi.spyOn(Drama, 'createDramaService').mockImplementation((store, ports) => {
       dramaStore = store;
-      drama = createDrama(store);
+      drama = createDrama(store, ports);
       return drama;
     });
     const load = async () => {
@@ -217,6 +247,38 @@ export async function dramaFixture() {
       }
     }
     return {
+      modelRequests,
+      modelResponses,
+      async chat(ownerId = owner.userId, contextWindow = 32768) {
+        const store = await createProviderStore(providerConfig);
+        const modelId = `drama-chat-${randomUUID()}`;
+        const service = createProviders(store, providerConfig, async () =>
+          Response.json({ data: [{ id: modelId }] }),
+        );
+        try {
+          const actor = { userId: ownerId, sessionId: 'chat-setup' };
+          await service.save(actor, 0, 'synthetic-drama-key');
+          await service.discover(actor);
+          await store.importRoutes([
+            makeChatRouteFixture(modelId, 'openai', { maxOutputTokens: 2048, contextWindow }),
+          ]);
+          const model = (await service.catalog(actor, 'chat')).items[0]!;
+          return { modelRef: model.modelRef, modelId, actor };
+        } finally {
+          await service.close();
+        }
+      },
+      respond(text: string, ending?: 'incomplete' | 'max-tokens') {
+        modelResponses.push((request) =>
+          protocolResponse(request, text, false, ending === undefined ? {} : { ending }),
+        );
+      },
+      get drama() {
+        return drama;
+      },
+      get dramaStore() {
+        return dramaStore;
+      },
       database,
       voice,
       providerTransport,

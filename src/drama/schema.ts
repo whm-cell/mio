@@ -8,6 +8,9 @@ const dramaTables = [
   ['mio_visual_styles', 'owner_id'],
   ['mio_drama_requests', 'owner_id'],
   ['mio_drama_operations', 'owner_id'],
+  ['mio_drama_tasks', 'owner_id'],
+  ['mio_drama_script_revisions', 'owner_id'],
+  ['mio_drama_structures', 'owner_id'],
 ] as const;
 
 /** Explicit migration only; every table shares the assets database and its closure fence. */
@@ -62,6 +65,35 @@ CREATE TABLE IF NOT EXISTS mio_drama_operations (
   FOREIGN KEY(owner_id,source_project_id) REFERENCES mio_drama_projects(owner_id,id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS mio_drama_operations_pending ON mio_drama_operations(created_at,id) WHERE state='pending';
+CREATE TABLE IF NOT EXISTS mio_drama_structures (
+  project_id uuid PRIMARY KEY, owner_id text NOT NULL,
+  revision integer NOT NULL CHECK(revision>0), data jsonb,
+  published_revision integer, published_data jsonb,
+  FOREIGN KEY(owner_id,project_id) REFERENCES mio_drama_projects(owner_id,id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS mio_drama_script_revisions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), project_id uuid NOT NULL, owner_id text NOT NULL,
+  revision integer NOT NULL CHECK(revision>0),
+  source text NOT NULL CHECK(source IN ('manual','upload','xlsx_import','dialogue','confirm','publish','episode_snapshot','migration')),
+  text text NOT NULL, stage text NOT NULL CHECK(stage IN ('draft','dialogue','structured','published')),
+  structure jsonb, restored_from uuid, created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE(project_id,revision),
+  FOREIGN KEY(owner_id,project_id) REFERENCES mio_drama_projects(owner_id,id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS mio_drama_tasks (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), owner_id text NOT NULL, project_id uuid NOT NULL,
+  request_id uuid NOT NULL, base_revision integer NOT NULL CHECK(base_revision>0),
+  action text NOT NULL CHECK(action IN ('script_confirm','script_resplit','episode_regenerate')),
+  item_id uuid, state text NOT NULL DEFAULT 'pending'
+    CHECK(state IN ('pending','running','succeeded','failed','conflicted','unknown')),
+  model_ref text NOT NULL, template_version text NOT NULL, snapshot jsonb NOT NULL,
+  credential_snapshot jsonb NOT NULL, input jsonb NOT NULL,
+  output jsonb, observations jsonb NOT NULL DEFAULT '[]', error_code text, settled_revision integer,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  FOREIGN KEY(owner_id,project_id) REFERENCES mio_drama_projects(owner_id,id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS mio_drama_tasks_pending ON mio_drama_tasks(created_at,id) WHERE state IN ('pending','running');
+CREATE UNIQUE INDEX IF NOT EXISTS mio_drama_workspace_conversation ON mio_drama_script_workspaces(conversation_id) WHERE conversation_id IS NOT NULL;
 ${accountClosureSchemaSQL(dramaTables)}`;
 
 /** Read-only startup check: no DDL or implicit migration. */
@@ -79,6 +111,15 @@ export async function checkDramaSchema(database: Pick<Pool, 'query'>): Promise<v
   );
   await database.query(
     'SELECT id,owner_id,source_project_id,project_id,state,error_code,snapshot,created_at FROM mio_drama_operations LIMIT 0',
+  );
+  await database.query(
+    'SELECT project_id,owner_id,revision,data,published_revision,published_data FROM mio_drama_structures LIMIT 0',
+  );
+  await database.query(
+    'SELECT id,project_id,owner_id,revision,source,text,stage,structure,restored_from,created_at FROM mio_drama_script_revisions LIMIT 0',
+  );
+  await database.query(
+    'SELECT id,owner_id,project_id,request_id,base_revision,action,item_id,state,model_ref,template_version,snapshot,credential_snapshot,input,output,observations,error_code,settled_revision,created_at FROM mio_drama_tasks LIMIT 0',
   );
   const fences = await database.query(
     `SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace

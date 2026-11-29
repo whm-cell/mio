@@ -7,12 +7,19 @@ import { EpisodeStore } from './episodes.ts';
 import { StyleStore } from './styles.ts';
 import { CopyStore } from './copies.ts';
 import type { VoiceCheck } from './contracts.ts';
+import { ScriptWorkspace } from './script-workspace.ts';
+import { ScriptStore } from './scripts.ts';
+import { DramaTaskStore } from './tasks.ts';
+import { DramaDialogue } from './dialogue.ts';
 
 export class DramaStore {
   readonly projects: ProjectStore;
   readonly episodes: EpisodeStore;
   readonly styles: StyleStore;
   readonly copies: CopyStore;
+  readonly scripts: ScriptStore;
+  readonly tasks: DramaTaskStore;
+  readonly dialogue: DramaDialogue;
   private readonly pool: Pool;
   constructor(pool: Pool, checkVoice: VoiceCheck) {
     this.pool = pool;
@@ -21,6 +28,10 @@ export class DramaStore {
     this.episodes = new EpisodeStore(db);
     this.styles = new StyleStore(db);
     this.copies = new CopyStore(db);
+    const workspace = new ScriptWorkspace(db);
+    this.scripts = new ScriptStore(workspace);
+    this.tasks = new DramaTaskStore(workspace);
+    this.dialogue = new DramaDialogue(workspace);
   }
   close(): Promise<void> {
     return this.pool.end();

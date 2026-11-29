@@ -466,6 +466,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       }
     }
     let providers: ProviderService | undefined;
+    let prompts: PromptRuntime | undefined;
     let compute: ReturnType<typeof createComputeService> | undefined;
     if (computeConfig && assetConfig && assetResources) {
       const store = await createComputeStore(assetConfig.databaseURL);
@@ -594,7 +595,6 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     if (providerConfig) {
       const store = await createProviderStore(providerConfig);
       let ownedProviders: ProviderService | undefined;
-      let prompts: PromptRuntime | undefined;
       let providerClosing: Promise<void> | undefined;
       // Both normal teardown and startup failure join the same drain before touching the pool.
       const closeProviders = () =>
@@ -1106,7 +1106,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           throw new DramaError(HTTP_STATUS.CONFLICT, 'VOICE_UNAVAILABLE');
       });
       if (store) {
-        const acquired = (drama = createDramaService(store));
+        const runtime = prompts;
+        const acquired = (drama = createDramaService(store, {
+          ...(runtime === undefined ? {} : { runtime }),
+          ...(providers === undefined ? {} : { providers }),
+          conversations: () => conversations,
+        }));
+        ctx.provide('mioConversationProjectContext', acquired.resolveContext);
         ctx.effect(() => () => closeMioResources(closeDeletion, closeDrama));
         const handler = createDramaHandler(acquired, auth.identity, authConfig.origins);
         for (const path of [

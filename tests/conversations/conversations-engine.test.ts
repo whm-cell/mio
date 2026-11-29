@@ -3,7 +3,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { Context } from '@deepseek-ai/cordis';
-import { ToolCallId } from '@deepseek-ai/dsh-llm';
+import {
+  createAssistantMessage,
+  createToolResultMessage,
+  createUserMessage,
+  ToolCallId,
+} from '@deepseek-ai/dsh-llm';
+import type { SessionSeq, TurnEndReason } from '@deepseek-ai/dsh-session';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
 import { PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt';
 import type { ConversationImageTools, ConversationRun } from '../../src/conversations/contracts.ts';
@@ -41,6 +47,188 @@ async function setup(script: ModelScript[]) {
     }),
   };
 }
+
+it('correlates exact native message ids across equal prompts and returns completed or max-token bodies cold', async () => {
+  const truncated = textResponse('second body');
+  truncated[truncated.length - 1] = { type: 'finish', reason: { kind: 'max-tokens' } };
+  const { ctx, engine } = await setup([textResponse('first body'), truncated]);
+  await engine.create('completed-body');
+  const durable = vi.fn<(inputMessageId?: string) => Promise<void>>().mockResolvedValue(undefined);
+  for (const requestId of ['first', 'second'])
+    await engine.run('completed-body', requestId, 'same prompt', durable, () => {});
+  const inputs = (await ctx.mioKernel.readPersistedHistory('completed-body')).events.flatMap(
+    (event) =>
+      event.type === 'user/message' && event.data.source.kind === 'user' ? [event.data.id] : [],
+  );
+  expect(inputs).toHaveLength(2);
+  expect(durable.mock.calls.map(([id]) => id)).toEqual(inputs);
+  expect(inputs[0]).not.toBe(inputs[1]);
+  await expect(engine.readCompletedTurnText!('completed-body', inputs[0]!)).resolves.toEqual({
+    text: 'first body',
+  });
+  await expect(engine.readCompletedTurnText!('completed-body', inputs[1]!)).resolves.toEqual({
+    text: 'second body',
+    truncation: { reason: 'max-tokens', message: '已达输出上限' },
+  });
+  await expect(engine.readCompletedTurnText!('completed-body', 'first')).rejects.toMatchObject({
+    code: 'CONVERSATION_TURN_UNAVAILABLE',
+  });
+  const abort = new AbortController();
+  abort.abort(new Error('read stopped'));
+  await expect(
+    engine.readCompletedTurnText!('completed-body', inputs[0]!, abort.signal),
+  ).rejects.toThrow('read stopped');
+});
+
+it('extracts only original non-interrupted assistant text, not tool, reasoning, attempts or replacement copies', async () => {
+  const { ctx, engine } = await setup([]);
+  const handle = await ctx.mioKernel.create('body-log', {});
+  const session = handle.agent.session;
+  const input = createUserMessage({
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: 'prompt' }],
+  });
+  const source = { provider: 'mio-test-only', model: 'scripted' };
+  const callId = ToolCallId('body-tool');
+  let inputSeq: SessionSeq;
+  try {
+    session.append('turn/start', { turn: 1 });
+    session.append('step/start', { turn: 1, step: 1 });
+    inputSeq = session.append('user/message', input, { surfaceOp: 'append' }).seq;
+    session.append('assistant/attempt', {
+      turn: 1,
+      step: 1,
+      stream: [
+        { type: 'text-chunks', time0: 1, index: 0, dt: [0], texts: ['failed attempt secret'] },
+      ],
+    });
+    session.append(
+      'assistant/message',
+      {
+        turn: 1,
+        step: 1,
+        message: createAssistantMessage({
+          source,
+          content: [
+            { type: 'reasoning', text: 'private reasoning' },
+            { type: 'text', text: 'scene one\n' },
+            { type: 'tool-call', id: callId, name: 'body_fixture', arguments: '{}' },
+          ],
+        }),
+        stream: [],
+      },
+      { surfaceOp: 'append' },
+    );
+    session.append('tool/call', {
+      turn: 1,
+      step: 1,
+      callId,
+      name: 'body_fixture',
+      arguments: '{}',
+    });
+    session.append(
+      'tool/result',
+      {
+        turn: 1,
+        step: 1,
+        message: createToolResultMessage({
+          callId,
+          content: [{ type: 'text', text: 'tool secret' }],
+          isError: false,
+        }),
+      },
+      { surfaceOp: 'append' },
+    );
+    session.append('step/end', { turn: 1, step: 1 });
+    session.append('step/start', { turn: 1, step: 2 });
+    session.append(
+      'assistant/message',
+      {
+        turn: 1,
+        step: 2,
+        interrupted: true,
+        message: createAssistantMessage({
+          source,
+          content: [{ type: 'text', text: 'interrupted prefix' }],
+        }),
+        stream: [],
+      },
+      { surfaceOp: 'append' },
+    );
+    const last = session.append(
+      'assistant/message',
+      {
+        turn: 1,
+        step: 2,
+        message: createAssistantMessage({ source, content: [{ type: 'text', text: 'scene two' }] }),
+        stream: [],
+      },
+      { surfaceOp: 'append' },
+    );
+    session.append('step/end', { turn: 1, step: 2 });
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    session.append(
+      'user/message',
+      createUserMessage({
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: 'compacted summary' }],
+      }),
+      {
+        surfaceOp: { op: 'replace', startSeq: inputSeq, endSeq: last.seq },
+        sourceEventSeqs: [...session.surface.nodes],
+      },
+    );
+    await ctx.mioKernel.flush(session);
+  } finally {
+    await handle.dispose();
+  }
+  expect((await ctx.mioKernel.readPersistedView('body-log')).deriveMessages()).toHaveLength(1);
+  await expect(engine.readCompletedTurnText!('body-log', input.id)).resolves.toEqual({
+    text: 'scene one\nscene two',
+  });
+});
+
+it.each<TurnEndReason | undefined>([
+  undefined,
+  { kind: 'interrupted' },
+  { kind: 'aborted', reason: { kind: 'user' } },
+  { kind: 'blocked' },
+  { kind: 'error', error: { code: 'UNKNOWN', message: 'failed' } },
+])('rejects a native turn without a successful persisted ending (%j)', async (reason) => {
+  const { ctx, engine } = await setup([]);
+  const handle = await ctx.mioKernel.create('incomplete-body', {});
+  const input = createUserMessage({
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: 'prompt' }],
+  });
+  try {
+    const session = handle.agent.session;
+    session.append('turn/start', { turn: 1 });
+    session.append('step/start', { turn: 1, step: 1 });
+    session.append('user/message', input, { surfaceOp: 'append' });
+    session.append(
+      'assistant/message',
+      {
+        turn: 1,
+        step: 1,
+        message: createAssistantMessage({
+          source: { provider: 'mio-test-only', model: 'scripted' },
+          content: [{ type: 'text', text: 'not a completed script' }],
+        }),
+        stream: [],
+      },
+      { surfaceOp: 'append' },
+    );
+    session.append('step/end', { turn: 1, step: 1 });
+    if (reason) session.append('turn/end', { turn: 1, reason });
+    await ctx.mioKernel.flush(session);
+    await expect(engine.readCompletedTurnText!('incomplete-body', input.id)).rejects.toMatchObject({
+      code: 'CONVERSATION_TURN_UNAVAILABLE',
+    });
+  } finally {
+    await handle.dispose();
+  }
+});
 
 it('drains a second active owner even while the first opening rejects during close', async () => {
   const { ctx, engine, model } = await setup(['hold']);

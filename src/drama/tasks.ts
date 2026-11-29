@@ -1,0 +1,238 @@
+import { HTTP_STATUS } from '@mio/foundation/http-status';
+import type { PoolClient } from 'pg';
+import type {
+  AccountCredentialSnapshot,
+  ModelObservation,
+  ProviderPrincipal,
+} from '../providers/contracts.ts';
+import type { ProviderService } from '../providers/service.ts';
+import { assertTemplateVersion } from '../prompts/contracts.ts';
+import { DramaError } from './contracts.ts';
+import type { ScriptWorkspace } from './script-workspace.ts';
+import { editable } from './script-workspace.ts';
+import type { ScriptStructure, TaskAction, TaskInput, TaskRow } from './script-contracts.ts';
+import { structureSpec } from './structure-spec.ts';
+import { planStructure } from './task-plan.ts';
+
+export const taskColumns = `id,owner_id AS "ownerId",project_id AS "projectId",request_id AS "requestId",base_revision AS "baseRevision",action,item_id AS "itemId",state,model_ref AS "modelRef",template_version AS "templateVersion",snapshot,input,output,observations,error_code AS "errorCode",settled_revision AS "settledRevision"`;
+export type DramaProviders = Pick<
+  ProviderService,
+  'selectChat' | 'resolveChat' | 'snapshotAccount' | 'openAccountSnapshot'
+>;
+export type ClaimedTask = TaskRow & { readonly credential: AccountCredentialSnapshot };
+
+export function taskView(row: TaskRow) {
+  return {
+    id: row.id,
+    projectId: row.projectId,
+    requestId: row.requestId,
+    baseRevision: row.baseRevision,
+    action: row.action,
+    itemId: row.itemId,
+    state: row.state,
+    modelRef: row.modelRef,
+    templateVersion: row.templateVersion,
+    output: row.output,
+    observations: row.observations,
+    errorCode: row.errorCode,
+    settledRevision: row.settledRevision,
+  };
+}
+
+export class DramaTaskStore {
+  readonly workspace: ScriptWorkspace;
+  constructor(workspace: ScriptWorkspace) {
+    this.workspace = workspace;
+  }
+
+  create(
+    actor: ProviderPrincipal,
+    projectId: string,
+    action: TaskAction,
+    itemId: string | null,
+    input: TaskInput,
+    providers: DramaProviders,
+  ) {
+    const { db } = this.workspace;
+    return db.write(actor.userId, (client) =>
+      db.replay(
+        client,
+        actor.userId,
+        `task:${projectId}:${action}:${itemId ?? ''}`,
+        input.requestId,
+        input,
+        async () => {
+          const workspace = await this.workspace.lock(
+            client,
+            actor.userId,
+            projectId,
+            input.baseRevision,
+          );
+          editable(workspace);
+          if (workspace.text.trim().length === 0)
+            throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_REQUIRED');
+          const current = (await this.workspace.structure(client, projectId))?.data ?? null;
+          if (action !== 'script_confirm' && current === null)
+            throw new DramaError(HTTP_STATUS.CONFLICT, 'STRUCTURE_REQUIRED');
+          const item = current?.items.find((value) => value.itemId === itemId);
+          if (action === 'episode_regenerate' && item === undefined)
+            throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STRUCTURE_ITEM_NOT_FOUND');
+          const selection = await providers.selectChat(actor, input.modelRef);
+          const runtime = await providers.resolveChat(actor, selection);
+          const credential = await providers.snapshotAccount(actor.userId);
+          if (
+            credential.providerConfigId !== runtime.providerConfigId ||
+            credential.credentialVersion !== runtime.credentialVersion
+          )
+            throw new DramaError(HTTP_STATUS.CONFLICT, 'PROVIDER_SNAPSHOT_CONFLICT');
+          const { apiKey, ...snapshot } = runtime;
+          void apiKey; // The durable route snapshot must never contain the decrypted credential.
+          const project = workspace.project;
+          const plan = planStructure({
+            action,
+            request: input,
+            snapshot,
+            text: item?.text ?? workspace.text,
+            context: JSON.stringify({
+              visualStyle: project.visualStyle,
+              creationMode: project.creationMode,
+              aspectRatio: project.aspectRatio,
+              worldbuilding: current?.worldbuilding ?? '',
+              scriptDesign: current?.scriptDesign ?? '',
+              subjects: current?.subjects ?? [],
+            }),
+            itemId,
+            previousIds: current?.items.map((value) => value.itemId) ?? [],
+          });
+          const template = structureSpec(action).templateVersion;
+          assertTemplateVersion(template);
+          return taskView(
+            (
+              await client.query<TaskRow>(
+                `INSERT INTO mio_drama_tasks(owner_id,project_id,request_id,base_revision,action,item_id,model_ref,template_version,snapshot,credential_snapshot,input)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING ${taskColumns}`,
+                [
+                  actor.userId,
+                  projectId,
+                  input.requestId,
+                  input.baseRevision,
+                  action,
+                  itemId,
+                  selection.modelRef,
+                  template,
+                  JSON.stringify(snapshot),
+                  JSON.stringify(credential),
+                  JSON.stringify(plan),
+                ],
+              )
+            ).rows[0]!,
+          );
+        },
+      ),
+    );
+  }
+
+  async get(ownerId: string, projectId: string, taskId: string) {
+    const { db } = this.workspace;
+    await db.project(db.pool, ownerId, projectId);
+    const row = (
+      await db.pool.query<TaskRow>(
+        `SELECT ${taskColumns} FROM mio_drama_tasks WHERE owner_id=$1 AND project_id=$2 AND id=$3`,
+        [ownerId, projectId, taskId],
+      )
+    ).rows[0];
+    if (!row) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'DRAMA_TASK_NOT_FOUND');
+    return taskView(row);
+  }
+
+  async observe(task: TaskRow, observation: ModelObservation): Promise<void> {
+    await this.workspace.db.pool.query(
+      `UPDATE mio_drama_tasks SET observations=observations || $3::jsonb WHERE owner_id=$1 AND id=$2`,
+      [task.ownerId, task.id, JSON.stringify([observation])],
+    );
+  }
+
+  settle(
+    task: TaskRow,
+    state: 'succeeded' | 'failed' | 'unknown',
+    output: ScriptStructure | null,
+    error: string | null,
+  ) {
+    const { db } = this.workspace;
+    return db.write(task.ownerId, async (client) => {
+      const project = await db.project(client, task.ownerId, task.projectId);
+      const workspace = await db.workspace(client, task.projectId);
+      let finalState: TaskRow['state'] = state;
+      let revision: number | null = null;
+      if (state === 'succeeded' && output !== null) {
+        if (project.status === 'archived' || workspace.revision !== task.baseRevision)
+          finalState = 'conflicted';
+        else {
+          const current =
+            task.action === 'episode_regenerate'
+              ? await this.workspace.requireStructure(client, task.projectId)
+              : null;
+          const structure =
+            current === null
+              ? output
+              : {
+                  ...current.data,
+                  items: current.data.items.map((item) =>
+                    item.itemId === task.itemId ? output.items[0]! : item,
+                  ),
+                };
+          revision = (
+            await this.workspace.save(client, task.ownerId, task.projectId, {
+              text: workspace.text,
+              stage: 'structured',
+              source: 'confirm',
+              structure,
+            })
+          ).revision;
+        }
+      }
+      await client.query(
+        `UPDATE mio_drama_tasks SET state=$3,output=$4,error_code=$5,settled_revision=$6 WHERE owner_id=$1 AND id=$2`,
+        [
+          task.ownerId,
+          task.id,
+          finalState,
+          output === null ? null : JSON.stringify(output),
+          error,
+          revision,
+        ],
+      );
+    });
+  }
+
+  /** Session advisory lock survives short transactions but is released on process loss. */
+  async claim(client: PoolClient, id: string): Promise<ClaimedTask | null> {
+    const { db } = this.workspace;
+    const row = (
+      await client.query<ClaimedTask>(
+        `SELECT ${taskColumns},credential_snapshot AS credential FROM mio_drama_tasks WHERE id=$1`,
+        [id],
+      )
+    ).rows[0];
+    if (!row || (row.state !== 'pending' && row.state !== 'running')) return null;
+    return db.write(row.ownerId, async (writer) => {
+      if (row.state === 'running') {
+        await writer.query(
+          `UPDATE mio_drama_tasks SET state='unknown',error_code='EXECUTION_INTERRUPTED' WHERE id=$1`,
+          [id],
+        );
+        return null;
+      }
+      const project = await db.project(writer, row.ownerId, row.projectId);
+      if (project.status === 'archived') {
+        await writer.query(
+          `UPDATE mio_drama_tasks SET state='failed',error_code='PROJECT_ARCHIVED' WHERE id=$1`,
+          [id],
+        );
+        return null;
+      }
+      await writer.query(`UPDATE mio_drama_tasks SET state='running' WHERE id=$1`, [id]);
+      return row;
+    });
+  }
+}

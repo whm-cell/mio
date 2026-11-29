@@ -476,6 +476,59 @@ export function createDshConversationEngine(
         hasMore: items.length > limit,
       };
     },
+    async readCompletedTurnText(id, inputMessageId, signal) {
+      // Original append events survive compaction. Do not read the current model
+      // surface or synthesize recovery turn endings for this completed-body port.
+      const { events } = await ctx.mioKernel.readPersistedHistory(id, signal);
+      let turn: number | undefined;
+      let matched = false;
+      const text: string[] = [];
+      for (const [index, event] of events.entries()) {
+        if (index > 0 && index % 128 === 0) await yieldToIO(undefined, { signal });
+        signal?.throwIfAborted();
+        if (event.type === 'turn/start') {
+          if (matched) break;
+          turn = event.data.turn;
+        }
+        if (
+          event.type === 'user/message' &&
+          isAppendSurfaceEvent(event) &&
+          event.data.source.kind === 'user' &&
+          event.data.id === inputMessageId
+        ) {
+          if (turn === undefined) break;
+          matched = true;
+        }
+        if (
+          matched &&
+          event.type === 'assistant/message' &&
+          event.data.turn === turn &&
+          isAppendSurfaceEvent(event) &&
+          !event.data.interrupted
+        ) {
+          for (const block of event.data.message.content)
+            if (block.type === 'text') text.push(block.text);
+        }
+        if (event.type === 'turn/end') {
+          if (matched) {
+            if (
+              event.data.turn === turn &&
+              (event.data.reason.kind === 'completed' ||
+                event.data.reason.kind === outputTruncation.reason)
+            )
+              return {
+                text: text.join(''),
+                ...(event.data.reason.kind === outputTruncation.reason
+                  ? { truncation: outputTruncation }
+                  : {}),
+              };
+            break;
+          }
+          turn = undefined;
+        }
+      }
+      throw new ConversationError(HTTP_STATUS.CONFLICT, 'CONVERSATION_TURN_UNAVAILABLE');
+    },
     run(id, requestId, text, durable, emit, binding, images = [], admitted, capture, turnContext) {
       if (closing || active.has(id)) return Promise.reject(new Error('MIO_ENGINE_BUSY'));
       if (
@@ -777,7 +830,7 @@ export function createDshConversationEngine(
           submittedId = message.id;
           handle.agent.followup(message);
           await ctx.mioKernel.flush(handle.agent.session);
-          await durable();
+          await durable(message.id);
           const idle = handle.agent.whenIdle();
           if (admitted) {
             const time = await Promise.race([humanInput.promise, idle]);

@@ -5,6 +5,8 @@ import type { CopyInput, CopySnapshot, EpisodeRow, OperationRow } from './contra
 import type { DramaDatabase } from './database.ts';
 import { checkRevision, episodeColumns } from './database.ts';
 import { insertProject } from './projects.ts';
+import { ScriptWorkspace } from './script-workspace.ts';
+import type { StructureRow } from './script-contracts.ts';
 import {
   businessAssetReferences,
   businessHolderType,
@@ -26,6 +28,7 @@ export class CopyStore {
         const project = await this.db.project(client, ownerId, projectId, true);
         checkRevision(project.revision, input.baseRevision);
         const workspace = await this.db.workspace(client, projectId);
+        const structure = await new ScriptWorkspace(this.db).structure(client, projectId);
         const episodes = (
           await client.query<EpisodeRow>(
             `SELECT ${episodeColumns} FROM mio_drama_episodes WHERE project_id=$1 ORDER BY episode_number,id`,
@@ -38,7 +41,8 @@ export class CopyStore {
           type: 'drama_project',
           id: projectId,
         });
-        const snapshot: CopySnapshot = {
+        const snapshot: CopySnapshot & { readonly structure: StructureRow | null } = {
+          structure,
           project: { ...project, id: targetId, name: input.name ?? project.name },
           workspace,
           episodes: episodes.map((episode) => ({
@@ -102,7 +106,12 @@ export class CopyStore {
   private finish(ownerId: string, id: string) {
     return this.db.write(ownerId, async (client) => {
       const row = (
-        await client.query<OperationRow & { snapshot: CopySnapshot; sourceId: string }>(
+        await client.query<
+          OperationRow & {
+            snapshot: CopySnapshot & { readonly structure?: StructureRow | null };
+            sourceId: string;
+          }
+        >(
           `SELECT ${operationColumns},snapshot,source_project_id AS "sourceId"
         FROM mio_drama_operations WHERE owner_id=$1 AND id=$2 AND state='pending' FOR UPDATE`,
           [ownerId, id],
@@ -141,6 +150,21 @@ export class CopyStore {
           snapshot.workspace.text,
         ],
       );
+      // Already-admitted B1 copies have no structure snapshot. New copies retain both versions,
+      // never the source conversation, task queue or revision history.
+      if (snapshot.structure !== undefined && snapshot.structure !== null)
+        await client.query(
+          `INSERT INTO mio_drama_structures(project_id,owner_id,revision,data,published_revision,published_data)
+          VALUES($1,$2,1,$3,CASE WHEN $4::jsonb IS NULL THEN NULL ELSE 1 END,$4::jsonb)`,
+          [
+            row.projectId,
+            ownerId,
+            snapshot.structure.data === null ? null : JSON.stringify(snapshot.structure.data),
+            snapshot.structure.publishedData === null
+              ? null
+              : JSON.stringify(snapshot.structure.publishedData),
+          ],
+        );
       if (snapshot.episodes.length > 0)
         await client.query(
           `INSERT INTO mio_drama_episodes(id,owner_id,project_id,episode_number,title,summary,text,item_id,status)

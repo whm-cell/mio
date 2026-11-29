@@ -68,3 +68,47 @@ it('fails migration before opening a database when its explicit URL is missing',
   await expect(migrateCanvasSchema(undefined)).rejects.toThrow('MIO_ASSETS_DATABASE_URL');
   await expect(migrateCanvasSchema('')).rejects.toThrow('MIO_ASSETS_DATABASE_URL');
 });
+
+it('backfills active slot order while an older closed owner has pending rows', async () => {
+  const f = await canvasFixture();
+  const { firstCanvasId } = await f.project();
+  const other = await f.project('active', 'bob');
+  const retiredMedia = await f.asset();
+  const otherMedia = await f.asset(f.otherId);
+  for (const [canvasId, assetId, cookie] of [
+    [firstCanvasId, retiredMedia, 'alice'],
+    [other.firstCanvasId, otherMedia, 'bob'],
+  ] as const) {
+    const wrote = await f.request(
+      'canvases/' + canvasId,
+      'PATCH',
+      {
+        requestId: randomUUID(),
+        baseRevision: 0,
+        document: document([node('n', 'image', { assetId })]),
+      },
+      cookie,
+    );
+    expect(wrote.status).toBe(200);
+  }
+  await f.pool.query('ALTER TABLE mio_canvas_inputs DROP COLUMN position_order');
+  const domain = await createAccountDomainStore(f.database.url, 'canvas-upgrade');
+  try {
+    await domain.closeAccount(f.ownerId, new Date());
+    await migrateCanvasSchema(f.database.url);
+    const orders = (await f.pool.query('SELECT asset_id,position_order FROM mio_canvas_inputs'))
+      .rows;
+    expect(orders).toEqual(
+      expect.arrayContaining([
+        { asset_id: retiredMedia, position_order: -1 },
+        { asset_id: otherMedia, position_order: 0 },
+      ]),
+    );
+    expect(await releaseDeletedAccountHolds(domain, f.ownerId)).toEqual({
+      done: true,
+      remaining: 0,
+    });
+  } finally {
+    await domain.close();
+  }
+});

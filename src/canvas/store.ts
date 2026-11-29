@@ -18,7 +18,7 @@ const canvasColumns =
 type Query = Pick<Pool, 'query'>;
 type PageRow = { readonly list_order: string };
 
-function page<Row extends PageRow, Item>(
+export function page<Row extends PageRow, Item>(
   rows: readonly Row[],
   query: PageInput,
   view: (row: Row) => Item,
@@ -62,7 +62,7 @@ export async function ownedCanvas(
 export async function ownedNode(database: Query, owner: string, canvasId: string, nodeId: string) {
   const row = (
     await database.query<NodeRow>(
-      `SELECT node_id,node_type,output_version,current_result_id FROM mio_canvas_nodes
+      `SELECT node_id,node_type,output_version,current_result_id,generation FROM mio_canvas_nodes
         WHERE owner_id=$1 AND canvas_id=$2 AND node_id=$3 AND NOT removed`,
       [owner, canvasId, nodeId],
     )
@@ -96,6 +96,26 @@ export class CanvasStore {
     this.derivativesEnabled = derivativesEnabled;
   }
 
+  async replay<T>(
+    database: Query,
+    owner: string,
+    scope: string,
+    requestId: string,
+    fingerprint: string,
+  ): Promise<T | undefined> {
+    const previous = (
+      await database.query<{ fingerprint: string; response: T }>(
+        `SELECT fingerprint,response FROM mio_canvas_requests r
+          WHERE owner_id=$1 AND scope=$2 AND request_id=$3
+            AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=r.owner_id)`,
+        [owner, scope, requestId],
+      )
+    ).rows[0];
+    if (previous && previous.fingerprint !== fingerprint)
+      throw new CanvasError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
+    return previous?.response;
+  }
+
   /** The owner accounting lock precedes all canvas and asset mutations, including request replay. */
   write<T>(
     owner: string,
@@ -106,18 +126,8 @@ export class CanvasStore {
   ): Promise<T> {
     return transaction(this.pool, async (client) => {
       await lockAssetOwner(client, owner);
-      const previous = (
-        await client.query<{ fingerprint: string; response: T }>(
-          `SELECT fingerprint,response FROM mio_canvas_requests
-            WHERE owner_id=$1 AND scope=$2 AND request_id=$3`,
-          [owner, scope, requestId],
-        )
-      ).rows[0];
-      if (previous) {
-        if (previous.fingerprint !== fingerprint)
-          throw new CanvasError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
-        return previous.response;
-      }
+      const previous = await this.replay<T>(client, owner, scope, requestId, fingerprint);
+      if (previous !== undefined) return previous;
       const result = await action(client);
       await client.query(
         `INSERT INTO mio_canvas_requests(owner_id,scope,request_id,fingerprint,response)

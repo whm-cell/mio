@@ -187,3 +187,66 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 错误：404 `CANVAS_NOT_FOUND`、`NODE_NOT_FOUND` 或 `RESULT_NOT_FOUND`，409 `OUTPUT_VERSION_CONFLICT`、`CANVAS_ARCHIVED` 或 `PROJECT_ARCHIVED`。
 
 副作用：只切换当前结果指针，保留全部批次及其持久媒体引用。
+
+### 图片节点执行
+
+图片执行在事务中读取同一修订下启用的直接上游连线，按绑定的 `order` 和文档次序冻结已选内容。缺少已选上游结果时拒绝受理。保存的独立输入按槽顺序冻结。连线、独立槽、请求参考图依次送入模型，多个独立来源使用同一底层媒体时，保留原有位置和上游身份，按首次出现顺序给图片服务提供唯一媒体 ID。客户端在同一个 `imageAssetIds` 数组中重复传入 ID 时返回 400。
+
+**重开与当前输出**　执行查询和节点批次保留 `usedInputs` 的 `{nodeId,resultId,outputVersion}`。前端比较它与当前节点状态，即可显示上游更新。后台结果可继续结算至已归档画布；当节点输出版本已经改变时，只追加结果批次。删除后重新出现的同 ID 节点有新的生命周期，旧执行仍可查询，结果不会写入新节点。
+
+**统一媒体历史**　远端图片使用图片服务原有的唯一历史登记。生图的 `displayPrompt` 是请求正文和有序上游正文，按执行 API 显示的原文提交。生成输出按原序号各进入一次历史。模型编辑和浏览器变换的历史提示词为 null。浏览器变换写入画布来源；远端生成和模型编辑沿用图片服务的通用来源，画布专属来源及私有提示词分层由后续接线承接。
+
+## POST /api/v1/canvases/{id}/executions
+
+身份：本人登录 Cookie。
+
+输入：`{requestId,nodeId,baseRevision,expectedOutputVersion,operation,modelRef?,parameters}`。图片节点支持下列操作。
+
+- `image.generate` 以已选文本及请求提示词生成图片，按路由能力接受参考图。
+- `image.edit` 使用参考图编辑，按路由能力接受 `maskAssetId` 的 PNG 蒙版。
+- `image.outpaint` 使用 `geometry` 的 `left,top,right,bottom` 四个整数，模型路由须显式开放 `allowOutpaintGeometry`。
+- `image.transform` 登记浏览器裁剪或翻转的已确认私有 PNG。输入 `parameters: {sourceAssetId,assetId}`，二者为不同的本人资产。省略 `modelRef`。
+
+远端操作传 `modelRef` 并可传 `prompt`。文本以已选正文或请求提示词提供。参考输入可使用 `imageAssetId` 或 `imageAssetIds`。路由参数采用 `async,n,background,moderation,quality,size,aspectRatio,outputFormat,outputCompression,user`，取值和能力由图片服务准入决定。
+
+成功：202 执行视图。远端操作初始阶段为 `queued`，浏览器变换在媒体验证和事务提交后返回 `succeeded`。执行视图包含 `executionId,canvasId,nodeId,operation,status,usedInputs,displayPrompt,outputs,errorCode,canCancel,canRecover,createdAt,updatedAt`。输出中 `index` 保留底层序号，每个成功结果有 `resultId` 及 `assetId`。
+
+错误：非法字段或结构返回 400。资源、引用或账号权限不匹配沿用本域 404；版本冲突、归档或缺少已选上游结果返回 409。图片服务未配置时远端操作返回 503。底层能力和参数拒绝通过执行的终态与 `errorCode` 查询。
+
+副作用：远端图片将冻结输入和执行意图原子保存，以该执行 ID 幂等受理图片任务。浏览器变换以 COS 条件读取核对已确认原件的 PNG 文件头、尺寸和文件头校验码，再在短事务核对同一原件及版本，写入一批结果和一条编辑历史。结果可用时持有媒体，在等版本未变的情况下更新当前结果。
+
+## GET /api/v1/canvases/{id}/executions
+
+身份：本人登录 Cookie。
+
+输入：画布 UUIDv4，可选 `limit`、`cursor`。
+
+成功：200 `{items,nextCursor}`，执行按受理次序倒序。视图反映 `queued`、`running`、`succeeded`、`partial`、`failed` 或 `unknown`。
+
+错误：404 `CANVAS_NOT_FOUND`，游标非法返回 400 `QUERY_INVALID`。
+
+副作用：只读。已归档画布保留在途和已结算任务查询。
+
+## GET /api/v1/canvases/{id}/executions/{executionId}
+
+身份：本人登录 Cookie。
+
+输入：画布 UUIDv4 和执行 UUIDv4。
+
+成功：200 单个执行视图。
+
+错误：404 `EXECUTION_NOT_FOUND`。
+
+副作用：只读。图片执行 `canCancel` 为 false。`canRecover` 取决于原任务可用的物化检查点、上游身份和剩余恢复窗口。
+
+## POST /api/v1/canvases/{id}/executions/{executionId}/recover
+
+身份：本人登录 Cookie。
+
+输入：画布 UUIDv4、执行 UUIDv4 和 `{requestId}`。
+
+成功：202 原执行视图。对可恢复任务登记恢复意图，界面通过原 ID 查询结果。
+
+错误：404 `EXECUTION_NOT_FOUND`，不满足已有任务的恢复条件返回 409 `EXECUTION_NOT_RECOVERABLE`，图片服务未配置返回 503。
+
+副作用：恢复使用底层既有任务查询或原物化检查点。按已经消耗的查询轮次与物化恢复代数识别已执行的恢复。提交结果未知且缺少上游身份的任务保持 `unknown`。

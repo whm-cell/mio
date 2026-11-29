@@ -2,11 +2,14 @@ import type { Pool, PoolClient } from 'pg';
 import { createId } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import {
+  businessHolderType,
   handoffAssetBootstrap,
+  replaceAssetHolders,
   replaceBusinessAssetReference,
 } from '../asset-library/references.ts';
 import type { AppendResult, ResultBatch, SelectResult, UsedInput } from './contracts.ts';
 import { CanvasError, invalidBody } from './contracts.ts';
+import type { ExecutionRow } from './execution-contracts.ts';
 import { authorizeCanvasMedia, enqueueCanvasDerivatives } from './media-bindings.ts';
 import type { NodeRow, ResultRow } from './rows.ts';
 import { resultJsonSQL, resultView } from './rows.ts';
@@ -172,4 +175,61 @@ export async function selectCurrentResult(
   ).rows[0];
   if (!result) throw new CanvasError(HTTP_STATUS.NOT_FOUND, 'RESULT_NOT_FOUND');
   return setCurrent(client, owner, canvasId, node, result);
+}
+
+/** A recovered image task can add missing original indexes without changing existing result IDs. */
+export async function appendExecutionBatch(
+  client: PoolClient,
+  execution: ExecutionRow,
+  outputs: readonly { index: number; assetId: string }[],
+) {
+  const { owner_id: owner, canvas_id: canvasId, node_id: nodeId } = execution;
+  const node = (
+    await client.query<NodeRow>(
+      `SELECT node_id,node_type,current_result_id,output_version,generation FROM mio_canvas_nodes
+        WHERE owner_id=$1 AND canvas_id=$2 AND node_id=$3 AND NOT removed`,
+      [owner, canvasId, nodeId],
+    )
+  ).rows[0];
+  if (!node || node.generation !== execution.node_generation) return [];
+
+  await client.query(
+    `INSERT INTO mio_canvas_result_batches(id,owner_id,canvas_id,node_id,used_inputs)
+      VALUES($1,$2,$3,$4,$5::jsonb) ON CONFLICT(id) DO NOTHING`,
+    [execution.id, owner, canvasId, nodeId, JSON.stringify(execution.used_inputs)],
+  );
+  const added = (
+    await client.query<Omit<ResultRow, 'used_inputs'>>(
+      `INSERT INTO mio_canvas_results(id,owner_id,canvas_id,node_id,batch_id,output_index,asset_id)
+        SELECT id,$1,$2,$3,$4,ordinal,asset FROM unnest($5::uuid[],$6::integer[],$7::uuid[]) o(id,ordinal,asset)
+        ON CONFLICT(owner_id,canvas_id,node_id,batch_id,output_index) DO NOTHING
+        RETURNING id,output_index,asset_id,text_body,material_id,transcript`,
+      [
+        owner,
+        canvasId,
+        nodeId,
+        execution.id,
+        outputs.map(() => createId()),
+        outputs.map((output) => output.index),
+        outputs.map((output) => output.assetId),
+      ],
+    )
+  ).rows;
+  if (added.length === 0) return [];
+  const holderType = businessHolderType({ type: 'canvas', id: canvasId });
+  await replaceAssetHolders(
+    client,
+    owner,
+    added.map((row) => ({
+      type: holderType,
+      id: 'result:' + row.id,
+      assetIds: [row.asset_id!],
+    })),
+  );
+  const results = added
+    .sort((left, right) => left.output_index - right.output_index)
+    .map((row) => ({ ...row, used_inputs: execution.used_inputs }));
+  if (node.output_version === execution.expected_output_version)
+    await setCurrent(client, owner, canvasId, node, results[0]!);
+  return results.map(resultView);
 }

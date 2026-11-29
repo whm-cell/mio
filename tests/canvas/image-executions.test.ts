@@ -1,0 +1,565 @@
+import { randomUUID } from 'node:crypto';
+import { expect, it } from 'vitest';
+import { startCanvasExecutions } from '../../src/canvas/execution-worker.ts';
+import { generationFixture } from '../generations/fixture.ts';
+import { document, node, serveCanvas } from './fixture.ts';
+
+const bound = (fromId: string, toId: string, role: 'prompt' | 'reference', order: number) => ({
+  id: fromId + ':' + toId,
+  fromId,
+  toId,
+  role,
+  order,
+  enabled: true,
+});
+
+it('freezes ordered selected sources, materializes four outputs, and preserves a manual selection on late settlement', async () => {
+  const f = await generationFixture();
+  const gate = Promise.withResolvers<void>();
+  try {
+    const images = await f.start();
+    const api = await serveCanvas(f.database.url, f.actor, randomUUID(), false, undefined, images);
+    const { projectId, firstCanvasId } = await api.project();
+    const path = 'canvases/' + firstCanvasId;
+    const executions = path + '/executions';
+    const first = 'node:image';
+    const firstURL = path + '/nodes/' + encodeURIComponent(first);
+    const draw = {
+      ...document([
+        node('text1', 'text'),
+        node('text2', 'text'),
+        node(first, 'image'),
+        node('downstream', 'image'),
+      ]),
+      businessBindings: [
+        bound('text2', first, 'prompt', 1),
+        bound('text1', first, 'prompt', 0),
+        bound(first, 'downstream', 'reference', 0),
+      ],
+    };
+    expect(
+      (
+        await api.request(path, 'PATCH', {
+          requestId: randomUUID(),
+          baseRevision: 0,
+          document: draw,
+        })
+      ).status,
+    ).toBe(200);
+    const text = async (nodeId: string, value: string, expectedOutputVersion = 0) => {
+      const response = await api.request(path + '/nodes/' + nodeId + '/results', 'POST', {
+        text: value,
+        requestId: randomUUID(),
+        expectedOutputVersion,
+      });
+      expect(response.status).toBe(201);
+      return response.json();
+    };
+    const firstText = await text('text1', '先写的内容');
+    const secondText = await text('text2', '后写的内容');
+    const sources = [
+      { nodeId: 'text1', resultId: firstText.currentResultId, outputVersion: 1 },
+      { nodeId: 'text2', resultId: secondText.currentResultId, outputVersion: 1 },
+    ];
+    const rendered = f.bytes.toString('base64');
+    f.transport.mockImplementationOnce(async (_url, options) => {
+      expect(JSON.parse(String(options?.body))).toMatchObject({
+        n: 4,
+        prompt: '画一张插图\n\n先写的内容\n\n后写的内容',
+      });
+      await gate.promise;
+      return Response.json({ data: Array.from({ length: 4 }, () => ({ b64_json: rendered })) });
+    });
+    const firstBody = {
+      requestId: randomUUID(),
+      nodeId: first,
+      expectedOutputVersion: 0,
+      baseRevision: 1,
+      operation: 'image.generate',
+      modelRef: f.modelRef,
+      parameters: { prompt: '画一张插图', n: 4 },
+    };
+    const submission = await api.request(executions, 'POST', firstBody);
+    expect(submission.status).toBe(202);
+    const accepted = await submission.json();
+    expect(accepted).toMatchObject({
+      status: 'queued',
+      usedInputs: sources,
+      displayPrompt: '画一张插图\n\n先写的内容\n\n后写的内容',
+    });
+    await expect.poll(() => f.transport.mock.calls.length).toBe(1);
+    await text('text1', '后来改成这一句', 1);
+    const manual = await f.addImageSource();
+    await f.pool.query("UPDATE mio_assets SET staging_key='mio/staging/'||id WHERE id=$1", [
+      manual.assetId,
+    ]);
+    const authored = await api.request(firstURL + '/results', 'POST', {
+      requestId: randomUUID(),
+      expectedOutputVersion: 0,
+      assetId: manual.assetId,
+    });
+    expect(authored.status).toBe(201);
+    const manualResult = await authored.json();
+    gate.resolve();
+
+    const view = async (id = accepted.executionId) =>
+      (await api.request(executions + '/' + id)).json();
+    await expect.poll(async () => (await view()).status, { timeout: 8000 }).toBe('succeeded');
+    const settled = await view();
+    expect(settled.usedInputs).toEqual(sources);
+    expect(settled.outputs.map((output: { index: number }) => output.index)).toEqual([0, 1, 2, 3]);
+    const versions = await (await api.request(firstURL + '/results')).json();
+    expect(versions).toMatchObject({
+      currentResultId: manualResult.currentResultId,
+      outputVersion: 1,
+      batches: [{}, { usedInputs: sources, outputs: settled.outputs }],
+    });
+    const selected = settled.outputs[1];
+    const change = await api.request(firstURL + '/current-result', 'PUT', {
+      requestId: randomUUID(),
+      expectedOutputVersion: 1,
+      resultId: selected.resultId,
+    });
+    expect(change.status).toBe(200);
+    expect(await change.json()).toMatchObject({
+      currentResultId: selected.resultId,
+      outputVersion: 2,
+    });
+    const reopened = await (await api.request(path)).json();
+    expect(
+      reopened.nodeStates.find((item: { nodeId: string }) => item.nodeId === first),
+    ).toMatchObject({ currentResultId: selected.resultId, usedInputs: sources });
+    expect(
+      reopened.nodeStates.find((item: { nodeId: string }) => item.nodeId === 'text1').outputVersion,
+    ).toBeGreaterThan(settled.usedInputs[0].outputVersion);
+
+    const downstream = await api.request(executions, 'POST', {
+      ...firstBody,
+      nodeId: 'downstream',
+      requestId: randomUUID(),
+      modelRef: f.asyncModelRef,
+      parameters: { prompt: '仿照参考图' },
+    });
+    expect(downstream.status).toBe(202);
+    const pending = await downstream.json();
+    expect(pending.usedInputs).toEqual([
+      { nodeId: first, resultId: selected.resultId, outputVersion: 2 },
+    ]);
+    await expect.poll(() => f.asyncTransport.submit.mock.calls.length, { timeout: 5000 }).toBe(1);
+    expect(f.asyncTransport.submit.mock.calls[0]![0].images).toMatchObject([
+      { assetId: selected.assetId },
+    ]);
+    await expect
+      .poll(async () => (await view(pending.executionId)).status, { timeout: 8000 })
+      .toBe('succeeded');
+    const page = await (await api.request(executions + '?limit=1')).json();
+    expect(page.items[0].executionId).toBe(pending.executionId);
+    expect(
+      (await (await api.request(executions + '?limit=1&cursor=' + page.nextCursor)).json()).items[0]
+        .executionId,
+    ).toBe(accepted.executionId);
+    expect(
+      (await api.request(executions + '/' + pending.executionId, 'GET', undefined, 'bob')).status,
+    ).toBe(404);
+    expect(
+      (await api.request(executions + '?cursor=' + page.nextCursor, 'GET', undefined, 'bob'))
+        .status,
+    ).toBe(400);
+    expect(await (await api.request(executions, 'POST', firstBody)).json()).toEqual(accepted);
+    expect(
+      (await api.request(executions, 'POST', { ...firstBody, parameters: { prompt: '更改' } }))
+        .status,
+    ).toBe(409);
+    expect((await api.request(firstURL.replace('%3A', '%2F') + '/results')).status).toBe(404);
+    expect((await api.request(firstURL.replace('%3A', '%253A') + '/results')).status).toBe(404);
+
+    const history = (
+      await f.pool.query(
+        'SELECT display_prompt,project_id,asset_id FROM mio_asset_history ORDER BY history_seq',
+      )
+    ).rows;
+    expect(history).toHaveLength(5);
+    expect(history.slice(0, 4)).toEqual(
+      settled.outputs.map(({ assetId }: { assetId: string }) => ({
+        display_prompt: accepted.displayPrompt,
+        project_id: null,
+        asset_id: assetId,
+      })),
+    );
+    expect(
+      (await api.request('canvas-projects/' + projectId, 'DELETE', { requestId: randomUUID() }))
+        .status,
+    ).toBe(200);
+    expect((await view()).outputs).toEqual(settled.outputs);
+    expect(
+      (await api.request(executions, 'POST', { ...firstBody, requestId: randomUUID() })).status,
+    ).toBe(409);
+  } finally {
+    gate.resolve();
+    await f.close();
+  }
+}, 20000);
+
+it('keeps sparse output indexes, uses the checkpoint recovery path, and does not resend a submission-unknown job', async () => {
+  const f = await generationFixture();
+  try {
+    const native = await f.start();
+    let loseRecoveryReply = true;
+    const images = {
+      ...native,
+      async recoverImage(...args: Parameters<typeof native.recoverImage>) {
+        const recovered = await native.recoverImage(...args);
+        if (loseRecoveryReply) {
+          loseRecoveryReply = false;
+          throw new Error('fixture recovery reply lost after database commit');
+        }
+        return recovered;
+      },
+    };
+    const api = await serveCanvas(f.database.url, f.actor, randomUUID(), false, undefined, images);
+    const { firstCanvasId } = await api.project();
+    const canvas = 'canvases/' + firstCanvasId;
+    const executions = canvas + '/executions';
+    expect(
+      (
+        await api.request(canvas, 'PATCH', {
+          requestId: randomUUID(),
+          baseRevision: 0,
+          document: document([node('image', 'image')]),
+        })
+      ).status,
+    ).toBe(200);
+    const invoke = (prompt: string, options = {}) =>
+      api.request(executions, 'POST', {
+        requestId: randomUUID(),
+        nodeId: 'image',
+        baseRevision: 1,
+        expectedOutputVersion: 0,
+        operation: 'image.generate',
+        modelRef: f.modelRef,
+        parameters: { prompt, ...options },
+      });
+    const get = async (id: string) => (await api.request(executions + '/' + id)).json();
+    const unknown = await (await invoke('unknown')).json();
+    await expect
+      .poll(async () => (await get(unknown.executionId)).status, { timeout: 6000 })
+      .toBe('unknown');
+    expect(await get(unknown.executionId)).toMatchObject({
+      canRecover: false,
+      errorCode: 'IMAGE_SUBMISSION_UNKNOWN',
+    });
+    expect(
+      (
+        await api.request(executions + '/' + unknown.executionId + '/recover', 'POST', {
+          requestId: randomUUID(),
+        })
+      ).status,
+    ).toBe(409);
+    expect(f.transport).toHaveBeenCalledTimes(1);
+
+    f.transport.mockResolvedValueOnce(
+      Response.json({
+        data: [
+          { b64_json: f.bytes.toString('base64') },
+          {},
+          { b64_json: f.bytes.toString('base64') },
+        ],
+      }),
+    );
+    const sparse = await (await invoke('sparse', { n: 3 })).json();
+    await expect
+      .poll(async () => (await get(sparse.executionId)).status, { timeout: 7500 })
+      .toBe('partial');
+    expect(
+      (await get(sparse.executionId)).outputs.map((output: { index: number }) => output.index),
+    ).toEqual([0, 2]);
+
+    f.setOffline(true);
+    const accepted = await api.request(executions, 'POST', {
+      requestId: randomUUID(),
+      nodeId: 'image',
+      baseRevision: 1,
+      expectedOutputVersion: 1,
+      operation: 'image.generate',
+      modelRef: f.modelRef,
+      parameters: { prompt: 'recoverable checkpoint' },
+    });
+    expect(accepted.status).toBe(202);
+    const failed = await accepted.json();
+    await expect
+      .poll(async () => (await get(failed.executionId)).canRecover, { timeout: 9000 })
+      .toBe(true);
+    await api.stopExecutions();
+    const recovery = executions + '/' + failed.executionId + '/recover';
+    const body = { requestId: randomUUID() };
+    const response = await api.request(recovery, 'POST', body);
+    expect(response.status).toBe(202);
+    const receipt = await response.json();
+    expect(await (await api.request(recovery, 'POST', body)).json()).toEqual(receipt);
+    const reopened = startCanvasExecutions(api.store, images);
+    try {
+      await expect
+        .poll(async () => (await get(failed.executionId)).canRecover, { timeout: 11000 })
+        .toBe(true);
+      const seq = async () =>
+        (
+          await f.pool.query<{ rank: number }>(
+            "SELECT active_recovery_seq AS rank FROM mio_image_jobs WHERE command->'input'->>'prompt'='recoverable checkpoint'",
+          )
+        ).rows[0]?.rank;
+      expect(await seq()).toBe(1);
+      expect(await (await api.request(recovery, 'POST', body)).json()).toEqual(receipt);
+      f.setOffline(false);
+      expect((await api.request(recovery, 'POST', { requestId: randomUUID() })).status).toBe(202);
+      await expect
+        .poll(async () => (await get(failed.executionId)).status, { timeout: 9000 })
+        .toBe('succeeded');
+      expect(await seq()).toBe(2);
+      expect(f.transport).toHaveBeenCalledTimes(3);
+      expect((await get(failed.executionId)).outputs).toHaveLength(1);
+      expect(
+        (await f.pool.query('SELECT count(*)::int AS count FROM mio_asset_history')).rows[0]?.count,
+      ).toBe(3);
+    } finally {
+      await reopened.close();
+    }
+  } finally {
+    await f.close();
+  }
+}, 35000);
+
+it('uses stored slot order, delegates a PNG mask, and records a client transform atomically', async () => {
+  const f = await generationFixture();
+  let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
+  try {
+    const images = await f.start();
+    const otherId = randomUUID();
+    const prefixKeys: string[] = [];
+    api = await serveCanvas(f.database.url, f.actor, otherId, false, undefined, images, {
+      ...f.objects,
+      async readPrefix(key, etag, size, count) {
+        prefixKeys.push(key);
+        const object = f.stored.get(key);
+        if (!object || object.etag !== etag || object.bytes.length !== size)
+          throw new Error('fixture changed');
+        return object.bytes.subarray(0, count);
+      },
+    });
+    const { projectId, firstCanvasId } = await api.project();
+    const path = 'canvases/' + firstCanvasId;
+    const executions = path + '/executions';
+    const [left, right, mask, transformed, mislabeled, foreign, wrongType] = await Promise.all([
+      ...Array.from({ length: 4 }, () => f.addImageSource()),
+      f.addImageSource(Buffer.alloc(128, 1)),
+      f.addImageSource(),
+      f.addImageSource(f.bytes, 'image/jpeg'),
+    ]);
+    await f.pool.query("UPDATE mio_assets SET staging_key='mio/staging/'||id WHERE owner_id=$1", [
+      f.actor.userId,
+    ]);
+    expect(
+      (
+        await api.request(path, 'PATCH', {
+          requestId: randomUUID(),
+          baseRevision: 0,
+          document: document([
+            node('masked', 'image', {
+              references: [{ assetId: right!.assetId }, { assetId: left!.assetId }],
+            }),
+            node('browser', 'image'),
+          ]),
+        })
+      ).status,
+    ).toBe(200);
+    // Simulate the older additive schema's existing positions when their order is first backfilled.
+    await f.pool.query('ALTER TABLE mio_canvas_inputs DROP COLUMN position_order');
+    const { migrateCanvasSchema } = await import('../../src/canvas/schema.ts');
+    await migrateCanvasSchema(f.database.url);
+    expect(
+      (await f.pool.query('SELECT asset_id FROM mio_canvas_inputs ORDER BY position_order')).rows,
+    ).toEqual([{ asset_id: right!.assetId }, { asset_id: left!.assetId }]);
+
+    const masked = {
+      requestId: randomUUID(),
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      nodeId: 'masked',
+      operation: 'image.edit',
+      modelRef: f.modelRef,
+      parameters: { prompt: '按蒙版改图', maskAssetId: mask!.assetId },
+    };
+    f.transport.mockImplementationOnce(async (_url, options) => {
+      expect(options?.body).toBeInstanceOf(FormData);
+      const form = options!.body as FormData;
+      expect(form.getAll('image[]')).toHaveLength(2);
+      expect(form.get('mask')).toBeInstanceOf(File);
+      return Response.json({ data: [{ b64_json: f.bytes.toString('base64') }] });
+    });
+    const accepted = await api.request(executions, 'POST', masked);
+    expect(accepted.status).toBe(202);
+    const edited = await accepted.json();
+    const detail = async (id: string) => (await api!.request(executions + '/' + id)).json();
+    await expect
+      .poll(async () => (await detail(edited.executionId)).status, { timeout: 7000 })
+      .toBe('succeeded');
+    expect(
+      (await f.pool.query("SELECT command->'input'->'images' AS images FROM mio_image_jobs"))
+        .rows[0]?.images,
+    ).toMatchObject([{ assetId: right!.assetId }, { assetId: left!.assetId }]);
+    const unsupported = await api.request(executions, 'POST', {
+      ...masked,
+      requestId: randomUUID(),
+      expectedOutputVersion: 1,
+      operation: 'image.outpaint',
+      parameters: { prompt: '扩图', geometry: { left: 64, top: 0, right: 0, bottom: 0 } },
+    });
+    const outpaint = await unsupported.json();
+    await expect
+      .poll(async () => (await detail(outpaint.executionId)).status, { timeout: 6000 })
+      .toBe('failed');
+    expect((await detail(outpaint.executionId)).errorCode).toBe('IMAGE_OPERATION_UNSUPPORTED');
+    expect(f.transport).toHaveBeenCalledTimes(1);
+
+    const source = (await detail(edited.executionId)).outputs[0].assetId;
+    const transform = {
+      requestId: randomUUID(),
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      nodeId: 'browser',
+      operation: 'image.transform',
+      parameters: { sourceAssetId: source, assetId: transformed!.assetId },
+    };
+    await f.pool.query('UPDATE mio_assets SET owner_id=$2 WHERE id=$1', [
+      foreign!.assetId,
+      otherId,
+    ]);
+    for (const [assetId, status] of [
+      [source, 400],
+      [mislabeled!.assetId, 400],
+      [foreign!.assetId, 404],
+      [wrongType!.assetId, 400],
+    ] as const) {
+      const denied = await api.request(executions, 'POST', {
+        ...transform,
+        requestId: randomUUID(),
+        parameters: { sourceAssetId: source, assetId },
+      });
+      expect(denied.status).toBe(status);
+    }
+    expect(prefixKeys).toEqual([mislabeled!.key]);
+    const created = await api.request(executions, 'POST', transform);
+    expect(created.status).toBe(202);
+    const transformedView = await created.json();
+    expect(transformedView).toMatchObject({
+      status: 'succeeded',
+      displayPrompt: null,
+      outputs: [{ index: 0, assetId: transformed!.assetId }],
+    });
+    expect(await (await api.request(executions, 'POST', transform)).json()).toEqual(
+      transformedView,
+    );
+    expect(prefixKeys).toEqual([mislabeled!.key, transformed!.key]);
+    const duplicate = await api.request(executions, 'POST', {
+      ...transform,
+      requestId: randomUUID(),
+      expectedOutputVersion: 1,
+    });
+    expect(duplicate.status).toBe(409);
+    expect((await duplicate.json()).error.code).toBe('UPLOAD_ORIGIN_REQUIRED');
+    expect(
+      (
+        await f.pool.query(
+          'SELECT display_prompt,context_id,project_id,source_snapshot FROM mio_asset_history ORDER BY history_seq',
+        )
+      ).rows,
+    ).toMatchObject([
+      { display_prompt: null, context_id: null },
+      {
+        display_prompt: null,
+        context_id: firstCanvasId,
+        project_id: projectId,
+        source_snapshot: { sourceAssetId: source },
+      },
+    ]);
+    expect(f.transport).toHaveBeenCalledTimes(1);
+  } finally {
+    await api?.stopExecutions();
+    await f.close();
+  }
+}, 18000);
+
+it('recovers an image with a durable upstream identity through query only', async () => {
+  const f = await generationFixture();
+  let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
+  const firstQuery = Promise.withResolvers<void>();
+  try {
+    f.asyncTransport.query.mockImplementationOnce(async () => {
+      await firstQuery.promise;
+      return { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' };
+    });
+    const images = await f.start();
+    api = await serveCanvas(f.database.url, f.actor, randomUUID(), false, undefined, images);
+    const { firstCanvasId } = await api.project();
+    const canvas = 'canvases/' + firstCanvasId;
+    const executions = canvas + '/executions';
+    const reference = await f.addImageSource();
+    await f.pool.query("UPDATE mio_assets SET staging_key='mio/staging/'||id WHERE id=$1", [
+      reference.assetId,
+    ]);
+    expect(
+      (
+        await api.request(canvas, 'PATCH', {
+          requestId: randomUUID(),
+          baseRevision: 0,
+          document: document([node('image', 'image', { assetId: reference.assetId })]),
+        })
+      ).status,
+    ).toBe(200);
+    const response = await api.request(executions, 'POST', {
+      requestId: randomUUID(),
+      nodeId: 'image',
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      operation: 'image.generate',
+      modelRef: f.asyncModelRef,
+      parameters: { prompt: '只查询原任务' },
+    });
+    expect(response.status).toBe(202);
+    const accepted = await response.json();
+    const detail = async () => (await api!.request(executions + '/' + accepted.executionId)).json();
+    await expect.poll(async () => (await detail()).status).toBe('running');
+    await expect.poll(() => f.asyncTransport.query.mock.calls.length, { timeout: 6000 }).toBe(1);
+    await api.stopExecutions();
+    firstQuery.resolve();
+    await expect
+      .poll(async () => (await f.pool.query('SELECT state FROM mio_image_jobs')).rows[0]?.state)
+      .toBe('failed');
+    // Both persisted states are recoverable when the existing upstream task and query budget survive.
+    await f.pool.query(
+      "UPDATE mio_image_jobs SET state='unknown' WHERE upstream_task_id IS NOT NULL",
+    );
+    const worker = startCanvasExecutions(api.store, images);
+    try {
+      await expect.poll(async () => (await detail()).status, { timeout: 6000 }).toBe('unknown');
+      expect((await detail()).canRecover).toBe(true);
+      const recovering = await api.request(
+        executions + '/' + accepted.executionId + '/recover',
+        'POST',
+        {
+          requestId: randomUUID(),
+        },
+      );
+      expect(recovering.status).toBe(202);
+      await expect.poll(async () => (await detail()).status, { timeout: 6000 }).toBe('succeeded');
+      expect(f.asyncTransport.submit).toHaveBeenCalledTimes(1);
+      expect(f.asyncTransport.query).toHaveBeenCalledTimes(2);
+      expect(f.asyncTransport.query.mock.calls[1]![2]).toBe('original-upstream-task');
+    } finally {
+      await worker.close();
+    }
+  } finally {
+    firstQuery.resolve();
+    await api?.stopExecutions();
+    await f.close();
+  }
+}, 18000);

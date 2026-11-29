@@ -9,6 +9,7 @@ it('retains one canvas intent per original and reuses a matching existing job fo
   const base = 'canvases/' + firstCanvasId;
   const assetId = await f.asset(f.ownerId, 'video/mp4');
   const pendingAssetId = await f.asset(f.ownerId, 'video/mp4');
+  const latePublicAssetId = await f.asset(f.ownerId, 'video/mp4');
   async function insertDerivative(input: {
     assetId: string;
     requestId: string;
@@ -59,7 +60,11 @@ it('retains one canvas intent per original and reuses a matching existing job fo
      VALUES($1,$2,'master.m3u8','hls',$3,42,'etag','sha256',$4,0)`,
     [hls, existing, key, contentType],
   );
-  const doc = document([node('existing', 'video'), node('pending', 'video')]);
+  const doc = document([
+    node('existing', 'video'),
+    node('pending', 'video'),
+    node('latePublic', 'video'),
+  ]);
   expect(
     (await f.request(base, 'PATCH', { requestId: randomUUID(), baseRevision: 0, document: doc }))
       .status,
@@ -77,16 +82,37 @@ it('retains one canvas intent per original and reuses a matching existing job fo
     (await result('pending', { ...pending, requestId: randomUUID(), expectedOutputVersion: 1 }))
       .status,
   ).toBe(201);
-  const intents = (
-    await f.pool.query<{ asset_id: string; request_id: string }>(
-      'SELECT asset_id,request_id FROM mio_canvas_derivatives WHERE owner_id=$1',
-      [f.ownerId],
-    )
-  ).rows;
-  expect(intents).toHaveLength(2);
-  expect(intents.find((row) => row.asset_id === assetId)?.request_id).toBe(existingRequestId);
+  expect(
+    (
+      await result('latePublic', {
+        requestId: randomUUID(),
+        expectedOutputVersion: 0,
+        assetId: latePublicAssetId,
+      })
+    ).status,
+  ).toBe(201);
+  const latePublic = await insertDerivative({
+    assetId: latePublicAssetId,
+    requestId: randomUUID(),
+    profile: 'canvas',
+    state: 'queued',
+  });
+  const pendingRows = async () =>
+    (
+      await f.pool.query<{ asset_id: string; request_id: string; job_id: string | null }>(
+        'SELECT asset_id,request_id,job_id FROM mio_canvas_derivatives WHERE owner_id=$1',
+        [f.ownerId],
+      )
+    ).rows;
+  const intents = await pendingRows();
+  expect(intents).toHaveLength(3);
+  expect(intents.find((row) => row.asset_id === assetId)).toMatchObject({
+    request_id: existingRequestId,
+    job_id: existing,
+  });
 
   const admitted: string[] = [];
+  let durable: string | undefined;
   const scheduler = startCanvasDerivatives(f.store, {
     async create(actor, input) {
       expect(actor.userId).toBe(f.ownerId);
@@ -95,7 +121,7 @@ it('retains one canvas intent per original and reuses a matching existing job fo
         parameters: { profile: 'canvas' },
         inputs: [{ assetId: pendingAssetId }],
       });
-      await insertDerivative({
+      durable = await insertDerivative({
         assetId: pendingAssetId,
         requestId: input.requestId,
         profile: 'canvas',
@@ -111,6 +137,26 @@ it('retains one canvas intent per original and reuses a matching existing job fo
       .toEqual([intents.find((row) => row.asset_id === pendingAssetId)?.request_id]);
   } finally {
     await scheduler.close();
+  }
+  await f.pool.query(
+    'UPDATE mio_canvas_derivatives SET next_attempt_at=now() WHERE job_id IS NULL',
+  );
+  const restarted = startCanvasDerivatives(f.store, {
+    async create() {
+      throw new Error('durable jobs must be recovered without another admission');
+    },
+  });
+  try {
+    await expect
+      .poll(async () =>
+        (await pendingRows())
+          .map(({ job_id }) => job_id)
+          .filter(Boolean)
+          .sort(),
+      )
+      .toEqual([existing, latePublic, durable!].sort());
+  } finally {
+    await restarted.close();
   }
   const resolved = await (
     await f.request('assets/resolve', 'POST', {

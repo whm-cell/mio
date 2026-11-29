@@ -23,6 +23,13 @@ import type {
   SelectResult,
 } from './contracts.ts';
 import { isNodeId, isStorableText, parseCanvasDocument } from './document.ts';
+import { IMAGE_GEOMETRY_EDGES } from '../generations/image/contracts.ts';
+import { remoteImageOperations } from './execution-contracts.ts';
+import type {
+  CanvasImageParameters,
+  ExecutionInput,
+  RemoteImageOperation,
+} from './execution-contracts.ts';
 import type { CanvasService } from './service.ts';
 
 const MAX_DOCUMENT_REQUEST_BYTES = 2 * 1024 * 1024;
@@ -31,22 +38,46 @@ type Route =
   | { kind: 'projects' | 'canvases'; methods: readonly ['GET', 'POST'] }
   | { kind: 'project' | 'canvas'; id: string; methods: readonly ['GET', 'PATCH', 'DELETE'] }
   | { kind: 'results'; id: string; nodeId: string; methods: readonly ['GET', 'POST'] }
-  | { kind: 'selection'; id: string; nodeId: string; methods: readonly ['PUT'] };
+  | { kind: 'selection'; id: string; nodeId: string; methods: readonly ['PUT'] }
+  | { kind: 'executions'; id: string; methods: readonly ['GET', 'POST'] }
+  | { kind: 'execution'; id: string; executionId: string; methods: readonly ['GET'] }
+  | { kind: 'recovery'; id: string; executionId: string; methods: readonly ['POST'] };
+
+function pathNodeId(segment: string | undefined): string | undefined {
+  if (segment === undefined) return undefined;
+  try {
+    const id = decodeURIComponent(segment);
+    return isNodeId(id) ? id : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 function route(path: string): Route | undefined {
   if (path === '/api/v1/canvas-projects') return { kind: 'projects', methods: ['GET', 'POST'] };
   if (path === '/api/v1/canvases') return { kind: 'canvases', methods: ['GET', 'POST'] };
   const parts = path.split('/');
-  const [, , , resource, id, nodes, nodeId, action] = parts;
+  const [, , , resource, id, area, segment, action] = parts;
   if (!id || !isUuidV4(id)) return undefined;
   if (parts.length === 5) {
     if (resource === 'canvas-projects')
       return { kind: 'project', id, methods: ['GET', 'PATCH', 'DELETE'] };
     if (resource === 'canvases') return { kind: 'canvas', id, methods: ['GET', 'PATCH', 'DELETE'] };
   }
-  if (parts.length === 8 && resource === 'canvases' && nodes === 'nodes' && isNodeId(nodeId)) {
+  if (resource !== 'canvases') return undefined;
+  if (area === 'nodes' && parts.length === 8) {
+    const nodeId = pathNodeId(segment);
+    if (!nodeId) return undefined;
     if (action === 'results') return { kind: 'results', id, nodeId, methods: ['GET', 'POST'] };
     if (action === 'current-result') return { kind: 'selection', id, nodeId, methods: ['PUT'] };
+  }
+  if (area === 'executions') {
+    if (parts.length === 6) return { kind: 'executions', id, methods: ['GET', 'POST'] };
+    if (!segment || !isUuidV4(segment)) return undefined;
+    if (parts.length === 7)
+      return { kind: 'execution', id, executionId: segment, methods: ['GET'] };
+    if (parts.length === 8 && action === 'recover')
+      return { kind: 'recovery', id, executionId: segment, methods: ['POST'] };
   }
   return undefined;
 }
@@ -141,6 +172,123 @@ function selectInput(body: Body): SelectResult {
   };
 }
 
+const imageParameterFields = [
+  'prompt',
+  'async',
+  'imageAssetId',
+  'imageAssetIds',
+  'maskAssetId',
+  'geometry',
+  'n',
+  'background',
+  'moderation',
+  'quality',
+  'size',
+  'aspectRatio',
+  'outputFormat',
+  'outputCompression',
+  'user',
+];
+
+function executionInput(body: Body): ExecutionInput {
+  const requestId = requestBody(body, [
+    'nodeId',
+    'baseRevision',
+    'expectedOutputVersion',
+    'operation',
+    'modelRef',
+    'parameters',
+  ]);
+  if (
+    !isNodeId(body.nodeId) ||
+    !body.parameters ||
+    typeof body.parameters !== 'object' ||
+    Array.isArray(body.parameters)
+  )
+    invalidBody();
+  const identity = {
+    requestId,
+    nodeId: body.nodeId,
+    baseRevision: version(body.baseRevision),
+    expectedOutputVersion: version(body.expectedOutputVersion),
+  };
+  const parameters = body.parameters as Body;
+  if (body.operation === 'image.transform') {
+    if (
+      body.modelRef !== undefined ||
+      Object.keys(parameters).some((key) => key !== 'sourceAssetId' && key !== 'assetId')
+    )
+      invalidBody();
+    const sourceAssetId = uuid(parameters.sourceAssetId);
+    const assetId = uuid(parameters.assetId);
+    if (sourceAssetId === assetId) invalidBody();
+    return { ...identity, operation: body.operation, parameters: { sourceAssetId, assetId } };
+  }
+  if (
+    typeof body.operation !== 'string' ||
+    !remoteImageOperations.includes(body.operation as RemoteImageOperation) ||
+    !isStorableText(body.modelRef) ||
+    !/^onelink:model:[a-z0-9-]{1,256}$/.test(body.modelRef) ||
+    Object.keys(parameters).some((key) => !imageParameterFields.includes(key))
+  )
+    invalidBody();
+  const {
+    prompt,
+    imageAssetId,
+    imageAssetIds,
+    maskAssetId,
+    aspectRatio,
+    outputFormat,
+    outputCompression,
+    ...options
+  } = parameters;
+  if (prompt !== undefined && !isStorableText(prompt)) invalidBody();
+  for (const name of ['background', 'moderation', 'quality', 'size', 'user']) {
+    if (options[name] !== undefined && !isStorableText(options[name])) invalidBody();
+  }
+  if (
+    (aspectRatio !== undefined && !isStorableText(aspectRatio)) ||
+    (outputFormat !== undefined && !isStorableText(outputFormat)) ||
+    (options.async !== undefined && typeof options.async !== 'boolean') ||
+    (options.n !== undefined && !Number.isInteger(options.n)) ||
+    (outputCompression !== undefined && !Number.isFinite(outputCompression))
+  )
+    invalidBody();
+  if (options.geometry !== undefined) {
+    const geometry = options.geometry;
+    if (
+      geometry === null ||
+      typeof geometry !== 'object' ||
+      Array.isArray(geometry) ||
+      Object.keys(geometry).length !== IMAGE_GEOMETRY_EDGES.length ||
+      IMAGE_GEOMETRY_EDGES.some((key) => !Number.isInteger((geometry as Body)[key]))
+    )
+      invalidBody();
+  }
+  if (imageAssetId !== undefined && imageAssetIds !== undefined) invalidBody();
+  let references: string[] | undefined;
+  if (imageAssetIds !== undefined) {
+    if (!Array.isArray(imageAssetIds)) invalidBody();
+    references = imageAssetIds.map(uuid);
+    if (new Set(references).size !== references.length) invalidBody();
+  }
+  return {
+    ...identity,
+    operation: body.operation as RemoteImageOperation,
+    modelRef: body.modelRef,
+    parameters: {
+      ...options,
+      ...(prompt === undefined ? {} : { prompt }),
+      ...(imageAssetId === undefined ? {} : { imageAssetId: uuid(imageAssetId) }),
+      ...(references === undefined ? {} : { imageAssetIds: references }),
+      ...(maskAssetId === undefined ? {} : { maskAssetId: uuid(maskAssetId) }),
+      ...(aspectRatio === undefined ? {} : { aspect_ratio: aspectRatio }),
+      ...(outputFormat === undefined ? {} : { output_format: outputFormat }),
+      ...(outputCompression === undefined ? {} : { output_compression: outputCompression }),
+    } as CanvasImageParameters,
+  };
+}
+
 function read(service: CanvasService, owner: string, params: URLSearchParams, target: Route) {
   if (target.kind === 'projects') {
     queryFields(params, ['q', 'cursor', 'limit']);
@@ -163,7 +311,16 @@ function read(service: CanvasService, owner: string, params: URLSearchParams, ta
       pagination(params, sha256Utf8(JSON.stringify([owner, 'canvases', projectId]))),
     );
   }
+  if (target.kind === 'executions') {
+    queryFields(params, ['cursor', 'limit']);
+    return service.executions(
+      owner,
+      target.id,
+      pagination(params, sha256Utf8(JSON.stringify([owner, 'executions', target.id]))),
+    );
+  }
   queryFields(params, []);
+  if (target.kind === 'execution') return service.execution(owner, target.id, target.executionId);
   if (target.kind === 'project') return service.project(owner, target.id);
   if (target.kind === 'canvas') return service.canvas(owner, target.id);
   if (target.kind === 'results') return service.results(owner, target.id, target.nodeId);
@@ -193,6 +350,12 @@ function write(service: CanvasService, owner: string, method: string, target: Ro
       return service.appendResult(owner, target.id, target.nodeId, resultInput(body));
     case 'selection':
       return service.selectResult(owner, target.id, target.nodeId, selectInput(body));
+    case 'executions':
+      return service.startExecution(owner, target.id, executionInput(body));
+    case 'recovery':
+      return service.recoverExecution(owner, target.id, target.executionId, requestBody(body, []));
+    case 'execution':
+      throw new Error('CANVAS_WRITE_ROUTE_UNREACHABLE');
   }
 }
 
@@ -233,7 +396,13 @@ export function createCanvasHandler(
           return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
         result = await write(service, parsed.actor.userId, method, target, parsed.body);
       }
-      response.writeHead(method === 'POST' ? HTTP_STATUS.CREATED : HTTP_STATUS.OK, {
+      const status =
+        method !== 'POST'
+          ? HTTP_STATUS.OK
+          : target.kind === 'executions' || target.kind === 'recovery'
+            ? HTTP_STATUS.ACCEPTED
+            : HTTP_STATUS.CREATED;
+      response.writeHead(status, {
         'content-type': 'application/json',
       });
       response.end(JSON.stringify(result));

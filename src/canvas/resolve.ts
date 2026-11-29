@@ -43,6 +43,7 @@ export function withCanvasAssetResolution(
       const { rows } = await store.pool.query<Derivative>(
         `SELECT DISTINCT ON(d.asset_id,f.role) d.asset_id,f.role,j.id AS job_id,a.raw_key,a.content_type
           FROM mio_canvas_derivatives d JOIN mio_media_jobs j ON j.owner_id=d.owner_id AND j.request_id=d.request_id
+            AND (d.job_id=j.id OR d.job_id IS NULL)
             AND j.state='succeeded' AND j.operation='video.derivatives'
             AND j.inputs->0->>'assetId'=d.asset_id::text AND j.parameters->>'profile'='canvas'
           JOIN mio_media_files f ON f.job_id=j.id

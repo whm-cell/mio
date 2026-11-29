@@ -82,6 +82,7 @@ import { createCanvasService } from './canvas/service.ts';
 import { openCanvasStore } from './canvas/store.ts';
 import { withCanvasAssetResolution } from './canvas/resolve.ts';
 import { startCanvasDerivatives } from './canvas/derivatives.ts';
+import { startCanvasExecutions } from './canvas/execution-worker.ts';
 import { createCosStorage } from './integrations/cos.ts';
 import { readComputeConfig } from './compute/config.ts';
 import { createComputeStore } from './compute/transcode/store.ts';
@@ -339,6 +340,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     let assetLibrary: ReturnType<typeof createAssetLibraryService> | undefined;
     let canvasStore: Awaited<ReturnType<typeof openCanvasStore>>;
     let canvasDerivatives: ReturnType<typeof startCanvasDerivatives> | undefined;
+    let canvasExecutions: ReturnType<typeof startCanvasExecutions> | undefined;
     let storage: Awaited<ReturnType<typeof createStorageAccounting>> | undefined;
     let storageWorker: ReturnType<typeof startStorageReconciliation> | undefined;
     let storageClosing: Promise<void> | undefined;
@@ -419,6 +421,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
                 closeAudioAssetDelivery,
                 () => derivatives?.close(),
                 () => canvasDerivatives?.close(),
+                () => canvasExecutions?.close(),
                 () => canvas?.close(),
                 () => library.close(),
                 closeStorage,
@@ -428,7 +431,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         );
         if (canvas) {
           const handler = createCanvasHandler(
-            createCanvasService(canvas),
+            createCanvasService(
+              canvas,
+              () => Boolean(generations),
+              () => canvasExecutions?.wake(),
+              objects,
+            ),
             auth.identity,
             authConfig.origins,
           );
@@ -864,6 +872,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               generationConfig,
               () => providers,
             ));
+        if (canvasStore) canvasExecutions = startCanvasExecutions(canvasStore, acquired);
         const videoStore = store.videoStore();
         if (compute && generationConfig.videoEnabled) {
           const { store: assetStore, objects } = assetResources;
@@ -899,7 +908,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           close: closeVideo,
         });
         ctx.effect(
-          () => () => closeWithVideo([() => conversations?.close()], () => acquired.close()),
+          () => () =>
+            closeWithVideo([() => conversations?.close(), () => canvasExecutions?.close()], () =>
+              acquired.close(),
+            ),
         );
         ctx.effect(() =>
           ctx.webServer.register({
@@ -929,8 +941,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         );
       } catch (error) {
         try {
-          await closeMioResources(closeVideo, () =>
-            ownedGenerations ? ownedGenerations.close() : store.close(),
+          await closeMioResources(
+            closeVideo,
+            () => canvasExecutions?.close(),
+            () => (ownedGenerations ? ownedGenerations.close() : store.close()),
           );
         } catch (failure) {
           throw new AggregateError([error, failure], 'Generation startup cleanup failed');

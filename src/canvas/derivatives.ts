@@ -10,6 +10,7 @@ interface DerivativeIntent {
   readonly owner_id: string;
   readonly asset_id: string;
   readonly request_id: string;
+  readonly job_id: string | null;
 }
 interface Admission {
   create(
@@ -20,7 +21,7 @@ interface Admission {
       readonly inputs: readonly [{ readonly assetId: string }];
       readonly parameters: { readonly profile: 'canvas' };
     },
-  ): Promise<unknown>;
+  ): Promise<{ readonly job: { readonly jobId: string } }>;
 }
 
 /** The downstream request identity also joins playback metadata after a lost admission reply. */
@@ -34,21 +35,30 @@ export function startCanvasDerivatives(store: CanvasStore, media: Admission) {
         const intent = (
           await store.pool.query<DerivativeIntent>(
             `WITH due AS (
-              SELECT d.owner_id,d.asset_id FROM mio_canvas_derivatives d
-              WHERE d.error_code IS NULL AND d.next_attempt_at<=now()
+              SELECT d.owner_id,d.asset_id,d.request_id FROM mio_canvas_derivatives d
+              WHERE d.job_id IS NULL AND d.error_code IS NULL AND d.next_attempt_at<=now()
                 AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=d.owner_id)
-                AND NOT EXISTS(SELECT 1 FROM mio_media_jobs j WHERE j.owner_id=d.owner_id AND j.request_id=d.request_id)
                 AND EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=d.owner_id AND h.asset_id=d.asset_id
                   AND h.holder_type LIKE 'canvas:%')
               ORDER BY d.next_attempt_at,d.asset_id LIMIT 1 FOR UPDATE SKIP LOCKED
-            ) UPDATE mio_canvas_derivatives d SET next_attempt_at=now()+interval '5 seconds'
-              FROM due WHERE d.owner_id=due.owner_id AND d.asset_id=due.asset_id
-              RETURNING d.owner_id,d.asset_id,d.request_id`,
+            ), known AS (
+              SELECT due.owner_id,due.asset_id,j.id AS job_id,j.request_id FROM due LEFT JOIN LATERAL (
+                SELECT j.id,j.request_id FROM mio_media_jobs j
+                WHERE j.owner_id=due.owner_id AND j.operation='video.derivatives'
+                  AND j.inputs->0->>'assetId'=due.asset_id::text AND j.parameters->>'profile'='canvas'
+                  AND (j.request_id=due.request_id OR j.state IN ('accepted','queued','running','reconciling','succeeded'))
+                ORDER BY (j.request_id=due.request_id) DESC,(j.state='succeeded') DESC,j.created_at DESC,j.id DESC LIMIT 1
+              ) j ON true
+            ) UPDATE mio_canvas_derivatives d SET next_attempt_at=now()+interval '5 seconds',
+                job_id=known.job_id,request_id=COALESCE(known.request_id,d.request_id)
+              FROM known WHERE d.owner_id=known.owner_id AND d.asset_id=known.asset_id
+              RETURNING d.owner_id,d.asset_id,d.request_id,d.job_id`,
           )
         ).rows[0];
         if (!intent || stopping) return;
+        if (intent.job_id !== null) continue;
         try {
-          await media.create(
+          const result = await media.create(
             { userId: intent.owner_id, sessionId: 'canvas-derivatives' },
             {
               requestId: intent.request_id,
@@ -56,6 +66,12 @@ export function startCanvasDerivatives(store: CanvasStore, media: Admission) {
               inputs: [{ assetId: intent.asset_id }],
               parameters: { profile: 'canvas' },
             },
+          );
+          await store.pool.query(
+            `UPDATE mio_canvas_derivatives d SET job_id=$4 WHERE d.owner_id=$1 AND d.asset_id=$2
+              AND d.request_id=$3 AND d.job_id IS NULL
+              AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=d.owner_id)`,
+            [intent.owner_id, intent.asset_id, intent.request_id, result.job.jobId],
           );
         } catch (error) {
           if (
@@ -65,7 +81,7 @@ export function startCanvasDerivatives(store: CanvasStore, media: Admission) {
               error.status === HTTP_STATUS.CONFLICT)
           ) {
             await store.pool.query(
-              `UPDATE mio_canvas_derivatives d SET error_code=$3 WHERE d.owner_id=$1 AND d.asset_id=$2
+              `UPDATE mio_canvas_derivatives d SET error_code=$3 WHERE d.owner_id=$1 AND d.asset_id=$2 AND d.job_id IS NULL
                 AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=d.owner_id)
                 AND NOT EXISTS(SELECT 1 FROM mio_media_jobs j WHERE j.owner_id=d.owner_id AND j.request_id=d.request_id)`,
               [intent.owner_id, intent.asset_id, error.code],

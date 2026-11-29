@@ -1,6 +1,10 @@
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { onTestFinished } from 'vitest';
+import type { AssetObjectStore, AssetPrincipal } from '../../src/assets/contracts.ts';
+import type { AssetLibraryService } from '../../src/asset-library/service.ts';
+import { startCanvasExecutions } from '../../src/canvas/execution-worker.ts';
+import type { CanvasImages } from '../../src/canvas/execution-worker.ts';
 import { createAssetLibraryHandler } from '../../src/asset-library/http.ts';
 import { createCanvasHandler } from '../../src/canvas/http.ts';
 import { withCanvasAssetResolution } from '../../src/canvas/resolve.ts';
@@ -32,27 +36,46 @@ export const node = (
   props: { ...props, nodeType },
 });
 
-export async function canvasFixture(derivatives = false) {
-  const f = await libraryFixture(derivatives);
-  await migrateCanvasSchema(f.database.url);
-  const store = (await openCanvasStore(f.database.url, derivatives))!;
+export async function serveCanvas(
+  databaseURL: string,
+  actor: AssetPrincipal,
+  otherId: string,
+  derivatives: boolean,
+  library?: { service: AssetLibraryService; objects: AssetObjectStore },
+  images?: CanvasImages,
+  objects?: AssetObjectStore,
+) {
+  await migrateCanvasSchema(databaseURL);
+  const store = (await openCanvasStore(databaseURL, derivatives))!;
+  const executions = images && startCanvasExecutions(store, images);
   const identity = async (headers: Headers) => {
     const cookie = headers.get('cookie');
     return cookie === 'alice'
-      ? f.actor
+      ? actor
       : cookie === 'bob'
-        ? { userId: f.otherId, sessionId: 'bob' }
+        ? { userId: otherId, sessionId: 'bob' }
         : null;
   };
   const origin = 'https://app.invalid';
-  const canvas = createCanvasHandler(createCanvasService(store), identity, [origin]);
-  const resolve = createAssetLibraryHandler(
-    withCanvasAssetResolution(f.service, store, f.objects),
+  const canvas = createCanvasHandler(
+    createCanvasService(
+      store,
+      () => Boolean(images),
+      () => executions?.wake(),
+      objects ?? library?.objects,
+    ),
     identity,
     [origin],
   );
+  const resolve =
+    library &&
+    createAssetLibraryHandler(
+      withCanvasAssetResolution(library.service, store, library.objects),
+      identity,
+      [origin],
+    );
   const server = createServer((request, response) => {
-    const handler = request.url === '/api/v1/assets/resolve' ? resolve : canvas;
+    const handler = request.url === '/api/v1/assets/resolve' && resolve ? resolve : canvas;
     void handler(request, response);
   });
   const { port } = await listenLoopback(server);
@@ -60,6 +83,7 @@ export async function canvasFixture(derivatives = false) {
     await new Promise<void>((done, failed) =>
       server.close((error) => (error ? failed(error) : done())),
     );
+    await executions?.close();
     await store.close();
   });
 
@@ -89,5 +113,10 @@ export async function canvasFixture(derivatives = false) {
     if (!response.ok) throw new Error('create project returned ' + (await response.text()));
     return response.json() as Promise<{ projectId: string; firstCanvasId: string }>;
   }
-  return { ...f, store, request, project };
+  return { store, request, project, stopExecutions: () => executions?.close() };
+}
+
+export async function canvasFixture(derivatives = false) {
+  const f = await libraryFixture(derivatives);
+  return { ...f, ...(await serveCanvas(f.database.url, f.actor, f.otherId, derivatives, f)) };
 }

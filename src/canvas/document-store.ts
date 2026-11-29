@@ -12,6 +12,7 @@ import { authorizeCanvasMedia, enqueueCanvasDerivatives } from './media-bindings
 
 interface ExistingInput {
   readonly position_id: string;
+  readonly position_order: number;
   readonly asset_id: string | null;
   readonly material_id: string | null;
 }
@@ -79,23 +80,24 @@ export async function saveCanvasPositions(
   const removedNodes = await syncNodes(client, owner, canvasId, parsed.nodes);
   const old = (
     await client.query<ExistingInput>(
-      'SELECT position_id,asset_id,material_id FROM mio_canvas_inputs WHERE owner_id=$1 AND canvas_id=$2',
+      'SELECT position_id,position_order,asset_id,material_id FROM mio_canvas_inputs WHERE owner_id=$1 AND canvas_id=$2',
       [owner, canvasId],
     )
   ).rows;
   const oldById = new Map(old.map((row) => [row.position_id, row]));
-  const changes: InputPosition[] = [];
+  const changes: (InputPosition & { order: number })[] = [];
+  const moved: { id: string; order: number }[] = [];
   const replaced: string[] = [];
-  for (const input of parsed.inputs) {
+  for (const [order, input] of parsed.inputs.entries()) {
     const previous = oldById.get(input.positionId);
     if (
       !previous ||
       previous.asset_id !== (input.selection.assetId ?? null) ||
       previous.material_id !== (input.selection.materialId ?? null)
     ) {
-      changes.push(input);
+      changes.push({ ...input, order });
       if (previous) replaced.push(input.positionId);
-    }
+    } else if (previous.position_order !== order) moved.push({ id: input.positionId, order });
     oldById.delete(input.positionId);
   }
   const removed = [...oldById.keys()];
@@ -130,9 +132,9 @@ export async function saveCanvasPositions(
   }
   if (changes.length > 0) {
     await client.query(
-      `INSERT INTO mio_canvas_inputs(owner_id,canvas_id,node_id,position_id,asset_id,material_id)
-        SELECT $1,$2,node_id,position_id,asset_id,material_id
-        FROM unnest($3::text[],$4::text[],$5::uuid[],$6::uuid[]) p(node_id,position_id,asset_id,material_id)`,
+      `INSERT INTO mio_canvas_inputs(owner_id,canvas_id,node_id,position_id,asset_id,material_id,position_order)
+        SELECT $1,$2,node_id,position_id,asset_id,material_id,position_order
+        FROM unnest($3::text[],$4::text[],$5::uuid[],$6::uuid[],$7::integer[]) p(node_id,position_id,asset_id,material_id,position_order)`,
       [
         owner,
         canvasId,
@@ -140,12 +142,20 @@ export async function saveCanvasPositions(
         changes.map((row) => row.positionId),
         changes.map((row) => row.selection.assetId ?? null),
         changes.map((row) => row.selection.materialId ?? null),
+        changes.map((row) => row.order),
       ],
     );
   }
+  if (moved.length > 0)
+    await client.query(
+      `UPDATE mio_canvas_inputs i SET position_order=p.ordinal
+        FROM unnest($3::text[],$4::integer[]) p(id,ordinal)
+        WHERE i.owner_id=$1 AND i.canvas_id=$2 AND i.position_id=p.id`,
+      [owner, canvasId, moved.map(({ id }) => id), moved.map(({ order }) => order)],
+    );
   if (removedNodes.length > 0) {
     await client.query(
-      `UPDATE mio_canvas_nodes SET removed=true,current_result_id=NULL,output_version=output_version+1
+      `UPDATE mio_canvas_nodes SET removed=true,current_result_id=NULL,output_version=output_version+1,generation=generation+1
         WHERE owner_id=$1 AND canvas_id=$2 AND node_id=ANY($3::text[])`,
       [owner, canvasId, removedNodes],
     );

@@ -8,6 +8,9 @@ import type { MediaSelection } from './contracts.ts';
 interface SelectableAsset {
   readonly id: string;
   readonly media_type: string;
+  readonly content_type: string;
+  readonly raw_key: string;
+  readonly size_bytes: string;
   readonly direct_upload: boolean;
   readonly bootstrap: boolean;
 }
@@ -22,12 +25,13 @@ interface RequestedMedia {
 }
 export interface BoundMedia {
   readonly assetIds: readonly string[];
+  readonly uploadObject: { rawKey: string; size: number; contentType: string } | null;
   readonly bootstrapAssetId: string | null;
   readonly uploadedVideoId: string | null;
 }
 
 export async function authorizeCanvasMedia(
-  client: PoolClient,
+  client: Pick<PoolClient, 'query'>,
   owner: string,
   canvasId: string,
   requests: readonly RequestedMedia[],
@@ -53,7 +57,7 @@ export async function authorizeCanvasMedia(
       : (
           await client.query<SelectableAsset>(
             `WITH candidates AS (
-        SELECT a.id,a.raw_key,a.owner_id,split_part(lower(a.content_type),'/',1) AS media_type,
+        SELECT a.id,a.raw_key,a.owner_id,a.content_type,a.size_bytes,split_part(lower(a.content_type),'/',1) AS media_type,
           a.staging_key='mio/staging/'||a.id AND a.raw_key LIKE 'mio/raw/'||a.id||'/%'
             AND NOT EXISTS(SELECT 1 FROM mio_personal_uploads u WHERE u.owner_id=a.owner_id AND u.asset_id=a.id)
             AS direct_upload,
@@ -62,7 +66,7 @@ export async function authorizeCanvasMedia(
         FROM mio_assets a WHERE a.owner_id=$1 AND a.id=ANY($2::uuid[])
           AND a.state='ready' AND a.raw_key IS NOT NULL AND lower(a.content_type)~'^(image|video|audio)/'
       )
-      SELECT a.id,a.media_type,a.direct_upload,a.bootstrap FROM candidates a
+      SELECT a.id,a.media_type,a.content_type,a.raw_key,a.size_bytes,a.direct_upload,a.bootstrap FROM candidates a
       WHERE (a.direct_upload AND a.bootstrap
         OR EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=a.owner_id AND h.asset_id=a.id
           AND h.holder_type=$3)
@@ -95,6 +99,13 @@ export async function authorizeCanvasMedia(
       if (mediaType !== null && mediaType !== asset.media_type) invalidBody();
       return {
         assetIds: [asset.id],
+        uploadObject: asset.direct_upload
+          ? {
+              rawKey: asset.raw_key,
+              size: Number(asset.size_bytes),
+              contentType: asset.content_type,
+            }
+          : null,
         bootstrapAssetId: asset.direct_upload && asset.bootstrap ? asset.id : null,
         uploadedVideoId: asset.direct_upload && asset.media_type === 'video' ? asset.id : null,
       };
@@ -104,6 +115,7 @@ export async function authorizeCanvasMedia(
     if (mediaType !== null && mediaType !== material.media_type) invalidBody();
     return {
       assetIds: material.source_asset_id === null ? [] : [material.source_asset_id],
+      uploadObject: null,
       bootstrapAssetId: null,
       uploadedVideoId: null,
     };
@@ -123,17 +135,17 @@ export async function enqueueCanvasDerivatives(
   ).rows[0]!.installed;
   const previous = installed
     ? `
-    SELECT DISTINCT ON (r.id) r.id,j.request_id FROM requested r JOIN mio_media_jobs j
+    SELECT DISTINCT ON (r.id) r.id,j.id AS job_id,j.request_id FROM requested r JOIN mio_media_jobs j
       ON j.owner_id=$1 AND j.inputs->0->>'assetId'=r.id::text
       AND j.operation='video.derivatives' AND j.parameters->>'profile'='canvas'
       AND j.state IN ('accepted','queued','running','reconciling','succeeded')
     ORDER BY r.id,(j.state='succeeded') DESC,j.created_at DESC,j.id DESC
   `
-    : 'SELECT NULL::uuid AS id,NULL::uuid AS request_id WHERE false';
+    : 'SELECT NULL::uuid AS id,NULL::uuid AS job_id,NULL::uuid AS request_id WHERE false';
   await client.query(
     `WITH requested AS (SELECT DISTINCT id FROM unnest($2::uuid[]) id), previous AS (${previous})
-      INSERT INTO mio_canvas_derivatives(owner_id,asset_id,request_id)
-      SELECT $1,r.id,COALESCE(p.request_id,gen_random_uuid()) FROM requested r LEFT JOIN previous p ON p.id=r.id
+      INSERT INTO mio_canvas_derivatives(owner_id,asset_id,request_id,job_id)
+      SELECT $1,r.id,COALESCE(p.request_id,gen_random_uuid()),p.job_id FROM requested r LEFT JOIN previous p ON p.id=r.id
       ON CONFLICT(owner_id,asset_id) DO NOTHING`,
     [owner, assetIds],
   );

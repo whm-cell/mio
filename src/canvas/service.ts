@@ -1,18 +1,34 @@
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import type { AssetObjectStore } from '../assets/contracts.ts';
 import { canonicalMedia } from '../compute/media/model.ts';
 import { CanvasError } from './contracts.ts';
 import type { AppendResult, CanvasPatch, PageInput, SelectResult } from './contracts.ts';
 import { saveCanvasPositions } from './document-store.ts';
+import type { ExecutionInput } from './execution-contracts.ts';
+import {
+  createExecution,
+  listExecutions,
+  readExecution,
+  requestExecutionRecovery,
+} from './execution-store.ts';
 import { appendManualResult, readNodeResults, selectCurrentResult } from './results.ts';
 import { ownedCanvas, requireActive } from './store.ts';
 import type { CanvasStore } from './store.ts';
+import type { ExecutionView } from './execution-store.ts';
+import type { BrowserTransformProof } from './transform-image.ts';
+import { verifyBrowserTransform } from './transform-image.ts';
 
 function fingerprint(input: unknown): string {
   return sha256Utf8(canonicalMedia(input));
 }
 
-export function createCanvasService(store: CanvasStore) {
+export function createCanvasService(
+  store: CanvasStore,
+  imageAvailable: () => boolean = () => false,
+  wakeExecutions: () => void = () => {},
+  objects?: AssetObjectStore,
+) {
   return {
     createProject(owner: string, requestId: string, name: string) {
       return store.write(owner, 'POST projects', requestId, fingerprint(name), (client) =>
@@ -87,6 +103,42 @@ export function createCanvasService(store: CanvasStore) {
         (client) =>
           appendManualResult(client, owner, canvasId, nodeId, input, store.materialsInstalled),
       );
+    },
+    async startExecution(owner: string, canvasId: string, input: ExecutionInput) {
+      const scope = 'POST execution:' + canvasId;
+      const hash = fingerprint(input);
+      let transformProof: BrowserTransformProof | undefined;
+      if (input.operation === 'image.transform') {
+        const replay = await store.replay<ExecutionView>(
+          store.pool,
+          owner,
+          scope,
+          input.requestId,
+          hash,
+        );
+        if (replay !== undefined) return replay;
+        transformProof = await verifyBrowserTransform(store, owner, canvasId, input, objects);
+      }
+      const result = await store.write(owner, scope, input.requestId, hash, (client) =>
+        createExecution(store, client, owner, canvasId, input, imageAvailable(), transformProof),
+      );
+      wakeExecutions();
+      return result;
+    },
+    executions: (owner: string, canvasId: string, query: PageInput) =>
+      listExecutions(store, owner, canvasId, query),
+    execution: (owner: string, canvasId: string, id: string) =>
+      readExecution(store, owner, canvasId, id),
+    async recoverExecution(owner: string, canvasId: string, id: string, requestId: string) {
+      const result = await store.write(
+        owner,
+        'POST execution recover:' + canvasId + ':' + id,
+        requestId,
+        '',
+        (client) => requestExecutionRecovery(client, owner, canvasId, id, imageAvailable()),
+      );
+      wakeExecutions();
+      return result;
     },
     selectResult(owner: string, canvasId: string, nodeId: string, input: SelectResult) {
       return store.write(

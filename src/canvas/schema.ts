@@ -1,8 +1,10 @@
 import { Pool } from 'pg';
+import type { PoolClient } from 'pg';
 import { accountClosureSchemaSQL } from '../account-deletion/domain-schema.ts';
 import { readAssetDatabaseURL } from '../assets/config.ts';
 import { checkAssetSchema } from '../assets/schema.ts';
 import { transaction } from '../generations/transaction.ts';
+import { parseCanvasDocument } from './document.ts';
 import { canvasTables } from './tables.ts';
 
 const canvasSchemaSQL = `
@@ -33,6 +35,7 @@ CREATE TABLE IF NOT EXISTS mio_canvas_nodes (
   PRIMARY KEY(owner_id,canvas_id,node_id),
   FOREIGN KEY(owner_id,canvas_id) REFERENCES mio_canvases(owner_id,id)
 );
+ALTER TABLE mio_canvas_nodes ADD COLUMN IF NOT EXISTS generation integer NOT NULL DEFAULT 0 CHECK(generation>=0);
 CREATE TABLE IF NOT EXISTS mio_canvas_inputs (
   owner_id text NOT NULL, canvas_id uuid NOT NULL, node_id text NOT NULL, position_id text NOT NULL,
   asset_id uuid, material_id uuid, PRIMARY KEY(owner_id,canvas_id,position_id),
@@ -40,6 +43,7 @@ CREATE TABLE IF NOT EXISTS mio_canvas_inputs (
   FOREIGN KEY(owner_id,asset_id) REFERENCES mio_assets(owner_id,id),
   CHECK(num_nonnulls(asset_id,material_id)=1)
 );
+ALTER TABLE mio_canvas_inputs ADD COLUMN IF NOT EXISTS position_order integer NOT NULL DEFAULT -1;
 CREATE INDEX IF NOT EXISTS mio_canvas_inputs_node ON mio_canvas_inputs(owner_id,canvas_id,node_id);
 CREATE INDEX IF NOT EXISTS mio_canvas_inputs_material
   ON mio_canvas_inputs(owner_id,canvas_id,material_id) WHERE material_id IS NOT NULL;
@@ -72,8 +76,25 @@ CREATE TABLE IF NOT EXISTS mio_canvas_derivatives (
   error_code text, next_attempt_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY(owner_id,asset_id), FOREIGN KEY(owner_id,asset_id) REFERENCES mio_assets(owner_id,id) ON DELETE CASCADE
 );
-CREATE INDEX IF NOT EXISTS mio_canvas_derivatives_due
-  ON mio_canvas_derivatives(next_attempt_at,asset_id) WHERE error_code IS NULL;
+ALTER TABLE mio_canvas_derivatives ADD COLUMN IF NOT EXISTS job_id uuid;
+DROP INDEX IF EXISTS mio_canvas_derivatives_due;
+CREATE INDEX IF NOT EXISTS mio_canvas_derivatives_pending
+  ON mio_canvas_derivatives(next_attempt_at,asset_id) WHERE job_id IS NULL AND error_code IS NULL;
+CREATE TABLE IF NOT EXISTS mio_canvas_executions (
+  id uuid PRIMARY KEY, owner_id text NOT NULL, canvas_id uuid NOT NULL, node_id text NOT NULL,
+  node_generation integer NOT NULL, expected_output_version integer NOT NULL,
+  prepared jsonb NOT NULL, used_inputs jsonb NOT NULL,
+  status text NOT NULL CHECK(status IN ('queued','running','succeeded','partial','failed','unknown')),
+  downstream_id uuid, can_recover boolean NOT NULL DEFAULT false, recovery_until timestamptz,
+  recovery_checkpoint jsonb, error_code text,
+  lease_id uuid, lease_until timestamptz, run_after timestamptz NOT NULL DEFAULT now(),
+  list_order bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  FOREIGN KEY(owner_id,canvas_id) REFERENCES mio_canvases(owner_id,id)
+);
+CREATE INDEX IF NOT EXISTS mio_canvas_executions_page ON mio_canvas_executions(owner_id,canvas_id,list_order DESC);
+CREATE INDEX IF NOT EXISTS mio_canvas_executions_pending ON mio_canvas_executions(run_after,list_order)
+  WHERE status IN ('queued','running');
 ${accountClosureSchemaSQL(canvasTables.map((table) => [table, 'owner_id']))}
 `;
 
@@ -81,13 +102,16 @@ const expectedColumns = {
   mio_canvas_projects: 'id,owner_id,name,list_order,created_at,updated_at,archived_at',
   mio_canvases:
     'id,owner_id,project_id,title,list_order,revision,document,created_at,updated_at,archived_at',
-  mio_canvas_nodes: 'owner_id,canvas_id,node_id,node_type,output_version,current_result_id,removed',
-  mio_canvas_inputs: 'owner_id,canvas_id,node_id,position_id,asset_id,material_id',
+  mio_canvas_nodes:
+    'owner_id,canvas_id,node_id,node_type,output_version,current_result_id,removed,generation',
+  mio_canvas_inputs: 'owner_id,canvas_id,node_id,position_id,asset_id,material_id,position_order',
   mio_canvas_result_batches: 'id,owner_id,canvas_id,node_id,list_order,used_inputs,created_at',
   mio_canvas_results:
     'id,owner_id,canvas_id,node_id,batch_id,output_index,text_body,asset_id,material_id,transcript',
   mio_canvas_requests: 'owner_id,scope,request_id,fingerprint,response',
-  mio_canvas_derivatives: 'owner_id,asset_id,request_id,error_code,next_attempt_at',
+  mio_canvas_derivatives: 'owner_id,asset_id,request_id,job_id,error_code,next_attempt_at',
+  mio_canvas_executions:
+    'id,owner_id,canvas_id,node_id,node_generation,expected_output_version,prepared,used_inputs,status,downstream_id,can_recover,recovery_until,recovery_checkpoint,error_code,lease_id,lease_until,run_after,list_order,created_at,updated_at',
 } satisfies Record<(typeof canvasTables)[number], string>;
 
 /** Startup only discovers installations and reads their schema. */
@@ -114,6 +138,38 @@ export async function checkCanvasSchema(database: Pick<Pool, 'query'>): Promise<
   return true;
 }
 
+async function backfillInputOrder(client: PoolClient): Promise<void> {
+  // B1 preserved the original arrays in document and stored a stable digest for each position.
+  for (;;) {
+    const { rows } = await client.query<{
+      id: string;
+      owner_id: string;
+      document: unknown;
+      pending: number;
+    }>(
+      `SELECT c.id,c.owner_id,c.document,x.pending FROM mio_canvases c JOIN LATERAL (
+        SELECT count(*)::int AS pending FROM mio_canvas_inputs i
+        WHERE i.owner_id=c.owner_id AND i.canvas_id=c.id AND i.position_order=-1
+      ) x ON x.pending>0
+      WHERE NOT EXISTS(SELECT 1 FROM mio_closed_accounts closed WHERE closed.user_id=c.owner_id)
+      LIMIT 10`,
+    );
+    if (rows.length === 0) break;
+    for (const canvas of rows) {
+      const positions = parseCanvasDocument(canvas.document).inputs;
+      const updated = await client.query(
+        `UPDATE mio_canvas_inputs i SET position_order=p.ordinal-1
+          FROM unnest($3::text[]) WITH ORDINALITY p(id,ordinal)
+          WHERE i.owner_id=$1 AND i.canvas_id=$2 AND i.position_id=p.id AND i.position_order=-1`,
+        [canvas.owner_id, canvas.id, positions.map(({ positionId }) => positionId)],
+      );
+      if (updated.rowCount !== canvas.pending)
+        throw new Error('CANVAS_SCHEMA: input positions differ from saved document');
+    }
+  }
+  await client.query('ALTER TABLE mio_canvas_inputs ALTER COLUMN position_order DROP DEFAULT');
+}
+
 /** Explicit, additive migration in the media database. This entry point performs no object I/O. */
 export async function migrateCanvasSchema(databaseURL: string | undefined): Promise<void> {
   if (!databaseURL) throw new Error('CANVAS_CONFIG: MIO_ASSETS_DATABASE_URL required');
@@ -129,6 +185,7 @@ export async function migrateCanvasSchema(databaseURL: string | undefined): Prom
       );
       await checkAssetSchema(client);
       await client.query(canvasSchemaSQL);
+      await backfillInputOrder(client);
       await checkCanvasSchema(client);
     });
   } finally {

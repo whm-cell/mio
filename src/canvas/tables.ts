@@ -7,4 +7,5 @@ export const canvasTables = [
   'mio_canvas_results',
   'mio_canvas_requests',
   'mio_canvas_derivatives',
+  'mio_canvas_executions',
 ] as const;

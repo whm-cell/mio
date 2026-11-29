@@ -26,6 +26,7 @@ export interface NodeRow {
   readonly node_type: NodeKind;
   readonly current_result_id: string | null;
   readonly output_version: number;
+  readonly generation: number;
 }
 export interface ResultRow {
   readonly id: string;

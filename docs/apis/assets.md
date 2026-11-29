@@ -148,7 +148,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 错误：400 QUERY_INVALID；404 FOLDER_NOT_FOUND；409 FOLDER_NOT_ACTIVE；其余沿本域共同约定。
 
-输入：仅 `folderId`（省略为根）、`cursor`、`limit`（1..100，默认 20）。未知或重复参数返回 400 QUERY_INVALID。不透明游标绑定本人、当前目录与查询，切换目录或账号后不得复用。
+输入：仅 `folderId`（省略为根）、`cursor`、`limit`（1..100，默认 20）。未知或重复参数返回 400 QUERY_INVALID。不透明游标绑定本人、当前目录与查询，切换目录或账号后不得复用；游标名称包含 U+0000 时在 HTTP 边界返回 400 QUERY_INVALID，不进入存储调用。
 
 成功：200 `{folderId,displayDepth,breadcrumbs,items,nextCursor}`。面包屑为根到当前目录的 `{folderId,name,displayDepth}` 数组。文件夹节点为 `{kind:"folder",folderId,parentId,name,displayDepth,revision}`；文件节点为 `{kind:"item",libraryItemId,folderId,name,assetId,mediaType,revision,contentType,size,width,height,durationSeconds,transcript,path}`。`path` 是文件所属目录的完整面包屑，元数据未知为 null，合法零时长原样保留。文件夹在前、文件在后，各组按 `name COLLATE "C",id` 升序，`nextCursor=null` 为末页。仅返回本人活动条目。
 
@@ -249,7 +249,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 输入：`{requestId,targetFolderId?,sources}`。每项仅支持以下两类来源，禁止仅凭资产归属或旧签名冒充保存授权：
 
 - `{kind:"generation_history",historyId}`：本人当前活动历史。
-- `{kind:"business_reference"|"project_upload",assetId,context:{type:"canvas"|"drama_project",id},positionId}`：服务端已登记的本人受控上下文与确切业务位置持有，positionId 为 1..255 字符的完整 Unicode 字符串。上下文 ID 本身不授予权限；必须匹配持久 holder_type、holder_id、assetId 和 owner。
+- `{kind:"business_reference"|"project_upload",assetId,context:{type:"canvas"|"drama_project",id},positionId}`：服务端已登记的本人受控上下文与确切业务位置持有，positionId 为 1..255 字符的完整 Unicode 字符串。U+0000 在 HTTP 边界返回 400 BODY_INVALID，其他原已允许的控制字符不受此限制。上下文 ID 本身不授予权限；必须匹配持久 holder_type、holder_id、assetId 和 owner。
 
 单次 1..200 项；重复 historyId 或同一上下文+位置返回 400，不能以更换来源标签规避重复。目标目录省略/null 为根，目标不存在/非本人为 404，已回收为 409，不暗改根目录。
 
@@ -263,7 +263,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 副作用：只读一致性快照，不新建持有、访问 COS 或执行外部请求。
 
-输入：仅 `q`（必填，1..255 字符）、`cursor`、`limit`（1..100，默认 20）。`q` 按忽略大小写的字面子串匹配，`%`、`_`、反斜杠不解释成模式通配符。未知/重复参数或跨账号/查询复用游标返回 400 QUERY_INVALID。
+输入：仅 `q`（必填，1..255 字符）、`cursor`、`limit`（1..100，默认 20）。`q` 按忽略大小写的字面子串匹配，`%`、`_`、反斜杠不解释成模式通配符。未知/重复参数或跨账号/查询复用游标返回 400 QUERY_INVALID。`q` 或游标名称包含 U+0000 时同样在 HTTP 边界返回 400 QUERY_INVALID，不限制原已允许的其他控制字符。
 
 成功：200，结构同 nodes，但仅含文件节点，folderId=null、displayDepth=1；每项 `path` 返回其完整所属目录。全库搜索本人活动文件名，不受浏览目录限制；排除文件夹名、历史、回收站、未主动保存的项目文件、认证素材和他人数据。按 `name COLLATE "C",id` 升序分页，使用 libraryItemId 定位，不按同名文件或 URL 猜测。PG 18.6 使用活动文件名 `pg_trgm` GIN 索引；短或低选择性词仍保持正确子串语义，不承诺所有查询计划必走索引。
 

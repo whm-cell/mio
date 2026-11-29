@@ -65,6 +65,7 @@ function parseCursor(raw: string, ownerId: string, folderId: string | null, q: s
       !('name' in cursor) ||
       typeof cursor.name !== 'string' ||
       !cursor.name.isWellFormed() ||
+      cursor.name.includes('\u0000') ||
       cursor.name.length > 255 ||
       !('id' in cursor) ||
       typeof cursor.id !== 'string' ||
@@ -84,7 +85,8 @@ function parseQuery(params: URLSearchParams, ownerId: string, search: boolean): 
   const folderId = params.get('folderId');
   if (folderId !== null && !isUuidV4(folderId)) throw new QueryError();
   const q = params.get('q');
-  if (search && (q === null || q.length === 0 || q.length > 255)) throw new QueryError();
+  if (search && (q === null || q.length === 0 || q.length > 255 || q.includes('\u0000')))
+    throw new QueryError();
   const rawLimit = params.get('limit');
   if (rawLimit !== null && !/^(?:[1-9]|[1-9][0-9]|100)$/.test(rawLimit)) throw new QueryError();
   const rawCursor = params.get('cursor');
@@ -181,6 +183,7 @@ function parseSource(input: unknown): SaveSource {
   if (
     typeof value.positionId !== 'string' ||
     !value.positionId.isWellFormed() ||
+    value.positionId.includes('\u0000') ||
     value.positionId.length === 0 ||
     value.positionId.length > 255
   )

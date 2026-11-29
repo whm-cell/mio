@@ -41,7 +41,7 @@ export const itemView = (row: ItemRow): LibraryItem => ({
   mediaType: row.media_type,
   revision: row.revision,
 });
-export const rootBreadcrumb: Breadcrumb = { folderId: null, name: '我的资产', displayDepth: 1 };
+const rootBreadcrumb: Breadcrumb = { folderId: null, name: '我的资产', displayDepth: 1 };
 
 /** Account accounting lock is already held by the writer; lock ancestry in stable ID order too. */
 export async function folderAncestors(

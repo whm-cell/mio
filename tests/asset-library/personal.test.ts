@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import sharp from 'sharp';
 import { request as httpRequest } from 'node:http';
-import { expect, it, onTestFinished } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import { createAssetService } from '../../src/assets/service.ts';
 import { createAssetStore } from '../../src/assets/store.ts';
@@ -168,6 +168,79 @@ it('rejects unknown/duplicate query keys and non-canonical or wrong-context curs
   await failure(f.personalCall('/folders?name=x', { name: 'x' }), 400, 'QUERY_INVALID');
   expect((await f.personalCall('/nodes?limit=100')).status).toBe(200);
 });
+
+it('rejects U+0000 search text before storage without rejecting other control characters', async () => {
+  const f = await personalFixture();
+  const list = vi.spyOn(f.personal, 'list');
+  onTestFinished(() => list.mockRestore());
+  for (const q of ['\u0000', '猫\u0000片']) {
+    await failure(f.personalCall('/search?q=' + encodeURIComponent(q)), 400, 'QUERY_INVALID');
+    expect(list).not.toHaveBeenCalled();
+  }
+  await success(f.personalCall('/search?q=%01'));
+  expect(list).toHaveBeenCalledExactlyOnceWith(f.ownerId, {
+    folderId: null,
+    q: '\u0001',
+    limit: 20,
+    cursor: null,
+  });
+});
+
+it.each(['nodes', 'search'] as const)(
+  'rejects U+0000 cursor names at %s before storage without rejecting other control characters',
+  async (route) => {
+    const f = await personalFixture();
+    const list = vi.spyOn(f.personal, 'list');
+    onTestFinished(() => list.mockRestore());
+    const query = {
+      ownerId: f.ownerId,
+      folderId: null,
+      q: route === 'search' ? '猫' : null,
+      rank: 1,
+      name: '\u0001',
+      id: randomUUID(),
+    };
+    const prefix = route === 'search' ? '/search?q=猫&cursor=' : '/nodes?cursor=';
+    for (const name of ['\u0000', '猫\u0000片']) {
+      await failure(f.personalCall(prefix + cursor({ ...query, name })), 400, 'QUERY_INVALID');
+      expect(list).not.toHaveBeenCalled();
+    }
+    await success(f.personalCall(prefix + cursor(query)));
+    expect(list).toHaveBeenCalledExactlyOnceWith(f.ownerId, {
+      folderId: null,
+      q: query.q,
+      limit: 20,
+      cursor: query,
+    });
+  },
+);
+
+it.each(['business_reference', 'project_upload'] as const)(
+  'rejects U+0000 in %s position IDs before calling storage',
+  async (kind) => {
+    const f = await personalFixture();
+    const saveSources = vi.spyOn(f.personal, 'save');
+    onTestFinished(() => saveSources.mockRestore());
+    for (const positionId of ['\u0000', 'slot\u0000output']) {
+      await failure(
+        f.personalCall('/saves', {
+          requestId: randomUUID(),
+          sources: [
+            {
+              kind,
+              assetId: randomUUID(),
+              context: { type: 'canvas', id: randomUUID() },
+              positionId,
+            },
+          ],
+        }),
+        400,
+        'BODY_INVALID',
+      );
+      expect(saveSources).not.toHaveBeenCalled();
+    }
+  },
+);
 
 it('parses strict names, UUIDv4 and positive safe baseRevision without admitting extra JSON fields', async () => {
   const f = await personalFixture();

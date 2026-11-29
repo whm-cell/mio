@@ -1,0 +1,811 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import { Pool } from 'pg';
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
+import type {
+  ComputeResultV1,
+  MediaFile,
+  MediaManifest,
+  MediaRequest,
+  MediaResult,
+} from '@mio/compute-contracts';
+import { mediaObjectPrefix } from '@mio/compute-contracts';
+import type { AssetObjectStore } from '../../src/assets/contracts.ts';
+import { ComputeBroker } from '../../src/integrations/rabbitmq.ts';
+import { ComputeStore } from '../../src/compute/transcode/store.ts';
+import type { JobRow } from '../../src/compute/transcode/store.ts';
+import { createComputeService } from '../../src/compute/transcode/service.ts';
+import { createComputeHandler } from '../../src/compute/transcode/http.ts';
+import { createMediaHandler } from '../../src/compute/media/http.ts';
+import { listenLoopback } from '../support/http-server.ts';
+import { lockComputeCapacity } from '../../src/compute/capacity.ts';
+import { MediaStore } from '../../src/compute/media/store.ts';
+import type { MediaJobRow } from '../../src/compute/media/model.ts';
+import { createMediaService } from '../../src/compute/media/service.ts';
+import { lockAssetOwner } from '../../src/asset-library/references.ts';
+import { libraryFixture } from './fixture.ts';
+
+const config = {
+  brokerURL: 'amqp://fake:fake@127.0.0.1/unused',
+  brokerUser: 'fake',
+  expectedResultUser: 'worker',
+};
+afterEach(() => vi.restoreAllMocks());
+
+/** Real services, stores and triggers; only the worker transport and COS are substituted. */
+async function producers() {
+  const f = await libraryFixture(true);
+  const transcodeReceiver = Promise.withResolvers<(result: ComputeResultV1) => Promise<void>>();
+  const mediaReceiver = Promise.withResolvers<(result: MediaResult) => Promise<void>>();
+  const publish = vi.fn(async () => {});
+  vi.spyOn(ComputeBroker, 'connect').mockImplementation(
+    async () =>
+      ({
+        onClose: () => {},
+        consume: async (receive: (result: ComputeResultV1) => Promise<void>) => {
+          transcodeReceiver.resolve(receive);
+        },
+        consumeMedia: async (receive: (result: MediaResult) => Promise<void>) => {
+          mediaReceiver.resolve(receive);
+        },
+        publish,
+        publishMedia: publish,
+        close: async () => {},
+      }) as unknown as ComputeBroker,
+  );
+  const bytes = new Map<string, Uint8Array>();
+  const metadata = new Map<string, { size: number; etag: string; sha256: string }>();
+  function put(key: string, value: string | Uint8Array) {
+    const data = typeof value === 'string' ? Buffer.from(value) : value;
+    const sha256 = createHash('sha256').update(data).digest('hex');
+    const meta = { size: data.length, etag: 'etag-' + sha256, sha256 };
+    bytes.set(key, data);
+    metadata.set(key, meta);
+    return { key, sizeBytes: data.length, etag: meta.etag, sha256 };
+  }
+  const head = vi.fn(async (key: string) => {
+    const meta = metadata.get(key);
+    if (!meta) throw new Error('FAKE_OBJECT_MISSING');
+    return meta;
+  });
+  const objects: AssetObjectStore = {
+    ...f.objects,
+    head,
+    readMedia: async (key, etag, size) => {
+      const data = bytes.get(key)!;
+      expect(metadata.get(key)?.etag).toBe(etag);
+      expect(data.length).toBe(size);
+      return data;
+    },
+  };
+  const computePool = new Pool({ connectionString: f.database.url, max: 1 });
+  const mediaPool = new Pool({ connectionString: f.database.url, max: 1 });
+  const compute = new ComputeStore(computePool);
+  const media = new MediaStore(mediaPool);
+  const transcodeService = createComputeService(compute, objects, config);
+  const mediaService = createMediaService(media, objects, config);
+  onTestFinished(async () => {
+    await Promise.all([transcodeService.close(), mediaService.close()]);
+  });
+  const [receiveTranscode, receiveMedia] = await Promise.all([
+    transcodeReceiver.promise,
+    mediaReceiver.promise,
+  ]);
+  const assetId = await f.asset(f.ownerId, 'video/mp4');
+  const key = (
+    await f.pool.query<{ raw_key: string }>('SELECT raw_key FROM mio_assets WHERE id=$1', [assetId])
+  ).rows[0]!.raw_key;
+  put(key, Buffer.alloc(42));
+  async function transcode() {
+    const created = await transcodeService.create(f.actor, randomUUID(), assetId);
+    return (await compute.owned(created.job.jobId, f.ownerId))!;
+  }
+  async function createMedia(request: MediaRequest) {
+    const created = await mediaService.create(f.actor, request);
+    return (await media.ownerView(created.job.jobId, f.ownerId))!;
+  }
+  const trim = () =>
+    createMedia({
+      requestId: randomUUID(),
+      operation: 'video.trim',
+      inputs: [{ assetId }],
+      parameters: { startSeconds: 1, endSeconds: 2 },
+    });
+  function transcodeSuccess(job: JobRow): Extract<ComputeResultV1, { state: 'succeeded' }> {
+    return {
+      version: 1,
+      type: 'transcode.result',
+      messageId: randomUUID(),
+      commandId: job.command_id,
+      jobId: job.id,
+      attemptId: job.attempt_id,
+      attempt: job.attempt,
+      state: 'succeeded',
+      output: put(`mio/derived/${job.id}/${job.attempt_id}/result.mp4`, 'transcoded video'),
+    };
+  }
+  function success(
+    job: MediaJobRow,
+    files: readonly Pick<MediaFile, 'name' | 'role' | 'contentType'>[],
+  ) {
+    const prefix = mediaObjectPrefix(job.id, job.attempt_id);
+    const manifest: MediaManifest = {
+      version: 1,
+      jobId: job.id,
+      attemptId: job.attempt_id,
+      profile: 'standard-media',
+      operation: job.operation,
+      files: files.map((file) => ({ ...file, ...put(prefix + file.name, file.name) })),
+      data: {},
+    };
+    const result: Extract<MediaResult, { state: 'succeeded' }> = {
+      version: 1,
+      type: 'media.result',
+      messageId: randomUUID(),
+      commandId: job.command_id,
+      jobId: job.id,
+      attemptId: job.attempt_id,
+      attempt: job.attempt,
+      state: 'succeeded',
+      manifest: put(prefix + 'manifest.json', JSON.stringify(manifest)),
+    };
+    return { result, manifest };
+  }
+  async function histories(jobId: string) {
+    return (
+      await f.pool.query(
+        `SELECT *,completed_at::text AS completed_text FROM mio_asset_history
+        WHERE business_task_id=$1 ORDER BY output_index`,
+        [jobId],
+      )
+    ).rows;
+  }
+  return {
+    ...f,
+    compute,
+    media,
+    computePool,
+    mediaPool,
+    transcodeService,
+    mediaService,
+    receiveTranscode,
+    receiveMedia,
+    put,
+    metadata,
+    head,
+    assetId,
+    transcode,
+    createMedia,
+    trim,
+    transcodeSuccess,
+    success,
+    histories,
+  };
+}
+
+const primary = { name: 'result.mp4', role: 'primary', contentType: 'video/mp4' } as const;
+
+it.each(['pending', 'deleting', 'deleted'] as const)(
+  'returns 404 for GC-%s ready compute inputs and rolls back tasks, outboxes and input holds',
+  async (state) => {
+    const f = await producers();
+    const key = (
+      await f.pool.query<{ raw_key: string }>('SELECT raw_key FROM mio_assets WHERE id=$1', [
+        f.assetId,
+      ])
+    ).rows[0]!.raw_key;
+    await f.pool.query(
+      'INSERT INTO mio_asset_gc_objects(object_key,owner_id,state) VALUES($1,$2,$3)',
+      [key, f.ownerId, state],
+    );
+    const origin = 'https://app.invalid';
+    const identity = async () => f.actor;
+    const transcode = createComputeHandler(f.transcodeService, identity, [origin]);
+    const media = createMediaHandler(f.mediaService, identity, [origin]);
+    const server = createServer((request, response) => {
+      void (request.url === '/api/v1/compute/jobs' ? transcode : media)(request, response);
+    });
+    const address = await listenLoopback(server);
+    onTestFinished(
+      () =>
+        new Promise<void>((resolve, reject) =>
+          server.close((error) => (error ? reject(error) : resolve())),
+        ),
+    );
+    const before = (
+      await f.pool.query(
+        'SELECT holder_type,holder_id,asset_id FROM mio_asset_holders WHERE owner_id=$1 ORDER BY holder_type,holder_id,asset_id',
+        [f.ownerId],
+      )
+    ).rows;
+    for (const [path, body] of [
+      ['/api/v1/compute/jobs', { requestId: randomUUID(), assetId: f.assetId }],
+      [
+        '/api/v1/compute/media',
+        {
+          requestId: randomUUID(),
+          operation: 'video.trim',
+          inputs: [{ assetId: f.assetId }],
+          parameters: { startSeconds: 0, endSeconds: 1 },
+        },
+      ],
+    ] as const) {
+      const response = await fetch(`http://127.0.0.1:${address.port}${path}`, {
+        method: 'POST',
+        headers: { origin, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      expect(response.status).toBe(404);
+      expect(await response.json()).toMatchObject({ error: { code: 'ASSET_NOT_FOUND' } });
+    }
+    expect(f.head).toHaveBeenCalledTimes(2);
+    for (const table of [
+      'mio_compute_jobs',
+      'mio_compute_outbox',
+      'mio_media_jobs',
+      'mio_media_outbox',
+    ])
+      expect((await f.pool.query(`SELECT * FROM ${table}`)).rows).toEqual([]);
+    expect(
+      (
+        await f.pool.query(
+          'SELECT holder_type,holder_id,asset_id FROM mio_asset_holders WHERE owner_id=$1 ORDER BY holder_type,holder_id,asset_id',
+          [f.ownerId],
+        )
+      ).rows,
+    ).toEqual(before);
+  },
+);
+
+it('registers verified single transcode output atomically and retains business holds after history deletion', async () => {
+  const f = await producers();
+  const job = await f.transcode();
+  const result = f.transcodeSuccess(job);
+  expect(await f.histories(job.id)).toEqual([]);
+  const started = Date.now();
+  await f.receiveTranscode(result);
+  const confirmed = (await f.compute.owned(job.id, f.ownerId))!;
+  const [history] = await f.histories(job.id);
+  expect(history).toMatchObject({
+    owner_id: f.ownerId,
+    producer_kind: 'compute.transcode',
+    business_task_id: job.id,
+    output_index: 0,
+    asset_id: confirmed.result_asset_id,
+    media_type: 'video',
+    state: 'active',
+    display_prompt: null,
+    transcript: null,
+  });
+  expect(history.display_name).toMatch(/^转码_\d{8}_1\.mp4$/);
+  expect(history.completed_at.toISOString()).toBe(confirmed.updated_at.toISOString());
+  expect(
+    (
+      await f.pool.query(
+        `SELECT h.completed_at=j.updated_at AS exact FROM mio_asset_history h
+          JOIN mio_compute_jobs j ON j.id::text=h.business_task_id WHERE j.id=$1`,
+        [job.id],
+      )
+    ).rows[0].exact,
+  ).toBe(true);
+  expect(history.completed_at.getTime()).toBeGreaterThanOrEqual(started);
+  expect(f.head).toHaveBeenCalledWith(result.output.key, expect.any(AbortSignal));
+  expect(
+    (await f.pool.query('SELECT state FROM mio_assets WHERE id=$1', [history.asset_id])).rows[0]
+      .state,
+  ).toBe('ready');
+  const beforeReplay = history.completed_text;
+  await f.receiveTranscode(result);
+  await f.receiveTranscode({ ...result, messageId: randomUUID() });
+  expect(await f.histories(job.id)).toEqual([history]);
+  await f.service.deleteHistory(f.actor, { requestId: randomUUID(), historyIds: [history.id] });
+  const holds = (
+    await f.pool.query(
+      'SELECT asset_id,holder_type FROM mio_asset_holders WHERE holder_id=$1 ORDER BY holder_type',
+      [job.id],
+    )
+  ).rows;
+  expect(holds).toEqual([
+    { asset_id: f.assetId, holder_type: 'compute:input' },
+    { asset_id: history.asset_id, holder_type: 'compute:result' },
+  ]);
+  await f.transaction(async (client) => {
+    await lockAssetOwner(client, f.ownerId);
+    await client.query("UPDATE mio_asset_history SET state='purged',asset_id=NULL WHERE id=$1", [
+      history.id,
+    ]);
+    await client.query(
+      "DELETE FROM mio_asset_holders WHERE holder_type='recycle_batch' AND asset_id=$1",
+      [history.asset_id],
+    );
+  });
+  await f.receiveTranscode({ ...result, messageId: randomUUID() });
+  const [tombstone] = await f.histories(job.id);
+  expect(tombstone).toMatchObject({
+    id: history.id,
+    state: 'purged',
+    asset_id: null,
+    completed_text: beforeReplay,
+  });
+  expect((await f.compute.owned(job.id, f.ownerId))!.result_asset_id).toBe(history.asset_id);
+});
+
+it('does not publish transcode history on mismatched COS metadata or failed results; history failure rolls back confirmation', async () => {
+  const f = await producers();
+  const job = await f.transcode();
+  const result = f.transcodeSuccess(job);
+  f.metadata.get(result.output.key)!.sha256 = 'b'.repeat(64);
+  await expect(f.receiveTranscode(result)).rejects.toThrow('RESULT_OBJECT_MISMATCH');
+  expect(await f.histories(job.id)).toEqual([]);
+  expect((await f.compute.owned(job.id, f.ownerId))!.result_asset_id).toBeNull();
+  f.metadata.get(result.output.key)!.sha256 = result.output.sha256;
+  await f.pool.query(
+    'ALTER TABLE mio_asset_history ADD CONSTRAINT fail_history CHECK(false) NOT VALID',
+  );
+  try {
+    await expect(f.receiveTranscode(result)).rejects.toThrow();
+    expect((await f.compute.owned(job.id, f.ownerId))!.result_asset_id).toBeNull();
+    expect(
+      (await f.pool.query('SELECT id FROM mio_compute_inbox WHERE id=$1', [result.messageId])).rows,
+    ).toEqual([]);
+    expect(
+      (await f.pool.query('SELECT id FROM mio_assets WHERE raw_key=$1', [result.output.key])).rows,
+    ).toEqual([]);
+  } finally {
+    await f.pool.query('ALTER TABLE mio_asset_history DROP CONSTRAINT fail_history');
+  }
+  await f.receiveTranscode(result);
+  expect(await f.histories(job.id)).toHaveLength(1);
+  const failed = await f.transcode();
+  const { output: _output, ...envelope } = f.transcodeSuccess(failed);
+  void _output;
+  await f.receiveTranscode({ ...envelope, state: 'failed', errorCode: 'INPUT_INVALID' });
+  expect(await f.histories(failed.id)).toEqual([]);
+});
+
+it('registers trim and multi-frame independent outputs in manifest order, excluding previews without renumbering', async () => {
+  const f = await producers();
+  const trimmed = await f.trim();
+  const trimResult = f.success(trimmed, [primary]);
+  await f.receiveMedia(trimResult.result);
+  const [trimHistory] = await f.histories(trimmed.id);
+  expect(trimHistory).toMatchObject({
+    producer_kind: 'compute.media',
+    output_index: 0,
+    media_type: 'video',
+    display_prompt: null,
+  });
+  expect(trimHistory.display_name).toMatch(/^剪辑_\d{8}_1\.mp4$/);
+  const frames = await f.createMedia({
+    requestId: randomUUID(),
+    operation: 'frames.extract',
+    inputs: [{ assetId: f.assetId }],
+    parameters: { mode: 'timestamps', timestamps: [1, 2] },
+  });
+  const output = f.success(frames, [
+    { name: 'preview.mp4', role: 'preview', contentType: 'video/mp4' },
+    { name: 'frame-0.png', role: 'frame', contentType: 'image/png' },
+    { name: 'poster.jpg', role: 'poster', contentType: 'image/jpeg' },
+    { name: 'frame-1.jpg', role: 'frame', contentType: 'image/jpeg' },
+  ]);
+  await f.receiveMedia(output.result);
+  const histories = await f.histories(frames.id);
+  expect(histories.map((h) => h.output_index)).toEqual([1, 3]);
+  expect(histories.map((h) => h.media_type)).toEqual(['image', 'image']);
+  expect(histories.map((h) => h.display_prompt)).toEqual([null, null]);
+  expect(histories.map((h) => h.display_name)).toEqual([
+    expect.stringMatching(/^抽帧_\d{8}_2\.png$/),
+    expect.stringMatching(/^抽帧_\d{8}_3\.jpg$/),
+  ]);
+  const completed = (await f.media.ownerView(frames.id, f.ownerId))!;
+  expect(
+    histories.every((h) => h.completed_at.toISOString() === completed.updated_at.toISOString()),
+  ).toBe(true);
+  await f.receiveMedia(output.result);
+  await f.receiveMedia({ ...output.result, messageId: randomUUID() });
+  expect(await f.histories(frames.id)).toEqual(histories);
+  expect(
+    (
+      await f.pool.query(
+        "SELECT asset_id FROM mio_asset_holders WHERE holder_type='asset' AND asset_id=ANY($1::uuid[])",
+        [completed.outputs.map((o) => o.assetId)],
+      )
+    ).rows,
+  ).toEqual([]);
+  expect(
+    (
+      await f.pool.query(
+        "SELECT asset_id FROM mio_asset_holders WHERE holder_type='media:result' AND holder_id=$1",
+        [frames.id],
+      )
+    ).rows,
+  ).toHaveLength(4);
+  await f.service.deleteHistory(f.actor, {
+    requestId: randomUUID(),
+    historyIds: [histories[0]!.id],
+  });
+  await f.receiveMedia({ ...output.result, messageId: randomUUID() });
+  expect((await f.histories(frames.id)).map((h) => h.state)).toEqual(['recycled', 'active']);
+  expect((await f.media.ownerView(frames.id, f.ownerId))!.outputs).toHaveLength(4);
+});
+
+it('keeps rejected media in reconciliation with no history and commits only a verified recovery', async () => {
+  const f = await producers();
+  const job = await f.trim();
+  const output = f.success(job, [primary]);
+  const file = output.manifest.files[0]!;
+  f.metadata.get(file.key)!.size++;
+  await f.receiveMedia(output.result);
+  expect((await f.media.ownerView(job.id, f.ownerId))!.state).toBe('reconciling');
+  expect(await f.histories(job.id)).toEqual([]);
+  expect(
+    (await f.pool.query('SELECT asset_id FROM mio_media_files WHERE job_id=$1', [job.id])).rows,
+  ).toEqual([]);
+  f.metadata.get(file.key)!.size = file.sizeBytes;
+  await f.receiveMedia(output.result);
+  expect(await f.histories(job.id)).toHaveLength(1);
+  expect((await f.media.ownerView(job.id, f.ownerId))!.state).toBe('succeeded');
+  const cancelled = await f.trim();
+  await f.mediaService.cancel(f.actor, cancelled.id);
+  await f.receiveMedia(f.success(cancelled, [primary]).result);
+  expect(await f.histories(cancelled.id)).toEqual([]);
+});
+
+it('rolls back all media output publication if history registration fails and never revives purged outputs', async () => {
+  const f = await producers();
+  const job = await f.trim();
+  const output = f.success(job, [primary]);
+  await f.pool.query(
+    'ALTER TABLE mio_asset_history ADD CONSTRAINT fail_history CHECK(false) NOT VALID',
+  );
+  try {
+    await expect(f.receiveMedia(output.result)).rejects.toThrow();
+    expect((await f.media.ownerView(job.id, f.ownerId))!.state).not.toBe('succeeded');
+    expect(
+      (await f.pool.query('SELECT asset_id FROM mio_media_files WHERE job_id=$1', [job.id])).rows,
+    ).toEqual([]);
+    expect(
+      (await f.pool.query('SELECT id FROM mio_media_inbox WHERE id=$1', [output.result.messageId]))
+        .rows,
+    ).toEqual([]);
+  } finally {
+    await f.pool.query('ALTER TABLE mio_asset_history DROP CONSTRAINT fail_history');
+  }
+  await f.receiveMedia(output.result);
+  const [history] = await f.histories(job.id);
+  await f.transaction(async (client) => {
+    await lockAssetOwner(client, f.ownerId);
+    await client.query("UPDATE mio_asset_history SET state='purged',asset_id=NULL WHERE id=$1", [
+      history.id,
+    ]);
+    await client.query(
+      "DELETE FROM mio_asset_holders WHERE holder_type='history' AND holder_id=$1",
+      [history.id],
+    );
+  });
+  await f.receiveMedia({ ...output.result, messageId: randomUUID() });
+  expect(await f.histories(job.id)).toEqual([{ ...history, state: 'purged', asset_id: null }]);
+  expect((await f.media.ownerView(job.id, f.ownerId))!.outputs[0]!.assetId).toBe(history.asset_id);
+});
+
+it('registers exported, composed, split and audio results but not subsidiary data files', async () => {
+  const f = await producers();
+  const cases: {
+    request: MediaRequest;
+    files: readonly Pick<MediaFile, 'name' | 'role' | 'contentType'>[];
+    types: string[];
+  }[] = [
+    {
+      request: {
+        requestId: randomUUID(),
+        operation: 'media.export',
+        inputs: [{ assetId: f.assetId }],
+        parameters: { format: 'gif' },
+      },
+      files: [
+        { name: 'palette.png', role: 'data', contentType: 'image/png' },
+        { name: 'export.gif', role: 'primary', contentType: 'image/gif' },
+      ],
+      types: ['image'],
+    },
+    {
+      request: {
+        requestId: randomUUID(),
+        operation: 'composition.render',
+        inputs: [{ assetId: f.assetId }],
+        parameters: {
+          resolution: '720p',
+          durationSeconds: 1,
+          tracks: [{ kind: 'video', index: 0 }],
+          items: [{ kind: 'video', track: 0, inputIndex: 0, startSeconds: 0, durationSeconds: 1 }],
+        },
+      },
+      files: [primary],
+      types: ['video'],
+    },
+    {
+      request: {
+        requestId: randomUUID(),
+        operation: 'video.split',
+        inputs: [{ assetId: f.assetId }],
+        parameters: { boundaries: [1] },
+      },
+      files: [
+        { name: 'segment-0.mp4', role: 'segment', contentType: 'video/mp4' },
+        { name: 'segment-1.mp4', role: 'segment', contentType: 'video/mp4' },
+      ],
+      types: ['video', 'video'],
+    },
+    {
+      request: {
+        requestId: randomUUID(),
+        operation: 'audio.extract',
+        inputs: [{ assetId: f.assetId }],
+        parameters: { profile: 'original', format: 'mp3' },
+      },
+      files: [{ name: 'audio.mp3', role: 'audio', contentType: 'audio/mpeg' }],
+      types: ['audio'],
+    },
+    {
+      request: {
+        requestId: randomUUID(),
+        operation: 'video.reference_prepare',
+        inputs: [{ assetId: f.assetId }],
+        parameters: {},
+      },
+      files: [primary],
+      types: ['video'],
+    },
+  ];
+  for (const entry of cases) {
+    const job = await f.createMedia(entry.request);
+    const output = f.success(job, entry.files);
+    await f.receiveMedia(output.result);
+    const histories = await f.histories(job.id);
+    expect(histories.map((h) => h.media_type)).toEqual(entry.types);
+    expect(histories.every((h) => h.display_prompt === null && h.completed_at !== null)).toBe(true);
+    if (entry.request.operation === 'media.export') expect(histories[0]!.output_index).toBe(1);
+    if (entry.request.operation === 'video.split')
+      expect(
+        (
+          await f.pool.query(
+            `SELECT storage_class FROM mio_assets a JOIN mio_media_files f ON f.asset_id=a.id WHERE f.job_id=$1`,
+            [job.id],
+          )
+        ).rows,
+      ).toEqual([{ storage_class: 'content' }, { storage_class: 'content' }]);
+  }
+});
+
+it('never adds history for ordinary/canvas derivatives, probes, scene detection, waveform or unchanged reference inputs', async () => {
+  const f = await producers();
+  const requests: MediaRequest[] = [
+    {
+      requestId: randomUUID(),
+      operation: 'video.derivatives',
+      inputs: [{ assetId: f.assetId }],
+      parameters: { profile: 'ordinary' },
+    },
+    {
+      requestId: randomUUID(),
+      operation: 'video.derivatives',
+      inputs: [{ assetId: f.assetId }],
+      parameters: { profile: 'canvas' },
+    },
+    {
+      requestId: randomUUID(),
+      operation: 'media.probe',
+      inputs: [{ assetId: f.assetId }],
+      parameters: {},
+    },
+    {
+      requestId: randomUUID(),
+      operation: 'scenes.detect',
+      inputs: [{ assetId: f.assetId }],
+      parameters: {},
+    },
+    {
+      requestId: randomUUID(),
+      operation: 'audio.waveform',
+      inputs: [{ assetId: f.assetId }],
+      parameters: {},
+    },
+    {
+      requestId: randomUUID(),
+      operation: 'video.reference_prepare',
+      inputs: [{ assetId: f.assetId }],
+      parameters: {},
+    },
+  ];
+  for (const request of requests) {
+    const job = await f.createMedia(request);
+    const files: Pick<MediaFile, 'name' | 'role' | 'contentType'>[] =
+      request.operation === 'video.derivatives'
+        ? [
+            { name: 'preview.mp4', role: 'preview', contentType: 'video/mp4' },
+            { name: 'poster.jpg', role: 'poster', contentType: 'image/jpeg' },
+            { name: 'master.m3u8', role: 'hls', contentType: 'application/vnd.apple.mpegurl' },
+            { name: 'segment.ts', role: 'segment', contentType: 'video/mp2t' },
+            { name: 'canvas-audio.mp3', role: 'audio', contentType: 'audio/mpeg' },
+          ]
+        : request.operation === 'audio.waveform'
+          ? [{ name: 'waveform.json', role: 'data', contentType: 'application/json' }]
+          : [];
+    await f.receiveMedia(f.success(job, files).result);
+    expect(await f.histories(job.id)).toEqual([]);
+    expect((await f.media.ownerView(job.id, f.ownerId))!.state).toBe('succeeded');
+  }
+  expect((await f.pool.query('SELECT id FROM mio_asset_history')).rows).toEqual([]);
+});
+
+it('sorts history by successful output confirmation rather than admission and preserves exact timestamps on replay', async () => {
+  const f = await producers();
+  const first = await f.transcode();
+  const second = await f.transcode();
+  await f.transaction(async (client) => {
+    await lockComputeCapacity(client);
+    await client.query(
+      `UPDATE mio_compute_jobs SET created_at='2026-01-01T00:00:00Z',updated_at='2026-01-01T00:00:00Z'
+        WHERE id=ANY($1::uuid[])`,
+      [[first.id, second.id]],
+    );
+  });
+  const secondResult = f.transcodeSuccess(second);
+  await f.receiveTranscode(secondResult);
+  const firstResult = f.transcodeSuccess(first);
+  await f.receiveTranscode(firstResult);
+  const [firstHistory] = await f.histories(first.id);
+  const [secondHistory] = await f.histories(second.id);
+  expect(
+    (await f.service.history(f.actor, { mediaType: null, limit: 100, cursor: null })).items.map(
+      (item) => item.historyId,
+    ),
+  ).toEqual([firstHistory.id, secondHistory.id]);
+  expect(firstHistory.completed_at.getTime()).toBeGreaterThanOrEqual(
+    secondHistory.completed_at.getTime(),
+  );
+  await f.receiveTranscode({ ...firstResult, messageId: randomUUID() });
+  expect((await f.histories(first.id))[0].completed_text).toBe(firstHistory.completed_text);
+});
+
+it.each([
+  ['transcode', 'input'],
+  ['transcode', 'result'],
+  ['media', 'input'],
+  ['media', 'result'],
+] as const)('locks storage usage before %s %s asset access', async (kind, phase) => {
+  const f = await libraryFixture(true);
+  const url = new URL(f.database.url);
+  const applicationName = f.database.applicationName + '_producer';
+  url.searchParams.set('application_name', applicationName);
+  const pool = new Pool({ connectionString: url.toString(), max: 1 });
+  onTestFinished(() => pool.end());
+  const transcode = new ComputeStore(pool);
+  const media = new MediaStore(pool);
+  const assetId = await f.asset(f.ownerId, 'video/mp4');
+  const key = (
+    await f.pool.query<{ raw_key: string }>('SELECT raw_key FROM mio_assets WHERE id=$1', [assetId])
+  ).rows[0]!.raw_key;
+  const create = async () => {
+    if (kind === 'transcode')
+      return (await transcode.create(f.ownerId, randomUUID(), assetId, key, 42, 'source')).job;
+    return (
+      await media.create(
+        f.ownerId,
+        {
+          requestId: randomUUID(),
+          operation: 'video.trim',
+          inputs: [{ assetId }],
+          parameters: { startSeconds: 0, endSeconds: 1 },
+        },
+        [{ assetId, key, sizeBytes: 42, etag: 'source' }],
+      )
+    ).job;
+  };
+  const job = phase === 'result' ? await create() : undefined;
+  const client = await pool.connect();
+  const query = client.query.bind(client);
+  const reached = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let armed = true;
+  const prefix =
+    phase === 'input'
+      ? kind === 'transcode'
+        ? 'SELECT raw_key,size_bytes'
+        : 'SELECT id,raw_key,size_bytes'
+      : 'INSERT INTO mio_assets';
+  const spy = vi.spyOn(client, 'query').mockImplementation(((...args: unknown[]) => {
+    const sql = args[0];
+    const text = typeof sql === 'string' ? sql.trimStart() : '';
+    if (armed && text.startsWith(prefix)) {
+      armed = false;
+      reached.resolve();
+      return resume.promise.then(() => Reflect.apply(query, client, args));
+    }
+    return Reflect.apply(query, client, args);
+  }) as typeof client.query);
+  client.release();
+  const identity = {
+    version: 1 as const,
+    messageId: randomUUID(),
+    jobId: job?.id ?? '',
+    commandId: job?.command_id ?? '',
+    attemptId: job?.attempt_id ?? '',
+    attempt: 1 as const,
+  };
+  const work =
+    phase === 'input'
+      ? create()
+      : kind === 'transcode'
+        ? transcode.accept({
+            ...identity,
+            type: 'transcode.result',
+            state: 'succeeded',
+            output: {
+              key: `mio/derived/${job!.id}/${job!.attempt_id}/result.mp4`,
+              sizeBytes: 7,
+              etag: 'verified',
+              sha256: 'a'.repeat(64),
+            },
+          })
+        : media.accept(
+            {
+              ...identity,
+              type: 'media.result',
+              state: 'succeeded',
+              manifest: {
+                key: mediaObjectPrefix(job!.id, job!.attempt_id) + 'manifest.json',
+                sizeBytes: 3,
+                etag: 'verified',
+                sha256: 'a'.repeat(64),
+              },
+            },
+            {
+              version: 1,
+              jobId: job!.id,
+              attemptId: job!.attempt_id,
+              profile: 'standard-media',
+              operation: 'video.trim',
+              data: {},
+              files: [
+                {
+                  ...primary,
+                  key: mediaObjectPrefix(job!.id, job!.attempt_id) + primary.name,
+                  sizeBytes: 7,
+                  etag: 'verified',
+                  sha256: 'b'.repeat(64),
+                },
+              ],
+            },
+          );
+  const observed = work.then(
+    (value) => ({ ok: true, value }),
+    (error) => ({ ok: false, error }),
+  );
+  const accounting = await f.pool.connect();
+  try {
+    await reached.promise;
+    await accounting.query('BEGIN');
+    await accounting.query("SET LOCAL lock_timeout='250ms'");
+    await expect(
+      accounting.query('SELECT owner_id FROM mio_storage_usage WHERE owner_id=$1 FOR UPDATE', [
+        f.ownerId,
+      ]),
+    ).rejects.toMatchObject({ code: '55P03' });
+    await accounting.query('ROLLBACK');
+    const assetsHeld = (
+      await f.pool.query(
+        `SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid
+        WHERE a.application_name=$1 AND l.relation='mio_assets'::regclass`,
+        [applicationName],
+      )
+    ).rows;
+    expect(assetsHeld).toEqual([]);
+  } finally {
+    resume.resolve();
+    await accounting.query('ROLLBACK');
+    accounting.release();
+    spy.mockRestore();
+  }
+  expect(await observed).toMatchObject({ ok: true });
+});

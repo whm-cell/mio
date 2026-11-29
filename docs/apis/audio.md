@@ -92,7 +92,9 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 
 成功：返回统一任务，新建 202、相同输入复用 200。供应商专用 multipart 只提交一次。供应商确认成功后保留确定音色 ID。试听验证、COS 和 Asset／音色／记录发布后进入 ready，稳定 voiceRef 可用于后续 TTS。供应商确认而试听缺失时，保留 upstreamConfirmed 和错误，任务结束为 failed。
 
-错误：共同错误。未授权为 400 AUDIO_SAMPLE_AUTHORIZATION_REQUIRED，样本格式或时长无效为 400 AUDIO_SAMPLE_FORMAT_INVALID/AUDIO_SAMPLE_DURATION_INVALID，样本变化为 409 AUDIO_SAMPLE_CHANGED，供应商确认后缺少试听为 409 AUDIO_AUDITION_MISSING。上游被拒为 AUDIO_UPSTREAM_REJECTED，提交结果未知为 AUDIO_SUBMIT_UNKNOWN。
+错误：共同错误。未授权为 400 AUDIO_SAMPLE_AUTHORIZATION_REQUIRED，样本格式或时长无效为 400 AUDIO_SAMPLE_FORMAT_INVALID/AUDIO_SAMPLE_DURATION_INVALID，样本变化为 409 AUDIO_SAMPLE_CHANGED，供应商确认后缺少试听为 409 AUDIO_AUDITION_MISSING。上游被拒为 AUDIO_UPSTREAM_REJECTED，提交结果未知为 AUDIO_SUBMIT_UNKNOWN。样本持有准入确认时已不可访问（含对象键已被 GC 认领）返回 404 ASSET_NOT_FOUND，而非暂时性存储错误。
+
+样本持有准入事件与 queued 克隆任务先在 providers 库同事务保存，媒体确认 pin 后才可执行。同步准入或后台重试遇确定性 ASSET_NOT_FOUND 时，在 providers 短事务内将尚未提交供应商的 queued 任务转 failed、保存原错误与失败日志事件，并结算该准入事件；不阻塞同账号后续历史和持有投递。相同 requestId／相同输入回放这一已保存的失败任务（200），不同输入仍为 409 REQUEST_CONFLICT，不再次读取样本或提交供应商。暂时性故障保持 503 与原 queued 任务／事件，重试沿原身份继续；已提交、结果未知或后处理中的事件不按此准入拒绝终结。
 
 副作用：检测后条件读取本人样本并核对 SHA-256，确保同一已验证原件为私有，再向 OneLink 提交一次复刻请求。上传、检测或落库的暂时性失败只恢复后续步骤，不重复复刻供应商调用。
 

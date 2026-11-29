@@ -7,6 +7,7 @@ import { ProviderError } from '../../providers/contracts.ts';
 import { readJsonBody, RequestBodyError } from '../../http-request.ts';
 import { startHttpResponse, writeApiError } from '../../http-response.ts';
 import { GenerationError } from '../errors.ts';
+import { AssetLibraryError } from '../../asset-library/contracts.ts';
 import type { GenerationService } from './service.ts';
 
 type Identity = (headers: Headers) => Promise<AssetPrincipal | null>;
@@ -103,6 +104,7 @@ export function createGenerationHandler(
     } catch (error) {
       if (
         error instanceof GenerationError ||
+        error instanceof AssetLibraryError ||
         error instanceof ProviderError ||
         error instanceof RequestBodyError
       )

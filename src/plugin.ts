@@ -9,6 +9,7 @@ import type { StorageHolderSource } from './assets/storage-worker.ts';
 import { createCreationLogStore } from './notifications/creation-store.ts';
 import { createCreationLogHandler } from './notifications/creation-http.ts';
 import { startAudioCreationDelivery } from './audio/jobs/creation-outbox.ts';
+import { startAudioAssetDelivery } from './audio/jobs/asset-outbox.ts';
 import { monotonicMs } from '@mio/foundation/time';
 import { createLogger } from '@mio/foundation/logging';
 import { createId } from '@mio/foundation/identifiers';
@@ -72,6 +73,10 @@ import { createAudioMediaClient } from './audio/media.ts';
 import { createAssetService } from './assets/service.ts';
 import { startAssetDerivatives } from './assets/derivatives.ts';
 import { createAssetHandler } from './assets/http.ts';
+import { createAssetLibraryStore } from './asset-library/store.ts';
+import { createAssetLibraryService } from './asset-library/service.ts';
+import { createAssetLibraryHandler } from './asset-library/http.ts';
+import { createPersonalLibraryHandler } from './personal-library/http.ts';
 import { createCosStorage } from './integrations/cos.ts';
 import { readComputeConfig } from './compute/config.ts';
 import { createComputeStore } from './compute/transcode/store.ts';
@@ -326,6 +331,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     };
     let materials: MaterialService | undefined;
     let assets: ReturnType<typeof createAssetService> | undefined;
+    let assetLibrary: ReturnType<typeof createAssetLibraryService> | undefined;
     let storage: Awaited<ReturnType<typeof createStorageAccounting>> | undefined;
     let storageWorker: ReturnType<typeof startStorageReconciliation> | undefined;
     let storageClosing: Promise<void> | undefined;
@@ -353,6 +359,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       })) ?? Promise.resolve();
     let derivatives: ReturnType<typeof startAssetDerivatives> | undefined;
     let audio: AudioJobService | undefined;
+    let audioAssetDelivery: ReturnType<typeof startAudioAssetDelivery> | undefined;
+    const closeAudioAssetDelivery = () => audioAssetDelivery?.close();
     let assetResources: { store: AssetStore; objects: AssetObjectStore } | undefined;
     let vision: ReturnType<typeof createConversationVision> | undefined;
     const authHandler = createAuthHandler(
@@ -380,6 +388,15 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         const objects = createCosStorage(assetConfig);
         assetResources = { store, objects };
         const acquired = (assets = createAssetService(store, objects));
+        const libraryStore = await createAssetLibraryStore(
+          assetConfig.databaseURL,
+          Boolean(computeConfig),
+        );
+        const library = (assetLibrary = createAssetLibraryService(
+          libraryStore,
+          objects,
+          Boolean(computeConfig),
+        ));
         vision = createConversationVision((owner, id, expected, signal) =>
           acquired.readVisionSource(owner, id, expected, signal),
         );
@@ -390,11 +407,39 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
                 () => conversations?.close(),
                 () => materials?.close(),
                 () => audio?.close(),
+                closeAudioAssetDelivery,
                 () => derivatives?.close(),
+                () => library.close(),
                 closeStorage,
               ],
               () => acquired.close(),
             ),
+        );
+        const libraryHandler = createAssetLibraryHandler(
+          library,
+          auth.identity,
+          authConfig.origins,
+        );
+        for (const path of [
+          '/api/v1/asset-history',
+          '/api/v1/asset-history/deletions',
+          '/api/v1/assets/resolve',
+        ]) {
+          ctx.effect(() =>
+            ctx.webServer.register({ kind: 'exact', path, handler: libraryHandler }),
+          );
+        }
+        ctx.effect(() =>
+          ctx.webServer.register({
+            kind: 'prefix',
+            path: '/api/v1/personal-library',
+            handler: createPersonalLibraryHandler(
+              libraryStore.personal,
+              auth.identity,
+              authConfig.origins,
+              library.uploads,
+            ),
+          }),
         );
         ctx.effect(() =>
           ctx.webServer.register({
@@ -404,8 +449,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           }),
         );
       } catch (error) {
-        await closeStorage();
-        await (assets ? assets.close() : store.close());
+        await closeMioResources(
+          () => assetLibrary?.close(),
+          closeStorage,
+          () => (assets ? assets.close() : store.close()),
+        );
         throw error;
       }
     }
@@ -543,6 +591,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       // Both normal teardown and startup failure join the same drain before touching the pool.
       const closeProviders = () =>
         (providerClosing ??= closeMioResources(
+          closeAudioAssetDelivery,
           () => prompts?.close(),
           () => (ownedProviders ? ownedProviders.close() : store.close()),
         ));
@@ -568,6 +617,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             assetResources.objects,
             createAudioMediaClient(computeConfig),
             assetResources.store,
+          );
+        }
+        if (assetResources) {
+          const mediaAssets = assetResources.store;
+          audioAssetDelivery = startAudioAssetDelivery(
+            acquired.audioStore.assetOutbox,
+            (eventId, event) => mediaAssets.applyAudioAssetEvent(eventId, event),
           );
         }
         const ownedAudio = audio;
@@ -1075,7 +1131,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               deleteEnabled: process.env.MIO_ASSETS_GC_DELETE_ENABLED === 'true',
               ...(generationConfig ? { generationDirectory: generationConfig.dataDirectory } : {}),
               cleanStaging: () => assets!.cleanup(),
-              drainAssets: (owner: string) => assets!.drainAccount(owner),
+              drainAssets: async (owner: string) => {
+                await Promise.all([
+                  assets!.drainAccount(owner),
+                  assetLibrary!.uploads.drainAccount(owner),
+                ]);
+              },
               async drainGenerations(owner: string, kinds: readonly ('image' | 'video')[]) {
                 if (kinds.includes('image')) {
                   if (!generations) throw new Error('LOCAL_GENERATION_VOLUME_NOT_OWNED');

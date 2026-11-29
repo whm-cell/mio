@@ -1,5 +1,8 @@
 import type { Pool } from 'pg';
 import { accountClosureSchemaSQL } from '../account-deletion/domain-schema.ts';
+import { checkAssetLibrarySchema } from '../asset-library/schema.ts';
+import { checkStorageSchema } from '../assets/storage-schema.ts';
+import { checkAssetGcSchema } from '../assets/gc-schema.ts';
 import { checkMediaSchema, mediaSchemaSQL } from './media/schema.ts';
 import {
   checkWorkerObservabilitySchema,
@@ -51,6 +54,9 @@ export async function checkComputeSchema(
   database: Pick<Pool, 'query'>,
   verifyObservations = false,
 ): Promise<void> {
+  await checkStorageSchema(database);
+  await checkAssetGcSchema(database);
+  await checkAssetLibrarySchema(database);
   await database.query('SELECT asset_kind FROM mio_assets LIMIT 0');
   await database.query(
     'SELECT id,owner_id,request_id,input_asset_id,input_key,input_size,input_etag,state,attempt,attempt_id,command_id,result_asset_id,error_code,created_at,updated_at FROM mio_compute_jobs LIMIT 0',

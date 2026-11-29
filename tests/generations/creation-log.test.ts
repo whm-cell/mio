@@ -33,9 +33,12 @@ afterAll(async () => {
 async function image() {
   const id = randomUUID(),
     claim = randomUUID();
+  const command = {
+    input: { n: 2, model: 'fixture-image', prompt: 'fixture image', operation: 'generate' },
+  };
   await pool.query(
     `INSERT INTO mio_image_jobs(id,owner_id,request_id,input_hash,command,state) VALUES($1,'same-owner',$2,'hash',$3::jsonb,'materializing');`,
-    [id, randomUUID(), JSON.stringify({ input: { n: 2 } })],
+    [id, randomUUID(), JSON.stringify(command)],
   );
   await pool.query(
     "INSERT INTO mio_image_executions(job_id,phase,claim_id) VALUES($1,'materializing',$2)",
@@ -45,7 +48,7 @@ async function image() {
     id,
     owner_id: 'same-owner',
     claim_id: claim,
-    command: { input: { n: 2 } },
+    command,
   } as GenerationExecution;
 }
 async function video() {

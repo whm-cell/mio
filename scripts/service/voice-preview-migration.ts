@@ -8,6 +8,7 @@ import type { AssetRow } from '../../src/assets/store.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { selectAudioModel } from '../../src/providers/audio-admission.ts';
 import { providerModelStateSQL } from '../../src/providers/state.ts';
+import { enqueueAudioVoiceAssets } from '../../src/audio/jobs/asset-outbox.ts';
 import type { ProviderState } from '../../src/providers/state.ts';
 
 const execFileAsync = promisify(execFile);
@@ -467,6 +468,7 @@ async function bindPreviewVoice(
       throw new Error('VOICE_PREVIEW_MODEL_CHANGED');
     const voice = await plannedVoice(client, plan, entry, true);
     if (voice.preview_asset_id) {
+      await enqueueAudioVoiceAssets(client.query.bind(client), entry.voiceRef);
       await client.query('COMMIT');
       return 'existing';
     }
@@ -475,6 +477,7 @@ async function bindPreviewVoice(
       [entry.voiceRef, entry.assetId],
     );
     if (updated.rowCount !== 1) throw new Error('VOICE_PREVIEW_VOICE_CHANGED');
+    await enqueueAudioVoiceAssets(client.query.bind(client), entry.voiceRef);
     await client.query('COMMIT');
     return 'bound';
   } catch (error) {
@@ -527,7 +530,12 @@ export async function applyVoicePreviewMigration(
         assertPreviewObject(head, entry);
         assertPreviewAsset(asset, entry, head.etag);
         await ensurePrivate(entry, head.etag);
-        return { status: 'existing' as const };
+        const providerClient = await providerPool.connect();
+        try {
+          return { status: await bindPreviewVoice(providerClient, plan, entry) };
+        } finally {
+          providerClient.release();
+        }
       }
       const bytes = await readFile(resolve(options.stagingDirectory, 'files', entry.file));
       if (bytes.length !== entry.sizeBytes || sha256(bytes) !== entry.sha256)

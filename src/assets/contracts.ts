@@ -20,7 +20,8 @@ export interface AssetObjectStore {
     signal: AbortSignal,
   ): AsyncIterable<{ userId: string; finalizedAt: string }>;
   uploadUrl(key: string, size: number, acl?: 'private'): string;
-  downloadUrl(key: string): string;
+  downloadUrl(key: string, filename?: string): string;
+  originalUrl?(key: string, contentType: string): string;
   avatarInlineUrl?(key: string, contentType: string): string;
   audioPlaybackUrl?(key: string, contentType: string): string;
   hlsSegmentUrl?(key: string, expiresIn: number): string;
@@ -74,7 +75,9 @@ export interface AssetObjectStore {
     etag: string,
     acl: 'private' | undefined,
     options: { signal: AbortSignal } & (
-      { contentType: string; sha256: string } | { contentType?: never; sha256?: never }
+      | { contentType: string; sha256: string }
+      | { contentType: string; sha256?: never }
+      | { contentType?: never; sha256?: never }
     ),
   ): Promise<{ etag: string } | void>;
   delete(key: string, signal: AbortSignal): Promise<void>;
@@ -114,7 +117,8 @@ export type AssetErrorCode =
   | 'ASSET_SIZE_MISMATCH'
   | 'ASSET_SOURCE_CHANGED'
   | 'ASSET_BUSY'
-  | 'ASSET_FINALIZE_SUPERSEDED';
+  | 'ASSET_FINALIZE_SUPERSEDED'
+  | 'ASSET_CANCELLED';
 
 export interface VisionSource {
   readonly assetId: string;

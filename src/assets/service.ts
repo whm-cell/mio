@@ -358,6 +358,8 @@ export function createAssetService(store: AssetStore, objects: AssetObjectStore)
           if (stop.signal.aborted)
             throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
           if (row.state === 'ready') return present(row);
+          if (row.personal_upload)
+            throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_INPUT_INVALID');
           if (row.state === 'expired' || row.upload_expired)
             throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_EXPIRED');
           const stagingKey = `mio/staging/${id}`;

@@ -2,7 +2,7 @@
 
 ## 适用范围与接入事实
 
-用户资产和计算结果使用项目独立私有桶，服务端通过固定的 `cos-nodejs-sdk-v5 3.0.0` 接入；A 的源码入口为 [COS 适配器](../../src/integrations/cos.ts)，消费者为[素材登记](../apis/materials.md)、[用户资产](../apis/assets.md)与[计算任务](../apis/compute.md)。此能力不启用公开桶，也不复用旧项目的桶或 Root 凭据。实际桶、最小权限、CORS 和真云行为须在目标环境单独验证。
+用户资产和计算结果使用项目独立私有桶，服务端通过固定的 `cos-nodejs-sdk-v5 3.0.0` 接入；A 的源码入口为 [COS 适配器](../../src/integrations/cos.ts)，消费者为[素材登记](../apis/materials.md)、[用户资产](../apis/assets.md)与[计算任务](../apis/compute.md)。此能力不启用公开桶，也不复用旧项目的桶或 Root 凭据。实际桶、最小权限、CORS 和真云行为须在目标环境单独验证。腾讯云对 2024 年 1 月 1 日后创建的桶限制默认域名浏览器预览，可能强制返回 `x-cos-force-download: true` 和 `Content-Disposition: attachment`；签入 `response-content-disposition=inline` 不等于实际支持预览。需要预览的部署须按[官方域名限制](https://cloud.tencent.com/document/product/436/96243)准备支持 HTTPS、私有签名与精确 Origin CORS 的自定义域名并独立验收，不得改用公开桶、后端代理字节或把 attachment 观察算作 inline 通过。
 
 ## 必须遵守的约束
 
@@ -20,6 +20,12 @@
 - [A 的云视频输出](../apis/compute.md#post-apiv1computevideos)以 Content-MD5 和 SHA-256 元数据执行一次私有 staging PUT。B 以条件 GET 检测并确认源 ETag。A 保存真实探测的 ETag，凭该条件在桶内复制到同一输出的 raw 键，显式指定 private ACL、禁覆盖、`video/mp4` 和原 SHA-256 元数据。HEAD 核对目标键的长度、MIME、摘要以及已知复制回执 ETag。视频复制使用 SDK 的零长度流请求发送一次。网络错误、中断或回执不完整时，恢复先 HEAD 对账原目标。已有旧收据继续沿原探测身份恢复。源预条件失败时保留检查点。A 的复制需要源读和目标写权限；部署核对所用桶从未启用版本控制，以使 COS 的禁覆盖头生效。[腾讯云条件复制契约](https://cloud.tencent.com/document/product/436/10881)。
 - 资产服务关闭时停止受理新操作和启动新的清理删除。正常对象调用在本地等待最多 180 秒，关闭时最多再等待 5 秒后发出停止信号，收敛操作并关闭 PG 池。带信号的复制和删除各发一次 SDK 请求，取消会终止客户端连接，包括请求体已结束且正在等待回执时。连接关闭后，云端结果仍须对账。资产复制以抢占身份限制登记，清理仅作用于到期 staging，失败由后续扫描处理。
 - A 的资产、媒体、计算和生成调用共用插件初始化的 COS 适配器，各任务持有自己的停止信号和数据库池。`head(key, signal)` 在取消时结束调用方等待并解除监听，忽略 SDK 晚到的结果。接收对象适配器的服务也对只实现 `head(key)` 的旧实现按同一信号结束等待。单路计算的 HEAD 仍使用 180 秒预算和停机宽限，媒体、图片和视频沿各自的受理与执行预算。已发出的条件复制结束后按原目标键对账，停机后的新上传、签名与结果登记受各调用方信号约束。
+
+### 个人库 20 MiB 直传确认
+
+个人库申请仅签发服务端生成键和精确长度，支持五后缀、严格 MIME 与 `1..20,971,520` 字节；通用资产上限仍为 1 GiB。JPEG/PNG 复用有界 If-Match 读取，由 sharp 校验真实格式和解码；MP4/MP3 只通过 `AssetObjectStore.readPrefix` 读取最多 4096 字节，不调用整读 `readMedia`/`readAudio`，不探测编解码轨。适配器发送 `If-Match` 与 `Range: bytes=0-N`，只接收 206，核对 Content-Range 从 0 起、末尾与声明总长度、可用的 ETag 和 Content-Length；响应忽略 Range、变长、超量或条件 412 均失败，取消/超量时销毁流。小对象读取严格子区间以匹配 COS 的 206 语义；无法构成前缀的极小音视频对象拒绝。私有读取、签名 token 编码和已有大小界限不变。
+
+确认按绑定行锁与取消互斥，在新 raw 键条件复制时显式指定 private ACL 和已声明标准 Content-Type；MP3 同时核实 staging private。复制前保留该精确候选 raw 键的持久 locator；COS 成功而 PG 回滚可能遗留孤儿，不能报告已完成或扫描桶补猜。ready、首次个人库文件、持有和视频 ordinary 意图同库提交，衍生失败不影响原件下载。取消保留原 24 小时 staging 到期清理，避免仍有效的五分钟 PUT 重建；取消/失败/过期不进入资产回收站。公共 HTTP 与状态码见[个人上传契约](../apis/assets.md#post-apiv1personal-libraryuploads)。
 
 ### 私有 HLS 读取
 

@@ -6,7 +6,7 @@
 
 ## 本域共同约定
 
-身份只来自登录 Cookie；服务 Bearer 和请求体不能指定 owner、桶、对象键或目标 URL。POST 要求允许的精确 Origin 和 `application/json`；GET 提供 Origin 时也须匹配；OPTIONS 无需登录但须允许 Origin。JSON 上限 8192 字节、10 秒，拒绝额外字段，读取后复核会话。所有响应 no-store，错误为 `{error:{code,message,requestId}}`，不返回 COS 或数据库错误详情。常见错误为 400 BODY_INVALID/QUERY_INVALID/ASSET_INPUT_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED/ORIGIN_REQUIRED、404 NOT_FOUND/ASSET_NOT_FOUND、405 METHOD_NOT_ALLOWED、408 BODY_TIMEOUT、413 BODY_TOO_LARGE、415 JSON_REQUIRED 和 503 ASSET_UNAVAILABLE/ASSET_STORAGE_UNAVAILABLE。
+身份只来自登录 Cookie；服务 Bearer 和请求体不能指定 owner、桶、对象键或目标 URL。POST/PATCH 及带正文的写操作要求允许的精确 Origin 和 `application/json`；个人上传 DELETE 要求允许 Origin 且无正文；GET 提供 Origin 时也须匹配；OPTIONS 无需登录但须允许 Origin。JSON 默认上限 8192 字节、10 秒，个人库写入口上限为 512 KiB，拒绝额外字段，读取后复核会话。所有响应 no-store，错误为 `{error:{code,message,requestId}}`，不返回 COS 或数据库错误详情。常见错误为 400 BODY_INVALID/QUERY_INVALID/ASSET_INPUT_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED/ORIGIN_REQUIRED、404 NOT_FOUND/ASSET_NOT_FOUND、405 METHOD_NOT_ALLOWED、408 BODY_TIMEOUT、413 BODY_TOO_LARGE、415 JSON_REQUIRED 和 503 ASSET_UNAVAILABLE/ASSET_STORAGE_UNAVAILABLE。
 
 AssetView 是 `{assetId,status,filename,contentType,size,createdAt,downloadUrl?,playbackUrl?,derivatives?}`。`status` 为 pending、finalizing、ready 或 expired。已登记的原件与可下载产物在 ready 时含短期下载地址，支持的音频 MIME 同时包含短期 inline 播放地址。计算任务的内部 HLS 清单与分片可按本人资产 ID 查询元数据，播放地址由[私有 HLS 接口](compute.md#私有-hls)签发。文件名和 MIME 是用户描述，不证明文件类型或内容安全。地址是临时 bearer 凭证，必须避免日志、公开缓存和转交；COS 浏览器直传需配置指定 Origin 的 CORS。若选定的 W3/P5 环境使用临时 COS 凭据，签名 URL 的实际有效期还受该凭据有效期限制；长期受限 Key 不需要额外会话配置。
 
@@ -32,9 +32,9 @@ AssetView 是 `{assetId,status,filename,contentType,size,createdAt,downloadUrl?,
 
 GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库、不加行锁、不扫描资产或跨表实时去重。新账号返回零用量而不建行，查询失败不返回假零。管理配额和阈值由装配层传入只读短快照，多实例遵循管理域至多 5 秒的快照有效期。查询同一快照中的媒体策略投影并核对配置版本及生效值；不一致时只读返回 `503 STORAGE_UNAVAILABLE`，不提前展示计量触发器尚未采用的新版本提醒。管理保存结果以管理库事务为准，已提交后的媒体投影同步失败记录日志并由现有后台恢复，不把已成功保存误报为失败。
 
-媒体库中的 `mio_asset_holders(owner_id,asset_id,holder_type,holder_id)` 按实际持有位置保存可扩展引用，使用库内 `(owner_id,asset_id)` 外键约束归属。`mio_storage_objects` 按 `(owner_id,object_key)` 物化去重，用户汇总保存字节数、底层对象数、`waterline_epoch`、确认版本和计算时间。ready 上传及图片／视频／音频成品登记自动建立 `asset` 持有；头像、DSH 当前持久模型表面的非 offloaded 视觉输入／工具图片、本地非 deleted 素材的 `source_asset_id` 分别建立持有。内部 preview、poster、HLS 清单／分片、staging、未完成上传和仅供应商托管的对象不计。目录副本、作品和回收站可作为独立持有方复用对象，只计一次，最后一处有效持有释放才扣减。完整目录库与正式媒体物理 GC 不在本单元内实施。
+媒体库中的 `mio_asset_holders(owner_id,asset_id,holder_type,holder_id)` 按实际持有位置保存可扩展引用，使用库内 `(owner_id,asset_id)` 外键约束归属。`mio_storage_objects` 按 `(owner_id,object_key)` 物化去重，用户汇总保存字节数、底层对象数、`waterline_epoch`、确认版本和计算时间。ready 上传及成品登记先建立 `asset` 引导持有；已接入生产者在历史和独立任务输入／结果持有安装后交接成品引导持有，上传输入仍保留原上传保护。头像、未归档对话的持久视觉／媒体工具输入输出与冻结复刻样本、本地非 deleted 素材的 `source_asset_id` 各有独立持有；对话 offload 或压缩不释放仍可重开的持久历史引用。内部 preview、poster、HLS 清单／分片、staging、未完成上传和仅供应商托管的对象不计；`video.split` 独立 MP4 片段不当作内部 HLS 分片。目录副本、作品和回收站可作为独立持有方复用对象，只计一次，最后一处有效持有释放才扣减。完整目录库与正式媒体物理 GC 不在本单元内实施。
 
-资产及本地素材变更在媒体库同事务维护计量。跨认证／对话库通过装配层读取回调同步持有，不建立跨库外键或事务。头像提交后的同步失败不阻断读取、仅改昵称或清空头像；后台恢复已提交事实。DSH 读取复用当前持久模型表面，包含工具图片和分叉，不从历史文本猜测引用。周期对账按账号主键分页，每批至多 10 个账号；源读取失败保留已有持有。策略投影每秒独立刷新，不被某个账号的慢对账阻塞，关闭时等待两类在途工作。后台修复与扫描不进入 GET 路径。
+资产及本地素材变更在媒体库同事务维护计量。跨认证／对话库通过装配层读取回调同步持有，不建立跨库外键或事务。头像提交后的同步失败不阻断读取、仅改昵称或清空头像；后台恢复已提交事实。对话持有读取完整持久事件中的图片附件、经既有解析器识别的图片／视频／音频任务卡与成功工具输入，以及对话库冻结的样本字段，不从用户文本或任意 JSON 猜测引用；归档主动释放，分叉在 ready 前安装目标引用。周期对账按账号主键分页，每批至多 10 个账号；尚未物化原生日志的 creating 分叉预约仅保留该位置已有持有并暂缓重建，不阻断正常对话及头像对账；ready 会话缺失日志或其他读取错误仍使该账号本轮对账失败并保留原持有。策略投影每秒独立刷新，不被某个账号的慢对账阻塞，关闭时等待两类在途工作。后台修复与扫描不进入 GET 路径。
 
 资产持有变更或后台对账导致任一下降（`full → warning`、`full → safe`、`warning → safe`）时推进持久化 `waterline_epoch`。`reminderVersion=storage:v1:{status}:{configRevision}:{waterlineEpoch}`，由三者确定性生成。仅 warning/full 且当前版本未确认时 `thresholdReminderPending=true`，满额提醒优先。相同区域内刷新、清理或保存同值配置不重复提醒；实际配置变化或降级后再次升入提醒／满额时产生新版本。
 
@@ -56,7 +56,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 身份：当前登录用户。
 
-输入：`{filename,contentType,size}`；文件名非空且 UTF-8 不超过 255 字节，contentType 是不带参数的 MIME，size 是 1 至 1073741824 的整数。
+输入：`{filename,contentType,size}`；文件名非空且 UTF-8 不超过 255 字节，contentType 是不带参数的 MIME，size 是 1 至 1073741824 的整数。MIME 类型按大小写不敏感语义分类及映射历史默认扩展名，保留既有存储和响应中的原始拼写，不改写资产元数据。
 
 成功：201 `{assetId,uploadUrl,expiresIn:300,uploadHeaders?}`。调用方以 PUT 直传对应长度的文件并发送 `uploadHeaders` 中的头。签名绑定 Content-Length 和 Host。MP3、WAV、M4A、FLAC 的受支持 MIME 另签入 `x-cos-acl: private`，通过 `uploadHeaders` 返回。丢弃或改变该头会导致签名验证失败。浏览器直传的 COS CORS 须允许调用方精确 Origin、PUT 和签发的请求头。地址到期后新建上传。
 
@@ -72,7 +72,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 成功：200 AssetView；已登记时重复调用返回同一原件，下载 URL 可重新签发。
 
-错误：404 ASSET_NOT_FOUND；409 ASSET_UPLOAD_NOT_FOUND/ASSET_SIZE_MISMATCH/ASSET_SOURCE_CHANGED/ASSET_BUSY/ASSET_EXPIRED/ASSET_FINALIZE_SUPERSEDED；其余见共同约定。冲突可在明确原因后重试，源内容改变后应新建资产。
+错误：404 ASSET_NOT_FOUND；409 ASSET_UPLOAD_NOT_FOUND/ASSET_SIZE_MISMATCH/ASSET_SOURCE_CHANGED/ASSET_BUSY/ASSET_EXPIRED/ASSET_FINALIZE_SUPERSEDED；个人库尚未完成的绑定返回 409 ASSET_INPUT_INVALID，必须使用个人库 complete，不能绕过内容核验；其余见共同约定。冲突可在明确原因后重试，源内容改变后应新建资产。
 
 副作用：HEAD 核验长度及 ETag，持久冻结源标识并抢占，再按 ETag 条件复制和登记新的 raw 键。音频完成时核对本人原 staging 键和对象身份，为原 staging 和新 raw 明确使用 private ACL。PG 和 COS 分别提交，失败可能留下未登记的复制残留。成功的原件使用新 raw 键。计算已启用时，视频原件的 ready 登记与唯一 `(assetId, ordinary)` 派生意图同事务提交。后台使用持久的同一请求 ID 受理派生，经计算 outbox 投递。配额不足或暂时故障时保持 `pending`，容量恢复后继续；重复完成或重启不会重复创建派生任务。排队、失败及取消均保留已登记的原件和下载。计算产物直接登记 ready，无第二次自动派生。
 
@@ -87,3 +87,220 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 错误：404 ASSET_NOT_FOUND；其余见共同约定。
 
 副作用：读取本人元数据；ready 时在服务端签发下载地址，不读取或代理视频字节。
+
+## GET /api/v1/asset-history
+
+身份：当前登录用户，只返回本人的活动生成历史。随完整资产配置注册，先显式执行 `assets:migrate --apply`；生产域成功结果的接入不由此读取接口触发。
+
+输入：仅接受 `mediaType`（可选 `image`、`video`、`audio`）、`cursor`、`limit`（1..100，默认 20）。未知参数、重复参数和无效值均拒绝，不支持名称、提示词、项目、来源或日期筛选。游标是不透明字符串，绑定当前用户和媒体类型，客户端原样回传，不得跨账号或切换筛选复用。
+
+成功：200 `{items,nextCursor}`。条目为 `{historyId,assetId,mediaType,displayName,displayPrompt,transcript,completedAt,sourceSnapshot,sourceDeleted,available,preview}`；`preview` 不可用时为 null，否则为下述预览结构。仅列出 `state=active`，按真实单输出 `completedAt DESC NULLS LAST, historySeq DESC` 排序，游标保留 PG 微秒精度。只有旧库迁移可有 `completedAt=null`，统一排在已知时间之后，不用创建或恢复时间替代；`nextCursor=null` 表示无下一页。来源已删除仍保留历史及只读来源快照，以 `sourceDeleted=true` 表示不可跳转，不内连接活跃项目过滤历史。
+
+错误：400 QUERY_INVALID；其余沿本域共同约定。
+
+副作用：只读，不创建生成历史或任何持久引用，不调 COS HEAD 或读取文件字节。项目/画布内部按已核实的 `projectId/contextType/contextId` 复用同源查询服务，返回同一 `historyId` 与删除状态，不另建历史副本。
+
+预览结构为 `{originalUrl,downloadUrl,thumbnailUrl,posterUrl,previewVideoUrl,hlsUrl,width,height,durationSeconds,transcript,expiresIn:300}`。原件地址为 inline，下载地址为 attachment 并使用逻辑名称；派生预览各自独立，不存在时为 null，不以原件冒充缩略图。`hlsUrl` 仅在当前计算配置启用、私有 HLS 播放入口已注册时返回并重新鉴权；计算关闭时为 null，已登记封面和预览视频的直接 COS 签名仍可用；其余为私有 COS 短期签名。缺失元数据为 null，合法 `durationSeconds=0` 保留。派生未完成或失败不影响原件可用和下载。
+
+历史只读，不提供改名。未沿用业务命名时，名称为 `<displayPrompt前4个有效字符>_<YYYYMMDD>_<序号>.<ext>`：有效字符取 Unicode 字母/数字（含汉字），忽略空白、控制符、路径分隔符和纯符号；空提示词或无有效字符用生产域来源简称。日期取实际完成时间的 UTC+8 自然日，序号按本人当日从 1 原子递增。二次编辑/导出固定 `displayPrompt=null`，配音另保留 transcript；不登记私有入模词 providerPrompt。
+
+图片／视频在已核验对象并确认单个 ready 输出的既有媒体库事务中登记历史；部分成功逐输出保留，后续失败不撤销已确认结果。单路视频转码和通用媒体的独立结果（裁剪、抽帧、分段、混剪、配音渲染及导出）沿同一确认事务登记，保留原输出序号。`video.derivatives`、探测、场景检测、波形与无新结果的参考准备不登记；内部预览、封面和 HLS 不混入历史。失败／取消／文本输出不登记。生产身份 `(ownerId,producerKind,businessTaskId,outputIndex)` 重放返回原行，已回收或 purged 的历史不复活，不重分配名称或完成时间。
+
+音频发布在 providers 库的记录确认事务内保存真实 `completed_at` 和单向资产 outbox；媒体库独立事务原子提交 event_id 回执、音频历史（含 transcript）及记录／音色／在途样本持有。媒体保护投递不采用通知 TTL 或死信丢弃，暂时性或结果未知的投递保持可重试；同账号按持久序号投递替换，克隆样本 pin 确认前任务不可执行。尚未提交供应商的克隆样本准入遇确定性 ASSET_NOT_FOUND，沿[音频准入契约](audio.md#post-apiv1audiovoicesclone)原子结算任务与准入事件，不阻塞同账号后续投递。试听导入只同步音色持有，不生成历史。关闭账号事件直接确认但不重建媒体行；存量音频只回填真实持有，不推测旧完成时间或补造生成历史。
+
+## POST /api/v1/asset-history/deletions
+
+身份：当前登录用户；只删除本人历史的列表可见性，不删除作品、个人库或认证素材。
+
+输入：无查询参数，仅 `{requestId,historyIds}`；`requestId` 为稳定 UUID v4，`historyIds` 为 1..200 个不同 UUID v4。重复 ID 直接返回 400，不静默去重。幂等作用域为本人及本接口，输入顺序属于请求内容；同键同输入回放原结果，同键异输入返回 409。
+
+成功：200 `{items:[{historyId,recycleBatchId}]}`，按请求顺序返回。每条活动历史产生一个 `open` 回收批次，冻结来源和名称，`expiresAt=deletedAt+30天`；历史同事务转 `recycled`。同根对象最多一个开放批次，即使换 requestId 并发删除也不产生双批次。
+
+错误：400 BODY_INVALID（含重复 ID、数组超长）；404 HISTORY_NOT_FOUND（不存在与非本人统一）；409 HISTORY_NOT_ACTIVE（本人条目已非活动态）或 IDEMPOTENCY_CONFLICT（同键异参）；其余沿共同约定。混入无效项整笔回滚。
+
+副作用：单数据库事务内冻结成员、添加回收批次持有，再释放对应历史持有并保存幂等响应。不触碰其他持有位置，不删除或代理 COS 字节。本接口不开放恢复、彻底删除、清空或物理 GC。
+
+## POST /api/v1/assets/resolve
+
+身份：当前登录用户；Cookie 决定归属，客户端上下文 ID 不能单独授予权限。
+
+输入：无查询参数，仅 `{assetIds,materialIds?,canvasId?,dramaProjectId?}`。`assetIds` 必填数组（可空），`materialIds` 省略时为空；两数组总数为 1..200，每个数组内的重复 ID 返回 400，ID 均为 UUID v4。两个上下文至多提供一个，且必须为 UUID v4；未知字段和旧参数别名不兼容。
+
+成功：200 `{assets,materials}`，分别保持各自输入顺序。可用资产为 `{assetId,available:true,contentType,size,...预览结构}`；缺失、他人、无合法来源、非 ready 或已被 GC 认领的资产一律 `{assetId,available:false}`，不返回归属详情。选材（无上下文）须存在本人的活动历史、活动个人库持有或有效认证素材；只有回收批次或旧 `asset` 引导持有不能用于新选材。重开（有上下文）须存在该账号和该上下文对应的已保存作品持有，即使来源历史已回收或 purged 也可重签；另一张未绑定作品不能借旧 assetId 重开。
+
+错误：400 BODY_INVALID（含数组重复 ID、总数超限、空请求、无效或冲突上下文）、400 QUERY_INVALID；鉴权及基础设施错误沿共同约定。单项不可用通过上述 available 返回，不泄露不存在与他人的区别。
+
+副作用：只读查询与短期签名，不建立业务持有，不读取或中转文件字节。有效素材须本人 `active` 且组 `ready`；带本地原件的返回 `{materialId,previewUnavailable:false,...可用资产结构}`，不依赖原历史存活；remote-only 返回 `{materialId,available:true,previewUnavailable:true}`，不伪造预览；无效或无权素材返回 `{materialId,available:false}`。严禁返回上游 supplier_asset_id / upstream_asset_id。
+
+### 个人库共同约定
+
+以下入口随资产库注册，复用 `MIO_ASSETS_DATABASE_URL`、既有资产库池及显式 `assets:migrate --apply`。当前开放目录树、保存、搜索、逻辑回收和个人库专用本地直传；回收站恢复/清空/彻底删除、物理 GC、下载清单与添加到新画布不由这些入口提供。
+
+- 所有逻辑 ID 与 `requestId` 均为 UUID v4。`folderId=null` 表示“我的资产”虚拟根，`displayDepth=1`；直属文件夹为 2，最多 10 层。
+- 用户输入名称去首尾空白后为 1..255 个 JavaScript 字符单元，须为完整 Unicode 字符串，不含控制字符、`/` 或 `\`。同父目录活动文件夹按数据库 `lower(btrim(name))` 强制唯一，根目录同样受约束；文件允许同名。改名与选择可变对象要求正安全整数 `baseRevision`，陈旧版本返回 409。
+- 写入输入只在 HTTP 边界解析；无查询参数，未知 JSON 字段、重复同一逻辑条目 ID 或请求数组不在 1..200 范围统一返回 400 BODY_INVALID。不同逻辑副本即使共用 `assetId` 也不合并。
+- `saves/moves/copies/deletions` 以本人、接口和 `requestId` 为幂等作用域，输入数组顺序属于请求；同键同参回放同一逻辑 ID/批次，异参返回 409 IDEMPOTENCY_CONFLICT。
+- 不存在与非本人统一返回 404 FOLDER_NOT_FOUND / ITEM_NOT_FOUND / SOURCE_NOT_FOUND；本人回收态返回 409 FOLDER_NOT_ACTIVE / ITEM_NOT_ACTIVE / SOURCE_NOT_ACTIVE；版本、重名、超深、成环和展开超限分别为 409 REVISION_CONFLICT / FOLDER_NAME_CONFLICT / DEPTH_EXCEEDED / TREE_CYCLE / SUBTREE_LIMIT。GC 已认领或底层原件不可用时，新持有统一返回 404 ASSET_NOT_FOUND。
+
+## GET /api/v1/personal-library/nodes
+
+身份：当前登录用户，仅本人活动个人库。
+
+错误：400 QUERY_INVALID；404 FOLDER_NOT_FOUND；409 FOLDER_NOT_ACTIVE；其余沿本域共同约定。
+
+输入：仅 `folderId`（省略为根）、`cursor`、`limit`（1..100，默认 20）。未知或重复参数返回 400 QUERY_INVALID。不透明游标绑定本人、当前目录与查询，切换目录或账号后不得复用；游标名称包含 U+0000 时在 HTTP 边界返回 400 QUERY_INVALID，不进入存储调用。
+
+成功：200 `{folderId,displayDepth,breadcrumbs,items,nextCursor}`。面包屑为根到当前目录的 `{folderId,name,displayDepth}` 数组。文件夹节点为 `{kind:"folder",folderId,parentId,name,displayDepth,revision}`；文件节点为 `{kind:"item",libraryItemId,folderId,name,assetId,mediaType,revision,contentType,size,width,height,durationSeconds,transcript,path}`。`path` 是文件所属目录的完整面包屑，元数据未知为 null，合法零时长原样保留。文件夹在前、文件在后，各组按 `name COLLATE "C",id` 升序，`nextCursor=null` 为末页。仅返回本人活动条目。
+
+副作用：只读一致性快照，不建持有、不读取 COS 或发起外部请求。原件及派生地址通过 `assets/resolve` 按稳定 `assetId` 另行获取。
+
+## GET /api/v1/personal-library/folders/{id}
+
+身份：当前登录用户，仅本人活动目录。
+
+错误：404 FOLDER_NOT_FOUND；409 FOLDER_NOT_ACTIVE；查询参数为 400 QUERY_INVALID；其余沿本域共同约定。
+
+副作用：只读获取目录与完整面包屑，不写持有或访问 COS。
+
+输入：文件夹 UUID v4，无查询参数。
+
+成功：200 `{folderId,parentId,name,displayDepth,revision,breadcrumbs}`，用于深链和目标目录定位；仅限本人活动目录。不以同名文件或临时 URL 代替逻辑身份。
+
+## POST /api/v1/personal-library/folders
+
+身份：当前登录用户；写操作须允许 Origin 与 JSON。
+
+错误：400 BODY_INVALID/QUERY_INVALID；404 FOLDER_NOT_FOUND；409 FOLDER_NOT_ACTIVE / FOLDER_NAME_CONFLICT / DEPTH_EXCEEDED；其余沿本域共同约定。
+
+副作用：单事务新建本人活动目录，不写文件持有或访问 COS。
+
+输入：`{parentId?,name}`，`parentId` 省略或 null 为根。
+
+成功：200 `{folderId,parentId,name,displayDepth,revision}`，初始 revision=1。第 10 层禁止新建子文件夹；同级活动目录冲突返回 409，不覆盖或合并。
+
+## PATCH /api/v1/personal-library/folders/{id}
+
+身份：当前登录用户；写操作须允许 Origin 与 JSON。
+
+错误：400 BODY_INVALID/QUERY_INVALID；404 FOLDER_NOT_FOUND；409 FOLDER_NOT_ACTIVE / REVISION_CONFLICT / FOLDER_NAME_CONFLICT；其余沿本域共同约定。
+
+副作用：同事务核对本人目录和版本后更新名称与 revision，不改子树位置或持有。
+
+输入：`{name,baseRevision}`，无查询参数。只改名，不以 PATCH 暗改父目录。
+
+成功：200 文件夹结构，revision 加一。同级重名或版本冲突返回 409，原状态保留。
+
+## PATCH /api/v1/personal-library/items/{id}
+
+身份：当前登录用户；写操作须允许 Origin 与 JSON。
+
+错误：400 BODY_INVALID/QUERY_INVALID；404 ITEM_NOT_FOUND；409 ITEM_NOT_ACTIVE / REVISION_CONFLICT；其余沿本域共同约定。
+
+副作用：同事务核对本人文件和版本后更新名称与 revision，不改原件或其他独立副本。
+
+输入：`{name,baseRevision}`，无查询参数。
+
+成功：200 `{libraryItemId,folderId,name,assetId,mediaType,revision}`，revision 加一。同级文件允许同名，不改底层资产名、其他副本或生成历史。
+
+## POST /api/v1/personal-library/moves
+
+身份：当前登录用户；写操作须允许 Origin 与 JSON。
+
+错误：400 BODY_INVALID/QUERY_INVALID；404 FOLDER_NOT_FOUND / ITEM_NOT_FOUND；409 FOLDER_NOT_ACTIVE / ITEM_NOT_ACTIVE / REVISION_CONFLICT / FOLDER_NAME_CONFLICT / DEPTH_EXCEEDED / TREE_CYCLE / SUBTREE_LIMIT / IDEMPOTENCY_CONFLICT；其余沿本域共同约定。
+
+输入：`{requestId,targetFolderId?,items}`，目标省略/null 为根。每项为 `{kind:"folder",folderId,baseRevision}` 或 `{kind:"item",libraryItemId,baseRevision}`。
+
+成功：200 `{folders,items,recycleBatchIds:[]}`，返回所有受影响子树节点的新位置、深度与 revision。父子同选按选中根归并，但先核对每个显式选择的归属、活动态及版本。展开后的文件夹与文件合计最多 500；501 起返回 409，绝不静默截断。
+
+副作用：复用计量账号锁并锁定相关祖先链，单事务防止并发交叉移动形成环，禁止移入自身或后代、任意节点超过第 10 层以及目标目录重名。整棵子树深度与 revision 同步更新；任何一项失败整笔回滚，不创建异步操作或中间状态。
+
+## POST /api/v1/personal-library/copies
+
+身份：当前登录用户；写操作须允许 Origin 与 JSON。
+
+错误：400 BODY_INVALID/QUERY_INVALID；404 FOLDER_NOT_FOUND / ITEM_NOT_FOUND / ASSET_NOT_FOUND；409 FOLDER_NOT_ACTIVE / ITEM_NOT_ACTIVE / REVISION_CONFLICT / DEPTH_EXCEEDED / TREE_CYCLE / SUBTREE_LIMIT / IDEMPOTENCY_CONFLICT；其余沿本域共同约定。
+
+副作用：单事务创建独立目录/文件身份与个人库持有，不改源条目或 COS 原件。
+
+输入：同 moves，使用相同 200 项请求与 500 节点展开上限、归属/版本/防环/深度约束。
+
+成功：200 `{folders,items,recycleBatchIds:[]}`。全部文件夹与文件获得新逻辑 ID 和初始 revision=1，共享底层原件并各自新建 `personal_item` 持有。目标文件夹同名时原子分配“名称 副本”“名称 副本 2”等名称；追加后缀时截短原名以保持名称上限及 Unicode 完整。不覆盖、不合并，文件同名保留。来源追溯不设唯一约束，重复复制不受首次上传绑定限制。
+
+## POST /api/v1/personal-library/deletions
+
+身份：当前登录用户；写操作须允许 Origin 与 JSON。
+
+错误：400 BODY_INVALID/QUERY_INVALID；404 FOLDER_NOT_FOUND / ITEM_NOT_FOUND / ASSET_NOT_FOUND；409 FOLDER_NOT_ACTIVE / ITEM_NOT_ACTIVE / REVISION_CONFLICT / SUBTREE_LIMIT / IDEMPOTENCY_CONFLICT；其余沿本域共同约定。
+
+输入：`{requestId,items}`，items 结构、版本核对、父子同选归并及规模上限同 moves，不接受目标目录。
+
+成功：200 `{folders:[],items:[],recycleBatchIds}`。每个归并后独立根产生一个开放回收批次；文件夹整棵活动子树只产生一条顶层批次。冻结成员、原位置、名称与来源，固定 `expiresAt=deletedAt+30天`；先前独立回收的子项不并入新批次。
+
+副作用：单数据库事务内新增回收批次持有、隐藏活动成员并释放各自 `personal_item` 持有。其他独立副本、历史、认证素材和已保存作品持有不变，不同步删除 COS 原件，也不开放恢复、清空或物理 GC。
+
+## POST /api/v1/personal-library/saves
+
+身份：当前登录用户；写操作须允许 Origin 与 JSON。
+
+错误：400 BODY_INVALID/QUERY_INVALID；404 FOLDER_NOT_FOUND / SOURCE_NOT_FOUND / ASSET_NOT_FOUND；409 FOLDER_NOT_ACTIVE / SOURCE_NOT_ACTIVE / IDEMPOTENCY_CONFLICT；其余沿本域共同约定。
+
+副作用：单事务创建独立个人库文件、持有及幂等回执，不新增生成历史，不读取或重传 COS 原件。
+
+输入：`{requestId,targetFolderId?,sources}`。每项仅支持以下两类来源，禁止仅凭资产归属或旧签名冒充保存授权：
+
+- `{kind:"generation_history",historyId}`：本人当前活动历史。
+- `{kind:"business_reference"|"project_upload",assetId,context:{type:"canvas"|"drama_project",id},positionId}`：服务端已登记的本人受控上下文与确切业务位置持有，positionId 为 1..255 字符的完整 Unicode 字符串。U+0000 在 HTTP 边界返回 400 BODY_INVALID，其他原已允许的控制字符不受此限制。上下文 ID 本身不授予权限；必须匹配持久 holder_type、holder_id、assetId 和 owner。
+
+单次 1..200 项；重复 historyId 或同一上下文+位置返回 400，不能以更换来源标签规避重复。目标目录省略/null 为根，目标不存在/非本人为 404，已回收为 409，不暗改根目录。
+
+成功：200 `{items:[{libraryItemId,folderId,name,assetId,mediaType,revision}]}`，按请求顺序返回。每次明确新请求创建全新逻辑副本；同 requestId 重试回放。保存已生成或已上传业务媒体不受个人库本地上传 20 MiB、5 后缀限制，不下载/重传原件、不新建生成历史；持有及幂等响应同事务提交。
+
+## GET /api/v1/personal-library/search
+
+身份：当前登录用户，仅本人活动个人库文件。
+
+错误：400 QUERY_INVALID；鉴权与基础设施错误沿本域共同约定。
+
+副作用：只读一致性快照，不新建持有、访问 COS 或执行外部请求。
+
+输入：仅 `q`（必填，1..255 字符）、`cursor`、`limit`（1..100，默认 20）。`q` 按忽略大小写的字面子串匹配，`%`、`_`、反斜杠不解释成模式通配符。未知/重复参数或跨账号/查询复用游标返回 400 QUERY_INVALID。`q` 或游标名称包含 U+0000 时同样在 HTTP 边界返回 400 QUERY_INVALID，不限制原已允许的其他控制字符。
+
+成功：200，结构同 nodes，但仅含文件节点，folderId=null、displayDepth=1；每项 `path` 返回其完整所属目录。全库搜索本人活动文件名，不受浏览目录限制；排除文件夹名、历史、回收站、未主动保存的项目文件、认证素材和他人数据。按 `name COLLATE "C",id` 升序分页，使用 libraryItemId 定位，不按同名文件或 URL 猜测。PG 18.6 使用活动文件名 `pg_trgm` GIN 索引；短或低选择性词仍保持正确子串语义，不承诺所有查询计划必走索引。
+
+从本人活动个人库或历史获得的合法 `assetId` 可直接复用[认证素材登记](materials.md#post-apiv1materialsgroupsidmaterials)建立独立素材关联；认证流程仍执行本域格式、大小和归属核验，不新增生成历史。删除来源逻辑对象与删除认证素材互不连带。
+
+## POST /api/v1/personal-library/uploads
+
+身份：当前登录用户；允许的精确 Origin、JSON 正文，无查询参数。
+
+输入：仅 `{targetFolderId?,files}`；目录省略/null 为虚拟根。`files` 为 1..20 项，每项仅 `{filename,contentType,size}`，不接受客户端临时键、对象键或 URL。名称遵守个人库命名规则并限制 UTF-8 不超过 255 字节；扩展名忽略大小写，仅 `.jpg/.jpeg` → `image/jpeg`、`.png` → `image/png`、`.mp4` → `video/mp4`、`.mp3` → `audio/mpeg`。标准 `contentType` 必填且严格匹配，不接受大小写变体、参数或别名。`size` 为 `1..20,971,520` 整数字节，恰好 20 MiB 允许，0 或超出 1 字节拒绝。本限制仅用于个人库本地上传，不改变通用 1 GiB、对话视觉 10 MiB、认证素材或主动保存既有大媒体的限制。
+
+成功：201 `{items:[{assetId,uploadUrl,expiresIn:300,uploadHeaders?}]}`，与输入数组逐项同序。客户端直接 PUT 到私有 COS；MP3 必须带签名响应的 `uploadHeaders:{"x-cos-acl":"private"}`。应用后端不接收或转发文件字节。签名过期需新建上传，不支持断点续传或客户端自定 staging 键。
+
+错误：400 BODY_INVALID（包含不支持的后缀、缺失/不匹配 MIME、大小或单批数量越界、额外字段）；404 FOLDER_NOT_FOUND（不存在/非本人）；409 FOLDER_NOT_ACTIVE（本人目录已回收）；其余沿共同约定。
+
+副作用：同一媒体库事务复核目标活动目录，建立 `mio_assets` 待上传记录和以 `assetId` 一对一关联的薄绑定。绑定只存归属、目标目录、取消/完成终态与首次 `libraryItemId`，不冗余字节/MIME/staging 元数据，不创建生成历史、文件条目或持有。
+
+## POST /api/v1/personal-library/uploads/{id}/complete
+
+身份：绑定所有者；允许 Origin 和 JSON，无查询参数。
+
+输入：服务端生成的 assetId，正文 `{}`。
+
+成功：200 `{status:"completed",item:{libraryItemId,folderId,name,assetId,mediaType,revision}}`。已完成重放返回同一逻辑文件的当前视图，不重复复制、建文件或建历史。
+
+错误：404 ASSET_NOT_FOUND；409 ASSET_CANCELLED / ASSET_EXPIRED / ASSET_UPLOAD_NOT_FOUND / ASSET_SIZE_MISMATCH / ASSET_SOURCE_CHANGED / ASSET_INPUT_INVALID；目标目录已回收为 409 FOLDER_NOT_ACTIVE，绝不暗改根目录；其余沿共同约定。
+
+副作用：按账号计量锁与上传绑定行锁协调取消、目录写入和确认。HEAD 核对真实长度及声明长度；JPEG/PNG 按冻结 ETag 有界条件读取并由纯 sharp 完成实际解码、核对真实格式，限制 4000 万解码像素。MP4/MP3 只使用 `readPrefix` 最多 4096 字节，按 If-Match Range 验证 MP4 `ftyp`、MP3 `ID3` 或 MPEG 帧同步头；不整读音视频，不猜测或改写 MIME，不做编解码轨探测。条件复制到唯一私有 raw 键后，同一数据库确认事务登记 ready、首次个人库文件、`personal_item` 持有及视频 `ordinary` 派生意图（计算启用时），交接引导持有且不新增生成历史。衍生排队/失败均不撤销原件 ready 或下载。COS 与 PG 不是分布式事务；复制前独立持久登记确切候选键以保留失败孤儿的定位，不在失败响应里伪造已完成。
+
+## DELETE /api/v1/personal-library/uploads/{id}
+
+身份：绑定所有者；要求允许的精确 Origin，无查询参数、无正文，无需 JSON Content-Type。
+
+输入：路径 assetId；不接收客户端临时键或 libraryItemId。
+
+成功：200 `{status:"cancelled",assetId}`；若完成已经获胜，则返回正式 `{status:"completed",item}`，绝不删除已完成文件冒充取消。重复取消返回相同取消事实。
+
+错误：404 ASSET_NOT_FOUND；400 BODY_INVALID / QUERY_INVALID；其余沿共同约定。已取消后调用 complete 为 409 ASSET_CANCELLED。
+
+副作用：与 complete 在绑定行锁下互斥，只有一个终态获胜。未完成对象标记取消/expired，保留原 24 小时 staging 清理期限，避免仍有效的 300 秒 PUT 在过早清理后重建泄漏对象；失败与过期同样沿既有 staging 清理。取消、失败、过期均不创建个人库文件、生成历史或回收批次。刷新后的客户端未完成队列不由后端恢复；前端队列切目录/刷新行为须在外部前端联合验收。

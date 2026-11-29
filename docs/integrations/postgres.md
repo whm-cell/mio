@@ -6,6 +6,20 @@
 
 [认证服务](../../src/auth/service.ts)、[对话存储](../../src/conversations/store.ts)、[供应商存储](../../src/providers/store.ts)、[资产存储](../../src/assets/store.ts)、[计算任务存储](../../src/compute/transcode/store.ts)、[素材存储](../../src/materials/store.ts)和[图片生成存储](../../src/generations/image/store.ts)各持有自己的池，装配由[插件入口](../../src/plugin.ts)负责。对话的专用租约连接及各域显式迁移见业务规范；没有共享认证内部池或通用数据层。资产迁移由 `pnpm assets:migrate --apply` 显式执行，只读取资产数据库 URL，不连接 COS。计算任务使用同一媒体数据库的独立池，先执行资产迁移，再执行 `pnpm compute:migrate --apply`；增量迁移保留已有资产并允许结果资产没有 staging 对象。任务与待发布命令在一个事务中写入，结果事件去重、结果资产及任务终态也在一个事务中提交；消息 broker 与 COS 不在该事务中。图片生成独立执行 `pnpm generations:migrate --apply`，增量复用 `mio_image_jobs`、`mio_image_outputs` 并增加 A 内部执行记录；没有 A 执行行的旧任务不会重新提交。A 通过原子认领和短事务持久化提交意图、查询预算及文件检查点，外部网络请求不持长事务，图片不写入 MQ。单 A 的执行器锁只防止同库重复启动，不提供多副本接管保证。
 
+统一资产库 [存储入口](../../src/asset-library/store.ts) 同驻 `MIO_ASSETS_DATABASE_URL`，独立池最多 5 连接，连接/语句等待 5 秒、查询读取等待 8 秒。`assets:migrate --apply` 在原有迁移事务中安装历史、按日命名计数、回收批次/冻结成员、幂等请求及音频资产事件回执扩展表与账号关闭栅栏，不改 `mio_assets` 核心列或通用 1 GiB 上限。图片／视频与计算域启动同时核对历史、计量和 GC 结构；启动只读检查，不自动建表、回填或修复。
+
+历史使用 `(owner_id,producer_kind,business_task_id,output_index)` 唯一键和同一行 `active/recycled/purged` 生命周期，不增加历史 revision 或第二套输出/墓碑表。在线登记必须传真实完成时间；列可空仅供旧库迁移，列表按 `completed_at DESC NULLS LAST,history_seq DESC` 保留微秒分页。来源快照与业务存活无内连接依赖；`purged` 不建立持有，资产关联允许物理删除时置空，不阻止最后引用解除后的 GC。
+
+同库业务通过 [引用原语](../../src/asset-library/references.ts) 直接传入调用方 `PoolClient`，在已核实账号、上下文与具体业务位置的事务中登记/替换/释放 `mio_asset_holders`，按 `canvas:<canvasId>` 或 `drama_project:<projectId>` 的类型和独立位置 ID 区分所有保留版本。先加新持有再移除旧持有，失败随所属业务回滚；不改其他位置，也不因解析或预览建持有。历史删除原子转交 `history` 到 `recycle_batch` 持有。显式引导持有交接仅由接入完成的生产方调用：全部真实持有已安装后才能移除该资产的 `asset` 引导持有；未接入旧消费者继续保留既有保护，删除历史不擅自代其释放。
+
+上述事务先取得账号关闭共享栅栏及计量账号行锁，再取得所需资产行与精确 COS 键的 GC 锁；素材登记、状态结算、同步、删除与恢复等会触发本地素材持有变更的短事务也复用同一账号计量锁，在组/素材行及 GC 锁之前取得，避免历史回收与素材持有写入交叉等待。组内仍保持组 → 操作 → 素材的原有次序，不用失败重试绕过锁顺序。保留计量触发器和 `mio_gc_live_key` 防护，被认领资产统一拒绝为 404。注销在原有 assets 域分批删除历史和冻结成员，再删除不再有子项的批次，以及命名计数、幂等请求、音频资产事件回执和全部持有；每表每轮最多 100，剩余数包含全部扩展表，未收敛不推进正式对象清理。providers 域同样分批清除音频资产 outbox，媒体回执不建立跨库外键。
+
+个人库目录、文件及 [上传绑定](../../src/personal-library/upload-store.ts) 复用上述资产库池，显式资产迁移增量安装 `mio_personal_folders`、`mio_personal_items`、`mio_personal_uploads` 和账号关闭写栅栏。上传绑定以 `asset_id` 一对一关联 `mio_assets`，只存 owner、target_folder、pending/completed/cancelled 终态与首次 library_item；不存临时键，不冗余大小/MIME/staging 列，不降低通用 1 GiB。owner/asset、owner/folder 与 owner/item 同库外键约束归属，完成态与 library_item 非空相互约束。同父目录活动文件夹采用 `(owner_id,parent_id,lower(btrim(name))) NULLS NOT DISTINCT` 部分唯一索引，包含虚拟根；文件的来源追溯无唯一约束，副本共享底层资产但逻辑身份独立。列表按 `name COLLATE "C",id` 游标分页，读取使用同一只读快照返回路径。迁移在事务级 advisory lock 下将 `pg_trgm` 安装于稳定的 `public` schema，活动文件名 GIN 索引显式使用 `public.gin_trgm_ops`，不依赖连接的 search_path 包含 public；启动只读核对列类型/可空性、栅栏、部分唯一和排序/检索索引。隔离随机 schema 的回归共用该扩展，删除某个 fixture schema 不移除其他 fixture 的扩展依赖。
+
+个人库写操作沿用账号关闭共享栅栏 → 计量账号行锁 → 按 ID 排序的相关祖先链锁 → 资产/精确键 GC 锁的顺序。同账号目录变更由既有计量行锁串行协调，交叉移动不能用并发预检绕过防环；父子同选归并后最多展开 500 个节点，任何一项超深、版本冲突或无权都回滚单事务。移动、复制、回收与主动保存不持事务执行外部 I/O，不建中间状态或异步 operationId。复制和保存新建独立 `personal_item` 持有；回收先建 `recycle_batch` 持有再释放活动持有。注销每表每轮最多 100 条：先删上传绑定，再删没有绑定的个人库文件及没有文件/子目录/上传目标绑定的叶目录，最后仅删无历史/个人库/冻结成员关联的回收批次；多轮收敛覆盖先单删子目录再删父目录的独立批次，不触碰其他账号。
+
+个人上传确认单独在短事务中先登记确切候选 raw 键，供 COS 成功但发布回滚/中断时保留孤儿定位；该步骤不同时占用第二条池连接。随后按关闭共享栅栏 → 计量账号行 → 上传绑定及资产行 → 目录祖先链/精确键锁执行确认，绑定锁跨有界的 HEAD、条件读取和条件复制持有，以直接裁决取消/完成。这个受 60 秒停止信号约束的上传事务是目录纯数据库操作之外的明确例外，不把图片/音视频字节经 HTTP 后端转发。ready、首次文件、个人库持有、引导持有交接和视频派生意图在同一发布事务提交；重复完成不重建文件，派生调度独立且不回滚原件。启动只读核对薄绑定的确切列与写栅栏；服务卸载和账号注销先停止/收敛上传工作，再释放资产库池。
+
 素材库在同一 `MIO_ASSETS_DATABASE_URL` 独立持最多 5 个连接，连接与语句等待各 5 秒，查询读取等待 8 秒。先迁移 assets，再显式 `pnpm materials:migrate --apply`；管理/登记三表为 groups/materials/operations，不变更 mio_assets 核心列、不建跨供应商或认证库外键。启动只读核验列与确切全局部分唯一索引；现行素材状态、墓碑、租约和恢复见[素材 HTTP](../apis/materials.md)。网络在短事务外，迟到同步/刷新及操作终态在同一事务按当前租约和生命周期提交。
 
 视频生成通过 [AssetStore](../../src/assets/store.ts) 按本人 ID 批量读取 ready 资产元数据，并使用资产域的 COS 资源复核对象。视频任务与执行仍由生成域持有。插件卸载先收敛视频受理和执行，再关闭资产数据库池。输入与错误边界见[视频生成 HTTP](../apis/compute.md#post-apiv1computevideos)。

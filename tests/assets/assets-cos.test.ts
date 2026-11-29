@@ -118,6 +118,14 @@ it('uses the official SDK to bind PUT length and host and signs a private attach
   expect(playback.searchParams.get('response-content-disposition')).toBe('inline');
   expect(playback.searchParams.get('response-content-type')).toBe('audio/mpeg');
   expect(playback.searchParams.get('q-signature')).toBeTruthy();
+  const original = new URL(storage.originalUrl!('mio/raw/example/attempt', 'video/mp4'));
+  expect(original.searchParams.get('response-content-disposition')).toBe('inline');
+  expect(original.searchParams.get('response-content-type')).toBe('video/mp4');
+  const named = new URL(storage.downloadUrl('mio/raw/example/attempt', '星空猫咪_20261128_1.png'));
+  expect(named.searchParams.get('response-content-disposition')).toBe(
+    `attachment; filename*=UTF-8''${encodeURIComponent('星空猫咪_20261128_1.png')}`,
+  );
+  expect(named.searchParams.get('q-signature')).toBeTruthy();
 });
 
 it('signs a private HLS segment GET for inline MPEG-TS using the official SDK', () => {

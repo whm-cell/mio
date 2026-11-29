@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { Server } from 'node:http';
 import { spawnSync } from 'node:child_process';
@@ -11,6 +11,8 @@ import { Pool } from 'pg';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import * as Mio from '../../src/plugin.ts';
 import * as AssetServices from '../../src/assets/service.ts';
+import { registerAssetHistory } from '../../src/asset-library/history.ts';
+import { computeSchemaSQL } from '../../src/compute/schema.ts';
 import { authDatabase } from '../support/auth-database.ts';
 
 const cloud = vi.hoisted(() => ({
@@ -33,6 +35,7 @@ vi.mock('../../src/integrations/cos.ts', () => ({
       return `${cloud.origin}/${key}`;
     },
     downloadUrl: (key: string) => `${cloud.origin}/${key}`,
+    originalUrl: (key: string) => `${cloud.origin}/${key}`,
     async head(key: string) {
       const value = cloud.bytes.get(key);
       if (!value) throw { statusCode: 404 };
@@ -246,6 +249,180 @@ it('enforces cookie, Origin, ownership and input boundaries through the register
   const repeated = await call(`/api/v1/assets/${asset.assetId}/complete`, {});
   expect((await repeated.json()) as object).toEqual(result);
   expect((await call(`/api/v1/assets/${asset.assetId}`)).status).toBe(200);
+});
+
+it('registers U1 history, deletion and resolve before the generic assets/API fallback', async () => {
+  const asset = await create(Buffer.from('U1 registered result'));
+  expect((await call(`/api/v1/assets/${asset.assetId}/complete`, {})).status).toBe(200);
+  const owner = (
+    await observer.query<{ owner_id: string }>('SELECT owner_id FROM mio_assets WHERE id=$1', [
+      asset.assetId,
+    ])
+  ).rows[0]!.owner_id;
+  const client = await observer.connect();
+  let historyId: string;
+  try {
+    await client.query('BEGIN');
+    const record = await registerAssetHistory(client, {
+      ownerId: owner,
+      producerKind: 'plugin-test',
+      businessTaskId: asset.assetId,
+      outputIndex: 0,
+      assetId: asset.assetId,
+      mediaType: 'video',
+      completedAt: '2026-11-28T12:00:00Z',
+      outputKind: 'generation',
+      displayPrompt: '测试结果',
+      transcript: null,
+      sourceLabel: '视频',
+      sourceSnapshot: { name: '插件注册回归' },
+      width: null,
+      height: null,
+      durationSeconds: null,
+    });
+    historyId = record.historyId;
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+  const listed = await call('/api/v1/asset-history');
+  expect(listed.status).toBe(200);
+  expect((await listed.json()).items).toEqual([
+    expect.objectContaining({ historyId, assetId: asset.assetId }),
+  ]);
+  const resolved = await call('/api/v1/assets/resolve', { assetIds: [asset.assetId] });
+  expect(resolved.status).toBe(200);
+  expect((await resolved.json()).assets[0].available).toBe(true);
+  const deletion = await call('/api/v1/asset-history/deletions', {
+    requestId: asset.assetId,
+    historyIds: [historyId],
+  });
+  expect(deletion.status).toBe(200);
+  expect((await call('/api/v1/asset-history').then((r) => r.json())).items).toEqual([]);
+  const denied = await call('/api/v1/assets/resolve', { assetIds: [asset.assetId] });
+  expect((await denied.json()).assets).toEqual([{ assetId: asset.assetId, available: false }]);
+});
+
+it('keeps direct derivative previews but omits HLS when restarting a migrated media database with compute disabled', async () => {
+  const asset = await create(Buffer.from('video with existing derivatives'));
+  expect((await call(`/api/v1/assets/${asset.assetId}/complete`, {})).status).toBe(200);
+  const owner = (
+    await observer.query<{ owner_id: string }>('SELECT owner_id FROM mio_assets WHERE id=$1', [
+      asset.assetId,
+    ])
+  ).rows[0]!.owner_id;
+  await observer.query(computeSchemaSQL);
+  const jobId = randomUUID(),
+    requestId = randomUUID();
+  await observer.query(
+    `INSERT INTO mio_media_jobs(id,owner_id,request_id,request_hash,operation,parameters,inputs,
+    profile,state,attempt,attempt_id,command_id)
+    VALUES($1,$2,$3,'fixture','video.derivatives','{"profile":"ordinary"}',$4,'standard-media','succeeded',1,$5,$6)`,
+    [
+      jobId,
+      owner,
+      requestId,
+      JSON.stringify([{ assetId: asset.assetId }]),
+      randomUUID(),
+      randomUUID(),
+    ],
+  );
+  await observer.query(
+    `INSERT INTO mio_asset_derivative_intents(asset_id,owner_id,profile,request_id,job_id)
+    VALUES($1,$2,'ordinary',$3,$4)`,
+    [asset.assetId, owner, requestId, jobId],
+  );
+  const keys = new Map<string, string>();
+  for (const [name, role, contentType] of [
+    ['poster.webp', 'poster', 'image/webp'],
+    ['preview.mp4', 'preview', 'video/mp4'],
+    ['master.m3u8', 'hls', 'application/vnd.apple.mpegurl'],
+  ]) {
+    const id = randomUUID(),
+      key = `mio/media/${jobId}/${name}`;
+    keys.set(role!, key);
+    await observer.query(
+      `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,
+      state,expires_at,asset_kind,storage_class) VALUES($1,$2,$3,$4,1,NULL,$5,'ready',now(),'derived','internal')`,
+      [id, owner, name, contentType, key],
+    );
+    await observer.query(
+      `INSERT INTO mio_media_files(asset_id,job_id,name,role,object_key,size_bytes,etag,sha256,content_type)
+      VALUES($1,$2,$3,$4,$5,1,'etag','sha256',$6)`,
+      [id, jobId, name, role, key, contentType],
+    );
+  }
+  const client = await observer.connect();
+  let historyId: string;
+  try {
+    await client.query('BEGIN');
+    const history = await registerAssetHistory(client, {
+      ownerId: owner,
+      producerKind: 'plugin-hls',
+      businessTaskId: asset.assetId,
+      outputIndex: 0,
+      assetId: asset.assetId,
+      mediaType: 'video',
+      completedAt: '2026-11-28T12:00:00Z',
+      outputKind: 'generation',
+      displayPrompt: null,
+      transcript: null,
+      sourceLabel: '视频',
+      sourceSnapshot: { name: '已有派生' },
+      width: null,
+      height: null,
+      durationSeconds: null,
+    });
+    historyId = history.historyId;
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+  vi.stubEnv('MIO_COMPUTE_ENABLED', undefined);
+  await plugin.dispose();
+  plugin = ctx.plugin(Mio, { tokenEnv: 'MIO_API_TOKEN', allowedOrigins: [] });
+  await plugin;
+  const result = await call('/api/v1/assets/resolve', { assetIds: [asset.assetId] });
+  expect(result.status).toBe(200);
+  expect((await result.json()).assets).toEqual([
+    expect.objectContaining({
+      assetId: asset.assetId,
+      available: true,
+      hlsUrl: null,
+      originalUrl: expect.stringContaining(`/mio/raw/${asset.assetId}/`),
+      downloadUrl: expect.stringContaining(`/mio/raw/${asset.assetId}/`),
+      posterUrl: `${cloud.origin}/${keys.get('poster')}`,
+      previewVideoUrl: `${cloud.origin}/${keys.get('preview')}`,
+    }),
+  ]);
+  const listed = await call('/api/v1/asset-history').then((response) => response.json());
+  expect(
+    listed.items.find((item: { historyId: string }) => item.historyId === historyId).preview,
+  ).toMatchObject({ hlsUrl: null, posterUrl: `${cloud.origin}/${keys.get('poster')}` });
+  expect(
+    (
+      await fetch(`${origin}/api/v1/compute/media/${jobId}/hls`, {
+        headers: { cookie: ownerCookie },
+      })
+    ).status,
+  ).toBe(404);
+  expect(
+    (await call(`/api/v1/assets/${asset.assetId}`).then((response) => response.json())).derivatives,
+  ).toEqual({ enabled: false, status: 'disabled', profiles: [] });
+  expect(
+    (
+      await call('/api/v1/asset-history/deletions', {
+        requestId: randomUUID(),
+        historyIds: [historyId],
+      })
+    ).status,
+  ).toBe(200);
 });
 
 it('freezes source and recovers after a failed copy, rejecting changed source and wrong size', async () => {

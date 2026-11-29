@@ -3,6 +3,7 @@ import { sha256Utf8 } from '@mio/foundation/hash';
 import { isDeepStrictEqual } from 'node:util';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { AudioError, audioText, audioParameters, AUDIO_SAMPLE_BYTES } from '../contracts.ts';
 import type { AudioContext, AudioJobView, AudioOperation } from '../contracts.ts';
 import type { ProviderService } from '../../providers/service.ts';
@@ -270,9 +271,17 @@ export function createAudioJobService(
         const name = audioText(body.name, 100, 1000);
         const text = audioText(body.auditionText, 1000);
         const hash = digest('clone', body);
-        const replay = (row: RequestRow) => {
+        const replay = async (row: RequestRow, created = false) => {
           if (row.digest !== hash) throw new AudioError(409, 'REQUEST_CONFLICT');
-          return { created: false, job: view(row) };
+          if (row.status === 'queued')
+            await store.assetOutbox
+              .admit(row.id, (id, event) => assets.applyAudioAssetEvent(id, event))
+              .catch((error: unknown) => {
+                if (error instanceof AudioError && error.code === 'ASSET_NOT_FOUND') throw error;
+                throw new AudioError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'AUDIO_STORAGE_UNAVAILABLE');
+              });
+          void poll();
+          return { created, job: view(row) };
         };
         const prior = await store.request(actor.userId, requestId);
         if (prior) return replay(prior);
@@ -311,9 +320,7 @@ export function createAudioJobService(
           },
           admission,
         );
-        if (!result.created) return replay(result.job);
-        void poll();
-        return { created: true, job: view(result.job) };
+        return replay(result.job, result.created);
       });
     },
     get(actor: { userId: string }, id: string) {

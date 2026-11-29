@@ -4,6 +4,7 @@ import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
+import { utcISOString } from '@mio/foundation/time';
 import {
   IMAGE_GLOBAL_QUOTA,
   IMAGE_USER_QUOTA,
@@ -21,6 +22,12 @@ import type {
 import { GenerationError } from '../errors.ts';
 import { checkGenerationSchema } from '../schema.ts';
 import { VideoGenerationStore } from '../video/store.ts';
+import { registerAssetHistory } from '../../asset-library/history.ts';
+import {
+  handoffAssetBootstrap,
+  lockAssetOwner,
+  replaceAssetHolders,
+} from '../../asset-library/references.ts';
 import { transaction } from '../transaction.ts';
 
 const log = createLogger('app', 'generation-store');
@@ -223,6 +230,16 @@ export class GenerationStore {
         "INSERT INTO mio_image_executions(job_id,phase,snapshot) VALUES($1,'ready',$2)",
         [command.jobId, JSON.stringify(snapshot)],
       );
+      // Persisted commands retain their reference images and mask independently of history.
+      const inputIds = [
+        ...(command.input.images ?? (command.input.image ? [command.input.image] : [])),
+        ...(command.input.mask ? [command.input.mask] : []),
+      ].map((input) => input.assetId);
+      if (inputIds.length) {
+        await replaceAssetHolders(client, owner, [
+          { type: 'image_input', id: command.jobId, assetIds: inputIds },
+        ]);
+      }
       return command.jobId;
     });
   }
@@ -489,6 +506,7 @@ export class GenerationStore {
     if (!pending.length) return;
     const ids = pending.map(() => createId());
     const indexes = pending.map(({ index }) => index);
+    await lockAssetOwner(client, row.owner_id);
     await client.query(
       `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at,staging_deleted_at,asset_kind)
        SELECT a.id,$1,'image-'||a.output_index,a.content_type,a.size_bytes,NULL,a.raw_key,'ready',now(),now(),'derived'
@@ -508,6 +526,33 @@ export class GenerationStore {
        SELECT $1,o.output_index,o.asset_id FROM unnest($2::integer[],$3::uuid[]) AS o(output_index,asset_id)`,
       [row.id, indexes, ids],
     );
+    await client.query(
+      `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+       SELECT $1,id,'image_output',$3 FROM unnest($2::uuid[]) id`,
+      [row.owner_id, ids, row.id],
+    );
+    const edit =
+      row.command.input.operation === 'edit' || row.command.input.operation === 'outpaint';
+    for (let position = 0; position < pending.length; position++) {
+      await registerAssetHistory(client, {
+        ownerId: row.owner_id,
+        producerKind: 'image',
+        businessTaskId: row.id,
+        outputIndex: pending[position]!.index,
+        assetId: ids[position]!,
+        mediaType: 'image',
+        completedAt: utcISOString(),
+        outputKind: edit ? 'edit' : 'generation',
+        displayPrompt: edit ? null : row.command.input.prompt,
+        transcript: null,
+        sourceLabel: edit ? '图片编辑' : '生图',
+        sourceSnapshot: { name: edit ? '图片编辑' : '图片生成', modelId: row.command.input.model },
+        width: null,
+        height: null,
+        durationSeconds: null,
+      });
+    }
+    await handoffAssetBootstrap(client, row.owner_id, ids);
   }
 
   async imageRecover(owner: string, id: string): Promise<void> {

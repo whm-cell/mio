@@ -17,6 +17,8 @@ export interface StorageHolder {
   id: string;
   assetIds: readonly string[];
 }
+/** A known location whose native fork log does not exist yet keeps its previous holds. */
+export type StorageHolderSnapshot = StorageHolder | { type: string; id: string; assetIds: null };
 export interface StorageUsage {
   quotaBytes: number;
   warningAvailableBytes: number;

@@ -4,6 +4,13 @@ import { Pool } from 'pg';
 import { checkAssetSchema } from './schema.ts';
 import { AssetError } from './contracts.ts';
 import { mediaHlsPath } from '../compute/media/hls.ts';
+import type { AudioAssetEvent } from '../asset-library/contracts.ts';
+import { registerAssetHistory } from '../asset-library/history.ts';
+import {
+  handoffAssetBootstrap,
+  lockAssetOwner,
+  replaceAssetHolders,
+} from '../asset-library/references.ts';
 
 const log = createLogger('app', 'asset-store');
 
@@ -22,6 +29,7 @@ export interface AssetRow {
   created_at: Date;
   expires_at: Date;
   upload_expired?: boolean;
+  personal_upload?: boolean;
 }
 
 interface AudioPublication {
@@ -105,7 +113,9 @@ export class AssetStore {
   async owned(id: string, owner: string): Promise<AssetRow> {
     const row = (
       await this.pool.query<AssetRow>(
-        'SELECT *, expires_at<=now() AS upload_expired FROM mio_assets WHERE id=$1 AND owner_id=$2',
+        `SELECT a.*, a.expires_at<=now() AS upload_expired,
+          EXISTS(SELECT 1 FROM mio_personal_uploads u WHERE u.asset_id=a.id) AS personal_upload
+         FROM mio_assets a WHERE a.id=$1 AND a.owner_id=$2`,
         [id, owner],
       )
     ).rows[0];
@@ -154,25 +164,85 @@ export class AssetStore {
 
   /** The job owns the output ID; replay accepts only the same ready asset. */
   async publishAudio(input: AudioPublication): Promise<void> {
-    const result = await this.pool.query(
-      `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,expires_at,staging_deleted_at)
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await lockAssetOwner(client, input.ownerId);
+      const result = await client.query(
+        `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,expires_at,staging_deleted_at)
        VALUES($1,$2,$3,$4,$5,$6,$6,'ready',$7,now(),now())
        ON CONFLICT(id) DO UPDATE SET id=EXCLUDED.id
        WHERE mio_assets.owner_id=EXCLUDED.owner_id AND mio_assets.state='ready'
          AND mio_assets.raw_key=EXCLUDED.raw_key AND mio_assets.source_etag=EXCLUDED.source_etag
          AND mio_assets.size_bytes=EXCLUDED.size_bytes AND mio_assets.content_type=EXCLUDED.content_type
          AND mio_assets.filename=EXCLUDED.filename`,
-      [
-        input.assetId,
-        input.ownerId,
-        input.filename,
-        input.contentType,
-        input.sizeBytes,
-        input.key,
-        input.etag,
-      ],
-    );
-    if (!result.rowCount) throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+        [
+          input.assetId,
+          input.ownerId,
+          input.filename,
+          input.contentType,
+          input.sizeBytes,
+          input.key,
+          input.etag,
+        ],
+      );
+      if (!result.rowCount) throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  /** One-way audio outbox consumer: receipt, history and holder transfer commit together. */
+  async applyAudioAssetEvent(eventId: string, event: AudioAssetEvent): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended('mio:closed-account:'||$1,0))",
+        [event.ownerId],
+      );
+      if (
+        (await client.query('SELECT 1 FROM mio_closed_accounts WHERE user_id=$1', [event.ownerId]))
+          .rowCount
+      ) {
+        // Acknowledging an event for a closed account must not recreate even its usage row.
+        await client.query('COMMIT');
+        return;
+      }
+      await lockAssetOwner(client, event.ownerId);
+      const receipt = await client.query(
+        `INSERT INTO mio_audio_asset_receipts(owner_id,event_id) VALUES($1,$2)
+          ON CONFLICT DO NOTHING RETURNING event_id`,
+        [event.ownerId, eventId],
+      );
+      if (receipt.rowCount) {
+        await replaceAssetHolders(
+          client,
+          event.ownerId,
+          event.holders.map((holder) => ({
+            type: holder.holderType,
+            id: holder.holderId,
+            assetIds: holder.assetIds,
+          })),
+        );
+        if (event.history) await registerAssetHistory(client, event.history);
+        const bootstrapIds = [
+          ...(event.history ? [event.history.assetId] : []),
+          ...(event.bootstrapAssetIds ?? []),
+        ];
+        if (bootstrapIds.length) await handoffAssetBootstrap(client, event.ownerId, bootstrapIds);
+      }
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   /** Publish the immutable first-frame result only while the same owned original remains ready. */
@@ -180,8 +250,12 @@ export class AssetStore {
     source: AssetRow,
     output: { assetId: string; key: string; filename: string; sizeBytes: number; etag: string },
   ): Promise<void> {
-    const result = await this.pool.query(
-      `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,expires_at,staging_deleted_at)
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await lockAssetOwner(client, source.owner_id);
+      const result = await client.query(
+        `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,expires_at,staging_deleted_at)
        SELECT $1,s.owner_id,$3,'image/webp',$4,$2,$2,'ready',$5,now(),now() FROM mio_assets s
        WHERE s.id=$6 AND s.owner_id=$7 AND s.state='ready' AND s.raw_key=$8
          AND s.size_bytes=$9 AND s.content_type=$10 AND s.source_etag IS NOT DISTINCT FROM $11
@@ -190,21 +264,28 @@ export class AssetStore {
          AND mio_assets.raw_key=EXCLUDED.raw_key AND mio_assets.source_etag=EXCLUDED.source_etag
          AND mio_assets.size_bytes=EXCLUDED.size_bytes AND mio_assets.content_type=EXCLUDED.content_type
          AND mio_assets.filename=EXCLUDED.filename`,
-      [
-        output.assetId,
-        output.key,
-        output.filename,
-        output.sizeBytes,
-        output.etag,
-        source.id,
-        source.owner_id,
-        source.raw_key,
-        source.size_bytes,
-        source.content_type,
-        source.source_etag,
-      ],
-    );
-    if (!result.rowCount) throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+        [
+          output.assetId,
+          output.key,
+          output.filename,
+          output.sizeBytes,
+          output.etag,
+          source.id,
+          source.owner_id,
+          source.raw_key,
+          source.size_bytes,
+          source.content_type,
+          source.source_etag,
+        ],
+      );
+      if (!result.rowCount) throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   async claim(id: string, owner: string, etag: string, lease: string): Promise<AssetRow | null> {

@@ -35,6 +35,7 @@ import { ProviderError, supportsChatReasoning } from '../providers/contracts.ts'
 import type { ProviderService } from '../providers/service.ts';
 import type { ChatReasoningEffort, ChatRuntimeSnapshot } from '../providers/contracts.ts';
 import { AssetError } from '../assets/contracts.ts';
+import type { StorageHolderSnapshot } from '../assets/storage.ts';
 
 const log = createLogger('app', 'conversations');
 const IMAGE_PREPARATION_CONCURRENCY = 2;
@@ -65,12 +66,24 @@ export function createConversationService(
   audio?: ConversationAudioTools,
   syncStorageHolders?: (owner: string, id: string, read: () => Promise<string[]>) => Promise<void>,
 ) {
-  const syncVisualHolds = async (owner: string, id: string, nativeId: string) => {
+  const readAssetIds = async (owner: string, id: string, nativeId: string) => {
+    if (!engine.retainedAssetIds) throw new Error('CONVERSATION_STORAGE_UNAVAILABLE');
+    const [nativeIds, sampleIds] = await Promise.all([
+      engine.retainedAssetIds(nativeId),
+      store.storageAudioSampleIds(owner, id),
+    ]);
+    if (nativeIds === null) return null;
+    return [...new Set([...nativeIds, ...sampleIds])];
+  };
+  const syncAssetHolds = async (actor: Principal, id: string, nativeId: string) => {
     if (!syncStorageHolders || !engine.retainedAssetIds) return;
-    const read = engine.retainedAssetIds.bind(engine);
-    await syncStorageHolders(owner, id, () => read(nativeId)).catch(() =>
-      log.warn('CONVERSATION_STORAGE_HOLDERS_UNAVAILABLE'),
-    );
+    await syncStorageHolders(actor.userId, id, async () => {
+      const row = await store.owned(actor, id);
+      if (row.archived_at) return [];
+      const assetIds = await readAssetIds(actor.userId, id, nativeId);
+      if (assetIds === null) throw new Error('CONVERSATION_STORAGE_UNAVAILABLE');
+      return assetIds;
+    });
   };
   const pending = new Map<string, Promise<void>>();
   const receiving = new Map<string, Promise<Receipt>>();
@@ -243,7 +256,9 @@ export function createConversationService(
           publish(id, { type: 'error', code: 'CONVERSATION_UNAVAILABLE' });
         }
       } finally {
-        await syncVisualHolds(actor.userId, id, dshSessionId);
+        await syncAssetHolds(actor, id, dshSessionId).catch(() =>
+          log.warn('CONVERSATION_STORAGE_HOLDERS_UNAVAILABLE'),
+        );
         cancellations.delete(key);
       }
     })();
@@ -324,13 +339,14 @@ export function createConversationService(
           return await store.completeFork(
             actor,
             reservation.targetId,
-            (nativeId, cutoff, selection) => {
+            async (nativeId, cutoff, selection) => {
               if (!engine.fork)
                 throw new ConversationError(
                   HTTP_STATUS.SERVICE_UNAVAILABLE,
                   'CONVERSATION_UNAVAILABLE',
                 );
-              return engine.fork(reservation.sourceSessionId, nativeId, cutoff, selection);
+              await engine.fork(reservation.sourceSessionId, nativeId, cutoff, selection);
+              await syncAssetHolds(actor, reservation.targetId, nativeId);
             },
           );
         } catch (error) {
@@ -422,17 +438,22 @@ export function createConversationService(
       return ownerWork.run(owner, async () => {
         if (!engine.retainedAssetIds) throw new Error('CONVERSATION_STORAGE_UNAVAILABLE');
         const rows = await store.storageConversations(owner);
-        const holders = [];
-        for (const row of rows)
-          holders.push({
-            type: 'conversation',
-            id: row.id,
-            assetIds: await engine.retainedAssetIds(row.dsh_session_id),
-          });
+        const holders: StorageHolderSnapshot[] = [];
+        for (const row of rows) {
+          const assetIds = await readAssetIds(owner, row.id, row.dsh_session_id);
+          if (assetIds === null && row.state !== 'creating')
+            throw new Error('CONVERSATION_STORAGE_UNAVAILABLE');
+          holders.push({ type: 'conversation', id: row.id, assetIds });
+        }
         return holders;
       });
     },
-    archive: (actor: Principal, id: string) => admit(actor, () => store.archive(actor, id)),
+    archive: (actor: Principal, id: string) =>
+      admit(actor, async () => {
+        const archived = await store.archive(actor, id);
+        await syncStorageHolders?.(actor.userId, id, async () => []);
+        return archived;
+      }),
     request: (actor: Principal, id: string, requestId: string) => {
       check();
       return store.request(actor, id, requestId);
@@ -647,7 +668,9 @@ export function createConversationService(
               text,
               async () => {
                 await store.inputPersisted(id, requestId);
-                await syncVisualHolds(actor.userId, id, nativeId);
+                await syncAssetHolds(actor, id, nativeId).catch(() =>
+                  log.warn('CONVERSATION_STORAGE_HOLDERS_UNAVAILABLE'),
+                );
                 publish(id, {
                   type: 'state',
                   receipt: { conversationId: id, requestId, status: 'input-persisted' },

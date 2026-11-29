@@ -13,6 +13,7 @@ import {
 } from '../../http-route-guard.ts';
 import type { AssetPrincipal } from '../../assets/contracts.ts';
 import { ComputeError } from '../errors.ts';
+import { AssetLibraryError } from '../../asset-library/contracts.ts';
 import type { createComputeService } from './service.ts';
 
 type Identity = (headers: Headers) => Promise<AssetPrincipal | null>;
@@ -68,7 +69,11 @@ export function createComputeHandler(
           .end(JSON.stringify(result));
       }
     } catch (error) {
-      if (error instanceof ComputeError || error instanceof RequestBodyError)
+      if (
+        error instanceof ComputeError ||
+        error instanceof AssetLibraryError ||
+        error instanceof RequestBodyError
+      )
         return fail(error.status, error.code);
       return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_UNAVAILABLE');
     }

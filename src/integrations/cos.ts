@@ -318,7 +318,7 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
         }),
       );
     },
-    downloadUrl(Key) {
+    downloadUrl(Key, filename) {
       return encodeUrlToken(
         cos.getObjectUrl({
           Bucket,
@@ -326,10 +326,16 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
           Key,
           Method: 'GET',
           Expires: 300,
-          Query: { 'response-content-disposition': 'attachment' },
+          Query: {
+            'response-content-disposition':
+              filename === undefined
+                ? 'attachment'
+                : `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+          },
         }),
       );
     },
+    originalUrl: inlinePlaybackUrl,
     avatarInlineUrl(Key, contentType) {
       if (!['image/jpeg', 'image/png', 'image/webp'].includes(contentType))
         throw new Error('AVATAR_CONTENT_TYPE_INVALID');

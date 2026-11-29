@@ -14,6 +14,7 @@ import {
   requestCookieHeaders,
 } from '../../http-route-guard.ts';
 import { GenerationError } from '../errors.ts';
+import { AssetLibraryError } from '../../asset-library/contracts.ts';
 import { decodeVideoCreateRequest, VIDEO_MAX_HTTP_BODY_BYTES } from './contracts.ts';
 import type { createVideoGenerationService } from './service.ts';
 
@@ -95,6 +96,7 @@ export function createVideoGenerationHandler(
     } catch (error) {
       if (
         error instanceof GenerationError ||
+        error instanceof AssetLibraryError ||
         error instanceof ProviderError ||
         error instanceof RequestBodyError
       )

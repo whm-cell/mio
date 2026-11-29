@@ -51,7 +51,7 @@ async function registering(f: MaterialFixture) {
   return { g, op };
 }
 
-it('serializes failure and registration completion at the group, preserving the returned anchor without a deadlock', async () => {
+it('serializes failure and registration completion at accounting before the group, preserving the returned anchor without a deadlock', async () => {
   const f = await fixture();
   const { g, op } = await registering(f);
   const failure = peer(f, 'failure'),
@@ -81,7 +81,7 @@ it('serializes failure and registration completion at the group, preserving the 
       observed(completion.store.finishRegister(f.actor.userId, op, remote.id, remote.requestId)),
     );
     const waiter = await blockedBy(f, completion.name, holder);
-    // Inspect the actual tuple wait, not SQL text or timing. Baseline waits on O here.
+    // Accounting now precedes G -> O -> M, so completion must wait before acquiring O or M.
     expect(
       (
         await f.pool.query(
@@ -89,7 +89,7 @@ it('serializes failure and registration completion at the group, preserving the 
           [waiter],
         )
       ).rows,
-    ).toEqual([{ relname: 'mio_material_groups' }]);
+    ).toEqual([{ relname: 'mio_storage_usage' }]);
   } finally {
     await gate.query('SELECT pg_advisory_unlock(hashtext(current_schema()),3)');
     gate.release();

@@ -4,6 +4,15 @@ export const accountClosureTables: readonly (readonly [string, string, string?])
   ['mio_assets', 'owner_id'],
   ['mio_asset_derivative_intents', 'owner_id'],
   ['mio_asset_holders', 'owner_id'],
+  ['mio_asset_history', 'owner_id'],
+  ['mio_asset_name_counters', 'owner_id'],
+  ['mio_recycle_batches', 'owner_id'],
+  ['mio_recycle_members', 'owner_id'],
+  ['mio_asset_library_requests', 'owner_id'],
+  ['mio_audio_asset_receipts', 'owner_id'],
+  ['mio_personal_folders', 'owner_id'],
+  ['mio_personal_items', 'owner_id'],
+  ['mio_personal_uploads', 'owner_id'],
   ['mio_storage_usage', 'owner_id'],
   ['mio_storage_objects', 'owner_id'],
   ['mio_image_jobs', 'owner_id'],
@@ -36,6 +45,7 @@ export const accountClosureTables: readonly (readonly [string, string, string?])
   ['mio_audio_jobs', 'owner_id'],
   ['mio_audio_records', 'owner_id'],
   ['mio_audio_creation_outbox', 'owner_id'],
+  ['mio_audio_asset_outbox', 'owner_id'],
 ];
 
 export function accountDeletionDomainNames(

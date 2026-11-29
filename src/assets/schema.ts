@@ -2,6 +2,11 @@ import { storageSchemaSQL, checkStorageSchema } from './storage-schema.ts';
 import type { Pool } from 'pg';
 import { accountClosureSchemaSQL } from '../account-deletion/domain-schema.ts';
 import { assetGcSchemaSQL, checkAssetGcSchema } from './gc-schema.ts';
+import { assetLibrarySchemaSQL, checkAssetLibrarySchema } from '../asset-library/schema.ts';
+import {
+  personalLibrarySchemaSQL,
+  checkPersonalLibrarySchema,
+} from '../personal-library/schema.ts';
 
 /** User media metadata is separate from authentication and DSH session storage. */
 export const assetSchemaSQL = `
@@ -36,11 +41,15 @@ ${accountClosureSchemaSQL([
   ['mio_storage_usage', 'owner_id'],
   ['mio_storage_objects', 'owner_id'],
 ])}
-${assetGcSchemaSQL}`;
+${assetGcSchemaSQL}
+${assetLibrarySchemaSQL}
+${personalLibrarySchemaSQL}`;
 
 export async function checkAssetSchema(database: Pick<Pool, 'query'>): Promise<void> {
   await checkStorageSchema(database);
   await checkAssetGcSchema(database);
+  await checkAssetLibrarySchema(database);
+  await checkPersonalLibrarySchema(database);
   const result = await database.query(
     'SELECT id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,lease_id,lease_until,created_at,expires_at,staging_deleted_at FROM mio_assets LIMIT 0',
   );

@@ -568,11 +568,24 @@ export class ConversationStore {
   async storageConversations(owner: string) {
     this.assertActive();
     return (
-      await this.pool.query<{ id: string; dsh_session_id: string }>(
-        "SELECT id,dsh_session_id FROM mio_conversations WHERE owner_id=$1 AND state='ready' ORDER BY id",
+      await this.pool.query<{ id: string; dsh_session_id: string; state: Conversation['state'] }>(
+        `SELECT id,dsh_session_id,state FROM mio_conversations WHERE owner_id=$1 AND archived_at IS NULL
+         AND (state='ready' OR (state='creating' AND forked_from_conversation_id IS NOT NULL)) ORDER BY id`,
         [owner],
       )
     ).rows;
+  }
+  /** Frozen user-authorized clone samples remain references even when absent from tool arguments. */
+  async storageAudioSampleIds(owner: string, id: string): Promise<string[]> {
+    this.assertActive();
+    const { rows } = await this.pool.query<{ asset_id: string }>(
+      `SELECT DISTINCT r.audio_context#>>'{sample,assetId}' AS asset_id
+       FROM mio_conversation_requests r JOIN mio_conversations c ON c.id=r.conversation_id
+       WHERE c.owner_id=$1 AND c.id=$2 AND c.archived_at IS NULL
+         AND r.audio_context#>>'{sample,assetId}' IS NOT NULL`,
+      [owner, id],
+    );
+    return rows.map((row) => row.asset_id);
   }
   async snapshot(actor: Principal, id: string): Promise<ConversationSnapshot> {
     this.assertActive();

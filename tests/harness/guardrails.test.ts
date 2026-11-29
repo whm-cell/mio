@@ -162,6 +162,29 @@ it.each([
   ['src/assets/schema.ts', 0],
   ['src/assets/service.ts', 1],
   ['src/assets-extra/store.ts', 1],
+  ['src/asset-library/schema.ts', 0],
+  ['src/asset-library/store.ts', 0],
+  ['src/asset-library/history-store.ts', 0],
+  ['src/asset-library/history.ts', 0],
+  ['src/asset-library/references.ts', 0],
+  ['src/asset-library/http.ts', 1],
+  ['src/asset-library/service.ts', 1],
+  ['src/asset-library/store-extra.ts', 1],
+  ['src/asset-library-extra/store.ts', 1],
+  ['src/personal-library/schema.ts', 0],
+  ['src/personal-library/store.ts', 0],
+  ['src/personal-library/listing.ts', 0],
+  ['src/personal-library/tree.ts', 0],
+  ['src/personal-library/operations.ts', 0],
+  ['src/personal-library/saves.ts', 0],
+  ['src/personal-library/upload-store.ts', 0],
+  ['src/personal-library/upload-store-extra.ts', 1],
+  ['src/personal-library/upload-media.ts', 1],
+  ['src/personal-library/uploads.ts', 1],
+  ['src/personal-library/http.ts', 1],
+  ['src/personal-library/contracts.ts', 1],
+  ['src/personal-library/store-extra.ts', 1],
+  ['src/personal-library-extra/store.ts', 1],
   ['src/compute/transcode/store.ts', 0],
   ['src/compute/store.ts', 1],
   ['src/compute/schema.ts', 0],
@@ -215,6 +238,29 @@ it.each([
   ['src/assets/store.ts', 'database-alias', 'pg', 0],
   ['src/assets/store.ts', 'pg', 'better-auth', 1],
   ['src/assets/service.ts', 'database-alias', 'pg', 1],
+  ['src/asset-library/store.ts', 'database-alias', 'pg', 0],
+  ['src/asset-library/schema.ts', 'database-alias', 'pg', 0],
+  ['src/asset-library/history-store.ts', 'database-alias', 'pg', 0],
+  ['src/asset-library/history.ts', 'database-alias', 'pg', 0],
+  ['src/asset-library/references.ts', 'database-alias', 'pg', 0],
+  ['src/asset-library/store.ts', 'pg', 'better-auth', 1],
+  ['src/asset-library/http.ts', 'database-alias', 'pg', 1],
+  ['src/asset-library/service.ts', 'database-alias', 'pg', 1],
+  ['src/asset-library/store-extra.ts', 'database-alias', 'pg', 1],
+  ['src/personal-library/store.ts', 'database-alias', 'pg', 0],
+  ['src/personal-library/schema.ts', 'database-alias', 'pg', 0],
+  ['src/personal-library/listing.ts', 'database-alias', 'pg', 0],
+  ['src/personal-library/tree.ts', 'database-alias', 'pg', 0],
+  ['src/personal-library/operations.ts', 'database-alias', 'pg', 0],
+  ['src/personal-library/saves.ts', 'database-alias', 'pg', 0],
+  ['src/personal-library/upload-store.ts', 'database-alias', 'pg', 0],
+  ['src/personal-library/upload-store.ts', 'pg', 'better-auth', 1],
+  ['src/personal-library/uploads.ts', 'database-alias', 'pg', 1],
+  ['src/personal-library/upload-media.ts', 'database-alias', 'pg', 1],
+  ['src/personal-library/upload-store-extra.ts', 'database-alias', 'pg', 1],
+  ['src/personal-library/store.ts', 'pg', 'better-auth', 1],
+  ['src/personal-library/http.ts', 'database-alias', 'pg', 1],
+  ['src/personal-library/store-extra.ts', 'database-alias', 'pg', 1],
   ['src/compute/transcode/store.ts', 'database-alias', 'pg', 0],
   ['src/compute/transcode/store.ts', 'pg', 'better-auth', 1],
   ['src/compute/transcode/service.ts', 'database-alias', 'pg', 1],
@@ -815,6 +861,26 @@ it('keeps service tooling access to generation contracts exact in the checked-in
     await writeFile(join(root, cutover), "import '../../" + path + "';");
     const forbidden = await check(root);
     expect(forbidden.output).toContain('DEVELOPMENT_DEPENDENCY ' + cutover + ': ' + path);
+  }
+});
+
+it('allows the exact audio outbox bridge for preview import tooling without opening adjacent business modules', async () => {
+  const importer = 'scripts/service/voice-preview-migration.ts';
+  const root = await fixture({
+    [importer]: "import '../../src/audio/jobs/asset-outbox.ts';",
+    'src/audio/jobs/asset-outbox.ts': 'export const bridge = 1;',
+    'src/audio/jobs/service.ts': 'export const service = 1;',
+    'src/audio/jobs/creation-outbox.ts': 'export const notifications = 1;',
+  });
+  const config = legacyHarness();
+  config.developmentDependencies = (await loadConfig(project)).developmentDependencies;
+  await writeFile(join(root, 'harness.config.json'), JSON.stringify(config));
+  const allowed = await check(root);
+  expect(allowed.status, allowed.output).toBe(0);
+  for (const path of ['src/audio/jobs/service.ts', 'src/audio/jobs/creation-outbox.ts']) {
+    await writeFile(join(root, importer), "import '../../" + path + "';");
+    const forbidden = await check(root);
+    expect(forbidden.output).toContain('DEVELOPMENT_DEPENDENCY ' + importer + ': ' + path);
   }
 });
 

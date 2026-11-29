@@ -1,0 +1,158 @@
+import { createId } from '@mio/foundation/identifiers';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { DramaError } from './contracts.ts';
+import type { CopyInput, CopySnapshot, EpisodeRow, OperationRow } from './contracts.ts';
+import type { DramaDatabase } from './database.ts';
+import { checkRevision, episodeColumns } from './database.ts';
+import { insertProject } from './projects.ts';
+import {
+  businessAssetReferences,
+  businessHolderType,
+  replaceAssetHolders,
+} from '../asset-library/references.ts';
+
+const operationColumns = `id,project_id AS "projectId",state,error_code AS "errorCode"`;
+
+/** Durable, local-only copy. No generation job, physical object copy or history registration. */
+export class CopyStore {
+  private readonly db: DramaDatabase;
+  constructor(db: DramaDatabase) {
+    this.db = db;
+  }
+
+  create(ownerId: string, projectId: string, input: CopyInput) {
+    return this.db.write(ownerId, (client) =>
+      this.db.replay(client, ownerId, `copy:${projectId}`, input.requestId, input, async () => {
+        const project = await this.db.project(client, ownerId, projectId, true);
+        checkRevision(project.revision, input.baseRevision);
+        const workspace = await this.db.workspace(client, projectId);
+        const episodes = (
+          await client.query<EpisodeRow>(
+            `SELECT ${episodeColumns} FROM mio_drama_episodes WHERE project_id=$1 ORDER BY episode_number,id`,
+            [projectId],
+          )
+        ).rows;
+        const targetId = createId();
+        const episodeIds = new Map(episodes.map((episode) => [episode.id, createId()]));
+        const references = await businessAssetReferences(client, ownerId, {
+          type: 'drama_project',
+          id: projectId,
+        });
+        const snapshot: CopySnapshot = {
+          project: { ...project, id: targetId, name: input.name ?? project.name },
+          workspace,
+          episodes: episodes.map((episode) => ({
+            ...episode,
+            id: episodeIds.get(episode.id)!,
+            projectId: targetId,
+          })),
+          references: references.map((reference) => {
+            const parts = reference.positionId.split('/');
+            if (parts[0] === 'episode') parts[1] = episodeIds.get(parts[1]!)!;
+            return { ...reference, positionId: parts.join('/') };
+          }),
+        };
+        // Reserve the frozen media now: editing the source before the worker runs cannot orphan it.
+        const holds = new Map<string, string[]>();
+        for (const reference of snapshot.references) {
+          const assetIds = holds.get(reference.positionId) ?? [];
+          assetIds.push(reference.assetId);
+          holds.set(reference.positionId, assetIds);
+        }
+        await replaceAssetHolders(
+          client,
+          ownerId,
+          [...holds].map(([positionId, assetIds]) => ({
+            type: businessHolderType({ type: 'drama_project', id: targetId }),
+            id: positionId,
+            assetIds,
+          })),
+        );
+        return (
+          await client.query<OperationRow>(
+            `INSERT INTO mio_drama_operations(owner_id,source_project_id,project_id,snapshot)
+        VALUES($1,$2,$3,$4) RETURNING ${operationColumns}`,
+            [ownerId, projectId, targetId, JSON.stringify(snapshot)],
+          )
+        ).rows[0]!;
+      }),
+    );
+  }
+
+  async get(ownerId: string, id: string): Promise<OperationRow> {
+    const row = (
+      await this.db.pool.query<OperationRow>(
+        `SELECT ${operationColumns} FROM mio_drama_operations WHERE owner_id=$1 AND id=$2`,
+        [ownerId, id],
+      )
+    ).rows[0];
+    if (!row) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'OPERATION_NOT_FOUND');
+    return row;
+  }
+
+  async round(): Promise<void> {
+    const pending = await this.db.pool.query<{ id: string; ownerId: string }>(
+      `SELECT o.id,o.owner_id AS "ownerId" FROM mio_drama_operations o
+       WHERE o.state='pending' AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=o.owner_id)
+       ORDER BY o.created_at,o.id LIMIT 20`,
+    );
+    for (const item of pending.rows) await this.finish(item.ownerId, item.id);
+  }
+
+  private finish(ownerId: string, id: string) {
+    return this.db.write(ownerId, async (client) => {
+      const row = (
+        await client.query<OperationRow & { snapshot: CopySnapshot; sourceId: string }>(
+          `SELECT ${operationColumns},snapshot,source_project_id AS "sourceId"
+        FROM mio_drama_operations WHERE owner_id=$1 AND id=$2 AND state='pending' FOR UPDATE`,
+          [ownerId, id],
+        )
+      ).rows[0];
+      if (!row) return;
+      const source = await this.db.project(client, ownerId, row.sourceId);
+      const snapshot = row.snapshot;
+      if (source.status === 'archived') {
+        const positions = [
+          ...new Set(snapshot.references.map((reference) => reference.positionId)),
+        ];
+        await replaceAssetHolders(
+          client,
+          ownerId,
+          positions.map((positionId) => ({
+            type: businessHolderType({ type: 'drama_project', id: row.projectId }),
+            id: positionId,
+            assetIds: [],
+          })),
+        );
+        await client.query(
+          "UPDATE mio_drama_operations SET state='failed',error_code='PROJECT_ARCHIVED',snapshot='{}' WHERE id=$1",
+          [id],
+        );
+        return;
+      }
+      await insertProject(client, ownerId, snapshot.project, row.projectId);
+      await client.query(
+        `INSERT INTO mio_drama_script_workspaces(project_id,owner_id,stage,text)
+        VALUES($1,$2,$3,$4)`,
+        [
+          row.projectId,
+          ownerId,
+          snapshot.workspace.stage === 'dialogue' ? 'draft' : snapshot.workspace.stage,
+          snapshot.workspace.text,
+        ],
+      );
+      if (snapshot.episodes.length > 0)
+        await client.query(
+          `INSERT INTO mio_drama_episodes(id,owner_id,project_id,episode_number,title,summary,text,item_id,status)
+        SELECT e.id,$1,$2,e."episodeNumber",e.title,e.summary,e.text,e."itemId",
+          CASE WHEN e.status='editing' THEN 'storyboarded' ELSE e.status END
+        FROM jsonb_to_recordset($3::jsonb) AS e(id uuid,"episodeNumber" integer,title text,summary text,text text,"itemId" uuid,status text)`,
+          [ownerId, row.projectId, JSON.stringify(snapshot.episodes)],
+        );
+      await client.query(
+        "UPDATE mio_drama_operations SET state='succeeded',snapshot='{}' WHERE id=$1",
+        [id],
+      );
+    });
+  }
+}

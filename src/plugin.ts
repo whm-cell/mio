@@ -1,3 +1,8 @@
+import { createDramaStore } from './drama/store.ts';
+import { createDramaService } from './drama/service.ts';
+import { createDramaHandler } from './drama/http.ts';
+import { DramaError } from './drama/contracts.ts';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createAccountDeletionRuntime } from './account-deletion/runtime.ts';
 import type { AccountDeletionRuntime } from './account-deletion/runtime.ts';
 import { reclaimDeletedMedia, reclaimDeletedTranscode } from './compute/deleted-results.ts';
@@ -242,6 +247,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   if (authConfig) {
     const deletionRef: { current?: AccountDeletionRuntime } = {};
     const closeDeletion = () => deletionRef.current?.close();
+    let drama: ReturnType<typeof createDramaService> | undefined;
+    const closeDrama = () => drama?.close();
     let videoAccountDrain: ((owner: string) => Promise<void>) | undefined;
     let admin: AdminService | undefined;
     let notifications: ReturnType<typeof createNotificationService> | undefined;
@@ -281,6 +288,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       ctx.effect(() => async () => {
         await closeMioResources(
           closeDeletion,
+          closeDrama,
           () => acquired.close(),
           () => redis?.close(),
         );
@@ -591,6 +599,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       // Both normal teardown and startup failure join the same drain before touching the pool.
       const closeProviders = () =>
         (providerClosing ??= closeMioResources(
+          closeDrama,
           closeAudioAssetDelivery,
           () => prompts?.close(),
           () => (ownedProviders ? ownedProviders.close() : store.close()),
@@ -1088,6 +1097,26 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           }
         },
       });
+    }
+    if (assetConfig) {
+      const store = await createDramaStore(assetConfig.databaseURL, async (ownerId, voiceRef) => {
+        if (!providers) throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VOICE_UNAVAILABLE');
+        const voice = await providers.voices.get(ownerId, voiceRef);
+        if (!voice.available || !voice.generationAvailable)
+          throw new DramaError(HTTP_STATUS.CONFLICT, 'VOICE_UNAVAILABLE');
+      });
+      if (store) {
+        const acquired = (drama = createDramaService(store));
+        ctx.effect(() => () => closeMioResources(closeDeletion, closeDrama));
+        const handler = createDramaHandler(acquired, auth.identity, authConfig.origins);
+        for (const path of [
+          '/api/v1/drama-projects',
+          '/api/v1/drama-episodes',
+          '/api/v1/drama-operations',
+          '/api/v1/visual-styles',
+        ])
+          ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path, handler }));
+      }
     }
     if (storage) {
       const sources: StorageHolderSource[] = [

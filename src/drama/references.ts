@@ -1,0 +1,66 @@
+import type { PoolClient } from 'pg';
+import { businessHolderType, replaceAssetHolders } from '../asset-library/references.ts';
+
+/** Stable positions, relative to one project. Episode-scoped positions always share this prefix. */
+export type DramaAssetPosition =
+  | { readonly kind: 'cover' }
+  | {
+      readonly kind:
+        | 'source'
+        | 'subject'
+        | 'shot-candidate'
+        | 'creation-form'
+        | 'shot-audio'
+        | 'composition'
+        | 'render'
+        | 'export';
+      readonly id: string;
+      readonly episodeId?: string;
+    };
+export interface DramaReference {
+  readonly position: DramaAssetPosition;
+  readonly assetIds: readonly string[];
+}
+function positionId(position: DramaAssetPosition): string {
+  if (position.kind === 'cover') return 'cover';
+  return `${position.episodeId === undefined ? '' : `episode/${position.episodeId}/`}${position.kind}/${position.id}`;
+}
+
+/** Asset ownership/readiness, GC exclusion and accounting belong exclusively to the library. */
+export function syncDramaReferences(
+  client: PoolClient,
+  ownerId: string,
+  projectId: string,
+  references: readonly DramaReference[],
+): Promise<void> {
+  const type = businessHolderType({ type: 'drama_project', id: projectId });
+  return replaceAssetHolders(
+    client,
+    ownerId,
+    references.map((reference) => ({
+      type,
+      id: positionId(reference.position),
+      assetIds: reference.assetIds,
+    })),
+  );
+}
+
+/** The caller holds the project lock. Releasing an episode never touches another episode or cover. */
+export async function releaseEpisodeReferences(
+  client: PoolClient,
+  ownerId: string,
+  projectId: string,
+  episodeId: string,
+): Promise<void> {
+  const type = businessHolderType({ type: 'drama_project', id: projectId });
+  const positions = await client.query<{ id: string }>(
+    `SELECT DISTINCT holder_id AS id FROM mio_asset_holders
+    WHERE owner_id=$1 AND holder_type=$2 AND holder_id LIKE $3`,
+    [ownerId, type, `episode/${episodeId}/%`],
+  );
+  await replaceAssetHolders(
+    client,
+    ownerId,
+    positions.rows.map(({ id }) => ({ type, id, assetIds: [] })),
+  );
+}

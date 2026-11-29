@@ -171,6 +171,15 @@ it.each([
   ['src/asset-library/service.ts', 1],
   ['src/asset-library/store-extra.ts', 1],
   ['src/asset-library-extra/store.ts', 1],
+  ['src/drama/schema.ts', 0],
+  ['src/drama/store.ts', 0],
+  ['src/drama/database.ts', 0],
+  ['src/drama/projects.ts', 0],
+  ['src/drama/references.ts', 0],
+  ['src/drama/http.ts', 1],
+  ['src/drama/service.ts', 1],
+  ['src/drama/store-extra.ts', 1],
+  ['src/drama-extra/store.ts', 1],
   ['src/personal-library/schema.ts', 0],
   ['src/personal-library/store.ts', 0],
   ['src/personal-library/listing.ts', 0],
@@ -247,6 +256,15 @@ it.each([
   ['src/asset-library/http.ts', 'database-alias', 'pg', 1],
   ['src/asset-library/service.ts', 'database-alias', 'pg', 1],
   ['src/asset-library/store-extra.ts', 'database-alias', 'pg', 1],
+  ['src/drama/store.ts', 'database-alias', 'pg', 0],
+  ['src/drama/schema.ts', 'database-alias', 'pg', 0],
+  ['src/drama/database.ts', 'database-alias', 'pg', 0],
+  ['src/drama/projects.ts', 'database-alias', 'pg', 0],
+  ['src/drama/references.ts', 'database-alias', 'pg', 0],
+  ['src/drama/store.ts', 'pg', 'better-auth', 1],
+  ['src/drama/http.ts', 'database-alias', 'pg', 1],
+  ['src/drama/service.ts', 'database-alias', 'pg', 1],
+  ['src/drama-extra/store.ts', 'database-alias', 'pg', 1],
   ['src/personal-library/store.ts', 'database-alias', 'pg', 0],
   ['src/personal-library/schema.ts', 'database-alias', 'pg', 0],
   ['src/personal-library/listing.ts', 'database-alias', 'pg', 0],
@@ -862,6 +880,22 @@ it('keeps service tooling access to generation contracts exact in the checked-in
     const forbidden = await check(root);
     expect(forbidden.output).toContain('DEVELOPMENT_DEPENDENCY ' + cutover + ': ' + path);
   }
+});
+
+it('keeps drama migration imports limited to the checked-in schema edge', async () => {
+  const importer = 'scripts/service/migrate-drama.ts';
+  const root = await fixture({
+    [importer]: "import '../../src/drama/schema.ts';",
+    'src/drama/schema.ts': 'export const schema = 1;',
+    'src/drama/store.ts': 'export const store = 1;',
+  });
+  const config = legacyHarness();
+  config.developmentDependencies = (await loadConfig(project)).developmentDependencies;
+  await writeFile(join(root, 'harness.config.json'), JSON.stringify(config));
+  const allowed = await check(root);
+  expect(allowed.status, allowed.output).toBe(0);
+  await writeFile(join(root, importer), "import '../../src/drama/store.ts';");
+  expect((await check(root)).output).toContain('DEVELOPMENT_DEPENDENCY ' + importer);
 });
 
 it('allows the exact audio outbox bridge for preview import tooling without opening adjacent business modules', async () => {

@@ -1,0 +1,248 @@
+import { spawnSync } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { Context } from '@deepseek-ai/cordis';
+import Tools from '@deepseek-ai/dsh-tools';
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import WebServer from '@deepseek-ai/dsh-host-webserver';
+import { Pool } from 'pg';
+import { expect, vi } from 'vitest';
+import * as Mio from '../../src/plugin.ts';
+import * as Cos from '../../src/integrations/cos.ts';
+import * as Providers from '../../src/providers/service.ts';
+import * as Drama from '../../src/drama/service.ts';
+import { providerSchemaSQL } from '../../src/providers/schema.ts';
+import { createProviderStore } from '../../src/providers/store.ts';
+import { makeAudioRouteFixture } from '../providers/fixtures/onelink-audio-route.ts';
+import { authDatabase } from '../support/auth-database.ts';
+import { registerAssetHistory } from '../../src/asset-library/history.ts';
+import { transaction } from '../../src/generations/transaction.ts';
+
+/** Real plugin, auth, media PostgreSQL and HTTP; COS/provider transports are counted substitutes. */
+export async function dramaFixture() {
+  const database = await authDatabase();
+  const pool = new Pool({ connectionString: database.url });
+  const ctx = new Context();
+  let plugin: ReturnType<Context['plugin']> | undefined;
+  const objects = {
+    uploadUrl: vi.fn(() => {
+      throw new Error('unexpected upload');
+    }),
+    originalUrl: vi.fn((key: string) => `https://cos.invalid/${key}?inline`),
+    downloadUrl: vi.fn((key: string) => `https://cos.invalid/${key}?attachment`),
+    head: vi.fn(async () => {
+      throw new Error('unexpected object read');
+    }),
+    copy: vi.fn(async () => {
+      throw new Error('unexpected physical copy');
+    }),
+    delete: vi.fn(async () => {}),
+    archiveAccountDeletion: vi.fn(async () => {}),
+  };
+  const close = async () => {
+    try {
+      await ctx.fiber.dispose();
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      await pool.end();
+      await database.close();
+    }
+  };
+  try {
+    await ctx.plugin(SystemPrompt);
+    await ctx.plugin(Tools);
+    await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 });
+    const origin = ctx.webServer.getOrigin();
+    for (const key of [
+      'MIO_PROVIDERS_DATABASE_URL',
+      'MIO_PROVIDERS_MASTER_KEY',
+      'MIO_PROVIDERS_MASTER_KEY_ID',
+      'MIO_COMPUTE_ENABLED',
+      'MIO_GENERATIONS_ENABLED',
+      'MIO_MATERIALS_ENABLED',
+      'MIO_CONVERSATIONS_DATABASE_URL',
+      'MIO_ADMIN_ENABLED',
+      'MIO_NOTIFICATIONS_ENABLED',
+      'MIO_AUTH_SMS_ENABLED',
+      'MIO_AUTH_WECHAT_ENABLED',
+      'MIO_COS_SESSION_TOKEN',
+      'MIO_ASSETS_GC_DELETE_ENABLED',
+    ])
+      vi.stubEnv(key, undefined);
+    for (const [key, value] of Object.entries({
+      MIO_API_TOKEN: randomBytes(32).toString('hex'),
+      MIO_AUTH_DATABASE_URL: database.url,
+      MIO_AUTH_BASE_URL: origin,
+      MIO_AUTH_SECRET: randomBytes(40).toString('hex'),
+      MIO_AUTH_RATE_LIMIT_BACKEND: 'database',
+      MIO_AUTH_ALLOWED_ORIGINS: JSON.stringify([origin]),
+      MIO_ASSETS_DATABASE_URL: database.url,
+      MIO_COS_BUCKET: 'mio-test-1234567890',
+      MIO_COS_REGION: 'ap-shanghai',
+      MIO_COS_SECRET_ID: 'fixture',
+      MIO_COS_SECRET_KEY: 'fixture',
+    }))
+      vi.stubEnv(key, value);
+    for (const name of ['auth', 'assets', 'drama', 'drama']) {
+      const result = spawnSync(
+        process.execPath,
+        [`scripts/service/migrate-${name}.ts`, '--apply'],
+        { encoding: 'utf8', timeout: 30000 },
+      );
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+    }
+    await pool.query(providerSchemaSQL);
+    const providerConfig = {
+      databaseURL: database.url,
+      masterKey: randomBytes(32),
+      masterKeyId: 'drama-voice-fixture',
+    };
+    const providerTransport = vi.fn(async () => {
+      throw new Error('unexpected provider request');
+    });
+    const createProviders = Providers.createProviderService;
+    vi.spyOn(Providers, 'createProviderService').mockImplementation((store, config) =>
+      createProviders(store, config, providerTransport),
+    );
+    vi.stubEnv('MIO_PROVIDERS_DATABASE_URL', database.url);
+    vi.stubEnv('MIO_PROVIDERS_MASTER_KEY', providerConfig.masterKey.toString('base64'));
+    vi.stubEnv('MIO_PROVIDERS_MASTER_KEY_ID', providerConfig.masterKeyId);
+    vi.spyOn(Cos, 'createCosStorage').mockReturnValue(objects);
+    let drama: ReturnType<typeof Drama.createDramaService>;
+    let dramaStore: Parameters<typeof Drama.createDramaService>[0];
+    const createDrama = Drama.createDramaService;
+    vi.spyOn(Drama, 'createDramaService').mockImplementation((store) => {
+      dramaStore = store;
+      drama = createDrama(store);
+      return drama;
+    });
+    const load = async () => {
+      plugin = ctx.plugin(Mio, { tokenEnv: 'MIO_API_TOKEN', allowedOrigins: [] });
+      await plugin;
+    };
+    await load();
+    const api = (
+      path: string,
+      body?: unknown,
+      cookie = '',
+      method = body === undefined ? 'GET' : 'POST',
+      extra: Record<string, string> = {},
+    ) =>
+      fetch(origin + path, {
+        method,
+        headers: {
+          origin,
+          cookie,
+          ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+          ...extra,
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+    const register = async () => {
+      const response = await api('/api/auth/sign-up/email', {
+        name: 'Fixture',
+        email: `${randomUUID()}@example.test`,
+        password: 'drama-test-password-2026',
+      });
+      expect(response.status, await response.clone().text()).toBe(200);
+      const cookie = response.headers
+        .getSetCookie()
+        .map((value) => value.split(';')[0])
+        .join('; ');
+      const identity = await api('/api/v1/me', undefined, cookie);
+      expect(identity.status).toBe(200);
+      return { cookie, userId: ((await identity.json()) as { userId: string }).userId };
+    };
+    const owner = await register(),
+      other = await register();
+    async function asset(ownerId = owner.userId, state = 'ready') {
+      const id = randomUUID();
+      await pool.query(
+        `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at,staging_deleted_at)
+        VALUES($1,$2,'cover.png','image/png',42,$3,$4,$5,now()+interval '1 day',now())`,
+        [id, ownerId, `mio/staging/${id}`, state === 'ready' ? `mio/raw/${id}` : null, state],
+      );
+      return id;
+    }
+    async function history(assetId: string) {
+      return transaction(pool, (client) =>
+        registerAssetHistory(client, {
+          ownerId: owner.userId,
+          producerKind: 'image',
+          businessTaskId: randomUUID(),
+          outputIndex: 0,
+          assetId,
+          mediaType: 'image',
+          completedAt: '2026-11-28T12:00:00Z',
+          outputKind: 'generation',
+          displayPrompt: '封面',
+          transcript: null,
+          sourceLabel: '生图',
+          sourceSnapshot: { name: '封面' },
+          width: 100,
+          height: 200,
+          durationSeconds: null,
+        }),
+      );
+    }
+    async function voice(ownerId = owner.userId) {
+      const store = await createProviderStore(providerConfig);
+      const modelId = `drama-voice-${randomUUID()}`;
+      const service = createProviders(store, providerConfig, async () =>
+        Response.json({ data: [{ id: modelId }] }),
+      );
+      try {
+        const actor = { userId: ownerId, sessionId: 'voice-setup' };
+        await service.save(actor, 0, 'synthetic-drama-key');
+        await service.discover(actor);
+        await store.importRoutes([
+          makeAudioRouteFixture(modelId),
+          makeAudioRouteFixture(modelId, 'audio.voices.list'),
+        ]);
+        const providerId = (
+          await pool.query<{ id: string }>(
+            'SELECT id FROM mio_provider_configs WHERE owner_id=$1',
+            [ownerId],
+          )
+        ).rows[0]!.id;
+        return (
+          await pool.query<{ id: string }>(
+            `INSERT INTO mio_provider_voices(provider_id,source,upstream_id,name,descriptions,seen_seq)
+          VALUES($1,'system',$2,'旁白','[]',1) RETURNING id`,
+            [providerId, randomUUID()],
+          )
+        ).rows[0]!.id;
+      } finally {
+        await service.close();
+      }
+    }
+    return {
+      database,
+      voice,
+      providerTransport,
+      pool,
+      ctx,
+      origin,
+      objects,
+      api,
+      owner,
+      other,
+      register,
+      asset,
+      history,
+      close,
+      async pauseCopies() {
+        const held = vi.spyOn(dramaStore.copies, 'round').mockResolvedValue();
+        await drama.run(async () => {});
+        return () => held.mockRestore();
+      },
+      async reload() {
+        await plugin!.dispose();
+        await load();
+      },
+    };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}

@@ -1,3 +1,4 @@
+import { deleteDramaAccount } from '../drama/account-deletion.ts';
 import { createLogger } from '@mio/foundation/logging';
 import type { Authentication } from '../auth/service.ts';
 import type { ConversationService } from '../conversations/service.ts';
@@ -227,6 +228,11 @@ export async function createAccountDeletionRuntime(options: RuntimeOptions) {
       steps.push({
         name: 'creation-logs',
         run: (job) => deleteCreationLogAccount(media!, job.user_id),
+      });
+    if (media && tables.has('mio_drama_projects'))
+      steps.push({
+        name: 'drama',
+        run: (job) => deleteDramaAccount(media!, job.user_id),
       });
     steps.push({ name: 'auth', run: (job) => options.auth.cleanupDeletedAccount(job.user_id) });
     if (media && gc) {

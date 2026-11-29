@@ -1,6 +1,12 @@
 import type { Pool } from 'pg';
 
 export const accountClosureTables: readonly (readonly [string, string, string?])[] = [
+  ['mio_drama_projects', 'owner_id'],
+  ['mio_drama_episodes', 'owner_id'],
+  ['mio_drama_script_workspaces', 'owner_id'],
+  ['mio_drama_requests', 'owner_id'],
+  ['mio_drama_operations', 'owner_id'],
+  ['mio_visual_styles', 'owner_id'],
   ['mio_assets', 'owner_id'],
   ['mio_asset_derivative_intents', 'owner_id'],
   ['mio_asset_holders', 'owner_id'],
@@ -53,6 +59,7 @@ export function accountDeletionDomainNames(
   mediaTables: ReadonlySet<string>,
 ) {
   const media = [
+    ['mio_drama_projects', 'drama'],
     ['mio_assets', 'assets'],
     ['mio_image_jobs', 'generations'],
     ['mio_video_jobs', 'generations'],

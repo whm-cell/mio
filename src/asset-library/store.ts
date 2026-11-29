@@ -4,6 +4,7 @@ import { checkAssetSchema } from '../assets/schema.ts';
 import type { ResolveInput } from './contracts.ts';
 import { businessHolderType } from './references.ts';
 import { HistoryStore } from './history-store.ts';
+import { PersonalLibraryStore } from '../personal-library/store.ts';
 
 const log = createLogger('app', 'asset-library');
 export interface ResolvableAsset {
@@ -33,12 +34,14 @@ export interface AssetDerivative {
 /** Optional installed consumers are discovered once, never created by startup or read requests. */
 export class AssetLibraryStore {
   readonly history: HistoryStore;
+  readonly personal: PersonalLibraryStore;
   private readonly pool: Pool;
   private readonly materials: boolean;
   private readonly derivatives: boolean;
   constructor(pool: Pool, installed: { materials: boolean; derivatives: boolean }) {
     this.pool = pool;
     this.history = new HistoryStore(pool);
+    this.personal = new PersonalLibraryStore(pool);
     this.materials = installed.materials;
     this.derivatives = installed.derivatives;
   }
@@ -65,8 +68,10 @@ export class AssetLibraryStore {
            SELECT 1 FROM mio_asset_holders r WHERE r.owner_id=a.owner_id AND r.asset_id=a.id AND r.holder_type=$3
          ) ELSE (EXISTS(SELECT 1 FROM mio_asset_history visible WHERE visible.owner_id=a.owner_id
            AND visible.asset_id=a.id AND visible.state='active')
-           OR EXISTS(SELECT 1 FROM mio_asset_holders library WHERE library.owner_id=a.owner_id
-             AND library.asset_id=a.id AND library.holder_type='library_item') ${materialAccess}) END`,
+           OR EXISTS(SELECT 1 FROM mio_personal_items item
+             JOIN mio_asset_holders library ON library.owner_id=item.owner_id AND library.asset_id=item.asset_id
+               AND library.holder_type='personal_item' AND library.holder_id=item.id::text
+             WHERE item.owner_id=a.owner_id AND item.asset_id=a.id AND item.state='active') ${materialAccess}) END`,
       [ownerId, input.assetIds, input.context === null ? null : businessHolderType(input.context)],
     );
     return rows;

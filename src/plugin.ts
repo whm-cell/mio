@@ -76,6 +76,7 @@ import { createAssetHandler } from './assets/http.ts';
 import { createAssetLibraryStore } from './asset-library/store.ts';
 import { createAssetLibraryService } from './asset-library/service.ts';
 import { createAssetLibraryHandler } from './asset-library/http.ts';
+import { createPersonalLibraryHandler } from './personal-library/http.ts';
 import { createCosStorage } from './integrations/cos.ts';
 import { readComputeConfig } from './compute/config.ts';
 import { createComputeStore } from './compute/transcode/store.ts';
@@ -425,6 +426,17 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             ctx.webServer.register({ kind: 'exact', path, handler: libraryHandler }),
           );
         }
+        ctx.effect(() =>
+          ctx.webServer.register({
+            kind: 'prefix',
+            path: '/api/v1/personal-library',
+            handler: createPersonalLibraryHandler(
+              libraryStore.personal,
+              auth.identity,
+              authConfig.origins,
+            ),
+          }),
+        );
         ctx.effect(() =>
           ctx.webServer.register({
             kind: 'prefix',

@@ -10,6 +10,8 @@ export const accountClosureTables: readonly (readonly [string, string, string?])
   ['mio_recycle_members', 'owner_id'],
   ['mio_asset_library_requests', 'owner_id'],
   ['mio_audio_asset_receipts', 'owner_id'],
+  ['mio_personal_folders', 'owner_id'],
+  ['mio_personal_items', 'owner_id'],
   ['mio_storage_usage', 'owner_id'],
   ['mio_storage_objects', 'owner_id'],
   ['mio_image_jobs', 'owner_id'],

@@ -5,6 +5,20 @@ export function releaseDeletedAccountHolds(store: AccountDomainStore, owner: str
   return store.batch(owner, 'asset-holds', async (client) => {
     // Children first; deleting a batch must not cascade beyond the per-table batch bound.
     await client.query(
+      `DELETE FROM mio_personal_items WHERE ctid IN
+        (SELECT ctid FROM mio_personal_items WHERE owner_id=$1 LIMIT 100)`,
+      [owner],
+    );
+    // A pass removes leaves only, including recycled descendants with independent open batches.
+    await client.query(
+      `DELETE FROM mio_personal_folders WHERE id IN
+        (SELECT f.id FROM mio_personal_folders f WHERE f.owner_id=$1
+          AND NOT EXISTS(SELECT 1 FROM mio_personal_folders c WHERE c.owner_id=f.owner_id AND c.parent_id=f.id)
+          AND NOT EXISTS(SELECT 1 FROM mio_personal_items i WHERE i.owner_id=f.owner_id AND i.folder_id=f.id)
+          ORDER BY f.id LIMIT 100)`,
+      [owner],
+    );
+    await client.query(
       `DELETE FROM mio_asset_history WHERE ctid IN
         (SELECT ctid FROM mio_asset_history WHERE owner_id=$1 LIMIT 100)`,
       [owner],
@@ -18,6 +32,8 @@ export function releaseDeletedAccountHolds(store: AccountDomainStore, owner: str
       `DELETE FROM mio_recycle_batches b WHERE b.id IN
         (SELECT id FROM mio_recycle_batches b WHERE b.owner_id=$1
           AND NOT EXISTS(SELECT 1 FROM mio_asset_history h WHERE h.owner_id=b.owner_id AND h.recycle_batch_id=b.id)
+          AND NOT EXISTS(SELECT 1 FROM mio_personal_items i WHERE i.owner_id=b.owner_id AND i.recycle_batch_id=b.id)
+          AND NOT EXISTS(SELECT 1 FROM mio_personal_folders f WHERE f.owner_id=b.owner_id AND f.recycle_batch_id=b.id)
           AND NOT EXISTS(SELECT 1 FROM mio_recycle_members m WHERE m.owner_id=b.owner_id AND m.batch_id=b.id)
           ORDER BY id LIMIT 100)`,
       [owner],
@@ -47,6 +63,8 @@ export function releaseDeletedAccountHolds(store: AccountDomainStore, owner: str
         await client.query<{ count: string }>(
           `SELECT (SELECT count(*) FROM mio_asset_holders WHERE owner_id=$1)
             +(SELECT count(*) FROM mio_asset_history WHERE owner_id=$1)
+            +(SELECT count(*) FROM mio_personal_items WHERE owner_id=$1)
+            +(SELECT count(*) FROM mio_personal_folders WHERE owner_id=$1)
             +(SELECT count(*) FROM mio_recycle_members WHERE owner_id=$1)
             +(SELECT count(*) FROM mio_recycle_batches WHERE owner_id=$1)
             +(SELECT count(*) FROM mio_asset_name_counters WHERE owner_id=$1)

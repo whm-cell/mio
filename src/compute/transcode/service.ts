@@ -249,7 +249,12 @@ export function createComputeService(
           const signal = objectReadSignal();
           object = await waitForObjectHead(() => objects.head(input.raw_key, signal), signal);
           signal.throwIfAborted();
-        } catch {
+        } catch (error) {
+          if (
+            (error as { statusCode?: number } | null)?.statusCode === HTTP_STATUS.NOT_FOUND &&
+            (await store.assetKeyUnavailable(actor.userId, input.raw_key))
+          )
+            throw new ComputeError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
           throw new ComputeError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_STORAGE_UNAVAILABLE');
         }
         const size = Number(input.size_bytes);

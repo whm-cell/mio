@@ -14,6 +14,7 @@ import { checkComputeSchema } from '../schema.ts';
 import { ComputeError } from '../errors.ts';
 import { checkComputeCapacity, lockComputeCapacity } from '../capacity.ts';
 import { computeTransaction } from '../database.ts';
+import { isAssetGcUnavailable } from '../../assets/gc.ts';
 import { registerAssetHistory } from '../../asset-library/history.ts';
 import {
   handoffAssetBootstrap,
@@ -88,6 +89,10 @@ export class ComputeStore {
       )
     ).rows[0];
   }
+  assetKeyUnavailable(owner: string, key: string): Promise<boolean> {
+    return isAssetGcUnavailable(this.pool, owner, key);
+  }
+
   async input(
     owner: string,
     id: string,

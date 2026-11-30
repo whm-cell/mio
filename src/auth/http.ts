@@ -21,6 +21,7 @@ type AvatarAssetVerifier = (
 interface AvatarCallbacks {
   accountDeleted?: (userId: string, finalizedAt: string) => void;
   avatarChanged?: (userId: string) => Promise<void>;
+  avatarProtect?: (userId: string, assetId: string) => Promise<void>;
   avatarUrl?: (
     identity: { userId: string; sessionId: string },
     assetId: string,
@@ -188,7 +189,13 @@ async function handleProfileRequest(
     if (assetStatus === 'unavailable')
       return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
   }
-  const updated = await auth.updateProfile(identity.userId, patch);
+  let updated: ProfileRecord | null;
+  try {
+    updated = await auth.updateProfile(identity.userId, patch, callbacks.avatarProtect);
+  } catch (error) {
+    if (error instanceof HttpError) return fail(error.status, error.code);
+    throw error;
+  }
   if (!updated) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
   if (patch.avatarAssetId !== undefined) {
     // Auth commits independently. Background reconciliation recovers an unavailable media bridge.

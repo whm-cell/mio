@@ -158,8 +158,13 @@ export function createMediaService(
       const asset = byId.get(id)!;
       const size = Number(asset.size_bytes);
       const head = await waitForObjectHead(() => objects.head(asset.raw_key, signal), signal).catch(
-        () => {
+        async (error: unknown) => {
           signal.throwIfAborted();
+          if (
+            (error as { statusCode?: number } | null)?.statusCode === HTTP_STATUS.NOT_FOUND &&
+            (await store.assetKeyUnavailable(actor.userId, asset.raw_key))
+          )
+            throw new MediaError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
           throw new MediaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_STORAGE_UNAVAILABLE');
         },
       );

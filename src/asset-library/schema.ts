@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS mio_recycle_members (
   FOREIGN KEY(owner_id,batch_id) REFERENCES mio_recycle_batches(owner_id,id) ON DELETE CASCADE,
   FOREIGN KEY(owner_id,asset_id) REFERENCES mio_assets(owner_id,id)
 );
+CREATE INDEX IF NOT EXISTS mio_recycle_members_asset
+  ON mio_recycle_members(owner_id,asset_id,batch_id) WHERE asset_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS mio_asset_history (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(), owner_id text NOT NULL,
   history_seq bigint GENERATED ALWAYS AS IDENTITY UNIQUE,

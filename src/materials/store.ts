@@ -1,6 +1,7 @@
 import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
 import { createId } from '@mio/foundation/identifiers';
+import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createLogger } from '@mio/foundation/logging';
 import { MATERIAL_SYNC_LEASE_EXPIRED, MaterialError, observedMaterialStatus } from './contracts.ts';
@@ -17,7 +18,7 @@ import type { AccountCredentialSnapshot } from '../providers/contracts.ts';
 import { MaterialAuthStore, withMaterialTransaction } from './auth-store.ts';
 import { checkMaterialAuthSchema } from './auth-schema.ts';
 import { checkMaterialSchema } from './schema.ts';
-import { lockAssetOwner } from '../asset-library/references.ts';
+import { lockAssetBinding, lockAssetOwner } from '../asset-library/references.ts';
 import { assertVideoMaterialsIdle, videoMaterialSources } from './video-references.ts';
 
 const log = createLogger('app', 'material-store');
@@ -247,8 +248,12 @@ export class MaterialStore {
       if (current.group_type === 'real' && current.auth_status !== 'verified')
         throw conflict('MATERIAL_GROUP_NOT_READY');
       await this.assertIdle(client, owner, current);
+      await lockAssetBinding(client, owner, [assetId]).catch((error: unknown) => {
+        if (error instanceof HttpError) throw new MaterialError(error.status, error.code);
+        throw error;
+      });
       const asset = await client.query(
-        "SELECT 1 FROM mio_assets WHERE owner_id=$1 AND id=$2 AND state='ready' AND raw_key=$3 AND size_bytes=$4 AND content_type=$5 FOR SHARE",
+        'SELECT 1 FROM mio_assets WHERE owner_id=$1 AND id=$2 AND raw_key=$3 AND size_bytes=$4 AND content_type=$5',
         [owner, assetId, source.rawKey, source.size, source.contentType],
       );
       if (!asset.rowCount) throw conflict('ASSET_NOT_READY');

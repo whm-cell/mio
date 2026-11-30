@@ -1,4 +1,9 @@
-import { createId } from '@mio/foundation/identifiers';
+import { createId, isUuidV4 } from '@mio/foundation/identifiers';
+import { createLogger } from '@mio/foundation/logging';
+import { monotonicMs, utcISOString } from '@mio/foundation/time';
+import { mediaObjectPrefix } from '@mio/compute-contracts';
+import { waitForObjectHead } from './contracts.ts';
+import type { StorageHolderSource } from './storage-worker.ts';
 import type { PoolClient } from 'pg';
 import type { AccountDomainStore } from '../account-deletion/domain-store.ts';
 import type { AssetObjectStore } from './contracts.ts';
@@ -20,6 +25,11 @@ export async function enqueueAssetGc(
   const unique = [...new Set(keys)].sort();
   if (!unique.length) return;
   // One manifest and all members become eligible atomically.
+  // Registered media and ordinary binds take these same rows before any exact-key lease.
+  await client.query(
+    'SELECT id FROM mio_assets WHERE raw_key=ANY($1::text[]) ORDER BY id FOR NO KEY UPDATE',
+    [unique],
+  );
   await client.query(
     "SELECT pg_advisory_xact_lock(hashtextextended('mio:asset-gc:'||k,0)) FROM unnest($1::text[]) k ORDER BY k",
     [unique],
@@ -37,16 +47,20 @@ export async function enqueueAssetGc(
   await client.query(
     `INSERT INTO mio_asset_gc_objects(object_key,owner_id,state)
     SELECT k,$2,'pending' FROM unnest($1::text[]) k
-    ON CONFLICT(object_key) DO UPDATE SET state='pending',lease_id=NULL,lease_until=NULL`,
+    ON CONFLICT(object_key) DO UPDATE SET state='pending',lease_id=NULL,lease_until=NULL
+      WHERE mio_asset_gc_objects.media_asset_id IS NULL`,
     [unique, owner],
   );
   await client.query(
-    `INSERT INTO mio_asset_gc_requests(owner_id,object_key) SELECT $2,k FROM unnest($1::text[]) k
-    ON CONFLICT DO NOTHING`,
+    `INSERT INTO mio_asset_gc_requests(owner_id,object_key,settled_at)
+    SELECT $2,object_key,CASE WHEN media_asset_id IS NOT NULL AND state='deleted' THEN deleted_at END
+    FROM mio_asset_gc_objects WHERE object_key=ANY($1::text[]) ON CONFLICT DO NOTHING`,
     [unique, owner],
   );
   await client.query(
-    'UPDATE mio_asset_gc_requests SET settled_at=NULL WHERE object_key=ANY($1::text[])',
+    `UPDATE mio_asset_gc_requests r SET settled_at=NULL FROM mio_asset_gc_objects g
+      WHERE r.object_key=g.object_key AND r.object_key=ANY($1::text[])
+        AND (g.media_asset_id IS NULL OR g.state<>'deleted')`,
     [unique],
   );
   if (manifest)
@@ -86,14 +100,15 @@ export function createAssetGc(
     if (keys.length > 4097) throw new Error('ASSET_GC_MANIFEST_INVALID');
     return keys.map((row) => row.object_key);
   };
-  const collect = async (owner: string, signal: AbortSignal) => {
+  const collect = async (owner: string, signal: AbortSignal, media = false) => {
     if (!deleteEnabled) throw new Error('ASSET_GC_NOT_READY');
     if (!objects.hasPendingWrites) throw new Error('ASSET_GC_WRITE_TRACKING_REQUIRED');
     const rows = await store.read<{ object_key: string }>(
-      `SELECT g.object_key FROM mio_asset_gc_requests r
-      JOIN mio_asset_gc_objects g ON g.object_key=r.object_key WHERE r.owner_id=$1 AND r.settled_at IS NULL
+      `SELECT g.object_key FROM mio_asset_gc_objects g
+      ${media ? '' : 'JOIN mio_asset_gc_requests r ON r.object_key=g.object_key'}
+      WHERE ${media ? 'g.owner_id=$1 AND g.media_asset_id IS NOT NULL' : 'r.owner_id=$1 AND r.settled_at IS NULL'}
       AND g.next_attempt_at<=clock_timestamp() AND (g.state='pending' OR (g.state='deleting' AND g.lease_until<=clock_timestamp()))
-      ORDER BY r.requested_at,r.object_key LIMIT 10`,
+      ORDER BY g.next_attempt_at,g.object_key LIMIT 10`,
       [owner],
     );
     for (const row of rows) {
@@ -114,8 +129,14 @@ export function createAssetGc(
           [row.object_key],
         );
         const item = (
-          await client.query<{ state: string; leased: boolean; due: boolean }>(
-            'SELECT state,next_attempt_at<=clock_timestamp() AS due,lease_until>clock_timestamp() AS leased FROM mio_asset_gc_objects WHERE object_key=$1 FOR UPDATE',
+          await client.query<{
+            state: string;
+            leased: boolean;
+            due: boolean;
+            attempts: number;
+            media_asset_id: string | null;
+          }>(
+            'SELECT state,attempts,media_asset_id,next_attempt_at<=clock_timestamp() AS due,lease_until>clock_timestamp() AS leased FROM mio_asset_gc_objects WHERE object_key=$1 FOR UPDATE',
             [row.object_key],
           )
         ).rows[0];
@@ -126,55 +147,23 @@ export function createAssetGc(
           (item.state === 'deleting' && item.leased)
         )
           return false;
-        const refs = (
-          await client.query<{ count: string; legal: string }>(
-            `SELECT
-          (SELECT count(*) FROM mio_assets a JOIN mio_asset_holders h ON h.asset_id=a.id AND h.owner_id=a.owner_id WHERE a.raw_key=$1) AS count,
-          (SELECT count(*) FROM mio_assets a WHERE a.raw_key=$1
-            AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=a.owner_id)) AS legal`,
-            [row.object_key],
-          )
-        ).rows[0]!;
-        if (refs.legal !== '0') {
-          await client.query(
-            `UPDATE mio_asset_gc_objects SET state='retained',retained_reason='independent_holder',retained_refs=$2
-            WHERE object_key=$1`,
-            [row.object_key, Number(refs.legal)],
-          );
-          await client.query(
-            `UPDATE mio_asset_gc_requests SET settled_at=clock_timestamp(),retained_at=clock_timestamp(),retained_refs=$2
-            WHERE object_key=$1`,
-            [row.object_key, Number(refs.legal)],
-          );
+        if (item.media_asset_id === null && !(await canDeleteAccountKey(client, row.object_key)))
           return false;
-        }
-        if (refs.count !== '0') {
-          await client.query(
-            "UPDATE mio_asset_gc_objects SET next_attempt_at=clock_timestamp()+interval '1 minute' WHERE object_key=$1",
-            [row.object_key],
-          );
-          return false;
-        }
         await client.query(
           `UPDATE mio_asset_gc_objects SET state='deleting',lease_id=$2,
           lease_until=clock_timestamp()+interval '30 seconds' WHERE object_key=$1`,
           [row.object_key, lease],
         );
-        return true;
+        return { recovering: item.attempts > 0 || item.state === 'deleting' };
       });
       if (!claimed) continue;
       // No connection or transaction is retained during potentially slow object I/O.
       try {
-        await objects.delete(row.object_key, signal);
-        signal.throwIfAborted();
-        let absent = false;
-        try {
-          await objects.head(row.object_key, signal);
-        } catch (error) {
-          if ((error as { statusCode?: number }).statusCode === 404) absent = true;
-          else throw error;
+        if (!claimed.recovering || !(await objectAbsent(objects, row.object_key, signal))) {
+          await objects.delete(row.object_key, signal);
+          if (!(await objectAbsent(objects, row.object_key, signal)))
+            throw new Error('ASSET_GC_DELETE_UNCONFIRMED');
         }
-        if (!absent) throw new Error('ASSET_GC_DELETE_UNCONFIRMED');
         await store.transaction(owner, async (client) => {
           await client.query(
             `WITH deleted AS(UPDATE mio_asset_gc_objects SET state='deleted',deleted_at=clock_timestamp(),lease_id=NULL,lease_until=NULL,attempts=0,error_code=NULL
@@ -199,7 +188,13 @@ export function createAssetGc(
     const remaining = (
       await store.read<{ remaining: number }>(
         `SELECT count(*)::integer AS remaining FROM
-      (SELECT 1 FROM mio_asset_gc_requests WHERE owner_id=$1 AND settled_at IS NULL LIMIT 101) pending`,
+      (SELECT 1 FROM ${
+        media
+          ? `mio_asset_gc_objects WHERE owner_id=$1 AND media_asset_id IS NOT NULL
+        AND state IN ('pending','deleting')`
+          : 'mio_asset_gc_requests WHERE owner_id=$1 AND settled_at IS NULL'
+      }
+      LIMIT 101) pending`,
         [owner],
       )
     )[0]!.remaining;
@@ -208,3 +203,530 @@ export function createAssetGc(
   return { enqueue, collect, deleteEnabled, knownManifestKeys };
 }
 export type AssetGc = ReturnType<typeof createAssetGc>;
+
+async function canDeleteAccountKey(client: PoolClient, key: string): Promise<boolean> {
+  const refs = (
+    await client.query<{ count: string; legal: string }>(
+      `SELECT
+      (SELECT count(*) FROM mio_assets a JOIN mio_asset_holders h ON h.asset_id=a.id AND h.owner_id=a.owner_id WHERE a.raw_key=$1) AS count,
+      (SELECT count(*) FROM mio_assets a WHERE a.raw_key=$1
+       AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=a.owner_id)) AS legal`,
+      [key],
+    )
+  ).rows[0]!;
+  if (refs.legal !== '0') {
+    await client.query(
+      `UPDATE mio_asset_gc_objects SET state='retained',retained_reason='independent_holder',retained_refs=$2
+      WHERE object_key=$1`,
+      [key, Number(refs.legal)],
+    );
+    await client.query(
+      `UPDATE mio_asset_gc_requests SET settled_at=clock_timestamp(),retained_at=clock_timestamp(),retained_refs=$2
+      WHERE object_key=$1`,
+      [key, Number(refs.legal)],
+    );
+    return false;
+  }
+  if (refs.count === '0') return true;
+  await client.query(
+    "UPDATE mio_asset_gc_objects SET next_attempt_at=clock_timestamp()+interval '1 minute' WHERE object_key=$1",
+    [key],
+  );
+  return false;
+}
+
+async function objectAbsent(
+  objects: AssetObjectStore,
+  key: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  signal.throwIfAborted();
+  try {
+    await waitForObjectHead(() => objects.head(key, signal), signal);
+    return false;
+  } catch (error) {
+    if ((error as { statusCode?: number } | null)?.statusCode === 404) return true;
+    throw error;
+  }
+}
+
+const log = createLogger('app', 'media-gc');
+const scanSize = 40;
+
+export interface MediaGcClaim {
+  readonly assetId: string;
+  readonly ownerId: string;
+  readonly exactObjectKeys: readonly string[];
+}
+type MediaGcInspection =
+  | { readonly outcome: 'candidate'; readonly claim: MediaGcClaim }
+  | { readonly outcome: 'held' | 'missing' | 'related' | 'journal' | 'unverified' | 'unavailable' };
+
+interface RegisteredObject {
+  id: string;
+  raw_key: string;
+}
+interface MediaPackFile {
+  readonly id: string;
+  readonly raw_key: string;
+  readonly ready: boolean;
+  readonly job_id: string;
+  readonly attempt_id: string;
+  readonly source_id: string | null;
+  readonly manifest_key: string | null;
+  readonly registered: boolean;
+}
+
+const liveGeneration = "'accepted','submitted','processing','materializing'";
+function liveHolderConditions(tables: ReadonlySet<string>, audioSource: boolean): string {
+  const conditions = [
+    "h.holder_type IN ('avatar','conversation','provider_voice','audio_record','audio_job')",
+    "h.holder_type LIKE 'canvas:%' OR h.holder_type LIKE 'drama_project:%'",
+    `h.holder_type='asset' AND h.holder_id=a.id::text AND a.staging_key=a.raw_key
+      AND a.asset_kind='original' AND a.content_type LIKE 'audio/%'
+      ${audioSource ? "AND a.filename='voice-preview.mp3'" : ''}`,
+  ];
+  const job = (table: string, types: string, active: string) => {
+    if (tables.has(table))
+      conditions.push(
+        `h.holder_type IN (${types}) AND EXISTS (SELECT 1 FROM ${table} j
+        WHERE j.id::text=h.holder_id AND j.owner_id=a.owner_id AND (${active}))`,
+      );
+  };
+  job(
+    'mio_compute_jobs',
+    "'compute:input','compute:result'",
+    "j.state IN ('accepted','queued','running')",
+  );
+  job(
+    'mio_media_jobs',
+    "'media:input','media:result'",
+    "j.state NOT IN ('succeeded','failed','cancelled')",
+  );
+  job(
+    'mio_canvas_executions',
+    "'canvas_execution'",
+    `j.status IN ('queued','running') OR (j.can_recover AND j.downstream_id IS NOT NULL
+      AND (j.recovery_until IS NULL OR j.recovery_until>statement_timestamp()))`,
+  );
+  job(
+    'mio_image_jobs',
+    "'image_input','image_output'",
+    `j.state IN (${liveGeneration}) OR
+    (j.state IN ('failed','unknown') AND j.upstream_task_id IS NOT NULL
+      AND j.query_attempt<j.async_max_queries AND j.async_deadline>statement_timestamp()
+      AND to_timestamp((j.command->>'expiresAt')::double precision/1000)>statement_timestamp()) OR
+    (j.state='materialization_failed' AND j.active_recovery_seq<2147483647 AND EXISTS(SELECT 1 FROM mio_image_executions e WHERE e.job_id=j.id
+      AND e.phase='done' AND e.checkpoint IS NOT NULL AND e.checkpoint->>'cleaned' IS DISTINCT FROM 'true'))`,
+  );
+  job(
+    'mio_video_jobs',
+    "'video_input','video_output'",
+    `j.state IN (${liveGeneration}) OR EXISTS(SELECT 1 FROM mio_video_executions e
+      WHERE e.job_id=j.id AND e.phase='done' AND (
+        (j.state='unknown' AND j.error_code='VIDEO_SUBMISSION_UNKNOWN' AND e.checkpoint IS NULL
+          AND e.query_attempt<e.async_max_queries AND e.async_deadline>statement_timestamp())
+        OR (j.state IN ('partial','materialization_failed') AND e.checkpoint->>'cleaned' IS DISTINCT FROM 'true'
+          AND CASE WHEN jsonb_typeof(e.checkpoint->'videos')='array' THEN
+            jsonb_array_length(e.checkpoint->'videos')<=16 AND EXISTS(
+              SELECT 1 FROM jsonb_array_elements(e.checkpoint->'videos') WITH ORDINALITY v(value,idx)
+              WHERE jsonb_typeof(v.value->'url')='string' AND NOT EXISTS(
+                SELECT 1 FROM mio_video_outputs o WHERE o.job_id=j.id AND o.output_index=v.idx-1
+                  AND o.phase='registered')) ELSE false END)
+      ))`,
+  );
+  return conditions.map((condition) => `(${condition})`).join(' OR ');
+}
+
+async function hasLiveHolders(
+  client: PoolClient,
+  ownerId: string,
+  ids: readonly string[],
+  tables: ReadonlySet<string>,
+  audioSource: boolean,
+): Promise<boolean> {
+  const materials = tables.has('mio_materials')
+    ? `OR EXISTS(SELECT 1 FROM mio_materials m WHERE m.owner_id=a.owner_id AND m.source_asset_id=a.id AND m.state<>'deleted')`
+    : `OR EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=a.owner_id AND h.asset_id=a.id AND h.holder_type='material')`;
+  const { rowCount } = await client.query(
+    `SELECT 1 FROM mio_assets a WHERE a.owner_id=$1 AND a.id=ANY($2::uuid[]) AND (
+      EXISTS(SELECT 1 FROM mio_asset_history h WHERE h.owner_id=a.owner_id AND h.asset_id=a.id AND h.state='active')
+      OR EXISTS(SELECT 1 FROM mio_personal_items i WHERE i.owner_id=a.owner_id AND i.asset_id=a.id AND i.state='active')
+      OR EXISTS(SELECT 1 FROM mio_recycle_members m JOIN mio_recycle_batches b ON b.id=m.batch_id AND b.owner_id=m.owner_id
+        WHERE m.owner_id=a.owner_id AND m.asset_id=a.id AND b.state='open' AND b.expires_at>statement_timestamp())
+      OR EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=a.owner_id AND h.asset_id=a.id
+        AND (${liveHolderConditions(tables, audioSource)})) ${materials}
+    ) LIMIT 1`,
+    [ownerId, ids],
+  );
+  return Boolean(rowCount);
+}
+
+/** Look up exact persisted media members, including worker-owned playlists, segments and receipt key. */
+async function packFiles(
+  client: PoolClient,
+  ownerId: string,
+  id: string,
+): Promise<MediaPackFile[]> {
+  return (
+    await client.query<MediaPackFile>(
+      `WITH RECURSIVE linked(id) AS (
+      VALUES($2::uuid) UNION
+      SELECT f.asset_id FROM linked root JOIN mio_media_jobs j
+        ON j.owner_id=$1 AND j.operation='video.derivatives' AND j.state='succeeded'
+          AND j.inputs->0->>'assetId'=root.id::text
+      JOIN mio_media_files f ON f.job_id=j.id
+    ), relevant AS MATERIALIZED (
+      SELECT j.id,j.attempt_id,j.command_id,
+        CASE WHEN j.operation='video.derivatives' THEN j.inputs->0->>'assetId' END AS source_id
+      FROM mio_media_jobs j WHERE j.owner_id=$1 AND j.state='succeeded'
+        AND (j.id=(SELECT job_id FROM mio_media_files WHERE asset_id=$2)
+          OR (j.operation='video.derivatives' AND j.inputs->0->>'assetId' IN(SELECT id::text FROM linked)))
+    ), manifests AS MATERIALIZED (
+      SELECT j.*, receipt.manifest_key FROM relevant j LEFT JOIN LATERAL (
+        SELECT i.payload->'manifest'->>'key' AS manifest_key FROM mio_media_inbox i
+        WHERE i.payload->>'jobId'=j.id::text AND i.payload->>'attemptId'=j.attempt_id::text
+          AND i.payload->>'commandId'=j.command_id::text AND i.payload->>'state'='succeeded'
+          ORDER BY i.created_at,i.id LIMIT 1
+      ) receipt ON true
+    ) SELECT f.asset_id AS id,f.object_key AS raw_key,COALESCE(a.state='ready',false) AS ready,
+      j.id AS job_id,j.attempt_id,j.source_id,j.manifest_key,a.id IS NOT NULL AS registered
+      FROM manifests j JOIN mio_media_files f ON f.job_id=j.id
+      LEFT JOIN mio_assets a ON a.owner_id=$1 AND a.id=f.asset_id AND a.raw_key=f.object_key
+      ORDER BY j.id,f.ordinal,f.asset_id`,
+      [ownerId, id],
+    )
+  ).rows;
+}
+
+function originalKey(asset: RegisteredObject): boolean {
+  const [scope, category, group, ...path] = asset.raw_key.split('/');
+  if (scope !== 'mio' || group === undefined || !isUuidV4(group)) return false;
+  if (category === 'raw') return group === asset.id && path.length === 1 && isUuidV4(path[0]!);
+  if (category !== 'derived') return false;
+  if (path.length === 1) return group === asset.id && path[0] === 'avatar.webp';
+  if (path.length !== 2) return false;
+  if (isUuidV4(path[0]!)) return path[1] === 'result.mp4';
+  const image = path[1]!.match(/^(?:[0-9]|1[0-5])-([0-9a-f-]{36})\.(?:png|jpeg|webp)$/);
+  return path[0] === 'images' && image !== null && isUuidV4(image[1]!);
+}
+
+function freezePacks(files: readonly MediaPackFile[], ids: ReadonlySet<string>): string[] | null {
+  const manifests = new Set<string>();
+  const remaining = new Set(
+    files.filter((file) => file.ready && !ids.has(file.id)).map((file) => file.job_id),
+  );
+  for (const file of files) {
+    const prefix = mediaObjectPrefix(file.job_id, file.attempt_id);
+    const name = file.raw_key.slice(prefix.length);
+    if (
+      !file.registered ||
+      !file.raw_key.startsWith(prefix) ||
+      !/^[A-Za-z0-9/_ .-]+$/.test(name) ||
+      name.includes('..')
+    )
+      return null;
+    if (!remaining.has(file.job_id)) {
+      if (file.manifest_key !== prefix + 'manifest.json') return null;
+      manifests.add(file.manifest_key);
+    }
+  }
+  return [...manifests];
+}
+
+export async function isAssetGcUnavailable(
+  db: Pick<PoolClient, 'query'>,
+  ownerId: string,
+  key: string,
+): Promise<boolean> {
+  const result = await db.query(
+    `SELECT 1 FROM mio_asset_gc_objects WHERE object_key=$1 AND state IN ('pending','deleting','deleted')
+      AND (owner_id=$2 OR media_asset_id IS NULL)`,
+    [key, ownerId],
+  );
+  return Boolean(result.rowCount);
+}
+
+/** A producer can retire a local checkpoint only after this exact object has a confirmed tombstone. */
+export async function isAssetGcDeleted(
+  db: Pick<PoolClient, 'query'>,
+  ownerId: string,
+  key: string,
+): Promise<boolean> {
+  const result = await db.query(
+    "SELECT 1 FROM mio_asset_gc_objects WHERE object_key=$1 AND owner_id=$2 AND state='deleted'",
+    [key, ownerId],
+  );
+  return Boolean(result.rowCount);
+}
+
+async function freezeMediaAsset(
+  client: PoolClient,
+  ownerId: string,
+  id: string,
+  tables: ReadonlySet<string>,
+  crossDatabaseHolds: ReadonlySet<string>,
+  deleteEnabled: boolean,
+  audioSource: boolean,
+): Promise<MediaGcInspection> {
+  const root = (
+    await client.query<RegisteredObject>(
+      `SELECT id,raw_key FROM mio_assets WHERE owner_id=$1 AND id=$2 AND state='ready'
+      AND raw_key IS NOT NULL FOR UPDATE`,
+      [ownerId, id],
+    )
+  ).rows[0];
+  if (!root) return { outcome: 'missing' };
+  const files = tables.has('mio_media_files') ? await packFiles(client, ownerId, id) : [];
+  const originalId = files.find((file) => file.id === id)?.source_id;
+  if (
+    originalId &&
+    (
+      await client.query("SELECT 1 FROM mio_assets WHERE owner_id=$1 AND id=$2 AND state='ready'", [
+        ownerId,
+        originalId,
+      ])
+    ).rowCount
+  )
+    return { outcome: 'related' };
+  const ids = [
+    ...new Set([
+      id,
+      ...files.filter((file) => file.ready && file.source_id !== null).map((file) => file.id),
+    ]),
+  ];
+  const assets = (
+    await client.query<RegisteredObject>(
+      `SELECT id,raw_key FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND state='ready'
+      AND raw_key IS NOT NULL ORDER BY id FOR UPDATE`,
+      [ownerId, ids],
+    )
+  ).rows;
+  if (
+    ids.some((assetId) => crossDatabaseHolds.has(assetId)) ||
+    (await hasLiveHolders(client, ownerId, ids, tables, audioSource))
+  )
+    return { outcome: 'held' };
+  const mediaKeys = new Set(files.map((file) => file.raw_key));
+  const manifests = freezePacks(files, new Set(ids));
+  if (
+    manifests === null ||
+    assets.some((asset) => !mediaKeys.has(asset.raw_key) && !originalKey(asset))
+  )
+    return { outcome: 'unverified' };
+  const exactObjectKeys = [
+    ...new Set([...assets.map((asset) => asset.raw_key), ...manifests]),
+  ].sort();
+  // Share the exact-key protocol with account erasure before examining or changing its journal rows.
+  if (deleteEnabled)
+    await client.query(
+      "SELECT pg_advisory_xact_lock(hashtextextended('mio:asset-gc:'||k,0)) FROM unnest($1::text[]) k ORDER BY k",
+      [exactObjectKeys],
+    );
+  const busy = await client.query(
+    `SELECT 1 FROM mio_asset_gc_objects WHERE object_key=ANY($1::text[])
+      AND (state IN ('pending','deleting','deleted') OR owner_id<>$2 AND state='held') LIMIT 1`,
+    [exactObjectKeys, ownerId],
+  );
+  if (busy.rowCount) return { outcome: 'journal' };
+  if (deleteEnabled) {
+    await client.query(
+      `INSERT INTO mio_asset_gc_objects(object_key,owner_id,media_asset_id,state)
+      SELECT k,$2,$3,'pending' FROM unnest($1::text[]) k
+      ON CONFLICT(object_key) DO UPDATE SET state='pending',media_asset_id=EXCLUDED.media_asset_id,
+        owner_id=EXCLUDED.owner_id,
+        lease_id=NULL,lease_until=NULL,next_attempt_at=clock_timestamp(),attempts=0,error_code=NULL`,
+      [exactObjectKeys, ownerId, id],
+    );
+    await client.query(
+      `UPDATE mio_assets SET state='expired' WHERE owner_id=$1 AND id=ANY($2::uuid[])`,
+      [ownerId, ids],
+    );
+    await client.query(
+      `DELETE FROM mio_asset_holders WHERE owner_id=$1 AND asset_id=ANY($2::uuid[])`,
+      [ownerId, ids],
+    );
+  }
+  return { outcome: 'candidate', claim: { assetId: id, ownerId, exactObjectKeys } };
+}
+
+/** Ordinary reclamation admits live-account keys to the existing deletion executor after one frozen decision. */
+export function createMediaAssetGc(
+  store: AccountDomainStore,
+  objects: AssetObjectStore,
+  sources: readonly StorageHolderSource[],
+  deleteEnabled: boolean,
+) {
+  const audioSource = sources.some(({ type }) => type === 'audio');
+  let installed: ReadonlySet<string> | undefined;
+  async function tables() {
+    installed ??= new Set(
+      (
+        await store.read<{ name: string }>(
+          'SELECT tablename AS name FROM pg_tables WHERE schemaname=ANY(current_schemas(false))',
+        )
+      ).map((row) => row.name),
+    );
+    return installed;
+  }
+  async function inspectOwner(ownerId: string, ids: readonly string[]) {
+    const knownTables = await tables();
+    return store.transaction(ownerId, async (client) => {
+      await client.query(
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended('mio:closed-account:'||$1,0))",
+        [ownerId],
+      );
+      await client.query('SELECT owner_id FROM mio_storage_usage WHERE owner_id=$1 FOR UPDATE', [
+        ownerId,
+      ]);
+      if (
+        (await client.query('SELECT 1 FROM mio_closed_accounts WHERE user_id=$1', [ownerId]))
+          .rowCount
+      )
+        return ids.map((assetId) => ({ assetId, ownerId, outcome: 'held' }) as const);
+      const crossDatabaseHolds = new Set<string>();
+      for (const source of sources) {
+        const snapshots = await source.read(ownerId);
+        for (const snapshot of snapshots) {
+          if (snapshot.assetIds === null) throw new Error('MEDIA_GC_SOURCE_UNAVAILABLE');
+          for (const id of snapshot.assetIds) crossDatabaseHolds.add(id);
+        }
+      }
+      const result: (MediaGcInspection & { assetId: string; ownerId: string })[] = [];
+      for (const assetId of ids) {
+        const inspection = await freezeMediaAsset(
+          client,
+          ownerId,
+          assetId,
+          knownTables,
+          crossDatabaseHolds,
+          deleteEnabled,
+          audioSource,
+        );
+        result.push({ assetId, ownerId, ...inspection });
+      }
+      return result;
+    });
+  }
+  const gc = createAssetGc(store, objects, deleteEnabled);
+  return {
+    async inspect(ownerId: string, assetId: string) {
+      const result = (await inspectOwner(ownerId, [assetId]))[0];
+      return result?.outcome === 'candidate' ? result.claim : null;
+    },
+    async scan(after?: string) {
+      const rows = await store.read<{ id: string; owner_id: string }>(
+        `SELECT id,owner_id FROM mio_assets WHERE state='ready' AND raw_key IS NOT NULL
+         AND ($1::uuid IS NULL OR id>$1) ORDER BY id LIMIT $2`,
+        [after ?? null, scanSize],
+      );
+      const grouped = new Map<string, string[]>();
+      for (const row of rows) {
+        const group = grouped.get(row.owner_id) ?? [];
+        group.push(row.id);
+        grouped.set(row.owner_id, group);
+      }
+      const observations: {
+        assetId: string;
+        ownerId: string;
+        outcome: MediaGcInspection['outcome'];
+      }[] = [];
+      const candidates: MediaGcClaim[] = [];
+      for (const [owner, group] of grouped) {
+        try {
+          for (const result of await inspectOwner(owner, group)) {
+            observations.push({
+              assetId: result.assetId,
+              ownerId: result.ownerId,
+              outcome: result.outcome,
+            });
+            if (result.outcome === 'candidate') candidates.push(result.claim);
+          }
+        } catch {
+          for (const assetId of group)
+            observations.push({ assetId, ownerId: owner, outcome: 'unavailable' });
+        }
+      }
+      return {
+        observations,
+        candidates,
+        next: rows.length === scanSize ? rows.at(-1)!.id : undefined,
+      };
+    },
+    collect: (ownerId: string, signal: AbortSignal) => gc.collect(ownerId, signal, true),
+    async pendingOwners() {
+      return (
+        await store.read<{ owner_id: string }>(
+          `SELECT owner_id FROM mio_asset_gc_objects WHERE media_asset_id IS NOT NULL
+          AND next_attempt_at<=statement_timestamp()
+          AND (state='pending' OR (state='deleting' AND lease_until<=statement_timestamp()))
+          GROUP BY owner_id ORDER BY min(next_attempt_at),owner_id LIMIT 10`,
+        )
+      ).map((row) => row.owner_id);
+    },
+  };
+}
+
+export function startMediaAssetGc(
+  gc: ReturnType<typeof createMediaAssetGc>,
+  deleteEnabled: boolean,
+) {
+  const stop = new AbortController();
+  let scan: Promise<void> | undefined;
+  let collect: Promise<void> | undefined;
+  let cursor: string | undefined;
+  let nextScanAt = 0;
+  const tick = () => {
+    if (!scan && monotonicMs() >= nextScanAt)
+      scan = gc
+        .scan(cursor)
+        .then(({ observations, next }) => {
+          cursor = next;
+          if (next === undefined) nextScanAt = monotonicMs() + 60 * 60 * 1000;
+          const record = deleteEnabled
+            ? observations.filter(({ outcome }) =>
+                ['candidate', 'unverified', 'unavailable'].includes(outcome),
+              )
+            : observations;
+          // A single bounded evidence record per page. No signatures, raw keys, or source content.
+          if (record.length > 0)
+            process.stdout.write(
+              JSON.stringify({
+                timestamp: utcISOString(),
+                level: 'info',
+                service: 'app',
+                component: 'media-gc',
+                event: deleteEnabled ? 'MEDIA_GC_SCAN' : 'MEDIA_GC_DRY_RUN',
+                scannedCount: observations.length,
+                observations: record,
+              }) + '\n',
+              () => {},
+            );
+        })
+        .catch(() => log.warn('MEDIA_GC_SCAN_UNAVAILABLE'))
+        .finally(() => {
+          scan = undefined;
+        });
+    if (deleteEnabled && !collect)
+      collect = (async () => {
+        for (const owner of await gc.pendingOwners()) {
+          if (stop.signal.aborted) return;
+          const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(5000)]);
+          await gc.collect(owner, signal).catch(() => log.warn('MEDIA_GC_DELETE_PENDING'));
+        }
+      })()
+        .catch(() => log.warn('MEDIA_GC_DELETE_PENDING'))
+        .finally(() => {
+          collect = undefined;
+        });
+  };
+  const timer = setInterval(tick, 1000);
+  timer.unref();
+  return {
+    async close() {
+      clearInterval(timer);
+      stop.abort();
+      await Promise.allSettled([scan, collect]);
+    },
+  };
+}

@@ -1,4 +1,5 @@
 import { createId } from '@mio/foundation/identifiers';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { waitForObjectHead } from '../../assets/contracts.ts';
 import { imageOutputIndex, imageOutputKey } from './contracts.ts';
 import type { GenerationFiles } from './files.ts';
@@ -57,10 +58,19 @@ export async function cleanCompletedGeneration(
       !output ||
       imageOutputIndex(row.id, output.key, output.contentType) !== image.index ||
       output.sizeBytes !== image.sizeBytes ||
-      output.sha256 !== image.sha256 ||
-      !matches(await head(output.key, signal), image, output.etag)
+      output.sha256 !== image.sha256
     )
       return;
+    try {
+      if (!matches(await head(output.key, signal), image, output.etag)) return;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (
+        (error as { statusCode?: number } | null)?.statusCode !== HTTP_STATUS.NOT_FOUND ||
+        !(await store.isOutputDeleted(row.owner_id, output.key))
+      )
+        throw error;
+    }
   }
   signal.throwIfAborted();
   await cleanConfirmedFiles(row.id, saved.checkpoint, saved.ref, store, files);

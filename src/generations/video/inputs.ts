@@ -9,9 +9,19 @@ import { matchesVideoInputFormat } from './input-format.ts';
 
 const MAX_SIGNATURE_BYTES = 1024;
 
-function objectReadFailure(error: unknown, signal: AbortSignal, conditional = false): never {
+async function objectReadFailure(
+  error: unknown,
+  signal: AbortSignal,
+  stillAvailable: () => Promise<boolean>,
+  conditional = false,
+): Promise<never> {
   signal.throwIfAborted();
   const status = (error as { statusCode?: number } | null)?.statusCode;
+  if (status === HTTP_STATUS.NOT_FOUND) {
+    const available = await stillAvailable();
+    signal.throwIfAborted();
+    if (!available) throw new GenerationError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+  }
   // COS can lose the object, refuse If-Match or find the known range unsatisfiable.
   if (
     status === HTTP_STATUS.NOT_FOUND ||
@@ -57,8 +67,9 @@ export function createVideoInputResolver(
     for (const id of ids) {
       signal.throwIfAborted();
       const asset = byId.get(id)!;
+      const stillAvailable = async () => (await store.readyOwned(ownerId, [id])).length !== 0;
       const head = await waitForObjectHead(() => objects.head(asset.raw_key, signal), signal).catch(
-        (error: unknown) => objectReadFailure(error, signal),
+        (error: unknown) => objectReadFailure(error, signal, stillAvailable),
       );
       signal.throwIfAborted();
       const frozen = expected?.[id];
@@ -74,7 +85,7 @@ export function createVideoInputResolver(
       if (head.size < 2) throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
       const bytes = await objects
         .readPrefix(asset.raw_key, head.etag, head.size, MAX_SIGNATURE_BYTES, signal)
-        .catch((error: unknown) => objectReadFailure(error, signal, true));
+        .catch((error: unknown) => objectReadFailure(error, signal, stillAvailable, true));
       signal.throwIfAborted();
       if (!matchesVideoInputFormat(bytes, asset.content_type))
         throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');

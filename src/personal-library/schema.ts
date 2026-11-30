@@ -40,6 +40,8 @@ CREATE TABLE IF NOT EXISTS mio_personal_items (
   FOREIGN KEY(owner_id,asset_id) REFERENCES mio_assets(owner_id,id),
   FOREIGN KEY(owner_id,recycle_batch_id) REFERENCES mio_recycle_batches(owner_id,id)
 );
+CREATE INDEX IF NOT EXISTS mio_personal_item_active_asset
+  ON mio_personal_items(owner_id,asset_id) WHERE state='active';
 CREATE INDEX IF NOT EXISTS mio_personal_items_recycled
   ON mio_personal_items(owner_id,recycle_batch_id) WHERE state='recycled';
 CREATE INDEX IF NOT EXISTS mio_personal_item_page

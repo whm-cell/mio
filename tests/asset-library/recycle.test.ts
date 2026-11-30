@@ -245,3 +245,32 @@ test('empty begins a fixed set before a concurrent late deletion is accepted', a
     expect.objectContaining({ recycleBatchId: laterBatch }),
   ]);
 });
+
+test('restores one complete 500-node batch and installs 499 distinct file holds', async () => {
+  const f = await recycleFixture();
+  const folder = await f.personal.createFolder(f.ownerId, { name: '满载文件夹', parentId: null });
+  const { rows } = await f.pool.query<{ id: string }>(
+    `WITH ids AS MATERIALIZED (SELECT gen_random_uuid() AS id FROM generate_series(1,499)),
+     files AS (INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at)
+       SELECT id,$1,'source.png','image/png',42,'mio/staging/'||id,'mio/raw/'||id||'/'||gen_random_uuid(),'ready',now() FROM ids
+       RETURNING id)
+     INSERT INTO mio_personal_items(owner_id,folder_id,name,asset_id,media_type,source)
+       SELECT $1,$2,'source.png',id,'image','{}' FROM files RETURNING id`,
+    [f.ownerId, folder.folderId],
+  );
+  expect(rows).toHaveLength(499);
+  const deletion = await f.personal.operate(f.ownerId, 'deletions', {
+    requestId: randomUUID(),
+    targetFolderId: null,
+    items: [{ kind: 'folder', folderId: folder.folderId, baseRevision: folder.revision }],
+  });
+  expect((await f.post('restores', [...deletion.recycleBatchIds])).status).toBe(200);
+  const count = await f.pool.query(
+    `SELECT count(*)::int AS count FROM mio_personal_items i
+    JOIN mio_asset_holders h ON h.owner_id=i.owner_id AND h.asset_id=i.asset_id
+      AND h.holder_type='personal_item' AND h.holder_id=i.id::text
+    WHERE i.owner_id=$1 AND i.folder_id=$2 AND i.state='active'`,
+    [f.ownerId, folder.folderId],
+  );
+  expect(count.rows).toEqual([{ count: 499 }]);
+});

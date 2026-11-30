@@ -9,7 +9,11 @@ import type {
   StoragePolicy,
   StorageUsage,
 } from './storage.ts';
-import { lockAssetOwner, replaceAssetHolders } from '../asset-library/references.ts';
+import {
+  addAssetHolders,
+  lockAssetOwner,
+  replaceAssetHolders,
+} from '../asset-library/references.ts';
 
 const log = createLogger('app', 'storage-accounting');
 interface UsageRow {
@@ -117,6 +121,14 @@ export class StorageAccounting {
     await this.transaction(owner, async (client) =>
       replaceAssetHolders(client, owner, [typeof holder === 'function' ? await holder() : holder]),
     );
+  }
+
+  /** A prepared cross-database write must protect its IDs before committing its source record. */
+  protectHolder(
+    owner: string,
+    holder: StorageHolder & { type: 'avatar' | 'conversation' },
+  ): Promise<void> {
+    return this.transaction(owner, (client) => addAssetHolders(client, owner, [holder]));
   }
 
   /** A source failure leaves its previous durable holds untouched. Reads happen inside the owner queue. */

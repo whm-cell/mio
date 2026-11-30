@@ -1,4 +1,5 @@
 import { createOwnerWork } from '../account-deletion/owner-work.ts';
+import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createLogger } from '@mio/foundation/logging';
 import { createId } from '@mio/foundation/identifiers';
@@ -65,7 +66,17 @@ export function createConversationService(
   resolveProjectContext?: ConversationProjectContextResolver,
   audio?: ConversationAudioTools,
   syncStorageHolders?: (owner: string, id: string, read: () => Promise<string[]>) => Promise<void>,
+  protectStorageHolders?: (owner: string, id: string, assetIds: readonly string[]) => Promise<void>,
 ) {
+  const protectAssetHolds = async (actor: Principal, id: string, assetIds: readonly string[]) => {
+    if (!assetIds.length) return;
+    try {
+      await protectStorageHolders?.(actor.userId, id, assetIds);
+    } catch (error) {
+      if (error instanceof HttpError) throw new ConversationError(error.status, error.code);
+      throw error;
+    }
+  };
   const readAssetIds = async (owner: string, id: string, nativeId: string) => {
     if (!engine.retainedAssetIds) throw new Error('CONVERSATION_STORAGE_UNAVAILABLE');
     const [nativeIds, sampleIds] = await Promise.all([
@@ -78,8 +89,11 @@ export function createConversationService(
   const syncAssetHolds = async (actor: Principal, id: string, nativeId: string) => {
     if (!syncStorageHolders || !engine.retainedAssetIds) return;
     await syncStorageHolders(actor.userId, id, async () => {
-      const row = await store.owned(actor, id);
+      const row = await store.storageConversation(actor, id);
       if (row.archived_at) return [];
+      // A native append can still land after a read while the request is running.
+      if (protectStorageHolders && row.active_request)
+        throw new Error('CONVERSATION_STORAGE_UNAVAILABLE');
       const assetIds = await readAssetIds(actor.userId, id, nativeId);
       if (assetIds === null) throw new Error('CONVERSATION_STORAGE_UNAVAILABLE');
       return assetIds;
@@ -151,9 +165,18 @@ export function createConversationService(
     digest: string,
     resolveFresh: Parameters<ConversationStore['receive']>[4],
     resolveAudio?: Parameters<ConversationStore['receive']>[5],
+    protectAssets?: Parameters<ConversationStore['receive']>[6],
   ) => {
     try {
-      return await store.receive(actor, id, requestId, digest, resolveFresh, resolveAudio);
+      return await store.receive(
+        actor,
+        id,
+        requestId,
+        digest,
+        resolveFresh,
+        resolveAudio,
+        protectAssets,
+      );
     } catch (error) {
       if (!(error instanceof ConversationError) && !pending.has(`${id}:${requestId}`)) {
         try {
@@ -179,6 +202,13 @@ export function createConversationService(
     requestId,
     snapshot,
     ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+    ...(protectStorageHolders && {
+      assertStorageWriter: () => store.assertRequestWriter(actor, id, requestId),
+      async protectAssetIds(assetIds) {
+        await store.assertRequestWriter(actor, id, requestId);
+        await protectAssetHolds(actor, id, assetIds);
+      },
+    }),
     async observe(observation) {
       await store.observe(id, requestId, observation);
       if (
@@ -345,9 +375,18 @@ export function createConversationService(
                   HTTP_STATUS.SERVICE_UNAVAILABLE,
                   'CONVERSATION_UNAVAILABLE',
                 );
-              await engine.fork(reservation.sourceSessionId, nativeId, cutoff, selection);
-              await syncAssetHolds(actor, reservation.targetId, nativeId);
+              const targetId = reservation.targetId;
+              await engine.fork(
+                reservation.sourceSessionId,
+                nativeId,
+                cutoff,
+                selection,
+                protectStorageHolders && ((ids) => protectAssetHolds(actor, targetId, ids)),
+                protectStorageHolders && store.ownerSignal,
+              );
+              if (!protectStorageHolders) await syncAssetHolds(actor, targetId, nativeId);
             },
+            Boolean(protectStorageHolders),
           );
         } catch (error) {
           if (error instanceof ConversationError) throw error;
@@ -440,10 +479,18 @@ export function createConversationService(
         const rows = await store.storageConversations(owner);
         const holders: StorageHolderSnapshot[] = [];
         for (const row of rows) {
+          if (protectStorageHolders && row.active_request) {
+            holders.push({ type: 'conversation', id: row.id, assetIds: null });
+            continue;
+          }
           const assetIds = await readAssetIds(owner, row.id, row.dsh_session_id);
           if (assetIds === null && row.state !== 'creating')
             throw new Error('CONVERSATION_STORAGE_UNAVAILABLE');
-          holders.push({ type: 'conversation', id: row.id, assetIds });
+          holders.push({
+            type: 'conversation',
+            id: row.id,
+            assetIds: protectStorageHolders ? (assetIds ?? []) : assetIds,
+          });
         }
         return holders;
       });
@@ -656,6 +703,13 @@ export function createConversationService(
                 rawAudio ?? {},
               );
           },
+          protectStorageHolders &&
+            ((context) =>
+              protectAssetHolds(
+                actor,
+                id,
+                context?.sample ? [...ids, context.sample.assetId] : ids,
+              )),
         );
         if (!received.fresh) return received.receipt;
         const nativeId = received.row.dsh_session_id;
@@ -695,9 +749,10 @@ export function createConversationService(
               text,
               async (inputMessageId) => {
                 await store.inputPersisted(id, requestId, inputMessageId);
-                await syncAssetHolds(actor, id, nativeId).catch(() =>
-                  log.warn('CONVERSATION_STORAGE_HOLDERS_UNAVAILABLE'),
-                );
+                if (!protectStorageHolders)
+                  await syncAssetHolds(actor, id, nativeId).catch(() =>
+                    log.warn('CONVERSATION_STORAGE_HOLDERS_UNAVAILABLE'),
+                  );
                 publish(id, {
                   type: 'state',
                   receipt: { conversationId: id, requestId, status: 'input-persisted' },

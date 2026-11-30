@@ -53,7 +53,9 @@ async function cleanCompleted(
 ) {
   let cleaned = false;
   try {
-    await cleanup(row, AbortSignal.any([stop, AbortSignal.timeout(60_000)]));
+    await cleanup(row, AbortSignal.any([stop, AbortSignal.timeout(60_000)]), (key) =>
+      execution.isOutputDeleted(row.owner_id, key),
+    );
     cleaned = true;
   } catch (error) {
     if (

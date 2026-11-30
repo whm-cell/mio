@@ -60,7 +60,11 @@ export type VideoExecutorProvider = Pick<
 export interface VideoTransports {
   protocol: VideoProtocolFactory;
   transport?: typeof fetch;
-  cleanup?: (row: VideoExecution, signal: AbortSignal) => Promise<void>;
+  cleanup?: (
+    row: VideoExecution,
+    signal: AbortSignal,
+    isOutputDeleted: (key: string) => Promise<boolean>,
+  ) => Promise<void>;
   references?: (row: VideoExecution, signal: AbortSignal) => Promise<Record<string, string>>;
 }
 

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId, isUuidV4 } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
 import { constants, lstatSync, realpathSync, statfsSync } from 'node:fs';
@@ -509,7 +510,11 @@ export function createVideoMaterializer(
 
 /** Only committed rows reach cleanup; failed and unknown checkpoints stay intact. */
 export function createVideoCleanup(objects: AssetObjectStore, dataDirectory: string) {
-  return async (row: VideoExecution, signal: AbortSignal) => {
+  return async (
+    row: VideoExecution,
+    signal: AbortSignal,
+    isOutputDeleted?: (key: string) => Promise<boolean>,
+  ) => {
     const directory = join(dataDirectory, 'video', row.id);
     for (let index = 0; index < (row.checkpoint?.videos.length ?? 0); index++) {
       signal.throwIfAborted();
@@ -517,9 +522,18 @@ export function createVideoCleanup(objects: AssetObjectStore, dataDirectory: str
       const saved = await readReceipt(receipt, row.id, index, signal);
       if (!saved) continue;
       const rawKey = `mio/raw/${saved.assetId}/${saved.attemptId}`;
-      const raw = await waitForObjectHead(() => objects.head(rawKey, signal), signal);
-      signal.throwIfAborted();
-      verifyVideoObject(raw, saved, saved.rawEtag);
+      try {
+        const raw = await waitForObjectHead(() => objects.head(rawKey, signal), signal);
+        signal.throwIfAborted();
+        verifyVideoObject(raw, saved, saved.rawEtag);
+      } catch (error) {
+        signal.throwIfAborted();
+        if (
+          (error as { statusCode?: number } | null)?.statusCode !== HTTP_STATUS.NOT_FOUND ||
+          !(await isOutputDeleted?.(rawKey))
+        )
+          throw error;
+      }
       const staging = `mio/staging/video/${row.id}/${index}/${saved.attemptId}.media`;
       try {
         const value = await waitForObjectHead(() => objects.head(staging, signal), signal);

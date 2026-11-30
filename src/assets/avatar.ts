@@ -102,7 +102,14 @@ export function createAvatarOperations(
           if (error.status === 409) return 'not_ready';
           if (error.status === 400) return 'invalid_type';
         }
-        if (statusCode(error) === 404) return 'not_ready';
+        if (statusCode(error) === 404) {
+          try {
+            await store.owned(id, owner.userId);
+            return 'not_ready';
+          } catch (recheck) {
+            if (recheck instanceof AssetError && recheck.status === 404) return 'not_found';
+          }
+        }
         return 'unavailable';
       }
     },

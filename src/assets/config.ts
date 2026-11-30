@@ -51,3 +51,30 @@ export function readAssetConfig(env: NodeJS.ProcessEnv = process.env): AssetConf
     throw new Error('ASSET_CONFIG: explicit PostgreSQL and private COS settings required');
   }
 }
+
+/** Formal-object reclamation opts in separately and never expands the signing/staging identity. */
+export function readMediaGcConfig(
+  asset: AssetConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): AssetConfig | undefined {
+  if (env.MIO_ASSETS_MEDIA_GC_DELETE_ENABLED !== 'true') return;
+  const secretId = env.MIO_ASSETS_MEDIA_GC_COS_SECRET_ID;
+  const secretKey = env.MIO_ASSETS_MEDIA_GC_COS_SECRET_KEY;
+  const sessionToken = env.MIO_ASSETS_MEDIA_GC_COS_SESSION_TOKEN;
+  if (
+    !secretId ||
+    !secretKey ||
+    /\s/.test(secretId + secretKey) ||
+    secretId === asset.secretId ||
+    (sessionToken !== undefined && (!sessionToken || /\s/.test(sessionToken)))
+  )
+    throw new Error('ASSET_MEDIA_GC_CONFIG: distinct formal-object COS identity required');
+  return {
+    databaseURL: asset.databaseURL,
+    bucket: asset.bucket,
+    region: asset.region,
+    secretId,
+    secretKey,
+    ...(sessionToken ? { sessionToken } : {}),
+  };
+}

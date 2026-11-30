@@ -106,15 +106,14 @@ export class ConversationStore {
   private readonly pool: Pool;
   private readonly lease: PoolClient;
   private readonly mutations = new Map<string, Promise<unknown>>();
+  private readonly ownership = new AbortController();
   private active = true;
   private closing: Promise<void> | undefined;
 
   constructor(pool: Pool, lease: PoolClient) {
     this.pool = pool;
     this.lease = lease;
-    lease.on('error', () => {
-      this.active = false;
-    });
+    lease.on('error', () => this.markUnavailable());
   }
   private assertActive(): void {
     if (!this.active)
@@ -122,6 +121,22 @@ export class ConversationStore {
   }
   markUnavailable(): void {
     this.active = false;
+    this.ownership.abort();
+  }
+  get ownerSignal(): AbortSignal {
+    return this.ownership.signal;
+  }
+  private async assertOwnership(): Promise<void> {
+    this.assertActive();
+    // The connection that owns the lease must still answer, including before its error event.
+    await this.lease.query('SELECT 1');
+    this.assertActive();
+  }
+  async assertRequestWriter(actor: Principal, id: string, requestId: string): Promise<void> {
+    await this.assertOwnership();
+    const row = await this.owned(actor, id);
+    if (row.active_request !== requestId)
+      throw new ConversationError(HTTP_STATUS.CONFLICT, 'CONVERSATION_BUSY');
   }
   /** Keep native work and metadata in the same order without occupying a PG client. */
   private inConversationOrder<T>(id: string, work: () => Promise<T>): Promise<T> {
@@ -368,25 +383,38 @@ export class ConversationStore {
     actor: Principal,
     targetId: string,
     materialize: (nativeId: string, cutoff: number, selection?: ChatSelection) => Promise<void>,
+    protectNativeWrite = false,
   ): Promise<{ conversation: Conversation; created: boolean }> {
     return this.inConversationOrder(targetId, async () => {
-      const target = await this.transaction((client) => this.readOwned(actor, targetId, client));
-      if (target.state !== 'creating')
-        return { conversation: projectConversation(target), created: false };
-      if (target.forked_until_seq === null)
-        throw new ConversationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'CONVERSATION_UNKNOWN');
-      this.assertActive();
-      await materialize(
-        target.dsh_session_id,
-        Number(target.forked_until_seq),
-        target.model_binding ?? undefined,
-      );
-      return this.transaction(async (client) => {
-        const current = await this.readOwned(actor, targetId, client);
-        this.assertPrepared(target, current);
-        await client.query("UPDATE mio_conversations SET state='ready' WHERE id=$1", [targetId]);
-        return { conversation: projectConversation({ ...current, state: 'ready' }), created: true };
-      });
+      const write = async (target: ConversationRow, locked?: PoolClient) => {
+        if (target.state !== 'creating')
+          return { conversation: projectConversation(target), created: false };
+        if (target.forked_until_seq === null)
+          throw new ConversationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'CONVERSATION_UNKNOWN');
+        if (locked) await this.assertOwnership();
+        else this.assertActive();
+        await materialize(
+          target.dsh_session_id,
+          Number(target.forked_until_seq),
+          target.model_binding ?? undefined,
+        );
+        const finish = async (client: PoolClient) => {
+          const current = locked ? target : await this.readOwned(actor, targetId, client);
+          this.assertPrepared(target, current);
+          await client.query("UPDATE mio_conversations SET state='ready' WHERE id=$1", [targetId]);
+          return {
+            conversation: projectConversation({ ...current, state: 'ready' }),
+            created: true,
+          };
+        };
+        return locked ? finish(locked) : this.transaction(finish);
+      };
+      // Recovery and reconciliation must see the unfinished fork row locked until native flush.
+      if (protectNativeWrite)
+        return this.transaction(async (client) =>
+          write(await this.readOwned(actor, targetId, client), client),
+        );
+      return write(await this.transaction((client) => this.readOwned(actor, targetId, client)));
     });
   }
   async selectModel(
@@ -580,12 +608,25 @@ export class ConversationStore {
   async storageConversations(owner: string) {
     this.assertActive();
     return (
-      await this.pool.query<{ id: string; dsh_session_id: string; state: Conversation['state'] }>(
-        `SELECT id,dsh_session_id,state FROM mio_conversations WHERE owner_id=$1 AND archived_at IS NULL
-         AND (state='ready' OR (state='creating' AND forked_from_conversation_id IS NOT NULL)) ORDER BY id`,
+      await this.pool.query<
+        Pick<ConversationRow, 'id' | 'dsh_session_id' | 'state' | 'active_request'>
+      >(
+        `SELECT id,dsh_session_id,state,active_request FROM mio_conversations WHERE owner_id=$1 AND archived_at IS NULL
+         AND (state='ready' OR (state='creating' AND forked_from_conversation_id IS NOT NULL))
+         ORDER BY id FOR SHARE NOWAIT`,
         [owner],
       )
     ).rows;
+  }
+  /** Media owns its lock first here. An admission with the row locked may be waiting for media. */
+  async storageConversation(actor: Principal, id: string) {
+    this.assertActive();
+    const { rows } = await this.pool.query<Pick<ConversationRow, 'archived_at' | 'active_request'>>(
+      'SELECT archived_at,active_request FROM mio_conversations WHERE id=$1 AND owner_id=$2 FOR SHARE NOWAIT',
+      [id, actor.userId],
+    );
+    if (!rows[0]) throw new ConversationError(HTTP_STATUS.NOT_FOUND, 'CONVERSATION_NOT_FOUND');
+    return rows[0];
   }
   /** Frozen user-authorized clone samples remain references even when absent from tool arguments. */
   async storageAudioSampleIds(owner: string, id: string): Promise<string[]> {
@@ -655,6 +696,7 @@ export class ConversationStore {
     digest: string,
     resolveFresh: (row: Readonly<ConversationRow>) => Promise<RequestModelSnapshot | undefined>,
     resolveAudio?: (row: Readonly<ConversationRow>) => Promise<FrozenAudioContext | undefined>,
+    protectAssets?: (audio: FrozenAudioContext | undefined) => Promise<void>,
   ) {
     return this.inConversationOrder(id, async () => {
       const prepared = await this.transaction((client) =>
@@ -691,6 +733,7 @@ export class ConversationStore {
         const current = await this.readReception(actor, id, requestId, digest, client);
         if (current.old) return { row: current.row, receipt: receipt(current.old), fresh: false };
         this.assertPrepared(row, current.row);
+        await protectAssets?.(audioContext);
         const accepted = (
           await client.query<ReceiptRow>(
             `INSERT INTO mio_conversation_requests(conversation_id,request_id,digest,status,model_binding,audio_context)
@@ -832,7 +875,7 @@ export class ConversationStore {
   }
   close(): Promise<void> {
     return (this.closing ??= (async () => {
-      this.active = false;
+      this.markUnavailable();
       try {
         await this.lease.query(`SELECT pg_advisory_unlock(${LOCK})`).catch(() => {});
       } finally {
@@ -843,7 +886,10 @@ export class ConversationStore {
   }
 }
 
-export async function createConversationStore(databaseURL: string): Promise<ConversationStore> {
+export async function createConversationStore(
+  databaseURL: string,
+  assertNativeSettled?: (nativeId: string) => Promise<void>,
+): Promise<ConversationStore> {
   const pool = new Pool({
     connectionString: databaseURL,
     max: 5,
@@ -863,15 +909,31 @@ export async function createConversationStore(databaseURL: string): Promise<Conv
     );
     if (!lock.rows[0]!.locked)
       throw new Error('CONVERSATION_INSTANCE: metadata schema already owned');
-    // Only after exclusive ownership: a restart never re-sends an uncertain request.
-    await lease.query(
-      `UPDATE mio_conversation_requests SET status='unknown',error_code='PROCESS_INTERRUPTED',updated_at=now() WHERE status IN ('accepted','input-persisted')`,
-    );
-    await lease.query(
-      `UPDATE mio_conversations SET active_request=NULL,
-         state=CASE WHEN state='creating' AND fork_request_id IS NULL THEN 'unknown' ELSE state END
-       WHERE active_request IS NOT NULL OR (state='creating' AND fork_request_id IS NULL)`,
-    );
+    // Clear interrupted markers only after both metadata and native writers are quiescent.
+    await lease.query('BEGIN');
+    try {
+      if (assertNativeSettled) {
+        const interrupted = await lease.query<Pick<ConversationRow, 'dsh_session_id'>>(
+          `SELECT dsh_session_id FROM mio_conversations
+           WHERE active_request IS NOT NULL OR state='creating' ORDER BY id FOR UPDATE NOWAIT`,
+        );
+        for (const row of interrupted.rows) await assertNativeSettled(row.dsh_session_id);
+      }
+      await lease.query(
+        `UPDATE mio_conversation_requests SET status='unknown',error_code='PROCESS_INTERRUPTED',updated_at=now() WHERE status IN ('accepted','input-persisted')`,
+      );
+      await lease.query(
+        `UPDATE mio_conversations SET active_request=NULL,
+           state=CASE WHEN state='creating' AND fork_request_id IS NULL THEN 'unknown' ELSE state END
+         WHERE active_request IS NOT NULL OR (state='creating' AND fork_request_id IS NULL)`,
+      );
+      await lease.query('COMMIT');
+    } catch (error) {
+      await lease.query('ROLLBACK').catch(() => {});
+      if ((error as { code?: string }).code === '55P03')
+        throw new Error('CONVERSATION_INSTANCE: previous metadata writer is still active');
+      throw error;
+    }
     return new ConversationStore(pool, lease);
   } catch (error) {
     lease?.release();

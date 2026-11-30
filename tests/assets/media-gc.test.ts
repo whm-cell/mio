@@ -1,0 +1,413 @@
+import { randomUUID } from 'node:crypto';
+import { expect, test, vi } from 'vitest';
+import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
+import { createMediaAssetGc, createAssetGc, enqueueAssetGc } from '../../src/assets/gc.ts';
+import { AssetStore } from '../../src/assets/store.ts';
+import { readMediaGcConfig } from '../../src/assets/config.ts';
+import {
+  replaceAssetHolders,
+  replaceBusinessAssetReference,
+} from '../../src/asset-library/references.ts';
+import { libraryFixture } from '../asset-library/fixture.ts';
+
+async function gcFixture(compute = false) {
+  const f = await libraryFixture(compute);
+  const cloud = new Set<string>();
+  const deletion = vi.fn(async (key: string) => {
+    cloud.delete(key);
+  });
+  const head = vi.fn(async (key: string) => {
+    if (!cloud.has(key)) throw Object.assign(new Error('absent'), { statusCode: 404 });
+    return { size: 42, etag: 'same' };
+  });
+  Object.assign(f.objects, { hasPendingWrites: () => false, delete: deletion, head });
+  const domain = new AccountDomainStore(f.pool);
+  const gc = createMediaAssetGc(domain, f.objects, [], true);
+  const dry = createMediaAssetGc(domain, f.objects, [], false);
+  const key = async (id: string) => {
+    const raw = (
+      await f.pool.query<{ raw_key: string }>('SELECT raw_key FROM mio_assets WHERE id=$1', [id])
+    ).rows[0]!.raw_key;
+    cloud.add(raw);
+    return raw;
+  };
+  const journal = async (key: string) =>
+    (
+      await f.pool.query<{ state: string; attempts: number; media_asset_id: string | null }>(
+        'SELECT state,attempts,media_asset_id FROM mio_asset_gc_objects WHERE object_key=$1',
+        [key],
+      )
+    ).rows[0];
+  return { ...f, domain, gc, dry, cloud, deletion, head, key, journal };
+}
+
+const signal = () => AbortSignal.timeout(5000);
+
+test('dry-run distinguishes held and unreferenced recorded media without closing subsequent binds', async () => {
+  const f = await gcFixture();
+  const unheld = await f.asset();
+  const key = await f.key(unheld);
+  const h = await f.history();
+  const audit = await f.dry.scan();
+  expect(audit.candidates).toEqual([
+    { assetId: unheld, ownerId: f.ownerId, exactObjectKeys: [key] },
+  ]);
+  expect(audit.observations).toEqual(
+    expect.arrayContaining([
+      { assetId: unheld, ownerId: f.ownerId, outcome: 'candidate' },
+      { assetId: h.input.assetId, ownerId: f.ownerId, outcome: 'held' },
+    ]),
+  );
+  const unresolved = createMediaAssetGc(
+    f.domain,
+    f.objects,
+    [
+      {
+        type: 'conversation',
+        async read() {
+          return [{ type: 'conversation', id: 'active', assetIds: null }];
+        },
+      },
+    ],
+    true,
+  );
+  expect(
+    (await unresolved.scan()).observations.every(({ outcome }) => outcome === 'unavailable'),
+  ).toBe(true);
+  expect(await f.journal(key)).toBeUndefined();
+  expect(f.deletion).not.toHaveBeenCalled();
+  await f.transaction((client) =>
+    replaceAssetHolders(client, f.ownerId, [
+      { type: 'audio_record', id: randomUUID(), assetIds: [unheld] },
+    ]),
+  );
+  expect(await f.gc.inspect(f.ownerId, unheld)).toBeNull();
+});
+
+test('clear, independent canvas occurrences, an archived project and a retained regular copy hold identical bytes until final release', async () => {
+  const f = await gcFixture();
+  const h = await f.history();
+  const assetId = h.input.assetId;
+  const rawKey = await f.key(assetId);
+  const copy = (
+    await f.store.personal.save(f.ownerId, {
+      requestId: randomUUID(),
+      targetFolderId: null,
+      sources: [{ kind: 'generation_history', historyId: h.historyId }],
+    })
+  ).items[0]!;
+  const other = await f.history();
+  const canvas = { type: 'canvas' as const, id: randomUUID() };
+  const archive = { type: 'drama_project' as const, id: randomUUID() };
+  const reference = (
+    context: typeof canvas | typeof archive,
+    positionId: string,
+    assetIds: string[],
+  ) =>
+    f.transaction((client) =>
+      replaceBusinessAssetReference(client, f.ownerId, { context, positionId, assetIds }),
+    );
+  await reference(canvas, 'result:node-a', [assetId]);
+  await reference(canvas, 'result:node-b:old', [assetId]);
+  await reference(canvas, 'result:node-b:now', [other.input.assetId]);
+  await reference(archive, 'episode/archived/creation-form/slot', [assetId]);
+  await f.store.history.delete(f.ownerId, { requestId: randomUUID(), historyIds: [h.historyId] });
+  expect(await f.store.recycle.empty(f.ownerId, randomUUID())).toEqual({ purgedBatchCount: 1 });
+  const retained = async () => {
+    expect(await f.gc.inspect(f.ownerId, assetId)).toBeNull();
+    expect(f.cloud.has(rawKey)).toBe(true);
+  };
+  await retained();
+  await reference(canvas, 'result:node-a', []);
+  expect(
+    (
+      await f.call('/api/v1/downloads/resolve', {
+        source: {
+          kind: 'business_reference',
+          context: canvas,
+          positionId: 'result:node-b:old',
+          assetId,
+        },
+      })
+    ).status,
+  ).toBe(200);
+  await retained();
+  await reference(canvas, 'result:node-b:old', []);
+  await retained();
+  await reference(archive, 'episode/archived/creation-form/slot', []);
+  await retained();
+  expect(
+    (
+      await f.call('/api/v1/downloads/resolve', {
+        source: { kind: 'item', libraryItemId: copy.libraryItemId },
+      })
+    ).status,
+  ).toBe(200);
+  const last = await f.store.personal.operate(f.ownerId, 'deletions', {
+    requestId: randomUUID(),
+    targetFolderId: null,
+    items: [{ kind: 'item', libraryItemId: copy.libraryItemId, baseRevision: copy.revision }],
+  });
+  await retained();
+  await f.store.recycle.purge(f.ownerId, {
+    requestId: randomUUID(),
+    batchIds: last.recycleBatchIds,
+  });
+  expect(await f.gc.inspect(f.ownerId, assetId)).toEqual({
+    assetId,
+    ownerId: f.ownerId,
+    exactObjectKeys: [rawKey],
+  });
+  expect(await f.gc.collect(f.ownerId, signal())).toEqual({ done: true, remaining: 0 });
+  expect(f.deletion).toHaveBeenCalledExactlyOnceWith(rawKey, expect.any(AbortSignal));
+  expect(f.cloud.has(rawKey)).toBe(false);
+  expect(await f.gc.inspect(f.ownerId, other.input.assetId)).toBeNull();
+});
+
+test('expired frozen batches release eligibility while an unexpired or work-held neighbor remains protected', async () => {
+  const f = await gcFixture();
+  const a = await f.history();
+  const b = await f.history();
+  const deleted = await f.store.history.delete(f.ownerId, {
+    requestId: randomUUID(),
+    historyIds: [a.historyId, b.historyId],
+  });
+  for (const h of [a, b]) expect(await f.gc.inspect(f.ownerId, h.input.assetId)).toBeNull();
+  await f.pool.query(
+    `UPDATE mio_recycle_batches SET deleted_at=statement_timestamp()-interval '30 days',expires_at=statement_timestamp()
+    WHERE owner_id=$1`,
+    [f.ownerId],
+  );
+  await f.transaction((client) =>
+    replaceAssetHolders(client, f.ownerId, [
+      { type: 'canvas:' + randomUUID(), id: 'slot:legacy', assetIds: [b.input.assetId] },
+    ]),
+  );
+  expect(await f.gc.inspect(f.ownerId, a.input.assetId)).toMatchObject({
+    assetId: a.input.assetId,
+  });
+  expect(await f.gc.inspect(f.ownerId, b.input.assetId)).toBeNull();
+  await expect(
+    f.store.recycle.restore(f.ownerId, {
+      requestId: randomUUID(),
+      batchIds: [deleted.items[0]!.recycleBatchId],
+    }),
+  ).rejects.toMatchObject({ status: 409 });
+  expect(await f.store.recycle.expire()).toBe(2);
+  expect(await f.gc.collect(f.ownerId, signal())).toEqual({ done: true, remaining: 0 });
+});
+
+test('the first committed binding or claim wins under competing transactions and old erasure cannot reset its lease', async () => {
+  const f = await gcFixture();
+  const assetId = await f.asset();
+  const key = await f.key(assetId);
+  const ctx = { type: 'canvas' as const, id: randomUUID() };
+  const put = (ids: string[]) => ({ context: ctx, positionId: 'slot:independent', assetIds: ids });
+  const won = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const binding = f.transaction(async (client) => {
+    await replaceBusinessAssetReference(client, f.ownerId, put([assetId]));
+    won.resolve();
+    await release.promise;
+  });
+  await won.promise;
+  const pending = f.gc.inspect(f.ownerId, assetId);
+  release.resolve();
+  await binding;
+  expect(await pending).toBeNull();
+  await f.transaction((client) => replaceBusinessAssetReference(client, f.ownerId, put([])));
+  expect(await f.gc.inspect(f.ownerId, assetId)).toMatchObject({ assetId });
+  await expect(
+    f.transaction((client) => replaceBusinessAssetReference(client, f.ownerId, put([assetId]))),
+  ).rejects.toMatchObject({ status: 404, code: 'ASSET_NOT_FOUND' });
+  await expect(new AssetStore(f.pool).owned(assetId, f.ownerId)).rejects.toMatchObject({
+    status: 404,
+    code: 'ASSET_NOT_FOUND',
+  });
+  await f.gc.collect(f.ownerId, signal());
+  await f.domain.transaction(f.ownerId, (client) => enqueueAssetGc(client, f.ownerId, [key]));
+  expect(await f.journal(key)).toEqual({ state: 'deleted', attempts: 0, media_asset_id: assetId });
+  expect(await createAssetGc(f.domain, f.objects, true).collect(f.ownerId, signal())).toEqual({
+    done: true,
+    remaining: 0,
+  });
+  expect(f.deletion).toHaveBeenCalledTimes(1);
+});
+
+test.each(['lost COS delete response', 'database interruption after deletion'])(
+  'resumes %s using the same claimed key',
+  async (failure) => {
+    const f = await gcFixture();
+    const assetId = await f.asset();
+    const key = await f.key(assetId);
+    const undisturbed = await f.key(await f.asset());
+    if (failure === 'lost COS delete response')
+      f.deletion.mockImplementationOnce(async (key) => {
+        f.cloud.delete(key);
+        throw new Error('synthetic timeout');
+      });
+    else
+      await f.pool.query(`CREATE FUNCTION reject_gc_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+       BEGIN RAISE EXCEPTION 'synthetic disconnect after cloud deletion'; END $$;
+     CREATE TRIGGER reject_gc_ack BEFORE UPDATE ON mio_asset_gc_objects
+       FOR EACH ROW WHEN(NEW.state='deleted') EXECUTE FUNCTION reject_gc_ack()`);
+    expect(await f.gc.inspect(f.ownerId, assetId)).toMatchObject({ exactObjectKeys: [key] });
+    await expect(f.gc.collect(f.ownerId, signal())).rejects.toThrow(/synthetic/);
+    expect(await f.journal(key)).toEqual({
+      state: 'pending',
+      attempts: 1,
+      media_asset_id: assetId,
+    });
+    expect(f.cloud.has(undisturbed)).toBe(true);
+    if (failure.startsWith('database'))
+      await f.pool.query('DROP TRIGGER reject_gc_ack ON mio_asset_gc_objects');
+    await f.pool.query(
+      'UPDATE mio_asset_gc_objects SET next_attempt_at=now() WHERE object_key=$1',
+      [key],
+    );
+    expect(await f.gc.collect(f.ownerId, signal())).toEqual({ done: true, remaining: 0 });
+    expect(await f.journal(key)).toEqual({
+      state: 'deleted',
+      attempts: 0,
+      media_asset_id: assetId,
+    });
+    expect(f.deletion.mock.calls.map(([key]) => key)).toEqual([key]);
+  },
+);
+
+test('freezes a private HLS package using the exact registered files and the persisted current attempt receipt', async () => {
+  const f = await gcFixture(true);
+  const assetId = await f.asset(f.ownerId, 'video/mp4');
+  const raw = await f.key(assetId);
+  const jobId = randomUUID(),
+    attemptId = randomUUID(),
+    commandId = randomUUID();
+  const prefix = `mio/media/${jobId}/${attemptId}/`;
+  const receipt = prefix + 'manifest.json';
+  const outputs = [
+    ['preview.mp4', 'preview', 'video/mp4'],
+    ['poster.jpg', 'poster', 'image/jpeg'],
+    ['main.m3u8', 'hls', 'application/vnd.apple.mpegurl'],
+    ['part/chunk.m3u8', 'hls', 'application/vnd.apple.mpegurl'],
+    ['part/chunk0.ts', 'segment', 'video/mp2t'],
+  ] as const;
+  await f.pool.query(
+    `INSERT INTO mio_media_jobs(id,owner_id,request_id,request_hash,operation,
+      parameters,inputs,profile,state,attempt,attempt_id,command_id)
+    VALUES($1,$2,$3,'test','video.derivatives','{"profile":"ordinary"}',$4,'standard-media','succeeded',1,$5,$6)`,
+    [jobId, f.ownerId, randomUUID(), JSON.stringify([{ assetId, key: raw }]), attemptId, commandId],
+  );
+  const transferred = [{ assetId, key: raw }];
+  for (const [index, [name, role, mime]] of outputs.entries()) {
+    const id = randomUUID(),
+      key = prefix + name;
+    await f.pool.query(
+      `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,raw_key,state,asset_kind,storage_class,expires_at,staging_deleted_at)
+      VALUES($1,$2,$3,$4,42,$5,'ready','derived','internal',now(),now())`,
+      [id, f.ownerId, name, mime, key],
+    );
+    await f.pool.query(
+      `INSERT INTO mio_media_files(asset_id,job_id,name,role,object_key,size_bytes,etag,sha256,content_type,ordinal)
+      VALUES($1,$2,$3,$4,$5,42,'etag',$6,$7,$8)`,
+      [id, jobId, name, role, key, 'a'.repeat(64), mime, index],
+    );
+    f.cloud.add(key);
+    transferred.push({ assetId: id, key });
+  }
+  f.cloud.add(receipt);
+  const unrelated = prefix + 'unregistered.ts';
+  f.cloud.add(unrelated);
+  await f.pool.query('INSERT INTO mio_media_inbox(id,payload) VALUES($1,$2)', [
+    randomUUID(),
+    JSON.stringify({
+      jobId,
+      attemptId,
+      commandId,
+      state: 'succeeded',
+      manifest: { key: receipt },
+      _verificationErrors: ['earlier lost receipt before confirmed replay'],
+    }),
+  ]);
+  const clip = transferred[1]!;
+  expect(await f.gc.inspect(f.ownerId, clip.assetId)).toBeNull();
+  const held = { type: 'canvas:' + randomUUID(), id: 'result:retained', assetIds: [clip.assetId] };
+  await f.transaction((client) => replaceAssetHolders(client, f.ownerId, [held]));
+  expect(await f.gc.inspect(f.ownerId, assetId)).toBeNull();
+  await f.transaction((client) =>
+    replaceAssetHolders(client, f.ownerId, [{ ...held, assetIds: [] }]),
+  );
+  const frozen = (await f.gc.inspect(f.ownerId, assetId))!;
+  expect(frozen.exactObjectKeys).toEqual([...transferred.map(({ key }) => key), receipt].sort());
+  await f.gc.collect(f.ownerId, signal());
+  expect(f.cloud).toEqual(new Set([unrelated]));
+  expect(
+    (await f.pool.query('SELECT DISTINCT media_asset_id,state FROM mio_asset_gc_objects')).rows,
+  ).toEqual([{ media_asset_id: assetId, state: 'deleted' }]);
+});
+
+test('ordinary physical GC opts in with a separate private COS credential identity', () => {
+  const asset = {
+    databaseURL: 'postgres://example.invalid/gc',
+    bucket: 'bucket-12345',
+    region: 'ap-test',
+    secretId: 'runtime',
+    secretKey: 'runtime-secret',
+  };
+  expect(readMediaGcConfig(asset, {})).toBeUndefined();
+  expect(() => readMediaGcConfig(asset, { MIO_ASSETS_MEDIA_GC_DELETE_ENABLED: 'true' })).toThrow(
+    'distinct',
+  );
+  expect(
+    readMediaGcConfig(asset, {
+      MIO_ASSETS_MEDIA_GC_DELETE_ENABLED: 'true',
+      MIO_ASSETS_MEDIA_GC_COS_SECRET_ID: 'gc-id',
+      MIO_ASSETS_MEDIA_GC_COS_SECRET_KEY: 'gc-key',
+    }),
+  ).toEqual({ ...asset, secretId: 'gc-id', secretKey: 'gc-key' });
+});
+
+test('reconnects after the actual acknowledgement connection is terminated', async () => {
+  const f = await gcFixture();
+  const assetId = await f.asset();
+  const exactKey = await f.key(assetId);
+  await f.gc.inspect(f.ownerId, assetId);
+  const gateKey = parseInt(randomUUID().slice(0, 7), 16);
+  await f.pool.query(`CREATE FUNCTION gc_wait_before_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN PERFORM pg_advisory_xact_lock(${gateKey}); RETURN NEW; END $$;
+    CREATE TRIGGER gc_wait_before_ack BEFORE UPDATE ON mio_asset_gc_objects FOR EACH ROW
+    WHEN(NEW.state='deleted') EXECUTE FUNCTION gc_wait_before_ack()`);
+  const gate = await f.pool.connect();
+  let executing: Promise<unknown> | undefined;
+  try {
+    const gatePid = (
+      await gate.query<{ pid: number }>(
+        'SELECT pg_advisory_lock($1::bigint),pg_backend_pid() AS pid',
+        [gateKey],
+      )
+    ).rows[0]!.pid;
+    executing = f.gc.collect(f.ownerId, signal()).catch((error: unknown) => error);
+    let deletionPid: number | undefined;
+    await vi.waitFor(async () => {
+      const { rows } = await f.pool.query<{ pid: number }>(
+        `SELECT pid FROM pg_stat_activity WHERE application_name=$1 AND $2::int=ANY(pg_blocking_pids(pid))`,
+        [f.database.applicationName, gatePid],
+      );
+      expect(rows).toHaveLength(1);
+      deletionPid = rows[0]!.pid;
+    });
+    expect(f.cloud.has(exactKey)).toBe(false);
+    expect(
+      (await f.pool.query('SELECT pg_terminate_backend($1) AS ended', [deletionPid])).rows,
+    ).toEqual([{ ended: true }]);
+  } finally {
+    await gate.query('SELECT pg_advisory_unlock($1::bigint)', [gateKey]);
+    gate.release();
+  }
+  expect(await executing).toBeInstanceOf(Error);
+  expect((await f.journal(exactKey))?.state).toBe('pending');
+  await f.pool.query(`DROP TRIGGER gc_wait_before_ack ON mio_asset_gc_objects;
+    UPDATE mio_asset_gc_objects SET next_attempt_at=now()`);
+  expect(await f.gc.collect(f.ownerId, signal())).toEqual({ done: true, remaining: 0 });
+  expect(f.deletion.mock.calls.map(([key]) => key)).toEqual([exactKey]);
+  expect((await f.journal(exactKey))?.state).toBe('deleted');
+});

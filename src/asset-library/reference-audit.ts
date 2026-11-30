@@ -148,7 +148,7 @@ export async function auditAssetReferences(databaseURL: string, options: Options
     errorCode: null as string | null,
     sourceIssues: {} as Record<string, string>,
     limits: [
-      'External auth/native-conversation and drama source authority is not verified.',
+      'External auth/native-conversation source authority is not verified.',
       'Pending task commands and dependency closure need their domain reconciliation; observed zero counts never grant deletion.',
       'Personal recycle roots are observed conservatively; frozen membership and ownership are not verified.',
       'Counts conservatively include stored references and direct positions; overlaps are not unique holder totals.',
@@ -206,7 +206,11 @@ export async function auditAssetReferences(databaseURL: string, options: Options
       'external-auth',
       'external-provider-audio',
       'native-conversation-logs',
-      'drama-domain',
+      ...(referenceAuditSources.some(
+        (source) => source.name === 'drama' && source.tables.every((table) => available.has(table)),
+      )
+        ? []
+        : ['drama-domain']),
       'personal-folder-recycle',
     ];
     report.observedSources = referenceAuditSources

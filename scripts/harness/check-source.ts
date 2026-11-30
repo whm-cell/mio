@@ -457,6 +457,8 @@ export async function checkSource(root: string, files: readonly string[], harnes
         'src/canvas/image-publication.ts',
         'src/asset-library/schema.ts',
         'src/asset-library/store.ts',
+        'src/asset-library/gc-schema.ts',
+        'src/asset-library/gc-claims.ts',
         'src/asset-library/media-dependencies.ts',
         'src/asset-library/history.ts',
         'src/asset-library/history-recycle.ts',
@@ -493,6 +495,11 @@ export async function checkSource(root: string, files: readonly string[], harnes
         'src/generations/video-inputs.ts',
         'src/admin/store.ts',
         'src/admin/schema.ts',
+        'src/drama/schema.ts',
+        'src/drama/support.ts',
+        'src/drama/project-store.ts',
+        'src/drama/subject-store.ts',
+        'src/drama/storyboard-store.ts',
       ].includes(file);
       if (
         ((authPackage || specifier.startsWith('@better-auth/')) && !beneath(file, 'src/auth')) ||
@@ -542,7 +549,8 @@ export async function checkSource(root: string, files: readonly string[], harnes
             (beneath(file, 'src/providers') ||
               beneath(file, 'src/conversations') ||
               beneath(file, 'src/materials') ||
-              beneath(file, 'src/admin')) &&
+              beneath(file, 'src/admin') ||
+              beneath(file, 'src/drama')) &&
             beneath(localTarget, 'src/dsh')
           )
             errors.push(`DSH_BOUNDARY ${file}: business modules must not import src/dsh`);

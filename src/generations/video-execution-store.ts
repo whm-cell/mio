@@ -343,17 +343,14 @@ export class VideoExecutionStore {
         );
         if (
           (state === 'rejected' || state === 'failed' || state === 'cancelled') &&
-          code !== 'VIDEO_QUERY_LIMIT'
+          (state !== 'failed' || code === 'VIDEO_UPSTREAM_FAILED')
         ) {
           await client.query(
             "DELETE FROM mio_library_references WHERE owner_id=$1 AND consumer_kind='video-generation-task' AND resource_id=$2",
             [row.owner_id, row.id],
           );
-          // A query authentication/response failure does not prove the upstream job stopped.
-          if (
-            row.command.materialInputs?.length &&
-            (state !== 'failed' || code === 'VIDEO_UPSTREAM_FAILED')
-          )
+          // Query failures do not prove the upstream job stopped.
+          if (row.command.materialInputs?.length)
             await releaseMaterialVideoReferences(client, row.owner_id, row.id);
         }
       }

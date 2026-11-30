@@ -63,7 +63,11 @@ export async function createLibraryDownloads(
       if (selection.kind === 'personal_library' && !personalEnabled)
         throw new DownloadError(HTTP_STATUS.CONFLICT, 'DOWNLOAD_SOURCE_UNAVAILABLE');
       const original = await snapshot(async (client) => {
-        if (selection.kind === 'business_reference' || selection.kind === 'project_upload') {
+        if (
+          selection.kind === 'business_reference' ||
+          selection.kind === 'project_upload' ||
+          selection.kind === 'drama_result'
+        ) {
           const row = await readBusinessDownloadOriginal(client, owner, selection);
           return { row, view: downloadOriginal(owner, row, false) };
         }

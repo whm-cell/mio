@@ -1,3 +1,5 @@
+import { dramaPositionsSQL, dramaPositionTables } from './drama-positions.ts';
+
 // The timestamp is the transaction's deletion timestamp, not evidence of a complete
 // historical tree. Earlier independently deleted children must not be reconstructed.
 const personalRecycleTree = `WITH RECURSIVE tree(batch_id,owner_id,folder_id,deleted_at) AS (
@@ -9,8 +11,23 @@ const personalRecycleTree = `WITH RECURSIVE tree(batch_id,owner_id,folder_id,del
     ON f.parent_id=t.folder_id AND f.owner_id=t.owner_id AND f.deleted_at=t.deleted_at
 )`;
 
+// Expired open batches still require reconciliation before their lifecycle can safely finish.
+const personalRecycleDiagnosticTree = personalRecycleTree.replace(
+  "(b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp()))",
+  "b.state IN ('open','emptying')",
+);
+
 /** Actual persisted positions, including retained versions and archived works. No release policy. */
 export const referenceAuditSources = [
+  {
+    name: 'drama',
+    category: 'business',
+    tables: dramaPositionTables,
+    sql:
+      'SELECT asset_id,owner_id,kind,resource_id,position_key FROM (' +
+      dramaPositionsSQL +
+      ') positions',
+  },
   {
     name: 'history',
     category: 'history',
@@ -108,7 +125,7 @@ export const referenceAuditSources = [
     sql: `SELECT (i.value->>'assetId')::uuid AS asset_id,j.owner_id,'video-generation-task'::text AS kind,j.id::text AS resource_id,
       'input:'||(i.ordinality-1)::text AS position_key FROM mio_video_jobs j CROSS JOIN LATERAL jsonb_array_elements(
         CASE WHEN jsonb_typeof(j.command->'inputSnapshot')='array' THEN j.command->'inputSnapshot' ELSE '[]'::jsonb END) WITH ORDINALITY i(value,ordinality)
-      WHERE (j.state IN ('accepted','submitted','processing','materializing','unknown','partial','materialization_failed') OR (j.state='failed' AND j.error_code='VIDEO_QUERY_LIMIT'))
+      WHERE (j.state IN ('accepted','submitted','processing','materializing','unknown','partial','materialization_failed') OR (j.state='failed' AND j.error_code IS DISTINCT FROM 'VIDEO_UPSTREAM_FAILED'))
         AND (i.value->>'assetId') ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'`,
   },
   {
@@ -151,7 +168,19 @@ export type ReferenceAuditCategory =
 
 /** Unclassified/stale references remain observed holds; these sets never authorize release. */
 export const referenceAuditKinds = {
-  business: ['conversation-image', 'profile-avatar', 'audio-output', 'voice-preview'],
+  business: [
+    'conversation-image',
+    'profile-avatar',
+    'audio-output',
+    'voice-preview',
+    'drama-project-cover',
+    'drama-subject-candidate',
+    'drama-subject-final',
+    'drama-subject-reference',
+    'drama-shot-candidate',
+    'drama-shot-image-final',
+    'drama-shot-video-final',
+  ],
   tasks: [
     'image-generation-task',
     'video-generation-task',
@@ -206,7 +235,7 @@ export const referenceAuditChecks = [
   {
     name: 'personal-recycle-missing-tree-members',
     table: 'mio_personal_recycle_batches',
-    sql: `${personalRecycleTree}
+    sql: `${personalRecycleDiagnosticTree}
       SELECT count(*)::text AS n FROM (
         SELECT t.batch_id,t.folder_id AS member_id,'folder'::text AS kind FROM tree t
         WHERE NOT EXISTS (SELECT 1 FROM mio_personal_recycle_folders m
@@ -221,7 +250,7 @@ export const referenceAuditChecks = [
   {
     name: 'personal-recycle-active-descendants',
     table: 'mio_personal_recycle_batches',
-    sql: `${personalRecycleTree}
+    sql: `${personalRecycleDiagnosticTree}
       SELECT count(*)::text AS n FROM (
         SELECT t.batch_id,f.id,'folder'::text AS kind FROM tree t JOIN mio_personal_folders f
           ON f.parent_id=t.folder_id AND f.owner_id=t.owner_id AND f.deleted_at IS NULL
@@ -234,7 +263,7 @@ export const referenceAuditChecks = [
     name: 'personal-recycle-tree-invalid',
     table: 'mio_personal_recycle_batches',
     sql: `SELECT count(*)::text AS n FROM mio_personal_recycle_batches b
-    WHERE (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp())) AND (
+    WHERE b.state IN ('open','emptying') AND (
       (b.kind='file' AND (
         NOT EXISTS (SELECT 1 FROM mio_personal_recycle_items i WHERE i.batch_id=b.id
           AND i.owner_id=b.owner_id AND i.item_id=b.root_item_id AND i.folder_id IS NOT DISTINCT FROM b.original_parent_id)
@@ -258,7 +287,7 @@ export const referenceAuditChecks = [
     name: 'personal-recycle-missing-root',
     table: 'mio_personal_recycle_batches',
     sql: `SELECT count(*)::text AS n FROM mio_personal_recycle_batches b
-    WHERE (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp())) AND (
+    WHERE b.state IN ('open','emptying') AND (
       (b.kind='file' AND NOT EXISTS (SELECT 1 FROM mio_personal_recycle_items i
         WHERE i.batch_id=b.id AND i.owner_id=b.owner_id AND i.item_id=b.root_item_id))
       OR (b.kind='folder' AND NOT EXISTS (SELECT 1 FROM mio_personal_recycle_folders f
@@ -270,7 +299,7 @@ export const referenceAuditChecks = [
     sql: `SELECT count(*)::text AS n FROM mio_personal_recycle_batches b
     JOIN mio_personal_recycle_items m ON m.batch_id=b.id
     LEFT JOIN mio_personal_items i ON i.id=m.item_id AND i.owner_id=b.owner_id
-    WHERE (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp())) AND (
+    WHERE b.state IN ('open','emptying') AND (
       m.owner_id IS DISTINCT FROM b.owner_id OR i.id IS NULL OR i.deleted_at IS DISTINCT FROM b.deleted_at
       OR i.asset_id IS DISTINCT FROM m.asset_id OR i.folder_id IS DISTINCT FROM m.folder_id
       OR i.name IS DISTINCT FROM m.name OR i.name_key IS DISTINCT FROM m.name_key)`,
@@ -281,7 +310,7 @@ export const referenceAuditChecks = [
     sql: `SELECT count(*)::text AS n FROM mio_personal_recycle_batches b
     JOIN mio_personal_recycle_folders m ON m.batch_id=b.id
     LEFT JOIN mio_personal_folders f ON f.id=m.folder_id AND f.owner_id=b.owner_id
-    WHERE (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp())) AND (
+    WHERE b.state IN ('open','emptying') AND (
       m.owner_id IS DISTINCT FROM b.owner_id OR f.id IS NULL OR f.deleted_at IS DISTINCT FROM b.deleted_at
       OR f.parent_id IS DISTINCT FROM m.parent_id OR f.name IS DISTINCT FROM m.name
       OR f.name_key IS DISTINCT FROM m.name_key OR f.display_depth IS DISTINCT FROM m.display_depth)`,
@@ -291,7 +320,7 @@ export const referenceAuditChecks = [
     table: 'mio_personal_recycle_batches',
     sql: `SELECT count(*)::text AS n FROM mio_personal_recycle_batches b
     JOIN mio_personal_recycle_items m ON m.batch_id=b.id
-    WHERE (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp())) AND NOT EXISTS (
+    WHERE b.state IN ('open','emptying') AND NOT EXISTS (
       SELECT 1 FROM mio_library_references r WHERE r.owner_id=b.owner_id AND r.asset_id=m.asset_id
         AND r.consumer_kind='personal-library-item' AND r.resource_id=m.item_id::text AND r.position_key='source')`,
   },
@@ -301,15 +330,15 @@ export const referenceAuditChecks = [
     sql: `SELECT count(*)::text AS n FROM (
       SELECT kind,id FROM (
         SELECT b.id AS batch_id,'file'::text AS kind,b.root_item_id AS id FROM mio_personal_recycle_batches b
-          WHERE (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp())) AND b.root_item_id IS NOT NULL
+          WHERE b.state IN ('open','emptying') AND b.root_item_id IS NOT NULL
         UNION SELECT b.id,'folder',b.root_folder_id FROM mio_personal_recycle_batches b
-          WHERE (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp())) AND b.root_folder_id IS NOT NULL
+          WHERE b.state IN ('open','emptying') AND b.root_folder_id IS NOT NULL
         UNION SELECT b.id,'file',m.item_id FROM mio_personal_recycle_batches b
           JOIN mio_personal_recycle_items m ON m.batch_id=b.id
-          WHERE (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp()))
+          WHERE b.state IN ('open','emptying')
         UNION SELECT b.id,'folder',m.folder_id FROM mio_personal_recycle_batches b
           JOIN mio_personal_recycle_folders m ON m.batch_id=b.id
-          WHERE (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp()))
+          WHERE b.state IN ('open','emptying')
       ) members GROUP BY kind,id HAVING count(*)>1
     ) overlap_groups`,
   },
@@ -350,7 +379,7 @@ export const referenceAuditChecks = [
     name: 'video-input-shape',
     table: 'mio_video_jobs',
     sql: `SELECT count(*)::text AS n FROM mio_video_jobs j
-    WHERE (state IN ('accepted','submitted','processing','materializing','unknown','partial','materialization_failed') OR (state='failed' AND error_code='VIDEO_QUERY_LIMIT'))
+    WHERE (state IN ('accepted','submitted','processing','materializing','unknown','partial','materialization_failed') OR (state='failed' AND error_code IS DISTINCT FROM 'VIDEO_UPSTREAM_FAILED'))
     AND (jsonb_typeof(command->'inputSnapshot') IS DISTINCT FROM 'array'
       OR EXISTS(SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(command->'inputSnapshot')='array' THEN command->'inputSnapshot' ELSE '[]'::jsonb END) i
         WHERE coalesce(i->>'assetId','') !~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'))`,

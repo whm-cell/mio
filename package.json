@@ -58,6 +58,7 @@
     "assets:migrate": "node scripts/service/migrate-assets.ts",
     "asset-library:migrate": "node scripts/service/migrate-asset-library.ts",
     "canvas:migrate": "node scripts/service/migrate-canvas.ts",
+    "drama:migrate": "node scripts/service/migrate-drama.ts",
     "asset-integrity:verify": "node scripts/service/verify-asset-integrity.ts",
     "material-references:backfill": "node scripts/service/backfill-material-references.ts",
     "audio:voices:import": "node --env-file-if-exists=.env scripts/service/import-system-voice.ts",
@@ -106,7 +107,12 @@
     "avatar-references:backfill": "node scripts/service/backfill-avatar-references.ts",
     "media-dependencies:backfill": "node scripts/service/backfill-media-dependencies.ts",
     "personal-library:migrate": "node scripts/service/migrate-personal-library.ts",
-    "asset-references:audit": "node scripts/service/audit-asset-references.ts"
+    "asset-references:audit": "node scripts/service/audit-asset-references.ts",
+    "assets:gc:dry-run": "node scripts/service/asset-gc-dry-run.ts",
+    "assets:gc:migrate": "node scripts/service/migrate-asset-gc.ts",
+    "assets:migration": "node scripts/migrations/asset-migration/cli.ts",
+    "assets:gc:fixture": "node scripts/service/collect-asset-fixture.ts",
+    "assets:cos:check": "node scripts/service/cos-browser-readiness.ts"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "4.1.0"

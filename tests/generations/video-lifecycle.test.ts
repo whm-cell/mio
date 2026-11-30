@@ -325,6 +325,29 @@ describe('durable video execution', () => {
     expect(f.protocol.submit).toHaveBeenCalledTimes(1);
     await f.store.recover(f.actor.userId, f.job.jobId);
   });
+  it.each(['VIDEO_AUTH', 'VIDEO_RESPONSE_INVALID', 'VIDEO_QUERY_LIMIT', 'VIDEO_UPSTREAM_FAILED'])(
+    'keeps ordinary input holds on uncertain query outcome %s',
+    async (code) => {
+      const f = await fixture();
+      const input = randomUUID();
+      await f.pool.query(
+        "INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at) VALUES($1,$2,'x.png','image/png',3,$3,$4,'ready',now())",
+        [input, f.actor.userId, `stage/${input}`, `raw/${input}`],
+      );
+      await f.pool.query(
+        "INSERT INTO mio_library_references(id,owner_id,asset_id,consumer_kind,resource_id,position_key) VALUES($1,$2,$3,'video-generation-task',$4,'input:0')",
+        [randomUUID(), f.actor.userId, input, f.job.jobId],
+      );
+      await f.run(await f.next());
+      vi.mocked(f.protocol.query).mockResolvedValueOnce({ state: 'failed', code });
+      await f.run(await f.next());
+      const result = await f.pool.query(
+        "SELECT 1 FROM mio_library_references WHERE consumer_kind='video-generation-task' AND resource_id=$1",
+        [f.job.jobId],
+      );
+      expect(result.rowCount).toBe(code === 'VIDEO_UPSTREAM_FAILED' ? 0 : 1);
+    },
+  );
   it('submits once, retains its upstream identity, and atomically registers the owner video asset', async () => {
     const f = await fixture();
     const input = randomUUID();

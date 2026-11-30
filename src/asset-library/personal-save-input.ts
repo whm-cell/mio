@@ -6,6 +6,7 @@ export const PERSONAL_SAVE_BODY_LIMIT = 32768;
 
 export type PersonalSaveSource =
   | { kind: 'generation_history'; historyId: string }
+  | { kind: 'drama_result'; projectId: string; assetId: string }
   | { kind: 'business_reference'; module: 'canvas'; canvasId: string; resultId: string }
   | { kind: 'project_upload'; module: 'canvas'; canvasId: string; assetId: string };
 
@@ -27,11 +28,13 @@ export function personalSaveSourceInput(value: unknown): PersonalSaveSource {
   const fields =
     source.kind === 'generation_history'
       ? ['kind', 'historyId']
-      : source.kind === 'business_reference'
-        ? ['kind', 'module', 'canvasId', 'resultId']
-        : source.kind === 'project_upload'
-          ? ['kind', 'module', 'canvasId', 'assetId']
-          : null;
+      : source.kind === 'drama_result'
+        ? ['kind', 'projectId', 'assetId']
+        : source.kind === 'business_reference'
+          ? ['kind', 'module', 'canvasId', 'resultId']
+          : source.kind === 'project_upload'
+            ? ['kind', 'module', 'canvasId', 'assetId']
+            : null;
   if (
     !fields ||
     fields.some((field) => !Object.hasOwn(source, field)) ||
@@ -40,6 +43,8 @@ export function personalSaveSourceInput(value: unknown): PersonalSaveSource {
     throw new PersonalFolderError('BODY_INVALID');
   if (source.kind === 'generation_history')
     return { kind: 'generation_history', historyId: id(source.historyId) };
+  if (source.kind === 'drama_result')
+    return { kind: 'drama_result', projectId: id(source.projectId), assetId: id(source.assetId) };
   if (source.module !== 'canvas') throw new PersonalFolderError('BODY_INVALID');
   const canvasId = id(source.canvasId);
   return source.kind === 'business_reference'
@@ -49,6 +54,8 @@ export function personalSaveSourceInput(value: unknown): PersonalSaveSource {
 
 export function personalSaveSourceKey(source: PersonalSaveSource): string {
   if (source.kind === 'generation_history') return JSON.stringify([source.kind, source.historyId]);
+  if (source.kind === 'drama_result')
+    return JSON.stringify([source.kind, source.projectId, source.assetId]);
   return JSON.stringify([
     source.kind,
     source.module,

@@ -1103,3 +1103,81 @@ it('fails closed and closes its connection when the required schema is absent', 
   expect(calls).toBe(0);
   await sessionsClosed(f);
 });
+
+it('diagnoses expired open personal recycle batches without counting them as unexpired holds', async () => {
+  const f = await fixture();
+  const [asset] = await seedAssets(f.pool);
+  const item = await personal(f.pool, asset!);
+  const batch = randomUUID();
+  await f.pool.query(
+    "UPDATE mio_personal_items SET deleted_at=now()-interval '31 days' WHERE id=$1",
+    [item],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_personal_recycle_batches
+    (id,owner_id,kind,root_item_id,deleted_at,expires_at)
+    SELECT $1,owner_id,'file',id,deleted_at,deleted_at+interval '30 days' FROM mio_personal_items WHERE id=$2`,
+    [batch, item],
+  );
+  const { items, summary } = await observe(f);
+  expect(items.get(asset!)!.holds.recycle).toBe('0');
+  expect(summary.sourceIssues['personal-recycle-missing-root']).toBe('1');
+  expect(summary.sourceIssues['personal-recycle-tree-invalid']).toBe('1');
+  expect(summary.deletionEligible).toBe(false);
+});
+
+it('reconstructs expired open folder trees to find omitted frozen members', async () => {
+  const f = await fixture();
+  const [asset] = await seedAssets(f.pool);
+  const folder = randomUUID(),
+    batch = randomUUID(),
+    item = await personal(f.pool, asset!);
+  await f.pool.query(
+    `INSERT INTO mio_personal_folders(id,owner_id,name,name_key,display_depth,deleted_at)
+    VALUES($1,'owner','folder','folder',2,now()-interval '31 days')`,
+    [folder],
+  );
+  await f.pool.query(
+    'UPDATE mio_personal_items SET folder_id=$2,deleted_at=(SELECT deleted_at FROM mio_personal_folders WHERE id=$2) WHERE id=$1',
+    [item, folder],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_personal_recycle_batches(id,owner_id,kind,root_folder_id,deleted_at,expires_at)
+    SELECT $1,owner_id,'folder',id,deleted_at,deleted_at+interval '30 days' FROM mio_personal_folders WHERE id=$2`,
+    [batch, folder],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_personal_recycle_folders(batch_id,owner_id,folder_id,name,name_key,display_depth)
+    VALUES($1,'owner',$2,'folder','folder',2)`,
+    [batch, folder],
+  );
+  const { items, summary } = await observe(f);
+  expect(summary.sourceIssues['personal-recycle-missing-tree-members']).toBe('1');
+  expect(items.get(asset!)!.holds.recycle).toBe('0');
+});
+
+it('audits failed video inputs when query outcome does not establish upstream termination', async () => {
+  const f = await fixture();
+  const [uncertain, failed] = await seedAssets(f.pool, [randomUUID(), randomUUID()]);
+  for (const [asset, code] of [
+    [uncertain, 'VIDEO_AUTH'],
+    [failed, 'VIDEO_UPSTREAM_FAILED'],
+  ]) {
+    await f.pool.query(
+      "INSERT INTO mio_video_jobs(id,owner_id,request_id,input_hash,command,state,error_code) VALUES($1,'owner',$2,$3,$4,'failed',$5)",
+      [
+        randomUUID(),
+        randomUUID(),
+        randomUUID().replaceAll('-', ''),
+        JSON.stringify({ inputSnapshot: [snapshot(asset!)] }),
+        code,
+      ],
+    );
+  }
+  const { items } = await observe(f);
+  expect(items.get(uncertain!)!.sources.video).toMatchObject({
+    observed: '1',
+    missingReference: '1',
+  });
+  expect(items.get(failed!)!.holds.tasks).toBe('0');
+});

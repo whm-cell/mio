@@ -6,6 +6,8 @@ import { createDownloadHandler } from './asset-library/downloads-http.ts';
 import { createCanvasProjects } from './canvas/store.ts';
 import { createCanvasHandler } from './canvas/http.ts';
 import { createCanvasImageExecutionService } from './canvas/execution-service.ts';
+import { createDramaStore } from './drama/store.ts';
+import { createDramaHandler } from './drama/http.ts';
 import { monotonicMs } from '@mio/foundation/time';
 import { createId } from '@mio/foundation/identifiers';
 import type { Context } from '@deepseek-ai/cordis';
@@ -210,6 +212,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     throw new Error('CANVAS_CONFIG: MIO_CANVAS_ENABLED must be true');
   if (canvasEnabled && (!authConfig || !assetConfig))
     throw new Error('CANVAS_CONFIG: authentication and assets required');
+  const dramaEnabled = process.env.MIO_DRAMA_ENABLED === 'true';
+  if (process.env.MIO_DRAMA_ENABLED !== undefined && !dramaEnabled)
+    throw new Error('DRAMA_CONFIG: MIO_DRAMA_ENABLED must be true');
+  if (dramaEnabled && (!authConfig || !assetConfig))
+    throw new Error('DRAMA_CONFIG: authentication and assets required');
   if (process.env.MIO_PERSONAL_LIBRARY_ENABLED !== undefined && !personalLibraryEnabled)
     throw new Error('PERSONAL_LIBRARY_CONFIG: MIO_PERSONAL_LIBRARY_ENABLED must be true');
   if (personalLibraryEnabled && (!authConfig || !assetConfig))
@@ -285,6 +292,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     let libraryDownloads: Awaited<ReturnType<typeof createLibraryDownloads>> | undefined;
     let canvasProjects: Awaited<ReturnType<typeof createCanvasProjects>> | undefined;
     let canvasImageExecutions: ReturnType<typeof createCanvasImageExecutionService> | undefined;
+    let dramaStore: Awaited<ReturnType<typeof createDramaStore>> | undefined;
     let recycleLifecycle: Awaited<ReturnType<typeof createRecycleLifecycle>> | undefined;
     let personalFolders: Awaited<ReturnType<typeof createPersonalFolders>> | undefined;
     let personalUploads: Awaited<ReturnType<typeof createPersonalUploads>> | undefined;
@@ -342,6 +350,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         const canvases = canvasProjects;
         if (canvases)
           canvasImageExecutions = createCanvasImageExecutionService(canvases, () => generations);
+        if (dramaEnabled)
+          dramaStore = await createDramaStore(assetConfig.databaseURL, authConfig.secret, {
+            objects,
+          });
+        const drama = dramaStore;
         const folders = personalFolders;
         vision = createConversationVision((owner, id, expected, signal) =>
           acquired.readVisionSource(owner, id, expected, signal),
@@ -357,6 +370,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               () => recycle?.close(),
               () => downloads.close(),
               async () => {
+                await drama?.close();
                 await canvasImageExecutions?.close();
                 await canvases?.close();
               },
@@ -454,6 +468,20 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
                 }),
               }),
             );
+        if (drama)
+          for (const path of [
+            '/api/v1/drama-projects',
+            '/api/v1/drama-episodes',
+            '/api/v1/drama-subjects',
+            '/api/v1/drama-shots',
+          ])
+            ctx.effect(() =>
+              ctx.webServer.register({
+                kind: 'prefix',
+                path,
+                handler: createDramaHandler(drama, auth.identity, authConfig.origins),
+              }),
+            );
         if (folders)
           ctx.effect(() =>
             ctx.webServer.register({
@@ -475,6 +503,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           () => assetHistory?.close(),
           () => libraryDownloads?.close(),
           async () => {
+            await dramaStore?.close();
             await canvasImageExecutions?.close();
             await canvasProjects?.close();
           },

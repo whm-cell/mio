@@ -42,3 +42,9 @@ Worker 把预览、封面、主/子清单、分片及内部 manifest 按明确�
 逻辑名称和MIME由服务端事实决定，文件名有界净化只影响下载展示；COS原件及其元数据不改。授权快照后的签名是短期bearer，无法因源条目随后隐藏而立即撤销；续签须重新核验逻辑身份。部署须允许准确客户端Origin的GET CORS，不能仅凭服务端读取成功或PUT预检通过证明浏览器可读。[下载清单](../apis/assets.md#post-apiv1downloadsmanifest)在同一只读快照中展开完整活动目录，保留空目录和独立副本，按已确认的5000目录/文件节点保护完成路径与已核验摘要预检后，才为所有文件本地签发原件票据；无COS HEAD/GET，不增加服务端ZIP文件或媒体租约。浏览器流式ZIP、续签对账、失败中止和实际解压仍须前后端联合验收。
 
 受控存量摘要核验由 `pnpm asset-integrity:verify --asset-id UUID [--apply]` 显式触发，直接按数据库登记键读取当前原件。先后 HEAD 只核对长度和 ETag，条件 GET 逐块计数并计算 SHA-256；忽略对象自报摘要，不以 ETag 代替内容摘要。该摘要读取复用图片/视频/音频现有 SDK 状态、精确长度、完成回执及取消处理，但不收集或拼接整文件缓冲。默认预览不写数据库，登记冲突不覆盖；摘要核验与下载清单签名的无媒体读取边界分别保留。HEAD 不具备 SDK 取消接口，命令的本地超时或取消会如实报告在途对象调用，不声称已取消云端请求。
+
+## 开发浏览器读取核对与 GC 权限
+
+`pnpm assets:cos:check` 只读检查开发桶；`--apply-cors` 先将完整旧规则备份到权限 0600 的私有文件，再仅为实际开发前端 `http://localhost:4320` 补 GET/HEAD、Range/If-Match 和 Content-Range/Content-Length/Accept-Ranges/ETag 暴露，保留其他规则，不使用通配 Origin。重复调用不重复写入。`--verify-read <精确已有对象键>` 有界读取一个字节并核对预检、206、Content-Range 和 HEAD；`--restore-cors <备份文件>` 可恢复原规则。应用与 Worker 不承担 ZIP 字节中转。
+
+正式 raw 清理与 staging 清理权限分离。当前 GC 运维适配器要求单独受限凭据，权限限定已批准的测试对象键及其具体版本的 HEAD/DeleteObject，不申请全桶枚举或版本删除权限。SDK 的 VersionId 用于原件身份冻结和精确版本删除，未启用版本身份的对象不进入该执行路径。历史原件与安全派生包实际清理仍未放行，须先完成所有消费者与依赖闭包覆盖及精确清单复核。

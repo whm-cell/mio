@@ -5,6 +5,11 @@
       "identity": "docs/tasks/legacy-migration/prd.md",
       "kind": "prd",
       "path": "docs/tasks/legacy-migration/prd.md"
+    },
+    {
+      "identity": "docs/tasks/legacy-migration/asset-migration.md",
+      "kind": "design",
+      "path": "docs/tasks/legacy-migration/asset-migration.md"
     }
   ]
 }

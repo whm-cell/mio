@@ -5,6 +5,7 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { AssetError } from '../assets/contracts.ts';
 import type { AssetConfig } from '../assets/config.ts';
 import type { AssetObjectStore } from '../assets/contracts.ts';
+import type { VersionedGcStorage } from '../asset-library/gc-executor.ts';
 
 /** Server-side credentials are scoped to this private bucket and are never returned to clients. */
 export function createCosStorage(config: AssetConfig): AssetObjectStore {
@@ -324,6 +325,124 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
     },
     async delete(Key) {
       await cos.deleteObject({ Bucket, Region, Key });
+    },
+  };
+}
+
+export interface CosCorsTransport {
+  getBucketCors(
+    params: { Bucket: string; Region: string },
+    callback: (error: unknown, data?: { CORSRules?: unknown; ResponseVary?: unknown }) => void,
+  ): void;
+  putBucketCors(
+    params: { Bucket: string; Region: string; CORSRules: unknown[] },
+    callback: (error: unknown, data?: { statusCode?: number }) => void,
+  ): void;
+  getObjectUrl(params: {
+    Bucket: string;
+    Region: string;
+    Key: string;
+    Sign: boolean;
+    Expires: number;
+    Method?: string;
+  }): string;
+}
+
+/** Narrow operator transport for bucket CORS; object storage behavior remains in createCosStorage. */
+export function createCosCorsTransport(
+  config: Pick<AssetConfig, 'bucket' | 'region' | 'secretId' | 'secretKey' | 'sessionToken'>,
+): CosCorsTransport {
+  const cos = new COS({
+    SecretId: config.secretId,
+    SecretKey: config.secretKey,
+    ...(config.sessionToken ? { SecurityToken: config.sessionToken } : {}),
+    Protocol: 'https:',
+    Timeout: 5000,
+    FollowRedirect: false,
+  });
+  return {
+    getBucketCors({ Bucket, Region }, callback) {
+      cos.getBucketCors({ Bucket, Region }, (error, data) => {
+        if (error) {
+          callback(error);
+          return;
+        }
+        callback(null, {
+          ...(data.CORSRules === undefined ? {} : { CORSRules: data.CORSRules }),
+          ...(data.ResponseVary === undefined ? {} : { ResponseVary: data.ResponseVary }),
+        });
+      });
+    },
+    putBucketCors({ Bucket, Region, CORSRules }, callback) {
+      cos.putBucketCors(
+        { Bucket, Region, CORSRules: CORSRules as COS.CORSRule[] },
+        (error, data) => {
+          if (error) {
+            callback(error);
+            return;
+          }
+          callback(null, {
+            ...(data.statusCode === undefined ? {} : { statusCode: data.statusCode }),
+          });
+        },
+      );
+    },
+    getObjectUrl(params) {
+      return cos.getObjectUrl(params as COS.GetObjectUrlParams) as unknown as string;
+    },
+  };
+}
+
+/** Operator-only collection adapter. A concrete immutable version is mandatory for DELETE. */
+export function createVersionedCosGcStorage(
+  config: Pick<AssetConfig, 'bucket' | 'region' | 'secretId' | 'secretKey' | 'sessionToken'>,
+): VersionedGcStorage {
+  const cos = new COS({
+    SecretId: config.secretId,
+    SecretKey: config.secretKey,
+    ...(config.sessionToken ? { SecurityToken: config.sessionToken } : {}),
+    Protocol: 'https:',
+    Timeout: 10_000,
+    FollowRedirect: false,
+  });
+  const target = (Key: string, VersionId?: string) => ({
+    Bucket: config.bucket,
+    Region: config.region,
+    Key,
+    ...(VersionId ? { VersionId } : {}),
+  });
+  return {
+    async head(key, versionId) {
+      try {
+        // SDK supports VersionId at runtime although ObjectParams omits it from its type.
+        const result = await cos.headObject(target(key, versionId));
+        const version = result.VersionId ?? result.headers?.['x-cos-version-id'];
+        const size = Number(result.headers?.['content-length']);
+        if (
+          result.statusCode !== 200 ||
+          !result.ETag ||
+          typeof version !== 'string' ||
+          !version ||
+          version === 'null' ||
+          !Number.isSafeInteger(size) ||
+          size < 1
+        )
+          throw new Error('GC_VERSIONED_OBJECT_REQUIRED');
+        return { versionId: version, etag: result.ETag, size };
+      } catch (error) {
+        const failure = error as { statusCode?: number; code?: string };
+        if (
+          failure.statusCode === 404 &&
+          ['NoSuchKey', 'NoSuchVersion', 'NotFound'].includes(failure.code ?? '')
+        )
+          return null;
+        throw new Error('GC_OBJECT_HEAD_UNCONFIRMED');
+      }
+    },
+    async deleteVersion(key, versionId) {
+      if (!versionId || versionId === 'null') throw new Error('GC_VERSIONED_OBJECT_REQUIRED');
+      const result = await cos.deleteObject(target(key, versionId));
+      if (result.statusCode !== 204) throw new Error('GC_OBJECT_DELETE_UNCONFIRMED');
     },
   };
 }

@@ -7,7 +7,8 @@
     "compute/tests": "test",
     "tests": "test",
     "scripts/harness": "development",
-    "scripts/service": "development"
+    "scripts/service": "development",
+    "scripts/migrations": "development"
   },
   "developmentDependencies": {
     "scripts/harness": ["scripts/harness"],
@@ -22,6 +23,7 @@
       "src/assets/config.ts",
       "src/assets/schema.ts",
       "src/canvas/schema.ts",
+      "src/drama/schema.ts",
       "src/asset-library/schema.ts",
       "src/asset-library/personal-schema.ts",
       "src/asset-library/store.ts",
@@ -60,7 +62,19 @@
       "src/asset-library/dependency-audit.ts",
       "src/asset-library/media-dependency-audit.ts",
       "src/asset-library/media-dependency-snapshot.ts",
-      "src/asset-library/audio-reference-snapshot.ts"
+      "src/asset-library/audio-reference-snapshot.ts",
+      "src/asset-library/gc-dry-run.ts",
+      "src/asset-library/gc-schema.ts",
+      "src/asset-library/gc-claims.ts",
+      "src/asset-library/gc-executor.ts"
+    ],
+    "scripts/migrations": [
+      "scripts/migrations",
+      "src/assets/config.ts",
+      "src/assets/schema.ts",
+      "src/asset-library/schema.ts",
+      "src/asset-library/store.ts",
+      "src/integrations/cos.ts"
     ]
   },
   "documentRoots": [

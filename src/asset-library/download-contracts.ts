@@ -74,7 +74,8 @@ export function parseDownloadResolutionSource(value: unknown): DownloadResolutio
     value && typeof value === 'object' && !Array.isArray(value)
       ? (value as Record<string, unknown>).kind
       : undefined;
-  if (kind !== 'business_reference' && kind !== 'project_upload') return parseDownloadSource(value);
+  if (kind !== 'business_reference' && kind !== 'project_upload' && kind !== 'drama_result')
+    return parseDownloadSource(value);
   try {
     const source = personalSaveSourceInput(value);
     if (source.kind === 'generation_history')

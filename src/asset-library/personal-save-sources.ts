@@ -1,4 +1,5 @@
 import type { PoolClient } from 'pg';
+import { dramaPositionsSQL, dramaPositionTables } from './drama-positions.ts';
 import { PersonalFolderError } from './personal-contracts.ts';
 import { personalSaveSourceKey } from './personal-save-input.ts';
 import type { PersonalSaveSource } from './personal-save-input.ts';
@@ -35,7 +36,11 @@ export async function readPersonalSaveSources(
         : source.kind === 'business_reference'
           ? source.resultId
           : source.assetId,
-    canvas_id: source.kind === 'generation_history' ? null : source.canvasId,
+    canvas_id:
+      source.kind === 'generation_history' || source.kind === 'drama_result'
+        ? null
+        : source.canvasId,
+    project_id: source.kind === 'drama_result' ? source.projectId : null,
   }));
   const ctes: string[] = [];
   if (sources.some((s) => s.kind === 'generation_history'))
@@ -48,7 +53,7 @@ export async function readPersonalSaveSources(
     JOIN mio_assets a ON a.id=h.asset_id AND a.owner_id=h.owner_id AND a.state='ready' AND a.raw_key IS NOT NULL AND a.raw_key<>''
       AND h.media_type=split_part(a.content_type,'/',1)
     ${lockSources ? 'ORDER BY a.id,h.id FOR SHARE OF h,o' : ''})`);
-  if (sources.some((s) => s.kind !== 'generation_history')) {
+  if (sources.some((s) => s.kind === 'business_reference' || s.kind === 'project_upload')) {
     const present = (
       await client.query<{
         present: boolean;
@@ -80,6 +85,38 @@ export async function readPersonalSaveSources(
             AND n.node_type=split_part(a.content_type,'/',1))
       ${lockSources ? 'ORDER BY c.id,a.id FOR SHARE OF d' : ''})`);
   }
+  if (sources.some((source) => source.kind === 'drama_result')) {
+    const present = (
+      await client.query<{ present: boolean }>(
+        'SELECT bool_and(to_regclass(name) IS NOT NULL) AS present FROM unnest($1::text[]) name',
+        [[...dramaPositionTables]],
+      )
+    ).rows[0]?.present;
+    if (present)
+      ctes.push(`drama AS MATERIALIZED (
+      SELECT DISTINCT ON(s.key) s.key AS source_key,a.id AS asset_id,a.filename AS display_name,
+        'drama_result'::text AS source_kind,a.id AS source_id,p.id AS project_id,NULL::uuid AS canvas_id
+      FROM jsonb_to_recordset($2::jsonb) s(key text,kind text,id uuid,project_id uuid)
+      JOIN mio_drama_projects p ON p.id=s.project_id AND p.owner_id=$1
+      JOIN (${dramaPositionsSQL}) d ON d.project_id=p.id AND d.owner_id=p.owner_id AND d.asset_id=s.id
+      JOIN mio_library_references r ON r.owner_id=d.owner_id AND r.asset_id=d.asset_id
+        AND r.consumer_kind=d.kind AND r.resource_id=d.resource_id AND r.position_key=d.position_key
+      JOIN mio_assets a ON a.id=d.asset_id AND a.owner_id=d.owner_id AND a.state='ready' AND a.raw_key<>''
+      WHERE s.kind='drama_result' ORDER BY s.key,d.kind,d.resource_id,d.position_key)`);
+    if (present && lockSources) {
+      // Parent/asset locks are already held by the save transaction. Lock exact retained
+      // positions through the owning project, then re-read this same snapshot below.
+      const projects = [
+        ...new Set(
+          sources.flatMap((source) => (source.kind === 'drama_result' ? [source.projectId] : [])),
+        ),
+      ];
+      await client.query(
+        'SELECT id FROM mio_drama_projects WHERE owner_id=$1 AND id=ANY($2::uuid[]) ORDER BY id FOR SHARE',
+        [owner, projects],
+      );
+    }
+  }
   if (!ctes.length) return new Map<string, SaveSource>();
   const names = ctes.map((c) => c.slice(0, c.indexOf(' ')));
   const rows = (
@@ -97,6 +134,20 @@ export async function lockPersonalSaveCanvases(
   owner: string,
   sources: Map<string, SaveSource>,
 ) {
+  const dramaProjects = [
+    ...new Set(
+      [...sources.values()]
+        .filter((source) => source.source_kind === 'drama_result')
+        .map((source) => source.project_id!),
+    ),
+  ];
+  if (dramaProjects.length) {
+    const locked = await client.query(
+      'SELECT id FROM mio_drama_projects WHERE owner_id=$1 AND id=ANY($2::uuid[]) ORDER BY id FOR SHARE',
+      [owner, dramaProjects],
+    );
+    if (locked.rowCount !== dramaProjects.length) throw new PersonalFolderError('SOURCE_NOT_FOUND');
+  }
   const rows = [...sources.values()].filter((s) => s.canvas_id !== null);
   if (!rows.length) return;
   const projects = [...new Set(rows.map((s) => s.project_id!))],

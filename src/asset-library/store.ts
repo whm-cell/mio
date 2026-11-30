@@ -108,7 +108,11 @@ export class AssetLibraryStore {
     return rows;
   }
 
-  dramaImportFile(ownerId: string, projectId: string, assetId: string) {
+  dramaImportFile(
+    ownerId: string,
+    projectId: string,
+    assetId: string,
+  ): ReturnType<typeof loadDramaImportFile> {
     return loadDramaImportFile(this.pool, ownerId, projectId, assetId);
   }
 

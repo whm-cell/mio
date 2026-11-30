@@ -478,8 +478,15 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             ),
             auth.identity,
             authConfig.origins,
+            library,
           );
-          for (const path of ['/api/v1/canvas-projects', '/api/v1/canvases']) {
+          for (const path of [
+            '/api/v1/canvas-projects',
+            '/api/v1/canvases',
+            '/api/v1/canvas-project-imports',
+            '/api/v1/canvas-operations',
+            '/api/v1/canvas-shares',
+          ]) {
             ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path, handler }));
           }
         }

@@ -1,9 +1,17 @@
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { ChatRuntimeSnapshot } from '../providers/contracts.ts';
-import type { AssetObjectStore } from '../assets/contracts.ts';
+import type { AssetObjectStore, AssetPrincipal } from '../assets/contracts.ts';
+import type { AssetLibraryService } from '../asset-library/service.ts';
+import type { HistoryQuery } from '../asset-library/contracts.ts';
 import { canonicalMedia } from '../compute/media/model.ts';
 import { CanvasError } from './contracts.ts';
+import type { OwnCopy } from './copy-store.ts';
+import { scopedHistoryCursor } from './history-query.ts';
+import { importCanvasProject } from './import-project.ts';
+import type { ProjectImport } from './import-project.ts';
+import { queueOperation, readOperation } from './operations.ts';
+import { ownedProject, requireActiveProject, writeCanvasOrder } from './project-store.ts';
 import type { AppendResult, CanvasPatch, PageInput, SelectResult } from './contracts.ts';
 import { saveCanvasPositions } from './document-store.ts';
 import { mediaOperations } from './execution-contracts.ts';
@@ -25,6 +33,13 @@ import type { ExecutionView } from './execution-store.ts';
 import type { BrowserTransformProof } from './transform-image.ts';
 import { textActor } from './text-prompt.ts';
 import type { CanvasTextPorts } from './text-prompt.ts';
+import {
+  activeShareSource,
+  readShareSnapshot,
+  shareState,
+  signShareAsset,
+  writeShare,
+} from './share-view.ts';
 import { verifyBrowserTransform } from './transform-image.ts';
 
 function fingerprint(input: unknown): string {
@@ -81,6 +96,111 @@ export function createCanvasService(
     canvases: (owner: string, projectId: string, query: PageInput) =>
       store.canvases(owner, projectId, query),
     canvas: (owner: string, canvasId: string) => store.canvas(owner, canvasId),
+    async generationHistory(
+      actor: AssetPrincipal,
+      canvasId: string,
+      query: HistoryQuery,
+      library: Pick<AssetLibraryService, 'contextHistory'> | undefined,
+    ) {
+      const canvas = await ownedCanvas(store.pool, actor.userId, canvasId);
+      if (!library)
+        throw new CanvasError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'CANVAS_STORAGE_UNAVAILABLE');
+      const history = await library.contextHistory(actor, query, {
+        projectId: canvas.project_id,
+        contextType: 'canvas',
+        contextId: canvasId,
+      });
+      return { ...history, nextCursor: scopedHistoryCursor(canvasId, history.nextCursor) };
+    },
+    importProject(owner: string, input: ProjectImport) {
+      return store.write(
+        owner,
+        'POST project-imports',
+        input.requestId,
+        fingerprint(input),
+        (client) => importCanvasProject(store, client, owner, input),
+      );
+    },
+    orderCanvases(
+      owner: string,
+      projectId: string,
+      requestId: string,
+      expectedOrderVersion: number,
+      canvasIds: readonly string[],
+    ) {
+      return store.write(
+        owner,
+        'PUT canvas-order:' + projectId,
+        requestId,
+        fingerprint({ expectedOrderVersion, canvasIds }),
+        (client) => writeCanvasOrder(client, owner, projectId, expectedOrderVersion, canvasIds),
+      );
+    },
+    async copy(owner: string, requestId: string, input: OwnCopy) {
+      const result = await store.write(
+        owner,
+        'POST ' + input.kind + ':' + input.sourceId,
+        requestId,
+        '',
+        async (client) => {
+          if (input.kind === 'projectCopy')
+            requireActiveProject(await ownedProject(client, owner, input.sourceId));
+          else requireActive(await ownedCanvas(client, owner, input.sourceId));
+          return queueOperation(client, owner, input);
+        },
+      );
+      store.operations.wake();
+      return result;
+    },
+    operation: (owner: string, id: string) => readOperation(store.pool, owner, id),
+    async share(owner: string, canvasId: string) {
+      const canvas = await ownedCanvas(store.pool, owner, canvasId);
+      if (canvas.archived_at !== null || canvas.project_archived_at !== null)
+        return { enabled: false, token: null };
+      return shareState(store.pool, owner, canvasId);
+    },
+    updateShare(
+      owner: string,
+      canvasId: string,
+      requestId: string,
+      enabled: boolean,
+      rotate: boolean,
+    ) {
+      return store.write(
+        owner,
+        'PUT share:' + canvasId,
+        requestId,
+        fingerprint({ enabled, rotate }),
+        async (client) => {
+          requireActive(await ownedCanvas(client, owner, canvasId));
+          return writeShare(client, owner, canvasId, enabled, rotate);
+        },
+      );
+    },
+    async publicShare(token: string) {
+      return (await readShareSnapshot(store.pool, token)).snapshot;
+    },
+    publicShareAsset: (token: string, assetId: string) =>
+      signShareAsset(store.pool, objects, token, assetId),
+    async importShare(owner: string, token: string, requestId: string) {
+      const result = await store.write(
+        owner,
+        'POST share-import:' + sha256Utf8(token),
+        requestId,
+        '',
+        async (client) => {
+          const source = await activeShareSource(client, token);
+          return queueOperation(client, owner, {
+            kind: 'shareImport',
+            token,
+            sourceOwnerId: source.owner_id,
+            sourceCanvasId: source.id,
+          });
+        },
+      );
+      store.operations.wake();
+      return result;
+    },
     async patchCanvas(owner: string, canvasId: string, input: CanvasPatch) {
       const { requestId, baseRevision, title, parsed } = input;
       const inputHash = fingerprint({
@@ -109,6 +229,7 @@ export function createCanvasService(
             );
           return store.saveCanvas(client, owner, canvas, title, parsed?.document);
         },
+        parsed === undefined ? undefined : canvasId,
       );
       for (const id of stopped) cancelLocalText(id);
       if (stopped.length > 0) wakeExecutions();

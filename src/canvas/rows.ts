@@ -10,6 +10,7 @@ interface Archivable {
 export interface ProjectRow extends Archivable {
   readonly name: string;
   readonly default_canvas_id: string | null;
+  readonly canvas_order_version: number;
 }
 export interface CanvasRow extends Archivable {
   readonly project_id: string;
@@ -73,5 +74,5 @@ export function resultView(row: ResultRow): CanvasResult {
 
 /** Explicit client fields. Never serialize storage rows or internal source identifiers. */
 export const resultJsonSQL = `jsonb_strip_nulls(jsonb_build_object(
-  'resultId',r.id,'index',r.output_index,'text',r.text_body,'assetId',r.asset_id,
+  'resultId',r.id,'index',r.output_index,'text',r.text_body,'assetId',COALESCE(r.asset_id,r.granted_asset_id),
   'materialId',r.material_id,'transcript',r.transcript))`;

@@ -60,6 +60,7 @@ export interface PageInput {
   readonly scope: string;
   readonly limit: number;
   readonly after: string | null;
+  readonly orderVersion?: number;
 }
 export interface UsedInput {
   readonly nodeId: string;
@@ -105,6 +106,12 @@ export class CanvasError extends HttpError<
   | 'REQUEST_CONFLICT'
   | 'REVISION_CONFLICT'
   | 'OUTPUT_VERSION_CONFLICT'
+  | 'CANVAS_ORDER_VERSION_CONFLICT'
+  | 'CANVAS_ORDER_MEMBERSHIP_CONFLICT'
+  | 'IMPORT_ITEM_NOT_FOUND'
+  | 'IMPORT_ITEM_NOT_ACTIVE'
+  | 'OPERATION_NOT_FOUND'
+  | 'SHARE_NOT_FOUND'
   | 'CANVAS_ARCHIVED'
   | 'PROJECT_ARCHIVED'
   | 'LAST_ACTIVE_CANVAS'
@@ -125,6 +132,7 @@ export class CanvasError extends HttpError<
   | 'CANVAS_TEXT_BUDGET_EXCEEDED'
   | 'EXECUTION_CANCEL_UNSUPPORTED'
   | 'CANVAS_IMAGE_REFERENCE_UNSUPPORTED'
+  | 'CANVAS_GRANTED_MEDIA_READ_ONLY'
   | 'UPSTREAM_RESULT_REQUIRED'
   | 'UPSTREAM_RESULT_CHANGED'
   | 'UPLOAD_ORIGIN_REQUIRED'
@@ -134,4 +142,9 @@ export class CanvasError extends HttpError<
 
 export function invalidBody(): never {
   throw new CanvasError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
+}
+
+/** A public clone grants private playback and saved positions. Native media inputs still need ownership. */
+export function requireProcessableCanvasMedia(granted: boolean): void {
+  if (granted) throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_GRANTED_MEDIA_READ_ONLY');
 }

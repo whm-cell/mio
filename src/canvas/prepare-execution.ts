@@ -2,7 +2,7 @@ import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { formatDataBlock } from '../prompts/envelope.ts';
 import type { UsedInput } from './contracts.ts';
-import { CanvasError, invalidBody } from './contracts.ts';
+import { CanvasError, invalidBody, requireProcessableCanvasMedia } from './contracts.ts';
 import type { ExecutionInput, FrozenSource, PreparedExecution } from './execution-contracts.ts';
 import { authorizeCanvasMedia } from './media-bindings.ts';
 import type { CanvasRow } from './rows.ts';
@@ -16,12 +16,17 @@ export async function readExecutionSources(
 ): Promise<readonly FrozenSource[]> {
   // Video source arrays use field-local binding orders. Preserve the editor's ordering across fields.
   const { rows } = await client.query<
-    Omit<FrozenSource, 'resultId'> & { resultId: string | null; oversized: boolean }
+    Omit<FrozenSource, 'resultId'> & {
+      resultId: string | null;
+      oversized: boolean;
+      granted: boolean;
+    }
   >(
     `SELECT n.node_id AS "nodeId",n.current_result_id AS "resultId",n.output_version AS "outputVersion",
       CASE WHEN COALESCE(sum(octet_length(r.text_body)) OVER (),0)<=$4 THEN r.text_body END AS text,
       COALESCE(sum(octet_length(r.text_body)) OVER (),0)>$4 AS oversized,
-      r.asset_id AS "assetId",r.material_id AS "materialId",n.node_type AS "nodeType"
+      r.asset_id AS "assetId",r.material_id AS "materialId",n.node_type AS "nodeType",
+      r.granted_asset_id IS NOT NULL AS granted
       FROM mio_canvases c
       LEFT JOIN LATERAL (
         SELECT jsonb_object_agg(i.source_id,jsonb_build_array(i.rank,i.position) ORDER BY i.rank DESC) AS sources
@@ -49,12 +54,16 @@ export async function readExecutionSources(
       ORDER BY (s.position->>0)::integer,(s.position->>1)::bigint,(b.edge->>'order')::integer,b.ord`,
     [owner, canvasId, nodeId, 2 * 1024 * 1024, videoOrder],
   );
-  return rows.map(({ resultId, oversized, ...source }) => {
-    if (oversized)
-      throw new CanvasError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'CANVAS_EXECUTION_SNAPSHOT_TOO_LARGE');
-    if (resultId === null) throw new CanvasError(HTTP_STATUS.CONFLICT, 'UPSTREAM_RESULT_REQUIRED');
-    return { resultId, ...source };
-  });
+  requireProcessableCanvasMedia(rows.some((source) => source.granted));
+  return rows.map(
+    ({ resultId, oversized, nodeId, nodeType, outputVersion, text, assetId, materialId }) => {
+      if (oversized)
+        throw new CanvasError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'CANVAS_EXECUTION_SNAPSHOT_TOO_LARGE');
+      if (resultId === null)
+        throw new CanvasError(HTTP_STATUS.CONFLICT, 'UPSTREAM_RESULT_REQUIRED');
+      return { resultId, nodeId, nodeType, outputVersion, text, assetId, materialId };
+    },
+  );
 }
 
 export function visibleImagePrompt(
@@ -123,12 +132,14 @@ export async function prepareImage(
       position_id: string;
       asset_id: string | null;
       material_id: string | null;
+      granted_asset_id: string | null;
     }>(
-      `SELECT position_id,asset_id,material_id FROM mio_canvas_inputs WHERE owner_id=$1 AND canvas_id=$2 AND node_id=$3
+      `SELECT position_id,asset_id,material_id,granted_asset_id FROM mio_canvas_inputs WHERE owner_id=$1 AND canvas_id=$2 AND node_id=$3
         ORDER BY position_order`,
       [owner, canvasId, input.nodeId],
     )
   ).rows;
+  requireProcessableCanvasMedia(savedInputs.some((slot) => slot.granted_asset_id !== null));
   if (savedInputs.some((slot) => slot.material_id !== null))
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_IMAGE_REFERENCE_UNSUPPORTED');
 

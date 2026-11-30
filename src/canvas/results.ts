@@ -92,6 +92,7 @@ export async function appendManualResult(
   requireVersion(node, input.expectedOutputVersion);
   const value = input.value;
   const resultId = createId();
+  let grantedAssetId: string | null = null;
   if ('text' in value) {
     if (node.node_type !== 'text') invalidBody();
   } else {
@@ -102,7 +103,9 @@ export async function appendManualResult(
       canvasId,
       [{ selection: value, mediaType: node.node_type }],
       materialsInstalled,
+      'save',
     );
+    grantedAssetId = media!.grantedAssetId ?? null;
     if (media!.assetIds.length > 0)
       await replaceBusinessAssetReference(client, owner, {
         context: { type: 'canvas', id: canvasId },
@@ -126,8 +129,9 @@ export async function appendManualResult(
   ).rows[0]!.created_at.toISOString();
   const result = (
     await client.query<Omit<ResultRow, 'used_inputs'>>(
-      `INSERT INTO mio_canvas_results(id,owner_id,canvas_id,node_id,batch_id,output_index,text_body,asset_id,material_id)
-        VALUES($1,$2,$3,$4,$5,0,$6,$7,$8) RETURNING id,output_index,text_body,asset_id,material_id,transcript`,
+      `INSERT INTO mio_canvas_results(id,owner_id,canvas_id,node_id,batch_id,output_index,text_body,asset_id,material_id,granted_asset_id)
+        VALUES($1,$2,$3,$4,$5,0,$6,$7,$8,$9)
+        RETURNING id,output_index,text_body,COALESCE(asset_id,granted_asset_id) AS asset_id,material_id,transcript`,
       [
         resultId,
         owner,
@@ -135,8 +139,9 @@ export async function appendManualResult(
         nodeId,
         batchId,
         'text' in value ? value.text : null,
-        'text' in value ? null : (value.assetId ?? null),
+        'text' in value || grantedAssetId !== null ? null : (value.assetId ?? null),
         'text' in value ? null : (value.materialId ?? null),
+        grantedAssetId,
       ],
     )
   ).rows[0]!;
@@ -167,7 +172,7 @@ export async function selectCurrentResult(
   requireVersion(node, input.expectedOutputVersion);
   const result = (
     await client.query<ResultRow>(
-      `SELECT r.id,r.output_index,r.text_body,r.asset_id,r.material_id,r.transcript,b.used_inputs
+      `SELECT r.id,r.output_index,r.text_body,COALESCE(r.asset_id,r.granted_asset_id) AS asset_id,r.material_id,r.transcript,b.used_inputs
         FROM mio_canvas_results r JOIN mio_canvas_result_batches b ON b.id=r.batch_id
         WHERE r.owner_id=$1 AND r.canvas_id=$2 AND r.node_id=$3 AND r.id=$4`,
       [owner, canvasId, nodeId, input.resultId],

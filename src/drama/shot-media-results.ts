@@ -1,7 +1,7 @@
 import type { PoolClient } from 'pg';
 import { createId } from '@mio/foundation/identifiers';
-import { markHistorySourceDeleted } from '../asset-library/history.ts';
-import { shotHistoryContext, syncShotImageInputs } from './shot-media-plan.ts';
+import { syncShotImageInputs } from './shot-media-plan.ts';
+import { currentMediaShot } from './storyboard-references.ts';
 import { syncShotAudio } from './shot-media.ts';
 import type {
   MediaDispatch,
@@ -13,10 +13,8 @@ import type {
   ShotMediaTaskRow,
 } from './shot-media-contracts.ts';
 import type { StoryboardStore } from './storyboard-store.ts';
-import type { ShotRow } from './storyboard-contracts.ts';
 import type { DramaImages } from './subject-images.ts';
 
-type ShotPosition = Pick<ShotRow, 'id' | 'projectId' | 'episodeId' | 'setId' | 'revision'>;
 type ImageReceipt = Awaited<ReturnType<DramaImages['getImage']>>;
 type Outcome = Pick<MediaDispatch, 'status' | 'errorCode'>;
 
@@ -29,35 +27,18 @@ function aggregate(items: readonly Outcome[]): Outcome {
   return { status: 'succeeded', errorCode: null };
 }
 
-async function currentShot(
+function currentShot(
   client: PoolClient,
   task: ShotMediaTaskRow,
   target: ShotImageTarget | ShotAudioTarget,
-): Promise<ShotPosition | null> {
-  const shot = (
-    await client.query<ShotPosition & { readonly isCurrent: boolean; readonly active: boolean }>(
-      `SELECT s.id,s.project_id AS "projectId",v.episode_id AS "episodeId",s.set_id AS "setId",
-        s.revision,v.is_current AS "isCurrent",(p.status='active') AS active
-       FROM mio_drama_shots s JOIN mio_drama_storyboard_sets v ON v.id=s.set_id
-       JOIN mio_drama_projects p ON p.id=s.project_id
-       WHERE s.owner_id=$1 AND s.project_id=$2 AND s.id=$3 FOR UPDATE OF s`,
-      [task.ownerId, task.projectId, target.shotId],
-    )
-  ).rows[0];
-  if (shot === undefined) {
-    await markHistorySourceDeleted(
-      client,
-      task.ownerId,
-      shotHistoryContext(task.projectId, target.shotId),
-    );
-    return null;
-  }
-  return shot.active &&
-    shot.isCurrent &&
-    shot.setId === task.input.setId &&
-    shot.revision === target.revision
-    ? shot
-    : null;
+) {
+  return currentMediaShot(client, {
+    ownerId: task.ownerId,
+    projectId: task.projectId,
+    setId: task.input.setId,
+    shotId: target.shotId,
+    revision: target.revision,
+  });
 }
 
 export class ShotMediaResults {

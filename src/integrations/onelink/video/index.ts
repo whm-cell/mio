@@ -1,4 +1,5 @@
 import type { VideoRouteConfig } from '../../../providers/contracts.ts';
+import { withCertifiedVideoImages } from '../../../generations/video/business.ts';
 import {
   defaultVideoGenerateAudio,
   isVideoProtocolModelId,
@@ -6,6 +7,7 @@ import {
 import {
   validateVideoParameters,
   validateVideoRouteConfig,
+  videoBusinessCapabilities,
 } from '../../../providers/onelink/video-route.ts';
 import type {
   VideoProtocol,
@@ -13,6 +15,7 @@ import type {
   VideoSubmitResult,
 } from '../../../generations/video/execution.ts';
 import { VideoProtocolRouteInvalid } from '../../../generations/video/execution.ts';
+import { isOnelinkMaterialAssetId } from '../materials.ts';
 import { endpoint, operationPath, readJson, TASK_ID } from './shared.ts';
 import { videoSubmission } from './payload.ts';
 import { submissionTask, videoQueryResult } from './response.ts';
@@ -72,12 +75,23 @@ export function createVideoProtocol(
   if (!validated || !isVideoProtocolModelId(modelId)) throw new VideoProtocolRouteInvalid();
   const audioDefault = defaultVideoGenerateAudio(validated.driver, modelId);
   return {
-    async submit(parameters, refs, key, signal): Promise<VideoSubmitResult> {
-      if (!validateVideoParameters(parameters, validated, audioDefault))
-        return { state: 'rejected', code: 'VIDEO_INPUT_INVALID' };
+    async submit(parameters, refs, key, signal, certifiedImages = []): Promise<VideoSubmitResult> {
       let submission;
       try {
-        submission = videoSubmission(validated, modelId, parameters, refs);
+        if (
+          certifiedImages.length &&
+          (!videoBusinessCapabilities(validated, modelId, parameters.mode).certifiedImages ||
+            certifiedImages.some(
+              ({ upstreamAssetId }) => !isOnelinkMaterialAssetId(upstreamAssetId),
+            ))
+        )
+          return { state: 'rejected', code: 'VIDEO_INPUT_INVALID' };
+        const input = certifiedImages.length
+          ? withCertifiedVideoImages(parameters, certifiedImages)
+          : parameters;
+        if (!validateVideoParameters(input, validated, audioDefault))
+          return { state: 'rejected', code: 'VIDEO_INPUT_INVALID' };
+        submission = videoSubmission(validated, modelId, input, refs, certifiedImages);
       } catch {
         return { state: 'rejected', code: 'VIDEO_INPUT_INVALID' };
       }

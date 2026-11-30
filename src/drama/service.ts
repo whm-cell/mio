@@ -11,6 +11,9 @@ import type { ConversationProjectContextResolver } from '../conversations/projec
 import { DramaTaskRunner } from './task-runner.ts';
 import { SubjectImageRunner } from './subject-image-runner.ts';
 import { ShotMediaRunner } from './shot-media-runner.ts';
+import { ShotVideoRunner } from './shot-video-runner.ts';
+import type { DramaVideos, ShotVideoGenerationInput } from './shot-video-contracts.ts';
+import type { DramaMedia, ShotFrameInput, ShotTrimInput } from './shot-media-contracts.ts';
 import type {
   DramaAudio,
   ShotAudioGenerationInput,
@@ -42,6 +45,8 @@ export interface DramaPorts {
   readonly conversations?: () => DramaConversations | undefined;
   readonly images?: () => DramaImages | undefined;
   readonly audio?: () => DramaAudio | undefined;
+  readonly videos?: () => DramaVideos | undefined;
+  readonly media?: () => DramaMedia | undefined;
   readonly library?: () =>
     Pick<AssetLibraryService, 'contextHistory' | 'readDramaImport'> | undefined;
 }
@@ -65,6 +70,9 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
     ports.images === undefined && ports.audio === undefined
       ? undefined
       : new ShotMediaRunner(store.shotMedia, ports.images, ports.audio);
+  const shotVideoRunner = ports.videos
+    ? new ShotVideoRunner(store.shotVideos, ports.videos)
+    : undefined;
   const active = new Set<Promise<unknown>>();
   const log = createLogger('app', 'drama');
   let closing: Promise<void> | undefined;
@@ -88,6 +96,9 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
       await runner?.round();
       await imageRunner?.round();
       await shotMediaRunner?.round();
+      await shotVideoRunner?.round();
+      const media = ports.media?.();
+      if (media) await current.shotMediaEdits.round(media);
     })
       .catch(() => {
         log.error('DRAMA_COPY_ROUND_FAILED');
@@ -226,6 +237,21 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
       if (ports.audio?.() === undefined)
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'AUDIO_UNAVAILABLE');
       return run((current) => current.shotMedia.createAudios(ownerId, scope, input));
+    },
+    createShotVideos(ownerId: string, scope: ShotMediaScope, input: ShotVideoGenerationInput) {
+      const videos = ports.videos?.();
+      if (!videos) throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VIDEO_UNAVAILABLE');
+      return run((current) => current.shotVideos.create(ownerId, scope, input, videos));
+    },
+    extractShotFrame(ownerId: string, shotId: string, input: ShotFrameInput) {
+      if (!ports.media?.())
+        throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_UNAVAILABLE');
+      return run((current) => current.shotMediaEdits.createFrame(ownerId, shotId, input));
+    },
+    trimShotVideo(ownerId: string, shotId: string, input: ShotTrimInput) {
+      if (!ports.media?.())
+        throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_UNAVAILABLE');
+      return run((current) => current.shotMediaEdits.trim(ownerId, shotId, input));
     },
     editShotImage(ownerId: string, shotId: string, input: CandidateEditInput) {
       if (input.mode === 'model' && ports.images?.() === undefined)

@@ -22,6 +22,9 @@ export class MaterialUpstreamError extends MaterialError {
 }
 const groupId = /^group-[0-9]{14}-[a-zA-Z0-9]{5}$/;
 const assetId = /^asset-[0-9]{14}-[a-zA-Z0-9]{5}$/;
+export function isOnelinkMaterialAssetId(value: unknown): value is string {
+  return typeof value === 'string' && assetId.test(value);
+}
 const record = (value: unknown): value is Record<string, unknown> =>
   Boolean(value && typeof value === 'object' && !Array.isArray(value));
 function invalid(): never {
@@ -34,8 +37,7 @@ function invalid(): never {
 function item(value: unknown, expectedGroup: string): UpstreamMaterial {
   if (
     !record(value) ||
-    typeof value.Id !== 'string' ||
-    !assetId.test(value.Id) ||
+    !isOnelinkMaterialAssetId(value.Id) ||
     value.GroupId !== expectedGroup ||
     value.AssetType !== 'Image' ||
     typeof value.Status !== 'string' ||
@@ -127,8 +129,8 @@ function materialCall(transport: ModelTransport) {
           ? metadata.RequestId
           : null;
       const groupDelete = action === 'DeleteAssetGroup';
-      const groupLookup = action === 'GetAssetGroup';
-      if ((groupDelete || groupLookup) && response.ok && 'Error' in metadata) return invalid();
+      const resourceLookup = action === 'GetAssetGroup' || action === 'GetAsset';
+      if ((groupDelete || resourceLookup) && response.ok && 'Error' in metadata) return invalid();
       if (!response.ok || metadata.Error) {
         const error = record(metadata.Error) ? metadata.Error : undefined;
         const code =
@@ -137,7 +139,7 @@ function materialCall(transport: ModelTransport) {
             : undefined;
         const exactAbsence = response.status === 404 && code === 'ResourceNotFound';
         if (
-          (groupDelete || (groupLookup && exactAbsence)) &&
+          (groupDelete || (resourceLookup && exactAbsence)) &&
           'Result' in body &&
           (!record(body.Result) || Object.keys(body.Result).length !== 0)
         )
@@ -204,7 +206,7 @@ export function createMaterialUpstream(transport: ModelTransport = fetch): Mater
         { GroupId: id, URL: url, AssetType: 'Image', Name: name },
         signal,
       );
-      if (typeof value.result.Id !== 'string' || !assetId.test(value.result.Id)) return invalid();
+      if (!isOnelinkMaterialAssetId(value.result.Id)) return invalid();
       return { id: value.result.Id, requestId: value.requestId };
     },
     async getGroup(key, id, signal) {

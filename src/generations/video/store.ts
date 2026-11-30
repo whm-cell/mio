@@ -5,6 +5,7 @@ import { GenerationError } from '../errors.ts';
 import { transaction } from '../transaction.ts';
 import { VideoExecutionStore } from './execution-store.ts';
 import { replaceAssetHolders } from '../../asset-library/references.ts';
+import { attachVideoMaterials } from '../../materials/video-references.ts';
 import {
   hasVideoResultUrl,
   VIDEO_EXECUTOR_QUERY_INTERVAL_MS,
@@ -189,6 +190,14 @@ export class VideoGenerationStore {
         await capacity(client, ownerId);
         signal?.throwIfAborted();
         const jobId = createId();
+        if (command.certifiedImages?.length)
+          await attachVideoMaterials(
+            client,
+            ownerId,
+            request.requestId,
+            jobId,
+            command.certifiedImages,
+          );
         await client.query(
           `INSERT INTO mio_video_jobs
           (id,owner_id,request_id,input_hash,command,admitted,route_snapshot,state)
@@ -243,6 +252,8 @@ export class VideoGenerationStore {
     ).rows[0];
     if (!row) throw new GenerationError(HTTP_STATUS.NOT_FOUND, 'JOB_NOT_FOUND');
     const request = row.command.request;
+    const privateInput = row.command.providerPrompt !== undefined;
+    const { references } = request.parameters;
     const recoverable = canRecoverResult(
       row,
       row.outputs.filter((output) => output.status === 'registered').map((output) => output.index),
@@ -257,8 +268,16 @@ export class VideoGenerationStore {
       createdAt: row.created_at.toISOString(),
       updatedAt: row.updated_at.toISOString(),
       completedAt: row.completed_at?.toISOString() ?? null,
-      effectiveParameters: request.parameters,
-      inputSnapshot: row.command.inputSnapshot,
+      effectiveParameters:
+        privateInput && references
+          ? {
+              ...request.parameters,
+              references: references.filter((ref) => ref.mediaType !== 'audio'),
+            }
+          : request.parameters,
+      inputSnapshot: privateInput
+        ? row.command.inputSnapshot.filter((ref) => ref.mediaType !== 'audio')
+        : row.command.inputSnapshot,
       outputs: row.outputs.map((output) => ({
         index: output.index,
         assetId: output.assetId,

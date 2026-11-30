@@ -67,9 +67,11 @@ W1/W2 的供应商和文本服务不需要资产/COS 配置。转码使用媒体
 
 语音回归使用隔离的模型、音色、COS 协议替身和测试队列。开发环境的真实验证可以用本机私有旁库和临时 vhost 限定一名测试用户，并沿用其现成供应商配置和私有 COS。用可识别的最小测试任务记录实际供应商提交次数和回执，断线继续原任务，发布后通过原 assetId 重新签发地址。上游操作范围、音色导入和回退边界分别见[供应商配置](providers.md)和[语音 PRD](tasks/onelink-audio-generation/prd.md#53-验证启用与回退)。
 
-素材管理显式设置 `MIO_MATERIALS_ENABLED=true` 后启用，沿现有认证、供应商与媒体数据库配置；先 `pnpm migrate:dev assets --apply`，再 `pnpm migrate:dev materials --apply`（test 对应 test）。新增三表保留既有资产，启动仅检查，不自动迁移、枚举上游组或重发 unknown 创建。配置和 HTTP 见[素材契约](apis/materials.md)。Unit 1 不需要模型/default/目录资格，图片登记、真人认证及视频引用随后续单元接入。
+素材管理显式设置 `MIO_MATERIALS_ENABLED=true` 后启用，沿现有认证、供应商与媒体数据库配置；先 `pnpm migrate:dev assets --apply`，再 `pnpm migrate:dev materials --apply`（test 对应 test）。迁移保留既有资产并建立素材管理、认证会话及在途视频引用结构。启动只读检查，素材的远端查询使用已有确切 ID。管理本人素材不需要模型、默认模型或目录。视频中的认证图片引用由所选路由的能力及当次素材状态共同决定。配置和 HTTP 见[素材契约](apis/materials.md)。
 
 真人认证额外配置 `MIO_MATERIALS_PUBLIC_BASE_URL=https://实际可达的本候选入口`，不能因 `.env` 的 `MIO_AUTH_BASE_URL` 指向既有域名就复用该生产回调。先显式 `pnpm migrate:dev materials --apply` 增加 auth_sessions 及审计列，启动只读检查结构；缺省此变量保持 Unit 1/2 功能且不暴露认证入口。手机必须访问该公开 HTTPS origin 下的精确 launch/complete，隧道/代理选择及真实权限由具体现场核对，不改其他人的 DNS/代理；本机先用协议替身完成隔离回归，真人验收需使用可达的 HTTPS 路线并由本人同意和扫码。20 分钟逻辑到期，访问即时清密文。已有会话表时，即使撤下公开配置，素材服务启动及健康运行期间每 30 秒仍分批清理，每批最多 100 条。整个素材服务停机期间的后台清理顺延至恢复运行。
+
+漫剧 D5 部署沿上述资产、素材、生成与计算配置。升级现有环境时显式运行对应环境的 `compute`、`materials`、`drama` 迁移，分别补通用媒体的业务上下文、认证图片在途引用及漫剧任务动作。抽帧与裁剪沿通用媒体 Worker 的既有命令。视频生成按[所选模型的现有能力](apis/compute.md#get-apiv1computevideo-capabilitiesmodelref)和原生执行器配置受理。
 
 ## 常驻 dev 的 OneLink 与对话
 

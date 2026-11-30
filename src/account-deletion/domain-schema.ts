@@ -50,6 +50,7 @@ export const accountClosureTables: readonly (readonly [string, string, string?])
   ['mio_material_groups', 'owner_id'],
   ['mio_materials', 'owner_id'],
   ['mio_material_operations', 'owner_id'],
+  ['mio_material_references', 'owner_id'],
   ['mio_material_auth_sessions', 'owner_id'],
   ['mio_creation_logs', 'owner_id'],
   ['mio_announcement_reads', 'user_id'],

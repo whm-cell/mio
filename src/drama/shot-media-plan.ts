@@ -1,10 +1,11 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
-import type { HistoryContext } from '../asset-library/contracts.ts';
 import { formatDataBlock } from '../prompts/envelope.ts';
 import { DramaError } from './contracts.ts';
 import type { ProjectRow } from './contracts.ts';
+import { checkRevision } from './database.ts';
+import { shotHistoryContext } from './storyboard-references.ts';
 import { syncDramaReferences } from './references.ts';
 import type { DramaReference } from './references.ts';
 import type {
@@ -12,21 +13,50 @@ import type {
   ShotAudioTarget,
   ShotImageGenerationInput,
   ShotImageTarget,
+  ShotMediaScope,
   ShotMediaTaskRow,
 } from './shot-media-contracts.ts';
-import type { ShotRow } from './storyboard-contracts.ts';
+import type { ShotDialogue, ShotRow } from './storyboard-contracts.ts';
+import type { StoryboardStore } from './storyboard-store.ts';
 import type { SubjectKind } from './subject-contracts.ts';
 
-interface MediaSubject {
+export interface MediaSubject {
   readonly id: string;
   readonly name: string;
   readonly kind: SubjectKind;
   readonly voiceRef: string | null;
+  readonly materialId: string | null;
   readonly assetId: string | null;
 }
 
-export function shotHistoryContext(projectId: string, shotId: string): HistoryContext {
-  return { projectId, contextType: 'drama_shot', contextId: shotId };
+export async function loadShotGenerationScope(
+  storyboards: StoryboardStore,
+  client: PoolClient,
+  ownerId: string,
+  scope: ShotMediaScope,
+  baseRevision: number,
+) {
+  if ('shotId' in scope) {
+    const { project, episode, set, shot } = await storyboards.loadShot(
+      client,
+      ownerId,
+      scope.shotId,
+    );
+    checkRevision(shot.revision, baseRevision);
+    return { project, episodeId: episode.id, setId: set.id, shots: [shot] };
+  }
+  const scene = await storyboards.taskSnapshot(client, ownerId, scope.episodeId);
+  if (scene === null) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'EPISODE_NOT_FOUND');
+  if (scene.project.status === 'archived')
+    throw new DramaError(HTTP_STATUS.CONFLICT, 'PROJECT_ARCHIVED');
+  if (scene.current === null) throw new DramaError(HTTP_STATUS.CONFLICT, 'STORYBOARD_REQUIRED');
+  checkRevision(scene.current.revision, baseRevision);
+  return {
+    project: scene.project,
+    episodeId: scene.episode.id,
+    setId: scene.current.id,
+    shots: scene.current.shots,
+  };
 }
 
 /** Domain holds bridge acceptance to the producer's own reference transaction. */
@@ -57,15 +87,28 @@ export async function syncShotImageInputs(
     await syncDramaReferences(client, task.ownerId, task.projectId, holds, 'image');
 }
 
-async function projectSubjects(client: PoolClient, project: ProjectRow) {
+export async function projectMediaSubjects(client: PoolClient, project: ProjectRow) {
   return (
     await client.query<MediaSubject>(
-      `SELECT s.id,s.name,s.kind,s.voice_ref AS "voiceRef",c.asset_id AS "assetId"
+      `SELECT s.id,s.name,s.kind,s.voice_ref AS "voiceRef",s.material_id AS "materialId",c.asset_id AS "assetId"
       FROM mio_drama_subjects s LEFT JOIN mio_drama_subject_candidates c ON c.id=s.primary_candidate_id
       WHERE s.owner_id=$1 AND s.project_id=$2`,
       [project.ownerId, project.id],
     )
   ).rows;
+}
+
+export function resolveMediaSpeaker(subjects: readonly MediaSubject[]) {
+  const spokenBy = new Map<string, MediaSubject>();
+  const characters = new Map<string, MediaSubject>();
+  for (const subject of subjects) {
+    if (subject.kind !== 'character') continue;
+    characters.set(subject.id, subject);
+    spokenBy.set(subject.name.toLowerCase(), subject);
+    spokenBy.set(`@[${subject.id}]`, subject);
+  }
+  return ({ speaker, subjectId }: Pick<ShotDialogue, 'speaker' | 'subjectId'>) =>
+    subjectId === undefined ? spokenBy.get(speaker.toLowerCase()) : characters.get(subjectId);
 }
 
 function imageTarget(
@@ -144,7 +187,7 @@ export async function planShotImages(
   style: string,
 ): Promise<ShotImageTarget[]> {
   const subjects = new Map(
-    (await projectSubjects(client, project)).map((subject) => [subject.id, subject]),
+    (await projectMediaSubjects(client, project)).map((subject) => [subject.id, subject]),
   );
   const targets: ShotImageTarget[] = [];
   let previousTail = precedingTail;
@@ -162,14 +205,7 @@ export async function planShotAudio(
   shots: readonly ShotRow[],
   input: ShotAudioGenerationInput,
 ): Promise<ShotAudioTarget[]> {
-  const spokenBy = new Map<string, MediaSubject>();
-  const characters = new Map<string, MediaSubject>();
-  for (const subject of await projectSubjects(client, project)) {
-    if (subject.kind !== 'character') continue;
-    characters.set(subject.id, subject);
-    spokenBy.set(subject.name.toLowerCase(), subject);
-    spokenBy.set(`@[${subject.id}]`, subject);
-  }
+  const speakerFor = resolveMediaSpeaker(await projectMediaSubjects(client, project));
   return shots
     .filter((shot) => shot.dialogues.length !== 0)
     .map((shot) => ({
@@ -177,10 +213,10 @@ export async function planShotAudio(
       shotId: shot.id,
       revision: shot.revision,
       ...(input.parameters === undefined ? {} : { parameters: input.parameters }),
-      lines: shot.dialogues.map(({ speaker, text, subjectId }, dialogueIndex) => {
+      lines: shot.dialogues.map((dialogue, dialogueIndex) => {
+        const { speaker, text } = dialogue;
         const narration = speaker === '旁白';
-        const role =
-          subjectId === undefined ? spokenBy.get(speaker.toLowerCase()) : characters.get(subjectId);
+        const role = speakerFor(dialogue);
         const voiceRef = narration ? project.narratorVoiceRef : role?.voiceRef;
         if (voiceRef === null || voiceRef === undefined)
           throw new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VOICE_REQUIRED');

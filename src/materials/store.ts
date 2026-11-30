@@ -18,6 +18,7 @@ import { MaterialAuthStore, withMaterialTransaction } from './auth-store.ts';
 import { checkMaterialAuthSchema } from './auth-schema.ts';
 import { checkMaterialSchema } from './schema.ts';
 import { lockAssetOwner } from '../asset-library/references.ts';
+import { assertVideoMaterialsIdle, videoMaterialSources } from './video-references.ts';
 
 const log = createLogger('app', 'material-store');
 const missing = () => new MaterialError(HTTP_STATUS.NOT_FOUND, 'MATERIAL_NOT_FOUND');
@@ -108,6 +109,10 @@ export class MaterialStore {
     const row = await this.material(this.pool, owner, id);
     if (row.state === 'deleted') throw missing();
     return row;
+  }
+
+  videoSources(ownerId: string, materialIds: readonly string[], providerConfigId: string) {
+    return videoMaterialSources(this.pool, ownerId, materialIds, providerConfigId);
   }
 
   async groups(
@@ -621,6 +626,7 @@ export class MaterialStore {
       if (group.state === 'deleting' || ['creating', 'registering', 'deleting'].includes(row.state))
         throw conflict('MATERIAL_BUSY');
       await this.assertIdle(client, owner, group, material?.id);
+      await assertVideoMaterialsIdle(client, owner, group.id, material?.id);
       if (kind === 'group') await this.assertEmpty(client, owner, id);
       const table = kind === 'group' ? 'mio_material_groups' : 'mio_materials';
       return (
@@ -679,6 +685,7 @@ export class MaterialStore {
       const group = await this.group(client, owner, id, true);
       this.assertMutable(group, revision);
       await this.assertIdle(client, owner, group);
+      await assertVideoMaterialsIdle(client, owner, id);
       if (!confirmCascade) await this.assertEmpty(client, owner, id);
       return { upstreamId: group.upstream_group_id!, providerConfigId: group.provider_config_id };
     });
@@ -743,6 +750,7 @@ export class MaterialStore {
       if (['deleted', 'deleting', 'registering'].includes(row.state))
         throw conflict('MATERIAL_BUSY');
       await this.assertIdle(client, owner, group, material?.id, op.id);
+      await assertVideoMaterialsIdle(client, owner, group.id, material?.id);
       const confirmed = kind === 'group' && groupCheck?.confirmCascade === true;
       if (kind === 'group' && !confirmed) await this.assertEmpty(client, owner, id);
       const upstreamId = material ? material.upstream_asset_id : group.upstream_group_id;

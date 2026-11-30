@@ -241,7 +241,7 @@
 
 `Structure={schema:'mio.drama.structure.v1',worldbuilding,scriptDesign,subjects,items}`，结构整体最多 1 MiB；worldbuilding/scriptDesign 各最多 64 KiB。subjects 最多 54 项，每项 `{kind:'character'|'scene'|'prop',name,description}`，name 非空且最多 300 UTF-8 字节，description 最多 16 KiB。items 为 1–10 个有序 `{itemId,title,summary,text}`，itemId 为稳定 UUIDv4，标题非空最多 100 字、摘要最多 3000 字、正文最多 256 KiB。模型只输出冻结 `RefTable` 中 E01 等短代号，解析时一次性还原 itemId；重复、缺失、错序、非法类型及额外字段不填默认值。
 
-`Task={id,projectId,requestId,baseRevision,action,itemId,state,modelRef,templateVersion,output,observations,errorCode,settledRevision}`。action 涵盖 `script_confirm | script_resplit | episode_regenerate | subject_extract | subject_fields | subject_image | subject_edit | storyboard_generate | storyboard_rework | shot_image | shot_image_edit | shot_audio`；state 为 `pending | running | succeeded | failed | conflicted | unknown`。不返回入模上下文、路由快照或凭证；数据库仅保留加密凭证信封和去除 apiKey 的路由快照。observations 是现有 PromptRuntime 的出站观测摘要，不包含正文/思考/私有提示词。
+`Task={id,projectId,requestId,baseRevision,action,itemId,state,modelRef,templateVersion,output,observations,errorCode,settledRevision}`。action 涵盖 `script_confirm | script_resplit | episode_regenerate | subject_extract | subject_fields | subject_image | subject_edit | storyboard_generate | storyboard_rework | shot_image | shot_image_edit | shot_audio | shot_video | shot_frame | shot_video_trim`；state 为 `pending | running | succeeded | failed | conflicted | unknown`。不返回入模上下文、路由快照或凭证；数据库仅保留加密凭证信封和去除 apiKey 的路由快照。observations 是现有 PromptRuntime 的出站观测摘要，不包含正文/思考/私有提示词。
 
 任务在短事务中受理并冻结输入、所选 modelRef、ChatRuntimeSnapshot 与 `drama.<action>@v1`。选中路由必须声明 contextWindow，缺失为 409 MODEL_CONTEXT_WINDOW_REQUIRED；固定上下文及输出预算本身放不下为 409 MODEL_CONTEXT_BUDGET_INSUFFICIENT。episodeCount 省略时沿用当前集数，尚无结构时默认 3；regenerate 固定 1 集。仅在出站前用 estimateTokens 按集/场/段落切块，超长段落按 Unicode 码点确定性二分，所有块使用同一冻结模型和分集引用。各块经无会话 executeStructuredPrompt，maxRetries=0，不设置 reasoningEffort；stop 输出校验失败仅修复一次，max-tokens 不修复，未知不重发。不捕获失败后改为分块或换模。多块按原顺序拼接正文/摘要及设定，同 kind/name 主体确定性合并；合并超过结构限额时 failed。
 
@@ -979,13 +979,13 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 身份：active 项目当前分镜所有者。
 
-输入：`{requestId,baseRevision,candidateId,mode,...}`。uploaded 提供 `assetId`；model 提供 `modelRef,instruction,parameters?`。本期处理图片候选。
+输入：`{requestId,baseRevision,candidateId,mode,...}`。图片 uploaded 提供 `assetId`，图片 model 提供 `modelRef,instruction,parameters?`。视频 trim 提供 `startSeconds,endSeconds`。裁剪窗口须有正长度，起点可为 0，通用媒体 Worker 根据原片实际时长进一步校验。
 
-成功：uploaded 返回 201 候选，model 返回 202 Task。
+成功：uploaded 返回 201 候选，model 与 trim 返回 202 Task。视频裁剪以 action `shot_video_trim` 返回任务，成功 output 为 `{assetId,candidateId}`，可用项目任务 GET 查询。
 
-错误：404 CANDIDATE_NOT_FOUND/ASSET_NOT_FOUND、409 REVISION_CONFLICT、503 IMAGE_UNAVAILABLE。
+错误：404 CANDIDATE_NOT_FOUND/ASSET_NOT_FOUND、409 REVISION_CONFLICT、503 IMAGE_UNAVAILABLE/COMPUTE_UNAVAILABLE。
 
-副作用：保留原候选，新图作为二次编辑挂入，U1 历史的 displayPrompt 为空。
+副作用：新图或裁剪后的视频成为新的候选，保留原候选及两个定稿位。原生媒体服务校验并落盘裁剪结果，在镜头上下文登记一条 U1 历史，displayPrompt 为 null。
 
 ## GET /api/v1/drama-shots/{shotId}/generation-history
 
@@ -998,3 +998,55 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 错误：400 QUERY_INVALID、404 SHOT_NOT_FOUND、503 ASSET_LIBRARY_UNAVAILABLE。
 
 副作用：通过 U1 同源历史签发，无独立历史表。
+
+### D5 视频与媒体编辑
+
+普通视频任务使用现有 [视频能力与任务](./compute.md#get-apiv1computevideo-capabilitiesmodelref)，客户端读取能力版本后才能提交。每个目标冻结当前镜头、草稿槽、主体/场景定稿、口播输入和所选能力版本。任务生成自有的视频候选，用户可通过同一 final 接口设定视频定稿，图片定稿独立。总览中的 videoAssetId 随当前版本与选用位置更新。
+
+## POST /api/v1/drama-shots/{shotId}/video-generations
+
+身份：active 项目当前分镜所有者。
+
+输入：`{requestId,baseRevision,modelRef,expectedCapabilitiesVersion,parameters}`。baseRevision 对应镜头。parameters 至少含 mode，支持 `text_to_video | first_frame | last_frame | start_end | reference_subjects | full`，以及 `ratio,resolution,durationSeconds,generateAudio,audioType,audioSetting,watermark,offPeak` 的可选标量。可选参数依所选能力版本校验。提示词、媒体引用和主体从镜头数据与创作草稿取得。帧模式的用户显示词为 creationForm.videoFramePrompt，其余模式为 videoPrompt，合法空串照存。
+
+成功：202 Task，action 为 shot_video。output 按目标镜头给出 `{shotId,jobId,status,candidateIds,errorCode}`，原生生成成功且业务版本未变时写入视频候选。
+
+错误：400 BODY_INVALID/VIDEO_MODE_UNSUPPORTED/VIDEO_INPUT_INVALID、404 SHOT_NOT_FOUND/MATERIAL_NOT_FOUND、409 REVISION_CONFLICT/SHOT_VIDEO_FRAME_REQUIRED/SHOT_VIDEO_REFERENCES_REQUIRED/VIDEO_CAPABILITIES_STALE/MATERIAL_NOT_ACTIVE。认证核验暂不可用时返回对应上游错误，503 VIDEO_UNAVAILABLE 表示视频服务未挂载。
+
+副作用：首帧、尾帧、首尾帧模式冻结相应草稿槽。全能多参在支持认证素材的所选路由验证本地 materialId 和上游状态，受理时保护在途素材。口播内容和参考音频只进入适用路由的私有入模输入，接口及原生历史保留用户可见显示词和已登记业务 ID。历史由原生视频生产者登记。
+
+## POST /api/v1/drama-episodes/{episodeId}/video-generations
+
+身份：active 项目所有者。
+
+输入：单镜字段加可选 `onlyWithoutFinalVideo`，baseRevision 对应当前分镜版本。
+
+成功：202 Task，按当前镜头顺序返回结果。仅选无定稿时，已经有视频定稿的镜头跳过。某镜缺帧或参考时，该目标返回 failed，其余目标继续受理。
+
+错误：404 EPISODE_NOT_FOUND、409 REVISION_CONFLICT/STORYBOARD_REQUIRED，其余沿单镜生成。
+
+副作用：同一请求冻结所有目标，复用单镜原生生产者与历史。
+
+## POST /api/v1/drama-shots/{shotId}/frames
+
+身份：active 项目当前分镜所有者。
+
+输入：`{requestId,baseRevision,candidateId,target}`。candidateId 指向该镜的视频候选。target 只接受 `{position:'first'|'last'}` 或 `{timestampSeconds}`，时间戳为非负有限秒数，0 合法。
+
+成功：202 `{jobId,state,target,assetId,candidateId,revision,errorCode}`。初始 assetId、candidateId、revision 为空，最新状态通过帧 GET 查询。
+
+错误：400 BODY_INVALID、404 CANDIDATE_NOT_FOUND/SHOT_NOT_FOUND、409 REVISION_CONFLICT、503 COMPUTE_UNAVAILABLE。源时长以媒体 Worker 探测为准，超出源窗口的任务返回 failed 和 INPUT_INVALID。
+
+副作用：原生媒体服务复用 frames.extract 首尾或指定时间模式。成功时只将选定图片登记为该镜的候选并在同一镜头上下文登记一条 displayPrompt 为 null 的历史。返回的 assetId 可显式 PATCH 到下一镜 creationForm 的首尾帧或参考槽，已有镜头草稿和定稿位照常由各自写入口管理。
+
+## GET /api/v1/drama-shots/{shotId}/frames/{jobId}
+
+身份：创建该帧任务的项目所有者。
+
+输入：镜头 ID、帧任务 ID，无查询参数。
+
+成功：200，同帧 POST 视图。成功的 assetId 可用 `POST /api/v1/assets/resolve` 携带 dramaProjectId 重新签发。源镜头已变更或移除导致冲突时，任务保留状态供原所有者查看，已发布历史按 U1 处理。
+
+错误：404 FRAME_JOB_NOT_FOUND。
+
+副作用：只读数据库任务状态。

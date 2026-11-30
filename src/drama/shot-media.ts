@@ -8,9 +8,9 @@ import { DramaError } from './contracts.ts';
 import { checkRevision } from './database.ts';
 import { syncDramaReferences } from './references.ts';
 import {
+  loadShotGenerationScope,
   planShotAudio,
   planShotImages,
-  shotHistoryContext,
   syncShotImageInputs,
 } from './shot-media-plan.ts';
 import type {
@@ -21,6 +21,7 @@ import type {
   ShotMediaTaskRow,
 } from './shot-media-contracts.ts';
 import type { ShotRow } from './storyboard-contracts.ts';
+import { shotHistoryContext } from './storyboard-references.ts';
 import type { StoryboardStore } from './storyboard-store.ts';
 import type { CandidateEditInput } from './subject-contracts.ts';
 import { taskColumns, taskView } from './tasks.ts';
@@ -86,14 +87,20 @@ export class ShotMediaStore {
     action: 'shot_image' | 'shot_audio',
     plan: (
       client: PoolClient,
-      scene: Awaited<ReturnType<ShotMediaStore['snapshot']>>,
+      scene: Awaited<ReturnType<typeof loadShotGenerationScope>>,
     ) => Promise<ShotMediaPlan['targets']>,
   ) {
     const { db } = this.storyboard;
     const resource = 'shotId' in scope ? `shot:${scope.shotId}` : `episode:${scope.episodeId}`;
     return db.write(ownerId, (client) =>
       db.replay(client, ownerId, `${action}:${resource}`, input.requestId, input, async () => {
-        const scene = await this.snapshot(client, ownerId, scope, input.baseRevision);
+        const scene = await loadShotGenerationScope(
+          this.storyboard,
+          client,
+          ownerId,
+          scope,
+          input.baseRevision,
+        );
         return this.insert(
           client,
           ownerId,
@@ -109,35 +116,6 @@ export class ShotMediaStore {
         );
       }),
     );
-  }
-
-  private async snapshot(
-    client: PoolClient,
-    ownerId: string,
-    scope: ShotMediaScope,
-    baseRevision: number,
-  ) {
-    if ('shotId' in scope) {
-      const { project, episode, set, shot } = await this.storyboard.loadShot(
-        client,
-        ownerId,
-        scope.shotId,
-      );
-      checkRevision(shot.revision, baseRevision);
-      return { project, episodeId: episode.id, setId: set.id, shots: [shot] };
-    }
-    const scene = await this.storyboard.taskSnapshot(client, ownerId, scope.episodeId);
-    if (scene === null) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'EPISODE_NOT_FOUND');
-    if (scene.project.status === 'archived')
-      throw new DramaError(HTTP_STATUS.CONFLICT, 'PROJECT_ARCHIVED');
-    if (scene.current === null) throw new DramaError(HTTP_STATUS.CONFLICT, 'STORYBOARD_REQUIRED');
-    checkRevision(scene.current.revision, baseRevision);
-    return {
-      project: scene.project,
-      episodeId: scene.episode.id,
-      setId: scene.current.id,
-      shots: scene.current.shots,
-    };
   }
 
   editImage(ownerId: string, shotId: string, input: CandidateEditInput) {

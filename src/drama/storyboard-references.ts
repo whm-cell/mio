@@ -1,6 +1,7 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
+import type { HistoryContext } from '../asset-library/contracts.ts';
 import { markHistorySourceDeleted, markHistorySourcesDeleted } from '../asset-library/history.ts';
 import { DramaError } from './contracts.ts';
 import { syncDramaReferences } from './references.ts';
@@ -12,6 +13,46 @@ import type {
 } from './storyboard-contracts.ts';
 
 export type ShotIdentity = Pick<ShotRow, 'id' | 'projectId' | 'episodeId' | 'setId' | 'revision'>;
+
+export function shotHistoryContext(projectId: string, shotId: string): HistoryContext {
+  return { projectId, contextType: 'drama_shot', contextId: shotId };
+}
+
+export async function currentMediaShot(
+  client: PoolClient,
+  frozen: {
+    readonly ownerId: string;
+    readonly projectId: string;
+    readonly setId: string;
+    readonly shotId: string;
+    readonly revision: number;
+  },
+): Promise<ShotIdentity | null> {
+  const shot = (
+    await client.query<ShotIdentity & { readonly isCurrent: boolean; readonly active: boolean }>(
+      `SELECT s.id,s.project_id AS "projectId",v.episode_id AS "episodeId",s.set_id AS "setId",
+        s.revision,v.is_current AS "isCurrent",(p.status='active') AS active
+       FROM mio_drama_shots s JOIN mio_drama_storyboard_sets v ON v.id=s.set_id
+       JOIN mio_drama_projects p ON p.id=s.project_id
+       WHERE s.owner_id=$1 AND s.project_id=$2 AND s.id=$3 FOR UPDATE OF s`,
+      [frozen.ownerId, frozen.projectId, frozen.shotId],
+    )
+  ).rows[0];
+  if (shot === undefined) {
+    await markHistorySourceDeleted(
+      client,
+      frozen.ownerId,
+      shotHistoryContext(frozen.projectId, frozen.shotId),
+    );
+    return null;
+  }
+  return shot.active &&
+    shot.isCurrent &&
+    shot.setId === frozen.setId &&
+    shot.revision === frozen.revision
+    ? shot
+    : null;
+}
 
 export function creationAssets(form: CreationForm): readonly DraftAssetReference[] {
   const frames = [form.firstFrameAssetId, form.lastFrameAssetId].flatMap((assetId) =>
@@ -114,11 +155,7 @@ export async function releaseShotReferences(
       assetIds: [],
     })),
   );
-  await markHistorySourceDeleted(client, ownerId, {
-    projectId: shot.projectId,
-    contextType: 'drama_shot',
-    contextId: shot.id,
-  });
+  await markHistorySourceDeleted(client, ownerId, shotHistoryContext(shot.projectId, shot.id));
 }
 
 export async function markEpisodeShotsDeleted(

@@ -1,0 +1,703 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { MEDIA_PROFILE, MEDIA_VERSION, mediaObjectPrefix } from '@mio/compute-contracts';
+import type { MediaCommand, MediaManifest, MediaResult } from '@mio/compute-contracts';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import sharp from 'sharp';
+import type { EpisodeRow, ProjectRow } from '../../src/drama/contracts.ts';
+import type {
+  ShotRow,
+  ShotCandidateRow,
+  StoryboardSetRow,
+} from '../../src/drama/storyboard-contracts.ts';
+import { dramaFixture } from './fixture.ts';
+import { nativeShotVideoFixture } from './shot-video-generation-fixture.ts';
+
+let f: Awaited<ReturnType<typeof dramaFixture>>;
+beforeAll(async () => {
+  f = await dramaFixture({ imports: true, media: true });
+}, 45_000);
+afterAll(async () => {
+  await f?.close();
+});
+
+const requestId = () => ({ requestId: randomUUID() });
+const call = (
+  path: string,
+  body?: unknown,
+  method = body === undefined ? 'GET' : 'POST',
+  cookie = f.owner.cookie,
+) => f.api('/api/v1' + path, body, cookie, method);
+async function json<T>(response: Response, status = 200): Promise<T> {
+  expect(response.status, await response.clone().text()).toBe(status);
+  return response.json() as Promise<T>;
+}
+const shotPath = (id: string) => '/drama-shots/' + id;
+type Frame = {
+  jobId: string;
+  state: string;
+  assetId: string | null;
+  candidateId: string | null;
+  revision: number | null;
+  target: { position: 'first' | 'last' } | { timestampSeconds: number };
+};
+type Board = { set: StoryboardSetRow; shots: ShotRow[] };
+type CandidateRead = {
+  revision: number;
+  finalImageCandidateId: string | null;
+  finalVideoCandidateId: string | null;
+  items: ShotCandidateRow[];
+};
+type EditReceipt = {
+  id: string;
+  state: string;
+  output: { assetId: string; candidateId: string } | null;
+  settledRevision: number | null;
+};
+
+async function createShotPair(owner = f.owner) {
+  const owned = (path: string, body?: unknown, method?: string) =>
+    call(path, body, method, owner.cookie);
+  const project = await json<ProjectRow>(
+    await owned('/drama-projects', {
+      ...requestId(),
+      name: '视频分镜',
+      visualStyle: '水墨',
+      creationMode: 'dialogue',
+      aspectRatio: '16:9',
+    }),
+    201,
+  );
+  const projectPath = '/drama-projects/' + project.id;
+  const episode = await json<EpisodeRow>(
+    await owned(projectPath + '/episodes', {
+      ...requestId(),
+      episodeNumber: 1,
+      title: '镜头连接',
+    }),
+    201,
+  );
+  const episodePath = '/drama-episodes/' + episode.id;
+  const description = {
+    description: '一叶小舟靠岸',
+    framing: '中景',
+    cameraMotion: '固定机位',
+    angle: '平视拍摄',
+    composition: '中心构图',
+    durationSeconds: 4,
+  };
+  const shot = await json<ShotRow>(
+    await owned(episodePath + '/shots', {
+      ...requestId(),
+      ...description,
+      shotNumber: 1,
+    }),
+    201,
+  );
+  const boardPath = episodePath + '/storyboard';
+  const board = await json<Board>(await owned(boardPath));
+  const next = await json<ShotRow>(
+    await owned(episodePath + '/shots', {
+      ...requestId(),
+      ...description,
+      shotNumber: 2,
+      baseRevision: board.set.revision,
+    }),
+    201,
+  );
+  const path = shotPath(shot.id);
+  const originalId = await f.uploadOriginal(
+    '候选原片.mp4',
+    'video/mp4',
+    Buffer.from('private video fixture'),
+    owner,
+  );
+  const candidate = await json<ShotCandidateRow & { revision: number }>(
+    await owned(path + '/candidates', {
+      ...requestId(),
+      baseRevision: shot.revision,
+      assetId: originalId,
+      mediaType: 'video',
+      source: 'project_upload',
+    }),
+    201,
+  );
+  return { owned, project, projectPath, next, boardPath, path, shot, candidate, originalId };
+}
+
+async function nextMedia(operation: MediaCommand['operation'], assetId: string, from: number) {
+  await vi.waitFor(
+    () =>
+      expect(
+        f.mediaCommands
+          .slice(from)
+          .filter(
+            (item) =>
+              item.operation === operation &&
+              item.inputs.some((input) => input.assetId === assetId),
+          ),
+      ).toHaveLength(1),
+    { timeout: 8000 },
+  );
+  return f.mediaCommands
+    .slice(from)
+    .find(
+      (item) =>
+        item.operation === operation && item.inputs.some((input) => input.assetId === assetId),
+    )!;
+}
+
+function workerEvent(command: MediaCommand) {
+  return {
+    version: MEDIA_VERSION,
+    type: 'media.result',
+    messageId: randomUUID(),
+    commandId: command.messageId,
+    jobId: command.jobId,
+    attemptId: command.attemptId,
+    attempt: command.attempt,
+  } as const;
+}
+
+function object(key: string, value: string | Buffer) {
+  const bytes = Buffer.from(value);
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const etag = 'fixture-' + sha256;
+  f.stored.set(key, { bytes, etag, sha256 });
+  return { key, sizeBytes: bytes.length, etag, sha256 };
+}
+
+async function workerSuccess(command: MediaCommand, fileCount?: number) {
+  const prefix = mediaObjectPrefix(command.jobId, command.attemptId);
+  const files: MediaManifest['files'] = [];
+  if (command.operation === 'frames.extract') {
+    const count = fileCount ?? command.parameters.maxFrames ?? 2;
+    for (let index = 0; index < count; index++) {
+      const name = `frame-${index}.jpg`;
+      const jpeg = await sharp({
+        create: {
+          width: 16,
+          height: 16,
+          channels: 3,
+          background: index === 0 ? '#7799bb' : '#667755',
+        },
+      })
+        .jpeg()
+        .toBuffer();
+      files.push({
+        ...object(prefix + name, jpeg),
+        name,
+        role: 'frame',
+        contentType: 'image/jpeg',
+      });
+    }
+  } else {
+    const name = 'result.mp4';
+    files.push({
+      ...object(prefix + name, 'trimmed result'),
+      name,
+      role: 'primary',
+      contentType: 'video/mp4',
+    });
+  }
+  const manifest: MediaManifest = {
+    version: MEDIA_VERSION,
+    jobId: command.jobId,
+    attemptId: command.attemptId,
+    profile: MEDIA_PROFILE,
+    operation: command.operation,
+    files,
+    data: {},
+  };
+  const event: MediaResult = {
+    ...workerEvent(command),
+    state: 'succeeded',
+    manifest: object(prefix + 'manifest.json', JSON.stringify(manifest)),
+  };
+  await f.receiveMedia(event);
+  return event;
+}
+
+async function frameFinished(
+  path: string,
+  jobId: string,
+  state = 'succeeded',
+  owned: typeof call = call,
+) {
+  const fullPath = path + '/frames/' + jobId;
+  await vi.waitFor(async () => expect(await json(await owned(fullPath))).toMatchObject({ state }), {
+    timeout: 8000,
+  });
+  return json<Frame>(await owned(fullPath));
+}
+
+it('extracts the selected timestamp, head and tail; holds a next-shot frame; and trims the video without changing either final', async () => {
+  const { project, projectPath, next, boardPath, path, shot, candidate, originalId } =
+    await createShotPair();
+  const finalized = await json<{ revision: number }>(
+    await call(
+      path + '/final',
+      {
+        ...requestId(),
+        baseRevision: candidate.revision,
+        mediaType: 'video',
+        candidateId: candidate.id,
+      },
+      'PUT',
+    ),
+  );
+  const target = { timestampSeconds: 0 };
+  const timestampInput = {
+    ...requestId(),
+    baseRevision: finalized.revision,
+    candidateId: candidate.id,
+    target,
+  };
+  let commandOffset = f.mediaCommands.length;
+  const admitted = await json<Frame>(await call(path + '/frames', timestampInput), 202);
+  expect(admitted).toMatchObject({ state: 'pending', target, assetId: null, candidateId: null });
+  expect(await json(await call(path + '/frames', timestampInput), 202)).toEqual(admitted);
+  expect(
+    await json(
+      await call(path + '/frames', { ...timestampInput, target: { timestampSeconds: 1 } }),
+      409,
+    ),
+  ).toMatchObject({ error: { code: 'REQUEST_CONFLICT' } });
+  expect(
+    (await call(path + '/frames/' + admitted.jobId, undefined, 'GET', f.other.cookie)).status,
+  ).toBe(404);
+  expect((await call(shotPath(next.id) + '/frames/' + admitted.jobId)).status).toBe(404);
+  const timestamp = await nextMedia('frames.extract', originalId, commandOffset);
+  expect(timestamp.parameters).toEqual({ mode: 'timestamps', timestamps: [0], maxFrames: 1 });
+  expect(await json(await call('/compute/media/' + timestamp.jobId), 404)).toMatchObject({
+    error: { code: 'JOB_NOT_FOUND' },
+  });
+  const sameResult = await workerSuccess(timestamp);
+  const extracted = await frameFinished(path, admitted.jobId);
+  await f.receiveMedia(sameResult);
+  expect(extracted).toMatchObject({
+    target,
+    assetId: expect.any(String),
+    candidateId: expect.any(String),
+  });
+
+  const named = [];
+  let sourceRevision = extracted.revision!;
+  for (const position of ['first', 'last'] as const) {
+    commandOffset = f.mediaCommands.length;
+    const started = await json<Frame>(
+      await call(path + '/frames', {
+        ...requestId(),
+        baseRevision: sourceRevision,
+        candidateId: candidate.id,
+        target: { position },
+      }),
+      202,
+    );
+    const command = await nextMedia('frames.extract', originalId, commandOffset);
+    expect(command.parameters).toEqual({
+      mode: 'first_last',
+      maxFrames: position === 'first' ? 1 : 2,
+    });
+    await workerSuccess(command);
+    const frame = await frameFinished(path, started.jobId);
+    expect(frame.target).toEqual({ position });
+    sourceRevision = frame.revision!;
+    named.push(frame);
+  }
+  const historyBefore = await json<{ items: unknown[] }>(await call(path + '/generation-history'));
+  expect(historyBefore.items).toHaveLength(3);
+  expect(historyBefore.items).toEqual(
+    expect.arrayContaining(
+      [extracted, ...named].map(({ assetId }) =>
+        expect.objectContaining({ assetId, displayPrompt: null, mediaType: 'image' }),
+      ),
+    ),
+  );
+  const tail = named[1]!;
+  const tailRegistration = (
+    await f.pool.query(
+      'SELECT h.output_index,a.filename FROM mio_asset_history h JOIN mio_assets a ON a.id=h.asset_id WHERE h.asset_id=$1',
+      [tail.assetId],
+    )
+  ).rows;
+  expect(tailRegistration).toEqual([{ output_index: 1, filename: 'frame-1.jpg' }]);
+  const changed = await json<ShotRow>(
+    await call(
+      shotPath(next.id),
+      {
+        ...requestId(),
+        baseRevision: next.revision,
+        creationForm: {
+          videoFramePrompt: '',
+          firstFrameAssetId: extracted.assetId,
+          lastFrameAssetId: tail.assetId,
+          references: [],
+        },
+      },
+      'PATCH',
+    ),
+  );
+  expect(changed.creationForm).toMatchObject({
+    firstFrameAssetId: extracted.assetId,
+    lastFrameAssetId: tail.assetId,
+  });
+  expect(
+    (
+      await f.pool.query(
+        'SELECT asset_id FROM mio_asset_holders WHERE owner_id=$1 AND holder_type=$2 AND holder_id LIKE $3 ORDER BY asset_id',
+        [f.owner.userId, 'drama_project:' + project.id, '%/creation-form/' + next.id],
+      )
+    ).rows.map(({ asset_id }) => asset_id),
+  ).toEqual([extracted.assetId, tail.assetId].sort());
+
+  const pick = await json<{ revision: number }>(
+    await call(
+      path + '/final',
+      {
+        ...requestId(),
+        baseRevision: sourceRevision,
+        mediaType: 'image',
+        candidateId: extracted.candidateId,
+      },
+      'PUT',
+    ),
+  );
+  commandOffset = f.mediaCommands.length;
+  const input = {
+    ...requestId(),
+    baseRevision: pick.revision,
+    candidateId: candidate.id,
+    mode: 'trim',
+    startSeconds: 0,
+    endSeconds: 1.25,
+  };
+  const trim = await json<EditReceipt>(await call(path + '/candidate-edits', input), 202);
+  expect(trim).toMatchObject({ action: 'shot_video_trim', state: 'pending', output: null });
+  expect(await json(await call(path + '/candidate-edits', input), 202)).toEqual(trim);
+  const native = await nextMedia('video.trim', originalId, commandOffset);
+  expect(native.parameters).toEqual({ startSeconds: 0, endSeconds: 1.25 });
+  await workerSuccess(native);
+  const taskPath = projectPath + '/tasks/' + trim.id;
+  await vi.waitFor(
+    async () => expect(await json(await call(taskPath))).toMatchObject({ state: 'succeeded' }),
+    {
+      timeout: 8000,
+    },
+  );
+  const trimmed = (await json<EditReceipt>(await call(taskPath))).output!;
+  expect(trimmed.assetId).not.toBe(originalId);
+  const candidates = await json<CandidateRead>(await call(path + '/candidates'));
+  expect(candidates).toMatchObject({
+    finalImageCandidateId: extracted.candidateId,
+    finalVideoCandidateId: candidate.id,
+  });
+  expect(candidates.items).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ id: candidate.id, assetId: originalId }),
+      expect.objectContaining({
+        id: trimmed.candidateId,
+        assetId: trimmed.assetId,
+        source: 'edited',
+        displayPrompt: null,
+      }),
+    ]),
+  );
+  const overview = await json(await call(projectPath + '/overview'));
+  expect(overview).toMatchObject({
+    media: {
+      shots: [
+        expect.objectContaining({
+          shotId: shot.id,
+          imageAssetId: extracted.assetId,
+          videoAssetId: originalId,
+        }),
+        expect.objectContaining({ shotId: next.id, imageAssetId: null, videoAssetId: null }),
+      ],
+    },
+  });
+  const history = await json<{ items: unknown[] }>(await call(path + '/generation-history'));
+  expect(history.items).toHaveLength(4);
+  expect(history.items).toContainEqual(
+    expect.objectContaining({ assetId: trimmed.assetId, displayPrompt: null, mediaType: 'video' }),
+  );
+  expect(
+    await json(
+      await call('/assets/resolve', {
+        dramaProjectId: project.id,
+        assetIds: [originalId, trimmed.assetId, tail.assetId],
+      }),
+    ),
+  ).toMatchObject({
+    assets: [originalId, trimmed.assetId, tail.assetId].map((assetId) =>
+      expect.objectContaining({
+        assetId,
+        available: true,
+        downloadUrl: expect.stringContaining('?attachment'),
+      }),
+    ),
+  });
+  await f.reload();
+  expect(await json(await call(projectPath + '/overview'))).toEqual(overview);
+  expect((await json<Board>(await call(boardPath))).shots[1]?.creationForm).toEqual(
+    changed.creationForm,
+  );
+}, 45_000);
+
+it('keeps exact target and owner boundaries and observes an input-window worker failure', async () => {
+  const { path, next, candidate, originalId } = await createShotPair();
+  const request = {
+    ...requestId(),
+    baseRevision: candidate.revision,
+    candidateId: candidate.id,
+    target: { timestampSeconds: 3599.5 },
+  };
+  const start = f.mediaCommands.length;
+  for (const target of [
+    { position: 'first', timestampSeconds: 0 },
+    { timestampSeconds: -1 },
+    { position: 'middle' },
+    {},
+  ])
+    expect((await call(path + '/frames', { ...request, target })).status).toBe(400);
+  expect((await call(path + '/frames', { ...request, baseRevision: 1 })).status).toBe(409);
+  expect((await call(path + '/frames', request, 'POST', f.other.cookie)).status).toBe(404);
+  expect(
+    (await call(shotPath(next.id) + '/frames', { ...request, baseRevision: next.revision })).status,
+  ).toBe(404);
+  const invalidTrim = {
+    ...requestId(),
+    baseRevision: candidate.revision,
+    candidateId: candidate.id,
+    mode: 'trim',
+  };
+  expect(
+    (await call(path + '/candidate-edits', { ...invalidTrim, startSeconds: 0, endSeconds: 0 }))
+      .status,
+  ).toBe(400);
+  expect(f.mediaCommands.slice(start).filter((job) => job.operation === 'frames.extract')).toEqual(
+    [],
+  );
+  const admitted = await json<Frame>(await call(path + '/frames', request), 202);
+  const command = await nextMedia('frames.extract', originalId, start);
+  await f.receiveMedia({ ...workerEvent(command), state: 'failed', errorCode: 'INPUT_INVALID' });
+  expect(await frameFinished(path, admitted.jobId, 'failed')).toMatchObject({
+    assetId: null,
+    candidateId: null,
+    errorCode: 'INPUT_INVALID',
+  });
+  expect(await json(await call(path + '/generation-history'))).toMatchObject({ items: [] });
+}, 30_000);
+
+it('records a late verified result once with sourceDeleted after the owning shot is removed', async () => {
+  const { projectPath, path, shot, candidate, originalId } = await createShotPair();
+  const offset = f.mediaCommands.length;
+  const admitted = await json<Frame>(
+    await call(path + '/frames', {
+      ...requestId(),
+      baseRevision: candidate.revision,
+      candidateId: candidate.id,
+      target: { position: 'last' },
+    }),
+    202,
+  );
+  const native = await nextMedia('frames.extract', originalId, offset);
+  expect(
+    (
+      await f.pool.query(
+        'SELECT holder_id FROM mio_asset_holders WHERE asset_id=$1 AND holder_id LIKE $2',
+        [originalId, '%/task/' + admitted.jobId],
+      )
+    ).rows,
+  ).toHaveLength(1);
+  await json(await call(path, { baseRevision: candidate.revision }, 'DELETE'));
+  await workerSuccess(native);
+  expect(await frameFinished(path, admitted.jobId, 'conflicted')).toMatchObject({
+    assetId: null,
+    candidateId: null,
+    errorCode: 'REVISION_CONFLICT',
+  });
+  expect(await json(await call(projectPath + '/tasks/' + admitted.jobId))).toMatchObject({
+    state: 'conflicted',
+  });
+  expect(
+    (
+      await f.pool.query(
+        'SELECT output_index,display_prompt,source_deleted FROM mio_asset_history WHERE context_id=$1',
+        [shot.id],
+      )
+    ).rows,
+  ).toEqual([{ output_index: 1, display_prompt: null, source_deleted: true }]);
+  expect(
+    (
+      await f.pool.query(
+        'SELECT holder_id FROM mio_asset_holders WHERE asset_id=$1 AND holder_id LIKE $2',
+        [originalId, '%/task/' + admitted.jobId],
+      )
+    ).rows,
+  ).toEqual([]);
+}, 30_000);
+
+it('keeps a missing selected frame unverified without stalling the next edit or resending the command', async () => {
+  const { path, candidate, originalId } = await createShotPair();
+  const offset = f.mediaCommands.length;
+  const input = {
+    ...requestId(),
+    baseRevision: candidate.revision,
+    candidateId: candidate.id,
+    target: { position: 'last' },
+  };
+  const missing = await json<Frame>(await call(path + '/frames', input), 202);
+  const first = await nextMedia('frames.extract', originalId, offset);
+  await workerSuccess(first, 1);
+  expect(await frameFinished(path, missing.jobId, 'unknown')).toMatchObject({
+    assetId: null,
+    candidateId: null,
+    errorCode: 'MEDIA_MANIFEST_MISMATCH',
+  });
+  expect(await json(await call(path + '/generation-history'))).toMatchObject({ items: [] });
+
+  const newOffset = f.mediaCommands.length;
+  const valid = await json<Frame>(
+    await call(path + '/frames', { ...input, ...requestId(), target: { timestampSeconds: 0.25 } }),
+    202,
+  );
+  const second = await nextMedia('frames.extract', originalId, newOffset);
+  expect(second.jobId).not.toBe(first.jobId);
+  await workerSuccess(second);
+  const output = await frameFinished(path, valid.jobId);
+  expect(await json(await call(path + '/generation-history'))).toMatchObject({
+    items: [{ assetId: output.assetId, displayPrompt: null }],
+  });
+  expect(await frameFinished(path, missing.jobId, 'unknown')).toMatchObject({ assetId: null });
+  expect(
+    f.mediaCommands.slice(offset).filter((item) => item.operation === 'frames.extract'),
+  ).toHaveLength(2);
+}, 30_000);
+
+it('sends the previous shot’s extracted frame through the native video provider and reopens the selected output', async () => {
+  const native = await nativeShotVideoFixture(f, { integrated: true });
+  try {
+    const { owned, project, projectPath, path, next, candidate, originalId } = await createShotPair(
+      native.owner,
+    );
+    const offset = f.mediaCommands.length;
+    const extracting = await json<Frame>(
+      await owned(path + '/frames', {
+        ...requestId(),
+        baseRevision: candidate.revision,
+        candidateId: candidate.id,
+        target: { timestampSeconds: 0 },
+      }),
+      202,
+    );
+    const command = await nextMedia('frames.extract', originalId, offset);
+    await workerSuccess(command);
+    const { assetId } = await frameFinished(path, extracting.jobId, 'succeeded', owned);
+    const nextPath = shotPath(next.id);
+    const prompt = '船侧继续向前';
+    const saved = await json<ShotRow>(
+      await owned(
+        nextPath,
+        {
+          ...requestId(),
+          baseRevision: next.revision,
+          creationForm: {
+            videoFramePrompt: prompt,
+            firstFrameAssetId: assetId,
+            lastFrameAssetId: null,
+            references: [],
+          },
+        },
+        'PATCH',
+      ),
+    );
+    const generation = {
+      ...requestId(),
+      baseRevision: saved.revision,
+      modelRef: native.modelRef,
+      expectedCapabilitiesVersion: native.capabilitiesVersion,
+      parameters: {
+        mode: 'first_frame',
+        durationSeconds: 4,
+        generateAudio: false,
+        watermark: false,
+      },
+    };
+    const accepted = await json<{ id: string }>(
+      await owned(nextPath + '/video-generations', generation),
+      202,
+    );
+    expect(await json(await owned(nextPath + '/video-generations', generation), 202)).toEqual(
+      accepted,
+    );
+    const taskPath = projectPath + '/tasks/' + accepted.id;
+    await vi.waitFor(
+      async () => {
+        await native.advance();
+        expect(await json(await owned(taskPath))).toMatchObject({
+          action: 'shot_video',
+          state: 'succeeded',
+        });
+      },
+      { timeout: 12_000 },
+    );
+    const rawKey = (
+      await f.pool.query<{ key: string }>('SELECT raw_key AS key FROM mio_assets WHERE id=$1', [
+        assetId,
+      ])
+    ).rows[0]!.key;
+    expect(native.submissions).toEqual([
+      expect.objectContaining({
+        duration: 4,
+        generate_audio: false,
+        watermark: false,
+        content: [
+          { type: 'text', text: expect.stringContaining(prompt) },
+          {
+            type: 'image_url',
+            image_url: { url: 'https://cos.invalid/' + rawKey + '?signed' },
+            role: 'first_frame',
+          },
+        ],
+      }),
+    ]);
+    const candidates = await json<CandidateRead>(await owned(nextPath + '/candidates'));
+    const video = candidates.items.find((entry) => entry.mediaType === 'video')!;
+    expect(video).toMatchObject({ source: 'generated', displayPrompt: prompt });
+    await json(
+      await owned(
+        nextPath + '/final',
+        {
+          ...requestId(),
+          baseRevision: candidates.revision,
+          mediaType: 'video',
+          candidateId: video.id,
+        },
+        'PUT',
+      ),
+    );
+    const history = await json(await owned(nextPath + '/generation-history'));
+    expect(history).toMatchObject({
+      items: [{ assetId: video.assetId, displayPrompt: prompt, mediaType: 'video' }],
+    });
+    expect(
+      await json(
+        await owned('/assets/resolve', { dramaProjectId: project.id, assetIds: [video.assetId] }),
+      ),
+    ).toMatchObject({ assets: [{ assetId: video.assetId, available: true }] });
+    const overview = await json(await owned(projectPath + '/overview'));
+    expect(overview).toMatchObject({
+      media: {
+        shots: [
+          expect.objectContaining({ videoAssetId: null }),
+          expect.objectContaining({ shotId: next.id, videoAssetId: video.assetId }),
+        ],
+      },
+    });
+    await f.reload();
+    expect(await json(await owned(projectPath + '/overview'))).toEqual(overview);
+    expect(await json(await owned(nextPath + '/generation-history'))).toEqual(history);
+  } finally {
+    await native.close();
+  }
+}, 45_000);

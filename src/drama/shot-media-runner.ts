@@ -55,7 +55,7 @@ function initialize(task: ShotMediaTaskRow): ShotMediaResult[] {
 }
 
 /** A crash or ambiguous admission leaves only an observation path through the frozen request ID. */
-async function observe<T>(
+export async function observeMediaDispatch<T>(
   start: (() => Promise<T>) | undefined,
   lookup: () => Promise<T | null>,
   unknownCode: string,
@@ -186,7 +186,7 @@ export class ShotMediaRunner {
       });
       if (progress[index]!.status === 'conflicted') return true;
     }
-    const found = await observe(
+    const found = await observeMediaDispatch(
       dispatch
         ? () =>
             images.createBusinessImage(
@@ -274,7 +274,7 @@ export class ShotMediaRunner {
       if (progress[index]!.status === 'conflicted') return;
     }
     const actor = { userId: task.ownerId };
-    const found = await observe(
+    const found = await observeMediaDispatch(
       dispatch
         ? () =>
             audio.createBusinessAudio(

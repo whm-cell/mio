@@ -1,18 +1,24 @@
 # 素材库 HTTP 契约
 
-[API 导航](index.md)；需求与分期见[素材库 PRD](../tasks/onelink-material-library/prd.md)。当前采纳 Unit 1 管理、同步、读取与删除，以及 Unit 2 图片核验/登记候选；Unit 3 真人认证会话为实现候选；视频仍按后续单元推进。
+[API 导航](index.md)；需求与分期见[素材库 PRD](../tasks/onelink-material-library/prd.md)。当前包含素材管理、同步、读取与删除、图片核验与登记，以及按配置启用的真人认证会话。漫剧 D5 支持在适用视频路由引用本人有效的认证图片。
 
-注销关闭旧号的本域异步写入，按批清理素材、分组、操作及认证会话的本地映射；认证会话计入剩余量，未清空时继续下一批并保留被引用的分组，全部清空后才记录本域完成。先确认确切资源定位与持有释放，再移除映射。远端供应商素材删除／撤销仍遵循上述独立授权，注销不自动扩大到远端级联。见[永久注销](../auth.md#永久注销与清理)。
+注销关闭旧号的本域异步写入，按批清理素材、分组、操作、在途视频引用及认证会话的本地映射；认证会话与在途引用计入剩余量，未清空时继续下一批并保留被引用的分组，全部清空后才记录本域完成。先确认确切资源定位与持有释放，再移除映射。远端供应商素材删除／撤销仍遵循上述独立授权，注销不自动扩大到远端级联。见[永久注销](../auth.md#永久注销与清理)。
 
 ## 本域共同约定
 
-显式设置 `MIO_MATERIALS_ENABLED=true`，配置认证、供应商和 `MIO_ASSETS_DATABASE_URL`，先迁移 assets，再执行 `pnpm materials:migrate --apply`（本地 `pnpm migrate:dev materials --apply`）。素材域独立持池；仅素材管理且所有 COS 字段缺省时不注册资产 HTTP；任一 COS 字段出现则沿既有资产完整配置校验，部分配置失败。启动只读检查三表和确切全局上游唯一索引，缺结构失败，不自动迁移或联网。未启用时不注册本域。真人认证额外显式设置 `MIO_MATERIALS_PUBLIC_BASE_URL` 为可达 HTTPS origin（可含非默认 HTTPS 端口，不能有用户信息、路径、query 或 fragment）；缺省时素材管理/图片登记照常使用，不注册认证端点。不得从请求 Host 或既有生产认证域推导。执行当前 `materials:migrate` 显式增量建立 auth_sessions 表及审计列；启用公开认证时启动只读核验该表的列、owner/requestId 唯一约束、owner/group 复合 FK 及到期清理索引。已有会话表时，素材服务的到期清理也覆盖关闭认证入口的运行环境。
+显式设置 `MIO_MATERIALS_ENABLED=true`，配置认证、供应商和 `MIO_ASSETS_DATABASE_URL`，先迁移 assets，再执行 `pnpm materials:migrate --apply`（本地 `pnpm migrate:dev materials --apply`）。素材域独立持池；仅素材管理且所有 COS 字段缺省时不注册资产 HTTP；任一 COS 字段出现则沿既有资产完整配置校验，部分配置失败。启动只读核查组、素材、操作、在途视频引用表及确切全局上游唯一索引。使用同一素材迁移命令建立 `mio_material_references`，缺结构时启动报告错误。未启用时不注册本域。真人认证额外显式设置 `MIO_MATERIALS_PUBLIC_BASE_URL` 为可达 HTTPS origin（可含非默认 HTTPS 端口，不能有用户信息、路径、query 或 fragment）；缺省时素材管理/图片登记照常使用，不注册认证端点。不得从请求 Host 或既有生产认证域推导。执行当前 `materials:migrate` 显式增量建立 auth_sessions 表及审计列；启用公开认证时启动只读核验该表的列、owner/requestId 唯一约束、owner/group 复合 FK 及到期清理索引。已有会话表时，素材服务的到期清理也覆盖关闭认证入口的运行环境。
 
 身份仅来自登录 Cookie，资源按 owner 查询；服务 Bearer 不授予用户身份。写入要求允许的精确 Origin 和 `application/json`，GET 提供 Origin 时也须匹配；OPTIONS 无需登录但须允许 Origin。JSON 为对象、8192 字节、10 秒，拒绝额外字段且读完复核会话。响应均 `no-store`、`X-Request-Id`；错误 `{error:{code,message,requestId}}`。常见错误为 400 BODY_INVALID/QUERY_INVALID/CURSOR_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED/ORIGIN_REQUIRED/PROVIDER_RESOURCE_FORBIDDEN、404 NOT_FOUND/MATERIAL_NOT_FOUND、405 METHOD_NOT_ALLOWED、408 BODY_TIMEOUT、413 BODY_TOO_LARGE、415 JSON_REQUIRED、409 REVISION_CONFLICT/IDEMPOTENCY_CONFLICT/MATERIAL_BUSY/MATERIAL_GROUP_NOT_READY/RESOURCE_IN_USE/PROVIDER_UNAVAILABLE/UPSTREAM_RESOURCE_COLLISION、429 MATERIAL_QUERY_LIMITED（`Retry-After: 4`）、503 MATERIAL_UNAVAILABLE/UPSTREAM_RESULT_UNKNOWN/UPSTREAM_RESPONSE_INVALID/UPSTREAM_REJECTED/UPSTREAM_RATE_LIMITED。不返回密钥、密文、上游 ID、签名 URL 或供应商原始响应。
 
 `GroupView={groupId,type,name,authStatus,state,revision,materialCount,lastSyncedAt,lastSyncStatus,lastSyncErrorCode}`；type 为 real/aigc，authStatus 为 verified/not_applicable，state 为 creating/ready/unknown/deleting/deleted/failed，lastSyncStatus 为 running/succeeded/failed/null。`MaterialView={materialId,groupId,sourceAssetId,assetType,name,state,revision,lastSyncedAt,errorCode,pollAfterMs}`，assetType 为 image，state 为 registering/processing/active/rejected/unknown/deleting/deleted/failed；remote-only 来源 sourceAssetId 为 null，当前无预览 URL，processing 的 pollAfterMs 为 4000，其他为 0。`OperationView={operationId,kind,state,resultLocalId,errorCode,pollAfterMs}`，kind 只允许 create_group/register_material/delete_material_upstream/delete_group_upstream，state 为 creating/deleting/succeeded/failed/unknown，creating/deleting 的 pollAfterMs 为 3000，其他为 0。unknown 建组或图片登记已保存确切上游 ID 时可通过原 operation 精确复核恢复；无 ID 须人工核对，不能换 requestId 自动重发。
 
 本地 PG 是组归属唯一权威，严禁枚举上游共享组池或按名称认领。非空 `(provider_type,upstream_group_id)` 与 `(provider_type,upstream_asset_id)` 全局唯一，墓碑保留唯一身份。只对本人已知组执行组内同步；凭据轮换保留归属和历史，新出站使用 owner 当前启用且非 rejected 的账号级凭据，不依赖目录或模型。资源 403 不拒绝整个 provider，也不删除资源；精确 HTTP 404/ResourceNotFound 与 403 分开处理。
+
+### 漫剧视频中的认证图片引用
+
+本人素材和分组通过现有 owner 校验。可用视频路由在提交前按确切 ID 查询已登记组及认证图片。精确确认失效时返回 409 MATERIAL_NOT_ACTIVE，失败或无法确定状态的核验按原错误区分。响应保持本地 materialId，视频载荷由后端组装上游引用。
+
+漫剧受理事务以同一请求身份保留在途素材。原生视频任务接管后，由任务的确定终态释放。已确认未提交的任务亦会释放，回执或上游终态未知时继续持有。素材删除及确认为级联的组删除遇到在途引用时返回 409 RESOURCE_IN_USE。释放后，既有已完成视频资产和历史沿各自位置持有。
 
 ## POST /api/v1/materials/groups
 

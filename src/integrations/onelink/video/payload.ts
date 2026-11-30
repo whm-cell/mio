@@ -1,4 +1,5 @@
 import type { VideoRequestParameters } from '../../../generations/video/contracts.ts';
+import type { CertifiedVideoImage } from '../../../generations/video/business.ts';
 import {
   defaultVideoGenerateAudio,
   KLING_OMNI_MODEL,
@@ -25,6 +26,7 @@ function ark(
   model: string,
   input: VideoRequestParameters,
   refs: Record<string, string>,
+  certifiedImages: readonly CertifiedVideoImage[],
 ): Record<string, unknown> {
   const content: Record<string, unknown>[] = [{ type: 'text', text: input.prompt }];
   for (const [frame, role] of [
@@ -34,11 +36,18 @@ function ark(
     if (frame)
       content.push({ type: 'image_url', image_url: { url: reference(refs, frame.assetId) }, role });
   }
-  for (const ref of input.references ?? []) {
+  const certified = new Map(certifiedImages.map((image) => [image.index, image.upstreamAssetId]));
+  for (const [index, ref] of (input.references ?? []).entries()) {
     const media = ref.mediaType ?? 'image';
+    const upstreamAssetId = certified.get(index);
     content.push({
       type: media + '_url',
-      [media + '_url']: { url: reference(refs, ref.assetId) },
+      [media + '_url']: {
+        url:
+          upstreamAssetId === undefined
+            ? reference(refs, ref.assetId)
+            : 'asset://' + upstreamAssetId,
+      },
       role: 'reference_' + media,
     });
   }
@@ -245,9 +254,10 @@ export function videoSubmission(
   model: string,
   input: VideoRequestParameters,
   refs: Record<string, string>,
+  certifiedImages: readonly CertifiedVideoImage[],
 ): Submission {
   if (route.driver === 'volcengine-ark-videos')
-    return { path: route.submitPath, body: ark(model, input, refs) };
+    return { path: route.submitPath, body: ark(model, input, refs, certifiedImages) };
   if (route.driver === 'kling-videos') return kling(model, input, refs);
   if (route.driver === 'vidu-videos') return vidu(model, input, refs);
   if (route.driver === 'veo-videos') return veo(model, input, refs);

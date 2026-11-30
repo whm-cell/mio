@@ -16,10 +16,16 @@ import type {
   MediaManifest,
   MediaObject,
   MediaResult,
+  MediaRequest,
 } from '@mio/compute-contracts';
 import type { ComputeConfig } from '../config.ts';
-import { MediaError, mediaRequestHash } from './model.ts';
-import type { MediaJobRow, MediaJobViewRow } from './model.ts';
+import { businessOutput, MediaError, mediaRequestHash } from './model.ts';
+import type {
+  MediaBusinessContext,
+  MediaBusinessRequest,
+  MediaJobRow,
+  MediaJobViewRow,
+} from './model.ts';
 import type { MediaStore } from './store.ts';
 import { mediaDispatch } from './dispatch.ts';
 import { mediaHls } from './hls.ts';
@@ -50,7 +56,7 @@ export function createMediaService(
     );
     return action;
   };
-  const view = (job: MediaJobViewRow) => ({
+  const view = ({ business_context: business, ...job }: MediaJobViewRow) => ({
     jobId: job.id,
     requestId: job.request_id,
     operation: job.operation,
@@ -64,14 +70,15 @@ export function createMediaService(
     errorCode: job.error_code,
     cancelRequested: job.cancel_requested,
     data: job.data,
-    outputs: job.outputs,
+    outputs: business ? job.outputs.filter((file) => businessOutput(file, business)) : job.outputs,
     createdAt: job.created_at.toISOString(),
     updatedAt: job.updated_at.toISOString(),
   });
-  const owned = async (actor: AssetPrincipal, id: string) => {
+  const owned = async (actor: Pick<AssetPrincipal, 'userId'>, id: string, business = false) => {
     if (!isUuidV4(id)) throw new MediaError(HTTP_STATUS.NOT_FOUND, 'JOB_NOT_FOUND');
     const job = await store.ownerView(id, actor.userId);
-    if (!job) throw new MediaError(HTTP_STATUS.NOT_FOUND, 'JOB_NOT_FOUND');
+    if (!job || Boolean(job.business_context) !== business)
+      throw new MediaError(HTTP_STATUS.NOT_FOUND, 'JOB_NOT_FOUND');
     return view(job);
   };
   const receive = (value: MediaResult) =>
@@ -121,73 +128,96 @@ export function createMediaService(
       dispatch.wake();
     });
   const dispatch = mediaDispatch(store, config, receive);
+  async function start(
+    actor: Pick<AssetPrincipal, 'userId'>,
+    request: MediaRequest,
+    signal: AbortSignal,
+    business?: MediaBusinessContext,
+  ) {
+    if (!MEDIA_AVAILABLE_OPERATIONS.includes(request.operation))
+      throw new MediaError(HTTP_STATUS.BAD_REQUEST, 'MEDIA_OPERATION_UNAVAILABLE');
+    const previous = await store.request(actor.userId, request.requestId);
+    if (previous) {
+      if (previous.request_hash !== mediaRequestHash(request, business))
+        throw new MediaError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
+      return {
+        created: false,
+        job:
+          previous.state === 'succeeded'
+            ? await owned(actor, previous.id, business !== undefined)
+            : view({ ...previous, outputs: [] }),
+      };
+    }
+    const ids = request.inputs.map((input) => input.assetId);
+    const assets = await store.inputs(actor.userId, ids);
+    if (assets.length !== ids.length)
+      throw new MediaError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+    const byId = new Map(assets.map((asset) => [asset.id, asset]));
+    const inputs: MediaInputSnapshot[] = [];
+    for (const id of ids) {
+      const asset = byId.get(id)!;
+      const size = Number(asset.size_bytes);
+      const head = await waitForObjectHead(() => objects.head(asset.raw_key, signal), signal).catch(
+        () => {
+          signal.throwIfAborted();
+          throw new MediaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_STORAGE_UNAVAILABLE');
+        },
+      );
+      signal.throwIfAborted();
+      if (head.size !== size || size < 1 || size > MAX_ASSET_BYTES)
+        throw new MediaError(HTTP_STATUS.CONFLICT, 'ASSET_SIZE_MISMATCH');
+      if (
+        !asset.raw_key.startsWith('mio/raw/') &&
+        asset.source_etag &&
+        asset.source_etag !== head.etag
+      )
+        throw new MediaError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+      if (!head.etag || head.etag.length > 256 || /[\x00-\x1f\x7f]/.test(head.etag))
+        throw new MediaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_STORAGE_UNAVAILABLE');
+      inputs.push({
+        assetId: id,
+        key: asset.raw_key,
+        sizeBytes: size,
+        etag: head.etag,
+      });
+    }
+    signal.throwIfAborted();
+    const created = await store.create(actor.userId, request, inputs, business);
+    dispatch.wake();
+    return {
+      created: created.created,
+      job:
+        created.job.state === 'succeeded'
+          ? await owned(actor, created.job.id, business !== undefined)
+          : view({ ...created.job, outputs: [] }),
+    };
+  }
   return {
     create(actor: AssetPrincipal, value: unknown) {
       return admit(async (signal) => {
-        let request: ReturnType<typeof parseMediaRequest>;
+        let request: MediaRequest;
         try {
           request = parseMediaRequest(value);
         } catch {
           throw new MediaError(HTTP_STATUS.BAD_REQUEST, 'MEDIA_INPUT_INVALID');
         }
-        if (!MEDIA_AVAILABLE_OPERATIONS.includes(request.operation))
-          throw new MediaError(HTTP_STATUS.BAD_REQUEST, 'MEDIA_OPERATION_UNAVAILABLE');
-        const previous = await store.request(actor.userId, request.requestId);
-        if (previous) {
-          if (previous.request_hash !== mediaRequestHash(request))
-            throw new MediaError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
-          return {
-            created: false,
-            job:
-              previous.state === 'succeeded'
-                ? await owned(actor, previous.id)
-                : view({ ...previous, outputs: [] }),
-          };
-        }
-        const ids = request.inputs.map((input) => input.assetId);
-        const assets = await store.inputs(actor.userId, ids);
-        if (assets.length !== ids.length)
-          throw new MediaError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
-        const byId = new Map(assets.map((asset) => [asset.id, asset]));
-        const inputs: MediaInputSnapshot[] = [];
-        for (const id of ids) {
-          const asset = byId.get(id)!;
-          const size = Number(asset.size_bytes);
-          const head = await waitForObjectHead(
-            () => objects.head(asset.raw_key, signal),
-            signal,
-          ).catch(() => {
-            signal.throwIfAborted();
-            throw new MediaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_STORAGE_UNAVAILABLE');
-          });
-          signal.throwIfAborted();
-          if (head.size !== size || size < 1 || size > MAX_ASSET_BYTES)
-            throw new MediaError(HTTP_STATUS.CONFLICT, 'ASSET_SIZE_MISMATCH');
-          if (
-            !asset.raw_key.startsWith('mio/raw/') &&
-            asset.source_etag &&
-            asset.source_etag !== head.etag
-          )
-            throw new MediaError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
-          if (!head.etag || head.etag.length > 256 || /[\x00-\x1f\x7f]/.test(head.etag))
-            throw new MediaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_STORAGE_UNAVAILABLE');
-          inputs.push({
-            assetId: id,
-            key: asset.raw_key,
-            sizeBytes: size,
-            etag: head.etag,
-          });
-        }
-        signal.throwIfAborted();
-        const created = await store.create(actor.userId, request, inputs);
-        dispatch.wake();
-        return {
-          created: created.created,
-          job:
-            created.job.state === 'succeeded'
-              ? await owned(actor, created.job.id)
-              : view({ ...created.job, outputs: [] }),
-        };
+        return start(actor, request, signal);
+      });
+    },
+    createForBusiness(
+      actor: Pick<AssetPrincipal, 'userId'>,
+      request: MediaBusinessRequest,
+      business: MediaBusinessContext,
+    ) {
+      return admit((signal) => start(actor, request, signal, business));
+    },
+    findForBusiness(actor: Pick<AssetPrincipal, 'userId'>, requestId: string) {
+      return admit(async () => {
+        const job = await store.request(actor.userId, requestId);
+        if (!job?.business_context) return null;
+        return job.state === 'succeeded'
+          ? owned(actor, job.id, true)
+          : view({ ...job, outputs: [] });
       });
     },
     get(actor: AssetPrincipal, id: string) {
@@ -275,6 +305,9 @@ async function verifyMediaManifest(
   signal: AbortSignal,
 ): Promise<MediaManifest> {
   const manifest = await readVerifiedMediaManifest(objects, job, object, signal);
+  const business = job.business_context;
+  if (business && manifest.files.filter((file) => businessOutput(file, business)).length !== 1)
+    throw new MediaError(HTTP_STATUS.CONFLICT, 'MEDIA_MANIFEST_MISMATCH');
   // Sequential HEADs keep memory, socket use and shutdown work bounded even at 4096 entries.
   for (const file of manifest.files) {
     signal.throwIfAborted();

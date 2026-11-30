@@ -1,7 +1,7 @@
 import { accountClosureSchemaSQL } from '../account-deletion/domain-schema.ts';
 import type { Pool } from 'pg';
 
-/** Unit 1 owns three tables; authentication sessions and video references arrive with their consumers. */
+/** Source assets stay held while a live material owns the original object. */
 export const materialStorageSchemaSQL = `
 CREATE OR REPLACE FUNCTION mio_storage_material_changed() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -75,11 +75,30 @@ CREATE INDEX IF NOT EXISTS mio_material_operations_recovery ON mio_material_oper
 CREATE INDEX IF NOT EXISTS mio_material_operations_active_group ON mio_material_operations(owner_id,target_group_id,kind) WHERE state IN ('creating','deleting','unknown');
 CREATE INDEX IF NOT EXISTS mio_material_operations_active_material ON mio_material_operations(owner_id,target_material_id) WHERE state IN ('creating','deleting','unknown');
 
+CREATE TABLE IF NOT EXISTS mio_material_references (
+ owner_id text NOT NULL,request_id uuid NOT NULL,input_index integer NOT NULL CHECK(input_index BETWEEN 0 AND 15),
+ material_id uuid NOT NULL,group_id uuid NOT NULL,provider_config_id uuid NOT NULL,
+ upstream_asset_id text NOT NULL,upstream_group_id text NOT NULL,source_asset_id uuid,video_job_id uuid,
+ state text NOT NULL DEFAULT 'reserved' CHECK(state IN ('reserved','attached','released')),
+ created_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(owner_id,request_id,input_index),
+ FOREIGN KEY(owner_id,material_id) REFERENCES mio_materials(owner_id,id),
+ FOREIGN KEY(owner_id,group_id) REFERENCES mio_material_groups(owner_id,id),
+ CHECK(state='released' OR (state='attached')=(video_job_id IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS mio_material_references_inflight_group
+  ON mio_material_references(owner_id,group_id,material_id) WHERE state IN ('reserved','attached');
+CREATE INDEX IF NOT EXISTS mio_material_references_job
+  ON mio_material_references(owner_id,video_job_id) WHERE state='attached';
+CREATE INDEX IF NOT EXISTS mio_material_references_owner_material
+  ON mio_material_references(owner_id,material_id);
+
 ${materialStorageSchemaSQL}
 ${accountClosureSchemaSQL([
   ['mio_material_groups', 'owner_id'],
   ['mio_materials', 'owner_id'],
   ['mio_material_operations', 'owner_id'],
+  ['mio_material_references', 'owner_id'],
 ])}`;
 
 export async function checkMaterialSchema(pool: Pick<Pool, 'query'>): Promise<void> {
@@ -95,6 +114,9 @@ export async function checkMaterialSchema(pool: Pick<Pool, 'query'>): Promise<vo
   );
   await pool.query(
     'SELECT id,owner_id,request_id,kind,target_group_id,target_material_id,input_hash,state,provider_config_id,credential_version,protocol_snapshot,upstream_request_id,attempt,lease_id,lease_until,next_query_at,result_local_id,error_code,created_at,updated_at FROM mio_material_operations LIMIT 0',
+  );
+  await pool.query(
+    'SELECT owner_id,request_id,input_index,material_id,group_id,provider_config_id,upstream_asset_id,upstream_group_id,source_asset_id,video_job_id,state,created_at FROM mio_material_references LIMIT 0',
   );
   for (const [table, name, idColumn] of [
     ['mio_material_groups', 'mio_material_groups_upstream_unique', 'upstream_group_id'],

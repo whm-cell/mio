@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
+import type { MediaCommand, MediaResult } from '@mio/compute-contracts';
 import { Context } from '@deepseek-ai/cordis';
 import Tools from '@deepseek-ai/dsh-tools';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
@@ -26,18 +27,29 @@ import { protocolResponse } from '../onelink/fixture.ts';
 import * as Generations from '../../src/generations/image/service.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
 import { materialSchemaSQL } from '../../src/materials/schema.ts';
+import { computeSchemaSQL } from '../../src/compute/schema.ts';
+import type { DramaVideos } from '../../src/drama/shot-video-contracts.ts';
+import { ComputeBroker } from '../../src/integrations/rabbitmq.ts';
 import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
 import sharp from 'sharp';
 import { createHash } from 'node:crypto';
 
 /** Real plugin, auth, media PostgreSQL and HTTP; COS/provider transports are counted substitutes. */
 export async function dramaFixture(
-  options: { dialogue?: boolean; images?: boolean; materials?: boolean; imports?: boolean } = {},
+  options: {
+    dialogue?: boolean;
+    images?: boolean;
+    materials?: boolean;
+    imports?: boolean;
+    media?: boolean;
+  } = {},
 ) {
   const database = await authDatabase();
   const pool = new Pool({ connectionString: database.url });
   const imageRoot = options.images ? await mkdtemp(join(tmpdir(), 'mio-drama-images-')) : undefined;
   const stored = new Map<string, { bytes: Buffer; etag: string; sha256: string }>();
+  const mediaCommands: MediaCommand[] = [];
+  let receiveMedia: ((event: MediaResult) => Promise<void>) | undefined;
   const imageBytes = options.images
     ? await sharp({ create: { width: 3, height: 2, channels: 4, background: '#7799bb' } })
         .png()
@@ -67,8 +79,13 @@ export async function dramaFixture(
     readMedia: vi.fn(async (key: string, etag: string, size: number, signal: AbortSignal) => {
       signal.throwIfAborted();
       const object = stored.get(key);
-      if (!options.imports || !object || object.etag !== etag || object.bytes.length !== size)
-        throw new Error('unexpected import read');
+      if (
+        (!options.imports && !options.media) ||
+        !object ||
+        object.etag !== etag ||
+        object.bytes.length !== size
+      )
+        throw new Error('unexpected media read');
       return object.bytes;
     }),
     readImage: vi.fn(async (key: string) => {
@@ -153,6 +170,29 @@ export async function dramaFixture(
       expect(result.status, result.stdout + result.stderr).toBe(0);
     }
     await pool.query(providerSchemaSQL);
+    if (options.media) {
+      await pool.query(computeSchemaSQL);
+      vi.stubEnv('MIO_COMPUTE_ENABLED', 'true');
+      vi.stubEnv('RABBITMQ_URL', 'amqp://drama-media:fixture@127.0.0.1/fixture');
+      vi.stubEnv('MIO_COMPUTE_BROKER_USER', 'drama-media');
+      vi.stubEnv('MIO_COMPUTE_EXPECTED_RESULT_USER', 'drama-media-worker');
+      vi.stubEnv('MIO_COMPUTE_WORKER_INSTANCE_IDS', undefined);
+      vi.stubEnv('MIO_COMPUTE_WORKER_RESULT_USERS', undefined);
+      vi.spyOn(ComputeBroker, 'connect').mockImplementation(
+        async () =>
+          ({
+            onClose: () => {},
+            close: async () => {},
+            consume: async () => {},
+            consumeMedia: async (consume: NonNullable<typeof receiveMedia>) => {
+              receiveMedia = consume;
+            },
+            publishMedia: async (message: { type: string }) => {
+              if (message.type === 'media.request') mediaCommands.push(message as MediaCommand);
+            },
+          }) as unknown as ComputeBroker,
+      );
+    }
     if (imageRoot !== undefined) {
       await pool.query(generationSchemaSQL);
       vi.stubEnv('MIO_GENERATIONS_ENABLED', 'true');
@@ -208,9 +248,10 @@ export async function dramaFixture(
     let drama: ReturnType<typeof Drama.createDramaService>;
     let dramaStore: Parameters<typeof Drama.createDramaService>[0];
     const createDrama = Drama.createDramaService;
+    let fixtureVideo: DramaVideos | undefined;
     vi.spyOn(Drama, 'createDramaService').mockImplementation((store, ports) => {
       dramaStore = store;
-      drama = createDrama(store, ports);
+      drama = createDrama(store, { ...ports, videos: () => fixtureVideo ?? ports?.videos?.() });
       return drama;
     });
     const load = async () => {
@@ -350,6 +391,11 @@ export async function dramaFixture(
     return {
       imageTransport,
       stored,
+      mediaCommands,
+      async receiveMedia(event: MediaResult) {
+        if (!receiveMedia) throw new Error('media result consumer not connected');
+        await receiveMedia(event);
+      },
       async imageModel(ownerId = owner.userId) {
         const store = await createProviderStore(providerConfig);
         const service = createProviders(store, providerConfig, async () =>
@@ -423,6 +469,12 @@ export async function dramaFixture(
       },
       get dramaStore() {
         return dramaStore;
+      },
+      installDramaVideoPort(native: DramaVideos) {
+        fixtureVideo = native;
+        return () => {
+          fixtureVideo = undefined;
+        };
       },
       get images() {
         return images!;

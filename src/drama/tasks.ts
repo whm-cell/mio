@@ -22,6 +22,8 @@ import { planStructure } from './task-plan.ts';
 import { structureFitsBudget } from './structure-limits.ts';
 import type { AnyDramaTask, SubjectTaskRow } from './subject-contracts.ts';
 import type { ShotMediaTaskRow } from './shot-media-contracts.ts';
+import type { ShotMediaEditTaskRow } from './shot-media-contracts.ts';
+import type { ShotVideoTaskRow } from './shot-video-contracts.ts';
 import { STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST } from './storyboard-task-contracts.ts';
 import type { StoryboardTaskRow } from './storyboard-task-contracts.ts';
 
@@ -35,7 +37,8 @@ export type DramaProviders = Pick<
 export type ClaimedTask = (TaskRow | SubjectTaskRow | StoryboardTaskRow) & {
   readonly credential: AccountCredentialSnapshot;
 };
-type TaskViewRow = AnyDramaTask | StoryboardTaskRow | ShotMediaTaskRow;
+type TaskViewRow =
+  AnyDramaTask | StoryboardTaskRow | ShotMediaTaskRow | ShotMediaEditTaskRow | ShotVideoTaskRow;
 
 export async function freezeDramaChat(
   providers: DramaProviders,

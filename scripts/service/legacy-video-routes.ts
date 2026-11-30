@@ -1,3 +1,7 @@
+import {
+  SEEDANCE_ARK_V2_MODEL_IDS,
+  SEEDANCE_ARK_V25_MODEL_ID,
+} from '../../src/generations/video/contracts.ts';
 import type { VideoMode } from '../../src/generations/video/contracts.ts';
 import type { VideoParameterSpec, VideoRouteConfig } from '../../src/providers/contracts.ts';
 
@@ -132,17 +136,9 @@ export function legacyVideoRouteEntries(discoveredIds: readonly string[]): Legac
       resolutions: ['480p', '720p', '1080p'],
       requiresResolution: true,
     }),
-    ...[
-      'doubao-seedance-2.0',
-      'doubao-seedance-2-0',
-      'doubao-seedance-2-0-260128',
-      'doubao-seedance-2-0-mini-260615',
-      'doubao-seedance-2-0-fast',
-      'doubao-seedance-2-0-fast-260128',
-      'doubao-seedance-2-0-fast-v1',
-    ].map((model) => ark(model, MIXED, ARK_2)),
+    ...SEEDANCE_ARK_V2_MODEL_IDS.map((model) => ark(model, MIXED, ARK_2)),
     // The public parser currently caps all media items at 16. Larger 2.5 pools stay a documented gap.
-    ark('doubao-seedance-2-5-260628', MIXED, {
+    ark(SEEDANCE_ARK_V25_MODEL_ID, MIXED, {
       ...ARK_2,
       resolutions: ['480p', '720p'],
       durations: seconds(4, 30),

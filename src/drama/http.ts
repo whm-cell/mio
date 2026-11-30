@@ -62,6 +62,9 @@ import type {
   ReworkStoryboardInput,
 } from './storyboard-task-contracts.ts';
 import type { ShotImageGenerationInput, ShotAudioGenerationInput } from './shot-media-contracts.ts';
+import type { ShotFrameInput, ShotTrimInput } from './shot-media-contracts.ts';
+import { SHOT_VIDEO_MODES } from './shot-video-contracts.ts';
+import type { ShotVideoGenerationInput } from './shot-video-contracts.ts';
 
 function invalid(): never {
   throw new RequestBodyError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
@@ -870,6 +873,84 @@ function shotAudioInput(body: Record<string, unknown>): ShotAudioGenerationInput
   };
 }
 
+function shotVideoInput(body: Record<string, unknown>, batch: boolean): ShotVideoGenerationInput {
+  keys(body, [
+    'requestId',
+    'baseRevision',
+    'modelRef',
+    'expectedCapabilitiesVersion',
+    'parameters',
+    ...(batch ? ['onlyWithoutFinalVideo'] : []),
+  ]);
+  const source = object(body.parameters);
+  const strings = { ratio: 16, resolution: 24, audioType: 64, audioSetting: 128 } as const;
+  const booleans = ['generateAudio', 'watermark', 'offPeak'] as const;
+  keys(source, ['mode', 'durationSeconds', ...Object.keys(strings), ...booleans]);
+  const parameters: ShotVideoGenerationInput['parameters'] = {
+    mode: choice(source.mode, SHOT_VIDEO_MODES),
+  };
+  const parsed: { -readonly [K in keyof typeof parameters]: (typeof parameters)[K] } = parameters;
+  for (const key of Object.keys(strings) as (keyof typeof strings)[])
+    if (source[key] !== undefined) parsed[key] = text(source[key], strings[key], true);
+  for (const key of booleans) {
+    const value = source[key];
+    if (value !== undefined) {
+      if (typeof value !== 'boolean') invalid();
+      parsed[key] = value;
+    }
+  }
+  const seconds = source.durationSeconds;
+  if (seconds !== undefined) {
+    if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) invalid();
+    parsed.durationSeconds = seconds;
+  }
+  const onlyWithoutFinalVideo = body.onlyWithoutFinalVideo;
+  if (onlyWithoutFinalVideo !== undefined && typeof onlyWithoutFinalVideo !== 'boolean') invalid();
+  const modelRef = text(body.modelRef, 300, true);
+  if (!modelRef.startsWith('onelink:model:')) invalid();
+  return {
+    ...revisionInput(body),
+    modelRef,
+    expectedCapabilitiesVersion: text(body.expectedCapabilitiesVersion, 200, true),
+    parameters,
+    ...(onlyWithoutFinalVideo === undefined ? {} : { onlyWithoutFinalVideo }),
+  };
+}
+
+function mediaSecond(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 3600) invalid();
+  return value;
+}
+
+function shotFrameInput(body: Record<string, unknown>): ShotFrameInput {
+  keys(body, ['requestId', 'baseRevision', 'candidateId', 'target']);
+  const target = object(body.target);
+  if (Object.keys(target).length !== 1) invalid();
+  return {
+    ...revisionInput(body),
+    candidateId: uuid(body.candidateId),
+    target:
+      'position' in target
+        ? { position: choice(target.position, ['first', 'last']) }
+        : { timestampSeconds: mediaSecond(target.timestampSeconds) },
+  };
+}
+
+function shotTrimInput(body: Record<string, unknown>): ShotTrimInput {
+  keys(body, ['requestId', 'baseRevision', 'mode', 'candidateId', 'startSeconds', 'endSeconds']);
+  const startSeconds = mediaSecond(body.startSeconds);
+  const endSeconds = mediaSecond(body.endSeconds);
+  if (endSeconds < 0.001 || endSeconds <= startSeconds || endSeconds - startSeconds > 600)
+    invalid();
+  return {
+    ...revisionInput(body),
+    mode: 'trim',
+    candidateId: uuid(body.candidateId),
+    startSeconds,
+    endSeconds,
+  };
+}
+
 type Kind =
   | 'projects'
   | 'project'
@@ -927,6 +1008,10 @@ type Kind =
   | 'episode-images'
   | 'shot-audios'
   | 'episode-audios'
+  | 'shot-videos'
+  | 'episode-videos'
+  | 'shot-frames'
+  | 'shot-frame'
   | 'shot-audio'
   | 'shot-edits'
   | 'shot-history'
@@ -939,7 +1024,7 @@ interface Route {
 }
 function storyboardRoute(path: string): Route | undefined {
   const episode = path.match(
-    /^\/api\/v1\/drama-episodes\/([^/]+)\/(storyboard(?:\/.*)?|shots|image-generations|audio-generations)$/,
+    /^\/api\/v1\/drama-episodes\/([^/]+)\/(storyboard(?:\/.*)?|shots|image-generations|audio-generations|video-generations)$/,
   );
   if (episode?.[1] && isUuidV4(episode[1])) {
     const id = episode[1];
@@ -954,6 +1039,7 @@ function storyboardRoute(path: string): Route | undefined {
       shots: { kind: 'shot-create', methods: ['POST'] },
       'image-generations': { kind: 'episode-images', methods: ['POST'] },
       'audio-generations': { kind: 'episode-audios', methods: ['POST'] },
+      'video-generations': { kind: 'episode-videos', methods: ['POST'] },
     };
     const selected = suffix === undefined ? undefined : routes[suffix];
     if (selected) return { ...selected, id };
@@ -970,6 +1056,8 @@ function storyboardRoute(path: string): Route | undefined {
       return { id: id!, childId: child, kind: 'shot-audio', methods: ['DELETE'] };
     if (action === 'candidates')
       return { id: id!, childId: child, kind: 'shot-candidate', methods: ['DELETE'] };
+    if (action === 'frames')
+      return { id: id!, childId: child, kind: 'shot-frame', methods: ['GET'] };
     return;
   }
   const routes: Readonly<Record<string, Omit<Route, 'id'>>> = {
@@ -979,6 +1067,8 @@ function storyboardRoute(path: string): Route | undefined {
     final: { kind: 'shot-final', methods: ['PUT', 'DELETE'] },
     'image-generations': { kind: 'shot-images', methods: ['POST'] },
     'audio-generations': { kind: 'shot-audios', methods: ['POST'] },
+    'video-generations': { kind: 'shot-videos', methods: ['POST'] },
+    frames: { kind: 'shot-frames', methods: ['POST'] },
     'candidate-edits': { kind: 'shot-edits', methods: ['POST'] },
     'generation-history': { kind: 'shot-history', methods: ['GET'] },
   };
@@ -1225,8 +1315,18 @@ async function dispatch(
       return service.run((store) =>
         store.shotMedia.removeAudio(ownerId, id, selected.childId!, deleteInput(body)),
       );
+    case 'shot-videos':
+      return service.createShotVideos(ownerId, { shotId: id }, shotVideoInput(body, false));
+    case 'episode-videos':
+      return service.createShotVideos(ownerId, { episodeId: id }, shotVideoInput(body, true));
+    case 'shot-frames':
+      return service.extractShotFrame(ownerId, id, shotFrameInput(body));
+    case 'shot-frame':
+      return service.run((store) => store.shotMediaEdits.frame(ownerId, id, selected.childId!));
     case 'shot-edits':
-      return service.editShotImage(ownerId, id, candidateEdit(body));
+      return body.mode === 'trim'
+        ? service.trimShotVideo(ownerId, id, shotTrimInput(body))
+        : service.editShotImage(ownerId, id, candidateEdit(body));
     case 'shot-history':
       return service.shotHistory(actor, id, domainHistoryQuery(url.searchParams, ownerId, null));
     case 'workspace':
@@ -1383,8 +1483,12 @@ export function createDramaHandler(
           'episode-images',
           'shot-audios',
           'episode-audios',
+          'shot-videos',
+          'episode-videos',
+          'shot-frames',
         ].includes(selected.kind) ||
-        (['subject-edits', 'shot-edits'].includes(selected.kind) && body.mode === 'model');
+        (['subject-edits', 'shot-edits'].includes(selected.kind) && body.mode === 'model') ||
+        (selected.kind === 'shot-edits' && body.mode === 'trim');
       const status =
         selected.kind === 'copies' || asyncTask
           ? HTTP_STATUS.ACCEPTED

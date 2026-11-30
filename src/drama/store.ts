@@ -14,6 +14,8 @@ import { StoryboardStore } from './storyboard-store.ts';
 import { StoryboardEditor } from './storyboard-editor.ts';
 import { StoryboardTaskStore } from './storyboard-tasks.ts';
 import { ShotMediaStore } from './shot-media.ts';
+import { ShotMediaEdits } from './shot-media-edits.ts';
+import { ShotVideoStore } from './shot-videos.ts';
 import { DramaTaskStore } from './tasks.ts';
 import { DramaDialogue } from './dialogue.ts';
 import { SubjectStore } from './subjects.ts';
@@ -39,6 +41,8 @@ export class DramaStore {
   readonly storyboardEditor: StoryboardEditor;
   readonly storyboardTasks: StoryboardTaskStore;
   readonly shotMedia: ShotMediaStore;
+  readonly shotMediaEdits: ShotMediaEdits;
+  readonly shotVideos: ShotVideoStore;
   readonly tasks: DramaTaskStore;
   readonly dialogue: DramaDialogue;
   readonly subjects: SubjectStore;
@@ -64,6 +68,8 @@ export class DramaStore {
     this.storyboardEditor = new StoryboardEditor(this.storyboards);
     this.storyboardTasks = new StoryboardTaskStore(this.storyboards);
     this.shotMedia = new ShotMediaStore(this.storyboards);
+    this.shotMediaEdits = new ShotMediaEdits(this.storyboards);
+    this.shotVideos = new ShotVideoStore(this.storyboards);
     this.tasks = new DramaTaskStore(workspace);
     this.dialogue = new DramaDialogue(workspace);
     this.subjects = new SubjectStore(db, checkMaterial);

@@ -504,9 +504,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         throw error;
       }
     }
+    let media: ReturnType<typeof createMediaService> | undefined;
     if (computeConfig && assetConfig && assetResources) {
       const store = await createMediaStore(assetConfig.databaseURL);
-      let media: ReturnType<typeof createMediaService> | undefined;
       try {
         const acquired = (media = createMediaService(
           store,
@@ -527,8 +527,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         ctx.effect(() => () => {
           const scheduler = derivatives?.close();
           return closeMioResources(
-            () => acquired.close(),
+            closeDrama,
             () => scheduler,
+            () => acquired.close(),
           );
         });
         ctx.effect(() =>
@@ -879,6 +880,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           () => providers,
           videoExecutor,
           videoInputs?.inspect,
+          materials,
         ));
         const ownedVideoGenerations = (videoGenerations = {
           ...admission,
@@ -1130,6 +1132,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           conversations: () => conversations,
           images: () => generations,
           audio: () => audio,
+          videos: () =>
+            videoGenerations && providers && generationConfig?.videoEnabled && computeConfig
+              ? videoGenerations
+              : undefined,
+          media: () => media,
           library: () => assetLibrary,
         }));
         ctx.provide('mioConversationProjectContext', acquired.resolveContext);

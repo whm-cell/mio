@@ -3,7 +3,9 @@ import type { AudioJobService } from '../audio/jobs/service.ts';
 import type { AudioBusinessHistory } from '../audio/jobs/store.ts';
 import type { ImageRequestParameters } from '../generations/image/contracts.ts';
 import type { ImageBusinessHistory } from '../generations/image/execution.ts';
-import type { TaskRow } from './script-contracts.ts';
+import type { TaskRow, RevisionInput } from './script-contracts.ts';
+import type { MediaBusinessContext, MediaBusinessRequest } from '../compute/media/model.ts';
+import type { createMediaService } from '../compute/media/service.ts';
 import type { SubjectImageParameters } from './subject-contracts.ts';
 
 export type DramaAudio = Pick<
@@ -87,3 +89,33 @@ export interface ShotMediaTaskRow extends Omit<TaskRow, 'action' | 'input' | 'ou
   readonly input: ShotMediaPlan;
   readonly output: readonly ShotMediaResult[] | null;
 }
+
+export type DramaMedia = Pick<
+  ReturnType<typeof createMediaService>,
+  'createForBusiness' | 'findForBusiness'
+>;
+export type FrameTarget =
+  { readonly position: 'first' | 'last' } | { readonly timestampSeconds: number };
+export interface ShotFrameInput extends RevisionInput {
+  readonly candidateId: string;
+  readonly target: FrameTarget;
+}
+export interface ShotTrimInput extends RevisionInput {
+  readonly mode: 'trim';
+  readonly candidateId: string;
+  readonly startSeconds: number;
+  readonly endSeconds: number;
+}
+export interface MediaEditScope {
+  readonly episodeId: string;
+  readonly setId: string;
+  readonly request: MediaBusinessRequest;
+  readonly business: MediaBusinessContext;
+  readonly target?: FrameTarget;
+}
+export type ShotMediaEditTaskRow = Omit<TaskRow, 'action' | 'itemId' | 'input' | 'output'> & {
+  readonly action: 'shot_frame' | 'shot_video_trim';
+  readonly itemId: string;
+  readonly input: MediaEditScope;
+  readonly output: { readonly assetId: string; readonly candidateId: string } | null;
+};

@@ -59,6 +59,8 @@ it('previews without writes, migrates explicitly and idempotently without modify
   expect(
     (await pool.query("SELECT to_regclass('mio_material_auth_sessions') AS value")).rows[0].value,
   ).toBeNull();
+  await pool.query('DROP TABLE mio_material_references');
+  await expect(createMaterialStore(db.url)).rejects.toThrow('MATERIAL_SCHEMA');
   for (let i = 0; i < 2; i++) {
     const result = migrate(true);
     expect(result.status, result.stderr).toBe(0);
@@ -74,6 +76,7 @@ it('previews without writes, migrates explicitly and idempotently without modify
     'mio_material_auth_sessions',
     'mio_material_groups',
     'mio_material_operations',
+    'mio_material_references',
     'mio_materials',
   ]);
 });

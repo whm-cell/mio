@@ -16,6 +16,8 @@ import { decodeMaterialImage } from './decode.ts';
 import { ProviderError } from '../providers/contracts.ts';
 import type { ProviderService } from '../providers/service.ts';
 import { MaterialUpstreamError } from '../integrations/onelink/materials.ts';
+import type { AccountCredentialSnapshot } from '../providers/contracts.ts';
+import { verifyVideoMaterials } from './video-references.ts';
 
 type Credentials = Pick<ProviderService, 'snapshotAccount' | 'openAccountSnapshot'>;
 const hash = (value: unknown) => sha256Utf8(JSON.stringify(value));
@@ -455,6 +457,30 @@ export function createMaterialService(
           await store.releaseGroup(owner, group.id, lease).catch(() => {});
           throw error;
         }
+      });
+    },
+    resolveVideoMaterials(
+      actor: Pick<MaterialPrincipal, 'userId'>,
+      materialIds: readonly string[],
+      snapshot: AccountCredentialSnapshot,
+      turnSignal: AbortSignal,
+    ) {
+      return admit(async () => {
+        const signal = AbortSignal.any([stop.signal, turnSignal]);
+        const sources = await store.videoSources(
+          actor.userId,
+          materialIds,
+          snapshot.providerConfigId,
+        );
+        let key;
+        try {
+          signal.throwIfAborted();
+          key = credentials.openAccountSnapshot(actor.userId, snapshot);
+        } catch {
+          throw unavailable();
+        }
+        await verifyVideoMaterials(upstream, key, sources, signal);
+        return sources;
       });
     },
     remove(

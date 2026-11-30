@@ -1,3 +1,4 @@
+import type { LegacyFrozenDraft } from './extract-drama.ts';
 import type { CanvasDocument, NodeKind, UsedInput } from '../../../src/canvas/contracts.ts';
 import type { CompositionFields } from '../../../src/drama/composition-contracts.ts';
 import type { EpisodeRow, ProjectRow, WorkspaceRow } from '../../../src/drama/contracts.ts';
@@ -126,6 +127,20 @@ export interface MigrationComposition extends MigrationIdentity {
   readonly createdAt: string;
   readonly updatedAt: string;
 }
+export type MigrationRenderSnapshot = {
+  readonly schema: 'mio.legacy.render-snapshot.v1';
+} & (
+  | { readonly availability: 'unknown' }
+  | (LegacyFrozenDraft & {
+      readonly availability: 'available';
+      readonly inputArchiveId: string | null;
+      readonly inputs: readonly {
+        readonly sourceLinkId: string;
+        readonly archivedAssetId: string | null;
+      }[];
+    })
+);
+
 export interface MigrationRender extends MigrationIdentity {
   readonly episodeId: string;
   readonly compositionId: string;
@@ -133,9 +148,10 @@ export interface MigrationRender extends MigrationIdentity {
   readonly version: number;
   readonly requestId: string;
   readonly nativeRequestId: string;
-  readonly snapshot: Readonly<Record<string, unknown>>;
+  readonly snapshot: MigrationRenderSnapshot;
   readonly assetId: string | null;
   readonly state: 'succeeded';
+  readonly errorCode: 'RENDER_ORIGINAL_UNAVAILABLE' | null;
   readonly createdAt: string;
   readonly completedAt: string | null;
 }
@@ -268,6 +284,7 @@ export interface MigrationArchive extends MigrationIdentity {
 export interface MigrationIssue {
   readonly code: string;
   readonly sourceId: string;
+  readonly sourceKind?: 'result' | 'asset' | 'businessLink';
   readonly field?: string;
 }
 export interface FileCount {
@@ -318,4 +335,16 @@ export interface MigrationPlan {
   readonly archives: readonly MigrationArchive[];
   readonly sourceRecords: readonly (SourceIdentity & { readonly kind: string })[];
   readonly report: MigrationReport;
+}
+
+/** Frozen draft or video archive originals do not imply a live owner asset. */
+export function requiredNativeAssetIds(plan: MigrationPlan): ReadonlySet<string> {
+  return new Set([
+    ...plan.references.flatMap(({ assetIds }) => assetIds),
+    ...plan.history.flatMap(({ assetId }) => (assetId === null ? [] : [assetId])),
+    ...plan.materials.flatMap(({ sourceAssetId }) =>
+      sourceAssetId === null ? [] : [sourceAssetId],
+    ),
+    ...plan.users.flatMap(({ avatarAssetId }) => (avatarAssetId === null ? [] : [avatarAssetId])),
+  ]);
 }

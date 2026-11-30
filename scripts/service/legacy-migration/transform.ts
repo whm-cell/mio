@@ -69,6 +69,8 @@ function classifyPlacements(
       evidence.residuals,
       row.deleted ? 'RETIRED_ASSET_ALIAS' : 'UNCLASSIFIED_ASSET_ALIAS',
       row.id,
+      undefined,
+      'asset',
     );
   const certified = input.all('material').length;
   const projectedHistory = history.rows.filter((row) => row.state === 'active').length;

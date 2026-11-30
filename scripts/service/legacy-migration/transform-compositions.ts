@@ -1,15 +1,20 @@
-import { compositionAssetIds, compositionDraft } from '../../../src/drama/composition-model.ts';
+import { compositionAssetIds } from '../../../src/drama/composition-model.ts';
 import type {
   CompositionFields,
   CompositionTimelineItem,
 } from '../../../src/drama/composition-contracts.ts';
 import type { LegacyComposition, LegacyDrama } from './extract-drama.ts';
 import { invalid } from './input-primitives.ts';
-import type { MigrationComposition, MigrationRender } from './load-model.ts';
+import type {
+  MigrationComposition,
+  MigrationRender,
+  MigrationRenderSnapshot,
+} from './load-model.ts';
 import { requiredTime } from './time.ts';
+import { renderMediaLinks } from './source-facts.ts';
 import { holdDrama } from './drama-media.ts';
 import type { DramaScope } from './drama-media.ts';
-import { archive, identity, stableId, unique } from './transform-core.ts';
+import { archive, identity, issue, stableId, unique } from './transform-core.ts';
 import type { SourceIndex } from './transform-core.ts';
 import { reconciledCompletion } from './transform-history.ts';
 
@@ -138,57 +143,40 @@ function projectDraft(scope: DramaScope, raw: LegacyComposition, id: string): Co
 
 function renderSnapshot(
   scope: DramaScope,
-  composition: MigrationComposition,
   row: OldRender,
   renderId: string,
-  nativeRequestId: string,
-) {
-  const draft = compositionDraft(composition.draft);
-  const byAsset = new Map<string, number>();
-  let durationSeconds = 0;
-  const items = draft.items.map(({ assetId, ...item }) => {
-    durationSeconds = Math.max(durationSeconds, item.startSeconds + item.durationSeconds);
-    if (assetId === undefined) return item;
-    let inputIndex = byAsset.get(assetId);
-    if (inputIndex === undefined) {
-      inputIndex = byAsset.size;
-      byAsset.set(assetId, inputIndex);
-    }
-    return { ...item, inputIndex };
-  });
-  return {
-    request: {
-      requestId: nativeRequestId,
-      operation: 'composition.render',
-      inputs: [...byAsset.keys()].map((assetId) => ({ assetId })),
-      parameters: {
-        resolution: draft.resolution,
-        aspectRatio: draft.aspectRatio,
-        durationSeconds,
-        tracks: draft.tracks,
-        items,
-      },
-    },
-    business: {
-      context: {
-        projectId: scope.projectId,
-        contextType: 'drama_composition',
-        contextId: composition.id,
-      },
-      output: { role: 'primary' },
-      sourceLabel: '漫剧成片',
-      sourceSnapshot: {
-        name: draft.name,
-        renderId,
-        episodeId: composition.episodeId,
-        compositionId: composition.id,
-        baseRevision: row.baseRevision,
-        version: row.version,
-        aspectRatio: draft.aspectRatio,
-        resolution: draft.resolution,
-      },
-    },
-  };
+): MigrationRenderSnapshot {
+  const schema = 'mio.legacy.render-snapshot.v1';
+  const frozen = row.frozenDraft;
+  if (frozen === null) {
+    issue(scope.evidence.adjustments, 'RENDER_SNAPSHOT_UNKNOWN', row.id);
+    return { schema, availability: 'unknown' };
+  }
+
+  const mediaLinks = renderMediaLinks(row.id, frozen.draft);
+  const byLinkId = new Map(mediaLinks.map((item) => [item.sourceLinkId, item]));
+  const inputs = [...byLinkId.values()].map(({ sourceLinkId, link }) => ({
+    sourceLinkId,
+    archivedAssetId: scope.media.resolve(scope.ownerId, link, undefined, false)?.id ?? null,
+  }));
+  const assetIds = [
+    ...new Set(
+      inputs.flatMap(({ archivedAssetId }) => (archivedAssetId === null ? [] : [archivedAssetId])),
+    ),
+  ];
+  const inputArchiveId =
+    assetIds.length === 0
+      ? null
+      : archive(
+          scope.evidence,
+          scope.ownerId,
+          scope.projectId,
+          row.id,
+          'render-input-originals',
+          { renderId },
+          assetIds,
+        );
+  return { schema, availability: 'available', ...frozen, inputs, inputArchiveId };
 }
 
 function projectRender(
@@ -224,9 +212,10 @@ function projectRender(
     version: row.version,
     requestId,
     nativeRequestId,
-    snapshot: renderSnapshot(scope, composition, row, id, nativeRequestId),
+    snapshot: renderSnapshot(scope, row, id),
     assetId: asset?.id ?? null,
     state: 'succeeded',
+    errorCode: asset === null ? 'RENDER_ORIGINAL_UNAVAILABLE' : null,
     createdAt: requiredTime(row.createdAt, row.id),
     completedAt: reconciledCompletion(
       output.completedAt?.instant,

@@ -140,6 +140,7 @@ function dramaContext(
   row: LegacyResult,
   input: SourceIndex,
   entities: ScopedEntities,
+  frozenRenderName: string | null,
 ): Context {
   if (source.projectId === null || source.contextId === null)
     return invalid(row.id, 'DRAMA_OUTPUT_CONTEXT_REQUIRED');
@@ -160,7 +161,10 @@ function dramaContext(
     contextId,
     sourceDeleted: source.deleted,
     sourceSnapshot: {
-      name: source.name || entity?.name || null,
+      name:
+        source.name ||
+        (source.domain === 'drama_composition' ? frozenRenderName : entity?.name) ||
+        null,
       projectName: source.projectName || project?.name || null,
       ...(source.deleted ? {} : { context: { type: source.domain, id: contextId } }),
     },
@@ -172,6 +176,7 @@ function contextFor(
   input: SourceIndex,
   dramaSources: ReturnType<typeof indexDramaSources>,
   canvasResults: ReturnType<typeof indexCanvasResults>,
+  frozenRenderName: string | null,
 ): Context {
   const { source } = row;
   switch (source.domain) {
@@ -188,11 +193,11 @@ function contextFor(
         sourceSnapshot: { name: source.name || null },
       };
     default:
-      return dramaContext(source, row, input, dramaSources[source.domain]);
+      return dramaContext(source, row, input, dramaSources[source.domain], frozenRenderName);
   }
 }
 
-export function outputInPlacement(row: LegacyResult) {
+function outputInPlacement(row: LegacyResult) {
   return row.mediaType !== 'text' && (row.state === 'succeeded' || row.state === 'unknown');
 }
 export function confirmedOutput(row: LegacyResult): boolean {
@@ -251,8 +256,8 @@ export function reconciledCompletion(
   return resultTime ?? renderTime ?? null;
 }
 
-function indexRenderCompletion(input: SourceIndex) {
-  const completed = new Map<string, string | null>();
+function indexRenderEvidence(input: SourceIndex) {
+  const evidence = new Map<string, { completedAt: string | null; name: string | null }>();
   for (const project of input.all('dramaProject')) {
     for (const composition of project.compositions) {
       for (const render of composition.renders) {
@@ -266,15 +271,19 @@ function indexRenderCompletion(input: SourceIndex) {
           row.source.contextId !== composition.id
         )
           return invalid(render.id, 'COMPOSITION_RENDER_OUTPUT_BINDING');
-        if (completed.has(row.id)) return invalid(render.id, 'DUPLICATE_RENDER_OUTPUT');
-        completed.set(
-          row.id,
-          reconciledCompletion(row.completedAt?.instant, render.completedAt?.instant, render.id),
-        );
+        if (evidence.has(row.id)) return invalid(render.id, 'DUPLICATE_RENDER_OUTPUT');
+        evidence.set(row.id, {
+          completedAt: reconciledCompletion(
+            row.completedAt?.instant,
+            render.completedAt?.instant,
+            render.id,
+          ),
+          name: render.frozenDraft?.draft.name ?? null,
+        });
       }
     }
   }
-  return completed;
+  return evidence;
 }
 
 export function transformHistory(
@@ -286,7 +295,7 @@ export function transformHistory(
   const dramaSources = indexDramaSources(input);
   const canvasResults = indexCanvasResults(input);
   const rows: MigrationHistory[] = [];
-  const renders = indexRenderCompletion(input);
+  const renders = indexRenderEvidence(input);
   let residual = 0;
   const knownIdentities = new Set<string>();
   const expected = old.filter(outputInPlacement).length;
@@ -300,10 +309,11 @@ export function transformHistory(
       row.state === 'succeeded' &&
       (row.deleted || (row.assetId !== null && input.get('asset', row.assetId)?.deleted === true));
     if (!deleted && !confirmedOutput(row)) {
-      issue(evidence.residuals, 'UNCONFIRMED_OUTPUT', row.id);
+      issue(evidence.residuals, 'UNCONFIRMED_OUTPUT', row.id, undefined, 'result');
       residual++;
       continue;
     }
+    const render = renders.get(row.id);
     const context: Context = deleted
       ? {
           projectId: null,
@@ -312,11 +322,17 @@ export function transformHistory(
           sourceSnapshot: {},
           sourceDeleted: row.source.deleted || row.source.domain === 'workbench',
         }
-      : contextFor(row, input, dramaSources, canvasResults);
+      : contextFor(row, input, dramaSources, canvasResults, render?.name ?? null);
     const asset = deleted
       ? null
-      : media.asset(row.ownerId, row.assetId, row.id, row.mediaType as MigrationMediaType);
-    const completedAt = renders.get(row.id) ?? row.completedAt?.instant ?? null;
+      : media.asset(
+          row.ownerId,
+          row.assetId,
+          row.id,
+          row.mediaType as MigrationMediaType,
+          'result',
+        );
+    const completedAt = render?.completedAt ?? row.completedAt?.instant ?? null;
     if (deleted || asset !== null)
       rows.push(mediaHistory(row, context, asset, deleted, completedAt));
     else residual++;

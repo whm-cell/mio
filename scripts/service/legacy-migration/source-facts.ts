@@ -1,9 +1,28 @@
 import type { LegacyCanvas } from './extract-canvas.ts';
-import type { LegacyDrama } from './extract-drama.ts';
+import type { LegacyComposition, LegacyDrama } from './extract-drama.ts';
 import type { LegacyMediaLink } from './extract-media.ts';
 import type { LegacyRecord } from './extract-format.ts';
+import { stableId } from './transform-core.ts';
 import type { SourceIndex } from './transform-core.ts';
-import type { MigrationMedia } from './transform-media.ts';
+import type { MigrationMedia, SourceLink } from './transform-media.ts';
+
+function compositionMediaLinks(composition: Pick<LegacyComposition, 'libraryAssets' | 'timeline'>) {
+  return [
+    ...composition.libraryAssets,
+    ...composition.timeline.flatMap(({ asset }) => (asset === null ? [] : [asset])),
+  ];
+}
+
+/** A position can persist across revisions while its media selection changes. */
+export function renderMediaLinks(
+  renderId: string,
+  draft: NonNullable<LegacyComposition['renders'][number]['frozenDraft']>['draft'],
+) {
+  return compositionMediaLinks(draft).map((source) => ({
+    sourceLinkId: source.id,
+    link: { ...source, id: stableId('render-snapshot-link', renderId, source.id) },
+  }));
+}
 
 function dramaLinks(project: LegacyDrama): (LegacyMediaLink | null)[] {
   const { workspace, scriptSources, subjects, shots, compositions } = project;
@@ -25,10 +44,7 @@ function dramaLinks(project: LegacyDrama): (LegacyMediaLink | null)[] {
       shot.creationForm?.lastFrame ?? null,
       ...(shot.creationForm?.references.map((entry) => entry.asset) ?? []),
     ]),
-    ...compositions.flatMap((composition) => [
-      ...composition.libraryAssets,
-      ...composition.timeline.map((item) => item.asset),
-    ]),
+    ...compositions.flatMap(compositionMediaLinks),
   ];
 }
 
@@ -39,32 +55,52 @@ function canvasLinks(canvas: LegacyCanvas): (LegacyMediaLink | null)[] {
   ];
 }
 
-export function declareSourceFacts(index: SourceIndex, media: MigrationMedia): void {
+export function* declaredMediaLinks(index: SourceIndex): Iterable<SourceLink> {
   for (const project of index.all('dramaProject')) {
-    for (const link of dramaLinks(project)) {
+    for (const link of dramaLinks(project))
       if (link !== null)
-        media.declare({ ownerId: project.ownerId, scopeId: project.id, link, business: true });
+        yield {
+          ownerId: project.ownerId,
+          scopeId: project.id,
+          link,
+          business: true,
+          context: 'drama_project',
+        };
+    for (const { renders } of project.compositions) {
+      for (const { id, state, frozenDraft } of renders) {
+        if (state !== 'succeeded' || frozenDraft === null) continue;
+        for (const { link } of renderMediaLinks(id, frozenDraft.draft))
+          yield { ownerId: project.ownerId, scopeId: id, link, business: false };
+      }
     }
   }
-  for (const canvas of index.all('canvas')) {
-    for (const link of canvasLinks(canvas)) {
+  for (const canvas of index.all('canvas'))
+    for (const link of canvasLinks(canvas))
       if (link !== null)
-        media.declare({ ownerId: canvas.ownerId, scopeId: canvas.id, link, business: true });
-    }
-  }
+        yield {
+          ownerId: canvas.ownerId,
+          scopeId: canvas.id,
+          link,
+          business: true,
+          context: 'canvas',
+        };
   for (const user of index.all('user')) {
     if (user.avatar !== null)
-      media.declare({ ownerId: user.id, scopeId: user.id, link: user.avatar, business: false });
+      yield { ownerId: user.id, scopeId: user.id, link: user.avatar, business: false };
   }
   for (const material of index.all('material')) {
     if (material.source !== null)
-      media.declare({
+      yield {
         ownerId: material.ownerId,
         scopeId: material.id,
         link: material.source,
         business: false,
-      });
+      };
   }
+}
+
+export function declareSourceFacts(index: SourceIndex, media: MigrationMedia): void {
+  for (const entry of declaredMediaLinks(index)) media.declare(entry);
   for (const result of index.all('result')) media.noteResult(result);
 }
 
@@ -95,6 +131,8 @@ export function sourceFacts(records: readonly LegacyRecord[], input: SourceIndex
     audioClip: 0,
     composition: 0,
     render: 0,
+    renderSnapshotAvailable: 0,
+    renderSnapshotUnknown: 0,
     retiredStars: 0,
     retiredCanvasDirectories: 0,
   };
@@ -114,7 +152,14 @@ export function sourceFacts(records: readonly LegacyRecord[], input: SourceIndex
       counts.shotCandidate! += shot.candidates.length;
       counts.audioClip! += shot.audioClips.length;
     }
-    for (const composition of project.compositions) counts.render! += composition.renders.length;
+    for (const { renders } of project.compositions) {
+      counts.render! += renders.length;
+      for (const row of renders) {
+        if (row.state !== 'succeeded') continue;
+        const name = row.frozenDraft === null ? 'renderSnapshotUnknown' : 'renderSnapshotAvailable';
+        counts[name]!++;
+      }
+    }
   }
   for (const asset of input.all('asset'))
     counts.retiredStars! += Number(asset.isFavorite || asset.isStarred);

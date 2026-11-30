@@ -9,12 +9,14 @@ import type { SourceIndex, TransformEvidence } from './transform-core.ts';
 
 type Alias = LegacyData<'asset'>;
 type StorageObject = LegacyData<'storageObject'>;
-export interface SourceLink {
+export type SourceLink = {
   readonly ownerId: string;
   readonly scopeId: string;
   readonly link: LegacyMediaLink;
-  readonly business: boolean;
-}
+} & (
+  | { readonly business: true; readonly context: 'canvas' | 'drama_project' }
+  | { readonly business: false }
+);
 type ExpectedMedia = MigrationMediaType | readonly MigrationMediaType[];
 
 function fileCount(files: readonly LegacyFile[]) {
@@ -141,7 +143,13 @@ export class MigrationMedia {
     return row;
   }
 
-  asset(ownerId: string, sourceAssetId: string | null, anchor: string, expected?: ExpectedMedia) {
+  asset(
+    ownerId: string,
+    sourceAssetId: string | null,
+    anchor: string,
+    expected?: ExpectedMedia,
+    sourceKind?: 'result',
+  ) {
     const alias = sourceAssetId === null ? null : this.alias(ownerId, sourceAssetId, anchor);
     const object = alias?.storageObjectId
       ? this.source.get('storageObject', alias.storageObjectId)
@@ -151,12 +159,14 @@ export class MigrationMedia {
         this.evidence.residuals,
         object?.derived ? 'DERIVED_FILE_RETIRED' : 'FILE_ID_UNAVAILABLE',
         anchor,
+        undefined,
+        sourceKind,
       );
       return null;
     }
     const types = typeof expected === 'string' ? [expected] : expected;
     if (types && !types.some((type) => object.contentType.startsWith(type + '/'))) {
-      issue(this.evidence.residuals, 'FILE_MEDIA_TYPE_MISMATCH', anchor);
+      issue(this.evidence.residuals, 'FILE_MEDIA_TYPE_MISMATCH', anchor, undefined, sourceKind);
       return null;
     }
     const existing = this.retained.get(object.id);
@@ -165,7 +175,7 @@ export class MigrationMedia {
     if (!file || !fileMatches(object, file)) {
       const fileRef = sha(object.relativePath);
       const code = file ? 'FILE_DIGEST_OR_SIZE_MISMATCH' : 'FILE_MISSING';
-      issue(this.evidence.residuals, code, anchor, fileRef);
+      issue(this.evidence.residuals, code, anchor, fileRef, sourceKind);
       if (!file)
         this.unavailable.set(object.relativePath, { fileRef, sizeBytes: object.sizeBytes });
       return null;
@@ -200,10 +210,22 @@ export class MigrationMedia {
     let residual = 0;
     for (const { link } of business) {
       if (link.origin !== 'upload') {
-        issue(this.evidence.residuals, 'UNCONFIRMED_BUSINESS_MEDIA', link.id);
+        issue(
+          this.evidence.residuals,
+          'UNCONFIRMED_BUSINESS_MEDIA',
+          link.id,
+          undefined,
+          'businessLink',
+        );
         residual++;
       } else if (!this.mappedLinks.has(link.id)) {
-        issue(this.evidence.residuals, 'UNAVAILABLE_BUSINESS_MEDIA', link.id);
+        issue(
+          this.evidence.residuals,
+          'UNAVAILABLE_BUSINESS_MEDIA',
+          link.id,
+          undefined,
+          'businessLink',
+        );
         residual++;
       } else mapped.push(link.id);
     }

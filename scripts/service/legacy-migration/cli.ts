@@ -9,10 +9,11 @@ import { inventoryUploads, uploadsRoot } from './inventory.ts';
 import { MigrationError } from './ledger.ts';
 import { preuploadMigration, runMigration } from './load.ts';
 import { decodeLegacyKey } from './providers.ts';
+import { reconcileArchivedVideos, reconcileMigration } from './reconcile.ts';
 import { transformLegacySnapshot } from './transform.ts';
 
 const usage =
-  'node scripts/service/legacy-migration/cli.ts {inspect|preupload|load} <snapshot.jsonl|snapshot-directory> <uploads-directory> [--apply]';
+  'node scripts/service/legacy-migration/cli.ts {inspect|preupload|load|reconcile|archive-check} <snapshot.jsonl|snapshot-directory> <uploads-directory> [--apply]';
 
 async function snapshotFiles(path: string) {
   const metadata = await lstat(path);
@@ -38,10 +39,10 @@ export async function readMigrationInputs(
     for (const record of parseLegacyJsonl(utf8.decode(await readFile(file)))) records.push(record);
   const files = await inventoryUploads(root);
   const options = wechatAppId === undefined ? undefined : { wechatAppId };
-  return { root, records, plan: transformLegacySnapshot(records, files, options) };
+  return { root, records, files, plan: transformLegacySnapshot(records, files, options) };
 }
 
-export function destinationPool(value: string | undefined) {
+function destinationPool(value: string | undefined) {
   if (!value || !['postgres:', 'postgresql:'].includes(new URL(value).protocol))
     throw new MigrationError('MIGRATION_TARGET_URL_REQUIRED');
   return new Pool({ connectionString: value, connectionTimeoutMillis: 5000 });
@@ -73,15 +74,41 @@ function providersConfig(env: NodeJS.ProcessEnv) {
 async function run(args: readonly string[], env: NodeJS.ProcessEnv) {
   const [mode, snapshot, dir, commit] = args;
   if (mode === '--help' && args.length === 1) return console.log(usage);
+  const readOnly = mode === 'inspect' || mode === 'reconcile' || mode === 'archive-check';
   if (
     !snapshot ||
     !dir ||
-    (mode !== 'inspect' && mode !== 'preupload' && mode !== 'load') ||
-    (mode === 'inspect' ? args.length !== 3 : args.length !== 4 || commit !== '--apply')
+    (!readOnly && mode !== 'preupload' && mode !== 'load') ||
+    (readOnly ? args.length !== 3 : args.length !== 4 || commit !== '--apply')
   )
     throw new MigrationError('MIGRATION_USAGE_INVALID');
-  const { root, plan } = await readMigrationInputs(snapshot, dir, env.MIO_LEGACY_WECHAT_APP_ID);
+  const input = await readMigrationInputs(snapshot, dir, env.MIO_LEGACY_WECHAT_APP_ID);
+  const { root, plan } = input;
   if (mode === 'inspect') return console.log(JSON.stringify(plan.report));
+  if (mode === 'archive-check') {
+    const media = destinationPool(env.MIO_LEGACY_MEDIA_DATABASE_URL);
+    try {
+      const report = await reconcileArchivedVideos(input, media);
+      console.log(JSON.stringify(report));
+      if (!report.ok) process.exitCode = 1;
+    } finally {
+      await media.end();
+    }
+    return;
+  }
+  if (mode === 'reconcile') {
+    const media = destinationPool(env.MIO_LEGACY_MEDIA_DATABASE_URL);
+    const auth = destinationPool(env.MIO_LEGACY_AUTH_DATABASE_URL);
+    const providers = destinationPool(env.MIO_LEGACY_PROVIDERS_DATABASE_URL);
+    try {
+      const report = await reconcileMigration(input, { media, auth, providers });
+      console.log(JSON.stringify(report));
+      if (!report.ok) process.exitCode = 1;
+    } finally {
+      await Promise.all([media.end(), auth.end(), providers.end()]);
+    }
+    return;
+  }
   const assets = mediaConfig(env);
   const media = destinationPool(assets.databaseURL);
   const target = { media, root, objects: migrationCos(assets) };

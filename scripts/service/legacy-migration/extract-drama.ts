@@ -227,10 +227,7 @@ const timelineItem = object({
   style: maybe(subtitleStyle),
 });
 
-const composition = object({
-  ...entity,
-  episodeId: uuid,
-  revision,
+const compositionFields = {
   name: named(100),
   resolution: choice('720p', '1080p', '4k'),
   aspectRatio: choice('16:9', '9:16', '1:1', 'auto'),
@@ -238,19 +235,45 @@ const composition = object({
   timeline: items(timelineItem),
   trackSettings: items(track),
   subtitleStyle: maybe(subtitleStyle),
+};
+const frozenDraft = object({
+  source: choice('render_snapshot', 'composition_revision'),
+  baseRevision: positive,
+  draft: object(compositionFields),
+});
+
+const renderFields = object({
+  ...entity,
+  version: positive,
+  baseRevision: optional<number | null>(positive, null),
+  state: choice('succeeded', 'failed', 'running', 'pending'),
+  resultId: maybe(uuid),
+  createdAt: sourceTime('composition_renders.created_at'),
+  completedAt: optionalTime(...resultCompletionColumns.drama_composition),
+  frozenDraft: maybe(frozenDraft),
+});
+const render: Reader<
+  Omit<ReturnType<typeof renderFields>, 'baseRevision'> & {
+    baseRevision: number;
+  }
+> = (value, path) => {
+  const row = renderFields(value, path);
+  const frozen = row.frozenDraft;
+  if (frozen?.source === 'composition_revision' && row.baseRevision === null)
+    return invalid(path, 'RENDER_SOURCE_BASE_REVISION_REQUIRED');
+  if (frozen !== null && row.baseRevision !== null && frozen.baseRevision !== row.baseRevision)
+    return invalid(path, 'RENDER_SNAPSHOT_REVISION_MISMATCH');
+  return { ...row, baseRevision: row.baseRevision ?? frozen?.baseRevision ?? 1 };
+};
+
+const composition = object({
+  ...entity,
+  episodeId: uuid,
+  revision,
+  ...compositionFields,
   createdAt: sourceTime('compositions.created_at'),
   updatedAt: sourceTime('compositions.updated_at'),
-  renders: items(
-    object({
-      ...entity,
-      version: positive,
-      baseRevision: revision,
-      state: choice('succeeded', 'failed', 'running', 'pending'),
-      resultId: maybe(uuid),
-      createdAt: sourceTime('composition_renders.created_at'),
-      completedAt: optionalTime(...resultCompletionColumns.drama_composition),
-    }),
-  ),
+  renders: items(render),
 });
 
 export const dramaProject = object({
@@ -286,4 +309,5 @@ export type LegacyDrama = ReturnType<typeof dramaProject>;
 export type LegacyShot = ReturnType<typeof shot>;
 export type LegacySubject = ReturnType<typeof subject>;
 export type LegacyComposition = ReturnType<typeof composition>;
+export type LegacyFrozenDraft = ReturnType<typeof frozenDraft>;
 export type LegacyStructure = ReturnType<typeof structure>;

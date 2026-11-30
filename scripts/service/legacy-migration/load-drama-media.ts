@@ -83,12 +83,12 @@ export async function insertCompositions(client: PoolClient, project: Project, o
   await client
     .query(
       `INSERT INTO mio_drama_composition_renders(id,owner_id,project_id,episode_id,composition_id,
-      base_revision,version,request_id,native_request_id,snapshot,asset_id,state,created_at,completed_at)
+      base_revision,version,request_id,native_request_id,snapshot,asset_id,state,error_code,created_at,completed_at)
       SELECT r.id,$1,$2,r."episodeId",r."compositionId",r."baseRevision",r.version,r."requestId",
-        r."nativeRequestId",r.snapshot,r."assetId",r.state,COALESCE(r."createdAt",now()),r."completedAt"
+        r."nativeRequestId",r.snapshot,r."assetId",r.state,r."errorCode",COALESCE(r."createdAt",now()),r."completedAt"
       FROM jsonb_to_recordset($3::jsonb) AS r(id uuid,"episodeId" uuid,"compositionId" uuid,"baseRevision" integer,
         version integer,"requestId" uuid,"nativeRequestId" uuid,snapshot jsonb,"assetId" uuid,state text,
-        "createdAt" timestamptz,"completedAt" timestamptz)
+        "errorCode" text,"createdAt" timestamptz,"completedAt" timestamptz)
       JOIN mio_drama_compositions c ON c.owner_id=$1 AND c.project_id=$2
         AND c.id=r."compositionId" AND c.episode_id=r."episodeId"`,
       [ownerId, project.id, JSON.stringify(project.renders)],

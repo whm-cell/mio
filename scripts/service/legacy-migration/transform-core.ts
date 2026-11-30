@@ -116,9 +116,10 @@ export function archive(
   kind: string,
   payload: Readonly<Record<string, unknown>>,
   assetIds: readonly string[] = [],
-): void {
+): string {
+  const id = stableId('archive', kind, scopeId, sourceId);
   evidence.archives.push({
-    id: stableId('archive', kind, scopeId, sourceId),
+    id,
     sourceId,
     sourceDigest: digest([payload, assetIds]),
     ownerId,
@@ -127,6 +128,7 @@ export function archive(
     payload,
     assetIds,
   });
+  return id;
 }
 
 export function issue(
@@ -134,6 +136,12 @@ export function issue(
   code: string,
   sourceId: string,
   field?: string,
+  sourceKind?: MigrationIssue['sourceKind'],
 ): void {
-  list.push({ code, sourceId, ...(field === undefined ? {} : { field }) });
+  list.push({
+    code,
+    sourceId,
+    ...(sourceKind === undefined ? {} : { sourceKind }),
+    ...(field === undefined ? {} : { field }),
+  });
 }

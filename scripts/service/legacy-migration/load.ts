@@ -31,6 +31,7 @@ import {
 import { discoverMigratedProvider, importProvider } from './providers.ts';
 import type { DiscoveryAudit } from './providers.ts';
 import type { MigrationPlan } from './load-model.ts';
+import { requiredNativeAssetIds } from './load-model.ts';
 
 interface PreuploadTargets {
   readonly media: Pool;
@@ -88,24 +89,13 @@ function requireOwner(owners: ReadonlyMap<string, string>, oldId: string) {
   return ownerId;
 }
 
-function neededBusinessAssets(plan: MigrationPlan) {
-  return new Set([
-    ...plan.references.flatMap(({ assetIds }) => assetIds),
-    ...plan.history.flatMap(({ assetId }) => (assetId === null ? [] : [assetId])),
-    ...plan.materials.flatMap(({ sourceAssetId }) =>
-      sourceAssetId === null ? [] : [sourceAssetId],
-    ),
-    ...plan.users.flatMap(({ avatarAssetId }) => (avatarAssetId === null ? [] : [avatarAssetId])),
-  ]);
-}
-
 async function installAssets(
   client: PoolClient,
   plan: MigrationPlan,
   owners: ReadonlyMap<string, string>,
   uploads: ReadonlyMap<string, UploadProof>,
 ) {
-  const native = neededBusinessAssets(plan);
+  const native = requiredNativeAssetIds(plan);
   const scripts = new Set(
     plan.dramaProjects.flatMap(({ scriptSources }) => scriptSources.map(({ assetId }) => assetId)),
   );
@@ -137,19 +127,20 @@ async function loadProviderRows(
 ) {
   const providers: LoadedProvider[] = [];
   let inserted = 0;
+  let repaired = 0;
   for (const source of plan.providers) {
     const ownerId = requireOwner(owners, source.ownerId);
     try {
-      inserted += Number(
-        await importProvider(
-          client,
-          targets.providers,
-          targets.providerConfig,
-          targets.legacyKey,
-          source,
-          ownerId,
-        ),
+      const result = await importProvider(
+        client,
+        targets.providers,
+        targets.providerConfig,
+        targets.legacyKey,
+        source,
+        ownerId,
       );
+      inserted += Number(result.inserted);
+      repaired += Number(result.repaired);
       providers.push({ id: source.id, ownerId });
     } catch (error) {
       if (
@@ -160,7 +151,7 @@ async function loadProviderRows(
       pending.push({ kind: 'provider', sourceId: source.sourceId, code: error.code });
     }
   }
-  return { providers, inserted };
+  return { providers, inserted, repaired };
 }
 
 async function loadMaterials(
@@ -273,28 +264,38 @@ export function runMigration(plan: MigrationPlan, targets: MigrationTargets) {
     await targets.providers.query(migrationReceiptSQL);
     const owners = new Map<string, string>();
     let users = 0;
+    const repairedMappings = { users: 0, avatars: 0, providers: 0 };
     for (const source of plan.users) {
       const user = await importUser(client, targets.auth, source);
       owners.set(source.id, user.id);
       users += Number(user.inserted);
+      repairedMappings.users += Number(user.repaired);
     }
     const uploads = await uploadAll(client, plan, targets);
     const assets = await installAssets(client, plan, owners, uploads);
     let avatars = 0;
     for (const row of plan.users) {
-      if (row.avatarAssetId !== null)
-        avatars += Number(
-          await importAvatar(
-            client,
-            targets.auth,
-            row,
-            requireOwner(owners, row.id),
-            row.avatarAssetId,
-          ),
+      if (row.avatarAssetId !== null) {
+        const result = await importAvatar(
+          client,
+          targets.auth,
+          row,
+          requireOwner(owners, row.id),
+          row.avatarAssetId,
         );
+        avatars += Number(result.inserted);
+        repairedMappings.avatars += Number(result.repaired);
+      }
     }
     const pending: Pending[] = [];
-    const { providers, inserted } = await loadProviderRows(client, plan, targets, owners, pending);
+    const { providers, inserted, repaired } = await loadProviderRows(
+      client,
+      plan,
+      targets,
+      owners,
+      pending,
+    );
+    repairedMappings.providers = repaired;
     const { groupsWritten, materialsWritten } = await loadMaterials(
       client,
       plan,
@@ -330,6 +331,7 @@ export function runMigration(plan: MigrationPlan, targets: MigrationTargets) {
         archives,
         ...works,
       },
+      repairedMappings,
       pending,
       discovery,
     };

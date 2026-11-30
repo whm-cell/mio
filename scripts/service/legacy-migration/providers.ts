@@ -53,17 +53,17 @@ export async function importProvider(
   key: Buffer,
   source: LegacyProvider,
   ownerId: string,
-): Promise<boolean> {
+) {
   const prior = await priorMapping(media, 'provider', source);
   if (prior !== undefined) {
     if (prior !== source.id) conflict('provider', source);
-    return false;
+    return { inserted: false, repaired: false };
   }
-  await transaction(providerPool, async (client) => {
+  const inserted = await transaction(providerPool, async (client) => {
     const receipt = await priorMapping(client, 'provider', source, receiptTable);
     if (receipt !== undefined) {
       if (receipt !== source.id) conflict('provider', source);
-      return;
+      return false;
     }
     const binding = { ownerId, providerId: source.id, credentialVersion: 1 };
     const cipher = encryptCredential(legacyCredential(source.cipher, key), binding, config);
@@ -88,9 +88,10 @@ export async function importProvider(
       ],
     );
     await writeMapping(client, 'provider', source, source.id, receiptTable);
+    return true;
   });
   await writeMapping(media, 'provider', source, source.id);
-  return true;
+  return { inserted, repaired: !inserted };
 }
 
 type DiscoveryState = 'dispatching' | 'connected' | 'rejected' | 'uncertain';

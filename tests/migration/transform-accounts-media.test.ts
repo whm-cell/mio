@@ -245,4 +245,13 @@ describe('legacy identity and placement facts', () => {
     input.media(ownerId, 'same.png', 'image/png');
     expect(() => input.plan()).toThrow(/DUPLICATE_(STORAGE_PATH|SOURCE_IDENTITY)/);
   });
+
+  it('requires the owning account before admitting a declared deleted output to its history', () => {
+    const input = migrationFixture();
+    const owner = input.user();
+    const other = input.user();
+    const deleted = input.media(other, 'old-deleted.png', 'image/png', { deleted: true });
+    input.result(owner, { assetId: deleted.assetId, deleted: true });
+    expect(() => input.plan()).toThrow('ASSET_OWNER_BINDING');
+  });
 });

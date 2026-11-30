@@ -41,10 +41,10 @@ async function bindWechat(client: PoolClient, userId: string, source: LegacyUser
 
 export async function importUser(media: PoolClient, auth: Pool, source: LegacyUser) {
   const prior = await priorMapping(media, 'user', source);
-  if (prior !== undefined) return { id: prior, inserted: false };
-  const id = await withAuthTransaction(auth, async (client) => {
+  if (prior !== undefined) return { id: prior, inserted: false, repaired: false };
+  const { id, inserted } = await withAuthTransaction(auth, async (client) => {
     const receipt = await priorMapping(client, 'user', source, receiptTable);
-    if (receipt !== undefined) return receipt;
+    if (receipt !== undefined) return { id: receipt, inserted: false };
     if (
       source.phoneNumber !== null &&
       normalizeMainlandPhone(source.phoneNumber) !== source.phoneNumber
@@ -75,10 +75,10 @@ export async function importUser(media: PoolClient, auth: Pool, source: LegacyUs
     );
     await bindWechat(client, targetId, source);
     await writeMapping(client, 'user', source, targetId, receiptTable);
-    return targetId;
+    return { id: targetId, inserted: true };
   });
   await writeMapping(media, 'user', source, id);
-  return { id, inserted: true };
+  return { id, inserted, repaired: !inserted };
 }
 
 export async function importAvatar(
@@ -87,18 +87,18 @@ export async function importAvatar(
   source: LegacyUser,
   ownerId: string,
   assetId: string,
-): Promise<boolean> {
+) {
   const kind = 'avatar';
   const prior = await priorMapping(media, kind, source);
   if (prior !== undefined) {
     if (prior !== assetId) conflict(kind, source);
-    return false;
+    return { inserted: false, repaired: false };
   }
-  await withAuthTransaction(auth, async (client) => {
+  const inserted = await withAuthTransaction(auth, async (client) => {
     const receipt = await priorMapping(client, kind, source, receiptTable);
     if (receipt !== undefined) {
       if (receipt !== assetId) conflict(kind, source);
-      return;
+      return false;
     }
     const result = await client.query(
       `UPDATE "user" SET "avatarAssetId"=$2 WHERE id=$1 AND "avatarAssetId" IS NULL
@@ -115,10 +115,11 @@ export async function importAvatar(
       );
     });
     await writeMapping(client, kind, source, assetId, receiptTable);
+    return true;
   });
   await inMediaTransaction(media, async () => {
     await handoffAssetBootstrap(media, ownerId, [assetId]);
     await writeMapping(media, kind, source, assetId);
   });
-  return true;
+  return { inserted, repaired: !inserted };
 }

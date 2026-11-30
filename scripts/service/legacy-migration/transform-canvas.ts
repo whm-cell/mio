@@ -101,15 +101,19 @@ function selection(
 ) {
   if (input.asset !== null) {
     if (expected === 'text') return invalid(row.id, 'CANVAS_TEXT_MEDIA_CONFLICT');
-    const asset = media.resolve(row.ownerId, input.asset, expected);
+    const asset = media.resolve(row.ownerId, input.asset, expected ?? ['image', 'video', 'audio']);
     return asset === null ? null : { assetId: asset.id };
   }
   if (input.materialId !== null) {
     const item = materials.get(input.materialId);
     if (item && item.ownerId !== row.ownerId)
       return invalid(row.id, 'CANVAS_MATERIAL_OWNER_BINDING');
-    if (!item) {
+    if (!item || item.state !== 'active') {
       issue(evidence.residuals, 'CANVAS_MATERIAL_UNAVAILABLE', row.id);
+      return null;
+    }
+    if (expected !== undefined && expected !== 'image') {
+      issue(evidence.residuals, 'CANVAS_MATERIAL_TYPE_MISMATCH', row.id);
       return null;
     }
     return { materialId: item.id };

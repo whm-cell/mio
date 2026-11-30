@@ -345,11 +345,55 @@ test('confirms the auth commit after the media ledger transaction was interrupte
   expect(await readUserProfile(f.targets.auth, user.id)).toMatchObject({ userId: user.id });
   expect((await f.targets.media.query('SELECT * FROM mio_legacy_migration_map')).rowCount).toBe(0);
   await f.targets.media.query('DROP TRIGGER test_refuse_user_mapping ON mio_legacy_migration_map');
-  await expect(runMigration(plan, f.targets)).resolves.toMatchObject({ writes: { users: 1 } });
+  await expect(runMigration(plan, f.targets)).resolves.toMatchObject({
+    writes: { users: 0 },
+    repairedMappings: { users: 1, avatars: 0, providers: 0 },
+  });
   expect((await f.targets.auth.query('SELECT id FROM "user"')).rows).toEqual([{ id: user.id }]);
   expect(
     (await f.targets.media.query('SELECT source_id,target_id FROM mio_legacy_migration_map')).rows,
   ).toEqual([{ source_id: user.sourceId, target_id: user.id }]);
+});
+
+test('recovers a missing media ledger mapping without inserting another provider', async () => {
+  const f = await migrationFixture();
+  const user = syntheticUser();
+  const provider = syntheticProvider(
+    user.id,
+    f.targets.legacyKey,
+    randomBytes(24).toString('base64url'),
+  );
+  const modelTransport = vi.fn(async () => Response.json({ data: [{ id: 'fixture-model' }] }));
+  const targets = { ...f.targets, modelTransport };
+  const plan = { ...emptyPlan(), users: [user], providers: [provider] };
+  await preuploadMigration(emptyPlan(), targets);
+  await f.targets.media.query(`
+    CREATE FUNCTION test_refuse_provider_mapping() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.kind='provider' THEN RAISE EXCEPTION 'synthetic provider mapping interruption'; END IF;
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER test_refuse_provider_mapping BEFORE INSERT ON mio_legacy_migration_map
+      FOR EACH ROW EXECUTE FUNCTION test_refuse_provider_mapping();
+  `);
+  await expect(runMigration(plan, targets)).rejects.toThrow(
+    'synthetic provider mapping interruption',
+  );
+  expect((await f.targets.providers.query('SELECT id FROM mio_provider_configs')).rows).toEqual([
+    { id: provider.id },
+  ]);
+  expect(modelTransport).not.toHaveBeenCalled();
+  await f.targets.media.query(
+    'DROP TRIGGER test_refuse_provider_mapping ON mio_legacy_migration_map',
+  );
+  await expect(runMigration(plan, targets)).resolves.toMatchObject({
+    writes: { users: 0, providers: 0 },
+    repairedMappings: { users: 0, avatars: 0, providers: 1 },
+  });
+  expect((await f.targets.providers.query('SELECT id FROM mio_provider_configs')).rows).toEqual([
+    { id: provider.id },
+  ]);
+  expect(modelTransport).toHaveBeenCalledTimes(1);
 });
 
 test('retains an uncertain discovery claim after the provider result commit failed', async () => {

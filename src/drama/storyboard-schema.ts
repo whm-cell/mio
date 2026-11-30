@@ -63,4 +63,6 @@ ALTER TABLE mio_drama_tasks ADD CONSTRAINT mio_drama_tasks_action_check CHECK(ac
   'subject_image','subject_edit','storyboard_generate','storyboard_rework','shot_image','shot_image_edit','shot_audio',
   'shot_video','shot_frame','shot_video_trim'
 ));
+CREATE INDEX IF NOT EXISTS mio_drama_tasks_video_recovery ON mio_drama_tasks(created_at,id)
+  WHERE action='shot_video' AND state IN ('failed','conflicted') AND output @? '$[*].recovery';
 `;

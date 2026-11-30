@@ -81,7 +81,15 @@ export function taskView(row: TaskViewRow) {
               episodeIds,
             }),
           ) ?? null)
-        : row.output,
+        : row.action === 'shot_video'
+          ? row.output.map(({ shotId, jobId, status, candidateIds, errorCode }) => ({
+              shotId,
+              jobId,
+              status,
+              candidateIds,
+              errorCode,
+            }))
+          : row.output,
     observations: row.observations,
     errorCode: row.errorCode,
     settledRevision: row.settledRevision,

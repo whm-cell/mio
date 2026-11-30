@@ -2,7 +2,11 @@ import type {
   VideoBusinessCreateRequest,
   VideoBusinessPreflight,
 } from '../generations/video/business.ts';
-import type { VideoMode, VideoRequestParameters } from '../generations/video/contracts.ts';
+import type {
+  VideoJobState,
+  VideoMode,
+  VideoRequestParameters,
+} from '../generations/video/contracts.ts';
 import type { createVideoGenerationService } from '../generations/video/service.ts';
 import type { TaskRow } from './script-contracts.ts';
 import type { MediaDispatch } from './shot-media-contracts.ts';
@@ -57,6 +61,12 @@ export interface ShotVideoTarget {
 export interface ShotVideoResult extends MediaDispatch {
   readonly shotId: string;
   readonly candidateIds: readonly string[];
+  readonly recovery?: {
+    readonly shotRevision: number;
+    readonly nativeState: VideoJobState;
+    readonly observedIndexes: readonly number[];
+    readonly candidates: readonly { readonly outputIndex: number; readonly id: string }[];
+  };
 }
 
 export interface ShotVideoPlan {

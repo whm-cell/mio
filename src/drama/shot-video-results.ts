@@ -12,7 +12,7 @@ function currentShot(client: PoolClient, task: ShotVideoTaskRow, index: number) 
     projectId: task.projectId,
     setId: task.input.setId,
     shotId,
-    revision,
+    revision: task.output[index]!.recovery?.shotRevision ?? revision,
   });
 }
 
@@ -65,16 +65,9 @@ export class ShotVideoResults {
       const outputs = job.outputs.flatMap(({ assetId, status, index: outputIndex }) =>
         assetId !== null && status === 'registered' ? [{ assetId, outputIndex }] : [],
       );
-      if (shot === null && outputs.length > 0) {
-        await this.persist(
-          client,
-          task,
-          index,
-          { ...result, status: 'conflicted', errorCode: 'REVISION_CONFLICT' },
-          videos,
-        );
-        return;
-      }
+      const { recovery: previous, ...publicResult } = result;
+      const observed = new Set(previous?.observedIndexes);
+      const fresh = outputs.filter(({ outputIndex }) => !observed.has(outputIndex));
       const candidates =
         shot === null
           ? []
@@ -82,7 +75,7 @@ export class ShotVideoResults {
               client,
               task.ownerId,
               shot,
-              outputs.map((output) => ({
+              fresh.map((output) => ({
                 ...output,
                 mediaType: 'video',
                 source: 'generated',
@@ -90,12 +83,37 @@ export class ShotVideoResults {
                 taskId: task.id,
               })),
             );
-      if (shot !== null && candidates.length > 0) await this.storyboard.touchShot(client, shot);
+      const currentRevision =
+        shot !== null && candidates.length > 0
+          ? await this.storyboard.touchShot(client, shot)
+          : (previous?.shotRevision ?? task.input.targets[index]!.revision);
+      const attached = [
+        ...(previous?.candidates ?? []),
+        ...candidates.map(({ id }, position) => ({
+          id,
+          outputIndex: fresh[position]!.outputIndex,
+        })),
+      ].sort((first, second) => first.outputIndex - second.outputIndex);
+      const conflict = shot === null && outputs.length > 0;
       await this.persist(
         client,
         task,
         index,
-        { ...result, candidateIds: candidates.map(({ id }) => id) },
+        {
+          ...publicResult,
+          ...(conflict ? { status: 'conflicted', errorCode: 'REVISION_CONFLICT' } : {}),
+          candidateIds: attached.map(({ id }) => id),
+          ...(job.state === 'partial' && job.recovery.available
+            ? {
+                recovery: {
+                  shotRevision: currentRevision,
+                  nativeState: job.state,
+                  observedIndexes: outputs.map(({ outputIndex }) => outputIndex),
+                  candidates: attached,
+                },
+              }
+            : {}),
+        },
         videos,
       );
     });

@@ -1,21 +1,27 @@
 import { createHash, randomUUID } from 'node:crypto';
 import sharp from 'sharp';
-import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { AssetStore } from '../../src/assets/store.ts';
+import { KLING_OMNI_MODEL } from '../../src/generations/video/driver-capabilities.ts';
 import type { ShotVideoTaskRow } from '../../src/drama/shot-video-contracts.ts';
 import { syncShotAudio } from '../../src/drama/shot-media.ts';
 import { emptyCreationForm } from '../../src/drama/storyboard-contracts.ts';
 import type { ShotFields } from '../../src/drama/storyboard-contracts.ts';
 import { dramaFixture } from './fixture.ts';
+import {
+  storyboardHeaders,
+  storyboardShotRow,
+  storyboardWorkbook,
+} from './import-formats-fixture.ts';
 import { nativeShotVideoFixture } from './shot-video-generation-fixture.ts';
 
 type Native = Awaited<ReturnType<typeof nativeShotVideoFixture>>;
 type PublicTask = Pick<ShotVideoTaskRow, 'id' | 'projectId' | 'state' | 'output'>;
 let f: Awaited<ReturnType<typeof dramaFixture>>;
-beforeAll(async () => {
+beforeEach(async () => {
   f = await dramaFixture({ imports: true, materials: true });
 }, 45000);
-afterAll(async () => f?.close());
+afterEach(async () => f?.close());
 
 const shotPath = (id: string) => `/api/v1/drama-shots/${id}`;
 const episodePath = (id: string) => `/api/v1/drama-episodes/${id}`;
@@ -425,3 +431,156 @@ it('skips video finals, retains partial batch results and never re-submits an un
     await v.close();
   }
 });
+
+it.each([
+  'unchanged',
+  'candidate-removed',
+  'shot-removed',
+  'project-archived',
+  'version-switched',
+] as const)(
+  'observes explicit recovery of missing output indexes when the target is %s',
+  async (mutation) => {
+    const v = await nativeShotVideoFixture(f, { modelId: KLING_OMNI_MODEL, outputCount: 2 });
+    const own = (path: string, body?: unknown, method?: string) =>
+      f.api(path, body, v.owner.cookie, method);
+    try {
+      const {
+        p,
+        episode,
+        shots: [shot],
+      } = await scene(v, async () => [shotFields(1, { videoPrompt: '小舟靠岸' })]);
+      const path = shotPath(shot!.id);
+      v.failedOutputs.add(0);
+      const admitted = await own(path + '/video-generations', {
+        requestId: randomUUID(),
+        baseRevision: shot!.revision,
+        modelRef: v.modelRef,
+        expectedCapabilitiesVersion: v.capabilitiesVersion,
+        parameters: { mode: 'text_to_video' },
+      });
+      expect(admitted.status, await admitted.clone().text()).toBe(202);
+      const task = (await admitted.json()) as PublicTask;
+      await vi.waitFor(
+        async () => {
+          await v.advance();
+          expect(await status(v, task)).toMatchObject({
+            state: 'failed',
+            output: [{ jobId: expect.any(String), candidateIds: [expect.any(String)] }],
+          });
+        },
+        { timeout: 7000 },
+      );
+      const partial = await status(v, task);
+      const { jobId, candidateIds } = partial.output[0]!;
+      expect(JSON.stringify(partial)).not.toContain('observedIndexes');
+      expect(await v.native.get(v.actor, jobId!)).toMatchObject({
+        state: 'partial',
+        recovery: { available: true },
+      });
+      const candidates = (await (await own(path + '/candidates')).json()) as {
+        revision: number;
+        items: { id: string; outputIndex: number }[];
+      };
+      expect(candidates.items).toEqual([
+        expect.objectContaining({ id: candidateIds[0], outputIndex: 1 }),
+      ]);
+      const before = candidates.revision;
+      await v.runner.round();
+      expect(await status(v, task)).toEqual(partial);
+      if (mutation === 'candidate-removed')
+        expect(
+          (await own(path + '/candidates/' + candidateIds[0], { baseRevision: before }, 'DELETE'))
+            .status,
+        ).toBe(200);
+      if (mutation === 'shot-removed')
+        expect((await own(path, { baseRevision: before }, 'DELETE')).status).toBe(200);
+      if (mutation === 'project-archived')
+        expect(
+          (await own('/api/v1/drama-projects/' + p.id, { baseRevision: p.revision }, 'DELETE'))
+            .status,
+        ).toBe(200);
+
+      if (mutation === 'version-switched') {
+        const boardPath = episodePath(episode.id) + '/storyboard';
+        const current = (await (await own(boardPath)).json()) as { set: { revision: number } };
+        const assetId = await f.uploadOriginal(
+          '新分镜.xlsx',
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          storyboardWorkbook([{ name: '01.新分镜', rows: [storyboardHeaders, storyboardShotRow] }]),
+          v.owner,
+        );
+        const replacement = await own(boardPath + '/imports', {
+          requestId: randomUUID(),
+          baseSetRevision: current.set.revision,
+          assetId,
+        });
+        expect(replacement.status, await replacement.clone().text()).toBe(201);
+      }
+
+      v.failedOutputs.clear();
+      await v.native.recover(v.actor, jobId!);
+      await v.runner.round();
+      expect((await status(v, task)).state).toBe('running');
+      await vi.waitFor(
+        async () => {
+          await v.advance();
+          expect((await status(v, task)).state).toBe(
+            mutation === 'unchanged' ? 'succeeded' : 'conflicted',
+          );
+        },
+        { timeout: 7000 },
+      );
+      const final = await status(v, task);
+      expect(v.submissions).toHaveLength(1);
+      expect(final.output[0]?.jobId).toBe(jobId);
+      expect(await v.native.get(v.actor, jobId!)).toMatchObject({
+        state: 'completed',
+        outputs: [
+          { index: 0, status: 'registered' },
+          { index: 1, status: 'registered' },
+        ],
+      });
+      const retained = (
+        await f.pool.query<{ id: string; output_index: number }>(
+          'SELECT id,output_index FROM mio_drama_shot_candidates WHERE task_id=$1 ORDER BY output_index',
+          [task.id],
+        )
+      ).rows;
+      if (mutation === 'unchanged') {
+        expect(retained).toEqual([
+          { id: expect.any(String), output_index: 0 },
+          { id: candidateIds[0], output_index: 1 },
+        ]);
+        expect(final.output[0]?.candidateIds).toEqual(retained.map(({ id }) => id));
+        expect(await (await own(path + '/candidates')).json()).toMatchObject({
+          revision: before + 1,
+        });
+      } else {
+        expect(final.output[0]?.candidateIds).toEqual(candidateIds);
+        expect(retained).toEqual(
+          mutation === 'project-archived' || mutation === 'version-switched'
+            ? [{ id: candidateIds[0], output_index: 1 }]
+            : [],
+        );
+      }
+      const history = (
+        await f.pool.query(
+          'SELECT output_index,source_deleted FROM mio_asset_history WHERE context_id=$1 ORDER BY output_index',
+          [shot!.id],
+        )
+      ).rows;
+      expect(history).toEqual(
+        [0, 1].map((output_index) => ({
+          output_index,
+          source_deleted: mutation === 'shot-removed',
+        })),
+      );
+      await v.runner.round();
+      expect(await status(v, task)).toEqual(final);
+    } finally {
+      await v.close();
+    }
+  },
+  30_000,
+);

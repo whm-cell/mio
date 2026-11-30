@@ -1007,13 +1007,13 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 身份：active 项目当前分镜所有者。
 
-输入：`{requestId,baseRevision,modelRef,expectedCapabilitiesVersion,parameters}`。baseRevision 对应镜头。parameters 至少含 mode，支持 `text_to_video | first_frame | last_frame | start_end | reference_subjects | full`，以及 `ratio,resolution,durationSeconds,generateAudio,audioType,audioSetting,watermark,offPeak` 的可选标量。可选参数依所选能力版本校验。提示词、媒体引用和主体从镜头数据与创作草稿取得。帧模式的用户显示词为 creationForm.videoFramePrompt，其余模式为 videoPrompt，合法空串照存。
+输入：`{requestId,baseRevision,modelRef,expectedCapabilitiesVersion,parameters}`。baseRevision 对应镜头。parameters 至少含 mode，支持 `text_to_video | first_frame | last_frame | start_end | reference_subjects | full`，以及 `ratio,resolution,durationSeconds,generateAudio,audioType,audioSetting,watermark,offPeak` 的可选标量。durationSeconds 若传入须为 4–15 整数秒，可选参数另依所选能力版本校验。提示词、媒体引用和主体从镜头数据与创作草稿取得。帧模式的用户显示词为 creationForm.videoFramePrompt，其余模式为 videoPrompt，合法空串照存。
 
 成功：202 Task，action 为 shot_video。output 按目标镜头给出 `{shotId,jobId,status,candidateIds,errorCode}`，原生生成成功且业务版本未变时写入视频候选。
 
 错误：400 BODY_INVALID/VIDEO_MODE_UNSUPPORTED/VIDEO_INPUT_INVALID、404 SHOT_NOT_FOUND/MATERIAL_NOT_FOUND、409 REVISION_CONFLICT/SHOT_VIDEO_FRAME_REQUIRED/SHOT_VIDEO_REFERENCES_REQUIRED/VIDEO_CAPABILITIES_STALE/MATERIAL_NOT_ACTIVE。认证核验暂不可用时返回对应上游错误，503 VIDEO_UNAVAILABLE 表示视频服务未挂载。
 
-副作用：首帧、尾帧、首尾帧模式冻结相应草稿槽。全能多参在支持认证素材的所选路由验证本地 materialId 和上游状态，受理时保护在途素材。口播内容和参考音频只进入适用路由的私有入模输入，接口及原生历史保留用户可见显示词和已登记业务 ID。历史由原生视频生产者登记。
+副作用：首帧、尾帧、首尾帧模式冻结相应草稿槽。全能多参在支持认证素材的所选路由验证本地 materialId 和上游状态，受理时保护在途素材。口播内容和参考音频只进入适用路由的私有入模输入，接口及原生历史保留用户可见显示词和已登记业务 ID。历史由原生视频生产者登记。原生任务部分成功时保持已登记候选；同一原生任务显式恢复后，仅按原始索引追加新登记的输出。镜头已变更、移除或项目归档时保留业务冲突，已移除镜头的迟到历史标为 sourceDeleted。
 
 ## POST /api/v1/drama-episodes/{episodeId}/video-generations
 

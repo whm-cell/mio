@@ -7,6 +7,7 @@ import { AssetStore } from '../../src/assets/store.ts';
 import { ShotVideoRunner } from '../../src/drama/shot-video-runner.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
 import { SEEDANCE_ARK_V2_MODEL_IDS } from '../../src/generations/video/contracts.ts';
+import { KLING_OMNI_MODEL } from '../../src/generations/video/driver-capabilities.ts';
 import { createVideoInputResolver } from '../../src/generations/video/inputs.ts';
 import { createVideoRunner } from '../../src/generations/video/runner.ts';
 import { createVideoGenerationService } from '../../src/generations/video/service.ts';
@@ -26,11 +27,15 @@ import type { dramaFixture } from './fixture.ts';
 
 const buildProvider = createProviderService;
 type Fixture = Awaited<ReturnType<typeof dramaFixture>>;
-const rawModelId = SEEDANCE_ARK_V2_MODEL_IDS[0];
 const audioModelId = 'shot-video-test-tts';
 
 /** Real admission, material guards, executor receipts, protocol encoding and output registration. */
-export async function nativeShotVideoFixture(f: Fixture, options: { integrated?: boolean } = {}) {
+export async function nativeShotVideoFixture(
+  f: Fixture,
+  options: { integrated?: boolean; modelId?: string; outputCount?: number } = {},
+) {
+  const rawModelId = options.modelId ?? SEEDANCE_ARK_V2_MODEL_IDS[0];
+  const kling = rawModelId === KLING_OMNI_MODEL;
   const owner = await f.register();
   const actor = { userId: owner.userId, sessionId: 'native-shot-video-test' };
   const directory = await mkdtemp(join(tmpdir(), 'mio-native-shot-video-'));
@@ -134,6 +139,7 @@ export async function nativeShotVideoFixture(f: Fixture, options: { integrated?:
     const submissions: Record<string, unknown>[] = [];
     const responses: Array<'failed' | 'succeeded' | 'unknown'> = [];
     const jobs = new Map<string, 'failed' | 'succeeded'>();
+    const failedOutputs = new Set<number>();
     const transport = vi.fn<typeof fetch>(async (url, init) => {
       if (init?.method === 'POST') {
         const command = JSON.parse(String(init.body)) as Record<string, unknown>;
@@ -142,12 +148,25 @@ export async function nativeShotVideoFixture(f: Fixture, options: { integrated?:
         const reply = responses.shift() ?? 'succeeded';
         if (reply === 'unknown') throw new Error('synthetic video acknowledgement lost');
         jobs.set(id, reply);
-        return Response.json({ id });
+        return Response.json(kling ? { code: 0, data: { task_id: id } } : { id });
       }
       expect(init?.method).toBe('GET');
       const id = new URL(String(url)).pathname.split('/').at(-1)!;
       const status = jobs.get(id);
       expect(status).toBeDefined();
+      if (kling)
+        return Response.json({
+          code: 0,
+          data: {
+            task_id: id,
+            task_status: status === 'succeeded' ? 'succeed' : status,
+            task_result: {
+              videos: Array.from({ length: options.outputCount ?? 1 }, (_, index) => ({
+                url: `https://supplier.invalid/result-${index}.mp4`,
+              })),
+            },
+          },
+        });
       return Response.json({
         id,
         status,
@@ -158,6 +177,7 @@ export async function nativeShotVideoFixture(f: Fixture, options: { integrated?:
       executor,
       () => providers,
       async (_row, _url, index) => {
+        if (failedOutputs.has(index)) throw new Error('VIDEO_STORAGE_UNAVAILABLE');
         const assetId = randomUUID();
         const key = `mio/derived/video/${assetId}.mp4`;
         const bytes = Buffer.from('fixture verified mp4 content');
@@ -239,6 +259,7 @@ export async function nativeShotVideoFixture(f: Fixture, options: { integrated?:
       advanceNative,
       submissions,
       responses,
+      failedOutputs,
       material,
       voice,
       materialState,
@@ -246,9 +267,9 @@ export async function nativeShotVideoFixture(f: Fixture, options: { integrated?:
       supplierAssetId,
       close,
       async advance() {
-        await runner.round();
+        if (!options.integrated) await runner.round();
         await advanceNative();
-        await runner.round();
+        if (!options.integrated) await runner.round();
       },
     };
   } catch (error) {

@@ -30,11 +30,21 @@ export class ShotVideoRunner {
     const tasks = await pool.query<{ id: string }>(
       `SELECT id FROM (SELECT DISTINCT ON (t.owner_id) t.id,t.created_at
        FROM mio_drama_tasks t WHERE t.action='shot_video'
-       AND (t.state IN ('pending','running') OR (t.state='unknown' AND EXISTS (
-         SELECT 1 FROM jsonb_array_elements(t.input->'targets') WITH ORDINALITY v(target,position)
-         JOIN mio_video_jobs j ON j.owner_id=t.owner_id AND j.request_id=(v.target#>>'{request,requestId}')::uuid
-         WHERE t.output->(v.position::integer-1)->>'status'='unknown'
-         AND (t.output->(v.position::integer-1)->>'jobId' IS NULL OR j.state NOT IN ('unknown','materialization_failed')))))
+       AND (t.state IN ('pending','running') OR (
+         (t.state='unknown' OR (t.state IN ('failed','conflicted') AND t.output @? '$[*].recovery'))
+         AND EXISTS (
+           SELECT 1 FROM jsonb_array_elements(t.input->'targets') WITH ORDINALITY v(target,position)
+           JOIN mio_video_jobs j ON j.owner_id=t.owner_id AND j.request_id=(v.target#>>'{request,requestId}')::uuid
+           CROSS JOIN LATERAL (SELECT t.output->(v.position::integer-1) AS data) r
+           WHERE (r.data->>'status'='unknown' AND (
+             r.data->>'jobId' IS NULL OR j.state NOT IN ('unknown','materialization_failed')))
+           OR (r.data ? 'recovery' AND (
+             j.state<>r.data#>>'{recovery,nativeState}'
+             OR EXISTS (SELECT 1 FROM mio_video_outputs o WHERE o.job_id=j.id AND o.phase='registered'
+               AND NOT (r.data#>'{recovery,observedIndexes}' @> jsonb_build_array(o.output_index)))
+           ))
+         )
+       ))
        AND NOT EXISTS (SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=t.owner_id)
        ORDER BY t.owner_id,t.created_at,t.id) eligible ORDER BY created_at,id LIMIT 20`,
     );
@@ -43,7 +53,7 @@ export class ShotVideoRunner {
         await withMediaTaskLock(pool, id, async (client) => {
           const task = (
             await client.query<ShotVideoTaskRow>(
-              `SELECT ${taskColumns} FROM mio_drama_tasks WHERE id=$1 AND state IN ('pending','running','unknown')`,
+              `SELECT ${taskColumns} FROM mio_drama_tasks WHERE id=$1 AND action='shot_video'`,
               [id],
             )
           ).rows[0];
@@ -54,7 +64,11 @@ export class ShotVideoRunner {
           if (active >= 0) await this.advance(task, active, videos);
           else {
             for (const [index, result] of task.output.entries())
-              if (result.status === 'unknown' && (await this.advance(task, index, videos))) break;
+              if (
+                (result.status === 'unknown' || result.recovery !== undefined) &&
+                (await this.advance(task, index, videos))
+              )
+                break;
           }
         });
       } catch {
@@ -96,31 +110,52 @@ export class ShotVideoRunner {
     }
     const job = found.job;
     const finished = terminal.has(job.state);
-    const status =
-      job.state === 'unknown' || job.state === 'materialization_failed'
+    const recovered = result.recovery;
+    const registered = job.outputs.filter(({ status }) => status === 'registered');
+    const seen = new Set(recovered?.observedIndexes);
+    const fresh = registered.some(({ index }) => !seen.has(index));
+    if (job.state === 'partial' && recovered?.nativeState === 'partial' && !fresh) return false;
+    const conflict = result.status === 'conflicted';
+    const status = conflict
+      ? 'conflicted'
+      : job.state === 'unknown' || job.state === 'materialization_failed'
         ? 'unknown'
         : !finished
           ? 'processing'
           : job.state === 'completed'
             ? 'succeeded'
             : 'failed';
-    const errorCode =
-      job.error?.code ?? job.outputs.find((item) => item.errorCode !== null)?.errorCode ?? null;
-    const next: ShotVideoResult = { ...result, jobId: job.id, status, errorCode };
+    const errorCode = conflict
+      ? result.errorCode
+      : (job.error?.code ?? job.outputs.find((item) => item.errorCode !== null)?.errorCode ?? null);
+    const next: ShotVideoResult = {
+      ...result,
+      jobId: job.id,
+      status,
+      errorCode,
+      ...(recovered === undefined
+        ? {}
+        : {
+            recovery: {
+              ...recovered,
+              nativeState: job.state,
+              observedIndexes:
+                conflict && !finished
+                  ? registered.map(({ index }) => index)
+                  : recovered.observedIndexes,
+            },
+          }),
+    };
     if (!finished) {
       if (
         result.jobId === next.jobId &&
         result.status === next.status &&
-        result.errorCode === next.errorCode
+        result.errorCode === next.errorCode &&
+        (recovered === undefined || recovered.nativeState === job.state) &&
+        (!conflict || !fresh)
       )
         return false;
-      await this.results.save(
-        task,
-        index,
-        next,
-        videos,
-        job.outputs.some((item) => item.status === 'registered'),
-      );
+      await this.results.save(task, index, next, videos, fresh);
       return true;
     }
     try {

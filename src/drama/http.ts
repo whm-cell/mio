@@ -685,6 +685,17 @@ function readCreationForm(value: unknown): CreationForm {
   };
 }
 
+function shotDuration(value: unknown): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < STORYBOARD_SHOT_FIELDS.minDurationSeconds ||
+    value > STORYBOARD_SHOT_FIELDS.maxDurationSeconds
+  )
+    invalid();
+  return value;
+}
+
 function readShotFields(body: Record<string, unknown>): Readonly<Partial<ShotFields>> {
   const fields: { -readonly [K in keyof ShotFields]?: ShotFields[K] } = {};
   const closed = STORYBOARD_SHOT_FIELDS;
@@ -696,19 +707,14 @@ function readShotFields(body: Record<string, unknown>): Readonly<Partial<ShotFie
     'videoPrompt',
   ] as const)
     if (body[key] !== undefined) fields[key] = text(body[key], 256 * 1024);
-  for (const key of ['shotNumber', 'durationSeconds'] as const) {
-    const value = body[key];
-    if (value === undefined) continue;
-    if (
-      typeof value !== 'number' ||
-      !Number.isInteger(value) ||
-      (key === 'shotNumber'
-        ? value < 1 || value > 2_147_483_647
-        : value < closed.minDurationSeconds || value > closed.maxDurationSeconds)
-    )
+  if (body.shotNumber !== undefined) {
+    const value = body.shotNumber;
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 2_147_483_647)
       invalid();
-    fields[key] = value;
+    fields.shotNumber = value;
   }
+  if (body.durationSeconds !== undefined)
+    fields.durationSeconds = shotDuration(body.durationSeconds);
   if (body.framing !== undefined) fields.framing = choice(body.framing, closed.framing);
   if (body.cameraMotion !== undefined)
     fields.cameraMotion = choice(body.cameraMotion, closed.cameraMotion);
@@ -899,11 +905,8 @@ function shotVideoInput(body: Record<string, unknown>, batch: boolean): ShotVide
       parsed[key] = value;
     }
   }
-  const seconds = source.durationSeconds;
-  if (seconds !== undefined) {
-    if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) invalid();
-    parsed.durationSeconds = seconds;
-  }
+  if (source.durationSeconds !== undefined)
+    parsed.durationSeconds = shotDuration(source.durationSeconds);
   const onlyWithoutFinalVideo = body.onlyWithoutFinalVideo;
   if (onlyWithoutFinalVideo !== undefined && typeof onlyWithoutFinalVideo !== 'boolean') invalid();
   const modelRef = text(body.modelRef, 300, true);

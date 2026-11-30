@@ -462,7 +462,7 @@ export class VideoExecutionStore {
   }
 
   async terminal(
-    row: VideoExecution,
+    row: Pick<VideoExecution, 'id' | 'claim_id'>,
     state: VideoJobState,
     code: string | null,
     signal?: AbortSignal,
@@ -476,17 +476,14 @@ export class VideoExecutionStore {
           [row.id, row.claim_id],
         );
         if (!changed.rowCount) return false;
-        await client.query(
-          `UPDATE mio_video_jobs SET state=$2,error_code=$3,
-          completed_at=now(),updated_at=now() WHERE id=$1`,
+        const { rows } = await client.query<{ owner_id: string; has_materials: boolean }>(
+          `UPDATE mio_video_jobs SET state=$2,error_code=$3,completed_at=now(),updated_at=now()
+            WHERE id=$1 RETURNING owner_id,(command?'certifiedImages') AS has_materials`,
           [row.id, state, code],
         );
-        if (
-          row.command.certifiedImages?.length &&
-          state !== 'unknown' &&
-          code !== 'VIDEO_QUERY_LIMIT'
-        )
-          await releaseAttachedVideoMaterials(client, row.owner_id, row.id);
+        const job = rows[0]!;
+        if (job.has_materials && state !== 'unknown' && code !== 'VIDEO_QUERY_LIMIT')
+          await releaseAttachedVideoMaterials(client, job.owner_id, row.id);
         await recordGenerationCreationLog(client.query.bind(client), 'video', row.id, state, code);
         return true;
       },

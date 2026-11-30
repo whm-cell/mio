@@ -121,7 +121,18 @@ async function createShotPair(owner = f.owner) {
     }),
     201,
   );
-  return { owned, project, projectPath, next, boardPath, path, shot, candidate, originalId };
+  return {
+    owned,
+    project,
+    projectPath,
+    next,
+    boardPath,
+    episodePath,
+    path,
+    shot,
+    candidate,
+    originalId,
+  };
 }
 
 async function nextMedia(operation: MediaCommand['operation'], assetId: string, from: number) {
@@ -577,9 +588,17 @@ it('keeps a missing selected frame unverified without stalling the next edit or 
 it('sends the previous shot’s extracted frame through the native video provider and reopens the selected output', async () => {
   const native = await nativeShotVideoFixture(f, { integrated: true });
   try {
-    const { owned, project, projectPath, path, next, candidate, originalId } = await createShotPair(
-      native.owner,
-    );
+    const {
+      owned,
+      project,
+      projectPath,
+      path,
+      next,
+      candidate,
+      originalId,
+      boardPath,
+      episodePath,
+    } = await createShotPair(native.owner);
     const offset = f.mediaCommands.length;
     const extracting = await json<Frame>(
       await owned(path + '/frames', {
@@ -623,6 +642,24 @@ it('sends the previous shot’s extracted frame through the native video provide
         watermark: false,
       },
     };
+    const batchPath = episodePath + '/video-generations';
+    const current = (await json<Board>(await owned(boardPath))).set.revision;
+    for (const durationSeconds of [3, 4.5, 16, 20]) {
+      const parameters = { ...generation.parameters, durationSeconds };
+      expect(
+        await json(
+          await owned(nextPath + '/video-generations', { ...generation, parameters }),
+          400,
+        ),
+      ).toMatchObject({ error: { code: 'BODY_INVALID' } });
+      expect(
+        await json(
+          await owned(batchPath, { ...generation, parameters, baseRevision: current }),
+          400,
+        ),
+      ).toMatchObject({ error: { code: 'BODY_INVALID' } });
+    }
+    expect(native.submissions).toEqual([]);
     const accepted = await json<{ id: string }>(
       await owned(nextPath + '/video-generations', generation),
       202,
@@ -697,6 +734,30 @@ it('sends the previous shot’s extracted frame through the native video provide
     await f.reload();
     expect(await json(await owned(projectPath + '/overview'))).toEqual(overview);
     expect(await json(await owned(nextPath + '/generation-history'))).toEqual(history);
+
+    const currentBoard = await json<Board>(await owned(boardPath));
+    const batch = await json<{ id: string }>(
+      await owned(batchPath, {
+        ...generation,
+        ...requestId(),
+        baseRevision: currentBoard.set.revision,
+        onlyWithoutFinalVideo: true,
+        parameters: { mode: 'text_to_video', durationSeconds: 15 },
+      }),
+      202,
+    );
+    await vi.waitFor(
+      async () => {
+        await native.advance();
+        expect(await json(await owned(projectPath + '/tasks/' + batch.id))).toMatchObject({
+          state: 'succeeded',
+          output: [{ shotId: currentBoard.shots[0]!.id }],
+        });
+      },
+      { timeout: 12_000 },
+    );
+    expect(native.submissions).toHaveLength(2);
+    expect(native.submissions[1]).toMatchObject({ duration: 15 });
   } finally {
     await native.close();
   }

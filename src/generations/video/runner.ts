@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { createLogger } from '@mio/foundation/logging';
 import { epochMs } from '@mio/foundation/time';
+import { MaterialError } from '../../materials/contracts.ts';
 import type { AccountCredentialSnapshot } from '../../providers/contracts.ts';
 import type { ProviderService } from '../../providers/service.ts';
 import type { VideoExecutionStore } from './execution-store.ts';
@@ -335,11 +336,24 @@ export function createVideoRunner(
       return;
     }
     // This transition commits before protocol.submit. A resumed intent only reconciles receipts.
-    if (!(await store.submitting(row))) return;
+    try {
+      if (!(await store.submitting(row))) return;
+    } catch (error) {
+      if (!(error instanceof MaterialError) || error.code !== 'MATERIAL_NOT_ACTIVE') throw error;
+      await store.terminal(row, 'rejected', error.code);
+      return;
+    }
     let result;
     try {
       bounded.throwIfAborted();
-      result = await protocol.submit(row.command.request.parameters, refs, key, bounded);
+      const { providerPrompt, certifiedImages, request } = row.command;
+      const parameters =
+        providerPrompt === undefined
+          ? request.parameters
+          : { ...request.parameters, prompt: providerPrompt };
+      result = certifiedImages?.length
+        ? await protocol.submit(parameters, refs, key, bounded, certifiedImages)
+        : await protocol.submit(parameters, refs, key, bounded);
     } catch {
       await store.terminal(row, 'unknown', 'VIDEO_SUBMISSION_UNKNOWN');
       return;

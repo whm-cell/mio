@@ -6,6 +6,10 @@ import { GenerationError } from '../errors.ts';
 import { transaction } from '../transaction.ts';
 import { registerAssetHistory } from '../../asset-library/history.ts';
 import { handoffAssetBootstrap, lockAssetOwner } from '../../asset-library/references.ts';
+import {
+  assertAttachedVideoMaterials,
+  releaseAttachedVideoMaterials,
+} from '../../materials/video-references.ts';
 import type { VideoJobState } from './contracts.ts';
 import type {
   VideoExecution,
@@ -202,17 +206,24 @@ export class VideoExecutionStore {
   }
 
   async submitting(row: VideoExecution): Promise<boolean> {
-    return Boolean(
-      (
-        await this.pool.query(
-          `UPDATE mio_video_executions
+    const persist = async (client: Pick<Pool, 'query'>) =>
+      Boolean(
+        (
+          await client.query(
+            `UPDATE mio_video_executions
       SET phase='submitting',async_max_queries=$3,
       async_deadline=statement_timestamp()+$4*interval '1 second',updated_at=now()
       WHERE job_id=$1 AND claim_id=$2 AND phase='ready'`,
-          [row.id, row.claim_id, VIDEO_EXECUTOR_MAX_QUERIES, VIDEO_EXECUTOR_MAX_AGE_SECONDS],
-        )
-      ).rowCount,
-    );
+            [row.id, row.claim_id, VIDEO_EXECUTOR_MAX_QUERIES, VIDEO_EXECUTOR_MAX_AGE_SECONDS],
+          )
+        ).rowCount,
+      );
+    const materials = row.command.certifiedImages;
+    if (!materials?.length) return persist(this.pool);
+    return transaction(this.pool, async (client) => {
+      await assertAttachedVideoMaterials(client, row.owner_id, row.id, materials.length);
+      return persist(client);
+    });
   }
 
   async receive(
@@ -435,19 +446,23 @@ export class VideoExecutionStore {
         UPDATE mio_video_executions e SET ${terminalExecutionSet}
         FROM locked_job j WHERE e.job_id=j.id RETURNING e.job_id
       ) UPDATE mio_video_jobs j SET state=$3,error_code=$4,completed_at=now(),updated_at=now()
-        FROM settled e WHERE j.id=e.job_id`,
+        FROM settled e WHERE j.id=e.job_id
+        RETURNING j.owner_id,(j.command?'certifiedImages') AS has_materials`,
       values: [row.id, row.claim_id, state, code],
       query_timeout: CLAIM_SETTLEMENT_TIMEOUT_MS,
     };
     await transaction(this.pool, async (client) => {
-      const changed = await client.query(settlement);
+      const changed = await client.query<{ owner_id: string; has_materials: boolean }>(settlement);
+      const job = changed.rows[0];
+      if (job?.has_materials && state === 'rejected')
+        await releaseAttachedVideoMaterials(client, job.owner_id, row.id);
       if (changed.rowCount)
         await recordGenerationCreationLog(client.query.bind(client), 'video', row.id, state, code);
     });
   }
 
   async terminal(
-    row: VideoExecution,
+    row: Pick<VideoExecution, 'id' | 'claim_id'>,
     state: VideoJobState,
     code: string | null,
     signal?: AbortSignal,
@@ -461,11 +476,14 @@ export class VideoExecutionStore {
           [row.id, row.claim_id],
         );
         if (!changed.rowCount) return false;
-        await client.query(
-          `UPDATE mio_video_jobs SET state=$2,error_code=$3,
-          completed_at=now(),updated_at=now() WHERE id=$1`,
+        const { rows } = await client.query<{ owner_id: string; has_materials: boolean }>(
+          `UPDATE mio_video_jobs SET state=$2,error_code=$3,completed_at=now(),updated_at=now()
+            WHERE id=$1 RETURNING owner_id,(command?'certifiedImages') AS has_materials`,
           [row.id, state, code],
         );
+        const job = rows[0]!;
+        if (job.has_materials && state !== 'unknown' && code !== 'VIDEO_QUERY_LIMIT')
+          await releaseAttachedVideoMaterials(client, job.owner_id, row.id);
         await recordGenerationCreationLog(client.query.bind(client), 'video', row.id, state, code);
         return true;
       },
@@ -566,6 +584,7 @@ export class VideoExecutionStore {
             [row.owner_id, output.assetId, row.id],
           );
           const edit = row.command.request.parameters.mode === 'video_edit';
+          const history = row.command.history;
           await registerAssetHistory(client, {
             ownerId: row.owner_id,
             producerKind: 'video',
@@ -577,11 +596,13 @@ export class VideoExecutionStore {
             outputKind: edit ? 'edit' : 'generation',
             displayPrompt: edit ? null : row.command.request.parameters.prompt,
             transcript: null,
-            sourceLabel: edit ? '视频编辑' : '生视频',
+            sourceLabel: history?.sourceLabel ?? (edit ? '视频编辑' : '生视频'),
             sourceSnapshot: {
+              ...history?.sourceSnapshot,
               name: edit ? '视频编辑' : '视频生成',
               modelId: row.route_snapshot.modelId,
             },
+            ...(history === undefined ? {} : { context: history.context }),
             width: output.width,
             height: output.height,
             durationSeconds: output.durationMs / 1000,

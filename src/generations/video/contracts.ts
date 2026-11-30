@@ -10,6 +10,17 @@ const VIDEO_MAX_INPUT_ITEMS = 16;
 export const VIDEO_USER_QUOTA = 5;
 export const VIDEO_GLOBAL_QUOTA = 50;
 
+export const SEEDANCE_ARK_V2_MODEL_IDS = [
+  'doubao-seedance-2.0',
+  'doubao-seedance-2-0',
+  'doubao-seedance-2-0-260128',
+  'doubao-seedance-2-0-mini-260615',
+  'doubao-seedance-2-0-fast',
+  'doubao-seedance-2-0-fast-260128',
+  'doubao-seedance-2-0-fast-v1',
+] as const;
+export const SEEDANCE_ARK_V25_MODEL_ID = 'doubao-seedance-2-5-260628';
+
 export const VIDEO_MODES = [
   'text_to_video',
   'first_frame',
@@ -205,10 +216,11 @@ function boundedDuration(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }
 
-function decodePrompt(value: unknown): string {
+export function decodeVideoPrompt(value: unknown, preserveDisplay = false): string {
   if (!text(value, 20_000)) return invalid();
-  const prompt = value.trim();
-  if (!prompt || codepointCount(prompt) > VIDEO_MAX_PROMPT_CODEPOINTS) return invalid();
+  const prompt = preserveDisplay ? value : value.trim();
+  if ((!preserveDisplay && !prompt) || codepointCount(prompt) > VIDEO_MAX_PROMPT_CODEPOINTS)
+    return invalid();
   return prompt;
 }
 
@@ -216,7 +228,7 @@ function decodeParameters(value: unknown): VideoRequestParameters {
   if (!isPlainObject(value)) return invalid();
   exactFields(value, PARAMETER_FIELDS);
   if (!VIDEO_MODES.includes(value.mode as VideoMode)) return invalid();
-  const prompt = decodePrompt(value.prompt);
+  const prompt = decodeVideoPrompt(value.prompt);
   const mode = value.mode as VideoMode;
   if (value.ratio !== undefined && (!text(value.ratio, 16) || !value.ratio)) return invalid();
   if (value.resolution !== undefined && (!text(value.resolution, 24) || !value.resolution))
@@ -293,7 +305,7 @@ function decodeParameters(value: unknown): VideoRequestParameters {
     if (!isPlainObject(entry)) return invalid();
     exactFields(entry, SHOT_FIELDS);
     if (!boundedDuration(entry.durationSeconds)) return invalid();
-    return { prompt: decodePrompt(entry.prompt), durationSeconds: entry.durationSeconds };
+    return { prompt: decodeVideoPrompt(entry.prompt), durationSeconds: entry.durationSeconds };
   });
 
   const segments = value.multiframeSegments;
@@ -307,7 +319,7 @@ function decodeParameters(value: unknown): VideoRequestParameters {
     exactFields(entry, MULTIFRAME_FIELDS);
     if (!boundedDuration(entry.durationSeconds)) return invalid();
     return {
-      prompt: decodePrompt(entry.prompt),
+      prompt: decodeVideoPrompt(entry.prompt),
       keyImage: assetReference(entry.keyImage),
       durationSeconds: entry.durationSeconds,
     };

@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { TimelineItem, TimelineTrack } from '@mio/compute-contracts';
 import { Journal } from '../src/adapters/journal.ts';
 import { MEDIA_FILE_LIMIT } from '../src/adapters/media-files.ts';
+import { executeBasic } from '../src/plans/basic.ts';
 import { renderComposition } from '../src/plans/composition.ts';
 import { renderMix } from '../src/plans/mix.ts';
 import { renderNarration } from '../src/plans/narration.ts';
@@ -25,6 +26,8 @@ import {
 const root = mkdtempSync(join(tmpdir(), 'mio-media-render-'));
 const journal = new Journal(root, 'm4-synthetic', true);
 const red = join(root, 'red.mp4');
+const shortOriginalAudio = join(root, 'short-audio.mov');
+const portrait = join(root, 'portrait.mp4');
 const blue = join(root, 'blue.mp4');
 const image = join(root, 'image.png');
 const cut = join(root, 'cut.mp4');
@@ -50,6 +53,24 @@ beforeAll(() => {
     red,
   );
   ffmpeg('-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=25:d=0.4', '-c:v', 'libx264', blue);
+  ffmpeg(
+    '-f',
+    'lavfi',
+    '-i',
+    'color=c=red:s=160x90:r=25:d=4',
+    '-itsoffset',
+    '0.5',
+    '-f',
+    'lavfi',
+    '-i',
+    'sine=frequency=440:sample_rate=48000:duration=2',
+    '-c:v',
+    'libx264',
+    '-c:a',
+    'pcm_s16le',
+    shortOriginalAudio,
+  );
+  ffmpeg('-f', 'lavfi', '-i', 'color=c=red:s=90x160:r=25:d=0.2', '-c:v', 'libx264', portrait);
   ffmpeg('-f', 'lavfi', '-i', 'color=c=yellow:s=160x90', '-frames:v', '1', '-c:v', 'png', image);
   ffmpeg(
     '-f',
@@ -201,6 +222,90 @@ describe('M4 real media through the process, journal, and file adapters', () => 
     expect(Math.max(...pixels(output, 0.95, 'crop=8:8:620:370'))).toBeLessThan(8);
     expect(setup.steps.some(({ id }) => id === 'probe-input-8')).toBe(false);
   }, 60000);
+
+  it.each([
+    ['9:16', '720p', red, 720, 1280],
+    ['1:1', '1080p', red, 1080, 1080],
+    ['16:9', '4k', portrait, 3840, 2160],
+    ['auto', '720p', portrait, 720, 1280],
+    [undefined, '720p', portrait, 720, 1280],
+  ] as const)(
+    'renders %s at %s using the expected output dimensions',
+    async (ratio, resolution, source, width, height) => {
+      const fixture = renderFixture(
+        root,
+        journal,
+        'composition.render',
+        {
+          resolution,
+          ...(ratio === undefined ? {} : { aspectRatio: ratio }),
+          durationSeconds: 0.07,
+          tracks: [{ kind: 'video', index: 0 }],
+          items: [visual(0, 0, 0, 0.07)],
+        },
+        [source],
+      );
+      const context = fixture.context();
+      const output = await renderComposition(fixture.command, context);
+      expect(await probeFile(output.files[0]!.name, 'measure-canvas', context)).toMatchObject({
+        width,
+        height,
+      });
+    },
+    30000,
+  );
+
+  it('reports and enforces the independently timed original video and audio windows', async () => {
+    const sources = [shortOriginalAudio];
+    const ordinary = renderFixture(root, journal, 'media.probe', {}, sources);
+    const base = await executeBasic(ordinary.command, ordinary.context());
+    expect(base.data.probe?.sourceRanges).toBeUndefined();
+    expect(ordinary.steps.map(({ id }) => id)).toEqual(['probe-input-0']);
+
+    const timed = renderFixture(root, journal, 'media.probe', { sourceRanges: true }, sources);
+    const probe = (await executeBasic(timed.command, timed.context())).data.probe;
+    expect(probe).toMatchObject({
+      durationSeconds: 4,
+      sourceRanges: { video: { start: 0, end: 4 }, audio: { start: 0.5, end: 2.5 } },
+    });
+
+    const picture = { ...visual(0, 0, 0, 4), muted: true };
+    const audio = { kind: 'audio' as const, track: 0, inputIndex: 0, startSeconds: 0 };
+    const compose = (sound: TimelineItem) =>
+      renderFixture(
+        root,
+        journal,
+        'composition.render',
+        {
+          fps: 10,
+          resolution: '720p',
+          durationSeconds: 4,
+          tracks: [
+            { kind: 'video', index: 0 },
+            { kind: 'audio', index: 0 },
+          ],
+          items: [picture, sound],
+        },
+        sources,
+      );
+
+    const overrun = compose({ ...audio, durationSeconds: 4 });
+    await expect(renderComposition(overrun.command, overrun.context())).rejects.toMatchObject({
+      code: 'INPUT_INVALID',
+    });
+    expect(overrun.steps.every(({ tool }) => tool === 'ffprobe')).toBe(true);
+
+    const fitted = compose({
+      ...audio,
+      sourceStartSeconds: 0.25,
+      durationSeconds: 1.125,
+      speed: 2,
+    });
+    const output = await renderComposition(fitted.command, fitted.context());
+    expect(output.files[0]?.name).toBe('composition.mp4');
+    const sound = audioSamples(fitted.files.path(output.files[0]!.name), 0.35, 0.2);
+    expect(tone(sound, 440)).toBeGreaterThan(100);
+  }, 30000);
 
   it('joins two- and five-frame slices on the presentation clock', async () => {
     // A two-frame black gap has no decode preroll. Longer x264 slices used

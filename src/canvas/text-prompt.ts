@@ -1,0 +1,98 @@
+import { sha256Utf8 } from '@mio/foundation/hash';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { estimateTokens } from '../prompts/budget.ts';
+import type { PromptInput } from '../prompts/contracts.ts';
+import { formatDataBlock, UNTRUSTED_MATERIAL_DECLARATION } from '../prompts/envelope.ts';
+import type { PromptRuntime } from '../prompts/runner.ts';
+import { snapshotMaxTokens } from '../providers/contracts.ts';
+import type { ChatRuntimeSnapshot } from '../providers/contracts.ts';
+import type { ProviderService } from '../providers/service.ts';
+import { CanvasError, invalidBody } from './contracts.ts';
+import type { ExecutionInput, FrozenSource, PreparedExecution } from './execution-contracts.ts';
+
+export interface CanvasTextPorts {
+  readonly runtime: Pick<PromptRuntime, 'executeTextPrompt'>;
+  readonly provider: Pick<ProviderService, 'selectChat' | 'resolveChat'>;
+}
+
+export type PreparedText = Extract<PreparedExecution, { operation: 'text.generate' }>;
+
+export function textActor(userId: string) {
+  return { userId, sessionId: 'canvas-text' };
+}
+
+/** Explicit nonsecret binding identity. Never serialize the runtime snapshot or API key. */
+export function textBindingFingerprint(snapshot: ChatRuntimeSnapshot): string {
+  return sha256Utf8(
+    JSON.stringify([
+      snapshot.providerConfigId,
+      snapshot.modelRef,
+      snapshot.modelId,
+      snapshot.modelKey,
+      snapshot.credentialVersion,
+      snapshot.adaptationVersion,
+      snapshot.capabilityVersion,
+      snapshot.protocol,
+      snapshot.submitPath,
+      snapshot.contextWindow,
+      snapshot.maxOutputTokens,
+      snapshot.vendor,
+      snapshot.cacheRetention,
+      snapshot.streamIdleTimeoutMs,
+    ]),
+  );
+}
+
+export function textPrompt(prepared: PreparedText): PromptInput {
+  const system = 'Produce the text for this canvas node.\n\n' + UNTRUSTED_MATERIAL_DECLARATION;
+  if (prepared.prompt === null)
+    return {
+      system,
+      sharedContext: formatDataBlock(
+        'canvas-sources',
+        prepared.sources.map((source) => source.text).join('\n\n'),
+      ),
+      prompt: 'Use the provided material to produce the text for this canvas node.',
+    };
+  const sharedContext = prepared.sources
+    .map(({ nodeId, text }) => formatDataBlock(nodeId, text))
+    .join('\n\n');
+  return { system, prompt: prepared.prompt, ...(sharedContext ? { sharedContext } : {}) };
+}
+
+export function prepareText(
+  input: Extract<ExecutionInput, { operation: 'text.generate' }>,
+  sources: readonly FrozenSource[],
+  snapshot: ChatRuntimeSnapshot,
+): PreparedText {
+  const prepared: PreparedText = {
+    operation: 'text.generate',
+    binding: {
+      providerConfigId: snapshot.providerConfigId,
+      modelRef: snapshot.modelRef,
+      modelId: snapshot.modelId,
+      modelKey: snapshot.modelKey,
+      protocol: snapshot.protocol,
+    },
+    bindingFingerprint: textBindingFingerprint(snapshot),
+    prompt: input.parameters.prompt?.trim() ? input.parameters.prompt : null,
+    sources: sources.map(({ nodeId, text }) => {
+      if (text === null) return invalidBody();
+      return { nodeId, text };
+    }),
+  };
+  if (prepared.prompt === null && !prepared.sources.some((source) => source.text.trim()))
+    invalidBody();
+  const body = textPrompt(prepared);
+  const window = snapshot.contextWindow;
+  if (
+    window !== undefined &&
+    estimateTokens(body.system) +
+      estimateTokens(body.prompt) +
+      estimateTokens(body.sharedContext ?? '') +
+      snapshotMaxTokens(snapshot) >
+      window
+  )
+    throw new CanvasError(HTTP_STATUS.BAD_REQUEST, 'CANVAS_TEXT_BUDGET_EXCEEDED');
+  return prepared;
+}

@@ -106,6 +106,10 @@ export interface Receipt {
   error?: string;
   truncation?: typeof outputTruncation;
 }
+export interface CompletedTurnText {
+  text: string;
+  truncation?: typeof outputTruncation;
+}
 export interface ConversationSnapshot {
   conversationId: string;
   activeRequestId: string | null;
@@ -359,6 +363,12 @@ export interface ConversationEngine {
   retainedAssetIds?(id: string): Promise<string[] | null>;
   rename(id: string, title: string): Promise<string>;
   history(id: string, afterSeq: number, limit: number, signal?: AbortSignal): Promise<HistoryPage>;
+  /** Exact native input identity, never a request id, sequence guess or current surface lookup. */
+  readCompletedTurnText?(
+    id: string,
+    inputMessageId: string,
+    signal?: AbortSignal,
+  ): Promise<CompletedTurnText>;
   contextUsage?(id: string, signal?: AbortSignal): Promise<ContextUsage>;
   compact?(
     id: string,
@@ -370,7 +380,7 @@ export interface ConversationEngine {
     id: string,
     requestId: string,
     text: string,
-    durable: () => Promise<void>,
+    durable: (inputMessageId?: string) => Promise<void>,
     emit: (event: ConversationEvent) => void,
     binding?: ConversationRun,
     images?: readonly ConversationImageReference[],

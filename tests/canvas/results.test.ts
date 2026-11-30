@@ -1,0 +1,226 @@
+import { randomUUID } from 'node:crypto';
+import { expect, it } from 'vitest';
+import { handoffAssetBootstrap } from '../../src/asset-library/references.ts';
+import { canvasFixture, document, node } from './fixture.ts';
+
+it('retains precise result and slot references across source deletion, archives, and node replacement', async () => {
+  const f = await canvasFixture();
+  const { projectId, firstCanvasId } = await f.project();
+  const canvas = 'canvases/' + firstCanvasId;
+  const alternate = await f.request('canvases', 'POST', {
+    requestId: randomUUID(),
+    projectId,
+    title: '另外一张',
+  });
+  const { canvasId: otherCanvasId } = await alternate.json();
+  const otherCanvas = 'canvases/' + otherCanvasId;
+  const history = await f.history();
+  const { assetId } = history.input;
+  await f.transaction((client) => handoffAssetBootstrap(client, f.ownerId, [assetId]));
+  const foreignAsset = await f.asset(f.otherId);
+  const missing = randomUUID();
+  const patch = (baseRevision: number, records: Parameters<typeof document>[0], path = canvas) =>
+    f.request(path, 'PATCH', {
+      requestId: randomUUID(),
+      baseRevision,
+      document: document(records),
+    });
+  const longKey = '长'.repeat(1500);
+  const separate = node('separate', 'image', { [longKey]: { assetId } });
+  expect((await patch(0, [node('result-node', 'image'), separate])).status).toBe(200);
+  expect((await patch(0, [node('other-node', 'image', { assetId })], otherCanvas)).status).toBe(
+    200,
+  );
+  const results = canvas + '/nodes/result-node/results';
+  const select = canvas + '/nodes/result-node/current-result';
+  const initial = { requestId: randomUUID(), expectedOutputVersion: 0, assetId };
+  const first = await f.request(results, 'POST', initial);
+  expect(first.status).toBe(201);
+  const firstResult = await first.json();
+  expect(firstResult).toMatchObject({
+    outputVersion: 1,
+    currentResult: { assetId, index: 0 },
+    usedInputs: [],
+    batch: { usedInputs: [], outputs: [{ assetId, index: 0 }] },
+  });
+  const second = await f.request(results, 'POST', {
+    ...initial,
+    requestId: randomUUID(),
+    expectedOutputVersion: 1,
+  });
+  expect(second.status).toBe(201);
+  expect(await (await f.request(results, 'POST', initial)).json()).toEqual(firstResult);
+  const conflict = await f.request(results, 'POST', { ...initial, assetId: foreignAsset });
+  expect(conflict.status).toBe(409);
+  expect((await conflict.json()).error.code).toBe('REQUEST_CONFLICT');
+  const selectBody = {
+    requestId: randomUUID(),
+    expectedOutputVersion: 2,
+    resultId: firstResult.currentResultId,
+  };
+  const selected = await f.request(select, 'PUT', selectBody);
+  expect(await selected.json()).toMatchObject({
+    currentResultId: firstResult.currentResultId,
+    outputVersion: 3,
+  });
+  expect((await f.request(select, 'PUT', { ...selectBody, requestId: randomUUID() })).status).toBe(
+    409,
+  );
+  expect((await f.request(results, 'GET', undefined, 'bob')).status).toBe(404);
+  const before = await (await f.request(results)).json();
+  expect(before.batches).toHaveLength(2);
+
+  const deletion = await f.service.deleteHistory(f.actor, {
+    requestId: randomUUID(),
+    historyIds: [history.historyId],
+  });
+  const batchId = deletion.items[0]!.recycleBatchId;
+  // Seed the terminal U3 state through SQL. This fixture exercises the canvas dependency on U1 holds.
+  await f.transaction(async (client) => {
+    await client.query("UPDATE mio_asset_history SET state='purged',asset_id=NULL WHERE id=$1", [
+      history.historyId,
+    ]);
+    await client.query('DELETE FROM mio_recycle_members WHERE owner_id=$1 AND batch_id=$2', [
+      f.ownerId,
+      batchId,
+    ]);
+    await client.query(
+      "DELETE FROM mio_asset_holders WHERE owner_id=$1 AND holder_type='recycle_batch' AND holder_id=$2",
+      [f.ownerId, batchId],
+    );
+    await client.query("UPDATE mio_recycle_batches SET state='purged' WHERE id=$1", [batchId]);
+  });
+  const resolver = (canvasId: string) =>
+    f.request('assets/resolve', 'POST', { canvasId, assetIds: [assetId, foreignAsset, missing] });
+  const resolved = await (await resolver(firstCanvasId)).json();
+  expect(resolved.assets).toMatchObject([
+    { assetId, available: true, originalUrl: expect.stringContaining('/mio/raw/' + assetId) },
+    { assetId: foreignAsset, available: false },
+    { assetId: missing, available: false },
+  ]);
+  const unrelated = await f.project();
+  expect((await (await resolver(unrelated.firstCanvasId)).json()).assets[0]).toEqual({
+    assetId,
+    available: false,
+  });
+  const third = 'canvases/' + unrelated.firstCanvasId;
+  expect((await patch(0, [node('another-node', 'image')], third)).status).toBe(200);
+  const cross = await f.request(third + '/nodes/another-node/results', 'POST', {
+    ...initial,
+    requestId: randomUUID(),
+  });
+  expect(cross.status).toBe(404);
+  expect((await cross.json()).error.code).toBe('ASSET_NOT_FOUND');
+
+  const refs = async (id: string) =>
+    (
+      await f.pool.query(
+        'SELECT holder_id FROM mio_asset_holders WHERE owner_id=$1 AND asset_id=$2 AND holder_type=$3',
+        [f.ownerId, assetId, 'canvas:' + id],
+      )
+    ).rowCount;
+  expect(await refs(firstCanvasId)).toBe(3);
+  expect(await refs(otherCanvasId)).toBe(1);
+  expect((await f.request(otherCanvas, 'DELETE', { requestId: randomUUID() })).status).toBe(200);
+  expect((await patch(0, [separate])).status).toBe(409);
+  expect(await refs(firstCanvasId)).toBe(3);
+  expect((await patch(1, [separate])).status).toBe(200);
+  expect(await refs(firstCanvasId)).toBe(1);
+  expect((await f.request(results)).status).toBe(404);
+  expect((await patch(2, [node('result-node', 'image')])).status).toBe(200);
+  expect(await refs(firstCanvasId)).toBe(0);
+  expect(await refs(otherCanvasId)).toBe(1);
+  expect((await (await resolver(otherCanvasId)).json()).assets[0].available).toBe(true);
+  const stale = await f.request(results, 'POST', { ...initial, requestId: randomUUID() });
+  expect(stale.status).toBe(409);
+  expect((await stale.json()).error.code).toBe('OUTPUT_VERSION_CONFLICT');
+  expect(await (await f.request(results)).json()).toMatchObject({
+    outputVersion: 4,
+    batches: [],
+    currentResultId: null,
+  });
+});
+
+it('resolves bound certification materials and preserves manual text without creating media history', async () => {
+  const f = await canvasFixture();
+  const { firstCanvasId } = await f.project();
+  const canvas = 'canvases/' + firstCanvasId;
+  const group = randomUUID();
+  await f.pool.query(
+    `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,
+      upstream_scope,group_type,name,auth_status,state)
+      VALUES($1,$2,'onelink',$3,'onelink-volc-ark','aigc','组','not_applicable','ready')`,
+    [group, f.ownerId, randomUUID()],
+  );
+  const history = await f.history();
+  const materialIds = [randomUUID(), randomUUID(), randomUUID()];
+  for (const [index, materialId] of materialIds.entries()) {
+    await f.pool.query(
+      `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,source_asset_id,
+       upstream_asset_id,asset_type,name,state,registration_credential_version)
+       VALUES($1,$2,'onelink',$3,$4,$5,'image','图片',$6,1)`,
+      [
+        materialId,
+        f.ownerId,
+        group,
+        index === 0 ? history.input.assetId : null,
+        'fixture-supplier-' + materialId,
+        index === 2 ? 'rejected' : 'active',
+      ],
+    );
+  }
+  const drawn = await f.request(canvas, 'PATCH', {
+    requestId: randomUUID(),
+    baseRevision: 0,
+    document: document([node('n1', 'image'), node('n2', 'text')]),
+  });
+  expect(drawn.status).toBe(200);
+  const result = await f.request(canvas + '/nodes/n1/results', 'POST', {
+    requestId: randomUUID(),
+    expectedOutputVersion: 0,
+    materialId: materialIds[0],
+  });
+  expect(result.status).toBe(201);
+  const invalidMaterial = await f.request(canvas + '/nodes/n1/results', 'POST', {
+    requestId: randomUUID(),
+    expectedOutputVersion: 1,
+    materialId: materialIds[2],
+  });
+  expect(invalidMaterial.status).toBe(404);
+  await f.service.deleteHistory(f.actor, {
+    requestId: randomUUID(),
+    historyIds: [history.historyId],
+  });
+  await f.pool.query("UPDATE mio_asset_history SET state='purged',asset_id=NULL WHERE id=$1", [
+    history.historyId,
+  ]);
+  const response = await f.request('assets/resolve', 'POST', {
+    canvasId: firstCanvasId,
+    assetIds: [],
+    materialIds,
+  });
+  expect(response.status).toBe(200);
+  const resolved = await response.json();
+  expect(resolved.materials).toMatchObject([
+    { materialId: materialIds[0], available: true, assetId: history.input.assetId },
+    { materialId: materialIds[1], available: false },
+    { materialId: materialIds[2], available: false },
+  ]);
+  expect(JSON.stringify(resolved)).not.toContain('fixture-supplier-');
+
+  const text = await f.request(canvas + '/nodes/n2/results', 'POST', {
+    requestId: randomUUID(),
+    expectedOutputVersion: 0,
+    text: ' 空格和换行\n保留 ',
+  });
+  expect(text.status).toBe(201);
+  const view = await (await f.request(canvas)).json();
+  expect(view.nodeStates[1]).toMatchObject({
+    nodeId: 'n2',
+    currentResult: { text: ' 空格和换行\n保留 ', index: 0 },
+    outputVersion: 1,
+  });
+  expect(
+    (await f.pool.query('SELECT 1 FROM mio_asset_history WHERE owner_id=$1', [f.ownerId])).rowCount,
+  ).toBe(1);
+});

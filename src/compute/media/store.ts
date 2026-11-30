@@ -16,6 +16,7 @@ import type {
   MediaControl,
   MediaInputSnapshot,
   MediaManifest,
+  MediaProbe,
   MediaOperation,
   MediaRequest,
   MediaResult,
@@ -29,6 +30,7 @@ import {
   replaceAssetHolders,
 } from '../../asset-library/references.ts';
 import {
+  businessOutput,
   canonicalMedia,
   MediaError,
   mediaCommand,
@@ -36,7 +38,13 @@ import {
   mediaTerminal,
 } from './model.ts';
 import type { MediaHlsPackage } from './hls.ts';
-import type { MediaCommandLane, MediaInputRow, MediaJobViewRow, MediaJobRow } from './model.ts';
+import type {
+  MediaBusinessContext,
+  MediaCommandLane,
+  MediaInputRow,
+  MediaJobViewRow,
+  MediaJobRow,
+} from './model.ts';
 
 const log = createLogger('app', 'media-store');
 const historySources: Readonly<Record<MediaOperation, string | null>> = {
@@ -75,6 +83,38 @@ export class MediaStore {
   constructor(pool: Pool) {
     this.pool = pool;
   }
+  async sourceProbes(
+    ownerId: string,
+    targets: readonly { assetId: string; key: string; requestId: string }[],
+  ) {
+    const { rows } = await this.pool.query<{
+      assetId: string;
+      probe: MediaProbe | null;
+      etag: string | null;
+      state: MediaJobRow['state'] | null;
+    }>(
+      `SELECT i."assetId",
+        CASE WHEN p.state='succeeded' THEN p.data->'probe' END AS probe,
+        CASE WHEN p.state='succeeded' THEN p.inputs->0->>'etag' END AS etag,
+        COALESCE(own.state,p.state) AS state
+      FROM jsonb_to_recordset($2::jsonb) AS i("assetId" uuid,key text,"requestId" uuid)
+      LEFT JOIN mio_media_jobs own ON own.owner_id=$1 AND own.request_id=i."requestId"
+        AND own.operation='media.probe' AND own.business_context IS NOT NULL
+        AND own.inputs->0->>'assetId'=i."assetId"::text AND own.inputs->0->>'key'=i.key
+      LEFT JOIN LATERAL (
+        SELECT j.state,j.data,j.inputs FROM mio_media_jobs j
+        WHERE j.owner_id=$1 AND j.operation='media.probe' AND j.business_context IS NOT NULL
+          AND j.parameters->>'sourceRanges'='true'
+          AND j.state IN ('accepted','queued','running','succeeded')
+          AND (j.state<>'succeeded' OR j.data->'probe' ? 'sourceRanges')
+          AND j.inputs->0->>'assetId'=i."assetId"::text AND j.inputs->0->>'key'=i.key
+        ORDER BY (j.state='succeeded') DESC,j.created_at DESC,j.id DESC LIMIT 1
+      ) p ON true`,
+      [ownerId, JSON.stringify(targets)],
+    );
+    return rows;
+  }
+
   async ownerView(id: string, owner: string): Promise<MediaJobViewRow | undefined> {
     return (await this.pool.query<MediaJobViewRow>(ownerViewSQL, [id, owner])).rows[0];
   }
@@ -102,7 +142,7 @@ export class MediaStore {
       await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
       const jobs = (
         await client.query<MediaJobRow>(
-          'SELECT * FROM mio_media_jobs WHERE owner_id=$1 ORDER BY created_at DESC,id DESC LIMIT 100',
+          'SELECT * FROM mio_media_jobs WHERE owner_id=$1 AND business_context IS NULL ORDER BY created_at DESC,id DESC LIMIT 100',
           [owner],
         )
       ).rows;
@@ -155,8 +195,13 @@ export class MediaStore {
       )
     ).rows;
   }
-  async create(owner: string, request: MediaRequest, inputs: MediaInputSnapshot[]) {
-    const hash = mediaRequestHash(request);
+  async create(
+    owner: string,
+    request: MediaRequest,
+    inputs: MediaInputSnapshot[],
+    business?: MediaBusinessContext,
+  ) {
+    const hash = mediaRequestHash(request, business);
     return computeTransaction(this.pool, async (client) => {
       await lockComputeCapacity(client);
       const previous = (
@@ -176,14 +221,17 @@ export class MediaStore {
         inputs.some((input, index) => input.assetId !== request.inputs[index]!.assetId)
       )
         throw new MediaError(HTTP_STATUS.BAD_REQUEST, 'MEDIA_INPUT_INVALID');
-      return { created: true, job: await insertMedia(client, owner, request, hash, inputs) };
+      return {
+        created: true,
+        job: await insertMedia(client, owner, request, hash, inputs, business),
+      };
     });
   }
   async control(owner: string, id: string, action: 'cancel' | 'recover') {
     return computeTransaction(this.pool, async (client) => {
       const job = (
         await client.query<MediaJobRow>(
-          'SELECT * FROM mio_media_jobs WHERE id=$1 AND owner_id=$2 FOR UPDATE',
+          'SELECT * FROM mio_media_jobs WHERE id=$1 AND owner_id=$2 AND business_context IS NULL FOR UPDATE',
           [id, owner],
         )
       ).rows[0];
@@ -203,7 +251,7 @@ export class MediaStore {
       await lockComputeCapacity(client);
       const job = (
         await client.query<MediaJobRow>(
-          'SELECT * FROM mio_media_jobs WHERE id=$1 AND owner_id=$2 FOR UPDATE',
+          'SELECT * FROM mio_media_jobs WHERE id=$1 AND owner_id=$2 AND business_context IS NULL FOR UPDATE',
           [id, owner],
         )
       ).rows[0];
@@ -337,6 +385,7 @@ async function insertMedia(
   request: MediaRequest,
   hash: string,
   inputs: MediaInputSnapshot[],
+  business: MediaBusinessContext | undefined,
 ) {
   await lockAssetOwner(client, owner);
   // Lock assets in stable order without changing the order of the input snapshot.
@@ -358,8 +407,8 @@ async function insertMedia(
   }
   const job = (
     await client.query<MediaJobRow>(
-      `INSERT INTO mio_media_jobs(id,owner_id,request_id,request_hash,operation,parameters,inputs,profile,state,attempt,attempt_id,command_id)
-     VALUES($1,$2,$3,$4,$5,$6,$7,$8,'accepted',1,$9,$10) RETURNING *`,
+      `INSERT INTO mio_media_jobs(id,owner_id,request_id,request_hash,operation,parameters,inputs,profile,state,attempt,attempt_id,command_id,business_context)
+     VALUES($1,$2,$3,$4,$5,$6,$7,$8,'accepted',1,$9,$10,$11) RETURNING *`,
       [
         createId(),
         owner,
@@ -371,6 +420,7 @@ async function insertMedia(
         MEDIA_PROFILE,
         createId(),
         createId(),
+        business === undefined ? null : JSON.stringify(business),
       ],
     )
   ).rows[0]!;
@@ -516,15 +566,18 @@ async function registerFiles(
       [job.id, JSON.stringify(manifest.data)],
     )
   ).rows[0]!;
-  const sourceLabel = historySources[job.operation];
+  const business = job.business_context;
+  const published = business?.output ? business : undefined;
+  const sourceLabel =
+    business === null ? historySources[job.operation] : (published?.sourceLabel ?? null);
   if (sourceLabel !== null) {
     // Keep the manifest ordinal, including gaps left by internal files, as output identity.
     for (const [outputIndex, file] of manifest.files.entries()) {
-      if (
-        !['primary', 'frame', 'audio'].includes(file.role) &&
-        !(job.operation === 'video.split' && file.role === 'segment')
-      )
-        continue;
+      const publish = business
+        ? businessOutput(file, business)
+        : ['primary', 'frame', 'audio'].includes(file.role) ||
+          (job.operation === 'video.split' && file.role === 'segment');
+      if (!publish) continue;
       const mediaType = file.contentType.split('/')[0];
       if (mediaType !== 'image' && mediaType !== 'video' && mediaType !== 'audio')
         throw new MediaError(HTTP_STATUS.CONFLICT, 'MEDIA_MANIFEST_MISMATCH');
@@ -540,7 +593,12 @@ async function registerFiles(
         displayPrompt: null,
         transcript: null,
         sourceLabel,
-        sourceSnapshot: { name: sourceLabel, operation: job.operation, jobId: job.id },
+        sourceSnapshot: published?.sourceSnapshot ?? {
+          name: sourceLabel,
+          operation: job.operation,
+          jobId: job.id,
+        },
+        ...(published ? { context: published.context } : {}),
         // Manifest probe data describes the input, not each processed output.
         width: null,
         height: null,

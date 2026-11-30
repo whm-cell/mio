@@ -1,0 +1,547 @@
+import { randomUUID } from 'node:crypto';
+import sharp from 'sharp';
+import { sha256Bytes } from '@mio/foundation/hash';
+import { describe, expect, it, vi } from 'vitest';
+import { buildJianyingExport, putJianyingExport } from '../../src/drama/jianying-export.ts';
+import type { JianyingAsset, JianyingDraft } from '../../src/drama/jianying-export.ts';
+import { openZip } from '../../src/drama/imports/zip.ts';
+import { writeJianyingZip } from '../../src/drama/jianying-export-zip.ts';
+
+const signal = new AbortController().signal;
+const identity = { id: randomUUID(), createdAt: new Date('2026-11-30T00:00:00Z') };
+const video = Buffer.from('private video original');
+const voice = Buffer.from('private speech original');
+const videoAsset: JianyingAsset = {
+  assetId: randomUUID(),
+  key: 'private-video-key',
+  contentType: 'video/mp4',
+  sizeBytes: video.length,
+  width: 1920,
+  height: 1080,
+  durationSeconds: 5,
+  hasAudio: true,
+  etag: 'etag:private-video-key',
+  sourceRanges: { video: { start: 0, end: 5 }, audio: { start: 0, end: 5 } },
+};
+const voiceAsset: JianyingAsset = {
+  assetId: randomUUID(),
+  key: 'private-speech-key',
+  contentType: 'audio/mpeg',
+  sizeBytes: voice.length,
+  width: null,
+  height: null,
+  durationSeconds: 4,
+  hasAudio: true,
+  etag: 'etag:private-speech-key',
+  sourceRanges: { video: null, audio: { start: 0, end: 4 } },
+};
+const videoItem = {
+  kind: 'video',
+  track: 0,
+  assetId: videoAsset.assetId,
+  startSeconds: 0,
+  durationSeconds: 1,
+} as const;
+const videoDraft: JianyingDraft = {
+  name: '第一集',
+  resolution: '720p',
+  aspectRatio: '9:16',
+  items: [videoItem],
+  tracks: [{ kind: 'video', index: 0 }],
+};
+
+function storage(...additional: [string, Buffer][]) {
+  const originals = new Map([[videoAsset.key, video], [voiceAsset.key, voice], ...additional]);
+  return {
+    head: vi.fn(async (key: string) => ({ size: originals.get(key)!.length, etag: 'etag:' + key })),
+    readMedia: vi.fn(async (key: string) => originals.get(key)!),
+  };
+}
+
+describe('Jianying draft archive', () => {
+  it('packages one copy of each private original and preserves timeline references', async () => {
+    const objects = storage();
+    const draft: JianyingDraft = {
+      ...videoDraft,
+      name: '../第一集:剪辑',
+      items: [
+        {
+          ...videoItem,
+          durationSeconds: 1.125,
+          speed: 2,
+          muted: true,
+          transform: {
+            fit: 'manual',
+            x: 36,
+            y: 64,
+            width: 720,
+            height: 640,
+            scale: 1,
+            rotation: 5,
+          },
+        },
+        {
+          kind: 'audio',
+          track: 0,
+          assetId: videoAsset.assetId,
+          startSeconds: 0,
+          durationSeconds: 1.125,
+          speed: 2,
+          sourceStartSeconds: 0,
+        },
+        {
+          kind: 'audio',
+          track: 1,
+          assetId: voiceAsset.assetId,
+          startSeconds: 1.25,
+          durationSeconds: 0.5,
+          speed: 0.5,
+          sourceStartSeconds: 0.25,
+          volume: 0,
+        },
+        {
+          kind: 'subtitle',
+          track: 0,
+          startSeconds: 0.125,
+          durationSeconds: 0.75,
+          text: '对白',
+          style: {
+            color: '#12345680',
+            fontSize: 48,
+            alignment: 'top',
+            margin: 40,
+            outline: 2,
+            background: '#00000080',
+          },
+        },
+      ],
+      tracks: [
+        { kind: 'video', index: 0 },
+        { kind: 'audio', index: 0, volume: 0.75 },
+        { kind: 'audio', index: 1 },
+        { kind: 'subtitle', index: 0 },
+      ],
+    };
+    const file = await buildJianyingExport(
+      draft,
+      [videoAsset, voiceAsset],
+      objects,
+      signal,
+      identity,
+    );
+    expect(file.filename).toBe('_第一集_剪辑.zip');
+    const root = file.filename.slice(0, -4);
+    const zip = openZip(file.bytes);
+    const videoPath = `Resources/${videoAsset.assetId}.mp4`;
+    const voicePath = `Resources/${voiceAsset.assetId}.mp3`;
+    expect(zip.read(`${root}/${videoPath}`)).toEqual(video);
+    expect(zip.read(`${root}/${voicePath}`)).toEqual(voice);
+    expect(file.bytes.readUInt16LE(file.bytes.length - 12)).toBe(4);
+    expect(objects.head.mock.calls).toEqual([
+      [videoAsset.key, signal],
+      [voiceAsset.key, signal],
+    ]);
+    expect(objects.readMedia.mock.calls).toEqual([
+      [videoAsset.key, 'etag:' + videoAsset.key, video.length, signal],
+      [voiceAsset.key, 'etag:' + voiceAsset.key, voice.length, signal],
+    ]);
+
+    const serialized = zip.read(`${root}/draft_content.json`).toString('utf8');
+    const content = JSON.parse(serialized);
+    const meta = JSON.parse(zip.read(`${root}/draft_meta_info.json`).toString('utf8'));
+    expect(serialized).not.toContain(videoAsset.key);
+    expect(serialized).not.toContain(voiceAsset.key);
+    expect(content).toMatchObject({
+      version: 360000,
+      new_version: '114.0.0',
+      fps: 30,
+      duration: 1_750_000,
+      canvas_config: { width: 720, height: 1280, ratio: '9:16' },
+    });
+    const [picture] = content.materials.videos;
+    const [originalSound, speech] = content.materials.audios;
+    expect(picture).toMatchObject({
+      path: videoPath,
+      width: 1920,
+      height: 1080,
+      duration: 5_000_000,
+    });
+    expect(originalSound).toMatchObject({
+      type: 'video_original_sound',
+      path: videoPath,
+      local_material_id: picture.local_material_id,
+    });
+    expect(speech).toMatchObject({ path: voicePath, type: 'extract_music' });
+    expect(meta).toMatchObject({
+      draft_id: content.id,
+      draft_name: root,
+      tm_duration: 1_750_000,
+      draft_timeline_materials_size: video.length + voice.length,
+    });
+    expect(meta.draft_materials[0].value).toMatchObject([
+      { id: picture.local_material_id, file_Path: videoPath, metetype: 'video' },
+      { id: speech.local_material_id, file_Path: voicePath, metetype: 'music' },
+    ]);
+
+    const [videoTrack, detachedTrack, voiceTrack, textTrack] = content.tracks;
+    expect([videoTrack.type, detachedTrack.type, voiceTrack.type, textTrack.type]).toEqual([
+      'video',
+      'audio',
+      'audio',
+      'text',
+    ]);
+    expect(videoTrack.segments[0]).toMatchObject({
+      material_id: picture.id,
+      speed: 2,
+      volume: 0,
+      source_timerange: { start: 0, duration: 2_250_000 },
+      target_timerange: { start: 0, duration: 1_125_000 },
+      clip: { transform: { x: 0.1, y: -0.1 }, rotation: 5 },
+    });
+    expect(detachedTrack.segments[0]).toMatchObject({
+      material_id: originalSound.id,
+      volume: 0.75,
+      source_timerange: { start: 0, duration: 2_250_000 },
+    });
+    expect(voiceTrack.segments[0]).toMatchObject({
+      material_id: speech.id,
+      volume: 0,
+      speed: 0.5,
+      source_timerange: { start: 250_000, duration: 250_000 },
+      target_timerange: { start: 1_250_000, duration: 500_000 },
+    });
+    const [text] = content.materials.texts;
+    expect(text).toMatchObject({
+      text_color: '#123456',
+      background_color: '#000000',
+      base_content: '对白',
+    });
+    expect(JSON.parse(text.content)).toMatchObject({ text: '对白' });
+    expect(textTrack.segments[0]).toMatchObject({
+      material_id: text.id,
+      target_timerange: { start: 125_000, duration: 750_000 },
+    });
+    expect(textTrack.segments[0].clip.transform.y).toBeGreaterThan(0);
+    const materialIds = new Set<string>(
+      Object.values(content.materials)
+        .flat()
+        .map((material) => (material as { id: string }).id),
+    );
+    for (const track of content.tracks) {
+      for (const segment of track.segments) {
+        expect(materialIds.has(segment.material_id)).toBe(true);
+        for (const ref of segment.extra_material_refs) expect(materialIds.has(ref)).toBe(true);
+      }
+    }
+  });
+
+  it('bounds unique media bytes and expanded JSON before reading any original', async () => {
+    const objects = storage();
+    const oversize = { ...videoAsset, sizeBytes: 128 * 1024 ** 2 };
+    await expect(
+      buildJianyingExport(videoDraft, [oversize], objects, signal, identity),
+    ).rejects.toMatchObject({ status: 413, code: 'JIANYING_EXPORT_TOO_LARGE' });
+    const items = Array.from({ length: 180 }, (_, index) => ({
+      kind: 'subtitle' as const,
+      track: 0,
+      startSeconds: index,
+      durationSeconds: 0.5,
+      text: '界'.repeat(2048),
+    }));
+    await expect(
+      buildJianyingExport(
+        {
+          ...videoDraft,
+          items: [videoItem, ...items],
+          tracks: [...videoDraft.tracks, { kind: 'subtitle', index: 0 }],
+        },
+        [videoAsset],
+        objects,
+        signal,
+        identity,
+      ),
+    ).rejects.toMatchObject({
+      status: 413,
+      code: 'JIANYING_EXPORT_TOO_LARGE',
+    });
+    expect(objects.head).not.toHaveBeenCalled();
+    expect(objects.readMedia).not.toHaveBeenCalled();
+  });
+
+  it('uses EXIF display dimensions from one read of the uploaded image for auto and transforms', async () => {
+    const original = await sharp({
+      create: { width: 640, height: 360, channels: 3, background: '#ff0000' },
+    })
+      .withMetadata({ orientation: 6 })
+      .jpeg()
+      .toBuffer();
+    const image: JianyingAsset = {
+      assetId: randomUUID(),
+      key: 'original-image',
+      contentType: 'image/jpeg',
+      sizeBytes: original.length,
+      width: null,
+      height: null,
+      durationSeconds: null,
+    };
+    const imageItem = { ...videoItem, kind: 'image' as const, assetId: image.assetId };
+    const draft: JianyingDraft = {
+      ...videoDraft,
+      aspectRatio: 'auto',
+      items: [imageItem],
+    };
+    const objects = storage([image.key, original]);
+    const automatic = await buildJianyingExport(draft, [image], objects, signal, identity);
+    const root = automatic.filename.slice(0, -4);
+    const zip = openZip(automatic.bytes);
+    const path = `Resources/${image.assetId}.jpg`;
+    expect(zip.read(`${root}/${path}`)).toEqual(original);
+    const content = JSON.parse(zip.read(`${root}/draft_content.json`).toString('utf8'));
+    const meta = JSON.parse(zip.read(`${root}/draft_meta_info.json`).toString('utf8'));
+    expect(content.canvas_config).toMatchObject({ width: 720, height: 1280, ratio: 'original' });
+    expect(content.materials.videos).toMatchObject([
+      { path, width: 360, height: 640, has_audio: false, duration: 10_800_000_000 },
+    ]);
+    expect(meta.draft_materials[0].value).toMatchObject([
+      { file_Path: path, width: 360, height: 640 },
+    ]);
+    expect(objects.readMedia).toHaveBeenCalledTimes(1);
+
+    const base = { x: 0, y: 0, scale: 1, rotation: 0 };
+    const transformed = await buildJianyingExport(
+      {
+        ...draft,
+        aspectRatio: '16:9',
+        items: [
+          { ...imageItem, transform: { ...base, fit: 'cover' } },
+          {
+            ...imageItem,
+            startSeconds: 1,
+            transform: { ...base, fit: 'manual', width: 810, height: 360 },
+          },
+        ],
+      },
+      [image],
+      objects,
+      signal,
+      identity,
+    );
+    const transformedContent = JSON.parse(
+      openZip(transformed.bytes).read(`${root}/draft_content.json`).toString('utf8'),
+    );
+    const [cover, manual] = transformedContent.tracks[0].segments;
+    expect(cover.clip.scale).toEqual({ x: 1280 / 405, y: 1280 / 405 });
+    expect(manual).toMatchObject({
+      clip: { scale: { x: 2, y: 0.5 } },
+      uniform_scale: { on: false },
+    });
+    expect(objects.readMedia).toHaveBeenCalledTimes(2);
+
+    const oversized = { ...image, sizeBytes: 128 * 1024 ** 2 };
+    await expect(
+      buildJianyingExport(draft, [oversized], objects, signal, identity),
+    ).rejects.toMatchObject({ status: 413, code: 'JIANYING_EXPORT_TOO_LARGE' });
+    expect(objects.head).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a silent four-second source inside a longer timeline and rejects explicit overrun', async () => {
+    const silent = {
+      ...videoAsset,
+      width: 360,
+      height: 640,
+      durationSeconds: 4,
+      hasAudio: false,
+      sourceRanges: { video: { start: 0, end: 4 }, audio: null },
+      rotation: 90,
+      sampleAspectRatio: '4:3',
+      etag: 'etag:' + videoAsset.key,
+    };
+    const draft: JianyingDraft = {
+      ...videoDraft,
+      aspectRatio: 'auto',
+      tracks: [...videoDraft.tracks, { kind: 'subtitle', index: 0 }],
+      items: [
+        { ...videoItem, durationSeconds: 4 },
+        { kind: 'subtitle', track: 0, startSeconds: 0, durationSeconds: 15, text: '字幕' },
+      ],
+    };
+    const objects = storage();
+    const file = await buildJianyingExport(draft, [silent], objects, signal, identity);
+    const content = JSON.parse(
+      openZip(file.bytes).read('第一集/draft_content.json').toString('utf8'),
+    );
+    expect(content).toMatchObject({
+      duration: 15_000_000,
+      canvas_config: { width: 720, height: 1280 },
+      materials: { videos: [{ width: 360, height: 640, duration: 4_000_000, has_audio: false }] },
+    });
+    expect(content.tracks[0].segments[0]).toMatchObject({
+      source_timerange: { start: 0, duration: 4_000_000 },
+    });
+    await expect(
+      buildJianyingExport(
+        {
+          ...videoDraft,
+          items: [{ ...videoItem, durationSeconds: 1.5, sourceStartSeconds: 2, speed: 2 }],
+        },
+        [silent],
+        objects,
+        signal,
+        identity,
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'JIANYING_SOURCE_WINDOW_INVALID',
+    });
+    await expect(
+      buildJianyingExport(
+        {
+          ...videoDraft,
+          tracks: [{ kind: 'audio', index: 0 }],
+          items: [{ ...videoItem, kind: 'audio' }],
+        },
+        [silent],
+        objects,
+        signal,
+        identity,
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'JIANYING_ASSET_UNAVAILABLE',
+    });
+    expect(objects.head).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not pack an original whose ETag changed after its trusted media probe', async () => {
+    const objects = storage();
+    await expect(
+      buildJianyingExport(
+        videoDraft,
+        [{ ...videoAsset, etag: 'prior-original' }],
+        objects,
+        signal,
+        identity,
+      ),
+    ).rejects.toMatchObject({ status: 409, code: 'JIANYING_ASSET_UNAVAILABLE' });
+    expect(objects.readMedia).not.toHaveBeenCalled();
+  });
+
+  it('uses the selected stream window, even when the same original is present on both tracks', async () => {
+    const shortAudio: JianyingAsset = {
+      ...videoAsset,
+      durationSeconds: 4,
+      sourceRanges: { video: { start: 0, end: 4 }, audio: { start: 0.5, end: 2.5 } },
+    };
+    const audio = { ...videoItem, kind: 'audio' as const };
+    const withAudio = (item: JianyingDraft['items'][number]): JianyingDraft => ({
+      ...videoDraft,
+      tracks: [...videoDraft.tracks, { kind: 'audio', index: 0 }],
+      items: [{ ...videoItem, durationSeconds: 4, muted: true }, item],
+    });
+    const objects = storage();
+    for (const item of [
+      { ...audio, durationSeconds: 4 },
+      { ...audio, sourceStartSeconds: 0.25, durationSeconds: 0.125, speed: 2 },
+      { ...audio, sourceStartSeconds: 0.25, durationSeconds: 1.125002, speed: 2 },
+    ]) {
+      await expect(
+        buildJianyingExport(withAudio(item), [shortAudio], objects, signal, identity),
+      ).rejects.toMatchObject({ status: 409, code: 'JIANYING_SOURCE_WINDOW_INVALID' });
+    }
+    await expect(
+      buildJianyingExport(
+        withAudio(audio),
+        [{ ...shortAudio, sourceRanges: undefined }],
+        objects,
+        signal,
+        identity,
+      ),
+    ).rejects.toMatchObject({ status: 409, code: 'JIANYING_ASSET_UNAVAILABLE' });
+    expect(objects.head).not.toHaveBeenCalled();
+
+    const fitted = withAudio({
+      ...audio,
+      sourceStartSeconds: 0.25,
+      durationSeconds: 1.1250005,
+      speed: 2,
+    });
+    const file = await buildJianyingExport(fitted, [shortAudio], objects, signal, identity);
+    const content = JSON.parse(
+      openZip(file.bytes).read('第一集/draft_content.json').toString('utf8'),
+    );
+    expect(content.materials.audios).toMatchObject([
+      { type: 'video_original_sound', duration: 2_500_000 },
+    ]);
+    expect(content.tracks[1].segments[0]).toMatchObject({
+      speed: 2,
+      source_timerange: { start: 250_000, duration: 2_250_001 },
+    });
+    expect(objects.readMedia).toHaveBeenCalledTimes(1);
+  });
+
+  it('accepts the exact ZIP budget and refuses to read at one byte over it', async () => {
+    const bytes = Buffer.from('media');
+    const read = vi.fn(() => bytes);
+    const path = '第一集/Resources/file.mp4';
+    const file = { path, sizeBytes: bytes.length, read };
+    const exact = 30 + 46 + 22 + Buffer.byteLength(path) * 2 + bytes.length;
+    await expect(writeJianyingZip([file], exact)).resolves.toHaveLength(exact);
+    await expect(writeJianyingZip([file], exact - 1)).rejects.toMatchObject({ status: 413 });
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports empty and stale original assets without partial exports', async () => {
+    const objects = storage();
+    await expect(
+      buildJianyingExport({ ...videoDraft, items: [] }, [], objects, signal, identity),
+    ).rejects.toMatchObject({ status: 409, code: 'JIANYING_MEDIA_REQUIRED' });
+    await expect(
+      buildJianyingExport(videoDraft, [], objects, signal, identity),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'JIANYING_ASSET_UNAVAILABLE',
+    });
+    expect(objects.head).not.toHaveBeenCalled();
+    objects.readMedia.mockRejectedValueOnce({ statusCode: 412, message: 'private origin address' });
+    await expect(
+      buildJianyingExport(videoDraft, [videoAsset], objects, signal, identity),
+    ).rejects.toMatchObject({ status: 409, message: 'JIANYING_ASSET_UNAVAILABLE' });
+  });
+
+  it('rebuilds byte-identical content from the persisted export identity', async () => {
+    const build = () => buildJianyingExport(videoDraft, [videoAsset], storage(), signal, identity);
+    const first = await build();
+    const next = await build();
+    expect(next.bytes).toEqual(first.bytes);
+    expect(
+      JSON.parse(openZip(next.bytes).read('第一集/draft_content.json').toString('utf8')),
+    ).toMatchObject({ id: identity.id, create_time: identity.createdAt.getTime() * 1000 });
+  });
+
+  it('passes the exact ZIP bytes and SHA-256 to the private archive writer', async () => {
+    const archive = await buildJianyingExport(
+      videoDraft,
+      [videoAsset],
+      storage(),
+      signal,
+      identity,
+    );
+    const assetId = randomUUID();
+    const key = `mio/raw/${assetId}/${assetId}`;
+    const putArchive = vi.fn(async (key: string, bytes: Uint8Array, sha256: string) => ({
+      key,
+      sizeBytes: bytes.length,
+      sha256,
+      contentType: 'application/zip',
+      etag: 'stored',
+    }));
+    await expect(putJianyingExport({ putArchive }, assetId, archive, signal)).resolves.toEqual({
+      key,
+      filename: '第一集.zip',
+      sizeBytes: archive.bytes.length,
+      etag: 'stored',
+      contentType: 'application/zip',
+    });
+    expect(putArchive).toHaveBeenCalledWith(key, archive.bytes, sha256Bytes(archive.bytes), signal);
+  });
+});

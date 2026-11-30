@@ -1,0 +1,142 @@
+import type { PoolClient } from 'pg';
+import type { EpisodeRow, ProjectRow } from './contracts.ts';
+import type { DramaDatabase } from './database.ts';
+import type { TaskRow } from './script-contracts.ts';
+import type { ShotFields, ShotRow } from './storyboard-contracts.ts';
+import type { SubjectRow } from './subject-contracts.ts';
+
+export const STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST = 'STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST';
+export type StoryboardTaskAction = 'storyboard_generate' | 'storyboard_rework';
+
+export interface GenerateStoryboardInput {
+  readonly requestId: string;
+  readonly modelRef: string;
+  readonly baseSetRevision?: number;
+  readonly instruction?: string;
+}
+
+export interface ReworkStoryboardInput {
+  readonly requestId: string;
+  readonly modelRef: string;
+  readonly baseSetRevision: number;
+  readonly mode: 'analyze' | 'execute';
+  readonly instruction: string;
+  readonly targetShotIds?: readonly string[];
+}
+
+export type StoryboardTaskNewShot = Omit<ShotFields, 'creationForm'>;
+export type StoryboardTaskContent = Omit<StoryboardTaskNewShot, 'shotNumber' | 'subjectIds'>;
+export type StoryboardTaskShot = StoryboardTaskNewShot & { readonly id: string };
+export interface StoryboardTaskChange {
+  readonly shotId: string;
+  readonly changes: Readonly<Partial<Omit<StoryboardTaskNewShot, 'shotNumber'>>>;
+}
+
+interface StoryboardVersion {
+  readonly id: string;
+  readonly version: number;
+  readonly revision: number;
+}
+
+interface StoryboardTaskCurrent {
+  readonly id: string;
+  readonly revision: number;
+  readonly shots: readonly ShotRow[];
+}
+
+export interface StoryboardTaskSnapshot {
+  readonly episode: EpisodeRow;
+  readonly project: ProjectRow;
+  readonly current: StoryboardTaskCurrent | null;
+}
+
+export interface StoryboardTaskPersistence {
+  readonly db: DramaDatabase;
+  taskSnapshot(
+    client: PoolClient,
+    ownerId: string,
+    episodeId: string,
+  ): Promise<StoryboardTaskSnapshot | null>;
+  createVersion(
+    client: PoolClient,
+    ownerId: string,
+    episode: EpisodeRow,
+    current: Pick<StoryboardTaskCurrent, 'id' | 'revision'> | null,
+    shots: readonly StoryboardTaskNewShot[],
+  ): Promise<StoryboardVersion>;
+  applyTaskChanges(
+    client: PoolClient,
+    ownerId: string,
+    episode: EpisodeRow,
+    current: StoryboardTaskCurrent,
+    changes: readonly StoryboardTaskChange[],
+  ): Promise<StoryboardVersion>;
+}
+
+export type StoryboardTaskSubject = Pick<SubjectRow, 'id' | 'kind' | 'name'>;
+export interface StoryboardPromptContext {
+  readonly context: string;
+  readonly instruction: string;
+  readonly subjects: readonly StoryboardTaskSubject[];
+}
+export interface StoryboardGeneratePromptInput extends StoryboardPromptContext {
+  readonly text: string;
+}
+export interface StoryboardReworkPromptInput extends StoryboardPromptContext {
+  readonly mode: ReworkStoryboardInput['mode'];
+  readonly shots: readonly StoryboardTaskShot[];
+  readonly partial: boolean;
+}
+
+export interface StoryboardTaskPlanBase extends StoryboardPromptContext {
+  readonly projectRevision: number;
+  readonly episodeRevision: number;
+  readonly current: Pick<StoryboardVersion, 'id' | 'revision'> | null;
+}
+export interface StoryboardGeneratePlan extends StoryboardTaskPlanBase {
+  readonly chunks: readonly string[];
+}
+export interface StoryboardReworkPlan extends StoryboardTaskPlanBase {
+  readonly mode: ReworkStoryboardInput['mode'];
+  readonly shots: readonly StoryboardTaskShot[];
+  /** End offsets of contiguous, non-empty chunks of shots. */
+  readonly chunkEnds: readonly number[];
+}
+
+export interface StoryboardGenerationResult {
+  readonly shots: readonly StoryboardTaskNewShot[];
+  readonly storyboardSet?: StoryboardVersion;
+}
+export interface StoryboardAnalysisResult {
+  readonly mode: 'analyze';
+  readonly targets: readonly {
+    readonly shotId: string;
+    readonly shotNumber: number;
+    readonly fields: readonly (keyof StoryboardTaskContent)[];
+  }[];
+  readonly needsClarification: boolean;
+  readonly clarification: string | null;
+}
+export interface StoryboardExecutionResult {
+  readonly mode: 'execute';
+  readonly changes: readonly StoryboardTaskChange[];
+  readonly storyboardSet?: StoryboardVersion;
+}
+export type StoryboardReworkResult = StoryboardAnalysisResult | StoryboardExecutionResult;
+export type StoryboardTaskOutput = StoryboardGenerationResult | StoryboardReworkResult;
+type StoredTaskBase = Omit<TaskRow, 'action' | 'input' | 'output' | 'itemId'> & {
+  readonly itemId: string;
+};
+export type StoryboardTaskRow = StoredTaskBase &
+  (
+    | {
+        readonly action: 'storyboard_generate';
+        readonly input: StoryboardGeneratePlan;
+        readonly output: StoryboardGenerationResult | null;
+      }
+    | {
+        readonly action: 'storyboard_rework';
+        readonly input: StoryboardReworkPlan;
+        readonly output: StoryboardReworkResult | null;
+      }
+  );

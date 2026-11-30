@@ -1,4 +1,5 @@
-import type { MediaFailureCode, MediaProbe } from '@mio/compute-contracts';
+import { MEDIA_STREAM_RANGE_DRIFT_SECONDS } from '@mio/compute-contracts';
+import type { MediaFailureCode, MediaProbe, MediaStreamRange } from '@mio/compute-contracts';
 import type { MediaExecutionContext } from '../media-execution.ts';
 import { isVideoTrack, probeRatio, videoDisplayGeometry } from '../video-display.ts';
 import type { VideoDisplayStream } from '../video-display.ts';
@@ -91,10 +92,7 @@ export async function probeInput(
   return probeFile(`input-${index}`, `probe-input-${index}`, context);
 }
 
-export interface MediaStreamRange {
-  start: number;
-  end: number;
-}
+export type { MediaStreamRange } from '@mio/compute-contracts';
 
 /** Report the selected stream bounds relative to the container timeline. */
 export async function primaryStreamRange(
@@ -132,9 +130,10 @@ export async function primaryStreamRange(
   const selected = timing.streams?.[0];
   const duration = Number(selected?.duration);
   const start = Number(selected?.start_time) - formatStart;
+  const limit = probe.durationSeconds + MEDIA_STREAM_RANGE_DRIFT_SECONDS;
   if (Number.isFinite(start) && Number.isFinite(duration) && duration > 0) {
     const end = start + duration;
-    if (end > 0 && end <= probe.durationSeconds + 0.35) return { start: Math.max(0, start), end };
+    if (end > 0 && end <= limit) return { start: Math.max(0, start), end };
   }
   // Some containers omit stream duration. Scan only the selected stream's timestamps.
   const { packetStartSeconds, packetEndSeconds } = await context.run({
@@ -157,8 +156,7 @@ export async function primaryStreamRange(
   // Pre-existing M2 checkpoints recorded the packet end only.
   const first = packetStartSeconds === undefined ? start : packetStartSeconds - formatStart;
   const relativeStart = Number.isFinite(first) ? Math.max(0, first) : 0;
-  if (end > relativeStart && end <= probe.durationSeconds + 0.35)
-    return { start: relativeStart, end };
+  if (end > relativeStart && end <= limit) return { start: relativeStart, end };
   return null;
 }
 

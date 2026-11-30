@@ -1,0 +1,208 @@
+import { createId } from '@mio/foundation/identifiers';
+import type { PoolClient } from 'pg';
+import type { CopySnapshot } from './contracts.ts';
+import type {
+  ShotAudioClipRow,
+  ShotCandidateRow,
+  ShotRow,
+  StoryboardSetRow,
+} from './storyboard-contracts.ts';
+import {
+  insertShotRows,
+  insertStoryboardSets,
+  shotSelect,
+  storyboardSetColumns,
+} from './storyboard-persistence.ts';
+import type { ShotSeed, StoryboardSetSeed } from './storyboard-persistence.ts';
+import { shotAudioColumns, shotCandidateColumns } from './storyboard-store.ts';
+import { creationAssets, mapShotReferences } from './storyboard-references.ts';
+import type { ShotIdentity } from './storyboard-references.ts';
+import { syncDramaReferences } from './references.ts';
+
+interface CopiedShotMedia {
+  readonly candidates: readonly ShotCandidateRow[];
+  readonly clips: readonly ShotAudioClipRow[];
+}
+
+export interface StoryboardCopySnapshot {
+  readonly sets: readonly StoryboardSetSeed[];
+  readonly shots: readonly ShotSeed[];
+  // Previously admitted D2b copies lack the D4 media collections.
+  readonly media?: CopiedShotMedia;
+}
+
+export async function copiedShotMedia(
+  client: PoolClient,
+  shots: readonly ShotRow[],
+  shotIds: ReadonlyMap<string, string>,
+) {
+  const selected = shots.flatMap(({ finalImageCandidateId, finalVideoCandidateId }) =>
+    [finalImageCandidateId, finalVideoCandidateId].filter((id) => id !== null),
+  );
+  const candidates = (
+    await client.query<ShotCandidateRow>(
+      `SELECT ${shotCandidateColumns} FROM mio_drama_shot_candidates WHERE id=ANY($1::uuid[])`,
+      [selected],
+    )
+  ).rows;
+  const clips = (
+    await client.query<ShotAudioClipRow>(
+      `SELECT ${shotAudioColumns} FROM mio_drama_shot_audio_clips
+      WHERE shot_id=ANY($1::uuid[]) ORDER BY shot_id,dialogue_index,id`,
+      [shots.map(({ id }) => id)],
+    )
+  ).rows;
+  const candidateIds = new Map(candidates.map(({ id }) => [id, createId()]));
+  const media: CopiedShotMedia = {
+    candidates: candidates.map((candidate) => ({
+      ...candidate,
+      id: candidateIds.get(candidate.id)!,
+      shotId: shotIds.get(candidate.shotId)!,
+      taskId: null,
+      outputIndex: null,
+    })),
+    clips: clips.map((clip) => ({
+      ...clip,
+      id: createId(),
+      shotId: shotIds.get(clip.shotId)!,
+      taskId: null,
+      outputIndex: null,
+    })),
+  };
+  return { ...media, candidateIds };
+}
+
+export async function insertCopiedShotMedia(
+  client: PoolClient,
+  ownerId: string,
+  projectId: string,
+  media: CopiedShotMedia,
+): Promise<void> {
+  if (media.candidates.length !== 0)
+    await client.query(
+      `INSERT INTO mio_drama_shot_candidates(id,owner_id,project_id,shot_id,asset_id,media_type,
+        source,display_prompt)
+      SELECT id,$1,$2,"shotId","assetId","mediaType",source,"displayPrompt"
+      FROM jsonb_to_recordset($3::jsonb) AS c(id uuid,"shotId" uuid,"assetId" uuid,"mediaType" text,source text,"displayPrompt" text)`,
+      [ownerId, projectId, JSON.stringify(media.candidates)],
+    );
+  if (media.clips.length !== 0)
+    await client.query(
+      `INSERT INTO mio_drama_shot_audio_clips(id,owner_id,project_id,shot_id,asset_id,
+        dialogue_index,voice_ref,transcript,duration_ms)
+      SELECT id,$1,$2,"shotId","assetId","dialogueIndex","voiceRef",transcript,"durationMs"
+      FROM jsonb_to_recordset($3::jsonb) AS c(id uuid,"shotId" uuid,"assetId" uuid,"dialogueIndex" integer,
+        "voiceRef" uuid,transcript text,"durationMs" integer)`,
+      [ownerId, projectId, JSON.stringify(media.clips)],
+    );
+}
+
+export function syncCopiedShotMedia(
+  client: PoolClient,
+  ownerId: string,
+  shot: ShotIdentity,
+  media: CopiedShotMedia,
+): Promise<void> {
+  return syncDramaReferences(
+    client,
+    ownerId,
+    shot.projectId,
+    [
+      {
+        position: { kind: 'shot-candidate', id: shot.id, episodeId: shot.episodeId },
+        assetIds: media.candidates.map(({ assetId }) => assetId),
+      },
+      {
+        position: { kind: 'shot-audio', id: shot.id, episodeId: shot.episodeId },
+        assetIds: media.clips.map(({ assetId }) => assetId),
+      },
+    ],
+    [
+      ...media.candidates.map(({ assetId, mediaType }) => ({ assetId, mediaType })),
+      ...media.clips.map(({ assetId }) => ({ assetId, mediaType: 'audio' as const })),
+    ],
+  );
+}
+
+export async function snapshotStoryboards(
+  client: PoolClient,
+  ownerId: string,
+  projectId: string,
+  episodeIds: ReadonlyMap<string, string>,
+  sourceIds: ReadonlyMap<string, string>,
+  subjectIds: ReadonlyMap<string, string>,
+) {
+  const originalSets = (
+    await client.query<StoryboardSetRow>(
+      `SELECT ${storyboardSetColumns} FROM mio_drama_storyboard_sets
+      WHERE owner_id=$1 AND project_id=$2 AND is_current ORDER BY episode_id`,
+      [ownerId, projectId],
+    )
+  ).rows;
+  if (originalSets.length === 0)
+    return {
+      storyboard: { sets: [], shots: [] },
+      episodesWithStoryboards: new Set<string>(),
+      references: [],
+    };
+  const originalShots = (
+    await client.query<ShotRow>(
+      `${shotSelect} WHERE s.set_id=ANY($1::uuid[]) ORDER BY s.set_id,s.sort_order`,
+      [originalSets.map(({ id }) => id)],
+    )
+  ).rows;
+  const setIds = new Map(originalSets.map(({ id }) => [id, createId()]));
+  const shotIds = new Map(originalShots.map(({ id }) => [id, createId()]));
+  const { candidateIds, ...media } = await copiedShotMedia(client, originalShots, shotIds);
+  const sets = originalSets.map((set) => ({
+    id: setIds.get(set.id)!,
+    episodeId: episodeIds.get(set.episodeId)!,
+    sourceId: set.sourceId === null ? null : sourceIds.get(set.sourceId)!,
+    version: 1,
+  }));
+  const shots = originalShots.map((shot) => ({
+    ...mapShotReferences(shot, (id) => subjectIds.get(id)),
+    id: shotIds.get(shot.id)!,
+    setId: setIds.get(shot.setId)!,
+    sortOrder: shot.sortOrder,
+    finalImageCandidateId: candidateIds.get(shot.finalImageCandidateId ?? '') ?? null,
+    finalVideoCandidateId: candidateIds.get(shot.finalVideoCandidateId ?? '') ?? null,
+  }));
+  const episodesByShot = new Map(
+    originalShots.map((shot) => [shotIds.get(shot.id)!, episodeIds.get(shot.episodeId)!]),
+  );
+  const references: CopySnapshot['references'][number][] = [];
+  for (const shot of shots) {
+    const positionId = 'episode/' + episodesByShot.get(shot.id) + '/creation-form/' + shot.id;
+    for (const { assetId } of creationAssets(shot.creationForm))
+      references.push({ positionId, assetId });
+  }
+  for (const { shotId, assetId } of media.candidates)
+    references.push({
+      positionId: 'episode/' + episodesByShot.get(shotId) + '/shot-candidate/' + shotId,
+      assetId,
+    });
+  for (const { shotId, assetId } of media.clips)
+    references.push({
+      positionId: 'episode/' + episodesByShot.get(shotId) + '/shot-audio/' + shotId,
+      assetId,
+    });
+  return {
+    storyboard: { sets, shots, media } satisfies StoryboardCopySnapshot,
+    episodesWithStoryboards: new Set(originalSets.map(({ episodeId }) => episodeId)),
+    references,
+  };
+}
+
+export async function copyStoryboards(
+  client: PoolClient,
+  ownerId: string,
+  projectId: string,
+  snapshot: StoryboardCopySnapshot,
+): Promise<void> {
+  if (snapshot.sets.length === 0) return;
+  await insertStoryboardSets(client, ownerId, projectId, snapshot.sets);
+  await insertShotRows(client, ownerId, projectId, snapshot.shots);
+  if (snapshot.media !== undefined)
+    await insertCopiedShotMedia(client, ownerId, projectId, snapshot.media);
+}

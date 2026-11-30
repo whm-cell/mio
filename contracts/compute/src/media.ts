@@ -14,6 +14,7 @@ import {
   MEDIA_MAX_MESSAGE_BYTES,
   MEDIA_OPERATIONS,
   MEDIA_PROFILE,
+  MEDIA_STREAM_RANGE_DRIFT_SECONDS,
   MEDIA_VERSION,
   mediaObjectPrefix,
 } from './media-types.ts';
@@ -240,22 +241,26 @@ function data(value: unknown): MediaData {
   }
   if (d.probe !== undefined) {
     const p = object(d.probe);
-    fields(p, [
-      'durationSeconds',
-      'format',
-      'hasVideo',
-      'hasAudio',
-      'width',
-      'height',
-      'rotation',
-      'sampleAspectRatio',
-      'videoCodec',
-      'audioCodec',
-      'sampleRate',
-      'channels',
-      'fps',
-    ]);
-    number(p.durationSeconds, 0.001, 3600);
+    fields(
+      p,
+      [
+        'durationSeconds',
+        'format',
+        'hasVideo',
+        'hasAudio',
+        'width',
+        'height',
+        'rotation',
+        'sampleAspectRatio',
+        'videoCodec',
+        'audioCodec',
+        'sampleRate',
+        'channels',
+        'fps',
+      ],
+      ['sourceRanges'],
+    );
+    const duration = number(p.durationSeconds, 0.001, 3600);
     string(p.format, 120);
     if (typeof p.hasVideo !== 'boolean' || typeof p.hasAudio !== 'boolean') invalid();
     for (const k of ['width', 'height']) if (p[k] !== null) number(p[k], 1, 16384, true);
@@ -266,6 +271,21 @@ function data(value: unknown): MediaData {
     if (p.sampleRate !== null) number(p.sampleRate, 1, 384000, true);
     if (p.channels !== null) number(p.channels, 1, 64, true);
     if (p.fps !== null) number(p.fps, 0.001, 1000);
+    if (p.sourceRanges !== undefined) {
+      const ranges = object(p.sourceRanges);
+      fields(ranges, ['video', 'audio']);
+      for (const [kind, present] of [
+        ['video', p.hasVideo],
+        ['audio', p.hasAudio],
+      ] as const) {
+        if (ranges[kind] === null) continue;
+        if (!present) invalid();
+        const range = object(ranges[kind]);
+        fields(range, ['start', 'end']);
+        const limit = duration + MEDIA_STREAM_RANGE_DRIFT_SECONDS;
+        if (number(range.end, 0, limit) <= number(range.start, 0, limit)) invalid();
+      }
+    }
   }
   return structuredClone(d) as MediaData;
 }

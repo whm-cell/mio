@@ -7,7 +7,7 @@ import type {
 import { concatAudio, extractAudio, remuxAudio, waveform } from './audio.ts';
 import { exportMedia } from './export.ts';
 import { detectScenes, extractFrames } from './frames.ts';
-import { mediaError, probeInput } from './probe.ts';
+import { mediaError, primaryStreamRange, probeInput } from './probe.ts';
 
 async function reference(
   probe: MediaProbe,
@@ -121,6 +121,12 @@ export async function executeBasic(
   const probe = await probeInput(0, context);
   switch (command.operation) {
     case 'media.probe':
+      if (command.parameters.sourceRanges) {
+        probe.sourceRanges = {
+          video: probe.hasVideo ? await primaryStreamRange(probe, context, 0, 'V') : null,
+          audio: probe.hasAudio ? await primaryStreamRange(probe, context, 0, 'a') : null,
+        };
+      }
       return { files: [], data: { probe } };
     case 'video.reference_prepare':
       return reference(probe, context);

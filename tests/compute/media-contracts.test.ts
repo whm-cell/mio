@@ -177,6 +177,79 @@ describe('media contract', () => {
       }),
     ).toThrow();
   });
+
+  it('validates the optional composition canvas ratio in A and B', () => {
+    const input = request('composition.render');
+    function withRatio(aspectRatio: unknown) {
+      return { ...(input.parameters as object), aspectRatio };
+    }
+    for (const aspectRatio of ['16:9', '9:16', '1:1', 'auto']) {
+      const parameters = withRatio(aspectRatio);
+      expect(parseMediaRequest({ ...input, parameters }).parameters).toMatchObject({ aspectRatio });
+      expect(
+        parseMediaCommand({ ...command(), operation: 'composition.render', parameters }).parameters,
+      ).toMatchObject({ aspectRatio });
+    }
+    for (const aspectRatio of ['4:3', null, 1]) {
+      const parameters = withRatio(aspectRatio);
+      expect(() => parseMediaRequest({ ...input, parameters })).toThrow('MEDIA_INPUT_INVALID');
+      expect(() =>
+        parseMediaCommand({ ...command(), operation: 'composition.render', parameters }),
+      ).toThrow('MEDIA_INPUT_INVALID');
+    }
+  });
+  it('supports the opt-in stream timing request and keeps earlier manifests readable', () => {
+    const parameters = { sourceRanges: true };
+    expect(parseMediaRequest({ ...request(), parameters }).parameters).toEqual(parameters);
+    expect(parseMediaCommand({ ...command(), parameters }).parameters).toEqual(parameters);
+    expect(() =>
+      parseMediaCommand({
+        ...command(),
+        parameters: { sourceRanges: false },
+      }),
+    ).toThrow('MEDIA_INPUT_INVALID');
+
+    const probe = {
+      durationSeconds: 4,
+      format: 'mov',
+      width: 160,
+      height: 90,
+      hasVideo: true,
+      hasAudio: true,
+      rotation: 0,
+      sampleAspectRatio: '1:1',
+      videoCodec: 'h264',
+      audioCodec: 'pcm_s16le',
+      sampleRate: 48000,
+      channels: 1,
+      fps: 25,
+    };
+    const withProbe = (metadata: unknown) =>
+      parseMediaManifest({
+        version: 1,
+        jobId,
+        attemptId,
+        profile: MEDIA_PROFILE,
+        operation: 'media.probe',
+        files: [],
+        data: { probe: metadata },
+      }).data.probe;
+    expect(withProbe(probe)).toEqual(probe);
+    const sourceRanges = { video: { start: 0, end: 4 }, audio: { start: 0.5, end: 2.5 } };
+    expect(withProbe({ ...probe, sourceRanges })).toMatchObject({ sourceRanges });
+    for (const audio of [
+      { start: 1, end: 1 },
+      { start: -0.5, end: 2 },
+      { start: 0, end: 5 },
+    ])
+      expect(() => withProbe({ ...probe, sourceRanges: { ...sourceRanges, audio } })).toThrow(
+        'MEDIA_INPUT_INVALID',
+      );
+    expect(() => withProbe({ ...probe, hasAudio: false, sourceRanges })).toThrow(
+      'MEDIA_INPUT_INVALID',
+    );
+  });
+
   it('binds every manifest object to one attempt and rejects arbitrary metadata', () => {
     const prefix = mediaObjectPrefix(jobId, attemptId);
     const file = {

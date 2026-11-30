@@ -199,7 +199,16 @@ async function renderPictureTimeline(
     }))
     .sort((a, b) => a.item.startSeconds - b.item.startSeconds);
   const first = pictures.find((picture) => picture.end > picture.first);
-  const source = first ? displaySize(first.probe) : { width: 16, height: 9 };
+  const ratios = {
+    '16:9': { width: 16, height: 9 },
+    '9:16': { width: 9, height: 16 },
+    '1:1': { width: 1, height: 1 },
+  };
+  const ratio = p.aspectRatio ?? 'auto';
+  const source =
+    ratio === 'auto' && first
+      ? displaySize(first.probe)
+      : ratios[ratio === 'auto' ? '16:9' : ratio];
   const shortEdge = { '720p': 720, '1080p': 1080, '4k': 2160 }[p.resolution];
   const scale = shortEdge / Math.min(source.width, source.height);
   const canvas = {

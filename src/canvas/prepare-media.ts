@@ -1,0 +1,322 @@
+import type { PoolClient } from 'pg';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { decodeBusinessVideo } from '../generations/video/business.ts';
+import type {
+  VideoBusinessCreateRequest,
+  VideoBusinessHistory,
+} from '../generations/video/business.ts';
+import type { VideoRequestParameters } from '../generations/video/contracts.ts';
+import { CanvasError, invalidBody } from './contracts.ts';
+import type {
+  FrozenSource,
+  MediaEditOperation,
+  MediaExecutionInput,
+  PreparedBusinessVideo,
+  PreparedMediaExecution,
+} from './execution-contracts.ts';
+import { parseMediaEditRequest } from './media-input.ts';
+import { canvasMediaPrompts } from './prepare-execution.ts';
+import type { NodeRow } from './rows.ts';
+
+function joinedText(authored: unknown, sources: readonly FrozenSource[]): string {
+  return [
+    ...(typeof authored === 'string' && authored.trim() ? [authored] : []),
+    ...sources.flatMap(({ text }) => (text === null ? [] : [text])),
+  ].join('\n\n');
+}
+
+function materialUnsupported(): never {
+  throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_VIDEO_MATERIAL_UNSUPPORTED');
+}
+
+function referenceId(value: unknown): string | undefined {
+  if (value === null || typeof value !== 'object') return;
+  if ('materialId' in value) materialUnsupported();
+  if ('assetId' in value && typeof value.assetId === 'string') return value.assetId;
+}
+
+type LinkedVideoReference =
+  { assetId: string; mediaType: 'image' | 'video' | 'audio' } | { materialId: string };
+
+function mergeVideoReferences(
+  parameters: Readonly<Record<string, unknown>>,
+  linked: readonly LinkedVideoReference[],
+) {
+  const explicit = parameters.references;
+  if (explicit !== undefined && !Array.isArray(explicit)) invalidBody();
+  const refs: unknown[] = explicit ?? [];
+  const seen = new Set<string>();
+  for (const ref of refs) {
+    const id = referenceId(ref);
+    if (id !== undefined) {
+      if (seen.has(id)) invalidBody();
+      seen.add(id);
+    }
+  }
+  const { mode } = parameters;
+  const first = referenceId(parameters.firstFrame);
+  const last = referenceId(parameters.lastFrame);
+  if (first) seen.add(first);
+  if (last) seen.add(last);
+  const frames: { firstFrame?: unknown; lastFrame?: unknown } = {};
+  const appended: LinkedVideoReference[] = [];
+  const seenMaterials = new Set<string>();
+  if (mode === 'reference_subjects' && Array.isArray(parameters.subjects))
+    for (const value of parameters.subjects)
+      if (Array.isArray(value?.images))
+        for (const ref of value.images) {
+          const id = referenceId(ref);
+          if (id) seen.add(id);
+        }
+  if (mode === 'multiframe' && Array.isArray(parameters.multiframeSegments))
+    for (const value of parameters.multiframeSegments) {
+      const id = referenceId(value?.keyImage);
+      if (id) seen.add(id);
+    }
+
+  const roles =
+    mode === 'first_frame'
+      ? (['firstFrame'] as const)
+      : mode === 'last_frame'
+        ? (['lastFrame'] as const)
+        : mode === 'start_end'
+          ? (['firstFrame', 'lastFrame'] as const)
+          : [];
+  const openRoles = roles.filter((key) => parameters[key] === undefined);
+  const covered = roles.flatMap((key) => {
+    const id = referenceId(parameters[key]);
+    return id === undefined ? [] : [id];
+  });
+  for (const reference of linked) {
+    if ('materialId' in reference) {
+      if (!seenMaterials.has(reference.materialId)) {
+        appended.push(reference);
+        seenMaterials.add(reference.materialId);
+      }
+      continue;
+    }
+    const { assetId, mediaType } = reference;
+    if (roles.length > 0 && mediaType === 'image') {
+      const selected = covered.indexOf(assetId);
+      if (selected >= 0) {
+        covered.splice(selected, 1);
+      } else {
+        const key = openRoles.shift();
+        if (key === undefined) invalidBody();
+        frames[key] = { assetId };
+      }
+      continue;
+    }
+    if (!seen.has(assetId)) {
+      appended.push({ assetId, mediaType });
+      seen.add(assetId);
+    }
+  }
+  return {
+    ...parameters,
+    ...frames,
+    ...(appended.length > 0 ? { references: [...refs, ...appended] } : {}),
+  };
+}
+
+function videoAssets(parameters: VideoRequestParameters) {
+  return [
+    ...(parameters.firstFrame
+      ? [{ assetId: parameters.firstFrame.assetId, mediaType: 'image' as const }]
+      : []),
+    ...(parameters.lastFrame
+      ? [{ assetId: parameters.lastFrame.assetId, mediaType: 'image' as const }]
+      : []),
+    ...(parameters.references ?? []),
+    ...(parameters.subjects ?? []).flatMap(({ images }) =>
+      images.map(({ assetId }) => ({ assetId, mediaType: 'image' as const })),
+    ),
+    ...(parameters.multiframeSegments ?? []).map(({ keyImage }) => ({
+      assetId: keyImage.assetId,
+      mediaType: 'image' as const,
+    })),
+  ];
+}
+
+export async function prepareVideo(
+  client: Pick<PoolClient, 'query'>,
+  owner: string,
+  canvasId: string,
+  executionId: string,
+  input: Extract<MediaExecutionInput, { operation: 'video.generate' }>,
+  sources: readonly FrozenSource[],
+  history: VideoBusinessHistory,
+) {
+  const saved = (
+    await client.query<{
+      asset_id: string | null;
+      material_id: string | null;
+      media_type: 'image' | 'video' | 'audio' | null;
+    }>(
+      `SELECT i.asset_id,i.material_id,split_part(lower(a.content_type),'/',1) AS media_type
+      FROM mio_canvas_inputs i LEFT JOIN mio_assets a ON a.owner_id=i.owner_id AND a.id=i.asset_id
+      WHERE i.owner_id=$1 AND i.canvas_id=$2 AND i.node_id=$3 ORDER BY i.position_order`,
+      [owner, canvasId, input.nodeId],
+    )
+  ).rows;
+  if (saved.some(({ material_id }) => material_id !== null)) materialUnsupported();
+  const bound: LinkedVideoReference[] = [];
+  for (const { assetId, materialId, nodeType } of sources) {
+    if (materialId !== null) bound.push({ materialId });
+    else if (assetId !== null && nodeType !== 'text') bound.push({ assetId, mediaType: nodeType });
+  }
+  for (const { asset_id, media_type } of saved)
+    if (asset_id !== null && media_type !== null)
+      bound.push({ assetId: asset_id, mediaType: media_type });
+
+  const authored = input.parameters.prompt;
+  const { displayPrompt, providerPrompt } = canvasMediaPrompts(
+    typeof authored === 'string' && authored.trim() ? authored : null,
+    sources,
+  );
+  if (!displayPrompt.trim()) invalidBody();
+  const parameters = mergeVideoReferences(input.parameters, bound);
+  const request: VideoBusinessCreateRequest = {
+    requestId: executionId,
+    modelRef: input.modelRef,
+    expectedCapabilitiesVersion: input.expectedCapabilitiesVersion,
+    parameters: {
+      ...parameters,
+      prompt: displayPrompt,
+    } as VideoBusinessCreateRequest['parameters'],
+    providerPrompt,
+    history,
+  };
+  const decoded = decodeBusinessVideo(request);
+  const assets = videoAssets(decoded.request.parameters);
+  const prepared: PreparedBusinessVideo = {
+    operation: input.operation,
+    request,
+    displayPrompt: decoded.request.parameters.mode === 'video_edit' ? null : displayPrompt,
+    inputAssetIds: [...new Set(assets.map(({ assetId }) => assetId))],
+  };
+  return { prepared, assets, hasMaterials: decoded.certified.length > 0 };
+}
+
+export async function prepareMedia(
+  client: PoolClient,
+  owner: string,
+  canvasId: string,
+  executionId: string,
+  input: Exclude<MediaExecutionInput, { operation: 'video.generate' }>,
+  sources: readonly FrozenSource[],
+  sourceNode: NodeRow,
+): Promise<{ prepared: PreparedMediaExecution; sources: readonly FrozenSource[] }> {
+  if (input.operation === 'audio.generate') {
+    const { voiceRef, text, parameters } = input.parameters;
+    const transcript = joinedText(text, sources);
+    if (!transcript.trim()) invalidBody();
+    return {
+      prepared: {
+        operation: 'audio.generate',
+        request: {
+          requestId: executionId,
+          modelRef: input.modelRef,
+          voiceRef,
+          mode: 'standard',
+          text: transcript,
+          ...(parameters === undefined ? {} : { parameters }),
+        },
+      },
+      sources,
+    };
+  }
+  const { prepared, source } = await prepareMediaEdit(
+    client,
+    owner,
+    canvasId,
+    executionId,
+    input,
+    sourceNode,
+  );
+  return { prepared, sources: [source] };
+}
+
+async function prepareMediaEdit(
+  client: PoolClient,
+  owner: string,
+  canvasId: string,
+  executionId: string,
+  input: Extract<MediaExecutionInput, { operation: MediaEditOperation }>,
+  sourceNode: NodeRow,
+) {
+  const { targetNodeId, expectedTargetOutputVersion } = input.parameters;
+  const rows = await client.query<{
+    asset_id: string | null;
+    target_kind: string | null;
+    target_removed: boolean | null;
+    target_generation: number | null;
+    target_version: number | null;
+    record_type: string | null;
+  }>(
+    `SELECT r.asset_id,t.node_type AS target_kind,t.removed AS target_removed,
+      t.generation AS target_generation,t.output_version AS target_version,
+      record.value->>'type' AS record_type
+    FROM mio_canvases c
+    LEFT JOIN mio_canvas_results r ON r.owner_id=c.owner_id AND r.canvas_id=c.id AND r.id=$3
+    LEFT JOIN mio_canvas_nodes t ON t.owner_id=c.owner_id AND t.canvas_id=c.id AND t.node_id=$4
+    LEFT JOIN LATERAL (
+      SELECT value FROM jsonb_array_elements(c.document->'records') WHERE value->>'id'=$4
+    ) record ON true
+    WHERE c.owner_id=$1 AND c.id=$2`,
+    [owner, canvasId, sourceNode.current_result_id, targetNodeId],
+  );
+  const target = rows.rows[0]!;
+  if (sourceNode.current_result_id === null || target.asset_id === null)
+    throw new CanvasError(HTTP_STATUS.CONFLICT, 'UPSTREAM_RESULT_REQUIRED');
+  const nodeType = input.operation === 'video.extract_frame' ? 'image' : 'video';
+  const existing = target.target_removed === false;
+  if (target.record_type === 'canvasGroup' || (existing && target.target_kind !== nodeType))
+    throw new CanvasError(HTTP_STATUS.CONFLICT, 'NODE_TYPE_CONFLICT');
+  if (
+    existing
+      ? expectedTargetOutputVersion !== target.target_version
+      : expectedTargetOutputVersion !== undefined && expectedTargetOutputVersion !== 0
+  )
+    throw new CanvasError(HTTP_STATUS.CONFLICT, 'OUTPUT_VERSION_CONFLICT');
+
+  const assetId = target.asset_id;
+  const prepared: PreparedMediaExecution = {
+    operation: input.operation,
+    inputAssetIds: [assetId],
+    destination: {
+      nodeId: targetNodeId,
+      nodeType,
+      generation: target.target_generation,
+      expectedOutputVersion: existing ? target.target_version : null,
+    },
+    request: parseMediaEditRequest(
+      input.operation === 'video.extract_frame'
+        ? {
+            requestId: executionId,
+            operation: 'frames.extract',
+            inputs: [{ assetId }],
+            parameters: { mode: 'timestamps', timestamps: [input.parameters.timestampSeconds] },
+          }
+        : {
+            requestId: executionId,
+            operation: 'video.trim',
+            inputs: [{ assetId }],
+            parameters: {
+              startSeconds: input.parameters.startSeconds,
+              endSeconds: input.parameters.endSeconds,
+            },
+          },
+    ),
+  };
+  const source: FrozenSource = {
+    nodeId: sourceNode.node_id,
+    nodeType: 'video',
+    resultId: sourceNode.current_result_id,
+    outputVersion: sourceNode.output_version,
+    assetId,
+    materialId: null,
+    text: null,
+  };
+  return { prepared, source };
+}

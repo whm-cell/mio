@@ -94,6 +94,8 @@ BYOK 选模和 fresh 输入另可返回 404 PROVIDER_NOT_CONFIGURED；409 PROVID
 
 已关联项目的 `drama-script` 会话使用标准消息请求。服务端按拥有者和会话读取本轮项目快照，项目字段写入 HTTP 正文会返回 400 BODY_INVALID。快照超出 64 KiB UTF-8 JSON 会返回 413 CONVERSATION_CONTEXT_TOO_LARGE。关联来源异常、无效或归属不符返回脱敏的 503 CONVERSATION_CONTEXT_UNAVAILABLE。两种拒绝均发生在接收前，可用原 requestId 重试。已受理请求的回执重放不重新解析项目。
 
+漫剧的显式采纳入口见[剧本采纳](drama.md#post-apiv1drama-projectsidscriptadoptions)。消息内容仍仅存 DSH 日志；既有 input-persisted 屏障同时持久化该请求的原生输入 message.id，不在公开 receipt/history/snapshot 暴露关联字段。内部完成轮次读取端口按 owner、drama-script purpose、completed receipt 与确切 message.id 定位原始 append 轮次，仅提取成功结束且非 interrupted 的 assistant text，排除工具、thinking、attempt/raw stream 与替代副本。max-tokens 保留 truncation；旧请求没有关联时明确拒绝，不根据最新正文、输入文本、时间或轮次序号回填。对话服务不依赖漫剧存储，也不新增通用正文读取 HTTP 端点。
+
 音频会话可传 `audioContext:{modelRef?,voiceRef?,parameters?,sample?}`。其中 `modelRef` 是精确的配音或复刻模型；创建会话时的顶层 `modelRef` 仍是聊天模型。若传 `voiceRef`，它须等于服务端当前已确认的选择。`sample` 为 `{assetId,authorized:true,name,auditionText}`，授权限本次消息，复刻上下文省略 `voiceRef`。音频消息不能带 `imageAssetIds`。服务在受理前核对本人资产，内部保存样本指纹。回执重放根据显式输入核对身份，复用原请求状态；之后的音色、路由和资产变化不参与旧摘要。每轮可选一次配音或复刻提交。模型选音后可在同轮使用新选择，单独选音不提交任务。[音频 API](audio.md)
 
 成功：202 原接收回执 `{conversationId,requestId,status,error?,truncation?}`。accepted/input-persisted/最终结算各表示不同屏障；同 ID 同内容返回原状态，不能据 HTTP 202 判断已输出或已持久完成。

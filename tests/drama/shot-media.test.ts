@@ -1,0 +1,518 @@
+import { createHash, randomUUID } from 'node:crypto';
+import sharp from 'sharp';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import type { AudioInspectionInput } from '@mio/compute-contracts';
+import type { AssetObjectStore } from '../../src/assets/contracts.ts';
+import { AssetStore } from '../../src/assets/store.ts';
+import * as AudioOutbox from '../../src/audio/jobs/asset-outbox.ts';
+import { createAudioJobService } from '../../src/audio/jobs/service.ts';
+import type { submitAudio } from '../../src/integrations/onelink/audio.ts';
+import type { ModelTransport } from '../../src/integrations/onelink/models.ts';
+import * as Providers from '../../src/providers/service.ts';
+import { ShotMediaRunner } from '../../src/drama/shot-media-runner.ts';
+import { ShotMediaStore } from '../../src/drama/shot-media.ts';
+import type { ShotMediaTaskRow } from '../../src/drama/shot-media-contracts.ts';
+import { StoryboardStore } from '../../src/drama/storyboard-store.ts';
+import { StoryboardEditor } from '../../src/drama/storyboard-editor.ts';
+import { emptyCreationForm } from '../../src/drama/storyboard-contracts.ts';
+import type { ShotFields } from '../../src/drama/storyboard-contracts.ts';
+import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
+import { makeAudioRouteFixture } from '../providers/fixtures/onelink-audio-route.ts';
+import { dramaFixture } from './fixture.ts';
+
+let f: Awaited<ReturnType<typeof dramaFixture>>;
+const round = ShotMediaRunner.prototype.round;
+beforeAll(async () => {
+  // Step the durable runner explicitly to control mutations between acceptance, outbox delivery and settlement.
+  vi.spyOn(ShotMediaRunner.prototype, 'round').mockResolvedValue();
+  vi.spyOn(AudioOutbox, 'startAudioAssetDelivery').mockReturnValue({ close: async () => {} });
+  f = await dramaFixture({ images: true, imports: true });
+}, 45000);
+afterAll(async () => f?.close());
+
+function fields(shotNumber: number, overrides: Partial<ShotFields> = {}): ShotFields {
+  return {
+    shotNumber,
+    description: `画面 ${shotNumber}`,
+    framing: '中景',
+    cameraMotion: '固定机位',
+    angle: '平视拍摄',
+    composition: '中心构图',
+    lighting: '',
+    ambientSound: '',
+    durationSeconds: 4,
+    dialogues: [],
+    imagePrompt: '',
+    videoPrompt: '',
+    subjectIds: [],
+    creationForm: emptyCreationForm,
+    ...overrides,
+  };
+}
+
+async function project(owner: string, narratorVoiceRef: string | null = null) {
+  return f.dramaStore.projects.create(owner, {
+    requestId: randomUUID(),
+    name: '镜头媒体',
+    description: '',
+    coverAssetId: null,
+    narratorVoiceRef,
+    aspectRatio: '16:9',
+    creationMode: 'dialogue',
+    visualStyle: 'PRIVATE_FROZEN_STYLE',
+    language: 'zh',
+    notes: '',
+  });
+}
+
+async function character(owner: string, projectId: string, voiceRef: string | null = null) {
+  return f.dramaStore.subjects.create(owner, projectId, {
+    requestId: randomUUID(),
+    name: '阿青',
+    kind: 'character',
+    description: '',
+    attributes: {},
+    displayPrompt: '蓝衣',
+    generationMode: 'single',
+    voiceRef,
+    materialId: null,
+  });
+}
+
+async function storyboard(owner: string, projectId: string, shots: ShotFields[]) {
+  const episode = await f.dramaStore.episodes.create(owner, projectId, {
+    requestId: randomUUID(),
+    episodeNumber: 1,
+    title: '第一集',
+    summary: '',
+  });
+  const store = new StoryboardStore(f.dramaStore.subjects.db);
+  const set = await store.db.write(owner, (client) =>
+    store.createVersion(client, owner, episode, null, shots),
+  );
+  return {
+    episode,
+    store,
+    editor: new StoryboardEditor(store),
+    media: new ShotMediaStore(store),
+    set,
+    shots: await store.listShots(f.pool, set.id),
+  };
+}
+
+async function task(id: string) {
+  return (
+    await f.pool.query<Pick<ShotMediaTaskRow, 'state' | 'input' | 'output'>>(
+      'SELECT state,input,output FROM mio_drama_tasks WHERE id=$1',
+      [id],
+    )
+  ).rows[0]!;
+}
+
+async function providers(owner: string, modelIds: string[]) {
+  const service = vi.mocked(Providers.createProviderService).mock.results.at(-1)!
+    .value as ReturnType<typeof Providers.createProviderService>;
+  const actor = { userId: owner, sessionId: 'shot-media-fixture' };
+  await service.save(actor, 0, 'synthetic-shot-media-key');
+  const transport: ModelTransport = f.providerTransport;
+  vi.mocked(transport).mockResolvedValueOnce(
+    Response.json({ data: modelIds.map((id) => ({ id })) }),
+  );
+  await service.discover(actor);
+  return { service, actor };
+}
+
+it('uses frozen subject, preceding tail and ordered draft images in a batch, and only exposes the saved display prompt', async () => {
+  const owner = f.owner.userId;
+  const p = await project(owner);
+  const subject = await character(owner, p.id);
+  const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'blue' } })
+    .png()
+    .toBuffer();
+  const assets = await Promise.all(
+    ['role', 'tail', 'draft', 'replacement'].map((name) =>
+      f.uploadOriginal(`${name}.png`, 'image/png', png),
+    ),
+  );
+  const [role, tail, draft, replacement] = assets as [string, string, string, string];
+  const original = await f.dramaStore.subjectMedia.add(owner, subject.id, {
+    requestId: randomUUID(),
+    baseRevision: subject.revision,
+    source: 'project_upload',
+    assetId: role,
+  });
+  await f.dramaStore.subjectMedia.primary(owner, subject.id, original.id, original.revision);
+  const s = await storyboard(owner, p.id, [
+    fields(1, { creationForm: { ...emptyCreationForm, lastFrameAssetId: tail } }),
+    fields(2, {
+      description: `@[${subject.id}] 走进房间`,
+      subjectIds: [subject.id],
+      creationForm: { ...emptyCreationForm, references: [{ assetId: draft, mediaType: 'image' }] },
+    }),
+  ]);
+  const [first, second] = s.shots;
+  const finishedCandidate = await s.editor.addCandidate(owner, first!.id, {
+    requestId: randomUUID(),
+    baseRevision: first!.revision,
+    assetId: role,
+    mediaType: 'image',
+    source: 'library_selected',
+  });
+  const final = await s.editor.final(owner, first!.id, {
+    requestId: randomUUID(),
+    baseRevision: finishedCandidate.revision,
+    mediaType: 'image',
+    candidateId: finishedCandidate.id,
+  });
+  const models = ['doubao-seedream-4.5', 'gpt-image-2'];
+  const { service, actor } = await providers(owner, models);
+  await service.importRoutes(models.map((id) => findFixtureRoute(id, 'image.generate')));
+  const available = (await service.catalog(actor, 'image')).items;
+  const modelRef = available.find((item) => item.modelId === models[0])!.modelRef;
+  const gpt = available.find((item) => item.modelId === models[1])!.modelRef;
+  const admitted = await s.media.createImages(
+    owner,
+    { episodeId: s.episode.id },
+    {
+      requestId: randomUUID(),
+      baseRevision: (await s.store.current(f.pool, s.episode.id))!.revision,
+      modelRef,
+      parameters: { n: 1 },
+      onlyWithoutFinalImage: true,
+    },
+  );
+  expect((await task(admitted.id)).input.targets).toMatchObject([
+    { shotId: second!.id, parameters: { imageAssetIds: [role, tail, draft] } },
+  ]);
+  const next = await f.dramaStore.subjectMedia.add(owner, subject.id, {
+    requestId: randomUUID(),
+    baseRevision: original.revision + 1,
+    source: 'library_selected',
+    assetId: replacement,
+  });
+  await f.dramaStore.subjectMedia.primary(owner, subject.id, next.id, next.revision);
+  await s.editor.patch(owner, first!.id, {
+    requestId: randomUUID(),
+    baseRevision: final.revision,
+    fields: { creationForm: emptyCreationForm },
+  });
+  const jpeg = await sharp(png).jpeg().toBuffer();
+  f.imageTransport.mockResolvedValueOnce(
+    Response.json({ data: [{ b64_json: jpeg.toString('base64') }] }),
+  );
+  const runner = new ShotMediaRunner(s.media, () => f.images);
+  await vi.waitFor(
+    async () => {
+      await round.call(runner);
+      expect((await task(admitted.id)).state).toBe('succeeded');
+    },
+    { timeout: 7000 },
+  );
+  const providerBody = JSON.parse(String(f.imageTransport.mock.calls.at(-1)![1]?.body));
+  expect(providerBody.prompt).toContain('PRIVATE_FROZEN_STYLE');
+  expect(providerBody.prompt).toContain('阿青 走进房间');
+  expect(providerBody.image).toHaveLength(3);
+  const frozenJob = (
+    await f.pool.query('SELECT command FROM mio_image_jobs WHERE owner_id=$1', [owner])
+  ).rows[0]!.command;
+  expect(frozenJob.input.images.map((item: { assetId: string }) => item.assetId)).toEqual([
+    role,
+    tail,
+    draft,
+  ]);
+  expect(
+    (
+      await f.pool.query('SELECT holder_id FROM mio_asset_holders WHERE holder_id LIKE $1', [
+        `%/task/${admitted.id}`,
+      ])
+    ).rows,
+  ).toEqual([]);
+  const candidate = (
+    await f.pool.query(`SELECT id,display_prompt FROM mio_drama_shot_candidates WHERE shot_id=$1`, [
+      second!.id,
+    ])
+  ).rows[0]!;
+  expect(candidate.display_prompt).toBe('');
+  const result = await f.api(
+    `/api/v1/drama-shots/${second!.id}/generation-history`,
+    undefined,
+    f.owner.cookie,
+  );
+  expect(result.status).toBe(200);
+  const publicHistory = await result.json();
+  expect(publicHistory).toMatchObject({ items: [{ displayPrompt: '' }] });
+  expect(JSON.stringify(publicHistory)).not.toContain('PRIVATE_FROZEN_STYLE');
+
+  const loaded = await s.store.findShot(f.pool, owner, second!.id);
+  await expect(
+    s.media.editImage(owner, loaded.id, {
+      requestId: randomUUID(),
+      baseRevision: loaded.revision,
+      candidateId: candidate.id,
+      mode: 'uploaded',
+      assetId: await f.asset(owner, 'pending'),
+    }),
+  ).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+  const edited = await s.media.editImage(owner, loaded.id, {
+    requestId: randomUUID(),
+    baseRevision: loaded.revision,
+    candidateId: candidate.id,
+    mode: 'model',
+    modelRef: gpt,
+    instruction: '改用蓝色光线',
+    parameters: {},
+  });
+  await vi.waitFor(
+    async () => {
+      await round.call(runner);
+      expect((await task(edited.id)).state).toBe('succeeded');
+    },
+    { timeout: 7000 },
+  );
+  expect(
+    (
+      await f.pool.query(
+        `SELECT display_prompt,producer_kind FROM mio_asset_history WHERE context_id=$1 ORDER BY history_seq`,
+        [loaded.id],
+      )
+    ).rows,
+  ).toEqual([
+    { display_prompt: '', producer_kind: 'image' },
+    { display_prompt: null, producer_kind: 'image' },
+  ]);
+
+  const scene = await s.store.findShot(f.pool, owner, first!.id);
+  const lost = await s.media.createImages(
+    owner,
+    { shotId: scene.id },
+    {
+      requestId: randomUUID(),
+      baseRevision: scene.revision,
+      modelRef: gpt,
+      parameters: { n: 2 },
+    },
+  );
+  const fromProducer = f.images;
+  const interrupted = vi.fn<typeof fromProducer.createBusinessImage>(async (...args) => {
+    await fromProducer.createBusinessImage(...args);
+    throw new Error('lost producer receipt');
+  });
+  const lookup = vi
+    .fn(fromProducer.findImage)
+    .mockRejectedValueOnce(new Error('observation interrupted'));
+  const afterLoss = new ShotMediaRunner(s.media, () => ({
+    createBusinessImage: interrupted,
+    findImage: lookup,
+    getImage: fromProducer.getImage,
+  }));
+  const posts = f.imageTransport.mock.calls.length;
+  const sync = vi.spyOn(s.store, 'syncCandidates');
+  f.imageTransport.mockResolvedValueOnce(
+    Response.json({
+      data: [{ b64_json: png.toString('base64') }, { b64_json: png.toString('base64') }],
+    }),
+  );
+  await round.call(afterLoss);
+  expect((await task(lost.id)).output?.[0]).toMatchObject({ status: 'processing', jobId: null });
+  await vi.waitFor(
+    async () => {
+      await round.call(afterLoss);
+      expect((await task(lost.id)).state).toBe('succeeded');
+    },
+    { timeout: 7000 },
+  );
+  expect(interrupted).toHaveBeenCalledTimes(1);
+  expect(f.imageTransport).toHaveBeenCalledTimes(posts + 1);
+  const candidates = (
+    await f.pool.query<{ id: string; output_index: number }>(
+      'SELECT id,output_index FROM mio_drama_shot_candidates WHERE task_id=$1 ORDER BY output_index',
+      [lost.id],
+    )
+  ).rows;
+  expect(candidates.map(({ output_index }) => output_index)).toEqual([0, 1]);
+  expect((await task(lost.id)).output?.[0]).toMatchObject({
+    candidateIds: candidates.map(({ id }) => id),
+  });
+  expect(sync).toHaveBeenCalledTimes(1);
+  sync.mockRestore();
+});
+
+function audioFixture(service: ReturnType<typeof Providers.createProviderService>) {
+  const bytes = Buffer.from('verified audio fixture');
+  const storage: AssetObjectStore = {
+    ...f.objects,
+    head: async (key) => {
+      const item = f.stored.get(key);
+      if (item === undefined) throw Object.assign(new Error('missing object'), { statusCode: 404 });
+      return { size: item.bytes.length, etag: item.etag, sha256: item.sha256 };
+    },
+    putAudio: async (key, input, format, sha256) => {
+      const etag = randomUUID();
+      f.stored.set(key, { bytes: Buffer.from(input), etag, sha256 });
+      return { key, sizeBytes: input.length, sha256, etag, contentType: `audio/${format}` };
+    },
+  };
+  const media = new AssetStore(f.pool);
+  const submit = vi.fn<typeof submitAudio>(async () => ({ bytes }));
+  const inspect = async (input: AudioInspectionInput) => ({
+    durationMs: 1500,
+    format: 'wav' as const,
+    mimeType: 'audio/wav' as const,
+    codec: 'pcm_s16le',
+    sampleRate: 32000,
+    channels: 1 as const,
+    sizeBytes: input.sizeBytes,
+    sha256: createHash('sha256').update(f.stored.get(input.key)!.bytes).digest('hex'),
+  });
+  const jobs = createAudioJobService(
+    service.audioStore,
+    service,
+    storage,
+    { inspect, close: async () => {} },
+    media,
+    { submit, pollMs: 5 },
+  );
+  const deliver = () =>
+    service.audioStore.assetOutbox.deliver(media.applyAudioAssetEvent.bind(media));
+  return { jobs, submit, deliver };
+}
+
+it('freezes TTS lines and both voices, preserves one native history per clip, and marks a deleted shot on late delivery', async () => {
+  const { userId: owner } = f.other;
+  const rawModel = 'drama-tts-fixture';
+  const { service, actor } = await providers(owner, [rawModel]);
+  await service.importRoutes([makeAudioRouteFixture(rawModel)]);
+  const modelRef = (await service.listAudioModels(actor, 'tts'))[0]!.modelRef;
+  const voiceRows = (
+    await f.pool.query<{ id: string; upstream_id: string }>(
+      `INSERT INTO mio_provider_voices(provider_id,source,upstream_id,name,descriptions,seen_seq)
+     SELECT p.id,'system',v.id,v.id,'[]',1 FROM mio_provider_configs p
+     CROSS JOIN unnest($2::text[]) v(id) WHERE p.owner_id=$1 RETURNING id,upstream_id`,
+      [owner, ['character-voice', 'narrator-voice']],
+    )
+  ).rows;
+  const voices = new Map(voiceRows.map(({ id, upstream_id }) => [upstream_id, id]));
+  const roleVoice = voices.get('character-voice')!,
+    narrator = voices.get('narrator-voice')!;
+  const p = await project(owner, narrator);
+  const subject = await character(owner, p.id, roleVoice);
+  const s = await storyboard(owner, p.id, [
+    fields(1, {
+      dialogues: [
+        { speaker: '阿青', subjectId: subject.id, text: '往前走。' },
+        { speaker: '旁白', text: '已经天亮。' },
+      ],
+    }),
+    fields(2, { dialogues: [{ speaker: '阿青', text: '再见。' }] }),
+  ]);
+  const input = {
+    requestId: randomUUID(),
+    baseRevision: s.set.revision,
+    modelRef,
+    parameters: { pitch: 0 },
+  };
+  const job = await s.media.createAudios(owner, { episodeId: s.episode.id }, input);
+  await f.dramaStore.subjects.patch(owner, subject.id, {
+    baseRevision: subject.revision,
+    voiceRef: null,
+  });
+  await f.dramaStore.projects.patch(owner, p.id, {
+    baseRevision: p.revision,
+    narratorVoiceRef: null,
+  });
+  expect(await s.media.createAudios(owner, { episodeId: s.episode.id }, input)).toMatchObject({
+    id: job.id,
+  });
+  const { jobs, deliver, submit } = audioFixture(service);
+  try {
+    const runner = new ShotMediaRunner(s.media, undefined, () => jobs);
+    const firstInput = (await task(job.id)).input.targets[0]!;
+    if (firstInput.kind !== 'audio') throw new Error('Missing audio plan');
+    await vi.waitFor(async () => {
+      await round.call(runner);
+      expect(await jobs.findBusinessAudio(actor, firstInput.lines[0]!.requestId)).toMatchObject({
+        status: 'ready',
+        historyPublished: false,
+      });
+    });
+    expect(
+      (await f.pool.query('SELECT id FROM mio_drama_shot_audio_clips WHERE project_id=$1', [p.id]))
+        .rows,
+    ).toEqual([]);
+    await vi.waitFor(
+      async () => {
+        await deliver();
+        await round.call(runner);
+        expect((await task(job.id)).output?.[0]).toMatchObject({ status: 'succeeded' });
+      },
+      { timeout: 7000 },
+    );
+    const lateInput = (await task(job.id)).input.targets[1]!;
+    if (lateInput.kind !== 'audio') throw new Error('Missing second audio target');
+    await vi.waitFor(async () => {
+      await round.call(runner);
+      expect(await jobs.findBusinessAudio(actor, lateInput.lines[0]!.requestId)).toMatchObject({
+        status: 'ready',
+        historyPublished: false,
+      });
+    });
+    const late = s.shots[1]!;
+    await s.editor.remove(owner, late.id, late.revision);
+    await deliver();
+    await round.call(runner);
+    expect((await task(job.id)).state).toBe('conflicted');
+    expect(
+      submit.mock.calls.map(([, , command]) => [
+        command.text,
+        command.upstreamVoiceId,
+        command.parameters?.pitch,
+      ]),
+    ).toEqual([
+      ['往前走。', 'character-voice', 0],
+      ['已经天亮。', 'narrator-voice', 0],
+      ['再见。', 'character-voice', 0],
+    ]);
+    const saved = (await s.store.get(owner, s.episode.id)).shots[0]!;
+    expect(saved.audioClips).toMatchObject([
+      { dialogueIndex: 0, voiceRef: roleVoice, transcript: '往前走。', durationMs: 1500 },
+      { dialogueIndex: 1, voiceRef: narrator, transcript: '已经天亮。', durationMs: 1500 },
+    ]);
+    await s.media.removeAudio(owner, saved.id, saved.audioClips[0]!.id, saved.revision);
+    expect(
+      (
+        await f.pool.query('SELECT asset_id FROM mio_asset_holders WHERE holder_id=$1', [
+          `episode/${s.episode.id}/shot-audio/${saved.id}`,
+        ])
+      ).rows,
+    ).toEqual([{ asset_id: saved.audioClips[1]!.assetId }]);
+    expect(
+      (
+        await f.pool.query(
+          `SELECT producer_kind,display_prompt,transcript,source_deleted FROM mio_asset_history WHERE project_id=$1 ORDER BY history_seq`,
+          [p.id],
+        )
+      ).rows,
+    ).toEqual([
+      {
+        producer_kind: 'audio',
+        display_prompt: '往前走。',
+        transcript: '往前走。',
+        source_deleted: false,
+      },
+      {
+        producer_kind: 'audio',
+        display_prompt: '已经天亮。',
+        transcript: '已经天亮。',
+        source_deleted: false,
+      },
+      {
+        producer_kind: 'audio',
+        display_prompt: '再见。',
+        transcript: '再见。',
+        source_deleted: true,
+      },
+    ]);
+  } finally {
+    await jobs.close();
+  }
+});

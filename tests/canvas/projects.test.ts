@@ -1,0 +1,179 @@
+import { randomUUID } from 'node:crypto';
+import { expect, it } from 'vitest';
+import { canvasFixture, document, node } from './fixture.ts';
+
+it('replays project creation, pages privately, and serializes competing saves and archives', async () => {
+  const f = await canvasFixture();
+  const creation = { requestId: randomUUID(), name: '夜景 1' };
+  const [first, retry] = await Promise.all(
+    [1, 2].map(() => f.request('canvas-projects', 'POST', creation)),
+  );
+  expect(first!.status).toBe(201);
+  expect(retry!.status).toBe(201);
+  const project = await first!.json();
+  expect(await retry!.json()).toEqual(project);
+  const conflict = await f.request('canvas-projects', 'POST', { ...creation, name: '另一个' });
+  expect(conflict.status).toBe(409);
+  expect((await conflict.json()).error.code).toBe('REQUEST_CONFLICT');
+
+  const { projectId, firstCanvasId } = project;
+  const projectPath = 'canvas-projects/' + projectId;
+  expect(await (await f.request(projectPath)).json()).toMatchObject({
+    defaultCanvasId: firstCanvasId,
+  });
+  const firstPath = 'canvases/' + firstCanvasId;
+  expect(await (await f.request(firstPath)).json()).toMatchObject({
+    id: firstCanvasId,
+    projectId,
+    title: '画布1',
+    revision: 0,
+    document: document(),
+    nodeStates: [],
+  });
+  const renamed = await f.request(projectPath, 'PATCH', {
+    requestId: randomUUID(),
+    name: '夜景 2',
+  });
+  expect(await renamed.json()).toMatchObject({ name: '夜景 2' });
+  await f.project('夜景 3');
+  await f.project('别的项目');
+  const page1 = await (await f.request('canvas-projects?q=夜景&limit=1')).json();
+  expect(page1.items.map((item: { name: string }) => item.name)).toEqual(['夜景 3']);
+  const next = 'canvas-projects?q=夜景&limit=1&cursor=' + page1.nextCursor;
+  const page2 = await (await f.request(next)).json();
+  expect(page2.items.map((item: { name: string }) => item.name)).toEqual(['夜景 2']);
+  expect(page2.nextCursor).toBeNull();
+  expect((await f.request(next, 'GET', undefined, 'bob')).status).toBe(400);
+  expect((await f.request(next.replace('夜景', '别的'), 'GET')).status).toBe(400);
+  expect((await f.request(projectPath, 'GET', undefined, 'bob')).status).toBe(404);
+  expect((await f.request(firstPath, 'GET', undefined, 'bob')).status).toBe(404);
+  expect((await f.request(firstPath, 'GET', undefined, 'anonymous')).status).toBe(401);
+  expect(
+    (
+      await f.request(
+        firstPath,
+        'PATCH',
+        { requestId: randomUUID(), baseRevision: 0, title: '坏' },
+        'alice',
+        'https://bad.invalid',
+      )
+    ).status,
+  ).toBe(403);
+
+  const second = await f.request('canvases', 'POST', {
+    requestId: randomUUID(),
+    projectId,
+    title: '画布2',
+  });
+  const { canvasId: secondCanvasId } = await second.json();
+  expect(second.status).toBe(201);
+  const list = 'canvases?projectId=' + projectId + '&limit=1';
+  const canvases = await (await f.request(list)).json();
+  expect(canvases.items[0].id).toBe(firstCanvasId);
+  expect(
+    (await (await f.request(list + '&cursor=' + canvases.nextCursor)).json()).items[0].id,
+  ).toBe(secondCanvasId);
+  expect((await f.request(list, 'GET', undefined, 'bob')).status).toBe(404);
+
+  const draw = {
+    ...document([
+      {
+        id: 'group-1',
+        type: 'canvasGroup',
+        x: -2,
+        y: 0,
+        props: { groupWidth: 240, groupHeight: 120 },
+      },
+      node('n-text', 'text', { parentId: 'group-1', label: '标题' }),
+      node('n-image', 'image', { textSourceIds: ['n-text'] }),
+    ]),
+    viewport: { x: -17, y: 8, zoom: 0.5 },
+    businessBindings: [
+      { id: 'edge', fromId: 'n-text', toId: 'n-image', role: 'prompt', enabled: true, order: 0 },
+    ],
+  };
+  const commits = ['提交 A', '提交 B'].map((title) => ({
+    requestId: randomUUID(),
+    baseRevision: 0,
+    title,
+    document: draw,
+  }));
+  const writes = await Promise.all(commits.map((body) => f.request(firstPath, 'PATCH', body)));
+  const success = writes.findIndex((response) => response.ok);
+  expect(writes.map((response) => response.status).sort()).toEqual([200, 409]);
+  const snapshot = await writes[success]!.json();
+  expect(snapshot.revision).toBe(1);
+  expect(await (await f.request(firstPath, 'PATCH', commits[success])).json()).toEqual(snapshot);
+  expect(await (await f.request(firstPath)).json()).toMatchObject({
+    title: snapshot.title,
+    revision: 1,
+    document: draw,
+  });
+
+  const archives = await Promise.all(
+    [firstCanvasId, secondCanvasId].map((id) =>
+      f.request('canvases/' + id, 'DELETE', { requestId: randomUUID() }),
+    ),
+  );
+  expect(archives.map((response) => response.status).sort()).toEqual([200, 409]);
+  expect(await (await archives.find((response) => !response.ok)!.json()).error.code).toBe(
+    'LAST_ACTIVE_CANVAS',
+  );
+  const only = (await (await f.request(list)).json()).items[0].id;
+  expect(only).toBe(archives[0]!.ok ? secondCanvasId : firstCanvasId);
+  expect(await (await f.request(projectPath)).json()).toMatchObject({ defaultCanvasId: only });
+  const archived = await f.request(projectPath, 'DELETE', { requestId: randomUUID() });
+  expect(archived.status).toBe(200);
+  expect(await (await f.request(list)).json()).toEqual({ items: [], nextCursor: null });
+  expect(await (await f.request(firstPath)).json()).toMatchObject({
+    document: draw,
+    archivedAt: expect.any(String),
+  });
+  expect(
+    (await f.request('canvases', 'POST', { requestId: randomUUID(), projectId, title: '已封存' }))
+      .status,
+  ).toBe(409);
+});
+
+it('applies the 2 MiB body limit only to canvas patches and rejects old write fields', async () => {
+  const f = await canvasFixture();
+  const project = await f.project();
+  const path = 'canvases/' + project.firstCanvasId;
+  const doc = (count: number) => document([node('n-text', 'text', { prompt: 'a'.repeat(count) })]);
+  expect(
+    (
+      await f.request(path, 'PATCH', {
+        requestId: randomUUID(),
+        base_revision: 0,
+        document: document(),
+      })
+    ).status,
+  ).toBe(400);
+  expect(
+    (
+      await f.request(path, 'PATCH', {
+        requestId: randomUUID(),
+        baseRevision: 0,
+        document: doc(2 * 1024 * 1024),
+      })
+    ).status,
+  ).toBe(413);
+  expect(
+    (
+      await f.request(path, 'PATCH', {
+        requestId: randomUUID(),
+        baseRevision: 0,
+        document: doc(9000),
+      })
+    ).status,
+  ).toBe(200);
+  expect(
+    (
+      await f.request(path + '/nodes/n-text/results', 'POST', {
+        requestId: randomUUID(),
+        expectedOutputVersion: 0,
+        text: 'a'.repeat(9000),
+      })
+    ).status,
+  ).toBe(413);
+});

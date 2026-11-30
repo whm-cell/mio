@@ -1,0 +1,586 @@
+import { createHash, randomUUID } from 'node:crypto';
+import sharp from 'sharp';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { AssetStore } from '../../src/assets/store.ts';
+import { KLING_OMNI_MODEL } from '../../src/generations/video/driver-capabilities.ts';
+import type { ShotVideoTaskRow } from '../../src/drama/shot-video-contracts.ts';
+import { syncShotAudio } from '../../src/drama/shot-media.ts';
+import { emptyCreationForm } from '../../src/drama/storyboard-contracts.ts';
+import type { ShotFields } from '../../src/drama/storyboard-contracts.ts';
+import { dramaFixture } from './fixture.ts';
+import {
+  storyboardHeaders,
+  storyboardShotRow,
+  storyboardWorkbook,
+} from './import-formats-fixture.ts';
+import { nativeShotVideoFixture } from './shot-video-generation-fixture.ts';
+
+type Native = Awaited<ReturnType<typeof nativeShotVideoFixture>>;
+type PublicTask = Pick<ShotVideoTaskRow, 'id' | 'projectId' | 'state' | 'output'>;
+let f: Awaited<ReturnType<typeof dramaFixture>>;
+beforeEach(async () => {
+  f = await dramaFixture({ imports: true, materials: true });
+}, 45000);
+afterEach(async () => f?.close());
+
+const shotPath = (id: string) => `/api/v1/drama-shots/${id}`;
+const episodePath = (id: string) => `/api/v1/drama-episodes/${id}`;
+
+async function scene(v: Native, shots: (projectId: string) => Promise<ShotFields[]>) {
+  const { userId } = v.actor;
+  const p = await f.dramaStore.projects.create(userId, {
+    requestId: randomUUID(),
+    name: '镜头视频',
+    description: '',
+    coverAssetId: null,
+    narratorVoiceRef: null,
+    aspectRatio: '16:9',
+    creationMode: 'dialogue',
+    visualStyle: 'PRIVATE_STYLE_FROZEN',
+    language: 'zh',
+    notes: '',
+  });
+  const episode = await f.dramaStore.episodes.create(userId, p.id, {
+    requestId: randomUUID(),
+    episodeNumber: 1,
+    title: '第一集',
+    summary: '',
+  });
+  const board = f.dramaStore.storyboards;
+  const fields = await shots(p.id);
+  const set = await board.db.write(userId, (client) =>
+    board.createVersion(client, userId, episode, null, fields),
+  );
+  return { p, episode, set, shots: await board.listShots(f.pool, set.id) };
+}
+
+function shotFields(shotNumber: number, fields: Partial<ShotFields> = {}): ShotFields {
+  return {
+    shotNumber,
+    description: '人物缓缓进入室内。',
+    framing: '中景',
+    cameraMotion: '固定机位',
+    angle: '平视拍摄',
+    composition: '中心构图',
+    lighting: '',
+    ambientSound: '',
+    durationSeconds: 4,
+    dialogues: [],
+    imagePrompt: '',
+    videoPrompt: '',
+    subjectIds: [],
+    creationForm: emptyCreationForm,
+    ...fields,
+  };
+}
+
+async function existingSpeech(ownerId: string, label: string) {
+  const assetId = randomUUID();
+  const key = `mio/raw/${assetId}/${randomUUID()}`;
+  const bytes = Buffer.concat([Buffer.from('RIFF\x20\x00\x00\x00WAVE'), Buffer.from(label)]);
+  const etag = randomUUID();
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  f.stored.set(key, { bytes, etag, sha256 });
+  const assets = new AssetStore(f.pool);
+  await assets.publishAudio({
+    assetId,
+    ownerId,
+    key,
+    etag,
+    sizeBytes: bytes.length,
+    contentType: 'audio/wav',
+    filename: `${label}.wav`,
+  });
+  return assetId;
+}
+
+async function status(v: Native, task: PublicTask) {
+  const response = await f.api(
+    `/api/v1/drama-projects/${task.projectId}/tasks/${task.id}`,
+    undefined,
+    v.owner.cookie,
+  );
+  expect(response.status, await response.clone().text()).toBe(200);
+  return response.json() as Promise<PublicTask>;
+}
+
+it('freezes suitable references, verifies certified material before admission and projects no private speech or identifiers', async () => {
+  const v = await nativeShotVideoFixture(f);
+  try {
+    const { userId } = v.actor;
+    const materialId = await v.material();
+    const voiceRef = await v.voice();
+    const oldVoice = await v.voice();
+    const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'yellow' } })
+      .png()
+      .toBuffer();
+    const [draft, propImage, matched, changedVoice, changedText] = await Promise.all([
+      f.uploadOriginal('draft.png', 'image/png', png, v.owner),
+      f.uploadOriginal('prop.png', 'image/png', png, v.owner),
+      existingSpeech(userId, 'current line'),
+      existingSpeech(userId, 'wrong voice'),
+      existingSpeech(userId, 'wrong text'),
+    ]);
+    const line = '这段台词只供上游口型同步。';
+    const { p, shots } = await scene(v, async (projectId) => {
+      const roles = f.dramaStore.subjects;
+      const primary = f.dramaStore.subjectMedia;
+      const role = await roles.create(userId, projectId, {
+        requestId: randomUUID(),
+        name: '阿青',
+        kind: 'character',
+        description: '',
+        attributes: {},
+        displayPrompt: '',
+        generationMode: 'single',
+        voiceRef,
+        materialId,
+      });
+      const prop = await roles.create(userId, projectId, {
+        requestId: randomUUID(),
+        name: '古灯',
+        kind: 'prop',
+        description: '',
+        attributes: {},
+        displayPrompt: '',
+        generationMode: 'single',
+        voiceRef: null,
+        materialId: null,
+      });
+      const candidate = await primary.add(userId, prop.id, {
+        requestId: randomUUID(),
+        baseRevision: prop.revision,
+        source: 'project_upload',
+        assetId: propImage!,
+      });
+      await primary.primary(userId, prop.id, candidate.id, candidate.revision);
+      return [
+        shotFields(1, {
+          description: `@[${role.id}] 提着 @[${prop.id}] 进门`,
+          subjectIds: [role.id, prop.id],
+          dialogues: [{ speaker: role.name, subjectId: role.id, text: line }],
+          creationForm: {
+            ...emptyCreationForm,
+            references: [{ assetId: draft!, mediaType: 'image', role: '场景参考' }],
+          },
+        }),
+      ];
+    });
+    const shot = shots[0]!;
+    const roleId = shot.dialogues[0]!.subjectId!;
+    await f.dramaStore.storyboards.db.write(userId, async (client) => {
+      await client.query(
+        `INSERT INTO mio_drama_shot_audio_clips(owner_id,project_id,shot_id,asset_id,dialogue_index,voice_ref,transcript)
+         SELECT $1,$2,$3,asset_id,0,voice_ref,transcript FROM unnest($4::uuid[],$5::uuid[],$6::text[]) d(asset_id,voice_ref,transcript)`,
+        [
+          userId,
+          p.id,
+          shot.id,
+          [matched, changedVoice, changedText],
+          [voiceRef, oldVoice, voiceRef],
+          [line, line, '以前的台词'],
+        ],
+      );
+      await syncShotAudio(client, userId, shot);
+    });
+    const request = {
+      requestId: randomUUID(),
+      baseRevision: shot.revision,
+      modelRef: v.modelRef,
+      expectedCapabilitiesVersion: v.capabilitiesVersion,
+      parameters: { mode: 'full', durationSeconds: 4, generateAudio: false },
+    };
+    const submit = () => f.api(shotPath(shot.id) + '/video-generations', request, v.owner.cookie);
+    v.materialState.status = 'Failed';
+    const expired = await submit();
+    expect(expired.status, await expired.clone().text()).toBe(409);
+    expect(await expired.json()).toMatchObject({ error: { code: 'MATERIAL_NOT_ACTIVE' } });
+    v.materialState.status = 'Active';
+    v.materialState.offline = true;
+    const offline = await submit();
+    expect(offline.status, await offline.clone().text()).toBe(503);
+    expect(await offline.json()).toMatchObject({
+      error: { code: 'MATERIAL_VERIFICATION_UNAVAILABLE' },
+    });
+    expect(v.submissions).toEqual([]);
+    v.materialState.offline = false;
+    v.reads.length = 0;
+    const response = await submit();
+    expect(response.status, await response.clone().text()).toBe(202);
+    const admitted = (await response.json()) as PublicTask;
+    expect(v.reads).toEqual(['GetAssetGroup', 'GetAsset']);
+    expect(await (await submit()).json()).toMatchObject({ id: admitted.id });
+    expect(v.reads).toEqual(['GetAssetGroup', 'GetAsset']);
+    const references = await f.pool.query(
+      'SELECT state,request_id FROM mio_material_references WHERE owner_id=$1',
+      [userId],
+    );
+    expect(references.rows).toMatchObject([{ state: 'reserved', request_id: expect.any(String) }]);
+    const deleteMaterial = () =>
+      f.api(
+        `/api/v1/materials/items/${materialId}/delete`,
+        {
+          requestId: randomUUID(),
+          revision: 1,
+          scope: 'local',
+        },
+        v.owner.cookie,
+      );
+    const busy = await deleteMaterial();
+    expect(busy.status, await busy.clone().text()).toBe(409);
+    expect(await busy.json()).toMatchObject({ error: { code: 'RESOURCE_IN_USE' } });
+    const role = await f.dramaStore.subjects.get(userId, roleId);
+    await f.dramaStore.subjects.patch(userId, roleId, {
+      baseRevision: role.revision,
+      voiceRef: null,
+      materialId: null,
+    });
+    let finished: PublicTask = admitted;
+    await vi.waitFor(async () => {
+      await v.advance();
+      finished = await status(v, admitted);
+      expect(finished.state).toBe('succeeded');
+    });
+    expect(v.submissions).toHaveLength(1);
+    expect(v.submissions[0]).toMatchObject({
+      generate_audio: false,
+      content: [
+        { type: 'text', text: expect.stringContaining(line) },
+        {
+          type: 'image_url',
+          image_url: { url: expect.stringContaining(draft!) },
+          role: 'reference_image',
+        },
+        {
+          type: 'image_url',
+          image_url: { url: 'asset://' + v.supplierAssetId },
+          role: 'reference_image',
+        },
+        {
+          type: 'image_url',
+          image_url: { url: expect.stringContaining(propImage!) },
+          role: 'reference_image',
+        },
+        {
+          type: 'audio_url',
+          audio_url: { url: expect.stringContaining(matched!) },
+          role: 'reference_audio',
+        },
+      ],
+    });
+    const job = await v.native.get(v.actor, finished.output[0]!.jobId!);
+    expect(job.requestId).toBe(references.rows[0]!.request_id);
+    expect(job.effectiveParameters.prompt).toBe('');
+    const history = await (
+      await f.api(shotPath(shot.id) + '/generation-history', undefined, v.owner.cookie)
+    ).json();
+    expect(history).toMatchObject({
+      items: [{ assetId: job.outputs[0]!.assetId, displayPrompt: '' }],
+    });
+    const publicData = JSON.stringify([finished, job, await v.native.list(v.actor, 20), history]);
+    for (const privateValue of [
+      line,
+      'PRIVATE_STYLE_FROZEN',
+      v.supplierAssetId,
+      'asset://',
+      matched!,
+      changedVoice!,
+      changedText!,
+    ])
+      expect(publicData).not.toContain(privateValue);
+    expect(
+      (
+        await f.pool.query(
+          'SELECT producer_kind,business_task_id,display_prompt FROM mio_asset_history WHERE context_id=$1',
+          [shot.id],
+        )
+      ).rows,
+    ).toEqual([{ producer_kind: 'video', business_task_id: job.id, display_prompt: '' }]);
+    const candidate = await f.pool.query(
+      'SELECT source,display_prompt,asset_id FROM mio_drama_shot_candidates WHERE shot_id=$1',
+      [shot.id],
+    );
+    expect(candidate.rows).toEqual([
+      { source: 'generated', display_prompt: '', asset_id: job.outputs[0]!.assetId },
+    ]);
+    expect(
+      (
+        await f.pool.query(
+          "SELECT request_id FROM mio_material_references WHERE owner_id=$1 AND state IN ('reserved','attached')",
+          [userId],
+        )
+      ).rows,
+    ).toEqual([]);
+    const removed = await deleteMaterial();
+    expect(removed.status, await removed.clone().text()).toBe(200);
+    expect(await removed.json()).toMatchObject({ material: { state: 'deleted' } });
+    const resolved = await f.api(
+      '/api/v1/assets/resolve',
+      {
+        assetIds: [job.outputs[0]!.assetId],
+        dramaProjectId: p.id,
+      },
+      v.owner.cookie,
+    );
+    expect(await resolved.json()).toMatchObject({
+      assets: [{ available: true, assetId: job.outputs[0]!.assetId }],
+    });
+  } finally {
+    await v.close();
+  }
+});
+
+it('skips video finals, retains partial batch results and never re-submits an unknown native request', async () => {
+  const v = await nativeShotVideoFixture(f);
+  try {
+    const { userId } = v.actor;
+    const { episode, shots } = await scene(v, async () =>
+      [1, 2, 3, 4].map((number) => shotFields(number, { videoPrompt: `镜头 ${number}` })),
+    );
+    const first = shots[0]!;
+    const video = await f.uploadOriginal(
+      'selected.mp4',
+      'video/mp4',
+      Buffer.from('fixture already selected video'),
+      v.owner,
+    );
+    const editor = f.dramaStore.storyboardEditor;
+    const candidate = await editor.addCandidate(userId, first.id, {
+      requestId: randomUUID(),
+      baseRevision: first.revision,
+      assetId: video,
+      mediaType: 'video',
+      source: 'project_upload',
+    });
+    await editor.final(userId, first.id, {
+      requestId: randomUUID(),
+      baseRevision: candidate.revision,
+      candidateId: candidate.id,
+      mediaType: 'video',
+    });
+    const request = {
+      requestId: randomUUID(),
+      baseRevision: (await f.dramaStore.storyboards.current(f.pool, episode.id))!.revision,
+      modelRef: v.modelRef,
+      expectedCapabilitiesVersion: v.capabilitiesVersion,
+      onlyWithoutFinalVideo: true,
+      parameters: { mode: 'text_to_video', durationSeconds: 4 },
+    };
+    const route = episodePath(episode.id) + '/video-generations';
+    const admitted = await f.api(route, request, v.owner.cookie);
+    expect(admitted.status, await admitted.clone().text()).toBe(202);
+    const task = (await admitted.json()) as PublicTask;
+    v.responses.push('succeeded', 'failed', 'unknown');
+    let final = task;
+    await vi.waitFor(async () => {
+      await v.advance();
+      final = await status(v, task);
+      expect(final.state).toBe('unknown');
+    });
+    expect(final.output).toMatchObject([
+      { shotId: shots[1]!.id, status: 'succeeded', candidateIds: [expect.any(String)] },
+      { shotId: shots[2]!.id, status: 'failed', errorCode: 'VIDEO_UPSTREAM_FAILED' },
+      { shotId: shots[3]!.id, status: 'unknown', errorCode: 'VIDEO_SUBMISSION_UNKNOWN' },
+    ]);
+    expect(await (await f.api(route, request, v.owner.cookie)).json()).toMatchObject({
+      id: task.id,
+    });
+    await v.advance();
+    await v.advance();
+    expect(v.submissions).toHaveLength(3);
+    expect(
+      (
+        await f.pool.query('SELECT context_id FROM mio_asset_history WHERE project_id=$1', [
+          task.projectId,
+        ])
+      ).rows,
+    ).toEqual([{ context_id: shots[1]!.id }]);
+
+    const removed = shots[2]!;
+    const accepted = await f.api(
+      shotPath(removed.id) + '/video-generations',
+      {
+        requestId: randomUUID(),
+        baseRevision: removed.revision,
+        modelRef: v.modelRef,
+        expectedCapabilitiesVersion: v.capabilitiesVersion,
+        parameters: { mode: 'text_to_video' },
+      },
+      v.owner.cookie,
+    );
+    expect(accepted.status, await accepted.clone().text()).toBe(202);
+    const late = (await accepted.json()) as PublicTask;
+    await v.advance();
+    const active = await status(v, late);
+    expect((await v.native.get(v.actor, active.output[0]!.jobId!)).state).toBe('submitted');
+    await editor.remove(userId, removed.id, removed.revision);
+    await v.advance();
+    expect(await status(v, late)).toMatchObject({
+      state: 'conflicted',
+      output: [{ candidateIds: [] }],
+    });
+    expect(
+      (
+        await f.pool.query('SELECT source_deleted FROM mio_asset_history WHERE context_id=$1', [
+          removed.id,
+        ])
+      ).rows,
+    ).toEqual([{ source_deleted: true }]);
+    expect(v.submissions).toHaveLength(4);
+  } finally {
+    await v.close();
+  }
+});
+
+it.each([
+  'unchanged',
+  'candidate-removed',
+  'shot-removed',
+  'project-archived',
+  'version-switched',
+] as const)(
+  'observes explicit recovery of missing output indexes when the target is %s',
+  async (mutation) => {
+    const v = await nativeShotVideoFixture(f, { modelId: KLING_OMNI_MODEL, outputCount: 2 });
+    const own = (path: string, body?: unknown, method?: string) =>
+      f.api(path, body, v.owner.cookie, method);
+    try {
+      const {
+        p,
+        episode,
+        shots: [shot],
+      } = await scene(v, async () => [shotFields(1, { videoPrompt: '小舟靠岸' })]);
+      const path = shotPath(shot!.id);
+      v.failedOutputs.add(0);
+      const admitted = await own(path + '/video-generations', {
+        requestId: randomUUID(),
+        baseRevision: shot!.revision,
+        modelRef: v.modelRef,
+        expectedCapabilitiesVersion: v.capabilitiesVersion,
+        parameters: { mode: 'text_to_video' },
+      });
+      expect(admitted.status, await admitted.clone().text()).toBe(202);
+      const task = (await admitted.json()) as PublicTask;
+      await vi.waitFor(
+        async () => {
+          await v.advance();
+          expect(await status(v, task)).toMatchObject({
+            state: 'failed',
+            output: [{ jobId: expect.any(String), candidateIds: [expect.any(String)] }],
+          });
+        },
+        { timeout: 7000 },
+      );
+      const partial = await status(v, task);
+      const { jobId, candidateIds } = partial.output[0]!;
+      expect(JSON.stringify(partial)).not.toContain('observedIndexes');
+      expect(await v.native.get(v.actor, jobId!)).toMatchObject({
+        state: 'partial',
+        recovery: { available: true },
+      });
+      const candidates = (await (await own(path + '/candidates')).json()) as {
+        revision: number;
+        items: { id: string; outputIndex: number }[];
+      };
+      expect(candidates.items).toEqual([
+        expect.objectContaining({ id: candidateIds[0], outputIndex: 1 }),
+      ]);
+      const before = candidates.revision;
+      await v.runner.round();
+      expect(await status(v, task)).toEqual(partial);
+      if (mutation === 'candidate-removed')
+        expect(
+          (await own(path + '/candidates/' + candidateIds[0], { baseRevision: before }, 'DELETE'))
+            .status,
+        ).toBe(200);
+      if (mutation === 'shot-removed')
+        expect((await own(path, { baseRevision: before }, 'DELETE')).status).toBe(200);
+      if (mutation === 'project-archived')
+        expect(
+          (await own('/api/v1/drama-projects/' + p.id, { baseRevision: p.revision }, 'DELETE'))
+            .status,
+        ).toBe(200);
+
+      if (mutation === 'version-switched') {
+        const boardPath = episodePath(episode.id) + '/storyboard';
+        const current = (await (await own(boardPath)).json()) as { set: { revision: number } };
+        const assetId = await f.uploadOriginal(
+          '新分镜.xlsx',
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          storyboardWorkbook([{ name: '01.新分镜', rows: [storyboardHeaders, storyboardShotRow] }]),
+          v.owner,
+        );
+        const replacement = await own(boardPath + '/imports', {
+          requestId: randomUUID(),
+          baseSetRevision: current.set.revision,
+          assetId,
+        });
+        expect(replacement.status, await replacement.clone().text()).toBe(201);
+      }
+
+      v.failedOutputs.clear();
+      await v.native.recover(v.actor, jobId!);
+      await v.runner.round();
+      expect((await status(v, task)).state).toBe('running');
+      await vi.waitFor(
+        async () => {
+          await v.advance();
+          expect((await status(v, task)).state).toBe(
+            mutation === 'unchanged' ? 'succeeded' : 'conflicted',
+          );
+        },
+        { timeout: 7000 },
+      );
+      const final = await status(v, task);
+      expect(v.submissions).toHaveLength(1);
+      expect(final.output[0]?.jobId).toBe(jobId);
+      expect(await v.native.get(v.actor, jobId!)).toMatchObject({
+        state: 'completed',
+        outputs: [
+          { index: 0, status: 'registered' },
+          { index: 1, status: 'registered' },
+        ],
+      });
+      const retained = (
+        await f.pool.query<{ id: string; output_index: number }>(
+          'SELECT id,output_index FROM mio_drama_shot_candidates WHERE task_id=$1 ORDER BY output_index',
+          [task.id],
+        )
+      ).rows;
+      if (mutation === 'unchanged') {
+        expect(retained).toEqual([
+          { id: expect.any(String), output_index: 0 },
+          { id: candidateIds[0], output_index: 1 },
+        ]);
+        expect(final.output[0]?.candidateIds).toEqual(retained.map(({ id }) => id));
+        expect(await (await own(path + '/candidates')).json()).toMatchObject({
+          revision: before + 1,
+        });
+      } else {
+        expect(final.output[0]?.candidateIds).toEqual(candidateIds);
+        expect(retained).toEqual(
+          mutation === 'project-archived' || mutation === 'version-switched'
+            ? [{ id: candidateIds[0], output_index: 1 }]
+            : [],
+        );
+      }
+      const history = (
+        await f.pool.query(
+          'SELECT output_index,source_deleted FROM mio_asset_history WHERE context_id=$1 ORDER BY output_index',
+          [shot!.id],
+        )
+      ).rows;
+      expect(history).toEqual(
+        [0, 1].map((output_index) => ({
+          output_index,
+          source_deleted: mutation === 'shot-removed',
+        })),
+      );
+      await v.runner.round();
+      expect(await status(v, task)).toEqual(final);
+    } finally {
+      await v.close();
+    }
+  },
+  30_000,
+);

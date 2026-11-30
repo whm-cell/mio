@@ -1,4 +1,6 @@
 import {
+  SEEDANCE_ARK_V2_MODEL_IDS,
+  SEEDANCE_ARK_V25_MODEL_ID,
   VIDEO_DRIVERS,
   VIDEO_MAX_PROMPT_CODEPOINTS,
   VIDEO_MODES,
@@ -47,6 +49,10 @@ const SUBMIT_PATHS: Readonly<Record<VideoDriver, readonly string[]>> = {
 const FRAME_MODES: readonly VideoMode[] = ['text_to_video', 'first_frame', 'start_end'];
 const SUBJECT_MODES: readonly VideoMode[] = ['text_to_video', 'reference_subjects'];
 const KLING_OMNI_MODES: readonly VideoMode[] = [...FRAME_MODES, 'video_ref'];
+const seedanceReferenceModels: ReadonlySet<string> = new Set([
+  ...SEEDANCE_ARK_V2_MODEL_IDS,
+  SEEDANCE_ARK_V25_MODEL_ID,
+]);
 const DRIVER_MODES: Readonly<Record<VideoDriver, readonly VideoMode[]>> = {
   'volcengine-ark-videos': [...FRAME_MODES, 'last_frame', 'full', 'video_ref'],
   'kling-videos': FRAME_MODES,
@@ -274,6 +280,23 @@ export function videoRouteRuntimeAvailable(route: VideoRouteConfig): boolean {
   return (
     VIDEO_RUNTIME_SUPPORTED_DRIVERS.has(route.driver) && route.paramSpec.parameters !== undefined
   );
+}
+
+/** Certified images and dialogue tracks share Seedance's full reference content. */
+export function videoBusinessCapabilities(route: VideoRouteConfig, model: string, mode: VideoMode) {
+  const { parameters, supportedModes } = route.paramSpec;
+  const fullSeedance =
+    route.driver === 'volcengine-ark-videos' &&
+    route.vendor === 'volcengine' &&
+    seedanceReferenceModels.has(model) &&
+    mode === 'full' &&
+    supportedModes.includes(mode) &&
+    parameters !== undefined &&
+    parameters.maxInputs > 0;
+  return {
+    certifiedImages: fullSeedance && parameters.maxImages > 0,
+    referenceAudio: fullSeedance && parameters.maxAudios > 0 && parameters.generateAudio,
+  };
 }
 
 /** Project verified route options while preserving whether each mode has a full declaration. */

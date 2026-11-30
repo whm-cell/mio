@@ -165,7 +165,12 @@ it('migrates pre-truncation receipts in place without deriving a terminal marker
     );
     expect(migrated.rows).toEqual(
       old.rows.map(({ original }) => ({
-        original: { ...original, truncation_reason: null, audio_context: null },
+        original: {
+          ...original,
+          truncation_reason: null,
+          audio_context: null,
+          input_message_id: null,
+        },
       })),
     );
     store = await createConversationStore(database.url);

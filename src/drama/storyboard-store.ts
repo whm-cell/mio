@@ -1,0 +1,292 @@
+import type { PoolClient } from 'pg';
+import { createId } from '@mio/foundation/identifiers';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { DramaError } from './contracts.ts';
+import type { EpisodeRow } from './contracts.ts';
+import type { DramaDatabase } from './database.ts';
+import type {
+  ShotAudioClipRow,
+  ShotCandidateRow,
+  ShotContext,
+  ShotFields,
+  ShotRow,
+  StoryboardSetRow,
+} from './storyboard-contracts.ts';
+import {
+  insertShotRows,
+  insertStoryboardSets,
+  shotSelect,
+  storyboardSetColumns,
+  touchStoryboardSet,
+  writeShotFields,
+} from './storyboard-persistence.ts';
+import type { ShotIdentity } from './storyboard-references.ts';
+import { syncCreationForm } from './storyboard-references.ts';
+import { syncDramaReferences } from './references.ts';
+
+export const shotCandidateColumns = `id,shot_id AS "shotId",asset_id AS "assetId",
+  media_type AS "mediaType",source,display_prompt AS "displayPrompt",task_id AS "taskId",output_index AS "outputIndex"`;
+export const shotAudioColumns = `id,shot_id AS "shotId",asset_id AS "assetId",task_id AS "taskId",
+  output_index AS "outputIndex",dialogue_index AS "dialogueIndex",voice_ref AS "voiceRef",
+  transcript,duration_ms AS "durationMs"`;
+
+type Query = Pick<PoolClient, 'query'>;
+
+export class StoryboardStore {
+  readonly db: DramaDatabase;
+
+  constructor(db: DramaDatabase) {
+    this.db = db;
+  }
+
+  async current(client: Query, episodeId: string): Promise<StoryboardSetRow | null> {
+    return (
+      (
+        await client.query<StoryboardSetRow>(
+          `SELECT ${storyboardSetColumns} FROM mio_drama_storyboard_sets WHERE episode_id=$1 AND is_current`,
+          [episodeId],
+        )
+      ).rows[0] ?? null
+    );
+  }
+
+  async listShots(client: Query, setId: string): Promise<ShotRow[]> {
+    return (
+      await client.query<ShotRow>(`${shotSelect} WHERE s.set_id=$1 ORDER BY s.sort_order`, [setId])
+    ).rows;
+  }
+
+  async taskSnapshot(client: PoolClient, ownerId: string, episodeId: string) {
+    const episode = await this.db.findEpisode(client, ownerId, episodeId, true);
+    if (episode === undefined) return null;
+    const project = await this.db.project(client, ownerId, episode.projectId);
+    const current = await this.current(client, episode.id);
+    return {
+      episode,
+      project,
+      current:
+        current === null ? null : { ...current, shots: await this.listShots(client, current.id) },
+    };
+  }
+
+  async findShot(client: Query, ownerId: string, id: string): Promise<ShotRow> {
+    const shot = (
+      await client.query<ShotRow>(`${shotSelect} WHERE s.owner_id=$1 AND s.id=$2`, [ownerId, id])
+    ).rows[0];
+    if (shot === undefined) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'SHOT_NOT_FOUND');
+    return shot;
+  }
+
+  async loadShot(client: PoolClient, ownerId: string, id: string): Promise<ShotContext> {
+    const shot = await this.findShot(client, ownerId, id);
+    const episode = (await this.db.findEpisode(client, ownerId, shot.episodeId, true))!;
+    const project = await this.db.project(client, ownerId, shot.projectId, true);
+    const set = await this.current(client, episode.id);
+    if (set?.id !== shot.setId)
+      throw new DramaError(HTTP_STATUS.CONFLICT, 'STORYBOARD_NOT_CURRENT');
+    return { project, episode, set, shot };
+  }
+
+  async get(ownerId: string, episodeId: string) {
+    return this.db.read(async (client) => {
+      const episode = await this.db.findEpisode(client, ownerId, episodeId);
+      if (episode === undefined) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'EPISODE_NOT_FOUND');
+      const set = await this.current(client, episode.id);
+      return {
+        set,
+        shots:
+          set === null ? [] : await this.shotViews(client, await this.listShots(client, set.id)),
+      };
+    });
+  }
+
+  versions(ownerId: string, episodeId: string) {
+    return this.db.read(async (client) => {
+      if ((await this.db.findEpisode(client, ownerId, episodeId)) === undefined)
+        throw new DramaError(HTTP_STATUS.NOT_FOUND, 'EPISODE_NOT_FOUND');
+      return {
+        items: (
+          await client.query<StoryboardSetRow>(
+            `SELECT ${storyboardSetColumns} FROM mio_drama_storyboard_sets
+            WHERE owner_id=$1 AND episode_id=$2 ORDER BY version DESC`,
+            [ownerId, episodeId],
+          )
+        ).rows,
+      };
+    });
+  }
+
+  async shotViews(client: Query, shots: readonly ShotRow[]) {
+    if (shots.length === 0) return [];
+    const finals = shots.flatMap(({ finalImageCandidateId, finalVideoCandidateId }) =>
+      [finalImageCandidateId, finalVideoCandidateId].filter((id) => id !== null),
+    );
+    const candidates = (
+      await client.query<ShotCandidateRow>(
+        `SELECT ${shotCandidateColumns} FROM mio_drama_shot_candidates WHERE id=ANY($1::uuid[])`,
+        [finals],
+      )
+    ).rows;
+    const assets = new Map(candidates.map(({ id, assetId }) => [id, assetId]));
+    const clips = (
+      await client.query<ShotAudioClipRow>(
+        `SELECT ${shotAudioColumns} FROM mio_drama_shot_audio_clips
+        WHERE shot_id=ANY($1::uuid[]) ORDER BY shot_id,dialogue_index,id`,
+        [shots.map(({ id }) => id)],
+      )
+    ).rows;
+    const audio = Map.groupBy(clips, (clip) => clip.shotId);
+    return shots.map((shot) => ({
+      ...shot,
+      finalImageAssetId: assets.get(shot.finalImageCandidateId ?? '') ?? null,
+      finalVideoAssetId: assets.get(shot.finalVideoCandidateId ?? '') ?? null,
+      audioClips: audio.get(shot.id) ?? [],
+    }));
+  }
+
+  async createVersion(
+    client: PoolClient,
+    ownerId: string,
+    episode: EpisodeRow,
+    current: Pick<StoryboardSetRow, 'id' | 'revision'> | null,
+    shots: readonly (Omit<ShotFields, 'creationForm'> &
+      Partial<Pick<ShotFields, 'creationForm'>>)[],
+    sourceId: string | null = null,
+  ): Promise<StoryboardSetRow> {
+    const last = (
+      await client.query<{ version: number }>(
+        'SELECT version FROM mio_drama_storyboard_sets WHERE episode_id=$1 ORDER BY version DESC LIMIT 1',
+        [episode.id],
+      )
+    ).rows[0];
+    if (current !== null)
+      await client.query('UPDATE mio_drama_storyboard_sets SET is_current=false WHERE id=$1', [
+        current.id,
+      ]);
+    const set = (
+      await insertStoryboardSets(client, ownerId, episode.projectId, [
+        {
+          id: createId(),
+          episodeId: episode.id,
+          sourceId,
+          version: (last?.version ?? 0) + 1,
+          revision: (current?.revision ?? 0) + 1,
+        },
+      ])
+    )[0]!;
+    const rows = shots.map((fields, sortOrder) => ({
+      ...fields,
+      id: createId(),
+      setId: set.id,
+      sortOrder,
+    }));
+    await insertShotRows(client, ownerId, episode.projectId, rows);
+    for (const row of rows)
+      if (row.creationForm !== undefined)
+        await syncCreationForm(
+          client,
+          ownerId,
+          {
+            id: row.id,
+            projectId: episode.projectId,
+            episodeId: episode.id,
+            setId: set.id,
+            revision: 1,
+          },
+          row.creationForm,
+        );
+    await client.query(
+      `UPDATE mio_drama_episodes
+      SET status=CASE WHEN status IN ('editing','edited') THEN status ELSE 'storyboarded' END,
+        revision=revision+1 WHERE id=$1`,
+      [episode.id],
+    );
+    return set;
+  }
+
+  async applyTaskChanges(
+    client: PoolClient,
+    ownerId: string,
+    episode: EpisodeRow,
+    current: Pick<StoryboardSetRow, 'id' | 'revision'> & { readonly shots: readonly ShotRow[] },
+    changes: readonly {
+      shotId: string;
+      changes: Partial<Omit<ShotFields, 'creationForm' | 'shotNumber'>>;
+    }[],
+  ): Promise<StoryboardSetRow> {
+    const byId = new Map(current.shots.map((shot) => [shot.id, shot]));
+    const edits = changes.map(({ shotId, changes }) => {
+      const shot = byId.get(shotId);
+      if (shot === undefined || shot.episodeId !== episode.id)
+        throw new DramaError(HTTP_STATUS.NOT_FOUND, 'SHOT_NOT_FOUND');
+      return { ...shot, ...changes };
+    });
+    await writeShotFields(client, ownerId, episode.projectId, edits);
+    return touchStoryboardSet(client, current.id);
+  }
+
+  async touchShot(client: PoolClient, shot: ShotIdentity): Promise<number> {
+    const row = (
+      await client.query<{ revision: number }>(
+        'UPDATE mio_drama_shots SET revision=revision+1 WHERE id=$1 RETURNING revision',
+        [shot.id],
+      )
+    ).rows[0]!;
+    await touchStoryboardSet(client, shot.setId);
+    return row.revision;
+  }
+
+  async appendCandidate(
+    client: PoolClient,
+    ownerId: string,
+    shot: ShotIdentity,
+    input: Omit<ShotCandidateRow, 'id' | 'shotId'>,
+  ): Promise<ShotCandidateRow> {
+    return (await this.appendCandidates(client, ownerId, shot, [input]))[0]!;
+  }
+
+  async appendCandidates(
+    client: PoolClient,
+    ownerId: string,
+    shot: ShotIdentity,
+    inputs: readonly Omit<ShotCandidateRow, 'id' | 'shotId'>[],
+  ): Promise<ShotCandidateRow[]> {
+    if (inputs.length === 0) return [];
+    const drafts = inputs.map((input) => ({ ...input, id: createId() }));
+    const saved = (
+      await client.query<ShotCandidateRow>(
+        `INSERT INTO mio_drama_shot_candidates(id,owner_id,project_id,shot_id,asset_id,media_type,
+          source,display_prompt,task_id,output_index)
+        SELECT id,$1,$2,$3,"assetId","mediaType",source,"displayPrompt","taskId","outputIndex"
+        FROM jsonb_to_recordset($4::jsonb) AS c(id uuid,"assetId" uuid,"mediaType" text,source text,
+          "displayPrompt" text,"taskId" uuid,"outputIndex" integer)
+        RETURNING ${shotCandidateColumns}`,
+        [ownerId, shot.projectId, shot.id, JSON.stringify(drafts)],
+      )
+    ).rows;
+    await this.syncCandidates(client, ownerId, shot);
+    const byId = new Map(saved.map((row) => [row.id, row]));
+    return drafts.map(({ id }) => byId.get(id)!);
+  }
+
+  async syncCandidates(client: PoolClient, ownerId: string, shot: ShotIdentity): Promise<void> {
+    const assets = (
+      await client.query<Pick<ShotCandidateRow, 'assetId' | 'mediaType'>>(
+        'SELECT asset_id AS "assetId",media_type AS "mediaType" FROM mio_drama_shot_candidates WHERE shot_id=$1',
+        [shot.id],
+      )
+    ).rows;
+    await syncDramaReferences(
+      client,
+      ownerId,
+      shot.projectId,
+      [
+        {
+          position: { kind: 'shot-candidate', id: shot.id, episodeId: shot.episodeId },
+          assetIds: assets.map(({ assetId }) => assetId),
+        },
+      ],
+      assets,
+    );
+  }
+}

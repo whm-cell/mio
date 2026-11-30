@@ -171,6 +171,20 @@ it.each([
   ['src/asset-library/service.ts', 1],
   ['src/asset-library/store-extra.ts', 1],
   ['src/asset-library-extra/store.ts', 1],
+  ['src/drama/schema.ts', 0],
+  ['src/drama/store.ts', 0],
+  ['src/drama/database.ts', 0],
+  ['src/drama/projects.ts', 0],
+  ['src/drama/references.ts', 0],
+  ['src/drama/script-workspace.ts', 0],
+  ['src/drama/script-publish.ts', 0],
+  ['src/drama/tasks.ts', 0],
+  ['src/drama/task-runner.ts', 1],
+  ['src/drama/dialogue.ts', 1],
+  ['src/drama/http.ts', 1],
+  ['src/drama/service.ts', 1],
+  ['src/drama/store-extra.ts', 1],
+  ['src/drama-extra/store.ts', 1],
   ['src/personal-library/schema.ts', 0],
   ['src/personal-library/store.ts', 0],
   ['src/personal-library/listing.ts', 0],
@@ -247,6 +261,37 @@ it.each([
   ['src/asset-library/http.ts', 'database-alias', 'pg', 1],
   ['src/asset-library/service.ts', 'database-alias', 'pg', 1],
   ['src/asset-library/store-extra.ts', 'database-alias', 'pg', 1],
+  ['src/drama/store.ts', 'database-alias', 'pg', 0],
+  ['src/drama/schema.ts', 'database-alias', 'pg', 0],
+  ['src/drama/database.ts', 'database-alias', 'pg', 0],
+  ['src/drama/projects.ts', 'database-alias', 'pg', 0],
+  ['src/drama/references.ts', 'database-alias', 'pg', 0],
+  ['src/drama/script-workspace.ts', 'database-alias', 'pg', 0],
+  ['src/drama/script-publish.ts', 'database-alias', 'pg', 0],
+  ['src/drama/tasks.ts', 'database-alias', 'pg', 0],
+  ...[
+    'subjects.ts',
+    'subject-media.ts',
+    'subject-tasks.ts',
+    'subject-images.ts',
+    'subject-copy.ts',
+  ].flatMap(
+    (file) =>
+      [
+        [`src/drama/${file}`, 'database-alias', 'pg', 0],
+        [`src/drama/${file}`, 'pg', 'better-auth', 1],
+      ] as const,
+  ),
+  ['src/drama/subject-image-runner.ts', 'database-alias', 'pg', 1],
+  ['src/drama/subject-compiler.ts', 'database-alias', 'pg', 1],
+  ['src/drama/subjects-extra.ts', 'database-alias', 'pg', 1],
+  ['src/drama/tasks.ts', 'pg', 'better-auth', 1],
+  ['src/drama/task-runner.ts', 'database-alias', 'pg', 1],
+  ['src/drama/dialogue.ts', 'database-alias', 'pg', 1],
+  ['src/drama/store.ts', 'pg', 'better-auth', 1],
+  ['src/drama/http.ts', 'database-alias', 'pg', 1],
+  ['src/drama/service.ts', 'database-alias', 'pg', 1],
+  ['src/drama-extra/store.ts', 'database-alias', 'pg', 1],
   ['src/personal-library/store.ts', 'database-alias', 'pg', 0],
   ['src/personal-library/schema.ts', 'database-alias', 'pg', 0],
   ['src/personal-library/listing.ts', 'database-alias', 'pg', 0],
@@ -864,6 +909,22 @@ it('keeps service tooling access to generation contracts exact in the checked-in
   }
 });
 
+it('keeps drama migration imports limited to the checked-in schema edge', async () => {
+  const importer = 'scripts/service/migrate-drama.ts';
+  const root = await fixture({
+    [importer]: "import '../../src/drama/schema.ts';",
+    'src/drama/schema.ts': 'export const schema = 1;',
+    'src/drama/store.ts': 'export const store = 1;',
+  });
+  const config = legacyHarness();
+  config.developmentDependencies = (await loadConfig(project)).developmentDependencies;
+  await writeFile(join(root, 'harness.config.json'), JSON.stringify(config));
+  const allowed = await check(root);
+  expect(allowed.status, allowed.output).toBe(0);
+  await writeFile(join(root, importer), "import '../../src/drama/store.ts';");
+  expect((await check(root)).output).toContain('DEVELOPMENT_DEPENDENCY ' + importer);
+});
+
 it('allows the exact audio outbox bridge for preview import tooling without opening adjacent business modules', async () => {
   const importer = 'scripts/service/voice-preview-migration.ts';
   const root = await fixture({
@@ -1074,6 +1135,48 @@ it('allows only the explicit service migration config edge and isolates auth pac
   expect((await check(root)).status).toBe(0);
   await writeFile(join(root, 'src/bypass.ts'), "export { authOptions } from 'better-auth';");
   expect((await check(root)).output).toContain('AUTH_ADAPTER');
+});
+
+it('allows PostgreSQL types at reviewed import persistence boundaries and keeps parser files independent', async () => {
+  const postgresType = "export type { PoolClient } from 'pg';";
+  const root = await fixture({
+    'src/asset-library/project-files.ts': postgresType,
+    'src/drama/copies.ts': postgresType,
+    'src/drama/import-storyboard.ts': postgresType,
+    'src/drama/script-sources.ts': postgresType,
+    'src/drama/storyboard-store.ts': postgresType,
+    'src/drama/storyboard-editor.ts': postgresType,
+    'src/drama/storyboard-persistence.ts': postgresType,
+    'src/drama/storyboard-references.ts': postgresType,
+    'src/drama/storyboard-copy.ts': postgresType,
+    'src/drama/storyboard-task-contracts.ts': postgresType,
+    'src/drama/storyboard-tasks.ts': postgresType,
+    'src/drama/media-task-lock.ts': postgresType,
+    'src/drama/shot-media.ts': postgresType,
+    'src/drama/shot-media-plan.ts': postgresType,
+    'src/drama/shot-media-results.ts': postgresType,
+    'src/drama/shot-media-edits.ts': postgresType,
+    'src/drama/shot-video-plan.ts': postgresType,
+    'src/drama/shot-video-results.ts': postgresType,
+    'src/drama/shot-videos.ts': postgresType,
+    'src/drama/composition-media-plan.ts': postgresType,
+    'src/drama/composition-media-runner.ts': postgresType,
+    'src/drama/composition-schema.ts': postgresType,
+    'src/drama/composition-store.ts': postgresType,
+    'src/drama/jianying-export-source.ts': postgresType,
+    'src/drama/jianying-exports.ts': postgresType,
+    'src/drama/jianying-export-format.ts': 'export {};',
+    'src/materials/video-references.ts': postgresType,
+    'src/drama/imports/index.ts': 'export {};',
+  });
+  const allowed = await check(root);
+  expect(allowed.status, allowed.output).toBe(0);
+  await writeFile(join(root, 'src/drama/imports/index.ts'), postgresType);
+  await writeFile(join(root, 'src/drama/jianying-export-format.ts'), postgresType);
+  const denied = await check(root);
+  expect(denied.status, denied.output).toBe(1);
+  expect(denied.output).toContain('AUTH_ADAPTER src/drama/imports/index.ts');
+  expect(denied.output).toContain('AUTH_ADAPTER src/drama/jianying-export-format.ts');
 });
 
 it.each([

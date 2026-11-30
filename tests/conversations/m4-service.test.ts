@@ -22,11 +22,17 @@ const run = vi.fn<ConversationEngine['run']>(async (_id, _request, _text, durabl
   await durable();
   return 'completed';
 });
+const readCompletedTurnText = vi.fn<NonNullable<ConversationEngine['readCompletedTurnText']>>(
+  async () => ({
+    text: 'native completed body',
+  }),
+);
 const engine: ConversationEngine = {
   available: true,
   create: async () => {},
   rename: async (_id, title) => title,
   history: async () => ({ items: [], nextAfterSeq: -1, hasMore: false }),
+  readCompletedTurnText,
   run,
   cancel: async () => {},
   close: async () => {},
@@ -71,6 +77,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   run.mockClear();
+  readCompletedTurnText.mockReset().mockResolvedValue({ text: 'native completed body' });
   resolveContext.mockReset().mockResolvedValue(null);
 });
 
@@ -130,6 +137,99 @@ function setSnapshot(snapshot: ConversationProjectSnapshot) {
     snapshot,
   }));
 }
+
+it('reads only owner-authorized completed drama requests with durable exact input correlation', async () => {
+  const actor = { userId: 'owner', sessionId: 'owner-login' };
+  const inputMessageId = 'native-input:Exact-Case';
+  const drama = await createDrama();
+  run.mockImplementationOnce(async (_id, _request, _text, durable) => {
+    await durable(inputMessageId);
+    return 'max-tokens';
+  });
+  await json(await send(drama.id, 'completed-body'), 202);
+  await completed(drama.id, 'completed-body');
+  await expect(
+    service.readCompletedTurnText({ ...actor, userId: 'other' }, drama.id, 'completed-body'),
+  ).rejects.toMatchObject({ status: 404, code: 'CONVERSATION_NOT_FOUND' });
+  await expect(service.readCompletedTurnText(actor, drama.id, 'absent')).rejects.toMatchObject({
+    status: 404,
+    code: 'REQUEST_NOT_FOUND',
+  });
+  const aborted = new AbortController();
+  aborted.abort(new Error('body read cancelled'));
+  await expect(
+    service.readCompletedTurnText(actor, drama.id, 'completed-body', aborted.signal),
+  ).rejects.toThrow('body read cancelled');
+  expect(readCompletedTurnText).not.toHaveBeenCalled();
+  readCompletedTurnText.mockResolvedValueOnce({
+    text: 'exact native body',
+    truncation: { reason: 'max-tokens', message: '已达输出上限' },
+  });
+  await expect(service.readCompletedTurnText(actor, drama.id, 'completed-body')).resolves.toEqual({
+    text: 'exact native body',
+    truncation: { reason: 'max-tokens', message: '已达输出上限' },
+  });
+  expect(readCompletedTurnText).toHaveBeenCalledExactlyOnceWith(
+    `mio-${drama.id}`,
+    inputMessageId,
+    expect.any(AbortSignal),
+  );
+  await expectError(await call(`/${drama.id}/completed-body`), 404, 'NOT_FOUND');
+});
+
+it('rejects legacy missing correlation and non-drama purposes instead of guessing from history', async () => {
+  const actor = { userId: 'owner', sessionId: 'owner-login' };
+  const drama = await createDrama();
+  const general = await create({});
+  for (const conversation of [drama, general]) {
+    await json(await send(conversation.id, 'legacy-body'), 202);
+    await completed(conversation.id, 'legacy-body');
+  }
+  await expect(service.readCompletedTurnText(actor, drama.id, 'legacy-body')).rejects.toMatchObject(
+    {
+      status: 409,
+      code: 'CONVERSATION_TURN_CORRELATION_MISSING',
+    },
+  );
+  await expect(
+    service.readCompletedTurnText(actor, general.id, 'legacy-body'),
+  ).rejects.toMatchObject({
+    status: 409,
+    code: 'CONVERSATION_PURPOSE_INVALID',
+  });
+  expect(readCompletedTurnText).not.toHaveBeenCalled();
+});
+
+it.each(['accepted', 'input-persisted', 'cancelled', 'failed', 'unknown'] as const)(
+  'rejects a %s receipt before reading native text',
+  async (status) => {
+    const actor = { userId: 'owner', sessionId: 'owner-login' };
+    const drama = await createDrama();
+    const result = Promise.withResolvers<'completed'>();
+    run.mockImplementationOnce(async (_id, _request, _text, durable) => {
+      if (status !== 'accepted') await durable('native-incomplete');
+      if (status === 'accepted' || status === 'input-persisted') return result.promise;
+      return status;
+    });
+    try {
+      await json(await send(drama.id, 'incomplete-body'), 202);
+      await vi.waitFor(async () => {
+        expect(await service.request(actor, drama.id, 'incomplete-body')).toMatchObject({ status });
+      });
+      await expect(
+        service.readCompletedTurnText(actor, drama.id, 'incomplete-body'),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: 'CONVERSATION_TURN_NOT_COMPLETED',
+      });
+      expect(readCompletedTurnText).not.toHaveBeenCalled();
+    } finally {
+      result.resolve('completed');
+      if (status === 'accepted' || status === 'input-persisted')
+        await completed(drama.id, 'incomplete-body');
+    }
+  },
+);
 
 it('preserves general metadata and accepts only the creation-time purpose', async () => {
   for (const body of [

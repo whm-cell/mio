@@ -414,7 +414,12 @@ describe('real FFmpeg media plans through production process/file adapters', () 
       audioCodec: 'pcm_s16le',
     });
     const wave = setup('audio.waveform', { points: 4096 });
-    const values = (await executeBasic(wave.command, wave.context)).data.waveform!;
+    const waveformResult = await executeBasic(wave.command, wave.context);
+    expect(waveformResult.files).toEqual([]);
+    expect(waveformResult.data.probe).toMatchObject({ hasAudio: true, hasVideo: true });
+    expect(waveformResult.data.probe?.durationSeconds).toBeCloseTo(2, 2);
+    expect(wave.steps.filter((step) => step.tool === 'ffprobe')).toHaveLength(1);
+    const values = waveformResult.data.waveform!;
     expect(values).toHaveLength(4096);
     expect(wave.steps.at(-1)?.waveform?.points).toBe(4096);
     expect(Math.max(...values)).toBeGreaterThan(0.02);

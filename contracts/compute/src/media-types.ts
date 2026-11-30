@@ -6,6 +6,7 @@ export const MEDIA_MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
 export const MEDIA_MAX_FILES = 4096;
 export const MEDIA_MAX_INPUTS = 64;
 export const MEDIA_MAX_ITEMS = 256;
+export const MEDIA_STREAM_RANGE_DRIFT_SECONDS = 0.35;
 export const MEDIA_ENCODE_QUEUE = 'mio.compute.media.encode';
 export const MEDIA_PROBE_QUEUE = 'mio.compute.media.probe';
 export const MEDIA_CONTROL_QUEUE = 'mio.compute.media.control';
@@ -61,7 +62,7 @@ export interface TimelineItem {
   style?: SubtitleStyle;
 }
 export interface MediaParameters {
-  'media.probe': Record<string, never>;
+  'media.probe': { sourceRanges?: true };
   'video.reference_prepare': Record<string, never>;
   'video.derivatives': { profile: 'ordinary' | 'canvas' };
   'video.trim': { startSeconds: number; endSeconds: number };
@@ -83,6 +84,7 @@ export interface MediaParameters {
   'subtitle.burn': { cues: SubtitleCue[]; style?: SubtitleStyle };
   'composition.render': {
     resolution: '720p' | '1080p' | '4k';
+    aspectRatio?: '16:9' | '9:16' | '1:1' | 'auto';
     fps?: number;
     durationSeconds: number;
     tracks: TimelineTrack[];
@@ -192,6 +194,23 @@ export interface MediaFile extends MediaObject {
   role: 'primary' | 'preview' | 'poster' | 'hls' | 'frame' | 'segment' | 'audio' | 'data';
   contentType: string;
 }
+export interface MediaStreamRange {
+  start: number;
+  end: number;
+}
+
+/** Windows use seconds relative to the container start, including lead-in before a stream starts. */
+export function mediaWindowFits(
+  start: number,
+  duration: number,
+  range: MediaStreamRange | null,
+): range is MediaStreamRange {
+  const end = start + duration;
+  return (
+    range !== null && !(start >= range.end || end <= range.start || end > range.end + 0.000002)
+  );
+}
+
 export interface MediaProbe {
   durationSeconds: number;
   format: string;
@@ -206,6 +225,8 @@ export interface MediaProbe {
   sampleRate: number | null;
   channels: number | null;
   fps: number | null;
+  /** Selected primary streams measured for internal callers requesting source ranges. */
+  sourceRanges?: { video: MediaStreamRange | null; audio: MediaStreamRange | null };
 }
 export interface MediaData {
   probe?: MediaProbe;

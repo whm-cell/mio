@@ -1,6 +1,15 @@
 import type { ImageDriver, ImageInput, ImageRouteConfig } from './contracts.ts';
 import type { ImageAdmissionSnapshot } from '../../providers/contracts.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
+import type { HistoryContext } from '../../asset-library/contracts.ts';
+
+/** Trusted application metadata, never part of the public compute request body. */
+export interface ImageBusinessHistory {
+  readonly displayPrompt: string | null;
+  readonly context: HistoryContext;
+  readonly sourceSnapshot: Readonly<Record<string, unknown>>;
+  readonly sourceLabel: string;
+}
 
 export interface GenerationRequest {
   version: 1;
@@ -12,6 +21,7 @@ export interface GenerationRequest {
   profile: ImageDriver;
   route: ImageRouteConfig;
   input: ImageInput;
+  readonly history?: ImageBusinessHistory;
 }
 
 export interface GeneratedObject {

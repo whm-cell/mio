@@ -1,7 +1,7 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { AssetLibraryError } from './contracts.ts';
-import type { ResolveContext } from './contracts.ts';
+import type { MediaType, ResolveContext } from './contracts.ts';
 import type { StorageHolder } from '../assets/storage.ts';
 
 /** The calling domain has already verified this context and the specific persisted position. */
@@ -28,21 +28,38 @@ export async function lockAssetOwner(client: PoolClient, ownerId: string): Promi
   ]);
 }
 
+export type ExpectedReferenceMedia = Readonly<
+  { assetId: string } & ({ mediaType: MediaType } | { mediaTypes: readonly MediaType[] })
+>;
+
 /** Same-media-database transaction only. Install every new location before releasing any old one. */
 export async function replaceAssetHolders(
   client: PoolClient,
   ownerId: string,
   holders: readonly StorageHolder[],
+  media?: MediaType | readonly ExpectedReferenceMedia[],
 ): Promise<void> {
   await lockAssetOwner(client, ownerId);
   const ids = [...new Set(holders.flatMap((holder) => holder.assetIds))];
-  const assets = await client.query<{ id: string; raw_key: string }>(
-    `SELECT id,raw_key FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[])
-      AND state='ready' AND raw_key IS NOT NULL ORDER BY id FOR UPDATE`,
-    [ownerId, ids],
+  const assets = await client.query<{ id: string; raw_key: string; content_type: string }>(
+    `SELECT id,raw_key,content_type FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[])
+      AND state='ready' AND raw_key IS NOT NULL
+      AND ($3::text IS NULL OR content_type LIKE $3||'/%') ORDER BY id FOR UPDATE`,
+    [ownerId, ids, typeof media === 'string' ? media : null],
   );
   if (assets.rowCount !== ids.length)
     throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+  if (media !== undefined && typeof media !== 'string') {
+    const contentTypes = new Map(assets.rows.map((asset) => [asset.id, asset.content_type]));
+    if (
+      media.some((reference) => {
+        const type = contentTypes.get(reference.assetId)?.toLowerCase();
+        const types = 'mediaType' in reference ? [reference.mediaType] : reference.mediaTypes;
+        return !types.some((candidate) => type?.startsWith(candidate + '/'));
+      })
+    )
+      throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+  }
   // Match the existing GC key protocol, mapping an already claimed key to the public 404.
   for (const asset of assets.rows) {
     await client.query("SELECT pg_advisory_xact_lock(hashtextextended('mio:asset-gc:'||$1,0))", [

@@ -85,6 +85,56 @@ function body(fetcher: ReturnType<typeof transport>): Record<string, unknown> {
 }
 
 describe('bounded OneLink video protocol', () => {
+  it('encodes a frozen certification only at its exact Seedance reference position', async () => {
+    const fetcher = transport({ id: 'ark-certified-1' }, {});
+    const selected = { ...route('volcengine-ark-videos', ['full']), vendor: 'volcengine' };
+    const parameters: VideoRequestParameters = {
+      mode: 'full',
+      prompt: '动作与台词放在同一个文本元素',
+      references: [
+        { assetId: first, mediaType: 'image' },
+        { assetId: audio, mediaType: 'audio' },
+      ],
+    };
+    const certified = [
+      { index: 0, materialId: first, upstreamAssetId: 'asset-20261130000000-Cert1' },
+    ];
+    const protocol = createVideoProtocol(selected, 'doubao-seedance-2-0', fetcher);
+    await expect(protocol.submit(parameters, refs, key, signal, certified)).resolves.toEqual({
+      state: 'submitted',
+      upstreamTaskId: 'ark-certified-1',
+    });
+    expect(body(fetcher).content).toEqual([
+      { type: 'text', text: parameters.prompt },
+      {
+        type: 'image_url',
+        image_url: { url: 'asset://asset-20261130000000-Cert1' },
+        role: 'reference_image',
+      },
+      { type: 'image_url', image_url: { url: refs[first] }, role: 'reference_image' },
+      { type: 'audio_url', audio_url: { url: refs[audio] }, role: 'reference_audio' },
+    ]);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    fetcher.mockClear();
+    for (const model of ['vega-1.0-pro', 'doubao-seedance-unknown', 'doubao-seedance-1.5-pro']) {
+      await expect(
+        createVideoProtocol(selected, model, fetcher).submit(
+          parameters,
+          refs,
+          key,
+          signal,
+          certified,
+        ),
+      ).resolves.toEqual({ state: 'rejected', code: 'VIDEO_INPUT_INVALID' });
+    }
+    await expect(
+      protocol.submit(parameters, refs, key, signal, [
+        { ...certified[0]!, upstreamAssetId: 'https://media.fixture/unsafe.png' },
+      ]),
+    ).resolves.toEqual({ state: 'rejected', code: 'VIDEO_INPUT_INVALID' });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
   it('retains ordered Ark frame/media roles and polls one original task', async () => {
     const firstFrameUrl = 'https://MEDIA.fixture:443/first.png?token=fixture%2F+value';
     const fetcher = transport(

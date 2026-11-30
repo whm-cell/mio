@@ -1,5 +1,6 @@
 import { epochMs } from '@mio/foundation/time';
 import type { AccountCredentialSnapshot, VideoRouteConfig } from '../../providers/contracts.ts';
+import type { CertifiedVideoImage, VideoBusinessHistory } from './business.ts';
 import type {
   VideoAssetReference,
   VideoCreateRequest,
@@ -11,6 +12,9 @@ export interface VideoJobCommand {
   request: VideoCreateRequest;
   inputSnapshot: VideoAssetReference[];
   inputObjects?: Record<string, { key: string; etag: string }>;
+  providerPrompt?: string;
+  certifiedImages?: readonly CertifiedVideoImage[];
+  history?: VideoBusinessHistory;
 }
 
 export const VIDEO_EXECUTOR_MAX_QUERIES = 360;
@@ -143,6 +147,7 @@ export interface VideoProtocol {
     refs: Record<string, string>,
     key: string,
     signal: AbortSignal,
+    certifiedImages?: readonly CertifiedVideoImage[],
   ): Promise<VideoSubmitResult>;
   query(id: string, key: string, signal: AbortSignal): Promise<VideoQueryResult>;
 }

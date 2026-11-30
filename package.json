@@ -57,6 +57,7 @@
     "materials:migrate": "node scripts/service/migrate-materials.ts",
     "storage:migrate": "node scripts/service/migrate-storage.ts",
     "assets:migrate": "node scripts/service/migrate-assets.ts",
+    "drama:migrate": "node scripts/service/migrate-drama.ts",
     "audio:voices:import": "node --env-file-if-exists=.env scripts/service/import-system-voice.ts",
     "audio:previews:import": "node --env-file-if-exists=.env scripts/service/import-voice-previews.ts",
     "compute:migrate": "node scripts/service/migrate-compute.ts",

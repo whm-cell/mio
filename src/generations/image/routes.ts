@@ -1,4 +1,9 @@
 export const IMAGE_OPERATIONS = ['generate', 'edit', 'outpaint'] as const;
+export const IMAGE_MAX_PROMPT_CHARACTERS = 32_000;
+
+export function imagePromptWithinBudget(prompt: string): boolean {
+  return prompt.trim().length > 0 && prompt.length <= IMAGE_MAX_PROMPT_CHARACTERS;
+}
 export type ImageOperation = (typeof IMAGE_OPERATIONS)[number];
 
 export const IMAGE_GEOMETRY_EDGES = ['left', 'top', 'right', 'bottom'] as const;
@@ -489,8 +494,7 @@ export function validateImageInputByRoute(input: ImageInput, route: ImageRouteCo
     input.model.length > 256 ||
     /[\x00-\x1f\x7f]/.test(input.model) ||
     typeof input.prompt !== 'string' ||
-    !input.prompt.trim() ||
-    input.prompt.length > 32_000
+    !imagePromptWithinBudget(input.prompt)
   )
     return false;
   if (input.async !== undefined && typeof input.async !== 'boolean') return false;

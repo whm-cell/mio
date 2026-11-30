@@ -1,6 +1,29 @@
 import type { Pool } from 'pg';
+import { canvasTables } from '../canvas/tables.ts';
 
 export const accountClosureTables: readonly (readonly [string, string, string?])[] = [
+  ['mio_drama_projects', 'owner_id'],
+  ['mio_drama_compositions', 'owner_id'],
+  ['mio_drama_composition_renders', 'owner_id'],
+  ['mio_drama_exports', 'owner_id'],
+  ['mio_drama_episodes', 'owner_id'],
+  ['mio_drama_script_workspaces', 'owner_id'],
+  ['mio_drama_requests', 'owner_id'],
+  ['mio_drama_operations', 'owner_id'],
+  ['mio_drama_tasks', 'owner_id'],
+  ['mio_drama_script_revisions', 'owner_id'],
+  ['mio_drama_script_sources', 'owner_id'],
+  ['mio_drama_storyboard_sets', 'owner_id'],
+  ['mio_drama_shots', 'owner_id'],
+  ['mio_drama_shot_subjects', 'owner_id'],
+  ['mio_drama_shot_candidates', 'owner_id'],
+  ['mio_drama_shot_audio_clips', 'owner_id'],
+  ['mio_drama_structures', 'owner_id'],
+  ['mio_drama_subjects', 'owner_id'],
+  ['mio_drama_episode_subjects', 'owner_id'],
+  ['mio_drama_subject_candidates', 'owner_id'],
+  ['mio_drama_subject_references', 'owner_id'],
+  ['mio_visual_styles', 'owner_id'],
   ['mio_assets', 'owner_id'],
   ['mio_asset_derivative_intents', 'owner_id'],
   ['mio_asset_holders', 'owner_id'],
@@ -13,6 +36,7 @@ export const accountClosureTables: readonly (readonly [string, string, string?])
   ['mio_personal_folders', 'owner_id'],
   ['mio_personal_items', 'owner_id'],
   ['mio_personal_uploads', 'owner_id'],
+  ...canvasTables.map((table) => [table, 'owner_id'] as const),
   ['mio_storage_usage', 'owner_id'],
   ['mio_storage_objects', 'owner_id'],
   ['mio_image_jobs', 'owner_id'],
@@ -31,6 +55,7 @@ export const accountClosureTables: readonly (readonly [string, string, string?])
   ['mio_material_groups', 'owner_id'],
   ['mio_materials', 'owner_id'],
   ['mio_material_operations', 'owner_id'],
+  ['mio_material_references', 'owner_id'],
   ['mio_material_auth_sessions', 'owner_id'],
   ['mio_creation_logs', 'owner_id'],
   ['mio_announcement_reads', 'user_id'],
@@ -53,6 +78,7 @@ export function accountDeletionDomainNames(
   mediaTables: ReadonlySet<string>,
 ) {
   const media = [
+    ['mio_drama_projects', 'drama'],
     ['mio_assets', 'assets'],
     ['mio_image_jobs', 'generations'],
     ['mio_video_jobs', 'generations'],

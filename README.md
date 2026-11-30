@@ -1,6 +1,6 @@
 # Mio 插件服务底座
 
-本仓库是独立的后端 TypeScript 插件服务，由官方 DeepSeek Harness Profile 启动，不包含前端 UI。提供基础 HTTP、账号认证及全部拒绝的工具策略；[本地对话服务](docs/conversations.md)包括用户归属、BYOK 文本、多轮、原生内容持久化、历史、SSE 与取消。实际接受范围与限制见[成果入口](docs/tasks/conversation-service/complete/report.md)，开发安排见[对话 PRD](docs/tasks/conversation-service/prd.md)。项目和画布工作流尚未实现；图片生成与恢复由 A 独立承接，范围与真实接受见[图片需求与成果](docs/tasks/onelink-image-generation/prd.md)及下文配置。认证边界见[认证底座](docs/auth.md)，内核边界见 [DSH 契约](docs/integrations/dsh.md)。
+本仓库是独立的后端 TypeScript 插件服务，由官方 DeepSeek Harness Profile 启动，不包含前端 UI。提供基础 HTTP、账号认证及全部拒绝的工具策略；[本地对话服务](docs/conversations.md)包括用户归属、BYOK 文本、多轮、原生内容持久化、历史、SSE 与取消。实际接受范围与限制见[成果入口](docs/tasks/conversation-service/complete/report.md)，开发安排见[对话 PRD](docs/tasks/conversation-service/prd.md)。漫剧后端候选包含项目与剧本、主体、分镜及媒体、剪辑成片与剪映工程导出。各期验证与业务接受见[漫剧 PRD](docs/tasks/drama-workflow/prd.md)；画布工作流尚未实现；图片生成与恢复由 A 独立承接，范围与真实接受见[图片需求与成果](docs/tasks/onelink-image-generation/prd.md)及下文配置。认证边界见[认证底座](docs/auth.md)，内核边界见 [DSH 契约](docs/integrations/dsh.md)。
 
 用户资产入口按[资产 API](docs/apis/assets.md)和[私有 COS 契约](docs/integrations/cos.md)配置独立媒体数据库与桶；显式执行 `pnpm assets:migrate --apply` 后启用。当前开发与真实云验收状态以[任务资料](docs/tasks/compute-service/prd.md)及实际证据为准，不能据此推断转码链路已完成。
 
@@ -20,6 +20,8 @@
 - [团队任务协调](docs/coordination.md)
 
 素材库管理通过[素材 HTTP](docs/apis/materials.md)消费：配置 `MIO_MATERIALS_ENABLED=true`，先 assets 迁移，再 `pnpm migrate:dev materials --apply`，启动只读检查；已提供本地组/素材查询、AIGC 建组、同步远端改名、组内单页同步、状态复核与显式本地/远端删除。图片登记、真人认证及视频消费仍按[素材 PRD](docs/tasks/onelink-material-library/prd.md)分期，候选实现与真实业务接受分别报告。
+
+漫剧与资产共用 `MIO_ASSETS_DATABASE_URL`，先运行 assets 迁移，再运行 `pnpm migrate:dev drama --apply`。启动只读检查已安装表。带媒体的本地验证还需要对应的 providers、materials、generations 和 compute 迁移以及 Worker。项目归档保留业务持有，媒体和剪映 ZIP 可按项目通过资产 resolve 重签。普通回归使用 `pnpm test tests/drama --maxWorkers=2`，采用隔离资源与供应商协议替身。剪映专业版 11.4.0 客户端导入留待前端联调人工验收。[漫剧接口](docs/apis/drama.md) · [本地环境](docs/local-environments.md)
 
 ## 安装与检查
 

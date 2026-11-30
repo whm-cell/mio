@@ -1,11 +1,11 @@
-import type { MediaProbe } from '@mio/compute-contracts';
+import { mediaWindowFits } from '@mio/compute-contracts';
+import type { MediaProbe, MediaStreamRange } from '@mio/compute-contracts';
 import type {
   LocalMediaFile,
   MediaExecutionContext,
   MediaFileExecutionContext,
 } from '../media-execution.ts';
 import { mediaError, probeFile } from './probe.ts';
-import type { MediaStreamRange } from './probe.ts';
 
 export function displaySize(probe: MediaProbe): { width: number; height: number } {
   if (!probe.hasVideo || !probe.width || !probe.height) throw mediaError('INPUT_INVALID');
@@ -51,9 +51,7 @@ export function checkWindow(
   duration: number,
   range: MediaStreamRange | null,
 ): asserts range is MediaStreamRange {
-  const end = start + duration;
-  if (!range || start >= range.end || end <= range.start || end > range.end + 0.000002)
-    throw mediaError('INPUT_INVALID');
+  if (!mediaWindowFits(start, duration, range)) throw mediaError('INPUT_INVALID');
 }
 
 export function audioTempo(speed: number): string {

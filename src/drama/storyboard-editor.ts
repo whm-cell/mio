@@ -1,0 +1,387 @@
+import type { PoolClient } from 'pg';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { createId } from '@mio/foundation/identifiers';
+import { handoffAssetBootstrap } from '../asset-library/references.ts';
+import { verifyDramaImportFile } from '../asset-library/project-files.ts';
+import type { AssetLibraryService } from '../asset-library/service.ts';
+import { DramaError } from './contracts.ts';
+import { checkRevision } from './database.ts';
+import { IMPORT_MAX_BYTES, parseStoryboardWorkbook } from './imports/index.ts';
+import { saveScriptSource } from './script-sources.ts';
+import type { StoryboardStore } from './storyboard-store.ts';
+import { shotCandidateColumns } from './storyboard-store.ts';
+import {
+  checkSetRevision,
+  insertShotRows,
+  rewriteShotOrder,
+  storyboardSetColumns,
+  touchStoryboardSet,
+  writeShotFields,
+} from './storyboard-persistence.ts';
+import {
+  releaseShotReferences,
+  resolveShotSubjects,
+  syncCreationForm,
+} from './storyboard-references.ts';
+import { copiedShotMedia, insertCopiedShotMedia, syncCopiedShotMedia } from './storyboard-copy.ts';
+import type {
+  ShotCandidateInput,
+  ShotCandidateRow,
+  ShotCreateInput,
+  ShotFinalInput,
+  ShotPatchInput,
+  ShotRevisionInput,
+  StoryboardImportInput,
+  StoryboardOrderInput,
+  StoryboardRestoreInput,
+  StoryboardSetRow,
+} from './storyboard-contracts.ts';
+
+type ReadImport = AssetLibraryService['readDramaImport'];
+
+export class StoryboardEditor {
+  private readonly store: StoryboardStore;
+
+  constructor(store: StoryboardStore) {
+    this.store = store;
+  }
+
+  create(ownerId: string, episodeId: string, input: ShotCreateInput) {
+    const { db } = this.store;
+    return db.write(ownerId, (client) =>
+      db.replay(client, ownerId, `shots:${episodeId}`, input.requestId, input, async () => {
+        const episode = await db.episode(client, ownerId, episodeId);
+        const current = await this.store.current(client, episode.id);
+        checkSetRevision(current, input.baseRevision);
+        const fields = await resolveShotSubjects(client, ownerId, episode.projectId, input.fields);
+        if (current === null) {
+          const set = await this.store.createVersion(client, ownerId, episode, current, [fields]);
+          return { ...(await this.store.listShots(client, set.id))[0]!, setRevision: set.revision };
+        }
+        const next = (
+          await client.query<{ position: number }>(
+            'SELECT COALESCE(max(sort_order)+1,0) AS position FROM mio_drama_shots WHERE set_id=$1',
+            [current.id],
+          )
+        ).rows[0]!.position;
+        const id = createId();
+        await insertShotRows(client, ownerId, episode.projectId, [
+          {
+            ...fields,
+            id,
+            setId: current.id,
+            sortOrder: next,
+          },
+        ]);
+        const shot = await this.store.findShot(client, ownerId, id);
+        await syncCreationForm(client, ownerId, shot, fields.creationForm);
+        const set = await touchStoryboardSet(client, current.id);
+        return { ...shot, setRevision: set.revision };
+      }),
+    );
+  }
+
+  patch(ownerId: string, shotId: string, input: ShotPatchInput) {
+    const { db } = this.store;
+    return db.write(ownerId, (client) =>
+      db.replay(client, ownerId, `shot-patch:${shotId}`, input.requestId, input, async () => {
+        const { shot } = await this.store.loadShot(client, ownerId, shotId);
+        checkRevision(shot.revision, input.baseRevision);
+        const fields = await resolveShotSubjects(client, ownerId, shot.projectId, {
+          ...shot,
+          ...input.fields,
+        });
+        const saved = await writeShotFields(client, ownerId, shot.projectId, [
+          { ...fields, id: shot.id },
+        ]);
+        const revision = saved[0]!.revision;
+        if (input.fields.creationForm !== undefined)
+          await syncCreationForm(client, ownerId, shot, fields.creationForm);
+        const set = await touchStoryboardSet(client, shot.setId);
+        return { ...shot, ...fields, revision, setRevision: set.revision };
+      }),
+    );
+  }
+
+  remove(ownerId: string, shotId: string, baseRevision: number) {
+    return this.store.db.write(ownerId, async (client) => {
+      const { shot } = await this.store.loadShot(client, ownerId, shotId);
+      checkRevision(shot.revision, baseRevision);
+      await releaseShotReferences(client, ownerId, shot);
+      await client.query('DELETE FROM mio_drama_shots WHERE id=$1 AND owner_id=$2', [
+        shot.id,
+        ownerId,
+      ]);
+      const ids = await orderedShotIds(client, shot.setId);
+      await rewriteShotOrder(client, shot.setId, ids);
+      const set = await touchStoryboardSet(client, shot.setId);
+      return { id: shot.id, deleted: true, setRevision: set.revision };
+    });
+  }
+
+  copy(ownerId: string, shotId: string, input: ShotRevisionInput) {
+    const { db } = this.store;
+    return db.write(ownerId, (client) =>
+      db.replay(client, ownerId, `shot-copy:${shotId}`, input.requestId, input, async () => {
+        const { shot } = await this.store.loadShot(client, ownerId, shotId);
+        checkRevision(shot.revision, input.baseRevision);
+        const positions = (
+          await client.query<{ id: string; number: number }>(
+            'SELECT id,shot_number AS number FROM mio_drama_shots WHERE set_id=$1 ORDER BY sort_order',
+            [shot.setId],
+          )
+        ).rows;
+        const used = new Set(positions.map(({ number }) => number));
+        let shotNumber = shot.shotNumber;
+        do {
+          shotNumber = shotNumber === 2_147_483_647 ? 1 : shotNumber + 1;
+        } while (used.has(shotNumber));
+        const id = createId();
+        const media = await copiedShotMedia(client, [shot], new Map([[shot.id, id]]));
+        await insertShotRows(client, ownerId, shot.projectId, [
+          {
+            ...shot,
+            id,
+            shotNumber,
+            sortOrder: positions.length,
+            finalImageCandidateId: media.candidateIds.get(shot.finalImageCandidateId ?? '') ?? null,
+            finalVideoCandidateId: media.candidateIds.get(shot.finalVideoCandidateId ?? '') ?? null,
+          },
+        ]);
+        const result = await this.store.findShot(client, ownerId, id);
+        await insertCopiedShotMedia(client, ownerId, shot.projectId, media);
+        await syncCreationForm(client, ownerId, result, result.creationForm);
+        await syncCopiedShotMedia(client, ownerId, result, media);
+        const ids = positions.map((position) => position.id);
+        ids.splice(shot.sortOrder + 1, 0, id);
+        await rewriteShotOrder(client, shot.setId, ids);
+        const set = await touchStoryboardSet(client, shot.setId);
+        return { ...result, sortOrder: shot.sortOrder + 1, setRevision: set.revision };
+      }),
+    );
+  }
+
+  order(ownerId: string, episodeId: string, input: StoryboardOrderInput) {
+    const { db } = this.store;
+    return db.write(ownerId, (client) =>
+      db.replay(
+        client,
+        ownerId,
+        `storyboard-order:${episodeId}`,
+        input.requestId,
+        input,
+        async () => {
+          await db.episode(client, ownerId, episodeId);
+          const current = await this.store.current(client, episodeId);
+          checkSetRevision(current, input.baseRevision);
+          const ids = new Set(await orderedShotIds(client, current!.id));
+          if (input.shotIds.length !== ids.size || input.shotIds.some((id) => !ids.has(id)))
+            throw new DramaError(HTTP_STATUS.CONFLICT, 'STORYBOARD_ORDER_CONFLICT');
+          await rewriteShotOrder(client, current!.id, input.shotIds);
+          return {
+            set: await touchStoryboardSet(client, current!.id),
+            shots: await this.store.shotViews(
+              client,
+              await this.store.listShots(client, current!.id),
+            ),
+          };
+        },
+      ),
+    );
+  }
+
+  restore(ownerId: string, episodeId: string, setId: string, input: StoryboardRestoreInput) {
+    const { db } = this.store;
+    return db.write(ownerId, (client) =>
+      db.replay(
+        client,
+        ownerId,
+        `storyboard-restore:${episodeId}:${setId}`,
+        input.requestId,
+        input,
+        async () => {
+          await db.episode(client, ownerId, episodeId);
+          const current = await this.store.current(client, episodeId);
+          checkSetRevision(current, input.baseSetRevision);
+          const target = (
+            await client.query<StoryboardSetRow>(
+              `SELECT ${storyboardSetColumns} FROM mio_drama_storyboard_sets WHERE episode_id=$1 AND id=$2`,
+              [episodeId, setId],
+            )
+          ).rows[0];
+          if (target === undefined)
+            throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STORYBOARD_VERSION_NOT_FOUND');
+          if (target.isCurrent) return target;
+          await client.query('UPDATE mio_drama_storyboard_sets SET is_current=false WHERE id=$1', [
+            current!.id,
+          ]);
+          const set = (
+            await client.query<StoryboardSetRow>(
+              `UPDATE mio_drama_storyboard_sets SET is_current=true,revision=$2 WHERE id=$1
+            RETURNING ${storyboardSetColumns}`,
+              [setId, current!.revision + 1],
+            )
+          ).rows[0]!;
+          await client.query('UPDATE mio_drama_shots SET revision=revision+1 WHERE set_id=$1', [
+            setId,
+          ]);
+          return set;
+        },
+      ),
+    );
+  }
+
+  async import(ownerId: string, episodeId: string, input: StoryboardImportInput, read: ReadImport) {
+    const { db } = this.store;
+    const scope = `storyboard-import:${episodeId}`;
+    const preflight = await db.write(ownerId, async (client) => {
+      const prior = await db.replayed<{
+        set: StoryboardSetRow;
+        source: Awaited<ReturnType<typeof saveScriptSource>>;
+      }>(client, ownerId, scope, input.requestId, input);
+      if (prior !== undefined) return { prior };
+      const episode = await db.episode(client, ownerId, episodeId);
+      checkSetRevision(await this.store.current(client, episode.id), input.baseSetRevision);
+      return { projectId: episode.projectId };
+    });
+    if (preflight.prior !== undefined) return preflight.prior;
+    const file = await read(
+      ownerId,
+      preflight.projectId,
+      input.assetId,
+      'xlsx_import',
+      IMPORT_MAX_BYTES,
+    );
+    const [parsed] = parseStoryboardWorkbook(file.bytes, 'episode');
+    const shots = parsed!.shots.map((shot) => ({
+      ...shot,
+      imagePrompt: '',
+      videoPrompt: '',
+      subjectIds: [],
+    }));
+    return db.write(ownerId, (client) =>
+      db.replay(client, ownerId, scope, input.requestId, input, async () => {
+        const episode = await db.episode(client, ownerId, episodeId);
+        const current = await this.store.current(client, episode.id);
+        checkSetRevision(current, input.baseSetRevision);
+        await verifyDramaImportFile(client, ownerId, episode.projectId, input.assetId, file);
+        const source = await saveScriptSource(
+          client,
+          ownerId,
+          episode.projectId,
+          input.assetId,
+          'xlsx_import',
+          { episodeCount: 1, shotCount: shots.length },
+          episode.id,
+        );
+        const set = await this.store.createVersion(
+          client,
+          ownerId,
+          episode,
+          current,
+          shots,
+          source.id,
+        );
+        return { set, source };
+      }),
+    );
+  }
+
+  candidates(ownerId: string, shotId: string) {
+    return this.store.db.read(async (client) => {
+      const shot = await this.store.findShot(client, ownerId, shotId);
+      return {
+        revision: shot.revision,
+        finalImageCandidateId: shot.finalImageCandidateId,
+        finalVideoCandidateId: shot.finalVideoCandidateId,
+        items: (
+          await client.query<ShotCandidateRow>(
+            `SELECT ${shotCandidateColumns} FROM mio_drama_shot_candidates
+            WHERE shot_id=$1 ORDER BY created_at,id`,
+            [shot.id],
+          )
+        ).rows,
+      };
+    });
+  }
+
+  addCandidate(ownerId: string, shotId: string, input: ShotCandidateInput) {
+    const { db } = this.store;
+    return db.write(ownerId, (client) =>
+      db.replay(client, ownerId, `shot-candidate:${shotId}`, input.requestId, input, async () => {
+        const { shot } = await this.store.loadShot(client, ownerId, shotId);
+        checkRevision(shot.revision, input.baseRevision);
+        const candidate = await this.store.appendCandidate(client, ownerId, shot, {
+          assetId: input.assetId,
+          mediaType: input.mediaType,
+          source: input.source,
+          displayPrompt: null,
+          taskId: null,
+          outputIndex: null,
+        });
+        if (input.source === 'project_upload')
+          await handoffAssetBootstrap(client, ownerId, [candidate.assetId]);
+        const revision = await this.store.touchShot(client, shot);
+        return { ...candidate, revision };
+      }),
+    );
+  }
+
+  removeCandidate(ownerId: string, shotId: string, candidateId: string, baseRevision: number) {
+    return this.store.db.write(ownerId, async (client) => {
+      const { shot } = await this.store.loadShot(client, ownerId, shotId);
+      checkRevision(shot.revision, baseRevision);
+      const removed = await client.query(
+        'DELETE FROM mio_drama_shot_candidates WHERE shot_id=$1 AND id=$2',
+        [shotId, candidateId],
+      );
+      if (!removed.rowCount) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'CANDIDATE_NOT_FOUND');
+      await this.store.syncCandidates(client, ownerId, shot);
+      return { id: candidateId, deleted: true, revision: await this.store.touchShot(client, shot) };
+    });
+  }
+
+  final(ownerId: string, shotId: string, input: ShotFinalInput) {
+    const { db } = this.store;
+    return db.write(ownerId, (client) =>
+      db.replay(
+        client,
+        ownerId,
+        `shot-final:${shotId}:${input.mediaType}`,
+        input.requestId,
+        input,
+        async () => {
+          const { shot } = await this.store.loadShot(client, ownerId, shotId);
+          checkRevision(shot.revision, input.baseRevision);
+          if (
+            input.candidateId !== null &&
+            !(
+              await client.query(
+                'SELECT id FROM mio_drama_shot_candidates WHERE shot_id=$1 AND id=$2 AND media_type=$3',
+                [shot.id, input.candidateId, input.mediaType],
+              )
+            ).rowCount
+          )
+            throw new DramaError(HTTP_STATUS.NOT_FOUND, 'CANDIDATE_NOT_FOUND');
+          const column =
+            input.mediaType === 'image' ? 'final_image_candidate_id' : 'final_video_candidate_id';
+          await client.query(`UPDATE mio_drama_shots SET ${column}=$2 WHERE id=$1`, [
+            shot.id,
+            input.candidateId,
+          ]);
+          const revision = await this.store.touchShot(client, shot);
+          return { shotId, mediaType: input.mediaType, candidateId: input.candidateId, revision };
+        },
+      ),
+    );
+  }
+}
+
+async function orderedShotIds(client: PoolClient, setId: string): Promise<string[]> {
+  return (
+    await client.query<{ id: string }>(
+      'SELECT id FROM mio_drama_shots WHERE set_id=$1 ORDER BY sort_order',
+      [setId],
+    )
+  ).rows.map(({ id }) => id);
+}

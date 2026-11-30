@@ -1,6 +1,7 @@
 import { MEDIA_VERSION } from '@mio/compute-contracts';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { HttpError } from '@mio/foundation/errors';
+import type { HistoryContext } from '../../asset-library/contracts.ts';
 import type {
   MediaCommand,
   MediaData,
@@ -13,6 +14,26 @@ import type {
 
 export type MediaCommandLane = WorkerResourceClass | 'control';
 export class MediaError extends HttpError<string> {}
+export type MediaBusinessRequest = Extract<
+  MediaRequest,
+  {
+    operation:
+      'frames.extract' | 'video.trim' | 'composition.render' | 'audio.waveform' | 'media.probe';
+  }
+>;
+
+interface PublishedMediaContext {
+  readonly context: HistoryContext;
+  readonly output:
+    | { readonly role: 'primary' }
+    | { readonly role: 'frame'; readonly name: 'frame-0.jpg' | 'frame-1.jpg' };
+  readonly sourceLabel: string;
+  readonly sourceSnapshot: Readonly<Record<string, unknown>>;
+}
+
+export type MediaBusinessContext =
+  PublishedMediaContext | { readonly context?: HistoryContext; readonly output: null };
+
 export interface MediaJobRow {
   id: string;
   owner_id: string;
@@ -21,6 +42,7 @@ export interface MediaJobRow {
   operation: MediaOperation;
   parameters: MediaRequest['parameters'];
   inputs: MediaInputSnapshot[];
+  business_context: MediaBusinessContext | null;
   profile: MediaCommand['profile'];
   state:
     | 'accepted'
@@ -73,15 +95,28 @@ export function canonicalMedia(value: unknown): string {
   }
   return JSON.stringify(value);
 }
-export function mediaRequestHash(request: MediaRequest): string {
+export function mediaRequestHash(request: MediaRequest, business?: MediaBusinessContext): string {
   return sha256Utf8(
     canonicalMedia({
       operation: request.operation,
       inputs: request.inputs,
       parameters: request.parameters,
+      ...(business === undefined ? {} : { business }),
     }),
   );
 }
+export function businessOutput(
+  file: Pick<MediaFile, 'role' | 'name' | 'contentType'>,
+  { output }: MediaBusinessContext,
+): boolean {
+  if (output === null) return false;
+  if (output.role === 'primary')
+    return file.role === 'primary' && file.contentType.startsWith('video/');
+  return (
+    file.role === 'frame' && file.name === output.name && file.contentType.startsWith('image/')
+  );
+}
+
 export function mediaCommand(job: MediaJobRow): MediaCommand {
   return {
     version: MEDIA_VERSION,

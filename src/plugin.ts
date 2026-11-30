@@ -1,3 +1,8 @@
+import { createDramaStore } from './drama/store.ts';
+import { createDramaService } from './drama/service.ts';
+import { createDramaHandler } from './drama/http.ts';
+import { DramaError } from './drama/contracts.ts';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createAccountDeletionRuntime } from './account-deletion/runtime.ts';
 import type { AccountDeletionRuntime } from './account-deletion/runtime.ts';
 import { reclaimDeletedMedia, reclaimDeletedTranscode } from './compute/deleted-results.ts';
@@ -77,6 +82,16 @@ import { createAssetLibraryStore } from './asset-library/store.ts';
 import { createAssetLibraryService } from './asset-library/service.ts';
 import { createAssetLibraryHandler } from './asset-library/http.ts';
 import { createPersonalLibraryHandler } from './personal-library/http.ts';
+import { createCanvasHandler } from './canvas/http.ts';
+import { createCanvasService } from './canvas/service.ts';
+import { openCanvasStore } from './canvas/store.ts';
+import { withCanvasAssetResolution } from './canvas/resolve.ts';
+import { startCanvasDerivatives } from './canvas/derivatives.ts';
+import { startCanvasMediaExecutions } from './canvas/media-worker.ts';
+import type { CanvasMediaPorts } from './canvas/media-worker.ts';
+import { startCanvasExecutions } from './canvas/execution-worker.ts';
+import type { CanvasTextPorts } from './canvas/text-prompt.ts';
+import { startCanvasTextExecutions } from './canvas/text-worker.ts';
 import { createCosStorage } from './integrations/cos.ts';
 import { readComputeConfig } from './compute/config.ts';
 import { createComputeStore } from './compute/transcode/store.ts';
@@ -242,6 +257,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   if (authConfig) {
     const deletionRef: { current?: AccountDeletionRuntime } = {};
     const closeDeletion = () => deletionRef.current?.close();
+    let drama: ReturnType<typeof createDramaService> | undefined;
+    const closeDrama = () => drama?.close();
     let videoAccountDrain: ((owner: string) => Promise<void>) | undefined;
     let admin: AdminService | undefined;
     let notifications: ReturnType<typeof createNotificationService> | undefined;
@@ -281,6 +298,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       ctx.effect(() => async () => {
         await closeMioResources(
           closeDeletion,
+          closeDrama,
           () => acquired.close(),
           () => redis?.close(),
         );
@@ -318,12 +336,15 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       ...dependencies: Array<() => Promise<void> | undefined>
     ) => {
       const deletionDrain = closeDeletion();
+      const dramaDrain = closeDrama();
       const video = videoGenerations?.close();
-      // Cordis disposes sibling effects concurrently. Stop video immediately, then join its drain
-      // before releasing any shared dependency, even if another consumer has a slow close.
+      // Cordis disposes sibling effects concurrently. Stop consumers immediately, then join
+      // their drains before releasing shared dependencies, even if another consumer closes slowly.
       void video?.catch(() => {});
+      void dramaDrain?.catch(() => {});
       return closeMioResources(
         () => deletionDrain,
+        () => dramaDrain,
         ...drains,
         () => video,
         ...dependencies,
@@ -332,6 +353,14 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     let materials: MaterialService | undefined;
     let assets: ReturnType<typeof createAssetService> | undefined;
     let assetLibrary: ReturnType<typeof createAssetLibraryService> | undefined;
+    let canvasStore: Awaited<ReturnType<typeof openCanvasStore>>;
+    let canvasDerivatives: ReturnType<typeof startCanvasDerivatives> | undefined;
+    let canvasExecutions: ReturnType<typeof startCanvasExecutions> | undefined;
+    let canvasMediaExecutions: ReturnType<typeof startCanvasMediaExecutions> | undefined;
+    let canvasMedia: CanvasMediaPorts = {};
+    let canvasComputeMedia: CanvasMediaPorts['media'];
+    let canvasTextExecutions: ReturnType<typeof startCanvasTextExecutions> | undefined;
+    let canvasText: CanvasTextPorts | undefined;
     let storage: Awaited<ReturnType<typeof createStorageAccounting>> | undefined;
     let storageWorker: ReturnType<typeof startStorageReconciliation> | undefined;
     let storageClosing: Promise<void> | undefined;
@@ -397,6 +426,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           objects,
           Boolean(computeConfig),
         ));
+        canvasStore = await openCanvasStore(assetConfig.databaseURL, Boolean(computeConfig));
+        const canvas = canvasStore;
         vision = createConversationVision((owner, id, expected, signal) =>
           acquired.readVisionSource(owner, id, expected, signal),
         );
@@ -409,14 +440,41 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
                 () => audio?.close(),
                 closeAudioAssetDelivery,
                 () => derivatives?.close(),
+                () => canvasDerivatives?.close(),
+                () => canvasExecutions?.close(),
+                () => canvasMediaExecutions?.close(),
+                () => canvasTextExecutions?.close(),
+                () => canvas?.close(),
                 () => library.close(),
                 closeStorage,
               ],
               () => acquired.close(),
             ),
         );
+        if (canvas) {
+          const handler = createCanvasHandler(
+            createCanvasService(
+              canvas,
+              () => Boolean(generations),
+              () => {
+                canvasExecutions?.wake();
+                canvasMediaExecutions?.wake();
+                canvasTextExecutions?.wake();
+              },
+              objects,
+              () => canvasText,
+              (id) => canvasTextExecutions?.cancelLocal(id),
+              () => canvasMedia,
+            ),
+            auth.identity,
+            authConfig.origins,
+          );
+          for (const path of ['/api/v1/canvas-projects', '/api/v1/canvases']) {
+            ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path, handler }));
+          }
+        }
         const libraryHandler = createAssetLibraryHandler(
-          library,
+          canvas ? withCanvasAssetResolution(library, canvas, objects) : library,
           auth.identity,
           authConfig.origins,
         );
@@ -450,6 +508,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         );
       } catch (error) {
         await closeMioResources(
+          () => canvasStore?.close(),
           () => assetLibrary?.close(),
           closeStorage,
           () => (assets ? assets.close() : store.close()),
@@ -458,6 +517,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       }
     }
     let providers: ProviderService | undefined;
+    let prompts: PromptRuntime | undefined;
     let compute: ReturnType<typeof createComputeService> | undefined;
     if (computeConfig && assetConfig && assetResources) {
       const store = await createComputeStore(assetConfig.databaseURL);
@@ -492,9 +552,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         throw error;
       }
     }
+    let media: ReturnType<typeof createMediaService> | undefined;
     if (computeConfig && assetConfig && assetResources) {
       const store = await createMediaStore(assetConfig.databaseURL);
-      let media: ReturnType<typeof createMediaService> | undefined;
       try {
         const acquired = (media = createMediaService(
           store,
@@ -512,11 +572,19 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           },
         ));
         derivatives = startAssetDerivatives(assetResources.store, acquired);
+        if (canvasStore) {
+          canvasComputeMedia = acquired;
+          canvasDerivatives = startCanvasDerivatives(canvasStore, acquired);
+        }
         ctx.effect(() => () => {
           const scheduler = derivatives?.close();
+          const canvasScheduler = canvasDerivatives?.close();
           return closeMioResources(
-            () => acquired.close(),
+            closeDrama,
             () => scheduler,
+            () => canvasScheduler,
+            () => canvasMediaExecutions?.close(),
+            () => acquired.close(),
           );
         });
         ctx.effect(() =>
@@ -529,6 +597,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       } catch (error) {
         const scheduler = derivatives?.close();
         await closeMioResources(
+          () => canvasDerivatives?.close(),
           () => (media ? media.close() : store.close()),
           () => scheduler,
         );
@@ -586,12 +655,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     if (providerConfig) {
       const store = await createProviderStore(providerConfig);
       let ownedProviders: ProviderService | undefined;
-      let prompts: PromptRuntime | undefined;
       let providerClosing: Promise<void> | undefined;
       // Both normal teardown and startup failure join the same drain before touching the pool.
       const closeProviders = () =>
         (providerClosing ??= closeMioResources(
+          closeDrama,
           closeAudioAssetDelivery,
+          () => canvasTextExecutions?.close(),
           () => prompts?.close(),
           () => (ownedProviders ? ownedProviders.close() : store.close()),
         ));
@@ -610,6 +680,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           recordVerification: (ownerId, snapshot, evidence) =>
             acquired.recordVerification({ userId: ownerId }, snapshot, evidence),
         });
+        if (canvasStore) {
+          canvasText = { runtime: prompts, provider: acquired };
+          canvasTextExecutions = startCanvasTextExecutions(canvasStore, canvasText);
+        }
         if (computeConfig && assetResources) {
           audio = createAudioJobService(
             acquired.audioStore,
@@ -632,6 +706,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           () => () =>
             closeWithVideo(
               [
+                () => canvasTextExecutions?.close(),
                 () => prompts!.close(),
                 closeCreationLogs,
                 () => notifications?.close(),
@@ -669,6 +744,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       } catch (error) {
         try {
           await closeMioResources(
+            () => canvasTextExecutions?.close(),
             () => prompts?.close(),
             () => audio?.close(),
             closeProviders,
@@ -838,6 +914,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               generationConfig,
               () => providers,
             ));
+        if (canvasStore) canvasExecutions = startCanvasExecutions(canvasStore, acquired);
         const videoStore = store.videoStore();
         if (compute && generationConfig.videoEnabled) {
           const { store: assetStore, objects } = assetResources;
@@ -867,13 +944,17 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           () => providers,
           videoExecutor,
           videoInputs?.inspect,
+          materials,
         ));
         const ownedVideoGenerations = (videoGenerations = {
           ...admission,
           close: closeVideo,
         });
         ctx.effect(
-          () => () => closeWithVideo([() => conversations?.close()], () => acquired.close()),
+          () => () =>
+            closeWithVideo([() => conversations?.close(), () => canvasExecutions?.close()], () =>
+              acquired.close(),
+            ),
         );
         ctx.effect(() =>
           ctx.webServer.register({
@@ -903,14 +984,24 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         );
       } catch (error) {
         try {
-          await closeMioResources(closeVideo, () =>
-            ownedGenerations ? ownedGenerations.close() : store.close(),
+          await closeMioResources(
+            closeVideo,
+            () => canvasExecutions?.close(),
+            () => (ownedGenerations ? ownedGenerations.close() : store.close()),
           );
         } catch (failure) {
           throw new AggregateError([error, failure], 'Generation startup cleanup failed');
         }
         throw error;
       }
+    }
+    if (canvasStore) {
+      canvasMedia = {
+        video: generationConfig?.videoEnabled && compute ? videoGenerations : undefined,
+        audio,
+        media: canvasComputeMedia,
+      };
+      canvasMediaExecutions = startCanvasMediaExecutions(canvasStore, canvasMedia);
     }
     // Publish a single creation feed only when all three production paths and retention policy exist.
     if (
@@ -1088,6 +1179,58 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           }
         },
       });
+    }
+    if (assetConfig) {
+      const store = await createDramaStore(
+        assetConfig.databaseURL,
+        async (ownerId, voiceRef) => {
+          if (!providers)
+            throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VOICE_UNAVAILABLE');
+          const voice = await providers.voices.get(ownerId, voiceRef);
+          if (!voice.available || !voice.generationAvailable)
+            throw new DramaError(HTTP_STATUS.CONFLICT, 'VOICE_UNAVAILABLE');
+        },
+        async (ownerId, materialId) => {
+          if (!materials)
+            throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'MATERIAL_UNAVAILABLE');
+          const material = await materials.material(
+            { userId: ownerId, sessionId: 'drama-binding' },
+            materialId,
+          );
+          if (material.state !== 'active')
+            throw new DramaError(HTTP_STATUS.CONFLICT, 'MATERIAL_NOT_ACTIVE');
+        },
+      );
+      if (store) {
+        const runtime = prompts;
+        const acquired = (drama = createDramaService(store, {
+          ...(runtime === undefined ? {} : { runtime }),
+          ...(providers === undefined ? {} : { providers }),
+          conversations: () => conversations,
+          images: () => generations,
+          audio: () => audio,
+          videos: () =>
+            videoGenerations && providers && generationConfig?.videoEnabled && computeConfig
+              ? videoGenerations
+              : undefined,
+          media: () => media,
+          objects: () => assetResources?.objects,
+          library: () => assetLibrary,
+        }));
+        ctx.provide('mioConversationProjectContext', acquired.resolveContext);
+        ctx.effect(() => () => closeMioResources(closeDeletion, closeDrama));
+        const handler = createDramaHandler(acquired, auth.identity, authConfig.origins);
+        for (const path of [
+          '/api/v1/drama-projects',
+          '/api/v1/drama-episodes',
+          '/api/v1/drama-compositions',
+          '/api/v1/drama-subjects',
+          '/api/v1/drama-shots',
+          '/api/v1/drama-operations',
+          '/api/v1/visual-styles',
+        ])
+          ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path, handler }));
+      }
     }
     if (storage) {
       const sources: StorageHolderSource[] = [

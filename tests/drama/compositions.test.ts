@@ -1,0 +1,989 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { MEDIA_PROFILE, MEDIA_VERSION, mediaObjectPrefix } from '@mio/compute-contracts';
+import type { MediaCommand, MediaManifest, MediaProbe } from '@mio/compute-contracts';
+import sharp from 'sharp';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import type { CompositionFields } from '../../src/drama/composition-contracts.ts';
+import type { EpisodeRow, ProjectRow } from '../../src/drama/contracts.ts';
+import { openZip } from '../../src/drama/imports/zip.ts';
+import type { ShotCandidateRow, ShotRow } from '../../src/drama/storyboard-contracts.ts';
+import { transaction } from '../../src/generations/transaction.ts';
+import { dramaFixture } from './fixture.ts';
+
+let f: Awaited<ReturnType<typeof dramaFixture>>;
+let image: Buffer;
+beforeAll(async () => {
+  f = await dramaFixture({ imports: true, media: true, exports: true });
+  image = await sharp({
+    create: { width: 360, height: 640, channels: 3, background: '#333355' },
+  })
+    .png()
+    .toBuffer();
+}, 45000);
+afterAll(async () => f?.close());
+
+const request = () => ({ requestId: randomUUID() });
+const projectPath = (id: string) => '/drama-projects/' + id;
+const episodePath = (id: string) => '/drama-episodes/' + id;
+const compositionPath = (id: string) => '/drama-compositions/' + id;
+const exportPath = (episodeId: string) => episodePath(episodeId) + '/jianying-exports';
+const api = (path: string, body?: unknown, method?: string, cookie = f.owner.cookie) =>
+  f.api('/api/v1' + path, body, cookie, method);
+
+type Composition = CompositionFields & { id: string; revision: number; episodeId: string };
+type Export = {
+  id: string;
+  state: string;
+  source: string;
+  assetId: string | null;
+  filename: string | null;
+  errorCode: string | null;
+};
+type Content = {
+  version: number;
+  new_version: string;
+  canvas_config: { width: number; height: number };
+  materials: { videos: { duration: number; width: number; height: number; has_audio: boolean }[] };
+  tracks: {
+    type: string;
+    segments: {
+      source_timerange: { start: number; duration: number };
+      clip: { scale: { x: number; y: number } };
+    }[];
+  }[];
+};
+
+async function json<T>(response: Response, status = 200): Promise<T> {
+  expect(response.status, await response.clone().text()).toBe(status);
+  return response.json() as Promise<T>;
+}
+
+async function scene(aspectRatio = '16:9') {
+  const project = await json<ProjectRow>(
+    await api('/drama-projects', {
+      ...request(),
+      name: '工作区',
+      aspectRatio,
+      creationMode: 'dialogue',
+      visualStyle: '水墨',
+    }),
+    201,
+  );
+  const episode = await json<EpisodeRow>(
+    await api(projectPath(project.id) + '/episodes', {
+      ...request(),
+      episodeNumber: 1,
+      title: '第 1 集',
+    }),
+    201,
+  );
+  return { project, episode };
+}
+
+async function shot(episodeId: string, durationSeconds = 4) {
+  return json<ShotRow & { setRevision: number }>(
+    await api(episodePath(episodeId) + '/shots', {
+      ...request(),
+      shotNumber: 1,
+      description: '镜头',
+      framing: '中景',
+      cameraMotion: '固定机位',
+      angle: '平视拍摄',
+      composition: '中心构图',
+      durationSeconds,
+    }),
+    201,
+  );
+}
+
+async function currentEpisode(projectId: string, episodeId: string) {
+  const { items } = await json<{ items: EpisodeRow[] }>(
+    await api(projectPath(projectId) + '/episodes'),
+  );
+  return items.find(({ id }) => id === episodeId)!;
+}
+
+async function start(projectId: string, episodeId: string) {
+  const episode = await currentEpisode(projectId, episodeId);
+  return json<EpisodeRow>(
+    await api(episodePath(episodeId) + '/start-edit', {
+      ...request(),
+      baseRevision: episode.revision,
+    }),
+  );
+}
+
+async function composition(episodeId: string, aspectRatio = '9:16') {
+  return json<Composition>(
+    await api(episodePath(episodeId) + '/compositions', {
+      ...request(),
+      name: '剪辑工程',
+      aspectRatio,
+      resolution: '720p',
+    }),
+    201,
+  );
+}
+
+async function save(draft: Composition, fields: Partial<CompositionFields>) {
+  return json<Composition>(
+    await api(
+      compositionPath(draft.id),
+      { ...request(), baseRevision: draft.revision, ...fields },
+      'PATCH',
+    ),
+  );
+}
+
+async function final(shot: ShotRow, assetId: string, mediaType: 'image' | 'video') {
+  const path = '/drama-shots/' + shot.id;
+  const candidate = await json<ShotCandidateRow & { revision: number }>(
+    await api(path + '/candidates', {
+      ...request(),
+      baseRevision: shot.revision,
+      assetId,
+      mediaType,
+      source: 'project_upload',
+    }),
+    201,
+  );
+  await json(
+    await api(
+      path + '/final',
+      {
+        ...request(),
+        baseRevision: candidate.revision,
+        mediaType,
+        candidateId: candidate.id,
+      },
+      'PUT',
+    ),
+  );
+}
+
+async function observe(episodeId: string, id: string, expectedState = 'succeeded') {
+  return vi.waitFor(
+    async () => {
+      const result = await json<Export>(await api(exportPath(episodeId) + '/' + id));
+      expect(result.state).toBe(expectedState);
+      return result;
+    },
+    { timeout: 8000, interval: 75 },
+  );
+}
+
+async function resolve(projectId: string | undefined, assetId: string, cookie = f.owner.cookie) {
+  const result = await json<{ assets: { available: boolean; downloadUrl?: string }[] }>(
+    await api(
+      '/assets/resolve',
+      {
+        assetIds: [assetId],
+        ...(projectId === undefined ? {} : { dramaProjectId: projectId }),
+      },
+      'POST',
+      cookie,
+    ),
+  );
+  return result.assets[0]!;
+}
+
+function packageOutput(output: Export) {
+  expect(output).toMatchObject({
+    assetId: expect.any(String),
+    filename: expect.stringMatching(/\.zip$/),
+  });
+  const zip = openZip(f.stored.get(`mio/raw/${output.assetId}/${output.assetId}`)!.bytes);
+  const root = output.filename!.slice(0, -4);
+  return {
+    read: (path: string) => zip.read(root + '/' + path),
+    content: JSON.parse(zip.read(root + '/draft_content.json').toString()) as Content,
+    meta: JSON.parse(zip.read(root + '/draft_meta_info.json').toString()) as unknown,
+  };
+}
+
+async function publishMedia(command: MediaCommand, probe?: MediaProbe) {
+  const prefix = mediaObjectPrefix(command.jobId, command.attemptId);
+  const file = (name: string, bytes: Buffer) => {
+    const key = prefix + name;
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const etag = 'fixture-' + sha256;
+    f.stored.set(key, { bytes, sha256, etag });
+    return { key, etag, sha256, sizeBytes: bytes.length };
+  };
+  const manifest: MediaManifest = {
+    version: MEDIA_VERSION,
+    profile: MEDIA_PROFILE,
+    jobId: command.jobId,
+    attemptId: command.attemptId,
+    operation: command.operation,
+    data: probe === undefined ? {} : { probe },
+    files:
+      probe === undefined
+        ? [
+            {
+              ...file('composition.mp4', Buffer.from('composed fixture')),
+              name: 'composition.mp4',
+              role: 'primary',
+              contentType: 'video/mp4',
+            },
+          ]
+        : [],
+  };
+  await f.receiveMedia({
+    version: MEDIA_VERSION,
+    type: 'media.result',
+    messageId: randomUUID(),
+    commandId: command.messageId,
+    jobId: command.jobId,
+    attemptId: command.attemptId,
+    attempt: command.attempt,
+    state: 'succeeded',
+    manifest: file('manifest.json', Buffer.from(JSON.stringify(manifest))),
+  });
+}
+
+async function renderDraft(draft: Composition) {
+  const path = compositionPath(draft.id) + '/renders';
+  const offset = f.mediaCommands.length;
+  const render = await json<{ id: string; version: number }>(
+    await api(path, {
+      ...request(),
+      baseRevision: draft.revision,
+    }),
+    202,
+  );
+  const command = await vi.waitFor(
+    () => {
+      const command = f.mediaCommands
+        .slice(offset)
+        .find(({ operation }) => operation === 'composition.render');
+      expect(command).toBeDefined();
+      return command!;
+    },
+    { timeout: 7000 },
+  );
+  await publishMedia(command);
+  const ready = await vi.waitFor(
+    async () => {
+      const result = await json<{ state: string; assetId: string }>(
+        await api(path + '/' + render.id),
+      );
+      expect(result.state).toBe('succeeded');
+      return result;
+    },
+    { timeout: 8000 },
+  );
+  return { ...render, ...ready, command };
+}
+
+const silentVideo: MediaProbe = {
+  durationSeconds: 4,
+  format: 'mp4',
+  hasVideo: true,
+  hasAudio: false,
+  width: 320,
+  height: 180,
+  rotation: 0,
+  sampleAspectRatio: '1:1',
+  videoCodec: 'h264',
+  audioCodec: null,
+  sampleRate: null,
+  channels: null,
+  fps: 30,
+  sourceRanges: { video: { start: 0, end: 4 }, audio: null },
+};
+
+async function probeFor(assetId: string, offset = 0) {
+  return vi.waitFor(
+    () => {
+      const probe = f.mediaCommands
+        .slice(offset)
+        .find(
+          ({ operation, inputs }) => operation === 'media.probe' && inputs[0]?.assetId === assetId,
+        );
+      expect(probe).toBeDefined();
+      return probe!;
+    },
+    { timeout: 7000 },
+  );
+}
+
+async function copyProject(project: ProjectRow) {
+  const operation = await json<{ id: string; projectId: string }>(
+    await api(projectPath(project.id) + '/copies', {
+      ...request(),
+      baseRevision: project.revision,
+    }),
+    202,
+  );
+  await vi.waitFor(async () => {
+    expect(await json(await api('/drama-operations/' + operation.id))).toMatchObject({
+      state: 'succeeded',
+    });
+  });
+  const { items: episodes } = await json<{ items: EpisodeRow[] }>(
+    await api(projectPath(operation.projectId) + '/episodes'),
+  );
+  return { projectId: operation.projectId, episode: episodes[0]! };
+}
+
+it('enters editing only with a current shot, supports empty drafts and checks revision, request, and owner', async () => {
+  const { project, episode } = await scene();
+  const path = episodePath(episode.id);
+  expect(
+    await json(await api(path + '/start-edit', { ...request(), baseRevision: 1 }), 409),
+  ).toMatchObject({ error: { code: 'STORYBOARD_REQUIRED' } });
+  expect(
+    await json(await api(path + '/compositions', { ...request(), name: '等待' }), 409),
+  ).toMatchObject({ error: { code: 'EDITING_REQUIRED' } });
+  await shot(episode.id);
+  const current = await currentEpisode(project.id, episode.id);
+  const edit = { ...request(), baseRevision: current.revision };
+  expect(
+    await json(await api(path + '/start-edit', edit, 'POST', f.other.cookie), 404),
+  ).toMatchObject({ error: { code: 'EPISODE_NOT_FOUND' } });
+  const editing = await json<EpisodeRow>(await api(path + '/start-edit', edit));
+  expect(editing.status).toBe('editing');
+  expect(await json(await api(path + '/start-edit', edit))).toEqual(editing);
+  expect(await json(await api(path + '/start-edit', { ...request(), baseRevision: 1 }))).toEqual(
+    editing,
+  );
+  const draft = await composition(episode.id);
+  expect(draft).toMatchObject({
+    aspectRatio: '9:16',
+    revision: 1,
+    timeline: [],
+    libraryAssetIds: [],
+  });
+  expect(
+    await json(await api(compositionPath(draft.id), undefined, 'GET', f.other.cookie), 404),
+  ).toMatchObject({ error: { code: 'COMPOSITION_NOT_FOUND' } });
+  expect(
+    await json(
+      await api(
+        compositionPath(draft.id),
+        { ...request(), baseRevision: 2, name: '旧写入' },
+        'PATCH',
+      ),
+      409,
+    ),
+  ).toMatchObject({ error: { code: 'REVISION_CONFLICT' } });
+  const idempotent = { ...request(), baseRevision: 1, name: '' };
+  const changed = await json<Composition>(
+    await api(compositionPath(draft.id), idempotent, 'PATCH'),
+  );
+  expect(changed).toMatchObject({ revision: 2, name: '' });
+  expect(await json(await api(compositionPath(draft.id), idempotent, 'PATCH'))).toEqual(changed);
+  expect(
+    await json(await api(compositionPath(draft.id), { ...idempotent, name: '变更' }, 'PATCH'), 409),
+  ).toMatchObject({ error: { code: 'REQUEST_CONFLICT' } });
+  const edited = await json<EpisodeRow>(
+    await api(path, { baseRevision: editing.revision, status: 'edited' }, 'PATCH'),
+  );
+  expect(edited.status).toBe('edited');
+  expect(await json(await api(path + '/start-edit', { ...request(), baseRevision: 1 }))).toEqual(
+    edited,
+  );
+});
+
+it('retains unplaced shelf media and occupied tracks through real U1 deletion, purge fixture, reload, and independent composition copy', async () => {
+  const { project, episode } = await scene();
+  await shot(episode.id);
+  await start(project.id, episode.id);
+  const shelf = await f.uploadOriginal('仅素材箱.png', 'image/png', image);
+  const onTrack = await f.uploadOriginal('时间轴素材.png', 'image/png', image);
+  const { historyId } = await f.history(shelf);
+  const foreign = await f.uploadOriginal('他人.png', 'image/png', image, f.other);
+  let draft = await composition(episode.id);
+  expect(
+    await json(
+      await api(
+        compositionPath(draft.id),
+        {
+          ...request(),
+          baseRevision: draft.revision,
+          libraryAssetIds: [foreign],
+        },
+        'PATCH',
+      ),
+      404,
+    ),
+  ).toMatchObject({ error: { code: 'ASSET_NOT_FOUND' } });
+  draft = await save(draft, { libraryAssetIds: [shelf] });
+  expect(draft.timeline).toEqual([]);
+  expect(
+    await json(
+      await api(exportPath(episode.id), {
+        ...request(),
+        compositionId: draft.id,
+      }),
+      409,
+    ),
+  ).toMatchObject({ error: { code: 'JIANYING_MEDIA_REQUIRED' } });
+  draft = await save(draft, {
+    timeline: [
+      {
+        assetId: onTrack,
+        kind: 'image',
+        startSeconds: 0,
+        durationSeconds: 2,
+        track: 0,
+        hidden: false,
+        visualTransform: { x: 0, y: 0, scale: 1, rotation: 0, fit: 'cover' },
+      },
+    ],
+    trackSettings: [{ kind: 'video', index: 0, hidden: false, locked: false, volume: 0 }],
+    subtitleStyle: { outline: 0, margin: 0 },
+  });
+  await json(await api('/asset-history/deletions', { historyIds: [historyId], ...request() }));
+  // Recreate the post-purge state in this isolated database; public U3 cleanup is outside this branch.
+  await transaction(f.pool, async (client) => {
+    const { rows } = await client.query<{ id: string }>(
+      "SELECT recycle_batch_id AS id FROM mio_asset_history WHERE id=$1 AND state='recycled'",
+      [historyId],
+    );
+    const batchId = rows[0]!.id;
+    await client.query("UPDATE mio_asset_history SET state='purged',asset_id=NULL WHERE id=$1", [
+      historyId,
+    ]);
+    await client.query("UPDATE mio_recycle_batches SET state='purged' WHERE id=$1", [batchId]);
+    await client.query('DELETE FROM mio_recycle_members WHERE owner_id=$1 AND batch_id=$2', [
+      f.owner.userId,
+      batchId,
+    ]);
+    await client.query(
+      "DELETE FROM mio_asset_holders WHERE owner_id=$1 AND holder_type='recycle_batch' AND holder_id=$2",
+      [f.owner.userId, batchId],
+    );
+  });
+  await f.reload();
+  expect(await json(await api(compositionPath(draft.id)))).toEqual(draft);
+  for (const id of [shelf, onTrack])
+    expect(await resolve(project.id, id)).toMatchObject({ available: true });
+  const copyInput = { ...request(), baseRevision: draft.revision, name: '' };
+  const copied = await json<Composition>(
+    await api(compositionPath(draft.id) + '/copies', copyInput),
+    201,
+  );
+  expect(await json(await api(compositionPath(draft.id) + '/copies', copyInput), 201)).toEqual(
+    copied,
+  );
+  expect(copied).toMatchObject({
+    revision: 1,
+    name: '',
+    timeline: draft.timeline,
+    libraryAssetIds: [shelf],
+  });
+  const deletion = { ...request(), baseRevision: draft.revision };
+  await json(await api(compositionPath(draft.id), deletion, 'DELETE'));
+  await json(await api(compositionPath(draft.id), deletion, 'DELETE'));
+  const { rows } = await f.pool.query<{ holder_id: string; asset_id: string }>(
+    'SELECT holder_id,asset_id FROM mio_asset_holders WHERE holder_type=$1 AND holder_id LIKE $2 ORDER BY asset_id',
+    ['drama_project:' + project.id, '%/composition/%'],
+  );
+  expect(rows.map(({ holder_id }) => holder_id)).toEqual([
+    `episode/${episode.id}/composition/${copied.id}`,
+    `episode/${episode.id}/composition/${copied.id}`,
+  ]);
+  expect(new Set(rows.map(({ asset_id }) => asset_id))).toEqual(new Set([shelf, onTrack]));
+  for (const id of [shelf, onTrack])
+    expect(await resolve(project.id, id)).toMatchObject({ available: true });
+
+  const { projectId: targetProjectId, episode: target } = await copyProject(project);
+  expect(target).toMatchObject({ status: 'editing' });
+  expect(target.id).not.toBe(episode.id);
+  const { items: drafts } = await json<{ items: Composition[] }>(
+    await api(episodePath(target.id) + '/compositions'),
+  );
+  expect(drafts).toHaveLength(1);
+  expect(drafts[0]).toMatchObject({
+    episodeId: target.id,
+    revision: 1,
+    timeline: copied.timeline,
+    libraryAssetIds: [shelf],
+  });
+  expect(drafts[0]!.id).not.toBe(copied.id);
+  for (const id of [shelf, onTrack])
+    expect(await resolve(targetProjectId, id)).toMatchObject({ available: true });
+});
+
+it('exports exact direct and composition original bytes, preserving auto portrait, ZIP privacy, and no producer history', async () => {
+  const { project, episode } = await scene('9:16');
+  const firstShot = await shot(episode.id);
+  const portrait = await f.uploadOriginal('原件竖图.png', 'image/png', image);
+  const shelf = await f.uploadOriginal('不在轨道.png', 'image/png', image);
+  await final(firstShot, portrait, 'image');
+  const direct = await json<Export>(await api(exportPath(episode.id), request()), 202);
+  const boardZip = packageOutput(await observe(episode.id, direct.id));
+  expect(boardZip.content.canvas_config).toMatchObject({ width: 1080, height: 1920 });
+  expect(boardZip.read(`Resources/${portrait}.png`)).toEqual(image);
+  await start(project.id, episode.id);
+  let draft = await composition(episode.id, 'auto');
+  draft = await save(draft, {
+    libraryAssetIds: [shelf],
+    timeline: [
+      {
+        kind: 'image',
+        assetId: portrait,
+        startSeconds: 0,
+        track: 0,
+        durationSeconds: 2,
+        visualTransform: { x: 0, y: 0, scale: 1, rotation: 0, fit: 'cover' },
+        hidden: false,
+      },
+    ],
+  });
+  const input = { ...request(), compositionId: draft.id, baseRevision: draft.revision };
+  const accepted = await json<Export>(await api(exportPath(episode.id), input), 202);
+  const ready = await observe(episode.id, accepted.id);
+  const editorZip = packageOutput(ready);
+  expect(editorZip.content).toMatchObject({
+    version: 360000,
+    new_version: '114.0.0',
+    canvas_config: { width: 720, height: 1280 },
+  });
+  expect(editorZip.content.tracks[0]!.segments[0]!.clip.scale).toEqual({ x: 1, y: 1 });
+  expect(editorZip.meta).toBeTypeOf('object');
+  expect(editorZip.read(`Resources/${portrait}.png`)).toEqual(image);
+  expect(() => editorZip.read(`Resources/${shelf}.png`)).toThrow();
+  expect(await json(await api(exportPath(episode.id), input), 202)).toEqual(ready);
+  const assetId = ready.assetId!;
+  expect(await resolve(project.id, assetId)).toMatchObject({
+    available: true,
+    downloadUrl: expect.stringContaining('/mio/raw/'),
+  });
+  expect(await resolve(undefined, assetId)).toMatchObject({ available: false });
+  const another = await scene();
+  expect(await resolve(another.project.id, assetId)).toMatchObject({ available: false });
+  expect(await resolve(project.id, assetId, f.other.cookie)).toMatchObject({ available: false });
+  await json(await api('/assets/' + assetId), 404);
+  await json(await api('/assets/' + assetId + '/complete', {}), 404);
+  await json(await api(exportPath(another.episode.id) + '/' + ready.id), 404);
+  const { rows } = await f.pool.query(
+    'SELECT id FROM mio_asset_history WHERE asset_id=ANY($1::uuid[])',
+    [[assetId, direct.id]],
+  );
+  expect(rows).toEqual([]);
+
+  const first = await renderDraft(draft);
+  expect(first.command.parameters).toMatchObject({ aspectRatio: 'auto' });
+  const video = await f.uploadOriginal(
+    '带原声的横版.mp4',
+    'video/mp4',
+    Buffer.from('wide audiovisual fixture'),
+  );
+  draft = await save(draft, {
+    aspectRatio: '9:16',
+    timeline: [
+      {
+        kind: 'video',
+        assetId: video,
+        track: 0,
+        startSeconds: 0,
+        durationSeconds: 2,
+        hasAudio: false,
+      },
+      {
+        kind: 'audio',
+        assetId: video,
+        track: 0,
+        startSeconds: 0,
+        durationSeconds: 2,
+        sourceStartSeconds: 0,
+        volume: 0,
+        muted: false,
+      },
+    ],
+  });
+  const second = await renderDraft(draft);
+  expect(second.command.inputs).toHaveLength(1);
+  expect(second.command.parameters).toMatchObject({
+    aspectRatio: '9:16',
+    items: [
+      { kind: 'video', inputIndex: 0, muted: true },
+      { kind: 'audio', inputIndex: 0, sourceStartSeconds: 0, volume: 0, muted: false },
+    ],
+  });
+  expect(second.assetId).not.toBe(first.assetId);
+  expect(await json(await api(projectPath(project.id) + '/overview'))).toMatchObject({
+    media: {
+      films: [
+        { version: 2, assetId: second.assetId },
+        { version: 1, assetId: first.assetId },
+      ],
+    },
+  });
+  expect(
+    (
+      await f.pool.query('SELECT asset_id FROM mio_asset_history WHERE asset_id=ANY($1::uuid[])', [
+        [first.assetId, second.assetId],
+      ])
+    ).rowCount,
+  ).toBe(2);
+
+  draft = await save(draft, { libraryAssetIds: [shelf, first.assetId] });
+  const { projectId: targetProjectId, episode: targetEpisode } = await copyProject(project);
+  const { items: targetDrafts } = await json<{ items: Composition[] }>(
+    await api(episodePath(targetEpisode.id) + '/compositions'),
+  );
+  expect(targetDrafts).toHaveLength(1);
+  const targetDraft = targetDrafts[0]!;
+  expect(targetDraft).toMatchObject({
+    episodeId: targetEpisode.id,
+    revision: 1,
+    timeline: draft.timeline,
+    libraryAssetIds: [shelf, first.assetId],
+  });
+  expect(await json(await api(projectPath(targetProjectId) + '/overview'))).toMatchObject({
+    media: { films: [], shots: [{ imageAssetId: portrait }] },
+  });
+  for (const id of [portrait, shelf, video, first.assetId]) {
+    expect(await resolve(targetProjectId, id)).toMatchObject({ available: true });
+  }
+  for (const id of [second.assetId, direct.id, ready.id]) {
+    expect(await resolve(targetProjectId, id)).toMatchObject({ available: false });
+  }
+  await json(await api(compositionPath(targetDraft.id) + '/renders/' + first.id), 404);
+  await json(await api(exportPath(targetEpisode.id) + '/' + ready.id), 404);
+
+  await json(await api(projectPath(project.id), { baseRevision: project.revision }, 'DELETE'));
+  expect(await observe(episode.id, ready.id)).toEqual(ready);
+  for (const render of [first, second]) {
+    expect(
+      await json(await api(compositionPath(draft.id) + '/renders/' + render.id)),
+    ).toMatchObject({ state: 'succeeded', assetId: render.assetId });
+    expect(await resolve(project.id, render.assetId)).toMatchObject({ available: true });
+  }
+  expect(await resolve(project.id, ready.assetId!)).toMatchObject({ available: true });
+  const actualHolds = (
+    await f.pool.query<{ holder_id: string; asset_id: string }>(
+      `SELECT holder_id,asset_id FROM mio_asset_holders WHERE holder_type=$1
+      AND asset_id=ANY($2::uuid[]) ORDER BY holder_id`,
+      ['drama_project:' + targetProjectId, [first.assetId, second.assetId, direct.id, ready.id]],
+    )
+  ).rows;
+  expect(actualHolds).toEqual([
+    {
+      holder_id: `episode/${targetEpisode.id}/composition/${targetDraft.id}`,
+      asset_id: first.assetId,
+    },
+  ]);
+  expect(
+    (
+      await f.pool.query(
+        'SELECT asset_id FROM mio_asset_history WHERE asset_id=ANY($1::uuid[]) ORDER BY asset_id',
+        [[first.assetId, second.assetId, direct.id, ready.id]],
+      )
+    ).rows,
+  ).toEqual([first.assetId, second.assetId].sort().map((asset_id) => ({ asset_id })));
+});
+
+it('reuses a verified probe for a 4-second silent final video on a 15-second shot and fails a composition source window beyond EOF', async () => {
+  const { project, episode } = await scene();
+  const firstShot = await shot(episode.id, 15);
+  const bytes = Buffer.from('known private 4-second source through native transport fixture');
+  const video = await f.uploadOriginal('无声定稿.mp4', 'video/mp4', bytes);
+  // This source predates automatic derivative registration. The normal private probe path must fill its metadata.
+  await f.pool.query('DELETE FROM mio_asset_derivative_intents WHERE asset_id=$1', [video]);
+  await final(firstShot, video, 'video');
+  const direct = await json<Export>(await api(exportPath(episode.id), request()), 202);
+  await publishMedia(await probeFor(video), silentVideo);
+  const zip = packageOutput(await observe(episode.id, direct.id));
+  expect(zip.read(`Resources/${video}.mp4`)).toEqual(bytes);
+  expect(zip.content.materials.videos[0]).toMatchObject({
+    duration: 4_000_000,
+    width: 320,
+    height: 180,
+    has_audio: false,
+  });
+  expect(zip.content.tracks[0]!.segments[0]!.source_timerange).toEqual({
+    start: 0,
+    duration: 4_000_000,
+  });
+  await start(project.id, episode.id);
+  let draft = await composition(episode.id);
+  draft = await save(draft, {
+    timeline: [{ kind: 'video', assetId: video, track: 0, startSeconds: 0, durationSeconds: 15 }],
+  });
+  const tooLong = await json<Export>(
+    await api(exportPath(episode.id), {
+      ...request(),
+      compositionId: draft.id,
+    }),
+    202,
+  );
+  expect(await observe(episode.id, tooLong.id, 'failed')).toMatchObject({
+    assetId: null,
+    errorCode: 'JIANYING_SOURCE_WINDOW_INVALID',
+  });
+  expect(
+    f.mediaCommands.filter(
+      ({ operation, inputs }) => operation === 'media.probe' && inputs[0]?.assetId === video,
+    ),
+  ).toHaveLength(1);
+});
+
+it('matches the selected soundtrack range when the picture lasts four seconds and its audio lasts two', async () => {
+  const { project, episode } = await scene();
+  await shot(episode.id);
+  await start(project.id, episode.id);
+  const video = await f.uploadOriginal(
+    '短音轨.mp4',
+    'video/mp4',
+    Buffer.from('4s picture with 2s audio source'),
+  );
+  let draft = await composition(episode.id);
+  const visual = {
+    kind: 'video' as const,
+    assetId: video,
+    track: 0,
+    startSeconds: 0,
+    durationSeconds: 4,
+    hasAudio: false,
+  };
+  const audio = {
+    kind: 'audio' as const,
+    assetId: video,
+    track: 0,
+    startSeconds: 0,
+    sourceStartSeconds: 0,
+    volume: 0,
+    muted: false,
+  };
+  draft = await save(draft, { timeline: [visual, { ...audio, durationSeconds: 4 }] });
+
+  const hiddenProbe = await api('/compute/media', {
+    ...request(),
+    operation: 'media.probe',
+    inputs: [{ assetId: video }],
+    parameters: { sourceRanges: true },
+  });
+  expect(await json(hiddenProbe, 400)).toMatchObject({ error: { code: 'MEDIA_INPUT_INVALID' } });
+
+  const rejected = await json<Export>(
+    await api(exportPath(episode.id), {
+      ...request(),
+      compositionId: draft.id,
+    }),
+    202,
+  );
+  const command = await probeFor(video);
+  expect(command.parameters).toEqual({ sourceRanges: true });
+  await publishMedia(command, {
+    ...silentVideo,
+    hasAudio: true,
+    audioCodec: 'aac',
+    sampleRate: 48000,
+    channels: 2,
+    sourceRanges: { video: { start: 0, end: 4 }, audio: { start: 0, end: 2 } },
+  });
+  expect(await observe(episode.id, rejected.id, 'failed')).toMatchObject({
+    errorCode: 'JIANYING_SOURCE_WINDOW_INVALID',
+  });
+
+  draft = await save(draft, { timeline: [visual, { ...audio, durationSeconds: 2 }] });
+  const accepted = await json<Export>(
+    await api(exportPath(episode.id), {
+      ...request(),
+      compositionId: draft.id,
+    }),
+    202,
+  );
+  const zip = packageOutput(await observe(episode.id, accepted.id));
+  expect(
+    zip.content.tracks.map((track) => ({
+      type: track.type,
+      duration: track.segments[0]!.source_timerange.duration,
+    })),
+  ).toEqual([
+    { type: 'video', duration: 4_000_000 },
+    { type: 'audio', duration: 2_000_000 },
+  ]);
+  expect(
+    f.mediaCommands.filter(
+      ({ operation, inputs }) => operation === 'media.probe' && inputs[0]?.assetId === video,
+    ),
+  ).toHaveLength(1);
+});
+
+it('lets a new export explicitly recover from a failed probe while the original request is stable', async () => {
+  const { episode } = await scene();
+  const firstShot = await shot(episode.id);
+  const video = await f.uploadOriginal(
+    '探测失败后重试.mp4',
+    'video/mp4',
+    Buffer.from('stable retry fixture'),
+  );
+  await f.pool.query('DELETE FROM mio_asset_derivative_intents WHERE asset_id=$1', [video]);
+  await final(firstShot, video, 'video');
+  const input = request();
+  const first = await json<Export>(await api(exportPath(episode.id), input), 202);
+  const command = await probeFor(video);
+  await f.receiveMedia({
+    version: MEDIA_VERSION,
+    type: 'media.result',
+    messageId: randomUUID(),
+    commandId: command.messageId,
+    jobId: command.jobId,
+    attemptId: command.attemptId,
+    attempt: command.attempt,
+    state: 'failed',
+    errorCode: 'INPUT_INVALID',
+  });
+  const failed = await observe(episode.id, first.id, 'failed');
+  expect(failed).toMatchObject({ errorCode: 'JIANYING_ASSET_UNAVAILABLE', assetId: null });
+  expect(await json(await api(exportPath(episode.id), input), 202)).toEqual(failed);
+  const offset = f.mediaCommands.length;
+  const next = await json<Export>(await api(exportPath(episode.id), request()), 202);
+  const nextCommand = await probeFor(video, offset);
+  expect(nextCommand.jobId).not.toBe(command.jobId);
+  await publishMedia(nextCommand, silentVideo);
+  expect(await observe(episode.id, next.id)).toMatchObject({ assetId: expect.any(String) });
+  expect(
+    f.mediaCommands.filter(
+      ({ operation, inputs }) => operation === 'media.probe' && inputs[0]?.assetId === video,
+    ),
+  ).toHaveLength(2);
+});
+
+it('isolates reconciling probes so later exports can progress and the old request can observe trusted bytes', async () => {
+  const stuck = [];
+  for (let index = 0; index < 4; index++) {
+    const { episode } = await scene();
+    const firstShot = await shot(episode.id);
+    const video = await f.uploadOriginal(
+      '未明状态.mp4',
+      'video/mp4',
+      Buffer.from('private reconciling source ' + index),
+    );
+    await f.pool.query('DELETE FROM mio_asset_derivative_intents WHERE asset_id=$1', [video]);
+    await final(firstShot, video, 'video');
+    const input = request();
+    const exportRow = await json<Export>(await api(exportPath(episode.id), input), 202);
+    const command = await probeFor(video);
+    // This is the native outbox's state after it exhausts recovery for a missing worker receipt.
+    await f.pool.query("UPDATE mio_media_jobs SET state='reconciling' WHERE id=$1", [
+      command.jobId,
+    ]);
+    expect(await observe(episode.id, exportRow.id, 'unknown')).toMatchObject({
+      assetId: null,
+      errorCode: 'JIANYING_PROBE_UNKNOWN',
+    });
+    stuck.push({ episode, video, exportRow, input, command });
+  }
+  const { episode, video, exportRow, input, command } = stuck[0]!;
+  const offset = f.mediaCommands.length;
+  const next = await json<Export>(await api(exportPath(episode.id), request()), 202);
+  const later = await probeFor(video, offset);
+  expect(later.jobId).not.toBe(command.jobId);
+  await publishMedia(later, silentVideo);
+  const completed = await observe(episode.id, next.id);
+  const recovered = await observe(episode.id, exportRow.id);
+  expect(recovered.assetId).not.toBe(completed.assetId);
+  expect(await json(await api(exportPath(episode.id), input), 202)).toEqual(recovered);
+  expect(
+    f.mediaCommands.filter(
+      ({ operation, inputs }) => operation === 'media.probe' && inputs[0]?.assetId === video,
+    ),
+  ).toHaveLength(2);
+}, 20_000);
+
+it('rejects a storyboard export with a declared oversized video before starting any native probe or object reads', async () => {
+  const { episode } = await scene();
+  const firstShot = await shot(episode.id);
+  const video = await f.uploadOriginal('越界原件.mp4', 'video/mp4', Buffer.from('size-only test'));
+  await f.pool.query('DELETE FROM mio_asset_derivative_intents WHERE asset_id=$1', [video]);
+  const { rows } = await f.pool.query<{ key: string }>(
+    'UPDATE mio_assets SET size_bytes=$2 WHERE id=$1 RETURNING raw_key AS key',
+    [video, 129 * 1024 * 1024],
+  );
+  const key = rows[0]!.key;
+  await final(firstShot, video, 'video');
+  const heads = f.objects.head.mock.calls.filter(([value]) => value === key).length;
+  const gets = f.objects.readMedia.mock.calls.filter(([value]) => value === key).length;
+  expect(await json(await api(exportPath(episode.id), request()), 413)).toMatchObject({
+    error: { code: 'JIANYING_EXPORT_TOO_LARGE' },
+  });
+  expect(f.objects.head.mock.calls.filter(([value]) => value === key)).toHaveLength(heads);
+  expect(f.objects.readMedia.mock.calls.filter(([value]) => value === key)).toHaveLength(gets);
+  expect(
+    f.mediaCommands.filter(
+      ({ operation, inputs }) => operation === 'media.probe' && inputs[0]?.assetId === video,
+    ),
+  ).toEqual([]);
+});
+
+it('reclaims a private ZIP whose PUT crosses episode deletion, without publishing an asset or history', async () => {
+  const { project, episode } = await scene();
+  const firstShot = await shot(episode.id);
+  await final(firstShot, await f.uploadOriginal('待迟到.png', 'image/png', image), 'image');
+  const arrived = Promise.withResolvers<string>(),
+    release = Promise.withResolvers<void>();
+  const put = f.archiveTransport.getMockImplementation()!;
+  f.archiveTransport.mockImplementationOnce(async (key, input, sha256) => {
+    arrived.resolve(key);
+    await release.promise;
+    return put(key, input, sha256);
+  });
+  const pending = await json<Export>(await api(exportPath(episode.id), request()), 202);
+  try {
+    const key = await arrived.promise;
+    const current = await currentEpisode(project.id, episode.id);
+    await json(await api(episodePath(episode.id), { baseRevision: current.revision }, 'DELETE'));
+    await json(await api(exportPath(episode.id) + '/' + pending.id), 404);
+    release.resolve();
+    await vi.waitFor(
+      async () => {
+        expect(f.stored.has(key)).toBe(false);
+        expect(f.objects.delete).toHaveBeenCalledWith(key, expect.anything());
+        expect(
+          (await f.pool.query('SELECT id FROM mio_assets WHERE id=$1', [pending.id])).rows,
+        ).toEqual([]);
+        expect(
+          (await f.pool.query('SELECT state FROM mio_asset_gc_objects WHERE object_key=$1', [key]))
+            .rows,
+        ).toEqual([{ state: 'deleted' }]);
+      },
+      { timeout: 8000 },
+    );
+  } finally {
+    release.resolve();
+  }
+  expect(
+    (await f.pool.query('SELECT id FROM mio_asset_history WHERE asset_id=$1', [pending.id])).rows,
+  ).toEqual([]);
+});
+
+it('recovers a lost ZIP acknowledgement after reload from exactly one stored object', async () => {
+  const { project, episode } = await scene();
+  const firstShot = await shot(episode.id);
+  await final(firstShot, await f.uploadOriginal('丢回执.png', 'image/png', image), 'image');
+  const transport = f.archiveTransport.getMockImplementation()!;
+  const originalHead = f.objects.head.getMockImplementation()!;
+  let archiveKey = '';
+  f.archiveTransport.mockImplementationOnce(async (key, input, sha256) => {
+    archiveKey = key;
+    await transport(key, input, sha256);
+    throw new Error('injected lost upload receipt');
+  });
+  f.objects.head.mockImplementation(async (key) => {
+    if (key === archiveKey) throw new Error('injected first observation loss');
+    return originalHead(key);
+  });
+  const input = request();
+  try {
+    const admitted = await json<Export>(await api(exportPath(episode.id), input), 202);
+    expect(await observe(episode.id, admitted.id, 'unknown')).toMatchObject({
+      errorCode: 'JIANYING_EXPORT_RECEIPT_UNKNOWN',
+      assetId: null,
+    });
+    f.objects.head.mockImplementation(originalHead);
+    await f.reload();
+    const ready = await observe(episode.id, admitted.id);
+    expect(f.archiveTransport.mock.calls.filter(([key]) => key === archiveKey)).toHaveLength(1);
+    expect(await json(await api(exportPath(episode.id), input), 202)).toEqual(ready);
+    expect(await resolve(project.id, ready.assetId!)).toMatchObject({ available: true });
+  } finally {
+    f.objects.head.mockImplementation(originalHead);
+  }
+});

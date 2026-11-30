@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { describe, expect, test, vi, onTestFinished } from 'vitest';
-import { downloadPaths } from '../../src/asset-library/download-paths.ts';
+import { downloadName, downloadPaths } from '../../src/asset-library/download-paths.ts';
 import { replaceBusinessAssetReference } from '../../src/asset-library/references.ts';
 import { dramaSchemaSQL } from '../../src/drama/schema.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
@@ -36,7 +36,7 @@ async function downloadFixture() {
   onTestFinished(() => new Promise<void>((done) => server.close(() => done())));
   const sign = vi.fn(
     (key: string, name?: string) =>
-      `http://127.0.0.1:${address.port}/${key}?${new URLSearchParams({ name: name ?? '', version: String(++generation) })}`,
+      `http://127.0.0.1:${address.port}/${key}?${new URLSearchParams({ name: name ?? '', version: String(++generation), 'q-sign-time': `${Math.floor(Date.now() / 1000)};${Math.floor(Date.now() / 1000) + 297}` })}`,
   );
   const head = vi.fn(async () => ({
     size: contents.length,
@@ -93,6 +93,10 @@ describe('private download API', () => {
       contentType: 'image/png',
       size: 42,
     });
+    const signedUntil = Number(
+      new URL(view.downloadUrl).searchParams.get('q-sign-time')!.split(';')[1],
+    );
+    expect(Date.parse(view.expiresAt)).toBe(signedUntil * 1000);
     expect(Date.parse(view.expiresAt) - Date.now()).toBeGreaterThan(295_000);
     expect(Date.parse(view.expiresAt) - Date.now()).toBeLessThanOrEqual(300_000);
     expect(f.head).not.toHaveBeenCalled();
@@ -211,6 +215,13 @@ describe('private download API', () => {
     expect((await f.call(manifest, { items: [folder(big.folderId)] })).status).toBe(409);
     expect(f.head).not.toHaveBeenCalled();
     expect(f.sign).not.toHaveBeenCalled();
+  });
+
+  test('fits special MIME aliases and dot-only logical names to the actual extension', () => {
+    expect(downloadName('角色封面.xxx', 'image/vnd.microsoft.icon')).toBe('角色封面.ico');
+    expect(downloadName('角色配音.wav', 'audio/x-ms-wma')).toBe('角色配音.wma');
+    expect(downloadName('...', 'image/png')).toBe('_.png');
+    expect(downloadName('原始.PNG', 'image/png')).toBe('原始.PNG');
   });
 
   test('keeps every deep, colliding code point and device-name escape within the path budget', () => {

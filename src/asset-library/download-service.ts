@@ -43,16 +43,21 @@ export function createDownloads(
   store: Pick<AssetLibraryStore, 'planDownload'>,
   objects: AssetObjectStore,
 ) {
-  const sign = (file: DownloadFile, name: string, expiresAt: string) => ({
-    source: file.source,
-    assetId: file.assetId,
-    name,
-    contentType: file.contentType,
-    size: file.size,
-    downloadUrl: objects.downloadUrl(file.key, name),
-    expiresAt,
-  });
-  const expiry = () => new Date(epochMs() + expiresIn * 1000).toISOString();
+  const expiry = () => new Date((Math.floor(epochMs() / 1000) + expiresIn) * 1000).toISOString();
+  const sign = (file: DownloadFile, name: string, fallbackExpiry: string) => {
+    const downloadUrl = objects.downloadUrl(file.key, name);
+    const signed = new URL(downloadUrl).searchParams.get('q-sign-time');
+    const end = signed?.match(/^\d+;(\d{1,10})$/)?.[1];
+    return {
+      source: file.source,
+      assetId: file.assetId,
+      name,
+      contentType: file.contentType,
+      size: file.size,
+      downloadUrl,
+      expiresAt: end === undefined ? fallbackExpiry : new Date(Number(end) * 1000).toISOString(),
+    };
+  };
   return {
     async resolve(actor: AssetPrincipal, source: DownloadSource) {
       const { files } = await store.planDownload(actor.userId, { items: [source] });
@@ -63,15 +68,19 @@ export function createDownloads(
       const plan = await store.planDownload(actor.userId, input);
       const paths = downloadPaths(plan.folders, plan.files);
       const checksums = await downloadChecksums(objects, paths.files);
-      const expiresAt = expiry();
+      const fallbackExpiry = expiry();
+      const files = paths.files.map((file) => ({
+        ...sign(file, file.name, fallbackExpiry),
+        path: file.path,
+        ...checksums.get(file.key)!,
+      }));
       return {
         directories: paths.directories.map(({ folderId, path }) => ({ folderId, path })),
-        files: paths.files.map((file) => ({
-          ...sign(file, file.name, expiresAt),
-          path: file.path,
-          ...checksums.get(file.key)!,
-        })),
-        expiresAt,
+        files,
+        expiresAt: files.reduce(
+          (earliest, file) => (earliest < file.expiresAt ? earliest : file.expiresAt),
+          files[0]?.expiresAt ?? fallbackExpiry,
+        ),
       };
     },
   };

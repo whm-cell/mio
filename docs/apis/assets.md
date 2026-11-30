@@ -317,7 +317,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 - `{kind:"item",libraryItemId}` 选取本人的活动个人库文件。
 - `{kind:"business_reference",assetId,context:{type:"canvas"|"drama_project",id},positionId}` 选取该作品中本人已保存的确切媒体位置。作品归档和来源历史回收后仍可按现存位置访问。
 
-成功：200 `{source,assetId,name,contentType,size,downloadUrl,expiresAt}`。`name` 使用逻辑名称及对应已登记媒体类型的扩展名，`size` 为原件字节数，`expiresAt` 为 UTC 时间。签名以 attachment 方式授权浏览器直连私有 COS GET，默认有效 5 分钟。续签时重新提交同一 `source`，并重新核对归属、状态和保存位置。
+成功：200 `{source,assetId,name,contentType,size,downloadUrl,expiresAt}`。`name` 使用逻辑名称及对应已登记媒体类型的扩展名，`size` 为原件字节数，`expiresAt` 为 UTC 秒级签名截止时间。临时 COS 凭据可提前失效。签名以 attachment 方式授权浏览器直连私有 COS GET，默认有效 5 分钟。续签时重新提交同一 `source`，并重新核对归属、状态和保存位置。
 
 错误：无权、缺失、已彻底删除或已认领清理的资产返回 404。本人历史或文件已在回收站时返回 409。
 
@@ -327,9 +327,9 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 身份：当前登录用户。
 
-输入：`{items}` 或 `{dramaProjectId}`，Origin 和 JSON 规则同下载解析，正文上限 256 KiB。`items` 为 1 至 200 个不同逻辑身份，可混合单文件 `source` 和 `{kind:"folder",folderId}`。`dramaProjectId` 取本人项目总览中的项目封面、主体当前定稿、当前分镜定稿图和视频、当前分镜配音与成功成片。每个位置均需具有本人有效持有。
+输入：`{items}` 或 `{dramaProjectId}`，Origin 和 JSON 规则同下载解析，正文上限 256 KiB。`items` 为 1 至 200 个不同逻辑身份，可混合单文件 `source` 和 `{kind:"folder",folderId}`。`dramaProjectId` 取本人项目总览中的媒体封面、主体当前定稿、当前分镜定稿图和视频、当前分镜配音与成功成片。每个位置均需具有本人有效持有。
 
-成功：200 `{directories,files,expiresAt}`。`directories` 为 `{folderId,path}` 数组，包含空目录。`files` 在单文件解析字段上附加包内 `path`、`sha256` 及 `crc64`。摘要来自 COS `HEAD`，字段缺失时相应值为 `null`。CRC64 以十进制字符串表达。服务端按原件去重并有界读取元数据。下载仍以逻辑身份输出不同副本。新签名在元数据全部核验后产生，`files[].source` 可单独续签。
+成功：200 `{directories,files,expiresAt}`。`directories` 为 `{folderId,path}` 数组，包含空目录。`files` 在单文件解析字段上附加包内 `path`、`sha256` 及 `crc64`。摘要来自 COS `HEAD`，字段缺失时相应值为 `null`。CRC64 以十进制字符串表达。服务端按原件去重并有界读取元数据。下载仍以逻辑身份输出不同副本。新签名在元数据全部核验后产生，清单级 `expiresAt` 为最早的文件签名截止。`files[].source` 可单独续签。
 
 目录递归展开，父子同选保留一次，展开上限 500 包含目录及文件。路径使用 UTF-8 相对路径和 `/`，总长不超过 240 字节。同级名称冲突按稳定逻辑身份编号，规范化处理穿越、非法字符与超长名称。源名称和目录位置保持原样。
 

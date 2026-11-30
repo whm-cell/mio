@@ -13,17 +13,33 @@ const extensions = new Map([
   ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'docx'],
   ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'xlsx'],
   ['image/svg+xml', 'svg'],
+  ['image/vnd.microsoft.icon', 'ico'],
+  ['image/x-icon', 'ico'],
+  ['audio/x-ms-wma', 'wma'],
+  ['video/x-ms-wmv', 'wmv'],
+  ['video/x-matroska', 'mkv'],
+  ['video/x-msvideo', 'avi'],
+  ['audio/x-aiff', 'aiff'],
   ['image/tiff', 'tiff'],
   ['audio/x-flac', 'flac'],
 ]);
 
 export function downloadName(name: string, contentType: string): string {
   const mime = contentType.toLowerCase();
-  const extension = mediaExtension(mime) ?? extensions.get(mime) ?? mime.split('/')[1]!;
+  const extension =
+    mediaExtension(mime) ??
+    extensions.get(mime) ??
+    /^(?:image|video|audio)\/([a-z0-9]{1,12})$/.exec(mime)?.[1];
+  if (extension === undefined) return /^[.\s]*$/u.test(name) ? '_' : name;
   const dot = name.lastIndexOf('.');
-  const ending = dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
-  if (ending === extension || (extension === 'jpg' && ending === 'jpeg')) return name;
-  return `${dot > 0 ? name.slice(0, dot) : name}.${extension}`;
+  const inputSuffix = dot > 0 ? name.slice(dot + 1) : '';
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const existing = inputSuffix.toLowerCase();
+  const suffix =
+    existing === extension || (extension === 'jpg' && existing === 'jpeg')
+      ? inputSuffix
+      : extension;
+  return `${/^[.\s]*$/u.test(stem) ? '_' : stem}.${suffix}`;
 }
 
 function safeName(name: string): string {

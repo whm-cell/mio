@@ -482,6 +482,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           '/api/v1/asset-history',
           '/api/v1/asset-history/deletions',
           '/api/v1/assets/resolve',
+          '/api/v1/downloads/resolve',
+          '/api/v1/downloads/manifest',
         ]) {
           ctx.effect(() =>
             ctx.webServer.register({ kind: 'exact', path, handler: libraryHandler }),

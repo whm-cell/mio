@@ -4,6 +4,8 @@ import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { AssetPrincipal } from '../assets/contracts.ts';
 import { readJsonBody, RequestBodyError } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
+import { PersonalLibraryError } from '../personal-library/contracts.ts';
+import { parseDownloadManifest, parseDownloadResolve } from './download-http.ts';
 import { AssetLibraryError } from './contracts.ts';
 import type {
   HistoryCursor,
@@ -133,7 +135,10 @@ export function createAssetLibraryHandler(
       const list = url.pathname === '/api/v1/asset-history';
       const deletion = url.pathname === '/api/v1/asset-history/deletions';
       const resolve = url.pathname === '/api/v1/assets/resolve';
-      if (!list && !deletion && !resolve) return fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
+      const downloadResolve = url.pathname === '/api/v1/downloads/resolve';
+      const downloadManifest = url.pathname === '/api/v1/downloads/manifest';
+      if (!list && !deletion && !resolve && !downloadResolve && !downloadManifest)
+        return fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
       const method = list ? 'GET' : 'POST';
       if (!list && url.search) throw new QueryError();
       if (request.method === 'OPTIONS') {
@@ -160,18 +165,25 @@ export function createAssetLibraryHandler(
       if (list)
         result = await service.history(actor, parseHistoryQuery(url.searchParams, actor.userId));
       else {
-        const value = await readJsonBody(request, 8192, true);
+        const value = await readJsonBody(request, downloadManifest ? 256 * 1024 : 8192, true);
         actor = await identity(headers);
         if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
-        result = deletion
-          ? await service.deleteHistory(actor, parseDeletion(value))
-          : await service.resolve(actor, parseResolve(value));
+        if (downloadResolve)
+          result = await service.downloads.resolve(actor, parseDownloadResolve(value));
+        else if (downloadManifest)
+          result = await service.downloads.manifest(actor, parseDownloadManifest(value));
+        else if (deletion) result = await service.deleteHistory(actor, parseDeletion(value));
+        else result = await service.resolve(actor, parseResolve(value));
       }
       response.writeHead(HTTP_STATUS.OK, { 'content-type': 'application/json' });
       response.end(JSON.stringify(result));
     } catch (error) {
       if (error instanceof QueryError) return fail(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
-      if (error instanceof RequestBodyError || error instanceof AssetLibraryError)
+      if (
+        error instanceof RequestBodyError ||
+        error instanceof AssetLibraryError ||
+        error instanceof PersonalLibraryError
+      )
         return fail(error.status, error.code);
       return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
     }

@@ -1,0 +1,256 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import { describe, expect, test, vi, onTestFinished } from 'vitest';
+import { replaceBusinessAssetReference } from '../../src/asset-library/references.ts';
+import { dramaSchemaSQL } from '../../src/drama/schema.ts';
+import { generationSchemaSQL } from '../../src/generations/schema.ts';
+import { listenLoopback } from '../support/http-server.ts';
+import { personalFixture } from './personal-fixture.ts';
+
+const manifest = '/api/v1/downloads/manifest';
+const resolve = '/api/v1/downloads/resolve';
+const history = (historyId: string) => ({ kind: 'generation_history' as const, historyId });
+const folder = (folderId: string) => ({ kind: 'folder' as const, folderId });
+const item = (libraryItemId: string) => ({ kind: 'item' as const, libraryItemId });
+const digest = (data: Buffer) => createHash('sha256').update(data).digest('hex');
+
+async function downloadFixture() {
+  const f = await personalFixture();
+  const contents = Buffer.from('a'.repeat(42));
+  let generation = 0;
+  let oldestAccepted = 0;
+  const server = createServer((request, response) => {
+    const url = new URL(request.url!, 'http://cos.invalid');
+    if (Number(url.searchParams.get('version')) < oldestAccepted) {
+      response.writeHead(403).end();
+      return;
+    }
+    response.writeHead(200, {
+      'content-type': 'image/png',
+      'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(url.searchParams.get('name')!)}`,
+    });
+    response.end(contents);
+  });
+  const address = await listenLoopback(server);
+  onTestFinished(() => new Promise<void>((done) => server.close(() => done())));
+  const sign = vi.fn(
+    (key: string, name?: string) =>
+      `http://127.0.0.1:${address.port}/${key}?${new URLSearchParams({ name: name ?? '', version: String(++generation) })}`,
+  );
+  const head = vi.fn(async () => ({
+    size: contents.length,
+    etag: 'opaque-etag',
+    sha256: digest(contents),
+    crc64: '1234',
+  }));
+  const read = vi.fn(async () => {
+    throw new Error('downloads must never proxy bytes');
+  });
+  Object.assign(f.objects, {
+    downloadUrl: sign,
+    head,
+    readImage: read,
+    readMedia: read,
+    readAudio: read,
+  });
+  const createFolder = (name: string, parentId: string | null = null) =>
+    f.personal.createFolder(f.ownerId, { parentId, name });
+  const save = async (historyId: string, targetFolderId: string | null = null) =>
+    (
+      await f.personal.save(f.ownerId, {
+        requestId: randomUUID(),
+        targetFolderId,
+        sources: [history(historyId)],
+      })
+    ).items[0]!;
+  return {
+    ...f,
+    sign,
+    head,
+    read,
+    contents,
+    createFolder,
+    save,
+    expire() {
+      oldestAccepted = generation + 1;
+    },
+  };
+}
+
+describe('private download API', () => {
+  test('resolves a stable history identity to an attachment and renews from a fresh request', async () => {
+    const f = await downloadFixture();
+    const { historyId } = await f.history({ displayName: '定稿 (第一张).jpeg' });
+    const source = history(historyId);
+    const first = await f.call(resolve, { source });
+    expect(first.status).toBe(200);
+    expect(first.headers.get('cache-control')).toBe('no-store');
+    const view = await first.json();
+    expect(view).toMatchObject({
+      source,
+      name: '定稿 (第一张).png',
+      contentType: 'image/png',
+      size: 42,
+    });
+    expect(Date.parse(view.expiresAt) - Date.now()).toBeGreaterThan(295_000);
+    expect(Date.parse(view.expiresAt) - Date.now()).toBeLessThanOrEqual(300_000);
+    expect(f.head).not.toHaveBeenCalled();
+    const bytes = await fetch(view.downloadUrl);
+    expect(bytes.headers.get('content-disposition')).toContain('attachment');
+    expect(digest(Buffer.from(await bytes.arrayBuffer()))).toBe(digest(f.contents));
+    f.expire();
+    expect((await fetch(view.downloadUrl)).status).toBe(403);
+    const renewed = await (await f.call(resolve, { source })).json();
+    expect(renewed.name).toBe(view.name);
+    expect(digest(Buffer.from(await (await fetch(renewed.downloadUrl)).arrayBuffer()))).toBe(
+      digest(f.contents),
+    );
+    expect(f.read).not.toHaveBeenCalled();
+  });
+
+  test('expands directories, removes overlap by identity and keeps real logical copies with safe paths', async () => {
+    const f = await downloadFixture();
+    const { historyId } = await f.history({ displayName: '../路径\\😀.jpeg' });
+    const a = await f.createFolder('甲');
+    const b = await f.createFolder('乙');
+    const rootA = await f.createFolder('同名', a.folderId);
+    const rootB = await f.createFolder('同名', b.folderId);
+    const empty = await f.createFolder('空', rootA.folderId);
+    const big = await f.createFolder('😀中'.repeat(60), rootA.folderId);
+    const inner = await f.createFolder('中'.repeat(160), big.folderId);
+    const left = await f.save(historyId, rootA.folderId);
+    const duplicate = await f.save(historyId, rootA.folderId);
+    const right = await f.save(historyId, rootB.folderId);
+    const deep = await f.save(historyId, inner.folderId);
+    await f.personal.renameItem(f.ownerId, deep.libraryItemId, {
+      name: '長😀'.repeat(75) + '.txt',
+      baseRevision: 1,
+    });
+    const selections = [
+      folder(rootA.folderId),
+      folder(rootB.folderId),
+      item(left.libraryItemId),
+      folder(empty.folderId),
+      history(historyId),
+    ];
+    const response = await f.call(manifest, { items: selections });
+    expect(response.status).toBe(200);
+    const view = await response.json();
+    expect(view.directories).toHaveLength(5);
+    expect(view.files).toHaveLength(5);
+    expect(view.directories.map((entry: { path: string }) => entry.path)).toEqual(
+      expect.arrayContaining(['同名', '同名 (2)']),
+    );
+    expect(
+      view.directories.find((entry: { folderId: string }) => entry.folderId === empty.folderId)
+        .path,
+    ).toMatch(/\/空$/);
+    expect(view.files.map((entry: { source: unknown }) => entry.source)).toEqual(
+      expect.arrayContaining([
+        history(historyId),
+        item(left.libraryItemId),
+        item(duplicate.libraryItemId),
+        item(right.libraryItemId),
+        item(deep.libraryItemId),
+      ]),
+    );
+    const paths: string[] = [...view.directories, ...view.files].map((entry) => entry.path);
+    expect(new Set(paths.map((path) => path.toLowerCase())).size).toBe(paths.length);
+    expect(view.files.some((entry: { path: string }) => entry.path.endsWith(' (2).png'))).toBe(
+      true,
+    );
+    for (const path of paths) {
+      expect(path.isWellFormed()).toBe(true);
+      expect(Buffer.byteLength(path)).toBeLessThanOrEqual(240);
+      expect(
+        path.split('/').every((part) => part.length > 0 && part !== '..' && !/[:\\<>]/.test(part)),
+      ).toBe(true);
+    }
+    expect(
+      view.files.every(
+        (entry: { sha256: string; crc64: string; size: number }) =>
+          entry.sha256 === digest(f.contents) && entry.crc64 === '1234' && entry.size === 42,
+      ),
+    ).toBe(true);
+    expect(f.head).toHaveBeenCalledTimes(1);
+    const again = await (await f.call(manifest, { items: selections.toReversed() })).json();
+    expect(again.directories).toEqual(view.directories);
+    expect(again.files.map((entry: { path: string }) => entry.path)).toEqual(
+      view.files.map((entry: { path: string }) => entry.path),
+    );
+    expect((await f.call(resolve, { source: view.files[0].source })).status).toBe(200);
+    expect(f.read).not.toHaveBeenCalled();
+  });
+
+  test('rejects duplicate, over-limit, unauthorized and recycled selections before any signing', async () => {
+    const f = await downloadFixture();
+    const a = await f.history();
+    const inactive = await f.history();
+    const b = await f.history({ ownerId: f.otherId });
+    await f.store.history.delete(f.ownerId, {
+      requestId: randomUUID(),
+      historyIds: [inactive.historyId],
+    });
+    const active = history(a.historyId);
+    const invalid = [
+      [[active, active], 400],
+      [Array.from({ length: 201 }, () => history(randomUUID())), 400],
+      [[active, history(b.historyId)], 404],
+      [[active, history(randomUUID())], 404],
+      [[active, history(inactive.historyId)], 409],
+    ] as const;
+    for (const [items, status] of invalid)
+      expect((await f.call(manifest, { items })).status).toBe(status);
+    const big = await f.createFolder('500 自有对象');
+    await f.pool.query(
+      `INSERT INTO mio_personal_items(owner_id,folder_id,name,asset_id,media_type,source)
+       SELECT $1,$2,'sample', $3,'image','{}' FROM generate_series(1,500)`,
+      [f.ownerId, big.folderId, a.input.assetId],
+    );
+    expect((await f.call(manifest, { items: [folder(big.folderId)] })).status).toBe(409);
+    expect(f.head).not.toHaveBeenCalled();
+    expect(f.sign).not.toHaveBeenCalled();
+  });
+
+  test('checks exact saved business positions and limits project export to its adopted overview', async () => {
+    const f = await downloadFixture();
+    await f.pool.query(generationSchemaSQL);
+    await f.pool.query(dramaSchemaSQL);
+    const projectId = randomUUID();
+    const cover = await f.asset();
+    const candidate = await f.asset();
+    const context = { type: 'drama_project' as const, id: projectId };
+    const add = (positionId: string, assetId: string) =>
+      f.transaction((client) =>
+        replaceBusinessAssetReference(client, f.ownerId, {
+          context,
+          positionId,
+          assetIds: [assetId],
+        }),
+      );
+    await f.pool.query(
+      `INSERT INTO mio_drama_projects(id,owner_id,name,cover_asset_id,aspect_ratio,creation_mode,visual_style,language,status)
+       VALUES($1,$2,'已归档项目',$3,'16:9','narration','自定义','zh-CN','archived')`,
+      [projectId, f.ownerId, cover],
+    );
+    await add('cover', cover);
+    await add(`subject/${randomUUID()}/task/${randomUUID()}`, candidate);
+    const subject = randomUUID();
+    await add(`subject/${subject}`, candidate);
+    await f.pool.query(
+      `INSERT INTO mio_drama_subjects(id,owner_id,project_id,kind,name) VALUES($1,$2,$3,'scene','未定稿')`,
+      [subject, f.ownerId, projectId],
+    );
+    const source = { kind: 'business_reference', context, positionId: 'cover', assetId: cover };
+    expect((await f.call(resolve, { source: { ...source, positionId: 'missing' } })).status).toBe(
+      404,
+    );
+    expect((await f.call(resolve, { source }, 'other')).status).toBe(404);
+    expect((await f.call(manifest, { dramaProjectId: projectId }, 'other')).status).toBe(404);
+    const response = await f.call(manifest, { dramaProjectId: projectId });
+    expect(response.status).toBe(200);
+    const plan = await response.json();
+    expect(plan.files).toEqual([expect.objectContaining({ source, assetId: cover })]);
+    expect((await f.call(resolve, { source: plan.files[0].source })).status).toBe(200);
+  });
+});

@@ -1,4 +1,18 @@
 import { Pool } from 'pg';
+import type { PoolClient } from 'pg';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { PERSONAL_SUBTREE_LIMIT } from '../personal-library/contracts.ts';
+import { selectTree } from '../personal-library/tree.ts';
+import { AssetLibraryError } from './contracts.ts';
+import type { HistoryState } from './contracts.ts';
+import type {
+  BusinessDownloadSource,
+  DownloadFile,
+  DownloadFolder,
+  DownloadManifest,
+  DownloadSelection,
+  DownloadSource,
+} from './download-contracts.ts';
 import { createLogger } from '@mio/foundation/logging';
 import { checkAssetSchema } from '../assets/schema.ts';
 import type { ResolveInput } from './contracts.ts';
@@ -7,6 +21,7 @@ import { HistoryStore } from './history-store.ts';
 import { PersonalLibraryStore } from '../personal-library/store.ts';
 import { PersonalUploadStore } from '../personal-library/upload-store.ts';
 import {
+  adoptedProjectDownloads,
   dramaExportHolderPattern,
   dramaExportMimeType,
   dramaSourceHolderPattern,
@@ -148,6 +163,41 @@ export class AssetLibraryStore {
     ).rows;
   }
 
+  /** Keep authorization and the directory snapshot together. COS metadata is fetched after release. */
+  async planDownload(ownerId: string, input: DownloadManifest) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      const items =
+        'items' in input
+          ? input.items
+          : await adoptedProjectDownloads(client, ownerId, input.dramaProjectId);
+      const histories = await historyFiles(client, ownerId, items);
+      const business = await businessFiles(
+        client,
+        ownerId,
+        items.filter((item) => item.kind === 'business_reference'),
+      );
+      const { folders, files } = await personalFiles(client, ownerId, items);
+      if (
+        histories.length + business.length + files.length + folders.length >
+        PERSONAL_SUBTREE_LIMIT
+      )
+        throw new AssetLibraryError(HTTP_STATUS.CONFLICT, 'DOWNLOAD_EXPANSION_LIMIT');
+      const result = {
+        folders,
+        files: await loadFiles(client, ownerId, [...histories, ...business, ...files]),
+      };
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   close(): Promise<void> {
     return this.pool.end();
   }
@@ -179,4 +229,135 @@ export async function createAssetLibraryStore(
     await pool.end();
     throw error;
   }
+}
+
+interface LogicalFile {
+  readonly source: DownloadSource;
+  readonly assetId: string;
+  readonly parentId: string | null;
+  readonly name: string | null;
+}
+interface DownloadAsset {
+  readonly id: string;
+  readonly raw_key: string;
+  readonly content_type: string;
+  readonly filename: string;
+  readonly size_bytes: string;
+}
+
+async function historyFiles(
+  client: PoolClient,
+  ownerId: string,
+  items: readonly DownloadSelection[],
+): Promise<LogicalFile[]> {
+  const sources = items.filter((item) => item.kind === 'generation_history');
+  if (sources.length === 0) return [];
+  const { rows } = await client.query<{
+    id: string;
+    asset_id: string;
+    display_name: string;
+    state: HistoryState;
+  }>(
+    'SELECT id,asset_id,display_name,state FROM mio_asset_history WHERE owner_id=$1 AND id=ANY($2::uuid[])',
+    [ownerId, sources.map((source) => source.historyId)],
+  );
+  if (rows.length !== sources.length || rows.some((row) => row.state === 'purged'))
+    throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'HISTORY_NOT_FOUND');
+  if (rows.some((row) => row.state === 'recycled'))
+    throw new AssetLibraryError(HTTP_STATUS.CONFLICT, 'HISTORY_NOT_ACTIVE');
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  return sources.map((source) => {
+    const row = byId.get(source.historyId)!;
+    return { source, assetId: row.asset_id, parentId: null, name: row.display_name };
+  });
+}
+
+async function businessFiles(
+  client: PoolClient,
+  ownerId: string,
+  sources: readonly BusinessDownloadSource[],
+): Promise<LogicalFile[]> {
+  if (sources.length === 0) return [];
+  const positions = sources.map((source, index) => ({
+    index,
+    asset_id: source.assetId,
+    holder_type: businessHolderType(source.context),
+    holder_id: source.positionId,
+    drama: source.context.type === 'drama_project',
+  }));
+  const { rowCount } = await client.query(
+    `SELECT r.index FROM jsonb_to_recordset($2::jsonb)
+      r(index integer,asset_id uuid,holder_type text,holder_id text,drama boolean)
+    JOIN mio_asset_holders h ON h.owner_id=$1 AND h.asset_id=r.asset_id
+      AND h.holder_type=r.holder_type AND h.holder_id=r.holder_id
+    JOIN mio_assets a ON a.owner_id=h.owner_id AND a.id=h.asset_id
+    WHERE h.holder_id NOT LIKE '%/task/%' AND (a.content_type ~* '^(image|audio|video)/'
+      OR (r.drama AND ((lower(a.content_type)=ANY($3::text[]) AND h.holder_id ~ $4)
+        OR (lower(a.content_type)=$5 AND h.holder_id ~ $6))))`,
+    [
+      ownerId,
+      JSON.stringify(positions),
+      dramaSourceMimeTypes,
+      dramaSourceHolderPattern,
+      dramaExportMimeType,
+      dramaExportHolderPattern,
+    ],
+  );
+  if (rowCount !== sources.length)
+    throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+  return sources.map((source) => ({ source, assetId: source.assetId, parentId: null, name: null }));
+}
+
+async function personalFiles(
+  client: PoolClient,
+  ownerId: string,
+  items: readonly DownloadSelection[],
+): Promise<{ folders: DownloadFolder[]; files: LogicalFile[] }> {
+  const selection = items.filter((item) => item.kind === 'item' || item.kind === 'folder');
+  if (selection.length === 0) return { folders: [], files: [] };
+  const tree = await selectTree(client, ownerId, selection);
+  const folderIds = new Set(tree.folders.map((f) => f.id));
+  const parent = (id: string | null) => (id !== null && folderIds.has(id) ? id : null);
+  return {
+    folders: tree.folders.map((f) => ({
+      folderId: f.id,
+      parentId: parent(f.parent_id),
+      name: f.name,
+    })),
+    files: tree.items.map((item) => ({
+      source: { kind: 'item', libraryItemId: item.id },
+      parentId: parent(item.folder_id),
+      assetId: item.asset_id,
+      name: item.name,
+    })),
+  };
+}
+
+async function loadFiles(
+  client: PoolClient,
+  ownerId: string,
+  files: readonly LogicalFile[],
+): Promise<DownloadFile[]> {
+  if (files.length === 0) return [];
+  const { rows } = await client.query<DownloadAsset>(
+    `SELECT a.id,a.raw_key,a.content_type,a.filename,a.size_bytes FROM mio_assets a
+      WHERE a.owner_id=$1 AND a.id=ANY($2::uuid[]) AND a.state='ready' AND a.raw_key IS NOT NULL
+      AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects g WHERE g.object_key=a.raw_key
+        AND g.state IN ('pending','deleting','deleted'))`,
+    [ownerId, files.map((file) => file.assetId)],
+  );
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  return files.map(({ source, parentId, assetId, name }) => {
+    const asset = byId.get(assetId);
+    if (!asset) throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+    return {
+      source,
+      parentId,
+      assetId,
+      name: name ?? asset.filename,
+      key: asset.raw_key,
+      contentType: asset.content_type,
+      size: Number(asset.size_bytes),
+    };
+  });
 }

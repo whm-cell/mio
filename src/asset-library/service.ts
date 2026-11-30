@@ -8,6 +8,7 @@ import type {
   ResolveInput,
 } from './contracts.ts';
 import type { AssetDerivative, AssetLibraryStore, ResolvableAsset } from './store.ts';
+import { createDownloads } from './download-service.ts';
 import type { HistoryRow } from './history.ts';
 import { createPersonalUploads } from '../personal-library/uploads.ts';
 import { dramaExportMimeType, dramaSourceMimeTypes, readDramaImportFile } from './project-files.ts';
@@ -101,6 +102,7 @@ export function createAssetLibraryService(
 
   return {
     uploads,
+    downloads: createDownloads(store, objects),
     async readDramaImport(
       ownerId: string,
       projectId: string,

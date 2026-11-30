@@ -48,3 +48,9 @@ Worker 把预览、封面、主/子清单、分片及内部 manifest 按明确�
 MIO_ASSETS_GC_DELETE_ENABLED 默认 false，生产退出 dry-run 显式设 true，先以实际权限和代表性数据验证 <=24h SLA。mio/staging 继续由现有 assets cleaner 负责，注销只加速到期，保留定位到原 5 分钟 PUT 窗口后的最终确认。COS 读写在途由适配器按键跟踪，尚未收束的写入不得记物理删除完成。
 
 私有 mio/audit/account-deletions/ 独立保存最小 {userId,finalizedAt}，禁止覆盖且重复归档须验证一致正文、摘要和 private ACL。A 需要该前缀 PUT/HEAD/GET/LIST；恢复工具只从此外部事实源分页读取。备份、前缀生命周期与审计归档不得随 PG 快照回滚或被普通资产 GC 覆盖。运维流程见[认证规则](../auth.md#独立监控与灾备恢复)。
+
+### 逻辑下载与浏览器流式打包
+
+历史、个人库和有效作品引用经资产库鉴权后签发 300 秒 attachment GET。目录清单在所有位置和上限校验后，对每个不同原件有界发送 HEAD，使用已校验的长度和可用的对象摘要。SHA-256 与旧对象的摘要可用性以实际 HEAD 结果为准。COS 为支持的对象随 HEAD 返回 CRC64 十进制字符串，旧对象可缺失该值。[腾讯云 CRC64 校验](https://cloud.tencent.com/document/product/436/40334)
+
+浏览器按清单直连私有桶读取原件。部署需允许受控前端精确 Origin 的 GET 和 HEAD CORS，并实际验证相同 Origin 可读取签名对象。页面以清单提供的稳定身份按需续签。接口见[下载清单](../apis/assets.md#post-apiv1downloadsmanifest)。

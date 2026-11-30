@@ -136,7 +136,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 ### 个人库共同约定
 
-以下入口随资产库注册，复用 `MIO_ASSETS_DATABASE_URL`、既有资产库池及显式 `assets:migrate --apply`。当前开放目录树、保存、搜索、逻辑回收和个人库专用本地直传；回收站恢复/清空/彻底删除、物理 GC、下载清单与添加到新画布不由这些入口提供。
+以下入口随资产库注册，复用 `MIO_ASSETS_DATABASE_URL`、既有资产库池及显式 `assets:migrate --apply`。当前开放目录树、保存、搜索、逻辑回收和个人库专用本地直传；下载原件及清单使用下文独立入口。
 
 - 所有逻辑 ID 与 `requestId` 均为 UUID v4。`folderId=null` 表示“我的资产”虚拟根，`displayDepth=1`；直属文件夹为 2，最多 10 层。
 - 用户输入名称去首尾空白后为 1..255 个 JavaScript 字符单元，须为完整 Unicode 字符串，不含控制字符、`/` 或 `\`。同父目录活动文件夹按数据库 `lower(btrim(name))` 强制唯一，根目录同样受约束；文件允许同名。改名与选择可变对象要求正安全整数 `baseRevision`，陈旧版本返回 409。
@@ -306,3 +306,33 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 错误：404 ASSET_NOT_FOUND；400 BODY_INVALID / QUERY_INVALID；其余沿共同约定。已取消后调用 complete 为 409 ASSET_CANCELLED。
 
 副作用：与 complete 在绑定行锁下互斥，只有一个终态获胜。未完成对象标记取消/expired，保留原 24 小时 staging 清理期限，避免仍有效的 300 秒 PUT 在过早清理后重建泄漏对象；失败与过期同样沿既有 staging 清理。取消、失败、过期均不创建个人库文件、生成历史或回收批次。刷新后的客户端未完成队列不由后端恢复；前端队列切目录/刷新行为须在外部前端联合验收。
+
+## POST /api/v1/downloads/resolve
+
+身份：当前登录用户。
+
+输入：允许 Origin 的 JSON `{source}`，无查询参数。`source` 使用以下稳定身份。ID 均为小写 UUID v4，`positionId` 为已保存的业务位置标识，长度为 1 至 255。
+
+- `{kind:"generation_history",historyId}` 选取本人的活动历史。
+- `{kind:"item",libraryItemId}` 选取本人的活动个人库文件。
+- `{kind:"business_reference",assetId,context:{type:"canvas"|"drama_project",id},positionId}` 选取该作品中本人已保存的确切媒体位置。作品归档和来源历史回收后仍可按现存位置访问。
+
+成功：200 `{source,assetId,name,contentType,size,downloadUrl,expiresAt}`。`name` 使用逻辑名称及对应已登记媒体类型的扩展名，`size` 为原件字节数，`expiresAt` 为 UTC 时间。签名以 attachment 方式授权浏览器直连私有 COS GET，默认有效 5 分钟。续签时重新提交同一 `source`，并重新核对归属、状态和保存位置。
+
+错误：无权、缺失、已彻底删除或已认领清理的资产返回 404。本人历史或文件已在回收站时返回 409。
+
+副作用：签名只读，无资产持有变更或文件内容读取。
+
+## POST /api/v1/downloads/manifest
+
+身份：当前登录用户。
+
+输入：`{items}` 或 `{dramaProjectId}`，Origin 和 JSON 规则同下载解析，正文上限 256 KiB。`items` 为 1 至 200 个不同逻辑身份，可混合单文件 `source` 和 `{kind:"folder",folderId}`。`dramaProjectId` 取本人项目总览中的项目封面、主体当前定稿、当前分镜定稿图和视频、当前分镜配音与成功成片。每个位置均需具有本人有效持有。
+
+成功：200 `{directories,files,expiresAt}`。`directories` 为 `{folderId,path}` 数组，包含空目录。`files` 在单文件解析字段上附加包内 `path`、`sha256` 及 `crc64`。摘要来自 COS `HEAD`，字段缺失时相应值为 `null`。CRC64 以十进制字符串表达。服务端按原件去重并有界读取元数据。下载仍以逻辑身份输出不同副本。新签名在元数据全部核验后产生，`files[].source` 可单独续签。
+
+目录递归展开，父子同选保留一次，展开上限 500 包含目录及文件。路径使用 UTF-8 相对路径和 `/`，总长不超过 240 字节。同级名称冲突按稳定逻辑身份编号，规范化处理穿越、非法字符与超长名称。源名称和目录位置保持原样。
+
+错误：重复选择或超过请求上限返回 400。无权、缺失或彻底删除返回 404。本人回收条目、展开超限及原件大小不一致返回 409。任一项失败时整次请求失败。
+
+副作用：应用只返回 JSON 清单和签名。浏览器从 COS 读取并流式组装本地 ZIP。

@@ -76,6 +76,9 @@ export interface AssetPreview {
   readonly expiresIn: 300;
 }
 export type AssetLibraryErrorCode =
+  | 'DOWNLOAD_EXPANSION_LIMIT'
+  | 'DOWNLOAD_SOURCE_CHANGED'
+  | 'PROJECT_NOT_FOUND'
   | 'HISTORY_NOT_FOUND'
   | 'HISTORY_NOT_ACTIVE'
   | 'IDEMPOTENCY_CONFLICT'

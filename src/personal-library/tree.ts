@@ -1,7 +1,7 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { PERSONAL_SUBTREE_LIMIT, PersonalLibraryError } from './contracts.ts';
-import type { Breadcrumb, Folder, LibraryItem, Selection } from './contracts.ts';
+import type { Breadcrumb, Folder, LibraryItem, Selection, TreeSelection } from './contracts.ts';
 import type { MediaType } from '../asset-library/contracts.ts';
 
 export interface FolderRow {
@@ -78,7 +78,7 @@ export function breadcrumbs(rows: ReadonlyMap<string, FolderRow>, id: string | n
   return [rootBreadcrumb, ...path.reverse()];
 }
 export interface SelectedTree {
-  readonly roots: readonly Selection[];
+  readonly roots: readonly TreeSelection[];
   readonly folders: readonly FolderRow[];
   readonly items: readonly ItemRow[];
   readonly ancestors: ReadonlyMap<string, FolderRow>;
@@ -88,14 +88,15 @@ export interface SelectedTree {
 export async function selectTree(
   client: PoolClient,
   ownerId: string,
-  selection: readonly Selection[],
-  targetId: string | null,
+  selection: readonly (TreeSelection | Selection)[],
+  targetId?: string | null,
 ): Promise<SelectedTree> {
+  const write = targetId !== undefined;
   const folderIds = selection.flatMap((s) => (s.kind === 'folder' ? [s.folderId] : []));
   const itemIds = selection.flatMap((s) => (s.kind === 'item' ? [s.libraryItemId] : []));
   const selectedItems = (
     await client.query<ItemRow>(
-      'SELECT * FROM mio_personal_items WHERE owner_id=$1 AND id=ANY($2::uuid[]) ORDER BY id FOR UPDATE',
+      `SELECT * FROM mio_personal_items WHERE owner_id=$1 AND id=ANY($2::uuid[]) ORDER BY id ${write ? 'FOR UPDATE' : ''}`,
       [ownerId, itemIds],
     )
   ).rows;
@@ -105,19 +106,25 @@ export async function selectTree(
     [
       ...folderIds,
       ...selectedItems.flatMap((i) => (i.folder_id === null ? [] : [i.folder_id])),
-      ...(targetId === null ? [] : [targetId]),
+      ...(targetId == null ? [] : [targetId]),
     ],
-    true,
+    write,
   );
-  if (targetId !== null) activeFolder(ancestors, targetId);
+  if (targetId != null) activeFolder(ancestors, targetId);
   const itemById = new Map(selectedItems.map((row) => [row.id, row]));
   for (const s of selection) {
-    const row =
-      s.kind === 'folder' ? activeFolder(ancestors, s.folderId) : itemById.get(s.libraryItemId);
-    if (!row) throw new PersonalLibraryError(HTTP_STATUS.NOT_FOUND, 'ITEM_NOT_FOUND');
+    const row = s.kind === 'folder' ? ancestors.get(s.folderId) : itemById.get(s.libraryItemId);
+    if (!row || (!write && row.state === 'purged'))
+      throw new PersonalLibraryError(
+        HTTP_STATUS.NOT_FOUND,
+        s.kind === 'folder' ? 'FOLDER_NOT_FOUND' : 'ITEM_NOT_FOUND',
+      );
     if (row.state !== 'active')
-      throw new PersonalLibraryError(HTTP_STATUS.CONFLICT, 'ITEM_NOT_ACTIVE');
-    if (row.revision !== s.baseRevision)
+      throw new PersonalLibraryError(
+        HTTP_STATUS.CONFLICT,
+        s.kind === 'folder' ? 'FOLDER_NOT_ACTIVE' : 'ITEM_NOT_ACTIVE',
+      );
+    if ('baseRevision' in s && row.revision !== s.baseRevision)
       throw new PersonalLibraryError(HTTP_STATUS.CONFLICT, 'REVISION_CONFLICT');
   }
   const selectedFolders = new Set(folderIds);

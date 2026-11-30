@@ -114,7 +114,14 @@ it('drains the conversation before closing compute and reports both failures in 
       MIO_PROVIDERS_MASTER_KEY_ID: 'cleanup-compute-test',
     };
     for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
-    for (const domain of ['auth', 'assets', 'compute', 'providers', 'conversations']) {
+    for (const domain of [
+      'auth',
+      'assets',
+      'asset-library',
+      'compute',
+      'providers',
+      'conversations',
+    ]) {
       const result = spawnSync(
         process.execPath,
         [`scripts/service/migrate-${domain}.ts`, '--apply'],

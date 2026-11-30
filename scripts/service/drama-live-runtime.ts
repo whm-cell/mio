@@ -11,6 +11,7 @@ import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
 import { readAssetConfig } from '../../src/assets/config.ts';
 import { createCosStorage } from '../../src/integrations/cos.ts';
+import { probeCode } from './drama-live-http.ts';
 import type { Evidence } from './drama-live-http.ts';
 import { localWorkerEnvironment } from './local-compute-environment.ts';
 import { readLocalEnvironment } from './local-environment.ts';
@@ -138,10 +139,16 @@ async function scheduledDerivatives(assets: Pool) {
   return rows.map(({ request_id }) => request_id);
 }
 
-async function holdExistingDerivatives(assets: Pool, ids: readonly string[], record: Evidence) {
+async function holdExistingDerivatives(
+  assets: Pool,
+  ids: readonly string[],
+  record: Evidence,
+  onLost: () => void,
+) {
   if (!ids.length) return undefined;
   assert(ids.length <= 4, 'DRAMA_PROBE_DERIVATIVE_SCOPE_CHANGED');
   const lease = await assets.connect();
+  lease.once('error', onLost);
   try {
     await lease.query('BEGIN');
     await lease.query("SET LOCAL idle_in_transaction_session_timeout='20min'");
@@ -156,6 +163,7 @@ async function holdExistingDerivatives(assets: Pool, ids: readonly string[], rec
     return lease;
   } catch (error) {
     await lease.query('ROLLBACK').catch(() => {});
+    lease.removeListener('error', onLost);
     lease.release();
     throw error;
   }
@@ -349,6 +357,14 @@ async function sharedPreflight(
   record: Evidence,
   ownerEmail: string,
 ) {
+  async function inspect<T>(check: string, pending: Promise<T>) {
+    try {
+      return await pending;
+    } catch (error) {
+      record('dev-preflight-failed', { check, code: probeCode(error) });
+      throw error;
+    }
+  }
   const [
     activeQueues,
     mediaWork,
@@ -359,26 +375,35 @@ async function sharedPreflight(
     providersClients,
     derivatives,
   ] = await Promise.all([
-    queues(dev.values),
-    activity(assets, assetActivity),
-    activity(providers, providerActivity),
-    isListening(Number(dev.values.MIO_PORT)),
-    providers.query<{ operation: string; count: number }>(
-      'SELECT operation,count(*)::int FROM mio_provider_model_routes WHERE enabled GROUP BY operation',
+    inspect('queues', queues(dev.values)),
+    inspect('asset-activity', activity(assets, assetActivity)),
+    inspect('provider-activity', activity(providers, providerActivity)),
+    inspect('app-port', isListening(Number(dev.values.MIO_PORT))),
+    inspect(
+      'provider-routes',
+      providers.query<{ operation: string; count: number }>(
+        'SELECT operation,count(*)::int FROM mio_provider_model_routes WHERE enabled GROUP BY operation',
+      ),
     ),
-    otherDatabaseClients(assets),
-    otherDatabaseClients(providers),
-    scheduledDerivatives(assets),
+    inspect('assets-clients', otherDatabaseClients(assets)),
+    inspect('providers-clients', otherDatabaseClients(providers)),
+    inspect('scheduled-derivatives', scheduledDerivatives(assets)),
   ]);
-  const audioProtection = await legacyAudioProtection(
-    providerWork.mio_audio_asset_outbox ?? 0,
-    providers,
-    assets,
-    ownerEmail,
-    dev.runtime,
-    record,
+  const audioProtection = await inspect(
+    'legacy-audio-protection',
+    legacyAudioProtection(
+      providerWork.mio_audio_asset_outbox ?? 0,
+      providers,
+      assets,
+      ownerEmail,
+      dev.runtime,
+      record,
+    ),
   );
-  const journal = journalActivity(worker);
+  const journal = await inspect(
+    'worker-journal',
+    Promise.resolve().then(() => journalActivity(worker)),
+  );
   const commands = MANAGED_QUEUES.map((name) => {
     const queue = activeQueues.find((item) => item.name === name);
     assert(queue, 'DRAMA_PROBE_QUEUE_MISSING');
@@ -458,14 +483,29 @@ export async function withDevCandidate(
   let derivativesIds: string[] = [];
   let expiry: ReturnType<typeof setTimeout> | undefined;
   const children: ChildProcess[] = [];
-  const stopAll = async () => {
-    for (const child of children.slice().reverse()) await stop(child);
+  let stopReason: string | undefined;
+  let stopping: Promise<void> | undefined;
+  const stopAll = () =>
+    (stopping ??= (async () => {
+      for (const child of children.slice().reverse()) await stop(child);
+    })());
+  const requestStop = (reason: string) => {
+    if (!stopReason) {
+      stopReason = reason;
+      record('dev-stop-requested', { reason });
+    }
+    void stopAll().catch(() => {});
   };
-  const interrupt = () => void stopAll().catch(() => {});
+  const interrupt = () => requestStop('DRAMA_PROBE_INTERRUPTED');
+  const lostLease = () => requestStop('DRAMA_PROBE_DERIVATIVE_LEASE_LOST');
+  const ensureRunning = () => assert(!stopReason, stopReason);
   try {
     await mkdir(lock, { mode: 0o700 });
     owned = true;
+    process.once('SIGINT', interrupt);
+    process.once('SIGTERM', interrupt);
     const before = await sharedPreflight(dev, worker, assets, providers, record, ownerEmail);
+    ensureRunning();
     const origin = `http://127.0.0.1:${await loopbackPort()}`;
     const home = resolve('.runtime/dev/dsh');
     assert(home !== dev.runtime.DSH_HOME, 'DRAMA_PROBE_ISOLATED_DSH_HOME_REQUIRED');
@@ -493,6 +533,7 @@ export async function withDevCandidate(
     delete worker.NODE_OPTIONS;
     assert(appEnv.MIO_GENERATIONS_DATA_DIR, 'DRAMA_PROBE_GENERATION_DIRECTORY');
     await access(appEnv.MIO_GENERATIONS_DATA_DIR);
+    ensureRunning();
     runOnce('pnpm', ['build'], dev.host, 'DRAMA_PROBE_BUILD_FAILED');
     record('candidate-built');
     for (const domain of [
@@ -500,6 +541,7 @@ export async function withDevCandidate(
       'providers',
       'conversations',
       'assets',
+      'materials',
       'compute',
       'generations',
       'drama',
@@ -512,6 +554,11 @@ export async function withDevCandidate(
       );
       record('migration', { domain, status: 'current' });
     }
+    const materialReferences = await assets.query(
+      'SELECT owner_id,request_id,input_index FROM mio_material_references LIMIT 0',
+    );
+    assert(materialReferences.fields.length === 3, 'DRAMA_PROBE_MATERIAL_SCHEMA');
+    record('migration-table', { table: 'mio_material_references', readable: true });
     const { audioProtection, derivatives } = await sharedPreflight(
       dev,
       worker,
@@ -520,20 +567,15 @@ export async function withDevCandidate(
       record,
       ownerEmail,
     );
+    ensureRunning();
     assert.deepEqual(derivatives, before.derivatives, 'DRAMA_PROBE_DERIVATIVE_SCOPE_CHANGED');
     derivativesIds = derivatives;
-    derivativesLease = await holdExistingDerivatives(assets, derivativesIds, record);
-    if (derivativesLease) {
-      derivativesLease.once('error', interrupt);
-      expiry = setTimeout(() => {
-        record('derivative-lease-window-expired');
-        interrupt();
-      }, 18 * 60_000);
-    }
+    derivativesLease = await holdExistingDerivatives(assets, derivativesIds, record, lostLease);
+    expiry = setTimeout(() => requestStop('DRAMA_PROBE_DEV_WINDOW_EXPIRED'), 18 * 60_000);
+    ensureRunning();
     await prepareProfile(home, resolve('.'));
-    process.once('SIGINT', interrupt);
-    process.once('SIGTERM', interrupt);
     const launch = (name: string, command: string[], env: NodeJS.ProcessEnv, cwd?: string) => {
+      ensureRunning();
       const child = spawn(process.execPath, command, { env, cwd, stdio: 'ignore' });
       child.once('error', () => record('process-start-error', { name }));
       child.once('exit', (code, signal) => record('process-exit', { name, code, signal }));
@@ -542,8 +584,10 @@ export async function withDevCandidate(
     };
     const b = launch('B', [resolve('compute/dist/main.js'), 'start'], worker);
     for (let attempt = 0; attempt < 30; attempt++) {
+      ensureRunning();
       assert(b.pid && b.exitCode === null, 'DRAMA_PROBE_WORKER_EARLY_EXIT');
       const current = await queues(dev.values);
+      ensureRunning();
       const ready = [
         'mio.compute.media.encode',
         'mio.compute.media.probe',
@@ -561,17 +605,21 @@ export async function withDevCandidate(
       home,
     );
     for (let attempt = 0; attempt < 60; attempt++) {
+      ensureRunning();
       assert(a.pid && a.exitCode === null, 'DRAMA_PROBE_APP_EARLY_EXIT');
       const ready = await fetch(`${origin}/readyz`, {
         redirect: 'error',
         signal: AbortSignal.timeout(1_500),
       }).catch(() => null);
+      ensureRunning();
       if (ready?.ok) {
         await ready.body?.cancel();
         record('profile-ready', { origin, status: ready.status });
         if (audioProtection)
           await confirmAudioProtection(audioProtection, providers, assets, record);
+        ensureRunning();
         await run(origin, { pool: assets, providers });
+        ensureRunning();
         return;
       }
       await ready?.body?.cancel();
@@ -585,8 +633,10 @@ export async function withDevCandidate(
       await stopAll();
     } finally {
       try {
-        if (derivativesLease)
+        if (derivativesLease) {
+          derivativesLease.removeListener('error', lostLease);
           await releaseExistingDerivatives(derivativesLease, derivativesIds, record);
+        }
       } finally {
         clearTimeout(expiry);
         await Promise.all([assets.end(), providers.end()]);

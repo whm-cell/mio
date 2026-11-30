@@ -8,6 +8,7 @@ import {
   ownedProject,
   requireActiveProject,
 } from './project-store.ts';
+import { holdGrantedAssets } from './granted-assets.ts';
 import { holdCanvasResultAssets } from './result-holders.ts';
 
 export type OwnCopy = {
@@ -47,7 +48,7 @@ async function copyActiveBatches(
         AND r.node_id=n.node_id AND r.id=n.current_result_id
     ), admitted AS (
       SELECT cb.*,o.id AS old_result_id,gen_random_uuid() AS result_id,o.output_index,
-        o.text_body,o.asset_id,o.material_id,o.transcript
+        o.text_body,o.asset_id,o.material_id,o.transcript,o.granted_asset_id
       FROM current_batches cb
       JOIN mio_canvas_results o ON o.owner_id=$1 AND o.canvas_id=cb.source_id
         AND o.node_id=cb.node_id AND o.batch_id=cb.batch_id
@@ -59,12 +60,14 @@ async function copyActiveBatches(
           AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
             AND gc.state IN ('pending','deleting','deleted')))
         OR (${legalMaterial})
+        OR EXISTS(SELECT 1 FROM mio_canvas_granted_assets g WHERE g.owner_id=$1
+          AND g.canvas_id=cb.canvas_id AND g.asset_id=o.granted_asset_id)
     ), batches AS (
       INSERT INTO mio_canvas_result_batches(id,owner_id,canvas_id,node_id)
       SELECT DISTINCT new_batch_id,$1,canvas_id,node_id FROM admitted RETURNING id
     ), results AS (
-      INSERT INTO mio_canvas_results(id,owner_id,canvas_id,node_id,batch_id,output_index,text_body,asset_id,material_id,transcript)
-      SELECT a.result_id,$1,a.canvas_id,a.node_id,a.new_batch_id,a.output_index,a.text_body,a.asset_id,a.material_id,a.transcript
+      INSERT INTO mio_canvas_results(id,owner_id,canvas_id,node_id,batch_id,output_index,text_body,asset_id,material_id,transcript,granted_asset_id)
+      SELECT a.result_id,$1,a.canvas_id,a.node_id,a.new_batch_id,a.output_index,a.text_body,a.asset_id,a.material_id,a.transcript,a.granted_asset_id
       FROM admitted a JOIN batches b ON b.id=a.new_batch_id RETURNING id
     ), material_holds AS (
       INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
@@ -81,6 +84,37 @@ async function copyActiveBatches(
     [owner, sources, canvases],
   );
   await holdCanvasResultAssets(client, owner, canvases);
+}
+
+async function copyGrants(
+  client: PoolClient,
+  owner: string,
+  sources: readonly string[],
+  canvases: readonly string[],
+) {
+  const copied = await client.query(
+    `INSERT INTO mio_canvas_granted_assets(owner_id,canvas_id,asset_id,source_owner_id)
+    SELECT $1,m.canvas_id,g.asset_id,g.source_owner_id FROM ${mapping}
+    JOIN mio_canvas_granted_assets g ON g.owner_id=$1 AND g.canvas_id=m.source_id
+    JOIN mio_assets a ON a.id=g.asset_id AND a.owner_id=g.source_owner_id
+    JOIN mio_asset_holders holder ON holder.owner_id=a.owner_id AND holder.asset_id=a.id
+      AND holder.holder_type='canvas-shared:'||m.source_id::text AND holder.holder_id=a.id::text
+    WHERE a.state='ready' AND a.raw_key IS NOT NULL
+      AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=g.source_owner_id)
+      AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
+        AND gc.state IN ('pending','deleting','deleted'))
+      AND (EXISTS(SELECT 1 FROM mio_canvas_inputs i WHERE i.owner_id=$1 AND i.canvas_id=m.source_id
+        AND i.granted_asset_id=a.id)
+      OR EXISTS(
+        SELECT 1 FROM mio_canvas_nodes n
+        JOIN mio_canvas_results sel ON sel.id=n.current_result_id AND sel.owner_id=n.owner_id
+          AND sel.canvas_id=n.canvas_id AND sel.node_id=n.node_id
+        JOIN mio_canvas_results r ON r.owner_id=sel.owner_id AND r.canvas_id=sel.canvas_id
+          AND r.node_id=sel.node_id AND r.batch_id=sel.batch_id AND r.granted_asset_id=a.id
+        WHERE n.owner_id=$1 AND n.canvas_id=m.source_id AND NOT n.removed))`,
+    [owner, sources, canvases],
+  );
+  if (copied.rowCount) await holdGrantedAssets(client, owner, canvases);
 }
 
 async function copyStoredCanvases(
@@ -104,11 +138,14 @@ async function copyStoredCanvases(
       JOIN mio_canvas_nodes n ON n.owner_id=$1 AND n.canvas_id=m.source_id AND NOT n.removed`,
     identities,
   );
+  await copyGrants(client, owner, sources, canvases);
   await client.query(
     `WITH copied AS (
-      INSERT INTO mio_canvas_inputs(owner_id,canvas_id,node_id,position_id,asset_id,material_id,position_order)
-      SELECT $1,m.canvas_id,i.node_id,i.position_id,i.asset_id,i.material_id,i.position_order
+      INSERT INTO mio_canvas_inputs(owner_id,canvas_id,node_id,position_id,asset_id,material_id,position_order,granted_asset_id)
+      SELECT $1,m.canvas_id,i.node_id,i.position_id,i.asset_id,i.material_id,i.position_order,i.granted_asset_id
       FROM ${mapping} JOIN mio_canvas_inputs i ON i.owner_id=$1 AND i.canvas_id=m.source_id
+      WHERE i.granted_asset_id IS NULL OR EXISTS(SELECT 1 FROM mio_canvas_granted_assets g
+        WHERE g.owner_id=$1 AND g.canvas_id=m.canvas_id AND g.asset_id=i.granted_asset_id)
       RETURNING canvas_id,position_id
     )
     INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)

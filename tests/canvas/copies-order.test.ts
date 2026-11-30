@@ -18,6 +18,8 @@ it('serializes versioned ordering against complete membership and replays a conc
   const { canvasId } = await added.json();
   const foreign = await f.project('隔离项目', 'bob');
   expect(await version()).toBe(1);
+  const originalPage = await (await f.request(canvasList + '&limit=1')).json();
+  expect(originalPage.items[0].id).toBe(firstCanvasId);
   const body = {
     requestId: randomUUID(),
     expectedOrderVersion: 1,
@@ -34,6 +36,9 @@ it('serializes versioned ordering against complete membership and replays a conc
     ordered,
   ]);
   expect((await (await f.request(project)).json()).defaultCanvasId).toBe(canvasId);
+  const stalePage = await f.request(canvasList + '&limit=1&cursor=' + originalPage.nextCursor);
+  expect(stalePage.status).toBe(409);
+  expect((await stalePage.json()).error.code).toBe('CANVAS_ORDER_VERSION_CONFLICT');
   const first = await (await f.request(canvasList + '&limit=1')).json();
   expect(first.items[0].id).toBe(canvasId);
   const next = await (await f.request(canvasList + '&limit=1&cursor=' + first.nextCursor)).json();

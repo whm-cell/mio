@@ -1,0 +1,229 @@
+import { randomBytes } from 'node:crypto';
+import type { Pool, PoolClient } from 'pg';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
+import type { AssetObjectStore } from '../assets/contracts.ts';
+import { CanvasError } from './contracts.ts';
+import type { CanvasDocument, CanvasRecord } from './contracts.ts';
+
+type Query = Pick<Pool, 'query'>;
+
+export function isShareToken(value: string): boolean {
+  return /^[A-Za-z0-9_-]{43}$/.test(value);
+}
+
+function shareNotFound(): never {
+  throw new CanvasError(HTTP_STATUS.NOT_FOUND, 'SHARE_NOT_FOUND');
+}
+
+export async function shareState(database: Query, owner: string, canvasId: string) {
+  const { rows } = await database.query<{ token: string }>(
+    'SELECT token FROM mio_canvas_shares WHERE owner_id=$1 AND canvas_id=$2',
+    [owner, canvasId],
+  );
+  const token = rows[0]?.token ?? null;
+  return { enabled: token !== null, token };
+}
+
+export async function writeShare(
+  client: PoolClient,
+  owner: string,
+  canvasId: string,
+  enabled: boolean,
+  rotate: boolean,
+) {
+  if (!enabled) {
+    await client.query('DELETE FROM mio_canvas_shares WHERE owner_id=$1 AND canvas_id=$2', [
+      owner,
+      canvasId,
+    ]);
+    return { enabled: false, token: null };
+  }
+  if (!rotate) {
+    const current = await shareState(client, owner, canvasId);
+    if (current.enabled) return current;
+  }
+  const token = randomBytes(32).toString('base64url');
+  await client.query(
+    `INSERT INTO mio_canvas_shares(owner_id,canvas_id,token) VALUES($1,$2,$3)
+    ON CONFLICT(owner_id,canvas_id) DO UPDATE SET token=EXCLUDED.token`,
+    [owner, canvasId, token],
+  );
+  return { enabled: true, token };
+}
+
+const activeShare = `SELECT c.id,c.owner_id,c.title,c.document
+  FROM mio_canvas_shares s
+  JOIN mio_canvases c ON c.owner_id=s.owner_id AND c.id=s.canvas_id
+  JOIN mio_canvas_projects p ON p.owner_id=c.owner_id AND p.id=c.project_id
+  WHERE s.token=$1 AND c.archived_at IS NULL AND p.archived_at IS NULL
+    AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts a WHERE a.user_id=c.owner_id)`;
+
+export async function activeShareSource(database: Query, token: string) {
+  const { rows } = await database.query<{ id: string; owner_id: string }>(
+    `SELECT id,owner_id FROM (${activeShare}) s`,
+    [token],
+  );
+  return rows[0] ?? shareNotFound();
+}
+
+// The public asset endpoint and the canvas share payload derive visibility from the same saved rows.
+// Local certification and author-only parameters are never read into either projection.
+const visibility = `WITH shared AS (${activeShare}), candidates AS (
+  SELECT n.node_id,n.current_result_id,o.id AS result_id,o.text_body,o.asset_id,o.output_index
+  FROM shared c JOIN mio_canvas_nodes n ON n.owner_id=c.owner_id AND n.canvas_id=c.id AND NOT n.removed
+  JOIN mio_canvas_results sel ON sel.id=n.current_result_id AND sel.owner_id=n.owner_id
+    AND sel.canvas_id=n.canvas_id AND sel.node_id=n.node_id
+  JOIN mio_canvas_results o ON o.owner_id=n.owner_id AND o.canvas_id=n.canvas_id
+    AND o.node_id=n.node_id AND o.batch_id=sel.batch_id
+  LEFT JOIN mio_assets a ON a.id=o.asset_id AND a.owner_id=c.owner_id
+  WHERE (o.text_body IS NOT NULL AND n.node_type='text')
+    OR (a.state='ready' AND a.raw_key IS NOT NULL AND lower(a.content_type) LIKE n.node_type||'/%'
+      AND EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=a.owner_id AND h.asset_id=a.id
+        AND h.holder_type='canvas:'||c.id::text AND h.holder_id='result:'||o.id::text)
+      AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
+        AND gc.state IN ('pending','deleting','deleted')))
+), visible_results AS (
+  SELECT * FROM candidates c
+  WHERE EXISTS(SELECT 1 FROM candidates sel WHERE sel.node_id=c.node_id AND sel.result_id=c.current_result_id)
+), visible_inputs AS (
+  SELECT DISTINCT i.node_id,i.asset_id FROM shared c
+  CROSS JOIN LATERAL jsonb_array_elements(c.document->'records') rec
+  JOIN mio_canvas_inputs i ON i.owner_id=c.owner_id AND i.canvas_id=c.id AND i.node_id=rec->>'id'
+    AND i.asset_id::text=rec->'props'->>'assetId'
+  JOIN mio_assets a ON a.id=i.asset_id AND a.owner_id=i.owner_id
+  WHERE a.state='ready' AND a.raw_key IS NOT NULL AND lower(a.content_type) LIKE (rec->'props'->>'nodeType')||'/%'
+    AND EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=a.owner_id AND h.asset_id=a.id
+      AND h.holder_type='canvas:'||c.id::text AND h.holder_id=i.position_id)
+    AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
+      AND gc.state IN ('pending','deleting','deleted'))
+    AND NOT EXISTS(SELECT 1 FROM visible_results r WHERE r.node_id=i.node_id)
+)`;
+
+interface SharedResultRow {
+  readonly node_id: string;
+  readonly current_result_id: string;
+  readonly result_id: string;
+  readonly text_body: string | null;
+  readonly asset_id: string | null;
+  readonly output_index: number;
+}
+
+interface SharedCanvasRow {
+  readonly id: string;
+  readonly owner_id: string;
+  readonly title: string;
+  readonly document: CanvasDocument;
+  readonly selected: readonly SharedResultRow[];
+  readonly direct: readonly { node_id: string; asset_id: string }[];
+}
+
+type ShareOutput = { readonly resultId: string; readonly index: number } & (
+  { readonly text: string } | { readonly assetId: string }
+);
+
+interface SharedNode {
+  readonly nodeId: string;
+  readonly currentResultId: string | null;
+  readonly outputs: readonly ShareOutput[];
+}
+
+function sharedLayout(
+  input: CanvasRecord,
+  ids: ReadonlyMap<string, string>,
+  directAssets: ReadonlyMap<string, string>,
+): CanvasRecord {
+  const props: Record<string, unknown> = {};
+  const parentId = input.props.parentId;
+  if (typeof parentId === 'string') props.parentId = ids.get(parentId);
+  for (const name of ['width', 'height', 'groupWidth', 'groupHeight']) {
+    const dimension = input.props[name];
+    if (typeof dimension === 'number') props[name] = dimension;
+  }
+  const id = ids.get(input.id)!;
+  const { x, y } = input;
+  if (input.type === 'canvasGroup') return { id, type: 'canvasGroup', x, y, props };
+  const assetId = directAssets.get(input.id);
+  if (assetId !== undefined) props.assetId = assetId;
+  return {
+    id,
+    type: 'free-canvas-node',
+    x,
+    y,
+    props: { ...props, nodeType: input.props.nodeType },
+  };
+}
+
+function publicSnapshot(row: SharedCanvasRow) {
+  const { records, businessBindings, viewport, engineVersion } = row.document;
+  const ids = new Map(records.map((record, index) => [record.id, 'item-' + (index + 1)]));
+  const direct = new Map(row.direct.map((input) => [input.node_id, input.asset_id]));
+  const results = new Map<string, SharedResultRow[]>();
+  for (const result of row.selected) {
+    const batch = results.get(result.node_id);
+    if (batch) batch.push(result);
+    else results.set(result.node_id, [result]);
+  }
+  const document: CanvasDocument = {
+    schemaVersion: 1,
+    engine: 'xyflow',
+    engineVersion,
+    viewport: { x: viewport.x, y: viewport.y, zoom: viewport.zoom },
+    records: records.map((record) => sharedLayout(record, ids, direct)),
+    businessBindings: businessBindings.map((binding, index) => ({
+      id: 'edge-' + (index + 1),
+      fromId: ids.get(binding.fromId)!,
+      toId: ids.get(binding.toId)!,
+      role: binding.role,
+      order: binding.order,
+      enabled: binding.enabled,
+    })),
+  };
+  const nodeStates: SharedNode[] = records.flatMap((record) => {
+    if (record.type === 'canvasGroup') return [];
+    const batch = results.get(record.id) ?? [];
+    return [
+      {
+        nodeId: ids.get(record.id)!,
+        currentResultId: batch[0]?.current_result_id ?? null,
+        outputs: batch.map((result) => ({
+          resultId: result.result_id,
+          index: result.output_index,
+          ...(result.text_body !== null
+            ? { text: result.text_body }
+            : { assetId: result.asset_id! }),
+        })),
+      },
+    ];
+  });
+  return { title: row.title, document, nodeStates };
+}
+
+export async function readShareSnapshot(database: Query, token: string) {
+  const { rows } = await database.query<SharedCanvasRow>(
+    `${visibility}
+    SELECT c.*, COALESCE((SELECT jsonb_agg(r ORDER BY r.node_id,r.output_index) FROM visible_results r),'[]') AS selected,
+      COALESCE((SELECT jsonb_agg(i) FROM visible_inputs i),'[]') AS direct FROM shared c`,
+    [token],
+  );
+  const row = rows[0] ?? shareNotFound();
+  return { sourceOwnerId: row.owner_id, sourceCanvasId: row.id, snapshot: publicSnapshot(row) };
+}
+
+export async function signShareAsset(
+  database: Query,
+  objects: AssetObjectStore | undefined,
+  token: string,
+  assetId: string,
+) {
+  const { rows } = await database.query<{ raw_key: string; content_type: string }>(
+    `${visibility}
+    SELECT a.raw_key,a.content_type FROM mio_assets a WHERE a.id=$2
+    AND (EXISTS(SELECT 1 FROM visible_results WHERE asset_id=a.id)
+      OR EXISTS(SELECT 1 FROM visible_inputs WHERE asset_id=a.id))`,
+    [token, assetId],
+  );
+  const row = rows[0] ?? shareNotFound();
+  if (!objects?.originalUrl)
+    throw new CanvasError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'CANVAS_STORAGE_UNAVAILABLE');
+  return { assetId, url: objects.originalUrl(row.raw_key, row.content_type), expiresIn: 300 };
+}

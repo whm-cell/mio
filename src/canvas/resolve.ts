@@ -1,6 +1,8 @@
 import type { AssetLibraryService } from '../asset-library/service.ts';
+import { mediaExtension } from '../assets/contracts.ts';
 import type { AssetObjectStore } from '../assets/contracts.ts';
 import { mediaHlsPath } from '../compute/media/hls.ts';
+import { readGrantedAssets } from './granted-assets.ts';
 import type { CanvasStore } from './store.ts';
 
 interface Derivative {
@@ -26,20 +28,50 @@ export function withCanvasAssetResolution(
         materialIds.length === 0
           ? new Set<string>()
           : await store.materialPositions(actor.userId, input.context.id, materialIds);
-      const resolved = await library.resolve(actor, {
-        ...input,
-        materialIds: materialIds.filter((id) => bound.has(id)),
+      const [resolved, granted] = await Promise.all([
+        library.resolve(actor, {
+          ...input,
+          materialIds: materialIds.filter((id) => bound.has(id)),
+        }),
+        readGrantedAssets(store.pool, actor.userId, input.context.id, input.assetIds),
+      ]);
+      const grants = new Map(granted.map((asset) => [asset.id, asset]));
+      const assets = resolved.assets.map((item) => {
+        if (item.available) return item;
+        const source = grants.get(item.assetId);
+        if (!source || !objects.originalUrl) return item;
+        const format = mediaExtension(source.content_type);
+        return {
+          assetId: source.id,
+          available: true as const,
+          contentType: source.content_type,
+          size: Number(source.size_bytes),
+          originalUrl: objects.originalUrl(source.raw_key, source.content_type),
+          downloadUrl: objects.downloadUrl(
+            source.raw_key,
+            format === undefined ? 'media' : 'media.' + format,
+          ),
+          thumbnailUrl: null,
+          posterUrl: null,
+          previewVideoUrl: null,
+          hlsUrl: null,
+          width: null,
+          height: null,
+          durationSeconds: null,
+          transcript: null,
+          expiresIn: 300 as const,
+        };
       });
       const materialsById = new Map(resolved.materials.map((item) => [item.materialId, item]));
       const materials = materialIds.map(
         (id) => materialsById.get(id) ?? { materialId: id, available: false as const },
       );
-      if (!store.derivativesEnabled || !objects.originalUrl) return { ...resolved, materials };
+      if (!store.derivativesEnabled || !objects.originalUrl) return { assets, materials };
 
       const videos = resolved.assets.flatMap((item) =>
         item.available && item.contentType.startsWith('video/') ? [item.assetId] : [],
       );
-      if (videos.length === 0) return { ...resolved, materials };
+      if (videos.length === 0) return { assets, materials };
       const { rows } = await store.pool.query<Derivative>(
         `SELECT DISTINCT ON(d.asset_id,f.role) d.asset_id,f.role,j.id AS job_id,a.raw_key,a.content_type
           FROM mio_canvas_derivatives d JOIN mio_media_jobs j ON j.owner_id=d.owner_id AND j.request_id=d.request_id
@@ -63,7 +95,7 @@ export function withCanvasAssetResolution(
       }
       return {
         materials,
-        assets: resolved.assets.map((item) => {
+        assets: assets.map((item) => {
           if (!item.available) return item;
           const roles = byAsset.get(item.assetId);
           if (!roles) return item;

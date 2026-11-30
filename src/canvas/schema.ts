@@ -29,6 +29,17 @@ ALTER TABLE mio_canvases ADD COLUMN IF NOT EXISTS sort_order bigint;
 CREATE INDEX IF NOT EXISTS mio_canvases_project ON mio_canvases(owner_id,project_id,list_order);
 CREATE INDEX IF NOT EXISTS mio_canvases_sorted_page
   ON mio_canvases(owner_id,project_id,(COALESCE(sort_order,list_order))) WHERE archived_at IS NULL;
+CREATE TABLE IF NOT EXISTS mio_canvas_shares (
+  owner_id text NOT NULL, canvas_id uuid NOT NULL, token text NOT NULL UNIQUE,
+  PRIMARY KEY(owner_id,canvas_id),
+  FOREIGN KEY(owner_id,canvas_id) REFERENCES mio_canvases(owner_id,id)
+);
+CREATE TABLE IF NOT EXISTS mio_canvas_granted_assets (
+  owner_id text NOT NULL, canvas_id uuid NOT NULL, asset_id uuid NOT NULL, source_owner_id text NOT NULL,
+  PRIMARY KEY(owner_id,canvas_id,asset_id),
+  FOREIGN KEY(owner_id,canvas_id) REFERENCES mio_canvases(owner_id,id),
+  CHECK(owner_id<>source_owner_id)
+);
 CREATE TABLE IF NOT EXISTS mio_canvas_nodes (
   owner_id text NOT NULL, canvas_id uuid NOT NULL, node_id text NOT NULL,
   node_type text NOT NULL CHECK(node_type IN ('text','image','video','audio')),
@@ -46,6 +57,16 @@ CREATE TABLE IF NOT EXISTS mio_canvas_inputs (
   CHECK(num_nonnulls(asset_id,material_id)=1)
 );
 ALTER TABLE mio_canvas_inputs ADD COLUMN IF NOT EXISTS position_order integer NOT NULL DEFAULT -1;
+ALTER TABLE mio_canvas_inputs DROP CONSTRAINT IF EXISTS mio_canvas_inputs_check;
+ALTER TABLE mio_canvas_inputs ADD COLUMN IF NOT EXISTS granted_asset_id uuid;
+ALTER TABLE mio_canvas_inputs DROP CONSTRAINT IF EXISTS mio_canvas_inputs_one_reference;
+ALTER TABLE mio_canvas_inputs ADD CONSTRAINT mio_canvas_inputs_one_reference
+  CHECK(num_nonnulls(asset_id,material_id,granted_asset_id)=1);
+ALTER TABLE mio_canvas_inputs DROP CONSTRAINT IF EXISTS mio_canvas_inputs_granted_fkey;
+ALTER TABLE mio_canvas_inputs ADD CONSTRAINT mio_canvas_inputs_granted_fkey
+  FOREIGN KEY(owner_id,canvas_id,granted_asset_id) REFERENCES mio_canvas_granted_assets(owner_id,canvas_id,asset_id);
+CREATE INDEX IF NOT EXISTS mio_canvas_inputs_granted
+  ON mio_canvas_inputs(owner_id,canvas_id,granted_asset_id) WHERE granted_asset_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS mio_canvas_inputs_node ON mio_canvas_inputs(owner_id,canvas_id,node_id);
 CREATE INDEX IF NOT EXISTS mio_canvas_inputs_material
   ON mio_canvas_inputs(owner_id,canvas_id,material_id) WHERE material_id IS NOT NULL;
@@ -66,6 +87,16 @@ CREATE TABLE IF NOT EXISTS mio_canvas_results (
   FOREIGN KEY(owner_id,asset_id) REFERENCES mio_assets(owner_id,id),
   CHECK(num_nonnulls(text_body,asset_id,material_id)=1)
 );
+ALTER TABLE mio_canvas_results DROP CONSTRAINT IF EXISTS mio_canvas_results_check;
+ALTER TABLE mio_canvas_results ADD COLUMN IF NOT EXISTS granted_asset_id uuid;
+ALTER TABLE mio_canvas_results DROP CONSTRAINT IF EXISTS mio_canvas_results_one_value;
+ALTER TABLE mio_canvas_results ADD CONSTRAINT mio_canvas_results_one_value
+  CHECK(num_nonnulls(text_body,asset_id,material_id,granted_asset_id)=1);
+ALTER TABLE mio_canvas_results DROP CONSTRAINT IF EXISTS mio_canvas_results_granted_fkey;
+ALTER TABLE mio_canvas_results ADD CONSTRAINT mio_canvas_results_granted_fkey
+  FOREIGN KEY(owner_id,canvas_id,granted_asset_id) REFERENCES mio_canvas_granted_assets(owner_id,canvas_id,asset_id);
+CREATE INDEX IF NOT EXISTS mio_canvas_results_granted
+  ON mio_canvas_results(owner_id,canvas_id,granted_asset_id) WHERE granted_asset_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS mio_canvas_results_material
   ON mio_canvas_results(owner_id,canvas_id,material_id) WHERE material_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS mio_canvas_requests (
@@ -126,12 +157,15 @@ const expectedColumns = {
     'id,owner_id,name,list_order,created_at,updated_at,archived_at,canvas_order_version',
   mio_canvases:
     'id,owner_id,project_id,title,list_order,sort_order,revision,document,created_at,updated_at,archived_at',
+  mio_canvas_shares: 'owner_id,canvas_id,token',
+  mio_canvas_granted_assets: 'owner_id,canvas_id,asset_id,source_owner_id',
   mio_canvas_nodes:
     'owner_id,canvas_id,node_id,node_type,output_version,current_result_id,removed,generation',
-  mio_canvas_inputs: 'owner_id,canvas_id,node_id,position_id,asset_id,material_id,position_order',
+  mio_canvas_inputs:
+    'owner_id,canvas_id,node_id,position_id,asset_id,material_id,position_order,granted_asset_id',
   mio_canvas_result_batches: 'id,owner_id,canvas_id,node_id,list_order,used_inputs,created_at',
   mio_canvas_results:
-    'id,owner_id,canvas_id,node_id,batch_id,output_index,text_body,asset_id,material_id,transcript',
+    'id,owner_id,canvas_id,node_id,batch_id,output_index,text_body,asset_id,material_id,transcript,granted_asset_id',
   mio_canvas_requests: 'owner_id,scope,request_id,fingerprint,response',
   mio_canvas_operations: 'id,owner_id,input,status,result,error_code,created_at',
   mio_canvas_derivatives: 'owner_id,asset_id,request_id,job_id,error_code,next_attempt_at',

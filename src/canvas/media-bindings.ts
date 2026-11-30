@@ -2,6 +2,7 @@ import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { MediaType } from '../asset-library/contracts.ts';
 import { businessHolderType } from '../asset-library/references.ts';
+import { readGrantedAssets } from './granted-assets.ts';
 import { CanvasError, invalidBody } from './contracts.ts';
 import type { MediaSelection } from './contracts.ts';
 
@@ -25,6 +26,7 @@ interface RequestedMedia {
 }
 export interface BoundMedia {
   readonly assetIds: readonly string[];
+  readonly grantedAssetId?: string;
   readonly uploadObject: { rawKey: string; size: number; contentType: string } | null;
   readonly bootstrapAssetId: string | null;
   readonly uploadedVideoId: string | null;
@@ -36,6 +38,7 @@ export async function authorizeCanvasMedia(
   canvasId: string,
   requests: readonly RequestedMedia[],
   materialsInstalled: boolean,
+  allowGrants = false,
 ): Promise<readonly BoundMedia[]> {
   const assetIds = [
     ...new Set(
@@ -92,10 +95,34 @@ export async function authorizeCanvasMedia(
         ).rows;
   const assetById = new Map(assets.map((row) => [row.id, row]));
   const materialById = new Map(materials.map((row) => [row.id, row]));
+  const grantById = allowGrants
+    ? new Map(
+        (
+          await readGrantedAssets(
+            client,
+            owner,
+            canvasId,
+            assetIds.filter((id) => !assetById.has(id)),
+          )
+        ).map((row) => [row.id, row]),
+      )
+    : new Map();
   return requests.map(({ selection, mediaType }) => {
     if (selection.assetId !== undefined) {
       const asset = assetById.get(selection.assetId);
-      if (!asset) throw new CanvasError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+      if (!asset) {
+        const granted = grantById.get(selection.assetId);
+        if (!granted) throw new CanvasError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+        if (mediaType !== null && !granted.content_type.toLowerCase().startsWith(mediaType + '/'))
+          invalidBody();
+        return {
+          assetIds: [],
+          grantedAssetId: granted.id,
+          uploadObject: null,
+          bootstrapAssetId: null,
+          uploadedVideoId: null,
+        };
+      }
       if (mediaType !== null && mediaType !== asset.media_type) invalidBody();
       return {
         assetIds: [asset.id],

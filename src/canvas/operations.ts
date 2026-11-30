@@ -2,14 +2,16 @@ import type { Pool, PoolClient } from 'pg';
 import { createId } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { lockAssetOwner } from '../asset-library/references.ts';
+import { grantedSourceOwners, lockCanvasOwners } from './granted-assets.ts';
+import { importSharedCanvas } from './share-import.ts';
+import type { ShareImport } from './share-import.ts';
 import { transaction } from '../generations/transaction.ts';
 import { CanvasError } from './contracts.ts';
 import { copyOwnCanvas } from './copy-store.ts';
 import type { CopyContents, OwnCopy } from './copy-store.ts';
 
 const log = createLogger('app', 'canvas-operations');
-type OperationInput = OwnCopy;
+type OperationInput = OwnCopy | ShareImport;
 type OperationStatus = 'queued' | 'succeeded' | 'failed';
 interface StoredOperation {
   readonly id: string;
@@ -51,7 +53,17 @@ export async function readOperation(pool: Pool, owner: string, id: string) {
 
 async function applyOperation(pool: Pool, job: StoredOperation, materialsInstalled: boolean) {
   await transaction(pool, async (client) => {
-    await lockAssetOwner(client, job.owner_id);
+    const { input } = job;
+    const sourceOwners =
+      input.kind === 'shareImport'
+        ? [input.sourceOwnerId]
+        : await grantedSourceOwners(
+            client,
+            job.owner_id,
+            input.kind === 'canvasCopy' ? input.sourceId : undefined,
+            input.kind === 'projectCopy' ? input.sourceId : undefined,
+          );
+    await lockCanvasOwners(client, job.owner_id, sourceOwners);
     const locked = await client.query(
       `SELECT 1 FROM mio_canvas_operations op WHERE op.id=$1 AND op.status='queued'
         AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts a WHERE a.user_id=op.owner_id)
@@ -62,7 +74,10 @@ async function applyOperation(pool: Pool, job: StoredOperation, materialsInstall
     // Results and operation settlement share the transaction. A known rejection rolls back only the copy.
     await client.query('SAVEPOINT canvas_operation');
     try {
-      const result = await copyOwnCanvas(client, job.owner_id, job.input, materialsInstalled);
+      const result =
+        input.kind === 'shareImport'
+          ? await importSharedCanvas(client, job.owner_id, input)
+          : await copyOwnCanvas(client, job.owner_id, input, materialsInstalled);
       await client.query(
         "UPDATE mio_canvas_operations SET status='succeeded',result=$2::jsonb WHERE id=$1",
         [job.id, JSON.stringify(result)],
@@ -70,7 +85,7 @@ async function applyOperation(pool: Pool, job: StoredOperation, materialsInstall
     } catch (error) {
       await client.query('ROLLBACK TO SAVEPOINT canvas_operation');
       const code = error instanceof CanvasError ? error.code : 'CANVAS_OPERATION_FAILED';
-      if (!(error instanceof CanvasError)) log.error(code);
+      if (!(error instanceof CanvasError)) log.error(code, { jobId: job.id });
       await client.query(
         "UPDATE mio_canvas_operations SET status='failed',error_code=$2 WHERE id=$1",
         [job.id, code],

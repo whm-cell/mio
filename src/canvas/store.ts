@@ -1,6 +1,5 @@
 import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
-import { createId } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { lockAssetOwner } from '../asset-library/references.ts';
@@ -9,10 +8,12 @@ import { CanvasError } from './contracts.ts';
 import {
   advanceCanvasOrder,
   insertProject,
+  insertCanvas,
   ownedProject,
   requireActiveProject,
 } from './project-store.ts';
 import type { CanvasDocument, PageInput } from './contracts.ts';
+import { grantedSourceOwners, lockCanvasOwners } from './granted-assets.ts';
 import { startCanvasOperations } from './operations.ts';
 import { emptyCanvasDocument } from './document.ts';
 import { checkCanvasSchema } from './schema.ts';
@@ -29,6 +30,7 @@ export function page<Row extends PageRow, Item>(
   rows: readonly Row[],
   query: PageInput,
   view: (row: Row) => Item,
+  orderVersion?: number,
 ) {
   const items = rows.slice(0, query.limit).map(view);
   const last = rows[query.limit - 1];
@@ -36,9 +38,9 @@ export function page<Row extends PageRow, Item>(
     items,
     nextCursor:
       rows.length > query.limit && last
-        ? Buffer.from(JSON.stringify({ scope: query.scope, after: last.list_order })).toString(
-            'base64url',
-          )
+        ? Buffer.from(
+            JSON.stringify({ scope: query.scope, after: last.list_order, orderVersion }),
+          ).toString('base64url')
         : null,
   };
 }
@@ -118,9 +120,16 @@ export class CanvasStore {
     requestId: string,
     fingerprint: string,
     action: (client: PoolClient) => Promise<T>,
+    grantCanvasId?: string,
   ): Promise<T> {
     return transaction(this.pool, async (client) => {
-      await lockAssetOwner(client, owner);
+      if (grantCanvasId === undefined) await lockAssetOwner(client, owner);
+      else
+        await lockCanvasOwners(
+          client,
+          owner,
+          await grantedSourceOwners(client, owner, grantCanvasId),
+        );
       const previous = await this.replay<T>(client, owner, scope, requestId, fingerprint);
       if (previous !== undefined) return previous;
       const result = await action(client);
@@ -161,7 +170,7 @@ export class CanvasStore {
     document = emptyCanvasDocument,
   ) {
     const projectId = await insertProject(client, owner, name);
-    const first = await this.insertCanvas(client, owner, projectId, '画布1', document);
+    const first = await insertCanvas(client, owner, projectId, '画布1', document);
     return { projectId, firstCanvasId: first.canvasId };
   }
 
@@ -185,7 +194,8 @@ export class CanvasStore {
   async archiveProject(client: PoolClient, owner: string, projectId: string) {
     const row = (
       await client.query<{ archived_at: Date }>(
-        `UPDATE mio_canvas_projects SET archived_at=COALESCE(archived_at,now())
+        `UPDATE mio_canvas_projects SET archived_at=COALESCE(archived_at,now()),
+          canvas_order_version=canvas_order_version+(archived_at IS NULL)::int
           WHERE owner_id=$1 AND id=$2 RETURNING archived_at`,
         [owner, projectId],
       )
@@ -197,41 +207,36 @@ export class CanvasStore {
   async createCanvas(client: PoolClient, owner: string, projectId: string, title: string) {
     const project = await ownedProject(client, owner, projectId);
     requireActiveProject(project);
-    const canvas = await this.insertCanvas(client, owner, projectId, title);
+    const canvas = await insertCanvas(client, owner, projectId, title, emptyCanvasDocument);
     await advanceCanvasOrder(client, owner, projectId);
     return canvas;
   }
 
-  private async insertCanvas(
-    client: PoolClient,
-    owner: string,
-    projectId: string,
-    title: string,
-    document = emptyCanvasDocument,
-  ) {
-    const canvasId = createId();
-    await client.query(
-      'INSERT INTO mio_canvases(id,owner_id,project_id,title,document) VALUES($1,$2,$3,$4,$5::jsonb)',
-      [canvasId, owner, projectId, title, JSON.stringify(document)],
-    );
-    return { canvasId, projectId, title, revision: 0 };
-  }
-
   async canvases(owner: string, projectId: string, query: PageInput) {
-    const project = await ownedProject(this.pool, owner, projectId);
-    const rows = project.archived_at
-      ? []
-      : (
-          await this.pool.query<CanvasRow>(
-            `SELECT ${canvasColumns},p.archived_at AS project_archived_at
-          FROM mio_canvases c JOIN mio_canvas_projects p ON p.owner_id=c.owner_id AND p.id=c.project_id
-          WHERE c.owner_id=$1 AND c.project_id=$2 AND c.archived_at IS NULL AND p.archived_at IS NULL
-            AND ($3::bigint IS NULL OR COALESCE(c.sort_order,c.list_order)>$3)
-          ORDER BY COALESCE(c.sort_order,c.list_order) LIMIT $4`,
-            [owner, projectId, query.after, query.limit + 1],
-          )
-        ).rows;
-    return page(rows, query, canvasSummary);
+    const { rows } = await this.pool.query<
+      (CanvasRow | { readonly id: null }) & { readonly canvas_order_version: number }
+    >(
+      `SELECT c.*,p.archived_at AS project_archived_at,p.canvas_order_version
+      FROM mio_canvas_projects p LEFT JOIN LATERAL (
+        SELECT ${canvasColumns} FROM mio_canvases c
+        WHERE c.owner_id=p.owner_id AND c.project_id=p.id AND c.archived_at IS NULL
+          AND ($3::bigint IS NULL OR COALESCE(c.sort_order,c.list_order)>$3)
+        ORDER BY COALESCE(c.sort_order,c.list_order) LIMIT $4
+      ) c ON p.archived_at IS NULL
+      WHERE p.owner_id=$1 AND p.id=$2 ORDER BY c.list_order`,
+      [owner, projectId, query.after, query.limit + 1],
+    );
+    const project = rows[0];
+    if (!project) throw new CanvasError(HTTP_STATUS.NOT_FOUND, 'PROJECT_NOT_FOUND');
+    const version = project.canvas_order_version;
+    if (query.orderVersion !== undefined && query.orderVersion !== version)
+      throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_ORDER_VERSION_CONFLICT');
+    return page(
+      rows.filter((row) => row.id !== null),
+      query,
+      canvasSummary,
+      version,
+    );
   }
 
   async canvas(owner: string, canvasId: string) {

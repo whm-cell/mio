@@ -2,7 +2,7 @@
 
 ## 本域共同约定
 
-画布使用本人 Mio 登录 Cookie。所有写入要求认证已允许的精确 Origin 和 JSON，请求体读取后再次校验会话。响应设置 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 和 `X-Request-Id`。错误为 `{error:{code,message,requestId}}`，其中请求标识由服务端生成。
+私有画布接口使用本人 Mio 登录 Cookie，分享链接提供匿名只读入口。所有写入要求认证已允许的精确 Origin 和 JSON，请求体读取后再次校验会话。响应设置 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 和 `X-Request-Id`。错误为 `{error:{code,message,requestId}}`，其中请求标识由服务端生成。
 
 写入正文必须含小写 UUIDv4 `requestId`。同一账号在同一路径和方法下用相同输入重试时，返回原成功响应。相同标识对应不同输入返回 409 `REQUEST_CONFLICT`。重放检查先于修订号或输出版本检查。项目、画布、结果、媒体和认证素材用各自 UUIDv4 标识。节点用区分大小写的客户端标识，1 至 128 字符，首字符为字母或数字，其余可用字母、数字、下划线、点、连字符或冒号。
 
@@ -110,9 +110,9 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 输入：必填 `projectId`，可选 `limit` 和 `cursor`。
 
-成功：200 `{items,nextCursor}`，活动画布按保存的顺序排列，初始为创建次序。摘要为 `{id,projectId,title,revision,createdAt,updatedAt,archivedAt}`。归档项目返回空列表。
+成功：200 `{items,nextCursor}`，活动画布按保存的顺序排列，初始为创建次序。游标使用读取时的项目排序版本。摘要为 `{id,projectId,title,revision,createdAt,updatedAt,archivedAt}`。归档项目返回空列表。
 
-错误：404 `PROJECT_NOT_FOUND`。
+错误：404 `PROJECT_NOT_FOUND`。游标中的顺序版本失效时返回 409 `CANVAS_ORDER_VERSION_CONFLICT`，请重新读取第一页。
 
 副作用：只读。
 
@@ -158,7 +158,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 输入：画布 UUIDv4。查询接受 `mediaType`、`limit` 和 `cursor`。
 
-成功：200 `{items,nextCursor}`。条目字段、排序、游标和 `historyId` 与 [U1 生成历史](assets.md#get-apiv1asset-history)一致，只包含当前画布上下文中的活动历史。
+成功：200 `{items,nextCursor}`。条目字段、排序和 `historyId` 与 [U1 生成历史](assets.md#get-apiv1asset-history)一致，只包含当前画布上下文中的活动历史。游标随画布上下文封装，仅可在相同账号、画布与媒体筛选条件下接着读取。
 
 错误：404 `CANVAS_NOT_FOUND`，其他见共同约定。
 
@@ -206,7 +206,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 输入：操作 UUIDv4。
 
-成功：200 `{operationId,kind,status,result,errorCode}`。本人复制的 `kind` 为 `projectCopy` 或 `canvasCopy`。状态为 `queued`、`succeeded` 或 `failed`。完成时 `result` 为 `{projectId,canvasId}`，项目复制返回新项目首张画布 ID。其余状态下 `result` 为 `null`。失败时 `errorCode` 表明原因，其余状态下为 `null`。
+成功：200 `{operationId,kind,status,result,errorCode}`。`kind` 为 `projectCopy`、`canvasCopy` 或 `shareImport`。状态为 `queued`、`succeeded` 或 `failed`。完成时 `result` 为 `{projectId,canvasId}`，项目复制返回新项目首张画布 ID。其余状态下 `result` 为 `null`。失败时 `errorCode` 表明原因，其余状态下为 `null`。
 
 错误：404 `OPERATION_NOT_FOUND`。
 
@@ -223,6 +223,66 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 错误：重复 ID 返回 400 `BODY_INVALID`，集合不符返回 409 `CANVAS_ORDER_MEMBERSHIP_CONFLICT`，版本失效返回 409 `CANVAS_ORDER_VERSION_CONFLICT`。
 
 副作用：原子更新项目顺序与版本。相同请求的重放先于集合和版本检查。
+
+## GET /api/v1/canvases/{id}/share
+
+身份：画布本人登录 Cookie。
+
+输入：画布 UUIDv4。
+
+成功：200 `{enabled,token}`。关闭或归档时 `token` 为 `null`。
+
+错误：404 `CANVAS_NOT_FOUND`。
+
+副作用：只读。
+
+## PUT /api/v1/canvases/{id}/share
+
+身份：画布本人登录 Cookie。
+
+输入：画布 UUIDv4 与 `{requestId,enabled,rotate?}`。开启时可选 `rotate:true`。
+
+成功：200 `{enabled,token}`。开启时令牌为 43 字符区分大小写的 base64url 字符串，关闭时为 `null`。已开启的分享保持令牌，直到关闭或显式轮换。
+
+错误：404 `CANVAS_NOT_FOUND`，归档返回 409。关闭时传 `rotate:true` 返回 400 `BODY_INVALID`。
+
+副作用：关闭或轮换提交后，旧链接的匿名读取和新导入返回 404。此前已经签发的地址按各自原有时限到期。
+
+## GET /api/v1/canvas-shares/{token}
+
+身份：持有效分享令牌的匿名访客。
+
+输入：分享令牌。
+
+成功：200 `{title,document,nodeStates}`。布局保留视口、节点和组位置、数值宽高、父组和连线，并使用本快照内的节点和边标识。节点状态为 `{nodeId,currentResultId,outputs}`，输出为选中批次内仍可公开的 `{resultId,index,text}` 或 `{resultId,index,assetId}`。没有可公开结果的媒体节点可以展示直接保存在节点 `props.assetId` 的本人普通媒体。
+
+错误：令牌不存在、已失效，或者源画布无法继续公开时返回 404 `SHARE_NOT_FOUND`。
+
+副作用：只读，返回目前已保存的分享投影。公开媒体来自作者本人持有的普通媒体位置。节点参数、认证素材、上游执行输入和旧批次留在源画布的私有接口中。
+
+## GET /api/v1/canvas-shares/{token}/assets/{assetId}
+
+身份：持有效分享令牌的匿名访客。
+
+输入：分享令牌和快照中可见的普通资产 UUIDv4。
+
+成功：200 `{assetId,url,expiresIn:300}`，地址可在 300 秒内读取私有 COS 原件。
+
+错误：链接失效或媒体当前未出现在该链接的允许投影时，返回 404 `SHARE_NOT_FOUND`。
+
+副作用：只签发当前快照可见媒体的读取地址。关闭或轮换提交后停止签发旧链接的地址。
+
+## POST /api/v1/canvas-shares/{token}/imports
+
+身份：接收者本人登录 Cookie。
+
+输入：有效分享令牌与 `{requestId}`。
+
+成功：202 `{operationId}`，以 [操作查询](#get-apiv1canvas-operationsoperationid)查看结果。
+
+错误：新请求使用失效链接返回 404 `SHARE_NOT_FOUND`。受理后在执行事务中重新核验原令牌，已关闭或轮换的操作以该错误收敛为 `failed`。原请求重放继续返回同一操作 ID。
+
+副作用：以执行时公开的已保存版本为准，为接收者新建项目和画布，复用分享的布局和可见节点输出。接收者通过 [资产批量解析](assets.md#post-apiv1assetsresolve)传入本人接收画布的 `canvasId` 重新签发媒体，完成后源分享撤销不影响该画布或本人复制所得画布的可读性。位置清除后释放相应持有，底层媒体和存储计量沿用原对象。公开投影只取分享者本人所有的普通媒体，接收画布中的授权媒体在接收者的私有画布内使用。
 
 ## GET /api/v1/canvases/{id}/nodes/{nodeId}/results
 

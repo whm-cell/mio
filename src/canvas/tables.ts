@@ -1,6 +1,8 @@
 export const canvasTables = [
   'mio_canvas_projects',
   'mio_canvases',
+  'mio_canvas_shares',
+  'mio_canvas_granted_assets',
   'mio_canvas_nodes',
   'mio_canvas_inputs',
   'mio_canvas_result_batches',

@@ -63,6 +63,23 @@ it('reads the U1 canvas context, reuses results across canvases, and preserves f
   const first = await canvasView('?mediaType=image&limit=1');
   const second = await canvasView('?mediaType=image&limit=1&cursor=' + first.nextCursor);
   expect(second.items[0].historyId).not.toBe(first.items[0].historyId);
+  const historyQuery = '?mediaType=image&limit=1&cursor=';
+  const unscoped = await (await f.call('/api/v1/asset-history?mediaType=image&limit=1')).json();
+  expect((await f.request(historyPath + historyQuery + unscoped.nextCursor)).status).toBe(400);
+  expect(
+    (
+      await f.request(
+        'canvases/' +
+          otherCanvas.firstCanvasId +
+          '/generation-history' +
+          historyQuery +
+          first.nextCursor,
+      )
+    ).status,
+  ).toBe(400);
+  expect((await f.call('/api/v1/asset-history' + historyQuery + first.nextCursor)).status).toBe(
+    400,
+  );
   expect((await f.request(historyPath, 'GET', undefined, 'bob')).status).toBe(404);
 
   const picked = outputs[0]!;
@@ -241,4 +258,50 @@ it('imports complete ordered selections atomically and dispatches a large video 
   } finally {
     await scheduler.close();
   }
+});
+
+it('accepts the full 200-item mixed history and personal library selection', async () => {
+  const f = await canvasFixture();
+  const still = await f.history();
+  const videoAsset = await f.asset(f.ownerId, 'video/mp4');
+  const video = await f.history({ assetId: videoAsset, mediaType: 'video' });
+  const audio = await f.asset(f.ownerId, 'audio/mpeg');
+  const { rows } = await f.pool.query<{ id: string }>(
+    `WITH entries AS (
+      INSERT INTO mio_personal_items(owner_id,name,asset_id,media_type,source)
+      SELECT $1,'音频 '||i,$2,'audio','{}' FROM generate_series(1,198) i RETURNING id
+    ), holds AS (
+      INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+      SELECT $1,$2,'personal_item',id::text FROM entries
+    ) SELECT id FROM entries ORDER BY id`,
+    [f.ownerId, audio],
+  );
+  const items = [
+    { type: 'history', historyId: still.historyId },
+    { type: 'history', historyId: video.historyId },
+    ...rows.map(({ id }) => ({ type: 'libraryItem', libraryItemId: id })),
+  ];
+  const response = await f.request('canvas-project-imports', 'POST', {
+    requestId: randomUUID(),
+    projectName: '完整混合选择',
+    items,
+  });
+  expect(response.status).toBe(201);
+  const imported = await response.json();
+  expect(imported.inputToNode).toHaveLength(200);
+  expect(new Set(imported.inputToNode.map((item: { nodeId: string }) => item.nodeId)).size).toBe(
+    200,
+  );
+  const canvas = await (await f.request('canvases/' + imported.canvasId)).json();
+  expect(
+    canvas.document.records.map((row: { props: { nodeType: string } }) => row.props.nodeType),
+  ).toEqual(['image', 'video', ...Array<string>(198).fill('audio')]);
+  expect(
+    (
+      await f.pool.query('SELECT 1 FROM mio_asset_holders WHERE owner_id=$1 AND holder_type=$2', [
+        f.ownerId,
+        'canvas:' + imported.canvasId,
+      ])
+    ).rowCount,
+  ).toBe(200);
 });

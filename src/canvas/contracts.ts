@@ -60,6 +60,7 @@ export interface PageInput {
   readonly scope: string;
   readonly limit: number;
   readonly after: string | null;
+  readonly orderVersion?: number;
 }
 export interface UsedInput {
   readonly nodeId: string;
@@ -110,6 +111,7 @@ export class CanvasError extends HttpError<
   | 'IMPORT_ITEM_NOT_FOUND'
   | 'IMPORT_ITEM_NOT_ACTIVE'
   | 'OPERATION_NOT_FOUND'
+  | 'SHARE_NOT_FOUND'
   | 'CANVAS_ARCHIVED'
   | 'PROJECT_ARCHIVED'
   | 'LAST_ACTIVE_CANVAS'

@@ -475,6 +475,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             '/api/v1/canvases',
             '/api/v1/canvas-project-imports',
             '/api/v1/canvas-operations',
+            '/api/v1/canvas-shares',
           ]) {
             ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path, handler }));
           }

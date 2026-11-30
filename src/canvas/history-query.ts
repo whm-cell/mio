@@ -6,8 +6,12 @@ function invalidQuery(): never {
   throw new CanvasError(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
 }
 
-/** Canvas history consumes the same account and media filter cursor as U1. */
-export function canvasHistoryQuery(params: URLSearchParams, owner: string): HistoryQuery {
+/** Canvas history scopes the U1 cursor to the authorized canvas that issued it. */
+export function canvasHistoryQuery(
+  params: URLSearchParams,
+  owner: string,
+  canvasId: string,
+): HistoryQuery {
   for (const key of params.keys()) {
     if (!['mediaType', 'cursor', 'limit'].includes(key) || params.getAll(key).length !== 1)
       invalidQuery();
@@ -21,8 +25,36 @@ export function canvasHistoryQuery(params: URLSearchParams, owner: string): Hist
   return {
     mediaType,
     limit: limit === null ? 20 : Number(limit),
-    cursor: raw === null ? null : historyCursor(raw, owner, mediaType),
+    cursor: raw === null ? null : historyCursor(sourceCursor(raw, canvasId), owner, mediaType),
   };
+}
+
+export function scopedHistoryCursor(canvasId: string, cursor: string | null): string | null {
+  return cursor === null
+    ? null
+    : Buffer.from(JSON.stringify({ canvasId, source: cursor })).toString('base64url');
+}
+
+function sourceCursor(raw: string, canvasId: string): string {
+  try {
+    if (!/^[\w-]{1,1536}$/.test(raw)) return invalidQuery();
+    const bytes = Buffer.from(raw, 'base64url');
+    if (bytes.toString('base64url') !== raw) return invalidQuery();
+    const value = JSON.parse(bytes.toString('utf8')) as {
+      canvasId?: unknown;
+      source?: unknown;
+    } | null;
+    if (
+      !value ||
+      Object.keys(value).length !== 2 ||
+      value.canvasId !== canvasId ||
+      typeof value.source !== 'string'
+    )
+      return invalidQuery();
+    return value.source;
+  } catch {
+    return invalidQuery();
+  }
 }
 
 function historyCursor(

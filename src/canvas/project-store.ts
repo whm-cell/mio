@@ -2,6 +2,7 @@ import type { Pool, PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import { CanvasError } from './contracts.ts';
+import type { CanvasDocument } from './contracts.ts';
 import type { ProjectRow } from './rows.ts';
 
 export async function ownedProject(
@@ -34,6 +35,21 @@ export async function insertProject(client: PoolClient, owner: string, name: str
     name,
   ]);
   return projectId;
+}
+
+export async function insertCanvas(
+  client: PoolClient,
+  owner: string,
+  projectId: string,
+  title: string,
+  document: CanvasDocument,
+) {
+  const canvasId = createId();
+  await client.query(
+    'INSERT INTO mio_canvases(id,owner_id,project_id,title,document) VALUES($1,$2,$3,$4,$5::jsonb)',
+    [canvasId, owner, projectId, title, JSON.stringify(document)],
+  );
+  return { canvasId, projectId, title, revision: 0 };
 }
 
 export async function advanceCanvasOrder(client: PoolClient, owner: string, projectId: string) {

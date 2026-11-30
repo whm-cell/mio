@@ -39,6 +39,7 @@ import type {
 import { parseMediaExecution } from './media-input.ts';
 import { canvasHistoryQuery } from './history-query.ts';
 import type { ImportItem, ProjectImport } from './import-project.ts';
+import { isShareToken } from './share-view.ts';
 import type { CanvasService } from './service.ts';
 
 type Body = Readonly<Record<string, unknown>>;
@@ -50,6 +51,10 @@ type Route =
   | { kind: 'projectImport'; methods: readonly ['POST'] }
   | { kind: 'projectCopy' | 'canvasCopy'; id: string; methods: readonly ['POST'] }
   | { kind: 'canvasOrder'; id: string; methods: readonly ['PUT'] }
+  | { kind: 'share'; id: string; methods: readonly ['GET', 'PUT'] }
+  | { kind: 'sharedCanvas'; token: string; methods: readonly ['GET'] }
+  | { kind: 'sharedAsset'; token: string; assetId: string; methods: readonly ['GET'] }
+  | { kind: 'shareImport'; token: string; methods: readonly ['POST'] }
   | { kind: 'results'; id: string; nodeId: string; methods: readonly ['GET', 'POST'] }
   | { kind: 'selection'; id: string; nodeId: string; methods: readonly ['PUT'] }
   | { kind: 'executions'; id: string; methods: readonly ['GET', 'POST'] }
@@ -73,6 +78,14 @@ function route(path: string): Route | undefined {
     return { kind: 'projectImport', methods: ['POST'] };
   const parts = path.split('/');
   const [, , , resource, id, area, segment, action] = parts;
+  if (resource === 'canvas-shares' && id && isShareToken(id)) {
+    if (parts.length === 5) return { kind: 'sharedCanvas', token: id, methods: ['GET'] };
+    if (parts.length === 6 && area === 'imports')
+      return { kind: 'shareImport', token: id, methods: ['POST'] };
+    if (parts.length === 7 && area === 'assets' && segment && isUuidV4(segment))
+      return { kind: 'sharedAsset', token: id, assetId: segment, methods: ['GET'] };
+    return undefined;
+  }
   if (!id || !isUuidV4(id)) return undefined;
   if (parts.length === 5) {
     if (resource === 'canvas-projects')
@@ -87,6 +100,8 @@ function route(path: string): Route | undefined {
       return { kind: 'canvasOrder', id, methods: ['PUT'] };
     if (resource === 'canvases' && area === 'copies')
       return { kind: 'canvasCopy', id, methods: ['POST'] };
+    if (resource === 'canvases' && area === 'share')
+      return { kind: 'share', id, methods: ['GET', 'PUT'] };
     if (resource === 'canvases' && area === 'generation-history')
       return { kind: 'history', id, methods: ['GET'] };
   }
@@ -123,7 +138,7 @@ function queryFields(params: URLSearchParams, fields: readonly string[]): void {
     keys.add(key);
   }
 }
-function pagination(params: URLSearchParams, scope: string): PageInput {
+function pagination(params: URLSearchParams, scope: string, ordered = false): PageInput {
   const rawLimit = params.get('limit');
   if (rawLimit !== null && !/^(?:[1-9]|[1-9][0-9]|100)$/.test(rawLimit)) queryError();
   const limit = rawLimit === null ? 20 : Number(rawLimit);
@@ -143,10 +158,12 @@ function pagination(params: URLSearchParams, scope: string): PageInput {
       typeof value.after !== 'string' ||
       !/^[1-9][0-9]{0,18}$/.test(value.after) ||
       BigInt(value.after) > 9223372036854775807n ||
-      Object.keys(value).length !== 2
+      Object.keys(value).length !== (ordered ? 3 : 2)
     )
       queryError();
-    return { scope, limit, after: value.after };
+    if (!ordered) return { scope, limit, after: value.after };
+    if (!('orderVersion' in value) || !integerVersion(value.orderVersion)) queryError();
+    return { scope, limit, after: value.after, orderVersion: value.orderVersion };
   } catch {
     return queryError();
   }
@@ -165,9 +182,13 @@ function label(value: unknown): string {
   if (text.length === 0 || text.length > 128 || /[\x00-\x1f\x7f]/.test(text)) invalidBody();
   return text;
 }
+function integerVersion(value: unknown): value is number {
+  return (
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 2147483647
+  );
+}
 function version(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > 2147483647)
-    return invalidBody();
+  if (!integerVersion(value)) return invalidBody();
   return value;
 }
 function idList(value: unknown): readonly string[] {
@@ -388,7 +409,12 @@ function read(
 ) {
   const owner = actor.userId;
   if (target.kind === 'history')
-    return service.generationHistory(actor, target.id, canvasHistoryQuery(params, owner), library);
+    return service.generationHistory(
+      actor,
+      target.id,
+      canvasHistoryQuery(params, owner, target.id),
+      library,
+    );
   if (target.kind === 'projects') {
     queryFields(params, ['q', 'cursor', 'limit']);
     const search = params.get('q')?.trim() ?? null;
@@ -407,7 +433,7 @@ function read(
     return service.canvases(
       owner,
       projectId,
-      pagination(params, sha256Utf8(JSON.stringify([owner, 'canvases', projectId]))),
+      pagination(params, sha256Utf8(JSON.stringify([owner, 'canvases', projectId])), true),
     );
   }
   if (target.kind === 'executions') {
@@ -421,6 +447,7 @@ function read(
   queryFields(params, []);
   if (target.kind === 'execution') return service.execution(owner, target.id, target.executionId);
   if (target.kind === 'operation') return service.operation(owner, target.id);
+  if (target.kind === 'share') return service.share(owner, target.id);
   if (target.kind === 'project') return service.project(owner, target.id);
   if (target.kind === 'canvas') return service.canvas(owner, target.id);
   if (target.kind === 'results') return service.results(owner, target.id, target.nodeId);
@@ -442,6 +469,19 @@ function write(service: CanvasService, owner: string, method: string, target: Ro
         version(body.expectedOrderVersion),
         idList(body.canvasIds),
       );
+    case 'share': {
+      const requestId = requestBody(body, ['enabled', 'rotate']);
+      const { enabled, rotate } = body;
+      if (
+        typeof enabled !== 'boolean' ||
+        (rotate !== undefined && typeof rotate !== 'boolean') ||
+        (!enabled && rotate === true)
+      )
+        return invalidBody();
+      return service.updateShare(owner, target.id, requestId, enabled, rotate ?? false);
+    }
+    case 'shareImport':
+      return service.importShare(owner, target.token, requestBody(body, []));
     case 'projects':
       return service.createProject(owner, requestBody(body, ['name']), label(body.name));
     case 'canvases':
@@ -494,6 +534,16 @@ export function createCanvasHandler(
         return replyToPreflight(request, response, target.methods, fail);
       if (!allowRouteMethod(request, response, target.methods, fail)) return;
       const method = request.method!;
+      if (target.kind === 'sharedCanvas' || target.kind === 'sharedAsset') {
+        queryFields(url.searchParams, []);
+        const result =
+          target.kind === 'sharedCanvas'
+            ? await service.publicShare(target.token)
+            : await service.publicShareAsset(target.token, target.assetId);
+        response.writeHead(HTTP_STATUS.OK, { 'content-type': 'application/json' });
+        response.end(JSON.stringify(result));
+        return;
+      }
       const reading = method === 'GET';
       if (!reading) {
         queryFields(url.searchParams, []);
@@ -523,7 +573,8 @@ export function createCanvasHandler(
               target.kind === 'recovery' ||
               target.kind === 'cancel' ||
               target.kind === 'canvasCopy' ||
-              target.kind === 'projectCopy'
+              target.kind === 'projectCopy' ||
+              target.kind === 'shareImport'
             ? HTTP_STATUS.ACCEPTED
             : HTTP_STATUS.CREATED;
       response.writeHead(status, {

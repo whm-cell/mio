@@ -103,7 +103,18 @@ export async function importCanvasProject(
     FROM input JOIN batches ON batches.id=input.batch_id`,
     [owner, canvasId, JSON.stringify(nodes)],
   );
-  await holdCanvasResultAssets(client, owner, [canvasId]);
+  try {
+    await holdCanvasResultAssets(client, owner, [canvasId]);
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      'code' in error &&
+      error.code === 'P0001' &&
+      error.message === 'ASSET_GC_CLOSED'
+    )
+      throw new CanvasError(HTTP_STATUS.NOT_FOUND, 'IMPORT_ITEM_NOT_FOUND');
+    throw error;
+  }
   await enqueueCanvasDerivatives(
     client,
     owner,

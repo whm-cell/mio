@@ -19,6 +19,8 @@ import { checkMaterialAuthSchema } from './auth-schema.ts';
 import { checkMaterialSchema } from './schema.ts';
 import { bindLibraryReference } from '../asset-library/store.ts';
 import { checkAssetLibrarySchema } from '../asset-library/schema.ts';
+import { readMaterialVideoInputs, assertMaterialVideoIdle } from './video-references.ts';
+import type { MaterialVideoSelection, MaterialVideoContext } from './video-references.ts';
 
 const log = createLogger('app', 'material-store');
 const missing = () => new MaterialError(HTTP_STATUS.NOT_FOUND, 'MATERIAL_NOT_FOUND');
@@ -50,6 +52,13 @@ export interface MaterialCursor {
 
 /** Short database transactions own every claim. No upstream request runs inside a transaction. */
 export class MaterialStore {
+  videoInputs(
+    owner: string,
+    selections: readonly MaterialVideoSelection[],
+    context: MaterialVideoContext,
+  ) {
+    return readMaterialVideoInputs(this.pool, owner, selections, context);
+  }
   readonly authentication: MaterialAuthStore;
   private readonly pool: Pool;
   private readonly authCleanupTimer?: ReturnType<typeof setInterval>;
@@ -616,6 +625,7 @@ export class MaterialStore {
       if (['creating', 'registering', 'deleting'].includes(row.state))
         throw conflict('MATERIAL_BUSY');
       await this.assertIdle(client, owner, group, material?.id);
+      await assertMaterialVideoIdle(client, owner, group.id, material?.id);
       if (kind === 'group') await this.assertEmpty(client, owner, id);
       const table = kind === 'group' ? 'mio_material_groups' : 'mio_materials';
       const deleted = (
@@ -667,6 +677,7 @@ export class MaterialStore {
       const group = await this.group(client, owner, id, true);
       this.assertMutable(group, revision);
       await this.assertIdle(client, owner, group);
+      await assertMaterialVideoIdle(client, owner, group.id);
       if (!confirmCascade) await this.assertEmpty(client, owner, id);
       return { upstreamId: group.upstream_group_id!, providerConfigId: group.provider_config_id };
     });
@@ -720,6 +731,7 @@ export class MaterialStore {
       if (['deleted', 'deleting', 'registering'].includes(row.state))
         throw conflict('MATERIAL_BUSY');
       await this.assertIdle(client, owner, group, material?.id, op.id);
+      await assertMaterialVideoIdle(client, owner, group.id, material?.id);
       const confirmed = kind === 'group' && groupCheck?.confirmCascade === true;
       if (kind === 'group' && !confirmed) await this.assertEmpty(client, owner, id);
       const upstreamId = material ? material.upstream_asset_id : group.upstream_group_id;

@@ -4,7 +4,7 @@
 
 ## 本域共同约定
 
-显式设置 `MIO_MATERIALS_ENABLED=true`，配置认证、供应商和 `MIO_ASSETS_DATABASE_URL`，先迁移 assets，再执行 `pnpm asset-library:migrate --apply` 和 `pnpm materials:migrate --apply`（本地使用 `pnpm migrate:dev` 指定相应域）。素材域独立持池；仅素材管理且所有 COS 字段缺省时不注册资产 HTTP；任一 COS 字段出现则沿既有资产完整配置校验，部分配置失败。启动只读检查三表、资产库扩展结构和确切全局上游唯一索引，缺结构失败，不自动迁移或联网。新注册素材在事务中持有源资产引用，删除确认后释放；已有素材的引用回填与对账仍须在物理 GC 启用前完成。未启用时不注册本域。真人认证额外显式设置 `MIO_MATERIALS_PUBLIC_BASE_URL` 为可达 HTTPS origin（可含非默认 HTTPS 端口，不能有用户信息、路径、query 或 fragment）；缺省时素材管理/图片登记照常使用，不注册认证端点。不得从请求 Host 或既有生产认证域推导。执行当前 `materials:migrate` 显式增量建立 auth_sessions 表及审计列；启用公开认证时启动只读核验该表的列、owner/requestId 唯一约束、owner/group 复合 FK 及到期清理索引。已有会话表时，素材服务的到期清理也覆盖关闭认证入口的运行环境。
+显式设置 `MIO_MATERIALS_ENABLED=true`，配置认证、供应商和 `MIO_ASSETS_DATABASE_URL`，先迁移 assets，再执行 `pnpm asset-library:migrate --apply` 和 `pnpm materials:migrate --apply`（本地使用 `pnpm migrate:dev` 指定相应域）。素材域独立持池；仅素材管理且所有 COS 字段缺省时不注册资产 HTTP；任一 COS 字段出现则沿既有资产完整配置校验，部分配置失败。启动只读检查组、素材、操作及视频引用表、资产库扩展结构和确切全局上游唯一索引，缺结构失败，不自动迁移或联网。新注册素材在事务中持有源资产引用，删除确认后释放；已有素材的引用回填与对账仍须在物理 GC 启用前完成。视频引用表 `mio_material_references` 随当前 `materials:migrate` 显式增量建立；旧环境须迁移后再启动，启动不自动建表。未启用时不注册本域。真人认证额外显式设置 `MIO_MATERIALS_PUBLIC_BASE_URL` 为可达 HTTPS origin（可含非默认 HTTPS 端口，不能有用户信息、路径、query 或 fragment）；缺省时素材管理/图片登记照常使用，不注册认证端点。不得从请求 Host 或既有生产认证域推导。执行当前 `materials:migrate` 显式增量建立 auth_sessions 表及审计列；启用公开认证时启动只读核验该表的列、owner/requestId 唯一约束、owner/group 复合 FK 及到期清理索引。已有会话表时，素材服务的到期清理也覆盖关闭认证入口的运行环境。
 
 既有素材引用使用 `pnpm material-references:backfill` 预览、加 `--apply` 分批回填；输出总数、无效资产、缺失、冲突及失效引用计数（类别可重叠）。工具不覆盖冲突记录，也不自动删除失效引用；并发期间应重复执行和复查，最终报告仍须人工对账。该工具只覆盖认证素材，不代表其他消费者已受保护或允许启用物理 GC。
 
@@ -130,7 +130,7 @@
 
 成功：local 为 200 `{material:MaterialView}`（state=deleted）；upstream 为 `{operation:OperationView}`，succeeded 200，其余 202，须检查操作 state。
 
-错误：旧 revision 409 REVISION_CONFLICT；在途登记/删除/组租约或未收束操作 409 MATERIAL_BUSY；同远端删除 requestId 异输入 409 IDEMPOTENCY_CONFLICT；其余见共同约定。
+错误：旧 revision 409 REVISION_CONFLICT；本人素材存在未释放的视频引用时 local/upstream 均返回 409 RESOURCE_IN_USE；在途登记/删除/组租约或未收束操作 409 MATERIAL_BUSY；同远端删除 requestId 异输入 409 IDEMPOTENCY_CONFLICT；其余见共同约定。
 
 副作用：local 仅留本地墓碑、不联网；upstream 先写操作和 deleting 事实，再核验单资源权限及调用 DeleteAsset，一次不自动重发；确定成功后同事务提交墓碑与操作终态，超时保持 unknown。两种 scope 均不删除 COS。
 
@@ -142,7 +142,7 @@
 
 成功：local 为 200 `{group:GroupView}`（state=deleted）。upstream 返回 `{operation:OperationView}`，succeeded 为 200，其余为 202。已受理的同 requestId、组、revision 和确认意图返回原操作。`resultLocalId` 在成功后为目标组 ID。
 
-错误：未确认的 upstream 在本地有未删除成员或远端组仍存在时返回 409 RESOURCE_IN_USE，local 在本地有未删除成员时同样拒绝。在途操作、租约、组状态及 revision 校验对确认删除同样适用。首次组查询、组权限或凭据错误直接返回对应错误。同一远端删除 requestId 改组、revision 或确认意图返回 409 IDEMPOTENCY_CONFLICT。其他见共同约定。
+错误：未确认的 upstream 在本地有未删除成员或远端组仍存在时返回 409 RESOURCE_IN_USE，local 在本地有未删除成员时同样拒绝。存在本组任一未释放视频引用时返回 409 RESOURCE_IN_USE，显式确认级联同样不能绕过。受理事务先锁组再锁素材并登记每个输入位置；与删除竞争只能一方成功。在途操作、租约、组状态及 revision 校验对确认删除同样适用。首次组查询、组权限或凭据错误直接返回对应错误。同一远端删除 requestId 改组、revision 或确认意图返回 409 IDEMPOTENCY_CONFLICT。其他见共同约定。
 
 副作用：local 仅留本地墓碑。upstream 以本地映射的原组 ID 做精确 `GetAssetGroup`。未确认请求须通过本地空组检查，且该查询精确返回 HTTP 404 `ResourceNotFound`，才受理并落本地组墓碑。精确不存在回执须符合固定信封且缺省 Result 或带空 Result。明确提交 `confirmCascade:true` 授权永久删除指定远端组及供应商执行时的全部成员，包括本地未同步、已本地移除及确认后并发新增的成员。已确认删除复核本人组、账号配置绑定与当前 Key 权限，在出站前持久化操作意图、目标、凭据版本和输入摘要。若组仍存在，仅对目标发一次 `DeleteAssetGroup`。回执 `Result.Id` 须与目标相符，回执 `Result:{}` 则仅在精确查询目标确认不存在后收束。超时、身份不符、协议不明或本地提交失败都保留 unknown。确认成功后，在一个事务中更新目标组、本地已知成员墓碑与操作终态。现有墓碑及历史、其他组和 COS 原件保留。撤销真人授权须经第三方平台单独办理。
 

@@ -410,6 +410,25 @@ it('reports owner violations and exact-position conflicts without changing the e
   expect((await f.assets.query('SELECT * FROM mio_library_references')).rows).toEqual(before);
 });
 
+it('reports a ready asset with an empty raw key as invalid and does not bind it', async () => {
+  const f = await fixture();
+  const asset = await f.asset();
+  await f.assets.query("UPDATE mio_assets SET raw_key='' WHERE id=$1", [asset]);
+  await f.seed('empty-raw', [image(asset)]);
+  await f.conversation('empty-raw');
+  for (const apply of [false, true]) {
+    const result = f.run(apply);
+    expect(result.code, result.error).toBe(2);
+    expect(result.report).toMatchObject({
+      status: 'incomplete',
+      invalid_asset: 1,
+      missing_reference: 1,
+      bound: 0,
+    });
+  }
+  expect((await f.assets.query('SELECT id FROM mio_library_references')).rowCount).toBe(0);
+});
+
 it('bounds missing-session diagnostics across metadata pages and never fabricates a source session', async () => {
   const f = await fixture();
   await f.conversations.query(

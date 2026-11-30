@@ -794,7 +794,34 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               protocol: createVideoProtocol,
               cleanup: createVideoCleanup(objects, generationConfig.dataDirectory),
               references: (row, signal) =>
-                videoInputs!.resolve(row.owner_id, row.command.inputSnapshot, signal),
+                videoInputs!.resolve(
+                  row.owner_id,
+                  row.command.inputSnapshot,
+                  signal,
+                  row.command.inputObjects,
+                ),
+              materials: async (row, signal) => {
+                const expected = row.command.materialInputs;
+                if (!expected?.length) return {};
+                if (!materials) throw new Error('MATERIAL_UNAVAILABLE');
+                const inputs = await materials.videoInputs(
+                  row.owner_id,
+                  expected,
+                  {
+                    providerConfigId: row.snapshot.providerConfigId,
+                    credentialVersion: row.snapshot.credentialVersion,
+                    modelId: row.route_snapshot.modelId,
+                  },
+                  signal,
+                  expected,
+                );
+                return Object.fromEntries(
+                  inputs.map((input) => [
+                    'material:' + input.materialId,
+                    'asset://' + input.upstreamAssetId,
+                  ]),
+                );
+              },
             },
           );
         }
@@ -802,7 +829,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           videoStore,
           () => providers,
           videoExecutor,
-          videoInputs?.resolve,
+          videoInputs?.snapshot,
+          materials,
         );
         let videoClosing: Promise<void> | undefined;
         const ownedVideoGenerations = (videoGenerations = {

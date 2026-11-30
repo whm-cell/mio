@@ -177,41 +177,47 @@ it('never treats arbitrary asset IDs, old URLs, business references or forged fi
   expect(f.objects.downloadTicket).not.toHaveBeenCalled();
 });
 
-it.each(['missing', 'foreign', 'deleted', 'unready', 'raw', 'asset-owner', 'output-asset'])(
-  'refuses an unavailable history (%s) without issuing a ticket',
-  async (fault) => {
-    const f = await fixture();
-    const h = await f.original();
-    if (fault === 'deleted')
-      await f.pool.query('UPDATE mio_library_history SET deleted_at=now() WHERE id=$1', [
-        h.historyId,
-      ]);
-    if (fault === 'unready')
-      await f.pool.query("UPDATE mio_assets SET state='pending' WHERE id=$1", [h.assetId]);
-    if (fault === 'raw')
-      await f.pool.query('UPDATE mio_assets SET raw_key=NULL WHERE id=$1', [h.assetId]);
-    if (fault === 'asset-owner')
-      await f.pool.query("UPDATE mio_assets SET owner_id='other' WHERE id=$1", [h.assetId]);
-    if (fault === 'output-owner')
-      await f.pool.query("UPDATE mio_library_outputs SET owner_id='other' WHERE id=$1", [
-        h.outputId,
-      ]);
-    if (fault === 'output-asset') {
-      const other = await f.original();
-      await f.pool.query('UPDATE mio_library_outputs SET asset_id=$2 WHERE id=$1', [
-        h.outputId,
-        other.assetId,
-      ]);
-    }
-    await expect(
-      f.downloads.resolve(fault === 'foreign' ? 'other' : 'owner', {
-        kind: 'generation_history',
-        historyId: fault === 'missing' ? randomUUID() : h.historyId,
-      }),
-    ).rejects.toMatchObject({ status: 409, code: 'DOWNLOAD_SOURCE_UNAVAILABLE' });
-    expect(f.objects.downloadTicket).not.toHaveBeenCalled();
-  },
-);
+it.each([
+  'missing',
+  'foreign',
+  'deleted',
+  'unready',
+  'raw',
+  'empty-raw',
+  'asset-owner',
+  'output-asset',
+])('refuses an unavailable history (%s) without issuing a ticket', async (fault) => {
+  const f = await fixture();
+  const h = await f.original();
+  if (fault === 'deleted')
+    await f.pool.query('UPDATE mio_library_history SET deleted_at=now() WHERE id=$1', [
+      h.historyId,
+    ]);
+  if (fault === 'unready')
+    await f.pool.query("UPDATE mio_assets SET state='pending' WHERE id=$1", [h.assetId]);
+  if (fault === 'raw')
+    await f.pool.query('UPDATE mio_assets SET raw_key=NULL WHERE id=$1', [h.assetId]);
+  if (fault === 'empty-raw')
+    await f.pool.query("UPDATE mio_assets SET raw_key='' WHERE id=$1", [h.assetId]);
+  if (fault === 'asset-owner')
+    await f.pool.query("UPDATE mio_assets SET owner_id='other' WHERE id=$1", [h.assetId]);
+  if (fault === 'output-owner')
+    await f.pool.query("UPDATE mio_library_outputs SET owner_id='other' WHERE id=$1", [h.outputId]);
+  if (fault === 'output-asset') {
+    const other = await f.original();
+    await f.pool.query('UPDATE mio_library_outputs SET asset_id=$2 WHERE id=$1', [
+      h.outputId,
+      other.assetId,
+    ]);
+  }
+  await expect(
+    f.downloads.resolve(fault === 'foreign' ? 'other' : 'owner', {
+      kind: 'generation_history',
+      historyId: fault === 'missing' ? randomUUID() : h.historyId,
+    }),
+  ).rejects.toMatchObject({ status: 409, code: 'DOWNLOAD_SOURCE_UNAVAILABLE' });
+  expect(f.objects.downloadTicket).not.toHaveBeenCalled();
+});
 
 it.each([
   'missing-hold',
@@ -223,6 +229,7 @@ it.each([
   'foreign',
   'unready',
   'raw',
+  'empty-raw',
 ])(
   'requires a real personal position, original, and complete visible ancestry (%s)',
   async (fault) => {
@@ -264,6 +271,8 @@ it.each([
       await f.pool.query("UPDATE mio_assets SET state='pending' WHERE id=$1", [h.assetId]);
     if (fault === 'raw')
       await f.pool.query('UPDATE mio_assets SET raw_key=NULL WHERE id=$1', [h.assetId]);
+    if (fault === 'empty-raw')
+      await f.pool.query("UPDATE mio_assets SET raw_key='' WHERE id=$1", [h.assetId]);
     await expect(
       f.downloads.resolve(fault === 'foreign' ? 'other' : 'owner', {
         kind: 'personal_library',

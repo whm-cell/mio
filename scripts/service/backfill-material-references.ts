@@ -30,7 +30,7 @@ try {
           cursor = row.id;
           scanned++;
           const valid = await client.query(
-            "SELECT 1 FROM mio_assets WHERE id=$1 AND owner_id=$2 AND state='ready' AND raw_key IS NOT NULL",
+            "SELECT 1 FROM mio_assets WHERE id=$1 AND owner_id=$2 AND state='ready' AND raw_key IS NOT NULL AND raw_key<>''",
             [row.source_asset_id, row.owner_id],
           );
           const previous = await client.query<{ asset_id: string }>(
@@ -63,7 +63,7 @@ try {
   }
   const report = await pool.query(
     `SELECT count(*)::int AS total,
-       count(*) FILTER (WHERE a.id IS NULL OR a.owner_id<>m.owner_id OR a.state<>'ready' OR a.raw_key IS NULL)::int AS invalid_asset,
+       count(*) FILTER (WHERE a.id IS NULL OR a.owner_id<>m.owner_id OR a.state<>'ready' OR a.raw_key IS NULL OR a.raw_key='')::int AS invalid_asset,
        count(*) FILTER (WHERE r.id IS NULL)::int AS missing_reference,
        count(*) FILTER (WHERE r.id IS NOT NULL AND r.asset_id<>m.source_asset_id)::int AS conflicting_reference
      FROM mio_materials m LEFT JOIN mio_assets a ON a.id=m.source_asset_id

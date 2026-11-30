@@ -45,7 +45,7 @@ export async function readPersonalSaveSources(
     FROM jsonb_to_recordset($2::jsonb) s(key text,kind text,id uuid,canvas_id uuid)
     JOIN mio_library_history h ON s.kind='generation_history' AND h.id=s.id AND h.owner_id=$1 AND h.deleted_at IS NULL
     JOIN mio_library_outputs o ON o.id=h.output_id AND o.owner_id=h.owner_id AND o.asset_id=h.asset_id
-    JOIN mio_assets a ON a.id=h.asset_id AND a.owner_id=h.owner_id AND a.state='ready' AND a.raw_key IS NOT NULL
+    JOIN mio_assets a ON a.id=h.asset_id AND a.owner_id=h.owner_id AND a.state='ready' AND a.raw_key IS NOT NULL AND a.raw_key<>''
       AND h.media_type=split_part(a.content_type,'/',1)
     ${lockSources ? 'ORDER BY a.id,h.id FOR SHARE OF h,o' : ''})`);
   if (sources.some((s) => s.kind !== 'generation_history')) {
@@ -62,7 +62,7 @@ export async function readPersonalSaveSources(
         p.id AS project_id,c.id AS canvas_id
       FROM jsonb_to_recordset($2::jsonb) s(key text,kind text,id uuid,canvas_id uuid)
       ${canvasIdentity} ${resultIdentity}
-      JOIN mio_assets a ON a.id=r.asset_id AND a.owner_id=r.owner_id AND a.state='ready' AND a.raw_key IS NOT NULL
+      JOIN mio_assets a ON a.id=r.asset_id AND a.owner_id=r.owner_id AND a.state='ready' AND a.raw_key IS NOT NULL AND a.raw_key<>''
       WHERE s.kind='business_reference' AND r.id=s.id AND r.node_type=n.node_type
         AND n.node_type=split_part(a.content_type,'/',1)
       ${lockSources ? 'ORDER BY c.id,r.id FOR SHARE OF n,r' : ''})`);
@@ -72,7 +72,7 @@ export async function readPersonalSaveSources(
         p.id AS project_id,c.id AS canvas_id
       FROM jsonb_to_recordset($2::jsonb) s(key text,kind text,id uuid,canvas_id uuid)
       ${canvasIdentity}
-      JOIN mio_assets a ON a.id=s.id AND a.owner_id=c.owner_id AND a.state='ready' AND a.raw_key IS NOT NULL
+      JOIN mio_assets a ON a.id=s.id AND a.owner_id=c.owner_id AND a.state='ready' AND a.raw_key IS NOT NULL AND a.raw_key<>''
       JOIN mio_asset_direct_uploads d ON d.asset_id=a.id AND d.owner_id=a.owner_id
       WHERE s.kind='project_upload' AND NOT EXISTS (SELECT 1 FROM mio_asset_upload_policies u WHERE u.asset_id=a.id)
         AND EXISTS (SELECT 1 FROM mio_canvases v ${resultIdentity}

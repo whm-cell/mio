@@ -1,5 +1,9 @@
-import type { VideoRequestParameters } from '../../../generations/video-contracts.ts';
+import type {
+  VideoRequestParameters,
+  VideoMediaReference,
+} from '../../../generations/video-contracts.ts';
 import type { VideoRouteConfig } from '../../../providers/contracts.ts';
+import { videoMaterialInputsSupported } from '../../../providers/onelink/video-route.ts';
 import { resultUrls } from './shared.ts';
 
 interface Submission {
@@ -12,6 +16,14 @@ function reference(refs: Record<string, string>, assetId: string): string {
   const value = refs[assetId];
   if (!resultUrls([value])) throw new Error('VIDEO_INPUT_INVALID');
   return value!;
+}
+
+function mediaReference(refs: Record<string, string>, input: VideoMediaReference): string {
+  if ('assetId' in input) return reference(refs, input.assetId);
+  const value = refs['material:' + input.materialId];
+  if (typeof value !== 'string' || !/^asset:\/\/asset-[0-9]{14}-[A-Za-z0-9]{5}$/.test(value))
+    throw new Error('VIDEO_INPUT_INVALID');
+  return value;
 }
 
 function ark(
@@ -31,7 +43,7 @@ function ark(
     const media = ref.mediaType ?? 'image';
     content.push({
       type: media + '_url',
-      [media + '_url']: { url: reference(refs, ref.assetId) },
+      [media + '_url']: { url: mediaReference(refs, ref) },
       role: 'reference_' + media,
     });
   }
@@ -60,11 +72,11 @@ function kling(
     let image = 0;
     for (const ref of input.references ?? []) {
       if (ref.mediaType === 'video')
-        contents.push({ type: 'feature_video', url: reference(refs, ref.assetId), id: 'video_1' });
+        contents.push({ type: 'feature_video', url: mediaReference(refs, ref), id: 'video_1' });
       else
         contents.push({
           type: 'refer_image',
-          url: reference(refs, ref.assetId),
+          url: mediaReference(refs, ref),
           id: 'image_' + ++image,
         });
     }
@@ -208,7 +220,7 @@ function happyhorse(
   for (const ref of input.references ?? [])
     media.push({
       type: ref.mediaType === 'video' ? 'video' : 'reference_image',
-      url: reference(refs, ref.assetId),
+      url: mediaReference(refs, ref),
     });
   for (const subject of input.subjects ?? [])
     for (const image of subject.images)
@@ -245,6 +257,11 @@ export function videoSubmission(
   input: VideoRequestParameters,
   refs: Record<string, string>,
 ): Submission {
+  if (
+    input.references?.some((ref) => 'materialId' in ref) &&
+    !videoMaterialInputsSupported(route, model, input.mode)
+  )
+    throw new Error('VIDEO_INPUT_INVALID');
   if (route.driver === 'volcengine-ark-videos')
     return { path: route.submitPath, body: ark(model, input, refs) };
   if (route.driver === 'kling-videos') return kling(model, input, refs);

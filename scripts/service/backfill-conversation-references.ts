@@ -87,7 +87,7 @@ async function holdEvent(
       report.inputs++;
       const position = 'input:' + input.index;
       const asset = await client.query(
-        "SELECT 1 FROM mio_assets WHERE id=$1 AND owner_id=$2 AND state='ready' AND raw_key IS NOT NULL" +
+        "SELECT 1 FROM mio_assets WHERE id=$1 AND owner_id=$2 AND state='ready' AND raw_key IS NOT NULL AND raw_key<>''" +
           (apply ? ' FOR UPDATE' : ''),
         [input.assetId, row.owner_id],
       );

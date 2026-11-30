@@ -6,6 +6,7 @@ import { ProviderError } from '../providers/contracts.ts';
 import { readJsonBody, RequestBodyError } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
 import { GenerationError } from './errors.ts';
+import { MaterialError } from '../materials/contracts.ts';
 import { decodeVideoCreateRequest, VIDEO_MAX_HTTP_BODY_BYTES } from './video-contracts.ts';
 import type { createVideoGenerationService } from './video-service.ts';
 
@@ -106,6 +107,7 @@ export function createVideoGenerationHandler(
       if (
         error instanceof GenerationError ||
         error instanceof ProviderError ||
+        error instanceof MaterialError ||
         error instanceof RequestBodyError
       )
         return fail(error.status, error.code);

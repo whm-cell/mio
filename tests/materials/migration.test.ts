@@ -76,6 +76,7 @@ it('previews without writes, migrates explicitly and idempotently without modify
     'mio_material_auth_sessions',
     'mio_material_groups',
     'mio_material_operations',
+    'mio_material_references',
     'mio_materials',
   ]);
 });

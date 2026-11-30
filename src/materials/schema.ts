@@ -1,6 +1,6 @@
 import type { Pool } from 'pg';
 
-/** Unit 1 owns three tables; authentication sessions and video references arrive with their consumers. */
+/** Material ownership, operations and durable video holds migrate explicitly with this domain. */
 export const materialSchemaSQL = `
 CREATE TABLE IF NOT EXISTS mio_material_groups (
  id uuid PRIMARY KEY, owner_id text NOT NULL, provider_type text NOT NULL CHECK(provider_type='onelink'),
@@ -47,9 +47,22 @@ CREATE TABLE IF NOT EXISTS mio_material_operations (
  FOREIGN KEY(owner_id,target_material_id) REFERENCES mio_materials(owner_id,id)
 );
 CREATE INDEX IF NOT EXISTS mio_material_operations_recovery ON mio_material_operations(next_query_at,lease_until) WHERE state IN ('creating','deleting','unknown');
+CREATE TABLE IF NOT EXISTS mio_material_references (
+ id uuid PRIMARY KEY,owner_id text NOT NULL,material_id uuid NOT NULL,group_id uuid NOT NULL,
+ job_id uuid NOT NULL,position_key text NOT NULL CHECK(length(position_key) BETWEEN 1 AND 64),
+ snapshot jsonb NOT NULL CHECK(jsonb_typeof(snapshot)='object' AND octet_length(snapshot::text)<=8192),
+ created_at timestamptz NOT NULL DEFAULT now(),released_at timestamptz,
+ UNIQUE(owner_id,job_id,position_key),
+ FOREIGN KEY(owner_id,material_id) REFERENCES mio_materials(owner_id,id),
+ FOREIGN KEY(owner_id,group_id) REFERENCES mio_material_groups(owner_id,id)
+);
+CREATE INDEX IF NOT EXISTS mio_material_references_active ON mio_material_references(owner_id,group_id,material_id) WHERE released_at IS NULL;
 `;
 
 export async function checkMaterialSchema(pool: Pick<Pool, 'query'>): Promise<void> {
+  await pool.query(
+    'SELECT id,owner_id,material_id,group_id,job_id,position_key,snapshot,created_at,released_at FROM mio_material_references LIMIT 0',
+  );
   await pool.query(
     'SELECT id,owner_id,provider_type,provider_config_id,upstream_scope,upstream_group_id,group_type,name,auth_status,state,revision,sync_cursor,sync_lease_id,sync_lease_until,last_sync_attempt_at,last_sync_status,last_sync_error_code,last_synced_at,source_session_id,created_at,updated_at,deleted_at FROM mio_material_groups LIMIT 0',
   );

@@ -156,18 +156,21 @@ it('rejects missing, foreign, deleted and unready sources or target directories 
     const deleted = await source(pool);
     const unready = await source(pool);
     const missingRaw = await source(pool);
+    const emptyRaw = await source(pool);
     const wrongAssetOwner = await source(pool, 'owner', foreign.asset);
     await pool.query('UPDATE mio_library_history SET deleted_at=now() WHERE id=$1', [
       deleted.history,
     ]);
     await pool.query("UPDATE mio_assets SET state='pending' WHERE id=$1", [unready.asset]);
     await pool.query('UPDATE mio_assets SET raw_key=NULL WHERE id=$1', [missingRaw.asset]);
+    await pool.query("UPDATE mio_assets SET raw_key='' WHERE id=$1", [emptyRaw.asset]);
     for (const id of [
       randomUUID(),
       foreign.history,
       deleted.history,
       unready.history,
       missingRaw.history,
+      emptyRaw.history,
       wrongAssetOwner.history,
     ]) {
       await expect(

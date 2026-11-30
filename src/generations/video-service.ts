@@ -5,11 +5,17 @@ import type { ProviderService } from '../providers/service.ts';
 import type { VideoGenerationStore } from './video-store.ts';
 import { GenerationError } from './errors.ts';
 import { videoRequestHash } from './video-contracts.ts';
-import { validateVideoParameters } from '../providers/onelink/video-route.ts';
+import {
+  validateVideoParameters,
+  videoMaterialInputsSupported,
+} from '../providers/onelink/video-route.ts';
+import type { createMaterialService } from '../materials/service.ts';
+import { MaterialError } from '../materials/contracts.ts';
 import type { VideoAssetReference } from './video-contracts.ts';
 import type { VideoCreateRequest, VideoCapabilitiesView } from './video-contracts.ts';
 import type { VideoJobCommand } from './video-store.ts';
 import type { VideoJobCursor } from './video-store.ts';
+import type { VideoInputObject } from './video-execution.ts';
 
 function parseCursor(value: string | undefined): VideoJobCursor | undefined {
   if (value === undefined) return;
@@ -50,6 +56,7 @@ function inputSnapshot(request: VideoCreateRequest): VideoJobCommand['inputSnaps
   if (parameters.lastFrame)
     inputs.push({ assetId: parameters.lastFrame.assetId, mediaType: 'image', role: 'last_frame' });
   for (const reference of parameters.references ?? []) {
+    if ('materialId' in reference) continue;
     inputs.push({
       assetId: reference.assetId,
       ...(reference.mediaType ? { mediaType: reference.mediaType } : {}),
@@ -96,7 +103,8 @@ export function createVideoGenerationService(
     ownerId: string,
     references: readonly VideoAssetReference[],
     signal: AbortSignal,
-  ) => Promise<unknown>,
+  ) => Promise<VideoInputObject[]>,
+  materials?: Pick<ReturnType<typeof createMaterialService>, 'videoInputs'>,
 ) {
   let stopping = false;
   let closing: Promise<void> | undefined;
@@ -173,11 +181,43 @@ export function createVideoGenerationService(
           request: { ...request, parameters: effective },
           inputSnapshot: inputSnapshot(request),
         };
+        const selectedMaterials = (request.parameters.references ?? []).flatMap((input, index) =>
+          'materialId' in input
+            ? [{ materialId: input.materialId, positionKey: `reference:${index}` }]
+            : [],
+        );
+        if (
+          selectedMaterials.length &&
+          (!materials ||
+            !videoMaterialInputsSupported(
+              snapshot.route,
+              snapshot.modelId,
+              request.parameters.mode,
+            ))
+        )
+          throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
         if (command.inputSnapshot.length && !validateInputs)
           throw new GenerationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VIDEO_UNAVAILABLE');
         try {
-          await validateInputs?.(actor.userId, command.inputSnapshot, AbortSignal.timeout(30_000));
-        } catch {
+          if (validateInputs)
+            command.inputObjects = await validateInputs(
+              actor.userId,
+              command.inputSnapshot,
+              AbortSignal.timeout(30_000),
+            );
+          if (selectedMaterials.length)
+            command.materialInputs = await materials!.videoInputs(
+              actor.userId,
+              selectedMaterials,
+              {
+                providerConfigId: snapshot.providerConfigId,
+                credentialVersion: snapshot.credentialVersion,
+                modelId: snapshot.modelId,
+              },
+              AbortSignal.timeout(30_000),
+            );
+        } catch (error) {
+          if (error instanceof MaterialError) throw new GenerationError(error.status, error.code);
           throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
         }
         const admitted = Object.fromEntries(

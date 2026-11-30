@@ -32,7 +32,7 @@ export async function bindMediaDerivatives(
     asset_kind: string;
   }>(
     `SELECT id,raw_key,size_bytes,source_etag,content_type,filename,asset_kind FROM mio_assets
-     WHERE id=ANY($1::uuid[]) AND owner_id=$2 AND state='ready' AND raw_key IS NOT NULL
+     WHERE id=ANY($1::uuid[]) AND owner_id=$2 AND state='ready' AND raw_key IS NOT NULL AND raw_key<>''
      ORDER BY id FOR UPDATE`,
     [ids, ownerId],
   );

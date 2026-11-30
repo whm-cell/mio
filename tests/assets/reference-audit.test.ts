@@ -343,6 +343,98 @@ it('observes an unexpired recycle batch once and excludes expired batches and de
   expect(items.get(expired!)!.holds).toMatchObject({ history: '0', recycle: '0' });
 });
 
+it.each([
+  'legacy-root',
+  'explicit-root',
+  'member-stamp',
+  'active-member',
+  'output-asset',
+  'overlap-open',
+  'overlap-emptying',
+  'overdue-member',
+  'terminal-member',
+] as const)(
+  'diagnoses history recycle %s without changing records or granting deletion',
+  async (fault) => {
+    const f = await fixture();
+    const [asset, replacement] = await seedAssets(f.pool, [randomUUID(), randomUUID()]);
+    const h = await history(f.pool, asset!, true),
+      batch = randomUUID();
+    if (fault === 'overdue-member')
+      await f.pool.query(
+        "UPDATE mio_library_history SET deleted_at=clock_timestamp()-interval '31 days' WHERE id=$1",
+        [h],
+      );
+    await f.pool.query(
+      `INSERT INTO mio_library_recycle_batches(id,owner_id,history_id,state,deleted_at,expires_at)
+     SELECT $1,owner_id,id,'open',deleted_at,deleted_at+interval '30 days'
+     FROM mio_library_history WHERE id=$2`,
+      [batch, h],
+    );
+    if (fault === 'explicit-root')
+      await f.pool.query(
+        "INSERT INTO mio_library_recycle_batch_items(id,batch_id,owner_id,history_id,ordinal) VALUES($1,$2,'owner',$3,0)",
+        [randomUUID(), batch, h],
+      );
+    if (['member-stamp', 'overdue-member', 'terminal-member'].includes(fault))
+      await f.pool.query(
+        "UPDATE mio_library_history SET deleted_at=deleted_at+interval '1 microsecond' WHERE id=$1",
+        [h],
+      );
+    if (fault === 'active-member')
+      await f.pool.query('UPDATE mio_library_history SET deleted_at=NULL WHERE id=$1', [h]);
+    if (fault === 'output-asset')
+      await f.pool.query(
+        'UPDATE mio_library_outputs SET asset_id=$2 WHERE id=(SELECT output_id FROM mio_library_history WHERE id=$1)',
+        [h, replacement],
+      );
+    if (fault === 'overlap-open' || fault === 'overlap-emptying') {
+      const other = await history(f.pool, replacement!, true),
+        otherBatch = randomUUID();
+      await f.pool.query(
+        'UPDATE mio_library_history SET deleted_at=(SELECT deleted_at FROM mio_library_history WHERE id=$1) WHERE id=$2',
+        [h, other],
+      );
+      await f.pool.query(
+        `INSERT INTO mio_library_recycle_batches(id,owner_id,history_id,state,deleted_at,expires_at)
+       SELECT $1,owner_id,id,$3,deleted_at,deleted_at+interval '30 days'
+       FROM mio_library_history WHERE id=$2`,
+        [otherBatch, other, fault === 'overlap-emptying' ? 'emptying' : 'open'],
+      );
+      await f.pool.query(
+        "INSERT INTO mio_library_recycle_batch_items(id,batch_id,owner_id,history_id,ordinal) VALUES($1,$2,'owner',$3,0)",
+        [randomUUID(), otherBatch, h],
+      );
+    }
+    if (fault === 'terminal-member')
+      await f.pool.query(
+        "UPDATE mio_library_recycle_batches SET state='purged',finalized_at=clock_timestamp() WHERE id=$1",
+        [batch],
+      );
+    const before = await persistedState(f.pool);
+    const { summary, items } = await observe(f);
+    expect(summary.sourceIssues).toMatchObject({
+      'history-recycle-member-mismatch': [
+        'member-stamp',
+        'active-member',
+        'overdue-member',
+      ].includes(fault)
+        ? '1'
+        : '0',
+      'history-recycle-output-mismatch': fault === 'output-asset' ? '1' : '0',
+      'history-recycle-overlapping-members': fault.startsWith('overlap-') ? '1' : '0',
+    });
+    expect(items.get(asset!)!.holds.recycle).toBe(
+      ['overdue-member', 'terminal-member'].includes(fault)
+        ? '0'
+        : fault.startsWith('overlap-')
+          ? '2'
+          : '1',
+    );
+    expect(await persistedState(f.pool)).toEqual(before);
+  },
+);
+
 it('conservatively observes personal recycle snapshots and current identities, without promoting expired batches', async () => {
   const f = await fixture();
   const [frozen, current, expired] = await seedAssets(f.pool, [
@@ -528,6 +620,73 @@ it('diagnoses disconnected or malformed personal recycle trees without treating 
   ]);
   summary = (await observe(f)).summary;
   expect(summary.sourceIssues['personal-recycle-tree-invalid']).toBe('1');
+});
+
+it('conservatively reconstructs omitted same-batch folder members without reviving earlier deletions', async () => {
+  const f = await fixture();
+  const [missingAsset, earlierAsset] = await seedAssets(f.pool, [randomUUID(), randomUUID()]);
+  const root = randomUUID(),
+    child = randomUUID(),
+    batch = randomUUID();
+  const missingItem = randomUUID(),
+    earlierItem = randomUUID();
+  await f.pool.query(
+    `INSERT INTO mio_personal_folders(id,owner_id,parent_id,name,name_key,display_depth,deleted_at)
+     VALUES($1,'owner',NULL,'root','root',2,now()-interval '1 day'),
+       ($2,'owner',$1,'child','child',3,now()-interval '1 day')`,
+    [root, child],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_personal_recycle_batches(id,owner_id,kind,root_folder_id,deleted_at,expires_at)
+     SELECT $1,'owner','folder',id,deleted_at,deleted_at+interval '30 days' FROM mio_personal_folders WHERE id=$2`,
+    [batch, root],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_personal_recycle_folders(batch_id,owner_id,folder_id,parent_id,name,name_key,display_depth)
+     SELECT $1,owner_id,id,parent_id,name,name_key,display_depth FROM mio_personal_folders WHERE id=$2`,
+    [batch, root],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_personal_items(id,owner_id,folder_id,name,name_key,asset_id,deleted_at)
+     SELECT $1::uuid,'owner',$2::uuid,'missing','missing',$3::uuid,deleted_at FROM mio_personal_folders WHERE id=$2
+     UNION ALL SELECT $4::uuid,'owner',$2::uuid,'earlier','earlier',$5::uuid,deleted_at-interval '1 day' FROM mio_personal_folders WHERE id=$2`,
+    [missingItem, child, missingAsset, earlierItem, earlierAsset],
+  );
+  const before = await f.pool.query('SELECT id,deleted_at FROM mio_personal_items ORDER BY id');
+  const { summary, items } = await observe(f);
+  expect(summary.sourceIssues['personal-recycle-missing-tree-members']).toBe('2');
+  expect(items.get(missingAsset!)?.sources['personal-recycle-reconstructed']?.observed).toBe('1');
+  expect(items.get(earlierAsset!)?.sources['personal-recycle-reconstructed']).toBeUndefined();
+  expect(
+    (await f.pool.query('SELECT id,deleted_at FROM mio_personal_items ORDER BY id')).rows,
+  ).toEqual(before.rows);
+  await f.pool.query(
+    `INSERT INTO mio_personal_recycle_folders(batch_id,owner_id,folder_id,parent_id,name,name_key,display_depth)
+     SELECT $1,owner_id,id,parent_id,name,name_key,display_depth FROM mio_personal_folders WHERE id=$2`,
+    [batch, child],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_personal_recycle_items(batch_id,owner_id,item_id,folder_id,asset_id,name,name_key)
+     SELECT $1,owner_id,id,folder_id,asset_id,name,name_key FROM mio_personal_items WHERE id=$2`,
+    [batch, missingItem],
+  );
+  const complete = (await observe(f)).summary;
+  expect(complete.sourceIssues['personal-recycle-missing-tree-members']).toBe('0');
+  expect(complete.sourceIssues['personal-recycle-active-descendants']).toBe('0');
+  expect(complete.deletionEligible).toBe(false);
+  await f.pool.query(
+    `INSERT INTO mio_personal_folders(id,owner_id,parent_id,name,name_key,display_depth)
+     VALUES($1,'owner',$2,'unexpected','unexpected',4)`,
+    [randomUUID(), child],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_personal_items(id,owner_id,folder_id,name,name_key,asset_id)
+     VALUES($1,'owner',$2,'unexpected','unexpected',$3)`,
+    [randomUUID(), child, earlierAsset],
+  );
+  const inconsistent = (await observe(f)).summary;
+  expect(inconsistent.sourceIssues['personal-recycle-active-descendants']).toBe('2');
+  expect(inconsistent.deletionEligible).toBe(false);
 });
 
 it('diagnoses a file snapshot containing other members or a different original parent', async () => {

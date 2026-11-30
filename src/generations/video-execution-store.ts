@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
+import { releaseMaterialVideoReferences } from '../materials/video-references.ts';
 import { createId } from '@mio/foundation/identifiers';
 import { epochMs } from '@mio/foundation/time';
 import { transaction } from './transaction.ts';
@@ -343,11 +344,18 @@ export class VideoExecutionStore {
         if (
           (state === 'rejected' || state === 'failed' || state === 'cancelled') &&
           code !== 'VIDEO_QUERY_LIMIT'
-        )
+        ) {
           await client.query(
             "DELETE FROM mio_library_references WHERE owner_id=$1 AND consumer_kind='video-generation-task' AND resource_id=$2",
             [row.owner_id, row.id],
           );
+          // A query authentication/response failure does not prove the upstream job stopped.
+          if (
+            row.command.materialInputs?.length &&
+            (state !== 'failed' || code === 'VIDEO_UPSTREAM_FAILED')
+          )
+            await releaseMaterialVideoReferences(client, row.owner_id, row.id);
+        }
       }
     });
   }
@@ -403,6 +411,8 @@ export class VideoExecutionStore {
         "DELETE FROM mio_library_references WHERE owner_id=$1 AND consumer_kind='video-generation-task' AND resource_id=$2",
         [row.owner_id, row.id],
       );
+      if (row.command.materialInputs?.length)
+        await releaseMaterialVideoReferences(client, row.owner_id, row.id);
       return true;
     });
   }

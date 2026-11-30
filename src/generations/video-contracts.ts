@@ -71,6 +71,12 @@ export interface VideoAssetReference {
   mediaType?: 'image' | 'audio' | 'video';
   role?: string;
 }
+export interface VideoMaterialReference {
+  materialId: string;
+  mediaType?: 'image';
+  role?: string;
+}
+export type VideoMediaReference = VideoAssetReference | VideoMaterialReference;
 
 export interface VideoRequestParameters {
   mode: VideoMode;
@@ -85,7 +91,7 @@ export interface VideoRequestParameters {
   offPeak?: boolean;
   firstFrame?: { assetId: string };
   lastFrame?: { assetId: string };
-  references?: VideoAssetReference[];
+  references?: VideoMediaReference[];
   subjects?: { name: string; images: { assetId: string }[] }[];
   multiShot?: boolean;
   shots?: { prompt: string; durationSeconds: number }[];
@@ -175,7 +181,7 @@ const PARAMETER_FIELDS = new Set([
   'multiframeSegments',
 ]);
 const ASSET_REFERENCE_FIELDS = new Set(['assetId']);
-const MEDIA_REFERENCE_FIELDS = new Set(['assetId', 'mediaType', 'role']);
+const MEDIA_REFERENCE_FIELDS = new Set(['assetId', 'materialId', 'mediaType', 'role']);
 const SUBJECT_FIELDS = new Set(['name', 'images']);
 const SHOT_FIELDS = new Set(['prompt', 'durationSeconds']);
 const MULTIFRAME_FIELDS = new Set(['prompt', 'keyImage', 'durationSeconds']);
@@ -256,9 +262,24 @@ function decodeParameters(value: unknown): VideoRequestParameters {
     (!Array.isArray(references) || references.length > VIDEO_MAX_INPUT_ITEMS)
   )
     return invalid();
-  const decodedReferences = references?.map((entry) => {
+  const decodedReferences = references?.map((entry): VideoMediaReference => {
     if (!isPlainObject(entry)) return invalid();
     exactFields(entry, MEDIA_REFERENCE_FIELDS);
+    if ('materialId' in entry) {
+      if (
+        'assetId' in entry ||
+        typeof entry.materialId !== 'string' ||
+        !isUuidV4(entry.materialId) ||
+        (entry.mediaType !== undefined && entry.mediaType !== 'image') ||
+        (entry.role !== undefined && entry.role !== 'reference_image')
+      )
+        return invalid();
+      return {
+        materialId: entry.materialId,
+        ...(entry.mediaType ? { mediaType: 'image' as const } : {}),
+        ...(entry.role ? { role: 'reference_image' } : {}),
+      };
+    }
     if (typeof entry.assetId !== 'string' || !isUuidV4(entry.assetId)) return invalid();
     if (
       entry.mediaType !== undefined &&

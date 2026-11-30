@@ -116,6 +116,11 @@ async function recycle(f: Fixture, assetId: string, expired = false) {
     [batch, h, expired ? 31 : 1],
   );
   await f.pool.query(
+    `UPDATE mio_library_history h SET deleted_at=b.deleted_at
+     FROM mio_library_recycle_batches b WHERE b.history_id=h.id AND b.id=$1`,
+    [batch],
+  );
+  await f.pool.query(
     "INSERT INTO mio_library_recycle_batch_items(id,batch_id,owner_id,history_id,ordinal) VALUES($1,$2,'owner',$3,0)",
     [randomUUID(), batch, h],
   );
@@ -566,6 +571,7 @@ it('observes genuine history, personal, canvas, material, recycle and pending ta
       'materials',
       'recycle',
       'personal-recycle',
+      'personal-recycle-reconstructed',
       'image',
       'video',
       'canvas-intents',

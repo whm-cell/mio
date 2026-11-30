@@ -9,6 +9,7 @@ export type { VideoJobCommand } from './video-execution.ts';
 import { VIDEO_GLOBAL_QUOTA, VIDEO_USER_QUOTA } from './video-contracts.ts';
 import type { VideoCreateRequest, VideoJobView } from './video-contracts.ts';
 import { bindLibraryReference } from '../asset-library/store.ts';
+import { bindMaterialVideoReferences } from '../materials/video-references.ts';
 
 const VIDEO_QUOTA_LOCK = 672049926;
 const ACTIVE_STATES = "'accepted','submitted','processing','materializing'";
@@ -151,14 +152,39 @@ export class VideoGenerationStore {
       }
       await capacity(client, ownerId);
       const jobId = createId();
+      if (command.materialInputs?.length)
+        await bindMaterialVideoReferences(client, ownerId, jobId, command.materialInputs);
       const inputs = command.inputSnapshot.map((input, index) => ({ ...input, index }));
+      const expected =
+        command.inputObjects &&
+        new Map(command.inputObjects.map((input) => [input.assetId, input]));
+      if (
+        expected &&
+        (expected.size !== command.inputObjects!.length ||
+          expected.size !== new Set(inputs.map((input) => input.assetId)).size)
+      )
+        throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
       inputs.sort((a, b) => a.assetId.localeCompare(b.assetId) || a.index - b.index);
       for (const input of inputs) {
-        const found = await client.query(
-          "SELECT 1 FROM mio_assets WHERE id=$1 AND owner_id=$2 AND state='ready' AND raw_key IS NOT NULL FOR UPDATE",
+        const found = await client.query<{
+          raw_key: string;
+          content_type: string;
+          size_bytes: string;
+        }>(
+          "SELECT raw_key,content_type,size_bytes FROM mio_assets WHERE id=$1 AND owner_id=$2 AND state='ready' AND raw_key IS NOT NULL AND raw_key<>'' FOR UPDATE",
           [input.assetId, ownerId],
         );
         if (!found.rowCount)
+          throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
+        const actual = found.rows[0]!,
+          frozen = expected?.get(input.assetId);
+        if (
+          expected &&
+          (!frozen ||
+            frozen.rawKey !== actual.raw_key ||
+            frozen.contentType !== actual.content_type ||
+            frozen.sizeBytes !== Number(actual.size_bytes))
+        )
           throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
         await bindLibraryReference(client, {
           ownerId,

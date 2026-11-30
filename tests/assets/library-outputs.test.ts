@@ -14,6 +14,55 @@ import { computeSchemaSQL } from '../../src/compute/schema.ts';
 import { createComputeStore } from '../../src/compute/store.ts';
 import { authDatabase } from '../support/auth-database.ts';
 
+it('does not create history or a new hold for a ready asset with an empty object key', async () => {
+  const database = await authDatabase();
+  const pool = new Pool({ connectionString: database.url });
+  try {
+    await pool.query(assetSchemaSQL);
+    await pool.query(assetLibrarySchemaSQL);
+    const assetId = randomUUID();
+    await pool.query(
+      `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at)
+       VALUES($1,'owner','image.png','image/png',1,$2,'','ready',now())`,
+      [assetId, `staging/${assetId}`],
+    );
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await expect(
+        bindLibraryReference(client, {
+          ownerId: 'owner',
+          assetId,
+          consumerKind: 'test',
+          resourceId: 'source',
+          positionKey: '0',
+        }),
+      ).rejects.toThrow('LIBRARY_ASSET_NOT_FOUND');
+      await expect(
+        registerLibraryOutput(client, {
+          ownerId: 'owner',
+          assetId,
+          sourceKind: 'image',
+          businessTaskId: randomUUID(),
+          outputIndex: 0,
+          completedAt: new Date(),
+          displayName: 'image.png',
+          mediaType: 'image',
+          sourceSnapshot: {},
+        }),
+      ).rejects.toThrow('LIBRARY_ASSET_NOT_FOUND');
+      expect((await client.query('SELECT id FROM mio_library_references')).rowCount).toBe(0);
+      expect((await client.query('SELECT id FROM mio_library_history')).rowCount).toBe(0);
+      await client.query('ROLLBACK');
+    } finally {
+      client.release();
+    }
+  } finally {
+    await pool.end();
+    await database.close();
+  }
+});
+
 it('registers once, rejects ownership conflicts and never recreates tombstoned history', async () => {
   const database = await authDatabase();
   const pool = new Pool({ connectionString: database.url });

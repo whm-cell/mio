@@ -3,7 +3,11 @@ import { Pool } from 'pg';
 import { expect, it } from 'vitest';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { assetLibrarySchemaSQL } from '../../src/asset-library/schema.ts';
-import { HistoryCursorError, listHistory } from '../../src/asset-library/history.ts';
+import {
+  createHistoryStore,
+  HistoryCursorError,
+  listHistory,
+} from '../../src/asset-library/history.ts';
 import { authDatabase } from '../support/auth-database.ts';
 
 it('paginates by completion time with nulls last and rejects cursors for another owner or filter', async () => {
@@ -90,6 +94,21 @@ it('paginates by completion time with nulls last and rejects cursors for another
       cursor = page.nextCursor;
     }
     expect(seen).toEqual([ids[1], ids[2], ids[3], ids[0]]);
+    await pool.query("UPDATE mio_assets SET raw_key='' WHERE id=$1", [asset]);
+    const signer = () => {
+      throw new Error('EMPTY_KEY_MUST_NOT_BE_SIGNED');
+    };
+    expect(
+      (await listHistory(pool, 'test-secret', 'owner', opts, { downloadUrl: signer })).items,
+    ).toEqual([]);
+    const store = await createHistoryStore(database.url, 'test-secret', { downloadUrl: signer });
+    try {
+      expect((await store.resolve('owner', [asset])).items).toEqual([
+        { assetId: asset, available: false },
+      ]);
+    } finally {
+      await store.close();
+    }
   } finally {
     await pool.end();
     await database.close();

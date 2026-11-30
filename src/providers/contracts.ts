@@ -354,6 +354,8 @@ export interface VideoRouteConfig {
 
 /** Exact model declaration. Missing constraints keep legacy V1 routes unavailable. */
 export interface VideoParameterSpec {
+  /** Explicitly opt in only after the exact Seedance material protocol has been verified. */
+  readonly materialImages?: boolean;
   readonly ratios: readonly string[];
   readonly resolutions: readonly string[];
   readonly durations: readonly number[];

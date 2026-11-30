@@ -16,6 +16,11 @@ import { decodeMaterialImage } from './decode.ts';
 import { ProviderError } from '../providers/contracts.ts';
 import type { ProviderService } from '../providers/service.ts';
 import { MaterialUpstreamError } from '../integrations/onelink/materials.ts';
+import type {
+  MaterialVideoSelection,
+  MaterialVideoContext,
+  MaterialVideoSnapshot,
+} from './video-references.ts';
 
 type Credentials = Pick<ProviderService, 'snapshotAccount' | 'openAccountSnapshot'>;
 const hash = (value: unknown) => sha256Utf8(JSON.stringify(value));
@@ -223,6 +228,70 @@ export function createMaterialService(
     return operationResult(owner, op);
   };
   return {
+    videoInputs(
+      owner: string,
+      selections: readonly MaterialVideoSelection[],
+      context: MaterialVideoContext,
+      signal: AbortSignal,
+      expected?: readonly MaterialVideoSnapshot[],
+    ): Promise<MaterialVideoSnapshot[]> {
+      return admit(async () => {
+        const combined = AbortSignal.any([signal, stop.signal]);
+        combined.throwIfAborted();
+        const inputs = await store.videoInputs(owner, selections, context);
+        if (
+          expected &&
+          (expected.length !== inputs.length ||
+            inputs.some((input, index) => {
+              const before = expected[index];
+              return (
+                !before ||
+                input.materialId !== before.materialId ||
+                input.positionKey !== before.positionKey ||
+                input.groupId !== before.groupId ||
+                input.upstreamGroupId !== before.upstreamGroupId ||
+                input.upstreamAssetId !== before.upstreamAssetId ||
+                input.sourceAssetId !== before.sourceAssetId ||
+                JSON.stringify(input.sourceSnapshot) !== JSON.stringify(before.sourceSnapshot)
+              );
+            }))
+        )
+          throw new MaterialError(409, 'MATERIAL_REFERENCE_CONFLICT');
+        const snapshot = await credentials.snapshotAccount(owner);
+        if (
+          snapshot.providerConfigId !== context.providerConfigId ||
+          snapshot.credentialVersion !== context.credentialVersion
+        )
+          throw new MaterialError(409, 'PROVIDER_UNAVAILABLE');
+        const key = credentials.openAccountSnapshot(owner, snapshot),
+          groups = new Set<string>(),
+          checked = new Set<string>();
+        for (const input of inputs) {
+          combined.throwIfAborted();
+          if (!groups.has(input.upstreamGroupId)) {
+            await upstream.getGroup(key, input.upstreamGroupId, combined);
+            groups.add(input.upstreamGroupId);
+          }
+          if (!checked.has(input.upstreamAssetId)) {
+            const remote = await upstream.getMaterial(
+              key,
+              input.upstreamAssetId,
+              input.upstreamGroupId,
+              combined,
+            );
+            if (
+              remote.id !== input.upstreamAssetId ||
+              remote.groupId !== input.upstreamGroupId ||
+              remote.status !== 'Active'
+            )
+              throw new MaterialError(409, 'MATERIAL_NOT_ACTIVE');
+            checked.add(input.upstreamAssetId);
+          }
+        }
+        combined.throwIfAborted();
+        return inputs;
+      });
+    },
     groups(actor: MaterialPrincipal, type: string | undefined, limit: number, cursor?: string) {
       return admit(async () =>
         page(await store.groups(actor.userId, type, limit, listCursor(cursor)), limit, groupView),

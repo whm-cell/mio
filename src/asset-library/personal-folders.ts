@@ -289,7 +289,7 @@ async function selectedTree(
 async function mutationMedia(client: PoolClient, owner: string, files: TreeFile[], copy: boolean) {
   const result = await client.query<{ id: string; content_type: string; size_bytes: string }>(
     `SELECT id,content_type,size_bytes FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[])
-     AND state='ready' AND raw_key IS NOT NULL ORDER BY id ${copy ? 'FOR UPDATE' : 'FOR SHARE'}`,
+     AND state='ready' AND raw_key IS NOT NULL AND raw_key<>'' ORDER BY id ${copy ? 'FOR UPDATE' : 'FOR SHARE'}`,
     [owner, [...new Set(files.map((file) => file.asset_id))]],
   );
   const media = new Map(result.rows.map((row) => [row.id, row]));
@@ -452,13 +452,13 @@ const nodesSQL = `SELECT 0 AS rank,id,parent_id,name,name_key,display_depth,revi
     i.revision,i.created_at,i.updated_at,i.asset_id,a.content_type,a.size_bytes
   FROM mio_personal_items i JOIN mio_assets a ON a.id=i.asset_id AND a.owner_id=i.owner_id
   WHERE i.owner_id=$1 AND i.folder_id IS NOT DISTINCT FROM $2::uuid AND i.deleted_at IS NULL
-    AND a.state='ready' AND a.raw_key IS NOT NULL`;
+    AND a.state='ready' AND a.raw_key IS NOT NULL AND a.raw_key<>''`;
 // Validate each complete path before pagination; one SQL snapshot supplies both the item and path.
 const searchSQL = `SELECT i.id,i.folder_id,i.asset_id,i.name,i.name_key,i.revision,i.created_at,i.updated_at,
     a.content_type,a.size_bytes,p.breadcrumbs
   FROM mio_personal_items i JOIN mio_assets a ON a.id=i.asset_id AND a.owner_id=i.owner_id
   CROSS JOIN LATERAL (${personalAncestrySQL}) p
-  WHERE i.owner_id=$1 AND i.deleted_at IS NULL AND a.state='ready' AND a.raw_key IS NOT NULL
+  WHERE i.owner_id=$1 AND i.deleted_at IS NULL AND a.state='ready' AND a.raw_key IS NOT NULL AND a.raw_key<>''
     AND i.search_tokens @> mio_personal_search_tokens($2) AND position($2 IN i.name_key)>0`;
 async function nodePage(
   database: Pick<Pool, 'query'>,
@@ -660,7 +660,7 @@ export class PersonalFolders {
       await lockPersonalSaveCanvases(client, owner, observed);
       const assets = await client.query<{ id: string; content_type: string; size_bytes: string }>(
         `SELECT id,content_type,size_bytes FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[])
-         AND state='ready' AND raw_key IS NOT NULL ORDER BY id FOR UPDATE`,
+         AND state='ready' AND raw_key IS NOT NULL AND raw_key<>'' ORDER BY id FOR UPDATE`,
         [owner, [...new Set([...observed.values()].map((row) => row.asset_id))]],
       );
       const media = new Map(assets.rows.map((row) => [row.id, row]));

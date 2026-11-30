@@ -1,3 +1,14 @@
+// The timestamp is the transaction's deletion timestamp, not evidence of a complete
+// historical tree. Earlier independently deleted children must not be reconstructed.
+const personalRecycleTree = `WITH RECURSIVE tree(batch_id,owner_id,folder_id,deleted_at) AS (
+  SELECT b.id,b.owner_id,f.id,b.deleted_at FROM mio_personal_recycle_batches b
+  JOIN mio_personal_folders f ON f.id=b.root_folder_id AND f.owner_id=b.owner_id AND f.deleted_at=b.deleted_at
+  WHERE b.kind='folder' AND (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp()))
+  UNION
+  SELECT t.batch_id,t.owner_id,f.id,t.deleted_at FROM tree t JOIN mio_personal_folders f
+    ON f.parent_id=t.folder_id AND f.owner_id=t.owner_id AND f.deleted_at=t.deleted_at
+)`;
+
 /** Actual persisted positions, including retained versions and archived works. No release policy. */
 export const referenceAuditSources = [
   {
@@ -66,6 +77,15 @@ export const referenceAuditSources = [
           JOIN mio_personal_items i ON i.id=m.item_id WHERE m.batch_id=b.id
         UNION SELECT i.asset_id FROM mio_personal_items i WHERE i.id=b.root_item_id
       ) frozen ON true WHERE (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp()))`,
+  },
+  {
+    name: 'personal-recycle-reconstructed',
+    category: 'recycle',
+    tables: ['mio_personal_recycle_batches', 'mio_personal_folders', 'mio_personal_items'],
+    sql: `${personalRecycleTree}
+      SELECT DISTINCT i.asset_id,t.owner_id,NULL::text AS kind,t.batch_id::text AS resource_id,''::text AS position_key
+      FROM tree t JOIN mio_personal_items i ON i.folder_id=t.folder_id
+        AND i.owner_id=t.owner_id AND i.deleted_at=t.deleted_at`,
   },
   {
     name: 'image',
@@ -146,8 +166,70 @@ export const referenceAuditKinds = {
   materials: ['material'],
 } as const;
 
-/** Detect skipped JSON identities globally; no asset can be inferred from malformed snapshots. */
+// Legacy history batches may store only the root. Match restore/finalize's root-plus-members view.
+// Overdue open batches remain diagnostic inputs because corruption can block their finalization.
+const historyRecycleMembers = `WITH members AS (
+  SELECT b.id AS batch_id,b.owner_id,b.deleted_at,b.history_id,b.owner_id AS member_owner
+  FROM mio_library_recycle_batches b WHERE b.state IN ('open','emptying')
+  UNION
+  SELECT b.id,b.owner_id,b.deleted_at,m.history_id,m.owner_id
+  FROM mio_library_recycle_batches b JOIN mio_library_recycle_batch_items m ON m.batch_id=b.id
+  WHERE b.state IN ('open','emptying')
+)`;
+
+/** Detect inconsistent recycle records and skipped JSON identities without repairing them. */
 export const referenceAuditChecks = [
+  {
+    name: 'history-recycle-member-mismatch',
+    table: 'mio_library_recycle_batches',
+    sql: `${historyRecycleMembers}
+      SELECT count(*)::text AS n FROM members m LEFT JOIN mio_library_history h ON h.id=m.history_id
+      WHERE m.member_owner IS DISTINCT FROM m.owner_id OR h.owner_id IS DISTINCT FROM m.owner_id
+        OR h.deleted_at IS DISTINCT FROM m.deleted_at`,
+  },
+  {
+    name: 'history-recycle-output-mismatch',
+    table: 'mio_library_recycle_batches',
+    sql: `${historyRecycleMembers}
+      SELECT count(*)::text AS n FROM members m JOIN mio_library_history h ON h.id=m.history_id
+      LEFT JOIN mio_library_outputs o ON o.id=h.output_id
+      WHERE o.owner_id IS DISTINCT FROM m.owner_id OR o.asset_id IS DISTINCT FROM h.asset_id`,
+  },
+  {
+    name: 'history-recycle-overlapping-members',
+    table: 'mio_library_recycle_batches',
+    sql: `${historyRecycleMembers}
+      SELECT count(*)::text AS n FROM (
+        SELECT history_id FROM members GROUP BY history_id HAVING count(DISTINCT batch_id)>1
+      ) overlap_groups`,
+  },
+  {
+    name: 'personal-recycle-missing-tree-members',
+    table: 'mio_personal_recycle_batches',
+    sql: `${personalRecycleTree}
+      SELECT count(*)::text AS n FROM (
+        SELECT t.batch_id,t.folder_id AS member_id,'folder'::text AS kind FROM tree t
+        WHERE NOT EXISTS (SELECT 1 FROM mio_personal_recycle_folders m
+          WHERE m.batch_id=t.batch_id AND m.owner_id=t.owner_id AND m.folder_id=t.folder_id)
+        UNION ALL
+        SELECT t.batch_id,i.id,'file' FROM tree t JOIN mio_personal_items i
+          ON i.folder_id=t.folder_id AND i.owner_id=t.owner_id AND i.deleted_at=t.deleted_at
+        WHERE NOT EXISTS (SELECT 1 FROM mio_personal_recycle_items m
+          WHERE m.batch_id=t.batch_id AND m.owner_id=t.owner_id AND m.item_id=i.id)
+      ) missing`,
+  },
+  {
+    name: 'personal-recycle-active-descendants',
+    table: 'mio_personal_recycle_batches',
+    sql: `${personalRecycleTree}
+      SELECT count(*)::text AS n FROM (
+        SELECT t.batch_id,f.id,'folder'::text AS kind FROM tree t JOIN mio_personal_folders f
+          ON f.parent_id=t.folder_id AND f.owner_id=t.owner_id AND f.deleted_at IS NULL
+        UNION ALL
+        SELECT t.batch_id,i.id,'file' FROM tree t JOIN mio_personal_items i
+          ON i.folder_id=t.folder_id AND i.owner_id=t.owner_id AND i.deleted_at IS NULL
+      ) active`,
+  },
   {
     name: 'personal-recycle-tree-invalid',
     table: 'mio_personal_recycle_batches',

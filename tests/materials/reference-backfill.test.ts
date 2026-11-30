@@ -85,3 +85,39 @@ it('previews and repeatedly backfills valid material references while reporting 
     [materialIds[0], materialIds[1]].sort(),
   );
 });
+
+it('reports an empty original key and does not backfill a material hold for it', async () => {
+  const f = await materialFixture();
+  onTestFinished(() => f.close());
+  const group = await f.create(),
+    asset = randomUUID(),
+    material = randomUUID();
+  await f.pool.query(
+    `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at)
+     VALUES($1,$2,'x.png','image/png',1,$3,'','ready',now())`,
+    [asset, f.actor.userId, `staging/${asset}`],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,source_asset_id,asset_type,name,state,registration_credential_version)
+     VALUES($1,$2,'onelink',$3,$4,'image','test','active',1)`,
+    [material, f.actor.userId, group.groupId, asset],
+  );
+  for (const apply of [false, true]) {
+    const result = spawnSync(
+      process.execPath,
+      ['scripts/service/backfill-material-references.ts', ...(apply ? ['--apply'] : [])],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, MIO_ASSETS_DATABASE_URL: f.database.url },
+        timeout: 30000,
+      },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      invalid_asset: 1,
+      missing_reference: 1,
+      bound: 0,
+    });
+  }
+  expect((await f.pool.query('SELECT id FROM mio_library_references')).rowCount).toBe(0);
+});

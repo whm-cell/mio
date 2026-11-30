@@ -1,4 +1,5 @@
 import type { AccountCredentialSnapshot, VideoRouteConfig } from '../providers/contracts.ts';
+import type { MaterialVideoSnapshot } from '../materials/video-references.ts';
 import type {
   VideoCreateRequest,
   VideoJobState,
@@ -8,6 +9,17 @@ import type {
 export interface VideoJobCommand {
   request: VideoCreateRequest;
   inputSnapshot: { assetId: string; mediaType?: 'image' | 'audio' | 'video'; role?: string }[];
+  /** Internal raw identity captured at admission; never exposed in VideoJobView. */
+  inputObjects?: VideoInputObject[];
+  materialInputs?: MaterialVideoSnapshot[];
+}
+
+export interface VideoInputObject {
+  assetId: string;
+  rawKey: string;
+  contentType: string;
+  sizeBytes: number;
+  etag: string;
 }
 
 export const VIDEO_EXECUTOR_MAX_QUERIES = 360;

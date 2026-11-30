@@ -167,7 +167,7 @@ async function historyPage(
      FROM mio_library_history h
      JOIN mio_library_outputs o ON o.id=h.output_id AND o.owner_id=h.owner_id AND o.asset_id=h.asset_id
      JOIN mio_assets media ON media.id=h.asset_id AND media.owner_id=h.owner_id
-       AND media.state='ready' AND media.raw_key IS NOT NULL
+       AND media.state='ready' AND media.raw_key IS NOT NULL AND media.raw_key<>''
      ${originJoins}
      LEFT JOIN anchor a ON true
      WHERE ${contextFilter} AND h.owner_id=$1 AND h.deleted_at IS NULL AND ($2::text IS NULL OR h.media_type=$2)
@@ -332,7 +332,7 @@ export async function createHistoryStore(
           raw_key: string;
         }>(
           `SELECT a.id,a.filename,a.content_type,a.size_bytes,a.raw_key FROM mio_assets a
-           WHERE a.owner_id=$1 AND a.id=ANY($2::uuid[]) AND a.state='ready' AND a.raw_key IS NOT NULL
+           WHERE a.owner_id=$1 AND a.id=ANY($2::uuid[]) AND a.state='ready' AND a.raw_key IS NOT NULL AND a.raw_key<>''
              AND (EXISTS (SELECT 1 FROM mio_library_history h JOIN mio_library_outputs o
                ON o.id=h.output_id AND o.owner_id=h.owner_id AND o.asset_id=h.asset_id
                WHERE h.owner_id=a.owner_id

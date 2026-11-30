@@ -148,3 +148,5 @@ selectChat 一致读取本人配置、目录、适配、偏好，不解密。fre
 [HTTP/加密测试](../tests/providers/providers.test.ts)、[刷新测试](../tests/providers/providers-refresh.test.ts)、[迁移测试](../tests/providers/providers-migration.test.ts)、[打包 Profile](../tests/providers/providers-profile.test.ts)与[目录参考测试](../tests/providers/providers-catalog.test.ts)各自提供实际观察。普通检查使用隔离 PG 和协议替身，不读取私有 Key 或自动调用供应商；宿主 provider 配置由[测试 setup](../tests/providers-setup.ts)隔离。
 
 显式 live 入口 `node tests/providers/providers-live.ts <authorized-private-key-file>` 经隔离账号、公开 HTTP、正式 Profile 保存本人 Key、发现目录、部署声明测试默认，并重启再发现；只输出受控元数据。真实目录成功不等于聊天、全部模型、媒体或生产验收。源异常、代理配置、原响应和 Key 不打印。
+
+认证图片视频参考须显式声明 `paramSpec.parameters.materialImages:true`，可选字段缺省关闭。该声明只允许用于包含 `full` 模式的 Ark 路由；运行时受理与载荷编码额外只放行精确 `doubao-seedance-2.0` 型号的 `full` 模式，其他型号或模式不能借此转发 asset://。此声明是待验收协议能力，须取得该精确路线的真实素材协议证据后才开启；声明与隔离测试不证明真实生成成功。现有路由不会自动修改。客户端只提交本地 materialId，归属、当前远端可访问性与每个输入位置的冻结持有由素材域核验。

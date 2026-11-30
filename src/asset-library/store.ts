@@ -44,7 +44,7 @@ export async function generatedDisplayName(
 /** The consumer authorizes selection, then writes its location and reference in the same transaction. */
 export async function bindLibraryReference(client: PoolClient, input: LibraryReference) {
   const asset = await client.query(
-    "SELECT id FROM mio_assets WHERE id=$1 AND owner_id=$2 AND state='ready' AND raw_key IS NOT NULL FOR UPDATE",
+    "SELECT id FROM mio_assets WHERE id=$1 AND owner_id=$2 AND state='ready' AND raw_key IS NOT NULL AND raw_key<>'' FOR UPDATE",
     [input.assetId, input.ownerId],
   );
   if (!asset.rowCount) throw new Error('LIBRARY_ASSET_NOT_FOUND');
@@ -80,7 +80,7 @@ export async function releaseLibraryReference(client: PoolClient, input: Library
 /** Called inside the producer's transaction after its media object is ready. */
 export async function registerLibraryOutput(client: PoolClient, input: LibraryOutput) {
   const asset = await client.query(
-    "SELECT id FROM mio_assets WHERE id=$1 AND owner_id=$2 AND state='ready' AND raw_key IS NOT NULL FOR SHARE",
+    "SELECT id FROM mio_assets WHERE id=$1 AND owner_id=$2 AND state='ready' AND raw_key IS NOT NULL AND raw_key<>'' FOR SHARE",
     [input.assetId, input.ownerId],
   );
   if (!asset.rowCount) throw new Error('LIBRARY_ASSET_NOT_FOUND');

@@ -439,6 +439,7 @@ export async function checkSource(root: string, files: readonly string[], harnes
         'src/providers/store.ts',
         'src/providers/schema.ts',
         'src/materials/store.ts',
+        'src/materials/video-references.ts',
         'src/materials/schema.ts',
         'src/materials/auth-store.ts',
         'src/materials/auth-schema.ts',

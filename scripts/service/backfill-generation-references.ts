@@ -105,7 +105,7 @@ try {
             )) {
               report.inputs++;
               const asset = await client.query(
-                `SELECT 1 FROM mio_assets WHERE id=$1::uuid AND owner_id=$2 AND state='ready' AND raw_key IS NOT NULL AND ($3::text IS NULL OR (raw_key=$3 AND size_bytes=$4 AND content_type=$5))${apply ? ' FOR UPDATE' : ''}`,
+                `SELECT 1 FROM mio_assets WHERE id=$1::uuid AND owner_id=$2 AND state='ready' AND raw_key IS NOT NULL AND raw_key<>'' AND ($3::text IS NULL OR (raw_key=$3 AND size_bytes=$4 AND content_type=$5))${apply ? ' FOR UPDATE' : ''}`,
                 [
                   input.assetId,
                   row.owner_id,

@@ -33,6 +33,7 @@ const SUBMIT_PATHS: Readonly<Record<VideoDriver, readonly string[]>> = {
   'happyhorse-videos': ['/happyhorse/v1/services/aigc/video-generation/video-synthesis'],
 };
 const PARAMETER_FIELDS = new Set([
+  'materialImages',
   'ratios',
   'resolutions',
   'durations',
@@ -77,10 +78,12 @@ function durations(value: unknown): value is number[] {
 function parameterSpec(value: unknown): VideoParameterSpec | undefined {
   if (
     !object(value) ||
-    Object.keys(value).length !== PARAMETER_FIELDS.size ||
+    Object.keys(value).length !==
+      PARAMETER_FIELDS.size - (value.materialImages === undefined ? 1 : 0) ||
     Object.keys(value).some((key) => !PARAMETER_FIELDS.has(key))
   )
     return;
+  if (value.materialImages !== undefined && typeof value.materialImages !== 'boolean') return;
   if (
     !strings(value.ratios) ||
     !strings(value.resolutions) ||
@@ -174,6 +177,8 @@ export function validateVideoRouteConfig(value: {
       ? undefined
       : parameterSpec(value.paramSpec.parameters);
   if (value.paramSpec.parameters !== undefined && !parameters) return;
+  if (parameters?.materialImages && (driver !== 'volcengine-ark-videos' || !modes.includes('full')))
+    return;
   const defaults = value.requestDefaults ?? {};
   const output = value.outputSpec ?? {};
   if (
@@ -209,6 +214,7 @@ export function videoModeParameters(
   const parameters = route.paramSpec.parameters;
   if (!parameters) return undefined;
   const result: Record<string, unknown> = { ...parameters };
+  if (mode !== 'full') delete result.materialImages;
   if (route.driver === 'vidu-videos' && mode !== 'text_to_video') delete result.ratios;
   return result;
 }
@@ -247,6 +253,13 @@ export function validateVideoParameters(
   )
     return false;
   const refs = input.references ?? [];
+  if (
+    refs.some((ref) => 'materialId' in ref) &&
+    (route.driver !== 'volcengine-ark-videos' ||
+      input.mode !== 'full' ||
+      spec.materialImages !== true)
+  )
+    return false;
   let images = Number(Boolean(input.firstFrame)) + Number(Boolean(input.lastFrame));
   let videos = 0;
   let audios = 0;
@@ -285,4 +298,18 @@ export function validateVideoParameters(
   )
     return false;
   return true;
+}
+
+/** An opt-in on another model or mode never opens a generic asset:// tunnel. */
+export function videoMaterialInputsSupported(
+  route: VideoRouteConfig,
+  modelId: string,
+  mode: VideoMode,
+) {
+  return (
+    route.driver === 'volcengine-ark-videos' &&
+    modelId === 'doubao-seedance-2.0' &&
+    mode === 'full' &&
+    route.paramSpec.parameters?.materialImages === true
+  );
 }

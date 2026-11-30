@@ -7,6 +7,46 @@ import { assetLibrarySchemaSQL } from '../../src/asset-library/schema.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
 import { authDatabase } from '../support/auth-database.ts';
 
+it('reports an empty object key instead of binding an in-flight input', async () => {
+  const database = await authDatabase();
+  const pool = new Pool({ connectionString: database.url });
+  onTestFinished(async () => {
+    await pool.end();
+    await database.close();
+  });
+  await pool.query(assetSchemaSQL);
+  await pool.query(assetLibrarySchemaSQL);
+  await pool.query(generationSchemaSQL);
+  const asset = randomUUID();
+  await pool.query(
+    `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at)
+     VALUES($1,'owner','x.png','image/png',1,$2,'','ready',now())`,
+    [asset, `staging/${asset}`],
+  );
+  await pool.query(
+    "INSERT INTO mio_video_jobs(id,owner_id,request_id,input_hash,command,state) VALUES($1,'owner',$2,'hash',$3,'accepted')",
+    [randomUUID(), randomUUID(), JSON.stringify({ inputSnapshot: [{ assetId: asset }] })],
+  );
+  for (const apply of [false, true]) {
+    const result = spawnSync(
+      process.execPath,
+      ['scripts/service/backfill-generation-references.ts', ...(apply ? ['--apply'] : [])],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, MIO_ASSETS_DATABASE_URL: database.url },
+        timeout: 30000,
+      },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      invalid_asset: 1,
+      missing_reference: 1,
+      bound: 0,
+    });
+  }
+  expect((await pool.query('SELECT id FROM mio_library_references')).rowCount).toBe(0);
+});
+
 it('previews and idempotently backfills uncertain generation input positions and reports anomalies', async () => {
   const database = await authDatabase();
   const pool = new Pool({ connectionString: database.url });

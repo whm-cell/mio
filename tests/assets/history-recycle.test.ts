@@ -146,9 +146,9 @@ async function member(f: Fixture, b: Batch, h: HistoryRow) {
   );
 }
 
-it.each([false, true])(
-  'rejects overlapping open frozen batches (select both: %s)',
-  async (both) => {
+it.each([false, true].flatMap((both) => ['open', 'emptying'].map((state) => ({ both, state }))))(
+  'rejects overlapping $state frozen batches (select both: $both)',
+  async ({ both, state }) => {
     const f = await fixture();
     const stamp = (
       await f.pool.query<{ stamp: string }>(
@@ -158,6 +158,10 @@ it.each([false, true])(
     const first = await deletedHistory(f, { deletedAt: stamp });
     const second = await deletedHistory(f, { deletedAt: stamp });
     await member(f, second, first);
+    await f.pool.query('UPDATE mio_library_recycle_batches SET state=$2 WHERE id=$1', [
+      second.batchId,
+      state,
+    ]);
     const before = await persisted(f);
     await expect(
       f.history.restoreHistory(

@@ -389,18 +389,18 @@ export async function restoreHistoryBatches(
       )
     )
       conflict();
-    // A history row cannot belong to two open batches, even when only one was requested.
+    // Open and emptying batches both own frozen members, even when only one was requested.
     // UNION removes the valid duplicate where a batch explicitly lists its own root.
     if (
       (
         await client.query(
           `SELECT history_id FROM (
             SELECT b.id AS batch_id,b.history_id FROM mio_library_recycle_batches b
-              WHERE b.owner_id=$1 AND b.state='open' AND b.history_id=ANY($2::uuid[])
+              WHERE b.owner_id=$1 AND b.state IN ('open','emptying') AND b.history_id=ANY($2::uuid[])
             UNION
             SELECT b.id,m.history_id FROM mio_library_recycle_batches b
               JOIN mio_library_recycle_batch_items m ON m.batch_id=b.id
-              WHERE b.owner_id=$1 AND b.state='open' AND m.history_id=ANY($2::uuid[])
+              WHERE b.owner_id=$1 AND b.state IN ('open','emptying') AND m.history_id=ANY($2::uuid[])
           ) memberships GROUP BY history_id HAVING count(*)>1 LIMIT 1`,
           [owner, historyIds],
         )

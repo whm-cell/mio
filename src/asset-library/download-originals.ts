@@ -49,7 +49,7 @@ export async function readDownloadOriginals(
        JOIN mio_assets a ON a.id=h.asset_id AND a.owner_id=h.owner_id
        LEFT JOIN mio_library_asset_integrity d ON d.asset_id=a.id
        WHERE h.owner_id=$1 AND h.id=ANY($2::uuid[]) AND h.deleted_at IS NULL
-         AND a.state='ready' AND a.raw_key IS NOT NULL`,
+         AND a.state='ready' AND a.raw_key IS NOT NULL AND a.raw_key<>''`,
       [owner, historyIds],
     );
     for (const row of result.rows) originals.set('history:' + row.logical_id, row);
@@ -60,7 +60,7 @@ export async function readDownloadOriginals(
        FROM mio_personal_items i JOIN mio_assets a ON a.id=i.asset_id AND a.owner_id=i.owner_id
        LEFT JOIN mio_library_asset_integrity d ON d.asset_id=a.id
        WHERE i.owner_id=$1 AND i.id=ANY($2::uuid[]) AND i.deleted_at IS NULL
-         AND a.state='ready' AND a.raw_key IS NOT NULL
+         AND a.state='ready' AND a.raw_key IS NOT NULL AND a.raw_key<>''
          AND EXISTS (SELECT 1 FROM mio_library_references r WHERE r.owner_id=i.owner_id
            AND r.asset_id=i.asset_id AND r.resource_id=i.id::text
            AND r.consumer_kind='personal-library-item' AND r.position_key='source')`,
@@ -88,7 +88,7 @@ export async function readBusinessDownloadOriginal(
     await client.query<Original>(
       `SELECT $3::uuid AS logical_id,$4::text AS logical_name,NULL::uuid AS folder_id,${originalColumns}
      FROM mio_assets a LEFT JOIN mio_library_asset_integrity d ON d.asset_id=a.id
-     WHERE a.owner_id=$1 AND a.id=$2 AND a.state='ready' AND a.raw_key IS NOT NULL`,
+     WHERE a.owner_id=$1 AND a.id=$2 AND a.state='ready' AND a.raw_key IS NOT NULL AND a.raw_key<>''`,
       [owner, selected.asset_id, selected.source_id, selected.display_name],
     )
   ).rows[0];

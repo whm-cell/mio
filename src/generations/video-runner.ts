@@ -24,6 +24,7 @@ export interface VideoTransports {
   transport?: typeof fetch;
   cleanup?: (row: VideoExecution, signal: AbortSignal) => Promise<void>;
   references?: (row: VideoExecution, signal: AbortSignal) => Promise<Record<string, string>>;
+  materials?: (row: VideoExecution, signal: AbortSignal) => Promise<Record<string, string>>;
 }
 
 export function createVideoRunner(
@@ -109,6 +110,20 @@ export function createVideoRunner(
       refs = transports.references ? await transports.references(row, bounded) : {};
       if (row.command.inputSnapshot.some((input) => !refs[input.assetId]))
         throw new Error('VIDEO_INPUT_UNAVAILABLE');
+      if (row.command.materialInputs?.length) {
+        if (!transports.materials) throw new Error('VIDEO_INPUT_UNAVAILABLE');
+        const certified = await transports.materials(row, bounded);
+        if (
+          row.command.materialInputs.some(
+            (input) =>
+              !/^asset:\/\/asset-[0-9]{14}-[A-Za-z0-9]{5}$/.test(
+                certified['material:' + input.materialId] ?? '',
+              ),
+          )
+        )
+          throw new Error('VIDEO_INPUT_UNAVAILABLE');
+        refs = { ...refs, ...certified };
+      }
       const current = await providers.snapshotVideo(
         { userId: row.owner_id },
         row.command.request.modelRef,

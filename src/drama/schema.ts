@@ -1,5 +1,6 @@
 import type { Pool } from 'pg';
 import { accountClosureSchemaSQL } from '../account-deletion/domain-schema.ts';
+import { subjectSchemaSQL } from './subject-schema.ts';
 
 const dramaTables = [
   ['mio_drama_projects', 'owner_id'],
@@ -11,6 +12,10 @@ const dramaTables = [
   ['mio_drama_tasks', 'owner_id'],
   ['mio_drama_script_revisions', 'owner_id'],
   ['mio_drama_structures', 'owner_id'],
+  ['mio_drama_subjects', 'owner_id'],
+  ['mio_drama_episode_subjects', 'owner_id'],
+  ['mio_drama_subject_candidates', 'owner_id'],
+  ['mio_drama_subject_references', 'owner_id'],
 ] as const;
 
 /** Explicit migration only; every table shares the assets database and its closure fence. */
@@ -94,6 +99,7 @@ CREATE TABLE IF NOT EXISTS mio_drama_tasks (
 );
 CREATE INDEX IF NOT EXISTS mio_drama_tasks_pending ON mio_drama_tasks(created_at,id) WHERE state IN ('pending','running');
 CREATE UNIQUE INDEX IF NOT EXISTS mio_drama_workspace_conversation ON mio_drama_script_workspaces(conversation_id) WHERE conversation_id IS NOT NULL;
+${subjectSchemaSQL}
 ${accountClosureSchemaSQL(dramaTables)}`;
 
 /** Read-only startup check: no DDL or implicit migration. */
@@ -120,6 +126,18 @@ export async function checkDramaSchema(database: Pick<Pool, 'query'>): Promise<v
   );
   await database.query(
     'SELECT id,owner_id,project_id,request_id,base_revision,action,item_id,state,model_ref,template_version,snapshot,credential_snapshot,input,output,observations,error_code,settled_revision,created_at FROM mio_drama_tasks LIMIT 0',
+  );
+  await database.query(`SELECT id,owner_id,project_id,kind,name,description,attributes,display_prompt,
+    art_style,constraint_text,generation_mode,voice_ref,material_id,primary_candidate_id,revision
+    FROM mio_drama_subjects LIMIT 0`);
+  await database.query(
+    'SELECT owner_id,project_id,episode_id,subject_id FROM mio_drama_episode_subjects LIMIT 0',
+  );
+  await database.query(
+    'SELECT id,owner_id,project_id,subject_id,asset_id,source,display_prompt,task_id,output_index,created_at FROM mio_drama_subject_candidates LIMIT 0',
+  );
+  await database.query(
+    'SELECT owner_id,project_id,subject_id,asset_id,position,is_primary FROM mio_drama_subject_references LIMIT 0',
   );
   const fences = await database.query(
     `SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace

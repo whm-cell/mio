@@ -11,6 +11,17 @@ import { ScriptWorkspace } from './script-workspace.ts';
 import { ScriptStore } from './scripts.ts';
 import { DramaTaskStore } from './tasks.ts';
 import { DramaDialogue } from './dialogue.ts';
+import { SubjectStore } from './subjects.ts';
+import { SubjectMediaStore } from './subject-media.ts';
+import { SubjectTaskStore } from './subject-tasks.ts';
+import { SubjectImageStore } from './subject-images.ts';
+import type { MaterialCheck } from './subject-contracts.ts';
+import { DramaError } from './contracts.ts';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
+
+const unavailableMaterial: MaterialCheck = async () => {
+  throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'MATERIAL_UNAVAILABLE');
+};
 
 export class DramaStore {
   readonly projects: ProjectStore;
@@ -20,8 +31,16 @@ export class DramaStore {
   readonly scripts: ScriptStore;
   readonly tasks: DramaTaskStore;
   readonly dialogue: DramaDialogue;
+  readonly subjects: SubjectStore;
+  readonly subjectMedia: SubjectMediaStore;
+  readonly subjectTasks: SubjectTaskStore;
+  readonly subjectImages: SubjectImageStore;
   private readonly pool: Pool;
-  constructor(pool: Pool, checkVoice: VoiceCheck) {
+  constructor(
+    pool: Pool,
+    checkVoice: VoiceCheck,
+    checkMaterial: MaterialCheck = unavailableMaterial,
+  ) {
     this.pool = pool;
     const db = new DramaDatabase(pool, checkVoice);
     this.projects = new ProjectStore(db);
@@ -32,6 +51,10 @@ export class DramaStore {
     this.scripts = new ScriptStore(workspace);
     this.tasks = new DramaTaskStore(workspace);
     this.dialogue = new DramaDialogue(workspace);
+    this.subjects = new SubjectStore(db, checkMaterial);
+    this.subjectMedia = new SubjectMediaStore(this.subjects);
+    this.subjectTasks = new SubjectTaskStore(this.subjects);
+    this.subjectImages = new SubjectImageStore(this.subjects);
   }
   close(): Promise<void> {
     return this.pool.end();
@@ -41,6 +64,7 @@ export class DramaStore {
 export async function createDramaStore(
   databaseURL: string,
   checkVoice: VoiceCheck,
+  checkMaterial: MaterialCheck = unavailableMaterial,
 ): Promise<DramaStore | undefined> {
   const log = createLogger('app', 'drama');
   const pool = new Pool({
@@ -61,7 +85,7 @@ export async function createDramaStore(
       return;
     }
     await checkDramaSchema(pool);
-    return new DramaStore(pool, checkVoice);
+    return new DramaStore(pool, checkVoice, checkMaterial);
   } catch (error) {
     await pool.end();
     throw error;

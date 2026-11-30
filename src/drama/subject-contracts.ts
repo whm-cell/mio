@@ -1,0 +1,165 @@
+import type { ImageRequestParameters } from '../generations/image/contracts.ts';
+import type { ImageBusinessHistory } from '../generations/image/execution.ts';
+import type { EpisodeRow } from './contracts.ts';
+import type { TaskRow } from './script-contracts.ts';
+
+export type SubjectKind = 'character' | 'scene' | 'prop';
+export type GenerationMode = 'single' | 'three_view';
+export interface SubjectFields {
+  readonly kind: SubjectKind;
+  readonly name: string;
+  readonly description: string;
+  readonly attributes: Readonly<Record<string, string>>;
+  readonly displayPrompt: string;
+  readonly generationMode: GenerationMode;
+  readonly voiceRef: string | null;
+  readonly materialId: string | null;
+}
+export interface SubjectRow extends SubjectFields {
+  readonly id: string;
+  readonly ownerId: string;
+  readonly projectId: string;
+  readonly artStyle: string;
+  readonly constraint: string;
+  readonly revision: number;
+  readonly primaryCandidateId: string | null;
+}
+export type SubjectCreate = SubjectFields & { readonly requestId: string };
+export type SubjectPatch = Readonly<Partial<Omit<SubjectFields, 'kind'>>> & {
+  readonly baseRevision: number;
+};
+export interface SubjectQuery {
+  readonly kind: SubjectKind | null;
+  readonly episodeId: string | null;
+}
+export interface CandidateRow {
+  readonly id: string;
+  readonly subjectId: string;
+  readonly assetId: string;
+  readonly source: 'generated' | 'edited' | 'project_upload' | 'library_selected';
+  readonly displayPrompt: string | null;
+  readonly taskId: string | null;
+  readonly outputIndex: number | null;
+}
+export interface CandidateInput {
+  readonly requestId: string;
+  readonly baseRevision: number;
+  readonly assetId: string;
+  readonly source: 'project_upload' | 'library_selected';
+}
+export interface ReferenceInput {
+  readonly baseRevision: number;
+  readonly assetIds: readonly string[];
+  readonly primaryAssetId: string | null;
+}
+export interface SubjectExtractionInput {
+  readonly requestId: string;
+  readonly sourceRevision: number;
+  readonly episodeIds: readonly string[];
+  readonly modelRef: string;
+}
+export interface SubjectFieldsInput {
+  readonly requestId: string;
+  readonly baseRevision: number;
+  readonly modelRef: string;
+}
+export interface ExtractedSubject {
+  readonly kind: SubjectKind;
+  readonly name: string;
+  readonly description: string;
+  readonly attributes: Readonly<Record<string, string>>;
+  readonly displayPrompt: string;
+  readonly artStyle: string;
+  readonly constraint: string;
+  readonly episodeIds: readonly string[];
+}
+export interface SubjectPromptInput {
+  readonly text: string;
+  readonly context: string;
+  readonly styleProfile: string;
+  readonly episodes: readonly { readonly id: string; readonly label: string }[];
+  readonly subject: Pick<
+    SubjectRow,
+    'id' | 'kind' | 'name' | 'description' | 'attributes' | 'displayPrompt'
+  > | null;
+}
+export interface SubjectTaskPlan {
+  readonly projectRevision: number;
+  readonly sourceRevision: number;
+  readonly subjects: readonly { readonly id: string; readonly revision: number }[];
+  readonly episodes: readonly Pick<EpisodeRow, 'id' | 'revision'>[];
+  readonly chunks: readonly SubjectPromptInput[];
+}
+export interface SubjectTaskRow extends Omit<TaskRow, 'action' | 'input' | 'output'> {
+  readonly action: 'subject_extract' | 'subject_fields';
+  readonly input: SubjectTaskPlan;
+  readonly output: readonly ExtractedSubject[] | null;
+}
+export type SubjectImageParameters = Omit<
+  ImageRequestParameters,
+  'prompt' | 'operation' | 'imageAssetId' | 'imageAssetIds' | 'geometry'
+>;
+export interface SubjectGenerationInput {
+  readonly requestId: string;
+  readonly baseRevision: number;
+  readonly modelRef: string;
+  readonly generationMode?: GenerationMode;
+  readonly parameters: SubjectImageParameters;
+}
+export interface SubjectBatchGenerationInput extends SubjectGenerationInput {
+  readonly subjectIds: readonly string[] | null;
+  readonly onlyWithoutPrimary: boolean;
+}
+export type CandidateEditInput = {
+  readonly requestId: string;
+  readonly baseRevision: number;
+  readonly candidateId: string;
+} & (
+  | { readonly mode: 'uploaded'; readonly assetId: string }
+  | {
+      readonly mode: 'model';
+      readonly modelRef: string;
+      readonly instruction: string;
+      readonly parameters: SubjectImageParameters;
+    }
+);
+export interface SubjectImageTarget {
+  readonly subjectId: string;
+  readonly revision: number;
+  readonly projectRevision: number;
+  readonly requestId: string;
+  readonly parameters: ImageRequestParameters;
+  readonly history: ImageBusinessHistory;
+}
+export interface SubjectImageResult {
+  readonly subjectId: string;
+  readonly jobId: string | null;
+  readonly status: 'pending' | 'processing' | 'succeeded' | 'failed' | 'unknown' | 'conflicted';
+  readonly candidateIds: readonly string[];
+  readonly errorCode: string | null;
+}
+export interface SubjectImageTaskRow extends Omit<TaskRow, 'action' | 'input' | 'output'> {
+  readonly action: 'subject_image' | 'subject_edit';
+  readonly input: readonly SubjectImageTarget[];
+  readonly output: readonly SubjectImageResult[] | null;
+}
+export type AnyDramaTask = TaskRow | SubjectTaskRow | SubjectImageTaskRow;
+export type MaterialCheck = (ownerId: string, materialId: string) => Promise<void>;
+
+/** Explicit projection is the only public subject shape; private compiler fields stay server-side. */
+export function subjectView(row: SubjectRow) {
+  return {
+    id: row.id,
+    projectId: row.projectId,
+    kind: row.kind,
+    name: row.name,
+    description: row.description,
+    attributes: row.attributes,
+    displayPrompt: row.displayPrompt,
+    generationMode: row.generationMode,
+    voiceRef: row.voiceRef,
+    materialId: row.materialId,
+    revision: row.revision,
+    primaryCandidateId: row.primaryCandidateId,
+  };
+}

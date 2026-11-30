@@ -543,10 +543,18 @@ export class GenerationStore {
         mediaType: 'image',
         completedAt: utcISOString(),
         outputKind: edit ? 'edit' : 'generation',
-        displayPrompt: edit ? null : row.command.input.prompt,
+        displayPrompt: edit
+          ? null
+          : row.command.history === undefined
+            ? row.command.input.prompt
+            : row.command.history.displayPrompt,
         transcript: null,
-        sourceLabel: edit ? '图片编辑' : '生图',
-        sourceSnapshot: { name: edit ? '图片编辑' : '图片生成', modelId: row.command.input.model },
+        sourceLabel: row.command.history?.sourceLabel ?? (edit ? '图片编辑' : '生图'),
+        sourceSnapshot: row.command.history?.sourceSnapshot ?? {
+          name: edit ? '图片编辑' : '图片生成',
+          modelId: row.command.input.model,
+        },
+        ...(row.command.history === undefined ? {} : { context: row.command.history.context }),
         width: null,
         height: null,
         durationSeconds: null,

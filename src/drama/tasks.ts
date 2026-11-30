@@ -14,15 +14,18 @@ import type { ScriptStructure, TaskAction, TaskInput, TaskRow } from './script-c
 import { structureSpec } from './structure-spec.ts';
 import { planStructure } from './task-plan.ts';
 import { structureFitsBudget } from './structure-limits.ts';
+import type { AnyDramaTask, SubjectTaskRow } from './subject-contracts.ts';
 
 export const taskColumns = `id,owner_id AS "ownerId",project_id AS "projectId",request_id AS "requestId",base_revision AS "baseRevision",action,item_id AS "itemId",state,model_ref AS "modelRef",template_version AS "templateVersion",snapshot,input,output,observations,error_code AS "errorCode",settled_revision AS "settledRevision"`;
 export type DramaProviders = Pick<
   ProviderService,
   'selectChat' | 'resolveChat' | 'snapshotAccount' | 'openAccountSnapshot'
 >;
-export type ClaimedTask = TaskRow & { readonly credential: AccountCredentialSnapshot };
+export type ClaimedTask = (TaskRow | SubjectTaskRow) & {
+  readonly credential: AccountCredentialSnapshot;
+};
 
-export function taskView(row: TaskRow) {
+export function taskView(row: AnyDramaTask) {
   return {
     id: row.id,
     projectId: row.projectId,
@@ -33,7 +36,19 @@ export function taskView(row: TaskRow) {
     state: row.state,
     modelRef: row.modelRef,
     templateVersion: row.templateVersion,
-    output: row.output,
+    output:
+      row.action === 'subject_extract' || row.action === 'subject_fields'
+        ? (row.output?.map(
+            ({ kind, name, description, attributes, displayPrompt, episodeIds }) => ({
+              kind,
+              name,
+              description,
+              attributes,
+              displayPrompt,
+              episodeIds,
+            }),
+          ) ?? null)
+        : row.output,
     observations: row.observations,
     errorCode: row.errorCode,
     settledRevision: row.settledRevision,
@@ -137,7 +152,7 @@ export class DramaTaskStore {
     const { db } = this.workspace;
     await db.project(db.pool, ownerId, projectId);
     const row = (
-      await db.pool.query<TaskRow>(
+      await db.pool.query<AnyDramaTask>(
         `SELECT ${taskColumns} FROM mio_drama_tasks WHERE owner_id=$1 AND project_id=$2 AND id=$3`,
         [ownerId, projectId, taskId],
       )
@@ -146,7 +161,10 @@ export class DramaTaskStore {
     return taskView(row);
   }
 
-  async observe(task: TaskRow, observation: ModelObservation): Promise<void> {
+  async observe(
+    task: Pick<TaskRow, 'ownerId' | 'id'>,
+    observation: ModelObservation,
+  ): Promise<void> {
     await this.workspace.db.pool.query(
       `UPDATE mio_drama_tasks SET observations=observations || $3::jsonb WHERE owner_id=$1 AND id=$2`,
       [task.ownerId, task.id, JSON.stringify([observation])],

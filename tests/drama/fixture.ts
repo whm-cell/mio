@@ -23,22 +23,59 @@ import { makeChatRouteFixture } from '../providers/fixtures/onelink-routes-fixtu
 import { kernelRuntime, ScriptedModel } from '../support/kernel-runtime.ts';
 import { conversationSchemaSQL } from '../../src/conversations/schema.ts';
 import { protocolResponse } from '../onelink/fixture.ts';
+import * as Generations from '../../src/generations/image/service.ts';
+import { generationSchemaSQL } from '../../src/generations/schema.ts';
+import { materialSchemaSQL } from '../../src/materials/schema.ts';
+import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
+import sharp from 'sharp';
+import { createHash } from 'node:crypto';
 
 /** Real plugin, auth, media PostgreSQL and HTTP; COS/provider transports are counted substitutes. */
-export async function dramaFixture(options: { dialogue?: boolean } = {}) {
+export async function dramaFixture(
+  options: { dialogue?: boolean; images?: boolean; materials?: boolean } = {},
+) {
   const database = await authDatabase();
   const pool = new Pool({ connectionString: database.url });
+  const imageRoot = options.images ? await mkdtemp(join(tmpdir(), 'mio-drama-images-')) : undefined;
+  const stored = new Map<string, { bytes: Buffer; etag: string; sha256: string }>();
+  const imageBytes = options.images
+    ? await sharp({ create: { width: 3, height: 2, channels: 4, background: '#7799bb' } })
+        .png()
+        .toBuffer()
+    : undefined;
+  const imageTransport = vi
+    .fn<typeof fetch>()
+    .mockImplementation(async () =>
+      Response.json({ data: [{ b64_json: imageBytes!.toString('base64') }] }),
+    );
   const root = options.dialogue ? await mkdtemp(join(tmpdir(), 'mio-drama-dialogue-')) : undefined;
   const ctx = root === undefined ? new Context() : await kernelRuntime(root, new ScriptedModel([]));
   let plugin: ReturnType<Context['plugin']> | undefined;
+  let images: Generations.GenerationService | undefined;
   const objects = {
     uploadUrl: vi.fn(() => {
       throw new Error('unexpected upload');
     }),
     originalUrl: vi.fn((key: string) => `https://cos.invalid/${key}?inline`),
     downloadUrl: vi.fn((key: string) => `https://cos.invalid/${key}?attachment`),
-    head: vi.fn(async () => {
-      throw new Error('unexpected object read');
+    head: vi.fn(async (key: string) => {
+      const object = stored.get(key);
+      if (object === undefined) throw new Error('unexpected object read');
+      return { size: object.bytes.length, etag: object.etag, sha256: object.sha256 };
+    }),
+    readImage: vi.fn(async (key: string) => {
+      const object = stored.get(key);
+      if (object === undefined) throw new Error('unexpected object read');
+      return object.bytes;
+    }),
+    putImage: vi.fn<
+      NonNullable<Parameters<typeof Generations.createGenerationService>[1]['putImage']>
+    >(async (key, input, format, sha256) => {
+      const bytes = Buffer.from(input);
+      const etag = `fixture-${stored.size}`;
+      expect(createHash('sha256').update(bytes).digest('hex')).toBe(sha256);
+      stored.set(key, { bytes, etag, sha256 });
+      return { key, sizeBytes: bytes.length, sha256, etag, contentType: `image/${format}` };
     }),
     copy: vi.fn(async () => {
       throw new Error('unexpected physical copy');
@@ -56,6 +93,7 @@ export async function dramaFixture(options: { dialogue?: boolean } = {}) {
       await pool.end();
       await database.close();
       if (root !== undefined) await rm(root, { recursive: true, force: true });
+      if (imageRoot !== undefined) await rm(imageRoot, { recursive: true, force: true });
     }
   };
   try {
@@ -104,6 +142,24 @@ export async function dramaFixture(options: { dialogue?: boolean } = {}) {
       expect(result.status, result.stdout + result.stderr).toBe(0);
     }
     await pool.query(providerSchemaSQL);
+    if (imageRoot !== undefined) {
+      await pool.query(generationSchemaSQL);
+      vi.stubEnv('MIO_GENERATIONS_ENABLED', 'true');
+      vi.stubEnv('MIO_GENERATIONS_DATA_DIR', imageRoot);
+      const createImages = Generations.createGenerationService;
+      vi.spyOn(Generations, 'createGenerationService').mockImplementation(
+        async (store, storage, config, provider) => {
+          images = await createImages(store, storage, config, provider, {
+            transport: imageTransport,
+          });
+          return images;
+        },
+      );
+    }
+    if (options.materials) {
+      await pool.query(materialSchemaSQL);
+      vi.stubEnv('MIO_MATERIALS_ENABLED', 'true');
+    }
     if (options.dialogue) {
       await pool.query(conversationSchemaSQL);
       vi.stubEnv('MIO_CONVERSATIONS_DATABASE_URL', database.url);
@@ -223,7 +279,11 @@ export async function dramaFixture(options: { dialogue?: boolean } = {}) {
       );
       try {
         const actor = { userId: ownerId, sessionId: 'voice-setup' };
-        await service.save(actor, 0, 'synthetic-drama-key');
+        if (
+          !(await pool.query('SELECT id FROM mio_provider_configs WHERE owner_id=$1', [ownerId]))
+            .rowCount
+        )
+          await service.save(actor, 0, 'synthetic-drama-key');
         await service.discover(actor);
         await store.importRoutes([
           makeAudioRouteFixture(modelId),
@@ -247,6 +307,44 @@ export async function dramaFixture(options: { dialogue?: boolean } = {}) {
       }
     }
     return {
+      imageTransport,
+      stored,
+      async imageModel(ownerId = owner.userId) {
+        const store = await createProviderStore(providerConfig);
+        const service = createProviders(store, providerConfig, async () =>
+          Response.json({ data: [{ id: 'gpt-image-2' }] }),
+        );
+        try {
+          const actor = { userId: ownerId, sessionId: 'image-setup' };
+          const current = (
+            await pool.query<{ revision: number }>(
+              'SELECT revision FROM mio_provider_configs WHERE owner_id=$1',
+              [ownerId],
+            )
+          ).rows[0];
+          if (current === undefined) await service.save(actor, 0, 'synthetic-drama-key');
+          await service.discover(actor);
+          await store.importRoutes([findFixtureRoute('gpt-image-2', 'image.generate')]);
+          return (await service.catalog(actor, 'image')).items[0]!.modelRef;
+        } finally {
+          await service.close();
+        }
+      },
+      async material(ownerId = owner.userId, state = 'active') {
+        const groupId = randomUUID(),
+          id = randomUUID();
+        await pool.query(
+          `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,upstream_group_id,group_type,name,auth_status,state)
+          VALUES($1,$2,'onelink',$3,'onelink-volc-ark',$4,'aigc','fixture','not_applicable','ready')`,
+          [groupId, ownerId, randomUUID(), randomUUID()],
+        );
+        await pool.query(
+          `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,asset_type,name,state,registration_credential_version,upstream_asset_id)
+          VALUES($1,$2,'onelink',$3,'image','fixture',$4,1,$5)`,
+          [id, ownerId, groupId, state, 'private-supplier-' + id],
+        );
+        return id;
+      },
       modelRequests,
       modelResponses,
       async chat(ownerId = owner.userId, contextWindow = 32768) {
@@ -257,12 +355,18 @@ export async function dramaFixture(options: { dialogue?: boolean } = {}) {
         );
         try {
           const actor = { userId: ownerId, sessionId: 'chat-setup' };
-          await service.save(actor, 0, 'synthetic-drama-key');
+          if (
+            !(await pool.query('SELECT id FROM mio_provider_configs WHERE owner_id=$1', [ownerId]))
+              .rowCount
+          )
+            await service.save(actor, 0, 'synthetic-drama-key');
           await service.discover(actor);
           await store.importRoutes([
             makeChatRouteFixture(modelId, 'openai', { maxOutputTokens: 2048, contextWindow }),
           ]);
-          const model = (await service.catalog(actor, 'chat')).items[0]!;
+          const model = (await service.catalog(actor, 'chat')).items.find(
+            (item) => item.modelId === modelId,
+          )!;
           return { modelRef: model.modelRef, modelId, actor };
         } finally {
           await service.close();
@@ -278,6 +382,9 @@ export async function dramaFixture(options: { dialogue?: boolean } = {}) {
       },
       get dramaStore() {
         return dramaStore;
+      },
+      get images() {
+        return images!;
       },
       database,
       voice,

@@ -93,13 +93,14 @@ export class DramaDatabase {
     ).rows[0]!;
   }
 
-  async style(client: PoolClient, ownerId: string, visualStyle: string): Promise<void> {
-    if (!visualStyle.startsWith('custom:')) return;
-    const style = await client.query(
-      'SELECT 1 FROM mio_visual_styles WHERE owner_id=$1 AND id=$2',
+  async style(client: PoolClient, ownerId: string, visualStyle: string): Promise<string> {
+    if (!visualStyle.startsWith('custom:')) return visualStyle;
+    const style = await client.query<{ profile: string }>(
+      'SELECT profile FROM mio_visual_styles WHERE owner_id=$1 AND id=$2',
       [ownerId, visualStyle.slice(7)],
     );
     if (!style.rowCount) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STYLE_NOT_FOUND');
+    return style.rows[0]!.profile;
   }
 }
 

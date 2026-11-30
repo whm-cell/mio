@@ -32,6 +32,7 @@ export function syncDramaReferences(
   ownerId: string,
   projectId: string,
   references: readonly DramaReference[],
+  mediaType?: 'image',
 ): Promise<void> {
   const type = businessHolderType({ type: 'drama_project', id: projectId });
   return replaceAssetHolders(
@@ -42,6 +43,7 @@ export function syncDramaReferences(
       id: positionId(reference.position),
       assetIds: reference.assetIds,
     })),
+    mediaType,
   );
 }
 

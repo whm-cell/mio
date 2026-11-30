@@ -7,6 +7,8 @@ import { checkRevision, episodeColumns } from './database.ts';
 import { insertProject } from './projects.ts';
 import { ScriptWorkspace } from './script-workspace.ts';
 import type { StructureRow } from './script-contracts.ts';
+import { snapshotSubjects, restoreSubjects } from './subject-copy.ts';
+import type { SubjectCopySnapshot } from './subject-copy.ts';
 import {
   businessAssetReferences,
   businessHolderType,
@@ -41,8 +43,30 @@ export class CopyStore {
           type: 'drama_project',
           id: projectId,
         });
-        const snapshot: CopySnapshot & { readonly structure: StructureRow | null } = {
+        const subjects = await snapshotSubjects(client, projectId, targetId, episodeIds);
+        const copiedReferences = references
+          .filter((reference) => !reference.positionId.startsWith('subject/'))
+          .map((reference) => {
+            const parts = reference.positionId.split('/');
+            if (parts[0] === 'episode') parts[1] = episodeIds.get(parts[1]!)!;
+            return { ...reference, positionId: parts.join('/') };
+          });
+        for (const candidate of subjects.candidates)
+          copiedReferences.push({
+            positionId: `subject/${candidate.subjectId}`,
+            assetId: candidate.assetId,
+          });
+        for (const reference of subjects.references)
+          copiedReferences.push({
+            positionId: `subject/${reference.subjectId}`,
+            assetId: reference.assetId,
+          });
+        const snapshot: CopySnapshot & {
+          readonly structure: StructureRow | null;
+          readonly subjects: SubjectCopySnapshot;
+        } = {
           structure,
+          subjects,
           project: { ...project, id: targetId, name: input.name ?? project.name },
           workspace,
           episodes: episodes.map((episode) => ({
@@ -50,11 +74,7 @@ export class CopyStore {
             id: episodeIds.get(episode.id)!,
             projectId: targetId,
           })),
-          references: references.map((reference) => {
-            const parts = reference.positionId.split('/');
-            if (parts[0] === 'episode') parts[1] = episodeIds.get(parts[1]!)!;
-            return { ...reference, positionId: parts.join('/') };
-          }),
+          references: copiedReferences,
         };
         // Reserve the frozen media now: editing the source before the worker runs cannot orphan it.
         const holds = new Map<string, string[]>();
@@ -108,7 +128,10 @@ export class CopyStore {
       const row = (
         await client.query<
           OperationRow & {
-            snapshot: CopySnapshot & { readonly structure?: StructureRow | null };
+            snapshot: CopySnapshot & {
+              readonly structure?: StructureRow | null;
+              readonly subjects?: SubjectCopySnapshot;
+            };
             sourceId: string;
           }
         >(
@@ -173,6 +196,8 @@ export class CopyStore {
         FROM jsonb_to_recordset($3::jsonb) AS e(id uuid,"episodeNumber" integer,title text,summary text,text text,"itemId" uuid,status text)`,
           [ownerId, row.projectId, JSON.stringify(snapshot.episodes)],
         );
+      if (snapshot.subjects !== undefined)
+        await restoreSubjects(client, ownerId, row.projectId, snapshot.subjects);
       await client.query(
         "UPDATE mio_drama_operations SET state='succeeded',snapshot='{}' WHERE id=$1",
         [id],

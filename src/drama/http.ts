@@ -28,6 +28,21 @@ import type {
   TaskInput,
 } from './script-contracts.ts';
 import type { ProviderPrincipal } from '../providers/contracts.ts';
+import type {
+  CandidateEditInput,
+  CandidateInput,
+  ReferenceInput,
+  SubjectCreate,
+  SubjectFields,
+  SubjectPatch,
+  SubjectQuery,
+  SubjectExtractionInput,
+  SubjectFieldsInput,
+  SubjectGenerationInput,
+  SubjectBatchGenerationInput,
+  SubjectImageParameters,
+} from './subject-contracts.ts';
+import type { HistoryQuery, HistoryCursor } from '../asset-library/contracts.ts';
 
 function invalid(): never {
   throw new RequestBodyError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
@@ -118,12 +133,12 @@ function patchProject(body: Record<string, unknown>): ProjectPatch {
   if (Object.keys(body).length < 2) invalid();
   return { baseRevision: revision(body.baseRevision), ...projectFields(body) };
 }
-function copyInput(body: Record<string, unknown>): CopyInput {
+function copyInput(body: Record<string, unknown>, nameLimit = 50): CopyInput {
   keys(body, ['requestId', 'baseRevision', 'name']);
   return {
     requestId: uuid(body.requestId),
     baseRevision: revision(body.baseRevision),
-    ...(body.name === undefined ? {} : { name: text(body.name, 50, true) }),
+    ...(body.name === undefined ? {} : { name: text(body.name, nameLimit, true) }),
   };
 }
 function episodeNumber(value: unknown): number {
@@ -364,6 +379,245 @@ function queryInput(params: URLSearchParams, ownerId: string): ProjectQuery {
   };
 }
 
+function uuidList(value: unknown, max: number, allowEmpty = true): readonly string[] {
+  if (!Array.isArray(value) || value.length > max || (!allowEmpty && value.length === 0)) invalid();
+  const ids = value.map(uuid);
+  if (new Set(ids).size !== ids.length) invalid();
+  return ids;
+}
+function attributes(value: unknown): Readonly<Record<string, string>> {
+  const fields = object(value);
+  if (Object.keys(fields).length > 32) invalid();
+  return Object.fromEntries(
+    Object.entries(fields).map(([key, value]) => [text(key, 50, true), text(value, 1000)]),
+  );
+}
+const subjectKeys = [
+  'name',
+  'description',
+  'attributes',
+  'displayPrompt',
+  'generationMode',
+  'voiceRef',
+  'materialId',
+];
+function subjectFields(
+  body: Record<string, unknown>,
+): Readonly<Partial<Omit<SubjectFields, 'kind'>>> {
+  return {
+    ...(body.name === undefined ? {} : { name: text(body.name, 100, true) }),
+    ...(body.description === undefined ? {} : { description: text(body.description, 3000) }),
+    ...(body.attributes === undefined ? {} : { attributes: attributes(body.attributes) }),
+    ...(body.displayPrompt === undefined ? {} : { displayPrompt: text(body.displayPrompt, 3000) }),
+    ...(body.generationMode === undefined
+      ? {}
+      : { generationMode: choice(body.generationMode, ['single', 'three_view']) }),
+    ...(body.voiceRef === undefined
+      ? {}
+      : { voiceRef: body.voiceRef === null ? null : uuid(body.voiceRef) }),
+    ...(body.materialId === undefined
+      ? {}
+      : { materialId: body.materialId === null ? null : uuid(body.materialId) }),
+  };
+}
+function createSubject(body: Record<string, unknown>): SubjectCreate {
+  keys(body, ['requestId', 'kind', ...subjectKeys]);
+  const fields = subjectFields(body);
+  if (fields.name === undefined) invalid();
+  const kind = choice(body.kind, ['character', 'scene', 'prop']);
+  if (kind !== 'character' && (fields.voiceRef != null || fields.materialId != null)) invalid();
+  return {
+    requestId: uuid(body.requestId),
+    kind,
+    name: fields.name,
+    description: fields.description ?? '',
+    attributes: fields.attributes ?? {},
+    displayPrompt: fields.displayPrompt ?? '',
+    generationMode: fields.generationMode ?? 'single',
+    voiceRef: fields.voiceRef ?? null,
+    materialId: fields.materialId ?? null,
+  };
+}
+function patchSubject(body: Record<string, unknown>): SubjectPatch {
+  keys(body, ['baseRevision', ...subjectKeys]);
+  if (Object.keys(body).length < 2) invalid();
+  return { baseRevision: revision(body.baseRevision), ...subjectFields(body) };
+}
+function subjectQuery(params: URLSearchParams): SubjectQuery {
+  if (
+    [...params.keys()].some(
+      (key) => !['kind', 'episodeId'].includes(key) || params.getAll(key).length !== 1,
+    )
+  )
+    throw new HttpError(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
+  return {
+    kind: params.has('kind')
+      ? choice(params.get('kind'), ['character', 'scene', 'prop'] as const)
+      : null,
+    episodeId: params.has('episodeId') ? uuid(params.get('episodeId')) : null,
+  };
+}
+function candidateInput(body: Record<string, unknown>): CandidateInput {
+  keys(body, ['requestId', 'baseRevision', 'assetId', 'source']);
+  return {
+    ...revisionInput(body),
+    assetId: uuid(body.assetId),
+    source: choice(body.source, ['project_upload', 'library_selected']),
+  };
+}
+function referenceInput(body: Record<string, unknown>): ReferenceInput {
+  keys(body, ['baseRevision', 'assetIds', 'primaryAssetId']);
+  const assetIds = uuidList(body.assetIds, 54);
+  const primaryAssetId =
+    body.primaryAssetId === undefined || body.primaryAssetId === null
+      ? null
+      : uuid(body.primaryAssetId);
+  if (primaryAssetId !== null && !assetIds.includes(primaryAssetId)) invalid();
+  return { baseRevision: revision(body.baseRevision), assetIds, primaryAssetId };
+}
+function extractSubjectsInput(body: Record<string, unknown>): SubjectExtractionInput {
+  keys(body, ['requestId', 'sourceRevision', 'episodeIds', 'modelRef']);
+  return {
+    requestId: uuid(body.requestId),
+    sourceRevision: revision(body.sourceRevision),
+    episodeIds: uuidList(body.episodeIds, 10, false),
+    modelRef: text(body.modelRef, 512, true),
+  };
+}
+function fieldsInput(body: Record<string, unknown>): SubjectFieldsInput {
+  keys(body, ['requestId', 'baseRevision', 'modelRef']);
+  return { ...revisionInput(body), modelRef: text(body.modelRef, 512, true) };
+}
+function imageParameters(value: unknown): SubjectImageParameters {
+  const fields = value === undefined ? {} : object(value);
+  keys(fields, [
+    'async',
+    'maskAssetId',
+    'n',
+    'background',
+    'moderation',
+    'quality',
+    'size',
+    'aspect_ratio',
+    'output_format',
+    'output_compression',
+    'user',
+  ]);
+  const strings = ['size', 'aspect_ratio', 'user'] as const;
+  const parsed: { -readonly [K in keyof SubjectImageParameters]: SubjectImageParameters[K] } = {};
+  for (const key of strings) if (fields[key] !== undefined) parsed[key] = text(fields[key], 1000);
+  if (fields.background !== undefined)
+    parsed.background = choice(fields.background, ['transparent', 'opaque', 'auto']);
+  if (fields.moderation !== undefined)
+    parsed.moderation = choice(fields.moderation, ['low', 'auto']);
+  if (fields.quality !== undefined)
+    parsed.quality = choice(fields.quality, ['high', 'medium', 'low', 'auto']);
+  if (fields.output_format !== undefined)
+    parsed.output_format = choice(fields.output_format, ['png', 'jpeg', 'webp']);
+  for (const key of ['n', 'output_compression'] as const)
+    if (fields[key] !== undefined) {
+      if (typeof fields[key] !== 'number' || !Number.isFinite(fields[key])) invalid();
+      parsed[key] = fields[key];
+    }
+  if (fields.async !== undefined) {
+    if (typeof fields.async !== 'boolean') invalid();
+    parsed.async = fields.async;
+  }
+  if (fields.maskAssetId !== undefined) parsed.maskAssetId = uuid(fields.maskAssetId);
+  return parsed;
+}
+function subjectGeneration(
+  body: Record<string, unknown>,
+  batch: boolean,
+): SubjectGenerationInput | SubjectBatchGenerationInput {
+  keys(body, [
+    'requestId',
+    'baseRevision',
+    'modelRef',
+    'generationMode',
+    'parameters',
+    ...(batch ? ['subjectIds', 'onlyWithoutPrimary'] : []),
+  ]);
+  const common: SubjectGenerationInput = {
+    ...revisionInput(body),
+    modelRef: text(body.modelRef, 512, true),
+    ...(body.generationMode === undefined
+      ? {}
+      : { generationMode: choice(body.generationMode, ['single', 'three_view']) }),
+    parameters: imageParameters(body.parameters),
+  };
+  if (!batch) return common;
+  if (body.onlyWithoutPrimary !== undefined && typeof body.onlyWithoutPrimary !== 'boolean')
+    invalid();
+  return {
+    ...common,
+    subjectIds: body.subjectIds === undefined ? null : uuidList(body.subjectIds, 54),
+    onlyWithoutPrimary: body.onlyWithoutPrimary === true,
+  };
+}
+function candidateEdit(body: Record<string, unknown>): CandidateEditInput {
+  const mode = choice(body.mode, ['uploaded', 'model']);
+  keys(body, [
+    'requestId',
+    'baseRevision',
+    'candidateId',
+    'mode',
+    ...(mode === 'uploaded' ? ['assetId'] : ['modelRef', 'instruction', 'parameters']),
+  ]);
+  const common = { ...revisionInput(body), candidateId: uuid(body.candidateId) };
+  return mode === 'uploaded'
+    ? { ...common, mode, assetId: uuid(body.assetId) }
+    : {
+        ...common,
+        mode,
+        modelRef: text(body.modelRef, 512, true),
+        instruction: text(body.instruction, 8000, true),
+        parameters: imageParameters(body.parameters),
+      };
+}
+function subjectHistoryQuery(params: URLSearchParams, ownerId: string): HistoryQuery {
+  const fail = (): never => {
+    throw new HttpError(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
+  };
+  if (
+    [...params.keys()].some(
+      (key) => !['limit', 'cursor'].includes(key) || params.getAll(key).length !== 1,
+    )
+  )
+    fail();
+  const limit = params.get('limit');
+  if (limit !== null && !/^(?:[1-9]|[1-9][0-9]|100)$/.test(limit)) fail();
+  const raw = params.get('cursor');
+  let cursor: HistoryCursor | null = null;
+  if (raw !== null) {
+    try {
+      if (raw.length > 1024 || !/^[\w-]+$/.test(raw)) return fail();
+      const bytes = Buffer.from(raw, 'base64url');
+      if (bytes.toString('base64url') !== raw) return fail();
+      const parsed: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+      const value = object(parsed);
+      if (
+        Object.keys(value).length !== 4 ||
+        value.ownerId !== ownerId ||
+        value.mediaType !== 'image' ||
+        typeof value.historySeq !== 'string' ||
+        !/^[1-9][0-9]{0,18}$/.test(value.historySeq) ||
+        BigInt(value.historySeq) > 9223372036854775807n ||
+        (value.completedAt !== null &&
+          (typeof value.completedAt !== 'string' ||
+            !/^(?!0000)\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.test(value.completedAt) ||
+            new Date(value.completedAt).toISOString() !==
+              value.completedAt.replace(/(\.\d{3})\d{3}Z$/, '$1Z')))
+      )
+        return fail();
+      cursor = value as unknown as HistoryCursor;
+    } catch {
+      return fail();
+    }
+  }
+  return { mediaType: 'image', limit: limit === null ? 20 : Number(limit), cursor };
+}
+
 type Kind =
   | 'projects'
   | 'project'
@@ -388,6 +642,20 @@ type Kind =
   | 'restore'
   | 'dialogue'
   | 'adoptions'
+  | 'subjects'
+  | 'subject'
+  | 'subject-copies'
+  | 'episode-subjects'
+  | 'subject-candidates'
+  | 'subject-candidate'
+  | 'subject-primary'
+  | 'subject-references'
+  | 'subject-fields'
+  | 'subject-extract'
+  | 'subject-generations'
+  | 'subject-batch'
+  | 'subject-edits'
+  | 'subject-history'
   | 'task';
 interface Route {
   readonly kind: Kind;
@@ -396,6 +664,49 @@ interface Route {
   readonly childId?: string;
 }
 function route(path: string): Route | undefined {
+  const subjectRoute = path.match(
+    /^\/api\/v1\/drama-subjects\/([^/]+)(?:\/(copies|extract-fields|candidates|primary|references|generations|candidate-edits|generation-history)(?:\/([^/]+))?)?$/,
+  );
+  if (subjectRoute?.[1] && isUuidV4(subjectRoute[1])) {
+    const id = subjectRoute[1];
+    const childId = subjectRoute[3];
+    if (childId !== undefined)
+      return subjectRoute[2] === 'candidates' && isUuidV4(childId)
+        ? { kind: 'subject-candidate', id, childId, methods: ['DELETE'] }
+        : undefined;
+    const kinds: Readonly<Record<string, { kind: Kind; methods: readonly string[] }>> = {
+      copies: { kind: 'subject-copies', methods: ['POST'] },
+      'extract-fields': { kind: 'subject-fields', methods: ['POST'] },
+      candidates: { kind: 'subject-candidates', methods: ['GET', 'POST'] },
+      primary: { kind: 'subject-primary', methods: ['PUT', 'DELETE'] },
+      references: { kind: 'subject-references', methods: ['PUT'] },
+      generations: { kind: 'subject-generations', methods: ['POST'] },
+      'candidate-edits': { kind: 'subject-edits', methods: ['POST'] },
+      'generation-history': { kind: 'subject-history', methods: ['GET'] },
+    };
+    return subjectRoute[2] === undefined
+      ? { kind: 'subject', id, methods: ['GET', 'PATCH', 'DELETE'] }
+      : { ...kinds[subjectRoute[2]]!, id };
+  }
+  const subjects = path.match(
+    /^\/api\/v1\/(drama-projects|drama-episodes)\/([^/]+)\/(subjects|subject-generations|script\/extract-subjects)$/,
+  );
+  if (subjects?.[2] && isUuidV4(subjects[2])) {
+    if (subjects[1] === 'drama-episodes')
+      return subjects[3] === 'subjects'
+        ? { kind: 'episode-subjects', id: subjects[2], methods: ['PUT'] }
+        : undefined;
+    return {
+      id: subjects[2],
+      kind:
+        subjects[3] === 'subjects'
+          ? 'subjects'
+          : subjects[3] === 'subject-generations'
+            ? 'subject-batch'
+            : 'subject-extract',
+      methods: subjects[3] === 'subjects' ? ['GET', 'POST'] : ['POST'],
+    };
+  }
   const nested = path.match(
     /^\/api\/v1\/drama-projects\/([^/]+)\/(script(?:\/.*)?|tasks\/([^/]+))$/,
   );
@@ -465,6 +776,58 @@ async function dispatch(
 ): Promise<unknown> {
   const id = selected.id;
   switch (selected.kind) {
+    case 'subjects':
+      if (method === 'GET')
+        return service.run((store) =>
+          store.subjects.list(ownerId, id, subjectQuery(url.searchParams)),
+        );
+      return service.run((store) => store.subjects.create(ownerId, id, createSubject(body)));
+    case 'subject':
+      if (method === 'GET') return service.run((store) => store.subjects.get(ownerId, id));
+      if (method === 'PATCH')
+        return service.run((store) => store.subjects.patch(ownerId, id, patchSubject(body)));
+      return service.run((store) => store.subjects.remove(ownerId, id, deleteInput(body)));
+    case 'subject-copies':
+      return service.run((store) => store.subjects.copy(ownerId, id, copyInput(body, 100)));
+    case 'episode-subjects': {
+      keys(body, ['baseRevision', 'subjectIds']);
+      const baseRevision = revision(body.baseRevision);
+      const subjectIds = uuidList(body.subjectIds, 54);
+      return service.run((store) =>
+        store.subjects.replaceEpisode(ownerId, id, baseRevision, subjectIds),
+      );
+    }
+    case 'subject-candidates':
+      if (method === 'GET') return service.run((store) => store.subjectMedia.list(ownerId, id));
+      return service.run((store) => store.subjectMedia.add(ownerId, id, candidateInput(body)));
+    case 'subject-candidate':
+      return service.run((store) =>
+        store.subjectMedia.remove(ownerId, id, selected.childId!, deleteInput(body)),
+      );
+    case 'subject-primary': {
+      keys(body, method === 'PUT' ? ['baseRevision', 'candidateId'] : ['baseRevision']);
+      const baseRevision = revision(body.baseRevision);
+      const candidateId = method === 'PUT' ? uuid(body.candidateId) : null;
+      return service.run((store) =>
+        store.subjectMedia.primary(ownerId, id, candidateId, baseRevision),
+      );
+    }
+    case 'subject-references':
+      return service.run((store) =>
+        store.subjectMedia.references(ownerId, id, referenceInput(body)),
+      );
+    case 'subject-extract':
+      return service.createSubjectTask(actor, id, 'subject_extract', extractSubjectsInput(body));
+    case 'subject-fields':
+      return service.createSubjectTask(actor, id, 'subject_fields', fieldsInput(body));
+    case 'subject-generations':
+      return service.generateSubjects(actor, id, subjectGeneration(body, false));
+    case 'subject-batch':
+      return service.generateSubjects(actor, id, subjectGeneration(body, true));
+    case 'subject-edits':
+      return service.editCandidate(actor, id, candidateEdit(body));
+    case 'subject-history':
+      return service.subjectHistory(actor, id, subjectHistoryQuery(url.searchParams, ownerId));
     case 'workspace':
       return service.run((store) => store.scripts.get(ownerId, id));
     case 'workspace-text':
@@ -580,7 +943,12 @@ export function createDramaHandler(
         response.setHeader('allow', methods);
         return fail(HTTP_STATUS.METHOD_NOT_ALLOWED, 'METHOD_NOT_ALLOWED');
       }
-      if (!(selected.kind === 'projects' && method === 'GET') && url.search)
+      if (
+        !(
+          method === 'GET' && ['projects', 'subjects', 'subject-history'].includes(selected.kind)
+        ) &&
+        url.search
+      )
         return fail(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
       const writing = method !== 'GET';
       if (writing && origin === undefined) return fail(HTTP_STATUS.FORBIDDEN, 'ORIGIN_REQUIRED');
@@ -595,9 +963,16 @@ export function createDramaHandler(
       if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
       const result = await dispatch(service, selected, method, actor.userId, url, body, actor);
       const asyncTask =
-        selected.kind === 'confirm' ||
-        selected.kind === 'resplit' ||
-        selected.kind === 'regenerate';
+        [
+          'confirm',
+          'resplit',
+          'regenerate',
+          'subject-extract',
+          'subject-fields',
+          'subject-generations',
+          'subject-batch',
+        ].includes(selected.kind) ||
+        (selected.kind === 'subject-edits' && body.mode === 'model');
       const status =
         selected.kind === 'copies' || asyncTask
           ? HTTP_STATUS.ACCEPTED
@@ -616,6 +991,8 @@ export function createDramaHandler(
         pg.constraint === 'mio_drama_episodes_project_id_episode_number_key'
       )
         return fail(HTTP_STATUS.CONFLICT, 'EPISODE_NUMBER_CONFLICT');
+      if (pg.code === '23505' && pg.constraint === 'mio_drama_subjects_project_id_kind_name_key')
+        return fail(HTTP_STATUS.CONFLICT, 'SUBJECT_NAME_CONFLICT');
       if (pg.code === 'P0001' && pg.message === 'ACCOUNT_DELETED')
         return fail(HTTP_STATUS.FORBIDDEN, 'ACCOUNT_DELETED');
       return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'DRAMA_UNAVAILABLE');

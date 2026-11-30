@@ -8,7 +8,7 @@ import type {
 } from '../conversations/project-context.ts';
 import { DramaError } from './contracts.ts';
 import type { EpisodeRow, ProjectRow } from './contracts.ts';
-import type { AdoptionInput, StructureRow } from './script-contracts.ts';
+import type { AdoptionInput, StructureRow, StructureSubject } from './script-contracts.ts';
 import { episodeColumns, workspaceColumns } from './database.ts';
 import type { ScriptWorkspace } from './script-workspace.ts';
 import { editable } from './script-workspace.ts';
@@ -20,6 +20,7 @@ function snapshot(
   project: ProjectRow,
   structure: StructureRow | null,
   episodes: readonly EpisodeRow[],
+  subjects: readonly StructureSubject[],
 ): ConversationProjectSnapshot {
   const data = structure?.data ?? null;
   return {
@@ -46,8 +47,8 @@ function snapshot(
       aspectRatio: project.aspectRatio,
       setting: data?.worldbuilding ?? '',
     }),
-    characters: (data?.subjects ?? []).map(({ kind, name, description }) =>
-      JSON.stringify({ kind, name, description }),
+    characters: (subjects.length === 0 ? (data?.subjects ?? []) : subjects).map(
+      ({ kind, name, description }) => JSON.stringify({ kind, name, description }),
     ),
   };
 }
@@ -70,15 +71,23 @@ export class DramaDialogue {
       )
     ).rows[0];
     if (!linked) return null;
-    const [project, structure, episodes] = await Promise.all([
+    const [project, structure, episodes, subjects] = await Promise.all([
       db.project(db.pool, ownerId, linked.projectId),
       this.workspace.structure(db.pool, linked.projectId),
       db.pool.query<EpisodeRow>(
         `SELECT ${episodeColumns} FROM mio_drama_episodes WHERE project_id=$1 ORDER BY episode_number,id`,
         [linked.projectId],
       ),
+      db.pool.query<StructureSubject>(
+        'SELECT kind,name,description FROM mio_drama_subjects WHERE project_id=$1 ORDER BY kind,name,id',
+        [linked.projectId],
+      ),
     ]);
-    return { ownerId, conversationId, snapshot: snapshot(project, structure, episodes.rows) };
+    return {
+      ownerId,
+      conversationId,
+      snapshot: snapshot(project, structure, episodes.rows, subjects.rows),
+    };
   };
 
   bind(actor: Principal, projectId: string, conversations: DramaConversations, modelRef?: string) {
@@ -96,12 +105,18 @@ export class DramaDialogue {
           [projectId],
         )
       ).rows;
+      const subjects = (
+        await client.query<StructureSubject>(
+          'SELECT kind,name,description FROM mio_drama_subjects WHERE project_id=$1 ORDER BY kind,name,id',
+          [projectId],
+        )
+      ).rows;
       // Reuse the conversation boundary's serializer and exact 64 KiB check, not a second limit implementation.
       await loadConversationProjectContext(
         async () => ({
           ownerId: actor.userId,
           conversationId: projectId,
-          snapshot: snapshot(project, structure, episodes),
+          snapshot: snapshot(project, structure, episodes, subjects),
         }),
         { ownerId: actor.userId, conversationId: projectId, signal: new AbortController().signal },
       );

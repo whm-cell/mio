@@ -5,6 +5,7 @@ import type { DramaDatabase } from './database.ts';
 import { checkRevision, projectColumns, episodeColumns } from './database.ts';
 import type { EpisodeRow } from './contracts.ts';
 import { syncDramaReferences } from './references.ts';
+import type { SubjectKind } from './subject-contracts.ts';
 
 export class ProjectStore {
   private readonly db: DramaDatabase;
@@ -120,13 +121,34 @@ export class ProjectStore {
 
   async overview(ownerId: string, id: string) {
     const project = await this.get(ownerId, id);
-    const [workspace, episodes] = await Promise.all([
+    const [workspace, episodes, subjectRows] = await Promise.all([
       this.db.workspace(this.db.pool, id),
       this.db.pool.query<EpisodeRow>(
         `SELECT ${episodeColumns} FROM mio_drama_episodes WHERE project_id=$1 ORDER BY episode_number,id`,
         [id],
       ),
+      this.db.pool.query<{
+        id: string;
+        kind: SubjectKind;
+        name: string;
+        candidateId: string | null;
+        assetId: string | null;
+      }>(
+        `SELECT s.id,s.kind,s.name,s.primary_candidate_id AS "candidateId",c.asset_id AS "assetId"
+         FROM mio_drama_subjects s LEFT JOIN mio_drama_subject_candidates c ON c.id=s.primary_candidate_id
+         WHERE s.project_id=$1 ORDER BY s.kind,s.name,s.id`,
+        [id],
+      ),
     ]);
+    const subjects = {
+      character: { total: 0, finalized: 0 },
+      scene: { total: 0, finalized: 0 },
+      prop: { total: 0, finalized: 0 },
+    };
+    for (const subject of subjectRows.rows) {
+      subjects[subject.kind].total++;
+      if (subject.candidateId !== null) subjects[subject.kind].finalized++;
+    }
     return {
       project,
       script: {
@@ -143,12 +165,21 @@ export class ProjectStore {
         scripted: episodes.rows.filter((episode) => episode.status !== 'draft').length,
         edited: episodes.rows.filter((episode) => episode.status === 'edited').length,
       },
-      subjects: {
-        character: { total: 0, finalized: 0 },
-        scene: { total: 0, finalized: 0 },
-        prop: { total: 0, finalized: 0 },
+      subjects,
+      media: {
+        subjects: subjectRows.rows
+          .filter((subject) => subject.candidateId !== null)
+          .map((subject) => ({
+            subjectId: subject.id,
+            kind: subject.kind,
+            name: subject.name,
+            candidateId: subject.candidateId,
+            assetId: subject.assetId,
+          })),
+        shots: [],
+        audio: [],
+        films: [],
       },
-      media: { subjects: [], shots: [], audio: [], films: [] },
     };
   }
 }

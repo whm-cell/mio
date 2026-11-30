@@ -528,12 +528,17 @@ it('recovers running work as unknown without dispatch and serializes two competi
   );
   try {
     await entered.promise;
-    const peer = new DramaTaskRunner(f.dramaStore.tasks, f.ctx.mioPromptRuntime, {
-      selectChat: vi.fn(),
-      resolveChat: vi.fn(),
-      snapshotAccount: vi.fn(),
-      openAccountSnapshot: vi.fn(),
-    });
+    const peer = new DramaTaskRunner(
+      f.dramaStore.tasks,
+      f.ctx.mioPromptRuntime,
+      {
+        selectChat: vi.fn(),
+        resolveChat: vi.fn(),
+        snapshotAccount: vi.fn(),
+        openAccountSnapshot: vi.fn(),
+      },
+      f.dramaStore.subjectTasks,
+    );
     await peer.round();
     expect(f.modelRequests.length - before).toBe(1);
     expect(await json(await call(`${base(q.id)}/tasks/${pending.id}`))).toMatchObject({

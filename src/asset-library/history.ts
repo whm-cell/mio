@@ -1,7 +1,7 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { AssetLibraryError } from './contracts.ts';
-import type { HistoryRegistration, HistoryState, MediaType } from './contracts.ts';
+import type { HistoryContext, HistoryRegistration, HistoryState, MediaType } from './contracts.ts';
 import { assetNameDay, defaultAssetName } from './naming.ts';
 import { lockAssetOwner } from './references.ts';
 
@@ -96,6 +96,19 @@ export async function registerAssetHistory(
     [input.ownerId, input.assetId, row.id],
   );
   return { historyId: row.id, state: row.state };
+}
+
+/** Business deletion annotates history, never recycles or removes generated media. */
+export async function markHistorySourceDeleted(
+  client: PoolClient,
+  ownerId: string,
+  context: HistoryContext,
+): Promise<void> {
+  await client.query(
+    `UPDATE mio_asset_history SET source_deleted=true
+    WHERE owner_id=$1 AND project_id=$2 AND context_type=$3 AND context_id=$4`,
+    [ownerId, context.projectId, context.contextType, context.contextId],
+  );
 }
 
 /** Known media MIME mapping at production registration, not filename guessing. */

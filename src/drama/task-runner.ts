@@ -5,6 +5,10 @@ import { structureSpec } from './structure-spec.ts';
 import { structureFitsBudget } from './structure-limits.ts';
 import type { DramaTaskStore } from './tasks.ts';
 import type { ClaimedTask, DramaProviders } from './tasks.ts';
+import type { SubjectTaskStore, ClaimedSubjectTask } from './subject-tasks.ts';
+import { combineSubjects } from './subject-tasks.ts';
+import { subjectSpec } from './subject-spec.ts';
+import type { ExtractedSubject } from './subject-contracts.ts';
 
 const log = createLogger('app', 'drama');
 
@@ -40,17 +44,32 @@ function combine(parts: readonly ScriptStructure[]): ScriptStructure {
   };
 }
 
+function isSubjectTask(task: ClaimedTask): task is ClaimedSubjectTask {
+  return task.action === 'subject_extract' || task.action === 'subject_fields';
+}
+
 export class DramaTaskRunner {
   readonly store: DramaTaskStore;
   readonly runtime: PromptRuntime;
   readonly providers: DramaProviders;
-  constructor(store: DramaTaskStore, runtime: PromptRuntime, providers: DramaProviders) {
+  readonly subjects: SubjectTaskStore;
+  constructor(
+    store: DramaTaskStore,
+    runtime: PromptRuntime,
+    providers: DramaProviders,
+    subjects: SubjectTaskStore,
+  ) {
     this.store = store;
     this.runtime = runtime;
     this.providers = providers;
+    this.subjects = subjects;
   }
 
   private async execute(task: ClaimedTask): Promise<void> {
+    if (isSubjectTask(task)) {
+      await this.executeSubjects(task);
+      return;
+    }
     let apiKey: string;
     try {
       apiKey = this.providers.openAccountSnapshot(task.ownerId, task.credential);
@@ -94,11 +113,55 @@ export class DramaTaskRunner {
     await this.store.settle(task, 'succeeded', value, null);
   }
 
+  private async executeSubjects(task: ClaimedSubjectTask): Promise<void> {
+    let apiKey: string;
+    try {
+      apiKey = this.providers.openAccountSnapshot(task.ownerId, task.credential);
+    } catch {
+      await this.subjects.settle(task, 'failed', null, 'PROVIDER_CREDENTIAL_UNAVAILABLE');
+      return;
+    }
+    const output: (readonly ExtractedSubject[])[] = [];
+    try {
+      for (const [index, input] of task.input.chunks.entries()) {
+        const result = await this.runtime.executeStructuredPrompt({
+          ownerId: task.ownerId,
+          snapshot: { ...task.snapshot, apiKey },
+          signal: new AbortController().signal,
+          evidence: `${task.id}:${task.requestId}:${index}`,
+          spec: subjectSpec(task.action),
+          input,
+          observe: (observation) => this.store.observe(task, observation),
+        });
+        if (result.status !== 'succeeded') {
+          await this.subjects.settle(
+            task,
+            result.status === 'unknown' ? 'unknown' : 'failed',
+            null,
+            result.status === 'cancelled' ? 'CANCELLED' : result.error,
+          );
+          return;
+        }
+        output.push(result.value);
+      }
+    } catch {
+      await this.subjects.settle(task, 'unknown', null, 'EXECUTION_INTERRUPTED');
+      return;
+    }
+    const combined = combineSubjects(output);
+    if (combined.length > 54 || Buffer.byteLength(JSON.stringify(combined)) > 512 * 1024) {
+      await this.subjects.settle(task, 'failed', combined, 'SUBJECT_OUTPUT_TOO_LARGE');
+      return;
+    }
+    await this.subjects.settle(task, 'succeeded', combined, null);
+  }
+
   async round(): Promise<void> {
     const pool = this.store.workspace.db.pool;
     const pending = await pool.query<
       Pick<TaskRow, 'id'>
     >(`SELECT id FROM mio_drama_tasks t WHERE state IN ('pending','running')
+      AND action NOT IN ('subject_image','subject_edit')
       AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=t.owner_id) ORDER BY created_at,id LIMIT 20`);
     for (const { id } of pending.rows) {
       const client = await pool.connect();
@@ -116,8 +179,15 @@ export class DramaTaskRunner {
       } catch {
         log.error('DRAMA_TASK_ROUND_FAILED');
       } finally {
-        if (locked) await client.query('SELECT pg_advisory_unlock(7401,hashtext($1))', [id]);
-        client.release();
+        let broken = false;
+        if (locked) {
+          try {
+            await client.query('SELECT pg_advisory_unlock(7401,hashtext($1))', [id]);
+          } catch {
+            broken = true;
+          }
+        }
+        client.release(broken);
       }
     }
   }

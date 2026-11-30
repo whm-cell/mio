@@ -33,13 +33,15 @@ export async function replaceAssetHolders(
   client: PoolClient,
   ownerId: string,
   holders: readonly StorageHolder[],
+  mediaType?: 'image',
 ): Promise<void> {
   await lockAssetOwner(client, ownerId);
   const ids = [...new Set(holders.flatMap((holder) => holder.assetIds))];
   const assets = await client.query<{ id: string; raw_key: string }>(
     `SELECT id,raw_key FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[])
-      AND state='ready' AND raw_key IS NOT NULL ORDER BY id FOR UPDATE`,
-    [ownerId, ids],
+      AND state='ready' AND raw_key IS NOT NULL
+      AND ($3::text IS NULL OR content_type LIKE $3||'/%') ORDER BY id FOR UPDATE`,
+    [ownerId, ids, mediaType ?? null],
   );
   if (assets.rowCount !== ids.length)
     throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');

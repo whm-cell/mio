@@ -7,7 +7,7 @@ import type { ImageRequestParameters } from './contracts.ts';
 import type { ProviderService } from '../../providers/service.ts';
 import { waitForObjectHead } from '../../assets/contracts.ts';
 import type { AssetPrincipal } from '../../assets/contracts.ts';
-import type { GenerationObjects } from './execution.ts';
+import type { GenerationObjects, ImageBusinessHistory } from './execution.ts';
 import type { GenerationConfig } from '../config.ts';
 import type { GenerationStore } from './store.ts';
 import { GenerationFiles } from './files.ts';
@@ -154,6 +154,27 @@ export async function createGenerationService(
         const job = await create(actor, requestId, modelRef, parameters, tool);
         setImmediate(pump);
         return job;
+      });
+    },
+    /** Application-only metadata keeps compiled prompts out of public history. */
+    createBusinessImage(
+      actor: { readonly userId: string; readonly sessionId?: string },
+      requestId: string,
+      modelRef: string,
+      parameters: ImageRequestParameters,
+      history: ImageBusinessHistory,
+    ) {
+      return admit(async () => {
+        const job = await create(actor, requestId, modelRef, parameters, undefined, history);
+        setImmediate(pump);
+        return job;
+      });
+    },
+    /** Domain recovery may inspect an admitted request, but must never submit an unknown dispatch again. */
+    findImage(actor: { readonly userId: string }, requestId: string) {
+      return admit(async () => {
+        const previous = await store.imageRequest(actor.userId, requestId);
+        return previous === undefined ? null : store.imageGet(actor.userId, previous.id);
       });
     },
     getImage(actor: { readonly userId: string; readonly sessionId?: string }, id: string) {

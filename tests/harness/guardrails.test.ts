@@ -269,6 +269,22 @@ it.each([
   ['src/drama/script-workspace.ts', 'database-alias', 'pg', 0],
   ['src/drama/script-publish.ts', 'database-alias', 'pg', 0],
   ['src/drama/tasks.ts', 'database-alias', 'pg', 0],
+  ...[
+    'subjects.ts',
+    'subject-media.ts',
+    'subject-tasks.ts',
+    'subject-images.ts',
+    'subject-copy.ts',
+  ].flatMap(
+    (file) =>
+      [
+        [`src/drama/${file}`, 'database-alias', 'pg', 0],
+        [`src/drama/${file}`, 'pg', 'better-auth', 1],
+      ] as const,
+  ),
+  ['src/drama/subject-image-runner.ts', 'database-alias', 'pg', 1],
+  ['src/drama/subject-compiler.ts', 'database-alias', 'pg', 1],
+  ['src/drama/subjects-extra.ts', 'database-alias', 'pg', 1],
   ['src/drama/tasks.ts', 'pg', 'better-auth', 1],
   ['src/drama/task-runner.ts', 'database-alias', 'pg', 1],
   ['src/drama/dialogue.ts', 'database-alias', 'pg', 1],

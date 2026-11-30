@@ -326,12 +326,15 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       ...dependencies: Array<() => Promise<void> | undefined>
     ) => {
       const deletionDrain = closeDeletion();
+      const dramaDrain = closeDrama();
       const video = videoGenerations?.close();
-      // Cordis disposes sibling effects concurrently. Stop video immediately, then join its drain
-      // before releasing any shared dependency, even if another consumer has a slow close.
+      // Cordis disposes sibling effects concurrently. Stop consumers immediately, then join
+      // their drains before releasing shared dependencies, even if another consumer closes slowly.
       void video?.catch(() => {});
+      void dramaDrain?.catch(() => {});
       return closeMioResources(
         () => deletionDrain,
+        () => dramaDrain,
         ...drains,
         () => video,
         ...dependencies,
@@ -1099,18 +1102,34 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       });
     }
     if (assetConfig) {
-      const store = await createDramaStore(assetConfig.databaseURL, async (ownerId, voiceRef) => {
-        if (!providers) throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VOICE_UNAVAILABLE');
-        const voice = await providers.voices.get(ownerId, voiceRef);
-        if (!voice.available || !voice.generationAvailable)
-          throw new DramaError(HTTP_STATUS.CONFLICT, 'VOICE_UNAVAILABLE');
-      });
+      const store = await createDramaStore(
+        assetConfig.databaseURL,
+        async (ownerId, voiceRef) => {
+          if (!providers)
+            throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VOICE_UNAVAILABLE');
+          const voice = await providers.voices.get(ownerId, voiceRef);
+          if (!voice.available || !voice.generationAvailable)
+            throw new DramaError(HTTP_STATUS.CONFLICT, 'VOICE_UNAVAILABLE');
+        },
+        async (ownerId, materialId) => {
+          if (!materials)
+            throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'MATERIAL_UNAVAILABLE');
+          const material = await materials.material(
+            { userId: ownerId, sessionId: 'drama-binding' },
+            materialId,
+          );
+          if (material.state !== 'active')
+            throw new DramaError(HTTP_STATUS.CONFLICT, 'MATERIAL_NOT_ACTIVE');
+        },
+      );
       if (store) {
         const runtime = prompts;
         const acquired = (drama = createDramaService(store, {
           ...(runtime === undefined ? {} : { runtime }),
           ...(providers === undefined ? {} : { providers }),
           conversations: () => conversations,
+          images: () => generations,
+          library: () => assetLibrary,
         }));
         ctx.provide('mioConversationProjectContext', acquired.resolveContext);
         ctx.effect(() => () => closeMioResources(closeDeletion, closeDrama));
@@ -1118,6 +1137,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         for (const path of [
           '/api/v1/drama-projects',
           '/api/v1/drama-episodes',
+          '/api/v1/drama-subjects',
           '/api/v1/drama-operations',
           '/api/v1/visual-styles',
         ])

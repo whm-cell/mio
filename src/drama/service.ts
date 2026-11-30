@@ -9,19 +9,36 @@ import type { AdoptionInput, TaskAction, TaskInput } from './script-contracts.ts
 import type { DramaConversations } from './dialogue.ts';
 import type { ConversationProjectContextResolver } from '../conversations/project-context.ts';
 import { DramaTaskRunner } from './task-runner.ts';
+import { SubjectImageRunner } from './subject-image-runner.ts';
+import type { DramaImages } from './subject-images.ts';
+import type {
+  SubjectExtractionInput,
+  SubjectFieldsInput,
+  SubjectGenerationInput,
+  SubjectBatchGenerationInput,
+  CandidateEditInput,
+} from './subject-contracts.ts';
+import type { AssetLibraryService } from '../asset-library/service.ts';
+import type { HistoryQuery } from '../asset-library/contracts.ts';
 
 /** Tracks admitted local work so plugin retirement never closes its pool under a request. */
 export interface DramaPorts {
   readonly runtime?: PromptRuntime;
   readonly providers?: DramaProviders;
   readonly conversations?: () => DramaConversations | undefined;
+  readonly images?: () => DramaImages | undefined;
+  readonly library?: () => Pick<AssetLibraryService, 'contextHistory'> | undefined;
 }
 
 export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
   const runner =
     ports.runtime && ports.providers
-      ? new DramaTaskRunner(store.tasks, ports.runtime, ports.providers)
+      ? new DramaTaskRunner(store.tasks, ports.runtime, ports.providers, store.subjectTasks)
       : undefined;
+  const imageRunner =
+    ports.images === undefined
+      ? undefined
+      : new SubjectImageRunner(store.subjectImages, ports.images);
   const active = new Set<Promise<unknown>>();
   const log = createLogger('app', 'drama');
   let closing: Promise<void> | undefined;
@@ -43,6 +60,7 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
     polling = run(async (current) => {
       await current.copies.round();
       await runner?.round();
+      await imageRunner?.round();
     })
       .catch(() => {
         log.error('DRAMA_COPY_ROUND_FAILED');
@@ -85,6 +103,46 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
       return run((current) =>
         current.tasks.create(actor, projectId, action, itemId, input, providers),
       );
+    },
+    createSubjectTask(
+      actor: ProviderPrincipal,
+      id: string,
+      action: 'subject_extract' | 'subject_fields',
+      input: SubjectExtractionInput | SubjectFieldsInput,
+    ) {
+      const providers = ports.providers;
+      if (providers === undefined || runner === undefined)
+        throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'DRAMA_TASK_UNAVAILABLE');
+      return run((current) => current.subjectTasks.create(actor, id, action, input, providers));
+    },
+    generateSubjects(
+      actor: ProviderPrincipal,
+      id: string,
+      input: SubjectGenerationInput | SubjectBatchGenerationInput,
+    ) {
+      if (ports.images?.() === undefined)
+        throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
+      return run((current) => current.subjectImages.create(actor.userId, id, input));
+    },
+    editCandidate(actor: ProviderPrincipal, id: string, input: CandidateEditInput) {
+      if (input.mode === 'uploaded')
+        return run((current) => current.subjectMedia.uploadedEdit(actor.userId, id, input));
+      if (ports.images?.() === undefined)
+        throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
+      return run((current) => current.subjectImages.edit(actor.userId, id, input));
+    },
+    subjectHistory(actor: ProviderPrincipal, id: string, query: HistoryQuery) {
+      const library = ports.library?.();
+      if (library === undefined)
+        throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_LIBRARY_UNAVAILABLE');
+      return run(async (current) => {
+        const subject = await current.subjects.load(current.subjects.db.pool, actor.userId, id);
+        return library.contextHistory(actor, query, {
+          projectId: subject.projectId,
+          contextType: 'drama_subject',
+          contextId: id,
+        });
+      });
     },
     close(): Promise<void> {
       return (closing ??= (async () => {

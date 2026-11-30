@@ -5,6 +5,7 @@ import { epochMs } from '@mio/foundation/time';
 import {
   IMAGE_GEOMETRY_EDGES,
   IMAGE_MAX_MESSAGE_BYTES,
+  imagePromptWithinBudget,
   canonicalImageRouteConfig,
   canonicalImageValue,
   isImageDriver,
@@ -25,7 +26,7 @@ import { ProviderError } from '../../providers/contracts.ts';
 import type { ImageAdmissionSnapshot } from '../../providers/contracts.ts';
 import type { ProviderService } from '../../providers/service.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
-import type { GenerationRequest } from './execution.ts';
+import type { GenerationRequest, ImageBusinessHistory } from './execution.ts';
 import type { GenerationStore, ImageInputAsset, ImageRequestRecord } from './store.ts';
 import type { GenerationFiles } from './files.ts';
 import { GenerationError } from '../errors.ts';
@@ -59,8 +60,7 @@ function validateRequest(requestId: string, modelRef: string, parameters: ImageR
     typeof modelRef !== 'string' ||
     !parameters ||
     typeof parameters.prompt !== 'string' ||
-    !parameters.prompt.trim() ||
-    parameters.prompt.length > 32000
+    !imagePromptWithinBudget(parameters.prompt)
   )
     inputError();
   // Check the input shape before hashing. Routing and asset checks still run
@@ -268,17 +268,30 @@ export function createGenerationAdmission(
     modelRef: string,
     intent: ImageRequestParameters,
     tool?: { signal: AbortSignal },
+    history?: ImageBusinessHistory,
   ) => {
     const replayOnly = validateRequest(requestId, modelRef, intent);
     tool?.signal.throwIfAborted();
     if (replayOnly && references(intent).ids.some((id) => !isUuidV4(id))) inputError();
-    const httpHash = tool ? undefined : requestHash(modelRef, intent);
+    const hashParameters = (parameters: ImageRequestParameters) =>
+      history === undefined
+        ? requestHash(modelRef, parameters)
+        : sha256Utf8(
+            JSON.stringify([
+              modelRef,
+              canonicalImageValue(parameters),
+              canonicalImageValue(history),
+            ]),
+          );
+    const httpHash = tool ? undefined : hashParameters(intent);
     // Tool retries use the winning job's defaults, including jobs admitted before this lookup.
     const existingRequest = {
       includeToolDefaults: Boolean(tool),
       matches(record: ImageRequestRecord) {
         const parameters = tool ? toolParameters(intent, record) : intent;
-        return matchesRequestHash(record.input_hash, modelRef, parameters, httpHash);
+        return history === undefined
+          ? matchesRequestHash(record.input_hash, modelRef, parameters, httpHash)
+          : record.input_hash === hashParameters(parameters);
       },
     };
     const replay = async () => {
@@ -372,6 +385,7 @@ export function createGenerationAdmission(
         profile: snapshot.profile,
         route,
         input,
+        ...(history === undefined ? {} : { history }),
         expiresAt:
           epochMs() +
           (parameters.async === true
@@ -403,7 +417,7 @@ export function createGenerationAdmission(
               : 'image.generate',
       };
       tool?.signal.throwIfAborted();
-      const hash = httpHash ?? requestHash(modelRef, parameters);
+      const hash = httpHash ?? hashParameters(parameters);
       const id = await store.imageCreate(
         actor.userId,
         requestId,

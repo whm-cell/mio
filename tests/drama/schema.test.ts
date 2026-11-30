@@ -7,7 +7,10 @@ import { dramaSchemaSQL, checkDramaSchema } from '../../src/drama/schema.ts';
 import { createDramaStore, DramaStore } from '../../src/drama/store.ts';
 import { createDramaService } from '../../src/drama/service.ts';
 import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
-import { accountDeletionDomainNames } from '../../src/account-deletion/domain-schema.ts';
+import {
+  accountDeletionDomainNames,
+  accountClosureTables,
+} from '../../src/account-deletion/domain-schema.ts';
 import { deleteDramaAccount } from '../../src/drama/account-deletion.ts';
 
 async function schemaFixture() {
@@ -146,6 +149,90 @@ it('fences every owned table after closure and bounds cleanup without parent cas
     (await f.pool.query('SELECT count(*) FROM mio_drama_projects WHERE owner_id=$1', [other]))
       .rows[0]!.count,
   ).toBe('1');
+});
+
+it('fences and cleans D3 children in bounded batches without cascading through their parents', async () => {
+  const f = await schemaFixture();
+  await f.pool.query(dramaSchemaSQL);
+  const owner = randomUUID();
+  const project = (
+    await f.pool.query<{ id: string }>(
+      `INSERT INTO mio_drama_projects(owner_id,name,aspect_ratio,creation_mode,visual_style,language)
+    VALUES($1,'D3 closure','16:9','dialogue','水彩','zh-CN') RETURNING id`,
+      [owner],
+    )
+  ).rows[0]!.id;
+  const episode = (
+    await f.pool.query<{ id: string }>(
+      `INSERT INTO mio_drama_episodes(owner_id,project_id,episode_number,title)
+    VALUES($1,$2,1,'episode') RETURNING id`,
+      [owner, project],
+    )
+  ).rows[0]!.id;
+  await f.pool.query(
+    `INSERT INTO mio_drama_subjects(owner_id,project_id,kind,name)
+    SELECT $1,$2,'character','subject-'||n FROM generate_series(1,205) n`,
+    [owner, project],
+  );
+  const asset = (
+    await f.pool.query<{ id: string }>(
+      `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at)
+    VALUES($3,$1,'image.png','image/png',1,$2||'/staging',$2,'ready',now()) RETURNING id`,
+      [owner, `mio/raw/${randomUUID()}`, randomUUID()],
+    )
+  ).rows[0]!.id;
+  await f.pool.query(
+    `INSERT INTO mio_drama_subject_candidates(owner_id,project_id,subject_id,asset_id,source)
+    SELECT owner_id,project_id,id,$3,'project_upload' FROM mio_drama_subjects WHERE owner_id=$1 AND project_id=$2`,
+    [owner, project, asset],
+  );
+  await f.pool.query(
+    `UPDATE mio_drama_subjects s SET primary_candidate_id=c.id FROM mio_drama_subject_candidates c WHERE c.subject_id=s.id AND s.owner_id=$1`,
+    [owner],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_drama_subject_references(owner_id,project_id,subject_id,asset_id,position)
+    SELECT owner_id,project_id,id,$3,0 FROM mio_drama_subjects WHERE owner_id=$1 AND project_id=$2`,
+    [owner, project, asset],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_drama_episode_subjects(owner_id,project_id,episode_id,subject_id)
+    SELECT owner_id,project_id,$3,id FROM mio_drama_subjects WHERE owner_id=$1 AND project_id=$2`,
+    [owner, project, episode],
+  );
+  const tables = [
+    'mio_drama_subjects',
+    'mio_drama_subject_candidates',
+    'mio_drama_subject_references',
+    'mio_drama_episode_subjects',
+  ];
+  const domain = new AccountDomainStore(f.pool);
+  await domain.closeAccount(owner, new Date('2026-11-30T00:00:00Z'));
+  for (const table of tables) {
+    expect(accountClosureTables).toContainEqual([table, 'owner_id']);
+    await expect(
+      f.pool.query(`UPDATE ${table} SET owner_id=owner_id WHERE owner_id=$1`, [owner]),
+    ).rejects.toMatchObject({ message: 'ACCOUNT_DELETED' });
+  }
+  expect((await deleteDramaAccount(domain, owner)).done).toBe(false);
+  for (const table of tables)
+    expect(
+      (await f.pool.query(`SELECT count(*) FROM ${table} WHERE owner_id=$1`, [owner])).rows[0]
+        .count,
+    ).toBe('105');
+  expect(
+    (await f.pool.query('SELECT id FROM mio_drama_episodes WHERE id=$1', [episode])).rows,
+  ).toHaveLength(1);
+  expect(
+    (await f.pool.query('SELECT id FROM mio_drama_projects WHERE id=$1', [project])).rows,
+  ).toHaveLength(1);
+  expect((await deleteDramaAccount(domain, owner)).done).toBe(false);
+  expect(await deleteDramaAccount(domain, owner)).toEqual({ done: true, remaining: 0 });
+  for (const table of tables)
+    expect(
+      (await f.pool.query(`SELECT count(*) FROM ${table} WHERE owner_id=$1`, [owner])).rows[0]
+        .count,
+    ).toBe('0');
 });
 
 it('drains an admitted write before closing its pool and rejects admission after retirement', async () => {

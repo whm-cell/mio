@@ -4,6 +4,8 @@ import { sha256Utf8 } from '@mio/foundation/hash';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { AssetPrincipal } from '../assets/contracts.ts';
+import type { AssetLibraryService } from '../asset-library/service.ts';
+import { PERSONAL_SELECTION_LIMIT } from '../personal-library/contracts.ts';
 import {
   allowJsonWrite,
   allowRouteMethod,
@@ -35,12 +37,19 @@ import type {
   RemoteImageOperation,
 } from './execution-contracts.ts';
 import { parseMediaExecution } from './media-input.ts';
+import { canvasHistoryQuery } from './history-query.ts';
+import type { ImportItem, ProjectImport } from './import-project.ts';
 import type { CanvasService } from './service.ts';
 
 type Body = Readonly<Record<string, unknown>>;
+const MAX_PROJECT_IMPORT_REQUEST_BYTES = 32 * 1024;
 type Route =
   | { kind: 'projects' | 'canvases'; methods: readonly ['GET', 'POST'] }
   | { kind: 'project' | 'canvas'; id: string; methods: readonly ['GET', 'PATCH', 'DELETE'] }
+  | { kind: 'history' | 'operation'; id: string; methods: readonly ['GET'] }
+  | { kind: 'projectImport'; methods: readonly ['POST'] }
+  | { kind: 'projectCopy' | 'canvasCopy'; id: string; methods: readonly ['POST'] }
+  | { kind: 'canvasOrder'; id: string; methods: readonly ['PUT'] }
   | { kind: 'results'; id: string; nodeId: string; methods: readonly ['GET', 'POST'] }
   | { kind: 'selection'; id: string; nodeId: string; methods: readonly ['PUT'] }
   | { kind: 'executions'; id: string; methods: readonly ['GET', 'POST'] }
@@ -60,6 +69,8 @@ function pathNodeId(segment: string | undefined): string | undefined {
 function route(path: string): Route | undefined {
   if (path === '/api/v1/canvas-projects') return { kind: 'projects', methods: ['GET', 'POST'] };
   if (path === '/api/v1/canvases') return { kind: 'canvases', methods: ['GET', 'POST'] };
+  if (path === '/api/v1/canvas-project-imports')
+    return { kind: 'projectImport', methods: ['POST'] };
   const parts = path.split('/');
   const [, , , resource, id, area, segment, action] = parts;
   if (!id || !isUuidV4(id)) return undefined;
@@ -67,6 +78,17 @@ function route(path: string): Route | undefined {
     if (resource === 'canvas-projects')
       return { kind: 'project', id, methods: ['GET', 'PATCH', 'DELETE'] };
     if (resource === 'canvases') return { kind: 'canvas', id, methods: ['GET', 'PATCH', 'DELETE'] };
+    if (resource === 'canvas-operations') return { kind: 'operation', id, methods: ['GET'] };
+  }
+  if (parts.length === 6) {
+    if (resource === 'canvas-projects' && area === 'copies')
+      return { kind: 'projectCopy', id, methods: ['POST'] };
+    if (resource === 'canvas-projects' && area === 'canvas-order')
+      return { kind: 'canvasOrder', id, methods: ['PUT'] };
+    if (resource === 'canvases' && area === 'copies')
+      return { kind: 'canvasCopy', id, methods: ['POST'] };
+    if (resource === 'canvases' && area === 'generation-history')
+      return { kind: 'history', id, methods: ['GET'] };
   }
   if (resource !== 'canvases') return undefined;
   if (area === 'nodes' && parts.length === 8) {
@@ -147,6 +169,41 @@ function version(value: unknown): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > 2147483647)
     return invalidBody();
   return value;
+}
+function idList(value: unknown): readonly string[] {
+  if (!Array.isArray(value)) return invalidBody();
+  const ids = value.map(uuid);
+  if (new Set(ids).size !== ids.length) return invalidBody();
+  return ids;
+}
+function parseProjectImport(body: Body): ProjectImport {
+  const requestId = requestBody(body, ['projectName', 'items']);
+  const projectName = label(body.projectName);
+  if (
+    !Array.isArray(body.items) ||
+    body.items.length === 0 ||
+    body.items.length > PERSONAL_SELECTION_LIMIT
+  )
+    return invalidBody();
+  const ids = new Set<string>();
+  const items = body.items.map((value: unknown): ImportItem => {
+    if (
+      !value ||
+      typeof value !== 'object' ||
+      Array.isArray(value) ||
+      Object.keys(value).length !== 2
+    )
+      return invalidBody();
+    const item = value as Body;
+    if (item.type !== 'history' && item.type !== 'libraryItem') return invalidBody();
+    const id = uuid(item.type === 'history' ? item.historyId : item.libraryItemId);
+    if (ids.has(id)) return invalidBody();
+    ids.add(id);
+    return item.type === 'history'
+      ? { type: item.type, historyId: id }
+      : { type: item.type, libraryItemId: id };
+  });
+  return { requestId, projectName, items };
 }
 function parsePatch(body: Body): CanvasPatch {
   const requestId = requestBody(body, ['baseRevision', 'title', 'document']);
@@ -322,7 +379,16 @@ function executionInput(body: Body): ExecutionInput {
   };
 }
 
-function read(service: CanvasService, owner: string, params: URLSearchParams, target: Route) {
+function read(
+  service: CanvasService,
+  actor: AssetPrincipal,
+  params: URLSearchParams,
+  target: Route,
+  library: Pick<AssetLibraryService, 'contextHistory'> | undefined,
+) {
+  const owner = actor.userId;
+  if (target.kind === 'history')
+    return service.generationHistory(actor, target.id, canvasHistoryQuery(params, owner), library);
   if (target.kind === 'projects') {
     queryFields(params, ['q', 'cursor', 'limit']);
     const search = params.get('q')?.trim() ?? null;
@@ -354,6 +420,7 @@ function read(service: CanvasService, owner: string, params: URLSearchParams, ta
   }
   queryFields(params, []);
   if (target.kind === 'execution') return service.execution(owner, target.id, target.executionId);
+  if (target.kind === 'operation') return service.operation(owner, target.id);
   if (target.kind === 'project') return service.project(owner, target.id);
   if (target.kind === 'canvas') return service.canvas(owner, target.id);
   if (target.kind === 'results') return service.results(owner, target.id, target.nodeId);
@@ -362,6 +429,19 @@ function read(service: CanvasService, owner: string, params: URLSearchParams, ta
 
 function write(service: CanvasService, owner: string, method: string, target: Route, body: Body) {
   switch (target.kind) {
+    case 'projectImport':
+      return service.importProject(owner, parseProjectImport(body));
+    case 'projectCopy':
+    case 'canvasCopy':
+      return service.copy(owner, requestBody(body, []), { kind: target.kind, sourceId: target.id });
+    case 'canvasOrder':
+      return service.orderCanvases(
+        owner,
+        target.id,
+        requestBody(body, ['expectedOrderVersion', 'canvasIds']),
+        version(body.expectedOrderVersion),
+        idList(body.canvasIds),
+      );
     case 'projects':
       return service.createProject(owner, requestBody(body, ['name']), label(body.name));
     case 'canvases':
@@ -389,7 +469,7 @@ function write(service: CanvasService, owner: string, method: string, target: Ro
       return service.recoverExecution(owner, target.id, target.executionId, requestBody(body, []));
     case 'cancel':
       return service.cancelExecution(owner, target.id, target.executionId, requestBody(body, []));
-    case 'execution':
+    default:
       throw new Error('CANVAS_WRITE_ROUTE_UNREACHABLE');
   }
 }
@@ -398,6 +478,7 @@ export function createCanvasHandler(
   service: CanvasService,
   identity: (headers: Headers) => Promise<AssetPrincipal | null>,
   origins: readonly string[],
+  library?: Pick<AssetLibraryService, 'contextHistory'>,
 ) {
   const allowed = new Set(origins);
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
@@ -422,10 +503,14 @@ export function createCanvasHandler(
       const actor = await identity(headers);
       if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
       let result: unknown;
-      if (reading) result = await read(service, actor.userId, url.searchParams, target);
+      if (reading) result = await read(service, actor, url.searchParams, target, library);
       else {
         const limit =
-          target.kind === 'canvas' && method === 'PATCH' ? MAX_DOCUMENT_REQUEST_BYTES : 8192;
+          target.kind === 'projectImport'
+            ? MAX_PROJECT_IMPORT_REQUEST_BYTES
+            : target.kind === 'canvasOrder' || (target.kind === 'canvas' && method === 'PATCH')
+              ? MAX_DOCUMENT_REQUEST_BYTES
+              : 8192;
         const parsed = await readJsonAndRecheck(request, limit, () => identity(headers), true);
         if (!parsed.actor || parsed.actor.userId !== actor.userId)
           return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
@@ -434,7 +519,11 @@ export function createCanvasHandler(
       const status =
         method !== 'POST'
           ? HTTP_STATUS.OK
-          : target.kind === 'executions' || target.kind === 'recovery' || target.kind === 'cancel'
+          : target.kind === 'executions' ||
+              target.kind === 'recovery' ||
+              target.kind === 'cancel' ||
+              target.kind === 'canvasCopy' ||
+              target.kind === 'projectCopy'
             ? HTTP_STATUS.ACCEPTED
             : HTTP_STATUS.CREATED;
       response.writeHead(status, {

@@ -10,6 +10,7 @@ interface Archivable {
 export interface ProjectRow extends Archivable {
   readonly name: string;
   readonly default_canvas_id: string | null;
+  readonly canvas_order_version: number;
 }
 export interface CanvasRow extends Archivable {
   readonly project_id: string;

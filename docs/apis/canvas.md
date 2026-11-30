@@ -16,7 +16,7 @@
 
 每条绑定为 `{id,fromId,toId,role,order,enabled}`。标识及源节点到目标节点组合唯一，端点必须是同文档内不同的主节点。文本源使用 `prompt`，媒体源使用 `reference`，`order` 为非负整数。文本可连接到主节点，媒体可连接到视频节点，图片和视频可连接到图片节点。提供 `referenceInputs`、`textSourceIds`、`imageSourceIds`、`videoSourceIds` 或 `audioSourceIds` 时，有效绑定须和声明的来源一致，`referenceInputs` 中每个 `{sourceId,slot}` 的槽号唯一。前端序列化采用对应来源列表的位置作为绑定顺序。文档最多 2,400 个记录和 4,800 条绑定。
 
-节点参数全树拒绝 URL 字段及 HTTP、协议相对、`blob:` 或 `data:` 地址。媒体位置可保存一个 `assetId` 或一个 `materialId`。多素材使用多个独立位置；清空位置时移除相应引用字段。结果版本从服务端节点状态读取，与可保存的文档字段独立。只有 `PATCH /api/v1/canvases/{id}` 可使用 2 MiB JSON 请求体，其他写入上限为 8 KiB。
+节点参数全树拒绝 URL 字段及 HTTP、协议相对、`blob:` 或 `data:` 地址。媒体位置可保存一个 `assetId` 或一个 `materialId`。多素材使用多个独立位置；清空位置时移除相应引用字段。结果版本从服务端节点状态读取，与可保存的文档字段独立。画布保存和项目排序的 JSON 请求体上限为 2 MiB，导入新项目上限为 32 KiB。其余写入上限为 8 KiB。
 
 ### 私有媒体
 
@@ -62,7 +62,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 输入：项目 UUIDv4。
 
-成功：200 项目摘要及 `defaultCanvasId`，默认为项目内当前最早创建且仍未单独归档的画布。
+成功：200 项目摘要及 `defaultCanvasId`、`canvasOrderVersion`。默认画布是项目活动列表首项。创建项目时顺序版本为 0，追加或归档活动画布以及保存排序时加 1。
 
 错误：404 `PROJECT_NOT_FOUND`。
 
@@ -102,7 +102,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 错误：404 `PROJECT_NOT_FOUND`，409 `PROJECT_ARCHIVED`。
 
-副作用：在活动项目的创建顺序末尾追加一张空画布。
+副作用：在活动项目的排序末尾追加一张空画布。
 
 ## GET /api/v1/canvases
 
@@ -110,7 +110,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 输入：必填 `projectId`，可选 `limit` 和 `cursor`。
 
-成功：200 `{items,nextCursor}`，活动画布按创建次序升序。摘要为 `{id,projectId,title,revision,createdAt,updatedAt,archivedAt}`。归档项目返回空列表。
+成功：200 `{items,nextCursor}`，活动画布按保存的顺序排列，初始为创建次序。摘要为 `{id,projectId,title,revision,createdAt,updatedAt,archivedAt}`。归档项目返回空列表。
 
 错误：404 `PROJECT_NOT_FOUND`。
 
@@ -151,6 +151,78 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 错误：404 `CANVAS_NOT_FOUND`，活动项目内最后一张活动画布返回 409 `LAST_ACTIVE_CANVAS`。
 
 副作用：只归档所选画布。默认入口随剩余活动画布更新。文档、节点结果和媒体持有继续保留。
+
+## GET /api/v1/canvases/{id}/generation-history
+
+身份：本人登录 Cookie。
+
+输入：画布 UUIDv4。查询接受 `mediaType`、`limit` 和 `cursor`。
+
+成功：200 `{items,nextCursor}`。条目字段、排序、游标和 `historyId` 与 [U1 生成历史](assets.md#get-apiv1asset-history)一致，只包含当前画布上下文中的活动历史。
+
+错误：404 `CANVAS_NOT_FOUND`，其他见共同约定。
+
+副作用：只读。使用 [U1 删除接口](assets.md#post-apiv1asset-historydeletions)回收历史。回收和恢复同时反映在全局历史与画布历史。画布继续保留整批节点结果，包括四图中的所有输出。将活动历史选入当前画布或本人另一张画布时，使用节点结果写入接口和条目的 `assetId`，保存节点结果及对应持有。
+
+## POST /api/v1/canvas-project-imports
+
+身份：本人登录 Cookie。
+
+输入：`{requestId,projectName,items}`。逐项选择 `{type:"history",historyId}` 或 `{type:"libraryItem",libraryItemId}`，至少 1 项，最多 200 项。
+
+成功：201 `{projectId,canvasId,inputToNode}`。映射中每项含原选择的 `type`、`historyId` 或 `libraryItemId`，以及新 `nodeId`。
+
+错误：重复条目 ID、超限和额外字段（含 `targetProjectId`）返回 400 `BODY_INVALID`。选择不存在、归属他人、已清除或媒体被 GC 认领时返回 404 `IMPORT_ITEM_NOT_FOUND`。所选逻辑条目在回收站时返回 409 `IMPORT_ITEM_NOT_ACTIVE`。
+
+副作用：按选择顺序创建四列媒体节点，起点为 (0, 0)，列间距 320、行间距 240。项目、画布1、各节点的初始结果（`outputVersion:1`）和精确媒体持有在同一事务提交，重放返回同一组标识。不同逻辑条目引用同一物理文件时各建独立节点。导入保留原 U1 历史与来源上下文。视频按原资产规格接收，事务提交后既有派生调度按媒体幂等补齐 `video.derivatives (profile=canvas)`。
+
+## POST /api/v1/canvas-projects/{id}/copies
+
+身份：本人登录 Cookie。
+
+输入：源项目 UUIDv4 与 `{requestId}`。
+
+成功：202 `{operationId}`。
+
+错误：404 `PROJECT_NOT_FOUND`，已归档返回 409 `PROJECT_ARCHIVED`。
+
+副作用：在后台创建新项目，按执行时已保存的活动顺序复制各画布。新项目沿用原名称和各画布标题。
+
+## POST /api/v1/canvases/{id}/copies
+
+身份：本人登录 Cookie。
+
+输入：源画布 UUIDv4 与 `{requestId}`。
+
+成功：202 `{operationId}`。
+
+错误：404 `CANVAS_NOT_FOUND`，源画布或项目已归档返回 409。
+
+副作用：在后台复制执行时已保存的单张画布，并在原项目排序末尾追加。本人复制保留原可编辑结构和选中批次内仍合法的节点输出，建立新结果身份与持久引用。复制使用原物理对象，保留原生成历史，执行记录和冻结输入停留在源画布。
+
+## GET /api/v1/canvas-operations/{operationId}
+
+身份：本人登录 Cookie。
+
+输入：操作 UUIDv4。
+
+成功：200 `{operationId,kind,status,result,errorCode}`。本人复制的 `kind` 为 `projectCopy` 或 `canvasCopy`。状态为 `queued`、`succeeded` 或 `failed`。完成时 `result` 为 `{projectId,canvasId}`，项目复制返回新项目首张画布 ID。其余状态下 `result` 为 `null`。失败时 `errorCode` 表明原因，其余状态下为 `null`。
+
+错误：404 `OPERATION_NOT_FOUND`。
+
+副作用：只读。同一创建请求重放返回原 `operationId`。
+
+## PUT /api/v1/canvas-projects/{id}/canvas-order
+
+身份：本人登录 Cookie。
+
+输入：项目 UUIDv4 与 `{requestId,expectedOrderVersion,canvasIds}`，以项目详情的 `canvasOrderVersion` 为前提。有序 ID 必须覆盖项目当前全部活动画布且各出现一次。
+
+成功：200 `{projectId,canvasOrderVersion,canvasIds}`。
+
+错误：重复 ID 返回 400 `BODY_INVALID`，集合不符返回 409 `CANVAS_ORDER_MEMBERSHIP_CONFLICT`，版本失效返回 409 `CANVAS_ORDER_VERSION_CONFLICT`。
+
+副作用：原子更新项目顺序与版本。相同请求的重放先于集合和版本检查。
 
 ## GET /api/v1/canvases/{id}/nodes/{nodeId}/results
 

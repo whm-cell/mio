@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS mio_canvas_projects (
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   archived_at timestamptz, UNIQUE(owner_id,id)
 );
+ALTER TABLE mio_canvas_projects ADD COLUMN IF NOT EXISTS canvas_order_version integer NOT NULL DEFAULT 0 CHECK(canvas_order_version>=0);
 CREATE INDEX IF NOT EXISTS mio_canvas_projects_page
   ON mio_canvas_projects(owner_id,list_order DESC) WHERE archived_at IS NULL;
 CREATE TABLE IF NOT EXISTS mio_canvases (
@@ -24,9 +25,10 @@ CREATE TABLE IF NOT EXISTS mio_canvases (
   archived_at timestamptz, UNIQUE(owner_id,id),
   FOREIGN KEY(owner_id,project_id) REFERENCES mio_canvas_projects(owner_id,id)
 );
+ALTER TABLE mio_canvases ADD COLUMN IF NOT EXISTS sort_order bigint;
 CREATE INDEX IF NOT EXISTS mio_canvases_project ON mio_canvases(owner_id,project_id,list_order);
-CREATE INDEX IF NOT EXISTS mio_canvases_active_page
-  ON mio_canvases(owner_id,project_id,list_order) WHERE archived_at IS NULL;
+CREATE INDEX IF NOT EXISTS mio_canvases_sorted_page
+  ON mio_canvases(owner_id,project_id,(COALESCE(sort_order,list_order))) WHERE archived_at IS NULL;
 CREATE TABLE IF NOT EXISTS mio_canvas_nodes (
   owner_id text NOT NULL, canvas_id uuid NOT NULL, node_id text NOT NULL,
   node_type text NOT NULL CHECK(node_type IN ('text','image','video','audio')),
@@ -71,6 +73,15 @@ CREATE TABLE IF NOT EXISTS mio_canvas_requests (
   fingerprint text NOT NULL, response jsonb NOT NULL,
   PRIMARY KEY(owner_id,scope,request_id)
 );
+CREATE TABLE IF NOT EXISTS mio_canvas_operations (
+  id uuid PRIMARY KEY, owner_id text NOT NULL, input jsonb NOT NULL,
+  status text NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','succeeded','failed')),
+  result jsonb, error_code text, created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK((status='succeeded')=(result IS NOT NULL) AND (status='failed')=(error_code IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS mio_canvas_operations_pending
+  ON mio_canvas_operations(created_at,id) WHERE status='queued';
+CREATE INDEX IF NOT EXISTS mio_canvas_operations_owner ON mio_canvas_operations(owner_id,id);
 CREATE TABLE IF NOT EXISTS mio_canvas_derivatives (
   owner_id text NOT NULL, asset_id uuid NOT NULL, request_id uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
   error_code text, next_attempt_at timestamptz NOT NULL DEFAULT now(),
@@ -111,9 +122,10 @@ ${accountClosureSchemaSQL(canvasTables.map((table) => [table, 'owner_id']))}
 `;
 
 const expectedColumns = {
-  mio_canvas_projects: 'id,owner_id,name,list_order,created_at,updated_at,archived_at',
+  mio_canvas_projects:
+    'id,owner_id,name,list_order,created_at,updated_at,archived_at,canvas_order_version',
   mio_canvases:
-    'id,owner_id,project_id,title,list_order,revision,document,created_at,updated_at,archived_at',
+    'id,owner_id,project_id,title,list_order,sort_order,revision,document,created_at,updated_at,archived_at',
   mio_canvas_nodes:
     'owner_id,canvas_id,node_id,node_type,output_version,current_result_id,removed,generation',
   mio_canvas_inputs: 'owner_id,canvas_id,node_id,position_id,asset_id,material_id,position_order',
@@ -121,6 +133,7 @@ const expectedColumns = {
   mio_canvas_results:
     'id,owner_id,canvas_id,node_id,batch_id,output_index,text_body,asset_id,material_id,transcript',
   mio_canvas_requests: 'owner_id,scope,request_id,fingerprint,response',
+  mio_canvas_operations: 'id,owner_id,input,status,result,error_code,created_at',
   mio_canvas_derivatives: 'owner_id,asset_id,request_id,job_id,error_code,next_attempt_at',
   mio_canvas_executions:
     'id,owner_id,canvas_id,node_id,node_generation,result_node_id,expected_output_version,prepared,used_inputs,used_input_count,status,operation,downstream_id,can_recover,recovery_until,recovery_checkpoint,error_code,cancel_requested,text_abort_cause,model_observation,lease_id,lease_until,run_after,list_order,created_at,updated_at',

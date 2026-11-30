@@ -1,9 +1,16 @@
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { ChatRuntimeSnapshot } from '../providers/contracts.ts';
-import type { AssetObjectStore } from '../assets/contracts.ts';
+import type { AssetObjectStore, AssetPrincipal } from '../assets/contracts.ts';
+import type { AssetLibraryService } from '../asset-library/service.ts';
+import type { HistoryQuery } from '../asset-library/contracts.ts';
 import { canonicalMedia } from '../compute/media/model.ts';
 import { CanvasError } from './contracts.ts';
+import type { OwnCopy } from './copy-store.ts';
+import { importCanvasProject } from './import-project.ts';
+import type { ProjectImport } from './import-project.ts';
+import { queueOperation, readOperation } from './operations.ts';
+import { ownedProject, requireActiveProject, writeCanvasOrder } from './project-store.ts';
 import type { AppendResult, CanvasPatch, PageInput, SelectResult } from './contracts.ts';
 import { saveCanvasPositions } from './document-store.ts';
 import { mediaOperations } from './execution-contracts.ts';
@@ -81,6 +88,62 @@ export function createCanvasService(
     canvases: (owner: string, projectId: string, query: PageInput) =>
       store.canvases(owner, projectId, query),
     canvas: (owner: string, canvasId: string) => store.canvas(owner, canvasId),
+    async generationHistory(
+      actor: AssetPrincipal,
+      canvasId: string,
+      query: HistoryQuery,
+      library: Pick<AssetLibraryService, 'contextHistory'> | undefined,
+    ) {
+      const canvas = await ownedCanvas(store.pool, actor.userId, canvasId);
+      if (!library)
+        throw new CanvasError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'CANVAS_STORAGE_UNAVAILABLE');
+      return library.contextHistory(actor, query, {
+        projectId: canvas.project_id,
+        contextType: 'canvas',
+        contextId: canvasId,
+      });
+    },
+    importProject(owner: string, input: ProjectImport) {
+      return store.write(
+        owner,
+        'POST project-imports',
+        input.requestId,
+        fingerprint(input),
+        (client) => importCanvasProject(store, client, owner, input),
+      );
+    },
+    orderCanvases(
+      owner: string,
+      projectId: string,
+      requestId: string,
+      expectedOrderVersion: number,
+      canvasIds: readonly string[],
+    ) {
+      return store.write(
+        owner,
+        'PUT canvas-order:' + projectId,
+        requestId,
+        fingerprint({ expectedOrderVersion, canvasIds }),
+        (client) => writeCanvasOrder(client, owner, projectId, expectedOrderVersion, canvasIds),
+      );
+    },
+    async copy(owner: string, requestId: string, input: OwnCopy) {
+      const result = await store.write(
+        owner,
+        'POST ' + input.kind + ':' + input.sourceId,
+        requestId,
+        '',
+        async (client) => {
+          if (input.kind === 'projectCopy')
+            requireActiveProject(await ownedProject(client, owner, input.sourceId));
+          else requireActive(await ownedCanvas(client, owner, input.sourceId));
+          return queueOperation(client, owner, input);
+        },
+      );
+      store.operations.wake();
+      return result;
+    },
+    operation: (owner: string, id: string) => readOperation(store.pool, owner, id),
     async patchCanvas(owner: string, canvasId: string, input: CanvasPatch) {
       const { requestId, baseRevision, title, parsed } = input;
       const inputHash = fingerprint({

@@ -7,6 +7,7 @@ const childChecks = {
   mio_canvas_derivatives: '',
   mio_canvas_executions: '',
   mio_canvas_requests: '',
+  mio_canvas_operations: '',
   mio_canvas_result_batches: `AND NOT EXISTS(SELECT 1 FROM mio_canvas_results r
     WHERE r.owner_id=t.owner_id AND r.canvas_id=t.canvas_id AND r.node_id=t.node_id AND r.batch_id=t.id)`,
   mio_canvas_nodes: `AND NOT EXISTS(SELECT 1 FROM mio_canvas_result_batches b

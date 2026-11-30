@@ -84,6 +84,7 @@ export async function serveCanvas(
     ),
     identity,
     [origin],
+    library?.service,
   );
   const resolve =
     library &&

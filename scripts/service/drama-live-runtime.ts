@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Pool } from 'pg';
+import type { PoolClient } from 'pg';
 import { readAssetConfig } from '../../src/assets/config.ts';
 import { createCosStorage } from '../../src/integrations/cos.ts';
 import type { Evidence } from './drama-live-http.ts';
@@ -16,6 +17,8 @@ import { readLocalEnvironment } from './local-environment.ts';
 import { launcher, prepareProfile } from './profile.ts';
 
 const AUDIO_STREAM = 'mio.compute.audio.results.v1';
+const DERIVATIVE_DUE =
+  "job_id IS NULL AND error_code IS NULL AND next_attempt_at<=now()+interval '20 minutes'";
 const MANAGED_QUEUES = [
   'mio.compute.media.encode',
   'mio.compute.media.probe',
@@ -41,6 +44,12 @@ const assetActivity = {
         JOIN mio_image_jobs j ON j.id=(item->>'jobId')::uuid AND j.owner_id=mio_drama_tasks.owner_id
         WHERE item->>'status'='unknown' AND j.state NOT IN ('unknown','materialization_failed')
       ))
+    OR (action IN ('shot_frame','shot_video_trim') AND state='unknown'
+      AND EXISTS (
+        SELECT 1 FROM mio_media_jobs j WHERE j.owner_id=mio_drama_tasks.owner_id
+        AND j.request_id=(mio_drama_tasks.input#>>'{request,requestId}')::uuid
+        AND j.state<>'reconciling'
+      ))
     OR (action='shot_video'
       AND (state='unknown' OR (state IN ('failed','conflicted') AND output @? '$[*].recovery'))
       AND EXISTS (
@@ -61,14 +70,14 @@ const assetActivity = {
   mio_media_jobs: "state IN ('accepted','queued','running','reconciling','cancel_requested')",
   mio_media_outbox: 'sent_at IS NULL',
   mio_compute_outbox: 'sent_at IS NULL',
-  mio_asset_derivative_intents: 'job_id IS NULL AND error_code IS NULL',
   mio_drama_composition_renders: `${openOwner('mio_drama_composition_renders')} AND (
     state IN ('pending','running') OR (state='unknown' AND EXISTS(
       SELECT 1 FROM mio_media_jobs j WHERE j.owner_id=mio_drama_composition_renders.owner_id
       AND j.request_id=mio_drama_composition_renders.native_request_id AND j.state<>'reconciling'
     )))`,
   mio_drama_exports: `${openOwner('mio_drama_exports')} AND (
-    state IN ('pending','running') OR (state='unknown' AND NOT EXISTS(
+    state IN ('pending','running') OR (state='unknown' AND next_attempt_at<'infinity'::timestamptz)
+    OR (state='unknown' AND NOT EXISTS(
       SELECT 1 FROM mio_drama_episodes ep
       WHERE ep.owner_id=mio_drama_exports.owner_id AND ep.project_id=mio_drama_exports.project_id
       AND ep.id=mio_drama_exports.episode_id
@@ -76,12 +85,8 @@ const assetActivity = {
 };
 const providerActivity = {
   mio_audio_jobs: "status IN ('queued','submitted','materializing')",
-  // The earliest undelivered row is claimable when its lease and retry delay expire.
-  // Preserve these rows even if their delay has not expired at the start of this probe.
-  mio_audio_asset_outbox: `delivered_at IS NULL AND ${openOwner('mio_audio_asset_outbox')}
-    AND NOT EXISTS(SELECT 1 FROM mio_audio_asset_outbox prior
-      WHERE prior.owner_id=mio_audio_asset_outbox.owner_id AND prior.delivered_at IS NULL
-      AND prior.event_seq<mio_audio_asset_outbox.event_seq)`,
+  // Count the full open backlog. A later event can become claimable as soon as its prior event commits.
+  mio_audio_asset_outbox: `delivered_at IS NULL AND ${openOwner('mio_audio_asset_outbox')}`,
   mio_audio_creation_outbox: `delivered_at IS NULL AND dead_lettered_at IS NULL
     AND ${openOwner('mio_audio_creation_outbox')}`,
 };
@@ -110,7 +115,7 @@ async function queues(values: NodeJS.ProcessEnv): Promise<Queue[]> {
   return (await response.json()) as Queue[];
 }
 
-function poolFor(url: string | undefined, database: string, port: string | undefined) {
+function poolFor(url: string | undefined, database: string, port: string | undefined, max = 1) {
   assert(url && port, 'DRAMA_PROBE_DATABASE_UNCONFIGURED');
   const target = new URL(url);
   assert(
@@ -120,10 +125,59 @@ function poolFor(url: string | undefined, database: string, port: string | undef
   return new Pool({
     connectionString: url,
     application_name: 'mio-drama-live-probe',
-    max: 1,
+    max,
     connectionTimeoutMillis: 5_000,
     query_timeout: 5_000,
   });
+}
+
+async function scheduledDerivatives(assets: Pool) {
+  const { rows } = await assets.query<{ request_id: string }>(
+    `SELECT request_id FROM mio_asset_derivative_intents WHERE ${DERIVATIVE_DUE} ORDER BY request_id`,
+  );
+  return rows.map(({ request_id }) => request_id);
+}
+
+async function holdExistingDerivatives(assets: Pool, ids: readonly string[], record: Evidence) {
+  if (!ids.length) return undefined;
+  assert(ids.length <= 4, 'DRAMA_PROBE_DERIVATIVE_SCOPE_CHANGED');
+  const lease = await assets.connect();
+  try {
+    await lease.query('BEGIN');
+    await lease.query("SET LOCAL idle_in_transaction_session_timeout='20min'");
+    const locked = await lease.query(
+      `SELECT request_id FROM mio_asset_derivative_intents
+       WHERE request_id=ANY($1::uuid[]) AND ${DERIVATIVE_DUE}
+       FOR UPDATE NOWAIT`,
+      [ids],
+    );
+    assert(locked.rowCount === ids.length, 'DRAMA_PROBE_DERIVATIVE_SCOPE_CHANGED');
+    record('existing-derivatives-held', { count: ids.length });
+    return lease;
+  } catch (error) {
+    await lease.query('ROLLBACK').catch(() => {});
+    lease.release();
+    throw error;
+  }
+}
+
+async function releaseExistingDerivatives(
+  lease: PoolClient,
+  ids: readonly string[],
+  record: Evidence,
+) {
+  try {
+    const unchanged = await lease.query(
+      `SELECT request_id FROM mio_asset_derivative_intents
+       WHERE request_id=ANY($1::uuid[]) AND ${DERIVATIVE_DUE}`,
+      [ids],
+    );
+    assert(unchanged.rowCount === ids.length, 'DRAMA_PROBE_DERIVATIVE_SCOPE_CHANGED');
+    record('existing-derivatives-retained', { count: ids.length });
+  } finally {
+    await lease.query('ROLLBACK').catch(() => {});
+    lease.release();
+  }
 }
 
 async function activity(pool: Pool, tables: Record<string, string>) {
@@ -303,6 +357,7 @@ async function sharedPreflight(
     routeCounts,
     assetsClients,
     providersClients,
+    derivatives,
   ] = await Promise.all([
     queues(dev.values),
     activity(assets, assetActivity),
@@ -313,6 +368,7 @@ async function sharedPreflight(
     ),
     otherDatabaseClients(assets),
     otherDatabaseClients(providers),
+    scheduledDerivatives(assets),
   ]);
   const audioProtection = await legacyAudioProtection(
     providerWork.mio_audio_asset_outbox ?? 0,
@@ -342,6 +398,7 @@ async function sharedPreflight(
     databaseClients: { assets: assetsClients, providers: providersClients },
     existingApp,
     journal,
+    existingScheduledDerivatives: derivatives.length,
     routes: routeCounts.rows,
   });
   const liveWorkerQueue = activeQueues.some(
@@ -365,7 +422,7 @@ async function sharedPreflight(
       ),
     'DRAMA_PROBE_SHARED_DEV_BUSY',
   );
-  return audioProtection;
+  return { audioProtection, derivatives };
 }
 
 function runOnce(command: string, args: string[], env: NodeJS.ProcessEnv, failure: string) {
@@ -392,11 +449,14 @@ export async function withDevCandidate(
 ) {
   const dev = await readLocalEnvironment('dev', devRoot);
   const port = dev.values.MIO_LOCAL_POSTGRES_PORT;
-  const assets = poolFor(dev.runtime.MIO_ASSETS_DATABASE_URL, 'mio_assets_dev', port);
+  const assets = poolFor(dev.runtime.MIO_ASSETS_DATABASE_URL, 'mio_assets_dev', port, 2);
   const providers = poolFor(dev.runtime.MIO_PROVIDERS_DATABASE_URL, 'mio_dev', port);
   const worker = localWorkerEnvironment('dev', dev.values, dev.host, devRoot);
   const lock = join(devRoot, '.runtime/dev/drama-live.lock');
   let owned = false;
+  let derivativesLease: PoolClient | undefined;
+  let derivativesIds: string[] = [];
+  let expiry: ReturnType<typeof setTimeout> | undefined;
   const children: ChildProcess[] = [];
   const stopAll = async () => {
     for (const child of children.slice().reverse()) await stop(child);
@@ -405,7 +465,7 @@ export async function withDevCandidate(
   try {
     await mkdir(lock, { mode: 0o700 });
     owned = true;
-    await sharedPreflight(dev, worker, assets, providers, record, ownerEmail);
+    const before = await sharedPreflight(dev, worker, assets, providers, record, ownerEmail);
     const origin = `http://127.0.0.1:${await loopbackPort()}`;
     const home = resolve('.runtime/dev/dsh');
     assert(home !== dev.runtime.DSH_HOME, 'DRAMA_PROBE_ISOLATED_DSH_HOME_REQUIRED');
@@ -452,7 +512,7 @@ export async function withDevCandidate(
       );
       record('migration', { domain, status: 'current' });
     }
-    const audioProtection = await sharedPreflight(
+    const { audioProtection, derivatives } = await sharedPreflight(
       dev,
       worker,
       assets,
@@ -460,6 +520,16 @@ export async function withDevCandidate(
       record,
       ownerEmail,
     );
+    assert.deepEqual(derivatives, before.derivatives, 'DRAMA_PROBE_DERIVATIVE_SCOPE_CHANGED');
+    derivativesIds = derivatives;
+    derivativesLease = await holdExistingDerivatives(assets, derivativesIds, record);
+    if (derivativesLease) {
+      derivativesLease.once('error', interrupt);
+      expiry = setTimeout(() => {
+        record('derivative-lease-window-expired');
+        interrupt();
+      }, 18 * 60_000);
+    }
     await prepareProfile(home, resolve('.'));
     process.once('SIGINT', interrupt);
     process.once('SIGTERM', interrupt);
@@ -511,8 +581,17 @@ export async function withDevCandidate(
   } finally {
     process.removeListener('SIGINT', interrupt);
     process.removeListener('SIGTERM', interrupt);
-    await stopAll();
-    await Promise.all([assets.end(), providers.end()]);
-    if (owned) await rmdir(lock);
+    try {
+      await stopAll();
+    } finally {
+      try {
+        if (derivativesLease)
+          await releaseExistingDerivatives(derivativesLease, derivativesIds, record);
+      } finally {
+        clearTimeout(expiry);
+        await Promise.all([assets.end(), providers.end()]);
+        if (owned) await rmdir(lock);
+      }
+    }
   }
 }

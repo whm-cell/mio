@@ -1,6 +1,7 @@
 import { HttpError } from '@mio/foundation/errors';
 import { createLogger } from '@mio/foundation/logging';
 import { AssetLibraryError } from '../asset-library/contracts.ts';
+import { hasImageObservation, imageObservations } from './image-observation.ts';
 import { withMediaTaskLock } from './media-task-lock.ts';
 import { shotMediaActions } from './shot-media-contracts.ts';
 import type {
@@ -104,13 +105,7 @@ export class ShotMediaRunner {
     );
     if (actions.length === 0) return;
     const { pool } = this.media.storyboard.db;
-    const recoveredImages =
-      images === undefined
-        ? ''
-        : `OR (state='unknown' AND action<>'shot_audio' AND EXISTS (
-      SELECT 1 FROM jsonb_array_elements(t.output) item JOIN mio_image_jobs j
-      ON j.id=(item->>'jobId')::uuid AND j.owner_id=t.owner_id
-      WHERE item->>'status'='unknown' AND j.state NOT IN ('unknown','materialization_failed')))`;
+    const recoveredImages = images === undefined ? '' : `OR (${hasImageObservation('t')})`;
     // Keep one outstanding job per owner in each media lane. An episode can contain
     // more targets than either producer's concurrent admission limit.
     const { rows } = await pool.query<{ id: string }>(
@@ -125,13 +120,19 @@ export class ShotMediaRunner {
     for (const { id } of rows) {
       try {
         await withMediaTaskLock(pool, id, async (client) => {
+          const observationJobs =
+            images === undefined
+              ? "'{}'::uuid[]"
+              : `CASE WHEN t.action='shot_audio' THEN '{}'::uuid[] ELSE ARRAY(${imageObservations('t')}) END`;
           const task = (
-            await client.query<ShotMediaTaskRow>(
-              `SELECT ${taskColumns} FROM mio_drama_tasks WHERE id=$1 AND state IN ('pending','running','unknown')`,
-              [id],
+            await client.query<ShotMediaTaskRow & { observationJobs: string[] }>(
+              `SELECT ${taskColumns},${observationJobs} AS "observationJobs"
+               FROM mio_drama_tasks t WHERE id=$1 AND action=ANY($2::text[])`,
+              [id, actions],
             )
           ).rows[0];
-          if (task !== undefined) await this.execute(task, images, audio);
+          if (task !== undefined)
+            await this.execute(task, images, audio, new Set(task.observationJobs));
         });
       } catch {
         log.error('DRAMA_SHOT_MEDIA_ROUND_FAILED');
@@ -143,6 +144,7 @@ export class ShotMediaRunner {
     task: ShotMediaTaskRow,
     images: DramaImages | undefined,
     audio: DramaAudio | undefined,
+    observationJobs: ReadonlySet<string>,
   ) {
     const progress = task.output ?? initialize(task);
     const index = progress.findIndex((item) => active(item.status));
@@ -153,8 +155,8 @@ export class ShotMediaRunner {
         if (
           target.kind === 'image' &&
           item.kind === 'image' &&
-          item.status === 'unknown' &&
-          item.jobId !== null
+          item.jobId !== null &&
+          observationJobs.has(item.jobId)
         ) {
           if (await this.advanceImage(task, progress, position, target, item, images)) return;
         }

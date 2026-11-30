@@ -20,6 +20,7 @@
       "src/assets/config.ts",
       "src/assets/schema.ts",
       "src/drama/schema.ts",
+      "src/drama/image-observation.ts",
       "src/drama/import-schema.ts",
       "src/drama/storyboard-schema.ts",
       "src/drama/composition-schema.ts",

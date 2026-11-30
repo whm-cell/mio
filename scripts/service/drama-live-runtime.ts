@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
 import { readAssetConfig } from '../../src/assets/config.ts';
+import { hasImageObservation } from '../../src/drama/image-observation.ts';
 import { createCosStorage } from '../../src/integrations/cos.ts';
 import { probeCode } from './drama-live-http.ts';
 import type { Evidence } from './drama-live-http.ts';
@@ -39,12 +40,7 @@ const assetActivity = {
   mio_drama_operations: `state='pending' AND ${openOwner('mio_drama_operations')}`,
   mio_drama_tasks: `${openOwner('mio_drama_tasks')} AND (
     state IN ('pending','running')
-    OR (action IN ('subject_image','subject_edit','shot_image','shot_image_edit') AND state='unknown'
-      AND EXISTS (
-        SELECT 1 FROM jsonb_array_elements(output) item
-        JOIN mio_image_jobs j ON j.id=(item->>'jobId')::uuid AND j.owner_id=mio_drama_tasks.owner_id
-        WHERE item->>'status'='unknown' AND j.state NOT IN ('unknown','materialization_failed')
-      ))
+    OR (${hasImageObservation('mio_drama_tasks')})
     OR (action IN ('shot_frame','shot_video_trim') AND state='unknown'
       AND EXISTS (
         SELECT 1 FROM mio_media_jobs j WHERE j.owner_id=mio_drama_tasks.owner_id

@@ -239,6 +239,11 @@ export async function dramaFixture(
         async (store, storage, config, provider) => {
           images = await createImages(store, storage, config, provider, {
             transport: imageTransport,
+            download: async (url, _signal, consume) => {
+              if (url.protocol !== 'https:' || url.hostname !== 'cdn.kling.example')
+                throw new Error('unexpected fixture image download');
+              return consume(new Response(Uint8Array.from(imageBytes!)));
+            },
           });
           return images;
         },
@@ -434,10 +439,10 @@ export async function dramaFixture(
         if (!receiveMedia) throw new Error('media result consumer not connected');
         await receiveMedia(event);
       },
-      async imageModel(ownerId = owner.userId) {
+      async imageModel(ownerId = owner.userId, modelId = 'gpt-image-2') {
         const store = await createProviderStore(providerConfig);
         const service = createProviders(store, providerConfig, async () =>
-          Response.json({ data: [{ id: 'gpt-image-2' }] }),
+          Response.json({ data: [{ id: modelId }] }),
         );
         try {
           const actor = { userId: ownerId, sessionId: 'image-setup' };
@@ -449,8 +454,10 @@ export async function dramaFixture(
           ).rows[0];
           if (current === undefined) await service.save(actor, 0, 'synthetic-drama-key');
           await service.discover(actor);
-          await store.importRoutes([findFixtureRoute('gpt-image-2', 'image.generate')]);
-          return (await service.catalog(actor, 'image')).items[0]!.modelRef;
+          await store.importRoutes([findFixtureRoute(modelId, 'image.generate')]);
+          return (await service.catalog(actor, 'image')).items.find(
+            (item) => item.modelId === modelId,
+          )!.modelRef;
         } finally {
           await service.close();
         }

@@ -228,10 +228,7 @@ export class SubjectImageStore {
               errorCode: eligible.rowCount ? null : 'REVISION_CONFLICT',
             },
       );
-      await client.query("UPDATE mio_drama_tasks SET state='running',output=$2 WHERE id=$1", [
-        task.id,
-        JSON.stringify(next),
-      ]);
+      await this.persist(client, task, next);
       return next;
     });
   }
@@ -288,47 +285,45 @@ export class SubjectImageStore {
         errorCode: conflict ? 'REVISION_CONFLICT' : job.errorCode,
       };
       const next = progress.map((item) => (item.subjectId === target.subjectId ? result : item));
-      await client.query('UPDATE mio_drama_tasks SET output=$2 WHERE id=$1', [
-        task.id,
-        JSON.stringify(next),
-      ]);
+      await this.persist(client, task, next);
       return next;
     });
   }
 
-  async saveProgress(task: SubjectImageTaskRow, progress: readonly SubjectImageResult[]) {
+  saveProgress(task: SubjectImageTaskRow, progress: readonly SubjectImageResult[]) {
     const { db } = this.subjects;
-    await db.write(task.ownerId, async (client) => {
-      const state = progress.some(
-        (item) => item.status === 'pending' || item.status === 'processing',
-      )
-        ? 'running'
-        : progress.some((item) => item.status === 'unknown')
-          ? 'unknown'
-          : progress.some((item) => item.status === 'conflicted')
-            ? 'conflicted'
-            : progress.some((item) => item.status === 'failed')
-              ? 'failed'
-              : 'succeeded';
-      if (state !== 'running')
-        await syncDramaReferences(
-          client,
-          task.ownerId,
-          task.projectId,
-          task.input.map((target) => ({
-            position: { kind: 'subject', id: `${target.subjectId}/task/${task.id}` },
-            assetIds: [],
-          })),
-        );
-      await client.query(
-        'UPDATE mio_drama_tasks SET state=$2,output=$3,error_code=$4 WHERE id=$1',
-        [
-          task.id,
-          state,
-          JSON.stringify(progress),
-          state === 'failed' ? 'SUBJECT_IMAGE_FAILED' : null,
-        ],
+    return db.write(task.ownerId, (client) => this.persist(client, task, progress));
+  }
+
+  private async persist(
+    client: PoolClient,
+    task: SubjectImageTaskRow,
+    progress: readonly SubjectImageResult[],
+  ) {
+    const state = progress.some((item) => item.status === 'pending' || item.status === 'processing')
+      ? 'running'
+      : progress.some((item) => item.status === 'unknown')
+        ? 'unknown'
+        : progress.some((item) => item.status === 'conflicted')
+          ? 'conflicted'
+          : progress.some((item) => item.status === 'failed')
+            ? 'failed'
+            : 'succeeded';
+    if (state !== 'running' && state !== task.state)
+      await syncDramaReferences(
+        client,
+        task.ownerId,
+        task.projectId,
+        task.input.map((target) => ({
+          position: { kind: 'subject', id: `${target.subjectId}/task/${task.id}` },
+          assetIds: [],
+        })),
       );
-    });
+    await client.query('UPDATE mio_drama_tasks SET state=$2,output=$3,error_code=$4 WHERE id=$1', [
+      task.id,
+      state,
+      JSON.stringify(progress),
+      state === 'failed' ? 'SUBJECT_IMAGE_FAILED' : null,
+    ]);
   }
 }

@@ -4,6 +4,7 @@ import { subjectSchemaSQL } from './subject-schema.ts';
 import { importSchemaSQL } from './import-schema.ts';
 import { storyboardSchemaSQL } from './storyboard-schema.ts';
 import { checkCompositionSchema, compositionSchemaSQL } from './composition-schema.ts';
+import { imageObservationIndexSQL } from './image-observation.ts';
 
 const dramaTables = [
   ['mio_drama_projects', 'owner_id'],
@@ -110,6 +111,7 @@ CREATE TABLE IF NOT EXISTS mio_drama_tasks (
   FOREIGN KEY(owner_id,project_id) REFERENCES mio_drama_projects(owner_id,id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS mio_drama_tasks_pending ON mio_drama_tasks(created_at,id) WHERE state IN ('pending','running');
+${imageObservationIndexSQL}
 CREATE UNIQUE INDEX IF NOT EXISTS mio_drama_workspace_conversation ON mio_drama_script_workspaces(conversation_id) WHERE conversation_id IS NOT NULL;
 ${subjectSchemaSQL}
 ${importSchemaSQL}

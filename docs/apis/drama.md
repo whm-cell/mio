@@ -475,7 +475,7 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 图片 action 为 subject_image/subject_edit，使用既有图片应用服务。六层编译依次是项目风格 DNA（custom 读取本人 Profile 并融合 artStyle）、displayPrompt、constraint、参考图一致性、single/three_view 版式和负向护栏。three_view 角色横向四栏：左脸部特写，右正/侧/背纯白底全身；场景为四栏无人空镜；道具为纯白底孤立物。只有私有 providerPrompt 发往模型；生成历史与候选只保留 displayPrompt，编辑固定 null。普通 `/compute/images` 不接受这套内部可信历史元数据，路由/模型/参考图大小等准入仍由图片底座负责。
 
-图片受理冻结主体版本、参考图、参数和每主体内部请求 ID，DRAMA_TASK 保存逐主体进度；出站标记先持久化，重启仅观察已受理图片请求，找不到原受理回执则 unknown，不再次提交。已知 jobId 的 unknown/materialization_failed 可在既有 compute 恢复完成后继续挂接，不自动调用 recover 或重发生成。批量逐项结算，某项失败不丢弃其他已成功候选；版本过期或主体删除则 conflicted，生成历史仍保留。项目复制只复制主体当前定稿候选和参考图，主体单独复制复制现有候选/参考集合，均不新增历史。
+图片受理冻结主体版本、参考图、参数和每主体内部请求 ID，DRAMA_TASK 保存逐主体进度。出站标记先持久化，重启继续观察已受理的图片请求。缺少原受理回执时标为 unknown。对已知 jobId 使用现有 compute 恢复后，原任务按输出索引挂接新完成的图片；这同样适用于原生异步查询曾失败的子项。恢复只观察原生任务，无自动恢复或第二次生成。批量结算保留其他已成功的候选。版本过期或主体删除时保持 conflicted，已删除主体的迟到历史标记 sourceDeleted。项目复制只复制主体当前定稿候选和参考图，主体单独复制复制现有候选/参考集合，均不新增历史。
 
 ## GET /api/v1/drama-projects/{id}/subjects
 
@@ -925,7 +925,7 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 错误：404 SHOT_NOT_FOUND、409 REVISION_CONFLICT、503 IMAGE_UNAVAILABLE。
 
-副作用：冻结定稿主体图、当前草稿图槽及上镜尾帧。出站提示词和用户显示词分别使用，历史只接收显示词。
+副作用：冻结定稿主体图、当前草稿图槽及上镜尾帧。出站提示词和用户显示词分别使用，历史只接收显示词。对已知 jobId 使用现有 compute 恢复后，原任务可挂接异步查询失败子项的新输出。镜头已编辑、换版、删除或项目已归档时，原任务标为 conflicted。已删除镜头的迟到历史标记 sourceDeleted。恢复期间仅观察原生任务。
 
 ## POST /api/v1/drama-episodes/{episodeId}/image-generations
 
@@ -937,7 +937,7 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 错误：404 EPISODE_NOT_FOUND、409 REVISION_CONFLICT、503 IMAGE_UNAVAILABLE。
 
-副作用：按当前镜头顺序批量冻结，可只选择无图片定稿的镜头。使用单镜相同的生产者与历史。
+副作用：按当前镜头顺序批量冻结，可只选择无图片定稿的镜头。使用单镜相同的生产者、历史和恢复规则。恢复一个子项时，其他已结算镜头的候选和结果保持原样。
 
 ## POST /api/v1/drama-shots/{shotId}/audio-generations
 

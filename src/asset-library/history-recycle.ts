@@ -21,6 +21,50 @@ type HistoryRestoreItem = {
   restoredAt: string;
 };
 type RestoreItem = HistoryRestoreItem | (PersonalRestoreItem & { historyIds?: never });
+
+/** Read the overdue backlog without changing batches or granting permission to purge them. */
+export async function readRecycleExpiryBacklog(pool: Pool) {
+  const client = await pool.connect();
+  let disconnected = false;
+  const connectionError = () => {
+    disconnected = true;
+  };
+  client.on('error', connectionError);
+  try {
+    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    const personal = await personalRecycleAvailable(client);
+    const result = await client.query<{
+      as_of: Date;
+      kind: string;
+      count: string;
+      oldest: Date | null;
+    }>(
+      `WITH stamp AS MATERIALIZED (SELECT clock_timestamp() AS at), batches AS (
+        SELECT 'history'::text AS kind,expires_at FROM mio_library_recycle_batches WHERE state='open'
+        ${personal ? "UNION ALL SELECT kind,expires_at FROM mio_personal_recycle_batches WHERE state='open'" : ''}
+      )
+      SELECT stamp.at AS as_of,k.kind,count(b.expires_at)::text AS count,min(b.expires_at) AS oldest
+      FROM stamp CROSS JOIN (VALUES ('history'),('file'),('folder')) k(kind)
+      LEFT JOIN batches b ON b.kind=k.kind AND b.expires_at<=stamp.at
+      GROUP BY stamp.at,k.kind ORDER BY k.kind`,
+    );
+    await client.query('COMMIT');
+    return {
+      asOf: result.rows[0]!.as_of.toISOString(),
+      items: result.rows.map((row) => ({
+        kind: row.kind,
+        count: Number(row.count),
+        oldestExpiresAt: row.oldest?.toISOString() ?? null,
+      })),
+    };
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release(disconnected);
+    client.off('error', connectionError);
+  }
+}
 const invalid = () => {
   throw new RecycleError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
 };

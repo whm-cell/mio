@@ -8,6 +8,7 @@ import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { assetLibrarySchemaSQL } from '../../src/asset-library/schema.ts';
 import { createHistoryStore } from '../../src/asset-library/history.ts';
 import { createRecycleHandler } from '../../src/asset-library/recycle-http.ts';
+import { readRecycleExpiryBacklog } from '../../src/asset-library/history-recycle.ts';
 import { personalLibrarySchemaSQL } from '../../src/asset-library/personal-schema.ts';
 import { materialSchemaSQL } from '../../src/materials/schema.ts';
 import { authDatabase } from '../support/auth-database.ts';
@@ -115,6 +116,24 @@ async function deletedHistory(
 ) {
   return batch(f, await historyRow(f, options), options);
 }
+
+it('reports only overdue open batches using database time without modifying them', async () => {
+  const f = await fixture();
+  const due = await deletedHistory(f, { deletedAt: '2020-01-01T00:00:00Z' });
+  await deletedHistory(f);
+  const before = await f.pool.query('SELECT id,state FROM mio_library_recycle_batches ORDER BY id');
+  const report = await readRecycleExpiryBacklog(f.pool);
+  expect(report.items).toEqual([
+    { kind: 'file', count: 0, oldestExpiresAt: null },
+    { kind: 'folder', count: 0, oldestExpiresAt: null },
+    { kind: 'history', count: 1, oldestExpiresAt: '2020-01-31T00:00:00.000Z' },
+  ]);
+  expect(Date.parse(report.asOf)).toBeGreaterThan(Date.parse('2020-01-31T00:00:00Z'));
+  expect(
+    (await f.pool.query('SELECT id,state FROM mio_library_recycle_batches ORDER BY id')).rows,
+  ).toEqual(before.rows);
+  expect(before.rows.some((row) => row.id === due.batchId)).toBe(true);
+});
 async function member(f: Fixture, b: Batch, h: HistoryRow) {
   await f.pool.query(
     `UPDATE mio_library_history SET deleted_at=(SELECT deleted_at FROM mio_library_recycle_batches WHERE id=$2) WHERE id=$1`,

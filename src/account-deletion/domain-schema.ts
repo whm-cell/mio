@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import { canvasTables } from '../canvas/tables.ts';
 
 export const accountClosureTables: readonly (readonly [string, string, string?])[] = [
   ['mio_drama_projects', 'owner_id'],
@@ -35,6 +36,7 @@ export const accountClosureTables: readonly (readonly [string, string, string?])
   ['mio_personal_folders', 'owner_id'],
   ['mio_personal_items', 'owner_id'],
   ['mio_personal_uploads', 'owner_id'],
+  ...canvasTables.map((table) => [table, 'owner_id'] as const),
   ['mio_storage_usage', 'owner_id'],
   ['mio_storage_objects', 'owner_id'],
   ['mio_image_jobs', 'owner_id'],

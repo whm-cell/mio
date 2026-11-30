@@ -1,8 +1,10 @@
 import type { AccountDomainStore } from '../account-deletion/domain-store.ts';
 import type { AssetGc } from './gc.ts';
+import { releaseCanvasAccountRows } from '../canvas/account-deletion.ts';
 
 export function releaseDeletedAccountHolds(store: AccountDomainStore, owner: string) {
   return store.batch(owner, 'asset-holds', async (client) => {
+    const canvasRows = await releaseCanvasAccountRows(client, owner);
     // Children first; deleting a batch must not cascade beyond the per-table batch bound.
     await client.query(
       `DELETE FROM mio_personal_uploads WHERE ctid IN
@@ -66,10 +68,12 @@ export function releaseDeletedAccountHolds(store: AccountDomainStore, owner: str
       (SELECT ctid FROM mio_asset_holders WHERE owner_id=$1 LIMIT 100)`,
       [owner],
     );
-    return Number(
-      (
-        await client.query<{ count: string }>(
-          `SELECT (SELECT count(*) FROM mio_asset_holders WHERE owner_id=$1)
+    return (
+      canvasRows +
+      Number(
+        (
+          await client.query<{ count: string }>(
+            `SELECT (SELECT count(*) FROM mio_asset_holders WHERE owner_id=$1)
             +(SELECT count(*) FROM mio_asset_history WHERE owner_id=$1)
             +(SELECT count(*) FROM mio_personal_uploads WHERE owner_id=$1)
             +(SELECT count(*) FROM mio_personal_items WHERE owner_id=$1)
@@ -79,9 +83,10 @@ export function releaseDeletedAccountHolds(store: AccountDomainStore, owner: str
             +(SELECT count(*) FROM mio_asset_name_counters WHERE owner_id=$1)
             +(SELECT count(*) FROM mio_asset_library_requests WHERE owner_id=$1)
             +(SELECT count(*) FROM mio_audio_asset_receipts WHERE owner_id=$1) AS count`,
-          [owner],
-        )
-      ).rows[0]!.count,
+            [owner],
+          )
+        ).rows[0]!.count,
+      )
     );
   });
 }

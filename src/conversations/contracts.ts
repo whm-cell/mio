@@ -97,6 +97,8 @@ export interface ConversationRun {
   readonly snapshot: ChatRuntimeSnapshot;
   readonly reasoningEffort?: ChatReasoningEffort;
   offloadableImages?(): number;
+  assertStorageWriter?(): Promise<void>;
+  protectAssetIds?(assetIds: readonly string[]): Promise<void>;
   observe(observation: ModelObservation): Promise<void>;
 }
 export interface Receipt {
@@ -357,6 +359,8 @@ export interface ConversationEngine {
     targetId: string,
     upToSeq: number,
     selection?: ChatSelection,
+    protectAssetIds?: (assetIds: readonly string[]) => Promise<void>,
+    signal?: AbortSignal,
   ): Promise<void>;
   hasRetainedImages?(id: string): Promise<boolean>;
   /** Null means the native log has not been materialized; actual read failures still reject. */

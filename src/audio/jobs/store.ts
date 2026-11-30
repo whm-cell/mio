@@ -136,6 +136,29 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
     assetOutbox: createAudioAssetOutbox(query, transaction),
     owned,
     request,
+    /** One provider snapshot spans publication, the voice/record commit and delayed media delivery. */
+    async gcAssetIds(owner: string): Promise<string[]> {
+      const { rows } = await query<{ asset_id: string }>(
+        `WITH jobs AS MATERIALIZED (
+          SELECT id,kind,status,input,output_asset_id,upstream_voice_id FROM mio_audio_jobs WHERE owner_id=$1
+        ), owned_voices AS MATERIALIZED (
+          SELECT v.preview_asset_id,v.local_clone_job_id FROM mio_provider_voices v
+          JOIN mio_provider_configs p ON p.id=v.provider_id WHERE p.owner_id=$1
+        )
+        SELECT output_asset_id::text AS asset_id FROM jobs WHERE status IN ('queued','submitted','unknown','materializing')
+        UNION SELECT j.input->>'sampleAssetId' FROM jobs j
+          WHERE j.kind='clone' AND j.input->>'sampleAssetId' IS NOT NULL
+            AND (j.status IN ('queued','submitted','unknown','materializing')
+              OR j.status IN ('failed','cancelled') AND j.upstream_voice_id IS NOT NULL)
+            AND EXISTS(SELECT 1 FROM mio_audio_asset_outbox o WHERE o.event_id=j.id AND o.delivered_at IS NOT NULL)
+        UNION SELECT asset_id::text FROM mio_audio_records WHERE owner_id=$1
+        UNION SELECT preview_asset_id::text FROM owned_voices WHERE preview_asset_id IS NOT NULL
+        UNION SELECT j.input->>'sampleAssetId' FROM jobs j JOIN owned_voices v ON v.local_clone_job_id=j.id
+          WHERE j.input->>'sampleAssetId' IS NOT NULL`,
+        [owner],
+      );
+      return rows.map((row) => row.asset_id);
+    },
     async businessHistoryPublished(owner: string, id: string): Promise<boolean> {
       return Boolean(
         (

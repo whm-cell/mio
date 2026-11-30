@@ -1,10 +1,15 @@
 import { createId } from '@mio/foundation/identifiers';
+import { createLogger } from '@mio/foundation/logging';
+import { setImmediate as yieldToRequests } from 'node:timers/promises';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { Pool, PoolClient } from 'pg';
 import { AssetLibraryError } from './contracts.ts';
 import type { HistoryContext, HistoryDeletion, HistoryQuery } from './contracts.ts';
+import type { RecycleQuery, RecycleSelection, RestoredPosition } from './recycle-contracts.ts';
+import { restorePersonalPosition } from '../personal-library/operations.ts';
+import type { FolderRow, ItemRow } from '../personal-library/tree.ts';
 import type { HistoryRow } from './history.ts';
-import { lockAssetOwner } from './references.ts';
+import { lockAssetOwner, replaceAssetHolders } from './references.ts';
 
 export interface HistoryDeletionResult {
   readonly items: readonly { historyId: string; recycleBatchId: string }[];
@@ -49,38 +54,79 @@ export class HistoryStore {
     ).rows;
   }
 
-  async delete(ownerId: string, input: HistoryDeletion): Promise<HistoryDeletionResult> {
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
-      await lockAssetOwner(client, ownerId);
-      const prior = (
-        await client.query<{ same: boolean; response: HistoryDeletionResult }>(
-          `SELECT input=$4::jsonb AS same,response FROM mio_asset_library_requests
-          WHERE owner_id=$1 AND scope=$2 AND request_id=$3`,
-          [ownerId, 'history.deletions', input.requestId, JSON.stringify(input.historyIds)],
-        )
-      ).rows[0];
-      if (prior && !prior.same)
-        throw new AssetLibraryError(HTTP_STATUS.CONFLICT, 'IDEMPOTENCY_CONFLICT');
-      const result = prior
-        ? prior.response
-        : await deleteHistoryRows(client, ownerId, input.historyIds);
-      if (!prior)
-        await client.query(
-          `INSERT INTO mio_asset_library_requests(owner_id,scope,request_id,input,response)
-          VALUES($1,'history.deletions',$2,$3,$4)`,
-          [ownerId, input.requestId, JSON.stringify(input.historyIds), JSON.stringify(result)],
-        );
-      await client.query('COMMIT');
-      return result;
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally {
-      client.release();
-    }
+  delete(ownerId: string, input: HistoryDeletion): Promise<HistoryDeletionResult> {
+    return libraryWrite(this.pool, ownerId, (client) =>
+      replayLibraryWrite(
+        client,
+        ownerId,
+        'history.deletions',
+        input.requestId,
+        input.historyIds,
+        () => deleteHistoryRows(client, ownerId, input.historyIds),
+      ),
+    );
   }
+}
+
+async function libraryWrite<T>(
+  pool: Pool,
+  ownerId: string,
+  run: (client: PoolClient) => Promise<T>,
+  expiry = false,
+): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    if (expiry) {
+      await client.query("SET LOCAL lock_timeout='250ms'");
+      const { rows } = await client.query<{ acquired: boolean }>(
+        "SELECT pg_try_advisory_xact_lock_shared(hashtextextended('mio:closed-account:'||$1,0)) AS acquired",
+        [ownerId],
+      );
+      if (!rows[0]!.acquired) throw new Error('RECYCLE_OWNER_BUSY');
+      await client.query(
+        'SELECT owner_id FROM mio_storage_usage WHERE owner_id=$1 FOR UPDATE NOWAIT',
+        [ownerId],
+      );
+    } else await lockAssetOwner(client, ownerId);
+    const result = await run(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function replayLibraryWrite<T>(
+  client: PoolClient,
+  ownerId: string,
+  scope: string,
+  requestId: string,
+  input: unknown,
+  run: () => Promise<T>,
+): Promise<T> {
+  const args = [ownerId, scope, requestId, JSON.stringify(input)];
+  const prior = (
+    await client.query<{ same: boolean; response: T }>(
+      `SELECT input=$4::jsonb AS same,response FROM mio_asset_library_requests
+      WHERE owner_id=$1 AND scope=$2 AND request_id=$3`,
+      args,
+    )
+  ).rows[0];
+  if (prior) {
+    if (!prior.same) throw new AssetLibraryError(HTTP_STATUS.CONFLICT, 'IDEMPOTENCY_CONFLICT');
+    return prior.response;
+  }
+  const result = await run();
+  await client.query(
+    `INSERT INTO mio_asset_library_requests(owner_id,scope,request_id,input,response)
+      VALUES($1,$2,$3,$4,$5)`,
+    [...args, JSON.stringify(result)],
+  );
+  return result;
 }
 
 async function deleteHistoryRows(
@@ -139,5 +185,328 @@ async function deleteHistoryRows(
   );
   return {
     items: records.map((row) => ({ historyId: row.history_id, recycleBatchId: row.batch_id })),
+  };
+}
+
+type RecycleKind = 'history' | 'library_item' | 'folder';
+interface RecycleBatch {
+  readonly id: string;
+  readonly root_kind: RecycleKind;
+  readonly root_id: string;
+  readonly state: 'open' | 'restored' | 'purged';
+  readonly expired: boolean;
+}
+interface RecycleListRow extends Pick<RecycleBatch, 'id' | 'root_kind' | 'root_id'> {
+  readonly deleted_at: string;
+  readonly expires_at: string;
+  readonly remaining_days: number;
+  readonly original_snapshot: Readonly<Record<string, unknown>> & {
+    name?: string;
+    displayName?: string;
+  };
+}
+type FrozenMember = { readonly batch_id: string; readonly member_id: string } & (
+  | {
+      readonly member_kind: 'history';
+      readonly asset_id: string;
+      readonly original_snapshot: { displayName: string };
+    }
+  | {
+      readonly member_kind: 'folder';
+      readonly asset_id: null;
+      readonly original_snapshot: FolderRow;
+    }
+  | {
+      readonly member_kind: 'library_item';
+      readonly asset_id: string;
+      readonly original_snapshot: ItemRow;
+    }
+);
+
+const expiryBatchSize = 200;
+const log = createLogger('app', 'recycle-bin');
+
+export class RecycleStore {
+  private readonly pool: Pool;
+  constructor(pool: Pool) {
+    this.pool = pool;
+  }
+
+  async list(ownerId: string, query: RecycleQuery) {
+    const { rows } = await this.pool.query<RecycleListRow>(
+      `SELECT id,root_kind,root_id,original_snapshot,
+        to_char(deleted_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS deleted_at,
+        to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS expires_at,
+        GREATEST(0,ceil(extract(epoch FROM expires_at-statement_timestamp())/86400))::integer AS remaining_days
+      FROM mio_recycle_batches WHERE owner_id=$1 AND state='open'
+        AND ($2::timestamptz IS NULL OR (mio_recycle_batches.deleted_at,id)<($2::timestamptz,$3::uuid))
+      ORDER BY mio_recycle_batches.deleted_at DESC,id DESC LIMIT $4`,
+      [ownerId, query.cursor?.deletedAt ?? null, query.cursor?.batchId ?? null, query.limit + 1],
+    );
+    const page = rows.slice(0, query.limit);
+    const last = page.at(-1);
+    return {
+      items: page.map((row) => ({
+        recycleBatchId: row.id,
+        kind: row.root_kind,
+        rootId: row.root_id,
+        name: row.original_snapshot.displayName ?? row.original_snapshot.name!,
+        snapshot: row.original_snapshot,
+        deletedAt: row.deleted_at,
+        expiresAt: row.expires_at,
+        remainingDays: row.remaining_days,
+      })),
+      nextCursor:
+        rows.length > query.limit && last
+          ? Buffer.from(
+              JSON.stringify({ ownerId, deletedAt: last.deleted_at, batchId: last.id }),
+            ).toString('base64url')
+          : null,
+    };
+  }
+
+  restore(ownerId: string, input: RecycleSelection) {
+    return libraryWrite(this.pool, ownerId, (client) =>
+      replayLibraryWrite(
+        client,
+        ownerId,
+        'recycle.restores',
+        input.requestId,
+        input.batchIds,
+        async () => {
+          const batches = await lockRecycleBatches(client, ownerId, input.batchIds);
+          if (batches.some((batch) => batch.expired))
+            throw new AssetLibraryError(HTTP_STATUS.CONFLICT, 'RECYCLE_BATCH_EXPIRED');
+          return restoreBatches(client, ownerId, batches, input.batchIds);
+        },
+      ),
+    );
+  }
+
+  purge(ownerId: string, input: RecycleSelection) {
+    return libraryWrite(this.pool, ownerId, (client) =>
+      replayLibraryWrite(
+        client,
+        ownerId,
+        'recycle.purges',
+        input.requestId,
+        input.batchIds,
+        async () => {
+          await lockRecycleBatches(client, ownerId, input.batchIds);
+          return purgeBatches(client, ownerId, input.batchIds);
+        },
+      ),
+    );
+  }
+
+  empty(ownerId: string, requestId: string) {
+    return libraryWrite(this.pool, ownerId, (client) =>
+      replayLibraryWrite(client, ownerId, 'recycle.empty', requestId, {}, () =>
+        purgeBatches(client, ownerId, null),
+      ),
+    );
+  }
+
+  /** Drain the fixed due snapshot in small pages. A busy owner cannot block the next page. */
+  async expire(signal?: AbortSignal) {
+    if (signal?.aborted) return 0;
+    const { rows } = await this.pool.query<{ cutoff: string }>(
+      'SELECT statement_timestamp()::text AS cutoff',
+    );
+    const cutoff = rows[0]!.cutoff;
+    let cursor: { expires_at: string; id: string } | undefined;
+    let count = 0;
+    while (!signal?.aborted) {
+      const page = await this.pool.query<{ id: string; owner_id: string; expires_at: string }>(
+        `SELECT id,owner_id,expires_at::text FROM mio_recycle_batches b
+        WHERE state='open' AND b.expires_at<=$1::timestamptz
+          AND ($2::timestamptz IS NULL OR (b.expires_at,id)>($2::timestamptz,$3::uuid))
+        ORDER BY b.expires_at,id LIMIT $4`,
+        [cutoff, cursor?.expires_at ?? null, cursor?.id ?? null, expiryBatchSize],
+      );
+      const owners = new Map<string, string[]>();
+      for (const row of page.rows) {
+        const ids = owners.get(row.owner_id) ?? [];
+        ids.push(row.id);
+        owners.set(row.owner_id, ids);
+      }
+      for (const [owner, ids] of owners) {
+        if (signal?.aborted) return count;
+        try {
+          const result = await libraryWrite(
+            this.pool,
+            owner,
+            (client) => purgeBatches(client, owner, ids, true),
+            true,
+          );
+          count += result.purgedBatchCount;
+        } catch {
+          log.warn('RECYCLE_EXPIRY_OWNER_DEFERRED');
+        }
+      }
+      if (page.rows.length < expiryBatchSize) break;
+      cursor = page.rows.at(-1)!;
+      await yieldToRequests();
+    }
+    return count;
+  }
+}
+
+async function lockRecycleBatches(client: PoolClient, ownerId: string, ids: readonly string[]) {
+  const { rows } = await client.query<RecycleBatch>(
+    `WITH locked AS MATERIALIZED (
+      SELECT id,root_kind,root_id,state,expires_at FROM mio_recycle_batches
+      WHERE owner_id=$1 AND id=ANY($2::uuid[]) ORDER BY id FOR UPDATE
+    ) SELECT *,expires_at<=clock_timestamp() AS expired FROM locked`,
+    [ownerId, ids],
+  );
+  if (rows.length !== ids.length)
+    throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'RECYCLE_BATCH_NOT_FOUND');
+  if (rows.some((batch) => batch.state !== 'open'))
+    throw new AssetLibraryError(HTTP_STATUS.CONFLICT, 'RECYCLE_BATCH_NOT_OPEN');
+  return rows;
+}
+
+async function purgeBatches(
+  client: PoolClient,
+  ownerId: string,
+  ids: readonly string[] | null,
+  dueOnly = false,
+) {
+  // This one statement freezes the open set, including when the caller is emptying the entire bin.
+  const { rows } = await client.query<{ count: number }>(
+    `WITH purged AS (
+      UPDATE mio_recycle_batches SET state='purged'
+      WHERE owner_id=$1 AND state='open' AND ($2::uuid[] IS NULL OR id=ANY($2::uuid[]))
+        AND (NOT $3::boolean OR expires_at<=statement_timestamp()) RETURNING id
+    ), histories AS (
+      UPDATE mio_asset_history SET state='purged',asset_id=NULL
+      WHERE owner_id=$1 AND state='recycled' AND recycle_batch_id IN(SELECT id FROM purged)
+    ), folders AS (
+      UPDATE mio_personal_folders SET state='purged',revision=revision+1
+      WHERE owner_id=$1 AND state='recycled' AND recycle_batch_id IN(SELECT id FROM purged)
+    ), items AS (
+      UPDATE mio_personal_items SET state='purged',revision=revision+1
+      WHERE owner_id=$1 AND state='recycled' AND recycle_batch_id IN(SELECT id FROM purged)
+    ), members AS (
+      DELETE FROM mio_recycle_members WHERE owner_id=$1 AND batch_id IN(SELECT id FROM purged)
+    ), holds AS (
+      DELETE FROM mio_asset_holders WHERE owner_id=$1 AND holder_type='recycle_batch'
+        AND holder_id IN(SELECT id::text FROM purged)
+    ) SELECT count(*)::integer AS count FROM purged`,
+    [ownerId, ids, dueOnly],
+  );
+  return { purgedBatchCount: rows[0]!.count };
+}
+
+async function restoreBatches(
+  client: PoolClient,
+  ownerId: string,
+  batches: readonly RecycleBatch[],
+  ids: readonly string[],
+) {
+  const { rows } = await client.query<FrozenMember>(
+    `SELECT batch_id,member_kind,member_id,asset_id,original_snapshot FROM mio_recycle_members
+      WHERE owner_id=$1 AND batch_id=ANY($2::uuid[])`,
+    [ownerId, ids],
+  );
+  const members = new Map<string, FrozenMember[]>();
+  for (const row of rows) {
+    const entries = members.get(row.batch_id) ?? [];
+    entries.push(row);
+    members.set(row.batch_id, entries);
+  }
+  const roots = batches.map((batch) => {
+    const entries = members.get(batch.id)!;
+    const root = entries.find(
+      (member) => member.member_kind === batch.root_kind && member.member_id === batch.root_id,
+    )!;
+    return { batch, root, entries };
+  });
+  await replaceAssetHolders(
+    client,
+    ownerId,
+    rows.flatMap((row) =>
+      row.asset_id === null
+        ? []
+        : [
+            {
+              type: row.member_kind === 'history' ? 'history' : 'personal_item',
+              id: row.member_id,
+              assetIds: [row.asset_id],
+            },
+          ],
+    ),
+  );
+  const restored = new Map<
+    string,
+    { recycleBatchId: string; kind: RecycleKind } & RestoredPosition
+  >();
+  const folderBatches = new Map(
+    rows.filter((row) => row.member_kind === 'folder').map((row) => [row.member_id, row.batch_id]),
+  );
+  const byBatch = new Map(roots.map((entry) => [entry.batch.id, entry]));
+  const pending = new Set<string>();
+  async function restoreInOrder(id: string): Promise<void> {
+    if (restored.has(id)) return;
+    if (pending.has(id)) throw new Error('RECYCLE_MEMBER_DEPENDENCY_CYCLE');
+    const { batch, root, entries } = byBatch.get(id)!;
+    pending.add(id);
+    const parent =
+      root.member_kind === 'folder'
+        ? root.original_snapshot.parent_id
+        : root.member_kind === 'library_item'
+          ? root.original_snapshot.folder_id
+          : null;
+    const prior = parent === null ? undefined : folderBatches.get(parent);
+    if (prior !== undefined) await restoreInOrder(prior);
+    const position = await restoreMember(client, ownerId, batch, root, entries);
+    restored.set(id, { recycleBatchId: id, kind: batch.root_kind, ...position });
+    pending.delete(id);
+  }
+  for (const id of ids) await restoreInOrder(id);
+  await client.query(
+    `UPDATE mio_recycle_batches SET state='restored' WHERE owner_id=$1 AND id=ANY($2::uuid[])`,
+    [ownerId, ids],
+  );
+  await client.query(
+    `DELETE FROM mio_recycle_members WHERE owner_id=$1 AND batch_id=ANY($2::uuid[])`,
+    [ownerId, ids],
+  );
+  await client.query(
+    `DELETE FROM mio_asset_holders WHERE owner_id=$1 AND holder_type='recycle_batch' AND holder_id=ANY($2::text[])`,
+    [ownerId, ids],
+  );
+  return { items: ids.map((id) => restored.get(id)!) };
+}
+
+async function restoreMember(
+  client: PoolClient,
+  ownerId: string,
+  batch: RecycleBatch,
+  root: FrozenMember,
+  entries: readonly FrozenMember[],
+): Promise<RestoredPosition> {
+  if (root.member_kind !== 'history') {
+    const deepest = entries.reduce(
+      (max, member) =>
+        member.member_kind === 'folder'
+          ? Math.max(max, member.original_snapshot.display_depth)
+          : max,
+      0,
+    );
+    return restorePersonalPosition(client, ownerId, batch.id, root.original_snapshot, deepest);
+  }
+  await client.query(
+    `UPDATE mio_asset_history SET state='active',recycle_batch_id=NULL
+      WHERE owner_id=$1 AND id=$2 AND recycle_batch_id=$3 AND state='recycled'`,
+    [ownerId, root.member_id, batch.id],
+  );
+  return {
+    actualParentId: null,
+    actualPath: [],
+    actualName: root.original_snapshot.displayName,
+    renamed: false,
+    fallbackToRoot: false,
   };
 }

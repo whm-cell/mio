@@ -217,7 +217,8 @@ async function inputAsset(
   head: AssetObjectStore['head'],
   id: string,
   asset: ImageInputAsset | undefined,
-  mask = false,
+  gcUnavailable: (key: string) => Promise<boolean>,
+  mask: boolean,
   signal?: AbortSignal,
 ): Promise<ImageAssetRef> {
   if (
@@ -236,7 +237,12 @@ async function inputAsset(
   try {
     object = await head(asset.raw_key, signal);
     signal?.throwIfAborted();
-  } catch {
+  } catch (error) {
+    if (
+      (error as { statusCode?: number } | null)?.statusCode === HTTP_STATUS.NOT_FOUND &&
+      (await gcUnavailable(asset.raw_key))
+    )
+      throw new GenerationError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
     throw new GenerationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_STORAGE_UNAVAILABLE');
   }
   if (
@@ -340,13 +346,11 @@ export function createGenerationAdmission(
       const maskId = parameters.maskAssetId;
       const assetIds = maskId === undefined || ids.includes(maskId) ? ids : [...ids, maskId];
       const assets = await store.imageInputs(actor.userId, assetIds);
-      const images = await Promise.all(
-        ids.map((id) => inputAsset(head, id, assets.get(id), false, tool?.signal)),
-      );
-      const mask =
-        maskId === undefined
-          ? undefined
-          : await inputAsset(head, maskId, assets.get(maskId), true, tool?.signal);
+      const gcUnavailable = (key: string) => store.assetKeyUnavailable(actor.userId, key);
+      const read = (id: string, mask: boolean) =>
+        inputAsset(head, id, assets.get(id), gcUnavailable, mask, tool?.signal);
+      const images = await Promise.all(ids.map((id) => read(id, false)));
+      const mask = maskId === undefined ? undefined : await read(maskId, true);
       const {
         imageAssetId,
         imageAssetIds: _imageAssetIds,

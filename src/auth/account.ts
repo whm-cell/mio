@@ -252,6 +252,7 @@ export function updateUserProfile(
   pool: Pool,
   userId: string,
   patch: UserProfilePatch,
+  protectAvatar?: (ownerId: string, assetId: string) => Promise<void>,
 ): Promise<ProfileRecord | null> {
   const sets: string[] = [];
   const values: unknown[] = [userId];
@@ -272,6 +273,8 @@ export function updateUserProfile(
       values,
     );
     if (updated.rowCount !== 1) return null;
+    // The uncommitted user row prevents media reconciliation from clearing the new hold.
+    if (patch.avatarAssetId) await protectAvatar?.(userId, patch.avatarAssetId);
     return queryProfile(client, userId);
   });
 }

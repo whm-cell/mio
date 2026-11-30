@@ -67,7 +67,7 @@ import type { PromptRuntime } from './prompts/runner.ts';
 import { callPromptModel } from './dsh/prompt-caller.ts';
 import type { ProviderService } from './providers/service.ts';
 import { createProviderHandler } from './providers/http.ts';
-import { readAssetConfig } from './assets/config.ts';
+import { readAssetConfig, readMediaGcConfig } from './assets/config.ts';
 import { createAssetStore } from './assets/store.ts';
 import type { AssetStore } from './assets/store.ts';
 import type { AssetObjectStore } from './assets/contracts.ts';
@@ -219,6 +219,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const assetConfig = readAssetConfig(
     materialDatabaseOnly ? { ...process.env, MIO_ASSETS_DATABASE_URL: undefined } : process.env,
   );
+  const mediaGcConfig = assetConfig && readMediaGcConfig(assetConfig);
   const computeConfig = readComputeConfig();
   const conversationConfig = readConversationConfig(process.env, Boolean(providerConfig));
   const generationConfig = readGenerationConfig();
@@ -363,11 +364,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     let canvasText: CanvasTextPorts | undefined;
     let storage: Awaited<ReturnType<typeof createStorageAccounting>> | undefined;
     let storageWorker: ReturnType<typeof startStorageReconciliation> | undefined;
+    let mediaGcWorker: ReturnType<AssetStore['startMediaGc']> | undefined;
     let storageClosing: Promise<void> | undefined;
     const getStoragePolicy = () => (admin ? admin.getStoragePolicy() : defaultStoragePolicy);
     const closeStorage = () =>
       (storageClosing ??= (async () => {
         await closeDeletion();
+        await mediaGcWorker?.close();
         await storageWorker?.close();
         await storage?.close();
       })());
@@ -402,6 +405,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         accountDeleted: (owner, finalizedAt) =>
           deletionRef.current?.wake(owner, new Date(finalizedAt)),
         avatarChanged: syncAvatarHolder,
+        avatarProtect: (owner, assetId) =>
+          storage!.store.protectHolder(owner, {
+            type: 'avatar',
+            id: owner,
+            assetIds: [assetId],
+          }),
         avatarUrl: (identity, assetId) =>
           assets?.avatarUrl(identity, assetId) ?? Promise.resolve(null),
         normalizeAvatar: (identity, sourceAssetId) => {
@@ -425,6 +434,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           libraryStore,
           objects,
           Boolean(computeConfig),
+          true,
         ));
         canvasStore = await openCanvasStore(assetConfig.databaseURL, Boolean(computeConfig));
         const canvas = canvasStore;
@@ -482,6 +492,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           '/api/v1/asset-history',
           '/api/v1/asset-history/deletions',
           '/api/v1/assets/resolve',
+          '/api/v1/downloads/resolve',
+          '/api/v1/downloads/manifest',
+          '/api/v1/recycle-bin',
+          '/api/v1/recycle-bin/restores',
+          '/api/v1/recycle-bin/purges',
+          '/api/v1/recycle-bin/empty',
         ]) {
           ctx.effect(() =>
             ctx.webServer.register({ kind: 'exact', path, handler: libraryHandler }),
@@ -1094,7 +1110,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             };
           });
           await Promise.all([policies, titles]);
-          const store = await createConversationStore(conversationConfig.databaseURL);
+          const store = await createConversationStore(conversationConfig.databaseURL, (id) =>
+            conversationCtx.mioKernel.assertSessionSettled(id),
+          );
           try {
             const imageTools: ConversationImageTools | undefined =
               imageEnabled && generations && providers
@@ -1149,6 +1167,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
                   },
                   audioTools,
                   syncStorageHolders,
+                  storage &&
+                    ((owner, id, assetIds) =>
+                      storage!.store.protectHolder(owner, {
+                        type: 'conversation',
+                        id,
+                        assetIds,
+                      })),
                 ));
             const ownedHttp = (http = createConversationHandler(
               ownedConversations,
@@ -1251,6 +1276,35 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           },
         });
       storageWorker = startStorageReconciliation(storage.store, sources);
+      if (assetConfig && assetResources) {
+        const primary = assetResources.objects;
+        const gcObjects =
+          mediaGcConfig === undefined
+            ? primary
+            : {
+                ...createCosStorage(mediaGcConfig),
+                hasPendingWrites: (key: string) => primary.hasPendingWrites?.(key) ?? false,
+              };
+        const providerAudio = providers?.audioStore;
+        const gcSources: StorageHolderSource[] = providerAudio
+          ? [
+              ...sources,
+              {
+                type: 'audio',
+                async read(owner) {
+                  return [
+                    { type: 'audio', id: owner, assetIds: await providerAudio.gcAssetIds(owner) },
+                  ];
+                },
+              },
+            ]
+          : sources;
+        mediaGcWorker = assetResources.store.startMediaGc(
+          gcObjects,
+          gcSources,
+          mediaGcConfig !== undefined,
+        );
+      }
     }
     deletionRef.current = await createAccountDeletionRuntime({
       auth,

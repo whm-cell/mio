@@ -190,6 +190,7 @@ export function createAssetService(store: AssetStore, objects: AssetObjectStore)
       if (error instanceof AssetError) throw error;
       if (statusCode(error) === 412)
         throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+      if (statusCode(error) === 404) await store.owned(id, ownerId);
       throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
     }
   };

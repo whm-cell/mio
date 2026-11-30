@@ -7,6 +7,7 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { AudioError, audioText, audioParameters, AUDIO_SAMPLE_BYTES } from '../contracts.ts';
 import type { AudioContext, AudioJobView, AudioOperation, AudioParameters } from '../contracts.ts';
 import type { ProviderService } from '../../providers/service.ts';
+import { AssetError } from '../../assets/contracts.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
 import type { AudioBusinessHistory, AudioStore, AudioJobViewRow } from './store.ts';
 import type { submitAudio, downloadAudio } from '../../integrations/onelink/audio.ts';
@@ -140,6 +141,20 @@ export function createAudioJobService(
   let polling: Promise<void> | undefined;
   let closing: Promise<void> | undefined;
   const ownerWork = createOwnerWork((owner) => store.accountClosed(owner));
+  async function freezeSample(ownerId: string, assetId: string, maxBytes: number) {
+    try {
+      return await freezeAudioSample(assets, objects, ownerId, assetId, maxBytes);
+    } catch (error) {
+      if (error instanceof AudioError && error.code === 'AUDIO_SAMPLE_CHANGED') {
+        // A claim can win during HEAD after the original metadata was read.
+        await assets.owned(assetId, ownerId).catch((cause: unknown) => {
+          if (cause instanceof AssetError && cause.code === 'ASSET_NOT_FOUND')
+            throw new AudioError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+        });
+      }
+      throw error;
+    }
+  }
   const execute = (job: Parameters<ReturnType<typeof createAudioExecution>>[0]) =>
     ownerWork.run(job.owner_id, (signal) =>
       createAudioExecution(
@@ -365,9 +380,7 @@ export function createAudioJobService(
           Math.min(1000, admission.capabilities.textMaxCodePoints),
           admission.capabilities.textMaxBytes,
         );
-        const sample = await freezeAudioSample(
-          assets,
-          objects,
+        const sample = await freezeSample(
           actor.userId,
           sampleAssetId,
           admission.capabilities.sampleMaxBytes,
@@ -470,13 +483,7 @@ export function createAudioJobService(
           if (sample.authorized !== true)
             throw new AudioError(400, 'AUDIO_SAMPLE_AUTHORIZATION_REQUIRED');
           const assetId = uuid(sample.assetId);
-          const frozen = await freezeAudioSample(
-            assets,
-            objects,
-            actor.userId,
-            assetId,
-            sampleMaxBytes,
-          );
+          const frozen = await freezeSample(actor.userId, assetId, sampleMaxBytes);
           result.sample = {
             assetId,
             authorized: true,

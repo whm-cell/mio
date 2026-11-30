@@ -7,6 +7,7 @@ import { authDatabase } from '../support/auth-database.ts';
 import { listenLoopback } from '../support/http-server.ts';
 import { assetSchemaSQL, checkAssetSchema } from '../../src/assets/schema.ts';
 import { materialSchemaSQL } from '../../src/materials/schema.ts';
+import { migrateCanvasSchema } from '../../src/canvas/schema.ts';
 import { computeSchemaSQL } from '../../src/compute/schema.ts';
 import { AssetLibraryStore } from '../../src/asset-library/store.ts';
 import { createAssetLibraryService } from '../../src/asset-library/service.ts';
@@ -101,6 +102,20 @@ export async function libraryFixture(derivatives = false) {
     );
     return id;
   }
+  async function canvas() {
+    await migrateCanvasSchema(database.url);
+    const projectId = randomUUID(),
+      id = randomUUID();
+    await pool.query("INSERT INTO mio_canvas_projects(id,owner_id,name) VALUES($1,$2,'demo')", [
+      projectId,
+      ownerId,
+    ]);
+    await pool.query(
+      "INSERT INTO mio_canvases(id,owner_id,project_id,title,document) VALUES($1,$2,$3,'canvas','{}')",
+      [id, ownerId, projectId],
+    );
+    return { type: 'canvas' as const, id };
+  }
   async function history(overrides: Partial<HistoryRegistration> = {}) {
     const input: HistoryRegistration = {
       ownerId,
@@ -134,6 +149,7 @@ export async function libraryFixture(derivatives = false) {
     call,
     transaction,
     asset,
+    canvas,
     history,
   };
 }

@@ -5,6 +5,11 @@ import type { AudioInspection } from '@mio/compute-contracts';
 import { authDatabase } from '../support/auth-database.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
+import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
+import { createMediaAssetGc } from '../../src/assets/gc.ts';
+import type { AssetObjectStore } from '../../src/assets/contracts.ts';
+import { createAudioJobService } from '../../src/audio/jobs/service.ts';
+import type { ProviderService } from '../../src/providers/service.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { HistoryStore } from '../../src/asset-library/history-store.ts';
 import { createAudioStore } from '../../src/audio/jobs/store.ts';
@@ -862,4 +867,115 @@ it('checks the asset outbox read-only, preserves receipts on migration, and drai
   release.resolve();
   await closing;
   expect(closed).toHaveBeenCalledOnce();
+});
+
+const testAudioObjects: AssetObjectStore = {
+  uploadUrl() {
+    throw new Error('unexpected upload');
+  },
+  downloadUrl() {
+    throw new Error('unexpected download');
+  },
+  async head() {
+    throw Object.assign(new Error('synthetic absent'), { statusCode: 404 });
+  },
+  async copy() {
+    throw new Error('unexpected copy');
+  },
+  async delete() {
+    throw new Error('unexpected deletion');
+  },
+};
+
+function audioCollection() {
+  return createMediaAssetGc(
+    new AccountDomainStore(media),
+    testAudioObjects,
+    [
+      {
+        type: 'audio',
+        async read(owner) {
+          return [{ type: 'audio', id: owner, assetIds: await audio.gcAssetIds(owner) }];
+        },
+      },
+    ],
+    true,
+  );
+}
+
+it('protects audio through the providers commit and outbox gap and releases a known final failed publication', async () => {
+  const gc = audioCollection();
+  const ok = await job('clone');
+  const failed = await job('tts');
+  expect(await gc.inspect(ok.owner, ok.output)).toBeNull();
+  expect(await gc.inspect(failed.owner, failed.output)).toBeNull();
+  await enqueueAudioAssetEvent(
+    providers.query.bind(providers),
+    {
+      ownerId: ok.owner,
+      holders: [{ holderType: 'audio_job', holderId: ok.row.id, assetIds: [ok.sample] }],
+    },
+    ok.row.id,
+  );
+  expect((await audio.gcAssetIds(ok.owner)).includes(ok.sample)).toBe(false);
+  await audio.assetOutbox.admit(ok.row.id, receive);
+  expect(await gc.inspect(ok.owner, ok.sample)).toBeNull();
+  await audio.publish(ok.row, inspection);
+  expect((await holders(ok.owner)).some(({ holder_type }) => holder_type === 'audio_record')).toBe(
+    false,
+  );
+  expect(await audio.gcAssetIds(ok.owner)).toEqual(expect.arrayContaining([ok.output, ok.sample]));
+  expect(await gc.inspect(ok.owner, ok.output)).toBeNull();
+  await audio.defer(failed.row, 'failed', 'AUDIO_OUTPUT_INVALID');
+  expect(await audio.gcAssetIds(failed.owner)).toEqual([]);
+  expect(await gc.inspect(failed.owner, failed.output)).toMatchObject({ assetId: failed.output });
+});
+
+it('returns ASSET_NOT_FOUND when a clone sample is claimed between metadata read and object HEAD', async () => {
+  const owner = randomUUID();
+  const sample = await asset(owner);
+  const gc = audioCollection();
+  let allowClaim = false;
+  const service = createAudioJobService(
+    {
+      ...audio,
+      async claim() {
+        return undefined;
+      },
+    },
+    {
+      async snapshotAudio() {
+        return { modelRef: 'fixture-model', capabilities: { sampleMaxBytes: 4096 } };
+      },
+    } as unknown as ProviderService,
+    {
+      ...testAudioObjects,
+      async head() {
+        if (allowClaim) expect(await gc.inspect(owner, sample)).toMatchObject({ assetId: sample });
+        throw Object.assign(new Error('synthetic absent'), { statusCode: 404 });
+      },
+    },
+    {
+      async inspect() {
+        throw new Error('sample freeze does not dispatch media');
+      },
+      async close() {},
+    },
+    assets,
+  );
+  try {
+    const freeze = () =>
+      service.freezeContext(
+        { userId: owner },
+        {
+          modelRef: 'fixture-model',
+          sample: { assetId: sample, authorized: true, name: '音色样本', auditionText: '你好' },
+        },
+      );
+    await expect(freeze()).rejects.toMatchObject({ status: 409, code: 'AUDIO_SAMPLE_CHANGED' });
+    allowClaim = true;
+    await expect(freeze()).rejects.toMatchObject({ status: 404, code: 'ASSET_NOT_FOUND' });
+  } finally {
+    await service.close();
+  }
 });

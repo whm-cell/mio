@@ -4,6 +4,8 @@ import { isUuidV4 } from '@mio/foundation/identifiers';
 import { AssetError, waitForObjectHead } from '../assets/contracts.ts';
 import type { AssetObjectStore } from '../assets/contracts.ts';
 import { enqueueAssetGc } from '../assets/gc.ts';
+import { PERSONAL_SUBTREE_LIMIT } from '../personal-library/contracts.ts';
+import type { BusinessDownloadSource } from './download-contracts.ts';
 import { AssetLibraryError } from './contracts.ts';
 import { businessHolderType } from './references.ts';
 
@@ -205,4 +207,59 @@ export async function discardDramaExportAsset(
     [id, ownerId, dramaExportMimeType],
   );
   if (rows.length) await enqueueAssetGc(client, ownerId, [rows[0]!.key]);
+}
+
+/** The project overview's adopted media, retaining each logical position, including archives. */
+export async function adoptedProjectDownloads(
+  client: PoolClient,
+  ownerId: string,
+  projectId: string,
+): Promise<BusinessDownloadSource[]> {
+  const installed = await client.query<{ installed: boolean }>(
+    "SELECT to_regclass('mio_drama_projects') IS NOT NULL AS installed",
+  );
+  if (
+    !installed.rows[0]!.installed ||
+    !(
+      await client.query('SELECT 1 FROM mio_drama_projects WHERE owner_id=$1 AND id=$2', [
+        ownerId,
+        projectId,
+      ])
+    ).rowCount
+  )
+    throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'PROJECT_NOT_FOUND');
+  const { rows } = await client.query<{ asset_id: string; position_id: string }>(
+    `WITH current_shots AS (
+        SELECT s.id,v.episode_id,s.final_image_candidate_id,s.final_video_candidate_id
+        FROM mio_drama_storyboard_sets v JOIN mio_drama_shots s ON s.set_id=v.id
+        WHERE v.owner_id=$1 AND v.project_id=$2 AND v.is_current
+      )
+      SELECT p.cover_asset_id AS asset_id,'cover' AS position_id
+      FROM mio_drama_projects p JOIN mio_assets a ON a.owner_id=p.owner_id AND a.id=p.cover_asset_id
+      WHERE p.owner_id=$1 AND p.id=$2 AND a.content_type ~* '^(image|audio|video)/'
+      UNION ALL
+      SELECT c.asset_id,'subject/'||s.id FROM mio_drama_subjects s
+      JOIN mio_drama_subject_candidates c ON c.id=s.primary_candidate_id
+      WHERE s.owner_id=$1 AND s.project_id=$2
+      UNION ALL
+      SELECT c.asset_id,'episode/'||s.episode_id||'/shot-candidate/'||s.id FROM current_shots s
+      JOIN mio_drama_shot_candidates c ON c.id IN(s.final_image_candidate_id,s.final_video_candidate_id)
+      UNION ALL
+      SELECT a.asset_id,'episode/'||s.episode_id||'/shot-audio/'||s.id FROM current_shots s
+      JOIN mio_drama_shot_audio_clips a ON a.shot_id=s.id
+      UNION ALL
+      SELECT r.asset_id,'episode/'||r.episode_id||'/render/'||r.id FROM mio_drama_composition_renders r
+      JOIN mio_drama_episodes e ON e.id=r.episode_id AND e.owner_id=r.owner_id AND e.project_id=r.project_id
+      WHERE r.owner_id=$1 AND r.project_id=$2 AND r.state='succeeded'
+      LIMIT $3`,
+    [ownerId, projectId, PERSONAL_SUBTREE_LIMIT + 1],
+  );
+  if (rows.length > PERSONAL_SUBTREE_LIMIT)
+    throw new AssetLibraryError(HTTP_STATUS.CONFLICT, 'DOWNLOAD_EXPANSION_LIMIT');
+  return rows.map((row) => ({
+    kind: 'business_reference',
+    context: { type: 'drama_project', id: projectId },
+    positionId: row.position_id,
+    assetId: row.asset_id,
+  }));
 }

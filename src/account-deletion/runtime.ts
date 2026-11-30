@@ -311,7 +311,7 @@ export async function createAccountDeletionRuntime(options: RuntimeOptions) {
         const owners = await media.read<{
           owner_id: string;
         }>(`SELECT r.owner_id FROM mio_asset_gc_requests r
-          JOIN mio_asset_gc_objects g ON g.object_key=r.object_key WHERE g.next_attempt_at<=clock_timestamp() AND (g.state='pending'
+          JOIN mio_asset_gc_objects g ON g.object_key=r.object_key WHERE g.media_asset_id IS NULL AND g.next_attempt_at<=clock_timestamp() AND (g.state='pending'
           OR (g.state='deleting' AND g.lease_until<=clock_timestamp())) GROUP BY r.owner_id
           ORDER BY min(r.requested_at),r.owner_id LIMIT 10`);
         for (const owner of owners) {

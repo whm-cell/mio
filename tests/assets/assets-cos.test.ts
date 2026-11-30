@@ -126,6 +126,10 @@ it('uses the official SDK to bind PUT length and host and signs a private attach
     `attachment; filename*=UTF-8''${encodeURIComponent('星空猫咪_20261128_1.png')}`,
   );
   expect(named.searchParams.get('q-signature')).toBeTruthy();
+  const punctuated = new URL(storage.downloadUrl('mio/raw/example/attempt', "甲's (2)*.png"));
+  const disposition = punctuated.searchParams.get('response-content-disposition');
+  expect(disposition).toBe("attachment; filename*=UTF-8''%E7%94%B2%27s%20%282%29%2A.png");
+  expect(punctuated.searchParams.get('q-url-param-list')).toBe('response-content-disposition');
 });
 
 it('signs a private HLS segment GET for inline MPEG-TS using the official SDK', () => {
@@ -1189,5 +1193,38 @@ it('writes normalized avatar output with private ACL and immutable content check
     expect(put.mock.calls[1]![0].ACL).toBeUndefined();
   } finally {
     put.mockRestore();
+  }
+});
+
+it('exposes COS HEAD CRC64 as an exact decimal string without reading file content', async () => {
+  const seen: string[] = [];
+  const server = createServer((request, response) => {
+    seen.push(request.method!);
+    response
+      .writeHead(200, {
+        'content-length': '42',
+        etag: '"opaque-etag"',
+        'x-cos-hash-crc64ecma': '18446744073709551615',
+      })
+      .end();
+  });
+  const address = await listenLoopback(server);
+  const headObject = COS.prototype.headObject;
+  const redirect = vi.spyOn(COS.prototype, 'headObject').mockImplementation(function (
+    this: COS,
+    ...args
+  ) {
+    const client = this as unknown as { options: { Domain: string; Protocol: string } };
+    client.options.Domain = `http://127.0.0.1:${address.port}`;
+    client.options.Protocol = 'http:';
+    return headObject.apply(this, args);
+  });
+  try {
+    const result = await createCosStorage(copyFixture).head('mio/raw/example/attempt');
+    expect(result).toEqual({ size: 42, etag: '"opaque-etag"', crc64: '18446744073709551615' });
+    expect(seen).toEqual(['HEAD']);
+  } finally {
+    redirect.mockRestore();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });

@@ -30,6 +30,7 @@ interface HlsStore {
     owner: string,
     includeSegments?: boolean,
   ): Promise<MediaHlsPackage | undefined>;
+  withHlsFiles?<T>(owner: string, assetIds: readonly string[], render: () => T): Promise<T>;
 }
 
 export function mediaHlsPath(jobId: string, assetId?: string): string {
@@ -46,6 +47,7 @@ async function readPlaylist(
   read: NonNullable<AssetObjectStore['readMedia']>,
   file: HlsFile,
   signal: AbortSignal,
+  checkMissing: () => Promise<void> | undefined,
 ): Promise<string[]> {
   const size = Number(file.size_bytes);
   if (!Number.isSafeInteger(size) || size <= 0 || size > PLAYLIST_LIMIT) invalid();
@@ -53,13 +55,13 @@ async function readPlaylist(
   try {
     bytes = await read(file.object_key, file.etag, size, signal);
   } catch (error) {
-    if (
-      (error instanceof AssetError && error.code === 'ASSET_SIZE_MISMATCH') ||
-      (error &&
-        typeof error === 'object' &&
-        'statusCode' in error &&
-        (error.statusCode === 404 || error.statusCode === 412))
-    )
+    const status = (error as { statusCode?: number } | null)?.statusCode;
+    if (status === HTTP_STATUS.NOT_FOUND) {
+      signal.throwIfAborted();
+      await checkMissing();
+      invalid();
+    }
+    if ((error instanceof AssetError && error.code === 'ASSET_SIZE_MISMATCH') || status === 412)
       invalid();
     throw error;
   }
@@ -190,7 +192,9 @@ export async function mediaHls(
     missing();
   const read = objects.readMedia;
   if (!read) throw new MediaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_STORAGE_UNAVAILABLE');
-  const masterLines = await readPlaylist(read, lookup(MASTER_NAME, 'hls'), signal);
+  const readFile = (file: HlsFile) =>
+    readPlaylist(read, file, signal, () => store.withHlsFiles?.(owner, [file.asset_id], () => {}));
+  const masterLines = await readFile(lookup(MASTER_NAME, 'hls'));
   const children = masterChildren(masterLines).map((name) => lookup(name, 'hls'));
   if (!assetId) {
     for (const [index, file] of children.entries())
@@ -199,13 +203,23 @@ export async function mediaHls(
   }
   const child = children.find((file) => file.asset_id === assetId);
   if (!child) missing();
-  const childLines = await readPlaylist(read, child, signal);
-  // Validate every reference against the same owner, job and attempt before signing.
+  const childLines = await readFile(child);
+  // Parse outside the transaction. Lock only the exact segments at the point of signing.
   const pieces = childPieces(childLines, child.name).map((piece) => ({
     ...piece,
-    key: lookup(piece.name, 'segment').object_key,
+    file: lookup(piece.name, 'segment'),
   }));
-  signal.throwIfAborted();
-  for (const { line, key, expiresIn } of pieces) childLines[line] = signSegment(key, expiresIn);
-  return childLines.join('\n') + '\n';
+  const render = () => {
+    signal.throwIfAborted();
+    for (const { line, file, expiresIn } of pieces)
+      childLines[line] = signSegment(file.object_key, expiresIn);
+    return childLines.join('\n') + '\n';
+  };
+  return store.withHlsFiles
+    ? store.withHlsFiles(
+        owner,
+        pieces.map(({ file }) => file.asset_id),
+        render,
+      )
+    : render();
 }

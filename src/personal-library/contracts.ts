@@ -49,9 +49,10 @@ export interface Breadcrumb {
   readonly name: string;
   readonly displayDepth: number;
 }
-export type Selection =
-  | { readonly kind: 'folder'; readonly folderId: string; readonly baseRevision: number }
-  | { readonly kind: 'item'; readonly libraryItemId: string; readonly baseRevision: number };
+export type TreeSelection =
+  | { readonly kind: 'folder'; readonly folderId: string }
+  | { readonly kind: 'item'; readonly libraryItemId: string };
+export type Selection = TreeSelection & { readonly baseRevision: number };
 export interface TreeOperation {
   readonly requestId: string;
   readonly items: readonly Selection[];

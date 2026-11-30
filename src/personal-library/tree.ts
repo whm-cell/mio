@@ -1,7 +1,7 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { PERSONAL_SUBTREE_LIMIT, PersonalLibraryError } from './contracts.ts';
-import type { Breadcrumb, Folder, LibraryItem, Selection } from './contracts.ts';
+import type { Breadcrumb, Folder, LibraryItem, Selection, TreeSelection } from './contracts.ts';
 import type { MediaType } from '../asset-library/contracts.ts';
 
 export interface FolderRow {
@@ -78,7 +78,7 @@ export function breadcrumbs(rows: ReadonlyMap<string, FolderRow>, id: string | n
   return [rootBreadcrumb, ...path.reverse()];
 }
 export interface SelectedTree {
-  readonly roots: readonly Selection[];
+  readonly roots: readonly TreeSelection[];
   readonly folders: readonly FolderRow[];
   readonly items: readonly ItemRow[];
   readonly ancestors: ReadonlyMap<string, FolderRow>;
@@ -88,70 +88,95 @@ export interface SelectedTree {
 export async function selectTree(
   client: PoolClient,
   ownerId: string,
-  selection: readonly Selection[],
-  targetId: string | null,
+  selection: readonly (TreeSelection | Selection)[],
+  targetId?: string | null,
 ): Promise<SelectedTree> {
+  const write = targetId !== undefined;
   const folderIds = selection.flatMap((s) => (s.kind === 'folder' ? [s.folderId] : []));
   const itemIds = selection.flatMap((s) => (s.kind === 'item' ? [s.libraryItemId] : []));
-  const selectedItems = (
-    await client.query<ItemRow>(
-      'SELECT * FROM mio_personal_items WHERE owner_id=$1 AND id=ANY($2::uuid[]) ORDER BY id FOR UPDATE',
-      [ownerId, itemIds],
-    )
-  ).rows;
-  const ancestors = await folderAncestors(
-    client,
-    ownerId,
-    [
-      ...folderIds,
-      ...selectedItems.flatMap((i) => (i.folder_id === null ? [] : [i.folder_id])),
-      ...(targetId === null ? [] : [targetId]),
-    ],
-    true,
-  );
-  if (targetId !== null) activeFolder(ancestors, targetId);
+  const selectedItems =
+    itemIds.length === 0
+      ? []
+      : (
+          await client.query<ItemRow>(
+            `SELECT * FROM mio_personal_items WHERE owner_id=$1 AND id=ANY($2::uuid[]) ORDER BY id ${write ? 'FOR UPDATE' : ''}`,
+            [ownerId, itemIds],
+          )
+        ).rows;
+  const parentIds = [
+    ...folderIds,
+    ...(write || folderIds.length > 0
+      ? selectedItems.flatMap((item) => (item.folder_id === null ? [] : [item.folder_id]))
+      : []),
+    ...(targetId == null ? [] : [targetId]),
+  ];
+  const ancestors =
+    parentIds.length === 0
+      ? new Map<string, FolderRow>()
+      : await folderAncestors(client, ownerId, parentIds, write);
+  if (targetId != null) activeFolder(ancestors, targetId);
   const itemById = new Map(selectedItems.map((row) => [row.id, row]));
   for (const s of selection) {
-    const row =
-      s.kind === 'folder' ? activeFolder(ancestors, s.folderId) : itemById.get(s.libraryItemId);
-    if (!row) throw new PersonalLibraryError(HTTP_STATUS.NOT_FOUND, 'ITEM_NOT_FOUND');
+    const row = s.kind === 'folder' ? ancestors.get(s.folderId) : itemById.get(s.libraryItemId);
+    if (!row || (!write && row.state === 'purged'))
+      throw new PersonalLibraryError(
+        HTTP_STATUS.NOT_FOUND,
+        s.kind === 'folder' ? 'FOLDER_NOT_FOUND' : 'ITEM_NOT_FOUND',
+      );
     if (row.state !== 'active')
-      throw new PersonalLibraryError(HTTP_STATUS.CONFLICT, 'ITEM_NOT_ACTIVE');
-    if (row.revision !== s.baseRevision)
+      throw new PersonalLibraryError(
+        HTTP_STATUS.CONFLICT,
+        s.kind === 'folder' ? 'FOLDER_NOT_ACTIVE' : 'ITEM_NOT_ACTIVE',
+      );
+    if ('baseRevision' in s && row.revision !== s.baseRevision)
       throw new PersonalLibraryError(HTTP_STATUS.CONFLICT, 'REVISION_CONFLICT');
   }
   const selectedFolders = new Set(folderIds);
-  const roots = selection.filter((s) => {
-    let parent =
-      s.kind === 'folder'
-        ? ancestors.get(s.folderId)!.parent_id
-        : itemById.get(s.libraryItemId)!.folder_id;
-    while (parent !== null) {
-      if (selectedFolders.has(parent)) return false;
-      parent = ancestors.get(parent)!.parent_id;
-    }
-    return true;
-  });
+  const roots =
+    selectedFolders.size === 0
+      ? selection
+      : selection.filter((s) => {
+          let parent =
+            s.kind === 'folder'
+              ? ancestors.get(s.folderId)!.parent_id
+              : itemById.get(s.libraryItemId)!.folder_id;
+          while (parent !== null) {
+            if (selectedFolders.has(parent)) return false;
+            parent = ancestors.get(parent)!.parent_id;
+          }
+          return true;
+        });
   const rootsIds = roots.flatMap((s) => (s.kind === 'folder' ? [s.folderId] : []));
-  const folders = (
-    await client.query<FolderRow>(
-      `WITH RECURSIVE subtree AS (
+  const folders =
+    rootsIds.length === 0
+      ? []
+      : (
+          await client.query<FolderRow>(
+            `WITH RECURSIVE subtree AS (
       SELECT * FROM mio_personal_folders WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND state='active'
       UNION ALL SELECT f.* FROM mio_personal_folders f JOIN subtree p ON f.parent_id=p.id
         WHERE f.owner_id=$1 AND f.state='active'
     ) SELECT * FROM subtree LIMIT $3`,
-      [ownerId, rootsIds, PERSONAL_SUBTREE_LIMIT + 1],
-    )
-  ).rows;
+            [ownerId, rootsIds, PERSONAL_SUBTREE_LIMIT + 1],
+          )
+        ).rows;
   if (folders.length > PERSONAL_SUBTREE_LIMIT)
     throw new PersonalLibraryError(HTTP_STATUS.CONFLICT, 'SUBTREE_LIMIT');
-  const items = (
-    await client.query<ItemRow>(
-      `SELECT * FROM mio_personal_items WHERE owner_id=$1 AND state='active'
+  const items =
+    folders.length === 0
+      ? selectedItems
+      : (
+          await client.query<ItemRow>(
+            `SELECT * FROM mio_personal_items WHERE owner_id=$1 AND state='active'
       AND (folder_id=ANY($2::uuid[]) OR id=ANY($3::uuid[])) LIMIT $4`,
-      [ownerId, folders.map((f) => f.id), itemIds, PERSONAL_SUBTREE_LIMIT + 1 - folders.length],
-    )
-  ).rows;
+            [
+              ownerId,
+              folders.map((f) => f.id),
+              itemIds,
+              PERSONAL_SUBTREE_LIMIT + 1 - folders.length,
+            ],
+          )
+        ).rows;
   if (folders.length + items.length > PERSONAL_SUBTREE_LIMIT)
     throw new PersonalLibraryError(HTTP_STATUS.CONFLICT, 'SUBTREE_LIMIT');
   return { roots, folders, items, ancestors };

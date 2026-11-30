@@ -228,11 +228,17 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
     if (!Number.isSafeInteger(size) || size < 0 || !object.ETag)
       throw new Error('COS_INVALID_HEAD');
     const sha256 = object.headers?.['x-cos-meta-sha256'];
+    const crc64 = object.headers?.['x-cos-hash-crc64ecma'];
     const contentType = object.headers?.['content-type'];
     return {
       size,
       etag: object.ETag,
       ...(typeof sha256 === 'string' ? { sha256 } : {}),
+      ...(typeof crc64 === 'string' &&
+      /^(0|[1-9][0-9]{0,19})$/.test(crc64) &&
+      BigInt(crc64) <= 18_446_744_073_709_551_615n
+        ? { crc64 }
+        : {}),
       ...(typeof contentType === 'string' ? { contentType } : {}),
     };
   };
@@ -330,7 +336,10 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
             'response-content-disposition':
               filename === undefined
                 ? 'attachment'
-                : `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+                : `attachment; filename*=UTF-8''${encodeURIComponent(filename).replace(
+                    /['()*]/g,
+                    (char) => '%' + char.charCodeAt(0).toString(16).toUpperCase(),
+                  )}`,
           },
         }),
       );

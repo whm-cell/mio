@@ -23,9 +23,12 @@ import type {
 } from '@mio/compute-contracts';
 import { checkComputeCapacity, lockComputeCapacity } from '../capacity.ts';
 import { computeTransaction } from '../database.ts';
+import { isAssetGcUnavailable } from '../../assets/gc.ts';
+import { AssetLibraryError } from '../../asset-library/contracts.ts';
 import { registerAssetHistory } from '../../asset-library/history.ts';
 import {
   handoffAssetBootstrap,
+  lockAssetBinding,
   lockAssetOwner,
   replaceAssetHolders,
 } from '../../asset-library/references.ts';
@@ -118,6 +121,10 @@ export class MediaStore {
   async ownerView(id: string, owner: string): Promise<MediaJobViewRow | undefined> {
     return (await this.pool.query<MediaJobViewRow>(ownerViewSQL, [id, owner])).rows[0];
   }
+  assetKeyUnavailable(owner: string, key: string): Promise<boolean> {
+    return isAssetGcUnavailable(this.pool, owner, key);
+  }
+
   async hlsPackage(
     id: string,
     owner: string,
@@ -130,12 +137,29 @@ export class MediaStore {
           'object_key',f.object_key,'size_bytes',f.size_bytes::text,'etag',f.etag,'sha256',f.sha256
         )) AS files
         FROM mio_media_jobs j JOIN mio_media_files f ON f.job_id=j.id
+        JOIN mio_assets a ON a.id=f.asset_id
         WHERE j.id=$1 AND j.owner_id=$2 AND j.state='succeeded' AND j.operation='video.derivatives'
           AND (f.role='hls' OR ($3::boolean AND f.role='segment'))
-        GROUP BY j.id`,
+        GROUP BY j.id HAVING bool_and(a.owner_id=$2 AND a.raw_key IS NOT DISTINCT FROM f.object_key
+          AND (f.role<>'hls' OR (a.state='ready' AND NOT EXISTS(
+            SELECT 1 FROM mio_asset_gc_objects g WHERE g.object_key=f.object_key
+              AND g.state IN ('pending','deleting','deleted')
+          ))))`,
         [id, owner, includeSegments],
       )
     ).rows[0];
+  }
+  async withHlsFiles<T>(owner: string, assetIds: readonly string[], render: () => T): Promise<T> {
+    return computeTransaction(this.pool, async (client) => {
+      try {
+        await lockAssetBinding(client, owner, assetIds);
+      } catch (error) {
+        if (error instanceof AssetLibraryError && error.code === 'ASSET_NOT_FOUND')
+          throw new MediaError(HTTP_STATUS.NOT_FOUND, 'MEDIA_HLS_NOT_FOUND');
+        throw error;
+      }
+      return render();
+    });
   }
   async list(owner: string): Promise<MediaJobViewRow[]> {
     return computeTransaction(this.pool, async (client) => {
@@ -269,6 +293,10 @@ export class MediaStore {
       if (job.state !== 'failed' || job.cancel_requested || job.attempt >= 3)
         throw new MediaError(HTTP_STATUS.CONFLICT, 'MEDIA_RETRY_NOT_ALLOWED');
       await checkComputeCapacity(client, owner);
+      // A new manual attempt must reacquire the original inputs before publishing its command.
+      await replaceAssetHolders(client, owner, [
+        { type: 'media:input', id, assetIds: job.inputs.map(({ assetId }) => assetId) },
+      ]);
       const next = await nextMediaAttempt(client, job);
       await client.query(
         'INSERT INTO mio_media_retries(owner_id,request_id,job_id,attempt_id) VALUES($1,$2,$3,$4)',

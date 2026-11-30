@@ -136,7 +136,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 ### 个人库共同约定
 
-以下入口随资产库注册，复用 `MIO_ASSETS_DATABASE_URL`、既有资产库池及显式 `assets:migrate --apply`。当前开放目录树、保存、搜索、逻辑回收和个人库专用本地直传；回收站恢复/清空/彻底删除、物理 GC、下载清单与添加到新画布不由这些入口提供。
+以下入口随资产库注册，复用 `MIO_ASSETS_DATABASE_URL`、既有资产库池及显式 `assets:migrate --apply`。当前开放目录树、保存、搜索、逻辑回收和个人库专用本地直传；下载原件及清单使用下文独立入口。
 
 - 所有逻辑 ID 与 `requestId` 均为 UUID v4。`folderId=null` 表示“我的资产”虚拟根，`displayDepth=1`；直属文件夹为 2，最多 10 层。
 - 用户输入名称去首尾空白后为 1..255 个 JavaScript 字符单元，须为完整 Unicode 字符串，不含控制字符、`/` 或 `\`。同父目录活动文件夹按数据库 `lower(btrim(name))` 强制唯一，根目录同样受约束；文件允许同名。改名与选择可变对象要求正安全整数 `baseRevision`，陈旧版本返回 409。
@@ -306,3 +306,83 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 错误：404 ASSET_NOT_FOUND；400 BODY_INVALID / QUERY_INVALID；其余沿共同约定。已取消后调用 complete 为 409 ASSET_CANCELLED。
 
 副作用：与 complete 在绑定行锁下互斥，只有一个终态获胜。未完成对象标记取消/expired，保留原 24 小时 staging 清理期限，避免仍有效的 300 秒 PUT 在过早清理后重建泄漏对象；失败与过期同样沿既有 staging 清理。取消、失败、过期均不创建个人库文件、生成历史或回收批次。刷新后的客户端未完成队列不由后端恢复；前端队列切目录/刷新行为须在外部前端联合验收。
+
+## POST /api/v1/downloads/resolve
+
+身份：当前登录用户。
+
+输入：允许 Origin 的 JSON `{source}`，无查询参数。`source` 使用以下稳定身份。ID 均为小写 UUID v4，`positionId` 为已保存的业务位置标识，长度为 1 至 255。
+
+- `{kind:"generation_history",historyId}` 选取本人的活动历史。
+- `{kind:"item",libraryItemId}` 选取本人的活动个人库文件。
+- `{kind:"business_reference",assetId,context:{type:"canvas"|"drama_project",id},positionId}` 选取该作品中本人已保存的确切媒体位置。作品归档和来源历史回收后仍可按现存位置访问。清单和单文件解析均验证作品确实已创建且属于当前账号。
+
+成功：200 `{source,assetId,name,contentType,size,downloadUrl,expiresAt}`。`name` 使用逻辑名称及对应已登记媒体类型的扩展名，`size` 为原件字节数，`expiresAt` 为 UTC 秒级签名截止时间。临时 COS 凭据可提前失效。签名以 attachment 方式授权浏览器直连私有 COS GET，默认有效 5 分钟。续签时重新提交同一 `source`，并重新核对归属、状态和保存位置。
+
+错误：无权、缺失、已彻底删除或已认领清理的资产返回 404。本人历史或文件已在回收站时返回 409。
+
+副作用：签名只读，无资产持有变更或文件内容读取。
+
+## POST /api/v1/downloads/manifest
+
+身份：当前登录用户。
+
+输入：`{items}` 或 `{dramaProjectId}`，Origin 和 JSON 规则同下载解析，正文上限 256 KiB。`items` 为 1 至 200 个不同逻辑身份，可混合单文件 `source` 和 `{kind:"folder",folderId}`。`dramaProjectId` 取本人项目总览中的媒体封面、主体当前定稿、当前分镜定稿图和视频、当前分镜配音与成功成片。每个位置均需具有本人有效持有。
+
+成功：200 `{directories,files,expiresAt}`。`directories` 为 `{folderId,path}` 数组，包含空目录。`files` 在单文件解析字段上附加包内 `path`、`sha256` 及 `crc64`。摘要来自 COS `HEAD`，字段缺失时相应值为 `null`。CRC64 以十进制字符串表达。服务端按原件去重并有界读取元数据。下载仍以逻辑身份输出不同副本。新签名在元数据全部核验后产生，清单级 `expiresAt` 为最早的文件签名截止。`files[].source` 可单独续签。
+
+目录递归展开，父子同选保留一次，展开上限 500 包含目录及文件。路径使用 UTF-8 相对路径和 `/`，总长不超过 240 字节。同级名称冲突按稳定逻辑身份编号，规范化处理穿越、非法字符与超长名称。源名称和目录位置保持原样。
+
+错误：重复选择或超过请求上限返回 400。无权、缺失或彻底删除返回 404。本人回收条目、展开超限及原件大小不一致返回 409。任一项失败时整次请求失败。
+
+副作用：应用只返回 JSON 清单和签名。浏览器从 COS 读取并流式组装本地 ZIP。
+
+## GET /api/v1/recycle-bin
+
+身份：当前登录用户。
+
+输入：`limit=1..100`，默认 20。`cursor` 可省略，仅用于本人连续翻页。
+
+成功：200 `{items,nextCursor}`。按 `deletedAt` 和 `recycleBatchId` 降序排列开放批次。条目为 `{recycleBatchId,kind,rootId,name,snapshot,deletedAt,expiresAt,remainingDays}`。`kind` 为 `history`、`library_item` 或 `folder`。`snapshot` 保留删除时的原路径或历史来源。文件夹只显示一条顶层批次。到期时间为删除时刻加 30 天，剩余天数向上取整，已到期开放批次显示 0。末页 `nextCursor=null`。
+
+错误：不可用游标或未知查询参数返回 400。
+
+副作用：只读。后台启动时及此后每小时启动一轮，按每页最多 200 个开放批次推进本轮到期集合。忙碌或失败的账号留到后续轮次，其他账号继续清理，锁序与交互操作一致。
+
+## POST /api/v1/recycle-bin/restores
+
+身份：当前登录用户，须提供允许的 Origin。
+
+输入：JSON `{requestId,batchIds}`。`requestId` 为小写 UUID v4，`batchIds` 为 1 至 200 个不同的小写 UUID v4。输入顺序属于幂等请求内容。
+
+成功：200 `{items:[{recycleBatchId,kind,actualParentId,actualPath,actualName,renamed,fallbackToRoot}]}`，按输入顺序返回。同请求 ID 和同输入重放原响应。历史恢复原记录和完成时间。个人库从冻结批次恢复，`actualPath` 是从我的资产根到实际父目录的面包屑，文件名另见 `actualName`。历史的 `actualPath` 为空数组。原父目录失效或当前位置无法容纳完整子树时落在根目录。文件夹同名按“副本”“副本 2”等编号，文件可同名。
+
+错误：缺失或他人批次返回 404 `RECYCLE_BATCH_NOT_FOUND`。已到期返回 409 `RECYCLE_BATCH_EXPIRED`，已终结返回 409 `RECYCLE_BATCH_NOT_OPEN`。同请求 ID 异参返回 409 `IDEMPOTENCY_CONFLICT`。重复 ID 返回 400 `BODY_INVALID`。
+
+副作用：原子恢复本人选中批次并重新建立相应活动持有。较早独立回收的子项仅在其所属批次也被明确选中时恢复。
+
+## POST /api/v1/recycle-bin/purges
+
+身份：当前登录用户，须提供允许的 Origin。
+
+输入：JSON `{requestId,batchIds}`，ID 与幂等规则同恢复接口。
+
+成功：200 `{purgedBatchCount}`，同请求 ID 和同输入重放原响应。
+
+错误：缺失或他人批次返回 404，已终结及幂等异参返回 409，重复 ID 或格式错误返回 400。
+
+副作用：单事务彻底删除指定批次的逻辑条目，释放该批次的冻结持有。历史原位保留 `purged` 防重放记录。其他活动副本和业务持有继续有效，接口无需 COS 调用。
+
+## POST /api/v1/recycle-bin/empty
+
+身份：当前登录用户，须提供允许的 Origin。
+
+输入：JSON `{requestId}`，小写 UUID v4。
+
+成功：200 `{purgedBatchCount}`。同请求 ID 重放原计数。
+
+错误：无效请求 ID 或额外字段返回 400。
+
+副作用：单事务永久清理当前语句快照中该账号的全部开放批次。随后发生的新删除保留在回收站。清空只更新数据库。
+
+普通媒体清扫的候选须释放全部有效持有。实删配置开启后，已认领原件的绑定与新读取统一返回 404 `ASSET_NOT_FOUND`。任务完成态回执保留原任务状态和结果 ID。已清扫的结果无法取签，依赖已清扫冻结输入的新重试返回 404 `ASSET_NOT_FOUND`。正式对象的实际确认和权限见 [COS 清扫契约](../integrations/cos.md#已解除全部持有的登记媒体)。

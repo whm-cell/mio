@@ -1,4 +1,5 @@
 import type { PoolClient } from 'pg';
+import { isUuidV4 } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { AssetLibraryError } from './contracts.ts';
 import type { MediaType, ResolveContext } from './contracts.ts';
@@ -32,27 +33,28 @@ export type ExpectedReferenceMedia = Readonly<
   { assetId: string } & ({ mediaType: MediaType } | { mediaTypes: readonly MediaType[] })
 >;
 
-/** Same-media-database transaction only. Install every new location before releasing any old one. */
-export async function replaceAssetHolders(
+/** All new references use the same owner and ready media rows as ordinary GC. */
+export async function lockAssetBinding(
   client: PoolClient,
   ownerId: string,
-  holders: readonly StorageHolder[],
+  ids: readonly string[],
   media?: MediaType | readonly ExpectedReferenceMedia[],
-): Promise<void> {
+) {
   await lockAssetOwner(client, ownerId);
-  const ids = [...new Set(holders.flatMap((holder) => holder.assetIds))];
-  const assets = await client.query<{ id: string; raw_key: string; content_type: string }>(
+  if (ids.length === 0) return [];
+  const ready = await client.query<{ id: string; raw_key: string; content_type: string }>(
     `SELECT id,raw_key,content_type FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[])
       AND state='ready' AND raw_key IS NOT NULL
       AND ($3::text IS NULL OR content_type LIKE $3||'/%') ORDER BY id FOR UPDATE`,
     [ownerId, ids, typeof media === 'string' ? media : null],
   );
-  if (assets.rowCount !== ids.length)
+  if (ready.rowCount !== ids.length)
     throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
-  if (media !== undefined && typeof media !== 'string') {
-    const contentTypes = new Map(assets.rows.map((asset) => [asset.id, asset.content_type]));
+  if (Array.isArray(media)) {
+    const contentTypes = new Map(ready.rows.map((asset) => [asset.id, asset.content_type]));
+    const accepted = media as readonly ExpectedReferenceMedia[];
     if (
-      media.some((reference) => {
+      accepted.some((reference) => {
         const type = contentTypes.get(reference.assetId)?.toLowerCase();
         const types = 'mediaType' in reference ? [reference.mediaType] : reference.mediaTypes;
         return !types.some((candidate) => type?.startsWith(candidate + '/'));
@@ -60,30 +62,89 @@ export async function replaceAssetHolders(
     )
       throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
   }
-  // Match the existing GC key protocol, mapping an already claimed key to the public 404.
-  for (const asset of assets.rows) {
-    await client.query("SELECT pg_advisory_xact_lock(hashtextextended('mio:asset-gc:'||$1,0))", [
-      asset.raw_key,
-    ]);
-  }
   const claimed = await client.query(
     `SELECT 1 FROM mio_asset_gc_objects WHERE object_key=ANY($1::text[])
       AND state IN ('pending','deleting','deleted') LIMIT 1`,
-    [assets.rows.map((asset) => asset.raw_key)],
+    [ready.rows.map((asset) => asset.raw_key)],
   );
   if (claimed.rowCount) throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
-  for (const holder of holders)
-    await client.query(
-      `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
-        SELECT $1,id,$3,$4 FROM unnest($2::uuid[]) id ON CONFLICT DO NOTHING`,
-      [ownerId, holder.assetIds, holder.type, holder.id],
-    );
-  for (const holder of holders)
-    await client.query(
-      `DELETE FROM mio_asset_holders WHERE owner_id=$1 AND holder_type=$2 AND holder_id=$3
-        AND NOT(asset_id=ANY($4::uuid[]))`,
-      [ownerId, holder.type, holder.id, holder.assetIds],
-    );
+  return ready.rows;
+}
+
+const holderRecords = `jsonb_to_recordset($2::jsonb) h(type text,id text,"assetIds" uuid[])`;
+
+/** Install prospective holds before the independent source can commit its new references. */
+export async function addAssetHolders(
+  client: PoolClient,
+  ownerId: string,
+  holders: readonly StorageHolder[],
+  media?: MediaType | readonly ExpectedReferenceMedia[],
+): Promise<void> {
+  const ids = [...new Set(holders.flatMap((holder) => holder.assetIds))];
+  await lockAssetBinding(client, ownerId, ids, media);
+  if (ids.length === 0) return;
+  await client.query(
+    `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+      SELECT $1,a.id,h.type,h.id FROM ${holderRecords}
+      CROSS JOIN LATERAL unnest(h."assetIds") AS a(id) ON CONFLICT DO NOTHING`,
+    [ownerId, JSON.stringify(holders)],
+  );
+}
+
+/** Same-media-database transaction only. Install every new location before releasing any old one. */
+export async function replaceAssetHolders(
+  client: PoolClient,
+  ownerId: string,
+  holders: readonly StorageHolder[],
+  media?: MediaType | readonly ExpectedReferenceMedia[],
+): Promise<void> {
+  await addAssetHolders(client, ownerId, holders, media);
+  if (holders.length === 0) return;
+  const { rows } = await client.query<{ asset_id: string; holder_type: string; holder_id: string }>(
+    `DELETE FROM mio_asset_holders p USING ${holderRecords}
+      WHERE p.owner_id=$1 AND p.holder_type=h.type AND p.holder_id=h.id
+        AND NOT(p.asset_id=ANY(h."assetIds")) RETURNING p.asset_id,p.holder_type,p.holder_id`,
+    [ownerId, JSON.stringify(holders)],
+  );
+  await releaseWorkBootstrap(client, ownerId, rows);
+}
+
+/** A removed saved position proves adoption. A prepared copy with no project yet proves only a reservation. */
+async function releaseWorkBootstrap(
+  client: PoolClient,
+  ownerId: string,
+  released: readonly { asset_id: string; holder_type: string; holder_id: string }[],
+): Promise<void> {
+  const work = released.flatMap(({ asset_id, holder_type, holder_id }) => {
+    const [kind, id] = holder_type.split(':');
+    return (kind === 'canvas' || kind === 'drama_project') &&
+      id !== undefined &&
+      isUuidV4(id) &&
+      !holder_id.includes('/task/')
+      ? [{ asset_id, kind, id }]
+      : [];
+  });
+  if (work.length === 0) return;
+  const {
+    rows: [installed],
+  } = await client.query<{ canvas: boolean; drama: boolean }>(
+    `SELECT to_regclass('mio_canvases') IS NOT NULL AS canvas,
+      to_regclass('mio_drama_projects') IS NOT NULL AS drama`,
+  );
+  const canvas = installed!.canvas
+    ? `OR (b.kind='canvas' AND EXISTS(SELECT 1 FROM mio_canvases c WHERE c.owner_id=$1 AND c.id=b.id))`
+    : '';
+  const drama = installed!.drama
+    ? `OR (b.kind='drama_project' AND EXISTS(SELECT 1 FROM mio_drama_projects p WHERE p.owner_id=$1 AND p.id=b.id))`
+    : '';
+  if (!canvas && !drama) return;
+  await client.query(
+    `DELETE FROM mio_asset_holders h
+      USING jsonb_to_recordset($2::jsonb) b(asset_id uuid,kind text,id uuid)
+      WHERE h.owner_id=$1 AND h.holder_type='asset' AND h.holder_id=h.asset_id::text
+        AND h.asset_id=b.asset_id AND (false ${canvas} ${drama})`,
+    [ownerId, JSON.stringify(work)],
+  );
 }
 
 /** The calling domain has already authorized the context and exact saved position. */
@@ -122,6 +183,7 @@ export async function handoffAssetBootstrap(
   ownerId: string,
   assetIds: readonly string[],
 ): Promise<void> {
+  if (assetIds.length === 0) return;
   await lockAssetOwner(client, ownerId);
   await client.query(
     `DELETE FROM mio_asset_holders h WHERE h.owner_id=$1 AND h.asset_id=ANY($2::uuid[])

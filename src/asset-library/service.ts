@@ -8,6 +8,8 @@ import type {
   ResolveInput,
 } from './contracts.ts';
 import type { AssetDerivative, AssetLibraryStore, ResolvableAsset } from './store.ts';
+import { startRecycleExpiry } from './recycle-worker.ts';
+import { createDownloads } from './download-service.ts';
 import type { HistoryRow } from './history.ts';
 import { createPersonalUploads } from '../personal-library/uploads.ts';
 import { dramaExportMimeType, dramaSourceMimeTypes, readDramaImportFile } from './project-files.ts';
@@ -18,8 +20,10 @@ export function createAssetLibraryService(
   store: AssetLibraryStore,
   objects: AssetObjectStore,
   hlsEnabled: boolean,
+  expireRecycleBatches = false,
 ) {
   const uploads = createPersonalUploads(store.uploads, objects);
+  const expiry = expireRecycleBatches ? startRecycleExpiry(store.recycle) : undefined;
   function preview(
     asset: ResolvableAsset,
     derived: readonly AssetDerivative[],
@@ -101,6 +105,8 @@ export function createAssetLibraryService(
 
   return {
     uploads,
+    recycle: store.recycle,
+    downloads: createDownloads(store, objects),
     async readDramaImport(
       ownerId: string,
       projectId: string,
@@ -170,7 +176,7 @@ export function createAssetLibraryService(
       };
     },
     close: async () => {
-      await uploads.close();
+      await Promise.all([uploads.close(), expiry?.close()]);
       await store.close();
     },
   };

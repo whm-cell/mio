@@ -19,8 +19,6 @@ import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persis
 import { normalizeSessionTitle } from '@deepseek-ai/dsh-session-title';
 import { PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { isUuidV4 } from '@mio/foundation/identifiers';
-import { isPlainJsonRecord } from '@deepseek-ai/dsh-tools';
 import type { ConversationConfig } from '../conversations/config.ts';
 import {
   ConversationError,
@@ -48,6 +46,10 @@ import {
   trackConversationToolCheckpoints,
 } from './conversation-checkpoints.ts';
 import { ConversationCompaction, measureConversationContext } from './conversation-compaction.ts';
+import {
+  protectConversationToolAssets,
+  retainedConversationAssets,
+} from './conversation-assets.ts';
 import { stageProjectContext } from './conversation-context.ts';
 import type { ProjectContext } from './conversation-context.ts';
 import type {} from './kernel.ts';
@@ -233,16 +235,19 @@ export function createDshConversationEngine(
       const { events } = await ctx.mioKernel.readPersistedHistory(sourceId);
       return forkBoundary(events, upToSeq);
     },
-    async fork(sourceId, targetId, upToSeq, selection) {
+    async fork(sourceId, targetId, upToSeq, selection, protectAssetIds, signal) {
       if (closing) throw new Error('MIO_ENGINE_CLOSED');
       await inSessionOrder(targetId, async () => {
-        const { events } = await ctx.mioKernel.readPersistedHistory(sourceId);
+        const { events } = await ctx.mioKernel.readPersistedHistory(sourceId, signal);
         const boundary = forkBoundary(events, upToSeq);
+        const prefix = events.slice(0, boundary + 1);
+        if (protectAssetIds) await protectAssetIds(retainedConversationAssets(prefix));
         await ctx.mioKernel.createFork(
           sourceId,
           targetId,
-          events.slice(0, boundary + 1),
+          prefix,
           selectedOptions(selection),
+          signal,
         );
       });
     },
@@ -253,48 +258,7 @@ export function createDshConversationEngine(
         throw error;
       });
       if (stored === null) return null;
-      const { events } = stored;
-      const ids = new Set<string>();
-      const calls = new Map<string, SessionEvent<'tool/call'>['data']>();
-      for (const event of events) {
-        if (event.type === 'tool/call') {
-          if (event.data.name === 'inspect_image_asset' || event.data.name === 'submit_image_job')
-            calls.set(event.data.callId, event.data);
-          continue;
-        }
-        const content =
-          event.type === 'user/message' && event.data.source.kind === 'user'
-            ? event.data.content
-            : event.type === 'tool/result' && !event.data.message.isError
-              ? event.data.message.content
-              : [];
-        for (const block of content) {
-          if (block.type !== 'image') continue;
-          const assetId = conversationImageAssetId(String(block.attachment.attachmentId));
-          if (assetId) ids.add(assetId);
-        }
-        if (event.type !== 'tool/result') continue;
-        const call = calls.get(event.data.message.toolCallId);
-        calls.delete(event.data.message.toolCallId);
-        if (event.data.message.isError || !isAppendSurfaceEvent(event)) continue;
-        const card =
-          parseImageJobPresentationMeta(event.data.meta) ??
-          parseAudioJobPresentationMeta(event.data.meta);
-        for (const assetId of card?.job.assetIds ?? []) ids.add(assetId);
-        const video = parseVideoJobPresentationMeta(event.data.meta);
-        for (const output of video?.job.outputs ?? []) if (output.assetId) ids.add(output.assetId);
-        if (!call) continue;
-        // Only a successful owner-authorized tool invocation can establish input references.
-        const args: unknown = JSON.parse(call.arguments);
-        if (!isPlainJsonRecord(args)) continue;
-        const inputs =
-          call.name === 'inspect_image_asset'
-            ? [args.assetId]
-            : [...(Array.isArray(args.imageAssetIds) ? args.imageAssetIds : []), args.maskAssetId];
-        for (const assetId of inputs)
-          if (typeof assetId === 'string' && isUuidV4(assetId)) ids.add(assetId);
-      }
-      return [...ids];
+      return retainedConversationAssets(stored.events);
     },
     async hasRetainedImages(id) {
       const view = await ctx.mioKernel.readPersistedView(id);
@@ -574,6 +538,7 @@ export function createDshConversationEngine(
       const compactionBudget = { used: false };
       const resume = () =>
         ctx.mioKernel.resume(id, runOptions, (agentCtx, agent) => {
+          if (observedBinding) protectConversationToolAssets(agentCtx, agent, observedBinding);
           const oldNodes = new Set(agent.session.surface.nodes);
           oldImageCount = () => {
             let count = 0;
@@ -818,6 +783,7 @@ export function createDshConversationEngine(
       const running = (async () => {
         const handle = await entry.opening;
         try {
+          if (!entry.stop && images.length) await observedBinding?.assertStorageWriter?.();
           if (entry.stop)
             return entry.stop === 'user' ? ('cancelled' as const) : ('unknown' as const);
           const message = createUserMessage({

@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS mio_personal_folders (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS mio_personal_folder_sibling_name
   ON mio_personal_folders(owner_id,parent_id,lower(btrim(name))) NULLS NOT DISTINCT WHERE state='active';
+CREATE INDEX IF NOT EXISTS mio_personal_folders_recycled
+  ON mio_personal_folders(owner_id,recycle_batch_id) WHERE state='recycled';
 CREATE INDEX IF NOT EXISTS mio_personal_folder_page
   ON mio_personal_folders(owner_id,parent_id,name COLLATE "C",id) WHERE state='active';
 CREATE TABLE IF NOT EXISTS mio_personal_items (
@@ -38,6 +40,10 @@ CREATE TABLE IF NOT EXISTS mio_personal_items (
   FOREIGN KEY(owner_id,asset_id) REFERENCES mio_assets(owner_id,id),
   FOREIGN KEY(owner_id,recycle_batch_id) REFERENCES mio_recycle_batches(owner_id,id)
 );
+CREATE INDEX IF NOT EXISTS mio_personal_item_active_asset
+  ON mio_personal_items(owner_id,asset_id) WHERE state='active';
+CREATE INDEX IF NOT EXISTS mio_personal_items_recycled
+  ON mio_personal_items(owner_id,recycle_batch_id) WHERE state='recycled';
 CREATE INDEX IF NOT EXISTS mio_personal_item_page
   ON mio_personal_items(owner_id,folder_id,name COLLATE "C",id) WHERE state='active';
 CREATE INDEX IF NOT EXISTS mio_personal_item_name_search

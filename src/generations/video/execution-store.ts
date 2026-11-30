@@ -4,6 +4,7 @@ import { createId } from '@mio/foundation/identifiers';
 import { utcISOString } from '@mio/foundation/time';
 import { GenerationError } from '../errors.ts';
 import { transaction } from '../transaction.ts';
+import { isAssetGcDeleted } from '../../assets/gc.ts';
 import { registerAssetHistory } from '../../asset-library/history.ts';
 import { handoffAssetBootstrap, lockAssetOwner } from '../../asset-library/references.ts';
 import {
@@ -180,6 +181,9 @@ export class VideoExecutionStore {
       )
     ).rows;
   }
+  isOutputDeleted(owner: string, key: string): Promise<boolean> {
+    return isAssetGcDeleted(this.pool, owner, key);
+  }
   async cleanupResult(id: string, cleaned: boolean): Promise<void> {
     await this.pool.query(
       `UPDATE mio_video_executions SET
@@ -279,6 +283,7 @@ export class VideoExecutionStore {
           if (canReplay) return 'deferred';
           canQuery = false;
         }
+        if (canQuery) await lockAssetOwner(client, receipt.ownerId);
       }
       // Keep an expired ID or a volatile ID without quota for reconciliation only.
       const changed = await client.query<{ phase: 'waiting' | 'done' }>(

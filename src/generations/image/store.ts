@@ -22,6 +22,7 @@ import type {
 import { GenerationError } from '../errors.ts';
 import { checkGenerationSchema } from '../schema.ts';
 import { VideoGenerationStore } from '../video/store.ts';
+import { isAssetGcDeleted, isAssetGcUnavailable } from '../../assets/gc.ts';
 import { registerAssetHistory } from '../../asset-library/history.ts';
 import {
   handoffAssetBootstrap,
@@ -163,6 +164,10 @@ export class GenerationStore {
     ).rows;
   }
 
+  isOutputDeleted(owner: string, key: string): Promise<boolean> {
+    return isAssetGcDeleted(this.pool, owner, key);
+  }
+
   async markFilesCleaned(id: string, ref: CheckpointRef): Promise<void> {
     await this.pool.query(
       `UPDATE mio_image_executions e SET checkpoint=checkpoint||'{"cleaned":true}'::jsonb
@@ -273,6 +278,10 @@ export class GenerationStore {
       assetIds: row.outputs.map((output) => output.assetId),
       outputs: row.outputs,
     };
+  }
+
+  assetKeyUnavailable(owner: string, key: string): Promise<boolean> {
+    return isAssetGcUnavailable(this.pool, owner, key);
   }
 
   async imageInputs(owner: string, assetIds: string[]): Promise<Map<string, ImageInputAsset>> {
@@ -593,6 +602,8 @@ export class GenerationStore {
       if (row.state === 'materializing' || row.state === 'submitted' || row.state === 'processing')
         return;
       if (row.upstream_task_id && ['failed', 'unknown'].includes(row.state)) {
+        // Hold the owner's media while the recovery moves across its query deadline.
+        await lockAssetOwner(client, owner);
         const allowed = await client.query(
           `UPDATE mio_image_jobs SET state='processing',error_code=NULL,next_query_at=now()
            WHERE id=$1 AND query_attempt<async_max_queries AND async_deadline>statement_timestamp()

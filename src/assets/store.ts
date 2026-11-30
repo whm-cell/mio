@@ -1,6 +1,10 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createLogger } from '@mio/foundation/logging';
 import { Pool } from 'pg';
+import { AccountDomainStore } from '../account-deletion/domain-store.ts';
+import { createMediaAssetGc, startMediaAssetGc } from './gc.ts';
+import type { AssetObjectStore } from './contracts.ts';
+import type { StorageHolderSource } from './storage-worker.ts';
 import { checkAssetSchema } from './schema.ts';
 import { AssetError } from './contracts.ts';
 import { mediaHlsPath } from '../compute/media/hls.ts';
@@ -69,6 +73,20 @@ export class AssetStore {
     this.derivativesEnabled = derivativesEnabled;
   }
 
+  startMediaGc(
+    objects: AssetObjectStore,
+    sources: readonly StorageHolderSource[],
+    deleteEnabled: boolean,
+  ) {
+    const gc = createMediaAssetGc(
+      new AccountDomainStore(this.pool),
+      objects,
+      sources,
+      deleteEnabled,
+    );
+    return startMediaAssetGc(gc, deleteEnabled);
+  }
+
   async accountClosed(owner: string): Promise<boolean> {
     return Boolean(
       (await this.pool.query('SELECT 1 FROM mio_closed_accounts WHERE user_id=$1', [owner]))
@@ -87,6 +105,16 @@ export class AssetStore {
         (await client.query('SELECT 1 FROM mio_closed_accounts WHERE user_id=$1', [owner])).rowCount
       )
         throw new Error('ACCOUNT_DELETED');
+      await client.query('SELECT id FROM mio_assets WHERE raw_key=$1 FOR NO KEY UPDATE', [key]);
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended('mio:asset-gc:'||$1,0))", [
+        key,
+      ]);
+      const existing = await client.query(
+        `SELECT 1 FROM mio_asset_gc_objects WHERE object_key=$1 AND
+          (owner_id<>$2 OR state IN ('pending','deleting','deleted'))`,
+        [key, owner],
+      );
+      if (existing.rowCount) throw new AssetError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
       await client.query(
         `INSERT INTO mio_asset_gc_objects(object_key,owner_id,state) VALUES($1,$2,'held')
         ON CONFLICT(object_key) DO NOTHING`,
@@ -116,7 +144,9 @@ export class AssetStore {
       await this.pool.query<AssetRow>(
         `SELECT a.*, a.expires_at<=now() AS upload_expired,
           EXISTS(SELECT 1 FROM mio_personal_uploads u WHERE u.asset_id=a.id) AS personal_upload
-         FROM mio_assets a WHERE a.id=$1 AND a.owner_id=$2`,
+         FROM mio_assets a WHERE a.id=$1 AND a.owner_id=$2
+          AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects g WHERE g.object_key=a.raw_key
+            AND g.state IN ('pending','deleting','deleted'))`,
         [id, owner],
       )
     ).rows[0];
@@ -137,8 +167,10 @@ export class AssetStore {
         `SELECT id,raw_key,content_type,size_bytes,
          CASE WHEN raw_key LIKE 'mio/raw/%' AND staging_key<>raw_key THEN NULL
               ELSE source_etag END AS raw_etag
-         FROM mio_assets
-         WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND state='ready' AND raw_key IS NOT NULL`,
+         FROM mio_assets a
+         WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND state='ready' AND raw_key IS NOT NULL
+          AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects g WHERE g.object_key=a.raw_key
+            AND g.state IN ('pending','deleting','deleted'))`,
         [ownerId, ids],
       )
     ).rows;

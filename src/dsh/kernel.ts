@@ -5,7 +5,10 @@ import type { AgentHandle, AgentOptions, AgentSetup } from '@deepseek-ai/dsh-age
 import type {} from '@deepseek-ai/dsh-agent-loop';
 import { Session, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session';
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session';
-import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence';
+import {
+  SessionAlreadyOwnedError,
+  SessionPersistenceNotFoundError,
+} from '@deepseek-ai/dsh-session-persistence';
 import { readColdSessionLog } from '@deepseek-ai/dsh-session-query';
 import { denyModelTools } from './policy.ts';
 
@@ -74,13 +77,15 @@ export default class MioKernel extends Service {
     targetId: string,
     seed: readonly SessionEvent[],
     options: AgentOptions,
+    signal?: AbortSignal,
   ): Promise<void> {
     const parent = SessionId(sourceId);
     const target = SessionId(targetId);
     const inheritedEventCount = SessionLogOffset(seed.length);
-    const existing = await this.readPersistedHistory(targetId).catch((error: unknown) => {
+    const existing = await this.readPersistedHistory(targetId, signal).catch((error: unknown) => {
       if (!(error instanceof SessionPersistenceNotFoundError)) throw error;
     });
+    signal?.throwIfAborted();
     if (existing) {
       const marker = existing.events[inheritedEventCount];
       if (
@@ -101,6 +106,7 @@ export default class MioKernel extends Service {
         inheritedEventCount,
         meta: { isSeeded: true, parentSession: parent },
         agentOptions: options,
+        ...(signal && { signal }),
         setup: (agentCtx, agent) => {
           denyModelTools(agentCtx);
           // A queued input from the source never authorizes work in the child.
@@ -109,9 +115,23 @@ export default class MioKernel extends Service {
       }),
     );
     try {
+      signal?.throwIfAborted();
       await this.flush(handle.agent.session);
     } finally {
       await handle.dispose();
+    }
+  }
+
+  /** The startup recovery path may clear an interrupted request only after the old writer drains. */
+  async assertSessionSettled(id: string): Promise<void> {
+    try {
+      const writer = await this.ctx.sessionPersistence.open(SessionId(id), 'write');
+      await writer.close();
+    } catch (error) {
+      if (error instanceof SessionPersistenceNotFoundError) return;
+      if (error instanceof SessionAlreadyOwnedError)
+        throw new Error('CONVERSATION_INSTANCE: previous native writer is still active');
+      throw error;
     }
   }
 

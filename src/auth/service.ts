@@ -83,16 +83,19 @@ export async function createAuthentication(
         return { userId: session.user.id, sessionId: session.session.id };
       },
       profile: (userId: string) => readUserProfile(pool, userId),
-      /** Disabling login does not release a persisted avatar's media hold. No public profile bypass. */
+      /** Skip reconciliation while a profile transaction may still commit its protected avatar. */
       async avatarAssetId(userId: string): Promise<string | null> {
         const result = await pool.query<{ avatarAssetId: string | null }>(
-          'SELECT "avatarAssetId" FROM "user" WHERE id=$1',
+          'SELECT "avatarAssetId" FROM "user" WHERE id=$1 FOR SHARE NOWAIT',
           [userId],
         );
         return result.rows[0]?.avatarAssetId ?? null;
       },
-      updateProfile: (userId: string, patch: UserProfilePatch) =>
-        updateUserProfile(pool, userId, patch),
+      updateProfile: (
+        userId: string,
+        patch: UserProfilePatch,
+        protectAvatar?: (ownerId: string, assetId: string) => Promise<void>,
+      ) => updateUserProfile(pool, userId, patch, protectAvatar),
       setUserDisabled: (userId: string, disabled: boolean) =>
         setUserDisabled(pool, userId, disabled),
       unlinkLoginMethod: (identity: BindingIdentity, provider: LoginProvider) => {

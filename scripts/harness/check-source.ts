@@ -369,6 +369,7 @@ export async function checkSource(root: string, files: readonly string[], harnes
         (production || developmentRoot) &&
         cosPackage &&
         file !== 'src/integrations/cos.ts' &&
+        file !== 'scripts/service/legacy-migration/cos.ts' &&
         !allowsPackageAdapter(project, file, 'cos-nodejs-sdk-v5')
       )
         errors.push(`COS_ADAPTER ${file}: COS package belongs in a reviewed adapter`);

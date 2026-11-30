@@ -200,6 +200,9 @@ describe('legacy identity and placement facts', () => {
         sourceDeleted: true,
         completedAt: null,
         producerKind: 'workbench',
+        contextType: 'workbench',
+        projectId: null,
+        contextId: null,
         sourceSnapshot: { sessionName: '旧创作会话', shotName: '旧创作镜头' },
       });
     expect(plan.assets.every((row) => row.aliases.length === 1)).toBe(true);

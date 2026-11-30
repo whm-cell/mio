@@ -80,7 +80,7 @@ function workbenchContext(source: ResultSource, row: LegacyResult, input: Source
     return invalid(row.id, 'WORKBENCH_SNAPSHOT_REQUIRED');
   return {
     projectId: null,
-    contextType: null,
+    contextType: 'workbench',
     contextId: null,
     sourceDeleted: true,
     sourceSnapshot: {

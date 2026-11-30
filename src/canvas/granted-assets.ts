@@ -58,11 +58,9 @@ export async function readGrantedAssets(
   const { rows } = await database.query<GrantedAsset>(
     `SELECT a.id,a.raw_key,a.content_type,a.size_bytes FROM mio_canvas_granted_assets g
       JOIN mio_assets a ON a.id=g.asset_id AND a.owner_id=g.source_owner_id
-      JOIN mio_asset_holders h ON h.owner_id=a.owner_id AND h.asset_id=a.id
-        AND h.holder_type='canvas-shared:'||g.canvas_id::text AND h.holder_id=a.id::text
       WHERE g.owner_id=$1 AND g.canvas_id=$2 AND g.asset_id=ANY($3::uuid[])
         AND a.state='ready' AND a.raw_key IS NOT NULL AND a.content_type~*'^(image|video|audio)/'
-        AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id IN (g.owner_id,g.source_owner_id))
+        AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=g.owner_id)
         AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
           AND gc.state IN ('pending','deleting','deleted'))`,
     [owner, canvasId, ids],
@@ -70,7 +68,7 @@ export async function readGrantedAssets(
   return rows;
 }
 
-/** Holds live in the media owner's existing accounting graph, one per receiving canvas and asset. */
+/** Meter live source media once. After source closure the recipient grant alone holds the raw key. */
 export async function holdGrantedAssets(
   client: PoolClient,
   owner: string,
@@ -80,6 +78,7 @@ export async function holdGrantedAssets(
     `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
       SELECT source_owner_id,asset_id,'canvas-shared:'||canvas_id::text,asset_id::text
       FROM mio_canvas_granted_assets g WHERE owner_id=$1 AND canvas_id=ANY($2::uuid[])
+        AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=g.source_owner_id)
       ORDER BY g.source_owner_id,g.asset_id,g.canvas_id ON CONFLICT DO NOTHING`,
     [owner, canvases],
   );

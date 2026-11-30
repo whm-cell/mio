@@ -43,7 +43,7 @@ Worker 把预览、封面、主/子清单、分片及内部 manifest 按明确�
 
 ## 账号注销与共享精确键 GC
 
-正式 ready 对象及已校验迟到输出统一进入媒体域 mio_asset_gc_objects／mio_asset_gc_requests。物理键 journal 保存领取租约、失败／下次尝试和删除确认；每个请求保存对应注销 owner 的收敛／保留回执。头像生成、raw 复制和音频输出先登记确切待写键；图片／视频沿原持久恢复回执保存定位。删除前在同库核对全部合法持有，删除期间禁止新绑定该键；等待 COS 时释放数据库，成功 DELETE 后 HEAD 404 才确认。相同 attempt 的迟到重传重新开启该键清理，不发布作品、消息或重提生成。独立合法持有者仍在时记录 retained 依据，不删除其对象。未知、越界或错误 manifest 的键不交清理。注销前已入箱但未发布的输出同样核对；manifest 与全部成员键原子登记到同一共享 GC journal，再移除原入箱回执，摘要／ETag 回执支持删除后崩溃重试。所有正式对象和 HLS 成员只经此共享管线，不新增注销专属 COS 扫描删除器。
+正式 ready 对象及已校验迟到输出统一进入媒体域 mio_asset_gc_objects／mio_asset_gc_requests。物理键 journal 保存领取租约、失败／下次尝试和删除确认；每个请求保存对应注销 owner 的收敛／保留回执。头像生成、raw 复制和音频输出先登记确切待写键；图片／视频沿原持久恢复回执保存定位。删除前在同库核对全部合法持有，删除期间禁止新绑定该键；等待 COS 时释放数据库，成功 DELETE 后 HEAD 404 才确认。相同 attempt 的迟到重传重新开启该键清理，不发布作品、消息或重提生成。独立合法持有者仍在时，按精确对象键记录 retained 依据和持有数量。画布克隆的已保存授权由活动接收账户独立持有，分享者注销后仅保留原件及重签、回收需要的媒体记录。最后授权释放后由普通媒体清扫复用已登记的精确键认领并删除，确认缺失后移除该媒体记录。未知、越界或错误 manifest 的键不交清理。注销前已入箱但未发布的输出同样核对；manifest 与全部成员键原子登记到同一共享 GC journal，再移除原入箱回执，摘要／ETag 回执支持删除后崩溃重试。所有正式对象和 HLS 成员只经此共享管线，不新增注销专属 COS 扫描删除器。
 
 `MIO_ASSETS_GC_DELETE_ENABLED` 默认 false，用于启用账号注销精确键物理清理。代表性数据和实际权限须在部署现场验证。mio/staging 继续由现有 assets cleaner 负责，注销只加速到期，保留定位到原 5 分钟 PUT 窗口后的最终确认。COS 读写在途由适配器按键跟踪，尚未收束的写入不得记物理删除完成。
 
@@ -57,7 +57,7 @@ Worker 把预览、封面、主/子清单、分片及内部 manifest 按明确�
 
 ### 已解除全部持有的登记媒体
 
-普通媒体清扫默认只扫描。发布方先核对七类持有和云端私有配置，还有开放回收批次、跨库引用、归档作品和计算派生包。`MIO_ASSETS_MEDIA_GC_DELETE_ENABLED=true` 只用于通过干跑审阅的部署，须注入与签名身份不同的 `MIO_ASSETS_MEDIA_GC_COS_SECRET_ID` 和 `MIO_ASSETS_MEDIA_GC_COS_SECRET_KEY`。短期凭据另注入 `MIO_ASSETS_MEDIA_GC_COS_SESSION_TOKEN`。账号注销的启用条件沿现有配置。
+普通媒体清扫默认只扫描。发布方先核对七类持有和云端私有配置，还有开放回收批次、跨库引用、归档作品、跨账号画布授权和计算派生包。`MIO_ASSETS_MEDIA_GC_DELETE_ENABLED=true` 只用于通过干跑审阅的部署，须注入与签名身份不同的 `MIO_ASSETS_MEDIA_GC_COS_SECRET_ID` 和 `MIO_ASSETS_MEDIA_GC_COS_SECRET_KEY`。短期凭据另注入 `MIO_ASSETS_MEDIA_GC_COS_SESSION_TOKEN`。账号注销的启用条件沿现有配置。
 
 清扫身份需要私有桶精确对象的 `HeadObject` 和 `DeleteObject` 权限。策略按实际服务控制的 `mio/raw`、`mio/derived`、`mio/media` 对象资源收敛，浏览器签名身份、`mio/staging` 清理与独立审计前缀权限按现有约定管理。清扫只使用已登记并原子冻结的对象键。关联的 Worker 预览、封面、HLS 清单、分片与内部 manifest 使用同一精确键 journal。部署需验证受限身份可对目标对象核实权威 `404`，并保留候选与干跑核对证据。每页扫描记录资产 ID、归属和候选、受保护、暂不可核对等结论。
 

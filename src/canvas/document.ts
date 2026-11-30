@@ -75,6 +75,11 @@ function positionDigest(path: PositionPath): string {
   return path.digest;
 }
 
+/** Public projections already know a slot is a top-level ordinary asset on a validated node. */
+export function topLevelInputPositionId(nodeId: string): string {
+  return 'input:' + positionDigest({ parent: null, segment: nodeId, depth: 0 });
+}
+
 function scanProps(
   value: unknown,
   path: PositionPath,

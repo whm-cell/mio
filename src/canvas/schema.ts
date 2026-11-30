@@ -40,6 +40,8 @@ CREATE TABLE IF NOT EXISTS mio_canvas_granted_assets (
   FOREIGN KEY(owner_id,canvas_id) REFERENCES mio_canvases(owner_id,id),
   CHECK(owner_id<>source_owner_id)
 );
+CREATE INDEX IF NOT EXISTS mio_canvas_grants_source_asset
+  ON mio_canvas_granted_assets(source_owner_id,asset_id);
 CREATE TABLE IF NOT EXISTS mio_canvas_nodes (
   owner_id text NOT NULL, canvas_id uuid NOT NULL, node_id text NOT NULL,
   node_type text NOT NULL CHECK(node_type IN ('text','image','video','audio')),

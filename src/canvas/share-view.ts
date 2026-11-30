@@ -3,7 +3,8 @@ import type { Pool, PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { AssetObjectStore } from '../assets/contracts.ts';
 import { CanvasError } from './contracts.ts';
-import type { CanvasDocument, CanvasRecord } from './contracts.ts';
+import type { CanvasDocument, CanvasRecord, NodeKind } from './contracts.ts';
+import { topLevelInputPositionId } from './document.ts';
 
 type Query = Pick<Pool, 'query'>;
 
@@ -90,13 +91,14 @@ const visibility = `WITH shared AS (${activeShare}), candidates AS (
   CROSS JOIN LATERAL jsonb_array_elements(c.document->'records') rec
   JOIN mio_canvas_inputs i ON i.owner_id=c.owner_id AND i.canvas_id=c.id AND i.node_id=rec->>'id'
     AND i.asset_id::text=rec->'props'->>'assetId'
+  JOIN mio_canvas_nodes n ON n.owner_id=i.owner_id AND n.canvas_id=i.canvas_id AND n.node_id=i.node_id
+    AND NOT n.removed AND n.current_result_id IS NULL
   JOIN mio_assets a ON a.id=i.asset_id AND a.owner_id=i.owner_id
   WHERE a.state='ready' AND a.raw_key IS NOT NULL AND lower(a.content_type) LIKE (rec->'props'->>'nodeType')||'/%'
     AND EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=a.owner_id AND h.asset_id=a.id
       AND h.holder_type='canvas:'||c.id::text AND h.holder_id=i.position_id)
     AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
       AND gc.state IN ('pending','deleting','deleted'))
-    AND NOT EXISTS(SELECT 1 FROM visible_results r WHERE r.node_id=i.node_id)
 )`;
 
 interface SharedResultRow {
@@ -130,7 +132,7 @@ export interface SharedNode {
 function sharedLayout(
   input: CanvasRecord,
   ids: ReadonlyMap<string, string>,
-  directAssets: ReadonlyMap<string, string>,
+  assetId: string | undefined,
 ): CanvasRecord {
   const props: Record<string, unknown> = {};
   const parentId = input.props.parentId;
@@ -142,7 +144,6 @@ function sharedLayout(
   const id = ids.get(input.id)!;
   const { x, y } = input;
   if (input.type === 'canvasGroup') return { id, type: 'canvasGroup', x, y, props };
-  const assetId = directAssets.get(input.id);
   if (assetId !== undefined) props.assetId = assetId;
   return {
     id,
@@ -153,7 +154,7 @@ function sharedLayout(
   };
 }
 
-function publicSnapshot(row: SharedCanvasRow) {
+function publicSnapshot(row: SharedCanvasRow, includeClone: boolean) {
   const { records, businessBindings, viewport, engineVersion } = row.document;
   const ids = new Map(records.map((record, index) => [record.id, 'item-' + (index + 1)]));
   const direct = new Map(row.direct.map((input) => [input.node_id, input.asset_id]));
@@ -163,12 +164,37 @@ function publicSnapshot(row: SharedCanvasRow) {
     if (batch) batch.push(result);
     else results.set(result.node_id, [result]);
   }
+  const publicRecords: CanvasRecord[] = [];
+  const nodeStates: SharedNode[] = [];
+  const nodeTypes = new Map<string, NodeKind>();
+  const inputs: { nodeId: string; positionId: string; assetId: string }[] = [];
+  for (const record of records) {
+    const assetId = direct.get(record.id);
+    const layout = sharedLayout(record, ids, assetId);
+    publicRecords.push(layout);
+    if (layout.type === 'canvasGroup') continue;
+    if (includeClone) {
+      nodeTypes.set(layout.id, layout.props.nodeType);
+      if (assetId !== undefined)
+        inputs.push({ nodeId: layout.id, positionId: topLevelInputPositionId(layout.id), assetId });
+    }
+    const batch = results.get(record.id) ?? [];
+    nodeStates.push({
+      nodeId: layout.id,
+      currentResultId: batch[0]?.current_result_id ?? null,
+      outputs: batch.map((result) => ({
+        resultId: result.result_id,
+        index: result.output_index,
+        ...(result.text_body !== null ? { text: result.text_body } : { assetId: result.asset_id! }),
+      })),
+    });
+  }
   const document: CanvasDocument = {
     schemaVersion: 1,
     engine: 'xyflow',
     engineVersion,
     viewport: { x: viewport.x, y: viewport.y, zoom: viewport.zoom },
-    records: records.map((record) => sharedLayout(record, ids, direct)),
+    records: publicRecords,
     businessBindings: businessBindings.map((binding, index) => ({
       id: 'edge-' + (index + 1),
       fromId: ids.get(binding.fromId)!,
@@ -178,27 +204,10 @@ function publicSnapshot(row: SharedCanvasRow) {
       enabled: binding.enabled,
     })),
   };
-  const nodeStates: SharedNode[] = records.flatMap((record) => {
-    if (record.type === 'canvasGroup') return [];
-    const batch = results.get(record.id) ?? [];
-    return [
-      {
-        nodeId: ids.get(record.id)!,
-        currentResultId: batch[0]?.current_result_id ?? null,
-        outputs: batch.map((result) => ({
-          resultId: result.result_id,
-          index: result.output_index,
-          ...(result.text_body !== null
-            ? { text: result.text_body }
-            : { assetId: result.asset_id! }),
-        })),
-      },
-    ];
-  });
-  return { title: row.title, document, nodeStates };
+  return { snapshot: { title: row.title, document, nodeStates }, nodeTypes, inputs };
 }
 
-export async function readShareSnapshot(database: Query, token: string) {
+export async function readShareSnapshot(database: Query, token: string, includeClone = false) {
   const { rows } = await database.query<SharedCanvasRow>(
     `${visibility}
     SELECT c.*, COALESCE((SELECT jsonb_agg(r ORDER BY r.node_id,r.output_index) FROM visible_results r),'[]') AS selected,
@@ -206,7 +215,11 @@ export async function readShareSnapshot(database: Query, token: string) {
     [token],
   );
   const row = rows[0] ?? shareNotFound();
-  return { sourceOwnerId: row.owner_id, sourceCanvasId: row.id, snapshot: publicSnapshot(row) };
+  return {
+    sourceOwnerId: row.owner_id,
+    sourceCanvasId: row.id,
+    ...publicSnapshot(row, includeClone),
+  };
 }
 
 export async function signShareAsset(

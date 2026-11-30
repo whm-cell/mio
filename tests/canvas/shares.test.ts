@@ -11,9 +11,10 @@ async function awaitOperation(
   f: Awaited<ReturnType<typeof canvasFixture>>,
   op: string,
   status: string,
+  cookie = 'bob',
 ) {
   const read = async () =>
-    (await f.request('canvas-operations/' + op, 'GET', undefined, 'bob')).json();
+    (await f.request('canvas-operations/' + op, 'GET', undefined, cookie)).json();
   await expect.poll(async () => (await read()).status, { timeout: 6000 }).toBe(status);
   return read();
 }
@@ -25,8 +26,18 @@ it('shares an explicit current projection and signs exactly the media it exposes
   const management = root + '/share';
   expect(await (await f.request(management)).json()).toEqual({ enabled: false, token: null });
   expect((await f.request(management, 'GET', undefined, 'bob')).status).toBe(404);
-  const ids = await Promise.all(Array.from({ length: 8 }, () => f.asset()));
-  const [old, selected, sibling, direct, nested, hidden, materialSource, shadowed] = ids;
+  const ids = await Promise.all(Array.from({ length: 9 }, () => f.asset()));
+  const [
+    old,
+    selected,
+    sibling,
+    direct,
+    nested,
+    hidden,
+    materialSource,
+    shadowed,
+    certifiedFallback,
+  ] = ids;
   const groupId = randomUUID();
   const materialId = randomUUID();
   await f.pool.query(
@@ -54,7 +65,7 @@ it('shares an explicit current projection and signs exactly the media it exposes
         parameters: { prompt: 'original-secret-prompt', providerCredential: 'private-credential' },
       }),
       node('direct', 'image', { assetId: direct, reference: { assetId: nested } }),
-      node('certified', 'image', { materialId }),
+      node('certified', 'image', { assetId: certifiedFallback }),
       node('text', 'text', { prompt: 'raw-private-instruction' }),
     ]),
     businessBindings: [
@@ -178,6 +189,7 @@ it('shares an explicit current projection and signs exactly the media it exposes
     nested,
     shadowed,
     materialSource,
+    certifiedFallback,
   ])
     expect(serialized).not.toContain(privateValue);
 
@@ -190,8 +202,35 @@ it('shares an explicit current projection and signs exactly the media it exposes
       expiresIn: 300,
     });
   }
-  for (const id of [old, hidden, nested, shadowed, materialSource, materialId, randomUUID()])
+  for (const id of [
+    old,
+    hidden,
+    nested,
+    shadowed,
+    materialSource,
+    materialId,
+    certifiedFallback,
+    randomUUID(),
+  ])
     expect((await anonymous(url + '/assets/' + id)).status).toBe(404);
+  const cloned = await f.request(url + '/imports', 'POST', { requestId: randomUUID() }, 'bob');
+  expect(cloned.status).toBe(202);
+  const imported = await awaitOperation(f, (await cloned.json()).operationId, 'succeeded');
+  const cloneId = imported.result.canvasId;
+  const view = await (await f.request('canvases/' + cloneId, 'GET', undefined, 'bob')).json();
+  expect(view.document.records[3]).toEqual(node('item-4', 'image'));
+  expect(view.nodeStates[2]).toMatchObject({ nodeId: 'item-4', currentResult: null });
+  expect(JSON.stringify(view)).not.toContain(certifiedFallback);
+  expect(
+    (
+      await f.pool.query('SELECT asset_id FROM mio_canvas_granted_assets WHERE canvas_id=$1', [
+        cloneId,
+      ])
+    ).rows
+      .map(({ asset_id }) => asset_id)
+      .sort(),
+  ).toEqual([direct, selected, sibling].sort());
+
   expect(
     (
       await f.request(root + '/nodes/author-image-id/current-result', 'PUT', {
@@ -337,6 +376,20 @@ it('clones to a new recipient project and manages independent holds after share 
     [assetId, separate].map((id) => ({ assetId: id, available: true })),
   );
   const unrelated = (await f.project('其他项目', 'bob')).firstCanvasId;
+  const bOwned = await f.asset(f.otherId);
+  expect(
+    (
+      await bob(ownCanvas, 'PATCH', {
+        requestId: randomUUID(),
+        baseRevision: 0,
+        document: document([
+          node('item-1', 'image'),
+          node('item-2', 'image', { assetId: separate }),
+          node('own-media', 'image', { assetId: bOwned }),
+        ]),
+      })
+    ).status,
+  ).toBe(200);
   const reShare = await (
     await bob(ownCanvas + '/share', 'PUT', {
       requestId: randomUUID(),
@@ -344,6 +397,43 @@ it('clones to a new recipient project and manages independent holds after share 
     })
   ).json();
   const republished = 'canvas-shares/' + reShare.token;
+  const publicCopy = await f.request(republished, 'GET', undefined, 'anonymous', '');
+  expect(publicCopy.status).toBe(200);
+  const publishedDocument = await publicCopy.json();
+  expect(
+    publishedDocument.document.records.map((record: { props: unknown }) => record.props),
+  ).toEqual([{ nodeType: 'image' }, { nodeType: 'image' }, { nodeType: 'image', assetId: bOwned }]);
+  expect(JSON.stringify(publishedDocument)).not.toContain(assetId);
+  expect(JSON.stringify(publishedDocument)).not.toContain(separate);
+  expect(
+    (await f.request(republished + '/assets/' + bOwned, 'GET', undefined, 'anonymous')).status,
+  ).toBe(200);
+  const importedAgain = await f.request(republished + '/imports', 'POST', {
+    requestId: randomUUID(),
+  });
+  expect(importedAgain.status).toBe(202);
+  const reClone = (
+    await awaitOperation(f, (await importedAgain.json()).operationId, 'succeeded', 'alice')
+  ).result.canvasId;
+  expect(
+    (
+      await f.pool.query('SELECT asset_id FROM mio_canvas_granted_assets WHERE canvas_id=$1', [
+        reClone,
+      ])
+    ).rows,
+  ).toEqual([{ asset_id: bOwned }]);
+  const reCloneView = await (await f.request('canvases/' + reClone)).json();
+  expect(JSON.stringify(reCloneView)).not.toContain(assetId);
+  expect(JSON.stringify(reCloneView)).not.toContain(separate);
+  expect(
+    (
+      await f.request('canvases/' + reClone, 'PATCH', {
+        requestId: randomUUID(),
+        baseRevision: 0,
+        document: document(),
+      })
+    ).status,
+  ).toBe(200);
   for (const id of [assetId, separate])
     expect(
       (await f.request(republished + '/assets/' + id, 'GET', undefined, 'anonymous')).status,
@@ -353,7 +443,7 @@ it('clones to a new recipient project and manages independent holds after share 
     (
       await bob(ownCanvas, 'PATCH', {
         requestId: randomUUID(),
-        baseRevision: 0,
+        baseRevision: 1,
         document: document([
           node('item-1', 'image'),
           node('new-slot', 'image', { assetId: separate }),
@@ -366,7 +456,7 @@ it('clones to a new recipient project and manages independent holds after share 
     (
       await bob(ownCanvas, 'PATCH', {
         requestId: randomUUID(),
-        baseRevision: 1,
+        baseRevision: 2,
         document: document(),
       })
     ).status,
@@ -442,7 +532,7 @@ it('revalidates the accepted share token before a recovered operation can clone'
   }
 });
 
-it('clears unavailable granted input slots when copying after source closure and allows saving the copy', async () => {
+it('clears unavailable granted input slots when copying after a lost original and allows saving the copy', async () => {
   const f = await canvasFixture();
   const { firstCanvasId } = await f.project();
   const source = 'canvases/' + firstCanvasId;
@@ -496,12 +586,11 @@ it('clears unavailable granted input slots when copying after source closure and
       })
     ).status,
   ).toBe(201);
-  const domain = await createAccountDomainStore(f.database.url, 'canvas-closed-share-source');
-  try {
-    await domain.closeAccount(f.ownerId, new Date());
-  } finally {
-    await domain.close();
-  }
+  // A migrated or missing original may be unavailable even while a logical grant still exists.
+  await f.pool.query("UPDATE mio_assets SET state='expired' WHERE owner_id=$1 AND id=$2", [
+    f.ownerId,
+    grantedAssetId,
+  ]);
 
   const queued = await bob(received + '/copies', 'POST', { requestId: randomUUID() });
   expect(queued.status).toBe(202);

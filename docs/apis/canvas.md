@@ -254,7 +254,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 输入：分享令牌。
 
-成功：200 `{title,document,nodeStates}`。布局保留视口、节点和组位置、数值宽高、父组和连线，并使用本快照内的节点和边标识。节点状态为 `{nodeId,currentResultId,outputs}`，输出为选中批次内仍可公开的 `{resultId,index,text}` 或 `{resultId,index,assetId}`。没有可公开结果的媒体节点可以展示直接保存在节点 `props.assetId` 的本人普通媒体。
+成功：200 `{title,document,nodeStates}`。布局保留视口、节点和组位置、数值宽高、父组和连线，并使用本快照内的节点和边标识。节点状态为 `{nodeId,currentResultId,outputs}`，输出为选中批次内仍可公开的 `{resultId,index,text}` 或 `{resultId,index,assetId}`。没有选中结果的媒体节点可以展示直接保存在节点 `props.assetId` 的本人普通媒体。选中的结果无法公开时，该节点公开结果为空。
 
 错误：令牌不存在、已失效，或者源画布无法继续公开时返回 404 `SHARE_NOT_FOUND`。
 
@@ -282,9 +282,9 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 错误：新请求使用失效链接返回 404 `SHARE_NOT_FOUND`。受理后在执行事务中重新核验原令牌，已关闭或轮换的操作以该错误收敛为 `failed`。原请求重放继续返回同一操作 ID。
 
-副作用：以执行时公开的已保存版本为准，为接收者新建项目和画布，复用分享的布局和可见节点输出。接收者通过 [资产批量解析](assets.md#post-apiv1assetsresolve)传入本人接收画布的 `canvasId` 重新签发媒体，完成后源分享撤销不影响该画布或本人复制所得画布的可读性。位置清除后释放相应持有，底层媒体和存储计量沿用原对象。公开投影只取分享者本人所有的普通媒体，接收画布中的授权媒体在接收者的私有画布内使用。跨账号授权媒体作为生成或媒体处理的显式、直存或连线输入时，执行入口返回 409 `CANVAS_GRANTED_MEDIA_READ_ONLY`，在持久入队和上游提交前结束。
+副作用：以执行时公开的已保存版本为准，为接收者新建项目和画布，复用分享的布局和可见节点输出。接收者通过 [资产批量解析](assets.md#post-apiv1assetsresolve)传入本人接收画布的 `canvasId` 重新签发媒体，完成后源分享撤销不影响该画布或本人复制所得画布的可读性。位置清除后释放相应持有，底层媒体和存储计量沿用原对象。接收者可再次分享自己的普通媒体。授权原件只在接收者的私有画布中使用，匿名快照、匿名签名及再次克隆均隐藏授权原件。跨账号授权媒体作为生成或媒体处理的显式、直存或连线输入时，执行入口返回 409 `CANVAS_GRANTED_MEDIA_READ_ONLY`，在持久入队和上游提交前结束。
 
-源账号永久注销进入独立于分享关闭的资产清理流程。当前共享 GC 无法识别接收画布的独立持有，可能删除克隆所用的媒体原件。现行规范要求物理保留仍有独立合法持有的原件，此缺口待资产清理与共享 GC 联调修复。[永久注销与清理](../auth.md#永久注销与清理) · [共享精确键 GC](../integrations/cos.md#账号注销与共享精确键-gc)
+分享者永久注销后，接收者及其本人复制的画布继续按已保存的授权位置重签对应原件。归档画布保留媒体。删除节点、清空媒体位置或接收者永久注销后，最后一个活动授权释放的原件由共享 GC 按精确键回收。[永久注销与清理](../auth.md#永久注销与清理) · [共享精确键 GC](../integrations/cos.md#账号注销与共享精确键-gc)
 
 ## GET /api/v1/canvases/{id}/nodes/{nodeId}/results
 

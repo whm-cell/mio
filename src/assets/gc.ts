@@ -8,11 +8,35 @@ import type { PoolClient } from 'pg';
 import type { AccountDomainStore } from '../account-deletion/domain-store.ts';
 import type { AssetObjectStore } from './contracts.ts';
 
+export const canvasGrantRetention = 'independent_canvas_grant';
+const activeCanvasGrant = `FROM mio_canvas_granted_assets g
+  WHERE g.source_owner_id=a.owner_id AND g.asset_id=a.id
+    AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=g.owner_id)`;
+
+async function closedCanvasGrantCounts(client: PoolClient, keys: readonly string[]) {
+  const installed = (
+    await client.query<{ installed: boolean }>(
+      "SELECT to_regclass('mio_canvas_granted_assets') IS NOT NULL AS installed",
+    )
+  ).rows[0]!.installed;
+  if (!installed) return [];
+  return (
+    await client.query<{ key: string; refs: number }>(
+      `SELECT a.raw_key AS key, grants.refs FROM mio_assets a
+        JOIN mio_closed_accounts c ON c.user_id=a.owner_id
+        CROSS JOIN LATERAL (SELECT count(*)::integer AS refs ${activeCanvasGrant}) grants
+        WHERE a.raw_key=ANY($1::text[]) AND a.state='ready' AND grants.refs>0`,
+      [keys],
+    )
+  ).rows;
+}
+
 export async function enqueueAssetGc(
   client: PoolClient,
   owner: string,
   keys: readonly string[],
   manifest?: { key: string; etag: string; sha256: string },
+  closedAttemptReplay = false,
 ): Promise<void> {
   if (
     keys.length > 4097 ||
@@ -44,12 +68,25 @@ export async function enqueueAssetGc(
     ).rowCount
   )
     throw new Error('ASSET_GC_SOURCE_CONFLICT');
+  // A closed source's exact ready object can remain available to its existing recipient.
+  const retained = await closedCanvasGrantCounts(client, unique);
   await client.query(
-    `INSERT INTO mio_asset_gc_objects(object_key,owner_id,state)
-    SELECT k,$2,'pending' FROM unnest($1::text[]) k
-    ON CONFLICT(object_key) DO UPDATE SET state='pending',lease_id=NULL,lease_until=NULL
-      WHERE mio_asset_gc_objects.media_asset_id IS NULL`,
-    [unique, owner],
+    `INSERT INTO mio_asset_gc_objects(object_key,owner_id,state,retained_reason,retained_refs)
+    SELECT k,$2,CASE WHEN r.refs IS NULL THEN 'pending' ELSE 'retained' END,
+      CASE WHEN r.refs IS NOT NULL THEN '${canvasGrantRetention}' END,r.refs
+    FROM unnest($1::text[]) k
+    LEFT JOIN jsonb_to_recordset($3::jsonb) r(key text,refs integer) ON r.key=k
+    ON CONFLICT(object_key) DO UPDATE SET state=EXCLUDED.state,lease_id=NULL,lease_until=NULL,
+      media_asset_id=NULL,
+      retained_reason=COALESCE(EXCLUDED.retained_reason,mio_asset_gc_objects.retained_reason),
+      retained_refs=COALESCE(EXCLUDED.retained_refs,mio_asset_gc_objects.retained_refs)
+    WHERE (mio_asset_gc_objects.media_asset_id IS NULL OR (
+        mio_asset_gc_objects.state='deleted' AND mio_asset_gc_objects.retained_reason='${canvasGrantRetention}'
+        AND mio_asset_gc_objects.owner_id=$2
+        AND EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=$2)
+        AND NOT EXISTS(SELECT 1 FROM mio_assets a WHERE a.raw_key=EXCLUDED.object_key)
+      )) AND (EXCLUDED.state='pending' OR mio_asset_gc_objects.state NOT IN ('deleting','deleted'))`,
+    [unique, owner, JSON.stringify(retained)],
   );
   await client.query(
     `INSERT INTO mio_asset_gc_requests(owner_id,object_key,settled_at)
@@ -58,11 +95,26 @@ export async function enqueueAssetGc(
     [unique, owner],
   );
   await client.query(
-    `UPDATE mio_asset_gc_requests r SET settled_at=NULL FROM mio_asset_gc_objects g
+    `UPDATE mio_asset_gc_requests r SET
+      settled_at=CASE WHEN g.state='retained' THEN clock_timestamp() END,
+      retained_at=CASE WHEN g.state='retained' THEN clock_timestamp() ELSE r.retained_at END,
+      retained_refs=CASE WHEN g.state='retained' THEN g.retained_refs ELSE r.retained_refs END
+      FROM mio_asset_gc_objects g
       WHERE r.object_key=g.object_key AND r.object_key=ANY($1::text[])
-        AND (g.media_asset_id IS NULL OR g.state<>'deleted')`,
+        AND g.state<>'deleted'`,
     [unique],
   );
+  if (closedAttemptReplay)
+    await client.query(
+      `UPDATE mio_asset_gc_requests r SET
+        requested_at=GREATEST(clock_timestamp(),r.requested_at+interval '1 microsecond')
+      FROM mio_asset_gc_objects g
+      WHERE r.object_key=g.object_key AND r.owner_id=$2 AND g.owner_id=$2
+        AND g.object_key=ANY($1::text[]) AND g.media_asset_id IS NOT NULL
+        AND g.state IN ('pending','deleting') AND g.retained_reason='${canvasGrantRetention}'
+        AND EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=$2)`,
+      [unique, owner],
+    );
   if (manifest)
     await client.query(
       'UPDATE mio_asset_gc_objects SET source_etag=$2,source_sha256=$3 WHERE object_key=$1',
@@ -80,7 +132,11 @@ export function createAssetGc(
     owner: string,
     keys: readonly string[],
     manifest?: { key: string; etag: string; sha256: string },
-  ) => store.transaction(owner, (client) => enqueueAssetGc(client, owner, keys, manifest));
+    closedAttemptReplay = false,
+  ) =>
+    store.transaction(owner, (client) =>
+      enqueueAssetGc(client, owner, keys, manifest, closedAttemptReplay),
+    );
   const knownManifestKeys = async (
     owner: string,
     manifest: { key: string; etag: string; sha256: string },
@@ -103,6 +159,29 @@ export function createAssetGc(
   const collect = async (owner: string, signal: AbortSignal, media = false) => {
     if (!deleteEnabled) throw new Error('ASSET_GC_NOT_READY');
     if (!objects.hasPendingWrites) throw new Error('ASSET_GC_WRITE_TRACKING_REQUIRED');
+    if (!media) {
+      const [canvas] = await store.read<{ installed: boolean }>(
+        "SELECT to_regclass('mio_canvas_granted_assets') IS NOT NULL AS installed",
+      );
+      if (canvas?.installed) {
+        // A grant can disappear between the physical step and the final account scan.
+        const orphaned = await store.read<{ raw_key: string }>(
+          `SELECT a.raw_key FROM mio_asset_gc_requests r
+            JOIN mio_asset_gc_objects j USING(object_key)
+            JOIN mio_assets a ON a.owner_id=r.owner_id AND a.raw_key=r.object_key
+            WHERE r.owner_id=$1 AND r.retained_at IS NOT NULL AND j.state='retained'
+              AND j.retained_reason='${canvasGrantRetention}'
+              AND NOT EXISTS(SELECT 1 ${activeCanvasGrant})
+            ORDER BY a.raw_key LIMIT 100`,
+          [owner],
+        );
+        if (orphaned.length > 0)
+          await enqueue(
+            owner,
+            orphaned.map((row) => row.raw_key),
+          );
+      }
+    }
     const rows = await store.read<{ object_key: string }>(
       `SELECT g.object_key FROM mio_asset_gc_objects g
       ${media ? '' : 'JOIN mio_asset_gc_requests r ON r.object_key=g.object_key'}
@@ -136,9 +215,16 @@ export function createAssetGc(
             due: boolean;
             attempts: number;
             media_asset_id: string | null;
+            retained_reason: string | null;
+            requested_at: string | null;
           }>(
-            'SELECT state,attempts,media_asset_id,next_attempt_at<=clock_timestamp() AS due,lease_until>clock_timestamp() AS leased FROM mio_asset_gc_objects WHERE object_key=$1 FOR UPDATE',
-            [row.object_key],
+            `SELECT g.state,g.attempts,g.media_asset_id,g.retained_reason,next_attempt_at<=clock_timestamp() AS due,
+              lease_until>clock_timestamp() AS leased,
+              CASE WHEN g.retained_reason='${canvasGrantRetention}' THEN
+                (SELECT requested_at::text FROM mio_asset_gc_requests r WHERE r.object_key=g.object_key AND r.owner_id=$2)
+              END AS requested_at
+              FROM mio_asset_gc_objects g WHERE object_key=$1 FOR UPDATE`,
+            [row.object_key, owner],
           )
         ).rows[0];
         if (
@@ -156,7 +242,11 @@ export function createAssetGc(
           lease_until=clock_timestamp()+interval '30 seconds' WHERE object_key=$1`,
           [row.object_key, lease],
         );
-        return { recovering: item.attempts > 0 || item.state === 'deleting' };
+        return {
+          recovering: item.attempts > 0 || item.state === 'deleting',
+          canvasSource: item.retained_reason === canvasGrantRetention,
+          requestedAt: item.requested_at,
+        };
       });
       if (!claimed) continue;
       // No connection or transaction is retained during potentially slow object I/O.
@@ -167,11 +257,36 @@ export function createAssetGc(
             throw new Error('ASSET_GC_DELETE_UNCONFIRMED');
         }
         await store.transaction(owner, async (client) => {
+          if (claimed.canvasSource) {
+            await client.query('SELECT id FROM mio_assets WHERE raw_key=$1 FOR NO KEY UPDATE', [
+              row.object_key,
+            ]);
+            await client.query(
+              "SELECT pg_advisory_xact_lock(hashtextextended('mio:asset-gc:'||$1,0))",
+              [row.object_key],
+            );
+          }
           await client.query(
-            `WITH deleted AS(UPDATE mio_asset_gc_objects SET state='deleted',deleted_at=clock_timestamp(),lease_id=NULL,lease_until=NULL,attempts=0,error_code=NULL
-          WHERE object_key=$1 AND lease_id=$2 AND lease_until>clock_timestamp() RETURNING object_key)
-          UPDATE mio_asset_gc_requests SET settled_at=clock_timestamp() WHERE object_key IN(SELECT object_key FROM deleted)`,
-            [row.object_key, lease],
+            `WITH replayed AS MATERIALIZED (
+              SELECT 1 FROM mio_asset_gc_requests
+              WHERE owner_id=$3 AND object_key=$1 AND requested_at>$4::timestamptz
+            ), committed AS (
+              UPDATE mio_asset_gc_objects SET
+                state=CASE WHEN EXISTS(SELECT 1 FROM replayed) THEN 'pending' ELSE 'deleted' END,
+                media_asset_id=CASE WHEN EXISTS(SELECT 1 FROM replayed) THEN NULL ELSE media_asset_id END,
+                next_attempt_at=clock_timestamp(),lease_id=NULL,lease_until=NULL,attempts=0,error_code=NULL,
+                deleted_at=CASE WHEN NOT EXISTS(SELECT 1 FROM replayed) THEN clock_timestamp() END
+              WHERE object_key=$1 AND lease_id=$2 AND lease_until>clock_timestamp()
+              RETURNING object_key,retained_reason,state
+            ), released_canvas_source AS (
+              DELETE FROM mio_assets a USING committed d WHERE a.owner_id=$3 AND a.raw_key=d.object_key
+                AND d.state='deleted' AND d.retained_reason='${canvasGrantRetention}' AND a.staging_key=a.raw_key
+                AND EXISTS(SELECT 1 FROM mio_account_cleanup_receipts r WHERE r.user_id=a.owner_id
+                  AND r.domain='assets' AND r.completed_at IS NOT NULL)
+            )
+            UPDATE mio_asset_gc_requests r SET settled_at=CASE WHEN d.state='deleted' THEN clock_timestamp() END
+            FROM committed d WHERE r.object_key=d.object_key`,
+            [row.object_key, lease, owner, claimed.requestedAt],
           );
         });
       } catch (error) {
@@ -216,16 +331,19 @@ async function canDeleteAccountKey(client: PoolClient, key: string): Promise<boo
       [key],
     )
   ).rows[0]!;
-  if (refs.legal !== '0') {
+  const canvasRefs =
+    refs.legal === '0' ? (await closedCanvasGrantCounts(client, [key]))[0]?.refs : undefined;
+  const legal = canvasRefs ?? Number(refs.legal);
+  if (legal > 0) {
     await client.query(
-      `UPDATE mio_asset_gc_objects SET state='retained',retained_reason='independent_holder',retained_refs=$2
+      `UPDATE mio_asset_gc_objects SET state='retained',retained_reason=$3,retained_refs=$2
       WHERE object_key=$1`,
-      [key, Number(refs.legal)],
+      [key, legal, canvasRefs === undefined ? 'independent_holder' : canvasGrantRetention],
     );
     await client.query(
       `UPDATE mio_asset_gc_requests SET settled_at=clock_timestamp(),retained_at=clock_timestamp(),retained_refs=$2
       WHERE object_key=$1`,
-      [key, Number(refs.legal)],
+      [key, legal],
     );
     return false;
   }
@@ -365,6 +483,7 @@ async function hasLiveHolders(
         WHERE m.owner_id=a.owner_id AND m.asset_id=a.id AND b.state='open' AND b.expires_at>statement_timestamp())
       OR EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=a.owner_id AND h.asset_id=a.id
         AND (${liveHolderConditions(tables, audioSource)})) ${materials}
+      ${tables.has('mio_canvas_granted_assets') ? `OR EXISTS(SELECT 1 ${activeCanvasGrant})` : ''}
     ) LIMIT 1`,
     [ownerId, ids],
   );
@@ -559,7 +678,56 @@ async function freezeMediaAsset(
   return { outcome: 'candidate', claim: { assetId: id, ownerId, exactObjectKeys } };
 }
 
-/** Ordinary reclamation admits live-account keys to the existing deletion executor after one frozen decision. */
+/** Closed sources have only a previously frozen raw key and recipient grants left to inspect. */
+async function freezeClosedCanvasMedia(
+  client: PoolClient,
+  ownerId: string,
+  assetId: string,
+  deleteEnabled: boolean,
+): Promise<MediaGcInspection> {
+  const asset = (
+    await client.query<{ raw_key: string }>(
+      `SELECT a.raw_key FROM mio_assets a JOIN mio_asset_gc_objects j ON j.object_key=a.raw_key
+        WHERE a.owner_id=$1 AND a.id=$2 AND a.state='ready' AND a.staging_key=a.raw_key
+          AND j.state='retained' AND j.retained_reason='${canvasGrantRetention}'
+          AND EXISTS(SELECT 1 FROM mio_account_cleanup_receipts r WHERE r.user_id=a.owner_id
+            AND r.domain='assets' AND r.completed_at IS NOT NULL)
+        FOR UPDATE OF a`,
+      [ownerId, assetId],
+    )
+  ).rows[0];
+  if (!asset) return { outcome: 'held' };
+  if (
+    (
+      await client.query(
+        `SELECT 1 FROM mio_assets a WHERE a.id=$1
+      AND EXISTS(SELECT 1 ${activeCanvasGrant})`,
+        [assetId],
+      )
+    ).rowCount
+  )
+    return { outcome: 'held' };
+
+  const key = asset.raw_key;
+  if (deleteEnabled) {
+    await client.query("SELECT pg_advisory_xact_lock(hashtextextended('mio:asset-gc:'||$1,0))", [
+      key,
+    ]);
+    const claimed = await client.query(
+      `UPDATE mio_asset_gc_objects SET state='pending',owner_id=$2,media_asset_id=$3,
+        lease_id=NULL,lease_until=NULL,next_attempt_at=clock_timestamp(),attempts=0,error_code=NULL
+        WHERE object_key=$1 AND state='retained' AND retained_reason='${canvasGrantRetention}'`,
+      [key, ownerId, assetId],
+    );
+    if (!claimed.rowCount) return { outcome: 'journal' };
+    await client.query('UPDATE mio_asset_gc_requests SET settled_at=NULL WHERE object_key=$1', [
+      key,
+    ]);
+  }
+  return { outcome: 'candidate', claim: { assetId, ownerId, exactObjectKeys: [key] } };
+}
+
+/** Ordinary reclamation admits exact keys to the existing deletion executor after one frozen decision. */
 export function createMediaAssetGc(
   store: AccountDomainStore,
   objects: AssetObjectStore,
@@ -591,8 +759,16 @@ export function createMediaAssetGc(
       if (
         (await client.query('SELECT 1 FROM mio_closed_accounts WHERE user_id=$1', [ownerId]))
           .rowCount
-      )
-        return ids.map((assetId) => ({ assetId, ownerId, outcome: 'held' }) as const);
+      ) {
+        const result: (MediaGcInspection & { assetId: string; ownerId: string })[] = [];
+        for (const assetId of ids) {
+          const inspection = knownTables.has('mio_canvas_granted_assets')
+            ? await freezeClosedCanvasMedia(client, ownerId, assetId, deleteEnabled)
+            : { outcome: 'held' as const };
+          result.push({ assetId, ownerId, ...inspection });
+        }
+        return result;
+      }
       const crossDatabaseHolds = new Set<string>();
       for (const source of sources) {
         const snapshots = await source.read(ownerId);

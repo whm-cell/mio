@@ -1,15 +1,11 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import {
-  businessHolderType,
-  handoffAssetBootstrap,
-  replaceAssetHolders,
-} from '../asset-library/references.ts';
-import type { StorageHolder } from '../assets/storage.ts';
+import { handoffAssetBootstrap } from '../asset-library/references.ts';
 import type { InputPosition, NodeKind, ParsedDocument } from './contracts.ts';
 import { CanvasError } from './contracts.ts';
 import { authorizeCanvasMedia, enqueueCanvasDerivatives } from './media-bindings.ts';
 import { pruneGrantedAssets } from './granted-assets.ts';
+import { replaceCanvasPositionHolders } from './result-holders.ts';
 import { requestTextCancellation } from './text-state.ts';
 
 interface ExistingInput {
@@ -117,20 +113,19 @@ export async function saveCanvasPositions(
     'save',
   );
   const removedResults = await removeNodeResults(client, owner, canvasId, removedNodes);
-  const holderType = businessHolderType({ type: 'canvas', id: canvasId });
-  const holders: StorageHolder[] = [
+  const holders = [
     ...changes.flatMap((position, index) => {
       const bound = media[index]!;
       return bound.grantedAssetId !== undefined && !position.previousOwnMedia
         ? []
-        : [{ type: holderType, id: position.positionId, assetIds: bound.assetIds }];
+        : [{ id: position.positionId, assetIds: bound.assetIds }];
     }),
     ...[
       ...removed.filter((id) => oldById.get(id)!.granted_asset_id === null),
       ...removedResults,
-    ].map((id) => ({ type: holderType, id, assetIds: [] })),
+    ].map((id) => ({ id, assetIds: [] })),
   ];
-  if (holders.length > 0) await replaceAssetHolders(client, owner, holders);
+  if (holders.length > 0) await replaceCanvasPositionHolders(client, owner, canvasId, holders);
   const bootstraps = media.flatMap((row) =>
     row.bootstrapAssetId === null ? [] : [row.bootstrapAssetId],
   );

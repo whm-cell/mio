@@ -171,6 +171,22 @@ export class ProjectStore {
         WHERE v.project_id=$1 AND v.is_current ORDER BY e.episode_number,s.sort_order,a.dialogue_index,a.id`,
         [id],
       );
+      const films = await client.query<{
+        renderId: string;
+        compositionId: string;
+        episodeId: string;
+        version: number;
+        assetId: string;
+        completedAt: Date;
+      }>(
+        `SELECT r.id AS "renderId",r.composition_id AS "compositionId",r.episode_id AS "episodeId",
+          r.version,r.asset_id AS "assetId",r.completed_at AS "completedAt"
+         FROM mio_drama_composition_renders r JOIN mio_drama_episodes e
+         ON e.id=r.episode_id AND e.owner_id=r.owner_id AND e.project_id=r.project_id
+         WHERE r.owner_id=$1 AND r.project_id=$2 AND r.state='succeeded'
+         ORDER BY r.completed_at DESC,r.id DESC`,
+        [ownerId, id],
+      );
       const subjects = {
         character: { total: 0, finalized: 0 },
         scene: { total: 0, finalized: 0 },
@@ -209,7 +225,7 @@ export class ProjectStore {
             })),
           shots: shots.rows,
           audio: audio.rows,
-          films: [],
+          films: films.rows,
         },
       };
     });

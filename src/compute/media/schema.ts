@@ -26,6 +26,10 @@ ALTER TABLE mio_media_jobs ADD COLUMN IF NOT EXISTS business_context jsonb;
 CREATE INDEX IF NOT EXISTS mio_media_jobs_owner ON mio_media_jobs(owner_id,created_at DESC);
 CREATE INDEX IF NOT EXISTS mio_media_jobs_active ON mio_media_jobs(owner_id)
   WHERE state NOT IN ('succeeded','failed','cancelled');
+CREATE INDEX IF NOT EXISTS mio_media_source_probe_lookup ON mio_media_jobs
+  (owner_id,(inputs->0->>'assetId'),(inputs->0->>'key'),(state='succeeded') DESC,created_at DESC,id DESC)
+  WHERE operation='media.probe' AND business_context IS NOT NULL AND parameters->>'sourceRanges'='true'
+    AND state IN ('accepted','queued','running','succeeded');
 CREATE TABLE IF NOT EXISTS mio_media_outbox (
   id uuid PRIMARY KEY, job_id uuid NOT NULL REFERENCES mio_media_jobs(id),
   command jsonb NOT NULL, lease_id uuid, lease_until timestamptz, sent_at timestamptz,

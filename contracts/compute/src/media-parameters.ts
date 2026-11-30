@@ -57,8 +57,9 @@ function inputIndex(value: unknown, count: number): number {
   return number(value, 0, count - 1, true);
 }
 function timeline(p: Record<string, unknown>, count: number): void {
-  fields(p, ['resolution', 'durationSeconds', 'tracks', 'items'], ['fps']);
+  fields(p, ['resolution', 'durationSeconds', 'tracks', 'items'], ['fps', 'aspectRatio']);
   choice(p.resolution, ['720p', '1080p', '4k']);
+  if (p.aspectRatio !== undefined) choice(p.aspectRatio, ['16:9', '9:16', '1:1', 'auto']);
   const duration = number(p.durationSeconds, 0.001, 3600);
   optionalNumber(p, 'fps', 1, 60, true);
   const tracks = array(p.tracks, 18, 1).map((v) => {
@@ -132,7 +133,10 @@ export function parseMediaParameters<O extends MediaOperation>(
 ): MediaParameters[O] {
   choice(operation, MEDIA_OPERATIONS);
   const p = object(value);
-  if (operation === 'media.probe' || operation === 'video.reference_prepare') fields(p, []);
+  if (operation === 'media.probe') {
+    fields(p, [], ['sourceRanges']);
+    if (p.sourceRanges !== undefined && p.sourceRanges !== true) invalid();
+  } else if (operation === 'video.reference_prepare') fields(p, []);
   else if (operation === 'video.derivatives') {
     fields(p, ['profile']);
     choice(p.profile, ['ordinary', 'canvas']);

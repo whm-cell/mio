@@ -1,6 +1,6 @@
-# 漫剧 D1 / D2 / D3 / D4 HTTP 契约
+# 漫剧 D1–D6 HTTP 契约
 
-[API 导航](index.md)；分期需求见[漫剧工作流 PRD](../tasks/drama-workflow/prd.md)。本页描述截至 D4 的当前接口。视频生成、剪辑及成片的后续接口见分期需求。
+[API 导航](index.md)；分期需求见[漫剧工作流 PRD](../tasks/drama-workflow/prd.md)。本页描述当前后端接口。分期验证结果与业务接受见任务成果索引。
 
 ## 本域共同约定
 
@@ -113,7 +113,7 @@
 
 输入：项目 ID，无查询参数。
 
-成功：200 `{project,script,episodes,progress,subjects,media}`。media.subjects 为主体当前定稿。media.shots 按集号与镜头顺序给出 `{shotId,episodeId,shotNumber,sortOrder,imageAssetId,videoAssetId}`，未定稿的位置为 null。media.audio 给出当前版本片段及位置 `{clipId,assetId,episodeId,shotId,dialogueIndex,durationMs}`。media.films 随成片能力接入。
+成功：200 `{project,script,episodes,progress,subjects,media}`。media.subjects 为主体当前定稿。media.shots 按集号与镜头顺序给出 `{shotId,episodeId,shotNumber,sortOrder,imageAssetId,videoAssetId}`，未定稿的位置为 null。media.audio 给出当前版本片段及位置 `{clipId,assetId,episodeId,shotId,dialogueIndex,durationMs}`。media.films 给出仍属于本项目分集的成功成片，按完成时间和 ID 倒序，每项含 `renderId`、`compositionId`、`episodeId`、`assetId`、`version`、`completedAt`。
 
 错误：他人或不存在项目 404 PROJECT_NOT_FOUND；其余见共同约定。
 
@@ -1050,3 +1050,154 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 错误：404 FRAME_JOB_NOT_FOUND。
 
 副作用：只读数据库任务状态。
+
+### D6 剪辑、成片与剪映 ZIP
+
+## POST /api/v1/drama-episodes/{episodeId}/start-edit
+
+身份：活动项目与分集所有者。
+
+输入：`{requestId,baseRevision}`，revision 对应分集。
+
+成功：200 Episode，首次推进为 `editing`；分集已为 `editing` 或 `edited` 时返回当前 Episode。
+
+错误：当前分镜无镜头或分集未到 `storyboarded` 为 409 `STORYBOARD_REQUIRED`，首次推进时旧 revision 为 409 `REVISION_CONFLICT`。
+
+副作用：有当前镜头时幂等推进剪辑状态，首次推进增加分集 revision。
+
+## GET /api/v1/drama-episodes/{episodeId}/compositions
+
+身份：项目与分集所有者，归档仍可读。
+
+输入：分集 ID，无查询参数。
+
+成功：200 `{items:Composition[]}`，按创建时间和 ID 倒序。
+
+错误：分集不存在或归属不符时为 404 `EPISODE_NOT_FOUND`。
+
+副作用：只读草稿列表。
+
+## POST /api/v1/drama-episodes/{episodeId}/compositions
+
+身份：活动项目与分集所有者。
+
+输入：`{requestId,name,resolution?,aspectRatio?}`。缺省分辨率为 `1080p`，画幅沿用项目。
+
+成功：201 Composition，revision 为 1，允许空草稿。
+
+错误：分集尚未进入剪辑时为 409 `EDITING_REQUIRED`；项目归档时为 409 `PROJECT_ARCHIVED`。
+
+副作用：创建工程草稿。
+
+## GET /api/v1/drama-compositions/{compositionId}
+
+身份：项目与工程所有者，归档仍可读。
+
+输入：工程 ID，无查询参数。
+
+成功：200 Composition。字段为 `{id,projectId,episodeId,revision,name,resolution,aspectRatio,timeline,libraryAssetIds,trackSettings,subtitleStyle,createdAt,updatedAt}`。
+
+错误：工程不存在或归属不符时为 404 `COMPOSITION_NOT_FOUND`。
+
+副作用：只读当前草稿。
+
+## PATCH /api/v1/drama-compositions/{compositionId}
+
+身份：活动项目与工程所有者。
+
+输入：`requestId,baseRevision` 加至少一个草稿字段。数组赋值替换整个数组。
+
+- `name` 最长 100 字符，显式空字符串可保存。`resolution` 为 `720p | 1080p | 4k`，`aspectRatio` 为 `16:9 | 9:16 | 1:1 | auto`。
+- `timeline` 最多 256 项，`libraryAssetIds` 最多 4,096 个不重复的本人 ready 媒体 ID。轨道设置项为 `{kind:'video'|'audio'|'subtitle',index,hidden?,locked?,volume?}`，每种轨道 0..5。图像在视频轨。
+- 每项包含 `kind:'video'|'image'|'audio'|'subtitle'`、`track`、`startSeconds`、`durationSeconds` 和可选 `hidden`，时间以秒计。音视频及图像项接受 `assetId,sourceStartSeconds?,speed?,volume?,muted?`，倍速为 0.5..4，音量为 0..2。视频及图像支持 `visualTransform:{x,y,scale,rotation,fit,width?,height?}`，fit 为 `contain | cover | manual`，manual 要求宽高。字幕支持 `text`、可选 `style`，草稿的 `subtitleStyle` 为其默认值，也可保存 null。
+- 分离原声时，同一 PATCH 将视频项设为 `hasAudio:false`，并在独立音频轨项中引用同一视频 `assetId`。渲染与 ZIP 使用同一草稿映射，视频项的本体音轨标记静音，音频项读取真实原声。0 秒、零音量和显式 false 原样保存。
+
+成功：200 更新后的 Composition。
+
+错误：revision 冲突为 409 `REVISION_CONFLICT`，媒体不可用或归属不符时为 404 `ASSET_NOT_FOUND`。
+
+副作用：更新草稿及 revision，同事务更新工程时间轴和素材箱的资产持有，归档继续保护保存值。
+
+## DELETE /api/v1/drama-compositions/{compositionId}
+
+身份：活动项目与工程所有者。
+
+输入：`{requestId,baseRevision}`。
+
+成功：200 `{id,deleted:true}`。
+
+错误：工程不存在为 404 `COMPOSITION_NOT_FOUND`，revision 冲突为 409 `REVISION_CONFLICT`。
+
+副作用：释放草稿自己的引用。该分集仍可查询历史渲染及其资产，已登记历史标记来源删除。
+
+## POST /api/v1/drama-compositions/{compositionId}/copies
+
+身份：活动项目与工程所有者。
+
+输入：`{requestId,baseRevision,name?}`。
+
+成功：201 独立 Composition，revision 从 1 开始。
+
+错误：源 revision 冲突为 409 `REVISION_CONFLICT`。
+
+副作用：复制草稿与素材持有。项目复制同样搬运各分集当前工程草稿及素材持有，成片与导出历史继续属于原项目。
+
+## POST /api/v1/drama-projects/{id}/media-waveforms
+
+身份：有实际有效媒体持有的项目所有者。归档只允许读取已经受理的原生任务。
+
+输入：`{requestId,assetId}`，资产为 ready 音频或带声音的视频。
+
+成功：`{jobId,assetId,state,errorCode,peaks,durationSeconds}`。同一请求重放读取原任务的最新状态，处理中为 202，成功、失败或取消为 200。仅成功时返回峰值及时长。
+
+错误：持有或资产不可用为 404 `ASSET_NOT_FOUND`，媒体计算不可用为 503 `COMPUTE_UNAVAILABLE`。
+
+副作用：复用既有 `audio.waveform` 原生命令和同次探测数据，只生成数据。音视频预览走带 `dramaProjectId` 的资产 resolve。
+
+## POST /api/v1/drama-compositions/{compositionId}/renders
+
+身份：活动项目以及工程的所有者。
+
+输入：`{requestId,baseRevision}`。
+
+成功：202 渲染记录，结构同渲染 GET；同 requestId 重放沿用原渲染版本。
+
+错误：无媒体为 409 `COMPOSITION_MEDIA_REQUIRED`，超过 64 个唯一原生输入为 400 `COMPOSITION_INPUT_LIMIT`；revision 冲突为 409 `REVISION_CONFLICT`，媒体计算不可用为 503 `COMPUTE_UNAVAILABLE`。
+
+副作用：冻结草稿时间轴、轨道、画幅和唯一引用，复用原生 `composition.render`。成功版本各保存一项独立视频资产及一条工程上下文的 U1 历史。项目 overview 按完成时间倒序展示。
+
+## GET /api/v1/drama-compositions/{compositionId}/renders/{renderId}
+
+身份：工程所属分集与项目的所有者。归档项目仍可读。
+
+输入：工程 ID 和渲染 ID，无查询参数。
+
+成功：200 `{id,compositionId,projectId,episodeId,baseRevision,version,requestId,state,assetId,errorCode,createdAt,completedAt}`。state 为 `pending | running | succeeded | failed | conflicted | unknown`。
+
+错误：渲染不属于所给工程或分集已被删除时为 404 `COMPOSITION_RENDER_NOT_FOUND`。
+
+副作用：只读渲染记录。原分集仍存在时，草稿删除之后仍可查询原来版本。
+
+## POST /api/v1/drama-episodes/{episodeId}/jianying-exports
+
+身份：活动项目与分集所有者。
+
+输入：`{requestId,compositionId?,baseRevision?}`。工程须在本分集，若传 revision 则必须匹配所选草稿或当前分镜版本。省略工程时按当前镜头顺序优先使用定稿视频、其次定稿图，再添加各镜保存的配音。单有配音也能导出。直出的视频段取镜头配置与实际占用时长的较短值。
+
+成功：202 导出记录，结构同导出 GET。私有 ZIP 面向剪映专业版 11.4.0，`version=360000`、`new_version="114.0.0"`。最多 128 MiB、两个 JSON 总计最多 2 MiB、最多 4,096 项，内含 `draft_content.json`、`draft_meta_info.json` 和实际引用的唯一原件。
+
+错误：无实际媒体为 409 `JIANYING_MEDIA_REQUIRED`，声明的大小下界超过容量会在探测原件前返回 413 `JIANYING_EXPORT_TOO_LARGE`。工程超出原件源窗口会终止为 `JIANYING_SOURCE_WINDOW_INVALID`，无法验证媒体或所需音轨为 `JIANYING_ASSET_UNAVAILABLE`。
+
+副作用：冻结当前选择，通过同一 owner、原件键和 ETag 的内部原生探测核对媒体几何、各主流时间范围与音轨。已有相符的逐流探测结果可复用。成功时通过 `DRAMA_EXPORT` 持有 ZIP。探测与 ZIP 均不登记 U1。随分集删除的未发布对象走共享 GC。另一个显式新导出可重新探测未确认的原件，同一导出保留原任务身份。
+
+## GET /api/v1/drama-episodes/{episodeId}/jianying-exports/{exportId}
+
+身份：导出所属分集与项目的所有者，归档仍可读取保存的导出。
+
+输入：分集 ID 与导出 ID，无查询参数。
+
+成功：200 `{id,projectId,episodeId,source,compositionId,requestId,state,assetId,filename,errorCode,createdAt,completedAt}`。source 为 `storyboard | composition`，state 为 `pending | running | succeeded | failed | conflicted | unknown`。成功后可通过 `POST /api/v1/assets/resolve` 携带 `{dramaProjectId,assetIds:[assetId]}` 获取 `assets[0].downloadUrl`。
+
+错误：其它项目、分集、owner 或已删除任务返回 404 `JIANYING_EXPORT_NOT_FOUND`。
+
+副作用：查询 `unknown` 时异步观察已发出任务的原件探测状态或同一对象回执。本机未安装剪映专业版 11.4.0 客户端，实际导入待前端联调人工验收。

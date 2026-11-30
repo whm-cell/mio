@@ -1,6 +1,60 @@
 import { createId } from '@mio/foundation/identifiers';
+import type { PoolClient } from 'pg';
 import type { AccountDomainStore } from '../account-deletion/domain-store.ts';
 import type { AssetObjectStore } from './contracts.ts';
+
+export async function enqueueAssetGc(
+  client: PoolClient,
+  owner: string,
+  keys: readonly string[],
+  manifest?: { key: string; etag: string; sha256: string },
+): Promise<void> {
+  if (
+    keys.length > 4097 ||
+    keys.some(
+      (key) => !/^mio\/(raw|derived|media)\/[A-Za-z0-9/_ .-]+$/.test(key) || key.includes('..'),
+    ) ||
+    (manifest && !keys.includes(manifest.key))
+  )
+    throw new Error('ASSET_GC_KEY_INVALID');
+  const unique = [...new Set(keys)].sort();
+  if (!unique.length) return;
+  // One manifest and all members become eligible atomically.
+  await client.query(
+    "SELECT pg_advisory_xact_lock(hashtextextended('mio:asset-gc:'||k,0)) FROM unnest($1::text[]) k ORDER BY k",
+    [unique],
+  );
+  if (
+    manifest &&
+    (
+      await client.query(
+        'SELECT 1 FROM mio_asset_gc_objects WHERE object_key=$1 AND source_sha256 IS NOT NULL AND (source_sha256<>$2 OR source_etag<>$3)',
+        [manifest.key, manifest.sha256, manifest.etag],
+      )
+    ).rowCount
+  )
+    throw new Error('ASSET_GC_SOURCE_CONFLICT');
+  await client.query(
+    `INSERT INTO mio_asset_gc_objects(object_key,owner_id,state)
+    SELECT k,$2,'pending' FROM unnest($1::text[]) k
+    ON CONFLICT(object_key) DO UPDATE SET state='pending',lease_id=NULL,lease_until=NULL`,
+    [unique, owner],
+  );
+  await client.query(
+    `INSERT INTO mio_asset_gc_requests(owner_id,object_key) SELECT $2,k FROM unnest($1::text[]) k
+    ON CONFLICT DO NOTHING`,
+    [unique, owner],
+  );
+  await client.query(
+    'UPDATE mio_asset_gc_requests SET settled_at=NULL WHERE object_key=ANY($1::text[])',
+    [unique],
+  );
+  if (manifest)
+    await client.query(
+      'UPDATE mio_asset_gc_objects SET source_etag=$2,source_sha256=$3 WHERE object_key=$1',
+      [manifest.key, manifest.etag, manifest.sha256],
+    );
+}
 
 /** The sole formal-object deletion pipe. Staging continues through the existing staging cleaner. */
 export function createAssetGc(
@@ -8,59 +62,11 @@ export function createAssetGc(
   objects: AssetObjectStore,
   deleteEnabled: boolean,
 ) {
-  const enqueue = async (
+  const enqueue = (
     owner: string,
     keys: readonly string[],
     manifest?: { key: string; etag: string; sha256: string },
-  ) => {
-    if (
-      keys.length > 4097 ||
-      keys.some(
-        (key) => !/^mio\/(raw|derived|media)\/[A-Za-z0-9/_ .-]+$/.test(key) || key.includes('..'),
-      ) ||
-      (manifest && !keys.includes(manifest.key))
-    )
-      throw new Error('ASSET_GC_KEY_INVALID');
-    const unique = [...new Set(keys)].sort();
-    if (!unique.length) return;
-    // One manifest and all members become eligible atomically. A crash cannot expose a partial key set to GC.
-    await store.transaction(owner, async (client) => {
-      await client.query(
-        "SELECT pg_advisory_xact_lock(hashtextextended('mio:asset-gc:'||k,0)) FROM unnest($1::text[]) k ORDER BY k",
-        [unique],
-      );
-      if (
-        manifest &&
-        (
-          await client.query(
-            'SELECT 1 FROM mio_asset_gc_objects WHERE object_key=$1 AND source_sha256 IS NOT NULL AND (source_sha256<>$2 OR source_etag<>$3)',
-            [manifest.key, manifest.sha256, manifest.etag],
-          )
-        ).rowCount
-      )
-        throw new Error('ASSET_GC_SOURCE_CONFLICT');
-      await client.query(
-        `INSERT INTO mio_asset_gc_objects(object_key,owner_id,state)
-        SELECT k,$2,'pending' FROM unnest($1::text[]) k
-        ON CONFLICT(object_key) DO UPDATE SET state='pending',lease_id=NULL,lease_until=NULL`,
-        [unique, owner],
-      );
-      await client.query(
-        `INSERT INTO mio_asset_gc_requests(owner_id,object_key) SELECT $2,k FROM unnest($1::text[]) k
-        ON CONFLICT DO NOTHING`,
-        [unique, owner],
-      );
-      await client.query(
-        'UPDATE mio_asset_gc_requests SET settled_at=NULL WHERE object_key=ANY($1::text[])',
-        [unique],
-      );
-      if (manifest)
-        await client.query(
-          'UPDATE mio_asset_gc_objects SET source_etag=$2,source_sha256=$3 WHERE object_key=$1',
-          [manifest.key, manifest.etag, manifest.sha256],
-        );
-    });
-  };
+  ) => store.transaction(owner, (client) => enqueueAssetGc(client, owner, keys, manifest));
   const knownManifestKeys = async (
     owner: string,
     manifest: { key: string; etag: string; sha256: string },

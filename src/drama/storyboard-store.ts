@@ -92,7 +92,11 @@ export class StoryboardStore {
       const episode = await this.db.findEpisode(client, ownerId, episodeId);
       if (episode === undefined) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'EPISODE_NOT_FOUND');
       const set = await this.current(client, episode.id);
-      return { set, shots: set === null ? [] : await this.shotViews(client, set.id) };
+      return {
+        set,
+        shots:
+          set === null ? [] : await this.shotViews(client, await this.listShots(client, set.id)),
+      };
     });
   }
 
@@ -112,8 +116,7 @@ export class StoryboardStore {
     });
   }
 
-  async shotViews(client: Query, setId: string) {
-    const shots = await this.listShots(client, setId);
+  async shotViews(client: Query, shots: readonly ShotRow[]) {
     if (shots.length === 0) return [];
     const finals = shots.flatMap(({ finalImageCandidateId, finalVideoCandidateId }) =>
       [finalImageCandidateId, finalVideoCandidateId].filter((id) => id !== null),

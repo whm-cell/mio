@@ -180,7 +180,10 @@ export class StoryboardEditor {
           await rewriteShotOrder(client, current!.id, input.shotIds);
           return {
             set: await touchStoryboardSet(client, current!.id),
-            shots: await this.store.shotViews(client, current!.id),
+            shots: await this.store.shotViews(
+              client,
+              await this.store.listShots(client, current!.id),
+            ),
           };
         },
       ),

@@ -2,6 +2,9 @@ import type { Pool } from 'pg';
 
 export const accountClosureTables: readonly (readonly [string, string, string?])[] = [
   ['mio_drama_projects', 'owner_id'],
+  ['mio_drama_compositions', 'owner_id'],
+  ['mio_drama_composition_renders', 'owner_id'],
+  ['mio_drama_exports', 'owner_id'],
   ['mio_drama_episodes', 'owner_id'],
   ['mio_drama_script_workspaces', 'owner_id'],
   ['mio_drama_requests', 'owner_id'],

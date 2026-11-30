@@ -22,6 +22,7 @@ export interface AssetRow {
   size_bytes: string;
   staging_key: string | null;
   raw_key: string | null;
+  asset_kind: 'original' | 'derived';
   state: 'pending' | 'finalizing' | 'ready' | 'expired';
   source_etag: string | null;
   lease_id: string | null;

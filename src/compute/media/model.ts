@@ -16,10 +16,13 @@ export type MediaCommandLane = WorkerResourceClass | 'control';
 export class MediaError extends HttpError<string> {}
 export type MediaBusinessRequest = Extract<
   MediaRequest,
-  { operation: 'frames.extract' | 'video.trim' | 'composition.render' }
+  {
+    operation:
+      'frames.extract' | 'video.trim' | 'composition.render' | 'audio.waveform' | 'media.probe';
+  }
 >;
 
-export interface MediaBusinessContext {
+interface PublishedMediaContext {
   readonly context: HistoryContext;
   readonly output:
     | { readonly role: 'primary' }
@@ -27,6 +30,9 @@ export interface MediaBusinessContext {
   readonly sourceLabel: string;
   readonly sourceSnapshot: Readonly<Record<string, unknown>>;
 }
+
+export type MediaBusinessContext =
+  PublishedMediaContext | { readonly context?: HistoryContext; readonly output: null };
 
 export interface MediaJobRow {
   id: string;
@@ -103,6 +109,7 @@ export function businessOutput(
   file: Pick<MediaFile, 'role' | 'name' | 'contentType'>,
   { output }: MediaBusinessContext,
 ): boolean {
+  if (output === null) return false;
   if (output.role === 'primary')
     return file.role === 'primary' && file.contentType.startsWith('video/');
   return (

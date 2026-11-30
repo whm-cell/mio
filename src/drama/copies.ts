@@ -14,6 +14,9 @@ import { copiedScriptSourcesQuery, copyScriptSources } from './script-sources.ts
 import type { CopiedScriptSource } from './script-sources.ts';
 import { copyStoryboards, snapshotStoryboards } from './storyboard-copy.ts';
 import type { StoryboardCopySnapshot } from './storyboard-copy.ts';
+import { insertCompositions } from './composition-store.ts';
+import { compositionAssetIds } from './composition-model.ts';
+import type { CompositionRow } from './composition-contracts.ts';
 import {
   businessAssetReferences,
   businessHolderType,
@@ -56,6 +59,7 @@ async function importCopy(
     if (scope === 'subject' || (scope === 'source' && id && sourceIds.has(id))) return [];
     if (scope !== 'episode' || !id) return [reference];
     if (kind === 'source' && position !== undefined && sourceIds.has(position)) return [];
+    if (kind === 'composition' || kind === 'render' || kind === 'export') return [];
     if (
       episodesWithStoryboards.has(id) &&
       ['shot-candidate', 'creation-form', 'shot-audio'].includes(kind ?? '')
@@ -74,6 +78,26 @@ async function importCopy(
       assetId: source.assetId,
     });
   return { imports: { sources, storyboard } satisfies ImportCopySnapshot, copiedReferences };
+}
+
+type CopiedComposition = Pick<CompositionRow, 'id' | 'episodeId' | 'draft'>;
+
+async function snapshotCompositions(
+  client: PoolClient,
+  ownerId: string,
+  projectId: string,
+  episodeIds: ReadonlyMap<string, string>,
+): Promise<CopiedComposition[]> {
+  const { rows } = await client.query<Pick<CompositionRow, 'episodeId' | 'draft'>>(
+    `SELECT episode_id AS "episodeId",draft FROM mio_drama_compositions
+     WHERE owner_id=$1 AND project_id=$2 ORDER BY created_at,id`,
+    [ownerId, projectId],
+  );
+  return rows.map(({ episodeId, draft }) => ({
+    id: createId(),
+    episodeId: episodeIds.get(episodeId)!,
+    draft,
+  }));
 }
 
 const operationColumns = `id,project_id AS "projectId",state,error_code AS "errorCode"`;
@@ -128,7 +152,15 @@ export class CopyStore {
             positionId: `subject/${reference.subjectId}`,
             assetId: reference.assetId,
           });
+        const compositions = await snapshotCompositions(client, ownerId, projectId, episodeIds);
+        for (const draft of compositions)
+          for (const assetId of compositionAssetIds(draft.draft))
+            copiedReferences.push({
+              positionId: `episode/${draft.episodeId}/composition/${draft.id}`,
+              assetId,
+            });
         const snapshot: CopySnapshot & {
+          readonly compositions: readonly CopiedComposition[];
           readonly structure: StructureRow | null;
           readonly subjects: SubjectCopySnapshot;
           readonly imports: ImportCopySnapshot;
@@ -136,6 +168,7 @@ export class CopyStore {
           structure,
           subjects,
           imports,
+          compositions,
           project: { ...project, id: targetId, name: input.name ?? project.name },
           workspace,
           episodes: episodes.map((episode) => ({
@@ -201,6 +234,7 @@ export class CopyStore {
               readonly structure?: StructureRow | null;
               readonly subjects?: SubjectCopySnapshot;
               readonly imports?: ImportCopySnapshot;
+              readonly compositions?: readonly CopiedComposition[];
             };
             sourceId: string;
           }
@@ -262,9 +296,14 @@ export class CopyStore {
         await client.query(
           `INSERT INTO mio_drama_episodes(id,owner_id,project_id,episode_number,title,summary,text,item_id,status)
         SELECT e.id,$1,$2,e."episodeNumber",e.title,e.summary,e.text,e."itemId",
-          CASE WHEN e.status='editing' THEN 'storyboarded' ELSE e.status END
+          CASE WHEN e.status='editing' AND NOT(e.id=ANY($4::uuid[])) THEN 'storyboarded' ELSE e.status END
         FROM jsonb_to_recordset($3::jsonb) AS e(id uuid,"episodeNumber" integer,title text,summary text,text text,"itemId" uuid,status text)`,
-          [ownerId, row.projectId, JSON.stringify(snapshot.episodes)],
+          [
+            ownerId,
+            row.projectId,
+            JSON.stringify(snapshot.episodes),
+            snapshot.compositions?.map(({ episodeId }) => episodeId) ?? [],
+          ],
         );
       if (snapshot.subjects !== undefined)
         await restoreSubjects(client, ownerId, row.projectId, snapshot.subjects);
@@ -272,6 +311,8 @@ export class CopyStore {
         await copyScriptSources(client, ownerId, row.projectId, snapshot.imports.sources);
         await copyStoryboards(client, ownerId, row.projectId, snapshot.imports.storyboard);
       }
+      if (snapshot.compositions !== undefined)
+        await insertCompositions(client, ownerId, row.projectId, snapshot.compositions);
       await client.query(
         "UPDATE mio_drama_operations SET state='succeeded',snapshot='{}' WHERE id=$1",
         [id],

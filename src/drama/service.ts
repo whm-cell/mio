@@ -37,6 +37,12 @@ import type { AssetLibraryService } from '../asset-library/service.ts';
 import type { DramaImportKind } from '../asset-library/project-files.ts';
 import type { ScriptImportInput } from './script-imports.ts';
 import type { HistoryQuery } from '../asset-library/contracts.ts';
+import type { AssetObjectStore } from '../assets/contracts.ts';
+import type {
+  CompositionRenderInput,
+  JianyingExportInput,
+  MediaWaveformInput,
+} from './composition-contracts.ts';
 
 /** Tracks admitted local work so plugin retirement never closes its pool under a request. */
 export interface DramaPorts {
@@ -47,6 +53,7 @@ export interface DramaPorts {
   readonly audio?: () => DramaAudio | undefined;
   readonly videos?: () => DramaVideos | undefined;
   readonly media?: () => DramaMedia | undefined;
+  readonly objects?: () => AssetObjectStore | undefined;
   readonly library?: () =>
     Pick<AssetLibraryService, 'contextHistory' | 'readDramaImport'> | undefined;
 }
@@ -98,7 +105,12 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
       await shotMediaRunner?.round();
       await shotVideoRunner?.round();
       const media = ports.media?.();
-      if (media) await current.shotMediaEdits.round(media);
+      if (media) {
+        await current.shotMediaEdits.round(media);
+        await current.compositionMedia.round(media);
+      }
+      const objects = ports.objects?.();
+      if (objects?.putArchive) await current.jianyingExports.round(objects, media);
     })
       .catch(() => {
         log.error('DRAMA_COPY_ROUND_FAILED');
@@ -252,6 +264,29 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
       if (!ports.media?.())
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_UNAVAILABLE');
       return run((current) => current.shotMediaEdits.trim(ownerId, shotId, input));
+    },
+    createCompositionRender(ownerId: string, compositionId: string, input: CompositionRenderInput) {
+      if (!ports.media?.())
+        throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_UNAVAILABLE');
+      return run((current) => current.compositionMedia.createRender(ownerId, compositionId, input));
+    },
+    mediaWaveform(ownerId: string, projectId: string, input: MediaWaveformInput) {
+      const media = ports.media?.();
+      if (!media) throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_UNAVAILABLE');
+      return run((current) => current.compositionMedia.waveform(ownerId, projectId, input, media));
+    },
+    createJianyingExport(ownerId: string, episodeId: string, input: JianyingExportInput) {
+      const objects = ports.objects?.();
+      if (!objects?.readMedia || !objects.putArchive)
+        throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
+      return run((current) => current.jianyingExports.create(ownerId, episodeId, input));
+    },
+    async getJianyingExport(ownerId: string, episodeId: string, exportId: string) {
+      const result = await run((current) =>
+        current.jianyingExports.get(ownerId, episodeId, exportId),
+      );
+      if (result.state === 'unknown') wake();
+      return result;
     },
     editShotImage(ownerId: string, shotId: string, input: CandidateEditInput) {
       if (input.mode === 'model' && ports.images?.() === undefined)

@@ -7,6 +7,7 @@ import { episodeColumns } from './database.ts';
 import { businessHolderType } from '../asset-library/references.ts';
 import { releaseEpisodeReferences } from './references.ts';
 import { markEpisodeShotsDeleted } from './storyboard-references.ts';
+import { markEpisodeCompositionsDeleted } from './composition-store.ts';
 import type { PublishInput } from './script-contracts.ts';
 import type { ScriptWorkspace } from './script-workspace.ts';
 
@@ -34,6 +35,7 @@ async function removeEpisodes(
   for (const episode of removed)
     await releaseEpisodeReferences(client, ownerId, projectId, episode.id);
   await markEpisodeShotsDeleted(client, ownerId, projectId, removedIds);
+  await markEpisodeCompositionsDeleted(client, ownerId, projectId, removedIds);
   await client.query('DELETE FROM mio_drama_episodes WHERE project_id=$1 AND id=ANY($2::uuid[])', [
     projectId,
     removedIds,

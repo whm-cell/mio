@@ -1,5 +1,6 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { mediaExtension } from '../assets/contracts.ts';
 import { AssetLibraryError } from './contracts.ts';
 import type { HistoryContext, HistoryRegistration, HistoryState, MediaType } from './contracts.ts';
 import { assetNameDay, defaultAssetName } from './naming.ts';
@@ -48,6 +49,8 @@ export async function registerAssetHistory(
   const prompt = input.outputKind === 'generation' ? input.displayPrompt : null;
   let displayName = input.displayName;
   if (displayName === undefined) {
+    const extension = mediaExtension(asset.content_type);
+    if (extension === undefined) throw new Error('HISTORY_MEDIA_CONTENT_TYPE_UNSUPPORTED');
     const day = assetNameDay(input.completedAt);
     const counter = (
       await client.query<{ last_value: string }>(
@@ -57,13 +60,7 @@ export async function registerAssetHistory(
         [input.ownerId, day],
       )
     ).rows[0]!;
-    displayName = defaultAssetName(
-      prompt,
-      input.sourceLabel,
-      day,
-      counter.last_value,
-      extension(asset.content_type),
-    );
+    displayName = defaultAssetName(prompt, input.sourceLabel, day, counter.last_value, extension);
   }
   const row = (
     await client.query<{ id: string; state: HistoryState }>(
@@ -119,32 +116,6 @@ export async function markHistorySourcesDeleted(
     WHERE owner_id=$1 AND project_id=$2 AND context_type=$3 AND context_id=ANY($4::uuid[])`,
     [ownerId, context.projectId, context.contextType, contextIds],
   );
-}
-
-/** Known media MIME mapping at production registration, not filename guessing. */
-function extension(contentType: string): string {
-  const extensions: Readonly<Record<string, string>> = {
-    'image/jpeg': 'jpg',
-    'image/png': 'png',
-    'image/webp': 'webp',
-    'image/gif': 'gif',
-    'video/mp4': 'mp4',
-    'video/webm': 'webm',
-    'video/quicktime': 'mov',
-    'audio/mpeg': 'mp3',
-    'audio/mp3': 'mp3',
-    'audio/wav': 'wav',
-    'audio/x-wav': 'wav',
-    'audio/flac': 'flac',
-    'audio/mp4': 'm4a',
-    'audio/x-m4a': 'm4a',
-    'audio/m4a': 'm4a',
-    'audio/aac': 'aac',
-    'audio/ogg': 'ogg',
-  };
-  const value = extensions[contentType.toLowerCase()];
-  if (value === undefined) throw new Error('HISTORY_MEDIA_CONTENT_TYPE_UNSUPPORTED');
-  return value;
 }
 
 export interface HistoryRow {

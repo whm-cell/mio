@@ -239,6 +239,13 @@ export function createAssetService(store: AssetStore, objects: AssetObjectStore)
   timer.unref();
   void clean().catch(() => log.error('ASSET_CLEANUP_FAILED'));
 
+  async function publicAsset(ownerId: string, id: string) {
+    const row = await store.owned(id, ownerId);
+    if (row.asset_kind === 'derived' && row.content_type === 'application/zip')
+      throw new AssetError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+    return row;
+  }
+
   return {
     drainAccount: (owner: string) => ownerWork.drain(owner),
     cleanup: clean,
@@ -294,7 +301,7 @@ export function createAssetService(store: AssetStore, objects: AssetObjectStore)
     },
     get(actor: AssetPrincipal, id: string) {
       return admit(async () => {
-        const row = await store.owned(id, actor.userId);
+        const row = await publicAsset(actor.userId, id);
         if (stop.signal.aborted)
           throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
         return present(row);
@@ -354,7 +361,7 @@ export function createAssetService(store: AssetStore, objects: AssetObjectStore)
     complete(actor: AssetPrincipal, id: string) {
       return admit(() =>
         ownerWork.run(actor.userId, async () => {
-          let row = await store.owned(id, actor.userId);
+          let row = await publicAsset(actor.userId, id);
           if (stop.signal.aborted)
             throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
           if (row.state === 'ready') return present(row);

@@ -1159,15 +1159,24 @@ it('allows PostgreSQL types at reviewed import persistence boundaries and keeps 
     'src/drama/shot-video-plan.ts': postgresType,
     'src/drama/shot-video-results.ts': postgresType,
     'src/drama/shot-videos.ts': postgresType,
+    'src/drama/composition-media-plan.ts': postgresType,
+    'src/drama/composition-media-runner.ts': postgresType,
+    'src/drama/composition-schema.ts': postgresType,
+    'src/drama/composition-store.ts': postgresType,
+    'src/drama/jianying-export-source.ts': postgresType,
+    'src/drama/jianying-exports.ts': postgresType,
+    'src/drama/jianying-export-format.ts': 'export {};',
     'src/materials/video-references.ts': postgresType,
     'src/drama/imports/index.ts': 'export {};',
   });
   const allowed = await check(root);
   expect(allowed.status, allowed.output).toBe(0);
   await writeFile(join(root, 'src/drama/imports/index.ts'), postgresType);
+  await writeFile(join(root, 'src/drama/jianying-export-format.ts'), postgresType);
   const denied = await check(root);
   expect(denied.status, denied.output).toBe(1);
   expect(denied.output).toContain('AUTH_ADAPTER src/drama/imports/index.ts');
+  expect(denied.output).toContain('AUTH_ADAPTER src/drama/jianying-export-format.ts');
 });
 
 it.each([

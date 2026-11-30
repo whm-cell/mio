@@ -5,6 +5,31 @@ export const MAX_ASSET_BYTES = 1024 * 1024 * 1024;
 export const MAX_VISION_SOURCE_BYTES = 10 * 1024 * 1024;
 export const MAX_MATERIAL_SOURCE_BYTES = 20 * 1024 * 1024;
 
+/** Known original file extensions, independent of a user-supplied filename. */
+const extensions = new Map([
+  ['image/jpeg', 'jpg'],
+  ['image/png', 'png'],
+  ['image/webp', 'webp'],
+  ['image/gif', 'gif'],
+  ['video/mp4', 'mp4'],
+  ['video/webm', 'webm'],
+  ['video/quicktime', 'mov'],
+  ['audio/mpeg', 'mp3'],
+  ['audio/mp3', 'mp3'],
+  ['audio/wav', 'wav'],
+  ['audio/x-wav', 'wav'],
+  ['audio/flac', 'flac'],
+  ['audio/mp4', 'm4a'],
+  ['audio/x-m4a', 'm4a'],
+  ['audio/m4a', 'm4a'],
+  ['audio/aac', 'aac'],
+  ['audio/ogg', 'ogg'],
+]);
+
+export function mediaExtension(contentType: string): string | undefined {
+  return extensions.get(contentType.toLowerCase());
+}
+
 export interface AssetPrincipal {
   userId: string;
   sessionId: string;
@@ -61,6 +86,12 @@ export interface AssetObjectStore {
     key: string,
     bytes: Uint8Array,
     format: string,
+    sha256: string,
+    signal: AbortSignal,
+  ): Promise<{ key: string; sizeBytes: number; sha256: string; etag: string; contentType: string }>;
+  putArchive?(
+    key: string,
+    bytes: Uint8Array,
     sha256: string,
     signal: AbortSignal,
   ): Promise<{ key: string; sizeBytes: number; sha256: string; etag: string; contentType: string }>;

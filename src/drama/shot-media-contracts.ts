@@ -92,7 +92,7 @@ export interface ShotMediaTaskRow extends Omit<TaskRow, 'action' | 'input' | 'ou
 
 export type DramaMedia = Pick<
   ReturnType<typeof createMediaService>,
-  'createForBusiness' | 'findForBusiness'
+  'createForBusiness' | 'findForBusiness' | 'getForBusiness' | 'sourceProbes'
 >;
 export type FrameTarget =
   { readonly position: 'first' | 'last' } | { readonly timestampSeconds: number };

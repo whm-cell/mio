@@ -1137,6 +1137,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               ? videoGenerations
               : undefined,
           media: () => media,
+          objects: () => assetResources?.objects,
           library: () => assetLibrary,
         }));
         ctx.provide('mioConversationProjectContext', acquired.resolveContext);
@@ -1145,6 +1146,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         for (const path of [
           '/api/v1/drama-projects',
           '/api/v1/drama-episodes',
+          '/api/v1/drama-compositions',
           '/api/v1/drama-subjects',
           '/api/v1/drama-shots',
           '/api/v1/drama-operations',

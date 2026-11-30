@@ -198,6 +198,8 @@ export function createMediaService(
         let request: MediaRequest;
         try {
           request = parseMediaRequest(value);
+          if (request.operation === 'media.probe' && request.parameters.sourceRanges)
+            throw new Error('MEDIA_PROBE_PRIVATE_PARAMETER');
         } catch {
           throw new MediaError(HTTP_STATUS.BAD_REQUEST, 'MEDIA_INPUT_INVALID');
         }
@@ -219,6 +221,12 @@ export function createMediaService(
           ? owned(actor, job.id, true)
           : view({ ...job, outputs: [] });
       });
+    },
+    sourceProbes(ownerId: string, targets: Parameters<MediaStore['sourceProbes']>[1]) {
+      return admit(() => store.sourceProbes(ownerId, targets));
+    },
+    getForBusiness(actor: Pick<AssetPrincipal, 'userId'>, id: string) {
+      return admit(() => owned(actor, id, true));
     },
     get(actor: AssetPrincipal, id: string) {
       return admit(() => owned(actor, id));
@@ -306,8 +314,21 @@ async function verifyMediaManifest(
 ): Promise<MediaManifest> {
   const manifest = await readVerifiedMediaManifest(objects, job, object, signal);
   const business = job.business_context;
-  if (business && manifest.files.filter((file) => businessOutput(file, business)).length !== 1)
+  if (business?.output === null) {
+    if (
+      manifest.files.length !== 0 ||
+      (manifest.data.probe?.durationSeconds ?? 0) <= 0 ||
+      (job.operation === 'media.probe'
+        ? manifest.data.probe?.sourceRanges === undefined
+        : job.operation !== 'audio.waveform' || manifest.data.waveform === undefined)
+    )
+      throw new MediaError(HTTP_STATUS.CONFLICT, 'MEDIA_MANIFEST_MISMATCH');
+  } else if (
+    business &&
+    manifest.files.filter((file) => businessOutput(file, business)).length !== 1
+  ) {
     throw new MediaError(HTTP_STATUS.CONFLICT, 'MEDIA_MANIFEST_MISMATCH');
+  }
   // Sequential HEADs keep memory, socket use and shutdown work bounded even at 4096 entries.
   for (const file of manifest.files) {
     signal.throwIfAborted();

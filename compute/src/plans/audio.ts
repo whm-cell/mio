@@ -76,7 +76,7 @@ export async function waveform(
     ],
   });
   if (!result.waveform) throw mediaError('OUTPUT_INVALID');
-  return { files: [], data: { waveform: result.waveform } };
+  return { files: [], data: { waveform: result.waveform, probe } };
 }
 
 export async function remuxAudio(

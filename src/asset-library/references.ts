@@ -28,7 +28,9 @@ export async function lockAssetOwner(client: PoolClient, ownerId: string): Promi
   ]);
 }
 
-export type ExpectedReferenceMedia = Readonly<{ assetId: string; mediaType: MediaType }>;
+export type ExpectedReferenceMedia = Readonly<
+  { assetId: string } & ({ mediaType: MediaType } | { mediaTypes: readonly MediaType[] })
+>;
 
 /** Same-media-database transaction only. Install every new location before releasing any old one. */
 export async function replaceAssetHolders(
@@ -50,13 +52,11 @@ export async function replaceAssetHolders(
   if (media !== undefined && typeof media !== 'string') {
     const contentTypes = new Map(assets.rows.map((asset) => [asset.id, asset.content_type]));
     if (
-      media.some(
-        ({ assetId, mediaType }) =>
-          !contentTypes
-            .get(assetId)
-            ?.toLowerCase()
-            .startsWith(mediaType + '/'),
-      )
+      media.some((reference) => {
+        const type = contentTypes.get(reference.assetId)?.toLowerCase();
+        const types = 'mediaType' in reference ? [reference.mediaType] : reference.mediaTypes;
+        return !types.some((candidate) => type?.startsWith(candidate + '/'));
+      })
     )
       throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
   }

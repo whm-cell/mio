@@ -64,6 +64,18 @@ import type {
 import type { ShotImageGenerationInput, ShotAudioGenerationInput } from './shot-media-contracts.ts';
 import type { ShotFrameInput, ShotTrimInput } from './shot-media-contracts.ts';
 import { SHOT_VIDEO_MODES } from './shot-video-contracts.ts';
+import { COMPOSITION_ASPECT_RATIOS, COMPOSITION_RESOLUTIONS } from './composition-contracts.ts';
+import type {
+  CompositionCopy,
+  CompositionCreate,
+  CompositionFields,
+  CompositionPatch,
+  CompositionTimelineItem,
+  JianyingExportInput,
+  MediaWaveformInput,
+} from './composition-contracts.ts';
+import { MEDIA_MAX_ITEMS } from '@mio/compute-contracts';
+import type { SubtitleStyle, TimelineTrack } from '@mio/compute-contracts';
 import type { ShotVideoGenerationInput } from './shot-video-contracts.ts';
 
 function invalid(): never {
@@ -954,7 +966,217 @@ function shotTrimInput(body: Record<string, unknown>): ShotTrimInput {
   };
 }
 
+function ranged(value: unknown, min: number, max: number, integer = false): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isFinite(value) ||
+    value < min ||
+    value > max ||
+    (integer && !Number.isInteger(value))
+  )
+    invalid();
+  return value;
+}
+
+function boolean(value: unknown): boolean {
+  if (typeof value !== 'boolean') invalid();
+  return value;
+}
+
+function subtitleStyle(value: unknown): SubtitleStyle {
+  const input = object(value);
+  const fields = { fontSize: [8, 240], outline: [0, 12], margin: [0, 500] } as const;
+  const colors = ['color', 'background', 'outlineColor'] as const;
+  keys(input, ['font', 'alignment', ...colors, ...Object.keys(fields)]);
+  const style: SubtitleStyle = {};
+  if (input.font !== undefined) style.font = choice(input.font, ['sans', 'serif']);
+  if (input.alignment !== undefined)
+    style.alignment = choice(input.alignment, ['bottom', 'middle', 'top']);
+  for (const color of colors)
+    if (input[color] !== undefined) {
+      const rgb = text(input[color], 9);
+      if (!/^#[a-fA-F0-9]{6}(?:[a-fA-F0-9]{2})?$/.test(rgb)) invalid();
+      style[color] = rgb;
+    }
+  for (const field of Object.keys(fields) as (keyof typeof fields)[])
+    if (input[field] !== undefined)
+      style[field] = ranged(input[field], fields[field][0], fields[field][1]);
+  return style;
+}
+
+function visualTransform(value: unknown): NonNullable<CompositionTimelineItem['visualTransform']> {
+  const input = object(value);
+  keys(input, ['x', 'y', 'scale', 'rotation', 'fit', 'width', 'height']);
+  const fit = choice(input.fit, ['contain', 'cover', 'manual']);
+  const width = input.width === undefined ? undefined : ranged(input.width, 2, 16384);
+  const height = input.height === undefined ? undefined : ranged(input.height, 2, 16384);
+  if (fit === 'manual' && (width === undefined || height === undefined)) invalid();
+  return {
+    x: ranged(input.x, -8192, 8192),
+    y: ranged(input.y, -8192, 8192),
+    scale: ranged(input.scale, 0.01, 8),
+    rotation: ranged(input.rotation, -360, 360),
+    fit,
+    ...(width === undefined ? {} : { width }),
+    ...(height === undefined ? {} : { height }),
+  };
+}
+
+function timelineItem(raw: unknown): CompositionTimelineItem {
+  const input = object(raw);
+  const kind = choice(input.kind, ['video', 'image', 'audio', 'subtitle']);
+  const shared = ['kind', 'track', 'startSeconds', 'durationSeconds', 'hidden'];
+  keys(
+    input,
+    kind === 'subtitle'
+      ? [...shared, 'text', 'style']
+      : [
+          ...shared,
+          'assetId',
+          'sourceStartSeconds',
+          'speed',
+          'volume',
+          'muted',
+          ...(kind === 'audio' ? [] : ['visualTransform']),
+          ...(kind === 'video' ? ['hasAudio'] : []),
+        ],
+  );
+  const startSeconds = mediaSecond(input.startSeconds);
+  const durationSeconds = ranged(input.durationSeconds, 0.001, 3600);
+  if (startSeconds + durationSeconds > 3600.000001) invalid();
+  const common = {
+    kind,
+    track: ranged(input.track, 0, 5, true),
+    startSeconds,
+    durationSeconds,
+    ...(input.hidden === undefined ? {} : { hidden: boolean(input.hidden) }),
+  };
+  if (kind === 'subtitle')
+    return {
+      ...common,
+      text: text(input.text, 4096, true),
+      ...(input.style === undefined ? {} : { style: subtitleStyle(input.style) }),
+    };
+  return {
+    ...common,
+    assetId: uuid(input.assetId),
+    ...(input.sourceStartSeconds === undefined
+      ? {}
+      : { sourceStartSeconds: mediaSecond(input.sourceStartSeconds) }),
+    ...(input.speed === undefined ? {} : { speed: ranged(input.speed, 0.5, 4) }),
+    ...(input.volume === undefined ? {} : { volume: ranged(input.volume, 0, 2) }),
+    ...(input.muted === undefined ? {} : { muted: boolean(input.muted) }),
+    ...(input.hasAudio === undefined ? {} : { hasAudio: boolean(input.hasAudio) }),
+    ...(input.visualTransform === undefined
+      ? {}
+      : { visualTransform: visualTransform(input.visualTransform) }),
+  };
+}
+
+function compositionTracks(value: unknown): TimelineTrack[] {
+  if (!Array.isArray(value) || value.length > 18) invalid();
+  const ids = new Set<string>();
+  return value.map((raw) => {
+    const input = object(raw);
+    keys(input, ['kind', 'index', 'hidden', 'locked', 'volume']);
+    const kind = choice(input.kind, ['video', 'audio', 'subtitle']);
+    const index = ranged(input.index, 0, 5, true);
+    const id = `${kind}:${index}`;
+    if (ids.has(id)) invalid();
+    ids.add(id);
+    return {
+      kind,
+      index,
+      ...(input.hidden === undefined ? {} : { hidden: boolean(input.hidden) }),
+      ...(input.locked === undefined ? {} : { locked: boolean(input.locked) }),
+      ...(input.volume === undefined ? {} : { volume: ranged(input.volume, 0, 2) }),
+    };
+  });
+}
+
+function createComposition(body: Record<string, unknown>): CompositionCreate {
+  keys(body, ['requestId', 'name', 'resolution', 'aspectRatio']);
+  return {
+    requestId: uuid(body.requestId),
+    name: text(body.name, 100),
+    ...(body.resolution === undefined
+      ? {}
+      : { resolution: choice(body.resolution, COMPOSITION_RESOLUTIONS) }),
+    ...(body.aspectRatio === undefined
+      ? {}
+      : { aspectRatio: choice(body.aspectRatio, COMPOSITION_ASPECT_RATIOS) }),
+  };
+}
+
+function patchComposition(body: Record<string, unknown>): CompositionPatch {
+  keys(body, [
+    'requestId',
+    'baseRevision',
+    'name',
+    'resolution',
+    'aspectRatio',
+    'timeline',
+    'libraryAssetIds',
+    'trackSettings',
+    'subtitleStyle',
+  ]);
+  const input = body.timeline;
+  if (input !== undefined && (!Array.isArray(input) || input.length > MEDIA_MAX_ITEMS)) invalid();
+  const fields: Partial<CompositionFields> = {
+    ...(body.name === undefined ? {} : { name: text(body.name, 100) }),
+    ...(body.resolution === undefined
+      ? {}
+      : { resolution: choice(body.resolution, COMPOSITION_RESOLUTIONS) }),
+    ...(body.aspectRatio === undefined
+      ? {}
+      : { aspectRatio: choice(body.aspectRatio, COMPOSITION_ASPECT_RATIOS) }),
+    ...(input === undefined ? {} : { timeline: input.map(timelineItem) }),
+    ...(body.libraryAssetIds === undefined
+      ? {}
+      : { libraryAssetIds: uuidList(body.libraryAssetIds, 4096) }),
+    ...(body.trackSettings === undefined
+      ? {}
+      : { trackSettings: compositionTracks(body.trackSettings) }),
+    ...(body.subtitleStyle === undefined
+      ? {}
+      : { subtitleStyle: body.subtitleStyle === null ? null : subtitleStyle(body.subtitleStyle) }),
+  };
+  if (Object.keys(fields).length === 0) invalid();
+  return { ...revisionInput(body), fields };
+}
+
+function copyComposition(body: Record<string, unknown>): CompositionCopy {
+  keys(body, ['requestId', 'baseRevision', 'name']);
+  return {
+    ...revisionInput(body),
+    ...(body.name === undefined ? {} : { name: text(body.name, 100) }),
+  };
+}
+
+function jianyingExport(body: Record<string, unknown>): JianyingExportInput {
+  keys(body, ['requestId', 'compositionId', 'baseRevision']);
+  return {
+    requestId: uuid(body.requestId),
+    ...(body.compositionId === undefined ? {} : { compositionId: uuid(body.compositionId) }),
+    ...(body.baseRevision === undefined ? {} : { baseRevision: revision(body.baseRevision) }),
+  };
+}
+
+function mediaWaveform(body: Record<string, unknown>): MediaWaveformInput {
+  keys(body, ['requestId', 'assetId']);
+  return { requestId: uuid(body.requestId), assetId: uuid(body.assetId) };
+}
+
 type Kind =
+  | 'start-edit'
+  | 'episode-compositions'
+  | 'composition'
+  | 'composition-copy'
+  | 'composition-renders'
+  | 'composition-render'
+  | 'media-waveforms'
+  | 'jianying-exports'
+  | 'jianying-export'
   | 'projects'
   | 'project'
   | 'copies'
@@ -1079,7 +1301,41 @@ function storyboardRoute(path: string): Route | undefined {
   if (selected) return { ...selected, id: id! };
 }
 
+function compositionRoute(path: string): Route | undefined {
+  const project = path.match(/^\/api\/v1\/drama-projects\/([^/]+)\/media-waveforms$/);
+  if (project?.[1] && isUuidV4(project[1]))
+    return { kind: 'media-waveforms', id: project[1], methods: ['POST'] };
+  const episode = path.match(
+    /^\/api\/v1\/drama-episodes\/([^/]+)\/(start-edit|compositions|jianying-exports)(?:\/([^/]+))?$/,
+  );
+  if (episode?.[1] && isUuidV4(episode[1])) {
+    const [, id, kind, child] = episode;
+    if (child !== undefined)
+      return kind === 'jianying-exports' && isUuidV4(child)
+        ? { kind: 'jianying-export', id: id!, childId: child, methods: ['GET'] }
+        : undefined;
+    if (kind === 'start-edit') return { kind: 'start-edit', id: id!, methods: ['POST'] };
+    if (kind === 'compositions')
+      return { kind: 'episode-compositions', id: id!, methods: ['GET', 'POST'] };
+    return { kind: 'jianying-exports', id: id!, methods: ['POST'] };
+  }
+  const composition = path.match(
+    /^\/api\/v1\/drama-compositions\/([^/]+)(?:\/(copies|renders)(?:\/([^/]+))?)?$/,
+  );
+  if (!composition?.[1] || !isUuidV4(composition[1])) return;
+  const [, id, kind, child] = composition;
+  if (child !== undefined)
+    return kind === 'renders' && isUuidV4(child)
+      ? { kind: 'composition-render', id: id!, childId: child, methods: ['GET'] }
+      : undefined;
+  if (kind === 'copies') return { kind: 'composition-copy', id: id!, methods: ['POST'] };
+  if (kind === 'renders') return { kind: 'composition-renders', id: id!, methods: ['POST'] };
+  return { kind: 'composition', id: id!, methods: ['GET', 'PATCH', 'DELETE'] };
+}
+
 function route(path: string): Route | undefined {
+  const composition = compositionRoute(path);
+  if (composition) return composition;
   const storyboard = storyboardRoute(path);
   if (storyboard) return storyboard;
   const subjectRoute = path.match(
@@ -1196,6 +1452,40 @@ async function dispatch(
 ): Promise<unknown> {
   const id = selected.id;
   switch (selected.kind) {
+    case 'start-edit': {
+      keys(body, ['requestId', 'baseRevision']);
+      const input = revisionInput(body);
+      return service.run((store) => store.compositions.startEdit(ownerId, id, input));
+    }
+    case 'episode-compositions':
+      if (method === 'GET') return service.run((store) => store.compositions.list(ownerId, id));
+      return service.run((store) =>
+        store.compositions.create(ownerId, id, createComposition(body)),
+      );
+    case 'composition': {
+      if (method === 'GET') return service.run((store) => store.compositions.get(ownerId, id));
+      if (method === 'PATCH')
+        return service.run((store) =>
+          store.compositions.patch(ownerId, id, patchComposition(body)),
+        );
+      keys(body, ['requestId', 'baseRevision']);
+      const input = revisionInput(body);
+      return service.run((store) => store.compositions.remove(ownerId, id, input));
+    }
+    case 'composition-copy':
+      return service.run((store) => store.compositions.copy(ownerId, id, copyComposition(body)));
+    case 'composition-renders': {
+      keys(body, ['requestId', 'baseRevision']);
+      return service.createCompositionRender(ownerId, id, revisionInput(body));
+    }
+    case 'composition-render':
+      return service.run((store) => store.compositionMedia.render(ownerId, id, selected.childId!));
+    case 'media-waveforms':
+      return service.mediaWaveform(ownerId, id, mediaWaveform(body));
+    case 'jianying-exports':
+      return service.createJianyingExport(ownerId, id, jianyingExport(body));
+    case 'jianying-export':
+      return service.getJianyingExport(ownerId, id, selected.childId!);
     case 'subjects':
       if (method === 'GET')
         return service.run((store) =>
@@ -1489,15 +1779,23 @@ export function createDramaHandler(
           'shot-videos',
           'episode-videos',
           'shot-frames',
+          'composition-renders',
+          'jianying-exports',
         ].includes(selected.kind) ||
         (['subject-edits', 'shot-edits'].includes(selected.kind) && body.mode === 'model') ||
         (selected.kind === 'shot-edits' && body.mode === 'trim');
       const status =
         selected.kind === 'copies' || asyncTask
           ? HTTP_STATUS.ACCEPTED
-          : method === 'POST'
-            ? HTTP_STATUS.CREATED
-            : HTTP_STATUS.OK;
+          : selected.kind === 'media-waveforms'
+            ? ['succeeded', 'failed', 'cancelled'].includes((result as { state: string }).state)
+              ? HTTP_STATUS.OK
+              : HTTP_STATUS.ACCEPTED
+            : selected.kind === 'start-edit'
+              ? HTTP_STATUS.OK
+              : method === 'POST'
+                ? HTTP_STATUS.CREATED
+                : HTTP_STATUS.OK;
       response
         .writeHead(status, { 'content-type': 'application/json' })
         .end(JSON.stringify(result));

@@ -16,6 +16,7 @@ import type {
   MediaControl,
   MediaInputSnapshot,
   MediaManifest,
+  MediaProbe,
   MediaOperation,
   MediaRequest,
   MediaResult,
@@ -82,6 +83,38 @@ export class MediaStore {
   constructor(pool: Pool) {
     this.pool = pool;
   }
+  async sourceProbes(
+    ownerId: string,
+    targets: readonly { assetId: string; key: string; requestId: string }[],
+  ) {
+    const { rows } = await this.pool.query<{
+      assetId: string;
+      probe: MediaProbe | null;
+      etag: string | null;
+      state: MediaJobRow['state'] | null;
+    }>(
+      `SELECT i."assetId",
+        CASE WHEN p.state='succeeded' THEN p.data->'probe' END AS probe,
+        CASE WHEN p.state='succeeded' THEN p.inputs->0->>'etag' END AS etag,
+        COALESCE(own.state,p.state) AS state
+      FROM jsonb_to_recordset($2::jsonb) AS i("assetId" uuid,key text,"requestId" uuid)
+      LEFT JOIN mio_media_jobs own ON own.owner_id=$1 AND own.request_id=i."requestId"
+        AND own.operation='media.probe' AND own.business_context IS NOT NULL
+        AND own.inputs->0->>'assetId'=i."assetId"::text AND own.inputs->0->>'key'=i.key
+      LEFT JOIN LATERAL (
+        SELECT j.state,j.data,j.inputs FROM mio_media_jobs j
+        WHERE j.owner_id=$1 AND j.operation='media.probe' AND j.business_context IS NOT NULL
+          AND j.parameters->>'sourceRanges'='true'
+          AND j.state IN ('accepted','queued','running','succeeded')
+          AND (j.state<>'succeeded' OR j.data->'probe' ? 'sourceRanges')
+          AND j.inputs->0->>'assetId'=i."assetId"::text AND j.inputs->0->>'key'=i.key
+        ORDER BY (j.state='succeeded') DESC,j.created_at DESC,j.id DESC LIMIT 1
+      ) p ON true`,
+      [ownerId, JSON.stringify(targets)],
+    );
+    return rows;
+  }
+
   async ownerView(id: string, owner: string): Promise<MediaJobViewRow | undefined> {
     return (await this.pool.query<MediaJobViewRow>(ownerViewSQL, [id, owner])).rows[0];
   }
@@ -534,7 +567,9 @@ async function registerFiles(
     )
   ).rows[0]!;
   const business = job.business_context;
-  const sourceLabel = business?.sourceLabel ?? historySources[job.operation];
+  const published = business?.output ? business : undefined;
+  const sourceLabel =
+    business === null ? historySources[job.operation] : (published?.sourceLabel ?? null);
   if (sourceLabel !== null) {
     // Keep the manifest ordinal, including gaps left by internal files, as output identity.
     for (const [outputIndex, file] of manifest.files.entries()) {
@@ -558,12 +593,12 @@ async function registerFiles(
         displayPrompt: null,
         transcript: null,
         sourceLabel,
-        sourceSnapshot: business?.sourceSnapshot ?? {
+        sourceSnapshot: published?.sourceSnapshot ?? {
           name: sourceLabel,
           operation: job.operation,
           jobId: job.id,
         },
-        ...(business ? { context: business.context } : {}),
+        ...(published ? { context: published.context } : {}),
         // Manifest probe data describes the input, not each processed output.
         width: null,
         height: null,

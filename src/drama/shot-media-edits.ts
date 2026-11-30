@@ -38,7 +38,7 @@ function mediaEditPlan(
   input: ShotFrameInput | ShotTrimInput,
   assetId: string,
 ): Pick<MediaEditScope, 'request' | 'target'> & {
-  readonly output: MediaBusinessContext['output'];
+  readonly output: NonNullable<MediaBusinessContext['output']>;
 } {
   const common = { requestId: createId(), inputs: [{ assetId }] };
   if ('mode' in input)

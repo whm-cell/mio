@@ -188,7 +188,7 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
     contentType: string,
     sha256: string,
     signal: AbortSignal,
-    label: 'AUDIO' | 'IMAGE' | 'AUDIT',
+    label: 'AUDIO' | 'IMAGE' | 'AUDIT' | 'ARCHIVE',
     acl?: 'private',
   ) => {
     signal.throwIfAborted();
@@ -366,6 +366,9 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
       if (!['mp3', 'wav', 'flac'].includes(format)) throw new Error('AUDIO_OUTPUT_INVALID');
       const contentType = format === 'mp3' ? 'audio/mpeg' : 'audio/' + format;
       return putObject(Key, bytes, contentType, sha256, signal, 'AUDIO');
+    },
+    putArchive(Key, bytes, sha256, signal) {
+      return putObject(Key, bytes, 'application/zip', sha256, signal, 'ARCHIVE');
     },
     async ensureAudioPrivate(Key, expected, signal) {
       signal.throwIfAborted();

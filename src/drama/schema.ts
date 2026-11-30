@@ -3,9 +3,13 @@ import { accountClosureSchemaSQL } from '../account-deletion/domain-schema.ts';
 import { subjectSchemaSQL } from './subject-schema.ts';
 import { importSchemaSQL } from './import-schema.ts';
 import { storyboardSchemaSQL } from './storyboard-schema.ts';
+import { checkCompositionSchema, compositionSchemaSQL } from './composition-schema.ts';
 
 const dramaTables = [
   ['mio_drama_projects', 'owner_id'],
+  ['mio_drama_compositions', 'owner_id'],
+  ['mio_drama_composition_renders', 'owner_id'],
+  ['mio_drama_exports', 'owner_id'],
   ['mio_drama_script_workspaces', 'owner_id'],
   ['mio_drama_episodes', 'owner_id'],
   ['mio_visual_styles', 'owner_id'],
@@ -110,10 +114,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS mio_drama_workspace_conversation ON mio_drama_
 ${subjectSchemaSQL}
 ${importSchemaSQL}
 ${storyboardSchemaSQL}
+${compositionSchemaSQL}
 ${accountClosureSchemaSQL(dramaTables)}`;
 
 /** Read-only startup check: no DDL or implicit migration. */
 export async function checkDramaSchema(database: Pick<Pool, 'query'>): Promise<void> {
+  await checkCompositionSchema(database);
   await database.query(`SELECT id,owner_id,name,description,cover_asset_id,narrator_voice_ref,
     aspect_ratio,creation_mode,visual_style,language,notes,status,revision,created_at,updated_at
     FROM mio_drama_projects LIMIT 0`);

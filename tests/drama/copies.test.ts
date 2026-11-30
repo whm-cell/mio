@@ -25,7 +25,7 @@ async function json<T>(response: Response, status = 200): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-it('reserves the frozen copy snapshot across source edits and restart, remapping all episode positions and multi-asset slots', async () => {
+it('reserves the frozen copy snapshot across edits and restart and excludes holds without copied business records', async () => {
   const resume = await f.pauseCopies();
   try {
     const style = await json<StyleRow>(
@@ -75,13 +75,14 @@ it('reserves the frozen copy snapshot across source edits and restart, remapping
       'render',
       'export',
     ] as const;
+    const positionIds = new Map(kinds.map((kind) => [kind, randomUUID()]));
     await transaction(f.pool, (client) =>
       syncDramaReferences(
         client,
         f.owner.userId,
         p.id,
         kinds.map((kind) => ({
-          position: { kind, id: randomUUID(), episodeId: e.id },
+          position: { kind, id: positionIds.get(kind)!, episodeId: e.id },
           assetIds: [first, second],
         })),
       ),
@@ -108,13 +109,39 @@ it('reserves the frozen copy snapshot across source edits and restart, remapping
         [`drama_project:${op.projectId}`],
       )
     ).rows;
-    expect(holds).toHaveLength(17);
-    expect(holds.filter((row) => row.holder_id === 'cover')).toEqual([
+    const inherited = [
+      'source',
+      'subject',
+      'shot-candidate',
+      'creation-form',
+      'shot-audio',
+    ] as const;
+    const expected = [
       { holder_id: 'cover', asset_id: cover },
-    ]);
-    expect(
-      holds.filter((row) => row.holder_id.startsWith(`episode/${targetEpisode}/`)),
-    ).toHaveLength(16);
+      ...inherited.flatMap((kind) =>
+        [first, second].map((asset_id) => ({
+          holder_id: `episode/${targetEpisode}/${kind}/${positionIds.get(kind)!}`,
+          asset_id,
+        })),
+      ),
+    ];
+    expect(holds).toHaveLength(expected.length);
+    expect(holds).toEqual(expect.arrayContaining(expected));
+    const sourceOnly = (
+      await f.pool.query<{ holder_id: string; asset_id: string }>(
+        `SELECT holder_id,asset_id FROM mio_asset_holders
+        WHERE holder_type=$1 AND split_part(holder_id,'/',3) IN ('composition','render','export')`,
+        [`drama_project:${p.id}`],
+      )
+    ).rows;
+    expect(sourceOnly).toHaveLength(6);
+    expect(sourceOnly).toEqual(
+      expect.arrayContaining(
+        (['composition', 'render', 'export'] as const)
+          .map((kind) => `episode/${e.id}/${kind}/${positionIds.get(kind)!}`)
+          .flatMap((holder_id) => [first, second].map((asset_id) => ({ holder_id, asset_id }))),
+      ),
+    );
     await json(
       await call(
         `/api/v1/drama-projects/${p.id}`,

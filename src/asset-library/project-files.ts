@@ -3,6 +3,7 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { AssetError, waitForObjectHead } from '../assets/contracts.ts';
 import type { AssetObjectStore } from '../assets/contracts.ts';
+import { enqueueAssetGc } from '../assets/gc.ts';
 import { AssetLibraryError } from './contracts.ts';
 import { businessHolderType } from './references.ts';
 
@@ -14,6 +15,39 @@ export const dramaSourceMimeTypes = [...textTypes, pdfType, docxType, xlsxType];
 export const dramaExportMimeType = 'application/zip';
 export const dramaSourceHolderPattern = '^(episode/[^/]+/)?source/[^/]+$';
 export const dramaExportHolderPattern = '^(episode/[^/]+/)?export/[^/]+$';
+
+export interface ReadyProjectMedia {
+  readonly assetId: string;
+  readonly key: string;
+  readonly contentType: string;
+  readonly sizeBytes: number;
+}
+
+/** Ready project content for private processing. A generated asset's raw object is also an original input. */
+export async function loadDramaProjectMedia(
+  db: Pick<PoolClient, 'query'>,
+  ownerId: string,
+  projectId: string,
+  assetIds: readonly string[],
+): Promise<ReadyProjectMedia[]> {
+  if (assetIds.length === 0) return [];
+  const { rows } = await db.query<ReadyProjectMedia>(
+    `SELECT a.id AS "assetId",a.raw_key AS key,a.content_type AS "contentType",
+      a.size_bytes::integer AS "sizeBytes"
+    FROM mio_assets a
+    WHERE a.owner_id=$1 AND a.id=ANY($2::uuid[]) AND a.state='ready' AND a.raw_key IS NOT NULL
+      AND a.storage_class='content' AND a.content_type ~* '^(image|audio|video)/'
+      AND EXISTS(SELECT 1 FROM mio_asset_holders r WHERE r.owner_id=a.owner_id
+        AND r.asset_id=a.id AND r.holder_type=$3 AND r.holder_id NOT LIKE '%/task/%')
+      AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
+        AND gc.state IN ('pending','deleting','deleted'))`,
+    [ownerId, assetIds, businessHolderType({ type: 'drama_project', id: projectId })],
+  );
+  if (rows.length !== new Set(assetIds).size)
+    throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+  const byId = new Map(rows.map((row) => [row.assetId, row]));
+  return assetIds.map((id) => byId.get(id)!);
+}
 
 export type DramaImportKind = 'upload' | 'xlsx_import';
 interface ImportFile {
@@ -123,4 +157,52 @@ export async function readDramaImportFile(
       throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
     throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
   }
+}
+
+export interface PreparedDramaExport {
+  readonly filename: string;
+  readonly sizeBytes: number;
+  readonly sha256: string;
+}
+
+/** Record the exact incoming key before any private object write so account erasure can reclaim it. */
+export async function reserveDramaExportAsset(
+  client: PoolClient,
+  ownerId: string,
+  id: string,
+  key: string,
+  archive: PreparedDramaExport,
+): Promise<void> {
+  await client.query(
+    `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,raw_key,state,asset_kind,
+      expires_at,staging_deleted_at) VALUES($1,$2,$3,$4,$5,$6,'pending','derived',now(),now())`,
+    [id, ownerId, archive.filename, dramaExportMimeType, archive.sizeBytes, key],
+  );
+}
+
+export async function readyDramaExportAsset(
+  client: PoolClient,
+  ownerId: string,
+  id: string,
+  etag: string,
+): Promise<void> {
+  const result = await client.query(
+    `UPDATE mio_assets SET state='ready',source_etag=$3
+    WHERE id=$1 AND owner_id=$2 AND state='pending' AND content_type=$4`,
+    [id, ownerId, etag, dramaExportMimeType],
+  );
+  if (!result.rowCount) throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_NOT_READY');
+}
+
+export async function discardDramaExportAsset(
+  client: PoolClient,
+  ownerId: string,
+  id: string,
+): Promise<void> {
+  const { rows } = await client.query<{ key: string }>(
+    `DELETE FROM mio_assets WHERE id=$1 AND owner_id=$2 AND state='pending' AND content_type=$3
+      RETURNING raw_key AS key`,
+    [id, ownerId, dramaExportMimeType],
+  );
+  if (rows.length) await enqueueAssetGc(client, ownerId, [rows[0]!.key]);
 }

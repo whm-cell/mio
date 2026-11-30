@@ -71,7 +71,9 @@ W1/W2 的供应商和文本服务不需要资产/COS 配置。转码使用媒体
 
 真人认证额外配置 `MIO_MATERIALS_PUBLIC_BASE_URL=https://实际可达的本候选入口`，不能因 `.env` 的 `MIO_AUTH_BASE_URL` 指向既有域名就复用该生产回调。先显式 `pnpm migrate:dev materials --apply` 增加 auth_sessions 及审计列，启动只读检查结构；缺省此变量保持 Unit 1/2 功能且不暴露认证入口。手机必须访问该公开 HTTPS origin 下的精确 launch/complete，隧道/代理选择及真实权限由具体现场核对，不改其他人的 DNS/代理；本机先用协议替身完成隔离回归，真人验收需使用可达的 HTTPS 路线并由本人同意和扫码。20 分钟逻辑到期，访问即时清密文。已有会话表时，即使撤下公开配置，素材服务启动及健康运行期间每 30 秒仍分批清理，每批最多 100 条。整个素材服务停机期间的后台清理顺延至恢复运行。
 
-漫剧 D5 部署沿上述资产、素材、生成与计算配置。升级现有环境时显式运行对应环境的 `compute`、`materials`、`drama` 迁移，分别补通用媒体的业务上下文、认证图片在途引用及漫剧任务动作。抽帧与裁剪沿通用媒体 Worker 的既有命令。视频生成按[所选模型的现有能力](apis/compute.md#get-apiv1computevideo-capabilitiesmodelref)和原生执行器配置受理。
+漫剧 D5–D6 部署沿上述资产、素材、生成与计算配置。升级现有环境时显式运行对应环境的 `compute`、`materials`、`drama` 迁移，分别补通用媒体的业务上下文、认证图片在途引用及漫剧任务动作。抽帧与裁剪沿通用媒体 Worker 的既有命令。视频生成按[所选模型的现有能力](apis/compute.md#get-apiv1computevideo-capabilitiesmodelref)和原生执行器配置受理。
+
+D6 的 drama 迁移新增工程稿、渲染与私有 ZIP 导出记录，保留现存项目、分集和旧版分镜。媒体 Worker 使用支持显式画幅、波形时长与内置逐流范围的 `media.probe` 构建。私有 COS 沿用现有资产配置。导出中止后的无主对象通过既有资产 GC 执行精确键清理，物理删除取决于环境中 `MIO_ASSETS_GC_DELETE_ENABLED=true` 的部署策略。测试以应用和后端 ZIP 自动化为准，本机未安装剪映专业版 11.4.0 客户端，待前端联调时人工验收。
 
 ## 常驻 dev 的 OneLink 与对话
 

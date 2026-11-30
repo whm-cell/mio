@@ -42,12 +42,26 @@ export async function dramaFixture(
     materials?: boolean;
     imports?: boolean;
     media?: boolean;
+    exports?: boolean;
   } = {},
 ) {
   const database = await authDatabase();
   const pool = new Pool({ connectionString: database.url });
   const imageRoot = options.images ? await mkdtemp(join(tmpdir(), 'mio-drama-images-')) : undefined;
-  const stored = new Map<string, { bytes: Buffer; etag: string; sha256: string }>();
+  const stored = new Map<
+    string,
+    { bytes: Buffer; etag: string; sha256: string; contentType?: string }
+  >();
+  const pendingWrites = new Set<string>();
+  const archiveTransport = vi.fn(async (key: string, input: Uint8Array, sha256: string) => {
+    const bytes = Buffer.from(input);
+    const etag = randomUUID();
+    expect(createHash('sha256').update(bytes).digest('hex')).toBe(sha256);
+    expect(stored.has(key)).toBe(false);
+    const contentType = 'application/zip';
+    stored.set(key, { bytes, etag, sha256, contentType });
+    return { key, sizeBytes: bytes.length, sha256, etag, contentType };
+  });
   const mediaCommands: MediaCommand[] = [];
   let receiveMedia: ((event: MediaResult) => Promise<void>) | undefined;
   const imageBytes = options.images
@@ -73,8 +87,14 @@ export async function dramaFixture(
     downloadUrl: vi.fn((key: string) => `https://cos.invalid/${key}?attachment`),
     head: vi.fn(async (key: string) => {
       const object = stored.get(key);
-      if (object === undefined) throw new Error('unexpected object read');
-      return { size: object.bytes.length, etag: object.etag, sha256: object.sha256 };
+      if (object === undefined)
+        throw Object.assign(new Error('object absent'), { statusCode: 404 });
+      return {
+        size: object.bytes.length,
+        etag: object.etag,
+        sha256: object.sha256,
+        ...(object.contentType === undefined ? {} : { contentType: object.contentType }),
+      };
     }),
     readMedia: vi.fn(async (key: string, etag: string, size: number, signal: AbortSignal) => {
       signal.throwIfAborted();
@@ -108,7 +128,23 @@ export async function dramaFixture(
         throw new Error('unexpected physical copy');
       stored.set(target, object);
     }),
-    delete: vi.fn(async () => {}),
+    ...(options.exports
+      ? {
+          async putArchive(key: string, bytes: Uint8Array, sha256: string, signal: AbortSignal) {
+            signal.throwIfAborted();
+            pendingWrites.add(key);
+            try {
+              return await archiveTransport(key, bytes, sha256);
+            } finally {
+              pendingWrites.delete(key);
+            }
+          },
+        }
+      : {}),
+    hasPendingWrites: (key: string) => pendingWrites.has(key),
+    delete: vi.fn(async (key: string) => {
+      if (options.exports) stored.delete(key);
+    }),
     archiveAccountDeletion: vi.fn(async () => {}),
   };
   const close = async () => {
@@ -159,6 +195,7 @@ export async function dramaFixture(
       MIO_COS_REGION: 'ap-shanghai',
       MIO_COS_SECRET_ID: 'fixture',
       MIO_COS_SECRET_KEY: 'fixture',
+      ...(options.exports ? { MIO_ASSETS_GC_DELETE_ENABLED: 'true' } : {}),
     }))
       vi.stubEnv(key, value);
     for (const name of ['auth', 'assets', 'drama', 'drama']) {
@@ -390,6 +427,7 @@ export async function dramaFixture(
     }
     return {
       imageTransport,
+      archiveTransport,
       stored,
       mediaCommands,
       async receiveMedia(event: MediaResult) {

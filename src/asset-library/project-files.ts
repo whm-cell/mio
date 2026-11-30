@@ -234,8 +234,9 @@ export async function adoptedProjectDownloads(
         FROM mio_drama_storyboard_sets v JOIN mio_drama_shots s ON s.set_id=v.id
         WHERE v.owner_id=$1 AND v.project_id=$2 AND v.is_current
       )
-      SELECT cover_asset_id AS asset_id,'cover' AS position_id
-      FROM mio_drama_projects WHERE owner_id=$1 AND id=$2 AND cover_asset_id IS NOT NULL
+      SELECT p.cover_asset_id AS asset_id,'cover' AS position_id
+      FROM mio_drama_projects p JOIN mio_assets a ON a.owner_id=p.owner_id AND a.id=p.cover_asset_id
+      WHERE p.owner_id=$1 AND p.id=$2 AND a.content_type ~* '^(image|audio|video)/'
       UNION ALL
       SELECT c.asset_id,'subject/'||s.id FROM mio_drama_subjects s
       JOIN mio_drama_subject_candidates c ON c.id=s.primary_candidate_id

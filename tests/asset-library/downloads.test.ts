@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { describe, expect, test, vi, onTestFinished } from 'vitest';
+import { downloadPaths } from '../../src/asset-library/download-paths.ts';
 import { replaceBusinessAssetReference } from '../../src/asset-library/references.ts';
 import { dramaSchemaSQL } from '../../src/drama/schema.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
@@ -212,6 +213,33 @@ describe('private download API', () => {
     expect(f.sign).not.toHaveBeenCalled();
   });
 
+  test('keeps every deep, colliding code point and device-name escape within the path budget', () => {
+    const ids = Array.from({ length: 9 }, () => randomUUID());
+    const folders = ids.map((folderId, index) => ({
+      folderId,
+      parentId: ids[index - 1] ?? null,
+      name: 'a'.repeat(80),
+    }));
+    const paths = downloadPaths(
+      folders,
+      Array.from({ length: 100 }, () => ({
+        source: history(randomUUID()),
+        parentId: ids.at(-1)!,
+        name: 'con🦊.abcdefghijk',
+        key: 'key',
+        size: 42,
+        assetId: 'some-asset',
+        contentType: 'image/abcdefghijk',
+      })),
+    ).files.map(({ path }) => path);
+    expect(new Set(paths).size).toBe(100);
+    for (const path of paths) {
+      expect(Buffer.byteLength(path)).toBeLessThanOrEqual(240);
+      expect(path.isWellFormed()).toBe(true);
+      expect(path.split('/').at(-1)).not.toMatch(/^con(?:[ .]|$)/i);
+    }
+  });
+
   test('checks exact saved business positions and limits project export to its adopted overview', async () => {
     const f = await downloadFixture();
     await f.pool.query(generationSchemaSQL);
@@ -252,5 +280,25 @@ describe('private download API', () => {
     const plan = await response.json();
     expect(plan.files).toEqual([expect.objectContaining({ source, assetId: cover })]);
     expect((await f.call(resolve, { source: plan.files[0].source })).status).toBe(200);
+
+    const pdf = await f.asset(f.ownerId, 'application/pdf');
+    await add('cover', pdf);
+    await f.pool.query('UPDATE mio_drama_projects SET cover_asset_id=$2 WHERE id=$1', [
+      projectId,
+      pdf,
+    ]);
+    const selected = randomUUID();
+    await f.pool.query(
+      `INSERT INTO mio_drama_subject_candidates(id,owner_id,project_id,subject_id,asset_id,source)
+       VALUES($1,$2,$3,$4,$5,'project_upload')`,
+      [selected, f.ownerId, projectId, subject, candidate],
+    );
+    await f.pool.query('UPDATE mio_drama_subjects SET primary_candidate_id=$2 WHERE id=$1', [
+      subject,
+      selected,
+    ]);
+    const revised = await f.call(manifest, { dramaProjectId: projectId });
+    expect(revised.status).toBe(200);
+    expect((await revised.json()).files).toEqual([expect.objectContaining({ assetId: candidate })]);
   });
 });

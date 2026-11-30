@@ -206,7 +206,7 @@ it('rejects an ETag or streamed digest mismatch before returning a probe file', 
   expect(() => readFileSync(probePath(root, messageId))).toThrow();
 });
 
-it('sets private ACL and immutable checksums on both media outputs and the manifest PUT', async () => {
+it('sets private ACL and immutable checksums on transcode, media outputs and manifest PUTs', async () => {
   const root = mkdtempSync(join(tmpdir(), 'mio-media-put-'));
   directories.push(root);
   const attemptId = randomUUID();
@@ -247,7 +247,25 @@ it('sets private ACL and immutable checksums on both media outputs and the manif
       }),
     );
   }
-  expect(putObject).toHaveBeenCalledTimes(2);
+  const body = Buffer.from('transcode-output');
+  writeFileSync(paths(root, attemptId).output, body);
+  const hash = createHash('sha256').update(body).digest('hex');
+  const key = `mio/derived/${randomUUID()}/${attemptId}/result.mp4`;
+  await store.upload(key, root, attemptId, body.length, hash, signal);
+  expect(putObject).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      Key: key,
+      ACL: 'private',
+      ContentLength: body.length,
+      ContentType: 'video/mp4',
+      'x-cos-meta-sha256': hash,
+      Headers: {
+        'x-cos-forbid-overwrite': 'true',
+        'Content-MD5': createHash('md5').update(body).digest('base64'),
+      },
+    }),
+  );
+  expect(putObject).toHaveBeenCalledTimes(3);
 });
 
 it.each([

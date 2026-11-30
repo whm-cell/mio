@@ -3,6 +3,7 @@ import { Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import type { ComputeResultV1 } from '@mio/compute-contracts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
+import { assetLibrarySchemaSQL } from '../../src/asset-library/schema.ts';
 import { checkComputeSchema, computeSchemaSQL } from '../../src/compute/schema.ts';
 import { ComputeError } from '../../src/compute/errors.ts';
 import { ComputeStore } from '../../src/compute/store.ts';
@@ -20,6 +21,7 @@ beforeAll(async () => {
   database = await authDatabase();
   pool = new Pool({ connectionString: database.url });
   await pool.query(assetSchemaSQL);
+  await pool.query(assetLibrarySchemaSQL);
   await pool.query(computeSchemaSQL);
   await pool.query(computeSchemaSQL);
   store = new ComputeStore(pool);
@@ -76,6 +78,14 @@ it('serializes duplicate requests and atomically records one outbox command', as
   const results = await Promise.all(Array.from({ length: 8 }, () => create(requestId)));
   expect(results.filter((value) => value.created)).toHaveLength(1);
   expect(new Set(results.map((value) => value.job.id)).size).toBe(1);
+  expect(
+    (
+      await pool.query(
+        "SELECT id FROM mio_library_references WHERE consumer_kind='compute-task' AND resource_id=$1",
+        [results[0]!.job.id],
+      )
+    ).rowCount,
+  ).toBe(1);
   await expect(store.create(owner, requestId, randomUUID(), key, 3, 'other')).rejects.toMatchObject(
     { status: 409, code: 'REQUEST_CONFLICT' },
   );
@@ -161,6 +171,10 @@ it('rolls back the job if writing the command outbox fails', async () => {
           .count,
       ),
     ).toBe(0);
+    expect(
+      (await pool.query("SELECT id FROM mio_library_references WHERE consumer_kind='compute-task'"))
+        .rowCount,
+    ).toBe(0);
   } finally {
     await pool.query('ALTER TABLE mio_compute_outbox DROP CONSTRAINT fail_outbox_test');
   }
@@ -168,6 +182,14 @@ it('rolls back the job if writing the command outbox fails', async () => {
 
 it('deduplicates events, retries at most three attempts, and ignores old and terminal updates', async () => {
   const first = (await create()).job;
+  const referenceCount = async () =>
+    (
+      await pool.query(
+        "SELECT id FROM mio_library_references WHERE consumer_kind='compute-task' AND resource_id=$1 AND asset_id=$2",
+        [first.id, assetId],
+      )
+    ).rowCount;
+  expect(await referenceCount()).toBe(1);
   const running = event(first, 'running');
   await store.accept(running);
   await store.accept(running);
@@ -177,16 +199,19 @@ it('deduplicates events, retries at most three attempts, and ignores old and ter
   await store.accept(event(first, 'failed'));
   const second = (await store.owned(first.id, owner))!;
   expect(second.attempt).toBe(2);
+  expect(await referenceCount()).toBe(1);
   await store.accept(event(first, 'succeeded'));
   expect((await store.owned(first.id, owner))?.attempt_id).toBe(second.attempt_id);
   await store.accept(event(second, 'unknown'));
   expect((await store.owned(first.id, owner))?.state).toBe('running');
+  expect(await referenceCount()).toBe(1);
   await store.accept(event(second, 'failed'));
   const third = (await store.owned(first.id, owner))!;
   expect(third.attempt).toBe(3);
   await store.accept(event(third, 'failed'));
   await store.accept(event(third, 'running'));
   expect((await store.owned(first.id, owner))?.state).toBe('failed');
+  expect(await referenceCount()).toBe(0);
   const rows = await pool.query<{ count: string }>(
     'SELECT count(*) FROM mio_compute_outbox WHERE job_id=$1',
     [first.id],
@@ -197,10 +222,43 @@ it('deduplicates events, retries at most three attempts, and ignores old and ter
 it('commits a derived asset and terminal state in the same transaction without staging cleanup', async () => {
   const job = (await create()).job;
   const succeeded = event(job, 'succeeded');
+  if (succeeded.state !== 'succeeded') throw new Error('expected successful fixture result');
+  await pool.query(
+    'ALTER TABLE mio_library_asset_integrity ADD CONSTRAINT reject_transcode_integrity CHECK(false) NOT VALID',
+  );
+  try {
+    await expect(store.accept(succeeded)).rejects.toMatchObject({
+      constraint: 'reject_transcode_integrity',
+    });
+    expect((await store.owned(job.id, owner))?.state).toBe('accepted');
+    expect((await pool.query('SELECT 1 FROM mio_compute_inbox')).rowCount).toBe(0);
+    expect((await pool.query("SELECT 1 FROM mio_assets WHERE asset_kind='derived'")).rowCount).toBe(
+      0,
+    );
+    expect((await pool.query('SELECT 1 FROM mio_library_asset_integrity')).rowCount).toBe(0);
+    expect((await pool.query('SELECT 1 FROM mio_library_history')).rowCount).toBe(0);
+    expect((await pool.query('SELECT 1 FROM mio_library_references')).rowCount).toBe(1);
+  } finally {
+    await pool.query(
+      'ALTER TABLE mio_library_asset_integrity DROP CONSTRAINT reject_transcode_integrity',
+    );
+  }
   await store.accept(succeeded);
+  const integrity = await pool.query('SELECT * FROM mio_library_asset_integrity');
   await store.accept(succeeded);
+  expect((await pool.query('SELECT * FROM mio_library_asset_integrity')).rows).toEqual(
+    integrity.rows,
+  );
   const completed = (await store.owned(job.id, owner))!;
   expect(completed.state).toBe('succeeded');
+  expect(
+    (
+      await pool.query(
+        "SELECT id FROM mio_library_references WHERE consumer_kind='compute-task' AND resource_id=$1",
+        [job.id],
+      )
+    ).rowCount,
+  ).toBe(0);
   const derived = (
     await pool.query('SELECT * FROM mio_assets WHERE id=$1', [completed.result_asset_id])
   ).rows[0];
@@ -211,6 +269,27 @@ it('commits a derived asset and terminal state in the same transaction without s
     staging_key: null,
   });
   expect(derived.staging_deleted_at).toBeInstanceOf(Date);
+  expect(integrity.rows).toEqual([
+    {
+      asset_id: completed.result_asset_id,
+      owner_id: owner,
+      object_key: succeeded.output.key,
+      content_type: 'video/mp4',
+      size_bytes: String(succeeded.output.sizeBytes),
+      sha256: succeeded.output.sha256,
+      verified_at: expect.any(Date),
+    },
+  ]);
+  const history = await pool.query(
+    `SELECT h.asset_id,h.display_name,h.completed_at,h.source_snapshot FROM mio_library_history h
+     JOIN mio_library_outputs o ON o.id=h.output_id WHERE o.business_task_id=$1`,
+    [job.id],
+  );
+  expect(history.rows).toHaveLength(1);
+  expect(history.rows[0].asset_id).toBe(completed.result_asset_id);
+  expect(history.rows[0].display_name).toMatch(/^转码_\d{8}_\d+\.mp4$/);
+  expect(history.rows[0].completed_at).toBeInstanceOf(Date);
+  expect(history.rows[0].source_snapshot).toEqual({ sourceName: '视频转码' });
   expect(await store.input(owner, completed.result_asset_id!)).toBeUndefined();
   const rows = await pool.query<{ count: string }>(
     "SELECT count(*) FROM mio_assets WHERE asset_kind='derived'",

@@ -1,7 +1,7 @@
 import sharp from 'sharp';
 
 /** Decode the original fully, one image at a time; preview transformations are not used. */
-export function createImageDecoder() {
+export function createImageDecoder(limitInputPixels = false) {
   let tail: Promise<void> = Promise.resolve();
   return (bytes: Uint8Array, format: string): Promise<void> => {
     const action = tail.then(async () => {
@@ -16,7 +16,7 @@ export function createImageDecoder() {
               input.toString('ascii', 8, 12) === 'WEBP';
       if (!signature) throw new Error('IMAGE_OUTPUT_INVALID');
       try {
-        await sharp(input, { failOn: 'warning', limitInputPixels: false }).stats();
+        await sharp(input, { failOn: 'warning', limitInputPixels }).stats();
       } catch {
         throw new Error('IMAGE_OUTPUT_INVALID');
       }

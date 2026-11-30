@@ -4,6 +4,8 @@ import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { MEDIA_PROFILE, MEDIA_VERSION, mediaObjectPrefix } from '@mio/compute-contracts';
 import type { MediaManifest, MediaRequest, MediaResult } from '@mio/compute-contracts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
+import { assetLibrarySchemaSQL } from '../../src/asset-library/schema.ts';
+import * as integrity from '../../src/asset-library/integrity.ts';
 import { computeSchemaSQL } from '../../src/compute/schema.ts';
 import { ComputeStore } from '../../src/compute/store.ts';
 import { ComputeError } from '../../src/compute/errors.ts';
@@ -24,6 +26,7 @@ beforeAll(async () => {
   database = await authDatabase();
   pool = new Pool({ connectionString: database.url });
   await pool.query(assetSchemaSQL);
+  await pool.query(assetLibrarySchemaSQL);
   await pool.query(computeSchemaSQL);
   await pool.query(computeSchemaSQL);
   store = new MediaStore(pool);
@@ -54,6 +57,14 @@ function request(requestId = randomUUID()): Extract<MediaRequest, { operation: '
 }
 function create(value: MediaRequest = request(), who = owner) {
   return store.create(who, value, [{ assetId, key, sizeBytes: 3, etag: 'input-etag' }]);
+}
+async function inputReferences(jobId?: string) {
+  return (
+    await pool.query(
+      "SELECT asset_id,resource_id,position_key FROM mio_library_references WHERE consumer_kind='media-task' AND ($1::text IS NULL OR resource_id=$1) ORDER BY position_key",
+      [jobId ?? null],
+    )
+  ).rows;
 }
 function event(job: MediaJobRow): Extract<MediaResult, { state: 'running' }> {
   return {
@@ -119,6 +130,9 @@ it('serializes admission, normalizes object keys and freezes snapshots and one o
   const rows = await Promise.all(Array.from({ length: 8 }, () => create(value)));
   expect(rows.filter((r) => r.created)).toHaveLength(1);
   const job = rows[0]!.job;
+  expect(await inputReferences(job.id)).toEqual([
+    { asset_id: assetId, resource_id: job.id, position_key: 'input:0' },
+  ]);
   const reordered = { ...value, parameters: { endSeconds: 2, startSeconds: 0 } };
   expect((await create(reordered)).job.id).toBe(job.id);
   await expect(
@@ -138,6 +152,34 @@ it('serializes admission, normalizes object keys and freezes snapshots and one o
   await store.sent(replay!.command, replay!.lease);
   expect((await store.ownerView(job.id, owner))?.state).toBe('queued');
 });
+it('holds each input position independently and releases only the completed job', async () => {
+  const secondId = randomUUID();
+  const secondKey = `mio/raw/${secondId}/${randomUUID()}`;
+  await pool.query(
+    "INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at) VALUES($1,$2,'second.mp4','video/mp4',4,$3,$4,'ready',now()+interval '1 day')",
+    [secondId, owner, `mio/staging/${secondId}`, secondKey],
+  );
+  const value: MediaRequest = {
+    requestId: randomUUID(),
+    operation: 'audio.concat',
+    inputs: [{ assetId: secondId }, { assetId }],
+    parameters: {},
+  };
+  const job = (
+    await store.create(owner, value, [
+      { assetId: secondId, key: secondKey, sizeBytes: 4, etag: 'second' },
+      { assetId, key, sizeBytes: 3, etag: 'input-etag' },
+    ])
+  ).job;
+  const other = (await create()).job;
+  expect(await inputReferences(job.id)).toEqual([
+    { asset_id: secondId, resource_id: job.id, position_key: 'input:0' },
+    { asset_id: assetId, resource_id: job.id, position_key: 'input:1' },
+  ]);
+  await store.accept(failed(job));
+  expect(await inputReferences(job.id)).toHaveLength(0);
+  expect(await inputReferences(other.id)).toHaveLength(1);
+});
 it('checks ownership and ready state, serializes quotas and rolls back failed outbox writes', async () => {
   await expect(create(request(), 'other')).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
   await pool.query("UPDATE mio_assets SET state='pending' WHERE id=$1", [assetId]);
@@ -149,6 +191,7 @@ it('checks ownership and ready state, serializes quotas and rolls back failed ou
   try {
     await expect(create()).rejects.toThrow();
     expect(await store.list(owner)).toHaveLength(0);
+    expect(await inputReferences()).toHaveLength(0);
   } finally {
     await pool.query('ALTER TABLE mio_media_outbox DROP CONSTRAINT fail_media_outbox');
   }
@@ -162,6 +205,13 @@ it('checks ownership and ready state, serializes quotas and rolls back failed ou
 it('shares a total three-attempt budget across automatic and independently idempotent manual retries', async () => {
   const first = (await create()).job;
   await store.accept(failed(first));
+  expect(await inputReferences(first.id)).toHaveLength(0);
+  await pool.query("UPDATE mio_assets SET state='pending' WHERE id=$1", [assetId]);
+  await expect(store.retry(owner, first.id, randomUUID())).rejects.toMatchObject({
+    code: 'ASSET_NOT_FOUND',
+  });
+  expect(await inputReferences(first.id)).toHaveLength(0);
+  await pool.query("UPDATE mio_assets SET state='ready' WHERE id=$1", [assetId]);
   const retryId = randomUUID();
   const retries = await Promise.all(
     Array.from({ length: 8 }, () => store.retry(owner, first.id, retryId)),
@@ -170,10 +220,13 @@ it('shares a total three-attempt budget across automatic and independently idemp
   const second = retries[0]!;
   expect(second.attempt).toBe(2);
   expect(second.inputs).toEqual(first.inputs);
+  expect(await inputReferences(first.id)).toHaveLength(1);
   await store.accept(failed(second, 'STORAGE_FAILURE'));
   const third = (await store.ownerView(first.id, owner))!;
   expect(third.attempt).toBe(3);
+  expect(await inputReferences(first.id)).toHaveLength(1);
   await store.accept(failed(third, 'WORKER_INTERRUPTED'));
+  expect(await inputReferences(first.id)).toHaveLength(0);
   expect((await store.retry(owner, first.id, retryId)).attempt).toBe(3);
   await expect(store.retry(owner, first.id, randomUUID())).rejects.toMatchObject({
     code: 'MEDIA_RETRY_NOT_ALLOWED',
@@ -208,6 +261,7 @@ it('keeps unknown attempts recoverable without retries or progress rollback, and
   await store.accept({ ...base, state: 'reconciling', errorCode: 'PROCESS_UNKNOWN' });
   await store.accept(event(first));
   expect((await store.ownerView(first.id, owner))?.state).toBe('reconciling');
+  expect(await inputReferences(first.id)).toHaveLength(1);
   await expect(store.retry(owner, first.id, randomUUID())).rejects.toMatchObject({
     code: 'MEDIA_RETRY_NOT_ALLOWED',
   });
@@ -239,9 +293,11 @@ it('commits cancel intent and control together, then lets cancellation win over 
   }
   await Promise.all(Array.from({ length: 6 }, () => store.control(owner, job.id, 'cancel')));
   expect((await store.ownerView(job.id, owner))?.state).toBe('cancel_requested');
+  expect(await inputReferences(job.id)).toHaveLength(1);
   expect((await pool.query('SELECT * FROM mio_media_controls')).rows).toHaveLength(1);
   await store.accept(succeeded(job), manifest(job));
   expect((await store.ownerView(job.id, owner))?.state).toBe('cancelled');
+  expect(await inputReferences(job.id)).toHaveLength(0);
   expect((await store.ownerView(job.id, owner))?.outputs).toHaveLength(0);
   expect(
     (await pool.query("SELECT * FROM mio_assets WHERE asset_kind='derived'")).rows,
@@ -284,12 +340,28 @@ it('atomically registers files and data once and permits only owned derived inpu
   const result = succeeded(job);
   const actual = manifest(job);
   await store.accept(result, actual);
+  const verified = await pool.query('SELECT * FROM mio_library_asset_integrity');
+  expect(await inputReferences(job.id)).toHaveLength(0);
   await store.accept(result, actual);
+  expect((await pool.query('SELECT * FROM mio_library_asset_integrity')).rows).toEqual(
+    verified.rows,
+  );
   const completed = (await store.ownerView(job.id, owner))!;
   expect(completed).toMatchObject({ state: 'succeeded', data: { trimmed: true } });
   expect(completed.outputs).toHaveLength(1);
   const assetId = completed.outputs[0]!.assetId;
   const file = actual.files[0]!;
+  expect(verified.rows).toEqual([
+    {
+      asset_id: assetId,
+      owner_id: owner,
+      object_key: file.key,
+      content_type: file.contentType,
+      size_bytes: String(file.sizeBytes),
+      sha256: file.sha256,
+      verified_at: expect.any(Date),
+    },
+  ]);
   expect(await store.inputs(owner, [assetId])).toMatchObject([
     { raw_key: file.key, size_bytes: '7' },
   ]);
@@ -332,11 +404,56 @@ it('rolls back inbox, both assets and status when the second file registration i
       [],
     );
     expect((await pool.query('SELECT asset_id FROM mio_media_files')).rows).toEqual([]);
+    expect((await pool.query('SELECT 1 FROM mio_library_asset_integrity')).rowCount).toBe(0);
     expect(await store.ownerView(job.id, owner)).toMatchObject({ state: 'accepted', outputs: [] });
   } finally {
     await pool.query('ALTER TABLE mio_media_files DROP CONSTRAINT reject_second_media_file');
   }
 });
+it('records all 4096 verified media files in one integrity batch and preserves it on replay', async () => {
+  const job = (await create()).job;
+  const output = manifest(job);
+  const file = output.files[0]!;
+  output.files = Array.from({ length: 4096 }, (_, index) => ({
+    ...file,
+    name: `frame-${index}.jpg`,
+    key: mediaObjectPrefix(job.id, job.attempt_id) + `frame-${index}.jpg`,
+    contentType: 'image/jpeg',
+    sha256: index.toString(16).padStart(64, '0'),
+  }));
+  const result = succeeded(job);
+  const record = vi.spyOn(integrity, 'recordAssetIntegrities');
+  try {
+    await store.accept(result, output);
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(record.mock.calls[0]![1]).toHaveLength(4096);
+    const snapshots = () =>
+      pool.query(
+        `SELECT i.*,f.ordinal FROM mio_library_asset_integrity i
+       JOIN mio_media_files f ON f.asset_id=i.asset_id WHERE f.job_id=$1 ORDER BY f.ordinal`,
+        [job.id],
+      );
+    const registered = await snapshots();
+    expect(registered.rows).toEqual(
+      output.files.map((entry, ordinal) => ({
+        asset_id: expect.any(String),
+        owner_id: owner,
+        object_key: entry.key,
+        content_type: entry.contentType,
+        size_bytes: String(entry.sizeBytes),
+        sha256: entry.sha256,
+        verified_at: expect.any(Date),
+        ordinal,
+      })),
+    );
+    await store.accept(result, output);
+    expect(record).toHaveBeenCalledTimes(1);
+    expect((await snapshots()).rows).toEqual(registered.rows);
+  } finally {
+    record.mockRestore();
+  }
+}, 15000);
+
 it('reclaims expired outbox leases without letting a stale publisher acknowledge the newer lease', async () => {
   await create();
   const first = (await store.claim('encode'))!;
@@ -611,4 +728,106 @@ it('keeps progress monotonic within a stage, resets on a new stage and completes
   });
   await store.accept(succeeded(job), manifest(job));
   expect(await store.ownerView(job.id, owner)).toMatchObject({ state: 'succeeded', progress: 1 });
+});
+
+it('records each ancillary derivative dependency once without a provenance root or generation history', async () => {
+  const value: MediaRequest = {
+    requestId: randomUUID(),
+    operation: 'video.derivatives',
+    inputs: [{ assetId }],
+    parameters: { profile: 'ordinary' },
+  };
+  const job = (await create(value)).job;
+  const output = manifest(job);
+  output.files.push({
+    ...output.files[0]!,
+    name: 'poster.jpg',
+    key: mediaObjectPrefix(job.id, job.attempt_id) + 'poster.jpg',
+    contentType: 'image/jpeg',
+    role: 'poster',
+    sha256: 'c'.repeat(64),
+  });
+  const result = succeeded(job);
+  await Promise.all([store.accept(result, output), store.accept(result, output)]);
+  const completed = (await store.ownerView(job.id, owner))!;
+  expect(completed.outputs).toHaveLength(2);
+  expect(
+    (
+      await pool.query(
+        `SELECT i.owner_id,i.object_key,i.content_type,i.size_bytes,i.sha256 FROM mio_library_asset_integrity i
+     JOIN mio_media_files f ON f.asset_id=i.asset_id WHERE f.job_id=$1 ORDER BY f.ordinal`,
+        [job.id],
+      )
+    ).rows,
+  ).toEqual(
+    output.files.map((file) => ({
+      owner_id: owner,
+      object_key: file.key,
+      content_type: file.contentType,
+      size_bytes: String(file.sizeBytes),
+      sha256: file.sha256,
+    })),
+  );
+  expect(await inputReferences(job.id)).toEqual([]);
+  expect(
+    (
+      await pool.query(
+        `SELECT source_asset_id,asset_id,position_key FROM mio_library_media_dependencies
+     WHERE owner_id=$1 AND media_job_id=$2 ORDER BY position_key`,
+        [owner, job.id],
+      )
+    ).rows,
+  ).toEqual(
+    completed.outputs
+      .map((file) => ({
+        source_asset_id: assetId,
+        asset_id: file.assetId,
+        position_key: file.name,
+      }))
+      .sort((a, b) => a.position_key.localeCompare(b.position_key)),
+  );
+  expect((await pool.query('SELECT 1 FROM mio_library_references')).rowCount).toBe(0);
+  expect((await pool.query('SELECT 1 FROM mio_library_history')).rowCount).toBe(0);
+  expect((await pool.query('SELECT 1 FROM mio_library_outputs')).rowCount).toBe(0);
+});
+
+it('rolls successful publication back if any ancillary dependency cannot be registered', async () => {
+  const value: MediaRequest = {
+    requestId: randomUUID(),
+    operation: 'video.derivatives',
+    inputs: [{ assetId }],
+    parameters: { profile: 'canvas' },
+  };
+  const job = (await create(value)).job;
+  const output = manifest(job);
+  output.files.push({
+    ...output.files[0]!,
+    name: 'reject.jpg',
+    key: mediaObjectPrefix(job.id, job.attempt_id) + 'reject.jpg',
+    contentType: 'image/jpeg',
+    role: 'poster',
+  });
+  await pool.query(
+    "ALTER TABLE mio_library_media_dependencies ADD CONSTRAINT reject_dependency CHECK (position_key<>'reject.jpg') NOT VALID",
+  );
+  try {
+    await expect(store.accept(succeeded(job), output)).rejects.toMatchObject({
+      constraint: 'reject_dependency',
+    });
+    expect((await pool.query('SELECT 1 FROM mio_media_files')).rowCount).toBe(0);
+    expect((await pool.query("SELECT 1 FROM mio_assets WHERE asset_kind='derived'")).rowCount).toBe(
+      0,
+    );
+    expect((await pool.query('SELECT 1 FROM mio_library_media_dependencies')).rowCount).toBe(0);
+    expect((await pool.query('SELECT 1 FROM mio_library_asset_integrity')).rowCount).toBe(0);
+    expect((await pool.query('SELECT 1 FROM mio_media_inbox')).rowCount).toBe(0);
+    expect(await inputReferences(job.id)).toHaveLength(1);
+    expect(await store.ownerView(job.id, owner)).toMatchObject({ state: 'accepted', outputs: [] });
+  } finally {
+    await pool.query(
+      'ALTER TABLE mio_library_media_dependencies DROP CONSTRAINT reject_dependency',
+    );
+  }
+  await store.accept(succeeded(job), output);
+  expect((await pool.query('SELECT 1 FROM mio_library_media_dependencies')).rowCount).toBe(2);
 });

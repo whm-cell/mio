@@ -21,6 +21,7 @@ import type { ComputeCommandV1, ComputeResultV1 } from '@mio/compute-contracts';
 import { Pool } from 'pg';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
+import { assetLibrarySchemaSQL } from '../../src/asset-library/schema.ts';
 import type { ComputeConfig } from '../../src/compute/config.ts';
 import { createComputeHandler } from '../../src/compute/http.ts';
 import { computeSchemaSQL } from '../../src/compute/schema.ts';
@@ -242,6 +243,7 @@ async function probe() {
   };
   try {
     await observer.query(assetSchemaSQL);
+    await observer.query(assetLibrarySchemaSQL);
     await observer.query(computeSchemaSQL);
     const actor = { userId: 'queue-probe-owner', sessionId: 'queue-probe-session' };
     const assetId = randomUUID();

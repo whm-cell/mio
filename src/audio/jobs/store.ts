@@ -74,6 +74,16 @@ export interface AudioJobRow {
   lease_id: string;
 }
 
+export interface AudioHistoryClaim {
+  job_id: string;
+  lease_id: string;
+  owner_id: string;
+  asset_id: string;
+  text: string;
+  format: string;
+  completed_at: Date;
+}
+
 const viewColumns = `id,kind,status,input-'sample'-'upstreamVoiceId' AS input,
   voice_ref,output_asset_id,inspection,record_id,error_code,cancel_requested,lease_id,
   (output_bytes IS NOT NULL OR output_url IS NOT NULL) AS has_output,
@@ -121,6 +131,32 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
   return {
     owned,
     request,
+    async claimHistory(): Promise<AudioHistoryClaim | undefined> {
+      const lease = createId();
+      return (
+        await query<AudioHistoryClaim>(
+          `WITH candidate AS (
+           SELECT job_id FROM mio_audio_history_outbox WHERE delivered_at IS NULL
+             AND next_attempt_at<=now() AND (lease_until IS NULL OR lease_until<=now())
+           ORDER BY next_attempt_at,job_id LIMIT 1 FOR UPDATE SKIP LOCKED
+         ), claimed AS (
+           UPDATE mio_audio_history_outbox o SET lease_id=$1,lease_until=now()+interval '1 minute'
+           FROM candidate c WHERE o.job_id=c.job_id RETURNING o.job_id,o.lease_id
+         ) SELECT c.job_id,c.lease_id,r.owner_id,r.asset_id,r.text,r.format,r.created_at AS completed_at
+           FROM claimed c JOIN mio_audio_records r ON r.job_id=c.job_id`,
+          [lease],
+        )
+      ).rows[0];
+    },
+    async finishHistory(claim: AudioHistoryClaim, success: boolean): Promise<void> {
+      await query(
+        `UPDATE mio_audio_history_outbox SET lease_id=NULL,lease_until=NULL,
+         delivered_at=CASE WHEN $3 THEN now() ELSE delivered_at END,
+         next_attempt_at=CASE WHEN $3 THEN next_attempt_at ELSE now()+interval '10 seconds' END
+         WHERE job_id=$1 AND lease_id=$2 AND delivered_at IS NULL`,
+        [claim.job_id, claim.lease_id, success],
+      );
+    },
     create(
       owner: string,
       requestId: string,
@@ -414,6 +450,11 @@ async function publish(q: AudioQuery, job: AudioJobRow, inspection: AudioInspect
     )
   ).rows[0];
   if (!record) throw new AudioError(409, 'AUDIO_RECORD_CONFLICT');
+  if (job.kind === 'tts')
+    await q(
+      'INSERT INTO mio_audio_history_outbox(job_id) VALUES($1) ON CONFLICT(job_id) DO NOTHING',
+      [job.id],
+    );
   await q(
     `UPDATE mio_audio_jobs SET status='ready',record_id=$3,voice_ref=$4,inspection=$5::jsonb,
      output_bytes=NULL,output_url=NULL,error_code=NULL,lease_id=NULL,lease_until=NULL,updated_at=now()

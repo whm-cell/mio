@@ -10,6 +10,7 @@ import { Pool } from 'pg';
 import { afterEach, expect, it, vi } from 'vitest';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
+import { assetLibrarySchemaSQL } from '../../src/asset-library/schema.ts';
 import { inspectGenerationCutover } from '../../scripts/service/generation-cutover.ts';
 import { authDatabase } from '../support/auth-database.ts';
 
@@ -53,6 +54,7 @@ async function fixture() {
   cleanup.push(() => rm(directory, { recursive: true, force: true }));
   await pool.query(assetSchemaSQL);
   await pool.query(generationSchemaSQL);
+  await pool.query(assetLibrarySchemaSQL);
   await pool.query('CREATE TABLE mio_image_outbox(job_id uuid PRIMARY KEY, sent_at timestamptz)');
   return { pool, directory };
 }

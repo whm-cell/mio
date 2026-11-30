@@ -21,7 +21,11 @@ export interface AudioInspector {
 
 export type AudioAssets = Pick<
   AssetStore,
-  'owned' | 'publishAudio' | 'checkAudioPublicationIdentity'
+  | 'owned'
+  | 'holdAudioSample'
+  | 'publishAudio'
+  | 'checkAudioPublicationIdentity'
+  | 'publishAudioHistory'
 >;
 
 async function materialize(
@@ -97,11 +101,13 @@ async function materialize(
   // registering the already verified file under its fixed ID is safe to repeat.
   signal.throwIfAborted();
   const publication = {
+    reference: { consumerKind: 'audio-output' as const, resourceId: job.id },
     assetId: job.output_asset_id,
     ownerId: job.owner_id,
     filename: `audio-${job.id}.${inspection.format}`,
     contentType: inspection.mimeType,
     sizeBytes,
+    sha256,
     key: job.output_key,
     etag: head.etag,
   };

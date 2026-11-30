@@ -389,6 +389,6 @@ QR 创建按直接连接 IP 共享额度，不额外消费内部复用的普通 
 
 成功：200，返回更新后的完整用户资料对象（结构同 `GET /api/v1/me/profile`，含 `onelinkBound`）。
 
-错误：字段非法或头像资产非 `image/jpeg`、`image/png`、`image/webp` 返回 400 `INVALID_INPUT`；未登录或账号已禁用返回 401 `UNAUTHORIZED`；头像资产不存在或不属于当前用户返回 404 `ASSET_NOT_FOUND`；头像资产非 `ready` 返回 409 `ASSET_NOT_READY`；资产服务未装配或不可用时设置非空头像返回 503 `ASSET_UNAVAILABLE`；正文与来源错误沿共同约定。
+错误：字段非法或头像资产非 `image/jpeg`、`image/png`、`image/webp` 返回 400 `INVALID_INPUT`；未登录或账号已禁用返回 401 `UNAUTHORIZED`；头像资产不存在或不属于当前用户返回 404 `ASSET_NOT_FOUND`；头像资产非 `ready` 或缺少原件键返回 409 `ASSET_NOT_READY`；资产服务未装配、不可用或持有提交失败时设置非空头像返回 503 `ASSET_UNAVAILABLE`；正文与来源错误沿共同约定。
 
-副作用：设置非空 `avatarAssetId` 前经装配注入的资产服务核验归属、就绪状态与图片 MIME；在单事务内更新当前未禁用用户的对应字段与 `updatedAt`，不修改 `displayId` 或登录凭据。
+副作用：设置非空 `avatarAssetId` 前经装配注入的资产服务，在资产事务中加锁核验归属、就绪状态、原件键与图片 MIME，并提交 `profile-avatar` 持有（`resource_id=userId,position_key=assetId`）。之后在独立认证事务内更新当前未禁用用户的对应字段与 `updatedAt`，不修改 `displayId` 或登录凭据。不同头像独立持有，相同头像重复或并发设置不重复登记；更换、清空或禁用账号不释放旧引用，认证写入失败或提交回执未知也保留已提交持有，供后续跨库对账。头像持有不新增生成历史、个人库条目或通用 resolve 选材权限。

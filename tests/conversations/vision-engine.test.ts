@@ -134,6 +134,9 @@ it.each([false, true])(
         expect(wire).toContain('"media_type":"image/png"');
       } else expect(wire).toContain('data:image/png;base64,');
       const history = await engine.history('vision-session', -1, 100);
+      const cutoff = await engine.resolveForkBoundary!('vision-session');
+      const references = await engine.persistedImageReferences!('vision-session', cutoff);
+      expect(references.flatMap((entry) => entry.assetIds)).toEqual([assetA, assetB]);
       expect(history.items.filter((item) => item.role === 'user')).toEqual([
         expect.objectContaining({ text: 'first picture', imageAssetIds: [assetA] }),
         expect.objectContaining({ text: 'second picture', imageAssetIds: [assetB] }),
@@ -604,12 +607,14 @@ it.each([false, true])(
     );
     const selected = snapshot(anthropic);
     const observed: ModelObservation[] = [];
+    const retainImage = vi.fn(async () => {});
     const run: ConversationRun = {
       userId: 'owner',
       conversationId: 'conversation',
       dshSessionId: 'tool-session',
       requestId: 'inspect',
       snapshot: selected,
+      retainImage,
       observe: async (value) => {
         observed.push(value);
       },
@@ -627,6 +632,7 @@ it.each([false, true])(
         ),
       ).toBe('completed');
       expect(requests).toHaveLength(2);
+      expect(retainImage).toHaveBeenCalledWith(assetId, 'inspect-call');
       expect(JSON.stringify(requests[0]!.tools)).toContain('inspect_image_asset');
       expect(JSON.stringify(requests[1]!.messages)).toContain(png.toString('base64'));
       const sent = JSON.stringify(requests[1]!.messages);
@@ -635,9 +641,34 @@ it.each([false, true])(
         expect(sent).toContain('"media_type":"image/png"');
       } else expect(sent).toContain('data:image/png;base64,');
       const raw = await ctx.mioKernel.history('tool-session');
+      const cutoff = await engine.resolveForkBoundary!('tool-session');
+      expect(
+        (await engine.persistedImageReferences!('tool-session', cutoff)).flatMap(
+          (entry) => entry.assetIds,
+        ),
+      ).toContain(assetId);
       expect(JSON.stringify(raw)).not.toContain(png.toString('base64'));
       expect(JSON.stringify(raw)).not.toContain('synthetic-key');
       expect(observed).toHaveLength(2);
+      requests.length = 0;
+      retainImage.mockRejectedValueOnce(new Error('asset database unavailable'));
+      await engine.create('tool-failure-session', selected);
+      await engine.run(
+        'tool-failure-session',
+        'failure',
+        'inspect this asset',
+        async () => {},
+        () => {},
+        {
+          ...run,
+          requestId: 'failure',
+          dshSessionId: 'tool-failure-session',
+        },
+      );
+      expect(requests).toHaveLength(2);
+      expect(JSON.stringify(requests[1]!.messages)).not.toContain(png.toString('base64'));
+      const failedHistory = await ctx.mioKernel.history('tool-failure-session');
+      expect(JSON.stringify(failedHistory)).not.toContain('mio-v1:');
     } finally {
       await engine.close();
       await ctx.fiber.dispose();

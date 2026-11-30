@@ -1,6 +1,7 @@
 import { createLogger } from '@mio/foundation/logging';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { checkMediaSchema } from './media-schema.ts';
+import { checkAssetLibrarySchema } from '../asset-library/schema.ts';
 import { createId } from '@mio/foundation/identifiers';
 import { Pool } from 'pg';
 import { MEDIA_OPERATIONS, mediaResourceClass } from '@mio/compute-contracts';
@@ -239,9 +240,12 @@ export async function createMediaStore(databaseURL: string): Promise<MediaStore>
   pool.on('error', () => log.error('MEDIA_DATABASE_CONNECTION_ERROR'));
   try {
     await checkMediaSchema(pool);
+    await checkAssetLibrarySchema(pool);
     return new MediaStore(pool);
   } catch {
     await pool.end();
-    throw new Error('MEDIA_SCHEMA: run compute:migrate and check database access');
+    throw new Error(
+      'MEDIA_SCHEMA: run compute:migrate and asset-library:migrate and check database access',
+    );
   }
 }

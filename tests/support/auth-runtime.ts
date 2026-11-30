@@ -69,6 +69,7 @@ export async function packedAuthRuntime(
   namespace: string,
   options: {
     conversations?: boolean;
+    personalLibrary?: boolean;
     modelFixture?: boolean;
     onelinkFixture?: boolean;
     visionCosOrigin?: string;
@@ -225,14 +226,17 @@ export async function packedAuthRuntime(
           MIO_REDIS_URL: redisURL,
           MIO_REDIS_NAMESPACE: namespace,
           ...(options.conversations ? { MIO_CONVERSATIONS_DATABASE_URL: databaseURL } : {}),
-          ...(options.visionCosOrigin
+          ...(options.visionCosOrigin || options.personalLibrary
             ? {
                 MIO_ASSETS_DATABASE_URL: databaseURL,
                 MIO_COS_BUCKET: 'mio-test-1234567890',
                 MIO_COS_REGION: 'ap-shanghai',
                 MIO_COS_SECRET_ID: 'synthetic-id',
                 MIO_COS_SECRET_KEY: 'synthetic-key',
-                MIO_TEST_COS_ORIGIN: options.visionCosOrigin,
+                ...(options.visionCosOrigin
+                  ? { MIO_TEST_COS_ORIGIN: options.visionCosOrigin }
+                  : {}),
+                ...(options.personalLibrary ? { MIO_PERSONAL_LIBRARY_ENABLED: 'true' } : {}),
               }
             : {}),
           ...(options.providerMasterKey

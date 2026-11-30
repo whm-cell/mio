@@ -30,6 +30,15 @@ const provider = {
   resolveChat: vi.fn(async () => snapshot),
   recordVerification: vi.fn(async () => {}),
 };
+const holdImages = vi.fn<
+  (
+    owner: string,
+    conversation: string,
+    request: string,
+    digest: string,
+    assets: string[],
+  ) => Promise<void>
+>(async () => {});
 const makeRef = (id: string) => ({
   attachmentId: id,
   mediaType: 'image/png' as const,
@@ -60,6 +69,9 @@ const vision: ConversationVision = {
 const engine: ConversationEngine = {
   available: true,
   create: async () => {},
+  resolveForkBoundary: vi.fn(async () => 5),
+  persistedImageReferences: vi.fn(async () => []),
+  fork: vi.fn(async () => {}),
   rename: async (_id, title) => title,
   history: async () => ({ items: [], nextAfterSeq: -1, hasMore: false }),
   run: vi.fn<ConversationEngine['run']>(async (_id, _requestId, _text, durable) => {
@@ -81,7 +93,15 @@ beforeAll(async () => {
   observer = new Pool({ connectionString: database.observerURL });
   await observer.query(conversationSchemaSQL);
   store = await createConversationStore(database.url);
-  service = createConversationService(store, engine, provider, vision);
+  service = createConversationService(
+    store,
+    engine,
+    provider,
+    vision,
+    undefined,
+    undefined,
+    holdImages,
+  );
   const http = createConversationHandler(
     service,
     async (headers) => ({
@@ -138,6 +158,82 @@ const archive = (id: string) =>
     method: 'DELETE',
     headers: { origin: 'http://fixture.test', cookie: 'owner' },
   });
+
+it('holds inherited images before writing a fork and retries safely after asset failure', async () => {
+  const id = await conversation();
+  const image = randomUUID();
+  vi.mocked(engine.persistedImageReferences!).mockResolvedValue([{ seq: 3, assetIds: [image] }]);
+  holdImages.mockRejectedValueOnce(new Error('asset database unavailable'));
+  await expect(service.fork(actor, id, 'fork-one')).rejects.toMatchObject({
+    code: 'CONVERSATION_UNKNOWN',
+  });
+  expect(engine.fork).not.toHaveBeenCalled();
+  const child = await service.fork(actor, id, 'fork-one');
+  expect(child.created).toBe(true);
+  expect(holdImages).toHaveBeenLastCalledWith(
+    actor.userId,
+    child.conversation.id,
+    'fork:3',
+    'persisted',
+    [image],
+  );
+  expect(holdImages.mock.invocationCallOrder[1]!).toBeLessThan(
+    vi.mocked(engine.fork!).mock.invocationCallOrder[0]!,
+  );
+  expect((await service.fork(actor, id, 'fork-one')).created).toBe(false);
+});
+
+it('holds image locations before receiving or executing a turn and fails closed when the asset database fails', async () => {
+  const id = await conversation();
+  const asset = randomUUID();
+  holdImages.mockRejectedValueOnce(new Error('asset database unavailable'));
+  const payload = { requestId: 'hold-failure', text: 'describe', imageAssetIds: [asset] };
+  expect((await post(id, payload)).status).toBe(503);
+  expect(engine.run).not.toHaveBeenCalled();
+  expect(
+    (
+      await observer.query(
+        'SELECT 1 FROM mio_conversation_requests WHERE conversation_id=$1 AND request_id=$2',
+        [id, payload.requestId],
+      )
+    ).rowCount,
+  ).toBe(0);
+  expect((await post(id, payload)).status).toBe(202);
+  await expect
+    .poll(async () => (await service.request(actor, id, payload.requestId)).status)
+    .toBe('completed');
+  expect(holdImages).toHaveBeenCalledTimes(2);
+  expect(holdImages.mock.calls[1]).toMatchObject([
+    actor.userId,
+    id,
+    payload.requestId,
+    expect.any(String),
+    [asset],
+  ]);
+  expect(holdImages.mock.invocationCallOrder[1]!).toBeLessThan(
+    vi.mocked(engine.run).mock.invocationCallOrder[0]!,
+  );
+  const run = vi.mocked(engine.run).mock.calls[0]![5]!;
+  await run.retainImage!(asset, 'tool-call-1');
+  expect(holdImages).toHaveBeenLastCalledWith(
+    actor.userId,
+    id,
+    payload.requestId,
+    'tool:inspect:tool-call-1',
+    [asset],
+  );
+  const video = randomUUID();
+  await run.retainToolOutputs!([asset, video, asset], 'tool-call-2');
+  expect(holdImages).toHaveBeenLastCalledWith(
+    actor.userId,
+    id,
+    payload.requestId,
+    'tool:result:tool-call-2',
+    [asset, video, asset],
+  );
+  holdImages.mockRejectedValueOnce(new Error('unavailable'));
+  await expect(run.retainToolOutputs!([video], 'tool-call-3')).rejects.toThrow('unavailable');
+});
 
 it('checks archived image requests and replays before provider or asset lookup', async () => {
   const id = await conversation();

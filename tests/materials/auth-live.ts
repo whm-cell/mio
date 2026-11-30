@@ -15,6 +15,7 @@ import { readLocalEnvironment } from '../../scripts/service/local-environment.ts
 import { readAssetDatabaseURL } from '../../src/assets/config.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { materialSchemaSQL } from '../../src/materials/schema.ts';
+import { assetLibrarySchemaSQL } from '../../src/asset-library/schema.ts';
 import { materialAuthSchemaSQL, checkMaterialAuthSchema } from '../../src/materials/auth-schema.ts';
 import {
   createMaterialAuthProxy,
@@ -89,6 +90,7 @@ try {
     try {
       await client.query('BEGIN');
       await client.query(assetSchemaSQL);
+      await client.query(assetLibrarySchemaSQL);
       await client.query(materialSchemaSQL);
       await client.query(materialAuthSchemaSQL);
       await checkMaterialAuthSchema(client);

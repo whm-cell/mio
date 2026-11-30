@@ -208,7 +208,11 @@ export function parseAudioJobPresentationMeta(
     },
   };
 }
-function safeJob(job: AudioJobView): AudioJobView {
+async function safeJob(
+  job: AudioJobView,
+  run: ConversationAudioTurn,
+  callId: string,
+): Promise<AudioJobView> {
   const parsed = parseAudioJobPresentationMeta({
     kind: 'mio.audio-job',
     tool: 'get_audio_job',
@@ -216,6 +220,7 @@ function safeJob(job: AudioJobView): AudioJobView {
   });
   if (!parsed)
     throw new HarnessError('MIO_AUDIO_TOOL_ERROR: AUDIO_RESULT_INVALID', 'AUDIO_RESULT_INVALID');
+  if (parsed.job.assetIds.length) await run.retainToolOutputs?.(parsed.job.assetIds, callId);
   return parsed.job;
 }
 function requestIdentity(run: ConversationAudioTurn): string {
@@ -432,7 +437,7 @@ export function registerConversationAudioTools(
               mode: 'standard',
               parameters: { ...args.parameters, ...frozen.parameters },
             });
-            const job = safeJob(accepted.job);
+            const job = await safeJob(accepted.job, run, exec.callId);
             exec.concludeTurn();
             return job;
           } catch (error) {
@@ -488,7 +493,7 @@ export function registerConversationAudioTools(
               },
               sample.fingerprint,
             );
-            const job = safeJob(accepted.job);
+            const job = await safeJob(accepted.job, run, exec.callId);
             exec.concludeTurn();
             return job;
           } catch (error) {
@@ -523,7 +528,7 @@ export function registerConversationAudioTools(
               'AUDIO_JOB_POLL_DEFERRED',
             );
           try {
-            const job = safeJob(await bridge.get(actor, args.jobId));
+            const job = await safeJob(await bridge.get(actor, args.jobId), run, exec.callId);
             exec.concludeTurn();
             return job;
           } catch (error) {

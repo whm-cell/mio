@@ -51,6 +51,7 @@ import { OBSERVATION_UNAVAILABLE, onelinkRoute, registerOneLink } from './onelin
 import { authorizeConversationAudioTools, authorizeConversationImageTools } from './policy.ts';
 import { conversationImageAssetId } from './vision.ts';
 import { registerVisionTool } from './vision-tool.ts';
+import { historyImageReferences } from './history-images.ts';
 import type { ChatRuntimeSnapshot, ChatSelection } from '../providers/contracts.ts';
 
 const MAX_TURN_STEPS = 8;
@@ -228,6 +229,11 @@ export function createDshConversationEngine(
     async resolveForkBoundary(sourceId, upToSeq) {
       const { events } = await ctx.mioKernel.readPersistedHistory(sourceId);
       return forkBoundary(events, upToSeq);
+    },
+    async persistedImageReferences(sourceId, upToSeq) {
+      const { events } = await ctx.mioKernel.readPersistedHistory(sourceId);
+      const boundary = forkBoundary(events, upToSeq);
+      return historyImageReferences(events, boundary);
     },
     async fork(sourceId, targetId, upToSeq, selection) {
       if (closing) throw new Error('MIO_ENGINE_CLOSED');

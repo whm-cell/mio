@@ -68,7 +68,9 @@ export function createVideoRunner(
     }
     const bounded = AbortSignal.any([stop, AbortSignal.timeout(180_000)]);
     try {
-      const outputs = await materialize(row, row.checkpoint.videos, bounded);
+      const outputs = await materialize(row, row.checkpoint.videos, bounded, async (output) => {
+        if (!(await store.registerOutput(row, output))) throw new Error('VIDEO_CLAIM_LOST');
+      });
       if (await store.complete(row, outputs)) await verify(row);
     } catch {
       // The persisted URL checkpoint survives restarts; the store limits attempts to three.

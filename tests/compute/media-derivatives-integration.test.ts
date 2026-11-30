@@ -20,6 +20,7 @@ import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import { startAssetDerivatives } from '../../src/assets/derivatives.ts';
 import { createAssetHandler } from '../../src/assets/http.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
+import { assetLibrarySchemaSQL } from '../../src/asset-library/schema.ts';
 import { createAssetService } from '../../src/assets/service.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { createMediaHandler } from '../../src/compute/media-http.ts';
@@ -212,6 +213,7 @@ async function checkPlayback(http: ReturnType<typeof serve>, jobId: string, shor
   expect(master.headers.get('content-type')).toBe('application/vnd.apple.mpegurl');
   expect(master.headers.get('cache-control')).toBe('private, no-store');
   const text = await master.text();
+  expect(Number(master.headers.get('content-length'))).toBe(Buffer.byteLength(text));
   expect(text).toContain('RESOLUTION=160x90');
   const paths = text.split('\n').filter((line) => line.startsWith('/'));
   expect(paths).toHaveLength(1);
@@ -224,6 +226,7 @@ async function checkPlayback(http: ReturnType<typeof serve>, jobId: string, shor
   const child = await http.call(path);
   expect(child.status, await child.clone().text()).toBe(200);
   const playlist = await child.text();
+  expect(Number(child.headers.get('content-length'))).toBe(Buffer.byteLength(playlist));
   const links = playlist.split('\n').filter((line) => line.startsWith('http'));
   expect(links).toHaveLength(short ? 1 : 2);
   if (short) {
@@ -316,6 +319,7 @@ it('runs automatic ordinary and retried canvas jobs through real media queues an
     let runtimeError: unknown;
     try {
       await pool.query(assetSchemaSQL);
+      await pool.query(assetLibrarySchemaSQL);
       await pool.query(computeSchemaSQL);
       const assetStore = new AssetStore(new Pool({ connectionString: database.url }), true);
       assets = createAssetService(assetStore, objects.app);
@@ -381,6 +385,7 @@ it('runs automatic ordinary and retried canvas jobs through real media queues an
         { timeout: 20000, interval: 25 },
       );
       await checkPlayback(http, ordinary);
+      expect((await pool.query('SELECT id FROM mio_library_history')).rowCount).toBe(0);
       const submitted = await http.call(mediaPath, {
         requestId: randomUUID(),
         operation: 'video.derivatives',
@@ -433,6 +438,42 @@ it('runs automatic ordinary and retried canvas jobs through real media queues an
         { timeout: 20000, interval: 25 },
       );
       await checkPlayback(http, shortJob, true);
+
+      for (const [jobId, sourceId] of [
+        [ordinary, assetId],
+        [canvas, assetId],
+        [shortJob, shortId],
+      ]) {
+        const registered = (
+          await pool.query<{ asset_id: string; name: string }>(
+            'SELECT asset_id,name FROM mio_media_files WHERE job_id=$1 ORDER BY name',
+            [jobId],
+          )
+        ).rows;
+        expect(registered.length).toBeGreaterThan(0);
+        const dependencies = (
+          await pool.query(
+            `SELECT source_asset_id,asset_id,position_key FROM mio_library_media_dependencies
+           WHERE owner_id=$1 AND media_job_id=$2 ORDER BY position_key`,
+            [actor.userId, jobId],
+          )
+        ).rows;
+        expect(dependencies).toEqual(
+          registered.map((file) => ({
+            source_asset_id: sourceId,
+            asset_id: file.asset_id,
+            position_key: file.name,
+          })),
+        );
+      }
+      expect(
+        (
+          await pool.query(
+            "SELECT 1 FROM mio_library_references WHERE consumer_kind='asset-derivative-intent'",
+          )
+        ).rowCount,
+      ).toBe(0);
+      expect((await pool.query('SELECT id FROM mio_library_history')).rowCount).toBe(0);
 
       for (const id of [ordinary, canvas]) {
         const writes = objects.writes.filter((key) => key.startsWith(`mio/media/${id}/`));

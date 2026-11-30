@@ -1,11 +1,12 @@
 import { makeAudioRouteFixture } from '../providers/fixtures/onelink-audio-route.ts';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Pool } from 'pg';
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
+import { assetLibrarySchemaSQL } from '../../src/asset-library/schema.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
 import {
   applyVoicePreviewMigration,
@@ -28,6 +29,7 @@ beforeAll(async () => {
   assetDatabase = await authDatabase();
   assets = new Pool({ connectionString: assetDatabase.url });
   await assets.query(assetSchemaSQL);
+  await assets.query(assetLibrarySchemaSQL);
   await pool.query(providerSchemaSQL);
 }, 30_000);
 
@@ -216,6 +218,28 @@ it('keeps preview mode read-only, applies ready assets for the owner, and reruns
     }),
   ).resolves.toEqual({ bound: 2, existing: 0, uploaded: 2, reconciled: 0, failed: 0 });
   expect((await assets.query("SELECT * FROM mio_assets WHERE state='ready'")).rowCount).toBe(2);
+  const integrity = () =>
+    assets.query(
+      'SELECT asset_id,owner_id,object_key,content_type,size_bytes,sha256,verified_at FROM mio_library_asset_integrity WHERE owner_id=$1 ORDER BY asset_id',
+      [ownerId],
+    );
+  const verified = (await integrity()).rows;
+  expect(verified).toHaveLength(2);
+  expect(verified).toEqual(
+    expect.arrayContaining(
+      plan.entries.map((entry) => ({
+        asset_id: entry.assetId,
+        owner_id: ownerId,
+        object_key: entry.objectKey,
+        content_type: 'audio/mpeg',
+        size_bytes: String(objects.objects.get(entry.objectKey)!.bytes.length),
+        sha256: createHash('sha256')
+          .update(objects.objects.get(entry.objectKey)!.bytes)
+          .digest('hex'),
+        verified_at: expect.any(Date),
+      })),
+    ),
+  );
   expect(
     (
       await pool.query<{ count: string }>(
@@ -237,6 +261,7 @@ it('keeps preview mode read-only, applies ready assets for the owner, and reruns
     }),
   ).resolves.toEqual({ bound: 0, existing: 2, uploaded: 0, reconciled: 0, failed: 0 });
   expect(objects.uploads).toHaveLength(2);
+  expect((await integrity()).rows).toEqual(verified);
 });
 
 it('reconciles an existing matching object and resumes only failed entries', async () => {
@@ -382,6 +407,23 @@ it('shares a deterministic ready preview for identical MP3 bytes under distinct 
     { preview_asset_id: first!.assetId },
     { preview_asset_id: first!.assetId },
   ]);
+  const references = () =>
+    assets.query(
+      "SELECT id,resource_id,asset_id,position_key FROM mio_library_references WHERE owner_id=$1 AND consumer_kind='voice-preview' ORDER BY resource_id",
+      [ownerId],
+    );
+  const held = (await references()).rows;
+  expect(held).toHaveLength(2);
+  expect(held).toEqual(
+    expect.arrayContaining(
+      plan.entries.map((entry) => ({
+        id: expect.any(String),
+        resource_id: entry.voiceRef,
+        asset_id: entry.assetId,
+        position_key: 'preview',
+      })),
+    ),
+  );
   const rerun = await planVoicePreviewMigration(pool, {
     ownerId,
     modelId,
@@ -390,6 +432,17 @@ it('shares a deterministic ready preview for identical MP3 bytes under distinct 
   await expect(
     applyVoicePreviewMigration(pool, assets, objects, rerun, { stagingDirectory: fixture.staging }),
   ).resolves.toEqual({ bound: 0, existing: 2, uploaded: 0, reconciled: 0, failed: 0 });
+  expect((await references()).rows).toEqual(held);
+  // Simulate a previously bound preview created before explicit reference protection.
+  await assets.query('DELETE FROM mio_library_references WHERE id=$1', [held[0].id]);
+  await expect(
+    applyVoicePreviewMigration(pool, assets, objects, rerun, {
+      stagingDirectory: fixture.staging,
+    }),
+  ).resolves.toEqual({ bound: 0, existing: 2, uploaded: 0, reconciled: 0, failed: 0 });
+  const repaired = (await references()).rows;
+  expect(repaired).toHaveLength(2);
+  expect(repaired).toContainEqual(held[1]);
 });
 
 it('recovers a legacy filename only after confirming owner, ready asset identity and COS digest', async () => {
@@ -490,15 +543,37 @@ it('repairs the ACL of an old bound preview only after rechecking its current bi
     entry.voiceRef,
     entry.assetId,
   ]);
+  const stagedPath = join(fixture.staging, 'files', entry.file);
+  await writeFile(stagedPath, Buffer.from(bytes).fill(0));
+  await expect(apply()).resolves.toMatchObject({ failed: 1, existing: 0 });
+  expect(objects.aclCalls).toEqual([]);
+  expect(await binding()).toEqual([{ preview_asset_id: entry.assetId }]);
+  const integrity = () =>
+    assets.query('SELECT * FROM mio_library_asset_integrity WHERE asset_id=$1', [entry.assetId]);
+  expect((await integrity()).rows).toEqual([]);
+  await writeFile(stagedPath, bytes);
   objects.failAclOnce.add(entry.objectKey);
   await expect(apply()).resolves.toMatchObject({ failed: 1, existing: 0 });
   expect(objects.aclWrites).toEqual([]);
   expect(await binding()).toEqual([{ preview_asset_id: entry.assetId }]);
+  const verified = (await integrity()).rows;
+  expect(verified).toEqual([
+    expect.objectContaining({
+      asset_id: entry.assetId,
+      owner_id: ownerId,
+      object_key: entry.objectKey,
+      content_type: 'audio/mpeg',
+      size_bytes: String(bytes.length),
+      sha256: createHash('sha256').update(bytes).digest('hex'),
+      verified_at: expect.any(Date),
+    }),
+  ]);
   await expect(apply()).resolves.toMatchObject({ failed: 0, existing: 1 });
   await expect(apply()).resolves.toMatchObject({ failed: 0, existing: 1 });
   expect(objects.aclWrites).toEqual([entry.objectKey]);
   expect(objects.uploads).toEqual([]);
   expect(await binding()).toEqual([{ preview_asset_id: entry.assetId }]);
+  expect((await integrity()).rows).toEqual(verified);
 });
 
 it('keeps a recovered old object unbound until its private ACL has been verified', async () => {
@@ -531,6 +606,13 @@ it('keeps a recovered old object unbound until its private ACL has been verified
   expect(
     (await assets.query('SELECT owner_id,state FROM mio_assets WHERE id=$1', [entry.assetId])).rows,
   ).toEqual([{ owner_id: ownerId, state: 'ready' }]);
+  const reference = () =>
+    assets.query(
+      "SELECT id,asset_id FROM mio_library_references WHERE owner_id=$1 AND consumer_kind='voice-preview' AND resource_id=$2 AND position_key='preview'",
+      [ownerId, entry.voiceRef],
+    );
+  const held = (await reference()).rows;
+  expect(held).toEqual([{ id: expect.any(String), asset_id: entry.assetId }]);
   expect(
     (
       await pool.query('SELECT preview_asset_id FROM mio_provider_voices WHERE id=$1', [
@@ -547,4 +629,5 @@ it('keeps a recovered old object unbound until its private ACL has been verified
   });
   expect(objects.aclWrites).toEqual([entry.objectKey]);
   expect(objects.uploads).toEqual([]);
+  expect((await reference()).rows).toEqual(held);
 });

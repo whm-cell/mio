@@ -69,6 +69,8 @@ export function registerVisionTool(
       try {
         const image = await vision.prepare(run.userId, args.assetId, exec.signal);
         exec.signal.throwIfAborted();
+        await run.retainImage?.(args.assetId, String(exec.callId));
+        exec.signal.throwIfAborted();
         return { assetId: args.assetId, image };
       } catch (error) {
         exec.signal.throwIfAborted();

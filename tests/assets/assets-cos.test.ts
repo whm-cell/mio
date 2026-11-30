@@ -1,5 +1,5 @@
 import COS from 'cos-nodejs-sdk-v5';
-import { createServer } from 'node:http';
+import { createServer, type RequestListener } from 'node:http';
 import { once } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
@@ -8,6 +8,334 @@ import { createCosStorage } from '../../src/integrations/cos.ts';
 import { readAssetConfig } from '../../src/assets/config.ts';
 import { createAssetService } from '../../src/assets/service.ts';
 import type { AssetStore } from '../../src/assets/store.ts';
+
+type ObjectCallback = (error: COS.CosError, result: COS.GetObjectResult) => void;
+
+// Keep the actual SDK transport, signing, piping and completion behavior; only
+// redirect its endpoint and optionally hold the final callback for lifecycle tests.
+async function localObjectReader(
+  listener: RequestListener,
+  completion?: (error: COS.CosError, result: COS.GetObjectResult, callback: ObjectCallback) => void,
+) {
+  const server = createServer(listener);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('TEST_SERVER_ADDRESS');
+  const endpoint = 'http://127.0.0.1:' + address.port;
+  const redirect = (client: COS) => {
+    const options = (client as unknown as { options: { Domain: string; Protocol: string } })
+      .options;
+    options.Domain = endpoint;
+    options.Protocol = 'http:';
+  };
+  const originalGet = COS.prototype.getObject;
+  const originalHead = COS.prototype.headObject;
+  const get = vi.spyOn(COS.prototype, 'getObject').mockImplementation(function (
+    this: COS,
+    ...args
+  ) {
+    redirect(this);
+    if (completion) {
+      const values = args as unknown as [COS.GetObjectParams, ObjectCallback];
+      const callback = values[1];
+      values[1] = (error, result) => completion(error, result, callback);
+    }
+    return originalGet.apply(this, args);
+  });
+  const head = vi.spyOn(COS.prototype, 'headObject').mockImplementation(function (
+    this: COS,
+    ...args
+  ) {
+    redirect(this);
+    return originalHead.apply(this, args);
+  });
+  return {
+    storage: createCosStorage({
+      databaseURL: 'postgresql://example.invalid/media',
+      bucket: 'mio-test-1234567890',
+      region: 'ap-shanghai',
+      secretId: 'isolated-fixture',
+      secretKey: 'isolated-secret',
+    }),
+    get,
+    head,
+    async close() {
+      get.mockRestore();
+      head.mockRestore();
+      server.closeAllConnections();
+      server.close();
+      await once(server, 'close');
+    },
+  };
+}
+
+it('hashes incremental SDK bytes without concatenating or trusting opaque ETags and forged HEAD SHA metadata', async () => {
+  const etag = '"opaque-multipart-receipt-27"';
+  const forged = 'f'.repeat(64);
+  const chunkSize = 32 * 1024;
+  const chunkCount = 64;
+  const size = chunkSize * chunkCount;
+  const expected = createHash('sha256');
+  for (let i = 0; i < chunkCount; i++) expected.update(Buffer.alloc(chunkSize, i));
+  const sha256 = expected.digest('hex');
+  const requests: { method: string | undefined; etag: string | undefined }[] = [];
+  const fixture = await localObjectReader(async (request, response) => {
+    requests.push({ method: request.method, etag: request.headers['if-match'] });
+    response.writeHead(200, {
+      etag,
+      'content-length': String(size),
+      'x-cos-meta-sha256': forged,
+    });
+    if (request.method === 'HEAD') {
+      response.end();
+      return;
+    }
+    for (let i = 0; i < chunkCount; i++) {
+      if (!response.write(Buffer.alloc(chunkSize, i))) await once(response, 'drain');
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    response.end();
+  });
+  try {
+    const object = await fixture.storage.head('incremental');
+    expect(object).toEqual({ size, etag, sha256: forged });
+    const concat = vi.spyOn(Buffer, 'concat');
+    let digest: string;
+    let concatenations: number;
+    try {
+      digest = await fixture.storage.readSha256!(
+        'incremental',
+        object.etag,
+        object.size,
+        AbortSignal.timeout(5000),
+      );
+      concatenations = concat.mock.calls.length;
+    } finally {
+      concat.mockRestore();
+    }
+    expect(digest).toBe(sha256);
+    expect(digest).not.toBe(forged);
+    expect(concatenations).toBe(0);
+    expect(requests).toEqual([
+      { method: 'HEAD', etag: undefined },
+      { method: 'GET', etag },
+    ]);
+    expect(fixture.get).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ IfMatch: etag, Output: expect.anything() }),
+      expect.any(Function),
+    );
+  } finally {
+    await fixture.close();
+  }
+});
+
+it.each([
+  [412, '<Error><Code>PreconditionFailed</Code><Message>changed</Message></Error>'],
+  [412, 'oops'],
+  [412, ''],
+  [206, 'data'],
+  [206, 'partial body larger than the expected length'],
+])('rejects SDK digest status %i before consuming its body %j', async (status, body) => {
+  const fixture = await localObjectReader((_request, response) => {
+    response.writeHead(status, { 'content-type': 'application/xml' });
+    response.end(body);
+  });
+  try {
+    await expect(
+      fixture.storage.readSha256!('changed', '"frozen"', 4, AbortSignal.timeout(5000)),
+    ).rejects.toMatchObject({ message: 'ASSET_OBJECT_RESPONSE', statusCode: status });
+  } finally {
+    await fixture.close();
+  }
+});
+
+it.each([
+  ['short', 'ab'],
+  ['long', 'abcdefgh'],
+])('rejects the SDK digest %s body and closes the sender', async (_name, body) => {
+  const disconnected = Promise.withResolvers<void>();
+  const fixture = await localObjectReader((_request, response) => {
+    response.on('close', () => disconnected.resolve());
+    response.writeHead(200, { 'content-type': 'application/octet-stream' });
+    if (body.length > 4) response.write(body);
+    else response.end(body);
+  });
+  try {
+    await expect(
+      fixture.storage.readSha256!('wrong-length', '"etag"', 4, AbortSignal.timeout(5000)),
+    ).rejects.toMatchObject({ status: 409, code: 'ASSET_SIZE_MISMATCH' });
+    await disconnected.promise;
+  } finally {
+    await fixture.close();
+  }
+});
+
+it.each(['headers pending', 'during body'])(
+  'cancels the SDK digest with %s and disconnects the HTTP sender',
+  async (phase) => {
+    const entered = Promise.withResolvers<void>();
+    const disconnected = Promise.withResolvers<void>();
+    const fixture = await localObjectReader((_request, response) => {
+      response.on('close', () => disconnected.resolve());
+      if (phase === 'during body') {
+        response.writeHead(200, { 'content-type': 'application/octet-stream' });
+        response.write('da');
+      }
+      entered.resolve();
+    });
+    const controller = new AbortController();
+    try {
+      const read = fixture.storage.readSha256!('cancelled', '"etag"', 4, controller.signal);
+      const rejected = expect(read).rejects.toThrow();
+      await entered.promise;
+      if (phase === 'during body') {
+        const stream = fixture.get.mock.calls[0]![0].Output as Readable;
+        if (!stream.readableDidRead) await once(stream, 'readable');
+        // Let the async iterator consume the received bytes before cancellation.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      controller.abort();
+      await rejected;
+      await disconnected.promise;
+    } finally {
+      controller.abort();
+      await fixture.close();
+    }
+  },
+);
+
+it.each(['success', 'late failure', 'late status', 'cancel'] as const)(
+  'waits for SDK digest completion after all bytes: %s',
+  async (outcome) => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const fixture = await localObjectReader(
+      (_request, response) => response.end('data'),
+      (error, result, callback) => {
+        entered.resolve();
+        void release.promise.then(() => {
+          if (outcome === 'late failure')
+            callback(
+              {
+                code: 'InternalError',
+                message: 'late SDK failure',
+                error: new Error('late SDK failure'),
+                statusCode: 503,
+                url: 'http://127.0.0.1/exact',
+                method: 'GET',
+              },
+              result,
+            );
+          else if (outcome === 'late status') callback(error, { ...result, statusCode: 206 });
+          else callback(error, result);
+        });
+      },
+    );
+    const controller = new AbortController();
+    try {
+      let settled = false;
+      const read = fixture.storage.readSha256!('exact', '"etag"', 4, controller.signal);
+      void read.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+      await entered.promise;
+      const stream = fixture.get.mock.calls[0]![0].Output as Readable;
+      if (!stream.readableEnded) await once(stream, 'end');
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(settled).toBe(false);
+      if (outcome === 'cancel') {
+        controller.abort();
+        await expect(read).rejects.toThrow('ASSET_READ_ABORTED');
+      } else {
+        release.resolve();
+        if (outcome === 'success')
+          expect(await read).toBe(createHash('sha256').update('data').digest('hex'));
+        else
+          await expect(read).rejects.toMatchObject({
+            message: 'ASSET_OBJECT_RESPONSE',
+            statusCode: outcome === 'late failure' ? 503 : 206,
+          });
+      }
+      // Late sender errors must remain observed after either iterator exit.
+      expect(stream.emit('error', new Error('late sender failure'))).toBe(true);
+    } finally {
+      release.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await fixture.close();
+    }
+  },
+);
+
+it('validates digest size metadata before GET, allows the 1 GiB boundary and preaborts without GET', async () => {
+  const requests: string[] = [];
+  const fixture = await localObjectReader((request, response) => {
+    requests.push(request.url!);
+    if (request.url === '/one-byte') response.end('x');
+    else {
+      response.writeHead(412);
+      response.end();
+    }
+  });
+  try {
+    for (const size of [
+      0,
+      -1,
+      0.5,
+      NaN,
+      Infinity,
+      -Infinity,
+      1024 ** 3 + 1,
+      Number.MAX_SAFE_INTEGER,
+    ]) {
+      await expect(
+        fixture.storage.readSha256!('invalid', '"etag"', size, AbortSignal.timeout(5000)),
+      ).rejects.toThrow('ASSET_READ_SIZE_INVALID');
+    }
+    await expect(
+      fixture.storage.readSha256!('preaborted', '"etag"', 4, AbortSignal.abort()),
+    ).rejects.toThrow();
+    expect(fixture.get).not.toHaveBeenCalled();
+    expect(requests).toEqual([]);
+    expect(
+      await fixture.storage.readSha256!('one-byte', '"etag"', 1, AbortSignal.timeout(5000)),
+    ).toBe(createHash('sha256').update('x').digest('hex'));
+    // A real conditional GET proves 1 GiB passes preflight without allocating it.
+    await expect(
+      fixture.storage.readSha256!('one-gib', '"etag"', 1024 ** 3, AbortSignal.timeout(5000)),
+    ).rejects.toMatchObject({ statusCode: 412 });
+    expect(requests).toEqual(['/one-byte', '/one-gib']);
+    expect(fixture.get).toHaveBeenCalledTimes(2);
+  } finally {
+    await fixture.close();
+  }
+});
+
+it.each(['readImage', 'readMedia', 'readAudio'] as const)(
+  'preserves buffered SDK %s reads including empty objects',
+  async (method) => {
+    const fixture = await localObjectReader((request, response) => {
+      response.end(request.url === '/empty' ? '' : 'data');
+    });
+    try {
+      for (const [key, body] of [
+        ['empty', ''],
+        ['full', 'data'],
+      ] as const)
+        expect(
+          Buffer.from(
+            await fixture.storage[method]!(key, '"etag"', body.length, AbortSignal.timeout(5000)),
+          ).toString(),
+        ).toBe(body);
+    } finally {
+      await fixture.close();
+    }
+  },
+);
 
 it('uses a supplied temporary session token in signed URLs without changing long-term key support', () => {
   const token = 'synthetic+token=/&%#?';
@@ -81,6 +409,199 @@ it('uses the official SDK to bind PUT length and host and signs a private attach
   expect(playback.searchParams.get('response-content-type')).toBe('audio/mpeg');
   expect(playback.searchParams.get('q-signature')).toBeTruthy();
 });
+
+it.each([
+  ['中文 文件.png', '%E4%B8%AD%E6%96%87%20%E6%96%87%E4%BB%B6.png', 'image/png', 'png'],
+  ['report "draft" !\'()*.jpg', 'report%20%22draft%22%20%21%27%28%29%2A.jpg', 'image/jpeg', 'jpg'],
+  ['attack"; filename="other.png', 'attack%22%3B%20filename%3D%22other.png', 'image/png', 'png'],
+  ['voice 😀.mp3', 'voice%20%F0%9F%98%80.mp3', 'audio/mpeg', 'mp3'],
+  ['photo.jpeg.exe', 'photo.jpeg.exe', 'image/png', 'exe'],
+  ['vector.svg', 'vector.svg', 'image/svg+xml', 'svg'],
+  ['clip 100%+&?.mp4', 'clip%20100%25%2B%26%3F.mp4', 'video/mp4', 'mp4'],
+])(
+  'signs the exact RFC 5987 filename and registered MIME for %s',
+  (filename, encoded, contentType, suffix) => {
+    const config = {
+      databaseURL: 'postgresql://example.invalid/media',
+      bucket: 'mio-test-1234567890',
+      region: 'ap-shanghai',
+      secretId: 'example-id',
+      secretKey: 'example-key',
+    };
+    const signer = vi.spyOn(COS.prototype, 'getObjectUrl');
+    const head = vi.spyOn(COS.prototype, 'headObject');
+    const get = vi.spyOn(COS.prototype, 'getObject');
+    try {
+      const key = 'mio/raw/中文 original/immutable';
+      const ticket = createCosStorage(config).downloadTicket!(key, filename, contentType);
+      const url = new URL(ticket.downloadUrl);
+      const disposition = `attachment; filename="download.${suffix}"; filename*=UTF-8''${encoded}`;
+      const query = {
+        'response-content-disposition': disposition,
+        'response-content-type': contentType,
+      };
+      expect(url.protocol).toBe('https:');
+      expect(decodeURIComponent(url.pathname)).toBe('/' + key);
+      expect(url.searchParams.get('response-content-disposition')).toBe(disposition);
+      expect(url.searchParams.get('response-content-type')).toBe(contentType);
+      expect(decodeURIComponent(disposition.split("filename*=UTF-8''")[1]!)).toBe(filename);
+      expect(url.searchParams.get('q-url-param-list')).toBe(
+        'response-content-disposition;response-content-type',
+      );
+      expect(signer).toHaveBeenCalledExactlyOnceWith({
+        Bucket: config.bucket,
+        Region: config.region,
+        Key: key,
+        Method: 'GET',
+        Expires: 300,
+        Query: query,
+      });
+      const signTime = url.searchParams.get('q-sign-time')!;
+      const [from, to] = signTime.split(';').map(Number);
+      expect(to! - from!).toBe(300);
+      expect(ticket.expiresAt).toBe(new Date(to! * 1000).toISOString());
+      const sign = (Query: Record<string, string>) =>
+        new URLSearchParams(
+          COS.getAuthorization({
+            SecretId: config.secretId,
+            SecretKey: config.secretKey,
+            Bucket: config.bucket,
+            Region: config.region,
+            Key: key,
+            Method: 'GET',
+            KeyTime: signTime,
+            Query,
+          }),
+        ).get('q-signature');
+      expect(url.searchParams.get('q-signature')).toBe(sign(query));
+      expect(url.searchParams.get('q-signature')).not.toBe(
+        sign({ ...query, 'response-content-type': 'application/octet-stream' }),
+      );
+      expect(url.searchParams.get('q-signature')).not.toBe(
+        sign({ ...query, 'response-content-disposition': 'attachment' }),
+      );
+      expect(head).not.toHaveBeenCalled();
+      expect(get).not.toHaveBeenCalled();
+    } finally {
+      signer.mockRestore();
+      head.mockRestore();
+      get.mockRestore();
+    }
+  },
+);
+
+it.each([undefined, 'synthetic+token=/&%#?'])(
+  'renews each ticket from its actual 300-second SDK signing window with token %s',
+  (sessionToken) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const signer = vi.spyOn(COS.prototype, 'getObjectUrl');
+    try {
+      const now = new Date('2026-11-27T12:00:00.789Z');
+      vi.setSystemTime(now);
+      const storage = createCosStorage({
+        databaseURL: 'postgresql://example.invalid/media',
+        bucket: 'mio-test-1234567890',
+        region: 'ap-shanghai',
+        secretId: 'example-id',
+        secretKey: 'example-key',
+        ...(sessionToken ? { sessionToken } : {}),
+      });
+      const filename = '界'.repeat(83) + 'ab.png';
+      expect(Buffer.byteLength(filename, 'utf8')).toBe(255);
+      const first = storage.downloadTicket!('mio/raw/known/original', filename, 'image/png');
+      const firstUrl = new URL(first.downloadUrl);
+      const original = signer.mock.results.at(-1)!.value as string;
+      expect(first.downloadUrl).toBe(
+        sessionToken
+          ? original.replace(
+              `&x-cos-security-token=${sessionToken}`,
+              `&x-cos-security-token=${encodeURIComponent(sessionToken)}`,
+            )
+          : original,
+      );
+      expect(firstUrl.searchParams.get('x-cos-security-token')).toBe(sessionToken ?? null);
+      expect(first.expiresAt).toBe('2026-11-27T12:05:00.000Z');
+      expect(first.expiresAt).not.toBe(new Date(now.getTime() + 300_000).toISOString());
+      expect(firstUrl.searchParams.get('response-content-disposition')).toContain(
+        "filename*=UTF-8''" + encodeURIComponent(filename),
+      );
+      vi.setSystemTime(now.getTime() + 73_000);
+      const second = storage.downloadTicket!('mio/raw/known/original', filename, 'image/png');
+      const secondUrl = new URL(second.downloadUrl);
+      expect(second.expiresAt).toBe('2026-11-27T12:06:13.000Z');
+      for (const ticket of [first, second]) {
+        const [from, to] = new URL(ticket.downloadUrl).searchParams
+          .get('q-sign-time')!
+          .split(';')
+          .map(Number);
+        expect(to! - from!).toBe(300);
+        expect(ticket.expiresAt).toBe(new Date(to! * 1000).toISOString());
+      }
+      expect(secondUrl.searchParams.get('q-signature')).not.toBe(
+        firstUrl.searchParams.get('q-signature'),
+      );
+      expect(secondUrl.searchParams.get('x-cos-security-token')).toBe(sessionToken ?? null);
+      expect(signer).toHaveBeenCalledTimes(2);
+    } finally {
+      signer.mockRestore();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each([
+  ['report\r\nX-Injected: yes.png', 'image/png'],
+  ['report\n.png', 'image/png'],
+  ['report\ud800.png', 'image/png'],
+  ['report\udfff.png', 'image/png'],
+  ['report.png', 'image/png\r\nX-Injected: yes'],
+  ['report.png', 'image/png\r'],
+  ['report.png', 'image/png\n'],
+  ['report.png', 'image/png\r\n'],
+  ['report.png', 'image/png; filename="evil"'],
+  ['report.png', 'image/png"'],
+  ['report.png', 'image/' + 'a'.repeat(128)],
+])('rejects unsafe ticket input without signing or echoing it: %j, %j', (filename, contentType) => {
+  const signer = vi.spyOn(COS.prototype, 'getObjectUrl');
+  try {
+    const storage = createCosStorage({
+      databaseURL: 'postgresql://example.invalid/media',
+      bucket: 'mio-test-1234567890',
+      region: 'ap-shanghai',
+      secretId: 'example-id',
+      secretKey: 'example-key',
+    });
+    expect(() => storage.downloadTicket!('mio/raw/known/original', filename, contentType)).toThrow(
+      /^COS_DOWNLOAD_TICKET_INPUT_INVALID$/,
+    );
+    expect(signer).not.toHaveBeenCalled();
+  } finally {
+    signer.mockRestore();
+  }
+});
+
+it.each(['', '1', '1;nope', '1;2;3', '1;99999999999999999999'])(
+  'fails closed when the SDK signing window is missing or invalid: %j',
+  (signTime) => {
+    const signer = vi
+      .spyOn(COS.prototype, 'getObjectUrl')
+      .mockReturnValue('https://example.invalid/original?q-sign-time=' + signTime);
+    try {
+      const storage = createCosStorage({
+        databaseURL: 'postgresql://example.invalid/media',
+        bucket: 'mio-test-1234567890',
+        region: 'ap-shanghai',
+        secretId: 'example-id',
+        secretKey: 'example-key',
+      });
+      expect(() =>
+        storage.downloadTicket!('mio/raw/known/original', 'photo.png', 'image/png'),
+      ).toThrow(/^COS_DOWNLOAD_TICKET_EXPIRY_INVALID$/);
+    } finally {
+      signer.mockRestore();
+    }
+  },
+);
 
 it('signs a private HLS segment GET for inline MPEG-TS using the official SDK', () => {
   const storage = createCosStorage({
@@ -460,7 +981,7 @@ it('streams generated videos with explicit private access and non-overwrite meta
   }
 });
 
-it('writes generation originals with MD5 and non-overwrite and returns the actual PUT receipt for adoption', async () => {
+it('writes private generation originals with MD5 and non-overwrite and returns the actual PUT receipt for adoption', async () => {
   const bytes = Buffer.from('original generated bytes');
   const sha256 = createHash('sha256').update(bytes).digest('hex');
   const uploaded: Buffer[] = [];
@@ -498,6 +1019,7 @@ it('writes generation originals with MD5 and non-overwrite and returns the actua
         Body: expect.any(Readable),
         ContentLength: bytes.length,
         ContentType: 'image/png',
+        ACL: 'private',
         'x-cos-meta-sha256': sha256,
         Headers: {
           'x-cos-forbid-overwrite': 'true',

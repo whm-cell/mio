@@ -323,3 +323,70 @@ it('fails closed on unavailable modes, invalid parameters and forged presentatio
     tool: 'submit_video_job',
   });
 });
+
+it.each(['submit_video_job', 'get_video_job', 'recover_video_job'] as const)(
+  'holds every non-null video output before %s can return a durable card',
+  async (name) => {
+    const service = bridge();
+    const completed = job('completed');
+    const output = completed.outputs[0]!;
+    completed.outputs = [
+      output,
+      { ...output, index: 1, assetId: null, status: 'failed' },
+      { ...output, index: 4 },
+    ];
+    vi.mocked(service.createVideo).mockResolvedValue(completed);
+    vi.mocked(service.getVideo).mockResolvedValue(completed);
+    vi.mocked(service.recoverVideo).mockResolvedValue(completed);
+    const gate = Promise.withResolvers<void>();
+    const retainToolOutputs = vi.fn<NonNullable<ConversationRun['retainToolOutputs']>>(
+      () => gate.promise,
+    );
+    const definitions = setup(service, { ...run(), retainToolOutputs });
+    const args =
+      name === 'submit_video_job'
+        ? { modelRef: MODEL_REF, prompt: 'A mountain lake.' }
+        : { jobId: JOB_ID };
+    let returned = false;
+    const pending = Promise.resolve(definitions.get(name)!.execute(args, exec('video-card'))).then(
+      (value) => {
+        returned = true;
+        return value;
+      },
+    );
+    await vi.waitFor(() =>
+      expect(retainToolOutputs).toHaveBeenCalledWith([ASSET_ID, ASSET_ID], 'video-card'),
+    );
+    expect(returned).toBe(false);
+    gate.resolve();
+    const result = await pending;
+    expect(
+      parseVideoJobPresentationMeta(
+        definitions.get(name)!.output.presentationMeta!(args, result as never),
+      ),
+    ).toMatchObject({
+      job: {
+        outputs: [
+          { index: 0, assetId: ASSET_ID },
+          { index: 1, assetId: null },
+          { index: 4, assetId: ASSET_ID },
+        ],
+      },
+    });
+    retainToolOutputs.mockRejectedValueOnce(new Error('private SQL detail'));
+    await expect(definitions.get(name)!.execute(args, exec('failed-hold'))).rejects.toMatchObject({
+      code: 'VIDEO_UNAVAILABLE',
+      message: 'MIO_VIDEO_TOOL_ERROR: VIDEO_UNAVAILABLE',
+    });
+  },
+);
+
+it('does not create a video output hold for a pending job with no published assets', async () => {
+  const retainToolOutputs = vi.fn<NonNullable<ConversationRun['retainToolOutputs']>>();
+  const service = bridge();
+  const definitions = setup(service, { ...run(), retainToolOutputs });
+  await definitions
+    .get('submit_video_job')!
+    .execute({ modelRef: MODEL_REF, prompt: 'A mountain lake.' }, exec());
+  expect(retainToolOutputs).not.toHaveBeenCalled();
+});

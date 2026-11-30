@@ -2,6 +2,7 @@ import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
+import { epochMs } from '@mio/foundation/time';
 import { createLogger } from '@mio/foundation/logging';
 import {
   IMAGE_GLOBAL_QUOTA,
@@ -21,6 +22,19 @@ import { GenerationError } from './errors.ts';
 import { checkGenerationSchema } from './schema.ts';
 import { VideoGenerationStore } from './video-store.ts';
 import { transaction } from './transaction.ts';
+import { checkAssetLibrarySchema } from '../asset-library/schema.ts';
+import { recordAssetIntegrities } from '../asset-library/integrity.ts';
+import {
+  admitCanvasImageJob,
+  lockCanvasImageAdmission,
+  lockCanvasImagePublication,
+  publishCanvasImageOutputs,
+} from '../canvas/image-publication.ts';
+import {
+  bindLibraryReference,
+  generatedDisplayName,
+  registerLibraryOutput,
+} from '../asset-library/store.ts';
 
 const log = createLogger('app', 'generation-store');
 const QUOTA_LOCK = 672049924;
@@ -181,6 +195,13 @@ export class GenerationStore {
       throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'IMAGE_INPUT_INVALID');
     return transaction(this.pool, async (client) => {
       await client.query('SELECT pg_advisory_xact_lock($1)', [QUOTA_LOCK]);
+      const canvasOrigin = await lockCanvasImageAdmission(
+        client,
+        owner,
+        requestId,
+        hash,
+        command.input,
+      );
       const existing = await findImageRequest(
         client,
         owner,
@@ -188,11 +209,35 @@ export class GenerationStore {
         existingRequest?.includeToolDefaults ?? false,
       );
       if (existing) {
+        if (canvasOrigin && existing.input_hash !== hash)
+          throw new GenerationError(HTTP_STATUS.CONFLICT, 'RESULT_CONFLICT');
         const matches = existingRequest?.matches(existing) ?? existing.input_hash === hash;
         if (!matches) throw new GenerationError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
+        await admitCanvasImageJob(client, canvasOrigin, existing.id);
         return existing.id;
       }
       await capacity(client, owner);
+      const images = command.input.images ?? (command.input.image ? [command.input.image] : []);
+      const inputs = images.map((image, index) => ({ image, position: `image:${index}` }));
+      if (command.input.mask) inputs.push({ image: command.input.mask, position: 'mask' });
+      inputs.sort(
+        (a, b) =>
+          a.image.assetId.localeCompare(b.image.assetId) || a.position.localeCompare(b.position),
+      );
+      for (const { image, position } of inputs) {
+        const asset = await client.query(
+          "SELECT 1 FROM mio_assets WHERE id=$1 AND owner_id=$2 AND state='ready' AND raw_key=$3 AND size_bytes=$4 AND content_type=$5 FOR UPDATE",
+          [image.assetId, owner, image.key, image.sizeBytes, image.contentType],
+        );
+        if (!asset.rowCount) throw new GenerationError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+        await bindLibraryReference(client, {
+          ownerId: owner,
+          assetId: image.assetId,
+          consumerKind: 'image-generation-task',
+          resourceId: command.jobId,
+          positionKey: position,
+        });
+      }
       const async = command.input.async
         ? (command.route.paramSpec.async ?? snapshot.capabilityMetadata.image?.async)
         : undefined;
@@ -215,6 +260,7 @@ export class GenerationStore {
         "INSERT INTO mio_image_executions(job_id,phase,snapshot) VALUES($1,'ready',$2)",
         [command.jobId, JSON.stringify(snapshot)],
       );
+      await admitCanvasImageJob(client, canvasOrigin, command.jobId);
       return command.jobId;
     });
   }
@@ -304,11 +350,20 @@ export class GenerationStore {
         "UPDATE mio_image_executions SET phase='done',claim_id=NULL,snapshot=NULL,updated_at=now() WHERE job_id=$1 AND claim_id=$2 RETURNING job_id",
         [row.id, row.claim_id],
       );
-      if (changed.rowCount)
+      if (changed.rowCount) {
         await client.query(
           'UPDATE mio_image_jobs SET state=$2,error_code=$3,next_query_at=NULL WHERE id=$1',
           [row.id, state, code],
         );
+        if (
+          state === 'rejected' ||
+          (state === 'failed' && !row.upstream_task_id && code !== 'IMAGE_QUERY_LIMIT')
+        )
+          await client.query(
+            "DELETE FROM mio_library_references WHERE owner_id=$1 AND consumer_kind='image-generation-task' AND resource_id=$2",
+            [row.owner_id, row.id],
+          );
+      }
     });
   }
 
@@ -444,6 +499,11 @@ export class GenerationStore {
           JSON.stringify(ref),
         ],
       );
+      if (state === 'completed')
+        await client.query(
+          "DELETE FROM mio_library_references WHERE owner_id=$1 AND consumer_kind='image-generation-task' AND resource_id=$2",
+          [row.owner_id, row.id],
+        );
       return true;
     });
   }
@@ -454,13 +514,16 @@ export class GenerationStore {
     outputs: { index: number; output: GeneratedObject }[],
   ) {
     if (!outputs.length) return;
+    // Graph/source locks precede asset/integrity locks, including existing-output replay.
+    const canvasOrigin = await lockCanvasImagePublication(client, row.owner_id, row.id);
     const { rows } = await client.query<{
       output_index: number;
+      asset_id: string;
       raw_key: string;
       size_bytes: string;
       content_type: string;
     }>(
-      `SELECT o.output_index,a.raw_key,a.size_bytes,a.content_type
+      `SELECT o.output_index,o.asset_id,a.raw_key,a.size_bytes,a.content_type
        FROM mio_image_outputs o JOIN mio_assets a ON a.id=o.asset_id
        WHERE o.job_id=$1 AND o.output_index=ANY($2::integer[])`,
       [row.id, outputs.map(({ index }) => index)],
@@ -477,7 +540,6 @@ export class GenerationStore {
         throw new GenerationError(HTTP_STATUS.CONFLICT, 'RESULT_CONFLICT');
       return false;
     });
-    if (!pending.length) return;
     const ids = pending.map(() => createId());
     const indexes = pending.map(({ index }) => index);
     await client.query(
@@ -498,6 +560,55 @@ export class GenerationStore {
       `INSERT INTO mio_image_outputs(job_id,output_index,asset_id)
        SELECT $1,o.output_index,o.asset_id FROM unnest($2::integer[],$3::uuid[]) AS o(output_index,asset_id)`,
       [row.id, indexes, ids],
+    );
+    await recordAssetIntegrities(
+      client,
+      outputs.map(({ index, output }) => ({
+        ownerId: row.owner_id,
+        assetId: byIndex.get(index)?.asset_id ?? ids[indexes.indexOf(index)]!,
+        objectKey: output.key,
+        contentType: output.contentType,
+        sizeBytes: output.sizeBytes,
+        sha256: output.sha256,
+      })),
+    );
+    for (const { index, output } of outputs) {
+      const existing = byIndex.get(index);
+      const assetId = existing?.asset_id ?? ids[indexes.indexOf(index)]!;
+      const date = new Date(epochMs());
+      const extension =
+        output.contentType === 'image/jpeg' ? 'jpg' : output.contentType.slice('image/'.length);
+      const displayName = await generatedDisplayName(
+        client,
+        row.command.input.prompt,
+        '图片',
+        extension,
+        date,
+      );
+      await registerLibraryOutput(client, {
+        ownerId: row.owner_id,
+        sourceKind: 'image',
+        businessTaskId: row.id,
+        outputIndex: index,
+        assetId,
+        completedAt: existing ? null : date,
+        displayName,
+        mediaType: 'image',
+        sourceSnapshot: {
+          ...canvasOrigin?.sourceSnapshot,
+          sourceName: { generate: '图片生成', edit: '图片编辑', outpaint: '扩图' }[
+            row.command.input.operation ?? 'generate'
+          ],
+        },
+      });
+    }
+    await publishCanvasImageOutputs(
+      client,
+      canvasOrigin,
+      outputs.map(({ index }) => ({
+        index,
+        assetId: byIndex.get(index)?.asset_id ?? ids[indexes.indexOf(index)]!,
+      })),
     );
   }
 
@@ -588,6 +699,13 @@ export async function createGenerationStore(databaseURL: string): Promise<Genera
   pool.on('error', () => log.error('GENERATION_DATABASE_CONNECTION_ERROR'));
   try {
     await checkGenerationSchema(pool);
+    try {
+      await checkAssetLibrarySchema(pool);
+    } catch (error) {
+      throw new Error('ASSET_LIBRARY_SCHEMA: run asset-library:migrate and check database access', {
+        cause: error,
+      });
+    }
     return new GenerationStore(pool);
   } catch (error) {
     await pool.end();

@@ -104,7 +104,7 @@ export function createVideoMaterializer(
   probe: VideoProbe,
   download: typeof withPublicHttps = withPublicHttps,
 ): VideoMaterializer {
-  return async (row, videos, signal) => {
+  return async (row, videos, signal, onOutput) => {
     if (!objects.putVideo) throw new Error('VIDEO_STORAGE_UNAVAILABLE');
     const directory = join(dataDirectory, 'video', row.id);
     await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -212,7 +212,7 @@ export function createVideoMaterializer(
         !rawObject.etag
       )
         throw new Error('VIDEO_OBJECT_MISMATCH');
-      outputs.push({
+      const output: VideoMaterializedOutput = {
         index,
         assetId: saved.assetId,
         key: rawKey,
@@ -224,7 +224,9 @@ export function createVideoMaterializer(
         height: media.height,
         durationMs: Math.round(media.durationSeconds * 1000),
         hasAudio: media.hasAudio,
-      });
+      };
+      if (onOutput) await onOutput(output);
+      outputs.push(output);
     }
     return outputs;
   };

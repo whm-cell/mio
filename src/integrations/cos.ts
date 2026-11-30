@@ -26,7 +26,13 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
     if (!url.includes(rawToken)) throw new Error('COS_SIGNED_URL_TOKEN_MISSING');
     return url.replace(rawToken, () => `&x-cos-security-token=${encodeURIComponent(token)}`);
   };
-  const readObject = async (Key: string, etag: string, size: number, signal: AbortSignal) => {
+  const consumeObject = async (
+    Key: string,
+    etag: string,
+    size: number,
+    signal: AbortSignal,
+    consume: (part: Buffer) => void,
+  ) => {
     signal.throwIfAborted();
     const stream = new PassThrough();
     // The SDK can report a late sender error after cancellation. Keep an error listener
@@ -71,8 +77,8 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
       rejectAbort?.(new Error('ASSET_READ_ABORTED'));
     };
     signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
     try {
-      const chunks: Buffer[] = [];
       let length = 0;
       for await (const chunk of stream) {
         signal.throwIfAborted();
@@ -83,11 +89,12 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
           stream.destroy(error);
           throw error;
         }
-        chunks.push(part);
+        consume(part);
       }
       await Promise.race([completed, aborted]);
+      signal.throwIfAborted();
       if (length !== size) throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SIZE_MISMATCH');
-      return Buffer.concat(chunks, length);
+      return length;
     } catch (error) {
       if (!stream.destroyed)
         stream.destroy(error instanceof Error ? error : new Error('ASSET_OBJECT_RESPONSE'));
@@ -97,6 +104,11 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
       signal.removeEventListener('abort', abort);
       stream.destroy();
     }
+  };
+  const readObject = async (Key: string, etag: string, size: number, signal: AbortSignal) => {
+    const chunks: Buffer[] = [];
+    const length = await consumeObject(Key, etag, size, signal, (part) => chunks.push(part));
+    return Buffer.concat(chunks, length);
   };
   const putObject = async (
     Key: string,
@@ -119,7 +131,7 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
       ContentLength: body.length,
       ContentType: contentType,
       'x-cos-meta-sha256': sha256,
-      ...(label === 'AUDIO' ? { ACL: 'private' } : {}),
+      ACL: 'private',
       Headers: {
         'x-cos-forbid-overwrite': 'true',
         'Content-MD5': createHash('md5').update(body).digest('base64'),
@@ -185,6 +197,39 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
         }),
       );
     },
+    downloadTicket(Key, filename, contentType) {
+      if (
+        !filename.isWellFormed() ||
+        /[\r\n]/.test(filename + contentType) ||
+        contentType.length > 127 ||
+        !/^[\w.+-]+\/[\w.+-]+$/.test(contentType)
+      )
+        throw new Error('COS_DOWNLOAD_TICKET_INPUT_INVALID');
+      const suffix = /\.([a-z0-9]{1,16})$/i.exec(filename)?.[1]?.toLowerCase() ?? 'bin';
+      // RFC 5987 also escapes the five characters encodeURIComponent leaves literal.
+      const encodedFilename = encodeURIComponent(filename).replace(
+        /[!'()*]/g,
+        (char) => '%' + char.charCodeAt(0).toString(16).toUpperCase(),
+      );
+      const downloadUrl = encodeUrlToken(
+        cos.getObjectUrl({
+          Bucket,
+          Region,
+          Key,
+          Method: 'GET',
+          Expires: 300,
+          Query: {
+            'response-content-disposition': `attachment; filename="download.${suffix}"; filename*=UTF-8''${encodedFilename}`,
+            'response-content-type': contentType,
+          },
+        }),
+      );
+      const signTime = new URL(downloadUrl).searchParams.get('q-sign-time') ?? '';
+      const expiresAt = new Date(Number(signTime.split(';')[1]) * 1000);
+      if (!/^\d+;\d+$/.test(signTime) || !Number.isFinite(expiresAt.getTime()))
+        throw new Error('COS_DOWNLOAD_TICKET_EXPIRY_INVALID');
+      return { downloadUrl, expiresAt: expiresAt.toISOString() };
+    },
     audioPlaybackUrl: inlinePlaybackUrl,
     hlsSegmentUrl(Key, expiresIn) {
       return inlinePlaybackUrl(Key, 'video/mp2t', expiresIn);
@@ -196,6 +241,16 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
     readImage: readObject,
     readMedia: readObject,
     readAudio: readObject,
+    async readSha256(Key, etag, size, signal) {
+      signal.throwIfAborted();
+      if (!Number.isSafeInteger(size) || size < 1 || size > 1024 * 1024 * 1024)
+        throw new Error('ASSET_READ_SIZE_INVALID');
+      const hash = createHash('sha256');
+      await consumeObject(Key, etag, size, signal, (part) => {
+        hash.update(part);
+      });
+      return hash.digest('hex');
+    },
     putImage(Key, bytes, format, sha256, signal) {
       if (!['png', 'jpeg', 'webp'].includes(format)) throw new Error('IMAGE_OUTPUT_INVALID');
       return putObject(Key, bytes, 'image/' + format, sha256, signal, 'IMAGE');

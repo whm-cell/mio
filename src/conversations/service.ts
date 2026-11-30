@@ -62,6 +62,13 @@ export function createConversationService(
   vision?: ConversationVision,
   resolveProjectContext?: ConversationProjectContextResolver,
   audio?: ConversationAudioTools,
+  holdImages?: (
+    owner: string,
+    conversationId: string,
+    requestId: string,
+    digest: string,
+    assetIds: string[],
+  ) => Promise<void>,
 ) {
   const pending = new Map<string, Promise<void>>();
   const receiving = new Map<string, Promise<Receipt>>();
@@ -156,6 +163,14 @@ export function createConversationService(
     requestId,
     snapshot,
     ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+    ...(holdImages
+      ? {
+          retainImage: (assetId: string, callId: string) =>
+            holdImages(actor.userId, id, requestId, `tool:inspect:${callId}`, [assetId]),
+          retainToolOutputs: (assetIds: string[], callId: string) =>
+            holdImages(actor.userId, id, requestId, `tool:result:${callId}`, assetIds),
+        }
+      : {}),
     async observe(observation) {
       await store.observe(id, requestId, observation);
       if (
@@ -311,12 +326,28 @@ export function createConversationService(
           return await store.completeFork(
             actor,
             reservation.targetId,
-            (nativeId, cutoff, selection) => {
+            async (nativeId, cutoff, selection) => {
               if (!engine.fork)
                 throw new ConversationError(
                   HTTP_STATUS.SERVICE_UNAVAILABLE,
                   'CONVERSATION_UNAVAILABLE',
                 );
+              if (holdImages) {
+                if (!engine.persistedImageReferences)
+                  throw new ConversationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
+                const references = await engine.persistedImageReferences(
+                  reservation.sourceSessionId,
+                  cutoff,
+                );
+                for (const reference of references)
+                  await holdImages(
+                    actor.userId,
+                    reservation.targetId,
+                    `fork:${reference.seq}`,
+                    'persisted',
+                    reference.assetIds,
+                  );
+              }
               return engine.fork(reservation.sourceSessionId, nativeId, cutoff, selection);
             },
           );
@@ -485,6 +516,13 @@ export function createConversationService(
             preparingImages--;
           }
         }
+        if (ids.length && holdImages) {
+          try {
+            await holdImages(actor.userId, id, requestId, digest, ids);
+          } catch {
+            throw new ConversationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
+          }
+        }
         let projectContext: string | undefined;
         const received = await receive(
           actor,
@@ -558,6 +596,9 @@ export function createConversationService(
                 requestId,
                 audioContext: received.audioContext,
                 audioSelection,
+                ...(binding?.retainToolOutputs
+                  ? { retainToolOutputs: binding.retainToolOutputs }
+                  : {}),
                 async selectAudioVoice(voiceRef) {
                   audioSelection = await selectAudioVoice(
                     actor,

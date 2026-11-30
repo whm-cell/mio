@@ -2,6 +2,8 @@ import type { Pool, PoolClient } from 'pg';
 import { createId } from '@mio/foundation/identifiers';
 import { epochMs } from '@mio/foundation/time';
 import { transaction } from './transaction.ts';
+import { generatedDisplayName, registerLibraryOutput } from '../asset-library/store.ts';
+import { recordAssetIntegrities } from '../asset-library/integrity.ts';
 import type { VideoJobState } from './video-contracts.ts';
 import type {
   VideoExecution,
@@ -19,6 +21,109 @@ const selection = `SELECT j.id,j.owner_id,j.state,j.command,j.admitted,j.route_s
   e.phase,e.claim_id,e.snapshot,e.upstream_task_id,e.query_attempt,e.async_max_queries,
   e.async_deadline,e.checkpoint FROM mio_video_jobs j
   JOIN mio_video_executions e ON e.job_id=j.id`;
+
+async function saveVideoOutput(
+  client: PoolClient,
+  row: VideoExecution,
+  output: VideoMaterializedOutput,
+) {
+  const existing = (
+    await client.query<{
+      asset_id: string;
+      raw_key: string;
+      owner_id: string;
+      content_type: string;
+      size_bytes: string;
+      sha256: string;
+      width: number;
+      height: number;
+      duration_ms: string;
+      has_audio: boolean;
+      source_etag: string;
+    }>(
+      `SELECT o.asset_id,o.sha256,o.width,o.height,o.duration_ms,o.has_audio,
+     a.owner_id,a.raw_key,a.content_type,a.size_bytes,a.source_etag
+     FROM mio_video_outputs o JOIN mio_assets a ON a.id=o.asset_id
+     WHERE o.job_id=$1 AND o.output_index=$2`,
+      [row.id, output.index],
+    )
+  ).rows[0];
+  if (
+    existing &&
+    (existing.asset_id !== output.assetId ||
+      existing.owner_id !== row.owner_id ||
+      existing.raw_key !== output.key ||
+      existing.content_type !== output.contentType ||
+      Number(existing.size_bytes) !== output.sizeBytes ||
+      existing.source_etag !== output.etag ||
+      existing.sha256 !== output.sha256 ||
+      existing.width !== output.width ||
+      existing.height !== output.height ||
+      Number(existing.duration_ms) !== output.durationMs ||
+      existing.has_audio !== output.hasAudio)
+  )
+    throw new Error('VIDEO_RESULT_CONFLICT');
+  if (!existing) {
+    await client.query(
+      `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at,staging_deleted_at,asset_kind,source_etag)
+       VALUES($1,$2,$3,$4,$5,NULL,$6,'ready',now(),now(),'derived',$7)`,
+      [
+        output.assetId,
+        row.owner_id,
+        'video-' + output.index + '.mp4',
+        output.contentType,
+        output.sizeBytes,
+        output.key,
+        output.etag,
+      ],
+    );
+    await client.query(
+      `INSERT INTO mio_video_outputs(job_id,output_index,asset_id,phase,content_type,size_bytes,sha256,width,height,duration_ms,has_audio)
+       VALUES($1,$2,$3,'registered',$4,$5,$6,$7,$8,$9,$10)`,
+      [
+        row.id,
+        output.index,
+        output.assetId,
+        output.contentType,
+        output.sizeBytes,
+        output.sha256,
+        output.width,
+        output.height,
+        output.durationMs,
+        output.hasAudio,
+      ],
+    );
+  }
+  await recordAssetIntegrities(client, [
+    {
+      ownerId: row.owner_id,
+      assetId: output.assetId,
+      objectKey: output.key,
+      contentType: output.contentType,
+      sizeBytes: output.sizeBytes,
+      sha256: output.sha256,
+    },
+  ]);
+  const date = new Date(epochMs());
+  const displayName = await generatedDisplayName(
+    client,
+    row.command.request.parameters.prompt,
+    '视频',
+    'mp4',
+    date,
+  );
+  await registerLibraryOutput(client, {
+    ownerId: row.owner_id,
+    sourceKind: 'video',
+    businessTaskId: row.id,
+    outputIndex: output.index,
+    assetId: output.assetId,
+    completedAt: existing ? null : date,
+    displayName,
+    mediaType: 'video',
+    sourceSnapshot: { sourceName: '视频生成' },
+  });
+}
 
 /** One session lock owns restart reconciliation; each operation also checks its claim. */
 export class VideoExecutionStore {
@@ -228,12 +333,40 @@ export class VideoExecutionStore {
         WHERE job_id=$1 AND claim_id=$2 RETURNING job_id`,
         [row.id, row.claim_id],
       );
-      if (changed.rowCount)
+      if (changed.rowCount) {
         await client.query(
-          `UPDATE mio_video_jobs SET state=$2,error_code=$3,
+          `UPDATE mio_video_jobs SET state=CASE WHEN $2='materialization_failed' AND EXISTS
+          (SELECT 1 FROM mio_video_outputs WHERE job_id=$1 AND phase='registered') THEN 'partial' ELSE $2 END,error_code=$3,
         completed_at=now(),updated_at=now() WHERE id=$1`,
           [row.id, state, code],
         );
+        if (
+          (state === 'rejected' || state === 'failed' || state === 'cancelled') &&
+          code !== 'VIDEO_QUERY_LIMIT'
+        )
+          await client.query(
+            "DELETE FROM mio_library_references WHERE owner_id=$1 AND consumer_kind='video-generation-task' AND resource_id=$2",
+            [row.owner_id, row.id],
+          );
+      }
+    });
+  }
+
+  async registerOutput(row: VideoExecution, output: VideoMaterializedOutput): Promise<boolean> {
+    return transaction(this.pool, async (client) => {
+      const locked = await client.query(
+        "SELECT job_id FROM mio_video_executions WHERE job_id=$1 AND claim_id=$2 AND phase='materializing' FOR UPDATE",
+        [row.id, row.claim_id],
+      );
+      if (!locked.rowCount) return false;
+      if (
+        !Number.isInteger(output.index) ||
+        output.index < 0 ||
+        output.index >= (row.checkpoint?.videos.length ?? 0)
+      )
+        throw new Error('VIDEO_RESULT_INVALID');
+      await saveVideoOutput(client, row, output);
+      return true;
     });
   }
 
@@ -255,40 +388,7 @@ export class VideoExecutionStore {
         )
       )
         throw new Error('VIDEO_RESULT_INVALID');
-      for (const output of outputs) {
-        await client.query(
-          `INSERT INTO mio_assets
-          (id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,
-           expires_at,staging_deleted_at,asset_kind,source_etag)
-          VALUES($1,$2,$3,$4,$5,NULL,$6,'ready',now(),now(),'derived',$7)`,
-          [
-            output.assetId,
-            row.owner_id,
-            'video-' + output.index + '.mp4',
-            output.contentType,
-            output.sizeBytes,
-            output.key,
-            output.etag,
-          ],
-        );
-        await client.query(
-          `INSERT INTO mio_video_outputs
-          (job_id,output_index,asset_id,phase,content_type,size_bytes,sha256,width,height,duration_ms,has_audio)
-          VALUES($1,$2,$3,'registered',$4,$5,$6,$7,$8,$9,$10)`,
-          [
-            row.id,
-            output.index,
-            output.assetId,
-            output.contentType,
-            output.sizeBytes,
-            output.sha256,
-            output.width,
-            output.height,
-            output.durationMs,
-            output.hasAudio,
-          ],
-        );
-      }
+      for (const output of outputs) await saveVideoOutput(client, row, output);
       await client.query(
         `UPDATE mio_video_executions SET phase='done',claim_id=NULL,
         snapshot='{}'::jsonb,next_query_at=NULL,updated_at=now() WHERE job_id=$1`,
@@ -298,6 +398,10 @@ export class VideoExecutionStore {
         `UPDATE mio_video_jobs SET state='completed',error_code=NULL,
         completed_at=now(),updated_at=now() WHERE id=$1`,
         [row.id],
+      );
+      await client.query(
+        "DELETE FROM mio_library_references WHERE owner_id=$1 AND consumer_kind='video-generation-task' AND resource_id=$2",
+        [row.owner_id, row.id],
       );
       return true;
     });

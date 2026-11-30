@@ -20,6 +20,7 @@ import { createComputeOpsHandler } from '../../src/compute/ops-http.ts';
 import { computeSchemaSQL } from '../../src/compute/schema.ts';
 import { conversationSchemaSQL } from '../../src/conversations/schema.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
+import { assetLibrarySchemaSQL } from '../../src/asset-library/schema.ts';
 import {
   probeRabbitmqMetrics,
   readRabbitmqMonitorConfig,
@@ -98,6 +99,7 @@ beforeAll(async () => {
   await pool.query(assetSchemaSQL);
   await pool.query(computeSchemaSQL);
   await pool.query(generationSchemaSQL);
+  await pool.query(assetLibrarySchemaSQL);
   await checkAdminSchema(pool);
 
   server = createServer();

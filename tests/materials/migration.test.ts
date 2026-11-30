@@ -5,6 +5,7 @@ import { expect, it, onTestFinished } from 'vitest';
 import { authDatabase } from '../support/auth-database.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { materialSchemaSQL, checkMaterialSchema } from '../../src/materials/schema.ts';
+import { assetLibrarySchemaSQL } from '../../src/asset-library/schema.ts';
 import { createMaterialStore } from '../../src/materials/store.ts';
 import { readMaterialConfig } from '../../src/materials/config.ts';
 
@@ -54,6 +55,7 @@ it('previews without writes, migrates explicitly and idempotently without modify
     (await pool.query("SELECT to_regclass('mio_material_groups') AS value")).rows[0].value,
   ).toBeNull();
   await pool.query(materialSchemaSQL);
+  await pool.query(assetLibrarySchemaSQL);
   const legacyStore = await createMaterialStore(db.url);
   await legacyStore.close();
   expect(

@@ -12,6 +12,7 @@ import { Pool } from 'pg';
 import { readLocalEnvironment } from '../../scripts/service/local-environment.ts';
 import { readAssetDatabaseURL } from '../../src/assets/config.ts';
 import { materialSchemaSQL, checkMaterialSchema } from '../../src/materials/schema.ts';
+import { assetLibrarySchemaSQL } from '../../src/asset-library/schema.ts';
 import * as Mio from '../../src/plugin.ts';
 import type { GroupView, OperationView } from '../../src/materials/contracts.ts';
 import { observeMaterialLiveResponse } from './live-response-audit.ts';
@@ -115,6 +116,7 @@ try {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    await client.query(assetLibrarySchemaSQL);
     await client.query(materialSchemaSQL);
     await checkMaterialSchema(client);
     await client.query('COMMIT');

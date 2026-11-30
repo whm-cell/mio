@@ -13,12 +13,18 @@ export interface AssetPrincipal {
 export interface AssetObjectStore {
   uploadUrl(key: string, size: number, acl?: 'private'): string;
   downloadUrl(key: string): string;
+  downloadTicket?(
+    key: string,
+    filename: string,
+    contentType: string,
+  ): { downloadUrl: string; expiresAt: string };
   audioPlaybackUrl?(key: string, contentType: string): string;
   hlsSegmentUrl?(key: string, expiresIn: number): string;
   materialUrl?(key: string): string;
   head(key: string): Promise<{ size: number; etag: string; sha256?: string }>;
   readImage?(key: string, etag: string, size: number, signal: AbortSignal): Promise<Uint8Array>;
   readMedia?(key: string, etag: string, size: number, signal: AbortSignal): Promise<Uint8Array>;
+  readSha256?(key: string, etag: string, size: number, signal: AbortSignal): Promise<string>;
   putImage?(
     key: string,
     bytes: Uint8Array,
@@ -60,7 +66,8 @@ export type AssetErrorCode =
   | 'ASSET_SIZE_MISMATCH'
   | 'ASSET_SOURCE_CHANGED'
   | 'ASSET_BUSY'
-  | 'ASSET_FINALIZE_SUPERSEDED';
+  | 'ASSET_FINALIZE_SUPERSEDED'
+  | 'ASSET_UPLOAD_SCOPE_REQUIRED';
 
 export interface VisionSource {
   readonly assetId: string;

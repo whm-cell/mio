@@ -17,6 +17,7 @@ import { createAuthHandler } from '../../src/auth/http.ts';
 import type { AvatarAssetStatus } from '../../src/auth/http.ts';
 import { createAuthentication } from '../../src/auth/service.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
+import { assetLibrarySchemaSQL } from '../../src/asset-library/schema.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
 import * as Mio from '../../src/plugin.ts';
 import { authDatabase } from '../support/auth-database.ts';
@@ -722,6 +723,7 @@ it('migrates an existing populated auth user table cleanly and wires /api/v1/me/
     // 4. Reload plugin with assets enabled and exercise the real plugin verifyAvatarAsset wiring.
     await mounted.dispose();
     await upgradePool.query(assetSchemaSQL);
+    await upgradePool.query(assetLibrarySchemaSQL);
     const readyImg = randomUUID();
     const pendingImg = randomUUID();
     const readyVideo = randomUUID();
@@ -775,6 +777,20 @@ it('migrates an existing populated auth user table cleanly and wires /api/v1/me/
     const savedAvatar = await patchAvatar(readyImg);
     expect(savedAvatar.status).toBe(200);
     expect(await savedAvatar.json()).toMatchObject({ avatarAssetId: readyImg });
+    const avatarHolds = () =>
+      upgradePool.query(
+        `SELECT asset_id,resource_id,position_key FROM mio_library_references
+         WHERE owner_id=$1 AND consumer_kind='profile-avatar'`,
+        [profile.userId],
+      );
+    expect((await avatarHolds()).rows).toEqual([
+      { asset_id: readyImg, resource_id: profile.userId, position_key: readyImg },
+    ]);
+    expect((await patchAvatar(readyImg)).status).toBe(200);
+    expect((await patchAvatar(null)).status).toBe(200);
+    expect((await avatarHolds()).rows).toEqual([
+      { asset_id: readyImg, resource_id: profile.userId, position_key: readyImg },
+    ]);
   } finally {
     vi.unstubAllEnvs();
     if (ctx) await ctx.fiber.dispose();

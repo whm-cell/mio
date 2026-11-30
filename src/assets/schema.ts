@@ -14,6 +14,15 @@ CREATE TABLE IF NOT EXISTS mio_assets (
 );
 CREATE INDEX IF NOT EXISTS mio_assets_cleanup ON mio_assets(expires_at)
   WHERE staging_deleted_at IS NULL;
+-- Only server-created raw uploads receive this origin; existing ready assets are never backfilled.
+CREATE TABLE IF NOT EXISTS mio_asset_direct_uploads (
+  asset_id uuid PRIMARY KEY REFERENCES mio_assets(id), owner_id text NOT NULL
+);
+-- Persist upload ownership so disabling a feature cannot bypass its confirmation policy.
+CREATE TABLE IF NOT EXISTS mio_asset_upload_policies (
+  asset_id uuid PRIMARY KEY REFERENCES mio_assets(id),
+  purpose text NOT NULL CHECK(purpose='personal-library')
+);
 CREATE TABLE IF NOT EXISTS mio_asset_derivative_intents (
   asset_id uuid NOT NULL REFERENCES mio_assets(id), owner_id text NOT NULL,
   profile text NOT NULL CHECK (profile='ordinary'),
@@ -26,6 +35,8 @@ CREATE INDEX IF NOT EXISTS mio_asset_derivatives_due
   WHERE job_id IS NULL AND error_code IS NULL;`;
 
 export async function checkAssetSchema(database: Pick<Pool, 'query'>): Promise<void> {
+  await database.query('SELECT asset_id,owner_id FROM mio_asset_direct_uploads LIMIT 0');
+  await database.query('SELECT asset_id,purpose FROM mio_asset_upload_policies LIMIT 0');
   const result = await database.query(
     'SELECT id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,lease_id,lease_until,created_at,expires_at,staging_deleted_at FROM mio_assets LIMIT 0',
   );

@@ -14,6 +14,8 @@
 
 `pnpm providers:migrate` 展示 SQL；`pnpm providers:migrate --apply` 在一个事务内升级并检查。停止旧实例并按库责任备份后执行，启动只读检查，不自动迁移或联网。不兼容结构、约束冲突及迁移失败须核对原数据；失败事务不留下半套可运行结构，不承诺自动降级。
 
+该迁移也创建音频历史投递记录，并为已有 ready 标准配音记录幂等补建待投递意图；音频服务运行时在媒体数据库登记历史后确认投递。媒体数据库需先执行资产库扩展迁移，未确认投递的成品在物理 GC 设计中必须继续受保护。
+
 现行表为 configs、models、model_preferences、model_routes、model_verifications、catalog_models、model_route_revisions，均以 `mio_provider_` 为前缀。配置保存 owner、当前密文、凭据版本、最近成功目录和最近尝试；模型保存精确 raw ID、稳定 UUID、来源与成员状态；`catalog_models` 按 `(provider_type, raw_model_id)` 保存受控平台模型主表（展示标签、厂商、分类、描述、普通用户可见开关 `user_visible`、隐藏型号补录开关 `allow_undiscovered`、调用备注 `call_notes` 与来源 `origin_source`），当启用管理后台（`MIO_ADMIN_ENABLED=true`）或显式设置 `MIO_PROVIDERS_CATALOG_WHITELIST=true` 时开启平台目录白名单总控——普通用户仅可见并可调用 `catalog_models` 中已登记且 `user_visible=true` 的型号，后台未导入或已删除型号一律隐藏并以 `409 MODEL_HIDDEN` 阻断；`model_routes` 按 `(provider_type, raw_model_id, operation)` 保存受控平台级原厂协议路由目录（`vendor`、`driver`、相对端点、参数规格、默认项、输出规格与依据来源），不绑定具体用户且绝不创造用户目录成员；`model_route_revisions` 只追加记录每次平台路由新增、变更、启停、删除与回滚的前后快照、声明版本及操作来源；`model_verifications` 按 `(provider_id, model_key, operation)` 独立持久化每用户实际运行验证元组；偏好以配置/模型/usage 为键，并用部分唯一索引限制每用途一个默认。models、catalog_models 与 routes 的 raw ID 比较统一使用 C collation，偏好与用户验证均通过复合外键核对配置归属。若本地旧库存在历史 `mio_provider_model_adaptations` 表，迁移先在存在匹配已启用平台路由时将已验证记录（剥离旧 `adaptationOrigin`）幂等回填至 `model_verifications`，随后删除该历史表；若存在历史 `mio_provider_model_policies` 表，迁移先将其策略行幂等回填至 `catalog_models`（保留已有主表记录），随后删除该历史表；`mio_provider_models` 同步幂等移除已废弃的 `classification` 与 `classification_source` 列，C 端分类与来源由生效路由与 `catalog_models` 统一派生。
 
 模型表可空保存用户名称和描述覆盖，分别最多 100、500 个 Unicode 字符；显式迁移为已有四表结构增列及长度约束，启动只读核查列与约束。旧行保持空覆盖，原身份、元数据、偏好及未知发现时间不变。刷新、凭据轮换和重启保留覆盖；显示回退及修改规则见[模型 HTTP 契约](apis/providers.md#get-apiv1providersonelinkmodels)。
@@ -128,6 +130,8 @@ pnpm audio:voices:import --owner-id <id> --model-ref <ref> --voice-id <id> --nam
 ```
 
 登记限定为本人配置、一个上游音色和已发现的 TTS 模型。同身份重放保留 `voiceRef`、收藏和试听。换 Key 后保留目录条目和收藏，重新发现且路由仍启用时恢复相应系统音色的使用资格。复刻音色需属于本人有效凭据或已有的当前目录快照。用户刷新只读取本地音色。
+
+试听写入前须完成资产及资产扩展迁移（`pnpm assets:migrate --apply`、`pnpm asset-library:migrate --apply`），写入只检查已有表，不自动迁移。原件登记与按真实 `voiceRef` 的 `voice-preview` 持有在同一资产库事务提交；多个音色共享同一原件时各自独立持有，已有绑定重跑也会补齐持有。音色库提交失败保留原件及保守持有；存量与孤立持有仍须对账。
 
 有授权试听文件时，使用 `pnpm audio:previews:import --stage --source-manifest <file> --source-directory <dir>` 准备清单与 MP3 文件，再用 `pnpm audio:previews:import --owner-id <id> --model-id <exact-id>` 查看计划。核对后加 `--apply`，脚本复用私有资产登记并绑定对应音色。试听资产按本人配置和文件摘要使用固定文件名。重跑可补齐已登记资产但绑定失败的步骤。复用旧试听前须核对本人音色绑定、资产所有者、就绪状态、对象标识、大小、类型、ETag 和内容摘要，并确认该 COS 对象的 ACL 为私有。无法确认时保留已有绑定或待绑定的资产记录，通过复跑继续恢复。[音频 API](apis/audio.md)
 

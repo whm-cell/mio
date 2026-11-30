@@ -95,6 +95,14 @@ it('registers one owned ready immutable original, persists summaries but no sign
     material: { state: 'processing', sourceAssetId: asset.id, pollAfterMs: 4000 },
   });
   const id = result.material!.materialId;
+  expect(
+    (
+      await f.pool.query(
+        'SELECT asset_id,resource_id FROM mio_library_references WHERE owner_id=$1 AND consumer_kind=$2',
+        [f.actor.userId, 'material'],
+      )
+    ).rows,
+  ).toEqual([{ asset_id: asset.id, resource_id: id }]);
   const row = await f.store.ownedMaterial(f.actor.userId, id);
   expect(row.raw_snapshot).toMatchObject({
     version: 1,
@@ -138,6 +146,106 @@ it('registers one owned ready immutable original, persists summaries but no sign
     f.transport.mock.calls.filter(([url]) => String(url).includes('Action=CreateAsset&')),
   ).toHaveLength(1);
   expect(f.objects.delete).not.toHaveBeenCalled();
+});
+
+it('releases a locally deleted material reference without deleting its source', async () => {
+  const f = await fixture();
+  const group = await f.create();
+  const asset = await f.asset();
+  const result = await f.service.register(
+    f.actor,
+    group.groupId,
+    randomUUID(),
+    asset.id,
+    'Portrait',
+  );
+  const id = result.material!.materialId;
+  const row = await f.store.ownedMaterial(f.actor.userId, id);
+  await f.service.remove(f.actor, 'material', id, randomUUID(), row.revision, 'local');
+  expect(
+    (await f.pool.query('SELECT id FROM mio_library_references WHERE resource_id=$1', [id]))
+      .rowCount,
+  ).toBe(0);
+  expect((await f.pool.query('SELECT id FROM mio_assets WHERE id=$1', [asset.id])).rowCount).toBe(
+    1,
+  );
+});
+
+it('keeps the source reference while upstream deletion is unknown, then releases after confirmation', async () => {
+  const f = await fixture();
+  const group = await f.create();
+  const asset = await f.asset();
+  const result = await f.service.register(
+    f.actor,
+    group.groupId,
+    randomUUID(),
+    asset.id,
+    'Portrait',
+  );
+  const id = result.material!.materialId;
+  const row = await f.store.ownedMaterial(f.actor.userId, id);
+  f.override(async (action) => {
+    if (action === 'DeleteAsset') throw new Error('RESULT_UNKNOWN');
+  });
+  const deletion = await f.service.remove(
+    f.actor,
+    'material',
+    id,
+    randomUUID(),
+    row.revision,
+    'upstream',
+  );
+  if (!('operation' in deletion)) throw new Error('EXPECTED_OPERATION');
+  expect(deletion.operation.state).toBe('unknown');
+  expect(
+    (await f.pool.query('SELECT id FROM mio_library_references WHERE resource_id=$1', [id]))
+      .rowCount,
+  ).toBe(1);
+  f.override(undefined);
+  f.items.delete(row.upstream_asset_id!);
+  expect((await f.service.operation(f.actor, deletion.operation.operationId)).state).toBe(
+    'succeeded',
+  );
+  expect(
+    (await f.pool.query('SELECT id FROM mio_library_references WHERE resource_id=$1', [id]))
+      .rowCount,
+  ).toBe(0);
+  expect((await f.pool.query('SELECT id FROM mio_assets WHERE id=$1', [asset.id])).rowCount).toBe(
+    1,
+  );
+});
+
+it('releases only member references when a group is confirmed deleted upstream', async () => {
+  const f = await fixture();
+  const group = await f.create();
+  const otherGroup = await f.create('Other');
+  const asset = await f.asset();
+  const member = await f.service.register(f.actor, group.groupId, randomUUID(), asset.id, 'First');
+  const other = await f.service.register(
+    f.actor,
+    otherGroup.groupId,
+    randomUUID(),
+    asset.id,
+    'Second',
+  );
+  const currentGroup = await f.store.ownedGroup(f.actor.userId, group.groupId);
+  const deletion = await f.service.remove(
+    f.actor,
+    'group',
+    group.groupId,
+    randomUUID(),
+    currentGroup.revision,
+    'upstream',
+    true,
+  );
+  if (!('operation' in deletion)) throw new Error('EXPECTED_OPERATION');
+  expect(deletion.operation.state).toBe('succeeded');
+  const references = await f.pool.query(
+    'SELECT resource_id FROM mio_library_references WHERE asset_id=$1',
+    [asset.id],
+  );
+  expect(references.rows).toEqual([{ resource_id: other.material!.materialId }]);
+  expect(references.rows[0].resource_id).not.toBe(member.material!.materialId);
 });
 
 it('admits one registration before source reads, rejecting parallel requests without allocating or queueing source bytes', async () => {
@@ -276,6 +384,13 @@ it('recovers known registration identity across restart with exact GetAsset and 
   const known = await f.service.register(f.actor, group.groupId, randomUUID(), asset.id);
   expect(known.operation.state).toBe('unknown');
   const original = await f.store.operation(f.actor.userId, known.operation.operationId);
+  expect(
+    (
+      await f.pool.query('SELECT asset_id FROM mio_library_references WHERE resource_id=$1', [
+        original.target_material_id,
+      ])
+    ).rows,
+  ).toEqual([{ asset_id: asset.id }]);
   expect(original.protocol_snapshot).toMatchObject({
     upstreamId: expect.stringMatching(/^asset-/),
     upstreamGroupId: group.upstreamId,
@@ -307,6 +422,14 @@ it('recovers known registration identity across restart with exact GetAsset and 
   });
   const unknown = await f.service.register(f.actor, group.groupId, randomUUID(), asset.id);
   expect(unknown.operation.state).toBe('unknown');
+  const unknownRow = await f.store.operation(f.actor.userId, unknown.operation.operationId);
+  expect(
+    (
+      await f.pool.query('SELECT asset_id FROM mio_library_references WHERE resource_id=$1', [
+        unknownRow.target_material_id,
+      ])
+    ).rows,
+  ).toEqual([{ asset_id: asset.id }]);
   const calls = f.transport.mock.calls.length;
   expect(await f.service.operation(f.actor, unknown.operation.operationId)).toHaveProperty(
     'state',

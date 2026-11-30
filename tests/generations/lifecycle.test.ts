@@ -1,5 +1,5 @@
 import { sha256Utf8 } from '@mio/foundation/hash';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readdir, readFile } from 'node:fs/promises';
 import * as fs from 'node:fs/promises';
@@ -15,6 +15,59 @@ import { createGenerationHandler } from '../../src/generations/http.ts';
 import type { GenerationTransports } from '../../src/generations/runner.ts';
 import { generationFixture } from './fixture.ts';
 import { GenerationFiles } from '../../src/generations/files.ts';
+import { listHistory } from '../../src/asset-library/history.ts';
+
+it('holds image and mask positions through uncertainty and releases only confirmed outcomes', async () => {
+  const f = await generationFixture();
+  try {
+    const source = await f.addImageSource();
+    const options = {
+      operation: 'edit' as const,
+      imageAssetId: source.assetId,
+      maskAssetId: source.assetId,
+    };
+    const requestId = randomUUID();
+    const unknown = await f.admit(requestId, 'uncertain', options);
+    expect((await f.admit(requestId, 'uncertain', options)).jobId).toBe(unknown.jobId);
+    const refs = async (jobId: string) =>
+      (
+        await f.pool.query(
+          "SELECT position_key FROM mio_library_references WHERE consumer_kind='image-generation-task' AND resource_id=$1 ORDER BY position_key",
+          [jobId],
+        )
+      ).rows;
+    expect(await refs(unknown.jobId)).toEqual([
+      { position_key: 'image:0' },
+      { position_key: 'mask' },
+    ]);
+    const first = (await f.store.claim())!;
+    await f.store.terminal(first, 'unknown', 'IMAGE_SUBMISSION_UNKNOWN');
+    expect(await refs(unknown.jobId)).toHaveLength(2);
+    const rejected = await f.admit(randomUUID(), 'rejected', options);
+    const second = (await f.store.claim())!;
+    await f.store.terminal(second, 'rejected', 'IMAGE_INPUT_INVALID');
+    expect(await refs(rejected.jobId)).toHaveLength(0);
+    expect(await refs(unknown.jobId)).toHaveLength(2);
+    const queryUnknown = await f.admit(randomUUID(), 'query uncertain', options);
+    await f.pool.query("UPDATE mio_image_jobs SET upstream_task_id='remote-task' WHERE id=$1", [
+      queryUnknown.jobId,
+    ]);
+    const queried = (await f.store.claim())!;
+    await f.store.terminal(queried, 'failed', 'IMAGE_QUERY_UNKNOWN');
+    expect(await refs(queryUnknown.jobId)).toHaveLength(2);
+    const completed = await f.admit(randomUUID(), 'completed', options);
+    const service = await f.start();
+    await vi.waitFor(
+      async () =>
+        expect((await service.getImage(f.actor, completed.jobId)).status).toBe('completed'),
+      { timeout: 6000 },
+    );
+    expect(await refs(completed.jobId)).toHaveLength(0);
+    expect(await refs(unknown.jobId)).toHaveLength(2);
+  } finally {
+    await f.close();
+  }
+});
 
 it.each(['before-delete', 'after-first-delete'] as const)(
   'cleans confirmed completed files after restart when cleanup failed %s',
@@ -221,6 +274,23 @@ it('keeps image HTTP ownership, idempotency, output order and derived-image edit
     const form = f.transport.mock.calls[1]![1]!.body as FormData;
     expect(form).toBeInstanceOf(FormData);
     expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(f.bytes);
+    const history = await listHistory(
+      f.pool,
+      'history-test-secret',
+      f.actor.userId,
+      { mediaType: 'image', limit: 30 },
+      f.objects,
+    );
+    expect(history.items).toHaveLength(3);
+    expect(history.items.map((item) => item.source)).toEqual([
+      { sourceName: '图片编辑' },
+      { sourceName: '图片生成' },
+      { sourceName: '图片生成' },
+    ]);
+    expect(new Set(history.items.map((item) => item.assetId))).toEqual(
+      new Set([...complete.assetIds, ...(await service.getImage(f.actor, edited.jobId)).assetIds]),
+    );
+    expect(history.items.every((item) => item.original.downloadUrl !== null)).toBe(true);
     expect(
       (await readdir(join(f.directory, job.jobId))).filter((name) => name.endsWith('.png')),
     ).toEqual([]);
@@ -725,6 +795,7 @@ it.each(['404', 'sha256', 'etag'] as const)(
       );
       expect((await ready()).rows).toEqual([]);
       expect((await restarted.getImage(f.actor, job.jobId)).outputs).toEqual([]);
+      expect((await f.pool.query('SELECT 1 FROM mio_library_asset_integrity')).rowCount).toBe(0);
       const exhausted = (await f.files.load(job.jobId, command.messageId, 1))!.checkpoint;
       expect(exhausted.attempts).toBe(3);
       expect(exhausted.outputs[0]).toEqual(output);
@@ -740,6 +811,17 @@ it.each(['404', 'sha256', 'etag'] as const)(
       const recovered = await restarted.getImage(f.actor, job.jobId);
       expect(recovered.outputs.map((item) => item.index)).toEqual([0]);
       expect((await ready()).rows).toEqual([{ id: recovered.assetIds[0], raw_key: output.key }]);
+      expect((await f.pool.query('SELECT * FROM mio_library_asset_integrity')).rows).toEqual([
+        {
+          asset_id: recovered.assetIds[0],
+          owner_id: f.actor.userId,
+          object_key: output.key,
+          content_type: output.contentType,
+          size_bytes: String(output.sizeBytes),
+          sha256: createHash('sha256').update(f.bytes).digest('hex'),
+          verified_at: expect.any(Date),
+        },
+      ]);
       expect(f.objects.putImage).toHaveBeenCalledTimes(1);
       expect(f.transport).toHaveBeenCalledTimes(1);
     } finally {
@@ -960,6 +1042,7 @@ it('retains a committed output while a recovered second output fails HEAD', asyn
   const accept = vi.spyOn(f.store, 'acceptOutputs');
   const release = Promise.withResolvers<void>();
   let rejectSecond = true;
+  let conflictRolledBack = false;
   f.objects.putImage = vi.fn<typeof put>(async (...args) => {
     if (rejectSecond && args[0].includes('/images/1-'))
       throw new Error('second output unavailable');
@@ -980,6 +1063,29 @@ it('retains a committed output while a recovered second output fails HEAD', asyn
     );
     const partial = await f.service.getImage(f.actor, job.jobId);
     expect(partial.outputs.map((output) => output.index)).toEqual([0]);
+    const firstIntegrity = await f.pool.query('SELECT * FROM mio_library_asset_integrity');
+    const firstObject = [...f.stored.entries()][0]!;
+    expect(firstIntegrity.rows).toEqual([
+      {
+        asset_id: partial.assetIds[0],
+        owner_id: f.actor.userId,
+        object_key: firstObject[0],
+        content_type: 'image/png',
+        size_bytes: String(firstObject[1].bytes.length),
+        sha256: createHash('sha256').update(firstObject[1].bytes).digest('hex'),
+        verified_at: expect.any(Date),
+      },
+    ]);
+    const firstHistory = await f.pool.query(
+      `SELECT h.id,h.asset_id,h.completed_at,h.display_name,h.source_snapshot FROM mio_library_history h
+       JOIN mio_library_outputs o ON o.id=h.output_id WHERE o.business_task_id=$1`,
+      [job.jobId],
+    );
+    expect(firstHistory.rows).toHaveLength(1);
+    expect(firstHistory.rows[0]).toMatchObject({ asset_id: partial.assetIds[0] });
+    expect(firstHistory.rows[0].source_snapshot).toEqual({ sourceName: '图片生成' });
+    expect(firstHistory.rows[0].completed_at).toBeInstanceOf(Date);
+    expect(firstHistory.rows[0].display_name).toMatch(/^part_\d{8}_\d+\.png$/);
     accept.mockClear().mockImplementationOnce(async () => {
       await release.promise;
       throw new Error('PG unavailable after second object receipt');
@@ -1019,14 +1125,68 @@ it('retains a committed output while a recovered second output fails HEAD', asyn
     ).toEqual([{ id: partial.assetIds[0], raw_key: first.key }]);
 
     f.stored.set(second.key, original);
+    const acceptOutputs = f.store.acceptOutputs.bind(f.store);
+    vi.spyOn(f.store, 'acceptOutputs').mockImplementationOnce(async (row, outputs, state, ref) => {
+      await expect(
+        acceptOutputs(
+          row,
+          [{ ...outputs[0]!, sha256: '0'.repeat(64) }, ...outputs.slice(1)],
+          state,
+          ref,
+        ),
+      ).rejects.toThrow('LIBRARY_INTEGRITY_CONFLICT');
+      expect((await f.pool.query('SELECT * FROM mio_library_asset_integrity')).rows).toEqual(
+        firstIntegrity.rows,
+      );
+      expect(
+        (await f.pool.query('SELECT asset_id FROM mio_image_outputs WHERE job_id=$1', [job.jobId]))
+          .rows,
+      ).toEqual([{ asset_id: partial.assetIds[0] }]);
+      expect(
+        (
+          await f.pool.query("SELECT id FROM mio_assets WHERE owner_id=$1 AND state='ready'", [
+            f.actor.userId,
+          ])
+        ).rows,
+      ).toEqual([{ id: partial.assetIds[0] }]);
+      expect((await f.pool.query('SELECT id FROM mio_library_history')).rows).toEqual([
+        { id: firstHistory.rows[0].id },
+      ]);
+      conflictRolledBack = true;
+      return acceptOutputs(row, outputs, state, ref);
+    });
     await f.service.recoverImage(f.actor, job.jobId);
     await vi.waitFor(
       async () => expect((await f.service.getImage(f.actor, job.jobId)).status).toBe('completed'),
       { timeout: 6000 },
     );
     const result = await f.service.getImage(f.actor, job.jobId);
+    expect(conflictRolledBack).toBe(true);
     expect(result.outputs.map((output) => output.index)).toEqual([0, 1]);
     expect(result.assetIds[0]).toBe(partial.assetIds[0]);
+    const finalIntegrity = await f.pool.query(
+      'SELECT * FROM mio_library_asset_integrity ORDER BY object_key',
+    );
+    expect(finalIntegrity.rows).toEqual([
+      firstIntegrity.rows[0],
+      {
+        asset_id: result.assetIds[1],
+        owner_id: f.actor.userId,
+        object_key: second.key,
+        content_type: second.contentType,
+        size_bytes: String(second.sizeBytes),
+        sha256: second.sha256,
+        verified_at: expect.any(Date),
+      },
+    ]);
+    const finalHistory = await f.pool.query(
+      `SELECT h.id,h.asset_id,h.completed_at,h.display_name,h.source_snapshot FROM mio_library_history h JOIN mio_library_outputs o ON o.id=h.output_id
+       WHERE o.business_task_id=$1 ORDER BY o.output_index`,
+      [job.jobId],
+    );
+    expect(finalHistory.rows).toHaveLength(2);
+    expect(finalHistory.rows[0]).toEqual(firstHistory.rows[0]);
+    expect(finalHistory.rows[1]).toMatchObject({ asset_id: result.assetIds[1] });
     expect(f.objects.putImage).toHaveBeenCalledTimes(putCount);
     expect(f.transport).toHaveBeenCalledTimes(1);
     expect(f.stored.size).toBe(2);

@@ -56,6 +56,10 @@
     "conversations:migrate": "node scripts/service/migrate-conversations.ts",
     "materials:migrate": "node scripts/service/migrate-materials.ts",
     "assets:migrate": "node scripts/service/migrate-assets.ts",
+    "asset-library:migrate": "node scripts/service/migrate-asset-library.ts",
+    "canvas:migrate": "node scripts/service/migrate-canvas.ts",
+    "asset-integrity:verify": "node scripts/service/verify-asset-integrity.ts",
+    "material-references:backfill": "node scripts/service/backfill-material-references.ts",
     "audio:voices:import": "node --env-file-if-exists=.env scripts/service/import-system-voice.ts",
     "audio:previews:import": "node --env-file-if-exists=.env scripts/service/import-voice-previews.ts",
     "compute:migrate": "node scripts/service/migrate-compute.ts",
@@ -94,7 +98,15 @@
     "check:static": "pnpm check:static:base && pnpm build",
     "check": "node scripts/harness/validation-entry.ts check && pnpm check:static:base && pnpm test && pnpm build && pnpm test:smoke",
     "generations:migrate": "node scripts/service/migrate-generations.ts",
-    "generations:preflight": "node scripts/service/generation-cutover.ts"
+    "generations:preflight": "node scripts/service/generation-cutover.ts",
+    "compute-references:backfill": "node scripts/service/backfill-compute-references.ts",
+    "generation-references:backfill": "node scripts/service/backfill-generation-references.ts",
+    "conversation-references:backfill": "node scripts/service/backfill-conversation-references.ts",
+    "audio-references:backfill": "node scripts/service/backfill-audio-references.ts",
+    "avatar-references:backfill": "node scripts/service/backfill-avatar-references.ts",
+    "media-dependencies:backfill": "node scripts/service/backfill-media-dependencies.ts",
+    "personal-library:migrate": "node scripts/service/migrate-personal-library.ts",
+    "asset-references:audit": "node scripts/service/audit-asset-references.ts"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "4.1.0"

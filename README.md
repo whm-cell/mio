@@ -2,7 +2,11 @@
 
 本仓库是独立的后端 TypeScript 插件服务，由官方 DeepSeek Harness Profile 启动，不包含前端 UI。提供基础 HTTP、账号认证及全部拒绝的工具策略；[本地对话服务](docs/conversations.md)包括用户归属、BYOK 文本、多轮、原生内容持久化、历史、SSE 与取消。实际接受范围与限制见[成果入口](docs/tasks/conversation-service/complete/report.md)，开发安排见[对话 PRD](docs/tasks/conversation-service/prd.md)。项目和画布工作流尚未实现；图片生成与恢复由 A 独立承接，范围与真实接受见[图片需求与成果](docs/tasks/onelink-image-generation/prd.md)及下文配置。认证边界见[认证底座](docs/auth.md)，内核边界见 [DSH 契约](docs/integrations/dsh.md)。
 
-用户资产入口按[资产 API](docs/apis/assets.md)和[私有 COS 契约](docs/integrations/cos.md)配置独立媒体数据库与桶；显式执行 `pnpm assets:migrate --apply` 后启用。当前开发与真实云验收状态以[任务资料](docs/tasks/compute-service/prd.md)及实际证据为准，不能据此推断转码链路已完成。
+用户资产入口按[资产 API](docs/apis/assets.md)和[私有 COS 契约](docs/integrations/cos.md)配置独立媒体数据库与桶；显式执行 `pnpm assets:migrate --apply` 和 `pnpm asset-library:migrate --apply` 后启用。当前开发与真实云验收状态以[任务资料](docs/tasks/compute-service/prd.md)及实际证据为准，不能据此推断转码链路已完成。
+
+已有历史回收批次可按[列表与恢复契约](docs/apis/assets.md#历史回收批次列表与恢复)读取并原子恢复；本轮升级须先备份，再显式重跑 `pnpm asset-library:migrate --apply`。个人文件/文件夹回收、删除/彻底删除/清空与物理 GC 仍待相应实现及放行。
+
+本人真实项目和画布按[画布项目 API](docs/apis/canvas.md)启用：在同一资产库执行 `pnpm canvas:migrate --apply`，再设置 `MIO_CANVAS_ENABLED=true`。已提供幂等创建、分页搜索、持久读取与带版本的文档保存，单次按用户选定8MiB/20000节点/100000输入关系保护；可信节点结果、媒体引用及资产库U4导入继续沿[画布PRD](docs/tasks/canvas-integration/prd.md)推进，正式前端联验另行核对。
 
 计算服务的 A/B 独立产物、官方 DSH 宿主、本机迁移与启动顺序见[计算服务设计](docs/tasks/compute-service/design.md#本机独立产物与启动)。运行秘密和数据使用各自的受保护环境与目录；真实服务器部署和生产验收留待后续节点。
 
@@ -19,7 +23,7 @@
 - [开发入口](AGENTS.md)
 - [团队任务协调](docs/coordination.md)
 
-素材库管理通过[素材 HTTP](docs/apis/materials.md)消费：配置 `MIO_MATERIALS_ENABLED=true`，先 assets 迁移，再 `pnpm migrate:dev materials --apply`，启动只读检查；已提供本地组/素材查询、AIGC 建组、同步远端改名、组内单页同步、状态复核与显式本地/远端删除。图片登记、真人认证及视频消费仍按[素材 PRD](docs/tasks/onelink-material-library/prd.md)分期，候选实现与真实业务接受分别报告。
+素材库管理通过[素材 HTTP](docs/apis/materials.md)消费：配置 `MIO_MATERIALS_ENABLED=true`，先 assets 迁移，再运行 `pnpm migrate:dev asset-library --apply` 和 `pnpm migrate:dev materials --apply`，启动只读检查；已提供本地组/素材查询、AIGC 建组、同步远端改名、组内单页同步、状态复核与显式本地/远端删除。图片登记、真人认证及视频消费仍按[素材 PRD](docs/tasks/onelink-material-library/prd.md)分期，候选实现与真实业务接受分别报告。
 
 ## 安装与检查
 
@@ -108,4 +112,4 @@ curl http://127.0.0.1:4311/readyz
 
 升级 DSH 时修改固定版本、审阅公开接口与 Profile 组成差异，再运行完整检查和产物装载。远端 CI/分支保护须在实际接入后单独验证。
 
-图片生成由 A 独立执行：配置 `MIO_GENERATIONS_ENABLED=true` 和 `MIO_GENERATIONS_DATA_DIR`，先迁移 assets，再运行 `pnpm migrate:dev generations --apply`；仍需要 provider master key 与 A 的 COS 读写权限，允许不启用 B 或 RabbitMQ。已有 A/B 图片环境必须先按[图片切换步骤](docs/local-environments.md#图片生成迁移与切换)对账排空，初始化不会自动启用或切换。
+图片生成由 A 独立执行：配置 `MIO_GENERATIONS_ENABLED=true` 和 `MIO_GENERATIONS_DATA_DIR`，先迁移 assets，再运行 `pnpm migrate:dev asset-library --apply` 和 `pnpm migrate:dev generations --apply`；仍需要 provider master key 与 A 的 COS 读写权限，允许不启用 B 或 RabbitMQ。已有 A/B 图片环境必须先按[图片切换步骤](docs/local-environments.md#图片生成迁移与切换)对账排空，初始化不会自动启用或切换。

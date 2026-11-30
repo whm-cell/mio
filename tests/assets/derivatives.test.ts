@@ -4,6 +4,7 @@ import { expect, it, vi } from 'vitest';
 import type { AssetObjectStore, AssetPrincipal } from '../../src/assets/contracts.ts';
 import { startAssetDerivatives } from '../../src/assets/derivatives.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
+import { assetLibrarySchemaSQL } from '../../src/asset-library/schema.ts';
 import { createAssetService } from '../../src/assets/service.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { MediaStore } from '../../src/compute/media-store.ts';
@@ -44,6 +45,7 @@ it('commits one ordinary intent atomically and resumes quota-pending admission w
   let scheduler: ReturnType<typeof startAssetDerivatives> | undefined;
   try {
     await pool.query(assetSchemaSQL);
+    await pool.query(assetLibrarySchemaSQL);
     await pool.query(computeSchemaSQL);
     const id = await stage(service, actor);
     expect(await service.complete(actor, id)).toMatchObject({
@@ -61,6 +63,16 @@ it('commits one ordinary intent atomically and resumes quota-pending admission w
       [id],
     );
     expect(rows).toHaveLength(1);
+    const intentHolds = async () =>
+      (
+        await pool.query(
+          "SELECT asset_id,resource_id,position_key FROM mio_library_references WHERE consumer_kind='asset-derivative-intent' AND owner_id=$1",
+          [actor.userId],
+        )
+      ).rows;
+    expect(await intentHolds()).toEqual([
+      { asset_id: id, resource_id: id, position_key: 'ordinary' },
+    ]);
     const snapshot = async (assetId: string) => {
       const raw = (await store.owned(assetId, actor.userId)).raw_key!;
       return { assetId, key: raw, sizeBytes: 12, etag: sources.get(raw)! };
@@ -101,6 +113,7 @@ it('commits one ordinary intent atomically and resumes quota-pending admission w
       derivatives: { profiles: [{ jobId: null, status: 'pending' }] },
     });
     expect(await media.request(actor.userId, rows[0]!.request_id)).toBeUndefined();
+    expect(await intentHolds()).toHaveLength(1);
 
     const makeDue = () =>
       pool.query(
@@ -114,6 +127,15 @@ it('commits one ordinary intent atomically and resumes quota-pending admission w
     await scheduler.close();
     const first = await media.request(actor.userId, rows[0]!.request_id);
     expect(first?.id).toBeTruthy();
+    expect(await intentHolds()).toEqual([]);
+    expect(
+      (
+        await pool.query(
+          "SELECT asset_id FROM mio_library_references WHERE consumer_kind='media-task' AND resource_id=$1",
+          [first!.id],
+        )
+      ).rows,
+    ).toEqual([{ asset_id: id }]);
     expect(await service.get(actor, id)).toMatchObject({
       derivatives: { profiles: [{ jobId: first?.id, status: 'scheduled' }] },
     });
@@ -193,5 +215,144 @@ it('preserves pre-upgrade assets, exposes disabled video, and rolls back ready i
     await Promise.all([enabled.close(), disabled.close(), pool.end()]);
     await db.close();
     sources.clear();
+  }
+});
+
+it('rolls ready and intent back when the initial hold fails, then transfers protection only to the exact job', async () => {
+  const db = await authDatabase();
+  const pool = new Pool({ connectionString: db.url });
+  const store = new AssetStore(new Pool({ connectionString: db.url }), true);
+  const media = new MediaStore(new Pool({ connectionString: db.url }));
+  try {
+    await pool.query(assetSchemaSQL);
+    await pool.query(assetLibrarySchemaSQL);
+    await pool.query(computeSchemaSQL);
+    const id = randomUUID(),
+      lease = randomUUID();
+    await store.create(id, actor.userId, 'clip.mp4', 'video/mp4', 12);
+    await store.claim(id, actor.userId, 'stage-etag', lease);
+    await pool.query(`CREATE FUNCTION reject_intent_hold() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'synthetic hold failure'; END $$;
+      CREATE TRIGGER reject_intent_hold BEFORE INSERT ON mio_library_references
+      FOR EACH ROW EXECUTE FUNCTION reject_intent_hold()`);
+    const key = `mio/raw/${id}/${randomUUID()}`;
+    await expect(store.commit(id, actor.userId, lease, key)).rejects.toMatchObject({
+      code: 'P0001',
+    });
+    expect(await store.owned(id, actor.userId)).toMatchObject({
+      state: 'finalizing',
+      raw_key: null,
+    });
+    expect((await pool.query('SELECT 1 FROM mio_asset_derivative_intents')).rowCount).toBe(0);
+    expect((await pool.query('SELECT 1 FROM mio_library_references')).rowCount).toBe(0);
+    await pool.query(
+      'DROP TRIGGER reject_intent_hold ON mio_library_references; DROP FUNCTION reject_intent_hold()',
+    );
+    expect(await store.commit(id, actor.userId, lease, key)).toMatchObject({ state: 'ready' });
+    const intent = (await store.claimDerivative())!;
+    const pendingHolds = () =>
+      pool.query(
+        "SELECT 1 FROM mio_library_references WHERE consumer_kind='asset-derivative-intent'",
+      );
+    const snapshot = [{ assetId: id, key, sizeBytes: 12, etag: 'raw-etag' }];
+    const wrong = (
+      await media.create(
+        actor.userId,
+        {
+          requestId: randomUUID(),
+          operation: 'video.derivatives',
+          inputs: [{ assetId: id }],
+          parameters: { profile: 'ordinary' },
+        },
+        snapshot,
+      )
+    ).job;
+    await store.linkDerivative(intent, wrong.id);
+    expect((await pendingHolds()).rowCount).toBe(1);
+    expect((await pool.query('SELECT job_id FROM mio_asset_derivative_intents')).rows).toEqual([
+      { job_id: null },
+    ]);
+    const job = (
+      await media.create(
+        actor.userId,
+        {
+          requestId: intent.request_id,
+          operation: 'video.derivatives',
+          inputs: [{ assetId: id }],
+          parameters: { profile: 'ordinary' },
+        },
+        snapshot,
+      )
+    ).job;
+    // A failed release must roll back the link as well, preserving pending protection.
+    await pool.query(`CREATE FUNCTION reject_intent_release() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'synthetic release failure'; END $$;
+      CREATE TRIGGER reject_intent_release BEFORE DELETE ON mio_library_references
+      FOR EACH ROW WHEN (OLD.consumer_kind='asset-derivative-intent') EXECUTE FUNCTION reject_intent_release()`);
+    await expect(store.linkDerivative(intent, job.id)).rejects.toMatchObject({ code: 'P0001' });
+    expect((await pendingHolds()).rowCount).toBe(1);
+    expect((await pool.query('SELECT job_id FROM mio_asset_derivative_intents')).rows).toEqual([
+      { job_id: null },
+    ]);
+    await pool.query(
+      'DROP TRIGGER reject_intent_release ON mio_library_references; DROP FUNCTION reject_intent_release()',
+    );
+    await store.linkDerivative(intent, job.id);
+    await store.linkDerivative(intent, job.id);
+    expect((await pendingHolds()).rowCount).toBe(0);
+    expect((await pool.query('SELECT job_id FROM mio_asset_derivative_intents')).rows).toEqual([
+      { job_id: job.id },
+    ]);
+    expect(
+      (
+        await pool.query(
+          "SELECT asset_id FROM mio_library_references WHERE consumer_kind='media-task' AND resource_id=$1",
+          [job.id],
+        )
+      ).rows,
+    ).toEqual([{ asset_id: id }]);
+    await store.rejectDerivative(intent, 'STALE_REJECTION');
+    expect((await pool.query('SELECT error_code FROM mio_asset_derivative_intents')).rows).toEqual([
+      { error_code: null },
+    ]);
+  } finally {
+    await Promise.all([store.close(), media.close(), pool.end()]);
+    await db.close();
+  }
+});
+
+it('releases only its exact unadmitted intent on a definitive rejection and keeps unrelated holds', async () => {
+  const db = await authDatabase();
+  const pool = new Pool({ connectionString: db.url });
+  const store = new AssetStore(new Pool({ connectionString: db.url }), true);
+  try {
+    await pool.query(assetSchemaSQL);
+    await pool.query(assetLibrarySchemaSQL);
+    await pool.query(computeSchemaSQL);
+    const id = randomUUID(),
+      lease = randomUUID();
+    await store.create(id, actor.userId, 'clip.mp4', 'video/mp4', 12);
+    await store.claim(id, actor.userId, 'stage-etag', lease);
+    await store.commit(id, actor.userId, lease, `mio/raw/${id}/${randomUUID()}`);
+    const intent = (await store.claimDerivative())!;
+    await pool.query(
+      "INSERT INTO mio_library_references(id,owner_id,asset_id,consumer_kind,resource_id,position_key) VALUES($1,$2,$3,'audio-clone-input','different-request','sample')",
+      [randomUUID(), actor.userId, id],
+    );
+    await store.rejectDerivative({ ...intent, request_id: randomUUID() }, 'STALE');
+    expect((await pool.query('SELECT 1 FROM mio_library_references')).rowCount).toBe(2);
+    await store.rejectDerivative(intent, 'INPUT_INVALID');
+    await store.rejectDerivative(intent, 'STALE');
+    expect((await pool.query('SELECT consumer_kind FROM mio_library_references')).rows).toEqual([
+      { consumer_kind: 'audio-clone-input' },
+    ]);
+    expect((await pool.query('SELECT error_code FROM mio_asset_derivative_intents')).rows).toEqual([
+      { error_code: 'INPUT_INVALID' },
+    ]);
+    expect(await store.owned(id, actor.userId)).toMatchObject({ state: 'ready' });
+  } finally {
+    await store.close();
+    await pool.end();
+    await db.close();
   }
 });

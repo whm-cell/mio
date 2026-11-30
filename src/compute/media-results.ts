@@ -4,7 +4,9 @@ import type { PoolClient } from './database.ts';
 import type { MediaManifest, MediaResult } from '@mio/compute-contracts';
 import { canonicalMedia, MediaError, mediaTerminal } from './media-model.ts';
 import type { MediaJobRow } from './media-model.ts';
-import { nextMediaAttempt } from './media-mutations.ts';
+import { nextMediaAttempt, releaseMediaInputs } from './media-mutations.ts';
+import { bindMediaDerivatives } from '../asset-library/media-dependencies.ts';
+import { recordAssetIntegrities } from '../asset-library/integrity.ts';
 
 const retryable = new Set(['EXECUTION_TIMEOUT', 'STORAGE_FAILURE', 'WORKER_INTERRUPTED']);
 export function currentMedia(
@@ -49,6 +51,17 @@ async function registerFiles(
        FROM unnest($2::uuid[],$3::text[],$4::text[],$5::bigint[],$6::text[],$7::text[]) AS f(id,name,type,size,key,etag)`,
       [job.owner_id, ids, names, types, sizes, keys, etags],
     );
+    await recordAssetIntegrities(
+      client,
+      manifest.files.map((file, index) => ({
+        ownerId: job.owner_id,
+        assetId: ids[index]!,
+        objectKey: file.key,
+        contentType: file.contentType,
+        sizeBytes: file.sizeBytes,
+        sha256: file.sha256,
+      })),
+    );
     await client.query(
       `INSERT INTO mio_media_files(asset_id,job_id,name,role,object_key,size_bytes,etag,sha256,content_type,ordinal)
        SELECT id,$1,name,role,key,size,etag,sha,type,ordinal-1
@@ -66,6 +79,16 @@ async function registerFiles(
         types,
       ],
     );
+    if (job.operation === 'video.derivatives') {
+      if (job.inputs.length !== 1) throw new Error('LIBRARY_DEPENDENCY_SOURCE_INVALID');
+      await bindMediaDerivatives(
+        client,
+        job.owner_id,
+        job.id,
+        job.inputs[0]!,
+        manifest.files.map((file, index) => ({ ...file, assetId: ids[index]! })),
+      );
+    }
   }
   await client.query(
     "UPDATE mio_media_jobs SET state='succeeded',data=$2,error_code=NULL,progress=1,updated_at=now() WHERE id=$1",
@@ -118,6 +141,7 @@ export async function acceptMedia(
       "UPDATE mio_media_jobs SET state='cancelled',error_code=NULL,updated_at=now() WHERE id=$1",
       [job.id],
     );
+    await releaseMediaInputs(client, job);
   } else if (result.state === 'succeeded') {
     if (verificationError) {
       // Keep the immutable wire result and bounded distinct verification facts in the inbox.
@@ -142,18 +166,22 @@ export async function acceptMedia(
     )
       throw new MediaError(HTTP_STATUS.CONFLICT, 'MEDIA_MANIFEST_MISMATCH');
     await registerFiles(client, job, manifest);
+    await releaseMediaInputs(client, job);
   } else if (result.state === 'failed') {
     if (job.attempt < 3 && retryable.has(result.errorCode)) await nextMediaAttempt(client, job);
-    else
+    else {
       await client.query(
         "UPDATE mio_media_jobs SET state='failed',error_code=$2,updated_at=now() WHERE id=$1",
         [job.id, result.errorCode],
       );
+      await releaseMediaInputs(client, job);
+    }
   } else if (result.state === 'cancelled') {
     await client.query(
       "UPDATE mio_media_jobs SET state='cancelled',error_code=NULL,updated_at=now() WHERE id=$1",
       [job.id],
     );
+    await releaseMediaInputs(client, job);
   } else if (result.state === 'reconciling') {
     await client.query(
       "UPDATE mio_media_jobs SET state=CASE WHEN cancel_requested THEN 'cancel_requested' ELSE 'reconciling' END,error_code=$2,updated_at=now() WHERE id=$1",

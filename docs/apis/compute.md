@@ -2,7 +2,7 @@
 
 [API 导航](index.md)；消息与恢复见[计算协议](../tasks/compute-service/protocol.md)。重媒体接口在认证、资产和计算配置启用时注册；图片接口由独立生成配置启用，不依赖 B 或 RabbitMQ。身份来自登录 Cookie，POST 要求允许的精确 Origin 和 JSON；GET 提供 Origin 时也须匹配。单路转码正文上限 8192 字节和 10 秒，拒绝额外字段，读取后复核会话。响应 no-store，错误为 `{error:{code,message,requestId}}`，不暴露内部对象键、存储凭据或数据库异常。
 
-JobView 为 `{jobId,requestId,inputAssetId,status,attempt,resultAssetId,errorCode,createdAt,updatedAt}`；status 为 accepted、queued、running、succeeded 或 failed。`resultAssetId` 在成功前为 null，成功后可用本人[资产查询](assets.md)获取短期下载地址；errorCode 可为空，unknown 表示仍需对账而非终态。时长由 Worker 对实际媒体核验，最多 30 分钟。
+JobView 为 `{jobId,requestId,inputAssetId,status,attempt,resultAssetId,errorCode,createdAt,updatedAt}`；status 为 accepted、queued、running、succeeded 或 failed。`resultAssetId` 在成功前为 null，成功后可用本人[资产查询](assets.md)获取短期下载地址；errorCode 可为空，unknown 表示仍需对账而非终态。时长由 Worker 对实际媒体核验，最多 30 分钟。启用计算服务前须先执行 `pnpm asset-library:migrate --apply`；用户显式提交的单路转码成功结果与生成历史同事务登记。
 
 ## POST /api/v1/compute/jobs
 
@@ -14,7 +14,7 @@ JobView 为 `{jobId,requestId,inputAssetId,status,attempt,resultAssetId,errorCod
 
 错误：400 BODY_INVALID/COMPUTE_INPUT_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED/ORIGIN_REQUIRED、404 ASSET_NOT_FOUND、409 REQUEST_CONFLICT/ASSET_SIZE_MISMATCH、429 COMPUTE_QUOTA_EXCEEDED、503 COMPUTE_STORAGE_UNAVAILABLE/COMPUTE_UNAVAILABLE；正文读取还可能返回 408 或 413。
 
-副作用：视频任务在 `accepted`、`queued`、`running` 时占用名额。准入事务与通用媒体任务共享锁，合计每用户最多 10 个、全局最多 500 个活动任务，图片配额和锁单独计算。幂等命中仍返回原任务，同键冲突仍返回 409。新受理时向持久 outbox 写入固定 profile 命令并立即唤醒有界批量排空发布至 `mio.compute.commands.v1`（`transcode.v1`），发布确认与业务成功分别记录。
+副作用：视频任务在 `accepted`、`queued`、`running` 时占用名额。准入事务与通用媒体任务共享锁，合计每用户最多 10 个、全局最多 500 个活动任务，图片配额和锁单独计算。幂等命中仍返回原任务，同键冲突仍返回 409。新受理时同事务登记输入资产的在途引用并向持久 outbox 写入固定 profile 命令，立即唤醒有界批量排空发布至 `mio.compute.commands.v1`（`transcode.v1`）；重试及结果未知继续持有输入，最终成功或失败时事务释放该位置。旧在途任务须另行回填与对账；通用媒体任务引用不由此推定。发布确认与业务成功分别记录。
 
 ## GET /api/v1/compute/jobs/{id}
 
@@ -28,6 +28,14 @@ JobView 为 `{jobId,requestId,inputAssetId,status,attempt,resultAssetId,errorCod
 
 副作用：只读取任务状态；重复或晚到的消息不使任务终态回退。
 
+开发真实闭环可显式执行 `MIO_RUN_LIBRARY_TRANSCODE_LIVE=yes node tests/assets/library-transcode-live.ts`。仅使用本地 dev 的认证/资产库与既有 RabbitMQ/COS 配置，先只读核对迁移、无在途任务、无待投递派生意图及队列无消息/消费者；不迁移、清队列或改写供应商配置。运行在 `.runtime/dev/library-transcode-probes/<runId>/` 创建私有报告、独立应用 Profile 和全新保留的 Worker 卷，不替换既有 Worker 卷。
+
+探针生成一个 1 秒 160×90 无音轨视频；计算关闭时通过真实登录 HTTP 上传并确认不写历史，再重启应用启用计算，交给真实 MQ/Worker/FFmpeg 转码。成品须可签名读回且匿名 GET 为 403，来源为“视频转码”；应用进程重启及重新登录后，同请求仍返回原任务和历史身份，resolve 新签名读回相同 SHA-256，跨账号查询被拒。还核对单次 attempt、输出/历史/outbox 各一条及已终止输入引用释放。视频读取上限 8 MiB，转码观察上限 2 分钟；超时或未知均保留任务与卷，不自动新建重试请求。关闭时等待 Worker 15 秒；仍未退出则标记强制停止和未知，不当作安全退出。报告及日志0600、目录0700，原件与失败数据保留。
+
+探针收到 SIGINT/SIGTERM 时停止后续请求、取消 HTTP 与轮询并停止自己管理的应用及 Worker；finally 等待关闭结果，报告信号、非零退出及未确认的收尾。跨账号检查同时覆盖任务、resolve 和统一历史列表，不能只用一个接口的拒绝证明全部隔离。
+
+此入口用于实施反馈；未覆盖浏览器 CORS、签名自然到期、大文件、旧 Worker 卷恢复或全部生产消费者，不能代替正式候选和完整业务验收。单路转码成品在 Worker 写入时显式指定 `private` ACL，既有对象权限不因代码升级而改变，部署仍须核对真实匿名读取。
+
 ## 本域共同约定
 
 ### 通用媒体处理
@@ -37,6 +45,10 @@ JobView 为 `{jobId,requestId,inputAssetId,status,attempt,resultAssetId,errorCod
 `requestId` 和资产 ID 为小写 UUID v4，`inputs` 为最多 64 个有序且不重复的 `{assetId}`。资产必须为本人已登记的 ready 原件或计算产物。受理核对真实对象长度，将真实 raw ETag、长度、对象键、操作及参数与 `profile: "standard-media"` 冻结在当前任务。请求和带内部快照的命令各限 256 KiB 且须为合法 UTF-8。两个大小检查均在任务和命令持久化前生效。每个输入和每个输出不超过 1 GiB。修改冻结请求须新建任务。
 
 同一 owner 和 `requestId` 的相同操作及有序输入与参数返回原任务，参数对象字段顺序不影响比较。同键异参返回 409 `REQUEST_CONFLICT`。重试使用独立请求身份，重复请求返回同一任务，输入沿用原快照。计算的 `accepted`、`queued`、`running`、`reconciling`、`cancel_requested` 合计占用每人 10、全局 500 个活动任务，与单路转码共用。
+
+受理事务按输入位置登记资产引用；自动重试、结果未知和等待取消期间继续持有，确认成功、失败或取消时同事务释放。手动重试重新核验原输入快照并恢复引用。上线前已有的在途任务仍须回填和对账，不能据此启用物理清理。
+
+存量任务可运行 `pnpm compute-references:backfill` 预览，再显式添加 `--apply` 回填有效输入。工具逐任务持锁，报告扫描期间的缺失、冲突、无效快照与陈旧引用数量，不自动修复冲突或删除陈旧引用；回填后应再次预览并处理异常。报告不是全库一致性快照，仍须对账全部消费方和其他存量持有后才能评估物理清理。
 
 MediaJobView 含 `jobId`、`requestId`、`operation`、`profile`、`inputs`、`parameters`、`status`、`attempt`、`stage`、`progress`、`errorCode`、`cancelRequested`、`data`、`outputs`、`createdAt`、`updatedAt`。进度为 0 至 1，阶段和错误码可为空。`outputs` 在成功前为空，成功后按 manifest 顺序返回 `{assetId,name,role,contentType,sizeBytes}`；可下载产物通过本人[资产查询](assets.md)取得短期下载地址，支持的音频 MIME 同时签发播放地址。内部 HLS 清单与分片通过[私有 HLS](#私有-hls)消费。状态与产物来自同一数据库快照。私有对象键、ETag 和内部 manifest 描述保留在服务端。manifest 正文按 SHA-256 验证，每个文件核对 HEAD 中的长度、ETag、SHA-256 元数据，当前 attempt 仍匹配时同事务登记所有结果资产、结构化 `data` 和成功终态。
 
@@ -141,9 +153,11 @@ A 与 B 对同一 attempt 仲裁取消和成功。A 已提交成功时，取消�
 
 副作用：沿当前 attempt 持久化对账控制。A 若已保存待核验成功回报，会重新核对其 manifest。
 
+附属 `video.derivatives` 成功登记还须在同一事务为每个产物建立 `mio_library_media_dependencies` 原件→产物依赖，覆盖所有清单、分片、预览和封面。依赖校验失败时，inbox、产物、依赖、成功态及输入释放整批回滚；相同成功回报不重复登记。依赖不新增生成历史、个人库条目或选材授权，其存活跟随原件及派生物自身的有效业务持有，不能把任务溯源当成永久根持有。上传确认建立的 `ordinary` 等待意图也有独立输入持有，安全接管或明确拒绝后精确释放，规则见[资产契约](assets.md)。
+
 ### 私有 HLS
 
-`GET /api/v1/compute/media/{id}/hls` 返回本人成功的 `video.derivatives` 主清单。`GET /api/v1/compute/media/{id}/hls/{assetId}` 返回该主清单所列的本人子清单。两条路由只接受任务和子清单 UUID，使用登录 Cookie 和本组 GET Origin 规则，返回 `application/vnd.apple.mpegurl` 与 `Cache-Control: private, no-store`。没有成功播放包、非本人任务或未列出的子清单返回 404 `MEDIA_HLS_NOT_FOUND`。
+`GET /api/v1/compute/media/{id}/hls` 返回本人成功的 `video.derivatives` 主清单。`GET /api/v1/compute/media/{id}/hls/{assetId}` 返回该主清单所列的本人子清单。两条路由只接受任务和子清单 UUID，使用登录 Cookie 和本组 GET Origin 规则，返回 `application/vnd.apple.mpegurl`、按实际 UTF-8 字节数计算的 `Content-Length` 与 `Cache-Control: private, no-store`。有限长度清单以明确消息长度结束，避免播放器在结束时误报解复用失败。没有成功播放包、非本人任务或未列出的子清单返回 404 `MEDIA_HLS_NOT_FOUND`。
 
 A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256。主清单的变体引用改写成本组鉴权子路径。子清单只可引用同一任务和 attempt 已登记的本档 MPEG-TS 分片，所有引用通过后才重写成短期私有 COS inline GET。循环、外部引用、未知 URI 标签以及登记内容不符返回 409 `MEDIA_HLS_INVALID`。
 
@@ -217,7 +231,7 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256。主�
 
 输入：`{requestId,modelRef,expectedCapabilitiesVersion,parameters}`。requestId 为 UUID v4；modelRef 必须属于本人当前目录。parameters 接受封闭模式、本人 ready Asset 引用及分型号参数，不接受任意 URL、对象键或上游任务 ID。提示词最多 5000 码点，正文 256 KiB，总媒体引用最多 16；路由可施加更小限制。准入和真正提交前都复核输入归属及对象存在。受支持的水印省略值采用本人供应商默认值并冻结。
 
-成功：202 持久 VideoJobView。同 owner/requestId 和同输入返回 200 原任务；不同输入返回 409。accepted 仅表示受理。执行器在 POST 前持久化 submitting，丢失提交回执进入 unknown，不自动重新生成。已知上游身份每 5 秒有界查询，最多 360 次或 30 分钟。重启沿原身份查询。成功 URL 先持久化，再流式下载到恢复目录并上传私有 staging，由 B 核验容器、视频流、尺寸、时长与声音；随后写不可覆盖的 raw 对象，并在同一数据库事务登记本人 derived Asset 与输出。单输出最多 512 MiB，物化最多三次，上传回执丢失先按键、长度和摘要对账，不盲目覆盖。
+成功：202 持久 VideoJobView。同 owner/requestId 和同输入返回 200 原任务；不同输入返回 409。accepted 仅表示受理。执行器在 POST 前持久化 submitting，丢失提交回执进入 unknown，不自动重新生成。已知上游身份每 5 秒有界查询，最多 360 次或 30 分钟。重启沿原身份查询。成功 URL 先持久化，再流式下载到恢复目录并上传私有 staging，由 B 核验容器、视频流、尺寸、时长与声音；随后写不可覆盖的 raw 对象，逐输出在同一数据库事务登记本人 derived Asset、输出及生成历史。后续输出物化失败不会撤销已登记输出；自动物化耗尽后，已有成功输出时任务显示 `partial`。单输出最多 512 MiB，物化最多三次，上传回执丢失先按键、长度和摘要对账，不盲目覆盖。
 
 错误：400 VIDEO_INPUT_INVALID/VIDEO_MODE_UNSUPPORTED、401 UNAUTHORIZED、403 ORIGIN_DENIED/ORIGIN_REQUIRED、409 REQUEST_CONFLICT/VIDEO_CAPABILITIES_STALE、429 VIDEO_QUOTA_EXCEEDED、503 VIDEO_UNAVAILABLE；读取正文可能返回 408 或 413。失败、未知和物化失败分别呈现，不能当作完成。
 
@@ -249,8 +263,10 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256。主�
 
 ### 图片执行配置与切换
 
-A 使用 `MIO_GENERATIONS_ENABLED=true` 和绝对持久目录 `MIO_GENERATIONS_DATA_DIR`；身份、媒体数据库、COS 及 provider master key 仍须配置。先迁移 assets，再显式执行 `pnpm generations:migrate --apply`（本地为 `pnpm migrate:dev generations --apply`）。历史任务及输出原表继续使用；没有 A 执行记录的旧 B 任务只读查询，不被 A 重新提交。内部密文、上游 ID、执行阶段和文件定位不进入公开视图。
+A 使用 `MIO_GENERATIONS_ENABLED=true` 和绝对持久目录 `MIO_GENERATIONS_DATA_DIR`；身份、媒体数据库、COS 及 provider master key 仍须配置。先迁移 assets，再显式执行 `pnpm asset-library:migrate --apply` 与 `pnpm generations:migrate --apply`（本地分别为 `pnpm migrate:dev asset-library --apply` 和 `pnpm migrate:dev generations --apply`）。历史任务及输出原表继续使用；没有 A 执行记录的旧 B 任务只读查询，不被 A 重新提交。内部密文、上游 ID、执行阶段和文件定位不进入公开视图。
 
 切换沿[常驻环境](../local-environments.md#图片生成迁移与切换)先暂停新提交、排空并对账旧任务/outbox/MQ/B journal 和未确认上传，再停旧图片执行器、启动 A 并恢复接单。未对账 unknown、恢复数据缺失、存储权限不足阻止切换。A 接过新任务后先对账新任务，不能直接交旧 B 重跑。成功 COS/DB 对账后清理已确认临时图。进程在已完成提交后中断时，后台按确切完成检查点和 COS 输出补清；只处理全部完成且尝试键无歧义的文件，清理可幂等续接，失败项分页推进并后续回访。失败、部分完成与未知检查点保留；磁盘不足停止新任务准入，不自动删除恢复数据。
 
 跨任务的 Worker 容量、占槽历史和动态调限统一收口至[管理后台 HTTP 契约](admin.md)的 `/api/v1/admin/compute/*` 纯 JSON 接口，由超级管理员通过独立前端 `mio-admin-web` 使用。本人任务接口和结果归属规则不变。
+
+画布图片执行复用现有图片应用服务的模型资格、额度、对象核验、持久检查点和上游查询身份，入口与输入冻结见[画布执行API](canvas.md#post-apiv1canvasesidexecutions)。通用图片请求不增加客户端画布/来源字段。仅真正匹配私有稳定受理身份的画布执行才能登记上下文；媒体发布事务同时写入该执行批次与统一历史，未知提交恢复不能另起供应商生成请求。

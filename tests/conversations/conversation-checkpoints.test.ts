@@ -7,7 +7,9 @@ import type {
   ConversationEvent,
   ConversationImageJobView,
   ConversationImageTools,
+  ConversationRun,
   ConversationVision,
+  ConversationVideoTools,
 } from '../../src/conversations/contracts.ts';
 import { applyConversationPolicies } from '../../src/dsh/conversation-checkpoints.ts';
 import { createDshConversationEngine } from '../../src/dsh/conversations.ts';
@@ -45,16 +47,22 @@ const snapshot = {
   apiKey: 'synthetic-private-key',
 } as const;
 
-type ImageCall = {
-  name: 'submit_image_job' | 'get_image_job' | 'inspect_image_asset';
+type MediaCall = {
+  name:
+    | 'submit_image_job'
+    | 'get_image_job'
+    | 'inspect_image_asset'
+    | 'submit_video_job'
+    | 'get_video_job'
+    | 'recover_video_job';
   args: Record<string, string>;
 };
-const submit: ImageCall = {
+const submit: MediaCall = {
   name: 'submit_image_job',
   args: { modelRef: 'onelink:image:fixture', prompt: 'fixture image' },
 };
 
-function toolResponse(turn: number, calls: readonly ImageCall[]): Response {
+function toolResponse(turn: number, calls: readonly MediaCall[]): Response {
   const delta = {
     role: 'assistant',
     tool_calls: calls.map(({ name, args }, index) => ({
@@ -92,6 +100,8 @@ async function setup(
   respond: (request: Request, count: number) => Response | Promise<Response>,
   createImage = vi.fn<ConversationImageTools['createImage']>().mockResolvedValue(job),
   vision?: ConversationVision,
+  retainToolOutputs?: ConversationRun['retainToolOutputs'],
+  videoTools?: ConversationVideoTools,
 ) {
   const root = await mkdtemp(join(tmpdir(), 'mio-checkpoints-'));
   roots.push(root);
@@ -122,12 +132,15 @@ async function setup(
       listModels: async () => [],
     },
     vision,
+    undefined,
+    videoTools,
   );
   const selected = vision ? { ...snapshot, inputModalities: ['text', 'image'] as const } : snapshot;
   await engine.create(sessionId, selected);
   const published: ConversationEvent[] = [];
   return {
     ctx,
+    engine,
     requests,
     createImage,
     getImage,
@@ -147,6 +160,7 @@ async function setup(
           dshSessionId: sessionId,
           requestId,
           snapshot: selected,
+          ...(retainToolOutputs ? { retainToolOutputs } : {}),
           observe: async () => {},
         },
       ),
@@ -282,7 +296,7 @@ it.each(['four identical calls', 'different arguments in parallel'] as const)(
   'continues and finishes with native tool reminder policy for %s',
   async (sequence) => {
     const repeated = sequence === 'four identical calls';
-    const polls = (jobIds: readonly string[]): ImageCall[] =>
+    const polls = (jobIds: readonly string[]): MediaCall[] =>
       jobIds.map((jobId) => ({ name: 'get_image_job', args: { jobId } }));
     const run = await setup((request, count) => {
       if (repeated && count <= 4) return toolResponse(count, polls([ids[0]]));
@@ -349,4 +363,246 @@ it('passes the inspection deadline to its read and keeps the submitted job handl
   expect((await run.coldHistory()).items.filter((item) => item.role === 'tool')).toMatchObject([
     { tool: 'submit_image_job', job },
   ]);
+});
+
+it.each(['submit_image_job', 'get_image_job'] as const)(
+  'retains completed image positions before %s becomes a persisted or live card',
+  async (name) => {
+    const completed: ConversationImageJobView = {
+      ...job,
+      status: 'completed',
+      requestedCount: 2,
+      assetIds: [ids[2], ids[1]],
+      outputs: [
+        { index: 0, assetId: ids[2] },
+        { index: 1, assetId: ids[1] },
+      ],
+    };
+    const gate = Promise.withResolvers<void>();
+    const retain = vi.fn<NonNullable<ConversationRun['retainToolOutputs']>>(() => gate.promise);
+    const f = await setup(
+      (request, count) =>
+        count === 1
+          ? toolResponse(count, [
+              name === 'submit_image_job' ? submit : { name, args: { jobId: ids[0] } },
+            ])
+          : protocolResponse(request, 'Saved.'),
+      vi.fn<ConversationImageTools['createImage']>().mockResolvedValue(completed),
+      undefined,
+      retain,
+    );
+    f.getImage.mockResolvedValue(completed);
+    const pending = f.run();
+    await vi.waitFor(() => expect(retain).toHaveBeenCalledWith([ids[2], ids[1]], 'call_1_0'));
+    expect(f.requests).toHaveLength(1);
+    expect(f.published.filter((event) => event.type === 'tool')).toEqual([]);
+    expect((await f.coldHistory()).items.filter((item) => item.role === 'tool')).toEqual([]);
+    gate.resolve();
+    expect(await pending).toBe('completed');
+    expect(f.published.filter((event) => event.type === 'tool')).toHaveLength(1);
+    expect((await f.coldHistory()).items).toContainEqual(
+      expect.objectContaining({
+        role: 'tool',
+        tool: name,
+        job: completed,
+      }),
+    );
+  },
+);
+
+it.each(['submit_image_job', 'get_image_job'] as const)(
+  'does not persist a successful %s card when its asset hold fails',
+  async (name) => {
+    const completed: ConversationImageJobView = {
+      ...job,
+      status: 'completed',
+      assetIds: [ids[1]],
+      outputs: [{ index: 0, assetId: ids[1] }],
+    };
+    const retain = vi
+      .fn<NonNullable<ConversationRun['retainToolOutputs']>>()
+      .mockRejectedValue(new Error('private SQL detail'));
+    const f = await setup(
+      (request, count) =>
+        count === 1
+          ? toolResponse(count, [
+              name === 'submit_image_job' ? submit : { name, args: { jobId: ids[0] } },
+            ])
+          : protocolResponse(request, 'Output unavailable.'),
+      vi.fn<ConversationImageTools['createImage']>().mockResolvedValue(completed),
+      undefined,
+      retain,
+    );
+    f.getImage.mockResolvedValue(completed);
+    expect(await f.run()).toBe('completed');
+    expect(retain).toHaveBeenCalledOnce();
+    expect(f.published.filter((event) => event.type === 'tool')).toEqual([]);
+    expect((await f.coldHistory()).items.filter((item) => item.role === 'tool')).toEqual([]);
+    expect(JSON.stringify(f.requests)).not.toContain('private SQL detail');
+    expect(JSON.stringify(f.requests)).toContain('IMAGE_UNAVAILABLE');
+  },
+);
+
+it('retains the committed image hold when the following native result checkpoint is unknown', async () => {
+  const retain = vi.fn<NonNullable<ConversationRun['retainToolOutputs']>>(async () => {});
+  const completed: ConversationImageJobView = {
+    ...job,
+    status: 'completed',
+    assetIds: [ids[1]],
+    outputs: [{ index: 0, assetId: ids[1] }],
+  };
+  const f = await setup(
+    (request, count) =>
+      count === 1 ? toolResponse(count, [submit]) : protocolResponse(request, 'later'),
+    vi.fn<ConversationImageTools['createImage']>().mockResolvedValue(completed),
+    undefined,
+    retain,
+  );
+  let resultSeen = false;
+  let injected = false;
+  f.ctx.on('session/event', (session, event) => {
+    if (session.id === sessionId && event.type === 'tool/result') {
+      expect(retain).toHaveBeenCalledWith([ids[1]], 'call_1_0');
+      resultSeen = true;
+    }
+  });
+  f.ctx.on('session/flush', (session) => {
+    if (session.id === sessionId && resultSeen && !injected) {
+      injected = true;
+      throw new Error('synthetic persistence failure after committed hold');
+    }
+  });
+  expect(await f.run()).toBe('unknown');
+  expect(injected).toBe(true);
+  expect(retain).toHaveBeenCalledOnce();
+  expect(f.requests).toHaveLength(1);
+  expect(f.published.filter((event) => event.type === 'tool')).toEqual([]);
+});
+
+it('extracts and forks only the settled prefix of real persisted generation cards', async () => {
+  const first: ConversationImageJobView = {
+    ...job,
+    status: 'completed',
+    assetIds: [ids[2], ids[1]],
+    outputs: [
+      { index: 0, assetId: ids[2] },
+      { index: 1, assetId: ids[1] },
+    ],
+  };
+  const f = await setup((request, count) =>
+    count % 2 === 1
+      ? toolResponse(count, [{ name: 'get_image_job', args: { jobId: ids[0] } }])
+      : protocolResponse(request, 'Saved.'),
+  );
+  f.getImage.mockResolvedValueOnce(first).mockResolvedValueOnce({
+    ...job,
+    status: 'completed',
+    assetIds: [ids[0]],
+    outputs: [{ index: 0, assetId: ids[0] }],
+  });
+  expect(await f.run('first-card')).toBe('completed');
+  const boundary = await f.engine.resolveForkBoundary!(sessionId);
+  const seq = (await f.coldHistory()).items.find((item) => item.role === 'tool')!.seq;
+  expect(await f.run('later-card')).toBe('completed');
+  expect(await f.engine.persistedImageReferences!(sessionId, boundary)).toEqual([
+    { seq, assetIds: [ids[2], ids[1]] },
+  ]);
+  await f.engine.fork!(sessionId, 'card-child', boundary, snapshot);
+  expect(await f.engine.persistedImageReferences!('card-child', boundary)).toEqual([
+    { seq, assetIds: [ids[2], ids[1]] },
+  ]);
+  expect(
+    (await f.engine.history('card-child', -1, 100)).items.filter((item) => item.role === 'tool'),
+  ).toEqual([{ seq, role: 'tool', tool: 'get_image_job', job: first }]);
+});
+
+it.each([
+  ['submit_video_job', false],
+  ['submit_video_job', true],
+  ['get_video_job', false],
+  ['get_video_job', true],
+  ['recover_video_job', false],
+  ['recover_video_job', true],
+] as const)('joins the native %s result to output holds (rejected=%s)', async (name, rejected) => {
+  const retain = vi.fn<NonNullable<ConversationRun['retainToolOutputs']>>(async () => {
+    if (rejected) throw new Error('private SQL detail');
+  });
+  const complete: Awaited<ReturnType<ConversationVideoTools['getVideo']>> = {
+    id: ids[0],
+    requestId: ids[2],
+    modelRef: 'onelink:model:fixture',
+    mode: 'text_to_video',
+    state: 'completed',
+    stage: 'done',
+    createdAt: '2026-11-27T00:00:00.000Z',
+    updatedAt: '2026-11-27T00:00:01.000Z',
+    completedAt: '2026-11-27T00:00:01.000Z',
+    effectiveParameters: { mode: 'text_to_video', prompt: 'Lake' },
+    inputSnapshot: [],
+    outputs: [
+      {
+        index: 0,
+        assetId: ids[1],
+        mediaType: 'video',
+        status: 'registered',
+        errorCode: null,
+        sizeBytes: 128,
+        sha256: '0'.repeat(64),
+        width: 16,
+        height: 16,
+        durationSeconds: 1,
+        hasAudio: false,
+      },
+    ],
+    error: null,
+    cancellation: { requested: false, supported: false, status: null },
+    recovery: { available: false, reason: null },
+  };
+  const videoTools: ConversationVideoTools = {
+    listModels: async () => [],
+    capabilities: async () => ({
+      modelRef: complete.modelRef,
+      capabilitiesVersion: 'v1',
+      available: true,
+      unavailableReason: null,
+      modes: [{ mode: 'text_to_video', supported: true }],
+      cancellation: { supported: false },
+    }),
+    createVideo: vi.fn(async () => complete),
+    getVideo: vi.fn(async () => complete),
+    recoverVideo: vi.fn(async () => complete),
+  };
+  const args =
+    name === 'submit_video_job'
+      ? { modelRef: complete.modelRef, prompt: 'Lake' }
+      : { jobId: ids[0] };
+  const f = await setup(
+    (request, count) =>
+      count === 1 ? toolResponse(count, [{ name, args }]) : protocolResponse(request, 'Finished.'),
+    undefined,
+    undefined,
+    retain,
+    videoTools,
+  );
+  f.ctx.on('session/event', (session, event) => {
+    if (session.id === sessionId && event.type === 'tool/result' && !event.data.message.isError)
+      expect(retain).toHaveBeenCalledWith([ids[1]], 'call_1_0');
+  });
+  expect(await f.run()).toBe('completed');
+  expect(retain).toHaveBeenCalledOnce();
+  const live = f.published.filter((event) => event.type === 'tool');
+  const cold = (await f.coldHistory()).items.filter((item) => item.role === 'tool');
+  if (rejected) {
+    expect(live).toEqual([]);
+    expect(cold).toEqual([]);
+    expect(JSON.stringify(f.requests)).toContain('VIDEO_UNAVAILABLE');
+  } else {
+    expect(live).toHaveLength(1);
+    expect(cold).toHaveLength(1);
+    expect(cold[0]).toMatchObject({
+      tool: name === 'submit_video_job' ? name : 'get_video_job',
+      job: { outputs: [{ assetId: ids[1] }] },
+    });
+  }
+  expect(JSON.stringify(f.requests)).not.toContain('private SQL detail');
 });

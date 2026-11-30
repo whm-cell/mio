@@ -10,6 +10,7 @@ import type { Authentication } from './service.ts';
 import { wechatCallbackURL } from './wechat-input.ts';
 
 export type AvatarAssetStatus = 'ok' | 'not_found' | 'not_ready' | 'invalid_type' | 'unavailable';
+/** An 'ok' result must durably protect the asset before the profile transaction can commit. */
 export type AvatarAssetVerifier = (
   identity: { userId: string; sessionId: string },
   assetId: string,

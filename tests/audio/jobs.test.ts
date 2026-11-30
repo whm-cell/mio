@@ -4,7 +4,9 @@ import { Pool } from 'pg';
 import { authDatabase } from '../support/auth-database.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
+import { assetLibrarySchemaSQL } from '../../src/asset-library/schema.ts';
 import { AssetStore } from '../../src/assets/store.ts';
+import { createHistoryStore } from '../../src/asset-library/history.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
 import { createProviderService } from '../../src/providers/service.ts';
 import { createAudioJobService } from '../../src/audio/jobs/service.ts';
@@ -38,6 +40,7 @@ beforeAll(async () => {
   pool = new Pool({ connectionString: database.url });
   assetPool = new Pool({ connectionString: assetDatabase.url });
   await assetPool.query(assetSchemaSQL);
+  await assetPool.query(assetLibrarySchemaSQL);
   await pool.query(providerSchemaSQL);
   await pool.query(providerSchemaSQL);
 }, 30000);
@@ -115,7 +118,8 @@ async function fixture() {
   const objects = new Map<string, { bytes: Buffer; etag: string; sha256: string }>();
   let failUpload = false,
     failPublish = false,
-    failInspection = false;
+    failInspection = false,
+    failHistoryAck = false;
   const headObject = async (key: string) => {
     const item = objects.get(key);
     if (!item) throw Object.assign(new Error('NOT_FOUND'), { statusCode: 404 });
@@ -179,9 +183,19 @@ async function fixture() {
     );
   const baseStore = providers.audioStore;
   const assets = new AssetStore(assetPool);
+  const holdAudioSample = vi.fn((input: Parameters<AssetStore['holdAudioSample']>[0]) =>
+    assets.holdAudioSample(input),
+  );
   const publishAudio = vi.fn((input: Parameters<AssetStore['publishAudio']>[0]) =>
     assets.publishAudio(input),
   );
+  const publishAudioHistory = vi.fn((input: Parameters<AssetStore['publishAudioHistory']>[0]) =>
+    assets.publishAudioHistory(input),
+  );
+  const finishHistory = vi.fn(async (...args: Parameters<typeof baseStore.finishHistory>) => {
+    if (failHistoryAck) throw new Error('ACK_LOST');
+    return baseStore.finishHistory(...args);
+  });
   const startJobs = () =>
     createAudioJobService(
       {
@@ -190,14 +204,17 @@ async function fixture() {
           if (failPublish) throw new Error('PG_PUBLISH_FAILED');
           return baseStore.publish(...args);
         },
+        finishHistory,
       },
       providers,
       storage,
       { inspect, close: async () => {} },
       {
         owned: (id, owner) => assets.owned(id, owner),
+        holdAudioSample,
         checkAudioPublicationIdentity: (input) => assets.checkAudioPublicationIdentity(input),
         publishAudio,
+        publishAudioHistory,
       },
       { submit, pollMs: 5 },
     );
@@ -236,6 +253,7 @@ async function fixture() {
   };
   return {
     actor,
+    output,
     providers,
     jobs,
     modelId,
@@ -246,7 +264,10 @@ async function fixture() {
     inspect,
     inspectObject,
     assets,
+    holdAudioSample,
     publishAudio,
+    publishAudioHistory,
+    finishHistory,
     modelRef,
     otherModelRef,
     voiceRef,
@@ -274,6 +295,9 @@ async function fixture() {
     },
     failInspection: (v: boolean) => {
       failInspection = v;
+    },
+    failHistoryAck: (v: boolean) => {
+      failHistoryAck = v;
     },
   };
 }
@@ -312,6 +336,170 @@ it('replays identical request before mutable lookups; changed input conflicts wi
   });
   expect(f.submit).toHaveBeenCalledTimes(1);
 });
+it('retries audio history after media database failure and replays without duplicate history', async () => {
+  const f = await fixture();
+  f.publishAudioHistory.mockRejectedValue(new Error('MEDIA_DB_OFFLINE'));
+  const { job } = await f.jobs.create(f.actor, f.body);
+  const ready = await f.settled(job.jobId, 'ready');
+  await vi.waitFor(async () => {
+    const row = (
+      await pool.query(
+        'SELECT lease_id,delivered_at FROM mio_audio_history_outbox WHERE job_id=$1',
+        [job.jobId],
+      )
+    ).rows[0];
+    expect(f.publishAudioHistory).toHaveBeenCalled();
+    expect(row).toMatchObject({ lease_id: null, delivered_at: null });
+  });
+  expect(
+    (
+      await assetPool.query('SELECT id FROM mio_library_history WHERE asset_id=$1', [
+        ready.assetIds[0],
+      ])
+    ).rowCount,
+  ).toBe(0);
+  f.publishAudioHistory.mockImplementation((input) => f.assets.publishAudioHistory(input));
+  await pool.query('UPDATE mio_audio_history_outbox SET next_attempt_at=now() WHERE job_id=$1', [
+    job.jobId,
+  ]);
+  await vi.waitFor(async () =>
+    expect(
+      (
+        await pool.query('SELECT delivered_at FROM mio_audio_history_outbox WHERE job_id=$1', [
+          job.jobId,
+        ])
+      ).rows[0].delivered_at,
+    ).toBeInstanceOf(Date),
+  );
+  const first = (
+    await assetPool.query(
+      'SELECT id,asset_id,completed_at,source_snapshot,display_name FROM mio_library_history WHERE asset_id=$1',
+      [ready.assetIds[0]],
+    )
+  ).rows;
+  expect(first).toHaveLength(1);
+  expect(first[0].completed_at).toBeInstanceOf(Date);
+  expect(first[0].source_snapshot).toEqual({ sourceName: '语音合成' });
+  await pool.query(
+    'UPDATE mio_audio_history_outbox SET delivered_at=NULL,next_attempt_at=now() WHERE job_id=$1',
+    [job.jobId],
+  );
+  await vi.waitFor(async () =>
+    expect(
+      (
+        await pool.query('SELECT delivered_at FROM mio_audio_history_outbox WHERE job_id=$1', [
+          job.jobId,
+        ])
+      ).rows[0].delivered_at,
+    ).toBeInstanceOf(Date),
+  );
+  expect(
+    (
+      await assetPool.query(
+        'SELECT id,asset_id,completed_at,source_snapshot,display_name FROM mio_library_history WHERE asset_id=$1',
+        [ready.assetIds[0]],
+      )
+    ).rows,
+  ).toEqual(first);
+  expect(f.submit).toHaveBeenCalledTimes(1);
+});
+it('reclaims a lost history acknowledgement and retains the original history identity', async () => {
+  const f = await fixture();
+  f.failHistoryAck(true);
+  const { job } = await f.jobs.create(f.actor, f.body);
+  const ready = await f.settled(job.jobId, 'ready');
+  await vi.waitFor(async () =>
+    expect(
+      (
+        await assetPool.query('SELECT id FROM mio_library_history WHERE asset_id=$1', [
+          ready.assetIds[0],
+        ])
+      ).rowCount,
+    ).toBe(1),
+  );
+  const first = (
+    await assetPool.query('SELECT id,completed_at FROM mio_library_history WHERE asset_id=$1', [
+      ready.assetIds[0],
+    ])
+  ).rows;
+  await vi.waitFor(() => expect(f.finishHistory).toHaveBeenCalled());
+  await vi.waitFor(async () =>
+    expect(
+      (
+        await pool.query('SELECT lease_id FROM mio_audio_history_outbox WHERE job_id=$1', [
+          job.jobId,
+        ])
+      ).rows[0].lease_id,
+    ).toBeTruthy(),
+  );
+  f.failHistoryAck(false);
+  await pool.query(
+    "UPDATE mio_audio_history_outbox SET lease_until=now()-interval '1 second' WHERE job_id=$1",
+    [job.jobId],
+  );
+  await vi.waitFor(async () =>
+    expect(
+      (
+        await pool.query('SELECT delivered_at FROM mio_audio_history_outbox WHERE job_id=$1', [
+          job.jobId,
+        ])
+      ).rows[0].delivered_at,
+    ).toBeInstanceOf(Date),
+  );
+  expect(
+    (
+      await assetPool.query('SELECT id,completed_at FROM mio_library_history WHERE asset_id=$1', [
+        ready.assetIds[0],
+      ])
+    ).rows,
+  ).toEqual(first);
+  expect(f.submit).toHaveBeenCalledTimes(1);
+});
+it('backfills existing ready TTS records during provider migration and delivers them idempotently', async () => {
+  const f = await fixture();
+  const { job } = await f.jobs.create(f.actor, f.body);
+  const ready = await f.settled(job.jobId, 'ready');
+  await vi.waitFor(async () =>
+    expect(
+      (
+        await pool.query('SELECT delivered_at FROM mio_audio_history_outbox WHERE job_id=$1', [
+          job.jobId,
+        ])
+      ).rows[0].delivered_at,
+    ).toBeInstanceOf(Date),
+  );
+  await f.jobs.close();
+  const before = (
+    await assetPool.query('SELECT id FROM mio_library_history WHERE asset_id=$1', [
+      ready.assetIds[0],
+    ])
+  ).rows;
+  await pool.query('DELETE FROM mio_audio_history_outbox WHERE job_id=$1', [job.jobId]);
+  await pool.query(providerSchemaSQL);
+  await pool.query(providerSchemaSQL);
+  expect(
+    (await pool.query('SELECT job_id FROM mio_audio_history_outbox WHERE job_id=$1', [job.jobId]))
+      .rowCount,
+  ).toBe(1);
+  await f.restart();
+  await vi.waitFor(async () =>
+    expect(
+      (
+        await pool.query('SELECT delivered_at FROM mio_audio_history_outbox WHERE job_id=$1', [
+          job.jobId,
+        ])
+      ).rows[0].delivered_at,
+    ).toBeInstanceOf(Date),
+  );
+  expect(
+    (
+      await assetPool.query('SELECT id FROM mio_library_history WHERE asset_id=$1', [
+        ready.assetIds[0],
+      ])
+    ).rows,
+  ).toEqual(before);
+  expect(f.submit).toHaveBeenCalledTimes(1);
+});
 it('submits the chosen voice upstream ID and keeps the record snapshot immutable', async () => {
   const f = await fixture();
   const voiceRef = randomUUID();
@@ -345,9 +533,36 @@ it('recovers upload and publication failure using the saved output without anoth
     expect((await f.jobs.get(f.actor, job.jobId)).recoverable).toBe(true),
   );
   const registered = f.publishAudio.mock.calls[0]![0];
+  const expectedSha256 = createHash('sha256').update(f.output).digest('hex');
+  expect(registered.sha256).toBe(expectedSha256);
   expect(await f.assets.owned(registered.assetId, f.actor.userId)).toMatchObject({
     state: 'ready',
   });
+  const integrity = () =>
+    assetPool.query(
+      'SELECT asset_id,owner_id,object_key,content_type,size_bytes,sha256,verified_at FROM mio_library_asset_integrity WHERE asset_id=$1',
+      [registered.assetId],
+    );
+  const verified = (await integrity()).rows;
+  expect(verified).toEqual([
+    {
+      asset_id: registered.assetId,
+      owner_id: f.actor.userId,
+      object_key: registered.key,
+      content_type: registered.contentType,
+      size_bytes: String(f.output.length),
+      sha256: expectedSha256,
+      verified_at: expect.any(Date),
+    },
+  ]);
+  const hold = await assetPool.query(
+    "SELECT id,asset_id FROM mio_library_references WHERE owner_id=$1 AND consumer_kind='audio-output' AND resource_id=$2 AND position_key='output'",
+    [f.actor.userId, job.jobId],
+  );
+  expect(hold.rows).toEqual([{ id: expect.any(String), asset_id: registered.assetId }]);
+  expect(
+    (await pool.query('SELECT id FROM mio_audio_records WHERE job_id=$1', [job.jobId])).rowCount,
+  ).toBe(0);
   expect((await f.jobs.get(f.actor, job.jobId)).outputs).toEqual([]);
   f.failPublish(false);
   await f.jobs.recover(f.actor, job.jobId);
@@ -358,13 +573,22 @@ it('recovers upload and publication failure using the saved output without anoth
     expect.objectContaining({
       sizeBytes: registered.sizeBytes,
       etag: registered.etag,
-      sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
+      sha256: expectedSha256,
     }),
     expect.any(AbortSignal),
   );
   expect(
     (await assetPool.query('SELECT id FROM mio_assets WHERE id=$1', [registered.assetId])).rowCount,
   ).toBe(1);
+  expect(
+    (
+      await assetPool.query(
+        "SELECT id,asset_id FROM mio_library_references WHERE owner_id=$1 AND consumer_kind='audio-output' AND resource_id=$2 AND position_key='output'",
+        [f.actor.userId, job.jobId],
+      )
+    ).rows,
+  ).toEqual(hold.rows);
+  expect((await integrity()).rows).toEqual(verified);
 });
 it('retains the supplier checkpoint when asset registration fails and resumes into the asset database', async () => {
   const f = await fixture();
@@ -409,6 +633,72 @@ it('rejects a conflicting ready asset instead of replacing its identity or file'
     source_etag: original.etag,
     filename: original.filename,
   });
+  const integrity = () =>
+    assetPool.query('SELECT * FROM mio_library_asset_integrity WHERE asset_id=$1', [
+      original.assetId,
+    ]);
+  const verified = (await integrity()).rows;
+  const resourceId = randomUUID();
+  const differentBytes = Buffer.from(f.output).fill(0);
+  await expect(
+    f.assets.publishAudio({
+      ...original,
+      reference: { consumerKind: 'audio-output', resourceId },
+      sha256: createHash('sha256').update(differentBytes).digest('hex'),
+    }),
+  ).rejects.toThrow('LIBRARY_INTEGRITY_CONFLICT');
+  expect((await integrity()).rows).toEqual(verified);
+  expect(
+    (
+      await assetPool.query(
+        'SELECT id FROM mio_library_references WHERE owner_id=$1 AND resource_id=$2',
+        [original.ownerId, resourceId],
+      )
+    ).rowCount,
+  ).toBe(0);
+});
+it('rolls back a new audio core row and its integrity when the consumer hold conflicts', async () => {
+  const assets = new AssetStore(assetPool);
+  const bytes = Buffer.from('atomic-audio-publication-fixture');
+  const assetId = randomUUID();
+  const publication = {
+    reference: { consumerKind: 'audio-output' as const, resourceId: randomUUID() },
+    assetId,
+    ownerId: randomUUID(),
+    filename: 'atomic.wav',
+    contentType: 'audio/wav',
+    sizeBytes: bytes.length,
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+    key: `mio/raw/${assetId}/${randomUUID()}`,
+    etag: 'atomic-audio-etag',
+  };
+  await assets.publishAudio(publication);
+  const conflictingId = randomUUID();
+  await expect(
+    assets.publishAudio({
+      ...publication,
+      assetId: conflictingId,
+      key: `mio/raw/${conflictingId}/${randomUUID()}`,
+    }),
+  ).rejects.toThrow('LIBRARY_REFERENCE_CONFLICT');
+  expect(
+    (await assetPool.query('SELECT id FROM mio_assets WHERE id=$1', [conflictingId])).rowCount,
+  ).toBe(0);
+  expect(
+    (
+      await assetPool.query('SELECT asset_id FROM mio_library_asset_integrity WHERE asset_id=$1', [
+        conflictingId,
+      ])
+    ).rowCount,
+  ).toBe(0);
+  expect(
+    (
+      await assetPool.query(
+        "SELECT asset_id FROM mio_library_references WHERE owner_id=$1 AND consumer_kind='audio-output' AND resource_id=$2",
+        [publication.ownerId, publication.reference.resourceId],
+      )
+    ).rows,
+  ).toEqual([{ asset_id: assetId }]);
 });
 it('preserves inspection errors and recovers saved audio without another supplier call', async () => {
   const f = await fixture();
@@ -440,6 +730,13 @@ it('keeps an invalid inspected output out of both published assets and audio rec
     }),
   );
   expect(f.publishAudio).not.toHaveBeenCalled();
+  expect(
+    (
+      await assetPool.query('SELECT asset_id FROM mio_library_asset_integrity WHERE owner_id=$1', [
+        f.actor.userId,
+      ])
+    ).rowCount,
+  ).toBe(0);
   expect(
     (await assetPool.query('SELECT id FROM mio_assets WHERE owner_id=$1', [f.actor.userId]))
       .rowCount,
@@ -507,6 +804,113 @@ it('checks ownership and rejects undeclared parameters, oversized text and missi
     code: 'AUDIO_JOB_NOT_FOUND',
   });
 });
+it('protects clone inputs before admission, preserves independent holds and replays a request once', async () => {
+  const f = await fixture();
+  const sampleAssetId = await f.sample();
+  const body = {
+    requestId: randomUUID(),
+    modelRef: f.modelRef,
+    sampleAssetId,
+    name: '持有样本',
+    auditionText: '这是试听。',
+    sampleAuthorization: true,
+  };
+  f.submit.mockImplementation(async (_admission, _key, input) => ({
+    bytes: Buffer.from('checkpoint-audio-fixture'),
+    voiceId: input.voiceId!,
+  }));
+  f.holdAudioSample.mockRejectedValueOnce(new Error('ASSET_DATABASE_OFFLINE'));
+  await expect(f.jobs.clone(f.actor, body)).rejects.toMatchObject({
+    code: 'AUDIO_STORAGE_UNAVAILABLE',
+  });
+  expect(f.submit).not.toHaveBeenCalled();
+  expect(
+    (
+      await pool.query('SELECT id FROM mio_audio_jobs WHERE owner_id=$1 AND request_id=$2', [
+        f.actor.userId,
+        body.requestId,
+      ])
+    ).rowCount,
+  ).toBe(0);
+  f.holdAudioSample.mockImplementationOnce((input) =>
+    f.assets.holdAudioSample({
+      ...input,
+      sample: { ...input.sample, key: 'different-object' },
+    }),
+  );
+  await expect(f.jobs.clone(f.actor, body)).rejects.toMatchObject({ code: 'AUDIO_SAMPLE_CHANGED' });
+  expect(
+    (
+      await assetPool.query('SELECT id FROM mio_library_references WHERE owner_id=$1', [
+        f.actor.userId,
+      ])
+    ).rowCount,
+  ).toBe(0);
+  const receipts = await Promise.all([f.jobs.clone(f.actor, body), f.jobs.clone(f.actor, body)]);
+  expect(receipts.map((item) => item.created).sort()).toEqual([false, true]);
+  expect(receipts[0]!.job.jobId).toBe(receipts[1]!.job.jobId);
+  await f.settled(receipts[0]!.job.jobId, 'ready');
+  const second = await f.jobs.clone(f.actor, { ...body, requestId: randomUUID() });
+  await f.settled(second.job.jobId, 'ready');
+  const holds = await assetPool.query(
+    "SELECT resource_id,asset_id FROM mio_library_references WHERE owner_id=$1 AND consumer_kind='audio-clone-input' AND position_key='sample'",
+    [f.actor.userId],
+  );
+  expect(holds.rows.map((row) => row.asset_id)).toEqual([sampleAssetId, sampleAssetId]);
+  expect(new Set(holds.rows.map((row) => row.resource_id)).size).toBe(2);
+  expect(f.submit).toHaveBeenCalledTimes(2);
+});
+
+it('rolls back an audio asset whose durable output hold cannot commit and resumes without another POST', async () => {
+  const f = await fixture();
+  await assetPool.query(`CREATE FUNCTION reject_audio_output_hold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected-output-hold-failure'; END $$;
+    CREATE TRIGGER reject_audio_output_hold BEFORE INSERT ON mio_library_references FOR EACH ROW
+    WHEN (NEW.consumer_kind='audio-output') EXECUTE FUNCTION reject_audio_output_hold()`);
+  let jobId: string;
+  let assetId: string;
+  try {
+    const { job } = await f.jobs.create(f.actor, f.body);
+    jobId = job.jobId;
+    await vi.waitFor(async () =>
+      expect(await f.jobs.get(f.actor, jobId)).toMatchObject({
+        recoverable: true,
+        errorCode: 'AUDIO_STORAGE_UNAVAILABLE',
+        outputs: [],
+      }),
+    );
+    assetId = f.publishAudio.mock.calls[0]![0].assetId;
+    expect(
+      (await assetPool.query('SELECT id FROM mio_assets WHERE id=$1', [assetId])).rowCount,
+    ).toBe(0);
+    expect(
+      (
+        await assetPool.query('SELECT id FROM mio_library_references WHERE owner_id=$1', [
+          f.actor.userId,
+        ])
+      ).rowCount,
+    ).toBe(0);
+    expect(
+      (await pool.query('SELECT id FROM mio_audio_records WHERE job_id=$1', [jobId])).rowCount,
+    ).toBe(0);
+  } finally {
+    await assetPool.query(
+      'DROP TRIGGER reject_audio_output_hold ON mio_library_references; DROP FUNCTION reject_audio_output_hold()',
+    );
+  }
+  await f.jobs.recover(f.actor, jobId);
+  const ready = await f.settled(jobId, 'ready');
+  expect(ready.assetIds).toEqual([assetId]);
+  expect(
+    (
+      await assetPool.query(
+        "SELECT asset_id FROM mio_library_references WHERE owner_id=$1 AND consumer_kind='audio-output' AND resource_id=$2 AND position_key='output'",
+        [f.actor.userId, jobId],
+      )
+    ).rows,
+  ).toEqual([{ asset_id: assetId }]);
+  expect(f.submit).toHaveBeenCalledOnce();
+});
+
 it('clones an authorized ready sample then reuses its stable voice reference for TTS', async () => {
   const f = await fixture(),
     sampleAssetId = await f.sample();
@@ -524,6 +928,38 @@ it('clones an authorized ready sample then reuses its stable voice reference for
   });
   const ready = await f.settled(job.jobId, 'ready');
   expect(ready.voiceRef).toBeTruthy();
+  expect(
+    (
+      await assetPool.query(
+        'SELECT consumer_kind,asset_id,position_key FROM mio_library_references WHERE owner_id=$1 ORDER BY consumer_kind',
+        [f.actor.userId],
+      )
+    ).rows,
+  ).toEqual([
+    { consumer_kind: 'audio-clone-input', asset_id: sampleAssetId, position_key: 'sample' },
+    { consumer_kind: 'audio-output', asset_id: ready.assetIds[0], position_key: 'output' },
+  ]);
+  const history = await createHistoryStore(assetDatabase.url, 'audio-reference-test', {
+    downloadUrl: () => 'https://fixture.invalid/signed',
+  });
+  try {
+    expect(await history.resolve(f.actor.userId, [sampleAssetId, ready.assetIds[0]!])).toEqual({
+      items: [sampleAssetId, ready.assetIds[0]!].map((assetId) => ({ assetId, available: false })),
+    });
+  } finally {
+    await history.close();
+  }
+  expect(
+    (await pool.query('SELECT job_id FROM mio_audio_history_outbox WHERE job_id=$1', [job.jobId]))
+      .rowCount,
+  ).toBe(0);
+  expect(
+    (
+      await assetPool.query('SELECT id FROM mio_library_history WHERE asset_id=$1', [
+        ready.assetIds[0],
+      ])
+    ).rowCount,
+  ).toBe(0);
   expect(f.inspect).toHaveBeenCalledWith(
     expect.objectContaining({ purpose: 'sample', assetId: sampleAssetId }),
     expect.any(AbortSignal),

@@ -185,7 +185,7 @@ BYOK 选模和 fresh 输入另可返回 404 PROVIDER_NOT_CONFIGURED；409 PROVID
 
 reasoning 来自声明支持推理的路由本轮产生的真实思考增量。tool-status 只含请求 ID、已授权工具名称及 `running`、`completed` 或 `failed`。工具名称以本轮实际授权为准。通用和剧本会话使用已获授权的图片工具；视频执行配置就绪时该集合另含视频工具。音频工具见下文。此状态对应工具本次执行，图片和视频任务的进度与产物仍查卡片或任务回执。思考增量与工具状态仅在连接期间可见，公开 GET history 继续投影正式消息、有效图片与视频任务卡片和轮次状态。
 
-音频会话的快照携带 `audioSelection`。`audio-selection` 事件携带 `{conversationId,selection}`，用于同步最新版本。`tool-status` 可携带 `list_audio_models`、`list_audio_voices`、`select_audio_voice`、`submit_audio_job`、`clone_audio_voice`、`get_audio_job`。通过持久化检查且合法的后三项结果可发布 `tool` 帧，形状为 `{requestId,tool,job}`。断线后查询同一消息回执和持久历史，作品状态由音频 `jobId` 独立查询。
+音频会话的快照携带 `audioSelection`。`audio-selection` 事件携带 `{conversationId,selection}`，用于同步最新版本。`tool-status` 可携带 `list_audio_models`、`list_audio_voices`、`select_audio_voice`、`submit_audio_job`、`clone_audio_voice`、`get_audio_job`。通过持久化检查且合法的后三项结果可发布 `tool` 帧，形状为 `{requestId,tool,job}`。断线后查询同一消息回执和持久历史，作品状态由音频 `jobId` 独立查询。启用资产持有接缝时，非空音频输出须先完成会话独立持有才能成功发布卡片；失败不发布成功 `tool` 帧，既有音频任务继续独立查询。分叉前按持久历史前缀为继承的音频卡片原件建立子会话自己的位置引用，排队无输出不制造引用，严格解析失败保留可重试分叉。该引用复用历史 `conversation-image` 类型但不限制媒体类型，不赋予通用选材权限；持有先提交、原生日志后提交之间仍可能留下保守引用。
 
 水位 `{estimatedTokens,contextWindow,compacted}` 在可估算时随 snapshot 与轮次或手动压缩的结算状态返回。BYOK snapshot 显示发起订阅时当前可用的绑定路由窗口；结算 state 显示本次已受理请求的冻结窗口。用 `contextWindow: null` 表示缺少适用的路由窗口，`compacted: true` 表示上下文含已持久化的压缩检查点。估算无法取得时省略该字段，回执照常返回。窗口只读取本地元数据，公开字段不含提示词、摘要、凭据或原始工具输出。
 

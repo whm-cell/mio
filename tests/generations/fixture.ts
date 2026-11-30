@@ -6,6 +6,7 @@ import { Pool } from 'pg';
 import sharp from 'sharp';
 import { vi } from 'vitest';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
+import { assetLibrarySchemaSQL } from '../../src/asset-library/schema.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
 import { createProviderService } from '../../src/providers/service.ts';
@@ -26,6 +27,7 @@ export async function generationFixture(asyncModel = 'image-vidu-q2') {
   const database = await authDatabase();
   const pool = new Pool({ connectionString: database.url });
   await pool.query(assetSchemaSQL);
+  await pool.query(assetLibrarySchemaSQL);
   await pool.query(generationSchemaSQL);
   await pool.query(generationSchemaSQL);
   await pool.query(providerSchemaSQL);

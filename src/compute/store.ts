@@ -1,6 +1,7 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createLogger } from '@mio/foundation/logging';
 import { createId } from '@mio/foundation/identifiers';
+import { epochMs } from '@mio/foundation/time';
 import { Pool } from 'pg';
 import { COMPUTE_PROFILE, COMPUTE_VERSION } from '@mio/compute-contracts';
 import type { ComputeAttempt, ComputeCommandV1, ComputeResultV1 } from '@mio/compute-contracts';
@@ -8,6 +9,14 @@ import { checkComputeSchema } from './schema.ts';
 import { ComputeError } from './errors.ts';
 import { checkComputeCapacity, lockComputeCapacity } from './capacity.ts';
 import { computeTransaction } from './database.ts';
+import {
+  bindLibraryReference,
+  generatedDisplayName,
+  registerLibraryOutput,
+  releaseLibraryReference,
+} from '../asset-library/store.ts';
+import { checkAssetLibrarySchema } from '../asset-library/schema.ts';
+import { recordAssetIntegrities } from '../asset-library/integrity.ts';
 const log = createLogger('app', 'compute-store');
 
 export interface JobRow {
@@ -112,7 +121,7 @@ export class ComputeStore {
       await checkComputeCapacity(client, owner);
       const asset = (
         await client.query<{ raw_key: string; size_bytes: string }>(
-          "SELECT raw_key,size_bytes FROM mio_assets WHERE id=$1 AND owner_id=$2 AND state='ready' AND asset_kind='original' FOR SHARE",
+          "SELECT raw_key,size_bytes FROM mio_assets WHERE id=$1 AND owner_id=$2 AND state='ready' AND asset_kind='original' FOR UPDATE",
           [assetId, owner],
         )
       ).rows[0];
@@ -128,6 +137,13 @@ export class ComputeStore {
           [id, owner, requestId, assetId, key, size, etag, attemptId, commandId],
         )
       ).rows[0]!;
+      await bindLibraryReference(client, {
+        ownerId: owner,
+        assetId,
+        consumerKind: 'compute-task',
+        resourceId: id,
+        positionKey: 'input',
+      });
       await client.query('INSERT INTO mio_compute_outbox(id,job_id,command) VALUES($1,$2,$3)', [
         commandId,
         id,
@@ -217,10 +233,40 @@ export class ComputeStore {
           VALUES($1,$2,'transcoded.mp4','video/mp4',$3,NULL,$4,'ready',now(),now(),'derived')`,
           [asset, job.owner_id, result.output.sizeBytes, result.output.key],
         );
+        await recordAssetIntegrities(client, [
+          {
+            ownerId: job.owner_id,
+            assetId: asset,
+            objectKey: result.output.key,
+            contentType: 'video/mp4',
+            sizeBytes: result.output.sizeBytes,
+            sha256: result.output.sha256,
+          },
+        ]);
+        const date = new Date(epochMs());
+        const displayName = await generatedDisplayName(client, '转码', '转码', 'mp4', date);
+        await registerLibraryOutput(client, {
+          ownerId: job.owner_id,
+          sourceKind: 'transcode',
+          businessTaskId: job.id,
+          outputIndex: 0,
+          assetId: asset,
+          completedAt: date,
+          displayName,
+          mediaType: 'video',
+          sourceSnapshot: { sourceName: '视频转码' },
+        });
         await client.query(
           "UPDATE mio_compute_jobs SET state='succeeded',result_asset_id=$2,error_code=NULL,updated_at=now() WHERE id=$1",
           [job.id, asset],
         );
+        await releaseLibraryReference(client, {
+          ownerId: job.owner_id,
+          assetId: job.input_asset_id,
+          consumerKind: 'compute-task',
+          resourceId: job.id,
+          positionKey: 'input',
+        });
       } else if (result.state === 'failed' && retryable.has(result.errorCode) && job.attempt < 3) {
         const next = (
           await client.query<JobRow>(
@@ -238,6 +284,13 @@ export class ComputeStore {
           "UPDATE mio_compute_jobs SET state='failed',error_code=$2,updated_at=now() WHERE id=$1",
           [job.id, result.errorCode],
         );
+        await releaseLibraryReference(client, {
+          ownerId: job.owner_id,
+          assetId: job.input_asset_id,
+          consumerKind: 'compute-task',
+          resourceId: job.id,
+          positionKey: 'input',
+        });
       } else {
         await client.query(
           "UPDATE mio_compute_jobs SET state='running',error_code=$2,updated_at=now() WHERE id=$1",
@@ -263,9 +316,12 @@ export async function createComputeStore(databaseURL: string) {
   pool.on('error', () => log.error('COMPUTE_DATABASE_CONNECTION_ERROR'));
   try {
     await checkComputeSchema(pool);
+    await checkAssetLibrarySchema(pool);
     return new ComputeStore(pool);
   } catch {
     await pool.end();
-    throw new Error('COMPUTE_SCHEMA: run compute:migrate and check database access');
+    throw new Error(
+      'COMPUTE_SCHEMA: run compute:migrate and asset-library:migrate and check database access',
+    );
   }
 }

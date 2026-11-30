@@ -17,6 +17,8 @@ import type { AccountCredentialSnapshot } from '../providers/contracts.ts';
 import { MaterialAuthStore, withMaterialTransaction } from './auth-store.ts';
 import { checkMaterialAuthSchema } from './auth-schema.ts';
 import { checkMaterialSchema } from './schema.ts';
+import { bindLibraryReference } from '../asset-library/store.ts';
+import { checkAssetLibrarySchema } from '../asset-library/schema.ts';
 
 const log = createLogger('app', 'material-store');
 const missing = () => new MaterialError(HTTP_STATUS.NOT_FOUND, 'MATERIAL_NOT_FOUND');
@@ -26,6 +28,21 @@ const syncExpired = `(last_sync_status IS NOT DISTINCT FROM 'running' AND
 const groupMaterialCount = `(SELECT count(*)::int FROM mio_materials m
   WHERE m.owner_id=g.owner_id AND m.group_id=g.id AND m.state<>'deleted') AS material_count`;
 type Query = Pick<Pool, 'query'> | PoolClient;
+
+async function releaseDeletedMaterialReferences(
+  client: PoolClient,
+  owner: string,
+  id: string,
+  group: boolean,
+) {
+  await client.query(
+    `DELETE FROM mio_library_references r USING mio_materials m
+     WHERE m.owner_id=$1 AND ${group ? 'm.group_id' : 'm.id'}=$2 AND m.state='deleted'
+       AND r.owner_id=m.owner_id AND r.consumer_kind='material' AND r.resource_id=m.id::text
+       AND r.position_key='source' AND r.asset_id=m.source_asset_id`,
+    [owner, id],
+  );
+}
 export interface MaterialCursor {
   createdAt: string;
   id: string;
@@ -221,7 +238,7 @@ export class MaterialStore {
         throw conflict('MATERIAL_GROUP_NOT_READY');
       await this.assertIdle(client, owner, current);
       const asset = await client.query(
-        "SELECT 1 FROM mio_assets WHERE owner_id=$1 AND id=$2 AND state='ready' AND raw_key=$3 AND size_bytes=$4 AND content_type=$5 FOR SHARE",
+        "SELECT 1 FROM mio_assets WHERE owner_id=$1 AND id=$2 AND state='ready' AND raw_key=$3 AND size_bytes=$4 AND content_type=$5 FOR UPDATE",
         [owner, assetId, source.rawKey, source.size, source.contentType],
       );
       if (!asset.rowCount) throw conflict('ASSET_NOT_READY');
@@ -259,6 +276,13 @@ export class MaterialStore {
         VALUES($1,$2,'onelink',$3,$4,'image',$5,'registering',$6,$7)`,
         [id, owner, current.id, assetId, name, source, credential.credentialVersion],
       );
+      await bindLibraryReference(client, {
+        ownerId: owner,
+        assetId,
+        consumerKind: 'material',
+        resourceId: id,
+        positionKey: 'source',
+      });
       await this.claimGroupLease(client, owner, current.id, lease, 75);
       return {
         operation: (
@@ -594,12 +618,14 @@ export class MaterialStore {
       await this.assertIdle(client, owner, group, material?.id);
       if (kind === 'group') await this.assertEmpty(client, owner, id);
       const table = kind === 'group' ? 'mio_material_groups' : 'mio_materials';
-      return (
+      const deleted = (
         await client.query<GroupRow | MaterialRow>(
           `UPDATE ${table} SET state='deleted',revision=revision+1,deleted_at=now(),updated_at=now() WHERE owner_id=$1 AND id=$2 RETURNING *`,
           [owner, id],
         )
       ).rows[0]!;
+      if (kind === 'material') await releaseDeletedMaterialReferences(client, owner, id, false);
+      return deleted;
     });
   }
 
@@ -748,6 +774,7 @@ export class MaterialStore {
         [owner, id],
       );
     else await this.assertEmpty(client, owner, id!);
+    if (confirmed) await releaseDeletedMaterialReferences(client, owner, id!, true);
   }
 
   async finishDelete(
@@ -772,6 +799,7 @@ export class MaterialStore {
           [owner, id],
         );
         if (saved.rowCount !== 1) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
+        await releaseDeletedMaterialReferences(client, owner, id!, false);
       }
       const closed = await client.query(
         "UPDATE mio_material_operations SET state='succeeded',result_local_id=$2,upstream_request_id=$6,lease_id=NULL,lease_until=NULL,updated_at=now() WHERE owner_id=$1 AND id=$3 AND lease_id=$4 AND input_hash=$5 AND lease_until>clock_timestamp()",
@@ -861,6 +889,8 @@ export class MaterialStore {
           ],
         )
       ).rows[0]!;
+      if (observation.state === 'deleted')
+        await releaseDeletedMaterialReferences(client, owner, row.id, false);
       const released = await client.query(
         "UPDATE mio_material_groups SET sync_lease_id=NULL,sync_lease_until=NULL WHERE owner_id=$1 AND id=$2 AND sync_lease_id=$3 AND sync_lease_until>clock_timestamp() AND state='ready'",
         [owner, group.id, lease],
@@ -967,6 +997,8 @@ export class MaterialStore {
                     [owner, id],
                   );
           if (saved.rowCount !== 1) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
+          if (current.kind === 'delete_material_upstream')
+            await releaseDeletedMaterialReferences(client, owner, id!, false);
         }
         await client.query(
           "UPDATE mio_material_operations SET state='succeeded',error_code=NULL,result_local_id=$4,lease_id=NULL,lease_until=NULL,updated_at=now() WHERE owner_id=$1 AND id=$2 AND lease_id=$3",
@@ -1007,6 +1039,7 @@ export async function createMaterialStore(
   pool.on('error', () => log.error('MATERIAL_DATABASE_CONNECTION_ERROR'));
   try {
     await checkMaterialSchema(pool);
+    await checkAssetLibrarySchema(pool);
     if (requireAuthentication) await checkMaterialAuthSchema(pool);
     const hasAuthSessions =
       requireAuthentication ||
@@ -1020,6 +1053,8 @@ export async function createMaterialStore(
     return new MaterialStore(pool, authentication, hasAuthSessions);
   } catch {
     await pool.end();
-    throw new Error('MATERIAL_SCHEMA: run materials:migrate and check database access');
+    throw new Error(
+      'MATERIAL_SCHEMA: run materials:migrate and asset-library:migrate and check database access',
+    );
   }
 }

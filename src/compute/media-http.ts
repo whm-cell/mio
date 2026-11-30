@@ -68,7 +68,12 @@ export function createMediaHandler(
       if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
       if (hls) {
         const text = await service.hls(actor, id!, assetId);
-        response.writeHead(HTTP_STATUS.OK, { 'content-type': HLS_PLAYLIST_CONTENT_TYPE }).end(text);
+        response
+          .writeHead(HTTP_STATUS.OK, {
+            'content-type': HLS_PLAYLIST_CONTENT_TYPE,
+            'content-length': Buffer.byteLength(text),
+          })
+          .end(text);
         return;
       }
       let result: unknown;

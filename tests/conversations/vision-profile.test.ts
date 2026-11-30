@@ -90,7 +90,7 @@ beforeAll(async () => {
     MIO_PROVIDERS_MASTER_KEY_ID: 'vision-fixture',
     MIO_CONVERSATIONS_DATABASE_URL: database.url,
   };
-  for (const domain of ['auth', 'assets', 'providers', 'conversations']) {
+  for (const domain of ['auth', 'assets', 'asset-library', 'providers', 'conversations']) {
     const result = spawnSync(
       process.execPath,
       [`scripts/service/migrate-${domain}.ts`, '--apply'],

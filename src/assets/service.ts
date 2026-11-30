@@ -318,6 +318,8 @@ export function createAssetService(store: AssetStore, objects: AssetObjectStore)
     complete(actor: AssetPrincipal, id: string) {
       return admit(async () => {
         let row = await store.owned(id, actor.userId);
+        if (row.upload_scope)
+          throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_UPLOAD_SCOPE_REQUIRED');
         if (stop.signal.aborted)
           throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
         if (row.state === 'ready') return present(row);

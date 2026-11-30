@@ -60,6 +60,7 @@ export type VideoMaterializer = (
   row: VideoExecution,
   videos: VideoResultSource[],
   signal: AbortSignal,
+  onOutput?: (output: VideoMaterializedOutput) => Promise<void>,
 ) => Promise<VideoMaterializedOutput[]>;
 
 export type VideoSubmitResult =

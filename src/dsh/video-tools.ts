@@ -246,6 +246,14 @@ export function registerConversationVideoTools(
   const polledPendingJobs = new Set<string>();
   const inFlightPollByJobId = new Map<string, Promise<void>>();
 
+  async function retainOutputs(job: ConversationVideoJobView, callId: string) {
+    const assetIds = job.outputs.flatMap((output) =>
+      output.assetId === null ? [] : [output.assetId],
+    );
+    if (assetIds.length) await run.retainToolOutputs?.(assetIds, callId);
+    return job;
+  }
+
   agentCtx.tools.register(
     closedParametersTool(
       defineTool({
@@ -374,7 +382,7 @@ export function registerConversationVideoTools(
             };
             const job = sanitizeVideoJob(await bridge.createVideo(actor, request));
             if (NON_TERMINAL_STATES.has(job.status)) submittedPendingJobs.add(job.jobId);
-            return job;
+            return await retainOutputs(job, exec.callId);
           } catch (error) {
             return sanitizedError(error);
           }
@@ -414,7 +422,7 @@ export function registerConversationVideoTools(
           try {
             const job = sanitizeVideoJob(await bridge.recoverVideo(actor, args.jobId));
             if (NON_TERMINAL_STATES.has(job.status)) polledPendingJobs.add(job.jobId);
-            return job;
+            return await retainOutputs(job, exec.callId);
           } catch (error) {
             return sanitizedError(error);
           }
@@ -469,7 +477,7 @@ export function registerConversationVideoTools(
           try {
             const job = sanitizeVideoJob(await bridge.getVideo(actor, args.jobId));
             if (NON_TERMINAL_STATES.has(job.status)) polledPendingJobs.add(job.jobId);
-            return job;
+            return await retainOutputs(job, exec.callId);
           } catch (error) {
             return sanitizedError(error);
           } finally {

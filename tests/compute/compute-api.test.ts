@@ -119,6 +119,7 @@ beforeAll(async () => {
   for (const file of [
     'scripts/service/migrate-auth.ts',
     'scripts/service/migrate-assets.ts',
+    'scripts/service/migrate-asset-library.ts',
     'scripts/service/migrate-compute.ts',
     'scripts/service/migrate-generations.ts',
     'scripts/service/migrate-providers.ts',

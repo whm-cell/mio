@@ -6,6 +6,7 @@ import { AudioError, audioText, audioParameters, AUDIO_SAMPLE_BYTES } from '../c
 import type { AudioContext, AudioJobView, AudioOperation } from '../contracts.ts';
 import type { ProviderService } from '../../providers/service.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
+import { AssetError } from '../../assets/contracts.ts';
 import type { AudioStore, AudioJobViewRow } from './store.ts';
 import type { submitAudio, downloadAudio } from '../../integrations/onelink/audio.ts';
 import { createAudioExecution } from './execution.ts';
@@ -126,6 +127,7 @@ export function createAudioJobService(
   const admissions = new Set<Promise<unknown>>();
   let polling: Promise<void> | undefined;
   let closing: Promise<void> | undefined;
+  let preferHistory = true;
   const execute = createAudioExecution(
     store,
     providers,
@@ -150,8 +152,40 @@ export function createAudioJobService(
     polling = (async () => {
       try {
         while (!stop.signal.aborted && active.size < 2) {
+          const history = preferHistory ? await store.claimHistory() : undefined;
+          if (history) {
+            preferHistory = false;
+            const task = (async () => {
+              let success = false;
+              try {
+                await assets.publishAudioHistory({
+                  jobId: history.job_id,
+                  ownerId: history.owner_id,
+                  assetId: history.asset_id,
+                  text: history.text,
+                  format: history.format,
+                  completedAt: history.completed_at,
+                });
+                success = true;
+              } catch {
+                log.error('AUDIO_HISTORY_DELIVERY_FAILED');
+              }
+              await store
+                .finishHistory(history, success)
+                .catch(() => log.error('AUDIO_HISTORY_ACK_FAILED'));
+            })().finally(() => active.delete(task));
+            active.add(task);
+            continue;
+          }
           const job = await store.claim();
-          if (!job) break;
+          if (!job) {
+            if (!preferHistory) {
+              preferHistory = true;
+              continue;
+            }
+            break;
+          }
+          preferHistory = true;
           const task = execute(job).finally(() => {
             active.delete(task);
           });
@@ -285,6 +319,20 @@ export function createAudioJobService(
           expectedSampleFingerprint !== audioSampleFingerprint(sample)
         )
           throw new AudioError(409, 'AUDIO_SAMPLE_CHANGED');
+        assertOpen();
+        await assets
+          .holdAudioSample({
+            ownerId: actor.userId,
+            assetId: sampleAssetId,
+            requestId,
+            inputDigest: hash,
+            sample,
+          })
+          .catch((error: unknown) => {
+            if (error instanceof AssetError && error.code === 'ASSET_SOURCE_CHANGED')
+              throw new AudioError(409, 'AUDIO_SAMPLE_CHANGED');
+            throw new AudioError(503, 'AUDIO_STORAGE_UNAVAILABLE');
+          });
         assertOpen();
         const result = await store.create(
           actor.userId,

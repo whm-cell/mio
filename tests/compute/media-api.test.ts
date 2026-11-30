@@ -13,6 +13,7 @@ import type {
 } from '@mio/compute-contracts';
 import type { AssetObjectStore, AssetPrincipal } from '../../src/assets/contracts.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
+import { assetLibrarySchemaSQL } from '../../src/asset-library/schema.ts';
 import { computeSchemaSQL } from '../../src/compute/schema.ts';
 import { ComputeBroker } from '../../src/integrations/rabbitmq.ts';
 import { createMediaHandler } from '../../src/compute/media-http.ts';
@@ -147,6 +148,7 @@ beforeAll(async () => {
   database = await authDatabase();
   observer = new Pool({ connectionString: database.url });
   await observer.query(assetSchemaSQL);
+  await observer.query(assetLibrarySchemaSQL);
   await observer.query(computeSchemaSQL);
 }, 45000);
 afterAll(async () => {

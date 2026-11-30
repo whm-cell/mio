@@ -1,4 +1,9 @@
-import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { createLibraryDeletionHandler } from './asset-library/deletion-http.ts';
+import { createLibraryDownloads } from './asset-library/downloads.ts';
+import { createDownloadHandler } from './asset-library/downloads-http.ts';
+import { createCanvasProjects } from './canvas/store.ts';
+import { createCanvasHandler } from './canvas/http.ts';
+import { createCanvasImageExecutionService } from './canvas/execution-service.ts';
 import { monotonicMs } from '@mio/foundation/time';
 import { createId } from '@mio/foundation/identifiers';
 import type { Context } from '@deepseek-ai/cordis';
@@ -47,7 +52,6 @@ import { createProviderStore } from './providers/store.ts';
 import { createProviderService } from './providers/service.ts';
 import type { ProviderService } from './providers/service.ts';
 import { createProviderHandler } from './providers/http.ts';
-import { AssetError } from './assets/contracts.ts';
 import { readAssetConfig } from './assets/config.ts';
 import { createAssetStore } from './assets/store.ts';
 import type { AssetStore } from './assets/store.ts';
@@ -59,6 +63,12 @@ import { createAudioMediaClient } from './audio/media.ts';
 import { createAssetService } from './assets/service.ts';
 import { startAssetDerivatives } from './assets/derivatives.ts';
 import { createAssetHandler } from './assets/http.ts';
+import { createHistoryStore } from './asset-library/history.ts';
+import { createHistoryHandler } from './asset-library/http.ts';
+import { createRecycleHandler } from './asset-library/recycle-http.ts';
+import { createPersonalFolders } from './asset-library/personal-folders.ts';
+import { createPersonalUploads } from './asset-library/personal-uploads.ts';
+import { createPersonalFolderHandler } from './asset-library/personal-http.ts';
 import { createCosStorage } from './integrations/cos.ts';
 import { readComputeConfig } from './compute/config.ts';
 import { createComputeStore } from './compute/store.ts';
@@ -120,8 +130,6 @@ class ConversationTokenMeter extends TokenMeter {
   static override inject = [];
 }
 
-const AVATAR_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
-
 export interface Config {
   tokenEnv: string;
   allowedOrigins: string[];
@@ -176,6 +184,24 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const rabbitmqMonitorConfig = adminConfig ? readRabbitmqMonitorConfig() : undefined;
   const redisMonitorConfig = adminConfig ? readRedisMonitorConfig() : undefined;
   const imageEnabled = Boolean(generationConfig);
+  const deletionFlag = process.env.MIO_ASSET_LIBRARY_DELETIONS_ENABLED;
+  if (deletionFlag !== undefined && !['true', 'false'].includes(deletionFlag))
+    throw new Error(
+      'ASSET_LIBRARY_CONFIG: MIO_ASSET_LIBRARY_DELETIONS_ENABLED must be true or false',
+    );
+  const libraryDeletionsEnabled = deletionFlag === 'true';
+  if (libraryDeletionsEnabled && (!authConfig || !assetConfig))
+    throw new Error('ASSET_LIBRARY_CONFIG: deletion requires authentication and assets');
+  const personalLibraryEnabled = process.env.MIO_PERSONAL_LIBRARY_ENABLED === 'true';
+  const canvasEnabled = process.env.MIO_CANVAS_ENABLED === 'true';
+  if (process.env.MIO_CANVAS_ENABLED !== undefined && !canvasEnabled)
+    throw new Error('CANVAS_CONFIG: MIO_CANVAS_ENABLED must be true');
+  if (canvasEnabled && (!authConfig || !assetConfig))
+    throw new Error('CANVAS_CONFIG: authentication and assets required');
+  if (process.env.MIO_PERSONAL_LIBRARY_ENABLED !== undefined && !personalLibraryEnabled)
+    throw new Error('PERSONAL_LIBRARY_CONFIG: MIO_PERSONAL_LIBRARY_ENABLED must be true');
+  if (personalLibraryEnabled && (!authConfig || !assetConfig))
+    throw new Error('PERSONAL_LIBRARY_CONFIG: authentication and assets required');
   if (oneLinkSsoConfig && !authConfig)
     throw new Error('ONELINK_SSO_CONFIG: authentication required');
   if (adminConfig && (!authConfig || !providerConfig))
@@ -243,20 +269,21 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     let derivatives: ReturnType<typeof startAssetDerivatives> | undefined;
     let audio: AudioJobService | undefined;
     let assetResources: { store: AssetStore; objects: AssetObjectStore } | undefined;
+    let assetHistory: Awaited<ReturnType<typeof createHistoryStore>> | undefined;
+    let libraryDownloads: Awaited<ReturnType<typeof createLibraryDownloads>> | undefined;
+    let canvasProjects: Awaited<ReturnType<typeof createCanvasProjects>> | undefined;
+    let canvasImageExecutions: ReturnType<typeof createCanvasImageExecutionService> | undefined;
+    let personalFolders: Awaited<ReturnType<typeof createPersonalFolders>> | undefined;
+    let personalUploads: Awaited<ReturnType<typeof createPersonalUploads>> | undefined;
     let vision: ReturnType<typeof createConversationVision> | undefined;
     const verifyAvatarAsset = async (
       identity: { userId: string; sessionId: string },
       assetId: string,
     ): Promise<'ok' | 'not_found' | 'not_ready' | 'invalid_type' | 'unavailable'> => {
-      if (!assets) return 'unavailable';
+      if (!assetResources) return 'unavailable';
       try {
-        const asset = await assets.get(identity, assetId);
-        if (asset.status !== 'ready') return 'not_ready';
-        if (!AVATAR_MIME_TYPES.has(asset.contentType.toLowerCase())) return 'invalid_type';
-        return 'ok';
-      } catch (error) {
-        if (error instanceof AssetError && error.status === HTTP_STATUS.NOT_FOUND)
-          return 'not_found';
+        return await assetResources.store.holdAvatarAsset(identity.userId, assetId);
+      } catch {
         return 'unavailable';
       }
     };
@@ -267,6 +294,39 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         const objects = createCosStorage(assetConfig);
         assetResources = { store, objects };
         const acquired = (assets = createAssetService(store, objects));
+        const history = (assetHistory = await createHistoryStore(
+          assetConfig.databaseURL,
+          assetConfig.secretKey,
+          objects,
+        ));
+        if (personalLibraryEnabled) {
+          personalFolders = await createPersonalFolders(
+            assetConfig.databaseURL,
+            assetConfig.secretKey,
+            libraryDeletionsEnabled,
+          );
+          personalUploads = await createPersonalUploads(
+            assetConfig.databaseURL,
+            objects,
+            Boolean(computeConfig),
+          );
+        }
+        libraryDownloads = await createLibraryDownloads(
+          assetConfig.databaseURL,
+          objects,
+          personalLibraryEnabled,
+        );
+        const downloads = libraryDownloads;
+        if (canvasEnabled)
+          canvasProjects = await createCanvasProjects(
+            assetConfig.databaseURL,
+            authConfig.secret,
+            objects,
+          );
+        const canvases = canvasProjects;
+        if (canvases)
+          canvasImageExecutions = createCanvasImageExecutionService(canvases, () => generations);
+        const folders = personalFolders;
         vision = createConversationVision((owner, id, expected, signal) =>
           acquired.readVisionSource(owner, id, expected, signal),
         );
@@ -277,6 +337,14 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               () => materials?.close(),
               () => audio?.close(),
               () => derivatives?.close(),
+              () => history.close(),
+              () => downloads.close(),
+              async () => {
+                await canvasImageExecutions?.close();
+                await canvases?.close();
+              },
+              () => personalUploads?.close(),
+              () => folders?.close(),
               () => acquired.close(),
             ),
         );
@@ -284,11 +352,96 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           ctx.webServer.register({
             kind: 'prefix',
             path: '/api/v1/assets',
-            handler: createAssetHandler(acquired, auth.identity, authConfig.origins),
+            handler: createAssetHandler(
+              acquired,
+              auth.identity,
+              authConfig.origins,
+              history.resolve,
+            ),
           }),
         );
+        ctx.effect(() =>
+          ctx.webServer.register({
+            kind: 'exact',
+            path: '/api/v1/asset-history',
+            handler: createHistoryHandler(history, auth.identity, authConfig.origins),
+          }),
+        );
+        for (const path of [
+          '/api/v1/asset-library/capabilities',
+          '/api/v1/asset-history/deletions',
+          '/api/v1/personal-library/deletions',
+        ])
+          ctx.effect(() =>
+            ctx.webServer.register({
+              kind: 'exact',
+              path,
+              handler: createLibraryDeletionHandler(
+                history,
+                folders,
+                auth.identity,
+                authConfig.origins,
+                libraryDeletionsEnabled,
+              ),
+            }),
+          );
+        for (const path of ['/api/v1/recycle-bin', '/api/v1/recycle-bin/restores'])
+          ctx.effect(() =>
+            ctx.webServer.register({
+              kind: 'exact',
+              path,
+              handler: createRecycleHandler(history, auth.identity, authConfig.origins),
+            }),
+          );
+        for (const path of ['/api/v1/downloads/resolve', '/api/v1/downloads/manifest'])
+          ctx.effect(() =>
+            ctx.webServer.register({
+              kind: 'exact',
+              path,
+              handler: createDownloadHandler(downloads, auth.identity, authConfig.origins),
+            }),
+          );
+        if (canvases)
+          for (const path of [
+            '/api/v1/canvas-projects',
+            '/api/v1/canvases',
+            '/api/v1/canvas-project-imports',
+          ])
+            ctx.effect(() =>
+              ctx.webServer.register({
+                kind: path === '/api/v1/canvas-project-imports' ? 'exact' : 'prefix',
+                path,
+                handler: createCanvasHandler(canvases, auth.identity, authConfig.origins, {
+                  ...(canvasImageExecutions ? { executions: canvasImageExecutions } : {}),
+                  history,
+                }),
+              }),
+            );
+        if (folders)
+          ctx.effect(() =>
+            ctx.webServer.register({
+              kind: 'prefix',
+              path: '/api/v1/personal-library',
+              handler: createPersonalFolderHandler(
+                folders,
+                auth.identity,
+                authConfig.origins,
+                personalUploads,
+              ),
+            }),
+          );
       } catch (error) {
-        await (assets ? assets.close() : store.close());
+        await closeMioResources(
+          () => personalUploads?.close(),
+          () => personalFolders?.close(),
+          () => assetHistory?.close(),
+          () => libraryDownloads?.close(),
+          async () => {
+            await canvasImageExecutions?.close();
+            await canvasProjects?.close();
+          },
+          () => (assets ? assets.close() : store.close()),
+        );
         throw error;
       }
     }
@@ -779,6 +932,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
                     return resolve ? resolve(lookup) : null;
                   },
                   audioTools,
+                  assetHistory?.holdConversationInputs,
                 ));
             const ownedHttp = (http = createConversationHandler(
               ownedConversations,

@@ -8,6 +8,7 @@ import type { VideoJobCommand } from './video-execution.ts';
 export type { VideoJobCommand } from './video-execution.ts';
 import { VIDEO_GLOBAL_QUOTA, VIDEO_USER_QUOTA } from './video-contracts.ts';
 import type { VideoCreateRequest, VideoJobView } from './video-contracts.ts';
+import { bindLibraryReference } from '../asset-library/store.ts';
 
 const VIDEO_QUOTA_LOCK = 672049926;
 const ACTIVE_STATES = "'accepted','submitted','processing','materializing'";
@@ -104,7 +105,7 @@ export class VideoGenerationStore {
         return;
       const checkpoint = row.checkpoint as { videos?: unknown; cleaned?: boolean } | null;
       if (
-        row.state !== 'materialization_failed' ||
+        !['materialization_failed', 'partial'].includes(row.state) ||
         row.phase !== 'done' ||
         !checkpoint ||
         checkpoint.cleaned ||
@@ -150,6 +151,23 @@ export class VideoGenerationStore {
       }
       await capacity(client, ownerId);
       const jobId = createId();
+      const inputs = command.inputSnapshot.map((input, index) => ({ ...input, index }));
+      inputs.sort((a, b) => a.assetId.localeCompare(b.assetId) || a.index - b.index);
+      for (const input of inputs) {
+        const found = await client.query(
+          "SELECT 1 FROM mio_assets WHERE id=$1 AND owner_id=$2 AND state='ready' AND raw_key IS NOT NULL FOR UPDATE",
+          [input.assetId, ownerId],
+        );
+        if (!found.rowCount)
+          throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
+        await bindLibraryReference(client, {
+          ownerId,
+          assetId: input.assetId,
+          consumerKind: 'video-generation-task',
+          resourceId: jobId,
+          positionKey: `input:${input.index}`,
+        });
+      }
       await client.query(
         `INSERT INTO mio_video_jobs
           (id,owner_id,request_id,input_hash,command,admitted,route_snapshot,state)
@@ -195,7 +213,7 @@ export class VideoGenerationStore {
     if (!row) throw new GenerationError(HTTP_STATUS.NOT_FOUND, 'JOB_NOT_FOUND');
     const request = row.command.request;
     const recoverable =
-      row.state === 'materialization_failed' &&
+      ['materialization_failed', 'partial'].includes(row.state) &&
       row.phase === 'done' &&
       !row.checkpoint?.cleaned &&
       Array.isArray(row.checkpoint?.videos) &&

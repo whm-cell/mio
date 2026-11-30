@@ -26,6 +26,7 @@ import type { MediaStore as WorkerObjects } from '../../compute/src/media-worker
 import { ResourceSlots } from '../../compute/src/resource-slots.ts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
+import { assetLibrarySchemaSQL } from '../../src/asset-library/schema.ts';
 import { createMediaHandler } from '../../src/compute/media-http.ts';
 import { createMediaService } from '../../src/compute/media-service.ts';
 import { MediaStore } from '../../src/compute/media-store.ts';
@@ -257,6 +258,7 @@ it('publishes core and render operations through real HTTP, PostgreSQL, RabbitMQ
     let relay: Awaited<ReturnType<typeof workerRelay>> | undefined;
     try {
       await pool.query(assetSchemaSQL);
+      await pool.query(assetLibrarySchemaSQL);
       await pool.query(computeSchemaSQL);
       const { video, tone, silent, invalid } = await samples(root, pool, actor.userId, objects);
       journal = new Journal(root, 'media-integration', true);
@@ -614,6 +616,7 @@ it('keeps probe and cancellation moving while the real media encode queue NACKs 
       let receiver: Awaited<ReturnType<typeof connect>> | undefined;
       try {
         await pool.query(assetSchemaSQL);
+        await pool.query(assetLibrarySchemaSQL);
         await pool.query(computeSchemaSQL);
         const encodeQueue = (await broker.queueDefinitions()).find(
           (queue) => queue.name === MEDIA_ENCODE_QUEUE,

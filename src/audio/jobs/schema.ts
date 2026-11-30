@@ -23,6 +23,15 @@ CREATE TABLE IF NOT EXISTS mio_audio_records (
  created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS mio_audio_records_owner ON mio_audio_records(owner_id,created_at DESC,id DESC);
+CREATE TABLE IF NOT EXISTS mio_audio_history_outbox (
+ job_id uuid PRIMARY KEY REFERENCES mio_audio_jobs(id), lease_id uuid, lease_until timestamptz,
+ next_attempt_at timestamptz NOT NULL DEFAULT now(), delivered_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS mio_audio_history_outbox_pending ON mio_audio_history_outbox(next_attempt_at,job_id)
+ WHERE delivered_at IS NULL;
+INSERT INTO mio_audio_history_outbox(job_id)
+ SELECT j.id FROM mio_audio_jobs j JOIN mio_audio_records r ON r.job_id=j.id
+ WHERE j.status='ready' AND j.kind='tts' ON CONFLICT(job_id) DO NOTHING;
 `;
 
 export async function checkAudioSchema(database: {
@@ -39,6 +48,10 @@ export async function checkAudioSchema(database: {
     [
       'SELECT id,job_id,owner_id,asset_id,kind,text,parameters,voice_ref,voice_snapshot,model_ref,duration_ms,format,created_at FROM mio_audio_records LIMIT 0',
       [2950, 2950, 25, 2950, 25, 25, 3802, 2950, 3802, 25, 23, 25, 1184],
+    ],
+    [
+      'SELECT job_id,lease_id,lease_until,next_attempt_at,delivered_at FROM mio_audio_history_outbox LIMIT 0',
+      [2950, 2950, 1184, 1184, 1184],
     ],
   ] as const) {
     const result = await database.query(sql);

@@ -60,6 +60,7 @@ export interface ConversationAudioTurn {
   readonly requestId: string;
   readonly audioContext: FrozenAudioContext;
   readonly audioSelection: AudioSelection;
+  retainToolOutputs?(assetIds: string[], callId: string): Promise<void>;
   selectAudioVoice(voiceRef: string): Promise<AudioSelection>;
 }
 
@@ -116,6 +117,8 @@ export interface ConversationRun {
   readonly requestId: string;
   readonly snapshot: ChatRuntimeSnapshot;
   readonly reasoningEffort?: ChatReasoningEffort;
+  retainImage?(assetId: string, callId: string): Promise<void>;
+  retainToolOutputs?(assetIds: string[], callId: string): Promise<void>;
   offloadableImages?(): number;
   observe(observation: ModelObservation): Promise<void>;
 }
@@ -348,6 +351,10 @@ export interface ConversationEngine {
   readonly available: boolean;
   create(id: string, selection?: ChatSelection): Promise<void>;
   resolveForkBoundary?(sourceId: string, upToSeq?: number): Promise<number>;
+  persistedImageReferences?(
+    sourceId: string,
+    upToSeq: number,
+  ): Promise<{ seq: number; assetIds: string[] }[]>;
   fork?(
     sourceId: string,
     targetId: string,

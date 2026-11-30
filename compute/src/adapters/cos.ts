@@ -289,7 +289,7 @@ export class ObjectStore {
       throw new Error('OUTPUT_MISMATCH');
     signal.throwIfAborted();
     try {
-      await this.#put(key, files.stream(name), actual, contentType, signal, 'private');
+      await this.#put(key, files.stream(name), actual, contentType, signal);
     } catch (error) {
       const status = (error as { statusCode?: number } | undefined)?.statusCode;
       if ([400, 401, 403, 404].includes(status ?? 0))
@@ -304,7 +304,6 @@ export class ObjectStore {
     digest: MediaDigest & { md5: string },
     contentType: string,
     signal: AbortSignal,
-    acl?: 'private',
   ): Promise<void> {
     const abort = () => body.destroy();
     signal.addEventListener('abort', abort, { once: true });
@@ -318,7 +317,7 @@ export class ObjectStore {
         ContentLength: digest.size,
         ContentType: contentType,
         'x-cos-meta-sha256': digest.sha256,
-        ...(acl ? { ACL: acl } : {}),
+        ACL: 'private',
         Headers: { 'x-cos-forbid-overwrite': 'true', 'Content-MD5': digest.md5 },
       });
       const settled = request.then(

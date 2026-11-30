@@ -13,6 +13,7 @@ import { readLocalEnvironment } from '../../scripts/service/local-environment.ts
 import { readAssetDatabaseURL } from '../../src/assets/config.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { materialSchemaSQL, checkMaterialSchema } from '../../src/materials/schema.ts';
+import { assetLibrarySchemaSQL } from '../../src/asset-library/schema.ts';
 import * as Mio from '../../src/plugin.ts';
 
 // Preparation only starts the formal HTTP service. Browser controls real asset PUT and registration.
@@ -80,6 +81,7 @@ try {
   try {
     await client.query('BEGIN');
     await client.query(assetSchemaSQL);
+    await client.query(assetLibrarySchemaSQL);
     await client.query(materialSchemaSQL);
     await checkMaterialSchema(client);
     await client.query('COMMIT');

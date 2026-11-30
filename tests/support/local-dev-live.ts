@@ -16,6 +16,33 @@ type ParsedLiveAuthInput =
   | { kind: 'login'; email: string; password: string; apiKey?: string }
   | { kind: 'apiKey'; apiKey: string };
 
+/** A standalone retained probe owns shutdown even when only its parent receives a signal. */
+export function installRetainedDevProbeInterrupt(stopChildren: () => Promise<void>) {
+  const controller = new AbortController();
+  let signalName: NodeJS.Signals | null = null;
+  let stopping: Promise<void> | undefined;
+  const interrupt = (signal: NodeJS.Signals) => {
+    if (signalName) return;
+    signalName = signal;
+    controller.abort(new Error('LIVE_INTERRUPTED'));
+    stopping = Promise.resolve().then(stopChildren);
+    void stopping.catch(() => {});
+  };
+  process.on('SIGINT', interrupt);
+  process.on('SIGTERM', interrupt);
+  return {
+    signal: controller.signal,
+    get signalName() {
+      return signalName;
+    },
+    async close() {
+      process.off('SIGINT', interrupt);
+      process.off('SIGTERM', interrupt);
+      await stopping;
+    },
+  };
+}
+
 function isPortListening(port: number): Promise<boolean> {
   return new Promise((done) => {
     const socket = connectTcp({ host: '127.0.0.1', port });
@@ -179,9 +206,11 @@ export async function preparePersistentDevEnvironment(domains: readonly DevDomai
 export async function createPersistentDevProfileController(
   runtimeEnv: NodeJS.ProcessEnv & { DSH_HOME: string; DSH_AGENTS_HOME: string },
   origin: string,
+  outputFile?: string,
 ) {
   const workspace = resolve('.');
   await prepareProfile(runtimeEnv.DSH_HOME, workspace);
+  const output = outputFile ? await open(outputFile, 'wx', 0o600) : undefined;
   let child: ChildProcess | undefined;
 
   const stop = async () => {
@@ -203,7 +232,7 @@ export async function createPersistentDevProfileController(
     child = spawn(process.execPath, [launcher(), '--profile', 'mio'], {
       cwd: runtimeEnv.DSH_HOME,
       env: runtimeEnv,
-      stdio: 'ignore',
+      stdio: output ? ['ignore', output.fd, output.fd] : 'ignore',
     });
     for (let attempt = 0; attempt < 120; attempt++) {
       assert(child.exitCode === null && child.signalCode === null, 'DEV_PROFILE_EXITED_EARLY');
@@ -224,7 +253,13 @@ export async function createPersistentDevProfileController(
     nativeLogRoot: runtimeEnv.DSH_HOME,
     start,
     stop,
-    close: stop,
+    async close() {
+      try {
+        await stop();
+      } finally {
+        await output?.close();
+      }
+    },
   };
 }
 

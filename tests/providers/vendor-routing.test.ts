@@ -13,6 +13,7 @@ import { validateImageRouteConfig } from '../../src/generations/contracts.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { createGenerationHandler } from '../../src/generations/http.ts';
 import { checkGenerationSchema, generationSchemaSQL } from '../../src/generations/schema.ts';
+import { assetLibrarySchemaSQL } from '../../src/asset-library/schema.ts';
 import { createGenerationService } from '../../src/generations/service.ts';
 import { createGenerationStore, GenerationStore } from '../../src/generations/store.ts';
 import type { GenerationObjects } from '../../src/generations/execution.ts';
@@ -440,6 +441,7 @@ describe('OneLink database vendor routing acceptance scenarios (PRD §3.1)', () 
         await pool.query(conversationSchemaSQL);
         await pool.query(assetSchemaSQL);
         await pool.query(generationSchemaSQL);
+        await pool.query(assetLibrarySchemaSQL);
 
         const dshRoot = await mkdtemp(join(tmpdir(), 'mio-vr-dsh-'));
         const generationDir = mkdtempSync(join(tmpdir(), 'mio-vr-generations-'));
@@ -822,6 +824,7 @@ describe('OneLink database vendor routing acceptance scenarios (PRD §3.1)', () 
       withProviderDb(async ({ pool, config, databaseURL }) => {
         await pool.query(assetSchemaSQL);
         await pool.query(generationSchemaSQL);
+        await pool.query(assetLibrarySchemaSQL);
 
         const generationDir = mkdtempSync(join(tmpdir(), 'mio-routed-multi-'));
         const store = await createProviderStore(config, true);

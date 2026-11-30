@@ -6,7 +6,10 @@ import { describe, expect, it, vi } from 'vitest';
 import type { VideoProbe } from '../../src/generations/video-media.ts';
 import { createVideoMaterializer, createVideoCleanup } from '../../src/generations/video-media.ts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
-import type { VideoExecution } from '../../src/generations/video-execution.ts';
+import type {
+  VideoExecution,
+  VideoMaterializedOutput,
+} from '../../src/generations/video-execution.ts';
 import type { withPublicHttps } from '../../src/integrations/onelink/public-https.ts';
 
 async function fixture() {
@@ -65,6 +68,26 @@ async function fixture() {
 }
 
 describe('durable video materialization', () => {
+  it('reports each verified output before a later output fails', async () => {
+    const f = await fixture();
+    try {
+      const probe = f.probe.getMockImplementation()!;
+      f.probe.mockImplementationOnce(probe).mockRejectedValueOnce(new Error('SECOND_PROBE_FAILED'));
+      const registered = vi.fn<(output: VideoMaterializedOutput) => Promise<void>>(async () => {});
+      await expect(
+        f.run(
+          f.row,
+          [{ url: 'https://video.fixture/first.mp4' }, { url: 'https://video.fixture/second.mp4' }],
+          AbortSignal.timeout(5000),
+          registered,
+        ),
+      ).rejects.toThrow('SECOND_PROBE_FAILED');
+      expect(registered).toHaveBeenCalledTimes(1);
+      expect(registered.mock.calls[0]![0]).toMatchObject({ index: 0, contentType: 'video/mp4' });
+    } finally {
+      await f.close();
+    }
+  });
   it('streams private staging, probes its exact identity, and publishes a reusable raw asset without repeating work', async () => {
     const f = await fixture();
     try {

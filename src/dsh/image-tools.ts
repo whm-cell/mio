@@ -162,8 +162,12 @@ function toSanitizedToolError(error: unknown): never {
   throw new HarnessError('MIO_IMAGE_TOOL_ERROR: IMAGE_UNAVAILABLE', 'IMAGE_UNAVAILABLE');
 }
 
-function sanitizeJobView(job: ConversationImageJobView) {
-  return {
+async function retainedJobView(
+  job: ConversationImageJobView,
+  run: ConversationRun,
+  callId: string,
+) {
+  const view = {
     jobId: job.jobId,
     status: job.status,
     requestedCount: job.requestedCount,
@@ -171,6 +175,8 @@ function sanitizeJobView(job: ConversationImageJobView) {
     assetIds: [...job.assetIds],
     outputs: job.outputs.map((item) => ({ index: item.index, assetId: item.assetId })),
   };
+  if (view.assetIds.length) await run.retainToolOutputs?.(view.assetIds, callId);
+  return view;
 }
 
 /** Deterministic lowercase UUID v4 derived from trusted turn identity and operation key. */
@@ -467,7 +473,7 @@ export function registerConversationImageTools(
             } else {
               submittedPendingJobIds.delete(job.jobId);
             }
-            return sanitizeJobView(job);
+            return await retainedJobView(job, run, exec.callId);
           } catch (error) {
             return toSanitizedToolError(error);
           }
@@ -529,7 +535,7 @@ export function registerConversationImageTools(
             if (NON_TERMINAL_IMAGE_JOB_STATES.has(job.status)) {
               polledPendingJobIds.add(job.jobId);
             }
-            return sanitizeJobView(job);
+            return await retainedJobView(job, run, exec.callId);
           } catch (error) {
             return toSanitizedToolError(error);
           } finally {

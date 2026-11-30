@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import type { Pool, PoolClient } from 'pg';
 import type { AssetRow } from '../../src/assets/store.ts';
 import { AssetStore } from '../../src/assets/store.ts';
+import { checkAssetLibrarySchema } from '../../src/asset-library/schema.ts';
 import { selectAudioModel } from '../../src/providers/audio-admission.ts';
 import { providerStateSQL } from '../../src/providers/state.ts';
 import type { ProviderState } from '../../src/providers/state.ts';
@@ -496,6 +497,7 @@ export async function applyVoicePreviewMigration(
 }> {
   if (!objects.putAudio || !objects.ensureAudioPrivate)
     throw new Error('VOICE_PREVIEW_COS_WRITE_UNAVAILABLE');
+  await checkAssetLibrarySchema(assetPool);
   const concurrency = options.concurrency ?? 4;
   if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 8)
     throw new Error('VOICE_PREVIEW_CONCURRENCY_INVALID');
@@ -518,18 +520,30 @@ export async function applyVoicePreviewMigration(
           entry.assetId !== deterministicAssetId(plan.providerId, entry.sha256))
       )
         throw new Error('VOICE_PREVIEW_ASSET_CONFLICT');
+      // Recheck staged bytes on replay too before recording verified integrity.
+      const bytes = await readFile(resolve(options.stagingDirectory, 'files', entry.file));
+      if (bytes.length !== entry.sizeBytes || sha256(bytes) !== entry.sha256)
+        throw new Error('VOICE_PREVIEW_STAGING_CHANGED');
+      const publication = {
+        reference: { consumerKind: 'voice-preview' as const, resourceId: entry.voiceRef },
+        assetId: entry.assetId,
+        ownerId: plan.ownerId,
+        filename: PREVIEW_ASSET_FILENAME,
+        contentType: 'audio/mpeg',
+        sizeBytes: entry.sizeBytes,
+        sha256: entry.sha256,
+        key: entry.objectKey,
+      };
       if (entry.alreadyBound) {
         await plannedVoice(providerPool, plan, entry);
         const asset = await assets.owned(entry.assetId, plan.ownerId);
         const head = await objects.head(entry.objectKey);
         assertPreviewObject(head, entry);
         assertPreviewAsset(asset, entry, head.etag);
+        await assets.publishAudio({ ...publication, filename: asset.filename, etag: head.etag });
         await ensurePrivate(entry, head.etag);
         return { status: 'existing' as const };
       }
-      const bytes = await readFile(resolve(options.stagingDirectory, 'files', entry.file));
-      if (bytes.length !== entry.sizeBytes || sha256(bytes) !== entry.sha256)
-        throw new Error('VOICE_PREVIEW_STAGING_CHANGED');
       let head: Awaited<ReturnType<PreviewObjectStore['head']>>;
       try {
         head = await objects.head(entry.objectKey);
@@ -543,19 +557,16 @@ export async function applyVoicePreviewMigration(
       if (!uploaded) await plannedVoice(providerPool, plan, entry);
       try {
         await assets.publishAudio({
-          assetId: entry.assetId,
-          ownerId: plan.ownerId,
-          filename: PREVIEW_ASSET_FILENAME,
-          contentType: 'audio/mpeg',
-          sizeBytes: entry.sizeBytes,
-          key: entry.objectKey,
+          ...publication,
           etag: head.etag,
         });
       } catch (error) {
         if (!(error instanceof Error && 'code' in error && error.code === 'ASSET_SOURCE_CHANGED'))
           throw error;
         // An older preview may have been recorded under its source filename before it was bound.
-        assertPreviewAsset(await assets.owned(entry.assetId, plan.ownerId), entry, head.etag);
+        const asset = await assets.owned(entry.assetId, plan.ownerId);
+        assertPreviewAsset(asset, entry, head.etag);
+        await assets.publishAudio({ ...publication, filename: asset.filename, etag: head.etag });
       }
       if (!uploaded) await ensurePrivate(entry, head.etag);
       const providerClient = await providerPool.connect();

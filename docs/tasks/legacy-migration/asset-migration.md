@@ -1,6 +1,6 @@
 # 资产快照迁移工具（M1 / M3）
 
-**状态**：C1 实现候选。已交付规范 JSONL v1、只读清点、默认干跑、显式隔离目标加载、稳定源 ID 映射、冲突拒绝、墓碑保护与数量报告；真实旧库导出、生产 COS 搬运、完整业务迁移和切换验收不在本次结果内。
+**状态**：C1 实现候选。已交付规范 JSONL v1、只读清点、默认干跑、显式隔离目标加载、稳定源 ID 映射、冲突拒绝、墓碑保护与数量报告；已补旧仓库只读导出器及真实本地快照/私有 COS 隔离演练；完整业务迁移、正式账号映射及切换验收仍未完成。
 
 本工具按[旧后端数据迁移 PRD](prd.md#m1--迁移框架)的 M1/M3 和[统一资产库 PRD](../unified-asset-library/prd.md#9-存量归位边界)处理存量媒体、生成历史与墓碑。旧库导出器属于旧后端仓库，本仓库只消费版本化的规范 JSONL；旧库打开方式、旧 ORM 查询和旧服务器 `uploads/` 的生成过程须由固定旧提交上的导出程序负责。
 
@@ -194,8 +194,8 @@ pnpm exec tsc -p .work/asset-migration-tsconfig.json --noEmit
 
 ## 未完成与后续接入
 
-- 旧后端导出器未在本仓库实现。真实旧库的表列审计、真实完成时间逐表确认和 `uploads/` 一致性仍须在旧提交 `a73df40` 的只读快照上完成。
-- 未执行真实 COS、生产数据库、旧库或供应商调用；流式 COS 传输只有注入式测试替身覆盖。
+- 旧仓库导出器与本地真实快照演练已接通，见本页末尾；所选来源与早期a73df40不同，不混用旧接受，生产快照仍需单独核对。
+- 已执行真实本地旧库的只读快照及私有COS隔离演练，未执行生产切换或源数据修改。
 - 漫剧、画布、创作、真人素材等业务对象转换仍为 `deferred`；本工具当前只建立显式媒体引用和生成历史，不创建这些业务记录。
 - 真实旧数据演练、抽样 SHA-256 下载核对、增量补传和切换验收仍待 M3/M8/U5。
 
@@ -206,3 +206,11 @@ pnpm exec tsc -p .work/asset-migration-tsconfig.json --noEmit
 - `harness.config.json`：将 `scripts/migrations` 声明为 `development` source root，并允许它依赖 `scripts/migrations`、`src/assets/config.ts`、`src/assets/schema.ts`、`src/asset-library/schema.ts`、`src/asset-library/store.ts`、`src/integrations/cos.ts`。
 - `package.json`：按需增加只读 `legacy-assets:plan` 与显式写入 `legacy-assets:apply` 脚本入口；脚本入口不改变默认干跑语义。
 - 不登记公共 result、不提交、不推送，也不修改运行时公共 HTTP 接口。
+
+## 2026-11-30：真实旧库隔离演练
+
+旧仓库新增 backend/scripts/export_asset_migration_snapshot.py，来源基线为97e2ac2088a97ed58ffd809b1cea823c104325af，本地导出器提交f0364cc8。显式源URL环境变量、0600 owner映射、只读一致性快照、行数/输出预算、同fd媒体魔数/SHA-256/大小和file_url/storage_key核对，原子输出且不覆盖；重复owner JSON键拒绝。17项隔离回归通过。
+
+真实旧本地库224资产、216存储对象、229任务已备份并隔离恢复，uploads独立复制。规范224行中11个可信生成输出、213个deferred（199缺生成身份、9生成位置重复、4本地原件缺失、1owner冲突）。11个输出共36,540,446字节已进入真实私有COS和专用rehearsal库的非public schema，历史11条；重复加载零上传/零写入、报告一致，3个原件下载SHA-256和大小一致。2565个未归属文件全部保留。
+
+演练owner为显式合成隔离身份，不是正式账号映射。terminal_at使用UTC的依据是旧task_event_outbox.utcnow()及canvas_history_backfill的明确转换；另一次无时区快照保留null，其覆盖已加载UTC输入被正确拒绝。消费者引用未导出，正式账号映射、213条问题归因、业务转换与生产切换仍待完成。旧数据未改，不授予删除/GC资格。

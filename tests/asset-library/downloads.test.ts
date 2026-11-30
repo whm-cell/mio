@@ -219,7 +219,7 @@ describe('private download API', () => {
     expect(f.sign).not.toHaveBeenCalled();
   });
 
-  test('signs 499 distinct originals within the bounded HEAD budget', async () => {
+  test('signs all 499 distinct originals with a 4.5 second HEAD inside the manifest budget', async () => {
     const f = await downloadFixture();
     const root = await f.createFolder('完整清单');
     await f.pool.query(
@@ -236,13 +236,17 @@ describe('private download API', () => {
     );
     let active = 0;
     let peak = 0;
+    let tailElapsed = 0;
     const keys = new Set<string>();
     const sha256 = digest(f.contents);
     f.head.mockImplementation(async (key, signal) => {
       keys.add(key);
+      const isTail = keys.size === 1;
+      const started = performance.now();
       peak = Math.max(peak, ++active);
       try {
-        await delay(80, undefined, { signal });
+        await delay(isTail ? 4500 : 80, undefined, { signal });
+        if (isTail) tailElapsed = Math.round(performance.now() - started);
         return { size: 42, etag: 'test', sha256, crc64: '1234' };
       } finally {
         active--;
@@ -258,13 +262,31 @@ describe('private download API', () => {
     expect(view.files.every((file: { sha256: string }) => file.sha256 === sha256)).toBe(true);
     expect(keys.size).toBe(499);
     expect(f.head).toHaveBeenCalledTimes(499);
+    expect(new Set(f.head.mock.calls.map(([, signal]) => signal)).size).toBe(1);
     expect(f.sign).toHaveBeenCalledTimes(499);
     expect(peak).toBeGreaterThan(10);
     expect(peak).toBeLessThanOrEqual(24);
-    expect(elapsed).toBeLessThan(4000);
-    process.stdout
-      .write(`499-original download manifest returned ${result.status} after ${elapsed} ms with 499 HEADs at 80 ms each
-`);
+    expect(elapsed).toBeLessThan(10_000);
+    process.stdout.write(
+      `499-original download manifest returned ${result.status} in ${elapsed} ms, peak HEADs ${peak}, 498 × 80 ms with a ${tailElapsed} ms tail\n`,
+    );
+  });
+
+  test('expires the whole manifest even when an outstanding HEAD ignores cancellation', async () => {
+    const f = await downloadFixture();
+    const { historyId } = await f.history();
+    let completed = false;
+    f.head.mockImplementation(async () => {
+      await delay(12_000, undefined, { ref: false });
+      completed = true;
+      return { size: 42, etag: 'test' };
+    });
+    const response = await f.call(manifest, { items: [history(historyId)] });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ error: { code: 'ASSET_UNAVAILABLE' } });
+    expect(f.head.mock.calls[0]?.[1]?.reason).toMatchObject({ name: 'TimeoutError' });
+    expect(completed).toBe(false);
+    expect(f.sign).not.toHaveBeenCalled();
   });
 
   test('keeps storage and source errors and stops outstanding HEAD waits before any signing', async () => {

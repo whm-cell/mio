@@ -66,12 +66,15 @@ export function createConversationService(
   resolveProjectContext?: ConversationProjectContextResolver,
   audio?: ConversationAudioTools,
   syncStorageHolders?: (owner: string, id: string, read: () => Promise<string[]>) => Promise<void>,
-  protectStorageHolders?: (owner: string, id: string, assetIds: readonly string[]) => Promise<void>,
+  protectStorageHolders?: {
+    strict(owner: string, id: string, assetIds: readonly string[]): Promise<void>;
+    available(owner: string, id: string, assetIds: readonly string[]): Promise<readonly string[]>;
+  },
 ) {
   const protectAssetHolds = async (actor: Principal, id: string, assetIds: readonly string[]) => {
     if (!assetIds.length) return;
     try {
-      await protectStorageHolders?.(actor.userId, id, assetIds);
+      await protectStorageHolders?.strict(actor.userId, id, assetIds);
     } catch (error) {
       if (error instanceof HttpError) throw new ConversationError(error.status, error.code);
       throw error;
@@ -204,9 +207,15 @@ export function createConversationService(
     ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
     ...(protectStorageHolders && {
       assertStorageWriter: () => store.assertRequestWriter(actor, id, requestId),
-      async protectAssetIds(assetIds) {
-        await store.assertRequestWriter(actor, id, requestId);
-        await protectAssetHolds(actor, id, assetIds);
+      assetProtection: {
+        async strict(assetIds) {
+          await store.assertRequestWriter(actor, id, requestId);
+          await protectAssetHolds(actor, id, assetIds);
+        },
+        async available(assetIds) {
+          await store.assertRequestWriter(actor, id, requestId);
+          return protectStorageHolders.available(actor.userId, id, assetIds);
+        },
       },
     }),
     async observe(observation) {

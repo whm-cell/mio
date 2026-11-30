@@ -66,8 +66,12 @@ async function conversationFixture(protect = false) {
     undefined,
     sync,
     protect
-      ? (owner, id, assetIds) =>
-          storage.protectHolder(owner, { type: 'conversation', id, assetIds })
+      ? {
+          strict: (owner, id, assetIds) =>
+            storage.protectHolder(owner, { type: 'conversation', id, assetIds }),
+          available: (owner, id, assetIds) =>
+            storage.protectAvailableConversationAssets(owner, id, assetIds),
+        }
       : undefined,
   );
   onTestFinished(() => service.close());

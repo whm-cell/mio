@@ -11,6 +11,7 @@ import type {
 } from './storage.ts';
 import {
   addAssetHolders,
+  addAvailableConversationAssetHolds,
   handoffAssetBootstrap,
   lockAssetOwner,
   replaceAssetHolders,
@@ -133,6 +134,12 @@ export class StorageAccounting {
     holder: StorageHolder & { type: 'avatar' | 'conversation' },
   ): Promise<void> {
     return this.transaction(owner, (client) => addAssetHolders(client, owner, [holder]));
+  }
+
+  protectAvailableConversationAssets(owner: string, id: string, assetIds: readonly string[]) {
+    return this.transaction(owner, (client) =>
+      addAvailableConversationAssetHolds(client, owner, id, assetIds),
+    );
   }
 
   /** A source failure leaves its previous durable holds untouched. Reads happen inside the owner queue. */

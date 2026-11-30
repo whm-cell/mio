@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mediaObjectPrefix, parseMediaRequest, parseMediaResult } from '@mio/compute-contracts';
-import type { MediaManifest } from '@mio/compute-contracts';
+import type { MediaInputSnapshot, MediaManifest } from '@mio/compute-contracts';
+import { Client } from 'pg';
 import { MediaStore } from '../../src/compute/media/store.ts';
 import { expect, test, vi } from 'vitest';
 import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
@@ -335,6 +336,11 @@ test('freezes a private HLS package using the exact registered files and the per
   expect(await f.gc.inspect(f.ownerId, clip.assetId)).toBeNull();
   const held = { type: 'canvas:' + randomUUID(), id: 'result:retained', assetIds: [clip.assetId] };
   await f.transaction((client) => replaceAssetHolders(client, f.ownerId, [held]));
+  expect((await f.dry.scan()).observations).toContainEqual({
+    assetId: clip.assetId,
+    ownerId: f.ownerId,
+    outcome: 'related',
+  });
   expect(await f.gc.inspect(f.ownerId, assetId)).toBeNull();
   await f.transaction((client) =>
     replaceAssetHolders(client, f.ownerId, [{ ...held, assetIds: [] }]),
@@ -475,7 +481,7 @@ test.each([
     const f = await gcFixture(true);
     const store = new MediaStore(f.pool);
     const histories = [];
-    const inputs = [];
+    const inputs: MediaInputSnapshot[] = [];
     for (let i = 0; i < scenario.inputCount; i++) {
       const audio = scenario.mediaType === 'audio';
       const history = await f.history({
@@ -541,6 +547,59 @@ test.each([
     expect(
       (await f.pool.query('SELECT 1 FROM mio_media_files WHERE job_id=$1', [job.id])).rowCount,
     ).toBe(0);
+    const crossDatabase = scenario.operation === 'audio.waveform';
+    const auditor = crossDatabase
+      ? createMediaAssetGc(
+          f.domain,
+          f.objects,
+          [
+            {
+              type: 'conversation',
+              read: async () => [
+                {
+                  type: 'conversation',
+                  id: job.id,
+                  assetIds: inputs.map(({ assetId }) => assetId),
+                },
+              ],
+            },
+          ],
+          false,
+        )
+      : f.dry;
+    const queries = vi.spyOn(Client.prototype, 'query');
+    try {
+      const { observations } = await auditor.scan();
+      expect(observations).toEqual(
+        expect.arrayContaining(
+          inputs.map(({ assetId }) => ({ assetId, ownerId: f.ownerId, outcome: 'held' })),
+        ),
+      );
+      const sql = queries.mock.calls.flatMap(([statement]) =>
+        typeof statement === 'string' ? [statement] : [],
+      );
+      const locked = sql.findIndex(
+        (statement) =>
+          statement.includes("id=$2 AND state='ready'") && statement.includes('FOR UPDATE'),
+      );
+      const commit = sql.lastIndexOf('COMMIT');
+      expect(locked).toBeGreaterThanOrEqual(0);
+      expect(commit).toBeGreaterThan(locked);
+      const work = sql.slice(locked + 1, commit);
+      const packReads = work.filter(
+        (statement) =>
+          statement.includes('WITH RECURSIVE linked') || statement.includes('mio_media_inbox'),
+      );
+      expect(work.filter((statement) => statement.includes('mio_asset_history'))).toHaveLength(
+        crossDatabase ? 0 : inputs.length,
+      );
+      expect(packReads).toHaveLength(0);
+      process.stdout.write(
+        `Held ${scenario.operation} inputs used ${work.length} SQL statements after the first asset lock, ${packReads.length} pack or inbox reads\n`,
+      );
+    } finally {
+      queries.mockRestore();
+    }
     for (const [index, input] of inputs.entries()) {
       expect(await f.gc.inspect(f.ownerId, input.assetId)).toBeNull();
       await f.store.history.delete(f.ownerId, {

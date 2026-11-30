@@ -286,7 +286,12 @@ it('guards HTTP vision input and frozen audio samples across conversation DB adm
         id,
         assetIds: await read(),
       })),
-    (owner, id, assetIds) => storage.protectHolder(owner, { type: 'conversation', id, assetIds }),
+    {
+      strict: (owner, id, assetIds) =>
+        storage.protectHolder(owner, { type: 'conversation', id, assetIds }),
+      available: (owner, id, assetIds) =>
+        storage.protectAvailableConversationAssets(owner, id, assetIds),
+    },
   );
   onTestFinished(() => service.close());
   const sources = [{ type: 'conversation', read: service.storageHolders }];
@@ -457,19 +462,23 @@ it('protects tool inputs and outputs before native append, and forks only the pr
         id,
         assetIds: await read(),
       })),
-    async (owner, id, assetIds) => {
-      await storage.protectHolder(owner, { type: 'conversation', id, assetIds });
-      if (failFork) {
-        await expect(storage.reconcileOwner(owner, sources)).rejects.toMatchObject({
-          code: '55P03',
-        });
-        expect(await holders(owner, 'conversation', id)).toEqual([inputId, outputId].sort());
-        throw new Error('interrupted before native materialization');
-      }
-      if (!gateNext) return;
-      gateNext = false;
-      gated.resolve();
-      await release.promise;
+    {
+      async strict(owner, id, assetIds) {
+        await storage.protectHolder(owner, { type: 'conversation', id, assetIds });
+        if (failFork) {
+          await expect(storage.reconcileOwner(owner, sources)).rejects.toMatchObject({
+            code: '55P03',
+          });
+          expect(await holders(owner, 'conversation', id)).toEqual([inputId, outputId].sort());
+          throw new Error('interrupted before native materialization');
+        }
+        if (!gateNext) return;
+        gateNext = false;
+        gated.resolve();
+        await release.promise;
+      },
+      available: (owner, id, assetIds) =>
+        storage.protectAvailableConversationAssets(owner, id, assetIds),
     },
   );
   onTestFinished(async () => {
@@ -668,7 +677,11 @@ it('keeps protected references through a lost metadata lease until the old nativ
     undefined,
     undefined,
     undefined,
-    protect,
+    {
+      strict: protect,
+      available: (owner, id, assetIds) =>
+        storage.protectAvailableConversationAssets(owner, id, assetIds),
+    },
   );
   onTestFinished(() => service.close());
   expect(await service.request(f.actor, conversationId, requestId)).toMatchObject({

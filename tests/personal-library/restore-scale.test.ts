@@ -3,20 +3,23 @@ import { Client } from 'pg';
 import { expect, it, vi } from 'vitest';
 import { personalFixture } from '../asset-library/personal-fixture.ts';
 
-it('restores 200 equal names in input order through bounded SQL and the active sibling index', async () => {
+it('restores 200 case variants in input order with bounded SQL and normalized name probes', async () => {
   const f = await personalFixture();
-  const name = '同名';
+  const name = 'mixedcase';
   await f.personal.createFolder(f.ownerId, { name, parentId: null });
   await f.personal.createFolder(f.ownerId, { name: name + ' 副本 2', parentId: null });
-  const ids = Array.from({ length: 200 }, () => ({
+  const ids = Array.from({ length: 200 }, (_, variant) => ({
     folderId: randomUUID(),
     batchId: randomUUID(),
+    name: [...name]
+      .map((letter, bit) => (variant & (1 << bit) ? letter.toUpperCase() : letter))
+      .join(''),
   }));
   await f.pool.query(
     `WITH frozen AS MATERIALIZED (
-      SELECT "folderId" AS id,"batchId" AS batch_id,$2::text AS name,2 AS display_depth,
+      SELECT "folderId" AS id,"batchId" AS batch_id,name,2 AS display_depth,
         NULL::uuid AS parent_id,1 AS revision,'active' AS state
-      FROM jsonb_to_recordset($3::jsonb) AS r("folderId" uuid,"batchId" uuid)
+      FROM jsonb_to_recordset($2::jsonb) AS r("folderId" uuid,"batchId" uuid,name text)
     ), batches AS (
       INSERT INTO mio_recycle_batches(id,owner_id,root_kind,root_id,state,deleted_at,expires_at,original_snapshot)
       SELECT batch_id,$1,'folder',id,'open',now(),now()+interval '30 days',to_jsonb(frozen)-'batch_id'
@@ -28,26 +31,39 @@ it('restores 200 equal names in input order through bounded SQL and the active s
     )
     INSERT INTO mio_recycle_members(owner_id,batch_id,member_kind,member_id,original_snapshot)
     SELECT $1,b.id,'folder',f.id,to_jsonb(f)-'batch_id' FROM frozen f JOIN batches b ON b.id=f.batch_id`,
-    [f.ownerId, name, JSON.stringify(ids)],
+    [f.ownerId, JSON.stringify(ids)],
   );
   const order = ids.toReversed();
   const body = { requestId: randomUUID(), batchIds: order.map(({ batchId }) => batchId) };
   const queries = vi.spyOn(Client.prototype, 'query');
+  const has = Set.prototype.has;
+  let probes = 0;
+  const lookups = vi.spyOn(Set.prototype, 'has').mockImplementation(function (
+    this: Set<unknown>,
+    value: unknown,
+  ) {
+    if (typeof value === 'string' && /^mixedcase(?: 副本(?: \d+)?)?$/.test(value)) probes++;
+    return has.call(this, value);
+  });
   let response: Response;
   let queryCount: number;
   try {
     response = await f.call('/api/v1/recycle-bin/restores', body);
     queryCount = queries.mock.calls.length;
   } finally {
+    lookups.mockRestore();
     queries.mockRestore();
   }
   expect(response.status).toBe(200);
   expect(queryCount).toBeLessThanOrEqual(25);
-  process.stdout.write(`200-folder restoration used ${queryCount} SQL statements\n`);
+  expect(probes).toBe(202);
+  process.stdout.write(
+    `200 mixed-case restores used ${queryCount} SQL statements and ${probes} name probes\n`,
+  );
 
   const { items } = await response.json();
   expect(items).toEqual(
-    order.map(({ batchId }, index) => ({
+    order.map(({ batchId, name }, index) => ({
       recycleBatchId: batchId,
       kind: 'folder',
       actualParentId: null,

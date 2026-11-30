@@ -9,7 +9,6 @@ import { downloadName, downloadPaths } from './download-paths.ts';
 
 const expiresIn = 300;
 const headConcurrency = 24;
-const headTimeoutMs = 4000;
 const manifestTimeoutMs = 10_000;
 
 async function downloadChecksums(objects: AssetObjectStore, files: readonly DownloadFile[]) {
@@ -22,14 +21,14 @@ async function downloadChecksums(objects: AssetObjectStore, files: readonly Down
     while (next < unique.length) {
       manifestSignal.throwIfAborted();
       const file = unique[next++]!;
-      const signal = AbortSignal.any([manifestSignal, AbortSignal.timeout(headTimeoutMs)]);
-      const head = await waitForObjectHead(() => objects.head(file.key, signal), signal).catch(
-        (error: unknown) => {
-          if ((error as { statusCode?: number } | null)?.statusCode === 404)
-            throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
-          throw error;
-        },
-      );
+      const head = await waitForObjectHead(
+        () => objects.head(file.key, manifestSignal),
+        manifestSignal,
+      ).catch((error: unknown) => {
+        if ((error as { statusCode?: number } | null)?.statusCode === 404)
+          throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+        throw error;
+      });
       if (head.size !== file.size)
         throw new AssetLibraryError(HTTP_STATUS.CONFLICT, 'DOWNLOAD_SOURCE_CHANGED');
       checksums.set(file.key, {

@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import { recycleLifecycleSchemaSQL } from './recycle-lifecycle-schema.ts';
 
 /** Additive media-library tables; provenance does not hold the physical asset alive. */
 export const assetLibrarySchemaSQL = `
@@ -67,9 +68,14 @@ CREATE TABLE IF NOT EXISTS mio_library_recycle_batches (
 );
 -- Reversible history restoration retains batch and frozen member evidence.
 ALTER TABLE mio_library_recycle_batches ADD COLUMN IF NOT EXISTS restored_at timestamptz;
+ALTER TABLE mio_library_recycle_batches ADD COLUMN IF NOT EXISTS finalized_at timestamptz;
+ALTER TABLE mio_library_recycle_batches ADD COLUMN IF NOT EXISTS finalize_retry_at timestamptz;
+ALTER TABLE mio_library_recycle_batches ADD COLUMN IF NOT EXISTS finalize_error text;
 ALTER TABLE mio_library_recycle_batches DROP CONSTRAINT IF EXISTS mio_library_recycle_batches_state_check;
 ALTER TABLE mio_library_recycle_batches ADD CONSTRAINT mio_library_recycle_batches_state_check
-  CHECK ((state='open' AND restored_at IS NULL) OR (state='restored' AND restored_at IS NOT NULL));
+  CHECK ((state IN ('open','emptying') AND restored_at IS NULL AND finalized_at IS NULL)
+    OR (state='restored' AND restored_at IS NOT NULL AND finalized_at IS NULL)
+    OR (state IN ('purged','expired') AND restored_at IS NULL AND finalized_at IS NOT NULL));
 CREATE TABLE IF NOT EXISTS mio_library_restore_requests (
   owner_id text NOT NULL, request_id uuid NOT NULL,
   input_hash text NOT NULL CHECK(input_hash ~ '^[0-9a-f]{64}$'), response jsonb NOT NULL,
@@ -93,6 +99,7 @@ CREATE TABLE IF NOT EXISTS mio_library_recycle_batch_items (
 );
 CREATE INDEX IF NOT EXISTS mio_library_recycle_batch_items_history
   ON mio_library_recycle_batch_items(history_id,batch_id);
+${recycleLifecycleSchemaSQL}
 `;
 
 export async function checkAssetLibrarySchema(database: Pick<Pool, 'query'>): Promise<void> {

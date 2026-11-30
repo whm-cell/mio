@@ -42,10 +42,10 @@ export const referenceAuditSources = [
     sql: `SELECT DISTINCT h.asset_id,b.owner_id,NULL::text AS kind,b.id::text AS resource_id,''::text AS position_key
       FROM mio_library_recycle_batches b JOIN mio_library_recycle_batch_items m ON m.batch_id=b.id AND m.owner_id=b.owner_id
       JOIN mio_library_history h ON h.id=m.history_id AND h.owner_id=b.owner_id
-      WHERE b.state='open' AND b.expires_at>transaction_timestamp()
+      WHERE (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp()))
       UNION SELECT h.asset_id,b.owner_id,NULL::text,b.id::text,''::text
       FROM mio_library_recycle_batches b JOIN mio_library_history h ON h.id=b.history_id AND h.owner_id=b.owner_id
-      WHERE b.state='open' AND b.expires_at>transaction_timestamp()`,
+      WHERE (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp()))`,
   },
   {
     name: 'personal-recycle',
@@ -65,7 +65,7 @@ export const referenceAuditSources = [
         UNION SELECT i.asset_id FROM mio_personal_recycle_items m
           JOIN mio_personal_items i ON i.id=m.item_id WHERE m.batch_id=b.id
         UNION SELECT i.asset_id FROM mio_personal_items i WHERE i.id=b.root_item_id
-      ) frozen ON true WHERE b.state='open' AND b.expires_at>transaction_timestamp()`,
+      ) frozen ON true WHERE (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp()))`,
   },
   {
     name: 'image',
@@ -152,7 +152,7 @@ export const referenceAuditChecks = [
     name: 'personal-recycle-tree-invalid',
     table: 'mio_personal_recycle_batches',
     sql: `SELECT count(*)::text AS n FROM mio_personal_recycle_batches b
-    WHERE b.state='open' AND b.expires_at>transaction_timestamp() AND (
+    WHERE (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp())) AND (
       (b.kind='file' AND (
         NOT EXISTS (SELECT 1 FROM mio_personal_recycle_items i WHERE i.batch_id=b.id
           AND i.owner_id=b.owner_id AND i.item_id=b.root_item_id AND i.folder_id IS NOT DISTINCT FROM b.original_parent_id)
@@ -176,7 +176,7 @@ export const referenceAuditChecks = [
     name: 'personal-recycle-missing-root',
     table: 'mio_personal_recycle_batches',
     sql: `SELECT count(*)::text AS n FROM mio_personal_recycle_batches b
-    WHERE b.state='open' AND b.expires_at>transaction_timestamp() AND (
+    WHERE (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp())) AND (
       (b.kind='file' AND NOT EXISTS (SELECT 1 FROM mio_personal_recycle_items i
         WHERE i.batch_id=b.id AND i.owner_id=b.owner_id AND i.item_id=b.root_item_id))
       OR (b.kind='folder' AND NOT EXISTS (SELECT 1 FROM mio_personal_recycle_folders f
@@ -188,7 +188,7 @@ export const referenceAuditChecks = [
     sql: `SELECT count(*)::text AS n FROM mio_personal_recycle_batches b
     JOIN mio_personal_recycle_items m ON m.batch_id=b.id
     LEFT JOIN mio_personal_items i ON i.id=m.item_id AND i.owner_id=b.owner_id
-    WHERE b.state='open' AND b.expires_at>transaction_timestamp() AND (
+    WHERE (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp())) AND (
       m.owner_id IS DISTINCT FROM b.owner_id OR i.id IS NULL OR i.deleted_at IS DISTINCT FROM b.deleted_at
       OR i.asset_id IS DISTINCT FROM m.asset_id OR i.folder_id IS DISTINCT FROM m.folder_id
       OR i.name IS DISTINCT FROM m.name OR i.name_key IS DISTINCT FROM m.name_key)`,
@@ -199,7 +199,7 @@ export const referenceAuditChecks = [
     sql: `SELECT count(*)::text AS n FROM mio_personal_recycle_batches b
     JOIN mio_personal_recycle_folders m ON m.batch_id=b.id
     LEFT JOIN mio_personal_folders f ON f.id=m.folder_id AND f.owner_id=b.owner_id
-    WHERE b.state='open' AND b.expires_at>transaction_timestamp() AND (
+    WHERE (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp())) AND (
       m.owner_id IS DISTINCT FROM b.owner_id OR f.id IS NULL OR f.deleted_at IS DISTINCT FROM b.deleted_at
       OR f.parent_id IS DISTINCT FROM m.parent_id OR f.name IS DISTINCT FROM m.name
       OR f.name_key IS DISTINCT FROM m.name_key OR f.display_depth IS DISTINCT FROM m.display_depth)`,
@@ -209,7 +209,7 @@ export const referenceAuditChecks = [
     table: 'mio_personal_recycle_batches',
     sql: `SELECT count(*)::text AS n FROM mio_personal_recycle_batches b
     JOIN mio_personal_recycle_items m ON m.batch_id=b.id
-    WHERE b.state='open' AND b.expires_at>transaction_timestamp() AND NOT EXISTS (
+    WHERE (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp())) AND NOT EXISTS (
       SELECT 1 FROM mio_library_references r WHERE r.owner_id=b.owner_id AND r.asset_id=m.asset_id
         AND r.consumer_kind='personal-library-item' AND r.resource_id=m.item_id::text AND r.position_key='source')`,
   },
@@ -219,15 +219,15 @@ export const referenceAuditChecks = [
     sql: `SELECT count(*)::text AS n FROM (
       SELECT kind,id FROM (
         SELECT b.id AS batch_id,'file'::text AS kind,b.root_item_id AS id FROM mio_personal_recycle_batches b
-          WHERE b.state='open' AND b.expires_at>transaction_timestamp() AND b.root_item_id IS NOT NULL
+          WHERE (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp())) AND b.root_item_id IS NOT NULL
         UNION SELECT b.id,'folder',b.root_folder_id FROM mio_personal_recycle_batches b
-          WHERE b.state='open' AND b.expires_at>transaction_timestamp() AND b.root_folder_id IS NOT NULL
+          WHERE (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp())) AND b.root_folder_id IS NOT NULL
         UNION SELECT b.id,'file',m.item_id FROM mio_personal_recycle_batches b
           JOIN mio_personal_recycle_items m ON m.batch_id=b.id
-          WHERE b.state='open' AND b.expires_at>transaction_timestamp()
+          WHERE (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp()))
         UNION SELECT b.id,'folder',m.folder_id FROM mio_personal_recycle_batches b
           JOIN mio_personal_recycle_folders m ON m.batch_id=b.id
-          WHERE b.state='open' AND b.expires_at>transaction_timestamp()
+          WHERE (b.state='emptying' OR (b.state='open' AND b.expires_at>transaction_timestamp()))
       ) members GROUP BY kind,id HAVING count(*)>1
     ) overlap_groups`,
   },

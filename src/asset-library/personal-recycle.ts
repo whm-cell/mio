@@ -107,7 +107,7 @@ function validateTree(snapshot: Snapshot, owner: string) {
   const folderIds = new Set<string>(),
     itemIds = new Set<string>();
   for (const batch of snapshot.batches) {
-    if (batch.state !== 'open') conflict();
+    if (!['open', 'emptying'].includes(batch.state)) conflict();
     const folders = snapshot.folders.filter((f) => f.batch_id === batch.id);
     const items = snapshot.items.filter((i) => i.batch_id === batch.id);
     const byFolder = new Map(folders.map((f) => [f.folder_id, f]));
@@ -227,13 +227,13 @@ export async function validatePersonalRecycle(client: PoolClient, owner: string,
       await client.query(
         `SELECT id FROM (
     SELECT b.id AS batch_id,'folder' AS kind,b.root_folder_id AS id FROM mio_personal_recycle_batches b
-      WHERE b.state='open' AND b.root_folder_id=ANY($1::uuid[])
+      WHERE b.state IN ('open','emptying') AND b.root_folder_id=ANY($1::uuid[])
     UNION SELECT b.id,'file',b.root_item_id FROM mio_personal_recycle_batches b
-      WHERE b.state='open' AND b.root_item_id=ANY($2::uuid[])
+      WHERE b.state IN ('open','emptying') AND b.root_item_id=ANY($2::uuid[])
     UNION SELECT m.batch_id,'folder',m.folder_id FROM mio_personal_recycle_folders m
-      JOIN mio_personal_recycle_batches b ON b.id=m.batch_id WHERE b.state='open' AND m.folder_id=ANY($1::uuid[])
+      JOIN mio_personal_recycle_batches b ON b.id=m.batch_id WHERE b.state IN ('open','emptying') AND m.folder_id=ANY($1::uuid[])
     UNION SELECT m.batch_id,'file',m.item_id FROM mio_personal_recycle_items m
-      JOIN mio_personal_recycle_batches b ON b.id=m.batch_id WHERE b.state='open' AND m.item_id=ANY($2::uuid[])
+      JOIN mio_personal_recycle_batches b ON b.id=m.batch_id WHERE b.state IN ('open','emptying') AND m.item_id=ANY($2::uuid[])
   ) memberships GROUP BY kind,id HAVING count(*)>1 LIMIT 1`,
         [folderIds, itemIds],
       )

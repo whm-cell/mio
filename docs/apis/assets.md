@@ -282,7 +282,9 @@ files.source 可直接用于 resolve 续签。前端冻结首次 path，校验�
 
 成功：200 `{folder,breadcrumbs,items,nextCursor,locatedItemId}`，字段同 nodes；在一个只读 repeatable-read 事务内按本人活动文件 ID 读取当前名称与完整有效目录链，返回从该精确文件开始的分页窗口，第一项就是 `locatedItemId`。支持同名文件、同原件独立副本和搜索后改名/移动。根目录为 `folder:null,breadcrumbs:[]`。`nextCursor` 沿 nodes 接口并携带返回的当前目录续页；需要查看目录起始位置时重新查询 nodes，不把定位窗口当成目录第一页。
 
-不存在、跨账号、已回收或底层媒体未 ready / 无原件的文件统一返回 404 `ITEM_NOT_FOUND`；完整目录链失效返回 404 `FOLDER_NOT_FOUND`。非法参数返回 400 `QUERY_INVALID`。其余鉴权、Origin、方法与服务不可用错误同 nodes。返回 `no-store`，不披露对象键或签名 URL，不新增任何持久引用。
+错误：不存在、跨账号、已回收或底层媒体未 ready / 无原件的文件统一返回 404 `ITEM_NOT_FOUND`；完整目录链失效返回 404 `FOLDER_NOT_FOUND`。非法参数返回 400 `QUERY_INVALID`。其余鉴权、Origin、方法与服务不可用错误同 nodes。
+
+副作用：返回 `no-store`，不披露对象键或签名 URL，不新增任何持久引用。
 
 ## GET /api/v1/personal-library/search
 
@@ -474,7 +476,7 @@ AssetView 是 `{assetId,status,filename,contentType,size,createdAt,downloadUrl?,
 
 输入：无 query 或正文。
 
-成功：200 `{deletions:{history:boolean,personal:boolean,disabledReason:null|"REFERENCE_COVERAGE_PENDING"}}`。个人库未启用时 personal 为 false。前端只按明确 true 开放相应删除操作，旧后端404或能力查询失败均保持关闭。
+成功：200 `{deletions:{history:boolean,personal:boolean,disabledReason:null|"REFERENCE_COVERAGE_PENDING"},recycle:{purge:boolean,empty:boolean,disabledReason:null|"REFERENCE_COVERAGE_PENDING"}}`。个人库未启用时 personal 为 false。前端只按明确 true 开放相应删除操作，旧后端404或能力查询失败均保持关闭。
 
 错误：400 `QUERY_INVALID`，401 `UNAUTHORIZED`，403 `ORIGIN_DENIED`，503 `DELETION_UNAVAILABLE`。
 
@@ -482,7 +484,7 @@ AssetView 是 `{assetId,status,filename,contentType,size,createdAt,downloadUrl?,
 
 `MIO_ASSET_LIBRARY_DELETIONS_ENABLED` 仅接受 true/false，缺省为 false；true 要求已启用认证和资产。个人库同时启用时，启动额外只读核验删除回执及冻结批次迁移，缺结构拒绝启动，不在启动时改表。需先备份并显式运行 `pnpm personal-library:migrate --apply`（历史回收结构沿用资产扩展迁移）。
 
-**开放条件仍由统一资产库 PRD 约束**：必须先核实本期全部已上线消费者的持久引用保护，开关本身与单次审计零缺口均不构成覆盖证明。当前全量消费者对账尚未完成，业务环境保持缺省关闭；隔离回归夹具仅对已知的合成消费方显式启用。开启逻辑删除不开放物理删除、彻底删除、清空或过期任务。
+**开放条件仍由统一资产库 PRD 约束**：必须先核实本期全部已上线消费者的持久引用保护，开关本身与单次审计零缺口均不构成覆盖证明。当前全量消费者对账尚未完成，业务环境保持缺省关闭；隔离回归夹具仅对已知的合成消费方显式启用。开启逻辑删除不自动开放彻底删除、清空或到期任务；这些能力另由 `MIO_ASSET_LIBRARY_RECYCLE_ENABLED=true` 控制，缺省 false，true 要求逻辑删除开关已经开启。两个开关均不开放 COS 物理删除。
 
 ## POST /api/v1/asset-history/deletions
 
@@ -511,3 +513,40 @@ AssetView 是 `{assetId,status,filename,contentType,size,createdAt,downloadUrl?,
 错误：通用400/401/403/409/413/415/503同历史删除。显式文件/目录不存在或无权访问409 `ITEM_NOT_FOUND/FOLDER_NOT_FOUND`；缺失或错绑精确个人持有409 `REFERENCE_PROTECTION_REQUIRED`，已有冻结批次重叠409 `RECYCLE_CONFLICT`；超限409 `SUBTREE_LIMIT_EXCEEDED`；任何失败整批拒绝。
 
 副作用：每个根建立一个开放批次，冻结当时全部活动成员身份、名字、父目录、深度和assetId，原子设置相同deletedAt并递增成员revision，写入独立个人删除回执。删除保留每个文件精确的 `personal-library-item/source` 持有；全部原件、其他独立副本、业务持有和画布文档保持原样。
+
+
+## POST /api/v1/recycle-bin/purges
+
+身份：本人登录 Cookie、精确允许的必填 Origin 和 application/json；正文读取后复核同一用户与 sessionId。无 query，no-store，JSON 最多 32768 字节。
+
+输入：严格 `{requestId,batchIds}`，两个字段必填。requestId 与 batchId 为 UUID v4，batchIds 为 1–100 个不重复身份；混合历史、文件、文件夹批次可同事务提交。个人冻结成员总量最多 1000，超出返回 RECYCLE_MEMBER_LIMIT_EXCEEDED，应拆批。
+
+成功：200 `{items:[{batchId,kind,memberCount,purgedAt}],physicalDeletion:false}`。items 按输入顺序。仅可终结本人 open 批次；历史写入独立永久去重墓碑，清除历史展示名称及来源快照，延迟产出回调和对账重放均不复活。保留逻辑身份、冻结成员及关系元数据供外键和幂等核对；个人文件仅释放精确 personal-library-item/source 持有，不释放任何其他副本或作品位置。终结后不能恢复。
+
+错误：400 BODY_INVALID/QUERY_INVALID，401 UNAUTHORIZED，403 ORIGIN_REQUIRED/ORIGIN_DENIED，415 JSON_REQUIRED，404 RECYCLE_NOT_FOUND（含他人身份）；409 REQUEST_CONFLICT/RECYCLE_CONFLICT/RECYCLE_MEMBER_LIMIT_EXCEEDED；503 RECYCLE_UNAVAILABLE。终结开关未启用时插件不注册本组新路由，未匹配请求仍受宿主 Origin 规则约束；能力接口明确 false。任何成员不一致均整批回滚。
+
+副作用：同 owner/接口 requestId 持久回放相同有序输入的原回执，异输入冲突。使用与删除/恢复一致的 owner 锁、按资产/输出/逻辑身份稳定排序行锁；锁等待5秒、单条SQL10秒。与恢复、清空、到期互斥。只改变逻辑批次、墓碑和所选个人持有，不读取、修改或删除 COS 字节；physicalDeletion 固定 false，不等于物理 GC 已完成。
+
+## POST /api/v1/recycle-bin/empty
+
+身份：同 purges 的 Cookie、Origin、JSON 与读取后会话复核。
+
+输入：严格 `{requestId}`，UUID v4，无 query。
+
+成功：202 OperationView：`{operationId,kind:"recycle-empty",state,totalCount,processedCount,failedCount,physicalDeletion:false,createdAt,completedAt,errorCode,failures}`。state 为 pending/processing/succeeded；数量均按顶层批次计数，含文件夹全部冻结成员。failures 最多20项 `{batchId,code}`，failedCount 为当前待重试的失败批次数，不冒充已完成。空快照直接 succeeded。
+
+错误：400 BODY_INVALID/QUERY_INVALID，401/403/415 同 purges，503 RECYCLE_UNAVAILABLE；关闭时不注册路由。
+
+副作用：受理事务沿 owner 锁冻结当时所有开放批次，含尚未加载的页面和已到期批次，批次变为 emptying；此刻即禁止恢复，后续新删除不扩大快照。同 requestId 返回同一 operationId 的当前状态，绝不重新展开。持久后台每10秒有界处理最多20个清空批次及20个到期批次，每批终结与进度同事务提交；崩溃回滚当前批，服务启动后继续未完成快照。失败保留原范围和错误，清空成员5分钟后重试，到期失败1小时后重试；不静默跳过或标记成功。只读查询不驱动清理。
+
+## GET /api/v1/operations/{operationId}
+
+身份：仅操作所有者 Cookie 可查；GET 可省略 Origin，携带时精确匹配允许来源，no-store。
+
+输入：operationId 为本地 UUID v4，无 query。
+
+成功：200 上述 OperationView；状态与成员统计在一个只读 repeatable-read 快照读取。前端仅按账号/环境保存操作ID、公共状态与计数，刷新后查询原操作，自动轮询最多30次，随后可手动续查。切换账号、会话或环境中止旧请求。
+
+错误：404 OPERATION_NOT_FOUND（含他人、缺失或非法ID），400 QUERY_INVALID，401/403 同共同规则，503 RECYCLE_UNAVAILABLE；关闭时不注册路由。
+
+副作用：只读，不重新受理、不推进任务、不签发媒体地址。恢复、终结及到期不会破坏已有作品引用。30天是否到期以锁后数据库时钟判断；到期终结为 expired 并保留永久历史墓碑。初始部署须显式执行资产扩展与个人库迁移，启动只检查结构；当前业务开关仍关闭，完整消费者引用核对、全量CI、真实COS联合验收及物理GC继续单独跟踪。

@@ -299,13 +299,22 @@ it('retains committed restoration after SIGKILL and keeps deletion and purge ing
     '/api/v1/recycle-bin/purges',
     '/api/v1/recycle-bin/empty',
   ]) {
+    const lifecycle = path.startsWith('/api/v1/recycle-bin/');
     const response = await fetch(runtime.origin + path, {
       method: 'POST',
-      headers: { cookie, 'content-type': 'application/json' },
+      headers: {
+        cookie,
+        ...(lifecycle ? {} : { origin: runtime.origin }),
+        'content-type': 'application/json',
+      },
       body: JSON.stringify({ requestId: randomUUID(), batchIds: [earlyBatch] }),
     });
-    expect(response.status, path).toBe(404);
-    expect(await response.json()).toMatchObject({ error: { code: 'NOT_FOUND' } });
+    expect(response.status, path + ': ' + (await response.clone().text())).toBe(
+      lifecycle ? 404 : 409,
+    );
+    expect(await response.json()).toMatchObject({
+      error: { code: lifecycle ? 'NOT_FOUND' : 'DELETION_DISABLED' },
+    });
   }
   expect(await logicalSnapshot()).toEqual(before);
   expect(

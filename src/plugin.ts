@@ -1,3 +1,5 @@
+import { createRecycleLifecycle } from './asset-library/recycle-lifecycle.ts';
+import { createRecycleLifecycleHandler } from './asset-library/recycle-lifecycle-http.ts';
 import { createLibraryDeletionHandler } from './asset-library/deletion-http.ts';
 import { createLibraryDownloads } from './asset-library/downloads.ts';
 import { createDownloadHandler } from './asset-library/downloads-http.ts';
@@ -190,6 +192,16 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       'ASSET_LIBRARY_CONFIG: MIO_ASSET_LIBRARY_DELETIONS_ENABLED must be true or false',
     );
   const libraryDeletionsEnabled = deletionFlag === 'true';
+  const recycleFlag = process.env.MIO_ASSET_LIBRARY_RECYCLE_ENABLED;
+  if (recycleFlag !== undefined && !['true', 'false'].includes(recycleFlag))
+    throw new Error(
+      'ASSET_LIBRARY_CONFIG: MIO_ASSET_LIBRARY_RECYCLE_ENABLED must be true or false',
+    );
+  const recycleEnabled = recycleFlag === 'true';
+  if (recycleEnabled && !libraryDeletionsEnabled)
+    throw new Error(
+      'ASSET_LIBRARY_CONFIG: recycle finalization requires reviewed deletion coverage',
+    );
   if (libraryDeletionsEnabled && (!authConfig || !assetConfig))
     throw new Error('ASSET_LIBRARY_CONFIG: deletion requires authentication and assets');
   const personalLibraryEnabled = process.env.MIO_PERSONAL_LIBRARY_ENABLED === 'true';
@@ -273,6 +285,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     let libraryDownloads: Awaited<ReturnType<typeof createLibraryDownloads>> | undefined;
     let canvasProjects: Awaited<ReturnType<typeof createCanvasProjects>> | undefined;
     let canvasImageExecutions: ReturnType<typeof createCanvasImageExecutionService> | undefined;
+    let recycleLifecycle: Awaited<ReturnType<typeof createRecycleLifecycle>> | undefined;
     let personalFolders: Awaited<ReturnType<typeof createPersonalFolders>> | undefined;
     let personalUploads: Awaited<ReturnType<typeof createPersonalUploads>> | undefined;
     let vision: ReturnType<typeof createConversationVision> | undefined;
@@ -317,6 +330,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           personalLibraryEnabled,
         );
         const downloads = libraryDownloads;
+        const recycle = (recycleLifecycle = recycleEnabled
+          ? await createRecycleLifecycle(assetConfig.databaseURL, personalLibraryEnabled, true)
+          : undefined);
         if (canvasEnabled)
           canvasProjects = await createCanvasProjects(
             assetConfig.databaseURL,
@@ -338,6 +354,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               () => audio?.close(),
               () => derivatives?.close(),
               () => history.close(),
+              () => recycle?.close(),
               () => downloads.close(),
               async () => {
                 await canvasImageExecutions?.close();
@@ -382,9 +399,29 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
                 auth.identity,
                 authConfig.origins,
                 libraryDeletionsEnabled,
+                recycleEnabled,
               ),
             }),
           );
+        if (recycle) {
+          const lifecycleHandler = createRecycleLifecycleHandler(
+            recycle,
+            auth.identity,
+            authConfig.origins,
+          );
+          for (const path of ['/api/v1/recycle-bin/purges', '/api/v1/recycle-bin/empty'])
+            ctx.effect(() =>
+              ctx.webServer.register({ kind: 'exact', path, handler: lifecycleHandler }),
+            );
+          ctx.effect(() =>
+            ctx.webServer.register({
+              kind: 'prefix',
+              path: '/api/v1/operations',
+              handler: lifecycleHandler,
+            }),
+          );
+          recycle?.start();
+        }
         for (const path of ['/api/v1/recycle-bin', '/api/v1/recycle-bin/restores'])
           ctx.effect(() =>
             ctx.webServer.register({
@@ -432,6 +469,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           );
       } catch (error) {
         await closeMioResources(
+          () => recycleLifecycle?.close(),
           () => personalUploads?.close(),
           () => personalFolders?.close(),
           () => assetHistory?.close(),

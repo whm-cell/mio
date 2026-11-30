@@ -91,6 +91,21 @@ CREATE TABLE IF NOT EXISTS mio_personal_recycle_batches (
   CHECK (expires_at=deleted_at+interval '30 days'),
   CHECK ((state='open' AND restored_at IS NULL) OR (state='restored' AND restored_at IS NOT NULL))
 );
+ALTER TABLE mio_personal_recycle_batches ADD COLUMN IF NOT EXISTS finalized_at timestamptz;
+ALTER TABLE mio_personal_recycle_batches ADD COLUMN IF NOT EXISTS finalize_retry_at timestamptz;
+ALTER TABLE mio_personal_recycle_batches ADD COLUMN IF NOT EXISTS finalize_error text;
+DO $lifecycle$
+DECLARE old_check record;
+BEGIN
+  FOR old_check IN SELECT conname FROM pg_constraint
+    WHERE conrelid='mio_personal_recycle_batches'::regclass AND contype='c'
+      AND pg_get_constraintdef(oid) LIKE '%restored_at%'
+  LOOP EXECUTE format('ALTER TABLE mio_personal_recycle_batches DROP CONSTRAINT %I',old_check.conname); END LOOP;
+END $lifecycle$;
+ALTER TABLE mio_personal_recycle_batches ADD CONSTRAINT mio_personal_recycle_lifecycle_state
+  CHECK ((state IN ('open','emptying') AND restored_at IS NULL AND finalized_at IS NULL)
+    OR (state='restored' AND restored_at IS NOT NULL AND finalized_at IS NULL)
+    OR (state IN ('purged','expired') AND restored_at IS NULL AND finalized_at IS NOT NULL));
 CREATE UNIQUE INDEX IF NOT EXISTS mio_personal_recycle_open_item
   ON mio_personal_recycle_batches(root_item_id) WHERE state='open' AND kind='file';
 CREATE UNIQUE INDEX IF NOT EXISTS mio_personal_recycle_open_folder

@@ -15,6 +15,7 @@ export function createLibraryDeletionHandler(
   identity: (headers: Headers) => Promise<AssetPrincipal | null>,
   origins: readonly string[],
   enabled = false,
+  recycleEnabled = false,
 ) {
   const allowed = new Set(origins);
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
@@ -57,6 +58,11 @@ export function createLibraryDeletionHandler(
       let result;
       if (capabilities)
         result = {
+          recycle: {
+            purge: recycleEnabled,
+            empty: recycleEnabled,
+            disabledReason: recycleEnabled ? null : 'REFERENCE_COVERAGE_PENDING',
+          },
           deletions: {
             history: enabled,
             personal: enabled && Boolean(personal),

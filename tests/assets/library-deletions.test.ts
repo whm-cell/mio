@@ -338,6 +338,7 @@ it('defaults deletion off at the real HTTP boundary while capabilities stay auth
   expect(capability.headers.get('cache-control')).toBe('no-store');
   expect(await capability.json()).toEqual({
     deletions: { history: false, personal: false, disabledReason: 'REFERENCE_COVERAGE_PENDING' },
+    recycle: { purge: false, empty: false, disabledReason: 'REFERENCE_COVERAGE_PENDING' },
   });
   for (const path of ['/api/v1/asset-history/deletions', '/api/v1/personal-library/deletions']) {
     const response = await f.call(path, { requestId: randomUUID(), items: [] });

@@ -5,10 +5,10 @@ import { isUuidV4 } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { AudioError, audioText, audioParameters, AUDIO_SAMPLE_BYTES } from '../contracts.ts';
-import type { AudioContext, AudioJobView, AudioOperation } from '../contracts.ts';
+import type { AudioContext, AudioJobView, AudioOperation, AudioParameters } from '../contracts.ts';
 import type { ProviderService } from '../../providers/service.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
-import type { AudioStore, AudioJobViewRow } from './store.ts';
+import type { AudioBusinessHistory, AudioStore, AudioJobViewRow } from './store.ts';
 import type { submitAudio, downloadAudio } from '../../integrations/onelink/audio.ts';
 import { createAudioExecution } from './execution.ts';
 import type { AudioAssets, AudioInspector } from './execution.ts';
@@ -19,6 +19,17 @@ const log = createLogger('app', 'audio-jobs');
 export type FrozenAudioContext = Omit<AudioContext, 'sample'> & {
   sample?: NonNullable<AudioContext['sample']> & { fingerprint: string };
 };
+export interface BusinessAudioInput {
+  readonly requestId: string;
+  readonly modelRef: string;
+  readonly voiceRef: string;
+  readonly text: string;
+  readonly parameters?: Partial<AudioParameters>;
+}
+
+export interface BusinessAudioJobView extends AudioJobView {
+  readonly historyPublished: boolean;
+}
 type RequestRow = NonNullable<Awaited<ReturnType<AudioStore['request']>>>;
 
 function closed(value: unknown, keys: readonly string[]): Record<string, unknown> {
@@ -179,6 +190,64 @@ export function createAudioJobService(
   timer.unref();
   void poll();
 
+  async function createTts(
+    actor: { userId: string },
+    input: Omit<BusinessAudioInput, 'parameters'>,
+    params: Record<string, unknown>,
+    hash: string,
+    history?: AudioBusinessHistory,
+  ) {
+    const { requestId, modelRef, voiceRef, text } = input;
+    const replay = (row: RequestRow) => {
+      if (
+        !isDeepStrictEqual(row.input.history, history) ||
+        (row.digest !== hash && !sameTts(row, modelRef, voiceRef, text, params))
+      )
+        throw new AudioError(409, 'REQUEST_CONFLICT');
+      return { created: false, row };
+    };
+    const prior = await store.request(actor.userId, requestId);
+    if (prior) return replay(prior);
+
+    const admission = await providers.snapshotAudio(actor, modelRef, 'tts');
+    audioText(text, admission.capabilities.textMaxCodePoints, admission.capabilities.textMaxBytes);
+    const parameters = audioParameters(params, admission.capabilities);
+    const voice = await providers.resolveAudioVoice(actor.userId, voiceRef, admission);
+    assertOpen();
+    const result = await store.create(
+      actor.userId,
+      requestId,
+      hash,
+      'tts',
+      {
+        modelRef: admission.modelRef,
+        voiceRef,
+        upstreamVoiceId: voice.upstream_id,
+        voiceName: voice.name,
+        voiceSource: voice.source,
+        text,
+        mode: 'standard',
+        parameters,
+        ...(history === undefined ? {} : { history }),
+      },
+      admission,
+    );
+    if (!result.created) return replay(result.job);
+    void poll();
+    return { created: true, row: result.job };
+  }
+
+  async function businessView(
+    ownerId: string,
+    row: AudioJobViewRow,
+  ): Promise<BusinessAudioJobView> {
+    return {
+      ...view(row),
+      historyPublished:
+        row.status === 'ready' && (await store.businessHistoryPublished(ownerId, row.id)),
+    };
+  }
+
   return {
     drainAccount: (owner: string) => ownerWork.drain(owner),
     listModels(actor: { userId: string }, operation: AudioOperation) {
@@ -212,44 +281,48 @@ export function createAudioJobService(
           throw new AudioError(400, 'BODY_INVALID');
         const text = audioText(body.text);
         const params = parameterInput(body.parameters);
-        const hash = digest('tts', body, params);
-        const replay = (row: RequestRow) => {
-          if (row.digest !== hash && !sameTts(row, modelRef, voiceRef, text, params))
-            throw new AudioError(409, 'REQUEST_CONFLICT');
-          return { created: false, job: view(row) };
-        };
-        const prior = await store.request(actor.userId, requestId);
-        if (prior) return replay(prior);
-
-        const admission = await providers.snapshotAudio(actor, modelRef, 'tts');
-        audioText(
-          text,
-          admission.capabilities.textMaxCodePoints,
-          admission.capabilities.textMaxBytes,
+        const result = await createTts(
+          actor,
+          { requestId, modelRef, voiceRef, text },
+          params,
+          digest('tts', body, params),
         );
-        const parameters = audioParameters(params, admission.capabilities);
-        const voice = await providers.resolveAudioVoice(actor.userId, voiceRef, admission);
-        assertOpen();
-        const result = await store.create(
-          actor.userId,
-          requestId,
-          hash,
-          'tts',
-          {
-            modelRef: admission.modelRef,
-            voiceRef,
-            upstreamVoiceId: voice.upstream_id,
-            voiceName: voice.name,
-            voiceSource: voice.source,
-            text,
-            mode: 'standard',
-            parameters,
-          },
-          admission,
+        return { created: result.created, job: view(result.row) };
+      });
+    },
+    /** Only application callers can attach context to the original audio history entry. */
+    createBusinessAudio(
+      actor: { userId: string },
+      input: BusinessAudioInput,
+      history: AudioBusinessHistory,
+    ) {
+      return track(async () => {
+        const params = input.parameters ?? {};
+        const hash = sha256Utf8(
+          JSON.stringify([
+            'tts',
+            input.modelRef,
+            input.voiceRef,
+            input.text,
+            sorted(params),
+            history,
+          ]),
         );
-        if (!result.created) return replay(result.job);
-        void poll();
-        return { created: true, job: view(result.job) };
+        const { row } = await createTts(actor, input, params, hash, history);
+        return businessView(actor.userId, row);
+      });
+    },
+    findBusinessAudio(actor: { userId: string }, requestId: string) {
+      return track(async () => {
+        const row = await store.request(actor.userId, requestId);
+        return row?.input.history === undefined ? null : businessView(actor.userId, row);
+      });
+    },
+    getBusinessAudio(actor: { userId: string }, id: string) {
+      return track(async () => {
+        const row = await store.owned(actor.userId, id);
+        if (row.input.history === undefined) throw new AudioError(404, 'AUDIO_JOB_NOT_FOUND');
+        return businessView(actor.userId, row);
       });
     },
     clone(actor: { userId: string }, value: unknown, expectedSampleFingerprint?: string) {

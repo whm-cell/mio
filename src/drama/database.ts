@@ -21,6 +21,17 @@ export class DramaDatabase {
     this.checkVoice = checkVoice;
   }
 
+  read<T>(run: (client: PoolClient) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    return transaction(
+      this.pool,
+      async (client) => {
+        await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+        return run(client);
+      },
+      signal,
+    );
+  }
+
   write<T>(ownerId: string, run: (client: PoolClient) => Promise<T>): Promise<T> {
     return transaction(this.pool, async (client) => {
       await lockAssetOwner(client, ownerId);
@@ -81,13 +92,22 @@ export class DramaDatabase {
     return row;
   }
 
-  async episode(client: PoolClient, ownerId: string, id: string): Promise<EpisodeRow> {
-    const row = (
+  async findEpisode(
+    client: Pick<PoolClient, 'query'>,
+    ownerId: string,
+    id: string,
+    writing = false,
+  ): Promise<EpisodeRow | undefined> {
+    return (
       await client.query<EpisodeRow>(
-        `SELECT ${episodeColumns} FROM mio_drama_episodes WHERE owner_id=$1 AND id=$2 FOR UPDATE`,
+        `SELECT ${episodeColumns} FROM mio_drama_episodes WHERE owner_id=$1 AND id=$2${writing ? ' FOR UPDATE' : ''}`,
         [ownerId, id],
       )
     ).rows[0];
+  }
+
+  async episode(client: PoolClient, ownerId: string, id: string): Promise<EpisodeRow> {
+    const row = await this.findEpisode(client, ownerId, id, true);
     if (!row) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'EPISODE_NOT_FOUND');
     await this.project(client, ownerId, row.projectId, true);
     return row;

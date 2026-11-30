@@ -10,22 +10,52 @@ import { assertTemplateVersion } from '../prompts/contracts.ts';
 import { DramaError } from './contracts.ts';
 import type { ScriptWorkspace } from './script-workspace.ts';
 import { editable } from './script-workspace.ts';
-import type { ScriptStructure, TaskAction, TaskInput, TaskRow } from './script-contracts.ts';
+import type {
+  FrozenChat,
+  ScriptStructure,
+  TaskAction,
+  TaskInput,
+  TaskRow,
+} from './script-contracts.ts';
 import { structureSpec } from './structure-spec.ts';
 import { planStructure } from './task-plan.ts';
 import { structureFitsBudget } from './structure-limits.ts';
 import type { AnyDramaTask, SubjectTaskRow } from './subject-contracts.ts';
+import type { ShotMediaTaskRow } from './shot-media-contracts.ts';
+import { STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST } from './storyboard-task-contracts.ts';
+import type { StoryboardTaskRow } from './storyboard-task-contracts.ts';
 
 export const taskColumns = `id,owner_id AS "ownerId",project_id AS "projectId",request_id AS "requestId",base_revision AS "baseRevision",action,item_id AS "itemId",state,model_ref AS "modelRef",template_version AS "templateVersion",snapshot,input,output,observations,error_code AS "errorCode",settled_revision AS "settledRevision"`;
+export const structuredTaskPredicate = `action IN
+  ('script_confirm','script_resplit','episode_regenerate','subject_extract','subject_fields','storyboard_generate','storyboard_rework')`;
 export type DramaProviders = Pick<
   ProviderService,
   'selectChat' | 'resolveChat' | 'snapshotAccount' | 'openAccountSnapshot'
 >;
-export type ClaimedTask = (TaskRow | SubjectTaskRow) & {
+export type ClaimedTask = (TaskRow | SubjectTaskRow | StoryboardTaskRow) & {
   readonly credential: AccountCredentialSnapshot;
 };
+type TaskViewRow = AnyDramaTask | StoryboardTaskRow | ShotMediaTaskRow;
 
-export function taskView(row: AnyDramaTask) {
+export async function freezeDramaChat(
+  providers: DramaProviders,
+  actor: ProviderPrincipal,
+  modelRef: string,
+): Promise<{ snapshot: FrozenChat; credential: AccountCredentialSnapshot }> {
+  const selection = await providers.selectChat(actor, modelRef);
+  const runtime = await providers.resolveChat(actor, selection);
+  const credential = await providers.snapshotAccount(actor.userId);
+  if (
+    credential.providerConfigId !== runtime.providerConfigId ||
+    credential.credentialVersion !== runtime.credentialVersion
+  )
+    throw new DramaError(HTTP_STATUS.CONFLICT, 'PROVIDER_SNAPSHOT_CONFLICT');
+  const { apiKey, ...snapshot } = runtime;
+  void apiKey; // The durable route snapshot must never contain the decrypted credential.
+  return { snapshot, credential };
+}
+
+export function taskView(row: TaskViewRow) {
   return {
     id: row.id,
     projectId: row.projectId,
@@ -102,16 +132,7 @@ export class DramaTaskStore {
               : workspace.text);
           if (text.trim().length === 0)
             throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_REQUIRED');
-          const selection = await providers.selectChat(actor, input.modelRef);
-          const runtime = await providers.resolveChat(actor, selection);
-          const credential = await providers.snapshotAccount(actor.userId);
-          if (
-            credential.providerConfigId !== runtime.providerConfigId ||
-            credential.credentialVersion !== runtime.credentialVersion
-          )
-            throw new DramaError(HTTP_STATUS.CONFLICT, 'PROVIDER_SNAPSHOT_CONFLICT');
-          const { apiKey, ...snapshot } = runtime;
-          void apiKey; // The durable route snapshot must never contain the decrypted credential.
+          const { snapshot, credential } = await freezeDramaChat(providers, actor, input.modelRef);
           const project = workspace.project;
           const plan = planStructure({
             action,
@@ -143,7 +164,7 @@ export class DramaTaskStore {
                   input.baseRevision,
                   action,
                   itemId,
-                  selection.modelRef,
+                  snapshot.modelRef,
                   template,
                   JSON.stringify(snapshot),
                   JSON.stringify(credential),
@@ -161,12 +182,19 @@ export class DramaTaskStore {
     const { db } = this.workspace;
     await db.project(db.pool, ownerId, projectId);
     const row = (
-      await db.pool.query<AnyDramaTask>(
+      await db.pool.query<TaskViewRow>(
         `SELECT ${taskColumns} FROM mio_drama_tasks WHERE owner_id=$1 AND project_id=$2 AND id=$3`,
         [ownerId, projectId, taskId],
       )
     ).rows[0];
     if (!row) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'DRAMA_TASK_NOT_FOUND');
+    if (
+      row.action === 'storyboard_rework' &&
+      row.input.mode === 'execute' &&
+      row.errorCode === STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST
+    ) {
+      throw new DramaError(HTTP_STATUS.CONFLICT, STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST);
+    }
     return taskView(row);
   }
 
@@ -244,7 +272,7 @@ export class DramaTaskStore {
     const { db } = this.workspace;
     const row = (
       await client.query<ClaimedTask>(
-        `SELECT ${taskColumns},credential_snapshot AS credential FROM mio_drama_tasks WHERE id=$1`,
+        `SELECT ${taskColumns},credential_snapshot AS credential FROM mio_drama_tasks WHERE id=$1 AND ${structuredTaskPredicate}`,
         [id],
       )
     ).rows[0];

@@ -10,6 +10,18 @@ import type { DramaConversations } from './dialogue.ts';
 import type { ConversationProjectContextResolver } from '../conversations/project-context.ts';
 import { DramaTaskRunner } from './task-runner.ts';
 import { SubjectImageRunner } from './subject-image-runner.ts';
+import { ShotMediaRunner } from './shot-media-runner.ts';
+import type {
+  DramaAudio,
+  ShotAudioGenerationInput,
+  ShotImageGenerationInput,
+  ShotMediaScope,
+} from './shot-media-contracts.ts';
+import type {
+  GenerateStoryboardInput,
+  ReworkStoryboardInput,
+} from './storyboard-task-contracts.ts';
+import type { StoryboardImportInput } from './storyboard-contracts.ts';
 import type { DramaImages } from './subject-images.ts';
 import type {
   SubjectExtractionInput,
@@ -29,6 +41,7 @@ export interface DramaPorts {
   readonly providers?: DramaProviders;
   readonly conversations?: () => DramaConversations | undefined;
   readonly images?: () => DramaImages | undefined;
+  readonly audio?: () => DramaAudio | undefined;
   readonly library?: () =>
     Pick<AssetLibraryService, 'contextHistory' | 'readDramaImport'> | undefined;
 }
@@ -36,12 +49,22 @@ export interface DramaPorts {
 export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
   const runner =
     ports.runtime && ports.providers
-      ? new DramaTaskRunner(store.tasks, ports.runtime, ports.providers, store.subjectTasks)
+      ? new DramaTaskRunner(
+          store.tasks,
+          ports.runtime,
+          ports.providers,
+          store.subjectTasks,
+          store.storyboardTasks,
+        )
       : undefined;
   const imageRunner =
     ports.images === undefined
       ? undefined
       : new SubjectImageRunner(store.subjectImages, ports.images);
+  const shotMediaRunner =
+    ports.images === undefined && ports.audio === undefined
+      ? undefined
+      : new ShotMediaRunner(store.shotMedia, ports.images, ports.audio);
   const active = new Set<Promise<unknown>>();
   const log = createLogger('app', 'drama');
   let closing: Promise<void> | undefined;
@@ -64,6 +87,7 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
       await current.copies.round();
       await runner?.round();
       await imageRunner?.round();
+      await shotMediaRunner?.round();
     })
       .catch(() => {
         log.error('DRAMA_COPY_ROUND_FAILED');
@@ -71,6 +95,43 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
       .finally(() => {
         polling = undefined;
       });
+  }
+  async function submitStoryboard(
+    actor: ProviderPrincipal,
+    episodeId: string,
+    input: GenerateStoryboardInput | ReworkStoryboardInput,
+  ) {
+    const providers = ports.providers;
+    if (providers === undefined || runner === undefined)
+      throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'DRAMA_TASK_UNAVAILABLE');
+    const action = 'mode' in input ? 'storyboard_rework' : 'storyboard_generate';
+    return run(async (current) => {
+      const admitted = await current.storyboardTasks.create(
+        actor,
+        episodeId,
+        action,
+        input,
+        providers,
+      );
+      if (!('mode' in input) || input.mode !== 'execute') return admitted;
+      const lookup = () => current.tasks.get(actor.userId, admitted.projectId, admitted.id);
+      const observed = await lookup();
+      if (observed.state !== 'pending' && observed.state !== 'running') return observed;
+      wake();
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          polling,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 750);
+            timer.unref();
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+      return lookup();
+    });
   }
   const resolveContext: ConversationProjectContextResolver = (lookup) =>
     run((current) => current.dialogue.resolveContext(lookup));
@@ -146,6 +207,47 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
       return run((current) =>
         current.scriptImports.run(ownerId, projectId, input, kind, library.readDramaImport),
       );
+    },
+    submitStoryboard,
+    importStoryboard(ownerId: string, episodeId: string, input: StoryboardImportInput) {
+      const library = ports.library?.();
+      if (library === undefined)
+        throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_LIBRARY_UNAVAILABLE');
+      return run((current) =>
+        current.storyboardEditor.import(ownerId, episodeId, input, library.readDramaImport),
+      );
+    },
+    createShotImages(ownerId: string, scope: ShotMediaScope, input: ShotImageGenerationInput) {
+      if (ports.images?.() === undefined)
+        throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
+      return run((current) => current.shotMedia.createImages(ownerId, scope, input));
+    },
+    createShotAudios(ownerId: string, scope: ShotMediaScope, input: ShotAudioGenerationInput) {
+      if (ports.audio?.() === undefined)
+        throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'AUDIO_UNAVAILABLE');
+      return run((current) => current.shotMedia.createAudios(ownerId, scope, input));
+    },
+    editShotImage(ownerId: string, shotId: string, input: CandidateEditInput) {
+      if (input.mode === 'model' && ports.images?.() === undefined)
+        throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
+      return run((current) => current.shotMedia.editImage(ownerId, shotId, input));
+    },
+    shotHistory(actor: ProviderPrincipal, shotId: string, query: HistoryQuery) {
+      const library = ports.library?.();
+      if (library === undefined)
+        throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_LIBRARY_UNAVAILABLE');
+      return run(async (current) => {
+        const shot = await current.storyboards.findShot(
+          current.storyboards.db.pool,
+          actor.userId,
+          shotId,
+        );
+        return library.contextHistory(actor, query, {
+          projectId: shot.projectId,
+          contextType: 'drama_shot',
+          contextId: shotId,
+        });
+      });
     },
     subjectHistory(actor: ProviderPrincipal, id: string, query: HistoryQuery) {
       const library = ports.library?.();

@@ -99,15 +99,25 @@ export async function registerAssetHistory(
 }
 
 /** Business deletion annotates history, never recycles or removes generated media. */
-export async function markHistorySourceDeleted(
+export function markHistorySourceDeleted(
   client: PoolClient,
   ownerId: string,
   context: HistoryContext,
 ): Promise<void> {
+  return markHistorySourcesDeleted(client, ownerId, context, [context.contextId]);
+}
+
+export async function markHistorySourcesDeleted(
+  client: PoolClient,
+  ownerId: string,
+  context: Pick<HistoryContext, 'projectId' | 'contextType'>,
+  contextIds: readonly string[],
+): Promise<void> {
+  if (contextIds.length === 0) return;
   await client.query(
     `UPDATE mio_asset_history SET source_deleted=true
-    WHERE owner_id=$1 AND project_id=$2 AND context_type=$3 AND context_id=$4`,
-    [ownerId, context.projectId, context.contextType, context.contextId],
+    WHERE owner_id=$1 AND project_id=$2 AND context_type=$3 AND context_id=ANY($4::uuid[])`,
+    [ownerId, context.projectId, context.contextType, contextIds],
   );
 }
 

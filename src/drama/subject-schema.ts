@@ -42,7 +42,4 @@ ALTER TABLE mio_drama_subjects DROP CONSTRAINT IF EXISTS mio_drama_subject_prima
 ALTER TABLE mio_drama_subjects ADD CONSTRAINT mio_drama_subject_primary
   FOREIGN KEY(id,primary_candidate_id) REFERENCES mio_drama_subject_candidates(subject_id,id)
   ON DELETE SET NULL (primary_candidate_id) DEFERRABLE INITIALLY DEFERRED;
-ALTER TABLE mio_drama_tasks DROP CONSTRAINT IF EXISTS mio_drama_tasks_action_check;
-ALTER TABLE mio_drama_tasks ADD CONSTRAINT mio_drama_tasks_action_check CHECK(action IN
-  ('script_confirm','script_resplit','episode_regenerate','subject_extract','subject_fields','subject_image','subject_edit'));
 `;

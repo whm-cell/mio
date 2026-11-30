@@ -10,6 +10,7 @@ import type {
   AudioParameters,
 } from '../contracts.ts';
 import type { AudioInspection } from '@mio/compute-contracts';
+import type { HistoryContext, HistoryRegistration } from '../../asset-library/contracts.ts';
 
 type AudioQuery = <Row extends object>(
   sql: string,
@@ -26,6 +27,10 @@ export interface AudioSample {
   contentType: string;
 }
 
+export type AudioBusinessHistory = Pick<HistoryRegistration, 'sourceLabel' | 'sourceSnapshot'> & {
+  readonly context: HistoryContext;
+};
+
 export interface AudioInput {
   modelRef: string;
   voiceRef?: string;
@@ -39,6 +44,7 @@ export interface AudioInput {
   name?: string;
   sampleAuthorization?: true;
   sample?: AudioSample;
+  history?: AudioBusinessHistory;
 }
 
 export interface AudioJobViewRow {
@@ -130,6 +136,17 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
     assetOutbox: createAudioAssetOutbox(query, transaction),
     owned,
     request,
+    async businessHistoryPublished(owner: string, id: string): Promise<boolean> {
+      return Boolean(
+        (
+          await query(
+            `SELECT 1 FROM mio_audio_asset_outbox
+           WHERE event_id=$1 AND owner_id=$2 AND delivered_at IS NOT NULL`,
+            [id, owner],
+          )
+        ).rowCount,
+      );
+    },
     create(
       owner: string,
       requestId: string,
@@ -488,38 +505,49 @@ async function publish(q: AudioQuery, job: AudioJobRow, inspection: AudioInspect
     [job.id, job.lease_id, record.id, voiceRef, JSON.stringify(inspection)],
   );
   await enqueueAudioCreationLog(q, job.id, 'completed');
-  await enqueueAudioAssetEvent(q, {
-    ownerId: job.owner_id,
-    bootstrapAssetIds: [job.output_asset_id],
-    history: {
+  const history = job.input.history;
+  await enqueueAudioAssetEvent(
+    q,
+    {
       ownerId: job.owner_id,
-      producerKind: 'audio',
-      businessTaskId: job.id,
-      outputIndex: 0,
-      assetId: job.output_asset_id,
-      mediaType: 'audio',
-      completedAt: record.completed_at.toISOString(),
-      outputKind: 'generation',
-      displayPrompt: job.input.text,
-      transcript: job.input.text,
-      sourceLabel: job.kind === 'clone' ? '复刻试听' : '配音',
-      sourceSnapshot: { kind: job.kind, modelRef: job.input.modelRef, voiceRef },
-      width: null,
-      height: null,
-      durationSeconds: inspection.durationMs / 1000,
+      bootstrapAssetIds: [job.output_asset_id],
+      history: {
+        ownerId: job.owner_id,
+        producerKind: 'audio',
+        businessTaskId: job.id,
+        outputIndex: 0,
+        assetId: job.output_asset_id,
+        mediaType: 'audio',
+        completedAt: record.completed_at.toISOString(),
+        outputKind: 'generation',
+        displayPrompt: job.input.text,
+        transcript: job.input.text,
+        sourceLabel: history?.sourceLabel ?? (job.kind === 'clone' ? '复刻试听' : '配音'),
+        sourceSnapshot: {
+          ...history?.sourceSnapshot,
+          kind: job.kind,
+          modelRef: job.input.modelRef,
+          voiceRef,
+        },
+        ...(history === undefined ? {} : { context: history.context }),
+        width: null,
+        height: null,
+        durationSeconds: inspection.durationMs / 1000,
+      },
+      holders: [
+        { holderType: 'audio_record', holderId: record.id, assetIds: [job.output_asset_id] },
+        ...(job.kind === 'clone'
+          ? [
+              {
+                holderType: 'provider_voice' as const,
+                holderId: voiceRef!,
+                assetIds: [job.output_asset_id, job.input.sampleAssetId!],
+              },
+              { holderType: 'audio_job' as const, holderId: job.id, assetIds: [] },
+            ]
+          : []),
+      ],
     },
-    holders: [
-      { holderType: 'audio_record', holderId: record.id, assetIds: [job.output_asset_id] },
-      ...(job.kind === 'clone'
-        ? [
-            {
-              holderType: 'provider_voice' as const,
-              holderId: voiceRef!,
-              assetIds: [job.output_asset_id, job.input.sampleAssetId!],
-            },
-            { holderType: 'audio_job' as const, holderId: job.id, assetIds: [] },
-          ]
-        : []),
-    ],
-  });
+    history === undefined ? undefined : job.id,
+  );
 }

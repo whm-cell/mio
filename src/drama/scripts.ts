@@ -37,7 +37,7 @@ export class ScriptStore {
             SELECT ${structureColumns} FROM mio_drama_structures WHERE project_id=w.project_id
           ) structure) AS structure,
           COALESCE((SELECT jsonb_agg(source) FROM (
-            ${scriptSourcesQuery} WHERE s.project_id=w.project_id ORDER BY s.import_order DESC LIMIT 1
+            ${scriptSourcesQuery} WHERE s.project_id=w.project_id AND s.episode_id IS NULL ORDER BY s.import_order DESC LIMIT 1
           ) source),'[]') AS sources,
           COALESCE((SELECT jsonb_agg(jsonb_build_object('id',id,'state',state) ORDER BY created_at,id)
             FROM mio_drama_tasks WHERE project_id=w.project_id AND state IN ('pending','running')),'[]') AS "activeTasks"

@@ -1,0 +1,142 @@
+import type { StructuredPromptSpec } from '../prompts/contracts.ts';
+import type { PromptRuntime } from '../prompts/runner.ts';
+import type { AccountCredentialSnapshot } from '../providers/contracts.ts';
+import { reworkPromptChunks } from './storyboard-plan.ts';
+import { storyboardGenerateSpec, storyboardReworkSpec } from './storyboard-spec.ts';
+import { STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST } from './storyboard-task-contracts.ts';
+import type {
+  StoryboardGeneratePlan,
+  StoryboardGeneratePromptInput,
+  StoryboardReworkResult,
+  StoryboardTaskOutput,
+  StoryboardTaskRow,
+} from './storyboard-task-contracts.ts';
+import type { StoryboardTaskStore } from './storyboard-tasks.ts';
+import type { DramaProviders, DramaTaskStore } from './tasks.ts';
+
+export type ClaimedStoryboardTask = StoryboardTaskRow & {
+  readonly credential: AccountCredentialSnapshot;
+};
+type TaskFailure = { readonly state: 'failed' | 'unknown'; readonly error: string };
+type ChunkResult<T> = TaskFailure | { readonly state: 'succeeded'; readonly output: readonly T[] };
+
+async function runChunks<TInput, TOutput>(
+  task: ClaimedStoryboardTask,
+  runtime: PromptRuntime,
+  store: DramaTaskStore,
+  apiKey: string,
+  spec: StructuredPromptSpec<TInput, TOutput>,
+  inputs: Iterable<TInput>,
+): Promise<ChunkResult<TOutput>> {
+  const output: TOutput[] = [];
+  const snapshot = { ...task.snapshot, apiKey };
+  const signal = new AbortController().signal;
+  for (const input of inputs) {
+    const result = await runtime.executeStructuredPrompt({
+      ownerId: task.ownerId,
+      snapshot,
+      signal,
+      evidence: `${task.id}:${task.requestId}:${output.length}`,
+      spec,
+      input,
+      observe: (observation) => store.observe(task, observation),
+    });
+    if (result.status === 'unknown') return { state: 'unknown', error: result.error };
+    if (result.status === 'cancelled') return { state: 'failed', error: 'CANCELLED' };
+    if (result.status === 'failed') {
+      const referenceLost = result.issues?.some(
+        (issue) => issue.code === STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST,
+      );
+      return {
+        state: 'failed',
+        error: referenceLost ? STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST : result.error,
+      };
+    }
+    output.push(result.value);
+  }
+  return { state: 'succeeded', output };
+}
+
+function* generationPromptChunks(
+  plan: StoryboardGeneratePlan,
+): Generator<StoryboardGeneratePromptInput> {
+  for (const text of plan.chunks) {
+    yield { context: plan.context, instruction: plan.instruction, subjects: plan.subjects, text };
+  }
+}
+
+function combineRework(parts: readonly StoryboardReworkResult[]): StoryboardReworkResult {
+  const first = parts[0]!;
+  if (first.mode === 'analyze') {
+    const analyses = parts.filter((part) => part.mode === 'analyze');
+    const targets = analyses.flatMap((part) => part.targets);
+    const clarification =
+      analyses.find((part) => part.needsClarification)?.clarification ??
+      (targets.length ? null : '请说明要调整的镜头或字段。');
+    return { mode: 'analyze', targets, needsClarification: clarification !== null, clarification };
+  }
+  return {
+    mode: 'execute',
+    changes: parts.flatMap((part) => (part.mode === 'execute' ? part.changes : [])),
+  };
+}
+
+async function runPlan(
+  task: ClaimedStoryboardTask,
+  runtime: PromptRuntime,
+  store: DramaTaskStore,
+  apiKey: string,
+): Promise<TaskFailure | { readonly state: 'succeeded'; readonly output: StoryboardTaskOutput }> {
+  if (task.action === 'storyboard_generate') {
+    const result = await runChunks(
+      task,
+      runtime,
+      store,
+      apiKey,
+      storyboardGenerateSpec,
+      generationPromptChunks(task.input),
+    );
+    if (result.state !== 'succeeded') return result;
+    const shots = result.output.flat().map((shot, index) => ({ ...shot, shotNumber: index + 1 }));
+    return { state: 'succeeded', output: { shots } };
+  }
+  const result = await runChunks(
+    task,
+    runtime,
+    store,
+    apiKey,
+    storyboardReworkSpec,
+    reworkPromptChunks(task.input),
+  );
+  if (result.state !== 'succeeded') return result;
+  const output = combineRework(result.output);
+  if (output.mode === 'execute' && !output.changes.length) {
+    return { state: 'failed', error: 'STORYBOARD_REWORK_NO_CHANGES' };
+  }
+  return { state: 'succeeded', output };
+}
+
+export async function executeStoryboardTask(
+  task: ClaimedStoryboardTask,
+  runtime: PromptRuntime,
+  providers: DramaProviders,
+  store: DramaTaskStore,
+  storyboards: StoryboardTaskStore,
+): Promise<void> {
+  let apiKey: string;
+  try {
+    apiKey = providers.openAccountSnapshot(task.ownerId, task.credential);
+  } catch {
+    await storyboards.settle(task, 'failed', null, 'PROVIDER_CREDENTIAL_UNAVAILABLE');
+    return;
+  }
+  const result = await runPlan(task, runtime, store, apiKey).catch((): TaskFailure => ({
+    state: 'unknown',
+    error: 'EXECUTION_INTERRUPTED',
+  }));
+  if (result.state !== 'succeeded') {
+    await storyboards.settle(task, result.state, null, result.error);
+    return;
+  }
+  await storyboards.settle(task, 'succeeded', result.output, null);
+}

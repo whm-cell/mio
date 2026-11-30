@@ -1129,6 +1129,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           ...(providers === undefined ? {} : { providers }),
           conversations: () => conversations,
           images: () => generations,
+          audio: () => audio,
           library: () => assetLibrary,
         }));
         ctx.provide('mioConversationProjectContext', acquired.resolveContext);
@@ -1138,6 +1139,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           '/api/v1/drama-projects',
           '/api/v1/drama-episodes',
           '/api/v1/drama-subjects',
+          '/api/v1/drama-shots',
           '/api/v1/drama-operations',
           '/api/v1/visual-styles',
         ])

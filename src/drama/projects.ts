@@ -119,15 +119,15 @@ export class ProjectStore {
     });
   }
 
-  async overview(ownerId: string, id: string) {
-    const project = await this.get(ownerId, id);
-    const [workspace, episodes, subjectRows] = await Promise.all([
-      this.db.workspace(this.db.pool, id),
-      this.db.pool.query<EpisodeRow>(
+  overview(ownerId: string, id: string) {
+    return this.db.read(async (client) => {
+      const project = await this.db.project(client, ownerId, id);
+      const workspace = await this.db.workspace(client, id);
+      const episodes = await client.query<EpisodeRow>(
         `SELECT ${episodeColumns} FROM mio_drama_episodes WHERE project_id=$1 ORDER BY episode_number,id`,
         [id],
-      ),
-      this.db.pool.query<{
+      );
+      const subjectRows = await client.query<{
         id: string;
         kind: SubjectKind;
         name: string;
@@ -138,49 +138,81 @@ export class ProjectStore {
          FROM mio_drama_subjects s LEFT JOIN mio_drama_subject_candidates c ON c.id=s.primary_candidate_id
          WHERE s.project_id=$1 ORDER BY s.kind,s.name,s.id`,
         [id],
-      ),
-    ]);
-    const subjects = {
-      character: { total: 0, finalized: 0 },
-      scene: { total: 0, finalized: 0 },
-      prop: { total: 0, finalized: 0 },
-    };
-    for (const subject of subjectRows.rows) {
-      subjects[subject.kind].total++;
-      if (subject.candidateId !== null) subjects[subject.kind].finalized++;
-    }
-    return {
-      project,
-      script: {
-        stage: workspace.stage,
-        revision: workspace.revision,
-        hasText: workspace.text.trim().length > 0,
-      },
-      episodes: episodes.rows.map(({ text, ...episode }) => ({
-        ...episode,
-        hasScript: text.trim().length > 0,
-      })),
-      progress: {
-        episodes: episodes.rows.length,
-        scripted: episodes.rows.filter((episode) => episode.status !== 'draft').length,
-        edited: episodes.rows.filter((episode) => episode.status === 'edited').length,
-      },
-      subjects,
-      media: {
-        subjects: subjectRows.rows
-          .filter((subject) => subject.candidateId !== null)
-          .map((subject) => ({
-            subjectId: subject.id,
-            kind: subject.kind,
-            name: subject.name,
-            candidateId: subject.candidateId,
-            assetId: subject.assetId,
-          })),
-        shots: [],
-        audio: [],
-        films: [],
-      },
-    };
+      );
+      const shots = await client.query<{
+        shotId: string;
+        episodeId: string;
+        shotNumber: number;
+        sortOrder: number;
+        imageAssetId: string | null;
+        videoAssetId: string | null;
+      }>(
+        `SELECT s.id AS "shotId",v.episode_id AS "episodeId",s.shot_number AS "shotNumber",
+          s.sort_order AS "sortOrder",i.asset_id AS "imageAssetId",o.asset_id AS "videoAssetId"
+        FROM mio_drama_storyboard_sets v JOIN mio_drama_episodes e ON e.id=v.episode_id
+          JOIN mio_drama_shots s ON s.set_id=v.id
+          LEFT JOIN mio_drama_shot_candidates i ON i.id=s.final_image_candidate_id
+          LEFT JOIN mio_drama_shot_candidates o ON o.id=s.final_video_candidate_id
+        WHERE v.project_id=$1 AND v.is_current ORDER BY e.episode_number,s.sort_order`,
+        [id],
+      );
+      const audio = await client.query<{
+        clipId: string;
+        assetId: string;
+        episodeId: string;
+        shotId: string;
+        dialogueIndex: number;
+        durationMs: number | null;
+      }>(
+        `SELECT a.id AS "clipId",a.asset_id AS "assetId",v.episode_id AS "episodeId",
+          s.id AS "shotId",a.dialogue_index AS "dialogueIndex",a.duration_ms AS "durationMs"
+        FROM mio_drama_storyboard_sets v JOIN mio_drama_episodes e ON e.id=v.episode_id
+          JOIN mio_drama_shots s ON s.set_id=v.id JOIN mio_drama_shot_audio_clips a ON a.shot_id=s.id
+        WHERE v.project_id=$1 AND v.is_current ORDER BY e.episode_number,s.sort_order,a.dialogue_index,a.id`,
+        [id],
+      );
+      const subjects = {
+        character: { total: 0, finalized: 0 },
+        scene: { total: 0, finalized: 0 },
+        prop: { total: 0, finalized: 0 },
+      };
+      for (const subject of subjectRows.rows) {
+        subjects[subject.kind].total++;
+        if (subject.candidateId !== null) subjects[subject.kind].finalized++;
+      }
+      return {
+        project,
+        script: {
+          stage: workspace.stage,
+          revision: workspace.revision,
+          hasText: workspace.text.trim().length > 0,
+        },
+        episodes: episodes.rows.map(({ text, ...episode }) => ({
+          ...episode,
+          hasScript: text.trim().length > 0,
+        })),
+        progress: {
+          episodes: episodes.rows.length,
+          scripted: episodes.rows.filter((episode) => episode.status !== 'draft').length,
+          edited: episodes.rows.filter((episode) => episode.status === 'edited').length,
+        },
+        subjects,
+        media: {
+          subjects: subjectRows.rows
+            .filter((subject) => subject.candidateId !== null)
+            .map((subject) => ({
+              subjectId: subject.id,
+              kind: subject.kind,
+              name: subject.name,
+              candidateId: subject.candidateId,
+              assetId: subject.assetId,
+            })),
+          shots: shots.rows,
+          audio: audio.rows,
+          films: [],
+        },
+      };
+    });
   }
 }
 

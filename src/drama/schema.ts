@@ -2,6 +2,7 @@ import type { Pool } from 'pg';
 import { accountClosureSchemaSQL } from '../account-deletion/domain-schema.ts';
 import { subjectSchemaSQL } from './subject-schema.ts';
 import { importSchemaSQL } from './import-schema.ts';
+import { storyboardSchemaSQL } from './storyboard-schema.ts';
 
 const dramaTables = [
   ['mio_drama_projects', 'owner_id'],
@@ -15,6 +16,9 @@ const dramaTables = [
   ['mio_drama_script_sources', 'owner_id'],
   ['mio_drama_storyboard_sets', 'owner_id'],
   ['mio_drama_shots', 'owner_id'],
+  ['mio_drama_shot_subjects', 'owner_id'],
+  ['mio_drama_shot_candidates', 'owner_id'],
+  ['mio_drama_shot_audio_clips', 'owner_id'],
   ['mio_drama_structures', 'owner_id'],
   ['mio_drama_subjects', 'owner_id'],
   ['mio_drama_episode_subjects', 'owner_id'],
@@ -105,6 +109,7 @@ CREATE INDEX IF NOT EXISTS mio_drama_tasks_pending ON mio_drama_tasks(created_at
 CREATE UNIQUE INDEX IF NOT EXISTS mio_drama_workspace_conversation ON mio_drama_script_workspaces(conversation_id) WHERE conversation_id IS NOT NULL;
 ${subjectSchemaSQL}
 ${importSchemaSQL}
+${storyboardSchemaSQL}
 ${accountClosureSchemaSQL(dramaTables)}`;
 
 /** Read-only startup check: no DDL or implicit migration. */
@@ -145,13 +150,21 @@ export async function checkDramaSchema(database: Pick<Pool, 'query'>): Promise<v
     'SELECT owner_id,project_id,subject_id,asset_id,position,is_primary FROM mio_drama_subject_references LIMIT 0',
   );
   await database.query(
-    'SELECT id,owner_id,project_id,asset_id,kind,summary,import_order,created_at FROM mio_drama_script_sources LIMIT 0',
+    'SELECT id,owner_id,project_id,episode_id,asset_id,kind,summary,import_order,created_at FROM mio_drama_script_sources LIMIT 0',
   );
   await database.query(
     'SELECT id,owner_id,project_id,episode_id,source_id,version,revision,is_current,created_at FROM mio_drama_storyboard_sets LIMIT 0',
   );
   await database.query(`SELECT id,owner_id,project_id,set_id,sort_order,shot_number,description,framing,camera_motion,
-    angle,composition,lighting,ambient_sound,dialogues,duration_seconds,revision FROM mio_drama_shots LIMIT 0`);
+    angle,composition,lighting,ambient_sound,dialogues,duration_seconds,revision,image_prompt,video_prompt,creation_form,
+    final_image_candidate_id,final_video_candidate_id FROM mio_drama_shots LIMIT 0`);
+  await database.query(
+    'SELECT owner_id,project_id,shot_id,subject_id,position FROM mio_drama_shot_subjects LIMIT 0',
+  );
+  await database.query(`SELECT id,owner_id,project_id,shot_id,asset_id,media_type,source,display_prompt,
+    task_id,output_index,created_at FROM mio_drama_shot_candidates LIMIT 0`);
+  await database.query(`SELECT id,owner_id,project_id,shot_id,asset_id,task_id,output_index,dialogue_index,
+    voice_ref,transcript,duration_ms FROM mio_drama_shot_audio_clips LIMIT 0`);
   const fences = await database.query(
     `SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
     WHERE n.nspname=ANY(current_schemas(false)) AND c.relname=ANY($1::text[])

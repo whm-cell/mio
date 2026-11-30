@@ -1,5 +1,7 @@
 import type { PoolClient } from 'pg';
 import { businessHolderType, replaceAssetHolders } from '../asset-library/references.ts';
+import type { ExpectedReferenceMedia } from '../asset-library/references.ts';
+import type { MediaType } from '../asset-library/contracts.ts';
 
 /** Stable positions, relative to one project. Episode-scoped positions always share this prefix. */
 export type DramaAssetPosition =
@@ -32,7 +34,7 @@ export function syncDramaReferences(
   ownerId: string,
   projectId: string,
   references: readonly DramaReference[],
-  mediaType?: 'image',
+  mediaType?: MediaType | readonly ExpectedReferenceMedia[],
 ): Promise<void> {
   const type = businessHolderType({ type: 'drama_project', id: projectId });
   return replaceAssetHolders(

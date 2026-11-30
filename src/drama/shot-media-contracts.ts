@@ -1,0 +1,89 @@
+import type { AudioParameters } from '../audio/contracts.ts';
+import type { AudioJobService } from '../audio/jobs/service.ts';
+import type { AudioBusinessHistory } from '../audio/jobs/store.ts';
+import type { ImageRequestParameters } from '../generations/image/contracts.ts';
+import type { ImageBusinessHistory } from '../generations/image/execution.ts';
+import type { TaskRow } from './script-contracts.ts';
+import type { SubjectImageParameters } from './subject-contracts.ts';
+
+export type DramaAudio = Pick<
+  AudioJobService,
+  'createBusinessAudio' | 'findBusinessAudio' | 'getBusinessAudio'
+>;
+export type ShotMediaScope = { readonly shotId: string } | { readonly episodeId: string };
+
+interface GenerationInput {
+  readonly requestId: string;
+  readonly baseRevision: number;
+  readonly modelRef: string;
+}
+export interface ShotImageGenerationInput extends GenerationInput {
+  readonly parameters: SubjectImageParameters;
+  readonly onlyWithoutFinalImage?: boolean;
+}
+export interface ShotAudioGenerationInput extends GenerationInput {
+  readonly parameters?: Partial<AudioParameters>;
+}
+
+interface ShotTarget {
+  readonly shotId: string;
+  readonly revision: number;
+}
+export interface ShotImageTarget extends ShotTarget {
+  readonly kind: 'image';
+  readonly requestId: string;
+  readonly parameters: ImageRequestParameters;
+  readonly history: ImageBusinessHistory;
+}
+export interface ShotAudioLine {
+  readonly requestId: string;
+  readonly dialogueIndex: number;
+  readonly voiceRef: string;
+  readonly text: string;
+  readonly history: AudioBusinessHistory;
+}
+export interface ShotAudioTarget extends ShotTarget {
+  readonly kind: 'audio';
+  readonly lines: readonly ShotAudioLine[];
+  readonly parameters?: Partial<AudioParameters>;
+}
+
+export interface ShotMediaPlan {
+  readonly episodeId: string;
+  readonly setId: string;
+  readonly targets: readonly (ShotImageTarget | ShotAudioTarget)[];
+}
+
+export type MediaStatus =
+  'pending' | 'processing' | 'succeeded' | 'failed' | 'unknown' | 'conflicted';
+export interface MediaDispatch {
+  readonly jobId: string | null;
+  readonly status: MediaStatus;
+  readonly errorCode: string | null;
+}
+export interface ShotImageResult extends MediaDispatch {
+  readonly kind: 'image';
+  readonly shotId: string;
+  readonly candidateIds: readonly string[];
+}
+export interface ShotAudioLineResult extends MediaDispatch {
+  readonly dialogueIndex: number;
+  readonly clipId: string | null;
+  readonly assetId: string | null;
+  readonly durationMs: number | null;
+}
+export interface ShotAudioResult {
+  readonly kind: 'audio';
+  readonly shotId: string;
+  readonly status: MediaStatus;
+  readonly errorCode: string | null;
+  readonly lines: readonly ShotAudioLineResult[];
+}
+export type ShotMediaResult = ShotImageResult | ShotAudioResult;
+
+export const shotMediaActions = ['shot_image', 'shot_image_edit', 'shot_audio'] as const;
+export interface ShotMediaTaskRow extends Omit<TaskRow, 'action' | 'input' | 'output'> {
+  readonly action: (typeof shotMediaActions)[number];
+  readonly input: ShotMediaPlan;
+  readonly output: readonly ShotMediaResult[] | null;
+}

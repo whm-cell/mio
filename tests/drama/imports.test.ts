@@ -11,8 +11,6 @@ import type {
   StructureRow,
   TaskRow,
 } from '../../src/drama/script-contracts.ts';
-import { syncDramaReferences } from '../../src/drama/references.ts';
-import { transaction } from '../../src/generations/transaction.ts';
 import {
   storyboardHeaders,
   storyboardShotRow,
@@ -337,6 +335,16 @@ it('writes published structure, matched episodes and ordered versioned shots ato
   ]);
   const oldShotAsset = await f.asset();
   const activeShotAsset = await f.asset();
+  await json(
+    await call('/api/v1/drama-shots/' + originalShots[0]!.id + '/candidates', {
+      requestId: randomUUID(),
+      baseRevision: 1,
+      assetId: oldShotAsset,
+      mediaType: 'image',
+      source: 'project_upload',
+    }),
+    201,
+  );
   const replacement = await f.uploadOriginal(
     '修订分镜.xlsx',
     xlsx,
@@ -362,17 +370,21 @@ it('writes published structure, matched episodes and ordered versioned shots ato
   });
   expect(await listShots(first.storyboardSetId)).toEqual(originalShots);
   const currentShots = await listShots(current.storyboardSetId);
-  await transaction(f.pool, (client) =>
-    syncDramaReferences(client, f.owner.userId, p.id, [
+  await json(
+    await call(
+      '/api/v1/drama-shots/' + currentShots[0]!.id,
       {
-        position: { kind: 'shot-candidate', id: originalShots[0]!.id, episodeId: first.episodeId },
-        assetIds: [oldShotAsset],
+        requestId: randomUUID(),
+        baseRevision: 1,
+        creationForm: {
+          videoFramePrompt: '',
+          firstFrameAssetId: activeShotAsset,
+          lastFrameAssetId: null,
+          references: [],
+        },
       },
-      {
-        position: { kind: 'creation-form', id: currentShots[0]!.id, episodeId: first.episodeId },
-        assetIds: [activeShotAsset],
-      },
-    ]),
+      'PATCH',
+    ),
   );
   const resolve = async (id: string, assetIds: string[]) =>
     json(await f.api('/api/v1/assets/resolve', { assetIds, dramaProjectId: id }, f.owner.cookie));

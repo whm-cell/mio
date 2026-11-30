@@ -67,6 +67,23 @@ export async function loadDramaImportFile(
   return file;
 }
 
+export async function verifyDramaImportFile(
+  db: Pick<PoolClient, 'query'>,
+  ownerId: string,
+  projectId: string,
+  assetId: string,
+  snapshot: ImportFile,
+): Promise<void> {
+  const current = await loadDramaImportFile(db, ownerId, projectId, assetId);
+  if (
+    current.rawKey !== snapshot.rawKey ||
+    current.filename !== snapshot.filename ||
+    current.contentType !== snapshot.contentType ||
+    current.size !== snapshot.size
+  )
+    throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+}
+
 export async function readDramaImportFile(
   objects: AssetObjectStore,
   file: ImportFile,

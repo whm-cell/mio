@@ -1,0 +1,508 @@
+import { randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { registerAssetHistory } from '../../src/asset-library/history.ts';
+import { transaction } from '../../src/generations/transaction.ts';
+import type { EpisodeRow, OperationRow, ProjectRow } from '../../src/drama/contracts.ts';
+import type {
+  CreationForm,
+  ShotRow,
+  StoryboardSetRow,
+} from '../../src/drama/storyboard-contracts.ts';
+import { dramaFixture } from './fixture.ts';
+import {
+  storyboardHeaders,
+  storyboardShotRow,
+  storyboardWorkbook,
+} from './import-formats-fixture.ts';
+import { runStoryboardMilestone } from './storyboard-milestone.ts';
+
+let f: Awaited<ReturnType<typeof dramaFixture>>;
+beforeAll(async () => {
+  f = await dramaFixture({ imports: true, dialogue: true, images: true });
+}, 45_000);
+afterAll(async () => {
+  await f?.close();
+});
+
+const call = (
+  path: string,
+  body?: unknown,
+  method = body === undefined ? 'GET' : 'POST',
+  cookie = f.owner.cookie,
+) => f.api(path, body, cookie, method);
+
+async function json<T>(response: Response, status = 200): Promise<T> {
+  expect(response.status, await response.clone().text()).toBe(status);
+  return response.json() as Promise<T>;
+}
+
+const requestId = () => ({ requestId: randomUUID() });
+const xlsx = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+const defaults = {
+  shotNumber: 1,
+  description: '',
+  framing: '中景',
+  cameraMotion: '固定机位',
+  angle: '平视拍摄',
+  composition: '中心构图',
+  durationSeconds: 4,
+};
+
+async function projectEpisode() {
+  const project = await json<ProjectRow>(
+    await call('/api/v1/drama-projects', {
+      ...requestId(),
+      name: '分镜场景',
+      visualStyle: '水墨',
+      creationMode: 'dialogue',
+      aspectRatio: '16:9',
+    }),
+    201,
+  );
+  const projectPath = '/api/v1/drama-projects/' + project.id;
+  const episode = await json<EpisodeRow>(
+    await call(projectPath + '/episodes', {
+      ...requestId(),
+      episodeNumber: 1,
+      title: '第一集',
+    }),
+    201,
+  );
+  const episodePath = '/api/v1/drama-episodes/' + episode.id;
+  return { project, episode, projectPath, episodePath, board: episodePath + '/storyboard' };
+}
+
+type CurrentBoard = {
+  set: StoryboardSetRow;
+  shots: (ShotRow & { finalImageAssetId: string | null; finalVideoAssetId: string | null })[];
+};
+const shotPath = (id: string) => '/api/v1/drama-shots/' + id;
+
+it('publishes three scripted episodes, selects the project subject, generates a storyboard and reopens it', async () => {
+  await runStoryboardMilestone(f);
+}, 30_000);
+
+it('admits one concurrent manual first shot and requires the current revision for later add, order, copy and deletion', async () => {
+  const { episodePath, board } = await projectEpisode();
+  expect(await json(await call(board))).toEqual({ set: null, shots: [] });
+  const left = { ...requestId(), ...defaults };
+  const right = { ...requestId(), ...defaults, shotNumber: 2 };
+  const joined = await Promise.all(
+    [left, right].map((input) => call(episodePath + '/shots', input)),
+  );
+  expect(joined.map(({ status }) => status).sort()).toEqual([201, 409]);
+  const first = await json<ShotRow>(
+    joined.find(({ status }) => status === 201)!,
+    201,
+  );
+  expect(first).toMatchObject({
+    sortOrder: 0,
+    revision: 1,
+    description: '',
+    imagePrompt: '',
+    videoPrompt: '',
+    dialogues: [],
+    creationForm: {
+      firstFrameAssetId: null,
+      lastFrameAssetId: null,
+      references: [],
+      videoFramePrompt: '',
+    },
+  });
+  const chosenInput = first.shotNumber === left.shotNumber ? left : right;
+  expect(await json(await call(episodePath + '/shots', chosenInput), 201)).toEqual(first);
+  const later = { ...requestId(), ...defaults, shotNumber: 3 };
+  expect(await json(await call(episodePath + '/shots', later), 409)).toMatchObject({
+    error: { code: 'REVISION_CONFLICT' },
+  });
+  const second = await json<ShotRow>(
+    await call(episodePath + '/shots', { ...later, baseRevision: 1 }),
+    201,
+  );
+  expect(
+    await json(
+      await call(
+        board + '/order',
+        {
+          ...requestId(),
+          baseRevision: 2,
+          shotIds: [first.id],
+        },
+        'PUT',
+      ),
+      409,
+    ),
+  ).toMatchObject({ error: { code: 'STORYBOARD_ORDER_CONFLICT' } });
+  const ordered = await json<CurrentBoard>(
+    await call(
+      board + '/order',
+      {
+        ...requestId(),
+        baseRevision: 2,
+        shotIds: [second.id, first.id],
+      },
+      'PUT',
+    ),
+  );
+  expect(ordered.set.revision).toBe(3);
+  expect(ordered.shots.map(({ id, sortOrder }) => [id, sortOrder])).toEqual([
+    [second.id, 0],
+    [first.id, 1],
+  ]);
+  for (const invalid of [
+    { framing: '远景' },
+    { cameraMotion: '固定镜头' },
+    { durationSeconds: 3 },
+    { creationForm: { firstFrameAssetId: null, referenceAssetIds: [] } },
+  ])
+    expect(
+      await json(
+        await call(
+          shotPath(first.id),
+          {
+            ...requestId(),
+            baseRevision: first.revision,
+            ...invalid,
+          },
+          'PATCH',
+        ),
+        400,
+      ),
+    ).toMatchObject({ error: { code: 'BODY_INVALID' } });
+  const absent = randomUUID();
+  expect(
+    await json(
+      await call(
+        shotPath(first.id),
+        {
+          ...requestId(),
+          baseRevision: first.revision,
+          dialogues: [{ speaker: '@[' + absent + ']', text: '对白' }],
+        },
+        'PATCH',
+      ),
+      404,
+    ),
+  ).toMatchObject({ error: { code: 'SUBJECT_NOT_FOUND' } });
+  expect(
+    await json(
+      await call(
+        shotPath(first.id),
+        {
+          ...requestId(),
+          baseRevision: first.revision,
+          dialogues: [{ speaker: '旁白', text: '未知的 @[R01]' }],
+        },
+        'PATCH',
+      ),
+      400,
+    ),
+  ).toMatchObject({ error: { code: 'SHOT_REFERENCE_INVALID' } });
+  const copy = await json<ShotRow>(
+    await call(shotPath(first.id) + '/copies', {
+      ...requestId(),
+      baseRevision: first.revision,
+    }),
+    201,
+  );
+  expect(copy).toMatchObject({ sortOrder: 2, revision: 1, framing: '中景', description: '' });
+  expect(copy.id).not.toBe(first.id);
+  await json(await call(shotPath(first.id), { baseRevision: first.revision }, 'DELETE'));
+  const read = await json<CurrentBoard>(await call(board));
+  expect(read.set.revision).toBe(5);
+  expect(read.shots.map(({ id, sortOrder }) => [id, sortOrder])).toEqual([
+    [second.id, 0],
+    [copy.id, 1],
+  ]);
+  expect(await json(await call(board, undefined, 'GET', f.other.cookie), 404)).toMatchObject({
+    error: { code: 'EPISODE_NOT_FOUND' },
+  });
+});
+
+it('restores a workbook version with independent finals, retains draft slots after history purge, and copies only adopted media', async () => {
+  const { board, episode, episodePath, project, projectPath } = await projectEpisode();
+  const source = await f.uploadOriginal(
+    '单集.xlsx',
+    xlsx,
+    storyboardWorkbook([{ name: '07.工作簿片名', rows: [storyboardHeaders, storyboardShotRow] }]),
+  );
+  const admitted = { ...requestId(), assetId: source };
+  const imported = await json<{ set: StoryboardSetRow; source: { id: string } }>(
+    await call(board + '/imports', admitted),
+    201,
+  );
+  expect(imported.set).toMatchObject({ version: 1, revision: 1, episodeId: episode.id });
+  expect(await json(await call(board + '/imports', admitted), 201)).toEqual(imported);
+  expect(
+    await json(await call(board + '/imports', { ...requestId(), assetId: source }), 409),
+  ).toMatchObject({ error: { code: 'REVISION_CONFLICT' } });
+  expect(
+    (
+      await f.pool.query(
+        'SELECT holder_type FROM mio_asset_holders WHERE asset_id=$1 ORDER BY holder_type',
+        [source],
+      )
+    ).rows,
+  ).toEqual([{ holder_type: 'drama_project:' + project.id }]);
+
+  const assetId = await f.asset();
+  const firstFrame = await f.asset();
+  const pendingCandidate = await f.asset();
+  const video = await f.uploadOriginal('已有视频.mp4', 'video/mp4', Buffer.from('ready fixture'));
+  const foreign = await f.asset(f.other.userId);
+  const shot = (await json<CurrentBoard>(await call(board))).shots[0]!;
+  const path = shotPath(shot.id);
+  const form: CreationForm = {
+    videoFramePrompt: '',
+    firstFrameAssetId: firstFrame,
+    lastFrameAssetId: null,
+    references: [
+      { assetId, mediaType: 'image', role: '' },
+      { assetId: video, mediaType: 'video' },
+    ],
+  };
+  const history = await transaction(f.pool, (client) =>
+    registerAssetHistory(client, {
+      ownerId: f.owner.userId,
+      producerKind: 'image',
+      businessTaskId: randomUUID(),
+      outputIndex: 0,
+      assetId,
+      mediaType: 'image',
+      completedAt: new Date().toISOString(),
+      outputKind: 'generation',
+      displayPrompt: '',
+      transcript: null,
+      sourceLabel: '分镜图',
+      sourceSnapshot: {},
+      context: { projectId: project.id, contextType: 'drama_shot', contextId: shot.id },
+      width: null,
+      height: null,
+      durationSeconds: null,
+    }),
+  );
+  await json(await call(path, { ...requestId(), baseRevision: 1, creationForm: form }, 'PATCH'));
+  const add = (id: string, mediaType: 'image' | 'video', baseRevision: number) =>
+    call(path + '/candidates', {
+      ...requestId(),
+      baseRevision,
+      assetId: id,
+      mediaType,
+      source: 'project_upload',
+    });
+  expect(await json(await add(foreign, 'image', 2), 404)).toMatchObject({
+    error: { code: 'ASSET_NOT_FOUND' },
+  });
+  expect(await json(await add(video, 'image', 2), 404)).toMatchObject({
+    error: { code: 'ASSET_NOT_FOUND' },
+  });
+  const imageCandidate = await json<{ id: string }>(await add(assetId, 'image', 2), 201);
+  const videoCandidate = await json<{ id: string }>(await add(video, 'video', 3), 201);
+  await json(await add(pendingCandidate, 'image', 4), 201);
+  const selected = (
+    mediaType: 'image' | 'video',
+    candidateId: string | null,
+    baseRevision: number,
+  ) =>
+    call(
+      path + '/final',
+      {
+        ...requestId(),
+        baseRevision,
+        mediaType,
+        ...(candidateId === null ? {} : { candidateId }),
+      },
+      candidateId === null ? 'DELETE' : 'PUT',
+    );
+  await json(await selected('image', imageCandidate.id, 5));
+  await json(await selected('video', videoCandidate.id, 6));
+  await json(await selected('image', null, 7));
+  expect((await json<CurrentBoard>(await call(board))).shots[0]).toMatchObject({
+    finalImageAssetId: null,
+    finalVideoAssetId: video,
+    creationForm: form,
+  });
+  await json(await selected('image', imageCandidate.id, 8));
+
+  const historyId = history.historyId;
+  await json(
+    await call('/api/v1/asset-history/deletions', {
+      ...requestId(),
+      historyIds: [historyId],
+    }),
+  );
+  // Establish the equivalent post-purge fixture through isolated PG. U3 is not part of this phase.
+  await transaction(f.pool, async (client) => {
+    const batchId = (
+      await client.query<{ id: string }>(
+        'SELECT recycle_batch_id AS id FROM mio_asset_history WHERE id=$1 AND state=$2',
+        [historyId, 'recycled'],
+      )
+    ).rows[0]!.id;
+    await client.query("UPDATE mio_asset_history SET state='purged',asset_id=NULL WHERE id=$1", [
+      historyId,
+    ]);
+    await client.query("UPDATE mio_recycle_batches SET state='purged' WHERE id=$1", [batchId]);
+    await client.query('DELETE FROM mio_recycle_members WHERE owner_id=$1 AND batch_id=$2', [
+      f.owner.userId,
+      batchId,
+    ]);
+    await client.query(
+      "DELETE FROM mio_asset_holders WHERE owner_id=$1 AND holder_type='recycle_batch' AND holder_id=$2",
+      [f.owner.userId, batchId],
+    );
+  });
+  const resolve = async (projectId: string, assetIds: string[]) =>
+    json(
+      await call('/api/v1/assets/resolve', {
+        dramaProjectId: projectId,
+        assetIds,
+      }),
+    );
+  expect(await resolve(project.id, [assetId, video, firstFrame])).toMatchObject({
+    assets: [assetId, video, firstFrame].map((id) => ({ assetId: id, available: true })),
+  });
+  expect(await json(await call(path + '/generation-history'))).toMatchObject({ items: [] });
+  const before = await json<CurrentBoard>(await call(board));
+  expect(await json(await call(projectPath + '/overview'))).toMatchObject({
+    media: { shots: [{ shotId: shot.id, imageAssetId: assetId, videoAssetId: video }] },
+  });
+  const replacement = await f.uploadOriginal(
+    '新版.xlsx',
+    xlsx,
+    storyboardWorkbook([{ name: '第二版本', rows: [storyboardHeaders, storyboardShotRow] }]),
+  );
+  const reimported = await json<{ set: StoryboardSetRow }>(
+    await call(board + '/imports', {
+      ...requestId(),
+      assetId: replacement,
+      baseSetRevision: before.set.revision,
+    }),
+    201,
+  );
+  expect(reimported.set).toMatchObject({ version: 2, revision: before.set.revision + 1 });
+  const newest = await json<CurrentBoard>(await call(board));
+  expect(newest.shots[0]).toMatchObject({ finalImageAssetId: null, finalVideoAssetId: null });
+  expect(await resolve(project.id, [assetId])).toMatchObject({
+    assets: [{ assetId, available: true }],
+  });
+  const restorePath = board + '/versions/' + imported.set.id + '/restore';
+  expect(
+    await json(
+      await call(restorePath, {
+        ...requestId(),
+        baseSetRevision: before.set.revision,
+      }),
+      409,
+    ),
+  ).toMatchObject({ error: { code: 'REVISION_CONFLICT' } });
+  await json(
+    await call(restorePath, { ...requestId(), baseSetRevision: newest.set.revision }),
+    201,
+  );
+  const restored = await json<CurrentBoard>(await call(board));
+  expect(restored.set).toMatchObject({
+    id: imported.set.id,
+    version: 1,
+    revision: newest.set.revision + 1,
+  });
+  expect(restored.shots[0]).toMatchObject({
+    id: shot.id,
+    creationForm: form,
+    finalImageAssetId: assetId,
+    finalVideoAssetId: video,
+  });
+  expect(
+    await json(
+      await call(
+        path,
+        {
+          ...requestId(),
+          baseRevision: before.shots[0]!.revision,
+          description: 'stale',
+        },
+        'PATCH',
+      ),
+      409,
+    ),
+  ).toMatchObject({ error: { code: 'REVISION_CONFLICT' } });
+
+  const copy = await json<OperationRow>(
+    await call(projectPath + '/copies', {
+      ...requestId(),
+      baseRevision: project.revision,
+    }),
+    202,
+  );
+  await expect
+    .poll(
+      async () =>
+        (await json<OperationRow>(await call('/api/v1/drama-operations/' + copy.id))).state,
+    )
+    .toBe('succeeded');
+  expect(
+    await resolve(copy.projectId, [assetId, video, firstFrame, pendingCandidate, source]),
+  ).toMatchObject({
+    assets: [assetId, video, firstFrame, pendingCandidate, source].map((id) => ({
+      assetId: id,
+      available: id !== pendingCandidate,
+    })),
+  });
+  // A candidate read that starts before a concurrent deletion sees one consistent version.
+  const entered = Promise.withResolvers<void>();
+  const proceed = Promise.withResolvers<void>();
+  const store = f.dramaStore.storyboards;
+  const originalFind = store.findShot.bind(store);
+  const holdRead = vi.spyOn(store, 'findShot').mockImplementationOnce(async (...args) => {
+    const loaded = await originalFind(...args);
+    entered.resolve();
+    await proceed.promise;
+    return loaded;
+  });
+  const pendingRead = call(path + '/candidates');
+  try {
+    await entered.promise;
+    await json(
+      await call(
+        path + '/candidates/' + imageCandidate.id,
+        {
+          baseRevision: restored.shots[0]!.revision,
+        },
+        'DELETE',
+      ),
+    );
+  } finally {
+    proceed.resolve();
+    holdRead.mockRestore();
+  }
+  expect(await json(await pendingRead)).toMatchObject({
+    finalImageCandidateId: imageCandidate.id,
+    items: expect.arrayContaining([expect.objectContaining({ id: imageCandidate.id })]),
+  });
+  expect(await json(await call(path + '/candidates'))).toMatchObject({
+    finalImageCandidateId: null,
+    finalVideoCandidateId: videoCandidate.id,
+  });
+  const episodeList = await json<{ items: EpisodeRow[] }>(await call(projectPath + '/episodes'));
+  await json(await call(episodePath, { baseRevision: episodeList.items[0]!.revision }, 'DELETE'));
+  expect(await resolve(project.id, [source, replacement, firstFrame])).toMatchObject({
+    assets: [source, replacement, firstFrame].map((id) => ({ assetId: id, available: false })),
+  });
+  expect(
+    (
+      await f.pool.query('SELECT id FROM mio_drama_script_sources WHERE episode_id=$1', [
+        episode.id,
+      ])
+    ).rowCount,
+  ).toBe(0);
+  expect(await resolve(copy.projectId, [assetId, source])).toMatchObject({
+    assets: [assetId, source].map((id) => ({ assetId: id, available: true })),
+  });
+  expect(
+    (
+      await f.pool.query('SELECT state,source_deleted FROM mio_asset_history WHERE id=$1', [
+        historyId,
+      ])
+    ).rows,
+  ).toEqual([{ state: 'purged', source_deleted: true }]);
+});

@@ -6,6 +6,7 @@ import type { EpisodeRow } from './contracts.ts';
 import { episodeColumns } from './database.ts';
 import { businessHolderType } from '../asset-library/references.ts';
 import { releaseEpisodeReferences } from './references.ts';
+import { markEpisodeShotsDeleted } from './storyboard-references.ts';
 import type { PublishInput } from './script-contracts.ts';
 import type { ScriptWorkspace } from './script-workspace.ts';
 
@@ -18,14 +19,11 @@ async function removeEpisodes(
   policy: PublishInput['impactPolicy'],
 ) {
   if (removed.length === 0) return;
+  const removedIds = removed.map(({ id }) => id);
   const holds = await client.query<{ id: string }>(
     `SELECT DISTINCT split_part(holder_id,'/',2) AS id FROM mio_asset_holders
     WHERE owner_id=$1 AND holder_type=$2 AND split_part(holder_id,'/',1)='episode' AND split_part(holder_id,'/',2)=ANY($3::text[])`,
-    [
-      ownerId,
-      businessHolderType({ type: 'drama_project', id: projectId }),
-      removed.map((episode) => episode.id),
-    ],
+    [ownerId, businessHolderType({ type: 'drama_project', id: projectId }), removedIds],
   );
   if (
     policy === 'preserve_downstream' &&
@@ -35,9 +33,10 @@ async function removeEpisodes(
     throw new DramaError(HTTP_STATUS.CONFLICT, 'STRUCTURE_DOWNSTREAM_CONFLICT');
   for (const episode of removed)
     await releaseEpisodeReferences(client, ownerId, projectId, episode.id);
+  await markEpisodeShotsDeleted(client, ownerId, projectId, removedIds);
   await client.query('DELETE FROM mio_drama_episodes WHERE project_id=$1 AND id=ANY($2::uuid[])', [
     projectId,
-    removed.map((episode) => episode.id),
+    removedIds,
   ]);
 }
 

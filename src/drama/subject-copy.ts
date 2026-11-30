@@ -77,7 +77,7 @@ export async function snapshotSubjects(
       episodeId: episodeIds.get(appearance.episodeId)!,
     })),
   };
-  return snapshot;
+  return { snapshot, ids };
 }
 
 export async function restoreSubjects(

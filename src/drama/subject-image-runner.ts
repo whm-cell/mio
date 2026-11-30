@@ -1,5 +1,6 @@
 import { HttpError } from '@mio/foundation/errors';
 import { createLogger } from '@mio/foundation/logging';
+import { withMediaTaskLock } from './media-task-lock.ts';
 import type { SubjectImageStore, DramaImages } from './subject-images.ts';
 import type { SubjectImageResult, SubjectImageTaskRow } from './subject-contracts.ts';
 import { taskColumns } from './tasks.ts';
@@ -36,37 +37,19 @@ export class SubjectImageRunner {
       AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=t.owner_id)
       ORDER BY created_at,id LIMIT 20`);
     for (const { id } of tasks.rows) {
-      const client = await db.pool.connect();
-      let locked = false;
       try {
-        locked = (
-          await client.query<{ locked: boolean }>(
-            'SELECT pg_try_advisory_lock(7401,hashtext($1)) AS locked',
-            [id],
-          )
-        ).rows[0]!.locked;
-        if (!locked) continue;
-        const task = (
-          await client.query<SubjectImageTaskRow>(
-            `SELECT ${taskColumns} FROM mio_drama_tasks WHERE id=$1 AND state IN ('pending','running','unknown')`,
-            [id],
-          )
-        ).rows[0];
-        if (task !== undefined) await this.execute(task, images);
+        await withMediaTaskLock(db.pool, id, async (client) => {
+          const task = (
+            await client.query<SubjectImageTaskRow>(
+              `SELECT ${taskColumns} FROM mio_drama_tasks WHERE id=$1 AND state IN ('pending','running','unknown')`,
+              [id],
+            )
+          ).rows[0];
+          if (task !== undefined) await this.execute(task, images);
+        });
       } catch {
         // Persisted dispatch/progress remains authoritative when observation or settlement is lost.
         log.error('DRAMA_IMAGE_ROUND_FAILED');
-      } finally {
-        let broken = false;
-        if (locked) {
-          try {
-            await client.query('SELECT pg_advisory_unlock(7401,hashtext($1))', [id]);
-          } catch {
-            // A connection that cannot unlock must be discarded, not returned with a session lock.
-            broken = true;
-          }
-        }
-        client.release(broken);
       }
     }
   }

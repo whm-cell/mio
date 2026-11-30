@@ -1144,6 +1144,17 @@ it('allows PostgreSQL types at reviewed import persistence boundaries and keeps 
     'src/drama/copies.ts': postgresType,
     'src/drama/import-storyboard.ts': postgresType,
     'src/drama/script-sources.ts': postgresType,
+    'src/drama/storyboard-store.ts': postgresType,
+    'src/drama/storyboard-editor.ts': postgresType,
+    'src/drama/storyboard-persistence.ts': postgresType,
+    'src/drama/storyboard-references.ts': postgresType,
+    'src/drama/storyboard-copy.ts': postgresType,
+    'src/drama/storyboard-task-contracts.ts': postgresType,
+    'src/drama/storyboard-tasks.ts': postgresType,
+    'src/drama/media-task-lock.ts': postgresType,
+    'src/drama/shot-media.ts': postgresType,
+    'src/drama/shot-media-plan.ts': postgresType,
+    'src/drama/shot-media-results.ts': postgresType,
     'src/drama/imports/index.ts': 'export {};',
   });
   const allowed = await check(root);

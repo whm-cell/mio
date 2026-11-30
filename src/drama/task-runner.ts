@@ -5,10 +5,13 @@ import { structureSpec } from './structure-spec.ts';
 import { structureFitsBudget } from './structure-limits.ts';
 import type { DramaTaskStore } from './tasks.ts';
 import type { ClaimedTask, DramaProviders } from './tasks.ts';
+import { structuredTaskPredicate } from './tasks.ts';
 import type { SubjectTaskStore, ClaimedSubjectTask } from './subject-tasks.ts';
 import { combineSubjects } from './subject-tasks.ts';
 import { subjectSpec } from './subject-spec.ts';
 import type { ExtractedSubject } from './subject-contracts.ts';
+import { executeStoryboardTask } from './storyboard-task-runner.ts';
+import type { StoryboardTaskStore } from './storyboard-tasks.ts';
 
 const log = createLogger('app', 'drama');
 
@@ -53,19 +56,27 @@ export class DramaTaskRunner {
   readonly runtime: PromptRuntime;
   readonly providers: DramaProviders;
   readonly subjects: SubjectTaskStore;
+  readonly storyboards: StoryboardTaskStore | undefined;
   constructor(
     store: DramaTaskStore,
     runtime: PromptRuntime,
     providers: DramaProviders,
     subjects: SubjectTaskStore,
+    storyboards?: StoryboardTaskStore,
   ) {
     this.store = store;
     this.runtime = runtime;
     this.providers = providers;
     this.subjects = subjects;
+    this.storyboards = storyboards;
   }
 
   private async execute(task: ClaimedTask): Promise<void> {
+    if (task.action === 'storyboard_generate' || task.action === 'storyboard_rework') {
+      if (this.storyboards === undefined) throw new TypeError('Storyboard task store required');
+      await executeStoryboardTask(task, this.runtime, this.providers, this.store, this.storyboards);
+      return;
+    }
     if (isSubjectTask(task)) {
       await this.executeSubjects(task);
       return;
@@ -158,10 +169,14 @@ export class DramaTaskRunner {
 
   async round(): Promise<void> {
     const pool = this.store.workspace.db.pool;
+    const predicate =
+      this.storyboards === undefined
+        ? `${structuredTaskPredicate} AND action NOT IN ('storyboard_generate','storyboard_rework')`
+        : structuredTaskPredicate;
     const pending = await pool.query<
       Pick<TaskRow, 'id'>
     >(`SELECT id FROM mio_drama_tasks t WHERE state IN ('pending','running')
-      AND action NOT IN ('subject_image','subject_edit')
+      AND ${predicate}
       AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=t.owner_id) ORDER BY created_at,id LIMIT 20`);
     for (const { id } of pending.rows) {
       const client = await pool.connect();

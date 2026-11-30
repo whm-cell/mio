@@ -1,6 +1,4 @@
-import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { AssetError } from '../assets/contracts.ts';
-import { loadDramaImportFile } from '../asset-library/project-files.ts';
+import { verifyDramaImportFile } from '../asset-library/project-files.ts';
 import type { DramaImportKind } from '../asset-library/project-files.ts';
 import type { AssetLibraryService } from '../asset-library/service.ts';
 import { IMPORT_MAX_BYTES, parseScriptDocument, parseStoryboardWorkbook } from './imports/index.ts';
@@ -70,14 +68,7 @@ export class ScriptImportStore {
       db.replay(client, ownerId, scope, input.requestId, input, async () => {
         const workspace = await this.workspace.lock(client, ownerId, projectId, input.baseRevision);
         if (kind === 'upload') editable(workspace);
-        const current = await loadDramaImportFile(client, ownerId, projectId, input.assetId);
-        if (
-          current.rawKey !== file.rawKey ||
-          current.filename !== file.filename ||
-          current.contentType !== file.contentType ||
-          current.size !== file.size
-        )
-          throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+        await verifyDramaImportFile(client, ownerId, projectId, input.assetId, file);
 
         const source = await saveScriptSource(
           client,

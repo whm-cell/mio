@@ -4,6 +4,7 @@ import type { EpisodeCreate, EpisodePatch, EpisodeRow, ScriptInput } from './con
 import type { DramaDatabase } from './database.ts';
 import { checkRevision, episodeColumns } from './database.ts';
 import { releaseEpisodeReferences } from './references.ts';
+import { markEpisodeShotsDeleted } from './storyboard-references.ts';
 
 const stages = ['draft', 'scripted', 'extracted', 'storyboarded', 'editing', 'edited'] as const;
 
@@ -70,6 +71,7 @@ export class EpisodeStore {
       const episode = await this.db.episode(client, ownerId, id);
       checkRevision(episode.revision, baseRevision);
       await releaseEpisodeReferences(client, ownerId, episode.projectId, id);
+      await markEpisodeShotsDeleted(client, ownerId, episode.projectId, [id]);
       await client.query('DELETE FROM mio_drama_episodes WHERE owner_id=$1 AND id=$2', [
         ownerId,
         id,

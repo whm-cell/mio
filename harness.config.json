@@ -21,6 +21,7 @@
       "src/assets/schema.ts",
       "src/drama/schema.ts",
       "src/drama/import-schema.ts",
+      "src/drama/storyboard-schema.ts",
       "src/asset-library/schema.ts",
       "src/personal-library/schema.ts",
       "src/assets/storage-schema.ts",

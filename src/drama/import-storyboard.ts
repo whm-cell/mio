@@ -7,24 +7,7 @@ import { episodeColumns } from './database.ts';
 import type { ImportedEpisode, ImportedShot } from './imports/index.ts';
 import type { ScriptStructure, StructureItem, StructureRow } from './script-contracts.ts';
 import { structureFitsBudget } from './structure-limits.ts';
-
-interface StoryboardSetRow {
-  readonly id: string;
-  readonly episodeId: string;
-  readonly sourceId: string | null;
-  readonly version: number;
-}
-
-interface StoryboardShotRow extends ImportedShot {
-  readonly id: string;
-  readonly setId: string;
-  readonly sortOrder: number;
-}
-
-const storyboardSetColumns = 'id,episode_id AS "episodeId",source_id AS "sourceId",version';
-const shotColumns = `id,set_id AS "setId",sort_order AS "sortOrder",shot_number AS "shotNumber",
-  description,framing,camera_motion AS "cameraMotion",angle,composition,lighting,
-  ambient_sound AS "ambientSound",dialogues,duration_seconds AS "durationSeconds"`;
+import { insertShotRows, insertStoryboardSets } from './storyboard-persistence.ts';
 
 interface WorkbookEpisode extends StructureItem {
   readonly id: string;
@@ -87,32 +70,6 @@ function buildStructure(
   return { structure, importedEpisodes };
 }
 
-async function insertSetsAndShots(
-  client: PoolClient,
-  ownerId: string,
-  projectId: string,
-  sets: readonly StoryboardSetRow[],
-  shots: readonly StoryboardShotRow[],
-): Promise<void> {
-  if (sets.length === 0) return;
-  await client.query(
-    `INSERT INTO mio_drama_storyboard_sets(id,owner_id,project_id,episode_id,source_id,version)
-    SELECT id,$1,$2,"episodeId","sourceId",version
-    FROM jsonb_to_recordset($3::jsonb) AS v(id uuid,"episodeId" uuid,"sourceId" uuid,version integer)`,
-    [ownerId, projectId, JSON.stringify(sets)],
-  );
-  await client.query(
-    `INSERT INTO mio_drama_shots(id,owner_id,project_id,set_id,sort_order,shot_number,description,
-      framing,camera_motion,angle,composition,lighting,ambient_sound,dialogues,duration_seconds)
-    SELECT id,$1,$2,"setId","sortOrder","shotNumber",description,framing,"cameraMotion",angle,
-      composition,lighting,"ambientSound",dialogues,"durationSeconds"
-    FROM jsonb_to_recordset($3::jsonb) AS s(id uuid,"setId" uuid,"sortOrder" integer,
-      "shotNumber" integer,description text,framing text,"cameraMotion" text,angle text,
-      composition text,lighting text,"ambientSound" text,dialogues jsonb,"durationSeconds" integer)`,
-    [ownerId, projectId, JSON.stringify(shots)],
-  );
-}
-
 /** Project lock serializes this publication with editing, deletion and other imports. */
 export async function publishStoryboardWorkbook(
   client: PoolClient,
@@ -158,29 +115,32 @@ export async function publishStoryboardWorkbook(
       ),
     ],
   );
-  const nextVersions = await client.query<{ episodeId: string; version: number }>(
+  const nextVersions = await client.query<{ episodeId: string; version: number; revision: number }>(
     `SELECT id AS "episodeId",COALESCE((
       SELECT version FROM mio_drama_storyboard_sets WHERE episode_id=requested.id
       ORDER BY version DESC LIMIT 1
-    ),0)+1 AS version FROM unnest($1::uuid[]) AS requested(id)`,
+    ),0)+1 AS version,COALESCE((
+      SELECT revision FROM mio_drama_storyboard_sets WHERE episode_id=requested.id AND is_current
+    ),0)+1 AS revision FROM unnest($1::uuid[]) AS requested(id)`,
     [episodeIds],
   );
-  const versions = new Map(nextVersions.rows.map((row) => [row.episodeId, row.version]));
+  const versions = new Map(nextVersions.rows.map((row) => [row.episodeId, row]));
   const sets = episodeIds.map((episodeId) => ({
     id: createId(),
     episodeId,
     sourceId,
-    version: versions.get(episodeId)!,
+    version: versions.get(episodeId)!.version,
+    revision: versions.get(episodeId)!.revision,
   }));
   await client.query(
     'UPDATE mio_drama_storyboard_sets SET is_current=false WHERE episode_id=ANY($1::uuid[]) AND is_current',
     [episodeIds],
   );
-  await insertSetsAndShots(
+  await insertStoryboardSets(client, ownerId, projectId, sets);
+  await insertShotRows(
     client,
     ownerId,
     projectId,
-    sets,
     importedEpisodes.flatMap((episode, index) =>
       episode.shots.map((shot, sortOrder) => ({
         ...shot,
@@ -201,39 +161,4 @@ export async function publishStoryboardWorkbook(
       shotCount: episode.shots.length,
     })),
   };
-}
-
-export interface StoryboardCopySnapshot {
-  readonly sets: readonly StoryboardSetRow[];
-  readonly shots: readonly StoryboardShotRow[];
-}
-
-export async function snapshotStoryboards(client: PoolClient, ownerId: string, projectId: string) {
-  const sets = (
-    await client.query<StoryboardSetRow>(
-      `SELECT ${storyboardSetColumns} FROM mio_drama_storyboard_sets
-      WHERE owner_id=$1 AND project_id=$2 AND is_current ORDER BY episode_id`,
-      [ownerId, projectId],
-    )
-  ).rows;
-  const shots =
-    sets.length === 0
-      ? []
-      : (
-          await client.query<StoryboardShotRow>(
-            `SELECT ${shotColumns} FROM mio_drama_shots
-          WHERE set_id=ANY($1::uuid[]) ORDER BY set_id,sort_order`,
-            [sets.map((set) => set.id)],
-          )
-        ).rows;
-  return { sets, shots } satisfies StoryboardCopySnapshot;
-}
-
-export function copyStoryboards(
-  client: PoolClient,
-  ownerId: string,
-  projectId: string,
-  snapshot: StoryboardCopySnapshot,
-): Promise<void> {
-  return insertSetsAndShots(client, ownerId, projectId, snapshot.sets, snapshot.shots);
 }

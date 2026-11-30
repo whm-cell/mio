@@ -361,6 +361,73 @@ it('replays identical request before mutable lookups; changed input conflicts wi
   });
   expect(f.submit).toHaveBeenCalledTimes(1);
 });
+
+it('publishes one native TTS history with the frozen shot context and waits for its delivery', async () => {
+  const f = await fixture();
+  const history = {
+    context: { projectId: randomUUID(), contextType: 'drama_shot', contextId: randomUUID() },
+    sourceLabel: '镜头对白配音',
+    sourceSnapshot: { dialogueIndex: 0, speaker: '阿平' },
+  };
+  const receipt = await f.jobs.createBusinessAudio(f.actor, f.body, history);
+  const ready = await f.settled(receipt.jobId, 'ready');
+  expect(await f.jobs.findBusinessAudio(f.actor, f.body.requestId)).toMatchObject({
+    jobId: receipt.jobId,
+    status: 'ready',
+    historyPublished: false,
+  });
+  expect(await f.jobs.findBusinessAudio({ userId: randomUUID() }, f.body.requestId)).toBeNull();
+  await expect(f.jobs.create(f.actor, f.body)).rejects.toMatchObject({ code: 'REQUEST_CONFLICT' });
+  await expect(
+    f.jobs.createBusinessAudio(f.actor, f.body, {
+      ...history,
+      context: { ...history.context, contextId: randomUUID() },
+    }),
+  ).rejects.toMatchObject({ code: 'REQUEST_CONFLICT' });
+
+  const deliver = () =>
+    f.baseStore.assetOutbox.deliver(f.assets.applyAudioAssetEvent.bind(f.assets));
+  await vi.waitFor(async () => {
+    await deliver();
+    expect(await f.jobs.getBusinessAudio(f.actor, receipt.jobId)).toMatchObject({
+      historyPublished: true,
+    });
+  });
+  expect(await f.jobs.createBusinessAudio(f.actor, f.body, history)).toMatchObject({
+    jobId: receipt.jobId,
+    historyPublished: true,
+  });
+  await deliver();
+  expect(
+    (
+      await assetPool.query(
+        `SELECT producer_kind,business_task_id,output_index,asset_id,display_prompt,transcript,
+        project_id,context_type,context_id,source_snapshot FROM mio_asset_history WHERE owner_id=$1`,
+        [f.actor.userId],
+      )
+    ).rows,
+  ).toEqual([
+    {
+      producer_kind: 'audio',
+      business_task_id: receipt.jobId,
+      output_index: 0,
+      asset_id: ready.assetIds[0],
+      display_prompt: f.body.text,
+      transcript: f.body.text,
+      project_id: history.context.projectId,
+      context_type: 'drama_shot',
+      context_id: history.context.contextId,
+      source_snapshot: {
+        ...history.sourceSnapshot,
+        kind: 'tts',
+        modelRef: f.modelRef,
+        voiceRef: f.voiceRef,
+      },
+    },
+  ]);
+  expect(f.submit).toHaveBeenCalledTimes(1);
+});
+
 it('submits the chosen voice upstream ID and keeps the record snapshot immutable', async () => {
   const f = await fixture();
   const voiceRef = randomUUID();

@@ -21,9 +21,27 @@ function addImages(ids: Set<string>, content: readonly ContentBlock[]): void {
   }
 }
 
-function addToolAssets(ids: Set<string>, meta: unknown, name?: string, args?: unknown): void {
-  const card = parseImageJobPresentationMeta(meta) ?? parseAudioJobPresentationMeta(meta);
-  for (const id of card?.job.assetIds ?? []) ids.add(id);
+function addToolAssets(
+  ids: Set<string>,
+  meta: unknown,
+  name?: string,
+  args?: unknown,
+  persisted = true,
+): void {
+  const image = parseImageJobPresentationMeta(meta);
+  const checked =
+    image?.tool === 'get_image_job' &&
+    isPlainJsonRecord(meta) &&
+    Array.isArray(meta.retainedAssetIds)
+      ? (meta.retainedAssetIds as string[])
+      : undefined;
+  const outputs =
+    checked === undefined
+      ? (image ?? parseAudioJobPresentationMeta(meta))?.job.assetIds
+      : persisted
+        ? checked
+        : [];
+  for (const id of outputs ?? []) ids.add(id);
   const video = parseVideoJobPresentationMeta(meta);
   for (const output of video?.job.outputs ?? []) if (output.assetId) ids.add(output.assetId);
   if (!isPlainJsonRecord(args)) return;
@@ -79,7 +97,7 @@ export function protectConversationToolAssets(
       if (exec.agent !== agent || result.isError || decision.kind !== 'accept') return decision;
       const ids = new Set<string>();
       addImages(ids, decision.content ?? result.content);
-      addToolAssets(ids, result.meta, exec.name, exec.arguments);
+      addToolAssets(ids, result.meta, exec.name, exec.arguments, false);
       if (ids.size) {
         try {
           await protect([...ids]);

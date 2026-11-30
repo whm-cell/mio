@@ -8,34 +8,46 @@ import type { AssetLibraryStore } from './store.ts';
 import { downloadName, downloadPaths } from './download-paths.ts';
 
 const expiresIn = 300;
-const headConcurrency = 10;
+const headConcurrency = 24;
+const headTimeoutMs = 4000;
+const manifestTimeoutMs = 10_000;
 
 async function downloadChecksums(objects: AssetObjectStore, files: readonly DownloadFile[]) {
   const unique = [...new Map(files.map((file) => [file.key, file])).values()];
   const checksums = new Map<string, { sha256: string | null; crc64: string | null }>();
-  const signal = AbortSignal.timeout(10_000);
-  for (let start = 0; start < unique.length; start += headConcurrency) {
-    await Promise.all(
-      unique.slice(start, start + headConcurrency).map(async (file) => {
-        const head = await waitForObjectHead(() => objects.head(file.key, signal), signal).catch(
-          (error: unknown) => {
-            if ((error as { statusCode?: number } | null)?.statusCode === 404)
-              throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
-            throw error;
-          },
-        );
-        if (head.size !== file.size)
-          throw new AssetLibraryError(HTTP_STATUS.CONFLICT, 'DOWNLOAD_SOURCE_CHANGED');
-        checksums.set(file.key, {
-          sha256:
-            head.sha256 !== undefined && /^[a-f0-9]{64}$/i.test(head.sha256)
-              ? head.sha256.toLowerCase()
-              : null,
-          crc64: head.crc64 ?? null,
-        });
-      }),
-    );
+  const stop = new AbortController();
+  const manifestSignal = AbortSignal.any([stop.signal, AbortSignal.timeout(manifestTimeoutMs)]);
+  let next = 0;
+  const worker = async () => {
+    while (next < unique.length) {
+      manifestSignal.throwIfAborted();
+      const file = unique[next++]!;
+      const signal = AbortSignal.any([manifestSignal, AbortSignal.timeout(headTimeoutMs)]);
+      const head = await waitForObjectHead(() => objects.head(file.key, signal), signal).catch(
+        (error: unknown) => {
+          if ((error as { statusCode?: number } | null)?.statusCode === 404)
+            throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+          throw error;
+        },
+      );
+      if (head.size !== file.size)
+        throw new AssetLibraryError(HTTP_STATUS.CONFLICT, 'DOWNLOAD_SOURCE_CHANGED');
+      checksums.set(file.key, {
+        sha256:
+          head.sha256 !== undefined && /^[a-f0-9]{64}$/i.test(head.sha256)
+            ? head.sha256.toLowerCase()
+            : null,
+        crc64: head.crc64 ?? null,
+      });
+    }
+  };
+  try {
+    await Promise.all(Array.from({ length: Math.min(headConcurrency, unique.length) }, worker));
+  } catch (error) {
+    stop.abort(error);
+    throw error;
   }
+  manifestSignal.throwIfAborted();
   return checksums;
 }
 

@@ -387,14 +387,15 @@ interface RegisteredObject {
   raw_key: string;
 }
 interface MediaPackFile {
-  readonly id: string;
-  readonly raw_key: string;
+  readonly id: string | null;
+  readonly raw_key: string | null;
   readonly ready: boolean;
   readonly job_id: string;
   readonly attempt_id: string;
   readonly source_id: string | null;
   readonly manifest_key: string | null;
   readonly registered: boolean;
+  readonly ready_inputs: readonly string[];
 }
 
 const liveGeneration = "'accepted','submitted','processing','materializing'";
@@ -505,11 +506,17 @@ async function packFiles(
           AND j.inputs->0->>'assetId'=root.id::text
       JOIN mio_media_files f ON f.job_id=j.id
     ), relevant AS MATERIALIZED (
-      SELECT j.id,j.attempt_id,j.command_id,
+      SELECT j.id,j.attempt_id,j.command_id,j.inputs,
         CASE WHEN j.operation='video.derivatives' THEN j.inputs->0->>'assetId' END AS source_id
       FROM mio_media_jobs j WHERE j.owner_id=$1 AND j.state='succeeded'
         AND (j.id=(SELECT job_id FROM mio_media_files WHERE asset_id=$2)
-          OR (j.operation='video.derivatives' AND j.inputs->0->>'assetId' IN(SELECT id::text FROM linked)))
+          OR (j.operation='video.derivatives' AND j.inputs->0->>'assetId' IN(SELECT id::text FROM linked))
+          OR (NOT EXISTS(SELECT 1 FROM mio_media_files output WHERE output.job_id=j.id)
+            AND EXISTS(
+              SELECT 1 FROM linked l JOIN mio_assets input ON input.id=l.id AND input.owner_id=$1
+              WHERE j.inputs @> jsonb_build_array(jsonb_build_object('assetId',input.id,'key',input.raw_key)
+              )
+            )))
     ), manifests AS MATERIALIZED (
       SELECT j.*, receipt.manifest_key FROM relevant j LEFT JOIN LATERAL (
         SELECT i.payload->'manifest'->>'key' AS manifest_key FROM mio_media_inbox i
@@ -518,8 +525,11 @@ async function packFiles(
           ORDER BY i.created_at,i.id LIMIT 1
       ) receipt ON true
     ) SELECT f.asset_id AS id,f.object_key AS raw_key,COALESCE(a.state='ready',false) AS ready,
-      j.id AS job_id,j.attempt_id,j.source_id,j.manifest_key,a.id IS NOT NULL AS registered
-      FROM manifests j JOIN mio_media_files f ON f.job_id=j.id
+      j.id AS job_id,j.attempt_id,j.source_id,j.manifest_key,a.id IS NOT NULL AS registered,
+      ARRAY(SELECT input.id FROM jsonb_array_elements(j.inputs) source JOIN mio_assets input
+        ON input.owner_id=$1 AND input.id::text=source->>'assetId' AND input.raw_key=source->>'key'
+        WHERE f.asset_id IS NULL AND input.state='ready') AS ready_inputs
+      FROM manifests j LEFT JOIN mio_media_files f ON f.job_id=j.id
       LEFT JOIN mio_assets a ON a.owner_id=$1 AND a.id=f.asset_id AND a.raw_key=f.object_key
       ORDER BY j.id,f.ordinal,f.asset_id`,
       [ownerId, id],
@@ -542,18 +552,24 @@ function originalKey(asset: RegisteredObject): boolean {
 function freezePacks(files: readonly MediaPackFile[], ids: ReadonlySet<string>): string[] | null {
   const manifests = new Set<string>();
   const remaining = new Set(
-    files.filter((file) => file.ready && !ids.has(file.id)).map((file) => file.job_id),
+    files
+      .filter((file) => file.ready && file.id !== null && !ids.has(file.id))
+      .map((file) => file.job_id),
   );
   for (const file of files) {
+    // A manifest-only result remains attached until none of its frozen inputs are still ready.
+    if (file.raw_key === null && file.ready_inputs.some((id) => !ids.has(id))) continue;
     const prefix = mediaObjectPrefix(file.job_id, file.attempt_id);
-    const name = file.raw_key.slice(prefix.length);
-    if (
-      !file.registered ||
-      !file.raw_key.startsWith(prefix) ||
-      !/^[A-Za-z0-9/_ .-]+$/.test(name) ||
-      name.includes('..')
-    )
-      return null;
+    if (file.raw_key !== null) {
+      const name = file.raw_key.slice(prefix.length);
+      if (
+        !file.registered ||
+        !file.raw_key.startsWith(prefix) ||
+        !/^[A-Za-z0-9/_ .-]+$/.test(name) ||
+        name.includes('..')
+      )
+        return null;
+    }
     if (!remaining.has(file.job_id)) {
       if (file.manifest_key !== prefix + 'manifest.json') return null;
       manifests.add(file.manifest_key);
@@ -620,7 +636,9 @@ async function freezeMediaAsset(
   const ids = [
     ...new Set([
       id,
-      ...files.filter((file) => file.ready && file.source_id !== null).map((file) => file.id),
+      ...files.flatMap((file) =>
+        file.ready && file.source_id !== null && file.id !== null ? [file.id] : [],
+      ),
     ]),
   ];
   const assets = (
@@ -771,7 +789,7 @@ export function createMediaAssetGc(
       }
       const crossDatabaseHolds = new Set<string>();
       for (const source of sources) {
-        const snapshots = await source.read(ownerId);
+        const snapshots = await source.read(ownerId, 'gc');
         for (const snapshot of snapshots) {
           if (snapshot.assetIds === null) throw new Error('MEDIA_GC_SOURCE_UNAVAILABLE');
           for (const id of snapshot.assetIds) crossDatabaseHolds.add(id);

@@ -1,4 +1,7 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { mediaObjectPrefix, parseMediaRequest, parseMediaResult } from '@mio/compute-contracts';
+import type { MediaManifest } from '@mio/compute-contracts';
+import { MediaStore } from '../../src/compute/media/store.ts';
 import { expect, test, vi } from 'vitest';
 import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
 import { createMediaAssetGc, createAssetGc, enqueueAssetGc } from '../../src/assets/gc.ts';
@@ -461,3 +464,108 @@ test('keeps ordinary claims reserved for the dedicated collector through disable
   expect(await legacy.collect(f.ownerId, signal())).toEqual({ done: true, remaining: 0 });
   expect(accountRemove).not.toHaveBeenCalled();
 });
+
+test.each([
+  { operation: 'audio.waveform', mediaType: 'audio', inputCount: 1, data: { waveform: [0] } },
+  { operation: 'scenes.detect', mediaType: 'video', inputCount: 1, data: { scenes: [] } },
+  { operation: 'audio.concat', mediaType: 'audio', inputCount: 2, data: {} },
+] as const)(
+  'reclaims the exact $operation receipt manifest with zero outputs after its final input',
+  async (scenario) => {
+    const f = await gcFixture(true);
+    const store = new MediaStore(f.pool);
+    const histories = [];
+    const inputs = [];
+    for (let i = 0; i < scenario.inputCount; i++) {
+      const audio = scenario.mediaType === 'audio';
+      const history = await f.history({
+        producerKind: audio ? 'audio_tts' : 'video',
+        mediaType: scenario.mediaType,
+        assetId: await f.asset(f.ownerId, audio ? 'audio/wav' : 'video/mp4'),
+      });
+      histories.push(history);
+      inputs.push({
+        assetId: history.input.assetId,
+        key: await f.key(history.input.assetId),
+        sizeBytes: 42,
+        etag: 'test',
+      });
+    }
+    const { job } = await store.create(
+      f.ownerId,
+      parseMediaRequest({
+        operation: scenario.operation,
+        requestId: randomUUID(),
+        inputs: inputs.map(({ assetId }) => ({ assetId })),
+        parameters: {},
+      }),
+      inputs,
+    );
+    const prefix = mediaObjectPrefix(job.id, job.attempt_id);
+    const manifest = prefix + 'manifest.json';
+    const unrelated = prefix + 'unregistered.json';
+    f.cloud.add(manifest);
+    f.cloud.add(unrelated);
+    const payload: MediaManifest = {
+      version: 1,
+      jobId: job.id,
+      attemptId: job.attempt_id,
+      profile: 'standard-media',
+      operation: scenario.operation,
+      files: [],
+      data: structuredClone(scenario.data) as MediaManifest['data'],
+    };
+    const body = JSON.stringify(payload);
+    const receipt = {
+      version: 1,
+      type: 'media.result',
+      messageId: randomUUID(),
+      jobId: job.id,
+      attemptId: job.attempt_id,
+      commandId: job.command_id,
+      attempt: job.attempt,
+      state: 'succeeded',
+      manifest: {
+        key: manifest,
+        sizeBytes: Buffer.byteLength(body),
+        etag: 'test',
+        sha256: createHash('sha256').update(body).digest('hex'),
+      },
+    };
+    await store.accept(
+      parseMediaResult({ ...receipt, messageId: randomUUID(), commandId: randomUUID() }),
+      payload,
+    );
+    await store.accept(parseMediaResult(receipt), payload);
+    expect((await store.ownerView(job.id, f.ownerId))?.state).toBe('succeeded');
+    expect(
+      (await f.pool.query('SELECT 1 FROM mio_media_files WHERE job_id=$1', [job.id])).rowCount,
+    ).toBe(0);
+    for (const [index, input] of inputs.entries()) {
+      expect(await f.gc.inspect(f.ownerId, input.assetId)).toBeNull();
+      await f.store.history.delete(f.ownerId, {
+        requestId: randomUUID(),
+        historyIds: [histories[index]!.historyId],
+      });
+      expect(await f.gc.inspect(f.ownerId, input.assetId)).toBeNull();
+      await f.store.recycle.empty(f.ownerId, randomUUID());
+      const expected = index === inputs.length - 1 ? [input.key, manifest].sort() : [input.key];
+      expect(await f.dry.inspect(f.ownerId, input.assetId)).toMatchObject({
+        exactObjectKeys: expected,
+      });
+      if (index === 0) expect(f.deletion).not.toHaveBeenCalled();
+      expect(await f.gc.inspect(f.ownerId, input.assetId)).toMatchObject({
+        exactObjectKeys: expected,
+      });
+      await expect(f.gc.collect(f.ownerId, signal())).resolves.toEqual({
+        done: true,
+        remaining: 0,
+      });
+      expect(f.cloud.has(manifest)).toBe(index !== inputs.length - 1);
+    }
+    expect(f.deletion.mock.calls.map(([key]) => key).sort()).toEqual(
+      [...inputs.map(({ key }) => key), manifest].sort(),
+    );
+    expect(f.cloud).toEqual(new Set([unrelated]));
+  },
+);

@@ -220,82 +220,201 @@ export async function deleteTree(
   return { folders: [], items: [], recycleBatchIds: batches.map((b) => b.id!) };
 }
 
-type FrozenFolder = Pick<FolderRow, 'id' | 'parent_id' | 'name' | 'display_depth'>;
 type FrozenItem = Pick<ItemRow, 'id' | 'folder_id' | 'name'>;
-
-/** Writes only the members tagged with this batch, under the caller's owner and batch locks. */
-export async function restorePersonalPosition(
-  client: PoolClient,
-  ownerId: string,
-  batchId: string,
-  root: FrozenFolder | FrozenItem,
-  deepestFolder: number,
-): Promise<RestoredPosition> {
-  const originalParent = 'parent_id' in root ? root.parent_id : root.folder_id;
-  const ancestors = await folderAncestors(
-    client,
-    ownerId,
-    originalParent === null ? [] : [originalParent],
-    true,
-  );
-  const parent = originalParent === null ? undefined : ancestors.get(originalParent);
-  const fits =
-    !('display_depth' in root) ||
-    !parent ||
-    deepestFolder + parent.display_depth + 1 - root.display_depth <= PERSONAL_MAX_DEPTH;
-  const actualParentId = parent?.state === 'active' && fits ? parent.id : null;
-  let actualName = root.name;
-  if ('display_depth' in root) {
-    const rootDepth = actualParentId === null ? 2 : parent!.display_depth + 1;
-    actualName = await restoreFolderRoot(client, ownerId, batchId, root, actualParentId, rootDepth);
-    await client.query(
-      `UPDATE mio_personal_folders SET state='active',recycle_batch_id=NULL,
-        display_depth=display_depth+$3,revision=revision+1
-      WHERE owner_id=$1 AND recycle_batch_id=$2 AND state='recycled'`,
-      [ownerId, batchId, rootDepth - root.display_depth],
-    );
-  }
-  await client.query(
-    `UPDATE mio_personal_items SET state='active',recycle_batch_id=NULL,revision=revision+1,
-      folder_id=CASE WHEN $5::boolean AND id=$3 THEN $4::uuid ELSE folder_id END
-    WHERE owner_id=$1 AND recycle_batch_id=$2 AND state='recycled'`,
-    [ownerId, batchId, root.id, actualParentId, 'folder_id' in root],
-  );
-  return {
-    actualParentId,
-    actualPath: breadcrumbs(ancestors, actualParentId),
-    actualName,
-    renamed: actualName !== root.name,
-    fallbackToRoot: actualParentId !== originalParent,
-  };
+interface PersonalRestore {
+  readonly batchId: string;
+  readonly root: FolderRow | FrozenItem;
+  readonly folders: readonly FolderRow[];
 }
 
-async function restoreFolderRoot(
+const restorePlacement = `jsonb_to_recordset($2::jsonb) p(batch_id uuid,root_id uuid,is_folder boolean,
+  parent_id uuid,root_name text,root_depth integer,depth_delta integer)`;
+
+function originalParentId(root: PersonalRestore['root']) {
+  return 'parent_id' in root ? root.parent_id : root.folder_id;
+}
+
+/** Normalize the bounded set of truncation lengths with the same PostgreSQL expression as the index. */
+async function normalizedNameTemplates(client: PoolClient, names: readonly string[]) {
+  const samples = [0, 1, ...Array.from({ length: 10 }, (_, i) => (i === 0 ? 2 : 10 ** i))];
+  const { rows } = await client.query<{ name: string }>(
+    'SELECT lower(btrim(name)) AS name FROM unnest($1::text[]) WITH ORDINALITY n(name,ord) ORDER BY ord',
+    [names.flatMap((name) => samples.map((suffix) => copyFolderName(name, suffix)))],
+  );
+  return new Map(
+    names.map((name, index) => [
+      name,
+      rows.slice(index * samples.length, (index + 1) * samples.length).map((row) => row.name),
+    ]),
+  );
+}
+
+function restoredFolderName(
+  name: string,
+  normalized: readonly string[],
+  occupied: Set<string>,
+  suffixes: Map<string, number>,
+) {
+  for (let suffix = suffixes.get(name) ?? 0; ; suffix++) {
+    const digits = String(suffix);
+    const key =
+      suffix < 2
+        ? normalized[suffix]!
+        : normalized[1 + digits.length]!.slice(0, -digits.length) + digits;
+    if (occupied.has(key)) continue;
+    occupied.add(key);
+    suffixes.set(name, suffix + 1);
+    return copyFolderName(name, suffix);
+  }
+}
+
+/** All placements use the caller's owner lock. Ordered frozen members are planned before either update. */
+export async function restorePersonalPositions(
   client: PoolClient,
   ownerId: string,
-  batchId: string,
-  root: FrozenFolder,
-  parentId: string | null,
-  depth: number,
-): Promise<string> {
-  for (let suffix = 0; ; suffix += 1) {
-    const name = copyFolderName(root.name, suffix);
-    // Same-owner directory writers are excluded. The uniqueness index is still the final arbiter.
-    const { rows } = await client.query<{ collision: boolean; restored: boolean }>(
-      `WITH collision AS (
-        SELECT 1 FROM mio_personal_folders sibling WHERE sibling.owner_id=$1
-          AND sibling.parent_id IS NOT DISTINCT FROM $4::uuid AND sibling.state='active'
-          AND lower(btrim(sibling.name))=lower(btrim($5))
-      ), restored AS (
-        UPDATE mio_personal_folders SET parent_id=$4,name=$5,display_depth=$6,
-          state='active',recycle_batch_id=NULL,revision=revision+1
-        WHERE owner_id=$1 AND recycle_batch_id=$2 AND id=$3 AND state='recycled'
-          AND NOT EXISTS(SELECT 1 FROM collision) RETURNING id
-      ) SELECT EXISTS(SELECT 1 FROM collision) AS collision,
-        EXISTS(SELECT 1 FROM restored) AS restored`,
-      [ownerId, batchId, root.id, parentId, name, depth],
+  entries: readonly PersonalRestore[],
+): Promise<Map<string, RestoredPosition>> {
+  const restored = new Map<string, RestoredPosition>();
+  if (entries.length === 0) return restored;
+
+  const parentIds = [
+    ...new Set(
+      entries.flatMap(({ root }) => {
+        const parentId = originalParentId(root);
+        return parentId === null ? [] : [parentId];
+      }),
+    ),
+  ];
+  const ancestors =
+    parentIds.length > 0
+      ? await folderAncestors(client, ownerId, parentIds, true)
+      : new Map<string, FolderRow>();
+  const folderParents = new Set<string | null>();
+  const placements = entries.map(({ batchId, root, folders }) => {
+    const originalParent = originalParentId(root);
+    const parent = originalParent === null ? undefined : ancestors.get(originalParent);
+    const isFolder = 'parent_id' in root;
+    const deepest = folders.reduce((depth, folder) => Math.max(depth, folder.display_depth), 0);
+    const fits =
+      !isFolder ||
+      !parent ||
+      deepest + parent.display_depth + 1 - root.display_depth <= PERSONAL_MAX_DEPTH;
+    const actualParent = parent?.state === 'active' && fits ? parent.id : null;
+    const depth = actualParent === null ? 2 : parent!.display_depth + 1;
+    const delta = isFolder ? depth - root.display_depth : 0;
+    if (isFolder) {
+      folderParents.add(actualParent);
+      ancestors.set(root.id, {
+        ...root,
+        parent_id: actualParent,
+        display_depth: depth,
+        state: 'active',
+      });
+      for (const folder of folders)
+        if (folder.id !== root.id)
+          ancestors.set(folder.id, {
+            ...folder,
+            display_depth: folder.display_depth + delta,
+            state: 'active',
+          });
+    }
+    return {
+      batch_id: batchId,
+      root_id: root.id,
+      is_folder: isFolder,
+      parent_id: actualParent,
+      root_name: root.name,
+      root_depth: depth,
+      depth_delta: delta,
+    };
+  });
+
+  const folderPlacements = placements.filter((placement) => placement.is_folder);
+  if (folderPlacements.length > 0) {
+    const { rows } = await client.query<{
+      id: string;
+      parent_id: string | null;
+      normalized: string;
+      state: FolderRow['state'];
+    }>(
+      `SELECT id,parent_id,lower(btrim(name)) AS normalized,state FROM mio_personal_folders
+       WHERE owner_id=$1 AND (($3::boolean AND parent_id IS NULL) OR parent_id=ANY($2::uuid[]))
+         AND (state='active' OR (state='recycled' AND recycle_batch_id=ANY($4::uuid[])))`,
+      [
+        ownerId,
+        [...folderParents].filter((id) => id !== null),
+        folderParents.has(null),
+        folderPlacements.map((entry) => entry.batch_id),
+      ],
     );
-    if (rows[0]!.restored) return name;
-    if (!rows[0]!.collision) throw new Error('RECYCLE_FOLDER_MEMBER_MISSING');
+    const occupied = new Map(
+      [...folderParents].map((parentId) => [
+        parentId,
+        { names: new Set<string>(), suffixes: new Map<string, number>() },
+      ]),
+    );
+    const releasedNames = new Map<string, string>();
+    for (const row of rows) {
+      if (row.state === 'active') occupied.get(row.parent_id)!.names.add(row.normalized);
+      else releasedNames.set(row.id, row.normalized);
+    }
+    const templates = await normalizedNameTemplates(client, [
+      ...new Set(folderPlacements.map((placement) => placement.root_name)),
+    ]);
+    for (const [index, placement] of placements.entries()) {
+      if (!placement.is_folder) continue;
+      const parent = occupied.get(placement.parent_id)!;
+      const name = placement.root_name;
+      placement.root_name = restoredFolderName(
+        name,
+        templates.get(name)!,
+        parent.names,
+        parent.suffixes,
+      );
+      const root = ancestors.get(placement.root_id)!;
+      ancestors.set(root.id, { ...root, name: placement.root_name });
+      for (const folder of entries[index]!.folders) {
+        if (folder.id === placement.root_id) continue;
+        const normalized = releasedNames.get(folder.id);
+        if (normalized !== undefined) occupied.get(folder.parent_id)!.names.add(normalized);
+      }
+    }
   }
+
+  for (const [index, placement] of placements.entries()) {
+    const { root } = entries[index]!;
+    restored.set(placement.batch_id, {
+      actualParentId: placement.parent_id,
+      actualPath: breadcrumbs(ancestors, placement.parent_id),
+      actualName: placement.root_name,
+      renamed: placement.root_name !== root.name,
+      fallbackToRoot: placement.parent_id !== originalParentId(root),
+    });
+  }
+  const args = [ownerId, JSON.stringify(placements)];
+  if (folderPlacements.length > 0) {
+    const { rows } = await client.query<{ count: number }>(
+      `WITH restored AS (
+        UPDATE mio_personal_folders f SET
+          parent_id=CASE WHEN f.id=p.root_id THEN p.parent_id ELSE f.parent_id END,
+          name=CASE WHEN f.id=p.root_id THEN p.root_name ELSE f.name END,
+          display_depth=CASE WHEN f.id=p.root_id THEN p.root_depth ELSE f.display_depth+p.depth_delta END,
+          state='active',recycle_batch_id=NULL,revision=f.revision+1
+        FROM ${restorePlacement}
+        WHERE p.is_folder AND f.owner_id=$1 AND f.recycle_batch_id=p.batch_id AND f.state='recycled'
+        RETURNING (f.id=p.root_id) AS root
+      ) SELECT count(*) FILTER (WHERE root)::integer AS count FROM restored`,
+      args,
+    );
+    if (rows[0]!.count !== folderPlacements.length)
+      throw new Error('RECYCLE_FOLDER_MEMBER_MISSING');
+  }
+  await client.query(
+    `UPDATE mio_personal_items i SET state='active',recycle_batch_id=NULL,revision=i.revision+1,
+      folder_id=CASE WHEN NOT p.is_folder AND i.id=p.root_id THEN p.parent_id ELSE i.folder_id END
+    FROM ${restorePlacement}
+    WHERE i.owner_id=$1 AND i.recycle_batch_id=p.batch_id AND i.state='recycled'`,
+    args,
+  );
+  return restored;
 }

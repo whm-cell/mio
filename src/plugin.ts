@@ -1277,9 +1277,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       if (conversationConfig)
         sources.push({
           type: 'conversation',
-          async read(owner) {
+          async read(owner, purpose) {
             if (!conversations) throw new Error('CONVERSATION_STORAGE_UNAVAILABLE');
-            return conversations.storageHolders(owner);
+            return conversations.storageHolders(owner, purpose);
           },
         });
       storageWorker = startStorageReconciliation(storage.store, sources);

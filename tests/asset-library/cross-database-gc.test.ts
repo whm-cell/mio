@@ -306,7 +306,9 @@ it('guards HTTP vision input and frozen audio samples across conversation DB adm
   const imageId = await f.asset();
   const audioId = await f.asset(f.ownerId, 'audio/wav');
   const alreadyClaimed = await f.asset();
-  for (const id of [imageId, audioId, alreadyClaimed]) await releaseUpload(f.ownerId, id);
+  const unrelated = await f.asset();
+  for (const id of [imageId, audioId, alreadyClaimed, unrelated])
+    await releaseUpload(f.ownerId, id);
   expect(await gc.inspect(f.ownerId, alreadyClaimed)).toMatchObject({ assetId: alreadyClaimed });
   await missing(await send(photo.id, { imageAssetIds: [alreadyClaimed] }));
   expect(runs.size).toBe(0);
@@ -316,8 +318,20 @@ it('guards HTTP vision input and frozen audio samples across conversation DB adm
   const sample = { assetId: audioId, name: 'sample', auditionText: 'sample', authorized: true };
   const speechResponse = await send(speech.id, { audioContext: { sample } });
   expect(speechResponse.status, await speechResponse.clone().text()).toBe(202);
-  await expect(gc.inspect(f.ownerId, imageId)).rejects.toThrow('MEDIA_GC_SOURCE_UNAVAILABLE');
-  await expect(gc.inspect(f.ownerId, audioId)).rejects.toThrow('MEDIA_GC_SOURCE_UNAVAILABLE');
+  expect(await gc.inspect(f.ownerId, imageId)).toBeNull();
+  expect(await gc.inspect(f.ownerId, audioId)).toBeNull();
+  expect(await gc.inspect(f.ownerId, unrelated)).toMatchObject({
+    assetId: unrelated,
+    ownerId: f.ownerId,
+  });
+  expect(
+    (
+      await f.pool.query(
+        'SELECT 1 FROM mio_asset_gc_objects WHERE media_asset_id=ANY($1::uuid[])',
+        [[imageId, audioId]],
+      )
+    ).rowCount,
+  ).toBe(0);
   await storage.reconcileOwner(f.ownerId, sources);
   expect(await holders(f.ownerId, 'conversation', photo.id)).toEqual([imageId]);
   expect(await holders(f.ownerId, 'conversation', speech.id)).toEqual([audioId]);
@@ -403,8 +417,10 @@ it('protects tool inputs and outputs before native append, and forks only the pr
   const outputId = await f.asset();
   const laterOutput = await f.asset();
   const lateId = await f.asset();
+  const unrelated = await f.asset();
   const { storage, releaseUpload, holders } = media(f.pool, f.objects);
-  for (const id of [inputId, outputId, laterOutput, lateId]) await releaseUpload(f.ownerId, id);
+  for (const id of [inputId, outputId, laterOutput, lateId, unrelated])
+    await releaseUpload(f.ownerId, id);
   let output = outputId;
   const engine = createDshConversationEngine(
     ctx,
@@ -485,7 +501,20 @@ it('protects tool inputs and outputs before native append, and forks only the pr
     await gated.promise;
     expect(await holders(f.ownerId, 'conversation', source.id)).toEqual([inputId, outputId].sort());
     expect(await engine.retainedAssetIds!(nativeId)).toEqual([]);
-    await expect(gc.inspect(f.ownerId, outputId)).rejects.toThrow('MEDIA_GC_SOURCE_UNAVAILABLE');
+    expect(await gc.inspect(f.ownerId, inputId)).toBeNull();
+    expect(await gc.inspect(f.ownerId, outputId)).toBeNull();
+    expect(await gc.inspect(f.ownerId, unrelated)).toMatchObject({
+      assetId: unrelated,
+      ownerId: f.ownerId,
+    });
+    expect(
+      (
+        await f.pool.query(
+          'SELECT 1 FROM mio_asset_gc_objects WHERE media_asset_id=ANY($1::uuid[])',
+          [[inputId, outputId]],
+        )
+      ).rowCount,
+    ).toBe(0);
   } finally {
     release.resolve();
   }

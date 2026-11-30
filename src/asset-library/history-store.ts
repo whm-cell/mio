@@ -5,8 +5,8 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { Pool, PoolClient } from 'pg';
 import { AssetLibraryError } from './contracts.ts';
 import type { HistoryContext, HistoryDeletion, HistoryQuery } from './contracts.ts';
-import type { RecycleQuery, RecycleSelection, RestoredPosition } from './recycle-contracts.ts';
-import { restorePersonalPosition } from '../personal-library/operations.ts';
+import type { RecycleQuery, RecycleSelection } from './recycle-contracts.ts';
+import { restorePersonalPositions } from '../personal-library/operations.ts';
 import type { FolderRow, ItemRow } from '../personal-library/tree.ts';
 import type { HistoryRow } from './history.ts';
 import { lockAssetOwner, replaceAssetHolders } from './references.ts';
@@ -438,19 +438,18 @@ async function restoreBatches(
           ],
     ),
   );
-  const restored = new Map<
-    string,
-    { recycleBatchId: string; kind: RecycleKind } & RestoredPosition
-  >();
   const folderBatches = new Map(
     rows.filter((row) => row.member_kind === 'folder').map((row) => [row.member_id, row.batch_id]),
   );
   const byBatch = new Map(roots.map((entry) => [entry.batch.id, entry]));
+  const ordered: typeof roots = [];
+  const visited = new Set<string>();
   const pending = new Set<string>();
-  async function restoreInOrder(id: string): Promise<void> {
-    if (restored.has(id)) return;
+  function visit(id: string): void {
+    if (visited.has(id)) return;
     if (pending.has(id)) throw new Error('RECYCLE_MEMBER_DEPENDENCY_CYCLE');
-    const { batch, root, entries } = byBatch.get(id)!;
+    const entry = byBatch.get(id)!;
+    const { root } = entry;
     pending.add(id);
     const parent =
       root.member_kind === 'folder'
@@ -459,12 +458,49 @@ async function restoreBatches(
           ? root.original_snapshot.folder_id
           : null;
     const prior = parent === null ? undefined : folderBatches.get(parent);
-    if (prior !== undefined) await restoreInOrder(prior);
-    const position = await restoreMember(client, ownerId, batch, root, entries);
-    restored.set(id, { recycleBatchId: id, kind: batch.root_kind, ...position });
+    if (prior !== undefined) visit(prior);
     pending.delete(id);
+    visited.add(id);
+    ordered.push(entry);
   }
-  for (const id of ids) await restoreInOrder(id);
+  for (const id of ids) visit(id);
+
+  const restored = await restorePersonalPositions(
+    client,
+    ownerId,
+    ordered.flatMap(({ batch, root, entries }) =>
+      root.member_kind === 'history'
+        ? []
+        : [
+            {
+              batchId: batch.id,
+              root: root.original_snapshot,
+              folders: entries.flatMap((entry) =>
+                entry.member_kind === 'folder' ? [entry.original_snapshot] : [],
+              ),
+            },
+          ],
+    ),
+  );
+  const historyBatches = roots.flatMap(({ batch, root }) => {
+    if (root.member_kind !== 'history') return [];
+    restored.set(batch.id, {
+      actualParentId: null,
+      actualPath: [],
+      actualName: root.original_snapshot.displayName,
+      renamed: false,
+      fallbackToRoot: false,
+    });
+    return [{ batch_id: batch.id, member_id: root.member_id }];
+  });
+  if (historyBatches.length > 0)
+    await client.query(
+      `UPDATE mio_asset_history h SET state='active',recycle_batch_id=NULL
+        FROM jsonb_to_recordset($2::jsonb) r(batch_id uuid,member_id uuid)
+        WHERE h.owner_id=$1 AND h.id=r.member_id AND h.recycle_batch_id=r.batch_id AND h.state='recycled'`,
+      [ownerId, JSON.stringify(historyBatches)],
+    );
+
   await client.query(
     `UPDATE mio_recycle_batches SET state='restored' WHERE owner_id=$1 AND id=ANY($2::uuid[])`,
     [ownerId, ids],
@@ -477,36 +513,11 @@ async function restoreBatches(
     `DELETE FROM mio_asset_holders WHERE owner_id=$1 AND holder_type='recycle_batch' AND holder_id=ANY($2::text[])`,
     [ownerId, ids],
   );
-  return { items: ids.map((id) => restored.get(id)!) };
-}
-
-async function restoreMember(
-  client: PoolClient,
-  ownerId: string,
-  batch: RecycleBatch,
-  root: FrozenMember,
-  entries: readonly FrozenMember[],
-): Promise<RestoredPosition> {
-  if (root.member_kind !== 'history') {
-    const deepest = entries.reduce(
-      (max, member) =>
-        member.member_kind === 'folder'
-          ? Math.max(max, member.original_snapshot.display_depth)
-          : max,
-      0,
-    );
-    return restorePersonalPosition(client, ownerId, batch.id, root.original_snapshot, deepest);
-  }
-  await client.query(
-    `UPDATE mio_asset_history SET state='active',recycle_batch_id=NULL
-      WHERE owner_id=$1 AND id=$2 AND recycle_batch_id=$3 AND state='recycled'`,
-    [ownerId, root.member_id, batch.id],
-  );
   return {
-    actualParentId: null,
-    actualPath: [],
-    actualName: root.original_snapshot.displayName,
-    renamed: false,
-    fallbackToRoot: false,
+    items: ids.map((id) => ({
+      recycleBatchId: id,
+      kind: byBatch.get(id)!.batch.root_kind,
+      ...restored.get(id)!,
+    })),
   };
 }

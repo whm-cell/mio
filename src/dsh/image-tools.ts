@@ -1,3 +1,5 @@
+import { HttpError } from '@mio/foundation/errors';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { IMAGE_DRIVERS } from '../generations/image/contracts.ts';
 import type { ImageRequestParameters } from '../generations/image/contracts.ts';
@@ -152,7 +154,11 @@ function sanitizeJobView(job: ConversationImageJobView) {
 export function parseImageJobPresentationMeta(
   meta: unknown,
 ): { tool: ConversationImageToolName; job: ConversationImageJobView } | null {
-  if (!isPlainJsonRecord(meta) || Object.keys(meta).length !== 3) return null;
+  if (
+    !isPlainJsonRecord(meta) ||
+    Object.keys(meta).some((key) => !['kind', 'tool', 'job', 'retainedAssetIds'].includes(key))
+  )
+    return null;
   if (meta.kind !== 'mio.image-job') return null;
   if (meta.tool !== 'submit_image_job' && meta.tool !== 'get_image_job') return null;
   const rawJob = meta.job;
@@ -180,6 +186,16 @@ export function parseImageJobPresentationMeta(
   ) {
     return null;
   }
+  const assetIds = rawJob.assetIds;
+  if (
+    Object.hasOwn(meta, 'retainedAssetIds') &&
+    (meta.tool !== 'get_image_job' ||
+      NON_TERMINAL_IMAGE_JOB_STATES.has(rawJob.status) ||
+      !Array.isArray(meta.retainedAssetIds) ||
+      meta.retainedAssetIds.length > rawJob.assetIds.length ||
+      !meta.retainedAssetIds.every((id) => typeof id === 'string' && assetIds.includes(id)))
+  )
+    return null;
   if (!Array.isArray(rawJob.outputs) || rawJob.outputs.length !== rawJob.assetIds.length) {
     return null;
   }
@@ -213,6 +229,34 @@ export function parseImageJobPresentationMeta(
       outputs,
     },
   };
+}
+
+async function retainTerminalImageOutputs(
+  protect: NonNullable<ConversationRun['protectAssetIds']>,
+  assetIds: readonly string[],
+): Promise<readonly string[]> {
+  const retain = async (ids: readonly string[]) => {
+    try {
+      await protect(ids);
+      return true;
+    } catch (error) {
+      // An owner-scoped terminal job keeps its recorded IDs after physical reclamation.
+      if (error instanceof HttpError) {
+        if (error.status === HTTP_STATUS.NOT_FOUND && error.code === 'ASSET_NOT_FOUND')
+          return false;
+        throw error;
+      }
+      throw new HarnessError(
+        'CONVERSATION_STORAGE_UNAVAILABLE',
+        'CONVERSATION_STORAGE_UNAVAILABLE',
+      );
+    }
+  };
+  if (assetIds.length === 0 || (await retain(assetIds))) return assetIds;
+  const retained: string[] = [];
+  // The all-or-nothing hold write rejected a missing output. Preserve any surviving siblings.
+  for (const assetId of assetIds) if (await retain([assetId])) retained.push(assetId);
+  return retained;
 }
 
 /** Register the three intent-level image tools strictly on the live conversation Agent scope. */
@@ -448,12 +492,23 @@ export function registerConversationImageTools(
         },
         isConcurrencySafe: (args) => hasAllowedArguments(args, GET_JOB_KEYS),
         output: {
-          schema: imageJobViewSchema,
-          render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+          schema: {
+            ...imageJobViewSchema,
+            properties: {
+              ...imageJobViewSchema.properties,
+              retainedAssetIds: { type: 'array', items: { type: 'string' } },
+            },
+          },
+          render: (_args, value) => [
+            { type: 'text', text: JSON.stringify(sanitizeJobView(value)) },
+          ],
           presentationMeta: (_args, value) => ({
             kind: 'mio.image-job',
             tool: 'get_image_job',
-            job: value,
+            job: sanitizeJobView(value),
+            ...(value.retainedAssetIds === undefined
+              ? {}
+              : { retainedAssetIds: value.retainedAssetIds }),
           }),
         },
         execute: async (args, exec) => {
@@ -484,8 +539,14 @@ export function registerConversationImageTools(
             const job = await bridge.getImage(actor, args.jobId);
             if (NON_TERMINAL_IMAGE_JOB_STATES.has(job.status)) {
               polledPendingJobIds.add(job.jobId);
+              return sanitizeJobView(job);
             }
-            return sanitizeJobView(job);
+            if (!run.protectAssetIds) return sanitizeJobView(job);
+            const retainedAssetIds = await retainTerminalImageOutputs(
+              run.protectAssetIds,
+              job.assetIds,
+            );
+            return { ...sanitizeJobView(job), retainedAssetIds: [...retainedAssetIds] };
           } catch (error) {
             return sanitizedMediaToolError(error, 'image');
           } finally {

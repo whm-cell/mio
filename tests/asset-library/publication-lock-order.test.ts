@@ -68,7 +68,16 @@ it.each([
     let armed = true;
     const spy = vi.spyOn(client, 'query').mockImplementation(((...args: unknown[]) => {
       const sql = args[0];
-      if (armed && typeof sql === 'string' && sql.startsWith('SELECT id,raw_key FROM mio_assets')) {
+      const bindings = args[1];
+      if (
+        armed &&
+        typeof sql === 'string' &&
+        /\bFROM mio_assets\b[\s\S]*\bFOR UPDATE\b/.test(sql) &&
+        Array.isArray(bindings) &&
+        bindings[0] === f.ownerId &&
+        Array.isArray(bindings[1]) &&
+        bindings[1].includes(previousId)
+      ) {
         armed = false;
         return Reflect.apply(query, client, args).then(async (result: QueryResult) => {
           // The real holder query has locked the asset and owner, but not its GC key yet.
@@ -101,7 +110,13 @@ it.each([
     );
     let publication: typeof holding | undefined;
     try {
-      await reached.promise;
+      await Promise.race([
+        reached.promise,
+        holding.then((result) => {
+          if ('error' in result) throw result.error;
+          throw new Error('Holder consumer finished before locking the asset row');
+        }),
+      ]);
       publication = (
         kind === 'audio'
           ? publisher.publishAudio(audio(targetId))

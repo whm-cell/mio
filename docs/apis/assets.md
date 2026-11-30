@@ -336,3 +336,51 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 错误：重复选择或超过请求上限返回 400。无权、缺失或彻底删除返回 404。本人回收条目、展开超限及原件大小不一致返回 409。任一项失败时整次请求失败。
 
 副作用：应用只返回 JSON 清单和签名。浏览器从 COS 读取并流式组装本地 ZIP。
+
+## GET /api/v1/recycle-bin
+
+身份：当前登录用户。
+
+输入：`limit=1..100`，默认 20。`cursor` 可省略，仅用于本人连续翻页。
+
+成功：200 `{items,nextCursor}`。按 `deletedAt` 和 `recycleBatchId` 降序排列开放批次。条目为 `{recycleBatchId,kind,rootId,name,snapshot,deletedAt,expiresAt,remainingDays}`。`kind` 为 `history`、`library_item` 或 `folder`。`snapshot` 保留删除时的原路径或历史来源。文件夹只显示一条顶层批次。到期时间为删除时刻加 30 天，剩余天数向上取整，已到期开放批次显示 0。末页 `nextCursor=null`。
+
+错误：不可用游标或未知查询参数返回 400。
+
+副作用：只读。后台启动时及此后每小时扫描至多 200 个到期开放批次，按与交互操作相同的锁序执行逻辑清理。
+
+## POST /api/v1/recycle-bin/restores
+
+身份：当前登录用户，须提供允许的 Origin。
+
+输入：JSON `{requestId,batchIds}`。`requestId` 为小写 UUID v4，`batchIds` 为 1 至 200 个不同的小写 UUID v4。输入顺序属于幂等请求内容。
+
+成功：200 `{items:[{recycleBatchId,kind,actualParentId,actualPath,actualName,renamed,fallbackToRoot}]}`，按输入顺序返回。同请求 ID 和同输入重放原响应。历史恢复原记录和完成时间。个人库从冻结批次恢复，`actualPath` 是从我的资产根到实际父目录的面包屑，文件名另见 `actualName`。历史的 `actualPath` 为空数组。原父目录失效或当前位置无法容纳完整子树时落在根目录。文件夹同名按“副本”“副本 2”等编号，文件可同名。
+
+错误：缺失或他人批次返回 404 `RECYCLE_BATCH_NOT_FOUND`。已到期返回 409 `RECYCLE_BATCH_EXPIRED`，已终结返回 409 `RECYCLE_BATCH_NOT_OPEN`。同请求 ID 异参返回 409 `IDEMPOTENCY_CONFLICT`。重复 ID 返回 400 `BODY_INVALID`。
+
+副作用：原子恢复本人选中批次并重新建立相应活动持有。较早独立回收的子项仅在其所属批次也被明确选中时恢复。
+
+## POST /api/v1/recycle-bin/purges
+
+身份：当前登录用户，须提供允许的 Origin。
+
+输入：JSON `{requestId,batchIds}`，ID 与幂等规则同恢复接口。
+
+成功：200 `{purgedBatchCount}`，同请求 ID 和同输入重放原响应。
+
+错误：缺失或他人批次返回 404，已终结及幂等异参返回 409，重复 ID 或格式错误返回 400。
+
+副作用：单事务彻底删除指定批次的逻辑条目，释放该批次的冻结持有。历史原位保留 `purged` 防重放记录。其他活动副本和业务持有继续有效，接口无需 COS 调用。
+
+## POST /api/v1/recycle-bin/empty
+
+身份：当前登录用户，须提供允许的 Origin。
+
+输入：JSON `{requestId}`，小写 UUID v4。
+
+成功：200 `{purgedBatchCount}`。同请求 ID 重放原计数。
+
+错误：无效请求 ID 或额外字段返回 400。
+
+副作用：单事务永久清理当前语句快照中该账号的全部开放批次。随后发生的新删除保留在回收站。清空只更新数据库。

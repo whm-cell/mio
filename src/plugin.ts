@@ -425,6 +425,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           libraryStore,
           objects,
           Boolean(computeConfig),
+          true,
         ));
         canvasStore = await openCanvasStore(assetConfig.databaseURL, Boolean(computeConfig));
         const canvas = canvasStore;
@@ -484,6 +485,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           '/api/v1/assets/resolve',
           '/api/v1/downloads/resolve',
           '/api/v1/downloads/manifest',
+          '/api/v1/recycle-bin',
+          '/api/v1/recycle-bin/restores',
+          '/api/v1/recycle-bin/purges',
+          '/api/v1/recycle-bin/empty',
         ]) {
           ctx.effect(() =>
             ctx.webServer.register({ kind: 'exact', path, handler: libraryHandler }),

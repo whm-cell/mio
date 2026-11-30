@@ -14,54 +14,77 @@ import type {
   MediaType,
   ResolveInput,
 } from './contracts.ts';
+import type { RecycleCursor, RecycleQuery, RecycleSelection } from './recycle-contracts.ts';
 import type { AssetLibraryService } from './service.ts';
 
 class QueryError extends Error {}
 function mediaType(value: unknown): value is MediaType {
   return value === 'image' || value === 'video' || value === 'audio';
 }
-function parseHistoryQuery(params: URLSearchParams, ownerId: string): HistoryQuery {
+function listParameters(params: URLSearchParams, keys: readonly string[]) {
   for (const key of params.keys()) {
-    if (!['mediaType', 'cursor', 'limit'].includes(key) || params.getAll(key).length !== 1)
-      throw new QueryError();
+    if (!keys.includes(key) || params.getAll(key).length !== 1) throw new QueryError();
   }
-  const type = params.get('mediaType');
-  if (type !== null && !mediaType(type)) throw new QueryError();
   const rawLimit = params.get('limit');
   if (rawLimit !== null && !/^(?:[1-9]|[1-9][0-9]|100)$/.test(rawLimit)) throw new QueryError();
-  const limit = rawLimit === null ? 20 : Number(rawLimit);
-  const rawCursor = params.get('cursor');
-  if (rawCursor === null) return { mediaType: type, limit, cursor: null };
+  return { limit: rawLimit === null ? 20 : Number(rawLimit), cursor: params.get('cursor') };
+}
+function decodeCursor(value: string, ownerId: string): Record<string, unknown> {
   try {
-    if (rawCursor.length > 1024 || !/^[\w-]+$/.test(rawCursor)) throw new QueryError();
-    const bytes = Buffer.from(rawCursor, 'base64url');
-    if (bytes.toString('base64url') !== rawCursor) throw new QueryError();
+    if (value.length > 1024 || !/^[\w-]+$/.test(value)) throw new QueryError();
+    const bytes = Buffer.from(value, 'base64url');
+    if (bytes.toString('base64url') !== value) throw new QueryError();
     const cursor: unknown = JSON.parse(bytes.toString('utf8'));
     if (
       !cursor ||
       typeof cursor !== 'object' ||
       Array.isArray(cursor) ||
-      Object.keys(cursor).length !== 4 ||
       !('ownerId' in cursor) ||
-      cursor.ownerId !== ownerId ||
-      !('mediaType' in cursor) ||
-      cursor.mediaType !== type ||
-      !('historySeq' in cursor) ||
-      typeof cursor.historySeq !== 'string' ||
-      !/^[1-9][0-9]{0,18}$/.test(cursor.historySeq) ||
-      BigInt(cursor.historySeq) > 9223372036854775807n ||
-      !('completedAt' in cursor) ||
-      (cursor.completedAt !== null &&
-        (typeof cursor.completedAt !== 'string' ||
-          !/^(?!0000)\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.test(cursor.completedAt) ||
-          new Date(cursor.completedAt).toISOString() !==
-            cursor.completedAt.replace(/(\.\d{3})\d{3}Z$/, '$1Z')))
+      cursor.ownerId !== ownerId
     )
       throw new QueryError();
-    return { mediaType: type, limit, cursor: cursor as HistoryCursor };
+    return cursor as Record<string, unknown>;
   } catch {
     throw new QueryError();
   }
+}
+function microsecondTimestamp(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    /^(?!0000)\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.test(value) &&
+    Number.isFinite(Date.parse(value)) &&
+    new Date(value).toISOString() === value.replace(/(\.\d{3})\d{3}Z$/, '$1Z')
+  );
+}
+function parseHistoryQuery(params: URLSearchParams, ownerId: string): HistoryQuery {
+  const { limit, cursor: rawCursor } = listParameters(params, ['mediaType', 'cursor', 'limit']);
+  const type = params.get('mediaType');
+  if (type !== null && !mediaType(type)) throw new QueryError();
+  if (rawCursor === null) return { mediaType: type, limit, cursor: null };
+  const cursor = decodeCursor(rawCursor, ownerId);
+  if (
+    Object.keys(cursor).length !== 4 ||
+    cursor.mediaType !== type ||
+    typeof cursor.historySeq !== 'string' ||
+    !/^[1-9][0-9]{0,18}$/.test(cursor.historySeq) ||
+    BigInt(cursor.historySeq) > 9223372036854775807n ||
+    (cursor.completedAt !== null && !microsecondTimestamp(cursor.completedAt))
+  )
+    throw new QueryError();
+  return { mediaType: type, limit, cursor: cursor as unknown as HistoryCursor };
+}
+function parseRecycleQuery(params: URLSearchParams, ownerId: string): RecycleQuery {
+  const { limit, cursor: rawCursor } = listParameters(params, ['cursor', 'limit']);
+  if (rawCursor === null) return { limit, cursor: null };
+  const cursor = decodeCursor(rawCursor, ownerId);
+  if (
+    Object.keys(cursor).length !== 3 ||
+    typeof cursor.batchId !== 'string' ||
+    !isUuidV4(cursor.batchId) ||
+    !microsecondTimestamp(cursor.deletedAt)
+  )
+    throw new QueryError();
+  return { limit, cursor: cursor as unknown as RecycleCursor };
 }
 function ids(value: unknown, allowEmpty: boolean): readonly string[] {
   if (
@@ -74,14 +97,26 @@ function ids(value: unknown, allowEmpty: boolean): readonly string[] {
     throw new RequestBodyError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
   return value as string[];
 }
-function parseDeletion(value: Record<string, unknown>): HistoryDeletion {
+function parseRequestId(value: Record<string, unknown>, allowed: readonly string[]): string {
   if (
-    Object.keys(value).some((key) => !['requestId', 'historyIds'].includes(key)) ||
+    Object.keys(value).some((key) => !allowed.includes(key)) ||
     typeof value.requestId !== 'string' ||
     !isUuidV4(value.requestId)
   )
     throw new RequestBodyError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
-  return { requestId: value.requestId, historyIds: ids(value.historyIds, false) };
+  return value.requestId;
+}
+function parseDeletion(value: Record<string, unknown>): HistoryDeletion {
+  return {
+    requestId: parseRequestId(value, ['requestId', 'historyIds']),
+    historyIds: ids(value.historyIds, false),
+  };
+}
+function parseRecycleSelection(value: Record<string, unknown>): RecycleSelection {
+  return {
+    requestId: parseRequestId(value, ['requestId', 'batchIds']),
+    batchIds: ids(value.batchIds, false),
+  };
 }
 function parseResolve(value: Record<string, unknown>): ResolveInput {
   if (
@@ -112,6 +147,44 @@ function parseResolve(value: Record<string, unknown>): ResolveInput {
   };
 }
 
+const routeEntries = [
+  ['/api/v1/asset-history', 'history'],
+  ['/api/v1/asset-history/deletions', 'deletions'],
+  ['/api/v1/assets/resolve', 'resolve'],
+  ['/api/v1/downloads/resolve', 'downloadResolve'],
+  ['/api/v1/downloads/manifest', 'downloadManifest'],
+  ['/api/v1/recycle-bin', 'recycle'],
+  ['/api/v1/recycle-bin/restores', 'restores'],
+  ['/api/v1/recycle-bin/purges', 'purges'],
+  ['/api/v1/recycle-bin/empty', 'empty'],
+] as const;
+type LibraryRoute = (typeof routeEntries)[number][1];
+const routes = new Map<string, LibraryRoute>(routeEntries);
+
+function postLibrary(
+  service: AssetLibraryService,
+  actor: AssetPrincipal,
+  route: Exclude<LibraryRoute, 'history' | 'recycle'>,
+  value: Record<string, unknown>,
+) {
+  switch (route) {
+    case 'downloadResolve':
+      return service.downloads.resolve(actor, parseDownloadResolve(value));
+    case 'downloadManifest':
+      return service.downloads.manifest(actor, parseDownloadManifest(value));
+    case 'deletions':
+      return service.deleteHistory(actor, parseDeletion(value));
+    case 'resolve':
+      return service.resolve(actor, parseResolve(value));
+    case 'restores':
+      return service.recycle.restore(actor.userId, parseRecycleSelection(value));
+    case 'purges':
+      return service.recycle.purge(actor.userId, parseRecycleSelection(value));
+    case 'empty':
+      return service.recycle.empty(actor.userId, parseRequestId(value, ['requestId']));
+  }
+}
+
 export function createAssetLibraryHandler(
   service: AssetLibraryService,
   identity: (headers: Headers) => Promise<AssetPrincipal | null>,
@@ -132,13 +205,9 @@ export function createAssetLibraryHandler(
         response.setHeader('vary', 'Origin');
       }
       const url = new URL(request.url ?? '', 'http://mio.invalid');
-      const list = url.pathname === '/api/v1/asset-history';
-      const deletion = url.pathname === '/api/v1/asset-history/deletions';
-      const resolve = url.pathname === '/api/v1/assets/resolve';
-      const downloadResolve = url.pathname === '/api/v1/downloads/resolve';
-      const downloadManifest = url.pathname === '/api/v1/downloads/manifest';
-      if (!list && !deletion && !resolve && !downloadResolve && !downloadManifest)
-        return fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
+      const route = routes.get(url.pathname);
+      if (!route) return fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
+      const list = route === 'history' || route === 'recycle';
       const method = list ? 'GET' : 'POST';
       if (!list && url.search) throw new QueryError();
       if (request.method === 'OPTIONS') {
@@ -162,18 +231,22 @@ export function createAssetLibraryHandler(
       let actor = await identity(headers);
       if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
       let result: unknown;
-      if (list)
+      if (route === 'history')
         result = await service.history(actor, parseHistoryQuery(url.searchParams, actor.userId));
+      else if (route === 'recycle')
+        result = await service.recycle.list(
+          actor.userId,
+          parseRecycleQuery(url.searchParams, actor.userId),
+        );
       else {
-        const value = await readJsonBody(request, downloadManifest ? 256 * 1024 : 8192, true);
+        const value = await readJsonBody(
+          request,
+          route === 'downloadManifest' ? 256 * 1024 : 8192,
+          true,
+        );
         actor = await identity(headers);
         if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
-        if (downloadResolve)
-          result = await service.downloads.resolve(actor, parseDownloadResolve(value));
-        else if (downloadManifest)
-          result = await service.downloads.manifest(actor, parseDownloadManifest(value));
-        else if (deletion) result = await service.deleteHistory(actor, parseDeletion(value));
-        else result = await service.resolve(actor, parseResolve(value));
+        result = await postLibrary(service, actor, route, value);
       }
       response.writeHead(HTTP_STATUS.OK, { 'content-type': 'application/json' });
       response.end(JSON.stringify(result));

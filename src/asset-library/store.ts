@@ -17,7 +17,7 @@ import { createLogger } from '@mio/foundation/logging';
 import { checkAssetSchema } from '../assets/schema.ts';
 import type { ResolveInput } from './contracts.ts';
 import { businessHolderType } from './references.ts';
-import { HistoryStore } from './history-store.ts';
+import { HistoryStore, RecycleStore } from './history-store.ts';
 import { PersonalLibraryStore } from '../personal-library/store.ts';
 import { PersonalUploadStore } from '../personal-library/upload-store.ts';
 import {
@@ -57,6 +57,7 @@ export interface AssetDerivative {
 /** Optional installed consumers are discovered once, never created by startup or read requests. */
 export class AssetLibraryStore {
   readonly history: HistoryStore;
+  readonly recycle: RecycleStore;
   readonly personal: PersonalLibraryStore;
   readonly uploads: PersonalUploadStore;
   private readonly pool: Pool;
@@ -68,6 +69,7 @@ export class AssetLibraryStore {
   ) {
     this.pool = pool;
     this.history = new HistoryStore(pool);
+    this.recycle = new RecycleStore(pool);
     this.personal = new PersonalLibraryStore(pool);
     this.uploads = new PersonalUploadStore(pool, installed.automaticDerivatives);
     this.materials = installed.materials;

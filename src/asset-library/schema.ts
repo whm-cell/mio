@@ -60,6 +60,8 @@ CREATE INDEX IF NOT EXISTS mio_history_media_page
 CREATE INDEX IF NOT EXISTS mio_history_context_page
   ON mio_asset_history(owner_id,project_id,context_type,context_id,completed_at DESC NULLS LAST,history_seq DESC)
   WHERE state='active';
+CREATE INDEX IF NOT EXISTS mio_history_recycled
+  ON mio_asset_history(owner_id,recycle_batch_id) WHERE state='recycled';
 CREATE INDEX IF NOT EXISTS mio_history_asset
   ON mio_asset_history(owner_id,asset_id,completed_at DESC NULLS LAST,history_seq DESC)
   WHERE asset_id IS NOT NULL;

@@ -3,7 +3,7 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { MediaType } from '../asset-library/contracts.ts';
 import { businessHolderType } from '../asset-library/references.ts';
 import { readGrantedAssets } from './granted-assets.ts';
-import { CanvasError, invalidBody } from './contracts.ts';
+import { CanvasError, invalidBody, requireProcessableCanvasMedia } from './contracts.ts';
 import type { MediaSelection } from './contracts.ts';
 
 interface SelectableAsset {
@@ -38,7 +38,7 @@ export async function authorizeCanvasMedia(
   canvasId: string,
   requests: readonly RequestedMedia[],
   materialsInstalled: boolean,
-  allowGrants = false,
+  usage: 'save' | 'process' = 'process',
 ): Promise<readonly BoundMedia[]> {
   const assetIds = [
     ...new Set(
@@ -95,24 +95,23 @@ export async function authorizeCanvasMedia(
         ).rows;
   const assetById = new Map(assets.map((row) => [row.id, row]));
   const materialById = new Map(materials.map((row) => [row.id, row]));
-  const grantById = allowGrants
-    ? new Map(
-        (
-          await readGrantedAssets(
-            client,
-            owner,
-            canvasId,
-            assetIds.filter((id) => !assetById.has(id)),
-          )
-        ).map((row) => [row.id, row]),
+  const grantById = new Map(
+    (
+      await readGrantedAssets(
+        client,
+        owner,
+        canvasId,
+        assetIds.filter((id) => !assetById.has(id)),
       )
-    : new Map();
+    ).map((row) => [row.id, row]),
+  );
   return requests.map(({ selection, mediaType }) => {
     if (selection.assetId !== undefined) {
       const asset = assetById.get(selection.assetId);
       if (!asset) {
         const granted = grantById.get(selection.assetId);
         if (!granted) throw new CanvasError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+        requireProcessableCanvasMedia(usage === 'process');
         if (mediaType !== null && !granted.content_type.toLowerCase().startsWith(mediaType + '/'))
           invalidBody();
         return {

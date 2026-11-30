@@ -441,3 +441,102 @@ it('revalidates the accepted share token before a recovered operation can clone'
     await restarted.close();
   }
 });
+
+it('clears unavailable granted input slots when copying after source closure and allows saving the copy', async () => {
+  const f = await canvasFixture();
+  const { firstCanvasId } = await f.project();
+  const source = 'canvases/' + firstCanvasId;
+  const grantedAssetId = await f.asset();
+  const localAssetId = await f.asset(f.otherId);
+  expect(
+    (
+      await f.request(source, 'PATCH', {
+        requestId: randomUUID(),
+        baseRevision: 0,
+        document: document([node('source', 'image', { assetId: grantedAssetId })]),
+      })
+    ).status,
+  ).toBe(200);
+  const { token } = await (
+    await f.request(source + '/share', 'PUT', {
+      requestId: randomUUID(),
+      enabled: true,
+    })
+  ).json();
+  const bob = (path: string, method = 'GET', input?: unknown) =>
+    f.request(path, method, input, 'bob');
+  const accepted = await (
+    await bob('canvas-shares/' + token + '/imports', 'POST', {
+      requestId: randomUUID(),
+    })
+  ).json();
+  const imported = await awaitOperation(f, accepted.operationId, 'succeeded');
+  const received = 'canvases/' + imported.result.canvasId;
+  expect(
+    (
+      await bob(received, 'PATCH', {
+        requestId: randomUUID(),
+        baseRevision: 0,
+        document: document([
+          node('item-1', 'image', {
+            assetId: grantedAssetId,
+            slots: [{ assetId: grantedAssetId }, { assetId: localAssetId }],
+          }),
+          node('local-output', 'image', { label: '保留节点结果' }),
+        ]),
+      })
+    ).status,
+  ).toBe(200);
+  expect(
+    (
+      await bob(received + '/nodes/local-output/results', 'POST', {
+        requestId: randomUUID(),
+        expectedOutputVersion: 0,
+        assetId: localAssetId,
+      })
+    ).status,
+  ).toBe(201);
+  const domain = await createAccountDomainStore(f.database.url, 'canvas-closed-share-source');
+  try {
+    await domain.closeAccount(f.ownerId, new Date());
+  } finally {
+    await domain.close();
+  }
+
+  const queued = await bob(received + '/copies', 'POST', { requestId: randomUUID() });
+  expect(queued.status).toBe(202);
+  const copied = await awaitOperation(f, (await queued.json()).operationId, 'succeeded');
+  const canvasId = copied.result.canvasId;
+  const copiedPath = 'canvases/' + canvasId;
+  const view = await (await bob(copiedPath)).json();
+  expect(view.document.records).toEqual([
+    node('item-1', 'image', { slots: [{}, { assetId: localAssetId }] }),
+    node('local-output', 'image', { label: '保留节点结果' }),
+  ]);
+  expect(view.nodeStates).toMatchObject([
+    { nodeId: 'item-1', currentResult: null },
+    { nodeId: 'local-output', currentResult: { assetId: localAssetId } },
+  ]);
+  const moved = {
+    ...view.document,
+    records: [{ ...view.document.records[0], x: 80 }, view.document.records[1]],
+  };
+  expect(
+    (
+      await bob(copiedPath, 'PATCH', {
+        requestId: randomUUID(),
+        baseRevision: 0,
+        document: moved,
+      })
+    ).status,
+  ).toBe(200);
+  expect((await (await bob(copiedPath)).json()).document).toEqual(moved);
+  expect(
+    (
+      await f.pool.query(
+        'SELECT asset_id,granted_asset_id FROM mio_canvas_inputs WHERE canvas_id=$1',
+        [canvasId],
+      )
+    ).rows,
+  ).toEqual([{ asset_id: localAssetId, granted_asset_id: null }]);
+});

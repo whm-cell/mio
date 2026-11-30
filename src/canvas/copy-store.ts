@@ -2,6 +2,7 @@ import type { PoolClient } from 'pg';
 import { createId } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { CanvasError } from './contracts.ts';
+import type { CanvasProps } from './contracts.ts';
 import {
   advanceCanvasOrder,
   insertProject,
@@ -117,6 +118,82 @@ async function copyGrants(
   if (copied.rowCount) await holdGrantedAssets(client, owner, canvases);
 }
 
+function withoutUnavailableMedia(value: unknown, assetIds: ReadonlySet<string>): unknown {
+  if (Array.isArray(value)) {
+    let changed: unknown[] | undefined;
+    for (const [index, child] of value.entries()) {
+      const replacement = withoutUnavailableMedia(child, assetIds);
+      if (replacement !== child) {
+        changed ??= value.slice();
+        changed[index] = replacement;
+      }
+    }
+    return changed ?? value;
+  }
+  if (value === null || typeof value !== 'object') return value;
+  const props = value as CanvasProps;
+  let changed: Record<string, unknown> | undefined;
+  for (const [key, child] of Object.entries(props)) {
+    if (key === 'assetId' && typeof child === 'string' && assetIds.has(child)) {
+      changed ??= { ...props };
+      delete changed.assetId;
+    } else {
+      const replacement = withoutUnavailableMedia(child, assetIds);
+      if (replacement !== child) {
+        changed ??= { ...props };
+        changed[key] = replacement;
+      }
+    }
+  }
+  return changed ?? value;
+}
+
+async function clearUnavailableGrantedInputs(
+  client: PoolClient,
+  owner: string,
+  sources: readonly string[],
+  canvases: readonly string[],
+) {
+  const { rows } = await client.query<{
+    canvas_id: string;
+    node_id: string;
+    asset_ids: readonly string[];
+    props: CanvasProps;
+  }>(
+    `WITH affected AS (
+      SELECT m.canvas_id,i.node_id,array_agg(DISTINCT i.granted_asset_id) AS asset_ids
+      FROM ${mapping} JOIN mio_canvas_inputs i ON i.owner_id=$1 AND i.canvas_id=m.source_id
+      WHERE i.granted_asset_id IS NOT NULL AND NOT EXISTS(
+        SELECT 1 FROM mio_canvas_granted_assets g WHERE g.owner_id=$1
+          AND g.canvas_id=m.canvas_id AND g.asset_id=i.granted_asset_id)
+      GROUP BY m.canvas_id,i.node_id
+    ), affected_canvases AS (SELECT DISTINCT canvas_id FROM affected)
+    SELECT a.*,rec.body->'props' AS props FROM affected_canvases ids
+    JOIN mio_canvases c ON c.owner_id=$1 AND c.id=ids.canvas_id
+    CROSS JOIN LATERAL jsonb_array_elements(c.document->'records') AS rec(body)
+    JOIN affected a ON a.canvas_id=c.id AND a.node_id=rec.body->>'id'`,
+    [owner, sources, canvases],
+  );
+  if (rows.length === 0) return;
+  const patches = rows.map(({ canvas_id, node_id, asset_ids, props }) => ({
+    canvas_id,
+    node_id,
+    props: withoutUnavailableMedia(props, new Set(asset_ids)),
+  }));
+  await client.query(
+    `WITH patches AS (
+      SELECT * FROM jsonb_to_recordset($2::jsonb) AS p(canvas_id uuid,node_id text,props jsonb)
+    )
+    UPDATE mio_canvases c SET document=jsonb_set(c.document,'{records}',(
+      SELECT jsonb_agg(CASE WHEN p.node_id IS NULL THEN rec.body
+        ELSE jsonb_set(rec.body,'{props}',p.props) END ORDER BY rec.ordinal)
+      FROM jsonb_array_elements(c.document->'records') WITH ORDINALITY AS rec(body,ordinal)
+      LEFT JOIN patches p ON p.canvas_id=c.id AND p.node_id=rec.body->>'id'
+    )) WHERE c.owner_id=$1 AND c.id IN(SELECT canvas_id FROM patches)`,
+    [owner, JSON.stringify(patches)],
+  );
+}
+
 async function copyStoredCanvases(
   client: PoolClient,
   owner: string,
@@ -139,6 +216,9 @@ async function copyStoredCanvases(
     identities,
   );
   await copyGrants(client, owner, sources, canvases);
+  // Project copies can contain an unavailable grant after the physical owner's closure.
+  // Drop only its saved assetId slots so the new document matches the positions that can be retained.
+  await clearUnavailableGrantedInputs(client, owner, sources, canvases);
   await client.query(
     `WITH copied AS (
       INSERT INTO mio_canvas_inputs(owner_id,canvas_id,node_id,position_id,asset_id,material_id,position_order,granted_asset_id)

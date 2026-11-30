@@ -103,7 +103,7 @@ export async function appendManualResult(
       canvasId,
       [{ selection: value, mediaType: node.node_type }],
       materialsInstalled,
-      true,
+      'save',
     );
     grantedAssetId = media!.grantedAssetId ?? null;
     if (media!.assetIds.length > 0)

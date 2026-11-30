@@ -121,7 +121,7 @@ type ShareOutput = { readonly resultId: string; readonly index: number } & (
   { readonly text: string } | { readonly assetId: string }
 );
 
-interface SharedNode {
+export interface SharedNode {
   readonly nodeId: string;
   readonly currentResultId: string | null;
   readonly outputs: readonly ShareOutput[];

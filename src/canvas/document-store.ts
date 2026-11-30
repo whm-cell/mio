@@ -114,7 +114,7 @@ export async function saveCanvasPositions(
     canvasId,
     changes,
     materialsInstalled,
-    true,
+    'save',
   );
   const removedResults = await removeNodeResults(client, owner, canvasId, removedNodes);
   const holderType = businessHolderType({ type: 'canvas', id: canvasId });

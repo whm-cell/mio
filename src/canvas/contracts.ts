@@ -132,6 +132,7 @@ export class CanvasError extends HttpError<
   | 'CANVAS_TEXT_BUDGET_EXCEEDED'
   | 'EXECUTION_CANCEL_UNSUPPORTED'
   | 'CANVAS_IMAGE_REFERENCE_UNSUPPORTED'
+  | 'CANVAS_GRANTED_MEDIA_READ_ONLY'
   | 'UPSTREAM_RESULT_REQUIRED'
   | 'UPSTREAM_RESULT_CHANGED'
   | 'UPLOAD_ORIGIN_REQUIRED'
@@ -141,4 +142,9 @@ export class CanvasError extends HttpError<
 
 export function invalidBody(): never {
   throw new CanvasError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
+}
+
+/** A public clone grants private playback and saved positions. Native media inputs still need ownership. */
+export function requireProcessableCanvasMedia(granted: boolean): void {
+  if (granted) throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_GRANTED_MEDIA_READ_ONLY');
 }

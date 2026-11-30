@@ -115,6 +115,13 @@ try {
     )
       delete process.env[key];
   delete process.env.RABBITMQ_URL;
+  for (const key of [
+    'MIO_DRAMA_ENABLED',
+    'MIO_CANVAS_ENABLED',
+    'MIO_PERSONAL_LIBRARY_ENABLED',
+    'MIO_ADMIN_ENABLED',
+  ])
+    delete process.env[key];
   process.env.MIO_MATERIALS_ENABLED = 'true';
   process.env.MIO_AUTH_RATE_LIMIT_BACKEND = 'database';
   process.env.MIO_AUTH_BASE_URL = 'http://localhost:4320';

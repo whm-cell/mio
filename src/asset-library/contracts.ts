@@ -76,5 +76,10 @@ export interface AssetPreview {
   readonly expiresIn: 300;
 }
 export type AssetLibraryErrorCode =
-  'HISTORY_NOT_FOUND' | 'HISTORY_NOT_ACTIVE' | 'IDEMPOTENCY_CONFLICT' | 'ASSET_NOT_FOUND';
+  | 'HISTORY_NOT_FOUND'
+  | 'HISTORY_NOT_ACTIVE'
+  | 'IDEMPOTENCY_CONFLICT'
+  | 'ASSET_NOT_FOUND'
+  | 'IMPORT_INVALID'
+  | 'IMPORT_TOO_LARGE';
 export class AssetLibraryError extends HttpError<AssetLibraryErrorCode> {}

@@ -32,7 +32,7 @@ import { createHash } from 'node:crypto';
 
 /** Real plugin, auth, media PostgreSQL and HTTP; COS/provider transports are counted substitutes. */
 export async function dramaFixture(
-  options: { dialogue?: boolean; images?: boolean; materials?: boolean } = {},
+  options: { dialogue?: boolean; images?: boolean; materials?: boolean; imports?: boolean } = {},
 ) {
   const database = await authDatabase();
   const pool = new Pool({ connectionString: database.url });
@@ -53,8 +53,9 @@ export async function dramaFixture(
   let plugin: ReturnType<Context['plugin']> | undefined;
   let images: Generations.GenerationService | undefined;
   const objects = {
-    uploadUrl: vi.fn(() => {
-      throw new Error('unexpected upload');
+    uploadUrl: vi.fn((key: string) => {
+      if (!options.imports) throw new Error('unexpected upload');
+      return 'https://cos.invalid/' + key + '?upload';
     }),
     originalUrl: vi.fn((key: string) => `https://cos.invalid/${key}?inline`),
     downloadUrl: vi.fn((key: string) => `https://cos.invalid/${key}?attachment`),
@@ -62,6 +63,13 @@ export async function dramaFixture(
       const object = stored.get(key);
       if (object === undefined) throw new Error('unexpected object read');
       return { size: object.bytes.length, etag: object.etag, sha256: object.sha256 };
+    }),
+    readMedia: vi.fn(async (key: string, etag: string, size: number, signal: AbortSignal) => {
+      signal.throwIfAborted();
+      const object = stored.get(key);
+      if (!options.imports || !object || object.etag !== etag || object.bytes.length !== size)
+        throw new Error('unexpected import read');
+      return object.bytes;
     }),
     readImage: vi.fn(async (key: string) => {
       const object = stored.get(key);
@@ -77,8 +85,11 @@ export async function dramaFixture(
       stored.set(key, { bytes, etag, sha256 });
       return { key, sizeBytes: bytes.length, sha256, etag, contentType: `image/${format}` };
     }),
-    copy: vi.fn(async () => {
-      throw new Error('unexpected physical copy');
+    copy: vi.fn(async (source: string, target: string, etag: string) => {
+      const object = stored.get(source);
+      if (!options.imports || !object || object.etag !== etag)
+        throw new Error('unexpected physical copy');
+      stored.set(target, object);
     }),
     delete: vi.fn(async () => {}),
     archiveAccountDeletion: vi.fn(async () => {}),
@@ -241,6 +252,36 @@ export async function dramaFixture(
     };
     const owner = await register(),
       other = await register();
+    async function uploadOriginal(
+      filename: string,
+      contentType: string,
+      bytes: Buffer,
+      actor = owner,
+      complete = true,
+    ) {
+      const signed = await api(
+        '/api/v1/assets/uploads',
+        { filename, contentType, size: bytes.length },
+        actor.cookie,
+      );
+      expect(signed.status, await signed.clone().text()).toBe(201);
+      const { assetId, uploadUrl } = (await signed.json()) as {
+        assetId: string;
+        uploadUrl: string;
+      };
+      if (complete) {
+        const key = new URL(uploadUrl).pathname.slice(1);
+        stored.set(key, {
+          bytes,
+          etag: randomUUID(),
+          sha256: createHash('sha256').update(bytes).digest('hex'),
+        });
+        const response = await api('/api/v1/assets/' + assetId + '/complete', {}, actor.cookie);
+        expect(response.status, await response.clone().text()).toBe(200);
+        expect(await response.json()).toMatchObject({ assetId, status: 'ready' });
+      }
+      return assetId;
+    }
     async function asset(ownerId = owner.userId, state = 'ready') {
       const id = randomUUID();
       await pool.query(
@@ -398,6 +439,7 @@ export async function dramaFixture(
       other,
       register,
       asset,
+      uploadOriginal,
       history,
       close,
       async pauseCopies() {

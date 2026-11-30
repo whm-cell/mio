@@ -1,3 +1,4 @@
+import type { PoolClient } from 'pg';
 import { createId } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { DramaError } from './contracts.ts';
@@ -9,11 +10,73 @@ import { ScriptWorkspace } from './script-workspace.ts';
 import type { StructureRow } from './script-contracts.ts';
 import { snapshotSubjects, restoreSubjects } from './subject-copy.ts';
 import type { SubjectCopySnapshot } from './subject-copy.ts';
+import { copyScriptSources, scriptSourcesQuery } from './script-sources.ts';
+import type { ScriptSource } from './script-sources.ts';
+import { copyStoryboards, snapshotStoryboards } from './import-storyboard.ts';
+import type { StoryboardCopySnapshot } from './import-storyboard.ts';
 import {
   businessAssetReferences,
   businessHolderType,
   replaceAssetHolders,
 } from '../asset-library/references.ts';
+
+interface ImportCopySnapshot {
+  readonly sources: readonly ScriptSource[];
+  readonly storyboard: StoryboardCopySnapshot;
+}
+
+async function importCopy(
+  client: PoolClient,
+  ownerId: string,
+  projectId: string,
+  episodeIds: ReadonlyMap<string, string>,
+  references: CopySnapshot['references'],
+) {
+  const originalSources = (
+    await client.query<ScriptSource>(
+      `${scriptSourcesQuery} WHERE s.project_id=$1 ORDER BY s.import_order`,
+      [projectId],
+    )
+  ).rows;
+  const sourceIds = new Map(originalSources.map(({ id }) => [id, createId()]));
+  const sources = originalSources.map((source) => ({ ...source, id: sourceIds.get(source.id)! }));
+  const original = await snapshotStoryboards(client, ownerId, projectId);
+  const setIds = new Map(original.sets.map(({ id }) => [id, createId()]));
+  const shotIds = new Map(original.shots.map(({ id }) => [id, createId()]));
+  const episodesWithStoryboards = new Set(original.sets.map((set) => set.episodeId));
+  const storyboard: StoryboardCopySnapshot = {
+    sets: original.sets.map((set) => ({
+      id: setIds.get(set.id)!,
+      episodeId: episodeIds.get(set.episodeId)!,
+      sourceId: set.sourceId === null ? null : sourceIds.get(set.sourceId)!,
+      version: 1,
+    })),
+    shots: original.shots.map((shot) => ({
+      ...shot,
+      id: shotIds.get(shot.id)!,
+      setId: setIds.get(shot.setId)!,
+    })),
+  };
+  const copiedReferences = references.flatMap((reference) => {
+    const [scope, id, kind, position] = reference.positionId.split('/');
+    if (scope === 'subject' || (scope === 'source' && id && sourceIds.has(id))) return [];
+    if (scope !== 'episode' || !id) return [reference];
+    const parts = reference.positionId.split('/');
+    parts[1] = episodeIds.get(id)!;
+    if (
+      episodesWithStoryboards.has(id) &&
+      ['shot-candidate', 'creation-form', 'shot-audio'].includes(kind ?? '')
+    ) {
+      const target = position === undefined ? undefined : shotIds.get(position);
+      if (target === undefined) return [];
+      parts[3] = target;
+    }
+    return [{ ...reference, positionId: parts.join('/') }];
+  });
+  for (const source of sources)
+    copiedReferences.push({ positionId: `source/${source.id}`, assetId: source.assetId });
+  return { imports: { sources, storyboard } satisfies ImportCopySnapshot, copiedReferences };
+}
 
 const operationColumns = `id,project_id AS "projectId",state,error_code AS "errorCode"`;
 
@@ -44,13 +107,13 @@ export class CopyStore {
           id: projectId,
         });
         const subjects = await snapshotSubjects(client, projectId, targetId, episodeIds);
-        const copiedReferences = references
-          .filter((reference) => !reference.positionId.startsWith('subject/'))
-          .map((reference) => {
-            const parts = reference.positionId.split('/');
-            if (parts[0] === 'episode') parts[1] = episodeIds.get(parts[1]!)!;
-            return { ...reference, positionId: parts.join('/') };
-          });
+        const { imports, copiedReferences } = await importCopy(
+          client,
+          ownerId,
+          projectId,
+          episodeIds,
+          references,
+        );
         for (const candidate of subjects.candidates)
           copiedReferences.push({
             positionId: `subject/${candidate.subjectId}`,
@@ -64,9 +127,11 @@ export class CopyStore {
         const snapshot: CopySnapshot & {
           readonly structure: StructureRow | null;
           readonly subjects: SubjectCopySnapshot;
+          readonly imports: ImportCopySnapshot;
         } = {
           structure,
           subjects,
+          imports,
           project: { ...project, id: targetId, name: input.name ?? project.name },
           workspace,
           episodes: episodes.map((episode) => ({
@@ -131,6 +196,7 @@ export class CopyStore {
             snapshot: CopySnapshot & {
               readonly structure?: StructureRow | null;
               readonly subjects?: SubjectCopySnapshot;
+              readonly imports?: ImportCopySnapshot;
             };
             sourceId: string;
           }
@@ -196,6 +262,10 @@ export class CopyStore {
         FROM jsonb_to_recordset($3::jsonb) AS e(id uuid,"episodeNumber" integer,title text,summary text,text text,"itemId" uuid,status text)`,
           [ownerId, row.projectId, JSON.stringify(snapshot.episodes)],
         );
+      if (snapshot.imports !== undefined) {
+        await copyScriptSources(client, ownerId, row.projectId, snapshot.imports.sources);
+        await copyStoryboards(client, ownerId, row.projectId, snapshot.imports.storyboard);
+      }
       if (snapshot.subjects !== undefined)
         await restoreSubjects(client, ownerId, row.projectId, snapshot.subjects);
       await client.query(

@@ -18,6 +18,7 @@ import type {
   StylePatch,
 } from './contracts.ts';
 import type { DramaService } from './service.ts';
+import type { ScriptImportInput } from './script-imports.ts';
 import type {
   AdoptionInput,
   PublishInput,
@@ -186,6 +187,10 @@ function scriptInput(body: Record<string, unknown>): ScriptInput {
     baseRevision: revision(body.baseRevision),
     text: scriptText(body.text),
   };
+}
+function importInput(body: Record<string, unknown>): ScriptImportInput {
+  keys(body, ['requestId', 'baseRevision', 'assetId']);
+  return { ...revisionInput(body), assetId: uuid(body.assetId) };
 }
 function revisionInput(body: Record<string, unknown>): RevisionInput {
   return { requestId: uuid(body.requestId), baseRevision: revision(body.baseRevision) };
@@ -631,6 +636,8 @@ type Kind =
   | 'operation'
   | 'workspace'
   | 'workspace-text'
+  | 'script-sources'
+  | 'storyboard-imports'
   | 'confirm'
   | 'structure'
   | 'resplit'
@@ -708,7 +715,7 @@ function route(path: string): Route | undefined {
     };
   }
   const nested = path.match(
-    /^\/api\/v1\/drama-projects\/([^/]+)\/(script(?:\/.*)?|tasks\/([^/]+))$/,
+    /^\/api\/v1\/drama-projects\/([^/]+)\/(script(?:\/.*)?|storyboard-imports|tasks\/([^/]+))$/,
   );
   if (nested?.[1] && isUuidV4(nested[1])) {
     const id = nested[1];
@@ -718,6 +725,8 @@ function route(path: string): Route | undefined {
     const routes: Readonly<Record<string, { kind: Kind; methods: readonly string[] }>> = {
       script: { kind: 'workspace', methods: ['GET'] },
       'script/text': { kind: 'workspace-text', methods: ['PUT'] },
+      'script/sources': { kind: 'script-sources', methods: ['POST'] },
+      'storyboard-imports': { kind: 'storyboard-imports', methods: ['POST'] },
       'script/confirm': { kind: 'confirm', methods: ['POST'] },
       'script/structure': { kind: 'structure', methods: ['GET', 'PATCH'] },
       'script/structure/resplit': { kind: 'resplit', methods: ['POST'] },
@@ -832,6 +841,10 @@ async function dispatch(
       return service.run((store) => store.scripts.get(ownerId, id));
     case 'workspace-text':
       return service.run((store) => store.scripts.text(ownerId, id, scriptInput(body)));
+    case 'script-sources':
+      return service.importScript(ownerId, id, 'upload', importInput(body));
+    case 'storyboard-imports':
+      return service.importScript(ownerId, id, 'xlsx_import', importInput(body));
     case 'confirm':
       return service.createTask(actor, id, 'script_confirm', null, taskInput(body));
     case 'resplit':

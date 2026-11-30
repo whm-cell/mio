@@ -1137,6 +1137,23 @@ it('allows only the explicit service migration config edge and isolates auth pac
   expect((await check(root)).output).toContain('AUTH_ADAPTER');
 });
 
+it('allows PostgreSQL types at reviewed import persistence boundaries and keeps parser files independent', async () => {
+  const postgresType = "export type { PoolClient } from 'pg';";
+  const root = await fixture({
+    'src/asset-library/project-files.ts': postgresType,
+    'src/drama/copies.ts': postgresType,
+    'src/drama/import-storyboard.ts': postgresType,
+    'src/drama/script-sources.ts': postgresType,
+    'src/drama/imports/index.ts': 'export {};',
+  });
+  const allowed = await check(root);
+  expect(allowed.status, allowed.output).toBe(0);
+  await writeFile(join(root, 'src/drama/imports/index.ts'), postgresType);
+  const denied = await check(root);
+  expect(denied.status, denied.output).toBe(1);
+  expect(denied.output).toContain('AUTH_ADAPTER src/drama/imports/index.ts');
+});
+
 it.each([
   ['src/http-request.ts', 'HTTP_REQUEST_DEPENDENCY'],
   ['src/http-response.ts', 'HTTP_RESPONSE_DEPENDENCY'],

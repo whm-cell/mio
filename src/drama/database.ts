@@ -28,6 +28,23 @@ export class DramaDatabase {
     });
   }
 
+  async replayed<T>(
+    client: Pick<PoolClient, 'query'>,
+    ownerId: string,
+    scope: string,
+    requestId: string,
+    input: unknown,
+  ): Promise<T | undefined> {
+    const prior = (
+      await client.query<{ same: boolean; response: T }>(
+        `SELECT input=$4::jsonb AS same,response FROM mio_drama_requests WHERE owner_id=$1 AND scope=$2 AND request_id=$3`,
+        [ownerId, scope, requestId, JSON.stringify(input)],
+      )
+    ).rows[0];
+    if (prior && !prior.same) throw new DramaError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
+    return prior?.response;
+  }
+
   async replay<T>(
     client: PoolClient,
     ownerId: string,
@@ -36,16 +53,8 @@ export class DramaDatabase {
     input: unknown,
     run: () => Promise<T>,
   ): Promise<T> {
-    const prior = (
-      await client.query<{ same: boolean; response: T }>(
-        `SELECT input=$4::jsonb AS same,response FROM mio_drama_requests WHERE owner_id=$1 AND scope=$2 AND request_id=$3`,
-        [ownerId, scope, requestId, JSON.stringify(input)],
-      )
-    ).rows[0];
-    if (prior) {
-      if (!prior.same) throw new DramaError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
-      return prior.response;
-    }
+    const prior = await this.replayed<T>(client, ownerId, scope, requestId, input);
+    if (prior !== undefined) return prior;
     const response = await run();
     await client.query(
       'INSERT INTO mio_drama_requests(owner_id,scope,request_id,input,response) VALUES($1,$2,$3,$4,$5)',

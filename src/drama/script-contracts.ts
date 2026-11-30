@@ -88,7 +88,15 @@ export interface TaskRow {
 export interface ScriptRevision {
   readonly id: string;
   readonly revision: number;
-  readonly source: 'manual' | 'dialogue' | 'confirm' | 'publish';
+  readonly source:
+    | 'manual'
+    | 'upload'
+    | 'xlsx_import'
+    | 'dialogue'
+    | 'confirm'
+    | 'publish'
+    | 'episode_snapshot'
+    | 'migration';
   readonly text: string;
   readonly stage: WorkspaceRow['stage'];
   readonly structure: ScriptStructure | null;

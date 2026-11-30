@@ -6,6 +6,13 @@ import { businessHolderType } from './references.ts';
 import { HistoryStore } from './history-store.ts';
 import { PersonalLibraryStore } from '../personal-library/store.ts';
 import { PersonalUploadStore } from '../personal-library/upload-store.ts';
+import {
+  dramaExportHolderPattern,
+  dramaExportMimeType,
+  dramaSourceHolderPattern,
+  dramaSourceMimeTypes,
+  loadDramaImportFile,
+} from './project-files.ts';
 
 const log = createLogger('app', 'asset-library');
 export interface ResolvableAsset {
@@ -71,20 +78,38 @@ export class AssetLibraryStore {
        ) h ON true LEFT JOIN mio_personal_uploads u ON u.asset_id=a.id AND u.owner_id=a.owner_id
        LEFT JOIN mio_personal_items p ON p.id=u.library_item_id AND p.owner_id=u.owner_id
        WHERE a.owner_id=$1 AND a.id=ANY($2::uuid[]) AND a.state='ready' AND a.raw_key IS NOT NULL
-         AND a.content_type ~* '^(image|video|audio)/'
          AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
            AND gc.state IN ('pending','deleting','deleted'))
          AND CASE WHEN $3::text IS NOT NULL THEN EXISTS(
            SELECT 1 FROM mio_asset_holders r WHERE r.owner_id=a.owner_id AND r.asset_id=a.id AND r.holder_type=$3
-         ) ELSE (EXISTS(SELECT 1 FROM mio_asset_history visible WHERE visible.owner_id=a.owner_id
+             AND (a.content_type ~* '^(image|video|audio)/'
+               OR ($4::boolean AND (
+                 (lower(a.content_type)=ANY($5::text[]) AND r.holder_id ~ $6)
+                 OR (lower(a.content_type)=$7 AND r.holder_id ~ $8)
+               )))
+         ) ELSE a.content_type ~* '^(image|video|audio)/'
+           AND (EXISTS(SELECT 1 FROM mio_asset_history visible WHERE visible.owner_id=a.owner_id
            AND visible.asset_id=a.id AND visible.state='active')
            OR EXISTS(SELECT 1 FROM mio_personal_items item
              JOIN mio_asset_holders library ON library.owner_id=item.owner_id AND library.asset_id=item.asset_id
                AND library.holder_type='personal_item' AND library.holder_id=item.id::text
              WHERE item.owner_id=a.owner_id AND item.asset_id=a.id AND item.state='active') ${materialAccess}) END`,
-      [ownerId, input.assetIds, input.context === null ? null : businessHolderType(input.context)],
+      [
+        ownerId,
+        input.assetIds,
+        input.context === null ? null : businessHolderType(input.context),
+        input.context?.type === 'drama_project',
+        dramaSourceMimeTypes,
+        dramaSourceHolderPattern,
+        dramaExportMimeType,
+        dramaExportHolderPattern,
+      ],
     );
     return rows;
+  }
+
+  dramaImportFile(ownerId: string, projectId: string, assetId: string) {
+    return loadDramaImportFile(this.pool, ownerId, projectId, assetId);
   }
 
   async resolveMaterials(ownerId: string, ids: readonly string[]): Promise<ResolvableMaterial[]> {

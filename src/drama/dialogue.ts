@@ -2,6 +2,7 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { ConversationService } from '../conversations/service.ts';
 import type { Principal } from '../conversations/contracts.ts';
 import { loadConversationProjectContext } from '../conversations/project-context.ts';
+import { transaction } from '../generations/transaction.ts';
 import type {
   ConversationProjectContextResolver,
   ConversationProjectSnapshot,
@@ -23,6 +24,14 @@ function snapshot(
   subjects: readonly StructureSubject[],
 ): ConversationProjectSnapshot {
   const data = structure?.data ?? null;
+  const published = structure?.publishedData?.items;
+  const matchesPublished =
+    data !== null &&
+    published?.length === data.items.length &&
+    data.items.every((item, index) => item.itemId === published[index]?.itemId);
+  const formalNumbers = matchesPublished
+    ? new Map(episodes.map(({ itemId, episodeNumber }) => [itemId, episodeNumber]))
+    : undefined;
   return {
     scriptSummary: JSON.stringify({
       scriptDesign: data?.scriptDesign ?? '',
@@ -36,7 +45,7 @@ function snapshot(
             }))
           : data.items.map(({ itemId, title, summary }, index) => ({
               itemId,
-              episodeNumber: index + 1,
+              episodeNumber: formalNumbers?.get(itemId) ?? index + 1,
               title,
               summary,
             })),
@@ -59,35 +68,42 @@ export class DramaDialogue {
     this.workspace = workspace;
   }
 
-  readonly resolveContext: ConversationProjectContextResolver = async ({
+  readonly resolveContext: ConversationProjectContextResolver = ({
     ownerId,
     conversationId,
+    signal,
   }) => {
     const { db } = this.workspace;
-    const linked = (
-      await db.pool.query<{ projectId: string }>(
-        `SELECT project_id AS "projectId" FROM mio_drama_script_workspaces WHERE owner_id=$1 AND conversation_id=$2`,
-        [ownerId, conversationId],
-      )
-    ).rows[0];
-    if (!linked) return null;
-    const [project, structure, episodes, subjects] = await Promise.all([
-      db.project(db.pool, ownerId, linked.projectId),
-      this.workspace.structure(db.pool, linked.projectId),
-      db.pool.query<EpisodeRow>(
-        `SELECT ${episodeColumns} FROM mio_drama_episodes WHERE project_id=$1 ORDER BY episode_number,id`,
-        [linked.projectId],
-      ),
-      db.pool.query<StructureSubject>(
-        'SELECT kind,name,description FROM mio_drama_subjects WHERE project_id=$1 ORDER BY kind,name,id',
-        [linked.projectId],
-      ),
-    ]);
-    return {
-      ownerId,
-      conversationId,
-      snapshot: snapshot(project, structure, episodes.rows, subjects.rows),
-    };
+    return transaction(
+      db.pool,
+      async (client) => {
+        // An import changes the published structure and formal number mapping together.
+        await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+        const linked = (
+          await client.query<{ projectId: string }>(
+            `SELECT project_id AS "projectId" FROM mio_drama_script_workspaces WHERE owner_id=$1 AND conversation_id=$2`,
+            [ownerId, conversationId],
+          )
+        ).rows[0];
+        if (!linked) return null;
+        const project = await db.project(client, ownerId, linked.projectId);
+        const structure = await this.workspace.structure(client, linked.projectId);
+        const episodes = await client.query<EpisodeRow>(
+          `SELECT ${episodeColumns} FROM mio_drama_episodes WHERE project_id=$1 ORDER BY episode_number,id`,
+          [linked.projectId],
+        );
+        const subjects = await client.query<StructureSubject>(
+          'SELECT kind,name,description FROM mio_drama_subjects WHERE project_id=$1 ORDER BY kind,name,id',
+          [linked.projectId],
+        );
+        return {
+          ownerId,
+          conversationId,
+          snapshot: snapshot(project, structure, episodes.rows, subjects.rows),
+        };
+      },
+      signal,
+    );
   };
 
   bind(actor: Principal, projectId: string, conversations: DramaConversations, modelRef?: string) {

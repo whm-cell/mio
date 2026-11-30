@@ -5,6 +5,7 @@ export function deleteDramaAccount(store: AccountDomainStore, ownerId: string) {
   return store.batch(ownerId, 'drama', async (client) => {
     for (const table of [
       'mio_drama_tasks',
+      'mio_drama_shots',
       'mio_drama_script_revisions',
       'mio_drama_structures',
       'mio_drama_operations',
@@ -31,9 +32,24 @@ export function deleteDramaAccount(store: AccountDomainStore, ownerId: string) {
       [ownerId],
     );
     await client.query(
+      `DELETE FROM mio_drama_storyboard_sets WHERE id IN (
+      SELECT v.id FROM mio_drama_storyboard_sets v WHERE v.owner_id=$1
+        AND NOT EXISTS(SELECT 1 FROM mio_drama_shots s WHERE s.set_id=v.id)
+      ORDER BY v.id LIMIT 100)`,
+      [ownerId],
+    );
+    await client.query(
+      `DELETE FROM mio_drama_script_sources WHERE id IN (
+      SELECT s.id FROM mio_drama_script_sources s WHERE s.owner_id=$1
+        AND NOT EXISTS(SELECT 1 FROM mio_drama_storyboard_sets v WHERE v.source_id=s.id)
+      ORDER BY s.id LIMIT 100)`,
+      [ownerId],
+    );
+    await client.query(
       `DELETE FROM mio_drama_episodes WHERE id IN (
       SELECT e.id FROM mio_drama_episodes e WHERE e.owner_id=$1
         AND NOT EXISTS(SELECT 1 FROM mio_drama_episode_subjects s WHERE s.episode_id=e.id)
+        AND NOT EXISTS(SELECT 1 FROM mio_drama_storyboard_sets v WHERE v.episode_id=e.id)
       ORDER BY e.id LIMIT 100)`,
       [ownerId],
     );
@@ -43,6 +59,7 @@ export function deleteDramaAccount(store: AccountDomainStore, ownerId: string) {
         AND NOT EXISTS(SELECT 1 FROM mio_drama_operations o WHERE o.source_project_id=p.id)
         AND NOT EXISTS(SELECT 1 FROM mio_drama_tasks t WHERE t.project_id=p.id)
         AND NOT EXISTS(SELECT 1 FROM mio_drama_script_revisions r WHERE r.project_id=p.id)
+        AND NOT EXISTS(SELECT 1 FROM mio_drama_script_sources s WHERE s.project_id=p.id)
         AND NOT EXISTS(SELECT 1 FROM mio_drama_structures s WHERE s.project_id=p.id)
         AND NOT EXISTS(SELECT 1 FROM mio_drama_subjects s WHERE s.project_id=p.id)
         AND NOT EXISTS(SELECT 1 FROM mio_drama_episodes e WHERE e.project_id=p.id)
@@ -55,6 +72,9 @@ export function deleteDramaAccount(store: AccountDomainStore, ownerId: string) {
         `SELECT (
       (SELECT count(*) FROM mio_drama_tasks WHERE owner_id=$1)+
       (SELECT count(*) FROM mio_drama_script_revisions WHERE owner_id=$1)+
+      (SELECT count(*) FROM mio_drama_script_sources WHERE owner_id=$1)+
+      (SELECT count(*) FROM mio_drama_storyboard_sets WHERE owner_id=$1)+
+      (SELECT count(*) FROM mio_drama_shots WHERE owner_id=$1)+
       (SELECT count(*) FROM mio_drama_structures WHERE owner_id=$1)+
       (SELECT count(*) FROM mio_drama_operations WHERE owner_id=$1)+
       (SELECT count(*) FROM mio_drama_requests WHERE owner_id=$1)+

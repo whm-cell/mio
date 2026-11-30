@@ -1,8 +1,16 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { DramaError } from './contracts.ts';
-import type { ScriptInput } from './contracts.ts';
-import type { RevisionInput, RestoreInput, StructurePatch } from './script-contracts.ts';
-import { editable } from './script-workspace.ts';
+import type { ScriptInput, WorkspaceRow } from './contracts.ts';
+import { workspaceColumns } from './database.ts';
+import { scriptSourcesQuery } from './script-sources.ts';
+import type { ScriptSource } from './script-sources.ts';
+import type {
+  RevisionInput,
+  RestoreInput,
+  StructurePatch,
+  StructureRow,
+} from './script-contracts.ts';
+import { editable, structureColumns } from './script-workspace.ts';
 import type { ScriptWorkspace } from './script-workspace.ts';
 import { publishStructure } from './script-publish.ts';
 import type { PublishInput } from './script-contracts.ts';
@@ -16,16 +24,29 @@ export class ScriptStore {
 
   async get(ownerId: string, projectId: string) {
     const { db } = this.workspace;
-    await db.project(db.pool, ownerId, projectId);
-    const [workspace, structure, tasks] = await Promise.all([
-      db.workspace(db.pool, projectId),
-      this.workspace.structure(db.pool, projectId),
-      db.pool.query<{ id: string; state: string }>(
-        `SELECT id,state FROM mio_drama_tasks WHERE project_id=$1 AND state IN ('pending','running') ORDER BY created_at,id`,
-        [projectId],
-      ),
-    ]);
-    return { ...workspace, structure, sources: [], activeTasks: tasks.rows };
+    const workspace = (
+      await db.pool.query<
+        WorkspaceRow & {
+          structure: StructureRow | null;
+          sources: readonly ScriptSource[];
+          activeTasks: readonly { id: string; state: string }[];
+        }
+      >(
+        `SELECT ${workspaceColumns},
+          (SELECT row_to_json(structure) FROM (
+            SELECT ${structureColumns} FROM mio_drama_structures WHERE project_id=w.project_id
+          ) structure) AS structure,
+          COALESCE((SELECT jsonb_agg(source) FROM (
+            ${scriptSourcesQuery} WHERE s.project_id=w.project_id ORDER BY s.import_order DESC LIMIT 1
+          ) source),'[]') AS sources,
+          COALESCE((SELECT jsonb_agg(jsonb_build_object('id',id,'state',state) ORDER BY created_at,id)
+            FROM mio_drama_tasks WHERE project_id=w.project_id AND state IN ('pending','running')),'[]') AS "activeTasks"
+        FROM mio_drama_script_workspaces w WHERE owner_id=$1 AND project_id=$2`,
+        [ownerId, projectId],
+      )
+    ).rows[0];
+    if (!workspace) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'PROJECT_NOT_FOUND');
+    return workspace;
   }
 
   text(ownerId: string, projectId: string, input: ScriptInput) {

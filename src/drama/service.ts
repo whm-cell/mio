@@ -19,6 +19,8 @@ import type {
   CandidateEditInput,
 } from './subject-contracts.ts';
 import type { AssetLibraryService } from '../asset-library/service.ts';
+import type { DramaImportKind } from '../asset-library/project-files.ts';
+import type { ScriptImportInput } from './script-imports.ts';
 import type { HistoryQuery } from '../asset-library/contracts.ts';
 
 /** Tracks admitted local work so plugin retirement never closes its pool under a request. */
@@ -27,7 +29,8 @@ export interface DramaPorts {
   readonly providers?: DramaProviders;
   readonly conversations?: () => DramaConversations | undefined;
   readonly images?: () => DramaImages | undefined;
-  readonly library?: () => Pick<AssetLibraryService, 'contextHistory'> | undefined;
+  readonly library?: () =>
+    Pick<AssetLibraryService, 'contextHistory' | 'readDramaImport'> | undefined;
 }
 
 export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
@@ -130,6 +133,19 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
       if (ports.images?.() === undefined)
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
       return run((current) => current.subjectImages.edit(actor.userId, id, input));
+    },
+    importScript(
+      ownerId: string,
+      projectId: string,
+      kind: DramaImportKind,
+      input: ScriptImportInput,
+    ) {
+      const library = ports.library?.();
+      if (library === undefined)
+        throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_LIBRARY_UNAVAILABLE');
+      return run((current) =>
+        current.scriptImports.run(ownerId, projectId, input, kind, library.readDramaImport),
+      );
     },
     subjectHistory(actor: ProviderPrincipal, id: string, query: HistoryQuery) {
       const library = ports.library?.();

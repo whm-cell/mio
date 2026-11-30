@@ -1,0 +1,759 @@
+import { randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { dramaFixture } from './fixture.ts';
+import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
+import { accountClosureTables } from '../../src/account-deletion/domain-schema.ts';
+import { releaseDeletedAccountHolds } from '../../src/assets/account-deletion.ts';
+import { deleteDramaAccount } from '../../src/drama/account-deletion.ts';
+import type { OperationRow, ProjectRow, WorkspaceRow } from '../../src/drama/contracts.ts';
+import type {
+  StructurePromptInput,
+  StructureRow,
+  TaskRow,
+} from '../../src/drama/script-contracts.ts';
+import { syncDramaReferences } from '../../src/drama/references.ts';
+import { transaction } from '../../src/generations/transaction.ts';
+import {
+  storyboardHeaders,
+  storyboardShotRow,
+  storyboardWorkbook,
+} from './import-formats-fixture.ts';
+
+let f: Awaited<ReturnType<typeof dramaFixture>>;
+beforeAll(async () => {
+  f = await dramaFixture({ imports: true, dialogue: true });
+}, 45_000);
+afterAll(async () => {
+  await f?.close();
+});
+
+const call = (path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST') =>
+  f.api(path, body, f.owner.cookie, method);
+
+async function json<T>(response: Response, status = 200): Promise<T> {
+  expect(response.status, await response.clone().text()).toBe(status);
+  return response.json() as Promise<T>;
+}
+
+async function project(name = '导入项目', actor = f.owner) {
+  const row = await json<ProjectRow>(
+    await f.api(
+      '/api/v1/drama-projects',
+      {
+        requestId: randomUUID(),
+        name,
+        aspectRatio: '16:9',
+        creationMode: 'dialogue',
+        visualStyle: '水彩',
+      },
+      actor.cookie,
+    ),
+    201,
+  );
+  return { ...row, path: '/api/v1/drama-projects/' + row.id };
+}
+
+type Source = {
+  id: string;
+  assetId: string;
+  kind: 'upload' | 'xlsx_import';
+  filename: string;
+  summary: { textBytes: number } | { episodeCount: number; shotCount: number };
+};
+type Workspace = WorkspaceRow & { sources: Source[] };
+type UploadedScript = WorkspaceRow & { source: Source };
+
+it('imports an ordinary direct upload through HTTP exactly once and scopes source download to its project', async () => {
+  const p = await project();
+  const sibling = await project('另一项目');
+  const route = p.path + '/script/sources';
+  const assetId = await f.uploadOriginal('序章.txt', 'text/plain', Buffer.from('第一场：雨夜'));
+  const input = { requestId: randomUUID(), baseRevision: 1, assetId };
+  const resolve = (context: Record<string, string> = {}, cookie = f.owner.cookie) =>
+    f.api('/api/v1/assets/resolve', { assetIds: [assetId], ...context }, cookie);
+  const unavailable = { assets: [{ assetId, available: false }], materials: [] };
+  expect(await json(await resolve({ dramaProjectId: p.id }))).toEqual(unavailable);
+  expect(await json(await f.api(route, input, f.other.cookie), 404)).toMatchObject({
+    error: { code: 'PROJECT_NOT_FOUND' },
+  });
+  const foreign = await f.uploadOriginal(
+    '别人的.txt',
+    'text/plain',
+    Buffer.from('private'),
+    f.other,
+  );
+  expect(await json(await call(route, { ...input, assetId: foreign }), 404)).toMatchObject({
+    error: { code: 'ASSET_NOT_FOUND' },
+  });
+  expect(await json(await call(route, { ...input, filename: 'forged.txt' }), 400)).toMatchObject({
+    error: { code: 'BODY_INVALID' },
+  });
+  expect(f.objects.readMedia).not.toHaveBeenCalled();
+  const saved = await json<UploadedScript>(await call(route, input), 201);
+  expect(saved).toMatchObject({
+    stage: 'draft',
+    revision: 2,
+    text: '第一场：雨夜',
+    source: {
+      assetId,
+      kind: 'upload',
+      filename: '序章.txt',
+      summary: { textBytes: Buffer.byteLength('第一场：雨夜') },
+    },
+  });
+  expect(await json(await call(route, input), 201)).toEqual(saved);
+  expect(await json(await call(route, { ...input, assetId: foreign }), 409)).toMatchObject({
+    error: { code: 'REQUEST_CONFLICT' },
+  });
+  expect(await json(await call(route, { ...input, requestId: randomUUID() }), 409)).toMatchObject({
+    error: { code: 'REVISION_CONFLICT' },
+  });
+  expect(
+    await json(
+      await call(sibling.path + '/script/sources', { ...input, requestId: randomUUID() }),
+      404,
+    ),
+  ).toMatchObject({ error: { code: 'ASSET_NOT_FOUND' } });
+  expect(f.objects.readMedia).toHaveBeenCalledTimes(1);
+  expect(f.objects.readMedia.mock.calls[0]).toEqual([
+    expect.stringMatching(new RegExp('/' + assetId + '/')),
+    expect.any(String),
+    Buffer.byteLength('第一场：雨夜'),
+    expect.any(AbortSignal),
+  ]);
+  expect((await json<Workspace>(await call(p.path + '/script'))).sources).toEqual([saved.source]);
+  expect(await json(await f.api('/api/v1/asset-history', undefined, f.owner.cookie))).toMatchObject(
+    { items: [] },
+  );
+  expect(
+    (await f.pool.query('SELECT asset_id FROM mio_personal_items WHERE asset_id=$1', [assetId]))
+      .rowCount,
+  ).toBe(0);
+  expect(
+    (
+      await f.pool.query(
+        'SELECT holder_id FROM mio_asset_holders WHERE owner_id=$1 AND holder_type=$2 AND asset_id=$3',
+        [f.owner.userId, 'drama_project:' + p.id, assetId],
+      )
+    ).rows,
+  ).toEqual([{ holder_id: 'source/' + saved.source.id }]);
+  expect(
+    (
+      await f.pool.query(
+        'SELECT source,revision,text FROM mio_drama_script_revisions WHERE project_id=$1',
+        [p.id],
+      )
+    ).rows,
+  ).toEqual([{ source: 'upload', revision: 2, text: '第一场：雨夜' }]);
+
+  expect(await json(await resolve())).toEqual(unavailable);
+  expect(await json(await resolve({ canvasId: p.id }))).toEqual(unavailable);
+  expect(await json(await resolve({ dramaProjectId: sibling.id }))).toEqual(unavailable);
+  expect(await json(await resolve({ dramaProjectId: p.id }, f.other.cookie))).toEqual(unavailable);
+  await f.pool.query(
+    `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+    VALUES($1,$2,$3,'cover'),($1,$2,$4,'source/fixture')`,
+    [f.owner.userId, assetId, 'drama_project:' + sibling.id, 'canvas:' + p.id],
+  );
+  expect(await json(await resolve({ dramaProjectId: sibling.id }))).toEqual(unavailable);
+  expect(await json(await resolve({ canvasId: p.id }))).toEqual(unavailable);
+  await f.pool.query(
+    'DELETE FROM mio_asset_holders WHERE asset_id=$1 AND holder_type=ANY($2::text[])',
+    [assetId, ['drama_project:' + sibling.id, 'canvas:' + p.id]],
+  );
+  const available = expect.objectContaining({
+    assets: [
+      expect.objectContaining({
+        assetId,
+        available: true,
+        contentType: 'text/plain',
+        downloadUrl: expect.stringMatching(new RegExp('/' + assetId + '/.*[?]attachment$')),
+      }),
+    ],
+  });
+  expect(await json(await resolve({ dramaProjectId: p.id }))).toEqual(available);
+  await json(await call(p.path, { baseRevision: 1 }, 'DELETE'));
+  expect(await json(await resolve({ dramaProjectId: p.id }))).toEqual(available);
+  expect(
+    await json(await call(route, { ...input, requestId: randomUUID(), baseRevision: 2 }), 409),
+  ).toMatchObject({ error: { code: 'PROJECT_ARCHIVED' } });
+});
+
+const xlsx = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+type ImportedWorkbook = UploadedScript & {
+  episodes: {
+    episodeId: string;
+    episodeNumber: number;
+    title: string;
+    storyboardSetId: string;
+    version: number;
+    shotCount: number;
+  }[];
+};
+
+function row(number: number, description: string, duration: string = '4s') {
+  return [number, description, ...storyboardShotRow.slice(2, 9), duration];
+}
+
+it('writes published structure, matched episodes and ordered versioned shots atomically, then copies current versions and source ownership', async () => {
+  const p = await project('多集导入');
+  const route = p.path + '/storyboard-imports';
+  const workbook = storyboardWorkbook(
+    [
+      { name: '02.相遇', rows: [storyboardHeaders, row(7, '前镜'), row(3, '后镜')] },
+      { name: '01.序章', rows: [storyboardHeaders, storyboardShotRow] },
+    ],
+    'shared',
+  );
+  const assetId = await f.uploadOriginal('分镜.xlsx', xlsx, workbook);
+  const input = { requestId: randomUUID(), baseRevision: 1, assetId };
+  const malformedAsset = await f.uploadOriginal(
+    '不合格分镜.xlsx',
+    xlsx,
+    storyboardWorkbook([
+      { name: '01.有效', rows: [storyboardHeaders, storyboardShotRow] },
+      { name: '02.无效', rows: [storyboardHeaders, row(1, '时长无效', '3s')] },
+    ]),
+  );
+  const before = await json(await call(p.path + '/script'));
+  await json(await call(route, { ...input, assetId: malformedAsset }), 400);
+  expect(await json(await call(p.path + '/script'))).toEqual(before);
+  expect(await json(await call(p.path + '/episodes'))).toEqual({ items: [] });
+
+  // Fail after sources, holds, episodes and sets have all been inserted.
+  await f.pool.query(`CREATE FUNCTION fixture_fail_shot() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN IF NEW.shot_number=3 THEN RAISE EXCEPTION 'fixture_shot_write_failed'; END IF;
+    RETURN NEW; END $$;
+    CREATE TRIGGER fixture_fail_shot BEFORE INSERT ON mio_drama_shots
+      FOR EACH ROW EXECUTE FUNCTION fixture_fail_shot()`);
+  const reads = f.objects.readMedia.mock.calls.length;
+  try {
+    expect(await json(await call(route, input), 503)).toMatchObject({
+      error: { code: 'DRAMA_UNAVAILABLE' },
+    });
+    expect(f.objects.readMedia).toHaveBeenCalledTimes(reads + 1);
+    expect(await json(await call(p.path + '/script'))).toEqual(before);
+    expect(await json(await call(p.path + '/episodes'))).toEqual({ items: [] });
+    const rows = (
+      await f.pool.query(
+        `SELECT
+          (SELECT count(*)::int FROM mio_drama_script_sources WHERE project_id=$1) AS sources,
+          (SELECT count(*)::int FROM mio_drama_script_revisions WHERE project_id=$1) AS revisions,
+          (SELECT count(*)::int FROM mio_drama_structures WHERE project_id=$1) AS structures,
+          (SELECT count(*)::int FROM mio_drama_storyboard_sets WHERE project_id=$1) AS sets,
+          (SELECT count(*)::int FROM mio_drama_shots WHERE project_id=$1) AS shots,
+          (SELECT count(*)::int FROM mio_asset_holders WHERE holder_type=$2) AS holders,
+          (SELECT count(*)::int FROM mio_drama_requests WHERE request_id=$3) AS receipts`,
+        [p.id, 'drama_project:' + p.id, input.requestId],
+      )
+    ).rows;
+    expect(rows).toEqual([
+      {
+        sources: 0,
+        revisions: 0,
+        structures: 0,
+        sets: 0,
+        shots: 0,
+        holders: 0,
+        receipts: 0,
+      },
+    ]);
+  } finally {
+    await f.pool.query('DROP TRIGGER fixture_fail_shot ON mio_drama_shots');
+    await f.pool.query('DROP FUNCTION fixture_fail_shot()');
+  }
+
+  const imported = await json<ImportedWorkbook>(await call(route, input), 201);
+  expect(imported).toMatchObject({
+    stage: 'published',
+    revision: 2,
+    text: '',
+    source: {
+      assetId,
+      kind: 'xlsx_import',
+      filename: '分镜.xlsx',
+      summary: { episodeCount: 2, shotCount: 3 },
+    },
+    episodes: [
+      { episodeNumber: 2, title: '相遇', version: 1, shotCount: 2 },
+      { episodeNumber: 1, title: '序章', version: 1, shotCount: 1 },
+    ],
+  });
+  expect(await json(await call(route, input), 201)).toEqual(imported);
+  expect(f.objects.readMedia).toHaveBeenCalledTimes(reads + 2);
+  const first = imported.episodes[0]!;
+  const second = imported.episodes[1]!;
+  const structure = await json<{
+    publishedRevision: number;
+    publishedData: { items: { itemId: string; title: string; text: string }[] };
+  }>(await call(p.path + '/script/structure'));
+  expect(structure).toMatchObject({
+    publishedRevision: 2,
+    publishedData: {
+      items: [
+        { title: '相遇', text: '前镜\n小雨：到了\n\n后镜\n小雨：到了' },
+        { title: '序章', text: '小雨站在路口\n小雨：到了' },
+      ],
+    },
+  });
+  expect(await json(await call(p.path + '/episodes'))).toMatchObject({
+    items: [
+      {
+        id: second.episodeId,
+        itemId: structure.publishedData.items[1]!.itemId,
+        status: 'storyboarded',
+      },
+      {
+        id: first.episodeId,
+        itemId: structure.publishedData.items[0]!.itemId,
+        status: 'storyboarded',
+      },
+    ],
+  });
+  const listShots = async (setId: string) =>
+    (
+      await f.pool.query(
+        `SELECT id,sort_order,shot_number,description,framing,camera_motion,angle,composition,lighting,
+        ambient_sound,dialogues,duration_seconds FROM mio_drama_shots WHERE set_id=$1 ORDER BY sort_order`,
+        [setId],
+      )
+    ).rows;
+  const originalShots = await listShots(first.storyboardSetId);
+  expect(originalShots).toMatchObject([
+    {
+      sort_order: 0,
+      shot_number: 7,
+      description: '前镜',
+      framing: '中景',
+      camera_motion: '固定机位',
+      angle: '平视拍摄',
+      composition: '中心构图',
+      lighting: '路灯',
+      ambient_sound: '风声',
+      dialogues: [{ speaker: '小雨', text: '到了' }],
+      duration_seconds: 4,
+    },
+    { sort_order: 1, shot_number: 3, description: '后镜' },
+  ]);
+  const oldShotAsset = await f.asset();
+  const activeShotAsset = await f.asset();
+  const replacement = await f.uploadOriginal(
+    '修订分镜.xlsx',
+    xlsx,
+    storyboardWorkbook([{ name: '02.新相遇', rows: [storyboardHeaders, row(9, '新版')] }]),
+  );
+  const next = await json<ImportedWorkbook>(
+    await call(route, {
+      requestId: randomUUID(),
+      assetId: replacement,
+      baseRevision: 2,
+    }),
+    201,
+  );
+  const current = next.episodes[0]!;
+  expect(current).toMatchObject({ episodeId: first.episodeId, episodeNumber: 2, version: 2 });
+  expect(next.revision).toBe(3);
+  expect((await json<Workspace>(await call(p.path + '/script'))).sources).toEqual([next.source]);
+  expect(await json(await call(p.path + '/episodes'))).toMatchObject({
+    items: [
+      { id: second.episodeId, revision: 1, status: 'storyboarded' },
+      { id: first.episodeId, revision: 2, itemId: structure.publishedData.items[0]!.itemId },
+    ],
+  });
+  expect(await listShots(first.storyboardSetId)).toEqual(originalShots);
+  const currentShots = await listShots(current.storyboardSetId);
+  await transaction(f.pool, (client) =>
+    syncDramaReferences(client, f.owner.userId, p.id, [
+      {
+        position: { kind: 'shot-candidate', id: originalShots[0]!.id, episodeId: first.episodeId },
+        assetIds: [oldShotAsset],
+      },
+      {
+        position: { kind: 'creation-form', id: currentShots[0]!.id, episodeId: first.episodeId },
+        assetIds: [activeShotAsset],
+      },
+    ]),
+  );
+  const resolve = async (id: string, assetIds: string[]) =>
+    json(await f.api('/api/v1/assets/resolve', { assetIds, dramaProjectId: id }, f.owner.cookie));
+  const copyCount = f.objects.copy.mock.calls.length;
+  const resume = await f.pauseCopies();
+  let op: OperationRow;
+  try {
+    op = await json<OperationRow>(
+      await call(p.path + '/copies', {
+        requestId: randomUUID(),
+        baseRevision: 1,
+        name: '导入副本',
+      }),
+      202,
+    );
+    const preReserved = (
+      await f.pool.query<{ assetId: string }>(
+        'SELECT asset_id AS "assetId" FROM mio_asset_holders WHERE holder_type=$1',
+        ['drama_project:' + op.projectId],
+      )
+    ).rows.map((entry) => entry.assetId);
+    expect(preReserved.sort()).toEqual([assetId, replacement, activeShotAsset].sort());
+  } finally {
+    resume();
+  }
+  await expect
+    .poll(
+      async () => (await json<OperationRow>(await call('/api/v1/drama-operations/' + op.id))).state,
+    )
+    .toBe('succeeded');
+  const target = '/api/v1/drama-projects/' + op.projectId;
+  const targetScript = await json<Workspace>(await call(target + '/script'));
+  expect(targetScript).toMatchObject({
+    stage: 'published',
+    revision: 1,
+    sources: [{ assetId: replacement, summary: next.source.summary }],
+  });
+  expect(targetScript.sources[0]?.id).not.toBe(next.source.id);
+  const copiedSets = (
+    await f.pool.query(
+      `SELECT v.id,v.episode_id,v.version,v.is_current,r.asset_id
+      FROM mio_drama_storyboard_sets v JOIN mio_drama_episodes e ON e.id=v.episode_id
+        JOIN mio_drama_script_sources r ON r.id=v.source_id
+      WHERE v.project_id=$1 ORDER BY e.episode_number`,
+      [op.projectId],
+    )
+  ).rows;
+  expect(copiedSets).toMatchObject([
+    { version: 1, is_current: true, asset_id: assetId },
+    { version: 1, is_current: true, asset_id: replacement },
+  ]);
+  const copiedShot = (await listShots(copiedSets[1]!.id))[0]!;
+  expect(copiedShot).toEqual({ ...currentShots[0], id: copiedShot.id });
+  expect(copiedShot.id).not.toBe(currentShots[0]!.id);
+  expect(copiedSets[1]!.episode_id).not.toBe(first.episodeId);
+  expect(
+    (
+      await f.pool.query(
+        'SELECT holder_id,asset_id FROM mio_asset_holders WHERE holder_type=$1 AND asset_id=$2',
+        ['drama_project:' + op.projectId, activeShotAsset],
+      )
+    ).rows,
+  ).toEqual([
+    {
+      holder_id: 'episode/' + copiedSets[1]!.episode_id + '/creation-form/' + copiedShot.id,
+      asset_id: activeShotAsset,
+    },
+  ]);
+  expect(await resolve(op.projectId, [replacement, oldShotAsset, assetId])).toMatchObject({
+    assets: [
+      { assetId: replacement, available: true, downloadUrl: expect.stringContaining('attachment') },
+      { assetId: oldShotAsset, available: false },
+      { assetId, available: true, downloadUrl: expect.stringContaining('attachment') },
+    ],
+  });
+  expect(
+    (
+      await f.pool.query('SELECT is_current FROM mio_drama_storyboard_sets WHERE id=$1', [
+        first.storyboardSetId,
+      ])
+    ).rows,
+  ).toEqual([{ is_current: false }]);
+  expect(await resolve(p.id, [oldShotAsset])).toMatchObject({
+    assets: [{ assetId: oldShotAsset, available: true }],
+  });
+  expect(f.objects.copy).toHaveBeenCalledTimes(copyCount);
+  expect(await json(await f.api('/api/v1/asset-history', undefined, f.owner.cookie))).toMatchObject(
+    {
+      items: [],
+    },
+  );
+});
+
+it('binds one unclaimed original to at most one project under concurrent admissions', async () => {
+  const first = await project('并发导入甲');
+  const second = await project('并发导入乙');
+  const assetId = await f.uploadOriginal('并发.md', 'text/markdown', Buffer.from('正文'));
+  const both = Promise.withResolvers<void>();
+  const read = f.objects.readMedia.getMockImplementation()!;
+  let entered = 0;
+  const synchronize = async (...args: Parameters<typeof read>) => {
+    if (++entered === 2) both.resolve();
+    await both.promise;
+    return read(...args);
+  };
+  f.objects.readMedia.mockImplementationOnce(synchronize).mockImplementationOnce(synchronize);
+  const responses = await Promise.all(
+    [first, second].map((item) =>
+      call(item.path + '/script/sources', {
+        requestId: randomUUID(),
+        baseRevision: 1,
+        assetId,
+      }),
+    ),
+  );
+  expect(responses.map(({ status }) => status).sort()).toEqual([201, 404]);
+  const failed = responses.find(({ status }) => status === 404)!;
+  expect(await failed.json()).toMatchObject({ error: { code: 'ASSET_NOT_FOUND' } });
+  const state = (
+    await f.pool.query('SELECT project_id FROM mio_drama_script_sources WHERE asset_id=$1', [
+      assetId,
+    ])
+  ).rows;
+  expect(state).toEqual([{ project_id: responses[0]!.status === 201 ? first.id : second.id }]);
+});
+
+it('does not read pending, mislabeled or oversized originals', async () => {
+  const p = await project('源文件限制');
+  const route = p.path + '/script/sources';
+  const pending = await f.uploadOriginal(
+    '待上传.txt',
+    'text/plain',
+    Buffer.from('pending'),
+    f.owner,
+    false,
+  );
+  const wrong = await f.uploadOriginal('错误.pdf', 'text/plain', Buffer.from('wrong MIME'));
+  const large = await f.uploadOriginal(
+    '过大.txt',
+    'text/plain',
+    Buffer.alloc(16 * 1024 * 1024 + 1),
+  );
+  const checks = [
+    [pending, 404, 'ASSET_NOT_FOUND'],
+    [wrong, 400, 'IMPORT_INVALID'],
+    [large, 413, 'IMPORT_TOO_LARGE'],
+  ] as const;
+  const heads = f.objects.head.mock.calls.length;
+  const reads = f.objects.readMedia.mock.calls.length;
+  for (const [assetId, status, code] of checks)
+    expect(
+      await json(await call(route, { requestId: randomUUID(), baseRevision: 1, assetId }), status),
+    ).toMatchObject({ error: { code } });
+  expect(f.objects.head).toHaveBeenCalledTimes(heads);
+  expect(f.objects.readMedia).toHaveBeenCalledTimes(reads);
+  expect(await json(await call(p.path + '/script'))).toMatchObject({
+    stage: 'draft',
+    revision: 1,
+    sources: [],
+  });
+});
+
+it('fences import tables and drains shots, versions and sources before releasing account holds', async () => {
+  const actor = await f.register();
+  const p = await project('导入后销户', actor);
+  const bytes = storyboardWorkbook([
+    {
+      name: '01.分镜',
+      rows: [
+        storyboardHeaders,
+        ...Array.from({ length: 105 }, (_, index) => row(index + 1, '镜头')),
+      ],
+    },
+  ]);
+  const assetId = await f.uploadOriginal('销户.xlsx', xlsx, bytes, actor);
+  const imported = await json<ImportedWorkbook>(
+    await f.api(
+      p.path + '/storyboard-imports',
+      {
+        requestId: randomUUID(),
+        baseRevision: 1,
+        assetId,
+      },
+      actor.cookie,
+    ),
+    201,
+  );
+  const store = new AccountDomainStore(f.pool);
+  await store.closeAccount(actor.userId, new Date());
+  for (const table of [
+    'mio_drama_shots',
+    'mio_drama_storyboard_sets',
+    'mio_drama_script_sources',
+  ]) {
+    expect(accountClosureTables).toContainEqual([table, 'owner_id']);
+    await expect(
+      f.pool.query(`UPDATE ${table} SET owner_id=owner_id WHERE owner_id=$1`, [actor.userId]),
+    ).rejects.toMatchObject({ message: 'ACCOUNT_DELETED' });
+  }
+  const first = await deleteDramaAccount(store, actor.userId);
+  expect(first).toEqual({ done: false, remaining: 9 });
+  expect(
+    (
+      await f.pool.query('SELECT count(*)::int AS count FROM mio_drama_shots WHERE owner_id=$1', [
+        actor.userId,
+      ])
+    ).rows,
+  ).toEqual([{ count: 5 }]);
+  expect(
+    (
+      await f.pool.query('SELECT id FROM mio_drama_script_sources WHERE owner_id=$1', [
+        actor.userId,
+      ])
+    ).rows,
+  ).toEqual([{ id: imported.source.id }]);
+  expect(await deleteDramaAccount(store, actor.userId)).toEqual({ done: true, remaining: 0 });
+  const holders = () =>
+    f.pool.query('SELECT holder_id FROM mio_asset_holders WHERE asset_id=$1 AND holder_type=$2', [
+      assetId,
+      'drama_project:' + p.id,
+    ]);
+  expect((await holders()).rows).toEqual([{ holder_id: 'source/' + imported.source.id }]);
+  expect(await releaseDeletedAccountHolds(store, actor.userId)).toEqual({
+    done: true,
+    remaining: 0,
+  });
+  expect((await holders()).rows).toEqual([]);
+  expect(
+    (await f.pool.query('SELECT owner_id FROM mio_assets WHERE id=$1', [assetId])).rows,
+  ).toEqual([{ owner_id: actor.userId }]);
+});
+
+it('uses imported formal numbers in dialogue context until the draft reorders them', async () => {
+  const p = await project('分集编号快照');
+  const chat = await f.chat();
+  const { conversationId } = await json<{ conversationId: string }>(
+    await call(p.path + '/script/dialogue', { modelRef: chat.modelRef }),
+    201,
+  );
+  const assetId = await f.uploadOriginal(
+    '跳号.xlsx',
+    xlsx,
+    storyboardWorkbook([
+      { name: '07.路口', rows: [storyboardHeaders, storyboardShotRow] },
+      { name: '02.返程', rows: [storyboardHeaders, storyboardShotRow] },
+    ]),
+  );
+  await json(
+    await call(p.path + '/storyboard-imports', {
+      requestId: randomUUID(),
+      baseRevision: 2,
+      assetId,
+    }),
+    201,
+  );
+  const structure = await json<StructureRow>(await call(p.path + '/script/structure'));
+  const [first, second] = structure.data!.items;
+  const path = '/api/v1/conversations/' + conversationId;
+  async function seeNumbers(requestId: string, expected: readonly unknown[]) {
+    f.respond('已读取项目分集');
+    await json(await call(path + '/messages', { requestId, text: '列出分集' }), 202);
+    await expect
+      .poll(
+        async () =>
+          (await json<{ status: string }>(await call(path + '/requests/' + requestId))).status,
+        { timeout: 10_000 },
+      )
+      .toBe('completed');
+    const context = await f.ctx.mioConversationProjectContext({
+      ownerId: f.owner.userId,
+      conversationId,
+      signal: new AbortController().signal,
+    });
+    expect(JSON.parse(context!.snapshot.scriptSummary!).episodes).toEqual(expected);
+    const serialized = JSON.stringify(context!.snapshot);
+    const wire = JSON.stringify(f.modelRequests.at(-1)!.body);
+    expect(wire).toContain(JSON.stringify(serialized).slice(1, -1));
+  }
+  const published = [
+    { itemId: first!.itemId, episodeNumber: 7, title: '路口', summary: '' },
+    { itemId: second!.itemId, episodeNumber: 2, title: '返程', summary: '' },
+  ];
+  await seeNumbers('imported-published', published);
+  await json(
+    await call(p.path + '/script/reopen', { requestId: randomUUID(), baseRevision: 3 }),
+    201,
+  );
+  await seeNumbers('imported-reopened', published);
+  await json(
+    await call(
+      p.path + '/script/structure',
+      {
+        requestId: randomUUID(),
+        baseRevision: 4,
+        operations: [{ op: 'reorder', itemIds: [second!.itemId, first!.itemId] }],
+      },
+      'PATCH',
+    ),
+  );
+  await seeNumbers('imported-reordered', [
+    { ...published[1], episodeNumber: 1 },
+    { ...published[0], episodeNumber: 2 },
+  ]);
+});
+
+it('reopens an imported workbook and plans through the recorded episode texts', async () => {
+  const p = await project('导入后重写');
+  const chat = await f.chat();
+  const assetId = await f.uploadOriginal(
+    '正文来源.xlsx',
+    xlsx,
+    storyboardWorkbook([
+      { name: '01.江边', rows: [storyboardHeaders, row(1, '江边的独白')] },
+      { name: '02.桥洞', rows: [storyboardHeaders, row(1, '桥下的脚步')] },
+    ]),
+  );
+  await json(
+    await call(p.path + '/storyboard-imports', {
+      requestId: randomUUID(),
+      baseRevision: 1,
+      assetId,
+    }),
+    201,
+  );
+  const path = p.path + '/script';
+  await json(await call(path + '/reopen', { requestId: randomUUID(), baseRevision: 2 }), 201);
+  const structure = await json<StructureRow>(await call(path + '/structure'));
+  const [first, second] = structure.data!.items;
+  const input = { requestId: randomUUID(), baseRevision: 3, modelRef: chat.modelRef };
+  const before = f.modelRequests.length;
+  expect(await json(await call(path + '/confirm', input), 409)).toMatchObject({
+    error: { code: 'SCRIPT_REQUIRED' },
+  });
+  expect(f.modelRequests).toHaveLength(before);
+
+  async function submit(
+    route: string,
+    action: TaskRow['action'],
+    baseRevision: number,
+    count: number,
+  ) {
+    f.respond(
+      JSON.stringify({
+        schema: 'mio.drama.structure.v1',
+        worldbuilding: '',
+        scriptDesign: '',
+        subjects: [],
+        items: Array.from({ length: count }, (_, index) => ({
+          ref: 'E0' + (index + 1),
+          title: '重写' + (index + 1),
+          summary: '',
+          text: '重写后的正文',
+        })),
+      }),
+    );
+    const task = await json<TaskRow>(
+      await call(path + route, { ...input, requestId: randomUUID(), baseRevision }),
+      202,
+    );
+    expect(task.action).toBe(action);
+    await expect
+      .poll(async () => (await json<TaskRow>(await call(p.path + '/tasks/' + task.id))).state, {
+        timeout: 10_000,
+      })
+      .toBe('succeeded');
+    return (
+      await f.pool.query<{ input: StructurePromptInput[] }>(
+        'SELECT input FROM mio_drama_tasks WHERE id=$1',
+        [task.id],
+      )
+    ).rows[0]!.input;
+  }
+
+  const regenerated = await submit(
+    '/structure/items/' + second!.itemId + '/regenerate',
+    'episode_regenerate',
+    3,
+    1,
+  );
+  expect(regenerated.map(({ text }) => text)).toEqual([second!.text]);
+  const resplit = await submit('/structure/resplit', 'script_resplit', 4, 2);
+  expect(resplit.map(({ text }) => text)).toEqual([first!.text + '\n\n重写后的正文']);
+  expect((await json<Workspace>(await call(path))).text).toBe('');
+});

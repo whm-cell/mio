@@ -85,14 +85,23 @@ export class DramaTaskStore {
             input.baseRevision,
           );
           editable(workspace);
-          if (workspace.text.trim().length === 0)
-            throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_REQUIRED');
           const current = (await this.workspace.structure(client, projectId))?.data ?? null;
+          const hasFullScript = workspace.text.trim().length !== 0;
           if (action !== 'script_confirm' && current === null)
-            throw new DramaError(HTTP_STATUS.CONFLICT, 'STRUCTURE_REQUIRED');
+            throw new DramaError(
+              HTTP_STATUS.CONFLICT,
+              hasFullScript ? 'STRUCTURE_REQUIRED' : 'SCRIPT_REQUIRED',
+            );
           const item = current?.items.find((value) => value.itemId === itemId);
           if (action === 'episode_regenerate' && item === undefined)
             throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STRUCTURE_ITEM_NOT_FOUND');
+          const text =
+            item?.text ??
+            (action === 'script_resplit' && !hasFullScript
+              ? current!.items.map((episode) => episode.text).join('\n\n')
+              : workspace.text);
+          if (text.trim().length === 0)
+            throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_REQUIRED');
           const selection = await providers.selectChat(actor, input.modelRef);
           const runtime = await providers.resolveChat(actor, selection);
           const credential = await providers.snapshotAccount(actor.userId);
@@ -108,7 +117,7 @@ export class DramaTaskStore {
             action,
             request: input,
             snapshot,
-            text: item?.text ?? workspace.text,
+            text,
             context: JSON.stringify({
               visualStyle: project.visualStyle,
               creationMode: project.creationMode,

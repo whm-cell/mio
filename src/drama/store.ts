@@ -9,6 +9,7 @@ import { CopyStore } from './copies.ts';
 import type { VoiceCheck } from './contracts.ts';
 import { ScriptWorkspace } from './script-workspace.ts';
 import { ScriptStore } from './scripts.ts';
+import { ScriptImportStore } from './script-imports.ts';
 import { DramaTaskStore } from './tasks.ts';
 import { DramaDialogue } from './dialogue.ts';
 import { SubjectStore } from './subjects.ts';
@@ -29,6 +30,7 @@ export class DramaStore {
   readonly styles: StyleStore;
   readonly copies: CopyStore;
   readonly scripts: ScriptStore;
+  readonly scriptImports: ScriptImportStore;
   readonly tasks: DramaTaskStore;
   readonly dialogue: DramaDialogue;
   readonly subjects: SubjectStore;
@@ -49,6 +51,7 @@ export class DramaStore {
     this.copies = new CopyStore(db);
     const workspace = new ScriptWorkspace(db);
     this.scripts = new ScriptStore(workspace);
+    this.scriptImports = new ScriptImportStore(workspace);
     this.tasks = new DramaTaskStore(workspace);
     this.dialogue = new DramaDialogue(workspace);
     this.subjects = new SubjectStore(db, checkMaterial);

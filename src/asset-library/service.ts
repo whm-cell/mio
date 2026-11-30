@@ -10,8 +10,10 @@ import type {
 import type { AssetDerivative, AssetLibraryStore, ResolvableAsset } from './store.ts';
 import type { HistoryRow } from './history.ts';
 import { createPersonalUploads } from '../personal-library/uploads.ts';
+import { dramaExportMimeType, dramaSourceMimeTypes, readDramaImportFile } from './project-files.ts';
+import type { DramaImportKind } from './project-files.ts';
 
-/** Signing is metadata-only: no HEAD, file reads, new holds, or supplier identifiers. */
+/** Resolve signs from metadata only. Import reads are an internal, separately scoped entry point. */
 export function createAssetLibraryService(
   store: AssetLibraryStore,
   objects: AssetObjectStore,
@@ -23,15 +25,20 @@ export function createAssetLibraryService(
     derived: readonly AssetDerivative[],
     filename: string,
   ): AssetPreview {
-    if (!objects.originalUrl) throw new Error('ASSET_LIBRARY_INLINE_SIGNER_REQUIRED');
+    const mime = asset.content_type.toLowerCase();
+    const attachment = mime === dramaExportMimeType || dramaSourceMimeTypes.includes(mime);
+    if (!attachment && !objects.originalUrl)
+      throw new Error('ASSET_LIBRARY_INLINE_SIGNER_REQUIRED');
+    const originalUrl = attachment ? null : objects.originalUrl!(asset.raw_key, asset.content_type);
+    const downloadUrl = objects.downloadUrl(asset.raw_key, filename);
     const signRole = (role: string) => {
       const file = derived.find((item) => item.role === role);
       return file ? objects.originalUrl!(file.raw_key, file.content_type) : null;
     };
     const hls = derived.find((item) => item.role === 'hls');
     return {
-      originalUrl: objects.originalUrl(asset.raw_key, asset.content_type),
-      downloadUrl: objects.downloadUrl(asset.raw_key, filename),
+      originalUrl: originalUrl ?? downloadUrl,
+      downloadUrl,
       thumbnailUrl: signRole('thumbnail'),
       posterUrl: signRole('poster'),
       previewVideoUrl: signRole('preview'),
@@ -94,6 +101,20 @@ export function createAssetLibraryService(
 
   return {
     uploads,
+    async readDramaImport(
+      ownerId: string,
+      projectId: string,
+      assetId: string,
+      kind: DramaImportKind,
+      maxBytes: number,
+    ) {
+      return readDramaImportFile(
+        objects,
+        await store.dramaImportFile(ownerId, projectId, assetId),
+        kind,
+        maxBytes,
+      );
+    },
     history: (actor: AssetPrincipal, query: HistoryQuery) => historyView(actor, query),
     /** context has already been authorized by the calling project/canvas domain. */
     contextHistory: (actor: AssetPrincipal, query: HistoryQuery, context: HistoryContext) =>

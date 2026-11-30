@@ -1,12 +1,14 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { replaceAssetHolders } from '../asset-library/references.ts';
+import { formatDataBlock } from '../prompts/envelope.ts';
+import type { UsedInput } from './contracts.ts';
 import { CanvasError, invalidBody } from './contracts.ts';
 import type { ExecutionInput, FrozenSource, PreparedExecution } from './execution-contracts.ts';
 import { authorizeCanvasMedia } from './media-bindings.ts';
+import type { CanvasRow } from './rows.ts';
 
 export async function readExecutionSources(
-  client: PoolClient,
+  client: Pick<PoolClient, 'query'>,
   owner: string,
   canvasId: string,
   nodeId: string,
@@ -64,15 +66,49 @@ export function visibleImagePrompt(
   ].join('\n\n');
 }
 
+export function canvasMediaPrompts(authored: string | null, sources: readonly FrozenSource[]) {
+  const userText = authored === null ? [] : [authored];
+  const modelText = [...userText];
+  for (const { text, nodeId } of sources) {
+    if (text === null) continue;
+    userText.push(text);
+    modelText.push(formatDataBlock(nodeId, text));
+  }
+  return {
+    displayPrompt: userText.join('\n\n'),
+    providerPrompt: modelText.join('\n\n'),
+  };
+}
+
+export function canvasGenerationHistory(
+  canvas: CanvasRow,
+  input: Pick<ExecutionInput, 'nodeId' | 'operation'> & { readonly modelRef: string },
+  usedInputs: readonly UsedInput[],
+  sourceLabel: string,
+) {
+  return {
+    context: { projectId: canvas.project_id, contextType: 'canvas', contextId: canvas.id },
+    sourceLabel,
+    sourceSnapshot: {
+      canvasTitle: canvas.title,
+      context: { type: 'canvas', id: canvas.id },
+      projectId: canvas.project_id,
+      nodeId: input.nodeId,
+      operation: input.operation,
+      modelRef: input.modelRef,
+      usedInputs,
+    },
+  };
+}
+
 export async function prepareImage(
   client: PoolClient,
   owner: string,
   canvasId: string,
-  executionId: string,
   input: Extract<ExecutionInput, { operation: 'image.generate' | 'image.edit' | 'image.outpaint' }>,
   sources: readonly FrozenSource[],
   materialsInstalled: boolean,
-): Promise<PreparedExecution> {
+): Promise<Extract<PreparedExecution, { selectedSlots: readonly unknown[] }>> {
   if (sources.some((source) => source.materialId !== null))
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_IMAGE_REFERENCE_UNSUPPORTED');
   const operation =
@@ -121,10 +157,6 @@ export async function prepareImage(
   ];
   if (!prompt?.trim() && !sources.some((source) => source.text?.trim())) invalidBody();
   const inputAssetIds = maskAssetId === undefined ? references : [...references, maskAssetId];
-  if (inputAssetIds.length > 0)
-    await replaceAssetHolders(client, owner, [
-      { type: 'canvas_execution', id: executionId, assetIds: inputAssetIds },
-    ]);
   return {
     operation: input.operation,
     modelRef: input.modelRef,

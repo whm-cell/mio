@@ -1,17 +1,21 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { replaceAssetHolders } from '../asset-library/references.ts';
-import { decodeVideoCreateRequest } from '../generations/video/contracts.ts';
+import { decodeBusinessVideo } from '../generations/video/business.ts';
+import type {
+  VideoBusinessCreateRequest,
+  VideoBusinessHistory,
+} from '../generations/video/business.ts';
 import type { VideoRequestParameters } from '../generations/video/contracts.ts';
 import { CanvasError, invalidBody } from './contracts.ts';
 import type {
   FrozenSource,
   MediaEditOperation,
   MediaExecutionInput,
+  PreparedBusinessVideo,
   PreparedMediaExecution,
 } from './execution-contracts.ts';
-import { authorizeCanvasMedia } from './media-bindings.ts';
 import { parseMediaEditRequest } from './media-input.ts';
+import { canvasMediaPrompts } from './prepare-execution.ts';
 import type { NodeRow } from './rows.ts';
 
 function joinedText(authored: unknown, sources: readonly FrozenSource[]): string {
@@ -31,12 +35,12 @@ function referenceId(value: unknown): string | undefined {
   if ('assetId' in value && typeof value.assetId === 'string') return value.assetId;
 }
 
+type LinkedVideoReference =
+  { assetId: string; mediaType: 'image' | 'video' | 'audio' } | { materialId: string };
+
 function mergeVideoReferences(
   parameters: Readonly<Record<string, unknown>>,
-  linked: readonly {
-    assetId: string;
-    mediaType: 'image' | 'video' | 'audio';
-  }[],
+  linked: readonly LinkedVideoReference[],
 ) {
   const explicit = parameters.references;
   if (explicit !== undefined && !Array.isArray(explicit)) invalidBody();
@@ -55,7 +59,8 @@ function mergeVideoReferences(
   if (first) seen.add(first);
   if (last) seen.add(last);
   const frames: { firstFrame?: unknown; lastFrame?: unknown } = {};
-  const appended: { assetId: string; mediaType: 'image' | 'video' | 'audio' }[] = [];
+  const appended: LinkedVideoReference[] = [];
+  const seenMaterials = new Set<string>();
   if (mode === 'reference_subjects' && Array.isArray(parameters.subjects))
     for (const value of parameters.subjects)
       if (Array.isArray(value?.images))
@@ -82,7 +87,15 @@ function mergeVideoReferences(
     const id = referenceId(parameters[key]);
     return id === undefined ? [] : [id];
   });
-  for (const { assetId, mediaType } of linked) {
+  for (const reference of linked) {
+    if ('materialId' in reference) {
+      if (!seenMaterials.has(reference.materialId)) {
+        appended.push(reference);
+        seenMaterials.add(reference.materialId);
+      }
+      continue;
+    }
+    const { assetId, mediaType } = reference;
     if (roles.length > 0 && mediaType === 'image') {
       const selected = covered.indexOf(assetId);
       if (selected >= 0) {
@@ -125,15 +138,15 @@ function videoAssets(parameters: VideoRequestParameters) {
   ];
 }
 
-async function prepareVideo(
-  client: PoolClient,
+export async function prepareVideo(
+  client: Pick<PoolClient, 'query'>,
   owner: string,
   canvasId: string,
   executionId: string,
   input: Extract<MediaExecutionInput, { operation: 'video.generate' }>,
   sources: readonly FrozenSource[],
-): Promise<PreparedMediaExecution> {
-  if (sources.some(({ materialId }) => materialId !== null)) materialUnsupported();
+  history: VideoBusinessHistory,
+) {
   const saved = (
     await client.query<{
       asset_id: string | null;
@@ -147,45 +160,42 @@ async function prepareVideo(
     )
   ).rows;
   if (saved.some(({ material_id }) => material_id !== null)) materialUnsupported();
-  const bound = [
-    ...sources.flatMap(({ assetId, nodeType }) =>
-      assetId === null || nodeType === 'text' ? [] : [{ assetId, mediaType: nodeType }],
-    ),
-    ...saved.flatMap(({ asset_id, media_type }) =>
-      asset_id === null || media_type === null
-        ? []
-        : [{ assetId: asset_id, mediaType: media_type }],
-    ),
-  ];
-  const displayPrompt = joinedText(input.parameters.prompt, sources);
+  const bound: LinkedVideoReference[] = [];
+  for (const { assetId, materialId, nodeType } of sources) {
+    if (materialId !== null) bound.push({ materialId });
+    else if (assetId !== null && nodeType !== 'text') bound.push({ assetId, mediaType: nodeType });
+  }
+  for (const { asset_id, media_type } of saved)
+    if (asset_id !== null && media_type !== null)
+      bound.push({ assetId: asset_id, mediaType: media_type });
+
+  const authored = input.parameters.prompt;
+  const { displayPrompt, providerPrompt } = canvasMediaPrompts(
+    typeof authored === 'string' && authored.trim() ? authored : null,
+    sources,
+  );
+  if (!displayPrompt.trim()) invalidBody();
   const parameters = mergeVideoReferences(input.parameters, bound);
-  const request = decodeVideoCreateRequest({
+  const request: VideoBusinessCreateRequest = {
     requestId: executionId,
     modelRef: input.modelRef,
     expectedCapabilitiesVersion: input.expectedCapabilitiesVersion,
-    parameters: { ...parameters, prompt: displayPrompt },
-  });
-  // The native decoder validates the prompt and canonicalizes field order. A connected
-  // text result remains byte-for-byte durable, including meaningful outer whitespace.
-  request.parameters.prompt = displayPrompt;
-  const assets = videoAssets(request.parameters);
-  if (assets.length > 0)
-    await authorizeCanvasMedia(
-      client,
-      owner,
-      canvasId,
-      assets.map(({ assetId, mediaType }) => ({
-        selection: { assetId },
-        mediaType: mediaType ?? null,
-      })),
-      false,
-    );
-  return {
+    parameters: {
+      ...parameters,
+      prompt: displayPrompt,
+    } as VideoBusinessCreateRequest['parameters'],
+    providerPrompt,
+    history,
+  };
+  const decoded = decodeBusinessVideo(request);
+  const assets = videoAssets(decoded.request.parameters);
+  const prepared: PreparedBusinessVideo = {
     operation: input.operation,
-    requestJson: JSON.stringify(request),
-    displayPrompt,
+    request,
+    displayPrompt: decoded.request.parameters.mode === 'video_edit' ? null : displayPrompt,
     inputAssetIds: [...new Set(assets.map(({ assetId }) => assetId))],
   };
+  return { prepared, assets, hasMaterials: decoded.certified.length > 0 };
 }
 
 export async function prepareMedia(
@@ -193,11 +203,10 @@ export async function prepareMedia(
   owner: string,
   canvasId: string,
   executionId: string,
-  input: MediaExecutionInput,
+  input: Exclude<MediaExecutionInput, { operation: 'video.generate' }>,
   sources: readonly FrozenSource[],
   sourceNode: NodeRow,
 ): Promise<{ prepared: PreparedMediaExecution; sources: readonly FrozenSource[] }> {
-  let prepared: PreparedMediaExecution;
   if (input.operation === 'audio.generate') {
     const { voiceRef, text, parameters } = input.parameters;
     const transcript = joinedText(text, sources);
@@ -217,18 +226,15 @@ export async function prepareMedia(
       sources,
     };
   }
-  if (input.operation === 'video.generate') {
-    prepared = await prepareVideo(client, owner, canvasId, executionId, input, sources);
-  } else {
-    const edited = await prepareMediaEdit(client, owner, canvasId, executionId, input, sourceNode);
-    prepared = edited.prepared;
-    sources = [edited.source];
-  }
-  if ('inputAssetIds' in prepared && prepared.inputAssetIds.length > 0)
-    await replaceAssetHolders(client, owner, [
-      { type: 'canvas_execution', id: executionId, assetIds: prepared.inputAssetIds },
-    ]);
-  return { prepared, sources };
+  const { prepared, source } = await prepareMediaEdit(
+    client,
+    owner,
+    canvasId,
+    executionId,
+    input,
+    sourceNode,
+  );
+  return { prepared, sources: [source] };
 }
 
 async function prepareMediaEdit(

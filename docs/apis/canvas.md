@@ -194,7 +194,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 **重开与当前输出**　执行查询和节点批次保留 `usedInputs` 的 `{nodeId,resultId,outputVersion}`。前端比较它与当前节点状态，即可显示上游更新。后台结果可继续结算至已归档画布；当节点输出版本已经改变时，只追加结果批次。删除后重新出现的同 ID 节点有新的生命周期，旧执行仍可查询，结果不会写入新节点。
 
-**统一媒体历史**　远端图片使用图片服务原有的唯一历史登记。生图的 `displayPrompt` 是请求正文和有序上游正文，按执行 API 显示的原文提交。生成输出按原序号各进入一次历史。模型编辑和浏览器变换的历史提示词为 null。浏览器变换写入画布来源；远端生成和模型编辑沿用图片服务的通用来源，画布专属来源及私有提示词分层由后续接线承接。
+**统一媒体历史**　图片服务在每个输出首次物化时按原序号登记一条 U1 历史。远端生图和模型编辑携带画布上下文、项目 ID 以及受理时冻结的来源快照，包括节点和有序上游结果身份。生图的 `displayPrompt` 是请求正文和有序上游正文的可见原文。模型编辑和浏览器变换的历史提示词为 `null`。发送到模型的 `providerPrompt` 保留请求正文，并将有序上游正文转义为素材块。原生受理回执缺失时，按冻结请求的摘要核对幂等身份。已有原生任务 ID 时，沿该任务的检查点恢复。
 
 ## POST /api/v1/canvases/{id}/executions
 
@@ -216,7 +216,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 成功：202 执行视图。远端操作初始阶段为 `queued`，浏览器变换在媒体验证和事务提交后返回 `succeeded`。执行视图包含 `executionId,canvasId,nodeId,operation,status,usedInputs,displayPrompt,outputs,errorCode,canCancel,canRecover,createdAt,updatedAt`。输出中 `index` 保留底层序号，成功结果含 `resultId` 及 `assetId` 或 `text`。配音输出同时含 `assetId` 与 `transcript`。视频编辑同时返回 `targetNodeId`。
 
-错误：非法字段、结构或同步可识别的参数错误返回 400。资源、引用或账号权限不匹配沿用本域 404。版本冲突、归档或缺少已选上游结果返回 409。所需原生服务未配置时返回 503。底层路由、模型能力及运行错误通过执行状态与 `errorCode` 查询。
+错误：非法字段、结构或同步可识别的参数错误返回 400。资源、引用或账号权限不匹配沿用本域 404。版本冲突、归档或缺少已选上游结果返回 409。所需原生服务未配置时返回 503。含认证素材的视频在受理前同步核对路由和模式，能力版本过期时返回 409 `VIDEO_CAPABILITIES_STALE`。已受理后的路由、模型能力或运行错误通过执行状态与 `errorCode` 查询。
 
 副作用：原子保存输入快照和执行意图。图片、配音、视频和媒体计算以画布执行 ID 幂等受理原生任务。浏览器变换以 COS 条件读取核对已确认原件的 PNG 文件头、尺寸和文件头校验码，再在短事务核对同一原件及版本，写入一批结果和一条编辑历史。结果可用时持有媒体，目标输出版本未变时更新当前结果。
 
@@ -280,9 +280,9 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 视频沿用 `GET /api/v1/compute/video-capabilities/{modelRef}` 和路由参数。前端将所读的能力版本随画布请求提交。直接上游的已选正文保留原字节，支持普通图片、视频和配音资产。按画布保存的拖线源、文本源、按槽排序的参考输入读取，后续再改选择不会改变已经提交的任务。首尾帧可显式指定 `firstFrame:{assetId}` 和 `lastFrame:{assetId}`。画布选择按顺序填入其余帧位置。多参考模式接受原生 `references:[{assetId,mediaType?,role?}]`，同一显式引用数组重复 ID 返回 400。模型准入与具体范围由视频底座判断。[视频能力与计算接口](compute.md#get-apiv1computevideo-capabilitiesmodelref)
 
-携带认证 `materialId` 的选择可保存、解析和重开，视频执行在下游受理前返回 409 `CANVAS_VIDEO_MATERIAL_UNSUPPORTED`。认证媒体提交能力留待后续接线。
+上游媒体节点的当前结果可通过本地 `materialId` 引用本人认证素材。视频受理通过共享视频路由和素材服务校验可用模式、归属及远端认证，并在同一事务冻结输入和登记在途引用。本地素材映射缺失或非本人时返回 404 `MATERIAL_NOT_FOUND`。已选素材存在但认证或可用状态已失效时返回 409 `MATERIAL_NOT_ACTIVE`，可引导用户重认证。素材服务未启用时返回 503 `MATERIAL_UNAVAILABLE`。复核遇到网络错误或暂无法核实状态时返回 503 `MATERIAL_VERIFICATION_UNAVAILABLE`。认证图片使用共享的 Seedance `full` 能力。视频模式可用但路由不支持认证图片时返回 400 `VIDEO_MATERIAL_MODE_UNSUPPORTED`。若复核期间上游结果已变化，返回 409 `UPSTREAM_RESULT_CHANGED`，需按当前选择发起。画布响应和文档使用本地 ID。
 
-配音以冻结的选中正文和请求台词提交本人已选音色。已就绪输出以原始台词保存 `transcript`，可再次作为视频的普通音频参考。视频和配音使用既有原生任务、结果和唯一的统一媒体历史。视频远端历史沿用生成服务的现有来源记录。画布专属来源及私有提示词分层留待后续接线。
+配音以冻结的选中正文和请求台词提交本人已选音色。已就绪输出以原始台词保存 `transcript`，可再次作为视频的普通音频参考。视频生成服务在首次物化时登记带项目 ID、画布上下文和冻结来源快照的 U1 历史，`displayPrompt` 保存用户可见原文，`video_edit` 固定为 `null`。模型请求使用独立的 `providerPrompt`，有序上游正文转义封装为素材块。重复拉取与恢复沿同一原生任务及冻结身份关联输出。
 
 抽帧和裁剪以源节点当前已选的普通视频提交原生媒体计算。新目标由给定的 `targetNodeId` 原子创建。活动目标须提供与当前一致的 `expectedTargetOutputVersion`，并具备匹配的节点类型。结算在最新保存的文档上添加所需的下游边、节点、结果与媒体持有，源节点及其结果保持原样。目标手选已变更时，只追加新批次。若源或目标的生命周期在执行期间改变，执行以 `CANVAS_MEDIA_TARGET_CHANGED` 收敛。若新增边会形成启用连线环或使文档超出保存规模，执行分别以 `CANVAS_MEDIA_EDGE_CYCLE` 或 `CANVAS_MEDIA_DOCUMENT_LIMIT` 收敛，原文档无增量。媒体计算已确认的产物继续通过原生统一历史查询，编辑历史的 `displayPrompt` 为 null。[媒体计算接口](compute.md#post-apiv1computemedia)
 

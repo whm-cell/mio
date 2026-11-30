@@ -163,9 +163,10 @@ export async function createGenerationService(
       modelRef: string,
       parameters: ImageRequestParameters,
       history: ImageBusinessHistory,
+      execution?: { signal: AbortSignal },
     ) {
       return admit(async () => {
-        const job = await create(actor, requestId, modelRef, parameters, undefined, history);
+        const job = await create(actor, requestId, modelRef, parameters, execution, history);
         setImmediate(pump);
         return job;
       });

@@ -12,6 +12,7 @@ import {
   cancelExecution,
   createExecution,
   listExecutions,
+  preflightVideoExecution,
   readExecution,
   requestExecutionRecovery,
 } from './execution-store.ts';
@@ -135,7 +136,12 @@ export function createCanvasService(
       const hash = fingerprint(input);
       let transformProof: BrowserTransformProof | undefined;
       let textSnapshot: ChatRuntimeSnapshot | undefined;
-      if (input.operation === 'image.transform' || input.operation === 'text.generate') {
+      let video: Awaited<ReturnType<typeof preflightVideoExecution>> | undefined;
+      if (
+        input.operation === 'image.transform' ||
+        input.operation === 'text.generate' ||
+        input.operation === 'video.generate'
+      ) {
         const previous = () =>
           store.replay<ExecutionView>(store.pool, owner, scope, input.requestId, hash);
         const replay = await previous();
@@ -143,6 +149,8 @@ export function createCanvasService(
         try {
           if (input.operation === 'image.transform') {
             transformProof = await verifyBrowserTransform(store, owner, canvasId, input, objects);
+          } else if (input.operation === 'video.generate') {
+            video = await preflightVideoExecution(store, owner, canvasId, input, media().video);
           } else {
             requireActive(await ownedCanvas(store.pool, owner, canvasId));
             const ports = text();
@@ -168,6 +176,7 @@ export function createCanvasService(
           available,
           transformProof,
           textSnapshot,
+          video,
         ),
       );
       wakeExecutions();

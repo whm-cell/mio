@@ -3,10 +3,16 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { AudioJobView } from '../audio/contracts.ts';
 import type { AudioJobService } from '../audio/jobs/service.ts';
 import type { createMediaService } from '../compute/media/service.ts';
+import type { VideoBusinessPreflight } from '../generations/video/business.ts';
 import type { VideoCreateRequest, VideoJobView } from '../generations/video/contracts.ts';
 import type { createVideoGenerationService } from '../generations/video/service.ts';
+import { readReservedVideoMaterials } from '../materials/video-references.ts';
 import { mediaOperations } from './execution-contracts.ts';
-import type { ExecutionRow, MediaOperation } from './execution-contracts.ts';
+import type {
+  ExecutionRow,
+  MediaOperation,
+  PreparedMediaExecution,
+} from './execution-contracts.ts';
 import type { ExecutionOutcome } from './execution-store.ts';
 import { startExecutionReconciler } from './execution-worker.ts';
 import { consumeAudioRecovery, nativeMediaCheckpoint } from './media-recovery.ts';
@@ -14,7 +20,16 @@ import type { CanvasStore } from './store.ts';
 
 export interface CanvasMediaPorts {
   readonly video?:
-    Pick<ReturnType<typeof createVideoGenerationService>, 'create' | 'get' | 'recover'> | undefined;
+    | Pick<
+        ReturnType<typeof createVideoGenerationService>,
+        | 'create'
+        | 'createForBusiness'
+        | 'get'
+        | 'preflightForBusiness'
+        | 'recover'
+        | 'reserveForBusiness'
+      >
+    | undefined;
   readonly audio?: Pick<AudioJobService, 'create' | 'get' | 'recover'> | undefined;
   readonly media?:
     Pick<ReturnType<typeof createMediaService>, 'create' | 'get' | 'recover'> | undefined;
@@ -151,6 +166,32 @@ async function reconcile<Job>(
   }
 }
 
+async function admitVideo(
+  store: CanvasStore,
+  video: NonNullable<CanvasMediaPorts['video']>,
+  actor: { userId: string },
+  prepared: Extract<PreparedMediaExecution, { operation: 'video.generate' }>,
+  signal: AbortSignal,
+): Promise<VideoJobView> {
+  if ('requestJson' in prepared)
+    return (
+      await video.create(actor, JSON.parse(prepared.requestJson) as VideoCreateRequest, signal)
+    ).job;
+  const { request } = prepared;
+  const hasMaterials = request.parameters.references?.some(
+    (reference) => 'materialId' in reference,
+  );
+  const preflight: VideoBusinessPreflight = {
+    modelRef: request.modelRef,
+    expectedCapabilitiesVersion: request.expectedCapabilitiesVersion,
+    materials: hasMaterials
+      ? await readReservedVideoMaterials(store.pool, actor.userId, request.requestId)
+      : [],
+  };
+  // Native hash replay runs before use of the reservation, including after it is attached.
+  return (await video.createForBusiness(actor, request, preflight, signal)).job;
+}
+
 async function runMedia(
   store: CanvasStore,
   ports: CanvasMediaPorts,
@@ -164,15 +205,7 @@ async function runMedia(
     const video = ports.video!;
     const get = (jobId: string) => video.get(actor, jobId);
     const job =
-      id === null
-        ? (
-            await video.create(
-              actor,
-              JSON.parse(prepared.requestJson) as VideoCreateRequest,
-              signal,
-            )
-          ).job
-        : await get(id);
+      id === null ? await admitVideo(store, video, actor, prepared, signal) : await get(id);
     return reconcile(store, row, job, videoOutcome, (jobId) => video.recover(actor, jobId), get);
   }
   if (prepared.operation === 'audio.generate') {

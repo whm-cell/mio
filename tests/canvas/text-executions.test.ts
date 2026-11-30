@@ -51,7 +51,7 @@ function setupText(
   };
 }
 
-it('runs concurrent pure-text nodes, isolates upstream material, and passes the selected text bytes to images', async () => {
+it('runs concurrent pure-text nodes, isolates upstream material, and preserves selected text in the canvas and envelopes it for images', async () => {
   const f = await generationFixture();
   const gate = Promise.withResolvers<void>();
   const authored = '  保留空白、中文、<正文>\n第二行  ';
@@ -179,7 +179,9 @@ it('runs concurrent pure-text nodes, isolates upstream material, and passes the 
     });
 
     f.transport.mockImplementationOnce(async (_url, options) => {
-      expect(JSON.parse(String(options?.body)).prompt).toBe(authored);
+      expect(JSON.parse(String(options?.body)).prompt).toBe(
+        '<mio_material name="runA">  保留空白、中文、&lt;正文&gt;\n第二行  </mio_material>',
+      );
       return Response.json({ data: [{ b64_json: f.bytes.toString('base64') }] });
     });
     const downstream = await api.request(executions, 'POST', {
@@ -190,10 +192,16 @@ it('runs concurrent pure-text nodes, isolates upstream material, and passes the 
       requestId: randomUUID(),
       parameters: {},
     });
+    expect(downstream.status).toBe(202);
     const drawRun = await downstream.json();
+    expect(drawRun.displayPrompt).toBe(authored);
     await expect
       .poll(async () => (await get(drawRun.executionId)).status, { timeout: 7000 })
       .toBe('succeeded');
+    expect((await get(drawRun.executionId)).displayPrompt).toBe(authored);
+    expect((await f.pool.query('SELECT display_prompt FROM mio_asset_history')).rows).toEqual([
+      { display_prompt: authored },
+    ]);
     expect(f.transport).toHaveBeenCalledOnce();
   } finally {
     gate.resolve();

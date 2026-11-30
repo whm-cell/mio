@@ -16,7 +16,10 @@ import type { CanvasStore } from './store.ts';
 
 const log = createLogger('app', 'canvas-executions');
 
-export type CanvasImages = Pick<GenerationService, 'createImage' | 'getImage' | 'recoverImage'>;
+export type CanvasImages = Pick<
+  GenerationService,
+  'createImage' | 'createBusinessImage' | 'getImage' | 'recoverImage'
+>;
 type ImageJob = Awaited<ReturnType<CanvasImages['getImage']>>;
 
 function imageOutcome(
@@ -59,19 +62,25 @@ async function imageExecution(
   if (!('selectedSlots' in request)) throw new Error('CANVAS_IMAGE_OPERATION_INVALID');
   const actor = { userId: row.owner_id, sessionId: 'canvas-execution' };
   // The canvas execution ID is the downstream admission key, including after a lost reply.
-  const job =
-    row.downstream_id === null
-      ? await image.createImage(
-          actor,
-          row.id,
-          request.modelRef,
-          {
-            ...request.parameters,
-            prompt: visibleImagePrompt(request),
-          },
-          { signal },
-        )
-      : await image.getImage(actor, row.downstream_id);
+  let job: ImageJob;
+  if (row.downstream_id === null) {
+    const parameters = {
+      ...request.parameters,
+      prompt: request.providerPrompt ?? visibleImagePrompt(request),
+    };
+    // The matching native admission checks the original hash even when its reply was lost.
+    job =
+      request.history === undefined
+        ? await image.createImage(actor, row.id, request.modelRef, parameters, { signal })
+        : await image.createBusinessImage(
+            actor,
+            row.id,
+            request.modelRef,
+            parameters,
+            request.history,
+            { signal },
+          );
+  } else job = await image.getImage(actor, row.downstream_id);
   const check = (view: ImageJob) =>
     ['materialization_failed', 'failed', 'unknown'].includes(view.status)
       ? readImageRecovery(store.pool, row.owner_id, view.jobId)

@@ -8,6 +8,7 @@ import {
   lockAssetOwner,
   replaceAssetHolders,
 } from '../asset-library/references.ts';
+import { releaseReservedVideoMaterials } from '../materials/video-references.ts';
 import type { ChatRuntimeSnapshot } from '../providers/contracts.ts';
 import { transaction } from '../generations/transaction.ts';
 import { CanvasError, invalidBody } from './contracts.ts';
@@ -18,6 +19,7 @@ import type {
   ExecutionInput,
   ExecutionOutput,
   ExecutionRow,
+  FrozenSource,
   ImageRecoveryCheckpoint,
   PreparedExecution,
   MediaOperation,
@@ -25,9 +27,16 @@ import type {
 import { mediaOperations, remoteImageOperations } from './execution-contracts.ts';
 import { nativeMediaCheckpoint } from './media-recovery.ts';
 import { materializeMediaTarget } from './media-topology.ts';
-import { prepareMedia } from './prepare-media.ts';
+import type { createVideoGenerationService } from '../generations/video/service.ts';
+import { prepareMedia, prepareVideo } from './prepare-media.ts';
 import { authorizeCanvasMedia, enqueueCanvasDerivatives } from './media-bindings.ts';
-import { prepareImage, readExecutionSources, visibleImagePrompt } from './prepare-execution.ts';
+import {
+  canvasGenerationHistory,
+  canvasMediaPrompts,
+  prepareImage,
+  readExecutionSources,
+  visibleImagePrompt,
+} from './prepare-execution.ts';
 import { appendExecutionBatch } from './results.ts';
 import { resultJsonSQL } from './rows.ts';
 import { ownedCanvas, ownedNode, requireActive } from './store.ts';
@@ -98,7 +107,7 @@ function executionView(row: ExecutionRow) {
     outputs: row.outputs ?? [],
     displayPrompt:
       prepared.operation === 'image.generate'
-        ? visibleImagePrompt(prepared)
+        ? (prepared.history?.displayPrompt ?? visibleImagePrompt(prepared))
         : prepared.operation === 'text.generate'
           ? prepared.prompt
           : prepared.operation === 'video.generate'
@@ -108,15 +117,11 @@ function executionView(row: ExecutionRow) {
   };
 }
 
-export async function createExecution(
-  store: CanvasStore,
-  client: PoolClient,
+async function executionTarget(
+  client: Pick<PoolClient, 'query'>,
   owner: string,
   canvasId: string,
   input: ExecutionInput,
-  available: (operation: CanvasOperation) => boolean,
-  transformProof?: BrowserTransformProof,
-  textSnapshot?: ChatRuntimeSnapshot,
 ) {
   const canvas = await ownedCanvas(client, owner, canvasId);
   requireActive(canvas);
@@ -135,6 +140,71 @@ export async function createExecution(
           ? 'video'
           : 'image';
   if (node.node_type !== kind) invalidBody();
+  return { canvas, node, kind };
+}
+
+function usedInput({ nodeId, resultId, outputVersion }: FrozenSource): UsedInput {
+  return { nodeId, resultId, outputVersion };
+}
+
+export async function preflightVideoExecution(
+  store: CanvasStore,
+  owner: string,
+  canvasId: string,
+  input: Extract<ExecutionInput, { operation: 'video.generate' }>,
+  video:
+    | Pick<
+        ReturnType<typeof createVideoGenerationService>,
+        'preflightForBusiness' | 'reserveForBusiness'
+      >
+    | undefined,
+) {
+  const { canvas } = await executionTarget(store.pool, owner, canvasId, input);
+  if (!video) throw new CanvasError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'CANVAS_VIDEO_UNAVAILABLE');
+  const sources = await readExecutionSources(store.pool, owner, canvasId, input.nodeId, true);
+  const usedInputs = sources.map(usedInput);
+  const history = canvasGenerationHistory(
+    canvas,
+    input,
+    usedInputs,
+    input.parameters.mode === 'video_edit' ? '画布视频编辑' : '画布生视频',
+  );
+  const { prepared, assets, hasMaterials } = await prepareVideo(
+    store.pool,
+    owner,
+    canvasId,
+    createId(),
+    input,
+    sources,
+    history,
+  );
+  const actor = { userId: owner };
+  const requests = [prepared.request];
+  const verified = hasMaterials ? await video.preflightForBusiness(actor, requests) : undefined;
+  return {
+    prepared,
+    usedInputs,
+    assets,
+    reserve:
+      verified === undefined
+        ? undefined
+        : (client: PoolClient) => video.reserveForBusiness(client, actor, requests, verified),
+  };
+}
+
+export async function createExecution(
+  store: CanvasStore,
+  client: PoolClient,
+  owner: string,
+  canvasId: string,
+  input: ExecutionInput,
+  available: (operation: CanvasOperation) => boolean,
+  transformProof?: BrowserTransformProof,
+  textSnapshot?: ChatRuntimeSnapshot,
+  video?: Awaited<ReturnType<typeof preflightVideoExecution>>,
+) {
+  const { canvas, node, kind } = await executionTarget(client, owner, canvasId, input);
+  const { operation } = input;
   if (!available(operation)) {
     const code =
       kind === 'image'
@@ -149,7 +219,7 @@ export async function createExecution(
     throw new CanvasError(HTTP_STATUS.SERVICE_UNAVAILABLE, code);
   }
 
-  const id = createId();
+  const id = video?.prepared.request.requestId ?? createId();
   let sources =
     operation === 'image.transform' ||
     operation === 'video.extract_frame' ||
@@ -167,29 +237,69 @@ export async function createExecution(
     prepared = { operation: input.operation, ...input.parameters };
   } else if (input.operation === 'text.generate') {
     prepared = prepareText(input, sources, textSnapshot!);
+  } else if (input.operation === 'video.generate') {
+    if (!video) throw new Error('CANVAS_VIDEO_PREFLIGHT_REQUIRED');
+    if (
+      sources.length !== video.usedInputs.length ||
+      sources.some(({ nodeId, resultId, outputVersion }, index) => {
+        const frozen = video.usedInputs[index]!;
+        return (
+          nodeId !== frozen.nodeId ||
+          resultId !== frozen.resultId ||
+          outputVersion !== frozen.outputVersion
+        );
+      })
+    )
+      throw new CanvasError(HTTP_STATUS.CONFLICT, 'UPSTREAM_RESULT_CHANGED');
+    if (video.assets.length)
+      await authorizeCanvasMedia(
+        client,
+        owner,
+        canvasId,
+        video.assets.map(({ assetId, mediaType }) => ({
+          selection: { assetId },
+          mediaType: mediaType ?? null,
+        })),
+        false,
+      );
+    await video.reserve?.(client);
+    prepared = video.prepared;
   } else if (
-    'expectedCapabilitiesVersion' in input ||
     input.operation === 'audio.generate' ||
     input.operation === 'video.extract_frame' ||
     input.operation === 'video.trim'
   ) {
     ({ prepared, sources } = await prepareMedia(client, owner, canvasId, id, input, sources, node));
   } else {
-    prepared = await prepareImage(
+    const image = await prepareImage(
       client,
       owner,
       canvasId,
-      id,
       input,
       sources,
       store.materialsInstalled,
     );
+    const generate = image.operation === 'image.generate';
+    const { displayPrompt, providerPrompt } = canvasMediaPrompts(image.displayPrompt, sources);
+    prepared = {
+      ...image,
+      providerPrompt,
+      history: {
+        ...canvasGenerationHistory(
+          canvas,
+          input,
+          sources.map(usedInput),
+          generate ? '画布生图' : '画布图片编辑',
+        ),
+        displayPrompt: generate ? displayPrompt : null,
+      },
+    };
   }
-  const usedInputs: readonly UsedInput[] = sources.map(({ nodeId, resultId, outputVersion }) => ({
-    nodeId,
-    resultId,
-    outputVersion,
-  }));
+  const usedInputs = sources.map(usedInput);
+  if ('inputAssetIds' in prepared && prepared.inputAssetIds.length > 0)
+    await replaceAssetHolders(client, owner, [
+      { type: 'canvas_execution', id, assetIds: prepared.inputAssetIds },
+    ]);
   const row = (
     await client.query<ExecutionRow>(
       `INSERT INTO mio_canvas_executions(id,owner_id,canvas_id,node_id,node_generation,
@@ -516,13 +626,21 @@ export function settleExecution(store: CanvasStore, row: ExecutionRow, outcome: 
     );
     if (
       row.downstream_id === null &&
-      (outcome.downstreamId !== null || (!outcome.canRecover && outcome.status !== 'running')) &&
-      'inputAssetIds' in row.prepared &&
-      row.prepared.inputAssetIds.length > 0
-    )
-      await replaceAssetHolders(client, row.owner_id, [
-        { type: 'canvas_execution', id: row.id, assetIds: [] },
-      ]);
+      (outcome.downstreamId !== null || (!outcome.canRecover && outcome.status !== 'running'))
+    ) {
+      const prepared = row.prepared;
+      if ('inputAssetIds' in prepared && prepared.inputAssetIds.length > 0)
+        await replaceAssetHolders(client, row.owner_id, [
+          { type: 'canvas_execution', id: row.id, assetIds: [] },
+        ]);
+      if (
+        outcome.downstreamId === null &&
+        prepared.operation === 'video.generate' &&
+        'request' in prepared &&
+        prepared.request.parameters.references?.some((reference) => 'materialId' in reference)
+      )
+        await releaseReservedVideoMaterials(client, row.owner_id, [row.id]);
+    }
   });
 }
 

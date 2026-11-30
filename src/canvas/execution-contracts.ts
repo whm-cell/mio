@@ -1,5 +1,7 @@
 import type { MediaRequest } from '@mio/compute-contracts';
 import type { ImageRequestParameters } from '../generations/image/contracts.ts';
+import type { ImageBusinessHistory } from '../generations/image/execution.ts';
+import type { VideoBusinessCreateRequest } from '../generations/video/business.ts';
 import type { ChatSelection, ModelObservation } from '../providers/contracts.ts';
 import type { CanvasResult, NodeKind, UsedInput } from './contracts.ts';
 
@@ -95,7 +97,15 @@ export interface MediaEditTarget {
   readonly expectedOutputVersion: number | null;
 }
 
+export interface PreparedBusinessVideo {
+  readonly operation: 'video.generate';
+  readonly request: VideoBusinessCreateRequest;
+  readonly displayPrompt: string | null;
+  readonly inputAssetIds: readonly string[];
+}
+
 export type PreparedMediaExecution =
+  | PreparedBusinessVideo
   | {
       readonly operation: 'video.generate';
       readonly requestJson: string;
@@ -125,6 +135,8 @@ export type PreparedExecution =
   | {
       readonly operation: RemoteImageOperation;
       readonly modelRef: string;
+      readonly history?: ImageBusinessHistory;
+      readonly providerPrompt?: string;
       readonly displayPrompt: string | null;
       readonly parameters: Omit<ImageRequestParameters, 'prompt'>;
       readonly sources: readonly FrozenSource[];

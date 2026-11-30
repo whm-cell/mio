@@ -174,7 +174,24 @@ export async function reserveVideoMaterials(
   );
 }
 
-/** Native acceptance takes over the exact holds recorded in the drama acceptance transaction. */
+/** Rehydrate private observations without including supplier IDs in an orchestration record. */
+export async function readReservedVideoMaterials(
+  client: Pick<PoolClient, 'query'>,
+  ownerId: string,
+  requestId: string,
+): Promise<VideoMaterialObservation[]> {
+  const { rows } = await client.query<VideoMaterialObservation>(
+    `SELECT material_id AS "materialId",group_id AS "groupId",
+      provider_config_id AS "providerConfigId",upstream_asset_id AS "upstreamAssetId",
+      upstream_group_id AS "upstreamGroupId",source_asset_id AS "sourceAssetId"
+    FROM mio_material_references WHERE owner_id=$1 AND request_id=$2 AND state='reserved'
+    ORDER BY input_index`,
+    [ownerId, requestId],
+  );
+  return rows;
+}
+
+/** Native acceptance takes over the exact holds recorded by the owning business transaction. */
 export async function attachVideoMaterials(
   client: PoolClient,
   ownerId: string,

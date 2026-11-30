@@ -55,7 +55,7 @@ it('freezes ordered selected sources, materializes four outputs, and preserves a
       expect(response.status).toBe(201);
       return response.json();
     };
-    const firstText = await text('text1', '先写的内容');
+    const firstText = await text('text1', '先写的内容 <背景>&色彩');
     const secondText = await text('text2', '后写的内容');
     const sources = [
       { nodeId: 'text1', resultId: firstText.currentResultId, outputVersion: 1 },
@@ -65,7 +65,9 @@ it('freezes ordered selected sources, materializes four outputs, and preserves a
     f.transport.mockImplementationOnce(async (_url, options) => {
       expect(JSON.parse(String(options?.body))).toMatchObject({
         n: 4,
-        prompt: '画一张插图\n\n先写的内容\n\n后写的内容',
+        prompt:
+          '画一张插图\n\n<mio_material name="text1">先写的内容 &lt;背景&gt;&amp;色彩</mio_material>' +
+          '\n\n<mio_material name="text2">后写的内容</mio_material>',
       });
       await gate.promise;
       return Response.json({ data: Array.from({ length: 4 }, () => ({ b64_json: rendered })) });
@@ -85,7 +87,7 @@ it('freezes ordered selected sources, materializes four outputs, and preserves a
     expect(accepted).toMatchObject({
       status: 'queued',
       usedInputs: sources,
-      displayPrompt: '画一张插图\n\n先写的内容\n\n后写的内容',
+      displayPrompt: '画一张插图\n\n先写的内容 <背景>&色彩\n\n后写的内容',
     });
     await expect.poll(() => f.transport.mock.calls.length).toBe(1);
     await text('text1', '后来改成这一句', 1);
@@ -175,15 +177,26 @@ it('freezes ordered selected sources, materializes four outputs, and preserves a
 
     const history = (
       await f.pool.query(
-        'SELECT display_prompt,project_id,asset_id FROM mio_asset_history ORDER BY history_seq',
+        'SELECT display_prompt,project_id,context_type,context_id,asset_id,source_snapshot FROM mio_asset_history ORDER BY history_seq',
       )
     ).rows;
     expect(history).toHaveLength(5);
     expect(history.slice(0, 4)).toEqual(
       settled.outputs.map(({ assetId }: { assetId: string }) => ({
         display_prompt: accepted.displayPrompt,
-        project_id: null,
+        project_id: projectId,
+        context_type: 'canvas',
+        context_id: firstCanvasId,
         asset_id: assetId,
+        source_snapshot: {
+          canvasTitle: '画布1',
+          context: { type: 'canvas', id: firstCanvasId },
+          projectId,
+          nodeId: first,
+          operation: 'image.generate',
+          modelRef: f.modelRef,
+          usedInputs: sources,
+        },
       })),
     );
     expect(
@@ -344,6 +357,19 @@ it('keeps sparse output indexes, uses the checkpoint recovery path, and does not
       expect(
         (await f.pool.query('SELECT count(*)::int AS count FROM mio_asset_history')).rows[0]?.count,
       ).toBe(4);
+      expect(
+        (
+          await f.pool.query(
+            `SELECT history.output_index,history.context_id,history.display_prompt
+           FROM mio_asset_history history JOIN mio_image_jobs job ON history.business_task_id=job.id::text
+           WHERE job.request_id=$1 ORDER BY history.output_index`,
+            [failed.executionId],
+          )
+        ).rows,
+      ).toEqual([
+        { output_index: 0, context_id: firstCanvasId, display_prompt: 'recoverable checkpoint' },
+        { output_index: 1, context_id: firstCanvasId, display_prompt: 'recoverable checkpoint' },
+      ]);
     } finally {
       await reopened.close();
     }
@@ -395,12 +421,16 @@ it('uses stored slot order, delegates a PNG mask, and records a client transform
         await api.request(path, 'PATCH', {
           requestId: randomUUID(),
           baseRevision: 0,
-          document: document([
-            node('masked', 'image', {
-              references: [{ assetId: right!.assetId }, { assetId: left!.assetId }],
-            }),
-            node('browser', 'image'),
-          ]),
+          document: {
+            ...document([
+              node('masked', 'image', {
+                references: [{ assetId: right!.assetId }, { assetId: left!.assetId }],
+              }),
+              node('edit-text', 'text'),
+              node('browser', 'image'),
+            ]),
+            businessBindings: [bound('edit-text', 'masked', 'prompt', 0)],
+          },
         })
       ).status,
     ).toBe(200);
@@ -412,6 +442,15 @@ it('uses stored slot order, delegates a PNG mask, and records a client transform
       (await f.pool.query('SELECT asset_id FROM mio_canvas_inputs ORDER BY position_order')).rows,
     ).toEqual([{ asset_id: right!.assetId }, { asset_id: left!.assetId }]);
 
+    expect(
+      (
+        await api.request(path + '/nodes/edit-text/results', 'POST', {
+          requestId: randomUUID(),
+          expectedOutputVersion: 0,
+          text: '局部 <标记>&线条',
+        })
+      ).status,
+    ).toBe(201);
     const masked = {
       requestId: randomUUID(),
       baseRevision: 1,
@@ -426,11 +465,15 @@ it('uses stored slot order, delegates a PNG mask, and records a client transform
       const form = options!.body as FormData;
       expect(form.getAll('image[]')).toHaveLength(2);
       expect(form.get('mask')).toBeInstanceOf(File);
+      expect(form.get('prompt')).toBe(
+        '按蒙版改图\n\n<mio_material name="edit-text">局部 &lt;标记&gt;&amp;线条</mio_material>',
+      );
       return Response.json({ data: [{ b64_json: f.bytes.toString('base64') }] });
     });
     const accepted = await api.request(executions, 'POST', masked);
     expect(accepted.status).toBe(202);
     const edited = await accepted.json();
+    expect(edited.displayPrompt).toBeNull();
     const detail = async (id: string) => (await api!.request(executions + '/' + id)).json();
     await expect
       .poll(async () => (await detail(edited.executionId)).status, { timeout: 7000 })
@@ -511,7 +554,17 @@ it('uses stored slot order, delegates a PNG mask, and records a client transform
         )
       ).rows,
     ).toMatchObject([
-      { display_prompt: null, context_id: null },
+      {
+        display_prompt: null,
+        context_id: firstCanvasId,
+        project_id: projectId,
+        source_snapshot: {
+          context: { type: 'canvas', id: firstCanvasId },
+          projectId,
+          nodeId: 'masked',
+          operation: 'image.edit',
+        },
+      },
       {
         display_prompt: null,
         context_id: firstCanvasId,
@@ -601,3 +654,92 @@ it('recovers an image with a durable upstream identity through query only', asyn
     await f.close();
   }
 }, 18000);
+
+it('matches a lost native image receipt by hash and rejects another request with the same key', async () => {
+  const f = await generationFixture();
+  try {
+    const native = await f.start();
+    const api = await serveCanvas(f.database.url, f.actor, randomUUID(), false, undefined, native);
+    await api.stopExecutions();
+    const { firstCanvasId } = await api.project();
+    const canvas = 'canvases/' + firstCanvasId;
+    expect(
+      (
+        await api.request(canvas, 'PATCH', {
+          requestId: randomUUID(),
+          baseRevision: 0,
+          document: document([node('legacy', 'image'), node('mismatch', 'image')]),
+        })
+      ).status,
+    ).toBe(200);
+    const prompt = 'Existing admission and output';
+    async function enqueue(nodeId: string) {
+      const pending = await api.request(canvas + '/executions', 'POST', {
+        requestId: randomUUID(),
+        nodeId,
+        operation: 'image.generate',
+        expectedOutputVersion: 0,
+        baseRevision: 1,
+        modelRef: f.modelRef,
+        parameters: { prompt },
+      });
+      expect(pending.status).toBe(202);
+      return (await pending.json()).executionId as string;
+    }
+    const executionId = await enqueue('legacy');
+    const mismatchId = await enqueue('mismatch');
+    await f.pool.query(
+      "UPDATE mio_canvas_executions SET prepared=prepared-ARRAY['history','providerPrompt'] WHERE id=$1",
+      [executionId],
+    );
+    const job = await native.createImage(
+      f.actor,
+      executionId,
+      f.modelRef,
+      { operation: 'generate', prompt },
+      { signal: new AbortController().signal },
+    );
+    const other = await native.createImage(f.actor, mismatchId, f.modelRef, {
+      operation: 'generate',
+      prompt: 'Different request under the same key',
+    });
+    const oldAdmission = vi.spyOn(native, 'createImage');
+    const newAdmission = vi.spyOn(native, 'createBusinessImage');
+    const worker = startCanvasExecutions(api.store, native);
+    try {
+      const view = async (id: string) => (await api.request(canvas + '/executions/' + id)).json();
+      await expect
+        .poll(async () => (await view(executionId)).status, { timeout: 6000 })
+        .toBe('succeeded');
+      await expect
+        .poll(async () => (await view(mismatchId)).status, { timeout: 6000 })
+        .toBe('failed');
+      expect(await view(mismatchId)).toMatchObject({ errorCode: 'REQUEST_CONFLICT', outputs: [] });
+      await expect
+        .poll(async () => (await native.getImage(f.actor, other.jobId)).status, { timeout: 6000 })
+        .toBe('completed');
+      expect(oldAdmission).toHaveBeenCalledOnce();
+      expect(newAdmission).toHaveBeenCalledOnce();
+      expect(f.transport).toHaveBeenCalledTimes(2);
+      expect(
+        (
+          await f.pool.query('SELECT downstream_id FROM mio_canvas_executions WHERE id=$1', [
+            executionId,
+          ])
+        ).rows,
+      ).toEqual([{ downstream_id: job.jobId }]);
+      expect(
+        (
+          await f.pool.query(
+            'SELECT context_id,project_id,display_prompt FROM mio_asset_history WHERE business_task_id=$1',
+            [job.jobId],
+          )
+        ).rows,
+      ).toEqual([{ context_id: null, project_id: null, display_prompt: prompt }]);
+    } finally {
+      await worker.close();
+    }
+  } finally {
+    await f.close();
+  }
+});

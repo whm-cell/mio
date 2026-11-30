@@ -67,7 +67,12 @@ export function decodeBusinessVideo(input: VideoBusinessCreateRequest) {
         ? {}
         : {
             references: references.map((reference, index) => {
-              if (!('materialId' in reference)) return reference;
+              if (
+                reference === null ||
+                typeof reference !== 'object' ||
+                !('materialId' in reference)
+              )
+                return reference;
               if (Object.keys(reference).length !== 1)
                 throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
               certified.push({ index, materialId: reference.materialId });

@@ -11,7 +11,11 @@ import { startCanvasMediaExecutions } from '../../src/canvas/media-worker.ts';
 import { createMediaService } from '../../src/compute/media/service.ts';
 import { MediaStore } from '../../src/compute/media/store.ts';
 import { ComputeBroker } from '../../src/integrations/rabbitmq.ts';
-import type { VideoCreateRequest, VideoJobView } from '../../src/generations/video/contracts.ts';
+import { decodeBusinessVideo } from '../../src/generations/video/business.ts';
+import type { VideoBusinessCreateRequest } from '../../src/generations/video/business.ts';
+import type { VideoJobView } from '../../src/generations/video/contracts.ts';
+import { MaterialError } from '../../src/materials/contracts.ts';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { libraryFixture } from '../asset-library/fixture.ts';
 import { document, node, serveCanvas } from './fixture.ts';
 
@@ -28,7 +32,7 @@ type VideoPort = NonNullable<CanvasMediaPorts['video']>;
 type AudioPort = NonNullable<CanvasMediaPorts['audio']>;
 const modelRef = 'onelink:model:' + randomUUID();
 
-it('freezes exact narration and ordered typed video inputs, resumes only known audio and video jobs, and blocks materials before provider admission', async () => {
+it('freezes exact narration and ordered typed video inputs, resumes only known audio and video jobs, and stops at certificate preflight failure', async () => {
   const f = await libraryFixture(true);
   const audioId = await f.asset(f.ownerId, 'audio/mpeg');
   const videoId = await f.asset(f.ownerId, 'video/mp4');
@@ -74,7 +78,7 @@ it('freezes exact narration and ordered typed video inputs, resumes only known a
     return audio;
   });
   const jobs = new Map<string, VideoJobView>();
-  const createVideo = vi.fn<VideoPort['create']>(async (_actor, request) => {
+  const createVideo = vi.fn<VideoPort['createForBusiness']>(async (_actor, request) => {
     const key = request.parameters.mode === 'full' ? videoJobId : randomUUID();
     const output = request.parameters.mode === 'full';
     if (output)
@@ -84,6 +88,8 @@ it('freezes exact narration and ordered typed video inputs, resumes only known a
         assetId: videoId,
         mediaType: 'video',
         displayPrompt: spoken,
+        context: request.history.context,
+        sourceSnapshot: request.history.sourceSnapshot,
       });
     const job: VideoJobView = {
       id: key,
@@ -95,7 +101,7 @@ it('freezes exact narration and ordered typed video inputs, resumes only known a
       createdAt: '',
       updatedAt: '',
       completedAt: null,
-      effectiveParameters: request.parameters,
+      effectiveParameters: decodeBusinessVideo(request).request.parameters,
       inputSnapshot: [],
       error: output ? null : { code: 'VIDEO_SUBMIT_UNKNOWN' },
       outputs: output
@@ -125,7 +131,20 @@ it('freezes exact narration and ordered typed video inputs, resumes only known a
     throw new Error('must not resend');
   });
   const ports: CanvasMediaPorts = {
-    video: { create: createVideo, get: async (_actor, id) => jobs.get(id)!, recover: recoverVideo },
+    video: {
+      create: vi.fn(async () => {
+        throw new Error('new execution used legacy admission');
+      }),
+      createForBusiness: createVideo,
+      get: async (_actor, id) => jobs.get(id)!,
+      recover: recoverVideo,
+      preflightForBusiness: async () => {
+        throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_NOT_ACTIVE');
+      },
+      reserveForBusiness: vi.fn(async () => {
+        throw new Error('unverified reservation');
+      }),
+    },
     audio: { create: createAudio, get: getAudio, recover: recoverAudio },
   };
   const api = await serveCanvas(
@@ -139,7 +158,7 @@ it('freezes exact narration and ordered typed video inputs, resumes only known a
     undefined,
     { ports },
   );
-  const { firstCanvasId } = await api.project();
+  const { projectId, firstCanvasId } = await api.project();
   const canvas = 'canvases/' + firstCanvasId;
   const root = canvas + '/executions';
   const drawing = {
@@ -231,11 +250,21 @@ it('freezes exact narration and ordered typed video inputs, resumes only known a
   const composed = await start(videoRequest);
   expect(await start(videoRequest)).toEqual(composed);
   await expect.poll(async () => (await get(composed.executionId)).status).toBe('succeeded');
-  const first: VideoCreateRequest = createVideo.mock.calls[0]![1];
+  const first: VideoBusinessCreateRequest = createVideo.mock.calls[0]![1];
   expect(first).toMatchObject({
     requestId: composed.executionId,
     modelRef,
     ...caps,
+    providerPrompt:
+      '<mio_material name="text">  左右留白、中文和角括号 &lt;台词&gt;\n下一行  </mio_material>',
+    history: {
+      context: { projectId, contextType: 'canvas', contextId: firstCanvasId },
+      sourceSnapshot: {
+        projectId,
+        context: { type: 'canvas', id: firstCanvasId },
+        nodeId: 'video',
+      },
+    },
     parameters: {
       mode: 'full',
       prompt: spoken,
@@ -314,7 +343,7 @@ it('freezes exact narration and ordered typed video inputs, resumes only known a
     request('cert-video', 'video.generate', { mode: 'full', prompt: '认证素材' }, caps),
   );
   expect(blocked.status).toBe(409);
-  expect((await blocked.json()).error.code).toBe('CANVAS_VIDEO_MATERIAL_UNSUPPORTED');
+  expect((await blocked.json()).error.code).toBe('MATERIAL_NOT_ACTIVE');
   expect(createVideo).toHaveBeenCalledTimes(2);
   expect(
     (

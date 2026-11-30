@@ -1,4 +1,6 @@
 import { createId } from '@mio/foundation/identifiers';
+import { createLogger } from '@mio/foundation/logging';
+import { setImmediate as yieldToRequests } from 'node:timers/promises';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { Pool, PoolClient } from 'pg';
 import { AssetLibraryError } from './contracts.ts';
@@ -70,11 +72,23 @@ async function libraryWrite<T>(
   pool: Pool,
   ownerId: string,
   run: (client: PoolClient) => Promise<T>,
+  expiry = false,
 ): Promise<T> {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    await lockAssetOwner(client, ownerId);
+    if (expiry) {
+      await client.query("SET LOCAL lock_timeout='250ms'");
+      const { rows } = await client.query<{ acquired: boolean }>(
+        "SELECT pg_try_advisory_xact_lock_shared(hashtextextended('mio:closed-account:'||$1,0)) AS acquired",
+        [ownerId],
+      );
+      if (!rows[0]!.acquired) throw new Error('RECYCLE_OWNER_BUSY');
+      await client.query(
+        'SELECT owner_id FROM mio_storage_usage WHERE owner_id=$1 FOR UPDATE NOWAIT',
+        [ownerId],
+      );
+    } else await lockAssetOwner(client, ownerId);
     const result = await run(client);
     await client.query('COMMIT');
     return result;
@@ -210,6 +224,7 @@ type FrozenMember = { readonly batch_id: string; readonly member_id: string } & 
 );
 
 const expiryBatchSize = 200;
+const log = createLogger('app', 'recycle-bin');
 
 export class RecycleStore {
   private readonly pool: Pool;
@@ -292,25 +307,46 @@ export class RecycleStore {
     );
   }
 
-  /** Indexed and bounded across owners. An interactive transition can win before its owner lock. */
-  async expire() {
-    const { rows } = await this.pool.query<{ id: string; owner_id: string }>(
-      `SELECT id,owner_id FROM mio_recycle_batches WHERE state='open' AND expires_at<=statement_timestamp()
-      ORDER BY expires_at,id LIMIT $1`,
-      [expiryBatchSize],
+  /** Drain the fixed due snapshot in small pages. A busy owner cannot block the next page. */
+  async expire(signal?: AbortSignal) {
+    if (signal?.aborted) return 0;
+    const { rows } = await this.pool.query<{ cutoff: string }>(
+      'SELECT statement_timestamp()::text AS cutoff',
     );
-    const owners = new Map<string, string[]>();
-    for (const row of rows) {
-      const ids = owners.get(row.owner_id) ?? [];
-      ids.push(row.id);
-      owners.set(row.owner_id, ids);
-    }
+    const cutoff = rows[0]!.cutoff;
+    let cursor: { expires_at: string; id: string } | undefined;
     let count = 0;
-    for (const [owner, ids] of owners) {
-      const result = await libraryWrite(this.pool, owner, (client) =>
-        purgeBatches(client, owner, ids, true),
+    while (!signal?.aborted) {
+      const page = await this.pool.query<{ id: string; owner_id: string; expires_at: string }>(
+        `SELECT id,owner_id,expires_at::text FROM mio_recycle_batches b
+        WHERE state='open' AND b.expires_at<=$1::timestamptz
+          AND ($2::timestamptz IS NULL OR (b.expires_at,id)>($2::timestamptz,$3::uuid))
+        ORDER BY b.expires_at,id LIMIT $4`,
+        [cutoff, cursor?.expires_at ?? null, cursor?.id ?? null, expiryBatchSize],
       );
-      count += result.purgedBatchCount;
+      const owners = new Map<string, string[]>();
+      for (const row of page.rows) {
+        const ids = owners.get(row.owner_id) ?? [];
+        ids.push(row.id);
+        owners.set(row.owner_id, ids);
+      }
+      for (const [owner, ids] of owners) {
+        if (signal?.aborted) return count;
+        try {
+          const result = await libraryWrite(
+            this.pool,
+            owner,
+            (client) => purgeBatches(client, owner, ids, true),
+            true,
+          );
+          count += result.purgedBatchCount;
+        } catch {
+          log.warn('RECYCLE_EXPIRY_OWNER_DEFERRED');
+        }
+      }
+      if (page.rows.length < expiryBatchSize) break;
+      cursor = page.rows.at(-1)!;
+      await yieldToRequests();
     }
     return count;
   }
@@ -406,15 +442,29 @@ async function restoreBatches(
     string,
     { recycleBatchId: string; kind: RecycleKind } & RestoredPosition
   >();
-  // A separately selected parent is restored before any separately selected children.
-  const depth = (entry: (typeof roots)[number]) =>
-    entry.root.member_kind === 'folder'
-      ? entry.root.original_snapshot.display_depth
-      : Number.POSITIVE_INFINITY;
-  for (const { batch, root, entries } of roots.sort((a, b) => depth(a) - depth(b))) {
+  const folderBatches = new Map(
+    rows.filter((row) => row.member_kind === 'folder').map((row) => [row.member_id, row.batch_id]),
+  );
+  const byBatch = new Map(roots.map((entry) => [entry.batch.id, entry]));
+  const pending = new Set<string>();
+  async function restoreInOrder(id: string): Promise<void> {
+    if (restored.has(id)) return;
+    if (pending.has(id)) throw new Error('RECYCLE_MEMBER_DEPENDENCY_CYCLE');
+    const { batch, root, entries } = byBatch.get(id)!;
+    pending.add(id);
+    const parent =
+      root.member_kind === 'folder'
+        ? root.original_snapshot.parent_id
+        : root.member_kind === 'library_item'
+          ? root.original_snapshot.folder_id
+          : null;
+    const prior = parent === null ? undefined : folderBatches.get(parent);
+    if (prior !== undefined) await restoreInOrder(prior);
     const position = await restoreMember(client, ownerId, batch, root, entries);
-    restored.set(batch.id, { recycleBatchId: batch.id, kind: batch.root_kind, ...position });
+    restored.set(id, { recycleBatchId: id, kind: batch.root_kind, ...position });
+    pending.delete(id);
   }
+  for (const id of ids) await restoreInOrder(id);
   await client.query(
     `UPDATE mio_recycle_batches SET state='restored' WHERE owner_id=$1 AND id=ANY($2::uuid[])`,
     [ownerId, ids],

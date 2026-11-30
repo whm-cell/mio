@@ -3,6 +3,10 @@ import sharp from 'sharp';
 import { Pool } from 'pg';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { sha256Bytes } from '@mio/foundation/hash';
+import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
+import { createMediaAssetGc } from '../../src/assets/gc.ts';
+import { StorageAccounting } from '../../src/assets/storage-store.ts';
+import { defaultStoragePolicy } from '../../src/assets/storage.ts';
 import { AssetError } from '../../src/assets/contracts.ts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import { assetSchemaSQL, checkAssetSchema } from '../../src/assets/schema.ts';
@@ -337,4 +341,48 @@ it('returns null/unavailable on stopped avatar reads and rejects additional norm
   expect(await service.avatarUrl(owner, input.id)).toBeNull();
   expect(await service.verifyAvatar(owner, input.id)).toBe('unavailable');
   expect(() => service.normalizeAvatar(owner, input.id)).toThrow('ASSET_UNAVAILABLE');
+});
+
+it('keeps an unadopted normalized avatar and never writes its exact key again after confirmed reclamation', async () => {
+  const input = await source(await animation());
+  const { avatarAssetId } = await service.normalizeAvatar(owner, input.id);
+  const key = `mio/raw/${avatarAssetId}/${avatarAssetId}`;
+  const accounting = new StorageAccounting(pool, () => defaultStoragePolicy);
+  const collector = createMediaAssetGc(
+    new AccountDomainStore(pool),
+    {
+      ...objects,
+      hasPendingWrites: () => false,
+      async delete(exact) {
+        cloud.delete(exact);
+      },
+    },
+    [],
+    true,
+  );
+  const position = (assetIds: string[]) => ({
+    type: 'avatar' as const,
+    id: owner.userId,
+    assetIds,
+  });
+  expect(await collector.inspect(owner.userId, avatarAssetId)).toBeNull();
+  await accounting.protectHolder(owner.userId, position([avatarAssetId]));
+  await accounting.replaceHolder(owner.userId, position([]));
+  expect(await collector.inspect(owner.userId, avatarAssetId)).toBeNull();
+  await accounting.replaceHolder(owner.userId, position([avatarAssetId]));
+  await accounting.replaceHolder(owner.userId, position([]));
+  expect(await collector.inspect(owner.userId, avatarAssetId)).toMatchObject({
+    exactObjectKeys: [key],
+  });
+  expect(await collector.collect(owner.userId, AbortSignal.timeout(5000))).toEqual({
+    done: true,
+    remaining: 0,
+  });
+  expect(cloud.has(key)).toBe(false);
+  await expect(service.normalizeAvatar(owner, input.id)).rejects.toMatchObject({
+    status: 404,
+    code: 'ASSET_NOT_FOUND',
+  });
+  expect(objects.putImage).toHaveBeenCalledTimes(1);
+  expect(cloud.has(key)).toBe(false);
 });

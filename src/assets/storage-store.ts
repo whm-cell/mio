@@ -11,6 +11,7 @@ import type {
 } from './storage.ts';
 import {
   addAssetHolders,
+  handoffAssetBootstrap,
   lockAssetOwner,
   replaceAssetHolders,
 } from '../asset-library/references.ts';
@@ -118,9 +119,12 @@ export class StorageAccounting {
     holder: StorageHolder | (() => Promise<StorageHolder>),
   ): Promise<void> {
     await this.updatePolicy();
-    await this.transaction(owner, async (client) =>
-      replaceAssetHolders(client, owner, [typeof holder === 'function' ? await holder() : holder]),
-    );
+    await this.transaction(owner, async (client) => {
+      const confirmed = typeof holder === 'function' ? await holder() : holder;
+      await replaceAssetHolders(client, owner, [confirmed]);
+      if (confirmed.type === 'avatar' || confirmed.type === 'conversation')
+        await handoffAssetBootstrap(client, owner, confirmed.assetIds);
+    });
   }
 
   /** A prepared cross-database write must protect its IDs before committing its source record. */
@@ -147,11 +151,16 @@ export class StorageAccounting {
           if (holder.type !== source.type) throw new Error('STORAGE_HOLDER_SOURCE_INVALID');
         }
         // Null snapshots keep a known, not-yet-materialized position without blocking its siblings.
-        await replaceAssetHolders(
-          client,
-          owner,
-          holders.filter((holder): holder is StorageHolder => holder.assetIds !== null),
+        const confirmed = holders.filter(
+          (holder): holder is StorageHolder => holder.assetIds !== null,
         );
+        await replaceAssetHolders(client, owner, confirmed);
+        if (source.type === 'avatar' || source.type === 'conversation')
+          await handoffAssetBootstrap(
+            client,
+            owner,
+            confirmed.flatMap(({ assetIds }) => assetIds),
+          );
         await client.query(
           `DELETE FROM mio_asset_holders WHERE owner_id=$1 AND holder_type=$2 AND NOT(holder_id=ANY($3::text[]))`,
           [owner, source.type, holders.map((holder) => holder.id)],

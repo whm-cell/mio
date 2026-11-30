@@ -1,4 +1,5 @@
 import type { PoolClient } from 'pg';
+import { isUuidV4 } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { AssetLibraryError } from './contracts.ts';
 import type { MediaType, ResolveContext } from './contracts.ts';
@@ -99,11 +100,50 @@ export async function replaceAssetHolders(
 ): Promise<void> {
   await addAssetHolders(client, ownerId, holders, media);
   if (holders.length === 0) return;
-  await client.query(
+  const { rows } = await client.query<{ asset_id: string; holder_type: string; holder_id: string }>(
     `DELETE FROM mio_asset_holders p USING ${holderRecords}
       WHERE p.owner_id=$1 AND p.holder_type=h.type AND p.holder_id=h.id
-        AND NOT(p.asset_id=ANY(h."assetIds"))`,
+        AND NOT(p.asset_id=ANY(h."assetIds")) RETURNING p.asset_id,p.holder_type,p.holder_id`,
     [ownerId, JSON.stringify(holders)],
+  );
+  await releaseWorkBootstrap(client, ownerId, rows);
+}
+
+/** A removed saved position proves adoption. A prepared copy with no project yet proves only a reservation. */
+async function releaseWorkBootstrap(
+  client: PoolClient,
+  ownerId: string,
+  released: readonly { asset_id: string; holder_type: string; holder_id: string }[],
+): Promise<void> {
+  const work = released.flatMap(({ asset_id, holder_type, holder_id }) => {
+    const [kind, id] = holder_type.split(':');
+    return (kind === 'canvas' || kind === 'drama_project') &&
+      id !== undefined &&
+      isUuidV4(id) &&
+      !holder_id.includes('/task/')
+      ? [{ asset_id, kind, id }]
+      : [];
+  });
+  if (work.length === 0) return;
+  const {
+    rows: [installed],
+  } = await client.query<{ canvas: boolean; drama: boolean }>(
+    `SELECT to_regclass('mio_canvases') IS NOT NULL AS canvas,
+      to_regclass('mio_drama_projects') IS NOT NULL AS drama`,
+  );
+  const canvas = installed!.canvas
+    ? `OR (b.kind='canvas' AND EXISTS(SELECT 1 FROM mio_canvases c WHERE c.owner_id=$1 AND c.id=b.id))`
+    : '';
+  const drama = installed!.drama
+    ? `OR (b.kind='drama_project' AND EXISTS(SELECT 1 FROM mio_drama_projects p WHERE p.owner_id=$1 AND p.id=b.id))`
+    : '';
+  if (!canvas && !drama) return;
+  await client.query(
+    `DELETE FROM mio_asset_holders h
+      USING jsonb_to_recordset($2::jsonb) b(asset_id uuid,kind text,id uuid)
+      WHERE h.owner_id=$1 AND h.holder_type='asset' AND h.holder_id=h.asset_id::text
+        AND h.asset_id=b.asset_id AND (false ${canvas} ${drama})`,
+    [ownerId, JSON.stringify(work)],
   );
 }
 
@@ -143,6 +183,7 @@ export async function handoffAssetBootstrap(
   ownerId: string,
   assetIds: readonly string[],
 ): Promise<void> {
+  if (assetIds.length === 0) return;
   await lockAssetOwner(client, ownerId);
   await client.query(
     `DELETE FROM mio_asset_holders h WHERE h.owner_id=$1 AND h.asset_id=ANY($2::uuid[])

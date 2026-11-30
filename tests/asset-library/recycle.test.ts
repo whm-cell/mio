@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { expect, test, vi } from 'vitest';
-import { replaceBusinessAssetReference } from '../../src/asset-library/references.ts';
+import {
+  lockAssetOwner,
+  replaceBusinessAssetReference,
+} from '../../src/asset-library/references.ts';
 import { personalFixture } from './personal-fixture.ts';
 
 const bin = '/api/v1/recycle-bin';
@@ -158,7 +161,7 @@ test('R04–R06 purge wins only once and clearing keeps both existing work and i
   const f = await recycleFixture();
   const output = await f.history();
   const other = await f.history();
-  const context = { type: 'canvas' as const, id: randomUUID() };
+  const context = await f.canvas();
   const positionId = `result:${randomUUID()}`;
   await f.transaction((client) =>
     replaceBusinessAssetReference(client, f.ownerId, {
@@ -273,4 +276,83 @@ test('restores one complete 500-node batch and installs 499 distinct file holds'
     [f.ownerId, folder.folderId],
   );
   expect(count.rows).toEqual([{ count: 499 }]);
+});
+
+test('restores a child to the actual frozen parent inside a separately selected deeper batch', async () => {
+  const f = await recycleFixture();
+  const create = (name: string, parentId: string | null = null) =>
+    f.personal.createFolder(f.ownerId, { name, parentId });
+  const original = await create('Original');
+  const parent = await create('Parent', original.folderId);
+  const child = await create('Child', parent.folderId);
+  const remove = async (folderId: string, baseRevision: number) =>
+    (
+      await f.personal.operate(f.ownerId, 'deletions', {
+        requestId: randomUUID(),
+        items: [{ kind: 'folder', folderId, baseRevision }],
+        targetFolderId: null,
+      })
+    ).recycleBatchIds[0]!;
+  const childBatch = await remove(child.folderId, child.revision);
+  const one = await create('Level 1');
+  const two = await create('Level 2', one.folderId);
+  const three = await create('Level 3', two.folderId);
+  const moved = await f.personal.operate(f.ownerId, 'moves', {
+    requestId: randomUUID(),
+    items: [{ kind: 'folder', folderId: original.folderId, baseRevision: original.revision }],
+    targetFolderId: three.folderId,
+  });
+  const movedOriginal = moved.folders.find((folder) => folder.folderId === original.folderId)!;
+  const parentBatch = await remove(original.folderId, movedOriginal.revision);
+  const response = await f.post('restores', [childBatch, parentBatch]);
+  expect(response.status).toBe(200);
+  const { items } = await response.json();
+  expect(items.map(({ recycleBatchId }: { recycleBatchId: string }) => recycleBatchId)).toEqual([
+    childBatch,
+    parentBatch,
+  ]);
+  expect(items[0]).toMatchObject({ actualParentId: parent.folderId, fallbackToRoot: false });
+  expect(items[0].actualPath.at(-1)).toMatchObject({ folderId: parent.folderId, name: 'Parent' });
+});
+
+test('drains more than one due page and isolates owners with a held lock or a failing transition', async () => {
+  const f = await recycleFixture();
+  const busyOwner = randomUUID(),
+    failingOwner = randomUUID();
+  const insert = async (owner: string, count: number, age: string) =>
+    f.pool.query(
+      `INSERT INTO mio_recycle_batches(id,owner_id,root_kind,root_id,state,deleted_at,expires_at,original_snapshot)
+     SELECT gen_random_uuid(),$1,'history',gen_random_uuid(),'open',statement_timestamp()-$3::interval,
+       statement_timestamp()-$3::interval+interval '30 days','{"displayName":"fixture"}'
+     FROM generate_series(1,$2)`,
+      [owner, count, age],
+    );
+  await f.transaction((client) => lockAssetOwner(client, busyOwner));
+  await insert(busyOwner, 1, '60 days');
+  await insert(failingOwner, 1, '59 days');
+  await insert(f.ownerId, 205, '58 days');
+  await f.pool
+    .query(`CREATE FUNCTION reject_expiry_for_one_owner() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'fixture owner blocked'; END $$;
+    CREATE TRIGGER reject_expiry_for_one_owner BEFORE UPDATE ON mio_recycle_batches FOR EACH ROW
+    WHEN(NEW.owner_id='${failingOwner}' AND NEW.state='purged') EXECUTE FUNCTION reject_expiry_for_one_owner()`);
+  const gate = await f.pool.connect();
+  try {
+    await gate.query('BEGIN');
+    await lockAssetOwner(gate, busyOwner);
+    expect(await f.store.recycle.expire()).toBe(205);
+    expect(
+      (
+        await f.pool.query(
+          "SELECT count(*)::int AS count FROM mio_recycle_batches WHERE state='open'",
+        )
+      ).rows,
+    ).toEqual([{ count: 2 }]);
+  } finally {
+    await gate.query('ROLLBACK');
+    gate.release();
+  }
+  await f.pool.query('DROP TRIGGER reject_expiry_for_one_owner ON mio_recycle_batches');
+  expect(await f.store.recycle.expire()).toBe(2);
+  expect(await f.store.recycle.expire(AbortSignal.abort())).toBe(0);
 });

@@ -106,7 +106,7 @@ export function createAssetGc(
     const rows = await store.read<{ object_key: string }>(
       `SELECT g.object_key FROM mio_asset_gc_objects g
       ${media ? '' : 'JOIN mio_asset_gc_requests r ON r.object_key=g.object_key'}
-      WHERE ${media ? 'g.owner_id=$1 AND g.media_asset_id IS NOT NULL' : 'r.owner_id=$1 AND r.settled_at IS NULL'}
+      WHERE ${media ? 'g.owner_id=$1 AND g.media_asset_id IS NOT NULL' : 'r.owner_id=$1 AND r.settled_at IS NULL AND g.media_asset_id IS NULL'}
       AND g.next_attempt_at<=clock_timestamp() AND (g.state='pending' OR (g.state='deleting' AND g.lease_until<=clock_timestamp()))
       ORDER BY g.next_attempt_at,g.object_key LIMIT 10`,
       [owner],
@@ -116,8 +116,9 @@ export function createAssetGc(
       if (objects.hasPendingWrites(row.object_key)) {
         await store.transaction(owner, async (client) => {
           await client.query(
-            "UPDATE mio_asset_gc_objects SET next_attempt_at=clock_timestamp()+interval '1 minute' WHERE object_key=$1 AND state='pending'",
-            [row.object_key],
+            `UPDATE mio_asset_gc_objects SET next_attempt_at=clock_timestamp()+interval '1 minute'
+            WHERE object_key=$1 AND state='pending' AND (media_asset_id IS NOT NULL)=$2`,
+            [row.object_key, media],
           );
         });
         continue;
@@ -142,6 +143,7 @@ export function createAssetGc(
         ).rows[0];
         if (
           !item ||
+          media !== (item.media_asset_id !== null) ||
           !item.due ||
           !['pending', 'deleting'].includes(item.state) ||
           (item.state === 'deleting' && item.leased)
@@ -282,6 +284,13 @@ function liveHolderConditions(tables: ReadonlySet<string>, audioSource: boolean)
   const conditions = [
     "h.holder_type IN ('avatar','conversation','provider_voice','audio_record','audio_job')",
     "h.holder_type LIKE 'canvas:%' OR h.holder_type LIKE 'drama_project:%'",
+    `h.holder_type='asset' AND h.holder_id=a.id::text AND a.asset_kind='original'
+      AND a.source_etag IS NOT NULL AND (
+        a.staging_key='mio/staging/'||a.id::text
+        AND NOT EXISTS(SELECT 1 FROM mio_personal_uploads u WHERE u.asset_id=a.id)
+        OR a.staging_key=a.raw_key AND a.raw_key='mio/raw/'||a.id::text||'/'||a.id::text
+          AND a.content_type='image/webp' AND a.filename ~ '^avatar-[0-9a-f-]{36}\\.webp$'
+      )`,
     `h.holder_type='asset' AND h.holder_id=a.id::text AND a.staging_key=a.raw_key
       AND a.asset_kind='original' AND a.content_type LIKE 'audio/%'
       ${audioSource ? "AND a.filename='voice-preview.mp3'" : ''}`,

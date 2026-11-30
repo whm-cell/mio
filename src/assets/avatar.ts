@@ -178,6 +178,7 @@ export function createAvatarOperations(
               throw new AssetError(409, 'ASSET_SOURCE_CHANGED');
             return value;
           };
+          await store.rememberObject(owner.userId, key);
           let published: Awaited<ReturnType<AssetObjectStore['head']>> | undefined;
           try {
             published = checkOutput(await wait(() => objects.head(key, signal), signal));
@@ -185,7 +186,6 @@ export function createAvatarOperations(
             if (statusCode(error) !== 404) throw error;
           }
           if (!published) {
-            await store.rememberObject(owner.userId, key);
             try {
               const value = await wait(
                 () => objects.putImage!(key, output, 'webp', sha256, signal, 'private'),

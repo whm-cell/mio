@@ -4,10 +4,11 @@ import type { RecycleStore } from './history-store.ts';
 const log = createLogger('app', 'recycle-bin');
 
 export function startRecycleExpiry(store: Pick<RecycleStore, 'expire'>) {
+  const stop = new AbortController();
   let pending: Promise<void> | undefined;
   const tick = () => {
     pending ??= store
-      .expire()
+      .expire(stop.signal)
       .then((purgedBatchCount) => {
         if (purgedBatchCount > 0) log.info('RECYCLE_EXPIRY_PURGED');
       })
@@ -22,6 +23,7 @@ export function startRecycleExpiry(store: Pick<RecycleStore, 'expire'>) {
   return {
     async close() {
       clearInterval(timer);
+      stop.abort();
       await pending;
     },
   };

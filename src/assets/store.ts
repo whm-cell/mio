@@ -105,6 +105,16 @@ export class AssetStore {
         (await client.query('SELECT 1 FROM mio_closed_accounts WHERE user_id=$1', [owner])).rowCount
       )
         throw new Error('ACCOUNT_DELETED');
+      await client.query('SELECT id FROM mio_assets WHERE raw_key=$1 FOR NO KEY UPDATE', [key]);
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended('mio:asset-gc:'||$1,0))", [
+        key,
+      ]);
+      const existing = await client.query(
+        `SELECT 1 FROM mio_asset_gc_objects WHERE object_key=$1 AND
+          (owner_id<>$2 OR state IN ('pending','deleting','deleted'))`,
+        [key, owner],
+      );
+      if (existing.rowCount) throw new AssetError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
       await client.query(
         `INSERT INTO mio_asset_gc_objects(object_key,owner_id,state) VALUES($1,$2,'held')
         ON CONFLICT(object_key) DO NOTHING`,

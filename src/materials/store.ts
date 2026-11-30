@@ -18,7 +18,11 @@ import type { AccountCredentialSnapshot } from '../providers/contracts.ts';
 import { MaterialAuthStore, withMaterialTransaction } from './auth-store.ts';
 import { checkMaterialAuthSchema } from './auth-schema.ts';
 import { checkMaterialSchema } from './schema.ts';
-import { lockAssetBinding, lockAssetOwner } from '../asset-library/references.ts';
+import {
+  handoffAssetBootstrap,
+  lockAssetBinding,
+  lockAssetOwner,
+} from '../asset-library/references.ts';
 import { assertVideoMaterialsIdle, videoMaterialSources } from './video-references.ts';
 
 const log = createLogger('app', 'material-store');
@@ -291,6 +295,7 @@ export class MaterialStore {
         VALUES($1,$2,'onelink',$3,$4,'image',$5,'registering',$6,$7)`,
         [id, owner, current.id, assetId, name, source, credential.credentialVersion],
       );
+      await handoffAssetBootstrap(client, owner, [assetId]);
       await this.claimGroupLease(client, owner, current.id, lease, 75);
       return {
         operation: (

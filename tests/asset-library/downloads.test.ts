@@ -273,6 +273,28 @@ describe('private download API', () => {
       [projectId, f.ownerId, cover],
     );
     await add('cover', cover);
+    const pending = { ...context, id: randomUUID() };
+    await f.pool.query(
+      `INSERT INTO mio_drama_operations(owner_id,source_project_id,project_id,snapshot)
+       VALUES($1,$2,$3,'{}')`,
+      [f.ownerId, projectId, pending.id],
+    );
+    await f.transaction((client) =>
+      replaceBusinessAssetReference(client, f.ownerId, {
+        context: pending,
+        positionId: 'cover',
+        assetIds: [cover],
+      }),
+    );
+    const pendingSource = {
+      kind: 'business_reference',
+      context: pending,
+      positionId: 'cover',
+      assetId: cover,
+    };
+    expect((await f.call(resolve, { source: pendingSource })).status).toBe(404);
+    expect((await f.call(manifest, { items: [pendingSource] })).status).toBe(404);
+
     await add(`subject/${randomUUID()}/task/${randomUUID()}`, candidate);
     const subject = randomUUID();
     await add(`subject/${subject}`, candidate);

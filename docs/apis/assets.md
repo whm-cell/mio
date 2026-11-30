@@ -315,7 +315,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 - `{kind:"generation_history",historyId}` 选取本人的活动历史。
 - `{kind:"item",libraryItemId}` 选取本人的活动个人库文件。
-- `{kind:"business_reference",assetId,context:{type:"canvas"|"drama_project",id},positionId}` 选取该作品中本人已保存的确切媒体位置。作品归档和来源历史回收后仍可按现存位置访问。
+- `{kind:"business_reference",assetId,context:{type:"canvas"|"drama_project",id},positionId}` 选取该作品中本人已保存的确切媒体位置。作品归档和来源历史回收后仍可按现存位置访问。清单和单文件解析均验证作品确实已创建且属于当前账号。
 
 成功：200 `{source,assetId,name,contentType,size,downloadUrl,expiresAt}`。`name` 使用逻辑名称及对应已登记媒体类型的扩展名，`size` 为原件字节数，`expiresAt` 为 UTC 秒级签名截止时间。临时 COS 凭据可提前失效。签名以 attachment 方式授权浏览器直连私有 COS GET，默认有效 5 分钟。续签时重新提交同一 `source`，并重新核对归属、状态和保存位置。
 
@@ -347,7 +347,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 错误：不可用游标或未知查询参数返回 400。
 
-副作用：只读。后台启动时及此后每小时扫描至多 200 个到期开放批次，按与交互操作相同的锁序执行逻辑清理。
+副作用：只读。后台启动时及此后每小时启动一轮，按每页最多 200 个开放批次推进本轮到期集合。忙碌或失败的账号留到后续轮次，其他账号继续清理，锁序与交互操作一致。
 
 ## POST /api/v1/recycle-bin/restores
 
@@ -385,4 +385,4 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 副作用：单事务永久清理当前语句快照中该账号的全部开放批次。随后发生的新删除保留在回收站。清空只更新数据库。
 
-普通媒体清扫的候选须释放全部有效持有。实删配置开启后，已认领原件的绑定与新读取统一返回 404 `ASSET_NOT_FOUND`。任务回执保留原逻辑身份。正式对象的实际确认和权限见 [COS 清扫契约](../integrations/cos.md#已解除全部持有的登记媒体)。
+普通媒体清扫的候选须释放全部有效持有。实删配置开启后，已认领原件的绑定与新读取统一返回 404 `ASSET_NOT_FOUND`。任务完成态回执保留原任务状态和结果 ID。已清扫的结果无法取签，依赖已清扫冻结输入的新重试返回 404 `ASSET_NOT_FOUND`。正式对象的实际确认和权限见 [COS 清扫契约](../integrations/cos.md#已解除全部持有的登记媒体)。

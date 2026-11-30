@@ -280,20 +280,34 @@ async function businessFiles(
   sources: readonly BusinessDownloadSource[],
 ): Promise<LogicalFile[]> {
   if (sources.length === 0) return [];
+  const {
+    rows: [installed],
+  } = await client.query<{ canvas: boolean; drama: boolean }>(
+    `SELECT to_regclass('mio_canvases') IS NOT NULL AS canvas,
+      to_regclass('mio_drama_projects') IS NOT NULL AS drama`,
+  );
+  const canvas = installed!.canvas
+    ? 'EXISTS(SELECT 1 FROM mio_canvases c WHERE c.owner_id=$1 AND c.id=r.context_id)'
+    : 'false';
+  const drama = installed!.drama
+    ? 'EXISTS(SELECT 1 FROM mio_drama_projects p WHERE p.owner_id=$1 AND p.id=r.context_id)'
+    : 'false';
   const positions = sources.map((source, index) => ({
     index,
     asset_id: source.assetId,
     holder_type: businessHolderType(source.context),
     holder_id: source.positionId,
+    context_id: source.context.id,
     drama: source.context.type === 'drama_project',
   }));
   const { rowCount } = await client.query(
     `SELECT r.index FROM jsonb_to_recordset($2::jsonb)
-      r(index integer,asset_id uuid,holder_type text,holder_id text,drama boolean)
+      r(index integer,asset_id uuid,holder_type text,holder_id text,context_id uuid,drama boolean)
     JOIN mio_asset_holders h ON h.owner_id=$1 AND h.asset_id=r.asset_id
       AND h.holder_type=r.holder_type AND h.holder_id=r.holder_id
     JOIN mio_assets a ON a.owner_id=h.owner_id AND a.id=h.asset_id
-    WHERE h.holder_id NOT LIKE '%/task/%' AND (a.content_type ~* '^(image|audio|video)/'
+    WHERE (CASE WHEN r.drama THEN ${drama} ELSE ${canvas} END)
+      AND h.holder_id NOT LIKE '%/task/%' AND (a.content_type ~* '^(image|audio|video)/'
       OR (r.drama AND ((lower(a.content_type)=ANY($3::text[]) AND h.holder_id ~ $4)
         OR (lower(a.content_type)=$5 AND h.holder_id ~ $6))))`,
     [

@@ -97,7 +97,7 @@ test('clear, independent canvas occurrences, an archived project and a retained 
     })
   ).items[0]!;
   const other = await f.history();
-  const canvas = { type: 'canvas' as const, id: randomUUID() };
+  const canvas = await f.canvas();
   const archive = { type: 'drama_project' as const, id: randomUUID() };
   const reference = (
     context: typeof canvas | typeof archive,
@@ -410,4 +410,54 @@ test('reconnects after the actual acknowledgement connection is terminated', asy
   expect(await f.gc.collect(f.ownerId, signal())).toEqual({ done: true, remaining: 0 });
   expect(f.deletion.mock.calls.map(([key]) => key)).toEqual([exactKey]);
   expect((await f.journal(exactKey))?.state).toBe('deleted');
+});
+
+test('retains a normally completed upload until a real work adopts and releases it', async () => {
+  const f = await gcFixture();
+  const store = new AssetStore(f.pool);
+  const assetId = randomUUID(),
+    lease = randomUUID();
+  await store.create(assetId, f.ownerId, 'native.png', 'image/png', 42);
+  expect(await store.claim(assetId, f.ownerId, 'upload-etag', lease)).not.toBeNull();
+  const rawKey = `mio/raw/${assetId}/${randomUUID()}`;
+  expect(await store.commit(assetId, f.ownerId, lease, rawKey)).not.toBeNull();
+  expect(await f.gc.inspect(f.ownerId, assetId)).toBeNull();
+  const relation = (context: { type: 'canvas'; id: string }, assetIds: string[]) =>
+    f.transaction((client) =>
+      replaceBusinessAssetReference(client, f.ownerId, {
+        context,
+        positionId: 'result:native',
+        assetIds,
+      }),
+    );
+  const pending = { type: 'canvas' as const, id: randomUUID() };
+  await relation(pending, [assetId]);
+  await relation(pending, []);
+  expect(await f.gc.inspect(f.ownerId, assetId)).toBeNull();
+  const canvas = await f.canvas();
+  await relation(canvas, [assetId]);
+  await relation(canvas, []);
+  expect(await f.gc.inspect(f.ownerId, assetId)).toMatchObject({ exactObjectKeys: [rawKey] });
+});
+
+test('keeps ordinary claims reserved for the dedicated collector through disabled mode and process restart', async () => {
+  const f = await gcFixture();
+  const assetId = await f.asset();
+  const key = await f.key(assetId);
+  expect(await f.gc.inspect(f.ownerId, assetId)).toMatchObject({ exactObjectKeys: [key] });
+  const accountRemove = vi.fn(async () => {
+    throw new Error('wrong credential');
+  });
+  const legacy = createAssetGc(f.domain, { ...f.objects, delete: accountRemove }, true);
+  await legacy.enqueue(f.ownerId, [key]);
+  expect(await legacy.collect(f.ownerId, signal())).toEqual({ done: false, remaining: 1 });
+  expect(accountRemove).not.toHaveBeenCalled();
+  expect(f.head).not.toHaveBeenCalled();
+  await expect(f.dry.collect(f.ownerId, signal())).rejects.toThrow('ASSET_GC_NOT_READY');
+  expect(f.cloud.has(key)).toBe(true);
+  const restarted = createMediaAssetGc(new AccountDomainStore(f.pool), f.objects, [], true);
+  expect(await restarted.collect(f.ownerId, signal())).toEqual({ done: true, remaining: 0 });
+  expect(f.deletion).toHaveBeenCalledExactlyOnceWith(key, expect.any(AbortSignal));
+  expect(await legacy.collect(f.ownerId, signal())).toEqual({ done: true, remaining: 0 });
+  expect(accountRemove).not.toHaveBeenCalled();
 });

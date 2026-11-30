@@ -8,6 +8,7 @@ import {
   collectDeletedAccountAssets,
   deleteAssetAccountRows,
   releaseDeletedAccountHolds,
+  remainingAccountAssets,
 } from '../assets/account-deletion.ts';
 import { deleteGenerationFiles, deleteGenerationRows } from '../generations/account-deletion.ts';
 import { deleteComputeAccount } from '../compute/account-deletion.ts';
@@ -267,12 +268,7 @@ export async function createAccountDeletionRuntime(options: RuntimeOptions) {
         const physical = await gc.collect(job.user_id, signal);
         remaining += physical.remaining;
         remaining += Number(
-          (
-            await media.read<{ count: string }>(
-              'SELECT count(*) FROM mio_assets WHERE owner_id=$1',
-              [job.user_id],
-            )
-          )[0]!.count,
+          (await media.read<{ count: string }>(remainingAccountAssets, [job.user_id]))[0]!.count,
         );
         remaining += Number(
           (

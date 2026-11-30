@@ -6,7 +6,7 @@ import type { StorageHolderSnapshot } from './storage.ts';
 const log = createLogger('app', 'storage-reconciliation');
 export type StorageHolderSource = {
   type: string;
-  read: (owner: string) => Promise<readonly StorageHolderSnapshot[]>;
+  read: (owner: string, purpose?: 'gc') => Promise<readonly StorageHolderSnapshot[]>;
 };
 
 /** Keyset batches, one pass at a time. Source failures retain existing durable references. */

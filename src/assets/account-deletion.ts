@@ -1,4 +1,5 @@
 import type { AccountDomainStore } from '../account-deletion/domain-store.ts';
+import { canvasGrantRetention } from './gc.ts';
 import type { AssetGc } from './gc.ts';
 import { releaseCanvasAccountRows } from '../canvas/account-deletion.ts';
 
@@ -172,26 +173,49 @@ export async function collectDeletedAccountAssets(
   return { done: result.done && missing === 0, remaining: result.remaining + missing };
 }
 
+const retainedCanvasSource = `EXISTS(SELECT 1 FROM mio_asset_gc_objects g JOIN mio_asset_gc_requests r USING(object_key)
+  WHERE g.object_key=a.raw_key AND r.owner_id=a.owner_id AND r.retained_at IS NOT NULL
+    AND g.retained_reason='${canvasGrantRetention}')`;
+
+export const remainingAccountAssets = `SELECT (
+  SELECT count(*) FROM mio_assets a WHERE a.owner_id=$1
+    AND NOT (a.staging_key IS NOT DISTINCT FROM a.raw_key AND a.filename='media' AND a.source_etag IS NULL
+      AND a.lease_id IS NULL AND a.lease_until IS NULL AND a.staging_deleted_at IS NOT NULL
+      AND ${retainedCanvasSource})
+  ) + (SELECT count(*) FROM mio_asset_derivative_intents WHERE owner_id=$1) AS count`;
+
 export function deleteAssetAccountRows(store: AccountDomainStore, owner: string) {
   return store.batch(owner, 'assets', async (client) => {
+    await client.query('SELECT owner_id FROM mio_storage_usage WHERE owner_id=$1 FOR UPDATE', [
+      owner,
+    ]);
     await client.query(
-      'DELETE FROM mio_asset_derivative_intents WHERE asset_id IN (SELECT id FROM mio_assets WHERE owner_id=$1 ORDER BY id LIMIT 100)',
+      `DELETE FROM mio_asset_derivative_intents WHERE ctid IN
+        (SELECT ctid FROM mio_asset_derivative_intents WHERE owner_id=$1 ORDER BY asset_id LIMIT 100)`,
       [owner],
     );
     await client.query(
       `DELETE FROM mio_assets WHERE id IN (SELECT a.id FROM mio_assets a WHERE a.owner_id=$1
       AND NOT EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.asset_id=a.id)
-      AND (a.staging_key IS NULL OR a.staging_deleted_at IS NOT NULL)
+      AND NOT EXISTS(SELECT 1 FROM mio_asset_derivative_intents i WHERE i.asset_id=a.id)
+      AND (a.staging_key IS NULL OR a.staging_key=a.raw_key OR a.staging_deleted_at IS NOT NULL)
       AND (a.raw_key IS NULL OR EXISTS(SELECT 1 FROM mio_asset_gc_objects g WHERE g.object_key=a.raw_key AND g.state='deleted'))
       ORDER BY a.id LIMIT 100)`,
       [owner],
     );
+    // The retired account keeps no user-facing filename, upload locator or lease for a retained key.
+    await client.query(
+      `UPDATE mio_assets SET filename='media',staging_key=raw_key,source_etag=NULL,lease_id=NULL,lease_until=NULL,
+        staging_deleted_at=COALESCE(staging_deleted_at,clock_timestamp())
+      WHERE id IN (SELECT a.id FROM mio_assets a WHERE a.owner_id=$1 AND a.state='ready'
+        AND (a.staging_key IS NULL OR a.staging_key=a.raw_key OR a.staging_deleted_at IS NOT NULL)
+        AND (a.filename<>'media' OR a.staging_key IS DISTINCT FROM a.raw_key OR a.source_etag IS NOT NULL
+          OR a.lease_id IS NOT NULL OR a.lease_until IS NOT NULL OR a.staging_deleted_at IS NULL)
+        AND ${retainedCanvasSource} ORDER BY a.id LIMIT 100)`,
+      [owner],
+    );
     const remaining = Number(
-      (
-        await client.query<{ count: string }>('SELECT count(*) FROM mio_assets WHERE owner_id=$1', [
-          owner,
-        ])
-      ).rows[0]!.count,
+      (await client.query<{ count: string }>(remainingAccountAssets, [owner])).rows[0]!.count,
     );
     if (!remaining) {
       await client.query('DELETE FROM mio_storage_objects WHERE owner_id=$1', [owner]);

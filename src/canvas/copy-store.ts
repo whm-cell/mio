@@ -98,10 +98,7 @@ async function copyGrants(
     SELECT $1,m.canvas_id,g.asset_id,g.source_owner_id FROM ${mapping}
     JOIN mio_canvas_granted_assets g ON g.owner_id=$1 AND g.canvas_id=m.source_id
     JOIN mio_assets a ON a.id=g.asset_id AND a.owner_id=g.source_owner_id
-    JOIN mio_asset_holders holder ON holder.owner_id=a.owner_id AND holder.asset_id=a.id
-      AND holder.holder_type='canvas-shared:'||m.source_id::text AND holder.holder_id=a.id::text
     WHERE a.state='ready' AND a.raw_key IS NOT NULL
-      AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=g.source_owner_id)
       AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
         AND gc.state IN ('pending','deleting','deleted'))
       AND (EXISTS(SELECT 1 FROM mio_canvas_inputs i WHERE i.owner_id=$1 AND i.canvas_id=m.source_id
@@ -112,7 +109,8 @@ async function copyGrants(
           AND sel.canvas_id=n.canvas_id AND sel.node_id=n.node_id
         JOIN mio_canvas_results r ON r.owner_id=sel.owner_id AND r.canvas_id=sel.canvas_id
           AND r.node_id=sel.node_id AND r.batch_id=sel.batch_id AND r.granted_asset_id=a.id
-        WHERE n.owner_id=$1 AND n.canvas_id=m.source_id AND NOT n.removed))`,
+        WHERE n.owner_id=$1 AND n.canvas_id=m.source_id AND NOT n.removed))
+    ORDER BY a.id FOR NO KEY UPDATE OF a`,
     [owner, sources, canvases],
   );
   if (copied.rowCount) await holdGrantedAssets(client, owner, canvases);
@@ -216,8 +214,7 @@ async function copyStoredCanvases(
     identities,
   );
   await copyGrants(client, owner, sources, canvases);
-  // Project copies can contain an unavailable grant after the physical owner's closure.
-  // Drop only its saved assetId slots so the new document matches the positions that can be retained.
+  // Any physically unavailable grant is omitted together with its saved slots.
   await clearUnavailableGrantedInputs(client, owner, sources, canvases);
   await client.query(
     `WITH copied AS (

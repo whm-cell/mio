@@ -329,11 +329,11 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 输入：`{items}` 或 `{dramaProjectId}`，Origin 和 JSON 规则同下载解析，正文上限 256 KiB。`items` 为 1 至 200 个不同逻辑身份，可混合单文件 `source` 和 `{kind:"folder",folderId}`。`dramaProjectId` 取本人项目总览中的媒体封面、主体当前定稿、当前分镜定稿图和视频、当前分镜配音与成功成片。每个位置均需具有本人有效持有。
 
-成功：200 `{directories,files,expiresAt}`。`directories` 为 `{folderId,path}` 数组，包含空目录。`files` 在单文件解析字段上附加包内 `path`、`sha256` 及 `crc64`。摘要来自 COS `HEAD`，字段缺失时相应值为 `null`。CRC64 以十进制字符串表达。服务端按原件去重并有界读取元数据。下载仍以逻辑身份输出不同副本。新签名在元数据全部核验后产生，清单级 `expiresAt` 为最早的文件签名截止。`files[].source` 可单独续签。
+成功：200 `{directories,files,expiresAt}`。`directories` 为 `{folderId,path}` 数组，包含空目录。`files` 在单文件解析字段上附加包内 `path`、`sha256` 及 `crc64`。摘要来自 COS `HEAD`，字段缺失时相应值为 `null`。CRC64 以十进制字符串表达。服务端按原件去重并有界并发核验元数据。单次 HEAD 等待最多 4 秒，整次元数据核验最多 10 秒。下载以逻辑身份输出不同副本。新签名在元数据全部核验后产生，清单级 `expiresAt` 为最早的文件签名截止。`files[].source` 可单独续签。
 
 目录递归展开，父子同选保留一次，展开上限 500 包含目录及文件。路径使用 UTF-8 相对路径和 `/`，总长不超过 240 字节。同级名称冲突按稳定逻辑身份编号，规范化处理穿越、非法字符与超长名称。源名称和目录位置保持原样。
 
-错误：重复选择或超过请求上限返回 400。无权、缺失或彻底删除返回 404。本人回收条目、展开超限及原件大小不一致返回 409。任一项失败时整次请求失败。
+错误：重复选择或超过请求上限返回 400。无权、缺失或彻底删除返回 404。本人回收条目、展开超限及原件大小不一致返回 409。元数据服务故障或超时返回 503。任一项失败时整次请求失败。
 
 副作用：应用只返回 JSON 清单和签名。浏览器从 COS 读取并流式组装本地 ZIP。
 
@@ -355,7 +355,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 输入：JSON `{requestId,batchIds}`。`requestId` 为小写 UUID v4，`batchIds` 为 1 至 200 个不同的小写 UUID v4。输入顺序属于幂等请求内容。
 
-成功：200 `{items:[{recycleBatchId,kind,actualParentId,actualPath,actualName,renamed,fallbackToRoot}]}`，按输入顺序返回。同请求 ID 和同输入重放原响应。历史恢复原记录和完成时间。个人库从冻结批次恢复，`actualPath` 是从我的资产根到实际父目录的面包屑，文件名另见 `actualName`。历史的 `actualPath` 为空数组。原父目录失效或当前位置无法容纳完整子树时落在根目录。文件夹同名按“副本”“副本 2”等编号，文件可同名。
+成功：200 `{items:[{recycleBatchId,kind,actualParentId,actualPath,actualName,renamed,fallbackToRoot}]}`，按输入顺序返回。同请求 ID 和同输入重放原响应。历史恢复原记录和完成时间。个人库从冻结批次恢复，`actualPath` 是从我的资产根到实际父目录的面包屑，文件名另见 `actualName`。历史的 `actualPath` 为空数组。原父目录失效或当前位置无法容纳完整子树时落在根目录。文件夹同名按“副本”“副本 2”等编号，文件可同名。批量恢复在账号写锁下为同一父目录安排名称，先恢复同批中依赖的父目录，再按该处理顺序为同级冲突分配名称。
 
 错误：缺失或他人批次返回 404 `RECYCLE_BATCH_NOT_FOUND`。已到期返回 409 `RECYCLE_BATCH_EXPIRED`，已终结返回 409 `RECYCLE_BATCH_NOT_OPEN`。同请求 ID 异参返回 409 `IDEMPOTENCY_CONFLICT`。重复 ID 返回 400 `BODY_INVALID`。
 

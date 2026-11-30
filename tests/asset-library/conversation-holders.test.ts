@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
+import { createMediaAssetGc } from '../../src/assets/gc.ts';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,7 +21,7 @@ import * as mixedPersistence from '../../src/dsh/mixed-session-persistence.ts';
 import { kernelRuntime, modelOptions, ScriptedModel } from '../support/kernel-runtime.ts';
 import { libraryFixture } from './fixture.ts';
 
-async function conversationFixture() {
+async function conversationFixture(protect = false) {
   const f = await libraryFixture();
   await f.pool.query(conversationSchemaSQL);
   const store = await createConversationStore(f.database.url);
@@ -63,6 +65,10 @@ async function conversationFixture() {
     undefined,
     undefined,
     sync,
+    protect
+      ? (owner, id, assetIds) =>
+          storage.protectHolder(owner, { type: 'conversation', id, assetIds })
+      : undefined,
   );
   onTestFinished(() => service.close());
   const holders = async (id: string) =>
@@ -504,4 +510,79 @@ it('propagates fork and archive holder failures and recovers through their exist
     archivedAt: firstArchive!.toISOString(),
   });
   expect(await f.holders(target.id)).toEqual([]);
+});
+
+it('collects unrelated media during a running text request while preserving persisted and prospective holds', async () => {
+  const f = await conversationFixture(true);
+  const conversation = await f.service.create(f.actor);
+  const nativeId = (await f.store.owned(f.actor, conversation.id)).dsh_session_id;
+  const [stored, prospective, unrelated] = await Promise.all([f.asset(), f.asset(), f.asset()]);
+  f.nativeAssets.set(nativeId, [stored]);
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const requestId = randomUUID();
+  vi.spyOn(f.engine, 'run').mockImplementation(async (_native, _request, _text, durable) => {
+    await durable();
+    entered.resolve();
+    await finish.promise;
+    return 'completed';
+  });
+  const keys = new Set(
+    (await f.pool.query<{ raw_key: string }>('SELECT raw_key FROM mio_assets')).rows.map(
+      ({ raw_key }) => raw_key,
+    ),
+  );
+  const objects = {
+    ...f.objects,
+    hasPendingWrites: () => false,
+    head: async (key: string) => {
+      if (!keys.has(key)) throw Object.assign(new Error('absent'), { statusCode: 404 });
+      return { size: 42, etag: 'known' };
+    },
+    delete: async (key: string) => {
+      keys.delete(key);
+    },
+  };
+  const gc = createMediaAssetGc(
+    new AccountDomainStore(f.pool),
+    objects,
+    [{ type: 'conversation', read: (owner, purpose) => f.service.storageHolders(owner, purpose) }],
+    true,
+  );
+  await f.service.send(f.actor, conversation.id, requestId, '纯文字请求');
+  try {
+    await entered.promise;
+    expect((await f.service.request(f.actor, conversation.id, requestId)).status).toBe(
+      'input-persisted',
+    );
+    // The same pre-persistence write used by a successful vision or tool result.
+    await f.storage.protectHolder(f.ownerId, {
+      type: 'conversation',
+      id: conversation.id,
+      assetIds: [prospective],
+    });
+    expect(await f.service.storageHolders(f.ownerId)).toEqual([
+      { type: 'conversation', id: conversation.id, assetIds: null },
+    ]);
+    expect(await f.service.storageHolders(f.ownerId, 'gc')).toEqual([
+      { type: 'conversation', id: conversation.id, assetIds: [stored] },
+    ]);
+    expect(await gc.inspect(f.ownerId, stored)).toBeNull();
+    expect(await gc.inspect(f.ownerId, prospective)).toBeNull();
+
+    f.retainedAssetIds.mockRejectedValueOnce(new Error('native history down'));
+    await expect(gc.inspect(f.ownerId, unrelated)).rejects.toThrow('native history down');
+    expect((await f.pool.query('SELECT 1 FROM mio_asset_gc_objects')).rowCount).toBe(0);
+    const claim = await gc.inspect(f.ownerId, unrelated);
+    expect(claim?.exactObjectKeys).toHaveLength(1);
+    expect(await gc.collect(f.ownerId, AbortSignal.timeout(1000))).toEqual({
+      done: true,
+      remaining: 0,
+    });
+    expect(keys.has(claim!.exactObjectKeys[0]!)).toBe(false);
+    expect(keys.size).toBe(2);
+    expect(await f.holders(conversation.id)).toEqual([prospective]);
+  } finally {
+    finish.resolve();
+  }
 });

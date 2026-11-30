@@ -3,7 +3,6 @@ import { createId } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { CanvasError } from './contracts.ts';
 import type { CopyContents } from './copy-store.ts';
-import { parseCanvasDocument } from './document.ts';
 import { holdGrantedAssets } from './granted-assets.ts';
 import { insertCanvas, insertProject } from './project-store.ts';
 import { holdCanvasResultAssets } from './result-holders.ts';
@@ -16,34 +15,32 @@ export interface ShareImport {
   readonly sourceCanvasId: string;
 }
 
-type Snapshot = Awaited<ReturnType<typeof readShareSnapshot>>['snapshot'];
+type Projection = Awaited<ReturnType<typeof readShareSnapshot>>;
 
 async function importNodes(
   client: PoolClient,
   owner: string,
   canvasId: string,
-  snapshot: Snapshot,
-  sourceOwner: string,
+  { snapshot, nodeTypes, inputs, sourceOwnerId }: Projection,
 ) {
-  const compiled = parseCanvasDocument(snapshot.document);
-  const foreign = sourceOwner !== owner;
+  const foreign = sourceOwnerId !== owner;
   const resultAssets = snapshot.nodeStates.flatMap((node) =>
     node.outputs.flatMap((result) => ('assetId' in result ? [result.assetId] : [])),
   );
-  const inputAssets = compiled.inputs.map((input) => input.selection.assetId!);
+  const inputAssets = inputs.map((input) => input.assetId);
   const assets = [...new Set([...resultAssets, ...inputAssets])];
   if (foreign && assets.length > 0) {
     await client.query(
       `INSERT INTO mio_canvas_granted_assets(owner_id,canvas_id,asset_id,source_owner_id)
         SELECT $1,$2,id,$4 FROM unnest($3::uuid[]) id`,
-      [owner, canvasId, assets, sourceOwner],
+      [owner, canvasId, assets, sourceOwnerId],
     );
     await holdGrantedAssets(client, owner, [canvasId]);
   }
 
   const nodes = snapshot.nodeStates.map((node) => ({
     node_id: node.nodeId,
-    node_type: compiled.nodes.get(node.nodeId)!,
+    node_type: nodeTypes.get(node.nodeId)!,
     batch_id: node.outputs.length > 0 ? createId() : null,
   }));
   const outputs = snapshot.nodeStates.flatMap((node) =>
@@ -77,7 +74,7 @@ async function importNodes(
       FROM batches b JOIN outputs r USING(node_id)`,
     [owner, canvasId, JSON.stringify(nodes), JSON.stringify(outputs), foreign],
   );
-  if (compiled.inputs.length > 0) {
+  if (inputs.length > 0) {
     await client.query(
       `WITH inserted AS (
         INSERT INTO mio_canvas_inputs(owner_id,canvas_id,node_id,position_id,asset_id,granted_asset_id,position_order)
@@ -92,8 +89,8 @@ async function importNodes(
       [
         owner,
         canvasId,
-        compiled.inputs.map((input) => input.nodeId),
-        compiled.inputs.map((input) => input.positionId),
+        inputs.map((input) => input.nodeId),
+        inputs.map((input) => input.positionId),
         inputAssets,
         foreign,
       ],
@@ -108,7 +105,8 @@ export async function importSharedCanvas(
   input: ShareImport,
 ): Promise<CopyContents> {
   // All source mutations use the same owner lock. A rotated/closed share can no longer publish.
-  const { sourceCanvasId, sourceOwnerId, snapshot } = await readShareSnapshot(client, input.token);
+  const projection = await readShareSnapshot(client, input.token, true);
+  const { sourceCanvasId, sourceOwnerId, snapshot } = projection;
   if (sourceCanvasId !== input.sourceCanvasId || sourceOwnerId !== input.sourceOwnerId)
     throw new CanvasError(HTTP_STATUS.NOT_FOUND, 'SHARE_NOT_FOUND');
   const projectId = await insertProject(client, owner, snapshot.title);
@@ -119,6 +117,6 @@ export async function importSharedCanvas(
     snapshot.title,
     snapshot.document,
   );
-  await importNodes(client, owner, canvasId, snapshot, sourceOwnerId);
+  await importNodes(client, owner, canvasId, projection);
   return { projectId, canvasId };
 }

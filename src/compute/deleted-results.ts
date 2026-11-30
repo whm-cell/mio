@@ -92,7 +92,8 @@ export async function reclaimDeletedTranscode(
   gc: AssetGc,
 ) {
   const result = parseComputeResultV1(value);
-  if (result.state === 'succeeded') await gc.enqueue(attempt.owner_id, [result.output.key]);
+  if (result.state === 'succeeded')
+    await gc.enqueue(attempt.owner_id, [result.output.key], undefined, true);
 }
 
 export async function reclaimDeletedMedia(
@@ -123,12 +124,13 @@ export async function reclaimDeletedMedia(
     // Another valid cleanup may already have deleted this immutable manifest after journaling all members.
     const keys = await gc.knownManifestKeys(attempt.owner_id, result.manifest);
     if (!keys) throw error;
-    await gc.enqueue(attempt.owner_id, keys, result.manifest);
+    await gc.enqueue(attempt.owner_id, keys, result.manifest, true);
     return;
   }
   await gc.enqueue(
     attempt.owner_id,
     [result.manifest.key, ...manifest.files.map((file) => file.key)],
     result.manifest,
+    true,
   );
 }

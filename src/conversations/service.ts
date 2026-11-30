@@ -473,13 +473,15 @@ export function createConversationService(
         rows.map((row) => row.id),
       );
     },
-    storageHolders(owner: string) {
+    storageHolders(owner: string, purpose?: 'gc') {
       return ownerWork.run(owner, async () => {
         if (!engine.retainedAssetIds) throw new Error('CONVERSATION_STORAGE_UNAVAILABLE');
         const rows = await store.storageConversations(owner);
         const holders: StorageHolderSnapshot[] = [];
         for (const row of rows) {
-          if (protectStorageHolders && row.active_request) {
+          // GC holds the media owner lock and also checks committed prospective holds.
+          // Reconciliation replaces holds, so it must wait for the active writer to finish.
+          if (protectStorageHolders && row.active_request && purpose !== 'gc') {
             holders.push({ type: 'conversation', id: row.id, assetIds: null });
             continue;
           }

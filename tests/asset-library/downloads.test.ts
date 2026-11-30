@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
+import { setTimeout as delay } from 'node:timers/promises';
 import { describe, expect, test, vi, onTestFinished } from 'vitest';
 import { downloadName, downloadPaths } from '../../src/asset-library/download-paths.ts';
+import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import { replaceBusinessAssetReference } from '../../src/asset-library/references.ts';
 import { dramaSchemaSQL } from '../../src/drama/schema.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
@@ -38,7 +40,7 @@ async function downloadFixture() {
     (key: string, name?: string) =>
       `http://127.0.0.1:${address.port}/${key}?${new URLSearchParams({ name: name ?? '', version: String(++generation), 'q-sign-time': `${Math.floor(Date.now() / 1000)};${Math.floor(Date.now() / 1000) + 297}` })}`,
   );
-  const head = vi.fn(async () => ({
+  const head = vi.fn<AssetObjectStore['head']>(async () => ({
     size: contents.length,
     etag: 'opaque-etag',
     sha256: digest(contents),
@@ -214,6 +216,86 @@ describe('private download API', () => {
     );
     expect((await f.call(manifest, { items: [folder(big.folderId)] })).status).toBe(409);
     expect(f.head).not.toHaveBeenCalled();
+    expect(f.sign).not.toHaveBeenCalled();
+  });
+
+  test('signs 499 distinct originals within the bounded HEAD budget', async () => {
+    const f = await downloadFixture();
+    const root = await f.createFolder('完整清单');
+    await f.pool.query(
+      `WITH keys AS MATERIALIZED (
+        SELECT gen_random_uuid() AS id,gen_random_uuid() AS version,i FROM generate_series(1,499) i
+      ), assets AS (
+        INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at)
+        SELECT id,$1,'image.png','image/png',42,'mio/staging/'||id,'mio/raw/'||id||'/'||version,'ready',now()
+        FROM keys RETURNING id
+      )
+      INSERT INTO mio_personal_items(owner_id,folder_id,name,asset_id,media_type,source)
+      SELECT $1,$2,'图片 '||k.i,k.id,'image','{}' FROM keys k JOIN assets a USING (id)`,
+      [f.ownerId, root.folderId],
+    );
+    let active = 0;
+    let peak = 0;
+    const keys = new Set<string>();
+    const sha256 = digest(f.contents);
+    f.head.mockImplementation(async (key, signal) => {
+      keys.add(key);
+      peak = Math.max(peak, ++active);
+      try {
+        await delay(80, undefined, { signal });
+        return { size: 42, etag: 'test', sha256, crc64: '1234' };
+      } finally {
+        active--;
+      }
+    });
+    const started = performance.now();
+    const result = await f.call(manifest, { items: [folder(root.folderId)] });
+    const view = await result.json();
+    const elapsed = Math.round(performance.now() - started);
+    expect(result.status).toBe(200);
+    expect(view.directories).toHaveLength(1);
+    expect(view.files).toHaveLength(499);
+    expect(view.files.every((file: { sha256: string }) => file.sha256 === sha256)).toBe(true);
+    expect(keys.size).toBe(499);
+    expect(f.head).toHaveBeenCalledTimes(499);
+    expect(f.sign).toHaveBeenCalledTimes(499);
+    expect(peak).toBeGreaterThan(10);
+    expect(peak).toBeLessThanOrEqual(24);
+    expect(elapsed).toBeLessThan(4000);
+    process.stdout
+      .write(`499-original download manifest returned ${result.status} after ${elapsed} ms with 499 HEADs at 80 ms each
+`);
+  });
+
+  test('keeps storage and source errors and stops outstanding HEAD waits before any signing', async () => {
+    const f = await downloadFixture();
+    const sources = await Promise.all(
+      Array.from({ length: 3 }, async () => history((await f.history()).historyId)),
+    );
+    const attempted: AbortSignal[] = [];
+    f.head.mockImplementation(async (_key, signal) => {
+      attempted.push(signal!);
+      if (attempted.length === 1)
+        throw Object.assign(new Error('storage down'), { statusCode: 503 });
+      await delay(5000, undefined, { signal });
+      throw new Error('must cancel sibling HEAD');
+    });
+    const unavailable = await f.call(manifest, { items: sources });
+    expect(unavailable.status).toBe(503);
+    expect(await unavailable.json()).toMatchObject({ error: { code: 'ASSET_UNAVAILABLE' } });
+    expect(attempted).toHaveLength(3);
+    expect(attempted.every(({ aborted }) => aborted)).toBe(true);
+    expect(f.sign).not.toHaveBeenCalled();
+
+    f.head.mockRejectedValue(Object.assign(new Error('missing'), { statusCode: 404 }));
+    expect((await f.call(manifest, { items: sources })).status).toBe(404);
+    f.head.mockResolvedValue({
+      size: 41,
+      etag: 'changed',
+      sha256: digest(f.contents),
+      crc64: '1234',
+    });
+    expect((await f.call(manifest, { items: sources })).status).toBe(409);
     expect(f.sign).not.toHaveBeenCalled();
   });
 

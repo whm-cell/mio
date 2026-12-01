@@ -1,114 +1,128 @@
 # Mio 创作工作台接口承接 PRD
 
-**状态**：待评审。本文规划 `miioo` 独立创作工作台（`/workspace/create`：`图片 / 视频 / 配音` 三栏直连生成页）接入 Mio 后端的产品规则、薄编排接口、配音与录音克隆增量契约及本期开发单元安排。本文当前仅交付规划，不直接改写现行规范、生产源码或数据库。各开发单元的开发授权、候选验证与业务接受沿[当前任务的生命周期](../../coordination.md#当前任务的生命周期)与[规划交付要求](../../coordination.md#规划交付要求)分别记录。核对基线为仓库提交 `16a35cd8`；实施前须以目标基线复核。[任务资料入口](../index.md) · [统一资产库 PRD](../unified-asset-library/prd.md) · [画布接口承接 PRD](../canvas-integration/prd.md) · [语音与复刻 PRD](../onelink-audio-generation/prd.md) · [旧后端数据迁移 PRD](../legacy-migration/prd.md)
+**状态**：待评审。本文规划 `miioo` 独立创作工作台（`/workspace/create`：`图片 / 视频 / 配音` 三栏直连生成页）接入 Mio 所需的最小后端改动。创作工作台没有自己的业务文档实体，本文因此**不新建业务模块或任务表**，只在既有的基本能力函数层（`src/generations/`、`src/audio/`）与中层资产库（`src/asset-library/`）原位补齐缺口。本文当前仅交付规划，不改写现行规范、生产源码或数据库；开发授权、候选验证与业务接受沿[当前任务的生命周期](../../coordination.md#当前任务的生命周期)与[规划交付要求](../../coordination.md#规划交付要求)分别记录。核对基线为仓库提交 `16a35cd8`；实施前须以目标基线复核。[任务资料入口](../index.md) · [统一资产库 PRD](../unified-asset-library/prd.md) · [语音与复刻 PRD](../onelink-audio-generation/prd.md) · [旧后端数据迁移 PRD](../legacy-migration/prd.md)
 
-## 1. 定位、已确认决定与退役边界
+## 1. 定位与架构归属
 
-`miioo` 创作工作台是面向单次/批量多模态素材生产的**无会话参数化直连生成台**（顶部切换 `图片 | 视频 | 配音` 三个 Tab，底部参数坞明确选定模型、比例/分辨率/时长/张数、首尾帧、参考媒体、Seedance 认证素材或配音音色与效果参数，直接提交确定性生成并在瀑布流中分组回看、二次回填编辑、裁剪、抽尾帧、保存与下载）。
+创作工作台由用户在参数面板上选定模型、比例、分辨率、时长、张数、首尾帧、参考媒体、认证素材或音色，点击后直接生成，在瀑布流里分组回看、重新编辑、保存与下载。**用户本人就是编排者**，因此工作台直接调用基本能力函数，不经过多轮对话 Agent，也不另建一层任务编排。
 
-在系统架构上，创作工作台**直接编排底层图片、视频、配音与通用媒体计算服务，绝不绕道多轮对话（`ConversationService` / DSH Agent Loop）代理转发**，避免每次点击生成额外消耗聊天模型 Token、增加推理延迟或丢失复杂多模态参数。
+| 层级         | 现有模块                                                         | 本 PRD 中的职责                                                                                                                 |
+| ------------ | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| 供应商与驱动 | `src/providers/`、`src/integrations/onelink/`                    | 不改动。模型目录、路由能力与协议编码沿现状。                                                                                    |
+| 基本能力函数 | `src/generations/image/`、`src/generations/video/`、`src/audio/` | 公开直连入口登记工作台来源与重新编辑快照；公开视频入口接受认证素材并开放恢复；配音与录音克隆按前端 11-27 交接补齐参数与元数据。 |
+| 中层资产     | `src/asset-library/`                                             | 生成历史按工作台来源筛选并返回任务分组键；按 Tab 一键清空进回收站。                                                             |
+| 上层消费     | `miioo` `CreationPage.jsx`                                       | 外部前端仓库，按本文契约切换接口。漫剧、画布、多轮对话不受影响。                                                                |
 
-### 已确认的核心产品与架构决定
+画布与漫剧需要自己的业务任务表，是因为生成前要冻结节点连线或分镜版本、生成后要按乐观锁写回业务文档。创作工作台没有这类写回对象，任务真相已由 `mio_image_jobs`、`mio_video_jobs`、`mio_audio_jobs` 持有，结果真相已由统一生成历史持有，再加一层工作台任务表只会形成双写。
 
-以下决定由项目负责人于 2026-11-30 结合 `miioo` 现行实现明确拍板冻结：
+### 已确认的决定
 
-| 决策项                                         | 已确认结论                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **瀑布流数据范围与按 Tab 清空**                | 对齐 `miioo` 现行 `creation_only` 行为：创作工作台的 `图片 / 视频 / 配音` 瀑布流**仅展示创作工作台来源（`contextType = 'workbench'`）的活动生成历史**（全站跨模块产出统一在「资产库 → 生成历史」查看）。点击右上角「清空本页历史」仅将本人当前 Tab 对应媒体类型（`image`、`video` 或 `audio`）下的活动 `workbench` 历史批量移入统一资产库 [U3 30 天回收站](../unified-asset-library/prd.md#7-回收站与物理媒体清理)，绝不误删漫剧或画布生成历史，也不影响已保存到「我的资产」的独立副本。 |
-| **卡片收藏动作收敛**                           | 随[统一资产库 PRD](../unified-asset-library/prd.md#9-存量归位边界)退役资产级 `is_favorite` 星标字段与切换接口；创作台结果卡右上角操作统一对接 [U2 `POST /api/v1/personal-library/saves`](../unified-asset-library/prd.md#u2--我的资产文件库搜索与专用本地上传)（「保存到我的资产」）。音色库自身的星标筛选（`PATCH /api/v1/audio/voices/{voiceRef}`）属音色资源管理，独立保留不变。                                                                                                      |
-| **一并纳入 11-27 配音与录音克隆差集**          | 将前端最新完成的配音统一高级参数（停顿 `<#s#>`、语气词、分段情绪标记、`voiceModify` 效果器）及浏览器 32kHz 单声道 16-bit PCM WAV 录音克隆新增元数据（`tags`、`notes`、`scriptId` `S01–S10` + `scriptVersion` + `recordingText`、固定试听文案 `voice_preview_zh_v1`、自定义音色 `pending / ready / failed` 列表可见与安全删除）纳入本 PRD `W2` 单元一并补齐，同时保持样本文件经私有 COS 直传（`sampleAssetId`）不经应用服务器代理字节。                                                   |
-| **退役旧 `session / shot` 空壳与音乐隐藏边界** | 旧后端 `creation_sessions` / `creation_shots` 仅为早期借用分镜表留下的历史包装壳（现行前端已不再从 `shots` 恢复历史），Mio **不建创作会话表或创作镜头表**；旧库 337 个会话、3,172 个镜头中的有效生成媒体由[旧后端数据迁移 PRD](../legacy-migration/prd.md#m6--画布数据--m7--创作数据) `M7` 直接归入 `contextType = 'workbench'` 统一生成历史。`音乐` Tab 维持前端隐藏与二期非目标（归属[语音与复刻 PRD](../onelink-audio-generation/prd.md)后续切片）。                                  |
+以下决定由项目负责人于 2026-11-30 结合 `miioo` 现行实现确认：
 
-## 2. 已有底座复用与薄编排职责切分
+| 决策项                     | 结论                                                                                                                                                                                                                                                                                                |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 瀑布流数据范围             | 沿用 `miioo` 现行 `creation_only` 行为：三个 Tab 只展示工作台来源的活动生成历史，全站产出在「资产库 → 生成历史」查看。「清空本页历史」只把本人当前媒体类型下的工作台历史移入 30 天回收站，不影响漫剧、画布、对话产出及「我的资产」副本。                                                            |
+| 卡片收藏                   | 资产级 `is_favorite` 随[统一资产库](../unified-asset-library/prd.md#9-存量归位边界)退役，卡片按钮改为「保存到我的资产」，调用 [`POST /api/v1/personal-library/saves`](../../apis/assets.md#post-apiv1personal-librarysaves)。音色星标属于音色管理，保持不变。                                       |
+| 配音与录音克隆             | 前端 2026-11-27 交接中的统一高级配音参数和录音克隆元数据一并纳入本 PRD 的 W2。录音样本仍经私有 COS 直传取得 `sampleAssetId`，应用服务器不接收音频字节。                                                                                                                                             |
+| 旧 `session / shot` 与音乐 | 旧后端 `creation_sessions`、`creation_shots` 是早期借用的空壳，现行前端已不从中恢复历史，Mio 不重建。旧创作媒体由[迁移 M7](../legacy-migration/prd.md#m6--画布数据--m7--创作数据) 直接归入工作台来源的统一生成历史。`音乐` Tab 继续隐藏，归[语音 PRD](../onelink-audio-generation/prd.md)后续切片。 |
+| 本地编辑与尾帧             | `miioo` 的图片裁剪/翻转保存在浏览器本地（`useLocalImageEdits`），视频尾帧在前端抽取（`apiGetVideoLastFrame`）。本期沿用前端实现：需要把它们作为参考图或首帧时，经既有 [`POST /api/v1/assets/uploads`](../../apis/assets.md#post-apiv1assetsuploads) 直传，后端不新增登记接口。                      |
 
-Mio 底层模型目录、媒体生成、认证素材校验、媒体处理与统一资产库 `U1–U4` 均已就绪；新增薄模块 `src/workbench/`（及 `src/audio/` 增量扩展）仅承担工作台专属的业务上下文装配、回填快照与分组历史投影：
+## 2. 源码核对的现状缺口
 
-| 能力域                            | Mio 已就绪可直接复用的底座                                                                                                                                                                                                                                                                   | `src/workbench/`（及 `W2` 音频扩展）唯一负责的增量                                                                                                                                                                                        |
-| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **认证、模型与参数发现**          | 登录 Cookie 鉴权（[认证契约](../../apis/auth.md)）；`GET /api/v1/providers/onelink/models`（[供应商契约](../../apis/providers.md)）、`GET /api/v1/compute/video-capabilities/{modelRef}`（[计算契约](../../apis/compute.md)）、`GET /api/v1/audio/models`（[语音契约](../../apis/audio.md)） | 零重复封装；前端按当前 Tab 直接读取模型目录、默认偏好与能力边界                                                                                                                                                                           |
-| **图片与视频生成 + 认证素材联动** | `ImageGenerationService`（含业务侧 `ImageBusinessHistory`）、`VideoGenerationService`（含 `VideoBusinessCreateRequest`）与 `src/materials/video-references.ts`（[漫剧和画布视频中的认证图片引用](../../apis/materials.md#漫剧和画布视频中的认证图片引用)）                                   | 暴露工作台直连提交与在途恢复入口，支持视频携带本人有效认证 `materialId`、首尾帧及多参考图/视频/音频，统一写入 `contextType = 'workbench'` 历史与完整 `reEdit` 回填快照                                                                    |
-| **配音生成与录音克隆**            | `src/audio/` 标准 TTS、克隆任务状态机、跨库 `asset-outbox` 持久持有与 `GET /api/v1/audio/voices`（[语音契约](../../apis/audio.md)）；私有 COS 样本直传（[资产契约](../../apis/assets.md)）                                                                                                   | 在 `W2` 扩展 `voiceModify` 与文本标签规则、克隆 `tags / notes / scriptId / previewTextVersion` 持久化、自定义音色 `pending / failed` 列表返回与 `DELETE /api/v1/audio/voices/{voiceRef}`，并将创作台配音产出同步登记 `workbench` 统一历史 |
-| **统一历史、保存、回收与下载**    | U1 `mio_asset_history`、`POST /api/v1/assets/resolve`、`POST /api/v1/asset-history/deletions`；U2 `personal-library/saves`；U3 回收站与 7 类持有物理 GC；U4 `downloads/resolve` & `manifest`（[资产契约](../../apis/assets.md)）                                                             | 提供 `contextType = 'workbench'` 按生成批次（`businessTaskId` + 有序 `outputIndex`）聚合的瀑布流查询、`reEdit` 引用可用性标注，以及按 `mediaType` 批量将本人活动 `workbench` 历史移入回收站的清空接口                                     |
-| **卡片二次编辑与尾帧提取**        | 私有 COS 直传确认与 `/api/v1/compute/media` `frames.extract`（[计算契约](../../apis/compute.md)）                                                                                                                                                                                            | 将客户端 `<canvas>` 裁剪/翻转上传的本人 PNG 登记为一条 `displayPrompt = null` 的 `workbench` 新生成历史；视频「提取尾帧转首帧」直接复用 `frames.extract` 产出本人候选资产（不写生成历史）                                                 |
+| 缺口                                   | 源码事实                                                                                                                                                                                                                                                                               | 归属与最小改法                                                                                                                                                                 |
+| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 工作台产出与对话工具产出无法区分       | 公开 `POST /api/v1/compute/images` 走 `createImage`，与对话生图工具同一路径；无业务上下文时历史 `context_type` 为空，`sourceSnapshot` 只含 `{name, modelId}`（[图片存储](../../../src/generations/image/store.ts)、[视频执行存储](../../../src/generations/video/execution-store.ts)） | 基本能力层：公开 HTTP 入口改调已有的业务入口（图片 `createBusinessImage`、视频 `createForBusiness`、音频任务的 `history`），传入工作台上下文与重新编辑快照。对话工具路径不变。 |
+| 公开视频不接受认证素材，也没有恢复入口 | 认证 `materialId` 解析与预留已在 [视频业务入口](../../../src/generations/video/business.ts) 与 [素材视频引用](../../../src/materials/video-references.ts) 实现，但公开入口只经 `decodeVideoCreateRequest`；服务已有 `recover`，HTTP 未注册                                             | 基本能力层：公开 `POST /api/v1/compute/videos` 的参考槽位允许 `{materialId}`，走业务入口；新增 `POST /api/v1/compute/videos/{id}/recover`，与图片恢复对称。                    |
+| 历史接口不能按来源筛选，也不返回分组键 | [`GET /api/v1/asset-history`](../../apis/assets.md#get-apiv1asset-history) 明确不支持来源筛选，条目不含 `businessTaskId` / `outputIndex`                                                                                                                                               | 中层资产：增加可选 `source=workbench`，条目追加 `taskId`、`outputIndex`；前端按 `taskId` 归并卡片。                                                                            |
+| 没有按 Tab 清空                        | 只有逐项 [`POST /api/v1/asset-history/deletions`](../../apis/assets.md#post-apiv1asset-historydeletions)（每次最多 200 条）                                                                                                                                                            | 中层资产：新增按来源与媒体类型的批量清空，复用逐条删除的回收语义。                                                                                                             |
+| 配音参数与克隆元数据不全               | [`POST /api/v1/audio/jobs`](../../apis/audio.md#post-apiv1audiojobs) 的 `parameters` 仅 `speed / volume / pitch / format`；克隆只收 `{requestId, modelRef, sampleAssetId, name, auditionText, sampleAuthorization}`；没有删除音色接口，列表不区分克隆中/失败                           | 基本能力层：按 W2 扩展 `src/audio/`。                                                                                                                                          |
 
-## 3. 跨接口通用约定
+## 3. 跨接口约定
 
-下表候选路径均带 `/api/v1` 前缀。私有接口统一从 Mio 登录 Cookie 提取可信 `userId`，写请求强制校验允许的精确 `Origin` 与 `application/json` 正文，响应统一带 `Cache-Control: no-store`，字段命名统一 `camelCase`，HTTP 状态码严格复用 `@mio/foundation/http-status`（**严禁引入 `422`**），错误体统一为 `{ error: { code, message, requestId } }`。
+沿各域现行约定：登录 Cookie 身份，写请求校验精确 Origin 与 JSON 正文，字段 `camelCase`，响应 `no-store`，错误体 `{error:{code,message,requestId}}`，状态码取自 `@mio/foundation/http-status`。
 
-- **严格幂等与零 URL 入参**：所有提交生成、裁剪结果登记、按 Tab 清空、录音克隆与删除操作均携带客户端稳定 UUIDv4 `requestId`（同用户同作用域同参回放原结果，异参返回 `409 REQUEST_CONFLICT`）。服务端**严格拒绝任何包含媒体 URL / `blob:` / `data:` 的输入字段**，参考媒体与样本仅接受本人 `assetId`、有效认证 `materialId`（二者单槽位严格互斥）或本人可用 `voiceRef`。
-- **双层提示词分离与 `reEditSnapshot` 回填契约**：创作台提交保留用户原始可见 `displayPrompt`（及结构化 `@` 引用槽位元数据，客户端几何裁剪固定 `displayPrompt = null`）写入 `workbench` 历史快照供卡片详情与「重新编辑」精确回填；发往下游模型的 `providerPrompt` 仅存在于生成请求内。读取历史或回填快照时，服务端批量标注所引用的历史参考 `assetId` / `materialId` / `voiceRef` 当前是否仍有效可用，避免前端静默丢弃已失效参考素材后盲目发起生成。
-- **跨刷新在途恢复**：工作台持久化本人受理的生成任务记录（关联底层 `imageJobId` / `videoJobId` / `audioJobId` 与输入快照），用户刷新页面、切换标签页或跨浏览器重登后，可直接查询本人未终结或近期工作台任务恢复占位卡片与终态，不再单靠浏览器 `localStorage` 维持任务真相；提交状态 `unknown` 的任务严禁自动重发上游收费 POST。
+- **来源标记**：工作台来源记为历史 `context_type = 'workbench'`，`project_id`、`context_id` 为空。只由公开直连入口写入；漫剧、画布、对话工具保持现有上下文。实施时放宽 `HistoryContext` 类型以允许工作台无项目，并为 `(owner_id, media_type, completed_at DESC NULLS LAST, history_seq DESC) WHERE state='active' AND context_type='workbench'` 增加部分索引。表结构列已可空，无需加列。
+- **重新编辑快照**：公开入口把用户可见输入写入历史 `sourceSnapshot`（模型、模式、比例/分辨率/时长/张数、水印与原生音频开关、首尾帧与有序参考槽位的 `assetId` 或 `materialId`；配音另含 `voiceRef`、完整标记文本与 `voiceModify`）。`GET /api/v1/asset-history` 已原样返回 `sourceSnapshot`。前端点「重新编辑」时把快照中的引用交给已有的 [`POST /api/v1/assets/resolve`](../../apis/assets.md#post-apiv1assetsresolve) 判断当前是否可用，不可用项明确标出，不静默丢弃后继续生成。
+- **幂等与零 URL 输入**：沿各入口现行 `requestId` 幂等。参考媒体只接受本人 `assetId`、有效 `materialId`（同一槽位二选一）或 `voiceRef`，拒绝 URL、`blob:`、`data:`。
+- **在途恢复**：沿用 `miioo` 现行做法，前端按账号保存任务编号，刷新后用 `GET /api/v1/compute/images/{jobId}`、`GET /api/v1/compute/videos/{id}`、`GET /api/v1/audio/jobs/{jobId}` 续查。`unknown` 不自动重发。跨浏览器恢复在途任务不在本期范围。
 
-## 4. 本期开发单元与 C0/C1 规划
+## 4. 本期开发单元与 C0/C1 安排
 
-按可独立核验的结果拆分为 **W1–W3 三个本期开发单元**推进（生命周期遵循[当前任务的生命周期](../../coordination.md#当前任务的生命周期)）：
+| 单元                         | 成果键                                        | 结果                                                                                                       | 依赖                                                            |
+| ---------------------------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| W1 图片/视频直连与工作台历史 | `workbench-direct-generation-and-history`     | 公开图片/视频入口登记工作台来源与快照；公开视频支持认证素材与恢复；历史按来源筛选、返回分组键、按 Tab 清空 | `src/generations/`、`src/materials/`、`src/asset-library/` 现状 |
+| W2 配音参数与录音克隆升级    | `workbench-audio-and-voice-cloning-v2`        | 配音高级参数、克隆元数据与脚本校验、克隆状态列表、删除音色；公开配音登记工作台来源                         | `src/audio/` 现状；工作台来源标记随 W1 落地，可先行或并行       |
+| W3 存量归位核验与前端联调    | `workbench-legacy-reconciliation-and-handoff` | 迁移 M7 的工作台历史展示与重新编辑核验；`miioo` 创作页切换联调                                             | W1、W2、迁移 M7/M8、外部前端                                    |
 
-| 单元                                      | 绑定成果键（`result.key`）                    | 核心交付结果                                                                                                                                                               | 直接依赖                                                                                    |
-| ----------------------------------------- | --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| **W1** 图片/视频工作台与同源分组历史      | `workbench-image-video-and-history`           | 图片/视频（含认证 `materialId`）工作台提交与在途恢复、`reEditSnapshot` 回填、按批次聚合的 `workbench` 瀑布流、按 Tab 清空入回收站、裁剪登记与尾帧提取衔接                  | 既有 `generations/{image,video}`、`materials`、`compute/media`、统一资产库 `U1–U4`          |
-| **W2** 配音高级参数与录音克隆契约升级     | `workbench-audio-and-voice-cloning-v2`        | 配音 `voiceModify` 与文本控制标签校验/合成、录音克隆 `tags / notes / scriptId / previewTextVersion` 扩展、自定义音色 `pending/ready/failed` 列表与安全删除、工作台配音闭环 | 既有 `src/audio/`、私有 COS 直传、统一资产库 `U1`（可与 `W1` 并行或紧随其后接入工作台门面） |
-| **W3** 存量 `M7` 归位核验与前端创作页联调 | `workbench-legacy-reconciliation-and-handoff` | 对接旧数据迁移 `M7` 核验老账号创作历史在工作台三栏的分组展示、`completedAt = null` 排序与重编回填，完成与 `miioo` `CreationPage.jsx` 端到端联合验收                        | `W1`、`W2`、[旧后端数据迁移 PRD](../legacy-migration/prd.md) `M7/M8`、外部 `miioo` 前端     |
+### W1 · 图片/视频直连与工作台历史
 
-### W1 · 图片/视频工作台直连生成、回填快照、分组瀑布流与快捷二次操作
-
-- **结果与范围 / 非目标**：新建 `src/workbench/` 模块并接入插件装配与账号注销清理，交付创作台图片生成/编辑、视频生成（含首尾帧、多参考图/视频/音频及本人有效 Seedance 认证 `materialId`）、在途任务查询与恢复、客户端几何裁剪 PNG 结果登记、`contextType = 'workbench'` 按生成批次聚合的瀑布流历史分页、单卡/多卡删除（委托 U1）及按 Tab 一键清空（移入 U3 回收站）。**非目标**：不建 `creation_sessions / creation_shots` 表，不代理媒体字节，不含配音与克隆协议升级（归 `W2`），不含 AI 音乐 Tab。
+- **结果与范围**：公开图片、视频入口产出带工作台来源和重新编辑快照的历史；公开视频接受认证素材、开放恢复；历史接口支持 `source=workbench` 与分组键；新增按来源与媒体类型清空。
+- **非目标**：不新建 `src/workbench/` 或任何任务表；不新增图片任务列表或跨浏览器在途恢复；不做服务端裁剪登记或尾帧抽取；不改变对话工具、漫剧、画布的生成与历史行为。
 - **C0 就绪条件与缺口动作**：
-  - 核对 `src/generations/image/`（`ImageBusinessHistory`）与 `src/generations/video/`（`VideoBusinessCreateRequest` + `src/materials/video-references.ts`）现有业务调用契约，确认 `context: { type: 'workbench', id: taskId }` 在 U1 `mio_asset_history`、`POST /api/v1/assets/resolve` 及共享物理 GC 7 类持有中的枚举与锁序兼容（工作台自身不额外长期锁死已被用户从历史和回收站彻底清除的原件）；
-  - 冻结 `reEditSnapshot` JSON 结构（覆盖 `mediaType`、`modelRef`、`displayPrompt`、有序参考槽位 `references`、首尾帧、认证 `materialId`、比例/分辨率/时长/张数/水印/原生音频开关）及单页按批次聚合上限（对齐前端图片/视频每页 6–18 组批次，`completedAt DESC` 且存量 `null` 排后稳定游标分页）；
-  - 明确「按 Tab 清空本页历史」单事务边界：按 `(ownerId, contextType = 'workbench', mediaType)` 将当前全部 `state = 'active'` 历史写入 U3 开放回收批次并返回 `{ clearedCount }`，不设异步轮询表。
-- **C1 实施顺序与候选接口**：先落地工作台任务/快照表显式迁移、连接池白名单（同驻媒体库 `MIO_ASSETS_DATABASE_URL`）与账号注销清理 → 接入图片/视频提交、认证素材预检与在途恢复 → 实现裁剪 PNG 登记与尾帧提取衔接 → 实现 `workbench` 聚合历史分页与按 Tab 清空接口。
+  - 盘点公开 `POST /api/v1/compute/images`、`POST /api/v1/compute/videos`、`POST /api/v1/audio/jobs` 的现有调用方（含 `mio-demo-web` 与 Apifox 用例），确认把公开直连入口视为工作台来源不会误标其他产品入口；有其他正式消费者时改为显式字段并在此登记。
+  - 冻结 `sourceSnapshot` 的工作台字段集合及大小上限，确认不写入私有入模词或供应商标识。
+  - 用代表性数据量核对清空语句的执行计划：单事务、集合式写入回收批次，不逐行往返；沿用逐条删除的“每条历史一个开放批次”语义，回收站可单项恢复。
+  - 核对重新编辑时直传参考图在原任务终结后的可解析性（见[未决事项](#5-未决事项)）。
+- **C1 实施顺序**：先放宽 `HistoryContext` 并补部分索引 → 公开图片/视频入口改走业务入口并写快照 → 公开视频参考槽位接受 `materialId`、注册恢复路由 → 历史接口加 `source` 与分组键 → 新增清空接口 → 同步 `docs/apis/compute.md`、`docs/apis/assets.md`。
 
-| 接口（候选 / 复用）                                                                                                                                                              | 行为与关键约束                                                                                                                                                                                                                                                 |
-| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 新增 `POST /api/v1/workbench/generations`（`image` / `video`）                                                                                                                   | 传 `requestId`、`kind`（`image` \| `video`）、`modelRef` 与对应参数（支持 `assetId` 参考、首尾帧及视频 `materialId`）；冻结 `reEditSnapshot` 并委派底层生成服务，成功产出自动以 `workbench` 上下文按 `outputIndex` 登记 U1 历史。                              |
-| 新增 `GET /api/v1/workbench/tasks`、`GET /api/v1/workbench/tasks/{taskId}`、`POST /api/v1/workbench/tasks/{taskId}/recover`                                                      | 按本人及可选 `kind` / `activeOnly` 查询工作台任务状态、已物化卡片 `{ index, historyId, assetId }`、`reEditSnapshot` 与错误码；支持跨刷新恢复与受控检查点继续物化（`unknown` 零重发）。                                                                         |
-| 新增 `POST /api/v1/workbench/image-edits`                                                                                                                                        | 接收浏览器 `<canvas>` 裁剪/翻转后经私有 COS 直传确认的本人 ready PNG `assetId` 与来源元数据，单事务登记一条 `displayPrompt = null`、`contextType = 'workbench'` 的新生成历史并返回卡片摘要。                                                                   |
-| 新增 `GET /api/v1/workbench/history`                                                                                                                                             | 必填或可选 `mediaType`（`image` \| `video` \| `audio`）、`cursor`、`limit`；仅查询本人 `state = 'active'` 且 `contextType = 'workbench'` 的统一历史，按生成批次聚合同组有序 `cards[]`（共享 U1 `historyId`）并附带 `reEditSnapshot` 与参考资产当前可用性标记。 |
-| 新增 `POST /api/v1/workbench/history/clear`                                                                                                                                      | 传 `requestId` 与 `mediaType`（`image` \| `video` \| `audio`），单事务将本人该媒体类型下全部活动 `workbench` 历史移入 U3 30 天回收站，返回 `200 { clearedCount }`；不影响漫剧/画布历史与个人库副本。                                                           |
-| 复用 U1 `POST /api/v1/assets/resolve`、`POST /api/v1/asset-history/deletions`，U2 `personal-library/saves`，U4 `downloads/*` 及 `POST /api/v1/compute/media`（`frames.extract`） | 批量换取原图/封面/预览视频/私有 HLS 短签；单删/批删卡片入回收站；右上角一键「保存到我的资产」；单张/批量流式 ZIP 下载；视频卡片提取尾帧作为输入框首帧候选（不写生成历史）。                                                                                    |
+| 接口                                            | 变化与约束                                                                                                                                                                                                     |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 扩展 `POST /api/v1/compute/images`              | 请求形状不变。成功产出登记 `context_type='workbench'`，`displayPrompt` 为用户输入，`sourceSnapshot` 为重新编辑快照。                                                                                           |
+| 扩展 `POST /api/v1/compute/videos`              | 参考槽位可传 `{materialId}`（与 `assetId` 互斥），经已有业务入口实时核验本人有效认证状态；失效返回明确的重认证错误，网络异常返回 `503`，响应不含上游素材标识。登记方式同图片。                                 |
+| 新增 `POST /api/v1/compute/videos/{id}/recover` | 正文 `{}`，调用已有 `recover`：只继续已有检查点的查询与物化，不重发生成。                                                                                                                                      |
+| 扩展 `GET /api/v1/asset-history`                | 新增可选 `source`，当前只接受 `workbench`；与 `mediaType` 组合，游标绑定筛选条件。条目追加 `taskId`、`outputIndex`；排序与分页规则不变。                                                                       |
+| 新增 `POST /api/v1/asset-history/clear`         | 正文 `{requestId, source:'workbench', mediaType}`；单事务把本人该来源与媒体类型下全部活动历史转为 `recycled` 并各建开放批次，返回 `200 {clearedCount}`。同键同参回放，异参 `409`。不影响其他来源和个人库副本。 |
 
-- **可观察验收与接受条件**：
-  - 隔离 PostgreSQL + 受控替身完整覆盖：一次生 4 图在 `workbench/history` 聚合为 1 组 4 卡且与全局 `GET /api/v1/asset-history` 共享同一批 `historyId`；单删其中 1 张后该组剩 3 张；携带有效 `materialId` 提交视频成功映射上游引用且响应零 `supplier_asset_id` 泄露，认证失效明确拦截；`reEditSnapshot` 在参考资产被删后准确标记不可用；本地裁剪 PNG 生成 `displayPrompt = null` 新卡片，提取尾帧不产生生成历史；`history/clear` 仅清空目标 Tab 的 `workbench` 历史（可从 U3 回收站恢复），漫剧/画布历史与已保存「我的资产」副本零受损；
-  - 常驻 `mio_dev` 完成最小规格工作台生图与生视频入 `workbench` 历史、重签读取及跨刷新恢复实测通过。
+- **验收**：
+  - 一次生成 4 张图，`GET /api/v1/asset-history?source=workbench&mediaType=image` 返回 4 条同 `taskId`、`outputIndex` 0–3 的条目，与不带 `source` 的全局历史 `historyId` 相同；对话工具生成的图片不出现在工作台筛选中。
+  - 携带有效 `materialId` 的视频提交成功且响应不含上游标识；认证失效被拦截；卡住的物化可经恢复接口继续且生成 POST 次数不变。
+  - 删除参考原件后，用快照调用 `POST /api/v1/assets/resolve` 能准确标出不可用项。
+  - 清空图片 Tab 后，图片工作台历史为空，视频/配音工作台历史、漫剧/画布历史、个人库副本不变；回收站可逐项恢复。
+  - 常驻 `mio_dev` 完成一次最小规格工作台生图与生视频，历史可见并可重签读取。
 
-### W2 · 配音高级参数、录音克隆契约升级与工作台音频闭环
+### W2 · 配音参数与录音克隆升级
 
-- **结果与范围 / 非目标**：对接 `miioo` 2026-11-27 配音与声音克隆最新规范，升级 `src/audio/` 并打通工作台 `audio` Tab：支持统一高级配音参数（`voiceModify` 效果器、停顿 `<#s#>`、语气词模型边界校验与站内情绪标记处理），扩展录音克隆元数据（`tags`、`notes`、版本化十段朗读脚本 `S01–S10` 校验、固定试听文案 `voice_preview_zh_v1`），在自定义音色列表保留展示 `pending / ready / failed` 记录，补齐本人自定义音色删除接口，并将工作台配音结果接入 `workbench` 统一历史与详情回读。**非目标**：不开放已取消的文本音色设计（`/v1/voice_design`），不开放 AI 音乐/歌词/翻唱，**不新增经应用服务器中转原始音频字节的 multipart 上传路由**（前端录音转 32kHz WAV 后统一走既有私有 COS 直传取得 `sampleAssetId`）。
+- **结果与范围**：配音支持 `voiceModify` 与经模型能力核验的停顿、语气词、情绪标记；克隆接收并持久化标签、备注、朗读脚本版本与固定试听文案版本；我的音色列表展示克隆中、成功、失败；新增删除本人自定义音色；公开配音登记工作台来源与快照。
+- **非目标**：不开放文本音色设计、音乐、歌词、翻唱；不新增接收音频字节的 multipart 入口；不改变漫剧、画布、对话中的配音调用。
 - **C0 就绪条件与缺口动作**：
-  - **上游网关协议核实**：在受控环境核实当前 OneLink `/minimax/v1/t2a_v2`（及长文本异步路径）对 `voice_modify`（`pitch / intensity / timbre / sound_effects`）、停顿 `<#0.01..99.99#>`、语气词（如 `speech-2.8-hd/turbo` 限定）与分段/整体 `emotion` 的真实支持边界（严禁将站内 `{happy}...{/happy}` 花括号原样裸发给不支持的上游导致直接朗读花括号）；核实克隆链路对 `text_validation` / `accuracy` 的网关透传支持度，不支持的字段明确拦截或按实证策略处理，不静默假装生效；
-  - **固定朗读脚本与试听文案冻结**：在服务端受控常量中内置 `recording_zh_v1`（`S01–S10` 十段完整原文）与 `voice_preview_zh_v1` 固定试听文案，校验客户端传入的 `(scriptId, scriptVersion, recordingText)` 与服务端内置原文逐字一致，且试听资产固定由 `voice_preview_zh_v1` 合成（绝不用原始录音冒充克隆试听 `previewAssetId`）；
-  - **音色标签与删除竞态边界**：确认 `mio_provider_voices` / `mio_audio_jobs` 增量列（`tags text[]` 允许默认标签加最多 8 个不超过 12 字的自定义标签，不错误收紧已选总标签数；`notes` 最多 200 字；脚本审计字段），明确 `DELETE /api/v1/audio/voices/{voiceRef}` 与后台克隆任务落库的数据库行锁互斥（防删后复活，删除自定义音色释放样本/试听音色侧持有但**绝不连带删除**已生成的历史配音作品）。
-- **C1 实施顺序与候选接口**：先执行 `providers` 库音频表显式增量迁移与脚本常量固化 → 扩展 `POST /api/v1/audio/voices/clone`、`GET /api/v1/audio/voices`（自定义音色含 `pending / ready / failed` 态）与 `DELETE /api/v1/audio/voices/{voiceRef}` → 扩展 TTS 参数解析支持 `voiceModify` 与受控文本标签处理 → 在 `POST /api/v1/workbench/generations` 接入 `kind: 'audio'`，将完整序列化原文（含停顿/情绪/语气标签）、音色快照与 `voiceModify` 存入 `reEditSnapshot` 及音频作品记录，并经跨库 outbox 幂等写入 `contextType = 'workbench'` 统一生成历史。
+  - 在受控环境核实 OneLink MiniMax TTS 对 `voice_modify`（`pitch / intensity / timbre / sound_effects`）、停顿 `<#秒数#>`、语气词与情绪的实际支持范围。站内 `{happy}…{/happy}` 分段情绪若上游不支持，确定是拒绝还是转为整体 `emotion`，不得原样发送导致被朗读出来。
+  - 核实克隆链路是否透传 `text_validation`、`accuracy`；不支持时明确拒绝相应校验需求或记录为不启用，不静默忽略。
+  - 在服务端常量中固化 `recording_zh_v1`（S01–S10 原文）与 `voice_preview_zh_v1` 试听文案；确认标签规则（默认标签加最多 8 个自定义标签、每个不超过 12 字，不限制已选标签总数）与备注上限 200 字。
+  - 确认删除音色与在途克隆结算的行锁顺序，删除后不复活，且不连带删除已生成的配音作品。
+- **C1 实施顺序**：providers 库音频表增量迁移与常量 → 扩展克隆入口与音色列表/详情 → 新增删除音色 → 扩展 TTS 参数与标记处理 → 公开配音登记工作台来源与快照 → 同步 `docs/apis/audio.md`。
 
-| 接口（候选 / 扩展）                                                                  | 行为与关键约束                                                                                                                                                                                                                                                                                                                                        |
-| ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 扩展 `POST /api/v1/audio/voices/clone`                                               | 在既有 `{ requestId, modelRef, sampleAssetId, name, sampleAuthorization: true }` 基础上扩展接收 `previewTextVersion`（`voice_preview_zh_v1`）、`scriptId`（`S01–S10`）、`scriptVersion`（`recording_zh_v1`）、`recordingText`、`tags`（字符串数组）、`notes`（可选，`<= 200` 字）；强制解码实测 WAV/MP3/M4A `10–300` 秒且 `<= 20 MiB`，幂等防重计费。 |
-| 扩展 `GET /api/v1/audio/voices`、`GET /api/v1/audio/voices/{voiceRef}`               | `source=voice_cloning`（我的音色）返回 `cloneStatus`（`pending \| ready \| failed`）、`tags`、`notes`、`favorite`、`previewAssetId`（仅克隆合成试听）与脱敏 `errorCode`；未 `ready` 音色 `generationAvailable = false` 禁止选入配音，但保留在列表中供轮询与排错。                                                                                     |
-| 新增 `DELETE /api/v1/audio/voices/{voiceRef}`                                        | 校验本人自定义音色归属，单事务标记音色删除并与在途克隆结算互斥（防删后复活），释放音色试听/样本持有；历史已生成的配音记录与资产完整保留。                                                                                                                                                                                                             |
-| 扩展 `POST /api/v1/audio/jobs` 与 `POST /api/v1/workbench/generations`（`audio`）    | 支持长短文统一异步任务受理、`voiceModify`（`pitch / intensity / timbre / soundEffects`）及经模型能力校验的停顿/语气词/情绪处理；保存含标签的原始序列化文本供「重新编辑」无损恢复；成功发布后在 `workbench/history`（`mediaType=audio`）可见。                                                                                                         |
-| 复用 `PATCH /api/v1/audio/voices/{voiceRef}`、`GET /api/v1/audio/records/{recordId}` | 维持官方音色与我的音色星标开关及「仅显示星标」筛选；音频详情弹窗读取音色快照、实测时长与完整配音参数。                                                                                                                                                                                                                                                |
+| 接口                                                                   | 变化与约束                                                                                                                                                                                                        |
+| ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 扩展 `POST /api/v1/audio/voices/clone`                                 | 追加 `previewTextVersion`、`scriptId`、`scriptVersion`、`recordingText`、`tags`、`notes`。`recordingText` 须与服务端对应脚本逐字一致；试听由固定文案合成，不以原录音冒充。样本仍须实测 10–300 秒、不超过 20 MiB。 |
+| 扩展 `GET /api/v1/audio/voices`、`GET /api/v1/audio/voices/{voiceRef}` | 克隆来源条目返回 `cloneStatus`（`pending / ready / failed`）、`tags`、`notes`、脱敏 `errorCode`；未就绪音色 `generationAvailable=false`，但保留在列表中。                                                         |
+| 新增 `DELETE /api/v1/audio/voices/{voiceRef}`                          | 仅本人自定义音色；与在途克隆结算互斥；释放音色侧持有，保留已生成的配音记录与资产。                                                                                                                                |
+| 扩展 `POST /api/v1/audio/jobs`                                         | `parameters` 追加 `voiceModify`；正文中的停顿、语气词、情绪标记按 C0 核实的能力处理，不支持的组合返回 `400`。成功产出登记工作台来源，快照保留完整标记文本。                                                       |
 
-- **可观察验收与接受条件**：
-  - 隔离回归覆盖：10 段脚本原文篡改拦截、`< 10s` / `> 300s` / `> 20 MiB` / 伪造 WAV 头拒绝、同 `requestId` 重试零重复上游复刻、`tags`（默认+8 自定义）与 `notes` 持久化、`pending -> ready / failed` 列表可见且未就绪音色拒绝合成、删除音色与后台完成并发不复活且不误删既有配音作品、不支持语气词/情绪标记的模型或非法标签快速失败不裸读花括号、长短文统一受理并落入 `workbench` 音频历史且 `reEditSnapshot` 完整保留情绪/停顿/`voiceModify`；
-  - 常驻 `mio_dev` 使用获授权 32kHz WAV 样本完成 1 次真实克隆（核对试听为固定文案合成结果而非原录音）并用新 `voiceRef` 完成 1 次带效果参数的配音闭环。
+- **验收**：篡改脚本原文、时长或体积越界、伪造 WAV 头均被拒绝；同 `requestId` 重试不重复复刻；标签与备注刷新后保留；克隆中/失败音色可见且不能用于配音；删除与克隆完成并发时不复活、不误删作品；不支持的标记快速失败；工作台配音历史的快照可完整回填。常驻 `mio_dev` 用获授权样本完成一次克隆（核对试听为固定文案合成）并用新音色完成一次带效果参数的配音。
 
-### W3 · 存量 `M7` 创作数据归位核验与前端创作页联调
+### W3 · 存量归位核验与前端联调
 
-- **结果与范围 / 非目标**：对接[旧后端数据迁移 PRD](../legacy-migration/prd.md) `M7/M8` 与[统一资产库 PRD](../unified-asset-library/prd.md#u5--存量归位对账与跨业务联合验收) `U5`，核验旧库 337 个创作会话、3,172 个镜头迁入 `contextType = 'workbench'` 后的分组历史展示、时间排序、删除防复活与重编回填兼容性，协同外部前端仓库 `miioo` 完成 `CreationPage.jsx` 切换新接口的端到端验收。**非目标**：不在 Mio 运行时代码导入迁移脚本，不为旧失效模型伪造可用路由。
-- **C0 就绪条件与缺口动作**：`W1`、`W2` 及迁移工具链（`M1–M8`）已在代码基线就绪；与前端确认 `miioo` `src/api/creation.js`、`src/api/voices.js` 到 `/api/v1/workbench/*`、`/api/v1/audio/*`、`/api/v1/personal-library/saves`、`/api/v1/downloads/*` 的字段映射清单。
-- **C1 实施要点**：使用脱敏存量创作快照验证迁入记录在 `GET /api/v1/workbench/history` 的分页顺序（真实 `completedAt` 倒序、`completedAt = null` 稳定排后、已删墓碑 `state = 'purged'` 不复活且不阻塞 GC）、旧多图同批聚合及旧记录点「重新编辑」时的参数回填与下架模型明确提示；配合 `miioo` 前端关闭 Mock（`VITE_USE_MOCK=false`）执行双账号隔离联调。本单元不新增运行时公共 HTTP 接口。
-- **可观察验收与接受条件**：
-  - 存量创作归位满足 `源成功创作媒体数 = workbench 活动历史数 + purged 墓碑数 + 单列无法映射残留数`，老账号「我的资产」初始为空库，漫剧/画布直传素材零混入 `workbench/history`；
-  - 前后端联验走通图片、视频（含认证素材与尾帧转首帧）、配音（含浏览器录音转 WAV 直传克隆与高级参数再编辑）、保存到我的资产、按 Tab 清空历史后去回收站恢复、单选/多选下载全链路。
+- **结果与范围**：核验迁移 M7 写入的工作台历史在三个 Tab 中的展示、排序、删除防复活与重新编辑；协同 `miioo` 完成创作页切换。不新增运行时接口。
+- **C0**：W1、W2 已合入；迁移工具链具备脱敏快照演练能力；与前端确认 `src/api/creation.js`、`src/api/voices.js` 到新接口的字段映射。
+- **C1**：用脱敏存量快照核对 `completedAt` 倒序、`completedAt = null` 排后、已删墓碑不复活、旧多图按 `taskId` 归组，以及旧记录重新编辑时对已下架模型的明确提示；前端关闭 Mock 做双账号联调。
+- **验收**：工作台历史数量满足“源成功创作媒体数 = 工作台活动历史 + 已删墓碑 + 单列残留”；老账号「我的资产」初始为空；前后端走通图片、视频（含认证素材）、配音（含录音克隆）、保存到我的资产、清空后从回收站恢复、单选与批量下载。
 
-## 5. 开发反防御硬约束（DESIGN-OVER-001）
+## 5. 未决事项
 
-1. **边界单次解析，模型规格唯一委派下游准入层（Parse, Don't Validate）**：请求体结构、UUIDv4 格式、禁用一切 URL/`blob:`/`data:` 字段、单槽位 `assetId` 与 `materialId` 互斥及克隆脚本编号对照，仅在 `src/workbench/http.ts` 与 `src/audio/http.ts` 入口完成**唯一一次**严格解析并转为只读强类型；各模型的允许比例、分辨率、时长、最大参考图数、音色语速/音调范围**唯一由 `src/generations/` 与 `src/audio/` 准入层校验**，`src/workbench/` 严禁重复抄写一套模型参数白名单。
-2. **零空壳表、零聊天绕行、零字节中转**：严禁新建 `mio_creation_sessions`、`mio_creation_shots` 或独立三表媒体副本；严禁调用 `ConversationService` 转发工作台生成请求；严禁在 Node 应用进程接收浏览器录音二进制流或服务端流式打包 ZIP 字节。
-3. **只读下传与批量解析（禁 N+1 / 禁无意义深拷贝）**：`GET /api/v1/workbench/history` 通过单次受控 SQL 窗口/关联读取本页批次及有序卡片，参考资产可用性通过单次批量集合查询判定，严禁按卡片在循环内逐条查库，严禁使用 `structuredClone` 或 `JSON.parse(JSON.stringify(...))` 拷贝只读快照。
-4. **快速失败与精确状态码（Fail Fast）**：未知或额外字段、空文本、不支持的情绪/语气标签、非法脚本编号统一返回 `400`；非本人或已被物理 GC 认领的资产统一返回 `404`；`requestId` 异参、认证素材失效或未就绪音色合成统一返回 `409`；严禁使用宽泛 `try/catch` 吞错返回空数组，严禁用 `||` 覆盖合法的 `0`（如 `pitch: 0`、`outputIndex: 0`、`timestampSeconds: 0`）。
+| 事项                                           | 影响                                                                                                                                                                                                                           | 建议与解决动作                                                                                                                    |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
+| 直传参考图在原任务结束后是否继续可用于重新编辑 | 现行规则下，任务终结后其输入不再受“在途任务”持有保护，未进入生成历史或「我的资产」的直传参考可能被物理 GC 回收，重新编辑时只能提示重新上传。若要求长期可回填，需要让工作台历史持有其参考输入，会增加一类持有方并占用存储配额。 | **建议**沿用现行规则：可解析的引用（生成历史、我的资产、认证素材）直接回填，直传参考失效时提示重新上传。需负责人在 W1 C0 前确认。 |
+| 公开直连入口是否全部视为工作台来源             | 若存在其他正式产品入口直接调用这些公开接口，其产出会出现在工作台瀑布流中。                                                                                                                                                     | W1 C0 盘点调用方；若有其他正式入口，改为显式来源字段。                                                                            |
 
-## 6. 验证分流与宿主机只读边界
+## 6. 开发反防御硬约束（DESIGN-OVER-001）
 
-- **AI 契约自测边界（编码阶段必跑）**：隔离 PostgreSQL、Redis、RabbitMQ、Worker B 实际媒体解码与受控 COS/OneLink 替身下的全部 HTTP 状态码、幂等重放、跨库 outbox、回收站联动、GC 持有释放及存量归位守恒断言；常驻 `mio_dev` 下的最小规格单次真实图片、视频、TTS 与 WAV 样本克隆 API 闭环。
-- **人工后置点测清单（交回 Web UI / 真机联调，不作为后端编码阻塞门禁）**：Chrome / Edge / Safari 浏览器 `getUserMedia` 麦克风真实人声采集与权限释放、`CreationPage.jsx` 瀑布流布局与光标跟随菜单定位、自定义预览域名内联播放观感。编码期间严禁在宿主机下载、安装或挂载任何外部桌面软件或 GUI 客户端。
+1. **不新增层**：不建 `src/workbench/`、不建工作台任务表或会话/镜头表，不经过 `ConversationService` 转发生成，不在应用进程接收录音字节或打包 ZIP。
+2. **复用已有业务入口**：公开入口改调已有的 `createBusinessImage`、`createForBusiness` 与音频 `history` 接缝，不复制一套认证素材校验或历史登记逻辑。
+3. **单次解析**：请求结构、UUID、URL 拒绝、槽位互斥、脚本编号只在各域 HTTP 入口解析一次；模型的比例、时长、参考数量、语速/音调范围只由 `src/generations/`、`src/audio/` 准入层校验。
+4. **集合式读写**：历史筛选与清空用单条集合式 SQL 完成，不按条目循环查库；不深拷贝只读快照。
+5. **快速失败**：未知字段、不支持的标记、非法脚本编号返回 `400`；非本人或已被 GC 认领的资产返回 `404`；同键异参、认证失效、未就绪音色返回 `409`。不用宽泛 `try/catch` 吞错，不用 `||` 覆盖合法的 `0`（如 `pitch: 0`、`outputIndex: 0`）。
+
+## 7. 验证分流
+
+- **编码阶段必跑**：隔离 PostgreSQL、Redis、RabbitMQ 与受控 COS/OneLink 替身下的状态码、幂等重放、来源筛选与清空、跨库 outbox、回收与 GC 持有释放、存量归位守恒；常驻 `mio_dev` 下最小规格的真实生图、生视频、配音与样本克隆各一次。
+- **人工后置点测**：浏览器麦克风采集与权限释放、`CreationPage.jsx` 瀑布流与菜单交互、预览域名内联播放。编码期间不在宿主机下载、安装或启动外部桌面软件。

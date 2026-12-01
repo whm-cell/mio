@@ -88,8 +88,8 @@ export function protectConversationToolAssets(
   agent: Agent,
   run: ConversationRun,
 ): void {
-  const protect = run.protectAssetIds;
-  if (!protect) return;
+  const protection = run.assetProtection;
+  if (!protection) return;
   ctx.on(
     'tools/post-execute',
     async (exec, result, next) => {
@@ -100,7 +100,7 @@ export function protectConversationToolAssets(
       addToolAssets(ids, result.meta, exec.name, exec.arguments, false);
       if (ids.size) {
         try {
-          await protect([...ids]);
+          await protection.strict([...ids]);
         } catch (error) {
           const code = error instanceof HttpError ? error.code : 'CONVERSATION_STORAGE_UNAVAILABLE';
           throw new HarnessError(code, code);

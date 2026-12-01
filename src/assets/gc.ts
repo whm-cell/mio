@@ -621,6 +621,24 @@ async function freezeMediaAsset(
     )
   ).rows[0];
   if (!root) return { outcome: 'missing' };
+  if (
+    crossDatabaseHolds.has(id) ||
+    (await hasLiveHolders(client, ownerId, [id], tables, audioSource))
+  ) {
+    // A registered derivative still belongs to its ready source. Look up only that attachment.
+    const related =
+      tables.has('mio_media_files') &&
+      (
+        await client.query(
+          `SELECT 1 FROM mio_media_files f JOIN mio_media_jobs j ON j.id=f.job_id
+          JOIN mio_assets source ON source.id=NULLIF(j.inputs->0->>'assetId','')::uuid
+          WHERE f.asset_id=$2 AND j.owner_id=$1 AND j.state='succeeded'
+            AND j.operation='video.derivatives' AND source.owner_id=$1 AND source.state='ready'`,
+          [ownerId, id],
+        )
+      ).rowCount;
+    return { outcome: related ? 'related' : 'held' };
+  }
   const files = tables.has('mio_media_files') ? await packFiles(client, ownerId, id) : [];
   const originalId = files.find((file) => file.id === id)?.source_id;
   if (

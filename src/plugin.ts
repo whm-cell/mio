@@ -1174,13 +1174,16 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
                   },
                   audioTools,
                   syncStorageHolders,
-                  storage &&
-                    ((owner, id, assetIds) =>
+                  storage && {
+                    strict: (owner, id, assetIds) =>
                       storage!.store.protectHolder(owner, {
                         type: 'conversation',
                         id,
                         assetIds,
-                      })),
+                      }),
+                    available: (owner, id, assetIds) =>
+                      storage!.store.protectAvailableConversationAssets(owner, id, assetIds),
+                  },
                 ));
             const ownedHttp = (http = createConversationHandler(
               ownedConversations,

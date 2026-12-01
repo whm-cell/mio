@@ -255,7 +255,9 @@ function restoredFolderName(
   occupied: Set<string>,
   suffixes: Map<string, number>,
 ) {
-  for (let suffix = suffixes.get(name) ?? 0; ; suffix++) {
+  // Each truncation width must yield the same keys before two names can reuse a cursor.
+  const template = JSON.stringify(normalized);
+  for (let suffix = suffixes.get(template) ?? 0; ; suffix++) {
     const digits = String(suffix);
     const key =
       suffix < 2
@@ -263,7 +265,7 @@ function restoredFolderName(
         : normalized[1 + digits.length]!.slice(0, -digits.length) + digits;
     if (occupied.has(key)) continue;
     occupied.add(key);
-    suffixes.set(name, suffix + 1);
+    suffixes.set(template, suffix + 1);
     return copyFolderName(name, suffix);
   }
 }

@@ -98,7 +98,10 @@ export interface ConversationRun {
   readonly reasoningEffort?: ChatReasoningEffort;
   offloadableImages?(): number;
   assertStorageWriter?(): Promise<void>;
-  protectAssetIds?(assetIds: readonly string[]): Promise<void>;
+  readonly assetProtection?: {
+    strict(assetIds: readonly string[]): Promise<void>;
+    available(assetIds: readonly string[]): Promise<readonly string[]>;
+  };
   observe(observation: ModelObservation): Promise<void>;
 }
 export interface Receipt {

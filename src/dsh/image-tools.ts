@@ -1,5 +1,4 @@
 import { HttpError } from '@mio/foundation/errors';
-import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { IMAGE_DRIVERS } from '../generations/image/contracts.ts';
 import type { ImageRequestParameters } from '../generations/image/contracts.ts';
@@ -232,31 +231,16 @@ export function parseImageJobPresentationMeta(
 }
 
 async function retainTerminalImageOutputs(
-  protect: NonNullable<ConversationRun['protectAssetIds']>,
+  protection: NonNullable<ConversationRun['assetProtection']>,
   assetIds: readonly string[],
 ): Promise<readonly string[]> {
-  const retain = async (ids: readonly string[]) => {
-    try {
-      await protect(ids);
-      return true;
-    } catch (error) {
-      // An owner-scoped terminal job keeps its recorded IDs after physical reclamation.
-      if (error instanceof HttpError) {
-        if (error.status === HTTP_STATUS.NOT_FOUND && error.code === 'ASSET_NOT_FOUND')
-          return false;
-        throw error;
-      }
-      throw new HarnessError(
-        'CONVERSATION_STORAGE_UNAVAILABLE',
-        'CONVERSATION_STORAGE_UNAVAILABLE',
-      );
-    }
-  };
-  if (assetIds.length === 0 || (await retain(assetIds))) return assetIds;
-  const retained: string[] = [];
-  // The all-or-nothing hold write rejected a missing output. Preserve any surviving siblings.
-  for (const assetId of assetIds) if (await retain([assetId])) retained.push(assetId);
-  return retained;
+  if (assetIds.length === 0) return assetIds;
+  try {
+    return await protection.available(assetIds);
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    throw new HarnessError('CONVERSATION_STORAGE_UNAVAILABLE', 'CONVERSATION_STORAGE_UNAVAILABLE');
+  }
 }
 
 /** Register the three intent-level image tools strictly on the live conversation Agent scope. */
@@ -541,9 +525,9 @@ export function registerConversationImageTools(
               polledPendingJobIds.add(job.jobId);
               return sanitizeJobView(job);
             }
-            if (!run.protectAssetIds) return sanitizeJobView(job);
+            if (!run.assetProtection) return sanitizeJobView(job);
             const retainedAssetIds = await retainTerminalImageOutputs(
-              run.protectAssetIds,
+              run.assetProtection,
               job.assetIds,
             );
             return { ...sanitizeJobView(job), retainedAssetIds: [...retainedAssetIds] };

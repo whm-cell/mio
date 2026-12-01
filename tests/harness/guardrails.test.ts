@@ -93,6 +93,8 @@ it.each([
   ['src/integrations/cos.ts', 0],
   ['src/integrations/cos-extra.ts', 1],
   ['src/assets/service.ts', 1],
+  ['scripts/service/legacy-migration/cos.ts', 0],
+  ['scripts/service/legacy-migration/cli.ts', 1],
 ] as const)('limits COS package imports, including type-only imports: %s', async (file, status) => {
   const root = await packageFixture({ [file]: "export type * from 'cos-nodejs-sdk-v5';" });
   const result = await check(root);

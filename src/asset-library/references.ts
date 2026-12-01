@@ -33,6 +33,33 @@ export type ExpectedReferenceMedia = Readonly<
   { assetId: string } & ({ mediaType: MediaType } | { mediaTypes: readonly MediaType[] })
 >;
 
+function lockReadyAssets(
+  client: PoolClient,
+  ownerId: string,
+  ids: readonly string[],
+  media: MediaType | null,
+) {
+  return client.query<{ id: string; raw_key: string; content_type: string }>(
+    `SELECT id,raw_key,content_type FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[])
+      AND state='ready' AND raw_key IS NOT NULL
+      AND ($3::text IS NULL OR content_type LIKE $3||'/%') ORDER BY id FOR UPDATE`,
+    [ownerId, ids, media],
+  );
+}
+
+async function claimedAssetKeys(
+  client: PoolClient,
+  assets: readonly { raw_key: string }[],
+  limit: number | null,
+) {
+  const { rows } = await client.query<{ object_key: string }>(
+    `SELECT object_key FROM mio_asset_gc_objects WHERE object_key=ANY($1::text[])
+      AND state IN ('pending','deleting','deleted') LIMIT $2`,
+    [assets.map((asset) => asset.raw_key), limit],
+  );
+  return rows.map(({ object_key }) => object_key);
+}
+
 /** All new references use the same owner and ready media rows as ordinary GC. */
 export async function lockAssetBinding(
   client: PoolClient,
@@ -42,11 +69,11 @@ export async function lockAssetBinding(
 ) {
   await lockAssetOwner(client, ownerId);
   if (ids.length === 0) return [];
-  const ready = await client.query<{ id: string; raw_key: string; content_type: string }>(
-    `SELECT id,raw_key,content_type FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[])
-      AND state='ready' AND raw_key IS NOT NULL
-      AND ($3::text IS NULL OR content_type LIKE $3||'/%') ORDER BY id FOR UPDATE`,
-    [ownerId, ids, typeof media === 'string' ? media : null],
+  const ready = await lockReadyAssets(
+    client,
+    ownerId,
+    ids,
+    typeof media === 'string' ? media : null,
   );
   if (ready.rowCount !== ids.length)
     throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
@@ -62,16 +89,25 @@ export async function lockAssetBinding(
     )
       throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
   }
-  const claimed = await client.query(
-    `SELECT 1 FROM mio_asset_gc_objects WHERE object_key=ANY($1::text[])
-      AND state IN ('pending','deleting','deleted') LIMIT 1`,
-    [ready.rows.map((asset) => asset.raw_key)],
-  );
-  if (claimed.rowCount) throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+  if ((await claimedAssetKeys(client, ready.rows, 1)).length)
+    throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
   return ready.rows;
 }
 
 const holderRecords = `jsonb_to_recordset($2::jsonb) h(type text,id text,"assetIds" uuid[])`;
+
+function insertAssetHolders(
+  client: PoolClient,
+  ownerId: string,
+  holders: readonly StorageHolder[],
+) {
+  return client.query(
+    `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+      SELECT $1,a.id,h.type,h.id FROM ${holderRecords}
+      CROSS JOIN LATERAL unnest(h."assetIds") AS a(id) ON CONFLICT DO NOTHING`,
+    [ownerId, JSON.stringify(holders)],
+  );
+}
 
 /** Install prospective holds before the independent source can commit its new references. */
 export async function addAssetHolders(
@@ -83,12 +119,26 @@ export async function addAssetHolders(
   const ids = [...new Set(holders.flatMap((holder) => holder.assetIds))];
   await lockAssetBinding(client, ownerId, ids, media);
   if (ids.length === 0) return;
-  await client.query(
-    `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
-      SELECT $1,a.id,h.type,h.id FROM ${holderRecords}
-      CROSS JOIN LATERAL unnest(h."assetIds") AS a(id) ON CONFLICT DO NOTHING`,
-    [ownerId, JSON.stringify(holders)],
+  await insertAssetHolders(client, ownerId, holders);
+}
+
+/** The owner lock is already held. Preserve the request order while protecting surviving outputs. */
+export async function addAvailableConversationAssetHolds(
+  client: PoolClient,
+  ownerId: string,
+  id: string,
+  requested: readonly string[],
+): Promise<string[]> {
+  const { rows } = await lockReadyAssets(client, ownerId, requested, null);
+  if (rows.length === 0) return [];
+  const claimed = new Set(await claimedAssetKeys(client, rows, null));
+  const available = new Set(
+    rows.filter(({ raw_key }) => !claimed.has(raw_key)).map((asset) => asset.id),
   );
+  const assetIds = requested.filter((assetId) => available.has(assetId));
+  if (assetIds.length)
+    await insertAssetHolders(client, ownerId, [{ type: 'conversation', id, assetIds }]);
+  return assetIds;
 }
 
 /** Same-media-database transaction only. Install every new location before releasing any old one. */

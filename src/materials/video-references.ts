@@ -26,10 +26,12 @@ interface MaterialSource extends Omit<
   groupAuthStatus: string;
 }
 
-export interface VideoMaterialReservation {
-  readonly requestId: string;
+export interface VideoMaterialReference {
   readonly index: number;
   readonly material: VideoMaterialObservation;
+}
+export interface VideoMaterialReservation extends VideoMaterialReference {
+  readonly requestId: string;
 }
 
 type VideoMaterialSlot = {
@@ -218,6 +220,38 @@ export async function attachVideoMaterials(
     })
   )
     throw inactive();
+}
+
+/** Public admission inserts the exact live observations in the native job transaction. */
+export async function insertAttachedVideoMaterials(
+  client: PoolClient,
+  ownerId: string,
+  requestId: string,
+  videoJobId: string,
+  references: readonly VideoMaterialReference[],
+): Promise<void> {
+  await lockAssetOwner(client, ownerId);
+  const { rowCount } = await client.query(
+    `INSERT INTO mio_material_references(
+      owner_id,request_id,input_index,material_id,group_id,provider_config_id,
+      upstream_asset_id,upstream_group_id,source_asset_id,video_job_id,state)
+    SELECT r.owner_id,$2,r.input_index,r.material_id,r.group_id,r.provider_config_id,
+      r.upstream_asset_id,r.upstream_group_id,r.source_asset_id,$3,'attached'
+    FROM (
+      SELECT $1::text AS owner_id, slot.index AS input_index,
+        (slot.material->>'materialId')::uuid AS material_id,
+        (slot.material->>'groupId')::uuid AS group_id,
+        (slot.material->>'providerConfigId')::uuid AS provider_config_id,
+        slot.material->>'upstreamAssetId' AS upstream_asset_id,
+        slot.material->>'upstreamGroupId' AS upstream_group_id,
+        (slot.material->>'sourceAssetId')::uuid AS source_asset_id
+      FROM jsonb_to_recordset($4::jsonb) AS slot(index integer,material jsonb)
+    ) r, ${referenceSource}
+    WHERE ${currentReference} AND (g.group_type<>'real' OR g.auth_status='verified')
+    ON CONFLICT(owner_id,request_id,input_index) DO NOTHING`,
+    [ownerId, requestId, videoJobId, JSON.stringify(references)],
+  );
+  if (rowCount !== references.length) throw inactive();
 }
 
 /** A refresh may have observed a revocation after the original upstream lookup. */

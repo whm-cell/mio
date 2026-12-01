@@ -5,7 +5,12 @@ import { GenerationError } from '../errors.ts';
 import { transaction } from '../transaction.ts';
 import { VideoExecutionStore } from './execution-store.ts';
 import { replaceAssetHolders } from '../../asset-library/references.ts';
-import { attachVideoMaterials } from '../../materials/video-references.ts';
+import {
+  attachVideoMaterials,
+  insertAttachedVideoMaterials,
+} from '../../materials/video-references.ts';
+import type { VideoMaterialReference } from '../../materials/video-references.ts';
+import { publicVideoParameters } from './business.ts';
 import {
   hasVideoResultUrl,
   VIDEO_EXECUTOR_QUERY_INTERVAL_MS,
@@ -171,6 +176,7 @@ export class VideoGenerationStore {
     snapshot: Record<string, unknown>,
     routeSnapshot: Record<string, unknown>,
     signal?: AbortSignal,
+    attached?: readonly VideoMaterialReference[],
   ): Promise<{ jobId: string; created: boolean }> {
     return transaction(
       this.pool,
@@ -190,7 +196,9 @@ export class VideoGenerationStore {
         await capacity(client, ownerId);
         signal?.throwIfAborted();
         const jobId = createId();
-        if (command.certifiedImages?.length)
+        if (attached)
+          await insertAttachedVideoMaterials(client, ownerId, request.requestId, jobId, attached);
+        else if (command.certifiedImages?.length)
           await attachVideoMaterials(
             client,
             ownerId,
@@ -274,7 +282,7 @@ export class VideoGenerationStore {
               ...request.parameters,
               references: references.filter((ref) => ref.mediaType !== 'audio'),
             }
-          : request.parameters,
+          : publicVideoParameters(request.parameters, row.command.certifiedImages),
       inputSnapshot: privateInput
         ? row.command.inputSnapshot.filter((ref) => ref.mediaType !== 'audio')
         : row.command.inputSnapshot,

@@ -23,8 +23,9 @@ import { GenerationError } from '../errors.ts';
 import { checkGenerationSchema } from '../schema.ts';
 import { VideoGenerationStore } from '../video/store.ts';
 import { isAssetGcDeleted, isAssetGcUnavailable } from '../../assets/gc.ts';
-import { registerAssetHistory } from '../../asset-library/history.ts';
+import { registerAssetHistories } from '../../asset-library/history.ts';
 import {
+  addAssetHolders,
   handoffAssetBootstrap,
   lockAssetOwner,
   replaceAssetHolders,
@@ -540,36 +541,78 @@ export class GenerationStore {
        SELECT $1,id,'image_output',$3 FROM unnest($2::uuid[]) id`,
       [row.owner_id, ids, row.id],
     );
-    const edit =
-      row.command.input.operation === 'edit' || row.command.input.operation === 'outpaint';
-    for (let position = 0; position < pending.length; position++) {
-      await registerAssetHistory(client, {
+    const {
+      model,
+      image,
+      images,
+      mask,
+      operation = 'generate',
+      n = 1,
+      ...parameters
+    } = row.command.input;
+    const edit = operation === 'edit' || operation === 'outpaint';
+    const workbench = row.command.source === 'workbench';
+    const history = row.command.history;
+    const imageAssetIds = workbench
+      ? (images ?? (image ? [image] : [])).map(({ assetId }) => assetId)
+      : [];
+    const inputAssetIds = workbench && mask ? [...imageAssetIds, mask.assetId] : imageAssetIds;
+    const sourceSnapshot = workbench
+      ? {
+          modelRef: row.admitted.modelRef,
+          parameters: {
+            ...parameters,
+            operation,
+            n,
+            ...(imageAssetIds.length ? { imageAssetIds } : {}),
+            ...(mask ? { maskAssetId: mask.assetId } : {}),
+          },
+        }
+      : (history?.sourceSnapshot ?? { name: edit ? '图片编辑' : '图片生成', modelId: model });
+    const histories = await registerAssetHistories(
+      client,
+      {
         ownerId: row.owner_id,
         producerKind: 'image',
         businessTaskId: row.id,
-        outputIndex: pending[position]!.index,
-        assetId: ids[position]!,
         mediaType: 'image',
-        completedAt: utcISOString(),
         outputKind: edit ? 'edit' : 'generation',
         displayPrompt: edit
           ? null
-          : row.command.history === undefined
-            ? row.command.input.prompt
-            : row.command.history.displayPrompt,
+          : history === undefined
+            ? parameters.prompt
+            : history.displayPrompt,
         transcript: null,
-        sourceLabel: row.command.history?.sourceLabel ?? (edit ? '图片编辑' : '生图'),
-        sourceSnapshot: row.command.history?.sourceSnapshot ?? {
-          name: edit ? '图片编辑' : '图片生成',
-          modelId: row.command.input.model,
-        },
-        ...(row.command.history === undefined ? {} : { context: row.command.history.context }),
+        sourceLabel: history?.sourceLabel ?? (edit ? '图片编辑' : '生图'),
+        sourceSnapshot,
+        ...(workbench
+          ? { context: { contextType: 'workbench' } }
+          : history
+            ? { context: history.context }
+            : {}),
         width: null,
         height: null,
         durationSeconds: null,
-      });
-    }
-    await handoffAssetBootstrap(client, row.owner_id, ids);
+      },
+      pending.map(({ index }, position) => ({
+        outputIndex: index,
+        assetId: ids[position]!,
+        completedAt: utcISOString(),
+      })),
+    );
+    const holders = inputAssetIds.length
+      ? histories.flatMap(({ historyId, state }) =>
+          state === 'active'
+            ? [{ type: 'history_input', id: historyId, assetIds: inputAssetIds }]
+            : [],
+        )
+      : [];
+    if (holders.length) await addAssetHolders(client, row.owner_id, holders);
+    await handoffAssetBootstrap(
+      client,
+      row.owner_id,
+      holders.length ? [...ids, ...inputAssetIds] : ids,
+    );
   }
 
   async imageRecover(owner: string, id: string): Promise<void> {

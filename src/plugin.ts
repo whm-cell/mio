@@ -498,6 +498,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         for (const path of [
           '/api/v1/asset-history',
           '/api/v1/asset-history/deletions',
+          '/api/v1/asset-history/clear',
           '/api/v1/assets/resolve',
           '/api/v1/downloads/resolve',
           '/api/v1/downloads/manifest',

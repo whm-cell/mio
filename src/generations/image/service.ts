@@ -148,10 +148,17 @@ export async function createGenerationService(
       requestId: string,
       modelRef: string,
       parameters: ImageRequestParameters,
-      tool?: { signal: AbortSignal },
+      invocation?: { signal: AbortSignal } | 'workbench',
     ) {
       return admit(async () => {
-        const job = await create(actor, requestId, modelRef, parameters, tool);
+        const job = await create(
+          actor,
+          requestId,
+          modelRef,
+          parameters,
+          invocation === 'workbench' ? undefined : invocation,
+          invocation === 'workbench' ? invocation : undefined,
+        );
         setImmediate(pump);
         return job;
       });

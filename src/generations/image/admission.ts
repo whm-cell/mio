@@ -274,8 +274,9 @@ export function createGenerationAdmission(
     modelRef: string,
     intent: ImageRequestParameters,
     tool?: { signal: AbortSignal },
-    history?: ImageBusinessHistory,
+    source?: ImageBusinessHistory | 'workbench',
   ) => {
+    const history = source === 'workbench' ? undefined : source;
     const replayOnly = validateRequest(requestId, modelRef, intent);
     tool?.signal.throwIfAborted();
     if (replayOnly && references(intent).ids.some((id) => !isUuidV4(id))) inputError();
@@ -390,6 +391,7 @@ export function createGenerationAdmission(
         route,
         input,
         ...(history === undefined ? {} : { history }),
+        ...(source === 'workbench' ? { source } : {}),
         expiresAt:
           epochMs() +
           (parameters.async === true

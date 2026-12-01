@@ -299,8 +299,7 @@ export function videoBusinessCapabilities(route: VideoRouteConfig, model: string
   };
 }
 
-/** Project verified route options while preserving whether each mode has a full declaration. */
-export function videoCapabilityModes(route: VideoRouteConfig, supported: boolean) {
+function catalogVideoModes(route: VideoRouteConfig, supported: boolean) {
   const { supportedModes, parameters: spec } = route.paramSpec;
   return supportedModes.map((mode) => {
     if (!spec) return { mode, supported };
@@ -311,6 +310,32 @@ export function videoCapabilityModes(route: VideoRouteConfig, supported: boolean
     if (route.driver === 'vidu-videos') delete parameters.ratios;
     return { mode, supported, parameters };
   });
+}
+
+/** Catalog and tool callers keep their existing parameter shape. */
+export function videoCapabilityModes(
+  route: VideoRouteConfig,
+  supported: boolean,
+): ReturnType<typeof catalogVideoModes>;
+export function videoCapabilityModes(
+  route: VideoRouteConfig,
+  supported: boolean,
+  modelId: string,
+): { mode: VideoMode; supported: boolean; parameters: { certifiedImages: boolean } }[];
+export function videoCapabilityModes(
+  route: VideoRouteConfig,
+  supported: boolean,
+  modelId?: string,
+) {
+  const modes = catalogVideoModes(route, supported);
+  if (modelId === undefined) return modes;
+  return modes.map((mode) => ({
+    ...mode,
+    parameters: {
+      ...mode.parameters,
+      certifiedImages: videoBusinessCapabilities(route, modelId, mode.mode).certifiedImages,
+    },
+  }));
 }
 
 /** Only validation of a frozen submit command supplies the encoder default. */

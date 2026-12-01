@@ -92,9 +92,9 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 身份：当前登录用户，只返回本人的活动生成历史。随完整资产配置注册，先显式执行 `assets:migrate --apply`；生产域成功结果的接入不由此读取接口触发。
 
-输入：仅接受 `mediaType`（可选 `image`、`video`、`audio`）、`cursor`、`limit`（1..100，默认 20）。未知参数、重复参数和无效值均拒绝，不支持名称、提示词、项目、来源或日期筛选。游标是不透明字符串，绑定当前用户和媒体类型，客户端原样回传，不得跨账号或切换筛选复用。
+输入：仅接受 `mediaType`（可选 `image`、`video`、`audio`）、`source`（唯一允许值 `workbench`）、`cursor`、`limit`（1..100，默认 20）。省略来源列出全站历史，`source=workbench` 仅列出工作台历史。未知参数、重复参数和无效值均返回 `400 QUERY_INVALID`。不透明游标绑定当前用户、媒体类型和来源，客户端原样回传。跨账号、切换筛选或使用缺少来源的旧游标均返回 `400 QUERY_INVALID`。
 
-成功：200 `{items,nextCursor}`。条目为 `{historyId,assetId,mediaType,displayName,displayPrompt,transcript,completedAt,sourceSnapshot,sourceDeleted,available,preview}`；`preview` 不可用时为 null，否则为下述预览结构。仅列出 `state=active`，按真实单输出 `completedAt DESC NULLS LAST, historySeq DESC` 排序，游标保留 PG 微秒精度。只有旧库迁移可有 `completedAt=null`，统一排在已知时间之后，不用创建或恢复时间替代；`nextCursor=null` 表示无下一页。来源已删除仍保留历史及只读来源快照，以 `sourceDeleted=true` 表示不可跳转，不内连接活跃项目过滤历史。
+成功：200 `{items,nextCursor}`。条目为 `{historyId,taskId,outputIndex,assetId,mediaType,displayName,displayPrompt,transcript,completedAt,sourceSnapshot,sourceDeleted,available,preview}`；同任务的多输出共享 `taskId`，`outputIndex` 保留原始序号（含 0）。`preview` 不可用时为 null，否则为下述预览结构。仅列出 `state=active`，按真实单输出 `completedAt DESC NULLS LAST, historySeq DESC` 排序，游标保留 PG 微秒精度。只有旧库迁移可有 `completedAt=null`，统一排在已知时间之后，不用创建或恢复时间替代；`nextCursor=null` 表示无下一页。来源已删除仍保留历史及只读来源快照，以 `sourceDeleted=true` 表示不可跳转，不内连接活跃项目过滤历史。
 
 错误：400 QUERY_INVALID；其余沿本域共同约定。
 
@@ -104,7 +104,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 历史只读，不提供改名。未沿用业务命名时，名称为 `<displayPrompt前4个有效字符>_<YYYYMMDD>_<序号>.<ext>`：有效字符取 Unicode 字母/数字（含汉字），忽略空白、控制符、路径分隔符和纯符号；空提示词或无有效字符用生产域来源简称。日期取实际完成时间的 UTC+8 自然日，序号按本人当日从 1 原子递增。二次编辑/导出固定 `displayPrompt=null`，配音另保留 transcript；不登记私有入模词 providerPrompt。
 
-图片／视频在已核验对象并确认单个 ready 输出的既有媒体库事务中登记历史；部分成功逐输出保留，后续失败不撤销已确认结果。单路视频转码和通用媒体的独立结果（裁剪、抽帧、分段、混剪、配音渲染及导出）沿同一确认事务登记，保留原输出序号。`video.derivatives`、探测、场景检测、波形与无新结果的参考准备不登记；内部预览、封面和 HLS 不混入历史。失败／取消／文本输出不登记。生产身份 `(ownerId,producerKind,businessTaskId,outputIndex)` 重放返回原行，已回收或 purged 的历史不复活，不重分配名称或完成时间。
+图片／视频在已核验对象并确认单个 ready 输出的既有媒体库事务中登记历史；部分成功逐输出保留，后续失败不撤销已确认结果。单路视频转码和通用媒体的独立结果（裁剪、抽帧、分段、混剪、配音渲染及导出）沿同一确认事务登记，保留原输出序号。`video.derivatives`、探测、场景检测、波形与无新结果的参考准备不登记；内部预览、封面和 HLS 不混入历史。失败／取消／文本输出不登记。公开直连图片、视频的新任务按 `workbench` 登记，各输出的重新编辑快照为 [compute.md 中定义的形状](compute.md#post-apiv1computeimages)。该条目持有本人输入资产并接管已采用的直传引导持有，单个实体对象沿统一存储去重计量。生产身份 `(ownerId,producerKind,businessTaskId,outputIndex)` 重放返回原行，已回收或 purged 的历史不复活，不重分配名称或完成时间。
 
 音频发布在 providers 库的记录确认事务内保存真实 `completed_at` 和单向资产 outbox；媒体库独立事务原子提交 event_id 回执、音频历史（含 transcript）及记录／音色／在途样本持有。媒体保护投递不采用通知 TTL 或死信丢弃，暂时性或结果未知的投递保持可重试；同账号按持久序号投递替换，克隆样本 pin 确认前任务不可执行。尚未提交供应商的克隆样本准入遇确定性 ASSET_NOT_FOUND，沿[音频准入契约](audio.md#post-apiv1audiovoicesclone)原子结算任务与准入事件，不阻塞同账号后续投递。试听导入只同步音色持有，不生成历史。关闭账号事件直接确认但不重建媒体行；存量音频只回填真实持有，不推测旧完成时间或补造生成历史。
 
@@ -120,13 +120,27 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 副作用：单数据库事务内冻结成员、添加回收批次持有，再释放对应历史持有并保存幂等响应。不触碰其他持有位置，不删除或代理 COS 字节。本接口不开放恢复、彻底删除、清空或物理 GC。
 
+## POST /api/v1/asset-history/clear
+
+身份：当前登录用户，按工作台媒体类型清空本人活动历史。
+
+输入：无查询参数，仅 `{requestId,source:"workbench",mediaType}`。requestId 为 UUID v4，mediaType 为 image、video 或 audio。同键同参回放保存的结果。同键异参返回 `409 IDEMPOTENCY_CONFLICT`。
+
+成功：200 `{clearedCount}`，无活动历史时为 0。一次事务为每条历史建立独立回收批次，30 天内可逐条恢复。其他媒体类型或来源、他人作品及已保存的个人库副本保持原有状态。
+
+错误：400 BODY_INVALID 或 QUERY_INVALID、409 IDEMPOTENCY_CONFLICT；鉴权及基础设施错误沿本域共同约定。
+
+副作用：沿历史删除的持有移交语义将产出移入回收站。工作台参考输入持有在回收和恢复时保留，活动或开放未过期的批次受物理 GC 保护。彻底删除、清空回收站或到期清理时，在历史转为 purged 的同一 SQL 语句释放参考持有。没有其他活跃持有的原件可被物理 GC 回收。
+
 ## POST /api/v1/assets/resolve
 
 身份：当前登录用户；Cookie 决定归属，客户端上下文 ID 不能单独授予权限。
 
-输入：无查询参数，仅 `{assetIds,materialIds?,canvasId?,dramaProjectId?}`。`assetIds` 必填数组（可空），`materialIds` 省略时为空；两数组总数为 1..200，每个数组内的重复 ID 返回 400，ID 均为 UUID v4。两个上下文至多提供一个，且必须为 UUID v4；未知字段和旧参数别名不兼容。
+输入：无查询参数，仅 `{assetIds,materialIds?,canvasId?,dramaProjectId?,historyId?}`。`assetIds` 必填数组（可空），`materialIds` 省略时为空；两数组总数为 1..200，每个数组内的重复 ID 返回 400，ID 均为 UUID v4。三个上下文至多提供一个，且必须为 UUID v4；未知字段和旧参数别名不兼容。
 
-成功：200 `{assets,materials}`，分别保持各自输入顺序。可用资产为 `{assetId,available:true,contentType,size,...预览结构}`；缺失、他人、无合法来源、非 ready 或已被 GC 认领的资产一律 `{assetId,available:false}`，不返回归属详情。选材（无上下文）须存在本人的活动历史、活动个人库持有或有效认证素材；只有回收批次或旧 `asset` 引导持有不能用于新选材。重开（有上下文）须存在该账号和该上下文对应的已保存作品持有，即使来源历史已回收或 purged 也可重签；另一张未绑定作品不能借旧 assetId 重开。
+成功：200 `{assets,materials}`，分别保持各自输入顺序。可用资产为 `{assetId,available:true,contentType,size,...预览结构}`；缺失、他人、无合法来源、非 ready 或已被 GC 认领的资产一律 `{assetId,available:false}`，不返回归属详情。选材（无上下文）须存在本人的活动历史、活动个人库持有或有效认证素材；只有回收批次或旧 `asset` 引导持有不能用于新选材。以 `canvasId` 或 `dramaProjectId` 重开须存在该账号和该上下文对应的已保存作品持有，即使来源历史已回收或 purged 也可重签；另一张未绑定作品不能借旧 assetId 重开。
+
+工作台重新编辑以 `historyId` 重签本人活动工作台历史实际采用的输入资产，要求该历史与该资产之间存在 `history_input` 持有。其他来源、回收中、已清除、他人或不存在的历史均按输入逐项返回 `{assetId,available:false}`。恢复后可再重签，返回的原 `assetId` 可以重新提交生成。认证素材项仍核对当前归属和有效状态。
 
 导入原件及项目导出包通过 `dramaProjectId` 重签。项目中保存的 TXT、Markdown、DOCX、PDF 和 XLSX 源文件须匹配源文件持有位置，ZIP 导出包须匹配导出持有位置。两者均使用短期 attachment 地址，`originalUrl` 与 `downloadUrl` 返回同一地址。ZIP 由对应 `DRAMA_EXPORT` 的稳定业务位提供签发权。通用资产 GET 与确认上传入口对已登记的漫剧 ZIP 返回 404。无上下文选材、Canvas 上下文和其它项目无法取得 ZIP 签名。分集删除释放该集的业务位，归档项目仍可为保留的 ZIP 重签。
 

@@ -68,6 +68,11 @@ export interface VideoAssetReference {
   role?: string;
 }
 
+export interface CertifiedVideoSlot {
+  readonly index: number;
+  readonly materialId: string;
+}
+
 export interface VideoRequestParameters {
   mode: VideoMode;
   prompt: string;
@@ -91,6 +96,10 @@ export interface VideoRequestParameters {
     durationSeconds: number;
   }[];
 }
+
+export type PublicVideoParameters = Omit<VideoRequestParameters, 'references'> & {
+  references?: (VideoAssetReference | { materialId: string })[];
+};
 
 export interface VideoCreateRequest {
   requestId: string;
@@ -124,7 +133,7 @@ export interface VideoJobView {
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;
-  effectiveParameters: VideoRequestParameters;
+  effectiveParameters: PublicVideoParameters;
   inputSnapshot: VideoAssetReference[];
   outputs: VideoOutputView[];
   error: { code: string } | null;
@@ -224,7 +233,10 @@ export function decodeVideoPrompt(value: unknown, preserveDisplay = false): stri
   return prompt;
 }
 
-function decodeParameters(value: unknown): VideoRequestParameters {
+function decodeParameters(
+  value: unknown,
+  certified?: CertifiedVideoSlot[],
+): VideoRequestParameters {
   if (!isPlainObject(value)) return invalid();
   exactFields(value, PARAMETER_FIELDS);
   if (!VIDEO_MODES.includes(value.mode as VideoMode)) return invalid();
@@ -253,8 +265,18 @@ function decodeParameters(value: unknown): VideoRequestParameters {
     (!Array.isArray(references) || references.length > VIDEO_MAX_INPUT_ITEMS)
   )
     return invalid();
-  const decodedReferences = references?.map((entry) => {
+  const decodedReferences = references?.flatMap((entry, index) => {
     if (!isPlainObject(entry)) return invalid();
+    if (certified && 'materialId' in entry) {
+      if (
+        Object.keys(entry).length !== 1 ||
+        typeof entry.materialId !== 'string' ||
+        !isUuidV4(entry.materialId)
+      )
+        return invalid();
+      certified.push({ index, materialId: entry.materialId });
+      return [];
+    }
     exactFields(entry, MEDIA_REFERENCE_FIELDS);
     if (typeof entry.assetId !== 'string' || !isUuidV4(entry.assetId)) return invalid();
     if (
@@ -265,14 +287,18 @@ function decodeParameters(value: unknown): VideoRequestParameters {
     )
       return invalid();
     if (entry.role !== undefined && (!text(entry.role, 64) || !entry.role)) return invalid();
-    return {
-      assetId: entry.assetId,
-      ...(entry.mediaType !== undefined
-        ? { mediaType: entry.mediaType as 'image' | 'audio' | 'video' }
-        : {}),
-      ...(entry.role !== undefined ? { role: entry.role as string } : {}),
-    };
+    return [
+      {
+        assetId: entry.assetId,
+        ...(entry.mediaType !== undefined
+          ? { mediaType: entry.mediaType as 'image' | 'audio' | 'video' }
+          : {}),
+        ...(entry.role !== undefined ? { role: entry.role as string } : {}),
+      },
+    ];
   });
+  if (certified?.length && mode !== 'full')
+    throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_MATERIAL_MODE_UNSUPPORTED');
 
   const subjects = value.subjects;
   if (
@@ -326,7 +352,7 @@ function decodeParameters(value: unknown): VideoRequestParameters {
   });
 
   const hasFrames = Boolean(firstFrame || lastFrame);
-  const hasReferences = Boolean(decodedReferences?.length);
+  const hasReferences = Boolean(decodedReferences?.length || certified?.length);
   const hasSubjects = Boolean(decodedSubjects?.length);
   const hasShots = Boolean(decodedShots?.length);
   const hasSegments = Boolean(decodedSegments?.length);
@@ -336,6 +362,7 @@ function decodeParameters(value: unknown): VideoRequestParameters {
     Number(Boolean(firstFrame)) +
     Number(Boolean(lastFrame)) +
     (decodedReferences?.length ?? 0) +
+    (certified?.length ?? 0) +
     (decodedSubjects?.reduce((total, subject) => total + subject.images.length, 0) ?? 0) +
     (decodedSegments?.length ?? 0);
   if (totalInputs > VIDEO_MAX_INPUT_ITEMS) return invalid();
@@ -406,7 +433,10 @@ function decodeParameters(value: unknown): VideoRequestParameters {
   };
 }
 
-export function decodeVideoCreateRequest(value: Record<string, unknown>): VideoCreateRequest {
+export function decodeVideoCreateRequest(
+  value: Record<string, unknown>,
+  certified?: CertifiedVideoSlot[],
+): VideoCreateRequest {
   exactFields(value, ROOT_FIELDS);
   if (
     typeof value.requestId !== 'string' ||
@@ -423,11 +453,14 @@ export function decodeVideoCreateRequest(value: Record<string, unknown>): VideoC
     requestId: value.requestId,
     modelRef: value.modelRef,
     expectedCapabilitiesVersion: value.expectedCapabilitiesVersion,
-    parameters: decodeParameters(value.parameters),
+    parameters: decodeParameters(value.parameters, certified),
   };
 }
 
 /** Keep the serialized bytes used before the first persisted video request. */
-export function videoRequestHash(request: VideoCreateRequest): string {
-  return sha256Utf8(JSON.stringify(request));
+export function videoRequestHash(
+  request: VideoCreateRequest,
+  certified: readonly CertifiedVideoSlot[] = [],
+): string {
+  return sha256Utf8(JSON.stringify(certified.length ? [request, certified] : request));
 }

@@ -6,7 +6,12 @@ import { GenerationError } from '../errors.ts';
 import { transaction } from '../transaction.ts';
 import { isAssetGcDeleted } from '../../assets/gc.ts';
 import { registerAssetHistory } from '../../asset-library/history.ts';
-import { handoffAssetBootstrap, lockAssetOwner } from '../../asset-library/references.ts';
+import {
+  addAssetHolders,
+  handoffAssetBootstrap,
+  lockAssetOwner,
+} from '../../asset-library/references.ts';
+import { publicVideoParameters } from './business.ts';
 import {
   assertAttachedVideoMaterials,
   releaseAttachedVideoMaterials,
@@ -588,9 +593,10 @@ export class VideoExecutionStore {
              VALUES($1,$2,'video_output',$3)`,
             [row.owner_id, output.assetId, row.id],
           );
-          const edit = row.command.request.parameters.mode === 'video_edit';
-          const history = row.command.history;
-          await registerAssetHistory(client, {
+          const { request, history, certifiedImages } = row.command;
+          const edit = request.parameters.mode === 'video_edit';
+          const workbench = row.command.source === 'workbench';
+          const registered = await registerAssetHistory(client, {
             ownerId: row.owner_id,
             producerKind: 'video',
             businessTaskId: row.id,
@@ -599,20 +605,37 @@ export class VideoExecutionStore {
             mediaType: 'video',
             completedAt: utcISOString(),
             outputKind: edit ? 'edit' : 'generation',
-            displayPrompt: edit ? null : row.command.request.parameters.prompt,
+            displayPrompt: edit ? null : request.parameters.prompt,
             transcript: null,
             sourceLabel: history?.sourceLabel ?? (edit ? '视频编辑' : '生视频'),
-            sourceSnapshot: {
-              ...history?.sourceSnapshot,
-              name: edit ? '视频编辑' : '视频生成',
-              modelId: row.route_snapshot.modelId,
-            },
-            ...(history === undefined ? {} : { context: history.context }),
+            sourceSnapshot: workbench
+              ? {
+                  modelRef: request.modelRef,
+                  parameters: publicVideoParameters(request.parameters, certifiedImages),
+                }
+              : {
+                  ...history?.sourceSnapshot,
+                  name: edit ? '视频编辑' : '视频生成',
+                  modelId: row.route_snapshot.modelId,
+                },
+            ...(workbench
+              ? { context: { contextType: 'workbench' } }
+              : history
+                ? { context: history.context }
+                : {}),
             width: output.width,
             height: output.height,
             durationSeconds: output.durationMs / 1000,
           });
-          await handoffAssetBootstrap(client, row.owner_id, [output.assetId]);
+          const inputAssetIds =
+            workbench && registered.state === 'active'
+              ? row.command.inputSnapshot.map(({ assetId }) => assetId)
+              : [];
+          if (inputAssetIds.length)
+            await addAssetHolders(client, row.owner_id, [
+              { type: 'history_input', id: registered.historyId, assetIds: inputAssetIds },
+            ]);
+          await handoffAssetBootstrap(client, row.owner_id, [output.assetId, ...inputAssetIds]);
         }
         if (row.checkpoint?.recoveryQuery?.refreshed?.[index] === 'pending')
           await client.query(

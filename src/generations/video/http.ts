@@ -15,6 +15,8 @@ import {
 } from '../../http-route-guard.ts';
 import { GenerationError } from '../errors.ts';
 import { AssetLibraryError } from '../../asset-library/contracts.ts';
+import { MaterialError } from '../../materials/contracts.ts';
+import type { CertifiedVideoSlot } from './contracts.ts';
 import { decodeVideoCreateRequest, VIDEO_MAX_HTTP_BODY_BYTES } from './contracts.ts';
 import type { createVideoGenerationService } from './service.ts';
 
@@ -46,14 +48,24 @@ export function createVideoGenerationHandler(
         ? url.pathname.slice(VIDEOS.length + 1)
         : '';
       const collection = url.pathname === VIDEOS;
-      const get = jobPath.length > 0 && !jobPath.includes('/') && isUuidV4(jobPath);
-      const route = capability ? 'capabilities' : collection ? 'collection' : get ? 'get' : null;
+      const [jobId = '', action, extra] = jobPath.split('/');
+      const job = isUuidV4(jobId) && extra === undefined;
+      const route = capability
+        ? 'capabilities'
+        : collection
+          ? 'collection'
+          : job && action === undefined
+            ? 'get'
+            : job && action === 'recover'
+              ? 'recover'
+              : null;
       if (!route) return fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
-      const allowedMethods = route === 'collection' ? ['GET', 'POST'] : ['GET'];
+      const allowedMethods =
+        route === 'collection' ? ['GET', 'POST'] : route === 'recover' ? ['POST'] : ['GET'];
       if (request.method === 'OPTIONS')
         return replyToPreflight(request, response, allowedMethods, fail);
       if (!allowRouteMethod(request, response, allowedMethods, fail)) return;
-      const write = route === 'collection' && request.method === 'POST';
+      const write = request.method === 'POST';
       const list = route === 'collection' && request.method === 'GET';
       const queryKeys = list ? new Set(['cursor', 'limit']) : new Set<string>();
       const seenQueryKeys = new Set<string>();
@@ -73,7 +85,19 @@ export function createVideoGenerationHandler(
           () => identity(headers),
         );
         if (!confirmed) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
-        const result = await service.create(confirmed, decodeVideoCreateRequest(body));
+        if (route === 'recover') {
+          if (Object.keys(body).length) return fail(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
+          const result = await service.recover(confirmed, jobId);
+          response
+            .writeHead(HTTP_STATUS.ACCEPTED, { 'content-type': 'application/json' })
+            .end(JSON.stringify(result));
+          return;
+        }
+        const certified: CertifiedVideoSlot[] = [];
+        const input = decodeVideoCreateRequest(body, certified);
+        const result = certified.length
+          ? await service.create(confirmed, input, undefined, certified)
+          : await service.create(confirmed, input);
         response
           .writeHead(result.created ? HTTP_STATUS.ACCEPTED : HTTP_STATUS.OK, {
             'content-type': 'application/json',
@@ -85,7 +109,7 @@ export function createVideoGenerationHandler(
         route === 'capabilities'
           ? await service.capabilities(actor, decodeModelRef(capability))
           : route === 'get'
-            ? await service.get(actor, jobPath)
+            ? await service.get(actor, jobId)
             : await service.list(
                 actor,
                 url.searchParams.has('limit') ? parseLimit(url.searchParams.get('limit')) : 20,
@@ -97,6 +121,7 @@ export function createVideoGenerationHandler(
       if (
         error instanceof GenerationError ||
         error instanceof AssetLibraryError ||
+        error instanceof MaterialError ||
         error instanceof ProviderError ||
         error instanceof RequestBodyError
       )

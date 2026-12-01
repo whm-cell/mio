@@ -97,7 +97,15 @@ export class AssetLibraryStore {
        WHERE a.owner_id=$1 AND a.id=ANY($2::uuid[]) AND a.state='ready' AND a.raw_key IS NOT NULL
          AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
            AND gc.state IN ('pending','deleting','deleted'))
-         AND CASE WHEN $3::text IS NOT NULL THEN EXISTS(
+         AND CASE WHEN $9::uuid IS NOT NULL THEN
+           a.content_type ~* '^(image|video|audio)/' AND EXISTS(
+             SELECT 1 FROM mio_asset_history source
+             JOIN mio_asset_holders r ON r.owner_id=source.owner_id AND r.holder_type='history_input'
+               AND r.holder_id=source.id::text AND r.asset_id=a.id
+             WHERE source.owner_id=a.owner_id AND source.id=$9 AND source.state='active'
+               AND source.context_type='workbench'
+           )
+         WHEN $3::text IS NOT NULL THEN EXISTS(
            SELECT 1 FROM mio_asset_holders r WHERE r.owner_id=a.owner_id AND r.asset_id=a.id AND r.holder_type=$3
              AND (a.content_type ~* '^(image|video|audio)/'
                OR ($4::boolean AND (
@@ -120,6 +128,7 @@ export class AssetLibraryStore {
         dramaSourceHolderPattern,
         dramaExportMimeType,
         dramaExportHolderPattern,
+        input.historyId ?? null,
       ],
     );
     return rows;

@@ -22,6 +22,7 @@ export interface GenerationRequest {
   route: ImageRouteConfig;
   input: ImageInput;
   readonly history?: ImageBusinessHistory;
+  readonly source?: 'workbench';
 }
 
 export interface GeneratedObject {

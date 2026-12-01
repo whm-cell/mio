@@ -394,6 +394,73 @@ it('binds available owned voices and active materials without any TTS or supplie
   expect((await f.pool.query('SELECT count(*) FROM mio_audio_jobs')).rows[0].count).toBe('0');
 });
 
+it('copies valid portrait bindings and aborts new or pending copies after the material becomes a video', async () => {
+  const p = await project();
+  const materialId = await f.material();
+  const coverAssetId = await f.asset(f.owner.userId);
+  const covered = await json<ProjectRow>(
+    await call(
+      `/api/v1/drama-projects/${p.id}`,
+      {
+        baseRevision: p.revision,
+        coverAssetId,
+      },
+      'PATCH',
+    ),
+  );
+  const original = await subject(p.id, { materialId });
+  const cloneBody = {
+    requestId: randomUUID(),
+    baseRevision: original.revision,
+    name: '同类肖像副本',
+  };
+  const clonePath = path(original.id) + '/copies';
+  const clone = await json<SubjectRow>(await call(clonePath, cloneBody), 201);
+  expect(clone.materialId).toBe(materialId);
+  const copyPath = `/api/v1/drama-projects/${p.id}/copies`;
+  const body = { requestId: randomUUID(), baseRevision: covered.revision };
+  const runCopy = f.dramaStore.copies.round.bind(f.dramaStore.copies);
+  const hold = vi.spyOn(f.dramaStore.copies, 'round').mockResolvedValue(undefined);
+  try {
+    const valid = await json<{ id: string; projectId: string }>(await call(copyPath, body), 202);
+    await runCopy();
+    const list = await json<{ items: SubjectRow[] }>(
+      await call(`/api/v1/drama-projects/${valid.projectId}/subjects`),
+    );
+    expect(list.items.map((row) => row.materialId)).toEqual([materialId, materialId]);
+    const pendingBody = { ...body, requestId: randomUUID() };
+    const pending = await json<{ id: string; projectId: string }>(
+      await call(copyPath, pendingBody),
+      202,
+    );
+    const holders = () =>
+      f.pool.query('SELECT asset_id FROM mio_asset_holders WHERE holder_type=$1 AND owner_id=$2', [
+        'drama_project:' + pending.projectId,
+        f.owner.userId,
+      ]);
+    expect((await holders()).rows).toEqual([{ asset_id: coverAssetId }]);
+    await f.pool.query("UPDATE mio_materials SET asset_type='video' WHERE id=$1", [materialId]);
+    const reject = async (response: Response) => {
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ error: { code: 'MATERIAL_NOT_ACTIVE' } });
+    };
+    await reject(await call(clonePath, { ...cloneBody, requestId: randomUUID(), name: '新副本' }));
+    await reject(await call(copyPath, { ...body, requestId: randomUUID() }));
+    expect(await json(await call(clonePath, cloneBody), 201)).toEqual(clone);
+    expect(await json(await call(copyPath, pendingBody), 202)).toEqual(pending);
+    await runCopy();
+    expect(await json(await call(`/api/v1/drama-operations/${pending.id}`))).toMatchObject({
+      state: 'failed',
+      errorCode: 'MATERIAL_NOT_ACTIVE',
+    });
+    expect((await holders()).rows).toEqual([]);
+    expect((await call(`/api/v1/drama-projects/${pending.projectId}`)).status).toBe(404);
+    expect((await get(original.id)).materialId).toBe(materialId);
+  } finally {
+    hold.mockRestore();
+  }
+});
+
 it('sends the six-layer three_view compiler upstream while candidates, task views and U1 history contain only displayPrompt; both edit modes append null history', async () => {
   const style = await json<{ id: string }>(
     await call('/api/v1/visual-styles', {

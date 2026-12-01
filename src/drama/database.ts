@@ -39,6 +39,27 @@ export class DramaDatabase {
     });
   }
 
+  /** Called under the owner lock so sync cannot change the copied bindings before commit. */
+  async portraitBindingsCurrent(
+    client: Pick<PoolClient, 'query'>,
+    ownerId: string,
+    subjects: readonly { materialId: string | null }[],
+  ): Promise<boolean> {
+    const ids = [
+      ...new Set(subjects.flatMap(({ materialId }) => (materialId === null ? [] : [materialId]))),
+    ];
+    if (ids.length === 0) return true;
+    const { rows } = await client.query<{ installed: boolean }>(
+      "SELECT to_regclass('mio_materials') IS NOT NULL AS installed",
+    );
+    if (!rows[0]!.installed) return false;
+    const checked = await client.query(
+      "SELECT id FROM mio_materials WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND state='active' AND asset_type='image'",
+      [ownerId, ids],
+    );
+    return checked.rowCount === ids.length;
+  }
+
   async replayed<T>(
     client: Pick<PoolClient, 'query'>,
     ownerId: string,

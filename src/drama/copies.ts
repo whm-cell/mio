@@ -134,6 +134,8 @@ export class CopyStore {
           targetId,
           episodeIds,
         );
+        if (!(await this.db.portraitBindingsCurrent(client, ownerId, subjects.subjects)))
+          throw new DramaError(HTTP_STATUS.CONFLICT, 'MATERIAL_NOT_ACTIVE');
         const { imports, copiedReferences } = await importCopy(
           client,
           ownerId,
@@ -247,7 +249,14 @@ export class CopyStore {
       if (!row) return;
       const source = await this.db.project(client, ownerId, row.sourceId);
       const snapshot = row.snapshot;
-      if (source.status === 'archived') {
+      let failure: string | undefined;
+      if (source.status === 'archived') failure = 'PROJECT_ARCHIVED';
+      else if (
+        snapshot.subjects &&
+        !(await this.db.portraitBindingsCurrent(client, ownerId, snapshot.subjects.subjects))
+      )
+        failure = 'MATERIAL_NOT_ACTIVE';
+      if (failure) {
         const positions = [
           ...new Set(snapshot.references.map((reference) => reference.positionId)),
         ];
@@ -261,8 +270,8 @@ export class CopyStore {
           })),
         );
         await client.query(
-          "UPDATE mio_drama_operations SET state='failed',error_code='PROJECT_ARCHIVED',snapshot='{}' WHERE id=$1",
-          [id],
+          "UPDATE mio_drama_operations SET state='failed',error_code=$2,snapshot='{}' WHERE id=$1",
+          [id, failure],
         );
         return;
       }

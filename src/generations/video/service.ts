@@ -104,6 +104,28 @@ function videoMaterialSlots(references: readonly VideoMaterialReference[]) {
   }));
 }
 
+function requireCertifiedSlotCapacity(
+  request: VideoCreateRequest,
+  snapshot: VideoAdmissionSnapshot,
+  slots: readonly CertifiedVideoSlot[],
+): void {
+  if (!slots.length) return;
+  const { route, modelId } = snapshot;
+  const { certifiedImages, certifiedVideos } = videoBusinessCapabilities(
+    route,
+    modelId,
+    request.parameters.mode,
+  );
+  if (!certifiedImages && !certifiedVideos)
+    throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_MATERIAL_MODE_UNSUPPORTED');
+  // Certified slots are only admitted in full mode, which takes references alone.
+  if (
+    slots.length + (request.parameters.references?.length ?? 0) >
+    route.paramSpec.parameters!.maxInputs
+  )
+    throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
+}
+
 function routeSnapshot(snapshot: VideoAdmissionSnapshot): Record<string, unknown> {
   const allowed = new Set([
     'providerConfigId',
@@ -271,6 +293,7 @@ export function createVideoGenerationService(
     }
     let attached: VideoMaterialReference[] | undefined;
     if (certifiedSlots?.length) {
+      requireCertifiedSlotCapacity(request, snapshot, certifiedSlots);
       if (!materials)
         throw new GenerationError(
           HTTP_STATUS.SERVICE_UNAVAILABLE,
@@ -455,6 +478,8 @@ export function createVideoGenerationService(
           )
         )
           throw new GenerationError(HTTP_STATUS.CONFLICT, 'VIDEO_CAPABILITIES_STALE');
+        for (const { request, certified } of inputs)
+          requireCertifiedSlotCapacity(request, snapshot, certified);
         const ids = [
           ...new Set(
             inputs.flatMap(({ certified }) => certified.map(({ materialId }) => materialId)),

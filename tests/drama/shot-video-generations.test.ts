@@ -104,6 +104,54 @@ async function status(v: Native, task: PublicTask) {
   return response.json() as Promise<PublicTask>;
 }
 
+it('rejects a certified project portrait on the next shot after a real refresh corrects its type to video', async () => {
+  const v = await nativeShotVideoFixture(f);
+  try {
+    const materialId = await v.material();
+    const { shots } = await scene(v, async (projectId) => {
+      const bound = await f.api(
+        `/api/v1/drama-projects/${projectId}/subjects`,
+        {
+          requestId: randomUUID(),
+          kind: 'character',
+          name: '阿青',
+          materialId,
+        },
+        v.owner.cookie,
+      );
+      expect(bound.status, await bound.clone().text()).toBe(201);
+      const role = await bound.json();
+      expect(role.materialId).toBe(materialId);
+      return [shotFields(1, { description: `@[${role.id}] 进门`, subjectIds: [role.id] })];
+    });
+    v.materialState.assetType = 'Video';
+    await expect(v.materials.refresh(v.actor, materialId)).resolves.toMatchObject({
+      assetType: 'video',
+      state: 'active',
+    });
+    const response = await f.api(
+      shotPath(shots[0]!.id) + '/video-generations',
+      {
+        requestId: randomUUID(),
+        baseRevision: shots[0]!.revision,
+        modelRef: v.modelRef,
+        expectedCapabilitiesVersion: v.capabilitiesVersion,
+        parameters: { mode: 'full', durationSeconds: 4, generateAudio: false },
+      },
+      v.owner.cookie,
+    );
+    expect(response.status, await response.clone().text()).toBe(409);
+    expect(await response.json()).toMatchObject({ error: { code: 'MATERIAL_NOT_ACTIVE' } });
+    expect(v.reads).toEqual(['GetAssetGroup', 'GetAsset', 'GetAssetGroup', 'GetAsset']);
+    expect(v.submissions).toEqual([]);
+    expect((await f.pool.query('SELECT material_id FROM mio_material_references')).rows).toEqual(
+      [],
+    );
+  } finally {
+    await v.close();
+  }
+});
+
 it('freezes suitable references, verifies certified material before admission and projects no private speech or identifiers', async () => {
   const v = await nativeShotVideoFixture(f);
   try {

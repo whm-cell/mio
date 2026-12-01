@@ -72,7 +72,11 @@ export async function nativeShotVideoFixture(
     const { capabilitiesVersion } = await providers.videoCapabilities(actor, modelRef);
     const groupId = 'group-20261129000000-qw123';
     const supplierAssetId = 'asset-20261129000000-qw123';
-    const materialState = { status: 'Active', offline: false };
+    const materialState = {
+      status: 'Active',
+      offline: false,
+      assetType: 'Image' as 'Image' | 'Video',
+    };
     const reads: string[] = [];
     const upstream = createMaterialUpstream(async (url) => {
       const action = new URL(String(url)).searchParams.get('Action')!;
@@ -84,7 +88,7 @@ export async function nativeShotVideoFixture(
           Id: supplierAssetId,
           GroupId: groupId,
           Name: 'character',
-          AssetType: 'Image',
+          AssetType: materialState.assetType,
           Status: materialState.status,
         });
       throw new Error('unexpected material operation');
@@ -261,6 +265,7 @@ export async function nativeShotVideoFixture(
       responses,
       failedOutputs,
       material,
+      materials,
       voice,
       materialState,
       reads,

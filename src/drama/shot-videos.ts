@@ -149,7 +149,11 @@ export class ShotVideoStore {
     const requests = planned.targets.flatMap(({ request }) => (request === null ? [] : [request]));
     let preflight: VideoBusinessPreflight | null = null;
     try {
-      if (requests.length > 0) preflight = await videos.preflightForBusiness(actor, requests);
+      if (requests.length > 0) {
+        preflight = await videos.preflightForBusiness(actor, requests);
+        if (preflight.materials.some(({ assetType }) => assetType !== 'image'))
+          throw new DramaError(HTTP_STATUS.CONFLICT, 'MATERIAL_NOT_ACTIVE');
+      }
     } catch (error) {
       const previous = await db.replayed<TaskReceipt>(
         db.pool,

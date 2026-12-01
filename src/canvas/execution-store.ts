@@ -181,6 +181,17 @@ export async function preflightVideoExecution(
   const actor = { userId: owner };
   const requests = [prepared.request];
   const verified = hasMaterials ? await video.preflightForBusiness(actor, requests) : undefined;
+  if (verified) {
+    const typeById = new Map(
+      verified.materials.map(({ materialId, assetType }) => [materialId, assetType]),
+    );
+    if (
+      sources.some(
+        ({ materialId, nodeType }) => materialId !== null && typeById.get(materialId) !== nodeType,
+      )
+    )
+      invalidBody();
+  }
   return {
     prepared,
     usedInputs,

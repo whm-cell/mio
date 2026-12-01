@@ -68,6 +68,7 @@ async function nativeCanvasFixture(materialType: 'image' | 'video' = 'image') {
     recordVerification: async () => {},
   } as unknown as ProviderService;
   let upstreamStatus = 'Active';
+  let upstreamType = materialType;
   const read = vi.fn<typeof fetch>(async (url, options) => {
     const action = new URL(String(url)).searchParams.get('Action')!;
     if (action === 'GetAssetGroup') {
@@ -80,7 +81,7 @@ async function nativeCanvasFixture(materialType: 'image' | 'video' = 'image') {
     return envelope(action, {
       Id: supplierAssetId,
       GroupId: supplierGroupId,
-      AssetType: materialType === 'video' ? 'Video' : 'Image',
+      AssetType: upstreamType === 'video' ? 'Video' : 'Image',
       Name: '认证素材',
       Status: upstreamStatus,
     });
@@ -276,6 +277,9 @@ async function nativeCanvasFixture(materialType: 'image' | 'video' = 'image') {
     ordinary,
     cert,
     voice,
+    setUpstreamType: (type: 'image' | 'video') => {
+      upstreamType = type;
+    },
     setUpstreamStatus: (status: string) => {
       upstreamStatus = status;
     },
@@ -579,6 +583,33 @@ it.each(['image', 'video'] as const)(
   verifyCertifiedCanvasVideo,
   15000,
 );
+
+it('rejects projecting a bound image node after a real material refresh observes video', async () => {
+  const f = await nativeCanvasFixture();
+  f.setUpstreamType('video');
+  await expect(f.materials.refresh(f.actor, f.materialId)).resolves.toMatchObject({
+    assetType: 'video',
+    state: 'active',
+  });
+  const rejected = await f.api.request(f.executionURL, 'POST', {
+    requestId: randomUUID(),
+    nodeId: 'video',
+    operation: 'video.generate',
+    baseRevision: 1,
+    expectedOutputVersion: 0,
+    modelRef,
+    expectedCapabilitiesVersion: capabilities,
+    parameters: { mode: 'full', prompt: 'keep the linked material type' },
+  });
+  expect(rejected.status).toBe(400);
+  expect(await rejected.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
+  expect(f.read.mock.calls.map(([url]) => new URL(String(url)).searchParams.get('Action'))).toEqual(
+    ['GetAssetGroup', 'GetAsset', 'GetAssetGroup', 'GetAsset'],
+  );
+  expect((await f.pool.query('SELECT id FROM mio_canvas_executions')).rows).toEqual([]);
+  expect((await f.pool.query('SELECT material_id FROM mio_material_references')).rows).toEqual([]);
+  expect(f.transport).not.toHaveBeenCalled();
+});
 
 it('matches a lost native video receipt by hash and rejects another request with the same key', async () => {
   const f = await nativeCanvasFixture();

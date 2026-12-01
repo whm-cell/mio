@@ -164,6 +164,8 @@ export class SubjectStore {
       this.db.replay(client, ownerId, `subject-copy:${id}`, input.requestId, input, async () => {
         const row = await this.load(client, ownerId, id, true);
         checkRevision(row.revision, input.baseRevision);
+        if (!(await this.db.portraitBindingsCurrent(client, ownerId, [row])))
+          throw new DramaError(HTTP_STATUS.CONFLICT, 'MATERIAL_NOT_ACTIVE');
         const target = createId();
         const sources = (
           await client.query<CandidateRow>(

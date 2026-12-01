@@ -193,6 +193,7 @@ interface AssetHttpFixtureOptions {
   withCertifiedMaterial?: boolean;
   certifiedMaterialType?: 'image' | 'video';
   workbenchPath?: boolean;
+  maxInputs?: number;
   beforeGetMaterial?: () => Promise<void>;
   providerModelIds?: readonly string[];
   realOutput?: Buffer<ArrayBuffer>;
@@ -237,6 +238,7 @@ async function startAssetHttpFixture(
     withCertifiedMaterial = false,
     certifiedMaterialType = 'image',
     workbenchPath = false,
+    maxInputs = 6,
     beforeGetMaterial,
     providerModelIds,
     realOutput,
@@ -336,10 +338,10 @@ async function startAssetHttpFixture(
         resolutions: ['480P'],
         durations: [4],
         maxPromptCodepoints: 1000,
-        maxImages: 4,
+        maxImages: Math.min(4, maxInputs),
         maxVideos: 1,
         maxAudios: 1,
-        maxInputs: 6,
+        maxInputs,
         maxSubjects: 0,
         maxSubjectImages: 0,
         generateAudio: false,
@@ -362,6 +364,7 @@ async function startAssetHttpFixture(
     modes: videoCapabilityModes(route, true, modelId),
   }));
   const makeSnapshot = () => ({
+    modelRef,
     capabilitiesVersion,
     route,
     modelId,
@@ -796,6 +799,43 @@ it.each(['mp4', 'attached-cover', 'truncated-mp4', 'corrupt-mp4', 'mov', '3gp'] 
     }
   },
 );
+
+it('rejects excess certified total slots in both admission paths before any upstream lookup', async () => {
+  const f = await assetHttpFixture({
+    withCertifiedMaterial: true,
+    certifiedMaterialType: 'video',
+    maxInputs: 1,
+  });
+  try {
+    const raw = f.request([]);
+    const material = { materialId: f.materialId };
+    const request = { ...raw, parameters: { ...raw.parameters, references: [material, material] } };
+    f.setMaterialStatus('offline');
+    const direct = await f.postRequest(request);
+    expect(direct.status).toBe(400);
+    expect(await direct.json()).toMatchObject({ error: { code: 'VIDEO_INPUT_INVALID' } });
+    await expect(
+      f.service.preflightForBusiness(actor, [
+        {
+          ...request,
+          providerPrompt: raw.parameters.prompt,
+          history: {
+            context: { contextType: 'canvas', contextId: randomUUID(), projectId: randomUUID() },
+            sourceLabel: 'fixture',
+            sourceSnapshot: {},
+          },
+        },
+      ]),
+    ).rejects.toMatchObject({ status: 400, code: 'VIDEO_INPUT_INVALID' });
+    expect(f.materialLookups).toEqual([]);
+    expect(f.upstream).not.toHaveBeenCalled();
+    expect((await f.pool.query('SELECT material_id FROM mio_material_references')).rows).toEqual(
+      [],
+    );
+  } finally {
+    await f.close();
+  }
+});
 
 it('attaches a video certification through the generations HTTP path, counts it as video and freezes the in-flight hold', async () => {
   const f = await assetHttpFixture({

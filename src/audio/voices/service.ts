@@ -5,7 +5,7 @@ import { VoiceError, VOICE_SOURCES } from './contracts.ts';
 import type { VoiceFilters, VoiceRow } from './contracts.ts';
 import type { VoiceStore } from './store.ts';
 
-function view(row: VoiceRow) {
+function view(row: VoiceRow, generationEnabled: boolean) {
   return {
     voiceRef: row.id,
     source: row.source,
@@ -13,7 +13,7 @@ function view(row: VoiceRow) {
     descriptions: row.descriptions,
     favorite: row.favorite,
     available: row.available,
-    generationAvailable: row.available && row.generation_available === true,
+    generationAvailable: generationEnabled && row.available && row.generation_available === true,
     previewAssetId: row.preview_asset_id ?? null,
     registrationModelRef: row.registration_model_key
       ? modelReference(row.registration_model_key)
@@ -102,12 +102,12 @@ export function createVoiceService(
     );
     return pending;
   };
-  const get = async (owner: string, id: string) => {
+  const get = async (owner: string, id: string, generationEnabled: boolean) => {
     if (!isUuidV4(id)) throw new VoiceError(HTTP_STATUS.NOT_FOUND, 'VOICE_NOT_FOUND');
-    return view(await store.owned(owner, id));
+    return view(await store.owned(owner, id), generationEnabled);
   };
   return {
-    list(owner: string, input: URLSearchParams) {
+    list(owner: string, input: URLSearchParams, generationEnabled = true) {
       return admit(async () => {
         const selected = filters(input);
         const result = await store.list(owner, selected);
@@ -116,7 +116,7 @@ export function createVoiceService(
         return {
           catalog: result.catalog,
           total: result.total,
-          items: rows.map(view),
+          items: rows.map((row) => view(row, generationEnabled)),
           nextCursor:
             result.items.length > selected.limit && last
               ? Buffer.from(JSON.stringify([last.cursor_time, last.id])).toString('base64url')
@@ -124,16 +124,16 @@ export function createVoiceService(
         };
       });
     },
-    get(owner: string, id: string) {
-      return admit(() => get(owner, id));
+    get(owner: string, id: string, generationEnabled = true) {
+      return admit(() => get(owner, id, generationEnabled));
     },
-    favorite(owner: string, id: string, value: boolean) {
+    favorite(owner: string, id: string, value: boolean, generationEnabled = true) {
       return admit(async () => {
         if (!isUuidV4(id)) throw new VoiceError(HTTP_STATUS.NOT_FOUND, 'VOICE_NOT_FOUND');
         if (typeof value !== 'boolean')
           throw new VoiceError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
         await store.favorite(owner, id, value);
-        return get(owner, id);
+        return get(owner, id, generationEnabled);
       });
     },
     delete(owner: string, id: string) {

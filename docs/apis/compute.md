@@ -179,6 +179,8 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256。主�
 
 公开入口新受理任务的每条成功输出归入工作台历史。重新编辑快照为 `sourceSnapshot: {modelRef, parameters}`。parameters 使用冻结命令的展示提示词 `prompt`、实际 `operation`（默认 generate）、`n`（默认 1）、已准入的其余参数、有序 `imageAssetIds` 和可选 `maskAssetId`。Ark 路由配置了默认尺寸且请求省略 `size` 时，快照保存实际提交的尺寸，原请求仍以省略 `size` 的输入做幂等比对。无参考或遮罩时省略对应字段。编辑的历史 `displayPrompt` 仍为 null，重新编辑使用快照的 `parameters.prompt`。对话工具、漫剧和画布走其既有来源。
 
+快照中的参数用于显示历史任务的生效值。重新编辑并提交时，使用新的 `requestId`，按 [OneLink 模型目录](providers.md#get-apiv1providersonelinkmodels) 中对应 `modelRef` 的 `items[].image.parameters` 筛选参数。当前 `allowExplicitN=false` 时省略 `n`。显式 `size` 须命中 `allowedSizes` 或满足 `allowCustomDimensions` 及尺寸规则。Ark 的历史默认尺寸可能不在当前白名单中，可省略 `size` 采用平台默认值，或让用户选择当前允许的尺寸。无法使用的模型、参数及参考应在表单标出。重试原任务时继续使用原 `requestId`、`modelRef` 和原始请求参数。
+
 错误：400 IMAGE_INPUT_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED/ORIGIN_REQUIRED、404 ASSET_NOT_FOUND、409 REQUEST_CONFLICT/IMAGE_OPERATION_UNSUPPORTED 或供应商资格错误、413 IMAGE_REFERENCE_LIMIT、429 COMPUTE_QUOTA_EXCEEDED、503 IMAGE_UNAVAILABLE/COMPUTE_UNAVAILABLE；正文读取还可能返回 408 或 413。
 
 副作用：受理仅占用独立的图片活动任务名额（每用户最多 32 个、全局最多 1000 个 `accepted` 或 `materializing` 状态任务，独立事务锁，不与视频转码名额互相挤占），在 PostgreSQL 短事务中建立图片任务和内部执行记录，立即唤醒 A 的后台执行器。单 A 通过数据库原子认领任务，网络请求期间不持长事务；网络并发上限 4，解码独立排队且并发 1。提交意图先持久化，再发送唯一一次生成 POST；提交结果不明进入 unknown，不自动重发。参考图与遮罩输入快照保存在图片任务命令中，COS `If-Match` 读取或签名校验失败均发生在持久提交意图 与调用上游之前（0 次上游 POST）。Volcengine Ark、Vidu、Kling 图片结果的 URL 路径走公网 HTTPS 限时有界下载，再核对实际图片格式并落入既有 COS/Asset 物化。OpenAI Images 已实现 `data[].b64_json` 路径。编辑接口文档也列出 `data[].url`，显式请求 Base64 时仅返回 URL 的目标路由行为仍待实证。详见 [OneLink 图片协议](../integrations/onelink.md#必须遵守的约束)。Mio 不记录费用、计费、余额或预算。

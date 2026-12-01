@@ -35,6 +35,14 @@ export interface BusinessAudioJobView extends AudioJobView {
   readonly historyPublished: boolean;
 }
 type RequestRow = NonNullable<Awaited<ReturnType<AudioStore['request']>>>;
+type CloneRequests = {
+  readers: number;
+  admission?: {
+    hash: string;
+    sampleFingerprint: string | undefined;
+    pending: Promise<{ created: boolean; job: AudioJobView }>;
+  };
+};
 
 function closed(value: unknown, keys: readonly string[]): Record<string, unknown> {
   if (
@@ -140,6 +148,7 @@ export function createAudioJobService(
   const stop = new AbortController();
   const active = new Set<Promise<void>>();
   const admissions = new Set<Promise<unknown>>();
+  const cloneRequests = new Map<string, CloneRequests>();
   let polling: Promise<void> | undefined;
   let closing: Promise<void> | undefined;
   const ownerWork = createOwnerWork((owner) => store.accountClosed(owner));
@@ -327,55 +336,78 @@ export function createAudioJobService(
       const prior = await store.request(actor.userId, requestId);
       return prior ? reply(prior) : undefined;
     };
-    const prior = await replay();
-    if (prior) return prior;
-
-    let admission;
-    let sample;
-    try {
-      admission = await providers.snapshotAudio(actor, modelRef, 'clone');
-      const capabilities = admission.capabilities;
-      audioText(text, Math.min(1000, capabilities.textMaxCodePoints), capabilities.textMaxBytes);
-      sample = await freezeSample(actor.userId, sampleAssetId, capabilities.sampleMaxBytes);
-      if (
-        expectedSampleFingerprint !== undefined &&
-        expectedSampleFingerprint !== audioSampleFingerprint(sample)
-      )
-        throw new AudioError(HTTP_STATUS.CONFLICT, 'AUDIO_SAMPLE_CHANGED');
-      if (metadata)
-        sample.sha256 = await inspectCloneSample(
-          requestId,
-          sampleAssetId,
-          sample,
-          capabilities,
-          media,
-          AbortSignal.any([stop.signal, AbortSignal.timeout(30_000)]),
-        );
-    } catch (error) {
-      if (error instanceof AudioError || error instanceof ProviderError) {
-        const concurrent = await replay();
-        if (concurrent) return concurrent;
+    const admit = async () => {
+      let admission;
+      let sample;
+      try {
+        if (await store.atCapacity(actor.userId))
+          throw new AudioError(HTTP_STATUS.TOO_MANY_REQUESTS, 'AUDIO_CONCURRENCY_LIMIT');
+        admission = await providers.snapshotAudio(actor, modelRef, 'clone');
+        const capabilities = admission.capabilities;
+        audioText(text, Math.min(1000, capabilities.textMaxCodePoints), capabilities.textMaxBytes);
+        sample = await freezeSample(actor.userId, sampleAssetId, capabilities.sampleMaxBytes);
+        if (
+          expectedSampleFingerprint !== undefined &&
+          expectedSampleFingerprint !== audioSampleFingerprint(sample)
+        )
+          throw new AudioError(HTTP_STATUS.CONFLICT, 'AUDIO_SAMPLE_CHANGED');
+        if (metadata)
+          sample.sha256 = await inspectCloneSample(
+            requestId,
+            sampleAssetId,
+            sample,
+            capabilities,
+            media,
+            AbortSignal.any([stop.signal, AbortSignal.timeout(30_000)]),
+          );
+      } catch (error) {
+        if (error instanceof AudioError || error instanceof ProviderError) {
+          const concurrent = await replay();
+          if (concurrent) return concurrent;
+        }
+        throw error;
       }
-      throw error;
+      assertOpen();
+      const result = await store.create(
+        actor.userId,
+        requestId,
+        hash,
+        'clone',
+        {
+          modelRef: admission.modelRef,
+          text,
+          name,
+          sampleAssetId,
+          sampleAuthorization: true,
+          sample,
+          ...(metadata === undefined ? {} : { cloneMetadata: metadata }),
+        },
+        admission,
+      );
+      return reply(result.job, result.created);
+    };
+    const key = `${actor.userId}:${requestId}`;
+    const requests: CloneRequests = cloneRequests.get(key) ?? { readers: 0 };
+    cloneRequests.set(key, requests);
+    // Keep this reference through the receipt read in case an overlapping admission already settles.
+    requests.readers++;
+    try {
+      const prior = await store.request(actor.userId, requestId);
+      if (prior) return reply(prior);
+      const active = requests.admission;
+      if (active) {
+        if (active.hash !== hash) throw new AudioError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
+        // A tool caller with different sample authorization needs its own fingerprint check.
+        if (active.sampleFingerprint !== expectedSampleFingerprint) return admit();
+        return { ...(await active.pending), created: false };
+      }
+      const pending = admit().finally(() => cloneRequests.delete(key));
+      requests.admission = { hash, sampleFingerprint: expectedSampleFingerprint, pending };
+      return pending;
+    } finally {
+      requests.readers--;
+      if (requests.readers === 0 && !requests.admission) cloneRequests.delete(key);
     }
-    assertOpen();
-    const result = await store.create(
-      actor.userId,
-      requestId,
-      hash,
-      'clone',
-      {
-        modelRef: admission.modelRef,
-        text,
-        name,
-        sampleAssetId,
-        sampleAuthorization: true,
-        sample,
-        ...(metadata === undefined ? {} : { cloneMetadata: metadata }),
-      },
-      admission,
-    );
-    return reply(result.job, result.created);
   }
 
   return {

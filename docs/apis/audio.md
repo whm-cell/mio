@@ -10,7 +10,7 @@
 
 写入要求精确允许 Origin。带正文的写入使用 application/json，读取后复核同一用户和会话。删除音色使用无正文请求，同样复核会话。GET 若提供 Origin 也须允许。OPTIONS 无需登录但须允许 Origin，返回 204 和实际支持的方法。JSON 上限 160 KiB、期限 10 秒，拒绝额外字段。未知路径 404 NOT_FOUND、错误方法 405 METHOD_NOT_ALLOWED、错误媒体类型 415 JSON_REQUIRED。未登录 401 UNAUTHORIZED，Origin 缺失/不允许分别 403 ORIGIN_REQUIRED/ORIGIN_DENIED，正文/查询错误 400 BODY_INVALID/QUERY_INVALID。正文读取错误沿[请求原语](index.md#运行时公共能力)。
 
-voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是不同引用。来源是 system、voice_cloning、voice_generation。 声音列表和详情提供可空的 registrationModelRef。受控登记绑定某一型号时，客户端可用它与所选 TTS modelRef 筛选。资源归属不绑定 Key 指纹。轮换保留引用、收藏和历史元数据，当前可用性另行判断。generationAvailable 取当前音色及 TTS 路由资格，previewAssetId 仅引用已验证试听。未知语言、口音、性别、年龄为 null，标签取自本地元数据。
+voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是不同引用。来源是 system、voice_cloning、voice_generation。 声音列表和详情提供可空的 registrationModelRef。受控登记绑定某一型号时，客户端可用它与所选 TTS modelRef 筛选。资源归属不绑定 Key 指纹。轮换保留引用、收藏和历史元数据，当前可用性另行判断。列表、详情及收藏响应的 generationAvailable 同时要求音色当前可用、具有 TTS 路由资格且当前服务已装配配音任务。仅启用 providers 时，音色仍可查，generationAvailable 为 false。previewAssetId 仅引用已验证试听。未知语言、口音、性别、年龄为 null，标签取自本地元数据。
 
 ## GET /api/v1/audio/models
 
@@ -46,7 +46,7 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 
 错误：共同错误。503 VOICE_UNAVAILABLE。
 
-副作用：只读本地。旧供应商查询错误或刷新租期不影响本地目录状态。系统音色 available/generationAvailable 由 present、本人配置、音色对应型号和当前 MiniMax TTS 路由资格判断。凭据轮换后，重新发现有效 TTS 模型即可恢复系统音色使用资格。账户私有音色仍保留凭据版本及归属校验。
+副作用：只读本地。旧供应商查询错误或刷新租期不影响本地目录状态。系统音色 available 由 present、本人配置、音色对应型号和当前 MiniMax TTS 路由资格判断。凭据轮换后，重新发现有效 TTS 模型即可恢复系统音色使用资格。账户私有音色仍保留凭据版本及归属校验。
 
 ## GET /api/v1/audio/voices/{voiceRef}
 
@@ -109,6 +109,8 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 成功：返回统一任务，新建 202、相同输入复用 200。准入时分配稳定 voiceRef，音色立即以 pending 可查。供应商专用 multipart 只提交一次。供应商确认成功后保留确定音色 ID。试听验证、COS 和 Asset／音色／记录发布后进入 ready，稳定 voiceRef 可用于后续 TTS。供应商确认而试听缺失时，保留 upstreamConfirmed 和错误，任务及音色进入 failed。
 
 错误：共同错误。未授权为 400 AUDIO_SAMPLE_AUTHORIZATION_REQUIRED。版本、标签、备注错误分别为 400 AUDIO_CLONE_SCRIPT_INVALID、AUDIO_CLONE_TAGS_INVALID、AUDIO_CLONE_NOTES_INVALID。样本体积、格式或时长无效返回 400，样本变化为 409 AUDIO_SAMPLE_CHANGED，供应商确认后缺少试听为 409 AUDIO_AUDITION_MISSING。上游被拒为 AUDIO_UPSTREAM_REJECTED，提交结果未知为 AUDIO_SUBMIT_UNKNOWN。样本持有准入确认时已不可访问（含对象键已被 GC 认领）返回 404 ASSET_NOT_FOUND，而非暂时性存储错误。
+
+同进程、同一账号下并发提交相同 requestId 和输入时，共用一次准入及录音检测。同键异输入返回 409 REQUEST_CONFLICT。查不到原回执且该账号已有两个 queued、submitted 或 materializing 音频任务时，返回 429 AUDIO_CONCURRENCY_LIMIT，无需读取 COS 或检测样本。新增任务仍以事务内的配额检查为准。
 
 样本持有准入事件与 queued 克隆任务先在 providers 库同事务保存，媒体确认 pin 后才可执行。同步准入或后台重试遇确定性 ASSET_NOT_FOUND 时，在 providers 短事务内将尚未提交供应商的 queued 任务转 failed、保存原错误与失败日志事件，并结算该准入事件；不阻塞同账号后续历史和持有投递。相同 requestId／相同输入回放这一已保存的失败任务（200），不同输入仍为 409 REQUEST_CONFLICT，不再次读取样本或提交供应商。暂时性故障保持 503 与原 queued 任务／事件，重试沿原身份继续；已提交、结果未知或后处理中的事件不按此准入拒绝终结。
 

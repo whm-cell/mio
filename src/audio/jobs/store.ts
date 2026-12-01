@@ -131,8 +131,17 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
         [owner, requestId],
       )
     ).rows[0];
+  const atCapacity = async (owner: string, q = query) => {
+    const { rows } = await q(
+      `SELECT 1 FROM mio_audio_jobs
+       WHERE owner_id=$1 AND status IN ('queued','submitted','materializing') LIMIT 2`,
+      [owner],
+    );
+    return rows.length === 2;
+  };
 
   return {
+    atCapacity,
     async accountClosed(owner: string) {
       return Boolean(
         (await query('SELECT 1 FROM mio_closed_accounts WHERE user_id=$1', [owner])).rowCount,
@@ -246,12 +255,7 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
           ],
         );
         if (!route.rows.length) throw new AudioError(409, 'AUDIO_OPERATION_UNAVAILABLE');
-        const active = await q(
-          `SELECT id FROM mio_audio_jobs
-           WHERE owner_id=$1 AND status IN ('queued','submitted','materializing') LIMIT 2`,
-          [owner],
-        );
-        if (active.rows.length >= 2) throw new AudioError(429, 'AUDIO_CONCURRENCY_LIMIT');
+        if (await atCapacity(owner, q)) throw new AudioError(429, 'AUDIO_CONCURRENCY_LIMIT');
         const id = createId();
         const voiceRef = kind === 'clone' ? createId() : null;
         const metadata = input.cloneMetadata;

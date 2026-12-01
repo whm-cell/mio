@@ -96,6 +96,8 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 成功：200 `{items,nextCursor}`。条目为 `{historyId,taskId,outputIndex,assetId,mediaType,displayName,displayPrompt,transcript,completedAt,sourceSnapshot,sourceDeleted,available,preview}`；同任务的多输出共享 `taskId`，`outputIndex` 保留原始序号（含 0）。`preview` 不可用时为 null，否则为下述预览结构。仅列出 `state=active`，按真实单输出 `completedAt DESC NULLS LAST, historySeq DESC` 排序，游标保留 PG 微秒精度。只有旧库迁移可有 `completedAt=null`，统一排在已知时间之后，不用创建或恢复时间替代；`nextCursor=null` 表示无下一页。来源已删除仍保留历史及只读来源快照，以 `sourceDeleted=true` 表示不可跳转，不内连接活跃项目过滤历史。
 
+图片历史的 `sourceSnapshot.parameters` 显示当次生效值。重新编辑时，以 [OneLink 模型目录](providers.md#get-apiv1providersonelinkmodels) 的 `items[].image.parameters` 筛选可以传给新请求的字段和值，并按[图片提交契约](compute.md#post-apiv1computeimages)使用新的 `requestId`。
+
 错误：400 QUERY_INVALID；其余沿本域共同约定。
 
 副作用：只读，不创建生成历史或任何持久引用，不调 COS HEAD 或读取文件字节。项目/画布内部按已核实的 `projectId/contextType/contextId` 复用同源查询服务，返回同一 `historyId` 与删除状态，不另建历史副本。

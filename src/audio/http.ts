@@ -17,6 +17,7 @@ export function createAudioHandler(
   jobs?: AudioJobService,
 ) {
   const allowed = new Set(origins);
+  const generationEnabled = Boolean(jobs);
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const requestId = startHttpResponse(response);
     const fail = (status: number, code: string) =>
@@ -128,7 +129,8 @@ export function createAudioHandler(
             : await jobs.record(actor, record![1]!),
         );
       }
-      if (list) return send(await service.voices.list(actor.userId, url.searchParams));
+      if (list)
+        return send(await service.voices.list(actor.userId, url.searchParams, generationEnabled));
       if (refresh) {
         if (
           Object.keys(body).some((key) => key !== 'modelRef') ||
@@ -137,7 +139,8 @@ export function createAudioHandler(
           return fail(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
         return send(await service.voices.refresh(actor.userId));
       }
-      if (request.method === 'GET') return send(await service.voices.get(actor.userId, match![1]!));
+      if (request.method === 'GET')
+        return send(await service.voices.get(actor.userId, match![1]!, generationEnabled));
       if (deleting) {
         await service.voices.delete(actor.userId, match![1]!);
         response.writeHead(HTTP_STATUS.NO_CONTENT).end();
@@ -145,7 +148,9 @@ export function createAudioHandler(
       }
       if (Object.keys(body).length !== 1 || typeof body.favorite !== 'boolean')
         return fail(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
-      return send(await service.voices.favorite(actor.userId, match![1]!, body.favorite));
+      return send(
+        await service.voices.favorite(actor.userId, match![1]!, body.favorite, generationEnabled),
+      );
     } catch (error) {
       return error instanceof AudioError ||
         error instanceof VoiceError ||

@@ -192,6 +192,7 @@ async function fixture(modelId = 'audio-job-' + randomUUID()) {
       inspectObject,
     );
   const baseStore = providers.audioStore;
+  const findRequest = vi.fn(baseStore.request);
   const assets = new AssetStore(assetPool);
   const publishAudio = vi.fn((input: Parameters<AssetStore['publishAudio']>[0]) =>
     assets.publishAudio(input),
@@ -200,6 +201,7 @@ async function fixture(modelId = 'audio-job-' + randomUUID()) {
     createAudioJobService(
       {
         ...baseStore,
+        request: findRequest,
         publish: async (...args) => {
           if (failPublish) throw new Error('PG_PUBLISH_FAILED');
           return baseStore.publish(...args);
@@ -263,6 +265,7 @@ async function fixture(modelId = 'audio-job-' + randomUUID()) {
     download,
     output,
     baseStore,
+    findRequest,
     inspect,
     inspectObject,
     assets,
@@ -281,9 +284,12 @@ async function fixture(modelId = 'audio-job-' + randomUUID()) {
     }),
     settled,
     sample,
+    startPeer() {
+      return (replacement ??= startJobs());
+    },
     async restart() {
       await jobs.close();
-      return (replacement = startJobs());
+      return (replacement ??= startJobs());
     },
     replaceSample(id: string) {
       const key = [...objects.keys()].find((key) => key.startsWith(`mio/raw/${id}/`))!;
@@ -1489,12 +1495,12 @@ it.each([
   },
 );
 
-async function workbenchHttp(f: Awaited<ReturnType<typeof fixture>>) {
+async function workbenchHttp(f: Awaited<ReturnType<typeof fixture>>, jobs = f.jobs) {
   const origin = 'https://workbench-audio.fixture';
   const other = { userId: randomUUID(), sessionId: 'other-audio-owner' };
   const auth = async (headers: Headers) =>
     headers.get('cookie') === 'session=owner' ? f.actor : other;
-  const server = createServer(createAudioHandler(f.providers, auth, [origin], f.jobs));
+  const server = createServer(createAudioHandler(f.providers, auth, [origin], jobs));
   const address = await listenLoopback(server);
   cleanup.push(async () => {
     server.closeAllConnections();
@@ -1598,26 +1604,19 @@ it('rejects unversioned clone text, metadata bounds and spoofed or oversized sam
   ).toBe(0);
 });
 
-it('assigns a stable pending voice and replays the winner after a concurrent clone preflight fails', async () => {
+it('shares same-input clone admission, rejects conflicting input and preserves the stable pending voice', async () => {
   const f = await fixture();
   const { call, cloneInput } = await workbenchHttp(f);
   const input = cloneInput(await f.sample());
   const firstEntered = Promise.withResolvers<void>();
-  const secondEntered = Promise.withResolvers<void>();
   const available = Promise.withResolvers<void>();
-  const lose = Promise.withResolvers<void>();
   const finishSubmit = Promise.withResolvers<void>();
-  f.inspect
-    .mockImplementationOnce(async (request) => {
-      firstEntered.resolve();
-      await available.promise;
-      return f.inspectObject(request);
-    })
-    .mockImplementationOnce(async () => {
-      secondEntered.resolve();
-      await lose.promise;
-      throw new AudioMediaError('AUDIO_INSPECTION_TIMEOUT');
-    });
+  f.inspect.mockImplementationOnce(async (request) => {
+    firstEntered.resolve();
+    await available.promise;
+    return f.inspectObject(request);
+  });
+  const clone = vi.spyOn(f.jobs, 'clone');
   f.submit.mockImplementationOnce(async (_admission, _key, request) => {
     await finishSubmit.promise;
     return { bytes: f.output, voiceId: request.voiceId! };
@@ -1632,12 +1631,13 @@ it('assigns a stable pending voice and replays the winner after a concurrent clo
       }),
     ]);
     second = call('/voices/clone', 'POST', input);
-    await Promise.race([
-      secondEntered.promise,
-      second.then(() => {
-        throw new Error('second inspection did not start');
-      }),
-    ]);
+    await vi.waitFor(() => expect(clone).toHaveBeenCalledTimes(2));
+    expect(f.findRequest).toHaveBeenCalledTimes(2);
+    const conflict = await call('/voices/clone', 'POST', { ...input, name: '另一个名字' });
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({ error: { code: 'REQUEST_CONFLICT' } });
+    expect(f.findRequest).toHaveBeenCalledTimes(3);
+    expect(f.inspect).toHaveBeenCalledOnce();
     available.resolve();
     const accepted = await first;
     expect(accepted.status).toBe(202);
@@ -1661,7 +1661,6 @@ it('assigns a stable pending voice and replays the winner after a concurrent clo
     const blocked = await call('/jobs', 'POST', { ...f.body, voiceRef });
     expect(blocked.status).toBe(409);
     expect(await blocked.json()).toMatchObject({ error: { code: 'VOICE_UNAVAILABLE' } });
-    lose.resolve();
     const concurrent = await second;
     expect(concurrent.status).toBe(200);
     expect(await concurrent.json()).toMatchObject({ jobId: job.jobId, voiceRef });
@@ -1680,7 +1679,7 @@ it('assigns a stable pending voice and replays the winner after a concurrent clo
     expect(replayed.status).toBe(200);
     expect(await replayed.json()).toEqual(ready);
     expect(f.inspect.mock.calls.filter(([request]) => request.purpose === 'sample')).toHaveLength(
-      2,
+      1,
     );
     expect(f.submit).toHaveBeenCalledOnce();
     expect(f.submit.mock.calls[0]![2]).toMatchObject({ text: VOICE_PREVIEW_TEXT });
@@ -1695,9 +1694,133 @@ it('assigns a stable pending voice and replays the winner after a concurrent clo
     });
   } finally {
     available.resolve();
-    lose.resolve();
     finishSubmit.resolve();
     await Promise.allSettled([first, second]);
+  }
+});
+
+it('joins the same local clone when its earlier receipt miss is returned after admission completes', async () => {
+  const f = await fixture();
+  const { call, cloneInput } = await workbenchHttp(f);
+  const input = cloneInput(await f.sample());
+  const receiptMiss = Promise.withResolvers<void>();
+  const releaseReceipt = Promise.withResolvers<void>();
+  f.findRequest.mockImplementationOnce(async (...args) => {
+    const row = await f.baseStore.request(...args);
+    expect(row).toBeUndefined();
+    receiptMiss.resolve();
+    await releaseReceipt.promise;
+    return row;
+  });
+  f.submit.mockImplementationOnce(async (_admission, _key, request) => ({
+    bytes: f.output,
+    voiceId: request.voiceId!,
+  }));
+  const first = call('/voices/clone', 'POST', input);
+  try {
+    await Promise.race([
+      receiptMiss.promise,
+      first.then(() => {
+        throw new Error('initial receipt miss did not reach the test');
+      }),
+    ]);
+    const accepted = await call('/voices/clone', 'POST', input);
+    expect(accepted.status).toBe(202);
+    const { jobId, voiceRef } = await accepted.json();
+    releaseReceipt.resolve();
+    const reply = await first;
+    expect(reply.status).toBe(200);
+    expect(await reply.json()).toMatchObject({ jobId, voiceRef });
+    await f.settled(jobId, 'ready');
+    expect(f.findRequest).toHaveBeenCalledTimes(2);
+    expect(f.inspect.mock.calls.filter(([request]) => request.purpose === 'sample')).toHaveLength(
+      1,
+    );
+    expect(f.submit).toHaveBeenCalledOnce();
+  } finally {
+    releaseReceipt.resolve();
+    await Promise.allSettled([first]);
+  }
+});
+
+it('replays another service receipt before rejecting a conflicting local clone admission', async () => {
+  const f = await fixture();
+  const local = await workbenchHttp(f);
+  const remote = await workbenchHttp(f, f.startPeer());
+  const input = local.cloneInput(await f.sample());
+  const remoteInput = { ...input, name: '另一服务先受理' };
+  const inspecting = Promise.withResolvers<void>();
+  const releaseInspection = Promise.withResolvers<void>();
+  f.inspect.mockImplementationOnce(async (request) => {
+    inspecting.resolve();
+    await releaseInspection.promise;
+    return f.inspectObject(request);
+  });
+  f.submit.mockImplementationOnce(async (_admission, _key, request) => ({
+    bytes: f.output,
+    voiceId: request.voiceId!,
+  }));
+  const first = local.call('/voices/clone', 'POST', input);
+  try {
+    await Promise.race([
+      inspecting.promise,
+      first.then(() => {
+        throw new Error('local sample inspection did not start');
+      }),
+    ]);
+    const winning = await remote.call('/voices/clone', 'POST', remoteInput);
+    expect(winning.status).toBe(202);
+    const { jobId, voiceRef } = await winning.json();
+    const replay = await local.call('/voices/clone', 'POST', remoteInput);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toMatchObject({ jobId, voiceRef });
+    expect(f.findRequest).toHaveBeenCalledTimes(3);
+    releaseInspection.resolve();
+    const conflicting = await first;
+    expect(conflicting.status).toBe(409);
+    expect(await conflicting.json()).toMatchObject({ error: { code: 'REQUEST_CONFLICT' } });
+    await f.settled(jobId, 'ready');
+    expect(f.submit).toHaveBeenCalledOnce();
+    expect(
+      (await pool.query('SELECT id FROM mio_audio_jobs WHERE owner_id=$1', [f.actor.userId])).rows,
+    ).toEqual([{ id: jobId }]);
+  } finally {
+    releaseInspection.resolve();
+    await Promise.allSettled([first]);
+  }
+});
+
+it('checks existing clone receipts before refusing over-capacity admission without sample work', async () => {
+  const f = await fixture();
+  const { call, cloneInput } = await workbenchHttp(f);
+  const input = cloneInput(await f.sample());
+  const release = Promise.withResolvers<void>();
+  f.submit.mockImplementation(async (_admission, _key, request) => {
+    await release.promise;
+    return { bytes: f.output, ...(request.voiceId ? { voiceId: request.voiceId } : {}) };
+  });
+  try {
+    const clone = await call('/voices/clone', 'POST', input);
+    expect(clone.status).toBe(202);
+    const { jobId, voiceRef } = await clone.json();
+    expect((await call('/jobs', 'POST', f.body)).status).toBe(202);
+    await vi.waitFor(() => expect(f.submit).toHaveBeenCalledTimes(2));
+    f.inspect.mockClear();
+    f.head.mockClear();
+    f.ensureAudioPrivate.mockClear();
+
+    const duplicate = await call('/voices/clone', 'POST', input);
+    expect(duplicate.status).toBe(200);
+    expect(await duplicate.json()).toMatchObject({ jobId, voiceRef, status: 'submitted' });
+    const result = await call('/voices/clone', 'POST', { ...input, requestId: randomUUID() });
+    expect(result.status).toBe(429);
+    expect(await result.json()).toMatchObject({ error: { code: 'AUDIO_CONCURRENCY_LIMIT' } });
+    expect(f.inspect).not.toHaveBeenCalled();
+    expect(f.head).not.toHaveBeenCalled();
+    expect(f.ensureAudioPrivate).not.toHaveBeenCalled();
+    expect(f.submit).toHaveBeenCalledTimes(2);
+  } finally {
+    release.resolve();
   }
 });
 

@@ -214,6 +214,70 @@ describe('legacy identity and placement facts', () => {
     expect(reversed).toEqual(plan);
   });
 
+  it('keeps historical v1 digests for absent or empty input facts and rejects non-UUID slots', () => {
+    const input = migrationFixture();
+    const ownerId = input.user();
+    const asset = input.media(ownerId, 'legacy-original.png', 'image/png');
+    const sessionId = input.add('workbenchSession', { ownerId, name: '旧会话' });
+    const sourceId = input.result(ownerId, {
+      source: { domain: 'workbench', sessionId },
+      assetId: asset.assetId,
+    });
+    // Normalized by the baseline v1 reader before optional workbench facts were introduced.
+    const sourceDigest = '19b132dd665086ddfd452a7ef871532593caf674426631661c188921244247bc';
+    const baseline = input.plan();
+    expect(baseline.sourceRecords).toContainEqual({ kind: 'result', sourceId, sourceDigest });
+    expect(baseline.history[0]).toMatchObject({ sourceId, sourceDigest });
+    const row = input.rows.find(({ data }) => data.id === sourceId)!;
+    row.data.inputAssetIds = [];
+    row.data.modelRef = null;
+    expect(input.plan()).toEqual(baseline);
+    row.data.inputAssetIds = ['https://example.invalid/reference.png'];
+    expect(() => input.plan()).toThrow('INVALID_FIELD line 5.result.inputAssetIds[0]');
+    row.data.inputAssetIds = [];
+    const legacyRef = 'onelink:image:vendor/' + 'x'.repeat(249);
+    row.data.modelRef = legacyRef;
+    expect(input.plan().history[0]!.sourceSnapshot).toHaveProperty('modelRef', legacyRef);
+    row.data.modelRef = legacyRef + 'x';
+    expect(() => input.plan()).toThrow('INVALID_FIELD line 5.result.modelRef');
+  });
+
+  it('retains only confirmed same-owner input originals and records unresolved source facts', () => {
+    const input = migrationFixture();
+    const ownerId = input.user();
+    const other = input.user();
+    const original = input.media(ownerId, 'original.png', 'image/png');
+    const reference = input.media(ownerId, 'real-reference.png', 'image/png');
+    const foreign = input.media(other, 'unrelated-reference.png', 'image/png');
+    const missing = input.media(ownerId, 'missing-reference.png', 'image/png', { missing: true });
+    const unknownId = input.id();
+    const sessionId = input.add('workbenchSession', { ownerId, name: '可确认来源' });
+    const sourceId = input.result(ownerId, {
+      source: { domain: 'workbench', sessionId },
+      assetId: original.assetId,
+      inputAssetIds: [reference.assetId, foreign.assetId, unknownId, missing.assetId],
+    });
+    const result = input.plan();
+    expect(result.history).toHaveLength(1);
+    expect(result.history[0]).toMatchObject({
+      sourceId,
+      inputAssetIds: [reference.storageObjectId],
+      sourceSnapshot: { inputAssetIds: [reference.storageObjectId] },
+    });
+    expect(result.history[0]!.sourceSnapshot).not.toHaveProperty('modelRef');
+    expect(result.assets.map(({ sourceId }) => sourceId)).toEqual([
+      original.storageObjectId,
+      reference.storageObjectId,
+    ]);
+    expect(result.report.residuals).toEqual(
+      expect.arrayContaining([
+        { code: 'WORKBENCH_INPUT_UNCONFIRMED', sourceId, field: foreign.assetId },
+        { code: 'WORKBENCH_INPUT_UNCONFIRMED', sourceId, field: unknownId },
+        expect.objectContaining({ code: 'FILE_MISSING', sourceId: missing.assetId }),
+      ]),
+    );
+  });
+
   it('shares one physical asset only for explicitly proven aliases of one storage record', () => {
     const input = migrationFixture();
     const ownerId = input.user();

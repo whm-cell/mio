@@ -1,6 +1,7 @@
 import type { PoolClient } from 'pg';
-import { handoffAssetBootstrap, lockAssetBinding } from '../../../src/asset-library/references.ts';
+import { addAssetHolders, handoffAssetBootstrap } from '../../../src/asset-library/references.ts';
 import type { MigrationPlan } from './load-model.ts';
+import { migrationMediaTypes } from './load-model.ts';
 import { inMediaTransaction, writeDomainRow } from './ledger.ts';
 
 type LegacyHistory = MigrationPlan['history'][number];
@@ -10,9 +11,21 @@ type LegacyHistory = MigrationPlan['history'][number];
 export function importHistory(client: PoolClient, item: LegacyHistory, ownerId: string) {
   return inMediaTransaction(client, () =>
     writeDomainRow(client, 'history', item, async () => {
-      const assetId = item.state === 'purged' ? null : item.assetId;
-      if (assetId !== null) await lockAssetBinding(client, ownerId, [assetId], item.mediaType);
       const active = item.state === 'active';
+      const inputAssetIds = active ? item.inputAssetIds : [];
+      if (active)
+        await addAssetHolders(
+          client,
+          ownerId,
+          [
+            { type: 'history', id: item.id, assetIds: [item.assetId] },
+            { type: 'history_input', id: item.id, assetIds: inputAssetIds },
+          ],
+          [
+            { assetId: item.assetId, mediaType: item.mediaType },
+            ...inputAssetIds.map((assetId) => ({ assetId, mediaTypes: migrationMediaTypes })),
+          ],
+        );
       await client.query(
         `INSERT INTO mio_asset_history(id,owner_id,producer_kind,business_task_id,
           output_index,state,asset_id,media_type,completed_at,display_prompt,transcript,
@@ -26,7 +39,7 @@ export function importHistory(client: PoolClient, item: LegacyHistory, ownerId: 
           item.businessTaskId,
           item.outputIndex,
           item.state,
-          assetId,
+          item.assetId,
           item.mediaType,
           active ? item.completedAt : null,
           active ? item.displayPrompt : null,
@@ -42,14 +55,15 @@ export function importHistory(client: PoolClient, item: LegacyHistory, ownerId: 
           active ? item.durationSeconds : null,
         ],
       );
-      if (assetId !== null) {
-        await client.query(
-          `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
-            VALUES($1,$2,'history',$3)`,
-          [ownerId, assetId, item.id],
+      if (active)
+        await handoffAssetBootstrap(
+          client,
+          ownerId,
+          [...new Set([item.assetId, ...inputAssetIds])],
+          {
+            ownerLocked: true,
+          },
         );
-        await handoffAssetBootstrap(client, ownerId, [assetId]);
-      }
     }),
   );
 }

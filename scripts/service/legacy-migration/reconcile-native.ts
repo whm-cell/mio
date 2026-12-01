@@ -26,13 +26,65 @@ const expected = (row: Identified, values: Values): NativeRow => ({
 });
 const position = (id: string, part: string, sourceId = id) => ({ id: id + '/' + part, sourceId });
 
+async function auditHistoryInputs(
+  db: PoolClient,
+  history: MigrationPlan['history'],
+  owners: ReadonlyMap<string, string>,
+  nativeAssets: ReadonlySet<string>,
+  differences: ReconciliationDifference[],
+) {
+  const { rows } = await db.query<{ owner_id: string; asset_id: string; holder_id: string }>(
+    `SELECT h.owner_id,h.asset_id,h.holder_id FROM mio_asset_holders h
+      WHERE h.holder_type='history_input' AND (
+        h.holder_id=ANY($1::text[]) OR (
+          h.owner_id=ANY($2::text[]) AND h.asset_id=ANY($3::uuid[])
+          AND NOT EXISTS(SELECT 1 FROM mio_asset_history n
+            WHERE n.owner_id=h.owner_id AND n.id::text=h.holder_id)
+        )
+      )`,
+    [history.map(({ id }) => id), [...owners.values()], [...nativeAssets]],
+  );
+  const remaining = new Map(
+    rows.map((row) => [JSON.stringify([row.owner_id, row.asset_id, row.holder_id]), row]),
+  );
+  let found = 0;
+  for (const row of history) {
+    if (row.state !== 'active') continue;
+    for (const assetId of row.inputAssetIds ?? []) {
+      if (remaining.delete(JSON.stringify([owners.get(row.ownerId), assetId, row.id]))) found++;
+      else
+        differences.push({
+          code: 'HISTORY_INPUT_HOLDER_MISSING',
+          kind: 'history_input',
+          sourceId: row.sourceId,
+        });
+    }
+  }
+  for (const row of remaining.values())
+    differences.push({
+      code: 'UNEXPECTED_HISTORY_INPUT_HOLDER',
+      kind: 'history_input',
+      ...(legacyUuid.test(row.holder_id) ? { sourceId: row.holder_id } : {}),
+    });
+  return found;
+}
+
 export async function auditNativeDomains(
   target: TargetReaders,
   plan: MigrationPlan,
   owners: ReadonlyMap<string, string>,
+  nativeAssets: ReadonlySet<string>,
   differences: ReconciliationDifference[],
 ) {
-  const counts: Record<string, number> = {};
+  const counts: Record<string, number> & { historyInput: number } = {
+    historyInput: await auditHistoryInputs(
+      target.media,
+      plan.history,
+      owners,
+      nativeAssets,
+      differences,
+    ),
+  };
   const targetOwners = [...owners.values()];
   async function check(
     db: PoolClient,

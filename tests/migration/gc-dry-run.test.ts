@@ -11,6 +11,7 @@ import { migrationFixture } from './load-fixture.ts';
 
 const bins = [
   'history',
+  'historyInput',
   'personal',
   'drama',
   'canvas',
@@ -73,9 +74,14 @@ type Direct = Record<(typeof bins)[number], string>;
 
 async function loadNativeHolders(pool: Pool, owner: string, ids: Direct) {
   await pool.query(
-    `INSERT INTO mio_asset_history(owner_id,producer_kind,business_task_id,output_index,asset_id,media_type,state,display_name,source_snapshot)
-      VALUES($1,'workbench','history-only',0,$2,'image','active','history.png','{}')`,
-    [owner, ids.history],
+    `WITH row AS (
+      INSERT INTO mio_asset_history(owner_id,producer_kind,business_task_id,output_index,asset_id,
+        media_type,state,display_name,source_snapshot,context_type)
+      VALUES($1,'workbench','history-only',0,$2,'image','active','history.png','{}','workbench')
+      RETURNING id
+    ) INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+      SELECT $1,$3,'history_input',id FROM row`,
+    [owner, ids.history, ids.historyInput],
   );
   await pool.query(
     `INSERT INTO mio_personal_items(owner_id,name,asset_id,media_type,source)

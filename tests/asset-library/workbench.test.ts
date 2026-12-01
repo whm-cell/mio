@@ -213,7 +213,7 @@ it('clears 3,000 independent outputs and 750 reused references under the product
     { holder_type: 'history_input', count: 3000 },
     { holder_type: 'recycle_batch', count: 3000 },
   ]);
-  console.log(
+  process.stdout.write(
     'W1 clear performance ' +
       JSON.stringify({
         timeout: '5s',
@@ -222,6 +222,7 @@ it('clears 3,000 independent outputs and 750 reused references under the product
         references: 750,
         usage: before,
         analysis,
-      }),
+      }) +
+      '\n',
   );
 }, 20000);

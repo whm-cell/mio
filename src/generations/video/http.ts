@@ -95,9 +95,7 @@ export function createVideoGenerationHandler(
         }
         const certified: CertifiedVideoSlot[] = [];
         const input = decodeVideoCreateRequest(body, certified);
-        const result = certified.length
-          ? await service.create(confirmed, input, undefined, certified)
-          : await service.create(confirmed, input);
+        const result = await service.create(confirmed, input, undefined, certified);
         response
           .writeHead(result.created ? HTTP_STATUS.ACCEPTED : HTTP_STATUS.OK, {
             'content-type': 'application/json',

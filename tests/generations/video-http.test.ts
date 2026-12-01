@@ -12,6 +12,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { MockInstance } from 'vitest';
 import { probeVideoFile } from '../../compute/src/adapters/media.ts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
+import { HistoryStore } from '../../src/asset-library/history-store.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { createAssetStore } from '../../src/assets/store.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
@@ -157,7 +158,7 @@ describe('video generation HTTP boundary', () => {
     );
     expect(created.status).toBe(202);
     expect(JSON.parse(created.body)).toEqual({ id: jobId });
-    expect(service.create).toHaveBeenCalledWith(actor, body);
+    expect(service.create).toHaveBeenCalledWith(actor, body, undefined, []);
     expect(identity).toHaveBeenCalledTimes(4);
   });
 
@@ -474,6 +475,7 @@ async function startAssetHttpFixture(
   const upstreamGroupId = 'group-20261130000000-W1Fix';
   const materialLookups: string[] = [];
   let materialStatus = 'Active';
+  let materialCredentialAvailable = true;
   let materials: ReturnType<typeof createMaterialService> | undefined;
   if (withCertifiedMaterial) {
     const groupId = randomUUID();
@@ -517,7 +519,10 @@ async function startAssetHttpFixture(
       ),
       {
         snapshotAccount: async () => makeSnapshot() as unknown as VideoAdmissionSnapshot,
-        openAccountSnapshot: () => 'fixture-key',
+        openAccountSnapshot: () => {
+          if (!materialCredentialAvailable) throw new Error('fixture credential unavailable');
+          return 'fixture-key';
+        },
       },
       materialUpstream,
     );
@@ -584,6 +589,9 @@ async function startAssetHttpFixture(
     materialLookups,
     setMaterialStatus: (status: string) => {
       materialStatus = status;
+    },
+    disableMaterialCredential: (disabled: boolean) => {
+      materialCredentialAvailable = !disabled;
     },
     execution,
     server,
@@ -826,6 +834,13 @@ it('verifies public certified material live, attaches it atomically and preserve
     expect((await f.pool.query('SELECT id FROM mio_video_jobs')).rowCount).toBe(0);
     expect((await f.pool.query('SELECT 1 FROM mio_material_references')).rowCount).toBe(0);
     f.setMaterialStatus('Active');
+    f.disableMaterialCredential(true);
+    const unavailable = await f.postRequest(request);
+    expect(unavailable.status).toBe(503);
+    expect(await unavailable.json()).toMatchObject({
+      error: { code: 'MATERIAL_VERIFICATION_UNAVAILABLE' },
+    });
+    f.disableMaterialCredential(false);
     const accepted = await f.postRequest(request);
     expect(accepted.status, await accepted.clone().text()).toBe(202);
     const view: VideoJobView = await accepted.json();
@@ -903,6 +918,36 @@ it('verifies public certified material live, attaches it atomically and preserve
       ).rows,
     ).toEqual([{ asset_id: audio.assetId }]);
     expect(JSON.stringify(histories)).not.toContain(f.upstreamAssetId);
+
+    // The earlier canvas queue calls the native service without HTTP's source marker.
+    const ordinaryAsset = await f.addAsset();
+    const internal = await f.service.create(
+      actor,
+      f.request([{ assetId: ordinaryAsset.assetId }]),
+      new AbortController().signal,
+    );
+    await f.runNext();
+    await f.pool.query('UPDATE mio_video_executions SET next_query_at=now() WHERE job_id=$1', [
+      internal.job.id,
+    ]);
+    await f.runNext();
+    const history = new HistoryStore(f.pool);
+    const query = { mediaType: 'video', source: 'workbench', limit: 20, cursor: null } as const;
+    expect((await history.list(actor.userId, query)).map((row) => row.business_task_id)).toEqual([
+      view.id,
+    ]);
+    expect(
+      await history.clear(actor.userId, {
+        source: 'workbench',
+        mediaType: 'video',
+        requestId: randomUUID(),
+      }),
+    ).toEqual({ clearedCount: 1 });
+    expect(
+      (await history.list(actor.userId, { ...query, source: null })).map(
+        (row) => row.business_task_id,
+      ),
+    ).toEqual([internal.job.id]);
   } finally {
     await f.close();
   }

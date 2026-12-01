@@ -1,6 +1,7 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { VideoMaterialReference } from '../../materials/video-references.ts';
+import { MaterialError } from '../../materials/contracts.ts';
 import type { MaterialService } from '../../materials/service.ts';
 import {
   releaseReservedVideoMaterials,
@@ -286,12 +287,21 @@ export function createVideoGenerationService(
           'MATERIAL_VERIFICATION_UNAVAILABLE',
         );
       const materialIds = [...new Set(workbench.map(({ materialId }) => materialId))];
-      const observed = await materials.resolveVideoMaterials(
-        actor,
-        materialIds,
-        snapshot,
-        AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
-      );
+      const observed = await materials
+        .resolveVideoMaterials(
+          actor,
+          materialIds,
+          snapshot,
+          AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+        )
+        .catch((error: unknown) => {
+          if (error instanceof MaterialError && error.code === 'MATERIAL_UNAVAILABLE')
+            throw new GenerationError(
+              HTTP_STATUS.SERVICE_UNAVAILABLE,
+              'MATERIAL_VERIFICATION_UNAVAILABLE',
+            );
+          throw error;
+        });
       signal.throwIfAborted();
       const byId = new Map(observed.map((material) => [material.materialId, material]));
       attached = workbench.map(({ index, materialId }) => ({
@@ -486,9 +496,11 @@ export function createVideoGenerationService(
       actor: Pick<ProviderPrincipal, 'userId'>,
       request: VideoCreateRequest,
       turnSignal?: AbortSignal,
-      workbench: readonly CertifiedVideoSlot[] = [],
+      workbench?: readonly CertifiedVideoSlot[],
     ) {
-      return admit(() => create(actor, request, turnSignal, { workbench }));
+      return admit(() =>
+        create(actor, request, turnSignal, workbench === undefined ? {} : { workbench }),
+      );
     },
     createFromTool(
       actor: Pick<ProviderPrincipal, 'userId'>,

@@ -1,10 +1,27 @@
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { readJsonBody, RequestBodyError } from '../http-request.ts';
+import { readBody, readJsonBody, RequestBodyError } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
 import { NotificationError } from './contracts.ts';
 import type { CreationCursor } from './creation-contracts.ts';
 import type { CreationLogStore } from './creation-store.ts';
+
+const basePath = '/api/v1/notifications';
+
+function matchRoute(pathname: string, requestMethod: string | undefined) {
+  if (pathname === basePath) return { kind: 'list', method: 'GET' } as const;
+  if (pathname === `${basePath}/unread-count`)
+    return { kind: 'unread-count', method: 'GET' } as const;
+  if (pathname === `${basePath}/read-all`) return { kind: 'read-all', method: 'POST' } as const;
+  const match = /^\/api\/v1\/notifications\/([^/]+)(\/read)?$/.exec(pathname);
+  if (!match) return;
+  const id = match[1]!;
+  if (match[2]) {
+    if (isUuidV4(id)) return { kind: 'read', method: 'PATCH', id } as const;
+  } else if (requestMethod === 'DELETE' || isUuidV4(id)) {
+    return { kind: 'delete', method: 'DELETE', id } as const;
+  }
+}
 
 function pagination(url: URL) {
   const query = url.searchParams;
@@ -71,10 +88,9 @@ export function createCreationLogHandler(
         response.setHeader('Vary', 'Origin');
       }
       const url = new URL(request.url ?? '/', 'http://mio.invalid');
-      const list = url.pathname === '/api/v1/notifications';
-      const id = /^\/api\/v1\/notifications\/([^/]+)\/read$/.exec(url.pathname)?.[1];
-      if (!list && !(id && isUuidV4(id))) return fail(404, 'NOT_FOUND');
-      const method = list ? 'GET' : 'PATCH';
+      const route = matchRoute(url.pathname, request.method);
+      if (!route) return fail(404, 'NOT_FOUND');
+      const { method } = route;
       if (request.method === 'OPTIONS') {
         if (!origin) return fail(403, 'ORIGIN_REQUIRED');
         response.writeHead(204, {
@@ -88,28 +104,57 @@ export function createCreationLogHandler(
         response.setHeader('Allow', `${method}, OPTIONS`);
         return fail(405, 'METHOD_NOT_ALLOWED');
       }
-      if (!list && !origin) return fail(403, 'ORIGIN_REQUIRED');
+      if (method !== 'GET' && !origin) return fail(403, 'ORIGIN_REQUIRED');
       const headers = new Headers();
       if (request.headers.cookie) headers.set('cookie', request.headers.cookie);
       let actor = await identity(headers);
       if (!actor) return fail(401, 'UNAUTHORIZED');
+      if (method !== 'GET' && url.search) return fail(400, 'QUERY_INVALID');
       let result: unknown;
-      if (list) {
+      if (route.kind === 'list') {
         const p = pagination(url);
         result = await store.list(actor.userId, p.page, p.pageSize, p.cursor);
+      } else if (route.kind === 'unread-count') {
+        if (url.searchParams.size !== 1 || url.searchParams.get('type') !== 'creation_log')
+          return fail(400, 'QUERY_INVALID');
+        result = { unreadCount: await store.unreadCount(actor.userId) };
+      } else if (route.kind === 'delete') {
+        if (Number(request.headers['content-length'] ?? '0') !== 0)
+          return fail(400, 'BODY_INVALID');
+        if (request.headers['transfer-encoding'] !== undefined) {
+          try {
+            await readBody(request, 0);
+          } catch (error) {
+            if (error instanceof RequestBodyError && error.code === 'BODY_TOO_LARGE')
+              return fail(400, 'BODY_INVALID');
+            throw error;
+          }
+          actor = await identity(headers);
+          if (!actor) return fail(401, 'UNAUTHORIZED');
+        }
+        if (!isUuidV4(route.id)) return fail(404, 'NOTIFICATION_NOT_FOUND');
+        await store.remove(actor.userId, route.id);
+        response.writeHead(204);
+        response.end();
+        return;
       } else {
-        if (url.search) return fail(400, 'QUERY_INVALID');
         if (
           request.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !==
           'application/json'
         )
           return fail(415, 'JSON_REQUIRED');
         const body = await readJsonBody(request);
-        actor = await identity(headers);
-        if (!actor) return fail(401, 'UNAUTHORIZED');
-        if (Object.keys(body).length) return fail(400, 'BODY_INVALID');
-        await store.markRead(actor.userId, id!);
-        result = { ok: true };
+        const confirmedActor = await identity(headers);
+        if (!confirmedActor) return fail(401, 'UNAUTHORIZED');
+        if (route.kind === 'read-all') {
+          if (Object.keys(body).length !== 1 || body.type !== 'creation_log')
+            return fail(400, 'BODY_INVALID');
+          result = { updatedCount: await store.markAllRead(confirmedActor.userId) };
+        } else {
+          if (Object.keys(body).length) return fail(400, 'BODY_INVALID');
+          await store.markRead(confirmedActor.userId, route.id);
+          result = { ok: true };
+        }
       }
       response.writeHead(200, { 'Content-Type': 'application/json' });
       response.end(JSON.stringify(result));

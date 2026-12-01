@@ -222,6 +222,23 @@ export function isAuthSmsMode(value: unknown): value is AuthSmsMode {
   return value === 'live' || value === 'bypass' || value === 'disabled';
 }
 
+export interface SiteMediaItem {
+  readonly imageUrl: string | null;
+  readonly isEnabled: boolean;
+}
+
+export interface SiteDisplaySettings {
+  readonly revision: number;
+  readonly banner: SiteMediaItem;
+  readonly communityQr: SiteMediaItem;
+  readonly updatedBy: string | null;
+  readonly updatedAt: string | null;
+}
+
+export type SiteDisplayUpdate = Pick<SiteDisplaySettings, 'banner' | 'communityQr'> & {
+  readonly expectedRevision: number;
+};
+
 export interface AdminStoredAuthSettings {
   readonly auth: AuthRuntimePolicy;
   readonly revision: number;

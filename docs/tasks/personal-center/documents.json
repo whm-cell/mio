@@ -5,6 +5,11 @@
       "identity": "docs/tasks/personal-center/prd.md",
       "kind": "prd",
       "path": "docs/tasks/personal-center/prd.md"
+    },
+    {
+      "identity": "docs/tasks/personal-center/changes/notification-unread-readall-delete/change.md",
+      "kind": "change",
+      "path": "docs/tasks/personal-center/changes/notification-unread-readall-delete/change.md"
     }
   ]
 }

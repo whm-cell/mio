@@ -120,6 +120,39 @@ export async function createCreationLogStore(
         };
       });
     },
+    unreadCount(owner: string) {
+      return run(async () => {
+        const days = retentionDays();
+        const { rows } = await pool.query<{ count: string }>(
+          `SELECT count(*) FROM mio_creation_logs WHERE owner_id=$1 AND read_at IS NULL
+           AND ${retentionWindowSQL(days, '$2')}`,
+          [owner, days],
+        );
+        return Number(rows[0]!.count);
+      });
+    },
+    markAllRead(owner: string) {
+      return run(async () => {
+        const days = retentionDays();
+        const { rowCount } = await pool.query(
+          `UPDATE mio_creation_logs SET read_at=statement_timestamp() WHERE owner_id=$1
+           AND read_at IS NULL AND ${retentionWindowSQL(days, '$2')}`,
+          [owner, days],
+        );
+        return rowCount ?? 0;
+      });
+    },
+    remove(owner: string, id: string) {
+      return run(async () => {
+        const days = retentionDays();
+        const result = await pool.query(
+          `DELETE FROM mio_creation_logs WHERE id=$1 AND owner_id=$2
+           AND ${retentionWindowSQL(days, '$3')}`,
+          [id, owner, days],
+        );
+        if (!result.rowCount) throw new NotificationError(404, 'NOTIFICATION_NOT_FOUND');
+      });
+    },
     markRead(owner: string, id: string) {
       return run(async () => {
         const days = retentionDays();

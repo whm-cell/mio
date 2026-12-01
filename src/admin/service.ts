@@ -1,4 +1,9 @@
 import { createCreationRetentionSnapshot } from './creation-logs.ts';
+import {
+  createSiteDisplayHandler,
+  createSiteDisplaySnapshot,
+  validateSiteDisplayUpdate,
+} from './site-display.ts';
 import { createStoragePolicySnapshot } from './storage.ts';
 import { validateStorageSettingsUpdate } from './storage-store.ts';
 import type { StorageSettings } from './storage.ts';
@@ -425,6 +430,7 @@ export function createAdminService(
 ) {
   const creationRetention = createCreationRetentionSnapshot(store);
   const storagePolicy = createStoragePolicySnapshot(store);
+  const siteDisplay = createSiteDisplaySnapshot(store);
   const cancellation = new AbortController();
   const activeProbes = new Set<Promise<AdminProbeDiscoveryResult>>();
   let activeOneLinkRegister: Promise<AdminOneLinkSsoRegisterView> | null = null;
@@ -1385,6 +1391,25 @@ export function createAdminService(
       return saved;
     },
 
+    getSiteDisplaySettings() {
+      assertOpen();
+      return siteDisplay.refresh();
+    },
+
+    async updateSiteDisplaySettings(principal: AdminPrincipal, input: Record<string, unknown>) {
+      assertOpen();
+      const saved = await store.updateSiteDisplaySettings(
+        principal.admin,
+        validateSiteDisplayUpdate(input),
+      );
+      siteDisplay.save(saved);
+      return saved;
+    },
+
+    createPublicSiteDisplayHandler(origins: readonly string[]) {
+      return createSiteDisplayHandler(siteDisplay.get, origins);
+    },
+
     getAuthPolicy(): AuthRuntimePolicy {
       return currentAuthPolicy;
     },
@@ -1507,6 +1532,7 @@ export function createAdminService(
         cancellation.abort();
         closing = (async () => {
           await Promise.allSettled([
+            siteDisplay.close(),
             ...activeProbes,
             ...(activeOneLinkRegister ? [activeOneLinkRegister] : []),
           ]);

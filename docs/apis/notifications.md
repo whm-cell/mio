@@ -64,4 +64,42 @@
 
 副作用：只写当前用户的首次已读时间，跨重登和服务重启保存。
 
+## GET /api/v1/notifications/unread-count
+
+身份：本人登录 Cookie，可无 Origin。提供 Origin 时必须精确匹配允许列表。
+
+输入：唯一查询参数为 `type=creation_log`。
+
+成功：200 `{unreadCount:number}`，统计本人在当前保留窗口内尚未读的创作日志。
+
+错误：参数缺失、额外、重复或非法值返回 400 `QUERY_INVALID`；保留策略快照不可用或过期返回 503 `NOTIFICATIONS_UNAVAILABLE`。
+
+副作用：只读查询，不写入记录或续期会话。
+
+## POST /api/v1/notifications/read-all
+
+身份：本人登录 Cookie、精确允许的 Origin。读取 JSON 后再次核实会话。
+
+输入：`application/json` 正文 `{"type":"creation_log"}`，无查询参数或额外正文键。
+
+成功：200 `{updatedCount:number}`，返回本次实际更新数，重复提交且没有新增未读时为 0。
+
+错误：有查询参数返回 400 `QUERY_INVALID`，无效正文返回 400 `BODY_INVALID`；保留策略快照不可用或过期返回 503 `NOTIFICATIONS_UNAVAILABLE`。其他错误沿本页共同约定。
+
+副作用：一次更新使用同一 PostgreSQL 语句时间标记本人保留窗口内尚未读的记录。已有已读时间和公告已读状态保持原样。
+
+## DELETE /api/v1/notifications/{id}
+
+身份：本人登录 Cookie、精确允许的 Origin。分块传输空正文时，在传输结束后再次核实会话。
+
+输入：小写 UUID v4、无查询参数或请求正文。
+
+成功：204 空响应。
+
+错误：提供正文返回 400 `BODY_INVALID`。ID 格式非法、记录不存在、归属他人或已到期均返回 404 `NOTIFICATION_NOT_FOUND`；保留策略快照不可用或过期返回 503 `NOTIFICATIONS_UNAVAILABLE`。其他错误沿本页共同约定。
+
+副作用：只移除本人对应的创作日志，保留作品、资产、`mio_asset_history` 和 `mio_audio_creation_receipts`，音频 outbox 重放同一事件仍由既有回执去重。
+
+允许来源的 OPTIONS 在未读数、全部已读和删除路径分别返回 `GET, OPTIONS`、`POST, OPTIONS` 和 `DELETE, OPTIONS`，单条已读路径的 OPTIONS 仍返回 `PATCH, OPTIONS`。
+
 创作日志与固定 TTL 音频去重回执保存在媒体库 `MIO_ASSETS_DATABASE_URL`，显式迁移 `pnpm creation-logs:migrate` 默认预览，`--apply` 增量建表并保留已有记录；图片／视频迁移也包含同一结构。启动只读校验。后台每秒最多删除一批 100 条到期消息以及一批 100 条到期音频回执，使用 `LIMIT`、`FOR UPDATE SKIP LOCKED`，每批重新读取保留策略。音频回执自 recorded_at 起固定 8 天到期，不受无限保留或调长策略影响。U3 注销机制尚未接入本批代码，注销域实施时须将这些归属记录纳入其 24 小时清理。

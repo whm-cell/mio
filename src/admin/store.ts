@@ -3,6 +3,8 @@ import type { CreationLogSettings } from './creation-logs.ts';
 import { readStorageSettings, saveStorageSettings } from './storage-store.ts';
 import type { StorageSettings } from './storage.ts';
 import type { validateStorageSettingsUpdate } from './storage-store.ts';
+import { defaultSiteDisplaySettings, parseSiteDisplayMedia } from './site-display.ts';
+import { sha256Utf8 } from '@mio/foundation/hash';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
@@ -38,6 +40,9 @@ import type {
   OneLinkSsoRegistrationSource,
   OneLinkSsoRegistrationStatus,
   ProbeConfigView,
+  SiteDisplaySettings,
+  SiteDisplayUpdate,
+  SiteMediaItem,
   UnifiedModelRawSources,
 } from './contracts.ts';
 import type { ProbeKeyEnvelope } from './credentials.ts';
@@ -98,6 +103,34 @@ interface GlobalSettingsRow {
   updated_by: string | null;
   created_at: Date;
   updated_at: Date;
+}
+
+type SiteDisplayRow = Pick<GlobalSettingsRow, 'value' | 'revision' | 'updated_by' | 'updated_at'>;
+
+function toSiteDisplaySettings(row?: SiteDisplayRow): SiteDisplaySettings {
+  if (!row) return defaultSiteDisplaySettings;
+  const media = parseSiteDisplayMedia(row.value);
+  if (!media) throw new Error('ADMIN_SCHEMA: invalid site display settings');
+  return {
+    revision: row.revision,
+    ...media,
+    updatedBy: row.updated_by,
+    updatedAt: row.updated_at.toISOString(),
+  };
+}
+
+function siteDisplayAuditState(settings: SiteDisplaySettings) {
+  const media = ({ imageUrl, isEnabled }: SiteMediaItem) => ({
+    imageUrlSha256: imageUrl === null ? null : sha256Utf8(imageUrl),
+    isEnabled,
+  });
+  return {
+    revision: settings.revision,
+    banner: media(settings.banner),
+    communityQr: media(settings.communityQr),
+    updatedBy: settings.updatedBy,
+    updatedAt: settings.updatedAt,
+  };
 }
 
 interface OneLinkSsoConfigRow {
@@ -275,6 +308,7 @@ export class AdminStore {
   readonly initialCreationLogSettings: CreationLogSettings;
   readonly initialStorageSettings: StorageSettings;
   readonly initialStorageSettingsReadAt: number;
+  readonly initialSiteDisplay: { settings: SiteDisplaySettings; readAt: number };
   readonly initialOneLinkSsoConfig: AdminOneLinkSsoConfigView | null;
   readonly oneLinkSsoEnv: string;
   private readonly pool: Pool;
@@ -297,6 +331,7 @@ export class AdminStore {
     initialOneLinkSsoConfig: AdminOneLinkSsoConfigView | null = null,
     oneLinkSsoEnv = 'dev',
     initialStorageSettingsReadAt = epochMs(),
+    initialSiteDisplay = { settings: defaultSiteDisplaySettings, readAt: Number.NEGATIVE_INFINITY },
   ) {
     this.pool = pool;
     this.conversationsPool = conversationsPool;
@@ -306,6 +341,7 @@ export class AdminStore {
     this.initialCreationLogSettings = initialCreationLogSettings;
     this.initialStorageSettings = initialStorageSettings;
     this.initialStorageSettingsReadAt = initialStorageSettingsReadAt;
+    this.initialSiteDisplay = initialSiteDisplay;
     this.initialOneLinkSsoConfig = initialOneLinkSsoConfig;
     this.oneLinkSsoEnv = oneLinkSsoEnv;
   }
@@ -1819,6 +1855,63 @@ export class AdminStore {
     return this.transaction((client) => saveStorageSettings(client, actor, input));
   }
 
+  async readSiteDisplaySettings(): Promise<SiteDisplaySettings> {
+    const { rows } = await this.pool.query<SiteDisplayRow>(
+      "SELECT value,revision,updated_by,updated_at FROM mio_admin_global_settings WHERE setting_key='site_display'",
+    );
+    return toSiteDisplaySettings(rows[0]);
+  }
+
+  async updateSiteDisplaySettings(
+    actor: AdminAccountView,
+    { expectedRevision, banner, communityQr }: SiteDisplayUpdate,
+  ): Promise<SiteDisplaySettings> {
+    return this.transaction(async (client) => {
+      const before = toSiteDisplaySettings(
+        expectedRevision === 0
+          ? undefined
+          : (
+              await client.query<SiteDisplayRow>(
+                "SELECT value,revision,updated_by,updated_at FROM mio_admin_global_settings WHERE setting_key='site_display' FOR UPDATE",
+              )
+            ).rows[0],
+      );
+      if (before.revision !== expectedRevision) throw new AdminError(409, 'SETTINGS_CONFLICT');
+
+      const value = JSON.stringify({ banner, communityQr });
+      const { rows } =
+        expectedRevision === 0
+          ? await client.query<SiteDisplayRow>(
+              `INSERT INTO mio_admin_global_settings(setting_key,value,revision,updated_by)
+               VALUES('site_display',$1::jsonb,1,$2) ON CONFLICT(setting_key) DO NOTHING
+               RETURNING value,revision,updated_by,updated_at`,
+              [value, actor.username],
+            )
+          : await client.query<SiteDisplayRow>(
+              `UPDATE mio_admin_global_settings
+               SET value=$1::jsonb,revision=revision+1,updated_by=$2,updated_at=statement_timestamp()
+               WHERE setting_key='site_display' AND revision=$3 RETURNING value,revision,updated_by,updated_at`,
+              [value, actor.username, expectedRevision],
+            );
+      if (!rows[0]) throw new AdminError(409, 'SETTINGS_CONFLICT');
+
+      const saved = toSiteDisplaySettings(rows[0]);
+      await client.query(
+        `INSERT INTO mio_admin_audit_logs(id,actor_id,actor_name,action,target_id,summary,before_state,after_state)
+         VALUES($1,$2,$3,'settings.site-display.update','site_display',$4,$5::jsonb,$6::jsonb)`,
+        [
+          createId(),
+          actor.id,
+          actor.username,
+          `Updated site display settings (rev=${saved.revision})`,
+          JSON.stringify(siteDisplayAuditState(before)),
+          JSON.stringify(siteDisplayAuditState(saved)),
+        ],
+      );
+      return saved;
+    });
+  }
+
   async readGlobalAuthSettings(): Promise<AdminStoredAuthSettings | null> {
     const row = (
       await this.pool.query<GlobalSettingsRow>(
@@ -2177,21 +2270,31 @@ export async function createAdminStore(
   try {
     await checkProviderSchema(pool);
     await checkAdminSchema(pool);
-    const initialStorageSettingsReadAt = epochMs();
-    const [initialAuthRes, initialOneLinkRes, initialCreationLogSettings, initialStorageSettings] =
-      await Promise.all([
-        pool.query<GlobalSettingsRow>(
-          "SELECT setting_key, value, revision, updated_by, created_at, updated_at FROM mio_admin_global_settings WHERE setting_key = 'auth'",
-        ),
-        pool.query<OneLinkSsoConfigRow>(
-          `SELECT ${ONELINK_SSO_COLUMNS} FROM mio_admin_onelink_sso_config WHERE environment = $1`,
-          [oneLinkSsoEnv],
-        ),
-        readCreationLogSettings(pool),
-        readStorageSettings(pool),
-      ]);
-    const initialAuthRow = initialAuthRes.rows[0];
+    const initialSettingsReadAt = epochMs();
+    const [
+      initialGlobalRes,
+      initialOneLinkRes,
+      initialCreationLogSettings,
+      initialStorageSettings,
+    ] = await Promise.all([
+      pool.query<GlobalSettingsRow>(
+        "SELECT setting_key, value, revision, updated_by, created_at, updated_at FROM mio_admin_global_settings WHERE setting_key IN ('auth','site_display')",
+      ),
+      pool.query<OneLinkSsoConfigRow>(
+        `SELECT ${ONELINK_SSO_COLUMNS} FROM mio_admin_onelink_sso_config WHERE environment = $1`,
+        [oneLinkSsoEnv],
+      ),
+      readCreationLogSettings(pool),
+      readStorageSettings(pool),
+    ]);
+    const initialAuthRow = initialGlobalRes.rows.find((row) => row.setting_key === 'auth');
     const initialAuthSettings = initialAuthRow ? toStoredAuthSettings(initialAuthRow) : null;
+    const initialSiteDisplay = {
+      settings: toSiteDisplaySettings(
+        initialGlobalRes.rows.find((row) => row.setting_key === 'site_display'),
+      ),
+      readAt: initialSettingsReadAt,
+    };
     const initialOneLinkRow = initialOneLinkRes.rows[0];
     const initialOneLinkSsoConfig = initialOneLinkRow
       ? toOneLinkSsoConfigView(initialOneLinkRow)
@@ -2220,7 +2323,8 @@ export async function createAdminStore(
       initialAuthSettings,
       initialOneLinkSsoConfig,
       oneLinkSsoEnv,
-      initialStorageSettingsReadAt,
+      initialSettingsReadAt,
+      initialSiteDisplay,
     );
   } catch (error) {
     await Promise.allSettled([

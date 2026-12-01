@@ -167,8 +167,9 @@ export async function registerAssetHistories(
 export async function registerAssetHistory(
   client: PoolClient,
   input: HistoryRegistration,
+  options?: { ownerLocked?: boolean },
 ): Promise<HistoryIdentity> {
-  const [history] = await registerAssetHistories(client, input, [input]);
+  const [history] = await registerAssetHistories(client, input, [input], options);
   return history!;
 }
 

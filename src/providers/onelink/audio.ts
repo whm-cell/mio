@@ -1,5 +1,6 @@
 import { AUDIO_SAMPLE_BYTES, AUDIO_TEXT_BYTES, AUDIO_TEXT_POINTS } from '../../audio/contracts.ts';
 import type { AudioCapabilities, AudioOperation, AudioRange } from '../../audio/contracts.ts';
+import { workbenchAudioCapabilities } from '../../audio/workbench.ts';
 import type { PlatformRouteRecord } from '../contracts.ts';
 export const AUDIO_ROUTES = {
   tts: { operation: 'audio.tts', driver: 'minimax-tts', path: '/minimax/v1/t2a_v2' },
@@ -114,7 +115,11 @@ export function resolveAudioRoute(row: PlatformRouteRecord, operation: AudioOper
     operation: AUDIO_ROUTES[operation].operation,
     profile: AUDIO_ROUTES[operation].driver,
     submitPath: row.submit_path,
-    capabilities: audioCapabilities(row.param_spec)!,
+    capabilities: workbenchAudioCapabilities(
+      audioCapabilities(row.param_spec)!,
+      operation,
+      row.raw_model_id,
+    ),
     declarationVersion: row.declaration_version,
     source: row.source,
     sourceKind: row.source_kind,

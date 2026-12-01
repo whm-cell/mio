@@ -150,8 +150,9 @@ export async function replaceAssetHolders(
   ownerId: string,
   holders: readonly StorageHolder[],
   media?: MediaType | readonly ExpectedReferenceMedia[],
+  options?: { ownerLocked?: boolean },
 ): Promise<void> {
-  await addAssetHolders(client, ownerId, holders, media);
+  await addAssetHolders(client, ownerId, holders, media, options);
   if (holders.length === 0) return;
   const { rows } = await client.query<{ asset_id: string; holder_type: string; holder_id: string }>(
     `DELETE FROM mio_asset_holders p USING ${holderRecords}

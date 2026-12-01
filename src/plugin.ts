@@ -1073,7 +1073,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           'systemPrompt',
         ],
         async apply(conversationCtx: Context) {
-          const audioTools = conversationConfig.byok ? audio : undefined;
+          const audioTools =
+            conversationConfig.byok && audio ? { ...audio, clone: audio.cloneFromTool } : undefined;
           let acquired: ConversationService | undefined;
           let http: ReturnType<typeof createConversationHandler> | undefined;
           // Keep the plugin on the parent's retained service scope. A child with its

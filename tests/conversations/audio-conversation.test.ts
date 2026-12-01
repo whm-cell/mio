@@ -1,11 +1,21 @@
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Pool } from 'pg';
+import WebServer from '@deepseek-ai/dsh-host-webserver';
+import * as Mio from '../../src/plugin.ts';
+import * as Auth from '../../src/auth/service.ts';
+import type { Authentication } from '../../src/auth/service.ts';
+import * as AudioMedia from '../../src/audio/media.ts';
+import * as Cos from '../../src/integrations/cos.ts';
+import { assetSchemaSQL } from '../../src/assets/schema.ts';
+import { computeSchemaSQL } from '../../src/compute/schema.ts';
+import { makeAudioRouteFixture } from '../providers/fixtures/onelink-audio-route.ts';
+import { withLocalTestBroker } from '../support/local-broker-fixture.ts';
 import { expect, it, vi } from 'vitest';
 import type { AudioJobView } from '../../src/audio/contracts.ts';
 import type { FrozenAudioContext } from '../../src/audio/jobs/service.ts';
@@ -614,3 +624,291 @@ it('validates durable audio cards without leaking provider metadata or sample id
     }),
   ).toBeNull();
 });
+
+it('runs real audio tools and public TTS through the full plugin, then isolates workbench history', async () => {
+  await withLocalTestBroker(async (broker) => {
+    const database = await authDatabase();
+    const pool = new Pool({ connectionString: database.url });
+    const root = await mkdtemp(join(tmpdir(), 'mio-workbench-audio-plugin-'));
+    const ctx = await kernelRuntime(root, new ScriptedModel([]));
+    const actor = { userId: randomUUID(), sessionId: 'workbench-audio-fixture' };
+    try {
+      for (const sql of [
+        assetSchemaSQL,
+        computeSchemaSQL,
+        providerSchemaSQL,
+        conversationSchemaSQL,
+      ])
+        await pool.query(sql);
+      const config = {
+        databaseURL: database.url,
+        masterKey: randomBytes(32),
+        masterKeyId: 'workbench-audio-fixture',
+      };
+      const modelId = 'speech-2.8-turbo';
+      const providerStore = await createProviderStore(config);
+      const setup = createProviderService(providerStore, config, async () =>
+        Response.json({ data: [{ id: chatModelId }, { id: modelId }] }),
+      );
+      let chatModelRef: string, audioModelRef: string, systemVoiceRef: string;
+      try {
+        await setup.save(actor, 0, chatKey);
+        await setup.discover(actor);
+        await providerStore.importRoutes([
+          makeChatRouteFixture(chatModelId, 'openai'),
+          makeAudioRouteFixture(modelId),
+          makeAudioRouteFixture(modelId, 'audio.clone'),
+        ]);
+        chatModelRef = (await setup.catalog(actor, 'chat')).items[0]!.modelRef;
+        audioModelRef = (await setup.listAudioModels(actor, 'tts'))[0]!.modelRef;
+        systemVoiceRef = (
+          await pool.query<{ id: string }>(
+            `INSERT INTO mio_provider_voices(provider_id,source,upstream_id,name,descriptions,seen_seq)
+             SELECT id,'system','fixture-system','合成样本','[]',1
+             FROM mio_provider_configs WHERE owner_id=$1 RETURNING id`,
+            [actor.userId],
+          )
+        ).rows[0]!.id;
+      } finally {
+        await setup.close();
+      }
+
+      const bytes = Buffer.from('controlled audio object');
+      const sampleId = randomUUID();
+      const sampleKey = `mio/raw/${sampleId}/${randomUUID()}`;
+      const sampleTag = '"sample"';
+      const digest = createHash('sha256').update(bytes).digest('hex');
+      const objects = new Map([[sampleKey, { bytes, etag: sampleTag, sha256: digest }]]);
+      await pool.query(
+        `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,raw_key,state,source_etag,expires_at)
+         VALUES($1,$2,'sample.wav','audio/wav',$3,$4,'ready',$5,now())`,
+        [sampleId, actor.userId, bytes.length, sampleKey, sampleTag],
+      );
+      vi.spyOn(Cos, 'createCosStorage').mockReturnValue({
+        head: async (key: string) => {
+          const object = objects.get(key);
+          if (!object)
+            throw Object.assign(new Error('fixture object missing'), { statusCode: 404 });
+          return { size: object.bytes.length, etag: object.etag, sha256: object.sha256 };
+        },
+        readMedia: async () => {
+          throw new Error('unexpected general media read');
+        },
+        originalUrl: () => 'https://cos.fixture/synthetic-original',
+        readAudio: async (key: string, etag: string) => {
+          const object = objects.get(key)!;
+          expect(object.etag).toBe(etag);
+          return object.bytes;
+        },
+        ensureAudioPrivate: async () => {},
+        putAudio: async (key: string, value: Uint8Array, _format: string, sha256: string) => {
+          const etag = '"' + randomUUID() + '"';
+          objects.set(key, { bytes: Buffer.from(value), etag, sha256 });
+          return { key, sizeBytes: value.length, sha256, etag, contentType: 'audio/wav' };
+        },
+        downloadUrl: () => 'https://cos.fixture/synthetic-preview',
+      } as unknown as ReturnType<typeof Cos.createCosStorage>);
+      vi.spyOn(AudioMedia, 'createAudioMediaClient').mockReturnValue({
+        inspect: async ({ key, etag, purpose }) => {
+          const object = objects.get(key)!;
+          expect(object.etag).toBe(etag);
+          return {
+            durationMs: purpose === 'sample' ? 14000 : 1200,
+            format: 'wav',
+            mimeType: 'audio/wav',
+            codec: 'pcm_s16le',
+            sampleRate: 16000,
+            channels: 1,
+            sizeBytes: object.bytes.length,
+            sha256: object.sha256,
+          };
+        },
+        close: async () => {},
+      });
+      vi.spyOn(Auth, 'createAuthentication').mockResolvedValue({
+        setDeletionDomains: () => {},
+        identity: async (headers: Headers) =>
+          headers.get('cookie') === 'session=fixture' ? actor : null,
+        close: async () => {},
+      } as unknown as Authentication);
+      const script = [
+        tool('submit_audio_job', { text: '工具配音' }),
+        tool('clone_audio_voice', {}),
+      ];
+      const wire: { path: string; text: string }[] = [];
+      const realFetch = globalThis.fetch;
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init);
+        const url = new URL(request.url);
+        if (url.hostname === '127.0.0.1') return realFetch(request);
+        expect(url.origin).toBe(ONELINK_ORIGIN);
+        expect(request.method).toBe('POST');
+        if (url.pathname === '/v1/chat/completions') {
+          const response = script.shift();
+          if (!response) throw new Error('unexpected conversation step');
+          return response();
+        }
+        if (url.pathname === '/minimax/v1/t2a_pro/voice_clone') {
+          const form = await request.formData();
+          expect(form.get('file')).toBeInstanceOf(Blob);
+          wire.push({ path: 'clone', text: String(form.get('audition_text')) });
+        } else {
+          expect(url.pathname).toBe('/minimax/v1/t2a_v2');
+          wire.push({ path: 'tts', text: (await request.json()).text });
+        }
+        return Response.json({
+          base_resp: { status_code: 0 },
+          data: { audio: bytes.toString('hex') },
+        });
+      });
+
+      await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 });
+      const origin = ctx.webServer.getOrigin();
+      for (const [key, value] of Object.entries({
+        MIO_API_TOKEN: randomBytes(32).toString('hex'),
+        MIO_AUTH_DATABASE_URL: database.url,
+        MIO_AUTH_BASE_URL: origin,
+        MIO_AUTH_SECRET: randomBytes(40).toString('hex'),
+        MIO_AUTH_ALLOWED_ORIGINS: JSON.stringify([origin]),
+        MIO_AUTH_RATE_LIMIT_BACKEND: 'database',
+        MIO_ASSETS_DATABASE_URL: database.url,
+        MIO_COS_BUCKET: 'mio-fixture-1234567890',
+        MIO_COS_REGION: 'ap-shanghai',
+        MIO_COS_SECRET_ID: 'fixture',
+        MIO_COS_SECRET_KEY: 'fixture',
+        MIO_COMPUTE_ENABLED: 'true',
+        RABBITMQ_URL: broker.appBrokerUrl,
+        MIO_COMPUTE_BROKER_USER: broker.userA,
+        MIO_COMPUTE_EXPECTED_RESULT_USER: broker.userB,
+        MIO_PROVIDERS_DATABASE_URL: config.databaseURL,
+        MIO_PROVIDERS_MASTER_KEY: config.masterKey.toString('base64'),
+        MIO_PROVIDERS_MASTER_KEY_ID: config.masterKeyId,
+        MIO_CONVERSATIONS_DATABASE_URL: database.url,
+      }))
+        vi.stubEnv(key, value);
+      await ctx.plugin(Mio, { tokenEnv: 'MIO_API_TOKEN', allowedOrigins: [] });
+      const call = (path: string, method = 'GET', body?: unknown) =>
+        fetch(origin + path, {
+          method,
+          signal: AbortSignal.timeout(8000),
+          headers: {
+            origin,
+            cookie: 'session=fixture',
+            ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+          },
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        });
+      const added = await call(base, 'POST', { purpose: 'audio', modelRef: chatModelRef });
+      expect(added.status, await added.clone().text()).toBe(201);
+      const conversation = base + '/' + (await added.json()).id;
+      expect(
+        (
+          await call(conversation + '/audio-selection', 'PATCH', {
+            voiceRef: systemVoiceRef,
+            expectedRevision: 0,
+          })
+        ).status,
+      ).toBe(200);
+      const settle = async (id: string): Promise<AudioJobView> => {
+        let job: AudioJobView;
+        await vi.waitFor(
+          async () => {
+            const response = await call('/api/v1/audio/jobs/' + id);
+            expect(response.status).toBe(200);
+            job = await response.json();
+            expect(job).toMatchObject({ status: 'ready', errorCode: null });
+          },
+          { timeout: 6000, interval: 30 },
+        );
+        return job!;
+      };
+      const toolJob = async (
+        requestId: string,
+        name: 'submit_audio_job' | 'clone_audio_voice',
+        audioContext: object,
+      ) => {
+        const response = await call(conversation + '/messages', 'POST', {
+          requestId,
+          text: '测试音频工具',
+          audioContext,
+        });
+        expect(response.status, await response.clone().text()).toBe(202);
+        await vi.waitFor(
+          async () => {
+            const receipt = await call(conversation + '/requests/' + requestId);
+            expect(await receipt.json()).toMatchObject({ status: 'completed' });
+          },
+          { timeout: 6000, interval: 30 },
+        );
+        const history: HistoryPage = await (await call(conversation + '/history')).json();
+        const item = history.items.find((i) => i.role === 'tool' && i.tool === name);
+        expect(item?.role).toBe('tool');
+        if (item?.role !== 'tool') throw new Error('tool result missing');
+        return settle(item.job.jobId);
+      };
+      const tts = await toolJob('tool-tts', 'submit_audio_job', { modelRef: audioModelRef });
+      const clone = await toolJob('tool-clone', 'clone_audio_voice', {
+        modelRef: audioModelRef,
+        sample: {
+          assetId: sampleId,
+          authorized: true,
+          name: '工具音色',
+          auditionText: '工具的原始试听文案',
+        },
+      });
+      expect(clone.voiceRef).toBeTypeOf('string');
+      const text = '公开配音<#0.1#>完成。';
+      const posted = await call('/api/v1/audio/jobs', 'POST', {
+        requestId: randomUUID(),
+        modelRef: audioModelRef,
+        voiceRef: clone.voiceRef,
+        text,
+        mode: 'standard',
+      });
+      expect(posted.status, await posted.clone().text()).toBe(202);
+      const publicJob = await settle((await posted.json()).jobId);
+      await vi.waitFor(
+        async () => {
+          const all = await call('/api/v1/asset-history?mediaType=audio');
+          const workbench = await call('/api/v1/asset-history?source=workbench&mediaType=audio');
+          expect(all.status).toBe(200);
+          expect(workbench.status).toBe(200);
+          expect(
+            (await all.json()).items.map((row: { taskId: string }) => row.taskId).sort(),
+          ).toEqual([tts.jobId, clone.jobId, publicJob.jobId].sort());
+          expect((await workbench.json()).items).toEqual([
+            expect.objectContaining({
+              taskId: publicJob.jobId,
+              assetId: publicJob.assetIds[0],
+              sourceSnapshot: {
+                modelRef: audioModelRef,
+                voiceRef: clone.voiceRef,
+                text,
+                mode: 'standard',
+                parameters: { format: 'wav', pitch: 0, speed: 1, volume: 1 },
+              },
+            }),
+          ]);
+        },
+        { timeout: 9000, interval: 100 },
+      );
+      expect(wire).toEqual([
+        { path: 'tts', text: '工具配音' },
+        { path: 'clone', text: '工具的原始试听文案' },
+        { path: 'tts', text },
+      ]);
+      const deletion = await call('/api/v1/audio/voices/' + clone.voiceRef, 'DELETE');
+      expect(deletion.status).toBe(204);
+      expect((await call('/api/v1/audio/voices/' + clone.voiceRef)).status).toBe(404);
+      expect((await call('/api/v1/audio/records/' + publicJob.recordId)).status).toBe(200);
+    } finally {
+      await ctx.fiber.dispose();
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      await pool.end();
+      await database.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}, 60_000);

@@ -6,14 +6,17 @@ import { createLogger } from '@mio/foundation/logging';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { AudioError, audioText, audioParameters, AUDIO_SAMPLE_BYTES } from '../contracts.ts';
 import type { AudioContext, AudioJobView, AudioOperation, AudioParameters } from '../contracts.ts';
+import { ProviderError } from '../../providers/contracts.ts';
+import { VoiceError } from '../voices/contracts.ts';
 import type { ProviderService } from '../../providers/service.ts';
+import { checkWorkbenchAudioMarkers, cloneMetadata, VOICE_PREVIEW_TEXT } from '../workbench.ts';
 import { AssetError } from '../../assets/contracts.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
 import type { AudioBusinessHistory, AudioStore, AudioJobViewRow } from './store.ts';
 import type { submitAudio, downloadAudio } from '../../integrations/onelink/audio.ts';
 import { createAudioExecution } from './execution.ts';
 import type { AudioAssets, AudioInspector } from './execution.ts';
-import { audioSampleFingerprint, freezeAudioSample } from './sample.ts';
+import { audioSampleFingerprint, freezeAudioSample, inspectCloneSample } from './sample.ts';
 
 const log = createLogger('app', 'audio-jobs');
 
@@ -47,12 +50,11 @@ function uuid(value: unknown): string {
   if (typeof value !== 'string' || !isUuidV4(value)) throw new AudioError(400, 'AUDIO_ID_INVALID');
   return value;
 }
-function parameterInput(value: unknown): Record<string, unknown> {
+function parameterInput(value: unknown, workbench = false): Record<string, unknown> {
   if (value === undefined) return {};
-  const input = closed(value, ['speed', 'volume', 'pitch', 'format']);
-  if (Object.values(input).some((item) => typeof item !== 'number' && typeof item !== 'string'))
-    throw new AudioError(400, 'AUDIO_PARAMETERS_INVALID');
-  return input;
+  const fields = ['speed', 'volume', 'pitch', 'format'];
+  if (workbench) fields.push('emotion', 'voiceModify');
+  return closed(value, fields);
 }
 function sorted(input: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(
@@ -211,11 +213,13 @@ export function createAudioJobService(
     params: Record<string, unknown>,
     hash: string,
     history?: AudioBusinessHistory,
+    source?: 'workbench' | 'tool',
   ) {
     const { requestId, modelRef, voiceRef, text } = input;
     const replay = (row: RequestRow) => {
       if (
         !isDeepStrictEqual(row.input.history, history) ||
+        (row.input.source !== undefined && row.input.source !== source) ||
         (row.digest !== hash && !sameTts(row, modelRef, voiceRef, text, params))
       )
         throw new AudioError(409, 'REQUEST_CONFLICT');
@@ -224,10 +228,30 @@ export function createAudioJobService(
     const prior = await store.request(actor.userId, requestId);
     if (prior) return replay(prior);
 
-    const admission = await providers.snapshotAudio(actor, modelRef, 'tts');
-    audioText(text, admission.capabilities.textMaxCodePoints, admission.capabilities.textMaxBytes);
-    const parameters = audioParameters(params, admission.capabilities);
-    const voice = await providers.resolveAudioVoice(actor.userId, voiceRef, admission);
+    let admission;
+    let parameters;
+    let voice;
+    try {
+      admission = await providers.snapshotAudio(actor, modelRef, 'tts');
+      audioText(
+        text,
+        admission.capabilities.textMaxCodePoints,
+        admission.capabilities.textMaxBytes,
+      );
+      parameters = audioParameters(params, admission.capabilities);
+      if (source === 'workbench') checkWorkbenchAudioMarkers(text, admission.capabilities);
+      voice = await providers.resolveAudioVoice(actor.userId, voiceRef, admission);
+    } catch (error) {
+      if (
+        error instanceof AudioError ||
+        error instanceof ProviderError ||
+        error instanceof VoiceError
+      ) {
+        const concurrent = await store.request(actor.userId, requestId);
+        if (concurrent) return replay(concurrent);
+      }
+      throw error;
+    }
     assertOpen();
     const result = await store.create(
       actor.userId,
@@ -237,13 +261,14 @@ export function createAudioJobService(
       {
         modelRef: admission.modelRef,
         voiceRef,
-        upstreamVoiceId: voice.upstream_id,
+        upstreamVoiceId: voice.upstream_id!,
         voiceName: voice.name,
         voiceSource: voice.source,
         text,
         mode: 'standard',
         parameters,
         ...(history === undefined ? {} : { history }),
+        ...(source === undefined ? {} : { source }),
       },
       admission,
     );
@@ -263,6 +288,96 @@ export function createAudioJobService(
     };
   }
 
+  async function clone(
+    actor: { userId: string },
+    value: unknown,
+    source: 'workbench' | 'tool',
+    expectedSampleFingerprint?: string,
+  ) {
+    const common = ['requestId', 'modelRef', 'sampleAssetId', 'name', 'sampleAuthorization'];
+    const body = closed(
+      value,
+      source === 'workbench'
+        ? [...common, 'previewTextVersion', 'scriptId', 'scriptVersion', 'tags', 'notes']
+        : [...common, 'auditionText'],
+    );
+    const requestId = uuid(body.requestId);
+    const sampleAssetId = uuid(body.sampleAssetId);
+    const modelRef = body.modelRef;
+    if (body.sampleAuthorization !== true)
+      throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_AUTHORIZATION_REQUIRED');
+    if (typeof modelRef !== 'string') throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
+    const name = audioText(body.name, 100, 1000);
+    const metadata = source === 'workbench' ? cloneMetadata(body) : undefined;
+    const text = metadata === undefined ? audioText(body.auditionText, 1000) : VOICE_PREVIEW_TEXT;
+    const hash = digest('clone', metadata === undefined ? body : { ...body, ...metadata });
+    const reply = async (row: RequestRow, created = false) => {
+      if (row.digest !== hash) throw new AudioError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
+      if (row.status === 'queued')
+        await store.assetOutbox
+          .admit(row.id, (id, event) => assets.applyAudioAssetEvent(id, event))
+          .catch((error: unknown) => {
+            if (error instanceof AudioError && error.code === 'ASSET_NOT_FOUND') throw error;
+            throw new AudioError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'AUDIO_STORAGE_UNAVAILABLE');
+          });
+      void poll();
+      return { created, job: view(row) };
+    };
+    const replay = async () => {
+      const prior = await store.request(actor.userId, requestId);
+      return prior ? reply(prior) : undefined;
+    };
+    const prior = await replay();
+    if (prior) return prior;
+
+    let admission;
+    let sample;
+    try {
+      admission = await providers.snapshotAudio(actor, modelRef, 'clone');
+      const capabilities = admission.capabilities;
+      audioText(text, Math.min(1000, capabilities.textMaxCodePoints), capabilities.textMaxBytes);
+      sample = await freezeSample(actor.userId, sampleAssetId, capabilities.sampleMaxBytes);
+      if (
+        expectedSampleFingerprint !== undefined &&
+        expectedSampleFingerprint !== audioSampleFingerprint(sample)
+      )
+        throw new AudioError(HTTP_STATUS.CONFLICT, 'AUDIO_SAMPLE_CHANGED');
+      if (metadata)
+        sample.sha256 = await inspectCloneSample(
+          requestId,
+          sampleAssetId,
+          sample,
+          capabilities,
+          media,
+          AbortSignal.any([stop.signal, AbortSignal.timeout(30_000)]),
+        );
+    } catch (error) {
+      if (error instanceof AudioError || error instanceof ProviderError) {
+        const concurrent = await replay();
+        if (concurrent) return concurrent;
+      }
+      throw error;
+    }
+    assertOpen();
+    const result = await store.create(
+      actor.userId,
+      requestId,
+      hash,
+      'clone',
+      {
+        modelRef: admission.modelRef,
+        text,
+        name,
+        sampleAssetId,
+        sampleAuthorization: true,
+        sample,
+        ...(metadata === undefined ? {} : { cloneMetadata: metadata }),
+      },
+      admission,
+    );
+    return reply(result.job, result.created);
+  }
+
   return {
     drainAccount: (owner: string) => ownerWork.drain(owner),
     listModels(actor: { userId: string }, operation: AudioOperation) {
@@ -279,7 +394,7 @@ export function createAudioJobService(
         return { voiceRef: voice.voiceRef, name: voice.name };
       });
     },
-    create(actor: { userId: string }, value: unknown) {
+    create(actor: { userId: string }, value: unknown, origin?: { source: 'workbench' }) {
       return track(async () => {
         const body = closed(value, [
           'requestId',
@@ -295,12 +410,17 @@ export function createAudioJobService(
         if (typeof modelRef !== 'string' || body.mode !== 'standard')
           throw new AudioError(400, 'BODY_INVALID');
         const text = audioText(body.text);
-        const params = parameterInput(body.parameters);
+        const source = origin?.source ?? 'tool';
+        if (source === 'workbench' && /\{[^{}]*\}/u.test(text))
+          throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_TEXT_MARKER_INVALID');
+        const params = parameterInput(body.parameters, source === 'workbench');
         const result = await createTts(
           actor,
           { requestId, modelRef, voiceRef, text },
           params,
           digest('tts', body, params),
+          undefined,
+          source,
         );
         return { created: result.created, job: view(result.row) };
       });
@@ -340,74 +460,11 @@ export function createAudioJobService(
         return businessView(actor.userId, row);
       });
     },
-    clone(actor: { userId: string }, value: unknown, expectedSampleFingerprint?: string) {
-      return track(async () => {
-        const body = closed(value, [
-          'requestId',
-          'modelRef',
-          'sampleAssetId',
-          'name',
-          'auditionText',
-          'sampleAuthorization',
-        ]);
-        const requestId = uuid(body.requestId);
-        const sampleAssetId = uuid(body.sampleAssetId);
-        const modelRef = body.modelRef;
-        if (body.sampleAuthorization !== true)
-          throw new AudioError(400, 'AUDIO_SAMPLE_AUTHORIZATION_REQUIRED');
-        if (typeof modelRef !== 'string') throw new AudioError(400, 'BODY_INVALID');
-        const name = audioText(body.name, 100, 1000);
-        const text = audioText(body.auditionText, 1000);
-        const hash = digest('clone', body);
-        const replay = async (row: RequestRow, created = false) => {
-          if (row.digest !== hash) throw new AudioError(409, 'REQUEST_CONFLICT');
-          if (row.status === 'queued')
-            await store.assetOutbox
-              .admit(row.id, (id, event) => assets.applyAudioAssetEvent(id, event))
-              .catch((error: unknown) => {
-                if (error instanceof AudioError && error.code === 'ASSET_NOT_FOUND') throw error;
-                throw new AudioError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'AUDIO_STORAGE_UNAVAILABLE');
-              });
-          void poll();
-          return { created, job: view(row) };
-        };
-        const prior = await store.request(actor.userId, requestId);
-        if (prior) return replay(prior);
-
-        const admission = await providers.snapshotAudio(actor, modelRef, 'clone');
-        audioText(
-          text,
-          Math.min(1000, admission.capabilities.textMaxCodePoints),
-          admission.capabilities.textMaxBytes,
-        );
-        const sample = await freezeSample(
-          actor.userId,
-          sampleAssetId,
-          admission.capabilities.sampleMaxBytes,
-        );
-        if (
-          expectedSampleFingerprint !== undefined &&
-          expectedSampleFingerprint !== audioSampleFingerprint(sample)
-        )
-          throw new AudioError(409, 'AUDIO_SAMPLE_CHANGED');
-        assertOpen();
-        const result = await store.create(
-          actor.userId,
-          requestId,
-          hash,
-          'clone',
-          {
-            modelRef: admission.modelRef,
-            text,
-            name,
-            sampleAssetId,
-            sampleAuthorization: true,
-            sample,
-          },
-          admission,
-        );
-        return replay(result.job, result.created);
-      });
+    clone(actor: { userId: string }, value: unknown) {
+      return track(() => clone(actor, value, 'workbench'));
+    },
+    cloneFromTool(actor: { userId: string }, value: unknown, expectedSampleFingerprint?: string) {
+      return track(() => clone(actor, value, 'tool', expectedSampleFingerprint));
     },
     get(actor: { userId: string }, id: string) {
       return track(async () => view(await store.owned(actor.userId, uuid(id))));

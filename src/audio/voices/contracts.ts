@@ -17,11 +17,15 @@ export interface VoiceFilters {
 }
 export interface VoiceRow {
   id: string;
-  upstream_id: string;
+  upstream_id: string | null;
   source: VoiceSource;
   name: string;
   descriptions: string[];
   favorite: boolean;
+  clone_status: 'pending' | 'ready' | 'failed';
+  tags: string[];
+  notes: string | null;
+  error_code: string | null;
   preview_asset_id?: string | null;
   registration_model_key?: string | null;
   generation_available?: boolean;

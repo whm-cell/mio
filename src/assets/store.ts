@@ -253,6 +253,7 @@ export class AssetStore {
         [event.ownerId, eventId],
       );
       if (receipt.rowCount) {
+        const ownerLock = { ownerLocked: true };
         await replaceAssetHolders(
           client,
           event.ownerId,
@@ -261,13 +262,16 @@ export class AssetStore {
             id: holder.holderId,
             assetIds: holder.assetIds,
           })),
+          undefined,
+          ownerLock,
         );
-        if (event.history) await registerAssetHistory(client, event.history);
+        if (event.history) await registerAssetHistory(client, event.history, ownerLock);
         const bootstrapIds = [
           ...(event.history ? [event.history.assetId] : []),
           ...(event.bootstrapAssetIds ?? []),
         ];
-        if (bootstrapIds.length) await handoffAssetBootstrap(client, event.ownerId, bootstrapIds);
+        if (bootstrapIds.length)
+          await handoffAssetBootstrap(client, event.ownerId, bootstrapIds, ownerLock);
       }
       await client.query('COMMIT');
     } catch (error) {

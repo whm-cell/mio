@@ -375,7 +375,8 @@ it('replays an ambiguous media commit once without changing completion time, cou
 it('pins clone samples before execution and transfers preview plus original sample before releasing the job pin', async () => {
   const f = await job('clone');
   await providers.query(
-    "UPDATE mio_audio_jobs SET status='queued',output_bytes=NULL,lease_id=NULL,lease_until=NULL WHERE id=$1",
+    `UPDATE mio_audio_jobs SET status='queued',output_bytes=NULL,upstream_voice_id=NULL,
+      lease_id=NULL,lease_until=NULL WHERE id=$1`,
     [f.row.id],
   );
   await enqueueAudioAssetEvent(
@@ -393,13 +394,14 @@ it('pins clone samples before execution and transfers preview plus original samp
     holder_type: 'audio_job',
     holder_id: f.row.id,
   });
-  const claimed = await audio.claim();
-  expect(claimed?.id).toBe(f.row.id);
-  await providers.query(
-    `UPDATE mio_audio_jobs SET status='materializing',output_bytes=$2 WHERE id=$1`,
-    [f.row.id, Buffer.from('output')],
-  );
-  await audio.publish({ ...f.row, lease_id: claimed!.lease_id }, inspection);
+  const claimed = (await audio.claim())!;
+  expect(claimed.id).toBe(f.row.id);
+  expect(claimed.input).not.toHaveProperty('cloneMetadata');
+  expect(claimed.input).not.toHaveProperty('voiceRef');
+  await audio.beginSubmission(claimed);
+  const upstreamId = 'mio_' + f.row.id.replaceAll('-', '');
+  await audio.checkpoint(claimed, { bytes: Buffer.from('output'), voiceId: upstreamId });
+  await audio.publish({ ...f.row, lease_id: claimed.lease_id }, inspection);
   // Inspect each deletion inside the actual media transaction, not merely its final state.
   await media.query(`CREATE FUNCTION verify_clone_handoff() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
     IF OLD.holder_type='audio_job' AND OLD.owner_id='${f.owner}' AND NOT EXISTS(
@@ -415,11 +417,17 @@ it('pins clone samples before execution and transfers preview plus original samp
   }
   const voice = (
     await providers.query(
-      'SELECT id,preview_asset_id FROM mio_provider_voices WHERE local_clone_job_id=$1',
+      'SELECT id,preview_asset_id,upstream_id,clone_status,tags,notes FROM mio_provider_voices WHERE local_clone_job_id=$1',
       [f.row.id],
     )
   ).rows[0]!;
-  expect(voice.preview_asset_id).toBe(f.output);
+  expect(voice).toMatchObject({
+    preview_asset_id: f.output,
+    upstream_id: upstreamId,
+    clone_status: 'ready',
+    tags: [],
+    notes: null,
+  });
   const pins = await holders(f.owner);
   expect(pins).toEqual(
     expect.arrayContaining([
@@ -823,6 +831,16 @@ it('migrates extant audio holds without creating legacy history or completion ti
   ).toBe(1);
   await audio.assetOutbox.deliver(receive);
   expect(await holders(legacy.owner)).toEqual(pinsBeforeRerun);
+  expect(
+    (
+      await providers.query(
+        'SELECT id,upstream_id,clone_status,tags,notes FROM mio_provider_voices WHERE local_clone_job_id=$1',
+        [legacy.row.id],
+      )
+    ).rows,
+  ).toEqual([
+    { id: voiceId, upstream_id: `voice-${voiceId}`, clone_status: 'ready', tags: [], notes: null },
+  ]);
 });
 
 it('checks the asset outbox read-only, preserves receipts on migration, and drains delivery on shutdown', async () => {

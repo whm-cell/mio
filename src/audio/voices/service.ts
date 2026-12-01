@@ -22,7 +22,15 @@ function view(row: VoiceRow) {
     accent: null,
     gender: null,
     age: null,
-    tags: [],
+    tags: row.tags,
+    ...(row.source === 'voice_cloning'
+      ? {
+          cloneStatus: row.clone_status,
+          notes: row.notes,
+          errorCode:
+            row.error_code && /^[A-Z0-9_]{1,64}$/.test(row.error_code) ? row.error_code : null,
+        }
+      : {}),
     createdAt: row.created_at,
   };
 }
@@ -76,7 +84,10 @@ function filters(input: URLSearchParams): VoiceFilters {
 }
 
 /** Local reads and explicit refresh share the provider's identity and lifetime. */
-export function createVoiceService(store: VoiceStore) {
+export function createVoiceService(
+  store: VoiceStore,
+  deleteOwnedVoice: (owner: string, id: string) => Promise<void>,
+) {
   const stop = new AbortController();
   const active = new Set<Promise<unknown>>();
   let closing: Promise<void> | undefined;
@@ -123,6 +134,12 @@ export function createVoiceService(store: VoiceStore) {
           throw new VoiceError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
         await store.favorite(owner, id, value);
         return get(owner, id);
+      });
+    },
+    delete(owner: string, id: string) {
+      return admit(async () => {
+        if (!isUuidV4(id)) throw new VoiceError(HTTP_STATUS.NOT_FOUND, 'VOICE_NOT_FOUND');
+        await deleteOwnedVoice(owner, id);
       });
     },
     refresh(owner: string) {

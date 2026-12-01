@@ -59,7 +59,7 @@ export async function materialFixture(
   const groups = new Map<string, string>();
   const items = new Map<
     string,
-    { Id: string; GroupId: string; Name: string; AssetType: 'Image'; Status: string }
+    { Id: string; GroupId: string; Name: string; AssetType: 'Image' | 'Video'; Status: string }
   >();
   const deleteRemoteGroup = (id: string) => {
     groups.delete(id);
@@ -81,11 +81,13 @@ export async function materialFixture(
     }
     if (action === 'CreateAsset') {
       const Id = `asset-${String(++sequence).padStart(14, '0')}-abcde`;
+      if (body.AssetType !== 'Image' && body.AssetType !== 'Video')
+        throw new Error('INVALID_ASSET_TYPE');
       items.set(Id, {
         Id,
         GroupId: String(body.GroupId),
         Name: String(body.Name ?? ''),
-        AssetType: 'Image',
+        AssetType: body.AssetType,
         Status: 'Processing',
       });
       return envelope(action, { Id });
@@ -132,13 +134,18 @@ export async function materialFixture(
     const row = await store.ownedGroup(actor.userId, group.groupId);
     return { ...group, upstreamId: row.upstream_group_id! };
   };
-  const add = (groupId: string, number = 1, status = 'Active') => {
+  const add = (
+    groupId: string,
+    number = 1,
+    status = 'Active',
+    assetType: 'Image' | 'Video' = 'Image',
+  ) => {
     const Id = `asset-${String(number).padStart(14, '0')}-abcde`;
     items.set(Id, {
       Id,
       GroupId: groupId,
       Name: `Item ${number}`,
-      AssetType: 'Image',
+      AssetType: assetType,
       Status: status,
     });
     return Id;

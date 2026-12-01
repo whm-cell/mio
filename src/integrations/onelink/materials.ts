@@ -39,7 +39,7 @@ function item(value: unknown, expectedGroup: string): UpstreamMaterial {
     !record(value) ||
     !isOnelinkMaterialAssetId(value.Id) ||
     value.GroupId !== expectedGroup ||
-    value.AssetType !== 'Image' ||
+    (value.AssetType !== 'Image' && value.AssetType !== 'Video') ||
     typeof value.Status !== 'string' ||
     value.Status.length > 100 ||
     typeof value.Name !== 'string' ||
@@ -48,7 +48,13 @@ function item(value: unknown, expectedGroup: string): UpstreamMaterial {
     Array.from(value.Name).length > 100
   )
     return invalid();
-  return { id: value.Id, groupId: expectedGroup, name: value.Name, status: value.Status };
+  return {
+    id: value.Id,
+    groupId: expectedGroup,
+    name: value.Name,
+    status: value.Status,
+    assetType: value.AssetType === 'Video' ? 'video' : 'image',
+  };
 }
 
 // A transport or response stream that ignores abort must still release the request waiter.
@@ -74,8 +80,9 @@ function materialCall(transport: ModelTransport) {
     key: string,
     input: Record<string, unknown>,
     cancellation: AbortSignal,
+    timeout = 20_000,
   ) => {
-    const signal = AbortSignal.any([cancellation, AbortSignal.timeout(20_000)]);
+    const signal = AbortSignal.any([cancellation, AbortSignal.timeout(timeout)]);
     try {
       signal.throwIfAborted();
       const response = await bounded(
@@ -198,13 +205,14 @@ export function createMaterialUpstream(transport: ModelTransport = fetch): Mater
       if (typeof value.result.Id !== 'string' || !groupId.test(value.result.Id)) return invalid();
       return { id: value.result.Id, requestId: value.requestId };
     },
-    async createMaterial(key, id, url, name, signal) {
+    async createMaterial(key, id, url, assetType, name, signal) {
       if (!groupId.test(id)) return invalid();
       const value = await call(
         'CreateAsset',
         key,
-        { GroupId: id, URL: url, AssetType: 'Image', Name: name },
+        { GroupId: id, URL: url, AssetType: assetType === 'video' ? 'Video' : 'Image', Name: name },
         signal,
+        assetType === 'video' ? 60_000 : undefined,
       );
       if (!isOnelinkMaterialAssetId(value.result.Id)) return invalid();
       return { id: value.result.Id, requestId: value.requestId };

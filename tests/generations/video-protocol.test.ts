@@ -135,6 +135,78 @@ describe('bounded OneLink video protocol', () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
+  it('shares certified and ordinary counts by actual type and rejects any over-limit slot before POST', async () => {
+    const media: VideoRequestParameters = {
+      mode: 'full',
+      prompt: 'mixed references',
+      references: [
+        { assetId: first, mediaType: 'image' },
+        { assetId: video, mediaType: 'video' },
+      ],
+    };
+    const certificates = [
+      { index: 0, materialId: last, upstreamAssetId: 'asset-20261130000000-Im001' },
+      {
+        index: 3,
+        materialId: video,
+        upstreamAssetId: 'asset-20261130000000-Vi001',
+        mediaType: 'video',
+      },
+    ] as const;
+    const fetcher = transport({ id: 'ark-mixed' }, {});
+    const protocol = (limits: Partial<VideoParameterSpec>) =>
+      createVideoProtocol(
+        {
+          ...route('volcengine-ark-videos', ['full'], {
+            maxImages: 2,
+            maxVideos: 2,
+            maxAudios: 0,
+            maxInputs: 4,
+            ...limits,
+          }),
+          vendor: 'volcengine',
+        },
+        'doubao-seedance-2-0',
+        fetcher,
+      );
+    for (const limits of [{ maxImages: 1 }, { maxVideos: 1 }, { maxInputs: 3 }, { maxVideos: 0 }]) {
+      await expect(
+        protocol(limits).submit(media, refs, key, signal, certificates),
+      ).resolves.toEqual({
+        state: 'rejected',
+        code: 'VIDEO_INPUT_INVALID',
+      });
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+    await expect(
+      protocol({ maxImages: 2, maxVideos: 2, maxInputs: 4 }).submit(
+        media,
+        refs,
+        key,
+        signal,
+        certificates,
+      ),
+    ).resolves.toEqual({
+      state: 'submitted',
+      upstreamTaskId: 'ark-mixed',
+    });
+    expect(body(fetcher).content).toEqual([
+      { type: 'text', text: media.prompt },
+      {
+        type: 'image_url',
+        image_url: { url: 'asset://asset-20261130000000-Im001' },
+        role: 'reference_image',
+      },
+      { type: 'image_url', image_url: { url: refs[first] }, role: 'reference_image' },
+      { type: 'video_url', video_url: { url: refs[video] }, role: 'reference_video' },
+      {
+        type: 'video_url',
+        video_url: { url: 'asset://asset-20261130000000-Vi001' },
+        role: 'reference_video',
+      },
+    ]);
+  });
+
   it('retains ordered Ark frame/media roles and polls one original task', async () => {
     const firstFrameUrl = 'https://MEDIA.fixture:443/first.png?token=fixture%2F+value';
     const fetcher = transport(

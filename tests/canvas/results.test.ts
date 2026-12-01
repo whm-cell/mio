@@ -224,3 +224,66 @@ it('resolves bound certification materials and preserves manual text without cre
     (await f.pool.query('SELECT 1 FROM mio_asset_history WHERE owner_id=$1', [f.ownerId])).rowCount,
   ).toBe(1);
 });
+
+it('binds and copies video material results only on matching video nodes', async () => {
+  const f = await canvasFixture();
+  const { firstCanvasId } = await f.project();
+  const path = 'canvases/' + firstCanvasId;
+  const groupId = randomUUID();
+  const materialId = randomUUID();
+  await f.pool.query(
+    `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,
+      upstream_scope,group_type,name,auth_status,state)
+      VALUES($1,$2,'onelink',$3,'onelink-volc-ark','aigc','Video group','not_applicable','ready')`,
+    [groupId, f.ownerId, randomUUID()],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,upstream_asset_id,asset_type,
+      name,state,registration_credential_version)
+      VALUES($1,$2,'onelink',$3,'asset-20261130000000-Copy1','video','Clip','active',1)`,
+    [materialId, f.ownerId, groupId],
+  );
+  expect(
+    (
+      await f.request(path, 'PATCH', {
+        requestId: randomUUID(),
+        baseRevision: 0,
+        document: document([node('poster', 'image'), node('clip', 'video')]),
+      })
+    ).status,
+  ).toBe(200);
+  const select = (nodeId: string) =>
+    f.request(path + '/nodes/' + nodeId + '/results', 'POST', {
+      requestId: randomUUID(),
+      expectedOutputVersion: 0,
+      materialId,
+    });
+  const mismatch = await select('poster');
+  expect(mismatch.status).toBe(400);
+  expect(await mismatch.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
+  const matching = await select('clip');
+  expect(matching.status).toBe(201);
+  const original = await matching.json();
+  const copy = async () => {
+    const receipt = await f.request(path + '/copies', 'POST', { requestId: randomUUID() });
+    expect(receipt.status).toBe(202);
+    const { operationId } = await receipt.json();
+    const operation = async () => (await f.request('canvas-operations/' + operationId)).json();
+    await expect.poll(async () => (await operation()).status, { timeout: 6000 }).toBe('succeeded');
+    const { result } = await operation();
+    return (await f.request('canvases/' + result.canvasId + '/nodes/clip/results')).json();
+  };
+  const copied = await copy();
+  expect(copied).toMatchObject({
+    currentResultId: expect.any(String),
+    outputVersion: 1,
+    batches: [{ outputs: [{ index: 0, materialId }] }],
+  });
+  expect(copied.currentResultId).not.toBe(original.currentResultId);
+  await f.pool.query("UPDATE mio_materials SET asset_type='image' WHERE id=$1", [materialId]);
+  await expect(copy()).resolves.toMatchObject({
+    currentResultId: null,
+    outputVersion: 0,
+    batches: [],
+  });
+});

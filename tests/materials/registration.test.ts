@@ -5,6 +5,7 @@ import { createMaterialHandler } from '../../src/materials/http.ts';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { createAssetStore } from '../../src/assets/store.ts';
 import { createAssetService } from '../../src/assets/service.ts';
+import { MAX_MATERIAL_VIDEO_SOURCE_BYTES } from '../../src/assets/contracts.ts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import { materialFixture, envelope } from './fixture.ts';
 import { createMaterialService } from '../../src/materials/service.ts';
@@ -18,6 +19,7 @@ const png = () =>
 async function fixture() {
   const f = await materialFixture();
   const bytes = new Map<string, Buffer>();
+  const objectSizes = new Map<string, number>();
   let gate: (() => Promise<void>) | undefined;
   const read = vi.fn(async (key: string, etag: string, size: number, signal: AbortSignal) => {
     signal.throwIfAborted();
@@ -27,15 +29,29 @@ async function fixture() {
     if (data.length !== size) throw new Error('SIZE');
     return data;
   });
+  const head = vi.fn(async (key: string) => {
+    const data = bytes.get(key);
+    if (!data) throw { statusCode: 404 };
+    return {
+      size: objectSizes.get(key) ?? data.length,
+      etag: createHash('sha256').update(data).digest('hex'),
+    };
+  });
+  const readPrefix = vi.fn(
+    async (key: string, etag: string, size: number, max: number, signal: AbortSignal) => {
+      signal.throwIfAborted();
+      const data = bytes.get(key)!;
+      if (etag !== createHash('sha256').update(data).digest('hex')) throw { statusCode: 412 };
+      expect(size).toBe(objectSizes.get(key) ?? data.length);
+      return data.subarray(0, Math.min(size - 1, max));
+    },
+  );
   const objects: AssetObjectStore = {
     uploadUrl: () => '',
     downloadUrl: () => '',
     materialUrl: (key) => `https://cos.example/${key}?sign=private`,
-    head: async (key) => {
-      const data = bytes.get(key);
-      if (!data) throw { statusCode: 404 };
-      return { size: data.length, etag: createHash('sha256').update(data).digest('hex') };
-    },
+    head,
+    readPrefix,
     readImage: read,
     copy: async () => {},
     delete: vi.fn(async () => {}),
@@ -58,14 +74,16 @@ async function fixture() {
     owner: string = f.actor.userId,
     state = 'ready',
     contentType = 'image/png',
+    objectSize?: number,
   ) => {
     data ??= await png();
     const id = randomUUID(),
       key = `mio/raw/${id}/${randomUUID()}`;
     bytes.set(key, data);
+    if (objectSize !== undefined) objectSizes.set(key, objectSize);
     await f.pool.query(
       "INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,expires_at) VALUES($1,$2,'image.png',$3,$4,$5,$6,$7,'staging-etag',now()+interval '1 day')",
-      [id, owner, contentType, data.length, `mio/staging/${id}`, key, state],
+      [id, owner, contentType, objectSize ?? data.length, `mio/staging/${id}`, key, state],
     );
     return { id, key, data };
   };
@@ -76,6 +94,8 @@ async function fixture() {
     source,
     asset,
     read,
+    readPrefix,
+    head,
     objects,
     bytes,
     gate(value: typeof gate) {
@@ -138,6 +158,147 @@ it('registers one owned ready immutable original, persists summaries but no sign
     f.transport.mock.calls.filter(([url]) => String(url).includes('Action=CreateAsset&')),
   ).toHaveLength(1);
   expect(f.objects.delete).not.toHaveBeenCalled();
+});
+
+function videoPrefix(format: 'mp4' | 'mov'): Buffer {
+  const bytes = Buffer.alloc(1024);
+  const brand = format === 'mp4' ? 'isom' : 'qt  ';
+  bytes.writeUInt32BE(20);
+  bytes.write('ftyp', 4);
+  bytes.write(brand, 8);
+  bytes.write(brand, 16);
+  return bytes;
+}
+
+it.each([
+  ['mp4', 'video/mp4'],
+  ['mov', 'video/quicktime'],
+] as const)(
+  'registers %s via its 1 KiB prefix and preserves video type in GetAsset and ListAssets',
+  async (format, mime) => {
+    const f = await fixture();
+    const group = await f.create();
+    const asset = await f.asset(
+      videoPrefix(format),
+      f.actor.userId,
+      'ready',
+      mime,
+      MAX_MATERIAL_VIDEO_SOURCE_BYTES,
+    );
+    const result = await f.service.register(f.actor, group.groupId, randomUUID(), asset.id, format);
+    expect(result).toMatchObject({
+      operation: { state: 'succeeded' },
+      material: { state: 'processing', assetType: 'video', sourceAssetId: asset.id },
+    });
+    const id = result.material!.materialId;
+    const row = await f.store.ownedMaterial(f.actor.userId, id);
+    const etag = createHash('sha256').update(asset.data).digest('hex');
+    expect(f.head.mock.calls).toEqual([[asset.key], [asset.key]]);
+    expect(f.readPrefix.mock.calls).toEqual([
+      [asset.key, etag, MAX_MATERIAL_VIDEO_SOURCE_BYTES, 1024, expect.any(AbortSignal)],
+    ]);
+    expect(f.read).not.toHaveBeenCalled();
+    expect(row.raw_snapshot).toEqual({
+      version: 1,
+      rawKey: asset.key,
+      rawEtag: etag,
+      size: MAX_MATERIAL_VIDEO_SOURCE_BYTES,
+      contentType: mime,
+    });
+    const call = f.transport.mock.calls.find(
+      ([url]) => new URL(String(url)).searchParams.get('Action') === 'CreateAsset',
+    )!;
+    expect(JSON.parse(String(call[1]?.body))).toEqual({
+      GroupId: group.upstreamId,
+      URL: `https://cos.example/${asset.key}?sign=private`,
+      AssetType: 'Video',
+      Name: format,
+    });
+    f.items.get(row.upstream_asset_id!)!.Status = 'Active';
+    await f.pool.query(
+      "UPDATE mio_materials SET asset_type='image',next_query_at=NULL WHERE id=$1",
+      [id],
+    );
+    await expect(f.service.refresh(f.actor, id)).resolves.toMatchObject({
+      materialId: id,
+      assetType: 'video',
+      state: 'active',
+    });
+    await f.pool.query("UPDATE mio_materials SET asset_type='image' WHERE id=$1", [id]);
+    f.add(group.upstreamId, 900, 'Active', 'Video');
+    f.add(group.upstreamId, 901);
+    await expect(f.service.sync(f.actor, group.groupId)).resolves.toMatchObject({ syncedCount: 3 });
+    expect((await f.service.materials(f.actor, group.groupId, 10)).items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ materialId: id, assetType: 'video' }),
+        expect.objectContaining({ name: 'Item 900', assetType: 'video', sourceAssetId: null }),
+        expect.objectContaining({ name: 'Item 901', assetType: 'image' }),
+      ]),
+    );
+    expect(f.objects.delete).not.toHaveBeenCalled();
+  },
+);
+
+it('settles a synchronous video rejection once and keeps the source asset and COS object', async () => {
+  const f = await fixture();
+  const group = await f.create();
+  const asset = await f.asset(videoPrefix('mp4'), f.actor.userId, 'ready', 'video/mp4');
+  f.override(async (action) =>
+    action === 'CreateAsset'
+      ? envelope(action, {}, 400, 'InvalidParameter.DurationTooShort')
+      : undefined,
+  );
+  const requestId = randomUUID();
+  const result = await f.service.register(f.actor, group.groupId, requestId, asset.id);
+  expect(result).toMatchObject({ operation: { state: 'failed', errorCode: 'UPSTREAM_REJECTED' } });
+  await expect(f.service.register(f.actor, group.groupId, requestId, asset.id)).resolves.toEqual(
+    result,
+  );
+  expect(
+    f.transport.mock.calls.filter(([url]) => String(url).includes('Action=CreateAsset&')),
+  ).toHaveLength(1);
+  expect(
+    (
+      await f.pool.query(
+        'SELECT m.state,m.asset_type,m.error_code,a.state AS source_state,a.raw_key FROM mio_materials m JOIN mio_assets a ON a.id=m.source_asset_id WHERE m.source_asset_id=$1',
+        [asset.id],
+      )
+    ).rows,
+  ).toEqual([
+    {
+      state: 'failed',
+      asset_type: 'video',
+      error_code: 'UPSTREAM_REJECTED',
+      source_state: 'ready',
+      raw_key: asset.key,
+    },
+  ]);
+  expect(f.objects.delete).not.toHaveBeenCalled();
+  expect(f.bytes.get(asset.key)).toEqual(asset.data);
+});
+
+it('fails video registration on a conditional read conflict or mismatched HEAD length before upstream lookup', async () => {
+  const f = await fixture();
+  const group = await f.create();
+  const asset = await f.asset(videoPrefix('mp4'), f.actor.userId, 'ready', 'video/mp4');
+  f.readPrefix.mockRejectedValueOnce({ statusCode: 412 });
+  const calls = f.transport.mock.calls.length;
+  await expect(
+    f.service.register(f.actor, group.groupId, randomUUID(), asset.id),
+  ).rejects.toMatchObject({
+    status: 409,
+    code: 'ASSET_SOURCE_CHANGED',
+  });
+  f.head.mockResolvedValueOnce({ size: asset.data.length + 1, etag: 'raw-etag' });
+  await expect(
+    f.service.register(f.actor, group.groupId, randomUUID(), asset.id),
+  ).rejects.toMatchObject({
+    status: 409,
+    code: 'ASSET_SIZE_MISMATCH',
+  });
+  expect(f.readPrefix).toHaveBeenCalledTimes(1);
+  expect(f.read).not.toHaveBeenCalled();
+  expect(f.transport).toHaveBeenCalledTimes(calls);
 });
 
 it('admits one registration before source reads, rejecting parallel requests without allocating or queueing source bytes', async () => {
@@ -420,6 +581,22 @@ it('registers via the actual Cookie/Origin JSON handler using only local asset i
   const input = { requestId: randomUUID(), assetId: asset.id };
   expect((await call(input, '')).status).toBe(401);
   expect((await call({ ...input, url: 'https://untrusted.example' })).status).toBe(400);
+  const outboundBefore = f.transport.mock.calls.length;
+  for (const [bytes, type, size, code] of [
+    [Buffer.from('corrupt'), 'video/mp4', undefined, 'MATERIAL_VIDEO_INVALID'],
+    [Buffer.from('x'), 'video/quicktime', undefined, 'MATERIAL_VIDEO_INVALID'],
+    [videoPrefix('mov'), 'video/mp4', undefined, 'MATERIAL_VIDEO_INVALID'],
+    [videoPrefix('mp4'), 'video/mp4', MAX_MATERIAL_VIDEO_SOURCE_BYTES + 1, 'ASSET_INPUT_INVALID'],
+    [videoPrefix('mp4'), 'audio/mp4', undefined, 'ASSET_INPUT_INVALID'],
+    [videoPrefix('mp4'), 'video/webm', undefined, 'ASSET_INPUT_INVALID'],
+  ] as const) {
+    const invalid = await f.asset(bytes, f.actor.userId, 'ready', type, size);
+    const denied = await call({ requestId: randomUUID(), assetId: invalid.id });
+    expect(denied.status).toBe(400);
+    expect(await denied.json()).toMatchObject({ error: { code } });
+  }
+  expect(f.transport).toHaveBeenCalledTimes(outboundBefore);
+  expect(f.read).not.toHaveBeenCalled();
   const response = await call(input);
   expect(response.status, await response.clone().text()).toBe(201);
   expect(await response.json()).toMatchObject({
@@ -525,7 +702,7 @@ it('checks same-request operation inside the group lock before busy/revision adm
       await f.store.ownedGroup(f.actor.userId, group.groupId),
       asset.id,
       '',
-      material.raw_snapshot,
+      { ...material.raw_snapshot, assetType: 'image' },
       await f.provider.snapshotAccount(f.actor.userId),
     );
     expect(fresh).toBe(false);

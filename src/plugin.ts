@@ -1006,6 +1006,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             handler: videoHandler,
           }),
         );
+        ctx.effect(() =>
+          ctx.webServer.register({
+            kind: 'prefix',
+            path: '/api/v1/generations/videos',
+            handler: videoHandler,
+          }),
+        );
       } catch (error) {
         try {
           await closeMioResources(
@@ -1234,7 +1241,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             { userId: ownerId, sessionId: 'drama-binding' },
             materialId,
           );
-          if (material.state !== 'active')
+          if (material.state !== 'active' || material.assetType !== 'image')
             throw new DramaError(HTTP_STATUS.CONFLICT, 'MATERIAL_NOT_ACTIVE');
         },
       );

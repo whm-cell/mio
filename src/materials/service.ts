@@ -7,10 +7,13 @@ import type {
   OperationView,
   MaterialPrincipal,
   MaterialUpstream,
+  MaterialSourceSnapshot,
   OperationRow,
 } from './contracts.ts';
 import type { MaterialStore, MaterialCursor } from './store.ts';
 import { AssetError } from '../assets/contracts.ts';
+import type { MaterialSource } from '../assets/contracts.ts';
+import { matchesVideoInputFormat } from '../generations/video/input-format.ts';
 import type { createAssetService } from '../assets/service.ts';
 import { decodeMaterialImage } from './decode.ts';
 import { ProviderError } from '../providers/contracts.ts';
@@ -85,6 +88,26 @@ async function upstreamExists(get: () => Promise<unknown>): Promise<boolean> {
       return false;
     throw error;
   }
+}
+
+async function registrationSource(
+  source: MaterialSource,
+  signal: AbortSignal,
+): Promise<MaterialSourceSnapshot> {
+  const identity = {
+    version: 1 as const,
+    rawKey: source.rawKey,
+    rawEtag: source.rawEtag,
+    size: source.size,
+    contentType: source.contentType,
+  };
+  if ('prefix' in source) {
+    if (!matchesVideoInputFormat(source.prefix, source.contentType))
+      throw new MaterialError(HTTP_STATUS.BAD_REQUEST, 'MATERIAL_VIDEO_INVALID');
+    return { ...identity, assetType: 'video' };
+  }
+  const dimensions = await decodeMaterialImage(source.data, source.contentType, signal);
+  return { ...identity, assetType: 'image', sha256: source.sourceDigest, ...dimensions };
 }
 
 /** Each admitted operation submits at most one remote mutation. */
@@ -310,24 +333,11 @@ export function createMaterialService(
             throw new MaterialError(409, 'MATERIAL_GROUP_NOT_READY');
           const snapshot = await credentials.snapshotAccount(owner);
           const source = await assets.readMaterialSource(owner, assetId, stop.signal);
-          const dimensions = await decodeMaterialImage(
-            source.data,
-            source.contentType,
-            stop.signal,
-          );
+          const frozen = await registrationSource(source, stop.signal);
           const key = credentials.openAccountSnapshot(owner, snapshot);
           await upstream.getGroup(key, group.upstream_group_id!, stop.signal);
           const url = await assets.materialUrl(owner, source, stop.signal);
           stop.signal.throwIfAborted();
-          const frozen = {
-            version: 1 as const,
-            rawKey: source.rawKey,
-            rawEtag: source.rawEtag,
-            size: source.size,
-            contentType: source.contentType,
-            sha256: source.sourceDigest,
-            ...dimensions,
-          };
           const { operation: op, fresh } = await store.beginRegister(
             owner,
             requestId,
@@ -349,6 +359,7 @@ export function createMaterialService(
               key,
               group.upstream_group_id!,
               url,
+              frozen.assetType,
               name,
               stop.signal,
             );

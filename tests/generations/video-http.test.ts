@@ -191,6 +191,8 @@ type VideoHttpDatabase = Awaited<ReturnType<typeof authDatabase>>;
 interface AssetHttpFixtureOptions {
   withExecutor?: boolean;
   withCertifiedMaterial?: boolean;
+  certifiedMaterialType?: 'image' | 'video';
+  workbenchPath?: boolean;
   beforeGetMaterial?: () => Promise<void>;
   providerModelIds?: readonly string[];
   realOutput?: Buffer<ArrayBuffer>;
@@ -233,6 +235,8 @@ async function startAssetHttpFixture(
   {
     withExecutor = false,
     withCertifiedMaterial = false,
+    certifiedMaterialType = 'image',
+    workbenchPath = false,
     beforeGetMaterial,
     providerModelIds,
     realOutput,
@@ -494,8 +498,8 @@ async function startAssetHttpFixture(
     await pool.query(
       `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,upstream_asset_id,asset_type,
         name,state,upstream_status,registration_credential_version)
-        VALUES($1,$2,'onelink',$3,$4,'image','material','active','Active',1)`,
-      [materialId, actor.userId, groupId, upstreamAssetId],
+        VALUES($1,$2,'onelink',$3,$4,$5,'material','active','Active',1)`,
+      [materialId, actor.userId, groupId, upstreamAssetId, certifiedMaterialType],
     );
     const materialUpstream = createMaterialUpstream(async (url) => {
       const action = new URL(String(url)).searchParams.get('Action')!;
@@ -511,7 +515,7 @@ async function startAssetHttpFixture(
         Result: {
           Id: upstreamAssetId,
           GroupId: upstreamGroupId,
-          AssetType: 'Image',
+          AssetType: certifiedMaterialType === 'video' ? 'Video' : 'Image',
           Status: materialStatus,
           Name: 'material',
         },
@@ -573,12 +577,13 @@ async function startAssetHttpFixture(
     expectedCapabilitiesVersion: capabilitiesVersion,
     parameters: { mode: 'full', prompt: 'ordered references', references },
   });
+  const createPath = workbenchPath ? new URL('/api/v1/generations/videos', endpoint) : endpoint;
   const postRequest = (
     body: Omit<VideoCreateRequest, 'parameters'> & { parameters: PublicVideoParameters },
     session = 'fixture',
     signal?: AbortSignal,
   ) =>
-    fetch(endpoint, {
+    fetch(createPath, {
       method: 'POST',
       headers: { origin, 'content-type': 'application/json', cookie: `session=${session}` },
       body: JSON.stringify(body),
@@ -591,6 +596,7 @@ async function startAssetHttpFixture(
     provider,
     modelRef,
     materialId,
+    materials,
     upstreamAssetId,
     materialLookups,
     setMaterialStatus: (status: string) => {
@@ -790,6 +796,73 @@ it.each(['mp4', 'attached-cover', 'truncated-mp4', 'corrupt-mp4', 'mov', '3gp'] 
     }
   },
 );
+
+it('attaches a video certification through the generations HTTP path, counts it as video and freezes the in-flight hold', async () => {
+  const f = await assetHttpFixture({
+    withCertifiedMaterial: true,
+    certifiedMaterialType: 'video',
+    workbenchPath: true,
+  });
+  try {
+    const ordinary = f.request([]);
+    const material = { materialId: f.materialId };
+    const duplicateVideo = await f.postRequest({
+      ...ordinary,
+      parameters: { ...ordinary.parameters, references: [material, material] },
+    });
+    expect(duplicateVideo.status).toBe(400);
+    expect(await duplicateVideo.json()).toMatchObject({ error: { code: 'VIDEO_INPUT_INVALID' } });
+    expect((await f.pool.query('SELECT 1 FROM mio_material_references')).rowCount).toBe(0);
+    const request = { ...ordinary, parameters: { ...ordinary.parameters, references: [material] } };
+    const accepted = await f.postRequest(request);
+    expect(accepted.status, await accepted.clone().text()).toBe(202);
+    const job: VideoJobView = await accepted.json();
+    expect(job.effectiveParameters.references).toEqual([material]);
+    expect(JSON.stringify(job)).not.toContain(f.upstreamAssetId);
+    expect(
+      (
+        await f.pool.query(
+          'SELECT material_id,input_index,asset_type,state,video_job_id FROM mio_material_references',
+        )
+      ).rows,
+    ).toEqual([
+      {
+        material_id: f.materialId,
+        input_index: 0,
+        asset_type: 'video',
+        state: 'attached',
+        video_job_id: job.id,
+      },
+    ]);
+    await expect(
+      f.materials!.remove(actor, 'material', f.materialId, randomUUID(), 1, 'local'),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'RESOURCE_IN_USE',
+    });
+    expect((await f.postRequest(request)).status).toBe(200);
+    const row = await f.runNext();
+    expect(row.command.certifiedImages).toEqual([
+      {
+        index: 0,
+        materialId: f.materialId,
+        upstreamAssetId: f.upstreamAssetId,
+        mediaType: 'video',
+      },
+    ]);
+    expect(JSON.parse(String(f.upstream.mock.calls[0]![1]?.body)).content).toEqual([
+      { type: 'text', text: ordinary.parameters.prompt },
+      {
+        type: 'video_url',
+        video_url: { url: 'asset://' + f.upstreamAssetId },
+        role: 'reference_video',
+      },
+    ]);
+    expect(f.objects.readPrefix).not.toHaveBeenCalled();
+  } finally {
+    await f.close();
+  }
+});
 
 it('verifies public certified material live, attaches it atomically and preserves reference audio in output history', async () => {
   const f = await assetHttpFixture({ withCertifiedMaterial: true });

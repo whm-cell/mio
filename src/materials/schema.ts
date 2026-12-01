@@ -23,6 +23,27 @@ INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
     ON a.id=m.source_asset_id AND a.owner_id=m.owner_id WHERE m.state<>'deleted' ON CONFLICT DO NOTHING;
 `;
 
+const materialTypes = "asset_type IN ('image','video')";
+const materialTypePredicate = "(asset_type = ANY (ARRAY['image'::text, 'video'::text]))";
+
+/** Existing references were all images under the previous constraint. */
+export const materialVideoSchemaSQL = `
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid='mio_materials'::regclass AND conname='mio_materials_asset_type_check'
+      AND contype='c' AND pg_get_expr(conbin,conrelid)=$predicate$(asset_type = 'image'::text)$predicate$
+  ) THEN
+    ALTER TABLE mio_materials
+      DROP CONSTRAINT mio_materials_asset_type_check,
+      ADD CONSTRAINT mio_materials_asset_type_check CHECK(${materialTypes});
+  END IF;
+END $$;
+ALTER TABLE mio_material_references
+  ADD COLUMN IF NOT EXISTS asset_type text NOT NULL DEFAULT 'image' CHECK(${materialTypes});
+`;
+
 export const materialSchemaSQL = `
 CREATE TABLE IF NOT EXISTS mio_material_groups (
  id uuid PRIMARY KEY, owner_id text NOT NULL, provider_type text NOT NULL CHECK(provider_type='onelink'),
@@ -46,7 +67,7 @@ DROP INDEX IF EXISTS mio_material_groups_owner_page;
 CREATE TABLE IF NOT EXISTS mio_materials (
  id uuid PRIMARY KEY, owner_id text NOT NULL, provider_type text NOT NULL CHECK(provider_type='onelink'),
  group_id uuid NOT NULL, source_asset_id uuid REFERENCES mio_assets(id), upstream_asset_id text,
- asset_type text NOT NULL CHECK(asset_type='image'), name text NOT NULL CHECK(char_length(name)<=100),
+ asset_type text NOT NULL CHECK(${materialTypes}), name text NOT NULL CHECK(char_length(name)<=100),
  state text NOT NULL CHECK(state IN ('registering','processing','active','rejected','unknown','deleting','deleted','failed')),
  upstream_status text, raw_snapshot jsonb NOT NULL DEFAULT '{}' CHECK(jsonb_typeof(raw_snapshot)='object' AND octet_length(raw_snapshot::text)<=4096),
  registration_credential_version integer NOT NULL CHECK(registration_credential_version>0),
@@ -79,6 +100,7 @@ CREATE TABLE IF NOT EXISTS mio_material_references (
  owner_id text NOT NULL,request_id uuid NOT NULL,input_index integer NOT NULL CHECK(input_index BETWEEN 0 AND 15),
  material_id uuid NOT NULL,group_id uuid NOT NULL,provider_config_id uuid NOT NULL,
  upstream_asset_id text NOT NULL,upstream_group_id text NOT NULL,source_asset_id uuid,video_job_id uuid,
+ asset_type text NOT NULL DEFAULT 'image' CHECK(${materialTypes}),
  state text NOT NULL DEFAULT 'reserved' CHECK(state IN ('reserved','attached','released')),
  created_at timestamptz NOT NULL DEFAULT now(),
  PRIMARY KEY(owner_id,request_id,input_index),
@@ -116,8 +138,35 @@ export async function checkMaterialSchema(pool: Pick<Pool, 'query'>): Promise<vo
     'SELECT id,owner_id,request_id,kind,target_group_id,target_material_id,input_hash,state,provider_config_id,credential_version,protocol_snapshot,upstream_request_id,attempt,lease_id,lease_until,next_query_at,result_local_id,error_code,created_at,updated_at FROM mio_material_operations LIMIT 0',
   );
   await pool.query(
-    'SELECT owner_id,request_id,input_index,material_id,group_id,provider_config_id,upstream_asset_id,upstream_group_id,source_asset_id,video_job_id,state,created_at FROM mio_material_references LIMIT 0',
+    'SELECT owner_id,request_id,input_index,material_id,group_id,provider_config_id,upstream_asset_id,upstream_group_id,source_asset_id,video_job_id,state,created_at,asset_type FROM mio_material_references LIMIT 0',
   );
+  const types = await pool.query<{
+    relname: string;
+    conname: string;
+    convalidated: boolean;
+    attnotnull: boolean;
+    predicate: string;
+  }>(`
+    SELECT t.relname,c.conname,c.convalidated,a.attnotnull,pg_get_expr(c.conbin,c.conrelid) AS predicate
+    FROM pg_constraint c JOIN pg_class t ON t.oid=c.conrelid
+    JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=ANY(c.conkey)
+    WHERE c.conrelid IN ('mio_materials'::regclass,'mio_material_references'::regclass)
+      AND c.contype='c' AND a.attname='asset_type'
+  `);
+  if (
+    types.rowCount !== 2 ||
+    !['mio_materials', 'mio_material_references'].every((table) =>
+      types.rows.some(
+        (row) =>
+          row.relname === table &&
+          row.conname === table + '_asset_type_check' &&
+          row.convalidated &&
+          row.attnotnull &&
+          row.predicate === materialTypePredicate,
+      ),
+    )
+  )
+    throw new Error('MATERIAL_SCHEMA: image/video asset type constraints required');
   for (const [table, name, idColumn] of [
     ['mio_material_groups', 'mio_material_groups_upstream_unique', 'upstream_group_id'],
     ['mio_materials', 'mio_materials_upstream_unique', 'upstream_asset_id'],

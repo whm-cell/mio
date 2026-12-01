@@ -186,6 +186,7 @@ it('reserves one observation across two shots and takes over the exact input in 
     const second = f.request();
     await expect(f.native.admissionForBusiness(owner, modelRef, version, 'full')).resolves.toEqual({
       certifiedImages: true,
+      certifiedVideos: true,
       referenceAudio: true,
     });
     await expect(f.native.preflightForBusiness(other, [first])).rejects.toMatchObject({
@@ -217,6 +218,7 @@ it('reserves one observation across two shots and takes over the exact input in 
         index: 0,
         materialId: f.materialId,
         upstreamAssetId: upstreamAsset,
+        mediaType: 'image',
       },
     ]);
     expect(claim.command.providerPrompt).toBe(first.providerPrompt);

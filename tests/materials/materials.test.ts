@@ -1074,6 +1074,7 @@ it('rolls back the entire sync if a lease expires during entity writes, includin
           groupId: group.upstreamId,
           name: 'Late',
           status: 'Active',
+          assetType: 'image',
         },
       ],
       null,

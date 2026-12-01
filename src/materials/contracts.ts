@@ -7,6 +7,7 @@ export interface MaterialPrincipal {
 }
 type GroupType = 'real' | 'aigc';
 type GroupState = 'creating' | 'ready' | 'unknown' | 'deleting' | 'deleted' | 'failed';
+export type MaterialAssetType = 'image' | 'video';
 type MaterialState =
   | 'registering'
   | 'processing'
@@ -51,7 +52,7 @@ export interface MaterialRow {
   group_id: string;
   source_asset_id: string | null;
   upstream_asset_id: string | null;
-  asset_type: 'image';
+  asset_type: MaterialAssetType;
   name: string;
   state: MaterialState;
   upstream_status: string | null;
@@ -109,7 +110,7 @@ export interface MaterialView {
   materialId: string;
   groupId: string;
   sourceAssetId: string | null;
-  assetType: 'image';
+  assetType: MaterialAssetType;
   name: string;
   state: MaterialState;
   revision: number;
@@ -125,23 +126,29 @@ export interface OperationView {
   errorCode: string | null;
   pollAfterMs: number;
 }
-export interface MaterialSourceSnapshot {
+export type MaterialSourceSnapshot = {
   version: 1;
   rawKey: string;
   rawEtag: string;
   size: number;
   contentType: string;
-  sha256: string;
-  width: number;
-  height: number;
-  pages: number;
-  totalPixels: number;
-}
+} & (
+  | { assetType: 'video' }
+  | {
+      assetType: 'image';
+      sha256: string;
+      width: number;
+      height: number;
+      pages: number;
+      totalPixels: number;
+    }
+);
 export interface UpstreamMaterial {
   id: string;
   groupId: string;
   name: string;
   status: string;
+  assetType: MaterialAssetType;
 }
 export interface MaterialUpstream {
   createGroup(
@@ -153,6 +160,7 @@ export interface MaterialUpstream {
     key: string,
     groupId: string,
     url: string,
+    assetType: MaterialAssetType,
     name: string,
     signal: AbortSignal,
   ): Promise<{ id: string; requestId: string | null }>;

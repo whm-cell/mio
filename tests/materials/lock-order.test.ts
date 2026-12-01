@@ -32,6 +32,7 @@ async function registering(f: MaterialFixture) {
     rawEtag: 'etag',
     size: 1,
     contentType: 'image/png',
+    assetType: 'image' as const,
     sha256: 'a'.repeat(64),
     width: 300,
     height: 300,

@@ -290,10 +290,20 @@ export class MaterialStore {
         return { operation: old, fresh: false };
       }
       const id = createId();
+      const { assetType, ...rawSnapshot } = source;
       await client.query(
         `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,source_asset_id,asset_type,name,state,raw_snapshot,registration_credential_version)
-        VALUES($1,$2,'onelink',$3,$4,'image',$5,'registering',$6,$7)`,
-        [id, owner, current.id, assetId, name, source, credential.credentialVersion],
+        VALUES($1,$2,'onelink',$3,$4,$5,$6,'registering',$7,$8)`,
+        [
+          id,
+          owner,
+          current.id,
+          assetId,
+          assetType,
+          name,
+          rawSnapshot,
+          credential.credentialVersion,
+        ],
       );
       await handoffAssetBootstrap(client, owner, [assetId]);
       await this.claimGroupLease(client, owner, current.id, lease, 75);
@@ -576,6 +586,7 @@ export class MaterialStore {
         return {
           id: createId(),
           upstream_id: item.id,
+          asset_type: item.assetType,
           name: item.name,
           state: observation.state,
           upstream_status: item.status,
@@ -588,9 +599,9 @@ export class MaterialStore {
         await client.query(
           `WITH page AS MATERIALIZED (
              SELECT * FROM jsonb_to_recordset($3::jsonb)
-             AS item(id uuid, upstream_id text, name text, state text, upstream_status text, error_code text)
+             AS item(id uuid, upstream_id text, asset_type text, name text, state text, upstream_status text, error_code text)
            ), updated AS (
-             UPDATE mio_materials m SET name=p.name,state=p.state,upstream_status=p.upstream_status,
+             UPDATE mio_materials m SET asset_type=p.asset_type,name=p.name,state=p.state,upstream_status=p.upstream_status,
                last_synced_at=now(),revision=m.revision+1,error_code=p.error_code,updated_at=now()
              FROM page p
              WHERE m.owner_id=$1 AND m.group_id=$2 AND m.provider_type='onelink'
@@ -602,7 +613,7 @@ export class MaterialStore {
            )
            INSERT INTO mio_materials(id,owner_id,provider_type,group_id,upstream_asset_id,asset_type,
              name,state,upstream_status,registration_credential_version,last_synced_at,error_code)
-           SELECT p.id,$1,'onelink',$2,p.upstream_id,'image',p.name,p.state,p.upstream_status,$4,now(),p.error_code
+           SELECT p.id,$1,'onelink',$2,p.upstream_id,p.asset_type,p.name,p.state,p.upstream_status,$4,now(),p.error_code
            FROM page p WHERE NOT EXISTS (
              SELECT 1 FROM mio_materials m
              WHERE m.owner_id=$1 AND m.group_id=$2 AND m.provider_type='onelink' AND m.upstream_asset_id=p.upstream_id
@@ -923,7 +934,7 @@ export class MaterialStore {
         : { state: 'deleted', errorCode: 'UPSTREAM_RESOURCE_NOT_FOUND' };
       const saved = (
         await client.query<MaterialRow>(
-          `UPDATE mio_materials SET state=$3,name=$4,upstream_status=$5,error_code=$6,last_synced_at=now(),revision=revision+1,
+          `UPDATE mio_materials SET state=$3,name=$4,upstream_status=$5,error_code=$6,asset_type=$7,last_synced_at=now(),revision=revision+1,
         deleted_at=CASE WHEN $3='deleted' THEN now() ELSE deleted_at END,updated_at=now() WHERE owner_id=$1 AND id=$2 RETURNING *`,
           [
             owner,
@@ -932,6 +943,7 @@ export class MaterialStore {
             item?.name ?? row.name,
             item?.status ?? null,
             observation.errorCode,
+            item?.assetType ?? row.asset_type,
           ],
         )
       ).rows[0]!;
@@ -1021,7 +1033,7 @@ export class MaterialStore {
           const saved =
             current.kind === 'register_material'
               ? await client.query(
-                  "UPDATE mio_materials SET state=$5,upstream_asset_id=$3,upstream_status=$6,last_synced_at=now(),error_code=$7,next_query_at=now()+interval '4 seconds',revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='unknown' AND upstream_asset_id IS NULL AND group_id=$4",
+                  "UPDATE mio_materials SET state=$5,upstream_asset_id=$3,upstream_status=$6,last_synced_at=now(),error_code=$7,asset_type=$8,next_query_at=now()+interval '4 seconds',revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='unknown' AND upstream_asset_id IS NULL AND group_id=$4",
                   [
                     owner,
                     id,
@@ -1030,6 +1042,7 @@ export class MaterialStore {
                     observation!.state,
                     material!.status,
                     observation!.errorCode,
+                    material!.assetType,
                   ],
                 )
               : current.kind === 'create_group'

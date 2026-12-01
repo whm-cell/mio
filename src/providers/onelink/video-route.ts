@@ -282,7 +282,7 @@ export function videoRouteRuntimeAvailable(route: VideoRouteConfig): boolean {
   );
 }
 
-/** Certified images and dialogue tracks share Seedance's full reference content. */
+/** Certified media and dialogue tracks share Seedance's full reference content. */
 export function videoBusinessCapabilities(route: VideoRouteConfig, model: string, mode: VideoMode) {
   const { parameters, supportedModes } = route.paramSpec;
   const fullSeedance =
@@ -295,6 +295,7 @@ export function videoBusinessCapabilities(route: VideoRouteConfig, model: string
     parameters.maxInputs > 0;
   return {
     certifiedImages: fullSeedance && parameters.maxImages > 0,
+    certifiedVideos: fullSeedance && parameters.maxVideos > 0,
     referenceAudio: fullSeedance && parameters.maxAudios > 0 && parameters.generateAudio,
   };
 }
@@ -321,7 +322,11 @@ export function videoCapabilityModes(
   route: VideoRouteConfig,
   supported: boolean,
   modelId: string,
-): { mode: VideoMode; supported: boolean; parameters: { certifiedImages: boolean } }[];
+): {
+  mode: VideoMode;
+  supported: boolean;
+  parameters: { certifiedImages: boolean; certifiedVideos: boolean };
+}[];
 export function videoCapabilityModes(
   route: VideoRouteConfig,
   supported: boolean,
@@ -329,13 +334,21 @@ export function videoCapabilityModes(
 ) {
   const modes = catalogVideoModes(route, supported);
   if (modelId === undefined) return modes;
-  return modes.map((mode) => ({
-    ...mode,
-    parameters: {
-      ...mode.parameters,
-      certifiedImages: videoBusinessCapabilities(route, modelId, mode.mode).certifiedImages,
-    },
-  }));
+  return modes.map((mode) => {
+    const { certifiedImages, certifiedVideos } = videoBusinessCapabilities(
+      route,
+      modelId,
+      mode.mode,
+    );
+    return {
+      ...mode,
+      parameters: {
+        ...mode.parameters,
+        certifiedImages,
+        certifiedVideos: mode.supported && certifiedVideos,
+      },
+    };
+  });
 }
 
 /** Only validation of a frozen submit command supplies the encoder default. */

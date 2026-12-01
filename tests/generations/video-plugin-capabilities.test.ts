@@ -10,6 +10,7 @@ import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import * as Auth from '../../src/auth/service.ts';
 import type { Authentication } from '../../src/auth/service.ts';
 import { computeSchemaSQL } from '../../src/compute/schema.ts';
+import { dramaSchemaSQL } from '../../src/drama/schema.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
 import type { VideoCapabilitiesView } from '../../src/generations/video/contracts.ts';
 import * as MaterialsUpstream from '../../src/integrations/onelink/materials.ts';
@@ -22,7 +23,7 @@ import { authDatabase } from '../support/auth-database.ts';
 import { kernelRuntime, ScriptedModel } from '../support/kernel-runtime.ts';
 import { withLocalTestBroker } from '../support/local-broker-fixture.ts';
 
-it('advertises certified images only when the full plugin mounts materials and the mode supports them', async () => {
+it('mounts generation paths, gates material capabilities and enforces the drama portrait type through the plugin', async () => {
   await withLocalTestBroker(async (broker) => {
     const database = await authDatabase();
     const pool = new Pool({ connectionString: database.url });
@@ -42,6 +43,7 @@ it('advertises certified images only when the full plugin mounts materials and t
         generationSchemaSQL,
         providerSchemaSQL,
         materialSchemaSQL,
+        dramaSchemaSQL,
       ])
         await pool.query(sql);
       const routes = await createProviderStore(config);
@@ -61,6 +63,26 @@ it('advertises certified images only when the full plugin mounts materials and t
       } finally {
         await provider.close();
       }
+
+      const groupId = randomUUID();
+      const imageId = randomUUID();
+      const videoId = randomUUID();
+      await pool.query(
+        `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,
+          upstream_group_id,group_type,name,auth_status,state)
+          VALUES($1,$2,'onelink',$3,'onelink-volc-ark','group-20261130000000-Plgin','aigc','group','not_applicable','ready')`,
+        [groupId, actor.userId, randomUUID()],
+      );
+      for (const [id, type] of [
+        [imageId, 'image'],
+        [videoId, 'video'],
+      ])
+        await pool.query(
+          `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,asset_type,
+            name,state,registration_credential_version)
+            VALUES($1,$2,'onelink',$3,$4,$4,'active',1)`,
+          [id, actor.userId, groupId, type],
+        );
 
       const outbound = vi
         .fn<typeof fetch>()
@@ -125,8 +147,67 @@ it('advertises certified images only when the full plugin mounts materials and t
               expect.objectContaining({ mode: 'text_to_video' }),
             ]),
           );
+          const capabilityPath = `${origin}/api/v1/generations/videos/capabilities`;
+          const headers = { cookie: 'session=fixture' };
+          const alias = await fetch(capabilityPath + '?modelRef=' + encodeURIComponent(modelRef), {
+            headers,
+          });
+          expect(alias.status).toBe(200);
+          expect(await alias.json()).toEqual(view);
+          expect((await fetch(capabilityPath, { headers })).status).toBe(400);
+          expect((await fetch(capabilityPath + '?modelRef=a&modelRef=b', { headers })).status).toBe(
+            400,
+          );
+          const post = (path: string, body: unknown) =>
+            fetch(origin + path, {
+              method: 'POST',
+              headers: { ...headers, origin, 'content-type': 'application/json' },
+              body: JSON.stringify(body),
+            });
+          if (materials) {
+            const rejected = await post('/api/v1/generations/videos', {
+              requestId: randomUUID(),
+              modelRef,
+              expectedCapabilitiesVersion: view.capabilitiesVersion,
+              parameters: {
+                mode: 'full',
+                prompt: 'fixture',
+                references: [{ materialId: randomUUID() }],
+              },
+            });
+            expect(rejected.status, await rejected.clone().text()).toBe(404);
+            expect(await rejected.json()).toMatchObject({ error: { code: 'MATERIAL_NOT_FOUND' } });
+            const project = await post('/api/v1/drama-projects', {
+              requestId: randomUUID(),
+              name: 'fixture',
+              aspectRatio: '16:9',
+              creationMode: 'dialogue',
+              visualStyle: '水墨',
+            });
+            expect(project.status, await project.clone().text()).toBe(201);
+            const subjectPath = '/api/v1/drama-projects/' + (await project.json()).id + '/subjects';
+            const subject = (materialId: string) =>
+              post(subjectPath, {
+                requestId: randomUUID(),
+                kind: 'character',
+                name: 'portrait',
+                materialId,
+              });
+            const denied = await subject(videoId);
+            expect(denied.status).toBe(409);
+            expect(await denied.json()).toMatchObject({ error: { code: 'MATERIAL_NOT_ACTIVE' } });
+            const allowed = await subject(imageId);
+            expect(allowed.status).toBe(201);
+            expect(await allowed.json()).toMatchObject({ materialId: imageId });
+          }
           return Object.fromEntries(
-            view.modes.map(({ mode, parameters }) => [mode, parameters?.certifiedImages]),
+            view.modes.map(({ mode, parameters }) => [
+              mode,
+              {
+                certifiedImages: parameters?.certifiedImages,
+                certifiedVideos: parameters?.certifiedVideos,
+              },
+            ]),
           );
         } finally {
           await plugin.dispose();
@@ -136,9 +217,15 @@ it('advertises certified images only when the full plugin mounts materials and t
       const withMaterials = await modes(true);
       expect(Object.keys(withoutMaterials)).toEqual(Object.keys(withMaterials));
       expect(Object.values(withoutMaterials)).toEqual(
-        Object.keys(withoutMaterials).map(() => false),
+        Object.keys(withoutMaterials).map(() => ({
+          certifiedImages: false,
+          certifiedVideos: false,
+        })),
       );
-      expect(withMaterials).toMatchObject({ full: true, text_to_video: false });
+      expect(withMaterials).toMatchObject({
+        full: { certifiedImages: true, certifiedVideos: true },
+        text_to_video: { certifiedImages: false, certifiedVideos: false },
+      });
       expect(outbound).not.toHaveBeenCalled();
     } finally {
       await ctx.fiber.dispose();

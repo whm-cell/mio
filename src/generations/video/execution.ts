@@ -1,6 +1,6 @@
 import { epochMs } from '@mio/foundation/time';
 import type { AccountCredentialSnapshot, VideoRouteConfig } from '../../providers/contracts.ts';
-import type { CertifiedVideoImage, VideoBusinessHistory } from './business.ts';
+import type { CertifiedVideoMaterial, VideoBusinessHistory } from './business.ts';
 import type {
   VideoAssetReference,
   VideoCreateRequest,
@@ -13,7 +13,8 @@ export interface VideoJobCommand {
   inputSnapshot: VideoAssetReference[];
   inputObjects?: Record<string, { key: string; etag: string }>;
   providerPrompt?: string;
-  certifiedImages?: readonly CertifiedVideoImage[];
+  // Retain the historical command key. Slots without mediaType represent images.
+  certifiedImages?: readonly CertifiedVideoMaterial[];
   history?: VideoBusinessHistory;
   source?: 'workbench';
 }
@@ -148,7 +149,7 @@ export interface VideoProtocol {
     refs: Record<string, string>,
     key: string,
     signal: AbortSignal,
-    certifiedImages?: readonly CertifiedVideoImage[],
+    certifiedImages?: readonly CertifiedVideoMaterial[],
   ): Promise<VideoSubmitResult>;
   query(id: string, key: string, signal: AbortSignal): Promise<VideoQueryResult>;
 }

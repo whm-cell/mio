@@ -14,15 +14,12 @@ import type { VideoGenerationStore } from './store.ts';
 import { GenerationError } from '../errors.ts';
 import { videoRequestHash } from './contracts.ts';
 import { defaultVideoGenerateAudio } from './driver-capabilities.ts';
-import {
-  validateVideoParameters,
-  videoBusinessCapabilities,
-} from '../../providers/onelink/video-route.ts';
+import { videoBusinessCapabilities } from '../../providers/onelink/video-route.ts';
 import {
   businessVideoReservations,
   decodeBusinessVideo,
-  requireBusinessVideoParameters,
-  withCertifiedVideoImages,
+  matchVideoMaterialSlots,
+  requireVideoParameters,
 } from './business.ts';
 import type {
   DecodedBusinessVideo,
@@ -98,11 +95,12 @@ function inputSnapshot(request: VideoCreateRequest): VideoJobCommand['inputSnaps
   return inputs;
 }
 
-function videoMaterialImages(references: readonly VideoMaterialReference[]) {
+function videoMaterialSlots(references: readonly VideoMaterialReference[]) {
   return references.map(({ index, material }) => ({
     index,
     materialId: material.materialId,
     upstreamAssetId: material.upstreamAssetId,
+    mediaType: material.assetType,
   }));
 }
 
@@ -189,6 +187,7 @@ export function createVideoGenerationService(
           parameters: {
             ...mode.parameters,
             certifiedImages: mode.parameters?.certifiedImages === true && Boolean(materials),
+            certifiedVideos: mode.parameters?.certifiedVideos === true && Boolean(materials),
           },
         })),
       };
@@ -270,31 +269,6 @@ export function createVideoGenerationService(
         throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_MATERIAL_MODE_UNSUPPORTED');
       throw error;
     }
-    if (business) requireBusinessVideoParameters(business.input, snapshot);
-    else {
-      const parameters = certifiedSlots?.length
-        ? withCertifiedVideoImages(request.parameters, certifiedSlots)
-        : request.parameters;
-      if (
-        certifiedSlots?.length &&
-        !videoBusinessCapabilities(snapshot.route, snapshot.modelId, parameters.mode)
-          .certifiedImages
-      )
-        throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_MATERIAL_MODE_UNSUPPORTED');
-      if (!validateVideoParameters(parameters, snapshot.route))
-        throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
-    }
-    const effective = { ...request.parameters };
-    if (effective.watermark === undefined && snapshot.route.paramSpec.parameters?.watermark)
-      effective.watermark = snapshot.defaultVideoWatermark;
-    const audioDefault = defaultVideoGenerateAudio(snapshot.route.driver, snapshot.modelId);
-    if (effective.generateAudio === undefined && audioDefault !== undefined)
-      effective.generateAudio = audioDefault;
-    const command: VideoJobCommand = {
-      request: { ...request, parameters: effective },
-      inputSnapshot: inputSnapshot(request),
-      ...(workbench === undefined ? {} : { source: workbench.source }),
-    };
     let attached: VideoMaterialReference[] | undefined;
     if (certifiedSlots?.length) {
       if (!materials)
@@ -326,24 +300,46 @@ export function createVideoGenerationService(
       }
       signal.throwIfAborted();
       const byId = new Map(observed.map((material) => [material.materialId, material]));
-      attached = certifiedSlots.map(({ index, materialId }) => ({
-        index,
-        material: byId.get(materialId)!,
-      }));
+      attached = matchVideoMaterialSlots(certifiedSlots, byId);
     }
+
+    const references = business
+      ? businessVideoReservations([business.input], business.preflight)
+      : (attached ?? []);
+    if (
+      business &&
+      references.some(({ material }) => material.providerConfigId !== snapshot.providerConfigId)
+    )
+      throw new GenerationError(
+        HTTP_STATUS.SERVICE_UNAVAILABLE,
+        'MATERIAL_VERIFICATION_UNAVAILABLE',
+      );
+    const frozenMaterials = videoMaterialSlots(references);
+    requireVideoParameters(
+      business
+        ? { ...request.parameters, prompt: business.input.providerPrompt }
+        : request.parameters,
+      snapshot.route,
+      snapshot.modelId,
+      frozenMaterials,
+    );
+
+    const effective = { ...request.parameters };
+    if (effective.watermark === undefined && snapshot.route.paramSpec.parameters?.watermark)
+      effective.watermark = snapshot.defaultVideoWatermark;
+    const audioDefault = defaultVideoGenerateAudio(snapshot.route.driver, snapshot.modelId);
+    if (effective.generateAudio === undefined && audioDefault !== undefined)
+      effective.generateAudio = audioDefault;
+    const command: VideoJobCommand = {
+      request: { ...request, parameters: effective },
+      inputSnapshot: inputSnapshot(request),
+      ...(workbench === undefined ? {} : { source: workbench.source }),
+    };
     if (business) {
       command.providerPrompt = business.input.providerPrompt;
       command.history = business.input.history;
-      const references = businessVideoReservations([business.input], business.preflight);
-      if (
-        references.some(({ material }) => material.providerConfigId !== snapshot.providerConfigId)
-      )
-        throw new GenerationError(
-          HTTP_STATUS.SERVICE_UNAVAILABLE,
-          'MATERIAL_VERIFICATION_UNAVAILABLE',
-        );
-      if (references.length) command.certifiedImages = videoMaterialImages(references);
-    } else if (attached) command.certifiedImages = videoMaterialImages(attached);
+    }
+    if (frozenMaterials.length) command.certifiedImages = frozenMaterials;
     const admitted: Record<string, unknown> = Object.fromEntries(
       (
         [
@@ -451,7 +447,14 @@ export function createVideoGenerationService(
           first.parameters.mode,
           signal,
         );
-        for (const input of inputs) requireBusinessVideoParameters(input, snapshot);
+        if (
+          inputs.some(
+            ({ request }) =>
+              request.modelRef !== snapshot.modelRef ||
+              request.expectedCapabilitiesVersion !== snapshot.capabilitiesVersion,
+          )
+        )
+          throw new GenerationError(HTTP_STATUS.CONFLICT, 'VIDEO_CAPABILITIES_STALE');
         const ids = [
           ...new Set(
             inputs.flatMap(({ certified }) => certified.map(({ materialId }) => materialId)),
@@ -459,12 +462,22 @@ export function createVideoGenerationService(
         ];
         if (ids.length && !materials)
           throw new GenerationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'MATERIAL_UNAVAILABLE');
+        const observed = ids.length
+          ? await materials!.resolveVideoMaterials(actor, ids, snapshot, signal)
+          : [];
+        const byId = new Map(observed.map((material) => [material.materialId, material]));
+        for (const { request, providerPrompt, certified } of inputs) {
+          requireVideoParameters(
+            { ...request.parameters, prompt: providerPrompt },
+            snapshot.route,
+            snapshot.modelId,
+            videoMaterialSlots(matchVideoMaterialSlots(certified, byId)),
+          );
+        }
         return {
           modelRef: first.modelRef,
           expectedCapabilitiesVersion: first.expectedCapabilitiesVersion,
-          materials: ids.length
-            ? await materials!.resolveVideoMaterials(actor, ids, snapshot, signal)
-            : [],
+          materials: observed,
         };
       });
     },

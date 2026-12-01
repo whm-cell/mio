@@ -49,6 +49,7 @@ it.each([
 });
 it.each([
   'wrong-group',
+  'audio-type',
   'duplicate',
   'oversize-page',
   'missing-metadata',
@@ -58,7 +59,7 @@ it.each([
   const item = {
     Id: asset,
     GroupId: kind === 'wrong-group' ? 'group-20261120000001-abcde' : group,
-    AssetType: 'Image',
+    AssetType: kind === 'audio-type' ? 'Audio' : 'Image',
     Name: kind === 'key-echo' ? key : 'Name',
     Status: 'Active',
   };
@@ -139,6 +140,7 @@ it('encodes fixed image registration and returns only the validated remote ident
       key,
       group,
       'https://private.example/raw?signature=secret',
+      'image',
       'Image',
       signal(),
     ),
@@ -193,3 +195,43 @@ it.each(['h5-host', 'h5-path', 'callback-target', 'missing-token', 'result-shape
       });
   },
 );
+
+it('applies 60 seconds only to video CreateAsset, and keeps queries and image registration at 20 seconds', async () => {
+  vi.useFakeTimers();
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), ms);
+    return controller.signal;
+  });
+  try {
+    const groupResult = envelope('GetAssetGroup', { Id: group });
+    const imageResult = envelope('CreateAsset', { Id: asset });
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(groupResult)
+      .mockResolvedValueOnce(imageResult)
+      .mockImplementationOnce(() => new Promise<Response>(() => {}));
+    const upstream = createMaterialUpstream(transport);
+    const url = 'https://private.example/raw?signature=secret';
+    await upstream.getGroup(key, group, signal());
+    await upstream.createMaterial(key, group, url, 'image', 'Image', signal());
+    const result = upstream.createMaterial(key, group, url, 'video', 'Video', signal());
+    const rejected = expect(result).rejects.toMatchObject({
+      code: 'UPSTREAM_RESULT_UNKNOWN',
+      uncertain: true,
+    });
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(transport).toHaveBeenCalledTimes(3);
+    expect(transport.mock.calls[2]![1]).toMatchObject({
+      signal: expect.objectContaining({ aborted: false }),
+      body: JSON.stringify({ GroupId: group, URL: url, AssetType: 'Video', Name: 'Video' }),
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    await rejected;
+    expect(timeout.mock.calls).toEqual([[20_000], [20_000], [60_000]]);
+    expect(transport).toHaveBeenCalledTimes(3);
+  } finally {
+    timeout.mockRestore();
+    vi.useRealTimers();
+  }
+});

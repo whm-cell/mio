@@ -23,6 +23,8 @@ import type { createVideoGenerationService } from './service.ts';
 type Identity = (headers: Headers) => Promise<AssetPrincipal | null>;
 const CAPABILITIES = '/api/v1/compute/video-capabilities/';
 const VIDEOS = '/api/v1/compute/videos';
+const GENERATION_VIDEOS = '/api/v1/generations/videos';
+const GENERATION_CAPABILITIES = GENERATION_VIDEOS + '/capabilities';
 
 /** Video reads and writes share the same authenticated HTTP boundary as image jobs. */
 export function createVideoGenerationHandler(
@@ -47,27 +49,36 @@ export function createVideoGenerationHandler(
       const jobPath = url.pathname.startsWith(`${VIDEOS}/`)
         ? url.pathname.slice(VIDEOS.length + 1)
         : '';
-      const collection = url.pathname === VIDEOS;
+      const workbenchCapabilities = url.pathname === GENERATION_CAPABILITIES;
+      const workbenchCreate = url.pathname === GENERATION_VIDEOS;
+      const collection = url.pathname === VIDEOS || workbenchCreate;
       const [jobId = '', action, extra] = jobPath.split('/');
       const job = isUuidV4(jobId) && extra === undefined;
-      const route = capability
-        ? 'capabilities'
-        : collection
-          ? 'collection'
-          : job && action === undefined
-            ? 'get'
-            : job && action === 'recover'
-              ? 'recover'
-              : null;
+      const route =
+        capability || workbenchCapabilities
+          ? 'capabilities'
+          : collection
+            ? 'collection'
+            : job && action === undefined
+              ? 'get'
+              : job && action === 'recover'
+                ? 'recover'
+                : null;
       if (!route) return fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
       const allowedMethods =
-        route === 'collection' ? ['GET', 'POST'] : route === 'recover' ? ['POST'] : ['GET'];
+        route === 'collection' && !workbenchCreate
+          ? ['GET', 'POST']
+          : route === 'collection' || route === 'recover'
+            ? ['POST']
+            : ['GET'];
       if (request.method === 'OPTIONS')
         return replyToPreflight(request, response, allowedMethods, fail);
       if (!allowRouteMethod(request, response, allowedMethods, fail)) return;
       const write = request.method === 'POST';
       const list = route === 'collection' && request.method === 'GET';
-      const queryKeys = list ? new Set(['cursor', 'limit']) : new Set<string>();
+      const queryKeys = new Set(
+        workbenchCapabilities ? ['modelRef'] : list ? ['cursor', 'limit'] : [],
+      );
       const seenQueryKeys = new Set<string>();
       for (const key of url.searchParams.keys()) {
         if (!queryKeys.has(key) || seenQueryKeys.has(key))
@@ -108,7 +119,12 @@ export function createVideoGenerationHandler(
       }
       const payload =
         route === 'capabilities'
-          ? await service.capabilities(actor, decodeModelRef(capability))
+          ? await service.capabilities(
+              actor,
+              workbenchCapabilities
+                ? (url.searchParams.get('modelRef') ?? '')
+                : decodeModelRef(capability),
+            )
           : route === 'get'
             ? await service.get(actor, jobId)
             : await service.list(

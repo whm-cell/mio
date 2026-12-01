@@ -31,7 +31,7 @@ const modelText = '<mio_material name="words">画面 &lt;参考&gt;&amp;留白</
 const supplierAssetId = 'asset-20261130000000-Cnvas';
 const supplierGroupId = 'group-20261130000000-Cnvas';
 
-async function nativeCanvasFixture() {
+async function nativeCanvasFixture(materialType: 'image' | 'video' = 'image') {
   const f = await libraryFixture();
   await f.pool.query(generationSchemaSQL);
   const providerConfigId = randomUUID();
@@ -80,7 +80,7 @@ async function nativeCanvasFixture() {
     return envelope(action, {
       Id: supplierAssetId,
       GroupId: supplierGroupId,
-      AssetType: 'Image',
+      AssetType: materialType === 'video' ? 'Video' : 'Image',
       Name: '认证素材',
       Status: upstreamStatus,
     });
@@ -174,8 +174,8 @@ async function nativeCanvasFixture() {
   await f.pool.query(
     `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,upstream_asset_id,asset_type,
        name,state,upstream_status,registration_credential_version)
-     VALUES($1,$2,'onelink',$3,$4,'image','认证素材','active','Active',1)`,
-    [materialId, f.ownerId, groupId, supplierAssetId],
+     VALUES($1,$2,'onelink',$3,$4,$5,'认证素材','active','Active',1)`,
+    [materialId, f.ownerId, groupId, supplierAssetId, materialType],
   );
   const ports = { video: native };
   const api = await serveCanvas(
@@ -209,7 +209,7 @@ async function nativeCanvasFixture() {
         baseRevision: 0,
         document: {
           ...document([
-            node('cert', 'image'),
+            node('cert', materialType),
             node('ordinary', 'image'),
             node('voice', 'audio'),
             node('words', 'text'),
@@ -269,6 +269,7 @@ async function nativeCanvasFixture() {
     read,
     transport,
     materialId,
+    materials,
     ordinaryId,
     voiceId,
     words,
@@ -292,8 +293,8 @@ async function nativeCanvasFixture() {
   };
 }
 
-it('verifies certified video references before admission, releases stale reservations, and publishes only public history', async () => {
-  const f = await nativeCanvasFixture();
+async function verifyCertifiedCanvasVideo(materialType: 'image' | 'video') {
+  const f = await nativeCanvasFixture(materialType);
   const prompt = '  白鸽掠过湖面 <近景>  ';
   const displayPrompt = prompt + '\n\n' + linkedText;
   const body = {
@@ -332,14 +333,25 @@ it('verifies certified video references before admission, releases stale reserva
   const reservation = async (requestId: string) =>
     (
       await f.pool.query(
-        'SELECT state,input_index,material_id FROM mio_material_references WHERE request_id=$1',
+        'SELECT state,input_index,material_id,asset_type FROM mio_material_references WHERE request_id=$1',
         [requestId],
       )
     ).rows;
   expect(await reservation(first.executionId)).toEqual([
-    { state: 'reserved', input_index: 1, material_id: f.materialId },
+    { state: 'reserved', input_index: 1, material_id: f.materialId, asset_type: materialType },
   ]);
-  await f.pool.query("UPDATE mio_materials SET state='rejected' WHERE id=$1", [f.materialId]);
+  await expect(
+    f.materials.remove(f.actor, 'material', f.materialId, randomUUID(), 1, 'local'),
+  ).rejects.toMatchObject({
+    status: 409,
+    code: 'RESOURCE_IN_USE',
+  });
+  await f.pool.query(
+    materialType === 'video'
+      ? "UPDATE mio_materials SET asset_type='image' WHERE id=$1"
+      : "UPDATE mio_materials SET state='rejected' WHERE id=$1",
+    [f.materialId],
+  );
   const worker = startCanvasMediaExecutions(f.api.store, f.ports);
   onTestFinished(() => worker.close());
   await expect
@@ -347,11 +359,14 @@ it('verifies certified video references before admission, releases stale reserva
     .toBe('failed');
   expect((await view(first.executionId)).errorCode).toBe('MATERIAL_NOT_ACTIVE');
   expect(await reservation(first.executionId)).toEqual([
-    { state: 'released', input_index: 1, material_id: f.materialId },
+    { state: 'released', input_index: 1, material_id: f.materialId, asset_type: materialType },
   ]);
   expect(f.transport).not.toHaveBeenCalled();
   expect(await f.native.findByRequest(f.actor, first.executionId)).toBeNull();
-  await f.pool.query("UPDATE mio_materials SET state='active' WHERE id=$1", [f.materialId]);
+  await f.pool.query("UPDATE mio_materials SET state='active',asset_type=$2 WHERE id=$1", [
+    f.materialId,
+    materialType,
+  ]);
 
   const verify = f.read.getMockImplementation()!;
   const started = Promise.withResolvers<void>();
@@ -404,7 +419,7 @@ it('verifies certified video references before admission, releases stale reserva
   expect(await (await post(acceptedBody)).json()).toEqual(accepted);
   expect(f.read).toHaveBeenCalledTimes(callsBeforeReplay);
   expect(await reservation(accepted.executionId)).toEqual([
-    { state: 'attached', input_index: 1, material_id: f.materialId },
+    { state: 'attached', input_index: 1, material_id: f.materialId, asset_type: materialType },
   ]);
   const admittedJob = await f.native.findByRequest(f.actor, accepted.executionId);
   await worker.close();
@@ -467,9 +482,9 @@ it('verifies certified video references before admission, releases stale reserva
         role: 'reference_image',
       },
       {
-        type: 'image_url',
-        image_url: { url: 'asset://' + supplierAssetId },
-        role: 'reference_image',
+        type: materialType + '_url',
+        [materialType + '_url']: { url: 'asset://' + supplierAssetId },
+        role: 'reference_' + materialType,
       },
       {
         type: 'audio_url',
@@ -557,7 +572,13 @@ it('verifies certified video references before admission, releases stale reserva
     'POST',
     'GET',
   ]);
-}, 15000);
+}
+
+it.each(['image', 'video'] as const)(
+  'verifies certified %s references before admission, releases stale reservations, and publishes only public history',
+  verifyCertifiedCanvasVideo,
+  15000,
+);
 
 it('matches a lost native video receipt by hash and rejects another request with the same key', async () => {
   const f = await nativeCanvasFixture();

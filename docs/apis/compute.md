@@ -221,11 +221,23 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256。主�
 
 输入：本人目录 modelRef；不接受查询参数。
 
-成功：200 `{modelRef,capabilitiesVersion,available,unavailableReason,modes,cancellation}`。模式按当前目录、精确平台路由和已装配驱动的交集投影，包含分型号、分模式参数限制。每个 `mode.parameters.certifiedImages` 都为 boolean，仅当该模式支持认证参考图且本服务已装配素材服务时为 true。该声明读取装配状态，提交时仍实时核验素材。例如 Vidu 比例仅在文生视频模式提供。路由声明的模式和对应媒体引用上限须与驱动实际载荷编码一致。缺少参数边界或声明尚无实际编码的路由保持不可用。目录或路由存在不代表已真实验证。已提交的旧任务沿用冻结协议查询和恢复。
+成功：200 `{modelRef,capabilitiesVersion,available,unavailableReason,modes,cancellation}`。模式按当前目录、精确平台路由和已装配驱动的交集投影，包含分型号、分模式参数限制。每个模式投影布尔 `mode.parameters.certifiedImages` 和 `mode.parameters.certifiedVideos`。认证能力仅在已装配素材服务且受支持的 Seedance `full` 模式为 true。图片和视频分别要求 `maxImages > 0` 和 `maxVideos > 0`。该声明读取装配状态，提交时仍实时核验素材。例如 Vidu 比例仅在文生视频模式提供。路由声明的模式和对应媒体引用上限须与驱动实际载荷编码一致。缺少参数边界或声明尚无实际编码的路由保持不可用。目录或路由存在不代表已真实验证。已提交的旧任务沿用冻结协议查询和恢复。
 
 错误：400 VIDEO_INPUT_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED、503 VIDEO_UNAVAILABLE。不可用成员正常返回 available=false，不暴露他人配置。
 
 副作用：只读能力，不访问供应商。
+
+## GET /api/v1/generations/videos/capabilities
+
+身份：当前登录用户。
+
+输入：唯一必填查询参数 `modelRef`，取本人目录的型号引用。
+
+成功：200，返回与[按型号获取视频能力](#get-apiv1computevideo-capabilitiesmodelref)相同的单型号响应，包括各模式的认证图片和视频能力。
+
+错误：缺失或非法型号为 400 VIDEO_INPUT_INVALID，重复或多余参数为 400 QUERY_INVALID，其他与按型号获取视频能力相同。
+
+副作用：共用单型号能力读取，只读且不访问供应商。
 
 ## POST /api/v1/compute/videos
 
@@ -235,7 +247,7 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256。主�
 
 HappyHorse `reference_subjects` 提交时先按 `subjects` 及每个主体的 `images` 顺序生成图片槽位和角色名的对应关系，再换行接上调用方提示词。同一角色可对应多张图，例如 `[Image 1]、[Image 2] 为 "领队"`。角色名采用带转义的 JSON 字符串表示，名字中的方括号也会转义以免被识别为槽位。准入和提交都按完整提示词的 Unicode 码点数核对路由 `maxPromptCodepoints`，上限包含角色名、槽位、转义、标点和换行。恰好达到上限可提交，首次受理时超出返回 400 `VIDEO_INPUT_INVALID`。 [HappyHorse 参考生视频 API](https://help.aliyun.com/zh/model-studio/happyhorse-reference-to-video-api-reference)
 
-`parameters.references` 允许按原顺序混用资产引用（`{assetId,mediaType?,role?}`）与仅含单字段的认证引用 `{materialId}`。两类标识均为 UUID v4，同一槽位只能选一种。认证槽位只在 `certifiedImages=true` 的模式开放，计作参考图片。准入读取当前上游认证状态，在视频任务事务内建立已附着素材引用。素材不存在或非本人为 `404 MATERIAL_NOT_FOUND`，模式不支持为 `400 VIDEO_MATERIAL_MODE_UNSUPPORTED`，素材失效为 `409 MATERIAL_NOT_ACTIVE`，无法确认上游状态为 `503 MATERIAL_VERIFICATION_UNAVAILABLE`。同一请求键和参数已被并发请求受理时，返回原任务。有效参数保留本地 `materialId` 与原槽位，`inputSnapshot` 保留普通资产参考（含 `reference_audio`）；两处均无上游素材标识。
+`parameters.references` 允许按原顺序混用资产引用（`{assetId,mediaType?,role?}`）与仅含单字段的认证引用 `{materialId}`。两类标识均为 UUID v4，同一槽位只能选一种。服务端先解析本人 active 素材的真实类型并核验当前上游状态。图片要求 `certifiedImages`，视频要求 `certifiedVideos`。各类型与普通引用共用 `maxImages`、`maxVideos` 和 `maxInputs`。直接入口在视频任务事务内冻结并附着素材引用。画布业务从类型匹配的绑定节点投影认证槽位，受理时冻结引用，原生视频任务接管。Seedance 载荷的认证视频槽为 `{type:"video_url",video_url:{url:"asset://<upstreamAssetId>"},role:"reference_video"}`。历史命令 `certifiedImages` 的槽位缺少 `mediaType` 时按图片编码。素材不存在或非本人为 `404 MATERIAL_NOT_FOUND`，模式不支持为 `400 VIDEO_MATERIAL_MODE_UNSUPPORTED`，素材失效为 `409 MATERIAL_NOT_ACTIVE`，无法确认上游状态为 `503 MATERIAL_VERIFICATION_UNAVAILABLE`。同一请求键和参数已被并发请求受理时，返回原任务。有效参数保留本地 `materialId` 与原槽位，`inputSnapshot` 保留普通资产参考（含 `reference_audio`）；两处均无上游素材标识。
 
 首次准入核对归属、ready 状态、MIME 和实际长度。MIME 不区分大小写。服务对每个不同的对象使用 HEAD 返回的 ETag 发出条件范围 GET，流式读取至多 1 KiB 的开头字节。读取须返回 206，范围须与请求相符，总长度须与 HEAD 和资产登记相同。实际收到的字节数须与范围相符，响应携带 ETag 时须与条件值相同。服务按声明 MIME 比对文件签名或容器标识。例如声明为 PNG 的资产须含 PNG 签名，MP4 和 MOV 分别核对文件品牌。确认共享容器的具体音轨、视频轨及可播放性仍需完整媒体探测。
 
@@ -280,6 +292,18 @@ B 启动时在取得 SQLite Journal 排他锁后、启动消费者前扫描一�
 执行器未启用或服务观察到执行器失去租约后，首次受理和内部手动恢复返回 503 `VIDEO_UNAVAILABLE`。在向数据库发出 COMMIT 之前观察到执行器不可用，进行中的写入回滚，任务与活动任务名额保持原状。已发出 COMMIT 时，以数据库提交结果为准。服务仍运行时，本人列表、详情及同输入幂等重放继续可用，变更输入仍返回 409 `REQUEST_CONFLICT`。
 
 副作用：创建持久意图和执行密文快照，单次真实生成可能计费。DSH 视频工具在服务向数据库发出 COMMIT 之前观察到轮次取消时回滚受理。受理提交后，执行器独立推进同一任务。HTTP 正文及身份确认后，客户端断开时准入照常执行。活动任务限制每用户 5、全局 50。任务执行、已完成结果清理与持久回执重放合计最多 4 个后台并发操作，清理与回执重放共用其中至多 1 个名额。普通自动化回归只连接隔离数据库和协议替身。
+
+## POST /api/v1/generations/videos
+
+身份：当前登录用户，要求允许的 Origin 和 JSON。
+
+输入：与[直接创建视频](#post-apiv1computevideos)同一请求形状和校验，且无查询参数。
+
+成功：新任务返回 202 VideoJobView。同 owner、requestId 和输入重放时返回 200 原任务。
+
+错误：与直接创建视频相同。两条创建路径用同一请求身份核对重复与异参冲突。
+
+副作用：共用视频准入和在途引用事务，沿用直接创建视频的执行、恢复和结果规则。
 
 ## GET /api/v1/compute/videos
 

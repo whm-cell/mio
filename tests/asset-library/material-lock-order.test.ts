@@ -46,6 +46,7 @@ it.each(['history-first', 'registration-first'] as const)(
       rawEtag: 'etag',
       size: 42,
       contentType: 'image/png',
+      assetType: 'image' as const,
       sha256: 'a'.repeat(64),
       width: 300,
       height: 300,

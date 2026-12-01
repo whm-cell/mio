@@ -11,12 +11,14 @@ import {
   MAX_ASSET_BYTES,
   MAX_VISION_SOURCE_BYTES,
   MAX_MATERIAL_SOURCE_BYTES,
+  MAX_MATERIAL_VIDEO_SOURCE_BYTES,
 } from './contracts.ts';
 import type {
   AssetObjectStore,
   AssetPrincipal,
   VisionSource,
-  MaterialImageSource,
+  MaterialSource,
+  MaterialSourceIdentity,
 } from './contracts.ts';
 import type { AssetRow, AssetStore } from './store.ts';
 
@@ -122,62 +124,75 @@ export function createAssetService(store: AssetStore, objects: AssetObjectStore)
         );
     });
   };
+  const sourceSignal = (signal: AbortSignal) =>
+    AbortSignal.any([signal, stop.signal, AbortSignal.timeout(60_000)]);
+  const sourceSize = (row: AssetRow, maxBytes: number) => {
+    const size = Number(row.size_bytes);
+    if (!Number.isSafeInteger(size) || size < 1 || size > maxBytes)
+      throw new AssetError(HTTP_STATUS.BAD_REQUEST, 'ASSET_INPUT_INVALID');
+    return size;
+  };
+  const sourceHead = async (rawKey: string, size: number, signal: AbortSignal) => {
+    const head = await waitObject(() => objects.head(rawKey), signal);
+    signal.throwIfAborted();
+    if (
+      head.size !== size ||
+      !head.etag ||
+      head.etag.length > 256 ||
+      /[\x00-\x1f\x7f]/.test(head.etag)
+    )
+      throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SIZE_MISMATCH');
+    return head;
+  };
+  const sourceReadFailure = async (error: unknown, row: AssetRow): Promise<never> => {
+    if (error instanceof AssetError) throw error;
+    const status = statusCode(error);
+    if (status === 412) throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+    if (status === 404) await store.owned(row.id, row.owner_id);
+    throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
+  };
   const readOwnedImage = async (
-    ownerId: string,
-    id: string,
+    row: AssetRow,
     maxBytes: number,
     expected: { etagDigest: string; sourceDigest: string } | undefined,
     signal: AbortSignal,
-  ): Promise<MaterialImageSource> => {
-    const combined = AbortSignal.any([signal, stop.signal, AbortSignal.timeout(60_000)]);
-    combined.throwIfAborted();
-    const row = await store.owned(id, ownerId);
-    const size = Number(row.size_bytes);
+  ): Promise<MaterialSourceIdentity & VisionSource> => {
+    const { id, owner_id, raw_key } = row;
     if (
       row.state !== 'ready' ||
-      !row.raw_key ||
-      !isValidImageAssetObjectKey(id, row.raw_key, row.content_type)
+      !raw_key ||
+      !isValidImageAssetObjectKey(id, raw_key, row.content_type)
     )
       throw new AssetError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
-    if (!Number.isSafeInteger(size) || size < 1 || size > maxBytes)
-      throw new AssetError(HTTP_STATUS.BAD_REQUEST, 'ASSET_INPUT_INVALID');
-    if (!objects.readImage)
+    const size = sourceSize(row, maxBytes);
+    const { readImage } = objects;
+    if (!readImage)
       throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
-    let head: Awaited<ReturnType<AssetObjectStore['head']>>;
-    let data: Uint8Array;
     try {
-      head = await waitObject(() => objects.head(row.raw_key!), combined);
-      combined.throwIfAborted();
-      if (
-        head.size !== size ||
-        !head.etag ||
-        head.etag.length > 256 ||
-        /[\x00-\x1f\x7f]/.test(head.etag)
-      )
-        throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SIZE_MISMATCH');
+      const head = await sourceHead(raw_key, size, signal);
       const etagDigest = sha256Utf8(head.etag);
       if (expected && expected.etagDigest !== etagDigest)
         throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
-      data = await waitObject(
-        () => objects.readImage!(row.raw_key!, head.etag, size, combined),
-        combined,
+      const data = await waitObject(
+        () => readImage.call(objects, raw_key, head.etag, size, signal),
+        signal,
       );
-      combined.throwIfAborted();
+      signal.throwIfAborted();
       if (data.byteLength !== size)
         throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SIZE_MISMATCH');
       const sourceDigest = sha256Bytes(data);
       if (expected && expected.sourceDigest !== sourceDigest)
         throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
-      const current = await store.owned(id, ownerId);
+      const current = await store.owned(id, owner_id);
       if (
         current.state !== 'ready' ||
-        current.raw_key !== row.raw_key ||
+        current.raw_key !== raw_key ||
         current.size_bytes !== row.size_bytes ||
         current.content_type !== row.content_type
       )
         throw new AssetError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
       return {
-        rawKey: row.raw_key,
+        rawKey: raw_key,
         rawEtag: head.etag,
         size,
         assetId: id,
@@ -187,11 +202,7 @@ export function createAssetService(store: AssetStore, objects: AssetObjectStore)
         sourceDigest,
       };
     } catch (error) {
-      if (error instanceof AssetError) throw error;
-      if (statusCode(error) === 412)
-        throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
-      if (statusCode(error) === 404) await store.owned(id, ownerId);
-      throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
+      return sourceReadFailure(error, row);
     }
   };
   const avatars = createAvatarOperations(store, objects, stop.signal);
@@ -315,28 +326,61 @@ export function createAssetService(store: AssetStore, objects: AssetObjectStore)
       signal: AbortSignal,
     ): Promise<VisionSource> {
       return admit(async () => {
+        const combined = sourceSignal(signal);
+        combined.throwIfAborted();
+        const row = await store.owned(id, ownerId);
         const {
           rawKey: _key,
           rawEtag: _etag,
           size: _size,
           ...source
-        } = await readOwnedImage(ownerId, id, MAX_VISION_SOURCE_BYTES, expected, signal);
+        } = await readOwnedImage(row, MAX_VISION_SOURCE_BYTES, expected, combined);
         void _key;
         void _etag;
         void _size;
         return source;
       });
     },
-    readMaterialSource(
-      ownerId: string,
-      id: string,
-      signal: AbortSignal,
-    ): Promise<MaterialImageSource> {
-      return admit(() => readOwnedImage(ownerId, id, MAX_MATERIAL_SOURCE_BYTES, undefined, signal));
+    readMaterialSource(ownerId: string, id: string, signal: AbortSignal): Promise<MaterialSource> {
+      return admit(async () => {
+        const combined = sourceSignal(signal);
+        combined.throwIfAborted();
+        const row = await store.owned(id, ownerId);
+        const { raw_key: rawKey, content_type: contentType } = row;
+        if (row.state !== 'ready' || !rawKey)
+          throw new AssetError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+        if (
+          contentType === 'image/jpeg' ||
+          contentType === 'image/png' ||
+          contentType === 'image/webp'
+        )
+          return readOwnedImage(row, MAX_MATERIAL_SOURCE_BYTES, undefined, combined);
+        if (contentType !== 'video/mp4' && contentType !== 'video/quicktime')
+          throw new AssetError(HTTP_STATUS.BAD_REQUEST, 'ASSET_INPUT_INVALID');
+        const size = sourceSize(row, MAX_MATERIAL_VIDEO_SOURCE_BYTES);
+        const { readPrefix } = objects;
+        if (!readPrefix)
+          throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
+        try {
+          const head = await sourceHead(rawKey, size, combined);
+          // A one-byte object cannot contain a signature or serve a proper COS subrange.
+          const prefix =
+            size === 1
+              ? new Uint8Array()
+              : await waitObject(
+                  () => readPrefix.call(objects, rawKey, head.etag, size, 1024, combined),
+                  combined,
+                );
+          combined.throwIfAborted();
+          return { assetId: id, rawKey, rawEtag: head.etag, size, contentType, prefix };
+        } catch (error) {
+          return sourceReadFailure(error, row);
+        }
+      });
     },
     materialUrl(
       ownerId: string,
-      source: MaterialImageSource,
+      source: MaterialSourceIdentity,
       signal: AbortSignal,
     ): Promise<string> {
       return admit(async () => {
@@ -351,7 +395,7 @@ export function createAssetService(store: AssetStore, objects: AssetObjectStore)
           throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
         if (!objects.materialUrl)
           throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
-        const combined = AbortSignal.any([signal, stop.signal, AbortSignal.timeout(60_000)]);
+        const combined = sourceSignal(signal);
         const head = await waitObject(() => objects.head(source.rawKey), combined);
         if (head.etag !== source.rawEtag || head.size !== source.size)
           throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');

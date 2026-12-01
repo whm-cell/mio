@@ -1,24 +1,24 @@
 # 素材库 HTTP 契约
 
-[API 导航](index.md)；需求与分期见[素材库 PRD](../tasks/onelink-material-library/prd.md)。当前包含素材管理、同步、读取与删除、图片核验与登记，以及按配置启用的真人认证会话。漫剧 D5 支持在适用视频路由引用本人有效的认证图片。
+[API 导航](index.md)；需求与分期见[素材库 PRD](../tasks/onelink-material-library/prd.md)。当前包含素材管理、同步、读取与删除、图片与视频核验及登记，以及按配置启用的真人认证会话。Seedance 支持在适用视频路由引用本人有效的认证素材。
 
 注销关闭旧号的本域异步写入，按批清理素材、分组、操作、在途视频引用及认证会话的本地映射；认证会话与在途引用计入剩余量，未清空时继续下一批并保留被引用的分组，全部清空后才记录本域完成。先确认确切资源定位与持有释放，再移除映射。远端供应商素材删除／撤销仍遵循上述独立授权，注销不自动扩大到远端级联。见[永久注销](../auth.md#永久注销与清理)。
 
 ## 本域共同约定
 
-显式设置 `MIO_MATERIALS_ENABLED=true`，配置认证、供应商和 `MIO_ASSETS_DATABASE_URL`，先迁移 assets，再执行 `pnpm materials:migrate --apply`（本地 `pnpm migrate:dev materials --apply`）。素材域独立持池；仅素材管理且所有 COS 字段缺省时不注册资产 HTTP；任一 COS 字段出现则沿既有资产完整配置校验，部分配置失败。启动只读核查组、素材、操作、在途视频引用表及确切全局上游唯一索引。使用同一素材迁移命令建立 `mio_material_references`，缺结构时启动报告错误。未启用时不注册本域。真人认证额外显式设置 `MIO_MATERIALS_PUBLIC_BASE_URL` 为可达 HTTPS origin（可含非默认 HTTPS 端口，不能有用户信息、路径、query 或 fragment）；缺省时素材管理/图片登记照常使用，不注册认证端点。不得从请求 Host 或既有生产认证域推导。执行当前 `materials:migrate` 显式增量建立 auth_sessions 表及审计列；启用公开认证时启动只读核验该表的列、owner/requestId 唯一约束、owner/group 复合 FK 及到期清理索引。已有会话表时，素材服务的到期清理也覆盖关闭认证入口的运行环境。
+显式设置 `MIO_MATERIALS_ENABLED=true`，配置认证、供应商和 `MIO_ASSETS_DATABASE_URL`，先迁移 assets，再执行 `pnpm materials:migrate --apply`（本地 `pnpm migrate:dev materials --apply`）。素材域独立持池；仅素材管理且所有 COS 字段缺省时不注册资产 HTTP；任一 COS 字段出现则沿既有资产完整配置校验，部分配置失败。同一素材迁移建立 `mio_material_references` 并升级既有图片库，保留存量图片和在途引用。启动只读核查各表、确切全局上游唯一索引和 `image`／`video` 类型约束。缺结构或约束时启动报告错误。未启用时不注册本域。真人认证额外显式设置 `MIO_MATERIALS_PUBLIC_BASE_URL` 为可达 HTTPS origin（可含非默认 HTTPS 端口，不能有用户信息、路径、query 或 fragment）；缺省时素材管理和登记照常使用，不注册认证端点。不得从请求 Host 或既有生产认证域推导。执行当前 `materials:migrate` 显式增量建立 auth_sessions 表及审计列；启用公开认证时启动只读核验该表的列、owner/requestId 唯一约束、owner/group 复合 FK 及到期清理索引。已有会话表时，素材服务的到期清理也覆盖关闭认证入口的运行环境。
 
 身份仅来自登录 Cookie，资源按 owner 查询；服务 Bearer 不授予用户身份。写入要求允许的精确 Origin 和 `application/json`，GET 提供 Origin 时也须匹配；OPTIONS 无需登录但须允许 Origin。JSON 为对象、8192 字节、10 秒，拒绝额外字段且读完复核会话。响应均 `no-store`、`X-Request-Id`；错误 `{error:{code,message,requestId}}`。常见错误为 400 BODY_INVALID/QUERY_INVALID/CURSOR_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED/ORIGIN_REQUIRED/PROVIDER_RESOURCE_FORBIDDEN、404 NOT_FOUND/MATERIAL_NOT_FOUND、405 METHOD_NOT_ALLOWED、408 BODY_TIMEOUT、413 BODY_TOO_LARGE、415 JSON_REQUIRED、409 REVISION_CONFLICT/IDEMPOTENCY_CONFLICT/MATERIAL_BUSY/MATERIAL_GROUP_NOT_READY/RESOURCE_IN_USE/PROVIDER_UNAVAILABLE/UPSTREAM_RESOURCE_COLLISION、429 MATERIAL_QUERY_LIMITED（`Retry-After: 4`）、503 MATERIAL_UNAVAILABLE/UPSTREAM_RESULT_UNKNOWN/UPSTREAM_RESPONSE_INVALID/UPSTREAM_REJECTED/UPSTREAM_RATE_LIMITED。不返回密钥、密文、上游 ID、签名 URL 或供应商原始响应。
 
-`GroupView={groupId,type,name,authStatus,state,revision,materialCount,lastSyncedAt,lastSyncStatus,lastSyncErrorCode}`；type 为 real/aigc，authStatus 为 verified/not_applicable，state 为 creating/ready/unknown/deleting/deleted/failed，lastSyncStatus 为 running/succeeded/failed/null。`MaterialView={materialId,groupId,sourceAssetId,assetType,name,state,revision,lastSyncedAt,errorCode,pollAfterMs}`，assetType 为 image，state 为 registering/processing/active/rejected/unknown/deleting/deleted/failed；remote-only 来源 sourceAssetId 为 null，当前无预览 URL，processing 的 pollAfterMs 为 4000，其他为 0。`OperationView={operationId,kind,state,resultLocalId,errorCode,pollAfterMs}`，kind 只允许 create_group/register_material/delete_material_upstream/delete_group_upstream，state 为 creating/deleting/succeeded/failed/unknown，creating/deleting 的 pollAfterMs 为 3000，其他为 0。unknown 建组或图片登记已保存确切上游 ID 时可通过原 operation 精确复核恢复；无 ID 须人工核对，不能换 requestId 自动重发。
+`GroupView={groupId,type,name,authStatus,state,revision,materialCount,lastSyncedAt,lastSyncStatus,lastSyncErrorCode}`；type 为 real/aigc，authStatus 为 verified/not_applicable，state 为 creating/ready/unknown/deleting/deleted/failed，lastSyncStatus 为 running/succeeded/failed/null。`MaterialView={materialId,groupId,sourceAssetId,assetType,name,state,revision,lastSyncedAt,errorCode,pollAfterMs}`，assetType 为 image 或 video，state 为 registering/processing/active/rejected/unknown/deleting/deleted/failed；remote-only 来源 sourceAssetId 为 null，当前无预览 URL，processing 的 pollAfterMs 为 4000，其他为 0。`OperationView={operationId,kind,state,resultLocalId,errorCode,pollAfterMs}`，kind 只允许 create_group/register_material/delete_material_upstream/delete_group_upstream，state 为 creating/deleting/succeeded/failed/unknown，creating/deleting 的 pollAfterMs 为 3000，其他为 0。unknown 建组或素材登记已保存确切上游 ID 时可通过原 operation 精确复核恢复；无 ID 须人工核对，不能换 requestId 自动重发。
 
 本地 PG 是组归属唯一权威，严禁枚举上游共享组池或按名称认领。非空 `(provider_type,upstream_group_id)` 与 `(provider_type,upstream_asset_id)` 全局唯一，墓碑保留唯一身份。只对本人已知组执行组内同步；凭据轮换保留归属和历史，新出站使用 owner 当前启用且非 rejected 的账号级凭据，不依赖目录或模型。资源 403 不拒绝整个 provider，也不删除资源；精确 HTTP 404/ResourceNotFound 与 403 分开处理。
 
-### 漫剧和画布视频中的认证图片引用
+### 视频生成中的认证素材引用
 
-本人素材和分组通过现有 owner 校验。可用视频路由在提交前按确切 ID 查询已登记组及认证图片。精确确认失效时返回 409 MATERIAL_NOT_ACTIVE，失败或无法确定状态的核验按原错误区分。响应保持本地 materialId，视频载荷由后端组装上游引用。
+Seedance `full` 模式可以按[视频生成 HTTP 契约](compute.md#post-apiv1generationsvideos)引用本人有效的认证图片和视频。提交前按确切 ID 核验组和素材权限、真实类型及审核状态。精确确认失效时返回 409 MATERIAL_NOT_ACTIVE。响应保持本地 materialId，上游引用由后端组装。漫剧角色主体仅允许 `active` 的图片素材。画布节点绑定和复制有效结果时要求素材类型与节点类型一致。
 
-漫剧和画布的受理事务均以同一请求身份保留在途素材。原生视频任务接管后，由任务的确定终态释放。已确认未提交的任务亦会释放，回执或上游终态未知时继续持有。素材删除及确认为级联的组删除遇到在途引用时返回 409 RESOURCE_IN_USE。释放后，既有已完成视频资产和历史沿各自位置持有。
+直接受理在任务事务中建立在途引用。画布与漫剧先按同一请求身份预留，原生视频任务接管后由确定终态释放。已确认未提交的任务也会释放，回执或上游终态未知时继续持有。素材删除及确认为级联的组删除遇到在途引用时返回 409 RESOURCE_IN_USE。释放后，已完成的视频资产和历史沿各自位置持有。
 
 ## POST /api/v1/materials/groups
 
@@ -78,19 +78,23 @@
 
 错误：越组响应或非法信封 503 UPSTREAM_RESPONSE_INVALID；ID 与他人/其他组冲突 409 UPSTREAM_RESOURCE_COLLISION；租约过期/替代 409 MATERIAL_OPERATION_SUPERSEDED；其余见共同约定。
 
-副作用：组租约内事务外核验 GetAssetGroup 并调用一页 ListAssets，强制非空 `Filter.GroupIds:[id]`、PageNumber/PageSize、每调用 20 秒及响应 2 MiB 上限。每项 GroupId 二次核验，单页实体批量写入与摘要在同一事务重验租约后提交。单页缺失不删除，本地墓碑及登记或删除未收束的素材不被覆盖，包括操作结果仍 unknown 的素材。组同步负责组同步摘要、时间及游标，后续组操作接手租约时只收束先前已过期的同步。无异步 operationId。
+副作用：组租约内事务外核验 GetAssetGroup 并调用一页 ListAssets，强制非空 `Filter.GroupIds:[id]`、PageNumber/PageSize、每调用 20 秒及响应 2 MiB 上限。每项 GroupId 二次核验，`AssetType: "Image"` 或 `"Video"` 保存为对应真实类型。实体批量写入与摘要在同一事务重验租约后提交。单页缺失不删除，本地墓碑及登记或删除未收束的素材不被覆盖，包括操作结果仍 unknown 的素材。组同步负责组同步摘要、时间及游标，后续组操作接手租约时只收束先前已过期的同步。无异步 operationId。
 
 ## POST /api/v1/materials/groups/{id}/materials
 
 身份：当前登录用户，且为 ready 组与 ready 原件所有者；真人组须 verified，AIGC 组为 not_applicable。当前账号凭据须启用且未 rejected，无模型或目录依赖。
 
-输入：`{requestId,assetId,name?}`；requestId/assetId 为小写 UUID v4，仅接受本人已完成 assets complete 的 ready 原件或支持的已登记 derived 图片；不接受 URL、上游 ID、owner、桶或对象键。可选名称为 1–100 个 Unicode 字符且无控制字符，省略时保留空展示名。
+输入：`{requestId,assetId,name?}`；requestId/assetId 为小写 UUID v4，仅接受本人 ready 的 JPEG、PNG、WebP 图片（含支持的已登记 derived 图片），或 `video/mp4`、`video/quicktime` 原件。服务依据资产 MIME 判定类型。拒绝音频、URL、上游 ID、owner、桶及对象键。可选名称为 1–100 个 Unicode 字符且无控制字符，省略时保留空展示名。
 
 成功：201 `{material:MaterialView,operation:OperationView}`；CreateAsset 返回仅表示登记成功，素材先 processing，之后按 pollAfterMs 刷新。已有操作读回 `{operation}`，未确认成功为 202；同 owner/requestId 同输入不重复创建，异输入 409 IDEMPOTENCY_CONFLICT。
 
-错误：读取前已有登记占槽 409 MATERIAL_BUSY，不排队、不读取第二份原件；未配置资产读取 409 MATERIAL_REGISTRATION_UNAVAILABLE；原件不存在/非本人或非 ready 为 404 ASSET_NOT_FOUND；单文件超限/类型非法 400 ASSET_INPUT_INVALID，内容损坏/尺寸比或像素预算非法 400 MATERIAL_IMAGE_INVALID；ETag/长度变化 409 ASSET_SOURCE_CHANGED/ASSET_SIZE_MISMATCH；其余同共同约定。PNG 按当前解码器主图核验；带 APNG 扩展仍作为普通 PNG 提交完整原件，不新增专门支持、拒绝或静态化，不承诺所有动画帧已验证；最终审核由上游处理。
+错误：读取前已有登记占槽 409 MATERIAL_BUSY，不排队、不读取第二份原件；未配置资产读取 409 MATERIAL_REGISTRATION_UNAVAILABLE；原件不存在/非本人或非 ready 为 404 ASSET_NOT_FOUND；单文件超限/类型非法 400 ASSET_INPUT_INVALID，图片内容损坏、尺寸比或像素预算非法为 400 MATERIAL_IMAGE_INVALID，视频容器签名不符为 400 MATERIAL_VIDEO_INVALID；ETag/长度变化 409 ASSET_SOURCE_CHANGED/ASSET_SIZE_MISMATCH；其余同共同约定。PNG 按当前解码器主图核验；带 APNG 扩展仍作为普通 PNG 提交完整原件，不新增专门支持、拒绝或静态化，不承诺所有动画帧已验证；最终审核由上游处理。
 
-副作用：先按 owner/requestId/input 查询既有操作；仅新登记在图片读取前同步认领单服务槽，覆盖读取、真实解码和出站/提交；单原件最多 20 MiB，不缩窄资产 1 GiB 或放宽视觉 10 MiB。冻结 rawKey/raw ETag，If-Match 有界读取并核对实际字节和 SHA-256，使用纯 sharp 真实解码校验每帧宽高 300–6000、宽高比 0.4–2.5、可解码多页累计最多 36M 像素，单解码通过原生输出管线执行 15 秒处理预算，并在原生调用前后检查服务取消，待本次原生工作收束后释放登记槽；WebP 使用 frame pageHeight，不把 stacked height 当单帧高度。签名前复核本人 ready 与 raw HEAD 一致，签发固定 raw 的 600 秒 GET（无 attachment，保留 STS 编码），不持久保存 URL。短事务保存素材 registering、受控原件摘要与原操作意图，再单次 CreateAsset，按组/操作租约提交 processing/操作终态；原件与 COS 不被删除。已知返回 ID 的提交失败只记原操作受限身份，经当前 owner 的精确 GetAsset/组核验恢复真实状态；无 ID 保持 unknown/manual，绝不自动重发。
+副作用：先按 owner/requestId/input 查询既有操作。新登记同步占用单服务槽，覆盖读取、核验、出站和提交。签名前复核本人 ready 和 raw HEAD，签发固定 raw 的 600 秒 GET，无 attachment，保留 STS 编码。短事务保存素材 registering、受控原件摘要与原操作意图，再发一次 CreateAsset，按组与操作租约提交结果。签名 URL 不持久化。已知 ID 的提交失败按原操作做精确 GetAsset 与组核验恢复，无 ID 时保留 unknown 供人工核对。
+
+图片单原件最多 20 MiB。冻结 rawKey 和 raw ETag，经 If-Match 条件全量读取并核对实际长度与 SHA-256，使用纯 sharp 真实解码校验每帧宽高 300–6000、宽高比 0.4–2.5、可解码多页累计最多 36M 像素。单解码通过原生输出管线执行 15 秒处理预算，在原生调用前后检查服务取消，待本次原生工作收束后释放登记槽。WebP 使用 frame pageHeight。图片发送 `CreateAsset(AssetType: "Image")`，超时为 20 秒。
+
+视频单原件最多 50 MiB。HEAD 核对实际长度和 raw ETag，使用 If-Match 和范围读取至多 1 KiB，比对 MP4 或 MOV 容器签名。时长、像素和编码由上游验证。视频发送 `CreateAsset(AssetType: "Video")`，超时为 60 秒，组与素材查询仍为 20 秒。上游同步 HTTP 400 收束为操作 failed，错误为 UPSTREAM_REJECTED，保留本地资产与 COS 原件。通用资产上限为 1 GiB，视觉输入上限为 10 MiB。
 
 ## GET /api/v1/materials/groups/{id}/materials
 
@@ -110,7 +114,7 @@
 
 输入：本地小写 UUID v4，无查询参数。
 
-成功：200 MaterialView；remote-only 素材 sourceAssetId 为 null，当前不签发其远端图片预览。
+成功：200 MaterialView；remote-only 素材 sourceAssetId 为 null，当前不签发其远端预览。
 
 错误：他人或已删除素材统一 404 MATERIAL_NOT_FOUND；其余见共同约定。
 
@@ -122,7 +126,7 @@
 
 输入：正文 `{}`，无查询参数。
 
-成功：200 MaterialView。单项刷新、组同步和已知远端 ID 的登记恢复按同一规则投影。`Active` 为 active，`Processing`/`Pending` 为 processing，`Rejected` 为 rejected，`Failed` 为 failed 并附固定 `UPSTREAM_MATERIAL_FAILED`。其他状态为 unknown。历史 `unknown` 记录若保留确定的 `Failed` 观察且无本地操作错误，读回显示 failed。仅精确 GetAsset 404/ResourceNotFound 且 GetAssetGroup 权限核验成功后可返回 deleted。
+成功：200 MaterialView。单项刷新、组同步和已知远端 ID 的登记恢复保留实际 `assetType` 并按同一状态规则投影。`Active` 为 active，`Processing`/`Pending` 为 processing，`Rejected` 为 rejected，`Failed` 为 failed 并附固定 `UPSTREAM_MATERIAL_FAILED`。其他状态为 unknown。历史 `unknown` 记录若保留确定的 `Failed` 观察且无本地操作错误，读回显示 failed。仅精确 GetAsset 404/ResourceNotFound 且 GetAssetGroup 权限核验成功后可返回 deleted。
 
 错误：已有查询在途 409 MATERIAL_BUSY；持久冷却内 429 MATERIAL_QUERY_LIMITED/Retry-After:4；403 保留本地资源与 provider 状态；其余见共同约定。
 

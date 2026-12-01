@@ -1,11 +1,13 @@
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { HistoryContext } from '../../asset-library/contracts.ts';
+import type { MaterialAssetType } from '../../materials/contracts.ts';
 import type {
   VideoMaterialObservation,
+  VideoMaterialReference,
   VideoMaterialReservation,
 } from '../../materials/video-references.ts';
-import type { VideoAdmissionSnapshot } from '../../providers/contracts.ts';
+import type { VideoRouteConfig } from '../../providers/contracts.ts';
 import {
   validateVideoParameters,
   videoBusinessCapabilities,
@@ -43,89 +45,50 @@ export interface VideoBusinessPreflight {
   readonly materials: readonly VideoMaterialObservation[];
 }
 
-export interface CertifiedVideoImage extends CertifiedVideoSlot {
+interface TypedVideoMaterialSlot extends CertifiedVideoSlot {
+  readonly mediaType?: MaterialAssetType;
+}
+
+export interface CertifiedVideoMaterial extends TypedVideoMaterialSlot {
   readonly upstreamAssetId: string;
 }
 
-function certifiedSlot(materialId: string): VideoAssetReference {
-  return { assetId: materialId, mediaType: 'image', role: 'reference_image' };
-}
-
 export function decodeBusinessVideo(input: VideoBusinessCreateRequest) {
-  const { references, ...parameters } = input.parameters;
   const certified: CertifiedVideoSlot[] = [];
-  const normalized = decodeVideoCreateRequest({
-    requestId: input.requestId,
-    modelRef: input.modelRef,
-    expectedCapabilitiesVersion: input.expectedCapabilitiesVersion,
-    parameters: {
-      ...parameters,
-      prompt: input.providerPrompt,
-      ...(references === undefined
-        ? {}
-        : {
-            references: references.map((reference, index) => {
-              if (
-                reference === null ||
-                typeof reference !== 'object' ||
-                !('materialId' in reference)
-              )
-                return reference;
-              if (Object.keys(reference).length !== 1)
-                throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
-              certified.push({ index, materialId: reference.materialId });
-              return certifiedSlot(reference.materialId);
-            }),
-          }),
+  const normalized = decodeVideoCreateRequest(
+    {
+      requestId: input.requestId,
+      modelRef: input.modelRef,
+      expectedCapabilitiesVersion: input.expectedCapabilitiesVersion,
+      parameters: { ...input.parameters, prompt: input.providerPrompt },
     },
-  });
-  const providerPrompt = normalized.parameters.prompt;
-  const privateParameters = normalized.parameters;
-  const privateSlots = new Set(certified.map(({ index }) => index));
-  const publicReferences = normalized.parameters.references?.filter(
-    (_, index) => !privateSlots.has(index),
+    certified,
   );
+  const providerPrompt = normalized.parameters.prompt;
   const request: VideoCreateRequest = {
     ...normalized,
     parameters: {
       ...normalized.parameters,
-      prompt: decodeVideoPrompt(parameters.prompt, true),
-      ...(publicReferences === undefined ? {} : { references: publicReferences }),
+      prompt: decodeVideoPrompt(input.parameters.prompt, true),
     },
   };
   const inputHash = sha256Utf8(
     JSON.stringify([request, certified, providerPrompt, canonicalImageValue(input.history)]),
   );
-  return {
-    request,
-    certified,
-    providerPrompt,
-    privateParameters,
-    inputHash,
-    history: input.history,
-  };
+  return { request, certified, providerPrompt, inputHash, history: input.history };
 }
 
 export type DecodedBusinessVideo = ReturnType<typeof decodeBusinessVideo>;
 
-export function requireBusinessVideoParameters(
-  input: DecodedBusinessVideo,
-  snapshot: VideoAdmissionSnapshot,
-): void {
-  const { modelRef, expectedCapabilitiesVersion } = input.request;
-  if (
-    modelRef !== snapshot.modelRef ||
-    expectedCapabilitiesVersion !== snapshot.capabilitiesVersion
-  )
-    throw new GenerationError(HTTP_STATUS.CONFLICT, 'VIDEO_CAPABILITIES_STALE');
-  const { route, modelId } = snapshot;
-  if (
-    input.certified.length &&
-    !videoBusinessCapabilities(route, modelId, input.privateParameters.mode).certifiedImages
-  )
-    throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_MATERIAL_MODE_UNSUPPORTED');
-  if (!validateVideoParameters(input.privateParameters, route))
-    throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
+export function matchVideoMaterialSlots(
+  slots: readonly CertifiedVideoSlot[],
+  byId: ReadonlyMap<string, VideoMaterialObservation>,
+): VideoMaterialReference[] {
+  return slots.map(({ index, materialId }) => {
+    const material = byId.get(materialId);
+    if (!material) throw new GenerationError(HTTP_STATUS.CONFLICT, 'MATERIAL_NOT_ACTIVE');
+    return { index, material };
+  });
 }
 
 export function businessVideoReservations(
@@ -142,53 +105,80 @@ export function businessVideoReservations(
       request.expectedCapabilitiesVersion !== preflight.expectedCapabilitiesVersion
     )
       throw new GenerationError(HTTP_STATUS.CONFLICT, 'VIDEO_CAPABILITIES_STALE');
-    return certified.map(({ index, materialId }) => {
-      const material = byId.get(materialId);
-      if (!material) throw new GenerationError(HTTP_STATUS.CONFLICT, 'MATERIAL_NOT_ACTIVE');
-      return { requestId: request.requestId, index, material };
-    });
+    return matchVideoMaterialSlots(certified, byId).map((reference) => ({
+      ...reference,
+      requestId: request.requestId,
+    }));
   });
 }
 
 function restoreCertifiedSlots<T>(
   ordinary: readonly VideoAssetReference[],
-  images: readonly CertifiedVideoSlot[],
-  material: (materialId: string) => T,
+  slots: readonly TypedVideoMaterialSlot[],
+  material: (slot: TypedVideoMaterialSlot) => T,
 ): (VideoAssetReference | T)[] {
-  const byIndex = new Map(images.map((image) => [image.index, image.materialId]));
-  const length = ordinary.length + images.length;
+  const byIndex = new Map(slots.map((slot) => [slot.index, slot]));
+  const length = ordinary.length + slots.length;
   if (
-    byIndex.size !== images.length ||
-    images.some(({ index }) => !Number.isSafeInteger(index) || index < 0 || index >= length)
+    byIndex.size !== slots.length ||
+    slots.some(({ index }) => !Number.isSafeInteger(index) || index < 0 || index >= length)
   )
     throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
   let offset = 0;
   return Array.from({ length }, (_, index) => {
-    const materialId = byIndex.get(index);
-    return materialId === undefined ? ordinary[offset++]! : material(materialId);
+    const slot = byIndex.get(index);
+    return slot === undefined ? ordinary[offset++]! : material(slot);
   });
 }
 
-/** Restore the image slots for the driver without exposing supplier identifiers. */
-export function withCertifiedVideoImages(
+/** Apply the same typed reference limits in admission and when a durable command submits. */
+export function requireVideoParameters(
   parameters: VideoRequestParameters,
-  images: readonly CertifiedVideoSlot[],
+  route: VideoRouteConfig,
+  modelId: string,
+  slots: readonly TypedVideoMaterialSlot[] = [],
+  effectiveAudioDefault?: boolean,
 ): VideoRequestParameters {
-  return {
-    ...parameters,
-    references: restoreCertifiedSlots(parameters.references ?? [], images, certifiedSlot),
-  };
+  let resolved = parameters;
+  if (slots.length) {
+    const { certifiedImages, certifiedVideos } = videoBusinessCapabilities(
+      route,
+      modelId,
+      parameters.mode,
+    );
+    if (
+      slots.some(({ mediaType = 'image' }) =>
+        mediaType === 'video' ? !certifiedVideos : !certifiedImages,
+      )
+    )
+      throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_MATERIAL_MODE_UNSUPPORTED');
+    resolved = {
+      ...parameters,
+      references: restoreCertifiedSlots(
+        parameters.references ?? [],
+        slots,
+        ({ materialId, mediaType = 'image' }) => ({
+          assetId: materialId,
+          mediaType,
+          role: `reference_${mediaType}`,
+        }),
+      ),
+    };
+  }
+  if (!validateVideoParameters(resolved, route, effectiveAudioDefault))
+    throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
+  return resolved;
 }
 
 /** Public reads and history retain the original mix of local asset and material references. */
 export function publicVideoParameters(
   parameters: VideoRequestParameters,
-  images: readonly CertifiedVideoSlot[] | undefined,
+  slots: readonly CertifiedVideoSlot[] | undefined,
 ): PublicVideoParameters {
-  if (!images?.length) return parameters;
+  if (!slots?.length) return parameters;
   return {
     ...parameters,
-    references: restoreCertifiedSlots(parameters.references ?? [], images, (materialId) => ({
+    references: restoreCertifiedSlots(parameters.references ?? [], slots, ({ materialId }) => ({
       materialId,
     })),
   };

@@ -24,9 +24,9 @@
 
 漫剧在同一媒体数据库独立持池，先迁移 assets，再显式执行 [`pnpm drama:migrate --apply`](../apis/drama.md)。启动按域只读检查表和账号关闭栅栏，画布与漫剧可分别安装。注销先分批清理漫剧，再在共享资产持有清理阶段按批清除画布记录和资产持有，完成后进入物理清理。
 
-素材库在同一 `MIO_ASSETS_DATABASE_URL` 独立持最多 5 个连接，连接与语句等待各 5 秒，查询读取等待 8 秒。先迁移 assets，再显式 `pnpm materials:migrate --apply`；管理、登记和视频消费使用 groups/materials/operations/references，不变更 mio_assets 核心列、不建跨供应商或认证库外键。启动只读核验列与确切全局部分唯一索引；现行素材状态、墓碑、租约和恢复见[素材 HTTP](../apis/materials.md)。网络在短事务外，迟到同步/刷新及操作终态在同一事务按当前租约和生命周期提交。
+素材库在同一 `MIO_ASSETS_DATABASE_URL` 独立持最多 5 个连接，连接与语句等待各 5 秒，查询读取等待 8 秒。先迁移 assets，再显式 `pnpm materials:migrate --apply`；管理、登记和视频消费使用 groups/materials/operations/references，不变更 mio_assets 核心列、不建跨供应商或认证库外键。显式迁移将现有 `mio_materials.asset_type` 的图片限制替换为 `image` 和 `video` 约束，保留既有行。重复执行时复用已升级的约束。启动只读核验列、素材与在途引用的类型约束，以及确切全局部分唯一索引。现行素材状态、墓碑、租约和恢复见[素材 HTTP](../apis/materials.md)。网络在短事务外，迟到同步/刷新及操作终态在同一事务按当前租约和生命周期提交。
 
-视频生成通过 [AssetStore](../../src/assets/store.ts) 按本人 ID 批量读取 ready 资产元数据，并使用资产域的 COS 资源复核对象。视频任务与执行仍由生成域持有。插件卸载先收敛视频受理和执行，再关闭资产数据库池。输入与错误边界见[视频生成 HTTP](../apis/compute.md#post-apiv1computevideos)。
+视频生成通过 [AssetStore](../../src/assets/store.ts) 按本人 ID 批量读取 ready 资产元数据，并使用资产域的 COS 资源复核对象。视频任务与执行由生成域持有。`mio_material_references.asset_type` 随直接受理或业务预留冻结，既有引用由显式迁移按图片保留。业务接管和执行提交前核对引用冻结类型与当前素材类型，连同已冻结的本地与上游身份一起校验。插件卸载先收敛视频受理和执行，再关闭资产数据库池。输入与错误边界见[视频生成 HTTP](../apis/compute.md#post-apiv1computevideos)。
 
 已确认的远端组删除复用 `mio_material_operations` 的版本 1 快照，冻结原远端组映射、确认意图、输入摘要和账号配置/凭据版本。组删除确认成功时，同一个短事务提交目标组、按 owner 和组 ID 批量更新的成员墓碑以及操作终态。缺少确认字段的历史操作沿本地空组条件恢复。旧快照及输入摘要继续有效，无需改表或回填。
 

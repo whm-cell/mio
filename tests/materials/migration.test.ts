@@ -17,6 +17,17 @@ async function fixture() {
   });
   return { db, pool };
 }
+const migrate = (url: string, apply: boolean) =>
+  spawnSync(
+    process.execPath,
+    ['scripts/service/migrate-materials.ts', ...(apply ? ['--apply'] : [])],
+    {
+      env: { PATH: process.env.PATH, MIO_ASSETS_DATABASE_URL: url },
+      encoding: 'utf8',
+      timeout: 30_000,
+    },
+  );
+
 it('opts in explicitly and fails invalid settings without an auth/provider/database fallback', () => {
   expect(readMaterialConfig({})).toBeUndefined();
   expect(() => readMaterialConfig({ MIO_MATERIALS_ENABLED: 'false' })).toThrow('MATERIAL_CONFIG');
@@ -37,17 +48,7 @@ it('previews without writes, migrates explicitly and idempotently without modify
     [id, `mio/staging/${id}`],
   );
   const before = (await pool.query('SELECT * FROM mio_assets WHERE id=$1', [id])).rows;
-  const migrate = (apply: boolean) =>
-    spawnSync(
-      process.execPath,
-      ['scripts/service/migrate-materials.ts', ...(apply ? ['--apply'] : [])],
-      {
-        env: { PATH: process.env.PATH, MIO_ASSETS_DATABASE_URL: db.url },
-        encoding: 'utf8',
-        timeout: 30_000,
-      },
-    );
-  const preview = migrate(false);
+  const preview = migrate(db.url, false);
   expect(preview.status, preview.stderr).toBe(0);
   expect(preview.stdout).toContain('CREATE TABLE IF NOT EXISTS mio_material_groups');
   expect(
@@ -62,7 +63,7 @@ it('previews without writes, migrates explicitly and idempotently without modify
   await pool.query('DROP TABLE mio_material_references');
   await expect(createMaterialStore(db.url)).rejects.toThrow('MATERIAL_SCHEMA');
   for (let i = 0; i < 2; i++) {
-    const result = migrate(true);
+    const result = migrate(db.url, true);
     expect(result.status, result.stderr).toBe(0);
   }
   await checkMaterialSchema(pool);
@@ -123,4 +124,64 @@ it('checks the material global index as well as the group index', async () => {
     'CREATE UNIQUE INDEX mio_materials_upstream_unique ON mio_materials(owner_id,provider_type,upstream_asset_id) WHERE upstream_asset_id IS NOT NULL',
   );
   await expect(checkMaterialSchema(pool)).rejects.toThrow('exact global upstream uniqueness');
+});
+
+it('upgrades the legacy image restriction without rewriting material identities or existing reference holds', async () => {
+  const { db, pool } = await fixture();
+  await pool.query(assetSchemaSQL);
+  const legacy = materialSchemaSQL
+    .replace("CHECK(asset_type IN ('image','video'))", "CHECK(asset_type='image')")
+    .replace(
+      " asset_type text NOT NULL DEFAULT 'image' CHECK(asset_type IN ('image','video')),\n",
+      '',
+    );
+  await pool.query(legacy);
+  const group = randomUUID();
+  const config = randomUUID();
+  const image = randomUUID();
+  const ref = randomUUID();
+  const insert = (id: string, type: string) =>
+    pool.query(
+      `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,asset_type,name,state,registration_credential_version)
+     VALUES($1,'owner','onelink',$2,$3,'original','active',1)`,
+      [id, group, type],
+    );
+  await pool.query(
+    `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,
+      upstream_group_id,group_type,name,auth_status,state)
+     VALUES($1,'owner','onelink',$2,'onelink-volc-ark','group-20261120000000-abcde','aigc','group','not_applicable','ready')`,
+    [group, config],
+  );
+  await insert(image, 'image');
+  await pool.query(
+    `INSERT INTO mio_material_references(owner_id,request_id,input_index,material_id,group_id,
+      provider_config_id,upstream_asset_id,upstream_group_id)
+     VALUES('owner',$1,0,$2,$3,$4,'asset-20261120000000-abcde','group-20261120000000-abcde')`,
+    [ref, image, group, config],
+  );
+  await expect(insert(randomUUID(), 'video')).rejects.toMatchObject({ code: '23514' });
+  await expect(createMaterialStore(db.url)).rejects.toThrow('MATERIAL_SCHEMA');
+  const imageBefore = (await pool.query('SELECT * FROM mio_materials WHERE id=$1', [image])).rows;
+  const refBefore = (
+    await pool.query('SELECT * FROM mio_material_references WHERE request_id=$1', [ref])
+  ).rows[0];
+  for (let i = 0; i < 2; i++) {
+    const applied = migrate(db.url, true);
+    expect(applied.status, applied.stderr).toBe(0);
+    await checkMaterialSchema(pool);
+  }
+  const video = randomUUID();
+  await insert(video, 'video');
+  await expect(insert(randomUUID(), 'audio')).rejects.toMatchObject({ code: '23514' });
+  expect((await pool.query('SELECT * FROM mio_materials WHERE id=$1', [image])).rows).toEqual(
+    imageBefore,
+  );
+  expect(
+    (await pool.query('SELECT * FROM mio_material_references WHERE request_id=$1', [ref])).rows,
+  ).toEqual([{ ...refBefore, asset_type: 'image' }]);
+  await pool.query("ALTER TABLE mio_materials ADD CHECK(asset_type='image') NOT VALID");
+  await expect(checkMaterialSchema(pool)).rejects.toThrow(
+    'image/video asset type constraints required',
+  );
+  await expect(insert(randomUUID(), 'video')).rejects.toMatchObject({ code: '23514' });
 });

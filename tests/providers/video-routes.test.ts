@@ -8,6 +8,7 @@ import {
 import {
   validateVideoParameters,
   videoCapabilityModes,
+  videoBusinessCapabilities,
   validateVideoRouteConfig,
   videoRouteRuntimeAvailable,
 } from '../../src/providers/onelink/video-route.ts';
@@ -441,4 +442,49 @@ it('restricts Veo to eight seconds and HappyHorse editing to its own parameters'
   expect(validateVideoParameters({ ...request, durationSeconds: 5 }, edit)).toBe(false);
   expect(validateVideoParameters({ ...request, ratio: '16:9' }, edit)).toBe(false);
   expect(validateVideoParameters({ ...request, audioSetting: 'invented' }, edit)).toBe(false);
+});
+
+it('projects certified video only for Seedance full with a positive video and total input budget', () => {
+  const seed = 'doubao-seedance-2-0';
+  const resolved = resolveVideoRoute(storedRoute(legacyVideoRouteEntries([seed])[0]!));
+  const route = resolved!.route;
+  const forLimits = (maxVideos: number, maxImages: number, maxInputs: number) => ({
+    ...route,
+    paramSpec: {
+      ...route.paramSpec,
+      parameters: { ...route.paramSpec.parameters!, maxVideos, maxImages, maxInputs },
+    },
+  });
+  expect(videoBusinessCapabilities(forLimits(1, 0, 1), seed, 'full')).toMatchObject({
+    certifiedVideos: true,
+    certifiedImages: false,
+  });
+  expect(videoBusinessCapabilities(forLimits(0, 1, 1), seed, 'full')).toMatchObject({
+    certifiedVideos: false,
+    certifiedImages: true,
+  });
+  expect(videoBusinessCapabilities(forLimits(1, 1, 0), seed, 'full').certifiedVideos).toBe(false);
+  expect(videoBusinessCapabilities(route, 'vega-1.0-pro', 'full').certifiedVideos).toBe(false);
+  expect(videoBusinessCapabilities(route, seed, 'first_frame').certifiedVideos).toBe(false);
+  expect(videoCapabilityModes(route, true, seed)).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        mode: 'full',
+        parameters: expect.objectContaining({ certifiedVideos: true }),
+      }),
+      expect.objectContaining({
+        mode: 'text_to_video',
+        parameters: expect.objectContaining({ certifiedVideos: false }),
+      }),
+    ]),
+  );
+  expect(videoCapabilityModes(route, false, seed)).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        mode: 'full',
+        supported: false,
+        parameters: expect.objectContaining({ certifiedVideos: false }),
+      }),
+    ]),
+  );
 });

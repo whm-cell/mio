@@ -4,6 +4,7 @@ import { HttpError } from '@mio/foundation/errors';
 export const MAX_ASSET_BYTES = 1024 * 1024 * 1024;
 export const MAX_VISION_SOURCE_BYTES = 10 * 1024 * 1024;
 export const MAX_MATERIAL_SOURCE_BYTES = 20 * 1024 * 1024;
+export const MAX_MATERIAL_VIDEO_SOURCE_BYTES = 50 * 1024 * 1024;
 
 /** Known original file extensions, independent of a user-supplied filename. */
 const extensions = new Map([
@@ -159,10 +160,19 @@ export interface VisionSource {
   readonly sourceDigest: string;
 }
 
-export interface MaterialImageSource extends VisionSource {
+export interface MaterialSourceIdentity {
+  readonly assetId: string;
   readonly rawKey: string;
   readonly rawEtag: string;
   readonly size: number;
+  readonly contentType: string;
 }
+
+export type MaterialSource =
+  | (MaterialSourceIdentity & VisionSource)
+  | (MaterialSourceIdentity & {
+      readonly contentType: 'video/mp4' | 'video/quicktime';
+      readonly prefix: Uint8Array;
+    });
 
 export class AssetError extends HttpError<AssetErrorCode> {}

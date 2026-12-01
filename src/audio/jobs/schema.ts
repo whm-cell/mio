@@ -60,8 +60,9 @@ INSERT INTO mio_audio_asset_outbox(event_id,owner_id,payload)
  SELECT j.id,j.owner_id,jsonb_build_object('ownerId',j.owner_id,'holders',jsonb_build_array(
    jsonb_build_object('holderType','audio_job','holderId',j.id,'assetIds',jsonb_build_array(j.input->>'sampleAssetId'))))
  FROM mio_audio_jobs j WHERE j.kind='clone' AND j.input->>'sampleAssetId' IS NOT NULL
- AND (j.status IN ('queued','submitted','unknown','materializing')
-   OR (j.status IN ('failed','cancelled') AND j.upstream_voice_id IS NOT NULL))
+ AND (j.status IN ('queued','submitted','materializing')
+   OR ((j.status='unknown' OR j.status IN ('failed','cancelled') AND j.upstream_voice_id IS NOT NULL)
+     AND NOT EXISTS(SELECT 1 FROM mio_provider_voices v WHERE v.local_clone_job_id=j.id AND v.deleted_at IS NOT NULL)))
  AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=j.owner_id)
  ORDER BY j.created_at,j.id ON CONFLICT(event_id) DO NOTHING;
 INSERT INTO mio_audio_asset_outbox(event_id,owner_id,payload)
@@ -80,6 +81,7 @@ INSERT INTO mio_audio_asset_outbox(event_id,owner_id,payload)
  FROM mio_provider_voices v JOIN mio_provider_configs p ON p.id=v.provider_id
  LEFT JOIN mio_audio_jobs j ON j.id=v.local_clone_job_id AND j.owner_id=p.owner_id
  WHERE (v.preview_asset_id IS NOT NULL OR j.input->>'sampleAssetId' IS NOT NULL)
+ AND v.clone_status='ready' AND v.deleted_at IS NULL
  AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=p.owner_id)
  ORDER BY v.created_at,v.id ON CONFLICT(event_id) DO NOTHING;`;
 

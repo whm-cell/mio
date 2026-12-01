@@ -177,6 +177,10 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256。主�
 
 成功：202 返回图片任务视图；相同 owner/requestId 和输入返回同一任务，不重复生图。
 
+公开入口新受理任务的每条成功输出归入工作台历史。重新编辑快照为 `sourceSnapshot: {modelRef, parameters}`。parameters 使用冻结命令的展示提示词 `prompt`、实际 `operation`（默认 generate）、`n`（默认 1）、已准入的其余参数、有序 `imageAssetIds` 和可选 `maskAssetId`。Ark 路由配置了默认尺寸且请求省略 `size` 时，快照保存实际提交的尺寸，原请求仍以省略 `size` 的输入做幂等比对。无参考或遮罩时省略对应字段。编辑的历史 `displayPrompt` 仍为 null，重新编辑使用快照的 `parameters.prompt`。对话工具、漫剧和画布走其既有来源。
+
+快照中的参数用于显示历史任务的生效值。重新编辑并提交时，使用新的 `requestId`，按 [OneLink 模型目录](providers.md#get-apiv1providersonelinkmodels) 中对应 `modelRef` 的 `items[].image.parameters` 筛选参数。当前 `allowExplicitN=false` 时省略 `n`。显式 `size` 须命中 `allowedSizes` 或满足 `allowCustomDimensions` 及尺寸规则。Ark 的历史默认尺寸可能不在当前白名单中，可省略 `size` 采用平台默认值，或让用户选择当前允许的尺寸。无法使用的模型、参数及参考应在表单标出。重试原任务时继续使用原 `requestId`、`modelRef` 和原始请求参数。
+
 错误：400 IMAGE_INPUT_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED/ORIGIN_REQUIRED、404 ASSET_NOT_FOUND、409 REQUEST_CONFLICT/IMAGE_OPERATION_UNSUPPORTED 或供应商资格错误、413 IMAGE_REFERENCE_LIMIT、429 COMPUTE_QUOTA_EXCEEDED、503 IMAGE_UNAVAILABLE/COMPUTE_UNAVAILABLE；正文读取还可能返回 408 或 413。
 
 副作用：受理仅占用独立的图片活动任务名额（每用户最多 32 个、全局最多 1000 个 `accepted` 或 `materializing` 状态任务，独立事务锁，不与视频转码名额互相挤占），在 PostgreSQL 短事务中建立图片任务和内部执行记录，立即唤醒 A 的后台执行器。单 A 通过数据库原子认领任务，网络请求期间不持长事务；网络并发上限 4，解码独立排队且并发 1。提交意图先持久化，再发送唯一一次生成 POST；提交结果不明进入 unknown，不自动重发。参考图与遮罩输入快照保存在图片任务命令中，COS `If-Match` 读取或签名校验失败均发生在持久提交意图 与调用上游之前（0 次上游 POST）。Volcengine Ark、Vidu、Kling 图片结果的 URL 路径走公网 HTTPS 限时有界下载，再核对实际图片格式并落入既有 COS/Asset 物化。OpenAI Images 已实现 `data[].b64_json` 路径。编辑接口文档也列出 `data[].url`，显式请求 Base64 时仅返回 URL 的目标路由行为仍待实证。详见 [OneLink 图片协议](../integrations/onelink.md#必须遵守的约束)。Mio 不记录费用、计费、余额或预算。
@@ -209,7 +213,7 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256。主�
 
 副作用：重新核验独立的图片活动任务名额（每用户 32／全局 1000 个 `accepted` 或 `materializing` 任务，不与视频共享），立即唤醒 A 的持久执行器恢复已保存结果，不再次提交生图；未知提交不能通过此入口重发。
 
-视频任务与图片任务分表持久化。视频提交和执行须显式设置 `MIO_VIDEO_GENERATIONS_ENABLED=true`，并具备生成、供应商、资产以及 B/RabbitMQ 计算配置；未装配的协议仍返回不可用。Veo 的受保护下载和内联结果尚未接入，因此保持 ADAPTER_PENDING。取消和手动恢复尚无公开 HTTP 写入口。
+视频任务与图片任务分表持久化。视频提交和执行须显式设置 `MIO_VIDEO_GENERATIONS_ENABLED=true`，并具备生成、供应商、资产以及 B/RabbitMQ 计算配置；未装配的协议仍返回不可用。Veo 的受保护下载和内联结果尚未接入，因此保持 ADAPTER_PENDING。取消尚无公开 HTTP 写入口。
 
 ## GET /api/v1/compute/video-capabilities/{modelRef}
 
@@ -217,7 +221,7 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256。主�
 
 输入：本人目录 modelRef；不接受查询参数。
 
-成功：200 `{modelRef,capabilitiesVersion,available,unavailableReason,modes,cancellation}`。模式按当前目录、精确平台路由和已装配驱动的交集投影，包含分型号、分模式参数限制。例如 Vidu 比例仅在文生视频模式提供。路由声明的模式和对应媒体引用上限须与驱动实际载荷编码一致。缺少参数边界或声明尚无实际编码的路由保持不可用。目录或路由存在不代表已真实验证。已提交的旧任务沿用冻结协议查询和恢复。
+成功：200 `{modelRef,capabilitiesVersion,available,unavailableReason,modes,cancellation}`。模式按当前目录、精确平台路由和已装配驱动的交集投影，包含分型号、分模式参数限制。每个 `mode.parameters.certifiedImages` 都为 boolean，仅当该模式支持认证参考图且本服务已装配素材服务时为 true。该声明读取装配状态，提交时仍实时核验素材。例如 Vidu 比例仅在文生视频模式提供。路由声明的模式和对应媒体引用上限须与驱动实际载荷编码一致。缺少参数边界或声明尚无实际编码的路由保持不可用。目录或路由存在不代表已真实验证。已提交的旧任务沿用冻结协议查询和恢复。
 
 错误：400 VIDEO_INPUT_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED、503 VIDEO_UNAVAILABLE。不可用成员正常返回 available=false，不暴露他人配置。
 
@@ -227,15 +231,19 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256。主�
 
 身份：当前登录用户；要求允许的 Origin 和 JSON。
 
-输入：`{requestId,modelRef,expectedCapabilitiesVersion,parameters}`。requestId 为 UUID v4；modelRef 必须属于本人当前目录。parameters 接受封闭模式、本人 ready Asset 引用及分型号参数，不接受任意 URL、对象键或上游任务 ID。提示词最多 5000 码点，正文 256 KiB，总媒体引用最多 16；路由可施加更小限制。
+输入：`{requestId,modelRef,expectedCapabilitiesVersion,parameters}`。requestId 为 UUID v4；modelRef 必须属于本人当前目录。parameters 接受封闭模式、本人 ready Asset 引用、有效认证素材及分型号参数。任意 URL、对象键、上游任务 ID 或请求来源字段均不接收。提示词最多 5000 码点，正文 256 KiB，总媒体引用最多 16；路由可施加更小限制。
 
 HappyHorse `reference_subjects` 提交时先按 `subjects` 及每个主体的 `images` 顺序生成图片槽位和角色名的对应关系，再换行接上调用方提示词。同一角色可对应多张图，例如 `[Image 1]、[Image 2] 为 "领队"`。角色名采用带转义的 JSON 字符串表示，名字中的方括号也会转义以免被识别为槽位。准入和提交都按完整提示词的 Unicode 码点数核对路由 `maxPromptCodepoints`，上限包含角色名、槽位、转义、标点和换行。恰好达到上限可提交，首次受理时超出返回 400 `VIDEO_INPUT_INVALID`。 [HappyHorse 参考生视频 API](https://help.aliyun.com/zh/model-studio/happyhorse-reference-to-video-api-reference)
+
+`parameters.references` 允许按原顺序混用资产引用（`{assetId,mediaType?,role?}`）与仅含单字段的认证引用 `{materialId}`。两类标识均为 UUID v4，同一槽位只能选一种。认证槽位只在 `certifiedImages=true` 的模式开放，计作参考图片。准入读取当前上游认证状态，在视频任务事务内建立已附着素材引用。素材不存在或非本人为 `404 MATERIAL_NOT_FOUND`，模式不支持为 `400 VIDEO_MATERIAL_MODE_UNSUPPORTED`，素材失效为 `409 MATERIAL_NOT_ACTIVE`，无法确认上游状态为 `503 MATERIAL_VERIFICATION_UNAVAILABLE`。同一请求键和参数已被并发请求受理时，返回原任务。有效参数保留本地 `materialId` 与原槽位，`inputSnapshot` 保留普通资产参考（含 `reference_audio`）；两处均无上游素材标识。
 
 首次准入核对归属、ready 状态、MIME 和实际长度。MIME 不区分大小写。服务对每个不同的对象使用 HEAD 返回的 ETag 发出条件范围 GET，流式读取至多 1 KiB 的开头字节。读取须返回 206，范围须与请求相符，总长度须与 HEAD 和资产登记相同。实际收到的字节数须与范围相符，响应携带 ETag 时须与条件值相同。服务按声明 MIME 比对文件签名或容器标识。例如声明为 PNG 的资产须含 PNG 签名，MP4 和 MOV 分别核对文件品牌。确认共享容器的具体音轨、视频轨及可播放性仍需完整媒体探测。
 
 准入后内部冻结实际原件键和 ETag。生成 POST 前按同一份对象身份重新执行上述验证，全部验证通过才签发私有地址。请求中的引用顺序保留。缺少对象快照的旧任务同样校验本人当前 ready 资产的实际对象字节。准入阶段，对象身份或长度变化返回 `VIDEO_INPUT_CHANGED`。忽略范围、范围响应格式不符或 COS 读失败返回 `VIDEO_UNAVAILABLE`。MIME 或字节签名不匹配返回 `VIDEO_INPUT_INVALID`。
 
 支持水印的路由在省略 `watermark` 时冻结本人供应商的默认值。发送原生声音默认值的 Kling 型号在省略 `generateAudio` 时冻结启用值，路由声明决定是否允许调用方显式设置。未提供本地声音默认值的驱动保留字段的省略语义。重放按原输入查找已受理任务，沿用该任务的有效参数。
+
+公开入口新受理任务的每条成功输出归入工作台历史，`sourceSnapshot: {modelRef,parameters}` 使用冻结命令的有效参数、展示提示词与有序本地输入引用。引用结构与公开提交参数一致，认证槽仅含 `materialId`。有路由默认值的布尔参数保留实际生效值。素材标识和公开资产引用均可由工作台按[资产重签契约](assets.md#post-apiv1assetsresolve)回填。
 
 成功：202 持久 VideoJobView。同 owner/requestId 和同输入返回 200 原任务；不同输入返回 409。accepted 仅表示受理。执行器在 POST 前持久化 submitting，收到上游任务 ID 后先写入持久 `MIO_GENERATIONS_DATA_DIR` 的私有回执，再更新数据库。数据库写入中断后，执行器凭同一目录内已持久化的原回执，在可用配额和剩余预算内自动恢复同一任务的查询。若回执尚未持久化且任务无法重新取得配额，数据库可用时可保留上游 ID 供对账，任务维持 unknown。无法确认上游身份时进入 unknown，生成 POST 至多一次。
 
@@ -284,6 +292,18 @@ B 启动时在取得 SQLite Journal 排他锁后、启动消费者前扫描一�
 错误：400 VIDEO_INPUT_INVALID/VIDEO_CURSOR_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED、503 VIDEO_UNAVAILABLE。
 
 副作用：只读任务，不推进供应商调用。
+
+## POST /api/v1/compute/videos/{id}/recover
+
+身份：任务所有者，请求带允许的 Origin 和 JSON。
+
+输入：视频任务 UUID v4、无查询参数、空 JSON 对象 `{}`。
+
+成功：202 返回当前 VideoJobView。已有物化检查点的失败或部分成功任务继续原检查点，已完成或恢复中的同一任务返回当前状态。恢复不再次提交生成 POST。
+
+错误：400 VIDEO_INPUT_INVALID 或 QUERY_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED／ORIGIN_REQUIRED、404 JOB_NOT_FOUND／NOT_FOUND、409 RESULT_CONFLICT、429 VIDEO_QUOTA_EXCEEDED、503 VIDEO_UNAVAILABLE。缺少可恢复检查点的提交未知状态返回 409，保留原任务。
+
+副作用：重新核对视频任务配额并唤醒执行器从已保存物化结果继续，有条件时按原上游任务查询刷新结果地址。
 
 ## GET /api/v1/compute/videos/{id}
 

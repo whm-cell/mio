@@ -1,11 +1,13 @@
 import { sha256Bytes, sha256Utf8 } from '@mio/foundation/hash';
 import { isDeepStrictEqual } from 'node:util';
 import { isUuidV4 } from '@mio/foundation/identifiers';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { AUDIO_INSPECTION_LIMITS } from '@mio/compute-contracts';
 import { AssetError } from '../../assets/contracts.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
 import type { AssetStore } from '../../assets/store.ts';
 import { AudioError } from '../contracts.ts';
+import type { AudioCapabilities } from '../contracts.ts';
 import type { createAudioMediaClient } from '../media.ts';
 import type { AudioJobRow, AudioSample } from './store.ts';
 
@@ -85,6 +87,45 @@ export function audioSampleFingerprint(sample: AudioSample): string {
   );
 }
 
+export async function inspectCloneSample(
+  jobId: string,
+  assetId: string,
+  sample: AudioSample,
+  caps: AudioCapabilities,
+  media: Pick<ReturnType<typeof createAudioMediaClient>, 'inspect'>,
+  signal: AbortSignal,
+): Promise<string> {
+  const info = await media
+    .inspect(
+      {
+        jobId,
+        assetId,
+        key: sample.key,
+        sizeBytes: sample.sizeBytes,
+        etag: sample.etag,
+        purpose: 'sample',
+      },
+      signal,
+    )
+    .catch((error: unknown) => {
+      if (error instanceof AudioError && error.code === 'AUDIO_INPUT_CHANGED')
+        throw new AudioError(HTTP_STATUS.CONFLICT, 'AUDIO_SAMPLE_CHANGED');
+      if (error instanceof AudioError && error.code === 'AUDIO_DURATION_INVALID')
+        throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_DURATION_INVALID');
+      if (error instanceof AudioError && error.code === 'AUDIO_INPUT_INVALID')
+        throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_FORMAT_INVALID');
+      throw error;
+    });
+  if (info.format !== sampleFormats[sample.contentType])
+    throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_FORMAT_INVALID');
+  if (
+    info.durationMs < Math.max(10, caps.sampleMinSeconds) * 1000 ||
+    info.durationMs > Math.min(300, caps.sampleMaxSeconds) * 1000
+  )
+    throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_DURATION_INVALID');
+  return info.sha256;
+}
+
 export async function readCloneSample(
   job: AudioJobRow,
   assets: Pick<AssetStore, 'owned'>,
@@ -95,43 +136,17 @@ export async function readCloneSample(
   const sample = job.input.sample;
   const id = job.input.sampleAssetId;
   if (!sample || !id || job.input.sampleAuthorization !== true)
-    throw new AudioError(400, 'AUDIO_SAMPLE_AUTHORIZATION_REQUIRED');
+    throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_AUTHORIZATION_REQUIRED');
   if (!objects.readAudio || !objects.ensureAudioPrivate)
-    throw new AudioError(503, 'AUDIO_STORAGE_UNAVAILABLE');
+    throw new AudioError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'AUDIO_STORAGE_UNAVAILABLE');
   const caps = job.admission.capabilities;
-  const info = await media
-    .inspect(
-      {
-        jobId: job.id,
-        assetId: id,
-        key: sample.key,
-        sizeBytes: sample.sizeBytes,
-        etag: sample.etag,
-        purpose: 'sample',
-      },
-      signal,
-    )
-    .catch((error: unknown) => {
-      if (error instanceof AudioError && error.code === 'AUDIO_INPUT_CHANGED')
-        throw new AudioError(409, 'AUDIO_SAMPLE_CHANGED');
-      if (error instanceof AudioError && error.code === 'AUDIO_DURATION_INVALID')
-        throw new AudioError(400, 'AUDIO_SAMPLE_DURATION_INVALID');
-      if (error instanceof AudioError && error.code === 'AUDIO_INPUT_INVALID')
-        throw new AudioError(400, 'AUDIO_SAMPLE_FORMAT_INVALID');
-      throw error;
-    });
-  if (info.format !== sampleFormats[sample.contentType])
-    throw new AudioError(400, 'AUDIO_SAMPLE_FORMAT_INVALID');
-  if (
-    info.durationMs < Math.max(10, caps.sampleMinSeconds) * 1000 ||
-    info.durationMs > Math.min(300, caps.sampleMaxSeconds) * 1000
-  )
-    throw new AudioError(400, 'AUDIO_SAMPLE_DURATION_INVALID');
+  const { sha256: confirmed, ...identity } = sample;
+  const sha256 = confirmed ?? (await inspectCloneSample(job.id, id, sample, caps, media, signal));
 
   // Ownership can change while a slow inspection is in progress. Recheck the
   // same asset before accessing its bytes and require its frozen object identity.
   const current = await sampleMetadata(assets, job.owner_id, id, caps.sampleMaxBytes);
-  if (!isDeepStrictEqual({ ...current, etag: sample.etag }, sample))
+  if (!isDeepStrictEqual({ ...current, etag: sample.etag }, identity))
     throw new AudioError(409, 'AUDIO_SAMPLE_CHANGED');
   const bytes = await objects
     .readAudio(sample.key, sample.etag, sample.sizeBytes, signal)
@@ -141,7 +156,7 @@ export async function readCloneSample(
         throw new AudioError(409, 'AUDIO_SAMPLE_CHANGED');
       throw error;
     });
-  if (bytes.byteLength !== sample.sizeBytes || sha256Bytes(bytes) !== info.sha256)
+  if (bytes.byteLength !== sample.sizeBytes || sha256Bytes(bytes) !== sha256)
     throw new AudioError(409, 'AUDIO_SAMPLE_CHANGED');
   // Legacy copies can lack SHA-256 metadata. Full inspection and the
   // conditional byte read above prove their contents before narrowing the ACL.

@@ -335,11 +335,12 @@ export function createProviderService(
       actor: Pick<ProviderPrincipal, 'userId'>,
       modelRef: string,
     ): Promise<VideoCapabilitiesView> {
-      const { route, reason, capabilitiesVersion } = await videoState(actor, modelRef);
+      const { model, route, reason, capabilitiesVersion } = await videoState(actor, modelRef);
       const modes = route
         ? videoCapabilityModes(
             route.route,
             videoRuntime && reason === null && videoRouteRuntimeAvailable(route.route),
+            model!.raw_model_id!,
           )
         : [];
       return {

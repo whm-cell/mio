@@ -2,9 +2,10 @@ import type { AssetObjectStore, AssetPrincipal } from '../assets/contracts.ts';
 import { mediaHlsPath } from '../compute/media/hls.ts';
 import type {
   AssetPreview,
-  HistoryContext,
+  HistoryClear,
   HistoryDeletion,
   HistoryQuery,
+  ProjectHistoryContext,
   ResolveInput,
 } from './contracts.ts';
 import type { AssetDerivative, AssetLibraryStore, ResolvableAsset } from './store.ts';
@@ -55,7 +56,11 @@ export function createAssetLibraryService(
     };
   }
 
-  async function historyView(actor: AssetPrincipal, query: HistoryQuery, context?: HistoryContext) {
+  async function historyView(
+    actor: AssetPrincipal,
+    query: HistoryQuery,
+    context?: ProjectHistoryContext,
+  ) {
     const rows = await store.history.list(actor.userId, query, context);
     const page = rows.slice(0, query.limit);
     const ids = page.map((row) => row.asset_id);
@@ -68,6 +73,8 @@ export function createAssetLibraryService(
       const asset = byId.get(row.asset_id);
       return {
         historyId: row.id,
+        taskId: row.business_task_id,
+        outputIndex: row.output_index,
         assetId: row.asset_id,
         mediaType: row.media_type,
         displayName: row.display_name,
@@ -95,6 +102,7 @@ export function createAssetLibraryService(
               JSON.stringify({
                 ownerId: actor.userId,
                 mediaType: query.mediaType,
+                ...(context === undefined ? { source: query.source ?? null } : {}),
                 completedAt: last.completed_at,
                 historySeq: last.history_seq,
               }),
@@ -123,10 +131,12 @@ export function createAssetLibraryService(
     },
     history: (actor: AssetPrincipal, query: HistoryQuery) => historyView(actor, query),
     /** context has already been authorized by the calling project/canvas domain. */
-    contextHistory: (actor: AssetPrincipal, query: HistoryQuery, context: HistoryContext) =>
+    contextHistory: (actor: AssetPrincipal, query: HistoryQuery, context: ProjectHistoryContext) =>
       historyView(actor, query, context),
     deleteHistory: (actor: AssetPrincipal, input: HistoryDeletion) =>
       store.history.delete(actor.userId, input),
+    clearHistory: (actor: AssetPrincipal, input: HistoryClear) =>
+      store.history.clear(actor.userId, input),
     async resolve(actor: AssetPrincipal, input: ResolveInput) {
       const materials = await store.resolveMaterials(actor.userId, input.materialIds);
       const sourceIds = materials.flatMap((item) =>

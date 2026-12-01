@@ -66,8 +66,10 @@ export async function lockAssetBinding(
   ownerId: string,
   ids: readonly string[],
   media?: MediaType | readonly ExpectedReferenceMedia[],
+  options?: { ownerLocked?: boolean },
 ) {
-  await lockAssetOwner(client, ownerId);
+  // A caller may reuse only its own transaction lock for this owner.
+  if (!options?.ownerLocked) await lockAssetOwner(client, ownerId);
   if (ids.length === 0) return [];
   const ready = await lockReadyAssets(
     client,
@@ -115,9 +117,10 @@ export async function addAssetHolders(
   ownerId: string,
   holders: readonly StorageHolder[],
   media?: MediaType | readonly ExpectedReferenceMedia[],
+  options?: { ownerLocked?: boolean },
 ): Promise<void> {
   const ids = [...new Set(holders.flatMap((holder) => holder.assetIds))];
-  await lockAssetBinding(client, ownerId, ids, media);
+  await lockAssetBinding(client, ownerId, ids, media, options);
   if (ids.length === 0) return;
   await insertAssetHolders(client, ownerId, holders);
 }
@@ -147,8 +150,9 @@ export async function replaceAssetHolders(
   ownerId: string,
   holders: readonly StorageHolder[],
   media?: MediaType | readonly ExpectedReferenceMedia[],
+  options?: { ownerLocked?: boolean },
 ): Promise<void> {
-  await addAssetHolders(client, ownerId, holders, media);
+  await addAssetHolders(client, ownerId, holders, media, options);
   if (holders.length === 0) return;
   const { rows } = await client.query<{ asset_id: string; holder_type: string; holder_id: string }>(
     `DELETE FROM mio_asset_holders p USING ${holderRecords}
@@ -232,9 +236,10 @@ export async function handoffAssetBootstrap(
   client: PoolClient,
   ownerId: string,
   assetIds: readonly string[],
+  options?: { ownerLocked?: boolean },
 ): Promise<void> {
   if (assetIds.length === 0) return;
-  await lockAssetOwner(client, ownerId);
+  if (!options?.ownerLocked) await lockAssetOwner(client, ownerId);
   await client.query(
     `DELETE FROM mio_asset_holders h WHERE h.owner_id=$1 AND h.asset_id=ANY($2::uuid[])
       AND h.holder_type='asset' AND h.holder_id=h.asset_id::text

@@ -1,5 +1,7 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
+import type { VideoMaterialReference } from '../../materials/video-references.ts';
+import { MaterialError } from '../../materials/contracts.ts';
 import type { MaterialService } from '../../materials/service.ts';
 import {
   releaseReservedVideoMaterials,
@@ -20,6 +22,7 @@ import {
   businessVideoReservations,
   decodeBusinessVideo,
   requireBusinessVideoParameters,
+  withCertifiedVideoImages,
 } from './business.ts';
 import type {
   DecodedBusinessVideo,
@@ -27,11 +30,21 @@ import type {
   VideoBusinessPreflight,
 } from './business.ts';
 import type { createVideoInputResolver } from './inputs.ts';
-import type { VideoCreateRequest, VideoCapabilitiesView, VideoMode } from './contracts.ts';
+import type {
+  CertifiedVideoSlot,
+  VideoCreateRequest,
+  VideoCapabilitiesView,
+  VideoMode,
+} from './contracts.ts';
 import type { VideoJobCommand } from './execution.ts';
 import type { VideoJobCursor } from './store.ts';
 
 type VideoReferenceTransaction = Parameters<typeof reserveVideoMaterials>[0];
+
+type WorkbenchVideoAdmission = {
+  source: 'workbench';
+  certifiedSlots: readonly CertifiedVideoSlot[];
+};
 
 function parseCursor(value: string | undefined): VideoJobCursor | undefined {
   if (value === undefined) return;
@@ -83,6 +96,14 @@ function inputSnapshot(request: VideoCreateRequest): VideoJobCommand['inputSnaps
       inputs.push({ assetId: image.assetId, mediaType: 'image', role: `subject:${subject.name}` });
   }
   return inputs;
+}
+
+function videoMaterialImages(references: readonly VideoMaterialReference[]) {
+  return references.map(({ index, material }) => ({
+    index,
+    materialId: material.materialId,
+    upstreamAssetId: material.upstreamAssetId,
+  }));
 }
 
 function routeSnapshot(snapshot: VideoAdmissionSnapshot): Record<string, unknown> {
@@ -160,7 +181,17 @@ export function createVideoGenerationService(
     admit(async () => {
       if (!/^onelink:model:[a-z0-9-]{1,256}$/.test(modelRef))
         throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
-      return currentProvider().videoCapabilities(actor, modelRef);
+      const view = await currentProvider().videoCapabilities(actor, modelRef);
+      return {
+        ...view,
+        modes: view.modes.map((mode) => ({
+          ...mode,
+          parameters: {
+            ...mode.parameters,
+            certifiedImages: mode.parameters?.certifiedImages === true && Boolean(materials),
+          },
+        })),
+      };
     });
 
   const currentSnapshot = async (
@@ -182,13 +213,21 @@ export function createVideoGenerationService(
   const create = async (
     actor: Pick<ProviderPrincipal, 'userId'>,
     request: VideoCreateRequest,
-    turnSignal?: AbortSignal,
-    toolSnapshot?: () => VideoAdmissionSnapshot,
-    business?: { input: DecodedBusinessVideo; preflight: VideoBusinessPreflight },
+    turnSignal: AbortSignal | undefined,
+    {
+      toolSnapshot,
+      business,
+      workbench,
+    }: {
+      toolSnapshot?: () => VideoAdmissionSnapshot;
+      business?: { input: DecodedBusinessVideo; preflight: VideoBusinessPreflight };
+      workbench?: WorkbenchVideoAdmission;
+    },
   ) => {
     const readSignal = turnSignal ? AbortSignal.any([turnSignal, stop.signal]) : stop.signal;
     readSignal.throwIfAborted();
-    const hash = business?.input.inputHash ?? videoRequestHash(request);
+    const certifiedSlots = workbench?.certifiedSlots;
+    const hash = business?.input.inputHash ?? videoRequestHash(request, certifiedSlots);
     const replay = async () => {
       const previous = await store.byRequest(actor.userId, request.requestId);
       readSignal.throwIfAborted();
@@ -223,11 +262,28 @@ export function createVideoGenerationService(
         if (concurrent) return concurrent;
       }
       signal.throwIfAborted();
+      if (
+        certifiedSlots?.length &&
+        error instanceof GenerationError &&
+        error.code === 'VIDEO_MODE_UNSUPPORTED'
+      )
+        throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_MATERIAL_MODE_UNSUPPORTED');
       throw error;
     }
     if (business) requireBusinessVideoParameters(business.input, snapshot);
-    else if (!validateVideoParameters(request.parameters, snapshot.route))
-      throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
+    else {
+      const parameters = certifiedSlots?.length
+        ? withCertifiedVideoImages(request.parameters, certifiedSlots)
+        : request.parameters;
+      if (
+        certifiedSlots?.length &&
+        !videoBusinessCapabilities(snapshot.route, snapshot.modelId, parameters.mode)
+          .certifiedImages
+      )
+        throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_MATERIAL_MODE_UNSUPPORTED');
+      if (!validateVideoParameters(parameters, snapshot.route))
+        throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
+    }
     const effective = { ...request.parameters };
     if (effective.watermark === undefined && snapshot.route.paramSpec.parameters?.watermark)
       effective.watermark = snapshot.defaultVideoWatermark;
@@ -237,7 +293,44 @@ export function createVideoGenerationService(
     const command: VideoJobCommand = {
       request: { ...request, parameters: effective },
       inputSnapshot: inputSnapshot(request),
+      ...(workbench === undefined ? {} : { source: workbench.source }),
     };
+    let attached: VideoMaterialReference[] | undefined;
+    if (certifiedSlots?.length) {
+      if (!materials)
+        throw new GenerationError(
+          HTTP_STATUS.SERVICE_UNAVAILABLE,
+          'MATERIAL_VERIFICATION_UNAVAILABLE',
+        );
+      const materialIds = [...new Set(certifiedSlots.map(({ materialId }) => materialId))];
+      let observed;
+      try {
+        observed = await materials.resolveVideoMaterials(
+          actor,
+          materialIds,
+          snapshot,
+          AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+        );
+      } catch (error) {
+        if (error instanceof MaterialError || error instanceof GenerationError) {
+          readSignal.throwIfAborted();
+          const concurrent = await replay();
+          if (concurrent) return concurrent;
+        }
+        if (error instanceof MaterialError && error.code === 'MATERIAL_UNAVAILABLE')
+          throw new GenerationError(
+            HTTP_STATUS.SERVICE_UNAVAILABLE,
+            'MATERIAL_VERIFICATION_UNAVAILABLE',
+          );
+        throw error;
+      }
+      signal.throwIfAborted();
+      const byId = new Map(observed.map((material) => [material.materialId, material]));
+      attached = certifiedSlots.map(({ index, materialId }) => ({
+        index,
+        material: byId.get(materialId)!,
+      }));
+    }
     if (business) {
       command.providerPrompt = business.input.providerPrompt;
       command.history = business.input.history;
@@ -249,13 +342,8 @@ export function createVideoGenerationService(
           HTTP_STATUS.SERVICE_UNAVAILABLE,
           'MATERIAL_VERIFICATION_UNAVAILABLE',
         );
-      if (references.length)
-        command.certifiedImages = references.map(({ index, material }) => ({
-          index,
-          materialId: material.materialId,
-          upstreamAssetId: material.upstreamAssetId,
-        }));
-    }
+      if (references.length) command.certifiedImages = videoMaterialImages(references);
+    } else if (attached) command.certifiedImages = videoMaterialImages(attached);
     const admitted: Record<string, unknown> = Object.fromEntries(
       (
         [
@@ -309,6 +397,7 @@ export function createVideoGenerationService(
         executionSnapshot,
         routeSnapshot(snapshot),
         signal,
+        attached,
       );
     } catch (error) {
       // The losing write was stopped, but another admission may have committed its request.
@@ -415,7 +504,7 @@ export function createVideoGenerationService(
     ) {
       return admit(() => {
         const input = decodeBusinessVideo(request);
-        return create(actor, input.request, turnSignal, undefined, { input, preflight });
+        return create(actor, input.request, turnSignal, { business: { input, preflight } });
       });
     },
     findByRequest(actor: Pick<ProviderPrincipal, 'userId'>, requestId: string) {
@@ -429,8 +518,11 @@ export function createVideoGenerationService(
       actor: Pick<ProviderPrincipal, 'userId'>,
       request: VideoCreateRequest,
       turnSignal?: AbortSignal,
+      workbench?: WorkbenchVideoAdmission,
     ) {
-      return admit(() => create(actor, request, turnSignal));
+      return admit(() =>
+        create(actor, request, turnSignal, workbench === undefined ? {} : { workbench }),
+      );
     },
     createFromTool(
       actor: Pick<ProviderPrincipal, 'userId'>,
@@ -450,7 +542,7 @@ export function createVideoGenerationService(
           expectedCapabilitiesVersion: admission.capabilitiesVersion,
           parameters: intent.parameters,
         };
-        return create(actor, request, turnSignal, admission.snapshot);
+        return create(actor, request, turnSignal, { toolSnapshot: admission.snapshot });
       });
     },
     get(actor: Pick<ProviderPrincipal, 'userId'>, jobId: string) {

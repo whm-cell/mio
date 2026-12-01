@@ -2,11 +2,13 @@ import type { Pool, PoolClient } from 'pg';
 import type { LegacyRecord } from './extract-format.ts';
 import { legacyUuid } from './input-primitives.ts';
 import type { LegacyFile, MigrationPlan } from './load-model.ts';
-import { requiredNativeAssetIds } from './load-model.ts';
+import { migrationMediaTypes, requiredNativeAssetIds } from './load-model.ts';
 import { auditNativeDomains } from './reconcile-native.ts';
 import type { ReconciliationDifference, TargetReaders } from './reconcile-native.ts';
 import { declaredMediaLinks, sourceFacts } from './source-facts.ts';
 import { SourceIndex, digest, sha } from './transform-core.ts';
+import { confirmedOutput } from './transform-history.ts';
+import { fileMatches } from './transform-media.ts';
 import type { SourceLink } from './transform-media.ts';
 
 interface ReconciliationInput {
@@ -96,7 +98,35 @@ function sourcePlacement(input: SourceIndex, files: readonly LegacyFile[]) {
   });
   const excludedIds = new Set(exclusions.map(({ sourceId }) => sourceId));
   const outputs = results.filter((row) => !excludedIds.has(row.id));
-  const aliases = new Set(results.flatMap((row) => (row.assetId === null ? [] : [row.assetId])));
+  const inventory = new Map(files.map((file) => [file.relativePath, file]));
+  const hasOriginal = (owner: string, assetId: string, allowed: readonly string[]) => {
+    const binding = input.get('asset', assetId);
+    if (binding?.ownerId !== owner || binding.storageObjectId === null) return false;
+    const object = input.get('storageObject', binding.storageObjectId);
+    if (!object || object.ownerId !== owner || object.derived) return false;
+    const file = inventory.get(object.relativePath);
+    return (
+      file !== undefined &&
+      allowed.some((type) => object.contentType.startsWith(type + '/')) &&
+      fileMatches(object, file)
+    );
+  };
+  const aliases = new Set<string>();
+  for (const row of results) {
+    if (row.assetId !== null) aliases.add(row.assetId);
+    if (
+      row.source.domain !== 'workbench' ||
+      !row.inputAssetIds?.length ||
+      !confirmedOutput(row) ||
+      row.deleted ||
+      row.assetId === null ||
+      input.get('asset', row.assetId)?.deleted ||
+      !hasOriginal(row.ownerId, row.assetId, [row.mediaType])
+    )
+      continue;
+    for (const assetId of row.inputAssetIds)
+      if (hasOriginal(row.ownerId, assetId, migrationMediaTypes)) aliases.add(assetId);
+  }
   const links = new Map<string, Extract<SourceLink, { business: true }>>();
   for (const entry of declaredMediaLinks(input)) {
     if (entry.link.assetId !== null) aliases.add(entry.link.assetId);
@@ -605,8 +635,8 @@ async function reconcile(target: TargetReaders, input: ReconciliationInput) {
       if (mappings.get(tuple(kind, scope.sourceId)) !== scope.id)
         issue(differences, 'WORK_MAP_MISSING_OR_CHANGED', kind, scope.sourceId);
   }
-  const native = await auditNativeDomains(target, plan, owners, differences);
   const neededAssets = requiredNativeAssetIds(plan);
+  const native = await auditNativeDomains(target, plan, owners, neededAssets, differences);
   const media = await readMedia(target.media, [...owners.values()], neededAssets);
   const verifiedUploads = auditUploads(input, source, media.uploads, differences);
   const assets = auditNativeAssets(

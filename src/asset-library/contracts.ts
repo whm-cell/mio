@@ -2,11 +2,13 @@ import { HttpError } from '@mio/foundation/errors';
 
 export type MediaType = 'image' | 'video' | 'audio';
 export type HistoryState = 'active' | 'recycled' | 'purged';
-export interface HistoryContext {
+export interface ProjectHistoryContext {
   readonly projectId: string;
   readonly contextType: string;
   readonly contextId: string;
 }
+export type HistoryContext = ProjectHistoryContext;
+export type HistorySource = 'workbench';
 export interface HistoryRegistration {
   readonly ownerId: string;
   readonly producerKind: string;
@@ -22,7 +24,7 @@ export interface HistoryRegistration {
   readonly displayName?: string;
   readonly sourceLabel: string;
   readonly sourceSnapshot: Readonly<Record<string, unknown>>;
-  readonly context?: HistoryContext;
+  readonly context?: { readonly contextType: 'workbench' } | ProjectHistoryContext;
   readonly width: number | null;
   readonly height: number | null;
   readonly durationSeconds: number | null;
@@ -40,11 +42,13 @@ export interface AudioAssetEvent {
 }
 export interface HistoryCursor {
   readonly ownerId: string;
+  readonly source?: HistorySource | null;
   readonly mediaType: MediaType | null;
   readonly completedAt: string | null;
   readonly historySeq: string;
 }
 export interface HistoryQuery {
+  readonly source?: HistorySource | null;
   readonly mediaType: MediaType | null;
   readonly limit: number;
   readonly cursor: HistoryCursor | null;
@@ -52,6 +56,11 @@ export interface HistoryQuery {
 export interface HistoryDeletion {
   readonly requestId: string;
   readonly historyIds: readonly string[];
+}
+export interface HistoryClear {
+  readonly requestId: string;
+  readonly source: HistorySource;
+  readonly mediaType: MediaType;
 }
 export interface ResolveContext {
   readonly type: 'canvas' | 'drama_project';
@@ -61,6 +70,7 @@ export interface ResolveInput {
   readonly assetIds: readonly string[];
   readonly materialIds: readonly string[];
   readonly context: ResolveContext | null;
+  readonly historyId?: string;
 }
 export interface AssetPreview {
   readonly originalUrl: string;

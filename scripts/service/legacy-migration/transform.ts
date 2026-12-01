@@ -1,6 +1,7 @@
 import type { LegacyRecord } from './extract-format.ts';
 import { invalid } from './input-primitives.ts';
 import type { LegacyFile, MigrationDrama, MigrationPlan } from './load-model.ts';
+import { requiredNativeAssetIds } from './load-model.ts';
 import { declareSourceFacts, sourceFacts } from './source-facts.ts';
 import { transformCanvases } from './transform-canvas.ts';
 import { transformDrama, transformStyles } from './transform-drama.ts';
@@ -40,11 +41,9 @@ function verifyDramaIdentities(projects: readonly MigrationDrama[]): void {
 
 function verifyAssetHolds(plan: MigrationPlan) {
   const held = new Set([
-    ...plan.users.flatMap((row) => (row.avatarAssetId === null ? [] : [row.avatarAssetId])),
-    ...plan.history.flatMap((row) => (row.assetId === null ? [] : [row.assetId])),
-    ...plan.references.flatMap((row) => row.assetIds),
+    ...requiredNativeAssetIds(plan),
     ...plan.archives.flatMap((row) => row.assetIds),
-    ...[...plan.materials, ...plan.materialArchive].flatMap((row) =>
+    ...plan.materialArchive.flatMap((row) =>
       row.sourceAssetId === null ? [] : [row.sourceAssetId],
     ),
   ]);

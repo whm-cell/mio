@@ -59,6 +59,9 @@ CREATE INDEX IF NOT EXISTS mio_history_owner_page
   ON mio_asset_history(owner_id,completed_at DESC NULLS LAST,history_seq DESC) WHERE state='active';
 CREATE INDEX IF NOT EXISTS mio_history_media_page
   ON mio_asset_history(owner_id,media_type,completed_at DESC NULLS LAST,history_seq DESC) WHERE state='active';
+CREATE INDEX IF NOT EXISTS mio_history_workbench_page
+  ON mio_asset_history(owner_id,media_type,completed_at DESC NULLS LAST,history_seq DESC)
+  WHERE state='active' AND context_type='workbench';
 CREATE INDEX IF NOT EXISTS mio_history_context_page
   ON mio_asset_history(owner_id,project_id,context_type,context_id,completed_at DESC NULLS LAST,history_seq DESC)
   WHERE state='active';
@@ -106,4 +109,16 @@ export async function checkAssetLibrarySchema(pool: Pick<Pool, 'query'>): Promis
   );
   if (indexes.rows[0]!.count !== '1')
     throw new Error('ASSET_LIBRARY_SCHEMA: open-root unique index required');
+  const workbench = await pool.query(
+    `SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+      JOIN pg_am am ON am.oid=c.relam
+      WHERE i.indisvalid AND i.indisready AND i.indrelid='mio_asset_history'::regclass
+        AND c.relname='mio_history_workbench_page' AND am.amname='btree'
+        AND i.indnatts=4 AND i.indnkeyatts=4 AND i.indoption::text='0 0 1 3'
+        AND ARRAY(SELECT pg_get_indexdef(i.indexrelid,k,true) FROM generate_series(1,4) k)
+          = ARRAY['owner_id','media_type','completed_at','history_seq']
+        AND pg_get_expr(i.indpred,i.indrelid)='((state = ''active''::text) AND (context_type = ''workbench''::text))'`,
+  );
+  if (workbench.rowCount !== 1)
+    throw new Error('ASSET_LIBRARY_SCHEMA: workbench history index required');
 }

@@ -81,6 +81,7 @@ export async function submitAudio(
     };
   if (admission.operation === 'tts') {
     const p = input.parameters!;
+    const { soundEffects, ...modification } = p.voiceModify ?? {};
     headers = { ...headers, 'content-type': 'application/json' };
     body = JSON.stringify({
       model: admission.modelId,
@@ -92,7 +93,16 @@ export async function submitAudio(
         speed: p.speed,
         vol: p.volume,
         pitch: p.pitch,
+        ...(p.emotion === undefined ? {} : { emotion: p.emotion }),
       },
+      ...(p.voiceModify === undefined
+        ? {}
+        : {
+            voice_modify: {
+              ...modification,
+              ...(soundEffects === undefined ? {} : { sound_effects: soundEffects }),
+            },
+          }),
       audio_setting: { format: p.format, sample_rate: 32000, bitrate: 128000, channel: 1 },
     });
   } else {

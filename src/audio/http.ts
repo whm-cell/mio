@@ -17,6 +17,7 @@ export function createAudioHandler(
   jobs?: AudioJobService,
 ) {
   const allowed = new Set(origins);
+  const generationEnabled = Boolean(jobs);
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const requestId = startHttpResponse(response);
     const fail = (status: number, code: string) =>
@@ -48,7 +49,7 @@ export function createAudioHandler(
           : refresh || create || clone || job
             ? ['POST']
             : match
-              ? ['GET', 'PATCH']
+              ? ['GET', 'PATCH', 'DELETE']
               : null;
       if (!methods) return fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
       if (request.method === 'OPTIONS') {
@@ -67,14 +68,26 @@ export function createAudioHandler(
       if (!(list || records || model) && url.searchParams.size)
         return fail(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
       const writing = request.method !== 'GET';
+      const deleting = request.method === 'DELETE';
       if (writing && !origin) return fail(HTTP_STATUS.FORBIDDEN, 'ORIGIN_REQUIRED');
-      if (writing && request.headers['content-type']?.split(';')[0]?.trim() !== 'application/json')
+      if (
+        writing &&
+        !deleting &&
+        request.headers['content-type']?.split(';')[0]?.trim() !== 'application/json'
+      )
         return fail(HTTP_STATUS.UNSUPPORTED_MEDIA_TYPE, 'JSON_REQUIRED');
       const headers = new Headers();
       if (request.headers.cookie) headers.set('cookie', request.headers.cookie);
       const actor = await identity(headers);
       if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
-      const body = writing ? await readJsonBody(request, 160 * 1024) : {};
+      if (
+        deleting &&
+        (request.headers['transfer-encoding'] !== undefined ||
+          (request.headers['content-length'] !== undefined &&
+            request.headers['content-length'] !== '0'))
+      )
+        return fail(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
+      const body = writing && !deleting ? await readJsonBody(request, 160 * 1024) : {};
       if (writing) {
         const current = await identity(headers);
         if (!current || current.userId !== actor.userId || current.sessionId !== actor.sessionId)
@@ -94,7 +107,9 @@ export function createAudioHandler(
       if (create || clone || job || records || record) {
         if (!jobs) return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'AUDIO_UNAVAILABLE');
         if (create || clone) {
-          const result = await (create ? jobs.create(actor, body) : jobs.clone(actor, body));
+          const result = await (create
+            ? jobs.create(actor, body, { source: 'workbench' })
+            : jobs.clone(actor, body));
           return send(result.job, result.created ? HTTP_STATUS.ACCEPTED : HTTP_STATUS.OK);
         }
         if (job) {
@@ -114,7 +129,8 @@ export function createAudioHandler(
             : await jobs.record(actor, record![1]!),
         );
       }
-      if (list) return send(await service.voices.list(actor.userId, url.searchParams));
+      if (list)
+        return send(await service.voices.list(actor.userId, url.searchParams, generationEnabled));
       if (refresh) {
         if (
           Object.keys(body).some((key) => key !== 'modelRef') ||
@@ -123,10 +139,18 @@ export function createAudioHandler(
           return fail(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
         return send(await service.voices.refresh(actor.userId));
       }
-      if (request.method === 'GET') return send(await service.voices.get(actor.userId, match![1]!));
+      if (request.method === 'GET')
+        return send(await service.voices.get(actor.userId, match![1]!, generationEnabled));
+      if (deleting) {
+        await service.voices.delete(actor.userId, match![1]!);
+        response.writeHead(HTTP_STATUS.NO_CONTENT).end();
+        return;
+      }
       if (Object.keys(body).length !== 1 || typeof body.favorite !== 'boolean')
         return fail(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
-      return send(await service.voices.favorite(actor.userId, match![1]!, body.favorite));
+      return send(
+        await service.voices.favorite(actor.userId, match![1]!, body.favorite, generationEnabled),
+      );
     } catch (error) {
       return error instanceof AudioError ||
         error instanceof VoiceError ||

@@ -141,7 +141,7 @@ export function createGenerationRunner(
   };
   const submit = async (row: GenerationExecution) => {
     const input = row.command.input;
-    if (!validateImageInputByRoute(input, row.command.route)) {
+    if (!validateImageInputByRoute(input, row.command.route, 'frozen')) {
       await store.terminal(row, 'rejected', 'IMAGE_INPUT_INVALID');
       return;
     }

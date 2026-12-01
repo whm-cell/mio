@@ -65,7 +65,7 @@ export function createRoutedImageProtocol(
     ): Promise<AsyncImageSubmission> {
       if (
         input.async !== true ||
-        !validateImageInputByRoute(input, route) ||
+        !validateImageInputByRoute(input, route, 'frozen') ||
         (input.operation ?? 'generate') !== operation ||
         !apiKey ||
         /[\r\n]/.test(apiKey)
@@ -106,7 +106,7 @@ export function createRoutedImageProtocol(
     ): Promise<AsyncImageQuery> {
       if (
         input.async !== true ||
-        !validateImageInputByRoute(input, route) ||
+        !validateImageInputByRoute(input, route, 'frozen') ||
         (input.operation ?? 'generate') !== operation ||
         !apiKey ||
         /[\r\n]/.test(apiKey) ||
@@ -161,7 +161,7 @@ export function createRoutedImageProtocol(
       read?: ReadImage,
     ): Promise<ImageSubmission> {
       if (
-        !validateImageInputByRoute(input, route) ||
+        !validateImageInputByRoute(input, route, 'frozen') ||
         (input.operation ?? 'generate') !== operation ||
         !apiKey ||
         /[\r\n]/.test(apiKey)

@@ -9,6 +9,7 @@ import {
   flag,
   int,
   invalid,
+  items,
   json,
   md5,
   maybe,
@@ -117,6 +118,18 @@ const taskId: Reader<string> = (value, path) => {
   const key = text(128, 1)(value, path);
   return /^[a-zA-Z0-9_.:-]+$/.test(key) ? key : invalid(path);
 };
+const modelRef: Reader<string> = (value, path) => {
+  const ref = text(270, 1)(value, path);
+  const stablePrefix = 'onelink:model:';
+  if (ref.startsWith(stablePrefix)) {
+    uuid(ref.slice(stablePrefix.length), path);
+    return ref;
+  }
+  const legacy = /^onelink:(?:chat|image|video|voice|music):(.+)$/s.exec(ref);
+  if (!legacy || Buffer.byteLength(legacy[1]!) > 256 || /[\u0000-\u001f\u007f]/.test(ref))
+    return invalid(path);
+  return ref;
+};
 const source = object({
   domain: choice(
     'canvas',
@@ -148,6 +161,8 @@ const readResult = object({
   state: choice('succeeded', 'failed', 'pending', 'cancelled', 'unknown'),
   deleted: flag,
   assetId: maybe(uuid),
+  inputAssetIds: items(uuid),
+  modelRef: maybe(modelRef),
   completedAt: completedTime,
   displayName: maybe(filename),
   displayPrompt: maybe(text()),
@@ -157,10 +172,20 @@ const readResult = object({
   durationSeconds: maybe(number(0)),
 });
 
-const result: Reader<ReturnType<typeof readResult>> = (value, path) => {
-  const input = readResult(value, path);
+type ExtractResult = Omit<ReturnType<typeof readResult>, 'inputAssetIds' | 'modelRef'> & {
+  readonly inputAssetIds?: readonly string[];
+  readonly modelRef?: string;
+};
+
+const result: Reader<ExtractResult> = (value, path) => {
+  const { inputAssetIds, modelRef, ...input } = readResult(value, path);
   bindTime(input.completedAt, resultCompletionColumns[input.source.domain], path + '.completedAt');
-  return input;
+  // Empty additions must keep the same source and history digests as v1 snapshots.
+  return {
+    ...input,
+    ...(inputAssetIds.length ? { inputAssetIds: [...new Set(inputAssetIds)] } : {}),
+    ...(modelRef === null ? {} : { modelRef }),
+  };
 };
 
 const readers = {

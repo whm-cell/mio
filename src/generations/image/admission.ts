@@ -274,8 +274,9 @@ export function createGenerationAdmission(
     modelRef: string,
     intent: ImageRequestParameters,
     tool?: { signal: AbortSignal },
-    history?: ImageBusinessHistory,
+    source?: ImageBusinessHistory | 'workbench',
   ) => {
+    const history = source === 'workbench' ? undefined : source;
     const replayOnly = validateRequest(requestId, modelRef, intent);
     tool?.signal.throwIfAborted();
     if (replayOnly && references(intent).ids.some((id) => !isUuidV4(id))) inputError();
@@ -379,6 +380,13 @@ export function createGenerationAdmission(
       if (!validateImageInputByRoute(input, route)) inputError();
       if (!imageReferencesWithinBudget(input))
         throw new GenerationError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'IMAGE_REFERENCE_LIMIT');
+      const defaultSize = route.requestDefaults.defaultSize;
+      if (
+        route.driver === 'volcengine-ark-images' &&
+        input.size === undefined &&
+        typeof defaultSize === 'string'
+      )
+        input.size = defaultSize;
       const async = snapshot.capabilityMetadata.image?.async;
       const command: GenerationRequest = {
         version: 1,
@@ -390,6 +398,7 @@ export function createGenerationAdmission(
         route,
         input,
         ...(history === undefined ? {} : { history }),
+        ...(source === 'workbench' ? { source } : {}),
         expiresAt:
           epochMs() +
           (parameters.async === true

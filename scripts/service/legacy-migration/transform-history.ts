@@ -1,6 +1,7 @@
 import type { LegacyData } from './extract-format.ts';
 import { invalid } from './input-primitives.ts';
 import type { MigrationHistory, MigrationMediaType } from './load-model.ts';
+import { migrationMediaTypes } from './load-model.ts';
 import { digest, issue, nativeId, stableId } from './transform-core.ts';
 import type { SourceIndex, TransformEvidence } from './transform-core.ts';
 import type { MigrationMedia } from './transform-media.ts';
@@ -90,6 +91,7 @@ function workbenchContext(source: ResultSource, row: LegacyResult, input: Source
       shotId: source.shotId,
       shotName: shotName ?? null,
       name: shotName ?? sessionName,
+      ...(row.modelRef === undefined ? {} : { modelRef: row.modelRef }),
     },
   };
 }
@@ -214,12 +216,34 @@ function historyIdentity(row: LegacyResult) {
   };
 }
 
+function workbenchInputs(
+  row: LegacyResult,
+  input: SourceIndex,
+  media: MigrationMedia,
+  evidence: TransformEvidence,
+) {
+  const mapped = new Set<string>();
+  for (const id of row.inputAssetIds ?? []) {
+    if (input.get('asset', id)?.ownerId !== row.ownerId) {
+      issue(evidence.residuals, 'WORKBENCH_INPUT_UNCONFIRMED', row.id, id);
+      continue;
+    }
+    const asset = media.asset(row.ownerId, id, id, migrationMediaTypes);
+    if (asset !== null) {
+      media.rawAliasIds.add(id);
+      mapped.add(asset.id);
+    }
+  }
+  return [...mapped];
+}
+
 function mediaHistory(
   row: LegacyResult,
   context: Context,
   asset: { id: string; filename: string } | null,
   deleted: boolean,
   completedAt: string | null,
+  inputAssetIds: readonly string[],
 ): MigrationHistory {
   const common = {
     ...historyIdentity(row),
@@ -243,7 +267,15 @@ function mediaHistory(
       assetId: null,
       sourceSnapshot: {},
     };
-  return { ...common, state: 'active', assetId: asset!.id };
+  return {
+    ...common,
+    state: 'active',
+    assetId: asset!.id,
+    inputAssetIds,
+    ...(inputAssetIds.length
+      ? { sourceSnapshot: { ...context.sourceSnapshot, inputAssetIds } }
+      : {}),
+  };
 }
 
 export function reconciledCompletion(
@@ -333,9 +365,15 @@ export function transformHistory(
           'result',
         );
     const completedAt = render?.completedAt ?? row.completedAt?.instant ?? null;
-    if (deleted || asset !== null)
-      rows.push(mediaHistory(row, context, asset, deleted, completedAt));
-    else residual++;
+    if (!deleted && asset === null) {
+      residual++;
+      continue;
+    }
+    const inputs =
+      !deleted && row.source.domain === 'workbench'
+        ? workbenchInputs(row, input, media, evidence)
+        : [];
+    rows.push(mediaHistory(row, context, asset, deleted, completedAt, inputs));
   }
   return { rows, expected, residual, excluded: old.length - expected };
 }

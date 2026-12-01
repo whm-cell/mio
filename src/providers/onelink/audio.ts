@@ -1,5 +1,6 @@
 import { AUDIO_SAMPLE_BYTES, AUDIO_TEXT_BYTES, AUDIO_TEXT_POINTS } from '../../audio/contracts.ts';
 import type { AudioCapabilities, AudioOperation, AudioRange } from '../../audio/contracts.ts';
+import { workbenchAudioCapabilities } from '../../audio/workbench.ts';
 import type { PlatformRouteRecord } from '../contracts.ts';
 export const AUDIO_ROUTES = {
   tts: { operation: 'audio.tts', driver: 'minimax-tts', path: '/minimax/v1/t2a_v2' },
@@ -70,10 +71,9 @@ export function audioCapabilities(value: unknown): AudioCapabilities | undefined
     return;
   return structuredClone(v);
 }
-export function validAudioRoute(v: Record<string, unknown>): boolean {
+function routeAudioCapabilities(v: Record<string, unknown>): AudioCapabilities | undefined {
   const spec = Object.values(AUDIO_ROUTES).find((r) => r.operation === v.operation);
-  return (
-    !!spec &&
+  return !!spec &&
     v.driver === spec.driver &&
     v.submitPath === spec.path &&
     v.vendor === 'minimax' &&
@@ -87,34 +87,34 @@ export function validAudioRoute(v: Record<string, unknown>): boolean {
           typeof v[key] === 'object' &&
           !Array.isArray(v[key]) &&
           Object.keys(v[key] as object).length === 0),
-    ) &&
-    !!audioCapabilities(v.paramSpec)
-  );
+    )
+    ? audioCapabilities(v.paramSpec)
+    : undefined;
+}
+export function validAudioRoute(v: Record<string, unknown>): boolean {
+  return routeAudioCapabilities(v) !== undefined;
 }
 export function resolveAudioRoute(row: PlatformRouteRecord, operation: AudioOperation) {
-  if (
-    !row.enabled ||
-    row.operation !== AUDIO_ROUTES[operation].operation ||
-    !validAudioRoute({
-      operation: row.operation,
-      driver: row.driver,
-      vendor: row.vendor,
-      classification: row.classification,
-      submitPath: row.submit_path,
-      editPath: row.edit_path,
-      queryPathTemplate: row.query_path_template,
-      paramSpec: row.param_spec,
-      requestDefaults: row.request_defaults,
-      outputSpec: row.output_spec,
-      capabilityMetadata: row.capability_metadata,
-    })
-  )
-    return;
+  if (!row.enabled || row.operation !== AUDIO_ROUTES[operation].operation) return;
+  const capabilities = routeAudioCapabilities({
+    operation: row.operation,
+    driver: row.driver,
+    vendor: row.vendor,
+    classification: row.classification,
+    submitPath: row.submit_path,
+    editPath: row.edit_path,
+    queryPathTemplate: row.query_path_template,
+    paramSpec: row.param_spec,
+    requestDefaults: row.request_defaults,
+    outputSpec: row.output_spec,
+    capabilityMetadata: row.capability_metadata,
+  });
+  if (!capabilities) return;
   return {
     operation: AUDIO_ROUTES[operation].operation,
     profile: AUDIO_ROUTES[operation].driver,
     submitPath: row.submit_path,
-    capabilities: audioCapabilities(row.param_spec)!,
+    capabilities: workbenchAudioCapabilities(capabilities, operation, row.raw_model_id),
     declarationVersion: row.declaration_version,
     source: row.source,
     sourceKind: row.source_kind,

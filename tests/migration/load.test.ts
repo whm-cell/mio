@@ -125,6 +125,7 @@ test('writes runtime-readable account, provider, canvas and U1 rows without revi
     ...common,
     businessTaskId: randomUUID(),
     state: 'active',
+    inputAssetIds: [],
     completedAt: user.createdAt,
     assetId: asset.id,
   };
@@ -133,6 +134,7 @@ test('writes runtime-readable account, provider, canvas and U1 rows without revi
     ...common,
     businessTaskId: randomUUID(),
     state: 'active',
+    inputAssetIds: [],
     completedAt: null,
     assetId: asset.id,
     sourceDeleted: true,

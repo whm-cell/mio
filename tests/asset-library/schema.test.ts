@@ -75,6 +75,24 @@ it('startup checks are read-only and reject missing fences/open-root uniqueness 
   ).toBe(null);
 });
 
+it('requires the exact active workbench pagination index and adds it without changing history', async () => {
+  const f = await libraryFixture();
+  const { historyId } = await f.history({ context: { contextType: 'workbench' } });
+  await f.pool.query('DROP INDEX mio_history_workbench_page');
+  await expect(checkAssetLibrarySchema(f.pool)).rejects.toThrow('workbench history index');
+  await f.pool.query(`CREATE INDEX mio_history_workbench_page
+    ON mio_asset_history(owner_id,media_type,completed_at DESC,history_seq DESC)
+    WHERE state='active' AND context_type='workbench'`);
+  await expect(checkAssetLibrarySchema(f.pool)).rejects.toThrow('workbench history index');
+  await f.pool.query('DROP INDEX mio_history_workbench_page');
+  await f.pool.query(assetSchemaSQL);
+  await f.pool.query(assetSchemaSQL);
+  await checkAssetLibrarySchema(f.pool);
+  expect((await f.pool.query('SELECT id,context_type FROM mio_asset_history')).rows).toEqual([
+    { id: historyId, context_type: 'workbench' },
+  ]);
+});
+
 it('uses database media/state enums and enforces exactly one open batch per root', async () => {
   const f = await libraryFixture();
   const history = await f.history();

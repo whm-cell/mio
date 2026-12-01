@@ -1,10 +1,14 @@
-import { createId } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
 import { setImmediate as yieldToRequests } from 'node:timers/promises';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { Pool, PoolClient } from 'pg';
 import { AssetLibraryError } from './contracts.ts';
-import type { HistoryContext, HistoryDeletion, HistoryQuery } from './contracts.ts';
+import type {
+  HistoryClear,
+  HistoryDeletion,
+  HistoryQuery,
+  ProjectHistoryContext,
+} from './contracts.ts';
 import type { RecycleQuery, RecycleSelection } from './recycle-contracts.ts';
 import { restorePersonalPositions } from '../personal-library/operations.ts';
 import type { FolderRow, ItemRow } from '../personal-library/tree.ts';
@@ -24,16 +28,17 @@ export class HistoryStore {
   async list(
     ownerId: string,
     query: HistoryQuery,
-    context?: HistoryContext,
+    context?: ProjectHistoryContext,
   ): Promise<HistoryRow[]> {
     const cursor = query.cursor;
     return (
       await this.pool.query<HistoryRow>(
-        `SELECT id,asset_id,media_type,history_seq,
+        `SELECT id,asset_id,media_type,history_seq,business_task_id,output_index,
         to_char(completed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS completed_at,
         display_prompt,transcript,display_name,source_snapshot,source_deleted,width,height,duration_seconds
        FROM mio_asset_history WHERE owner_id=$1 AND state='active'
         AND ($2::text IS NULL OR media_type=$2)
+        ${query.source === 'workbench' ? "AND context_type='workbench'" : ''}
         AND ($3::bigint IS NULL OR
           ($4::timestamptz IS NOT NULL AND (completed_at<$4::timestamptz
             OR (completed_at=$4::timestamptz AND history_seq<$3) OR completed_at IS NULL))
@@ -64,6 +69,19 @@ export class HistoryStore {
         input.historyIds,
         () => deleteHistoryRows(client, ownerId, input.historyIds),
       ),
+    );
+  }
+
+  clear(ownerId: string, { requestId, ...filter }: HistoryClear) {
+    return libraryWrite(this.pool, ownerId, (client) =>
+      replayLibraryWrite(client, ownerId, 'history.clear', requestId, filter, async () => {
+        const { rows } = await client.query<{ count: number }>(
+          `${recycleHistoryRowsSQL("context_type='workbench' AND media_type=$2")}
+          SELECT count(*)::integer AS count FROM histories`,
+          [ownerId, filter.mediaType],
+        );
+        return { clearedCount: rows[0]!.count };
+      }),
     );
   }
 }
@@ -129,62 +147,56 @@ async function replayLibraryWrite<T>(
   return result;
 }
 
+function recycleHistoryRowsSQL(filter: string): string {
+  return `WITH targets AS MATERIALIZED (
+      SELECT id,asset_id,gen_random_uuid() AS batch_id,
+        jsonb_build_object('displayName',display_name,'source',source_snapshot) AS snapshot
+      FROM mio_asset_history WHERE owner_id=$1 AND state='active' AND ${filter}
+    ), batches AS (
+      INSERT INTO mio_recycle_batches(id,owner_id,root_kind,root_id,state,deleted_at,expires_at,original_snapshot)
+      SELECT batch_id,$1,'history',id,'open',statement_timestamp(),
+        statement_timestamp()+interval '30 days',snapshot FROM targets
+      RETURNING id
+    ), members AS (
+      INSERT INTO mio_recycle_members(owner_id,batch_id,member_kind,member_id,asset_id,original_snapshot)
+      SELECT $1,t.batch_id,'history',t.id,t.asset_id,t.snapshot FROM targets t JOIN batches b ON b.id=t.batch_id
+    ), batch_holds AS (
+      INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+      SELECT $1,t.asset_id,'recycle_batch',t.batch_id::text FROM targets t JOIN batches b ON b.id=t.batch_id
+      RETURNING holder_id
+    ), histories AS (
+      UPDATE mio_asset_history h SET state='recycled',recycle_batch_id=t.batch_id
+      FROM targets t JOIN batch_holds bh ON bh.holder_id=t.batch_id::text
+      WHERE h.owner_id=$1 AND h.id=t.id RETURNING h.id,h.recycle_batch_id
+    ), released AS (
+      DELETE FROM mio_asset_holders h USING histories r
+      WHERE h.owner_id=$1 AND h.holder_type='history' AND h.holder_id=r.id::text
+    )`;
+}
+
 async function deleteHistoryRows(
   client: PoolClient,
   ownerId: string,
   ids: readonly string[],
 ): Promise<HistoryDeletionResult> {
-  const { rows } = await client.query<HistoryRow & { state: string }>(
-    `SELECT * FROM mio_asset_history WHERE owner_id=$1 AND id=ANY($2::uuid[])
+  const args = [ownerId, ids];
+  const { rows } = await client.query<{ state: string }>(
+    `SELECT state FROM mio_asset_history WHERE owner_id=$1 AND id=ANY($2::uuid[])
       ORDER BY id FOR UPDATE`,
-    [ownerId, ids],
+    args,
   );
   if (rows.length !== ids.length)
     throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'HISTORY_NOT_FOUND');
   if (rows.some((row) => row.state !== 'active'))
     throw new AssetLibraryError(HTTP_STATUS.CONFLICT, 'HISTORY_NOT_ACTIVE');
-  const byId = new Map(rows.map((row) => [row.id, row]));
-  const records = ids.map((id) => {
-    const row = byId.get(id)!;
-    return {
-      history_id: id,
-      batch_id: createId(),
-      asset_id: row.asset_id,
-      snapshot: { displayName: row.display_name, source: row.source_snapshot },
-    };
-  });
-  const args = [ownerId, JSON.stringify(records)];
-  const members = `jsonb_to_recordset($2::jsonb)
-    AS r(history_id uuid,batch_id uuid,asset_id uuid,snapshot jsonb)`;
-  await client.query(
-    `INSERT INTO mio_recycle_batches(id,owner_id,root_kind,root_id,state,deleted_at,expires_at,original_snapshot)
-      SELECT batch_id,$1,'history',history_id,'open',statement_timestamp(),
-        statement_timestamp()+interval '30 days',snapshot FROM ${members}`,
+  const recycled = await client.query<{ id: string; recycle_batch_id: string }>(
+    `${recycleHistoryRowsSQL('id=ANY($2::uuid[])')}
+      SELECT id,recycle_batch_id FROM histories`,
     args,
   );
-  await client.query(
-    `INSERT INTO mio_recycle_members(owner_id,batch_id,member_kind,member_id,asset_id,original_snapshot)
-      SELECT $1,batch_id,'history',history_id,asset_id,snapshot FROM ${members}`,
-    args,
-  );
-  // Add the batch holds before releasing history. Round trips stay constant for up to 200 rows.
-  await client.query(
-    `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
-      SELECT $1,asset_id,'recycle_batch',batch_id::text FROM ${members}`,
-    args,
-  );
-  await client.query(
-    `UPDATE mio_asset_history h SET state='recycled',recycle_batch_id=r.batch_id
-      FROM ${members} WHERE h.owner_id=$1 AND h.id=r.history_id`,
-    args,
-  );
-  await client.query(
-    `DELETE FROM mio_asset_holders WHERE owner_id=$1 AND holder_type='history'
-      AND holder_id=ANY($2::text[])`,
-    [ownerId, ids],
-  );
+  const batches = new Map(recycled.rows.map((row) => [row.id, row.recycle_batch_id]));
   return {
-    items: records.map((row) => ({ historyId: row.history_id, recycleBatchId: row.batch_id })),
+    items: ids.map((historyId) => ({ historyId, recycleBatchId: batches.get(historyId)! })),
   };
 }
 
@@ -381,7 +393,7 @@ async function purgeBatches(
         AND (NOT $3::boolean OR expires_at<=statement_timestamp()) RETURNING id
     ), histories AS (
       UPDATE mio_asset_history SET state='purged',asset_id=NULL
-      WHERE owner_id=$1 AND state='recycled' AND recycle_batch_id IN(SELECT id FROM purged)
+      WHERE owner_id=$1 AND state='recycled' AND recycle_batch_id IN(SELECT id FROM purged) RETURNING id
     ), folders AS (
       UPDATE mio_personal_folders SET state='purged',revision=revision+1
       WHERE owner_id=$1 AND state='recycled' AND recycle_batch_id IN(SELECT id FROM purged)
@@ -391,8 +403,10 @@ async function purgeBatches(
     ), members AS (
       DELETE FROM mio_recycle_members WHERE owner_id=$1 AND batch_id IN(SELECT id FROM purged)
     ), holds AS (
-      DELETE FROM mio_asset_holders WHERE owner_id=$1 AND holder_type='recycle_batch'
-        AND holder_id IN(SELECT id::text FROM purged)
+      DELETE FROM mio_asset_holders WHERE owner_id=$1 AND (
+        (holder_type='recycle_batch' AND holder_id IN(SELECT id::text FROM purged))
+        OR (holder_type='history_input' AND holder_id IN(SELECT id::text FROM histories))
+      )
     ) SELECT count(*)::integer AS count FROM purged`,
     [ownerId, ids, dueOnly],
   );

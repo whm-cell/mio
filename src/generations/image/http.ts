@@ -91,6 +91,7 @@ export function createGenerationHandler(
           value.requestId,
           value.modelRef,
           value.parameters as { prompt: string },
+          'workbench',
         );
         response
           .writeHead(HTTP_STATUS.ACCEPTED, { 'content-type': 'application/json' })

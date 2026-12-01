@@ -1,4 +1,8 @@
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
+import { createServer } from 'node:http';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { Pool } from 'pg';
 import { authDatabase } from '../support/auth-database.ts';
@@ -13,9 +17,16 @@ import { submitAudio } from '../../src/integrations/onelink/audio.ts';
 import type { downloadAudio } from '../../src/integrations/onelink/audio.ts';
 import type { AudioJobRow } from '../../src/audio/jobs/store.ts';
 import { AudioError } from '../../src/audio/contracts.ts';
+import { VoiceError } from '../../src/audio/voices/contracts.ts';
+import { ProviderError } from '../../src/providers/contracts.ts';
+import { AUDIO_INSPECT_PROFILE } from '@mio/compute-contracts';
 import type { AudioInspectionInput, AudioInspection } from '@mio/compute-contracts';
 import { AudioMediaError } from '../../src/audio/media.ts';
 import { enqueueAudioAssetEvent } from '../../src/audio/jobs/asset-outbox.ts';
+import { createAudioHandler } from '../../src/audio/http.ts';
+import { VOICE_PREVIEW_TEXT } from '../../src/audio/workbench.ts';
+import { inspectAudio, paths } from '../../compute/src/adapters/media.ts';
+import { listenLoopback } from '../support/http-server.ts';
 
 const parameters = { speed: 1, volume: 1, pitch: 0, format: 'wav' as const };
 const capabilities = {
@@ -53,9 +64,8 @@ afterAll(async () => {
   await database?.close();
   await assetDatabase?.close();
 });
-async function fixture() {
-  const modelId = 'audio-job-' + randomUUID(),
-    otherModelId = 'audio-other-' + randomUUID(),
+async function fixture(modelId = 'audio-job-' + randomUUID()) {
+  const otherModelId = 'audio-other-' + randomUUID(),
     config = { databaseURL: database.url, masterKey: randomBytes(32), masterKeyId: 'audio-test' };
   const store = await createProviderStore(config),
     actor = { userId: randomUUID(), sessionId: 'synthetic-session' };
@@ -182,6 +192,7 @@ async function fixture() {
       inspectObject,
     );
   const baseStore = providers.audioStore;
+  const findRequest = vi.fn(baseStore.request);
   const assets = new AssetStore(assetPool);
   const publishAudio = vi.fn((input: Parameters<AssetStore['publishAudio']>[0]) =>
     assets.publishAudio(input),
@@ -190,6 +201,7 @@ async function fixture() {
     createAudioJobService(
       {
         ...baseStore,
+        request: findRequest,
         publish: async (...args) => {
           if (failPublish) throw new Error('PG_PUBLISH_FAILED');
           return baseStore.publish(...args);
@@ -229,14 +241,14 @@ async function fixture() {
     });
     return jobs.get(actor, jobId);
   };
-  const sample = async () => {
+  const sample = async (bytes = output) => {
     const id = randomUUID(),
       key = `mio/raw/${id}/${randomUUID()}`,
-      sha256 = createHash('sha256').update(output).digest('hex');
-    objects.set(key, { bytes: output, etag: 'sample-etag', sha256 });
+      sha256 = createHash('sha256').update(bytes).digest('hex');
+    objects.set(key, { bytes, etag: 'sample-etag', sha256 });
     await assetPool.query(
       `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,expires_at) VALUES($1,$2,'sample.wav','audio/wav',$3,$4,$4,'ready','sample-etag',now())`,
-      [id, actor.userId, output.length, key],
+      [id, actor.userId, bytes.length, key],
     );
     return id;
   };
@@ -247,11 +259,13 @@ async function fixture() {
     modelId,
     head,
     headObject,
+    readSampleBytes: (key: string) => objects.get(key)!.bytes,
     ensureAudioPrivate,
     submit,
     download,
     output,
     baseStore,
+    findRequest,
     inspect,
     inspectObject,
     assets,
@@ -270,9 +284,12 @@ async function fixture() {
     }),
     settled,
     sample,
+    startPeer() {
+      return (replacement ??= startJobs());
+    },
     async restart() {
       await jobs.close();
-      return (replacement = startJobs());
+      return (replacement ??= startJobs());
     },
     replaceSample(id: string) {
       const key = [...objects.keys()].find((key) => key.startsWith(`mio/raw/${id}/`))!;
@@ -299,7 +316,7 @@ function cloneWithAudition(f: Awaited<ReturnType<typeof fixture>>, sampleAssetId
     bytes: Buffer.from('checkpoint-audio-fixture'),
     voiceId: input.voiceId!,
   }));
-  return f.jobs.clone(f.actor, {
+  return f.jobs.cloneFromTool(f.actor, {
     requestId: randomUUID(),
     modelRef: f.modelRef,
     sampleAssetId,
@@ -616,7 +633,7 @@ it('keeps a failed clone voice conflict terminal after clearing its audition che
     auditionText: 'Synthetic audition',
     sampleAuthorization: true,
   };
-  const { job } = await f.jobs.clone(f.actor, body);
+  const { job } = await f.jobs.cloneFromTool(f.actor, body);
   const failed = await f.settled(job.jobId, 'failed');
   expect(failed).toMatchObject({
     errorCode: 'AUDIO_VOICE_CONFLICT',
@@ -635,7 +652,7 @@ it('keeps a failed clone voice conflict terminal after clearing its audition che
   expect(await f.jobs.recover(f.actor, job.jobId)).toEqual(failed);
   expect(await f.jobs.recover(f.actor, job.jobId)).toEqual(failed);
   expect(await f.jobs.cancel(f.actor, job.jobId)).toEqual(failed);
-  expect(await f.jobs.clone(f.actor, body)).toEqual({ created: false, job: failed });
+  expect(await f.jobs.cloneFromTool(f.actor, body)).toEqual({ created: false, job: failed });
   expect(f.submit).toHaveBeenCalledOnce();
   expect(f.publishAudio).toHaveBeenCalledOnce();
   expect(
@@ -888,7 +905,7 @@ it("rejects another owner's sample in the separate asset database before supplie
     f.jobs.freezeContext(f.actor, { modelRef: f.modelRef, sample }),
   ).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND', status: 404 });
   await expect(
-    f.jobs.clone(f.actor, {
+    f.jobs.cloneFromTool(f.actor, {
       requestId: randomUUID(),
       modelRef: f.modelRef,
       sampleAssetId,
@@ -925,7 +942,7 @@ it('checks ownership and rejects undeclared parameters, oversized text and missi
     f.jobs.create(f.actor, { ...f.body, text: '字'.repeat(10001) }),
   ).rejects.toMatchObject({ code: 'AUDIO_TEXT_INVALID' });
   await expect(
-    f.jobs.clone(f.actor, {
+    f.jobs.cloneFromTool(f.actor, {
       requestId: randomUUID(),
       modelRef: f.modelRef,
       sampleAssetId: randomUUID(),
@@ -963,7 +980,7 @@ it.each(['owner', 'pending', 'deleting', 'deleted'] as const)(
       }
       return result;
     });
-    await expect(f.jobs.clone(f.actor, body)).rejects.toMatchObject({
+    await expect(f.jobs.cloneFromTool(f.actor, body)).rejects.toMatchObject({
       status: 404,
       code: 'ASSET_NOT_FOUND',
     });
@@ -987,11 +1004,13 @@ it.each(['owner', 'pending', 'deleting', 'deleted'] as const)(
       code: 'ASSET_NOT_FOUND',
     });
     expect(replay).not.toHaveBeenCalled();
-    expect(await f.jobs.clone(f.actor, body)).toEqual({ created: false, job: failed });
-    await expect(f.jobs.clone(f.actor, { ...body, name: 'changed' })).rejects.toMatchObject({
-      status: 409,
-      code: 'REQUEST_CONFLICT',
-    });
+    expect(await f.jobs.cloneFromTool(f.actor, body)).toEqual({ created: false, job: failed });
+    await expect(f.jobs.cloneFromTool(f.actor, { ...body, name: 'changed' })).rejects.toMatchObject(
+      {
+        status: 409,
+        code: 'REQUEST_CONFLICT',
+      },
+    );
     expect(f.head).toHaveBeenCalledTimes(1);
     expect(f.submit).not.toHaveBeenCalled();
     expect(
@@ -1038,7 +1057,7 @@ it.each(['owner', 'pending', 'deleting', 'deleted'] as const)(
     const apply = vi
       .spyOn(f.assets, 'applyAudioAssetEvent')
       .mockRejectedValueOnce(new Error('media unavailable'));
-    await expect(f.jobs.clone(f.actor, body)).rejects.toMatchObject({
+    await expect(f.jobs.cloneFromTool(f.actor, body)).rejects.toMatchObject({
       status: 503,
       code: 'AUDIO_STORAGE_UNAVAILABLE',
     });
@@ -1073,7 +1092,7 @@ it.each(['owner', 'pending', 'deleting', 'deleted'] as const)(
       errorCode: 'ASSET_NOT_FOUND',
       upstreamConfirmed: false,
     });
-    expect(await f.jobs.clone(f.actor, body)).toEqual({ created: false, job: failed });
+    expect(await f.jobs.cloneFromTool(f.actor, body)).toEqual({ created: false, job: failed });
     await f.baseStore.assetOutbox.deliver((id, event) => f.assets.applyAudioAssetEvent(id, event));
     expect(
       (
@@ -1108,7 +1127,7 @@ it('retries a transient sample admission failure under the same request identity
     .spyOn(f.assets, 'applyAudioAssetEvent')
     .mockRejectedValueOnce(new Error('media unavailable'));
   const snapshot = vi.spyOn(f.providers, 'snapshotAudio');
-  await expect(f.jobs.clone(f.actor, body)).rejects.toMatchObject({
+  await expect(f.jobs.cloneFromTool(f.actor, body)).rejects.toMatchObject({
     status: 503,
     code: 'AUDIO_STORAGE_UNAVAILABLE',
   });
@@ -1119,10 +1138,10 @@ it('retries a transient sample admission failure under the same request identity
     )
   ).rows[0]!;
   expect(await f.jobs.get(f.actor, queued.id)).toMatchObject({ status: 'queued', errorCode: null });
-  const retry = await f.jobs.clone(f.actor, body);
+  const retry = await f.jobs.cloneFromTool(f.actor, body);
   expect(retry).toMatchObject({ created: false, job: { jobId: queued.id } });
   const ready = await f.settled(queued.id, 'ready');
-  expect(await f.jobs.clone(f.actor, body)).toEqual({ created: false, job: ready });
+  expect(await f.jobs.cloneFromTool(f.actor, body)).toEqual({ created: false, job: ready });
   expect(snapshot).toHaveBeenCalledTimes(1);
   expect(f.submit).toHaveBeenCalledTimes(1);
   expect(apply.mock.calls.filter(([id]) => id === queued.id)).toHaveLength(2);
@@ -1153,7 +1172,7 @@ it('rolls back a rejected sample admission if its failure record cannot be commi
     CREATE TRIGGER reject_sample_admission_failure BEFORE INSERT ON mio_audio_creation_outbox
     FOR EACH ROW WHEN (NEW.owner_id='${f.actor.userId}') EXECUTE FUNCTION reject_sample_admission_failure()`);
   try {
-    await expect(f.jobs.clone(f.actor, body)).rejects.toMatchObject({
+    await expect(f.jobs.cloneFromTool(f.actor, body)).rejects.toMatchObject({
       status: 503,
       code: 'AUDIO_STORAGE_UNAVAILABLE',
     });
@@ -1177,7 +1196,7 @@ it('rolls back a rejected sample admission if its failure record cannot be commi
       'DROP TRIGGER reject_sample_admission_failure ON mio_audio_creation_outbox; DROP FUNCTION reject_sample_admission_failure()',
     );
   }
-  await expect(f.jobs.clone(f.actor, body)).rejects.toMatchObject({
+  await expect(f.jobs.cloneFromTool(f.actor, body)).rejects.toMatchObject({
     status: 404,
     code: 'ASSET_NOT_FOUND',
   });
@@ -1244,7 +1263,7 @@ it('cancels a clone during sample inspection before any supplier POST', async ()
     await resume.promise;
     return f.inspectObject(input);
   });
-  const { job } = await f.jobs.clone(f.actor, f.cloneBody(sampleAssetId));
+  const { job } = await f.jobs.cloneFromTool(f.actor, f.cloneBody(sampleAssetId));
   await entered.promise;
   try {
     expect(await f.jobs.cancel(f.actor, job.jobId)).toMatchObject({
@@ -1291,7 +1310,7 @@ it('rejects a changed sample after a completed inspection and keeps the supplier
     await resume.promise;
     return inspected;
   });
-  const { job } = await f.jobs.clone(f.actor, f.cloneBody(sampleAssetId));
+  const { job } = await f.jobs.cloneFromTool(f.actor, f.cloneBody(sampleAssetId));
   await entered.promise;
   f.replaceSample(sampleAssetId);
   resume.resolve();
@@ -1311,12 +1330,12 @@ it('preserves a confirmed clone without an audition as terminal, without publish
       Response.json({ base_resp: { status_code: 0 } }),
     ),
   );
-  const { job } = await f.jobs.clone(f.actor, f.cloneBody(sampleAssetId));
+  const { job } = await f.jobs.cloneFromTool(f.actor, f.cloneBody(sampleAssetId));
   expect(await f.settled(job.jobId, 'failed')).toMatchObject({
     upstreamConfirmed: true,
     errorCode: 'AUDIO_AUDITION_MISSING',
     recordId: null,
-    voiceRef: null,
+    voiceRef: job.voiceRef,
     recoverable: false,
   });
   await expect(f.jobs.recover(f.actor, job.jobId)).rejects.toMatchObject({
@@ -1359,7 +1378,7 @@ it('closes fresh clone admission when the exact route is disabled during asset H
     await resume.promise;
     return f.headObject(key);
   });
-  const pending = f.jobs.clone(f.actor, f.cloneBody(sampleAssetId));
+  const pending = f.jobs.cloneFromTool(f.actor, f.cloneBody(sampleAssetId));
   const rejected = expect(pending).rejects.toMatchObject({ code: 'AUDIO_OPERATION_UNAVAILABLE' });
   await entered.promise;
   try {
@@ -1394,7 +1413,7 @@ it('keeps an accepted clone on the frozen route after the route closes', async (
     voiceId: input.voiceId!,
   }));
   const body = f.cloneBody(sampleAssetId);
-  const { job } = await f.jobs.clone(f.actor, body);
+  const { job } = await f.jobs.cloneFromTool(f.actor, body);
   await entered.promise;
   try {
     await pool.query(
@@ -1402,7 +1421,7 @@ it('keeps an accepted clone on the frozen route after the route closes', async (
        WHERE raw_model_id=$1 AND operation='audio.clone'`,
       [f.modelId],
     );
-    expect(await f.jobs.clone(f.actor, body)).toMatchObject({
+    expect(await f.jobs.cloneFromTool(f.actor, body)).toMatchObject({
       created: false,
       job: { jobId: job.jobId },
     });
@@ -1453,7 +1472,7 @@ it.each([
     f.ensureAudioPrivate.mockRejectedValueOnce(
       Object.assign(new Error('ACL_FIXTURE_FAILURE'), { statusCode }),
     );
-    const { job } = await f.jobs.clone(f.actor, {
+    const { job } = await f.jobs.cloneFromTool(f.actor, {
       requestId: randomUUID(),
       modelRef: f.modelRef,
       sampleAssetId,
@@ -1475,3 +1494,631 @@ it.each([
     expect(f.publishAudio).not.toHaveBeenCalled();
   },
 );
+
+async function workbenchHttp(f: Awaited<ReturnType<typeof fixture>>, jobs = f.jobs) {
+  const origin = 'https://workbench-audio.fixture';
+  const other = { userId: randomUUID(), sessionId: 'other-audio-owner' };
+  const auth = async (headers: Headers) =>
+    headers.get('cookie') === 'session=owner' ? f.actor : other;
+  const server = createServer(createAudioHandler(f.providers, auth, [origin], jobs));
+  const address = await listenLoopback(server);
+  cleanup.push(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const base = `http://127.0.0.1:${address.port}/api/v1/audio`;
+  const call = (path: string, method = 'GET', body?: unknown, cookie = 'owner') =>
+    fetch(base + path, {
+      method,
+      signal: AbortSignal.timeout(8000),
+      headers: {
+        cookie: 'session=' + cookie,
+        origin,
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  const cloneInput = (sampleAssetId: string) => ({
+    requestId: randomUUID(),
+    modelRef: f.modelRef,
+    sampleAssetId,
+    name: '工作台音色',
+    sampleAuthorization: true,
+    scriptId: 'S06',
+    scriptVersion: 'recording_zh_v1',
+    previewTextVersion: 'voice_preview_zh_v1',
+    tags: ['影视配音', '配音练习', ' 影视配音 '],
+    notes: '授权样本',
+  });
+  return { call, cloneInput };
+}
+
+it('rejects unversioned clone text, metadata bounds and spoofed or oversized samples through HTTP', async () => {
+  const f = await fixture();
+  const { call, cloneInput } = await workbenchHttp(f);
+  const id = await f.sample(Buffer.from('RIFFnot-a-verified-WAV'));
+  const request = cloneInput(id);
+  for (const [patch, code] of [
+    [{ scriptId: 'S11' }, 'AUDIO_CLONE_SCRIPT_INVALID'],
+    [{ scriptVersion: 'recording_zh_v2' }, 'AUDIO_CLONE_SCRIPT_INVALID'],
+    [{ previewTextVersion: 'voice_preview_zh_v2' }, 'AUDIO_CLONE_SCRIPT_INVALID'],
+    [{ tags: Array.from({ length: 9 }, (_, index) => '标签' + index) }, 'AUDIO_CLONE_TAGS_INVALID'],
+    [{ tags: ['😀'.repeat(13)] }, 'AUDIO_CLONE_TAGS_INVALID'],
+    [{ tags: [' '] }, 'AUDIO_CLONE_TAGS_INVALID'],
+    [{ notes: '😀'.repeat(201) }, 'AUDIO_CLONE_NOTES_INVALID'],
+    [{ recordingText: '替换正文' }, 'BODY_INVALID'],
+    [{ auditionText: '替换试听' }, 'BODY_INVALID'],
+  ] as const) {
+    const rejected = await call('/voices/clone', 'POST', { ...request, ...patch });
+    expect(rejected.status).toBe(400);
+    expect(await rejected.json()).toMatchObject({ error: { code } });
+  }
+  expect(f.inspect).not.toHaveBeenCalled();
+  const directory = await mkdtemp(join(tmpdir(), 'mio-workbench-clone-sample-'));
+  cleanup.push(() => rm(directory, { recursive: true, force: true }));
+  f.inspect.mockImplementationOnce(async (input, signal) => {
+    const { jobId, purpose, ...object } = input;
+    const command = {
+      version: 1,
+      type: 'audio.inspect.request',
+      profile: AUDIO_INSPECT_PROFILE,
+      messageId: randomUUID(),
+      inspectionId: randomUUID(),
+      jobId,
+      purpose,
+      input: object,
+    } as const;
+    await writeFile(paths(directory, command.inspectionId).input, f.readSampleBytes(input.key));
+    try {
+      return await inspectAudio(directory, command, null, signal!);
+    } catch (error) {
+      expect(error).toMatchObject({ code: 'INPUT_INVALID' });
+      throw new AudioMediaError('AUDIO_INPUT_INVALID');
+    }
+  });
+  const spoofed = await call('/voices/clone', 'POST', request);
+  expect(spoofed.status).toBe(400);
+  expect(await spoofed.json()).toMatchObject({ error: { code: 'AUDIO_SAMPLE_FORMAT_INVALID' } });
+
+  for (const durationMs of [9999, 300001]) {
+    f.inspect.mockImplementationOnce(async (input) => ({
+      ...(await f.inspectObject(input)),
+      durationMs,
+    }));
+    const rejected = await call('/voices/clone', 'POST', request);
+    expect(rejected.status).toBe(400);
+    expect(await rejected.json()).toMatchObject({
+      error: { code: 'AUDIO_SAMPLE_DURATION_INVALID' },
+    });
+  }
+  await assetPool.query('UPDATE mio_assets SET size_bytes=$2 WHERE id=$1', [
+    id,
+    20 * 1024 * 1024 + 1,
+  ]);
+  const oversized = await call('/voices/clone', 'POST', request);
+  expect(oversized.status).toBe(400);
+  expect(await oversized.json()).toMatchObject({ error: { code: 'AUDIO_SAMPLE_INVALID' } });
+  expect(f.submit).not.toHaveBeenCalled();
+  expect(
+    (await pool.query('SELECT 1 FROM mio_audio_jobs WHERE owner_id=$1', [f.actor.userId])).rowCount,
+  ).toBe(0);
+});
+
+it('shares same-input clone admission, rejects conflicting input and preserves the stable pending voice', async () => {
+  const f = await fixture();
+  const { call, cloneInput } = await workbenchHttp(f);
+  const input = cloneInput(await f.sample());
+  const firstEntered = Promise.withResolvers<void>();
+  const available = Promise.withResolvers<void>();
+  const finishSubmit = Promise.withResolvers<void>();
+  f.inspect.mockImplementationOnce(async (request) => {
+    firstEntered.resolve();
+    await available.promise;
+    return f.inspectObject(request);
+  });
+  const clone = vi.spyOn(f.jobs, 'clone');
+  f.submit.mockImplementationOnce(async (_admission, _key, request) => {
+    await finishSubmit.promise;
+    return { bytes: f.output, voiceId: request.voiceId! };
+  });
+  const first = call('/voices/clone', 'POST', input);
+  let second: Promise<Response> | undefined;
+  try {
+    await Promise.race([
+      firstEntered.promise,
+      first.then(() => {
+        throw new Error('first inspection did not start');
+      }),
+    ]);
+    second = call('/voices/clone', 'POST', input);
+    await vi.waitFor(() => expect(clone).toHaveBeenCalledTimes(2));
+    expect(f.findRequest).toHaveBeenCalledTimes(2);
+    const conflict = await call('/voices/clone', 'POST', { ...input, name: '另一个名字' });
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({ error: { code: 'REQUEST_CONFLICT' } });
+    expect(f.findRequest).toHaveBeenCalledTimes(3);
+    expect(f.inspect).toHaveBeenCalledOnce();
+    available.resolve();
+    const accepted = await first;
+    expect(accepted.status).toBe(202);
+    const job = await accepted.json();
+    const voiceRef = job.voiceRef as string;
+    expect(voiceRef).toMatch(/^[a-f0-9-]{36}$/);
+    expect(voiceRef).not.toBe(job.jobId);
+    const pending = {
+      voiceRef,
+      cloneStatus: 'pending',
+      generationAvailable: false,
+      previewAssetId: null,
+      tags: ['影视配音', '配音练习'],
+      notes: '授权样本',
+      errorCode: null,
+    };
+    expect(await (await call('/voices/' + voiceRef)).json()).toMatchObject(pending);
+    expect(await (await call('/voices?source=voice_cloning')).json()).toMatchObject({
+      items: [pending],
+    });
+    const blocked = await call('/jobs', 'POST', { ...f.body, voiceRef });
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toMatchObject({ error: { code: 'VOICE_UNAVAILABLE' } });
+    const concurrent = await second;
+    expect(concurrent.status).toBe(200);
+    expect(await concurrent.json()).toMatchObject({ jobId: job.jobId, voiceRef });
+
+    finishSubmit.resolve();
+    const ready = await f.settled(job.jobId, 'ready');
+    expect(ready).toMatchObject({ voiceRef, text: VOICE_PREVIEW_TEXT });
+    expect(await (await call('/voices/' + voiceRef)).json()).toMatchObject({
+      ...pending,
+      cloneStatus: 'ready',
+      generationAvailable: true,
+      previewAssetId: ready.assetIds[0],
+    });
+    expect((await call('/voices/' + voiceRef, 'GET', undefined, 'other')).status).toBe(404);
+    const replayed = await call('/voices/clone', 'POST', input);
+    expect(replayed.status).toBe(200);
+    expect(await replayed.json()).toEqual(ready);
+    expect(f.inspect.mock.calls.filter(([request]) => request.purpose === 'sample')).toHaveLength(
+      1,
+    );
+    expect(f.submit).toHaveBeenCalledOnce();
+    expect(f.submit.mock.calls[0]![2]).toMatchObject({ text: VOICE_PREVIEW_TEXT });
+    const saved = (await pool.query('SELECT input FROM mio_audio_jobs WHERE id=$1', [job.jobId]))
+      .rows[0]!.input;
+    expect(saved.cloneMetadata).toEqual({
+      scriptId: 'S06',
+      scriptVersion: 'recording_zh_v1',
+      previewTextVersion: 'voice_preview_zh_v1',
+      tags: pending.tags,
+      notes: pending.notes,
+    });
+  } finally {
+    available.resolve();
+    finishSubmit.resolve();
+    await Promise.allSettled([first, second]);
+  }
+});
+
+it('joins the same local clone when its earlier receipt miss is returned after admission completes', async () => {
+  const f = await fixture();
+  const { call, cloneInput } = await workbenchHttp(f);
+  const input = cloneInput(await f.sample());
+  const receiptMiss = Promise.withResolvers<void>();
+  const releaseReceipt = Promise.withResolvers<void>();
+  f.findRequest.mockImplementationOnce(async (...args) => {
+    const row = await f.baseStore.request(...args);
+    expect(row).toBeUndefined();
+    receiptMiss.resolve();
+    await releaseReceipt.promise;
+    return row;
+  });
+  f.submit.mockImplementationOnce(async (_admission, _key, request) => ({
+    bytes: f.output,
+    voiceId: request.voiceId!,
+  }));
+  const first = call('/voices/clone', 'POST', input);
+  try {
+    await Promise.race([
+      receiptMiss.promise,
+      first.then(() => {
+        throw new Error('initial receipt miss did not reach the test');
+      }),
+    ]);
+    const accepted = await call('/voices/clone', 'POST', input);
+    expect(accepted.status).toBe(202);
+    const { jobId, voiceRef } = await accepted.json();
+    releaseReceipt.resolve();
+    const reply = await first;
+    expect(reply.status).toBe(200);
+    expect(await reply.json()).toMatchObject({ jobId, voiceRef });
+    await f.settled(jobId, 'ready');
+    expect(f.findRequest).toHaveBeenCalledTimes(2);
+    expect(f.inspect.mock.calls.filter(([request]) => request.purpose === 'sample')).toHaveLength(
+      1,
+    );
+    expect(f.submit).toHaveBeenCalledOnce();
+  } finally {
+    releaseReceipt.resolve();
+    await Promise.allSettled([first]);
+  }
+});
+
+it('replays another service receipt before rejecting a conflicting local clone admission', async () => {
+  const f = await fixture();
+  const local = await workbenchHttp(f);
+  const remote = await workbenchHttp(f, f.startPeer());
+  const input = local.cloneInput(await f.sample());
+  const remoteInput = { ...input, name: '另一服务先受理' };
+  const inspecting = Promise.withResolvers<void>();
+  const releaseInspection = Promise.withResolvers<void>();
+  f.inspect.mockImplementationOnce(async (request) => {
+    inspecting.resolve();
+    await releaseInspection.promise;
+    return f.inspectObject(request);
+  });
+  f.submit.mockImplementationOnce(async (_admission, _key, request) => ({
+    bytes: f.output,
+    voiceId: request.voiceId!,
+  }));
+  const first = local.call('/voices/clone', 'POST', input);
+  try {
+    await Promise.race([
+      inspecting.promise,
+      first.then(() => {
+        throw new Error('local sample inspection did not start');
+      }),
+    ]);
+    const winning = await remote.call('/voices/clone', 'POST', remoteInput);
+    expect(winning.status).toBe(202);
+    const { jobId, voiceRef } = await winning.json();
+    const replay = await local.call('/voices/clone', 'POST', remoteInput);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toMatchObject({ jobId, voiceRef });
+    expect(f.findRequest).toHaveBeenCalledTimes(3);
+    releaseInspection.resolve();
+    const conflicting = await first;
+    expect(conflicting.status).toBe(409);
+    expect(await conflicting.json()).toMatchObject({ error: { code: 'REQUEST_CONFLICT' } });
+    await f.settled(jobId, 'ready');
+    expect(f.submit).toHaveBeenCalledOnce();
+    expect(
+      (await pool.query('SELECT id FROM mio_audio_jobs WHERE owner_id=$1', [f.actor.userId])).rows,
+    ).toEqual([{ id: jobId }]);
+  } finally {
+    releaseInspection.resolve();
+    await Promise.allSettled([first]);
+  }
+});
+
+it('checks existing clone receipts before refusing over-capacity admission without sample work', async () => {
+  const f = await fixture();
+  const { call, cloneInput } = await workbenchHttp(f);
+  const input = cloneInput(await f.sample());
+  const release = Promise.withResolvers<void>();
+  f.submit.mockImplementation(async (_admission, _key, request) => {
+    await release.promise;
+    return { bytes: f.output, ...(request.voiceId ? { voiceId: request.voiceId } : {}) };
+  });
+  try {
+    const clone = await call('/voices/clone', 'POST', input);
+    expect(clone.status).toBe(202);
+    const { jobId, voiceRef } = await clone.json();
+    expect((await call('/jobs', 'POST', f.body)).status).toBe(202);
+    await vi.waitFor(() => expect(f.submit).toHaveBeenCalledTimes(2));
+    f.inspect.mockClear();
+    f.head.mockClear();
+    f.ensureAudioPrivate.mockClear();
+
+    const duplicate = await call('/voices/clone', 'POST', input);
+    expect(duplicate.status).toBe(200);
+    expect(await duplicate.json()).toMatchObject({ jobId, voiceRef, status: 'submitted' });
+    const result = await call('/voices/clone', 'POST', { ...input, requestId: randomUUID() });
+    expect(result.status).toBe(429);
+    expect(await result.json()).toMatchObject({ error: { code: 'AUDIO_CONCURRENCY_LIMIT' } });
+    expect(f.inspect).not.toHaveBeenCalled();
+    expect(f.head).not.toHaveBeenCalled();
+    expect(f.ensureAudioPrivate).not.toHaveBeenCalled();
+    expect(f.submit).toHaveBeenCalledTimes(2);
+  } finally {
+    release.resolve();
+  }
+});
+
+it('keeps failure metadata and exposes a non-generating failed clone after a provider rejection', async () => {
+  const f = await fixture();
+  const { call, cloneInput } = await workbenchHttp(f);
+  f.submit.mockRejectedValueOnce(new AudioError(503, 'AUDIO_UPSTREAM_REJECTED'));
+  const response = await call('/voices/clone', 'POST', cloneInput(await f.sample()));
+  expect(response.status).toBe(202);
+  const accepted = await response.json();
+  await f.settled(accepted.jobId, 'failed');
+  const expected = {
+    voiceRef: accepted.voiceRef,
+    cloneStatus: 'failed',
+    generationAvailable: false,
+    tags: ['影视配音', '配音练习'],
+    notes: '授权样本',
+    errorCode: 'AUDIO_UPSTREAM_REJECTED',
+  };
+  expect(await (await call('/voices/' + accepted.voiceRef)).json()).toMatchObject(expected);
+  expect(await (await call('/voices?source=voice_cloning')).json()).toMatchObject({
+    items: [expected],
+  });
+  const tts = await call('/jobs', 'POST', { ...f.body, voiceRef: accepted.voiceRef });
+  expect(tts.status).toBe(409);
+  expect(await tts.json()).toMatchObject({ error: { code: 'VOICE_UNAVAILABLE' } });
+  expect(f.submit).toHaveBeenCalledOnce();
+});
+
+it.each(['before-settlement', 'after-tts'] as const)(
+  'keeps a clone tombstoned when deleted %s and releases only voice-related holders',
+  async (when) => {
+    const f = await fixture();
+    const { call, cloneInput } = await workbenchHttp(f);
+    const sampleId = await f.sample();
+    const offered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    f.submit.mockImplementationOnce(async (_admission, _key, request) => {
+      offered.resolve();
+      await finish.promise;
+      return { bytes: f.output, voiceId: request.voiceId! };
+    });
+    const submit = await call('/voices/clone', 'POST', cloneInput(sampleId));
+    expect(submit.status).toBe(202);
+    const { jobId, voiceRef } = await submit.json();
+    const receive = (id: string, event: Parameters<AssetStore['applyAudioAssetEvent']>[1]) =>
+      f.assets.applyAudioAssetEvent(id, event);
+    const drain = async () => {
+      for (let i = 0; i < 5; i++) await f.baseStore.assetOutbox.deliver(receive);
+    };
+    let ttsId: string | undefined;
+    try {
+      await offered.promise;
+      const options = await call('/voices/' + voiceRef, 'OPTIONS');
+      expect(options.status).toBe(204);
+      expect(options.headers.get('access-control-allow-methods')).toContain('DELETE');
+      expect((await call('/voices/' + voiceRef, 'DELETE', undefined, 'other')).status).toBe(404);
+      expect((await call('/voices/' + f.voiceRef, 'DELETE')).status).toBe(404);
+      if (when === 'after-tts') {
+        finish.resolve();
+        await f.settled(jobId, 'ready');
+        const tts = await call('/jobs', 'POST', { ...f.body, voiceRef });
+        expect(tts.status).toBe(202);
+        ttsId = (await tts.json()).jobId as string;
+        await f.settled(ttsId, 'ready');
+        await drain();
+        expect(
+          (
+            await assetPool.query(
+              "SELECT 1 FROM mio_asset_holders WHERE holder_type='provider_voice' AND holder_id=$1",
+              [voiceRef],
+            )
+          ).rowCount,
+        ).toBe(2);
+      } else {
+        expect(
+          (await pool.query('SELECT upstream_id FROM mio_provider_voices WHERE id=$1', [voiceRef]))
+            .rows,
+        ).toEqual([{ upstream_id: null }]);
+      }
+      const unexpected = await call('/voices/' + voiceRef, 'DELETE', {});
+      expect(unexpected.status).toBe(400);
+      expect(await unexpected.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
+      expect((await call('/voices/' + voiceRef, 'DELETE')).status).toBe(204);
+      expect((await call('/voices/refresh', 'POST', {})).status).toBe(200);
+      expect((await call('/voices/' + voiceRef)).status).toBe(404);
+      finish.resolve();
+      await f.settled(jobId, 'ready');
+      await drain();
+      await pool.query(providerSchemaSQL);
+      await drain();
+      expect((await call('/voices/refresh', 'POST', {})).status).toBe(200);
+      expect(await (await call('/voices?source=voice_cloning')).json()).toMatchObject({
+        items: [],
+        total: 0,
+      });
+      expect(
+        (
+          await assetPool.query(
+            "SELECT 1 FROM mio_asset_holders WHERE (holder_type='provider_voice' AND holder_id=$1) OR (holder_type='audio_job' AND holder_id=$2)",
+            [voiceRef, jobId],
+          )
+        ).rowCount,
+      ).toBe(0);
+      expect(await f.baseStore.gcAssetIds(f.actor.userId)).not.toContain(sampleId);
+      const histories = (
+        await assetPool.query(
+          'SELECT business_task_id,context_type FROM mio_asset_history WHERE owner_id=$1 ORDER BY context_type NULLS FIRST',
+          [f.actor.userId],
+        )
+      ).rows;
+      expect(histories).toEqual([
+        { business_task_id: jobId, context_type: null },
+        ...(ttsId ? [{ business_task_id: ttsId, context_type: 'workbench' }] : []),
+      ]);
+    } finally {
+      finish.resolve();
+    }
+  },
+);
+
+it('rejects disabled segmented markers before public TTS reads a model or replays a receipt', async () => {
+  const f = await fixture();
+  const { call } = await workbenchHttp(f);
+  const text = '{happy}你好{/happy}';
+  const snapshot = vi.spyOn(f.providers, 'snapshotAudio');
+  const unknown = await call('/jobs', 'POST', {
+    ...f.body,
+    modelRef: 'onelink:model:' + randomUUID(),
+    text,
+  });
+  expect(unknown.status).toBe(400);
+  expect(await unknown.json()).toMatchObject({ error: { code: 'AUDIO_TEXT_MARKER_INVALID' } });
+  expect(snapshot).not.toHaveBeenCalled();
+  expect(f.submit).not.toHaveBeenCalled();
+
+  const previous = { ...f.body, text };
+  const { job } = await f.jobs.create(f.actor, previous);
+  await f.settled(job.jobId, 'ready');
+  await pool.query("UPDATE mio_audio_jobs SET input=input-'source' WHERE id=$1", [job.jobId]);
+  const historical = await call('/jobs', 'POST', previous);
+  expect(historical.status).toBe(400);
+  expect(await historical.json()).toMatchObject({ error: { code: 'AUDIO_TEXT_MARKER_INVALID' } });
+  expect(snapshot).toHaveBeenCalledOnce();
+  expect(f.submit).toHaveBeenCalledOnce();
+});
+
+it.each([
+  { failure: 'model', changed: false, code: 'AUDIO_PROVIDER_CHANGED' },
+  { failure: 'voice', changed: false, code: 'VOICE_UNAVAILABLE' },
+  { failure: 'model', changed: true, code: 'AUDIO_PROVIDER_CHANGED' },
+])(
+  'reconciles simultaneous HTTP TTS after $failure preflight fails (changed=$changed)',
+  async ({ failure, changed, code }) => {
+    const f = await fixture();
+    const { call } = await workbenchHttp(f);
+    const inFirst = Promise.withResolvers<void>();
+    const inSecond = Promise.withResolvers<void>();
+    const reject = Promise.withResolvers<void>();
+    let calls = 0;
+    const preflight = async () => {
+      if (++calls === 1) {
+        inFirst.resolve();
+        await inSecond.promise;
+        return;
+      }
+      inSecond.resolve();
+      await reject.promise;
+      throw failure === 'model' ? new ProviderError(409, code) : new VoiceError(409, code);
+    };
+    if (failure === 'model') {
+      const snapshot = f.providers.snapshotAudio;
+      vi.spyOn(f.providers, 'snapshotAudio').mockImplementation(async (...args) => {
+        await preflight();
+        return snapshot(...args);
+      });
+    } else {
+      const resolve = f.providers.resolveAudioVoice;
+      vi.spyOn(f.providers, 'resolveAudioVoice').mockImplementation(async (...args) => {
+        await preflight();
+        return resolve(...args);
+      });
+    }
+    const first = call('/jobs', 'POST', f.body);
+    let second: ReturnType<typeof call> | undefined;
+    try {
+      await Promise.race([
+        inFirst.promise,
+        first.then(() => {
+          throw new Error('Missing preflight');
+        }),
+      ]);
+      second = call('/jobs', 'POST', changed ? { ...f.body, text: '同键不同正文' } : f.body);
+      const accepted = await first;
+      expect(accepted.status).toBe(202);
+      const { jobId } = await accepted.json();
+      reject.resolve();
+      const after = await second;
+      expect(after.status).toBe(changed ? 409 : 200);
+      expect(await after.json()).toMatchObject(
+        changed ? { error: { code: 'REQUEST_CONFLICT' } } : { jobId },
+      );
+      const unmatched = await call('/jobs', 'POST', { ...f.body, requestId: randomUUID() });
+      expect(unmatched.status).toBe(409);
+      expect(await unmatched.json()).toMatchObject({ error: { code } });
+      expect((await call('/jobs', 'POST', f.body)).status).toBe(200);
+      await f.settled(jobId, 'ready');
+      expect(calls).toBe(3);
+      expect(f.submit).toHaveBeenCalledOnce();
+    } finally {
+      inSecond.resolve();
+      reject.resolve();
+      await Promise.allSettled([first, second]);
+    }
+  },
+);
+
+it('rejects unsupported text markers and effect combinations without altering ordinary text', async () => {
+  const f = await fixture('speech-2.8-turbo');
+  const { call } = await workbenchHttp(f);
+  const { items } = await (await call('/models?operation=tts')).json();
+  expect(items.find((item: { modelRef: string }) => item.modelRef === f.modelRef)).toMatchObject({
+    parameters: {
+      voiceModify: { formats: ['mp3'] },
+      emotions: ['happy'],
+      textMarkers: { pause: true, interjections: ['laughs'], segmentedEmotion: false },
+    },
+  });
+  expect(
+    items.find((item: { modelRef: string }) => item.modelRef === f.otherModelRef),
+  ).toMatchObject({
+    parameters: { voiceModify: null, emotions: [], textMarkers: { pause: false } },
+  });
+  for (const text of [
+    '{happy}你好{/happy}',
+    '<#1#>你好',
+    '你好<#1#>',
+    '你好<#0#>再见',
+    '你好<#1.001#>再见',
+    '你好<#1#><#2#>再见',
+    '你好(lip-smacking)再见',
+  ]) {
+    const denied = await call('/jobs', 'POST', { ...f.body, text });
+    expect(denied.status).toBe(400);
+    expect(await denied.json()).toMatchObject({ error: { code: 'AUDIO_TEXT_MARKER_INVALID' } });
+  }
+  for (const parameters of [
+    { format: 'wav', voiceModify: { pitch: 0 } },
+    { format: 'mp3', voiceModify: { pitch: 101 } },
+    { format: 'mp3', voiceModify: { pitch: 0.5 } },
+    { format: 'mp3', voiceModify: { soundEffects: 'robotic' } },
+    { format: 'mp3', emotion: 'unverified' },
+  ]) {
+    const denied = await call('/jobs', 'POST', { ...f.body, parameters });
+    expect(denied.status).toBe(400);
+    expect(await denied.json()).toMatchObject({ error: { code: 'AUDIO_PARAMETERS_INVALID' } });
+  }
+  expect(f.submit).not.toHaveBeenCalled();
+  f.inspect.mockImplementationOnce(async (input) => ({
+    ...(await f.inspectObject(input)),
+    format: 'mp3',
+    mimeType: 'audio/mpeg',
+    codec: 'mp3',
+  }));
+  const text = '你好(laughs)<#0.10#>她说(he2)平。';
+  const payload = {
+    ...f.body,
+    text,
+    parameters: {
+      format: 'mp3',
+      emotion: 'happy',
+      pitch: 0,
+      voiceModify: { pitch: 0, intensity: 0, timbre: 0, soundEffects: 'lofi_telephone' },
+    },
+  };
+  const accepted = await call('/jobs', 'POST', payload);
+  expect(accepted.status).toBe(202);
+  const ready = await f.settled((await accepted.json()).jobId, 'ready');
+  expect(ready).toMatchObject({ text, parameters: { speed: 1, volume: 1, ...payload.parameters } });
+  const wire = vi
+    .fn<typeof fetch>()
+    .mockResolvedValue(Response.json({ base_resp: { status_code: 0 } }));
+  const [admission, key, input, signal] = f.submit.mock.calls[0]!;
+  await submitAudio(admission, key, input, signal, wire);
+  expect(JSON.parse(String(wire.mock.calls[0]![1]?.body))).toMatchObject({
+    text,
+    voice_setting: { speed: 1, vol: 1, pitch: 0, emotion: 'happy' },
+    voice_modify: { pitch: 0, intensity: 0, timbre: 0, sound_effects: 'lofi_telephone' },
+  });
+  const replayed = await call('/jobs', 'POST', payload);
+  expect(replayed.status).toBe(200);
+  expect(await replayed.json()).toEqual(ready);
+  expect(f.submit).toHaveBeenCalledOnce();
+  const fromTool = { ...f.body, requestId: randomUUID() };
+  const tool = await f.jobs.create(f.actor, fromTool);
+  const otherOrigin = await call('/jobs', 'POST', fromTool);
+  expect(otherOrigin.status).toBe(409);
+  expect(await otherOrigin.json()).toMatchObject({ error: { code: 'REQUEST_CONFLICT' } });
+  await f.settled(tool.job.jobId, 'ready');
+  expect(f.submit).toHaveBeenCalledTimes(2);
+});

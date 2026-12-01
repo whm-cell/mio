@@ -403,6 +403,14 @@ function liveHolderConditions(tables: ReadonlySet<string>, audioSource: boolean)
   const conditions = [
     "h.holder_type IN ('avatar','conversation','provider_voice','audio_record','audio_job')",
     "h.holder_type LIKE 'canvas:%' OR h.holder_type LIKE 'drama_project:%'",
+    `h.holder_type='history_input' AND EXISTS(
+      SELECT 1 FROM mio_asset_history history
+      LEFT JOIN mio_recycle_batches b ON b.owner_id=history.owner_id AND b.id=history.recycle_batch_id
+      WHERE history.owner_id=a.owner_id
+        AND history.id=CASE WHEN h.holder_type='history_input' THEN h.holder_id::uuid END
+        AND history.context_type='workbench'
+        AND (history.state='active' OR (history.state='recycled'
+          AND b.state='open' AND b.expires_at>statement_timestamp())))`,
     `h.holder_type='asset' AND h.holder_id=a.id::text AND a.asset_kind='original'
       AND a.source_etag IS NOT NULL AND (
         a.staging_key='mio/staging/'||a.id::text

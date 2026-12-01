@@ -2,7 +2,12 @@ import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { mediaExtension } from '../assets/contracts.ts';
 import { AssetLibraryError } from './contracts.ts';
-import type { HistoryContext, HistoryRegistration, HistoryState, MediaType } from './contracts.ts';
+import type {
+  HistoryRegistration,
+  HistoryState,
+  MediaType,
+  ProjectHistoryContext,
+} from './contracts.ts';
 import { assetNameDay, defaultAssetName } from './naming.ts';
 import { lockAssetOwner } from './references.ts';
 
@@ -11,95 +16,168 @@ export interface HistoryIdentity {
   readonly state: HistoryState;
 }
 
-/** A producer calls this in its existing confirmation transaction, after verifying the object. */
+type HistoryOutput = Pick<HistoryRegistration, 'outputIndex' | 'assetId' | 'completedAt'>;
+type HistoryBatch = Omit<HistoryRegistration, keyof HistoryOutput>;
+type RegisteredOutput = { id: string; state: HistoryState; output_index: number };
+
+async function historyOutputTypes(
+  client: PoolClient,
+  ownerId: string,
+  outputs: readonly HistoryOutput[],
+) {
+  const assetIds = [...new Set(outputs.map(({ assetId }) => assetId))];
+  const { rows } = await client.query<{ id: string; content_type: string; raw_key: string }>(
+    `SELECT id,content_type,raw_key FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[])
+      AND state='ready' AND raw_key IS NOT NULL ORDER BY id FOR UPDATE`,
+    [ownerId, assetIds],
+  );
+  if (rows.length !== assetIds.length)
+    throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+  const keys = rows.map(({ raw_key }) => raw_key);
+  await client.query(
+    "SELECT pg_advisory_xact_lock(hashtextextended('mio:asset-gc:'||key,0)) FROM unnest($1::text[]) key ORDER BY key",
+    [keys],
+  );
+  const claimed = await client.query(
+    `SELECT 1 FROM mio_asset_gc_objects WHERE object_key=ANY($1::text[])
+      AND state IN ('pending','deleting','deleted') LIMIT 1`,
+    [keys],
+  );
+  if (claimed.rowCount) throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+  return new Map(rows.map(({ id, content_type }) => [id, content_type]));
+}
+
+async function historyDisplayNames(
+  client: PoolClient,
+  input: HistoryBatch,
+  outputs: readonly HistoryOutput[],
+  contentTypes: ReadonlyMap<string, string>,
+  prompt: string | null,
+) {
+  if (input.displayName !== undefined) return outputs.map(() => input.displayName!);
+  const days = outputs.map(({ completedAt }) => assetNameDay(completedAt));
+  const { rows } = await client.query<{ local_day: string; first_value: string }>(
+    `WITH increments AS (
+      SELECT day,count(*) AS amount FROM unnest($2::text[]) day GROUP BY day
+    ), counters AS (
+      INSERT INTO mio_asset_name_counters(owner_id,local_day,last_value)
+      SELECT $1,day,amount FROM increments ORDER BY day
+      ON CONFLICT(owner_id,local_day)
+      DO UPDATE SET last_value=mio_asset_name_counters.last_value+EXCLUDED.last_value
+      RETURNING local_day,last_value
+    ) SELECT local_day,last_value-amount+1 AS first_value FROM counters JOIN increments ON local_day=day`,
+    [input.ownerId, days],
+  );
+  const counters = new Map(
+    rows.map(({ local_day, first_value }) => [local_day, BigInt(first_value)]),
+  );
+  return outputs.map(({ assetId }, index) => {
+    const day = days[index]!;
+    const next = counters.get(day)!;
+    const extension = mediaExtension(contentTypes.get(assetId)!);
+    if (extension === undefined) throw new Error('HISTORY_MEDIA_CONTENT_TYPE_UNSUPPORTED');
+    counters.set(day, next + 1n);
+    return defaultAssetName(prompt, input.sourceLabel, day, String(next), extension);
+  });
+}
+
+async function insertHistoryOutputs(
+  client: PoolClient,
+  input: HistoryBatch,
+  outputs: readonly HistoryOutput[],
+  names: readonly string[],
+  prompt: string | null,
+): Promise<RegisteredOutput[]> {
+  const project = input.context && 'projectId' in input.context ? input.context : undefined;
+  const records = outputs.map(({ assetId, completedAt, outputIndex }, position) => ({
+    asset_id: assetId,
+    completed_at: completedAt,
+    output_index: outputIndex,
+    display_name: names[position],
+    position,
+  }));
+  const { rows } = await client.query<RegisteredOutput>(
+    `WITH histories AS (
+      INSERT INTO mio_asset_history(owner_id,producer_kind,business_task_id,output_index,asset_id,media_type,
+        completed_at,display_prompt,transcript,display_name,source_snapshot,project_id,context_type,context_id,
+        width,height,duration_seconds)
+      SELECT $1,$2,$3,r.output_index,r.asset_id,$4,r.completed_at,$5,$6,r.display_name,$7,$8,$9,$10,$11,$12,$13
+      FROM jsonb_to_recordset($14::jsonb) r(
+        asset_id uuid,completed_at timestamptz,output_index integer,display_name text,position integer)
+      WHERE r.completed_at IS NOT NULL ORDER BY r.position
+      RETURNING id,state,output_index,asset_id
+    ), holders AS (
+      INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+      SELECT $1,asset_id,'history',id::text FROM histories
+    ) SELECT id,state,output_index FROM histories`,
+    [
+      input.ownerId,
+      input.producerKind,
+      input.businessTaskId,
+      input.mediaType,
+      prompt,
+      input.transcript,
+      input.sourceSnapshot,
+      project?.projectId ?? null,
+      input.context?.contextType ?? null,
+      project?.contextId ?? null,
+      input.width,
+      input.height,
+      input.durationSeconds,
+      JSON.stringify(records),
+    ],
+  );
+  return rows;
+}
+
+/** A producer calls this in its existing confirmation transaction, after verifying the objects. */
+export async function registerAssetHistories(
+  client: PoolClient,
+  input: HistoryBatch,
+  outputs: readonly HistoryOutput[],
+  options?: { ownerLocked?: boolean },
+): Promise<HistoryIdentity[]> {
+  if (!options?.ownerLocked) await lockAssetOwner(client, input.ownerId);
+  const previous = await client.query<RegisteredOutput>(
+    `SELECT id,state,output_index FROM mio_asset_history WHERE owner_id=$1 AND producer_kind=$2
+      AND business_task_id=$3 AND output_index=ANY($4::integer[])`,
+    [
+      input.ownerId,
+      input.producerKind,
+      input.businessTaskId,
+      outputs.map(({ outputIndex }) => outputIndex),
+    ],
+  );
+  // The unique production identity wins even after permanent deletion or physical asset removal.
+  const byIndex = new Map(previous.rows.map((row) => [row.output_index, row]));
+  const pending = outputs.filter(({ outputIndex }) => !byIndex.has(outputIndex));
+  if (pending.length) {
+    const contentTypes = await historyOutputTypes(client, input.ownerId, pending);
+    const prompt = input.outputKind === 'generation' ? input.displayPrompt : null;
+    const names = await historyDisplayNames(client, input, pending, contentTypes, prompt);
+    const inserted = await insertHistoryOutputs(client, input, pending, names, prompt);
+    for (const row of inserted) byIndex.set(row.output_index, row);
+  }
+  return outputs.map(({ outputIndex }) => {
+    const row = byIndex.get(outputIndex)!;
+    return { historyId: row.id, state: row.state };
+  });
+}
+
 export async function registerAssetHistory(
   client: PoolClient,
   input: HistoryRegistration,
+  options?: { ownerLocked?: boolean },
 ): Promise<HistoryIdentity> {
-  await lockAssetOwner(client, input.ownerId);
-  const identity = [input.ownerId, input.producerKind, input.businessTaskId, input.outputIndex];
-  const previous = await client.query<{ id: string; state: HistoryState }>(
-    `SELECT id,state FROM mio_asset_history WHERE owner_id=$1 AND producer_kind=$2
-      AND business_task_id=$3 AND output_index=$4`,
-    identity,
-  );
-  // The unique production identity wins even after permanent deletion or physical asset removal.
-  if (previous.rows[0]) return { historyId: previous.rows[0].id, state: previous.rows[0].state };
-  const asset = (
-    await client.query<{ content_type: string; raw_key: string }>(
-      `SELECT content_type,raw_key FROM mio_assets WHERE owner_id=$1 AND id=$2
-      AND state='ready' AND raw_key IS NOT NULL FOR UPDATE`,
-      [input.ownerId, input.assetId],
-    )
-  ).rows[0];
-  if (!asset) throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
-  await client.query("SELECT pg_advisory_xact_lock(hashtextextended('mio:asset-gc:'||$1,0))", [
-    asset.raw_key,
-  ]);
-  if (
-    (
-      await client.query(
-        `SELECT 1 FROM mio_asset_gc_objects WHERE object_key=$1
-    AND state IN ('pending','deleting','deleted')`,
-        [asset.raw_key],
-      )
-    ).rowCount
-  )
-    throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
-  const prompt = input.outputKind === 'generation' ? input.displayPrompt : null;
-  let displayName = input.displayName;
-  if (displayName === undefined) {
-    const extension = mediaExtension(asset.content_type);
-    if (extension === undefined) throw new Error('HISTORY_MEDIA_CONTENT_TYPE_UNSUPPORTED');
-    const day = assetNameDay(input.completedAt);
-    const counter = (
-      await client.query<{ last_value: string }>(
-        `INSERT INTO mio_asset_name_counters(owner_id,local_day,last_value) VALUES($1,$2,1)
-        ON CONFLICT(owner_id,local_day) DO UPDATE SET last_value=mio_asset_name_counters.last_value+1
-        RETURNING last_value`,
-        [input.ownerId, day],
-      )
-    ).rows[0]!;
-    displayName = defaultAssetName(prompt, input.sourceLabel, day, counter.last_value, extension);
-  }
-  const row = (
-    await client.query<{ id: string; state: HistoryState }>(
-      `INSERT INTO mio_asset_history(owner_id,producer_kind,business_task_id,output_index,asset_id,media_type,
-      completed_at,display_prompt,transcript,display_name,source_snapshot,project_id,context_type,context_id,
-      width,height,duration_seconds)
-      SELECT $1,$2,$3,$4,$5,$6,$7::timestamptz,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17
-      WHERE $7::timestamptz IS NOT NULL RETURNING id,state`,
-      [
-        ...identity,
-        input.assetId,
-        input.mediaType,
-        input.completedAt,
-        prompt,
-        input.transcript,
-        displayName,
-        input.sourceSnapshot,
-        input.context?.projectId ?? null,
-        input.context?.contextType ?? null,
-        input.context?.contextId ?? null,
-        input.width,
-        input.height,
-        input.durationSeconds,
-      ],
-    )
-  ).rows[0]!;
-  await client.query(
-    `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
-    VALUES($1,$2,'history',$3)`,
-    [input.ownerId, input.assetId, row.id],
-  );
-  return { historyId: row.id, state: row.state };
+  const [history] = await registerAssetHistories(client, input, [input], options);
+  return history!;
 }
 
 /** Business deletion annotates history, never recycles or removes generated media. */
 export function markHistorySourceDeleted(
   client: PoolClient,
   ownerId: string,
-  context: HistoryContext,
+  context: ProjectHistoryContext,
 ): Promise<void> {
   return markHistorySourcesDeleted(client, ownerId, context, [context.contextId]);
 }
@@ -107,7 +185,7 @@ export function markHistorySourceDeleted(
 export async function markHistorySourcesDeleted(
   client: PoolClient,
   ownerId: string,
-  context: Pick<HistoryContext, 'projectId' | 'contextType'>,
+  context: Pick<ProjectHistoryContext, 'projectId' | 'contextType'>,
   contextIds: readonly string[],
 ): Promise<void> {
   if (contextIds.length === 0) return;
@@ -121,6 +199,8 @@ export async function markHistorySourcesDeleted(
 export interface HistoryRow {
   readonly id: string;
   readonly asset_id: string;
+  readonly business_task_id: string;
+  readonly output_index: number;
   readonly media_type: MediaType;
   readonly completed_at: string | null;
   readonly history_seq: string;

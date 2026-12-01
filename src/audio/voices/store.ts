@@ -62,8 +62,9 @@ function voiceColumns() {
     WHERE m.provider_id=c.id
       AND (v.registration_model_key IS NULL OR m.model_key=v.registration_model_key)))`;
   return `v.id,v.upstream_id,v.source,v.name,v.descriptions,v.favorite,v.preview_asset_id,v.registration_model_key,
-    ${tts} AS generation_available,
-    COALESCE(v.present AND ${currentProvider} AND (CASE WHEN v.source='system' THEN ${tts}
+    v.clone_status,v.tags,v.notes,v.error_code,
+    (v.clone_status='ready' AND ${tts}) AS generation_available,
+    COALESCE(v.present AND v.clone_status='ready' AND ${currentProvider} AND (CASE WHEN v.source='system' THEN ${tts}
       ELSE EXISTS(SELECT 1 FROM mio_audio_jobs cj WHERE cj.id=v.local_clone_job_id
         AND cj.kind='clone' AND cj.owner_id=c.owner_id AND cj.upstream_voice_id=v.upstream_id
         AND cj.admission->>'providerConfigId'=c.id::text
@@ -82,7 +83,7 @@ export function createVoiceStore(query: VoiceQuery, whitelist = false) {
       const row = (
         await query<{ count: number }>(
           `SELECT count(v.id)::integer AS count FROM mio_provider_configs c
-           LEFT JOIN mio_provider_voices v ON v.provider_id=c.id AND v.present
+           LEFT JOIN mio_provider_voices v ON v.provider_id=c.id AND v.present AND v.deleted_at IS NULL
            WHERE c.owner_id=$1`,
           [owner],
         )
@@ -106,10 +107,10 @@ export function createVoiceStore(query: VoiceQuery, whitelist = false) {
            count(*) FILTER (WHERE ($2::text='' OR v.name ILIKE '%'||$2||'%' OR v.upstream_id ILIKE '%'||$2||'%'
                OR EXISTS(SELECT 1 FROM jsonb_array_elements_text(v.descriptions) d WHERE d ILIKE '%'||$2||'%'))
              AND ($3::text IS NULL OR v.source=$3) AND ($4::boolean IS NULL OR v.favorite=$4))::integer AS total
-           FROM mio_provider_voices v WHERE v.provider_id=c.id AND v.present) tally ON true
+           FROM mio_provider_voices v WHERE v.provider_id=c.id AND v.present AND v.deleted_at IS NULL) tally ON true
          LEFT JOIN LATERAL (SELECT jsonb_agg(item ORDER BY item.created_at DESC,item.id DESC) AS items
            FROM (SELECT ${columns} FROM mio_provider_voices v WHERE v.provider_id=c.id
-             AND v.present
+             AND v.present AND v.deleted_at IS NULL
              AND ($2::text='' OR v.name ILIKE '%'||$2||'%' OR v.upstream_id ILIKE '%'||$2||'%'
                OR EXISTS(SELECT 1 FROM jsonb_array_elements_text(v.descriptions) d WHERE d ILIKE '%'||$2||'%'))
              AND ($3::text IS NULL OR v.source=$3) AND ($4::boolean IS NULL OR v.favorite=$4)
@@ -149,19 +150,24 @@ export function createVoiceStore(query: VoiceQuery, whitelist = false) {
           `${routeReadiness(whitelist, exact)}
          SELECT ${columns}
          FROM mio_provider_voices v JOIN owned_provider c ON c.id=v.provider_id
-         WHERE c.owner_id=$1 AND v.id=$2 ${provider}`,
+         WHERE c.owner_id=$1 AND v.id=$2 AND v.deleted_at IS NULL ${provider}`,
           values,
         )
       ).rows[0];
-      if (!row || (admission && (!row.available || !row.generation_available)))
-        throw new VoiceError(HTTP_STATUS.NOT_FOUND, 'VOICE_NOT_FOUND');
+      if (!row) throw new VoiceError(HTTP_STATUS.NOT_FOUND, 'VOICE_NOT_FOUND');
+      if (admission) {
+        if (row.clone_status !== 'ready')
+          throw new VoiceError(HTTP_STATUS.CONFLICT, 'VOICE_UNAVAILABLE');
+        if (!row.available || !row.generation_available || !row.upstream_id)
+          throw new VoiceError(HTTP_STATUS.NOT_FOUND, 'VOICE_NOT_FOUND');
+      }
       return row;
     },
     async favorite(owner: string, id: string, favorite: boolean) {
       const row = (
         await query<{ id: string }>(
           `UPDATE mio_provider_voices v SET favorite=$3,updated_at=now() FROM mio_provider_configs c
-         WHERE v.provider_id=c.id AND c.owner_id=$1 AND v.id=$2 RETURNING v.id`,
+         WHERE v.provider_id=c.id AND c.owner_id=$1 AND v.id=$2 AND v.deleted_at IS NULL RETURNING v.id`,
           [owner, id, favorite],
         )
       ).rows[0];

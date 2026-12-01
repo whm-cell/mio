@@ -29,6 +29,17 @@ export async function enqueueAudioAssetEvent(
   return eventId;
 }
 
+/** Called only in the transaction that settles the owning job. */
+export async function failCloneVoice(query: CreationQuery, jobId: string, code: string | null) {
+  return (
+    await query<{ deleted_at: Date | null }>(
+      `UPDATE mio_provider_voices SET clone_status='failed',error_code=$2,updated_at=now()
+     WHERE local_clone_job_id=$1 RETURNING deleted_at`,
+      [jobId, code],
+    )
+  ).rows[0];
+}
+
 /** Also used by the preview importer; retain a locally cloned voice's original sample. */
 export async function enqueueAudioVoiceAssets(
   query: CreationQuery,
@@ -39,10 +50,11 @@ export async function enqueueAudioVoiceAssets(
       `SELECT p.owner_id,v.preview_asset_id,array_remove(ARRAY[v.preview_asset_id::text,j.input->>'sampleAssetId'],NULL) AS asset_ids
        FROM mio_provider_voices v JOIN mio_provider_configs p ON p.id=v.provider_id
        LEFT JOIN mio_audio_jobs j ON j.id=v.local_clone_job_id AND j.owner_id=p.owner_id
-       WHERE v.id=$1`,
+       WHERE v.id=$1 AND v.clone_status='ready' AND v.deleted_at IS NULL`,
       [voiceId],
     )
-  ).rows[0]!;
+  ).rows[0];
+  if (!voice) return;
   await enqueueAudioAssetEvent(query, {
     ownerId: voice.owner_id,
     bootstrapAssetIds: voice.preview_asset_id ? [voice.preview_asset_id] : [],
@@ -80,6 +92,7 @@ export function createAudioAssetOutbox(
          lease_id=NULL,lease_until=NULL,updated_at=clock_timestamp() WHERE id=$1`,
           [job.id],
         );
+        await failCloneVoice(q, job.id, 'ASSET_NOT_FOUND');
         await enqueueAudioCreationLog(q, job.id, 'failed');
         // A concurrent retry can install the pin before this providers rejection commits.
         // Reuse the normal ordered release event rather than leaving that failed job pinned.

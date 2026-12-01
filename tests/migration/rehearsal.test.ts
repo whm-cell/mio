@@ -1,10 +1,10 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { cp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Pool } from 'pg';
-import { expect, onTestFinished, test } from 'vitest';
+import { expect, onTestFinished, test, vi } from 'vitest';
 import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
 import { createAssetLibraryHandler } from '../../src/asset-library/http.ts';
 import { createAssetLibraryService } from '../../src/asset-library/service.ts';
@@ -16,6 +16,7 @@ import { CanvasStore } from '../../src/canvas/store.ts';
 import { createDramaHandler } from '../../src/drama/http.ts';
 import { createDramaService } from '../../src/drama/service.ts';
 import { DramaStore } from '../../src/drama/store.ts';
+import { createPersonalLibraryHandler } from '../../src/personal-library/http.ts';
 import { readMigrationInputs } from '../../scripts/service/legacy-migration/cli.ts';
 import { runMigration } from '../../scripts/service/legacy-migration/load.ts';
 import { reconcileMigration } from '../../scripts/service/legacy-migration/reconcile.ts';
@@ -24,6 +25,7 @@ import { listenLoopback } from '../support/http-server.ts';
 import { realGcSources } from './gc-sources-fixture.ts';
 import { migrationFixture } from './load-fixture.ts';
 import { rehearsalSource } from './rehearsal-fixture.ts';
+import { migrationFixture as sourceFixture, time } from './transform-fixtures.ts';
 
 type Target = Awaited<ReturnType<typeof migrationFixture>>;
 const sha = (value: Uint8Array) => createHash('sha256').update(value).digest('hex');
@@ -45,15 +47,12 @@ async function serve(target: Target, ownerId: string, other: string) {
   const newPool = () => new Pool({ connectionString: target.mediaURL });
   const dramaStore = new DramaStore(newPool(), async () => {});
   const canvasStore = new CanvasStore(newPool(), true, false);
-  const library = createAssetLibraryService(
-    new AssetLibraryStore(newPool(), {
-      materials: true,
-      derivatives: false,
-      automaticDerivatives: false,
-    }),
-    objects,
-    false,
-  );
+  const libraryStore = new AssetLibraryStore(newPool(), {
+    materials: true,
+    derivatives: false,
+    automaticDerivatives: false,
+  });
+  const library = createAssetLibraryService(libraryStore, objects, false);
   const drama = createDramaService(dramaStore);
   const origin = 'https://fixture.invalid';
   const identity = async (headers: Headers) => {
@@ -67,13 +66,16 @@ async function serve(target: Target, ownerId: string, other: string) {
   );
   const forDrama = createDramaHandler(drama, identity, [origin]);
   const forLibrary = createAssetLibraryHandler(library, identity, [origin]);
+  const forPersonal = createPersonalLibraryHandler(libraryStore.personal, identity, [origin]);
   const server = createServer((request, response) => {
     const path = request.url ?? '';
     const handler = path.startsWith('/api/v1/canvases')
       ? forCanvas
       : path.startsWith('/api/v1/drama')
         ? forDrama
-        : forLibrary;
+        : path.startsWith('/api/v1/personal-library')
+          ? forPersonal
+          : forLibrary;
     void handler(request, response);
   });
   const app = await listenLoopback(server);
@@ -554,5 +556,397 @@ test('replays real source files, reconciles native targets and reads projects an
   });
   process.stdout.write(
     `M8 reconciled ${result.placements.observed}/${result.placements.expected} placements, 337 sessions/3172 shots, 7 projects/9 canvases, 6 cold video originals; two native reopens verified bytes\n`,
+  );
+}, 30_000);
+
+test('migrates workbench tabs and protects confirmed input identities through the history lifecycle', async () => {
+  const target = await migrationFixture();
+  const source = sourceFixture();
+  const owner = source.user();
+  const other = source.user();
+  const sessionId = source.add('workbenchSession', {
+    ownerId: owner,
+    name: '旧会话',
+  });
+  const shotId = source.add('workbenchShot', {
+    ownerId: owner,
+    sessionId,
+    name: '旧镜头',
+  });
+  const origin = { domain: 'workbench', sessionId, shotId };
+  const root = join(target.targets.root, 'workbench-uploads');
+  const snapshot = join(target.targets.root, 'workbench-source.jsonl');
+  const refA = source.media(owner, 'original-reference.png', 'image/png');
+  const refB = source.media(owner, 'alternate-reference.png', 'image/png');
+  const alias = source.add('asset', { ownerId: owner, storageObjectId: refA.storageObjectId });
+  const retiredModel = 'onelink:image:vendor/model-v1';
+  const group = source.id();
+  const completed = time('creation_outputs.completed_at', '2026-09-19T04:05:06.654321Z');
+  const image0 = source.result(owner, {
+    source: origin,
+    businessTaskId: group,
+    outputIndex: 0,
+    assetId: source.media(owner, 'old-group-first.png', 'image/png').assetId,
+    inputAssetIds: [refA.assetId, alias, refB.assetId, refA.assetId],
+    modelRef: retiredModel,
+    completedAt: completed,
+  });
+  const image1 = source.result(owner, {
+    source: origin,
+    businessTaskId: group,
+    outputIndex: 1,
+    assetId: source.media(owner, 'old-group-second.png', 'image/png').assetId,
+    completedAt: completed,
+  });
+  const video = source.result(owner, {
+    source: origin,
+    mediaType: 'video',
+    assetId: source.media(owner, 'old-video.mp4', 'video/mp4').assetId,
+    completedAt: time('creation_outputs.completed_at', null, 'unknown'),
+  });
+  const voice = source.result(owner, {
+    source: origin,
+    mediaType: 'audio',
+    transcript: '旧配音正文',
+    assetId: source.media(owner, 'old-audio.mp3', 'audio/mpeg').assetId,
+    completedAt: time('creation_outputs.completed_at', '2026-09-20T04:05:06.000000Z'),
+  });
+  const purgedInput = source.media(owner, 'unused-deleted-input.png', 'image/png');
+  const deleted = source.result(owner, {
+    source: origin,
+    inputAssetIds: [purgedInput.assetId],
+    assetId: source.media(owner, 'tombstone.png', 'image/png', { deleted: true }).assetId,
+  });
+  const detachedInput = source.media(owner, 'detached-reference.png', 'image/png');
+  const missing = source.result(owner, {
+    source: origin,
+    inputAssetIds: [detachedInput.assetId],
+    assetId: source.media(owner, 'missing.png', 'image/png', { missing: true }).assetId,
+  });
+  source.result(owner, {
+    assetId: source.media(owner, 'outside-workbench.png', 'image/png').assetId,
+  });
+  for (const file of source.files) {
+    const local = join(root, file.relativePath);
+    await mkdir(dirname(local), { recursive: true });
+    await writeFile(local, 'synthetic-' + file.relativePath.split('/').at(-1));
+  }
+  const snapshotText = source.jsonl();
+  await writeFile(snapshot, snapshotText);
+  const input = await readMigrationInputs(snapshot, root, undefined);
+  const deps = { ...target.targets, root };
+  const { media, providers } = deps;
+  const first = await runMigration(input.plan, deps);
+  expect(first.pending).toEqual([]);
+  expect(first.writes.history).toBe(6);
+  expect(first.media.uploaded).toBe(7);
+  const replayed = await runMigration(input.plan, deps);
+  expect(Object.values(replayed.writes).every((count) => count === 0)).toBe(true);
+  expect(replayed.media).toEqual({ uploaded: 0, reused: 7 });
+  const altered = source.rows.find(({ data }) => data.id === image0)!;
+  altered.data.inputAssetIds = [refB.assetId, refA.assetId];
+  const changedSnapshot = join(target.targets.root, 'workbench-altered.jsonl');
+  await writeFile(changedSnapshot, source.jsonl());
+  const changed = await readMigrationInputs(changedSnapshot, root, undefined);
+  await expect(runMigration(changed.plan, deps)).rejects.toMatchObject({
+    code: 'MIGRATION_INPUT_CONFLICT',
+    kind: 'result',
+    sourceId: image0,
+  });
+  expect(target.cos.calls).toHaveLength(7);
+
+  const historyRow = (sourceId: string) =>
+    input.plan.history.find((item) => item.sourceId === sourceId)!;
+  const expectedInputIds = [refA, refB].map(
+    ({ storageObjectId }) =>
+      input.plan.assets.find((asset) => asset.sourceId === storageObjectId)!.id,
+  );
+  const oldest = historyRow(image0);
+  const tombstone = historyRow(deleted);
+  expect(oldest).toMatchObject({ inputAssetIds: expectedInputIds });
+  const copiedFiles = input.plan.assets.map(({ sourceId }) => sourceId);
+  expect(copiedFiles).not.toContain(purgedInput.storageObjectId);
+  expect(copiedFiles).not.toContain(detachedInput.storageObjectId);
+  expect((await providers.query('SELECT 1 FROM mio_provider_models')).rowCount).toBe(0);
+  const good = await reconcileMigration(input, deps);
+  expect(good.differences).toEqual([]);
+  expect(good.native).toMatchObject({ personalEntries: 0, historyInput: 2 });
+  expect(good.placements).toMatchObject({
+    expected: 9,
+    observed: 9,
+    history: 5,
+    tombstones: 1,
+    residual: 3,
+  });
+  expect(input.plan.report.residuals).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ code: 'FILE_MISSING', sourceKind: 'result', sourceId: missing }),
+      { code: 'UNCLASSIFIED_ASSET_ALIAS', sourceKind: 'asset', sourceId: purgedInput.assetId },
+      { code: 'UNCLASSIFIED_ASSET_ALIAS', sourceKind: 'asset', sourceId: detachedInput.assetId },
+    ]),
+  );
+  const outsideOwner = randomUUID();
+  const unscopedAsset = randomUUID();
+  const unscopedHistory = randomUUID();
+  await media.query(
+    `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at)
+      VALUES($1::uuid,$2,'normal.png','image/png',12,'mio/staging/'||$1::uuid,'mio/raw/'||$1::uuid||'/'||$1::uuid,'ready',now())`,
+    [unscopedAsset, outsideOwner],
+  );
+  const addUnrelatedHistory = (id: string, ownerId: string, assetId: string) =>
+    media.query(
+      `INSERT INTO mio_asset_history(id,owner_id,producer_kind,business_task_id,output_index,asset_id,
+        media_type,state,display_name,source_snapshot,context_type)
+        VALUES($1,$2,'workbench','unrelated',0,$3,'image','active','normal.png','{}','workbench')`,
+      [id, ownerId, assetId],
+    );
+  await addUnrelatedHistory(unscopedHistory, outsideOwner, unscopedAsset);
+  const addHolder = (ownerId: string, assetId: string, holderId: string) =>
+    media.query(
+      "INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id) VALUES($1,$2,'history_input',$3)",
+      [ownerId, assetId, holderId],
+    );
+  const dropHolder = (ownerId: string, assetId: string, holderId: string) =>
+    media.query(
+      "DELETE FROM mio_asset_holders WHERE owner_id=$1 AND asset_id=$2 AND holder_type='history_input' AND holder_id=$3",
+      [ownerId, assetId, holderId],
+    );
+  await addHolder(outsideOwner, unscopedAsset, unscopedHistory);
+  expect((await reconcileMigration(input, deps)).differences).toEqual([]);
+  const otherHistory = randomUUID();
+  await addUnrelatedHistory(otherHistory, owner, expectedInputIds[0]!);
+  await addHolder(owner, expectedInputIds[0]!, otherHistory);
+  // Existing M8 freeze detects the extra history itself. Its valid hold is not an orphan.
+  expect((await reconcileMigration(input, deps)).differences).toEqual([
+    { code: 'UNEXPECTED_HISTORY', kind: 'result', sourceId: otherHistory },
+  ]);
+  await dropHolder(owner, expectedInputIds[0]!, otherHistory);
+  await media.query('DELETE FROM mio_asset_history WHERE id=$1', [otherHistory]);
+  await dropHolder(owner, expectedInputIds[0]!, oldest.id);
+  await addHolder(outsideOwner, unscopedAsset, oldest.id);
+  const wrong = await reconcileMigration(input, deps);
+  expect(wrong.native.historyInput).toBe(1);
+  expect(wrong.differences).toEqual([
+    { code: 'HISTORY_INPUT_HOLDER_MISSING', kind: 'history_input', sourceId: image0 },
+    { code: 'UNEXPECTED_HISTORY_INPUT_HOLDER', kind: 'history_input', sourceId: oldest.id },
+  ]);
+  await dropHolder(outsideOwner, unscopedAsset, oldest.id);
+  await addHolder(owner, expectedInputIds[0]!, oldest.id);
+  await addHolder(owner, expectedInputIds[0]!, tombstone.id);
+  expect((await reconcileMigration(input, deps)).differences).toEqual([
+    { code: 'UNEXPECTED_HISTORY_INPUT_HOLDER', kind: 'history_input', sourceId: tombstone.id },
+  ]);
+  await dropHolder(owner, expectedInputIds[0]!, tombstone.id);
+  const orphanHold = randomUUID();
+  await addHolder(owner, expectedInputIds[0]!, orphanHold);
+  const withOrphan = await reconcileMigration(input, deps);
+  expect(withOrphan.native.historyInput).toBe(2);
+  expect(withOrphan.differences).toEqual([
+    { code: 'UNEXPECTED_HISTORY_INPUT_HOLDER', kind: 'history_input', sourceId: orphanHold },
+  ]);
+  await dropHolder(owner, expectedInputIds[0]!, oldest.id);
+  expect((await reconcileMigration(input, deps)).differences).toEqual([
+    { code: 'HISTORY_INPUT_HOLDER_MISSING', kind: 'history_input', sourceId: image0 },
+    { code: 'UNEXPECTED_HISTORY_INPUT_HOLDER', kind: 'history_input', sourceId: orphanHold },
+  ]);
+  await dropHolder(owner, expectedInputIds[0]!, orphanHold);
+  await addHolder(owner, expectedInputIds[0]!, oldest.id);
+  const privateHolder = 'fixture-private-path/orphaned-reference.png';
+  await addHolder(owner, expectedInputIds[0]!, privateHolder);
+  const redacted = await reconcileMigration(input, deps);
+  expect(redacted.differences).toEqual([
+    { code: 'UNEXPECTED_HISTORY_INPUT_HOLDER', kind: 'history_input' },
+  ]);
+  expect(JSON.stringify(redacted)).not.toContain(privateHolder);
+  await dropHolder(owner, expectedInputIds[0]!, privateHolder);
+
+  const app = await serve(target, owner, other);
+  const history = '/api/v1/asset-history?source=workbench';
+  const tabs = await app.request(history);
+  expect(tabs.status).toBe(200);
+  const { items } = await tabs.json();
+  const { rows: nativeRows } = await media.query<{
+    id: string;
+    source_id: string | null;
+    state: string;
+  }>(
+    `SELECT h.id,m.source_id,h.state FROM mio_asset_history h
+      LEFT JOIN mio_legacy_migration_map m ON m.kind='history' AND m.target_id=h.id::text
+      WHERE h.owner_id=$1 AND h.producer_kind='workbench'
+      ORDER BY h.completed_at DESC NULLS LAST,h.history_seq DESC`,
+    [owner],
+  );
+  const activeRows = nativeRows.filter(({ state }) => state === 'active');
+  expect(items.map(({ historyId }: { historyId: string }) => historyId)).toEqual(
+    activeRows.map(({ id }) => id),
+  );
+  expect(activeRows.map(({ source_id }) => source_id)).toEqual([voice, image0, image1, video]);
+  const successfulSource = new Set(
+    input.records.flatMap(({ kind, data }) =>
+      kind === 'result' &&
+      data.state === 'succeeded' &&
+      data.source.domain === 'workbench' &&
+      data.mediaType !== 'text'
+        ? [data.id]
+        : [],
+    ),
+  );
+  const purgedSources = nativeRows
+    .filter(({ state }) => state === 'purged')
+    .map((row) => row.source_id);
+  expect(purgedSources).toEqual([deleted]);
+  const residualSources = new Set(
+    good.residuals
+      .filter(
+        ({ sourceKind, sourceId }) => sourceKind === 'result' && successfulSource.has(sourceId),
+      )
+      .map(({ sourceId }) => sourceId),
+  );
+  const observed = [
+    ...activeRows.map(({ source_id }) => source_id),
+    ...purgedSources,
+    ...residualSources,
+  ];
+  expect(new Set(observed).size).toBe(observed.length);
+  expect(new Set(observed)).toEqual(successfulSource);
+  const workbenchPlacements = {
+    successful: successfulSource.size,
+    active: activeRows.length,
+    purged: purgedSources.length,
+    residual: residualSources.size,
+  };
+  expect(workbenchPlacements).toEqual({ successful: 6, active: 4, purged: 1, residual: 1 });
+  expect(items.map(({ completedAt }: { completedAt: string | null }) => completedAt)).toEqual([
+    '2026-09-20T04:05:06.000000Z',
+    '2026-09-19T04:05:06.654321Z',
+    '2026-09-19T04:05:06.654321Z',
+    null,
+  ]);
+  const images = await app.request(history + '&mediaType=image&limit=1').then((r) => r.json());
+  expect(images.items).toMatchObject([
+    {
+      taskId: group,
+      outputIndex: 0,
+      sourceDeleted: true,
+      sourceSnapshot: {
+        sessionId,
+        sessionName: '旧会话',
+        shotId,
+        shotName: '旧镜头',
+        modelRef: retiredModel,
+        inputAssetIds: expectedInputIds,
+      },
+    },
+  ]);
+  const nextImage = await app
+    .request(history + '&mediaType=image&cursor=' + encodeURIComponent(images.nextCursor))
+    .then((r) => r.json());
+  expect(nextImage.items).toMatchObject([{ taskId: group, outputIndex: 1, sourceDeleted: true }]);
+  expect(nextImage.items[0].sourceSnapshot).not.toHaveProperty('modelRef');
+  expect(
+    (await app.request(history + '&mediaType=video').then((r) => r.json())).items,
+  ).toMatchObject([{ historyId: historyRow(video).id, completedAt: null }]);
+  expect(
+    (await app.request(history + '&mediaType=audio').then((r) => r.json())).items,
+  ).toMatchObject([{ historyId: historyRow(voice).id, transcript: '旧配音正文' }]);
+  const personal = await app.request('/api/v1/personal-library/nodes');
+  expect(personal.status).toBe(200);
+  expect(await personal.json()).toMatchObject({ items: [] });
+
+  const resolve = (cookie?: string) =>
+    app.request(
+      '/api/v1/assets/resolve',
+      {
+        historyId: oldest.id,
+        assetIds: expectedInputIds,
+      },
+      cookie,
+    );
+  const available = await resolve();
+  expect(available.status).toBe(200);
+  const signed = (await available.json()) as {
+    assets: { assetId: string; available: boolean; originalUrl: string }[];
+  };
+  expect(signed).toMatchObject({
+    assets: expectedInputIds.map((assetId) => ({ assetId, available: true })),
+  });
+  const originalBytes = await Promise.all(
+    signed.assets.map(async ({ originalUrl }) => {
+      const response = await fetch(originalUrl);
+      expect(response.status).toBe(200);
+      return response.text();
+    }),
+  );
+  expect(originalBytes).toEqual([
+    'synthetic-original-reference.png',
+    'synthetic-alternate-reference.png',
+  ]);
+  const unavailable = {
+    assets: expectedInputIds.map((assetId) => ({ assetId, available: false })),
+  };
+  expect(await resolve('other').then((r) => r.json())).toMatchObject(unavailable);
+  const remove = vi.spyOn(app.reader, 'delete');
+  const gc = createMediaAssetGc(new AccountDomainStore(media), app.reader, [], false);
+  const inputGc = async () => {
+    const { observations } = await gc.scan();
+    return expectedInputIds.map(
+      (id) => observations.find(({ assetId }) => assetId === id)?.outcome,
+    );
+  };
+  expect(await inputGc()).toEqual(['held', 'held']);
+  const deletion = await app.request('/api/v1/asset-history/deletions', {
+    requestId: randomUUID(),
+    historyIds: [oldest.id],
+  });
+  expect(deletion.status).toBe(200);
+  const { recycleBatchId } = (await deletion.json()).items[0];
+  expect(await resolve().then((r) => r.json())).toMatchObject(unavailable);
+  const recycledInputs = await inputGc();
+  expect(recycledInputs).toEqual(['held', 'held']);
+  expect(
+    (
+      await app.request('/api/v1/recycle-bin/purges', {
+        requestId: randomUUID(),
+        batchIds: [recycleBatchId],
+      })
+    ).status,
+  ).toBe(200);
+  expect(await resolve().then((r) => r.json())).toMatchObject(unavailable);
+  const releasedInputs = await inputGc();
+  expect(releasedInputs).toEqual(['candidate', 'candidate']);
+  expect(remove).not.toHaveBeenCalled();
+  expect(
+    (
+      await media.query(
+        "SELECT 1 FROM mio_asset_holders WHERE holder_type='history_input' AND holder_id=ANY($1::text[])",
+        [[oldest.id, tombstone.id]],
+      )
+    ).rowCount,
+  ).toBe(0);
+  const afterPurge = await runMigration(input.plan, deps);
+  expect(Object.values(afterPurge.writes).every((count) => count === 0)).toBe(true);
+  expect(
+    (
+      await media.query('SELECT state FROM mio_asset_history WHERE id IN ($1,$2)', [
+        oldest.id,
+        tombstone.id,
+      ])
+    ).rows,
+  ).toEqual([{ state: 'purged' }, { state: 'purged' }]);
+  expect(target.cos.calls).toHaveLength(7);
+  process.stdout.write(
+    'M7_WORKBENCH=' +
+      JSON.stringify({
+        snapshotSha256: sha(Buffer.from(snapshotText)),
+        workbench: workbenchPlacements,
+        reconciliation: good.placements,
+        inputs: {
+          migrated: good.native.historyInput,
+          protectedWhenRecycled: recycledInputs.filter((state) => state === 'held').length,
+          releasedWhenPurged: releasedInputs.filter((state) => state === 'candidate').length,
+        },
+        actualDeletes: remove.mock.calls.length,
+      }) +
+      '\n',
   );
 }, 30_000);

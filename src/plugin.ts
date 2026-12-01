@@ -498,6 +498,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         for (const path of [
           '/api/v1/asset-history',
           '/api/v1/asset-history/deletions',
+          '/api/v1/asset-history/clear',
           '/api/v1/assets/resolve',
           '/api/v1/downloads/resolve',
           '/api/v1/downloads/manifest',
@@ -1072,7 +1073,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           'systemPrompt',
         ],
         async apply(conversationCtx: Context) {
-          const audioTools = conversationConfig.byok ? audio : undefined;
+          const audioTools =
+            conversationConfig.byok && audio ? { ...audio, clone: audio.cloneFromTool } : undefined;
           let acquired: ConversationService | undefined;
           let http: ReturnType<typeof createConversationHandler> | undefined;
           // Keep the plugin on the parent's retained service scope. A child with its

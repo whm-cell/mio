@@ -15,6 +15,7 @@ export interface VideoJobCommand {
   providerPrompt?: string;
   certifiedImages?: readonly CertifiedVideoImage[];
   history?: VideoBusinessHistory;
+  source?: 'workbench';
 }
 
 export const VIDEO_EXECUTOR_MAX_QUERIES = 360;

@@ -25,7 +25,7 @@ function fileCount(files: readonly LegacyFile[]) {
   return { count: files.length, bytes };
 }
 
-function fileMatches(object: StorageObject, file: LegacyFile) {
+export function fileMatches(object: StorageObject, file: LegacyFile) {
   return (
     object.sizeBytes === file.sizeBytes &&
     (object.sha256 === null || object.sha256 === file.sha256) &&

@@ -243,7 +243,8 @@ export interface MigrationCanvas extends MigrationIdentity {
     readonly outputs: readonly MigrationCanvasResult[];
   })[];
 }
-export type MigrationMediaType = 'image' | 'video' | 'audio';
+export const migrationMediaTypes = ['image', 'video', 'audio'] as const;
+export type MigrationMediaType = (typeof migrationMediaTypes)[number];
 
 export type MigrationHistory = MigrationIdentity & {
   readonly ownerId: string;
@@ -264,7 +265,11 @@ export type MigrationHistory = MigrationIdentity & {
   readonly height: number | null;
   readonly durationSeconds: number | null;
 } & (
-    | { readonly state: 'active'; readonly assetId: string }
+    | {
+        readonly state: 'active';
+        readonly assetId: string;
+        readonly inputAssetIds: readonly string[];
+      }
     | { readonly state: 'purged'; readonly assetId: null }
   );
 
@@ -341,7 +346,9 @@ export interface MigrationPlan {
 export function requiredNativeAssetIds(plan: MigrationPlan): ReadonlySet<string> {
   return new Set([
     ...plan.references.flatMap(({ assetIds }) => assetIds),
-    ...plan.history.flatMap(({ assetId }) => (assetId === null ? [] : [assetId])),
+    ...plan.history.flatMap((row) =>
+      row.state === 'active' ? [row.assetId, ...row.inputAssetIds] : [],
+    ),
     ...plan.materials.flatMap(({ sourceAssetId }) =>
       sourceAssetId === null ? [] : [sourceAssetId],
     ),

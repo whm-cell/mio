@@ -1,0 +1,88 @@
+import { expect, it, vi } from 'vitest';
+import type { PlatformRouteRecord } from '../../src/providers/contracts.ts';
+import {
+  audioCapabilities,
+  resolveAudioRoute,
+  validAudioRoute,
+} from '../../src/providers/onelink/audio.ts';
+import { makeAudioRouteFixture } from './fixtures/onelink-audio-route.ts';
+
+it.each(['tts', 'clone'] as const)(
+  'validates and clones %s capabilities once on resolution without changing the accepted shape',
+  (operation) => {
+    const raw = makeAudioRouteFixture(
+      'speech-2.8-turbo',
+      operation === 'tts' ? 'audio.tts' : 'audio.clone',
+    );
+    const spec = raw.paramSpec!;
+    const row: PlatformRouteRecord = {
+      provider_type: 'onelink',
+      raw_model_id: 'speech-2.8-turbo',
+      operation: operation === 'tts' ? 'audio.tts' : 'audio.clone',
+      driver: operation === 'tts' ? 'minimax-tts' : 'minimax-clone',
+      vendor: 'minimax',
+      classification: 'voice',
+      submit_path: operation === 'tts' ? '/minimax/v1/t2a_v2' : '/minimax/v1/t2a_pro/voice_clone',
+      edit_path: null,
+      query_path_template: null,
+      enabled: true,
+      declaration_version: 3,
+      param_spec: spec,
+      request_defaults: {},
+      output_spec: {},
+      capability_metadata: {},
+      source_kind: 'protocol-reference',
+      source: 'test',
+      source_version: 'v1',
+    };
+    const expected = {
+      operation: row.operation,
+      profile: row.driver,
+      submitPath: row.submit_path,
+      capabilities: {
+        ...spec,
+        ...(operation === 'tts'
+          ? {
+              voiceModify: {
+                pitch: { min: -100, max: 100 },
+                intensity: { min: -100, max: 100 },
+                timbre: { min: -100, max: 100 },
+                soundEffects: ['lofi_telephone'],
+                formats: ['mp3'],
+              },
+              emotions: ['happy'],
+              textMarkers: { pause: true, interjections: ['laughs'], segmentedEmotion: false },
+            }
+          : {}),
+      },
+      declarationVersion: 3,
+      source: 'test',
+      sourceKind: 'protocol-reference',
+      sourceVersion: 'v1',
+    };
+    const clone = vi.spyOn(globalThis, 'structuredClone');
+    try {
+      const resolved = resolveAudioRoute(row, operation);
+      expect(resolved).toEqual(expected);
+      expect(clone).toHaveBeenCalledExactlyOnceWith(spec);
+      expect(resolved!.capabilities.speed).not.toBe(spec.speed);
+
+      clone.mockClear();
+      expect(validAudioRoute({ ...raw })).toBe(true);
+      expect(clone).toHaveBeenCalledExactlyOnceWith(spec);
+      expect(audioCapabilities(spec)).toEqual(spec);
+
+      clone.mockClear();
+      const invalid = { ...spec, formats: ['wav', 'wav'] };
+      expect(validAudioRoute({ ...raw, paramSpec: invalid })).toBe(false);
+      expect(resolveAudioRoute({ ...row, param_spec: invalid }, operation)).toBeUndefined();
+      expect(validAudioRoute({ ...raw, editPath: '/new-path' })).toBe(false);
+      expect(resolveAudioRoute({ ...row, edit_path: '/new-path' }, operation)).toBeUndefined();
+      expect(resolveAudioRoute({ ...row, enabled: false }, operation)).toBeUndefined();
+      expect(resolveAudioRoute(row, operation === 'tts' ? 'clone' : 'tts')).toBeUndefined();
+      expect(clone).not.toHaveBeenCalled();
+    } finally {
+      clone.mockRestore();
+    }
+  },
+);

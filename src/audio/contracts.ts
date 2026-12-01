@@ -1,4 +1,5 @@
 import { HttpError } from '@mio/foundation/errors';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { AccountCredentialSnapshot } from '../providers/contracts.ts';
 
 export class AudioError extends HttpError {}
@@ -9,6 +10,10 @@ export interface AudioParameters {
   volume: number;
   pitch: number;
   format: AudioFormat;
+  emotion?: string;
+  voiceModify?: Partial<Record<'pitch' | 'intensity' | 'timbre', number>> & {
+    soundEffects?: string;
+  };
 }
 export interface AudioRange {
   min: number;
@@ -26,6 +31,14 @@ export interface AudioCapabilities {
   sampleMaxBytes: number;
   sampleMinSeconds: number;
   sampleMaxSeconds: number;
+  voiceModify?:
+    | (Record<'pitch' | 'intensity' | 'timbre', Pick<AudioRange, 'min' | 'max'>> & {
+        formats: AudioFormat[];
+        soundEffects: string[];
+      })
+    | null;
+  emotions?: string[];
+  textMarkers?: { pause: boolean; interjections: string[]; segmentedEmotion: false };
 }
 export interface AudioAdmission extends AccountCredentialSnapshot {
   modelRef: string;
@@ -82,19 +95,14 @@ export function audioText(
     throw new AudioError(400, 'AUDIO_TEXT_INVALID');
   return value;
 }
-export function audioParameters(value: unknown, capabilities: AudioCapabilities): AudioParameters {
-  if (
-    !value ||
-    typeof value !== 'object' ||
-    Array.isArray(value) ||
-    Object.keys(value).some((key) => !['speed', 'volume', 'pitch', 'format'].includes(key))
-  )
-    throw new AudioError(400, 'AUDIO_PARAMETERS_INVALID');
-  const raw = value as Record<string, unknown>;
+export function audioParameters(
+  raw: Record<string, unknown>,
+  capabilities: AudioCapabilities,
+): AudioParameters {
   const result = {} as AudioParameters;
   for (const key of ['speed', 'volume', 'pitch'] as const) {
     const range = capabilities[key],
-      entry = raw[key] ?? range.default;
+      entry = raw[key] === undefined ? range.default : raw[key];
     if (
       typeof entry !== 'number' ||
       !Number.isFinite(entry) ||
@@ -105,9 +113,46 @@ export function audioParameters(value: unknown, capabilities: AudioCapabilities)
       throw new AudioError(400, 'AUDIO_PARAMETERS_INVALID');
     result[key] = entry;
   }
-  const format = raw.format ?? capabilities.defaultFormat;
+  const format = raw.format === undefined ? capabilities.defaultFormat : raw.format;
   if (!capabilities.formats.includes(format as AudioFormat))
     throw new AudioError(400, 'AUDIO_FORMAT_INVALID');
   result.format = format as AudioFormat;
+  if (raw.emotion !== undefined) {
+    if (typeof raw.emotion !== 'string' || !capabilities.emotions?.includes(raw.emotion))
+      throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_PARAMETERS_INVALID');
+    result.emotion = raw.emotion;
+  }
+  if (raw.voiceModify !== undefined) {
+    const settings = raw.voiceModify;
+    const spec = capabilities.voiceModify;
+    if (
+      !spec ||
+      !spec.formats.includes(result.format) ||
+      !settings ||
+      typeof settings !== 'object' ||
+      Array.isArray(settings)
+    )
+      throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_PARAMETERS_INVALID');
+    const effects: NonNullable<AudioParameters['voiceModify']> = {};
+    const numeric = ['pitch', 'intensity', 'timbre'] as const;
+    const entries = Object.entries(settings);
+    if (!entries.length) throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_PARAMETERS_INVALID');
+    for (const [key, value] of entries) {
+      if (key === 'soundEffects' && typeof value === 'string' && spec.soundEffects.includes(value))
+        effects.soundEffects = value;
+      else if (numeric.some((field) => field === key)) {
+        const effect = key as (typeof numeric)[number];
+        if (
+          typeof value !== 'number' ||
+          !Number.isInteger(value) ||
+          value < spec[effect].min ||
+          value > spec[effect].max
+        )
+          throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_PARAMETERS_INVALID');
+        effects[effect] = value;
+      } else throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_PARAMETERS_INVALID');
+    }
+    result.voiceModify = effects;
+  }
   return result;
 }

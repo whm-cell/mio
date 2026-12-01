@@ -8,6 +8,7 @@ import { PersonalLibraryError } from '../personal-library/contracts.ts';
 import { parseDownloadManifest, parseDownloadResolve } from './download-http.ts';
 import { AssetLibraryError } from './contracts.ts';
 import type {
+  HistoryClear,
   HistoryCursor,
   HistoryDeletion,
   HistoryQuery,
@@ -57,13 +58,21 @@ function microsecondTimestamp(value: unknown): value is string {
   );
 }
 function parseHistoryQuery(params: URLSearchParams, ownerId: string): HistoryQuery {
-  const { limit, cursor: rawCursor } = listParameters(params, ['mediaType', 'cursor', 'limit']);
+  const { limit, cursor: rawCursor } = listParameters(params, [
+    'mediaType',
+    'source',
+    'cursor',
+    'limit',
+  ]);
   const type = params.get('mediaType');
   if (type !== null && !mediaType(type)) throw new QueryError();
-  if (rawCursor === null) return { mediaType: type, limit, cursor: null };
+  const source = params.get('source');
+  if (source !== null && source !== 'workbench') throw new QueryError();
+  if (rawCursor === null) return { mediaType: type, source, limit, cursor: null };
   const cursor = decodeCursor(rawCursor, ownerId);
   if (
-    Object.keys(cursor).length !== 4 ||
+    Object.keys(cursor).length !== 5 ||
+    cursor.source !== source ||
     cursor.mediaType !== type ||
     typeof cursor.historySeq !== 'string' ||
     !/^[1-9][0-9]{0,18}$/.test(cursor.historySeq) ||
@@ -71,7 +80,7 @@ function parseHistoryQuery(params: URLSearchParams, ownerId: string): HistoryQue
     (cursor.completedAt !== null && !microsecondTimestamp(cursor.completedAt))
   )
     throw new QueryError();
-  return { mediaType: type, limit, cursor: cursor as unknown as HistoryCursor };
+  return { mediaType: type, source, limit, cursor: cursor as unknown as HistoryCursor };
 }
 function parseRecycleQuery(params: URLSearchParams, ownerId: string): RecycleQuery {
   const { limit, cursor: rawCursor } = listParameters(params, ['cursor', 'limit']);
@@ -112,6 +121,12 @@ function parseDeletion(value: Record<string, unknown>): HistoryDeletion {
     historyIds: ids(value.historyIds, false),
   };
 }
+function parseHistoryClear(value: Record<string, unknown>): HistoryClear {
+  const requestId = parseRequestId(value, ['requestId', 'source', 'mediaType']);
+  if (value.source !== 'workbench' || !mediaType(value.mediaType))
+    throw new RequestBodyError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
+  return { requestId, source: value.source, mediaType: value.mediaType };
+}
 function parseRecycleSelection(value: Record<string, unknown>): RecycleSelection {
   return {
     requestId: parseRequestId(value, ['requestId', 'batchIds']),
@@ -121,7 +136,8 @@ function parseRecycleSelection(value: Record<string, unknown>): RecycleSelection
 function parseResolve(value: Record<string, unknown>): ResolveInput {
   if (
     Object.keys(value).some(
-      (key) => !['assetIds', 'materialIds', 'canvasId', 'dramaProjectId'].includes(key),
+      (key) =>
+        !['assetIds', 'materialIds', 'canvasId', 'dramaProjectId', 'historyId'].includes(key),
     )
   )
     throw new RequestBodyError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
@@ -129,14 +145,16 @@ function parseResolve(value: Record<string, unknown>): ResolveInput {
   const materialIds = value.materialIds === undefined ? [] : ids(value.materialIds, true);
   if (assetIds.length + materialIds.length === 0 || assetIds.length + materialIds.length > 200)
     throw new RequestBodyError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
-  if (value.canvasId !== undefined && value.dramaProjectId !== undefined)
+  const contexts = [value.canvasId, value.dramaProjectId, value.historyId].filter(
+    (id) => id !== undefined,
+  );
+  if (contexts.length > 1 || contexts.some((id) => typeof id !== 'string' || !isUuidV4(id)))
     throw new RequestBodyError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
   const contextId = value.canvasId === undefined ? value.dramaProjectId : value.canvasId;
-  if (contextId !== undefined && (typeof contextId !== 'string' || !isUuidV4(contextId)))
-    throw new RequestBodyError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
   return {
     assetIds,
     materialIds,
+    ...(value.historyId === undefined ? {} : { historyId: value.historyId as string }),
     context:
       contextId === undefined
         ? null
@@ -150,6 +168,7 @@ function parseResolve(value: Record<string, unknown>): ResolveInput {
 const routeEntries = [
   ['/api/v1/asset-history', 'history'],
   ['/api/v1/asset-history/deletions', 'deletions'],
+  ['/api/v1/asset-history/clear', 'clear'],
   ['/api/v1/assets/resolve', 'resolve'],
   ['/api/v1/downloads/resolve', 'downloadResolve'],
   ['/api/v1/downloads/manifest', 'downloadManifest'],
@@ -174,6 +193,8 @@ function postLibrary(
       return service.downloads.manifest(actor, parseDownloadManifest(value));
     case 'deletions':
       return service.deleteHistory(actor, parseDeletion(value));
+    case 'clear':
+      return service.clearHistory(actor, parseHistoryClear(value));
     case 'resolve':
       return service.resolve(actor, parseResolve(value));
     case 'restores':

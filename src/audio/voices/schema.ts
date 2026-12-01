@@ -29,17 +29,33 @@ CREATE TABLE IF NOT EXISTS mio_provider_voices (
   UNIQUE(provider_id,source,upstream_id)
 );
 ALTER TABLE mio_provider_voices
+  ALTER COLUMN upstream_id DROP NOT NULL,
+  ADD COLUMN IF NOT EXISTS clone_status text NOT NULL DEFAULT 'ready'
+    CHECK(clone_status IN ('pending','ready','failed')),
+  ADD COLUMN IF NOT EXISTS tags jsonb NOT NULL DEFAULT '[]' CHECK(jsonb_typeof(tags)='array'),
+  ADD COLUMN IF NOT EXISTS notes text CHECK(char_length(notes)<=200),
+  ADD COLUMN IF NOT EXISTS error_code text,
+  ADD COLUMN IF NOT EXISTS deleted_at timestamptz,
   ADD COLUMN IF NOT EXISTS local_clone_job_id uuid,
   ADD COLUMN IF NOT EXISTS preview_asset_id uuid,
   ADD COLUMN IF NOT EXISTS registration_model_key uuid,
   ADD COLUMN IF NOT EXISTS registration_evidence text;
+DO $$ BEGIN
+  IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='mio_provider_voices'::regclass
+      AND conname='mio_provider_voices_upstream_id_ready') THEN
+    ALTER TABLE mio_provider_voices ADD CONSTRAINT mio_provider_voices_upstream_id_ready
+      CHECK(upstream_id IS NOT NULL OR (source='voice_cloning' AND clone_status IN ('pending','failed')));
+  END IF;
+END $$;
 CREATE UNIQUE INDEX IF NOT EXISTS mio_provider_voices_local_clone_job_id_key
   ON mio_provider_voices(local_clone_job_id);
 CREATE INDEX IF NOT EXISTS mio_provider_voices_page ON mio_provider_voices(provider_id,created_at DESC,id DESC);
 `;
 
 export async function checkVoiceSchema(database: {
-  query(sql: string): Promise<{ fields: { dataTypeID: number }[] }>;
+  query(
+    sql: string,
+  ): Promise<{ fields: { dataTypeID: number }[]; rows: Record<string, unknown>[] }>;
 }): Promise<void> {
   for (const [sql, types] of [
     [
@@ -47,8 +63,11 @@ export async function checkVoiceSchema(database: {
       [2950, 23, 25, 25, 1184, 1184, 1184, 23, 1184, 23, 23, 2950, 25, 23],
     ],
     [
-      'SELECT id,provider_id,source,upstream_id,name,descriptions,favorite,present,seen_seq,created_at,updated_at,local_clone_job_id,preview_asset_id,registration_model_key,registration_evidence FROM mio_provider_voices LIMIT 0',
-      [2950, 2950, 25, 25, 25, 3802, 16, 16, 23, 1184, 1184, 2950, 2950, 2950, 25],
+      'SELECT id,provider_id,source,upstream_id,name,descriptions,favorite,present,seen_seq,created_at,updated_at,local_clone_job_id,preview_asset_id,registration_model_key,registration_evidence,clone_status,tags,notes,error_code,deleted_at FROM mio_provider_voices LIMIT 0',
+      [
+        2950, 2950, 25, 25, 25, 3802, 16, 16, 23, 1184, 1184, 2950, 2950, 2950, 25, 25, 3802, 25,
+        25, 1184,
+      ],
     ],
   ] as const) {
     const result = await database.query(sql);
@@ -58,4 +77,10 @@ export async function checkVoiceSchema(database: {
     )
       throw new Error('PROVIDER_SCHEMA: incompatible voice columns');
   }
+  const { rows } = await database.query(
+    `SELECT attnotnull FROM pg_attribute WHERE attrelid='mio_provider_voices'::regclass
+      AND attname='upstream_id' AND NOT attisdropped`,
+  );
+  if (rows[0]?.attnotnull !== false)
+    throw new Error('PROVIDER_SCHEMA: clone placeholders require nullable upstream_id');
 }

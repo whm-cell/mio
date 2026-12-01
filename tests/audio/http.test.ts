@@ -48,8 +48,8 @@ it('returns the same job for a repeated receipt and keeps both authorities tied 
     expect(response.headers.get('access-control-allow-origin')).toBe(origin);
     expect(await response.json()).toEqual(server.job);
   }
-  expect(server.create).toHaveBeenNthCalledWith(1, actor, input);
-  expect(server.create).toHaveBeenNthCalledWith(2, actor, input);
+  expect(server.create).toHaveBeenNthCalledWith(1, actor, input, { source: 'workbench' });
+  expect(server.create).toHaveBeenNthCalledWith(2, actor, input, { source: 'workbench' });
   expect(identity).toHaveBeenCalledTimes(4);
 });
 

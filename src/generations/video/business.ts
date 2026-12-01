@@ -14,6 +14,8 @@ import { GenerationError } from '../errors.ts';
 import { canonicalImageValue } from '../image/routes.ts';
 import { decodeVideoCreateRequest, decodeVideoPrompt } from './contracts.ts';
 import type {
+  CertifiedVideoSlot,
+  PublicVideoParameters,
   VideoAssetReference,
   VideoCreateRequest,
   VideoRequestParameters,
@@ -41,13 +43,9 @@ export interface VideoBusinessPreflight {
   readonly materials: readonly VideoMaterialObservation[];
 }
 
-export interface CertifiedVideoImage {
-  readonly index: number;
-  readonly materialId: string;
+export interface CertifiedVideoImage extends CertifiedVideoSlot {
   readonly upstreamAssetId: string;
 }
-
-type CertifiedSlot = Omit<CertifiedVideoImage, 'upstreamAssetId'>;
 
 function certifiedSlot(materialId: string): VideoAssetReference {
   return { assetId: materialId, mediaType: 'image', role: 'reference_image' };
@@ -55,7 +53,7 @@ function certifiedSlot(materialId: string): VideoAssetReference {
 
 export function decodeBusinessVideo(input: VideoBusinessCreateRequest) {
   const { references, ...parameters } = input.parameters;
-  const certified: CertifiedSlot[] = [];
+  const certified: CertifiedVideoSlot[] = [];
   const normalized = decodeVideoCreateRequest({
     requestId: input.requestId,
     modelRef: input.modelRef,
@@ -133,7 +131,7 @@ export function requireBusinessVideoParameters(
 export function businessVideoReservations(
   inputs: readonly {
     request: Pick<VideoCreateRequest, 'requestId' | 'modelRef' | 'expectedCapabilitiesVersion'>;
-    certified: readonly CertifiedSlot[];
+    certified: readonly CertifiedVideoSlot[];
   }[],
   preflight: VideoBusinessPreflight,
 ): VideoMaterialReservation[] {
@@ -152,12 +150,11 @@ export function businessVideoReservations(
   });
 }
 
-/** Restore reference positions without treating a Material ID as an Asset ID for resolution. */
-export function withCertifiedVideoImages(
-  parameters: VideoRequestParameters,
-  images: readonly CertifiedVideoImage[],
-): VideoRequestParameters {
-  const ordinary = parameters.references ?? [];
+function restoreCertifiedSlots<T>(
+  ordinary: readonly VideoAssetReference[],
+  images: readonly CertifiedVideoSlot[],
+  material: (materialId: string) => T,
+): (VideoAssetReference | T)[] {
   const byIndex = new Map(images.map((image) => [image.index, image.materialId]));
   const length = ordinary.length + images.length;
   if (
@@ -166,11 +163,33 @@ export function withCertifiedVideoImages(
   )
     throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
   let offset = 0;
+  return Array.from({ length }, (_, index) => {
+    const materialId = byIndex.get(index);
+    return materialId === undefined ? ordinary[offset++]! : material(materialId);
+  });
+}
+
+/** Restore the image slots for the driver without exposing supplier identifiers. */
+export function withCertifiedVideoImages(
+  parameters: VideoRequestParameters,
+  images: readonly CertifiedVideoSlot[],
+): VideoRequestParameters {
   return {
     ...parameters,
-    references: Array.from({ length }, (_, index) => {
-      const materialId = byIndex.get(index);
-      return materialId === undefined ? ordinary[offset++]! : certifiedSlot(materialId);
-    }),
+    references: restoreCertifiedSlots(parameters.references ?? [], images, certifiedSlot),
+  };
+}
+
+/** Public reads and history retain the original mix of local asset and material references. */
+export function publicVideoParameters(
+  parameters: VideoRequestParameters,
+  images: readonly CertifiedVideoSlot[] | undefined,
+): PublicVideoParameters {
+  if (!images?.length) return parameters;
+  return {
+    ...parameters,
+    references: restoreCertifiedSlots(parameters.references ?? [], images, (materialId) => ({
+      materialId,
+    })),
   };
 }

@@ -16,7 +16,7 @@ import {
   lockAssets,
   releaseReference,
   requireEpisode,
-  requireProject,
+  requireWritableProject,
   requireSet,
   resolveLockedSelection,
   requireShot,
@@ -190,6 +190,8 @@ export function createStoryboardStore(pool: Pool, secret: string) {
       },
     ) {
       return writeOnce(pool, owner, 'shot-create', { ...input, episodeId }, async (client) => {
+        const episodeRef = await requireEpisode(client, owner, episodeId);
+        await requireWritableProject(client, owner, episodeRef.project_id);
         const episode = await requireEpisode(client, owner, episodeId);
         const set = await ensureSet(client, owner, episode);
         for (const subjectId of input.subjectIds ?? []) {
@@ -220,6 +222,9 @@ export function createStoryboardStore(pool: Pool, secret: string) {
       input: { baseRevision: string; content?: Record<string, unknown> },
     ) {
       return transaction(pool, async (client) => {
+        const shotRef = await requireShot(client, owner, shotId);
+        const setRef = await requireSet(client, owner, shotRef.set_id);
+        await requireWritableProject(client, owner, setRef.project_id);
         const shot = await requireShot(client, owner, shotId, true);
         if (shot.revision !== input.baseRevision) throw new DramaRevisionConflict(shot.revision);
         const merged = { ...shot.content, ...(input.content ?? {}) };
@@ -238,7 +243,7 @@ export function createStoryboardStore(pool: Pool, secret: string) {
       return writeOnce(pool, owner, 'shot-delete', { ...input, shotId }, async (client) => {
         const shotRef = await requireShot(client, owner, shotId);
         const setRef = await requireSet(client, owner, shotRef.set_id);
-        await requireProject(client, owner, setRef.project_id, true);
+        await requireWritableProject(client, owner, setRef.project_id);
         const candidates = await candidateRows(client, owner, shotId);
         await lockAssets(
           client,
@@ -278,8 +283,10 @@ export function createStoryboardStore(pool: Pool, secret: string) {
 
     async copyShot(owner: string, shotId: string, input: { requestId: string }) {
       return writeOnce(pool, owner, 'shot-copy', { ...input, shotId }, async (client) => {
+        const shotRef = await requireShot(client, owner, shotId);
+        const set = await requireSet(client, owner, shotRef.set_id);
+        await requireWritableProject(client, owner, set.project_id);
         const shot = await requireShot(client, owner, shotId);
-        const set = await requireSet(client, owner, shot.set_id);
         const subjects = (
           await client.query<{ subject_id: string }>(
             'SELECT subject_id FROM mio_drama_shot_subjects WHERE shot_id=$1 AND owner_id=$2',
@@ -301,6 +308,8 @@ export function createStoryboardStore(pool: Pool, secret: string) {
       input: { requestId: string; baseRevision: string; shotIds: string[] },
     ) {
       return writeOnce(pool, owner, 'storyboard-order', { ...input, episodeId }, async (client) => {
+        const episodeRef = await requireEpisode(client, owner, episodeId);
+        await requireWritableProject(client, owner, episodeRef.project_id);
         await requireEpisode(client, owner, episodeId);
         const set = await currentSet(client, owner, episodeId);
         if (!set) throw new DramaNotFound('STORYBOARD_NOT_FOUND');
@@ -366,7 +375,7 @@ export function createStoryboardStore(pool: Pool, secret: string) {
       return writeOnce(pool, owner, 'shot-candidate-add', { ...input, shotId }, async (client) => {
         const shotRef = await requireShot(client, owner, shotId);
         const setRef = await requireSet(client, owner, shotRef.set_id);
-        await requireProject(client, owner, setRef.project_id, true);
+        await requireWritableProject(client, owner, setRef.project_id);
         const selection = await resolveLockedSelection(client, owner, input.source);
         const mediaType =
           input.mediaType ??
@@ -413,7 +422,7 @@ export function createStoryboardStore(pool: Pool, secret: string) {
         async (client) => {
           const shotRef = await requireShot(client, owner, shotId);
           const setRef = await requireSet(client, owner, shotRef.set_id);
-          await requireProject(client, owner, setRef.project_id, true);
+          await requireWritableProject(client, owner, setRef.project_id);
           const candidateRef = (
             await client.query<CandidateRow>(
               'SELECT id,shot_id,media_type,asset_id,source,created_at FROM mio_drama_shot_candidates WHERE id=$1 AND shot_id=$2 AND owner_id=$3',
@@ -478,7 +487,7 @@ export function createStoryboardStore(pool: Pool, secret: string) {
       return transaction(pool, async (client) => {
         const shotRef = await requireShot(client, owner, shotId);
         const setRef = await requireSet(client, owner, shotRef.set_id);
-        await requireProject(client, owner, setRef.project_id, true);
+        await requireWritableProject(client, owner, setRef.project_id);
         const candidateRef = (
           await client.query<CandidateRow>(
             'SELECT id,shot_id,media_type,asset_id,source,created_at FROM mio_drama_shot_candidates WHERE id=$1 AND shot_id=$2 AND owner_id=$3',
@@ -545,7 +554,7 @@ export function createStoryboardStore(pool: Pool, secret: string) {
       return transaction(pool, async (client) => {
         const shotRef = await requireShot(client, owner, shotId);
         const setRef = await requireSet(client, owner, shotRef.set_id);
-        await requireProject(client, owner, setRef.project_id, true);
+        await requireWritableProject(client, owner, setRef.project_id);
         const fieldRef =
           mediaType === 'image'
             ? shotRef.primary_image_candidate_id

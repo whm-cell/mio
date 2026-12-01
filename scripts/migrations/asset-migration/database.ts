@@ -82,6 +82,15 @@ CREATE TABLE IF NOT EXISTS mio_migration_deferred_records (
   input_sha256 text NOT NULL CHECK (input_sha256 ~ '^[0-9a-f]{64}$'),
   recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+CREATE TABLE IF NOT EXISTS mio_migration_deferred_resolutions (
+  source_id text PRIMARY KEY,
+  old_domain text NOT NULL,
+  old_reason text NOT NULL,
+  old_input_sha256 text NOT NULL,
+  new_input_sha256 text NOT NULL,
+  target_output_id uuid NOT NULL,
+  resolved_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
 `;
 
 export class MigrationConflictError extends Error {
@@ -155,6 +164,7 @@ export async function prepareTarget(pool: Pool): Promise<void> {
       SELECT source_id,object_id,owner_id,path,input_sha256
       FROM mio_migration_missing_references LIMIT 0;
       SELECT source_id,domain,reason,input_sha256 FROM mio_migration_deferred_records LIMIT 0;
+      SELECT source_id,old_domain,old_reason,old_input_sha256,new_input_sha256,target_output_id FROM mio_migration_deferred_resolutions LIMIT 0;
     `);
     await client.query('COMMIT');
   } catch (error) {

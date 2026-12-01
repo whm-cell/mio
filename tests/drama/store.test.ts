@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Client, Pool } from 'pg';
 import { afterEach, expect, it, vi } from 'vitest';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
@@ -163,6 +163,54 @@ it('is idempotent per stable requestId and rejects conflicting reuse', async () 
   });
 });
 
+it('replays legacy receipts only for the resource recorded in the response', async () => {
+  const f = await fixture();
+  const owner = 'owner';
+  const project = await f.store.createProject(owner, projectInput());
+  const other = await f.store.createProject(owner, projectInput('另一个'));
+  const episode = await f.store.createEpisode(owner, project.projectId, {
+    requestId: randomUUID(),
+  });
+  const subject = await f.store.createSubject(owner, project.projectId, {
+    requestId: randomUUID(),
+    type: 'character',
+    name: '角色',
+  });
+  const deletedEpisodeInput = { requestId: randomUUID() };
+  const deletedSubjectInput = { requestId: randomUUID() };
+  const archiveInput = { requestId: randomUUID() };
+  const deletedEpisode = await f.store.deleteEpisode(owner, episode.episodeId, deletedEpisodeInput);
+  const deletedSubject = await f.store.deleteSubject(owner, subject.subjectId, deletedSubjectInput);
+  const archived = await f.store.archiveProject(owner, project.projectId, archiveInput);
+  for (const [operation, input] of [
+    ['episode-delete', deletedEpisodeInput],
+    ['subject-delete', deletedSubjectInput],
+    ['project-archive', archiveInput],
+  ] as const) {
+    const hash = createHash('sha256').update(JSON.stringify(input)).digest('hex');
+    await f.observer.query(
+      'UPDATE mio_drama_requests SET input_hash=$1 WHERE owner_id=$2 AND operation=$3 AND request_id=$4',
+      [hash, owner, operation, input.requestId],
+    );
+  }
+  expect(await f.store.deleteEpisode(owner, episode.episodeId, deletedEpisodeInput)).toEqual(
+    deletedEpisode,
+  );
+  expect(await f.store.deleteSubject(owner, subject.subjectId, deletedSubjectInput)).toEqual(
+    deletedSubject,
+  );
+  expect(await f.store.archiveProject(owner, project.projectId, archiveInput)).toEqual(archived);
+  await expect(f.store.archiveProject(owner, other.projectId, archiveInput)).rejects.toMatchObject({
+    code: 'REQUEST_CONFLICT',
+  });
+  await expect(
+    f.store.deleteEpisode(owner, randomUUID(), deletedEpisodeInput),
+  ).rejects.toMatchObject({ code: 'REQUEST_CONFLICT' });
+  await expect(
+    f.store.deleteSubject(owner, randomUUID(), deletedSubjectInput),
+  ).rejects.toMatchObject({ code: 'REQUEST_CONFLICT' });
+});
+
 it('archives out of the active list while keeping cover references and signing access', async () => {
   const f = await fixture();
   const owner = 'owner';
@@ -183,6 +231,24 @@ it('archives out of the active list while keeping cover references and signing a
   expect(await f.referenceCount(cover)).toBe(1);
   const resolved = await f.store.resolveProjectAssets(owner, project.projectId, [cover]);
   expect(resolved.items[0]).toMatchObject({ assetId: cover, available: true });
+  const saved = await f.store.listProjects(owner, {
+    q: '',
+    cursor: null,
+    limit: 10,
+    status: 'archived',
+  });
+  expect(saved.items.map((item) => item.projectId)).toEqual([project.projectId]);
+  expect(saved.items[0]?.archivedAt).toBeTruthy();
+  expect(
+    (
+      await f.store.listProjects('other', {
+        q: '',
+        cursor: null,
+        limit: 10,
+        status: 'archived',
+      })
+    ).items,
+  ).toEqual([]);
 });
 
 it('rejects stale revisions, arbitrary cover assets and signs held covers', async () => {
@@ -587,5 +653,13 @@ it('binds pagination cursors to the actual owner and filter', async () => {
   ).rejects.toMatchObject({ code: 'CURSOR_INVALID' });
   await expect(
     f.store.listProjects('owner-a', { q: '一', cursor: page.nextCursor!, limit: 1 }),
+  ).rejects.toMatchObject({ code: 'CURSOR_INVALID' });
+  await expect(
+    f.store.listProjects('owner-a', {
+      q: '',
+      cursor: page.nextCursor!,
+      limit: 1,
+      status: 'archived',
+    }),
   ).rejects.toMatchObject({ code: 'CURSOR_INVALID' });
 });

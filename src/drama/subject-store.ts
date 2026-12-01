@@ -17,6 +17,7 @@ import {
   releaseReference,
   requireEpisode,
   requireProject,
+  requireWritableProject,
   locateSelectionSource,
   lockSelectionSource,
   requireProjectHeldAsset,
@@ -123,7 +124,7 @@ export function createSubjectStore(pool: Pool, secret: string) {
       },
     ) {
       return writeOnce(pool, owner, 'subject-create', { ...input, projectId }, async (client) => {
-        await requireProject(client, owner, projectId);
+        await requireWritableProject(client, owner, projectId);
         for (const episodeId of input.episodeIds ?? []) {
           const episode = await requireEpisode(client, owner, episodeId);
           if (episode.project_id !== projectId)
@@ -203,6 +204,8 @@ export function createSubjectStore(pool: Pool, secret: string) {
       },
     ) {
       return transaction(pool, async (client) => {
+        const subjectRef = await requireSubject(client, owner, subjectId);
+        await requireWritableProject(client, owner, subjectRef.project_id);
         const subject = await requireSubject(client, owner, subjectId, true);
         if (subject.revision !== input.baseRevision)
           throw new DramaRevisionConflict(subject.revision);
@@ -233,58 +236,67 @@ export function createSubjectStore(pool: Pool, secret: string) {
     },
 
     async deleteSubject(owner: string, subjectId: string, input: { requestId: string }) {
-      return writeOnce(pool, owner, 'subject-delete', input, async (client) => {
-        const subjectRef = await requireSubject(client, owner, subjectId);
-        await requireProject(client, owner, subjectRef.project_id, true);
-        const candidates = await client.query<{ id: string; asset_id: string }>(
-          'SELECT id,asset_id FROM mio_drama_subject_candidates WHERE subject_id=$1 AND owner_id=$2',
-          [subjectId, owner],
-        );
-        const references = await client.query<{ asset_id: string }>(
-          'SELECT asset_id FROM mio_drama_subject_references WHERE subject_id=$1 AND owner_id=$2',
-          [subjectId, owner],
-        );
-        await lockAssets(client, owner, [
-          ...candidates.rows.map((item) => item.asset_id),
-          ...references.rows.map((item) => item.asset_id),
-        ]);
-        const subject = await requireSubject(client, owner, subjectId, true);
-        for (const candidate of candidates.rows)
-          await releaseReference(
-            client,
-            owner,
-            candidate.asset_id,
-            'drama-subject-candidate',
-            subjectId,
-            candidate.id,
+      return writeOnce(
+        pool,
+        owner,
+        'subject-delete',
+        { ...input, subjectId },
+        async (client) => {
+          const subjectRef = await requireSubject(client, owner, subjectId);
+          await requireWritableProject(client, owner, subjectRef.project_id);
+          const candidates = await client.query<{ id: string; asset_id: string }>(
+            'SELECT id,asset_id FROM mio_drama_subject_candidates WHERE subject_id=$1 AND owner_id=$2',
+            [subjectId, owner],
           );
-        if (subject.primary_candidate_id) {
-          const primary = candidates.rows.find((item) => item.id === subject.primary_candidate_id);
-          if (primary)
+          const references = await client.query<{ asset_id: string }>(
+            'SELECT asset_id FROM mio_drama_subject_references WHERE subject_id=$1 AND owner_id=$2',
+            [subjectId, owner],
+          );
+          await lockAssets(client, owner, [
+            ...candidates.rows.map((item) => item.asset_id),
+            ...references.rows.map((item) => item.asset_id),
+          ]);
+          const subject = await requireSubject(client, owner, subjectId, true);
+          for (const candidate of candidates.rows)
             await releaseReference(
               client,
               owner,
-              primary.asset_id,
-              'drama-subject-final',
+              candidate.asset_id,
+              'drama-subject-candidate',
               subjectId,
-              'final',
+              candidate.id,
             );
-        }
-        for (const reference of references.rows)
-          await releaseReference(
-            client,
-            owner,
-            reference.asset_id,
-            'drama-subject-reference',
+          if (subject.primary_candidate_id) {
+            const primary = candidates.rows.find(
+              (item) => item.id === subject.primary_candidate_id,
+            );
+            if (primary)
+              await releaseReference(
+                client,
+                owner,
+                primary.asset_id,
+                'drama-subject-final',
+                subjectId,
+                'final',
+              );
+          }
+          for (const reference of references.rows)
+            await releaseReference(
+              client,
+              owner,
+              reference.asset_id,
+              'drama-subject-reference',
+              subjectId,
+              reference.asset_id,
+            );
+          await client.query('DELETE FROM mio_drama_subjects WHERE id=$1 AND owner_id=$2', [
             subjectId,
-            reference.asset_id,
-          );
-        await client.query('DELETE FROM mio_drama_subjects WHERE id=$1 AND owner_id=$2', [
-          subjectId,
-          owner,
-        ]);
-        return { deleted: true, subjectId };
-      });
+            owner,
+          ]);
+          return { deleted: true, subjectId };
+        },
+        { input, matches: (body) => body.subjectId === subjectId },
+      );
     },
 
     async setEpisodeSubjects(
@@ -293,6 +305,8 @@ export function createSubjectStore(pool: Pool, secret: string) {
       input: { requestId: string; subjectIds: string[] },
     ) {
       return writeOnce(pool, owner, 'episode-subjects', { ...input, episodeId }, async (client) => {
+        const episodeRef = await requireEpisode(client, owner, episodeId);
+        await requireWritableProject(client, owner, episodeRef.project_id);
         const episode = await requireEpisode(client, owner, episodeId);
         for (const subjectId of input.subjectIds) {
           const subject = await requireSubject(client, owner, subjectId);
@@ -337,7 +351,7 @@ export function createSubjectStore(pool: Pool, secret: string) {
         { ...input, subjectId },
         async (client) => {
           const subjectRef = await requireSubject(client, owner, subjectId);
-          await requireProject(client, owner, subjectRef.project_id, true);
+          await requireWritableProject(client, owner, subjectRef.project_id);
           const selection = await resolveLockedSelection(client, owner, input.source);
           if (!selection.contentType.startsWith('image/'))
             throw new DramaError(HTTP_STATUS.BAD_REQUEST, 'SUBJECT_MEDIA_TYPE_INVALID');
@@ -383,7 +397,7 @@ export function createSubjectStore(pool: Pool, secret: string) {
         { ...input, subjectId, candidateId },
         async (client) => {
           const subjectRef = await requireSubject(client, owner, subjectId);
-          await requireProject(client, owner, subjectRef.project_id, true);
+          await requireWritableProject(client, owner, subjectRef.project_id);
           const candidateRef = (
             await client.query<CandidateRow>(
               'SELECT id,subject_id,asset_id,source,created_at FROM mio_drama_subject_candidates WHERE id=$1 AND subject_id=$2 AND owner_id=$3',
@@ -440,7 +454,7 @@ export function createSubjectStore(pool: Pool, secret: string) {
     ) {
       return transaction(pool, async (client) => {
         const subjectRef = await requireSubject(client, owner, subjectId);
-        await requireProject(client, owner, subjectRef.project_id, true);
+        await requireWritableProject(client, owner, subjectRef.project_id);
         const candidateRef = (
           await client.query<CandidateRow>(
             'SELECT id,subject_id,asset_id,source,created_at FROM mio_drama_subject_candidates WHERE id=$1 AND subject_id=$2 AND owner_id=$3',
@@ -509,7 +523,7 @@ export function createSubjectStore(pool: Pool, secret: string) {
     async cancelSubjectPrimary(owner: string, subjectId: string, input: { baseRevision: string }) {
       return transaction(pool, async (client) => {
         const subjectRef = await requireSubject(client, owner, subjectId);
-        await requireProject(client, owner, subjectRef.project_id, true);
+        await requireWritableProject(client, owner, subjectRef.project_id);
         if (subjectRef.primary_candidate_id) {
           const candidateRef = (
             await client.query<{ asset_id: string }>(
@@ -560,7 +574,7 @@ export function createSubjectStore(pool: Pool, secret: string) {
     ) {
       return transaction(pool, async (client) => {
         const subjectRef = await requireSubject(client, owner, subjectId);
-        await requireProject(client, owner, subjectRef.project_id, true);
+        await requireWritableProject(client, owner, subjectRef.project_id);
         if (!input.items === !input.assetIds)
           throw new DramaError(HTTP_STATUS.BAD_REQUEST, 'REFERENCES_REQUIRED');
         const orderedSources = input.items

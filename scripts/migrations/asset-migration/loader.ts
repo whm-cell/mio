@@ -4,7 +4,7 @@ import type { Pool, PoolClient } from 'pg';
 import { bindLibraryReference, registerLibraryOutput } from '../../../src/asset-library/store.ts';
 import type { InventoryObject, InventoryPlan } from './inventory.ts';
 import { inputHash } from './format.ts';
-import type { MigrationMediaType } from './format.ts';
+import type { DeferredRecord, MigrationMediaType } from './format.ts';
 import { MigrationConflictError, prepareTarget } from './database.ts';
 import type { MigrationObjectTransport } from './transport.ts';
 
@@ -408,8 +408,73 @@ async function loadTarget(
   transport: MigrationObjectTransport,
   plan: InventoryPlan,
   uploadsDirectory: string,
+  priorDeferred: readonly DeferredRecord[] = [],
 ): Promise<ApplyResult['writes']> {
   await prepareTarget(pool);
+  const prior = new Map(priorDeferred.map((record) => [record.sourceId, record]));
+  if (prior.size !== priorDeferred.length)
+    throw new MigrationConflictError('duplicate prior deferred');
+  const records = [...plan.tombstones, ...plan.mediaReferences, ...plan.generatedOutputs];
+  const expected = new Map(
+    records.map((record) => [JSON.stringify([record.kind, record.sourceId]), inputHash(record)]),
+  );
+  const existing = await pool.query<{ kind: string; source_id: string; input_sha256: string }>(
+    `SELECT kind,source_id,input_sha256 FROM mio_migration_record_mappings
+     WHERE (kind,source_id) IN (SELECT * FROM unnest($1::text[],$2::text[]))`,
+    [records.map((record) => record.kind), records.map((record) => record.sourceId)],
+  );
+  for (const row of existing.rows)
+    if (expected.get(JSON.stringify([row.kind, row.source_id])) !== row.input_sha256)
+      throw new MigrationConflictError(`source record changed: ${row.kind}:${row.source_id}`);
+  const deferred = await pool.query<{ source_id: string; input_sha256: string }>(
+    'SELECT source_id,input_sha256 FROM mio_migration_deferred_records WHERE source_id=ANY($1::text[])',
+    [plan.deferred.map((record) => record.sourceId)],
+  );
+  const deferredHashes = new Map(
+    plan.deferred.map((record) => [record.sourceId, inputHash(record)]),
+  );
+  const resolved = await pool.query<{ source_id: string }>(
+    'SELECT source_id FROM mio_migration_deferred_resolutions WHERE source_id=ANY($1::text[])',
+    [plan.deferred.map((record) => record.sourceId)],
+  );
+  if (resolved.rows.length)
+    throw new MigrationConflictError(`deferred already resolved: ${resolved.rows[0]!.source_id}`);
+  for (const output of plan.generatedOutputs)
+    if (deferredHashes.has(output.sourceId))
+      throw new MigrationConflictError(
+        `deferred output requires reconciliation: ${output.sourceId}`,
+      );
+  for (const row of deferred.rows)
+    if (deferredHashes.get(row.source_id) !== row.input_sha256)
+      throw new MigrationConflictError(`deferred record changed: ${row.source_id}`);
+  const previouslyDeferred = await pool.query<{
+    source_id: string;
+    input_sha256: string;
+    domain: string;
+  }>(
+    'SELECT source_id,input_sha256,domain FROM mio_migration_deferred_records WHERE source_id=ANY($1::text[])',
+    [plan.generatedOutputs.map((record) => record.sourceId)],
+  );
+  for (const row of previouslyDeferred.rows) {
+    const original = prior.get(row.source_id);
+    if (
+      !original ||
+      original.domain !== 'legacy-generated-assets' ||
+      row.domain !== original.domain ||
+      inputHash(original) !== row.input_sha256
+    )
+      throw new MigrationConflictError(`deferred output requires reconciliation: ${row.source_id}`);
+  }
+  const missing = await pool.query<{ source_id: string; input_sha256: string }>(
+    'SELECT source_id,input_sha256 FROM mio_migration_missing_references WHERE source_id=ANY($1::text[])',
+    [plan.missing.map((record) => record.sourceId)],
+  );
+  const missingHashes = new Map(
+    plan.missing.map((record) => [record.sourceId, record.inputSha256]),
+  );
+  for (const row of missing.rows)
+    if (missingHashes.get(row.source_id) !== row.input_sha256)
+      throw new MigrationConflictError(`missing reference changed: ${row.source_id}`);
   const writes: ApplyResult['writes'] = {
     uploadedObjects: 0,
     registeredObjects: 0,
@@ -433,6 +498,9 @@ async function loadTarget(
   );
 
   await withTransaction(pool, async (client) => {
+    await client.query(
+      "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':asset-migration-records',0))",
+    );
     for (const tombstone of plan.tombstones) {
       const hash = inputHash(tombstone);
       const existing = await beginRecord(
@@ -470,6 +538,12 @@ async function loadTarget(
     }
 
     for (const deferred of plan.deferred) {
+      const resolved = await client.query(
+        'SELECT 1 FROM mio_migration_deferred_resolutions WHERE source_id=$1',
+        [deferred.sourceId],
+      );
+      if (resolved.rowCount)
+        throw new MigrationConflictError(`deferred already resolved: ${deferred.sourceId}`);
       const hash = inputHash(deferred);
       const inserted = await client.query(
         `INSERT INTO mio_migration_deferred_records(source_id,domain,reason,input_sha256)
@@ -522,6 +596,21 @@ async function loadTarget(
     }
 
     for (const output of plan.generatedOutputs) {
+      const pending = await client.query<{ domain: string; reason: string; input_sha256: string }>(
+        'SELECT domain,reason,input_sha256 FROM mio_migration_deferred_records WHERE source_id=$1 FOR UPDATE',
+        [output.sourceId],
+      );
+      const original = prior.get(output.sourceId);
+      if (
+        pending.rowCount &&
+        (!original ||
+          original.domain !== 'legacy-generated-assets' ||
+          pending.rows[0]!.domain !== original.domain ||
+          pending.rows[0]!.input_sha256 !== inputHash(original))
+      )
+        throw new MigrationConflictError(
+          `deferred output requires reconciliation: ${output.sourceId}`,
+        );
       const assetId = assets.get(output.objectId);
       if (!assetId) continue;
       const hash = inputHash(output);
@@ -532,16 +621,55 @@ async function loadTarget(
         output.ownerId,
         hash,
       );
-      if (existing) continue;
+      if (existing) {
+        const resolution = await client.query<{
+          old_input_sha256: string;
+          new_input_sha256: string;
+          target_output_id: string;
+        }>(
+          'SELECT old_input_sha256,new_input_sha256,target_output_id FROM mio_migration_deferred_resolutions WHERE source_id=$1',
+          [output.sourceId],
+        );
+        const audit = resolution.rows[0];
+        if (
+          (audit &&
+            (audit.new_input_sha256 !== hash ||
+              audit.target_output_id !== existing.target_output_id ||
+              (original && audit.old_input_sha256 !== inputHash(original)))) ||
+          (original && !audit)
+        )
+          throw new MigrationConflictError(`deferred resolution changed: ${output.sourceId}`);
+        continue;
+      }
       const tombstone = await client.query(
         'SELECT 1 FROM mio_migration_generated_tombstones WHERE dedupe_key=$1 AND owner_id=$2',
         [output.dedupeKey, output.ownerId],
       );
       if (tombstone.rowCount) {
+        if (pending.rowCount)
+          throw new MigrationConflictError(
+            `deferred output suppressed by tombstone: ${output.sourceId}`,
+          );
         await finishRecord(client, output.kind, output.sourceId, null, null, null);
         continue;
       }
       try {
+        const claimed = await client.query(
+          `INSERT INTO mio_library_outputs(id,owner_id,source_kind,business_task_id,output_index,asset_id,completed_at)
+           VALUES($1,$2,$3,$4,$5,$6,$7)
+           ON CONFLICT(source_kind,business_task_id,output_index) DO NOTHING RETURNING id`,
+          [
+            randomUUID(),
+            output.ownerId,
+            `legacy:${output.sourceDomain}`,
+            output.businessTaskId,
+            output.outputIndex,
+            assetId,
+            output.completedAt === null ? null : new Date(output.completedAt),
+          ],
+        );
+        if (!claimed.rowCount)
+          throw new MigrationConflictError(`output position already claimed: ${output.sourceId}`);
         const registered = await registerLibraryOutput(client, {
           ownerId: output.ownerId,
           sourceKind: `legacy:${output.sourceDomain}`,
@@ -560,6 +688,24 @@ async function loadTarget(
             },
           },
         });
+        if (pending.rowCount) {
+          const previous = pending.rows[0]!;
+          await client.query(
+            `INSERT INTO mio_migration_deferred_resolutions(source_id,old_domain,old_reason,old_input_sha256,new_input_sha256,target_output_id)
+             VALUES($1,$2,$3,$4,$5,$6)`,
+            [
+              output.sourceId,
+              previous.domain,
+              previous.reason,
+              previous.input_sha256,
+              hash,
+              registered.outputId,
+            ],
+          );
+          await client.query('DELETE FROM mio_migration_deferred_records WHERE source_id=$1', [
+            output.sourceId,
+          ]);
+        }
         await finishRecord(
           client,
           output.kind,
@@ -682,7 +828,8 @@ export async function applyAssetMigration(
   transport: MigrationObjectTransport,
   plan: InventoryPlan,
   uploadsDirectory: string,
+  priorDeferred: readonly DeferredRecord[] = [],
 ): Promise<ApplyResult> {
-  const writes = await loadTarget(pool, transport, plan, uploadsDirectory);
+  const writes = await loadTarget(pool, transport, plan, uploadsDirectory, priorDeferred);
   return { report: reportFromPlan(plan, 'apply', await targetState(pool, plan)), writes };
 }

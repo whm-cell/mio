@@ -232,7 +232,7 @@ it('rejects stale-only references and a project whose source position was remove
   ).rejects.toMatchObject({ code: 'SOURCE_NOT_FOUND' });
 });
 
-it('retains save and download across archive and candidate final removal', async () => {
+it('retains save and download while rejecting candidate removal after archive', async () => {
   const f = await fixture();
   const { project, subject, media, candidate } = await projectWithCandidate(f);
   await f.folders.saveSources('owner', {
@@ -262,9 +262,11 @@ it('retains save and download across archive and candidate final removal', async
   await expect(
     f.downloads.resolve('owner', dramaResult(project.projectId, media.id)),
   ).resolves.toMatchObject({ assetId: media.id });
-  await f.drama.deleteSubjectCandidate('owner', subject.subjectId, candidate.candidateId, {
-    requestId: randomUUID(),
-  });
+  await expect(
+    f.drama.deleteSubjectCandidate('owner', subject.subjectId, candidate.candidateId, {
+      requestId: randomUUID(),
+    }),
+  ).rejects.toMatchObject({ code: 'PROJECT_ARCHIVED' });
   const personalDownload = await f.downloads.resolve('owner', {
     kind: 'personal_library',
     libraryItemId: item.id,
@@ -272,7 +274,7 @@ it('retains save and download across archive and candidate final removal', async
   expect(personalDownload).toMatchObject({ assetId: media.id });
   expect(
     (await f.drama.resolveProjectAssets('owner', project.projectId, [media.id])).items[0],
-  ).toEqual({ assetId: media.id, available: false });
+  ).toMatchObject({ assetId: media.id, available: true });
 });
 
 it('audits drama positions exactly and reports a missing hold', async () => {

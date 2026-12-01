@@ -24,9 +24,9 @@
 
 身份：登录本人。
 
-输入：可选 `q,cursor,limit`；limit 默认 50、1–100。
+输入：可选 `q,cursor,limit,status`；limit 默认 50、1–100。status 严格为 `active`（缺省）或 `archived`。
 
-成功：200 `{items,nextCursor}`，仅活动项目，按创建序号倒序。游标签名绑定本人、作用域和 q。
+成功：200 `{items,nextCursor}`，返回本人指定状态的项目，按创建序号倒序。游标签名绑定本人、状态、作用域和 q，不得跨状态复用。归档列表用于重新打开已有作品，归档项目保持只读，媒体可预览、下载和保存独立个人副本。
 
 错误：400 `QUERY_INVALID/CURSOR_INVALID/NAME_INVALID`；通用认证错误。
 

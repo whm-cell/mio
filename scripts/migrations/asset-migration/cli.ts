@@ -11,7 +11,7 @@ let loadedFingerprint: string | null = null;
 
 const USAGE = `Usage:
   node scripts/migrations/asset-migration/cli.ts --snapshot <items.jsonl> --uploads <directory> [--report <report.json>]
-  node scripts/migrations/asset-migration/cli.ts --snapshot <items.jsonl> --uploads <directory> --apply --database-url <isolated-postgres-url> [--report <report.json>]
+  node scripts/migrations/asset-migration/cli.ts --snapshot <items.jsonl> --uploads <directory> --apply --database-url <isolated-postgres-url> [--prior-snapshot <previous.jsonl>] [--report <report.json>]
 
 Dry-run is the default. --apply writes only to the explicitly supplied target database and, when assets exist, the configured private migration COS bucket.`;
 
@@ -31,11 +31,14 @@ async function main(): Promise<void> {
   const snapshotPath = option('--snapshot');
   const uploadsDirectory = option('--uploads');
   const reportPath = option('--report');
+  const priorPath = option('--prior-snapshot');
   if (!snapshotPath || !uploadsDirectory) throw new Error(USAGE);
   const snapshot = await loadSnapshot(resolve(snapshotPath));
   loadedFingerprint = snapshot.fingerprint;
   const plan = await inventorySnapshot(snapshot, resolve(uploadsDirectory));
   const apply = process.argv.includes('--apply');
+  if (priorPath && !apply) throw new Error('MIGRATION_PRIOR_REQUIRES_APPLY');
+  const prior = priorPath ? await loadSnapshot(resolve(priorPath)) : null;
   let report = reportFromPlan(plan, 'dry-run', null);
   if (apply) {
     const databaseURL = option('--database-url');
@@ -48,6 +51,7 @@ async function main(): Promise<void> {
         createMigrationObjectTransport(databaseURL),
         plan,
         resolve(uploadsDirectory),
+        prior?.records.filter((record) => record.kind === 'deferred'),
       );
       report = result.report;
       console.error(JSON.stringify({ action: 'apply', writes: result.writes }));

@@ -53,6 +53,7 @@ export async function writeOnce<T>(
   operation: string,
   input: { requestId: string; [key: string]: unknown },
   action: (client: PoolClient) => Promise<T>,
+  legacy?: { input: { requestId: string; [key: string]: unknown }; matches: (body: T) => boolean },
 ): Promise<T> {
   const client = await pool.connect();
   let connectionError: Error | undefined;
@@ -74,8 +75,16 @@ export async function writeOnce<T>(
     ).rows[0];
     let response: T;
     if (old) {
-      if (old.input_hash !== hash) throw new DramaError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
       response = JSON.parse(old.response_body) as T;
+      if (
+        old.input_hash !== hash &&
+        !(
+          legacy &&
+          old.input_hash === sha256Utf8(JSON.stringify(legacy.input)) &&
+          legacy.matches(response)
+        )
+      )
+        throw new DramaError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
     } else {
       response = await action(client);
       await client.query(
@@ -187,6 +196,13 @@ export async function requireProject(
   ).rows[0];
   if (!row) throw new DramaNotFound('PROJECT_NOT_FOUND');
   return row;
+}
+
+/** Serialize project mutations with archival before locking assets or child rows. */
+export async function requireWritableProject(client: PoolClient, owner: string, id: string) {
+  const project = await requireProject(client, owner, id, true);
+  if (project.archived_at) throw new DramaError(HTTP_STATUS.CONFLICT, 'PROJECT_ARCHIVED');
+  return project;
 }
 
 export type EpisodeRow = {

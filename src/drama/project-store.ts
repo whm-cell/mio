@@ -20,6 +20,7 @@ import {
   projectView,
   requireEpisode,
   requireProject,
+  requireWritableProject,
   lockAsset,
   lockAssets,
   requireProjectHeldAsset,
@@ -124,14 +125,22 @@ export function createProjectStore(
       });
     },
 
-    async listProjects(owner: string, page: { q: string; cursor: string | null; limit: number }) {
-      const anchor = cursorPage(secret, owner, `projects:${page.q}`).decode(page.cursor);
+    async listProjects(
+      owner: string,
+      page: { q: string; cursor: string | null; limit: number; status?: 'active' | 'archived' },
+    ) {
+      const status = page.status ?? 'active';
+      if (status !== 'active' && status !== 'archived')
+        throw new DramaError(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
+      const scope = JSON.stringify(['projects', status, page.q]);
+      const anchor = cursorPage(secret, owner, scope).decode(page.cursor);
       const rows = await pool.query<ProjectRow>(
         `SELECT ${projectColumns} FROM mio_drama_projects
-         WHERE owner_id=$1 AND archived_at IS NULL AND ($2='' OR name_key LIKE '%'||$2||'%')
+         WHERE owner_id=$1 AND (archived_at IS NOT NULL)=$5
+           AND ($2='' OR name_key LIKE '%'||$2||'%')
            AND ($3::bigint IS NULL OR sequence<$3)
          ORDER BY sequence DESC LIMIT $4`,
-        [owner, page.q, anchor, page.limit + 1],
+        [owner, page.q, anchor, page.limit + 1, status === 'archived'],
       );
       const more = rows.rows.length > page.limit;
       const items = rows.rows.slice(0, page.limit);
@@ -139,7 +148,7 @@ export function createProjectStore(
         items: items.map(projectView),
         nextCursor:
           more && items.length
-            ? cursorPage(secret, owner, `projects:${page.q}`).encode(items.at(-1)!.sequence)
+            ? cursorPage(secret, owner, scope).encode(items.at(-1)!.sequence)
             : null,
       };
     },
@@ -165,8 +174,7 @@ export function createProjectStore(
       },
     ) {
       return transaction(pool, async (client) => {
-        const project = await requireProject(client, owner, id, true);
-        if (project.archived_at) throw new DramaError(HTTP_STATUS.CONFLICT, 'PROJECT_ARCHIVED');
+        const project = await requireWritableProject(client, owner, id);
         if (project.revision !== input.baseRevision)
           throw new DramaRevisionConflict(project.revision);
         if (input.coverAssetId && input.coverSource)
@@ -225,20 +233,28 @@ export function createProjectStore(
       id: string,
       input: { requestId: string; baseRevision?: string },
     ) {
-      return writeOnce(pool, owner, 'project-archive', input, async (client) => {
-        const project = await requireProject(client, owner, id, true);
-        if (input.baseRevision !== undefined && project.revision !== input.baseRevision)
-          throw new DramaRevisionConflict(project.revision);
-        const row = (
-          await client.query<ProjectRow>(
-            `UPDATE mio_drama_projects SET archived_at=coalesce(archived_at,clock_timestamp()),
+      return writeOnce(
+        pool,
+        owner,
+        'project-archive',
+        { ...input, projectId: id },
+        async (client) => {
+          const project = await requireProject(client, owner, id, true);
+          if (input.baseRevision !== undefined && project.revision !== input.baseRevision)
+            throw new DramaRevisionConflict(project.revision);
+          if (project.archived_at) return { archived: true, project: projectView(project) };
+          const row = (
+            await client.query<ProjectRow>(
+              `UPDATE mio_drama_projects SET archived_at=coalesce(archived_at,clock_timestamp()),
                revision=revision+1,updated_at=clock_timestamp()
              WHERE id=$1 AND owner_id=$2 RETURNING ${projectColumns}`,
-            [id, owner],
-          )
-        ).rows[0]!;
-        return { archived: true, project: projectView(row) };
-      });
+              [id, owner],
+            )
+          ).rows[0]!;
+          return { archived: true, project: projectView(row) };
+        },
+        { input, matches: (body) => body.project.projectId === id },
+      );
     },
 
     async listEpisodes(
@@ -267,8 +283,7 @@ export function createProjectStore(
 
     async createEpisode(owner: string, projectId: string, input: EpisodeInput) {
       return writeOnce(pool, owner, 'episode-create', { ...input, projectId }, async (client) => {
-        const project = await requireProject(client, owner, projectId);
-        if (project.archived_at) throw new DramaError(HTTP_STATUS.CONFLICT, 'PROJECT_ARCHIVED');
+        await requireWritableProject(client, owner, projectId);
         try {
           return await insertEpisode(client, owner, projectId, input);
         } catch (error) {
@@ -291,6 +306,8 @@ export function createProjectStore(
       },
     ) {
       return transaction(pool, async (client) => {
+        const episodeRef = await requireEpisode(client, owner, id);
+        await requireWritableProject(client, owner, episodeRef.project_id);
         const episode = await requireEpisode(client, owner, id, true);
         if (episode.revision !== input.baseRevision)
           throw new DramaRevisionConflict(episode.revision);
@@ -319,71 +336,78 @@ export function createProjectStore(
       id: string,
       input: { requestId: string; baseRevision?: string },
     ) {
-      return writeOnce(pool, owner, 'episode-delete', input, async (client) => {
-        const episodeRef = await requireEpisode(client, owner, id);
-        await requireProject(client, owner, episodeRef.project_id, true);
-        const candidateAssets = await client.query<{ asset_id: string }>(
-          `SELECT c.asset_id FROM mio_drama_shot_candidates c
+      return writeOnce(
+        pool,
+        owner,
+        'episode-delete',
+        { ...input, episodeId: id },
+        async (client) => {
+          const episodeRef = await requireEpisode(client, owner, id);
+          await requireWritableProject(client, owner, episodeRef.project_id);
+          const candidateAssets = await client.query<{ asset_id: string }>(
+            `SELECT c.asset_id FROM mio_drama_shot_candidates c
            JOIN mio_drama_shots s ON s.id=c.shot_id AND s.owner_id=c.owner_id
            JOIN mio_drama_storyboard_sets b ON b.id=s.set_id AND b.owner_id=s.owner_id
            WHERE b.episode_id=$1 AND b.owner_id=$2`,
-          [id, owner],
-        );
-        await lockAssets(
-          client,
-          owner,
-          candidateAssets.rows.map((row) => row.asset_id),
-        );
-        const episode = await requireEpisode(client, owner, id, true);
-        if (input.baseRevision !== undefined && episode.revision !== input.baseRevision)
-          throw new DramaRevisionConflict(episode.revision);
-        const shots = await client.query<ShotRow>(
-          `SELECT s.id,s.set_id,s.owner_id,s.ordinal,s.content,s.primary_image_candidate_id,s.primary_video_candidate_id,s.revision,s.sequence,s.created_at,s.updated_at
+            [id, owner],
+          );
+          await lockAssets(
+            client,
+            owner,
+            candidateAssets.rows.map((row) => row.asset_id),
+          );
+          const episode = await requireEpisode(client, owner, id, true);
+          if (input.baseRevision !== undefined && episode.revision !== input.baseRevision)
+            throw new DramaRevisionConflict(episode.revision);
+          const shots = await client.query<ShotRow>(
+            `SELECT s.id,s.set_id,s.owner_id,s.ordinal,s.content,s.primary_image_candidate_id,s.primary_video_candidate_id,s.revision,s.sequence,s.created_at,s.updated_at
            FROM mio_drama_shots s JOIN mio_drama_storyboard_sets b ON b.id=s.set_id AND b.owner_id=s.owner_id
            WHERE b.episode_id=$1 AND b.owner_id=$2`,
-          [id, owner],
-        );
-        for (const shot of shots.rows) {
-          const candidates = await client.query<{ id: string; asset_id: string }>(
-            'SELECT id,asset_id FROM mio_drama_shot_candidates WHERE shot_id=$1 AND owner_id=$2',
-            [shot.id, owner],
+            [id, owner],
           );
-          for (const candidate of candidates.rows)
-            await client.query(
-              `DELETE FROM mio_library_references WHERE owner_id=$1 AND asset_id=$2 AND consumer_kind='drama-shot-candidate' AND resource_id=$3 AND position_key=$4`,
-              [owner, candidate.asset_id, shot.id, candidate.id],
+          for (const shot of shots.rows) {
+            const candidates = await client.query<{ id: string; asset_id: string }>(
+              'SELECT id,asset_id FROM mio_drama_shot_candidates WHERE shot_id=$1 AND owner_id=$2',
+              [shot.id, owner],
             );
-          for (const [candidate, consumer] of [
-            [shot.primary_image_candidate_id, 'drama-shot-image-final'],
-            [shot.primary_video_candidate_id, 'drama-shot-video-final'],
-          ] as const) {
-            if (!candidate) continue;
-            const asset = candidates.rows.find((item) => item.id === candidate);
-            if (asset)
+            for (const candidate of candidates.rows)
               await client.query(
-                `DELETE FROM mio_library_references WHERE owner_id=$1 AND asset_id=$2 AND consumer_kind=$3 AND resource_id=$4 AND position_key='final'`,
-                [owner, asset.asset_id, consumer, shot.id],
+                `DELETE FROM mio_library_references WHERE owner_id=$1 AND asset_id=$2 AND consumer_kind='drama-shot-candidate' AND resource_id=$3 AND position_key=$4`,
+                [owner, candidate.asset_id, shot.id, candidate.id],
               );
+            for (const [candidate, consumer] of [
+              [shot.primary_image_candidate_id, 'drama-shot-image-final'],
+              [shot.primary_video_candidate_id, 'drama-shot-video-final'],
+            ] as const) {
+              if (!candidate) continue;
+              const asset = candidates.rows.find((item) => item.id === candidate);
+              if (asset)
+                await client.query(
+                  `DELETE FROM mio_library_references WHERE owner_id=$1 AND asset_id=$2 AND consumer_kind=$3 AND resource_id=$4 AND position_key='final'`,
+                  [owner, asset.asset_id, consumer, shot.id],
+                );
+            }
+            await client.query('DELETE FROM mio_drama_shots WHERE id=$1 AND owner_id=$2', [
+              shot.id,
+              owner,
+            ]);
           }
-          await client.query('DELETE FROM mio_drama_shots WHERE id=$1 AND owner_id=$2', [
-            shot.id,
+          await client.query(
+            'DELETE FROM mio_drama_storyboard_sets WHERE episode_id=$1 AND owner_id=$2',
+            [id, owner],
+          );
+          await client.query(
+            'DELETE FROM mio_drama_episode_subjects WHERE episode_id=$1 AND owner_id=$2',
+            [id, owner],
+          );
+          await client.query('DELETE FROM mio_drama_episodes WHERE id=$1 AND owner_id=$2', [
+            id,
             owner,
           ]);
-        }
-        await client.query(
-          'DELETE FROM mio_drama_storyboard_sets WHERE episode_id=$1 AND owner_id=$2',
-          [id, owner],
-        );
-        await client.query(
-          'DELETE FROM mio_drama_episode_subjects WHERE episode_id=$1 AND owner_id=$2',
-          [id, owner],
-        );
-        await client.query('DELETE FROM mio_drama_episodes WHERE id=$1 AND owner_id=$2', [
-          id,
-          owner,
-        ]);
-        return { deleted: true, episodeId: id };
-      });
+          return { deleted: true, episodeId: id };
+        },
+        { input, matches: (body) => body.episodeId === id },
+      );
     },
 
     async overview(owner: string, id: string) {

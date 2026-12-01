@@ -211,11 +211,15 @@ export function createDramaHandler(
     {
       pattern: one('/api/v1/drama-projects'),
       methods: ['GET', 'POST'],
-      query: ['q', 'cursor', 'limit'],
-      run: async (actor, _params, query, body) =>
-        body
-          ? created(await store.createProject(actor.userId, projectCreate(body)))
-          : ok(await store.listProjects(actor.userId, dramaPageQuery(query))),
+      query: ['q', 'cursor', 'limit', 'status'],
+      run: async (actor, _params, query, body) => {
+        if (body) return created(await store.createProject(actor.userId, projectCreate(body)));
+        const page = dramaPageQuery(query, ['q', 'cursor', 'limit', 'status']);
+        const status = query.get('status') ?? 'active';
+        if (status !== 'active' && status !== 'archived')
+          throw new DramaError(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
+        return ok(await store.listProjects(actor.userId, { ...page, status }));
+      },
     },
     {
       pattern: one('/api/v1/drama-projects/([0-9a-f-]{36})'),

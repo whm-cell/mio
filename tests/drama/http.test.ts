@@ -196,6 +196,28 @@ it('creates, reads, searches, archives and isolates a drama project over HTTP', 
   expect(archived.archived).toBe(true);
   const after = await read<{ items: unknown[] }>(call('/api/v1/drama-projects'));
   expect(after.items).toEqual([]);
+  const archivedPage = await read<{ items: { projectId: string; archivedAt: string }[] }>(
+    call('/api/v1/drama-projects?status=archived&q=雨巷'),
+  );
+  expect(archivedPage.items.map((item) => item.projectId)).toEqual([project.projectId]);
+  expect(archivedPage.items[0]?.archivedAt).toBeTruthy();
+  expect(
+    (
+      await read<{ items: unknown[] }>(
+        call('/api/v1/drama-projects?status=archived', undefined, { cookie: otherCookie }),
+      )
+    ).items,
+  ).toEqual([]);
+  for (const query of ['status=all', 'status=', 'status=archived&status=active'])
+    await failure(call('/api/v1/drama-projects?' + query), 400, 'QUERY_INVALID');
+  await failure(
+    call(`/api/v1/drama-projects/${project.projectId}/episodes`, {
+      requestId: randomUUID(),
+      title: '不能修改已归档项目',
+    }),
+    409,
+    'PROJECT_ARCHIVED',
+  );
 });
 
 it('wires episodes, subjects, shots, finals and the overview read model', async () => {

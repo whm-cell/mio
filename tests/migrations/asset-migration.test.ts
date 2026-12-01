@@ -143,7 +143,7 @@ it('replays without duplicate writes, preserves null completion, honors tombston
         formatVersion: 1,
         kind: 'deferred',
         sourceId: scoped('drama-project-1'),
-        domain: 'drama',
+        domain: 'legacy-generated-assets',
         reason: 'drama target storage is outside this slice',
       },
     ];
@@ -220,16 +220,56 @@ it('replays without duplicate writes, preserves null completion, honors tombston
         ? { ...record, completedAt: '2026-11-30T10:00:00.000Z' }
         : record,
     );
-    await writeSnapshot(conflictRecords);
+    await writeFile(join(uploads, 'extra.png'), 'extra');
+    await writeSnapshot([
+      ...conflictRecords,
+      media({
+        sourceId: scoped('ref-extra'),
+        objectId: scoped('object-extra'),
+        path: 'extra.png',
+        filename: 'extra.png',
+        contentType: 'image/png',
+        resourceId: scoped('canvas-2'),
+      }),
+    ]);
     const conflictPlan = await inventorySnapshot(await loadSnapshot(snapshotPath), uploads);
     await expect(
       applyAssetMigration(pool, transport, conflictPlan, uploads),
     ).rejects.toBeInstanceOf(MigrationConflictError);
+    expect(transport.uploads).toBe(2);
+    expect((await pool.query('SELECT count(*)::int AS count FROM mio_assets')).rows[0].count).toBe(
+      2,
+    );
     expect(
       (await pool.query('SELECT completed_at FROM mio_library_history')).rows[0].completed_at,
     ).toBeNull();
 
-    await writeFile(join(uploads, 'extra.png'), 'extra');
+    const promotedRecords = base
+      .filter((record) => record.kind !== 'deferred')
+      .map((record) =>
+        record.sourceId === outActive ? { ...record, sourceId: scoped('drama-project-1') } : record,
+      );
+    await writeSnapshot([
+      ...promotedRecords,
+      media({
+        sourceId: scoped('ref-extra'),
+        objectId: scoped('object-extra'),
+        path: 'extra.png',
+        filename: 'extra.png',
+        contentType: 'image/png',
+        resourceId: scoped('canvas-2'),
+      }),
+    ]);
+    const promotionPlan = await inventorySnapshot(await loadSnapshot(snapshotPath), uploads);
+    await expect(applyAssetMigration(pool, transport, promotionPlan, uploads)).rejects.toThrow(
+      /deferred output requires reconciliation/,
+    );
+    expect(transport.uploads).toBe(2);
+    expect(
+      (await pool.query('SELECT count(*)::int AS count FROM mio_migration_deferred_records'))
+        .rows[0].count,
+    ).toBe(1);
+
     await writeSnapshot([
       ...base,
       media({
@@ -249,12 +289,107 @@ it('replays without duplicate writes, preserves null completion, honors tombston
       references: 1,
     });
     expect(transport.uploads).toBe(3);
+    await writeSnapshot([...base, generated({ sourceId: scoped('duplicate-output-source') })]);
+    const duplicatePlan = await inventorySnapshot(await loadSnapshot(snapshotPath), uploads);
+    await expect(applyAssetMigration(pool, transport, duplicatePlan, uploads)).rejects.toThrow(
+      /output position already claimed/,
+    );
+    expect(
+      (
+        await pool.query(
+          'SELECT 1 FROM mio_migration_record_mappings WHERE kind=$1 AND source_id=$2',
+          ['generated-output', scoped('duplicate-output-source')],
+        )
+      ).rowCount,
+    ).toBe(0);
+    const promotable = promotedRecords.map((record) =>
+      record.sourceId === scoped('drama-project-1')
+        ? { ...record, businessTaskId: randomUUID() }
+        : record,
+    );
+    await writeSnapshot(promotable);
+    const promotedPlan = await inventorySnapshot(await loadSnapshot(snapshotPath), uploads);
+    await expect(
+      applyAssetMigration(pool, transport, promotedPlan, uploads, [
+        { ...firstPlan.deferred[0]!, reason: 'tampered' },
+      ]),
+    ).rejects.toThrow(/deferred output requires reconciliation/);
+    await writeSnapshot([
+      ...promotable,
+      generated({
+        sourceId: scoped('z-conflict'),
+        objectId: scoped('object-extra'),
+        path: 'extra.png',
+        filename: 'extra.png',
+        expectedSha256: undefined,
+      }),
+    ]);
+    const rollbackPlan = await inventorySnapshot(await loadSnapshot(snapshotPath), uploads);
+    await expect(
+      applyAssetMigration(pool, transport, rollbackPlan, uploads, firstPlan.deferred),
+    ).rejects.toBeInstanceOf(MigrationConflictError);
+    expect(
+      (
+        await pool.query('SELECT 1 FROM mio_migration_deferred_records WHERE source_id=$1', [
+          scoped('drama-project-1'),
+        ])
+      ).rowCount,
+    ).toBe(1);
+    expect(
+      (
+        await pool.query('SELECT 1 FROM mio_migration_deferred_resolutions WHERE source_id=$1', [
+          scoped('drama-project-1'),
+        ])
+      ).rowCount,
+    ).toBe(0);
+    expect(
+      (
+        await pool.query(
+          'SELECT 1 FROM mio_migration_record_mappings WHERE kind=$1 AND source_id=$2',
+          ['generated-output', scoped('drama-project-1')],
+        )
+      ).rowCount,
+    ).toBe(0);
+    const promotion = await applyAssetMigration(
+      pool,
+      transport,
+      promotedPlan,
+      uploads,
+      firstPlan.deferred,
+    );
+    expect(promotion.writes.generatedOutputs).toBe(1);
+    const audit = await pool.query(
+      'SELECT old_input_sha256,new_input_sha256,target_output_id FROM mio_migration_deferred_resolutions WHERE source_id=$1',
+      [scoped('drama-project-1')],
+    );
+    expect(audit.rowCount).toBe(1);
+    expect(audit.rows[0].target_output_id).toBeTruthy();
+    expect(
+      (
+        await pool.query('SELECT 1 FROM mio_migration_deferred_records WHERE source_id=$1', [
+          scoped('drama-project-1'),
+        ])
+      ).rowCount,
+    ).toBe(0);
+    expect(
+      (await applyAssetMigration(pool, transport, promotedPlan, uploads, firstPlan.deferred)).writes
+        .generatedOutputs,
+    ).toBe(0);
+    await expect(
+      applyAssetMigration(pool, transport, promotedPlan, uploads, [
+        { ...firstPlan.deferred[0]!, reason: 'tampered' },
+      ]),
+    ).rejects.toThrow(/deferred resolution changed/);
+    await expect(applyAssetMigration(pool, transport, firstPlan, uploads)).rejects.toThrow(
+      /deferred already resolved/,
+    );
   } finally {
     for (const statement of [
       'DELETE FROM mio_migration_record_mappings WHERE owner_id LIKE $1',
       'DELETE FROM mio_migration_generated_tombstones WHERE owner_id LIKE $1',
       'DELETE FROM mio_migration_missing_references WHERE owner_id LIKE $1',
       'DELETE FROM mio_migration_deferred_records WHERE source_id LIKE $1',
+      'DELETE FROM mio_migration_deferred_resolutions WHERE source_id LIKE $1',
       'DELETE FROM mio_migration_object_mappings WHERE owner_id LIKE $1',
     ]) {
       await pool.query(statement, [`${prefix}:%`]).catch(() => {});

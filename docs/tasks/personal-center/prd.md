@@ -115,7 +115,7 @@
 | 视频 | 按该视频任务已登记的输出记成功或部分成功；无可用输出且确定失败才记失败。                   | 取消申请、轮询和转码进度不报成失败；部分成功经恢复变为全部成功时可记一次新结果。    |
 | 音频 | 任务 `ready` 且作品记录已发布时记成功；确认无可恢复结果的失败才记失败。                    | `unknown`、正在保存和带可恢复检查点的 `failed` 延后判断。供应商受理本身不触发成功。 |
 
-候选 `GET /api/v1/notifications?type=creation_log&page=1&pageSize=10` 返回 `{items,page,pageSize,hasMore,nextCursor}`。消息中心滚动加载下一页时附带上一页返回的游标 `cursor`，按发生时间和 ID 稳定倒序续读。单条含 ID、媒体类型、任务 ID、结果类型、标题、可公开给本人的简短摘要、发生时间及已读状态。`PATCH /api/v1/notifications/{id}/read` 幂等标记本人已读。系统通知页签由 U4 提供，团队协作维持待开放。未读总数、全部已读和单条删除随对应用户操作另排。
+候选 `GET /api/v1/notifications?type=creation_log&page=1&pageSize=10` 返回 `{items,page,pageSize,hasMore,nextCursor}`。消息中心滚动加载下一页时附带上一页返回的游标 `cursor`，按发生时间和 ID 稳定倒序续读。单条含 ID、媒体类型、任务 ID、结果类型、标题、可公开给本人的简短摘要、发生时间及已读状态。`PATCH /api/v1/notifications/{id}/read` 幂等标记本人已读。系统通知页签由 U4 提供，团队协作维持待开放。未读总数、全部已读和单条删除按[轻量变更索引](changes/index.md)中的[创作日志变更](changes/notification-unread-readall-delete/change.md)推进。
 
 **管理员设置保留天数。** 管理员在 `mio-admin-web` 的「全局配置 → 创作日志」设置全站保留天数。首次配置前显示“未设置”，正常账号可查看已有消息，按天清理从首次保存有效天数起执行。候选 `GET /api/v1/admin/settings/creation-logs` 返回 `{revision,retentionDays}`，未设置时分别为 `0` 和 `null`。同路径 `PATCH` 接收 `{expectedRevision,retentionDays}`，天数须为正整数，非法值返回 400。保存沿用现有管理域单事务模式：在**管理库单事务**内完成配置更新、`expectedRevision` 409 冲突校验与管理员操作审计落库，返回新版本和生效值；用户读取热路径通过短 TTL（≤ 5 秒，写实例保存后立即刷新）的进程内只读快照消费，不跨连接池同步穿透管理库。
 

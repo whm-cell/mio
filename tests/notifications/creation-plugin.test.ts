@@ -120,9 +120,26 @@ it.each(['full', 'no-admin', 'no-video'] as const)(
         expect(
           (await fetch(url, { headers: { authorization: 'Bearer service-token' } })).status,
         ).toBe(401);
-        expect(
-          (await (await fetch(url, { headers: { cookie: 'session=fixture' } })).json()).items,
-        ).toHaveLength(3);
+        const list = await (await fetch(url, { headers: { cookie: 'session=fixture' } })).json();
+        expect(list.items).toHaveLength(3);
+        const notifications = `${origin}/api/v1/notifications`;
+        const headers = { cookie: 'session=fixture', origin };
+        const unread = await fetch(`${notifications}/unread-count?type=creation_log`, { headers });
+        expect(unread.status).toBe(200);
+        expect(await unread.json()).toEqual({ unreadCount: 3 });
+        const readAll = await fetch(`${notifications}/read-all`, {
+          method: 'POST',
+          headers: { ...headers, 'Content-Type': 'application/json' },
+          body: '{"type":"creation_log"}',
+        });
+        expect(readAll.status).toBe(200);
+        expect(await readAll.json()).toEqual({ updatedCount: 3 });
+        const removed = await fetch(`${notifications}/${list.items[0].id}`, {
+          method: 'DELETE',
+          headers,
+        });
+        expect(removed.status).toBe(204);
+        expect(await removed.text()).toBe('');
         await policy.updateCreationLogSettings(
           {
             admin: { id: randomUUID(), username: 'u5-admin' },

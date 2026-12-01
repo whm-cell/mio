@@ -857,6 +857,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             ),
           }),
         );
+        ctx.effect(() =>
+          ctx.webServer.register({
+            kind: 'exact',
+            path: '/api/v1/site-display',
+            handler: acquired.createPublicSiteDisplayHandler(authConfig.origins),
+          }),
+        );
       } catch (error) {
         await (ownedAdmin ? ownedAdmin.close() : store.close());
         throw error;

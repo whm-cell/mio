@@ -296,7 +296,7 @@
 
 输入：可选查询参数 `rawModelId`、`limit`（1 至 100，默认 50）。
 
-成功：200 `{routeRevisions,auditLogs}`，按时间倒序返回路由版本快照与模型/模板/账号/全局配置管理审计（全局配置审计仅保存脱敏后的 `smsBypassCodeMasked`，绝不含固定验证码明文）。
+成功：200 `{routeRevisions,auditLogs}`，按时间倒序返回路由版本快照与模型/模板/账号/全局配置管理审计。认证配置使用脱敏 `smsBypassCodeMasked`，站点展示使用 `imageUrlSha256` 比较前后图像。
 
 错误：400 `QUERY_INVALID`；其余见共同约定。
 
@@ -545,6 +545,42 @@
 错误：版本冲突为 409 `SETTINGS_CONFLICT`，非法输入为 400 `ADMIN_INPUT_INVALID`；503 `ADMIN_UNAVAILABLE`；其余沿管理域共同约定。
 
 副作用：管理库一个事务内完成配置版本检查、更新及 `settings.creation-logs.update` 审计；审计包含操作者和前后天数／版本，审计失败回滚配置。保存实例立即更新进程内只读快照，其他实例每秒刷新、快照最长有效 5 秒；刷新失败并过期后，创作日志读取／清理失败关闭，不退回无限保留。用户热路径不查询管理库。设置缩短或首次保存时，管理端应先提示超期旧消息会被清理。更改仅影响创作消息和已读状态，作品、生成历史和公告沿各自规则。
+
+## GET /api/v1/admin/settings/site-display
+
+身份：既有超级管理员 Cookie，提供 Origin 时须精确匹配管理员允许列表。
+
+输入：无查询参数。
+
+成功：200 `{revision,banner,communityQr,updatedBy,updatedAt}`。两个展示项均为 `{imageUrl:string|null,isEnabled:boolean}`，包含已保存的未开启草稿。尚无设置行时，修订为 0，两个展示项均为 `{imageUrl:null,isEnabled:false}`，更新时间和操作者均为 null。
+
+错误：参考本页共同约定和 400 `QUERY_INVALID`。
+
+副作用：读取管理库设置，刷新本进程快照。初次读取默认值不插入设置行。
+
+## PATCH /api/v1/admin/settings/site-display
+
+身份：既有超级管理员 Cookie、精确允许的管理员 Origin。读完 JSON 后再次校验会话。
+
+输入：无查询参数。`application/json` 正文包含且仅包含 `{expectedRevision,banner,communityQr}`。预期修订为非负安全整数，两项均须包含且仅包含 `imageUrl` 和布尔值 `isEnabled`。URL 可为 null 或长度 1 至 2048 的公开 HTTPS URL。禁止空白、控制字符、用户名或密码、非 HTTPS 方案、本机名及非公网字面 IP。保留合法 CDN 路径和查询。仅非空有效 URL 可开启，用 `{imageUrl:null,isEnabled:false}` 清空一项。
+
+成功：200 最新完整设置，含新修订、操作者和 UTC 更新时间。
+
+错误：非法输入为 400 `ADMIN_INPUT_INVALID`，查询参数为 400 `QUERY_INVALID`，修订冲突为 409 `SETTINGS_CONFLICT`。其他错误沿本页共同约定。
+
+副作用：管理库内一个事务完成修订检查、更新以及 `settings.site-display.update` 审计，审计目标为 `site_display`，审计前后态保存修订、更新时间、操作者、两项启停状态以及各自完整 URL 的 `imageUrlSha256`。空 URL 的指纹为 null。审计失败时设置回滚。事务提交后立即更新写实例快照。URL 按语法和字面地址校验，无 DNS 查询或图像抓取。复用 `mio_admin_global_settings`，已有环境用 `pnpm admin:migrate --apply` 显式幂等升级键约束，启动只读校验。
+
+## GET /api/v1/site-display
+
+身份：匿名可访问，忽略 Bearer 和会话。可无 Origin，提供时须精确匹配认证允许列表，允许来源返回相应 CORS 头。OPTIONS 仅允许配置的 Origin，返回 204 和 `GET, OPTIONS`。
+
+输入：无查询参数。
+
+成功：200 `{banner,communityQr}`。开启项含公开图片 URL 与 `isEnabled:true`，未开启项统一返回 `{imageUrl:null,isEnabled:false}`。
+
+错误：有查询参数为 400 `QUERY_INVALID`，不允许的来源为 403 `ORIGIN_DENIED`，预检缺来源为 403 `ORIGIN_REQUIRED`，其他方法为 405 `METHOD_NOT_ALLOWED`，快照过期或不可用为 503 `SITE_DISPLAY_UNAVAILABLE`。
+
+副作用：无会话检查及管理库查询。仅在管理功能启用时挂载。后台每秒刷新，最长快照有效期为五秒。查询取得的快照从查询开始计时，本机保存从事务提交后计时。刷新失败或旧版本晚到不延长旧快照有效期；关闭停止刷新并等待在途读取。响应带 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 和 `X-Request-Id`。
 
 ## GET /api/v1/admin/settings/storage
 

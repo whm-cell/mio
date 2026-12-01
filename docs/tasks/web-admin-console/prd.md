@@ -63,6 +63,8 @@
   - **自动化回归与静态护栏**：`pnpm check:static`、`pnpm work documents`、`tests/admin/admin.test.ts` 与 `tests/auth/account-controls.test.ts` 全部通过；覆盖乐观锁冲突、非法输入拒绝、审计明文零泄露、无需重启热切换邮箱/密码与短信三态、`/phone-binding/*` 不跟随 `bypass`、无短信配置下 `bypass` 登录、禁用账号拦截、重启水合及无管理域回退。
   - **前端构建与联调门禁**：`mio-admin-web` 构建通过并经本地 `mio_dev` 迁移联调验证；完成 `quality-review` 与 `norms-review` 后交付。
 
+首页横幅与社群二维码独立按[轻量变更索引](changes/index.md)中的[站点展示变更](changes/admin-site-display-banner-qr/change.md)推进。
+
 ### 3.3 Unit 3：`admin-compute-workers`（计算 Worker 并发观测、占槽历史与在线动态调限）
 
 - **目标与成果归属**：绑定本 PRD 成果键 `admin-compute-workers`（并与[Worker 并发观测与动态上限 PRD](../compute-service/changes/worker-observability/change.md)的 `worker-observability` 后端契约对齐），在 `mio-admin-web` 交付独立一级菜单「计算 Worker」及「运行与中间件监控」快捷入口跳转，全面承接 Worker 实时并发槽位、占槽历史曲线、任务占槽明细与在线动态调限，彻底取代原后端内嵌 `/ops/compute/` 静态页。

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
+import { Client } from 'pg';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
 import { createAssetLibraryHandler } from '../../src/asset-library/http.ts';
@@ -19,8 +20,8 @@ const historyPath = '/api/v1/asset-history';
 const imageHistory = historyPath + '?source=workbench&mediaType=image';
 const imagePath = '/api/v1/compute/images';
 
-async function fixture() {
-  const f = await generationFixture();
+async function fixture(extraModelId?: string) {
+  const f = await generationFixture(extraModelId);
   onTestFinished(() => f.close());
   const objects = {
     ...f.objects,
@@ -149,7 +150,45 @@ it('groups four public edit outputs, excludes a tool task and retains ordered di
   } as const satisfies Omit<ImageRequestParameters, 'imageAssetIds'> & {
     imageAssetIds: readonly string[];
   };
-  const job = await f.submit({ ...parameters, imageAssetIds: [...parameters.imageAssetIds] });
+  const query = vi.spyOn(Client.prototype, 'query');
+  let job: Awaited<ReturnType<typeof f.submit>>;
+  try {
+    job = await f.submit({ ...parameters, imageAssetIds: [...parameters.imageAssetIds] });
+    const start = query.mock.calls.findIndex(
+      ([sql]) =>
+        typeof sql === 'string' &&
+        sql.includes('FROM mio_image_executions WHERE job_id=$1 AND claim_id=$2 FOR UPDATE'),
+    );
+    expect(start).toBeGreaterThanOrEqual(0);
+    const client = query.mock.contexts[start];
+    const sql = query.mock.calls
+      .slice(start)
+      .filter((_, index) => query.mock.contexts[start + index] === client)
+      .map(([statement]) => String(statement));
+    const commit = sql.indexOf('COMMIT');
+    expect(commit).toBeGreaterThan(0);
+    const materialization = sql.slice(0, commit);
+    expect(
+      materialization.filter((statement) => statement.includes('mio:closed-account:')),
+    ).toHaveLength(1);
+    expect(
+      materialization.filter((statement) =>
+        statement.includes('FROM mio_storage_usage WHERE owner_id=$1 FOR UPDATE'),
+      ),
+    ).toHaveLength(1);
+    expect(
+      materialization.filter(
+        (statement) =>
+          statement.includes('FROM mio_assets WHERE owner_id=$1') &&
+          statement.includes('FOR UPDATE'),
+      ),
+    ).toHaveLength(2);
+    expect(
+      materialization.filter((statement) => statement.includes('FROM mio_asset_gc_objects')),
+    ).toHaveLength(2);
+  } finally {
+    query.mockRestore();
+  }
   const tool = await f.generation.createImage(
     f.actor,
     randomUUID(),
@@ -264,6 +303,60 @@ it('groups four public edit outputs, excludes a tool task and retains ordered di
   expect(next.assetIds).toHaveLength(1);
   expect(f.transport).toHaveBeenCalledTimes(3);
 }, 20000);
+
+it('freezes the effective Ark size for history and replays the request that omitted it', async () => {
+  const modelId = 'doubao-seedream-5.0-lite';
+  const f = await fixture(modelId);
+  await f.pool.query(
+    `UPDATE mio_provider_model_routes SET param_spec=jsonb_set(param_spec,'{allowedSizes}','["3K"]')
+      WHERE raw_model_id=$1 AND operation='image.generate'`,
+    [modelId],
+  );
+  const parameters = { prompt: 'Ark platform default' };
+  const request = { requestId: randomUUID(), modelRef: f.asyncModelRef, parameters };
+  const accepted = await f.call(imagePath, request);
+  expect(accepted.status, await accepted.clone().text()).toBe(202);
+  const { jobId } = await accepted.json();
+  const job = await f.completed(jobId);
+  expect(
+    (
+      await f.pool.query(
+        "SELECT command#>>'{input,size}' AS size FROM mio_image_jobs WHERE id=$1",
+        [jobId],
+      )
+    ).rows,
+  ).toEqual([{ size: '2K' }]);
+  const page = await f.call(imageHistory);
+  expect(page.status).toBe(200);
+  expect((await page.json()).items).toEqual([
+    expect.objectContaining({
+      taskId: jobId,
+      assetId: job.assetIds[0],
+      sourceSnapshot: {
+        modelRef: f.asyncModelRef,
+        parameters: { ...parameters, size: '2K', operation: 'generate', n: 1 },
+      },
+    }),
+  ]);
+  const replayed = await f.call(imagePath, request);
+  expect(replayed.status).toBe(202);
+  expect(await replayed.json()).toEqual(job);
+  const changed = await f.call(imagePath, {
+    ...request,
+    parameters: { ...parameters, size: '2K' },
+  });
+  expect(changed.status).toBe(409);
+  expect(await changed.json()).toMatchObject({ error: { code: 'REQUEST_CONFLICT' } });
+  const denied = await f.call(imagePath, {
+    ...request,
+    requestId: randomUUID(),
+    parameters: { ...parameters, size: '2K' },
+  });
+  expect(denied.status).toBe(400);
+  expect(await denied.json()).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
+  expect(f.transport).toHaveBeenCalledOnce();
+  expect(JSON.parse(String(f.transport.mock.calls[0]![1]?.body))).toMatchObject({ size: '2K' });
+});
 
 it.each(['purges', 'empty', 'expiry'] as const)(
   'releases history_input in the %s transition and physically collects the unreferenced raw upload',

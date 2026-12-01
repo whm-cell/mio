@@ -569,6 +569,7 @@ export class GenerationStore {
           },
         }
       : (history?.sourceSnapshot ?? { name: edit ? '图片编辑' : '图片生成', modelId: model });
+    const ownerLock = { ownerLocked: true };
     const histories = await registerAssetHistories(
       client,
       {
@@ -599,6 +600,7 @@ export class GenerationStore {
         assetId: ids[position]!,
         completedAt: utcISOString(),
       })),
+      ownerLock,
     );
     const holders = inputAssetIds.length
       ? histories.flatMap(({ historyId, state }) =>
@@ -607,11 +609,12 @@ export class GenerationStore {
             : [],
         )
       : [];
-    if (holders.length) await addAssetHolders(client, row.owner_id, holders);
+    if (holders.length) await addAssetHolders(client, row.owner_id, holders, undefined, ownerLock);
     await handoffAssetBootstrap(
       client,
       row.owner_id,
       holders.length ? [...ids, ...inputAssetIds] : ids,
+      ownerLock,
     );
   }
 

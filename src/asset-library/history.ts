@@ -135,8 +135,9 @@ export async function registerAssetHistories(
   client: PoolClient,
   input: HistoryBatch,
   outputs: readonly HistoryOutput[],
+  options?: { ownerLocked?: boolean },
 ): Promise<HistoryIdentity[]> {
-  await lockAssetOwner(client, input.ownerId);
+  if (!options?.ownerLocked) await lockAssetOwner(client, input.ownerId);
   const previous = await client.query<RegisteredOutput>(
     `SELECT id,state,output_index FROM mio_asset_history WHERE owner_id=$1 AND producer_kind=$2
       AND business_task_id=$3 AND output_index=ANY($4::integer[])`,

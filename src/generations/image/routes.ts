@@ -481,7 +481,11 @@ function validCustomImageDimensions(size: string): boolean {
   );
 }
 
-export function validateImageInputByRoute(input: ImageInput, route: ImageRouteConfig): boolean {
+export function validateImageInputByRoute(
+  input: ImageInput,
+  route: ImageRouteConfig,
+  source: 'request' | 'frozen' = 'request',
+): boolean {
   if (!validateImageRouteConfig(route)) return false;
   if (
     !isRecord(input) ||
@@ -552,7 +556,12 @@ export function validateImageInputByRoute(input: ImageInput, route: ImageRouteCo
     if (typeof input.size !== 'string') return false;
     const inEnum = spec.allowedSizes !== null && spec.allowedSizes.includes(input.size);
     const inCustom = spec.allowCustomDimensions && validCustomImageDimensions(input.size);
-    if (!inEnum && !inCustom) return false;
+    // Ark can supply a platform default outside the sizes offered for explicit requests.
+    const isFrozenDefault =
+      source === 'frozen' &&
+      route.driver === 'volcengine-ark-images' &&
+      input.size === route.requestDefaults.defaultSize;
+    if (!inEnum && !inCustom && !isFrozenDefault) return false;
   }
   if (
     input.aspect_ratio !== undefined &&

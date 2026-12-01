@@ -177,7 +177,7 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256。主�
 
 成功：202 返回图片任务视图；相同 owner/requestId 和输入返回同一任务，不重复生图。
 
-公开入口新受理任务的每条成功输出归入工作台历史。重新编辑快照为 `sourceSnapshot: {modelRef, parameters}`。parameters 使用冻结命令的展示提示词 `prompt`、实际 `operation`（默认 generate）、`n`（默认 1）、已准入的其余参数、有序 `imageAssetIds` 和可选 `maskAssetId`。无参考或遮罩时省略对应字段。编辑的历史 `displayPrompt` 仍为 null，重新编辑使用快照的 `parameters.prompt`。对话工具、漫剧和画布走其既有来源。
+公开入口新受理任务的每条成功输出归入工作台历史。重新编辑快照为 `sourceSnapshot: {modelRef, parameters}`。parameters 使用冻结命令的展示提示词 `prompt`、实际 `operation`（默认 generate）、`n`（默认 1）、已准入的其余参数、有序 `imageAssetIds` 和可选 `maskAssetId`。Ark 路由配置了默认尺寸且请求省略 `size` 时，快照保存实际提交的尺寸，原请求仍以省略 `size` 的输入做幂等比对。无参考或遮罩时省略对应字段。编辑的历史 `displayPrompt` 仍为 null，重新编辑使用快照的 `parameters.prompt`。对话工具、漫剧和画布走其既有来源。
 
 错误：400 IMAGE_INPUT_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED/ORIGIN_REQUIRED、404 ASSET_NOT_FOUND、409 REQUEST_CONFLICT/IMAGE_OPERATION_UNSUPPORTED 或供应商资格错误、413 IMAGE_REFERENCE_LIMIT、429 COMPUTE_QUOTA_EXCEEDED、503 IMAGE_UNAVAILABLE/COMPUTE_UNAVAILABLE；正文读取还可能返回 408 或 413。
 
@@ -219,7 +219,7 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256。主�
 
 输入：本人目录 modelRef；不接受查询参数。
 
-成功：200 `{modelRef,capabilitiesVersion,available,unavailableReason,modes,cancellation}`。模式按当前目录、精确平台路由和已装配驱动的交集投影，包含分型号、分模式参数限制。每个 `mode.parameters.certifiedImages` 都为 boolean，标明该模式是否支持认证参考图。例如 Vidu 比例仅在文生视频模式提供。路由声明的模式和对应媒体引用上限须与驱动实际载荷编码一致。缺少参数边界或声明尚无实际编码的路由保持不可用。目录或路由存在不代表已真实验证。已提交的旧任务沿用冻结协议查询和恢复。
+成功：200 `{modelRef,capabilitiesVersion,available,unavailableReason,modes,cancellation}`。模式按当前目录、精确平台路由和已装配驱动的交集投影，包含分型号、分模式参数限制。每个 `mode.parameters.certifiedImages` 都为 boolean，仅当该模式支持认证参考图且本服务已装配素材服务时为 true。该声明读取装配状态，提交时仍实时核验素材。例如 Vidu 比例仅在文生视频模式提供。路由声明的模式和对应媒体引用上限须与驱动实际载荷编码一致。缺少参数边界或声明尚无实际编码的路由保持不可用。目录或路由存在不代表已真实验证。已提交的旧任务沿用冻结协议查询和恢复。
 
 错误：400 VIDEO_INPUT_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED、503 VIDEO_UNAVAILABLE。不可用成员正常返回 available=false，不暴露他人配置。
 
@@ -233,7 +233,7 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256。主�
 
 HappyHorse `reference_subjects` 提交时先按 `subjects` 及每个主体的 `images` 顺序生成图片槽位和角色名的对应关系，再换行接上调用方提示词。同一角色可对应多张图，例如 `[Image 1]、[Image 2] 为 "领队"`。角色名采用带转义的 JSON 字符串表示，名字中的方括号也会转义以免被识别为槽位。准入和提交都按完整提示词的 Unicode 码点数核对路由 `maxPromptCodepoints`，上限包含角色名、槽位、转义、标点和换行。恰好达到上限可提交，首次受理时超出返回 400 `VIDEO_INPUT_INVALID`。 [HappyHorse 参考生视频 API](https://help.aliyun.com/zh/model-studio/happyhorse-reference-to-video-api-reference)
 
-`parameters.references` 允许按原顺序混用资产引用（`{assetId,mediaType?,role?}`）与仅含单字段的认证引用 `{materialId}`。两类标识均为 UUID v4，同一槽位只能选一种。认证槽位只在 `certifiedImages=true` 的模式开放，计作参考图片。准入读取当前上游认证状态，在视频任务事务内建立已附着素材引用。素材不存在或非本人为 `404 MATERIAL_NOT_FOUND`，模式不支持为 `400 VIDEO_MATERIAL_MODE_UNSUPPORTED`，素材失效为 `409 MATERIAL_NOT_ACTIVE`，无法确认上游状态为 `503 MATERIAL_VERIFICATION_UNAVAILABLE`。有效参数保留本地 `materialId` 与原槽位，`inputSnapshot` 保留普通资产参考（含 `reference_audio`）；两处均无上游素材标识。
+`parameters.references` 允许按原顺序混用资产引用（`{assetId,mediaType?,role?}`）与仅含单字段的认证引用 `{materialId}`。两类标识均为 UUID v4，同一槽位只能选一种。认证槽位只在 `certifiedImages=true` 的模式开放，计作参考图片。准入读取当前上游认证状态，在视频任务事务内建立已附着素材引用。素材不存在或非本人为 `404 MATERIAL_NOT_FOUND`，模式不支持为 `400 VIDEO_MATERIAL_MODE_UNSUPPORTED`，素材失效为 `409 MATERIAL_NOT_ACTIVE`，无法确认上游状态为 `503 MATERIAL_VERIFICATION_UNAVAILABLE`。同一请求键和参数已被并发请求受理时，返回原任务。有效参数保留本地 `materialId` 与原槽位，`inputSnapshot` 保留普通资产参考（含 `reference_audio`）；两处均无上游素材标识。
 
 首次准入核对归属、ready 状态、MIME 和实际长度。MIME 不区分大小写。服务对每个不同的对象使用 HEAD 返回的 ETag 发出条件范围 GET，流式读取至多 1 KiB 的开头字节。读取须返回 206，范围须与请求相符，总长度须与 HEAD 和资产登记相同。实际收到的字节数须与范围相符，响应携带 ETag 时须与条件值相同。服务按声明 MIME 比对文件签名或容器标识。例如声明为 PNG 的资产须含 PNG 签名，MP4 和 MOV 分别核对文件品牌。确认共享容器的具体音轨、视频轨及可播放性仍需完整媒体探测。
 

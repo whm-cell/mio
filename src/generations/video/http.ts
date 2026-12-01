@@ -93,9 +93,12 @@ export function createVideoGenerationHandler(
             .end(JSON.stringify(result));
           return;
         }
-        const certified: CertifiedVideoSlot[] = [];
-        const input = decodeVideoCreateRequest(body, certified);
-        const result = await service.create(confirmed, input, undefined, certified);
+        const certifiedSlots: CertifiedVideoSlot[] = [];
+        const input = decodeVideoCreateRequest(body, certifiedSlots);
+        const result = await service.create(confirmed, input, undefined, {
+          source: 'workbench',
+          certifiedSlots,
+        });
         response
           .writeHead(result.created ? HTTP_STATUS.ACCEPTED : HTTP_STATUS.OK, {
             'content-type': 'application/json',

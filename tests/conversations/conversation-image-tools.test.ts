@@ -545,6 +545,24 @@ describe('conversation controlled intent-level image tools end-to-end', () => {
         const prompt = extractMessageText(lastUser?.content);
         const toolOutputs = currentTurnToolOutputs(messages);
 
+        if (prompt === 'WORKBENCH_HISTORY_TOOL' && toolOutputs.length === 0) {
+          streamOpenAiToolCalls(
+            res,
+            [
+              {
+                id: 'workbench_history_tool',
+                name: 'submit_image_job',
+                args: {
+                  modelRef: 'onelink:image:doubao-seedream-4.0',
+                  prompt: 'tool history image',
+                },
+              },
+            ],
+            reqSeq,
+          );
+          return;
+        }
+
         if (prompt === 'M5_PROGRESS_TURN' && toolOutputs.length === 0) {
           streamOpenAiToolCalls(
             res,
@@ -1621,6 +1639,54 @@ export function apply(ctx: Context) {
     expect(prefRes.status).toBe(409);
     expect(await prefRes.json()).toMatchObject({ error: { code: 'MODEL_USAGE_UNSUPPORTED' } });
   });
+
+  it('shows only the public image in workbench history while preserving the real DSH tool image in all history', async () => {
+    const conversationId = await createConversation();
+    const requestId = 'workbench-history-tool';
+    const turn = await call(`/api/v1/conversations/${conversationId}/messages`, 'POST', {
+      requestId,
+      text: 'WORKBENCH_HISTORY_TOOL',
+    });
+    expect(turn.status).toBe(202);
+    expect((await waitReceiptStatus(conversationId, requestId)).status).toBe('completed');
+    const conversation = await call(`/api/v1/conversations/${conversationId}/history`);
+    expect(conversation.status).toBe(200);
+    const history = (await conversation.json()) as {
+      items: { tool?: string; job?: { jobId: string } }[];
+    };
+    const toolJobId = history.items.find(({ tool }) => tool === 'submit_image_job')?.job?.jobId;
+    expect(toolJobId).toBeDefined();
+    const toolJob = await waitImageJobCompleted(toolJobId!);
+
+    const publicResponse = await call('/api/v1/compute/images', 'POST', {
+      requestId: randomUUID(),
+      modelRef: 'onelink:image:doubao-seedream-4.0',
+      parameters: { prompt: 'public workbench image' },
+    });
+    expect(publicResponse.status).toBe(202);
+    const publicJob = await waitImageJobCompleted((await publicResponse.json()).jobId);
+    expect(publicJob.jobId).not.toBe(toolJob.jobId);
+    expect(toolJob.assetIds).toHaveLength(1);
+    expect(publicJob.assetIds).toHaveLength(1);
+
+    const all = await call('/api/v1/asset-history');
+    const workbench = await call('/api/v1/asset-history?source=workbench');
+    expect(all.status).toBe(200);
+    expect(workbench.status).toBe(200);
+    const entries = (await all.json()).items;
+    const publicEntry = expect.objectContaining({
+      taskId: publicJob.jobId,
+      assetId: publicJob.assetIds[0],
+    });
+    expect(entries).toHaveLength(2);
+    expect(entries).toEqual(
+      expect.arrayContaining([
+        publicEntry,
+        expect.objectContaining({ taskId: toolJob.jobId, assetId: toolJob.assetIds[0] }),
+      ]),
+    );
+    expect((await workbench.json()).items).toEqual([publicEntry]);
+  }, 30_000);
 
   it('drives multi-turn cross-vendor image generation, async auto-fill, derived asset editing, and verification persistence', async () => {
     const workflowConversationId = await createConversation(0);

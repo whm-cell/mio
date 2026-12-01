@@ -41,6 +41,11 @@ import type { VideoJobCursor } from './store.ts';
 
 type VideoReferenceTransaction = Parameters<typeof reserveVideoMaterials>[0];
 
+type WorkbenchVideoAdmission = {
+  source: 'workbench';
+  certifiedSlots: readonly CertifiedVideoSlot[];
+};
+
 function parseCursor(value: string | undefined): VideoJobCursor | undefined {
   if (value === undefined) return;
   if (!/^[A-Za-z0-9_-]{1,512}$/.test(value))
@@ -176,7 +181,17 @@ export function createVideoGenerationService(
     admit(async () => {
       if (!/^onelink:model:[a-z0-9-]{1,256}$/.test(modelRef))
         throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
-      return currentProvider().videoCapabilities(actor, modelRef);
+      const view = await currentProvider().videoCapabilities(actor, modelRef);
+      return {
+        ...view,
+        modes: view.modes.map((mode) => ({
+          ...mode,
+          parameters: {
+            ...mode.parameters,
+            certifiedImages: mode.parameters?.certifiedImages === true && Boolean(materials),
+          },
+        })),
+      };
     });
 
   const currentSnapshot = async (
@@ -206,12 +221,13 @@ export function createVideoGenerationService(
     }: {
       toolSnapshot?: () => VideoAdmissionSnapshot;
       business?: { input: DecodedBusinessVideo; preflight: VideoBusinessPreflight };
-      workbench?: readonly CertifiedVideoSlot[];
+      workbench?: WorkbenchVideoAdmission;
     },
   ) => {
     const readSignal = turnSignal ? AbortSignal.any([turnSignal, stop.signal]) : stop.signal;
     readSignal.throwIfAborted();
-    const hash = business?.input.inputHash ?? videoRequestHash(request, workbench);
+    const certifiedSlots = workbench?.certifiedSlots;
+    const hash = business?.input.inputHash ?? videoRequestHash(request, certifiedSlots);
     const replay = async () => {
       const previous = await store.byRequest(actor.userId, request.requestId);
       readSignal.throwIfAborted();
@@ -247,7 +263,7 @@ export function createVideoGenerationService(
       }
       signal.throwIfAborted();
       if (
-        workbench?.length &&
+        certifiedSlots?.length &&
         error instanceof GenerationError &&
         error.code === 'VIDEO_MODE_UNSUPPORTED'
       )
@@ -256,11 +272,11 @@ export function createVideoGenerationService(
     }
     if (business) requireBusinessVideoParameters(business.input, snapshot);
     else {
-      const parameters = workbench?.length
-        ? withCertifiedVideoImages(request.parameters, workbench)
+      const parameters = certifiedSlots?.length
+        ? withCertifiedVideoImages(request.parameters, certifiedSlots)
         : request.parameters;
       if (
-        workbench?.length &&
+        certifiedSlots?.length &&
         !videoBusinessCapabilities(snapshot.route, snapshot.modelId, parameters.mode)
           .certifiedImages
       )
@@ -277,34 +293,40 @@ export function createVideoGenerationService(
     const command: VideoJobCommand = {
       request: { ...request, parameters: effective },
       inputSnapshot: inputSnapshot(request),
-      ...(workbench === undefined ? {} : { source: 'workbench' }),
+      ...(workbench === undefined ? {} : { source: workbench.source }),
     };
     let attached: VideoMaterialReference[] | undefined;
-    if (workbench?.length) {
+    if (certifiedSlots?.length) {
       if (!materials)
         throw new GenerationError(
           HTTP_STATUS.SERVICE_UNAVAILABLE,
           'MATERIAL_VERIFICATION_UNAVAILABLE',
         );
-      const materialIds = [...new Set(workbench.map(({ materialId }) => materialId))];
-      const observed = await materials
-        .resolveVideoMaterials(
+      const materialIds = [...new Set(certifiedSlots.map(({ materialId }) => materialId))];
+      let observed;
+      try {
+        observed = await materials.resolveVideoMaterials(
           actor,
           materialIds,
           snapshot,
           AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
-        )
-        .catch((error: unknown) => {
-          if (error instanceof MaterialError && error.code === 'MATERIAL_UNAVAILABLE')
-            throw new GenerationError(
-              HTTP_STATUS.SERVICE_UNAVAILABLE,
-              'MATERIAL_VERIFICATION_UNAVAILABLE',
-            );
-          throw error;
-        });
+        );
+      } catch (error) {
+        if (error instanceof MaterialError || error instanceof GenerationError) {
+          readSignal.throwIfAborted();
+          const concurrent = await replay();
+          if (concurrent) return concurrent;
+        }
+        if (error instanceof MaterialError && error.code === 'MATERIAL_UNAVAILABLE')
+          throw new GenerationError(
+            HTTP_STATUS.SERVICE_UNAVAILABLE,
+            'MATERIAL_VERIFICATION_UNAVAILABLE',
+          );
+        throw error;
+      }
       signal.throwIfAborted();
       const byId = new Map(observed.map((material) => [material.materialId, material]));
-      attached = workbench.map(({ index, materialId }) => ({
+      attached = certifiedSlots.map(({ index, materialId }) => ({
         index,
         material: byId.get(materialId)!,
       }));
@@ -496,7 +518,7 @@ export function createVideoGenerationService(
       actor: Pick<ProviderPrincipal, 'userId'>,
       request: VideoCreateRequest,
       turnSignal?: AbortSignal,
-      workbench?: readonly CertifiedVideoSlot[],
+      workbench?: WorkbenchVideoAdmission,
     ) {
       return admit(() =>
         create(actor, request, turnSignal, workbench === undefined ? {} : { workbench }),

@@ -380,6 +380,13 @@ export function createGenerationAdmission(
       if (!validateImageInputByRoute(input, route)) inputError();
       if (!imageReferencesWithinBudget(input))
         throw new GenerationError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'IMAGE_REFERENCE_LIMIT');
+      const defaultSize = route.requestDefaults.defaultSize;
+      if (
+        route.driver === 'volcengine-ark-images' &&
+        input.size === undefined &&
+        typeof defaultSize === 'string'
+      )
+        input.size = defaultSize;
       const async = snapshot.capabilityMetadata.image?.async;
       const command: GenerationRequest = {
         version: 1,

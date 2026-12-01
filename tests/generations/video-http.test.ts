@@ -158,7 +158,10 @@ describe('video generation HTTP boundary', () => {
     );
     expect(created.status).toBe(202);
     expect(JSON.parse(created.body)).toEqual({ id: jobId });
-    expect(service.create).toHaveBeenCalledWith(actor, body, undefined, []);
+    expect(service.create).toHaveBeenCalledWith(actor, body, undefined, {
+      source: 'workbench',
+      certifiedSlots: [],
+    });
     expect(identity).toHaveBeenCalledTimes(4);
   });
 
@@ -188,6 +191,7 @@ type VideoHttpDatabase = Awaited<ReturnType<typeof authDatabase>>;
 interface AssetHttpFixtureOptions {
   withExecutor?: boolean;
   withCertifiedMaterial?: boolean;
+  beforeGetMaterial?: () => Promise<void>;
   providerModelIds?: readonly string[];
   realOutput?: Buffer<ArrayBuffer>;
   alternate?: { route: VideoRouteConfig; modelId: string };
@@ -229,6 +233,7 @@ async function startAssetHttpFixture(
   {
     withExecutor = false,
     withCertifiedMaterial = false,
+    beforeGetMaterial,
     providerModelIds,
     realOutput,
     alternate,
@@ -499,6 +504,7 @@ async function startAssetHttpFixture(
       if (action === 'GetAssetGroup')
         return Response.json({ ResponseMetadata: metadata, Result: { Id: upstreamGroupId } });
       expect(action).toBe('GetAsset');
+      await beforeGetMaterial?.();
       if (materialStatus === 'offline') throw new TypeError('material fixture offline');
       return Response.json({
         ResponseMetadata: metadata,
@@ -949,6 +955,68 @@ it('verifies public certified material live, attaches it atomically and preserve
       ),
     ).toEqual([internal.job.id]);
   } finally {
+    await f.close();
+  }
+});
+
+it('replays a concurrent certified video admission if its own upstream verification times out', async () => {
+  const firstEntered = Promise.withResolvers<void>();
+  const secondEntered = Promise.withResolvers<void>();
+  const finishFirst = Promise.withResolvers<void>();
+  const finishSecond = Promise.withResolvers<void>();
+  const beforeGetMaterial = vi
+    .fn<() => Promise<void>>()
+    .mockImplementationOnce(async () => {
+      firstEntered.resolve();
+      await finishFirst.promise;
+    })
+    .mockImplementationOnce(async () => {
+      secondEntered.resolve();
+      await finishSecond.promise;
+      throw new DOMException('fixture material verification timed out', 'TimeoutError');
+    });
+  const f = await assetHttpFixture({ withCertifiedMaterial: true, beforeGetMaterial });
+  const ordinary = f.request([]);
+  const request = {
+    ...ordinary,
+    parameters: { ...ordinary.parameters, references: [{ materialId: f.materialId }] },
+  };
+  const first = f.postRequest(request);
+  let second: Promise<Response> | undefined;
+  try {
+    await Promise.race([
+      firstEntered.promise,
+      first.then(() => {
+        throw new Error('first verification did not block');
+      }),
+    ]);
+    second = f.postRequest(request);
+    await Promise.race([
+      secondEntered.promise,
+      second.then(() => {
+        throw new Error('second verification did not block');
+      }),
+    ]);
+
+    finishFirst.resolve();
+    const accepted = await first;
+    expect(accepted.status).toBe(202);
+    const job: VideoJobView = await accepted.json();
+    finishSecond.resolve();
+    const replayed = await second;
+    expect(replayed.status).toBe(200);
+    expect(await replayed.json()).toEqual(job);
+    expect(f.materialLookups.filter((action) => action === 'GetAsset')).toHaveLength(2);
+    expect(f.wake).toHaveBeenCalledOnce();
+    expect((await f.pool.query('SELECT id FROM mio_video_jobs')).rows).toEqual([{ id: job.id }]);
+    expect(
+      (await f.pool.query('SELECT material_id,video_job_id,state FROM mio_material_references'))
+        .rows,
+    ).toEqual([{ material_id: f.materialId, video_job_id: job.id, state: 'attached' }]);
+  } finally {
+    finishFirst.resolve();
+    finishSecond.resolve();
+    await Promise.allSettled([first, second]);
     await f.close();
   }
 });

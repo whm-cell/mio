@@ -1069,6 +1069,44 @@ describe('Routed vendor image protocols', () => {
     });
   });
 
+  it('accepts the frozen Ark platform size through injected async submit and query', async () => {
+    const route: ImageRouteConfig = {
+      ...SEEDREAM_ROUTE,
+      queryPathTemplate: '/volc/api/v3/images/generations/{task_id}',
+      requiresAsync: true,
+      paramSpec: {
+        ...SEEDREAM_ROUTE.paramSpec,
+        requiresAsync: true,
+        async: { operations: ['generate'], maxQueries: 8, maxAgeSeconds: 600 },
+      },
+      requestDefaults: { ...SEEDREAM_ROUTE.requestDefaults, defaultSize: '2K' },
+    };
+    const request = { model: 'doubao-seedream-4.0', prompt: 'asynchronous image', async: true };
+    const frozen = { ...request, size: '2K' };
+    expect(validateImageInputByRoute(request, route)).toBe(true);
+    expect(validateImageInputByRoute(frozen, route)).toBe(false);
+    const upstreamTaskId = 'original-task';
+    const submitted = { state: 'submitted', upstreamTaskId } as const;
+    const processing = { state: 'processing', upstreamTaskId } as const;
+    const driver = {
+      submit: vi.fn(async () => submitted),
+      query: vi.fn(async () => processing),
+    };
+    const transport = vi.fn<typeof fetch>();
+    const protocol = createRoutedImageProtocol(route, 'generate', transport, undefined, driver);
+    expect(await protocol.submitAsync(frozen, key)).toEqual(submitted);
+    expect(await protocol.queryAsync(frozen, key, upstreamTaskId, 1)).toEqual(processing);
+    expect(driver.submit).toHaveBeenCalledExactlyOnceWith(frozen, key, expect.any(AbortSignal));
+    expect(driver.query).toHaveBeenCalledExactlyOnceWith(
+      frozen,
+      key,
+      upstreamTaskId,
+      1,
+      expect.any(AbortSignal),
+    );
+    expect(transport).not.toHaveBeenCalled();
+  });
+
   it('uses only the GPT usage fields documented for openai-images', async () => {
     const transport = vi.fn<typeof fetch>().mockResolvedValue(
       Response.json({

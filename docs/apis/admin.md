@@ -426,7 +426,7 @@
 
 ## PUT /api/v1/admin/compute/workers/{id}/limits
 
-身份：当前登录管理员；读取最多 4096 字节、10 秒的 JSON 后复核原管理员会话仍有效且为同一管理员，`requestedBy` 记录当前管理员用户名 `admin.username`。
+身份：当前登录管理员（读取最多 4096 字节、10 秒的 JSON 前完成单次管理员会话鉴权），`requestedBy` 记录当前管理员用户名 `admin.username`。
 
 输入：实例 ID 与 JSON `{expectedRevision,total,encode,probe}`，四项均为非负安全整数，无查询参数。各项上限由此实例部署硬限约束；零表示暂停相应新准入。
 
@@ -536,7 +536,7 @@
 
 ## PATCH /api/v1/admin/settings/creation-logs
 
-身份：独立管理员 Cookie，必须携带精确匹配允许列表的 Origin。请求读取完毕再次校验管理员会话。
+身份：独立管理员 Cookie，必须携带精确匹配允许列表的 Origin；读取正文前完成单次管理员会话鉴权。
 
 输入：JSON 体严格为 `{expectedRevision,retentionDays}`；`expectedRevision` 为非负整数，`retentionDays` 为安全正整数，不接受 null、零、负数、小数或字符串。`/settings/global` 仍只接收 `{expectedRevision,auth}`。
 
@@ -560,7 +560,7 @@
 
 ## PATCH /api/v1/admin/settings/site-display
 
-身份：既有超级管理员 Cookie、精确允许的管理员 Origin。读完 JSON 后再次校验会话。
+身份：既有超级管理员 Cookie、精确允许的管理员 Origin；读取正文前完成单次会话鉴权。
 
 输入：无查询参数。`application/json` 正文包含且仅包含 `{expectedRevision,banner,communityQr}`。预期修订为非负安全整数，两项均须包含且仅包含 `imageUrl` 和布尔值 `isEnabled`。URL 可为 null 或长度 1 至 2048 的公开 HTTPS URL。禁止空白、控制字符、用户名或密码、非 HTTPS 方案、本机名及非公网字面 IP。保留合法 CDN 路径和查询。仅非空有效 URL 可开启，用 `{imageUrl:null,isEnabled:false}` 清空一项。
 
@@ -596,7 +596,7 @@
 
 ## PATCH /api/v1/admin/settings/storage
 
-身份：独立管理员 Cookie，必须携带精确匹配允许列表的 Origin。请求读取完毕再次校验管理员会话。
+身份：独立管理员 Cookie，必须携带精确匹配允许列表的 Origin；读取正文前完成单次管理员会话鉴权。
 
 输入：JSON `{expectedRevision,quotaBytes?,warningAvailableBytes?}`，至少提交一个配置字段，拒绝额外字段及查询参数。`expectedRevision` 为 0–2147483647 的整数；字节值须为安全正整数，不接受 null、小数、字符串或超出安全整数的值。省略字段保留当前值，管理库事务内合并后必须满足 `0 < warningAvailableBytes < quotaBytes`。可同时调整两项。前端按 GiB 展示，服务端以字节保存；`/settings/global` 仍只接收认证配置。
 

@@ -54,7 +54,7 @@
 
 ## PATCH /api/v1/notifications/{id}/read
 
-身份：本人登录 Cookie，必须携带精确匹配允许列表的 Origin。JSON 读取完毕再次校验用户身份。
+身份：本人登录 Cookie，必须携带精确匹配允许列表的 Origin；读取正文前完成单次会话鉴权。
 
 输入：UUID v4 ID、JSON `{}`，无查询参数或额外正文键。
 

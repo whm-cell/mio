@@ -1,6 +1,6 @@
 # 计算任务 HTTP 契约
 
-[API 导航](index.md)；消息与恢复见[计算协议](../tasks/compute-service/protocol.md)。重媒体接口在认证、资产和计算配置启用时注册；图片接口由独立生成配置启用，不依赖 B 或 RabbitMQ。身份来自登录 Cookie，POST 要求允许的精确 Origin 和 JSON；GET 提供 Origin 时也须匹配。单路转码正文上限 8192 字节和 10 秒，拒绝额外字段，读取后复核会话。响应 no-store，错误为 `{error:{code,message,requestId}}`，不暴露内部对象键、存储凭据或数据库异常。
+[API 导航](index.md)；消息与恢复见[计算协议](../tasks/compute-service/protocol.md)。重媒体接口在认证、资产和计算配置启用时注册；图片接口由独立生成配置启用，不依赖 B 或 RabbitMQ。身份来自登录 Cookie，POST 要求允许的精确 Origin 和 JSON；GET 提供 Origin 时也须匹配。单路转码正文上限 8192 字节和 10 秒，拒绝额外字段，读取正文前完成单次会话鉴权。响应 no-store，错误为 `{error:{code,message,requestId}}`，不暴露内部对象键、存储凭据或数据库异常。
 
 JobView 为 `{jobId,requestId,inputAssetId,status,attempt,resultAssetId,errorCode,createdAt,updatedAt}`；status 为 accepted、queued、running、succeeded 或 failed。`resultAssetId` 在成功前为 null，成功后可用本人[资产查询](assets.md)获取短期下载地址；errorCode 可为空，unknown 表示仍需对账而非终态。时长由 Worker 对实际媒体核验，最多 30 分钟。
 
@@ -38,7 +38,7 @@ JobView 为 `{jobId,requestId,inputAssetId,status,attempt,resultAssetId,errorCod
 
 ### 通用媒体处理
 
-本组接口与单路转码共用认证、资产和计算开关及活动任务配额。所有请求以本人登录 Cookie 鉴权。POST 与 OPTIONS 要求允许的精确 Origin，POST 还须为 `application/json` 并在读取正文后复核会话。GET 提供 Origin 时也须匹配。只允许无查询参数的以下路径。
+本组接口与单路转码共用认证、资产和计算开关及活动任务配额。所有请求以本人登录 Cookie 鉴权。POST 与 OPTIONS 要求允许的精确 Origin，POST 还须为 `application/json` 并在读取正文前完成单次会话鉴权。GET 提供 Origin 时也须匹配。只允许无查询参数的以下路径。
 
 `requestId` 和资产 ID 为小写 UUID v4，`inputs` 为最多 64 个有序且不重复的 `{assetId}`。资产必须为本人已登记的 ready 原件或计算产物。受理核对真实对象长度，将真实 raw ETag、长度、对象键、操作及参数与 `profile: "standard-media"` 冻结在当前任务。请求和带内部快照的命令各限 256 KiB 且须为合法 UTF-8。两个大小检查均在任务和命令持久化前生效。每个输入和每个输出不超过 1 GiB。修改冻结请求须新建任务。
 

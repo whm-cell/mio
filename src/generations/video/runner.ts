@@ -84,7 +84,7 @@ export function createVideoRunner(
       typeof admitted.providerConfigId !== 'string' ||
       typeof admitted.modelKey !== 'string' ||
       typeof admitted.credentialVersion !== 'number' ||
-      typeof admitted.catalogVersion !== 'number' ||
+      (admitted.catalogVersion !== null && typeof admitted.catalogVersion !== 'number') ||
       typeof admitted.adaptationVersion !== 'number' ||
       typeof admitted.driver !== 'string'
     )

@@ -16,7 +16,7 @@ function imageResult(bytes: Uint8Array): ImageResult {
 it.each([1, 4])(
   'streams %i async images with a two-image concurrency cap and no usable disk',
   async (requested) => {
-    const f = await generationFixture('image-kling-v3');
+    const f = await generationFixture('image-kling-v3', { discover: requested > 1 });
     const downloadGate = Promise.withResolvers<void>();
     const putGate = Promise.withResolvers<void>();
     let downloading = 0;
@@ -64,11 +64,13 @@ it.each([1, 4])(
       // Any per-job local read or write now fails; the valid async path must ignore the volume.
       await rmdir(f.directory);
       await writeFile(f.directory, 'disk fault fixture');
-      const job = await service.createImage(f.actor, randomUUID(), f.asyncModelRef, {
-        prompt: 'direct original',
-        async: true,
-        n: requested,
-      });
+      const job = await service.createImage(
+        f.actor,
+        randomUUID(),
+        requested === 1 ? 'onelink:image:image-kling-v3' : f.asyncModelRef,
+        { prompt: 'direct original', async: true, n: requested },
+        'workbench',
+      );
       expect(job.recoverable).toBe(false);
       const concurrency = Math.min(2, requested);
       await vi.waitFor(() => expect(downloading).toBe(concurrency), { timeout: 7000 });
@@ -93,6 +95,31 @@ it.each([1, 4])(
         [job.jobId],
       );
       expect(result.rows).toEqual(sizes);
+      if (requested === 1) {
+        // The platform model is usable before the owner discovers it, including runtime verification.
+        expect((await f.pool.query('SELECT 1 FROM mio_provider_models')).rowCount).toBe(0);
+        const { rows } = await f.pool.query(
+          `SELECT source_snapshot->>'modelRef' AS model_ref
+           FROM mio_asset_history WHERE business_task_id=$1`,
+          [job.jobId],
+        );
+        expect(rows).toEqual([{ model_ref: f.asyncModelRef }]);
+        await vi.waitFor(async () => {
+          const actual = await f.pool.query(
+            `SELECT v.raw_model_id,v.verification_status,v.tested_tuple
+             FROM mio_provider_model_verifications v JOIN mio_provider_configs c ON c.id=v.provider_id
+             WHERE c.owner_id=$1 AND v.operation='image.generate'`,
+            [f.actor.userId],
+          );
+          expect(actual.rows).toMatchObject([
+            {
+              raw_model_id: 'image-kling-v3',
+              verification_status: 'verified',
+              tested_tuple: { catalogVersion: null, profile: 'kling-images' },
+            },
+          ]);
+        });
+      }
       expect([...f.stored.values()].map((image) => image.bytes)).toEqual(bytes);
     } finally {
       downloadGate.resolve();

@@ -3,7 +3,7 @@ import { VoiceError } from '../audio/voices/contracts.ts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { AudioAdmission, AudioOperation } from '../audio/contracts.ts';
 import { createVoiceService } from '../audio/voices/service.ts';
-import { catalogMembershipError, modelReference } from './catalog.ts';
+import { voiceMembershipError, modelReference } from './catalog.ts';
 import { resolveProviderAudioRouteDefinition, selectAudioModel } from './audio-admission.ts';
 import type { AudioRouteOperation } from './audio-admission.ts';
 import { ProviderError } from './contracts.ts';
@@ -20,10 +20,10 @@ function listModels(state: ProviderState, operation: AudioRouteOperation, whitel
   const models = new Map(state.models.map((model) => [model.raw_model_id, model]));
   const catalog = new Map(state.catalog_models?.map((item) => [item.raw_model_id, item]));
   const unselected = new Set(
-    state.preferences.filter((p) => p.usage === 'voice' && !p.enabled).map((p) => p.model_key),
+    state.preferences.filter((p) => p.usage === 'voice' && !p.enabled).map((p) => p.raw_model_id),
   );
   const verifications = new Map(
-    state.verifications?.filter((v) => v.operation === operation).map((v) => [v.model_key, v]),
+    state.verifications?.filter((v) => v.operation === operation).map((v) => [v.raw_model_id, v]),
   );
   return (state.routes ?? []).flatMap((route) => {
     if (route.operation !== operation) return [];
@@ -31,8 +31,8 @@ function listModels(state: ProviderState, operation: AudioRouteOperation, whitel
     const platformModel = catalog.get(route.raw_model_id);
     if (
       !model ||
-      unselected.has(model.model_key) ||
-      catalogMembershipError(state, model, platformModel, whitelist, false)
+      unselected.has(route.raw_model_id) ||
+      voiceMembershipError(state, model, platformModel, whitelist)
     )
       return [];
     const adaptation = resolveProviderAudioRouteDefinition(route, operation);
@@ -46,7 +46,7 @@ function listModels(state: ProviderState, operation: AudioRouteOperation, whitel
         },
         adaptation,
         verification: resolveVerificationView({
-          verification: verifications.get(model.model_key),
+          verification: verifications.get(route.raw_model_id),
           operation,
           declarationVersion: adaptation.declarationVersion,
           profile: adaptation.profile,

@@ -1909,6 +1909,8 @@ it.each(['before-settlement', 'after-tts'] as const)(
       expect((await call('/voices/' + voiceRef)).status).toBe(404);
       finish.resolve();
       await f.settled(jobId, 'ready');
+      // Wait for the fixture's final writes and stop polling before taking DDL locks.
+      await f.jobs.close();
       await drain();
       await pool.query(providerSchemaSQL);
       await drain();

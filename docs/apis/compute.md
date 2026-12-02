@@ -165,19 +165,19 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256（对�
 
 身份：当前登录用户；各图片切片与供应商路由的已接受范围分别以[图片能力成果](../tasks/onelink-image-generation/complete/report.md)和[供应商路由 PRD](../tasks/onelink-vendor-routing/prd.md) 所属成果入口为准，尚未记入已接受成果的真实模型闭环与上游 outpaint `geometry` 仍保持待接受或 pending。
 
-输入：`{requestId,modelRef,parameters}`；requestId 是 UUID v4，modelRef 必须属于本人当前动态目录且命中已启用平台模型路由（`mio_provider_model_routes`），parameters 至少有 `prompt`。A 在受理时强制按路由的 `ImageRouteConfig` 校验参数，把完整路由作为必填 `route`（`profile` 为对应 `ImageDriver`）封入命令并持久化至 `mio_image_jobs.route_snapshot`，，与受理时的 provider 凭据密文快照、版本绑定一同存入内部执行记录；A 不向 B 发图片命令，缺失或损坏冻结路由时关闭执行，不回退静态规则表。`parameters.operation` 省略时为 `generate` 且须属于 `route.paramSpec.supportedOperations`；`size`、`aspect_ratio`、`n`（上限 `route.paramSpec.maxN`，协议最多 16 张）均按 `route.paramSpec` 白名单校验。`generate`（`allowGenerateReferences:true`）与 `edit` 在 `maxReferenceImages > 0` 时可使用本人 `imageAssetId` 或有序 `imageAssetIds` 数组；可选本人 `maskAssetId` 仅在 `allowMaskPng:true` 时开放且只接受 PNG；`outpaint` 因上游 `geometry` 协议尚未验证（`DESIGN-OVER-001`），仅在路由同时声明 `outpaint` 与 `allowOutpaintGeometry:true` 时可用。`allowWatermarkOverride:true` 时，A 按用户供应商配置中的 `defaultImageWatermark` 合成冻结 `route.effectiveWatermark`（未设时取 `requestDefaults.watermark`）；`allowWatermarkOverride:false` 时固定使用路由声明的水印默认值，请求 `parameters` 不直接接收 `watermark`。`parameters.async:true` 仅在 `route.paramSpec.async` 声明该操作时受理（`requiresAsync:true` 的异步模型必须显式传 `async:true`），任务有效期按 `maxAgeSeconds` 放宽至最高 24 小时（同步任务为 10 分钟）；任务先返回脱敏状态，后续由 A 的持久查询调度器 按声明的 `maxQueries`/`maxAgeSeconds` 有界推进，HTTP 状态不返回上游任务 ID。A 逐项按系统 `user_id` 查询 ready 图片资产（本人上传的 `original` `mio/raw/<assetId>/<uuid>` 或已落库图片输出 `derived` `mio/derived/<jobId>/images/<index>-<fileId>.<format>`）并冻结对象键、ETag/长度；A 在写持久提交意图与发起上游请求前，统一从私有 COS 以 `If-Match` 读取全部参考图/遮罩并核对真实文件签名，再按 `route.driver`（`openai-images`、`volcengine-ark-images`、`vidu-images`、`kling-images`）编码为对应原厂请求体，Asset ID、对象键、ETag 和用户凭据不会透传。这里的 `size` 与 `aspect_ratio` 是供应商生成参数，不是 W3/COS 对象容量策略。HTTP 正文上限 160000 字节，规范化受理输入同样受有界大小检查。
+输入：`{requestId,modelRef,parameters}`；requestId 是 UUID v4，modelRef 须解析到已上架平台模型及启用且就绪的生图路由，当前用户须有可用 Key 且该用途启用，parameters 至少有 `prompt`。A 在受理时强制按路由的 `ImageRouteConfig` 校验参数，把完整路由作为必填 `route`（`profile` 为对应 `ImageDriver`）封入命令并持久化至 `mio_image_jobs.route_snapshot`，与受理时的 provider 凭据密文快照、版本绑定一同存入内部执行记录；A 不向 B 发图片命令，缺失或损坏冻结路由时关闭执行，不回退静态规则表。`parameters.operation` 省略时为 `generate` 且须属于 `route.paramSpec.supportedOperations`；`size`、`aspect_ratio`、`n`（上限 `route.paramSpec.maxN`，协议最多 16 张）均按 `route.paramSpec` 白名单校验。`generate`（`allowGenerateReferences:true`）与 `edit` 在 `maxReferenceImages > 0` 时可使用本人 `imageAssetId` 或有序 `imageAssetIds` 数组；可选本人 `maskAssetId` 仅在 `allowMaskPng:true` 时开放且只接受 PNG；`outpaint` 因上游 `geometry` 协议尚未验证（`DESIGN-OVER-001`），仅在路由同时声明 `outpaint` 与 `allowOutpaintGeometry:true` 时可用。`allowWatermarkOverride:true` 时，A 按用户供应商配置中的 `defaultImageWatermark` 合成冻结 `route.effectiveWatermark`（未设时取 `requestDefaults.watermark`）；`allowWatermarkOverride:false` 时固定使用路由声明的水印默认值，请求 `parameters` 不直接接收 `watermark`。`parameters.async:true` 仅在 `route.paramSpec.async` 声明该操作时受理（`requiresAsync:true` 的异步模型必须显式传 `async:true`），任务有效期按 `maxAgeSeconds` 放宽至最高 24 小时（同步任务为 10 分钟）；任务先返回脱敏状态，后续由 A 的持久查询调度器 按声明的 `maxQueries`/`maxAgeSeconds` 有界推进，HTTP 状态不返回上游任务 ID。A 逐项按系统 `user_id` 查询 ready 图片资产（本人上传的 `original` `mio/raw/<assetId>/<uuid>` 或已落库图片输出 `derived` `mio/derived/<jobId>/images/<index>-<fileId>.<format>`）并冻结对象键、ETag/长度；A 在写持久提交意图与发起上游请求前，统一从私有 COS 以 `If-Match` 读取全部参考图/遮罩并核对真实文件签名，再按 `route.driver`（`openai-images`、`volcengine-ark-images`、`vidu-images`、`kling-images`）编码为对应原厂请求体，Asset ID、对象键、ETag 和用户凭据不会透传。这里的 `size` 与 `aspect_ratio` 是供应商生成参数，不是 W3/COS 对象容量策略。HTTP 正文上限 160000 字节，规范化受理输入同样受有界大小检查。
 
 参考图和 PNG 蒙版每次出现的冻结长度各不得超过 16 MiB（16 × 1024² 字节），单任务合计不得超过 32 MiB，均含边界。同一资产同时作为参考图和蒙版时计两次。新 HTTP／工具准入在归属、对象快照与路由结构核对后、创建任务前以 413 `IMAGE_REFERENCE_LIMIT` 拒绝超限输入；已受理的同 requestId 请求仍先重放原任务。历史 `ready` 执行若超限，在读取任何参考对象、写提交意图或调用上游前进入 `rejected`，`errorCode=IMAGE_REFERENCE_LIMIT`，内部执行终结且不再重试。该预算只约束新准入和未提交任务，已提交查询、unknown 判定及已保存结果的恢复沿原身份继续。原始资产上传上限和原图字节、顺序不变；这些固定限制是单 A 的保守资源边界，不代表已测得生产容量。
 
 `openai-images` 的 JSON `generate` 仅发送模型、提示词及驱动支持的生成选项。兼容网关使用的 `aspect_ratio` 由 JSON 生成按路由 `allowedAspectRatios` 发送。Multipart 编辑（含获路由授权的 `outpaint`）以 `size` 指定尺寸。新请求携带 `aspect_ratio` 时，在受理前返回 `IMAGE_INPUT_INVALID`。已受理且冻结该字段的历史任务按原路由校验和执行，multipart 继续省略该字段。编辑单图用 `image`，多图逐份使用 `image[]` 并保留提交顺序。可选 PNG 遮罩使用独立的 `mask` 字段。新导入的 OpenAI 路由不得为 `generate` 声明参考图能力。已保存的路由仍可用于纯文本生成和编辑。新 OpenAI 参考图 `generate` 请求返回 `IMAGE_OPERATION_UNSUPPORTED`，已冻结的同类任务在写提交意图与调用上游之前以 `IMAGE_INPUT_INVALID` 终止。其他驱动按各自声明支持参考图生成。
 
-首次异步查询在提交后延迟 3 秒执行；供应商仍在处理或遇到瞬时可恢复查询异常（404、408、429、5xx、超时、网络中断或下载断流）时，在原上游任务身份、原查询次数与绝对期限内继续轮询（前 60 秒每 3 秒一次，60 秒后退避为每 5 秒一次；下载瞬时失败走 3 秒短退避），绝不重发生成 POST。明确业务失败、401/403 鉴权拒绝或上游任务 ID 冲突立即进入终态失败；实际截止为路由异步时限与任务凭据有效期中较早者，超期、缺少截止或耗尽次数时停止查询并保留上游任务身份（因瞬时查询异常耗尽预算时记 `unknown`，不重新提交生成）。
+提交成功后，首次异步查询排在 3 秒后。供应商仍在处理，或遇到 HTTP 404、408、429、5xx、超时、网络中断及响应体读取失败时，在原上游任务 ID、查询次数和绝对期限内继续轮询。以任务创建时间计，前 60 秒每 3 秒安排一次查询，之后每 5 秒一次。产物下载或上传瞬时中断使用 3 秒短退避。查询在路由异步时限与冻结命令有效期中较早处停止。明确业务失败、401/403 鉴权拒绝、上游身份冲突及不可恢复的畸形响应以 `IMAGE_QUERY_FAILED` 结算。仍在处理时耗尽查询预算以 `failed` 和 `IMAGE_QUERY_LIMIT` 结算，最后一次查询异常为瞬时故障时以 `unknown` 和 `IMAGE_QUERY_UNKNOWN` 结算。任务保留原上游身份，生成 POST 至多一次。
 
-已知上游任务的查询使用该任务所属 `user_id` 当前保存且可解密的 OneLink Key，；停止新准入、目录变化或 Key 版本变化不改变既有任务和资产的归属。无可用 Key 时保留任务身份并报告 `IMAGE_CREDENTIAL_UNAVAILABLE`，恢复后可在原次数与期限内继续查询；供应商拒绝当前 Key 时如实报告，不能保证不同上游账户有权读取同一任务。图片任务终态完成落库后，按该用户当前 `(config_id, model_key, credential_version, catalog_version, declaration_version)` 元组将单用户验证记录更新为 `verified`，不影响其他用户或平台路由定义。
+已知上游任务的查询使用该任务所属 `user_id` 当前保存且可解密的 OneLink Key。停止新准入、目录变化或 Key 版本变化不改变既有任务和资产的归属。无可用 Key 时保留任务身份并报告 `IMAGE_CREDENTIAL_UNAVAILABLE`，恢复后可在原次数与期限内继续查询；供应商拒绝当前 Key 时如实报告，不能保证不同上游账户有权读取同一任务。图片任务终态完成落库后，核对本人凭据版本、路由声明版本、操作及驱动后，将本人 raw ID 的观察更新为 `verified`。受理快照的 `catalogVersion` 可为 null。
 
 成功：202 返回图片任务视图；相同 owner/requestId 和输入返回同一任务，不重复生图。
 
-公开入口新受理任务的每条成功输出归入工作台历史。重新编辑快照为 `sourceSnapshot: {modelRef, parameters}`。parameters 使用冻结命令的展示提示词 `prompt`、实际 `operation`（默认 generate）、`n`（默认 1）、已准入的其余参数、有序 `imageAssetIds` 和可选 `maskAssetId`。Ark 路由配置了默认尺寸且请求省略 `size` 时，快照保存实际提交的尺寸，原请求仍以省略 `size` 的输入做幂等比对。无参考或遮罩时省略对应字段。编辑的历史 `displayPrompt` 仍为 null，重新编辑使用快照的 `parameters.prompt`。对话工具、漫剧和画布走其既有来源。
+公开入口新受理任务的每条成功输出归入工作台历史。重新编辑快照为 `sourceSnapshot: {modelRef, parameters}`，新任务写平台 UUID 引用。旧个人 UUID 和旧分类引用可继续作为提交输入。parameters 使用冻结命令的展示提示词 `prompt`、实际 `operation`（默认 generate）、`n`（默认 1）、已准入的其余参数、有序 `imageAssetIds` 和可选 `maskAssetId`。Ark 路由配置了默认尺寸且请求省略 `size` 时，快照保存实际提交的尺寸，原请求仍以省略 `size` 的输入做幂等比对。无参考或遮罩时省略对应字段。编辑的历史 `displayPrompt` 仍为 null，重新编辑使用快照的 `parameters.prompt`。对话工具、漫剧和画布走其既有来源。
 
 快照中的参数用于显示历史任务的生效值。重新编辑并提交时，使用新的 `requestId`，按 [OneLink 模型目录](providers.md#get-apiv1providersonelinkmodels) 中对应 `modelRef` 的 `items[].image.parameters` 筛选参数。当前 `allowExplicitN=false` 时省略 `n`。显式 `size` 须命中 `allowedSizes` 或满足 `allowCustomDimensions` 及尺寸规则。Ark 的历史默认尺寸可能不在当前白名单中，可省略 `size` 采用平台默认值，或让用户选择当前允许的尺寸。无法使用的模型、参数及参考应在表单标出。重试原任务时继续使用原 `requestId`、`modelRef` 和原始请求参数。
 
@@ -187,7 +187,7 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256（对�
 
 参考图或遮罩的实际字节签名与冻结 MIME 不符时，任务进入 `rejected`，`errorCode` 为 `IMAGE_INPUT_INVALID`。条件读取错误沿用执行器在提交前的现有重试。
 
-停用或轮换 A 的图片 Key 只阻止新图片准入；已受理任务和已登记输出按系统 `user_id` 保留，资源查询和恢复不因 Key 变化失效。任务中的 provider/model/upstream 身份用于恢复，Key 版本只记录提交上下文；撤销配置不删除或重绑既有 COS 资产，也不改变未知结果。
+停用当前配置会阻止新图片准入。更换 Key 使旧实测失效，已上架且路由就绪的图片型号可继续按启用的新 Key 和本人偏好受理，无需再次发现。已受理任务和已登记输出按 `user_id` 保留。首次执行使用受理快照，既有上游任务按所属账号的当前可解密 Key 有界查询或恢复。
 
 ## GET /api/v1/compute/images/{jobId}
 
@@ -195,7 +195,7 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256（对�
 
 输入：图片任务 UUID，无查询参数。
 
-成功：200 返回 `{jobId,status,requestedCount,errorCode,recoverable,assetIds,outputs}`（DSH 对话图片工具仍仅向模型投影原 6 字段不含 `recoverable`）；`recoverable` 按精确持久状态实时投影当前任务是否允许调用 `/recover`；outputs 的每项为 `{index,assetId}`，index 是 `0..15`（单任务最多 16 张输出）的原始输出序号，即使前项缺失也不重排。A 为每次图片物化生成 `index-fileId.format` 的唯一 COS 键，成功后由 A 绑定 owner 资产并在 `mio_asset_history` 写入实测 `width`/`height`，重试不会覆盖已登记键；已登记的 assetIds 通过[资产接口](assets.md)获取下载地址。`completed` 要求输出数等于请求数；上游返回较少或能明确判定部分输出无效时为 `partial`。`materializing` 表示已返回的图片正在有界落库，失败耗尽为 `materialization_failed`，仍可见已登记的部分资产；A 使用服务级 `sharp().metadata()`（带像素上限保护）校验容器格式与正整数宽高，不展开全像素矩阵，也不调整原始字节、格式、尺寸或顺序。异步 URL 结果在上游任务身份核验后按原索引过滤已登记项，以有界并发（上限 2）流式读入内存缓冲（单张上限 128 MiB，单遍计算 SHA-256 与魔数签名）后直接写入私有 COS 并单事务登记资产，不落本地 `receipt.json`；下载瞬时失败在预算内走短退避续查，预算耗尽按已登记项结算 `partial` 或 `failed`，不带空本地文件落入 `materialization_failed`。同步生图（无上游任务 ID）继续保留精简本地暂存以支持 COS 故障恢复，历史已落盘 `checkpoint` 仍可恢复物化；此类原件当前没有主动放弃入口。`unknown` 表示提交或查询预算耗尽结果不明，不自动重发生成 POST。
+成功：200 返回 `{jobId,status,requestedCount,errorCode,recoverable,assetIds,outputs}`（DSH 对话图片工具仍仅向模型投影原 6 字段不含 `recoverable`）；`recoverable` 按精确持久状态实时投影当前任务是否允许调用 `/recover`；outputs 的每项为 `{index,assetId}`，index 是 `0..15`（单任务最多 16 张输出）的原始输出序号，即使前项缺失也不重排。A 为每次图片物化生成 `index-fileId.format` 的唯一 COS 键，成功后由 A 绑定 owner 资产并在 `mio_asset_history` 写入实测 `width`/`height`，重试不会覆盖已登记键；已登记的 assetIds 通过[资产接口](assets.md)获取下载地址。`completed` 要求输出数等于请求数；上游返回较少或能明确判定部分输出无效时为 `partial`。`materializing` 表示已返回的图片正在有界落库，失败耗尽为 `materialization_failed`，仍可见已登记的部分资产；A 使用服务级 `sharp().metadata()`（带像素上限保护）校验容器格式与正整数宽高，不展开全像素矩阵，也不调整原始字节、格式、尺寸或顺序。异步 URL 结果在上游任务身份核验后按原索引过滤已登记项，以有界并发（上限 2）流式读入内存缓冲（单张上限 128 MiB，单遍计算 SHA-256 与魔数签名）后直接写入私有 COS 并单事务登记资产，不落本地 `receipt.json`。下载或上传瞬时失败在预算内走短退避续查，预算耗尽按已登记项结算 `partial` 或 `failed`，不带空本地文件落入 `materialization_failed`。同步生图（无上游任务 ID）继续保留精简本地暂存以支持 COS 故障恢复，历史已落盘 `checkpoint` 仍可恢复物化；此类原件当前没有主动放弃入口。`unknown` 表示提交或查询预算耗尽结果不明，不自动重发生成 POST。
 
 错误：401 UNAUTHORIZED、403 ORIGIN_DENIED、404 JOB_NOT_FOUND/NOT_FOUND、503 COMPUTE_UNAVAILABLE。
 
@@ -219,9 +219,9 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256（对�
 
 身份：当前登录用户。
 
-输入：本人目录 modelRef；不接受查询参数。
+输入：平台 `modelRef`，也接受本人历史个人 UUID 或旧 `onelink:video:<rawId>`；不接受查询参数。
 
-成功：200 `{modelRef,capabilitiesVersion,available,unavailableReason,modes,cancellation}`。模式按当前目录、精确平台路由和已装配驱动的交集投影，包含分型号、分模式参数限制。每个模式投影布尔 `mode.parameters.certifiedImages` 和 `mode.parameters.certifiedVideos`。图片能力沿用 Seedance `full` 模式的 `maxImages > 0` 声明，并要求已装配素材服务。视频能力要求已装配素材服务、当前 Seedance `full` 模式受支持且 `maxVideos > 0`。两种声明都要求正的总输入预算。该声明读取装配状态，提交时仍实时核验素材。例如 Vidu 比例仅在文生视频模式提供。路由声明的模式和对应媒体引用上限须与驱动实际载荷编码一致。缺少参数边界或声明尚无实际编码的路由保持不可用。目录或路由存在不代表已真实验证。已提交的旧任务沿用冻结协议查询和恢复。
+成功：200 `{modelRef,capabilitiesVersion,available,unavailableReason,modes,cancellation}`。已上架型号返回规范的平台 UUID 引用。模式按平台目录、精确路由和已装配驱动投影，包含分型号、分模式参数限制。每个模式投影布尔 `mode.parameters.certifiedImages` 和 `mode.parameters.certifiedVideos`。图片能力沿用 Seedance `full` 模式的 `maxImages > 0` 声明，并要求已装配素材服务。视频能力要求已装配素材服务、当前 Seedance `full` 模式受支持且 `maxVideos > 0`。两种声明都要求正的总输入预算。该声明读取装配状态，提交时仍实时核验素材。例如 Vidu 比例仅在文生视频模式提供。路由声明的模式和对应媒体引用上限须与驱动实际载荷编码一致。缺少参数边界或声明尚无实际编码的路由保持不可用。目录或路由存在不代表已真实验证。已提交的旧任务沿用冻结协议查询和恢复。
 
 错误：400 VIDEO_INPUT_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED、503 VIDEO_UNAVAILABLE。不可用成员正常返回 available=false，不暴露他人配置。
 
@@ -231,7 +231,7 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256（对�
 
 身份：当前登录用户。
 
-输入：唯一必填查询参数 `modelRef`，取本人目录的型号引用。
+输入：唯一必填查询参数 `modelRef`，取平台目录的型号引用。
 
 成功：200，返回与[按型号获取视频能力](#get-apiv1computevideo-capabilitiesmodelref)相同的单型号响应，包括各模式的认证图片和视频能力。
 
@@ -243,7 +243,7 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256（对�
 
 身份：当前登录用户；要求允许的 Origin 和 JSON。
 
-输入：`{requestId,modelRef,expectedCapabilitiesVersion,parameters}`。requestId 为 UUID v4；modelRef 必须属于本人当前目录。parameters 接受封闭模式、本人 ready Asset 引用、有效认证素材及分型号参数。任意 URL、对象键、上游任务 ID 或请求来源字段均不接收。提示词最多 5000 码点，正文 256 KiB，总媒体引用最多 16；路由可施加更小限制。
+输入：`{requestId,modelRef,expectedCapabilitiesVersion,parameters}`。requestId 为 UUID v4；modelRef 须解析到已上架平台模型和启用且就绪的视频路由，当前用户须有可用 Key 且该用途启用。Key 尚未完成发现时仍可受理，快照 `catalogVersion` 可为 null。parameters 接受封闭模式、本人 ready Asset 引用、有效认证素材及分型号参数。任意 URL、对象键、上游任务 ID 或请求来源字段均不接收。提示词最多 5000 码点，正文 256 KiB，总媒体引用最多 16；路由可施加更小限制。
 
 HappyHorse `reference_subjects` 提交时先按 `subjects` 及每个主体的 `images` 顺序生成图片槽位和角色名的对应关系，再换行接上调用方提示词。同一角色可对应多张图，例如 `[Image 1]、[Image 2] 为 "领队"`。角色名采用带转义的 JSON 字符串表示，名字中的方括号也会转义以免被识别为槽位。准入和提交都按完整提示词的 Unicode 码点数核对路由 `maxPromptCodepoints`，上限包含角色名、槽位、转义、标点和换行。恰好达到上限可提交，首次受理时超出返回 400 `VIDEO_INPUT_INVALID`。 [HappyHorse 参考生视频 API](https://help.aliyun.com/zh/model-studio/happyhorse-reference-to-video-api-reference)
 
@@ -255,7 +255,7 @@ HappyHorse `reference_subjects` 提交时先按 `subjects` 及每个主体的 `i
 
 支持水印的路由在省略 `watermark` 时冻结本人供应商的默认值。发送原生声音默认值的 Kling 型号在省略 `generateAudio` 时冻结启用值，路由声明决定是否允许调用方显式设置。未提供本地声音默认值的驱动保留字段的省略语义。重放按原输入查找已受理任务，沿用该任务的有效参数。
 
-公开入口新受理任务的每条成功输出归入工作台历史，`sourceSnapshot: {modelRef,parameters}` 使用冻结命令的有效参数、展示提示词与有序本地输入引用。引用结构与公开提交参数一致，认证槽仅含 `materialId`。有路由默认值的布尔参数保留实际生效值。素材标识和公开资产引用均可由工作台按[资产重签契约](assets.md#post-apiv1assetsresolve)回填。
+公开入口新受理任务的每条成功输出归入工作台历史，`sourceSnapshot: {modelRef,parameters}` 使用平台 UUID、冻结命令的有效参数、展示提示词与有序本地输入引用。相同 requestId 仍按原提交输入判定幂等。引用结构与公开提交参数一致，认证槽仅含 `materialId`。有路由默认值的布尔参数保留实际生效值。素材标识和公开资产引用均可由工作台按[资产重签契约](assets.md#post-apiv1assetsresolve)回填。
 
 成功：202 持久 VideoJobView。同 owner/requestId 和同输入返回 200 原任务；不同输入返回 409。accepted 仅表示受理。执行器在 POST 前持久化 submitting，收到上游任务 ID 后先写入持久 `MIO_GENERATIONS_DATA_DIR` 的私有回执，再更新数据库。数据库写入中断后，执行器凭同一目录内已持久化的原回执，在可用配额和剩余预算内自动恢复同一任务的查询。若回执尚未持久化且任务无法重新取得配额，数据库可用时可保留上游 ID 供对账，任务维持 unknown。无法确认上游身份时进入 unknown，生成 POST 至多一次。
 
@@ -287,7 +287,9 @@ B 启动时在取得 SQLite Journal 排他锁后、启动消费者前扫描一�
 
 手动查询沿用自动查询的身份及 HTTP 校验。只有通过校验且结果数量相同，才在对应已过期索引保存新地址。回包受阻、处理中、身份或数量不匹配、地址无效或未变化时保留原输出和过期证据。每个确切替换的地址获得一次独立、可跨重启续接的物化机会，其他索引沿原次数上限执行。自动轮询和生成提交均不会重开。
 
-错误：400 `VIDEO_INPUT_INVALID`（包括媒体类型不符）或 `VIDEO_MODE_UNSUPPORTED`，401 `UNAUTHORIZED`，403 `ORIGIN_DENIED` 或 `ORIGIN_REQUIRED`，404 `ASSET_NOT_FOUND`（引用资产不存在、不属于本人或未就绪），409 `REQUEST_CONFLICT`、`VIDEO_CAPABILITIES_STALE` 或 `VIDEO_INPUT_CHANGED`（已登记的对象缺失、长度或可核对的 ETag 不符），429 `VIDEO_QUOTA_EXCEEDED`，503 `VIDEO_UNAVAILABLE`（包括执行器不可用、PostgreSQL 或 COS 调用故障）；读取正文可能返回 408 或 413。已受理任务在发送前复核失败时以 `rejected` / `VIDEO_INPUT_OR_CREDENTIAL_UNAVAILABLE` 结束，生成 POST 为零。失败、未知和物化失败分别呈现，不能当作完成。
+错误：400 `VIDEO_INPUT_INVALID`（包括媒体类型不符）或 `VIDEO_MODE_UNSUPPORTED`，401 `UNAUTHORIZED`，403 `ORIGIN_DENIED` 或 `ORIGIN_REQUIRED`，404 `ASSET_NOT_FOUND` 或 `PROVIDER_NOT_CONFIGURED`，409 `MODEL_HIDDEN`、`PROVIDER_DISABLED`、`PROVIDER_AUTH_REJECTED`、`REQUEST_CONFLICT`、`VIDEO_CAPABILITIES_STALE` 或 `VIDEO_INPUT_CHANGED`（已登记的对象缺失、长度或可核对的 ETag 不符），429 `VIDEO_QUOTA_EXCEEDED`，503 `VIDEO_UNAVAILABLE`（包括执行器不可用、PostgreSQL 或 COS 调用故障）；读取正文可能返回 408 或 413。已受理任务在发送前复核失败时以 `rejected` / `VIDEO_INPUT_OR_CREDENTIAL_UNAVAILABLE` 结束，生成 POST 为零。失败、未知和物化失败分别呈现，不能当作完成。
+
+切换平台 UUID 时，切换前已受理且尚待首次发送的视频任务可能持有旧能力版本。执行器在首次 POST 前按当前版本复核，版本变化的任务进入 `rejected`，错误为 `VIDEO_INPUT_OR_CREDENTIAL_UNAVAILABLE`，上游 POST 次数为零。已有供应商回执的任务继续沿冻结协议查询与恢复。
 
 执行器未启用或服务观察到执行器失去租约后，首次受理和内部手动恢复返回 503 `VIDEO_UNAVAILABLE`。在向数据库发出 COMMIT 之前观察到执行器不可用，进行中的写入回滚，任务与活动任务名额保持原状。已发出 COMMIT 时，以数据库提交结果为准。服务仍运行时，本人列表、详情及同输入幂等重放继续可用，变更输入仍返回 409 `REQUEST_CONFLICT`。
 
@@ -345,6 +347,6 @@ B 启动时在取得 SQLite Journal 排他锁后、启动消费者前扫描一�
 
 A 使用 `MIO_GENERATIONS_ENABLED=true` 和绝对持久目录 `MIO_GENERATIONS_DATA_DIR`；身份、媒体数据库、COS 及 provider master key 仍须配置。先迁移 assets，再显式执行 `pnpm generations:migrate --apply`（本地为 `pnpm migrate:dev generations --apply`）。历史任务及输出原表继续使用；没有 A 执行记录的旧 B 任务只读查询，不被 A 重新提交。内部密文、上游 ID、执行阶段和文件定位不进入公开视图。
 
-切换沿[常驻环境](../local-environments.md#图片生成迁移与切换)先暂停新提交、排空并对账旧任务/outbox/MQ/B journal 和未确认上传，再停旧图片执行器、启动 A 并恢复接单。未对账 unknown、恢复数据缺失、存储权限不足阻止切换。A 接过新任务后先对账新任务，不能直接交旧 B 重跑。成功 COS/DB 对账后清理已确认临时图。进程在已完成提交后中断时，后台按确切完成检查点和 COS 输出补清；只处理全部完成且尝试键无歧义的文件，清理可幂等续接，失败项分页推进并后续回访。失败、部分完成与未知检查点保留；磁盘不足停止新任务准入，不自动删除恢复数据。
+切换沿[常驻环境](../local-environments.md#图片生成迁移与切换)先暂停新提交、排空并对账旧任务/outbox/MQ/B journal 和未确认上传，再停旧图片执行器、启动 A 并恢复接单。未对账 unknown、恢复数据缺失、存储权限不足阻止切换。A 接过新任务后先对账新任务，不能直接交旧 B 重跑。成功 COS/DB 对账后清理已确认临时图。进程在已完成提交后中断时，后台按确切完成检查点和 COS 输出补清；只处理全部完成且尝试键无歧义的文件，清理可幂等续接，失败项分页推进并后续回访。失败、部分完成与未知检查点保留供对账。同步图片的本地存储故障按任务处理，后续提交仍可受理。
 
 跨任务的 Worker 容量、占槽历史和动态调限统一收口至[管理后台 HTTP 契约](admin.md)的 `/api/v1/admin/compute/*` 纯 JSON 接口，由超级管理员通过独立前端 `mio-admin-web` 使用。本人任务接口和结果归属规则不变。

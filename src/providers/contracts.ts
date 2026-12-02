@@ -108,7 +108,8 @@ export interface ProviderView {
   } | null;
 }
 export interface ModelPreference {
-  model_key: string;
+  raw_model_id: string;
+  model_ref: string | null;
   usage: Category;
   enabled: boolean;
   is_default: boolean;
@@ -220,7 +221,7 @@ export interface PlatformRouteRecord {
 }
 export interface VerificationRecord {
   provider_id: string;
-  model_key: string;
+  raw_model_id: string;
   operation: ProviderOperation;
   declaration_version: number;
   driver: string;
@@ -233,6 +234,7 @@ export interface VerificationRecord {
 export type PlatformModelOriginSource = 'onelink-import' | 'admin-manual' | 'route-import';
 
 export interface PlatformCatalogModelRecord {
+  model_key: string;
   provider_type: 'onelink';
   raw_model_id: string;
   display_label: string | null;
@@ -241,7 +243,6 @@ export interface PlatformCatalogModelRecord {
   description: string | null;
   supplier_metadata: Record<string, unknown>;
   user_visible: boolean;
-  allow_undiscovered: boolean;
   call_notes: string | null;
   origin_source: PlatformModelOriginSource;
   updated_by: string | null;
@@ -299,7 +300,7 @@ export interface ModelRouteInput {
 export interface VerificationSnapshot {
   readonly providerConfigId: string;
   readonly credentialVersion: number;
-  readonly catalogVersion: number;
+  readonly catalogVersion: number | null;
   readonly adaptationVersion: number;
   readonly modelKey: string;
   readonly operation: ProviderOperation;
@@ -320,7 +321,7 @@ export interface ChatRuntimeSnapshot extends ChatSelection, VerificationSnapshot
   readonly credentialVersion: number;
   readonly capabilityVersion: string;
   readonly modelKey: string;
-  readonly catalogVersion: number;
+  readonly catalogVersion: number | null;
   readonly adaptationVersion: number;
   readonly vendor?: string;
   readonly operation: 'chat';
@@ -370,7 +371,7 @@ export interface ImageAdmissionSnapshot extends AccountCredentialSnapshot {
   readonly defaultImageWatermark: boolean;
   readonly capabilityMetadata: AdaptationCapabilityMetadata;
   readonly providerRevision: number;
-  readonly catalogVersion: number;
+  readonly catalogVersion: number | null;
   readonly adaptationVersion: number;
 }
 
@@ -418,7 +419,7 @@ export interface VideoAdmissionSnapshot extends AccountCredentialSnapshot {
   readonly route: VideoRouteConfig;
   readonly defaultVideoWatermark: boolean;
   readonly providerRevision: number;
-  readonly catalogVersion: number;
+  readonly catalogVersion: number | null;
   readonly adaptationVersion: number;
   readonly capabilitiesVersion: string;
 }

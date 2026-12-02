@@ -77,7 +77,6 @@ export interface AdminModelCatalogItem {
   readonly audioRoutes: readonly AdminAudioRouteView[];
   readonly policy: {
     readonly userVisible: boolean;
-    readonly allowUndiscovered: boolean;
     readonly displayLabel: string | null;
     readonly callNotes: string | null;
     readonly updatedBy: string | null;
@@ -127,7 +126,6 @@ export interface AdminCatalogSummary {
   readonly configuredDisabled: number;
   readonly pendingRoutes: number;
   readonly hiddenFromUsers: number;
-  readonly curatedUndiscovered: number;
 }
 
 export interface AdminRouteTemplateUiHints {

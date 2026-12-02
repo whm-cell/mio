@@ -101,6 +101,17 @@ it('cleans actual independently pooled online domains and A files, keeps public/
       VALUES($1,$2,1,1,1,'test',$3,$4,$5)`,
       [provider, actor.userId, Buffer.alloc(12), Buffer.from('private-key'), Buffer.alloc(16)],
     );
+    // Platform-backed preferences and evidence may outlive discovery, or never have a personal row.
+    await providers.query(
+      `INSERT INTO mio_provider_model_preferences(provider_id,raw_model_id,usage,enabled,is_default)
+      VALUES($1,'platform-only','chat',true,true)`,
+      [provider],
+    );
+    await providers.query(
+      `INSERT INTO mio_provider_model_verifications(provider_id,raw_model_id,operation,driver,declaration_version)
+      VALUES($1,'platform-only','chat','openai-chat',1)`,
+      [provider],
+    );
     await providers.query(
       `INSERT INTO mio_audio_jobs(id,owner_id,request_id,digest,kind,status,input,admission,output_bytes,output_asset_id,output_key)
       VALUES($1,$2,$3,'digest','tts','failed','{"text":"private speech"}','{"credential":"private snapshot"}',$4,$5,$6)`,
@@ -246,6 +257,12 @@ it('cleans actual independently pooled online domains and A files, keeps public/
       })
       .toBe('archive');
     expect((await providers.query('SELECT owner_id FROM mio_provider_configs')).rowCount).toBe(0);
+    expect((await providers.query('SELECT 1 FROM mio_provider_model_preferences')).rowCount).toBe(
+      0,
+    );
+    expect((await providers.query('SELECT 1 FROM mio_provider_model_verifications')).rowCount).toBe(
+      0,
+    );
     expect((await conversation.query('SELECT id FROM mio_conversations')).rowCount).toBe(0);
     expect((await media.query('SELECT id FROM mio_material_auth_sessions')).rowCount).toBe(0);
     expect(engine.cancel).toHaveBeenCalledWith(native, 'request');

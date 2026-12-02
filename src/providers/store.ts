@@ -23,35 +23,32 @@ import type { DiscoveredModel } from '../integrations/onelink/models.ts';
 import { encryptCredential } from './credentials.ts';
 import { checkProviderSchema } from './schema.ts';
 import { providerModelStateSQL, providerStateSQL, providerView } from './state.ts';
-import type { ProviderRow, ProviderState } from './state.ts';
+import type { ProviderCatalogState, ProviderRow, ProviderState } from './state.ts';
 import {
-  findCatalogModel,
   findModel,
   legacyReference,
-  membershipError,
+  modelReferenceKey,
+  platformModelError,
+  platformRouteError,
+  voiceMembershipError,
   modelReference,
   resolveEffectiveChat,
   resolveEffectiveImage,
   resolveEffectiveVideo,
 } from './catalog.ts';
 import {
+  bindRouteImport,
   canonicalRouteComparable,
   serializeRouteInputSnapshot,
-  validateRouteImportPayload,
 } from './onelink/router.ts';
-import { videoRouteRuntimeAvailable } from './onelink/video-route.ts';
+import type { ValidatedModelRoute } from './onelink/router.ts';
 import { resolveProviderAudioRoute, selectAudioModel } from './audio-admission.ts';
 
 const log = createLogger('app', 'provider-store');
 
 function modelStateParameters(owner: string, ref: string) {
   const legacy = legacyReference(ref);
-  const key =
-    !legacy &&
-    /^onelink:model:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(ref)
-      ? ref.slice('onelink:model:'.length)
-      : null;
-  return [owner, key, legacy?.id ?? null, legacy ? null : ref];
+  return [owner, modelReferenceKey(ref), legacy?.id ?? null, legacy ? null : ref];
 }
 
 export interface SettingsPatch {
@@ -162,12 +159,15 @@ export class ProviderStore {
     const row = await this.current(owner);
     return row ? providerView(row) : null;
   }
-  /** One MVCC statement; runtime consumers omit only catalog verification observations. */
-  async state(owner: string, includeVerifications = true): Promise<ProviderState | null> {
+  /** One MVCC statement; a platform catalog also exists for owners without a provider. */
+  async catalogState(owner: string, includeVerifications = true): Promise<ProviderCatalogState> {
     return (
-      (await this.pool.query<ProviderState>(providerStateSQL(includeVerifications), [owner]))
-        .rows[0] ?? null
-    );
+      await this.pool.query<ProviderCatalogState>(providerStateSQL(includeVerifications), [owner])
+    ).rows[0]!;
+  }
+  async state(owner: string, includeVerifications = true): Promise<ProviderState | null> {
+    const state = await this.catalogState(owner, includeVerifications);
+    return state.id === null ? null : state;
   }
   /** One MVCC statement for an exact model; public state and default selection keep full discovery. */
   async modelState(owner: string, modelRef: string): Promise<ProviderState | null> {
@@ -250,27 +250,6 @@ export class ProviderStore {
           ],
         )
       ).rows[0]!;
-      if (
-        updated.enabled &&
-        updated.credential_auth_state !== 'rejected' &&
-        updated.catalog_version !== null &&
-        updated.catalog_credential_version === updated.credential_version
-      ) {
-        await client.query(
-          `INSERT INTO mio_provider_models (
-             provider_id, raw_model_id, supplier_metadata, metadata_source, membership_state
-           )
-           SELECT $1, cat.raw_model_id,
-             jsonb_build_object('object', 'model', 'curated', true, 'description', COALESCE(cat.display_label, '')),
-             'admin-curated-hidden', 'historical'
-           FROM mio_provider_catalog_models cat
-           WHERE cat.provider_type = 'onelink'
-             AND cat.allow_undiscovered = true
-             AND cat.user_visible = true
-           ON CONFLICT (provider_id, raw_model_id) DO NOTHING`,
-          [updated.id],
-        );
-      }
       return providerView(updated);
     });
   }
@@ -281,7 +260,6 @@ export class ProviderStore {
     usage: Category | undefined,
     patch: ModelPatch,
   ): Promise<ProviderView> {
-    const whitelist = Boolean(this.config.catalogWhitelist);
     return this.transaction(async (client) => {
       const row = await this.locked(client, owner, expected);
       const state = (
@@ -290,56 +268,77 @@ export class ProviderStore {
           modelStateParameters(owner, modelRef),
         )
       ).rows[0]!;
-      const model = findModel(state.models, modelRef);
+      const platform = state.catalog_models[0];
+      const personal = state.models[0];
       if ('enabled' in patch || 'isDefault' in patch) {
-        const reason = membershipError(state, model, whitelist);
-        if (reason) throw new ProviderError(HTTP_STATUS.CONFLICT, reason);
-        if (usage !== 'chat')
-          throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_USAGE_UNSUPPORTED');
-        if (!resolveEffectiveChat(state, model!))
-          throw new ProviderError(HTTP_STATUS.CONFLICT, 'ADAPTER_PENDING');
-        const old = state.preferences.find(
-          (p) => p.model_key === model!.model_key && p.usage === usage,
-        );
+        if (usage !== 'chat' && usage !== 'image' && usage !== 'video') {
+          const reason = voiceMembershipError(
+            state,
+            personal,
+            platform,
+            Boolean(this.config.catalogWhitelist),
+          );
+          throw new ProviderError(HTTP_STATUS.CONFLICT, reason ?? 'MODEL_USAGE_UNSUPPORTED');
+        }
+        const modelError = platformModelError(state, modelRef);
+        if (modelError) throw new ProviderError(HTTP_STATUS.CONFLICT, modelError);
+        const id = platform!.raw_model_id;
+        const route =
+          usage === 'chat'
+            ? resolveEffectiveChat(state.routes, id)
+            : usage === 'image'
+              ? resolveEffectiveImage(state.routes, id)
+              : resolveEffectiveVideo(state.routes, id);
+        const routeError = platformRouteError(route, undefined, true);
+        if (routeError) throw new ProviderError(HTTP_STATUS.CONFLICT, routeError);
+        const old = state.preferences.find((p) => p.usage === usage);
         const enabled = patch.enabled ?? old?.enabled ?? true;
         if (patch.isDefault && !enabled)
           throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_DISABLED');
-        // Disable/remove/rotate preserves the default target, exposing its effective validity separately.
+        // Disabling preserves the default target; effective eligibility is evaluated when read.
         const isDefault = patch.isDefault ?? old?.is_default ?? false;
-        if (isDefault)
+        if (isDefault && !old?.is_default)
           await client.query(
             'UPDATE mio_provider_model_preferences SET is_default=false,updated_at=now() WHERE provider_id=$1 AND usage=$2 AND is_default',
             [row.id, usage],
           );
         await client.query(
-          `INSERT INTO mio_provider_model_preferences(provider_id,model_key,usage,enabled,is_default)
-            VALUES($1,$2,$3,$4,$5) ON CONFLICT(provider_id,model_key,usage)
-            DO UPDATE SET enabled=$4,is_default=$5,updated_at=now()`,
-          [row.id, model!.model_key, usage, enabled, isDefault],
+          `INSERT INTO mio_provider_model_preferences(provider_id,raw_model_id,usage,enabled,is_default,model_ref)
+            VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(provider_id,raw_model_id,usage)
+            DO UPDATE SET enabled=$4,is_default=$5,model_ref=$6,updated_at=now()`,
+          [row.id, id, usage, enabled, isDefault, modelReference(platform!.model_key)],
         );
       }
-      if (!model) throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_NOT_FOUND');
-      const catalogModel = findCatalogModel(state.catalog_models, model.raw_model_id);
-      if (whitelist) {
-        if (!catalogModel || !catalogModel.user_visible)
-          throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_HIDDEN');
-      } else if (catalogModel && !catalogModel.user_visible) {
-        throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_HIDDEN');
-      }
-      if ('name' in patch || 'description' in patch)
+      if ('name' in patch || 'description' in patch) {
+        const platformRouted =
+          platform?.user_visible &&
+          state.routes.some((route) => route.enabled && !route.operation.startsWith('audio.'));
+        const personalVoice =
+          personal?.raw_model_id &&
+          (platform ? platform.user_visible : !this.config.catalogWhitelist) &&
+          state.routes.some((route) => route.operation.startsWith('audio.'));
+        const rawModelId = platformRouted
+          ? platform.raw_model_id
+          : personalVoice
+            ? personal.raw_model_id
+            : null;
+        if (!rawModelId) throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_HIDDEN');
         await client.query(
-          `UPDATE mio_provider_models SET display_name=CASE WHEN $3 THEN $4 ELSE display_name END,
-            description_override=CASE WHEN $5 THEN $6 ELSE description_override END
-            WHERE provider_id=$1 AND model_key=$2`,
+          `INSERT INTO mio_provider_models(provider_id,raw_model_id,display_name,description_override)
+           VALUES($1,$2,$4,$6)
+           ON CONFLICT(provider_id,raw_model_id) DO UPDATE SET
+             display_name=CASE WHEN $3 THEN $4 ELSE mio_provider_models.display_name END,
+             description_override=CASE WHEN $5 THEN $6 ELSE mio_provider_models.description_override END`,
           [
             row.id,
-            model.model_key,
+            rawModelId,
             'name' in patch,
             patch.name ?? null,
             'description' in patch,
             patch.description ?? null,
           ],
         );
+      }
       return providerView(
         (
           await client.query<ProviderRow>(
@@ -351,8 +350,10 @@ export class ProviderStore {
     });
   }
   /** Controlled deployment or admin route import. Never creates user catalog members or sets verified. */
-  async importRoutes(input: unknown, actor?: RouteRevisionActor): Promise<RouteImportSummary> {
-    const entries = validateRouteImportPayload(input);
+  async importRouteEntries(
+    entries: readonly ValidatedModelRoute[],
+    actor?: RouteRevisionActor,
+  ): Promise<RouteImportSummary> {
     const resolvedActor: RouteRevisionActor = actor ?? {
       actorType: 'cli',
       actorId: null,
@@ -362,29 +363,49 @@ export class ProviderStore {
     };
     return this.transaction(async (client) => {
       const firstByModel = new Map<string, (typeof entries)[number]>();
-      for (const entry of entries)
-        if (!firstByModel.has(entry.rawModelId)) firstByModel.set(entry.rawModelId, entry);
+      for (const entry of entries) {
+        const first = firstByModel.get(entry.rawModelId);
+        if (!first || (entry.enabled && !first.enabled))
+          firstByModel.set(entry.rawModelId, { ...(first ?? entry), enabled: entry.enabled });
+      }
       const catalogEntries = [...firstByModel.values()];
       await client.query(
         `INSERT INTO mio_provider_catalog_models (
-        provider_type,raw_model_id,vendor_label,category,origin_source,updated_by
-      ) SELECT 'onelink',i."rawModelId",i.vendor,i.classification,'route-import',$2
-        FROM jsonb_to_recordset($1::jsonb) AS i("rawModelId" text,vendor text,classification text)
+        provider_type,raw_model_id,vendor_label,category,user_visible,origin_source,updated_by
+      ) SELECT 'onelink',i."rawModelId",i.vendor,i.classification,i.enabled,'route-import',$2
+        FROM jsonb_to_recordset($1::jsonb) AS i("rawModelId" text,vendor text,classification text,enabled boolean)
         ORDER BY i."rawModelId" COLLATE "C"
         ON CONFLICT(provider_type,raw_model_id) DO UPDATE SET raw_model_id=EXCLUDED.raw_model_id WHERE false`,
         [JSON.stringify(catalogEntries), resolvedActor.actorName],
       );
-      const existingRows = (
-        await client.query<PlatformRouteRecord>(
-          `SELECT r.* FROM mio_provider_model_routes r
-        JOIN jsonb_to_recordset($1::jsonb) AS i("rawModelId" text,operation text)
-          ON r.provider_type='onelink' AND r.raw_model_id=i."rawModelId" COLLATE "C" AND r.operation=i.operation
-        ORDER BY r.raw_model_id COLLATE "C",r.operation COLLATE "C" FOR UPDATE OF r`,
+      const current = (
+        await client.query<{
+          raw_model_id: string;
+          operation: string;
+          route: PlatformRouteRecord | null;
+          last_version: number;
+        }>(
+          `WITH incoming AS MATERIALIZED (
+            SELECT * FROM jsonb_to_recordset($1::jsonb) AS i("rawModelId" text,operation text)
+          ), existing AS MATERIALIZED (
+            SELECT r.* FROM mio_provider_model_routes r JOIN incoming i ON r.provider_type='onelink'
+              AND r.raw_model_id=i."rawModelId" COLLATE "C" AND r.operation=i.operation
+            ORDER BY r.raw_model_id COLLATE "C",r.operation COLLATE "C" FOR UPDATE OF r
+          )
+          SELECT i."rawModelId" AS raw_model_id,i.operation,
+            CASE WHEN r.raw_model_id IS NOT NULL THEN to_jsonb(r) END AS route,
+            COALESCE(r.declaration_version,(
+              SELECT max(h.declaration_version) FROM mio_provider_model_route_revisions h
+              WHERE h.provider_type='onelink' AND h.raw_model_id=i."rawModelId" COLLATE "C"
+                AND h.operation=i.operation
+            ),0) AS last_version
+          FROM incoming i LEFT JOIN existing r ON r.raw_model_id=i."rawModelId" COLLATE "C"
+            AND r.operation=i.operation`,
           [JSON.stringify(entries)],
         )
       ).rows;
-      const existingByKey = new Map(
-        existingRows.map((row) => [`${row.raw_model_id}\0${row.operation}`, row]),
+      const currentByKey = new Map(
+        current.map((row) => [`${row.raw_model_id}\0${row.operation}`, row]),
       );
       let inserted = 0,
         updated = 0,
@@ -392,13 +413,17 @@ export class ProviderStore {
       const revisions: RouteRevisionResult[] = [];
       const writes: Record<string, unknown>[] = [];
       const history: Record<string, unknown>[] = [];
+      const disabledModels = new Set<string>();
       for (const entry of entries) {
-        const existing = existingByKey.get(`${entry.rawModelId}\0${entry.operation}`);
+        const { route: existing, last_version } = currentByKey.get(
+          `${entry.rawModelId}\0${entry.operation}`,
+        )!;
         if (existing && canonicalRouteComparable(existing) === canonicalRouteComparable(entry)) {
           unchanged += 1;
           continue;
         }
-        const declarationVersion = (existing?.declaration_version ?? 0) + 1;
+        const declarationVersion = last_version + 1;
+        if (existing?.enabled && !entry.enabled) disabledModels.add(entry.rawModelId);
         const onlyEnabledToggled =
           existing &&
           existing.enabled !== entry.enabled &&
@@ -475,6 +500,7 @@ export class ProviderStore {
           ],
         );
       }
+      if (disabledModels.size) await hideCatalogWithoutRoutes(client, [...disabledModels]);
       return { total: entries.length, inserted, updated, unchanged, revisions };
     });
   }
@@ -484,7 +510,13 @@ export class ProviderStore {
     actor: RouteRevisionActor,
     operation?: ProviderOperation,
   ): Promise<RouteRevisionResult[]> {
-    return this.transaction((client) => deleteProviderRoutes(client, rawModelId, actor, operation));
+    return this.transaction(async (client) => {
+      await client.query(
+        "SELECT model_key FROM mio_provider_catalog_models WHERE provider_type='onelink' AND raw_model_id=$1 FOR UPDATE",
+        [rawModelId],
+      );
+      return deleteProviderRoutes(client, rawModelId, actor, operation);
+    });
   }
   async beginRefresh(owner: string): Promise<ProviderRow> {
     return this.transaction(async (client) => {
@@ -534,29 +566,13 @@ export class ProviderStore {
               last_seen_at=EXCLUDED.last_seen_at,membership_state='current'`,
           [row.id, row.credential_version, version, JSON.stringify(models)],
         );
-        if (row.enabled) {
-          await client.query(
-            `INSERT INTO mio_provider_models (
-               provider_id, raw_model_id, supplier_metadata, metadata_source, membership_state
-             )
-             SELECT $1, cat.raw_model_id,
-               jsonb_build_object('object', 'model', 'curated', true, 'description', COALESCE(cat.display_label, '')),
-               'admin-curated-hidden', 'historical'
-             FROM mio_provider_catalog_models cat
-             WHERE cat.provider_type = 'onelink'
-               AND cat.allow_undiscovered = true
-               AND cat.user_visible = true
-             ON CONFLICT (provider_id, raw_model_id) DO NOTHING`,
-            [row.id],
-          );
-        }
         await client.query(
           `UPDATE mio_provider_configs SET catalog_version=$2,catalog_credential_version=credential_version,
           catalog_succeeded_at=now(),credential_auth_state='valid' WHERE id=$1`,
           [row.id, version],
         );
         await client.query(
-          "UPDATE mio_provider_model_verifications SET verification_status='unverified' WHERE provider_id=$1",
+          "UPDATE mio_provider_model_verifications SET verification_status='unverified' WHERE provider_id=$1 AND operation LIKE 'audio.%'",
           [row.id],
         );
       } else if (discovery.error === 'UPSTREAM_AUTH_REJECTED') {
@@ -673,40 +689,46 @@ export class ProviderStore {
       if (!row) throw new ProviderError(HTTP_STATUS.NOT_FOUND, 'PROVIDER_NOT_CONFIGURED');
       if (row.id !== snapshot.providerConfigId)
         throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_NOT_FOUND');
-      const current =
-        row.credential_version === snapshot.credentialVersion &&
-        row.catalog_version === snapshot.catalogVersion;
-      // Late completion remains in its request observation and cannot overwrite a newer tuple's verification.
-      if (!current) return;
+      const audio = snapshot.operation.startsWith('audio.');
+      // A late audio completion must match the current successful discovery. Platform observations
+      // are tied to the credential and declaration even when discovery has never run.
+      if (
+        row.credential_version !== snapshot.credentialVersion ||
+        (audio && (row.catalog_version === null || row.catalog_version !== snapshot.catalogVersion))
+      )
+        return;
+      const ref = modelReference(snapshot.modelKey);
       const state = (
-        await client.query<ProviderState>(providerModelStateSQL, [
-          owner,
-          modelStateParameters(owner, modelReference(snapshot.modelKey))[1],
-          null,
-          null,
-        ])
-      ).rows[0];
-      const model = state?.models.find((item) => item.model_key === snapshot.modelKey);
-      if (!state || !model) return;
-      const video =
-        snapshot.operation === 'video.generate' ? resolveEffectiveVideo(state, model) : undefined;
-      const effective =
-        snapshot.operation === 'chat'
-          ? resolveEffectiveChat(state, model)
-          : snapshot.operation === 'image.generate'
-            ? resolveEffectiveImage(state, model)
-            : snapshot.operation === 'video.generate'
-              ? video
-              : resolveProviderAudioRoute(
-                  state,
-                  model,
-                  snapshot.operation,
-                  Boolean(this.config.catalogWhitelist),
-                );
+        await client.query<ProviderState>(providerModelStateSQL, modelStateParameters(owner, ref))
+      ).rows[0]!;
+      const personal = audio ? findModel(state.models, ref) : undefined;
+      const model = audio ? personal : state.catalog_models[0];
+      if (!model?.raw_model_id) return;
+      const id = model.raw_model_id;
+      const operation = snapshot.operation;
+      let effective;
+      if (
+        operation === 'chat' ||
+        operation === 'image.generate' ||
+        operation === 'video.generate'
+      ) {
+        effective =
+          operation === 'chat'
+            ? resolveEffectiveChat(state.routes, id)
+            : operation === 'image.generate'
+              ? resolveEffectiveImage(state.routes, id)
+              : resolveEffectiveVideo(state.routes, id);
+        if (platformRouteError(effective, undefined, true)) return;
+      } else {
+        effective = resolveProviderAudioRoute(
+          state,
+          personal!,
+          operation,
+          Boolean(this.config.catalogWhitelist),
+        );
+      }
       if (
         !effective ||
-        (snapshot.operation === 'video.generate' &&
-          (!video?.enabled || !videoRouteRuntimeAvailable(video.route))) ||
         effective.declarationVersion !== snapshot.adaptationVersion ||
         effective.profile !== snapshot.profile
       )
@@ -720,16 +742,16 @@ export class ProviderStore {
       };
       await client.query(
         `INSERT INTO mio_provider_model_verifications (
-          provider_id, model_key, operation, declaration_version, driver,
+          provider_id, raw_model_id, operation, declaration_version, driver,
           verification_status, verified_at, verification_evidence, tested_tuple
         ) VALUES ($1, $2, $3, $4, $5, 'verified', now(), $6, $7::jsonb)
-        ON CONFLICT (provider_id, model_key, operation) DO UPDATE SET
+        ON CONFLICT (provider_id, raw_model_id, operation) DO UPDATE SET
           declaration_version=$4, driver=$5,
           verification_status='verified', verified_at=now(),
           verification_evidence=$6, tested_tuple=$7::jsonb`,
         [
           row.id,
-          snapshot.modelKey,
+          id,
           snapshot.operation,
           snapshot.adaptationVersion,
           snapshot.profile,
@@ -743,7 +765,19 @@ export class ProviderStore {
     return (this.closing ??= this.pool.end());
   }
 }
-/** Caller owns the transaction; catalog deletion and route-only deletion share the same revision semantics. */
+async function hideCatalogWithoutRoutes(client: PoolClient, rawIds: string[]) {
+  await client.query(
+    `UPDATE mio_provider_catalog_models c SET user_visible=false,updated_at=now()
+     WHERE c.provider_type='onelink' AND c.raw_model_id=ANY($1::text[]) AND c.user_visible
+       AND NOT EXISTS(
+         SELECT 1 FROM mio_provider_model_routes r
+         WHERE r.provider_type=c.provider_type AND r.raw_model_id=c.raw_model_id AND r.enabled
+       )`,
+    [rawIds],
+  );
+}
+
+/** Caller owns the transaction and catalog-key lock, in catalog-before-route order. */
 export async function deleteProviderRoutes(
   client: PoolClient,
   rawModelId: string,
@@ -772,6 +806,7 @@ export async function deleteProviderRoutes(
       AND raw_model_id=$1 COLLATE "C" AND operation=ANY($2::text[])`,
       [rawModelId, changes.map((row) => row.operation)],
     );
+    await hideCatalogWithoutRoutes(client, [rawModelId]);
     await client.query(
       `INSERT INTO mio_provider_model_route_revisions (
       id,provider_type,raw_model_id,operation,declaration_version,action,
@@ -797,7 +832,7 @@ export async function deleteProviderRoutes(
   }));
 }
 
-export async function createProviderStore(config: ProviderConfig): Promise<ProviderStore> {
+export async function createProviderStore(config: ProviderConfig) {
   const pool = new Pool({
     connectionString: config.databaseURL,
     max: 5,
@@ -809,7 +844,10 @@ export async function createProviderStore(config: ProviderConfig): Promise<Provi
   pool.on('error', () => log.error('PROVIDER_DATABASE_CONNECTION_ERROR'));
   try {
     await checkProviderSchema(pool);
-    return new ProviderStore(pool, config);
+    const store = new ProviderStore(pool, config);
+    return Object.assign(store, {
+      importRoutes: bindRouteImport(store.importRouteEntries.bind(store)),
+    });
   } catch {
     await pool.end();
     throw new Error('PROVIDER_SCHEMA: run providers:migrate; database unavailable or incompatible');

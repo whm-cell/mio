@@ -59,6 +59,7 @@ function admissionState(
   return {
     capabilitiesVersion: 'caps-v1',
     available,
+    unavailableReason: null,
     supportedModes: textToVideo ? ['text_to_video'] : ['first_frame'],
     snapshot: vi.fn(),
   };
@@ -595,7 +596,7 @@ it('uses one owner state statement per DSH submit and preserves the persisted to
 
   await provider.settings(actor, (await provider.get(actor))!.revision, { enabled: false });
   const byRequest = vi.spyOn(store, 'byRequest');
-  await expect(submit()).rejects.toMatchObject({ code: 'VIDEO_UNAVAILABLE' });
+  await expect(submit()).rejects.toMatchObject({ code: 'PROVIDER_DISABLED' });
   expectReads(1);
   expect(byRequest).not.toHaveBeenCalled();
   expect(wake).toHaveBeenCalledOnce();

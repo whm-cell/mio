@@ -70,6 +70,7 @@ import type { AuthConfig } from '../../src/auth/config.ts';
 import { createAuthentication } from '../../src/auth/service.ts';
 import { ONELINK_ORIGIN } from '../../src/integrations/onelink/models.ts';
 import type { ProviderConfig } from '../../src/providers/config.ts';
+import { validateRouteImportPayload } from '../../src/providers/onelink/router.ts';
 import { ProviderStore } from '../../src/providers/store.ts';
 
 type Candidate = { commit: string; contractRevision: number };
@@ -92,7 +93,7 @@ const shadowTables = {
   mio_provider_model_routes: 'r.provider_type, r.raw_model_id, r.operation',
   mio_provider_model_route_revisions: 'r.id',
   mio_provider_catalog_models: 'r.provider_type, r.raw_model_id',
-  mio_provider_model_verifications: 'r.provider_id, r.model_key, r.operation',
+  mio_provider_model_verifications: 'r.provider_id, r.raw_model_id, r.operation',
 };
 
 const shadowNames = Object.keys(shadowTables);
@@ -159,11 +160,13 @@ async function probeIdentity(readOnly: Pool) {
     `SELECT DISTINCT c.owner_id, c.id AS provider_id
        FROM public.mio_provider_model_verifications v
        JOIN public.mio_provider_configs c ON c.id=v.provider_id
+       JOIN public.mio_provider_model_routes r ON r.provider_type=c.provider_type AND r.raw_model_id=v.raw_model_id
+         AND r.operation=v.operation AND r.enabled AND r.driver=v.driver AND r.declaration_version=v.declaration_version
        JOIN public."user" u ON u.id=c.owner_id
       WHERE v.operation='chat' AND v.verification_evidence ~ $1
         AND v.verification_status='verified'
         AND v.tested_tuple->>'credentialVersion'=c.credential_version::text
-        AND v.tested_tuple->>'catalogVersion'=c.catalog_version::text
+        AND v.tested_tuple->>'adaptationVersion'=r.declaration_version::text
         AND v.tested_tuple->>'operation'=v.operation AND v.tested_tuple->>'profile'=v.driver
         AND c.enabled AND c.credential_auth_state <> 'rejected'
         AND NOT COALESCE(u.disabled, false) AND u."deletedAt" IS NULL
@@ -309,7 +312,7 @@ export async function openProbeProvider(
       client.release();
     }
     if (videoRoute) {
-      const imported = await store.importRoutes([videoRoute]);
+      const imported = await store.importRouteEntries(validateRouteImportPayload([videoRoute]));
       assert.equal(imported.inserted, 1, 'CANVAS_LIVE_PRIVATE_VIDEO_ROUTE');
       assert.equal(imported.revisions.length, 1, 'CANVAS_LIVE_PRIVATE_VIDEO_REVISION');
     }
@@ -765,23 +768,21 @@ export async function probeInputs(env: NodeJS.ProcessEnv, database: Pool) {
   );
   assert(image && speech && voice, 'CANVAS_LIVE_CURRENT_MODELS');
   const selected = [
-    { modelRef: chat.modelRef, operation: 'chat' },
-    { modelRef: image.modelRef, operation: 'image.generate' },
-    { modelRef: speech.modelRef, operation: 'audio.tts' },
+    { rawModelId: chat.modelId, operation: 'chat' },
+    { rawModelId: image.modelId, operation: 'image.generate' },
+    { rawModelId: speech.modelId, operation: 'audio.tts' },
   ] as const;
   const { rows: publicRows } = await database.query<{
     rawModelId: string;
     operation: PublicOperation;
     submit_path: string;
   }>(
-    `SELECT m.raw_model_id AS "rawModelId",r.operation,r.submit_path
-         FROM public.mio_provider_models m
-         JOIN public.mio_provider_model_routes r ON r.raw_model_id=m.raw_model_id
-          AND r.provider_type='onelink' AND r.enabled
-         JOIN jsonb_to_recordset($2::jsonb) AS s("modelRef" text, operation text)
-          ON s."modelRef"='onelink:model:'||m.model_key::text AND s.operation=r.operation
-        WHERE m.provider_id=$1`,
-    [owner.providerId, JSON.stringify(selected)],
+    `SELECT r.raw_model_id AS "rawModelId",r.operation,r.submit_path
+       FROM public.mio_provider_model_routes r
+       JOIN jsonb_to_recordset($1::jsonb) AS s("rawModelId" text, operation text)
+         ON s."rawModelId"=r.raw_model_id COLLATE "C" AND s.operation=r.operation
+       WHERE r.provider_type='onelink' AND r.enabled`,
+    [JSON.stringify(selected)],
   );
   assert(publicRows.length === selected.length, 'CANVAS_LIVE_PUBLIC_ROUTE_PROJECTION');
   const { rows: membership } = await database.query<{ raw_model_id: string; model_key: string }>(
@@ -790,7 +791,7 @@ export async function probeInputs(env: NodeJS.ProcessEnv, database: Pool) {
        LEFT JOIN public.mio_provider_catalog_models cat
          ON cat.raw_model_id=m.raw_model_id AND cat.provider_type=c.provider_type
        LEFT JOIN public.mio_provider_model_preferences pref
-         ON pref.model_key=m.model_key AND pref.provider_id=c.id AND pref.usage='video'
+         ON pref.raw_model_id=m.raw_model_id AND pref.provider_id=c.id AND pref.usage='video'
       WHERE m.provider_id=$1 AND m.membership_state='current' AND m.unavailable_reason IS NULL
         AND m.credential_version=c.credential_version AND m.catalog_version=c.catalog_version
         AND COALESCE(cat.user_visible,true) AND COALESCE(pref.enabled,true)`,

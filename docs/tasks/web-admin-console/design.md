@@ -6,7 +6,7 @@
 
 1. **后端插件服务（`mio` 仓库）**：
    - `src/auth/admin-password.ts`：在 `src/auth/` 边界内封装 `better-auth/crypto` 的 `hashPassword` 与 `verifyPassword`，供 `src/admin/` 与初始化 CLI 复用。
-   - `src/providers/`：持有平台模型主表 `mio_provider_catalog_models` 与路由修订历史表 `mio_provider_model_route_revisions`（平台模型真值 100% 收敛至 `mio_provider_catalog_models` + `mio_provider_model_routes`；迁移先幂等回填历史 `mio_provider_model_policies` 与 `mio_provider_model_adaptations` 再删除两张历史表，并移除 `mio_provider_models` 已废弃的 `classification` / `classification_source` 列）。当 `MIO_ADMIN_ENABLED=true`（或显式 `MIO_PROVIDERS_CATALOG_WHITELIST=true`）时，在单条 `providerStateSQL` 快照读取与准入链路中开启平台白名单总控；并通过 `ImageParameterView`（`contracts.ts`）与 `deriveImageParameterView(route)`（`onelink/router.ts`）在 C 端 `catalogView`（`items[].image.parameters`）中以 `O(1)` 投影管理员配置的生图路由参数边界，同时在 `service.ts` 的 `listImageModels` 复用派生逻辑。
+   - `src/providers/` 持有平台模型主表、协议路由与路由修订。chat、image 和 video 由平台上架状态与启用路由驱动。C 端目录和对话生图工具复用同一生图规格投影。
    - `src/admin/`：持有管理员账号与会话（`mio_admin_accounts`、`mio_admin_sessions`）、动态协议快捷模板（`mio_admin_route_templates`、`mio_admin_seed_history`）、上游探测缓存与忽略名单（`mio_admin_catalog_models`、`mio_admin_ignored_models`）、加密探测凭据（`mio_admin_probe_configs`）、全局运行时配置（`mio_admin_global_settings`）及操作审计（`mio_admin_audit_logs`）。
    - `src/integrations/redis.ts` 与 `src/integrations/rabbitmq-monitor.ts`：分别提供物理隔离于业务主连接的 Redis 只读探针 `probeRedisMetrics` 与 RabbitMQ Management HTTP 只读探针 `probeRabbitmqMetrics`。
 2. **独立管理前端（同级 `mio-admin-web` 工程）**：
@@ -14,13 +14,12 @@
 
 ## 2. 数据库结构与关键不变量
 
-### 2.1 平台模型主表与白名单总控（`MIO_PROVIDERS_DATABASE_URL`）
+### 2.1 平台模型主表与上架门控（`MIO_PROVIDERS_DATABASE_URL`）
 
-- **`mio_provider_catalog_models`**（主键 `(provider_type, raw_model_id)`，C collation）：
-  - 字段：`display_label`、`vendor_label`、`category`、`description`、`supplier_metadata`、`user_visible`、`allow_undiscovered`、`call_notes`、`origin_source`（`onelink-import | admin-manual | route-import`）、`updated_by`、`created_at`、`updated_at`。
-  - **白名单总控语义与单一写入面**：开启 `catalogWhitelist` 时，普通用户调用 `GET /api/v1/providers/onelink/models`、`selectChat`、`snapshotImage`、`listImageModels` 或 `PATCH /models` 时，若该型号不在 `mio_provider_catalog_models` 中或 `user_visible = false`，列表直接过滤剔除、调用直接返回 `409 MODEL_HIDDEN`。管理员通过 `PATCH /api/v1/admin/models` 统一维护模型元数据与可见性/补录策略（已退役 `PUT /api/v1/admin/models/policy`；`GET /api/v1/admin/models` 继续返回由 `mio_provider_catalog_models` 派生的嵌套 `policy` 视图字段，历史 `mio_admin_audit_logs` 中的 `model.policy.upsert` 记录继续保留有效）；在后台删除某模型时，同步级联删除其 `mio_provider_model_routes`（写入 `action = 'delete'`、`after_route = NULL` 的修订快照），普通用户侧即时不可见且不可调用。
-  - **纯读单语句不变量**：`ProviderStore.state()` 保持单条 `SELECT c.*, ...` MVCC 只读语句；`allow_undiscovered = true AND user_visible = true` 的隐藏补录型号仅在写事务（后台创建/编辑/导入模型、用户完成目录刷新或启用配置）中幂等物化至 `mio_provider_models`。
-  - **C 端生图参数边界投影与工具契约隔离**：`catalogView`（`GET /api/v1/providers/onelink/models`）在既有单次查询内存映射内为每个型号输出 `image.parameters`：`imageRoute?.asyncReady` 为真时调用 `deriveImageParameterView(imageRoute.route)` 返回完整 20 字段 `ImageParameterView`（含防御性数组拷贝），纯对话型号与未就绪 `ADAPTER_PENDING` 路由返回 `null`；原有 `deriveImageCapabilityMetadata` 与落库 `capability_metadata` JSONB 保持不变。`ProviderService.listImageModels` 复用 `deriveImageParameterView` 与平台 `display_label` 名称回退，但显式仅投影 `ConversationImageModelSummary` 的 19 个字段，严格满足对话生图工具 `list_image_models` 输出 schema 的 `additionalProperties: false` 约束。
+- `mio_provider_catalog_models` 以 `(provider_type, raw_model_id)` 为主键，raw ID 使用 C collation。每项持有唯一平台 UUID `model_key`、展示数据、来源与 `user_visible`。
+- 管理员手动创建和 OneLink 导入默认下架。上架与最后一条路由停用、删除使用相同目录行锁和事务判断。路由导入新登记条目的可见状态取决于本批是否有启用路由；已有目录由管理员控制。删除模型时级联删除路由并保存修订和审计。
+- `ProviderStore.catalogState()` 使用单条 MVCC 只读语句读取平台目录以及本人的可选配置、偏好、实测和展示覆盖。新账号无需配置 Key 即可浏览已上架模型，保存启用 Key 后由路由和偏好决定 chat、image、video 的准入。语音使用本人当前成功发现快照。
+- `catalogView` 按生效生图路由派生 `items[].image.parameters`。对话工具 `list_image_models` 从同一模型投影保留既有 19 字段。
 
 ### 2.2 动态协议快捷模板与新库一次性种子（`MIO_PROVIDERS_DATABASE_URL`）
 
@@ -31,7 +30,7 @@
 ### 2.3 OneLink 预览导入与忽略记忆
 
 - `POST /api/v1/admin/onelink/discover` 使用内存临时 Key 或加密保存的探测 Key 拉取上游 `/v1/models`，仅刷新候选快照缓存 `mio_admin_catalog_models` 并对照 `mio_provider_catalog_models` 与 `mio_admin_ignored_models` 返回每项的 `importState`（`new | existing | ignored`），**不自动向平台模型主表插入未确认模型**。
-- 管理员在前端勾选所需型号后调用 `POST /api/v1/admin/models/import` 正式入库；删除模型时若勾选 `ignoreFutureImports: true`，该 ID 记入 `mio_admin_ignored_models`，后续重新探测时自动归入 `ignored` 分组且默认不勾选。
+- 管理员在前端勾选所需型号后调用 `POST /api/v1/admin/models/import` 入库，已存在 ID 保留人工配置。删除模型时若勾选 `ignoreFutureImports: true`，该 ID 记入 `mio_admin_ignored_models`，后续重新探测时自动归入 `ignored` 分组且默认不勾选。
 
 ### 2.4 全局配置热更新与边界隔离（`admin-global-settings`）
 

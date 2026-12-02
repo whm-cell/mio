@@ -1,6 +1,6 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { AudioOperation } from '../audio/contracts.ts';
-import { findModel, membershipError } from './catalog.ts';
+import { findModel, voiceMembershipError } from './catalog.ts';
 import { ProviderError } from './contracts.ts';
 import type { ModelRecord, PlatformRouteRecord } from './contracts.ts';
 import { AUDIO_ROUTES, resolveAudioRoute } from './onelink/audio.ts';
@@ -31,9 +31,9 @@ export function resolveProviderAudioRoute(
   whitelist: boolean,
 ) {
   if (
-    membershipError(state, model, whitelist, false) ||
+    voiceMembershipError(state, model, state.catalog_models[0], whitelist) ||
     state.preferences.some(
-      (p) => p.model_key === model.model_key && p.usage === 'voice' && !p.enabled,
+      (p) => p.raw_model_id === model.raw_model_id && p.usage === 'voice' && !p.enabled,
     )
   )
     return undefined;
@@ -50,11 +50,11 @@ export function selectAudioModel(
   whitelist: boolean,
 ) {
   const model = findModel(state.models, ref);
-  const reason = membershipError(state, model, whitelist, false);
+  const reason = voiceMembershipError(state, model, state.catalog_models[0], whitelist);
   if (reason) throw new ProviderError(HTTP_STATUS.CONFLICT, reason);
   if (
     state.preferences.some(
-      (p) => p.model_key === model!.model_key && p.usage === 'voice' && !p.enabled,
+      (p) => p.raw_model_id === model!.raw_model_id && p.usage === 'voice' && !p.enabled,
     )
   )
     throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_DISABLED');

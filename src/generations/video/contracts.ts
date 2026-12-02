@@ -442,8 +442,7 @@ export function decodeVideoCreateRequest(
     typeof value.requestId !== 'string' ||
     !isUuidV4(value.requestId) ||
     typeof value.modelRef !== 'string' ||
-    !value.modelRef.startsWith('onelink:model:') ||
-    value.modelRef.length > 300 ||
+    !isVideoModelRef(value.modelRef) ||
     typeof value.expectedCapabilitiesVersion !== 'string' ||
     !value.expectedCapabilitiesVersion ||
     value.expectedCapabilitiesVersion.length > 200
@@ -455,6 +454,17 @@ export function decodeVideoCreateRequest(
     expectedCapabilitiesVersion: value.expectedCapabilitiesVersion,
     parameters: decodeParameters(value.parameters, certified),
   };
+}
+
+export function isVideoModelRef(ref: string) {
+  return (
+    ref.length <= 300 &&
+    (/^onelink:model:[a-z0-9-]{1,256}$/.test(ref) ||
+      (ref.startsWith('onelink:video:') &&
+        ref.length > 'onelink:video:'.length &&
+        ref.isWellFormed() &&
+        !ref.includes('\0')))
+  );
 }
 
 /** Keep the serialized bytes used before the first persisted video request. */

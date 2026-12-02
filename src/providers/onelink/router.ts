@@ -36,6 +36,7 @@ import type {
   ChatImageBudget,
   PlatformRouteRecord,
   ProviderOperation,
+  RouteRevisionActor,
   VerificationRecord,
   VideoCapabilityMetadata,
   VideoRouteConfig,
@@ -526,6 +527,14 @@ export function validateRouteImportPayload(input: unknown): ValidatedModelRoute[
   });
 }
 
+/** A CLI payload adapter for callers of the configured store. */
+export function bindRouteImport<T>(
+  persist: (entries: readonly ValidatedModelRoute[], actor?: RouteRevisionActor) => Promise<T>,
+) {
+  return async (input: unknown, actor?: RouteRevisionActor) =>
+    persist(validateRouteImportPayload(input), actor);
+}
+
 function canonicalSort(value: unknown): unknown {
   if (Array.isArray(value)) return value.map((item) => canonicalSort(item));
   if (!value || typeof value !== 'object') return value;
@@ -807,7 +816,7 @@ export function resolveVerificationView(options: {
   operation: ProviderOperation;
   declarationVersion: number;
   profile: string;
-  credentialVersion: number;
+  credentialVersion: number | null;
   catalogVersion: number | null;
 }) {
   const row = options.verification;
@@ -824,10 +833,10 @@ export function resolveVerificationView(options: {
     row.verification_status === 'verified' &&
     row.declaration_version === options.declarationVersion &&
     row.driver === options.profile &&
-    options.catalogVersion !== null &&
     isPlainObject(tuple) &&
     tuple.credentialVersion === options.credentialVersion &&
-    tuple.catalogVersion === options.catalogVersion &&
+    (!options.operation.startsWith('audio.') ||
+      (options.catalogVersion !== null && tuple.catalogVersion === options.catalogVersion)) &&
     tuple.adaptationVersion === options.declarationVersion &&
     tuple.operation === options.operation &&
     tuple.profile === options.profile;

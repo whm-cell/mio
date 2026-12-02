@@ -204,14 +204,16 @@ it('keeps owner snapshots across interleaved streams, rotation/disable, cancel, 
   const heldB = held.find((value) => value.authorization === 'Bearer synthetic-profile-owner-1')!;
   expect(JSON.stringify(heldA.body.messages)).toContain('remember context');
   expect(JSON.stringify(heldB.body.messages)).not.toContain('remember context');
-  expect(
-    (
-      await call('/api/v1/providers/onelink/credential', 'PUT', {
-        apiKey: 'synthetic-profile-rotated',
-        expectedRevision: await revision(),
-      })
-    ).status,
-  ).toBe(200);
+  const rotated = await call('/api/v1/providers/onelink/credential', 'PUT', {
+    apiKey: 'synthetic-profile-rotated',
+    expectedRevision: await revision(),
+  });
+  expect(rotated.status).toBe(200);
+  expect(await rotated.json()).toMatchObject({
+    credentialVersion: 2,
+    credentialAuthState: 'unchecked',
+    catalog: { current: false },
+  });
   expect(
     (
       await call(
@@ -242,13 +244,14 @@ it('keeps owner snapshots across interleaved streams, rotation/disable, cancel, 
   expect(bReceipt.status).toBe(200);
   expect((await send(b, 'new-disabled', 'new', 1)).status).toBe(409);
   expect((await send(b, 'holding-b', 'HOLD', 1)).status).toBe(202);
-  expect((await send(a, 'rotated', 'continue')).status).toBe(409);
-  await refresh();
   expect((await send(a, 'rotated', 'continue')).status).toBe(202);
   expect(await terminal(a, 'rotated')).toBe('completed');
-  expect((await runtime.onelinkRequests()).at(-1)!.authorization).toBe(
-    'Bearer synthetic-profile-rotated',
-  );
+  expect(
+    (await runtime.onelinkRequests()).slice(count + 3).map((item) => item.authorization),
+  ).toEqual(['Bearer synthetic-profile-rotated']);
+  await refresh();
+  expect((await send(a, 'rotated', 'continue')).status).toBe(202);
+  expect((await runtime.onelinkRequests()).length).toBe(count + 4);
   const stored = (
     await observer.query<{
       model_binding: Record<string, unknown>;
@@ -673,7 +676,11 @@ it('freezes accepted credentials through a pause after prepare and before actual
   ).toBe(200);
   expect(
     await (await call('/api/v1/providers/onelink', 'GET', undefined, owner)).json(),
-  ).toMatchObject({ credentialVersion: 3 });
+  ).toMatchObject({
+    credentialVersion: 3,
+    credentialAuthState: 'unchecked',
+    catalog: { current: false },
+  });
   await runtime.releaseOnelink();
   expect(await terminal(id, 'prepared', 8000, owner)).toBe('completed');
   expect((await runtime.onelinkRequests()).at(-1)!.authorization).toBe(
@@ -686,13 +693,15 @@ it('freezes accepted credentials through a pause after prepare and before actual
     )
   ).rows[0]!;
   expect(stored.model_binding.credentialVersion).toBe(2);
-  expect((await send(id, 'after-prepare', 'fresh input', owner)).status).toBe(409);
-  await refresh(owner);
   expect((await send(id, 'after-prepare', 'fresh input', owner)).status).toBe(202);
   expect(await terminal(id, 'after-prepare', 8000, owner)).toBe('completed');
-  expect((await runtime.onelinkRequests()).at(-1)!.authorization).toBe(
+  expect((await runtime.onelinkRequests()).slice(count).map((item) => item.authorization)).toEqual([
+    'Bearer synthetic-profile-rotated',
     'Bearer synthetic-after-prepare',
-  );
+  ]);
+  await refresh(owner);
+  expect((await send(id, 'after-prepare', 'fresh input', owner)).status).toBe(202);
+  expect((await runtime.onelinkRequests()).length).toBe(count + 2);
 });
 
 it('discovers new exact IDs after startup and reuses declared protocols through the packed user flow', async () => {
@@ -734,38 +743,35 @@ it('discovers new exact IDs after startup and reuses declared protocols through 
         unavailableReason: string;
       }[];
     };
-    const additions = discovered.items.filter((item) => item.modelId.endsWith(suffix));
-    expect(additions).toHaveLength(4);
-    expect(new Set(additions.map((item) => item.modelKey)).size).toBe(4);
-    for (const item of additions) {
-      expect(item).toMatchObject({
-        category: null,
-        adaptation: null,
-        unavailableReason: 'ADAPTER_PENDING',
+    expect(discovered.items.filter((item) => item.modelId.endsWith(suffix))).toEqual([]);
+    for (const rawId of [...variants.map((item) => item.id), pendingId, `absent-${suffix}`]) {
+      const denied = await call('/api/v1/conversations', 'POST', {
+        modelRef: `onelink:chat:${rawId}`,
       });
-      const denied = await call('/api/v1/conversations', 'POST', { modelRef: item.modelRef });
       expect(denied.status).toBe(409);
-      expect(await denied.json()).toMatchObject({ error: { code: 'ADAPTER_PENDING' } });
+      expect(await denied.json()).toMatchObject({ error: { code: 'MODEL_HIDDEN' } });
     }
-    const absent = await call('/api/v1/conversations', 'POST', {
-      modelRef: `onelink:chat:absent-${suffix}`,
-    });
-    expect(absent.status).toBe(409);
-    expect(await absent.json()).toMatchObject({ error: { code: 'MODEL_NOT_FOUND' } });
     expect((await runtime.onelinkRequests()).length).toBe(count);
+    for (const variant of variants)
+      await importDeclaration(
+        declarationEnv,
+        owners[0]!,
+        await revision(),
+        `onelink:chat:${variant.id}`,
+        variant.profile,
+      );
+    const catalog = (await (
+      await call('/api/v1/providers/onelink/models')
+    ).json()) as typeof discovered;
+    const additions = catalog.items.filter((item) => item.modelId.endsWith(suffix));
+    expect(additions).toHaveLength(3);
+    expect(new Set(additions.map((item) => item.modelKey)).size).toBe(3);
     const state = (await (await call('/api/v1/providers/onelink')).json()) as {
       credentialVersion: number;
       catalog: { version: number };
     };
     for (const variant of variants) {
       const model = additions.find((item) => item.modelId === variant.id)!;
-      await importDeclaration(
-        declarationEnv,
-        owners[0]!,
-        await revision(),
-        model.modelRef,
-        variant.profile,
-      );
       const id = await create(0, model.modelRef);
       const before = (await runtime.onelinkRequests()).length;
       for (const requestId of ['extension-first', 'extension-second']) {
@@ -804,10 +810,7 @@ it('discovers new exact IDs after startup and reuses declared protocols through 
         modelRef: model.modelRef,
         modelKey: model.modelKey,
       });
-    expect(after.items.find((item) => item.modelId === pendingId)).toMatchObject({
-      adaptation: null,
-      unavailableReason: 'ADAPTER_PENDING',
-    });
+    expect(after.items.find((item) => item.modelId === pendingId)).toBeUndefined();
   } finally {
     await runtime.setOnelinkCatalog(originalIds);
     await refresh();
@@ -833,15 +836,20 @@ it('settles a real stream idle deadline without reposting the paid request', asy
   expect((await runtime.onelinkRequests()).length).toBe(count + 1);
 }, 45_000);
 
-it('keeps receipts/history readable after an empty directory and restart, refusing fresh or unbound inputs without billing', async () => {
+it('keeps history and routed chat usable after an empty discovery and blocks fresh inputs on platform hide', async () => {
   const id = await create();
   const unbound = await create();
   await observer.query('UPDATE mio_conversations SET model_binding=NULL WHERE id=$1', [unbound]);
   expect((await send(id, 'before-removal', 'remember before removal')).status).toBe(202);
   expect(await terminal(id, 'before-removal')).toBe('completed');
-  const count = (await runtime.onelinkRequests()).length;
   await runtime.setOnelinkCatalog([]);
   await refresh();
+  expect((await send(id, 'after-empty-discovery', 'still admitted')).status).toBe(202);
+  expect(await terminal(id, 'after-empty-discovery')).toBe('completed');
+  await observer.query(
+    "UPDATE mio_provider_catalog_models SET user_visible=false WHERE raw_model_id='deepseek-v4.1-flash'",
+  );
+  const count = (await runtime.onelinkRequests()).length;
   for (const restart of [false, true]) {
     if (restart) {
       await runtime.stop();
@@ -851,7 +859,7 @@ it('keeps receipts/history readable after an empty directory and restart, refusi
     expect((await send(id, 'before-removal', 'different')).status).toBe(409);
     const fresh = await send(id, 'after-removal', 'no new bill');
     expect(fresh.status).toBe(409);
-    expect(await fresh.json()).toMatchObject({ error: { code: 'MODEL_REMOVED' } });
+    expect(await fresh.json()).toMatchObject({ error: { code: 'MODEL_HIDDEN' } });
     expect((await call('/api/v1/conversations', 'POST', {})).status).toBe(409);
     expect(
       (await call(`/api/v1/conversations/${unbound}/model`, 'PUT', { modelRef: ref })).status,

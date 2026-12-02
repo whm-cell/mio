@@ -7,7 +7,12 @@ import {
   providerOperationCheck,
   upgradeProviderOperationSQL,
 } from './operation-schema.ts';
-import { legacyProviderUpgradeSQL } from './schema-migration.ts';
+import {
+  legacyProviderUpgradeSQL,
+  providerCatalogUpgradeSQL,
+  providerModelKeysCheckSQL,
+  providerModelKeysUpgradeSQL,
+} from './schema-migration.ts';
 export { providerReferencesSQL } from './schema-migration.ts';
 
 /** Explicit migration only. Startup runs the read-only check below. */
@@ -267,8 +272,8 @@ BEGIN
   END LOOP;
 END $$;
 CREATE TABLE IF NOT EXISTS mio_provider_model_verifications (
-  provider_id uuid NOT NULL,
-  model_key uuid NOT NULL,
+  provider_id uuid NOT NULL REFERENCES mio_provider_configs(id),
+  raw_model_id text COLLATE "C" NOT NULL,
   operation text NOT NULL
     CHECK (${providerOperationCheck}),
   declaration_version integer NOT NULL
@@ -280,8 +285,7 @@ CREATE TABLE IF NOT EXISTS mio_provider_model_verifications (
   verified_at timestamptz,
   verification_evidence text,
   tested_tuple jsonb,
-  PRIMARY KEY (provider_id, model_key, operation),
-  FOREIGN KEY (provider_id, model_key) REFERENCES mio_provider_models(provider_id, model_key)
+  PRIMARY KEY (provider_id, raw_model_id, operation)
 );
 ${upgradeProviderOperationSQL('mio_provider_model_routes')}
 ${upgradeProviderOperationSQL('mio_provider_model_verifications')}
@@ -292,58 +296,20 @@ DO $$ BEGIN
     ALTER TABLE mio_provider_model_verifications DROP COLUMN IF EXISTS adaptation_origin;
   END IF;
 END $$;
-DO $$ BEGIN
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_constraint WHERE conrelid = 'mio_provider_model_routes'::regclass AND contype = 'p'
-  ) THEN
-    ALTER TABLE mio_provider_model_routes ADD PRIMARY KEY (provider_type, raw_model_id, operation);
-  END IF;
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_constraint WHERE conrelid = 'mio_provider_model_verifications'::regclass AND contype = 'p'
-  ) THEN
-    ALTER TABLE mio_provider_model_verifications ADD PRIMARY KEY (provider_id, model_key, operation);
-  END IF;
-  IF to_regclass('mio_provider_model_adaptations') IS NOT NULL THEN
-    INSERT INTO mio_provider_model_verifications (
-      provider_id, model_key, operation, declaration_version, driver,
-      verification_status, verified_at, verification_evidence, tested_tuple
-    )
-    SELECT
-      a.provider_id, a.model_key, a.operation, a.declaration_version, a.profile,
-      'verified', a.verified_at, a.verification_evidence,
-      CASE
-        WHEN jsonb_typeof(a.tested_tuple) = 'object'
-        THEN a.tested_tuple - 'adaptationOrigin'
-        ELSE a.tested_tuple
-      END
-    FROM mio_provider_model_adaptations a
-    JOIN mio_provider_models m
-      ON m.provider_id = a.provider_id AND m.model_key = a.model_key
-    JOIN mio_provider_configs c
-      ON c.id = a.provider_id
-    JOIN mio_provider_model_routes r
-      ON r.provider_type = c.provider_type
-     AND r.raw_model_id = m.raw_model_id COLLATE "C"
-     AND r.operation = a.operation
-     AND r.driver = a.profile
-     AND r.enabled = true
-    WHERE a.verification_status = 'verified'
-    ON CONFLICT (provider_id, model_key, operation) DO NOTHING;
-    DROP TABLE mio_provider_model_adaptations;
-  END IF;
-END $$;
 ${legacyProviderUpgradeSQL}
 CREATE TABLE IF NOT EXISTS mio_provider_model_preferences (
-  provider_id uuid NOT NULL, model_key uuid NOT NULL, model_ref text,
+  provider_id uuid NOT NULL REFERENCES mio_provider_configs(id),
+  raw_model_id text COLLATE "C" NOT NULL, model_ref text,
   usage text NOT NULL CHECK(usage IN ('chat','image','video','voice','music')),
   enabled boolean NOT NULL, is_default boolean NOT NULL,
   updated_at timestamptz NOT NULL DEFAULT now(),
-  PRIMARY KEY(provider_id,model_key,usage),
-  FOREIGN KEY(provider_id,model_key) REFERENCES mio_provider_models(provider_id,model_key)
+  PRIMARY KEY(provider_id,raw_model_id,usage)
 );
+${providerModelKeysUpgradeSQL}
 CREATE UNIQUE INDEX IF NOT EXISTS mio_provider_usage_default
   ON mio_provider_model_preferences(provider_id,usage) WHERE is_default;
 CREATE TABLE IF NOT EXISTS mio_provider_catalog_models (
+  model_key uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
   provider_type text NOT NULL DEFAULT 'onelink'
     CHECK (provider_type = 'onelink'),
   raw_model_id text COLLATE "C" NOT NULL
@@ -358,8 +324,7 @@ CREATE TABLE IF NOT EXISTS mio_provider_catalog_models (
     CHECK (description IS NULL OR char_length(description) <= 1000),
   supplier_metadata jsonb NOT NULL DEFAULT '{}'::jsonb
     CHECK (jsonb_typeof(supplier_metadata) = 'object'),
-  user_visible boolean NOT NULL DEFAULT true,
-  allow_undiscovered boolean NOT NULL DEFAULT false,
+  user_visible boolean NOT NULL DEFAULT false,
   call_notes text
     CHECK (call_notes IS NULL OR char_length(call_notes) <= 2000),
   origin_source text NOT NULL DEFAULT 'admin-manual'
@@ -459,25 +424,8 @@ BEGIN
       EXECUTE format('ALTER TABLE mio_provider_model_route_revisions VALIDATE CONSTRAINT %I',rec.name);
     END IF;
   END LOOP;
-  IF to_regclass('mio_provider_model_policies') IS NOT NULL THEN
-    INSERT INTO mio_provider_catalog_models (
-      provider_type, raw_model_id, display_label, user_visible, allow_undiscovered, call_notes, origin_source, updated_by, created_at, updated_at
-    )
-    SELECT
-      provider_type, raw_model_id, display_label, user_visible, allow_undiscovered, call_notes, 'admin-manual', updated_by, created_at, updated_at
-    FROM mio_provider_model_policies
-    ON CONFLICT (provider_type, raw_model_id) DO NOTHING;
-    DROP TABLE mio_provider_model_policies;
-  END IF;
-  INSERT INTO mio_provider_catalog_models (
-    provider_type, raw_model_id, vendor_label, category, origin_source, created_at, updated_at
-  )
-  SELECT DISTINCT ON (provider_type, raw_model_id)
-    provider_type, raw_model_id, vendor, classification, 'route-import', created_at, updated_at
-  FROM mio_provider_model_routes
-  ORDER BY provider_type, raw_model_id, updated_at DESC
-  ON CONFLICT (provider_type, raw_model_id) DO NOTHING;
 END $$;
+${providerCatalogUpgradeSQL}
 CREATE INDEX IF NOT EXISTS mio_provider_models_metadata_sample
   ON mio_provider_models(raw_model_id COLLATE "C", last_seen_at DESC NULLS LAST)
   WHERE metadata_source='onelink-v1-models';
@@ -519,16 +467,16 @@ export async function checkProviderSchema(pool: Pick<Pool, 'query'>): Promise<vo
       [25, 25, 25, 25, 25, 25, 25, 25, 25, 3802, 3802, 3802, 3802, 25, 25, 25, 23, 16, 1184, 1184],
     ],
     [
-      'SELECT provider_id,model_key,operation,declaration_version,driver,verification_status,verified_at,verification_evidence,tested_tuple FROM mio_provider_model_verifications LIMIT 0',
-      [2950, 2950, 25, 23, 25, 25, 1184, 25, 3802],
+      'SELECT provider_id,raw_model_id,operation,declaration_version,driver,verification_status,verified_at,verification_evidence,tested_tuple FROM mio_provider_model_verifications LIMIT 0',
+      [2950, 25, 25, 23, 25, 25, 1184, 25, 3802],
     ],
     [
-      'SELECT provider_id,model_key,usage,enabled,is_default,updated_at FROM mio_provider_model_preferences LIMIT 0',
-      [2950, 2950, 25, 16, 16, 1184],
+      'SELECT provider_id,raw_model_id,usage,enabled,is_default,updated_at,model_ref FROM mio_provider_model_preferences LIMIT 0',
+      [2950, 25, 25, 16, 16, 1184, 25],
     ],
     [
-      'SELECT provider_type,raw_model_id,display_label,vendor_label,category,description,supplier_metadata,user_visible,allow_undiscovered,call_notes,origin_source,updated_by,created_at,updated_at FROM mio_provider_catalog_models LIMIT 0',
-      [25, 25, 25, 25, 25, 25, 3802, 16, 16, 25, 25, 25, 1184, 1184],
+      'SELECT model_key,provider_type,raw_model_id,display_label,vendor_label,category,description,supplier_metadata,user_visible,call_notes,origin_source,updated_by,created_at,updated_at FROM mio_provider_catalog_models LIMIT 0',
+      [2950, 25, 25, 25, 25, 25, 25, 3802, 16, 25, 25, 25, 1184, 1184],
     ],
     [
       'SELECT id,provider_type,raw_model_id,operation,declaration_version,action,actor_type,actor_id,actor_name,summary,before_route,after_route,created_at FROM mio_provider_model_route_revisions LIMIT 0',
@@ -586,7 +534,8 @@ export async function checkProviderSchema(pool: Pick<Pool, 'query'>): Promise<vo
   }
   for (const [table, pkColumns] of [
     ['mio_provider_model_routes', ['provider_type', 'raw_model_id', 'operation']],
-    ['mio_provider_model_verifications', ['provider_id', 'model_key', 'operation']],
+    ['mio_provider_model_verifications', ['provider_id', 'raw_model_id', 'operation']],
+    ['mio_provider_model_preferences', ['provider_id', 'raw_model_id', 'usage']],
     ['mio_provider_catalog_models', ['provider_type', 'raw_model_id']],
     ['mio_provider_model_route_revisions', ['id']],
     ['mio_provider_voice_catalogs', ['provider_id']],
@@ -602,7 +551,8 @@ export async function checkProviderSchema(pool: Pick<Pool, 'query'>): Promise<vo
     }>(
       `SELECT i.indisunique AS unique,i.indisvalid AS valid,i.indisready AS ready,
          ARRAY(SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY k(num,position)
-           JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.num ORDER BY k.position) AS columns
+           JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.num
+           WHERE k.position<=i.indnkeyatts ORDER BY k.position) AS columns
        FROM pg_index i WHERE i.indrelid=$1::regclass AND i.indisprimary`,
       [table],
     );
@@ -615,6 +565,11 @@ export async function checkProviderSchema(pool: Pick<Pool, 'query'>): Promise<vo
     )
       throw new Error(`PROVIDER_SCHEMA: primary key required on ${table}`);
   }
+  const keys = await pool.query<{ keys_valid: boolean; catalog_valid: boolean }>(
+    providerModelKeysCheckSQL,
+  );
+  if (!keys.rows[0]!.keys_valid || !keys.rows[0]!.catalog_valid)
+    throw new Error('PROVIDER_SCHEMA: model key and catalog constraints required');
   const index = await pool.query<{
     unique: boolean;
     valid: boolean;
@@ -625,7 +580,8 @@ export async function checkProviderSchema(pool: Pick<Pool, 'query'>): Promise<vo
   }>(`
     SELECT i.indisunique AS unique,i.indisvalid AS valid,i.indisready AS ready,
       ARRAY(SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY k(num,position)
-        JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.num ORDER BY k.position) AS columns,
+        JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.num
+           WHERE k.position<=i.indnkeyatts ORDER BY k.position) AS columns,
       pg_get_expr(i.indpred,i.indrelid) AS predicate,i.indexprs IS NULL AS plain
     FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid JOIN pg_namespace n ON n.oid=c.relnamespace
     WHERE c.relname='mio_provider_usage_default' AND n.nspname=current_schema()

@@ -126,6 +126,21 @@ it('enforces route and verification primary keys and active schema columns uncon
     await expect(checkProviderSchema(pool)).resolves.toBeUndefined();
   }));
 
+it('checks actual preference primary key columns separately from included columns', async () =>
+  databaseTest(async (pool) => {
+    await pool.query(providerSchemaSQL);
+    await pool.query(`ALTER TABLE mio_provider_model_preferences
+      DROP CONSTRAINT mio_provider_model_preferences_pkey,
+      ADD PRIMARY KEY(provider_id,raw_model_id) INCLUDE(usage)`);
+    await expect(checkProviderSchema(pool)).rejects.toThrow(
+      'primary key required on mio_provider_model_preferences',
+    );
+    await pool.query(`ALTER TABLE mio_provider_model_preferences
+      DROP CONSTRAINT mio_provider_model_preferences_pkey,
+      ADD PRIMARY KEY(provider_id,raw_model_id,usage) INCLUDE(updated_at)`);
+    await expect(checkProviderSchema(pool)).resolves.toBeUndefined();
+  }));
+
 it('upgrades valid success/empty success, failed and rotated observations without a static seed; reruns preserve identity', async () =>
   databaseTest(async (pool) => {
     await pool.query(legacyProviderSchemaSQL);
@@ -188,11 +203,33 @@ it('upgrades valid success/empty success, failed and rotated observations withou
       0,
     );
     const prefs = (await pool.query('SELECT * FROM mio_provider_model_preferences')).rows;
+    expect(prefs).toHaveLength(4);
+    expect(prefs.find((row) => row.model_ref === 'unparseable-original-reference')).toMatchObject({
+      usage: 'video',
+      raw_model_id: `\u0001${models.find((row) => row.legacy_ref).model_key}`,
+      enabled: true,
+      is_default: true,
+    });
+    await pool.query(
+      "INSERT INTO mio_provider_models(provider_id,raw_model_id) VALUES($1,'unparseable-original-reference')",
+      [valid],
+    );
+    expect(
+      (
+        await pool.query(
+          `SELECT 1 FROM mio_provider_models m JOIN mio_provider_model_preferences p
+       USING (provider_id,raw_model_id) WHERE m.raw_model_id='unparseable-original-reference'`,
+        )
+      ).rowCount,
+    ).toBe(0);
+    await pool.query(
+      "DELETE FROM mio_provider_models WHERE raw_model_id='unparseable-original-reference'",
+    );
     expect(
       new Set(
         prefs
           .filter((row) => ['chat', 'image'].includes(row.usage) && row.is_default)
-          .map((row) => row.model_key),
+          .map((row) => row.raw_model_id),
       ).size,
     ).toBe(1);
     await pool.query(providerSchemaSQL);
@@ -202,7 +239,7 @@ it('upgrades valid success/empty success, failed and rotated observations withou
     await checkProviderSchema(pool);
   }));
 
-it('rolls back a failed upgrade entirely and rejects cross-configuration references/default conflicts', async () =>
+it('rolls back a failed upgrade entirely and rejects missing configurations/default conflicts', async () =>
   databaseTest(async (pool) => {
     await pool.query(legacyProviderSchemaSQL);
     const id = await seed(pool, success(['new-id']));
@@ -223,14 +260,12 @@ it('rolls back a failed upgrade entirely and rejects cross-configuration referen
       "DELETE FROM mio_provider_model_preferences WHERE model_ref='onelink:image:new-id'",
     );
     await pool.query(providerSchemaSQL);
-    const other = await seed(pool, null);
-    const model = (await pool.query('SELECT model_key FROM mio_provider_models')).rows[0]
-      .model_key as string;
+    const other = randomUUID();
     await expect(
       pool.query(
-        `INSERT INTO mio_provider_model_preferences(provider_id,model_key,usage,enabled,is_default)
-    VALUES($1,$2,'chat',true,true)`,
-        [other, model],
+        `INSERT INTO mio_provider_model_preferences(provider_id,raw_model_id,usage,enabled,is_default)
+    VALUES($1,'new-id','chat',true,true)`,
+        [other],
       ),
     ).rejects.toThrow();
     await pool.query('UPDATE mio_provider_model_preferences SET is_default=true');
@@ -239,9 +274,146 @@ it('rolls back a failed upgrade entirely and rejects cross-configuration referen
       [id],
     );
     await expect(
-      pool.query(`INSERT INTO mio_provider_model_preferences(provider_id,model_key,usage,enabled,is_default)
-    SELECT provider_id,model_key,'chat',true,true FROM mio_provider_models WHERE raw_model_id='other-history'`),
+      pool.query(`INSERT INTO mio_provider_model_preferences(provider_id,raw_model_id,usage,enabled,is_default)
+    SELECT provider_id,raw_model_id,'chat',true,true FROM mio_provider_models WHERE raw_model_id='other-history'`),
     ).rejects.toThrow();
+  }));
+
+it('migrates pre-v2 platform visibility, stable UUIDs and per-owner model records twice', async () =>
+  databaseTest(async (pool) => {
+    await pool.query(providerSchemaSQL);
+    const owners = [await seed(pool, null), await seed(pool, null)];
+    await pool.query(`
+      ALTER TABLE mio_provider_catalog_models DROP COLUMN model_key,
+        ADD COLUMN allow_undiscovered boolean NOT NULL DEFAULT false, ALTER COLUMN user_visible SET DEFAULT true;
+      INSERT INTO mio_provider_catalog_models(raw_model_id,allow_undiscovered) VALUES('same-ID',true),('no-route',true);
+      ALTER TABLE mio_provider_model_preferences DROP COLUMN raw_model_id,
+        DROP CONSTRAINT mio_provider_model_preferences_provider_id_fkey,
+        ADD COLUMN model_key uuid NOT NULL,
+        ADD PRIMARY KEY(provider_id,model_key,usage),
+        ADD FOREIGN KEY(provider_id,model_key) REFERENCES mio_provider_models(provider_id,model_key);
+      ALTER TABLE mio_provider_model_verifications DROP COLUMN raw_model_id,
+        DROP CONSTRAINT mio_provider_model_verifications_provider_id_fkey,
+        ADD COLUMN model_key uuid NOT NULL,
+        ADD PRIMARY KEY(provider_id,model_key,operation),
+        ADD FOREIGN KEY(provider_id,model_key) REFERENCES mio_provider_models(provider_id,model_key);
+      INSERT INTO mio_provider_model_routes(
+        raw_model_id,operation,vendor,driver,classification,submit_path,source_kind,source,source_version
+      ) VALUES('same-ID','chat','openai','openai-chat','chat','/v1/chat/completions','protocol-reference','legacy-doc','v1');
+    `);
+    const foreignKeys = async () =>
+      (
+        await pool.query<{ key: string }>(
+          `SELECT pg_get_constraintdef(oid) AS key FROM pg_constraint
+         WHERE contype='f' AND conrelid IN (
+           'mio_provider_model_preferences'::regclass,'mio_provider_model_verifications'::regclass
+         )`,
+        )
+      ).rows.map((row) => row.key);
+    expect(await foreignKeys()).toEqual(
+      Array(2).fill(
+        'FOREIGN KEY (provider_id, model_key) REFERENCES mio_provider_models(provider_id, model_key)',
+      ),
+    );
+    await pool.query(
+      "INSERT INTO mio_provider_models(provider_id,raw_model_id) SELECT id,'same-ID' FROM unnest($1::uuid[]) id",
+      [owners],
+    );
+    const personal = (
+      await pool.query(
+        `UPDATE mio_provider_models SET metadata_source='admin-curated-hidden',
+       supplier_metadata='{"object":"model","curated":true,"description":"synthetic"}',
+       display_name='retained override'
+       WHERE provider_id=$1 RETURNING model_key`,
+        [owners[0]],
+      )
+    ).rows[0]!;
+    await pool.query(`
+      INSERT INTO mio_provider_model_preferences(provider_id,model_key,usage,enabled,is_default)
+        SELECT provider_id,model_key,'chat',true,true FROM mio_provider_models;
+      INSERT INTO mio_provider_model_verifications(provider_id,model_key,operation,driver,declaration_version,verification_status,tested_tuple)
+        SELECT provider_id,model_key,'chat','openai-chat',1,'verified','{"credentialVersion":1}' FROM mio_provider_models;
+    `);
+    await expect(checkProviderSchema(pool)).rejects.toThrow();
+    await pool.query(providerSchemaSQL);
+    await checkProviderSchema(pool);
+    expect(await foreignKeys()).toEqual(
+      Array(2).fill('FOREIGN KEY (provider_id) REFERENCES mio_provider_configs(id)'),
+    );
+    const catalogRows = async () =>
+      (await pool.query('SELECT * FROM mio_provider_catalog_models ORDER BY raw_model_id')).rows;
+    const migrated = await catalogRows();
+    expect(migrated).toMatchObject([
+      { raw_model_id: 'no-route', model_key: expect.any(String), user_visible: false },
+      { raw_model_id: 'same-ID', model_key: expect.any(String), user_visible: true },
+    ]);
+    expect(migrated[0]!).not.toHaveProperty('allow_undiscovered');
+    expect(migrated[0]!.model_key).not.toBe(migrated[1]!.model_key);
+    await pool.query(providerSchemaSQL);
+    await checkProviderSchema(pool);
+    expect(await catalogRows()).toEqual(migrated);
+    expect(
+      (
+        await pool.query(
+          'SELECT model_key,metadata_source,supplier_metadata,display_name FROM mio_provider_models WHERE provider_id=$1',
+          [owners[0]],
+        )
+      ).rows,
+    ).toEqual([
+      {
+        model_key: personal.model_key,
+        metadata_source: null,
+        supplier_metadata: {},
+        display_name: 'retained override',
+      },
+    ]);
+    expect(
+      (
+        await pool.query(
+          'SELECT provider_id,raw_model_id,usage,enabled,is_default FROM mio_provider_model_preferences',
+        )
+      ).rows,
+    ).toEqual(
+      expect.arrayContaining(
+        owners.map((provider_id) => ({
+          provider_id,
+          raw_model_id: 'same-ID',
+          usage: 'chat',
+          enabled: true,
+          is_default: true,
+        })),
+      ),
+    );
+    expect(
+      (
+        await pool.query(
+          'SELECT provider_id,raw_model_id,operation,verification_status,tested_tuple FROM mio_provider_model_verifications',
+        )
+      ).rows,
+    ).toEqual(
+      expect.arrayContaining(
+        owners.map((provider_id) => ({
+          provider_id,
+          raw_model_id: 'same-ID',
+          operation: 'chat',
+          verification_status: 'verified',
+          tested_tuple: { credentialVersion: 1 },
+        })),
+      ),
+    );
+    await pool.query(
+      "INSERT INTO mio_provider_model_preferences(provider_id,raw_model_id,usage,enabled,is_default) VALUES($1,'no-personal-row','image',true,true)",
+      [owners[0]],
+    );
+    await expect(
+      pool.query(
+        "UPDATE mio_provider_catalog_models SET model_key=(SELECT model_key FROM mio_provider_catalog_models WHERE raw_model_id='same-ID') WHERE raw_model_id='no-route'",
+      ),
+    ).rejects.toMatchObject({ code: '23505' });
+    await pool.query(
+      'ALTER TABLE mio_provider_model_preferences DROP CONSTRAINT mio_provider_model_preferences_provider_id_fkey',
+    );
+    await expect(checkProviderSchema(pool)).rejects.toThrow('model key and catalog constraints');
   }));
 
 it('upgrades an existing catalog, retires legacy adaptations/policies tables and classification columns, and checks metadata constraints', async () =>
@@ -251,6 +423,7 @@ it('upgrades an existing catalog, retires legacy adaptations/policies tables and
     await pool.query(`
       ${legacyProviderAdaptationTablesSQL}
       ALTER TABLE mio_provider_model_verifications ADD COLUMN adaptation_origin text DEFAULT 'platform';
+      ALTER TABLE mio_provider_catalog_models ADD COLUMN allow_undiscovered boolean NOT NULL DEFAULT false;
       ALTER TABLE mio_provider_models
         ADD COLUMN classification text,
         ADD COLUMN classification_source text;
@@ -324,7 +497,7 @@ it('upgrades an existing catalog, retires legacy adaptations/policies tables and
 
     const migratedPolicies = (
       await pool.query(
-        `SELECT raw_model_id, display_label, user_visible, allow_undiscovered, call_notes, origin_source, updated_by
+        `SELECT raw_model_id, display_label, user_visible, call_notes, origin_source, updated_by
          FROM mio_provider_catalog_models
          WHERE raw_model_id IN ('legacy-policy-only', 'existing-catalog-model')
          ORDER BY raw_model_id COLLATE "C"`,
@@ -334,8 +507,7 @@ it('upgrades an existing catalog, retires legacy adaptations/policies tables and
       {
         raw_model_id: 'existing-catalog-model',
         display_label: 'Catalog Label',
-        user_visible: true,
-        allow_undiscovered: false,
+        user_visible: false,
         call_notes: 'Catalog Note',
         origin_source: 'onelink-import',
         updated_by: 'admin',
@@ -344,7 +516,6 @@ it('upgrades an existing catalog, retires legacy adaptations/policies tables and
         raw_model_id: 'legacy-policy-only',
         display_label: 'Legacy Policy Label',
         user_visible: false,
-        allow_undiscovered: true,
         call_notes: 'Legacy call note',
         origin_source: 'admin-manual',
         updated_by: 'ops',

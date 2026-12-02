@@ -25,7 +25,7 @@ function currentModelRoute(whitelist: boolean) {
     AND r.request_defaults='{}'::jsonb AND r.output_spec='{}'::jsonb AND r.capability_metadata='{}'::jsonb
     AND COALESCE(cat.user_visible,${!whitelist})
     AND NOT EXISTS(SELECT 1 FROM mio_provider_model_preferences p WHERE p.provider_id=c.id
-      AND p.model_key=m.model_key AND p.usage='voice' AND NOT p.enabled)`;
+      AND p.raw_model_id=m.raw_model_id AND p.usage='voice' AND NOT p.enabled)`;
 }
 
 const routeJoin = `JOIN mio_provider_model_routes r

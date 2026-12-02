@@ -35,7 +35,7 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 输入：`{apiKey,expectedRevision}`。初建 revision=0，否则为当前非负整数且小于 2147483647。Key 非空、最多 4096 字节，无空白、控制字符、`*` 或 `•`，且能由 Node `Headers` 构造 `Authorization: Bearer <apiKey>`。
 
-成功：200 ProviderView；初建 enabled=true、水印 false。轮换递增凭据版本，清空本凭据尝试、auth=unchecked，旧目录和模型留历史，保留偏好/default 目标，须重新成功发现。
+成功：200 ProviderView；初建 enabled=true、水印 false。轮换递增凭据版本，清空最近尝试，将认证状态重置为 unchecked。旧发现保留为历史，旧实测失效，偏好和默认目标保留。chat、image 和 video 按新 Key、平台上架、路由就绪和本人偏好取得资格。voice 须等待新 Key 的成功发现。
 
 错误：400 PROVIDER_KEY_INVALID，409 PROVIDER_REVISION_CONFLICT。
 
@@ -69,11 +69,13 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 身份：当前登录用户。
 
-输入：可选单个 category=chat/image/video/voice/music；只筛供应商/部署声明分类，null 分类不自动进入 chat。
+输入：可选单个 `category=chat|image|video|voice|music`。
 
-成功：200 `{provider,items,defaults}`。`items` 是最近一次当前用户 Key 成功刷新得到的可见成员及符合当前凭据目录资格的平台补录型号（启用平台目录白名单总控时仅保留 `mio_provider_catalog_models` 中已登记且 `user_visible=true` 的型号；未导入、后台已删除或 `user_visible=false` 的型号不返回，直接调用或修改偏好返回 `409 MODEL_HIDDEN`）。items 含稳定 modelRef/modelKey、精确 modelId、`name`、`description`、`nameOverride`、`descriptionOverride`、可空 category/classificationSource、supplierMetadata、membership、credentialVersion/catalogVersion、firstSeenAt/lastSeenAt、legacyRef、discovered、`curated`、`callNotes`、adaptation、preferences、chat 的 enabled/isDefault/runnable/unavailableReason。`name` 使用用户覆盖，否则依次回退平台 `displayLabel` 与精确 modelId；历史不可解析项可为 null。`description` 使用用户覆盖，否则依次回退平台 `description`、供应商字符串描述或平台标签，均缺失为 null。两个 Override 字段为可空的实际用户覆盖，可区分回退；空字符串是实际覆盖。modelRef 为 `onelink:model:<UUID>`。discovered 只表示当前 `/v1/models` 成功成员，平台手动补录未发现型号 `discovered=false` 且 `curated=true`。
+成功：200 `{provider,items,defaults}`。chat、image、video 条目来自可见的平台模型及该用途的启用路由。没有 Key 时 `provider=null`，仍返回平台模型，适用用途的 `runnable=false`，`unavailableReason='PROVIDER_NOT_CONFIGURED'`。保存并启用未被拒绝的 Key 后，有就绪路由且未被本人偏好禁用即具备本地资格。个人发现与此资格独立。
 
-adaptation 为 null 或 `{operation,vendor,profile,implementation:'implemented',declarationVersion,sourceKind,source,sourceVersion,metadata,verification}`（`vendor` 为上游原厂标识，`profile` 为服务端已实现协议驱动名，`declarationVersion` 为当前生效平台路由声明版本），按 `平台原厂路由（mio_provider_model_routes） -> ADAPTER_PENDING` 单轨返回当前已存在成员的生效适配；`sourceKind` 只能是 `protocol-reference`（协议/文档依据）或 `runtime-observation`（对应模型和操作的实际运行观察），只影响已存在成员的适配与分类回退，绝不向用户目录注入未发现成员；catalog membership、旧快照和静态模型清单不能作为适配来源。`verification` 含每用户独立计算的 `status`（仅 `'unverified'` 或 `'verified'`，跨用户完全隔离）及 `at/evidence/testedTuple`。未命中有效路由或驱动未实现时返回 `ADAPTER_PENDING`。每个 preference 含 usage/enabled/isDefault/effectiveDefault。defaults 按用途返回目标、effective 和 unavailableReason；失效不会自动改目标。runnable 表示本地资格，不保证上游实时可用或解密成功。
+平台条目使用各账号共享的 `modelRef=onelink:model:<catalog.model_key>` 与 `modelKey`，`modelId` 为精确 raw ID。条目含 `name`、`description`、二者的可空用户覆盖、分类、分类来源、供应商元数据、发现成员状态与版本、历史引用及调用备注。名称优先使用本人覆盖，再取平台展示名或 raw ID。描述优先使用本人覆盖，再取平台描述、供应商字符串描述或平台展示名。空字符串是实际覆盖。`discovered` 仅表示当前 Key 最近一次成功发现命中该型号，`curated` 固定为 `false`。没有个人行时 `membership='historical'`，个人发现版本与时间为空。
+
+`adaptation` 包含当前路由的操作、厂商、驱动、实现状态、声明版本、来源、能力元数据和本人 `verification`（状态及 `at/evidence/testedTuple`）。路由就绪时使用部署声明的能力。本人偏好项包含 `usage/enabled/isDefault/effectiveDefault`。defaults 为各用途返回目标、有效性和错误码；失效仍保留目标。顶层 `runnable`、`enabled`、`protocol` 和 `isDefault` 表示 chat；图片和视频分别查看 `image` 和 `video`。
 
 chat `adaptation.metadata.inputModalities` 是部署声明的输入类型，缺省为纯文本；只有明确包含 `text` 和 `image` 才允许对话图片。可选图片预算及缺省值见[供应商规范](../providers.md)。现有 chat `verification.status` 不区分文本和视觉，文本成功不能作为视觉调用证据。
 
@@ -85,16 +87,16 @@ chat `adaptation.metadata.inputModalities` 是部署声明的输入类型，缺�
 
 错误：400 QUERY_INVALID；其余见共同约定。
 
-副作用：一条 SQL 一致读取本人目录/配置/受成员门控的平台路由/本人验证与偏好，不解密、不联网，不返回用户目录并集或静态名单。
+副作用：一条只读 SQL 一致读取平台目录和路由，以及当前用户的可选配置、偏好、实测、展示覆盖和发现状态。查询不解密或访问供应商。
 
 ## PATCH /api/v1/providers/onelink/models
 
 身份：当前登录用户。
 
-输入：`{modelRef,expectedRevision,name?,description?,usage?,enabled?,isDefault?}`，至少一个展示字段或布尔偏好。展示字段接受字符串或 null，分别最多 100、500 个 Unicode 字符；null 清除覆盖，省略不变，空字符串保留为覆盖。JSON 解码后的字符串拒绝 NUL 和未配对的 UTF-16 代理项；原始正文沿共同 JSON 读取流程解码，不额外严格校验 UTF-8 字节。仅编辑展示字段无需 usage 或运行资格，但模型必须属于当前用户并已存在。修改偏好时新稳定引用须指定 usage；旧 `onelink:<category>:<rawId>` 可用其 category 表达旧用途，raw ID 无损解析。usage 仅接受五类业务用途，此 PATCH 的偏好修改当前仅支持 chat；没有偏好字段时不得单独提供 usage。
+输入：`{modelRef,expectedRevision,name?,description?,usage?,enabled?,isDefault?}`，至少一个展示字段或布尔偏好。展示字段接受字符串或 null，分别最多 100、500 个 Unicode 字符；null 清除覆盖，省略不变，空字符串保留为覆盖。JSON 解码后的字符串拒绝 NUL 和未配对的 UTF-16 代理项；原始正文沿共同 JSON 读取流程解码，不额外严格校验 UTF-8 字节。仅编辑展示字段无需 usage 或运行资格，可为可见的平台型号首次保存个人覆盖。修改偏好时新稳定引用须指定 usage；旧 `onelink:<category>:<rawId>` 可用其 category 表达旧用途，raw ID 无损解析。usage 接受五类业务用途，平台偏好可修改 chat、image 和 video；没有偏好字段时不得单独提供 usage。
 
-成功：200 ProviderView；同用途至多一个默认。设默认须当前有效成员、已实现适配和 enabled；原子清除同用途旧默认。禁用保留默认目标但使 effective=false，不选替代。
+成功：200 ProviderView；同用途至多一个默认。设默认须平台型号已上架、路由就绪并且该用途启用；原子清除同用途旧默认。禁用保留默认目标但使 effective=false，不选替代。
 
-错误：400 MODEL_USAGE_REQUIRED；409 PROVIDER_DISABLED/PROVIDER_AUTH_REJECTED/MODEL_CATALOG_NOT_DISCOVERED/MODEL_NOT_FOUND/MODEL_REMOVED/MODEL_HIDDEN/LEGACY_MODEL_REF_INVALID/ADAPTER_PENDING/MODEL_USAGE_UNSUPPORTED/MODEL_DISABLED/PROVIDER_REVISION_CONFLICT。
+错误：400 MODEL_USAGE_REQUIRED，404 PROVIDER_NOT_CONFIGURED，409 PROVIDER_DISABLED、PROVIDER_AUTH_REJECTED、MODEL_NOT_FOUND、MODEL_HIDDEN、LEGACY_MODEL_REF_INVALID、ADAPTER_PENDING、MODEL_ROUTE_DISABLED、MODEL_USAGE_UNSUPPORTED、MODEL_DISABLED 或 PROVIDER_REVISION_CONFLICT。语音路径仍保留发现资格错误。
 
-副作用：配置行锁内核对 owner 和 revision，在同一事务修改本人展示信息及用途偏好，组合请求失败不保存任何部分；不联网。不能新增目录成员、选择协议、声明能力或伪造实测。部署适配入口见业务规范，无对应普通用户 HTTP 管理入口。
+副作用：配置行锁内核对 owner 和 revision，在同一事务修改本人展示信息及用途偏好，组合请求失败不保存任何部分；不联网。纯偏好写入不建个人模型行；展示覆盖按配置和 raw ID 写入。平台模型、路由及验证由各自权威入口维护。部署适配入口见业务规范，无对应普通用户 HTTP 管理入口。

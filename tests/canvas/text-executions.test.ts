@@ -42,7 +42,7 @@ function setupText(
       binding = {
         ...binding,
         providerRevision: binding.providerRevision + 1,
-        catalogVersion: binding.catalogVersion + 1,
+        catalogVersion: (binding.catalogVersion ?? 0) + 1,
       };
     },
     rotate() {

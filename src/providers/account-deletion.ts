@@ -70,14 +70,15 @@ export async function deleteProviderAccount(
         [userId],
       )
     ).rows.map((row) => row.model_key);
-    await client.query(
-      'DELETE FROM mio_provider_model_preferences WHERE model_key=ANY($1::uuid[])',
-      [models],
-    );
-    await client.query(
-      'DELETE FROM mio_provider_model_verifications WHERE model_key=ANY($1::uuid[])',
-      [models],
-    );
+    for (const table of ['mio_provider_model_preferences', 'mio_provider_model_verifications']) {
+      await client.query(
+        `DELETE FROM ${table} WHERE ctid IN (
+          SELECT model.ctid FROM ${table} model JOIN mio_provider_configs p ON p.id=model.provider_id
+          WHERE p.owner_id=$1 LIMIT 100
+        )`,
+        [userId],
+      );
+    }
     await client.query('DELETE FROM mio_provider_models WHERE model_key=ANY($1::uuid[])', [models]);
     await client.query(
       `DELETE FROM mio_provider_voices WHERE id IN (SELECT v.id FROM mio_provider_voices v
@@ -92,7 +93,9 @@ export async function deleteProviderAccount(
     await client.query(
       `DELETE FROM mio_provider_configs p WHERE p.owner_id=$1
       AND NOT EXISTS(SELECT 1 FROM mio_provider_models m WHERE m.provider_id=p.id)
-      AND NOT EXISTS(SELECT 1 FROM mio_provider_voices v WHERE v.provider_id=p.id)`,
+      AND NOT EXISTS(SELECT 1 FROM mio_provider_voices v WHERE v.provider_id=p.id)
+      AND NOT EXISTS(SELECT 1 FROM mio_provider_model_preferences pref WHERE pref.provider_id=p.id)
+      AND NOT EXISTS(SELECT 1 FROM mio_provider_model_verifications v WHERE v.provider_id=p.id)`,
       [userId],
     );
     return (

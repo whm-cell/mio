@@ -1,12 +1,20 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
 import { Pool } from 'pg';
 import { expect, it, onTestFinished, vi } from 'vitest';
+import { createAdminHandler } from '../../src/admin/http.ts';
+import { listenLoopback } from '../support/http-server.ts';
+import type { AdminModelCatalogItem } from '../../src/admin/contracts.ts';
 import { AdminStore, createAdminStore } from '../../src/admin/store.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { computeSchemaSQL } from '../../src/compute/schema.ts';
 import { conversationSchemaSQL } from '../../src/conversations/schema.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
 import { resolveVerificationView } from '../../src/providers/onelink/router.ts';
+import { legacyVideoRouteEntries } from '../../scripts/service/legacy-video-routes.ts';
+import { createProviderService } from '../../src/providers/service.ts';
+import type { VerificationSnapshot } from '../../src/providers/contracts.ts';
+import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
 import { providerSqlFixture } from '../providers/fixtures/provider-sql-fixture.ts';
 
 const operations = [
@@ -158,7 +166,7 @@ it('counts all six operations from current typed verification tuples, independen
       if (kind === 'missingTuple') delete tuple.catalogVersion;
       return {
         provider: m.provider_id,
-        key: m.model_key,
+        raw: m.raw_model_id,
         op,
         driver: kind === 'driver' ? 'old-driver' : driver,
         decl: kind === 'declaration' ? 2 : 1,
@@ -175,15 +183,15 @@ it('counts all six operations from current typed verification tuples, independen
     }),
   );
   await f.pool.query(
-    `INSERT INTO mio_provider_model_verifications(provider_id,model_key,operation,driver,declaration_version,verification_status,tested_tuple)
-    SELECT provider::uuid,key::uuid,op,driver,decl,status,tuple FROM jsonb_to_recordset($1::jsonb) a(provider text,key text,op text,driver text,decl int,status text,tuple jsonb)`,
+    `INSERT INTO mio_provider_model_verifications(provider_id,raw_model_id,operation,driver,declaration_version,verification_status,tested_tuple)
+    SELECT provider::uuid,raw,op,driver,decl,status,tuple FROM jsonb_to_recordset($1::jsonb) a(provider text,raw text,op text,driver text,decl int,status text,tuple jsonb)`,
     [JSON.stringify(verifications)],
   );
   const raw = await f.admin.readUnifiedModelSources();
   expect(raw.userStatsRows.map((r) => r.raw_model_id).sort()).toEqual(['count', 'empty']);
   const count = raw.userStatsRows.find((r) => r.raw_model_id === 'count')!;
   expect(count.discovered_users).toBe(15);
-  for (const [, field] of operations) expect(count[field]).toBe(4);
+  for (const [op, field] of operations) expect(count[field]).toBe(op.startsWith('audio.') ? 4 : 8);
   const empty = raw.userStatsRows.find((r) => r.raw_model_id === 'empty')!;
   expect(empty.discovered_users).toBe(0);
   for (const [, field] of operations) expect(empty[field]).toBe(0);
@@ -192,12 +200,13 @@ it('counts all six operations from current typed verification tuples, independen
       .query(`SELECT c.owner_id,c.credential_version,c.catalog_version,c.catalog_credential_version,
     v.*,r.driver route_driver,r.declaration_version route_version
     FROM mio_provider_models m JOIN mio_provider_configs c ON c.id=m.provider_id
-    JOIN mio_provider_model_verifications v ON v.provider_id=m.provider_id AND v.model_key=m.model_key
+    JOIN mio_provider_model_verifications v ON v.provider_id=m.provider_id AND v.raw_model_id=m.raw_model_id
     JOIN mio_provider_model_routes r ON r.raw_model_id=m.raw_model_id AND r.operation=v.operation`)
   ).rows;
   for (const row of joined) {
+    const audio = row.operation.startsWith('audio.');
     const current =
-      row.catalog_credential_version === row.credential_version &&
+      (!audio || row.catalog_credential_version === row.credential_version) &&
       resolveVerificationView({
         verification: row,
         operation: row.operation,
@@ -207,13 +216,25 @@ it('counts all six operations from current typed verification tuples, independen
         catalogVersion: row.catalog_version,
       }).status === 'verified';
     expect(current, `${row.owner_id}/${row.operation}`).toBe(
-      ['valid', 'disabledRejected', 'removed', 'historical'].includes(row.owner_id),
+      (audio
+        ? ['valid', 'disabledRejected', 'removed', 'historical']
+        : [
+            'valid',
+            'disabledRejected',
+            'removed',
+            'historical',
+            'nullCatalog',
+            'tupleCatalog',
+            'catalogCredential',
+            'missingTuple',
+          ]
+      ).includes(row.owner_id),
     );
   }
   // Discovery rows/preferences are admission inputs, not extra verification predicates.
   await f.pool
-    .query(`INSERT INTO mio_provider_model_preferences(provider_id,model_key,usage,enabled,is_default)
-    SELECT provider_id,model_key,'chat',false,false FROM mio_provider_models WHERE raw_model_id='count'`);
+    .query(`INSERT INTO mio_provider_model_preferences(provider_id,raw_model_id,usage,enabled,is_default)
+    SELECT provider_id,raw_model_id,'chat',false,false FROM mio_provider_models WHERE raw_model_id='count'`);
   await f.pool.query(
     "UPDATE mio_provider_models SET credential_version=2,membership_state='removed'",
   );
@@ -222,14 +243,204 @@ it('counts all six operations from current typed verification tuples, independen
     (r) => r.raw_model_id === 'count',
   )!;
   expect(verifiedOnly.discovered_users).toBe(0);
-  for (const [, field] of operations) expect(verifiedOnly[field]).toBe(4);
+  for (const [op, field] of operations)
+    expect(verifiedOnly[field]).toBe(op.startsWith('audio.') ? 4 : 8);
   for (const [op, field] of operations) {
     await f.pool.query('UPDATE mio_provider_model_routes SET enabled=(operation <> $1)', [op]);
     const row = (await f.admin.readUnifiedModelSources()).userStatsRows.find(
       (r) => r.raw_model_id === 'count',
     )!;
-    for (const [, other] of operations) expect(row[other]).toBe(other === field ? 0 : 4);
+    for (const [otherOp, other] of operations)
+      expect(row[other]).toBe(other === field ? 0 : otherOp.startsWith('audio.') ? 4 : 8);
   }
+});
+
+it('counts platform successes before discovery without personal rows and expires them on key or route changes', async () => {
+  const f = await providerSqlFixture([]);
+  let discoveryIds: string[] = [];
+  const service = createProviderService(
+    f.store,
+    f.config,
+    async () => Response.json({ data: discoveryIds.map((id) => ({ id })) }),
+    true,
+  );
+  const actor = { userId: randomUUID(), sessionId: 'catalog-v2-fixture' };
+  const second = { userId: randomUUID(), sessionId: 'catalog-v2-second' };
+  const routes = [
+    f.route('catalog-v2-chat'),
+    { ...findFixtureRoute('gpt-image-2', 'image.generate'), rawModelId: 'catalog-v2-image' },
+    legacyVideoRouteEntries(['vega-1.5-pro'])[0]!,
+  ];
+  await f.store.importRoutes(routes);
+  await f.pool.query(
+    `UPDATE mio_provider_catalog_models SET supplier_metadata='{"description":"Platform probe description","scope":"fixture"}'
+     WHERE raw_model_id='catalog-v2-image'`,
+  );
+  await service.save(actor, 0, 'synthetic-first-key');
+  await service.save(second, 0, 'synthetic-second-key');
+  const model = async (usage: 'chat' | 'image' | 'video', owner = actor) =>
+    (await service.catalog(owner, usage)).items[0]!;
+  const chat = await model('chat');
+  const image = await model('image');
+  const video = await model('video');
+  expect(chat).toMatchObject({ discovered: false, runnable: true });
+  expect(image).toMatchObject({ discovered: false, image: { runnable: true } });
+  expect(video).toMatchObject({ discovered: false, video: { runnable: true } });
+  expect(await service.videoCapabilities(actor, video.modelRef)).toMatchObject({
+    available: true,
+    modelRef: video.modelRef,
+  });
+  for (const usage of ['chat', 'image', 'video'] as const) {
+    const item = await model(usage);
+    expect((await model(usage, second)).modelRef).toBe(item.modelRef);
+    await service.preference(actor, (await service.get(actor))!.revision, item.modelRef, {
+      usage,
+      isDefault: true,
+    });
+  }
+  expect(
+    (await service.catalog(actor)).defaults
+      .filter((value) => value.effective)
+      .map((value) => value.modelRef),
+  ).toEqual([chat.modelRef, image.modelRef, video.modelRef]);
+  const changeImage = async (enabled: boolean) =>
+    service.preference(actor, (await service.get(actor))!.revision, image.modelRef, {
+      usage: 'image',
+      enabled,
+    });
+  await changeImage(false);
+  expect(await service.listImageModels(actor)).toEqual([]);
+  expect(await service.listImageModels(second)).toMatchObject([{ modelRef: image.modelRef }]);
+  await expect(service.snapshotImage(actor, image.modelRef)).rejects.toMatchObject({
+    code: 'MODEL_DISABLED',
+  });
+  await changeImage(true);
+  expect(await service.listImageModels(actor)).toMatchObject([{ modelRef: image.modelRef }]);
+  expect(
+    await f.count('SELECT count(*)::int AS n FROM mio_provider_models WHERE provider_id=$1', [
+      (await service.get(actor))!.id,
+    ]),
+  ).toBe(0);
+  const chatSnapshot = await service.resolveChat(actor, await service.selectChat(actor));
+  const imageSnapshot = await service.snapshotImage(actor, 'onelink:image:catalog-v2-image');
+  const videoAdmission = await service.videoAdmission(actor, video.modelRef);
+  expect(videoAdmission.available).toBe(true);
+  const snapshots: VerificationSnapshot[] = [
+    chatSnapshot,
+    { ...imageSnapshot, operation: 'image.generate' },
+    { ...videoAdmission.snapshot(), operation: 'video.generate' },
+  ];
+  for (const snapshot of snapshots) {
+    expect(snapshot.catalogVersion).toBeNull();
+    await service.recordVerification(actor, snapshot, 'synthetic-success');
+  }
+  const token = randomUUID();
+  await f.admin.createSession(
+    f.account.id,
+    createHash('sha256').update(token).digest('hex'),
+    new Date(Date.now() + 60_000),
+  );
+  const server = createServer(createAdminHandler(f.adminService, []));
+  onTestFinished(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = await listenLoopback(server);
+  const counts = async () => {
+    const response = await fetch(`http://127.0.0.1:${address.port}/api/v1/admin/models`, {
+      headers: { cookie: `mio.admin_session=${token}` },
+    });
+    expect(response.status).toBe(200);
+    const view = (await response.json()) as { items: AdminModelCatalogItem[] };
+    return view.items.map((item) => [
+      item.userVerifiedChatCount,
+      item.userVerifiedImageCount,
+      item.userVerifiedVideoCount,
+    ]);
+  };
+  expect(await counts()).toEqual([
+    [1, 0, 0],
+    [0, 1, 0],
+    [0, 0, 1],
+  ]);
+  expect((await model('chat', second)).adaptation!.verification.status).toBe('unverified');
+  await service.discover(actor);
+  expect((await service.videoAdmission(actor, video.modelRef)).capabilitiesVersion).toBe(
+    videoAdmission.capabilitiesVersion,
+  );
+  expect((await model('chat')).runnable).toBe(true);
+  expect((await model('image')).image.runnable).toBe(true);
+  expect((await model('video')).video.runnable).toBe(true);
+  expect(await counts()).toEqual([
+    [1, 0, 0],
+    [0, 1, 0],
+    [0, 0, 1],
+  ]);
+
+  await service.preference(actor, (await service.get(actor))!.revision, image.modelRef, {
+    name: 'Personal name',
+  });
+  await expect(model('image')).resolves.toMatchObject({
+    modelRef: image.modelRef,
+    name: 'Personal name',
+    description: 'Platform probe description',
+    supplierMetadata: { description: 'Platform probe description', scope: 'fixture' },
+    supplierMetadataSource: null,
+  });
+  expect((await service.listImageModels(actor))[0]).toMatchObject({
+    modelRef: image.modelRef,
+    name: 'Personal name',
+  });
+  const owner = (await service.get(actor))!;
+  const legacy = (
+    await f.pool.query<{ model_key: string }>(
+      'SELECT model_key FROM mio_provider_models WHERE provider_id=$1 AND raw_model_id=$2',
+      [owner.id, image.modelId],
+    )
+  ).rows[0]!;
+  const oldRef = `onelink:model:${legacy.model_key}`;
+  expect(await service.snapshotImage(actor, oldRef)).toMatchObject({ modelKey: image.modelKey });
+  await expect(service.snapshotImage(second, oldRef)).rejects.toMatchObject({
+    code: 'MODEL_HIDDEN',
+  });
+  expect(await model('image', second)).toMatchObject({ name: image.name });
+
+  await f.store.importRoutes(routes.map((route) => ({ ...route, sourceVersion: 'v2' })));
+  for (const snapshot of snapshots)
+    await service.recordVerification(actor, snapshot, 'late-old-route');
+  expect(await counts()).toEqual([
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+  ]);
+  const newer = await service.resolveChat(actor, await service.selectChat(actor));
+  await service.recordVerification(actor, newer, 'synthetic-new-route');
+  expect((await counts())[0]).toEqual([1, 0, 0]);
+  await service.save(actor, owner.revision, 'synthetic-rotated-key');
+  await service.recordVerification(actor, newer, 'late-old-key');
+  expect((await counts())[0]).toEqual([0, 0, 0]);
+  expect(await service.selectChat(actor)).toMatchObject({ modelRef: chat.modelRef });
+
+  discoveryIds = [image.modelId];
+  await service.discover(actor);
+  expect((await model('image')).discovered).toBe(true);
+  await f.adminService.updateModel(f.principal, { rawModelId: chat.modelId, userVisible: false });
+  expect((await service.catalog(actor, 'chat')).items).toEqual([]);
+  await expect(service.selectChat(actor, chat.modelRef)).rejects.toMatchObject({
+    code: 'MODEL_HIDDEN',
+  });
+  await f.adminService.deleteModel(f.principal, { rawModelId: image.modelId });
+  await f.adminService.deleteModel(f.principal, { rawModelId: video.modelId });
+  expect((await service.catalog(actor)).items).toEqual([]);
+  await expect(service.snapshotImage(actor, image.modelRef)).rejects.toMatchObject({
+    code: 'MODEL_HIDDEN',
+  });
+  for (const modelRef of [oldRef, 'onelink:image:catalog-v2-image'])
+    await expect(
+      service.preference(actor, (await service.get(actor))!.revision, modelRef, {
+        name: 'denied after deletion',
+      }),
+    ).rejects.toMatchObject({ status: 409, code: 'MODEL_HIDDEN' });
+  expect(() => videoAdmission.available && videoAdmission.snapshot()).not.toThrow();
+  const deletedVideo = await service.videoAdmission(actor, video.modelRef);
+  expect(() => deletedVideo.snapshot()).toThrow('MODEL_HIDDEN');
 });
 
 it('matches public verification for every tuple member with nested containers and wrong scalar types', async () => {
@@ -262,7 +473,8 @@ it('matches public verification for every tuple member with nested containers an
           operation,
           profile,
           tuple: { ...expectedTuple, [member]: replacement },
-          expected: variant === 'valid',
+          expected:
+            variant === 'valid' || (member === 'catalogVersion' && !operation.startsWith('audio.')),
         });
       }
     }
@@ -279,8 +491,9 @@ it('matches public verification for every tuple member with nested containers an
     }>(
       `SELECT x.label,x.operation,x.profile,x.tuple AS tested_tuple,x.expected,
        jsonb_typeof(x.tuple)='object' AND x.tuple @> jsonb_build_object(
-         'credentialVersion',1,'catalogVersion',1,'adaptationVersion',1,
-         'operation',x.operation,'profile',x.profile) AS pg_verified
+         'credentialVersion',1,'adaptationVersion',1,
+         'operation',x.operation,'profile',x.profile)
+       AND (x.operation NOT LIKE 'audio.%' OR x.tuple @> '{"catalogVersion":1}') AS pg_verified
      FROM jsonb_to_recordset($1::jsonb) x(label text,operation text,profile text,tuple jsonb,expected boolean)`,
       [JSON.stringify(cases)],
     )
@@ -290,7 +503,7 @@ it('matches public verification for every tuple member with nested containers an
     const view = resolveVerificationView({
       verification: {
         provider_id: f.providerId,
-        model_key: randomUUID(),
+        raw_model_id: 'verification-fixture',
         operation: row.operation,
         driver: row.profile,
         declaration_version: 1,

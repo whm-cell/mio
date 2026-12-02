@@ -150,21 +150,21 @@
 
 身份：当前登录管理员。
 
-输入：`{items,overwriteMetadata?}`，单批 1 至 500 项，每项支持 `{rawModelId,displayLabel?,vendorLabel?,category?,description?,supplierMetadata?,userVisible?,allowUndiscovered?,callNotes?}`。
+输入：`{items}`，单批 1 至 500 项，每项支持 `{rawModelId,displayLabel?,vendorLabel?,category?,description?,supplierMetadata?,userVisible?,callNotes?}`。
 
-成功：200 `{imported,updated,skipped}`。
+成功：200 `{imported,updated,skipped}`，其中 `updated=0`。已存在的 ID 计入 skipped 并保留平台配置。
 
-错误：400 `ADMIN_INPUT_INVALID`；其余见共同约定。
+错误：400 `ADMIN_INPUT_INVALID`；新模型请求上架且没有启用路由时返回 409 `MODEL_ROUTE_REQUIRED`。
 
-副作用：将管理员勾选的模型写入平台模型主表 `mio_provider_catalog_models`（`origin_source='onelink-import'`），移除同 ID 的忽略标记，按需物化补录隐藏型号并写入审计。
+副作用：新项以 `origin_source='onelink-import'` 写入平台目录，默认 `user_visible=false`。同时移除同 ID 的忽略标记并登记审计。
 
 ## GET /api/v1/admin/models
 
 身份：当前登录管理员。
 
-输入：可选查询参数 `q`（关键词）、`category`（`chat|image|video|voice|music`）、`status`（`enabled|disabled|pending`）、`visibility`（`visible|hidden|curated`）。
+输入：可选查询参数 `q`（关键词）、`category`（`chat|image|video|voice|music`）、`status`（`enabled|disabled|pending`）、`visibility`（`visible|hidden`）。
 
-成功：200 `{summary,items}`。以平台模型主表 `mio_provider_catalog_models` 为权威来源，合并探测命中标记、跨用户脱敏发现/实测统计、平台路由及可见性/补录策略，不暴露普通用户账号明细或私有凭据。每个模型的 `audioRoutes` 返回语音操作的 `operation`、`route`、`enabled`、`declarationVersion`、`verifiedUserCount` 和 `updatedAt`。`status` 筛选和路由汇总包含语音操作。语音实测人数按各操作的当前验证元组计算。
+成功：200 `{summary,items}`。以平台模型主表 `mio_provider_catalog_models` 为权威来源，合并探测命中标记、跨用户脱敏发现/实测统计、平台路由及可见状态，不暴露普通用户账号明细或私有凭据。每个模型的 `audioRoutes` 返回语音操作的 `operation`、`route`、`enabled`、`declarationVersion`、`verifiedUserCount` 和 `updatedAt`。`status` 筛选和路由汇总包含语音操作。实测人数按 raw ID 及操作聚合本人记录。chat、image、video 核对凭据与路由声明版本以及操作、驱动，语音还核对当前成功发现版本。
 
 错误：400 `QUERY_INVALID`；其余见共同约定。
 
@@ -174,25 +174,25 @@
 
 身份：当前登录管理员。
 
-输入：`{rawModelId,displayLabel?,vendorLabel?,category?,description?,userVisible?,allowUndiscovered?,callNotes?}`。
+输入：`{rawModelId,displayLabel?,vendorLabel?,category?,description?,userVisible?,callNotes?}`。
 
 成功：201 `{model}`。
 
-错误：ID 已存在返回 409 `MODEL_ALREADY_EXISTS`，输入非法返回 400 `ADMIN_INPUT_INVALID`；其余见共同约定。
+错误：ID 已存在返回 409 `MODEL_ALREADY_EXISTS`，请求上架但无启用路由返回 409 `MODEL_ROUTE_REQUIRED`，输入非法返回 400 `ADMIN_INPUT_INVALID`。
 
-副作用：在平台模型主表新建模型（`origin_source='admin-manual'`），按需向有效用户物化隐藏补录型号并写入审计。
+副作用：在平台模型主表新建模型，`origin_source='admin-manual'`，省略可见性时默认下架。同事务写入审计。
 
 ## PATCH /api/v1/admin/models
 
 身份：当前登录管理员。
 
-输入：`{rawModelId,displayLabel?,vendorLabel?,category?,description?,userVisible?,allowUndiscovered?,callNotes?}`。
+输入：`{rawModelId,displayLabel?,vendorLabel?,category?,description?,userVisible?,callNotes?}`。
 
 成功：200 `{model}`。
 
-错误：目标不存在返回 404 `MODEL_NOT_FOUND`，输入非法返回 400 `ADMIN_INPUT_INVALID`；其余见共同约定。
+错误：目标不存在返回 404 `MODEL_NOT_FOUND`，请求上架但无启用路由返回 409 `MODEL_ROUTE_REQUIRED`，输入非法返回 400 `ADMIN_INPUT_INVALID`。
 
-副作用：更新平台模型主表元数据与可见性/补录开关并写入前后快照审计，即时作用于普通用户目录与调用门控。
+副作用：在目录行锁内校验上架资格，更新平台模型和可见状态，登记变更前后快照。
 
 ## DELETE /api/v1/admin/models
 
@@ -204,7 +204,7 @@
 
 错误：目标不存在返回 404 `MODEL_NOT_FOUND`；其余见共同约定。
 
-副作用：级联删除该模型关联的平台路由（追加 `action='delete'` 修订快照），从 `mio_provider_catalog_models` 移除该模型（启用平台白名单时普通用户即时隐藏并阻断调用），可选写入 `mio_admin_ignored_models` 防止后续预览默认勾选，并记录删除审计。
+副作用：级联删除该模型关联的平台路由（追加 `action='delete'` 修订快照），从 `mio_provider_catalog_models` 移除该模型，用户目录立即移除该型号并阻止新调用，可选写入 `mio_admin_ignored_models` 防止后续预览默认勾选，并记录删除审计。
 
 ## POST /api/v1/admin/routes
 
@@ -216,19 +216,19 @@
 
 错误：路由规格不合法返回 400 `ROUTE_INVALID`；其余见共同约定。
 
-副作用：在事务内确保模型在 `mio_provider_catalog_models` 登记、写入 `mio_provider_model_routes`（实质变更递增 `declaration_version` 使旧版用户验证自动回到 `unverified`），并追加修订快照。
+副作用：在事务内登记平台模型、写入路由与修订快照。新登记模型按该批是否有启用路由决定可见状态；已有目录的可见设置保留，停用最后一条启用路由时同步下架。实质变更及删除后重建使用新声明版本，旧观察失效。
 
 ## DELETE /api/v1/admin/routes
 
 身份：当前登录管理员。
 
-输入：`{rawModelId,operation,summary?}`，`operation` 可为 `chat`、`image.generate`、`audio.voices.list`、`audio.tts` 或 `audio.clone`。
+输入：`{rawModelId,operation,summary?}`，`operation` 可为 `chat`、`image.generate`、`video.generate`、`audio.voices.list`、`audio.tts` 或 `audio.clone`。
 
 成功：200 `{deleted:{id,rawModelId,operation,declarationVersion,action:'delete'}}`。
 
 错误：目标路由不存在返回 404 `ROUTE_NOT_FOUND`；其余见共同约定。
 
-副作用：删除指定操作的平台路由并写入 `action='delete'`、`after_route=null` 修订快照。
+副作用：删除指定操作的平台路由并写入 `action='delete'`、`after_route=null` 修订快照。删除最后一条启用路由时同步下架。
 
 ## POST /api/v1/admin/routes/rollback
 

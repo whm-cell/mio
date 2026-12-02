@@ -615,7 +615,36 @@ it('registers only one reviewed voice from CLI for the current owner and exact m
   expect(f.calls).not.toHaveBeenCalled();
 });
 
-it('reports only current, exact operation verification and never uses a curated undiscovered model to admit speech', async () => {
+it('uses the owner raw model key for voice preference without disabling the same model for another owner', async () => {
+  const f = await fixture();
+  const other = { userId: randomUUID(), sessionId: 'other-voice-owner' };
+  await f.service.save(other, 0, 'synthetic-other-voice-key');
+  expect(await f.service.listVoiceModels(other)).toEqual([]);
+  await expect(
+    f.service.snapshotAudio(other, `onelink:voice:${f.route.rawModelId}`, 'tts'),
+  ).rejects.toMatchObject({ code: 'MODEL_CATALOG_NOT_DISCOVERED' });
+  await f.service.discover(other);
+  const otherModel = (await f.service.listVoiceModels(other))[0]!;
+  expect(otherModel.modelId).toBe(f.route.rawModelId);
+  expect(otherModel.modelRef).not.toBe(f.modelRef);
+  expect((await f.list()).items[0]!.generationAvailable).toBe(true);
+  await pool.query(
+    `INSERT INTO mio_provider_model_preferences(provider_id,raw_model_id,usage,enabled,is_default)
+     VALUES($1,$2,'voice',false,false)`,
+    [f.providerId, f.route.rawModelId],
+  );
+  expect(await f.service.listVoiceModels(f.actor)).toEqual([]);
+  expect(await f.service.listAudioModels(f.actor, 'tts')).toEqual([]);
+  await expect(f.service.snapshotAudio(f.actor, f.modelRef, 'tts')).rejects.toMatchObject({
+    code: 'MODEL_DISABLED',
+  });
+  expect((await f.list()).items[0]!.generationAvailable).toBe(false);
+  await expect(f.service.snapshotAudio(other, otherModel.modelRef, 'tts')).resolves.toMatchObject({
+    modelId: f.route.rawModelId,
+  });
+});
+
+it('reports only current, exact operation verification and requires current discovery to admit speech', async () => {
   const f = await fixture();
   await f.store.importRoutes(makeAudioRouteFixture(f.route.rawModelId, 'audio.clone'));
   const tts = await f.service.snapshotAudio(f.actor, f.modelRef, 'tts');
@@ -634,10 +663,6 @@ it('reports only current, exact operation verification and never uses a curated 
   await f.service.recordAudioVerification(f.actor.userId, tts, 'synthetic late completion');
   expect((await f.service.listAudioModels(f.actor, 'tts'))[0]!.verification.status).toBe(
     'unverified',
-  );
-  await pool.query(
-    'UPDATE mio_provider_catalog_models SET allow_undiscovered=true WHERE raw_model_id=$1',
-    [f.route.rawModelId],
   );
   f.setModels([]);
   await f.service.discover(f.actor);

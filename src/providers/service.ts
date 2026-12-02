@@ -3,7 +3,7 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { utcISOString } from '@mio/foundation/time';
 import { createHash } from 'node:crypto';
 import type { VideoCapabilitiesView } from '../generations/video/contracts.ts';
-import { ProviderError, categories, supportsChatReasoning } from './contracts.ts';
+import { ProviderError, supportsChatReasoning } from './contracts.ts';
 import type {
   Category,
   Discovery,
@@ -29,23 +29,21 @@ import {
 } from './credentials.ts';
 import {
   catalogView,
-  findModel,
-  indexCatalogModels,
-  indexEffectiveImageRoutes,
-  membershipError,
+  platformModelError,
+  platformRouteError,
+  providerReadinessError,
   resolveEffectiveChat,
   resolveEffectiveImage,
+  resolveEffectiveVideo,
   modelReference,
   legacyReference,
 } from './catalog.ts';
-import { deriveImageParameterView, resolveVideoRoute } from './onelink/router.ts';
-import { videoCapabilityModes, videoRouteRuntimeAvailable } from './onelink/video-route.ts';
+import { validateRouteImportPayload } from './onelink/router.ts';
+import type { ValidatedModelRoute } from './onelink/router.ts';
+import { videoCapabilityModes } from './onelink/video-route.ts';
 import { discoverModels, DiscoveryError } from '../integrations/onelink/models.ts';
 import type { ModelTransport, DiscoveredModel } from '../integrations/onelink/models.ts';
 
-/** A declaration alone never enables execution; drivers enter this set after runtime support lands. */
-
-const VIDEO_UNAVAILABLE_REASONS = new Set(['MODEL_NOT_FOUND', 'MODEL_HIDDEN', 'MODEL_REMOVED']);
 function capabilityVersion(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('base64url');
 }
@@ -69,67 +67,32 @@ export function createProviderService(
     assertOpen();
     const row = await store.modelState(actor.userId, modelRef);
     assertOpen();
-    if (!row) {
-      return {
-        row: null,
-        model: undefined,
-        route: undefined,
-        preference: undefined,
-        reason: 'PROVIDER_NOT_CONFIGURED',
-        capabilitiesVersion: capabilityVersion(['video-capabilities-v1', modelRef, 'unavailable']),
-      };
-    }
-    const model = findModel(row.models, modelRef);
-    const membershipReason = membershipError(row, model, whitelist);
-    if (membershipReason && VIDEO_UNAVAILABLE_REASONS.has(membershipReason)) {
+    const model = row?.catalog_models[0];
+    const modelError = row ? platformModelError(row, modelRef) : 'PROVIDER_NOT_CONFIGURED';
+    if (!row || !model?.user_visible)
       return {
         row,
         model: undefined,
         route: undefined,
-        preference: undefined,
-        reason: 'MODEL_NOT_AVAILABLE',
-        capabilitiesVersion: capabilityVersion(['video-capabilities-v1', modelRef, 'unavailable']),
+        reason: modelError,
+        capabilitiesVersion: capabilityVersion(['video-capabilities-v2', modelRef, modelError]),
       };
-    }
-    const declaredRoute = model?.raw_model_id
-      ? row.routes?.find(
-          (item) => item.raw_model_id === model.raw_model_id && item.operation === 'video.generate',
-        )
-      : undefined;
-    const route = declaredRoute ? resolveVideoRoute(declaredRoute) : undefined;
-    const preference = model
-      ? row.preferences.find((item) => item.model_key === model.model_key && item.usage === 'video')
-      : undefined;
+    const route = resolveEffectiveVideo(row.routes, model.raw_model_id);
+    const preference = row.preferences.find((item) => item.usage === 'video');
     const reason =
-      membershipReason ??
-      (!route
-        ? 'ROUTE_NOT_CONFIGURED'
-        : !route.enabled
-          ? 'MODEL_ROUTE_DISABLED'
-          : preference?.enabled === false
-            ? 'MODEL_DISABLED'
-            : !videoRuntime || !videoRouteRuntimeAvailable(route.route)
-              ? 'ADAPTER_PENDING'
-              : null);
+      modelError ??
+      (route ? platformRouteError(route, preference, videoRuntime) : 'ROUTE_NOT_CONFIGURED');
     const version = capabilityVersion([
-      'video-capabilities-v1',
+      'video-capabilities-v2',
       row.id,
-      row.revision,
-      row.enabled,
       row.credential_version,
-      row.credential_auth_state,
-      row.catalog_version,
-      row.catalog_credential_version,
-      row.catalog_succeeded_at?.toISOString() ?? null,
-      model?.model_key ?? null,
-      model?.membership_state ?? null,
-      model?.credential_version ?? null,
-      model?.catalog_version ?? null,
+      reason,
+      model.model_key,
       route ? [route.profile, route.enabled, route.declarationVersion, route.route] : null,
       preference?.enabled ?? true,
       row.default_video_watermark,
     ]);
-    return { row, model, route, preference, reason, capabilitiesVersion: version };
+    return { row, model, route, reason, capabilitiesVersion: version };
   };
   const videoSnapshot = ({
     row,
@@ -138,29 +101,25 @@ export function createProviderService(
     reason,
     capabilitiesVersion,
   }: Awaited<ReturnType<typeof videoState>>): VideoAdmissionSnapshot => {
-    if (reason) throw new ProviderError(HTTP_STATUS.CONFLICT, reason);
-    if (!row || !model || !route || !videoRuntime || !videoRouteRuntimeAvailable(route.route))
-      throw new ProviderError(HTTP_STATUS.CONFLICT, 'ADAPTER_PENDING');
-    const frozenRoute = Object.freeze({
-      ...route.route,
-      paramSpec: Object.freeze(structuredClone(route.route.paramSpec)),
-      requestDefaults: Object.freeze({}),
-      outputSpec: Object.freeze({}),
-    });
-    const credentialSnapshot = serializeCredentialSnapshot(row);
+    if (reason)
+      throw new ProviderError(
+        reason === 'PROVIDER_NOT_CONFIGURED' ? HTTP_STATUS.NOT_FOUND : HTTP_STATUS.CONFLICT,
+        reason,
+      );
+    const credentialSnapshot = serializeCredentialSnapshot(row!);
     return Object.freeze({
       ...credentialSnapshot,
       credential: Object.freeze({ ...credentialSnapshot.credential }),
-      modelRef: modelReference(model.model_key),
-      modelId: model.raw_model_id!,
-      modelKey: model.model_key,
-      vendor: route.vendor,
-      profile: route.profile,
-      route: frozenRoute,
-      defaultVideoWatermark: row.default_video_watermark,
-      providerRevision: row.revision,
-      catalogVersion: row.catalog_version!,
-      adaptationVersion: route.declarationVersion,
+      modelRef: modelReference(model!.model_key),
+      modelId: model!.raw_model_id,
+      modelKey: model!.model_key,
+      vendor: route!.vendor,
+      profile: route!.profile,
+      route: route!.route,
+      defaultVideoWatermark: row!.default_video_watermark,
+      providerRevision: row!.revision,
+      catalogVersion: row!.catalog_version,
+      adaptationVersion: route!.declarationVersion,
       capabilitiesVersion,
     });
   };
@@ -172,33 +131,42 @@ export function createProviderService(
         : await store.modelState(actor.userId, modelRef);
     assertOpen();
     if (!row) throw new ProviderError(HTTP_STATUS.NOT_FOUND, 'PROVIDER_NOT_CONFIGURED');
-    const preference = row.preferences.find((pref) => pref.usage === 'chat' && pref.is_default);
-    const ref = modelRef ?? (preference && modelReference(preference.model_key));
-    const model = ref ? findModel(row.models, ref) : undefined;
-    const reason = membershipError(row, model, whitelist);
-    // Auth and snapshot errors remain distinguishable even when selecting a default.
-    if (reason && !['MODEL_NOT_FOUND', 'MODEL_REMOVED', 'MODEL_HIDDEN'].includes(reason))
-      throw new ProviderError(HTTP_STATUS.CONFLICT, reason);
-    if (!ref) throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_DEFAULT_NOT_SET');
-    if (reason)
-      throw new ProviderError(HTTP_STATUS.CONFLICT, modelRef ? reason : 'MODEL_DEFAULT_INVALID');
-    const adaptation = resolveEffectiveChat(row, model!);
-    const enabled =
-      row.preferences.find((pref) => pref.model_key === model!.model_key && pref.usage === 'chat')
-        ?.enabled ?? true;
-    if (!adaptation || !enabled)
+    const defaultPreference = row.preferences.find(
+      (pref) => pref.usage === 'chat' && pref.is_default,
+    );
+    const model =
+      modelRef === undefined
+        ? row.catalog_models.find((item) => item.raw_model_id === defaultPreference?.raw_model_id)
+        : row.catalog_models[0];
+    const modelError =
+      modelRef === undefined
+        ? (providerReadinessError(row) ??
+          (!defaultPreference
+            ? 'MODEL_DEFAULT_NOT_SET'
+            : model?.user_visible
+              ? null
+              : 'MODEL_DEFAULT_INVALID'))
+        : platformModelError(row, modelRef);
+    if (modelError) throw new ProviderError(HTTP_STATUS.CONFLICT, modelError);
+    const id = model!.raw_model_id;
+    const adaptation = resolveEffectiveChat(row.routes, id);
+    const preference = row.preferences.find(
+      (pref) => pref.raw_model_id === id && pref.usage === 'chat',
+    );
+    const routeError = platformRouteError(adaptation, preference, videoRuntime);
+    if (routeError)
       throw new ProviderError(
         HTTP_STATUS.CONFLICT,
-        !modelRef ? 'MODEL_DEFAULT_INVALID' : !adaptation ? 'ADAPTER_PENDING' : 'MODEL_DISABLED',
+        modelRef === undefined ? 'MODEL_DEFAULT_INVALID' : routeError,
       );
     const selection: ChatSelection = Object.freeze({
       providerConfigId: row.id,
       modelRef: modelReference(model!.model_key),
       modelKey: model!.model_key,
-      modelId: model!.raw_model_id!,
-      protocol: adaptation.profile,
+      modelId: id,
+      protocol: adaptation!.profile,
     });
-    return { row, selection, adaptation };
+    return { row, selection, adaptation: adaptation! };
   };
   const boundChatState = async (actor: ProviderPrincipal, selected: ChatSelection) => {
     const state = await chatState(actor, selected.modelRef);
@@ -206,7 +174,9 @@ export function createProviderService(
     if (
       selection.providerConfigId !== selected.providerConfigId ||
       selection.modelId !== selected.modelId ||
-      (selected.modelKey !== undefined && selected.modelKey !== selection.modelKey)
+      (selected.modelKey !== undefined &&
+        selected.modelKey !== selection.modelKey &&
+        selected.modelKey !== state.row.models[0]?.model_key)
     )
       throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_NOT_FOUND');
     return state;
@@ -264,18 +234,21 @@ export function createProviderService(
     const row = await store.modelState(actor.userId, modelRef);
     assertOpen();
     if (!row) throw new ProviderError(HTTP_STATUS.NOT_FOUND, 'PROVIDER_NOT_CONFIGURED');
-    const model = findModel(row.models, modelRef);
-    const reason = membershipError(row, model, whitelist);
-    if (reason) throw new ProviderError(HTTP_STATUS.CONFLICT, reason);
-    const adaptation = resolveEffectiveImage(row, model!);
-    if (!adaptation) throw new ProviderError(HTTP_STATUS.CONFLICT, 'ADAPTER_PENDING');
-    if (
-      row.preferences.some(
-        (pref) => pref.model_key === model!.model_key && pref.usage === 'image' && !pref.enabled,
-      )
-    )
-      throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_DISABLED');
-    return { row, model: model!, adaptation };
+    const error = platformModelError(row, modelRef);
+    if (error) throw new ProviderError(HTTP_STATUS.CONFLICT, error);
+    const model = row.catalog_models[0]!;
+    const adaptation = resolveEffectiveImage(row.routes, model.raw_model_id);
+    const preference = row.preferences.find((pref) => pref.usage === 'image');
+    const routeError = platformRouteError(adaptation, preference, videoRuntime);
+    if (routeError) throw new ProviderError(HTTP_STATUS.CONFLICT, routeError);
+    return { row, model, adaptation: adaptation! };
+  };
+  const importRouteEntries = (
+    entries: readonly ValidatedModelRoute[],
+    actor?: RouteRevisionActor,
+  ) => {
+    assertOpen();
+    return store.importRouteEntries(entries, actor);
   };
   const audio = createProviderAudioService(store, config, assertOpen);
   return {
@@ -315,7 +288,7 @@ export function createProviderService(
       const { row, model, adaptation } = await imageState(actor, modelRef);
       return {
         ...serializeCredentialSnapshot(row),
-        modelId: model.raw_model_id!,
+        modelId: model.raw_model_id,
         modelKey: model.model_key,
         vendor: adaptation.vendor,
         profile: adaptation.profile,
@@ -323,7 +296,7 @@ export function createProviderService(
         defaultImageWatermark: row.default_image_watermark,
         capabilityMetadata: adaptation.capabilityMetadata,
         providerRevision: row.revision,
-        catalogVersion: row.catalog_version!,
+        catalogVersion: row.catalog_version,
         adaptationVersion: adaptation.declarationVersion,
       };
     },
@@ -337,14 +310,10 @@ export function createProviderService(
     ): Promise<VideoCapabilitiesView> {
       const { model, route, reason, capabilitiesVersion } = await videoState(actor, modelRef);
       const modes = route
-        ? videoCapabilityModes(
-            route.route,
-            videoRuntime && reason === null && videoRouteRuntimeAvailable(route.route),
-            model!.raw_model_id!,
-          )
+        ? videoCapabilityModes(route.route, reason === null, model!.raw_model_id)
         : [];
       return {
-        modelRef,
+        modelRef: model ? modelReference(model.model_key) : modelRef,
         capabilitiesVersion,
         available: reason === null,
         unavailableReason: reason,
@@ -357,6 +326,7 @@ export function createProviderService(
       return {
         capabilitiesVersion: state.capabilitiesVersion,
         available: state.reason === null,
+        unavailableReason: state.reason,
         supportedModes: state.route?.route.paramSpec.supportedModes ?? [],
         snapshot: () => videoSnapshot(state),
       };
@@ -381,55 +351,43 @@ export function createProviderService(
     },
     async listImageModels(actor: Pick<ProviderPrincipal, 'userId'>) {
       assertOpen();
-      const row = await store.state(actor.userId, false);
+      const state = await store.catalogState(actor.userId, false);
       assertOpen();
-      if (!row) throw new ProviderError(HTTP_STATUS.NOT_FOUND, 'PROVIDER_NOT_CONFIGURED');
-      const providerReason = membershipError(row, undefined, whitelist);
-      if (providerReason && providerReason !== 'MODEL_NOT_FOUND')
-        throw new ProviderError(HTTP_STATUS.CONFLICT, providerReason);
-      const indexedRoutes = indexEffectiveImageRoutes(row.routes);
-      const catalogByRawId = indexCatalogModels(row.catalog_models);
-      const disabledKeys = new Set(
-        row.preferences
-          .filter((pref) => pref.usage === 'image' && !pref.enabled)
-          .map((pref) => pref.model_key),
-      );
-      const models = [];
-      for (const model of row.models) {
-        if (
-          membershipError(row, model, whitelist, true, catalogByRawId) !== null ||
-          disabledKeys.has(model.model_key)
-        )
-          continue;
-        const adaptation = resolveEffectiveImage(row, model, indexedRoutes);
-        if (!adaptation || !adaptation.asyncReady) continue;
-        const parameters = deriveImageParameterView(adaptation.route);
-        models.push({
-          modelRef: modelReference(model.model_key),
-          modelId: model.raw_model_id!,
-          name:
-            model.display_name ??
-            catalogByRawId.get(model.raw_model_id!)?.display_label ??
-            model.raw_model_id!,
-          vendor: adaptation.vendor,
-          driver: adaptation.profile,
-          supportedOperations: parameters.supportedOperations,
-          requiresAsync: parameters.requiresAsync,
-          maxN: parameters.maxN,
-          allowExplicitN: parameters.allowExplicitN,
-          allowedSizes: parameters.allowedSizes,
-          defaultSize: parameters.defaultSize,
-          allowCustomDimensions: parameters.allowCustomDimensions,
-          allowedAspectRatios: parameters.allowedAspectRatios,
-          maxReferenceImages: parameters.maxReferenceImages,
-          allowGenerateReferences: parameters.allowGenerateReferences,
-          allowMaskPng: parameters.allowMaskPng,
-          allowedQualities: parameters.allowedQualities,
-          allowedBackgrounds: parameters.allowedBackgrounds,
-          allowedOutputFormats: parameters.allowedOutputFormats,
-        });
-      }
-      return models;
+      const reason = providerReadinessError(state.id === null ? null : state);
+      if (reason)
+        throw new ProviderError(
+          reason === 'PROVIDER_NOT_CONFIGURED' ? HTTP_STATUS.NOT_FOUND : HTTP_STATUS.CONFLICT,
+          reason,
+        );
+      const { items } = catalogView(state, 'image', false, videoRuntime);
+      return items.flatMap(({ modelRef, modelId, name, image }) => {
+        if (!image.runnable) return [];
+        const adaptation = image.adaptation!;
+        const parameters = image.parameters!;
+        return [
+          {
+            modelRef,
+            modelId,
+            name,
+            vendor: adaptation.vendor,
+            driver: adaptation.profile,
+            supportedOperations: parameters.supportedOperations,
+            requiresAsync: parameters.requiresAsync,
+            maxN: parameters.maxN,
+            allowExplicitN: parameters.allowExplicitN,
+            allowedSizes: parameters.allowedSizes,
+            defaultSize: parameters.defaultSize,
+            allowCustomDimensions: parameters.allowCustomDimensions,
+            allowedAspectRatios: parameters.allowedAspectRatios,
+            maxReferenceImages: parameters.maxReferenceImages,
+            allowGenerateReferences: parameters.allowGenerateReferences,
+            allowMaskPng: parameters.allowMaskPng,
+            allowedQualities: parameters.allowedQualities,
+            allowedBackgrounds: parameters.allowedBackgrounds,
+            allowedOutputFormats: parameters.allowedOutputFormats,
+          },
+        ];
+      });
     },
     async selectChat(
       actor: ProviderPrincipal,
@@ -466,7 +424,7 @@ export function createProviderService(
         modelKey: selection.modelKey!,
         providerRevision: row.revision,
         credentialVersion: row.credential_version,
-        catalogVersion: row.catalog_version!,
+        catalogVersion: row.catalog_version,
         adaptationVersion: adaptation.declarationVersion,
         vendor: adaptation.vendor,
         operation: 'chat',
@@ -491,9 +449,9 @@ export function createProviderService(
       assertOpen();
       await store.recordVerification(actor.userId, snapshot, evidence);
     },
-    importRoutes(input: unknown, actor?: RouteRevisionActor) {
-      assertOpen();
-      return store.importRoutes(input, actor);
+    importRouteEntries,
+    async importRoutes(input: unknown, actor?: RouteRevisionActor) {
+      return importRouteEntries(validateRouteImportPayload(input), actor);
     },
     deleteRoutes(rawModelId: string, actor: RouteRevisionActor, operation?: ProviderOperation) {
       assertOpen();
@@ -521,20 +479,13 @@ export function createProviderService(
     preference(actor: ProviderPrincipal, expected: number, modelRef: string, patch: ModelPatch) {
       assertOpen();
       const usage = patch.usage ?? legacyReference(modelRef)?.usage;
-      if (('enabled' in patch || 'isDefault' in patch) && (!usage || !categories.includes(usage)))
+      if (('enabled' in patch || 'isDefault' in patch) && !usage)
         throw new ProviderError(HTTP_STATUS.BAD_REQUEST, 'MODEL_USAGE_REQUIRED');
       return store.preference(actor.userId, expected, modelRef, usage, patch);
     },
-    async catalog(actor: Pick<ProviderPrincipal, 'userId'>, category?: string) {
+    async catalog(actor: Pick<ProviderPrincipal, 'userId'>, category?: Category) {
       assertOpen();
-      if (category !== undefined && !categories.includes(category as Category))
-        throw new ProviderError(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
-      return catalogView(
-        await store.state(actor.userId),
-        category as Category | undefined,
-        whitelist,
-        videoRuntime,
-      );
+      return catalogView(await store.catalogState(actor.userId), category, whitelist, videoRuntime);
     },
     async discover(actor: ProviderPrincipal) {
       assertOpen();

@@ -170,7 +170,6 @@ const MODEL_MUTATION_KEYS = [
   'category',
   'description',
   'userVisible',
-  'allowUndiscovered',
   'callNotes',
 ] as const;
 
@@ -301,10 +300,7 @@ const ROUTE_HANDLERS: Record<string, (ctx: RouteContext) => Promise<void>> = {
   },
 
   'POST /models/import': async ({ response, service, readAuthJson }) => {
-    const { principal, body } = await readAuthJson(
-      ['items', 'overwriteMetadata'],
-      MODEL_IMPORT_BODY_LIMIT,
-    );
+    const { principal, body } = await readAuthJson(['items'], MODEL_IMPORT_BODY_LIMIT);
     sendJson(response, HTTP_STATUS.OK, await service.importModels(principal, body));
   },
 

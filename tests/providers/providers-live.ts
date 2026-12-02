@@ -83,21 +83,20 @@ async function main() {
       'Requested exact text model was not discovered',
     );
 
-    const catalogBody = (await (await call(`${base}/models`)).json()) as {
-      items: { modelId: string; modelRef: string; modelKey: string }[];
-    };
-    const targetModel = catalogBody.items.find((item) => item.modelId === 'deepseek-v4.1-flash');
-    assert(targetModel, 'Discovered model missing from mio_dev catalog');
-
     diagnostic.phase = 'set-default';
     const declared = await importDeclaration(
       dev.runtimeEnv,
       ownerAccount.userId,
       ((await (await call(base)).json()) as ProviderView).revision,
-      targetModel.modelRef,
+      'onelink:chat:deepseek-v4.1-flash',
       'openai-chat',
       'OneLink text protocol documentation and persistent mio_dev verification',
     );
+    const catalogBody = (await (await call(`${base}/models`)).json()) as {
+      items: { modelId: string; modelRef: string; modelKey: string; discovered: boolean }[];
+    };
+    const targetModel = catalogBody.items.find((item) => item.modelId === 'deepseek-v4.1-flash');
+    assert(targetModel?.discovered, 'Exact model is missing from the visible platform catalog');
     const setDefault = await call(`${base}/models`, 'PATCH', {
       modelRef: targetModel.modelRef,
       usage: 'chat',
@@ -133,8 +132,10 @@ async function main() {
     const dynamic = (await (await call(`${base}/models`)).json()) as {
       items: { modelId: string; modelKey: string; discovered: boolean }[];
     };
+    const discoveredIds = new Set(rediscovered.ids);
+    assert(dynamic.items.every((item) => item.discovered === discoveredIds.has(item.modelId)));
     const currentDiscovered = dynamic.items.filter((item) => item.discovered);
-    assert.equal(currentDiscovered.length, rediscovered.ids.length);
+    assert(currentDiscovered.some((item) => item.modelId === 'deepseek-v4.1-flash'));
     console.log(
       JSON.stringify({
         kind: 'mio-dev-model-discovery',

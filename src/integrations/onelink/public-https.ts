@@ -60,12 +60,14 @@ function publicLookup(
       resolveAll(name, (error, addresses) => {
         completed = true;
         if (error) return done(error, '', 0);
-        const publicAddresses = addresses.filter(
-          (item) =>
-            isIP(item.address) === item.family &&
-            (!options.family || options.family === item.family) &&
-            publicAddress(item.address),
-        );
+        const publicAddresses = addresses
+          .filter(
+            (item) =>
+              isIP(item.address) === item.family &&
+              (!options.family || options.family === item.family) &&
+              publicAddress(item.address),
+          )
+          .sort((a, b) => a.family - b.family);
         const first = publicAddresses[0];
         if (!first)
           return done(

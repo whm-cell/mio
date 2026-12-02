@@ -58,15 +58,27 @@ it('emits only allowed UUID correlations and contains sink failures', () => {
   ).not.toThrow();
 });
 
-it('whitelists safe integer image timing and rejects nonnumeric or sensitive values', () => {
+it('whitelists safe integer image diagnostics and closed query outcomes', () => {
   const lines: string[] = [];
   const jobId = createId();
   const log = createLogger('app', 'generation-executor', (line) => {
     lines.push(line);
   });
-  const metrics = { queryMs: 0, downloadMs: 23, cosPutMs: 57, totalBytes: Number.MAX_SAFE_INTEGER };
-  log.child({ jobId }).info('IMAGE_ASYNC_STEP', metrics);
-  expect(JSON.parse(lines[0]!)).toMatchObject({ jobId, ...metrics });
+  const metrics = {
+    queryAttempt: 2,
+    httpStatus: 200,
+    upstreamCode: 0,
+    queryMs: 0,
+    downloadMs: 23,
+    downloadTtfbMs: 7,
+    downloadBodyMs: 16,
+    cosPutMs: 57,
+    totalBytes: Number.MAX_SAFE_INTEGER,
+  };
+  for (const queryOutcome of ['processing', 'returned', 'retry', 'failed', 'unknown'] as const) {
+    log.child({ jobId, queryOutcome }).info('IMAGE_ASYNC_STEP', metrics);
+    expect(JSON.parse(lines.at(-1)!)).toMatchObject({ jobId, ...metrics, queryOutcome });
+  }
   for (const value of [
     undefined,
     null,
@@ -81,12 +93,19 @@ it('whitelists safe integer image timing and rejects nonnumeric or sensitive val
     'https://secret.example/?token=private',
     { user: 'secret' },
   ]) {
-    log.child({ jobId, queryMs: value } as never).info('IMAGE_ASYNC_STEP', {
+    log.child({ jobId, queryMs: value, queryOutcome: value } as never).info('IMAGE_ASYNC_STEP', {
+      queryAttempt: value,
+      httpStatus: value,
+      upstreamCode: value,
       downloadMs: value,
+      downloadTtfbMs: value,
+      downloadBodyMs: value,
       cosPutMs: value,
       totalBytes: value,
       upstreamTaskId: 'private-task',
       prompt: 'private-prompt',
+      url: 'https://private.example',
+      key: 'private-key',
     } as never);
     const line = lines.at(-1)!;
     expect(Object.keys(JSON.parse(line)).sort()).toEqual([

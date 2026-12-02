@@ -204,14 +204,16 @@ it('keeps owner snapshots across interleaved streams, rotation/disable, cancel, 
   const heldB = held.find((value) => value.authorization === 'Bearer synthetic-profile-owner-1')!;
   expect(JSON.stringify(heldA.body.messages)).toContain('remember context');
   expect(JSON.stringify(heldB.body.messages)).not.toContain('remember context');
-  expect(
-    (
-      await call('/api/v1/providers/onelink/credential', 'PUT', {
-        apiKey: 'synthetic-profile-rotated',
-        expectedRevision: await revision(),
-      })
-    ).status,
-  ).toBe(200);
+  const rotated = await call('/api/v1/providers/onelink/credential', 'PUT', {
+    apiKey: 'synthetic-profile-rotated',
+    expectedRevision: await revision(),
+  });
+  expect(rotated.status).toBe(200);
+  expect(await rotated.json()).toMatchObject({
+    credentialVersion: 2,
+    credentialAuthState: 'unchecked',
+    catalog: { current: false },
+  });
   expect(
     (
       await call(
@@ -242,13 +244,14 @@ it('keeps owner snapshots across interleaved streams, rotation/disable, cancel, 
   expect(bReceipt.status).toBe(200);
   expect((await send(b, 'new-disabled', 'new', 1)).status).toBe(409);
   expect((await send(b, 'holding-b', 'HOLD', 1)).status).toBe(202);
-  expect((await send(a, 'rotated', 'continue')).status).toBe(409);
-  await refresh();
   expect((await send(a, 'rotated', 'continue')).status).toBe(202);
   expect(await terminal(a, 'rotated')).toBe('completed');
-  expect((await runtime.onelinkRequests()).at(-1)!.authorization).toBe(
-    'Bearer synthetic-profile-rotated',
-  );
+  expect(
+    (await runtime.onelinkRequests()).slice(count + 3).map((item) => item.authorization),
+  ).toEqual(['Bearer synthetic-profile-rotated']);
+  await refresh();
+  expect((await send(a, 'rotated', 'continue')).status).toBe(202);
+  expect((await runtime.onelinkRequests()).length).toBe(count + 4);
   const stored = (
     await observer.query<{
       model_binding: Record<string, unknown>;
@@ -673,7 +676,11 @@ it('freezes accepted credentials through a pause after prepare and before actual
   ).toBe(200);
   expect(
     await (await call('/api/v1/providers/onelink', 'GET', undefined, owner)).json(),
-  ).toMatchObject({ credentialVersion: 3 });
+  ).toMatchObject({
+    credentialVersion: 3,
+    credentialAuthState: 'unchecked',
+    catalog: { current: false },
+  });
   await runtime.releaseOnelink();
   expect(await terminal(id, 'prepared', 8000, owner)).toBe('completed');
   expect((await runtime.onelinkRequests()).at(-1)!.authorization).toBe(
@@ -686,13 +693,15 @@ it('freezes accepted credentials through a pause after prepare and before actual
     )
   ).rows[0]!;
   expect(stored.model_binding.credentialVersion).toBe(2);
-  expect((await send(id, 'after-prepare', 'fresh input', owner)).status).toBe(409);
-  await refresh(owner);
   expect((await send(id, 'after-prepare', 'fresh input', owner)).status).toBe(202);
   expect(await terminal(id, 'after-prepare', 8000, owner)).toBe('completed');
-  expect((await runtime.onelinkRequests()).at(-1)!.authorization).toBe(
+  expect((await runtime.onelinkRequests()).slice(count).map((item) => item.authorization)).toEqual([
+    'Bearer synthetic-profile-rotated',
     'Bearer synthetic-after-prepare',
-  );
+  ]);
+  await refresh(owner);
+  expect((await send(id, 'after-prepare', 'fresh input', owner)).status).toBe(202);
+  expect((await runtime.onelinkRequests()).length).toBe(count + 2);
 });
 
 it('discovers new exact IDs after startup and reuses declared protocols through the packed user flow', async () => {

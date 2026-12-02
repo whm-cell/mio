@@ -7,6 +7,10 @@ export interface LogContext {
   jobId?: string;
   attemptId?: string;
   messageId?: string;
+  queryMs?: number;
+  downloadMs?: number;
+  cosPutMs?: number;
+  totalBytes?: number;
 }
 export type LogSink = (line: string, level: LogLevel) => void | Promise<void>;
 
@@ -30,6 +34,10 @@ function safeContext(context: LogContext): LogContext {
   for (const key of ['requestId', 'jobId', 'attemptId', 'messageId'] as const) {
     const value = context[key];
     if (typeof value === 'string' && isUuidV4(value)) safe[key] = value;
+  }
+  for (const key of ['queryMs', 'downloadMs', 'cosPutMs', 'totalBytes'] as const) {
+    const value = context[key];
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) safe[key] = value;
   }
   return safe;
 }

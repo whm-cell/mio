@@ -1,15 +1,114 @@
 import { randomUUID } from 'node:crypto';
+import { readFile, readdir, rmdir, writeFile } from 'node:fs/promises';
+import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
+import { collectDeletedAccountAssets } from '../../src/assets/account-deletion.ts';
+import { createAssetGc } from '../../src/assets/gc.ts';
+import sharp from 'sharp';
 import { expect, it, vi } from 'vitest';
 import { generationFixture } from './fixture.ts';
 import type { ImageResult } from '../../src/integrations/onelink/shared/index.ts';
 import type { GenerationTransports } from '../../src/generations/image/runner.ts';
 
-it.each(['last-query', 'expired', 'credentials', 'query-failed', 'processing-limit'] as const)(
-  'materializes its durable prefix when subsequent querying cannot continue (%s)',
-  async (failure) => {
+function imageResult(bytes: Uint8Array): ImageResult {
+  return { download: async (consume) => consume(new Response(Buffer.from(bytes))) };
+}
+
+it.each([1, 4])(
+  'streams %i async images with a two-image concurrency cap and no usable disk',
+  async (requested) => {
     const f = await generationFixture('image-kling-v3');
-    let credentialSpy: ReturnType<typeof vi.spyOn> | undefined;
-    const image: ImageResult = { download: async (consume) => consume(new Response(f.bytes)) };
+    const downloadGate = Promise.withResolvers<void>();
+    const putGate = Promise.withResolvers<void>();
+    let downloading = 0;
+    let uploading = 0;
+    let peakDownloads = 0;
+    let peakPuts = 0;
+    try {
+      const sizes = Array.from({ length: requested }, (_, index) => ({
+        width: index + 2,
+        height: index + 7,
+      }));
+      const bytes = await Promise.all(
+        sizes.map(({ width, height }) =>
+          sharp({ create: { width, height, channels: 3, background: 'blue' } })
+            .png()
+            .toBuffer(),
+        ),
+      );
+      f.asyncTransport.query.mockResolvedValue({
+        state: 'returned',
+        upstreamTaskId: 'original-upstream-task',
+        images: bytes.map((image) => ({
+          download: async (consume) => {
+            peakDownloads = Math.max(peakDownloads, ++downloading);
+            try {
+              await downloadGate.promise;
+              await consume(new Response(new Uint8Array(image)));
+            } finally {
+              downloading--;
+            }
+          },
+        })),
+      });
+      const put = f.objects.putImage!;
+      f.objects.putImage = vi.fn<typeof put>(async (...args) => {
+        peakPuts = Math.max(peakPuts, ++uploading);
+        try {
+          await putGate.promise;
+          return await put(...args);
+        } finally {
+          uploading--;
+        }
+      });
+      const service = await f.start();
+      // Any per-job local read or write now fails; the valid async path must ignore the volume.
+      await rmdir(f.directory);
+      await writeFile(f.directory, 'disk fault fixture');
+      const job = await service.createImage(f.actor, randomUUID(), f.asyncModelRef, {
+        prompt: 'direct original',
+        async: true,
+        n: requested,
+      });
+      expect(job.recoverable).toBe(false);
+      const concurrency = Math.min(2, requested);
+      await vi.waitFor(() => expect(downloading).toBe(concurrency), { timeout: 7000 });
+      downloadGate.resolve();
+      await vi.waitFor(() => expect(uploading).toBe(concurrency));
+      putGate.resolve();
+      await vi.waitFor(
+        async () => expect((await service.getImage(f.actor, job.jobId)).status).toBe('completed'),
+        { timeout: 7000 },
+      );
+      expect(peakDownloads).toBe(concurrency);
+      expect(peakPuts).toBe(concurrency);
+      expect(await readFile(f.directory, 'utf8')).toBe('disk fault fixture');
+      expect(f.objects.head).not.toHaveBeenCalled();
+      expect(f.objects.putImage).toHaveBeenCalledTimes(requested);
+      for (const [, , , , , acl] of vi.mocked(f.objects.putImage!).mock.calls)
+        expect(acl).toBe('private');
+      expect(f.asyncTransport.submit).toHaveBeenCalledOnce();
+      expect(f.asyncTransport.query).toHaveBeenCalledOnce();
+      const result = await f.pool.query(
+        'SELECT width,height FROM mio_asset_history WHERE business_task_id=$1 ORDER BY output_index',
+        [job.jobId],
+      );
+      expect(result.rows).toEqual(sizes);
+      expect([...f.stored.values()].map((image) => image.bytes)).toEqual(bytes);
+    } finally {
+      downloadGate.resolve();
+      putGate.resolve();
+      await f.close();
+    }
+  },
+);
+
+it.each([
+  [1, 'partial', null],
+  [0, 'failed', 'IMAGE_DOWNLOAD_FAILED'],
+] as const)(
+  'settles an exhausted download budget with %i registered images and no checkpoint',
+  async (successes, status, errorCode) => {
+    const f = await generationFixture('image-kling-v3');
     const broken: ImageResult = {
       download: async (consume) =>
         consume(
@@ -25,148 +124,270 @@ it.each(['last-query', 'expired', 'credentials', 'query-failed', 'processing-lim
     f.asyncTransport.query.mockResolvedValueOnce({
       state: 'returned',
       upstreamTaskId: 'original-upstream-task',
-      images: [image, broken],
+      images: [successes ? imageResult(f.bytes) : broken, broken],
     });
-    const job = await f.admit(randomUUID(), 'durable partial stream', { async: true, n: 2 }, true);
-    if (failure === 'last-query')
-      await f.pool.query('UPDATE mio_image_jobs SET async_max_queries=1 WHERE id=$1', [job.jobId]);
-    if (failure === 'processing-limit')
-      await f.pool.query('UPDATE mio_image_jobs SET async_max_queries=2 WHERE id=$1', [job.jobId]);
+    const job = await f.admit(randomUUID(), 'bounded partial stream', { async: true, n: 2 }, true);
+    await f.pool.query('UPDATE mio_image_jobs SET async_max_queries=1 WHERE id=$1', [job.jobId]);
     try {
-      await f.start();
+      const service = await f.start();
       await vi.waitFor(
         async () => {
-          const saved = await f.files.load(
+          const view = await service.getImage(f.actor, job.jobId);
+          expect(view).toMatchObject({ status, errorCode, recoverable: false });
+          expect(view.outputs).toHaveLength(successes);
+        },
+        { timeout: 7000 },
+      );
+      expect(f.asyncTransport.submit).toHaveBeenCalledOnce();
+      expect(f.asyncTransport.query).toHaveBeenCalledOnce();
+      expect(await readdir(f.directory)).toEqual([]);
+      expect(f.objects.head).not.toHaveBeenCalled();
+      expect(
+        (
+          await f.pool.query('SELECT phase,checkpoint FROM mio_image_executions WHERE job_id=$1', [
             job.jobId,
-            (await f.pool.query('SELECT command FROM mio_image_jobs WHERE id=$1', [job.jobId]))
-              .rows[0].command.messageId,
-            2,
-          );
-          expect(saved?.checkpoint.images).toHaveLength(1);
+          ])
+        ).rows,
+      ).toEqual([{ phase: 'done', checkpoint: null }]);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+it.each(['download', 'upload'] as const)(
+  'retries a default Kling %s in three seconds and skips registered indices across restart',
+  async (fault) => {
+    const f = await generationFixture('image-kling-v3');
+    const transport = vi.fn<typeof fetch>().mockImplementation(async (_url, options) =>
+      options?.method === 'POST'
+        ? Response.json({ code: 0, data: { task_id: 'original-task' } })
+        : Response.json({
+            code: 0,
+            data: {
+              task_id: 'original-task',
+              task_status: 'succeed',
+              task_result: {
+                images: [
+                  { url: 'https://cdn.kling.example/first.png' },
+                  { url: 'https://cdn.kling.example/second.png' },
+                ],
+              },
+            },
+          }),
+    );
+    let interrupted = true;
+    const downloaded = vi.fn();
+    const download: NonNullable<GenerationTransports['download']> = async (
+      url,
+      _signal,
+      consume,
+    ) => {
+      downloaded(url);
+      if (fault === 'download' && String(url).endsWith('/second.png') && interrupted)
+        throw new Error('second download interrupted');
+      return consume(new Response(f.bytes));
+    };
+    if (fault === 'upload') {
+      const put = f.objects.putImage!;
+      f.objects.putImage = vi.fn<typeof put>(async (...args) => {
+        if (args[0].includes('/images/1-') && interrupted) throw new Error('fixture COS outage');
+        return put(...args);
+      });
+    }
+    const job = await f.admit(randomUUID(), 'default URL restart', { async: true, n: 2 }, true);
+    try {
+      await f.pool.query(
+        "UPDATE mio_image_jobs SET created_at=now()-interval '90 seconds' WHERE id=$1",
+        [job.jobId],
+      );
+      await f.start({ transport, download });
+      await vi.waitFor(
+        async () => {
+          expect(downloaded).toHaveBeenCalledTimes(2);
+          const first = (
+            await f.pool.query(
+              `SELECT j.state,j.error_code,e.phase,e.checkpoint,
+            extract(epoch FROM (j.next_query_at-statement_timestamp()))::double precision AS wait_seconds
+            FROM mio_image_jobs j JOIN mio_image_executions e ON e.job_id=j.id WHERE j.id=$1`,
+              [job.jobId],
+            )
+          ).rows[0];
+          expect(first).toMatchObject({
+            state: 'processing',
+            phase: 'waiting',
+            checkpoint: null,
+            error_code:
+              fault === 'download' ? 'IMAGE_DOWNLOAD_FAILED' : 'IMAGE_STORAGE_UNAVAILABLE',
+          });
+          expect(first.wait_seconds).toBeGreaterThan(2);
+          expect(first.wait_seconds).toBeLessThanOrEqual(3);
+          expect(
+            (await f.service.getImage(f.actor, job.jobId)).outputs.map(({ index }) => index),
+          ).toEqual([0]);
         },
         { timeout: 5000 },
       );
-      if (failure !== 'last-query') {
-        await vi.waitFor(async () =>
-          expect(
-            (
-              await f.pool.query('SELECT phase FROM mio_image_executions WHERE job_id=$1', [
-                job.jobId,
-              ])
-            ).rows[0].phase,
-          ).toBe('waiting'),
-        );
-        await f.stop();
-        if (failure === 'credentials')
-          credentialSpy = vi
-            .spyOn(f.provider, 'resolveImageTaskCredential')
-            .mockRejectedValue(new Error('credential removed'));
-        if (failure === 'query-failed')
-          f.asyncTransport.query.mockResolvedValue({
-            state: 'unknown',
-            code: 'IMAGE_QUERY_UNKNOWN',
-          });
-        if (failure === 'processing-limit')
-          f.asyncTransport.query.mockResolvedValue({
-            state: 'processing',
-            upstreamTaskId: 'original-upstream-task',
-          });
-        await f.pool.query(
-          "UPDATE mio_image_jobs SET next_query_at=now(),async_deadline=CASE WHEN $2 THEN now()-interval '1 second' ELSE async_deadline END WHERE id=$1",
-          [job.jobId, failure === 'expired'],
-        );
-        await f.start();
-      }
+      await f.stop();
+      interrupted = false;
+      await f.pool.query('UPDATE mio_image_jobs SET next_query_at=now() WHERE id=$1', [job.jobId]);
+      const service = await f.start({ transport, download });
       await vi.waitFor(
-        async () =>
-          expect(
-            (await f.pool.query('SELECT state FROM mio_image_jobs WHERE id=$1', [job.jobId]))
-              .rows[0].state,
-          ).toBe('materialization_failed'),
+        async () => expect((await service.getImage(f.actor, job.jobId)).status).toBe('completed'),
         { timeout: 10000 },
       );
-      const outputs = await f.pool.query(
-        'SELECT a.raw_key,a.owner_id FROM mio_image_outputs o JOIN mio_assets a ON a.id=o.asset_id WHERE o.job_id=$1',
-        [job.jobId],
+      const result = await service.getImage(f.actor, job.jobId);
+      expect(result.outputs).toHaveLength(2);
+      expect(downloaded.mock.calls.map(([url]) => String(url))).toEqual([
+        'https://cdn.kling.example/first.png',
+        'https://cdn.kling.example/second.png',
+        'https://cdn.kling.example/second.png',
+      ]);
+      expect(transport.mock.calls.filter(([, options]) => options?.method === 'POST')).toHaveLength(
+        1,
       );
-      expect(outputs.rows).toHaveLength(1);
-      expect(outputs.rows[0].owner_id).toBe(f.actor.userId);
-      expect(f.stored.get(outputs.rows[0].raw_key)?.bytes).toEqual(f.bytes);
-      expect(f.asyncTransport.submit).toHaveBeenCalledOnce();
-      expect(f.asyncTransport.query).toHaveBeenCalledTimes(
-        failure === 'query-failed' || failure === 'processing-limit' ? 2 : 1,
-      );
+      expect([...f.stored.values()].map((image) => image.bytes)).toEqual([f.bytes, f.bytes]);
+      expect(await readdir(f.directory)).toEqual([]);
+      expect(f.objects.head).not.toHaveBeenCalled();
     } finally {
-      credentialSpy?.mockRestore();
       await f.close();
     }
   },
   15000,
 );
 
-it('recovers partial default Kling URL results through restart without resubmitting or redownloading saved indices', async () => {
-  const f = await generationFixture('image-kling-v3');
-  const transport = vi.fn<typeof fetch>().mockImplementation(async (_url, options) =>
-    options?.method === 'POST'
-      ? Response.json({ code: 0, data: { task_id: 'original-task' } })
-      : Response.json({
+it.each(['image-kling-v3', 'image-vidu-q2'] as const)(
+  'preserves a valid sparse %s result alongside malformed items',
+  async (model) => {
+    const f = await generationFixture(model);
+    const kling = model === 'image-kling-v3';
+    const results = [
+      { url: 'https://user:password@invalid.example/image' },
+      { url: 'https://cdn.example/valid.png' },
+    ];
+    const query = kling
+      ? {
           code: 0,
           data: {
             task_id: 'original-task',
-            task_status: 'succeed',
-            task_result: {
-              images: [
-                { url: 'https://cdn.kling.example/first.png' },
-                { url: 'https://cdn.kling.example/second.png' },
-              ],
-            },
+            task_status: 'success',
+            task_result: { images: results },
           },
-        }),
-  );
-  let interrupted = true;
-  const downloaded = vi.fn();
-  const download: NonNullable<GenerationTransports['download']> = async (url, _signal, consume) => {
-    downloaded(url);
-    if (String(url).endsWith('/second.png') && interrupted)
-      throw new Error('second download interrupted');
-    return consume(new Response(f.bytes));
-  };
-  const job = await f.admit(randomUUID(), 'default URL restart', { async: true, n: 2 }, true);
-  try {
-    await f.start({ transport, download });
-    await vi.waitFor(
-      async () => {
-        expect(downloaded).toHaveBeenCalledTimes(2);
-        expect(
-          (
-            await f.pool.query('SELECT phase FROM mio_image_executions WHERE job_id=$1', [
-              job.jobId,
-            ])
-          ).rows[0].phase,
-        ).toBe('waiting');
-      },
-      { timeout: 5000 },
-    );
-    await f.stop();
-    interrupted = false;
-    await f.pool.query('UPDATE mio_image_jobs SET next_query_at=now() WHERE id=$1', [job.jobId]);
-    const service = await f.start({ transport, download });
-    await vi.waitFor(
-      async () => expect((await service.getImage(f.actor, job.jobId)).status).toBe('completed'),
-      { timeout: 10000 },
-    );
-    const result = await service.getImage(f.actor, job.jobId);
-    expect(result.outputs).toHaveLength(2);
-    expect(downloaded.mock.calls.map(([url]) => String(url))).toEqual([
-      'https://cdn.kling.example/first.png',
-      'https://cdn.kling.example/second.png',
-      'https://cdn.kling.example/second.png',
-    ]);
-    expect(transport.mock.calls.filter(([, options]) => options?.method === 'POST')).toHaveLength(
-      1,
-    );
-    expect([...f.stored.values()].map((image) => image.bytes)).toEqual([f.bytes, f.bytes]);
-  } finally {
-    await f.close();
-  }
-}, 15000);
+        }
+      : { id: 'original-task', state: 'success', creations: results };
+    const transport = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async (_url, options) =>
+        Response.json(
+          options?.method === 'POST'
+            ? kling
+              ? { code: 0, data: { task_id: 'original-task' } }
+              : { task_id: 'original-task' }
+            : query,
+        ),
+      );
+    const downloaded = vi.fn();
+    const download: NonNullable<GenerationTransports['download']> = async (
+      url,
+      _signal,
+      consume,
+    ) => {
+      downloaded(url.href);
+      return consume(new Response(f.bytes));
+    };
+    try {
+      await f.pool.query(
+        `UPDATE mio_provider_model_routes SET param_spec=param_spec||'{"maxN":2,"allowExplicitN":true}'
+          WHERE raw_model_id=$1 AND operation='image.generate'`,
+        [model],
+      );
+      const job = await f.admit(undefined, 'sparse result', { async: true, n: 2 }, true);
+      const service = await f.start({ transport, download });
+      await vi.waitFor(
+        async () => {
+          const view = await service.getImage(f.actor, job.jobId);
+          expect(view).toMatchObject({ status: 'partial', recoverable: false });
+          expect(view.outputs.map(({ index }) => index)).toEqual([1]);
+        },
+        { timeout: 7000 },
+      );
+      expect(transport.mock.calls.map(([, options]) => options?.method)).toEqual(['POST', 'GET']);
+      expect(downloaded).toHaveBeenCalledExactlyOnceWith('https://cdn.example/valid.png');
+      expect(f.objects.putImage).toHaveBeenCalledOnce();
+      expect(f.objects.head).not.toHaveBeenCalled();
+      expect(await readdir(f.directory)).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+it.each(['PUT receipt', 'PG registration'] as const)(
+  'hands an unregistered async COS key to exact-key deletion after a lost %s',
+  async (fault) => {
+    const f = await generationFixture();
+    const put = f.objects.putImage!;
+    if (fault === 'PUT receipt')
+      f.objects.putImage = vi.fn<typeof put>(async (...args) => {
+        await put(...args);
+        throw new Error('acknowledgement lost');
+      });
+    const accept = vi.spyOn(f.store, 'acceptQueryOutputs');
+    if (fault === 'PG registration') accept.mockRejectedValueOnce(new Error('PG unavailable'));
+    try {
+      const job = await f.admit(undefined, 'unregistered direct key', { async: true }, true);
+      await f.pool.query('UPDATE mio_image_jobs SET async_max_queries=1 WHERE id=$1', [job.jobId]);
+      const service = await f.start();
+      await vi.waitFor(
+        async () => expect((await service.getImage(f.actor, job.jobId)).status).toBe('failed'),
+        { timeout: 9000 },
+      );
+      const view = await service.getImage(f.actor, job.jobId);
+      expect(view).toMatchObject({ recoverable: false, assetIds: [], outputs: [] });
+      expect(await readdir(f.directory)).toEqual([]);
+      expect(f.objects.head).not.toHaveBeenCalled();
+      expect(f.asyncTransport.submit).toHaveBeenCalledOnce();
+      expect(f.asyncTransport.query).toHaveBeenCalledOnce();
+      const [key] = f.stored.keys();
+      expect(f.stored.size).toBe(1);
+      expect(
+        (
+          await f.pool.query(
+            'SELECT object_key,state FROM mio_asset_gc_objects WHERE owner_id=$1',
+            [f.actor.userId],
+          )
+        ).rows,
+      ).toEqual([{ object_key: key, state: 'held' }]);
+      const finalized = new Date();
+      await f.pool.query('INSERT INTO mio_closed_accounts(user_id,finalized_at) VALUES($1,$2)', [
+        f.actor.userId,
+        finalized,
+      ]);
+      const store = new AccountDomainStore(f.pool);
+      const gc = createAssetGc(store, f.objects, false);
+      await collectDeletedAccountAssets(
+        store,
+        gc,
+        f.actor.userId,
+        finalized,
+        AbortSignal.timeout(3000),
+        async () => {},
+        () => service.drainAccount(f.actor.userId),
+      );
+      expect(
+        (
+          await f.pool.query('SELECT object_key FROM mio_asset_gc_requests WHERE owner_id=$1', [
+            f.actor.userId,
+          ])
+        ).rows,
+      ).toEqual([{ object_key: key }]);
+      expect(
+        (await f.pool.query('SELECT state FROM mio_asset_gc_objects WHERE object_key=$1', [key]))
+          .rows,
+      ).toEqual([{ state: 'pending' }]);
+    } finally {
+      accept.mockRestore();
+      await f.close();
+    }
+  },
+);

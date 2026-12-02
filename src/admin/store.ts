@@ -1635,10 +1635,9 @@ export class AdminStore {
            COUNT(*) FILTER (WHERE j.state='completed')::int AS completed,
            COUNT(*) FILTER (WHERE j.state IN ('accepted','submitted','processing','materializing'))::int AS in_flight,
            COUNT(*) FILTER (WHERE j.state='rejected')::int AS rejected,
-           COUNT(*) FILTER (WHERE j.state IN ('failed','unknown') AND NOT COALESCE(e.storage_failed, false))::int AS upstream_failed,
-           COUNT(*) FILTER (WHERE j.state IN ('materialization_failed','partial') OR COALESCE(e.storage_failed, false))::int AS storage_failed
+           COUNT(*) FILTER (WHERE j.state IN ('failed','unknown') AND j.error_code IS DISTINCT FROM 'IMAGE_STORAGE_UNAVAILABLE')::int AS upstream_failed,
+           COUNT(*) FILTER (WHERE j.state IN ('materialization_failed','partial') OR (j.state='failed' AND j.error_code='IMAGE_STORAGE_UNAVAILABLE'))::int AS storage_failed
          FROM mio_image_jobs j
-         LEFT JOIN mio_image_executions e ON e.job_id = j.id
          ${whereClause}
          GROUP BY 1, 2
          ORDER BY total DESC, model_id ASC`,
@@ -1662,7 +1661,7 @@ export class AdminStore {
            COALESCE(j.route_snapshot->>'driver', 'unknown') AS driver,
            j.state,
            e.phase,
-           COALESCE(e.storage_failed, false) AS storage_failed,
+           (j.state='materialization_failed' OR (j.state='failed' AND j.error_code='IMAGE_STORAGE_UNAVAILABLE')) IS TRUE AS storage_failed,
            j.query_attempt,
            j.error_code,
            (SELECT COUNT(*)::int FROM mio_image_outputs o WHERE o.job_id = j.id) AS output_count,

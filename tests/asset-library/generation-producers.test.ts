@@ -8,6 +8,7 @@ import { AssetLibraryStore } from '../../src/asset-library/store.ts';
 import { createAssetLibraryService } from '../../src/asset-library/service.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
 import { GenerationStore } from '../../src/generations/image/store.ts';
+import { imageOutputKey } from '../../src/generations/image/contracts.ts';
 import { createImageDecoder } from '../../src/generations/image/decode.ts';
 import { materializeGeneration } from '../../src/generations/image/materialize.ts';
 import { createVideoMaterializer } from '../../src/generations/video/media.ts';
@@ -79,7 +80,7 @@ it('H02-H04: real image service registers each valid partial output after verifi
   expect(result.outputs.map((output) => output.index)).toEqual([0, 2]);
   const histories = (
     await f.pool.query(
-      `SELECT producer_kind,business_task_id,output_index,asset_id,display_prompt,completed_at
+      `SELECT producer_kind,business_task_id,output_index,asset_id,display_prompt,completed_at,width,height
        FROM mio_asset_history ORDER BY output_index`,
     )
   ).rows;
@@ -91,6 +92,8 @@ it('H02-H04: real image service registers each valid partial output after verifi
       output_index: result.outputs[position]!.index,
       asset_id: result.outputs[position]!.assetId,
       display_prompt: '用户可见的猫咪提示词',
+      width: 3,
+      height: 2,
     });
     expect(history.completed_at.getTime()).toBeGreaterThanOrEqual(before);
     expect(history.completed_at.getTime()).toBeLessThanOrEqual(Date.now());
@@ -235,6 +238,16 @@ it('image COS mismatch and history write failure cannot leave an asset, result, 
   const job = await f.admit();
   const row = await f.next();
   const checkpoint = await f.checkpoint(row, 1);
+  const key = imageOutputKey(row.id, 0, randomUUID(), 'png');
+  checkpoint.outputs[0] = await f.objects.putImage!(
+    key,
+    f.bytes,
+    'png',
+    checkpoint.images[0]!.sha256,
+    AbortSignal.timeout(1000),
+  );
+  checkpoint.attemptedKeys[0] = [key];
+  await f.files.save(checkpoint);
   const head = f.objects.head;
   f.objects.head = async (...args) => ({ ...(await head(...args)), sha256: '0'.repeat(64) });
   const confirm = () =>

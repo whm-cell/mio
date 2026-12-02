@@ -2,7 +2,8 @@ import { createId, isUuidV4 } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
 import { monotonicMs, utcISOString } from '@mio/foundation/time';
 import { mediaObjectPrefix } from '@mio/compute-contracts';
-import { waitForObjectHead } from './contracts.ts';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { AssetError, waitForObjectHead } from './contracts.ts';
 import type { StorageHolderSource } from './storage-worker.ts';
 import type { PoolClient } from 'pg';
 import type { AccountDomainStore } from '../account-deletion/domain-store.ts';
@@ -29,6 +30,41 @@ async function closedCanvasGrantCounts(client: PoolClient, keys: readonly string
       [keys],
     )
   ).rows;
+}
+
+/** Retain the exact key across a lost PUT response or producer commit. */
+export async function rememberAssetObjects(
+  client: PoolClient,
+  owner: string,
+  keys: readonly string[],
+): Promise<void> {
+  const unique = [...new Set(keys)].sort();
+  if (!unique.length) return;
+  await client.query(
+    "SELECT pg_advisory_xact_lock(hashtextextended('mio:closed-account:'||$1,0))",
+    [owner],
+  );
+  if ((await client.query('SELECT 1 FROM mio_closed_accounts WHERE user_id=$1', [owner])).rowCount)
+    throw new Error('ACCOUNT_DELETED');
+  await client.query(
+    'SELECT id FROM mio_assets WHERE raw_key=ANY($1::text[]) ORDER BY id FOR NO KEY UPDATE',
+    [unique],
+  );
+  await client.query(
+    "SELECT pg_advisory_xact_lock(hashtextextended('mio:asset-gc:'||key,0)) FROM unnest($1::text[]) key ORDER BY key",
+    [unique],
+  );
+  const existing = await client.query(
+    `SELECT 1 FROM mio_asset_gc_objects WHERE object_key=ANY($1::text[]) AND
+      (owner_id<>$2 OR state IN ('pending','deleting','deleted')) LIMIT 1`,
+    [unique, owner],
+  );
+  if (existing.rowCount) throw new AssetError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+  await client.query(
+    `INSERT INTO mio_asset_gc_objects(object_key,owner_id,state)
+      SELECT key,$2,'held' FROM unnest($1::text[]) key ON CONFLICT(object_key) DO NOTHING`,
+    [unique, owner],
+  );
 }
 
 export async function enqueueAssetGc(

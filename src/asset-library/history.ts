@@ -16,8 +16,9 @@ export interface HistoryIdentity {
   readonly state: HistoryState;
 }
 
-type HistoryOutput = Pick<HistoryRegistration, 'outputIndex' | 'assetId' | 'completedAt'>;
-type HistoryBatch = Omit<HistoryRegistration, keyof HistoryOutput>;
+type HistoryOutput = Pick<HistoryRegistration, 'outputIndex' | 'assetId' | 'completedAt'> &
+  Partial<Pick<HistoryRegistration, 'width' | 'height'>>;
+type HistoryBatch = Omit<HistoryRegistration, 'outputIndex' | 'assetId' | 'completedAt'>;
 type RegisteredOutput = { id: string; state: HistoryState; output_index: number };
 
 async function historyOutputTypes(
@@ -89,11 +90,13 @@ async function insertHistoryOutputs(
   prompt: string | null,
 ): Promise<RegisteredOutput[]> {
   const project = input.context && 'projectId' in input.context ? input.context : undefined;
-  const records = outputs.map(({ assetId, completedAt, outputIndex }, position) => ({
-    asset_id: assetId,
-    completed_at: completedAt,
-    output_index: outputIndex,
+  const records = outputs.map((output, position) => ({
+    asset_id: output.assetId,
+    completed_at: output.completedAt,
+    output_index: output.outputIndex,
     display_name: names[position],
+    width: output.width ?? input.width,
+    height: output.height ?? input.height,
     position,
   }));
   const { rows } = await client.query<RegisteredOutput>(
@@ -101,9 +104,9 @@ async function insertHistoryOutputs(
       INSERT INTO mio_asset_history(owner_id,producer_kind,business_task_id,output_index,asset_id,media_type,
         completed_at,display_prompt,transcript,display_name,source_snapshot,project_id,context_type,context_id,
         width,height,duration_seconds)
-      SELECT $1,$2,$3,r.output_index,r.asset_id,$4,r.completed_at,$5,$6,r.display_name,$7,$8,$9,$10,$11,$12,$13
-      FROM jsonb_to_recordset($14::jsonb) r(
-        asset_id uuid,completed_at timestamptz,output_index integer,display_name text,position integer)
+      SELECT $1,$2,$3,r.output_index,r.asset_id,$4,r.completed_at,$5,$6,r.display_name,$7,$8,$9,$10,r.width,r.height,$11
+      FROM jsonb_to_recordset($12::jsonb) r(
+        asset_id uuid,completed_at timestamptz,output_index integer,display_name text,width integer,height integer,position integer)
       WHERE r.completed_at IS NOT NULL ORDER BY r.position
       RETURNING id,state,output_index,asset_id
     ), holders AS (
@@ -121,8 +124,6 @@ async function insertHistoryOutputs(
       project?.projectId ?? null,
       input.context?.contextType ?? null,
       project?.contextId ?? null,
-      input.width,
-      input.height,
       input.durationSeconds,
       JSON.stringify(records),
     ],

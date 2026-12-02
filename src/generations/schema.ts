@@ -45,7 +45,6 @@ CREATE TABLE IF NOT EXISTS mio_image_executions (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE mio_image_executions ADD COLUMN IF NOT EXISTS storage_failed boolean NOT NULL DEFAULT false;
-CREATE INDEX IF NOT EXISTS mio_image_executions_storage_failed ON mio_image_executions(job_id) WHERE storage_failed;
 CREATE INDEX IF NOT EXISTS mio_image_executions_pending ON mio_image_executions(phase)
   WHERE phase <> 'done';
 CREATE INDEX IF NOT EXISTS mio_image_executions_cleanup ON mio_image_executions(job_id)
@@ -132,7 +131,7 @@ export async function checkGenerationSchema(database: Pick<Pool, 'query'>): Prom
   );
   await database.query('SELECT job_id,output_index,asset_id FROM mio_image_outputs LIMIT 0');
   await database.query(
-    'SELECT job_id,phase,claim_id,snapshot,checkpoint,updated_at,storage_failed FROM mio_image_executions LIMIT 0',
+    'SELECT job_id,phase,claim_id,snapshot,checkpoint,updated_at FROM mio_image_executions LIMIT 0',
   );
   await database.query(
     'SELECT id,owner_id,request_id,input_hash,command,admitted,route_snapshot,state,error_code,cancellation_requested,cancellation_supported,cancellation_status,created_at,updated_at,completed_at FROM mio_video_jobs LIMIT 0',

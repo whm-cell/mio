@@ -755,3 +755,20 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
     adaptation: { implementation: 'pending' },
   });
 });
+
+it('accepts only integral async image route budgets between 1 and 200', () => {
+  const fixture = findFixtureRoute('image-kling-v3', 'image.generate');
+  const routeWith = (maxQueries: number) => ({
+    ...fixture,
+    paramSpec: {
+      ...fixture.paramSpec,
+      async: { operations: ['generate'], maxQueries, maxAgeSeconds: 600 },
+    },
+  });
+  for (const count of [1, 17, 120, 200]) {
+    const result = validateModelRouteEntry(routeWith(count));
+    expect(result.capabilityMetadata.image?.async?.maxQueries).toBe(count);
+  }
+  for (const count of [0, 1.5, 201, Number.MAX_VALUE])
+    expect(() => validateModelRouteEntry(routeWith(count))).toThrow('ROUTE_INVALID');
+});

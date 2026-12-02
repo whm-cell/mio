@@ -11,6 +11,8 @@ import type { GenerationObjects, ImageBusinessHistory } from './execution.ts';
 import type { GenerationConfig } from '../config.ts';
 import type { GenerationStore } from './store.ts';
 import { GenerationFiles } from './files.ts';
+import { createImageDecoder } from './decode.ts';
+import { createPublicHttpsDownloader } from '../../integrations/onelink/public-https.ts';
 import { GenerationError } from '../errors.ts';
 import { createGenerationAdmission } from './admission.ts';
 import { createGenerationRunner } from './runner.ts';
@@ -31,6 +33,11 @@ export async function createGenerationService(
   if (!objects.putImage) throw new Error('GENERATION_CONFIG: image object writes required');
   const files = new GenerationFiles(config.dataDirectory);
   await files.initialize();
+  const decode = createImageDecoder();
+  const downloader = transports.download ? undefined : createPublicHttpsDownloader();
+  const scopedTransports = downloader
+    ? { ...transports, download: downloader.download }
+    : transports;
   let stopping = false;
   let closing: Promise<void> | undefined;
   let pumping: Promise<void> | undefined;
@@ -47,7 +54,8 @@ export async function createGenerationService(
         objects,
         provider,
         AbortSignal.any([stop.signal, signal]),
-        transports,
+        decode,
+        scopedTransports,
       )(row),
     );
   const head: GenerationObjects['head'] = (key, signal) => {
@@ -58,7 +66,7 @@ export async function createGenerationService(
     ]);
     return waitForObjectHead(() => objects.head(key, bounded), bounded);
   };
-  const create = createGenerationAdmission(store, files, head, provider);
+  const create = createGenerationAdmission(store, head, provider);
   let cleanup: Promise<void> | undefined;
   let cleanupCursor: string | undefined;
   const clean = () => {
@@ -129,11 +137,16 @@ export async function createGenerationService(
         pumping = undefined;
       });
   };
-  await store.startExecutor(() => {
-    stopping = true;
-    stop.abort();
-    log.error('GENERATION_EXECUTOR_LEASE_LOST');
-  });
+  try {
+    await store.startExecutor(() => {
+      stopping = true;
+      stop.abort();
+      log.error('GENERATION_EXECUTOR_LEASE_LOST');
+    });
+  } catch (error) {
+    await downloader?.close();
+    throw error;
+  }
   const timer = setInterval(() => {
     pump();
     clean();
@@ -205,7 +218,11 @@ export async function createGenerationService(
           await pumping;
           await cleanup;
           await Promise.allSettled([...admissions, ...active]);
-          await store.close();
+          try {
+            await downloader?.close();
+          } finally {
+            await store.close();
+          }
         })();
       }
       return closing;

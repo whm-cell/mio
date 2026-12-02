@@ -1150,6 +1150,13 @@ it('aggregates runtime image/conversation/compute outbox monitoring plus full-ti
     [jobStorageFail],
   );
 
+  const jobStorageRetry = randomUUID();
+  await pool.query(
+    `INSERT INTO mio_image_jobs(id,owner_id,request_id,input_hash,command,state,error_code,route_snapshot)
+      VALUES($1,'u1',$2,'h5','{"model":"image-vidu-q2"}','processing',
+        'IMAGE_STORAGE_UNAVAILABLE','{"driver":"vidu-images"}')`,
+    [jobStorageRetry, randomUUID()],
+  );
   const assetId = randomUUID();
   const computeJobId = randomUUID();
   await pool.query(
@@ -1182,10 +1189,11 @@ it('aggregates runtime image/conversation/compute outbox monitoring plus full-ti
         total: number;
         completed: number;
         rejected: number;
+        inFlight: number;
         upstreamFailed: number;
         storageFailed: number;
       };
-      recentJobs: { id: string; errorCode: string | null }[];
+      recentJobs: { id: string; errorCode: string | null; storageFailed: boolean }[];
     };
     compute: {
       enabled: boolean;
@@ -1208,14 +1216,17 @@ it('aggregates runtime image/conversation/compute outbox monitoring plus full-ti
   };
   expect(mon.images.enabled).toBe(true);
   expect(mon.images.totals).toMatchObject({
-    total: 4,
+    total: 5,
     completed: 1,
+    inFlight: 1,
     rejected: 1,
     upstreamFailed: 1,
     storageFailed: 1,
   });
   const redactedJob = mon.images.recentJobs.find((j) => j.id === jobStorageFail)!;
   expect(redactedJob.errorCode).toBe('REDACTED_ERROR');
+  expect(redactedJob.storageFailed).toBe(true);
+  expect(mon.images.recentJobs.find(({ id }) => id === jobStorageRetry)?.storageFailed).toBe(false);
 
   expect(mon.compute.enabled).toBe(true);
   expect(mon.compute.jobs).toMatchObject({ total: 1, queued: 1 });
@@ -1882,5 +1893,170 @@ it('delegates /api/v1/admin/compute/* through createAdminHandler with and withou
     expect(await meRes.json()).toMatchObject({ admin: { username: 'miioo_admin' } });
   } finally {
     delegatedServer.close();
+  }
+});
+
+it('upgrades only old default image polling budgets and preserves verified route identity on replay', async () => {
+  const database = await authDatabase();
+  const setup = new Pool({ connectionString: database.url });
+  const config = {
+    databaseURL: database.url,
+    masterKey: randomBytes(32),
+    masterKeyId: 'image-budget-fixture',
+  };
+  let service: ReturnType<typeof createProviderService> | undefined;
+  try {
+    await setup.query(providerSchemaSQL);
+    await setup.query(adminSchemaSQL);
+    const defaults = ['kling-standard', 'kling-omni', 'vidu-async'];
+    const templates = () =>
+      setup.query(
+        `SELECT template_key,route_template#>'{paramSpec,async,maxQueries}' AS queries,
+        route_template#>'{paramSpec,async,maxAgeSeconds}' AS age
+        FROM mio_admin_route_templates WHERE template_key=ANY($1::text[]) ORDER BY template_key`,
+        [[...defaults, 'kling-image']],
+      );
+    expect((await templates()).rows.map(({ queries, age }) => [queries, age])).toEqual([
+      [120, 600],
+      [120, 600],
+      [120, 600],
+    ]);
+    await setup.query(
+      `UPDATE mio_admin_route_templates SET
+        route_template=jsonb_set(route_template,'{paramSpec,async,maxQueries}',
+          CASE WHEN template_key='vidu-async' THEN '21'::jsonb ELSE '8'::jsonb END)
+        WHERE template_key=ANY($1::text[])`,
+      [defaults],
+    );
+    await setup.query(
+      `INSERT INTO mio_admin_route_templates(id,template_key,label,operation,vendor,driver,route_template)
+        SELECT gen_random_uuid(),'kling-image',label,operation,vendor,driver,
+          jsonb_set(route_template,'{paramSpec,async,maxQueries}','"8"')
+        FROM mio_admin_route_templates WHERE template_key='kling-standard'`,
+    );
+    await setup.query(
+      "DELETE FROM mio_admin_seed_history WHERE seed_key='image_async_query_budget_v1'",
+    );
+
+    const store = await createProviderStore(config);
+    const kling = findFixtureRoute('image-kling-v3', 'image.generate');
+    const vidu = findFixtureRoute('image-vidu-q2', 'image.generate');
+    const models = [
+      [kling, 'fixture-kling-old', 8],
+      [vidu, 'fixture-vidu-old', 8],
+      [kling, 'fixture-kling-custom', 41],
+      [kling, 'fixture-kling-invalid', 41],
+    ] as const;
+    service = createProviderService(store, config, async () =>
+      Response.json({ data: models.map(([, id]) => ({ id, object: 'model' })) }),
+    );
+    await store.importRoutes(
+      models.map(([fixture, rawModelId, maxQueries]) => ({
+        ...fixture,
+        rawModelId,
+        paramSpec: {
+          ...fixture.paramSpec,
+          async: { operations: ['generate'], maxQueries, maxAgeSeconds: 600 },
+        },
+      })),
+    );
+    await setup.query(
+      `UPDATE mio_provider_model_routes SET capability_metadata='{}',
+        param_spec=jsonb_set(param_spec,'{async,maxQueries}','"8"')
+        WHERE raw_model_id='fixture-vidu-old'`,
+    );
+    await setup.query(
+      `UPDATE mio_provider_model_routes
+        SET param_spec=jsonb_set(param_spec,'{async,maxQueries}','"custom"')
+        WHERE raw_model_id='fixture-kling-invalid'`,
+    );
+    const actor = { userId: randomUUID(), sessionId: 'image-budget' };
+    await service.save(actor, 0, 'offline-fixture-key');
+    await service.discover(actor);
+    const discovered = (await service.catalog(actor)).items.find(
+      ({ modelId }) => modelId === 'fixture-kling-old',
+    )!;
+    const snapshot = await service.snapshotImage(actor, discovered.modelRef);
+    await service.recordVerification(
+      actor,
+      { ...snapshot, operation: 'image.generate' },
+      'offline fixture',
+    );
+    const verified = () => setup.query('SELECT * FROM mio_provider_model_verifications');
+    const before = (await verified()).rows;
+    expect(before).toHaveLength(1);
+    expect(before[0].verification_status).toBe('verified');
+
+    await setup.query(adminSchemaSQL);
+    const routes = () =>
+      setup.query(
+        `SELECT raw_model_id,param_spec->'async' AS spec,capability_metadata#>'{image,async}' AS copy,
+        declaration_version,updated_at FROM mio_provider_model_routes ORDER BY raw_model_id`,
+      );
+    const after = (await routes()).rows;
+    expect(
+      after.map(({ raw_model_id, spec, copy, declaration_version }) => ({
+        raw_model_id,
+        queries: spec.maxQueries,
+        age: spec.maxAgeSeconds,
+        copiedQueries: copy?.maxQueries,
+        declaration_version,
+      })),
+    ).toEqual([
+      {
+        raw_model_id: 'fixture-kling-custom',
+        queries: 41,
+        age: 600,
+        copiedQueries: 41,
+        declaration_version: 1,
+      },
+      {
+        raw_model_id: 'fixture-kling-invalid',
+        queries: 'custom',
+        age: 600,
+        copiedQueries: 41,
+        declaration_version: 1,
+      },
+      {
+        raw_model_id: 'fixture-kling-old',
+        queries: 120,
+        age: 600,
+        copiedQueries: 120,
+        declaration_version: 1,
+      },
+      {
+        raw_model_id: 'fixture-vidu-old',
+        queries: 120,
+        age: 600,
+        copiedQueries: undefined,
+        declaration_version: 1,
+      },
+    ]);
+    const expected = (await templates()).rows;
+    expect(expected.map(({ template_key, queries, age }) => [template_key, queries, age])).toEqual([
+      ['kling-image', 120, 600],
+      ['kling-omni', 120, 600],
+      ['kling-standard', 120, 600],
+      ['vidu-async', 21, 600],
+    ]);
+    expect((await verified()).rows).toEqual(before);
+    expect(
+      (await service.snapshotImage(actor, discovered.modelRef)).route.paramSpec.async?.maxQueries,
+    ).toBe(120);
+    await setup.query(adminSchemaSQL);
+    expect((await routes()).rows).toEqual(after);
+    expect((await templates()).rows).toEqual(expected);
+    expect((await verified()).rows).toEqual(before);
+    expect(
+      (
+        await setup.query(
+          "SELECT seed_key FROM mio_admin_seed_history WHERE seed_key='image_async_query_budget_v1'",
+        )
+      ).rowCount,
+    ).toBe(1);
+  } finally {
+    await service?.close();
+    await setup.end();
+    await database.close();
   }
 });

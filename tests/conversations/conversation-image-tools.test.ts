@@ -1654,7 +1654,16 @@ export function apply(ctx: Context) {
     const history = (await conversation.json()) as {
       items: { tool?: string; job?: { jobId: string } }[];
     };
-    const toolJobId = history.items.find(({ tool }) => tool === 'submit_image_job')?.job?.jobId;
+    const toolPresentation = history.items.find(({ tool }) => tool === 'submit_image_job')?.job;
+    expect(Object.keys(toolPresentation!).sort()).toEqual([
+      'assetIds',
+      'errorCode',
+      'jobId',
+      'outputs',
+      'requestedCount',
+      'status',
+    ]);
+    const toolJobId = toolPresentation?.jobId;
     expect(toolJobId).toBeDefined();
     const toolJob = await waitImageJobCompleted(toolJobId!);
 
@@ -2362,7 +2371,10 @@ export function apply(ctx: Context) {
       sseTurnAPromise,
       waitReceiptStatus(pollGuardConv, 'poll-guard-turn-a', 0),
     ]);
-    expect(turnAReceipt.status).toBe('completed');
+    expect(
+      turnAReceipt,
+      JSON.stringify({ events: turnAFrames.map(({ event }) => event) }),
+    ).toMatchObject({ status: 'completed' });
     expect(chatRequests.length - chatBeforeTurnA).toBe(3);
 
     const turnAToolOutputs = currentTurnToolOutputs(chatRequests[chatBeforeTurnA + 2]!.messages);

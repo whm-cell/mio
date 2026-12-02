@@ -31,6 +31,8 @@ export interface GeneratedObject {
   sha256: string;
   etag: string;
   contentType: string;
+  width?: number;
+  height?: number;
 }
 
 export type GenerationObjects = AssetObjectStore;
@@ -69,6 +71,7 @@ export interface GenerationExecution {
   id: string;
   owner_id: string;
   state: string;
+  error_code: string | null;
   command: GenerationRequest;
   admitted: Record<string, unknown>;
   active_recovery_seq: number;
@@ -81,3 +84,12 @@ export interface GenerationExecution {
   snapshot: ImageAdmissionSnapshot | null;
   checkpoint: CheckpointRef | null;
 }
+
+export type ImageQueryOutcome =
+  | { state: 'processing' }
+  | { state: 'returned' }
+  | { state: 'failed'; code: string }
+  | {
+      state: 'retry';
+      code: 'IMAGE_QUERY_UNKNOWN' | 'IMAGE_DOWNLOAD_FAILED' | 'IMAGE_STORAGE_UNAVAILABLE';
+    };

@@ -92,7 +92,6 @@ it('retains the durable prefix after a download fails and resumes without readin
   );
   expect(first.checkpoint.receivedAll).toBe(false);
   expect(first.checkpoint.images.map((image) => image.index)).toEqual([0]);
-  expect(f.files.storageFailed).toBe(false);
   expect(
     (await readdir(join(f.root, f.jobId))).filter((name) => name.endsWith('.download')),
   ).toHaveLength(1);
@@ -138,7 +137,6 @@ it('cancels an over-limit body and removes its unconfirmed file', async () => {
   expect(cancelled).toBe(true);
   expect(result.checkpoint.images).toEqual([]);
   expect(result.checkpoint.invalidIndices).toEqual([0]);
-  expect(f.files.storageFailed).toBe(false);
   expect(await readdir(join(f.root, f.jobId))).toEqual(['receipt.json']);
 }, 30000);
 
@@ -154,5 +152,4 @@ it('keeps complete durable bytes if transport teardown fails after the body was 
   expect(result.checkpoint.receivedAll).toBe(true);
   expect(result.checkpoint.images).toHaveLength(1);
   expect(await f.files.read(f.jobId, result.checkpoint.images[0]!)).toEqual(png);
-  expect(f.files.storageFailed).toBe(false);
 });

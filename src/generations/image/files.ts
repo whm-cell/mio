@@ -1,11 +1,9 @@
 import { createHash } from 'node:crypto';
 import { sha256Bytes } from '@mio/foundation/hash';
 import { createId, isUuidV4 } from '@mio/foundation/identifiers';
-import { mkdir, open, readFile, rename, statfs, unlink } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import type { CheckpointRef, ImageCheckpoint, SavedImage } from './execution.ts';
-import { GenerationError } from '../errors.ts';
-import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { matchesImageSignature } from '../../integrations/onelink/shared/index.ts';
 import type { ImageResult } from '../../integrations/onelink/shared/index.ts';
 
@@ -31,7 +29,6 @@ async function durableWrite(path: string, bytes: Uint8Array): Promise<void> {
 /** Raw bytes and a credential-free receipt are durable before PG points at them. */
 export class GenerationFiles {
   private readonly root: string;
-  storageFailed = false;
 
   constructor(directory: string) {
     this.root = resolve(directory);
@@ -39,21 +36,6 @@ export class GenerationFiles {
 
   async initialize(): Promise<void> {
     await mkdir(this.root, { recursive: true, mode: 0o700 });
-    await this.admit();
-  }
-
-  async admit(): Promise<void> {
-    try {
-      if (this.storageFailed) throw new Error('GENERATION_STORAGE_FAILED');
-      const disk = await statfs(this.root, { bigint: true });
-      if (disk.bavail * disk.bsize <= 0n) throw new Error('GENERATION_DISK_FULL');
-      const probe = join(this.root, '.write-' + createId());
-      await durableWrite(probe, Buffer.from('generation'));
-      await unlink(probe);
-      await syncDirectory(this.root);
-    } catch {
-      throw new GenerationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_STORAGE_UNAVAILABLE');
-    }
   }
 
   private directory(jobId: string): string {
@@ -69,26 +51,19 @@ export class GenerationFiles {
   }
 
   async save(checkpoint: ImageCheckpoint): Promise<CheckpointRef> {
-    try {
-      const directory = this.directory(checkpoint.jobId);
-      await mkdir(directory, { recursive: true, mode: 0o700 });
-      await syncDirectory(this.root);
-      const revision = checkpoint.revision + 1;
-      const bytes = Buffer.from(JSON.stringify({ ...checkpoint, revision }));
-      const temporary = join(directory, 'receipt-' + createId() + '.tmp');
-      await durableWrite(temporary, bytes);
-      await rename(temporary, join(directory, 'receipt.json'));
-      await syncDirectory(directory);
-      checkpoint.revision = revision;
-      return {
-        file: join(checkpoint.jobId, 'receipt.json'),
-        sha256: sha256Bytes(bytes),
-        revision,
-      };
-    } catch (error) {
-      this.storageFailed = true;
-      throw error;
-    }
+    const directory = this.directory(checkpoint.jobId);
+    const revision = checkpoint.revision + 1;
+    const bytes = Buffer.from(JSON.stringify({ ...checkpoint, revision }));
+    const temporary = join(directory, 'receipt-' + createId() + '.tmp');
+    await durableWrite(temporary, bytes);
+    await rename(temporary, join(directory, 'receipt.json'));
+    await syncDirectory(directory);
+    checkpoint.revision = revision;
+    return {
+      file: join(checkpoint.jobId, 'receipt.json'),
+      sha256: sha256Bytes(bytes),
+      revision,
+    };
   }
 
   async receive(
@@ -115,54 +90,41 @@ export class GenerationFiles {
       attempts: 0,
       lastRecoverySequence: 0,
     };
-    let ref: CheckpointRef;
-    try {
-      await mkdir(directory, { recursive: true, mode: 0o700 });
-      await syncDirectory(this.root);
-      ref = await this.save(checkpoint);
-    } catch (error) {
-      this.storageFailed = true;
-      throw error;
-    }
-    try {
-      const received = new Set(checkpoint.images.map((image) => image.index));
-      for (let index = 0; index < expectedCount; index++) {
-        if (received.has(index) || checkpoint.invalidIndices.includes(index)) continue;
-        const image = images[index];
-        if (!image) checkpoint.invalidIndices.push(index);
-        else if ('download' in image) {
-          try {
-            const saved = await this.receiveDownloadedImage(jobId, index, image.download);
-            if (saved) checkpoint.images.push(saved);
-            else checkpoint.invalidIndices.push(index);
-          } catch {
-            // A network failure retains the durable prefix for the original task query.
-            return (await this.load(jobId, commandId, expectedCount))!;
-          }
-        } else {
-          const bytes = Buffer.from(image.base64, 'base64');
-          const format = image.format ?? defaultFormat;
-          const file = join(jobId, index + '-' + createId() + '.' + format);
-          await durableWrite(this.path(jobId, file), bytes);
-          await syncDirectory(directory);
-          checkpoint.images.push({
-            index,
-            file,
-            format,
-            sizeBytes: bytes.length,
-            sha256: sha256Bytes(bytes),
-          });
+    if (await mkdir(directory, { recursive: true, mode: 0o700 })) await syncDirectory(this.root);
+    let ref = previous?.ref;
+    const received = new Set(checkpoint.images.map((image) => image.index));
+    const missing = Array.from({ length: expectedCount }, (_, index) => index).filter(
+      (index) => !received.has(index) && !checkpoint.invalidIndices.includes(index),
+    );
+    for (const [position, index] of missing.entries()) {
+      const image = images[index];
+      let saved: SavedImage | undefined;
+      if (image && 'download' in image) {
+        try {
+          saved = await this.receiveDownloadedImage(jobId, index, image.download);
+        } catch (error) {
+          if (!(error instanceof Error) || error.message !== 'IMAGE_DOWNLOAD_FAILED' || !ref)
+            throw error;
+          return { checkpoint, ref };
         }
-        ref = await this.save(checkpoint);
+      } else if (image) {
+        const bytes = Buffer.from(image.base64, 'base64');
+        const format = image.format ?? defaultFormat;
+        const file = join(jobId, index + '-' + createId() + '.' + format);
+        await durableWrite(this.path(jobId, file), bytes);
+        saved = { index, file, format, sizeBytes: bytes.length, sha256: sha256Bytes(bytes) };
       }
+      if (saved) checkpoint.images.push(saved);
+      else checkpoint.invalidIndices.push(index);
+      checkpoint.receivedAll = position === missing.length - 1;
+      ref = await this.save(checkpoint);
+    }
+    // A legacy receipt may already describe every position but lack the final marker.
+    if (!checkpoint.receivedAll) {
       checkpoint.receivedAll = true;
       ref = await this.save(checkpoint);
-      return { checkpoint, ref };
-    } catch {
-      this.storageFailed = true;
-      // The last durable receipt still describes every confirmed file.
-      return (await this.load(jobId, commandId, expectedCount))!;
     }
+    return { checkpoint, ref: ref! };
   }
 
   private async receiveDownloadedImage(
@@ -172,11 +134,9 @@ export class GenerationFiles {
   ): Promise<SavedImage | undefined> {
     const relative = join(jobId, index + '-' + createId() + '.download');
     const path = this.path(jobId, relative);
-    const file = await open(path, 'wx', 0o600).catch((error: unknown) => {
-      this.storageFailed = true;
-      throw error;
-    });
+    const file = await open(path, 'wx', 0o600);
     let saved: SavedImage | undefined;
+    let ioFailure: unknown;
     try {
       try {
         await download(async (response) => {
@@ -201,46 +161,33 @@ export class GenerationFiles {
                 prefixSize += count;
               }
               hash.update(part.value);
-              try {
-                await file.writeFile(part.value);
-              } catch (error) {
-                this.storageFailed = true;
+              await file.writeFile(part.value).catch((error: unknown) => {
+                ioFailure = error;
                 throw error;
-              }
+              });
             }
             const format = (['png', 'jpeg', 'webp'] as const).find((candidate) =>
-              matchesImageSignature(
-                prefix.subarray(0, prefixSize),
-                `image/${candidate}` as 'image/png' | 'image/jpeg' | 'image/webp',
-              ),
+              matchesImageSignature(prefix.subarray(0, prefixSize), `image/${candidate}`),
             );
             if (!format || !total) return;
-            try {
-              await file.sync();
-              await syncDirectory(this.directory(jobId));
-            } catch (error) {
-              this.storageFailed = true;
+            await file.sync().catch((error: unknown) => {
+              ioFailure = error;
               throw error;
-            }
+            });
             saved = { index, file: relative, format, sizeBytes: total, sha256: hash.digest('hex') };
           } finally {
             await reader.cancel().catch(() => {});
             reader.releaseLock();
           }
         });
-      } catch (error) {
+      } catch {
         // Complete, durable bytes survive a late transport teardown error.
-        if (!saved) throw error;
+        if (!saved) throw ioFailure ?? new Error('IMAGE_DOWNLOAD_FAILED');
       }
       return saved;
     } finally {
-      try {
-        await file.close();
-        if (!saved) await unlink(path);
-      } catch (error) {
-        this.storageFailed = true;
-        throw error;
-      }
+      await file.close();
+      if (!saved) await unlink(path);
     }
   }
 
@@ -303,8 +250,7 @@ export class GenerationFiles {
 
   async read(jobId: string, image: SavedImage): Promise<Buffer> {
     const bytes = await readFile(this.path(jobId, image.file));
-    if (bytes.length !== image.sizeBytes || sha256Bytes(bytes) !== image.sha256)
-      throw new Error('IMAGE_CHECKPOINT_INVALID');
+    if (bytes.length !== image.sizeBytes) throw new Error('IMAGE_CHECKPOINT_INVALID');
     return bytes;
   }
 

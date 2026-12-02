@@ -1,15 +1,29 @@
+import { createHash } from 'node:crypto';
+import { monotonicMs } from '@mio/foundation/time';
 import { createId } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { waitForObjectHead } from '../../assets/contracts.ts';
+import { validObjectETag, waitForObjectHead } from '../../assets/contracts.ts';
+import {
+  matchesImageSignature,
+  retryableImageHttpStatus,
+} from '../../integrations/onelink/shared/index.ts';
+import type { ImageResult } from '../../integrations/onelink/shared/index.ts';
 import { imageOutputIndex, imageOutputKey } from './contracts.ts';
 import type { GenerationFiles } from './files.ts';
 import type { GenerationStore } from './store.ts';
+import type { createImageDecoder } from './decode.ts';
+
+type DecodeImage = ReturnType<typeof createImageDecoder>;
+type ImageFormat = SavedImage['format'];
+
+const MAX_IMAGE_BYTES = 128 * 1024 * 1024;
 import type {
   GeneratedObject,
   CheckpointRef,
   GenerationExecution,
   GenerationObjects,
   ImageCheckpoint,
+  ImageQueryOutcome,
   SavedImage,
 } from './execution.ts';
 
@@ -61,6 +75,8 @@ export async function cleanCompletedGeneration(
       output.sha256 !== image.sha256
     )
       return;
+    // New receipts have dimensions from the same immutable bytes confirmed by PUT.
+    if (output.width !== undefined && output.height !== undefined) continue;
     try {
       if (!matches(await head(output.key, signal), image, output.etag)) return;
     } catch (error) {
@@ -84,18 +100,18 @@ function matches(
   return (
     actual?.size === image.sizeBytes &&
     actual.sha256 === image.sha256 &&
-    Boolean(actual.etag) &&
+    validObjectETag(actual.etag) &&
     (etag === undefined || actual.etag === etag)
   );
 }
 
 async function findAttempt(
   objects: GenerationObjects,
-  checkpoint: ImageCheckpoint,
+  keys: readonly string[],
   image: SavedImage,
   signal: AbortSignal,
 ): Promise<GeneratedObject | undefined> {
-  for (const key of checkpoint.attemptedKeys[image.index] ?? []) {
+  for (const key of keys) {
     try {
       const head = await waitForObjectHead(() => objects.head(key, signal), signal);
       signal.throwIfAborted();
@@ -116,43 +132,69 @@ async function findAttempt(
   return undefined;
 }
 
+async function putImage(
+  objects: GenerationObjects,
+  key: string,
+  bytes: Buffer,
+  format: ImageFormat,
+  sha256: string,
+  signal: AbortSignal,
+): Promise<GeneratedObject> {
+  signal.throwIfAborted();
+  const uploaded = await objects.putImage!(key, bytes, format, sha256, signal, 'private');
+  if (
+    uploaded.key !== key ||
+    uploaded.sizeBytes !== bytes.length ||
+    uploaded.sha256 !== sha256 ||
+    uploaded.contentType !== `image/${format}` ||
+    !validObjectETag(uploaded.etag)
+  )
+    throw new Error('IMAGE_OUTPUT_MISMATCH');
+  signal.throwIfAborted();
+  return uploaded;
+}
+
 async function materializeImage(
   objects: GenerationObjects,
   files: GenerationFiles,
   checkpoint: ImageCheckpoint,
   image: SavedImage,
-  decode: (bytes: Uint8Array, format: string) => Promise<void>,
+  key: string | undefined,
+  decode: DecodeImage,
   signal: AbortSignal,
 ): Promise<GeneratedObject> {
   const saved = checkpoint.outputs[image.index];
   if (saved) {
+    if (
+      imageOutputIndex(checkpoint.jobId, saved.key, saved.contentType) !== image.index ||
+      saved.sizeBytes !== image.sizeBytes ||
+      saved.sha256 !== image.sha256 ||
+      !validObjectETag(saved.etag)
+    )
+      throw new Error('IMAGE_OUTPUT_MISMATCH');
     const head = await waitForObjectHead(() => objects.head(saved.key, signal), signal);
     if (!matches(head, image, saved.etag)) throw new Error('IMAGE_OUTPUT_MISMATCH');
     signal.throwIfAborted();
-    return saved;
+    if (saved.width !== undefined && saved.height !== undefined) return saved;
+    // Historical receipts already validated these exact COS bytes before recording the output.
+    // A surviving local original supplies dimensions, but isn't needed to adopt that receipt.
+    const dimensions = await files
+      .read(checkpoint.jobId, image)
+      .then((bytes) => decode(bytes, image.format))
+      .catch(() => undefined);
+    return { ...saved, ...dimensions };
   }
   const bytes = await files.read(checkpoint.jobId, image);
-  await decode(bytes, image.format);
+  const dimensions = await decode(bytes, image.format);
   signal.throwIfAborted();
-  const existing = await findAttempt(objects, checkpoint, image, signal);
-  signal.throwIfAborted();
-  if (existing) return existing;
-  if (!objects.putImage) throw new Error('IMAGE_STORAGE_UNAVAILABLE');
-  const key = imageOutputKey(checkpoint.jobId, image.index, createId(), image.format);
-  (checkpoint.attemptedKeys[image.index] ??= []).push(key);
-  await files.save(checkpoint);
-  signal.throwIfAborted();
-  const uploaded = await objects.putImage(key, bytes, image.format, image.sha256, signal);
-  if (
-    uploaded.key !== key ||
-    uploaded.sizeBytes !== image.sizeBytes ||
-    uploaded.sha256 !== image.sha256 ||
-    uploaded.contentType !== 'image/' + image.format ||
-    !matches(await waitForObjectHead(() => objects.head(key, signal), signal), image, uploaded.etag)
-  )
-    throw new Error('IMAGE_OUTPUT_MISMATCH');
-  signal.throwIfAborted();
-  return uploaded;
+  // The plan's last key is fresh for this pass. Only older attempts need a HEAD.
+  const attempted = (checkpoint.attemptedKeys[image.index] ?? []).slice(0, -1);
+  const previous = await findAttempt(objects, attempted, image, signal);
+  if (previous) return { ...previous, ...dimensions };
+  return {
+    ...(await putImage(objects, key!, bytes, image.format, image.sha256, signal)),
+    ...dimensions,
+  };
 }
 
 export async function materializeGeneration(
@@ -161,7 +203,7 @@ export async function materializeGeneration(
   store: GenerationStore,
   files: GenerationFiles,
   objects: GenerationObjects,
-  decode: (bytes: Uint8Array, format: string) => Promise<void>,
+  decode: DecodeImage,
   signal: AbortSignal,
 ): Promise<'completed' | 'other'> {
   if (row.active_recovery_seq > checkpoint.lastRecoverySequence) {
@@ -169,7 +211,18 @@ export async function materializeGeneration(
     checkpoint.attempts = Math.min(checkpoint.attempts, 2);
   }
   const permitted = checkpoint.attempts < 3;
-  if (permitted) checkpoint.attempts++;
+  const plan = new Map<number, string>();
+  if (permitted) {
+    checkpoint.attempts++;
+    // Persist the entire attempt plan before the first PUT. Each image then saves its result once.
+    for (const image of checkpoint.images) {
+      if (checkpoint.invalidIndices.includes(image.index) || checkpoint.outputs[image.index])
+        continue;
+      const key = imageOutputKey(row.id, image.index, createId(), image.format);
+      (checkpoint.attemptedKeys[image.index] ??= []).push(key);
+      plan.set(image.index, key);
+    }
+  }
   let ref = await files.save(checkpoint);
   const verifiedOutputs: [index: number, output: GeneratedObject][] = [];
   let failed = !checkpoint.receivedAll;
@@ -179,14 +232,17 @@ export async function materializeGeneration(
       failed = true;
       continue;
     }
+    const key = plan.get(image.index);
     try {
-      const output = await materializeImage(objects, files, checkpoint, image, decode, signal);
+      const output = await materializeImage(objects, files, checkpoint, image, key, decode, signal);
+      if (key && output.key !== key) checkpoint.attemptedKeys[image.index]!.pop();
       checkpoint.outputs[image.index] = output;
       verifiedOutputs.push([image.index, output]);
     } catch (error) {
-      if (error instanceof Error && error.message === 'IMAGE_OUTPUT_INVALID')
+      if (error instanceof Error && error.message === 'IMAGE_OUTPUT_INVALID') {
+        if (key) checkpoint.attemptedKeys[image.index]!.pop();
         checkpoint.invalidIndices.push(image.index);
-      else failed = true;
+      } else failed = true;
     }
     ref = await files.save(checkpoint);
   }
@@ -204,4 +260,164 @@ export async function materializeGeneration(
     return 'completed';
   }
   return 'other';
+}
+
+interface ImageBytes {
+  bytes: Buffer;
+  format: ImageFormat;
+  sha256: string;
+}
+
+async function readDownload(response: Response): Promise<ImageBytes | undefined> {
+  if (!response.ok || !response.body) {
+    await response.body?.cancel().catch(() => {});
+    if (retryableImageHttpStatus(response.status)) throw new Error('IMAGE_DOWNLOAD_FAILED');
+    return;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  const hash = createHash('sha256');
+  const prefix = Buffer.alloc(12);
+  let prefixSize = 0;
+  let size = 0;
+  try {
+    for (;;) {
+      const part = await reader.read();
+      if (part.done) break;
+      size += part.value.byteLength;
+      if (size > MAX_IMAGE_BYTES) return;
+      if (prefixSize < prefix.length) {
+        const count = Math.min(prefix.length - prefixSize, part.value.byteLength);
+        prefix.set(part.value.subarray(0, count), prefixSize);
+        prefixSize += count;
+      }
+      chunks.push(part.value);
+      hash.update(part.value);
+    }
+    const format = (['png', 'jpeg', 'webp'] as const).find((value) =>
+      matchesImageSignature(prefix.subarray(0, prefixSize), `image/${value}`),
+    );
+    if (format) return { bytes: Buffer.concat(chunks, size), format, sha256: hash.digest('hex') };
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+async function readResult(
+  image: ImageResult,
+  defaultFormat: ImageFormat,
+): Promise<ImageBytes | undefined> {
+  if ('download' in image) {
+    let complete: ImageBytes | undefined;
+    try {
+      await image.download(async (response) => {
+        complete = await readDownload(response);
+      });
+    } catch (error) {
+      if (!complete) throw error;
+    }
+    return complete;
+  }
+  if (image.base64.length > 4 * Math.ceil(MAX_IMAGE_BYTES / 3)) return;
+  const bytes = Buffer.from(image.base64, 'base64');
+  if (bytes.length > MAX_IMAGE_BYTES) return;
+  return {
+    bytes,
+    format: image.format ?? defaultFormat,
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+  };
+}
+
+export interface AsyncImageMetrics {
+  downloadMs: number;
+  cosPutMs: number;
+  totalBytes: number;
+}
+
+export async function materializeAsyncGeneration(
+  row: GenerationExecution,
+  images: (ImageResult | null)[],
+  store: GenerationStore,
+  objects: GenerationObjects,
+  decode: DecodeImage,
+  signal: AbortSignal,
+  metrics: AsyncImageMetrics,
+): Promise<{ outputs: GeneratedObject[]; outcome: ImageQueryOutcome }> {
+  const existing = await store.outputIndices(row.id);
+  const pending = images.flatMap((image, index) =>
+    image && !existing.has(index) ? [{ image, index }] : [],
+  );
+  const format =
+    row.command.route.outputSpec.fixedOutputFormat ?? row.command.input.output_format ?? 'png';
+  const outputs: GeneratedObject[] = [];
+  let retry: Extract<ImageQueryOutcome, { state: 'retry' }>['code'] | undefined;
+  for (let offset = 0; offset < pending.length; offset += 2) {
+    signal.throwIfAborted();
+    const readAt = monotonicMs();
+    const downloaded = await Promise.all(
+      pending.slice(offset, offset + 2).map(async ({ image, index }) => {
+        try {
+          const data = await readResult(image, format);
+          if (data) {
+            metrics.totalBytes += data.bytes.length;
+            return { ...data, index };
+          }
+        } catch (error) {
+          if (
+            !(error instanceof Error) ||
+            (error.message !== 'IMAGE_RESULT_UNSAFE' &&
+              (!(error.cause instanceof Error) ||
+                !['IMAGE_RESULT_UNSAFE', 'unexpected redirect'].includes(error.cause.message)))
+          )
+            retry = 'IMAGE_DOWNLOAD_FAILED';
+        }
+      }),
+    );
+    metrics.downloadMs += monotonicMs() - readAt;
+    const ready = [];
+    for (const result of downloaded) {
+      if (!result) continue;
+      try {
+        const dimensions = await decode(result.bytes, result.format);
+        ready.push({
+          ...result,
+          dimensions,
+          key: imageOutputKey(row.id, result.index, createId(), result.format),
+        });
+      } catch {
+        // A malformed image is ineligible for storage. Other indices retain their identity.
+      }
+    }
+    if (!ready.length) continue;
+    await store.rememberOutputKeys(
+      row,
+      ready.map(({ key }) => key),
+      signal,
+    );
+    const putAt = monotonicMs();
+    const uploaded = await Promise.all(
+      ready.map(async (result) => {
+        try {
+          const output = await putImage(
+            objects,
+            result.key,
+            result.bytes,
+            result.format,
+            result.sha256,
+            signal,
+          );
+          return { ...output, ...result.dimensions };
+        } catch {
+          retry ??= 'IMAGE_STORAGE_UNAVAILABLE';
+        }
+      }),
+    );
+    metrics.cosPutMs += monotonicMs() - putAt;
+    outputs.push(...uploaded.filter((output) => output !== undefined));
+  }
+  return {
+    outputs,
+    outcome: retry ? { state: 'retry', code: retry } : { state: 'returned' },
+  };
 }

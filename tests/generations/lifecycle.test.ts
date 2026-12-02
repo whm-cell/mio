@@ -1,7 +1,7 @@
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir } from 'node:fs/promises';
 import * as fs from 'node:fs/promises';
 vi.mock('node:fs/promises', async (original) => ({
   ...(await original<typeof fs>()),
@@ -15,6 +15,7 @@ import { createGenerationHandler } from '../../src/generations/image/http.ts';
 import type { GenerationTransports } from '../../src/generations/image/runner.ts';
 import { generationFixture } from './fixture.ts';
 import { GenerationFiles } from '../../src/generations/image/files.ts';
+import { imageOutputKey } from '../../src/generations/image/contracts.ts';
 
 it('closes image admission while a legacy HEAD is hung without creating a job', async () => {
   const f = await generationFixture();
@@ -170,7 +171,7 @@ it.each([
       const result = await service.getImage(f.actor, job.jobId);
       if (expectedStatus === 'failed') {
         expect(result).toMatchObject({
-          errorCode: 'IMAGE_QUERY_UNKNOWN',
+          errorCode: 'IMAGE_QUERY_FAILED',
           assetIds: [],
           outputs: [],
         });
@@ -511,8 +512,7 @@ it('freezes the first encrypted credential but queries an admitted async task wi
     expect(headers.Authorization ?? headers.authorization).toBe('Bearer initial-image-key');
     expect(f.asyncTransport.submit.mock.calls[0]![1]).toBe('initial-image-key');
     expect(f.asyncTransport.query.mock.calls[0]![1]).toBe('rotated-image-key');
-    const receipt = await readFile(join(f.directory, async.jobId, 'receipt.json'), 'utf8');
-    expect(receipt).not.toContain('image-key');
+    expect(await readdir(f.directory)).not.toContain(async.jobId);
     const metadata = (
       await f.pool.query('SELECT command,admitted FROM mio_image_jobs WHERE id=$1', [async.jobId])
     ).rows[0];
@@ -624,14 +624,14 @@ it('retains an old submitted task identity and unusable frozen template without 
       async_max_queries=2,next_query_at=now() WHERE id=$1`,
       [job.jobId, template],
     );
-    await f.start();
+    await f.start({ transport: f.transport });
     await vi.waitFor(
       async () =>
-        expect((await f.service.getImage(f.actor, job.jobId)).errorCode).toBe('IMAGE_QUERY_LIMIT'),
+        expect((await f.service.getImage(f.actor, job.jobId)).errorCode).toBe('IMAGE_QUERY_FAILED'),
       { timeout: 6000 },
     );
     await f.stop();
-    await f.start();
+    await f.start({ transport: f.transport });
     expect(f.transport).not.toHaveBeenCalled();
     expect(f.asyncTransport.submit).not.toHaveBeenCalled();
     expect(f.asyncTransport.query).not.toHaveBeenCalled();
@@ -827,46 +827,50 @@ it('retains durable original bytes after COS failure and recovers assets without
   }
 }, 15000);
 
-it.each(['in-process', 'restart'])(
-  'recovers the final async result ahead of PG after %s and deadline expiry',
-  async (recovery) => {
+it.each(['materializing', 'materialization_failed'] as const)(
+  'recovers a historical async %s checkpoint after the query deadline without another POST or GET',
+  async (state) => {
     const f = await generationFixture();
-    const checkpoint = vi.spyOn(f.store, 'checkpoint');
     try {
-      const job = await f.admit(randomUUID(), 'async checkpoint fault', { async: true }, true);
-      await f.pool.query('UPDATE mio_image_jobs SET async_max_queries=1 WHERE id=$1', [job.jobId]);
-      checkpoint.mockImplementationOnce(async (row) => {
-        expect(row.phase).toBe('querying');
-        const saved = await f.files.load(row.id, row.command.messageId, 1);
-        expect(saved?.checkpoint.receivedAll).toBe(true);
-        expect(await f.files.read(row.id, saved!.checkpoint.images[0]!)).toEqual(f.bytes);
-        await f.pool.query(
-          "UPDATE mio_image_jobs SET async_deadline=now()-interval '1 second' WHERE id=$1",
-          [row.id],
-        );
-        throw new Error('transient PG failure after durable async result');
-      });
-      await f.start();
-      await vi.waitFor(() => expect(checkpoint).toHaveBeenCalled(), { timeout: 6000 });
-      if (recovery === 'restart') {
-        await f.stop();
-        await f.start();
+      const job = await f.admit(randomUUID(), 'historical async receipt', { async: true }, true);
+      const ready = (await f.store.claim())!;
+      await f.store.submitting(ready);
+      await f.store.submitted(ready, 'original-upstream-task');
+      await f.pool.query('UPDATE mio_image_jobs SET next_query_at=now() WHERE id=$1', [job.jobId]);
+      const waiting = (await f.store.claim())!;
+      const row = (await f.store.beginQuery(waiting))!;
+      const saved = await f.files.receive(
+        row.id,
+        row.command.messageId,
+        1,
+        [{ base64: f.bytes.toString('base64') }],
+        'png',
+      );
+      await f.store.checkpoint(row, saved.ref);
+      if (state === 'materialization_failed') await f.store.terminal(row, state, null);
+      await f.pool.query(
+        "UPDATE mio_image_jobs SET async_deadline=now()-interval '1 second' WHERE id=$1",
+        [row.id],
+      );
+      const service = await f.start();
+      if (state === 'materialization_failed') {
+        expect((await service.getImage(f.actor, job.jobId)).recoverable).toBe(true);
+        await service.recoverImage(f.actor, job.jobId);
       }
       await vi.waitFor(
-        async () => expect((await f.service.getImage(f.actor, job.jobId)).status).toBe('completed'),
+        async () => expect((await service.getImage(f.actor, job.jobId)).status).toBe('completed'),
         { timeout: 6000 },
       );
-      expect((await f.service.getImage(f.actor, job.jobId)).assetIds).toHaveLength(1);
+      expect((await service.getImage(f.actor, job.jobId)).assetIds).toHaveLength(1);
       expect(
         (await f.pool.query('SELECT query_attempt FROM mio_image_jobs WHERE id=$1', [job.jobId]))
           .rows[0].query_attempt,
       ).toBe(1);
-      expect(f.asyncTransport.submit).toHaveBeenCalledTimes(1);
-      expect(f.asyncTransport.query).toHaveBeenCalledTimes(1);
+      expect(f.asyncTransport.submit).not.toHaveBeenCalled();
+      expect(f.asyncTransport.query).not.toHaveBeenCalled();
       expect(f.transport).not.toHaveBeenCalled();
       expect([...f.stored.values()][0]!.bytes).toEqual(f.bytes);
     } finally {
-      checkpoint.mockRestore();
       await f.close();
     }
   },
@@ -909,85 +913,72 @@ it('checks the absolute query deadline after all four execution permits were occ
   }
 }, 15000);
 
-it('blocks new generation after a real file write exhausts storage, including after restart', async () => {
-  const f = await generationFixture();
-  const originalOpen = (await vi.importActual<typeof fs>('node:fs/promises')).open;
-  const opened = vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
-    const file = await originalOpen(...args);
-    if (String(args[0]).endsWith('.png'))
-      vi.spyOn(file, 'writeFile').mockRejectedValue(
-        Object.assign(new Error('disk full'), { code: 'ENOSPC' }),
+it.each(['file', 'directory'] as const)(
+  'a synchronous %s I/O failure affects only its own job',
+  async (failure) => {
+    const f = await generationFixture();
+    const original = await vi.importActual<typeof fs>('node:fs/promises');
+    const diskError = Object.assign(new Error('fixture disk fault'), { code: 'ENOSPC' });
+    let failed = false;
+    const opened = vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+      const file = await original.open(...args);
+      if (failure === 'file' && !failed && String(args[0]).endsWith('.png')) {
+        failed = true;
+        vi.spyOn(file, 'writeFile').mockRejectedValueOnce(diskError);
+      }
+      return file;
+    });
+    const mkdir = vi.spyOn(fs, 'mkdir').mockImplementation(async (...args) => {
+      if (failure === 'directory' && !failed && String(args[0]).startsWith(f.directory + '/')) {
+        failed = true;
+        throw diskError;
+      }
+      return original.mkdir(...args);
+    });
+    try {
+      const service = await f.start();
+      const requestId = randomUUID();
+      const job = await service.createImage(f.actor, requestId, f.modelRef, {
+        prompt: 'disk fault',
+      });
+      await vi.waitFor(async () =>
+        expect(await service.getImage(f.actor, job.jobId)).toMatchObject({
+          status: 'failed',
+          errorCode: 'IMAGE_STORAGE_UNAVAILABLE',
+          recoverable: false,
+        }),
       );
-    return file;
-  });
-  try {
-    await f.start();
-    const requestId = randomUUID();
-    const job = await f.service.createImage(f.actor, requestId, f.modelRef, {
-      prompt: 'disk fault',
-    });
-    await vi.waitFor(
-      async () =>
-        expect((await f.service.getImage(f.actor, job.jobId)).status).toBe(
-          'materialization_failed',
-        ),
-      { timeout: 6000 },
-    );
-    opened.mockRestore();
-    await expect(
-      f.service.createImage(f.actor, randomUUID(), f.modelRef, { prompt: 'must not generate' }),
-    ).rejects.toMatchObject({ code: 'COMPUTE_STORAGE_UNAVAILABLE' });
-    expect(
-      (await f.service.createImage(f.actor, requestId, f.modelRef, { prompt: 'disk fault' })).jobId,
-    ).toBe(job.jobId);
-    await f.stop();
-    await f.start();
-    await expect(
-      f.service.createImage(f.actor, randomUUID(), f.modelRef, { prompt: 'still blocked' }),
-    ).rejects.toMatchObject({ code: 'COMPUTE_STORAGE_UNAVAILABLE' });
-    expect(f.transport).toHaveBeenCalledTimes(1);
-    const files = await readdir(join(f.directory, job.jobId));
-    expect(files).toContain('receipt.json');
-  } finally {
-    opened.mockRestore();
-    await f.close();
-  }
-});
-
-it('persists the admission block when the result directory cannot be created', async () => {
-  const f = await generationFixture();
-  const originalMkdir = (await vi.importActual<typeof fs>('node:fs/promises')).mkdir;
-  const mkdir = vi.spyOn(fs, 'mkdir').mockImplementation(async (...args) => {
-    if (String(args[0]).startsWith(f.directory + '/'))
-      throw Object.assign(new Error('directory quota exhausted'), { code: 'EDQUOT' });
-    return originalMkdir(...args);
-  });
-  try {
-    await f.start();
-    const job = await f.service.createImage(f.actor, randomUUID(), f.modelRef, {
-      prompt: 'directory fault',
-    });
-    await vi.waitFor(async () =>
+      expect(failed).toBe(true);
       expect(
-        (
-          await f.pool.query('SELECT storage_failed FROM mio_image_executions WHERE job_id=$1', [
-            job.jobId,
-          ])
-        ).rows[0].storage_failed,
-      ).toBe(true),
-    );
-    mkdir.mockRestore();
-    await f.stop();
-    await f.start();
-    await expect(
-      f.service.createImage(f.actor, randomUUID(), f.modelRef, { prompt: 'must remain blocked' }),
-    ).rejects.toMatchObject({ code: 'COMPUTE_STORAGE_UNAVAILABLE' });
-    expect(f.transport).toHaveBeenCalledTimes(1);
-  } finally {
-    mkdir.mockRestore();
-    await f.close();
-  }
-});
+        (await service.createImage(f.actor, requestId, f.modelRef, { prompt: 'disk fault' })).jobId,
+      ).toBe(job.jobId);
+      // A flag written by the prior release no longer blocks any admissions.
+      await f.pool.query('UPDATE mio_image_executions SET storage_failed=true WHERE job_id=$1', [
+        job.jobId,
+      ]);
+      const next = await service.createImage(f.actor, randomUUID(), f.modelRef, {
+        prompt: 'subsequent',
+      });
+      await vi.waitFor(async () =>
+        expect((await service.getImage(f.actor, next.jobId)).status).toBe('completed'),
+      );
+      await f.stop();
+      const restarted = await f.start();
+      const after = await restarted.createImage(f.actor, randomUUID(), f.modelRef, {
+        prompt: 'after restart',
+      });
+      await vi.waitFor(async () =>
+        expect((await restarted.getImage(f.actor, after.jobId)).status).toBe('completed'),
+      );
+      expect(f.transport).toHaveBeenCalledTimes(3);
+      expect(opened.mock.calls.some(([key]) => String(key).includes('.write-'))).toBe(false);
+    } finally {
+      opened.mockRestore();
+      mkdir.mockRestore();
+      await f.close();
+    }
+  },
+);
 
 it('retains a committed output while a recovered second output fails HEAD', async () => {
   const f = await generationFixture();
@@ -1097,6 +1088,122 @@ it('reconciles an ambiguous successful COS write by its saved physical identity'
     expect((await f.service.getImage(f.actor, job.jobId)).assetIds).toHaveLength(1);
     expect(f.stored.size).toBe(1);
     expect([...f.stored.values()][0]!.bytes).toEqual(f.bytes);
+  } finally {
+    await f.close();
+  }
+});
+
+it.each(['async', 'sync-json', 'multipart'] as const)(
+  'sends one physical %s image POST when Fetch sees a 421 response',
+  async (mode) => {
+    const f = await generationFixture('image-kling-v3');
+    const received: { method?: string; contentType?: string; body: Buffer }[] = [];
+    const server = createServer(async (request, response) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.from(chunk));
+      received.push({
+        method: request.method!,
+        contentType: request.headers['content-type']!,
+        body: Buffer.concat(chunks),
+      });
+      response.writeHead(421).end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address() as { port: number };
+    const actualFetch = globalThis.fetch;
+    const native = vi.spyOn(globalThis, 'fetch').mockImplementation((url, options) => {
+      expect(new URL(String(url)).origin).toBe('https://api.onelinkai.cloud');
+      return actualFetch('http://127.0.0.1:' + address.port, options);
+    });
+    try {
+      const source = mode === 'multipart' ? await f.addImageSource() : undefined;
+      const service = await f.start({});
+      const prompt = 'strictly one generation POST';
+      const job = await service.createImage(
+        f.actor,
+        randomUUID(),
+        mode === 'async' ? f.asyncModelRef : f.modelRef,
+        {
+          prompt,
+          ...(mode === 'async' ? { async: true } : {}),
+          ...(source ? { operation: 'edit', imageAssetId: source.assetId } : {}),
+        },
+      );
+      await vi.waitFor(async () =>
+        expect(await service.getImage(f.actor, job.jobId)).toMatchObject({
+          status: 'unknown',
+          errorCode: 'IMAGE_SUBMISSION_UNKNOWN',
+          recoverable: false,
+        }),
+      );
+      expect(native).toHaveBeenCalledOnce();
+      expect(received).toHaveLength(1);
+      const post = received[0]!;
+      expect(post.method).toBe('POST');
+      if (mode === 'multipart') {
+        expect(post.contentType).toMatch(/^multipart\/form-data; boundary=/);
+        const response = new Response(new Uint8Array(post.body), {
+          headers: { 'content-type': post.contentType! },
+        });
+        const form = await response.formData();
+        expect(form.get('prompt')).toBe(prompt);
+        expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(f.bytes);
+      } else {
+        expect(post.contentType).toBe('application/json');
+        expect(JSON.parse(post.body.toString()).prompt).toBe(prompt);
+      }
+      await f.stop();
+      await f.start({});
+      await expect(f.service.recoverImage(f.actor, job.jobId)).rejects.toMatchObject({
+        code: 'RESULT_CONFLICT',
+      });
+      expect(received).toHaveLength(1);
+    } finally {
+      native.mockRestore();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await f.close();
+    }
+  },
+);
+
+it('adopts an exact historical COS receipt even when its original local file is missing', async () => {
+  const f = await generationFixture();
+  try {
+    const job = await f.admit(randomUUID(), 'legacy confirmed receipt');
+    const row = (await f.store.claim())!;
+    const { checkpoint } = await f.files.receive(
+      row.id,
+      row.command.messageId,
+      1,
+      [{ base64: f.bytes.toString('base64') }],
+      'png',
+    );
+    const key = imageOutputKey(row.id, 0, randomUUID(), 'png');
+    const sha256 = checkpoint.images[0]!.sha256;
+    const signal = AbortSignal.timeout(1000);
+    checkpoint.outputs[0] = await f.objects.putImage!(key, f.bytes, 'png', sha256, signal);
+    checkpoint.attemptedKeys[0] = [key];
+    const ref = await f.files.save(checkpoint);
+    await f.store.checkpoint(row, ref);
+    await f.store.terminal(row, 'materialization_failed', null);
+    await fs.unlink(join(f.directory, checkpoint.images[0]!.file));
+    const service = await f.start();
+    expect((await service.getImage(f.actor, job.jobId)).recoverable).toBe(true);
+    await service.recoverImage(f.actor, job.jobId);
+    await vi.waitFor(async () =>
+      expect((await service.getImage(f.actor, job.jobId)).status).toBe('completed'),
+    );
+    expect(f.objects.head).toHaveBeenCalledWith(key, expect.any(AbortSignal));
+    expect(f.objects.putImage).toHaveBeenCalledOnce();
+    expect(f.transport).not.toHaveBeenCalled();
+    expect(
+      (
+        await f.pool.query('SELECT width,height FROM mio_asset_history WHERE business_task_id=$1', [
+          job.jobId,
+        ])
+      ).rows,
+    ).toEqual([{ width: null, height: null }]);
   } finally {
     await f.close();
   }

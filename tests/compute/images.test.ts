@@ -66,11 +66,19 @@ it('reads the job state and sparse outputs on the same side of a PostgreSQL comm
         requestedCount: 3,
         status: 'materializing',
         errorCode: null,
+        recoverable: false,
         assetIds: [later.assetId],
         outputs: [{ index: 2, assetId: later.assetId }],
       });
       expect(read).toHaveBeenCalledTimes(1);
-      expect(columns).toEqual(['id', 'state', 'error_code', 'requested_count', 'outputs']);
+      expect(columns).toEqual([
+        'id',
+        'state',
+        'error_code',
+        'requested_count',
+        'recoverable',
+        'outputs',
+      ]);
     } finally {
       read.mockRestore();
     }
@@ -79,6 +87,7 @@ it('reads the job state and sparse outputs on the same side of a PostgreSQL comm
       requestedCount: 3,
       status: 'partial',
       errorCode: null,
+      recoverable: false,
       assetIds: [earlier.assetId, later.assetId],
       outputs: [
         { index: 1, assetId: earlier.assetId },
@@ -159,12 +168,7 @@ it('deduplicates concurrent requests before provider availability and rolls back
     const requestId = randomUUID();
     const jobs = await Promise.all(Array.from({ length: 12 }, () => f.admit(requestId)));
     expect(new Set(jobs.map((job) => job.jobId)).size).toBe(1);
-    const withoutProvider = createGenerationAdmission(
-      f.store,
-      f.files,
-      f.objects.head,
-      () => undefined,
-    );
+    const withoutProvider = createGenerationAdmission(f.store, f.objects.head, () => undefined);
     expect(
       (await withoutProvider(f.actor, requestId, f.modelRef, { prompt: 'fixture' })).jobId,
     ).toBe(jobs[0]!.jobId);
@@ -202,7 +206,7 @@ it('enforces 32 active jobs per owner and 1000 globally while preserving histori
       SELECT gen_random_uuid(),'other-'||i,gen_random_uuid(),'fixture',$1,'accepted' FROM generate_series(1,968) i`,
       [row.command],
     );
-    const admission = createGenerationAdmission(f.store, f.files, f.objects.head, () => f.provider);
+    const admission = createGenerationAdmission(f.store, f.objects.head, () => f.provider);
     const snapshot = await f.provider.snapshotImage(f.actor, f.modelRef);
     const next = {
       ...row.command,

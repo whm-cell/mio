@@ -586,7 +586,7 @@ it('recovers an image with a durable upstream identity through query only', asyn
   try {
     f.asyncTransport.query.mockImplementationOnce(async () => {
       await firstQuery.promise;
-      return { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' };
+      return { state: 'failed', code: 'IMAGE_QUERY_FAILED' };
     });
     const images = await f.start();
     api = await serveCanvas(f.database.url, f.actor, randomUUID(), false, undefined, images);

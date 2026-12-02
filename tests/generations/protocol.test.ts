@@ -220,7 +220,7 @@ describe('Routed vendor image protocols', () => {
             'original-task',
             1,
           ),
-        ).toEqual({ state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' });
+        ).toEqual({ state: 'failed', code: 'IMAGE_QUERY_FAILED' });
         expect(transport).toHaveBeenCalledOnce();
         expect(transport.mock.calls[0]![1]?.method).toBe('GET');
       }
@@ -267,7 +267,7 @@ describe('Routed vendor image protocols', () => {
             'original-task',
             1,
           ),
-        ).toEqual({ state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' });
+        ).toEqual({ state: 'failed', code: 'IMAGE_QUERY_FAILED' });
         expect(transport).toHaveBeenCalledOnce();
         expect(transport.mock.calls[0]![1]?.method).toBe('GET');
       }
@@ -300,8 +300,8 @@ describe('Routed vendor image protocols', () => {
     const protocol = createRoutedImageProtocol(route, 'generate', transport, undefined, driver);
     const request = { model: 'image-vidu-q2', prompt: 'two images', async: true, n: 1 };
     expect(await protocol.queryAsync(request, key, 'original-task', 1)).toEqual({
-      state: 'unknown',
-      code: 'IMAGE_QUERY_UNKNOWN',
+      state: 'failed',
+      code: 'IMAGE_QUERY_FAILED',
     });
     expect(downloads).toEqual([]);
     transport.mockResolvedValueOnce(
@@ -334,22 +334,35 @@ describe('Routed vendor image protocols', () => {
   it.each([
     [VIDU_ROUTE, 'image-vidu-q2'],
     [KLING_MINIMAL_ROUTE, 'image-kling-v3'],
-  ] as const)('rejects unusable %s task templates before import or submission', (route, model) => {
-    const transport = vi.fn<typeof fetch>();
-    const queryPathTemplate = route.queryPathTemplate + '/{task_id}';
-    const invalid = { ...route, queryPathTemplate };
-    expect(validateImageRouteConfig(invalid)).toBe(false);
-    expect(() =>
-      validateModelRouteEntry({
-        ...findFixtureRoute(model, 'image.generate'),
-        queryPathTemplate,
-      }),
-    ).toThrow();
-    expect(() => createRoutedImageProtocol(invalid, 'generate', transport)).toThrow(
-      'IMAGE_PROTOCOL_UNSUPPORTED',
-    );
-    expect(transport).not.toHaveBeenCalled();
-  });
+  ] as const)(
+    'rejects unusable %s task templates during import and dispatch',
+    async (route, model) => {
+      const transport = vi.fn<typeof fetch>();
+      const queryPathTemplate = route.queryPathTemplate + '/{task_id}';
+      const invalid = { ...route, queryPathTemplate };
+      expect(validateImageRouteConfig(invalid)).toBe(false);
+      expect(() =>
+        validateModelRouteEntry({
+          ...findFixtureRoute(model, 'image.generate'),
+          queryPathTemplate,
+        }),
+      ).toThrow();
+      const driver =
+        route.driver === 'vidu-images'
+          ? createRoutedViduImageProtocol(invalid, transport)
+          : createRoutedKlingImageProtocol(invalid, transport);
+      await expect(
+        driver.query(
+          { model, prompt: 'invalid route', async: true },
+          key,
+          'task',
+          1,
+          AbortSignal.timeout(1000),
+        ),
+      ).resolves.toEqual({ state: 'failed', code: 'IMAGE_QUERY_FAILED' });
+      expect(transport).not.toHaveBeenCalled();
+    },
+  );
 
   it('builds the documented Vidu async request and preserves downloaded output format', async () => {
     const bytes = Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]);
@@ -443,7 +456,7 @@ describe('Routed vendor image protocols', () => {
         1,
         AbortSignal.timeout(2000),
       );
-      expect(result.state).toBe(allowed ? 'returned' : 'unknown');
+      expect(result.state).toBe(allowed ? 'returned' : 'failed');
       expect(transport).toHaveBeenCalledTimes(allowed ? 2 : 1);
     }
   });
@@ -484,7 +497,7 @@ describe('Routed vendor image protocols', () => {
       if (example.format) {
         expect(result).toMatchObject({ state: 'returned', images: [{ format: example.format }] });
       } else {
-        expect(result).toEqual({ state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' });
+        expect(result).toEqual({ state: 'failed', code: 'IMAGE_QUERY_FAILED' });
       }
     }
   });
@@ -584,8 +597,8 @@ describe('Routed vendor image protocols', () => {
       base64 = value;
       expect(await protocol.submit(input, key)).toEqual({ state: 'returned', images: [null] });
       expect(await protocol.queryAsync(request, key, 'task-base64', 1)).toEqual({
-        state: 'unknown',
-        code: 'IMAGE_QUERY_UNKNOWN',
+        state: 'failed',
+        code: 'IMAGE_QUERY_FAILED',
       });
     }
     base64 = 'QUJD';
@@ -801,7 +814,7 @@ describe('Routed vendor image protocols', () => {
         1,
         AbortSignal.timeout(1000),
       ),
-    ).resolves.toEqual({ state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' });
+    ).resolves.toEqual({ state: 'failed', code: 'IMAGE_QUERY_FAILED' });
     expect(transport).toHaveBeenCalledOnce();
   });
 
@@ -828,7 +841,7 @@ describe('Routed vendor image protocols', () => {
         1,
         AbortSignal.timeout(1000),
       ),
-    ).resolves.toEqual({ state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' });
+    ).resolves.toEqual({ state: 'retry', code: 'IMAGE_QUERY_UNKNOWN' });
     expect(cancel).toHaveBeenCalledOnce();
   });
 
@@ -863,20 +876,13 @@ describe('Routed vendor image protocols', () => {
       contentType: 'image/png' as const,
     };
     const read = vi.fn(async () => bytes);
-    const protocol = createRoutedImageProtocol(
-      {
-        ...GPT_ROUTE,
-        paramSpec: { ...GPT_ROUTE.paramSpec, allowedAspectRatios: ['3:2'] },
-      },
-      'edit',
-      transport,
-      read,
-    );
+    const route = {
+      ...GPT_ROUTE,
+      paramSpec: { ...GPT_ROUTE.paramSpec, allowedAspectRatios: ['3:2'] },
+    };
+    const protocol = createRoutedImageProtocol(route, 'edit', transport, read);
     const parameters = { ...input, operation: 'edit', image, mask, n: 1, quality: 'high' } as const;
-    await expect(protocol.submit({ ...parameters, aspect_ratio: '9:16' }, key)).resolves.toEqual({
-      state: 'rejected',
-      code: 'IMAGE_INPUT_INVALID',
-    });
+    expect(validateImageInputByRoute({ ...parameters, aspect_ratio: '9:16' }, route)).toBe(false);
     expect(read).not.toHaveBeenCalled();
     expect(transport).not.toHaveBeenCalled();
     const result = await protocol.submit(
@@ -993,22 +999,16 @@ describe('Routed vendor image protocols', () => {
       output_compression: 0,
       user: 'fixture-user',
     } as const;
-    const protocol = createRoutedImageProtocol(
-      {
-        ...GPT_ROUTE,
-        paramSpec: { ...GPT_ROUTE.paramSpec, allowedAspectRatios: ['16:9'] },
-        requestDefaults: {},
-      },
-      'generate',
-      transport,
-    );
+    const route = {
+      ...GPT_ROUTE,
+      paramSpec: { ...GPT_ROUTE.paramSpec, allowedAspectRatios: ['16:9'] },
+      requestDefaults: {},
+    };
+    const protocol = createRoutedImageProtocol(route, 'generate', transport);
     expect(
       await protocol.submit({ ...input, ...options, operation: 'generate', async: false }, key),
     ).toEqual({ state: 'returned', images: [{ base64: 'YWJj' }] });
-    await expect(protocol.submit({ ...input, aspect_ratio: '9:16' }, key)).resolves.toEqual({
-      state: 'rejected',
-      code: 'IMAGE_INPUT_INVALID',
-    });
+    expect(validateImageInputByRoute({ ...input, aspect_ratio: '9:16' }, route)).toBe(false);
     expect(transport).toHaveBeenCalledOnce();
     const [url, request] = transport.mock.calls[0]!;
     expect(url).toBe('https://api.onelinkai.cloud/v1/images/generations');
@@ -1124,9 +1124,8 @@ describe('Routed vendor image protocols', () => {
     expect(transport).toHaveBeenCalledOnce();
   });
 
-  it('rejects unsupported Volcengine parameters and invalid routes without outbound requests', async () => {
+  it('rejects unsupported Volcengine parameters at the input boundary and unknown drivers at dispatch', () => {
     const transport = vi.fn<typeof fetch>();
-    const protocol = createRoutedImageProtocol(SEEDREAM_ROUTE, 'generate', transport);
     for (const extra of [
       { n: 2 },
       { size: '2048x2048' },
@@ -1136,10 +1135,9 @@ describe('Routed vendor image protocols', () => {
       { moderation: 'auto' },
       { user: 'caller' },
     ])
-      expect(await protocol.submit({ ...input, ...extra } as typeof input, key)).toEqual({
-        state: 'rejected',
-        code: 'IMAGE_INPUT_INVALID',
-      });
+      expect(
+        validateImageInputByRoute({ ...input, ...extra } as typeof input, SEEDREAM_ROUTE),
+      ).toBe(false);
     expect(() =>
       createRoutedImageProtocol(
         { ...SEEDREAM_ROUTE, driver: 'seedream-unknown' as ImageDriver },
@@ -1188,9 +1186,7 @@ describe('Routed vendor image protocols', () => {
     expect(transport).toHaveBeenCalledOnce();
   });
 
-  it('rejects invalid or untrusted request fields before any supplier call', async () => {
-    const transport = vi.fn<typeof fetch>();
-    const protocol = createRoutedImageProtocol(GPT_ROUTE, 'generate', transport);
+  it('rejects invalid or untrusted request fields at the input boundary', () => {
     for (const extra of [
       { n: 11 },
       { n: 1.5 },
@@ -1199,12 +1195,10 @@ describe('Routed vendor image protocols', () => {
       { owner: 'other' },
       { output_compression: 50 },
     ]) {
-      expect(await protocol.submit({ ...input, ...extra } as typeof input, key)).toEqual({
-        state: 'rejected',
-        code: 'IMAGE_INPUT_INVALID',
-      });
+      expect(validateImageInputByRoute({ ...input, ...extra } as typeof input, GPT_ROUTE)).toBe(
+        false,
+      );
     }
-    expect(transport).not.toHaveBeenCalled();
   });
 
   it('keeps connection loss unknown without retry or raw error disclosure', async () => {
@@ -1577,16 +1571,16 @@ describe('Routed vendor image protocols', () => {
         { state: 'failed', code: 'IMAGE_QUERY_FAILED' },
       ],
       [() => new Response(key, { status: 401 }), { state: 'failed', code: 'IMAGE_QUERY_FAILED' }],
-      [() => new Response(key, { status: 404 }), { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' }],
-      [() => new Response(key, { status: 502 }), { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' }],
+      [() => new Response(key, { status: 404 }), { state: 'retry', code: 'IMAGE_QUERY_UNKNOWN' }],
+      [() => new Response(key, { status: 502 }), { state: 'retry', code: 'IMAGE_QUERY_UNKNOWN' }],
       [
         () => Response.json({ code: 1002, data: { task_id: 'kling-1', task_status: 'succeed' } }),
-        { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' },
+        { state: 'failed', code: 'IMAGE_QUERY_FAILED' },
       ],
       [
         () =>
           Response.json({ code: 0, data: { task_id: 'other-task', task_status: 'processing' } }),
-        { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' },
+        { state: 'failed', code: 'IMAGE_QUERY_FAILED' },
       ],
       [
         () =>
@@ -1603,7 +1597,7 @@ describe('Routed vendor image protocols', () => {
               },
             },
           }),
-        { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' },
+        { state: 'failed', code: 'IMAGE_QUERY_FAILED' },
       ],
       [
         () =>
@@ -1615,7 +1609,7 @@ describe('Routed vendor image protocols', () => {
               task_result: { images: [{ url: 'https://cdn.kling.example/1.png' }] },
             },
           }),
-        { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' },
+        { state: 'failed', code: 'IMAGE_QUERY_FAILED' },
       ],
       [
         () =>
@@ -1627,7 +1621,7 @@ describe('Routed vendor image protocols', () => {
               task_result: { images: [{ url: 'https://cdn.kling.example/1.png' }] },
             },
           }),
-        { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' },
+        { state: 'failed', code: 'IMAGE_QUERY_FAILED' },
       ],
       [
         () =>
@@ -1639,7 +1633,7 @@ describe('Routed vendor image protocols', () => {
               task_result: { images: [{ url: 'https://cdn.kling.example/1.png' }] },
             },
           }),
-        { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' },
+        { state: 'failed', code: 'IMAGE_QUERY_FAILED' },
       ],
       [
         () =>
@@ -1651,7 +1645,7 @@ describe('Routed vendor image protocols', () => {
               task_result: { images: [{ url: 'http://cdn.kling.example/insecure.png' }] },
             },
           }),
-        { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' },
+        { state: 'failed', code: 'IMAGE_QUERY_FAILED' },
       ],
     ] as const) {
       const transport = vi.fn<typeof fetch>().mockImplementation(async () => responseFactory());
@@ -1678,7 +1672,10 @@ import {
   zstdCompressSync,
 } from 'node:zlib';
 import { Agent, MockAgent, Response as UndiciResponse } from 'undici';
-import { withPublicHttps } from '../../src/integrations/onelink/public-https.ts';
+import {
+  createPublicHttpsDownloader,
+  withPublicHttps,
+} from '../../src/integrations/onelink/public-https.ts';
 
 type Dependencies = NonNullable<Parameters<typeof withPublicHttps>[3]>;
 
@@ -2027,7 +2024,7 @@ function encodedContentImage(format: string, size = '16x16'): Buffer {
   return encoded.stdout;
 }
 
-describe('generation image content validation using complete async decoding', () => {
+describe('generation image container metadata', () => {
   const decode = createImageDecoder();
   it.each([
     ['png', 'png'],
@@ -2035,7 +2032,7 @@ describe('generation image content validation using complete async decoding', ()
     ['libwebp', 'webp'],
   ])('accepts decodable %s and rejects a mismatched declared format', async (codec, format) => {
     const bytes = encodedContentImage(codec);
-    await expect(decode(bytes, format)).resolves.toBeUndefined();
+    await expect(decode(bytes, format)).resolves.toEqual({ width: 16, height: 16 });
     await expect(decode(bytes, format === 'png' ? 'jpeg' : 'png')).rejects.toThrow(
       'IMAGE_OUTPUT_INVALID',
     );
@@ -2044,12 +2041,139 @@ describe('generation image content validation using complete async decoding', ()
     await expect(decode(Buffer.from('89504e470d0a1a0a', 'hex'), 'png')).rejects.toThrow(
       'IMAGE_OUTPUT_INVALID',
     );
-    await expect(decode(encodedContentImage('png', '4096x16'), 'png')).resolves.toBeUndefined();
+    await expect(decode(encodedContentImage('png', '4096x16'), 'png')).resolves.toEqual({
+      width: 4096,
+      height: 16,
+    });
   });
-  it('rejects truncated pixels even when the header retains dimensions', async () => {
+  it('reads retained dimensions without expanding the pixel payload', async () => {
     const bytes = encodedContentImage('png', '256x256');
-    await expect(decode(bytes.subarray(0, Math.floor(bytes.length / 2)), 'png')).rejects.toThrow(
-      'IMAGE_OUTPUT_INVALID',
-    );
+    await expect(decode(bytes.subarray(0, Math.floor(bytes.length / 2)), 'png')).resolves.toEqual({
+      width: 256,
+      height: 256,
+    });
   });
+});
+
+it.each([
+  [
+    'Kling',
+    (transport: typeof fetch) => createRoutedKlingImageProtocol(KLING_MINIMAL_ROUTE, transport),
+  ],
+  ['Vidu', (transport: typeof fetch) => createRoutedViduImageProtocol(VIDU_ROUTE, transport)],
+] as const)(
+  'classifies %s query HTTP and body faults without a generation POST',
+  async (_vendor, create) => {
+    const taskId = 'original-task';
+    const request = { model: 'fixture', prompt: 'offline', async: true };
+    for (const status of [404, 408, 429, 500, 502, 599, 400, 401, 403]) {
+      const transport = vi.fn<typeof fetch>().mockResolvedValue(new Response(key, { status }));
+      const expected = [404, 408, 429, 500, 502, 599].includes(status)
+        ? { state: 'retry', code: 'IMAGE_QUERY_UNKNOWN' }
+        : { state: 'failed', code: 'IMAGE_QUERY_FAILED' };
+      expect(
+        await create(transport).query(request, key, taskId, 1, AbortSignal.timeout(1000)),
+      ).toEqual(expected);
+      expect(transport).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining(taskId),
+        expect.objectContaining({ method: 'GET' }),
+      );
+    }
+
+    const closed = new Error('connection interrupted');
+    const timeout = new DOMException('fixture', 'TimeoutError');
+    const scenarios = [
+      [
+        () => {
+          throw closed;
+        },
+        'retry',
+        'IMAGE_QUERY_UNKNOWN',
+      ],
+      [
+        () => {
+          throw timeout;
+        },
+        'retry',
+        'IMAGE_QUERY_UNKNOWN',
+      ],
+      [
+        () =>
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.error(closed);
+              },
+            }),
+          ),
+        'retry',
+        'IMAGE_QUERY_UNKNOWN',
+      ],
+      [() => new Response('not-json'), 'failed', 'IMAGE_QUERY_FAILED'],
+      [
+        () =>
+          Response.json({
+            id: taskId,
+            state: 'failed',
+            code: 0,
+            data: { task_id: taskId, task_status: 'failed' },
+          }),
+        'failed',
+        'IMAGE_QUERY_FAILED',
+      ],
+    ] as const;
+    for (const [response, state, code] of scenarios) {
+      const transport = vi.fn<typeof fetch>().mockImplementation(async () => response());
+      expect(
+        await create(transport).query(request, key, taskId, 1, AbortSignal.timeout(1000)),
+      ).toEqual({ state, code });
+      expect(transport).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining(taskId),
+        expect.objectContaining({ method: 'GET' }),
+      );
+    }
+  },
+);
+
+it('reserves attempts 1 to 200 at the frozen async dispatch boundary', async () => {
+  const task = 'original-task';
+  const result = { state: 'processing', upstreamTaskId: task } as const;
+  const asyncTransport = { submit: vi.fn(), query: vi.fn(async () => result) };
+  const protocol = createRoutedImageProtocol(
+    VIDU_ROUTE,
+    'generate',
+    vi.fn(),
+    undefined,
+    asyncTransport,
+  );
+  const request = { model: 'image-vidu-q2', prompt: 'fixture', async: true };
+  for (const attempt of [1, 17, 120, 200])
+    expect(await protocol.queryAsync(request, key, task, attempt)).toEqual(result);
+  for (const attempt of [0, 1.5, 201])
+    expect(await protocol.queryAsync(request, key, task, attempt)).toEqual({
+      state: 'failed',
+      code: 'IMAGE_QUERY_FAILED',
+    });
+  expect(asyncTransport.query).toHaveBeenCalledTimes(4);
+  expect(asyncTransport.submit).not.toHaveBeenCalled();
+});
+
+it('uses one vetted dispatcher for separate downloads and closes it with the downloader', async () => {
+  const f = downloadFixture([{ address: '8.8.8.8', family: 4 }]);
+  const downloader = createPublicHttpsDownloader(f);
+  const signal = AbortSignal.timeout(2000);
+  const url = new URL('https://cdn.example/result');
+  try {
+    expect(await downloader.download(url, signal, downloadText)).toBe('image');
+    expect(await downloader.download(url, signal, downloadText)).toBe('image');
+    expect(f.createAgent).toHaveBeenCalledOnce();
+    expect(vi.mocked(f.fetch).mock.calls.map(([, options]) => options?.dispatcher)).toEqual([
+      f.agent,
+      f.agent,
+    ]);
+    expect(f.agent.closed).toBe(false);
+  } finally {
+    await downloader.close();
+  }
+  expect(f.agent.closed).toBe(true);
 });

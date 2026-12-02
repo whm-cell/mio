@@ -33,7 +33,7 @@ it('replays a retained tool job using its original parameters after reopening th
     await f.provider.settings(f.actor, provider!.revision, { enabled: false });
     const readProvider = vi.spyOn(f.provider, 'snapshotImage');
     vi.mocked(f.objects.head).mockClear();
-    const create = createGenerationAdmission(f.store, f.files, f.objects.head, () => f.provider);
+    const create = createGenerationAdmission(f.store, f.objects.head, () => f.provider);
     const tool = { signal: new AbortController().signal };
     await expect(create(f.actor, requestId, f.asyncModelRef, intent, tool)).resolves.toEqual(old);
     await expect(create(f.actor, requestId, f.asyncModelRef, oldParameters, tool)).resolves.toEqual(
@@ -82,7 +82,7 @@ it.each(['route change', 'provider disabled'] as const)(
           secondLookup.resolve();
           return secondRoute.promise;
         });
-      const create = createGenerationAdmission(f.store, f.files, f.objects.head, () => f.provider);
+      const create = createGenerationAdmission(f.store, f.objects.head, () => f.provider);
       const requestId = randomUUID();
       const tool = { signal: new AbortController().signal };
       const intent = { prompt: 'two submits for the same saved intent' };
@@ -120,7 +120,7 @@ it('keeps a cancelled tool from admitting a job after route lookup completes', a
       controller.abort();
       return frozen;
     });
-    const create = createGenerationAdmission(f.store, f.files, f.objects.head, () => f.provider);
+    const create = createGenerationAdmission(f.store, f.objects.head, () => f.provider);
     await expect(
       create(
         f.actor,

@@ -184,7 +184,7 @@ export async function generationFixture(asyncModel = 'image-vidu-q2') {
       parameters: Partial<ImageRequestParameters> = {},
       async = false,
     ) {
-      return createGenerationAdmission(store, files, objects.head, () => provider)(
+      return createGenerationAdmission(store, objects.head, () => provider)(
         actor,
         requestId,
         async ? asyncModelRef : modelRef,

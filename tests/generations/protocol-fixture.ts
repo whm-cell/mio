@@ -356,7 +356,10 @@ export function registerVendorRoutingCases() {
         if (!image || 'download' in image) throw new Error('expected buffered image');
         const bytes = Buffer.from(image!.base64, 'base64');
         expect(bytes).toEqual(Buffer.from(JPEG_BYTES));
-        await expect(createImageDecoder()(bytes, image!.format ?? 'jpeg')).resolves.toBeUndefined();
+        await expect(createImageDecoder()(bytes, image!.format ?? 'jpeg')).resolves.toEqual({
+          width: 16,
+          height: 16,
+        });
       }
       expect(outboundBodies[0]).toMatchObject({
         model: 'doubao-seedream-5.0-lite',
@@ -369,7 +372,7 @@ export function registerVendorRoutingCases() {
       expect(transport).toHaveBeenCalledOnce();
     });
 
-    it('preserves an unspecified-format Seedream Base64 JPEG for complete decoding', async () => {
+    it('preserves an unspecified-format Seedream Base64 JPEG for container metadata validation', async () => {
       const route = makeRoute(
         'volcengine-ark-images',
         'volcengine',
@@ -403,7 +406,7 @@ export function registerVendorRoutingCases() {
       expect(result.images[0]?.format).toBe('jpeg');
       const bytes = Buffer.from(result.images[0]!.base64, 'base64');
       expect(bytes).toEqual(Buffer.from(JPEG_BYTES));
-      await expect(createImageDecoder()(bytes, 'jpeg')).resolves.toBeUndefined();
+      await expect(createImageDecoder()(bytes, 'jpeg')).resolves.toEqual({ width: 16, height: 16 });
       expect(transport).toHaveBeenCalledOnce();
     });
 
@@ -511,7 +514,8 @@ export function registerVendorRoutingCases() {
         if ('download' in image) throw new Error('expected buffered image');
         const format = image.format ?? requestedFormat ?? fixedFormat ?? 'jpeg';
         const decoded = createImageDecoder()(Buffer.from(image.base64, 'base64'), format);
-        if (expectedState === 'completed') await expect(decoded).resolves.toBeUndefined();
+        if (expectedState === 'completed')
+          await expect(decoded).resolves.toEqual({ width: 16, height: 16 });
         else await expect(decoded).rejects.toThrow('IMAGE_OUTPUT_INVALID');
         expect(format).toBe(requestedFormat ?? fixedFormat ?? 'jpeg');
         expect(transport).toHaveBeenCalledOnce();

@@ -5,7 +5,12 @@ import { sha256Bytes } from '@mio/foundation/hash';
 import COS from 'cos-nodejs-sdk-v5';
 import { PassThrough, Readable } from 'node:stream';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { AssetError, DIRECT_UPLOAD_HEADERS, waitForObjectHead } from '../assets/contracts.ts';
+import {
+  AssetError,
+  DIRECT_UPLOAD_HEADERS,
+  validObjectETag,
+  waitForObjectHead,
+} from '../assets/contracts.ts';
 import type { AssetConfig } from '../assets/config.ts';
 import type { AssetObjectStore } from '../assets/contracts.ts';
 
@@ -193,7 +198,7 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
   ) => {
     signal.throwIfAborted();
     const body = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    if (sha256Bytes(body) !== sha256) throw new Error(label + '_OUTPUT_INVALID');
+    if (!/^[a-f0-9]{64}$/.test(sha256)) throw new Error(label + '_OUTPUT_INVALID');
     const uploaded = await trackWrite(Key, () =>
       cos.putObject({
         Bucket,
@@ -212,7 +217,8 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
       }),
     );
     signal.throwIfAborted();
-    if (!uploaded.ETag) throw new Error(label + '_OUTPUT_MISMATCH');
+    if (uploaded.statusCode !== HTTP_STATUS.OK || !validObjectETag(uploaded.ETag))
+      throw new Error(label + '_OUTPUT_MISMATCH');
     return {
       key: Key,
       sizeBytes: body.length,

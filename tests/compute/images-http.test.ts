@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { expect, it, vi } from 'vitest';
+import { readImageRecovery } from '../../src/canvas/execution-store.ts';
 import { createGenerationHandler } from '../../src/generations/image/http.ts';
 import { generationFixture } from '../generations/fixture.ts';
 
@@ -82,16 +83,19 @@ it('preserves HTTP paths, closed input, origin checks, preflight and session rec
     const accepted = await post(input);
     expect(accepted.status).toBe(202);
     const job = await accepted.json();
+    expect(job.recoverable).toBe(false);
     await vi.waitFor(async () =>
       expect((await service.getImage(f.actor, job.jobId)).status).toBe('completed'),
     );
     const view = await (await fetch(base + '/' + job.jobId)).json();
     expect(view.assetIds).toHaveLength(1);
+    expect(view.recoverable).toBe(false);
     expect(Object.keys(view).sort()).toEqual([
       'assetIds',
       'errorCode',
       'jobId',
       'outputs',
+      'recoverable',
       'requestedCount',
       'status',
     ]);
@@ -111,68 +115,72 @@ it('preserves HTTP paths, closed input, origin checks, preflight and session rec
   }
 });
 
-it('persists query identity/count/schedule and resumes with a current Key without another submission', async () => {
-  const f = await generationFixture();
-  try {
-    f.asyncTransport.query.mockResolvedValueOnce({
-      state: 'processing',
-      upstreamTaskId: 'original-upstream-task',
-    });
-    await f.start();
-    const job = await f.service.createImage(f.actor, randomUUID(), f.asyncModelRef, {
-      prompt: 'async recovery',
-      async: true,
-    });
-    await vi.waitFor(
-      async () => expect((await f.service.getImage(f.actor, job.jobId)).status).toBe('processing'),
-      { timeout: 6000 },
-    );
-    const row = (
-      await f.pool.query(
-        'SELECT upstream_task_id,query_attempt,next_query_at,async_deadline FROM mio_image_jobs WHERE id=$1',
-        [job.jobId],
-      )
-    ).rows[0];
-    expect(row.upstream_task_id).toBe('original-upstream-task');
-    expect(row.query_attempt).toBe(1);
-    expect(row.next_query_at.getTime()).toBeLessThan(row.async_deadline.getTime());
-    const schedule = row.next_query_at.getTime();
-    await Promise.all([
-      f.service.recoverImage(f.actor, job.jobId),
-      f.service.recoverImage(f.actor, job.jobId),
-    ]);
-    expect(
-      (
-        await f.pool.query('SELECT next_query_at FROM mio_image_jobs WHERE id=$1', [job.jobId])
-      ).rows[0].next_query_at.getTime(),
-    ).toBe(schedule);
-    await f.stop();
-    const provider = await f.provider.get(f.actor);
-    await f.provider.save(f.actor, provider!.revision, 'current-query-key');
-    await f.pool.query('UPDATE mio_image_jobs SET next_query_at=now() WHERE id=$1', [job.jobId]);
-    await f.start();
-    await vi.waitFor(
-      async () => expect((await f.service.getImage(f.actor, job.jobId)).status).toBe('completed'),
-      { timeout: 6000 },
-    );
-    expect(f.asyncTransport.submit).toHaveBeenCalledTimes(1);
-    expect(f.asyncTransport.query).toHaveBeenCalledTimes(2);
-    expect(f.asyncTransport.query.mock.calls[1]![1]).toBe('current-query-key');
-    expect(f.asyncTransport.query.mock.calls.map((call) => call[2])).toEqual([
-      'original-upstream-task',
-      'original-upstream-task',
-    ]);
-    expect(
-      (
-        await f.pool.query('SELECT query_attempt,next_query_at FROM mio_image_jobs WHERE id=$1', [
-          job.jobId,
-        ])
-      ).rows[0],
-    ).toMatchObject({ query_attempt: 2, next_query_at: null });
-  } finally {
-    await f.close();
-  }
-});
+it.each([
+  { state: 'processing', upstreamTaskId: 'original-upstream-task' },
+  { state: 'retry', code: 'IMAGE_QUERY_UNKNOWN' },
+] as const)(
+  'persists %j query schedule and resumes with a current Key without another submission',
+  async (outcome) => {
+    const f = await generationFixture();
+    try {
+      f.asyncTransport.query.mockResolvedValueOnce(outcome);
+      await f.start();
+      const job = await f.service.createImage(f.actor, randomUUID(), f.asyncModelRef, {
+        prompt: 'async recovery',
+        async: true,
+      });
+      await vi.waitFor(
+        async () =>
+          expect((await f.service.getImage(f.actor, job.jobId)).status).toBe('processing'),
+        { timeout: 6000 },
+      );
+      const row = (
+        await f.pool.query(
+          'SELECT upstream_task_id,query_attempt,next_query_at,async_deadline FROM mio_image_jobs WHERE id=$1',
+          [job.jobId],
+        )
+      ).rows[0];
+      expect(row.upstream_task_id).toBe('original-upstream-task');
+      expect(row.query_attempt).toBe(1);
+      expect(row.next_query_at.getTime()).toBeLessThan(row.async_deadline.getTime());
+      const schedule = row.next_query_at.getTime();
+      await Promise.all([
+        f.service.recoverImage(f.actor, job.jobId),
+        f.service.recoverImage(f.actor, job.jobId),
+      ]);
+      expect(
+        (
+          await f.pool.query('SELECT next_query_at FROM mio_image_jobs WHERE id=$1', [job.jobId])
+        ).rows[0].next_query_at.getTime(),
+      ).toBe(schedule);
+      await f.stop();
+      const provider = await f.provider.get(f.actor);
+      await f.provider.save(f.actor, provider!.revision, 'current-query-key');
+      await f.pool.query('UPDATE mio_image_jobs SET next_query_at=now() WHERE id=$1', [job.jobId]);
+      await f.start();
+      await vi.waitFor(
+        async () => expect((await f.service.getImage(f.actor, job.jobId)).status).toBe('completed'),
+        { timeout: 6000 },
+      );
+      expect(f.asyncTransport.submit).toHaveBeenCalledTimes(1);
+      expect(f.asyncTransport.query).toHaveBeenCalledTimes(2);
+      expect(f.asyncTransport.query.mock.calls[1]![1]).toBe('current-query-key');
+      expect(f.asyncTransport.query.mock.calls.map((call) => call[2])).toEqual([
+        'original-upstream-task',
+        'original-upstream-task',
+      ]);
+      expect(
+        (
+          await f.pool.query('SELECT query_attempt,next_query_at FROM mio_image_jobs WHERE id=$1', [
+            job.jobId,
+          ])
+        ).rows[0],
+      ).toMatchObject({ query_attempt: 2, next_query_at: null });
+    } finally {
+      await f.close();
+    }
+  },
+);
 
 it('permits manual query recovery only for a known upstream task within its persisted bounds', async () => {
   const f = await generationFixture();
@@ -185,12 +193,21 @@ it('permits manual query recovery only for a known upstream task within its pers
       [job.jobId],
     );
     await f.pool.query("UPDATE mio_image_executions SET phase='done' WHERE job_id=$1", [job.jobId]);
+    const check = async (expected: boolean) => {
+      expect((await f.store.imageGet(f.actor.userId, job.jobId)).recoverable).toBe(expected);
+      expect((await readImageRecovery(f.pool, f.actor.userId, job.jobId)).canRecover).toBe(
+        expected,
+      );
+    };
+    await check(true);
     await f.store.imageRecover(f.actor.userId, job.jobId);
     expect((await f.store.imageGet(f.actor.userId, job.jobId)).status).toBe('processing');
+    await check(false);
     await f.pool.query(
       "UPDATE mio_image_jobs SET state='failed',query_attempt=async_max_queries WHERE id=$1",
       [job.jobId],
     );
+    await check(false);
     await expect(f.store.imageRecover(f.actor.userId, job.jobId)).rejects.toMatchObject({
       code: 'RESULT_CONFLICT',
     });
@@ -198,9 +215,32 @@ it('permits manual query recovery only for a known upstream task within its pers
       "UPDATE mio_image_jobs SET query_attempt=1,async_deadline=now()-interval '1 second' WHERE id=$1",
       [job.jobId],
     );
+    await check(false);
     await expect(f.store.imageRecover(f.actor.userId, job.jobId)).rejects.toMatchObject({
       code: 'RESULT_CONFLICT',
     });
+    await f.pool.query(
+      `UPDATE mio_image_jobs SET async_deadline=now()+interval '1 hour',
+        command=jsonb_set(command,'{expiresAt}','0') WHERE id=$1`,
+      [job.jobId],
+    );
+    await check(false);
+    for (const command of ["command-'expiresAt'", "jsonb_set(command,'{expiresAt}','null')"]) {
+      await f.pool.query(`UPDATE mio_image_jobs SET command=${command} WHERE id=$1`, [job.jobId]);
+      await check(false);
+      await expect(f.store.imageRecover(f.actor.userId, job.jobId)).rejects.toMatchObject({
+        code: 'RESULT_CONFLICT',
+      });
+    }
+    await f.pool.query(
+      "UPDATE mio_image_jobs SET state='materialization_failed',active_recovery_seq=2147483646 WHERE id=$1",
+      [job.jobId],
+    );
+    await check(true);
+    await f.pool.query('UPDATE mio_image_jobs SET active_recovery_seq=2147483647 WHERE id=$1', [
+      job.jobId,
+    ]);
+    await check(false);
     await expect(f.store.imageRecover('other', job.jobId)).rejects.toMatchObject({
       code: 'JOB_NOT_FOUND',
     });

@@ -1,21 +1,21 @@
-import { validateImageInputByRoute } from '../../../generations/image/contracts.ts';
 import type { ImageRouteConfig } from '../../../generations/image/contracts.ts';
 import { withPublicHttps } from '../public-https.ts';
 import {
+  ASYNC_QUERY_FAILED,
+  ASYNC_QUERY_RETRY,
   ASYNC_TASK_ID,
   asyncResponseObservation,
-  downloadResultImage,
   joinOneLinkPath,
   jsonObject,
-  matchesImageSignature,
   readAsyncJson,
+  readAsyncQueryImages,
+  readAsyncQueryResponse,
   rejectAsyncSubmissionHttp,
   substituteTaskId,
 } from '../shared/index.ts';
 import type {
   AsyncImageErrorCategory,
   AsyncImageTransport,
-  ImageResult,
   ImageResultMode,
   ReadImage,
 } from '../shared/index.ts';
@@ -28,7 +28,6 @@ const KLING_IN_FLIGHT_STATUSES = new Set([
   'in_progress',
   'processing',
 ]);
-const KLING_FAILED_STATUSES = new Set(['failed', 'failure']);
 const KLING_COMPLETED_STATUSES = new Set(['succeed', 'success']);
 
 function normalizeKlingTaskStatus(raw: unknown): string {
@@ -52,7 +51,6 @@ export function createRoutedKlingImageProtocol(
       if (
         !endpoint ||
         input.async !== true ||
-        !validateImageInputByRoute(input, route) ||
         !apiKey ||
         /[\r\n]/.test(apiKey) ||
         (refs.length > 0 &&
@@ -65,9 +63,9 @@ export function createRoutedKlingImageProtocol(
         const encodedRefs: string[] = [];
         for (const ref of refs) {
           const bytes = await readImage!(ref, signal);
-          if (!matchesImageSignature(bytes, ref.contentType))
-            return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
-          encodedRefs.push(Buffer.from(bytes).toString('base64'));
+          encodedRefs.push(
+            Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
+          );
         }
         const body: Record<string, unknown> = {
           model_name: input.model,
@@ -78,10 +76,8 @@ export function createRoutedKlingImageProtocol(
         if (encodedRefs.length > 0) {
           if (refFormat === 'image_list') {
             body.image_list = encodedRefs.map((image) => ({ image }));
-          } else if (refFormat === 'image' && encodedRefs.length === 1) {
-            body.image = encodedRefs[0];
           } else {
-            return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
+            body.image = encodedRefs[0];
           }
         }
         const response = await transport(endpoint, {
@@ -121,8 +117,7 @@ export function createRoutedKlingImageProtocol(
     },
     async query(input, apiKey, upstreamTaskId, _queryAttempt, signal) {
       const endpoint = substituteTaskId(route.queryPathTemplate, upstreamTaskId, 'kling-images');
-      if (!endpoint || !apiKey || /[\r\n]/.test(apiKey))
-        return { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' };
+      if (!endpoint) return ASYNC_QUERY_FAILED;
       try {
         const response = await transport(endpoint, {
           method: 'GET',
@@ -130,48 +125,25 @@ export function createRoutedKlingImageProtocol(
           signal,
           headers: { Authorization: `Bearer ${apiKey}` },
         });
-        if (response.status === 404) {
-          await response.body?.cancel().catch(() => {});
-          return { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' };
-        }
-        if (!response.ok) {
-          await response.body?.cancel().catch(() => {});
-          return response.status === 401 || response.status === 403
-            ? { state: 'failed', code: 'IMAGE_QUERY_FAILED' }
-            : { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' };
-        }
-        const parsed = await readAsyncJson(response);
-        if (parsed.malformed || parsed.payload?.code !== 0)
-          return { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' };
-        const data = jsonObject(parsed.payload.data);
-        if (!data || typeof data.task_id !== 'string' || data.task_id !== upstreamTaskId)
-          return { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' };
+        const result = await readAsyncQueryResponse(response);
+        if ('state' in result) return result;
+        const { payload } = result;
+        const data = jsonObject(payload.data);
+        if (payload.code !== 0 || !data || data.task_id !== upstreamTaskId)
+          return ASYNC_QUERY_FAILED;
         const status = normalizeKlingTaskStatus(data.task_status);
         if (KLING_IN_FLIGHT_STATUSES.has(status)) return { state: 'processing', upstreamTaskId };
-        if (KLING_FAILED_STATUSES.has(status))
-          return { state: 'failed', code: 'IMAGE_QUERY_FAILED' };
-        const rawImages = jsonObject(data.task_result)?.images;
-        if (
-          !KLING_COMPLETED_STATUSES.has(status) ||
-          !Array.isArray(rawImages) ||
-          rawImages.length < 1 ||
-          rawImages.length > (input.n ?? 1)
-        )
-          return { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' };
-        const images: ImageResult[] = [];
-        for (const raw of rawImages) {
-          const image = await downloadResultImage(
-            jsonObject(raw)?.url,
-            download,
-            signal,
-            resultMode,
-          );
-          if (!image) return { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' };
-          images.push(image);
-        }
-        return { state: 'returned', upstreamTaskId, images };
+        if (!KLING_COMPLETED_STATUSES.has(status)) return ASYNC_QUERY_FAILED;
+        return await readAsyncQueryImages(
+          jsonObject(data.task_result)?.images,
+          input.n ?? 1,
+          upstreamTaskId,
+          download,
+          signal,
+          resultMode,
+        );
       } catch {
-        return { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' };
+        return ASYNC_QUERY_RETRY;
       }
     },
   };

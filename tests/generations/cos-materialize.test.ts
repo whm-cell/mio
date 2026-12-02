@@ -5,8 +5,8 @@ import { expect, it, vi } from 'vitest';
 import { createCosStorage } from '../../src/integrations/cos.ts';
 import { generationFixture } from './fixture.ts';
 
-it.each(['valid', 'length', 'digest', 'etag', 'key'])(
-  'adopts COS output only after its mandatory HEAD: %s',
+it.each(['valid', 'length', 'digest', 'etag', 'key', 'status'])(
+  'adopts only matching successful COS PUT receipts without HEAD: %s',
   async (mutation) => {
     const f = await generationFixture();
     const accept = f.store.acceptOutputs.bind(f.store);
@@ -27,15 +27,19 @@ it.each(['valid', 'length', 'digest', 'etag', 'key'])(
         bytes: Buffer.concat(chunks),
         sha256: parameters['x-cos-meta-sha256']!,
       });
-      return { ETag: '"actual-put-etag"', Location: '' };
+      return {
+        statusCode: mutation === 'status' ? 201 : 200,
+        ETag: mutation === 'etag' ? '"invalid etag"' : '"actual-put-etag"',
+        Location: '',
+      };
     });
     const head = vi.spyOn(COS.prototype, 'headObject').mockImplementation(async ({ Key }) => {
       const object = objects.get(Key)!;
       return {
-        ETag: mutation === 'etag' ? '"changed-etag"' : '"actual-put-etag"',
+        ETag: '"actual-put-etag"',
         headers: {
-          'content-length': String(object.bytes.length + (mutation === 'length' ? 1 : 0)),
-          'x-cos-meta-sha256': mutation === 'digest' ? '0'.repeat(64) : object.sha256,
+          'content-length': String(object.bytes.length),
+          'x-cos-meta-sha256': object.sha256,
         },
       };
     });
@@ -49,7 +53,12 @@ it.each(['valid', 'length', 'digest', 'etag', 'key'])(
     f.objects.head = storage.head;
     f.objects.putImage = async (...args) => {
       const output = await storage.putImage!(...args);
-      return mutation === 'key' ? { ...output, key: 'unexpected-key' } : output;
+      return {
+        ...output,
+        ...(mutation === 'key' ? { key: 'unexpected-key' } : {}),
+        ...(mutation === 'length' ? { sizeBytes: output.sizeBytes + 1 } : {}),
+        ...(mutation === 'digest' ? { sha256: '0'.repeat(64) } : {}),
+      };
     };
     try {
       const service = await f.start();
@@ -64,10 +73,10 @@ it.each(['valid', 'length', 'digest', 'etag', 'key'])(
       if (mutation === 'valid') {
         expect(outputs).toHaveLength(2);
         expect(put).toHaveBeenCalledTimes(2);
-        expect(head).toHaveBeenCalledTimes(2);
-        expect(head.mock.calls.map(([parameters]) => parameters.Key)).toEqual(
-          put.mock.calls.map(([parameters]) => parameters.Key),
-        );
+        expect(outputs.map(({ width, height, etag }) => ({ width, height, etag }))).toEqual([
+          { width: 3, height: 2, etag: '"actual-put-etag"' },
+          { width: 3, height: 2, etag: '"actual-put-etag"' },
+        ]);
       } else {
         expect(outputs).toEqual([]);
         expect(
@@ -78,10 +87,9 @@ it.each(['valid', 'length', 'digest', 'etag', 'key'])(
             )
           ).rows[0].count,
         ).toBe('0');
-        if (mutation === 'key') expect(head).not.toHaveBeenCalled();
-        else expect(head).toHaveBeenCalled();
       }
-      // Stop before a second attempt can legitimately recover by the saved physical key.
+      expect(head).not.toHaveBeenCalled();
+      // Stop before a recovery pass can reconcile the recorded keys.
       const closing = service.close();
       release.resolve();
       await closing;

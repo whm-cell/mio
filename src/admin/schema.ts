@@ -114,7 +114,7 @@ const initialRouteTemplatesSeedJson = JSON.stringify([
         allowWatermarkOverride: false,
         async: {
           operations: ['generate'],
-          maxQueries: 8,
+          maxQueries: 120,
           maxAgeSeconds: 600,
         },
       },
@@ -172,7 +172,7 @@ const initialRouteTemplatesSeedJson = JSON.stringify([
         allowWatermarkOverride: false,
         async: {
           operations: ['generate'],
-          maxQueries: 8,
+          maxQueries: 120,
           maxAgeSeconds: 600,
         },
       },
@@ -230,7 +230,7 @@ const initialRouteTemplatesSeedJson = JSON.stringify([
         allowWatermarkOverride: false,
         async: {
           operations: ['generate'],
-          maxQueries: 8,
+          maxQueries: 120,
           maxAgeSeconds: 600,
         },
       },
@@ -557,6 +557,24 @@ BEGIN
     )
     ON CONFLICT (template_key) DO NOTHING;
     INSERT INTO mio_admin_seed_history (seed_key) VALUES ('route_templates_v1');
+  END IF;
+  INSERT INTO mio_admin_seed_history (seed_key) VALUES ('image_async_query_budget_v1')
+    ON CONFLICT DO NOTHING;
+  IF FOUND THEN
+    UPDATE mio_admin_route_templates
+    SET route_template=jsonb_set(route_template,'{paramSpec,async,maxQueries}','120'::jsonb),
+      updated_at=now()
+    WHERE template_key IN ('kling-standard','kling-image','kling-omni','vidu-async')
+      AND operation='image.generate' AND driver IN ('kling-images','vidu-images')
+      AND route_template#>>'{paramSpec,async,maxQueries}'='8';
+    IF to_regclass('mio_provider_model_routes') IS NOT NULL THEN
+      UPDATE mio_provider_model_routes
+      SET param_spec=jsonb_set(param_spec,'{async,maxQueries}','120'::jsonb),
+        capability_metadata=jsonb_set(capability_metadata,'{image,async,maxQueries}','120'::jsonb,false),
+        updated_at=now()
+      WHERE operation='image.generate' AND driver IN ('kling-images','vidu-images')
+        AND param_spec#>>'{async,maxQueries}'='8';
+    END IF;
   END IF;
   IF NOT EXISTS (SELECT 1 FROM mio_admin_seed_history WHERE seed_key = 'catalog_backfill_v1') THEN
     IF to_regclass('mio_provider_catalog_models') IS NOT NULL THEN

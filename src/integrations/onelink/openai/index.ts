@@ -5,7 +5,6 @@ import {
   imageExtension,
   joinOneLinkPath,
   jsonObject,
-  matchesImageSignature,
   readSyncJsonPayload,
   rejectSyncHttp,
   validBase64,
@@ -39,7 +38,7 @@ async function buildOpenAiEditFormData(
   const imageField = refs.length === 1 ? 'image' : 'image[]';
   for (const ref of refs) {
     const source = await read?.(ref, bounded);
-    if (!source || !matchesImageSignature(source, ref.contentType)) return null;
+    if (!source) return null;
     const sourceBytes = Uint8Array.from(source);
     form.append(
       imageField,
@@ -51,7 +50,7 @@ async function buildOpenAiEditFormData(
     form.set('geometry', JSON.stringify(input.geometry));
   if (input.mask) {
     const mask = await read?.(input.mask, bounded);
-    if (!mask || !matchesImageSignature(mask, input.mask.contentType)) return null;
+    if (!mask) return null;
     const maskBytes = Uint8Array.from(mask);
     form.append(
       'mask',

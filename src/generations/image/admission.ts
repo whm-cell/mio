@@ -29,7 +29,6 @@ import type { ProviderService } from '../../providers/service.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
 import type { GenerationRequest, ImageBusinessHistory } from './execution.ts';
 import type { GenerationStore, ImageInputAsset, ImageRequestRecord } from './store.ts';
-import type { GenerationFiles } from './files.ts';
 import { GenerationError } from '../errors.ts';
 
 const parameterKinds = {
@@ -265,7 +264,6 @@ async function inputAsset(
 
 export function createGenerationAdmission(
   store: GenerationStore,
-  files: GenerationFiles,
   head: AssetObjectStore['head'],
   provider: () => ProviderService | undefined,
 ) {
@@ -318,9 +316,6 @@ export function createGenerationAdmission(
     if (previous) return previous;
     if (replayOnly) inputError();
     try {
-      if (await store.storageBlocked())
-        throw new GenerationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_STORAGE_UNAVAILABLE');
-      await files.admit();
       const providers = provider();
       if (!providers)
         throw new GenerationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');

@@ -85,7 +85,14 @@ export type AsyncImageQuery =
       images: (ImageResult | null)[];
     }
   | { state: 'failed'; code: 'IMAGE_QUERY_FAILED' | 'IMAGE_QUERY_LIMIT' }
-  | { state: 'unknown'; code: 'IMAGE_QUERY_UNKNOWN' };
+  | { state: 'retry'; code: 'IMAGE_QUERY_UNKNOWN' };
+
+export const ASYNC_QUERY_RETRY = { state: 'retry', code: 'IMAGE_QUERY_UNKNOWN' } as const;
+export const ASYNC_QUERY_FAILED = { state: 'failed', code: 'IMAGE_QUERY_FAILED' } as const;
+
+export function retryableImageHttpStatus(status: number): boolean {
+  return status === 404 || status === 408 || status === 429 || (status >= 500 && status <= 599);
+}
 
 export interface AsyncImageTransport {
   submit(input: ImageInput, apiKey: string, signal: AbortSignal): Promise<AsyncImageSubmission>;
@@ -138,7 +145,6 @@ export function substituteTaskId(
 ): string | null {
   if (!template || !ASYNC_TASK_ID.test(taskId) || !isValidImageRoutePath(template, driver, true))
     return null;
-  if (template.split('{task_id}').length !== 2) return null;
   const resolved = template.replace('{task_id}', encodeURIComponent(taskId));
   if (
     resolved.includes('..') ||
@@ -164,7 +170,8 @@ export function dataUrlFromBytes(
   bytes: Uint8Array,
   contentType: ImageAssetRef['contentType'],
 ): string {
-  return `data:${contentType};base64,${Buffer.from(bytes).toString('base64')}`;
+  const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+  return `data:${contentType};base64,${data}`;
 }
 
 export function matchesImageSignature(
@@ -209,7 +216,7 @@ function safeResultUrl(value: unknown): URL | null {
   }
 }
 
-async function readResultBytes(response: Response): Promise<Uint8Array | null> {
+async function readResultBytes(response: Response): Promise<Buffer | null> {
   const reader = response.body?.getReader();
   if (!reader) return null;
   const chunks: Uint8Array[] = [];
@@ -222,7 +229,7 @@ async function readResultBytes(response: Response): Promise<Uint8Array | null> {
       if (total > SYNC_JSON_BODY_LIMIT) return null;
       chunks.push(part.value);
     }
-    return Uint8Array.from(Buffer.concat(chunks));
+    return Buffer.concat(chunks, total);
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();
@@ -234,6 +241,7 @@ export async function downloadResultImage(
   download: typeof withPublicHttps,
   signal: AbortSignal,
   mode: ImageResultMode = 'buffer',
+  query = false,
 ): Promise<ImageResult | null> {
   const url = safeResultUrl(rawUrl);
   if (!url) return null;
@@ -247,6 +255,8 @@ export async function downloadResultImage(
   return download(url, signal, async (result) => {
     if (!result.ok) {
       await result.body?.cancel().catch(() => {});
+      if (query && retryableImageHttpStatus(result.status))
+        throw new Error('IMAGE_DOWNLOAD_FAILED');
       return null;
     }
     const bytes = await readResultBytes(result);
@@ -256,7 +266,7 @@ export async function downloadResultImage(
     );
     if (!contentType) return null;
     return {
-      base64: Buffer.from(bytes).toString('base64'),
+      base64: bytes.toString('base64'),
       format: contentType.slice('image/'.length) as 'png' | 'jpeg' | 'webp',
     };
   });
@@ -290,7 +300,44 @@ export async function readAsyncJson(
     return { payload: null, malformed: true, readFailed: true };
   } finally {
     await reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
+}
+
+export async function readAsyncQueryResponse(response: Response) {
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    return retryableImageHttpStatus(response.status) ? ASYNC_QUERY_RETRY : ASYNC_QUERY_FAILED;
+  }
+  const { payload, readFailed } = await readAsyncJson(response);
+  if (readFailed) return ASYNC_QUERY_RETRY;
+  return payload ? { payload } : ASYNC_QUERY_FAILED;
+}
+
+export async function readAsyncQueryImages(
+  values: unknown,
+  requestedCount: number,
+  upstreamTaskId: string,
+  download: typeof withPublicHttps,
+  signal: AbortSignal,
+  resultMode: ImageResultMode,
+): Promise<AsyncImageQuery> {
+  if (!Array.isArray(values) || values.length === 0 || values.length > requestedCount)
+    return ASYNC_QUERY_FAILED;
+  const images: (ImageResult | null)[] = [];
+  for (const value of values) {
+    const image = await downloadResultImage(
+      jsonObject(value)?.url,
+      download,
+      signal,
+      resultMode,
+      true,
+    );
+    images.push(image);
+  }
+  return images.some((image) => image !== null)
+    ? { state: 'returned', upstreamTaskId, images }
+    : ASYNC_QUERY_FAILED;
 }
 
 export async function readSyncJsonPayload(response: Response): Promise<Record<string, unknown>> {

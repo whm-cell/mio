@@ -20,6 +20,11 @@
       "identity": "docs/tasks/onelink-image-generation/changes/image-reference-byte-budget/change.md",
       "kind": "change",
       "path": "docs/tasks/onelink-image-generation/changes/image-reference-byte-budget/change.md"
+    },
+    {
+      "identity": "docs/tasks/onelink-image-generation/changes/image-async-polling-debloat/change.md",
+      "kind": "change",
+      "path": "docs/tasks/onelink-image-generation/changes/image-async-polling-debloat/change.md"
     }
   ]
 }

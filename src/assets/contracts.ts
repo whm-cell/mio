@@ -47,6 +47,15 @@ export interface AssetPrincipal {
   sessionId: string;
 }
 
+export function validObjectETag(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= 256 &&
+    !/[\x00-\x20\x7f]/.test(value)
+  );
+}
+
 export interface AssetObjectStore {
   hasPendingWrites?(key: string): boolean;
   archiveAccountDeletion?(

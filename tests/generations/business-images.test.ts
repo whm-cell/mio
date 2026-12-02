@@ -103,7 +103,7 @@ it('keeps trusted business prompts private, hashes metadata into replay, and pre
       ).rows,
     ).toEqual([{ display_prompt: '普通生图', context_id: null }]);
     await expect(
-      createGenerationAdmission(f.store, f.files, f.objects.head, () => f.provider)(
+      createGenerationAdmission(f.store, f.objects.head, () => f.provider)(
         f.actor,
         randomUUID(),
         f.modelRef,

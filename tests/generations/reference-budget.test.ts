@@ -240,7 +240,7 @@ it('replays an admitted request before current reference-budget and provider pre
       16 * MiB + 1,
     ]);
     const snapshot = vi.spyOn(f.provider, 'snapshotImage').mockRejectedValue(new Error('offline'));
-    const create = createGenerationAdmission(f.store, f.files, f.objects.head, () => f.provider);
+    const create = createGenerationAdmission(f.store, f.objects.head, () => f.provider);
     for (const tool of [undefined, { signal: new AbortController().signal }])
       expect((await create(f.actor, requestId, f.modelRef, parameters, tool)).jobId).toBe(
         job.jobId,

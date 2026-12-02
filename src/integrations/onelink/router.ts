@@ -1,7 +1,7 @@
 import {
+  IMAGE_MAX_QUERIES,
   IMAGE_OPERATIONS,
-  validateImageInputByRoute,
-  validateImageRouteConfig,
+  isImageDriver,
 } from '../../generations/image/contracts.ts';
 import type {
   ImageInput,
@@ -11,7 +11,13 @@ import type {
 import { withPublicHttps } from './public-https.ts';
 import { createRoutedKlingImageProtocol } from './kling/index.ts';
 import { submitOpenAiImage } from './openai/index.ts';
-import { ASYNC_TASK_ID, sanitizeAsyncObservation, validBase64 } from './shared/index.ts';
+import {
+  ASYNC_QUERY_FAILED,
+  ASYNC_QUERY_RETRY,
+  ASYNC_TASK_ID,
+  sanitizeAsyncObservation,
+  validBase64,
+} from './shared/index.ts';
 import type {
   AsyncImageQuery,
   AsyncImageSubmission,
@@ -55,7 +61,7 @@ export function createRoutedImageProtocol(
   download: typeof withPublicHttps = withPublicHttps,
   resultMode: ImageResultMode = 'buffer',
 ) {
-  if (!validateImageRouteConfig(route) || !IMAGE_OPERATIONS.includes(operation as ImageOperation))
+  if (!isImageDriver(route?.driver) || !IMAGE_OPERATIONS.includes(operation as ImageOperation))
     throw new Error('IMAGE_PROTOCOL_UNSUPPORTED');
   return {
     async submitAsync(
@@ -65,7 +71,6 @@ export function createRoutedImageProtocol(
     ): Promise<AsyncImageSubmission> {
       if (
         input.async !== true ||
-        !validateImageInputByRoute(input, route, 'frozen') ||
         (input.operation ?? 'generate') !== operation ||
         !apiKey ||
         /[\r\n]/.test(apiKey)
@@ -106,7 +111,6 @@ export function createRoutedImageProtocol(
     ): Promise<AsyncImageQuery> {
       if (
         input.async !== true ||
-        !validateImageInputByRoute(input, route, 'frozen') ||
         (input.operation ?? 'generate') !== operation ||
         !apiKey ||
         /[\r\n]/.test(apiKey) ||
@@ -114,45 +118,42 @@ export function createRoutedImageProtocol(
         !ASYNC_TASK_ID.test(upstreamTaskId) ||
         !Number.isSafeInteger(queryAttempt) ||
         queryAttempt < 1 ||
-        queryAttempt > 16
+        queryAttempt > IMAGE_MAX_QUERIES
       )
-        return { state: 'failed', code: 'IMAGE_QUERY_FAILED' };
+        return ASYNC_QUERY_FAILED;
       const bounded = signal
         ? AbortSignal.any([signal, AbortSignal.timeout(180_000)])
         : AbortSignal.timeout(180_000);
-      if (bounded.aborted) return { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' };
+      if (bounded.aborted) return ASYNC_QUERY_RETRY;
+      let result: AsyncImageQuery;
       try {
-        const result = await asyncTransport.query(
-          input,
-          apiKey,
-          upstreamTaskId,
-          queryAttempt,
-          bounded,
-        );
-        if (
-          (result.state === 'processing' || result.state === 'returned') &&
-          (result.upstreamTaskId !== upstreamTaskId || !ASYNC_TASK_ID.test(result.upstreamTaskId))
-        )
-          return { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' };
-        if (
-          result.state === 'returned' &&
-          (!Array.isArray(result.images) ||
-            result.images.length > (input.n ?? 1) ||
-            result.images.some(
-              (image) =>
-                image !== null &&
+        result = await asyncTransport.query(input, apiKey, upstreamTaskId, queryAttempt, bounded);
+      } catch {
+        return ASYNC_QUERY_RETRY;
+      }
+
+      if (
+        (result.state === 'processing' || result.state === 'returned') &&
+        result.upstreamTaskId !== upstreamTaskId
+      )
+        return ASYNC_QUERY_FAILED;
+      if (
+        result.state === 'returned' &&
+        (!Array.isArray(result.images) ||
+          result.images.length > (input.n ?? 1) ||
+          result.images.some(
+            (image) =>
+              image !== null &&
+              (typeof image !== 'object' ||
                 ('download' in image
                   ? typeof image.download !== 'function'
                   : !validBase64(image.base64) ||
                     (image.format !== undefined &&
-                      !['png', 'jpeg', 'webp'].includes(String(image.format)))),
-            ))
-        )
-          return { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' };
-        return result;
-      } catch {
-        return { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' };
-      }
+                      !['png', 'jpeg', 'webp'].includes(String(image.format))))),
+          ))
+      )
+        return ASYNC_QUERY_FAILED;
+      return result;
     },
     async submit(
       input: ImageInput,
@@ -160,12 +161,7 @@ export function createRoutedImageProtocol(
       signal?: AbortSignal,
       read?: ReadImage,
     ): Promise<ImageSubmission> {
-      if (
-        !validateImageInputByRoute(input, route, 'frozen') ||
-        (input.operation ?? 'generate') !== operation ||
-        !apiKey ||
-        /[\r\n]/.test(apiKey)
-      )
+      if ((input.operation ?? 'generate') !== operation || !apiKey || /[\r\n]/.test(apiKey))
         return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
       const deadline = AbortSignal.timeout(180_000);
       const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;

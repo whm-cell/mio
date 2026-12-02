@@ -191,7 +191,7 @@ it('attaches a recovered image to the original failed shot task without a second
   expect(failed.output).toEqual([
     expect.objectContaining({
       status: 'failed',
-      errorCode: 'IMAGE_QUERY_UNKNOWN',
+      errorCode: 'IMAGE_QUERY_FAILED',
       candidateIds: [],
     }),
   ]);
@@ -221,11 +221,33 @@ it('updates only the recovered target of a partially failed episode image batch'
   const first = await shot(episode.id);
   const second = await shot(episode.id, 2, first.setRevision);
   const countBefore = submissions.length;
-  ready.add(`retry-fixture-${countBefore + 1}`);
+  const upstreamIds = [countBefore + 1, countBefore + 2].map((n) => `retry-fixture-${n}`);
+  ready.add(upstreamIds[0]!);
   const accepted = await json<Task>(
     await startImage(`/drama-episodes/${episode.id}/image-generations`, second.setRevision),
     202,
   );
+  // The episode dispatches its shots serially. Make each persisted first query due
+  // before waiting for the next shot, while retaining the real submission and polling path.
+  for (const upstreamId of upstreamIds) {
+    await vi.waitFor(
+      async () => {
+        const owner = f.owner.userId;
+        const result = await f.pool.query(
+          'SELECT id FROM mio_image_jobs WHERE owner_id=$1 AND upstream_task_id=$2',
+          [owner, upstreamId],
+        );
+        expect(result.rowCount).toBe(1);
+        await f.pool.query(
+          `UPDATE mio_image_jobs SET next_query_at=statement_timestamp()
+         WHERE owner_id=$1 AND upstream_task_id=$2 AND state='submitted'
+           AND next_query_at>statement_timestamp()`,
+          [owner, upstreamId],
+        );
+      },
+      { timeout: 6000 },
+    );
+  }
   const { output } = await readTask(project.id, accepted.id, 'failed');
   expect(output).toEqual([
     expect.objectContaining({
@@ -233,9 +255,14 @@ it('updates only the recovered target of a partially failed episode image batch'
       status: 'succeeded',
       candidateIds: [expect.any(String)],
     }),
-    expect.objectContaining({ shotId: second.id, status: 'failed', candidateIds: [] }),
+    expect.objectContaining({
+      shotId: second.id,
+      status: 'failed',
+      errorCode: 'IMAGE_QUERY_FAILED',
+      candidateIds: [],
+    }),
   ]);
-  expect(submissions).toHaveLength(countBefore + 2);
+  expect(submissions.slice(countBefore)).toEqual(upstreamIds);
   const secondJob = output![1]!.jobId!;
   const assetId = await recover(secondJob);
   const attached = await readTask(project.id, accepted.id, 'succeeded');
@@ -261,7 +288,7 @@ it('attaches the same original job to a failed subject task and produces one U1 
   const path = `/drama-subjects/${subject.id}`;
   const accepted = await json<Task>(await startImage(path + '/generations', subject.revision), 202);
   const { output } = await readTask(project.id, accepted.id, 'failed');
-  expect(output![0]).toMatchObject({ errorCode: 'IMAGE_QUERY_UNKNOWN', candidateIds: [] });
+  expect(output![0]).toMatchObject({ errorCode: 'IMAGE_QUERY_FAILED', candidateIds: [] });
   const jobId = output![0]!.jobId!;
   const finish = SubjectImageStore.prototype.finishTarget;
   const interrupted = vi

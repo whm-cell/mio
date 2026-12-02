@@ -25,7 +25,10 @@ import type { AsyncImageTransport } from '../../src/integrations/onelink/shared/
 import { authDatabase } from '../support/auth-database.ts';
 import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
 
-export async function generationFixture(asyncModel = 'image-vidu-q2') {
+export async function generationFixture(
+  asyncModel = 'image-vidu-q2',
+  options: { discover?: boolean } = {},
+) {
   const database = await authDatabase();
   const pool = new Pool({ connectionString: database.url });
   await pool.query(assetSchemaSQL);
@@ -49,7 +52,7 @@ export async function generationFixture(asyncModel = 'image-vidu-q2') {
   );
   const actor = { userId: randomUUID(), sessionId: 'generation-test' };
   await provider.save(actor, 0, 'initial-image-key');
-  await provider.discover(actor);
+  if (options.discover !== false) await provider.discover(actor);
   const catalog = (await provider.catalog(actor)).items;
   const modelRef = catalog.find((model) => model.modelId === 'gpt-image-2')!.modelRef;
   const asyncModelRef = catalog.find((model) => model.modelId === asyncModel)!.modelRef;
@@ -184,7 +187,7 @@ export async function generationFixture(asyncModel = 'image-vidu-q2') {
       parameters: Partial<ImageRequestParameters> = {},
       async = false,
     ) {
-      return createGenerationAdmission(store, files, objects.head, () => provider)(
+      return createGenerationAdmission(store, objects.head, () => provider)(
         actor,
         requestId,
         async ? asyncModelRef : modelRef,

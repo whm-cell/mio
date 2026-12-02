@@ -31,7 +31,6 @@ async function encodeReferenceImages(
   const encoded: string[] = [];
   for (const ref of refs) {
     const bytes = await read(ref, bounded);
-    if (!matchesImageSignature(bytes, ref.contentType)) return null;
     encoded.push(dataUrlFromBytes(bytes, ref.contentType));
   }
   return encoded;

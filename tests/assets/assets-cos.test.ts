@@ -830,7 +830,7 @@ it('writes generation originals with MD5 and non-overwrite and returns the actua
     const chunks: Buffer[] = [];
     for await (const chunk of parameters.Body as Readable) chunks.push(Buffer.from(chunk));
     uploaded.push(Buffer.concat(chunks));
-    return { ETag: '"put-etag"', Location: '' };
+    return { statusCode: 200, ETag: '"put-etag"', Location: '' };
   });
   const head = vi.spyOn(COS.prototype, 'headObject').mockResolvedValue({
     ETag: '"put-etag"',
@@ -869,12 +869,12 @@ it('writes generation originals with MD5 and non-overwrite and returns the actua
     );
     expect(uploaded).toEqual([bytes]);
     expect(head).not.toHaveBeenCalled();
-    put.mockResolvedValueOnce({ ETag: '', Location: '' });
+    put.mockResolvedValueOnce({ statusCode: 200, ETag: 'wrong\r\nheader', Location: '' });
     await expect(
       storage.putImage!(key, bytes, 'png', sha256, new AbortController().signal),
     ).rejects.toThrow('IMAGE_OUTPUT_MISMATCH');
     await expect(
-      storage.putImage!(key, bytes, 'png', '0'.repeat(64), new AbortController().signal),
+      storage.putImage!(key, bytes, 'png', 'not-a-sha256', new AbortController().signal),
     ).rejects.toThrow('IMAGE_OUTPUT_INVALID');
     const stopped = AbortSignal.abort();
     await expect(storage.putImage!(key, bytes, 'png', sha256, stopped)).rejects.toThrow();
@@ -984,7 +984,7 @@ it('signs private non-overwrite direct PUT headers for all uploads and applies p
   const sha256 = createHash('sha256').update(bytes).digest('hex');
   const put = vi
     .spyOn(COS.prototype, 'putObject')
-    .mockResolvedValue({ ETag: '"audio"', Location: '' });
+    .mockResolvedValue({ statusCode: 200, ETag: '"audio"', Location: '' });
   const copy = vi.spyOn(COS.prototype, 'request').mockResolvedValue({});
   const signal = AbortSignal.timeout(3000);
   try {

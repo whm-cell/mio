@@ -10,7 +10,6 @@ import {
   IMAGE_USER_QUOTA,
   canonicalImageRouteConfig,
   imageOutputIndex,
-  validateImageRouteConfig,
 } from './contracts.ts';
 import type { ImageAdmissionSnapshot } from '../../providers/contracts.ts';
 import type {
@@ -18,11 +17,12 @@ import type {
   GeneratedObject,
   GenerationExecution,
   GenerationRequest,
+  ImageQueryOutcome,
 } from './execution.ts';
 import { GenerationError } from '../errors.ts';
 import { checkGenerationSchema } from '../schema.ts';
 import { VideoGenerationStore } from '../video/store.ts';
-import { isAssetGcDeleted, isAssetGcUnavailable } from '../../assets/gc.ts';
+import { isAssetGcDeleted, isAssetGcUnavailable, rememberAssetObjects } from '../../assets/gc.ts';
 import { registerAssetHistories } from '../../asset-library/history.ts';
 import {
   addAssetHolders,
@@ -86,10 +86,50 @@ async function capacity(client: PoolClient, owner: string): Promise<void> {
     throw new GenerationError(HTTP_STATUS.TOO_MANY_REQUESTS, 'COMPUTE_QUOTA_EXCEEDED');
 }
 
-const selection = `SELECT j.id,j.owner_id,j.state,j.command,j.admitted,j.active_recovery_seq,
+const commandExpires = "to_timestamp((j.command->>'expiresAt')::double precision/1000)";
+const queryDeadline = `LEAST(j.async_deadline,${commandExpires})`;
+const queryWindow = `j.async_deadline>statement_timestamp() AND ${commandExpires}>statement_timestamp()`;
+const selection = `SELECT j.id,j.owner_id,j.state,j.error_code,j.command,j.admitted,j.active_recovery_seq,
   j.upstream_task_id,j.query_attempt,j.async_max_queries,j.async_deadline,
   e.phase,e.claim_id,e.snapshot,e.checkpoint
   FROM mio_image_jobs j JOIN mio_image_executions e ON e.job_id=j.id`;
+
+type MaterializationState = 'materializing' | 'materialization_failed' | 'completed' | 'partial';
+
+async function settleImageQuery(
+  client: PoolClient,
+  row: GenerationExecution,
+  outcome: ImageQueryOutcome,
+  requested: number,
+): Promise<{ state: string; code: string | null }> {
+  if (outcome.state === 'failed') return { state: 'failed', code: outcome.code };
+  const needsOutputCount =
+    outcome.state === 'returned' ||
+    (outcome.state === 'retry' && outcome.code !== 'IMAGE_QUERY_UNKNOWN');
+  const pending = (
+    await client.query<{ can_query: boolean; output_count: number }>(
+      `SELECT (j.query_attempt<j.async_max_queries AND ${queryWindow}) IS TRUE AS can_query,
+        CASE WHEN $2 THEN (SELECT count(*)::integer FROM mio_image_outputs WHERE job_id=j.id)
+          ELSE 0 END AS output_count
+        FROM mio_image_jobs j WHERE j.id=$1`,
+      [row.id, needsOutputCount],
+    )
+  ).rows[0]!;
+  if (pending.output_count === requested) return { state: 'completed', code: null };
+  if (outcome.state === 'returned')
+    return pending.output_count
+      ? { state: 'partial', code: null }
+      : { state: 'failed', code: 'IMAGE_OUTPUT_INVALID' };
+  if (outcome.state === 'processing')
+    return pending.can_query
+      ? { state: 'processing', code: null }
+      : { state: 'failed', code: 'IMAGE_QUERY_LIMIT' };
+  if (pending.can_query) return { state: 'processing', code: outcome.code };
+  if (outcome.code === 'IMAGE_QUERY_UNKNOWN') return { state: 'unknown', code: outcome.code };
+  return pending.output_count
+    ? { state: 'partial', code: null }
+    : { state: 'failed', code: outcome.code };
+}
 
 export class GenerationStore {
   private readonly pool: Pool;
@@ -136,23 +176,6 @@ export class GenerationStore {
     }
   }
 
-  async storageBlocked(): Promise<boolean> {
-    return Boolean(
-      (
-        await this.pool.query(
-          'SELECT job_id FROM mio_image_executions WHERE storage_failed LIMIT 1',
-        )
-      ).rowCount,
-    );
-  }
-
-  async storageFailure(row: GenerationExecution): Promise<void> {
-    await this.pool.query(
-      'UPDATE mio_image_executions SET storage_failed=true WHERE job_id=$1 AND claim_id=$2',
-      [row.id, row.claim_id],
-    );
-  }
-
   async completedCleanup(after?: string): Promise<GenerationExecution[]> {
     return (
       await this.pool.query<GenerationExecution>(
@@ -194,11 +217,7 @@ export class GenerationStore {
       matches: (previous: ImageRequestRecord) => boolean;
     },
   ): Promise<string> {
-    if (
-      command.ownerId !== owner ||
-      !validateImageRouteConfig(command.route) ||
-      command.profile !== command.route.driver
-    )
+    if (command.ownerId !== owner || command.profile !== command.route?.driver)
       throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'IMAGE_INPUT_INVALID');
     return transaction(this.pool, async (client) => {
       await client.query('SELECT pg_advisory_xact_lock($1)', [QUOTA_LOCK]);
@@ -257,16 +276,23 @@ export class GenerationStore {
         state: string;
         error_code: string | null;
         requested_count: number;
+        recoverable: boolean;
         outputs: { index: number; assetId: string }[];
       }>(
-        `SELECT j.id,j.state,j.error_code,
+        `SELECT j.id,j.state,CASE WHEN j.state<>'processing' THEN j.error_code END AS error_code,
           COALESCE((j.command#>>'{input,n}')::integer,1) AS requested_count,
+          (e.job_id IS NOT NULL AND (
+            j.state='materialization_failed' AND j.active_recovery_seq<2147483647
+            OR j.state IN ('failed','unknown') AND j.upstream_task_id IS NOT NULL
+              AND j.query_attempt<j.async_max_queries AND ${queryWindow}
+          )) IS TRUE AS recoverable,
           COALESCE((
             SELECT jsonb_agg(jsonb_build_object('index',o.output_index,'assetId',o.asset_id)
               ORDER BY o.output_index)
             FROM mio_image_outputs o WHERE o.job_id=j.id
           ),'[]'::jsonb) AS outputs
-         FROM mio_image_jobs j WHERE j.owner_id=$1 AND j.id=$2`,
+         FROM mio_image_jobs j LEFT JOIN mio_image_executions e ON e.job_id=j.id
+         WHERE j.owner_id=$1 AND j.id=$2`,
         [owner, id],
       )
     ).rows[0];
@@ -276,6 +302,7 @@ export class GenerationStore {
       status: row.state,
       requestedCount: row.requested_count,
       errorCode: row.error_code,
+      recoverable: row.recoverable,
       assetIds: row.outputs.map((output) => output.assetId),
       outputs: row.outputs,
     };
@@ -303,7 +330,8 @@ export class GenerationStore {
          WHERE job_id=(SELECT e.job_id FROM mio_image_executions e
            JOIN mio_image_jobs j ON j.id=e.job_id
            WHERE e.claim_id IS NULL AND e.phase IN ('ready','submitting','waiting','materializing') AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=j.owner_id)
-           AND (e.phase <> 'waiting' OR j.next_query_at IS NULL OR j.next_query_at<=statement_timestamp())
+           AND (e.phase<>'waiting' OR j.next_query_at IS NULL OR j.next_query_at<=statement_timestamp()
+             OR ${queryDeadline}<=statement_timestamp() OR j.query_attempt>=j.async_max_queries)
            ORDER BY j.created_at LIMIT 1 FOR UPDATE OF e SKIP LOCKED)
          RETURNING job_id`,
         [createId()],
@@ -357,8 +385,9 @@ export class GenerationStore {
       );
       if (changed.rowCount)
         await client.query(
-          `UPDATE mio_image_jobs SET state='submitted',upstream_task_id=$2,query_attempt=0,
-          next_query_at=now()+interval '250 milliseconds',error_code=NULL WHERE id=$1`,
+          `UPDATE mio_image_jobs j SET state='submitted',upstream_task_id=$2,query_attempt=0,
+          next_query_at=LEAST(${queryDeadline},statement_timestamp()+interval '3 seconds'),
+          error_code=NULL WHERE id=$1`,
           [row.id, taskId],
         );
     });
@@ -377,8 +406,7 @@ export class GenerationStore {
          UPDATE mio_image_jobs j SET query_attempt=query_attempt+1,next_query_at=NULL
          FROM mio_image_executions e WHERE j.id=$1 AND e.job_id=j.id AND e.claim_id=$2
          AND e.phase='waiting' AND j.upstream_task_id IS NOT NULL
-         AND j.query_attempt<j.async_max_queries AND j.async_deadline>statement_timestamp()
-         AND to_timestamp((j.command->>'expiresAt')::double precision/1000)>statement_timestamp()
+         AND j.query_attempt<j.async_max_queries AND ${queryWindow}
          RETURNING j.id,j.query_attempt
          ) UPDATE mio_image_executions e SET phase='querying'
          FROM reserved j WHERE e.job_id=j.id RETURNING e.phase,j.query_attempt`,
@@ -394,33 +422,27 @@ export class GenerationStore {
         await this.pool.query(
           `SELECT j.id FROM mio_image_jobs j JOIN mio_image_executions e ON e.job_id=j.id
        WHERE j.id=$1 AND e.claim_id=$2 AND e.phase='querying'
-       AND j.query_attempt<=j.async_max_queries AND j.async_deadline>statement_timestamp()
-       AND to_timestamp((j.command->>'expiresAt')::double precision/1000)>statement_timestamp()`,
+       AND j.query_attempt<=j.async_max_queries AND ${queryWindow}`,
           [row.id, row.claim_id],
         )
       ).rowCount,
     );
   }
 
-  async processing(row: GenerationExecution): Promise<void> {
-    if (!row.async_max_queries || row.query_attempt >= row.async_max_queries) {
-      await this.terminal(row, 'failed', 'IMAGE_QUERY_LIMIT');
-      return;
-    }
-    const remaining = row.async_max_queries - row.query_attempt + 1;
-    await transaction(this.pool, async (client) => {
-      const changed = await client.query(
-        "UPDATE mio_image_executions SET phase='waiting',claim_id=NULL WHERE job_id=$1 AND claim_id=$2 RETURNING job_id",
-        [row.id, row.claim_id],
-      );
-      if (changed.rowCount)
-        await client.query(
-          `UPDATE mio_image_jobs SET state='processing',error_code=NULL,
-         next_query_at=statement_timestamp()+(LEAST(async_deadline,to_timestamp((command->>'expiresAt')::double precision/1000))-statement_timestamp())/$2::double precision
-         WHERE id=$1`,
-          [row.id, remaining],
-        );
-    });
+  async outputIndices(id: string): Promise<Set<number>> {
+    const { rows } = await this.pool.query<{ output_index: number }>(
+      'SELECT output_index FROM mio_image_outputs WHERE job_id=$1',
+      [id],
+    );
+    return new Set(rows.map(({ output_index }) => output_index));
+  }
+
+  rememberOutputKeys(row: GenerationExecution, keys: readonly string[], signal: AbortSignal) {
+    return transaction(
+      this.pool,
+      (client) => rememberAssetObjects(client, row.owner_id, keys),
+      signal,
+    );
   }
 
   async checkpoint(row: GenerationExecution, ref: CheckpointRef): Promise<boolean> {
@@ -441,20 +463,36 @@ export class GenerationStore {
   async acceptOutputs(
     row: GenerationExecution,
     outputs: GeneratedObject[],
-    state: 'materializing' | 'materialization_failed' | 'completed' | 'partial',
+    state: MaterializationState,
     ref: CheckpointRef,
   ): Promise<boolean> {
+    return Boolean(await this.settleOutputs(row, outputs, { state, ref }));
+  }
+
+  acceptQueryOutputs(
+    row: GenerationExecution,
+    outputs: GeneratedObject[],
+    outcome: ImageQueryOutcome,
+  ) {
+    return this.settleOutputs(row, outputs, outcome);
+  }
+
+  private async settleOutputs(
+    row: GenerationExecution,
+    outputs: GeneratedObject[],
+    outcome: ImageQueryOutcome | { state: MaterializationState; ref: CheckpointRef },
+  ): Promise<string | undefined> {
     return transaction(this.pool, async (client) => {
       const owned = await client.query(
         'SELECT job_id FROM mio_image_executions WHERE job_id=$1 AND claim_id=$2 FOR UPDATE',
         [row.id, row.claim_id],
       );
-      if (!owned.rowCount) return false;
+      if (!owned.rowCount) return;
       const requested = row.command.input.n ?? 1;
       if (
         outputs.length > requested ||
-        (state === 'completed' && outputs.length !== requested) ||
-        (state === 'partial' && outputs.length >= requested)
+        (outcome.state === 'completed' && outputs.length !== requested) ||
+        (outcome.state === 'partial' && outputs.length >= requested)
       )
         throw new GenerationError(HTTP_STATUS.CONFLICT, 'RESULT_CONFLICT');
       let previousIndex = -1;
@@ -466,21 +504,31 @@ export class GenerationStore {
         return { index, output };
       });
       await this.acceptOutputBatch(client, row, indexed);
-      await recordGenerationCreationLog(client.query.bind(client), 'image', row.id, state);
+      const ref = 'ref' in outcome ? outcome.ref : null;
+      const { state, code } =
+        'ref' in outcome
+          ? { state: outcome.state, code: null }
+          : await settleImageQuery(client, row, outcome, requested);
+      await recordGenerationCreationLog(client.query.bind(client), 'image', row.id, state, code);
+      const phase = state === 'processing' ? 'waiting' : state === 'materializing' ? state : 'done';
       await client.query(
-        'UPDATE mio_image_jobs SET state=$2,error_code=NULL,next_query_at=NULL WHERE id=$1',
-        [row.id, state],
+        `UPDATE mio_image_jobs j SET state=$2,error_code=$3,
+          next_query_at=CASE WHEN $2='processing' THEN LEAST(${queryDeadline},statement_timestamp()+
+            CASE WHEN $4 OR created_at+interval '60 seconds'>statement_timestamp()
+              THEN interval '3 seconds' ELSE interval '5 seconds' END)
+          END WHERE id=$1`,
+        [
+          row.id,
+          state,
+          code,
+          code === 'IMAGE_DOWNLOAD_FAILED' || code === 'IMAGE_STORAGE_UNAVAILABLE',
+        ],
       );
       await client.query(
         'UPDATE mio_image_executions SET phase=$3,claim_id=NULL,checkpoint=$4,snapshot=NULL WHERE job_id=$1 AND claim_id=$2',
-        [
-          row.id,
-          row.claim_id,
-          state === 'materializing' ? 'materializing' : 'done',
-          JSON.stringify(ref),
-        ],
+        [row.id, row.claim_id, phase, ref === null ? null : JSON.stringify(ref)],
       );
-      return true;
+      return state;
     });
   }
 
@@ -518,10 +566,10 @@ export class GenerationStore {
     const indexes = pending.map(({ index }) => index);
     await lockAssetOwner(client, row.owner_id);
     await client.query(
-      `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at,staging_deleted_at,asset_kind)
-       SELECT a.id,$1,'image-'||a.output_index,a.content_type,a.size_bytes,NULL,a.raw_key,'ready',now(),now(),'derived'
-       FROM unnest($2::uuid[],$3::integer[],$4::text[],$5::bigint[],$6::text[])
-       AS a(id,output_index,content_type,size_bytes,raw_key)`,
+      `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,source_etag,state,expires_at,staging_deleted_at,asset_kind)
+       SELECT a.id,$1,'image-'||a.output_index,a.content_type,a.size_bytes,NULL,a.raw_key,a.etag,'ready',now(),now(),'derived'
+       FROM unnest($2::uuid[],$3::integer[],$4::text[],$5::bigint[],$6::text[],$7::text[])
+       AS a(id,output_index,content_type,size_bytes,raw_key,etag)`,
       [
         row.owner_id,
         ids,
@@ -529,6 +577,7 @@ export class GenerationStore {
         pending.map(({ output }) => output.contentType),
         pending.map(({ output }) => output.sizeBytes),
         pending.map(({ output }) => output.key),
+        pending.map(({ output }) => output.etag),
       ],
     );
     await client.query(
@@ -595,10 +644,12 @@ export class GenerationStore {
         height: null,
         durationSeconds: null,
       },
-      pending.map(({ index }, position) => ({
+      pending.map(({ index, output }, position) => ({
         outputIndex: index,
         assetId: ids[position]!,
         completedAt: utcISOString(),
+        width: output.width ?? null,
+        height: output.height ?? null,
       })),
       ownerLock,
     );
@@ -651,9 +702,8 @@ export class GenerationStore {
         // Hold the owner's media while the recovery moves across its query deadline.
         await lockAssetOwner(client, owner);
         const allowed = await client.query(
-          `UPDATE mio_image_jobs SET state='processing',error_code=NULL,next_query_at=now()
-           WHERE id=$1 AND query_attempt<async_max_queries AND async_deadline>statement_timestamp()
-           AND to_timestamp((command->>'expiresAt')::double precision/1000)>statement_timestamp() RETURNING id`,
+          `UPDATE mio_image_jobs j SET state='processing',error_code=NULL,next_query_at=statement_timestamp()
+           WHERE id=$1 AND query_attempt<async_max_queries AND ${queryWindow} RETURNING id`,
           [id],
         );
         if (!allowed.rowCount) throw new GenerationError(HTTP_STATUS.CONFLICT, 'RESULT_CONFLICT');

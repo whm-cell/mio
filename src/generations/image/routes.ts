@@ -1,5 +1,6 @@
 export const IMAGE_OPERATIONS = ['generate', 'edit', 'outpaint'] as const;
 export const IMAGE_MAX_PROMPT_CHARACTERS = 32_000;
+export const IMAGE_MAX_QUERIES = 200;
 
 export function imagePromptWithinBudget(prompt: string): boolean {
   return prompt.trim().length > 0 && prompt.length <= IMAGE_MAX_PROMPT_CHARACTERS;
@@ -280,7 +281,7 @@ function validAsyncSpec(
     ) &&
     Number.isInteger(value.maxQueries) &&
     Number(value.maxQueries) >= 1 &&
-    Number(value.maxQueries) <= 16 &&
+    Number(value.maxQueries) <= IMAGE_MAX_QUERIES &&
     Number.isInteger(value.maxAgeSeconds) &&
     Number(value.maxAgeSeconds) >= 1 &&
     Number(value.maxAgeSeconds) <= 86_400
@@ -481,12 +482,8 @@ function validCustomImageDimensions(size: string): boolean {
   );
 }
 
-export function validateImageInputByRoute(
-  input: ImageInput,
-  route: ImageRouteConfig,
-  source: 'request' | 'frozen' = 'request',
-): boolean {
-  if (!validateImageRouteConfig(route)) return false;
+export function validateImageInputByRoute(input: ImageInput, route: ImageRouteConfig): boolean {
+  if (!isImageDriver(route.driver)) return false;
   if (
     !isRecord(input) ||
     !hasOnlyFields(input as unknown as Record<string, unknown>, IMAGE_INPUT_FIELDS)
@@ -556,12 +553,7 @@ export function validateImageInputByRoute(
     if (typeof input.size !== 'string') return false;
     const inEnum = spec.allowedSizes !== null && spec.allowedSizes.includes(input.size);
     const inCustom = spec.allowCustomDimensions && validCustomImageDimensions(input.size);
-    // Ark can supply a platform default outside the sizes offered for explicit requests.
-    const isFrozenDefault =
-      source === 'frozen' &&
-      route.driver === 'volcengine-ark-images' &&
-      input.size === route.requestDefaults.defaultSize;
-    if (!inEnum && !inCustom && !isFrozenDefault) return false;
+    if (!inEnum && !inCustom) return false;
   }
   if (
     input.aspect_ratio !== undefined &&

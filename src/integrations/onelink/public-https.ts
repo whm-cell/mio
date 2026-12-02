@@ -37,25 +37,24 @@ function publicAddress(value: string): boolean {
   );
 }
 
-/** Consume one public HTTPS response while its private dispatcher is alive. */
-export async function withPublicHttps<T>(
-  url: URL,
-  signal: AbortSignal,
-  consume: (response: Response) => Promise<T>,
-  dependencies: {
-    resolveAll?: ResolveAll;
-    createAgent?: (lookup: LookupFunction) => Dispatcher;
-    fetch?: typeof undiciFetch;
-  } = {},
-): Promise<T> {
-  if (url.protocol !== 'https:' || url.username || url.password || url.port || signal.aborted)
+type PublicHttpsDependencies = {
+  resolveAll?: ResolveAll;
+  createAgent?: (lookup: LookupFunction) => Dispatcher;
+  fetch?: typeof undiciFetch;
+};
+
+function requirePublicHttps(url: URL, signal: AbortSignal): void {
+  signal.throwIfAborted();
+  if (url.protocol !== 'https:' || url.username || url.password || url.port)
     throw new Error('IMAGE_RESULT_UNSAFE');
   const hostname = url.hostname.replace(/^\[|\]$/g, '');
   if (isIP(hostname) && !publicAddress(hostname)) throw new Error('IMAGE_RESULT_UNSAFE');
-  const resolveAll: ResolveAll =
-    dependencies.resolveAll ??
-    ((name, done) => dns.lookup(name, { all: true, verbatim: true }, done));
-  const lookup: LookupFunction = (name, options, done) => {
+}
+
+function publicLookup(
+  resolveAll: ResolveAll = (name, done) => dns.lookup(name, { all: true, verbatim: true }, done),
+): LookupFunction {
+  return (name, options, done) => {
     let completed = false;
     try {
       resolveAll(name, (error, addresses) => {
@@ -82,16 +81,63 @@ export async function withPublicHttps<T>(
       done(Object.assign(new Error('IMAGE_RESULT_UNSAFE'), { code: 'ENOTFOUND' }), '', 0);
     }
   };
+}
+
+function publicFetch(
+  url: URL,
+  signal: AbortSignal,
+  dispatcher: Dispatcher,
+  transport: typeof undiciFetch,
+) {
+  return transport(url, { method: 'GET', redirect: 'error', signal, dispatcher });
+}
+
+/** Reuse vetted connections until the image service has drained its downloads. */
+export function createPublicHttpsDownloader(dependencies: PublicHttpsDependencies = {}) {
+  const lookup = publicLookup(dependencies.resolveAll);
+  const agent =
+    dependencies.createAgent?.(lookup) ??
+    new Agent({ connect: { lookup }, keepAliveTimeout: 15_000, keepAliveMaxTimeout: 30_000 });
+  const transport = dependencies.fetch ?? undiciFetch;
+  return {
+    async download<T>(
+      url: URL,
+      signal: AbortSignal,
+      consume: (response: Response) => Promise<T>,
+    ): Promise<T> {
+      requirePublicHttps(url, signal);
+      const abort = new AbortController();
+      const response = await publicFetch(
+        url,
+        AbortSignal.any([signal, abort.signal]),
+        agent,
+        transport,
+      );
+      try {
+        return await consume(response as unknown as Response);
+      } finally {
+        if (response.body?.locked) abort.abort();
+        else await response.body?.cancel().catch(() => {});
+      }
+    },
+    close: () => agent.close(),
+  };
+}
+
+/** Consume one public HTTPS response while its private dispatcher is alive. */
+export async function withPublicHttps<T>(
+  url: URL,
+  signal: AbortSignal,
+  consume: (response: Response) => Promise<T>,
+  dependencies: PublicHttpsDependencies = {},
+): Promise<T> {
+  requirePublicHttps(url, signal);
+  const lookup = publicLookup(dependencies.resolveAll);
   const agent = dependencies.createAgent?.(lookup) ?? new Agent({ connect: { lookup } });
   let response: Awaited<ReturnType<typeof undiciFetch>> | undefined;
   let completed = false;
   try {
-    response = await (dependencies.fetch ?? undiciFetch)(url, {
-      method: 'GET',
-      redirect: 'error',
-      signal,
-      dispatcher: agent,
-    });
+    response = await publicFetch(url, signal, agent, dependencies.fetch ?? undiciFetch);
     const result = await consume(response as unknown as Response);
     completed = true;
     return result;

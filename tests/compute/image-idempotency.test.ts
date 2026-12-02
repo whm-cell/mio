@@ -124,6 +124,7 @@ it('replays each retained geometry key order after reopening without credentials
         requestedCount: 1,
         status: 'accepted',
         errorCode: null,
+        recoverable: false,
         assetIds: [],
         outputs: [],
       });
@@ -248,7 +249,7 @@ it('matches a legacy winner committed after the initial replay lookup', async ()
       reachedProvider.resolve();
       return allowPreflight.promise;
     });
-    const create = createGenerationAdmission(f.store, f.files, f.objects.head, () => f.provider);
+    const create = createGenerationAdmission(f.store, f.objects.head, () => f.provider);
     const requestId = randomUUID();
     const concurrent = create(f.actor, requestId, f.modelRef, {
       ...intent,

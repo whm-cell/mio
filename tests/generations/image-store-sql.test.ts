@@ -308,3 +308,119 @@ it('retains completed image recovery files after a retry used two physical keys'
     await f.close();
   }
 });
+
+it.each([0, 90])('uses a fixed polling delay %i seconds after admission', async (age) => {
+  const f = await generationFixture();
+  try {
+    const job = await f.admit(undefined, 'fixed query delay', { async: true }, true);
+    const ready = (await f.store.claim())!;
+    await f.pool.query(
+      "UPDATE mio_image_jobs SET created_at=now()-$2*interval '1 second' WHERE id=$1",
+      [job.jobId, age],
+    );
+    const window = async (delay: number, transition: () => Promise<unknown>) => {
+      const clock = async () =>
+        (await f.pool.query('SELECT statement_timestamp() AS now')).rows[0].now.getTime();
+      const before = await clock();
+      await transition();
+      const after = await clock();
+      const scheduled = (
+        await f.pool.query('SELECT next_query_at FROM mio_image_jobs WHERE id=$1', [job.jobId])
+      ).rows[0].next_query_at.getTime();
+      expect(scheduled).toBeGreaterThanOrEqual(before + delay);
+      expect(scheduled).toBeLessThanOrEqual(after + delay);
+    };
+    await window(3000, () => f.store.submitted(ready, 'original-task'));
+    for (const outcome of [
+      { state: 'processing' },
+      { state: 'retry', code: 'IMAGE_QUERY_UNKNOWN' },
+    ] as const) {
+      await f.pool.query('UPDATE mio_image_jobs SET next_query_at=now() WHERE id=$1', [job.jobId]);
+      const waiting = (await f.store.claim())!;
+      const query = (await f.store.beginQuery(waiting))!;
+      await window(age < 60 ? 3000 : 5000, () => f.store.acceptQueryOutputs(query, [], outcome));
+      expect(await f.store.imageGet(f.actor.userId, job.jobId)).toMatchObject({
+        status: 'processing',
+        errorCode: null,
+        recoverable: false,
+      });
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+it.each(['async_deadline', 'command.expiresAt'] as const)(
+  'caps the next query at %s and preserves the retry classification through restart',
+  async (deadline) => {
+    const { f, row } = await waitingImage();
+    try {
+      const query = (await f.store.beginQuery(row))!;
+      const expires = Date.now() + 2500;
+      await f.pool.query(
+        deadline === 'async_deadline'
+          ? 'UPDATE mio_image_jobs SET async_deadline=to_timestamp($2::double precision/1000) WHERE id=$1'
+          : "UPDATE mio_image_jobs SET command=jsonb_set(command,'{expiresAt}',to_jsonb($2::bigint)) WHERE id=$1",
+        [row.id, expires],
+      );
+      await f.store.acceptQueryOutputs(query, [], { state: 'retry', code: 'IMAGE_QUERY_UNKNOWN' });
+      const schedule = (
+        await f.pool.query('SELECT next_query_at FROM mio_image_jobs WHERE id=$1', [row.id])
+      ).rows[0].next_query_at;
+      expect(schedule.getTime()).toBe(expires);
+      // Also exercise pre-upgrade schedules that still lie beyond the now-expired budget.
+      await f.pool.query(
+        `UPDATE mio_image_jobs SET async_deadline=now()-interval '1 second',
+          next_query_at=now()+interval '1 hour' WHERE id=$1`,
+        [row.id],
+      );
+      const service = await f.start();
+      await vi.waitFor(async () =>
+        expect(await service.getImage(f.actor, row.id)).toMatchObject({
+          status: 'unknown',
+          errorCode: 'IMAGE_QUERY_UNKNOWN',
+          recoverable: false,
+        }),
+      );
+      expect(f.asyncTransport.query).not.toHaveBeenCalled();
+      expect(f.asyncTransport.submit).not.toHaveBeenCalled();
+      expect(
+        (
+          await f.pool.query(
+            'SELECT upstream_task_id,query_attempt FROM mio_image_jobs WHERE id=$1',
+            [row.id],
+          )
+        ).rows,
+      ).toEqual([{ upstream_task_id: 'original-task', query_attempt: 1 }]);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+it.each([
+  [{ state: 'processing' }, 'failed', 'IMAGE_QUERY_LIMIT'],
+  [{ state: 'retry', code: 'IMAGE_QUERY_UNKNOWN' }, 'unknown', 'IMAGE_QUERY_UNKNOWN'],
+] as const)('settles exhausted observation budgets for %j', async (outcome, status, errorCode) => {
+  const { f, row } = await waitingImage();
+  try {
+    await f.pool.query('UPDATE mio_image_jobs SET async_max_queries=1 WHERE id=$1', [row.id]);
+    const query = (await f.store.beginQuery(row))!;
+    await f.store.acceptQueryOutputs(query, [], outcome);
+    expect(await f.store.imageGet(f.actor.userId, row.id)).toMatchObject({
+      status,
+      errorCode,
+      recoverable: false,
+    });
+    expect(
+      (
+        await f.pool.query(
+          'SELECT upstream_task_id,query_attempt,next_query_at FROM mio_image_jobs WHERE id=$1',
+          [row.id],
+        )
+      ).rows,
+    ).toEqual([{ upstream_task_id: 'original-task', query_attempt: 1, next_query_at: null }]);
+  } finally {
+    await f.close();
+  }
+});

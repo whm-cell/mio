@@ -58,6 +58,49 @@ it('emits only allowed UUID correlations and contains sink failures', () => {
   ).not.toThrow();
 });
 
+it('whitelists safe integer image timing and rejects nonnumeric or sensitive values', () => {
+  const lines: string[] = [];
+  const jobId = createId();
+  const log = createLogger('app', 'generation-executor', (line) => {
+    lines.push(line);
+  });
+  const metrics = { queryMs: 0, downloadMs: 23, cosPutMs: 57, totalBytes: Number.MAX_SAFE_INTEGER };
+  log.child({ jobId }).info('IMAGE_ASYNC_STEP', metrics);
+  expect(JSON.parse(lines[0]!)).toMatchObject({ jobId, ...metrics });
+  for (const value of [
+    undefined,
+    null,
+    false,
+    -1,
+    1.25,
+    Infinity,
+    NaN,
+    Number.MAX_SAFE_INTEGER + 1,
+    3n,
+    '123',
+    'https://secret.example/?token=private',
+    { user: 'secret' },
+  ]) {
+    log.child({ jobId, queryMs: value } as never).info('IMAGE_ASYNC_STEP', {
+      downloadMs: value,
+      cosPutMs: value,
+      totalBytes: value,
+      upstreamTaskId: 'private-task',
+      prompt: 'private-prompt',
+    } as never);
+    const line = lines.at(-1)!;
+    expect(Object.keys(JSON.parse(line)).sort()).toEqual([
+      'component',
+      'event',
+      'jobId',
+      'level',
+      'service',
+      'timestamp',
+    ]);
+    expect(line).not.toMatch(/secret|private/);
+  }
+});
+
 it('observes asynchronous sink rejection without changing the caller outcome', async () => {
   let reject!: (reason: Error) => void;
   const failure = new Promise<void>((_resolve, rejectPromise) => {

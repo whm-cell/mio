@@ -132,8 +132,9 @@ async function main() {
     const dynamic = (await (await call(`${base}/models`)).json()) as {
       items: { modelId: string; modelKey: string; discovered: boolean }[];
     };
+    const discoveredIds = new Set(rediscovered.ids);
+    assert(dynamic.items.every((item) => item.discovered === discoveredIds.has(item.modelId)));
     const currentDiscovered = dynamic.items.filter((item) => item.discovered);
-    assert(currentDiscovered.every((item) => rediscovered.ids.includes(item.modelId)));
     assert(currentDiscovered.some((item) => item.modelId === 'deepseek-v4.1-flash'));
     console.log(
       JSON.stringify({

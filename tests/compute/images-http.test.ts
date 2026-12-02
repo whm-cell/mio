@@ -5,15 +5,11 @@ import { readImageRecovery } from '../../src/canvas/execution-store.ts';
 import { createGenerationHandler } from '../../src/generations/image/http.ts';
 import { generationFixture } from '../generations/fixture.ts';
 
-it('preserves HTTP paths, closed input, origin checks, preflight and session recheck', async () => {
+it('preserves HTTP paths, closed input, Origin checks, preflight and single session admission', async () => {
   const f = await generationFixture();
   const service = await f.start();
-  let checks = 0;
-  let revoked = false;
-  const handler = createGenerationHandler(service, async () => {
-    checks++;
-    return revoked && checks % 2 === 0 ? null : f.actor;
-  }, ['https://app.fixture']);
+  const identity = vi.fn(async () => f.actor as typeof f.actor | null);
+  const handler = createGenerationHandler(service, identity, ['https://app.fixture']);
   const server = createServer((request, response) => void handler(request, response));
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
@@ -50,12 +46,11 @@ it('preserves HTTP paths, closed input, origin checks, preflight and session rec
       (await fetch(base, { method: 'OPTIONS', headers: { origin: 'https://app.fixture' } })).status,
     ).toBe(204);
     expect((await fetch(base)).status).toBe(405);
-    checks = 0;
-    revoked = true;
+    identity.mockClear().mockResolvedValueOnce(null);
     expect((await post(input)).status).toBe(401);
+    expect(identity).toHaveBeenCalledOnce();
     expect(f.transport).not.toHaveBeenCalled();
     expect((await f.pool.query('SELECT count(*) FROM mio_image_jobs')).rows[0].count).toBe('0');
-    revoked = false;
     const readPrevious = vi.spyOn(f.store, 'imageRequest');
     const readRoute = vi.spyOn(f.provider, 'snapshotImage');
     const readAsset = vi.spyOn(f.store, 'imageInputs');
@@ -80,8 +75,10 @@ it('preserves HTTP paths, closed input, origin checks, preflight and session rec
     expect(readPrevious).not.toHaveBeenCalled();
     expect(readRoute).not.toHaveBeenCalled();
     expect(readAsset).not.toHaveBeenCalled();
+    identity.mockClear();
     const accepted = await post(input);
     expect(accepted.status).toBe(202);
+    expect(identity).toHaveBeenCalledOnce();
     const job = await accepted.json();
     expect(job.recoverable).toBe(false);
     await vi.waitFor(async () =>

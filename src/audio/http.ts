@@ -88,11 +88,6 @@ export function createAudioHandler(
       )
         return fail(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
       const body = writing && !deleting ? await readJsonBody(request, 160 * 1024) : {};
-      if (writing) {
-        const current = await identity(headers);
-        if (!current || current.userId !== actor.userId || current.sessionId !== actor.sessionId)
-          return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
-      }
       const send = (value: unknown, status: number = HTTP_STATUS.OK) => {
         response.writeHead(status, { 'content-type': 'application/json' });
         response.end(JSON.stringify(value));

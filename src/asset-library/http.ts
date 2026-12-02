@@ -249,7 +249,7 @@ export function createAssetLibraryHandler(
         return fail(HTTP_STATUS.UNSUPPORTED_MEDIA_TYPE, 'JSON_REQUIRED');
       const headers = new Headers();
       if (request.headers.cookie) headers.set('cookie', request.headers.cookie);
-      let actor = await identity(headers);
+      const actor = await identity(headers);
       if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
       let result: unknown;
       if (route === 'history')
@@ -265,8 +265,6 @@ export function createAssetLibraryHandler(
           route === 'downloadManifest' ? 256 * 1024 : 8192,
           true,
         );
-        actor = await identity(headers);
-        if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
         result = await postLibrary(service, actor, route, value);
       }
       response.writeHead(HTTP_STATUS.OK, { 'content-type': 'application/json' });

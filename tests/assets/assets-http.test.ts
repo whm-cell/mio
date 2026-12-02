@@ -31,8 +31,8 @@ const headers = {
   'content-type': 'application/json',
 };
 
-it('rechecks identity after reading the asset request before invoking the service', async () => {
-  const identity = vi.fn().mockResolvedValueOnce(actor).mockResolvedValueOnce(null);
+it('authenticates asset uploads once before accepting the body', async () => {
+  const identity = vi.fn().mockResolvedValueOnce(null).mockResolvedValue(actor);
   const { url, create } = await listen(identity);
   const response = await fetch(url, {
     method: 'POST',
@@ -41,8 +41,18 @@ it('rechecks identity after reading the asset request before invoking the servic
   });
   expect(response.status).toBe(401);
   expect((await response.json()).error.code).toBe('UNAUTHORIZED');
-  expect(identity).toHaveBeenCalledTimes(2);
+  expect(identity).toHaveBeenCalledOnce();
   expect(create).not.toHaveBeenCalled();
+
+  identity.mockClear();
+  const accepted = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ filename: 'x', contentType: 'video/mp4', size: 1 }),
+  });
+  expect(accepted.status).toBe(201);
+  expect(identity).toHaveBeenCalledOnce();
+  expect(create).toHaveBeenCalledExactlyOnceWith(actor, 'x', 'video/mp4', 1);
 });
 
 it('preserves asset Origin, malformed JSON and body size errors', async () => {

@@ -62,12 +62,10 @@ export function createGenerationHandler(
         return fail(HTTP_STATUS.UNSUPPORTED_MEDIA_TYPE, 'JSON_REQUIRED');
       const headers = new Headers();
       if (request.headers.cookie) headers.set('cookie', request.headers.cookie);
-      let actor = await identity(headers);
+      const actor = await identity(headers);
       if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
       if (write) {
         const value = await readJsonBody(request, IMAGE_MAX_MESSAGE_BYTES);
-        actor = await identity(headers);
-        if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
         if (recover) {
           if (Object.keys(value).length)
             return fail(HTTP_STATUS.BAD_REQUEST, 'IMAGE_INPUT_INVALID');

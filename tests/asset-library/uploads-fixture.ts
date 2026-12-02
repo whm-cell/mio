@@ -105,15 +105,11 @@ export async function uploadsFixture() {
   const assets = createAssetService(assetStore, objects);
   await assets.cleanup();
   const origin = 'https://app.invalid';
-  let identityCalls = 0;
-  let expireAfter: number | null = null;
-  const identity = async (headers: Headers) => {
-    identityCalls++;
-    if (expireAfter !== null && identityCalls > expireAfter) return null;
+  const identity = vi.fn(async (headers: Headers) => {
     if (headers.get('cookie') === 'owner') return f.actor;
     if (headers.get('cookie') === 'other') return { userId: f.otherId, sessionId: randomUUID() };
     return null;
-  };
+  });
   const personal = createPersonalLibraryHandler(f.store.personal, identity, [origin], uploads);
   const generic = createAssetHandler(assets, identity, [origin]);
   const server = createServer((request, response) => {
@@ -173,8 +169,6 @@ export async function uploadsFixture() {
       });
       return key;
     },
-    expireDuringNextBody() {
-      expireAfter = identityCalls + 1;
-    },
+    uploadIdentity: identity,
   };
 }

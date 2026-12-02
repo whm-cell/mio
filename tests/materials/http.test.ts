@@ -60,14 +60,14 @@ it('enforces Cookie/Origin/JSON/strict fields, owner filtering, pagination and f
   expect((await call('/auth-sessions', 'OPTIONS')).status).toBe(404);
   expect((await call(`/auth-sessions/${randomUUID()}/refresh`, 'OPTIONS')).status).toBe(404);
   expect(identity).not.toHaveBeenCalled();
-  identity.mockResolvedValueOnce(f.actor).mockResolvedValueOnce(null);
+  identity.mockResolvedValueOnce(null);
   const revoked = await call('/groups', 'POST', {
     requestId: randomUUID(),
     type: 'aigc',
     name: 'Revoked',
   });
   expect(revoked.status).toBe(401);
-  expect(identity).toHaveBeenCalledTimes(2);
+  expect(identity).toHaveBeenCalledOnce();
   expect(f.transport).not.toHaveBeenCalled();
   expect(
     (await call('/groups', 'GET', undefined, { cookie: '', authorization: 'Bearer service-token' }))
@@ -94,12 +94,14 @@ it('enforces Cookie/Origin/JSON/strict fields, owner filtering, pagination and f
     JSON.stringify({ createdAt: '2026-11-20T00:00:00.000000Z', id: '-'.repeat(36) }),
   ).toString('base64url');
   expect((await call(`/groups?cursor=${invalid}`)).status).toBe(400);
+  identity.mockClear();
   const created = await call('/groups', 'POST', {
     requestId: randomUUID(),
     type: 'aigc',
     name: 'HTTP Group',
   });
   expect(created.status).toBe(201);
+  expect(identity).toHaveBeenCalledOnce();
   const result = (await created.json()) as {
     group: { groupId: string; revision: number };
     operation: { operationId: string };

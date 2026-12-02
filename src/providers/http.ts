@@ -53,13 +53,9 @@ export function createProviderHandler(
         return fail(HTTP_STATUS.UNSUPPORTED_MEDIA_TYPE, 'JSON_REQUIRED');
       const headers = new Headers();
       if (request.headers.cookie) headers.set('cookie', request.headers.cookie);
-      let actor = await identity(headers);
+      const actor = await identity(headers);
       if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
       const value = writing ? await readJsonBody(request) : {};
-      if (writing) {
-        actor = await identity(headers);
-        if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
-      }
       const credential = url.pathname.endsWith('/credential');
       const models = url.pathname.endsWith('/models');
       const test = url.pathname.endsWith('/test');

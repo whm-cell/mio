@@ -1,6 +1,6 @@
 # 消息中心 HTTP
 
-配置与迁移见[公告配置](../notifications.md)。接口使用普通用户 Mio Cookie，由认证库实时核实主体，忽略 Bearer，不信任客户端 userId。所有响应含 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 和 `X-Request-Id`，错误为 `{error:{code,message,requestId}}`。写入必须携带精确匹配认证允许列表的 Origin；JSON 写入读取完毕再次核实会话。允许来源的预检返回 204，携带具体方法、Content-Type 和凭据 CORS 响应头。
+配置与迁移见[公告配置](../notifications.md)。接口使用普通用户 Mio Cookie，由认证库实时核实主体，忽略 Bearer，不信任客户端 userId。所有响应含 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 和 `X-Request-Id`，错误为 `{error:{code,message,requestId}}`。写入必须携带精确匹配认证允许列表的 Origin；JSON 写入在读取正文前完成单次 Cookie 会话鉴权。允许来源的预检返回 204，携带具体方法、Content-Type 和凭据 CORS 响应头。
 
 公告卡片仅含 `{id,title,body,publishedAt,isRead}`。只向登录用户返回已发布、已生效且启用的公告，顺序为 `publishedAt DESC, id DESC`；正文是纯文本，消费者应以文本显示。匿名、撤销或禁用用户返回 401 `UNAUTHORIZED`。共同错误包括 400 `QUERY_INVALID`／`BODY_INVALID`、403 `ORIGIN_REQUIRED`／`ORIGIN_DENIED`、404 `NOT_FOUND`／`ANNOUNCEMENT_NOT_FOUND`、405 `METHOD_NOT_ALLOWED`、408 `BODY_TIMEOUT`、413 `BODY_TOO_LARGE`、415 `JSON_REQUIRED`、503 `NOTIFICATIONS_UNAVAILABLE`。不返回数据库细节。
 
@@ -78,7 +78,7 @@
 
 ## POST /api/v1/notifications/read-all
 
-身份：本人登录 Cookie、精确允许的 Origin。读取 JSON 后再次核实会话。
+身份：本人登录 Cookie、精确允许的 Origin。读取 JSON 前完成单次会话鉴权。
 
 输入：`application/json` 正文 `{"type":"creation_log"}`，无查询参数或额外正文键。
 
@@ -90,7 +90,7 @@
 
 ## DELETE /api/v1/notifications/{id}
 
-身份：本人登录 Cookie、精确允许的 Origin。分块传输空正文时，在传输结束后再次核实会话。
+身份：本人登录 Cookie、精确允许的 Origin。请求执行单次会话鉴权。分块传输时，先完成鉴权，再检查正文为空。
 
 输入：小写 UUID v4、无查询参数或请求正文。
 

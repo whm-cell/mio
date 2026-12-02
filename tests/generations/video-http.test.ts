@@ -143,6 +143,8 @@ describe('video generation HTTP boundary', () => {
     expect(options.status).toBe(204);
     expect(options.headers.get('access-control-allow-methods')).toBe('GET, POST, OPTIONS');
 
+    expect(identity).toHaveBeenCalledTimes(2);
+    identity.mockClear();
     const body = {
       requestId,
       modelRef: `onelink:model:${randomUUID()}`,
@@ -162,7 +164,7 @@ describe('video generation HTTP boundary', () => {
       source: 'workbench',
       certifiedSlots: [],
     });
-    expect(identity).toHaveBeenCalledTimes(4);
+    expect(identity).toHaveBeenCalledOnce();
   });
 
   it('rejects untrusted origins, unsupported methods, and unknown query parameters', async () => {

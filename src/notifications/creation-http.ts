@@ -105,9 +105,14 @@ export function createCreationLogHandler(
         return fail(405, 'METHOD_NOT_ALLOWED');
       }
       if (method !== 'GET' && !origin) return fail(403, 'ORIGIN_REQUIRED');
+      if (
+        (route.kind === 'read' || route.kind === 'read-all') &&
+        request.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json'
+      )
+        return fail(415, 'JSON_REQUIRED');
       const headers = new Headers();
       if (request.headers.cookie) headers.set('cookie', request.headers.cookie);
-      let actor = await identity(headers);
+      const actor = await identity(headers);
       if (!actor) return fail(401, 'UNAUTHORIZED');
       if (method !== 'GET' && url.search) return fail(400, 'QUERY_INVALID');
       let result: unknown;
@@ -129,8 +134,6 @@ export function createCreationLogHandler(
               return fail(400, 'BODY_INVALID');
             throw error;
           }
-          actor = await identity(headers);
-          if (!actor) return fail(401, 'UNAUTHORIZED');
         }
         if (!isUuidV4(route.id)) return fail(404, 'NOTIFICATION_NOT_FOUND');
         await store.remove(actor.userId, route.id);
@@ -138,21 +141,14 @@ export function createCreationLogHandler(
         response.end();
         return;
       } else {
-        if (
-          request.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !==
-          'application/json'
-        )
-          return fail(415, 'JSON_REQUIRED');
         const body = await readJsonBody(request);
-        const confirmedActor = await identity(headers);
-        if (!confirmedActor) return fail(401, 'UNAUTHORIZED');
         if (route.kind === 'read-all') {
           if (Object.keys(body).length !== 1 || body.type !== 'creation_log')
             return fail(400, 'BODY_INVALID');
-          result = { updatedCount: await store.markAllRead(confirmedActor.userId) };
+          result = { updatedCount: await store.markAllRead(actor.userId) };
         } else {
           if (Object.keys(body).length) return fail(400, 'BODY_INVALID');
-          await store.markRead(confirmedActor.userId, route.id);
+          await store.markRead(actor.userId, route.id);
           result = { ok: true };
         }
       }

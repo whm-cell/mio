@@ -55,7 +55,7 @@ export function createNotificationHandler(
         return fail(HTTP_STATUS.UNSUPPORTED_MEDIA_TYPE, 'JSON_REQUIRED');
       const headers = new Headers();
       if (request.headers.cookie) headers.set('cookie', request.headers.cookie);
-      let actor = await identity(headers);
+      const actor = await identity(headers);
       if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
       let result: unknown;
       if (list) {
@@ -66,8 +66,6 @@ export function createNotificationHandler(
         if (popup) result = { announcement: await service.latestPopup(actor.userId) };
         else {
           const body = await readJsonBody(request);
-          actor = await identity(headers);
-          if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
           if (Object.keys(body).length) return fail(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
           await service.markRead(actor.userId, id!);
           result = { ok: true };

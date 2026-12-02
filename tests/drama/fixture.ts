@@ -540,9 +540,16 @@ export async function dramaFixture(
       history,
       close,
       async pauseCopies() {
+        const service = drama;
         const held = vi.spyOn(dramaStore.copies, 'round').mockResolvedValue();
-        await drama.run(async () => {});
-        return () => held.mockRestore();
+        await service.run(async () => {});
+        let resumed = false;
+        return () => {
+          if (resumed) return;
+          resumed = true;
+          held.mockRestore();
+          service.wake('dispatch');
+        };
       },
       async reload() {
         await plugin!.dispose();

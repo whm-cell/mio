@@ -388,7 +388,7 @@ it('validates the admin payload and strict request parameters without letting an
   }
 });
 
-it('checks the admin session again after reading a streamed PATCH body', async () => {
+it('checks the administrator session once before reading a streamed site display PATCH', async () => {
   const app = await serve();
   try {
     const cookie = await login(app.base);
@@ -410,13 +410,27 @@ it('checks the admin session again after reading a streamed PATCH body', async (
       await pool.query('DELETE FROM mio_admin_sessions');
       request.end(JSON.stringify({ expectedRevision: 0, banner, communityQr: draftQr }).slice(1));
       const [response] = await gotResponse;
-      expect(response.statusCode).toBe(401);
+      expect(response.statusCode).toBe(200);
       const chunks: Buffer[] = [];
       for await (const chunk of response) chunks.push(chunk);
-      expect(JSON.parse(Buffer.concat(chunks).toString()).error.code).toBe('ADMIN_UNAUTHORIZED');
-      expect(spy).toHaveBeenCalledTimes(2);
-      expect(await displayRow()).toEqual([]);
-      expect(await displayAudits()).toEqual([]);
+      expect(JSON.parse(Buffer.concat(chunks).toString())).toMatchObject({
+        revision: 1,
+        banner,
+        communityQr: draftQr,
+      });
+      expect(spy).toHaveBeenCalledOnce();
+      expect(await displayRow()).toHaveLength(1);
+      expect(await displayAudits()).toHaveLength(1);
+
+      spy.mockClear();
+      await expectError(
+        await patch(app.base, cookie, { expectedRevision: 1, banner, communityQr: draftQr }),
+        401,
+        'ADMIN_UNAUTHORIZED',
+      );
+      expect(spy).toHaveBeenCalledOnce();
+      expect(await displayRow()).toHaveLength(1);
+      expect(await displayAudits()).toHaveLength(1);
     } finally {
       request.destroy();
       spy.mockRestore();

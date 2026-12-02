@@ -316,7 +316,7 @@ export function createPersonalLibraryHandler(
         return fail(HTTP_STATUS.UNSUPPORTED_MEDIA_TYPE, 'JSON_REQUIRED');
       const headers = new Headers();
       if (request.headers.cookie) headers.set('cookie', request.headers.cookie);
-      let actor = await identity(headers);
+      const actor = await identity(headers);
       if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
       let result: unknown;
       if (action.kind === 'nodes' || action.kind === 'search')
@@ -337,8 +337,6 @@ export function createPersonalLibraryHandler(
       } else {
         // 200 sources with 255-character position IDs fit without reducing the contract batch cap.
         const body = await readJsonBody(request, 512 * 1024, true);
-        actor = await identity(headers);
-        if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
         switch (action.kind) {
           case 'uploads':
             if (!uploads) return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');

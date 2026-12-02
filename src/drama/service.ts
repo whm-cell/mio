@@ -1,6 +1,7 @@
 import { createLogger } from '@mio/foundation/logging';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { DramaError } from './contracts.ts';
+import type { CopyInput } from './contracts.ts';
 import type { DramaStore } from './store.ts';
 import type { PromptRuntime } from '../prompts/runner.ts';
 import type { ProviderPrincipal } from '../providers/contracts.ts';
@@ -58,6 +59,8 @@ export interface DramaPorts {
     Pick<AssetLibraryService, 'contextHistory' | 'readDramaImport'> | undefined;
 }
 
+type DramaLane = 'dispatch' | 'llm' | 'export';
+
 export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
   const runner =
     ports.runtime && ports.providers
@@ -84,7 +87,8 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
   const log = createLogger('app', 'drama');
   let closing: Promise<void> | undefined;
   let retired = false;
-  let polling: Promise<void> | undefined;
+  const rounds: Partial<Record<DramaLane, Promise<void>>> = {};
+  const requested = new Set<DramaLane>();
   function run<T>(action: (store: DramaStore) => Promise<T>): Promise<T> {
     if (retired)
       return Promise.reject(new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'DRAMA_UNAVAILABLE'));
@@ -96,28 +100,78 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
     );
     return pending;
   }
-  function wake(): void {
-    if (retired || polling !== undefined) return;
-    polling = run(async (current) => {
-      await current.copies.round();
-      await runner?.round();
-      await imageRunner?.round();
-      await shotMediaRunner?.round();
-      await shotVideoRunner?.round();
-      const media = ports.media?.();
-      if (media) {
-        await current.shotMediaEdits.round(media);
-        await current.compositionMedia.round(media);
-      }
-      const objects = ports.objects?.();
-      if (objects?.putArchive) await current.jianyingExports.round(objects, media);
-    })
-      .catch(() => {
-        log.error('DRAMA_COPY_ROUND_FAILED');
-      })
-      .finally(() => {
-        polling = undefined;
-      });
+  async function round(event: string, action: () => Promise<void> | undefined): Promise<void> {
+    try {
+      await action();
+    } catch {
+      log.error(event);
+    }
+  }
+
+  async function dispatchRound(current: DramaStore): Promise<void> {
+    await round('DRAMA_COPY_ROUND_FAILED', () => current.copies.round());
+    await round('DRAMA_IMAGE_ROUND_FAILED', () => imageRunner?.round());
+    await round('DRAMA_SHOT_MEDIA_ROUND_FAILED', () => shotMediaRunner?.round());
+    await round('DRAMA_SHOT_VIDEO_ROUND_FAILED', () => shotVideoRunner?.round());
+    const media = ports.media?.();
+    if (media) {
+      await round('DRAMA_SHOT_MEDIA_EDIT_ROUND_FAILED', () => current.shotMediaEdits.round(media));
+      await round('DRAMA_COMPOSITION_RENDER_ROUND_FAILED', () =>
+        current.compositionMedia.round(media),
+      );
+    }
+  }
+
+  function roundLane(current: DramaStore, lane: DramaLane): Promise<void> {
+    switch (lane) {
+      case 'dispatch':
+        return round('DRAMA_DISPATCH_ROUND_FAILED', () => dispatchRound(current));
+      case 'llm':
+        return round('DRAMA_TASK_ROUND_FAILED', () => runner?.round());
+      case 'export':
+        return round('DRAMA_JIANYING_EXPORT_ROUND_FAILED', () => {
+          const objects = ports.objects?.();
+          if (objects?.putArchive) return current.jianyingExports.round(objects, ports.media?.());
+        });
+    }
+  }
+
+  function startLane(lane: DramaLane): void {
+    if (rounds[lane]) return;
+    rounds[lane] = run((current) =>
+      Promise.resolve().then(async () => {
+        try {
+          while (!retired) {
+            requested.delete(lane);
+            await roundLane(current, lane);
+            if (!requested.has(lane)) break;
+          }
+        } finally {
+          delete rounds[lane];
+        }
+      }),
+    );
+  }
+
+  function wake(lane?: DramaLane): void {
+    if (retired) return;
+    if (lane) {
+      // A write can commit after this lane has already scanned its queue.
+      requested.add(lane);
+      startLane(lane);
+      return;
+    }
+    startLane('dispatch');
+    startLane('llm');
+    startLane('export');
+  }
+
+  function runAndWake<T>(lane: DramaLane, action: (current: DramaStore) => Promise<T>): Promise<T> {
+    return run(async (current) => {
+      const result = await action(current);
+      wake(lane);
+      return result;
+    });
   }
   async function submitStoryboard(
     actor: ProviderPrincipal,
@@ -136,15 +190,15 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
         input,
         providers,
       );
+      wake('llm');
       if (!('mode' in input) || input.mode !== 'execute') return admitted;
       const lookup = () => current.tasks.get(actor.userId, admitted.projectId, admitted.id);
       const observed = await lookup();
       if (observed.state !== 'pending' && observed.state !== 'running') return observed;
-      wake();
       let timer: NodeJS.Timeout | undefined;
       try {
         await Promise.race([
-          polling,
+          rounds.llm,
           new Promise<void>((resolve) => {
             timer = setTimeout(resolve, 750);
             timer.unref();
@@ -158,7 +212,7 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
   }
   const resolveContext: ConversationProjectContextResolver = (lookup) =>
     run((current) => current.dialogue.resolveContext(lookup));
-  const timer = setInterval(wake, 250);
+  const timer = setInterval(() => wake(), 2000);
   timer.unref();
   wake();
   return {
@@ -187,7 +241,7 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
       const providers = ports.providers;
       if (providers === undefined || runner === undefined)
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'DRAMA_TASK_UNAVAILABLE');
-      return run((current) =>
+      return runAndWake('llm', (current) =>
         current.tasks.create(actor, projectId, action, itemId, input, providers),
       );
     },
@@ -200,7 +254,9 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
       const providers = ports.providers;
       if (providers === undefined || runner === undefined)
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'DRAMA_TASK_UNAVAILABLE');
-      return run((current) => current.subjectTasks.create(actor, id, action, input, providers));
+      return runAndWake('llm', (current) =>
+        current.subjectTasks.create(actor, id, action, input, providers),
+      );
     },
     generateSubjects(
       actor: ProviderPrincipal,
@@ -209,14 +265,18 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
     ) {
       if (ports.images?.() === undefined)
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
-      return run((current) => current.subjectImages.create(actor.userId, id, input));
+      return runAndWake('dispatch', (current) =>
+        current.subjectImages.create(actor.userId, id, input),
+      );
     },
     editCandidate(actor: ProviderPrincipal, id: string, input: CandidateEditInput) {
       if (input.mode === 'uploaded')
         return run((current) => current.subjectMedia.uploadedEdit(actor.userId, id, input));
       if (ports.images?.() === undefined)
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
-      return run((current) => current.subjectImages.edit(actor.userId, id, input));
+      return runAndWake('dispatch', (current) =>
+        current.subjectImages.edit(actor.userId, id, input),
+      );
     },
     importScript(
       ownerId: string,
@@ -243,32 +303,44 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
     createShotImages(ownerId: string, scope: ShotMediaScope, input: ShotImageGenerationInput) {
       if (ports.images?.() === undefined)
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
-      return run((current) => current.shotMedia.createImages(ownerId, scope, input));
+      return runAndWake('dispatch', (current) =>
+        current.shotMedia.createImages(ownerId, scope, input),
+      );
     },
     createShotAudios(ownerId: string, scope: ShotMediaScope, input: ShotAudioGenerationInput) {
       if (ports.audio?.() === undefined)
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'AUDIO_UNAVAILABLE');
-      return run((current) => current.shotMedia.createAudios(ownerId, scope, input));
+      return runAndWake('dispatch', (current) =>
+        current.shotMedia.createAudios(ownerId, scope, input),
+      );
     },
     createShotVideos(ownerId: string, scope: ShotMediaScope, input: ShotVideoGenerationInput) {
       const videos = ports.videos?.();
       if (!videos) throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VIDEO_UNAVAILABLE');
-      return run((current) => current.shotVideos.create(ownerId, scope, input, videos));
+      return runAndWake('dispatch', (current) =>
+        current.shotVideos.create(ownerId, scope, input, videos),
+      );
     },
     extractShotFrame(ownerId: string, shotId: string, input: ShotFrameInput) {
       if (!ports.media?.())
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_UNAVAILABLE');
-      return run((current) => current.shotMediaEdits.createFrame(ownerId, shotId, input));
+      return runAndWake('dispatch', (current) =>
+        current.shotMediaEdits.createFrame(ownerId, shotId, input),
+      );
     },
     trimShotVideo(ownerId: string, shotId: string, input: ShotTrimInput) {
       if (!ports.media?.())
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_UNAVAILABLE');
-      return run((current) => current.shotMediaEdits.trim(ownerId, shotId, input));
+      return runAndWake('dispatch', (current) =>
+        current.shotMediaEdits.trim(ownerId, shotId, input),
+      );
     },
     createCompositionRender(ownerId: string, compositionId: string, input: CompositionRenderInput) {
       if (!ports.media?.())
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_UNAVAILABLE');
-      return run((current) => current.compositionMedia.createRender(ownerId, compositionId, input));
+      return runAndWake('dispatch', (current) =>
+        current.compositionMedia.createRender(ownerId, compositionId, input),
+      );
     },
     mediaWaveform(ownerId: string, projectId: string, input: MediaWaveformInput) {
       const media = ports.media?.();
@@ -279,19 +351,25 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
       const objects = ports.objects?.();
       if (!objects?.readMedia || !objects.putArchive)
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
-      return run((current) => current.jianyingExports.create(ownerId, episodeId, input));
+      return runAndWake('export', (current) =>
+        current.jianyingExports.create(ownerId, episodeId, input),
+      );
     },
     async getJianyingExport(ownerId: string, episodeId: string, exportId: string) {
       const result = await run((current) =>
         current.jianyingExports.get(ownerId, episodeId, exportId),
       );
-      if (result.state === 'unknown') wake();
+      if (result.state === 'unknown') wake('export');
       return result;
     },
     editShotImage(ownerId: string, shotId: string, input: CandidateEditInput) {
       if (input.mode === 'model' && ports.images?.() === undefined)
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
-      return run((current) => current.shotMedia.editImage(ownerId, shotId, input));
+      const edit = (current: DramaStore) => current.shotMedia.editImage(ownerId, shotId, input);
+      return input.mode === 'model' ? runAndWake('dispatch', edit) : run(edit);
+    },
+    createCopy(ownerId: string, projectId: string, input: CopyInput) {
+      return runAndWake('dispatch', (current) => current.copies.create(ownerId, projectId, input));
     },
     shotHistory(actor: ProviderPrincipal, shotId: string, query: HistoryQuery) {
       const library = ports.library?.();

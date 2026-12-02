@@ -41,9 +41,14 @@ export function createStorageUsageHandler(
       }
       if (url.search) return fail(400, 'QUERY_INVALID');
       if (ack && !origin) return fail(403, 'ORIGIN_REQUIRED');
+      if (
+        ack &&
+        request.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json'
+      )
+        return fail(415, 'JSON_REQUIRED');
       const headers = new Headers();
       if (request.headers.cookie) headers.set('cookie', request.headers.cookie);
-      let actor = await identity(headers);
+      const actor = await identity(headers);
       if (!actor) return fail(401, 'UNAUTHORIZED');
       const accounting = store();
       if (!accounting) return fail(503, 'STORAGE_UNAVAILABLE');
@@ -53,13 +58,7 @@ export function createStorageUsageHandler(
         response.end(JSON.stringify(usage));
         return;
       }
-      if (
-        request.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json'
-      )
-        return fail(415, 'JSON_REQUIRED');
       const body = await readJsonBody(request);
-      actor = await identity(headers);
-      if (!actor) return fail(401, 'UNAUTHORIZED');
       if (
         Object.keys(body).length !== 1 ||
         typeof body.reminderVersion !== 'string' ||

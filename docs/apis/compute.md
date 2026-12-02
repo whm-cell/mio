@@ -34,7 +34,7 @@ JobView 为 `{jobId,requestId,inputAssetId,status,attempt,resultAssetId,errorCod
 
 ## 本域共同约定
 
-单路转码、通用媒体和视频生成的 JSON 写入接受大小写不敏感的 `application/json` 媒体类型，可携带 `charset` 等类型参数。读取正文前验证登录会话，读取并解析后再次取得当前身份，再执行业务写入。
+单路转码、通用媒体和视频生成的 JSON 写入接受大小写不敏感的 `application/json` 媒体类型，可携带 `charset` 等类型参数。读取正文前完成单次 Cookie 会话鉴权，并以该身份执行业务写入。
 
 ### 通用媒体处理
 

@@ -1,13 +1,12 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { RequestBodyError } from '../../http-request.ts';
+import { readJsonBody, RequestBodyError } from '../../http-request.ts';
 import { startHttpResponse, writeApiError } from '../../http-response.ts';
 import {
   allowJsonWrite,
   allowRouteMethod,
   applyAllowedOrigin,
-  readJsonAndRecheck,
   replyToPreflight,
   requestCookieHeaders,
 } from '../../http-route-guard.ts';
@@ -46,17 +45,14 @@ export function createComputeHandler(
       const actor = await identity(headers);
       if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
       if (write) {
-        const { body: value, actor: confirmed } = await readJsonAndRecheck(request, 8192, () =>
-          identity(headers),
-        );
-        if (!confirmed) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
+        const value = await readJsonBody(request, 8192);
         if (
           Object.keys(value).length !== 2 ||
           typeof value.requestId !== 'string' ||
           typeof value.assetId !== 'string'
         )
           return fail(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
-        const result = await service.create(confirmed, value.requestId, value.assetId);
+        const result = await service.create(actor, value.requestId, value.assetId);
         response
           .writeHead(result.created ? HTTP_STATUS.ACCEPTED : HTTP_STATUS.OK, {
             'content-type': 'application/json',

@@ -1679,7 +1679,7 @@ async function dispatch(
         return service.run((store) => store.projects.patch(ownerId, id, patchProject(body)));
       return service.run((store) => store.projects.archive(ownerId, id, deleteInput(body)));
     case 'copies':
-      return service.run((store) => store.copies.create(ownerId, id, copyInput(body)));
+      return service.createCopy(ownerId, id, copyInput(body));
     case 'overview':
       return service.run((store) => store.projects.overview(ownerId, id));
     case 'episodes':
@@ -1755,11 +1755,9 @@ export function createDramaHandler(
         return fail(HTTP_STATUS.UNSUPPORTED_MEDIA_TYPE, 'JSON_REQUIRED');
       const headers = new Headers();
       if (request.headers.cookie) headers.set('cookie', request.headers.cookie);
-      let actor = await identity(headers);
+      const actor = await identity(headers);
       if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
       const body = writing ? await readJsonBody(request, 2 * 1024 * 1024, true) : {};
-      if (writing) actor = await identity(headers);
-      if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
       const result = await dispatch(service, selected, method, actor.userId, url, body, actor);
       const asyncTask =
         [
@@ -1799,7 +1797,6 @@ export function createDramaHandler(
       response
         .writeHead(status, { 'content-type': 'application/json' })
         .end(JSON.stringify(result));
-      if (selected.kind === 'copies' || asyncTask) service.wake();
     } catch (error) {
       if (error instanceof HttpError) return fail(error.status, error.code);
       const pg = error as { code?: string; constraint?: string; message?: string };

@@ -549,7 +549,7 @@ it('exposes exact JSON under admin-only auth, CORS/Origin, query, body and optim
   }
 });
 
-it('rechecks the real administrator session after the request body finishes', async () => {
+it('checks the real administrator session once before reading a streamed storage PATCH', async () => {
   const http = await openHttp();
   const authenticated = Promise.withResolvers<void>();
   const authenticate = http.service.authenticate;
@@ -587,11 +587,24 @@ it('rechecks the real administrator session after the request body finishes', as
     await pool.query('DELETE FROM mio_admin_sessions');
     request.end(body.slice(10));
     const result = await response.promise;
-    expect(result.status).toBe(401);
-    expect(JSON.parse(result.body)).toMatchObject({ error: { code: 'ADMIN_UNAUTHORIZED' } });
-    expect(spy).toHaveBeenCalledTimes(2);
-    expect(await storageRows()).toEqual([]);
-    expect(await audits()).toEqual([]);
+    expect(result.status).toBe(200);
+    expect(JSON.parse(result.body)).toMatchObject({ revision: 1, quotaBytes: 8_589_934_592 });
+    expect(spy).toHaveBeenCalledOnce();
+    expect(await storageRows()).toHaveLength(1);
+    expect(await audits()).toHaveLength(1);
+
+    spy.mockClear();
+    const denied = await http.request(
+      '/settings/storage',
+      'PATCH',
+      { expectedRevision: 1, quotaBytes: 9_589_934_592 },
+      http.cookie,
+    );
+    expect(denied.status).toBe(401);
+    expect(await denied.json()).toMatchObject({ error: { code: 'ADMIN_UNAUTHORIZED' } });
+    expect(spy).toHaveBeenCalledOnce();
+    expect(await storageRows()).toHaveLength(1);
+    expect(await audits()).toHaveLength(1);
   } finally {
     spy.mockRestore();
     await http.close();

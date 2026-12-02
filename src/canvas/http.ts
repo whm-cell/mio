@@ -10,10 +10,10 @@ import {
   allowJsonWrite,
   allowRouteMethod,
   applyAllowedOrigin,
-  readJsonAndRecheck,
   replyToPreflight,
   requestCookieHeaders,
 } from '../http-route-guard.ts';
+import { readJsonBody } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
 import { CanvasError, invalidBody } from './contracts.ts';
 import type {
@@ -561,10 +561,8 @@ export function createCanvasHandler(
             : target.kind === 'canvasOrder' || (target.kind === 'canvas' && method === 'PATCH')
               ? MAX_DOCUMENT_REQUEST_BYTES
               : 8192;
-        const parsed = await readJsonAndRecheck(request, limit, () => identity(headers), true);
-        if (!parsed.actor || parsed.actor.userId !== actor.userId)
-          return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
-        result = await write(service, parsed.actor.userId, method, target, parsed.body);
+        const body = await readJsonBody(request, limit, true);
+        result = await write(service, actor.userId, method, target, body);
       }
       const status =
         method !== 'POST'

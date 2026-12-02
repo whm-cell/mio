@@ -1,6 +1,5 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { readJsonBody } from './http-request.ts';
 
 type RejectRequest = (status: number, code: string) => void;
 
@@ -68,15 +67,4 @@ export function requestCookieHeaders(request: IncomingMessage): Headers {
   const headers = new Headers();
   if (request.headers.cookie) headers.set('cookie', request.headers.cookie);
   return headers;
-}
-
-export async function readJsonAndRecheck<Actor>(
-  request: IncomingMessage,
-  limit: number,
-  resolveActor: () => Promise<Actor | null>,
-  strictUtf8 = false,
-): Promise<{ body: Record<string, unknown>; actor: Actor | null }> {
-  const body = await readJsonBody(request, limit, strictUtf8);
-  const actor = await resolveActor();
-  return { body, actor };
 }

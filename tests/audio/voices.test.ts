@@ -462,7 +462,7 @@ it.each([
   expect(f.calls).not.toHaveBeenCalled();
 });
 
-it('checks Origin/login/JSON/method/body fields and rechecks identity after the request body', async () => {
+it('checks Origin, login, JSON, method and body fields and authenticates before writes', async () => {
   const f = await fixture();
   const identity = vi.fn(async (headers: Headers) =>
     headers.get('cookie') === 'synthetic=owner' ? f.actor : null,
@@ -504,8 +504,10 @@ it('checks Origin/login/JSON/method/body fields and rechecks identity after the 
     expect(f.calls).not.toHaveBeenCalled();
     const preflight = await call('/voices/refresh', 'OPTIONS');
     expect(preflight.status).toBe(204);
+    identity.mockClear();
     const refresh = await call('/voices/refresh', 'POST', {});
     expect(refresh.status).toBe(200);
+    expect(identity).toHaveBeenCalledOnce();
     expect(await refresh.json()).toEqual({ status: 'connected', source: 'local', count: 3 });
     expect(refresh.headers.get('cache-control')).toBe('no-store');
     expect(refresh.headers.get('x-request-id')).toBeTruthy();
@@ -516,8 +518,9 @@ it('checks Origin/login/JSON/method/body fields and rechecks identity after the 
     const detail = await call(`/voices/${items[0]!.voiceRef}`);
     expect(await detail.json()).toMatchObject({ favorite: true });
     expect((await call('/models?extra=1')).status).toBe(400);
-    identity.mockResolvedValueOnce(f.actor).mockResolvedValueOnce(null);
+    identity.mockClear().mockResolvedValueOnce(null);
     expect((await call('/voices/refresh', 'POST', { modelRef: f.modelRef })).status).toBe(401);
+    expect(identity).toHaveBeenCalledOnce();
     expect(f.calls).not.toHaveBeenCalled();
   } finally {
     await new Promise<void>((resolve, reject) =>

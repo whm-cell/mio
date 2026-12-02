@@ -171,7 +171,7 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256（对�
 
 `openai-images` 的 JSON `generate` 仅发送模型、提示词及驱动支持的生成选项。兼容网关使用的 `aspect_ratio` 由 JSON 生成按路由 `allowedAspectRatios` 发送。Multipart 编辑（含获路由授权的 `outpaint`）以 `size` 指定尺寸。新请求携带 `aspect_ratio` 时，在受理前返回 `IMAGE_INPUT_INVALID`。已受理且冻结该字段的历史任务按原路由校验和执行，multipart 继续省略该字段。编辑单图用 `image`，多图逐份使用 `image[]` 并保留提交顺序。可选 PNG 遮罩使用独立的 `mask` 字段。新导入的 OpenAI 路由不得为 `generate` 声明参考图能力。已保存的路由仍可用于纯文本生成和编辑。新 OpenAI 参考图 `generate` 请求返回 `IMAGE_OPERATION_UNSUPPORTED`，已冻结的同类任务在写提交意图与调用上游之前以 `IMAGE_INPUT_INVALID` 终止。其他驱动按各自声明支持参考图生成。
 
-首次异步查询尽快执行；供应商仍在处理时，使用剩余查询次数和截止时间均匀安排后续查询。实际截止为路由异步时限与任务凭据有效期中较早者；超期、缺少截止或耗尽次数时停止查询并保留上游任务身份，不重新提交生成。
+首次异步查询在提交后延迟 3 秒执行；供应商仍在处理或遇到瞬时可恢复查询异常（404、408、429、5xx、超时、网络中断或下载断流）时，在原上游任务身份、原查询次数与绝对期限内继续轮询（前 60 秒每 3 秒一次，60 秒后退避为每 5 秒一次；下载瞬时失败走 3 秒短退避），绝不重发生成 POST。明确业务失败、401/403 鉴权拒绝或上游任务 ID 冲突立即进入终态失败；实际截止为路由异步时限与任务凭据有效期中较早者，超期、缺少截止或耗尽次数时停止查询并保留上游任务身份（因瞬时查询异常耗尽预算时记 `unknown`，不重新提交生成）。
 
 已知上游任务的查询使用该任务所属 `user_id` 当前保存且可解密的 OneLink Key，；停止新准入、目录变化或 Key 版本变化不改变既有任务和资产的归属。无可用 Key 时保留任务身份并报告 `IMAGE_CREDENTIAL_UNAVAILABLE`，恢复后可在原次数与期限内继续查询；供应商拒绝当前 Key 时如实报告，不能保证不同上游账户有权读取同一任务。图片任务终态完成落库后，按该用户当前 `(config_id, model_key, credential_version, catalog_version, declaration_version)` 元组将单用户验证记录更新为 `verified`，不影响其他用户或平台路由定义。
 
@@ -183,7 +183,7 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256（对�
 
 错误：400 IMAGE_INPUT_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED/ORIGIN_REQUIRED、404 ASSET_NOT_FOUND、409 REQUEST_CONFLICT/IMAGE_OPERATION_UNSUPPORTED 或供应商资格错误、413 IMAGE_REFERENCE_LIMIT、429 COMPUTE_QUOTA_EXCEEDED、503 IMAGE_UNAVAILABLE/COMPUTE_UNAVAILABLE；正文读取还可能返回 408 或 413。
 
-副作用：受理仅占用独立的图片活动任务名额（每用户最多 32 个、全局最多 1000 个 `accepted` 或 `materializing` 状态任务，独立事务锁，不与视频转码名额互相挤占），在 PostgreSQL 短事务中建立图片任务和内部执行记录，立即唤醒 A 的后台执行器。单 A 通过数据库原子认领任务，网络请求期间不持长事务；网络并发上限 4，解码独立排队且并发 1。提交意图先持久化，再发送唯一一次生成 POST；提交结果不明进入 unknown，不自动重发。参考图与遮罩输入快照保存在图片任务命令中，COS `If-Match` 读取或签名校验失败均发生在持久提交意图 与调用上游之前（0 次上游 POST）。Volcengine Ark、Vidu、Kling 图片结果的 URL 路径走公网 HTTPS 限时有界下载，再核对实际图片格式并落入既有 COS/Asset 物化。OpenAI Images 已实现 `data[].b64_json` 路径。编辑接口文档也列出 `data[].url`，显式请求 Base64 时仅返回 URL 的目标路由行为仍待实证。详见 [OneLink 图片协议](../integrations/onelink.md#必须遵守的约束)。Mio 不记录费用、计费、余额或预算。
+副作用：受理仅占用独立的图片活动任务名额（每用户最多 32 个、全局最多 1000 个 `accepted` 或 `materializing` 状态任务，独立事务锁，不与视频转码名额互相挤占），在 PostgreSQL 短事务中建立图片任务和内部执行记录，立即唤醒 A 的后台执行器；受理不再写删本地探针文件，也不维护永久阻断全服的 `storage_failed` 熔断开关。单 A 通过数据库原子认领任务，网络请求期间不持长事务；网络并发上限 4，服务级共享图片元数据校验器。提交意图先持久化，再发送唯一一次生成 POST；提交结果不明进入 unknown，不自动重发。参考图与遮罩输入快照保存在图片任务命令中，COS `If-Match` 读取或签名校验失败均发生在持久提交意图与调用上游之前（0 次上游 POST）。Volcengine Ark、Vidu、Kling 图片结果的 URL 路径走公网 HTTPS 限时有界下载（服务级受控短保活连接复用，保留每次建连的公网 IP 校验与禁重定向），核对实际图片格式与元数据宽高后写入私有 COS/Asset。OpenAI Images 已实现 `data[].b64_json` 路径。编辑接口文档也列出 `data[].url`，显式请求 Base64 时仅返回 URL 的目标路由行为仍待实证。异步查询与物化关键节点输出仅含 UUID 与纯非负整数耗时/字节（`queryMs`、`downloadMs`、`cosPutMs`、`totalBytes`）的脱敏结构化日志。详见 [OneLink 图片协议](../integrations/onelink.md#必须遵守的约束)。Mio 不记录费用、计费、余额或预算。
 
 参考图或遮罩的实际字节签名与冻结 MIME 不符时，任务进入 `rejected`，`errorCode` 为 `IMAGE_INPUT_INVALID`。条件读取错误沿用执行器在提交前的现有重试。
 
@@ -195,7 +195,7 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256（对�
 
 输入：图片任务 UUID，无查询参数。
 
-成功：200 返回 `{jobId,status,requestedCount,errorCode,assetIds,outputs}`；outputs 的每项为 `{index,assetId}`，index 是 `0..15`（单任务最多 16 张输出）的原始输出序号，即使前项缺失也不重排。A 为每次图片物化生成 `index-fileId.format` 的唯一 COS 键，成功后由 A 绑定 owner 资产，重试不会覆盖已登记键；已登记的 assetIds 通过[资产接口](assets.md)获取下载地址。`completed` 要求输出数等于请求数；上游返回较少或能明确判定部分输出无效时为 `partial`。`materializing` 表示已返回的图片正在有界落库，失败耗尽为 `materialization_failed`，仍可见已登记的部分资产；A 使用 sharp 异步完整解码校验原图，不调整原始字节、格式、尺寸或顺序。URL 结果在上游任务身份核验后按原索引逐张流入耐久暂存，单张最多 128 MiB，不整批转为 Base64 驻留；同步 JSON/Base64 回包继续使用独立的有界正文读取。收到的图片先可靠落盘并同步，再登记 PG 文件定位与摘要；COS 或入库失败时从该检查点继续，不能重新生成。此类原件可能长期保留，当前没有主动放弃入口。`unknown` 表示提交结果不明，不自动重发。
+成功：200 返回 `{jobId,status,requestedCount,errorCode,recoverable,assetIds,outputs}`（DSH 对话图片工具仍仅向模型投影原 6 字段不含 `recoverable`）；`recoverable` 按精确持久状态实时投影当前任务是否允许调用 `/recover`；outputs 的每项为 `{index,assetId}`，index 是 `0..15`（单任务最多 16 张输出）的原始输出序号，即使前项缺失也不重排。A 为每次图片物化生成 `index-fileId.format` 的唯一 COS 键，成功后由 A 绑定 owner 资产并在 `mio_asset_history` 写入实测 `width`/`height`，重试不会覆盖已登记键；已登记的 assetIds 通过[资产接口](assets.md)获取下载地址。`completed` 要求输出数等于请求数；上游返回较少或能明确判定部分输出无效时为 `partial`。`materializing` 表示已返回的图片正在有界落库，失败耗尽为 `materialization_failed`，仍可见已登记的部分资产；A 使用服务级 `sharp().metadata()`（带像素上限保护）校验容器格式与正整数宽高，不展开全像素矩阵，也不调整原始字节、格式、尺寸或顺序。异步 URL 结果在上游任务身份核验后按原索引过滤已登记项，以有界并发（上限 2）流式读入内存缓冲（单张上限 128 MiB，单遍计算 SHA-256 与魔数签名）后直接写入私有 COS 并单事务登记资产，不落本地 `receipt.json`；下载瞬时失败在预算内走短退避续查，预算耗尽按已登记项结算 `partial` 或 `failed`，不带空本地文件落入 `materialization_failed`。同步生图（无上游任务 ID）继续保留精简本地暂存以支持 COS 故障恢复，历史已落盘 `checkpoint` 仍可恢复物化；此类原件当前没有主动放弃入口。`unknown` 表示提交或查询预算耗尽结果不明，不自动重发生成 POST。
 
 错误：401 UNAUTHORIZED、403 ORIGIN_DENIED、404 JOB_NOT_FOUND/NOT_FOUND、503 COMPUTE_UNAVAILABLE。
 

@@ -130,16 +130,25 @@ it('keeps failed delete locators, rejects stale leases, and requires enabled sha
   }
 });
 
-it('accelerates staging through the existing cleaner and revisits writes from an unexpired five-minute PUT', async () => {
+it('accelerates pending direct uploads and legacy staging through the existing cleaner and revisits writes from an unexpired five-minute PUT', async () => {
   const f = await fixture();
   let service: ReturnType<typeof createAssetService> | undefined;
   try {
     const id = randomUUID(),
-      staging = 'mio/staging/' + id,
+      legacyId = randomUUID(),
+      legacyStaging = 'mio/staging/' + legacyId,
       owner = 'old';
     const assets = new AssetStore(new Pool({ connectionString: f.database.url }));
-    await assets.create(id, owner, 'upload.png', 'image/png', 1);
-    f.keys.add(staging);
+    const direct = await assets.create(id, owner, 'upload.png', 'image/png', 1);
+    const directKey = direct.staging_key!;
+    expect(directKey).toMatch(new RegExp(`^mio/raw/${id}/[0-9a-f-]{36}$`));
+    f.keys.add(directKey);
+    await f.pool.query(
+      `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,state,expires_at)
+      VALUES($1,$2,'legacy.png','image/png',1,$3,'pending',now()+interval '24 hours')`,
+      [legacyId, owner, legacyStaging],
+    );
+    f.keys.add(legacyStaging);
     const videoKey = `mio/staging/video/${randomUUID()}/0/${randomUUID()}.media`,
       videoAsset = randomUUID();
     await f.pool.query(
@@ -166,9 +175,11 @@ it('accelerates staging through the existing cleaner and revisits writes from an
       ).done,
     ).toBe(false);
     await service.cleanup();
-    expect(f.keys.has(staging)).toBe(false);
+    expect(f.keys.has(directKey)).toBe(false);
+    expect(f.keys.has(legacyStaging)).toBe(false);
     expect(f.keys.has(videoKey)).toBe(false);
-    f.keys.add(staging);
+    f.keys.add(directKey);
+    f.keys.add(legacyStaging);
     f.keys.add(videoKey);
     const past = new Date(Date.now() - 301000);
     await f.pool.query('UPDATE mio_assets SET staging_deleted_at=$2 WHERE owner_id=$1', [
@@ -193,7 +204,8 @@ it('accelerates staging through the existing cleaner and revisits writes from an
       () => service!.cleanup(),
       async () => {},
     );
-    expect(f.keys.has(staging)).toBe(false);
+    expect(f.keys.has(directKey)).toBe(false);
+    expect(f.keys.has(legacyStaging)).toBe(false);
     expect(f.keys.has(videoKey)).toBe(false);
     expect(
       (

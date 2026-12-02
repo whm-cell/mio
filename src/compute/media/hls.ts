@@ -154,6 +154,36 @@ function childPieces(lines: string[], childName: string) {
   return segments;
 }
 
+export interface HlsPlaylistCache {
+  get(key: string): readonly string[] | undefined;
+  set(key: string, lines: readonly string[]): void;
+}
+
+export function createHlsPlaylistCache(maxEntries = 256): HlsPlaylistCache {
+  const entries = new Map<string, readonly string[]>();
+  return {
+    get(key) {
+      const value = entries.get(key);
+      if (!value) return undefined;
+      entries.delete(key);
+      entries.set(key, value);
+      return value;
+    },
+    set(key, lines) {
+      entries.delete(key);
+      entries.set(key, lines);
+      if (entries.size > maxEntries) {
+        const oldest = entries.keys().next().value;
+        if (oldest !== undefined) entries.delete(oldest);
+      }
+    },
+  };
+}
+
+function playlistCacheKey(file: HlsFile): string {
+  return `${file.object_key}\0${file.etag}\0${file.sha256}\0${file.size_bytes}`;
+}
+
 export async function mediaHls(
   store: HlsStore,
   objects: Pick<AssetObjectStore, 'readMedia'>,
@@ -162,6 +192,7 @@ export async function mediaHls(
   jobId: string,
   assetId: string | undefined,
   signal: AbortSignal,
+  cache?: HlsPlaylistCache,
 ): Promise<string> {
   const bundle = await store.hlsPackage(jobId, owner, Boolean(assetId));
   if (!bundle) missing();
@@ -182,38 +213,51 @@ export async function mediaHls(
       invalid();
     return file;
   };
+  const masterFile = lookup(MASTER_NAME, 'hls');
+  const child = assetId
+    ? bundle.files.find(
+        (file) => file.asset_id === assetId && file.name !== MASTER_NAME && file.role === 'hls',
+      )
+    : undefined;
   // Unknown or foreign child IDs never trigger storage reads.
-  if (
-    assetId &&
-    !bundle.files.some(
-      (file) => file.asset_id === assetId && file.name !== MASTER_NAME && file.role === 'hls',
-    )
-  )
-    missing();
+  if (assetId && !child) missing();
+  if (child) {
+    if (!/^sub-(ordinary|720|480)\.m3u8$/.test(child.name)) invalid();
+    lookup(child.name, 'hls');
+  }
   const read = objects.readMedia;
   if (!read) throw new MediaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_STORAGE_UNAVAILABLE');
-  const readFile = (file: HlsFile) =>
-    readPlaylist(read, file, signal, () => store.withHlsFiles?.(owner, [file.asset_id], () => {}));
-  const masterLines = await readFile(lookup(MASTER_NAME, 'hls'));
-  const children = masterChildren(masterLines).map((name) => lookup(name, 'hls'));
-  if (!assetId) {
+  const loadLines = async (file: HlsFile) => {
+    const size = Number(file.size_bytes);
+    if (!Number.isSafeInteger(size) || size <= 0 || size > PLAYLIST_LIMIT) invalid();
+    const key = playlistCacheKey(file);
+    const cached = cache?.get(key);
+    if (cached) return { key, cached: true, lines: [...cached] };
+    const lines = await readPlaylist(read, file, signal, () =>
+      store.withHlsFiles?.(owner, [file.asset_id], () => {}),
+    );
+    return { key, cached: false, lines };
+  };
+  if (!child) {
+    const loaded = await loadLines(masterFile);
+    const children = masterChildren(loaded.lines).map((name) => lookup(name, 'hls'));
+    if (!loaded.cached) cache?.set(loaded.key, [...loaded.lines]);
     for (const [index, file] of children.entries())
-      masterLines[3 + index * 2] = mediaHlsPath(jobId, file.asset_id);
-    return masterLines.join('\n') + '\n';
+      loaded.lines[3 + index * 2] = mediaHlsPath(jobId, file.asset_id);
+    return loaded.lines.join('\n') + '\n';
   }
-  const child = children.find((file) => file.asset_id === assetId);
-  if (!child) missing();
-  const childLines = await readFile(child);
+  const loaded = await loadLines(child);
   // Parse outside the transaction. Lock only the exact segments at the point of signing.
-  const pieces = childPieces(childLines, child.name).map((piece) => ({
+  const pieces = childPieces(loaded.lines, child.name).map((piece) => ({
     ...piece,
     file: lookup(piece.name, 'segment'),
   }));
+  if (!loaded.cached) cache?.set(loaded.key, [...loaded.lines]);
   const render = () => {
     signal.throwIfAborted();
     for (const { line, file, expiresIn } of pieces)
-      childLines[line] = signSegment(file.object_key, expiresIn);
-    return childLines.join('\n') + '\n';
+      loaded.lines[line] = signSegment(file.object_key, expiresIn);
+    return loaded.lines.join('\n') + '\n';
   };
   return store.withHlsFiles
     ? store.withHlsFiles(

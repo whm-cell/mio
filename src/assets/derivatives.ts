@@ -25,49 +25,59 @@ export function startAssetDerivatives(
   media: DerivativeAdmission,
 ) {
   let stopping = false;
+  let pending = false;
   let active: Promise<void> | undefined;
   const poll = () => {
-    if (stopping || active) return;
+    if (stopping) return;
+    if (active) {
+      pending = true;
+      return;
+    }
     active = (async () => {
-      for (let index = 0; index < 10 && !stopping; index++) {
-        const intent = await store.claimDerivative();
-        if (!intent || stopping) return;
-        try {
-          const result = await media.create(
-            { userId: intent.owner_id, sessionId: 'asset-derivative-intent' },
-            {
-              requestId: intent.request_id,
-              operation: 'video.derivatives',
-              inputs: [{ assetId: intent.asset_id }],
-              parameters: { profile: intent.profile },
-            },
-          );
-          await store.linkDerivative(intent, result.job.jobId);
-        } catch (error) {
-          if (
-            error instanceof MediaError &&
-            (error.status === HTTP_STATUS.BAD_REQUEST ||
-              error.status === HTTP_STATUS.NOT_FOUND ||
-              error.status === HTTP_STATUS.CONFLICT)
-          ) {
-            await store.rejectDerivative(intent, error.code);
-          } else if (!(
-            error instanceof ComputeError && error.status === HTTP_STATUS.TOO_MANY_REQUESTS
-          )) {
-            log.warn('DERIVATIVE_ADMISSION_PENDING');
+      do {
+        pending = false;
+        for (let index = 0; index < 10 && !stopping; index++) {
+          const intent = await store.claimDerivative();
+          if (!intent || stopping) break;
+          try {
+            const result = await media.create(
+              { userId: intent.owner_id, sessionId: 'asset-derivative-intent' },
+              {
+                requestId: intent.request_id,
+                operation: 'video.derivatives',
+                inputs: [{ assetId: intent.asset_id }],
+                parameters: { profile: intent.profile },
+              },
+            );
+            await store.linkDerivative(intent, result.job.jobId);
+          } catch (error) {
+            if (
+              error instanceof MediaError &&
+              (error.status === HTTP_STATUS.BAD_REQUEST ||
+                error.status === HTTP_STATUS.NOT_FOUND ||
+                error.status === HTTP_STATUS.CONFLICT)
+            ) {
+              await store.rejectDerivative(intent, error.code);
+            } else if (!(
+              error instanceof ComputeError && error.status === HTTP_STATUS.TOO_MANY_REQUESTS
+            )) {
+              log.warn('DERIVATIVE_ADMISSION_PENDING');
+            }
           }
         }
-      }
+      } while (pending && !stopping);
     })()
       .catch(() => log.error('DERIVATIVE_SCHEDULER_ERROR'))
       .finally(() => {
         active = undefined;
+        if (pending && !stopping) poll();
       });
   };
   const timer = setInterval(poll, 5000);
   timer.unref();
   poll();
   return {
+    wake: poll,
     async close(): Promise<void> {
       stopping = true;
       clearInterval(timer);

@@ -425,7 +425,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         storage = await createStorageAccounting(assetConfig.databaseURL, getStoragePolicy);
         const objects = createCosStorage(assetConfig);
         assetResources = { store, objects };
-        const acquired = (assets = createAssetService(store, objects));
+        const wakeDerivatives = () => derivatives?.wake();
+        const acquired = (assets = createAssetService(store, objects, wakeDerivatives));
         const libraryStore = await createAssetLibraryStore(
           assetConfig.databaseURL,
           Boolean(computeConfig),
@@ -435,6 +436,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           objects,
           Boolean(computeConfig),
           true,
+          wakeDerivatives,
         ));
         canvasStore = await openCanvasStore(assetConfig.databaseURL, Boolean(computeConfig));
         const canvas = canvasStore;

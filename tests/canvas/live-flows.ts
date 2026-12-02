@@ -38,16 +38,19 @@ async function uploadProbeObject(
   contentType: string,
   bytes: Uint8Array,
 ) {
-  const created = await api.request<{ assetId: string; uploadUrl: string }>(
-    'asset-upload',
-    '/api/v1/assets/uploads',
-    201,
-    'POST',
-    { filename, contentType, size: bytes.byteLength },
-  );
+  const created = await api.request<{
+    assetId: string;
+    uploadUrl: string;
+    uploadHeaders?: Record<string, string>;
+  }>('asset-upload', '/api/v1/assets/uploads', 201, 'POST', {
+    filename,
+    contentType,
+    size: bytes.byteLength,
+  });
   const target = privateCosUrl(created.uploadUrl, config);
   const upload = await fetch(target, {
     method: 'PUT',
+    ...(created.uploadHeaders ? { headers: created.uploadHeaders } : {}),
     body: Buffer.from(bytes),
     redirect: 'error',
     signal: AbortSignal.timeout(30_000),

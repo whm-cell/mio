@@ -384,6 +384,100 @@ describe('durable media execution', () => {
     expect(journal.media.get(retry.attemptId)!.phase).toBe('reconciling');
     expect(store.puts).toHaveLength(0);
   });
+  it('skips incompatible pre-upgrade ordinary derivative step checkpoints on retry while preserving same-plan tamper detection', async () => {
+    let phase: 'pre-upgrade' | 'post-upgrade-fail' | 'post-upgrade-pass' = 'pre-upgrade';
+    const previewFile = {
+      name: 'preview.mp4',
+      role: 'preview' as const,
+      contentType: 'video/mp4',
+    };
+    const executor: MediaExecutor = async (_command, context) => {
+      const legacyArgs = [
+        '-v',
+        'error',
+        '-i',
+        '@file:input-0',
+        '-c:a',
+        'pcm_s16le',
+        '-f',
+        'wav',
+        '@file:preview.mp4',
+      ];
+      const upgradedArgs = [
+        '-v',
+        'error',
+        '-i',
+        '@file:input-0',
+        '-ac',
+        '1',
+        '-c:a',
+        'pcm_s16le',
+        '-f',
+        'wav',
+        '@file:preview.mp4',
+      ];
+      await context.run({
+        id: 'derivatives-preview',
+        tool: 'ffmpeg',
+        outputs: [previewFile],
+        args: phase === 'pre-upgrade' ? legacyArgs : upgradedArgs,
+      });
+      if (phase !== 'post-upgrade-pass') throw new Error('WORKER_INTERRUPTED');
+      return { files: [previewFile], data: {} };
+    };
+    const { worker, command: base, journal, directory, store, events } = fixture(executor);
+    const attempt1: MediaCommand = {
+      ...base,
+      operation: 'video.derivatives',
+      parameters: { profile: 'ordinary' },
+    };
+    const download = vi.spyOn(store, 'downloadMedia');
+    await worker.handle(attempt1, () => {});
+    expect(events.at(-1)).toMatchObject({ state: 'failed', errorCode: 'WORKER_INTERRUPTED' });
+    // Simulate a pre-upgrade journal row that predates planRevision and wrote old preview args.
+    const legacyRow = journal.media.get(attempt1.attemptId)!;
+    delete legacyRow.planRevision;
+    journal.media.save(legacyRow);
+
+    phase = 'post-upgrade-pass';
+    const attempt2: MediaCommand = {
+      ...attempt1,
+      attempt: 2,
+      attemptId: randomUUID(),
+      messageId: randomUUID(),
+    };
+    await worker.handle(attempt2, () => {});
+    expect(events.at(-1)?.state).toBe('succeeded');
+    expect(download).toHaveBeenCalledOnce();
+    const rerun = journal.media.get(attempt2.attemptId)!;
+    expect(rerun.planRevision).toBe('derivatives-ordinary-remux-v1');
+    expect(rerun.steps['derivatives-preview']?.reusedFromAttemptId).toBeUndefined();
+
+    // Same-plan retries still detect tampered checkpoint files as OUTPUT_MISMATCH.
+    phase = 'post-upgrade-fail';
+    const job2Attempt1: MediaCommand = {
+      ...attempt1,
+      jobId: randomUUID(),
+      attempt: 1,
+      attemptId: randomUUID(),
+      messageId: randomUUID(),
+    };
+    await worker.handle(job2Attempt1, () => {});
+    expect(events.at(-1)).toMatchObject({ state: 'failed', errorCode: 'WORKER_INTERRUPTED' });
+    writeFileSync(join(directory, `media-${job2Attempt1.attemptId}`, 'preview.mp4'), 'tampered');
+    const putsBeforeTamper = store.puts.length;
+    phase = 'post-upgrade-pass';
+    const job2Attempt2: MediaCommand = {
+      ...job2Attempt1,
+      attempt: 2,
+      attemptId: randomUUID(),
+      messageId: randomUUID(),
+    };
+    await worker.handle(job2Attempt2, () => {});
+    expect(events.at(-1)).toMatchObject({ state: 'reconciling', errorCode: 'OUTPUT_MISMATCH' });
+    expect(journal.media.get(job2Attempt2.attemptId)!.phase).toBe('reconciling');
+    expect(store.puts).toHaveLength(putsBeforeTamper);
+  });
   it('holds an orphan process slot across cancel/redelivery until an explicit no-PID resolution', async () => {
     const { worker, command, journal, slots, events, control, store } = fixture();
     const attempt = journal.media.accept(command);

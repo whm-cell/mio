@@ -155,19 +155,23 @@ export async function uploadsFixture() {
     genericCall: (path: string, body?: unknown, cookie?: string, method?: string) =>
       call('/api/v1/assets', path, body, cookie, method),
     stage(
-      assetId: string,
+      target: string | { assetId: string; uploadUrl: string },
       bytes: Uint8Array,
       contentType: string,
       overrides: Partial<StoredObject> = {},
     ) {
-      // Simulate the browser's direct COS PUT, never an application-server binary upload.
-      stored.set(`mio/staging/${assetId}`, {
+      // Simulate the browser's direct COS PUT to the signed immutable raw key.
+      const key = typeof target === 'string' ? target : new URL(target.uploadUrl).pathname.slice(1);
+      const assetId =
+        typeof target === 'string' ? (target.split('/')[2] ?? target) : target.assetId;
+      stored.set(key, {
         bytes,
         size: bytes.byteLength,
-        etag: `"staging-${assetId}"`,
+        etag: `"direct-${assetId}"`,
         contentType,
         ...overrides,
       });
+      return key;
     },
     expireDuringNextBody() {
       expireAfter = identityCalls + 1;

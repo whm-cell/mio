@@ -61,7 +61,9 @@ export async function authorizeCanvasMedia(
           await client.query<SelectableAsset>(
             `WITH candidates AS (
         SELECT a.id,a.raw_key,a.owner_id,a.content_type,a.size_bytes,split_part(lower(a.content_type),'/',1) AS media_type,
-          a.staging_key='mio/staging/'||a.id AND a.raw_key LIKE 'mio/raw/'||a.id||'/%'
+          (a.staging_key='mio/staging/'||a.id
+            OR (a.staging_key=a.raw_key AND a.expires_at>a.created_at))
+            AND a.raw_key LIKE 'mio/raw/'||a.id||'/%'
             AND NOT EXISTS(SELECT 1 FROM mio_personal_uploads u WHERE u.owner_id=a.owner_id AND u.asset_id=a.id)
             AS direct_upload,
           EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=a.owner_id AND h.asset_id=a.id

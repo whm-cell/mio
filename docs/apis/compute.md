@@ -56,7 +56,7 @@ MediaJobView 含 `jobId`、`requestId`、`operation`、`profile`、`inputs`、`p
 
 `audio.waveform` 接受本人 ready 音频或含音轨的视频。`data.waveform` 返回峰值数组，`data.probe.durationSeconds` 提供探测时长。只读已保存结果时，早先生成的波形仍可只有 `data.waveform`。
 
-`video.derivatives` 接受一个本人 ready 视频与 `parameters.profile` 为 `ordinary` 或 `canvas`。两档均交付私有 H.264 MP4 预览、JPEG 封面及 MPEG-TS HLS 播放包，`data.probe` 保留原件探测值。普通档以一次 FFmpeg HLS 打包步骤产生清单与全部分片，主清单使用已核对的实际编码尺寸。亚秒视频保留实测的分片时长，子清单的整数目标时长至少为 1 秒。画布档源视频最长 720 秒，按 6 秒目标独立编码，每档最多 120 片、每片不超过 4 MiB。720p/480p 沿显示方向等比适配，不放大，实际尺寸相同只保留一档。分片核对长度、时间、音轨和连续性，时间误差最多 0.35 秒。带源音轨的产物保留首条音轨为 AAC，音轨比画面短的区间补静音。画布音轨连续编码为 48 kHz AAC，各视频片按同一帧时钟复用完整音频包。末尾不足以容纳下一 AAC 帧时与前片合并，时间误差仍受 0.35 秒限制。普通档与通用探测的输入时长上限一致，为 3600 秒。
+`video.derivatives` 接受一个本人 ready 视频与 `parameters.profile` 为 `ordinary` 或 `canvas`。两档均交付私有 H.264 MP4 预览、JPEG 封面及 MPEG-TS HLS 播放包，`data.probe` 保留原件探测值。普通档先按 6 秒关键帧对齐单次编码 `preview.mp4` 并提取 `poster.jpg`，再以 FFmpeg 流拷贝（`-c copy`）一次性封装为子清单与全部分片，主清单使用已核对的实际编码尺寸（无需二次重编码或整片软件重解码）。亚秒视频保留实测的分片时长，子清单的整数目标时长至少为 1 秒。画布档源视频最长 720 秒，按 6 秒目标独立编码，每档最多 120 片、每片不超过 4 MiB。720p/480p 沿显示方向等比适配，不放大，实际尺寸相同只保留一档。分片以 `ffprobe` 核对长度、时间、音轨和连续性，时间误差最多 0.35 秒。带源音轨的产物保留首条音轨为 AAC，音轨比画面短的区间补静音。画布音轨连续编码为 48 kHz AAC，各视频片按同一帧时钟复用完整音频包。末尾不足以容纳下一 AAC 帧时与前片合并，时间误差仍受 0.35 秒限制。普通档与通用探测的输入时长上限一致，为 3600 秒。
 
 四种渲染操作各返回一份 `primary` H.264 MP4。输入引用一律为冻结 `inputs` 的零基下标，时间单位为秒。
 
@@ -155,9 +155,9 @@ A 与 B 对同一 attempt 仲裁取消和成功。A 已提交成功时，取消�
 
 ### 私有 HLS
 
-`GET /api/v1/compute/media/{id}/hls` 返回本人成功的 `video.derivatives` 主清单。`GET /api/v1/compute/media/{id}/hls/{assetId}` 返回该主清单所列的本人子清单。两条路由只接受任务和子清单 UUID，使用登录 Cookie 和本组 GET Origin 规则，返回 `application/vnd.apple.mpegurl` 与 `Cache-Control: private, no-store`。没有成功播放包、非本人任务或未列出的子清单返回 404 `MEDIA_HLS_NOT_FOUND`。
+`GET /api/v1/compute/media/{id}/hls` 返回本人成功的 `video.derivatives` 主清单。`GET /api/v1/compute/media/{id}/hls/{assetId}` 直接依据该任务已登记的 `mio_media_files` 返回对应本人子清单（不重新拉取 `master.m3u8`）。两条路由只接受任务和子清单 UUID，使用登录 Cookie 和本组 GET Origin 规则，返回 `application/vnd.apple.mpegurl` 与 `Cache-Control: private, no-store`。没有成功播放包、非本人任务或未登记的 `assetId` 返回 404 `MEDIA_HLS_NOT_FOUND`，主/子清单元数据或子清单命名异常返回 409 `MEDIA_HLS_INVALID`。
 
-A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256。主清单的变体引用改写成本组鉴权子路径。子清单只可引用同一任务和 attempt 已登记的本档 MPEG-TS 分片，所有引用通过后才重写成短期私有 COS inline GET。循环、外部引用、未知 URI 标签以及登记内容不符返回 409 `MEDIA_HLS_INVALID`。
+A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256（对已验证的不可变清单行可在服务实例内做有界 LRU 缓存，同时每次请求仍执行数据库归属与 GC 核验）。主清单的变体引用改写成本组鉴权子路径。子清单请求直接凭已登记播放包核验子清单身份，不再重复拉取主清单；子清单只可引用同一任务和 attempt 已登记的本档 MPEG-TS 分片，所有引用通过后才重写成短期私有 COS inline GET（携带 `response-cache-control=private, max-age=300`）。循环、外部引用、未知 URI 标签以及登记内容不符返回 409 `MEDIA_HLS_INVALID`。
 
 每个分片的签名寿命为在子清单中累计的播放开始秒数向上取整后加 300 秒。普通档最多 3900 秒，画布档最多 1020 秒，并受临时 COS 凭据剩余寿命限制。连续 1× 播放可按同一子清单在不同时间取得分片。长时间暂停、延迟播放或过期后回放时可重新请求本人子清单取得新签名。签名不得公开或写入日志。
 

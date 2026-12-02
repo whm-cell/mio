@@ -92,6 +92,8 @@ export function releaseDeletedAccountHolds(store: AccountDomainStore, owner: str
   });
 }
 
+const pendingStagingUpload = `(staging_key LIKE 'mio/staging/%' OR (raw_key IS NULL AND staging_key LIKE 'mio/raw/%'))`;
+
 export async function collectDeletedAccountAssets(
   store: AccountDomainStore,
   gc: AssetGc,
@@ -106,14 +108,14 @@ export async function collectDeletedAccountAssets(
   await store.transaction(owner, async (client) => {
     await client.query(
       `UPDATE mio_assets SET expires_at=LEAST(expires_at,clock_timestamp())
-      WHERE id IN (SELECT id FROM mio_assets WHERE owner_id=$1 AND staging_key LIKE 'mio/staging/%'
+      WHERE id IN (SELECT id FROM mio_assets WHERE owner_id=$1 AND ${pendingStagingUpload}
         AND expires_at>clock_timestamp() ORDER BY id LIMIT 100)`,
       [owner],
     );
     // Keep each staging locator until a deletion after the original five-minute PUT window.
     await client.query(
       `UPDATE mio_assets SET staging_deleted_at=NULL WHERE id IN
-      (SELECT id FROM mio_assets WHERE owner_id=$1 AND staging_key LIKE 'mio/staging/%'
+      (SELECT id FROM mio_assets WHERE owner_id=$1 AND ${pendingStagingUpload}
        AND staging_deleted_at<$2 AND $2::timestamptz<=clock_timestamp() ORDER BY id LIMIT 100)`,
       [owner, cutoff],
     );
@@ -145,7 +147,7 @@ export async function collectDeletedAccountAssets(
   const staging = (
     await store.read<{ count: string }>(
       `SELECT count(*) FROM mio_assets WHERE owner_id=$1
-    AND staging_key LIKE 'mio/staging/%' AND (staging_deleted_at IS NULL OR staging_deleted_at<$2)`,
+    AND ${pendingStagingUpload} AND (staging_deleted_at IS NULL OR staging_deleted_at<$2)`,
       [owner, cutoff],
     )
   )[0]!.count;

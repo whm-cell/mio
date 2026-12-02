@@ -426,9 +426,10 @@ test('retains a normally completed upload until a real work adopts and releases 
   const store = new AssetStore(f.pool);
   const assetId = randomUUID(),
     lease = randomUUID();
-  await store.create(assetId, f.ownerId, 'native.png', 'image/png', 42);
+  const created = await store.create(assetId, f.ownerId, 'native.png', 'image/png', 42);
   expect(await store.claim(assetId, f.ownerId, 'upload-etag', lease)).not.toBeNull();
-  const rawKey = `mio/raw/${assetId}/${randomUUID()}`;
+  const rawKey = created.staging_key!;
+  expect(rawKey).toMatch(new RegExp(`^mio/raw/${assetId}/[0-9a-f-]{36}$`));
   expect(await store.commit(assetId, f.ownerId, lease, rawKey)).not.toBeNull();
   expect(await f.gc.inspect(f.ownerId, assetId)).toBeNull();
   const relation = (context: { type: 'canvas'; id: string }, assetIds: string[]) =>

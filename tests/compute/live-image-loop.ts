@@ -565,7 +565,11 @@ export async function createReferenceAsset(
     cookie,
   );
   assert.equal(created.status, 201, 'LIVE_REFERENCE_CREATE');
-  const { assetId, uploadUrl } = (await created.json()) as { assetId: string; uploadUrl: string };
+  const { assetId, uploadUrl, uploadHeaders } = (await created.json()) as {
+    assetId: string;
+    uploadUrl: string;
+    uploadHeaders?: Record<string, string>;
+  };
   const url = new URL(uploadUrl);
   assert(
     url.protocol === 'https:' &&
@@ -577,6 +581,7 @@ export async function createReferenceAsset(
   );
   const upload = await fetch(url, {
     method: 'PUT',
+    ...(uploadHeaders ? { headers: uploadHeaders } : {}),
     body: Buffer.from(bytes),
     redirect: 'error',
     signal: AbortSignal.timeout(30_000),

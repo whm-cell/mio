@@ -421,7 +421,7 @@ it('releases more than 100 uploads/items/folders in bounded FK-safe passes and p
   ).toEqual([{ id: other.assetId }]);
 });
 
-it('completes five independent owners concurrently with a five-connection pool and no nested connection starvation', async () => {
+it('completes ten independent owners concurrently through a five-connection pool without holding PG connections during HEAD', async () => {
   const f = await uploadsFixture();
   const pool = new Pool({
     connectionString: f.database.url,
@@ -436,7 +436,7 @@ it('completes five independent owners concurrently with a five-connection pool a
     await pool.end();
   });
   const image = (await uploadSamples())[2]!;
-  const owners = Array.from({ length: 5 }, () => randomUUID());
+  const owners = Array.from({ length: 10 }, () => randomUUID());
   const staged = [];
   for (const ownerId of owners) {
     const {
@@ -447,23 +447,24 @@ it('completes five independent owners concurrently with a five-connection pool a
         { filename: image.filename, contentType: image.contentType, size: image.bytes.byteLength },
       ],
     });
-    f.stage(receipt!.assetId, image.bytes, image.contentType);
+    f.stage(receipt!, image.bytes, image.contentType);
     staged.push({ ownerId, assetId: receipt!.assetId });
   }
   const resume = Promise.withResolvers<void>();
-  const read = f.objects.readImage.getMockImplementation()!;
-  f.objects.readImage.mockImplementation(async (...args) => {
+  const head = f.objects.head.getMockImplementation()!;
+  f.objects.head.mockImplementation(async (...args) => {
     await resume.promise;
-    return read(...args);
+    return head(...args);
   });
-  // All five publication transactions must reach the object read before any is released.
+  // All ten confirmations must reach out-of-tx HEAD concurrently even on a 5-connection pool.
   const completions = Promise.allSettled(
     staged.map(({ ownerId, assetId }) => uploads.complete(ownerId, assetId)),
   );
   try {
-    await vi.waitFor(() => expect(f.objects.readImage).toHaveBeenCalledTimes(5), { timeout: 3000 });
-    expect(pool.totalCount).toBe(5);
-    expect(pool.idleCount).toBe(0);
+    await vi.waitFor(() => expect(f.objects.head).toHaveBeenCalledTimes(10), { timeout: 3000 });
+    // Zero PG connections are held during COS HEAD.
+    expect(pool.idleCount).toBe(pool.totalCount);
+    expect(pool.waitingCount).toBe(0);
     resume.resolve();
     const results = await completions;
     for (const [index, result] of results.entries()) {
@@ -480,17 +481,18 @@ it('completes five independent owners concurrently with a five-connection pool a
         });
     }
     expect(pool.waitingCount).toBe(0);
-    expect(f.objects.copy).toHaveBeenCalledTimes(5);
+    expect(f.objects.copy).not.toHaveBeenCalled();
     expect(
       (
         await f.pool.query(
           `SELECT count(*)::int AS n FROM mio_personal_uploads u JOIN mio_assets a ON a.id=u.asset_id
         JOIN mio_personal_items i ON i.id=u.library_item_id AND i.owner_id=u.owner_id
-        WHERE u.owner_id=ANY($1::text[]) AND u.state='completed' AND a.state='ready'`,
+        WHERE u.owner_id=ANY($1::text[]) AND u.state='completed' AND a.state='ready'
+          AND a.staging_key=a.raw_key AND a.staging_deleted_at IS NOT NULL`,
           [owners],
         )
       ).rows[0]!.n,
-    ).toBe(5);
+    ).toBe(10);
     expect(
       (
         await f.pool.query(
@@ -498,7 +500,7 @@ it('completes five independent owners concurrently with a five-connection pool a
           [owners],
         )
       ).rows[0]!.n,
-    ).toBe(5);
+    ).toBe(0);
   } finally {
     resume.resolve();
     await completions;

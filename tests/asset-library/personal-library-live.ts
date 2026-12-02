@@ -16,6 +16,7 @@ import { createAssetLibraryHandler } from '../../src/asset-library/http.ts';
 import { createAssetLibraryService } from '../../src/asset-library/service.ts';
 import { AssetLibraryStore } from '../../src/asset-library/store.ts';
 import { readAssetConfig } from '../../src/assets/config.ts';
+import { DIRECT_UPLOAD_HEADERS } from '../../src/assets/contracts.ts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import { readAuthConfig } from '../../src/auth/config.ts';
 import { createAuthHandler } from '../../src/auth/http.ts';
@@ -77,12 +78,14 @@ type Resolved = {
   expiresIn: number;
 };
 type ReadObservation = {
-  method: 'readImage' | 'readPrefix' | 'readMedia' | 'readAudio';
+  method: 'readImage' | 'readPrefix' | 'readMedia' | 'readAudio' | 'copy';
   assetId: string;
-  size: number;
+  size?: number;
   limit?: number;
-  received?: number;
-  sha256?: string;
+};
+type HeadObservation = {
+  assetId: string;
+  key: string;
 };
 type HttpCall = <T>(path: string, body?: unknown, expected?: number, method?: string) => Promise<T>;
 
@@ -103,6 +106,7 @@ const report = {
   directPuts: 0,
   observations: [] as Record<string, unknown>[],
   reads: [] as ReadObservation[],
+  heads: [] as HeadObservation[],
   notCovered: [
     'external frontend/browser CORS and queue refresh behavior',
     'RabbitMQ transport, official DSH profile loading and provider image generation',
@@ -194,42 +198,43 @@ async function samples(): Promise<Sample[]> {
   ];
 }
 
-/** The observer delegates real range/image reads, but stops forbidden full AV reads before I/O. */
+/** The observer records single-HEAD confirmations and forbids any content read or bucket copy during upload completion. */
 function observeReads(objects: AssetObjectStore): AssetObjectStore {
-  const read =
-    (method: ReadObservation['method']) =>
-    async (key: string, etag: string, size: number, signal: AbortSignal) => {
-      const observation: ReadObservation = { method, assetId: key.split('/').at(-1)!, size };
-      report.reads.push(observation);
+  const assetIdFromKey = (key: string) => key.split('/')[2] ?? key.split('/').at(-1)!;
+  const forbiddenRead =
+    (method: Exclude<ReadObservation['method'], 'copy'>) =>
+    async (key: string, _etag: string, size: number) => {
+      report.reads.push({ method, assetId: assetIdFromKey(key), size });
       await save();
-      assert.equal(method, 'readImage', 'PERSONAL_LIBRARY_LIVE_FULL_AV_READ_FORBIDDEN');
-      const bytes = await objects.readImage!(key, etag, size, signal);
-      observation.received = bytes.byteLength;
-      observation.sha256 = sha256(bytes);
-      await save();
-      return bytes;
+      throw new Error('PERSONAL_LIBRARY_LIVE_CONTENT_READ_FORBIDDEN');
     };
   return {
     ...objects,
-    readImage: read('readImage'),
-    readMedia: read('readMedia'),
-    readAudio: read('readAudio'),
-    async readPrefix(key, etag, size, maxBytes, signal) {
-      const observation: ReadObservation = {
+    async head(key, signal) {
+      report.heads.push({ assetId: assetIdFromKey(key), key });
+      await save();
+      return objects.head(key, signal);
+    },
+    async copy(source, target, etag, signal) {
+      report.reads.push({ method: 'copy', assetId: assetIdFromKey(source) });
+      await save();
+      void target;
+      void etag;
+      void signal;
+      throw new Error('PERSONAL_LIBRARY_LIVE_COPY_FORBIDDEN');
+    },
+    readImage: forbiddenRead('readImage'),
+    readMedia: forbiddenRead('readMedia'),
+    readAudio: forbiddenRead('readAudio'),
+    async readPrefix(key, _etag, size, maxBytes) {
+      report.reads.push({
         method: 'readPrefix',
-        assetId: key.split('/').at(-1)!,
+        assetId: assetIdFromKey(key),
         size,
         limit: maxBytes,
-      };
-      report.reads.push(observation);
+      });
       await save();
-      assert(maxBytes <= 4096, 'PERSONAL_LIBRARY_LIVE_PREFIX_LIMIT');
-      const bytes = await objects.readPrefix!(key, etag, size, maxBytes, signal);
-      observation.received = bytes.byteLength;
-      observation.sha256 = sha256(bytes);
-      assert(bytes.byteLength > 0 && bytes.byteLength <= Math.min(size, 4096));
-      await save();
-      return bytes;
+      throw new Error('PERSONAL_LIBRARY_LIVE_CONTENT_READ_FORBIDDEN');
     },
   };
 }
@@ -316,8 +321,12 @@ async function positiveUploads(
   for (const [index, upload] of created.items.entries()) {
     const file = files[index]!;
     assert.equal(upload.expiresIn, 300);
-    if (file.contentType === 'audio/mpeg')
-      assert.equal(upload.uploadHeaders?.['x-cos-acl'], 'private');
+    assert.deepEqual(upload.uploadHeaders, DIRECT_UPLOAD_HEADERS);
+    const uploadKey = decodeURIComponent(new URL(upload.uploadUrl).pathname.slice(1));
+    assert(
+      uploadKey.startsWith(`mio/raw/${upload.assetId}/`),
+      'PERSONAL_LIBRARY_LIVE_DIRECT_RAW_KEY',
+    );
     await put(upload, file);
     const result = await call<Completed>(
       `/personal-library/uploads/${upload.assetId}/complete`,
@@ -330,11 +339,10 @@ async function positiveUploads(
     assert.equal(result.item.mediaType, file.contentType.split('/')[0]);
     assert.equal(result.item.revision, 1);
     const reads = report.reads.filter((read) => read.assetId === upload.assetId);
-    assert.equal(reads.length, 1, 'PERSONAL_LIBRARY_LIVE_SINGLE_CONTENT_CHECK');
-    assert.equal(
-      reads[0]!.method,
-      file.contentType.startsWith('image/') ? 'readImage' : 'readPrefix',
-    );
+    assert.equal(reads.length, 0, 'PERSONAL_LIBRARY_LIVE_ZERO_CONTENT_READ_OR_COPY');
+    const heads = report.heads.filter((entry) => entry.assetId === upload.assetId);
+    assert.equal(heads.length, 1, 'PERSONAL_LIBRARY_LIVE_SINGLE_HEAD_CHECK');
+    assert.equal(heads[0]!.key, uploadKey);
     completed.push(result);
     await record({
       action: 'upload-completed',
@@ -440,7 +448,7 @@ async function positiveUploads(
   return completed;
 }
 
-async function rejectedUploads(call: HttpCall, files: Sample[]) {
+async function rejectedUploads(call: HttpCall, pool: Pool, ownerId: string, files: Sample[]) {
   const valid = { filename: 'check.png', contentType: 'image/png', size: files[2]!.bytes.length };
   const invalid = [
     { ...valid, size: 0 },
@@ -469,34 +477,65 @@ async function rejectedUploads(call: HttpCall, files: Sample[]) {
   );
   assert.equal(cancelled.status, 'cancelled');
   await call(`/personal-library/uploads/${tiny.items[0]!.assetId}/complete`, {}, 409);
-  const forged: Sample[] = [
-    { filename: 'forged.jpg', contentType: 'image/jpeg', bytes: files[2]!.bytes },
-    { filename: 'forged.mp4', contentType: 'video/mp4', bytes: files[0]!.bytes },
-    { filename: 'forged.mp3', contentType: 'audio/mpeg', bytes: files[2]!.bytes },
-  ];
-  const batch = await call<{ items: Upload[] }>(
+  const missing = await call<{ items: Upload[] }>(
     '/personal-library/uploads',
     {
-      files: forged.map((file) => ({
-        filename: file.filename,
-        contentType: file.contentType,
-        size: file.bytes.length,
-      })),
+      files: [{ filename: 'missing.png', contentType: 'image/png', size: files[2]!.bytes.length }],
     },
     201,
   );
-  for (const [index, upload] of batch.items.entries()) {
-    await put(upload, forged[index]!);
-    await call(`/personal-library/uploads/${upload.assetId}/complete`, {}, 409);
-    const result = await call<Cancelled>(
-      `/personal-library/uploads/${upload.assetId}`,
-      undefined,
-      200,
-      'DELETE',
-    );
-    assert.equal(result.status, 'cancelled');
-  }
-  return [tiny.items[0]!.assetId, ...batch.items.map((upload) => upload.assetId)];
+  const missingUpload = missing.items[0]!;
+  assert.deepEqual(missingUpload.uploadHeaders, DIRECT_UPLOAD_HEADERS);
+  const missingError = await call<{ error: { code: string } }>(
+    `/personal-library/uploads/${missingUpload.assetId}/complete`,
+    {},
+    409,
+  );
+  assert.equal(missingError.error.code, 'ASSET_UPLOAD_NOT_FOUND');
+  assert.equal(
+    (
+      await call<Cancelled>(
+        `/personal-library/uploads/${missingUpload.assetId}`,
+        undefined,
+        200,
+        'DELETE',
+      )
+    ).status,
+    'cancelled',
+  );
+  const mismatch = await call<{ items: Upload[] }>(
+    '/personal-library/uploads',
+    {
+      files: [
+        { filename: 'mismatch.jpg', contentType: 'image/jpeg', size: files[0]!.bytes.length },
+      ],
+    },
+    201,
+  );
+  const mismatchUpload = mismatch.items[0]!;
+  await put(mismatchUpload, files[0]!);
+  await pool.query('UPDATE mio_assets SET size_bytes=size_bytes+1 WHERE owner_id=$1 AND id=$2', [
+    ownerId,
+    mismatchUpload.assetId,
+  ]);
+  const mismatchError = await call<{ error: { code: string } }>(
+    `/personal-library/uploads/${mismatchUpload.assetId}/complete`,
+    {},
+    409,
+  );
+  assert.equal(mismatchError.error.code, 'ASSET_SIZE_MISMATCH');
+  assert.equal(
+    (
+      await call<Cancelled>(
+        `/personal-library/uploads/${mismatchUpload.assetId}`,
+        undefined,
+        200,
+        'DELETE',
+      )
+    ).status,
+    'cancelled',
+  );
+  return [tiny.items[0]!.assetId, missingUpload.assetId, mismatchUpload.assetId];
 }
 
 async function cancellationAndFolder(call: HttpCall, pool: Pool, ownerId: string, file: Sample) {
@@ -924,8 +963,8 @@ try {
   const folder = await call<Folder>('/personal-library/folders', { name: `私有COS实证-${runId}` });
   report.phase = 'five-suffix-and-exact-boundary';
   const completed = await positiveUploads(call, pool, owner.userId, folder, files);
-  report.phase = 'rejected-input-and-content';
-  const cancelledIds = await rejectedUploads(call, files);
+  report.phase = 'rejected-input-and-head';
+  const cancelledIds = await rejectedUploads(call, pool, owner.userId, files);
   report.phase = 'cancel-complete-and-target-deletion';
   cancelledIds.push(...(await cancellationAndFolder(call, pool, owner.userId, files[0]!)));
   const cancelled = await pool.query<{
@@ -947,7 +986,7 @@ try {
     assert.equal(row.item_count, 0);
     assert.equal(row.recycle_count, 0);
   }
-  assert(report.reads.every((read) => read.method === 'readImage' || read.method === 'readPrefix'));
+  assert.equal(report.reads.length, 0, 'PERSONAL_LIBRARY_LIVE_ZERO_CONTENT_READ_OR_COPY');
   report.phase = 'single-real-compute-history';
   await computeClosure(
     call,

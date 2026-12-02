@@ -1,11 +1,15 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { AssetError } from '../assets/contracts.ts';
+import { AssetError, DIRECT_UPLOAD_HEADERS } from '../assets/contracts.ts';
 import type { AssetObjectStore } from '../assets/contracts.ts';
 import { createOwnerWork } from '../account-deletion/owner-work.ts';
 import type { PersonalUploadInput } from './contracts.ts';
 import type { PersonalUploadStore } from './upload-store.ts';
 
-export function createPersonalUploads(store: PersonalUploadStore, objects: AssetObjectStore) {
+export function createPersonalUploads(
+  store: PersonalUploadStore,
+  objects: AssetObjectStore,
+  onVideoReady?: () => void,
+) {
   const stop = new AbortController();
   const ownerWork = createOwnerWork((owner) => store.accountClosed(owner));
   const active = new Set<Promise<unknown>>();
@@ -27,20 +31,14 @@ export function createPersonalUploads(store: PersonalUploadStore, objects: Asset
       return run(ownerId, async () => ({
         items: (await store.create(ownerId, input)).map((file) => ({
           assetId: file.assetId,
-          uploadUrl: objects.uploadUrl(
-            `mio/staging/${file.assetId}`,
-            file.size,
-            file.contentType === 'audio/mpeg' ? 'private' : undefined,
-          ),
+          uploadUrl: objects.uploadUrl(file.objectKey, file.size),
           expiresIn: 300 as const,
-          ...(file.contentType === 'audio/mpeg'
-            ? { uploadHeaders: { 'x-cos-acl': 'private' as const } }
-            : {}),
+          uploadHeaders: { ...DIRECT_UPLOAD_HEADERS },
         })),
       }));
     },
     complete(ownerId: string, id: string) {
-      return run(ownerId, (signal) => store.complete(ownerId, id, objects, signal));
+      return run(ownerId, (signal) => store.complete(ownerId, id, objects, signal, onVideoReady));
     },
     cancel(ownerId: string, id: string) {
       return run(ownerId, () => store.cancel(ownerId, id));

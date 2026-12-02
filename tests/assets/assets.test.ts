@@ -11,6 +11,7 @@ import { Pool } from 'pg';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import * as Mio from '../../src/plugin.ts';
 import * as AssetServices from '../../src/assets/service.ts';
+import { AssetStore } from '../../src/assets/store.ts';
 import { registerAssetHistory } from '../../src/asset-library/history.ts';
 import { computeSchemaSQL } from '../../src/compute/schema.ts';
 import { authDatabase } from '../support/auth-database.ts';
@@ -20,9 +21,8 @@ const cloud = vi.hoisted(() => ({
   bytes: new Map<string, Buffer>(),
   sizes: new Map<string, number>(),
   copies: [] as string[],
-  failNext: false,
-  failAfterCopy: false,
-  gate: undefined as
+  failNextHead: false,
+  headGate: undefined as
     undefined | { entered: (signal: AbortSignal | undefined) => void; release: Promise<void> },
   deleteGate: undefined as
     undefined | { entered: (signal: AbortSignal | undefined) => void; release: Promise<void> },
@@ -36,38 +36,24 @@ vi.mock('../../src/integrations/cos.ts', () => ({
     },
     downloadUrl: (key: string) => `${cloud.origin}/${key}`,
     originalUrl: (key: string) => `${cloud.origin}/${key}`,
-    async head(key: string) {
+    async head(key: string, signal?: AbortSignal) {
+      if (cloud.failNextHead) {
+        cloud.failNextHead = false;
+        throw { statusCode: 503 };
+      }
+      if (cloud.headGate) {
+        const gate = cloud.headGate;
+        cloud.headGate = undefined;
+        gate.entered(signal);
+        await gate.release;
+      }
       const value = cloud.bytes.get(key);
       if (!value) throw { statusCode: 404 };
       return { size: value.length, etag: createHash('sha256').update(value).digest('hex') };
     },
-    async copy(
-      source: string,
-      target: string,
-      etag: string,
-      _acl?: 'private',
-      options?: { signal: AbortSignal },
-    ) {
-      if (cloud.failNext) {
-        cloud.failNext = false;
-        throw { statusCode: 503 };
-      }
-      if (cloud.gate) {
-        const gate = cloud.gate;
-        cloud.gate = undefined;
-        gate.entered(options?.signal);
-        await gate.release;
-      }
-      const value = cloud.bytes.get(source);
-      if (!value || createHash('sha256').update(value).digest('hex') !== etag)
-        throw { statusCode: 412 };
-      if (cloud.bytes.has(target)) throw { statusCode: 409 };
-      cloud.copies.push(target);
-      cloud.bytes.set(target, Buffer.from(value));
-      if (cloud.failAfterCopy) {
-        cloud.failAfterCopy = false;
-        throw { statusCode: 503 };
-      }
+    async copy(source: string, target: string) {
+      cloud.copies.push(`${source}->${target}`);
+      throw new Error('direct uploads must not copy');
     },
     async delete(key: string, signal?: AbortSignal) {
       if (cloud.deleteGate) {
@@ -121,9 +107,27 @@ async function create(bytes = Buffer.from('example video')) {
     size: bytes.length,
   });
   expect(response.status, await response.clone().text()).toBe(201);
-  const value = (await response.json()) as { assetId: string; uploadUrl: string };
-  expect((await fetch(value.uploadUrl, { method: 'PUT', body: bytes })).status).toBe(200);
-  return value;
+  const value = (await response.json()) as {
+    assetId: string;
+    uploadUrl: string;
+    uploadHeaders?: Record<string, string>;
+  };
+  expect(value.uploadHeaders).toEqual({
+    'x-cos-acl': 'private',
+    'x-cos-forbid-overwrite': 'true',
+  });
+  const key = decodeURIComponent(new URL(value.uploadUrl).pathname.slice(1));
+  expect(key).toMatch(new RegExp(`^mio/raw/${value.assetId}/[0-9a-f-]{36}$`));
+  expect(
+    (
+      await fetch(value.uploadUrl, {
+        method: 'PUT',
+        ...(value.uploadHeaders ? { headers: value.uploadHeaders } : {}),
+        body: bytes,
+      })
+    ).status,
+  ).toBe(200);
+  return { ...value, key };
 }
 
 beforeAll(async () => {
@@ -425,93 +429,120 @@ it('keeps direct derivative previews but omits HLS when restarting a migrated me
   ).toBe(200);
 });
 
-it('freezes source and recovers after a failed copy, rejecting changed source and wrong size', async () => {
+it('validates direct upload existence, size and frozen ETag via single HEAD without copying', async () => {
   const asset = await create(Buffer.from('first'));
-  cloud.failNext = true;
+  cloud.failNextHead = true;
   expect((await call(`/api/v1/assets/${asset.assetId}/complete`, {})).status).toBe(503);
-  const key = `mio/staging/${asset.assetId}`;
-  cloud.bytes.set(key, Buffer.from('other'));
+  await observer.query('UPDATE mio_assets SET source_etag=$2 WHERE id=$1', [
+    asset.assetId,
+    createHash('sha256').update(Buffer.from('first')).digest('hex'),
+  ]);
+  cloud.bytes.set(asset.key, Buffer.from('other'));
   const changed = await call(`/api/v1/assets/${asset.assetId}/complete`, {});
   expect(changed.status).toBe(409);
   expect(await changed.json()).toMatchObject({ error: { code: 'ASSET_SOURCE_CHANGED' } });
-  cloud.bytes.set(key, Buffer.from('first'));
-  expect((await call(`/api/v1/assets/${asset.assetId}/complete`, {})).status).toBe(200);
+  cloud.bytes.set(asset.key, Buffer.from('first'));
+  const completed = await call(`/api/v1/assets/${asset.assetId}/complete`, {});
+  expect(completed.status).toBe(200);
+  expect(cloud.copies).toEqual([]);
   const oversized = await create(Buffer.from('small'));
-  cloud.bytes.set(`mio/staging/${oversized.assetId}`, Buffer.from('larger'));
+  cloud.bytes.set(oversized.key, Buffer.from('larger'));
   expect(
     await (await call(`/api/v1/assets/${oversized.assetId}/complete`, {})).json(),
   ).toMatchObject({ error: { code: 'ASSET_SIZE_MISMATCH' } });
-});
-
-it('rejects a source overwritten between HEAD and conditional copy and retries unknown copy results safely', async () => {
-  const asset = await create(Buffer.from('first'));
-  const entered = Promise.withResolvers<AbortSignal | undefined>();
-  const release = Promise.withResolvers<void>();
-  cloud.gate = { entered: entered.resolve, release: release.promise };
-  const completing = call(`/api/v1/assets/${asset.assetId}/complete`, {});
-  await entered.promise;
-  cloud.bytes.set(`mio/staging/${asset.assetId}`, Buffer.from('other'));
-  release.resolve();
-  expect(await (await completing).json()).toMatchObject({
-    error: { code: 'ASSET_SOURCE_CHANGED' },
-  });
-  cloud.bytes.set(`mio/staging/${asset.assetId}`, Buffer.from('first'));
-  cloud.failAfterCopy = true;
-  expect((await call(`/api/v1/assets/${asset.assetId}/complete`, {})).status).toBe(503);
-  const recovered = await call(`/api/v1/assets/${asset.assetId}/complete`, {});
-  expect(recovered.status).toBe(200);
-  const targets = cloud.copies.filter((key) => key.startsWith(`mio/raw/${asset.assetId}/`));
-  expect(targets).toHaveLength(2);
-  expect(new Set(targets).size).toBe(2);
-  const result = (await recovered.json()) as { downloadUrl: string };
-  expect(await (await fetch(result.downloadUrl)).text()).toBe('first');
+  const missing = await create(Buffer.from('gone'));
+  cloud.bytes.delete(missing.key);
+  const notFound = await call(`/api/v1/assets/${missing.assetId}/complete`, {});
+  expect(notFound.status).toBe(409);
+  expect(await notFound.json()).toMatchObject({ error: { code: 'ASSET_UPLOAD_NOT_FOUND' } });
 });
 
 it('does not let a delayed expired lease overwrite a newer successful completion', async () => {
   const asset = await create();
-  const entered = Promise.withResolvers<AbortSignal | undefined>();
+  const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  cloud.gate = { entered: entered.resolve, release: release.promise };
-  const first = call(`/api/v1/assets/${asset.assetId}/complete`, {});
-  await entered.promise;
-  await observer.query("UPDATE mio_assets SET lease_until=now()-interval '1 second' WHERE id=$1", [
-    asset.assetId,
-  ]);
-  const second = await call(`/api/v1/assets/${asset.assetId}/complete`, {});
-  expect(second.status, await second.clone().text()).toBe(200);
-  const winner = (await second.json()) as { downloadUrl: string };
-  release.resolve();
-  const old = await first;
-  expect(old.status).toBe(200);
-  expect(await old.json()).toEqual(winner);
-  const targets = cloud.copies.filter((key) => key.startsWith(`mio/raw/${asset.assetId}/`));
-  expect(targets).toHaveLength(2);
-  expect(new Set(targets).size).toBe(2);
-  expect(await (await fetch(winner.downloadUrl)).text()).toBe('example video');
-});
-
-it('does not publish a copy after its lease expires even without a replacement claimant', async () => {
-  const asset = await create();
-  const entered = Promise.withResolvers<AbortSignal | undefined>();
-  const release = Promise.withResolvers<void>();
-  cloud.gate = { entered: entered.resolve, release: release.promise };
-  const first = call(`/api/v1/assets/${asset.assetId}/complete`, {});
-  await entered.promise;
-  await observer.query("UPDATE mio_assets SET lease_until=now()-interval '1 second' WHERE id=$1", [
-    asset.assetId,
-  ]);
-  release.resolve();
-  expect(await (await first).json()).toMatchObject({
-    error: { code: 'ASSET_FINALIZE_SUPERSEDED' },
+  const originalCommit = AssetStore.prototype.commit;
+  const spy = vi.spyOn(AssetStore.prototype, 'commit').mockImplementationOnce(async function (
+    this: AssetStore,
+    ...args
+  ) {
+    entered.resolve();
+    await release.promise;
+    return originalCommit.apply(this, args);
   });
-  expect((await call(`/api/v1/assets/${asset.assetId}/complete`, {})).status).toBe(200);
+  try {
+    const first = call(`/api/v1/assets/${asset.assetId}/complete`, {});
+    await entered.promise;
+    await observer.query(
+      "UPDATE mio_assets SET lease_until=now()-interval '1 second' WHERE id=$1",
+      [asset.assetId],
+    );
+    const second = await call(`/api/v1/assets/${asset.assetId}/complete`, {});
+    expect(second.status, await second.clone().text()).toBe(200);
+    const winner = (await second.json()) as { downloadUrl: string };
+    release.resolve();
+    const old = await first;
+    expect(old.status).toBe(200);
+    expect(await old.json()).toEqual(winner);
+    expect(cloud.copies).toEqual([]);
+    expect(await (await fetch(winner.downloadUrl)).text()).toBe('example video');
+  } finally {
+    release.resolve();
+    spy.mockRestore();
+  }
 });
 
-it('retains registered raw data across plugin restart and deletes only expired owned staging', async () => {
+it('does not commit after its lease expires even without a replacement claimant', async () => {
+  const asset = await create();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const originalCommit = AssetStore.prototype.commit;
+  const spy = vi.spyOn(AssetStore.prototype, 'commit').mockImplementationOnce(async function (
+    this: AssetStore,
+    ...args
+  ) {
+    entered.resolve();
+    await release.promise;
+    return originalCommit.apply(this, args);
+  });
+  try {
+    const first = call(`/api/v1/assets/${asset.assetId}/complete`, {});
+    await entered.promise;
+    await observer.query(
+      "UPDATE mio_assets SET lease_until=now()-interval '1 second' WHERE id=$1",
+      [asset.assetId],
+    );
+    release.resolve();
+    expect(await (await first).json()).toMatchObject({
+      error: { code: 'ASSET_FINALIZE_SUPERSEDED' },
+    });
+    expect((await call(`/api/v1/assets/${asset.assetId}/complete`, {})).status).toBe(200);
+  } finally {
+    release.resolve();
+    spy.mockRestore();
+  }
+});
+
+it('retains ready direct-upload raw data across restart and deletes only expired unfinished uploads and legacy staging', async () => {
   const ready = await create();
   const response = await call(`/api/v1/assets/${ready.assetId}/complete`, {});
   const result = (await response.json()) as { downloadUrl: string };
   const pending = await create();
+  const ownerId = (
+    await observer.query<{ owner_id: string }>('SELECT owner_id FROM mio_assets WHERE id=$1', [
+      ready.assetId,
+    ])
+  ).rows[0]!.owner_id;
+  const legacyId = randomUUID();
+  const legacyStaging = `mio/staging/${legacyId}`;
+  const legacyRaw = `mio/raw/${legacyId}/${randomUUID()}`;
+  cloud.bytes.set(legacyStaging, Buffer.from('legacy-staging'));
+  cloud.bytes.set(legacyRaw, Buffer.from('legacy-raw'));
+  await observer.query(
+    `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at)
+     VALUES($1,$2,'legacy.mp4','video/mp4',10,$3,$4,'ready',now()-interval '1 second')`,
+    [legacyId, ownerId, legacyStaging, legacyRaw],
+  );
   cloud.bytes.set('mio/staging/not-owned', Buffer.from('foreign'));
   const damaged = await create();
   await plugin.dispose();
@@ -530,8 +561,13 @@ it('retains registered raw data across plugin restart and deletes only expired o
     status: 'expired',
   });
   await service.clean();
-  expect(cloud.bytes.has(`mio/staging/${ready.assetId}`)).toBe(false);
-  expect(cloud.bytes.has(`mio/staging/${pending.assetId}`)).toBe(false);
+  // Ready direct upload (staging_key = raw_key) is NEVER deleted by staging cleanup.
+  expect(cloud.bytes.has(ready.key)).toBe(true);
+  // Expired unfinished direct upload (raw_key IS NULL) IS deleted.
+  expect(cloud.bytes.has(pending.key)).toBe(false);
+  // Legacy separate staging IS deleted while its raw object remains intact.
+  expect(cloud.bytes.has(legacyStaging)).toBe(false);
+  expect(cloud.bytes.has(legacyRaw)).toBe(true);
   expect(cloud.bytes.has('mio/staging/not-owned')).toBe(true);
   expect(await (await fetch(result.downloadUrl)).text()).toBe('example video');
   expect(await (await call(`/api/v1/assets/${pending.assetId}`)).json()).toMatchObject({
@@ -555,20 +591,18 @@ it('stops starting additional cleanup deletes when the service closes', async ()
   const closing = service.close();
   release.resolve();
   await Promise.all([cleaning, closing]);
-  const remaining = [first, second].filter((asset) =>
-    cloud.bytes.has(`mio/staging/${asset.assetId}`),
-  );
+  const remaining = [first, second].filter((asset) => cloud.bytes.has(asset.key));
   expect(remaining).toHaveLength(1);
   await plugin.dispose();
   plugin = ctx.plugin(Mio, { tokenEnv: 'MIO_API_TOKEN', allowedOrigins: [] });
   await plugin;
 });
 
-it('bounds shutdown of a stalled copy without publishing a late result', async () => {
+it('bounds shutdown of a stalled HEAD without publishing a late result', async () => {
   const asset = await create();
   const entered = Promise.withResolvers<AbortSignal | undefined>();
   const release = Promise.withResolvers<void>();
-  cloud.gate = { entered: entered.resolve, release: release.promise };
+  cloud.headGate = { entered: entered.resolve, release: release.promise };
   const completing = call(`/api/v1/assets/${asset.assetId}/complete`, {});
   const signal = await entered.promise;
   expect(signal?.aborted).toBe(false);
@@ -582,13 +616,13 @@ it('bounds shutdown of a stalled copy without publishing a late result', async (
     'SELECT state,raw_key FROM mio_assets WHERE id=$1',
     [asset.assetId],
   );
-  expect(row.rows[0]).toMatchObject({ state: 'finalizing', raw_key: null });
+  expect(row.rows[0]).toMatchObject({ state: 'pending', raw_key: null });
   plugin = ctx.plugin(Mio, { tokenEnv: 'MIO_API_TOKEN', allowedOrigins: [] });
   await plugin;
   expect((await call(`/api/v1/assets/${asset.assetId}/complete`, {})).status).toBe(200);
 }, 12000);
 
-it('drains an in-flight copy before closing the plugin and its metadata pool', async () => {
+it('drains an in-flight HEAD before closing the plugin and its metadata pool', async () => {
   const asset = await create();
   const owner = await observer.query<{ owner_id: string }>(
     'SELECT owner_id FROM mio_assets WHERE id=$1',
@@ -596,7 +630,7 @@ it('drains an in-flight copy before closing the plugin and its metadata pool', a
   );
   const entered = Promise.withResolvers<AbortSignal | undefined>();
   const release = Promise.withResolvers<void>();
-  cloud.gate = { entered: entered.resolve, release: release.promise };
+  cloud.headGate = { entered: entered.resolve, release: release.promise };
   const completing = call(`/api/v1/assets/${asset.assetId}/complete`, {});
   await entered.promise;
   let closed = false;
@@ -611,10 +645,10 @@ it('drains an in-flight copy before closing the plugin and its metadata pool', a
     denial = error;
   }
   expect(denial).toMatchObject({ status: 503, code: 'ASSET_UNAVAILABLE' });
-  const closedWhileCopying = closed;
+  const closedWhileInFlight = closed;
   release.resolve();
   const response = await completing;
   await closing;
-  expect(closedWhileCopying).toBe(false);
+  expect(closedWhileInFlight).toBe(false);
   expect(response.status).toBe(200);
 });

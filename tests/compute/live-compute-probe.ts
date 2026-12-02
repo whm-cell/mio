@@ -295,12 +295,26 @@ try {
     cookie,
   );
   if (created.status !== 201) fail('UPLOAD_REQUEST_FAILED');
-  const asset = (await created.json()) as { assetId: string; uploadUrl: string };
+  const asset = (await created.json()) as {
+    assetId: string;
+    uploadUrl: string;
+    uploadHeaders?: Record<string, string>;
+  };
+  const uploadKey = decodeURIComponent(new URL(asset.uploadUrl).pathname.slice(1));
   manifest.assetId = asset.assetId;
-  manifest.stagingKey = `mio/staging/${asset.assetId}`;
+  manifest.stagingKey = uploadKey;
   await save();
   phase = 'direct-put';
-  if (!(await fetch(asset.uploadUrl, { method: 'PUT', body: bytes })).ok) fail('DIRECT_PUT_FAILED');
+  if (
+    !(
+      await fetch(asset.uploadUrl, {
+        method: 'PUT',
+        ...(asset.uploadHeaders ? { headers: asset.uploadHeaders } : {}),
+        body: bytes,
+      })
+    ).ok
+  )
+    fail('DIRECT_PUT_FAILED');
   phase = 'complete';
   if ((await post(`/api/v1/assets/${asset.assetId}/complete`, {}, cookie)).status !== 200)
     fail('COMPLETE_FAILED');

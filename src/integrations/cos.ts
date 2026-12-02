@@ -5,7 +5,7 @@ import { sha256Bytes } from '@mio/foundation/hash';
 import COS from 'cos-nodejs-sdk-v5';
 import { PassThrough, Readable } from 'node:stream';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { AssetError, waitForObjectHead } from '../assets/contracts.ts';
+import { AssetError, DIRECT_UPLOAD_HEADERS, waitForObjectHead } from '../assets/contracts.ts';
 import type { AssetConfig } from '../assets/config.ts';
 import type { AssetObjectStore } from '../assets/contracts.ts';
 
@@ -251,6 +251,7 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
         Method: 'GET',
         Expires: expiresIn,
         Query: {
+          'response-cache-control': 'private, max-age=300',
           'response-content-disposition': 'inline',
           'response-content-type': contentType,
         },
@@ -309,7 +310,7 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
         Marker = page.NextMarker;
       }
     },
-    uploadUrl(Key, size, acl) {
+    uploadUrl(Key, size) {
       return encodeUrlToken(
         cos.getObjectUrl({
           Bucket,
@@ -319,7 +320,7 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
           Expires: 300,
           Headers: {
             'content-length': String(size),
-            ...(acl ? { 'x-cos-acl': acl } : {}),
+            ...DIRECT_UPLOAD_HEADERS,
           },
         }),
       );

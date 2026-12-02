@@ -57,7 +57,12 @@ try {
     size: bytes.length,
   });
   if (created.status !== 201) throw new Error('UPLOAD_REQUEST_FAILED');
-  const asset = (await created.json()) as { assetId: string; uploadUrl: string };
+  const asset = (await created.json()) as {
+    assetId: string;
+    uploadUrl: string;
+    uploadHeaders?: Record<string, string>;
+  };
+  const uploadKey = decodeURIComponent(new URL(asset.uploadUrl).pathname.slice(1));
   await mkdir('.runtime/dev/cos-probes', { recursive: true, mode: 0o700 });
   const manifestPath = `.runtime/dev/cos-probes/live-cos-${asset.assetId}.json`;
   const manifest = {
@@ -66,13 +71,17 @@ try {
     ownerId: owner.userId,
     assetId: asset.assetId,
     bucket: env.MIO_COS_BUCKET,
-    stagingKey: `mio/staging/${asset.assetId}`,
+    stagingKey: uploadKey,
     rawKey: null as string | null,
   };
   await writeFile(manifestPath, JSON.stringify(manifest, null, 2), { mode: 0o600, flag: 'wx' });
 
   phase = 'direct-put';
-  const put = await fetch(asset.uploadUrl, { method: 'PUT', body: bytes });
+  const put = await fetch(asset.uploadUrl, {
+    method: 'PUT',
+    ...(asset.uploadHeaders ? { headers: asset.uploadHeaders } : {}),
+    body: bytes,
+  });
   if (!put.ok) throw new Error('DIRECT_PUT_FAILED');
 
   phase = 'complete';
@@ -83,7 +92,7 @@ try {
       asset.assetId,
     ])
   ).rows[0];
-  if (!row?.raw_key) throw new Error('RAW_KEY_MISSING');
+  if (!row?.raw_key || row.raw_key !== uploadKey) throw new Error('RAW_KEY_MISSING');
   manifest.rawKey = row.raw_key;
   await writeFile(manifestPath, JSON.stringify(manifest, null, 2), { mode: 0o600 });
 

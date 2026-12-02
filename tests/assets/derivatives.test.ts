@@ -195,3 +195,30 @@ it('preserves pre-upgrade assets, exposes disabled video, and rolls back ready i
     sources.clear();
   }
 });
+
+it('wakes the derivative scheduler immediately on video upload completion without waiting for the 5s interval', async () => {
+  const db = await authDatabase();
+  const pool = new Pool({ connectionString: db.url });
+  const store = new AssetStore(new Pool({ connectionString: db.url }), true);
+  let scheduler: ReturnType<typeof startAssetDerivatives> | undefined;
+  const service = createAssetService(store, objects, () => scheduler?.wake());
+  const create = vi.fn(async () => ({ job: { jobId: randomUUID() } }));
+  try {
+    await pool.query(assetSchemaSQL);
+    await pool.query(computeSchemaSQL);
+    scheduler = startAssetDerivatives(store, { create });
+    // Let the initial startup poll finish with zero pending intents.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(create).not.toHaveBeenCalled();
+    const id = await stage(service, actor);
+    const started = performance.now();
+    await service.complete(actor, id);
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1), { timeout: 1500 });
+    expect(performance.now() - started).toBeLessThan(1500);
+  } finally {
+    await scheduler?.close();
+    await Promise.all([service.close(), pool.end()]);
+    await db.close();
+    sources.clear();
+  }
+});

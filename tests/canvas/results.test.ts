@@ -287,3 +287,55 @@ it('binds and copies video material results only on matching video nodes', async
     batches: [],
   });
 });
+
+it('authorizes direct-to-raw uploads while rejecting unadopted published audio rows without upload expiry', async () => {
+  const f = await canvasFixture();
+  const { firstCanvasId } = await f.project();
+  const path = 'canvases/' + firstCanvasId;
+  expect(
+    (
+      await f.request(path, 'PATCH', {
+        requestId: randomUUID(),
+        baseRevision: 0,
+        document: document([node('img', 'image'), node('aud', 'audio')]),
+      })
+    ).status,
+  ).toBe(200);
+  const directId = randomUUID();
+  const directKey = `mio/raw/${directId}/${randomUUID()}`;
+  const publishedAudioId = randomUUID();
+  const publishedAudioKey = `mio/raw/${publishedAudioId}/${randomUUID()}`;
+  await f.pool.query(
+    `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,
+       source_etag,state,expires_at,staging_deleted_at)
+     VALUES($1,$2,'direct.png','image/png',42,$3,$3,'"etag-direct"','ready',
+       now()+interval '24 hours',now())`,
+    [directId, f.ownerId, directKey],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,
+       source_etag,state,created_at,expires_at,staging_deleted_at)
+     VALUES($1,$2,'speech.mp3','audio/mpeg',42,$3,$3,'"etag-audio"','ready',
+       date_trunc('second',now()),date_trunc('second',now()),now())`,
+    [publishedAudioId, f.ownerId, publishedAudioKey],
+  );
+  const ok = await f.request(path + '/nodes/img/results', 'POST', {
+    requestId: randomUUID(),
+    expectedOutputVersion: 0,
+    assetId: directId,
+  });
+  expect(ok.status).toBe(201);
+  const bootstrapLeft = await f.pool.query(
+    `SELECT 1 FROM mio_asset_holders
+     WHERE owner_id=$1 AND asset_id=$2 AND holder_type='asset'`,
+    [f.ownerId, directId],
+  );
+  expect(bootstrapLeft.rowCount).toBe(0);
+  const rejected = await f.request(path + '/nodes/aud/results', 'POST', {
+    requestId: randomUUID(),
+    expectedOutputVersion: 0,
+    assetId: publishedAudioId,
+  });
+  expect(rejected.status).toBe(404);
+  expect(await rejected.json()).toMatchObject({ error: { code: 'ASSET_NOT_FOUND' } });
+});

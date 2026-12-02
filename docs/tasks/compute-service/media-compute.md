@@ -43,15 +43,15 @@ A 负责登录身份、任务受理、状态管理、私有 HLS 鉴权与资产�
 
 `POST /api/v1/compute/media` 正文为 `{requestId, operation, inputs, parameters}`，请求与内部命令 UTF-8 编码最多 256 KiB。A 核对本人 ready 原件或已登记派生资产，冻结真实 COS 长度、ETag、规范化参数与 `profile: "standard-media"`；B 条件 GET 并核验实际媒体。`(owner, requestId)` 与规范化输入幂等（同键异参返回 409）；`retry` 使用独立 `requestId` 幂等，修改参数或输入必须新建任务。
 
-单个输入和单个输出均不超过 1 GiB，Worker 工作目录预算不超过 10 GiB 且所在文件系统空闲不低于 2 GiB；4K 渲染同样受此预算约束。画布 HLS（`video.derivatives` `profile="canvas"`）最多 720 秒 / 120 片，每片目标 6 秒且不超过 4 MiB；最多 720p/480p 两档，不放大且相同尺寸去重；逐片核验长度、时间和音轨，容差 0.35 秒。普通 HLS（`profile="ordinary"`）使用 FFmpeg 一次产生清单与全部分片。
+单个输入和单个输出均不超过 1 GiB，Worker 工作目录预算不超过 10 GiB 且所在文件系统空闲不低于 2 GiB；4K 渲染同样受此预算约束。画布 HLS（`video.derivatives` `profile="canvas"`）最多 720 秒 / 120 片，每片目标 6 秒且不超过 4 MiB；最多 720p/480p 两档，不放大且相同尺寸去重；逐片以 `ffprobe` 核验长度、时间和音轨，容差 0.35 秒。普通档（`profile="ordinary"`）对 `preview.mp4` 按 6 秒关键帧对齐执行单次 H.264/AAC 编码并提取 `poster.jpg`，再以流拷贝（`-c copy`）一次性复用为 HLS 子清单与全部分片（不二次重编码，也不执行冗余整片软件重解码）。
 
-B 为所有输出文件可靠上传后，最后提交含 SHA-256 的内部 manifest（最多 2 MiB / 4096 项）；结果消息仅携带 manifest 描述。对象键绑定 `jobId`/`attemptId`；A 验证 manifest 身份、对象长度/ETag/摘要及当前 attempt 后，在同一 PostgreSQL 事务中原子登记全部输出资产、结构化检测结果与 `succeeded` 状态。私有 HLS 作为受控资源包发布：主清单经 `GET /api/v1/compute/media/{id}/hls` 返回，子清单链接重写至 `GET /api/v1/compute/media/{id}/hls/{assetId}` 继续走本人鉴权入口，媒体分片链接重写为短期私有 COS 签名地址；只签 master 清单不构成播放闭环。
+B 为所有输出文件可靠上传后，最后提交含 SHA-256 的内部 manifest（最多 2 MiB / 4096 项）；结果消息仅携带 manifest 描述。对象键绑定 `jobId`/`attemptId`；A 验证 manifest 身份后，以有界并发（上限 8）对产物执行 `HEAD` 核对对象长度/ETag/摘要，当前 attempt 仍匹配时在同一 PostgreSQL 事务中原子登记全部输出资产、结构化检测结果与 `succeeded` 状态。私有 HLS 作为受控资源包发布：主清单经 `GET /api/v1/compute/media/{id}/hls` 返回，子清单链接重写至 `GET /api/v1/compute/media/{id}/hls/{assetId}` 继续走本人鉴权入口（子清单请求直接凭已登记播放包元数据核验身份，不再重复拉取 `master.m3u8`，并对不可变清单行维护进程内有界 LRU 缓存，同时每次执行数据库归属与 GC 校验），媒体分片链接重写为携带 `response-cache-control=private, max-age=300` 的短期私有 COS 签名地址；只签 master 清单不构成播放闭环。
 
-视频原件上传确认（`POST /api/v1/assets/{id}/complete`）登记 `ready` 与 `(asset, profile)` 唯一的 `ordinary` 派生意图在同一数据库事务内产生。后台沿持久 outbox 建立派生任务，配额不足或暂时故障时保留 `pending` 续跑；重复确认不会重复转码。原件始终可独立查询与下载，派生进度和结果随资产视图关联展示；派生排队、降级或失败绝不回滚原件 `ready`。未启用 compute 时明确显示 `disabled`；计算产物直接登记为 `ready`，不经过上传完成意图，也不递归触发二次派生。
+视频原件上传确认（`POST /api/v1/assets/{id}/complete` 与 `POST /api/v1/personal-library/uploads/{id}/complete`）登记 `ready` 与 `(asset, profile)` 唯一的 `ordinary` 派生意图在同一数据库事务内产生，提交后立即唤醒后台派生调度器（仍保留 5 秒轮询兜底）。后台沿持久 outbox 建立派生任务，配额不足或暂时故障时保留 `pending` 续跑；重复确认不会重复转码。原件始终可独立查询与下载，派生进度和结果随资产视图关联展示；派生排队、降级或失败绝不回滚原件 `ready`。未启用 compute 时明确显示 `disabled`；计算产物直接登记为 `ready`，不经过上传完成意图，也不递归触发二次派生。
 
 ## 私有 COS ACL、音频兼容与统一资产库边界
 
-- **私有 COS ACL 与既有音频资产兼容**：Worker B 上传所有通用媒体产物（视频、抽帧图片、音频、HLS 主/子清单与分片）及内部 manifest 时，必须显式写入 `private` ACL，不得依赖存储桶默认权限。A 侧在 `AssetView` 上扩充可选 `derivatives` 字段时，必须完整保留 `main` 现有音频原件在[资产契约](../../apis/assets.md)中的 `uploadHeaders`（`x-cos-acl: private`）、完成确认时的私有 ACL 强制写入与校验，以及短期 inline `playbackUrl` 签发，严禁回退音频上传、完成、播放或音频检测 RabbitMQ 重投隔离行为。
+- **私有 COS ACL 与既有音频资产兼容**：Worker B 上传所有通用媒体产物（视频、抽帧图片、音频、HLS 主/子清单与分片）及内部 manifest 时，必须显式写入 `private` ACL，不得依赖存储桶默认权限。A 侧在 `AssetView` 上扩充可选 `derivatives` 字段时，保持浏览器直传在[资产契约](../../apis/assets.md)中全类型统一的 `uploadHeaders`（`x-cos-acl: private`、`x-cos-forbid-overwrite: true`）以及短期 inline `playbackUrl` 签发，严禁回退音频上传、完成、播放或音频检测 RabbitMQ 重投隔离行为。
 - **内部附属派生不入生成历史**：视频原件上传 `complete` 同事务自动建立的 `ordinary` 派生物（preview MP4、poster、私有 HLS）及画布规格播放派生（`video.derivatives` `profile="canvas"`），均属于[统一资产库 PRD](../unified-asset-library/prd.md#3-生成历史)定义的内部附属派生物，**不产生生成历史、不自动进入我的资产**，且派生排队、降级或失败不影响原件 `ready` 与下载。
 - **上层业务显式编辑/渲染结果入历史**：画布、漫剧等上层消费方显式发起并保存的裁剪（`video.trim`）、抽帧（`frames.extract`）、多轨渲染成片（`composition.render`）、字幕烧录（`subtitle.burn`）等独立产出，由对应业务确认链路按 `(businessTaskId, outputIndex)` 事务接入统一资产库生成历史与显式业务引用。
 - **有效持有保护与物理 GC 关联清理**：未终结的通用媒体处理任务（`/api/v1/compute/media`）所冻结的输入资产、在途输出及受控关联附属派生对象，纳入[统一资产库 PRD](../unified-asset-library/prd.md#7-回收站与物理媒体清理)第 7 类有效持有保护；当原件满足全部 7 类持有归零并经受控物理 GC 清理时，按精确对象键一并清理关联的受控附属派生对象。

@@ -78,7 +78,10 @@ export async function loadDramaImportFile(
       `SELECT a.raw_key AS "rawKey",a.filename,a.content_type AS "contentType",a.size_bytes::integer AS size
       FROM mio_assets a WHERE a.owner_id=$1 AND a.id=$2 AND a.state='ready'
         AND a.asset_kind='original' AND a.storage_class='content'
-        AND a.raw_key IS NOT NULL AND a.staging_key='mio/staging/'||a.id::text
+        AND a.raw_key IS NOT NULL
+        AND (a.staging_key='mio/staging/'||a.id::text
+          OR (a.staging_key=a.raw_key AND a.raw_key LIKE 'mio/raw/'||a.id::text||'/%'
+            AND a.expires_at>a.created_at))
         AND a.source_etag IS NOT NULL
         AND NOT EXISTS(SELECT 1 FROM mio_personal_uploads u WHERE u.asset_id=a.id)
         AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects g WHERE g.object_key=a.raw_key

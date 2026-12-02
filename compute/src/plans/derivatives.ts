@@ -189,32 +189,11 @@ function closeDuration(actual: number, expected: number): boolean {
   return Number.isFinite(actual) && actual > 0 && Math.abs(actual - expected) <= TOLERANCE;
 }
 
-async function decode(ctx: MediaFileExecutionContext, file: LocalMediaFile, duration: number) {
-  await ctx.run({
-    id: `decode-${file.name}`,
-    tool: 'ffmpeg',
-    durationSeconds: duration,
-    args: [
-      '-v',
-      'error',
-      '-xerror',
-      '-i',
-      `@file:${file.name}`,
-      '-map',
-      '0:V:0',
-      '-map',
-      '0:a:0?',
-      '-f',
-      'null',
-      '-',
-    ],
-  });
-}
-
 async function preview(
   ctx: MediaFileExecutionContext,
   source: Source,
   size: Size,
+  hlsAligned: boolean,
 ): Promise<LocalMediaFile[]> {
   const video: LocalMediaFile = { name: 'preview.mp4', role: 'preview', contentType: 'video/mp4' };
   await ctx.run({
@@ -235,13 +214,23 @@ async function preview(
       '0:a:0?',
       ...aacEncode,
       ...(source.hasAudio ? ['-af', 'apad'] : []),
+      // Ordinary HLS remuxes directly from preview.mp4, so align IDR keyframes during the single encode.
+      ...(hlsAligned
+        ? [
+            '-bf',
+            '0',
+            '-force_key_frames',
+            `expr:gte(t,n_forced*${SEGMENT_SECONDS})`,
+            '-sc_threshold',
+            '0',
+          ]
+        : []),
       '-movflags',
       '+faststart',
       '@file:preview.mp4',
     ],
   });
   await inspect(ctx, video, size, source.duration, source.hasAudio);
-  await decode(ctx, video, source.duration);
   const poster: LocalMediaFile = { name: 'poster.jpg', role: 'poster', contentType: 'image/jpeg' };
   await ctx.run({
     id: 'derivatives-poster',
@@ -264,7 +253,6 @@ async function preview(
       '@file:poster.jpg',
     ],
   });
-  await decode(ctx, poster, 1);
   return [video, poster];
 }
 
@@ -318,8 +306,7 @@ async function ordinary(ctx: MediaFileExecutionContext, source: Source, size: Si
   const sub = playlist('sub-ordinary.m3u8');
   const packedName = 'sub-ordinary.ffmpeg';
   const rate = 1800000;
-  // Freeze the canonical playlist and all its segments in the same step. A
-  // retry needs only the committed inventory and skips the packager step.
+  // Remux the already keyframe-aligned preview.mp4 without a second libx264/AAC encode pass.
   await ctx.run(
     {
       id: 'derivatives-hls-ordinary',
@@ -330,21 +317,13 @@ async function ordinary(ctx: MediaFileExecutionContext, source: Source, size: Si
         'error',
         '-xerror',
         '-i',
-        '@file:input-0',
-        '-t',
-        String(source.duration),
-        ...encode(size, rate),
+        '@file:preview.mp4',
+        '-map',
+        '0:V:0',
         '-map',
         '0:a:0?',
-        ...aacEncode,
-        ...(source.hasAudio ? ['-af', 'apad'] : []),
-        // Independent TS boundaries must retain their video PTS at low frame rates.
-        '-bf',
-        '0',
-        '-force_key_frames',
-        `expr:gte(t,n_forced*${SEGMENT_SECONDS})`,
-        '-sc_threshold',
-        '0',
+        '-c',
+        'copy',
         '-f',
         'hls',
         '-hls_time',
@@ -369,7 +348,6 @@ async function ordinary(ctx: MediaFileExecutionContext, source: Source, size: Si
   for (const { file, duration } of parts) {
     const actual = await inspect(ctx, file, size, duration, source.hasAudio);
     if (nextStart !== undefined && Math.abs(actual.videoStart - nextStart) > TOLERANCE) invalid();
-    await decode(ctx, file, duration);
     nextStart = actual.videoStart + duration;
     total += duration;
     peak = peakBandwidth(peak, actual);
@@ -486,7 +464,7 @@ async function canvasRendition(
       (canvasAudioStartSample(start) - start * CANVAS_AUDIO_SAMPLE_RATE) / CANVAS_AUDIO_SAMPLE_RATE;
     const file = segment(`seg-${edge}-${String(index).padStart(3, '0')}.ts`);
     // FFmpeg can overshoot -fs by a packet. It can also stop early, so
-    // require the measured duration and decode the entire bounded result.
+    // require the measured duration via ffprobe inspection.
     await ctx.run({
       id: `encode-${file.name}`,
       tool: 'ffmpeg',
@@ -532,7 +510,6 @@ async function canvasRendition(
       (actual.audio && !closeDuration(actual.audio.duration, duration))
     )
       invalid();
-    await decode(ctx, file, duration);
     pieces.push({ file, actual });
     peak = peakBandwidth(peak, actual);
   }
@@ -578,7 +555,7 @@ export async function executeDerivatives(
   const source = { width: probe.width, height: probe.height, duration, hasAudio: probe.hasAudio };
   const portrait = canvas && source.height > source.width;
   const high = fit(source, 720, portrait);
-  const files = await preview(ctx, source, high);
+  const files = await preview(ctx, source, high, !canvas);
   if (!canvas)
     return { files: [...files, ...(await ordinary(ctx, source, high))], data: { probe } };
 

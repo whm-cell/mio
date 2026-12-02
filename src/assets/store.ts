@@ -1,4 +1,5 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { createId } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
 import { Pool } from 'pg';
 import { AccountDomainStore } from '../account-deletion/domain-store.ts';
@@ -60,6 +61,8 @@ interface DerivativeProfile {
   errorCode: string | null;
   outputs: { assetId: string; name: string; role: string }[];
 }
+// Never select or delete a ready/GC-owned direct-to-raw object whose staging_key equals raw_key.
+const cleanableStaging = `((state<>'ready' AND raw_key IS NULL) OR (raw_key IS NOT NULL AND staging_key<>raw_key AND staging_key LIKE 'mio/staging/%'))`;
 // Both the immutable request and its payload must belong to this intent.
 const intentJob = `j.owner_id=i.owner_id AND j.request_id=i.request_id AND j.operation='video.derivatives'
   AND j.parameters->>'profile'=i.profile AND j.inputs->0->>'assetId'=i.asset_id::text`;
@@ -134,7 +137,7 @@ export class AssetStore {
       await this.pool.query<AssetRow>(
         `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,state,expires_at)
          VALUES($1,$2,$3,$4,$5,$6,'pending',now()+interval '24 hours') RETURNING *`,
-        [id, owner, filename, contentType, size, `mio/staging/${id}`],
+        [id, owner, filename, contentType, size, `mio/raw/${id}/${createId()}`],
       )
     ).rows[0]!;
   }
@@ -345,13 +348,16 @@ export class AssetStore {
       (
         await this.pool.query<AssetRow>(
           `WITH ready AS (
-             UPDATE mio_assets SET state='ready', raw_key=$4, lease_id=NULL, lease_until=NULL
+             UPDATE mio_assets SET state='ready', raw_key=$4,
+               staging_deleted_at=CASE WHEN staging_key=$4 THEN now() ELSE staging_deleted_at END,
+               lease_id=NULL, lease_until=NULL
              WHERE id=$1 AND owner_id=$2 AND state='finalizing' AND lease_id=$3
              AND lease_until>now() AND expires_at>now() RETURNING *
            ), intent AS (
              INSERT INTO mio_asset_derivative_intents(asset_id,owner_id,profile)
              SELECT id,owner_id,'ordinary' FROM ready
-             WHERE $5 AND lower(content_type) LIKE 'video/%' AND staging_key='mio/staging/'||id
+             WHERE $5 AND lower(content_type) LIKE 'video/%'
+               AND (staging_key='mio/staging/'||id OR staging_key=raw_key)
              ON CONFLICT(asset_id,profile) DO NOTHING
            )
            SELECT * FROM ready`,
@@ -435,35 +441,43 @@ export class AssetStore {
   }
 
   /** Terminal states are immutable; mutable candidates retain the finalizer lock/recheck fence. */
-  async expiredStaging(after?: {
-    expires_at: string;
-    id: string;
-  }): Promise<{ id: string; staging_key: string; expires_at: string; owner_closed: boolean }[]> {
+  async expiredStaging(after?: { expires_at: string; id: string }): Promise<
+    {
+      id: string;
+      staging_key: string;
+      raw_key: string | null;
+      expires_at: string;
+      owner_closed: boolean;
+    }[]
+  > {
     return (
       await this.pool.query<{
         id: string;
         staging_key: string;
+        raw_key: string | null;
         expires_at: string;
         owner_closed: boolean;
       }>(
         `WITH selected AS (
-           SELECT id,owner_id,staging_key,expires_at,state FROM mio_assets
+           SELECT id,owner_id,staging_key,raw_key,expires_at,state FROM mio_assets
            WHERE expires_at<=now() AND staging_deleted_at IS NULL AND staging_key IS NOT NULL
+           AND ${cleanableStaging}
            AND (state<>'finalizing' OR lease_until<=now())
            AND ($1::timestamptz IS NULL OR (expires_at,id)>($1::timestamptz,$2::uuid))
            ORDER BY expires_at,id LIMIT 100
          ), locked AS (
-           SELECT id,owner_id,staging_key,expires_at FROM mio_assets
+           SELECT id,owner_id,staging_key,raw_key,expires_at FROM mio_assets
            WHERE id IN (SELECT id FROM selected WHERE state NOT IN ('ready','expired'))
            AND expires_at<=now() AND staging_deleted_at IS NULL AND staging_key IS NOT NULL
+           AND ${cleanableStaging}
            AND (state<>'finalizing' OR lease_until<=now()) FOR UPDATE
          ), updated AS (
            UPDATE mio_assets SET state='expired'
            WHERE id IN (SELECT id FROM locked) AND state NOT IN ('ready','expired')
          )
-         SELECT id,staging_key,expires_at::text,EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=locked.owner_id) AS owner_closed FROM locked
+         SELECT id,staging_key,raw_key,expires_at::text,EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=locked.owner_id) AS owner_closed FROM locked
          UNION ALL
-         SELECT id,staging_key,expires_at::text,EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=selected.owner_id) AS owner_closed FROM selected WHERE state IN ('ready','expired')
+         SELECT id,staging_key,raw_key,expires_at::text,EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=selected.owner_id) AS owner_closed FROM selected WHERE state IN ('ready','expired')
          ORDER BY expires_at,id`,
         [after?.expires_at ?? null, after?.id ?? null],
       )
@@ -472,7 +486,8 @@ export class AssetStore {
 
   async stagingDeleted(id: string, key: string): Promise<void> {
     await this.pool.query(
-      'UPDATE mio_assets SET staging_deleted_at=now() WHERE id=$1 AND staging_key=$2 AND expires_at<=now()',
+      `UPDATE mio_assets SET staging_deleted_at=now()
+       WHERE id=$1 AND staging_key=$2 AND expires_at<=now() AND ${cleanableStaging}`,
       [id, key],
     );
   }

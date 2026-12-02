@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mediaObjectPrefix } from '@mio/compute-contracts';
 import { describe, expect, it, vi } from 'vitest';
-import { mediaHls, mediaHlsPath } from '../../src/compute/media/hls.ts';
-import type { MediaHlsPackage } from '../../src/compute/media/hls.ts';
+import { createHlsPlaylistCache, mediaHls, mediaHlsPath } from '../../src/compute/media/hls.ts';
+import type { HlsPlaylistCache, MediaHlsPackage } from '../../src/compute/media/hls.ts';
 
 const header = '#EXTM3U\n#EXT-X-VERSION:3\n';
 const masterText = (reference: string) =>
@@ -66,8 +66,23 @@ function setup(
     return contents.has(link.pathname.slice(1)) ? 200 : 404;
   };
   const signal = new AbortController().signal;
-  const get = (assetId?: string, user = owner, id = jobId) =>
-    mediaHls({ hlsPackage }, { readMedia }, sign, user, id, assetId, signal);
+  const get = (
+    assetId?: string,
+    user = owner,
+    id = jobId,
+    cache?: HlsPlaylistCache,
+    withHlsFiles?: <T>(owner: string, assetIds: readonly string[], render: () => T) => Promise<T>,
+  ) =>
+    mediaHls(
+      { hlsPackage, ...(withHlsFiles ? { withHlsFiles } : {}) },
+      { readMedia },
+      sign,
+      user,
+      id,
+      assetId,
+      signal,
+      cache,
+    );
   return {
     get,
     hlsPackage,
@@ -93,12 +108,66 @@ describe('owner-bound HLS playlists', () => {
     expect(hlsPackage).toHaveBeenLastCalledWith(jobId, 'fixture-owner', true);
     expect(result).toContain(`https://private.example/${segment.object_key}?signature=fixture`);
     expect(sign).toHaveBeenCalledExactlyOnceWith(segment.object_key, 300);
+    // Child request must read ONLY the child playlist and never re-download master.m3u8.
+    expect(readMedia).toHaveBeenCalledTimes(2);
     expect(readMedia).toHaveBeenLastCalledWith(
       variant.object_key,
       variant.etag,
       Number(variant.size_bytes),
       expect.any(AbortSignal),
     );
+  });
+
+  it('caches verified immutable playlists in a bounded LRU while still enforcing DB ownership and segment checks', async () => {
+    const cache = createHlsPlaylistCache(2);
+    const first = setup();
+    let withHlsFilesCalls = 0;
+    const withHlsFiles = async <T>(
+      _owner: string,
+      _ids: readonly string[],
+      render: () => T,
+    ): Promise<T> => {
+      withHlsFilesCalls += 1;
+      return render();
+    };
+    const m1 = await first.get(undefined, 'fixture-owner', first.jobId, cache, withHlsFiles);
+    const m2 = await first.get(undefined, 'fixture-owner', first.jobId, cache, withHlsFiles);
+    expect(m2).toBe(m1);
+    expect(first.readMedia).toHaveBeenCalledTimes(1);
+
+    const c1 = await first.get(
+      first.variant.asset_id,
+      'fixture-owner',
+      first.jobId,
+      cache,
+      withHlsFiles,
+    );
+    first.clock.now += 100;
+    const c2 = await first.get(
+      first.variant.asset_id,
+      'fixture-owner',
+      first.jobId,
+      cache,
+      withHlsFiles,
+    );
+    // Only 1 read for master + 1 read for child across all 4 requests.
+    expect(first.readMedia).toHaveBeenCalledTimes(2);
+    // Fresh segment signatures are minted on every cached child request and withHlsFiles still runs.
+    expect(c2).not.toBe(c1);
+    expect(c2).toContain('expires=1400');
+    expect(withHlsFilesCalls).toBe(2);
+    // Ownership / GC denial still happens on cached entries via hlsPackage.
+    await expect(
+      first.get(first.variant.asset_id, 'another-user', first.jobId, cache, withHlsFiles),
+    ).rejects.toMatchObject({ status: 404, code: 'MEDIA_HLS_NOT_FOUND' });
+
+    // Evicts least-recently-used entry when maxEntries (2) is exceeded.
+    const second = setup();
+    await second.get(undefined, 'fixture-owner', second.jobId, cache);
+    expect(second.readMedia).toHaveBeenCalledTimes(1);
+    // First master was LRU (child was touched more recently), so re-reading first master misses cache.
+    await first.get(undefined, 'fixture-owner', first.jobId, cache);
+    expect(first.readMedia).toHaveBeenCalledTimes(3);
   });
 
   it.each([

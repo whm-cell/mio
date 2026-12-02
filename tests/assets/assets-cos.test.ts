@@ -105,9 +105,11 @@ it('uses the official SDK to bind PUT length and host and signs a private attach
     secretId: 'example-id',
     secretKey: 'example-key',
   });
-  const upload = new URL(storage.uploadUrl('mio/staging/example', 123));
+  const upload = new URL(storage.uploadUrl('mio/raw/example/attempt', 123));
   expect(upload.protocol).toBe('https:');
-  expect(upload.searchParams.get('q-header-list')).toBe('content-length;host');
+  expect(upload.searchParams.get('q-header-list')).toBe(
+    'content-length;host;x-cos-acl;x-cos-forbid-overwrite',
+  );
   expect(upload.searchParams.get('q-sign-time')).toMatch(/^\d+;\d+$/);
   const download = new URL(storage.downloadUrl('mio/raw/example/attempt'));
   expect(download.protocol).toBe('https:');
@@ -115,10 +117,12 @@ it('uses the official SDK to bind PUT length and host and signs a private attach
   expect(download.searchParams.get('q-signature')).toBeTruthy();
   const playback = new URL(storage.audioPlaybackUrl!('mio/raw/example/attempt', 'audio/mpeg'));
   expect(playback.pathname).toBe(download.pathname);
+  expect(playback.searchParams.get('response-cache-control')).toBe('private, max-age=300');
   expect(playback.searchParams.get('response-content-disposition')).toBe('inline');
   expect(playback.searchParams.get('response-content-type')).toBe('audio/mpeg');
   expect(playback.searchParams.get('q-signature')).toBeTruthy();
   const original = new URL(storage.originalUrl!('mio/raw/example/attempt', 'video/mp4'));
+  expect(original.searchParams.get('response-cache-control')).toBe('private, max-age=300');
   expect(original.searchParams.get('response-content-disposition')).toBe('inline');
   expect(original.searchParams.get('response-content-type')).toBe('video/mp4');
   const named = new URL(storage.downloadUrl('mio/raw/example/attempt', '星空猫咪_20261128_1.png'));
@@ -145,6 +149,7 @@ it('signs a private HLS segment GET for inline MPEG-TS using the official SDK', 
   const playback = new URL(storage.hlsSegmentUrl!(key, 1014));
   expect(playback.protocol).toBe('https:');
   expect(playback.pathname).toBe('/' + key);
+  expect(playback.searchParams.get('response-cache-control')).toBe('private, max-age=300');
   expect(playback.searchParams.get('response-content-disposition')).toBe('inline');
   expect(playback.searchParams.get('response-content-type')).toBe('video/mp2t');
   expect(playback.searchParams.get('x-cos-security-token')).toBe('synthetic+token=/&%#?');
@@ -967,7 +972,7 @@ it('signs a separate600-second supplier GET without attachment and preserves ses
   }
 });
 
-it('signs the required private ACL for audio staging and applies it to audio copies and output PUTs', async () => {
+it('signs private non-overwrite direct PUT headers for all uploads and applies private ACL to copies and audio outputs', async () => {
   const storage = createCosStorage({
     databaseURL: 'postgresql://example.invalid/media',
     bucket: 'mio-test-1234567890',
@@ -983,12 +988,9 @@ it('signs the required private ACL for audio staging and applies it to audio cop
   const copy = vi.spyOn(COS.prototype, 'request').mockResolvedValue({});
   const signal = AbortSignal.timeout(3000);
   try {
-    const plain = new URL(storage.uploadUrl('mio/staging/known', bytes.length));
-    const privateUrl = new URL(storage.uploadUrl('mio/staging/known', bytes.length, 'private'));
-    expect(plain.searchParams.get('q-header-list')).toBe('content-length;host');
-    expect(privateUrl.searchParams.get('q-header-list')).toBe('content-length;host;x-cos-acl');
-    expect(privateUrl.searchParams.get('q-signature')).not.toBe(
-      plain.searchParams.get('q-signature'),
+    const directUrl = new URL(storage.uploadUrl('mio/raw/known/attempt', bytes.length));
+    expect(directUrl.searchParams.get('q-header-list')).toBe(
+      'content-length;host;x-cos-acl;x-cos-forbid-overwrite',
     );
     await storage.copy('mio/staging/known', 'mio/raw/known/copy', '"audio"', 'private', { signal });
     expect(copy).toHaveBeenCalledExactlyOnceWith(
@@ -1062,10 +1064,10 @@ it('narrows the ACL only after identity checks and leaves an already-private obj
   }
 });
 
-it('returns the private upload header and conditionally publishes audio from only the owned staging key', async () => {
+it('returns private write-once upload headers for all types and completes with a single HEAD and no copy', async () => {
   const id = randomUUID();
   const actor = { userId: 'audio-owner', sessionId: 'audio-session' };
-  const key = `mio/staging/${id}`;
+  const key = `mio/raw/${id}/${randomUUID()}`;
   const row = {
     id,
     state: 'pending',
@@ -1076,13 +1078,14 @@ it('returns the private upload header and conditionally publishes audio from onl
     size_bytes: '12',
     created_at: new Date(),
   };
+  const rememberObject = vi.fn(async () => {});
   const store = {
     accountClosed: async () => false,
-    rememberObject: async () => {},
+    rememberObject,
     create: async (created: string, owner: string, filename: string) => ({
       ...row,
       id: created,
-      staging_key: `mio/staging/${created}`,
+      staging_key: `mio/raw/${created}/${randomUUID()}`,
       owner_id: owner,
       filename,
     }),
@@ -1098,6 +1101,7 @@ it('returns the private upload header and conditionally publishes audio from onl
     close: async () => {},
   } as unknown as AssetStore;
   const uploadUrl = vi.fn(() => 'https://example.invalid/upload');
+  const head = vi.fn(async () => ({ size: 12, etag: '"frozen"' }));
   const ensureAudioPrivate = vi.fn<NonNullable<AssetObjectStore['ensureAudioPrivate']>>(
     async () => {},
   );
@@ -1105,35 +1109,39 @@ it('returns the private upload header and conditionally publishes audio from onl
   const service = createAssetService(store, {
     uploadUrl,
     downloadUrl: () => 'https://example.invalid/download',
-    head: async () => ({ size: 12, etag: '"frozen"' }),
+    head,
     ensureAudioPrivate,
     copy,
     delete: async () => {},
   });
   try {
     const receipt = await service.create(actor, 'sample.wav', 'audio/wav', 12);
-    expect(receipt.uploadHeaders).toEqual({ 'x-cos-acl': 'private' });
-    expect(uploadUrl).toHaveBeenCalledWith(`mio/staging/${receipt.assetId}`, 12, 'private');
+    expect(receipt.uploadHeaders).toEqual({
+      'x-cos-acl': 'private',
+      'x-cos-forbid-overwrite': 'true',
+    });
+    expect(uploadUrl).toHaveBeenCalledWith(
+      expect.stringMatching(new RegExp(`^mio/raw/${receipt.assetId}/[a-f0-9-]{36}$`)),
+      12,
+    );
     const image = await service.create(actor, 'image.png', 'image/png', 12);
-    expect(image.uploadHeaders).toBeUndefined();
-    expect(uploadUrl).toHaveBeenCalledWith(`mio/staging/${image.assetId}`, 12);
-    row.staging_key = `mio/staging/${randomUUID()}`;
+    expect(image.uploadHeaders).toEqual({
+      'x-cos-acl': 'private',
+      'x-cos-forbid-overwrite': 'true',
+    });
+    expect(uploadUrl).toHaveBeenCalledWith(
+      expect.stringMatching(new RegExp(`^mio/raw/${image.assetId}/[a-f0-9-]{36}$`)),
+      12,
+    );
+    row.staging_key = `mio/raw/${randomUUID()}/${randomUUID()}`;
     await expect(service.complete(actor, id)).rejects.toMatchObject({ code: 'ASSET_UNAVAILABLE' });
-    expect(ensureAudioPrivate).not.toHaveBeenCalled();
+    expect(head).not.toHaveBeenCalled();
     row.staging_key = key;
     expect((await service.complete(actor, id)).status).toBe('ready');
-    expect(ensureAudioPrivate).toHaveBeenCalledExactlyOnceWith(
-      key,
-      { sizeBytes: 12, etag: '"frozen"' },
-      expect.any(AbortSignal),
-    );
-    expect(copy).toHaveBeenCalledExactlyOnceWith(
-      key,
-      expect.stringMatching(new RegExp(`^mio/raw/${id}/[a-f0-9-]{36}$`)),
-      '"frozen"',
-      'private',
-      { signal: ensureAudioPrivate.mock.calls[0]?.[2] },
-    );
+    expect(head).toHaveBeenCalledExactlyOnceWith(key, expect.any(AbortSignal));
+    expect(ensureAudioPrivate).not.toHaveBeenCalled();
+    expect(copy).not.toHaveBeenCalled();
+    expect(rememberObject).not.toHaveBeenCalled();
   } finally {
     await service.close();
   }
@@ -1144,6 +1152,7 @@ it('signs only static avatar types inline for 300 seconds with the supplied priv
   for (const contentType of ['image/jpeg', 'image/png', 'image/webp']) {
     const url = new URL(storage.avatarInlineUrl!('mio/raw/example/avatar', contentType));
     expect(url.protocol).toBe('https:');
+    expect(url.searchParams.get('response-cache-control')).toBe('private, max-age=300');
     expect(url.searchParams.get('response-content-disposition')).toBe('inline');
     expect(url.searchParams.get('response-content-type')).toBe(contentType);
     expect(url.searchParams.get('x-cos-security-token')).toBe('synthetic+avatar=/&%#?');

@@ -44,6 +44,7 @@ export interface MediaAttempt {
   phase: MediaPhase;
   startedAt: number;
   failedAt?: number;
+  planRevision?: string;
   steps: Record<string, MediaStepCheckpoint>;
   inputs: Record<string, MediaDigest>;
   uploads: Record<string, MediaUploadCheckpoint>;
@@ -63,6 +64,11 @@ function canonical(value: unknown): string {
 }
 export function mediaIdentity(value: unknown): string {
   return sha256Utf8(canonical(value));
+}
+export function mediaPlanRevision(command: MediaCommand): string | undefined {
+  if (command.operation === 'video.derivatives' && command.parameters.profile === 'ordinary')
+    return 'derivatives-ordinary-remux-v1';
+  return undefined;
 }
 
 /** Shares the owning Journal's lock and connection; never opens another SQLite handle. */
@@ -133,10 +139,12 @@ export class MediaJournal {
         .get(command.jobId, command.attempt)
     )
       throw new Error('ATTEMPT_CONFLICT');
+    const planRevision = mediaPlanRevision(command);
     const attempt: MediaAttempt = {
       command,
       phase: 'received',
       startedAt: epochMs(),
+      ...(planRevision ? { planRevision } : {}),
       steps: {},
       inputs: {},
       uploads: {},

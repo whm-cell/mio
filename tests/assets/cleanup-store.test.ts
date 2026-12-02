@@ -123,3 +123,35 @@ it('upgrades the historical cleanup index without changing assets and preserves 
   expect(await indexes()).toEqual(first);
   expect((await pool.query('SELECT * FROM mio_assets WHERE id=$1', [id])).rows).toEqual(before);
 });
+
+it('never selects ready or GC-claimed direct-to-raw objects while still selecting expired unfinished direct uploads', async () => {
+  const { pool, store } = await fixture();
+  const readyDirect = randomUUID();
+  const gcClaimed = randomUUID();
+  const pendingDirect = randomUUID();
+  const readyKey = `mio/raw/${readyDirect}/${randomUUID()}`;
+  const gcKey = `mio/raw/${gcClaimed}/${randomUUID()}`;
+  const pendingKey = `mio/raw/${pendingDirect}/${randomUUID()}`;
+  await pool.query(
+    `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at,staging_deleted_at)
+     VALUES($1,'owner','ready.png','image/png',1,$4,$4,'ready',statement_timestamp()-interval '1 day',NULL),
+           ($2,'owner','claimed.png','image/png',1,$5,$5,'expired',statement_timestamp()-interval '1 day',NULL),
+           ($3,'owner','pending.png','image/png',1,$6,NULL,'pending',statement_timestamp()-interval '1 day',NULL)`,
+    [readyDirect, gcClaimed, pendingDirect, readyKey, gcKey, pendingKey],
+  );
+  const due = await store.expiredStaging();
+  expect(
+    due.map((row) => ({ id: row.id, staging_key: row.staging_key, raw_key: row.raw_key })),
+  ).toEqual([{ id: pendingDirect, staging_key: pendingKey, raw_key: null }]);
+  await store.stagingDeleted(readyDirect, readyKey);
+  expect(
+    (
+      await pool.query<{ staging_deleted_at: Date | null }>(
+        'SELECT staging_deleted_at FROM mio_assets WHERE id=$1',
+        [readyDirect],
+      )
+    ).rows[0]!.staging_deleted_at,
+  ).toBeNull();
+  await store.stagingDeleted(pendingDirect, pendingKey);
+  expect(await store.expiredStaging()).toEqual([]);
+});

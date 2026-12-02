@@ -28,7 +28,9 @@ import type {
 } from './model.ts';
 import type { MediaStore } from './store.ts';
 import { mediaDispatch } from './dispatch.ts';
-import { mediaHls } from './hls.ts';
+import { createHlsPlaylistCache, mediaHls } from './hls.ts';
+
+const MANIFEST_HEAD_CONCURRENCY = 8;
 
 export function createMediaService(
   store: MediaStore,
@@ -45,6 +47,7 @@ export function createMediaService(
   let closing: Promise<void> | undefined;
   const stop = new AbortController();
   const active = new Set<Promise<unknown>>();
+  const hlsCache = createHlsPlaylistCache(256);
   const admit = <T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> => {
     if (stopping)
       return Promise.reject(new MediaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_UNAVAILABLE'));
@@ -249,6 +252,7 @@ export function createMediaService(
           id,
           assetId,
           signal,
+          hlsCache,
         );
       });
     },
@@ -334,15 +338,43 @@ async function verifyMediaManifest(
   ) {
     throw new MediaError(HTTP_STATUS.CONFLICT, 'MEDIA_MANIFEST_MISMATCH');
   }
-  // Sequential HEADs keep memory, socket use and shutdown work bounded even at 4096 entries.
+  const prefix = mediaObjectPrefix(job.id, job.attempt_id);
   for (const file of manifest.files) {
-    signal.throwIfAborted();
-    if (file.key === object.key || !file.key.startsWith(mediaObjectPrefix(job.id, job.attempt_id)))
+    if (file.key === object.key || !file.key.startsWith(prefix))
       throw new MediaError(HTTP_STATUS.CONFLICT, 'MEDIA_MANIFEST_MISMATCH');
-    const head = await waitForObjectHead(() => objects.head(file.key, signal), signal);
+  }
+  if (manifest.files.length > 0) {
+    // Bounded concurrency keeps sockets and shutdown work capped even at 4096 entries.
+    const controller = new AbortController();
+    const combined = AbortSignal.any([signal, controller.signal]);
+    let next = 0;
+    let firstError: unknown;
+    const worker = async () => {
+      while (!combined.aborted) {
+        const index = next++;
+        if (index >= manifest.files.length) return;
+        const file = manifest.files[index]!;
+        try {
+          const head = await waitForObjectHead(() => objects.head(file.key, combined), combined);
+          combined.throwIfAborted();
+          if (
+            head.size !== file.sizeBytes ||
+            head.etag !== file.etag ||
+            head.sha256 !== file.sha256
+          )
+            throw new MediaError(HTTP_STATUS.CONFLICT, 'MEDIA_FILE_MISMATCH');
+        } catch (error) {
+          if (firstError === undefined) firstError = error;
+          controller.abort();
+          return;
+        }
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(MANIFEST_HEAD_CONCURRENCY, manifest.files.length) }, worker),
+    );
     signal.throwIfAborted();
-    if (head.size !== file.sizeBytes || head.etag !== file.etag || head.sha256 !== file.sha256)
-      throw new MediaError(HTTP_STATUS.CONFLICT, 'MEDIA_FILE_MISMATCH');
+    if (firstError !== undefined) throw firstError;
   }
   return manifest;
 }

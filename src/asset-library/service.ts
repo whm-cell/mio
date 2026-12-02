@@ -22,8 +22,9 @@ export function createAssetLibraryService(
   objects: AssetObjectStore,
   hlsEnabled: boolean,
   expireRecycleBatches = false,
+  onVideoReady?: () => void,
 ) {
-  const uploads = createPersonalUploads(store.uploads, objects);
+  const uploads = createPersonalUploads(store.uploads, objects, onVideoReady);
   const expiry = expireRecycleBatches ? startRecycleExpiry(store.recycle) : undefined;
   function preview(
     asset: ResolvableAsset,

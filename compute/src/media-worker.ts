@@ -22,7 +22,7 @@ import type {
 import type { ObjectStore } from './adapters/cos.ts';
 import type { Journal } from './adapters/journal.ts';
 import { isJournalFailure } from './adapters/journal.ts';
-import { mediaIdentity } from './adapters/media-journal.ts';
+import { mediaIdentity, mediaPlanRevision } from './adapters/media-journal.ts';
 import type { MediaAttempt, MediaJournal, MediaPhase } from './adapters/media-journal.ts';
 import { MediaFiles } from './adapters/media-files.ts';
 import { MediaProcessAdapter, mediaProcessGone } from './adapters/media-process.ts';
@@ -433,7 +433,12 @@ export class MediaWorker {
         return;
       }
       const files = new MediaFiles(this.#directory, attempt.command.attemptId);
-      if (attempt.phase === 'received') await this.#reuseCheckpoints(attempt, files, signal);
+      if (attempt.phase === 'received') {
+        const planRevision = mediaPlanRevision(attempt.command);
+        if (planRevision !== undefined) attempt.planRevision = planRevision;
+        else delete attempt.planRevision;
+        await this.#reuseCheckpoints(attempt, files, signal);
+      }
       attempt.phase = 'downloading';
       this.#journal.save(attempt);
       this.#phase(attempt.command.attemptId, 'downloading');
@@ -508,6 +513,7 @@ export class MediaWorker {
       attempt.inputs[name] = digest;
       this.#journal.save(attempt);
     }
+    if ((prior.planRevision ?? null) !== (attempt.planRevision ?? null)) return;
     for (const [id, checkpoint] of Object.entries(prior.steps)) {
       if (checkpoint.state !== 'complete' || !checkpoint.result) continue;
       for (const [name, digest] of Object.entries(checkpoint.outputs))

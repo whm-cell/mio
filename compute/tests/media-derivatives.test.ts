@@ -214,7 +214,7 @@ describe('video.derivatives through the safe FFmpeg process adapter', () => {
   it.each([false, true])(
     'packages a small ordinary source at its actual size (audio = %s)',
     async (audio) => {
-      const { command, context, files, executed } = setup(
+      const { command, context, files, executed, journal } = setup(
         'ordinary',
         '160x90',
         6.3,
@@ -246,8 +246,17 @@ describe('video.derivatives through the safe FFmpeg process adapter', () => {
         expect(streams.some((stream) => stream.codec_name === 'aac')).toBe(audio);
       }
       const steps = [...executed];
+      expect(steps.some((id) => id.startsWith('decode-'))).toBe(false);
       expect(await executeDerivatives(command, context())).toEqual(result);
       expect(executed).toEqual(steps);
+      const previewStep = journal.media.get(command.attemptId)?.steps['derivatives-preview'];
+      const hlsStep = journal.media.get(command.attemptId)?.steps['derivatives-hls-ordinary'];
+      expect(previewStep?.step.args).toContain('libx264');
+      expect(previewStep?.step.args).toContain('-force_key_frames');
+      expect(hlsStep?.step.args).toContain('@file:preview.mp4');
+      expect(hlsStep?.step.args).toContain('-c');
+      expect(hlsStep?.step.args).toContain('copy');
+      expect(hlsStep?.step.args).not.toContain('libx264');
     },
     60000,
   );

@@ -8,6 +8,8 @@ import { HLS_PLAYLIST_CONTENT_TYPE } from '../compute/media/hls.ts';
 import { isValidImageAssetObjectKey } from '../generations/image/contracts.ts';
 import {
   AssetError,
+  DIRECT_UPLOAD_HEADERS,
+  isUploadRawKey,
   MAX_ASSET_BYTES,
   MAX_VISION_SOURCE_BYTES,
   MAX_MATERIAL_SOURCE_BYTES,
@@ -58,8 +60,12 @@ function statusCode(error: unknown): number | undefined {
   return typeof error.statusCode === 'number' ? error.statusCode : undefined;
 }
 
-/** Serial cleanup bounds each pass and deletes only stored, expired staging keys. */
-export function createAssetService(store: AssetStore, objects: AssetObjectStore) {
+/** Serial cleanup bounds each pass and deletes only stored, expired upload keys. */
+export function createAssetService(
+  store: AssetStore,
+  objects: AssetObjectStore,
+  onVideoReady?: () => void,
+) {
   const present = async (
     row: AssetRow,
   ): Promise<
@@ -228,7 +234,10 @@ export function createAssetService(store: AssetStore, objects: AssetObjectStore)
             /^(?:[0-9]|1[0-5])$/.test(parts[4]!) &&
             parts[5]!.endsWith('.media') &&
             isUuidV4(parts[5]!.slice(0, -6));
-          if (row.staging_key !== `mio/staging/${row.id}` && !retiredVideo) {
+          const directUpload = row.raw_key === null && isUploadRawKey(row.id, row.staging_key);
+          const legacyStaging =
+            row.staging_key === `mio/staging/${row.id}` && row.raw_key !== row.staging_key;
+          if (!directUpload && !legacyStaging && !retiredVideo) {
             log.error('ASSET_STAGING_KEY_INVALID');
             continue;
           }
@@ -295,19 +304,15 @@ export function createAssetService(store: AssetStore, objects: AssetObjectStore)
           throw new AssetError(HTTP_STATUS.BAD_REQUEST, 'ASSET_INPUT_INVALID');
         const id = createId();
         const row = await store.create(id, actor.userId, filename, contentType, size);
-        if (row.staging_key !== `mio/staging/${id}`)
+        if (!isUploadRawKey(id, row.staging_key))
           throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
         if (stop.signal.aborted)
           throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
-        const audio = playableAudio.has(contentType.toLowerCase());
-        const stagingKey = `mio/staging/${id}`;
         return {
           assetId: id,
-          uploadUrl: audio
-            ? objects.uploadUrl(stagingKey, size, 'private')
-            : objects.uploadUrl(stagingKey, size),
+          uploadUrl: objects.uploadUrl(row.staging_key, size),
           expiresIn: 300,
-          ...(audio ? { uploadHeaders: { 'x-cos-acl': 'private' as const } } : {}),
+          uploadHeaders: { ...DIRECT_UPLOAD_HEADERS },
         };
       });
     },
@@ -414,19 +419,22 @@ export function createAssetService(store: AssetStore, objects: AssetObjectStore)
             throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_INPUT_INVALID');
           if (row.state === 'expired' || row.upload_expired)
             throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_EXPIRED');
-          const stagingKey = `mio/staging/${id}`;
-          if (row.staging_key !== stagingKey)
+          const objectKey = row.staging_key;
+          if (!isUploadRawKey(id, objectKey))
             throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
           let head: { size: number; etag: string };
           try {
-            head = await waitObject(() => objects.head(stagingKey));
+            head = await waitObject(() => objects.head(objectKey, stop.signal));
           } catch (error) {
+            if (error instanceof AssetError) throw error;
             if (statusCode(error) === 404)
               throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_UPLOAD_NOT_FOUND');
             throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
           }
           if (head.size !== Number(row.size_bytes) || head.size > MAX_ASSET_BYTES)
             throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SIZE_MISMATCH');
+          if (!head.etag || head.etag.length > 256 || /[\x00-\x1f\x7f]/.test(head.etag))
+            throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
           if (row.source_etag && row.source_etag !== head.etag)
             throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
           const lease = createId();
@@ -440,36 +448,19 @@ export function createAssetService(store: AssetStore, objects: AssetObjectStore)
               throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
             throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_BUSY');
           }
-          if (claimed.staging_key !== stagingKey) {
+          if (claimed.staging_key !== objectKey) {
             await store.release(id, lease).catch(() => {});
             throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
           }
-          const rawKey = `mio/raw/${id}/${createId()}`;
-          await store.rememberObject(actor.userId, rawKey);
-          try {
-            const acl = playableAudio.has(claimed.content_type.toLowerCase())
-              ? 'private'
-              : undefined;
-            if (acl) {
-              const ensurePrivate = objects.ensureAudioPrivate;
-              if (!ensurePrivate)
-                throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
-              await waitObject(() =>
-                ensurePrivate(stagingKey, { sizeBytes: head.size, etag: head.etag }, stop.signal),
-              );
-            }
-            await waitObject(() =>
-              objects.copy(stagingKey, rawKey, head.etag, acl, { signal: stop.signal }),
-            );
-            stop.signal.throwIfAborted();
-          } catch (error) {
+          if (stop.signal.aborted) {
             await store.release(id, lease).catch(() => {});
-            if (statusCode(error) === 412)
-              throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
-            throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
+            throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
           }
-          const saved = await store.commit(id, actor.userId, lease, rawKey);
-          if (saved) return present(saved);
+          const saved = await store.commit(id, actor.userId, lease, objectKey);
+          if (saved) {
+            if (saved.content_type.toLowerCase().startsWith('video/')) onVideoReady?.();
+            return present(saved);
+          }
           row = await store.owned(id, actor.userId);
           if (row.state === 'ready') return present(row);
           throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_FINALIZE_SUPERSEDED');

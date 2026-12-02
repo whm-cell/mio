@@ -319,6 +319,7 @@ export async function inspectGenerationCutover(
           'content-length': String(bytes.length),
           'content-type': 'image/png',
           'content-md5': createHash('md5').update(bytes).digest('base64'),
+          'x-cos-acl': 'private',
           'x-cos-forbid-overwrite': 'true',
           'x-cos-meta-sha256': sha256,
         },

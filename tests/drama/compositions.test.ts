@@ -308,6 +308,32 @@ async function probeFor(assetId: string, offset = 0) {
   );
 }
 
+/** Settle the immediate automatic video.derivatives job so mock-worker tests do not exhaust owner quota. */
+async function settleAutoDerivative(assetId: string) {
+  const command = await vi.waitFor(
+    () => {
+      const match = f.mediaCommands.find(
+        ({ operation, inputs }) =>
+          operation === 'video.derivatives' && inputs[0]?.assetId === assetId,
+      );
+      expect(match).toBeDefined();
+      return match!;
+    },
+    { timeout: 5000 },
+  );
+  await f.receiveMedia({
+    version: MEDIA_VERSION,
+    type: 'media.result',
+    messageId: randomUUID(),
+    commandId: command.messageId,
+    jobId: command.jobId,
+    attemptId: command.attemptId,
+    attempt: command.attempt,
+    state: 'cancelled',
+  });
+  await f.pool.query('DELETE FROM mio_asset_derivative_intents WHERE asset_id=$1', [assetId]);
+}
+
 async function copyProject(project: ProjectRow) {
   const operation = await json<{ id: string; projectId: string }>(
     await api(projectPath(project.id) + '/copies', {
@@ -572,6 +598,7 @@ it('exports exact direct and composition original bytes, preserving auto portrai
     'video/mp4',
     Buffer.from('wide audiovisual fixture'),
   );
+  await settleAutoDerivative(video);
   draft = await save(draft, {
     aspectRatio: '9:16',
     timeline: [
@@ -684,7 +711,7 @@ it('reuses a verified probe for a 4-second silent final video on a 15-second sho
   const bytes = Buffer.from('known private 4-second source through native transport fixture');
   const video = await f.uploadOriginal('无声定稿.mp4', 'video/mp4', bytes);
   // This source predates automatic derivative registration. The normal private probe path must fill its metadata.
-  await f.pool.query('DELETE FROM mio_asset_derivative_intents WHERE asset_id=$1', [video]);
+  await settleAutoDerivative(video);
   await final(firstShot, video, 'video');
   const direct = await json<Export>(await api(exportPath(episode.id), request()), 202);
   await publishMedia(await probeFor(video), silentVideo);
@@ -732,6 +759,7 @@ it('matches the selected soundtrack range when the picture lasts four seconds an
     'video/mp4',
     Buffer.from('4s picture with 2s audio source'),
   );
+  await settleAutoDerivative(video);
   let draft = await composition(episode.id);
   const visual = {
     kind: 'video' as const,
@@ -814,7 +842,7 @@ it('lets a new export explicitly recover from a failed probe while the original 
     'video/mp4',
     Buffer.from('stable retry fixture'),
   );
-  await f.pool.query('DELETE FROM mio_asset_derivative_intents WHERE asset_id=$1', [video]);
+  await settleAutoDerivative(video);
   await final(firstShot, video, 'video');
   const input = request();
   const first = await json<Export>(await api(exportPath(episode.id), input), 202);
@@ -856,7 +884,7 @@ it('isolates reconciling probes so later exports can progress and the old reques
       'video/mp4',
       Buffer.from('private reconciling source ' + index),
     );
-    await f.pool.query('DELETE FROM mio_asset_derivative_intents WHERE asset_id=$1', [video]);
+    await settleAutoDerivative(video);
     await final(firstShot, video, 'video');
     const input = request();
     const exportRow = await json<Export>(await api(exportPath(episode.id), input), 202);
@@ -892,7 +920,7 @@ it('rejects a storyboard export with a declared oversized video before starting 
   const { episode } = await scene();
   const firstShot = await shot(episode.id);
   const video = await f.uploadOriginal('越界原件.mp4', 'video/mp4', Buffer.from('size-only test'));
-  await f.pool.query('DELETE FROM mio_asset_derivative_intents WHERE asset_id=$1', [video]);
+  await settleAutoDerivative(video);
   const { rows } = await f.pool.query<{ key: string }>(
     'UPDATE mio_assets SET size_bytes=$2 WHERE id=$1 RETURNING raw_key AS key',
     [video, 129 * 1024 * 1024],

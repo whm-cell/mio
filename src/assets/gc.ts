@@ -413,7 +413,11 @@ function liveHolderConditions(tables: ReadonlySet<string>, audioSource: boolean)
           AND b.state='open' AND b.expires_at>statement_timestamp())))`,
     `h.holder_type='asset' AND h.holder_id=a.id::text AND a.asset_kind='original'
       AND a.source_etag IS NOT NULL AND (
-        a.staging_key='mio/staging/'||a.id::text
+        (
+          a.staging_key='mio/staging/'||a.id::text
+          OR (a.staging_key=a.raw_key AND a.raw_key LIKE 'mio/raw/'||a.id::text||'/%'
+            AND a.expires_at>a.created_at)
+        )
         AND NOT EXISTS(SELECT 1 FROM mio_personal_uploads u WHERE u.asset_id=a.id)
         OR a.staging_key=a.raw_key AND a.raw_key='mio/raw/'||a.id::text||'/'||a.id::text
           AND a.content_type='image/webp' AND a.filename ~ '^avatar-[0-9a-f-]{36}\\.webp$'

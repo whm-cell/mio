@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import sharp from 'sharp';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { startAssetDerivatives } from '../../src/assets/derivatives.ts';
 import { createAssetLibraryStore } from '../../src/asset-library/store.ts';
@@ -13,6 +12,7 @@ import type {
 import { uploadSamples, uploadsFixture } from './uploads-fixture.ts';
 
 const MAX_BYTES = 20_971_520;
+const DIRECT_HEADERS = { 'x-cos-acl': 'private', 'x-cos-forbid-overwrite': 'true' };
 type Fixture = Awaited<ReturnType<typeof uploadsFixture>>;
 type Sample = Awaited<ReturnType<typeof uploadSamples>>[number];
 interface Receipt {
@@ -25,6 +25,8 @@ interface Completed {
   status: 'completed';
   item: LibraryItem;
 }
+
+const keyOf = (receipt: Receipt) => new URL(receipt.uploadUrl).pathname.slice(1);
 
 async function success<T>(response: Promise<Response>, status = 200): Promise<T> {
   const result = await response;
@@ -65,7 +67,7 @@ async function stage(
   size = file.bytes.byteLength,
 ) {
   const receipt = (await create(f, [description(file, size)], targetFolderId))[0]!;
-  f.stage(receipt.assetId, file.bytes, file.contentType, { size });
+  f.stage(receipt, file.bytes, file.contentType, { size });
   return receipt;
 }
 const complete = (f: Fixture, id: string) => f.personalCall(`/uploads/${id}/complete`, {});
@@ -83,7 +85,7 @@ async function recycleFolder(f: Fixture, value: Folder) {
   );
 }
 
-it('U01: preserves all five suffixes and batch order, signs private direct PUTs, and publishes exactly one item each', async () => {
+it('U01: preserves all five suffixes and batch order, signs private write-once direct PUTs, and completes with a single HEAD', async () => {
   const f = await uploadsFixture();
   const target = await folder(f, '上传目录');
   const files = await uploadSamples();
@@ -102,16 +104,14 @@ it('U01: preserves all five suffixes and batch order, signs private direct PUTs,
     const file = files[index]!;
     expect(receipt.assetId).toMatch(/^[0-9a-f-]{36}$/);
     expect(receipt.expiresIn).toBe(300);
+    const objectKey = keyOf(receipt);
+    expect(objectKey).toMatch(new RegExp(`^mio/raw/${receipt.assetId}/[0-9a-f-]{36}$`));
     expect(receipt.uploadUrl).toBe(
-      `https://cos.invalid/mio/staging/${receipt.assetId}?size=${file.bytes.byteLength}`,
+      `https://cos.invalid/${objectKey}?size=${file.bytes.byteLength}`,
     );
-    const signing = f.objects.uploadUrl.mock.calls[index]!;
-    expect(signing.slice(0, 2)).toEqual([`mio/staging/${receipt.assetId}`, file.bytes.byteLength]);
-    if (file.contentType === 'audio/mpeg') {
-      expect(signing[2]).toBe('private');
-      expect(receipt.uploadHeaders).toEqual({ 'x-cos-acl': 'private' });
-    }
-    f.stage(receipt.assetId, file.bytes, file.contentType);
+    expect(f.objects.uploadUrl.mock.calls[index]).toEqual([objectKey, file.bytes.byteLength]);
+    expect(receipt.uploadHeaders).toEqual(DIRECT_HEADERS);
+    f.stage(receipt, file.bytes, file.contentType);
     const result = await success<Completed>(complete(f, receipt.assetId));
     expect(result.status).toBe('completed');
     expect(result.item).toEqual({
@@ -126,8 +126,13 @@ it('U01: preserves all five suffixes and batch order, signs private direct PUTs,
     expect(
       (
         await f.pool.query(
-          `SELECT a.state,a.content_type,a.size_bytes,a.staging_key,a.raw_key,u.state AS upload_state,
-        u.library_item_id FROM mio_assets a JOIN mio_personal_uploads u ON u.asset_id=a.id WHERE a.id=$1`,
+          `SELECT a.state,a.content_type,a.size_bytes,a.staging_key,a.raw_key,a.source_etag,
+        a.staging_deleted_at IS NOT NULL AS staging_done,u.state AS upload_state,
+        u.library_item_id,i.width,i.height
+        FROM mio_assets a
+        JOIN mio_personal_uploads u ON u.asset_id=a.id
+        JOIN mio_personal_items i ON i.id=u.library_item_id
+        WHERE a.id=$1`,
           [receipt.assetId],
         )
       ).rows,
@@ -136,32 +141,26 @@ it('U01: preserves all five suffixes and batch order, signs private direct PUTs,
         state: 'ready',
         content_type: file.contentType,
         size_bytes: String(file.bytes.byteLength),
-        staging_key: `mio/staging/${receipt.assetId}`,
-        raw_key: expect.stringMatching(new RegExp(`^mio/raw/${receipt.assetId}/[0-9a-f-]{36}$`)),
+        staging_key: objectKey,
+        raw_key: objectKey,
+        source_etag: `"direct-${receipt.assetId}"`,
+        staging_done: true,
         upload_state: 'completed',
         library_item_id: result.item.libraryItemId,
+        width: null,
+        height: null,
       },
     ]);
   }
   expect(new Set(completed.map((item) => item.libraryItemId)).size).toBe(5);
-  expect(f.objects.readImage).toHaveBeenCalledTimes(3);
-  expect(f.objects.readPrefix).toHaveBeenCalledTimes(2);
+  expect(f.objects.head).toHaveBeenCalledTimes(5);
+  expect(f.objects.readImage).not.toHaveBeenCalled();
+  expect(f.objects.readPrefix).not.toHaveBeenCalled();
   expect(f.objects.readMedia).not.toHaveBeenCalled();
   expect(f.objects.readAudio).not.toHaveBeenCalled();
-  expect(f.objects.ensureAudioPrivate).toHaveBeenCalledTimes(1);
-  const audioId = receipts[4]!.assetId;
-  expect(f.objects.ensureAudioPrivate).toHaveBeenCalledWith(
-    `mio/staging/${audioId}`,
-    { sizeBytes: files[4]!.bytes.byteLength, etag: `"staging-${audioId}"` },
-    expect.any(AbortSignal),
-  );
-  for (const [source, targetKey, etag, acl, options] of f.objects.copy.mock.calls) {
-    expect(source).toMatch(/^mio\/staging\/[0-9a-f-]{36}$/);
-    expect(targetKey).toMatch(/^mio\/raw\/[0-9a-f-]{36}\/[0-9a-f-]{36}$/);
-    expect(etag).toBe(`"staging-${source.split('/')[2]}"`);
-    expect(acl).toBe('private');
-    expect(options.signal).toBeInstanceOf(AbortSignal);
-  }
+  expect(f.objects.ensureAudioPrivate).not.toHaveBeenCalled();
+  expect(f.objects.copy).not.toHaveBeenCalled();
+  expect((await f.pool.query('SELECT * FROM mio_asset_gc_objects')).rows).toEqual([]);
   expect(
     (
       await f.pool.query(
@@ -271,20 +270,16 @@ it('U02: accepts 1 and exactly 20 MiB bytes, allows exactly 20 files and rejects
   ).rows[0]!;
   expect(deadline.valid).toBe(true);
   const max = receipts[1]!;
-  f.stage(max.assetId, mp4.bytes, mp4.contentType, { size: MAX_BYTES });
+  const maxKey = f.stage(max, mp4.bytes, mp4.contentType, { size: MAX_BYTES });
   expect(await success<Completed>(complete(f, max.assetId))).toMatchObject({
     status: 'completed',
     item: { mediaType: 'video' },
   });
-  expect(f.objects.readPrefix).toHaveBeenCalledExactlyOnceWith(
-    `mio/staging/${max.assetId}`,
-    `"staging-${max.assetId}"`,
-    MAX_BYTES,
-    4096,
-    expect.any(AbortSignal),
-  );
+  expect(f.objects.head).toHaveBeenCalledExactlyOnceWith(maxKey, expect.any(AbortSignal));
+  expect(f.objects.readPrefix).not.toHaveBeenCalled();
   expect(f.objects.readImage).not.toHaveBeenCalled();
   expect(f.objects.readMedia).not.toHaveBeenCalled();
+  expect(f.objects.copy).not.toHaveBeenCalled();
 });
 
 it('enforces upload auth, Origin, methods, body/query fields, and session recheck while DELETE needs no JSON body', async () => {
@@ -383,150 +378,47 @@ it('U07: validates missing, foreign and recycled target folders before issuing a
   expect((await f.pool.query('SELECT * FROM mio_personal_uploads')).rows).toEqual([]);
 });
 
-it('U03: checks HEAD real sizes before reading or copying and never rewrites the declared MIME', async () => {
+it('U03: checks HEAD existence, real size and frozen ETag without reading bytes or copying', async () => {
   const f = await uploadsFixture();
   const file = (await uploadSamples())[2]!;
   for (const size of [0, MAX_BYTES + 1, file.bytes.byteLength - 1, file.bytes.byteLength + 1]) {
     const receipt = await stage(f, file);
-    f.stage(receipt.assetId, file.bytes, file.contentType, { size });
+    f.stage(receipt, file.bytes, file.contentType, { size });
     await failure(complete(f, receipt.assetId), 409, 'ASSET_SIZE_MISMATCH');
   }
+  const missing = (await create(f, [description(file)]))[0]!;
+  await failure(complete(f, missing.assetId), 409, 'ASSET_UPLOAD_NOT_FOUND');
+
+  const changed = await stage(f, file);
+  await f.pool.query('UPDATE mio_assets SET source_etag=$2 WHERE id=$1', [
+    changed.assetId,
+    '"earlier-etag"',
+  ]);
+  await failure(complete(f, changed.assetId), 409, 'ASSET_SOURCE_CHANGED');
+
+  const precondition = await stage(f, file);
+  f.objects.head.mockRejectedValueOnce(Object.assign(new Error('changed'), { statusCode: 412 }));
+  await failure(complete(f, precondition.assetId), 409, 'ASSET_SOURCE_CHANGED');
+
   expect(f.objects.readImage).not.toHaveBeenCalled();
   expect(f.objects.readPrefix).not.toHaveBeenCalled();
+  expect(f.objects.readMedia).not.toHaveBeenCalled();
+  expect(f.objects.readAudio).not.toHaveBeenCalled();
+  expect(f.objects.ensureAudioPrivate).not.toHaveBeenCalled();
   expect(f.objects.copy).not.toHaveBeenCalled();
-  expect((await f.pool.query('SELECT content_type,state,raw_key FROM mio_assets')).rows).toEqual(
-    Array.from({ length: 4 }, () => ({
+  expect(
+    (await f.pool.query('SELECT content_type,state,raw_key FROM mio_assets ORDER BY created_at'))
+      .rows,
+  ).toEqual(
+    Array.from({ length: 7 }, () => ({
       content_type: 'image/png',
       state: 'pending',
       raw_key: null,
     })),
   );
   expect((await f.pool.query('SELECT * FROM mio_personal_items')).rows).toEqual([]);
-});
-
-it('U03: rejects forged image types and corrupt compressed pixels rather than accepting a valid header', async () => {
-  const f = await uploadsFixture();
-  const [jpg, , png] = await uploadSamples();
-  const corrupt = Buffer.from(png!.bytes);
-  const compressed = corrupt.indexOf('IDAT') + 4;
-  expect(compressed).toBeGreaterThan(4);
-  corrupt[compressed] = corrupt[compressed]! ^ 0xff;
-  expect((await sharp(corrupt).metadata()).format).toBe('png');
-  const cases = [
-    { ...png!, bytes: jpg!.bytes },
-    { ...jpg!, bytes: png!.bytes },
-    { ...png!, bytes: corrupt },
-    { ...jpg!, bytes: Buffer.from('not an image') },
-  ];
-  for (const file of cases) {
-    const receipt = await stage(f, file);
-    await failure(complete(f, receipt.assetId), 409, 'ASSET_INPUT_INVALID');
-  }
-  expect(f.objects.readImage).toHaveBeenCalledTimes(4);
-  expect(f.objects.readPrefix).not.toHaveBeenCalled();
-  expect(f.objects.copy).not.toHaveBeenCalled();
-  expect((await f.pool.query('SELECT * FROM mio_personal_items')).rows).toEqual([]);
   expect((await f.pool.query('SELECT * FROM mio_recycle_batches')).rows).toEqual([]);
 });
-
-it('U03: rejects forged MP4/MP3 magic and reads only a 4096-byte prefix, never full media', async () => {
-  const f = await uploadsFixture();
-  const files = await uploadSamples();
-  const mp4 = files[3]!;
-  const mp3 = files[4]!;
-  for (const file of [
-    { ...mp4, bytes: mp3.bytes },
-    { ...mp3, bytes: mp4.bytes },
-    { ...mp4, bytes: Buffer.from('000000086674797069736f6d', 'hex') },
-    { ...mp3, bytes: Buffer.from([0xff, 0x00, 0x90, 0x64]) },
-  ]) {
-    const receipt = await stage(f, file);
-    await failure(complete(f, receipt.assetId), 409, 'ASSET_INPUT_INVALID');
-  }
-  expect(f.objects.copy).not.toHaveBeenCalled();
-  const audio = { ...mp3, bytes: Buffer.from([0xff, 0xfb, 0x90, 0x64]) };
-  const accepted = await stage(f, audio, null, MAX_BYTES);
-  expect(await success<Completed>(complete(f, accepted.assetId))).toMatchObject({
-    status: 'completed',
-    item: { mediaType: 'audio' },
-  });
-  for (const [, , , limit] of f.objects.readPrefix.mock.calls) expect(limit).toBe(4096);
-  expect(f.objects.readImage).not.toHaveBeenCalled();
-  expect(f.objects.readMedia).not.toHaveBeenCalled();
-  expect(f.objects.readAudio).not.toHaveBeenCalled();
-});
-
-it.each([
-  {
-    filename: 'high-bit.mp4',
-    contentType: 'video/mp4' as const,
-    bytes: Buffer.from('00000018e6f4f9f069736f6d0000000069736f6d6d703432', 'hex'),
-  },
-  {
-    filename: 'high-bit.mp3',
-    contentType: 'audio/mpeg' as const,
-    bytes: Buffer.from('c9c4b30400000000000000000000', 'hex'),
-  },
-])('U03: rejects high-bit forged magic in $filename without publishing', async (file) => {
-  const f = await uploadsFixture();
-  const receipt = await stage(f, file);
-  // Mirror COS's strict subrange for a small object, retaining every magic byte.
-  f.objects.readPrefix.mockResolvedValueOnce(file.bytes.subarray(0, file.bytes.length - 1));
-  await failure(complete(f, receipt.assetId), 409, 'ASSET_INPUT_INVALID');
-  expect(f.objects.readPrefix).toHaveBeenCalledExactlyOnceWith(
-    `mio/staging/${receipt.assetId}`,
-    `"staging-${receipt.assetId}"`,
-    file.bytes.length,
-    4096,
-    expect.any(AbortSignal),
-  );
-  expect(f.objects.readImage).not.toHaveBeenCalled();
-  expect(f.objects.readMedia).not.toHaveBeenCalled();
-  expect(f.objects.readAudio).not.toHaveBeenCalled();
-  expect(f.objects.ensureAudioPrivate).not.toHaveBeenCalled();
-  expect(f.objects.copy).not.toHaveBeenCalled();
-  expect(
-    (
-      await f.pool.query('SELECT state,raw_key,content_type FROM mio_assets WHERE id=$1', [
-        receipt.assetId,
-      ])
-    ).rows,
-  ).toEqual([{ state: 'pending', raw_key: null, content_type: file.contentType }]);
-  expect(
-    (
-      await f.pool.query(
-        'SELECT state,library_item_id FROM mio_personal_uploads WHERE asset_id=$1',
-        [receipt.assetId],
-      )
-    ).rows,
-  ).toEqual([{ state: 'pending', library_item_id: null }]);
-  expect((await f.pool.query('SELECT * FROM mio_personal_items')).rows).toEqual([]);
-  expect(
-    (await f.pool.query('SELECT * FROM mio_asset_holders WHERE asset_id=$1', [receipt.assetId]))
-      .rows,
-  ).toEqual([]);
-  expect((await f.pool.query('SELECT * FROM mio_asset_derivative_intents')).rows).toEqual([]);
-  expect((await f.pool.query('SELECT * FROM mio_asset_history')).rows).toEqual([]);
-  expect([...f.stored.keys()]).toEqual([`mio/staging/${receipt.assetId}`]);
-});
-
-it.each(['readImage', 'readPrefix', 'copy'] as const)(
-  'U03: maps conditional %s source changes to a conflict without publishing',
-  async (operation) => {
-    const f = await uploadsFixture();
-    const files = await uploadSamples();
-    const receipt = await stage(f, files[operation === 'readImage' ? 0 : 3]!);
-    f.objects[operation].mockRejectedValueOnce(
-      Object.assign(new Error('changed'), { statusCode: 412 }),
-    );
-    await failure(complete(f, receipt.assetId), 409, 'ASSET_SOURCE_CHANGED');
-    expect(
-      (await f.pool.query('SELECT state,raw_key FROM mio_assets WHERE id=$1', [receipt.assetId]))
-        .rows,
-    ).toEqual([{ state: 'pending', raw_key: null }]);
-    expect((await f.pool.query('SELECT * FROM mio_personal_items')).rows).toEqual([]);
-  },
-);
 
 it('U04: repeated complete and later cancel preserve the same completed item with no extra object I/O or history', async () => {
   const f = await uploadsFixture();
@@ -535,8 +427,8 @@ it('U04: repeated complete and later cancel preserve the same completed item wit
   expect(await success<Completed>(complete(f, receipt.assetId))).toEqual(first);
   expect(await success<Completed>(cancel(f, receipt.assetId))).toEqual(first);
   expect(f.objects.head).toHaveBeenCalledTimes(1);
-  expect(f.objects.readImage).toHaveBeenCalledTimes(1);
-  expect(f.objects.copy).toHaveBeenCalledTimes(1);
+  expect(f.objects.readImage).not.toHaveBeenCalled();
+  expect(f.objects.copy).not.toHaveBeenCalled();
   expect(f.objects.delete).not.toHaveBeenCalled();
   expect((await f.pool.query('SELECT id FROM mio_personal_items')).rows).toEqual([
     { id: first.item.libraryItemId },
@@ -545,19 +437,59 @@ it('U04: repeated complete and later cancel preserve the same completed item wit
   expect((await f.pool.query('SELECT * FROM mio_recycle_batches')).rows).toEqual([]);
 });
 
-it('U04: completion wins a real race against cancel while copy holds publication locks', async () => {
+it('U04: cancel succeeds without blocking while complete awaits out-of-tx HEAD, and complete rejects afterwards', async () => {
   const f = await uploadsFixture();
   const receipt = await stage(f, (await uploadSamples())[2]!);
   const resume = Promise.withResolvers<void>();
-  const copy = f.objects.copy.getMockImplementation()!;
-  f.objects.copy.mockImplementationOnce(async (...args) => {
+  const head = f.objects.head.getMockImplementation()!;
+  f.objects.head.mockImplementationOnce(async (...args) => {
     await resume.promise;
-    return copy(...args);
+    return head(...args);
   });
   const completing = complete(f, receipt.assetId);
+  try {
+    await vi.waitFor(() => expect(f.objects.head).toHaveBeenCalledTimes(1), { timeout: 2000 });
+    // Out-of-tx HEAD must not hold lockAssetOwner, so cancel commits immediately.
+    expect(await success(cancel(f, receipt.assetId))).toEqual({
+      status: 'cancelled',
+      assetId: receipt.assetId,
+    });
+    resume.resolve();
+    await failure(completing, 409, 'ASSET_CANCELLED');
+    expect(
+      (await f.pool.query('SELECT state,library_item_id FROM mio_personal_uploads')).rows,
+    ).toEqual([{ state: 'cancelled', library_item_id: null }]);
+    expect((await f.pool.query('SELECT * FROM mio_personal_items')).rows).toEqual([]);
+    expect(f.objects.delete).not.toHaveBeenCalled();
+  } finally {
+    resume.resolve();
+    await Promise.allSettled([completing]);
+  }
+});
+
+it('U04: completion wins a queued race behind a binding-row barrier and cancel returns the completed item', async () => {
+  const f = await uploadsFixture();
+  const receipt = await stage(f, (await uploadSamples())[2]!);
+  const gate = await f.pool.connect();
+  let completing: Promise<Response> | undefined;
   let cancelling: Promise<Response> | undefined;
   try {
-    await vi.waitFor(() => expect(f.objects.copy).toHaveBeenCalledTimes(1), { timeout: 2000 });
+    await gate.query('BEGIN');
+    await gate.query('SELECT asset_id FROM mio_personal_uploads WHERE asset_id=$1 FOR UPDATE', [
+      receipt.assetId,
+    ]);
+    completing = complete(f, receipt.assetId);
+    await vi.waitFor(
+      async () => {
+        const blocked = await f.pool.query(
+          `SELECT 1 FROM pg_stat_activity a WHERE a.datname=current_database()
+          AND cardinality(pg_blocking_pids(a.pid))>0 AND a.query LIKE '%mio_personal_uploads%'
+          AND EXISTS(SELECT 1 FROM pg_locks l WHERE l.pid=a.pid AND l.relation='mio_personal_uploads'::regclass)`,
+        );
+        expect(blocked.rowCount).toBeGreaterThan(0);
+      },
+      { timeout: 2000 },
+    );
     cancelling = cancel(f, receipt.assetId);
     await vi.waitFor(
       async () => {
@@ -570,7 +502,7 @@ it('U04: completion wins a real race against cancel while copy holds publication
       },
       { timeout: 2000 },
     );
-    resume.resolve();
+    await gate.query('COMMIT');
     const first = await success<Completed>(completing);
     expect(await success<Completed>(cancelling)).toEqual(first);
     expect(
@@ -581,8 +513,12 @@ it('U04: completion wins a real race against cancel while copy holds publication
     ]);
     expect(f.objects.delete).not.toHaveBeenCalled();
   } finally {
-    resume.resolve();
-    await Promise.allSettled([completing, ...(cancelling ? [cancelling] : [])]);
+    await gate.query('ROLLBACK');
+    gate.release();
+    await Promise.allSettled([
+      ...(completing ? [completing] : []),
+      ...(cancelling ? [cancelling] : []),
+    ]);
   }
 });
 
@@ -632,7 +568,6 @@ it('U04: cancel wins a queued race behind a binding-row barrier and complete can
       (await f.pool.query('SELECT state,library_item_id FROM mio_personal_uploads')).rows,
     ).toEqual([{ state: 'cancelled', library_item_id: null }]);
     expect((await f.pool.query('SELECT * FROM mio_personal_items')).rows).toEqual([]);
-    expect(f.objects.head).not.toHaveBeenCalled();
     expect(f.objects.copy).not.toHaveBeenCalled();
     expect(f.objects.delete).not.toHaveBeenCalled();
   } finally {
@@ -675,7 +610,7 @@ it('U06: asynchronous derivative failure preserves ready, the downloadable origi
     ).rows,
   ).toEqual([{ state: 'active' }]);
   expect((await f.pool.query('SELECT * FROM mio_asset_history')).rows).toEqual([]);
-  expect(f.objects.copy).toHaveBeenCalledTimes(1);
+  expect(f.objects.copy).not.toHaveBeenCalled();
   expect(f.objects.delete).not.toHaveBeenCalled();
 });
 
@@ -694,14 +629,15 @@ it('U07: folder deletion after signing rejects complete with 409 and never silen
   ).toEqual([{ target_folder_id: target.folderId, state: 'pending', library_item_id: null }]);
 });
 
-it('U08: expired, failed and cancelled staging is cleaned without recycle rows or deleting completed originals', async () => {
+it('U08: expired, failed and cancelled direct uploads are cleaned without recycle rows or deleting completed originals', async () => {
   const f = await uploadsFixture();
   const png = (await uploadSamples())[2]!;
   const expired = await stage(f, png);
   const cancelled = await stage(f, png);
-  const failed = await stage(f, { ...png, bytes: Buffer.from('invalid png') });
+  const failed = await stage(f, png);
+  f.stage(failed, png.bytes, png.contentType, { size: png.bytes.byteLength + 1 });
   const ready = await stage(f, png);
-  await failure(complete(f, failed.assetId), 409, 'ASSET_INPUT_INVALID');
+  await failure(complete(f, failed.assetId), 409, 'ASSET_SIZE_MISMATCH');
   expect(await success(cancel(f, cancelled.assetId))).toEqual({
     status: 'cancelled',
     assetId: cancelled.assetId,
@@ -712,16 +648,16 @@ it('U08: expired, failed and cancelled staging is cleaned without recycle rows o
       ready.assetId,
     ])
   ).rows[0]!.raw_key;
+  expect(raw).toBe(keyOf(ready));
   await f.assets.cleanup();
   expect(f.objects.delete).not.toHaveBeenCalled();
   await f.pool.query("UPDATE mio_assets SET expires_at=clock_timestamp()-interval '1 second'");
   await failure(complete(f, expired.assetId), 409, 'ASSET_EXPIRED');
   await f.assets.cleanup();
-  const staging = [expired, cancelled, failed, ready]
-    .map((value) => `mio/staging/${value.assetId}`)
-    .sort();
-  expect(f.objects.delete.mock.calls.map(([key]) => key).sort()).toEqual(staging);
-  expect(staging.every((key) => !f.stored.has(key))).toBe(true);
+  const unfinished = [expired, cancelled, failed].map((value) => keyOf(value)).sort();
+  expect(f.objects.delete.mock.calls.map(([key]) => key).sort()).toEqual(unfinished);
+  expect(unfinished.every((key) => !f.stored.has(key))).toBe(true);
+  // Ready direct upload MUST NOT be deleted by staging cleanup.
   expect(f.stored.has(raw)).toBe(true);
   expect(await success<Completed>(complete(f, ready.assetId))).toEqual(completed);
   expect((await f.pool.query('SELECT id,state FROM mio_personal_items')).rows).toEqual([
@@ -739,9 +675,9 @@ it('U08: expired, failed and cancelled staging is cleaned without recycle rows o
   ).toBe(4);
 });
 
-it('does not let generic /assets/:id/complete bypass personal content verification or publish an unbound ready asset', async () => {
+it('does not let generic /assets/:id/complete publish an unbound personal upload', async () => {
   const f = await uploadsFixture();
-  const file = { ...(await uploadSamples())[2]!, bytes: Buffer.from('forged image') };
+  const file = (await uploadSamples())[2]!;
   const receipt = await stage(f, file);
   await failure(f.genericCall(`/${receipt.assetId}/complete`, {}), 409, 'ASSET_INPUT_INVALID');
   expect(f.objects.head).not.toHaveBeenCalled();
@@ -754,15 +690,15 @@ it('does not let generic /assets/:id/complete bypass personal content verificati
     (await f.pool.query('SELECT state,library_item_id FROM mio_personal_uploads')).rows,
   ).toEqual([{ state: 'pending', library_item_id: null }]);
   expect((await f.pool.query('SELECT * FROM mio_personal_items')).rows).toEqual([]);
-  await failure(complete(f, receipt.assetId), 409, 'ASSET_INPUT_INVALID');
 });
 
 it.each([false, true])(
-  'uses configured automatic derivatives=%s rather than existing compute tables',
+  'uses configured automatic derivatives=%s rather than existing compute tables and wakes derivatives on video',
   async (automaticDerivatives) => {
     const f = await uploadsFixture();
     const library = await createAssetLibraryStore(f.database.url, automaticDerivatives);
-    const uploads = createPersonalUploads(library.uploads, f.objects);
+    const onVideoReady = vi.fn();
+    const uploads = createPersonalUploads(library.uploads, f.objects, onVideoReady);
     onTestFinished(async () => {
       await uploads.close();
       await library.close();
@@ -774,7 +710,7 @@ it.each([false, true])(
         files: [description(video)],
       })
     ).items[0]!;
-    f.stage(receipt.assetId, video.bytes, video.contentType);
+    f.stage(receipt, video.bytes, video.contentType);
     const result = await uploads.complete(f.ownerId, receipt.assetId);
     expect(result).toMatchObject({ status: 'completed', item: { assetId: receipt.assetId } });
     expect(
@@ -789,5 +725,6 @@ it.each([false, true])(
     expect(intents).toEqual(
       automaticDerivatives ? [{ asset_id: receipt.assetId, profile: 'ordinary' }] : [],
     );
+    expect(onVideoReady).toHaveBeenCalledTimes(automaticDerivatives ? 1 : 0);
   },
 );

@@ -58,11 +58,11 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 输入：`{filename,contentType,size}`；文件名非空且 UTF-8 不超过 255 字节，contentType 是不带参数的 MIME，size 是 1 至 1073741824 的整数。MIME 类型按大小写不敏感语义分类及映射历史默认扩展名，保留既有存储和响应中的原始拼写，不改写资产元数据。
 
-成功：201 `{assetId,uploadUrl,expiresIn:300,uploadHeaders?}`。调用方以 PUT 直传对应长度的文件并发送 `uploadHeaders` 中的头。签名绑定 Content-Length 和 Host。MP3、WAV、M4A、FLAC 的受支持 MIME 另签入 `x-cos-acl: private`，通过 `uploadHeaders` 返回。丢弃或改变该头会导致签名验证失败。浏览器直传的 COS CORS 须允许调用方精确 Origin、PUT 和签发的请求头。地址到期后新建上传。
+成功：201 `{assetId,uploadUrl,expiresIn:300,uploadHeaders}`。调用方以 PUT 直传对应长度的文件至服务端签发的不可覆盖对象键 `mio/raw/<assetId>/<attemptId>` 并原样发送 `uploadHeaders`（固定为 `{"x-cos-acl":"private","x-cos-forbid-overwrite":"true"}`）。签名绑定 `content-length`、`host`、`x-cos-acl` 与 `x-cos-forbid-overwrite`；丢弃或改变任一请求头会导致签名验证失败。浏览器直传的 COS CORS 须允许调用方精确 Origin、PUT 和签发的请求头。地址到期后新建上传。
 
 错误：见共同约定。
 
-副作用：持久化本人待上传记录并生成临时对象键；只签名，不转发文件字节。
+副作用：持久化本人待上传记录并生成不可变最终对象键（存入 `mio_assets.staging_key`）；只签名，不转发文件字节。
 
 ## POST /api/v1/assets/{id}/complete
 
@@ -72,9 +72,9 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 成功：200 AssetView；已登记时重复调用返回同一原件，下载 URL 可重新签发。
 
-错误：404 ASSET_NOT_FOUND；409 ASSET_UPLOAD_NOT_FOUND/ASSET_SIZE_MISMATCH/ASSET_SOURCE_CHANGED/ASSET_BUSY/ASSET_EXPIRED/ASSET_FINALIZE_SUPERSEDED；个人库尚未完成的绑定返回 409 ASSET_INPUT_INVALID，必须使用个人库 complete，不能绕过内容核验；其余见共同约定。冲突可在明确原因后重试，源内容改变后应新建资产。
+错误：404 ASSET_NOT_FOUND；409 ASSET_UPLOAD_NOT_FOUND/ASSET_SIZE_MISMATCH/ASSET_SOURCE_CHANGED/ASSET_BUSY/ASSET_EXPIRED/ASSET_FINALIZE_SUPERSEDED；个人库尚未完成的绑定返回 409 ASSET_INPUT_INVALID，必须使用个人库 complete；其余见共同约定。冲突可在明确原因后重试，源内容改变后应新建资产。
 
-副作用：HEAD 核验长度及 ETag，持久冻结源标识并抢占，再按 ETag 条件复制和登记新的 raw 键。音频完成时核对本人原 staging 键和对象身份，为原 staging 和新 raw 明确使用 private ACL。PG 和 COS 分别提交，失败可能留下未登记的复制残留。成功的原件使用新 raw 键。计算已启用时，视频原件的 ready 登记与唯一 `(assetId, ordinary)` 派生意图同事务提交。后台使用持久的同一请求 ID 受理派生，经计算 outbox 投递。配额不足或暂时故障时保持 `pending`，容量恢复后继续；重复完成或重启不会重复创建派生任务。排队、失败及取消均保留已登记的原件和下载。计算产物直接登记 ready，无第二次自动派生。
+副作用：在数据库事务外对直传对象键执行单次 `HEAD` 核验对象存在、实际长度等于声明长度且 ETag 合法（不执行桶内复制、整读、前缀读或额外 ACL 往返），再通过抢占租约在短 PG 事务内冻结 `source_etag`、登记 `state='ready'`、`raw_key=staging_key` 与 `staging_deleted_at=now()`。计算已启用时，视频原件的 ready 登记与唯一 `(assetId, ordinary)` 派生意图同事务提交，并在提交后立即唤醒后台派生调度器（仍保留 5 秒周期兜底）。后台使用持久的同一请求 ID 受理派生，经计算 outbox 投递。配额不足或暂时故障时保持 `pending`，容量恢复后继续；重复完成或重启不会重复创建派生任务。排队、失败及取消均保留已登记的原件和下载。计算产物直接登记 ready，无第二次自动派生。
 
 ## GET /api/v1/assets/{id}
 
@@ -293,11 +293,11 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 输入：仅 `{targetFolderId?,files}`；目录省略/null 为虚拟根。`files` 为 1..20 项，每项仅 `{filename,contentType,size}`，不接受客户端临时键、对象键或 URL。名称遵守个人库命名规则并限制 UTF-8 不超过 255 字节；扩展名忽略大小写，仅 `.jpg/.jpeg` → `image/jpeg`、`.png` → `image/png`、`.mp4` → `video/mp4`、`.mp3` → `audio/mpeg`。标准 `contentType` 必填且严格匹配，不接受大小写变体、参数或别名。`size` 为 `1..20,971,520` 整数字节，恰好 20 MiB 允许，0 或超出 1 字节拒绝。本限制仅用于个人库本地上传，不改变通用 1 GiB、对话视觉 10 MiB、认证素材或主动保存既有大媒体的限制。
 
-成功：201 `{items:[{assetId,uploadUrl,expiresIn:300,uploadHeaders?}]}`，与输入数组逐项同序。客户端直接 PUT 到私有 COS；MP3 必须带签名响应的 `uploadHeaders:{"x-cos-acl":"private"}`。应用后端不接收或转发文件字节。签名过期需新建上传，不支持断点续传或客户端自定 staging 键。
+成功：201 `{items:[{assetId,uploadUrl,expiresIn:300,uploadHeaders}]}`，与输入数组逐项同序。客户端直接 PUT 到私有 COS 不可覆盖最终键 `mio/raw/<assetId>/<attemptId>`，所有文件类型均必须原样发送签名响应的 `uploadHeaders:{"x-cos-acl":"private","x-cos-forbid-overwrite":"true"}`。应用后端不接收或转发文件字节。签名过期需新建上传，不支持断点续传或客户端自定对象键。
 
 错误：400 BODY_INVALID（包含不支持的后缀、缺失/不匹配 MIME、大小或单批数量越界、额外字段）；404 FOLDER_NOT_FOUND（不存在/非本人）；409 FOLDER_NOT_ACTIVE（本人目录已回收）；其余沿共同约定。
 
-副作用：同一媒体库事务复核目标活动目录，建立 `mio_assets` 待上传记录和以 `assetId` 一对一关联的薄绑定。绑定只存归属、目标目录、取消/完成终态与首次 `libraryItemId`，不冗余字节/MIME/staging 元数据，不创建生成历史、文件条目或持有。
+副作用：同一媒体库事务复核目标活动目录，建立 `mio_assets` 待上传记录（`staging_key` 存最终键）和以 `assetId` 一对一关联的薄绑定。绑定只存归属、目标目录、取消/完成终态与首次 `libraryItemId`，不冗余字节/MIME/对象键元数据，不创建生成历史、文件条目或持有。
 
 ## POST /api/v1/personal-library/uploads/{id}/complete
 
@@ -305,11 +305,11 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 输入：服务端生成的 assetId，正文 `{}`。
 
-成功：200 `{status:"completed",item:{libraryItemId,folderId,name,assetId,mediaType,revision}}`。已完成重放返回同一逻辑文件的当前视图，不重复复制、建文件或建历史。
+成功：200 `{status:"completed",item:{libraryItemId,folderId,name,assetId,mediaType,revision}}`。已完成重放返回同一逻辑文件的当前视图，不重复写库、建文件或建历史。
 
-错误：404 ASSET_NOT_FOUND；409 ASSET_CANCELLED / ASSET_EXPIRED / ASSET_UPLOAD_NOT_FOUND / ASSET_SIZE_MISMATCH / ASSET_SOURCE_CHANGED / ASSET_INPUT_INVALID；目标目录已回收为 409 FOLDER_NOT_ACTIVE，绝不暗改根目录；其余沿共同约定。
+错误：404 ASSET_NOT_FOUND；409 ASSET_CANCELLED / ASSET_EXPIRED / ASSET_UPLOAD_NOT_FOUND / ASSET_SIZE_MISMATCH / ASSET_SOURCE_CHANGED；目标目录已回收为 409 FOLDER_NOT_ACTIVE，绝不暗改根目录；其余沿共同约定。
 
-副作用：按账号计量锁与上传绑定行锁协调取消、目录写入和确认。HEAD 核对真实长度及声明长度；JPEG/PNG 按冻结 ETag 有界条件读取并由纯 sharp 完成实际解码、核对真实格式，限制 4000 万解码像素。MP4/MP3 只使用 `readPrefix` 最多 4096 字节，按 If-Match Range 验证 MP4 `ftyp`、MP3 `ID3` 或 MPEG 帧同步头；不整读音视频，不猜测或改写 MIME，不做编解码轨探测。条件复制到唯一私有 raw 键后，同一数据库确认事务登记 ready、首次个人库文件、`personal_item` 持有及视频 `ordinary` 派生意图（计算启用时），交接引导持有且不新增生成历史。衍生排队/失败均不撤销原件 ready 或下载。COS 与 PG 不是分布式事务；复制前独立持久登记确切候选键以保留失败孤儿的定位，不在失败响应里伪造已完成。
+副作用：采用两段式无长锁确认：先做短只读预检，再在数据库事务和账号锁之外执行单次 COS `HEAD` 核验对象存在、真实长度与声明长度一致（`1..20,971,520`）且 ETag 合法——不执行 `readImage`/`sharp` 解码、`readPrefix` 文件头读取、`ensureAudioPrivate` 或 `copy` 桶内复制，也不预写 `mio_asset_gc_objects` 孤儿定位；随后进入短 PG 事务，在账号计量锁与上传绑定行锁下与取消互斥并复核目标活动目录，原子提交 `state='ready'`、`raw_key=staging_key`、`source_etag`、`staging_deleted_at=now()`、首次个人库文件（`width/height` 为 null）、`personal_item` 持有及视频 `ordinary` 派生意图（计算启用时，提交后立即唤醒后台派生调度器），交接引导持有且不新增生成历史。衍生排队/失败均不撤销原件 ready 或下载。
 
 ## DELETE /api/v1/personal-library/uploads/{id}
 
@@ -321,7 +321,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 错误：404 ASSET_NOT_FOUND；400 BODY_INVALID / QUERY_INVALID；其余沿共同约定。已取消后调用 complete 为 409 ASSET_CANCELLED。
 
-副作用：与 complete 在绑定行锁下互斥，只有一个终态获胜。未完成对象标记取消/expired，保留原 24 小时 staging 清理期限，避免仍有效的 300 秒 PUT 在过早清理后重建泄漏对象；失败与过期同样沿既有 staging 清理。取消、失败、过期均不创建个人库文件、生成历史或回收批次。刷新后的客户端未完成队列不由后端恢复；前端队列切目录/刷新行为须在外部前端联合验收。
+副作用：与 complete 在绑定行锁下互斥，只有一个终态获胜。未完成对象标记取消/expired，保留原 24 小时未完成对象清理期限，避免仍有效的 300 秒 PUT 在过早清理后重建泄漏对象；失败与过期同样沿既有未完成对象清理。取消、失败、过期均不创建个人库文件、生成历史或回收批次。刷新后的客户端未完成队列不由后端恢复；前端队列切目录/刷新行为须在外部前端联合验收。
 
 ## POST /api/v1/downloads/resolve
 

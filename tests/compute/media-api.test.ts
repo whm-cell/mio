@@ -41,7 +41,8 @@ const config = {
   brokerUser: 'a',
   expectedResultUser: 'b',
 };
-const head = vi.fn(async (objectKey: string) => {
+const head = vi.fn(async (objectKey: string, _signal?: AbortSignal) => {
+  void _signal;
   const meta = metadata.get(objectKey);
   if (!meta) throw new Error('missing object');
   return meta;
@@ -740,4 +741,151 @@ it('keeps output visibility consistent across a concurrent successful result and
   const oldView = (await (await pendingRead).json()) as { status: string; outputs: unknown[] };
   expect(oldView.status).not.toBe('succeeded');
   expect(oldView.outputs).toEqual([]);
+});
+
+it('verifies manifest files with bounded concurrency (<=8)', async () => {
+  const job = await create();
+  const prefix = mediaObjectPrefix(job.id, job.attempt_id);
+  const files = Array.from({ length: 20 }, (_, index) => {
+    const fileKey = `${prefix}seg-${index}.ts`;
+    const body = `segment-${index}`;
+    const stored = put(fileKey, body);
+    return {
+      name: `seg-${index}.ts`,
+      role: 'segment' as const,
+      contentType: 'video/mp2t',
+      ...stored,
+    };
+  });
+  const manifest: MediaManifest = {
+    version: 1,
+    jobId: job.id,
+    attemptId: job.attempt_id,
+    profile: job.profile,
+    operation: job.operation,
+    data: {},
+    files,
+  };
+  const manifestObject = put(`${prefix}manifest.json`, JSON.stringify(manifest));
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const originalHead = head.getMockImplementation()!;
+  head.mockImplementation(async (targetKey: string, signal?: AbortSignal) => {
+    if (targetKey === manifestObject.key) return await originalHead(targetKey, signal);
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    try {
+      return await originalHead(targetKey, signal);
+    } finally {
+      inFlight--;
+    }
+  });
+  try {
+    await receive({
+      version: MEDIA_VERSION,
+      type: 'media.result',
+      messageId: randomUUID(),
+      jobId: job.id,
+      attemptId: job.attempt_id,
+      commandId: job.command_id,
+      attempt: job.attempt,
+      state: 'succeeded',
+      manifest: manifestObject,
+    });
+  } finally {
+    head.mockImplementation(originalHead);
+  }
+  expect(maxInFlight).toBeGreaterThan(1);
+  expect(maxInFlight).toBeLessThanOrEqual(8);
+  expect((await store.ownerView(job.id, actor.userId))?.state).toBe('succeeded');
+  expect((await store.ownerView(job.id, actor.userId))?.outputs).toHaveLength(20);
+});
+
+it('aborts in-flight peer HEADs, skips unstarted files, and records MEDIA_FILE_MISMATCH on manifest mismatch', async () => {
+  const job = await create();
+  const prefix = mediaObjectPrefix(job.id, job.attempt_id);
+  const files = Array.from({ length: 20 }, (_, index) => {
+    const fileKey = `${prefix}seg-${index}.ts`;
+    const body = `segment-${index}`;
+    const stored = put(fileKey, body);
+    return {
+      name: `seg-${index}.ts`,
+      role: 'segment' as const,
+      contentType: 'video/mp2t',
+      ...stored,
+    };
+  });
+  const badKey = `${prefix}seg-1.ts`;
+  const originalBad = metadata.get(badKey)!;
+  metadata.set(badKey, { ...originalBad, sha256: '0'.repeat(64) });
+  const manifest: MediaManifest = {
+    version: 1,
+    jobId: job.id,
+    attemptId: job.attempt_id,
+    profile: job.profile,
+    operation: job.operation,
+    data: {},
+    files,
+  };
+  const manifestObject = put(`${prefix}manifest.json`, JSON.stringify(manifest));
+  const startedKeys: string[] = [];
+  let inFlight = 0;
+  let abortedPeers = 0;
+  const peersReady = Promise.withResolvers<void>();
+  const originalHead = head.getMockImplementation()!;
+  head.mockImplementation(async (targetKey: string, signal?: AbortSignal) => {
+    if (targetKey === manifestObject.key) return await originalHead(targetKey, signal);
+    startedKeys.push(targetKey);
+    inFlight++;
+    if (inFlight >= 4) peersReady.resolve();
+    try {
+      if (targetKey === badKey) {
+        await peersReady.promise;
+        return await originalHead(targetKey, signal);
+      }
+      return await new Promise<never>((_resolve, reject) => {
+        if (signal?.aborted) {
+          abortedPeers++;
+          reject(signal.reason ?? new Error('aborted'));
+          return;
+        }
+        const timer = setTimeout(() => reject(new Error('HEAD_ABORT_TIMEOUT')), 5000);
+        signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            abortedPeers++;
+            reject(signal.reason ?? new Error('aborted'));
+          },
+          { once: true },
+        );
+      });
+    } finally {
+      inFlight--;
+    }
+  });
+  try {
+    await receive({
+      version: MEDIA_VERSION,
+      type: 'media.result',
+      messageId: randomUUID(),
+      jobId: job.id,
+      attemptId: job.attempt_id,
+      commandId: job.command_id,
+      attempt: job.attempt,
+      state: 'succeeded',
+      manifest: manifestObject,
+    });
+  } finally {
+    head.mockImplementation(originalHead);
+  }
+  expect(abortedPeers).toBeGreaterThanOrEqual(3);
+  expect(startedKeys.length).toBeLessThan(20);
+  expect(startedKeys.length).toBeLessThanOrEqual(8);
+  expect(await store.ownerView(job.id, actor.userId)).toMatchObject({
+    state: 'reconciling',
+    error_code: 'MEDIA_FILE_MISMATCH',
+    outputs: [],
+  });
 });

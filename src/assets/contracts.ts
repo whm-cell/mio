@@ -1,10 +1,21 @@
 import type { Readable } from 'node:stream';
 import { HttpError } from '@mio/foundation/errors';
+import { isUuidV4 } from '@mio/foundation/identifiers';
 
 export const MAX_ASSET_BYTES = 1024 * 1024 * 1024;
 export const MAX_VISION_SOURCE_BYTES = 10 * 1024 * 1024;
 export const MAX_MATERIAL_SOURCE_BYTES = 20 * 1024 * 1024;
 export const MAX_MATERIAL_VIDEO_SOURCE_BYTES = 50 * 1024 * 1024;
+
+export const DIRECT_UPLOAD_HEADERS = {
+  'x-cos-acl': 'private',
+  'x-cos-forbid-overwrite': 'true',
+} as const;
+
+export function isUploadRawKey(id: string, key: string | null): key is string {
+  const prefix = `mio/raw/${id}/`;
+  return key !== null && key.startsWith(prefix) && isUuidV4(key.slice(prefix.length));
+}
 
 /** Known original file extensions, independent of a user-supplied filename. */
 const extensions = new Map([
@@ -45,7 +56,7 @@ export interface AssetObjectStore {
   accountDeletionTombstones?(
     signal: AbortSignal,
   ): AsyncIterable<{ userId: string; finalizedAt: string }>;
-  uploadUrl(key: string, size: number, acl?: 'private'): string;
+  uploadUrl(key: string, size: number): string;
   downloadUrl(key: string, filename?: string): string;
   originalUrl?(key: string, contentType: string): string;
   avatarInlineUrl?(key: string, contentType: string): string;

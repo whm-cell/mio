@@ -3,13 +3,12 @@ import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AssetPrincipal } from '../../assets/contracts.ts';
 import { ProviderError } from '../../providers/contracts.ts';
-import { RequestBodyError } from '../../http-request.ts';
+import { readJsonBody, RequestBodyError } from '../../http-request.ts';
 import { startHttpResponse, writeApiError } from '../../http-response.ts';
 import {
   allowJsonWrite,
   allowRouteMethod,
   applyAllowedOrigin,
-  readJsonAndRecheck,
   replyToPreflight,
   requestCookieHeaders,
 } from '../../http-route-guard.ts';
@@ -90,15 +89,10 @@ export function createVideoGenerationHandler(
       const actor = await identity(headers);
       if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
       if (write) {
-        const { body, actor: confirmed } = await readJsonAndRecheck(
-          request,
-          VIDEO_MAX_HTTP_BODY_BYTES,
-          () => identity(headers),
-        );
-        if (!confirmed) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
+        const body = await readJsonBody(request, VIDEO_MAX_HTTP_BODY_BYTES);
         if (route === 'recover') {
           if (Object.keys(body).length) return fail(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
-          const result = await service.recover(confirmed, jobId);
+          const result = await service.recover(actor, jobId);
           response
             .writeHead(HTTP_STATUS.ACCEPTED, { 'content-type': 'application/json' })
             .end(JSON.stringify(result));
@@ -106,7 +100,7 @@ export function createVideoGenerationHandler(
         }
         const certifiedSlots: CertifiedVideoSlot[] = [];
         const input = decodeVideoCreateRequest(body, certifiedSlots);
-        const result = await service.create(confirmed, input, undefined, {
+        const result = await service.create(actor, input, undefined, {
           source: 'workbench',
           certifiedSlots,
         });

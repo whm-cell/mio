@@ -4,7 +4,9 @@ import type { MediaCommand, MediaManifest, MediaProbe } from '@mio/compute-contr
 import sharp from 'sharp';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import type { CompositionFields } from '../../src/drama/composition-contracts.ts';
-import type { EpisodeRow, ProjectRow } from '../../src/drama/contracts.ts';
+import type { EpisodeRow, ProjectRow, WorkspaceRow } from '../../src/drama/contracts.ts';
+import type { TaskRow } from '../../src/drama/script-contracts.ts';
+import { protocolResponse } from '../onelink/fixture.ts';
 import { openZip } from '../../src/drama/imports/zip.ts';
 import type { ShotCandidateRow, ShotRow } from '../../src/drama/storyboard-contracts.ts';
 import { transaction } from '../../src/generations/transaction.ts';
@@ -939,6 +941,159 @@ it('rejects a storyboard export with a declared oversized video before starting 
       ({ operation, inputs }) => operation === 'media.probe' && inputs[0]?.assetId === video,
     ),
   ).toEqual([]);
+});
+
+it('dispatches a frame through the production pool while the LLM and archive retain their locks', async () => {
+  const { episode } = await scene();
+  const imageShot = await shot(episode.id);
+  await final(imageShot, await f.uploadOriginal('still.png', 'image/png', image), 'image');
+  const frameScene = await scene();
+  const videoShot = await shot(frameScene.episode.id);
+  const videoId = await f.uploadOriginal(
+    'frame-source.mp4',
+    'video/mp4',
+    Buffer.from('fixture video'),
+  );
+  await settleAutoDerivative(videoId);
+  const shotPath = '/drama-shots/' + videoShot.id;
+  const video = await json<ShotCandidateRow & { revision: number }>(
+    await api(shotPath + '/candidates', {
+      ...request(),
+      baseRevision: videoShot.revision,
+      assetId: videoId,
+      mediaType: 'video',
+      source: 'project_upload',
+    }),
+    201,
+  );
+  const scriptProject = await scene();
+  const scriptPath = projectPath(scriptProject.project.id) + '/script';
+  const workspace = await json<WorkspaceRow>(
+    await api(
+      scriptPath + '/text',
+      { ...request(), baseRevision: 1, text: '旅人乘船穿过山城。' },
+      'PUT',
+    ),
+  );
+  const { modelRef } = await f.chat();
+  const modelEntered = Promise.withResolvers<void>();
+  const modelRelease = Promise.withResolvers<void>();
+  const archiveEntered = Promise.withResolvers<void>();
+  const archiveRelease = Promise.withResolvers<void>();
+  f.modelResponses.push(async (incoming) => {
+    modelEntered.resolve();
+    await modelRelease.promise;
+    return protocolResponse(
+      incoming,
+      JSON.stringify({
+        schema: 'mio.drama.structure.v1',
+        worldbuilding: '山城',
+        scriptDesign: '旅途',
+        subjects: [{ kind: 'character', name: '旅人', description: '行路者' }],
+        items: [{ ref: 'E01', title: '出发', summary: '山城', text: '旅人乘船。' }],
+      }),
+    );
+  });
+  const put = f.archiveTransport.getMockImplementation()!;
+  f.archiveTransport.mockImplementationOnce(async (key, bytes, digest) => {
+    archiveEntered.resolve();
+    await archiveRelease.promise;
+    return put(key, bytes, digest);
+  });
+
+  const production = f.dramaStore.storyboards.db.pool;
+  try {
+    const admittedTask = await json<TaskRow>(
+      await api(scriptPath + '/confirm', {
+        ...request(),
+        baseRevision: workspace.revision,
+        modelRef,
+        episodeCount: 1,
+      }),
+      202,
+    );
+    await modelEntered.promise;
+    const admittedExport = await json<Export>(await api(exportPath(episode.id), request()), 202);
+    await archiveEntered.promise;
+    const locks = await f.pool.query(
+      `SELECT pid FROM pg_locks
+         WHERE locktype='advisory' AND granted AND classid=7401
+           AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+           AND objid::bigint = ANY(ARRAY[
+             hashtext($1)::bigint & 4294967295, hashtext($2)::bigint & 4294967295
+           ])`,
+      [admittedTask.id, admittedExport.id],
+    );
+    expect(new Set(locks.rows.map(({ pid }) => pid)).size).toBe(2);
+    const frame = await json<{ jobId: string }>(
+      await api(shotPath + '/frames', {
+        ...request(),
+        baseRevision: video.revision,
+        candidateId: video.id,
+        target: { timestampSeconds: 0 },
+      }),
+      202,
+    );
+
+    // A fully checked-out pool exposes the circular wait before its 5-second acquisition timeout.
+    const command = await vi.waitFor(
+      () => {
+        expect(
+          production.waitingCount,
+          'dispatch is waiting for its own transaction connection',
+        ).toBe(0);
+        const found = f.mediaCommands.find(
+          ({ operation, inputs }) =>
+            operation === 'frames.extract' && inputs[0]?.assetId === videoId,
+        );
+        expect(found).toBeDefined();
+        return found!;
+      },
+      { timeout: 2000, interval: 20 },
+    );
+    expect(
+      (await f.pool.query('SELECT state FROM mio_drama_tasks WHERE id=$1', [frame.jobId])).rows,
+    ).toEqual([{ state: 'running' }]);
+    expect(
+      (
+        await f.pool.query(
+          `SELECT state FROM mio_drama_tasks WHERE id=$1
+           UNION ALL SELECT state FROM mio_drama_exports WHERE id=$2`,
+          [admittedTask.id, admittedExport.id],
+        )
+      ).rows,
+    ).toEqual([{ state: 'running' }, { state: 'running' }]);
+
+    await f.receiveMedia({
+      version: MEDIA_VERSION,
+      type: 'media.result',
+      messageId: randomUUID(),
+      commandId: command.messageId,
+      jobId: command.jobId,
+      attemptId: command.attemptId,
+      attempt: command.attempt,
+      state: 'failed',
+      errorCode: 'INPUT_INVALID',
+    });
+    f.drama.wake('dispatch');
+    await vi.waitFor(async () => {
+      expect(await json(await api(shotPath + '/frames/' + frame.jobId))).toMatchObject({
+        state: 'failed',
+        errorCode: 'INPUT_INVALID',
+      });
+    });
+    modelRelease.resolve();
+    archiveRelease.resolve();
+    await vi.waitFor(async () => {
+      expect(
+        await json(await api(projectPath(scriptProject.project.id) + '/tasks/' + admittedTask.id)),
+      ).toMatchObject({ state: 'succeeded' });
+    });
+    await observe(episode.id, admittedExport.id);
+  } finally {
+    modelRelease.resolve();
+    archiveRelease.resolve();
+  }
 });
 
 it('reclaims a private ZIP whose PUT crosses episode deletion, without publishing an asset or history', async () => {

@@ -161,46 +161,42 @@ it('requires admin session cookie, allows configured cross-port Origins, and rec
   );
 });
 
-it('rechecks admin session after reading JSON and rejects ambiguous or excessive queries', async () => {
+it('authenticates known writes once and rejects ambiguous or excessive queries', async () => {
   const control = service();
-  const revoked = vi
-    .fn(adminIdentity)
-    .mockResolvedValueOnce(adminActor)
-    .mockResolvedValueOnce(null);
+  const identity = vi.fn(adminIdentity);
   const url = await listen(
     createComputeOpsHandler(
       control.reads,
       { request: control.request },
-      revoked,
+      identity,
       [adminWebOrigin],
       control.wake,
     ),
   );
-  const denied = await put(url, { ...adminHeaders, origin: adminWebOrigin });
+  const wrongType = await put(url, {
+    ...adminHeaders,
+    origin: adminWebOrigin,
+    'content-type': 'text/plain',
+  });
+  expect(wrongType.status).toBe(415);
+  expect(identity).not.toHaveBeenCalled();
+  const denied = await put(url, { ...userHeaders, origin: adminWebOrigin });
   expect(denied.status).toBe(401);
   expect(await denied.json()).toMatchObject({ error: { code: 'ADMIN_UNAUTHORIZED' } });
-  expect(revoked).toHaveBeenCalledTimes(2);
+  expect(identity).toHaveBeenCalledOnce();
   expect(control.request).not.toHaveBeenCalled();
+  expect(control.wake).not.toHaveBeenCalled();
 
-  const switchedControl = service();
-  const switched = vi
-    .fn(adminIdentity)
-    .mockResolvedValueOnce(adminActor)
-    .mockResolvedValueOnce({ ...adminActor, sessionId: 'admin-session-2' });
-  const switchedUrl = await listen(
-    createComputeOpsHandler(
-      switchedControl.reads,
-      { request: switchedControl.request },
-      switched,
-      [adminWebOrigin],
-      switchedControl.wake,
-    ),
-  );
-  const switchedRes = await put(switchedUrl, { ...adminHeaders, origin: adminWebOrigin });
-  expect(switchedRes.status).toBe(401);
-  expect(await switchedRes.json()).toMatchObject({ error: { code: 'ADMIN_UNAUTHORIZED' } });
-  expect(switched).toHaveBeenCalledTimes(2);
-  expect(switchedControl.request).not.toHaveBeenCalled();
+  identity.mockClear();
+  const accepted = await put(url, { ...adminHeaders, origin: adminWebOrigin });
+  expect(accepted.status).toBe(202);
+  expect(identity).toHaveBeenCalledOnce();
+  expect(control.request).toHaveBeenCalledExactlyOnceWith('worker-a', adminActor.username, 2, {
+    total: 2,
+    encode: 1,
+    probe: 0,
+  });
+  expect(control.wake).toHaveBeenCalledOnce();
 
   const emptySessionControl = service();
   const emptySessionUrl = await listen(

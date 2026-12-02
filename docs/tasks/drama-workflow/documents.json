@@ -5,6 +5,11 @@
       "identity": "docs/tasks/drama-workflow/prd.md",
       "kind": "prd",
       "path": "docs/tasks/drama-workflow/prd.md"
+    },
+    {
+      "identity": "docs/tasks/drama-workflow/changes/drama-scheduler-lane-isolation/change.md",
+      "kind": "change",
+      "path": "docs/tasks/drama-workflow/changes/drama-scheduler-lane-isolation/change.md"
     }
   ]
 }

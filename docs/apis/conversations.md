@@ -4,7 +4,7 @@
 
 ## 本域共同约定
 
-每次操作使用账号 Cookie 经数据库解析，服务 Bearer 不能替代用户。猜测他人 ID 与不存在 ID 均返回 404。正文不允许自授 owner、密钥、DSH ID 或额外字段，modelRef 只在创建和模型选择入口接受。POST、PUT、PATCH、DELETE 必须有认证允许的精确 Origin，GET 有 Origin 时也须匹配。写入接口要求 `application/json`，DELETE 可以省略正文和 Content-Type。实际写入在读取正文前后各复核一次身份。OPTIONS 不要求登录。错误为 `{error:{code,message,requestId}}`，其中 requestId 是服务端 HTTP 追踪标识。所有响应禁止缓存，并带 X-Content-Type-Options 与 X-Request-Id。
+每次操作使用账号 Cookie 经数据库解析，服务 Bearer 不能替代用户。猜测他人 ID 与不存在 ID 均返回 404。正文不允许自授 owner、密钥、DSH ID 或额外字段，modelRef 只在创建和模型选择入口接受。POST、PUT、PATCH、DELETE 必须有认证允许的精确 Origin，GET 有 Origin 时也须匹配。写入接口要求 `application/json`，DELETE 可以省略正文和 Content-Type。写入在读取正文前完成单次 Cookie 会话鉴权。OPTIONS 不要求登录。错误为 `{error:{code,message,requestId}}`，其中 requestId 是服务端 HTTP 追踪标识。所有响应禁止缓存，并带 X-Content-Type-Options 与 X-Request-Id。
 
 消息入口的 JSON 正文和解码后的文本各自以 256 KiB 为上限，控制入口正文上限为 16 KiB。所有正文读取期限为 10 秒。客户端 requestId 为 1–80 个字母、数字、下划线或连字符，随本地对话保留。通用错误包括 400 BODY_INVALID/QUERY_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED/ORIGIN_REQUIRED、404 CONVERSATION_NOT_FOUND/REQUEST_NOT_FOUND/NOT_FOUND、405 METHOD_NOT_ALLOWED、408 BODY_TIMEOUT、413 BODY_TOO_LARGE、415 JSON_REQUIRED 和 503 CONVERSATION_UNAVAILABLE。源错误、路径、凭据、系统提示、推理、原始工具调用参数、目录探测内部结果、工具拒绝或异常详情与 trace 均不透传。
 

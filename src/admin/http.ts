@@ -546,9 +546,8 @@ export function createAdminHandler(
       if (!isJsonContentType(request.headers['content-type'])) {
         throw new AdminError(HTTP_STATUS.UNSUPPORTED_MEDIA_TYPE, 'JSON_REQUIRED');
       }
-      await requireAdmin();
-      const body = await readJsonBody(request, maxBytes);
       const principal = await requireAdmin();
+      const body = await readJsonBody(request, maxBytes);
       assertExactKeys(body, allowedKeys);
       return { principal, body };
     };

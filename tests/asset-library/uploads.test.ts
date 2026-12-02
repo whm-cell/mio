@@ -282,7 +282,7 @@ it('U02: accepts 1 and exactly 20 MiB bytes, allows exactly 20 files and rejects
   expect(f.objects.copy).not.toHaveBeenCalled();
 });
 
-it('enforces upload auth, Origin, methods, body/query fields, and session recheck while DELETE needs no JSON body', async () => {
+it('enforces single upload authentication, Origin, methods, body/query fields and bodyless DELETE', async () => {
   const f = await uploadsFixture();
   const file = (await uploadSamples())[0]!;
   await failure(
@@ -290,6 +290,8 @@ it('enforces upload auth, Origin, methods, body/query fields, and session rechec
     401,
     'UNAUTHORIZED',
   );
+  expect(f.uploadIdentity).toHaveBeenCalledOnce();
+  expect(f.objects.uploadUrl).not.toHaveBeenCalled();
   await failure(
     fetch(f.base + '/api/v1/personal-library/uploads', {
       method: 'POST',
@@ -308,7 +310,9 @@ it('enforces upload auth, Origin, methods, body/query fields, and session rechec
     415,
     'JSON_REQUIRED',
   );
+  f.uploadIdentity.mockClear();
   const upload = await stage(f, file);
+  expect(f.uploadIdentity).toHaveBeenCalledOnce();
   const path = `/uploads/${upload.assetId}`;
   await failure(f.personalCall('/uploads', undefined), 405, 'METHOD_NOT_ALLOWED');
   await failure(f.personalCall(path, {}), 405, 'METHOD_NOT_ALLOWED');
@@ -347,12 +351,12 @@ it('enforces upload auth, Origin, methods, body/query fields, and session rechec
   const preflight = await f.personalCall(path, undefined, '', 'OPTIONS');
   expect(preflight.status).toBe(204);
   expect(preflight.headers.get('access-control-allow-methods')).toBe('DELETE, OPTIONS');
+  f.uploadIdentity.mockClear();
   expect(await success(cancel(f, upload.assetId))).toEqual({
     status: 'cancelled',
     assetId: upload.assetId,
   });
-  f.expireDuringNextBody();
-  await failure(f.personalCall('/uploads', { files: [description(file)] }), 401, 'UNAUTHORIZED');
+  expect(f.uploadIdentity).toHaveBeenCalledOnce();
   expect(f.objects.uploadUrl).toHaveBeenCalledTimes(1);
   expect(f.objects.head).not.toHaveBeenCalled();
 });

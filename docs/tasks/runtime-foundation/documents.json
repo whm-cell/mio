@@ -5,6 +5,11 @@
       "identity": "docs/tasks/runtime-foundation/prd.md",
       "kind": "prd",
       "path": "docs/tasks/runtime-foundation/prd.md"
+    },
+    {
+      "identity": "docs/tasks/runtime-foundation/changes/http-single-session-check/change.md",
+      "kind": "change",
+      "path": "docs/tasks/runtime-foundation/changes/http-single-session-check/change.md"
     }
   ]
 }

@@ -6,7 +6,7 @@
 
 管理员身份独立于普通用户会话，仅由 HttpOnly Cookie `mio.admin_session`（`SameSite=Lax; Path=/api/v1/admin`，HTTPS Origin 下附加 `Secure`）提供；普通用户登录 Cookie 与 Foundation 服务 Bearer 均不能替代管理员会话。
 
-所有写入请求（`POST`、`PUT`、`PATCH`、`DELETE`）必须携带允许列表内的精确 `Origin`（合并 `MIO_AUTH_ALLOWED_ORIGINS`、`MIO_AUTH_BASE_URL` 与可选 `MIO_ADMIN_ALLOWED_ORIGINS`）；携带正文的写入接口要求 `application/json`，常规接口上限 16384 字节，计算 Worker 动态调限写入上限 4096 字节，路由与模板写入上限 65536 字节，批量模型导入上限 262144 字节，读取期限均为 10 秒。`GET` 提供 `Origin` 时也须匹配。`OPTIONS` 预检无需登录但须匹配允许的 `Origin`。修改类入口在读取完请求体后重新核验管理员会话仍然有效。
+所有写入请求（`POST`、`PUT`、`PATCH`、`DELETE`）必须携带允许列表内的精确 `Origin`（合并 `MIO_AUTH_ALLOWED_ORIGINS`、`MIO_AUTH_BASE_URL` 与可选 `MIO_ADMIN_ALLOWED_ORIGINS`）；携带正文的写入接口要求 `application/json`，常规接口上限 16384 字节，计算 Worker 动态调限写入上限 4096 字节，路由与模板写入上限 65536 字节，批量模型导入上限 262144 字节，读取期限均为 10 秒。`GET` 提供 `Origin` 时也须匹配。`OPTIONS` 预检无需登录但须匹配允许的 `Origin`。携带正文的修改类入口在读取正文前完成单次管理员会话鉴权。
 
 计算 Worker 观测与调限接口（`/api/v1/admin/compute/*`）均为纯 JSON 管理接口，由独立管理前端 `mio-admin-web`（「计算 Worker」一级菜单）消费，本后端不托管任何静态前端页。只要配置 `MIO_COMPUTE_WORKER_INSTANCE_IDS`，A 即持续消费并落盘 Worker 遥测以防队列积压；启用 `MIO_ADMIN_ENABLED=true` 后经同一 `/api/v1/admin` 前缀开放查询与动态调限。启用管理后台但未配置计算 Worker 实例时，`/api/v1/admin/compute/*` 的 `OPTIONS` 仍返回合法 CORS 预检，其余请求先完成管理员会话鉴权（未登录严格返回 401 `ADMIN_UNAUTHORIZED`，不泄露配置状态），鉴权通过后返回 503 `COMPUTE_OPS_UNAVAILABLE`。Worker 观测跟踪最近一次观测和 A 接收时间，按 5 秒采样与轮询，超过 15 秒为过期，超过 60 秒为离线；`PUT /api/v1/admin/compute/workers/{id}/limits` 的审计操作人 `requestedBy` 记录当前管理员用户名 `admin.username`。
 
@@ -124,7 +124,7 @@
 
 ## PATCH /api/v1/admin/onelink/sso
 
-身份：当前登录管理员；读取请求体后重新核验管理员会话仍然有效。
+身份：当前登录管理员；读取正文前完成单次管理员会话鉴权。
 
 输入：`{expectedRevision,enabled,expectedClientId?}`，严格拒绝额外字段。`expectedRevision` 为非负整数；`enabled` 为布尔值；`expectedClientId` 可省略、为 `null` 或 `1..128` 字符且不含空白/控制字符且不为 `routerClientId` 的字符串。
 
@@ -136,7 +136,7 @@
 
 ## POST /api/v1/admin/onelink/sso/register
 
-身份：当前登录管理员；读取请求体后重新核验管理员会话仍然有效。
+身份：当前登录管理员；读取正文前完成单次管理员会话鉴权。
 
 输入：`{}`，严格拒绝额外字段。
 
@@ -328,7 +328,7 @@
 
 ## PATCH /api/v1/admin/settings/global
 
-身份：当前登录管理员；读取请求体后重新核验管理员会话仍然有效。
+身份：当前登录管理员；读取正文前完成单次管理员会话鉴权。
 
 输入：`{expectedRevision,auth:{emailPasswordEnabled,smsMode,smsBypassCode}}`，严格拒绝额外字段。`expectedRevision` 为非负整数；`auth.emailPasswordEnabled` 为布尔值；`auth.smsMode` 为 `'live' | 'bypass' | 'disabled'`；当 `smsMode='bypass'` 时 `auth.smsBypassCode` 必须为 6 位数字字符串（`/^\d{6}$/`），其他模式下允许为 `null` 或 6 位数字字符串。
 
@@ -426,7 +426,7 @@
 
 ## PUT /api/v1/admin/compute/workers/{id}/limits
 
-身份：当前登录管理员；读取最多 4096 字节、10 秒的 JSON 后复核原管理员会话仍有效且为同一管理员，`requestedBy` 记录当前管理员用户名 `admin.username`。
+身份：当前登录管理员（读取最多 4096 字节、10 秒的 JSON 前完成单次管理员会话鉴权），`requestedBy` 记录当前管理员用户名 `admin.username`。
 
 输入：实例 ID 与 JSON `{expectedRevision,total,encode,probe}`，四项均为非负安全整数，无查询参数。各项上限由此实例部署硬限约束；零表示暂停相应新准入。
 
@@ -536,7 +536,7 @@
 
 ## PATCH /api/v1/admin/settings/creation-logs
 
-身份：独立管理员 Cookie，必须携带精确匹配允许列表的 Origin。请求读取完毕再次校验管理员会话。
+身份：独立管理员 Cookie，必须携带精确匹配允许列表的 Origin；读取正文前完成单次管理员会话鉴权。
 
 输入：JSON 体严格为 `{expectedRevision,retentionDays}`；`expectedRevision` 为非负整数，`retentionDays` 为安全正整数，不接受 null、零、负数、小数或字符串。`/settings/global` 仍只接收 `{expectedRevision,auth}`。
 
@@ -560,7 +560,7 @@
 
 ## PATCH /api/v1/admin/settings/site-display
 
-身份：既有超级管理员 Cookie、精确允许的管理员 Origin。读完 JSON 后再次校验会话。
+身份：既有超级管理员 Cookie、精确允许的管理员 Origin；读取正文前完成单次会话鉴权。
 
 输入：无查询参数。`application/json` 正文包含且仅包含 `{expectedRevision,banner,communityQr}`。预期修订为非负安全整数，两项均须包含且仅包含 `imageUrl` 和布尔值 `isEnabled`。URL 可为 null 或长度 1 至 2048 的公开 HTTPS URL。禁止空白、控制字符、用户名或密码、非 HTTPS 方案、本机名及非公网字面 IP。保留合法 CDN 路径和查询。仅非空有效 URL 可开启，用 `{imageUrl:null,isEnabled:false}` 清空一项。
 
@@ -596,7 +596,7 @@
 
 ## PATCH /api/v1/admin/settings/storage
 
-身份：独立管理员 Cookie，必须携带精确匹配允许列表的 Origin。请求读取完毕再次校验管理员会话。
+身份：独立管理员 Cookie，必须携带精确匹配允许列表的 Origin；读取正文前完成单次管理员会话鉴权。
 
 输入：JSON `{expectedRevision,quotaBytes?,warningAvailableBytes?}`，至少提交一个配置字段，拒绝额外字段及查询参数。`expectedRevision` 为 0–2147483647 的整数；字节值须为安全正整数，不接受 null、小数、字符串或超出安全整数的值。省略字段保留当前值，管理库事务内合并后必须满足 `0 < warningAvailableBytes < quotaBytes`。可同时调整两项。前端按 GiB 展示，服务端以字节保存；`/settings/global` 仍只接收认证配置。
 

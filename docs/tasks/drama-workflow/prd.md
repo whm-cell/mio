@@ -90,7 +90,7 @@ erDiagram
 3. **严格校验与唯一 1 次修复**：输出必须通过领域 Schema、五字段闭集枚举、`RefTable` 实体还原及漫剧层 `@[Ref]` 必留提及核验（**严禁后端对缺失/非法枚举静默填充 `?? '中景'` 等默认值**）；首轮 `stop` 校验失败最多触发 1 次修复调用，仍失败则置 `failed`，出站未明置 `unknown`（绝不重发）。
 4. **乐观锁结算**：短事务核对受理时的 `baseRevision`，一致则落盘新版本，已变化则标为 `conflicted` 并保留结果不覆盖用户新编辑。
 
-**剧本对话（复用已验收对话服务）**：每个项目工作区绑定一个 `purpose: 'drama-script'` 会话，消息、SSE 流、主动中断与取消直接走[对话 API](../../apis/conversations.md)。漫剧将项目的 `visualStyle`、`creationMode`、`aspectRatio`、分集大纲及主体/场景设定确定性编码进 [project-context.ts](../../../src/conversations/project-context.ts) 规定的 `scriptSummary`、`worldbuilding`、`characters` 三个白名单键中（由对话服务统一执行 JSON 序列化并限制在 `64 KiB` 内），只有用户显式调用采纳接口时才写入新剧本修订。
+**剧本对话（复用已验收对话服务）**：每个项目工作区绑定一个 `purpose: 'drama-script'` 会话，消息、SSE 流、主动中断与取消直接走[对话 API](../../apis/conversations.md)。漫剧将项目的 `visualStyle`、`creationMode`、`aspectRatio`、分集大纲及主体/场景设定确定性编码进 [project-context.ts](../../../src/conversations/project-context.ts) 规定的 `scriptSummary`、`worldbuilding`、`characters` 三个白名单键中（由对话服务统一执行 JSON 序列化并限制在 `64 KiB` 内），只有用户显式调用采纳接口时才写入新剧本修订。后台多任务调度的通道隔离与事件唤醒优化按[漫剧调度三通道隔离与事件唤醒降频](changes/drama-scheduler-lane-isolation/change.md)（见[变更索引](changes/index.md)）推进。
 
 ## D1 · 项目、分集与总览
 

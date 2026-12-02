@@ -154,13 +154,9 @@ export function createMaterialHandler(
         return fail(HTTP_STATUS.UNSUPPORTED_MEDIA_TYPE, 'JSON_REQUIRED');
       const headers = new Headers();
       if (request.headers.cookie) headers.set('cookie', request.headers.cookie);
-      let actor = await identity(headers);
+      const actor = await identity(headers);
       if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
       const body = writing ? await readJsonBody(request) : {};
-      if (writing) {
-        actor = await identity(headers);
-        if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
-      }
       const list = action.kind === 'listGroups' || action.kind === 'listMaterials';
       const queryKeys = list
         ? action.kind === 'listGroups'

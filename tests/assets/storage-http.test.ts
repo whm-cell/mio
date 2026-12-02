@@ -67,7 +67,7 @@ it('uses cookie identity for readonly usage and returns no-store standard errors
     error: { code: 'STORAGE_UNAVAILABLE', requestId: expect.any(String) },
   });
 });
-it('requires session and exact Origin for ack, rechecks session after the body, and acknowledges stale/repeated versions with empty 204', async () => {
+it('requires one session check for ack and acknowledges stale or repeated versions with empty 204', async () => {
   const identity = vi.fn(async (): Promise<{ userId: string } | null> => ({ userId: 'owner' }));
   const f = await listen(identity);
   for (const requestHeaders of [
@@ -75,15 +75,18 @@ it('requires session and exact Origin for ack, rechecks session after the body, 
     { ...headers, origin: 'https://foreign.invalid' },
   ])
     expect((await f.ack(undefined, requestHeaders)).status).toBe(403);
+  expect((await f.ack(undefined, { ...headers, 'content-type': 'text/plain' })).status).toBe(415);
+  expect(identity).not.toHaveBeenCalled();
   identity.mockResolvedValueOnce(null);
   expect((await f.ack()).status).toBe(401);
-  identity.mockResolvedValueOnce({ userId: 'owner' }).mockResolvedValueOnce(null);
-  expect((await f.ack()).status).toBe(401);
+  expect(identity).toHaveBeenCalledOnce();
   expect(f.acknowledge).not.toHaveBeenCalled();
   for (const v of [version, version, 'storage:v1:full:0:0']) {
+    identity.mockClear();
     const response = await f.ack({ reminderVersion: v });
     expect(response.status).toBe(204);
     expect(await response.text()).toBe('');
+    expect(identity).toHaveBeenCalledOnce();
   }
   expect(f.acknowledge).toHaveBeenLastCalledWith('owner', 'storage:v1:full:0:0');
 });

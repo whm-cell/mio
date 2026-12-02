@@ -288,7 +288,10 @@ it('enforces exact CORS, Cookie authentication and endpoint-specific input const
     await expectError(wrongMethod, 405, 'METHOD_NOT_ALLOWED');
     await expectError(await call(path, { method: 'OPTIONS', headers: {} }), 403, 'ORIGIN_REQUIRED');
     await expectError(
-      await call(path, { method, headers: { origin, authorization: 'Bearer ignored' } }),
+      await call(path, {
+        method,
+        headers: { origin, authorization: 'Bearer ignored', 'content-type': 'application/json' },
+      }),
       401,
       'UNAUTHORIZED',
     );
@@ -315,7 +318,9 @@ it('enforces exact CORS, Cookie authentication and endpoint-specific input const
     '{"type":"creation_log","userId":"owner-b"}',
   ])
     await expectError(await markAll(body), 400, 'BODY_INVALID');
+  identity.mockClear();
   await expectError(await call(readAll, { method: 'POST', body: jsonBody }), 415, 'JSON_REQUIRED');
+  expect(identity).not.toHaveBeenCalled();
   await expectError(await markAll(jsonBody, `${readAll}?type=creation_log`), 400, 'QUERY_INVALID');
   await expectError(
     await call(`/${id}?type=creation_log`, { method: 'DELETE' }),
@@ -353,7 +358,7 @@ it('accepts empty chunked DELETE requests and rejects nonempty chunks', async ()
 });
 
 it.each(['POST', 'DELETE'] as const)(
-  'checks the current session after reading the %s request stream',
+  'checks the session once before reading the %s request stream',
   async (method) => {
     const id = await addLog('owner-a', 'video');
     const path = method === 'POST' ? readAll : `/${id}`;
@@ -374,11 +379,16 @@ it.each(['POST', 'DELETE'] as const)(
       revoked = true;
       request.end(method === 'POST' ? jsonBody.slice(1) : undefined);
       const [response] = await responseReceived;
-      expect(response.statusCode).toBe(401);
-      expect(JSON.parse(await readResponseBody(response)).error.code).toBe('UNAUTHORIZED');
-      expect(identity).toHaveBeenCalledTimes(2);
+      expect(response.statusCode).toBe(method === 'POST' ? 200 : 204);
+      expect(await readResponseBody(response)).toBe(method === 'POST' ? '{"updatedCount":1}' : '');
+      expect(identity).toHaveBeenCalledOnce();
+
+      identity.mockClear();
+      const denied = method === 'POST' ? await markAll() : await call(path, { method });
+      await expectError(denied, 401, 'UNAUTHORIZED');
+      expect(identity).toHaveBeenCalledOnce();
       revoked = false;
-      expect(await (await call(unread)).json()).toEqual({ unreadCount: 1 });
+      expect(await (await call(unread)).json()).toEqual({ unreadCount: 0 });
     } finally {
       request.destroy();
     }

@@ -50,14 +50,11 @@ it('returns the same job for a repeated receipt and keeps both authorities tied 
   }
   expect(server.create).toHaveBeenNthCalledWith(1, actor, input, { source: 'workbench' });
   expect(server.create).toHaveBeenNthCalledWith(2, actor, input, { source: 'workbench' });
-  expect(identity).toHaveBeenCalledTimes(4);
+  expect(identity).toHaveBeenCalledTimes(2);
 });
 
-it('rejects an Origin outside the allowlist and a cookie that changes identity during body reads', async () => {
-  const identity = vi
-    .fn()
-    .mockResolvedValueOnce(actor)
-    .mockResolvedValueOnce({ ...actor, sessionId: 'replaced' });
+it('rejects an Origin outside the allowlist and a request with no valid session', async () => {
+  const identity = vi.fn().mockResolvedValue(null);
   const server = await listen(identity);
   const denied = await fetch(server.url, {
     method: 'POST',
@@ -65,8 +62,10 @@ it('rejects an Origin outside the allowlist and a cookie that changes identity d
     body: '{}',
   });
   expect(denied.status).toBe(403);
-  const raced = await fetch(server.url, { method: 'POST', headers, body: '{}' });
-  expect(raced.status).toBe(401);
-  expect(await raced.json()).toMatchObject({ error: { code: 'UNAUTHORIZED' } });
+  expect(identity).not.toHaveBeenCalled();
+  const anonymous = await fetch(server.url, { method: 'POST', headers, body: '{}' });
+  expect(anonymous.status).toBe(401);
+  expect(await anonymous.json()).toMatchObject({ error: { code: 'UNAUTHORIZED' } });
+  expect(identity).toHaveBeenCalledOnce();
   expect(server.create).not.toHaveBeenCalled();
 });

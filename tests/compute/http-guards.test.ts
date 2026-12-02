@@ -130,7 +130,7 @@ it.each(routes)('keeps the $name Origin and method policy', async (route) => {
     const wrongMethod = await fetch(url, { method: 'DELETE', headers: { origin, cookie } });
     expect(wrongMethod.status).toBe(405);
     expect(wrongMethod.headers.get('allow')).toBe(route.allow);
-    expect(identity).toHaveBeenCalledTimes(route.method === 'PUT' ? 1 : 0);
+    expect(identity).not.toHaveBeenCalled();
     expect(submit).not.toHaveBeenCalled();
   });
 });
@@ -159,12 +159,7 @@ it('serves private HLS with its playlist MIME and cache policy', async () => {
 it.each(routes)(
   'accepts JSON media type casing and rejects an expired $name session',
   async (route) => {
-    const identity = vi
-      .fn<Identity>()
-      .mockResolvedValueOnce(actor)
-      .mockResolvedValueOnce(actor)
-      .mockResolvedValueOnce(actor)
-      .mockResolvedValueOnce(null);
+    const identity = vi.fn<Identity>().mockResolvedValueOnce(actor).mockResolvedValue(null);
     const submit = vi.fn<Reply>().mockResolvedValue({ created: true, job: { accepted: true } });
     await onLoopback(route.handler(identity, submit), async (base) => {
       const url = base + route.path;
@@ -176,13 +171,15 @@ it.each(routes)(
       const accepted = await fetch(url, input);
       expect(accepted.status).toBe(202);
       await accepted.json();
+      expect(identity).toHaveBeenCalledOnce();
 
       const expired = await fetch(url, input);
       expect(expired.status).toBe(401);
       expect(await expired.json()).toMatchObject({ error: { code: route.authorizationError } });
-      expect(identity.mock.calls.map(([headers]) => headers.get('cookie'))).toEqual(
-        Array(4).fill(cookie),
-      );
+      expect(identity.mock.calls.map(([headers]) => headers.get('cookie'))).toEqual([
+        cookie,
+        cookie,
+      ]);
       expect(submit).toHaveBeenCalledOnce();
     });
   },

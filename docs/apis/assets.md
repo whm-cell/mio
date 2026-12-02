@@ -6,7 +6,7 @@
 
 ## 本域共同约定
 
-身份只来自登录 Cookie；服务 Bearer 和请求体不能指定 owner、桶、对象键或目标 URL。POST/PATCH 及带正文的写操作要求允许的精确 Origin 和 `application/json`；个人上传 DELETE 要求允许 Origin 且无正文；GET 提供 Origin 时也须匹配；OPTIONS 无需登录但须允许 Origin。JSON 默认上限 8192 字节、10 秒，个人库写入口上限为 512 KiB，拒绝额外字段，读取后复核会话。所有响应 no-store，错误为 `{error:{code,message,requestId}}`，不返回 COS 或数据库错误详情。常见错误为 400 BODY_INVALID/QUERY_INVALID/ASSET_INPUT_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED/ORIGIN_REQUIRED、404 NOT_FOUND/ASSET_NOT_FOUND、405 METHOD_NOT_ALLOWED、408 BODY_TIMEOUT、413 BODY_TOO_LARGE、415 JSON_REQUIRED 和 503 ASSET_UNAVAILABLE/ASSET_STORAGE_UNAVAILABLE。
+身份只来自登录 Cookie；服务 Bearer 和请求体不能指定 owner、桶、对象键或目标 URL。POST/PATCH 及带正文的写操作要求允许的精确 Origin 和 `application/json`；个人上传 DELETE 要求允许 Origin 且无正文；GET 提供 Origin 时也须匹配；OPTIONS 无需登录但须允许 Origin。JSON 默认上限 8192 字节、10 秒，个人库写入口上限为 512 KiB，拒绝额外字段，读取正文前完成单次会话鉴权。所有响应 no-store，错误为 `{error:{code,message,requestId}}`，不返回 COS 或数据库错误详情。常见错误为 400 BODY_INVALID/QUERY_INVALID/ASSET_INPUT_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED/ORIGIN_REQUIRED、404 NOT_FOUND/ASSET_NOT_FOUND、405 METHOD_NOT_ALLOWED、408 BODY_TIMEOUT、413 BODY_TOO_LARGE、415 JSON_REQUIRED 和 503 ASSET_UNAVAILABLE/ASSET_STORAGE_UNAVAILABLE。
 
 AssetView 是 `{assetId,status,filename,contentType,size,createdAt,downloadUrl?,playbackUrl?,derivatives?}`。`status` 为 pending、finalizing、ready 或 expired。已登记的原件与可下载产物在 ready 时含短期下载地址，支持的音频 MIME 同时包含短期 inline 播放地址。计算任务的内部 HLS 清单与分片可按本人资产 ID 查询元数据，播放地址由[私有 HLS 接口](compute.md#私有-hls)签发。文件名和 MIME 是用户描述，不证明文件类型或内容安全。地址是临时 bearer 凭证，必须避免日志、公开缓存和转交；COS 浏览器直传需配置指定 Origin 的 CORS。若选定的 W3/P5 环境使用临时 COS 凭据，签名 URL 的实际有效期还受该凭据有效期限制；长期受限 Key 不需要额外会话配置。
 
@@ -44,7 +44,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 身份：当前登录用户；要求允许的精确 Origin 和 `application/json`。
 
-输入：仅为 `{reminderVersion}`，无查询参数；读完正文后再次核对会话。
+输入：仅为 `{reminderVersion}`，无查询参数；读取正文前完成单次会话鉴权。
 
 成功：204，无正文。按本人和版本幂等确认已展示；只允许匹配数据库当前区域、配置版本和 epoch 的版本写入确认。旧版本与重复回执均安全返回 204，不清除后续提醒，也不能替其他用户确认。条件更新同时核对媒体策略，并拒绝用较旧配置版本替换已保存的新确认；等待行锁的旧语句快照也受该行条件保护。
 

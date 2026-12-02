@@ -3,13 +3,12 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { MEDIA_MAX_MESSAGE_BYTES } from '@mio/compute-contracts';
 import type { AssetPrincipal } from '../../assets/contracts.ts';
-import { RequestBodyError } from '../../http-request.ts';
+import { readJsonBody, RequestBodyError } from '../../http-request.ts';
 import { startHttpResponse, writeApiError } from '../../http-response.ts';
 import {
   allowJsonWrite,
   allowRouteMethod,
   applyAllowedOrigin,
-  readJsonAndRecheck,
   replyToPreflight,
   requestCookieHeaders,
 } from '../../http-route-guard.ts';
@@ -61,27 +60,21 @@ export function createMediaHandler(
       let result: unknown;
       let status: number = HTTP_STATUS.OK;
       if (write) {
-        const { body, actor: confirmed } = await readJsonAndRecheck(
-          request,
-          MEDIA_MAX_MESSAGE_BYTES,
-          () => identity(headers),
-          true,
-        );
-        if (!confirmed) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
+        const body = await readJsonBody(request, MEDIA_MAX_MESSAGE_BYTES, true);
         if (collection) {
-          const created = await service.create(confirmed, body);
+          const created = await service.create(actor, body);
           result = created.job;
           status = created.created ? HTTP_STATUS.ACCEPTED : HTTP_STATUS.OK;
         } else if (action === 'retry') {
           if (Object.keys(body).length !== 1 || typeof body.requestId !== 'string')
             return fail(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
-          result = await service.retry(confirmed, id!, body.requestId);
+          result = await service.retry(actor, id!, body.requestId);
         } else {
           if (Object.keys(body).length) return fail(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
           result =
             action === 'cancel'
-              ? await service.cancel(confirmed, id!)
-              : await service.recover(confirmed, id!);
+              ? await service.cancel(actor, id!)
+              : await service.recover(actor, id!);
         }
       } else result = collection ? await service.list(actor) : await service.get(actor, id!);
       response

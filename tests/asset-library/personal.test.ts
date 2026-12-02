@@ -73,7 +73,7 @@ function operate(
 }
 const cursor = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
 
-it('enforces Cookie auth, exact Origin, JSON, methods, no-store, and session recheck after body', async () => {
+it('enforces exact Origin, JSON, methods, no-store and single Cookie authentication', async () => {
   const f = await personalFixture();
   await failure(f.personalCall('/nodes', undefined, ''), 401, 'UNAUTHORIZED');
   await failure(f.personalCall('/nodes', undefined, 'owner', 'DELETE'), 405, 'METHOD_NOT_ALLOWED');
@@ -113,9 +113,16 @@ it('enforces Cookie auth, exact Origin, JSON, methods, no-store, and session rec
   });
   expect(read.status).toBe(200);
   expect(read.headers.get('cache-control')).toContain('no-store');
-  f.expireDuringNextBody();
-  await failure(f.personalCall('/folders', { name: 'not created' }), 401, 'UNAUTHORIZED');
+  f.personalIdentity.mockClear();
+  await failure(f.personalCall('/folders', { name: 'not created' }, ''), 401, 'UNAUTHORIZED');
+  expect(f.personalIdentity).toHaveBeenCalledOnce();
   expect((await f.pool.query('SELECT * FROM mio_personal_folders')).rows).toEqual([]);
+  f.personalIdentity.mockClear();
+  expect((await f.personalCall('/folders', { name: 'Created' })).status).toBe(200);
+  expect(f.personalIdentity).toHaveBeenCalledOnce();
+  expect((await f.pool.query('SELECT name FROM mio_personal_folders')).rows).toEqual([
+    { name: 'Created' },
+  ]);
 });
 
 it('rejects unknown/duplicate query keys and non-canonical or wrong-context cursors', async () => {

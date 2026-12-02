@@ -261,7 +261,7 @@ export function createConversationHandler(
           fail,
         });
       }
-      let actor = await identity(headers);
+      const actor = await identity(headers);
       if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
       let value: Record<string, unknown> = {};
       if (writing) {
@@ -277,8 +277,6 @@ export function createConversationHandler(
             action === 'messages' ? MAX_MESSAGE_BODY : MAX_CONTROL_BODY,
           );
         }
-        actor = await identity(headers);
-        if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
       }
       const creating = base && method === 'POST';
       const expected =

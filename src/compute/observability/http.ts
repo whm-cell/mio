@@ -3,13 +3,12 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { epochMs } from '@mio/foundation/time';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { RequestBodyError } from '../../http-request.ts';
+import { readJsonBody, RequestBodyError } from '../../http-request.ts';
 import { startHttpResponse, writeApiError } from '../../http-response.ts';
 import {
   allowJsonWrite,
   allowRouteMethod,
   applyAllowedOrigin,
-  readJsonAndRecheck,
   replyToPreflight,
   requestCookieHeaders,
 } from '../../http-route-guard.ts';
@@ -170,49 +169,41 @@ export function createComputeOpsHandler(
         return fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
       if (request.method === 'OPTIONS')
         return replyToPreflight(request, response, ['GET', 'PUT'], fail);
+      const parts = url.pathname.slice(prefix.length).split('/');
+      const [section, id, action] = parts;
+      const write =
+        parts.length === 3 &&
+        section === 'workers' &&
+        id &&
+        action === 'limits' &&
+        instanceIdValid(id);
+      if (write) {
+        if (!allowRouteMethod(request, response, ['PUT'], fail)) return;
+        if (!allowJsonWrite(request, fail)) return;
+      }
       const headers = requestCookieHeaders(request);
       const actor = await identity(headers);
       if (!actor?.sessionId) return fail(HTTP_STATUS.UNAUTHORIZED, 'ADMIN_UNAUTHORIZED');
 
-      if (!url.pathname.startsWith(prefix)) return fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
-      const parts = url.pathname.slice(prefix.length).split('/');
-      const [section, id, action] = parts;
-      const write = parts.length === 3 && section === 'workers' && id && action === 'limits';
-      const detail =
-        parts.length === 2 &&
-        id &&
-        ((section === 'workers' && instanceIdValid(id)) ||
-          (section === 'executions' && isUuidV4(id)));
-      if (
-        !(parts.length === 1 && section && routes.has(section)) &&
-        !detail &&
-        !(write && instanceIdValid(id))
-      )
-        return fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
-      if (!allowRouteMethod(request, response, [write ? 'PUT' : 'GET'], fail)) return;
       if (write) {
         checkQuery(url.searchParams, []);
-        if (!allowJsonWrite(request, fail)) return;
-        const { body, actor: confirmed } = await readJsonAndRecheck(
-          request,
-          4096,
-          () => identity(headers),
-          true,
-        );
-        if (
-          !confirmed?.sessionId ||
-          confirmed.id !== actor.id ||
-          confirmed.sessionId !== actor.sessionId
-        )
-          return fail(HTTP_STATUS.UNAUTHORIZED, 'ADMIN_UNAUTHORIZED');
+        const body = await readJsonBody(request, 4096, true);
         const { expectedRevision, limits } = limitBody(body);
-        const pending = await control.request(id, confirmed.username, expectedRevision, limits);
+        const pending = await control.request(id, actor.username, expectedRevision, limits);
         wake();
         response
           .writeHead(HTTP_STATUS.ACCEPTED, { 'content-type': 'application/json' })
           .end(JSON.stringify(pending));
         return;
       }
+      const detail =
+        parts.length === 2 &&
+        id &&
+        ((section === 'workers' && instanceIdValid(id)) ||
+          (section === 'executions' && isUuidV4(id)));
+      if (!(parts.length === 1 && section && routes.has(section)) && !detail)
+        return fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
+      if (!allowRouteMethod(request, response, ['GET'], fail)) return;
       const result = await readRoute(service, section!, id, url.searchParams);
       if (result === null) return fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
       response

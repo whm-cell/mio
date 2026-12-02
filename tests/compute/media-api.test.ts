@@ -335,11 +335,16 @@ it('ends a legacy HEAD at the media deadline and preserves HTTP storage errors',
     timeout.mockRestore();
   }
 });
-it('rechecks the session after reading mutations and rejects oversized JSON', async () => {
-  identity.mockResolvedValueOnce(actor).mockResolvedValueOnce(null);
-  expect((await call('', body())).status).toBe(401);
+it('checks the session once before admitting media work and rejects oversized JSON', async () => {
+  expect((await call('', body(), '')).status).toBe(401);
+  expect(identity).toHaveBeenCalledOnce();
+  expect(await store.list(actor.userId)).toHaveLength(0);
   expect((await call('', { ...body(), padding: 'x'.repeat(256 * 1024) })).status).toBe(413);
   expect(await store.list(actor.userId)).toHaveLength(0);
+  identity.mockClear();
+  const job = await create();
+  expect(identity).toHaveBeenCalledOnce();
+  expect(job.owner_id).toBe(actor.userId);
 });
 it.each(['manifest', 'file'] as const)(
   'ACKs %s digest conflicts durably and recovers the original result on the same attempt',

@@ -185,7 +185,7 @@ function testKling(transport: typeof fetch) {
 
 describe('Routed vendor image protocols', () => {
   it.each(['processing', 'failed', 'success'])(
-    'rejects explicit invalid Vidu task identities before interpreting %s or downloading',
+    'keeps explicit invalid Vidu task identities unknown before interpreting %s or downloading',
     async (state) => {
       const download = vi.fn();
       const imageDownload: ImageDownload = async () => {
@@ -220,7 +220,12 @@ describe('Routed vendor image protocols', () => {
             'original-task',
             1,
           ),
-        ).toEqual({ state: 'failed', code: 'IMAGE_QUERY_FAILED' });
+        ).toEqual({
+          state: 'unknown',
+          code: 'IMAGE_QUERY_UNKNOWN',
+          httpStatus: 200,
+          queryOutcome: 'unknown',
+        });
         expect(transport).toHaveBeenCalledOnce();
         expect(transport.mock.calls[0]![1]?.method).toBe('GET');
       }
@@ -229,7 +234,7 @@ describe('Routed vendor image protocols', () => {
   );
 
   it.each(['processing', 'failed', 'succeed'])(
-    'requires the Kling task identity before interpreting %s or downloading',
+    'keeps mismatched or missing Kling task identities unknown before interpreting %s or downloading',
     async (taskStatus) => {
       const download = vi.fn();
       const imageDownload: ImageDownload = async () => {
@@ -267,7 +272,13 @@ describe('Routed vendor image protocols', () => {
             'original-task',
             1,
           ),
-        ).toEqual({ state: 'failed', code: 'IMAGE_QUERY_FAILED' });
+        ).toEqual({
+          state: 'unknown',
+          code: 'IMAGE_QUERY_UNKNOWN',
+          httpStatus: 200,
+          upstreamCode: 0,
+          queryOutcome: 'unknown',
+        });
         expect(transport).toHaveBeenCalledOnce();
         expect(transport.mock.calls[0]![1]?.method).toBe('GET');
       }
@@ -300,8 +311,10 @@ describe('Routed vendor image protocols', () => {
     const protocol = createRoutedImageProtocol(route, 'generate', transport, undefined, driver);
     const request = { model: 'image-vidu-q2', prompt: 'two images', async: true, n: 1 };
     expect(await protocol.queryAsync(request, key, 'original-task', 1)).toEqual({
-      state: 'failed',
-      code: 'IMAGE_QUERY_FAILED',
+      state: 'unknown',
+      code: 'IMAGE_QUERY_UNKNOWN',
+      httpStatus: 200,
+      queryOutcome: 'unknown',
     });
     expect(downloads).toEqual([]);
     transport.mockResolvedValueOnce(
@@ -317,6 +330,8 @@ describe('Routed vendor image protocols', () => {
     expect(await protocol.queryAsync({ ...request, n: 2 }, key, 'original-task', 2)).toEqual({
       state: 'returned',
       upstreamTaskId: 'original-task',
+      httpStatus: 200,
+      queryOutcome: 'returned',
       images: Array.from({ length: 2 }, () => ({
         base64: Buffer.from(bytes).toString('base64'),
         format: 'jpeg',
@@ -359,7 +374,11 @@ describe('Routed vendor image protocols', () => {
           1,
           AbortSignal.timeout(1000),
         ),
-      ).resolves.toEqual({ state: 'failed', code: 'IMAGE_QUERY_FAILED' });
+      ).resolves.toEqual({
+        state: 'unknown',
+        code: 'IMAGE_QUERY_UNKNOWN',
+        queryOutcome: 'unknown',
+      });
       expect(transport).not.toHaveBeenCalled();
     },
   );
@@ -415,6 +434,8 @@ describe('Routed vendor image protocols', () => {
     expect(returned).toEqual({
       state: 'returned',
       upstreamTaskId: 'vidu-task-1',
+      httpStatus: 200,
+      queryOutcome: 'returned',
       images: [{ base64: Buffer.from(bytes).toString('base64'), format: 'jpeg' }],
     });
     const body = JSON.parse(String(transport.mock.calls[0]?.[1]?.body));
@@ -456,7 +477,7 @@ describe('Routed vendor image protocols', () => {
         1,
         AbortSignal.timeout(2000),
       );
-      expect(result.state).toBe(allowed ? 'returned' : 'failed');
+      expect(result.state).toBe(allowed ? 'returned' : 'unknown');
       expect(transport).toHaveBeenCalledTimes(allowed ? 2 : 1);
     }
   });
@@ -497,7 +518,12 @@ describe('Routed vendor image protocols', () => {
       if (example.format) {
         expect(result).toMatchObject({ state: 'returned', images: [{ format: example.format }] });
       } else {
-        expect(result).toEqual({ state: 'failed', code: 'IMAGE_QUERY_FAILED' });
+        expect(result).toEqual({
+          state: 'unknown',
+          code: 'IMAGE_QUERY_UNKNOWN',
+          httpStatus: 200,
+          queryOutcome: 'unknown',
+        });
       }
     }
   });
@@ -814,7 +840,12 @@ describe('Routed vendor image protocols', () => {
         1,
         AbortSignal.timeout(1000),
       ),
-    ).resolves.toEqual({ state: 'failed', code: 'IMAGE_QUERY_FAILED' });
+    ).resolves.toEqual({
+      state: 'unknown',
+      code: 'IMAGE_QUERY_UNKNOWN',
+      httpStatus: 200,
+      queryOutcome: 'unknown',
+    });
     expect(transport).toHaveBeenCalledOnce();
   });
 
@@ -841,7 +872,12 @@ describe('Routed vendor image protocols', () => {
         1,
         AbortSignal.timeout(1000),
       ),
-    ).resolves.toEqual({ state: 'retry', code: 'IMAGE_QUERY_UNKNOWN' });
+    ).resolves.toEqual({
+      state: 'retry',
+      code: 'IMAGE_QUERY_UNKNOWN',
+      httpStatus: 200,
+      queryOutcome: 'retry',
+    });
     expect(cancel).toHaveBeenCalledOnce();
   });
 
@@ -1471,13 +1507,21 @@ describe('Routed vendor image protocols', () => {
       'in_progress',
       'SUBMITTED',
       'processing',
+      'running',
+      'RUNNING',
       'NOT_START',
       'IN_PROGRESS',
     ]) {
       queryStatus = inFlight;
       await expect(
         protocol.query(request, key, 'kling-1', 1, AbortSignal.timeout(1000)),
-      ).resolves.toEqual({ state: 'processing', upstreamTaskId: 'kling-1' });
+      ).resolves.toEqual({
+        state: 'processing',
+        upstreamTaskId: 'kling-1',
+        httpStatus: 200,
+        upstreamCode: 0,
+        queryOutcome: 'processing',
+      });
     }
     for (const statusValue of ['succeed', 'success', 'SUCCEED', 'SUCCESS'] as const) {
       queryStatus = statusValue;
@@ -1491,6 +1535,9 @@ describe('Routed vendor image protocols', () => {
         expect(result).toEqual({
           state: 'returned',
           upstreamTaskId: 'kling-1',
+          httpStatus: 200,
+          upstreamCode: 0,
+          queryOutcome: 'returned',
           images: [{ base64: Buffer.from(bytes).toString('base64'), format: nextStage }],
         });
         expect(JSON.stringify(result)).not.toContain('final_unit_deduction');
@@ -1557,106 +1604,91 @@ describe('Routed vendor image protocols', () => {
       expect(transport).toHaveBeenCalledOnce();
     }
 
-    for (const [responseFactory, expected] of [
+    const failed = {
+      state: 'failed',
+      code: 'IMAGE_QUERY_FAILED',
+      httpStatus: 200,
+      upstreamCode: 0,
+    };
+    const unknown = {
+      state: 'unknown',
+      code: 'IMAGE_QUERY_UNKNOWN',
+      httpStatus: 200,
+      upstreamCode: 0,
+    };
+    for (const [status, expected] of [
+      ...['failed', 'FAILED', 'cancelled', 'canceled'].map((status) => [status, failed] as const),
+      ...['failure', 'FAILURE', 'succeeded', 'UNKNOWN', 'Submitted', '', null, {}].map(
+        (status) => [status, unknown] as const,
+      ),
+    ]) {
+      const transport = vi
+        .fn<typeof fetch>()
+        .mockImplementation(async () =>
+          Response.json({ code: 0, data: { task_id: 'kling-1', task_status: status } }),
+        );
+      expect(
+        await testKling(transport).query(request, key, 'kling-1', 1, AbortSignal.timeout(1000)),
+      ).toEqual({ ...expected, queryOutcome: expected.state });
+      expect(transport).toHaveBeenCalledOnce();
+    }
+
+    const validImage = { url: 'https://cdn.kling.example/1.png' };
+    for (const [payload, expected] of [
       [
-        () => Response.json({ code: 0, data: { task_id: 'kling-1', task_status: 'failed' } }),
-        { state: 'failed', code: 'IMAGE_QUERY_FAILED' },
+        { code: 1002, data: { task_id: 'kling-1', task_status: 'failed' } },
+        { ...unknown, upstreamCode: 1002 },
       ],
       [
-        () => Response.json({ code: 0, data: { task_id: 'kling-1', task_status: 'failure' } }),
-        { state: 'failed', code: 'IMAGE_QUERY_FAILED' },
+        { code: key, data: { task_id: 'kling-1', task_status: 'failed' } },
+        {
+          state: 'unknown',
+          code: 'IMAGE_QUERY_UNKNOWN',
+          httpStatus: 200,
+        },
       ],
       [
-        () => Response.json({ code: 0, data: { task_id: 'kling-1', task_status: 'FAILURE' } }),
-        { state: 'failed', code: 'IMAGE_QUERY_FAILED' },
+        {
+          code: 0,
+          task_id: 'wrong-envelope-task',
+          data: { task_id: 'kling-1', task_status: 'failed' },
+        },
+        unknown,
       ],
-      [() => new Response(key, { status: 401 }), { state: 'failed', code: 'IMAGE_QUERY_FAILED' }],
-      [() => new Response(key, { status: 404 }), { state: 'retry', code: 'IMAGE_QUERY_UNKNOWN' }],
-      [() => new Response(key, { status: 502 }), { state: 'retry', code: 'IMAGE_QUERY_UNKNOWN' }],
-      [
-        () => Response.json({ code: 1002, data: { task_id: 'kling-1', task_status: 'succeed' } }),
-        { state: 'failed', code: 'IMAGE_QUERY_FAILED' },
-      ],
-      [
-        () =>
-          Response.json({ code: 0, data: { task_id: 'other-task', task_status: 'processing' } }),
-        { state: 'failed', code: 'IMAGE_QUERY_FAILED' },
-      ],
-      [
-        () =>
-          Response.json({
-            code: 0,
-            data: {
-              task_id: 'kling-1',
-              task_status: 'succeed',
-              task_result: {
-                images: [
-                  { url: 'https://cdn.kling.example/1.png' },
-                  { url: 'https://cdn.kling.example/2.png' },
-                ],
+      [{ code: 0, data: null }, unknown],
+      ...[
+        null,
+        [],
+        [validImage, validImage, validImage],
+        [validImage, null],
+        [validImage, { url: 'http://cdn.kling.example/insecure.png' }],
+      ].map(
+        (images) =>
+          [
+            {
+              code: 0,
+              data: {
+                task_id: 'kling-1',
+                task_status: 'succeed',
+                task_result: { images },
               },
             },
-          }),
-        { state: 'failed', code: 'IMAGE_QUERY_FAILED' },
-      ],
-      [
-        () =>
-          Response.json({
-            code: 0,
-            data: {
-              task_id: 'kling-1',
-              task_status: 'succeeded',
-              task_result: { images: [{ url: 'https://cdn.kling.example/1.png' }] },
-            },
-          }),
-        { state: 'failed', code: 'IMAGE_QUERY_FAILED' },
-      ],
-      [
-        () =>
-          Response.json({
-            code: 0,
-            data: {
-              task_id: 'kling-1',
-              task_status: 'UNKNOWN',
-              task_result: { images: [{ url: 'https://cdn.kling.example/1.png' }] },
-            },
-          }),
-        { state: 'failed', code: 'IMAGE_QUERY_FAILED' },
-      ],
-      [
-        () =>
-          Response.json({
-            code: 0,
-            data: {
-              task_id: 'kling-1',
-              task_status: 'Submitted',
-              task_result: { images: [{ url: 'https://cdn.kling.example/1.png' }] },
-            },
-          }),
-        { state: 'failed', code: 'IMAGE_QUERY_FAILED' },
-      ],
-      [
-        () =>
-          Response.json({
-            code: 0,
-            data: {
-              task_id: 'kling-1',
-              task_status: 'succeed',
-              task_result: { images: [{ url: 'http://cdn.kling.example/insecure.png' }] },
-            },
-          }),
-        { state: 'failed', code: 'IMAGE_QUERY_FAILED' },
-      ],
+            unknown,
+          ] as const,
+      ),
     ] as const) {
-      const transport = vi.fn<typeof fetch>().mockImplementation(async () => responseFactory());
-      const outcome = await testKling(transport).query(
-        request,
-        key,
-        'kling-1',
-        1,
-        AbortSignal.timeout(1000),
-      );
-      expect(outcome).toEqual(expected);
+      const transport = vi
+        .fn<typeof fetch>()
+        .mockImplementation(async () => Response.json(payload));
+      expect(
+        await testKling(transport).query(
+          { ...request, n: 2 },
+          key,
+          'kling-1',
+          1,
+          AbortSignal.timeout(1000),
+        ),
+      ).toEqual({ ...expected, queryOutcome: expected.state });
       expect(transport).toHaveBeenCalledOnce();
     }
   });
@@ -1728,10 +1760,11 @@ const downloadText = async (response: Response) => (await downloadBytes(response
 
 it('accepts arbitrary public hosts and binds the connection lookup to public addresses only', async () => {
   const f = downloadFixture([
+    { address: '2606:4700:4700::1111', family: 6 },
     { address: '10.0.0.7', family: 4 },
     { address: '8.8.8.8', family: 4 },
-    { address: '2606:4700:4700::1111', family: 6 },
     { address: '::ffff:127.0.0.1', family: 6 },
+    { address: '1.1.1.1', family: 4 },
   ]);
   const close = vi.spyOn(f.agent, 'close');
   expect(
@@ -1743,10 +1776,30 @@ it('accepts arbitrary public hosts and binds the connection lookup to public add
     ),
   ).toBe('image');
   expect(f.resolveAll).toHaveBeenCalledOnce();
-  expect(f.connected).toEqual(['8.8.8.8', '2606:4700:4700::1111']);
+  expect(f.connected).toEqual(['8.8.8.8', '1.1.1.1', '2606:4700:4700::1111']);
   expect(new URL(String(vi.mocked(f.fetch).mock.calls[0]![0])).hostname).toBe('new-cdn.example');
   expect(close).toHaveBeenCalled();
   expect(f.agent.closed).toBe(true);
+});
+
+it.each([true, false])('prefers IPv4 but supports IPv6-only lookups with all=%s', async (all) => {
+  const publicV6 = { address: '2606:4700:4700::1111', family: 6 };
+  const publicV4 = { address: '8.8.8.8', family: 4 };
+  for (const [answers, expected] of [
+    [[publicV6, publicV4], all ? ['8.8.8.8', publicV6.address] : ['8.8.8.8']],
+    [[publicV6], [publicV6.address]],
+  ] as const) {
+    const f = downloadFixture([...answers], all);
+    expect(
+      await withPublicHttps(
+        new URL('https://cdn.example/result'),
+        AbortSignal.timeout(2000),
+        downloadText,
+        f,
+      ),
+    ).toBe('image');
+    expect(f.connected).toEqual(expected);
+  }
 });
 
 it.each([
@@ -2069,11 +2122,11 @@ it.each([
     for (const status of [404, 408, 429, 500, 502, 599, 400, 401, 403]) {
       const transport = vi.fn<typeof fetch>().mockResolvedValue(new Response(key, { status }));
       const expected = [404, 408, 429, 500, 502, 599].includes(status)
-        ? { state: 'retry', code: 'IMAGE_QUERY_UNKNOWN' }
-        : { state: 'failed', code: 'IMAGE_QUERY_FAILED' };
+        ? { state: 'retry', code: 'IMAGE_QUERY_UNKNOWN', httpStatus: status }
+        : { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN', httpStatus: status };
       expect(
         await create(transport).query(request, key, taskId, 1, AbortSignal.timeout(1000)),
-      ).toEqual(expected);
+      ).toEqual({ ...expected, queryOutcome: expected.state });
       expect(transport).toHaveBeenCalledExactlyOnceWith(
         expect.stringContaining(taskId),
         expect.objectContaining({ method: 'GET' }),
@@ -2108,8 +2161,9 @@ it.each([
           ),
         'retry',
         'IMAGE_QUERY_UNKNOWN',
+        { httpStatus: 200 },
       ],
-      [() => new Response('not-json'), 'failed', 'IMAGE_QUERY_FAILED'],
+      [() => new Response('not-json'), 'unknown', 'IMAGE_QUERY_UNKNOWN', { httpStatus: 200 }],
       [
         () =>
           Response.json({
@@ -2120,13 +2174,14 @@ it.each([
           }),
         'failed',
         'IMAGE_QUERY_FAILED',
+        { httpStatus: 200, upstreamCode: 0 },
       ],
     ] as const;
-    for (const [response, state, code] of scenarios) {
+    for (const [response, state, code, diagnostics] of scenarios) {
       const transport = vi.fn<typeof fetch>().mockImplementation(async () => response());
       expect(
         await create(transport).query(request, key, taskId, 1, AbortSignal.timeout(1000)),
-      ).toEqual({ state, code });
+      ).toEqual({ state, code, ...diagnostics, queryOutcome: state });
       expect(transport).toHaveBeenCalledExactlyOnceWith(
         expect.stringContaining(taskId),
         expect.objectContaining({ method: 'GET' }),
@@ -2134,6 +2189,41 @@ it.each([
     }
   },
 );
+
+it.each([
+  [
+    { id: 'vidu-task', state: 'running' },
+    { state: 'processing', upstreamTaskId: 'vidu-task' },
+  ],
+  [
+    { id: 'vidu-task', state: 'cancelled' },
+    { state: 'failed', code: 'IMAGE_QUERY_FAILED' },
+  ],
+  [
+    { task_id: 'other-task', state: 'failed' },
+    { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' },
+  ],
+  [
+    { id: 'vidu-task', state: 'failed', code: 5 },
+    { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN', upstreamCode: 5 },
+  ],
+  [{ state: 'unsupported' }, { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' }],
+  [{ state: '' }, { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' }],
+  [{ state: {} }, { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' }],
+])('classifies Vidu state and diagnostic code from %j', async (payload, expected) => {
+  const transport = vi.fn<typeof fetch>().mockImplementation(async () => Response.json(payload));
+  const protocol = createRoutedViduImageProtocol(VIDU_ROUTE, transport);
+  expect(
+    await protocol.query(
+      { model: 'image-vidu-q2', prompt: 'fixture', async: true },
+      key,
+      'vidu-task',
+      1,
+      AbortSignal.timeout(1000),
+    ),
+  ).toEqual({ ...expected, httpStatus: 200, queryOutcome: expected.state });
+  expect(transport).toHaveBeenCalledOnce();
+});
 
 it('reserves attempts 1 to 200 at the frozen async dispatch boundary', async () => {
   const task = 'original-task';

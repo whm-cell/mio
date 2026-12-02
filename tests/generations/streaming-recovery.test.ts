@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, readdir, rmdir, writeFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
 import { collectDeletedAccountAssets } from '../../src/assets/account-deletion.ts';
 import { createAssetGc } from '../../src/assets/gc.ts';
@@ -205,15 +206,29 @@ it.each(['download', 'upload'] as const)(
     );
     let interrupted = true;
     const downloaded = vi.fn();
+    const logs = vi.spyOn(process.stdout, 'write');
     const download: NonNullable<GenerationTransports['download']> = async (
       url,
       _signal,
       consume,
     ) => {
       downloaded(url);
-      if (fault === 'download' && String(url).endsWith('/second.png') && interrupted)
-        throw new Error('second download interrupted');
-      return consume(new Response(f.bytes));
+      await delay(30);
+      return consume(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              await delay(60);
+              if (fault === 'download' && url.pathname.endsWith('/second.png') && interrupted) {
+                controller.error(new Error('second download interrupted'));
+                return;
+              }
+              controller.enqueue(f.bytes);
+              controller.close();
+            },
+          }),
+        ),
+      );
     };
     if (fault === 'upload') {
       const put = f.objects.putImage!;
@@ -255,6 +270,26 @@ it.each(['download', 'upload'] as const)(
         },
         { timeout: 5000 },
       );
+      const firstStep = logs.mock.calls
+        .map(([line]) => String(line))
+        .find((line) => line.includes('"event":"IMAGE_ASYNC_STEP"') && line.includes(job.jobId));
+      expect(firstStep).toBeDefined();
+      const diagnostics = JSON.parse(firstStep!);
+      expect(diagnostics).toMatchObject({
+        jobId: job.jobId,
+        queryAttempt: 1,
+        httpStatus: 200,
+        upstreamCode: 0,
+        queryOutcome: 'returned',
+        totalBytes: f.bytes.length * (fault === 'download' ? 1 : 2),
+      });
+      for (const name of ['queryMs', 'downloadMs', 'downloadTtfbMs', 'downloadBodyMs', 'cosPutMs'])
+        expect(Number.isSafeInteger(diagnostics[name]) && diagnostics[name] >= 0).toBe(true);
+      expect(diagnostics.downloadTtfbMs).toBeGreaterThanOrEqual(50);
+      expect(diagnostics.downloadBodyMs).toBeGreaterThanOrEqual(110);
+      expect(firstStep).not.toMatch(
+        /https:|original-task|initial-image-key|default URL restart|interrupted/,
+      );
       await f.stop();
       interrupted = false;
       await f.pool.query('UPDATE mio_image_jobs SET next_query_at=now() WHERE id=$1', [job.jobId]);
@@ -277,6 +312,7 @@ it.each(['download', 'upload'] as const)(
       expect(await readdir(f.directory)).toEqual([]);
       expect(f.objects.head).not.toHaveBeenCalled();
     } finally {
+      logs.mockRestore();
       await f.close();
     }
   },
@@ -284,12 +320,12 @@ it.each(['download', 'upload'] as const)(
 );
 
 it.each(['image-kling-v3', 'image-vidu-q2'] as const)(
-  'preserves a valid sparse %s result alongside malformed items',
+  'preserves a valid sparse %s result when another URL returns malformed bytes',
   async (model) => {
     const f = await generationFixture(model);
     const kling = model === 'image-kling-v3';
     const results = [
-      { url: 'https://user:password@invalid.example/image' },
+      { url: 'https://cdn.example/invalid.png' },
       { url: 'https://cdn.example/valid.png' },
     ];
     const query = kling
@@ -320,7 +356,7 @@ it.each(['image-kling-v3', 'image-vidu-q2'] as const)(
       consume,
     ) => {
       downloaded(url.href);
-      return consume(new Response(f.bytes));
+      return consume(new Response(url.pathname === '/valid.png' ? f.bytes : 'not image bytes'));
     };
     try {
       await f.pool.query(
@@ -339,7 +375,10 @@ it.each(['image-kling-v3', 'image-vidu-q2'] as const)(
         { timeout: 7000 },
       );
       expect(transport.mock.calls.map(([, options]) => options?.method)).toEqual(['POST', 'GET']);
-      expect(downloaded).toHaveBeenCalledExactlyOnceWith('https://cdn.example/valid.png');
+      expect(downloaded.mock.calls.map(([url]) => url)).toEqual([
+        'https://cdn.example/invalid.png',
+        'https://cdn.example/valid.png',
+      ]);
       expect(f.objects.putImage).toHaveBeenCalledOnce();
       expect(f.objects.head).not.toHaveBeenCalled();
       expect(await readdir(f.directory)).toEqual([]);

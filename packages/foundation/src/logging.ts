@@ -7,8 +7,14 @@ export interface LogContext {
   jobId?: string;
   attemptId?: string;
   messageId?: string;
+  queryAttempt?: number;
+  httpStatus?: number;
+  upstreamCode?: number;
+  queryOutcome?: 'processing' | 'returned' | 'retry' | 'failed' | 'unknown';
   queryMs?: number;
   downloadMs?: number;
+  downloadTtfbMs?: number;
+  downloadBodyMs?: number;
   cosPutMs?: number;
   totalBytes?: number;
 }
@@ -35,10 +41,29 @@ function safeContext(context: LogContext): LogContext {
     const value = context[key];
     if (typeof value === 'string' && isUuidV4(value)) safe[key] = value;
   }
-  for (const key of ['queryMs', 'downloadMs', 'cosPutMs', 'totalBytes'] as const) {
+  for (const key of [
+    'queryAttempt',
+    'httpStatus',
+    'upstreamCode',
+    'queryMs',
+    'downloadMs',
+    'downloadTtfbMs',
+    'downloadBodyMs',
+    'cosPutMs',
+    'totalBytes',
+  ] as const) {
     const value = context[key];
     if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) safe[key] = value;
   }
+  const outcome = context.queryOutcome;
+  if (
+    outcome === 'processing' ||
+    outcome === 'returned' ||
+    outcome === 'retry' ||
+    outcome === 'failed' ||
+    outcome === 'unknown'
+  )
+    safe.queryOutcome = outcome;
   return safe;
 }
 

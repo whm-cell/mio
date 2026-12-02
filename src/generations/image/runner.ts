@@ -15,10 +15,16 @@ import type {
 } from '../../integrations/onelink/shared/index.ts';
 import { withPublicHttps } from '../../integrations/onelink/public-https.ts';
 import type { createImageDecoder } from './decode.ts';
-import type { GenerationExecution, GenerationObjects, ImageQueryOutcome } from './execution.ts';
+import type {
+  GenerationExecution,
+  GenerationObjects,
+  ImageQueryDiagnostics,
+  ImageQueryOutcome,
+} from './execution.ts';
 import type { GenerationStore } from './store.ts';
 import type { GenerationFiles } from './files.ts';
 import { materializeAsyncGeneration, materializeGeneration } from './materialize.ts';
+import type { AsyncImageMetrics } from './materialize.ts';
 
 const log = createLogger('app', 'generation-executor');
 
@@ -306,7 +312,12 @@ export function createGenerationRunner(
       bounded,
     );
     const queryMs = Math.round(monotonicMs() - queryAt);
-    const metrics = { downloadMs: 0, cosPutMs: 0, totalBytes: 0 };
+    const diagnostics: ImageQueryDiagnostics = {
+      queryOutcome: result.queryOutcome ?? result.state,
+    };
+    if (result.httpStatus !== undefined) diagnostics.httpStatus = result.httpStatus;
+    if (result.upstreamCode !== undefined) diagnostics.upstreamCode = result.upstreamCode;
+    const metrics: AsyncImageMetrics = { downloadMs: 0, cosPutMs: 0, totalBytes: 0 };
     try {
       if (stop.aborted) await store.release(row);
       else if (dispatchExpired) await expired(row);
@@ -321,14 +332,25 @@ export function createGenerationRunner(
           metrics,
         );
         if (stop.aborted) await store.release(row);
-        else if ((await store.acceptQueryOutputs(row, outputs, outcome)) === 'completed')
+        else if (
+          (await store.acceptQueryOutputs(row, outputs, { ...outcome, ...diagnostics })) ===
+          'completed'
+        )
           await verify(row);
       } else await store.acceptQueryOutputs(row, [], result);
     } finally {
       log.info('IMAGE_ASYNC_STEP', {
         jobId: row.id,
+        queryAttempt: row.query_attempt,
+        ...diagnostics,
         queryMs,
         downloadMs: Math.round(metrics.downloadMs),
+        ...(metrics.downloadTtfbMs === undefined
+          ? {}
+          : { downloadTtfbMs: Math.round(metrics.downloadTtfbMs) }),
+        ...(metrics.downloadBodyMs === undefined
+          ? {}
+          : { downloadBodyMs: Math.round(metrics.downloadBodyMs) }),
         cosPutMs: Math.round(metrics.cosPutMs),
         totalBytes: metrics.totalBytes,
       });

@@ -4,6 +4,7 @@ import type {
   ImageDriver,
   ImageInput,
 } from '../../../generations/image/contracts.ts';
+import type { ImageQueryDiagnostics } from '../../../generations/image/execution.ts';
 import type { withPublicHttps } from '../public-https.ts';
 
 const ONELINK_ORIGIN = 'https://api.onelinkai.cloud';
@@ -77,7 +78,7 @@ export type AsyncImageSubmission =
       observation?: AsyncImageObservation;
     };
 
-export type AsyncImageQuery =
+export type AsyncImageQuery = (
   | { state: 'processing'; upstreamTaskId: string }
   | {
       state: 'returned';
@@ -85,10 +86,21 @@ export type AsyncImageQuery =
       images: (ImageResult | null)[];
     }
   | { state: 'failed'; code: 'IMAGE_QUERY_FAILED' | 'IMAGE_QUERY_LIMIT' }
-  | { state: 'retry'; code: 'IMAGE_QUERY_UNKNOWN' };
+  | { state: 'retry'; code: 'IMAGE_QUERY_UNKNOWN' }
+  | { state: 'unknown'; code: 'IMAGE_QUERY_UNKNOWN' }
+) &
+  ImageQueryDiagnostics;
 
 export const ASYNC_QUERY_RETRY = { state: 'retry', code: 'IMAGE_QUERY_UNKNOWN' } as const;
+export const ASYNC_QUERY_UNKNOWN = { state: 'unknown', code: 'IMAGE_QUERY_UNKNOWN' } as const;
 export const ASYNC_QUERY_FAILED = { state: 'failed', code: 'IMAGE_QUERY_FAILED' } as const;
+
+export function observeAsyncImageQuery(
+  outcome: AsyncImageQuery,
+  diagnostics: Omit<ImageQueryDiagnostics, 'queryOutcome'> = {},
+): AsyncImageQuery {
+  return { ...outcome, ...diagnostics, queryOutcome: outcome.state };
+}
 
 export function retryableImageHttpStatus(status: number): boolean {
   return status === 404 || status === 408 || status === 429 || (status >= 500 && status <= 599);
@@ -241,10 +253,18 @@ export async function downloadResultImage(
   download: typeof withPublicHttps,
   signal: AbortSignal,
   mode: ImageResultMode = 'buffer',
-  query = false,
 ): Promise<ImageResult | null> {
   const url = safeResultUrl(rawUrl);
-  if (!url) return null;
+  return url ? downloadPublicImage(url, download, signal, mode, false) : null;
+}
+
+async function downloadPublicImage(
+  url: URL,
+  download: typeof withPublicHttps,
+  signal: AbortSignal,
+  mode: ImageResultMode,
+  query: boolean,
+): Promise<ImageResult | null> {
   if (mode === 'deferred') {
     return {
       download: async (consume) => {
@@ -305,13 +325,21 @@ export async function readAsyncJson(
 }
 
 export async function readAsyncQueryResponse(response: Response) {
+  const httpStatus = response.status;
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
-    return retryableImageHttpStatus(response.status) ? ASYNC_QUERY_RETRY : ASYNC_QUERY_FAILED;
+    return observeAsyncImageQuery(
+      retryableImageHttpStatus(httpStatus) ? ASYNC_QUERY_RETRY : ASYNC_QUERY_UNKNOWN,
+      { httpStatus },
+    );
   }
   const { payload, readFailed } = await readAsyncJson(response);
-  if (readFailed) return ASYNC_QUERY_RETRY;
-  return payload ? { payload } : ASYNC_QUERY_FAILED;
+  if (readFailed) return observeAsyncImageQuery(ASYNC_QUERY_RETRY, { httpStatus });
+  if (!payload) return observeAsyncImageQuery(ASYNC_QUERY_UNKNOWN, { httpStatus });
+  const code = payload.code;
+  return typeof code === 'number' && Number.isSafeInteger(code) && code >= 0
+    ? { payload, httpStatus, upstreamCode: code }
+    : { payload, httpStatus };
 }
 
 export async function readAsyncQueryImages(
@@ -323,21 +351,23 @@ export async function readAsyncQueryImages(
   resultMode: ImageResultMode,
 ): Promise<AsyncImageQuery> {
   if (!Array.isArray(values) || values.length === 0 || values.length > requestedCount)
-    return ASYNC_QUERY_FAILED;
-  const images: (ImageResult | null)[] = [];
+    return ASYNC_QUERY_UNKNOWN;
+  const urls: URL[] = [];
   for (const value of values) {
-    const image = await downloadResultImage(
-      jsonObject(value)?.url,
-      download,
-      signal,
-      resultMode,
-      true,
-    );
-    images.push(image);
+    const url = safeResultUrl(jsonObject(value)?.url);
+    if (!url) return ASYNC_QUERY_UNKNOWN;
+    urls.push(url);
+  }
+  const images: (ImageResult | null)[] = [];
+  try {
+    for (const url of urls)
+      images.push(await downloadPublicImage(url, download, signal, resultMode, true));
+  } catch {
+    return ASYNC_QUERY_RETRY;
   }
   return images.some((image) => image !== null)
     ? { state: 'returned', upstreamTaskId, images }
-    : ASYNC_QUERY_FAILED;
+    : ASYNC_QUERY_UNKNOWN;
 }
 
 export async function readSyncJsonPayload(response: Response): Promise<Record<string, unknown>> {

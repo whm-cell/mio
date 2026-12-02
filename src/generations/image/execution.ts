@@ -1,3 +1,4 @@
+import type { LogContext } from '@mio/foundation/logging';
 import type { ImageDriver, ImageInput, ImageRouteConfig } from './contracts.ts';
 import type { ImageAdmissionSnapshot } from '../../providers/contracts.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
@@ -85,11 +86,19 @@ export interface GenerationExecution {
   checkpoint: CheckpointRef | null;
 }
 
-export type ImageQueryOutcome =
+export type ImageQueryDiagnostics = Pick<
+  LogContext,
+  'httpStatus' | 'upstreamCode' | 'queryOutcome'
+>;
+
+export type ImageQueryOutcome = (
   | { state: 'processing' }
   | { state: 'returned' }
-  | { state: 'failed'; code: string }
+  | { state: 'failed'; code: 'IMAGE_QUERY_FAILED' | 'IMAGE_QUERY_LIMIT' }
+  | { state: 'unknown'; code: 'IMAGE_QUERY_UNKNOWN' }
   | {
       state: 'retry';
       code: 'IMAGE_QUERY_UNKNOWN' | 'IMAGE_DOWNLOAD_FAILED' | 'IMAGE_STORAGE_UNAVAILABLE';
-    };
+    }
+) &
+  ImageQueryDiagnostics;

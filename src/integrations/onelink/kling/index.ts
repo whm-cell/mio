@@ -3,10 +3,12 @@ import { withPublicHttps } from '../public-https.ts';
 import {
   ASYNC_QUERY_FAILED,
   ASYNC_QUERY_RETRY,
+  ASYNC_QUERY_UNKNOWN,
   ASYNC_TASK_ID,
   asyncResponseObservation,
   joinOneLinkPath,
   jsonObject,
+  observeAsyncImageQuery,
   readAsyncJson,
   readAsyncQueryImages,
   readAsyncQueryResponse,
@@ -27,7 +29,9 @@ const KLING_IN_FLIGHT_STATUSES = new Set([
   'queueing',
   'in_progress',
   'processing',
+  'running',
 ]);
+const KLING_FAILED_STATUSES = new Set(['failed', 'cancelled', 'canceled']);
 const KLING_COMPLETED_STATUSES = new Set(['succeed', 'success']);
 
 function normalizeKlingTaskStatus(raw: unknown): string {
@@ -117,7 +121,7 @@ export function createRoutedKlingImageProtocol(
     },
     async query(input, apiKey, upstreamTaskId, _queryAttempt, signal) {
       const endpoint = substituteTaskId(route.queryPathTemplate, upstreamTaskId, 'kling-images');
-      if (!endpoint) return ASYNC_QUERY_FAILED;
+      if (!endpoint) return observeAsyncImageQuery(ASYNC_QUERY_UNKNOWN);
       try {
         const response = await transport(endpoint, {
           method: 'GET',
@@ -127,14 +131,23 @@ export function createRoutedKlingImageProtocol(
         });
         const result = await readAsyncQueryResponse(response);
         if ('state' in result) return result;
-        const { payload } = result;
+        const { payload, ...diagnostics } = result;
         const data = jsonObject(payload.data);
-        if (payload.code !== 0 || !data || data.task_id !== upstreamTaskId)
-          return ASYNC_QUERY_FAILED;
+        if (
+          payload.code !== 0 ||
+          !data ||
+          data.task_id !== upstreamTaskId ||
+          ('task_id' in payload && payload.task_id !== upstreamTaskId)
+        )
+          return observeAsyncImageQuery(ASYNC_QUERY_UNKNOWN, diagnostics);
         const status = normalizeKlingTaskStatus(data.task_status);
-        if (KLING_IN_FLIGHT_STATUSES.has(status)) return { state: 'processing', upstreamTaskId };
-        if (!KLING_COMPLETED_STATUSES.has(status)) return ASYNC_QUERY_FAILED;
-        return await readAsyncQueryImages(
+        if (KLING_IN_FLIGHT_STATUSES.has(status))
+          return observeAsyncImageQuery({ state: 'processing', upstreamTaskId }, diagnostics);
+        if (KLING_FAILED_STATUSES.has(status))
+          return observeAsyncImageQuery(ASYNC_QUERY_FAILED, diagnostics);
+        if (!KLING_COMPLETED_STATUSES.has(status))
+          return observeAsyncImageQuery(ASYNC_QUERY_UNKNOWN, diagnostics);
+        const outcome = await readAsyncQueryImages(
           jsonObject(data.task_result)?.images,
           input.n ?? 1,
           upstreamTaskId,
@@ -142,8 +155,9 @@ export function createRoutedKlingImageProtocol(
           signal,
           resultMode,
         );
+        return observeAsyncImageQuery(outcome, diagnostics);
       } catch {
-        return ASYNC_QUERY_RETRY;
+        return observeAsyncImageQuery(ASYNC_QUERY_RETRY);
       }
     },
   };

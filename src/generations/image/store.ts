@@ -102,7 +102,7 @@ async function settleImageQuery(
   outcome: ImageQueryOutcome,
   requested: number,
 ): Promise<{ state: string; code: string | null }> {
-  if (outcome.state === 'failed') return { state: 'failed', code: outcome.code };
+  if (outcome.state === 'failed' || outcome.state === 'unknown') return outcome;
   const needsOutputCount =
     outcome.state === 'returned' ||
     (outcome.state === 'retry' && outcome.code !== 'IMAGE_QUERY_UNKNOWN');

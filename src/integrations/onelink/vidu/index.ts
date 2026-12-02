@@ -3,10 +3,12 @@ import { withPublicHttps } from '../public-https.ts';
 import {
   ASYNC_QUERY_FAILED,
   ASYNC_QUERY_RETRY,
+  ASYNC_QUERY_UNKNOWN,
   ASYNC_TASK_ID,
   asyncResponseObservation,
   dataUrlFromBytes,
   joinOneLinkPath,
+  observeAsyncImageQuery,
   readAsyncJson,
   readAsyncQueryImages,
   readAsyncQueryResponse,
@@ -19,6 +21,9 @@ import type {
   ImageResultMode,
   ReadImage,
 } from '../shared/index.ts';
+
+const VIDU_IN_FLIGHT_STATES = new Set(['created', 'queueing', 'queued', 'processing', 'running']);
+const VIDU_FAILED_STATES = new Set(['failed', 'cancelled', 'canceled']);
 
 export function createRoutedViduImageProtocol(
   route: ImageRouteConfig,
@@ -81,7 +86,7 @@ export function createRoutedViduImageProtocol(
     },
     async query(input, apiKey, upstreamTaskId, _queryAttempt, signal) {
       const endpoint = substituteTaskId(route.queryPathTemplate, upstreamTaskId, 'vidu-images');
-      if (!endpoint) return ASYNC_QUERY_FAILED;
+      if (!endpoint) return observeAsyncImageQuery(ASYNC_QUERY_UNKNOWN);
       try {
         const response = await transport(endpoint, {
           method: 'GET',
@@ -91,13 +96,21 @@ export function createRoutedViduImageProtocol(
         });
         const result = await readAsyncQueryResponse(response);
         if ('state' in result) return result;
-        const { payload } = result;
-        if ('id' in payload && payload.id !== upstreamTaskId) return ASYNC_QUERY_FAILED;
+        const { payload, ...diagnostics } = result;
         const state = payload.state;
-        if (state === 'created' || state === 'queueing' || state === 'processing')
-          return { state: 'processing', upstreamTaskId };
-        if (state !== 'success') return ASYNC_QUERY_FAILED;
-        return await readAsyncQueryImages(
+        if (
+          ('code' in payload && payload.code !== 0) ||
+          ('id' in payload && payload.id !== upstreamTaskId) ||
+          ('task_id' in payload && payload.task_id !== upstreamTaskId) ||
+          typeof state !== 'string'
+        )
+          return observeAsyncImageQuery(ASYNC_QUERY_UNKNOWN, diagnostics);
+        if (VIDU_IN_FLIGHT_STATES.has(state))
+          return observeAsyncImageQuery({ state: 'processing', upstreamTaskId }, diagnostics);
+        if (VIDU_FAILED_STATES.has(state))
+          return observeAsyncImageQuery(ASYNC_QUERY_FAILED, diagnostics);
+        if (state !== 'success') return observeAsyncImageQuery(ASYNC_QUERY_UNKNOWN, diagnostics);
+        const outcome = await readAsyncQueryImages(
           payload.creations,
           input.n ?? 1,
           upstreamTaskId,
@@ -105,8 +118,9 @@ export function createRoutedViduImageProtocol(
           signal,
           resultMode,
         );
+        return observeAsyncImageQuery(outcome, diagnostics);
       } catch {
-        return ASYNC_QUERY_RETRY;
+        return observeAsyncImageQuery(ASYNC_QUERY_RETRY);
       }
     },
   };

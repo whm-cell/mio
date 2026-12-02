@@ -268,7 +268,11 @@ interface ImageBytes {
   sha256: string;
 }
 
-async function readDownload(response: Response): Promise<ImageBytes | undefined> {
+async function readDownload(
+  response: Response,
+  headersAt: number,
+  metrics: AsyncImageMetrics,
+): Promise<ImageBytes | undefined> {
   if (!response.ok || !response.body) {
     await response.body?.cancel().catch(() => {});
     if (retryableImageHttpStatus(response.status)) throw new Error('IMAGE_DOWNLOAD_FAILED');
@@ -294,25 +298,30 @@ async function readDownload(response: Response): Promise<ImageBytes | undefined>
       chunks.push(part.value);
       hash.update(part.value);
     }
-    const format = (['png', 'jpeg', 'webp'] as const).find((value) =>
-      matchesImageSignature(prefix.subarray(0, prefixSize), `image/${value}`),
-    );
-    if (format) return { bytes: Buffer.concat(chunks, size), format, sha256: hash.digest('hex') };
   } finally {
+    metrics.downloadBodyMs = (metrics.downloadBodyMs ?? 0) + (monotonicMs() - headersAt);
     await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
+  const format = (['png', 'jpeg', 'webp'] as const).find((value) =>
+    matchesImageSignature(prefix.subarray(0, prefixSize), `image/${value}`),
+  );
+  if (format) return { bytes: Buffer.concat(chunks, size), format, sha256: hash.digest('hex') };
 }
 
 async function readResult(
   image: ImageResult,
   defaultFormat: ImageFormat,
+  metrics: AsyncImageMetrics,
 ): Promise<ImageBytes | undefined> {
   if ('download' in image) {
     let complete: ImageBytes | undefined;
+    const downloadAt = monotonicMs();
     try {
       await image.download(async (response) => {
-        complete = await readDownload(response);
+        const headersAt = monotonicMs();
+        metrics.downloadTtfbMs = (metrics.downloadTtfbMs ?? 0) + (headersAt - downloadAt);
+        complete = await readDownload(response, headersAt, metrics);
       });
     } catch (error) {
       if (!complete) throw error;
@@ -331,6 +340,8 @@ async function readResult(
 
 export interface AsyncImageMetrics {
   downloadMs: number;
+  downloadTtfbMs?: number;
+  downloadBodyMs?: number;
   cosPutMs: number;
   totalBytes: number;
 }
@@ -358,7 +369,7 @@ export async function materializeAsyncGeneration(
     const downloaded = await Promise.all(
       pending.slice(offset, offset + 2).map(async ({ image, index }) => {
         try {
-          const data = await readResult(image, format);
+          const data = await readResult(image, format, metrics);
           if (data) {
             metrics.totalBytes += data.bytes.length;
             return { ...data, index };

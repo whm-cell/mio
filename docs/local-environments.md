@@ -101,7 +101,7 @@ pnpm start:dev
    curl -sS -b .runtime/dev/onelink-review/cookies http://localhost:4310/api/v1/providers/onelink
    ```
 
-2. 若尚未保存 Key，将 `{"apiKey":"本人授权的万联 Key","expectedRevision":0}` 写入 600 权限的 `credential.json`；已有配置则使用上一步返回的最新 revision，注意这会轮换当前 Key。只通过文件提交，不把明文放在命令行或共享日志。接着显式发现目录，读取实际 `modelRef`、`revision` 和待适配状态。
+2. 若尚未保存 Key，将 `{"apiKey":"本人授权的万联 Key","expectedRevision":0}` 写入 600 权限的 `credential.json`；已有配置则使用上一步返回的最新 revision，注意这会轮换当前 Key。只通过文件提交，不把明文放在命令行或共享日志。需要核对新 Key 的发现结果时显式调用 `/test`。模型目录显示已上架且有启用路由的型号，同时返回当前 revision。
 
    ```sh
    curl -sS -X PUT -b .runtime/dev/onelink-review/cookies -H 'Origin: http://localhost:4310' -H 'Content-Type: application/json' --data-binary @.runtime/dev/onelink-review/credential.json http://localhost:4310/api/v1/providers/onelink/credential
@@ -109,13 +109,13 @@ pnpm start:dev
    curl -sS -b .runtime/dev/onelink-review/cookies http://localhost:4310/api/v1/providers/onelink/models
    ```
 
-3. 用刚返回的稳定引用和最新 revision 编辑展示信息；不要求该模型已经可运行。每次写入后重新读取 revision，`null` 可清除覆盖。
+3. 已上架型号可用稳定引用和最新 revision 编辑展示信息。若目标尚未登记路由，先完成第 4 步。每次写入后重新读取 revision，`null` 可清除覆盖。
 
    ```sh
    curl -sS -X PATCH -b .runtime/dev/onelink-review/cookies -H 'Origin: http://localhost:4310' -H 'Content-Type: application/json' -d '{"modelRef":"MODEL_REF","expectedRevision":REV,"name":"我的模型","description":"开发用途"}' http://localhost:4310/api/v1/providers/onelink/models
    ```
 
-4. 只为当前发现且有可靠协议依据的模型导入[单轨模型路由目录](providers.md#受控适配声明与实际验证)：先取得当前 Key 的成功模型目录，再按路由契约准备私有 `routes.json`。官方文档仅提供协议参考，不能创建或替代本人已发现的目录成员；如下通过 `route:dev` 显式导入 `mio_dev`（清除 shell 继承的其他环境设置），导入不会创建成员或直接标为 `verified`。
+4. 按可信协议依据准备私有 `routes.json`，通过 `route:dev` 向 `mio_dev` 导入[平台路由](providers.md#受控适配声明与实际验证)。导入按启用路由登记新平台型号，已有下架项配置启用路由后由管理员开启可见性。实测仍来自执行结果。
 
    ```sh
    pnpm route:dev .runtime/dev/onelink-review/routes.json

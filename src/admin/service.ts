@@ -35,6 +35,7 @@ import type { Category, PlatformRouteRecord } from '../providers/contracts.ts';
 import {
   serializeRouteInputSnapshot,
   validateModelRouteEntry,
+  validateRouteImportPayload,
 } from '../providers/onelink/router.ts';
 import { AUDIO_ROUTES } from '../providers/onelink/audio.ts';
 import { VOICE_DRIVER } from '../providers/onelink/voices.ts';
@@ -1123,7 +1124,7 @@ export function createAdminService(
       }
       const payload = input.routes ?? [input.route];
       try {
-        return await providers.importRoutes(payload, {
+        return await providers.importRouteEntries(validateRouteImportPayload(payload), {
           actorType: 'admin',
           actorId: principal.admin.id,
           actorName: principal.admin.username,
@@ -1179,13 +1180,16 @@ export function createAdminService(
         throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'REVISION_NOT_RESTORABLE');
       }
       try {
-        const result = await providers.importRoutes([target.after_route], {
-          actorType: 'admin',
-          actorId: principal.admin.id,
-          actorName: principal.admin.username,
-          summary: summary ?? `Rollback to v${target.declaration_version}`,
-          actionOverride: 'rollback',
-        });
+        const result = await providers.importRouteEntries(
+          validateRouteImportPayload([target.after_route]),
+          {
+            actorType: 'admin',
+            actorId: principal.admin.id,
+            actorName: principal.admin.username,
+            summary: summary ?? `Rollback to v${target.declaration_version}`,
+            actionOverride: 'rollback',
+          },
+        );
         const created = result.revisions[0];
         return {
           revisionId: created?.id ?? target.id,

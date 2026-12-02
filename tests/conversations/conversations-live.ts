@@ -110,15 +110,6 @@ async function main() {
     const discovery = (await discovered.json()) as { status: string; ids: string[] };
     assert.equal(discovery.status, 'connected');
     assert(discovery.ids.includes(modelId), 'Exact live model is absent from current directory');
-    const directory = (await (await call('/api/v1/providers/onelink/models')).json()) as {
-      provider: {
-        credentialVersion: number;
-        catalog: { version: number };
-      };
-      items: { modelId: string; modelRef: string; modelKey: string }[];
-    };
-    const model = directory.items.find((item) => item.modelId === modelId)!;
-    assert(model);
     const current = (await (await call('/api/v1/providers/onelink')).json()) as {
       revision: number;
     };
@@ -126,10 +117,16 @@ async function main() {
       dev.runtimeEnv,
       ownerAccount.userId,
       current.revision,
-      model.modelRef,
+      `onelink:chat:${modelId}`,
       protocol as 'openai-chat' | 'anthropic-messages',
       'OneLink text protocol documentation and persistent mio_dev protocol probe',
     );
+    const directory = (await (await call('/api/v1/providers/onelink/models')).json()) as {
+      provider: { credentialVersion: number; catalog: { version: number } };
+      items: { modelId: string; modelRef: string; modelKey: string; discovered: boolean }[];
+    };
+    const model = directory.items.find((item) => item.modelId === modelId);
+    assert(model?.discovered, 'Exact model is missing from the visible platform catalog');
     assert.equal(
       (
         await call('/api/v1/providers/onelink/models', 'PATCH', {

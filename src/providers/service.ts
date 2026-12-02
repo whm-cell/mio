@@ -39,6 +39,7 @@ import {
   legacyReference,
 } from './catalog.ts';
 import { validateRouteImportPayload } from './onelink/router.ts';
+import type { ValidatedModelRoute } from './onelink/router.ts';
 import { videoCapabilityModes } from './onelink/video-route.ts';
 import { discoverModels, DiscoveryError } from '../integrations/onelink/models.ts';
 import type { ModelTransport, DiscoveredModel } from '../integrations/onelink/models.ts';
@@ -242,6 +243,13 @@ export function createProviderService(
     if (routeError) throw new ProviderError(HTTP_STATUS.CONFLICT, routeError);
     return { row, model, adaptation: adaptation! };
   };
+  const importRouteEntries = (
+    entries: readonly ValidatedModelRoute[],
+    actor?: RouteRevisionActor,
+  ) => {
+    assertOpen();
+    return store.importRouteEntries(entries, actor);
+  };
   const audio = createProviderAudioService(store, config, assertOpen);
   return {
     ...audio,
@@ -441,9 +449,9 @@ export function createProviderService(
       assertOpen();
       await store.recordVerification(actor.userId, snapshot, evidence);
     },
-    importRoutes(input: unknown, actor?: RouteRevisionActor) {
-      assertOpen();
-      return store.importRouteEntries(validateRouteImportPayload(input), actor);
+    importRouteEntries,
+    async importRoutes(input: unknown, actor?: RouteRevisionActor) {
+      return importRouteEntries(validateRouteImportPayload(input), actor);
     },
     deleteRoutes(rawModelId: string, actor: RouteRevisionActor, operation?: ProviderOperation) {
       assertOpen();

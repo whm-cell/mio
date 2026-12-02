@@ -43,6 +43,10 @@ export class GenerationFiles {
     return join(this.root, jobId);
   }
 
+  private async prepareDirectory(directory: string): Promise<void> {
+    if (await mkdir(directory, { recursive: true, mode: 0o700 })) await syncDirectory(this.root);
+  }
+
   private path(jobId: string, file: string): string {
     const directory = this.directory(jobId);
     const path = resolve(this.root, file);
@@ -55,7 +59,13 @@ export class GenerationFiles {
     const revision = checkpoint.revision + 1;
     const bytes = Buffer.from(JSON.stringify({ ...checkpoint, revision }));
     const temporary = join(directory, 'receipt-' + createId() + '.tmp');
-    await durableWrite(temporary, bytes);
+    try {
+      await durableWrite(temporary, bytes);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw error;
+      await this.prepareDirectory(directory);
+      await durableWrite(temporary, bytes);
+    }
     await rename(temporary, join(directory, 'receipt.json'));
     await syncDirectory(directory);
     checkpoint.revision = revision;
@@ -90,7 +100,7 @@ export class GenerationFiles {
       attempts: 0,
       lastRecoverySequence: 0,
     };
-    if (await mkdir(directory, { recursive: true, mode: 0o700 })) await syncDirectory(this.root);
+    await this.prepareDirectory(directory);
     let ref = previous?.ref;
     const received = new Set(checkpoint.images.map((image) => image.index));
     const missing = Array.from({ length: expectedCount }, (_, index) => index).filter(

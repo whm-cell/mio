@@ -124,6 +124,7 @@ it('replays each retained geometry key order after reopening without credentials
         requestedCount: 1,
         status: 'accepted',
         errorCode: null,
+        recoverable: false,
         assetIds: [],
         outputs: [],
       });

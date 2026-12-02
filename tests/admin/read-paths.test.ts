@@ -385,7 +385,7 @@ async function monitoringFixture(migrate = true) {
 }
 
 it.each(['24h', '7d', '30d', 'all'] as const)(
-  'preserves exact %s windows, overlapping storage buckets, unknown totals, recent limits and output counts',
+  'preserves exact %s windows, terminal storage failures, unknown totals, recent limits and output counts',
   async (window) => {
     const f = await monitoringFixture();
     const ageDays = [0.125, 2, 12, 50];
@@ -407,8 +407,13 @@ it.each(['24h', '7d', '30d', 'all'] as const)(
       "INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,raw_key,state,expires_at) VALUES($1,'fixture','a','image/png',1,'synthetic','ready',now()+interval '1 day')",
       [asset],
     );
-    const jobs: { id: string; state: string; storage: boolean; execution: boolean; age: number }[] =
-      [];
+    const jobs: {
+      id: string;
+      state: string;
+      errorCode: string | null;
+      execution: boolean;
+      age: number;
+    }[] = [];
     const requests: { id: string; status: string; age: number }[] = [];
     for (const [group, age] of ageDays.entries()) {
       const conversation = randomUUID();
@@ -419,19 +424,23 @@ it.each(['24h', '7d', '30d', 'all'] as const)(
       for (let n = 0; n < 40; n++) {
         const id = randomUUID(),
           state = states[n % states.length]!,
-          storage = n % 3 === 0,
+          legacyStorage = n % 3 === 0,
           execution = n % 4 !== 0,
           days = age + n / 86400;
-        jobs.push({ id, state, storage: storage && execution, execution, age: days });
+        const errorCode =
+          state === 'processing' || (state === 'failed' && n % 20 === 8)
+            ? 'IMAGE_STORAGE_UNAVAILABLE'
+            : null;
+        jobs.push({ id, state, errorCode, execution, age: days });
         await f.pool.query(
-          `INSERT INTO mio_image_jobs(id,owner_id,request_id,input_hash,command,state,route_snapshot,created_at)
-        VALUES($1,'fixture',$1,'synthetic',$2::jsonb,$3,$4::jsonb,now()-$5::double precision*interval '1 day')`,
-          [id, n % 2 ? { model: 'm' } : {}, state, n % 2 ? { driver: 'd' } : null, days],
+          `INSERT INTO mio_image_jobs(id,owner_id,request_id,input_hash,command,state,error_code,route_snapshot,created_at)
+        VALUES($1,'fixture',$1,'synthetic',$2::jsonb,$3,$4,$5::jsonb,now()-$6::double precision*interval '1 day')`,
+          [id, n % 2 ? { model: 'm' } : {}, state, errorCode, n % 2 ? { driver: 'd' } : null, days],
         );
         if (execution)
           await f.pool.query(
             "INSERT INTO mio_image_executions(job_id,phase,storage_failed) VALUES($1,'done',$2)",
-            [id, storage],
+            [id, legacyStorage],
           );
         if (n === 0)
           await f.pool.query(
@@ -468,6 +477,9 @@ it.each(['24h', '7d', '30d', 'all'] as const)(
     const limit = window === 'all' ? Infinity : window === '24h' ? 1 : window === '7d' ? 7 : 30;
     const selected = jobs.filter((j) => j.age < limit),
       selectedRequests = requests.filter((r) => r.age < limit);
+    const storageFailure = (job: (typeof jobs)[number]) =>
+      job.state === 'materialization_failed' ||
+      (job.state === 'failed' && job.errorCode === 'IMAGE_STORAGE_UNAVAILABLE');
     const imageTotals = {
       total: selected.length,
       completed: selected.filter((j) => j.state === 'completed').length,
@@ -475,23 +487,34 @@ it.each(['24h', '7d', '30d', 'all'] as const)(
         ['accepted', 'submitted', 'processing', 'materializing'].includes(j.state),
       ).length,
       rejected: selected.filter((j) => j.state === 'rejected').length,
-      upstreamFailed: selected.filter((j) => ['failed', 'unknown'].includes(j.state) && !j.storage)
-        .length,
-      storageFailed: selected.filter(
-        (j) => ['materialization_failed', 'partial'].includes(j.state) || j.storage,
+      upstreamFailed: selected.filter(
+        (j) => ['failed', 'unknown'].includes(j.state) && !storageFailure(j),
       ).length,
+      storageFailed: selected.filter((j) => j.state === 'partial' || storageFailure(j)).length,
     };
     expect(result.images.totals).toEqual(imageTotals);
     expect(
       Object.values(imageTotals)
         .slice(1)
         .reduce((sum, n) => sum + n, 0),
-    ).toBeGreaterThan(imageTotals.total);
+    ).toBe(imageTotals.total);
     expect(
       result.images.byModel.some((r) => r.modelId === 'unknown' && r.driver === 'unknown'),
     ).toBe(true);
-    expect(result.images.recentJobs.map((j) => j.id)).toEqual(
-      selected.slice(0, 30).map((j) => j.id),
+    expect(
+      result.images.recentJobs.map(({ id, phase, storageFailed, errorCode }) => ({
+        id,
+        phase,
+        storageFailed,
+        errorCode,
+      })),
+    ).toEqual(
+      selected.slice(0, 30).map((job) => ({
+        id: job.id,
+        phase: job.execution ? 'done' : null,
+        storageFailed: storageFailure(job),
+        errorCode: job.errorCode,
+      })),
     );
     expect(result.images.recentJobs[0]).toMatchObject({
       phase: null,

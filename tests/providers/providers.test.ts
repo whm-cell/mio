@@ -197,6 +197,7 @@ it('returns visible platform chat, image and video models to a logged-in user wi
   ];
   await store.importRoutes(routes);
   const queries = vi.spyOn(Pool.prototype, 'query');
+  const connections = vi.spyOn(Pool.prototype, 'connect');
   try {
     const response = await call(`${base}/models`);
     expect(response.status).toBe(200);
@@ -223,13 +224,20 @@ it('returns visible platform chat, image and video models to a logged-in user wi
         }),
       }),
     ]);
-    const reads = queries.mock.calls.filter(
+    const catalogReadIndex = queries.mock.calls.findIndex(
       ([sql]) => typeof sql === 'string' && sql.includes('mio_provider_catalog_models'),
     );
-    expect(reads).toHaveLength(1);
-    expect(reads[0]![0]).toMatch(/^SELECT /);
+    expect(catalogReadIndex).toBeGreaterThanOrEqual(0);
+    const providerPool = queries.mock.contexts[catalogReadIndex];
+    const providerStatements = queries.mock.calls.filter(
+      (_call, index) => queries.mock.contexts[index] === providerPool,
+    );
+    expect(providerStatements).toHaveLength(1);
+    expect(providerStatements[0]![0]).toMatch(/^SELECT /);
+    expect(connections.mock.contexts.filter((client) => client === providerPool)).toHaveLength(1);
     expect(outbound).toHaveLength(0);
   } finally {
+    connections.mockRestore();
     queries.mockRestore();
     await pool.query('DELETE FROM mio_provider_model_routes WHERE raw_model_id=ANY($1::text[])', [
       routes.map((route) => route.rawModelId),
@@ -611,6 +619,7 @@ it('rejects same-name malformed default indexes and missing schema without leaki
   for (const definition of [
     'CREATE UNIQUE INDEX mio_provider_usage_default ON mio_provider_model_preferences(provider_id,raw_model_id) WHERE is_default',
     'CREATE UNIQUE INDEX mio_provider_usage_default ON mio_provider_model_preferences(provider_id,usage) WHERE is_default AND false',
+    'CREATE UNIQUE INDEX mio_provider_usage_default ON mio_provider_model_preferences(provider_id) INCLUDE(usage) WHERE is_default',
   ]) {
     await pool.query('DROP INDEX mio_provider_usage_default');
     await pool.query(definition);
@@ -621,6 +630,16 @@ it('rejects same-name malformed default indexes and missing schema without leaki
       await pool.query('DROP INDEX mio_provider_usage_default');
       await pool.query(providerSchemaSQL);
     }
+  }
+  await pool.query('DROP INDEX mio_provider_usage_default');
+  try {
+    await pool.query(
+      'CREATE UNIQUE INDEX mio_provider_usage_default ON mio_provider_model_preferences(provider_id,usage) INCLUDE(updated_at) WHERE is_default',
+    );
+    await expect(checkProviderSchema(pool)).resolves.toBeUndefined();
+  } finally {
+    await pool.query('DROP INDEX mio_provider_usage_default');
+    await pool.query(providerSchemaSQL);
   }
   await pool.query('CREATE SCHEMA provider_missing');
   const missing = new URL(probeConfig.databaseURL);

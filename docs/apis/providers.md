@@ -35,7 +35,7 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 输入：`{apiKey,expectedRevision}`。初建 revision=0，否则为当前非负整数且小于 2147483647。Key 非空、最多 4096 字节，无空白、控制字符、`*` 或 `•`，且能由 Node `Headers` 构造 `Authorization: Bearer <apiKey>`。
 
-成功：200 ProviderView；初建 enabled=true、水印 false。轮换递增凭据版本，清空本凭据尝试、auth=unchecked，旧目录和模型留历史，保留偏好/default 目标，须重新成功发现。
+成功：200 ProviderView；初建 enabled=true、水印 false。轮换递增凭据版本，清空最近尝试，将认证状态重置为 unchecked。旧发现保留为历史，旧实测失效，偏好和默认目标保留。chat、image 和 video 按新 Key、平台上架、路由就绪和本人偏好取得资格。voice 须等待新 Key 的成功发现。
 
 错误：400 PROVIDER_KEY_INVALID，409 PROVIDER_REVISION_CONFLICT。
 

@@ -147,6 +147,22 @@ function videoUnavailable(): GenerationError {
   return new GenerationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VIDEO_UNAVAILABLE');
 }
 
+function requireVideoModelEligibility(
+  admission: Awaited<ReturnType<ProviderService['videoAdmission']>>,
+): void {
+  const reason = admission.unavailableReason;
+  if (
+    reason === 'MODEL_HIDDEN' ||
+    reason === 'PROVIDER_NOT_CONFIGURED' ||
+    reason === 'PROVIDER_DISABLED' ||
+    reason === 'PROVIDER_AUTH_REJECTED'
+  )
+    throw new ProviderError(
+      reason === 'PROVIDER_NOT_CONFIGURED' ? HTTP_STATUS.NOT_FOUND : HTTP_STATUS.CONFLICT,
+      reason,
+    );
+}
+
 function requireVideoMode(
   admission: Awaited<ReturnType<ProviderService['videoAdmission']>>,
   mode: VideoMode,
@@ -225,18 +241,7 @@ export function createVideoGenerationService(
     signal.throwIfAborted();
     const admission = await currentProvider().videoAdmission(actor, modelRef);
     signal.throwIfAborted();
-    if (
-      admission.unavailableReason === 'MODEL_HIDDEN' ||
-      admission.unavailableReason === 'PROVIDER_NOT_CONFIGURED' ||
-      admission.unavailableReason === 'PROVIDER_DISABLED' ||
-      admission.unavailableReason === 'PROVIDER_AUTH_REJECTED'
-    )
-      throw new ProviderError(
-        admission.unavailableReason === 'PROVIDER_NOT_CONFIGURED'
-          ? HTTP_STATUS.NOT_FOUND
-          : HTTP_STATUS.CONFLICT,
-        admission.unavailableReason,
-      );
+    requireVideoModelEligibility(admission);
     if (admission.capabilitiesVersion !== expectedCapabilitiesVersion)
       throw new GenerationError(HTTP_STATUS.CONFLICT, 'VIDEO_CAPABILITIES_STALE');
     requireVideoMode(admission, mode);
@@ -584,6 +589,7 @@ export function createVideoGenerationService(
         const admission = await currentProvider().videoAdmission(actor, intent.modelRef);
         turnSignal?.throwIfAborted();
         // The tool checks availability and mode before looking up its durable request.
+        requireVideoModelEligibility(admission);
         requireVideoMode(admission, intent.parameters.mode);
         // Property order is part of the stored video request hash.
         const request: VideoCreateRequest = {

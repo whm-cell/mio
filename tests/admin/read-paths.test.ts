@@ -1,6 +1,10 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
 import { Pool } from 'pg';
 import { expect, it, onTestFinished, vi } from 'vitest';
+import { createAdminHandler } from '../../src/admin/http.ts';
+import { listenLoopback } from '../support/http-server.ts';
+import type { AdminModelCatalogItem } from '../../src/admin/contracts.ts';
 import { AdminStore, createAdminStore } from '../../src/admin/store.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { computeSchemaSQL } from '../../src/compute/schema.ts';
@@ -267,6 +271,10 @@ it('counts platform successes before discovery without personal rows and expires
     legacyVideoRouteEntries(['vega-1.5-pro'])[0]!,
   ];
   await f.store.importRoutes(routes);
+  await f.pool.query(
+    `UPDATE mio_provider_catalog_models SET supplier_metadata='{"description":"Platform probe description","scope":"fixture"}'
+     WHERE raw_model_id='catalog-v2-image'`,
+  );
   await service.save(actor, 0, 'synthetic-first-key');
   await service.save(second, 0, 'synthetic-second-key');
   const model = async (usage: 'chat' | 'image' | 'video', owner = actor) =>
@@ -325,12 +333,27 @@ it('counts platform successes before discovery without personal rows and expires
     expect(snapshot.catalogVersion).toBeNull();
     await service.recordVerification(actor, snapshot, 'synthetic-success');
   }
-  const counts = async () =>
-    (await f.adminService.listModels({})).items.map((item) => [
+  const token = randomUUID();
+  await f.admin.createSession(
+    f.account.id,
+    createHash('sha256').update(token).digest('hex'),
+    new Date(Date.now() + 60_000),
+  );
+  const server = createServer(createAdminHandler(f.adminService, []));
+  onTestFinished(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = await listenLoopback(server);
+  const counts = async () => {
+    const response = await fetch(`http://127.0.0.1:${address.port}/api/v1/admin/models`, {
+      headers: { cookie: `mio.admin_session=${token}` },
+    });
+    expect(response.status).toBe(200);
+    const view = (await response.json()) as { items: AdminModelCatalogItem[] };
+    return view.items.map((item) => [
       item.userVerifiedChatCount,
       item.userVerifiedImageCount,
       item.userVerifiedVideoCount,
     ]);
+  };
   expect(await counts()).toEqual([
     [1, 0, 0],
     [0, 1, 0],
@@ -351,6 +374,17 @@ it('counts platform successes before discovery without personal rows and expires
   ]);
 
   await service.preference(actor, (await service.get(actor))!.revision, image.modelRef, {
+    name: 'Personal name',
+  });
+  await expect(model('image')).resolves.toMatchObject({
+    modelRef: image.modelRef,
+    name: 'Personal name',
+    description: 'Platform probe description',
+    supplierMetadata: { description: 'Platform probe description', scope: 'fixture' },
+    supplierMetadataSource: null,
+  });
+  expect((await service.listImageModels(actor))[0]).toMatchObject({
+    modelRef: image.modelRef,
     name: 'Personal name',
   });
   const owner = (await service.get(actor))!;

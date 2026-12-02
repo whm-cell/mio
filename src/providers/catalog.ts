@@ -247,7 +247,10 @@ function modelItem(
   const videoReason = providerError ?? platformRouteError(video, videoPreference, videoRuntime);
   const modelRef = modelReference(key);
   const displayLabel = platform?.display_label ?? null;
-  const supplierMetadata = personal?.supplier_metadata ?? platform?.supplier_metadata ?? {};
+  const supplierMetadata =
+    personal && personal.metadata_source !== null
+      ? personal.supplier_metadata
+      : (platform?.supplier_metadata ?? {});
   const supplierDescription = supplierMetadata.description;
   const videoImplemented = video ? videoReady(video, videoRuntime) : false;
   return {

@@ -471,8 +471,8 @@ export async function checkProviderSchema(pool: Pick<Pool, 'query'>): Promise<vo
       [2950, 25, 25, 23, 25, 25, 1184, 25, 3802],
     ],
     [
-      'SELECT provider_id,raw_model_id,usage,enabled,is_default,updated_at FROM mio_provider_model_preferences LIMIT 0',
-      [2950, 25, 25, 16, 16, 1184],
+      'SELECT provider_id,raw_model_id,usage,enabled,is_default,updated_at,model_ref FROM mio_provider_model_preferences LIMIT 0',
+      [2950, 25, 25, 16, 16, 1184, 25],
     ],
     [
       'SELECT model_key,provider_type,raw_model_id,display_label,vendor_label,category,description,supplier_metadata,user_visible,call_notes,origin_source,updated_by,created_at,updated_at FROM mio_provider_catalog_models LIMIT 0',
@@ -551,7 +551,8 @@ export async function checkProviderSchema(pool: Pick<Pool, 'query'>): Promise<vo
     }>(
       `SELECT i.indisunique AS unique,i.indisvalid AS valid,i.indisready AS ready,
          ARRAY(SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY k(num,position)
-           JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.num ORDER BY k.position) AS columns
+           JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.num
+           WHERE k.position<=i.indnkeyatts ORDER BY k.position) AS columns
        FROM pg_index i WHERE i.indrelid=$1::regclass AND i.indisprimary`,
       [table],
     );
@@ -579,7 +580,8 @@ export async function checkProviderSchema(pool: Pick<Pool, 'query'>): Promise<vo
   }>(`
     SELECT i.indisunique AS unique,i.indisvalid AS valid,i.indisready AS ready,
       ARRAY(SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY k(num,position)
-        JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.num ORDER BY k.position) AS columns,
+        JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.num
+           WHERE k.position<=i.indnkeyatts ORDER BY k.position) AS columns,
       pg_get_expr(i.indpred,i.indrelid) AS predicate,i.indexprs IS NULL AS plain
     FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid JOIN pg_namespace n ON n.oid=c.relnamespace
     WHERE c.relname='mio_provider_usage_default' AND n.nspname=current_schema()

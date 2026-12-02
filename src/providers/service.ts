@@ -83,9 +83,8 @@ export function createProviderService(
     const version = capabilityVersion([
       'video-capabilities-v2',
       row.id,
-      row.enabled,
       row.credential_version,
-      row.credential_auth_state,
+      reason,
       model.model_key,
       route ? [route.profile, route.enabled, route.declarationVersion, route.route] : null,
       preference?.enabled ?? true,

@@ -126,6 +126,21 @@ it('enforces route and verification primary keys and active schema columns uncon
     await expect(checkProviderSchema(pool)).resolves.toBeUndefined();
   }));
 
+it('checks actual preference primary key columns separately from included columns', async () =>
+  databaseTest(async (pool) => {
+    await pool.query(providerSchemaSQL);
+    await pool.query(`ALTER TABLE mio_provider_model_preferences
+      DROP CONSTRAINT mio_provider_model_preferences_pkey,
+      ADD PRIMARY KEY(provider_id,raw_model_id) INCLUDE(usage)`);
+    await expect(checkProviderSchema(pool)).rejects.toThrow(
+      'primary key required on mio_provider_model_preferences',
+    );
+    await pool.query(`ALTER TABLE mio_provider_model_preferences
+      DROP CONSTRAINT mio_provider_model_preferences_pkey,
+      ADD PRIMARY KEY(provider_id,raw_model_id,usage) INCLUDE(updated_at)`);
+    await expect(checkProviderSchema(pool)).resolves.toBeUndefined();
+  }));
+
 it('upgrades valid success/empty success, failed and rotated observations without a static seed; reruns preserve identity', async () =>
   databaseTest(async (pool) => {
     await pool.query(legacyProviderSchemaSQL);
@@ -273,10 +288,12 @@ it('migrates pre-v2 platform visibility, stable UUIDs and per-owner model record
         ADD COLUMN allow_undiscovered boolean NOT NULL DEFAULT false, ALTER COLUMN user_visible SET DEFAULT true;
       INSERT INTO mio_provider_catalog_models(raw_model_id,allow_undiscovered) VALUES('same-ID',true),('no-route',true);
       ALTER TABLE mio_provider_model_preferences DROP COLUMN raw_model_id,
+        DROP CONSTRAINT mio_provider_model_preferences_provider_id_fkey,
         ADD COLUMN model_key uuid NOT NULL,
         ADD PRIMARY KEY(provider_id,model_key,usage),
         ADD FOREIGN KEY(provider_id,model_key) REFERENCES mio_provider_models(provider_id,model_key);
       ALTER TABLE mio_provider_model_verifications DROP COLUMN raw_model_id,
+        DROP CONSTRAINT mio_provider_model_verifications_provider_id_fkey,
         ADD COLUMN model_key uuid NOT NULL,
         ADD PRIMARY KEY(provider_id,model_key,operation),
         ADD FOREIGN KEY(provider_id,model_key) REFERENCES mio_provider_models(provider_id,model_key);
@@ -284,6 +301,20 @@ it('migrates pre-v2 platform visibility, stable UUIDs and per-owner model record
         raw_model_id,operation,vendor,driver,classification,submit_path,source_kind,source,source_version
       ) VALUES('same-ID','chat','openai','openai-chat','chat','/v1/chat/completions','protocol-reference','legacy-doc','v1');
     `);
+    const foreignKeys = async () =>
+      (
+        await pool.query<{ key: string }>(
+          `SELECT pg_get_constraintdef(oid) AS key FROM pg_constraint
+         WHERE contype='f' AND conrelid IN (
+           'mio_provider_model_preferences'::regclass,'mio_provider_model_verifications'::regclass
+         )`,
+        )
+      ).rows.map((row) => row.key);
+    expect(await foreignKeys()).toEqual(
+      Array(2).fill(
+        'FOREIGN KEY (provider_id, model_key) REFERENCES mio_provider_models(provider_id, model_key)',
+      ),
+    );
     await pool.query(
       "INSERT INTO mio_provider_models(provider_id,raw_model_id) SELECT id,'same-ID' FROM unnest($1::uuid[]) id",
       [owners],
@@ -306,6 +337,9 @@ it('migrates pre-v2 platform visibility, stable UUIDs and per-owner model record
     await expect(checkProviderSchema(pool)).rejects.toThrow();
     await pool.query(providerSchemaSQL);
     await checkProviderSchema(pool);
+    expect(await foreignKeys()).toEqual(
+      Array(2).fill('FOREIGN KEY (provider_id) REFERENCES mio_provider_configs(id)'),
+    );
     const catalogRows = async () =>
       (await pool.query('SELECT * FROM mio_provider_catalog_models ORDER BY raw_model_id')).rows;
     const migrated = await catalogRows();

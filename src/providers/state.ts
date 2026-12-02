@@ -69,11 +69,13 @@ export const providerModelStateSQL = `WITH config AS MATERIALIZED (
   SELECT cat.raw_model_id FROM config c JOIN mio_provider_catalog_models cat
     ON cat.provider_type=c.provider_type AND cat.model_key=$2::uuid
 ), personal_target AS MATERIALIZED (
-  SELECT m.* FROM mio_provider_models m WHERE m.provider_id=(SELECT id FROM config)
-    AND CASE WHEN EXISTS(SELECT 1 FROM platform_target)
-      THEN m.raw_model_id=(SELECT raw_model_id FROM platform_target)
-      ELSE m.model_key=$2::uuid OR m.raw_model_id=$3 COLLATE "C" OR m.legacy_ref=$4 END
-  ORDER BY m.raw_model_id COLLATE "C",m.model_key LIMIT 1
+  SELECT m.* FROM mio_provider_models m JOIN platform_target p USING(raw_model_id)
+    WHERE m.provider_id=(SELECT id FROM config)
+  UNION ALL
+  (SELECT m.* FROM mio_provider_models m WHERE m.provider_id=(SELECT id FROM config)
+    AND NOT EXISTS(SELECT 1 FROM platform_target)
+    AND (m.model_key=$2::uuid OR m.raw_model_id=$3 COLLATE "C" OR m.legacy_ref=$4)
+    ORDER BY m.raw_model_id COLLATE "C",m.model_key LIMIT 1)
 ), target AS (
   SELECT COALESCE((SELECT raw_model_id FROM platform_target),
     (SELECT raw_model_id FROM personal_target),$3) COLLATE "C" AS raw_model_id

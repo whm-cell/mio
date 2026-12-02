@@ -195,6 +195,7 @@ interface AssetHttpFixtureOptions {
   workbenchPath?: boolean;
   maxInputs?: number;
   beforeGetMaterial?: () => Promise<void>;
+  discoverProvider?: boolean;
   providerModelIds?: readonly string[];
   realOutput?: Buffer<ArrayBuffer>;
   alternate?: { route: VideoRouteConfig; modelId: string };
@@ -241,6 +242,7 @@ async function startAssetHttpFixture(
     maxInputs = 6,
     beforeGetMaterial,
     providerModelIds,
+    discoverProvider = true,
     realOutput,
     alternate,
     migrateGenerations = (pool) => pool.query(generationSchemaSQL),
@@ -404,7 +406,7 @@ async function startAssetHttpFixture(
     );
     cleanups.push(provider.close);
     await provider.save(actor, 0, 'synthetic-video-http-key');
-    await provider.discover(actor);
+    if (discoverProvider) await provider.discover(actor);
     await providerStore.importRoutes(legacyVideoRouteEntries(providerModelIds));
     modelRef = (await provider.catalog(actor, 'video')).items[0]!.modelRef;
   }
@@ -1980,6 +1982,63 @@ describe('video admission after executor lease loss', () => {
       await f.close();
     }
   });
+});
+
+it('completes and verifies a platform video before discovery with a submitted receipt surviving disable', async () => {
+  const modelId = 'vega-1.5-pro';
+  const f = await assetHttpFixture({ providerModelIds: [modelId], discoverProvider: false });
+  try {
+    const current = (await f.provider.get(actor))!;
+    expect(current.catalog.version).toBeNull();
+    expect((await f.pool.query('SELECT 1 FROM mio_provider_models')).rowCount).toBe(0);
+    const view: VideoCapabilitiesView = await (await f.capabilities()).json();
+    expect(view.available).toBe(true);
+    const response = await f.postRequest({
+      ...f.request([]),
+      expectedCapabilitiesVersion: view.capabilitiesVersion,
+      parameters: {
+        mode: 'text_to_video',
+        prompt: 'A stream at dawn.',
+        resolution: '480p',
+        durationSeconds: 4,
+      },
+    });
+    expect(response.status).toBe(202);
+    const job: VideoJobView = await response.json();
+    const dispatched = await f.runNext();
+    expect(dispatched.admitted.catalogVersion).toBeNull();
+    expect(await f.store.get(actor.userId, job.id)).toMatchObject({ state: 'submitted' });
+    await f.provider.settings(actor, current.revision, { enabled: false });
+    await f.pool.query('UPDATE mio_video_executions SET next_query_at=now() WHERE job_id=$1', [
+      job.id,
+    ]);
+    await f.runNext();
+    expect(await f.store.get(actor.userId, job.id)).toMatchObject({
+      state: 'completed',
+      outputs: [{ status: 'registered' }],
+    });
+    expect(f.upstream.mock.calls.map(([, options]) => options?.method)).toEqual(['POST', 'GET']);
+    expect(
+      (
+        await f.pool.query(
+          'SELECT raw_model_id, verification_status, tested_tuple FROM mio_provider_model_verifications WHERE provider_id=$1',
+          [current.id],
+        )
+      ).rows,
+    ).toEqual([
+      {
+        raw_model_id: modelId,
+        verification_status: 'verified',
+        tested_tuple: expect.objectContaining({
+          catalogVersion: null,
+          credentialVersion: 1,
+          operation: 'video.generate',
+        }),
+      },
+    ]);
+  } finally {
+    await f.close();
+  }
 });
 
 it('admits historical video references and preserves original HTTP retry identity when storing a platform reference', async () => {

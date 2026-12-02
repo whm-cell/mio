@@ -36,6 +36,7 @@ import type {
   ChatImageBudget,
   PlatformRouteRecord,
   ProviderOperation,
+  RouteRevisionActor,
   VerificationRecord,
   VideoCapabilityMetadata,
   VideoRouteConfig,
@@ -524,6 +525,14 @@ export function validateRouteImportPayload(input: unknown): ValidatedModelRoute[
     seen.add(key);
     return validated;
   });
+}
+
+/** A CLI payload adapter for callers of the configured store. */
+export function bindRouteImport<T>(
+  persist: (entries: readonly ValidatedModelRoute[], actor?: RouteRevisionActor) => Promise<T>,
+) {
+  return async (input: unknown, actor?: RouteRevisionActor) =>
+    persist(validateRouteImportPayload(input), actor);
 }
 
 function canonicalSort(value: unknown): unknown {

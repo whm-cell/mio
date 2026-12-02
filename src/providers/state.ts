@@ -45,17 +45,41 @@ export const providerStateSQL = (includeVerifications = true) => `SELECT c.*,
   COALESCE((SELECT jsonb_agg(m ORDER BY m.raw_model_id COLLATE "C",m.model_key)
     FROM mio_provider_models m WHERE m.provider_id=c.id),'[]') AS models,
   COALESCE((SELECT jsonb_agg(p) FROM mio_provider_model_preferences p WHERE p.provider_id=c.id),'[]') AS preferences,
-  COALESCE((SELECT jsonb_agg(r ORDER BY r.raw_model_id COLLATE "C",r.operation)
-    FROM mio_provider_model_routes r WHERE r.provider_type=platform.provider_type),'[]') AS routes,
-  COALESCE((SELECT jsonb_agg(cat ORDER BY cat.raw_model_id COLLATE "C")
-    FROM mio_provider_catalog_models cat WHERE cat.provider_type=platform.provider_type),'[]') AS catalog_models${
-      includeVerifications
-        ? `,
+  scoped.routes, scoped.catalog_models${
+    includeVerifications
+      ? `,
   COALESCE((SELECT jsonb_agg(v) FROM mio_provider_model_verifications v WHERE v.provider_id=c.id),'[]') AS verifications`
-        : ''
-    }
+      : ''
+  }
   FROM (VALUES ('onelink'::text)) platform(provider_type)
-  LEFT JOIN mio_provider_configs c ON c.owner_id=$1 AND c.provider_type=platform.provider_type`;
+  LEFT JOIN mio_provider_configs c ON c.owner_id=$1 AND c.provider_type=platform.provider_type
+  CROSS JOIN LATERAL (
+    WITH catalog AS MATERIALIZED (
+      SELECT cat.* FROM mio_provider_catalog_models cat
+      WHERE cat.provider_type=platform.provider_type AND (
+        (cat.user_visible AND EXISTS (
+          SELECT 1 FROM mio_provider_model_routes r WHERE r.provider_type=cat.provider_type
+            AND r.raw_model_id=cat.raw_model_id AND r.enabled AND r.operation NOT LIKE 'audio.%'
+        )) OR EXISTS (
+          SELECT 1 FROM mio_provider_model_preferences p
+          WHERE p.provider_id=c.id AND p.raw_model_id=cat.raw_model_id
+        ) OR EXISTS (
+          SELECT 1 FROM mio_provider_models m WHERE m.provider_id=c.id AND m.raw_model_id=cat.raw_model_id
+        )
+      )
+    )
+    SELECT
+      COALESCE((SELECT jsonb_agg(r ORDER BY r.raw_model_id COLLATE "C",r.operation)
+        FROM mio_provider_model_routes r
+        WHERE r.provider_type=platform.provider_type AND (
+          r.raw_model_id IN (SELECT raw_model_id FROM catalog) OR (
+            r.operation LIKE 'audio.%' AND EXISTS (
+              SELECT 1 FROM mio_provider_models m WHERE m.provider_id=c.id AND m.raw_model_id=r.raw_model_id
+            )
+          )
+        )),'[]') AS routes,
+      COALESCE((SELECT jsonb_agg(cat ORDER BY cat.raw_model_id COLLATE "C") FROM catalog cat),'[]') AS catalog_models
+  ) scoped`;
 
 /** Resolve platform UUID first, then this owner's legacy row or exact legacy raw ID. */
 export const providerModelStateSQL = `WITH config AS MATERIALIZED (

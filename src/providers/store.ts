@@ -37,10 +37,11 @@ import {
   resolveEffectiveVideo,
 } from './catalog.ts';
 import {
+  bindRouteImport,
   canonicalRouteComparable,
   serializeRouteInputSnapshot,
-  validateRouteImportPayload,
 } from './onelink/router.ts';
+import type { ValidatedModelRoute } from './onelink/router.ts';
 import { resolveProviderAudioRoute, selectAudioModel } from './audio-admission.ts';
 
 const log = createLogger('app', 'provider-store');
@@ -309,12 +310,19 @@ export class ProviderStore {
         );
       }
       if ('name' in patch || 'description' in patch) {
-        const rawModelId = platform?.raw_model_id ?? personal?.raw_model_id;
-        if (
-          !rawModelId ||
-          (platform ? !platform.user_visible : Boolean(this.config.catalogWhitelist))
-        )
-          throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_HIDDEN');
+        const platformRouted =
+          platform?.user_visible &&
+          state.routes.some((route) => route.enabled && !route.operation.startsWith('audio.'));
+        const personalVoice =
+          personal?.raw_model_id &&
+          (platform ? platform.user_visible : !this.config.catalogWhitelist) &&
+          state.routes.some((route) => route.operation.startsWith('audio.'));
+        const rawModelId = platformRouted
+          ? platform.raw_model_id
+          : personalVoice
+            ? personal.raw_model_id
+            : null;
+        if (!rawModelId) throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_HIDDEN');
         await client.query(
           `INSERT INTO mio_provider_models(provider_id,raw_model_id,display_name,description_override)
            VALUES($1,$2,$4,$6)
@@ -342,8 +350,10 @@ export class ProviderStore {
     });
   }
   /** Controlled deployment or admin route import. Never creates user catalog members or sets verified. */
-  async importRoutes(input: unknown, actor?: RouteRevisionActor): Promise<RouteImportSummary> {
-    const entries = validateRouteImportPayload(input);
+  async importRouteEntries(
+    entries: readonly ValidatedModelRoute[],
+    actor?: RouteRevisionActor,
+  ): Promise<RouteImportSummary> {
     const resolvedActor: RouteRevisionActor = actor ?? {
       actorType: 'cli',
       actorId: null,
@@ -822,7 +832,7 @@ export async function deleteProviderRoutes(
   }));
 }
 
-export async function createProviderStore(config: ProviderConfig): Promise<ProviderStore> {
+export async function createProviderStore(config: ProviderConfig) {
   const pool = new Pool({
     connectionString: config.databaseURL,
     max: 5,
@@ -834,7 +844,10 @@ export async function createProviderStore(config: ProviderConfig): Promise<Provi
   pool.on('error', () => log.error('PROVIDER_DATABASE_CONNECTION_ERROR'));
   try {
     await checkProviderSchema(pool);
-    return new ProviderStore(pool, config);
+    const store = new ProviderStore(pool, config);
+    return Object.assign(store, {
+      importRoutes: bindRouteImport(store.importRouteEntries.bind(store)),
+    });
   } catch {
     await pool.end();
     throw new Error('PROVIDER_SCHEMA: run providers:migrate; database unavailable or incompatible');

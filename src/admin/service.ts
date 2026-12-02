@@ -1114,10 +1114,14 @@ export function createAdminService(
     ) {
       assertOpen();
       const summary = parseOptionalBoundedString(input.summary, 500) ?? null;
-      const payload = input.routes !== undefined ? { routes: input.routes } : input.route;
-      if (payload === undefined) {
+      if (
+        (input.routes === undefined) === (input.route === undefined) ||
+        (input.route !== undefined && !isPlainObject(input.route)) ||
+        (input.routes !== undefined && !Array.isArray(input.routes))
+      ) {
         throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ROUTE_INVALID');
       }
+      const payload = input.routes ?? [input.route];
       try {
         return await providers.importRoutes(payload, {
           actorType: 'admin',

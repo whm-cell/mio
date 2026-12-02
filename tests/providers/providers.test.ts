@@ -192,10 +192,14 @@ it('removes and restores only provider host configuration before application fix
 it('returns visible platform chat, image and video models to a logged-in user without a key in one SQL read', async () => {
   const routes = [
     makeChatRouteFixture('no-key-chat', 'openai'),
+    makeChatRouteFixture('no-key-hidden', 'openai'),
     { ...findFixtureRoute('gpt-image-2', 'image.generate'), rawModelId: 'no-key-image' },
     { ...legacyVideoRouteEntries(['vega-1.5-pro'])[0]!, rawModelId: 'vega-1.5-pro' },
   ];
   await store.importRoutes(routes);
+  await pool.query(
+    "UPDATE mio_provider_catalog_models SET user_visible=false WHERE raw_model_id='no-key-hidden'",
+  );
   const queries = vi.spyOn(Pool.prototype, 'query');
   const connections = vi.spyOn(Pool.prototype, 'connect');
   try {
@@ -234,6 +238,13 @@ it('returns visible platform chat, image and video models to a logged-in user wi
     );
     expect(providerStatements).toHaveLength(1);
     expect(providerStatements[0]![0]).toMatch(/^SELECT /);
+    const projection = (await queries.mock.results[catalogReadIndex]!.value).rows[0];
+    for (const source of [projection.routes, projection.catalog_models])
+      expect(source.map((item: { raw_model_id: string }) => item.raw_model_id)).toEqual([
+        'no-key-chat',
+        'no-key-image',
+        'vega-1.5-pro',
+      ]);
     expect(connections.mock.contexts.filter((client) => client === providerPool)).toHaveLength(1);
     expect(outbound).toHaveLength(0);
   } finally {

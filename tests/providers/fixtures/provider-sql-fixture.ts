@@ -5,11 +5,20 @@ import { expect, onTestFinished, vi } from 'vitest';
 import { authDatabase } from '../../support/auth-database.ts';
 import { providerSchemaSQL } from '../../../src/providers/schema.ts';
 import { adminSchemaSQL } from '../../../src/admin/schema.ts';
+import { bindRouteImport } from '../../../src/providers/onelink/router.ts';
+import type { ProviderConfig } from '../../../src/providers/config.ts';
 import { ProviderStore } from '../../../src/providers/store.ts';
 import { AdminStore } from '../../../src/admin/store.ts';
 import { createProviderService } from '../../../src/providers/service.ts';
 import { createAdminService } from '../../../src/admin/service.ts';
 import { makeChatRouteFixture } from './onelink-routes-fixture.ts';
+
+function routeStore(pool: Pool, config: ProviderConfig) {
+  const store = new ProviderStore(pool, config);
+  return Object.assign(store, {
+    importRoutes: bindRouteImport(store.importRouteEntries.bind(store)),
+  });
+}
 
 export async function providerSqlFixture(ids = ['batch-a', 'batch-z']) {
   const database = await authDatabase();
@@ -34,7 +43,7 @@ export async function providerSqlFixture(ids = ['batch-a', 'batch-z']) {
     masterKeyId: 'sql-fixture',
     catalogWhitelist: true,
   };
-  const store = new ProviderStore(pool, config),
+  const store = routeStore(pool, config),
     admin = new AdminStore(
       pool,
       null,
@@ -129,7 +138,7 @@ export async function providerSqlFixture(ids = ['batch-a', 'batch-z']) {
         return typeof value === 'function' ? value.bind(target) : value;
       },
     });
-    const peerStore = new ProviderStore(proxy, config),
+    const peerStore = routeStore(proxy, config),
       peerAdmin = new AdminStore(
         proxy,
         null,

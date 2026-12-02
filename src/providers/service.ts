@@ -38,6 +38,7 @@ import {
   modelReference,
   legacyReference,
 } from './catalog.ts';
+import { validateRouteImportPayload } from './onelink/router.ts';
 import { videoCapabilityModes } from './onelink/video-route.ts';
 import { discoverModels, DiscoveryError } from '../integrations/onelink/models.ts';
 import type { ModelTransport, DiscoveredModel } from '../integrations/onelink/models.ts';
@@ -442,7 +443,7 @@ export function createProviderService(
     },
     importRoutes(input: unknown, actor?: RouteRevisionActor) {
       assertOpen();
-      return store.importRoutes(input, actor);
+      return store.importRouteEntries(validateRouteImportPayload(input), actor);
     },
     deleteRoutes(rawModelId: string, actor: RouteRevisionActor, operation?: ProviderOperation) {
       assertOpen();

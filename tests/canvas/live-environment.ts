@@ -70,6 +70,7 @@ import type { AuthConfig } from '../../src/auth/config.ts';
 import { createAuthentication } from '../../src/auth/service.ts';
 import { ONELINK_ORIGIN } from '../../src/integrations/onelink/models.ts';
 import type { ProviderConfig } from '../../src/providers/config.ts';
+import { validateRouteImportPayload } from '../../src/providers/onelink/router.ts';
 import { ProviderStore } from '../../src/providers/store.ts';
 
 type Candidate = { commit: string; contractRevision: number };
@@ -311,7 +312,7 @@ export async function openProbeProvider(
       client.release();
     }
     if (videoRoute) {
-      const imported = await store.importRoutes([videoRoute]);
+      const imported = await store.importRouteEntries(validateRouteImportPayload([videoRoute]));
       assert.equal(imported.inserted, 1, 'CANVAS_LIVE_PRIVATE_VIDEO_ROUTE');
       assert.equal(imported.revisions.length, 1, 'CANVAS_LIVE_PRIVATE_VIDEO_REVISION');
     }

@@ -257,10 +257,11 @@ it('counts all six operations from current typed verification tuples, independen
 
 it('counts platform successes before discovery without personal rows and expires them on key or route changes', async () => {
   const f = await providerSqlFixture([]);
+  let discoveryIds: string[] = [];
   const service = createProviderService(
     f.store,
     f.config,
-    async () => Response.json({ data: [] }),
+    async () => Response.json({ data: discoveryIds.map((id) => ({ id })) }),
     true,
   );
   const actor = { userId: randomUUID(), sessionId: 'catalog-v2-fixture' };
@@ -417,6 +418,9 @@ it('counts platform successes before discovery without personal rows and expires
   expect((await counts())[0]).toEqual([0, 0, 0]);
   expect(await service.selectChat(actor)).toMatchObject({ modelRef: chat.modelRef });
 
+  discoveryIds = [image.modelId];
+  await service.discover(actor);
+  expect((await model('image')).discovered).toBe(true);
   await f.adminService.updateModel(f.principal, { rawModelId: chat.modelId, userVisible: false });
   expect((await service.catalog(actor, 'chat')).items).toEqual([]);
   await expect(service.selectChat(actor, chat.modelRef)).rejects.toMatchObject({
@@ -428,6 +432,12 @@ it('counts platform successes before discovery without personal rows and expires
   await expect(service.snapshotImage(actor, image.modelRef)).rejects.toMatchObject({
     code: 'MODEL_HIDDEN',
   });
+  for (const modelRef of [oldRef, 'onelink:image:catalog-v2-image'])
+    await expect(
+      service.preference(actor, (await service.get(actor))!.revision, modelRef, {
+        name: 'denied after deletion',
+      }),
+    ).rejects.toMatchObject({ status: 409, code: 'MODEL_HIDDEN' });
   expect(() => videoAdmission.available && videoAdmission.snapshot()).not.toThrow();
   const deletedVideo = await service.videoAdmission(actor, video.modelRef);
   expect(() => deletedVideo.snapshot()).toThrow('MODEL_HIDDEN');

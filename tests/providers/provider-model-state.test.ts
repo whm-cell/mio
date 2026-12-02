@@ -71,7 +71,7 @@ it('matches canonical, legacy and alias collisions in existing C order without u
       full.catalog_models!.filter((r) => expected?.raw_model_id === r.raw_model_id),
     );
     expect(point.preferences).toEqual(
-      full.preferences.filter((r) => expected?.model_key === r.model_key),
+      full.preferences.filter((r) => expected?.raw_model_id === r.raw_model_id),
     );
   }
   expect(await f.store.modelState('missing-owner', modelReference(key))).toBeNull();
@@ -87,7 +87,7 @@ it('keeps provider/currentness errors ahead of missing-model errors and retains 
     'chat',
     { isDefault: true },
   );
-  expect((await f.service.selectChat(f.actor)).modelKey).toBe(f.models[0]!.model_key);
+  expect((await f.service.selectChat(f.actor)).modelKey).not.toBe(f.models[0]!.model_key);
   await f.store.settings(f.actor.userId, (await f.store.current(f.actor.userId))!.revision, {
     enabled: false,
   });
@@ -103,7 +103,7 @@ it('keeps provider/currentness errors ahead of missing-model errors and retains 
     'rotated-key',
   );
   await expect(f.service.selectChat(f.actor, 'missing')).rejects.toMatchObject({
-    code: 'MODEL_CATALOG_NOT_DISCOVERED',
+    code: 'MODEL_NOT_FOUND',
   });
 });
 
@@ -180,7 +180,11 @@ it.each(['rotation', 'settings', 'refresh'] as const)(
             [f.providerId],
           )
         ).rows,
-      ).toEqual(snapshots.map(() => ({ verification_status: 'unverified' })));
+      ).toEqual(
+        snapshots.map(() => ({
+          verification_status: writerKind === 'rotation' ? 'unverified' : 'verified',
+        })),
+      );
     }
   },
 );
@@ -222,8 +226,13 @@ it.each(['update', 'recreate'] as const)(
       await f.store.importRoutes([
         { ...f.route(model.raw_model_id), sourceVersion: 'new current' },
       ]);
+      if (scenario === 'recreate')
+        await f.adminService.updateModel(f.principal, {
+          rawModelId: model.raw_model_id,
+          userVisible: true,
+        });
       current = await snapshot();
-      expect(current.adaptationVersion).toBe(scenario === 'update' ? 2 : 1);
+      expect(current.adaptationVersion).toBe(scenario === 'update' ? 2 : 4);
       b = second.store.recordVerification(f.actor.userId, current, 'new current observation');
       await f.waitBlocked(second.name);
     } finally {
@@ -233,8 +242,8 @@ it.each(['update', 'recreate'] as const)(
     expect(
       (
         await f.pool.query(
-          'SELECT declaration_version,tested_tuple FROM mio_provider_model_verifications WHERE provider_id=$1 AND model_key=$2',
-          [f.providerId, model.model_key],
+          'SELECT declaration_version,tested_tuple FROM mio_provider_model_verifications WHERE provider_id=$1 AND raw_model_id=$2',
+          [f.providerId, model.raw_model_id],
         )
       ).rows[0],
     ).toMatchObject({

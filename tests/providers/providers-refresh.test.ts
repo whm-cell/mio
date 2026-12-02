@@ -25,6 +25,9 @@ beforeAll(async () => {
 
 afterEach(async () => {
   await Promise.all(services.splice(0).map((service) => service.close()));
+  await pool.query(
+    'TRUNCATE mio_provider_model_route_revisions, mio_provider_model_routes, mio_provider_catalog_models',
+  );
 });
 
 afterAll(async () => {
@@ -38,7 +41,8 @@ async function resolveRawIdFromRef(ref: string): Promise<string> {
   if (ref.startsWith('onelink:model:')) {
     const key = ref.slice('onelink:model:'.length);
     const { rows } = await pool.query<{ raw_model_id: string }>(
-      'SELECT raw_model_id FROM mio_provider_models WHERE model_key = $1',
+      `SELECT raw_model_id FROM mio_provider_catalog_models WHERE model_key=$1
+       UNION ALL SELECT raw_model_id FROM mio_provider_models WHERE model_key=$1`,
       [key],
     );
     if (rows[0]?.raw_model_id) return rows[0].raw_model_id;
@@ -77,12 +81,12 @@ async function fixture(transport: ModelTransport, videoRuntime = false) {
 it('omits verification aggregation only for fresh runtime snapshots and retains catalog observations', async () => {
   const f = await fixture(async () => metadata(['runtime-chat', 'image-vidu-q2']));
   await f.service.discover(f.actor);
+  await f.declare('runtime-chat');
+  await f.store.importRoutes([findFixtureRoute('image-vidu-q2', 'image.generate')]);
   const catalog = (await f.service.catalog(f.actor)).items;
   const chatRef = catalog.find((item) => item.modelId === 'runtime-chat')!.modelRef;
   const imageRef = catalog.find((item) => item.modelId === 'image-vidu-q2')!.modelRef;
-  await f.declare(chatRef);
-  await f.store.importRoutes([findFixtureRoute('image-vidu-q2', 'image.generate')]);
-  const states = vi.spyOn(f.store, 'state');
+  const states = vi.spyOn(f.store, 'catalogState');
   const points = vi.spyOn(f.store, 'modelState');
   const queries = vi.spyOn(Pool.prototype, 'query');
   try {
@@ -114,10 +118,6 @@ it('omits verification aggregation only for fresh runtime snapshots and retains 
       expect.any(Array),
     );
     await f.service.save(f.actor, (await f.service.get(f.actor))!.revision, 'rotated-runtime-key');
-    await expect(f.service.resolveChat(f.actor, selected)).rejects.toThrow(
-      'MODEL_CATALOG_NOT_DISCOVERED',
-    );
-    await f.service.discover(f.actor);
     expect(await f.service.resolveChat(f.actor, selected)).toMatchObject({
       credentialVersion: 2,
       apiKey: 'rotated-runtime-key',
@@ -134,10 +134,10 @@ it.each(['empty', 'current', 'stale'] as const)(
   async (observations) => {
     const f = await fixture(async () => metadata(['projection-chat', 'image-vidu-q2']));
     await f.service.discover(f.actor);
+    await f.declare('projection-chat');
+    await f.store.importRoutes([findFixtureRoute('image-vidu-q2', 'image.generate')]);
     const catalog = await f.service.catalog(f.actor);
     const ref = catalog.items.find((item) => item.modelId === 'projection-chat')!.modelRef;
-    await f.declare(ref);
-    await f.store.importRoutes([findFixtureRoute('image-vidu-q2', 'image.generate')]);
     const snapshot = await f.service.resolveChat(f.actor, await f.service.selectChat(f.actor, ref));
     if (observations !== 'empty') {
       await f.store.recordVerification(f.actor.userId, snapshot, 'fixture:existing-observation');
@@ -196,24 +196,23 @@ it.each(['empty', 'current', 'stale'] as const)(
   },
 );
 
-it('discovers new exact identities without a release, keeps unknown metadata pending and freezes current versions', async () => {
+it('preserves precise discovery while projecting only platform models and freezing the selected route', async () => {
   let ids = ['Future-Q', 'future-Q', 'claude-does-not-prove-protocol', 'vendor:route-K'];
   const f = await fixture(async () => metadata(ids));
   await expect(f.service.selectChat(f.actor, 'onelink:chat:Future-Q')).rejects.toThrow(
-    'MODEL_CATALOG_NOT_DISCOVERED',
+    'MODEL_HIDDEN',
   );
   await f.service.discover(f.actor);
   const first = await f.service.catalog(f.actor);
-  expect(first.items).toHaveLength(4);
-  expect(first.items.every((item) => item.supplierMetadataSource === 'onelink-v1-models')).toBe(
-    true,
-  );
-  expect(
-    first.items.every((item) => item.category === null && item.protocol === null && !item.runnable),
-  ).toBe(true);
-  const selected = first.items.find((item) => item.modelId === 'Future-Q')!;
-  await expect(f.service.selectChat(f.actor, selected.modelRef)).rejects.toThrow('ADAPTER_PENDING');
-  await f.declare(selected.modelRef);
+  expect(first.items).toEqual([]);
+  expect(first.provider!.discovery!.ids).toEqual(ids);
+  await f.declare('Future-Q');
+  const selected = (await f.service.catalog(f.actor)).items[0]!;
+  expect(selected).toMatchObject({
+    modelId: 'Future-Q',
+    discovered: true,
+    supplierMetadataSource: 'onelink-v1-models',
+  });
   await f.choose(selected.modelRef);
   const binding = await f.service.selectChat(f.actor);
   const snapshot = await f.service.resolveChat(f.actor, binding);
@@ -230,8 +229,11 @@ it('discovers new exact identities without a release, keeps unknown metadata pen
   expect((await f.service.catalog(f.actor)).defaults[0]).toMatchObject({ effective: true });
   ids = ['future-Q'];
   await f.service.discover(f.actor);
-  await expect(f.service.resolveChat(f.actor, binding)).rejects.toThrow('MODEL_REMOVED');
-  await expect(f.service.selectChat(f.actor)).rejects.toThrow('MODEL_DEFAULT_INVALID');
+  expect(await f.service.resolveChat(f.actor, binding)).toMatchObject({
+    modelKey: selected.modelKey,
+    catalogVersion: 2,
+  });
+  expect((await f.service.catalog(f.actor)).items[0]!.discovered).toBe(false);
   expect(snapshot.catalogVersion).toBe(1);
   ids = ['Future-Q', 'future-Q'];
   await f.service.discover(f.actor);
@@ -253,6 +255,7 @@ it('updates retained members once per refresh and removes only missing members w
   const other = await fixture(async () => metadata(originalIds));
   await f.service.discover(f.actor);
   await other.service.discover(other.actor);
+  await f.store.importRoutes(originalIds.map((id) => makeChatRouteFixture(id, 'openai')));
   const original = await f.service.catalog(f.actor);
   const otherOriginal = await other.service.catalog(other.actor);
   const providerId = original.provider!.id;
@@ -386,7 +389,6 @@ it('shows image route and eligibility separately while preserving the chat view'
   let ids = ['gpt-image-2-elig'];
   const f = await fixture(async () => metadata(ids));
   await f.service.discover(f.actor);
-  const ref = (await f.service.catalog(f.actor)).items[0]!.modelRef;
   const baseFixture = findFixtureRoute('gpt-image-2', 'image.generate');
   await f.store.importRoutes([
     {
@@ -419,7 +421,7 @@ it('shows image route and eligibility separately while preserving the chat view'
       unavailableReason: null,
     },
   });
-  expect(await f.service.snapshotImage(f.actor, ref)).toMatchObject({
+  expect(await f.service.snapshotImage(f.actor, item.modelRef)).toMatchObject({
     modelId: 'gpt-image-2-elig',
     vendor: 'openai',
     profile: 'openai-images',
@@ -434,17 +436,14 @@ it('shows image route and eligibility separately while preserving the chat view'
   ids = [];
   await f.service.discover(f.actor);
   expect((await f.service.catalog(f.actor)).items[0]!.image).toMatchObject({
-    runnable: false,
-    unavailableReason: 'MODEL_REMOVED',
+    runnable: true,
+    unavailableReason: null,
   });
 });
 
 it('requires an enabled async route for Vidu without inferring it from a discovered model id', async () => {
   const f = await fixture(async () => metadata(['fixture-vidu-alt', 'fixture-vidu-unrouted']));
   await f.service.discover(f.actor);
-  const items = (await f.service.catalog(f.actor)).items;
-  const supported = items.find((item) => item.modelId === 'fixture-vidu-alt')!;
-  const unrouted = items.find((item) => item.modelId === 'fixture-vidu-unrouted')!;
   const viduFixture = findFixtureRoute('image-vidu-q2', 'image.generate');
   await f.store.importRoutes([
     {
@@ -457,17 +456,10 @@ it('requires an enabled async route for Vidu without inferring it from a discove
       rawModelId: 'fixture-vidu-alt',
     },
   ]);
-  expect(
-    (await f.service.catalog(f.actor)).items.find((item) => item.modelRef === unrouted.modelRef)
-      ?.image,
-  ).toMatchObject({
-    runnable: false,
-    unavailableReason: 'ADAPTER_PENDING',
-  });
-  expect(
-    (await f.service.catalog(f.actor)).items.find((item) => item.modelRef === supported.modelRef)
-      ?.image.runnable,
-  ).toBe(true);
+  const items = (await f.service.catalog(f.actor)).items;
+  expect(items.find((item) => item.modelId === 'fixture-vidu-unrouted')).toBeUndefined();
+  const supported = items.find((item) => item.modelId === 'fixture-vidu-alt')!;
+  expect(supported.image.runnable).toBe(true);
   expect(await f.service.snapshotImage(f.actor, supported.modelRef)).toMatchObject({
     modelId: 'fixture-vidu-alt',
     vendor: 'vidu',
@@ -478,12 +470,12 @@ it('requires an enabled async route for Vidu without inferring it from a discove
 it('projects declared video modes as unavailable until a runtime driver is implemented', async () => {
   const f = await fixture(async () => metadata(['fixture-video-member']));
   await f.service.discover(f.actor);
-  const item = (await f.service.catalog(f.actor)).items[0]!;
-  const missingRoute = await f.service.videoCapabilities(f.actor, item.modelRef);
+  const legacyRef = 'onelink:video:fixture-video-member';
+  const missingRoute = await f.service.videoCapabilities(f.actor, legacyRef);
   expect(missingRoute).toMatchObject({
-    modelRef: item.modelRef,
+    modelRef: legacyRef,
     available: false,
-    unavailableReason: 'ROUTE_NOT_CONFIGURED',
+    unavailableReason: 'MODEL_HIDDEN',
     modes: [],
     cancellation: { supported: false },
   });
@@ -504,6 +496,7 @@ it('projects declared video modes as unavailable until a runtime driver is imple
       enabled: true,
     },
   ]);
+  const item = (await f.service.catalog(f.actor)).items[0]!;
   const pending = await f.service.videoCapabilities(f.actor, item.modelRef);
   expect(pending).toMatchObject({
     available: false,
@@ -538,15 +531,15 @@ it('projects declared video modes as unavailable until a runtime driver is imple
   const disabled = await f.service.videoCapabilities(f.actor, item.modelRef);
   expect(disabled).toMatchObject({
     available: false,
-    unavailableReason: 'MODEL_ROUTE_DISABLED',
+    unavailableReason: 'MODEL_HIDDEN',
   });
   expect(disabled.capabilitiesVersion).not.toBe(pending.capabilitiesVersion);
 
   const provider = await f.service.get(f.actor);
   await pool.query(
     `INSERT INTO mio_provider_catalog_models (
-       provider_type, raw_model_id, category, user_visible, allow_undiscovered
-     ) VALUES ('onelink', 'fixture-video-hidden', 'video', false, false)`,
+       provider_type, raw_model_id, category, user_visible
+     ) VALUES ('onelink', 'fixture-video-hidden', 'video', false)`,
   );
   await pool.query(
     `INSERT INTO mio_provider_models (
@@ -562,12 +555,12 @@ it('projects declared video modes as unavailable until a runtime driver is imple
   );
   expect(hidden).toMatchObject({
     available: false,
-    unavailableReason: 'MODEL_NOT_AVAILABLE',
+    unavailableReason: 'MODEL_HIDDEN',
     modes: [],
   });
   expect(unknown).toMatchObject({
     available: false,
-    unavailableReason: 'MODEL_NOT_AVAILABLE',
+    unavailableReason: 'MODEL_HIDDEN',
     modes: [],
   });
 });
@@ -575,8 +568,8 @@ it('projects declared video modes as unavailable until a runtime driver is imple
 it('requires an explicit Volcengine route and freezes the image driver without guessing the model name', async () => {
   const f = await fixture(async () => metadata(['doubao-seedream-4.0-freeze']));
   await f.service.discover(f.actor);
-  const ref = (await f.service.catalog(f.actor)).items[0]!.modelRef;
-  await expect(f.service.snapshotImage(f.actor, ref)).rejects.toThrow('ADAPTER_PENDING');
+  const ref = 'onelink:image:doubao-seedream-4.0-freeze';
+  await expect(f.service.snapshotImage(f.actor, ref)).rejects.toThrow('MODEL_HIDDEN');
   const volcFixture = findFixtureRoute('doubao-seedream-4.0', 'image.generate');
   await f.store.importRoutes([{ ...volcFixture, rawModelId: 'doubao-seedream-4.0-freeze' }]);
   const item = (await f.service.catalog(f.actor)).items[0]!;
@@ -592,7 +585,7 @@ it('requires an explicit Volcengine route and freezes the image driver without g
   });
 });
 
-it('rejects runtime selection and preferences without a current successful directory member despite DB routes', async () => {
+it('selects visible routed models before discovery and retains platform admission on an empty refresh', async () => {
   let ids = ['directory-member'];
   const f = await fixture(async () => metadata(ids));
   await f.store.importRoutes([
@@ -600,23 +593,33 @@ it('rejects runtime selection and preferences without a current successful direc
     makeChatRouteFixture('docs-only-model', 'openai'),
   ]);
   const missing = 'onelink:model:00000000-0000-4000-8000-000000000000';
-  await expect(f.service.selectChat(f.actor, missing)).rejects.toThrow(
-    'MODEL_CATALOG_NOT_DISCOVERED',
-  );
+  await expect(f.service.selectChat(f.actor, missing)).rejects.toThrow('MODEL_HIDDEN');
+  const noDiscovery = await f.service.catalog(f.actor);
+  expect(noDiscovery.provider!.catalog.version).toBeNull();
+  expect(noDiscovery.items).toEqual([
+    expect.objectContaining({ modelId: 'directory-member', discovered: false, runnable: true }),
+    expect.objectContaining({ modelId: 'docs-only-model', discovered: false, runnable: true }),
+  ]);
+  await f.choose(noDiscovery.items[1]!.modelRef);
+  expect(await f.service.selectChat(f.actor)).toMatchObject({ modelId: 'docs-only-model' });
   await f.service.discover(f.actor);
-  await expect(f.service.selectChat(f.actor, 'onelink:chat:docs-only-model')).rejects.toThrow(
-    'MODEL_NOT_FOUND',
-  );
+  expect(await f.service.selectChat(f.actor, 'onelink:chat:docs-only-model')).toMatchObject({
+    modelId: 'docs-only-model',
+  });
   const member = (await f.service.catalog(f.actor)).items[0]!;
-  ids = ['different-member'];
+  expect(member.discovered).toBe(true);
+  ids = [];
   await f.service.discover(f.actor);
-  await expect(f.service.selectChat(f.actor, member.modelRef)).rejects.toThrow('MODEL_REMOVED');
+  expect(await f.service.selectChat(f.actor, member.modelRef)).toMatchObject({
+    modelRef: member.modelRef,
+  });
+  expect((await f.service.catalog(f.actor)).items[0]!.discovered).toBe(false);
 });
 
 it('derives explicit multi-reference and geometry capability metadata from route paramSpec without guessing it', async () => {
   const f = await fixture(async () => metadata(['gpt-image-2-geom']));
   await f.service.discover(f.actor);
-  const ref = (await f.service.catalog(f.actor)).items[0]!.modelRef;
+  const ref = 'onelink:image:gpt-image-2-geom';
   const baseFixture = findFixtureRoute('gpt-image-2', 'image.generate');
   await f.store.importRoutes([
     {
@@ -646,8 +649,8 @@ it('distinguishes empty success, temporary stale, sticky auth rejection and cred
   let response = () => metadata(['New-Z']);
   const f = await fixture(async () => response());
   await f.service.discover(f.actor);
+  await f.declare('New-Z');
   const ref = (await f.service.catalog(f.actor)).items[0]!.modelRef;
-  await f.declare(ref);
   await f.choose(ref);
   const binding = await f.service.selectChat(f.actor);
   response = () => new Response('', { status: 429 });
@@ -676,7 +679,7 @@ it('distinguishes empty success, temporary stale, sticky auth rejection and cred
     (await f.service.get(f.actor))!.revision,
     'synthetic-new-refresh-key',
   );
-  await expect(f.service.selectChat(f.actor)).rejects.toThrow('MODEL_CATALOG_NOT_DISCOVERED');
+  expect(await f.service.selectChat(f.actor)).toMatchObject({ modelRef: ref });
   expect((await f.service.catalog(f.actor)).defaults[0]!.modelRef).toBe(ref);
   await f.service.discover(f.actor);
   expect((await f.service.resolveChat(f.actor, binding)).credentialVersion).toBe(2);
@@ -684,13 +687,13 @@ it('distinguishes empty success, temporary stale, sticky auth rejection and cred
   await f.service.discover(f.actor);
   const empty = await f.service.catalog(f.actor);
   expect(empty.provider!.catalog).toMatchObject({ version: 4, current: true, stale: false });
-  expect(empty.items[0]).toMatchObject({ membership: 'removed', isDefault: true, runnable: false });
+  expect(empty.items[0]).toMatchObject({ membership: 'removed', isDefault: true, runnable: true });
   expect(empty.defaults[0]).toMatchObject({
     modelRef: ref,
-    effective: false,
-    unavailableReason: 'MODEL_REMOVED',
+    effective: true,
+    unavailableReason: null,
   });
-  await expect(f.choose(ref)).rejects.toThrow('MODEL_REMOVED');
+  expect(await f.choose(ref)).toBeDefined();
 });
 
 it('publishes only the latest started refresh, including a newer failure and a rotation', async () => {
@@ -721,6 +724,7 @@ it('publishes only the latest started refresh, including a newer failure and a r
 it('rejects conflicting duplicates and partial/malformed metadata without replacing success', async () => {
   let value: unknown = { data: [{ id: 'New-A' }] };
   const f = await fixture(async () => Response.json(value));
+  await f.declare('New-A');
   await f.service.discover(f.actor);
   for (const bad of [
     {
@@ -753,6 +757,7 @@ it('finishes an unpersistable discovery as failed and retains the last Unicode c
   let response = () => Response.json({ data: [{ ...model, ignored: '\0\uD800' }] });
   const f = await fixture(async () => response());
   expect(await f.service.discover(f.actor)).toMatchObject({ status: 'connected', ids: [model.id] });
+  await f.declare(model.id);
   const { items, provider } = await f.service.catalog(f.actor);
   expect(items).toHaveLength(1);
   expect(items[0]).toMatchObject({
@@ -836,10 +841,12 @@ it('does not manufacture members or verification through route data and isolates
   const two = await fixture(async () => metadata(['Same-ID']));
   await one.service.discover(one.actor);
   await two.service.discover(two.actor);
+  const personal = (await one.store.state(one.actor.userId))!.models[0]!.model_key;
+  await one.declare('Same-ID');
   const ref = (await one.service.catalog(one.actor)).items[0]!.modelRef;
-  await one.declare(ref);
-  await expect(two.choose(ref)).rejects.toThrow('MODEL_NOT_FOUND');
-  await expect(one.choose('onelink:chat:missing')).rejects.toThrow('MODEL_NOT_FOUND');
+  expect((await two.service.catalog(two.actor)).items[0]!.modelRef).toBe(ref);
+  await expect(two.choose(`onelink:model:${personal}`)).rejects.toThrow('MODEL_HIDDEN');
+  await expect(one.choose('onelink:chat:missing')).rejects.toThrow('MODEL_HIDDEN');
   await one.choose(ref);
   const snapshot = await one.service.resolveChat(
     one.actor,
@@ -874,7 +881,7 @@ it('does not manufacture members or verification through route data and isolates
   await one.store.recordVerification(one.actor.userId, newer, 'fixture:late-old-catalog');
   expect((await one.service.catalog(one.actor)).items[0]!.adaptation!.verification).toMatchObject({
     status: 'verified',
-    evidence: 'fixture:new-catalog',
+    evidence: 'fixture:late-old-catalog',
   });
   await one.service.preference(one.actor, (await one.service.get(one.actor))!.revision, ref, {
     usage: 'chat',
@@ -896,9 +903,9 @@ it('does not manufacture members or verification through route data and isolates
 it('records only successful current video route tuples and ignores late observations after a version change', async () => {
   const f = await fixture(async () => metadata(['vega-1.5-pro']), true);
   await f.service.discover(f.actor);
-  const modelRef = (await f.service.catalog(f.actor)).items[0]!.modelRef;
   const route = legacyVideoRouteEntries(['vega-1.5-pro'])[0]!;
   await f.store.importRoutes([route]);
+  const modelRef = (await f.service.catalog(f.actor)).items[0]!.modelRef;
 
   const original = await f.service.snapshotVideo(f.actor, modelRef);
   const verificationSnapshot = (snapshot: typeof original) => ({

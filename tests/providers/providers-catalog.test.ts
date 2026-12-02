@@ -81,7 +81,9 @@ it('retains the original 92-entry snapshot only as a migration/test reference', 
   expect(
     Object.values(legacyCapabilityProfileById).every((key) => legacyCapabilityProfiles[key]),
   ).toBe(true);
-  expect(catalogView(null).items).toEqual([]);
+  expect(
+    catalogView({ id: null, models: [], preferences: [], routes: [], catalog_models: [] }).items,
+  ).toEqual([]);
 });
 
 it('parses old references without changing case, punctuation or route suffixes', () => {
@@ -434,6 +436,26 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
 
   const now = new Date('2026-11-15T00:00:00.000Z');
   const modelKey = '00000000-0000-4000-8000-000000000099';
+  const platformModel = (
+    model_key: string,
+    raw_model_id: string,
+    category: 'chat' | 'image' | 'video',
+  ) => ({
+    model_key,
+    raw_model_id,
+    category,
+    provider_type: 'onelink' as const,
+    display_label: null,
+    vendor_label: null,
+    description: null,
+    supplier_metadata: {},
+    user_visible: true,
+    call_notes: null,
+    origin_source: 'route-import' as const,
+    updated_by: null,
+    created_at: '',
+    updated_at: '',
+  });
   const baseState = {
     id: '00000000-0000-4000-8000-000000000001',
     owner_id: 'owner-1',
@@ -476,6 +498,7 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
         description_override: null,
       },
     ],
+    catalog_models: [platformModel(modelKey, 'image-kling-v3', 'image')],
     preferences: [],
   };
 
@@ -539,7 +562,7 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
     verifications: [
       {
         provider_id: baseState.id,
-        model_key: modelKey,
+        raw_model_id: 'image-kling-v3',
         operation: 'image.generate',
         driver: 'kling-images',
         declaration_version: 2,
@@ -613,6 +636,10 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
         model_key: chatModelKey,
         raw_model_id: 'deepseek-v4.1-flash',
       },
+    ],
+    catalog_models: [
+      platformModel(restrictedModelKey, restrictedEntry.rawModelId, 'image'),
+      platformModel(chatModelKey, chatEntry.rawModelId, 'chat'),
     ],
     routes: [
       {
@@ -723,25 +750,16 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
         raw_model_id: videoEntry.rawModelId,
       },
     ],
-    preferences: [{ model_key: videoModelKey, usage: 'video', enabled: true, is_default: false }],
-    catalog_models: [
+    preferences: [
       {
-        provider_type: 'onelink',
         raw_model_id: videoEntry.rawModelId,
-        display_label: 'Video fixture',
-        vendor_label: 'volcengine',
-        category: 'video',
-        description: null,
-        supplier_metadata: {},
-        user_visible: true,
-        allow_undiscovered: false,
-        call_notes: null,
-        origin_source: 'admin-manual',
-        updated_by: null,
-        created_at: now.toISOString(),
-        updated_at: now.toISOString(),
+        model_ref: null,
+        usage: 'video',
+        enabled: true,
+        is_default: false,
       },
     ],
+    catalog_models: [platformModel(videoModelKey, videoEntry.rawModelId, 'video')],
     routes: [videoRouteRecord],
   });
   expect(videoView.items[0]?.video).toMatchObject({

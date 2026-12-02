@@ -615,7 +615,7 @@ it('registers only one reviewed voice from CLI for the current owner and exact m
   expect(f.calls).not.toHaveBeenCalled();
 });
 
-it('reports only current, exact operation verification and never uses a curated undiscovered model to admit speech', async () => {
+it('reports only current, exact operation verification and requires current discovery to admit speech', async () => {
   const f = await fixture();
   await f.store.importRoutes(makeAudioRouteFixture(f.route.rawModelId, 'audio.clone'));
   const tts = await f.service.snapshotAudio(f.actor, f.modelRef, 'tts');
@@ -634,10 +634,6 @@ it('reports only current, exact operation verification and never uses a curated 
   await f.service.recordAudioVerification(f.actor.userId, tts, 'synthetic late completion');
   expect((await f.service.listAudioModels(f.actor, 'tts'))[0]!.verification.status).toBe(
     'unverified',
-  );
-  await pool.query(
-    'UPDATE mio_provider_catalog_models SET allow_undiscovered=true WHERE raw_model_id=$1',
-    [f.route.rawModelId],
   );
   f.setModels([]);
   await f.service.discover(f.actor);

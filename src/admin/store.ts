@@ -285,22 +285,16 @@ function createManagedPool(connectionString: string, name: string, max = 3): Poo
   return pool;
 }
 
-async function materializeCuratedModelForActiveProviders(
-  client: PoolClient,
-  models: readonly { rawModelId: string; displayLabel: string | null }[],
-): Promise<void> {
-  await client.query(
-    `WITH active_providers AS MATERIALIZED (
-    SELECT id FROM mio_provider_configs WHERE provider_type='onelink' AND enabled=true
-      AND credential_auth_state<>'rejected' AND catalog_version IS NOT NULL
-      AND catalog_credential_version=credential_version
-  ) INSERT INTO mio_provider_models(provider_id,raw_model_id,supplier_metadata,metadata_source,membership_state)
-    SELECT c.id,i."rawModelId",jsonb_build_object('object','model','curated',true,'description',COALESCE(i."displayLabel",'')),
-      'admin-curated-hidden','historical' FROM active_providers c
-      CROSS JOIN jsonb_to_recordset($1::jsonb) AS i("rawModelId" text,"displayLabel" text)
-    ORDER BY c.id,i."rawModelId" COLLATE "C" ON CONFLICT(provider_id,raw_model_id) DO NOTHING`,
-    [JSON.stringify(models)],
+/** Call after locking the corresponding catalog rows, in the transaction publishing visibility. */
+async function requireEnabledRoutes(client: PoolClient, rawModelIds: string[]) {
+  const missing = await client.query(
+    `SELECT 1 FROM unnest($1::text[]) id(raw_model_id) WHERE NOT EXISTS (
+      SELECT 1 FROM mio_provider_model_routes r
+      WHERE r.provider_type='onelink' AND r.raw_model_id=id.raw_model_id COLLATE "C" AND r.enabled
+    ) LIMIT 1`,
+    [rawModelIds],
   );
+  if (missing.rows.length) throw new AdminError(HTTP_STATUS.CONFLICT, 'MODEL_ROUTE_REQUIRED');
 }
 
 export class AdminStore {
@@ -841,29 +835,34 @@ export class AdminStore {
              AND cat.raw_model_id=m.raw_model_id COLLATE "C"
            GROUP BY m.raw_model_id
          ), verified AS (
-           SELECT m.raw_model_id,
-             COUNT(*) FILTER (WHERE v.operation='chat' AND eligibility.valid)::int AS verified_chat_users,
-             COUNT(*) FILTER (WHERE v.operation='image.generate' AND eligibility.valid)::int AS verified_image_users,
-             COUNT(*) FILTER (WHERE v.operation='video.generate' AND eligibility.valid)::int AS verified_video_users,
-             COUNT(*) FILTER (WHERE v.operation='audio.voices.list' AND eligibility.valid)::int AS verified_voice_users,
-             COUNT(*) FILTER (WHERE v.operation='audio.tts' AND eligibility.valid)::int AS verified_tts_users,
-             COUNT(*) FILTER (WHERE v.operation='audio.clone' AND eligibility.valid)::int AS verified_clone_users
-           FROM mio_provider_models m
-           JOIN mio_provider_configs c ON c.id=m.provider_id
+           SELECT v.raw_model_id,
+             COUNT(*) FILTER (WHERE v.operation='chat')::int AS verified_chat_users,
+             COUNT(*) FILTER (WHERE v.operation='image.generate')::int AS verified_image_users,
+             COUNT(*) FILTER (WHERE v.operation='video.generate')::int AS verified_video_users,
+             COUNT(*) FILTER (WHERE v.operation='audio.voices.list')::int AS verified_voice_users,
+             COUNT(*) FILTER (WHERE v.operation='audio.tts')::int AS verified_tts_users,
+             COUNT(*) FILTER (WHERE v.operation='audio.clone')::int AS verified_clone_users
+           FROM mio_provider_model_verifications v
+           JOIN mio_provider_configs c ON c.id=v.provider_id
            JOIN mio_provider_catalog_models cat ON cat.provider_type=c.provider_type
-             AND cat.raw_model_id=m.raw_model_id COLLATE "C"
-           JOIN mio_provider_model_verifications v ON v.provider_id=m.provider_id AND v.model_key=m.model_key
+             AND cat.raw_model_id=v.raw_model_id
            JOIN mio_provider_model_routes r ON r.provider_type=c.provider_type
-             AND r.raw_model_id=m.raw_model_id COLLATE "C" AND r.operation=v.operation
-           CROSS JOIN LATERAL (SELECT r.enabled AND v.verification_status='verified'
+             AND r.raw_model_id=v.raw_model_id AND r.operation=v.operation
+           WHERE r.enabled AND v.verification_status='verified'
              AND r.declaration_version=v.declaration_version AND r.driver=v.driver
-             AND c.catalog_version IS NOT NULL AND c.catalog_credential_version=c.credential_version
              AND jsonb_typeof(v.tested_tuple)='object'
              AND v.tested_tuple @> jsonb_build_object(
-               'credentialVersion',c.credential_version,'catalogVersion',c.catalog_version,
-               'adaptationVersion',r.declaration_version,'operation',v.operation,'profile',r.driver) AS valid
-           ) eligibility
-           GROUP BY m.raw_model_id
+               'credentialVersion',c.credential_version,'adaptationVersion',r.declaration_version,
+               'operation',v.operation,'profile',r.driver)
+             AND (v.operation NOT LIKE 'audio.%' OR (
+               c.catalog_version IS NOT NULL AND c.catalog_credential_version=c.credential_version
+               AND v.tested_tuple @> jsonb_build_object('catalogVersion',c.catalog_version)
+               AND EXISTS (
+                 SELECT 1 FROM mio_provider_models m WHERE m.provider_id=c.id
+                  AND m.raw_model_id=v.raw_model_id
+               )
+             ))
+           GROUP BY v.raw_model_id
          )
          SELECT cat.raw_model_id,COALESCE(d.discovered_users,0) AS discovered_users,
            COALESCE(v.verified_chat_users,0) AS verified_chat_users,
@@ -907,30 +906,11 @@ export class AdminStore {
       description: string | null;
       supplierMetadata: Record<string, unknown>;
       userVisible: boolean;
-      allowUndiscovered: boolean;
       callNotes: string | null;
     }[],
-    overwriteMetadata: boolean,
   ): Promise<{ imported: number; updated: number; skipped: number }> {
     return this.transaction(async (client) => {
-      type Item = (typeof items)[number];
-      const prepared = new Map<string, Item & { firstDisplayLabel: string | null }>();
-      for (const item of items) {
-        const first = prepared.get(item.rawModelId);
-        if (!first)
-          prepared.set(item.rawModelId, { ...item, firstDisplayLabel: item.displayLabel });
-        else if (overwriteMetadata)
-          prepared.set(item.rawModelId, {
-            ...first,
-            displayLabel: item.displayLabel ?? first.displayLabel,
-            vendorLabel: item.vendorLabel ?? first.vendorLabel,
-            category: item.category ?? first.category,
-            description: item.description ?? first.description,
-            supplierMetadata: item.supplierMetadata,
-          });
-      }
-      const inputs = [...prepared.values()],
-        ids = [...prepared.keys()];
+      const ids = items.map((item) => item.rawModelId);
       // Both importers insert/lock every catalog key in C order. WHERE false locks conflicts without rewriting them.
       // Conflicting rows are locked in the same C order as new rows, without no-op MVCC updates.
       const inserted = new Set(
@@ -938,19 +918,25 @@ export class AdminStore {
           await client.query<{ raw_model_id: string }>(
             `INSERT INTO mio_provider_catalog_models (
         provider_type,raw_model_id,display_label,vendor_label,category,description,supplier_metadata,
-        user_visible,allow_undiscovered,call_notes,origin_source,updated_by
+        user_visible,call_notes,origin_source,updated_by
       ) SELECT 'onelink',i."rawModelId",i."displayLabel",i."vendorLabel",i.category,i.description,i."supplierMetadata",
-        i."userVisible",i."allowUndiscovered",i."callNotes",'onelink-import',$2
+        i."userVisible",i."callNotes",'onelink-import',$2
         FROM jsonb_to_recordset($1::jsonb) AS i("rawModelId" text,"displayLabel" text,
           "vendorLabel" text,category text,description text,"supplierMetadata" jsonb,
-          "userVisible" boolean,"allowUndiscovered" boolean,"callNotes" text)
+          "userVisible" boolean,"callNotes" text)
         ORDER BY i."rawModelId" COLLATE "C"
         ON CONFLICT(provider_type,raw_model_id) DO UPDATE SET raw_model_id=EXCLUDED.raw_model_id WHERE false
         RETURNING raw_model_id`,
-            [JSON.stringify(inputs), actor.username],
+            [JSON.stringify(items), actor.username],
           )
         ).rows.map((row) => row.raw_model_id),
       );
+      const visible = items.filter((item) => inserted.has(item.rawModelId) && item.userVisible);
+      if (visible.length)
+        await requireEnabledRoutes(
+          client,
+          visible.map((item) => item.rawModelId),
+        );
       await client.query(
         `WITH locked AS MATERIALIZED (
         SELECT raw_model_id FROM mio_admin_ignored_models WHERE provider_type='onelink' AND raw_model_id=ANY($1::text[])
@@ -959,29 +945,8 @@ export class AdminStore {
         WHERE i.provider_type='onelink' AND i.raw_model_id=l.raw_model_id COLLATE "C"`,
         [ids],
       );
-      const updates = overwriteMetadata
-        ? inputs.filter((item) => !inserted.has(item.rawModelId))
-        : [];
-      if (updates.length)
-        await client.query(
-          `UPDATE mio_provider_catalog_models c SET
-        display_label=COALESCE(i."displayLabel",c.display_label),vendor_label=COALESCE(i."vendorLabel",c.vendor_label),
-        category=COALESCE(i.category,c.category),description=COALESCE(i.description,c.description),
-        supplier_metadata=i."supplierMetadata",updated_by=$2,updated_at=now()
-        FROM jsonb_to_recordset($1::jsonb) AS i("rawModelId" text,"displayLabel" text,
-          "vendorLabel" text,category text,description text,"supplierMetadata" jsonb)
-        WHERE c.provider_type='onelink' AND c.raw_model_id=i."rawModelId" COLLATE "C"`,
-          [JSON.stringify(updates), actor.username],
-        );
-      const curated = inputs
-        .filter(
-          (item) => inserted.has(item.rawModelId) && item.allowUndiscovered && item.userVisible,
-        )
-        .map((item) => ({ rawModelId: item.rawModelId, displayLabel: item.firstDisplayLabel }));
-      if (curated.length) await materializeCuratedModelForActiveProviders(client, curated);
-      const imported = inserted.size,
-        updated = overwriteMetadata ? items.length - imported : 0,
-        skipped = overwriteMetadata ? 0 : items.length - imported;
+      const imported = inserted.size;
+      const skipped = items.length - imported;
       await client.query(
         `INSERT INTO mio_admin_audit_logs(id,actor_id,actor_name,action,target_id,summary,after_state)
         VALUES($1,$2,$3,'models.import','onelink',$4,$5::jsonb)`,
@@ -989,16 +954,16 @@ export class AdminStore {
           createId(),
           actor.id,
           actor.username,
-          `Imported ${imported} models (updated ${updated}, skipped ${skipped})`,
+          `Imported ${imported} models (skipped ${skipped})`,
           JSON.stringify({
             imported,
-            updated,
+            updated: 0,
             skipped,
             modelIds: items.slice(0, 50).map((item) => item.rawModelId),
           }),
         ],
       );
-      return { imported, updated, skipped };
+      return { imported, updated: 0, skipped };
     });
   }
 
@@ -1011,27 +976,18 @@ export class AdminStore {
       category: Category | null;
       description: string | null;
       userVisible: boolean;
-      allowUndiscovered: boolean;
       callNotes: string | null;
       originSource?: PlatformModelOriginSource;
     },
   ): Promise<PlatformCatalogModelRecord> {
     return this.transaction(async (client) => {
-      const existing = (
-        await client.query(
-          `SELECT 1 FROM mio_provider_catalog_models
-           WHERE provider_type='onelink' AND raw_model_id=$1 COLLATE "C" FOR UPDATE`,
-          [input.rawModelId],
-        )
-      ).rows[0];
-      if (existing) throw new AdminError(HTTP_STATUS.CONFLICT, 'MODEL_ALREADY_EXISTS');
       const inserted = (
         await client.query<CatalogModelDbRow>(
           `INSERT INTO mio_provider_catalog_models (
              provider_type, raw_model_id, display_label, vendor_label, category, description,
-             user_visible, allow_undiscovered, call_notes, origin_source, updated_by
-           ) VALUES ('onelink', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-           RETURNING *`,
+             user_visible, call_notes, origin_source, updated_by
+           ) VALUES ('onelink', $1, $2, $3, $4, $5, $6, $7, $8, $9)
+           ON CONFLICT (provider_type, raw_model_id) DO NOTHING RETURNING *`,
           [
             input.rawModelId,
             input.displayLabel,
@@ -1039,22 +995,18 @@ export class AdminStore {
             input.category,
             input.description,
             input.userVisible,
-            input.allowUndiscovered,
             input.callNotes,
             input.originSource ?? 'admin-manual',
             actor.username,
           ],
         )
-      ).rows[0]!;
+      ).rows[0];
+      if (!inserted) throw new AdminError(HTTP_STATUS.CONFLICT, 'MODEL_ALREADY_EXISTS');
+      if (input.userVisible) await requireEnabledRoutes(client, [input.rawModelId]);
       await client.query(
         'DELETE FROM mio_admin_ignored_models WHERE provider_type=\'onelink\' AND raw_model_id=$1 COLLATE "C"',
         [input.rawModelId],
       );
-      if (input.allowUndiscovered && input.userVisible) {
-        await materializeCuratedModelForActiveProviders(client, [
-          { rawModelId: input.rawModelId, displayLabel: input.displayLabel },
-        ]);
-      }
       await client.query(
         `INSERT INTO mio_admin_audit_logs (
            id, actor_id, actor_name, action, target_id, summary, after_state
@@ -1081,7 +1033,6 @@ export class AdminStore {
       category?: Category | null;
       description?: string | null;
       userVisible?: boolean;
-      allowUndiscovered?: boolean;
       callNotes?: string | null;
     },
   ): Promise<PlatformCatalogModelRecord> {
@@ -1103,8 +1054,7 @@ export class AdminStore {
         input.description !== undefined ? input.description : before.description;
       const nextUserVisible =
         input.userVisible !== undefined ? input.userVisible : before.user_visible;
-      const nextAllowUndiscovered =
-        input.allowUndiscovered !== undefined ? input.allowUndiscovered : before.allow_undiscovered;
+      if (input.userVisible === true) await requireEnabledRoutes(client, [input.rawModelId]);
       const nextCallNotes = input.callNotes !== undefined ? input.callNotes : before.call_notes;
       const updated = (
         await client.query<CatalogModelDbRow>(
@@ -1114,9 +1064,8 @@ export class AdminStore {
              category = $4,
              description = $5,
              user_visible = $6,
-             allow_undiscovered = $7,
-             call_notes = $8,
-             updated_by = $9,
+             call_notes = $7,
+             updated_by = $8,
              updated_at = now()
            WHERE provider_type='onelink' AND raw_model_id=$1 COLLATE "C"
            RETURNING *`,
@@ -1127,17 +1076,11 @@ export class AdminStore {
             nextCategory,
             nextDescription,
             nextUserVisible,
-            nextAllowUndiscovered,
             nextCallNotes,
             actor.username,
           ],
         )
       ).rows[0]!;
-      if (nextAllowUndiscovered && nextUserVisible) {
-        await materializeCuratedModelForActiveProviders(client, [
-          { rawModelId: input.rawModelId, displayLabel: nextDisplayLabel },
-        ]);
-      }
       await client.query(
         `INSERT INTO mio_admin_audit_logs (
            id, actor_id, actor_name, action, target_id, summary, before_state, after_state
@@ -1147,7 +1090,7 @@ export class AdminStore {
           actor.id,
           actor.username,
           input.rawModelId,
-          `Updated model ${input.rawModelId} (visible=${nextUserVisible}, curated=${nextAllowUndiscovered})`,
+          `Updated model ${input.rawModelId} (visible=${nextUserVisible})`,
           JSON.stringify(toCatalogRecord(before)),
           JSON.stringify(toCatalogRecord(updated)),
         ],

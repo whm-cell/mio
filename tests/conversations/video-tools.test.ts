@@ -59,6 +59,7 @@ function admissionState(
   return {
     capabilitiesVersion: 'caps-v1',
     available,
+    unavailableReason: null,
     supportedModes: textToVideo ? ['text_to_video'] : ['first_frame'],
     snapshot: vi.fn(),
   };

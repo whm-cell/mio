@@ -30,39 +30,34 @@ export interface ProviderRow extends CredentialEnvelope {
   last_attempt_error_code: string | null;
   credential_auth_state: 'unchecked' | 'valid' | 'rejected';
 }
-export interface ProviderState extends ProviderRow {
+interface ProviderModelData {
   models: ModelRecord[];
   preferences: ModelPreference[];
-  routes?: PlatformRouteRecord[];
-  catalog_models?: PlatformCatalogModelRecord[];
+  routes: PlatformRouteRecord[];
+  catalog_models: PlatformCatalogModelRecord[];
   verifications?: VerificationRecord[];
 }
+
+export type ProviderState = ProviderRow & ProviderModelData;
+export type ProviderCatalogState = ProviderState | ({ id: null } & ProviderModelData);
+
 export const providerStateSQL = (includeVerifications = true) => `SELECT c.*,
   COALESCE((SELECT jsonb_agg(m ORDER BY m.raw_model_id COLLATE "C",m.model_key)
     FROM mio_provider_models m WHERE m.provider_id=c.id),'[]') AS models,
   COALESCE((SELECT jsonb_agg(p) FROM mio_provider_model_preferences p WHERE p.provider_id=c.id),'[]') AS preferences,
   COALESCE((SELECT jsonb_agg(r ORDER BY r.raw_model_id COLLATE "C",r.operation)
-    FROM mio_provider_model_routes r
-    WHERE r.provider_type=c.provider_type
-      AND EXISTS (
-        SELECT 1 FROM mio_provider_models m
-        WHERE m.provider_id=c.id AND m.raw_model_id=r.raw_model_id COLLATE "C"
-      )),'[]') AS routes,
+    FROM mio_provider_model_routes r WHERE r.provider_type=platform.provider_type),'[]') AS routes,
   COALESCE((SELECT jsonb_agg(cat ORDER BY cat.raw_model_id COLLATE "C")
-    FROM mio_provider_catalog_models cat
-    WHERE cat.provider_type=c.provider_type
-      AND EXISTS (
-        SELECT 1 FROM mio_provider_models m
-        WHERE m.provider_id=c.id AND m.raw_model_id=cat.raw_model_id COLLATE "C"
-      )),'[]') AS catalog_models${
-        includeVerifications
-          ? `,
+    FROM mio_provider_catalog_models cat WHERE cat.provider_type=platform.provider_type),'[]') AS catalog_models${
+      includeVerifications
+        ? `,
   COALESCE((SELECT jsonb_agg(v) FROM mio_provider_model_verifications v WHERE v.provider_id=c.id),'[]') AS verifications`
-          : ''
-      }
-  FROM mio_provider_configs c WHERE c.owner_id=$1`;
+        : ''
+    }
+  FROM (VALUES ('onelink'::text)) platform(provider_type)
+  LEFT JOIN mio_provider_configs c ON c.owner_id=$1 AND c.provider_type=platform.provider_type`;
 
-/** Private runtime projection: discovery.ids is public, unbounded history and is not used by admission. */
+/** Resolve platform UUID first, then this owner's legacy row or exact legacy raw ID. */
 export const providerModelStateSQL = `WITH config AS MATERIALIZED (
   SELECT id,owner_id,provider_type,enabled,default_image_watermark,default_video_watermark,
     revision,credential_version,cipher_format,master_key_id,nonce,ciphertext,auth_tag,
@@ -70,22 +65,28 @@ export const providerModelStateSQL = `WITH config AS MATERIALIZED (
     last_attempt_seq,last_attempt_credential_version,last_attempt_started_at,last_attempt_finished_at,
     last_attempt_status,last_attempt_error_code,credential_auth_state,NULL::jsonb AS discovery
   FROM mio_provider_configs WHERE owner_id=$1
-), target AS MATERIALIZED (
+), platform_target AS MATERIALIZED (
+  SELECT cat.raw_model_id FROM config c JOIN mio_provider_catalog_models cat
+    ON cat.provider_type=c.provider_type AND cat.model_key=$2::uuid
+), personal_target AS MATERIALIZED (
   SELECT m.* FROM mio_provider_models m WHERE m.provider_id=(SELECT id FROM config)
-    AND (m.model_key=$2::uuid OR m.raw_model_id=$3 COLLATE "C" OR m.legacy_ref=$4)
+    AND CASE WHEN EXISTS(SELECT 1 FROM platform_target)
+      THEN m.raw_model_id=(SELECT raw_model_id FROM platform_target)
+      ELSE m.model_key=$2::uuid OR m.raw_model_id=$3 COLLATE "C" OR m.legacy_ref=$4 END
   ORDER BY m.raw_model_id COLLATE "C",m.model_key LIMIT 1
+), target AS (
+  SELECT COALESCE((SELECT raw_model_id FROM platform_target),
+    (SELECT raw_model_id FROM personal_target),$3) COLLATE "C" AS raw_model_id
 )
 SELECT c.*,
-  COALESCE((SELECT jsonb_agg(m) FROM target m),'[]') AS models,
+  COALESCE((SELECT jsonb_agg(m) FROM personal_target m),'[]') AS models,
   COALESCE((SELECT jsonb_agg(p) FROM mio_provider_model_preferences p
-    WHERE p.provider_id=c.id AND p.model_key=(SELECT model_key FROM target)),'[]') AS preferences,
-  COALESCE((SELECT jsonb_agg(r ORDER BY r.raw_model_id COLLATE "C",r.operation)
-    FROM mio_provider_model_routes r WHERE r.provider_type=c.provider_type
-      AND r.raw_model_id=(SELECT raw_model_id FROM target) COLLATE "C"),'[]') AS routes,
-  COALESCE((SELECT jsonb_agg(cat ORDER BY cat.raw_model_id COLLATE "C")
-    FROM mio_provider_catalog_models cat WHERE cat.provider_type=c.provider_type
-      AND cat.raw_model_id=(SELECT raw_model_id FROM target) COLLATE "C"),'[]') AS catalog_models
-FROM config c`;
+    WHERE p.provider_id=c.id AND p.raw_model_id=t.raw_model_id),'[]') AS preferences,
+  COALESCE((SELECT jsonb_agg(r ORDER BY r.operation) FROM mio_provider_model_routes r
+    WHERE r.provider_type=c.provider_type AND r.raw_model_id=t.raw_model_id),'[]') AS routes,
+  COALESCE((SELECT jsonb_agg(cat) FROM mio_provider_catalog_models cat
+    WHERE cat.provider_type=c.provider_type AND cat.raw_model_id=t.raw_model_id),'[]') AS catalog_models
+FROM config c CROSS JOIN target t`;
 
 export function providerView(row: ProviderRow): ProviderView {
   const current =

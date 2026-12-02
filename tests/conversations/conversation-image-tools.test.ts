@@ -1562,10 +1562,6 @@ export function apply(ctx: Context) {
           )
         ).status,
       ).toBe(200);
-      const testConn = await call('/api/v1/providers/onelink/test', 'POST', {}, idx);
-      expect(testConn.status).toBe(200);
-      const testConnBody = (await testConn.json()) as Record<string, unknown>;
-      expect(testConnBody, JSON.stringify(testConnBody)).toMatchObject({ status: 'connected' });
       expect(
         (
           await call(
@@ -1598,7 +1594,7 @@ export function apply(ctx: Context) {
     }
   }, 45_000);
 
-  it('keeps foundation capabilities empty, denies root tool execution, and preserves chat-only model preferences', async () => {
+  it('keeps foundation capabilities empty, denies root tool execution, and allows platform image defaults', async () => {
     const capRes = await fetch(`${profileControl.origin}/api/v1/capabilities`, {
       headers: { authorization: `Bearer ${profileControl.apiToken}` },
     });
@@ -1630,14 +1626,16 @@ export function apply(ctx: Context) {
       expect(rootExec.countedFixtureExecutions).toBe(0);
     }
 
-    // Chat-only preference invariant (MODEL_USAGE_UNSUPPORTED) remains untouched
     const prefRes = await call('/api/v1/providers/onelink/models', 'PATCH', {
       modelRef: 'onelink:image:doubao-seedream-4.0',
       isDefault: true,
       expectedRevision: await providerRevision(0),
     });
-    expect(prefRes.status).toBe(409);
-    expect(await prefRes.json()).toMatchObject({ error: { code: 'MODEL_USAGE_UNSUPPORTED' } });
+    expect(prefRes.status).toBe(200);
+    const catalog = await (await call('/api/v1/providers/onelink/models')).json();
+    expect(catalog.defaults).toContainEqual(
+      expect.objectContaining({ usage: 'image', effective: true }),
+    );
   });
 
   it('shows only the public image in workbench history while preserving the real DSH tool image in all history', async () => {
@@ -1740,6 +1738,8 @@ export function apply(ctx: Context) {
     expect(listedIds).toEqual([
       'doubao-seedream-4.0',
       'doubao-seedream-4.5',
+      'doubao-seedream-5-0-pro-260628',
+      'doubao-seedream-5.0-lite',
       'gpt-image-2',
       'image-kling-v3',
       'image-kling-v3-omni',
@@ -1951,10 +1951,9 @@ export function apply(ctx: Context) {
         operation: string;
         verification_status: string;
       }>(
-        `SELECT m.raw_model_id, v.operation, v.verification_status
+        `SELECT v.raw_model_id, v.operation, v.verification_status
          FROM mio_provider_model_verifications v
          JOIN mio_provider_configs c ON c.id = v.provider_id
-         JOIN mio_provider_models m ON m.provider_id = v.provider_id AND m.model_key = v.model_key
          WHERE c.owner_id = $1`,
         [owners[0]!],
       )

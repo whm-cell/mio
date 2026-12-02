@@ -670,19 +670,69 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
   expect(importRes.status).toBe(200);
   expect((await importRes.json()) as { imported: number }).toMatchObject({ imported: 2 });
 
-  // C-end user now sees ONLY the 2 imported models; internal-embedding-v1 stays blocked by whitelist!
+  // Imported models start hidden until an operator publishes an enabled route and opens visibility.
   const userAfterImport = (await (
     await requestApi('/api/v1/providers/onelink/models', 'GET', undefined, userCookie)
   ).json()) as {
     provider: { revision: number };
     items: { modelId: string; modelRef: string; name: string }[];
   };
-  expect(userAfterImport.items.map((i) => i.modelId)).toEqual([
-    'deepseek-v4.1-flash',
-    'doubao-seedream-4.5',
-  ]);
-  expect(userAfterImport.items[0]?.name).toBe('DeepSeek V4.1 Flash');
-
+  expect(userAfterImport.items).toEqual([]);
+  const importedCatalog = await (
+    await requestApi('/api/v1/admin/models', 'GET', undefined, adminCookie)
+  ).json();
+  expect(importedCatalog.items).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        rawModelId: 'deepseek-v4.1-flash',
+        policy: expect.objectContaining({ userVisible: false }),
+      }),
+      expect.objectContaining({
+        rawModelId: 'doubao-seedream-4.5',
+        policy: expect.objectContaining({ userVisible: false }),
+      }),
+    ]),
+  );
+  expect(importedCatalog.summary).not.toHaveProperty('curatedUndiscovered');
+  expect(importedCatalog.items[0].policy).not.toHaveProperty('allowUndiscovered');
+  const removedFilter = await requestApi(
+    '/api/v1/admin/models?visibility=curated',
+    'GET',
+    undefined,
+    adminCookie,
+  );
+  expect(removedFilter.status).toBe(400);
+  for (const body of [
+    { items: [{ rawModelId: 'rejected' }], overwriteMetadata: true },
+    { items: [{ rawModelId: 'rejected', allowUndiscovered: true }] },
+  ]) {
+    const response = await requestApi('/api/v1/admin/models/import', 'POST', body, adminCookie);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: 'ADMIN_INPUT_INVALID' } });
+  }
+  for (const [path, method, input] of [
+    ['/api/v1/admin/models', 'POST', { rawModelId: 'visible-without-route', userVisible: true }],
+    ['/api/v1/admin/models', 'PATCH', { rawModelId: 'deepseek-v4.1-flash', userVisible: true }],
+    [
+      '/api/v1/admin/models/import',
+      'POST',
+      { items: [{ rawModelId: 'visible-without-route', userVisible: true }] },
+    ],
+  ] as const) {
+    const response = await requestApi(path, method, input, adminCookie);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: { code: 'MODEL_ROUTE_REQUIRED' } });
+  }
+  for (const method of ['POST', 'PATCH']) {
+    const response = await requestApi(
+      '/api/v1/admin/models',
+      method,
+      { rawModelId: 'deepseek-v4.1-flash', allowUndiscovered: true },
+      adminCookie,
+    );
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: 'ADMIN_INPUT_INVALID' } });
+  }
   // 3. Publish chat route v1 for deepseek-v4.1-flash & set user default
   const routeV1 = makeChatRouteFixture('deepseek-v4.1-flash', 'openai', {
     maxOutputTokens: 2048,
@@ -698,7 +748,24 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
   expect(pubV1.status).toBe(200);
   const v1RevisionId = ((await pubV1.json()) as { revisions: { id: string }[] }).revisions[0]!.id;
 
-  const deepseekItem = userAfterImport.items.find((i) => i.modelId === 'deepseek-v4.1-flash')!;
+  expect(
+    (
+      await requestApi(
+        '/api/v1/admin/models',
+        'PATCH',
+        {
+          rawModelId: 'deepseek-v4.1-flash',
+          userVisible: true,
+        },
+        adminCookie,
+      )
+    ).status,
+  ).toBe(200);
+  const publishedCatalog = (await (
+    await requestApi('/api/v1/providers/onelink/models', 'GET', undefined, userCookie)
+  ).json()) as typeof userAfterImport;
+  const deepseekItem = publishedCatalog.items.find((i) => i.modelId === 'deepseek-v4.1-flash')!;
+  expect(deepseekItem?.name).toBe('DeepSeek V4.1 Flash');
   expect(
     (
       await requestApi(
@@ -757,7 +824,7 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
     items: { modelId: string }[];
     defaults: { usage: string; effective: boolean; unavailableReason: string | null }[];
   };
-  expect(userWhileHidden.items.map((i) => i.modelId)).toEqual(['doubao-seedream-4.5']);
+  expect(userWhileHidden.items).toEqual([]);
   expect(userWhileHidden.defaults.find((d) => d.usage === 'chat')).toMatchObject({
     effective: false,
     unavailableReason: 'MODEL_HIDDEN',
@@ -782,9 +849,9 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
     adminCookie,
   );
 
-  // 5. Create manual curated hidden model via POST /api/v1/admin/models
+  // 5. Create and then publish a model the account has never discovered.
   const unlistedId = 'secret-omni-preview-v1';
-  const createCurated = await requestApi(
+  const createUnlisted = await requestApi(
     '/api/v1/admin/models',
     'POST',
     {
@@ -793,13 +860,12 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
       vendorLabel: 'openai',
       category: 'chat',
       description: 'Curated unlisted model',
-      userVisible: true,
-      allowUndiscovered: true,
       callNotes: '支持多轮预览，建议 max_tokens <= 4096',
     },
     adminCookie,
   );
-  expect(createCurated.status).toBe(201);
+  expect(createUnlisted.status).toBe(201);
+  expect(await createUnlisted.json()).toMatchObject({ model: { user_visible: false } });
   await requestApi(
     '/api/v1/admin/routes',
     'POST',
@@ -813,18 +879,35 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
     adminCookie,
   );
 
-  const userWithCurated = (await (
+  expect(
+    (
+      await requestApi(
+        '/api/v1/admin/models',
+        'PATCH',
+        { rawModelId: unlistedId, userVisible: true },
+        adminCookie,
+      )
+    ).status,
+  ).toBe(200);
+  const userWithUnlisted = (await (
     await requestApi('/api/v1/providers/onelink/models', 'GET', undefined, userCookie)
   ).json()) as {
-    items: { modelId: string; curated: boolean; runnable: boolean; description: string | null }[];
+    items: {
+      modelId: string;
+      discovered: boolean;
+      curated: boolean;
+      runnable: boolean;
+      description: string | null;
+    }[];
   };
-  expect(userWithCurated.items.find((i) => i.modelId === unlistedId)).toMatchObject({
-    curated: true,
+  expect(userWithUnlisted.items.find((i) => i.modelId === unlistedId)).toMatchObject({
+    curated: false,
+    discovered: false,
     runnable: true,
     description: 'Curated unlisted model',
   });
 
-  // 6. Update route to v2, rollback to v1, delete route on curated model, and delete doubao-seedream-4.5 with ignoreFutureImports=true
+  // 6. Update route to v2, rollback to v1, delete the route on the unlisted model, and delete doubao-seedream-4.5 with ignoreFutureImports=true
   const routeV2 = makeChatRouteFixture('deepseek-v4.1-flash', 'openai', {
     maxOutputTokens: 8192,
     source: 'Updated chat spec',
@@ -857,8 +940,8 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
     }[];
   };
   expect(
-    userBeforeImageRoute.items.find((i) => i.modelId === 'doubao-seedream-4.5')?.image.parameters,
-  ).toBeNull();
+    userBeforeImageRoute.items.find((i) => i.modelId === 'doubao-seedream-4.5'),
+  ).toBeUndefined();
 
   const seedreamBase = findFixtureRoute('doubao-seedream-4.5', 'image.generate');
   const seedreamRouteV1 = {
@@ -882,6 +965,16 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
     adminCookie,
   );
   expect(pubImgV1.status).toBe(200);
+  expect(
+    (
+      await requestApi(
+        '/api/v1/admin/models',
+        'PATCH',
+        { rawModelId: 'doubao-seedream-4.5', userVisible: true },
+        adminCookie,
+      )
+    ).status,
+  ).toBe(200);
 
   const userAfterImgV1 = (await (
     await requestApi('/api/v1/providers/onelink/models', 'GET', undefined, userCookie)

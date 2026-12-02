@@ -14,11 +14,15 @@
 
 `pnpm providers:migrate` 展示 SQL；`pnpm providers:migrate --apply` 在一个事务内升级并检查。停止旧实例并按库责任备份后执行，启动只读检查，不自动迁移或联网。不兼容结构、约束冲突及迁移失败须核对原数据；失败事务不留下半套可运行结构，不承诺自动降级。
 
-现行表为 configs、models、model_preferences、model_routes、model_verifications、catalog_models、model_route_revisions，均以 `mio_provider_` 为前缀。配置保存 owner、当前密文、凭据版本、最近成功目录和最近尝试；模型保存精确 raw ID、稳定 UUID、来源与成员状态；`catalog_models` 按 `(provider_type, raw_model_id)` 保存受控平台模型主表（展示标签、厂商、分类、描述、普通用户可见开关 `user_visible`、隐藏型号补录开关 `allow_undiscovered`、调用备注 `call_notes` 与来源 `origin_source`），当启用管理后台（`MIO_ADMIN_ENABLED=true`）或显式设置 `MIO_PROVIDERS_CATALOG_WHITELIST=true` 时开启平台目录白名单总控——普通用户仅可见并可调用 `catalog_models` 中已登记且 `user_visible=true` 的型号，后台未导入或已删除型号一律隐藏并以 `409 MODEL_HIDDEN` 阻断；`model_routes` 按 `(provider_type, raw_model_id, operation)` 保存受控平台级原厂协议路由目录（`vendor`、`driver`、相对端点、参数规格、默认项、输出规格与依据来源），不绑定具体用户且绝不创造用户目录成员；`model_route_revisions` 只追加记录每次平台路由新增、变更、启停、删除与回滚的前后快照、声明版本及操作来源；`model_verifications` 按 `(provider_id, model_key, operation)` 独立持久化每用户实际运行验证元组；偏好以配置/模型/usage 为键，并用部分唯一索引限制每用途一个默认。models、catalog_models 与 routes 的 raw ID 比较统一使用 C collation，偏好与用户验证均通过复合外键核对配置归属。若本地旧库存在历史 `mio_provider_model_adaptations` 表，迁移先在存在匹配已启用平台路由时将已验证记录（剥离旧 `adaptationOrigin`）幂等回填至 `model_verifications`，随后删除该历史表；若存在历史 `mio_provider_model_policies` 表，迁移先将其策略行幂等回填至 `catalog_models`（保留已有主表记录），随后删除该历史表；`mio_provider_models` 同步幂等移除已废弃的 `classification` 与 `classification_source` 列，C 端分类与来源由生效路由与 `catalog_models` 统一派生。
+现行表均使用 `mio_provider_` 前缀。`configs` 保存账号归属、凭据密文和刷新记录。`catalog_models` 按 `(provider_type, raw_model_id)` 持有平台模型及其全局唯一的 `model_key` UUID、展示数据、可见开关和来源。`model_routes` 按 `(provider_type, raw_model_id, operation)` 持有精确的原厂协议路由。`model_route_revisions` 记录路由新增、变更、启停、删除及回滚的版本和快照。`models` 保存本人的发现记录、展示覆盖、历史个人 UUID 对照及语音准入数据。
+
+`model_preferences` 按 `(provider_id, raw_model_id, usage)` 保存偏好，部分唯一索引保证每个账号每种用途至多一个默认。`model_verifications` 按 `(provider_id, raw_model_id, operation)` 记录实测。两者直接外键关联 `configs(id)`，即使没有个人发现行也可保存。各表按 C collation 精确匹配 raw ID。
+
+升级幂等回填平台 UUID 和偏好、实测的 raw ID，删除旧补录开关及旧人工补行的合成元数据，保留这些行的历史 UUID 和用户覆盖。无启用路由的可见模型在迁移中下架。历史 `model_policies` 与匹配启用路由的 `model_adaptations` 继续先回填再退役。新写入模型默认下架；初次由路由导入登记的模型按该批是否有启用路由决定初始可见性。
 
 模型表可空保存用户名称和描述覆盖，分别最多 100、500 个 Unicode 字符；显式迁移为已有四表结构增列及长度约束，启动只读核查列与约束。旧行保持空覆盖，原身份、元数据、偏好及未知发现时间不变。刷新、凭据轮换和重启保留覆盖；显示回退及修改规则见[模型 HTTP 契约](apis/providers.md#get-apiv1providersonelinkmodels)。
 
-旧表升级只承接同凭据、connected、models-only 且完整合法的旧 discovery；成功空列表仍有目录版本。旧失败或其他凭据的观察不补成成功。旧偏好生成稳定映射或 historical 行，无发现来源的行不填发现时间/目录版本。原文不可解析的引用保留为 `legacy_ref` 与 `LEGACY_MODEL_REF_INVALID`，不猜模型。映射冲突回滚，要求核对备份中的原偏好。
+旧表升级只承接同凭据、connected、models-only 且完整合法的旧 discovery；成功空列表仍有目录版本。旧失败或其他凭据的观察不补成成功。旧偏好生成稳定映射或 historical 行，无发现来源的行不填发现时间/目录版本。原文不可解析的引用保留为 `legacy_ref` 与 `LEGACY_MODEL_REF_INVALID`。迁移使用合法 raw ID 空间之外的键保存这类记录。映射冲突回滚，要求核对备份中的原偏好。
 
 迁移默认读取同库已有的对话及回执绑定，只为 owner/配置匹配的旧引用补 historical 行，不改原绑定、digest、回执或 JSONL。对话位于另一数据库时，显式提供 `MIO_CONVERSATIONS_DATABASE_URL` 并运行 `pnpm providers:migrate --apply --with-conversations`；该连接只读引用，供应商写入仍在本域事务，无跨库外键。升级前冻结这些源记录并备份；本地测试不构成生产迁移验收。
 
@@ -46,30 +50,29 @@ Key 仅由凭据写入口接收。AES-256-GCM 使用随机 12 字节 nonce、16 
 
 ## 目录、刷新与资格
 
-当前 Key 的完整成功 GET /v1/models 是唯一成员权威，raw ID 的大小写、标点和线路后缀不归一。新 ID 无需修改生产名单或发布即进入目录。稳定 `onelink:model:<UUID>` 不含分类/协议；同 ID 移除后再次发现仍复用身份。旧 `onelink:<category>:<rawId>` 无损解析 raw ID，分类不参与新身份，也不重写旧回执。
+chat、image 和 video 以平台模型表和对应启用路由驱动显示与准入。平台模型须已上架，路由还须就绪，用户须保存启用且未被拒绝的 Key，并且该用途未被禁用。未配置 Key 的登录用户仍能浏览平台目录。所有账号使用同一 `onelink:model:<catalog.model_key>`。准入可解析本人历史个人 UUID、`legacy_ref` 或旧 `onelink:<category>:<rawId>`，原绑定和回执保留原文。
 
-仅显式 POST /test 联网；保存、读取、选模、准入与启动不联网。每次开始先持久递增序号与凭据版本；仅最新开始且凭据未变的响应可提交。完整合法成功在同一事务发布新目录版本、成员增删及验证失效状态，默认有效性由同一数据库快照计算。
+`discovered` 反映当前 Key 最近一次成功 GET `/v1/models` 的成员状态，raw ID 的大小写、标点及线路后缀原样比较。仅显式 POST `/test` 查询发现信息。刷新先递增序号，完整合法响应在同一事务发布新版本及成员状态。非最新序号或轮换前的响应被拒绝。
 
-| 情况                           | 目录及新请求                                                                                    |
-| ------------------------------ | ----------------------------------------------------------------------------------------------- |
-| 当前凭据从未成功               | 拒绝选择和调用，历史条目不可补成当前                                                            |
-| 成功空目录                     | 发布新的成功版本和时间，旧成员 removed，默认目标保留但失效                                      |
-| 超时、限流、临时失败、非法响应 | 只改最近尝试；保留同凭据成功目录，返回 stale/成功时间/错误，已启用且适配的成员仍可用            |
-| 401/403                        | 当前凭据 rejected，阻止新调用；刷新开始及后续临时失败不能清除，须同版本明确成功或轮换后重新发现 |
-| Key 轮换                       | 旧目录不再属于当前凭据，重新发现前无新请求资格                                                  |
-| 并发晚到                       | 旧序号或旧凭据响应拒绝写回，不能覆盖新成功或新错误                                              |
+| 情况                           | 发现及后续准入                                                                                   |
+| ------------------------------ | ------------------------------------------------------------------------------------------------ |
+| 保存 Key 后尚未发现            | 已上架就绪 chat、image 和 video 可提交；voice 等待本人成功发现                                   |
+| 成功空目录                     | 发布成功版本和时间，个人旧成员标记 removed；已上架就绪 chat、image 和 video 仍可提交             |
+| 超时、限流、临时失败、非法响应 | 保留同凭据最近成功快照和资格，更新最近尝试                                                       |
+| 401/403                        | 当前凭据 rejected，新请求被阻止；同 Key 明确成功或轮换可解除                                     |
+| Key 轮换                       | 旧发现记录转为历史，voice 重新发现，旧实测失效；平台模型继续由启用、认证状态、路由和偏好决定资格 |
 
-供应商禁用阻止新选择/调用，保留偏好；仍允许显式只读目录诊断。模型移除、禁用、凭据失效均不自动换默认。usage 是业务用途，与供应商 classification 分离；未知分类不自动产生 chat 默认。用户明确指定 chat 用途，且目标当前有效、有已实现 chat 适配、已启用，才可设置默认。禁用模型保留默认目标并显示无效；修改偏好也执行当前资格检查。
+供应商禁用阻止新调用，仍可显式发现。chat、image 和 video 默认项按用途设置，要求目标当前可用且该用途启用。禁用、下架或删除使默认目标失效。路由启用后，已存在模型的可见性由管理员控制；停用或删除最后一条启用路由会在同一事务下架。
 
 已受理异步图片的已知上游任务沿任务所属 `user_id` 查询当前保存的 Key，不因禁用新准入、目录刷新或 Key 版本变化而改变归属；Key 无法解密时保留任务，供应商拒绝或不同账户无权查询时不能承诺上游结果可取回。发送时取得的 Key 是一次出站快照，与并发轮换并非原子操作。
 
-用户可以修改本人已存在实体的展示覆盖，即使其当前不可运行或属于历史；这不创造成员，也不改变分类、声明、验证或偏好。元数据与偏好同次修改共用配置行锁与 revision，在同一事务成功或失败。
+用户为可见平台模型首次保存名称或描述覆盖时，按配置和 raw ID 写入个人历史行。之后刷新会复用该行，发现状态以真实成功快照为准。只改偏好时直接写入偏好表。组合修改共用配置行锁和 revision。
 
 ## 受控适配声明与实际验证
 
 目录成员、供应商 metadata/classification、服务实现、用户偏好和实际验证分开返回。当前官方 /v1/models 结构只承诺描述性字段，不足以证明逐模型协议；名称前缀、owned_by、description 均不用于推断。当前解析器不会虚构自动关联；未来出现可核实的结构化协议字段时，须先核对供应商契约再增加识别。
 
-元数据不足的模型立即显示 ADAPTER_PENDING。适配解析对同一用户已发现成员采用单轨路由判定：`平台原厂路由（mio_provider_model_routes） -> ADAPTER_PENDING`。部署通过受控路由入口维护平台级路由目录（不创造成员、不写 `verified`、不内置静态模型种子）：
+元数据不足的模型立即显示 ADAPTER_PENDING。适配解析对同一部署通过受控入口维护平台级原厂路由。未实现或未就绪时返回 `ADAPTER_PENDING`。路由导入登记平台模型，个人发现与实测来自各自的运行链路。
 
 ```sh
 pnpm providers:route <--stdin | routes.json>
@@ -95,23 +98,23 @@ pnpm providers:route <--stdin | routes.json>
 
 图片路由统一使用纯原厂协议驱动（`openai-images`、`volcengine-ark-images`、`vidu-images`、`kling-images`），所有操作、尺寸、输出张数、参考图与异步边界均由路由 `paramSpec`、`requestDefaults` 与 `outputSpec` 显式声明，不按名称或前缀自动推断，也不保留按型号写死的旧图片 profile 表。目录返回的图片 `metadata.image` 由生效路由 `paramSpec` 确定性派生：`modes` 必须包含 `generate`，参考图能力可声明 `references.maxImages`（整数 `1..16`，支持单参考与多参考），`edit` 须声明合法 `editPath`（或驱动同端点承载）与正数参考图上限，PNG 遮罩须显式开启 `allowMaskPng:true`，`outpaint` 必须在 `supportedOperations` 中列出并同时开启 `allowOutpaintGeometry:true`（派生像素 `geometry` 边界）；异步能力必须显式声明 `async:{operations,maxQueries,maxAgeSeconds}` 与恰好包含一个 `{task_id}` 的 `queryPathTemplate`，且 operations 必须是支持操作的子集。不得从模型名称、旧 92 项或目录数量推断 edit、mask、outpaint、async 或其他媒体协议。`references.maxImages` 只约束供应商明确声明的参考图能力，不是固定模型或图片容量策略；async 边界只约束有界查询（`maxAgeSeconds` 最长 86400 秒）。当前用户 Key 成功刷新得到的全量模型和数量仍是唯一目录权威。启用图片前执行供应商迁移，启动只读检查路由与验证表约束；声明和目录发现均不证明真实生成可用。运行与未接受边界见[计算 HTTP](apis/compute.md#post-apiv1computeimages)。
 
-基础视频路由 operation 为 `video.generate`，仅接受五个固定 driver（`volcengine-ark-videos`、`kling-videos`、`vidu-videos`、`veo-videos`、`happyhorse-videos`）、各 driver 固定 submit/query 路径和八个基础模式；路径、默认项与输出声明均不可配置任意字段。受控路由必须另有完整参数边界，只有目录成员、路线启用、用户配置和已装配运行驱动的交集可提交。显式 `MIO_VIDEO_GENERATIONS_ENABLED=true` 且 A/B、生成域、COS 与供应商配置就绪时，方舟、Kling、Vidu 和 HappyHorse 可执行；Veo 的鉴权下载和内联产物尚未接入，保持 `ADAPTER_PENDING`。路由导入不创建用户成员或验证记录；仅在成功物化并登记资产后按本人凭据/目录/声明版本写真实验证。`node scripts/service/import-legacy-video-routes.ts` 默认只预览当前成员中的精确旧型号，`--apply` 只新增缺失路线并保留来源摘要，不覆盖已有路线。取消和手动恢复入口尚未开放；单次提交、后台恢复和资产消费见[计算 HTTP](apis/compute.md#post-apiv1computevideos)。
+基础视频路由 operation 为 `video.generate`，仅接受五个固定 driver（`volcengine-ark-videos`、`kling-videos`、`vidu-videos`、`veo-videos`、`happyhorse-videos`）、各 driver 固定 submit/query 路径和八个基础模式；路径、默认项与输出声明均不可配置任意字段。受控路由必须另有完整参数边界，只有平台已上架且路由启用、用户配置可用、驱动已装配时可提交。显式 `MIO_VIDEO_GENERATIONS_ENABLED=true` 且 A/B、生成域、COS 与供应商配置就绪时，方舟、Kling、Vidu 和 HappyHorse 可执行；Veo 的鉴权下载和内联产物尚未接入，保持 `ADAPTER_PENDING`。路由导入不创建用户成员或验证记录；仅在成功物化并登记资产后按本人凭据和声明版本写真实验证。`node scripts/service/import-legacy-video-routes.ts` 默认只预览当前成员中的精确旧型号，`--apply` 只新增缺失路线并保留来源摘要，不覆盖已有路线。取消和手动恢复入口尚未开放；单次提交、后台恢复和资产消费见[计算 HTTP](apis/compute.md#post-apiv1computevideos)。
 
-平台路由仅对用户已存在成员补充空缺分类，未知分类仍不自动归入 chat；可选文本 `capabilityMetadata.contextWindow` 为正整数，`capabilityMetadata.maxOutputTokens` 为 `1..65536` 正整数（缺省按 1024 执行）。未知上下文/价格/工具/媒体能力不补值。来源明确是部署路由声明，不冒充供应商元数据。路由入口不创造成员、不接收任意外部主机 URL/Key/verified，不开放普通用户管理 API（平台管理员通过独立鉴权的[管理后台 HTTP](apis/admin.md)维护路由、修订回滚与模型策略）。每次实质路由更新递增 `declaration_version`、追加 `mio_provider_model_route_revisions` 快照并使旧版本验证回到 `unverified`，分类变化保留身份/偏好。
+平台路由提供 chat、image、video 的实际操作分类。可选文本 `capabilityMetadata.contextWindow` 为正整数，`capabilityMetadata.maxOutputTokens` 为 `1..65536` 正整数（缺省按 1024 执行）。未知上下文/价格/工具/媒体能力不补值。来源明确是部署路由声明，不冒充供应商元数据。路由入口不创造成员、不接收任意外部主机 URL/Key/verified，不开放普通用户管理 API（平台管理员通过独立鉴权的[管理后台 HTTP](apis/admin.md)维护路由、修订回滚与模型策略）。每次实质路由更新递增 `declaration_version`、追加 `mio_provider_model_route_revisions` 快照并使旧版本验证回到 `unverified`，分类变化保留身份/偏好。
 
 文本路由可声明 `capabilityMetadata.cacheRetention`，值限于 `none`、`short`、`long`。该字段随 fresh 请求的路由快照冻结。`anthropic-messages` 缺省为 `short`，发送 `cache_control` 的 `ephemeral` 标记。`long` 在该标记上添加 `ttl: '1h'`，须确认目标支持并显式配置。`none` 省略标记。`openai-chat` 由上游自动处理前缀缓存，Mio 保持原请求形状，省略显式缓存字段与会话关联头。实际缓存读写以对应调用的供应商用量为准。[OneLink 集成](integrations/onelink.md#使用经验与适用条件)
 
 聊天路由通过 `capabilityMetadata.reasoning` 声明推理支持。`{supported: true, efforts: ['low', 'high']}` 开放已核对的档位，列表如有提供须非空、互异，值限 `low`、`medium`、`high`。`{supported: true}` 允许投影上游默认产生的实时思考。未声明或声明 `{supported: false}` 时，平台目录显示 `supported: false`。只有 `supported: true` 的路由可设 `capabilityMetadata.streamIdleTimeoutMs`，范围为 `1..120000` 的整数。省略时为 30 秒。创建会话时校验显式档位，接纳新消息时按当前路由重新校验并冻结能力和期限。推理能力以管理员路由声明为准，和目录成员、当前凭据、实际单次模型观测各自独立。[OneLink 集成](integrations/onelink.md#使用经验与适用条件)
 
-平台模型主表 `mio_provider_catalog_models` 直接控制隐藏模型双向行为：`user_visible=false` 时对普通用户屏蔽该模型（不进入模型列表，显式调用或修改返回 `MODEL_HIDDEN`，已有默认保留目标但 `effective=false`）；`allow_undiscovered=true` 且 `user_visible=true` 时，仅对配置启用、凭据未拒绝且已完成当前凭据目录刷新的用户幂等补录稳定 `admin-curated-hidden` 模型身份，使其在具备生效路由时可选择、调用和记录本人验证，关闭后立即停止对未实际发现用户的开放。
+管理员隐藏或删除平台模型后，用户目录即时移除该型号，新提交拒绝并返回 `409 MODEL_HIDDEN`。已经受理的任务沿既有快照和任务身份处理。
 
 chat 路由可显式声明 `capabilityMetadata.inputModalities`；必须包含 `text`，仅接受互异的 `text`、`image`，缺省按纯文本处理。只有声明二者的路由可使用对话图片，并可声明四项正整数预算：`maxRequestImages` 默认 4、上限 16；`maxRequestImageBytes` 默认 10 MiB、上限 20 MiB，是每次请求全部图片的 Base64 硬上限；`requestImagePixelBudget` 默认 4,194,304、上限 16,777,216；`requestImageMaxBytes` 默认 5 MiB、上限 10 MiB，是单张预览的软目标。纯文本或未声明视觉的路由不能携带视觉预算。能力声明和预算不证明真实视觉调用成功。
 
-验证只来自当前用户本人的成功运行观察（文本对话或无会话提示词的 HTTP 200 且 stop/max-tokens 正文调用，或图片全部请求输出物化完成），独立写入 `mio_provider_model_verifications`，绑定 `credentialVersion/catalogVersion/adaptationVersion` 及 `operation/profile`（不跨用户共享 `verified`）。chat 现有 verified 维度不区分文本和视觉，历史文本成功不代表视觉已实证。刷新、轮换或平台路由 `declaration_version` 递增均使当前有效验证回到 `unverified` 但保留旧观察引用；旧运行晚完成不能覆盖新版本验证，原请求观察仍保留。实际调用允许已实现但未实测项用于授权验证，不能提前展示已验证。
+验证来自当前用户本人的成功运行观察。chat 采用成功正文调用，image 和 video 采用成功产物物化结果。观察按本人配置、raw ID 和操作写入 `mio_provider_model_verifications`。chat、image 和 video 根据 `credentialVersion`、`adaptationVersion`、`operation`、`profile` 判定。快照 `catalogVersion` 可为 null，同 Key 的发现刷新保留这些实测。凭据轮换或平台路由声明版本变化使旧观察变为 `unverified`，旧运行晚完成仍可在原请求中观察。语音实测还要求当前成功发现版本，刷新后重新验证。chat 验证合并文本和视觉观察，视觉使用情况以相应请求证据为准。
 
 ### 音频操作和音色登记
 
-语音路由使用 `classification='voice'`、`vendor='minimax'`，各操作按本人 Key 最近成功发现的精确模型 ID 准入，并遵循模型可见性、供应商启停及 `voice` 用途偏好。平台补录的未发现模型不参与语音准入。每个操作单独读取验证状态，成功的配音观察仅更新该凭据、目录、模型和声明版本的 TTS 验证。
+语音路由使用 `classification='voice'`、`vendor='minimax'`，各操作按本人 Key 最近成功发现的精确模型 ID 准入，并遵循模型可见性、供应商启停及 `voice` 用途偏好。语音沿用 `MIO_ADMIN_ENABLED` 或 `MIO_PROVIDERS_CATALOG_WHITELIST` 对目录可见性的设置。每个操作单独读取验证状态，成功的配音观察仅更新该凭据、目录、模型和声明版本的 TTS 验证。
 
 | 操作                | 驱动             | 路径                              |
 | ------------------- | ---------------- | --------------------------------- |
@@ -139,7 +142,7 @@ pnpm audio:voices:import --owner-id <id> --model-ref <ref> --voice-id <id> --nam
 
 ## 文本消费与验证入口
 
-selectChat 一致读取本人配置、目录、适配、偏好，不解密。fresh resolveChat 核对同一逻辑身份并冻结稳定模型键、raw ID、凭据/目录/声明版本及 operation/profile，再解密到请求内存。已有 requestId 先返回原回执，当前资格变化不重发；在途运行不换版本。详情见[对话规范](conversations.md)。
+selectChat 一致读取本人配置、平台目录、适配、偏好，不解密。fresh resolveChat 核对同一逻辑身份并冻结稳定模型键、raw ID、凭据/目录/声明版本及 operation/profile，再解密到请求内存。已有 requestId 先返回原回执，当前资格变化不重发；在途运行不换版本。详情见[对话规范](conversations.md)。
 
 无会话结构化/纯文本业务通过内部 `mioPromptRuntime` 执行。业务方负责本人目录/平台路由准入，使用 `selectChat` / `resolveChat` 返回的冻结快照及 owner，底座不重查或复制凭据；观察回调由业务方持久化，验证证据身份由业务请求显式提供（如 `taskId:requestId`），复用现有 `recordVerification({userId}, snapshot, evidence)` 与版本元组。目录发现、声明、静态协议替身通过都不构成真实模型验证。[DSH 无会话接入](integrations/dsh.md#无会话提示词执行)
 

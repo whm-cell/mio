@@ -238,7 +238,7 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
              ),NOT $9)
              AND NOT EXISTS (
                SELECT 1 FROM mio_provider_model_preferences p
-               WHERE p.provider_id=m.provider_id AND p.model_key=m.model_key
+               WHERE p.provider_id=m.provider_id AND p.raw_model_id=m.raw_model_id
                  AND p.usage='voice' AND NOT p.enabled
              )
            FOR SHARE OF m,r`,

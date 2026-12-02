@@ -755,17 +755,9 @@ export function createAdminService(
       };
     },
 
-    async importModels(
-      principal: AdminPrincipal,
-      input: { items?: unknown; overwriteMetadata?: unknown },
-    ) {
+    async importModels(principal: AdminPrincipal, input: { items?: unknown }) {
       assertOpen();
-      if (
-        !Array.isArray(input.items) ||
-        input.items.length < 1 ||
-        input.items.length > 500 ||
-        (input.overwriteMetadata !== undefined && typeof input.overwriteMetadata !== 'boolean')
-      ) {
+      if (!Array.isArray(input.items) || input.items.length < 1 || input.items.length > 500) {
         throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
       }
       const seen = new Set<string>();
@@ -783,7 +775,6 @@ export function createAdminService(
               'description',
               'supplierMetadata',
               'userVisible',
-              'allowUndiscovered',
               'callNotes',
             ].includes(key)
           ) {
@@ -795,9 +786,6 @@ export function createAdminService(
         }
         seen.add(raw.rawModelId);
         if (raw.userVisible !== undefined && typeof raw.userVisible !== 'boolean') {
-          throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
-        }
-        if (raw.allowUndiscovered !== undefined && typeof raw.allowUndiscovered !== 'boolean') {
           throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
         }
         if (raw.supplierMetadata !== undefined && !isPlainObject(raw.supplierMetadata)) {
@@ -819,16 +807,11 @@ export function createAdminService(
           category: parseOptionalCategory(raw.category) ?? inferHeuristicCategory(raw.rawModelId),
           description: parseOptionalBoundedString(raw.description, 1000) ?? descriptionFromSupplier,
           supplierMetadata,
-          userVisible: raw.userVisible ?? true,
-          allowUndiscovered: raw.allowUndiscovered ?? false,
+          userVisible: raw.userVisible ?? false,
           callNotes: parseOptionalBoundedString(raw.callNotes, 2000) ?? null,
         };
       });
-      return store.importCatalogModels(
-        principal.admin,
-        parsedItems,
-        input.overwriteMetadata === true,
-      );
+      return store.importCatalogModels(principal.admin, parsedItems);
     },
 
     async createModel(
@@ -840,7 +823,6 @@ export function createAdminService(
         category?: unknown;
         description?: unknown;
         userVisible?: unknown;
-        allowUndiscovered?: unknown;
         callNotes?: unknown;
       },
     ) {
@@ -851,17 +833,13 @@ export function createAdminService(
       if (input.userVisible !== undefined && typeof input.userVisible !== 'boolean') {
         throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
       }
-      if (input.allowUndiscovered !== undefined && typeof input.allowUndiscovered !== 'boolean') {
-        throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
-      }
       const created = await store.createCatalogModel(principal.admin, {
         rawModelId: input.rawModelId,
         displayLabel: parseOptionalBoundedString(input.displayLabel, 100) ?? null,
         vendorLabel: parseOptionalVendorLabel(input.vendorLabel) ?? null,
         category: parseOptionalCategory(input.category) ?? null,
         description: parseOptionalBoundedString(input.description, 1000) ?? null,
-        userVisible: input.userVisible ?? true,
-        allowUndiscovered: input.allowUndiscovered ?? false,
+        userVisible: input.userVisible ?? false,
         callNotes: parseOptionalBoundedString(input.callNotes, 2000) ?? null,
       });
       return { model: created };
@@ -876,7 +854,6 @@ export function createAdminService(
         category?: unknown;
         description?: unknown;
         userVisible?: unknown;
-        allowUndiscovered?: unknown;
         callNotes?: unknown;
       },
     ) {
@@ -885,9 +862,6 @@ export function createAdminService(
         throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
       }
       if (input.userVisible !== undefined && typeof input.userVisible !== 'boolean') {
-        throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
-      }
-      if (input.allowUndiscovered !== undefined && typeof input.allowUndiscovered !== 'boolean') {
         throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
       }
       const displayLabel = parseOptionalBoundedString(input.displayLabel, 100);
@@ -902,9 +876,6 @@ export function createAdminService(
         ...(category !== undefined ? { category } : {}),
         ...(description !== undefined ? { description } : {}),
         ...(input.userVisible !== undefined ? { userVisible: input.userVisible } : {}),
-        ...(input.allowUndiscovered !== undefined
-          ? { allowUndiscovered: input.allowUndiscovered }
-          : {}),
         ...(callNotes !== undefined ? { callNotes } : {}),
       });
       return { model: updated };
@@ -953,10 +924,7 @@ export function createAdminService(
       ) {
         throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
       }
-      if (
-        filters.visibility !== undefined &&
-        !['visible', 'hidden', 'curated'].includes(filters.visibility)
-      ) {
+      if (filters.visibility !== undefined && !['visible', 'hidden'].includes(filters.visibility)) {
         throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
       }
 
@@ -1031,7 +999,6 @@ export function createAdminService(
             audioRoutes: voice.sort((a, b) => a.operation.localeCompare(b.operation)),
             policy: {
               userVisible: cat.user_visible,
-              allowUndiscovered: cat.allow_undiscovered,
               displayLabel: cat.display_label,
               callNotes: cat.call_notes,
               updatedBy: cat.updated_by,
@@ -1102,7 +1069,6 @@ export function createAdminService(
         pendingRoutes: allItems.filter((item) => routeStates.get(item.rawModelId) === 'pending')
           .length,
         hiddenFromUsers: allItems.filter((item) => !item.policy.userVisible).length,
-        curatedUndiscovered: allItems.filter((item) => item.policy.allowUndiscovered).length,
       };
 
       const keyword = filters.q?.trim().toLowerCase() ?? '';
@@ -1111,7 +1077,6 @@ export function createAdminService(
         if (filters.status && routeStates.get(item.rawModelId) !== filters.status) return false;
         if (filters.visibility === 'visible' && !item.policy.userVisible) return false;
         if (filters.visibility === 'hidden' && item.policy.userVisible) return false;
-        if (filters.visibility === 'curated' && !item.policy.allowUndiscovered) return false;
         if (keyword) {
           const desc = (
             item.description ??

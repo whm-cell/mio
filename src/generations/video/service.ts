@@ -12,7 +12,7 @@ import type { ProviderPrincipal, VideoAdmissionSnapshot } from '../../providers/
 import type { ProviderService } from '../../providers/service.ts';
 import type { VideoGenerationStore } from './store.ts';
 import { GenerationError } from '../errors.ts';
-import { videoRequestHash } from './contracts.ts';
+import { isVideoModelRef, videoRequestHash } from './contracts.ts';
 import { defaultVideoGenerateAudio } from './driver-capabilities.ts';
 import { videoBusinessCapabilities } from '../../providers/onelink/video-route.ts';
 import {
@@ -199,7 +199,7 @@ export function createVideoGenerationService(
     modelRef: string,
   ): Promise<VideoCapabilitiesView> =>
     admit(async () => {
-      if (!/^onelink:model:[a-z0-9-]{1,256}$/.test(modelRef))
+      if (!isVideoModelRef(modelRef))
         throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
       const view = await currentProvider().videoCapabilities(actor, modelRef);
       return {
@@ -225,6 +225,18 @@ export function createVideoGenerationService(
     signal.throwIfAborted();
     const admission = await currentProvider().videoAdmission(actor, modelRef);
     signal.throwIfAborted();
+    if (
+      admission.unavailableReason === 'MODEL_HIDDEN' ||
+      admission.unavailableReason === 'PROVIDER_NOT_CONFIGURED' ||
+      admission.unavailableReason === 'PROVIDER_DISABLED' ||
+      admission.unavailableReason === 'PROVIDER_AUTH_REJECTED'
+    )
+      throw new ProviderError(
+        admission.unavailableReason === 'PROVIDER_NOT_CONFIGURED'
+          ? HTTP_STATUS.NOT_FOUND
+          : HTTP_STATUS.CONFLICT,
+        admission.unavailableReason,
+      );
     if (admission.capabilitiesVersion !== expectedCapabilitiesVersion)
       throw new GenerationError(HTTP_STATUS.CONFLICT, 'VIDEO_CAPABILITIES_STALE');
     requireVideoMode(admission, mode);
@@ -354,7 +366,7 @@ export function createVideoGenerationService(
     if (effective.generateAudio === undefined && audioDefault !== undefined)
       effective.generateAudio = audioDefault;
     const command: VideoJobCommand = {
-      request: { ...request, parameters: effective },
+      request: { ...request, modelRef: snapshot.modelRef, parameters: effective },
       inputSnapshot: inputSnapshot(request),
       ...(workbench === undefined ? {} : { source: workbench.source }),
     };
@@ -473,7 +485,7 @@ export function createVideoGenerationService(
         if (
           inputs.some(
             ({ request }) =>
-              request.modelRef !== snapshot.modelRef ||
+              request.modelRef !== first.modelRef ||
               request.expectedCapabilitiesVersion !== snapshot.capabilitiesVersion,
           )
         )

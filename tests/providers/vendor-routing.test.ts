@@ -239,7 +239,7 @@ describe('OneLink database vendor routing acceptance scenarios (PRD §3.1)', () 
       }
     }));
 
-  it('Scenario 2: enforces strict per-user /v1/models membership, removal and key-rotation gates despite DB routes', async () =>
+  it('Scenario 2: publishes routed platform models independently of owner discovery and rotation', async () =>
     withProviderDb(async ({ config, env }) => {
       await importRoutesViaCli(env, ONELINK_FIXTURE_ROUTES);
       let currentIds = ['deepseek-v4.1-flash'];
@@ -252,25 +252,30 @@ describe('OneLink database vendor routing acceptance scenarios (PRD §3.1)', () 
         await service.save(userB, 0, 'key-user-b-initial-123');
         await service.discover(userB);
         const view = await service.catalog(userB);
-        expect(view.items.map((item) => item.modelId)).toEqual(['deepseek-v4.1-flash']);
-        await expect(service.selectChat(userB, 'onelink:chat:qwen3.7-max')).rejects.toMatchObject({
-          code: 'MODEL_NOT_FOUND',
+        expect(view.items.filter((item) => item.discovered).map((item) => item.modelId)).toEqual([
+          'deepseek-v4.1-flash',
+        ]);
+        expect(await service.selectChat(userB, 'onelink:chat:qwen3.7-max')).toMatchObject({
+          modelId: 'qwen3.7-max',
         });
-        await expect(
-          service.snapshotImage(userB, 'onelink:image:doubao-seedream-5.0-lite'),
-        ).rejects.toMatchObject({ code: 'MODEL_NOT_FOUND' });
-
-        const deepseekRef = view.items[0]!.modelRef;
+        expect(
+          await service.snapshotImage(userB, 'onelink:image:doubao-seedream-5.0-lite'),
+        ).toMatchObject({
+          modelId: 'doubao-seedream-5.0-lite',
+        });
+        const deepseekRef = view.items.find(
+          (item) => item.modelId === 'deepseek-v4.1-flash',
+        )!.modelRef;
         currentIds = [];
         await service.discover(userB);
-        await expect(service.selectChat(userB, deepseekRef)).rejects.toMatchObject({
-          code: 'MODEL_REMOVED',
+        expect(await service.selectChat(userB, deepseekRef)).toMatchObject({
+          modelRef: deepseekRef,
         });
 
         const latest = (await service.get(userB))!;
         await service.save(userB, latest.revision, 'key-user-b-rotated-999');
-        await expect(service.selectChat(userB, deepseekRef)).rejects.toMatchObject({
-          code: 'MODEL_CATALOG_NOT_DISCOVERED',
+        expect(await service.selectChat(userB, deepseekRef)).toMatchObject({
+          modelRef: deepseekRef,
         });
       } finally {
         await service.close();
@@ -730,7 +735,7 @@ describe('OneLink database vendor routing acceptance scenarios (PRD §3.1)', () 
       expect(
         (
           await pool.query(
-            `SELECT raw_model_id, display_label, user_visible, allow_undiscovered, call_notes, origin_source
+            `SELECT raw_model_id, display_label, user_visible, call_notes, origin_source
              FROM mio_provider_catalog_models WHERE raw_model_id='legacy-hidden-policy'`,
           )
         ).rows,
@@ -739,7 +744,6 @@ describe('OneLink database vendor routing acceptance scenarios (PRD §3.1)', () 
           raw_model_id: 'legacy-hidden-policy',
           display_label: 'Legacy Hidden',
           user_visible: false,
-          allow_undiscovered: true,
           call_notes: 'Keep note',
           origin_source: 'admin-manual',
         },

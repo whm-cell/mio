@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { readJsonBody, RequestBodyError } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
 import { ProviderError, categories } from './contracts.ts';
-import type { ProviderPrincipal } from './contracts.ts';
+import type { Category, ProviderPrincipal } from './contracts.ts';
 import type { ProviderService } from './service.ts';
 const BASE = '/api/v1/providers/onelink';
 export function createProviderHandler(
@@ -80,11 +80,13 @@ export function createProviderHandler(
             : ['enabled', 'defaultImageWatermark', 'defaultVideoWatermark', 'expectedRevision'];
       if (Object.keys(value).some((k) => !keys.includes(k)))
         return fail(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
+      const category = url.searchParams.get('category') as Category | null;
       if (
         [...url.searchParams.keys()].some(
           (k) => !models || request.method !== 'GET' || k !== 'category',
         ) ||
-        url.searchParams.getAll('category').length > 1
+        url.searchParams.getAll('category').length > 1 ||
+        (category !== null && !categories.includes(category))
       )
         return fail(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
       const send = (result: unknown) => {
@@ -93,9 +95,7 @@ export function createProviderHandler(
       };
       if (request.method === 'GET')
         return send(
-          models
-            ? await service.catalog(actor, url.searchParams.get('category') ?? undefined)
-            : await service.get(actor),
+          models ? await service.catalog(actor, category ?? undefined) : await service.get(actor),
         );
       if (test) return send(await service.discover(actor));
       if (

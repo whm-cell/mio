@@ -23,6 +23,7 @@ import type {
   ImageRequestParameters,
 } from './contracts.ts';
 import { ProviderError } from '../../providers/contracts.ts';
+import { modelReference } from '../../providers/catalog.ts';
 import type { ImageAdmissionSnapshot } from '../../providers/contracts.ts';
 import type { ProviderService } from '../../providers/service.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
@@ -419,7 +420,7 @@ export function createGenerationAdmission(
         vendor: snapshot.vendor,
         modelKey: snapshot.modelKey,
         ...(parameters.async === true && async ? { async } : {}),
-        modelRef,
+        modelRef: modelReference(snapshot.modelKey),
         modelId: snapshot.modelId,
         profile: snapshot.profile,
         operation:

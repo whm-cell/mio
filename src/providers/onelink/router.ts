@@ -807,7 +807,7 @@ export function resolveVerificationView(options: {
   operation: ProviderOperation;
   declarationVersion: number;
   profile: string;
-  credentialVersion: number;
+  credentialVersion: number | null;
   catalogVersion: number | null;
 }) {
   const row = options.verification;
@@ -824,10 +824,10 @@ export function resolveVerificationView(options: {
     row.verification_status === 'verified' &&
     row.declaration_version === options.declarationVersion &&
     row.driver === options.profile &&
-    options.catalogVersion !== null &&
     isPlainObject(tuple) &&
     tuple.credentialVersion === options.credentialVersion &&
-    tuple.catalogVersion === options.catalogVersion &&
+    (!options.operation.startsWith('audio.') ||
+      (options.catalogVersion !== null && tuple.catalogVersion === options.catalogVersion)) &&
     tuple.adaptationVersion === options.declarationVersion &&
     tuple.operation === options.operation &&
     tuple.profile === options.profile;

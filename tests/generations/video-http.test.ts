@@ -1522,7 +1522,7 @@ describe('video admission replay', () => {
       expectStateReads(0);
       const stale = await f.postRequest(unsupported);
       expect(stale.status).toBe(409);
-      expect(await stale.json()).toMatchObject({ error: { code: 'VIDEO_CAPABILITIES_STALE' } });
+      expect(await stale.json()).toMatchObject({ error: { code: 'PROVIDER_DISABLED' } });
       expectStateReads(1);
 
       const disabled: VideoCapabilitiesView = await (await f.capabilities()).json();
@@ -1532,8 +1532,8 @@ describe('video admission replay', () => {
         ...unsupported,
         expectedCapabilitiesVersion: disabled.capabilitiesVersion,
       });
-      expect(matching.status).toBe(503);
-      expect(await matching.json()).toMatchObject({ error: { code: 'VIDEO_UNAVAILABLE' } });
+      expect(matching.status).toBe(409);
+      expect(await matching.json()).toMatchObject({ error: { code: 'PROVIDER_DISABLED' } });
       expectStateReads(1);
       expect(f.wake).toHaveBeenCalledOnce();
     } finally {
@@ -1982,6 +1982,72 @@ describe('video admission after executor lease loss', () => {
   });
 });
 
+it('admits historical video references and preserves original HTTP retry identity when storing a platform reference', async () => {
+  const id = 'vega-1.5-pro';
+  const f = await assetHttpFixture({ providerModelIds: [id] });
+  try {
+    const platform = (await f.provider.catalog(actor, 'video')).items[0]!;
+    const personal = (
+      await f.pool.query<{ model_key: string }>(
+        'SELECT model_key FROM mio_provider_models WHERE raw_model_id=$1',
+        [id],
+      )
+    ).rows[0]!;
+    const oldRef = `onelink:model:${personal.model_key}`;
+    const view: VideoCapabilitiesView = await (await f.capabilities(oldRef)).json();
+    expect(view).toMatchObject({ modelRef: platform.modelRef, available: true });
+    expect(await (await f.capabilities(`onelink:video:${id}`)).json()).toEqual(view);
+    const request: VideoCreateRequest = {
+      ...f.request([]),
+      modelRef: oldRef,
+      expectedCapabilitiesVersion: view.capabilitiesVersion,
+      parameters: {
+        mode: 'text_to_video',
+        prompt: 'A stream at dawn.',
+        resolution: '480p',
+        durationSeconds: 4,
+      },
+    };
+    const response = await f.postRequest(request);
+    expect(response.status).toBe(202);
+    const job: VideoJobView = await response.json();
+    expect(job.modelRef).toBe(platform.modelRef);
+    expect(
+      (await f.pool.query('SELECT input_hash FROM mio_video_jobs WHERE id=$1', [job.id])).rows[0]!
+        .input_hash,
+    ).toBe(createHash('sha256').update(JSON.stringify(request)).digest('hex'));
+
+    await f.pool.query(
+      'UPDATE mio_provider_catalog_models SET user_visible=false WHERE raw_model_id=$1',
+      [id],
+    );
+    const replay = await f.postRequest(request);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toMatchObject({ id: job.id, modelRef: platform.modelRef });
+    const hidden = await f.postRequest({ ...request, requestId: randomUUID() });
+    expect(hidden.status).toBe(409);
+    expect(await hidden.json()).toMatchObject({ error: { code: 'MODEL_HIDDEN' } });
+    await f.pool.query(
+      'UPDATE mio_provider_catalog_models SET user_visible=true WHERE raw_model_id=$1',
+      [id],
+    );
+    // Reproduce an accepted command carrying a capability version predating the platform cutover.
+    await f.pool.query(
+      `UPDATE mio_video_jobs SET command=jsonb_set(command,'{request,expectedCapabilitiesVersion}',to_jsonb('pre-cutover-caps-v1'::text))
+       WHERE id=$1`,
+      [job.id],
+    );
+    await f.runNext();
+    expect(await f.store.get(actor.userId, job.id)).toMatchObject({
+      state: 'rejected',
+      error: { code: 'VIDEO_INPUT_OR_CREDENTIAL_UNAVAILABLE' },
+    });
+    expect(f.upstream).not.toHaveBeenCalled();
+  } finally {
+    await f.close();
+  }
+});
+
 it('blocks video discovery and HTTP admission for previously accepted invalid routes', async () => {
   const q2 = 'video-vidu-q2';
   const turbo = 'kling-v2-5-turbo';
@@ -2010,6 +2076,13 @@ it('blocks video discovery and HTTP admission for previously accepted invalid ro
       [turbo],
     );
 
+    await f.pool.query(
+      `INSERT INTO mio_provider_catalog_models(raw_model_id, category, user_visible)
+       SELECT raw_model_id, 'video', true FROM mio_provider_model_routes
+       WHERE raw_model_id=ANY($1::text[]) AND operation='video.generate'
+       ON CONFLICT(provider_type,raw_model_id) DO NOTHING`,
+      [[invalidId, alias]],
+    );
     const catalog = await f.provider.catalog(actor);
     for (const [modelId, parameters] of [
       [q2, { resolution: '720p' }],

@@ -8,51 +8,28 @@ const item = (rawModelId: string) => ({
   category: 'chat' as const,
   description: 'first description',
   supplierMetadata: { fixture: 'first' },
-  userVisible: true,
-  allowUndiscovered: false,
+  userVisible: false,
   callNotes: 'initial notes',
 });
 
-it('preserves sequential direct duplicates, null overwrite, policy flags, first curated metadata and audit order', async () => {
+it('imports new models without creating personal rows and skips existing manual metadata', async () => {
   const f = await providerSqlFixture();
-  const old = 'existing-hidden',
-    fresh = 'new-curated';
-  await f.pool.query(
-    `INSERT INTO mio_provider_catalog_models(provider_type,raw_model_id,display_label,vendor_label,category,
-    description,user_visible,allow_undiscovered,call_notes) VALUES('onelink',$1,'old label','openai','chat','old description',true,true,'old notes')`,
-    [old],
-  );
+  const old = 'existing-hidden';
+  const fresh = 'new-import';
+  await f.admin.createCatalogModel(f.account, { ...item(old), displayLabel: 'manual label' });
   await f.pool.query(
     "INSERT INTO mio_admin_ignored_models(provider_type,raw_model_id) SELECT 'onelink',unnest($1::text[])",
     [[old, fresh]],
   );
-  const entries = [
-    { ...item(fresh), allowUndiscovered: true },
-    {
-      ...item(old),
-      displayLabel: null,
-      vendorLabel: null,
-      category: null,
-      description: null,
-      userVisible: false,
-      callNotes: 'replace ignored',
-    },
-    {
-      ...item(fresh),
-      displayLabel: 'last label',
-      allowUndiscovered: false,
-      userVisible: false,
-      supplierMetadata: { fixture: 'last' },
-    },
-  ];
+  const entries = [item(fresh), { ...item(old), callNotes: 'replace ignored' }];
   const peer = f.peer();
-  expect(await peer.admin.importCatalogModels(f.account, entries, true)).toEqual({
+  expect(await peer.admin.importCatalogModels(f.account, entries)).toEqual({
     imported: 1,
-    updated: 2,
-    skipped: 0,
+    updated: 0,
+    skipped: 1,
   });
-  expect(peer.trace).toHaveLength(7);
-  expect(peer.trace.filter((sql) => sql.includes('FROM mio_provider_configs'))).toHaveLength(1);
+  expect(peer.trace).toHaveLength(5);
+  expect(peer.trace.every((sql) => !sql.includes('mio_provider_models'))).toBe(true);
   const records = (
     await f.pool.query(
       'SELECT * FROM mio_provider_catalog_models WHERE raw_model_id=ANY($1::text[])',
@@ -60,33 +37,24 @@ it('preserves sequential direct duplicates, null overwrite, policy flags, first 
     )
   ).rows;
   expect(records.find((row) => row.raw_model_id === old)).toMatchObject({
-    display_label: 'old label',
-    vendor_label: 'openai',
-    category: 'chat',
-    description: 'old description',
-    user_visible: true,
-    allow_undiscovered: true,
-    call_notes: 'old notes',
+    display_label: 'manual label',
+    supplier_metadata: {},
+    user_visible: false,
+    call_notes: 'initial notes',
+    origin_source: 'admin-manual',
   });
   expect(records.find((row) => row.raw_model_id === fresh)).toMatchObject({
-    display_label: 'last label',
-    supplier_metadata: { fixture: 'last' },
-    user_visible: true,
-    allow_undiscovered: true,
-    call_notes: 'initial notes',
+    display_label: 'first label',
+    supplier_metadata: { fixture: 'first' },
+    user_visible: false,
+    origin_source: 'onelink-import',
   });
-  const materialized = (
-    await f.pool.query(
-      'SELECT raw_model_id,supplier_metadata FROM mio_provider_models WHERE raw_model_id=ANY($1::text[])',
+  expect(
+    await f.count(
+      'SELECT count(*)::int AS n FROM mio_provider_models WHERE raw_model_id=ANY($1::text[])',
       [[old, fresh]],
-    )
-  ).rows;
-  expect(materialized).toEqual([
-    {
-      raw_model_id: fresh,
-      supplier_metadata: { object: 'model', curated: true, description: 'first label' },
-    },
-  ]);
+    ),
+  ).toBe(0);
   expect(await f.count('SELECT count(*)::int AS n FROM mio_admin_ignored_models')).toBe(0);
   expect(
     (
@@ -95,15 +63,76 @@ it('preserves sequential direct duplicates, null overwrite, policy flags, first 
       )
     ).rows[0].after_state.modelIds,
   ).toEqual(entries.map((row) => row.rawModelId));
-  expect(await f.admin.importCatalogModels(f.account, [item(fresh), item(fresh)], false)).toEqual({
-    imported: 0,
-    updated: 0,
-    skipped: 2,
-  });
   await expect(
     f.adminService.importModels(f.principal, { items: [item(fresh), item(fresh)] }),
   ).rejects.toMatchObject({ code: 'ADMIN_INPUT_INVALID' });
 });
+
+it('keeps edits made after discovery import and drops visibility when the last enabled route disappears', async () => {
+  const f = await providerSqlFixture([]);
+  const id = 'imported-then-edited';
+  const route = f.route(id);
+  await f.adminService.importModels(f.principal, { items: [item(id)] });
+  await f.adminService.updateModel(f.principal, { rawModelId: id, displayLabel: 'edited' });
+  expect(await f.adminService.importModels(f.principal, { items: [item(id)] })).toEqual({
+    imported: 0,
+    updated: 0,
+    skipped: 1,
+  });
+  const read = async () => (await f.adminService.listModels({ q: id })).items[0]!;
+  expect(await read()).toMatchObject({ displayLabel: 'edited', policy: { userVisible: false } });
+  await f.store.importRoutes([route]);
+  expect(await read()).toMatchObject({ policy: { userVisible: false } });
+  await f.adminService.updateModel(f.principal, { rawModelId: id, userVisible: true });
+  await f.store.importRoutes([{ ...route, enabled: false }]);
+  expect(await read()).toMatchObject({ policy: { userVisible: false } });
+  await f.store.importRoutes([route]);
+  await f.adminService.updateModel(f.principal, { rawModelId: id, userVisible: true });
+  await f.store.deleteRoutes(id, { actorType: 'cli', actorName: 'fixture' }, 'chat');
+  expect(await read()).toMatchObject({ policy: { userVisible: false } });
+});
+
+it.each(['visibility-first', 'disable-first'] as const)(
+  'serializes visibility with disabling the last route, %s',
+  async (order) => {
+    const f = await providerSqlFixture(['race-visibility']);
+    const id = 'race-visibility';
+    await f.adminService.updateModel(f.principal, { rawModelId: id, userVisible: false });
+    const entered = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    const first = f.peer(async (sql) => {
+      if (
+        sql.startsWith('SELECT * FROM mio_provider_catalog_models') ||
+        sql.startsWith('INSERT INTO mio_provider_catalog_models')
+      ) {
+        entered.resolve();
+        await proceed.promise;
+      }
+    });
+    const follower = f.peer();
+    const show = (peer: typeof first) =>
+      peer.adminService.updateModel(f.principal, { rawModelId: id, userVisible: true });
+    const disable = (peer: typeof first) =>
+      peer.store.importRoutes([{ ...f.route(id), enabled: false }]);
+    const observing = (action: Promise<unknown>) =>
+      action.then(
+        () => null,
+        (error: unknown) => error,
+      );
+    const a = observing(order === 'visibility-first' ? show(first) : disable(first));
+    await entered.promise;
+    const b = observing(order === 'visibility-first' ? disable(follower) : show(follower));
+    try {
+      await f.waitBlocked(follower.name);
+    } finally {
+      proceed.resolve();
+    }
+    expect(await a).toBeNull();
+    if (order === 'visibility-first') expect(await b).toBeNull();
+    else expect(await b).toMatchObject({ code: 'MODEL_ROUTE_REQUIRED', status: 409 });
+    expect((await f.adminService.listModels({ q: id })).items[0]!.policy.userVisible).toBe(false);
+  },
+);
 
 it('uses three body queries at one and 500 models, and locks reversed existing imports without deadlock', async () => {
   const f = await providerSqlFixture();
@@ -114,25 +143,24 @@ it('uses three body queries at one and 500 models, and locks reversed existing i
       await peer.admin.importCatalogModels(
         f.account,
         Array.from({ length: n }, (_, i) => item(`constant-${n}-${i}`)),
-        false,
       ),
     ).toEqual({ imported: n, updated: 0, skipped: 0 });
     expect(peer.trace).toHaveLength(5);
   }
   const ids = ['Z', 'a', 'é', '\uE000', '\u{10000}'];
-  await f.admin.importCatalogModels(f.account, ids.map(item), false);
+  await f.admin.importCatalogModels(f.account, ids.map(item));
   const peers = f.reverseImportPeers();
   const results = await Promise.all(
     peers.map((p, i) =>
-      p.admin.importCatalogModels(f.account, (i ? [...ids].reverse() : ids).map(item), true),
+      p.admin.importCatalogModels(f.account, (i ? [...ids].reverse() : ids).map(item)),
     ),
   );
   expect(results).toEqual(
-    Array.from({ length: 2 }, () => ({ imported: 0, updated: ids.length, skipped: 0 })),
+    Array.from({ length: 2 }, () => ({ imported: 0, updated: 0, skipped: ids.length })),
   );
 });
 
-it('rolls back imported catalog, materialized models and ignored removal when the audit fails', async () => {
+it('rolls back imported catalog and ignored removal when the audit fails', async () => {
   const f = await providerSqlFixture();
   await f.pool.query(
     "INSERT INTO mio_admin_ignored_models(provider_type,raw_model_id) VALUES('onelink','audit-rollback')",
@@ -141,11 +169,7 @@ it('rolls back imported catalog, materialized models and ignored removal when th
     .query(`CREATE FUNCTION fail_import_audit() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN IF NEW.action='models.import' THEN RAISE EXCEPTION 'fixture audit failure'; END IF; RETURN NEW; END$$;
     CREATE TRIGGER fail_import_audit BEFORE INSERT ON mio_admin_audit_logs FOR EACH ROW EXECUTE FUNCTION fail_import_audit()`);
   await expect(
-    f.admin.importCatalogModels(
-      f.account,
-      [{ ...item('audit-rollback'), allowUndiscovered: true }],
-      false,
-    ),
+    f.admin.importCatalogModels(f.account, [item('audit-rollback')]),
   ).rejects.toMatchObject({ code: 'ADMIN_UNAVAILABLE' });
   expect(
     await f.count(
@@ -292,7 +316,7 @@ it('orders mixed missing/existing catalog locks the same way across catalog and 
     }
   });
   const route = f.peer();
-  const a = admin.admin.importCatalogModels(f.account, ids.map(item), true);
+  const a = admin.admin.importCatalogModels(f.account, ids.map(item));
   await ready;
   const b = route.store.importRoutes(
     [...ids].reverse().map((id) => ({ ...f.route(id), sourceVersion: 'mixed update' })),
@@ -304,7 +328,7 @@ it('orders mixed missing/existing catalog locks the same way across catalog and 
     release();
   }
   const [catalog, routes] = await outcomes;
-  expect(catalog).toEqual({ imported: 1, updated: 1, skipped: 0 });
+  expect(catalog).toEqual({ imported: 1, updated: 0, skipped: 1 });
   expect(routes).toMatchObject({ inserted: 1, updated: 1 });
 });
 
@@ -322,23 +346,18 @@ it('serializes concurrently introduced catalog keys using existing metadata poli
       }
     }),
     two = f.peer();
-  const a = one.admin.importCatalogModels(f.account, [item('absent-shared')], false);
+  const a = one.admin.importCatalogModels(f.account, [item('absent-shared')]);
   await ready;
   const b = two.admin
-    .importCatalogModels(
-      f.account,
-      [
-        item('absent-other'),
-        {
-          ...item('absent-shared'),
-          displayLabel: 'later metadata',
-          userVisible: false,
-          allowUndiscovered: true,
-          callNotes: 'late notes',
-        },
-      ],
-      true,
-    )
+    .importCatalogModels(f.account, [
+      item('absent-other'),
+      {
+        ...item('absent-shared'),
+        displayLabel: 'later metadata',
+        userVisible: false,
+        callNotes: 'late notes',
+      },
+    ])
     .then(
       (value) => ({ ok: true as const, value }),
       (error) => ({ ok: false as const, error }),
@@ -350,7 +369,7 @@ it('serializes concurrently introduced catalog keys using existing metadata poli
   }
   expect(await a).toEqual({ imported: 1, updated: 0, skipped: 0 });
   const result = await b;
-  expect(result).toMatchObject({ ok: true, value: { imported: 1, updated: 1, skipped: 0 } });
+  expect(result).toMatchObject({ ok: true, value: { imported: 1, updated: 0, skipped: 1 } });
   expect(
     await f.count(
       "SELECT count(*)::int AS n FROM mio_provider_catalog_models WHERE raw_model_id='absent-other'",
@@ -359,13 +378,12 @@ it('serializes concurrently introduced catalog keys using existing metadata poli
   expect(
     (
       await f.pool.query(
-        "SELECT display_label,user_visible,allow_undiscovered,call_notes FROM mio_provider_catalog_models WHERE raw_model_id='absent-shared'",
+        "SELECT display_label,user_visible,call_notes FROM mio_provider_catalog_models WHERE raw_model_id='absent-shared'",
       )
     ).rows[0],
   ).toEqual({
-    display_label: 'later metadata',
-    user_visible: true,
-    allow_undiscovered: false,
+    display_label: 'first label',
+    user_visible: false,
     call_notes: 'initial notes',
   });
 });
@@ -400,23 +418,18 @@ it.each(['manual-first', 'import-first'] as const)(
       peer.admin.createCatalogModel(f.account, {
         ...item(id),
         displayLabel: 'manual label',
-        allowUndiscovered: true,
         callNotes: 'manual notes',
       });
     const importing = (peer: ReturnType<typeof f.peer>) =>
-      peer.admin.importCatalogModels(
-        f.account,
-        [
-          {
-            ...item(id),
-            displayLabel: 'batch label',
-            supplierMetadata: { fixture: 'batch' },
-            userVisible: false,
-            callNotes: 'batch notes',
-          },
-        ],
-        true,
-      );
+      peer.admin.importCatalogModels(f.account, [
+        {
+          ...item(id),
+          displayLabel: 'batch label',
+          supplierMetadata: { fixture: 'batch' },
+          userVisible: false,
+          callNotes: 'batch notes',
+        },
+      ]);
     const observed = (work: Promise<unknown>) =>
       work.then(
         (value) => ({ ok: true as const, value }),
@@ -434,7 +447,7 @@ it.each(['manual-first', 'import-first'] as const)(
     const [one, two] = await Promise.all([a, b!]);
     expect(one.ok).toBe(true);
     if (order === 'manual-first')
-      expect(two).toMatchObject({ ok: true, value: { imported: 0, updated: 1, skipped: 0 } });
+      expect(two).toMatchObject({ ok: true, value: { imported: 0, updated: 0, skipped: 1 } });
     else {
       expect(one).toMatchObject({ ok: true, value: { imported: 1, updated: 0, skipped: 0 } });
       expect(two).toMatchObject({
@@ -450,16 +463,15 @@ it.each(['manual-first', 'import-first'] as const)(
     ).toBe(0);
     const rows = (
       await f.pool.query(
-        'SELECT display_label,supplier_metadata,user_visible,allow_undiscovered,call_notes,origin_source FROM mio_provider_catalog_models WHERE raw_model_id=$1',
+        'SELECT display_label,supplier_metadata,user_visible,call_notes,origin_source FROM mio_provider_catalog_models WHERE raw_model_id=$1',
         [id],
       )
     ).rows;
     expect(rows).toEqual([
       {
-        display_label: 'batch label',
-        supplier_metadata: { fixture: 'batch' },
-        user_visible: order === 'manual-first',
-        allow_undiscovered: order === 'manual-first',
+        display_label: order === 'manual-first' ? 'manual label' : 'batch label',
+        supplier_metadata: order === 'manual-first' ? {} : { fixture: 'batch' },
+        user_visible: false,
         call_notes: order === 'manual-first' ? 'manual notes' : 'batch notes',
         origin_source: order === 'manual-first' ? 'admin-manual' : 'onelink-import',
       },
@@ -470,11 +482,7 @@ it.each(['manual-first', 'import-first'] as const)(
         [id],
       )
     ).rows;
-    expect(materialized).toEqual(
-      order === 'manual-first'
-        ? [{ supplier_metadata: { object: 'model', curated: true, description: 'manual label' } }]
-        : [],
-    );
+    expect(materialized).toEqual([]);
     const audit = (
       await f.pool.query(
         "SELECT action FROM mio_admin_audit_logs WHERE action='models.import' OR (action='model.create' AND target_id=$1) ORDER BY action",

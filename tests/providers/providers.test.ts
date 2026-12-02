@@ -19,6 +19,7 @@ import { encryptCredential, decryptCredential } from '../../src/providers/creden
 import { discoverModels, ONELINK_ORIGIN } from '../../src/integrations/onelink/models.ts';
 import type { ProviderView } from '../../src/providers/contracts.ts';
 import { isolateProviderEnvironment, inheritedProviderVariableCount } from '../providers-setup.ts';
+import { legacyVideoRouteEntries } from '../../scripts/service/legacy-video-routes.ts';
 import { findFixtureRoute, makeChatRouteFixture } from './fixtures/onelink-routes-fixture.ts';
 
 let database: Awaited<ReturnType<typeof authDatabase>>;
@@ -188,6 +189,57 @@ it('removes and restores only provider host configuration before application fix
   expect(polluted).toEqual(original);
 });
 
+it('returns visible platform chat, image and video models to a logged-in user without a key in one SQL read', async () => {
+  const routes = [
+    makeChatRouteFixture('no-key-chat', 'openai'),
+    { ...findFixtureRoute('gpt-image-2', 'image.generate'), rawModelId: 'no-key-image' },
+    { ...legacyVideoRouteEntries(['vega-1.5-pro'])[0]!, rawModelId: 'vega-1.5-pro' },
+  ];
+  await store.importRoutes(routes);
+  const queries = vi.spyOn(Pool.prototype, 'query');
+  try {
+    const response = await call(`${base}/models`);
+    expect(response.status).toBe(200);
+    const catalog = await response.json();
+    expect(catalog.provider).toBeNull();
+    expect(catalog.items).toEqual([
+      expect.objectContaining({
+        modelId: 'no-key-chat',
+        runnable: false,
+        unavailableReason: 'PROVIDER_NOT_CONFIGURED',
+      }),
+      expect.objectContaining({
+        modelId: 'no-key-image',
+        image: expect.objectContaining({
+          runnable: false,
+          unavailableReason: 'PROVIDER_NOT_CONFIGURED',
+        }),
+      }),
+      expect.objectContaining({
+        modelId: 'vega-1.5-pro',
+        video: expect.objectContaining({
+          runnable: false,
+          unavailableReason: 'PROVIDER_NOT_CONFIGURED',
+        }),
+      }),
+    ]);
+    const reads = queries.mock.calls.filter(
+      ([sql]) => typeof sql === 'string' && sql.includes('mio_provider_catalog_models'),
+    );
+    expect(reads).toHaveLength(1);
+    expect(reads[0]![0]).toMatch(/^SELECT /);
+    expect(outbound).toHaveLength(0);
+  } finally {
+    queries.mockRestore();
+    await pool.query('DELETE FROM mio_provider_model_routes WHERE raw_model_id=ANY($1::text[])', [
+      routes.map((route) => route.rawModelId),
+    ]);
+    await pool.query('DELETE FROM mio_provider_catalog_models WHERE raw_model_id=ANY($1::text[])', [
+      routes.map((route) => route.rawModelId),
+    ]);
+  }
+});
+
 it('stores only ciphertext, keeps both real users isolated and rejects body identity/service tokens', async () => {
   expect(await (await call(base)).json()).toBeNull();
   for (let index = 0; index < 2; index++) {
@@ -273,15 +325,8 @@ it('persists precise discovery separately from capability permission and never a
   const list = (await (await call(`${base}/models`)).json()) as {
     items: { modelId: string; discovered: boolean | null; runnable: boolean }[];
   };
-  expect(list.items).toHaveLength(2);
-  expect(list.items.find((m) => m.modelId === 'deepseek-v4.1-flash')).toMatchObject({
-    discovered: true,
-    runnable: false,
-  });
-  expect(list.items.find((m) => m.modelId === 'unmapped-exact-Q')).toMatchObject({
-    discovered: true,
-    runnable: false,
-  });
+  expect(list.items).toEqual([]);
+  expect((await current()).discovery!.ids).toEqual(['deepseek-v4.1-flash', 'unmapped-exact-Q']);
   expect((await (await call(`${base}/models?category=chat`)).json()).items).toEqual([]);
   expect(outbound).toHaveLength(2);
 });
@@ -302,7 +347,7 @@ it('serializes rotations and defaults, preserves disabled state and clears super
     expectedRevision: rotated.revision,
   });
   expect(selected.status).toBe(409);
-  expect((await selected.json()).error.code).toBe('MODEL_CATALOG_NOT_DISCOVERED');
+  expect((await selected.json()).error.code).toBe('MODEL_HIDDEN');
   await call(`${base}/test`, 'POST', {});
   await declareModel('deepseek-v4.1-flash');
   await declareModel('unmapped-exact-Q');
@@ -564,7 +609,7 @@ it('rejects same-name malformed default indexes and missing schema without leaki
   }
   await expectClosed();
   for (const definition of [
-    'CREATE UNIQUE INDEX mio_provider_usage_default ON mio_provider_model_preferences(provider_id,model_key) WHERE is_default',
+    'CREATE UNIQUE INDEX mio_provider_usage_default ON mio_provider_model_preferences(provider_id,raw_model_id) WHERE is_default',
     'CREATE UNIQUE INDEX mio_provider_usage_default ON mio_provider_model_preferences(provider_id,usage) WHERE is_default AND false',
   ]) {
     await pool.query('DROP INDEX mio_provider_usage_default');
@@ -599,6 +644,7 @@ it('rejects same-name malformed default indexes and missing schema without leaki
 
 it('edits owner metadata independently and atomically, retaining overrides across refresh, rotation and reopening', async () => {
   const id = 'Metadata:Exact-Q';
+  await declareModel(id);
   let description = 'supplier first';
   upstream = async () => Response.json({ data: [{ id, description }] });
   expect((await save('metadata-owner-one-key')).status).toBe(200);
@@ -634,8 +680,8 @@ it('edits owner metadata independently and atomically, retaining overrides acros
     description: 'supplier first',
     nameOverride: null,
     descriptionOverride: null,
-    category: null,
-    adaptation: null,
+    category: 'chat',
+    adaptation: expect.objectContaining({ profile: 'openai-chat' }),
   });
   expect((await patch({ name: '我的名称' })).status).toBe(200);
   expect((await patch({ description: '我的描述' })).status).toBe(200);
@@ -643,18 +689,33 @@ it('edits owner metadata independently and atomically, retaining overrides acros
   expect(item).toMatchObject({
     name: '我的名称',
     description: '我的描述',
-    category: null,
-    adaptation: null,
+    category: 'chat',
+    adaptation: expect.objectContaining({ profile: 'openai-chat' }),
   });
   const revision = (await current()).revision;
   expect((await patch({ name: 'stale' }, 0, revision - 1)).status).toBe(409);
-  expect((await patch({ name: 'must roll back', usage: 'chat', isDefault: true })).status).toBe(
-    409,
-  );
+  expect(
+    (await patch({ name: 'must roll back', usage: 'chat', enabled: false, isDefault: true }))
+      .status,
+  ).toBe(409);
   expect((await current()).revision).toBe(revision);
   expect((await catalog()).items.find((entry) => entry.modelId === id)!.name).toBe('我的名称');
   if (!(await current(1))) expect((await save('metadata-owner-two-key', 1)).status).toBe(200);
-  expect((await patch({ name: 'cross-owner' }, 1)).status).toBe(409);
+  const personalKey = (
+    await pool.query(
+      'SELECT model_key FROM mio_provider_models WHERE provider_id=$1 AND raw_model_id=$2',
+      [(await current()).id, id],
+    )
+  ).rows[0].model_key;
+  expect(
+    (await patch({ modelRef: `onelink:model:${personalKey}`, name: 'cross-owner' }, 1)).status,
+  ).toBe(409);
+  expect((await patch({ name: 'owner two override' }, 1)).status).toBe(200);
+  expect((await catalog(1)).items.find((entry) => entry.modelId === id)).toMatchObject({
+    modelRef: first.modelRef,
+    name: 'owner two override',
+  });
+  expect((await catalog()).items.find((entry) => entry.modelId === id)?.name).toBe('我的名称');
   expect(
     (
       await call(
@@ -704,11 +765,10 @@ it('edits owner metadata independently and atomically, retaining overrides acros
     ).rows[0].owner_id,
   );
   try {
-    expect(
-      row!.models.find(
-        (entry) => entry.model_key === first.modelRef.slice('onelink:model:'.length),
-      ),
-    ).toMatchObject({ display_name: 'historical edit', description_override: '我的描述' });
+    expect(row!.models.find((entry) => entry.raw_model_id === id)).toMatchObject({
+      display_name: 'historical edit',
+      description_override: '我的描述',
+    });
   } finally {
     await reopened.close();
   }
@@ -721,8 +781,8 @@ it('edits owner metadata independently and atomically, retaining overrides acros
     description: 'supplier updated',
     nameOverride: null,
     descriptionOverride: null,
-    category: null,
-    adaptation: null,
+    category: 'chat',
+    adaptation: expect.objectContaining({ profile: 'openai-chat' }),
   });
   await declareModel(id);
   await pool.query(
@@ -736,9 +796,10 @@ it('edits owner metadata independently and atomically, retaining overrides acros
     expect((await current()).revision).toBe(before);
     expect(
       (
-        await pool.query('SELECT * FROM mio_provider_model_preferences WHERE model_key=$1', [
-          first.modelRef.slice('onelink:model:'.length),
-        ])
+        await pool.query(
+          'SELECT * FROM mio_provider_model_preferences WHERE raw_model_id=$1 AND provider_id=$2',
+          [id, (await current()).id],
+        )
       ).rows,
     ).toHaveLength(0);
     expect((await catalog()).items.find((entry) => entry.modelId === id)!.name).toBe(id);
@@ -752,8 +813,8 @@ it('edits owner metadata independently and atomically, retaining overrides acros
   expect(
     (
       await pool.query(
-        'SELECT is_default FROM mio_provider_model_preferences WHERE model_key=$1 AND usage=$2',
-        [first.modelRef.slice('onelink:model:'.length), 'chat'],
+        'SELECT is_default FROM mio_provider_model_preferences WHERE raw_model_id=$1 AND usage=$2 AND provider_id=$3',
+        [id, 'chat', (await current()).id],
       )
     ).rows[0].is_default,
   ).toBe(true);
@@ -779,6 +840,7 @@ it('edits Unicode separator IDs through legacy references without changing stabl
         adaptation: unknown;
       }[];
     };
+  for (const id of ids) await declareModel(id);
   const before = (await list()).items.filter((entry) => ids.includes(entry.modelId));
   expect(before).toHaveLength(2);
   for (const [index, id] of ids.entries()) {
@@ -795,8 +857,8 @@ it('edits Unicode separator IDs through legacy references without changing stabl
     expect(after.find((entry) => entry.modelId === id)).toMatchObject({
       modelRef: before.find((entry) => entry.modelId === id)!.modelRef,
       name: `Unicode ${index}`,
-      category: null,
-      adaptation: null,
+      category: 'chat',
+      adaptation: expect.objectContaining({ profile: 'openai-chat' }),
     });
 });
 
@@ -825,11 +887,9 @@ it('rejects a missing route primary key during startup check until providerSchem
     await isolatedService.save(actor, 0, 'synthetic-kling-upgrade-key');
     await isolatedService.discover(actor);
     const view = await isolatedService.catalog(actor);
-    const target = view.items.find((entry) => entry.modelId === 'image-kling-v3')!;
-    expect(target.image.runnable).toBe(false);
-    expect(target.image.unavailableReason).toBe('ADAPTER_PENDING');
+    expect(view.items.find((entry) => entry.modelId === 'image-kling-v3')).toBeUndefined();
     await upgradedStore.importRoutes([findFixtureRoute('image-kling-v3', 'image.generate')]);
-    const resolved = await isolatedService.snapshotImage(actor, target.modelRef);
+    const resolved = await isolatedService.snapshotImage(actor, 'onelink:image:image-kling-v3');
     expect(resolved).toMatchObject({
       modelId: 'image-kling-v3',
       vendor: 'kling',

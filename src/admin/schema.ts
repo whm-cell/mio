@@ -561,10 +561,10 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM mio_admin_seed_history WHERE seed_key = 'catalog_backfill_v1') THEN
     IF to_regclass('mio_provider_catalog_models') IS NOT NULL THEN
       INSERT INTO mio_provider_catalog_models (
-        provider_type, raw_model_id, supplier_metadata, origin_source, created_at, updated_at
+        provider_type, raw_model_id, supplier_metadata, user_visible, origin_source, created_at, updated_at
       )
       SELECT
-        provider_type, raw_model_id, supplier_metadata, 'onelink-import', first_seen_at, last_seen_at
+        provider_type, raw_model_id, supplier_metadata, false, 'onelink-import', first_seen_at, last_seen_at
       FROM mio_admin_catalog_models
       ON CONFLICT (provider_type, raw_model_id) DO NOTHING;
     END IF;

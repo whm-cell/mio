@@ -92,6 +92,8 @@ erDiagram
 
 **剧本对话（复用已验收对话服务）**：每个项目工作区绑定一个 `purpose: 'drama-script'` 会话，消息、SSE 流、主动中断与取消直接走[对话 API](../../apis/conversations.md)。漫剧将项目的 `visualStyle`、`creationMode`、`aspectRatio`、分集大纲及主体/场景设定确定性编码进 [project-context.ts](../../../src/conversations/project-context.ts) 规定的 `scriptSummary`、`worldbuilding`、`characters` 三个白名单键中（由对话服务统一执行 JSON 序列化并限制在 `64 KiB` 内），只有用户显式调用采纳接口时才写入新剧本修订。后台多任务调度的通道隔离与事件唤醒优化按[漫剧调度三通道隔离与事件唤醒降频](changes/drama-scheduler-lane-isolation/change.md)（见[变更索引](changes/index.md)）推进。
 
+会话锁、任务结算及轮询与读取的后续维护见[漫剧 Wave 1 稳定性加固](changes/drama-p1-stabilization/change.md)。
+
 ## D1 · 项目、分集与总览
 
 **结果与非目标**：项目 CRUD、复制、封存归档；项目画风、创作模式与全局默认旁白音色 `narratorVoiceRef` 维护；用户级自定义视觉风格 CRUD；分集手工增删改及单集正文写入；单接口项目总览（含进度统计与四类只读项目资产概况）。不含团队协作、权限、积分、批注及在总览内直接增删改业务媒体的写副作用。

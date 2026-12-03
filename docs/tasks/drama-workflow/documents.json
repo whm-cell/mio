@@ -15,6 +15,11 @@
       "identity": "docs/tasks/drama-workflow/changes/drama-p1-stabilization/change.md",
       "kind": "change",
       "path": "docs/tasks/drama-workflow/changes/drama-p1-stabilization/change.md"
+    },
+    {
+      "identity": "docs/tasks/drama-workflow/changes/drama-admin-concurrency-setting/change.md",
+      "kind": "change",
+      "path": "docs/tasks/drama-workflow/changes/drama-admin-concurrency-setting/change.md"
     }
   ]
 }

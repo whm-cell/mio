@@ -220,6 +220,19 @@ export function isAuthSmsMode(value: unknown): value is AuthSmsMode {
   return value === 'live' || value === 'bypass' || value === 'disabled';
 }
 
+export interface DramaSettings {
+  readonly revision: number;
+  readonly subjectImageConcurrency: number;
+  readonly bounds: Readonly<{ min: number; max: number; default: number }>;
+  readonly updatedBy: string | null;
+  readonly updatedAt: string | null;
+}
+
+export interface DramaSettingsUpdate {
+  readonly expectedRevision: number;
+  readonly subjectImageConcurrency: number;
+}
+
 export interface SiteMediaItem {
   readonly imageUrl: string | null;
   readonly isEnabled: boolean;

@@ -148,6 +148,7 @@ const KNOWN_ROUTES: Record<string, readonly string[]> = {
   '/settings/creation-logs': ['GET', 'PATCH'],
   '/settings/storage': ['GET', 'PATCH'],
   '/settings/site-display': ['GET', 'PATCH'],
+  '/settings/drama': ['GET', 'PATCH'],
 };
 
 interface RouteContext {
@@ -389,6 +390,18 @@ const ROUTE_HANDLERS: Record<string, (ctx: RouteContext) => Promise<void>> = {
       'warningAvailableBytes',
     ]);
     sendJson(response, HTTP_STATUS.OK, await service.updateStorageSettings(principal, body));
+  },
+
+  'GET /settings/drama': async ({ response, url, service, requireAdmin }) => {
+    assertAllowedQuery(url, []);
+    await requireAdmin();
+    sendJson(response, HTTP_STATUS.OK, await service.getDramaSettings());
+  },
+
+  'PATCH /settings/drama': async ({ response, url, service, readAuthJson }) => {
+    assertAllowedQuery(url, []);
+    const { principal, body } = await readAuthJson(['expectedRevision', 'subjectImageConcurrency']);
+    sendJson(response, HTTP_STATUS.OK, await service.updateDramaSettings(principal, body));
   },
 
   'GET /settings/site-display': async ({ response, url, service, requireAdmin }) => {

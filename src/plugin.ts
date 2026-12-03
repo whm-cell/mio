@@ -1261,6 +1261,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           ...(providers === undefined ? {} : { providers }),
           conversations: () => conversations,
           images: () => generations,
+          ...(admin ? { subjectImageConcurrency: admin.getSubjectImageConcurrency } : {}),
           audio: () => audio,
           videos: () =>
             videoGenerations && providers && generationConfig?.videoEnabled && computeConfig

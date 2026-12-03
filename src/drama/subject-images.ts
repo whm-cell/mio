@@ -214,6 +214,7 @@ export class SubjectImageStore {
     target: SubjectImageTarget,
     progress: readonly SubjectImageResult[],
     concurrency: number,
+    currentConcurrency = () => concurrency,
   ) {
     const { db } = this.subjects;
     return db.writeOnSession(session, task.ownerId, async (client) => {
@@ -233,6 +234,9 @@ export class SubjectImageStore {
         WHERE s.owner_id=$1 AND s.id=$2 AND s.revision=$3 AND p.status='active' AND p.revision=$4`,
         [task.ownerId, target.subjectId, target.revision, target.projectRevision],
       );
+      // The count is bounded by the admission's original cap. Recheck a lower live cap
+      // under the owner lock before recording any new processing slot.
+      if (eligible.rowCount && rows[0]!.used >= currentConcurrency()) return progress;
       const next = progress.map((item): SubjectImageResult =>
         item.subjectId !== target.subjectId
           ? item

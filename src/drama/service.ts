@@ -51,6 +51,7 @@ export interface DramaPorts {
   readonly providers?: DramaProviders;
   readonly conversations?: () => DramaConversations | undefined;
   readonly images?: () => DramaImages | undefined;
+  readonly subjectImageConcurrency?: () => number;
   readonly audio?: () => DramaAudio | undefined;
   readonly videos?: () => DramaVideos | undefined;
   readonly media?: () => DramaMedia | undefined;
@@ -75,7 +76,7 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
   const imageRunner =
     ports.images === undefined
       ? undefined
-      : new SubjectImageRunner(store.subjectImages, ports.images);
+      : new SubjectImageRunner(store.subjectImages, ports.images, ports.subjectImageConcurrency);
   const shotMediaRunner =
     ports.images === undefined && ports.audio === undefined
       ? undefined

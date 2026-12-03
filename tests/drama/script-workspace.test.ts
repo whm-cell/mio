@@ -14,9 +14,14 @@ type ActiveStructure = StructureRow & { readonly data: ScriptStructure };
 import { syncDramaReferences } from '../../src/drama/references.ts';
 import { transaction } from '../../src/generations/transaction.ts';
 import { DramaTaskRunner } from '../../src/drama/task-runner.ts';
-import { estimateTokens } from '../../src/prompts/budget.ts';
-import { structureSpec } from '../../src/drama/structure-spec.ts';
-import type { StructurePromptInput } from '../../src/drama/script-contracts.ts';
+import { emptyEpisodeDetails, MAX_DRAMA_EPISODES } from '../../src/drama/script-contracts.ts';
+import {
+  episodeDraft,
+  episodeOutlines,
+  promptMessages,
+  queueEpisodeBodies,
+  scriptBlueprint,
+} from './script-plan-fixture.ts';
 
 let f: Awaited<ReturnType<typeof dramaFixture>>;
 let chat: Awaited<ReturnType<Awaited<ReturnType<typeof dramaFixture>>['chat']>>;
@@ -41,20 +46,11 @@ async function json<T>(response: Response, status = 200): Promise<T> {
 async function error(response: Response, status: number, code: string) {
   expect(await json(response, status)).toMatchObject({ error: { code } });
 }
-function output(count = 3, title = '分集') {
-  return JSON.stringify({
-    schema: 'mio.drama.structure.v1',
-    worldbuilding: '山城',
-    scriptDesign: '寻找失踪的人',
-    subjects: [{ kind: 'character', name: '阿青', description: '年轻侦探' }],
-    items: Array.from({ length: count }, (_, index) => ({
-      ref: `E${String(index + 1).padStart(2, '0')}`,
-      title: `${title}${index + 1}`,
-      summary: `摘要${index + 1}`,
-      text: `正文${index + 1}`,
-    })),
-  });
+function queueSplit(count: number, title?: string) {
+  f.respond(JSON.stringify(episodeOutlines(count, title)));
+  queueEpisodeBodies(f.modelResponses, count, title);
 }
+
 async function project(
   text = '第一集，阿青离开山城。第二集，寻找线索。第三集，回到家乡。',
   cookie = f.owner.cookie,
@@ -97,7 +93,8 @@ async function task(id: string, taskId: string) {
   return last!;
 }
 async function confirm(id: string, baseRevision = 2, count = 3) {
-  f.respond(output(count));
+  f.respond(JSON.stringify(scriptBlueprint));
+  queueSplit(count);
   const accepted = await json<TaskRow>(
     await call(`${base(id)}/script/confirm`, {
       requestId: randomUUID(),
@@ -137,9 +134,19 @@ it('runs confirm, ordered structure edits, publish/reopen, resplit/regenerate an
   ).rows[0]!;
   expect(frozen.snapshot).not.toHaveProperty('apiKey');
   expect(JSON.stringify(frozen)).not.toContain('synthetic-drama-key');
-  expect(frozen.input).toHaveLength(1);
+  expect(frozen.input).toMatchObject({
+    text: p.workspace.text,
+    episodeCount: 3,
+    previousItems: [],
+  });
   let structure = await json<ActiveStructure>(await call(`${path}/structure`));
   const [one, two, three] = structure.data.items;
+  expect(structure.data).toMatchObject({ schema: 'mio.drama.structure.v2', ...scriptBlueprint });
+  expect(one).toMatchObject({
+    keyPlotPoints: ['沿途查证', '发现线索1'],
+    summary: '沿途查证、发现线索1',
+    characters: ['阿青'],
+  });
   const extra = { itemId: randomUUID(), title: '插入', summary: '', text: '' };
   const edited = await json<WorkspaceRow>(
     await call(
@@ -152,7 +159,12 @@ it('runs confirm, ordered structure edits, publish/reopen, resplit/regenerate an
           {
             op: 'update',
             itemId: one!.itemId,
-            changes: { title: '开端', summary: '', text: '更新正文' },
+            changes: {
+              title: '开端',
+              summary: '',
+              text: '更新正文',
+              characters: ['r'.repeat(300)],
+            },
           },
           { op: 'remove', itemId: extra.itemId },
           { op: 'reorder', itemIds: [three!.itemId, one!.itemId, two!.itemId] },
@@ -161,7 +173,29 @@ it('runs confirm, ordered structure edits, publish/reopen, resplit/regenerate an
       'PATCH',
     ),
   );
-  expect(edited.revision).toBe(4);
+  expect(edited).toMatchObject({
+    revision: 4,
+    structure: { items: [expect.anything(), { characters: ['r'.repeat(300)] }, expect.anything()] },
+  });
+  await error(
+    await call(
+      `${path}/structure`,
+      {
+        requestId: randomUUID(),
+        baseRevision: 4,
+        operations: [
+          {
+            op: 'update',
+            itemId: one!.itemId,
+            changes: { characters: ['超'.repeat(101)] },
+          },
+        ],
+      },
+      'PATCH',
+    ),
+    400,
+    'BODY_INVALID',
+  );
   await error(
     await call(
       `${path}/structure`,
@@ -199,37 +233,59 @@ it('runs confirm, ordered structure edits, publish/reopen, resplit/regenerate an
     'SCRIPT_PUBLISHED',
   );
   await json(await call(`${path}/reopen`, { requestId: randomUUID(), baseRevision: 5 }), 201);
-  f.respond(output(3, '重拆'));
+  const resplitBefore = f.modelRequests.length;
+  queueSplit(3, '重拆');
   const resplit = await json<TaskRow>(
     await call(`${path}/structure/resplit`, {
       requestId: randomUUID(),
       baseRevision: 6,
       modelRef: chat.modelRef,
       episodeCount: 3,
+      episodeDurationSeconds: 60,
+      instruction: '让折返段提前',
     }),
     202,
   );
   expect(await task(p.id, resplit.id)).toMatchObject({
     state: 'succeeded',
-    templateVersion: 'drama.script_resplit@v1',
+    templateVersion: 'drama.script_resplit@v2',
     settledRevision: 7,
   });
+  expect(f.modelRequests.slice(resplitBefore).map(({ body }) => body.temperature)).toEqual([
+    0.3, 0.35, 0.35, 0.35,
+  ]);
+  expect(promptMessages(f.modelRequests[resplitBefore]!.body).at(-1)).toContain('让折返段提前');
+  expect(promptMessages(f.modelRequests[resplitBefore]!.body).at(-1)).toContain(
+    'episodeDurationSeconds: 60',
+  );
   structure = await json<ActiveStructure>(await call(`${path}/structure`));
-  f.respond(output(1, '重写'));
+  const untouched = structure.data.items.slice(1);
+  const regenerateBefore = f.modelRequests.length;
+  f.respond(JSON.stringify(episodeDraft(1, '重写')));
   const regenerated = await json<TaskRow>(
     await call(`${path}/structure/items/${structure.data.items[0]!.itemId}/regenerate`, {
       requestId: randomUUID(),
       baseRevision: 7,
       modelRef: chat.modelRef,
-      instruction: '强调悬疑',
+      instruction: '保留本集钩子并强调悬疑',
     }),
     202,
   );
   expect(await task(p.id, regenerated.id)).toMatchObject({
     state: 'succeeded',
-    templateVersion: 'drama.episode_regenerate@v1',
+    templateVersion: 'drama.episode_regenerate@v2',
     settledRevision: 8,
   });
+  expect(f.modelRequests.slice(regenerateBefore).map(({ body }) => body.temperature)).toEqual([
+    0.7,
+  ]);
+  const rewrite = promptMessages(f.modelRequests[regenerateBefore]!.body).at(-1);
+  expect(rewrite).toContain('保留本集钩子并强调悬疑');
+  expect(rewrite).toContain(structure.data.items[0]!.cliffhanger);
+  expect(rewrite).toContain(structure.data.items[0]!.summary);
+  expect(
+    (await json<ActiveStructure>(await call(`${path}/structure`))).data.items.slice(1),
+  ).toEqual(untouched);
   await json(
     await call(`${path}/structure/publish`, {
       requestId: randomUUID(),
@@ -264,8 +320,11 @@ it('uses only 1+1 repair, freezes request identity and settles concurrent edits 
   const p = await project();
   const path = `${base(p.id)}/script`;
   const before = f.modelRequests.length;
-  f.respond(output().replace('"ref":"E01"', '"ref":"E99"'));
-  f.respond(output());
+  f.respond(JSON.stringify(scriptBlueprint));
+  const invalid = episodeOutlines(3);
+  invalid.episodes[0]!.characters = ['未登记角色'];
+  f.respond(JSON.stringify(invalid));
+  queueSplit(3);
   const input = {
     requestId: randomUUID(),
     baseRevision: 2,
@@ -275,24 +334,37 @@ it('uses only 1+1 repair, freezes request identity and settles concurrent edits 
   const accepted = await json<TaskRow>(await call(`${path}/confirm`, input), 202);
   expect(await task(p.id, accepted.id)).toMatchObject({
     state: 'succeeded',
-    observations: [{ purpose: 'structured' }, { purpose: 'structured-repair' }],
+    observations: [
+      { purpose: 'structured' },
+      { purpose: 'structured' },
+      { purpose: 'structured-repair' },
+      { purpose: 'structured' },
+      { purpose: 'structured' },
+      { purpose: 'structured' },
+    ],
   });
-  expect(f.modelRequests.length - before).toBe(2);
+  expect(f.modelRequests.slice(before).map(({ body }) => body.temperature)).toEqual([
+    0.2, 0.3, 0.1, 0.35, 0.35, 0.35,
+  ]);
+  expect(promptMessages(f.modelRequests[before + 2]!.body).at(-1)).toContain(
+    '"legalCandidates":["阿青"]',
+  );
   expect(await json(await call(`${path}/confirm`, input), 202)).toEqual(accepted);
   await error(
     await call(`${path}/confirm`, { ...input, episodeCount: 2 }),
     409,
     'REQUEST_CONFLICT',
   );
-  expect(f.modelRequests.length - before).toBe(2);
+  expect(f.modelRequests.length - before).toBe(6);
   const q = await project();
   const entered = Promise.withResolvers<void>(),
     release = Promise.withResolvers<void>();
   f.modelResponses.push(async (request) => {
     entered.resolve();
     await release.promise;
-    return protocolResponse(request, output());
+    return protocolResponse(request, JSON.stringify(scriptBlueprint));
   });
+  queueSplit(3);
   const pending = await json<TaskRow>(
     await call(`${base(q.id)}/script/confirm`, { ...input, requestId: randomUUID() }),
     202,
@@ -311,7 +383,7 @@ it('uses only 1+1 repair, freezes request identity and settles concurrent edits 
   }
   expect(await task(q.id, pending.id)).toMatchObject({
     state: 'conflicted',
-    output: { schema: 'mio.drama.structure.v1' },
+    output: { schema: 'mio.drama.structure.v2' },
     settledRevision: null,
   });
   expect(await json(await call(`${base(q.id)}/script`))).toMatchObject({
@@ -326,7 +398,7 @@ it('never resends unknown executions, does not repair max-tokens, and stops afte
     const p = await project();
     const before = f.modelRequests.length;
     f.respond(
-      mode === 'invalid' ? '{}' : output(),
+      mode === 'invalid' ? '{}' : JSON.stringify(scriptBlueprint),
       mode === 'unknown' ? 'incomplete' : mode === 'truncated' ? 'max-tokens' : undefined,
     );
     if (mode === 'invalid') f.respond('{}');
@@ -414,76 +486,152 @@ it('preserves matched downstream holders and blocks removed downstream episodes 
   ).toEqual([episodes[0]!.id, episodes[2]!.id]);
 });
 
-it('plans long text before dispatch, preserves chunk order and keeps the selected model on every request', async () => {
+it('rejects a model window that cannot hold the complete source before dispatch', async () => {
   const smallChat = await f.chat(f.other.userId, 8192);
   const text = Array.from(
     { length: 7 },
     (_, index) => `场景${index + 1}\n${'线索与人物动作。'.repeat(300)}\n\n`,
   ).join('');
   const p = await project(text, f.other.cookie);
-  const round = vi.spyOn(DramaTaskRunner.prototype, 'round').mockResolvedValue();
   const before = f.modelRequests.length;
-  let accepted: TaskRow;
-  let plan: StructurePromptInput[];
-  try {
-    accepted = await json<TaskRow>(
-      await call(
-        `${base(p.id)}/script/confirm`,
-        {
-          requestId: randomUUID(),
-          baseRevision: 2,
-          modelRef: smallChat.modelRef,
-          episodeCount: 3,
-        },
-        'POST',
-        f.other.cookie,
-      ),
-      202,
-    );
-    plan = (
-      await f.pool.query<{ input: StructurePromptInput[] }>(
-        'SELECT input FROM mio_drama_tasks WHERE id=$1',
-        [accepted.id],
-      )
-    ).rows[0]!.input;
-    expect(f.modelRequests.length).toBe(before);
-    expect(plan.length).toBeGreaterThan(1);
-    expect(plan.map((chunk) => chunk.text).join('')).toBe(text);
-    for (const chunk of plan) {
-      const built = structureSpec('script_confirm').buildInput(chunk);
-      expect(
-        estimateTokens(built.system) +
-          estimateTokens(built.sharedContext ?? '') +
-          estimateTokens(built.prompt) +
-          2048 * 2 +
-          1024,
-      ).toBeLessThanOrEqual(8192);
-    }
-    for (const [index] of plan.entries()) {
-      const value = JSON.parse(output()) as { items: { text: string }[] };
-      value.items.forEach((item) => {
-        item.text = `chunk-${index}`;
-      });
-      f.respond(JSON.stringify(value));
-    }
-  } finally {
-    round.mockRestore();
+  await error(
+    await call(
+      `${base(p.id)}/script/confirm`,
+      { requestId: randomUUID(), baseRevision: 2, modelRef: smallChat.modelRef },
+      'POST',
+      f.other.cookie,
+    ),
+    409,
+    'MODEL_CONTEXT_BUDGET_INSUFFICIENT',
+  );
+  expect(f.modelRequests).toHaveLength(before);
+  expect(
+    (await f.pool.query('SELECT id FROM mio_drama_tasks WHERE project_id=$1', [p.id])).rows,
+  ).toEqual([]);
+});
+
+it('writes only the frozen 200 outlines with at most four active episodes and a stable prefix', async () => {
+  const p = await project('完整剧本原稿：阿青到达山城。');
+  const before = f.modelRequests.length;
+  f.respond(JSON.stringify(scriptBlueprint));
+  f.respond(JSON.stringify(episodeOutlines(MAX_DRAMA_EPISODES)));
+  let active = 0;
+  let peak = 0;
+  const firstWave = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  for (let index = 0; index < MAX_DRAMA_EPISODES; index++) {
+    f.modelResponses.push(async (request) => {
+      const messages = promptMessages(await request.json());
+      const sequence = Number(/"episodeNumber":(\d+)/u.exec(messages.at(-1)!)![1]);
+      active++;
+      peak = Math.max(peak, active);
+      if (active === 4) firstWave.resolve();
+      await release.promise;
+      active--;
+      return protocolResponse(request, JSON.stringify(episodeDraft(sequence)));
+    });
   }
-  f.drama.wake();
-  let settled: TaskRow | undefined;
-  await vi.waitFor(
-    async () => {
-      settled = await json<TaskRow>(
-        await call(`${base(p.id)}/tasks/${accepted.id}`, undefined, 'GET', f.other.cookie),
+  const path = `${base(p.id)}/script`;
+  const accepted = await json<TaskRow>(
+    await call(`${path}/confirm`, {
+      requestId: randomUUID(),
+      baseRevision: 2,
+      modelRef: chat.modelRef,
+    }),
+    202,
+  );
+  try {
+    await expect.poll(() => f.modelRequests.length - before, { timeout: 5000 }).toBe(6);
+    await firstWave.promise;
+    expect(peak).toBe(4);
+  } finally {
+    release.resolve();
+  }
+  const result = await task(p.id, accepted.id);
+  expect(result).toMatchObject({ state: 'succeeded', settledRevision: 3 });
+  expect(result.observations).toHaveLength(MAX_DRAMA_EPISODES + 2);
+  expect(result.output!.items.map(({ text }) => text)).toEqual(
+    Array.from({ length: MAX_DRAMA_EPISODES }, (_, index) => `正文${index + 1}`),
+  );
+  expect(new Set(result.output!.items.map(({ itemId }) => itemId)).size).toBe(MAX_DRAMA_EPISODES);
+  const requests = f.modelRequests.slice(before);
+  expect(requests.every(({ body }) => body.model === chat.modelId)).toBe(true);
+  expect(promptMessages(requests[1]!.body).at(-1)).toContain('episodeCount: null');
+  const bodies = requests.slice(2).map(({ body }) => promptMessages(body));
+  expect(
+    bodies.every((messages) => messages[0] === bodies[0]![0] && messages[1] === bodies[0]![1]),
+  ).toBe(true);
+  expect(bodies[0]![1]).toContain(p.workspace.text);
+  const second = bodies.find((messages) => messages.at(-1)!.includes('"episodeNumber":2,'))!;
+  expect(second.at(-1)).toContain('沿途查证、发现线索1');
+}, 30_000);
+
+it('stops Stage 3 after a failed repair and leaves no partial structure', async () => {
+  const p = await project();
+  const path = `${base(p.id)}/script`;
+  const before = f.modelRequests.length;
+  f.respond(JSON.stringify(scriptBlueprint));
+  f.respond(JSON.stringify(episodeOutlines(5)));
+  const hold = Promise.withResolvers<void>();
+  // Occupy all four initial slots. Invalid output from the first slot triggers its single repair.
+  f.respond('{}');
+  for (let index = 0; index < 3; index++)
+    f.modelResponses.push(async (request) => {
+      await hold.promise;
+      return protocolResponse(
+        request,
+        JSON.stringify(episodeDraft(2)),
+        false,
+        index === 0 ? { ending: 'incomplete' } : {},
       );
-      expect(settled.state).toBe('succeeded');
-    },
-    { timeout: 12000, interval: 50 },
+    });
+  f.respond('{}');
+  const accepted = await json<TaskRow>(
+    await call(`${path}/confirm`, {
+      requestId: randomUUID(),
+      baseRevision: 2,
+      modelRef: chat.modelRef,
+    }),
+    202,
   );
-  expect(f.modelRequests.slice(before).map(({ body }) => body.model)).toEqual(
-    plan.map(() => smallChat.modelId),
-  );
-  expect(settled!.output!.items[0]!.text).toBe(plan.map((_, index) => `chunk-${index}`).join('\n'));
+  try {
+    await expect.poll(() => f.modelRequests.length - before, { timeout: 5000 }).toBe(7);
+    await expect
+      .poll(
+        async () =>
+          (
+            await f.pool.query(
+              'SELECT jsonb_array_length(observations) AS n FROM mio_drama_tasks WHERE id=$1',
+              [accepted.id],
+            )
+          ).rows[0]!.n,
+        { timeout: 5000 },
+      )
+      .toBe(4);
+  } finally {
+    hold.resolve();
+  }
+  expect(await task(p.id, accepted.id)).toMatchObject({
+    state: 'failed',
+    errorCode: 'SCRIPT_DAG_EPISODES_INCOMPLETE',
+    output: null,
+    settledRevision: null,
+    observations: expect.arrayContaining([
+      expect.objectContaining({ finish: 'unknown', purpose: 'structured' }),
+    ]),
+  });
+  expect(
+    f.modelRequests
+      .slice(before)
+      .map(({ body }) => body.temperature)
+      .filter((t) => t === 0.1),
+  ).toHaveLength(1);
+  expect(f.modelRequests.length - before).toBe(7);
+  expect(await json(await call(path))).toMatchObject({
+    stage: 'draft',
+    revision: 2,
+    structure: null,
+  });
 });
 
 it('recovers running work as unknown without dispatch and serializes two competing runners', async () => {
@@ -516,8 +664,9 @@ it('recovers running work as unknown without dispatch and serializes two competi
   f.modelResponses.push(async (request) => {
     entered.resolve();
     await release.promise;
-    return protocolResponse(request, output());
+    return protocolResponse(request, JSON.stringify(scriptBlueprint));
   });
+  queueSplit(3);
   const pending = await json<TaskRow>(
     await call(`${base(q.id)}/script/confirm`, {
       requestId: randomUUID(),
@@ -548,7 +697,7 @@ it('recovers running work as unknown without dispatch and serializes two competi
     release.resolve();
   }
   expect((await task(q.id, pending.id)).state).toBe('succeeded');
-  expect(f.modelRequests.length - before).toBe(1);
+  expect(f.modelRequests.length - before).toBe(5);
 });
 
 it('clears stale draft structure after manual text/restore while retaining the published snapshot and copied structure', async () => {
@@ -632,7 +781,7 @@ it('rejects oversized context and invalid HTTP fields before model dispatch', as
   const before = f.modelRequests.length;
   for (const changes of [
     { episodeCount: 0 },
-    { episodeCount: 11 },
+    { episodeCount: 201 },
     { episodeDurationSeconds: 0 },
     { reasoningEffort: 'high' },
     { modelRef: '' },
@@ -667,7 +816,7 @@ it('rejects oversized context and invalid HTTP fields before model dispatch', as
   );
   await confirm(p.id);
   await f.pool.query(
-    `UPDATE mio_drama_structures SET data=jsonb_set(data,'{worldbuilding}',to_jsonb(repeat('界',23000))) WHERE project_id=$1`,
+    `UPDATE mio_drama_structures SET data=jsonb_set(data,'{scriptDesign,worldSetting}',to_jsonb(repeat('界',23000))) WHERE project_id=$1`,
     [p.id],
   );
   await error(
@@ -676,27 +825,60 @@ it('rejects oversized context and invalid HTTP fields before model dispatch', as
     'CONVERSATION_CONTEXT_TOO_LARGE',
   );
   expect(await json(await call(path))).toMatchObject({ conversationId: null });
-  expect(f.modelRequests.length - before).toBe(1);
+  expect(f.modelRequests.length - before).toBe(5);
 });
 
-it('rejects a final edited structure over 1 MiB without saving any revision', async () => {
+async function bulkDraft(
+  id: string,
+  revision: number,
+  itemIds: readonly string[],
+  bodySize: number,
+) {
+  // Bypass the separate 2 MiB HTTP request cap while testing a multi-request workspace near 8 MiB.
+  const path = `${base(id)}/script/structure`;
+  for (let index = 0; index < itemIds.length; index += 6) {
+    const result = await json<WorkspaceRow>(
+      await call(
+        path,
+        {
+          requestId: randomUUID(),
+          baseRevision: revision,
+          operations: itemIds.slice(index, index + 6).map((itemId) => ({
+            op: 'update',
+            itemId,
+            changes: { text: 'x'.repeat(bodySize) },
+          })),
+        },
+        'PATCH',
+      ),
+    );
+    revision = result.revision;
+  }
+  return revision;
+}
+
+it('rejects a final edited structure over 8 MiB without saving any revision', async () => {
   const p = await project();
   const path = `${base(p.id)}/script`;
-  await confirm(p.id, 2, 5);
-  const before = await json<WorkspaceRow & { structure: ActiveStructure }>(await call(path));
+  await confirm(p.id, 2, 33);
+  const { data } = await json<ActiveStructure>(await call(`${path}/structure`));
+  const ids = data.items.map(({ itemId }) => itemId);
+  const revision = await bulkDraft(p.id, 3, ids.slice(1), 254 * 1024);
+  const before = await json(await call(path));
   const revisions = await json(await call(`${path}/revisions`));
-  const operations = before.structure.data.items.map(({ itemId }) => ({
-    op: 'update',
-    itemId,
-    changes: { text: 'x'.repeat(230 * 1024) },
-  }));
   await error(
     await call(
       `${path}/structure`,
       {
         requestId: randomUUID(),
-        baseRevision: before.revision,
-        operations,
+        baseRevision: revision,
+        operations: [
+          {
+            op: 'update',
+            itemId: ids[0],
+            changes: { text: 'y'.repeat(128 * 1024) },
+          },
+        ],
       },
       'PATCH',
     ),
@@ -707,86 +889,22 @@ it('rejects a final edited structure over 1 MiB without saving any revision', as
   expect(await json(await call(`${path}/revisions`))).toEqual(revisions);
 });
 
-it.each(['worldbuilding', 'scriptDesign'] as const)(
-  'fails a chunked task whose combined %s exceeds 64 KiB',
-  async (field) => {
-    const p = await project('剧情'.repeat(22000));
-    const path = `${base(p.id)}/script`;
-    const before = await json(await call(path));
-    const revisions = await json(await call(`${path}/revisions`));
-    const countBefore = f.modelRequests.length;
-    const held = vi.spyOn(DramaTaskRunner.prototype, 'round').mockResolvedValue();
-    let accepted: TaskRow;
-    let chunks: StructurePromptInput[];
-    try {
-      accepted = await json<TaskRow>(
-        await call(`${path}/confirm`, {
-          requestId: randomUUID(),
-          baseRevision: 2,
-          modelRef: chat.modelRef,
-        }),
-        202,
-      );
-      chunks = (
-        await f.pool.query<{ input: StructurePromptInput[] }>(
-          'SELECT input FROM mio_drama_tasks WHERE id=$1',
-          [accepted.id],
-        )
-      ).rows[0]!.input;
-      expect(chunks.length).toBeGreaterThan(1);
-      for (let index = 0; index < chunks.length; index++) {
-        const value = JSON.parse(output()) as { worldbuilding: string; scriptDesign: string };
-        value[field] = 's'.repeat(40 * 1024);
-        f.respond(JSON.stringify(value));
-      }
-    } finally {
-      held.mockRestore();
-    }
-    f.drama.wake();
-    const result = await task(p.id, accepted.id);
-    expect(result).toMatchObject({
-      state: 'failed',
-      errorCode: 'STRUCTURE_OUTPUT_TOO_LARGE',
-      settledRevision: null,
-    });
-    expect(Buffer.byteLength(result.output![field])).toBeGreaterThan(64 * 1024);
-    expect(Buffer.byteLength(JSON.stringify(result.output))).toBeLessThan(1024 * 1024);
-    expect(f.modelRequests.length - countBefore).toBe(chunks.length);
-    expect(await json(await call(path))).toEqual(before);
-    expect(await json(await call(`${path}/revisions`))).toEqual(revisions);
-  },
-);
-
 it('checks the full structure after regenerating one individually valid item', async () => {
   const p = await project();
   const path = `${base(p.id)}/script`;
-  await confirm(p.id, 2, 5);
-  const structure = await json<ActiveStructure>(await call(`${path}/structure`));
-  await json(
-    await call(
-      `${path}/structure`,
-      {
-        requestId: randomUUID(),
-        baseRevision: 3,
-        operations: structure.data.items.slice(1).map(({ itemId }) => ({
-          op: 'update',
-          itemId,
-          changes: { text: 'x'.repeat(240 * 1024) },
-        })),
-      },
-      'PATCH',
-    ),
-  );
+  await confirm(p.id, 2, 33);
+  const { data } = await json<ActiveStructure>(await call(`${path}/structure`));
+  const ids = data.items.map(({ itemId }) => itemId);
+  const revision = await bulkDraft(p.id, 3, ids.slice(1), 254 * 1024);
   const before = await json(await call(path));
   const revisions = await json(await call(`${path}/revisions`));
-  const value = JSON.parse(output(1)) as { items: { text: string }[] };
-  value.items[0]!.text = 'y'.repeat(128 * 1024);
+  const value = { ...episodeDraft(1), text: 'y'.repeat(128 * 1024) };
   f.respond(JSON.stringify(value));
   const countBefore = f.modelRequests.length;
   const accepted = await json<TaskRow>(
-    await call(`${path}/structure/items/${structure.data.items[0]!.itemId}/regenerate`, {
+    await call(`${path}/structure/items/${ids[0]}/regenerate`, {
       requestId: randomUUID(),
-      baseRevision: 4,
+      baseRevision: revision,
       modelRef: chat.modelRef,
     }),
     202,
@@ -797,7 +915,7 @@ it('checks the full structure after regenerating one individually valid item', a
     errorCode: 'STRUCTURE_OUTPUT_TOO_LARGE',
     settledRevision: null,
   });
-  expect(result.output!.items[0]!.text).toBe(value.items[0]!.text);
+  expect(result.output!.items[0]!.text).toBe(value.text);
   expect(f.modelRequests.length - countBefore).toBe(1);
   expect(await json(await call(path))).toEqual(before);
   expect(await json(await call(`${path}/revisions`))).toEqual(revisions);
@@ -916,15 +1034,16 @@ it('binds drama-script context with exactly three keys, adopts an explicit compl
     signal: new AbortController().signal,
   });
   expect(Object.keys(context!.snapshot)).toEqual(['scriptSummary', 'worldbuilding', 'characters']);
-  expect(JSON.parse(context!.snapshot.worldbuilding!)).toMatchObject({
-    visualStyle: '水墨',
-    creationMode: 'dialogue',
-    aspectRatio: '16:9',
-  });
-  expect(JSON.parse(context!.snapshot.scriptSummary!).episodes).toHaveLength(3);
-  expect(context!.snapshot.characters).toEqual([
-    JSON.stringify({ kind: 'character', name: '阿青', description: '年轻侦探' }),
-  ]);
+  expect(context!.snapshot.worldbuilding).toContain('视觉风格：水墨');
+  expect(context!.snapshot.worldbuilding).toContain('创作模式：dialogue');
+  expect(context!.snapshot.worldbuilding).toContain('画幅：16:9');
+  expect(context!.snapshot.scriptSummary?.match(/^第\d+集：/gmu)).toHaveLength(3);
+  expect(context!.snapshot.characters).toEqual(['角色 阿青：年轻侦探']);
+  const modelBody = f.modelRequests.at(-1)!.body;
+  expect(modelBody.tools ?? []).toEqual([]);
+  expect(promptMessages(modelBody).join('\n')).not.toMatch(
+    /【生图与改图能力】|【图片素材查看能力】|【视频生成能力】/u,
+  );
   expect(Buffer.byteLength(JSON.stringify(context!.snapshot))).toBeLessThanOrEqual(64 * 1024);
   const current = await json<WorkspaceRow>(await call(path));
   const adoption = {
@@ -975,8 +1094,8 @@ it('keeps dialogue context bytes and published numbering while projecting out sc
   const conversationId = randomUUID(),
     first = randomUUID(),
     second = randomUUID();
-  const story: ScriptStructure = {
-    schema: 'mio.drama.structure.v1',
+  const story = {
+    schema: 'mio.drama.structure.v1' as const,
     worldbuilding: '山城',
     scriptDesign: '开场设计',
     items: [
@@ -1008,51 +1127,231 @@ it('keeps dialogue context bytes and published numbering while projecting out sc
       signal: new AbortController().signal,
     });
   const summary = (episodeNumbers: readonly number[]) =>
-    JSON.stringify({
-      scriptDesign: story.scriptDesign,
-      episodes: story.items.map(({ itemId, title, summary }, index) => ({
-        itemId,
-        episodeNumber: episodeNumbers[index],
-        title,
-        summary,
-      })),
-    });
+    [
+      '故事梗概：开场设计',
+      '故事背景：',
+      '核心冲突：',
+      ...story.items.map(
+        ({ title, summary }, index) => `第${episodeNumbers[index]}集：${title}\n${summary}`,
+      ),
+    ].join('\n');
   expect(await resolve()).toEqual({
     ownerId,
     conversationId,
     snapshot: {
       scriptSummary: summary([8, 4]),
-      worldbuilding: JSON.stringify({
-        visualStyle: p.visualStyle,
-        creationMode: p.creationMode,
-        aspectRatio: p.aspectRatio,
-        setting: '山城',
-        visualStyleName: p.visualStyle,
-        visualStyleDna: p.visualStyle,
-        language: p.language,
-        notes: p.notes,
-      }),
-      characters: ['{"kind":"prop","name":"钥匙","description":"铜制"}'],
+      worldbuilding: [
+        '世界观设定：山城',
+        `视觉风格：${p.visualStyle}`,
+        `风格名称：${p.visualStyle}`,
+        `风格说明：${p.visualStyle}`,
+        `创作模式：${p.creationMode}`,
+        `画幅：${p.aspectRatio}`,
+        `语言：${p.language}`,
+        `项目备注：${p.notes}`,
+      ].join('\n'),
+      characters: ['道具 钥匙：铜制'],
     },
   });
+
+  const revision = (
+    await f.pool.query<{ id: string }>(
+      `INSERT INTO mio_drama_script_revisions (owner_id,project_id,revision,source,text,stage,structure)
+     VALUES ($1,$2,7,'confirm','旧正文','structured',$3) RETURNING id`,
+      [ownerId, p.id, JSON.stringify(story)],
+    )
+  ).rows[0]!.id;
+  const taskId = (
+    await f.pool.query<{ id: string }>(
+      `INSERT INTO mio_drama_tasks(owner_id,project_id,request_id,base_revision,action,state,model_ref,template_version,snapshot,credential_snapshot,input,output)
+     VALUES ($1,$2,$3,1,'script_confirm','succeeded','fixture','drama.script_confirm@v1','{}','{}','[]',$4) RETURNING id`,
+      [ownerId, p.id, randomUUID(), JSON.stringify(story)],
+    )
+  ).rows[0]!.id;
+  const path = `${base(p.id)}/script`;
+  const v2Story = {
+    schema: 'mio.drama.structure.v2',
+    scriptDesign: {
+      storySynopsis: '开场设计',
+      storyBackground: '',
+      worldSetting: '山城',
+      coreConflict: '',
+    },
+    items: story.items.map((item) => ({ ...item, ...emptyEpisodeDetails })),
+    subjects: [{ ...story.subjects[0], displayRole: '' }],
+  };
+  expect(await json(await call(path))).toMatchObject({
+    structure: { data: v2Story, publishedData: v2Story },
+  });
+  expect(await json(await call(`${path}/structure`))).toMatchObject({
+    data: v2Story,
+    publishedData: v2Story,
+  });
+  expect(await json(await call(`${path}/revisions/${revision}`))).toMatchObject({
+    structure: v2Story,
+  });
+  expect(await task(p.id, taskId)).toMatchObject({ output: v2Story });
+  expect(
+    (
+      await f.pool.query(
+        "SELECT data->>'schema' AS schema FROM mio_drama_structures WHERE project_id=$1",
+        [p.id],
+      )
+    ).rows,
+  ).toEqual([{ schema: 'mio.drama.structure.v1' }]);
+
+  const addition = {
+    op: 'add',
+    index: 2,
+    item: { itemId: randomUUID(), title: '旧手工增集', summary: '', text: '' },
+  };
+  const oldPatch = { requestId: randomUUID(), baseRevision: 1, operations: [addition] };
+  await f.pool.query(
+    `INSERT INTO mio_drama_requests(owner_id,scope,request_id,input,response) VALUES ($1,$2,$3,$4,$5)`,
+    [
+      ownerId,
+      `structure:${p.id}`,
+      oldPatch.requestId,
+      JSON.stringify(oldPatch),
+      JSON.stringify({
+        stage: 'structured',
+        text: '旧正文',
+        revision: 2,
+        conversationId,
+        structure: story,
+      }),
+    ],
+  );
+  expect(await json(await call(`${path}/structure`, oldPatch, 'PATCH'))).toMatchObject({
+    structure: v2Story,
+  });
+  const explicitDefaults = { ...addition, item: { ...addition.item, ...emptyEpisodeDetails } };
+  expect(
+    await json(
+      await call(`${path}/structure`, { ...oldPatch, operations: [explicitDefaults] }, 'PATCH'),
+    ),
+  ).toMatchObject({
+    structure: v2Story,
+    revision: 2,
+  });
+  await error(
+    await call(
+      `${path}/structure`,
+      {
+        ...oldPatch,
+        operations: [
+          { ...explicitDefaults, item: { ...explicitDefaults.item, characters: ['阿青'] } },
+        ],
+      },
+      'PATCH',
+    ),
+    409,
+    'REQUEST_CONFLICT',
+  );
 
   await f.pool.query('UPDATE mio_drama_structures SET published_data=$2 WHERE project_id=$1', [
     p.id,
     JSON.stringify({ ...story, items: [...story.items].reverse() }),
   ]);
   expect((await resolve())?.snapshot.scriptSummary).toBe(summary([1, 2]));
+  await json(
+    await call(`${path}/restore`, {
+      requestId: randomUUID(),
+      baseRevision: 2,
+      revisionId: revision,
+    }),
+    201,
+  );
+  expect(await json(await call(`${path}/structure`))).toMatchObject({ data: v2Story });
+  expect(
+    (
+      await f.pool.query(
+        "SELECT data->>'schema' AS schema FROM mio_drama_structures WHERE project_id=$1",
+        [p.id],
+      )
+    ).rows,
+  ).toEqual([{ schema: 'mio.drama.structure.v2' }]);
 
   await f.pool.query(
     'UPDATE mio_drama_structures SET data=NULL,published_data=NULL WHERE project_id=$1',
     [p.id],
   );
   expect((await resolve())?.snapshot.scriptSummary).toBe(
-    JSON.stringify({
-      scriptDesign: '',
-      episodes: [
-        { itemId: second, episodeNumber: 4, title: '正式乙', summary: '正式概要乙' },
-        { itemId: first, episodeNumber: 8, title: '正式甲', summary: '正式概要甲' },
-      ],
-    }),
+    '故事梗概：\n故事背景：\n核心冲突：\n第4集：正式乙\n正式概要乙\n第8集：正式甲\n正式概要甲',
   );
+});
+
+it.each([
+  ['## 第1集：起程\n旧正文\n\n## 第2集：到站\n旧续集  \n', '## 第4集：归来\n续写', true],
+  ['## 第1集：起程\n旧正文', '## 第1集：改写\n新正文', false],
+  ['## 第1集：起程\n旧正文\n\n## 第3集：跳集\n旧续集', '## 第4集：归来\n续写', false],
+  ['## 第1集：起程\n旧正文', '这里先讨论\n## 第2集：到站\n新正文', false],
+])(
+  'adopts only a higher leading heading after a contiguous existing draft',
+  async (draft, reply, append) => {
+    const p = await project(draft);
+    const path = `${base(p.id)}/script`;
+    const { conversationId } = await json<{ conversationId: string }>(
+      await call(path + '/dialogue', { modelRef: chat.modelRef }),
+      201,
+    );
+    const conversation = `/api/v1/conversations/${conversationId}`;
+    const turnRequestId = 'continue-script';
+    f.respond(reply);
+    await json(
+      await call(conversation + '/messages', { requestId: turnRequestId, text: '本轮修改' }),
+      202,
+    );
+    await expect
+      .poll(
+        async () =>
+          (await json<{ status: string }>(await call(conversation + '/requests/' + turnRequestId)))
+            .status,
+      )
+      .toBe('completed');
+    const adoption = { requestId: randomUUID(), baseRevision: 3, conversationId, turnRequestId };
+    const accepted = await json<WorkspaceRow>(await call(path + '/adoptions', adoption), 201);
+    expect(accepted).toMatchObject({ text: append ? draft + '\n\n' + reply : reply, revision: 4 });
+    expect(await json(await call(path + '/adoptions', adoption), 201)).toEqual(accepted);
+  },
+);
+
+it('rejects a continuation whose combined UTF-8 text exceeds 256 KiB', async () => {
+  const p = await project('## 第1集：起程\n旧正文');
+  const path = `${base(p.id)}/script`;
+  const { conversationId } = await json<{ conversationId: string }>(
+    await call(path + '/dialogue', { modelRef: chat.modelRef }),
+    201,
+  );
+  const conversation = `/api/v1/conversations/${conversationId}`;
+  const turnRequestId = 'overflow-continuation';
+  f.respond('## 第2集：到站\n一段续写');
+  await json(
+    await call(conversation + '/messages', { requestId: turnRequestId, text: '接着写' }),
+    202,
+  );
+  await expect
+    .poll(
+      async () =>
+        (await json<{ status: string }>(await call(conversation + '/requests/' + turnRequestId)))
+          .status,
+    )
+    .toBe('completed');
+  const headline = '## 第1集：起程\n';
+  const text =
+    headline + 'a'.repeat(256 * 1024 - Buffer.byteLength(headline) - 100) + ' '.repeat(100);
+  await json(await call(path + '/text', { requestId: randomUUID(), baseRevision: 3, text }, 'PUT'));
+  const revisions = await json(await call(path + '/revisions'));
+  await error(
+    await call(path + '/adoptions', {
+      requestId: randomUUID(),
+      baseRevision: 4,
+      conversationId,
+      turnRequestId,
+    }),
+    413,
+    'SCRIPT_TOO_LARGE',
+  );
+  expect(await json(await call(path))).toMatchObject({ text, revision: 4 });
+  expect(await json(await call(path + '/revisions'))).toEqual(revisions);
 });

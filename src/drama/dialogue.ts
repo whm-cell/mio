@@ -8,27 +8,18 @@ import type {
 } from '../conversations/project-context.ts';
 import { DramaError } from './contracts.ts';
 import type { EpisodeRow, ProjectRow, WorkspaceRow } from './contracts.ts';
-import type {
-  AdoptionInput,
-  ScriptStructure,
-  StructureItem,
-  StructureSubject,
-} from './script-contracts.ts';
-import type { DramaDatabase, PoolClient, StyleSnapshot } from './database.ts';
+import { emptyScriptDesign } from './script-contracts.ts';
+import type { AdoptionInput, StructureSubject } from './script-contracts.ts';
+import { MAX_EPISODE_TEXT_BYTES } from './structure-limits.ts';
+import type { PoolClient, StyleSnapshot } from './database.ts';
 import type { ScriptWorkspace } from './script-workspace.ts';
 import { editable } from './script-workspace.ts';
 
 export type DramaConversations = Pick<ConversationService, 'create' | 'readCompletedTurnText'>;
 
 type DialogueEpisode = Pick<EpisodeRow, 'itemId' | 'episodeNumber' | 'title' | 'summary'>;
-type DialogueStructure = {
-  data:
-    | (Pick<ScriptStructure, 'scriptDesign' | 'worldbuilding' | 'subjects'> & {
-        items: readonly Pick<StructureItem, 'itemId' | 'title' | 'summary'>[];
-      })
-    | null;
-  publishedItemIds: readonly (string | null)[] | null;
-};
+type DialogueStructure = Awaited<ReturnType<ScriptWorkspace['dialogueStructure']>>;
+type DialogueSubject = Pick<StructureSubject, 'kind' | 'name' | 'description'>;
 
 // The draft column can be large. Project and owner both scope the checks before PostgreSQL reads it.
 const currentDraftProjection = `CASE WHEN NOT EXISTS (
@@ -43,7 +34,7 @@ function snapshot(
   project: ProjectRow,
   structure: DialogueStructure | null,
   episodes: readonly DialogueEpisode[],
-  subjects: readonly StructureSubject[],
+  subjects: readonly DialogueSubject[],
   style: StyleSnapshot,
   draft: string,
 ): ConversationProjectSnapshot {
@@ -56,75 +47,73 @@ function snapshot(
   const formalNumbers = matchesPublished
     ? new Map(episodes.map(({ itemId, episodeNumber }) => [itemId, episodeNumber]))
     : undefined;
+  const design = data?.scriptDesign ?? emptyScriptDesign;
+  const outlines =
+    data === null
+      ? episodes
+      : data.items.map(({ itemId, title, summary }, index) => ({
+          episodeNumber: formalNumbers?.get(itemId) ?? index + 1,
+          title,
+          summary,
+        }));
+  const kindNames = { character: '角色', scene: '场景', prop: '道具' };
   return {
-    scriptSummary: JSON.stringify({
-      scriptDesign: data?.scriptDesign ?? '',
-      episodes:
-        data === null
-          ? episodes.map(({ itemId, episodeNumber, title, summary }) => ({
-              itemId,
-              episodeNumber,
-              title,
-              summary,
-            }))
-          : data.items.map(({ itemId, title, summary }, index) => ({
-              itemId,
-              episodeNumber: formalNumbers?.get(itemId) ?? index + 1,
-              title,
-              summary,
-            })),
-      ...(draft.trim().length === 0 ? {} : { currentDraft: draft }),
-    }),
-    worldbuilding: JSON.stringify({
-      visualStyle: project.visualStyle,
-      creationMode: project.creationMode,
-      aspectRatio: project.aspectRatio,
-      setting: data?.worldbuilding ?? '',
-      visualStyleName: style.name,
-      visualStyleDna: style.profile,
-      language: project.language,
-      notes: project.notes,
-    }),
+    scriptSummary: [
+      `故事梗概：${design.storySynopsis}`,
+      `故事背景：${design.storyBackground}`,
+      `核心冲突：${design.coreConflict}`,
+      ...outlines.map(
+        ({ episodeNumber, title, summary }) => `第${episodeNumber}集：${title}\n${summary}`,
+      ),
+      ...(draft.trim().length === 0 ? [] : [`当前剧本原稿：\n${draft}`]),
+    ].join('\n'),
+    worldbuilding: [
+      `世界观设定：${design.worldSetting}`,
+      `视觉风格：${project.visualStyle}`,
+      `风格名称：${style.name}`,
+      `风格说明：${style.profile}`,
+      `创作模式：${project.creationMode}`,
+      `画幅：${project.aspectRatio}`,
+      `语言：${project.language}`,
+      `项目备注：${project.notes}`,
+    ].join('\n'),
     characters: (subjects.length === 0 ? (data?.subjects ?? []) : subjects).map(
-      ({ kind, name, description }) => JSON.stringify({ kind, name, description }),
+      ({ kind, name, description }) => `${kindNames[kind]} ${name}：${description}`,
     ),
   };
 }
 
+const firstEpisodeHeading = /^## 第([1-9]\d*)集(?=[ \t：:—\r\n-]|$)/u;
+const allEpisodeHeadings = new RegExp(firstEpisodeHeading.source, 'gmu');
+
+function adoptedText(previous: string, incoming: string): string {
+  const next = firstEpisodeHeading.exec(incoming);
+  if (next === null) return incoming;
+  let count = 0;
+  for (const heading of previous.matchAll(allEpisodeHeadings))
+    if (Number(heading[1]) !== ++count) return incoming;
+  return count > 0 && Number(next[1]) > count ? `${previous}\n\n${incoming}` : incoming;
+}
+
 async function dialogueSnapshot(
-  db: DramaDatabase,
+  workspace: ScriptWorkspace,
   client: PoolClient,
   project: ProjectRow,
   draft: string,
 ) {
-  const structure = await client.query<DialogueStructure>(
-    `SELECT CASE WHEN data IS NULL OR data='null'::jsonb THEN NULL ELSE jsonb_build_object(
-        'scriptDesign',data->'scriptDesign','worldbuilding',data->'worldbuilding',
-        'items',ARRAY(
-          SELECT jsonb_build_object('itemId',item->'itemId','title',item->'title','summary',item->'summary')
-          FROM jsonb_array_elements(data->'items') WITH ORDINALITY i(item,position) ORDER BY position
-        ),
-        'subjects',data->'subjects'
-      ) END AS data,
-      CASE WHEN jsonb_typeof(published_data->'items')='array' THEN ARRAY(
-        SELECT item->>'itemId' FROM jsonb_array_elements(published_data->'items')
-          WITH ORDINALITY i(item,position) ORDER BY position
-      ) END AS "publishedItemIds"
-     FROM mio_drama_structures WHERE owner_id=$1 AND project_id=$2`,
-    [project.ownerId, project.id],
-  );
+  const structure = await workspace.dialogueStructure(client, project.ownerId, project.id);
   const episodes = await client.query<DialogueEpisode>(
     `SELECT item_id AS "itemId",episode_number AS "episodeNumber",title,summary
      FROM mio_drama_episodes WHERE owner_id=$1 AND project_id=$2 ORDER BY episode_number,id`,
     [project.ownerId, project.id],
   );
-  const subjects = await client.query<StructureSubject>(
+  const subjects = await client.query<DialogueSubject>(
     'SELECT kind,name,description FROM mio_drama_subjects WHERE owner_id=$1 AND project_id=$2 ORDER BY kind,name,id',
     [project.ownerId, project.id],
   );
-  const style = await db.styleSnapshot(client, project.ownerId, project.visualStyle);
+  const style = await workspace.db.styleSnapshot(client, project.ownerId, project.visualStyle);
   if (style === undefined) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STYLE_NOT_FOUND');
-  return snapshot(project, structure.rows[0] ?? null, episodes.rows, subjects.rows, style, draft);
+  return snapshot(project, structure, episodes.rows, subjects.rows, style, draft);
 }
 
 export class DramaDialogue {
@@ -152,7 +141,7 @@ export class DramaDialogue {
       return {
         ownerId,
         conversationId,
-        snapshot: await dialogueSnapshot(db, client, project, linked.draft),
+        snapshot: await dialogueSnapshot(this.workspace, client, project, linked.draft),
       };
     }, signal);
   };
@@ -172,7 +161,7 @@ export class DramaDialogue {
       if (workspace.conversationId !== null)
         return { conversationId: workspace.conversationId, purpose: 'drama-script' as const };
       editable(workspace);
-      const context = await dialogueSnapshot(db, client, project, workspace.draft);
+      const context = await dialogueSnapshot(this.workspace, client, project, workspace.draft);
       // Reuse the conversation boundary's serializer and exact 64 KiB check, not a second limit implementation.
       await loadConversationProjectContext(
         async () => ({
@@ -199,14 +188,7 @@ export class DramaDialogue {
   ) {
     const { db } = this.workspace;
     const scope = `adoption:${projectId}`;
-    const checkAdoption = async (client: PoolClient, writing: boolean) => {
-      const workspace = await this.workspace.admission(
-        client,
-        actor.userId,
-        projectId,
-        input.baseRevision,
-        writing,
-      );
+    const checkConversation = (workspace: Pick<WorkspaceRow, 'conversationId'>) => {
       if (workspace.conversationId !== input.conversationId)
         throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_CONVERSATION_MISMATCH');
     };
@@ -221,7 +203,10 @@ export class DramaDialogue {
         input,
         true,
       );
-      if (existing === undefined) await checkAdoption(client, false);
+      if (existing === undefined)
+        checkConversation(
+          await this.workspace.admission(client, actor.userId, projectId, input.baseRevision),
+        );
       return existing;
     });
     if (prior !== undefined) return prior;
@@ -231,14 +216,21 @@ export class DramaDialogue {
       input.conversationId,
       input.turnRequestId,
     );
-    if (Buffer.byteLength(body.text) > 256 * 1024)
-      throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'SCRIPT_TOO_LARGE');
-
     return db.write(actor.userId, (client) =>
       db.replay(client, actor.userId, scope, input.requestId, input, async () => {
-        await checkAdoption(client, true);
+        const workspace = await this.workspace.lock(
+          client,
+          actor.userId,
+          projectId,
+          input.baseRevision,
+        );
+        editable(workspace);
+        checkConversation(workspace);
+        const text = adoptedText(workspace.text, body.text);
+        if (Buffer.byteLength(text) > MAX_EPISODE_TEXT_BYTES)
+          throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'SCRIPT_TOO_LARGE');
         const saved = await this.workspace.save(client, actor.userId, projectId, {
-          text: body.text,
+          text,
           stage: 'dialogue',
           source: 'dialogue',
           structure: null,

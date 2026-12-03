@@ -20,6 +20,11 @@
       "identity": "docs/tasks/drama-workflow/changes/drama-admin-concurrency-setting/change.md",
       "kind": "change",
       "path": "docs/tasks/drama-workflow/changes/drama-admin-concurrency-setting/change.md"
+    },
+    {
+      "identity": "docs/tasks/drama-workflow/changes/drama-script-structure-v2/change.md",
+      "kind": "change",
+      "path": "docs/tasks/drama-workflow/changes/drama-script-structure-v2/change.md"
     }
   ]
 }

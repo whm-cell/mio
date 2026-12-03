@@ -2,9 +2,9 @@ import { createLogger } from '@mio/foundation/logging';
 import type { DramaTaskClient } from './media-task-lock.ts';
 import type { PromptRuntime } from '../prompts/runner.ts';
 import { executeDramaPrompt } from './prompt-execution.ts';
-import type { ScriptStructure, TaskRow } from './script-contracts.ts';
+import type { TaskRow } from './script-contracts.ts';
 import { withDramaTaskLock } from './media-task-lock.ts';
-import { structureSpec } from './structure-spec.ts';
+import { executeScriptTask } from './script-task-runner.ts';
 import { structureFitsBudget } from './structure-limits.ts';
 import type { DramaTaskStore } from './tasks.ts';
 import type { ClaimedTask, DramaProviders } from './tasks.ts';
@@ -17,38 +17,6 @@ import { executeStoryboardTask } from './storyboard-task-runner.ts';
 import type { StoryboardTaskStore } from './storyboard-tasks.ts';
 
 const log = createLogger('app', 'drama');
-
-/** Ordered chunk contributions use frozen episode refs. No second model merge or fallback. */
-function combine(parts: readonly ScriptStructure[]): ScriptStructure {
-  const first = parts[0]!;
-  const subjects = new Map<string, ScriptStructure['subjects'][number]>();
-  for (const part of parts)
-    for (const subject of part.subjects)
-      subjects.set(JSON.stringify([subject.kind, subject.name]), subject);
-  return {
-    ...first,
-    worldbuilding: parts
-      .map((part) => part.worldbuilding)
-      .filter((text) => text.length > 0)
-      .join('\n'),
-    scriptDesign: parts
-      .map((part) => part.scriptDesign)
-      .filter((text) => text.length > 0)
-      .join('\n'),
-    subjects: [...subjects.values()],
-    items: first.items.map((item, index) => ({
-      ...item,
-      summary: parts
-        .map((part) => part.items[index]!.summary)
-        .filter((text) => text.length > 0)
-        .join('\n'),
-      text: parts
-        .map((part) => part.items[index]!.text)
-        .filter((text) => text.length > 0)
-        .join('\n'),
-    })),
-  };
-}
 
 function isSubjectTask(task: ClaimedTask): task is ClaimedSubjectTask {
   return task.action === 'subject_extract' || task.action === 'subject_fields';
@@ -98,49 +66,18 @@ export class DramaTaskRunner {
       await this.store.settle(client, task, 'failed', null, 'PROVIDER_CREDENTIAL_UNAVAILABLE');
       return;
     }
-    const output: ScriptStructure[] = [];
-    try {
-      for (const [index, input] of task.input.entries()) {
-        const result = await executeDramaPrompt(
-          this.runtime,
-          {
-            ownerId: task.ownerId,
-            snapshot: { ...task.snapshot, apiKey },
-            signal: new AbortController().signal,
-            evidence: `${task.id}:${task.requestId}:${index}`,
-            spec: structureSpec(task.action),
-            input,
-            observe: (observation) => this.store.observe(client, task, observation),
-          },
-          index === 0 && task.observations.length === 0,
-        );
-        if (result.status === 'pending') {
-          await this.store.requeueUnstarted(client, task);
-          return;
-        }
-        if (result.status !== 'succeeded') {
-          await this.store.settle(
-            client,
-            task,
-            result.status === 'unknown' ? 'unknown' : 'failed',
-            null,
-            result.status === 'cancelled' ? 'CANCELLED' : result.error,
-          );
-          return;
-        }
-        output.push(result.value);
-      }
-    } catch {
-      // Unexpected execution/observation loss cannot prove whether an outbound request ran.
-      await this.store.settle(client, task, 'unknown', null, 'EXECUTION_INTERRUPTED');
-      return;
-    }
-    const value = combine(output);
-    if (!structureFitsBudget(value)) {
-      await this.store.settle(client, task, 'failed', value, 'STRUCTURE_OUTPUT_TOO_LARGE');
-      return;
-    }
-    await this.store.settle(client, task, 'succeeded', value, null);
+    const result = await executeScriptTask(
+      task,
+      { ...task.snapshot, apiKey },
+      this.runtime,
+      (observation) => this.store.observe(client, task, observation),
+    ).catch(() => ({ state: 'unknown', error: 'EXECUTION_INTERRUPTED' }) as const);
+    if (result.state === 'pending') return this.store.requeueUnstarted(client, task);
+    if (result.state !== 'succeeded')
+      return this.store.settle(client, task, result.state, null, result.error);
+    if (task.action !== 'episode_regenerate' && !structureFitsBudget(result.output))
+      return this.store.settle(client, task, 'failed', null, 'STRUCTURE_OUTPUT_TOO_LARGE');
+    return this.store.settle(client, task, 'succeeded', result.output, null);
   }
 
   private async executeSubjects(client: DramaTaskClient, task: ClaimedSubjectTask): Promise<void> {

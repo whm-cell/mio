@@ -19,6 +19,12 @@ import type {
 } from './contracts.ts';
 import type { DramaService } from './service.ts';
 import type { ScriptImportInput } from './script-imports.ts';
+import { emptyEpisodeDetails, MAX_DRAMA_EPISODES } from './script-contracts.ts';
+import {
+  MAX_EPISODE_TEXT_BYTES,
+  MAX_STRUCTURE_SUBJECTS,
+  MAX_STRUCTURE_SUBJECT_NAME_BYTES,
+} from './structure-limits.ts';
 import type {
   AdoptionInput,
   PublishInput,
@@ -241,7 +247,10 @@ function taskInput(body: Record<string, unknown>): TaskInput {
   const duration = body.episodeDurationSeconds;
   if (
     count !== undefined &&
-    (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > 10)
+    (typeof count !== 'number' ||
+      !Number.isInteger(count) ||
+      count < 1 ||
+      count > MAX_DRAMA_EPISODES)
   )
     invalid();
   if (
@@ -262,38 +271,76 @@ function object(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 function scriptText(value: unknown): string {
-  if (typeof value === 'string' && Buffer.byteLength(value) > 256 * 1024)
+  if (typeof value === 'string' && Buffer.byteLength(value) > MAX_EPISODE_TEXT_BYTES)
     throw new RequestBodyError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'BODY_TOO_LARGE');
-  return text(value, 256 * 1024);
+  return text(value, MAX_EPISODE_TEXT_BYTES);
 }
+const structureItemFields = [
+  'title',
+  'summary',
+  'text',
+  'keyPlotPoints',
+  'characters',
+  'scenes',
+  'props',
+  'cliffhanger',
+];
+
+function structureSubjectNames(value: unknown): readonly string[] {
+  if (!Array.isArray(value) || value.length > MAX_STRUCTURE_SUBJECTS) invalid();
+  return value.map((entry) => {
+    const name = text(entry, MAX_STRUCTURE_SUBJECT_NAME_BYTES, true);
+    if (Buffer.byteLength(name) > MAX_STRUCTURE_SUBJECT_NAME_BYTES) invalid();
+    return name;
+  });
+}
+
+function keyPlotPoints(value: unknown): readonly string[] {
+  if (!Array.isArray(value) || value.length > 2) invalid();
+  return value.map((entry) => text(entry, 10, true));
+}
+
+function episodeDetails(item: Record<string, unknown>) {
+  return {
+    ...(item.keyPlotPoints === undefined
+      ? {}
+      : { keyPlotPoints: keyPlotPoints(item.keyPlotPoints) }),
+    ...(item.characters === undefined
+      ? {}
+      : { characters: structureSubjectNames(item.characters) }),
+    ...(item.scenes === undefined ? {} : { scenes: structureSubjectNames(item.scenes) }),
+    ...(item.props === undefined ? {} : { props: structureSubjectNames(item.props) }),
+    ...(item.cliffhanger === undefined ? {} : { cliffhanger: text(item.cliffhanger, 40) }),
+  };
+}
+
 function structureOperation(value: unknown): StructureOperation {
   const operation = object(value);
   const op = choice(operation.op, ['add', 'update', 'remove', 'reorder']);
   if (op === 'add') {
     keys(operation, ['op', 'item', 'index']);
     const item = object(operation.item);
-    keys(item, ['itemId', 'title', 'summary', 'text']);
+    keys(item, ['itemId', ...structureItemFields]);
     if (
       typeof operation.index !== 'number' ||
       !Number.isInteger(operation.index) ||
       operation.index < 0 ||
-      operation.index > 10
+      operation.index > MAX_DRAMA_EPISODES
     )
       invalid();
-    return {
-      op,
-      index: operation.index,
-      item: {
-        itemId: uuid(item.itemId),
-        title: text(item.title, 100, true),
-        summary: text(item.summary, 3000),
-        text: scriptText(item.text),
-      },
+    const provided = {
+      itemId: uuid(item.itemId),
+      title: text(item.title, 100, true),
+      summary: text(item.summary, 3000),
+      text: scriptText(item.text),
+      ...episodeDetails(item),
     };
+    return { op, index: operation.index, item: { ...emptyEpisodeDetails, ...provided } };
   }
   if (op === 'reorder') {
     keys(operation, ['op', 'itemIds']);
-    if (!Array.isArray(operation.itemIds) || operation.itemIds.length > 10) invalid();
+    if (!Array.isArray(operation.itemIds) || operation.itemIds.length > MAX_DRAMA_EPISODES)
+      invalid();
     return { op, itemIds: operation.itemIds.map(uuid) };
   }
   if (op === 'remove') {
@@ -302,7 +349,7 @@ function structureOperation(value: unknown): StructureOperation {
   }
   keys(operation, ['op', 'itemId', 'changes']);
   const changes = object(operation.changes);
-  keys(changes, ['title', 'summary', 'text']);
+  keys(changes, structureItemFields);
   if (Object.keys(changes).length === 0) invalid();
   return {
     op,
@@ -311,6 +358,7 @@ function structureOperation(value: unknown): StructureOperation {
       ...(changes.title === undefined ? {} : { title: text(changes.title, 100, true) }),
       ...(changes.summary === undefined ? {} : { summary: text(changes.summary, 3000) }),
       ...(changes.text === undefined ? {} : { text: scriptText(changes.text) }),
+      ...episodeDetails(changes),
     },
   };
 }
@@ -518,7 +566,7 @@ function extractSubjectsInput(body: Record<string, unknown>): SubjectExtractionI
   return {
     requestId: uuid(body.requestId),
     sourceRevision: revision(body.sourceRevision),
-    episodeIds: uuidList(body.episodeIds, 10, false),
+    episodeIds: uuidList(body.episodeIds, MAX_DRAMA_EPISODES, false),
     modelRef: text(body.modelRef, 512, true),
   };
 }

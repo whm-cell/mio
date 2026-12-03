@@ -27,6 +27,7 @@ export type ParseResult<T> =
 export interface StructuredPromptSpec<TInput, TOutput> {
   readonly templateVersion: string;
   readonly minOutputTokens?: number;
+  readonly temperature?: number;
   readonly buildInput: (input: TInput) => PromptInput;
   readonly parseAndValidate: (rawText: string, input: TInput) => ParseResult<TOutput>;
   readonly repair?: (
@@ -36,6 +37,7 @@ export interface StructuredPromptSpec<TInput, TOutput> {
   ) => {
     readonly prompt: string;
     readonly maxOutputTokens?: number;
+    readonly temperature?: number;
     readonly parse: (rawText: string) => ParseResult<TOutput>;
   };
 }
@@ -79,6 +81,7 @@ export interface PromptModelRequest {
   readonly purpose: 'structured' | 'structured-repair' | 'prompt-text';
   readonly reasoningEffort?: ChatReasoningEffort;
   readonly maxOutputTokens?: number;
+  readonly temperature?: number;
   readonly observe: (observation: ModelObservation) => Promise<void>;
 }
 

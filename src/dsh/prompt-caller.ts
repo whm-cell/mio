@@ -67,6 +67,7 @@ export const callPromptModel: PromptModelCaller = async (request) => {
       messages,
       signal,
       maxTokens: Math.min(maxTokens, request.maxOutputTokens ?? maxTokens),
+      ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
       ...(request.reasoningEffort === undefined
         ? {}
         : { reasoningEffort: ReasoningEffortId(request.reasoningEffort) }),

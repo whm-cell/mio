@@ -348,7 +348,13 @@ describe('legacy drama projection', () => {
       workflow: 'dialogue_v2',
       workspace: {
         stage: 'structured',
-        structure: { schema: 'mio.drama.structure.v1', items: [{ itemId, title: '唯一分集' }] },
+        structure: {
+          schema: 'mio.drama.structure.v1',
+          scriptDesign: '旧故事梗概',
+          worldbuilding: '旧世界设定',
+          subjects: [{ kind: 'prop', name: 'k'.repeat(101), description: '旧铜钥匙' }],
+          items: [{ itemId, title: '唯一分集', summary: '手写摘要', text: '保留正文' }],
+        },
       },
       episodes: [
         {
@@ -377,6 +383,65 @@ describe('legacy drama projection', () => {
     expect(project.episodes.map((row) => row.id)).toEqual([episodeId]);
     expect(project.shots[0]).toMatchObject({ id: shotId, episodeId });
     expect(project.subjects[0]?.episodeIds).toEqual([episodeId]);
-    expect(project.structure).toMatchObject({ publishedData: null, data: { items: [{ itemId }] } });
+    expect(project.structure).toMatchObject({
+      publishedData: null,
+      data: {
+        schema: 'mio.drama.structure.v2',
+        scriptDesign: {
+          storySynopsis: '旧故事梗概',
+          storyBackground: '',
+          worldSetting: '旧世界设定',
+          coreConflict: '',
+        },
+        subjects: [
+          { kind: 'prop', name: 'k'.repeat(101), description: '旧铜钥匙', displayRole: '' },
+        ],
+        items: [
+          {
+            itemId,
+            title: '唯一分集',
+            summary: '手写摘要',
+            text: '保留正文',
+            keyPlotPoints: [],
+            characters: [],
+            scenes: [],
+            props: [],
+            cliffhanger: '',
+          },
+        ],
+      },
+    });
   });
+
+  it.each([
+    ['四项设计每项 16 KiB', { scriptDesign: 's'.repeat(16 * 1024 + 1) }, 1, 1],
+    ['结构至少一集', {}, 0, 0],
+    ['分集最多 200 集', {}, 201, 1],
+    ['单集正文最多 256 KiB', {}, 1, 256 * 1024 + 1],
+    ['整份结构最多 8 MiB', {}, 32, 256 * 1024],
+  ] as const)(
+    'rejects imported v1 structures outside the v2 limit %s',
+    (_label, fields, count, bytes) => {
+      const input = migrationFixture();
+      const ownerId = input.user();
+      input.add('dramaProject', {
+        ...legacyDrama,
+        ownerId,
+        workflow: 'dialogue_v2',
+        workspace: {
+          stage: 'structured',
+          structure: {
+            schema: 'mio.drama.structure.v1',
+            ...fields,
+            items: Array.from({ length: count }, () => ({
+              itemId: input.id(),
+              title: '分集',
+              text: 'x'.repeat(bytes),
+            })),
+          },
+        },
+      });
+      expect(() => input.plan()).toThrow('SCRIPT_STRUCTURE_TOO_LARGE');
+    },
+  );
 });

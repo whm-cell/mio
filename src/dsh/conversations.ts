@@ -564,14 +564,15 @@ export function createDshConversationEngine(
               ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
             });
           const audioPurpose = turnContext?.purpose === 'audio';
+          const mediaPurpose = !audioPurpose && turnContext?.purpose !== 'drama-script';
           const audioTurn = turnContext?.audio;
           const inspection =
-            !audioPurpose &&
+            mediaPurpose &&
             Boolean(vision && observedBinding?.snapshot.inputModalities?.includes('image'));
           const hasGenerationTools =
-            !audioPurpose && Boolean(observedBinding && onelink && imageTools);
+            mediaPurpose && Boolean(observedBinding && onelink && imageTools);
           const hasVideoGenerationTools =
-            !audioPurpose && Boolean(observedBinding && onelink && videoTools);
+            mediaPurpose && Boolean(observedBinding && onelink && videoTools);
           const hasInspectionTool = Boolean(observedBinding && onelink && inspection);
           agentCtx.systemPrompt.section({
             name: PERSONA_PREFIX_SECTION,
@@ -608,7 +609,7 @@ export function createDshConversationEngine(
             );
             registerConversationAudioTools(agentCtx, audioTurn, audioTools);
           } else if (
-            !audioPurpose &&
+            mediaPurpose &&
             observedBinding &&
             onelink &&
             (imageTools || videoTools || inspection)

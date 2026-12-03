@@ -13,6 +13,7 @@ import * as Providers from '../../src/providers/service.ts';
 import type { ModelTransport } from '../../src/integrations/onelink/models.ts';
 import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
 import type { dramaFixture } from './fixture.ts';
+import { episodeDraft, scriptBlueprint } from './script-plan-fixture.ts';
 
 type Fixture = Awaited<ReturnType<typeof dramaFixture>>;
 const taskPath = (project: string, taskId: string) => `${project}/tasks/${taskId}`;
@@ -107,15 +108,21 @@ export async function runStoryboardMilestone(f: Fixture): Promise<void> {
     { title: '渡口', summary: '顺着纸条找到渡口。', text: '阿青来到渡口调查线索。' },
     { title: '回家', summary: '祖母听到奇遇。', text: '阿青回家向祖母讲述这一夜。' },
   ];
+  const drafts = summaries.map(({ title, text }, index) => ({
+    ...episodeDraft(index + 1),
+    title,
+    text,
+  }));
+  f.respond(JSON.stringify(scriptBlueprint));
   f.respond(
     JSON.stringify({
-      schema: 'mio.drama.structure.v1',
-      worldbuilding: '雨夜古城',
-      scriptDesign: '循线找人',
-      subjects: [{ kind: 'character', name: '阿青', description: '撑折伞的青年人' }],
-      items: summaries.map((item, index) => ({ ref: `E0${index + 1}`, ...item })),
+      episodes: drafts.map(({ text, ...outline }, index) => {
+        void text;
+        return { episodeNumber: index + 1, ...outline };
+      }),
     }),
   );
+  for (const draft of drafts) f.respond(JSON.stringify(draft));
   const confirmation = await submit(`${script}/confirm`, {
     baseRevision: written.revision,
     episodeCount: 3,

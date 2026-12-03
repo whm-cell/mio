@@ -1,3 +1,8 @@
+import {
+  emptyEpisodeDetails,
+  emptyScriptDesign,
+  structureFitsBudget,
+} from '../../../src/drama/script-contracts.ts';
 import type { LegacyDrama, LegacyStructure } from './extract-drama.ts';
 import { invalid } from './input-primitives.ts';
 import type { MigrationDrama, MigrationScriptSource } from './load-model.ts';
@@ -18,24 +23,37 @@ type Episode = MigrationDrama['episodes'][number];
 type Workspace = MigrationDrama['workspace'];
 type Structure = NonNullable<MigrationDrama['structure']>['data'];
 
+function requireStructureBudget(value: Structure, anchor: string): Structure {
+  if (value !== null && !structureFitsBudget(value))
+    return invalid(anchor, 'SCRIPT_STRUCTURE_TOO_LARGE');
+  return value;
+}
+
 function normalizedStructure(shape: LegacyStructure | null, anchor: string): Structure {
   if (shape === null) return null;
   unique(shape.items, (item) => item.itemId, anchor);
   return {
-    ...shape,
+    schema: 'mio.drama.structure.v2',
+    scriptDesign: {
+      ...emptyScriptDesign,
+      storySynopsis: shape.scriptDesign,
+      worldSetting: shape.worldbuilding,
+    },
+    subjects: shape.subjects.map((subject) => ({ ...subject, displayRole: '' })),
     items: shape.items.map((item) => ({
       ...item,
+      ...emptyEpisodeDetails,
       itemId: nativeId('structure-item', item.itemId),
     })),
   };
 }
 function asStructure(episodes: readonly Episode[]): NonNullable<Structure> {
   return {
-    schema: 'mio.drama.structure.v1',
-    worldbuilding: '',
-    scriptDesign: '',
+    schema: 'mio.drama.structure.v2',
+    scriptDesign: emptyScriptDesign,
     subjects: [],
     items: episodes.map((episode) => ({
+      ...emptyEpisodeDetails,
       itemId: episode.itemId!,
       title: episode.title,
       summary: episode.summary,
@@ -127,7 +145,7 @@ function scriptRevisions(
         source: row.source === 'chat' ? ('dialogue' as const) : row.source,
         text: row.text,
         stage: row.stage,
-        structure: normalizedStructure(row.structure, row.id),
+        structure: requireStructureBudget(normalizedStructure(row.structure, row.id), row.id),
         restoredFrom:
           row.restoredFrom === null ? null : nativeId('script-revision', row.restoredFrom),
         createdAt: requiredTime(row.createdAt, row.id),
@@ -257,8 +275,9 @@ export function transformScript(
         ? null
         : {
             revision,
-            data,
-            publishedData: published,
+            data: requireStructureBudget(data, project.id),
+            publishedData:
+              published === data ? data : requireStructureBudget(published, project.id),
             publishedRevision: published === null ? null : (source?.publishedRevision ?? revision),
           },
     scriptSources: scriptSources(project, projectId, episodeMap, media, evidence),

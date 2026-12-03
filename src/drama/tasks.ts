@@ -10,7 +10,8 @@ import { assertTemplateVersion } from '../prompts/contracts.ts';
 import { DramaError } from './contracts.ts';
 import { checkRevision } from './database.ts';
 import type { ScriptWorkspace } from './script-workspace.ts';
-import { editable } from './script-workspace.ts';
+import { editable, normalizeStoredStructure } from './script-workspace.ts';
+import type { StoredStructure } from './script-workspace.ts';
 import type {
   FrozenChat,
   ScriptStructure,
@@ -18,17 +19,17 @@ import type {
   TaskInput,
   TaskRow,
 } from './script-contracts.ts';
-import { structureSpec } from './structure-spec.ts';
-import { planStructure } from './task-plan.ts';
+import { planStructure, requireScriptTaskBudget, scriptTaskTemplate } from './task-plan.ts';
 import { structureFitsBudget } from './structure-limits.ts';
-import type { AnyDramaTask, SubjectTaskRow } from './subject-contracts.ts';
+import type { SubjectImageTaskRow, SubjectTaskRow } from './subject-contracts.ts';
 import type { ShotMediaTaskRow } from './shot-media-contracts.ts';
 import type { ShotMediaEditTaskRow } from './shot-media-contracts.ts';
 import type { ShotVideoTaskRow } from './shot-video-contracts.ts';
 import { STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST } from './storyboard-task-contracts.ts';
 import type { StoryboardTaskRow } from './storyboard-task-contracts.ts';
 
-export const taskColumns = `id,owner_id AS "ownerId",project_id AS "projectId",request_id AS "requestId",base_revision AS "baseRevision",action,item_id AS "itemId",state,model_ref AS "modelRef",template_version AS "templateVersion",snapshot,input,output,observations,error_code AS "errorCode",settled_revision AS "settledRevision"`;
+const taskViewColumns = `id,owner_id AS "ownerId",project_id AS "projectId",request_id AS "requestId",base_revision AS "baseRevision",action,item_id AS "itemId",state,model_ref AS "modelRef",template_version AS "templateVersion",output,observations,error_code AS "errorCode",settled_revision AS "settledRevision"`;
+export const taskColumns = `${taskViewColumns},snapshot,input`;
 export const structuredTaskPredicate = `action IN
   ('script_confirm','script_resplit','episode_regenerate','subject_extract','subject_fields','storyboard_generate','storyboard_rework')`;
 export type DramaProviders = Pick<
@@ -38,8 +39,24 @@ export type DramaProviders = Pick<
 export type ClaimedTask = (TaskRow | SubjectTaskRow | StoryboardTaskRow) & {
   readonly credential: AccountCredentialSnapshot;
 };
-type TaskViewRow =
-  AnyDramaTask | StoryboardTaskRow | ShotMediaTaskRow | ShotMediaEditTaskRow | ShotVideoTaskRow;
+type StoredTaskRow = Omit<TaskRow, 'output'> & { readonly output: StoredStructure | null };
+type FullTaskViewRow =
+  | StoredTaskRow
+  | SubjectTaskRow
+  | SubjectImageTaskRow
+  | StoryboardTaskRow
+  | ShotMediaTaskRow
+  | ShotMediaEditTaskRow
+  | ShotVideoTaskRow;
+
+type PublicColumns<Row> = Row extends unknown ? Omit<Row, 'snapshot' | 'input'> : never;
+type TaskViewRow = PublicColumns<FullTaskViewRow>;
+
+function isScriptAction(action: TaskViewRow['action']): action is TaskAction {
+  return (
+    action === 'script_confirm' || action === 'script_resplit' || action === 'episode_regenerate'
+  );
+}
 
 export async function freezeDramaChat(
   providers: DramaProviders,
@@ -90,7 +107,11 @@ export function taskView(row: TaskViewRow) {
               candidateIds,
               errorCode,
             }))
-          : row.output,
+          : row.action === 'script_confirm' ||
+              row.action === 'script_resplit' ||
+              row.action === 'episode_regenerate'
+            ? normalizeStoredStructure(row.output)
+            : row.output,
     observations: row.observations,
     errorCode: row.errorCode,
     settledRevision: row.settledRevision,
@@ -124,52 +145,25 @@ export class DramaTaskStore {
       );
       if (response !== undefined) return { response };
       const project = await db.project(client, actor.userId, projectId, 'active');
-      const workspace = await db.workspace(client, projectId);
+      const workspace = await this.workspace.taskSource(client, projectId);
       checkRevision(workspace.revision, input.baseRevision);
       editable(workspace);
-      const { rows } = await client.query<{ data: ScriptStructure | null }>(
-        'SELECT data FROM mio_drama_structures WHERE project_id=$1',
-        [projectId],
-      );
-      return { project, workspace, current: rows[0]?.data ?? null };
+      return { project, workspace };
     });
     if (source.response !== undefined) return source.response;
 
-    const { current, project, workspace } = source;
-    const hasFullScript = workspace.text.trim().length !== 0;
-    if (action !== 'script_confirm' && current === null)
-      throw new DramaError(
-        HTTP_STATUS.CONFLICT,
-        hasFullScript ? 'STRUCTURE_REQUIRED' : 'SCRIPT_REQUIRED',
-      );
-    const item = current?.items.find((value) => value.itemId === itemId);
-    if (action === 'episode_regenerate' && item === undefined)
-      throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STRUCTURE_ITEM_NOT_FOUND');
-    const text =
-      item?.text ??
-      (action === 'script_resplit' && !hasFullScript
-        ? current!.items.map((episode) => episode.text).join('\n\n')
-        : workspace.text);
-    if (text.trim().length === 0) throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_REQUIRED');
-
-    const { snapshot, credential } = await freezeDramaChat(providers, actor, input.modelRef);
+    const { project, workspace } = source;
     const plan = planStructure({
       action,
       request: input,
-      snapshot,
-      text,
-      context: JSON.stringify({
-        visualStyle: project.visualStyle,
-        creationMode: project.creationMode,
-        aspectRatio: project.aspectRatio,
-        worldbuilding: current?.worldbuilding ?? '',
-        scriptDesign: current?.scriptDesign ?? '',
-        subjects: current?.subjects ?? [],
-      }),
+      text: workspace.text,
+      project,
       itemId,
-      previousIds: current?.items.map((value) => value.itemId) ?? [],
+      current: workspace.current,
     });
-    const template = structureSpec(action).templateVersion;
+    const { snapshot, credential } = await freezeDramaChat(providers, actor, input.modelRef);
+    requireScriptTaskBudget(plan, snapshot);
+    const template = scriptTaskTemplate(action);
     assertTemplateVersion(template);
     const parameters = [
       actor.userId,
@@ -182,7 +176,7 @@ export class DramaTaskStore {
       template,
       JSON.stringify(snapshot),
       JSON.stringify(credential),
-      JSON.stringify(plan),
+      JSON.stringify(plan.input),
     ];
 
     return db.write(actor.userId, (client) =>
@@ -195,9 +189,9 @@ export class DramaTaskStore {
           true,
         );
         checkRevision(locked.projectRevision, project.revision);
-        const { rows } = await client.query<TaskRow>(
+        const { rows } = await client.query<PublicColumns<TaskRow>>(
           `INSERT INTO mio_drama_tasks(owner_id,project_id,request_id,base_revision,action,item_id,model_ref,template_version,snapshot,credential_snapshot,input)
-          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING ${taskColumns}`,
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING ${taskViewColumns}`,
           parameters,
         );
         return taskView(rows[0]!);
@@ -209,15 +203,17 @@ export class DramaTaskStore {
     const { db } = this.workspace;
     await db.project(db.pool, ownerId, projectId);
     const row = (
-      await db.pool.query<TaskViewRow>(
-        `SELECT ${taskColumns} FROM mio_drama_tasks WHERE owner_id=$1 AND project_id=$2 AND id=$3`,
+      await db.pool.query<TaskViewRow & { readonly reworkMode: string | null }>(
+        `SELECT ${taskViewColumns},
+          CASE WHEN action='storyboard_rework' THEN input->>'mode' END AS "reworkMode"
+         FROM mio_drama_tasks WHERE owner_id=$1 AND project_id=$2 AND id=$3`,
         [ownerId, projectId, taskId],
       )
     ).rows[0];
     if (!row) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'DRAMA_TASK_NOT_FOUND');
     if (
       row.action === 'storyboard_rework' &&
-      row.input.mode === 'execute' &&
+      row.reworkMode === 'execute' &&
       row.errorCode === STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST
     ) {
       throw new DramaError(HTTP_STATUS.CONFLICT, STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST);
@@ -263,20 +259,16 @@ export class DramaTaskStore {
         if (project.status === 'archived' || workspace.revision !== task.baseRevision)
           finalState = 'conflicted';
         else {
-          const current =
-            task.action === 'episode_regenerate'
-              ? await this.workspace.requireStructure(client, task.projectId)
-              : null;
           const structure =
-            current === null
-              ? output
-              : {
-                  ...current.data,
-                  items: current.data.items.map((item) =>
+            task.action === 'episode_regenerate'
+              ? {
+                  ...task.input.structure,
+                  items: task.input.structure.items.map((item) =>
                     item.itemId === task.itemId ? output.items[0]! : item,
                   ),
-                };
-          if (current !== null && !structureFitsBudget(structure)) {
+                }
+              : output;
+          if (task.action === 'episode_regenerate' && !structureFitsBudget(structure)) {
             finalState = 'failed';
             finalError = 'STRUCTURE_OUTPUT_TOO_LARGE';
           } else {
@@ -327,6 +319,13 @@ export class DramaTaskStore {
       if (project.status === 'archived') {
         await writer.query(
           `UPDATE mio_drama_tasks SET state='failed',error_code='PROJECT_ARCHIVED' WHERE id=$1`,
+          [id],
+        );
+        return null;
+      }
+      if (isScriptAction(row.action) && row.templateVersion !== scriptTaskTemplate(row.action)) {
+        await writer.query(
+          `UPDATE mio_drama_tasks SET state='failed',error_code='SCRIPT_TASK_TEMPLATE_UNSUPPORTED' WHERE id=$1`,
           [id],
         );
         return null;

@@ -37,6 +37,9 @@ CREATE TABLE IF NOT EXISTS mio_drama_subject_references (
   PRIMARY KEY(subject_id,asset_id), UNIQUE(subject_id,position),
   FOREIGN KEY(owner_id,project_id,subject_id) REFERENCES mio_drama_subjects(owner_id,project_id,id) ON DELETE CASCADE
 );
+CREATE INDEX IF NOT EXISTS mio_drama_episode_subjects_owner_project ON mio_drama_episode_subjects(owner_id,project_id);
+CREATE INDEX IF NOT EXISTS mio_drama_subject_candidates_owner_asset ON mio_drama_subject_candidates(owner_id,asset_id);
+CREATE INDEX IF NOT EXISTS mio_drama_subject_references_owner_asset ON mio_drama_subject_references(owner_id,asset_id);
 CREATE UNIQUE INDEX IF NOT EXISTS mio_drama_subject_reference_primary ON mio_drama_subject_references(subject_id) WHERE is_primary;
 ALTER TABLE mio_drama_subjects DROP CONSTRAINT IF EXISTS mio_drama_subject_primary;
 ALTER TABLE mio_drama_subjects ADD CONSTRAINT mio_drama_subject_primary

@@ -2,10 +2,14 @@ import type { PoolClient } from 'pg';
 import { createId } from '@mio/foundation/identifiers';
 import type { ProjectCreate, ProjectPatch, ProjectQuery, ProjectRow } from './contracts.ts';
 import type { DramaDatabase } from './database.ts';
-import { checkRevision, projectColumns, episodeColumns } from './database.ts';
+import { checkRevision, projectColumns } from './database.ts';
 import type { EpisodeRow } from './contracts.ts';
 import { syncDramaReferences } from './references.ts';
 import type { SubjectKind } from './subject-contracts.ts';
+
+// PostgreSQL's default btrim only removes spaces; overview uses JavaScript trim semantics.
+const scriptWhitespace =
+  ' \t\n\v\f\r\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF';
 
 export class ProjectStore {
   private readonly db: DramaDatabase;
@@ -122,10 +126,18 @@ export class ProjectStore {
   overview(ownerId: string, id: string) {
     return this.db.read(async (client) => {
       const project = await this.db.project(client, ownerId, id);
-      const workspace = await this.db.workspace(client, id);
-      const episodes = await client.query<EpisodeRow>(
-        `SELECT ${episodeColumns} FROM mio_drama_episodes WHERE project_id=$1 ORDER BY episode_number,id`,
-        [id],
+      const { stage, revision, hasText } = (
+        await client.query<{ stage: string; revision: number; hasText: boolean }>(
+          `SELECT stage,revision,btrim(text,$2)<>'' AS "hasText"
+           FROM mio_drama_script_workspaces WHERE project_id=$1`,
+          [id, scriptWhitespace],
+        )
+      ).rows[0]!;
+      const episodes = await client.query<Omit<EpisodeRow, 'text'> & { hasScript: boolean }>(
+        `SELECT id,project_id AS "projectId",episode_number AS "episodeNumber",title,summary,
+          item_id AS "itemId",status,revision,btrim(text,$2)<>'' AS "hasScript"
+         FROM mio_drama_episodes WHERE project_id=$1 ORDER BY episode_number,id`,
+        [id, scriptWhitespace],
       );
       const subjectRows = await client.query<{
         id: string;
@@ -153,8 +165,8 @@ export class ProjectStore {
           JOIN mio_drama_shots s ON s.set_id=v.id
           LEFT JOIN mio_drama_shot_candidates i ON i.id=s.final_image_candidate_id
           LEFT JOIN mio_drama_shot_candidates o ON o.id=s.final_video_candidate_id
-        WHERE v.project_id=$1 AND v.is_current ORDER BY e.episode_number,s.sort_order`,
-        [id],
+        WHERE v.owner_id=$1 AND e.project_id=$2 AND v.project_id=$2 AND v.is_current ORDER BY e.episode_number,s.sort_order`,
+        [ownerId, id],
       );
       const audio = await client.query<{
         clipId: string;
@@ -168,8 +180,8 @@ export class ProjectStore {
           s.id AS "shotId",a.dialogue_index AS "dialogueIndex",a.duration_ms AS "durationMs"
         FROM mio_drama_storyboard_sets v JOIN mio_drama_episodes e ON e.id=v.episode_id
           JOIN mio_drama_shots s ON s.set_id=v.id JOIN mio_drama_shot_audio_clips a ON a.shot_id=s.id
-        WHERE v.project_id=$1 AND v.is_current ORDER BY e.episode_number,s.sort_order,a.dialogue_index,a.id`,
-        [id],
+        WHERE v.owner_id=$1 AND e.project_id=$2 AND v.project_id=$2 AND v.is_current ORDER BY e.episode_number,s.sort_order,a.dialogue_index,a.id`,
+        [ownerId, id],
       );
       const films = await client.query<{
         renderId: string;
@@ -198,15 +210,8 @@ export class ProjectStore {
       }
       return {
         project,
-        script: {
-          stage: workspace.stage,
-          revision: workspace.revision,
-          hasText: workspace.text.trim().length > 0,
-        },
-        episodes: episodes.rows.map(({ text, ...episode }) => ({
-          ...episode,
-          hasScript: text.trim().length > 0,
-        })),
+        script: { stage, revision, hasText },
+        episodes: episodes.rows,
         progress: {
           episodes: episodes.rows.length,
           scripted: episodes.rows.filter((episode) => episode.status !== 'draft').length,

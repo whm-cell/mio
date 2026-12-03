@@ -286,3 +286,145 @@ it('drains an admitted write before closing its pool and rejects admission after
     await Promise.allSettled([saved, service.close()]);
   }
 });
+
+it('migrates both old polling index definitions and retains the corrected indexes on repeat application', async () => {
+  const f = await schemaFixture();
+  const polling = [
+    'mio_drama_tasks_image_observation',
+    'mio_drama_tasks_video_recovery',
+    'mio_drama_tasks_media_edit_unknown',
+    'mio_drama_exports_unknown_episode',
+  ];
+  const readIndexes = async (names: readonly string[]) =>
+    (
+      await f.pool.query<{
+        oid: string;
+        name: string;
+        table: string;
+        columns: string[];
+        predicate: string | null;
+      }>(
+        `SELECT i.indexrelid::text AS oid, idx.relname AS name, tab.relname AS "table",
+      ARRAY(SELECT pg_get_indexdef(i.indexrelid,n,false) FROM generate_series(1,i.indnkeyatts) n) AS columns,
+      pg_get_expr(i.indpred,i.indrelid) AS predicate
+     FROM pg_index i JOIN pg_class idx ON idx.oid=i.indexrelid
+       JOIN pg_class tab ON tab.oid=i.indrelid JOIN pg_namespace ns ON ns.oid=tab.relnamespace
+     WHERE ns.nspname=current_schema() AND idx.relname=ANY($1::text[]) ORDER BY idx.relname`,
+        [names],
+      )
+    ).rows;
+  await f.pool.query(dramaSchemaSQL);
+  const fresh = await readIndexes(polling);
+  const image = fresh.find(({ name }) => name === polling[0])!;
+  const video = fresh.find(({ name }) => name === polling[1])!;
+  const edit = fresh.find(({ name }) => name === polling[2])!;
+  const orphan = fresh.find(({ name }) => name === polling[3])!;
+  expect(image.columns).toEqual(['action', 'created_at', 'id']);
+  expect(video.columns).toEqual(['created_at', 'id']);
+  expect(video.predicate).toMatch(/state = 'unknown'/);
+  expect(video.predicate).toMatch(/state = ANY.*'failed'.*'conflicted'.*recovery/);
+  expect(edit.predicate).toMatch(/shot_frame.*shot_video_trim.*'unknown'/);
+  expect(orphan.columns).toEqual(['owner_id', 'project_id', 'episode_id']);
+  expect(orphan.predicate).toMatch(/'unknown'/);
+
+  await f.pool.query(dramaSchemaSQL);
+  expect(await readIndexes(polling)).toEqual(fresh);
+
+  await f.pool.query(`DROP INDEX mio_drama_tasks_image_observation;
+    CREATE INDEX mio_drama_tasks_image_observation ON mio_drama_tasks(created_at,id)
+      WHERE ${image.predicate};
+    DROP INDEX mio_drama_tasks_video_recovery;
+    CREATE INDEX mio_drama_tasks_video_recovery ON mio_drama_tasks(created_at,id)
+      WHERE action='shot_video' AND state IN ('failed','conflicted') AND output @? '$[*].recovery';`);
+  const legacy = await readIndexes(polling);
+  expect(legacy.find(({ name }) => name === polling[0])!.columns).toEqual(['created_at', 'id']);
+  expect(legacy.find(({ name }) => name === polling[1])!.predicate).not.toContain('unknown');
+  await f.pool.query(dramaSchemaSQL);
+  const upgraded = await readIndexes(polling);
+  expect(upgraded).toEqual(fresh.map((index) => ({ ...index, oid: expect.any(String) })));
+  for (const name of polling.slice(0, 2)) {
+    expect(upgraded.find((row) => row.name === name)!.oid).not.toBe(
+      legacy.find((row) => row.name === name)!.oid,
+    );
+  }
+  await f.pool.query(dramaSchemaSQL);
+  expect(await readIndexes(polling)).toEqual(upgraded);
+
+  const cleanup = [
+    ['mio_drama_tasks', 'mio_drama_tasks_owner_project', 'project_id'],
+    ['mio_drama_script_revisions', 'mio_drama_script_revisions_owner_project', 'project_id'],
+    ['mio_drama_structures', 'mio_drama_structures_owner_project', 'project_id'],
+    ['mio_drama_operations', 'mio_drama_operations_owner_source', 'source_project_id'],
+    ['mio_drama_episode_subjects', 'mio_drama_episode_subjects_owner_project', 'project_id'],
+    ['mio_drama_subject_candidates', 'mio_drama_subject_candidates_owner_asset', 'asset_id'],
+    ['mio_drama_subject_references', 'mio_drama_subject_references_owner_asset', 'asset_id'],
+    ['mio_drama_script_workspaces', 'mio_drama_script_workspaces_owner_project', 'project_id'],
+    ['mio_drama_composition_renders', 'mio_drama_composition_renders_owner_project', 'project_id'],
+    ['mio_drama_exports', 'mio_drama_exports_owner_project', 'project_id'],
+  ].map(([table, name, column]) => ({
+    table,
+    name,
+    columns: ['owner_id', column],
+    predicate: null,
+  }));
+  const actual = await readIndexes(cleanup.map(({ name }) => name!));
+  expect(actual).toHaveLength(10);
+  expect(actual).toEqual(
+    expect.arrayContaining(cleanup.map((index) => expect.objectContaining(index))),
+  );
+});
+
+it('keeps each closed project until its orphaned exports are removed in batches of at most 100', async () => {
+  const f = await schemaFixture();
+  await f.pool.query(dramaSchemaSQL);
+  const owner = randomUUID(),
+    other = randomUUID();
+  for (const [userId, count] of [
+    [owner, 205],
+    [other, 2],
+  ] as const) {
+    const {
+      rows: [project],
+    } = await f.pool.query<{ id: string }>(
+      `INSERT INTO mio_drama_projects
+      (owner_id,name,aspect_ratio,creation_mode,visual_style,language)
+      VALUES($1,'保留原导出','16:9','dialogue','水墨','zh-CN') RETURNING id`,
+      [userId],
+    );
+    const {
+      rows: [episode],
+    } = await f.pool.query<{ id: string }>(
+      `INSERT INTO mio_drama_episodes
+      (owner_id,project_id,episode_number,title) VALUES($1,$2,1,'原分集') RETURNING id`,
+      [userId, project!.id],
+    );
+    await f.pool.query(
+      `INSERT INTO mio_drama_exports
+      (id,owner_id,project_id,episode_id,source,request_id,snapshot,state)
+      SELECT gen_random_uuid(),$1,$2,$3,'storyboard',gen_random_uuid(),'{}','unknown'
+      FROM generate_series(1,$4::integer)`,
+      [userId, project!.id, episode!.id, count],
+    );
+    await f.pool.query('DELETE FROM mio_drama_episodes WHERE id=$1', [episode!.id]);
+  }
+  const account = new AccountDomainStore(f.pool);
+  await account.closeAccount(owner, new Date());
+  const count = async (id: string) =>
+    (
+      await f.pool.query(
+        `SELECT
+      (SELECT count(*)::integer FROM mio_drama_exports WHERE owner_id=$1) AS exports,
+      (SELECT count(*)::integer FROM mio_drama_projects WHERE owner_id=$1) AS projects`,
+        [id],
+      )
+    ).rows[0];
+  for (const remaining of [105, 5, 0]) {
+    const projects = remaining === 0 ? 0 : 1;
+    expect(await deleteDramaAccount(account, owner)).toEqual({
+      done: remaining === 0,
+      remaining: remaining + projects,
+    });
+    expect(await count(owner)).toEqual({ exports: remaining, projects });
+    expect(await count(other)).toEqual({ exports: 2, projects: 1 });
+  }
+});

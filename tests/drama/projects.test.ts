@@ -661,3 +661,39 @@ it('installs read-only-checked closure triggers on every new table and real DELE
     ).rows[0]!.count,
   ).not.toBe('0');
 });
+
+it('projects only script presence for overview using the same trim semantics as saved scripts', async () => {
+  const p = await project();
+  const ep = await episode(p.id);
+  for (const text of [
+    '\n\r\t\v\f ',
+    '\u00A0\u1680\u2007\u2028\u2029\u202F\u205F\u3000\uFEFF',
+    '\u0085',
+    '\t正文\n',
+  ]) {
+    await f.pool.query('UPDATE mio_drama_script_workspaces SET text=$2 WHERE project_id=$1', [
+      p.id,
+      text,
+    ]);
+    await f.pool.query('UPDATE mio_drama_episodes SET text=$2 WHERE id=$1', [ep.id, text]);
+    const result = await json<{
+      script: { stage: string; revision: number; hasText: boolean };
+      episodes: Array<Omit<EpisodeRow, 'text'> & { hasScript: boolean }>;
+    }>(await call('/api/v1/drama-projects/' + p.id + '/overview'));
+    const hasText = text.trim().length > 0;
+    expect(result.script).toEqual({ stage: 'draft', revision: 1, hasText });
+    expect(result.episodes).toEqual([
+      {
+        id: ep.id,
+        projectId: p.id,
+        episodeNumber: 1,
+        title: ep.title,
+        summary: '',
+        itemId: null,
+        status: 'draft',
+        revision: 1,
+        hasScript: hasText,
+      },
+    ]);
+  }
+});

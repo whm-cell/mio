@@ -32,6 +32,23 @@ export function jianyingZipLayout(
   return { directoryStart, directorySize, total };
 }
 
+const ORIGINAL_READ_CONCURRENCY = 4;
+
+/** Complete each bounded batch before handing its bytes off in archive order. */
+export async function* readArchiveInOrder<Item, Value>(
+  items: readonly Item[],
+  read: (item: Item) => Value | Promise<Value>,
+) {
+  for (let start = 0; start < items.length; start += ORIGINAL_READ_CONCURRENCY) {
+    const batch = items.slice(start, start + ORIGINAL_READ_CONCURRENCY);
+    const results = await Promise.allSettled(batch.map(async (item) => read(item)));
+    for (const [index, result] of results.entries()) {
+      if (result.status === 'rejected') throw result.reason;
+      yield [batch[index]!, result.value] as const;
+    }
+  }
+}
+
 /** STORE keeps the encoded originals intact and bounds the final allocation exactly. */
 export async function writeJianyingZip(
   files: readonly JianyingZipFile[],
@@ -41,9 +58,8 @@ export async function writeJianyingZip(
   const archive = Buffer.alloc(total);
   let local = 0;
   let directory = directoryStart;
-  for (const { path, sizeBytes, read } of files) {
+  for await (const [{ path, sizeBytes }, data] of readArchiveInOrder(files, ({ read }) => read())) {
     const name = Buffer.from(path);
-    const data = await read();
     if (data.byteLength !== sizeBytes)
       throw new DramaError(HTTP_STATUS.CONFLICT, 'JIANYING_ASSET_UNAVAILABLE');
     const checksum = crc32(data);

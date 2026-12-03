@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS mio_drama_composition_renders (
 CREATE INDEX IF NOT EXISTS mio_drama_renders_episode ON mio_drama_composition_renders(owner_id,episode_id,created_at,id);
 CREATE INDEX IF NOT EXISTS mio_drama_renders_project ON mio_drama_composition_renders(owner_id,project_id,completed_at DESC,id DESC)
   WHERE state='succeeded';
+CREATE INDEX IF NOT EXISTS mio_drama_composition_renders_owner_project ON mio_drama_composition_renders(owner_id,project_id);
 CREATE INDEX IF NOT EXISTS mio_drama_renders_pending ON mio_drama_composition_renders(created_at,id)
   WHERE state IN ('pending','running','unknown');
 
@@ -40,6 +41,9 @@ CREATE TABLE IF NOT EXISTS mio_drama_exports (
   FOREIGN KEY(owner_id,output_asset_id) REFERENCES mio_assets(owner_id,id) DEFERRABLE INITIALLY DEFERRED
 );
 CREATE INDEX IF NOT EXISTS mio_drama_exports_episode ON mio_drama_exports(owner_id,episode_id,created_at,id);
+CREATE INDEX IF NOT EXISTS mio_drama_exports_owner_project ON mio_drama_exports(owner_id,project_id);
+CREATE INDEX IF NOT EXISTS mio_drama_exports_unknown_episode ON mio_drama_exports(owner_id,project_id,episode_id)
+  WHERE state='unknown';
 CREATE INDEX IF NOT EXISTS mio_drama_exports_pending ON mio_drama_exports(next_attempt_at,created_at,id)
   WHERE state IN ('pending','running','unknown');`;
 

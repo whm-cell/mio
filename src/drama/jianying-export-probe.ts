@@ -42,7 +42,9 @@ export async function prepareExportMedia(
   ownerId: string,
   exportId: string,
   assets: readonly JianyingAsset[],
+  signal: AbortSignal,
 ): Promise<JianyingAsset[] | null> {
+  signal.throwIfAborted();
   const timed = assets.filter((asset) => !asset.contentType.toLowerCase().startsWith('image/'));
   if (timed.length === 0) return [...assets];
   if (!media) throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_UNAVAILABLE');
@@ -64,6 +66,7 @@ export async function prepareExportMedia(
   let submitted = 0;
   const verified = new Map<string, JianyingAsset>();
   for (const asset of timed) {
+    signal.throwIfAborted();
     const result = results.get(asset.assetId)!;
     if (result.probe && result.etag) {
       verified.set(asset.assetId, assetMetadata(asset, result.probe, result.etag));
@@ -83,6 +86,7 @@ export async function prepareExportMedia(
           { output: null },
         );
       } catch (error) {
+        signal.throwIfAborted();
         if (!(error instanceof HttpError) || !retryableAdmission(error)) throw error;
         // An unavailable lookup leaves the export observing its original probe IDs.
         const job = await media.findForBusiness(actor, requestId).catch((failure: unknown) => {

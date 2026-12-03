@@ -1,3 +1,4 @@
+import type { DramaTaskClient } from './media-task-lock.ts';
 import type { StructuredPromptSpec } from '../prompts/contracts.ts';
 import type { PromptRuntime } from '../prompts/runner.ts';
 import type { AccountCredentialSnapshot } from '../providers/contracts.ts';
@@ -21,6 +22,7 @@ type TaskFailure = { readonly state: 'failed' | 'unknown'; readonly error: strin
 type ChunkResult<T> = TaskFailure | { readonly state: 'succeeded'; readonly output: readonly T[] };
 
 async function runChunks<TInput, TOutput>(
+  client: DramaTaskClient,
   task: ClaimedStoryboardTask,
   runtime: PromptRuntime,
   store: DramaTaskStore,
@@ -39,7 +41,7 @@ async function runChunks<TInput, TOutput>(
       evidence: `${task.id}:${task.requestId}:${output.length}`,
       spec,
       input,
-      observe: (observation) => store.observe(task, observation),
+      observe: (observation) => store.observe(client, task, observation),
     });
     if (result.status === 'unknown') return { state: 'unknown', error: result.error };
     if (result.status === 'cancelled') return { state: 'failed', error: 'CANCELLED' };
@@ -82,6 +84,7 @@ function combineRework(parts: readonly StoryboardReworkResult[]): StoryboardRewo
 }
 
 async function runPlan(
+  client: DramaTaskClient,
   task: ClaimedStoryboardTask,
   runtime: PromptRuntime,
   store: DramaTaskStore,
@@ -89,6 +92,7 @@ async function runPlan(
 ): Promise<TaskFailure | { readonly state: 'succeeded'; readonly output: StoryboardTaskOutput }> {
   if (task.action === 'storyboard_generate') {
     const result = await runChunks(
+      client,
       task,
       runtime,
       store,
@@ -101,6 +105,7 @@ async function runPlan(
     return { state: 'succeeded', output: { shots } };
   }
   const result = await runChunks(
+    client,
     task,
     runtime,
     store,
@@ -117,6 +122,7 @@ async function runPlan(
 }
 
 export async function executeStoryboardTask(
+  client: DramaTaskClient,
   task: ClaimedStoryboardTask,
   runtime: PromptRuntime,
   providers: DramaProviders,
@@ -127,16 +133,16 @@ export async function executeStoryboardTask(
   try {
     apiKey = providers.openAccountSnapshot(task.ownerId, task.credential);
   } catch {
-    await storyboards.settle(task, 'failed', null, 'PROVIDER_CREDENTIAL_UNAVAILABLE');
+    await storyboards.settle(client, task, 'failed', null, 'PROVIDER_CREDENTIAL_UNAVAILABLE');
     return;
   }
-  const result = await runPlan(task, runtime, store, apiKey).catch((): TaskFailure => ({
+  const result = await runPlan(client, task, runtime, store, apiKey).catch((): TaskFailure => ({
     state: 'unknown',
     error: 'EXECUTION_INTERRUPTED',
   }));
   if (result.state !== 'succeeded') {
-    await storyboards.settle(task, result.state, null, result.error);
+    await storyboards.settle(client, task, result.state, null, result.error);
     return;
   }
-  await storyboards.settle(task, 'succeeded', result.output, null);
+  await storyboards.settle(client, task, 'succeeded', result.output, null);
 }

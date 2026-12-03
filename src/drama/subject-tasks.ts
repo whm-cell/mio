@@ -4,11 +4,11 @@ import type { AccountCredentialSnapshot, ProviderPrincipal } from '../providers/
 import type { PoolClient } from 'pg';
 import { estimateTokens } from '../prompts/budget.ts';
 import { DramaError } from './contracts.ts';
-import { checkRevision, episodeColumns } from './database.ts';
+import { checkRevision } from './database.ts';
 import type { EpisodeRow } from './contracts.ts';
 import type { FrozenChat } from './script-contracts.ts';
 import type { DramaProviders } from './tasks.ts';
-import { taskColumns, taskView } from './tasks.ts';
+import { freezeDramaChat, taskColumns, taskView } from './tasks.ts';
 import type { SubjectStore } from './subjects.ts';
 import { insertSubject, subjectColumns } from './subjects.ts';
 import { subjectSpec } from './subject-spec.ts';
@@ -22,13 +22,42 @@ import type {
   SubjectTaskRow,
 } from './subject-contracts.ts';
 
+type RevisionRow = { id: string; revision: number };
+type SubjectEpisode = Pick<
+  EpisodeRow,
+  'id' | 'revision' | 'episodeNumber' | 'title' | 'text' | 'status'
+>;
+
+function episodeSelection(extract: boolean) {
+  return extract
+    ? 'id=ANY($2::uuid[])'
+    : 'id IN (SELECT episode_id FROM mio_drama_episode_subjects WHERE subject_id=$2)';
+}
+
+function subjectRevisions(client: PoolClient, projectId: string) {
+  return client.query<RevisionRow>(
+    'SELECT id,revision FROM mio_drama_subjects WHERE project_id=$1 ORDER BY id',
+    [projectId],
+  );
+}
+
+function sameRevisions(current: readonly RevisionRow[], frozen: readonly RevisionRow[]) {
+  return (
+    current.length === frozen.length &&
+    frozen.every(
+      ({ id, revision }, index) =>
+        current[index]?.id === id && current[index]?.revision === revision,
+    )
+  );
+}
+
 export class SubjectTaskStore {
   readonly subjects: SubjectStore;
   constructor(subjects: SubjectStore) {
     this.subjects = subjects;
   }
 
-  create(
+  async create(
     actor: ProviderPrincipal,
     id: string,
     action: 'subject_extract' | 'subject_fields',
@@ -36,131 +65,186 @@ export class SubjectTaskStore {
     providers: DramaProviders,
   ) {
     const { db } = this.subjects;
-    return db.write(actor.userId, (client) =>
-      db.replay(client, actor.userId, `${action}:${id}`, input.requestId, input, async () => {
-        const loaded =
-          action === 'subject_fields'
-            ? await this.subjects.snapshot(client, actor.userId, id, true)
-            : null;
-        const subject = loaded?.subject ?? null;
-        const projectId = subject?.projectId ?? id;
-        const project =
-          loaded?.project ?? (await db.project(client, actor.userId, projectId, true));
-        const workspace = await db.workspace(client, projectId);
-        const extract = 'episodeIds' in input;
-        const baseRevision = extract ? input.sourceRevision : input.baseRevision;
-        checkRevision(subject?.revision ?? workspace.revision, baseRevision);
-        const episodes = (
-          await client.query<EpisodeRow>(
-            `SELECT ${episodeColumns} FROM mio_drama_episodes
-        WHERE project_id=$1 AND ${extract ? 'id=ANY($2::uuid[])' : 'id IN (SELECT episode_id FROM mio_drama_episode_subjects WHERE subject_id=$2)'} ORDER BY episode_number,id`,
-            [projectId, extract ? input.episodeIds : id],
-          )
-        ).rows;
-        if (extract && episodes.length !== input.episodeIds.length)
-          throw new DramaError(HTTP_STATUS.NOT_FOUND, 'EPISODE_NOT_FOUND');
-        if (
-          extract &&
-          episodes.some((episode) => episode.status === 'draft' || episode.text.trim().length === 0)
-        )
-          throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_REQUIRED');
-        const existing = (
-          await client.query<Pick<SubjectRow, 'id' | 'revision'>>(
-            'SELECT id,revision FROM mio_drama_subjects WHERE project_id=$1 ORDER BY id',
-            [projectId],
-          )
-        ).rows;
-        const selection = await providers.selectChat(actor, input.modelRef);
-        const runtime = await providers.resolveChat(actor, selection);
-        const credential = await providers.snapshotAccount(actor.userId);
-        if (
-          credential.providerConfigId !== runtime.providerConfigId ||
-          credential.credentialVersion !== runtime.credentialVersion
-        )
-          throw new DramaError(HTTP_STATUS.CONFLICT, 'PROVIDER_SNAPSHOT_CONFLICT');
-        const { apiKey, ...snapshot } = runtime;
-        void apiKey;
-        const styleProfile = await db.style(client, actor.userId, project.visualStyle);
-        const context = JSON.stringify({
-          visualStyle: project.visualStyle,
-          aspectRatio: project.aspectRatio,
-          language: project.language,
-        });
-        const base: SubjectPromptInput = {
-          text: '',
-          context,
-          styleProfile,
-          episodes: episodes.map((episode) => ({
-            id: episode.id,
-            label: `${episode.episodeNumber}: ${episode.title}`,
-          })),
-          subject:
-            subject === null
-              ? null
-              : {
-                  id: subject.id,
-                  kind: subject.kind,
-                  name: subject.name,
-                  description: subject.description,
-                  attributes: subject.attributes,
-                  displayPrompt: subject.displayPrompt,
-                },
-        };
-        const sources = extract
-          ? episodes.map((episode) => ({
-              ...base,
-              episodes: base.episodes.filter((ref) => ref.id === episode.id),
-              text: episode.text,
-            }))
-          : [
-              {
-                ...base,
-                text: episodes
-                  .map((episode) => `${episode.episodeNumber}: ${episode.title}\n${episode.text}`)
-                  .join('\n\n'),
-              },
-            ];
-        const chunks = sources.flatMap((source) => planSubject(source, action, snapshot));
-        const plan = {
-          projectRevision: project.revision,
-          sourceRevision: workspace.revision,
-          subjects: existing,
-          episodes: episodes.map(({ id, revision }) => ({ id, revision })),
-          chunks,
-        };
-        return taskView(
-          (
-            await client.query<SubjectTaskRow>(
-              `INSERT INTO mio_drama_tasks(owner_id,project_id,request_id,base_revision,action,item_id,model_ref,template_version,snapshot,credential_snapshot,input)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING ${taskColumns}`,
-              [
-                actor.userId,
-                projectId,
-                input.requestId,
-                baseRevision,
-                action,
-                subject?.id ?? null,
-                selection.modelRef,
-                subjectSpec(action).templateVersion,
-                JSON.stringify(snapshot),
-                JSON.stringify(credential),
-                JSON.stringify(plan),
-              ],
-            )
-          ).rows[0]!,
+    const ownerId = actor.userId;
+    const scope = `${action}:${id}`;
+    const extract = 'episodeIds' in input;
+    const baseRevision = extract ? input.sourceRevision : input.baseRevision;
+    const episodeIds = extract ? input.episodeIds : id;
+    const source = await db.read(async (client) => {
+      const response = await db.replayed<ReturnType<typeof taskView>>(
+        client,
+        ownerId,
+        scope,
+        input.requestId,
+        input,
+        true,
+      );
+      if (response !== undefined) return { response };
+      const loaded =
+        action === 'subject_fields'
+          ? await this.subjects.snapshot(client, ownerId, id, 'active')
+          : null;
+      const subject = loaded?.subject ?? null;
+      const project = loaded?.project ?? (await db.project(client, ownerId, id, 'active'));
+      const workspace = await db.workspaceState(client, project.id);
+      checkRevision(subject?.revision ?? workspace.revision, baseRevision);
+      const { rows: episodes } = await client.query<SubjectEpisode>(
+        `SELECT id,revision,episode_number AS "episodeNumber",title,text,status FROM mio_drama_episodes
+        WHERE project_id=$1 AND ${episodeSelection(extract)} ORDER BY episode_number,id`,
+        [project.id, episodeIds],
+      );
+      if (extract && episodes.length !== input.episodeIds.length)
+        throw new DramaError(HTTP_STATUS.NOT_FOUND, 'EPISODE_NOT_FOUND');
+      if (
+        extract &&
+        episodes.some((episode) => episode.status === 'draft' || episode.text.trim().length === 0)
+      )
+        throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_REQUIRED');
+      const { rows: subjects } = await subjectRevisions(client, project.id);
+      const style = await db.styleSnapshot(client, ownerId, project.visualStyle);
+      return { project, workspace, subject, episodes, subjects, style };
+    });
+    if (source.response !== undefined) return source.response;
+
+    const { project, workspace, subject, episodes, subjects, style } = source;
+    const { snapshot, credential } = await freezeDramaChat(providers, actor, input.modelRef);
+    if (style === undefined) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STYLE_NOT_FOUND');
+    const base: SubjectPromptInput = {
+      text: '',
+      context: JSON.stringify({
+        visualStyle: project.visualStyle,
+        aspectRatio: project.aspectRatio,
+        language: project.language,
+      }),
+      styleProfile: style.profile,
+      episodes: episodes.map(({ id, episodeNumber, title }) => ({
+        id,
+        label: `${episodeNumber}: ${title}`,
+      })),
+      subject:
+        subject === null
+          ? null
+          : {
+              id: subject.id,
+              kind: subject.kind,
+              name: subject.name,
+              description: subject.description,
+              attributes: subject.attributes,
+              displayPrompt: subject.displayPrompt,
+            },
+    };
+    const sources = extract
+      ? episodes.map((episode, index) => ({
+          ...base,
+          episodes: [base.episodes[index]!],
+          text: episode.text,
+        }))
+      : [
+          {
+            ...base,
+            text: episodes
+              .map((episode) => `${episode.episodeNumber}: ${episode.title}\n${episode.text}`)
+              .join('\n\n'),
+          },
+        ];
+    const plan = {
+      projectRevision: project.revision,
+      sourceRevision: workspace.revision,
+      subjects,
+      episodes: episodes.map(({ id, revision }) => ({ id, revision })),
+      chunks: sources.flatMap((item) => planSubject(item, action, snapshot)),
+    };
+    const parameters = [
+      ownerId,
+      project.id,
+      input.requestId,
+      baseRevision,
+      action,
+      subject?.id ?? null,
+      snapshot.modelRef,
+      subjectSpec(action).templateVersion,
+      JSON.stringify(snapshot),
+      JSON.stringify(credential),
+      JSON.stringify(plan),
+    ];
+
+    return db.write(ownerId, (client) =>
+      db.replay(client, ownerId, scope, input.requestId, input, async () => {
+        const revision = await this.checkSource(
+          client,
+          ownerId,
+          project.id,
+          subject?.id ?? null,
+          baseRevision,
+          plan,
+          episodeIds,
         );
+        await db.checkStyleRevision(client, ownerId, revision.visualStyle, style.revision);
+        const { rows } = await client.query<SubjectTaskRow>(
+          `INSERT INTO mio_drama_tasks(owner_id,project_id,request_id,base_revision,action,item_id,model_ref,template_version,snapshot,credential_snapshot,input)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING ${taskColumns}`,
+          parameters,
+        );
+        return taskView(rows[0]!);
       }),
     );
   }
 
+  private async checkSource(
+    client: PoolClient,
+    ownerId: string,
+    projectId: string,
+    subjectId: string | null,
+    baseRevision: number,
+    plan: Pick<
+      SubjectTaskRow['input'],
+      'projectRevision' | 'sourceRevision' | 'episodes' | 'subjects'
+    >,
+    episodeIds: string | readonly string[],
+  ) {
+    const { db } = this.subjects;
+    const subject =
+      subjectId === null
+        ? undefined
+        : (
+            await client.query<{ revision: number }>(
+              'SELECT revision FROM mio_drama_subjects WHERE owner_id=$1 AND project_id=$2 AND id=$3 FOR UPDATE',
+              [ownerId, projectId, subjectId],
+            )
+          ).rows[0];
+    if (subjectId !== null && subject === undefined)
+      throw new DramaError(HTTP_STATUS.NOT_FOUND, 'SUBJECT_NOT_FOUND');
+    const project = await db.project(client, ownerId, projectId, true);
+    const workspace = await db.workspaceState(client, projectId);
+    checkRevision(subject?.revision ?? workspace.revision, baseRevision);
+
+    const extract = subjectId === null;
+    const { rows } = await client.query<RevisionRow>(
+      `SELECT id,revision FROM mio_drama_episodes WHERE project_id=$1 AND
+        ${episodeSelection(extract)} ORDER BY episode_number,id`,
+      [projectId, episodeIds],
+    );
+    if (extract && rows.length !== plan.episodes.length)
+      throw new DramaError(HTTP_STATUS.NOT_FOUND, 'EPISODE_NOT_FOUND');
+    checkRevision(project.revision, plan.projectRevision);
+    checkRevision(workspace.revision, plan.sourceRevision);
+    if (
+      !sameRevisions(rows, plan.episodes) ||
+      (extract && !sameRevisions((await subjectRevisions(client, projectId)).rows, plan.subjects))
+    )
+      throw new DramaError(HTTP_STATUS.CONFLICT, 'REVISION_CONFLICT');
+    return project;
+  }
+
   settle(
+    session: PoolClient,
     task: SubjectTaskRow,
     state: 'succeeded' | 'failed' | 'unknown',
     output: readonly ExtractedSubject[] | null,
     error: string | null,
   ) {
     const { db } = this.subjects;
-    return db.write(task.ownerId, async (client) => {
+    return db.writeOnSession(session, task.ownerId, async (client) => {
       const project = await db.project(client, task.ownerId, task.projectId);
       let finalState: SubjectTaskRow['state'] = state;
       let revision: number | null = null;

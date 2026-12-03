@@ -3,7 +3,10 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { lockAssetOwner } from '../asset-library/references.ts';
 import { transaction } from '../generations/transaction.ts';
 import { DramaError } from './contracts.ts';
+import { unusableDramaTaskClients } from './media-task-lock.ts';
 import type { ProjectRow, EpisodeRow, WorkspaceRow, VoiceCheck } from './contracts.ts';
+
+export type { PoolClient } from 'pg';
 
 export const projectColumns = `id,owner_id AS "ownerId",name,description,cover_asset_id AS "coverAssetId",
   narrator_voice_ref AS "narratorVoiceRef",aspect_ratio AS "aspectRatio",creation_mode AS "creationMode",
@@ -33,10 +36,40 @@ export class DramaDatabase {
   }
 
   write<T>(ownerId: string, run: (client: PoolClient) => Promise<T>): Promise<T> {
-    return transaction(this.pool, async (client) => {
-      await lockAssetOwner(client, ownerId);
-      return run(client);
-    });
+    return transaction(this.pool, (client) => this.writeLocked(client, ownerId, run));
+  }
+
+  /** The task lock owns this session's error listener and release. */
+  async writeOnSession<T>(
+    client: PoolClient,
+    ownerId: string,
+    run: (client: PoolClient) => Promise<T>,
+  ): Promise<T> {
+    if (unusableDramaTaskClients.has(client)) throw new Error('DRAMA_TASK_SESSION_UNUSABLE');
+    try {
+      await client.query('BEGIN');
+      const result = await this.writeLocked(client, ownerId, run);
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      if (!unusableDramaTaskClients.has(client)) {
+        try {
+          await client.query('ROLLBACK');
+        } catch {
+          unusableDramaTaskClients.add(client);
+        }
+      }
+      throw error;
+    }
+  }
+
+  private async writeLocked<T>(
+    client: PoolClient,
+    ownerId: string,
+    run: (client: PoolClient) => Promise<T>,
+  ): Promise<T> {
+    await lockAssetOwner(client, ownerId);
+    return run(client);
   }
 
   /** Called under the owner lock so sync cannot change the copied bindings before commit. */
@@ -66,15 +99,25 @@ export class DramaDatabase {
     scope: string,
     requestId: string,
     input: unknown,
+    checkOwnerOpen = false,
   ): Promise<T | undefined> {
+    const request = `SELECT input=$4::jsonb AS same,response FROM mio_drama_requests
+      WHERE owner_id=$1 AND scope=$2 AND request_id=$3`;
+    const lookup = checkOwnerOpen
+      ? `SELECT EXISTS(SELECT 1 FROM mio_closed_accounts WHERE user_id=$1) AS closed,r.same,r.response
+          FROM (SELECT 1) owner LEFT JOIN LATERAL (${request}) r ON true`
+      : request;
     const prior = (
-      await client.query<{ same: boolean; response: T }>(
-        `SELECT input=$4::jsonb AS same,response FROM mio_drama_requests WHERE owner_id=$1 AND scope=$2 AND request_id=$3`,
-        [ownerId, scope, requestId, JSON.stringify(input)],
-      )
+      await client.query<{ closed?: boolean; same: boolean | null; response: T }>(lookup, [
+        ownerId,
+        scope,
+        requestId,
+        JSON.stringify(input),
+      ])
     ).rows[0];
-    if (prior && !prior.same) throw new DramaError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
-    return prior?.response;
+    if (prior?.closed) throw new DramaError(HTTP_STATUS.FORBIDDEN, 'ACCOUNT_DELETED');
+    if (prior?.same === false) throw new DramaError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
+    return prior?.same ? prior.response : undefined;
   }
 
   async replay<T>(
@@ -99,17 +142,16 @@ export class DramaDatabase {
     client: Pick<PoolClient, 'query'>,
     ownerId: string,
     id: string,
-    writing = false,
+    access: boolean | 'active' = false,
   ): Promise<ProjectRow> {
     const row = (
       await client.query<ProjectRow>(
-        `SELECT ${projectColumns} FROM mio_drama_projects WHERE owner_id=$1 AND id=$2${writing ? ' FOR UPDATE' : ''}`,
+        `SELECT ${projectColumns} FROM mio_drama_projects WHERE owner_id=$1 AND id=$2${access === true ? ' FOR UPDATE' : ''}`,
         [ownerId, id],
       )
     ).rows[0];
     if (!row) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'PROJECT_NOT_FOUND');
-    if (writing && row.status === 'archived')
-      throw new DramaError(HTTP_STATUS.CONFLICT, 'PROJECT_ARCHIVED');
+    if (access !== false) assertProjectActive(row.status);
     return row;
   }
 
@@ -143,15 +185,49 @@ export class DramaDatabase {
     ).rows[0]!;
   }
 
-  async style(client: PoolClient, ownerId: string, visualStyle: string): Promise<string> {
-    if (!visualStyle.startsWith('custom:')) return visualStyle;
-    const style = await client.query<{ profile: string }>(
-      'SELECT profile FROM mio_visual_styles WHERE owner_id=$1 AND id=$2',
+  async workspaceState(client: PoolClient, projectId: string): Promise<Omit<WorkspaceRow, 'text'>> {
+    return (
+      await client.query<Omit<WorkspaceRow, 'text'>>(
+        `SELECT stage,revision,conversation_id AS "conversationId"
+          FROM mio_drama_script_workspaces WHERE project_id=$1`,
+        [projectId],
+      )
+    ).rows[0]!;
+  }
+
+  async styleSnapshot(client: PoolClient, ownerId: string, visualStyle: string) {
+    if (!visualStyle.startsWith('custom:')) return { profile: visualStyle, revision: null };
+    const style = await client.query<{ profile: string; revision: number }>(
+      'SELECT profile,revision FROM mio_visual_styles WHERE owner_id=$1 AND id=$2',
       [ownerId, visualStyle.slice(7)],
     );
-    if (!style.rowCount) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STYLE_NOT_FOUND');
-    return style.rows[0]!.profile;
+    return style.rows[0];
   }
+
+  async style(client: PoolClient, ownerId: string, visualStyle: string): Promise<string> {
+    const style = await this.styleSnapshot(client, ownerId, visualStyle);
+    if (style === undefined) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STYLE_NOT_FOUND');
+    return style.profile;
+  }
+
+  async checkStyleRevision(
+    client: PoolClient,
+    ownerId: string,
+    visualStyle: string,
+    expected: number | null,
+  ) {
+    if (expected === null) return;
+    const { rows } = await client.query<{ revision: number }>(
+      'SELECT revision FROM mio_visual_styles WHERE owner_id=$1 AND id=$2',
+      [ownerId, visualStyle.slice(7)],
+    );
+    if (!rows.length) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STYLE_NOT_FOUND');
+    checkRevision(rows[0]!.revision, expected);
+  }
+}
+
+export function assertProjectActive(status: ProjectRow['status']): void {
+  if (status === 'archived') throw new DramaError(HTTP_STATUS.CONFLICT, 'PROJECT_ARCHIVED');
 }
 
 export function checkRevision(actual: number, expected: number): void {

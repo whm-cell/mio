@@ -31,7 +31,7 @@ import {
 import type { ExportSnapshot } from './jianying-export-source.ts';
 import { prepareExportMedia } from './jianying-export-probe.ts';
 import type { DramaMedia } from './shot-media-contracts.ts';
-import { withMediaTaskLock } from './media-task-lock.ts';
+import { withDramaTaskLock } from './media-task-lock.ts';
 import { syncDramaReferences } from './references.ts';
 import type { StoryboardStore } from './storyboard-store.ts';
 
@@ -77,12 +77,19 @@ function view(row: ExportRow) {
 }
 
 function holdExportInputs(client: PoolClient, row: ExportRow, release = false) {
-  return syncDramaReferences(client, row.ownerId, row.projectId, [
-    {
-      position: { kind: 'export', id: `${row.id}/task/inputs`, episodeId: row.episodeId },
-      assetIds: release ? [] : row.snapshot.assets.map(({ assetId }) => assetId),
-    },
-  ]);
+  return syncDramaReferences(
+    client,
+    row.ownerId,
+    row.projectId,
+    [
+      {
+        position: { kind: 'export', id: `${row.id}/task/inputs`, episodeId: row.episodeId },
+        assetIds: release ? [] : row.snapshot.assets.map(({ assetId }) => assetId),
+      },
+    ],
+    undefined,
+    { ownerLocked: true },
+  );
 }
 
 async function discardDeletedExport(client: PoolClient, row: ExportRow): Promise<void> {
@@ -116,10 +123,15 @@ async function closeExport(
   if (!result.rowCount) return discardDeletedExport(client, row);
   if (etag !== undefined) {
     await readyDramaExportAsset(client, row.ownerId, row.id, etag);
-    await syncDramaReferences(client, row.ownerId, row.projectId, [
-      { position: { kind: 'export', id: row.id, episodeId: row.episodeId }, assetIds: [row.id] },
-    ]);
-    await handoffAssetBootstrap(client, row.ownerId, [row.id]);
+    await syncDramaReferences(
+      client,
+      row.ownerId,
+      row.projectId,
+      [{ position: { kind: 'export', id: row.id, episodeId: row.episodeId }, assetIds: [row.id] }],
+      undefined,
+      { ownerLocked: true },
+    );
+    await handoffAssetBootstrap(client, row.ownerId, [row.id], { ownerLocked: true });
   } else if (result.rows[0]!.reserved && state !== 'unknown') {
     await discardDramaExportAsset(client, row.ownerId, row.id);
   }
@@ -150,8 +162,8 @@ async function archiveEtag(
   }
 }
 
-async function start(db: DramaDatabase, row: ExportRow) {
-  return db.write(row.ownerId, async (client) => {
+async function start(db: DramaDatabase, session: PoolClient, row: ExportRow) {
+  return db.writeOnSession(session, row.ownerId, async (client) => {
     const result = await client.query<{ status: string }>(
       `SELECT p.status FROM mio_drama_exports e JOIN mio_drama_projects p ON p.id=e.project_id
         AND p.owner_id=e.owner_id WHERE e.owner_id=$1 AND e.id=$2 FOR UPDATE OF e,p`,
@@ -169,11 +181,12 @@ async function start(db: DramaDatabase, row: ExportRow) {
 
 async function prepareArchive(
   db: DramaDatabase,
+  session: PoolClient,
   row: ExportRow,
   key: string,
   prepared: PreparedDramaExport,
 ) {
-  return db.write(row.ownerId, async (client) => {
+  return db.writeOnSession(session, row.ownerId, async (client) => {
     const result = await client.query(
       `UPDATE mio_drama_exports SET prepared=$3,state='running',error_code=NULL
       WHERE owner_id=$1 AND id=$2 AND state IN ('running','unknown') AND prepared IS NULL`,
@@ -187,6 +200,7 @@ async function prepareArchive(
 
 async function readAcknowledgement(
   db: DramaDatabase,
+  session: PoolClient,
   row: ExportRow,
   objects: AssetObjectStore,
   key: string,
@@ -197,11 +211,13 @@ async function readAcknowledgement(
     etag = await archiveEtag(objects, key, prepared);
   } catch (error) {
     if (error instanceof DramaError && error.status === HTTP_STATUS.CONFLICT) {
-      await db.write(row.ownerId, (client) => closeExport(client, row, 'failed', error.code));
+      await db.writeOnSession(session, row.ownerId, (client) =>
+        closeExport(client, row, 'failed', error.code),
+      );
       return;
     }
   }
-  await db.write(row.ownerId, (client) =>
+  await db.writeOnSession(session, row.ownerId, (client) =>
     etag === null
       ? closeExport(client, row, 'unknown', 'JIANYING_EXPORT_RECEIPT_UNKNOWN')
       : closeExport(client, row, 'succeeded', null, etag),
@@ -210,15 +226,16 @@ async function readAcknowledgement(
 
 async function advance(
   db: DramaDatabase,
+  session: PoolClient,
   row: ExportRow,
   objects: AssetObjectStore,
   media?: DramaMedia,
 ) {
-  if (row.state === 'pending' && !(await start(db, row))) return;
+  if (row.state === 'pending' && !(await start(db, session, row))) return;
   const key = jianyingExportKey(row.id);
   if (row.prepared !== null) {
     // A persisted locator precedes the only PUT. After restart, observe its receipt without resending.
-    await readAcknowledgement(db, row, objects, key, row.prepared);
+    await readAcknowledgement(db, session, row, objects, key, row.prepared);
     return;
   }
 
@@ -227,7 +244,7 @@ async function advance(
   try {
     const assets = await prepareExportMedia(media, row.ownerId, row.id, row.snapshot.assets);
     if (!assets) {
-      await db.write(row.ownerId, (client) =>
+      await db.writeOnSession(session, row.ownerId, (client) =>
         client.query(
           `UPDATE mio_drama_exports SET next_attempt_at=CASE WHEN state='unknown'
             THEN 'infinity'::timestamptz ELSE clock_timestamp()+interval '1 second' END
@@ -244,21 +261,25 @@ async function advance(
   } catch (error) {
     if (!(error instanceof HttpError)) throw error;
     const state = error.code === 'JIANYING_PROBE_UNKNOWN' ? 'unknown' : 'failed';
-    await db.write(row.ownerId, (client) => closeExport(client, row, state, error.code));
+    await db.writeOnSession(session, row.ownerId, (client) =>
+      closeExport(client, row, state, error.code),
+    );
     return;
   }
 
   const prepared = { filename: file.filename, sha256: file.sha256, sizeBytes: file.bytes.length };
-  if (!(await prepareArchive(db, row, key, prepared))) return;
+  if (!(await prepareArchive(db, session, row, key, prepared))) return;
 
   let output: Awaited<ReturnType<typeof putJianyingExport>>;
   try {
     output = await putJianyingExport(objects, row.id, file, signal);
   } catch {
-    await readAcknowledgement(db, row, objects, key, prepared);
+    await readAcknowledgement(db, session, row, objects, key, prepared);
     return;
   }
-  await db.write(row.ownerId, (client) => closeExport(client, row, 'succeeded', null, output.etag));
+  await db.writeOnSession(session, row.ownerId, (client) =>
+    closeExport(client, row, 'succeeded', null, output.etag),
+  );
 }
 
 export class JianyingExports {
@@ -373,7 +394,7 @@ export class JianyingExports {
     );
     for (const { id } of rows) {
       try {
-        await withMediaTaskLock(db.pool, id, async (client) => {
+        await withDramaTaskLock(db.pool, id, async (client) => {
           const row = (
             await client.query<ExportRow & { episodeExists: boolean }>(
               `SELECT ${columns}, EXISTS(
@@ -385,9 +406,11 @@ export class JianyingExports {
           ).rows[0];
           if (row === undefined) return;
           if (!row.episodeExists) {
-            await db.write(row.ownerId, (ownerClient) => discardDeletedExport(ownerClient, row));
+            await db.writeOnSession(client, row.ownerId, (ownerClient) =>
+              discardDeletedExport(ownerClient, row),
+            );
           } else {
-            await advance(db, row, objects, media);
+            await advance(db, client, row, objects, media);
           }
         });
       } catch {

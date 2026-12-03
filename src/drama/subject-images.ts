@@ -184,6 +184,7 @@ export class SubjectImageStore {
         ],
       })),
       'image',
+      { ownerLocked: true },
     );
     return taskView(
       (
@@ -208,12 +209,13 @@ export class SubjectImageStore {
   }
 
   startTarget(
+    session: PoolClient,
     task: SubjectImageTaskRow,
     target: SubjectImageTarget,
     progress: readonly SubjectImageResult[],
   ) {
     const { db } = this.subjects;
-    return db.write(task.ownerId, async (client) => {
+    return db.writeOnSession(session, task.ownerId, async (client) => {
       const eligible = await client.query(
         `SELECT 1 FROM mio_drama_subjects s JOIN mio_drama_projects p ON p.id=s.project_id
         WHERE s.owner_id=$1 AND s.id=$2 AND s.revision=$3 AND p.status='active' AND p.revision=$4`,
@@ -235,13 +237,14 @@ export class SubjectImageStore {
 
   /** Idempotent result attachment lives with progress in one transaction; replay never recreates a removed candidate. */
   finishTarget(
+    session: PoolClient,
     task: SubjectImageTaskRow,
     target: SubjectImageTarget,
     job: Awaited<ReturnType<DramaImages['getImage']>>,
     progress: readonly SubjectImageResult[],
   ) {
     const { db } = this.subjects;
-    return db.write(task.ownerId, async (client) => {
+    return db.writeOnSession(session, task.ownerId, async (client) => {
       const subject = (
         await client.query<SubjectRow>(
           `SELECT ${subjectColumns} FROM mio_drama_subjects WHERE owner_id=$1 AND id=$2 FOR UPDATE`,
@@ -290,9 +293,15 @@ export class SubjectImageStore {
     });
   }
 
-  saveProgress(task: SubjectImageTaskRow, progress: readonly SubjectImageResult[]) {
+  saveProgress(
+    session: PoolClient,
+    task: SubjectImageTaskRow,
+    progress: readonly SubjectImageResult[],
+  ) {
     const { db } = this.subjects;
-    return db.write(task.ownerId, (client) => this.persist(client, task, progress));
+    return db.writeOnSession(session, task.ownerId, (client) =>
+      this.persist(client, task, progress),
+    );
   }
 
   private async persist(
@@ -318,6 +327,8 @@ export class SubjectImageStore {
           position: { kind: 'subject', id: `${target.subjectId}/task/${task.id}` },
           assetIds: [],
         })),
+        undefined,
+        { ownerLocked: true },
       );
     await client.query('UPDATE mio_drama_tasks SET state=$2,output=$3,error_code=$4 WHERE id=$1', [
       task.id,

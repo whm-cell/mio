@@ -1,3 +1,4 @@
+import type { DramaTaskClient } from './media-task-lock.ts';
 import { HttpError } from '@mio/foundation/errors';
 import { createLogger } from '@mio/foundation/logging';
 import {
@@ -5,7 +6,7 @@ import {
   imageObservations,
   legacySubjectImageTask,
 } from './image-observation.ts';
-import { withMediaTaskLock } from './media-task-lock.ts';
+import { withDramaTaskLock } from './media-task-lock.ts';
 import type { SubjectImageStore, DramaImages } from './subject-images.ts';
 import type { SubjectImageResult, SubjectImageTaskRow } from './subject-contracts.ts';
 import { taskColumns } from './tasks.ts';
@@ -40,7 +41,7 @@ export class SubjectImageRunner {
       ORDER BY created_at,id LIMIT 20`);
     for (const { id } of tasks.rows) {
       try {
-        await withMediaTaskLock(db.pool, id, async (client) => {
+        await withDramaTaskLock(db.pool, id, async (client) => {
           const task = (
             await client.query<
               SubjectImageTaskRow & {
@@ -61,7 +62,7 @@ export class SubjectImageRunner {
               task.legacySettlement ||
               task.observationJobs.length > 0)
           )
-            await this.execute(task, images, new Set(task.observationJobs));
+            await this.execute(client, task, images, new Set(task.observationJobs));
         });
       } catch {
         // Persisted dispatch/progress remains authoritative when observation or settlement is lost.
@@ -71,6 +72,7 @@ export class SubjectImageRunner {
   }
 
   private async execute(
+    client: DramaTaskClient,
     task: SubjectImageTaskRow,
     images: DramaImages,
     observationJobs: ReadonlySet<string>,
@@ -92,7 +94,7 @@ export class SubjectImageRunner {
       advanced = true;
       let job: Awaited<ReturnType<DramaImages['getImage']>> | null;
       if (current.status === 'pending') {
-        progress = await this.store.startTarget(task, target, progress);
+        progress = await this.store.startTarget(client, task, target, progress);
         if (progress.find((item) => item.subjectId === target.subjectId)!.status === 'conflicted')
           continue;
         try {
@@ -116,7 +118,7 @@ export class SubjectImageRunner {
                   }
                 : item,
             );
-            await this.store.saveProgress(task, progress);
+            await this.store.saveProgress(client, task, progress);
             continue;
           }
         }
@@ -131,7 +133,7 @@ export class SubjectImageRunner {
               ? { ...item, status: 'unknown', errorCode: 'IMAGE_ADMISSION_UNKNOWN' }
               : item,
           );
-          await this.store.saveProgress(task, progress);
+          await this.store.saveProgress(client, task, progress);
           continue;
         }
       }
@@ -142,17 +144,17 @@ export class SubjectImageRunner {
               ? { ...item, jobId: job.jobId, status: 'unknown', errorCode: job.errorCode }
               : item,
           );
-          await this.store.saveProgress(task, progress);
-        } else progress = await this.store.finishTarget(task, target, job, progress);
+          await this.store.saveProgress(client, task, progress);
+        } else progress = await this.store.finishTarget(client, task, target, job, progress);
       } else {
         progress = progress.map((item) =>
           item.subjectId === target.subjectId
             ? { ...item, jobId: job.jobId, status: 'processing', errorCode: job.errorCode }
             : item,
         );
-        await this.store.saveProgress(task, progress);
+        await this.store.saveProgress(client, task, progress);
       }
     }
-    if (!advanced) await this.store.saveProgress(task, progress);
+    if (!advanced) await this.store.saveProgress(client, task, progress);
   }
 }

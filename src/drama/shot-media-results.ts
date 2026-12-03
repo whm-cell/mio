@@ -49,12 +49,13 @@ export class ShotMediaResults {
   }
 
   start(
+    session: PoolClient,
     task: ShotMediaTaskRow,
     progress: readonly ShotMediaResult[],
     index: number,
     result: ShotMediaResult,
   ) {
-    return this.storyboards.db.write(task.ownerId, async (client) => {
+    return this.storyboards.db.writeOnSession(session, task.ownerId, async (client) => {
       const shot = await currentShot(client, task, task.input.targets[index]!);
       return this.persist(
         client,
@@ -69,13 +70,14 @@ export class ShotMediaResults {
   }
 
   save(
+    session: PoolClient,
     task: ShotMediaTaskRow,
     progress: readonly ShotMediaResult[],
     index: number,
     result: ShotMediaResult,
     produced?: ShotImageTarget,
   ) {
-    return this.storyboards.db.write(task.ownerId, async (client) => {
+    return this.storyboards.db.writeOnSession(session, task.ownerId, async (client) => {
       // Materialization can publish history before the image job reaches a final state.
       if (produced !== undefined) await currentShot(client, task, produced);
       return this.persist(client, task, progress, index, result);
@@ -83,6 +85,7 @@ export class ShotMediaResults {
   }
 
   finishImage(
+    session: PoolClient,
     task: ShotMediaTaskRow,
     progress: readonly ShotMediaResult[],
     index: number,
@@ -90,7 +93,7 @@ export class ShotMediaResults {
     result: ShotImageResult,
     job: ImageReceipt,
   ) {
-    return this.storyboards.db.write(task.ownerId, async (client) => {
+    return this.storyboards.db.writeOnSession(session, task.ownerId, async (client) => {
       const shot = await currentShot(client, task, target);
       const candidates =
         shot === null
@@ -119,13 +122,14 @@ export class ShotMediaResults {
   }
 
   finishAudio(
+    session: PoolClient,
     task: ShotMediaTaskRow,
     progress: readonly ShotMediaResult[],
     index: number,
     target: ShotAudioTarget,
     result: ShotAudioResult,
   ) {
-    return this.storyboards.db.write(task.ownerId, async (client) => {
+    return this.storyboards.db.writeOnSession(session, task.ownerId, async (client) => {
       const outcome = aggregate(result.lines);
       const ready = result.lines.filter((line) => line.status === 'succeeded');
       if (ready.length === 0)

@@ -7,9 +7,10 @@ import type {
   ConversationProjectSnapshot,
 } from '../conversations/project-context.ts';
 import { DramaError } from './contracts.ts';
-import type { EpisodeRow, ProjectRow } from './contracts.ts';
+import type { EpisodeRow, ProjectRow, WorkspaceRow } from './contracts.ts';
 import type { AdoptionInput, StructureRow, StructureSubject } from './script-contracts.ts';
 import { episodeColumns, workspaceColumns } from './database.ts';
+import type { PoolClient } from './database.ts';
 import type { ScriptWorkspace } from './script-workspace.ts';
 import { editable } from './script-workspace.ts';
 
@@ -138,31 +139,52 @@ export class DramaDialogue {
     });
   }
 
-  adopt(
+  async adopt(
     actor: Principal,
     projectId: string,
     input: AdoptionInput,
     conversations: DramaConversations,
   ) {
     const { db } = this.workspace;
+    const scope = `adoption:${projectId}`;
+    const checkAdoption = async (client: PoolClient, writing: boolean) => {
+      const workspace = await this.workspace.admission(
+        client,
+        actor.userId,
+        projectId,
+        input.baseRevision,
+        writing,
+      );
+      if (workspace.conversationId !== input.conversationId)
+        throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_CONVERSATION_MISMATCH');
+    };
+    type Adoption = WorkspaceRow &
+      Pick<Awaited<ReturnType<DramaConversations['readCompletedTurnText']>>, 'truncation'>;
+    const prior = await db.read(async (client) => {
+      const existing = await db.replayed<Adoption>(
+        client,
+        actor.userId,
+        scope,
+        input.requestId,
+        input,
+        true,
+      );
+      if (existing === undefined) await checkAdoption(client, false);
+      return existing;
+    });
+    if (prior !== undefined) return prior;
+
+    const body = await conversations.readCompletedTurnText(
+      actor,
+      input.conversationId,
+      input.turnRequestId,
+    );
+    if (Buffer.byteLength(body.text) > 256 * 1024)
+      throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'SCRIPT_TOO_LARGE');
+
     return db.write(actor.userId, (client) =>
-      db.replay(client, actor.userId, `adoption:${projectId}`, input.requestId, input, async () => {
-        const workspace = await this.workspace.lock(
-          client,
-          actor.userId,
-          projectId,
-          input.baseRevision,
-        );
-        editable(workspace);
-        if (workspace.conversationId !== input.conversationId)
-          throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_CONVERSATION_MISMATCH');
-        const body = await conversations.readCompletedTurnText(
-          actor,
-          input.conversationId,
-          input.turnRequestId,
-        );
-        if (Buffer.byteLength(body.text) > 256 * 1024)
-          throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'SCRIPT_TOO_LARGE');
+      db.replay(client, actor.userId, scope, input.requestId, input, async () => {
+        await checkAdoption(client, true);
         const saved = await this.workspace.save(client, actor.userId, projectId, {
           text: body.text,
           stage: 'dialogue',

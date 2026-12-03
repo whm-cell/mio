@@ -35,6 +35,7 @@ export function syncDramaReferences(
   projectId: string,
   references: readonly DramaReference[],
   mediaType?: MediaType | readonly ExpectedReferenceMedia[],
+  options?: { ownerLocked?: boolean },
 ): Promise<void> {
   const type = businessHolderType({ type: 'drama_project', id: projectId });
   return replaceAssetHolders(
@@ -46,6 +47,7 @@ export function syncDramaReferences(
       assetIds: reference.assetIds,
     })),
     mediaType,
+    options,
   );
 }
 

@@ -116,10 +116,17 @@ export function buildRenderSnapshot(
 }
 
 export function holdRenderInputs(client: PoolClient, row: CompositionRenderRow, release = false) {
-  return syncDramaReferences(client, row.ownerId, row.projectId, [
-    {
-      position: { kind: 'render', id: `${row.id}/task/inputs`, episodeId: row.episodeId },
-      assetIds: release ? [] : row.snapshot.request.inputs.map(({ assetId }) => assetId),
-    },
-  ]);
+  return syncDramaReferences(
+    client,
+    row.ownerId,
+    row.projectId,
+    [
+      {
+        position: { kind: 'render', id: `${row.id}/task/inputs`, episodeId: row.episodeId },
+        assetIds: release ? [] : row.snapshot.request.inputs.map(({ assetId }) => assetId),
+      },
+    ],
+    undefined,
+    { ownerLocked: true },
+  );
 }

@@ -1,7 +1,9 @@
+import { HttpError } from '@mio/foundation/errors';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { MediaProbe } from '@mio/compute-contracts';
 import { DramaError } from './contracts.ts';
+import { retryableAdmission } from './media-dispatch.ts';
 import type { JianyingAsset } from './jianying-export.ts';
 import type { DramaMedia } from './shot-media-contracts.ts';
 
@@ -40,7 +42,9 @@ export async function prepareExportMedia(
   ownerId: string,
   exportId: string,
   assets: readonly JianyingAsset[],
+  signal: AbortSignal,
 ): Promise<JianyingAsset[] | null> {
+  signal.throwIfAborted();
   const timed = assets.filter((asset) => !asset.contentType.toLowerCase().startsWith('image/'));
   if (timed.length === 0) return [...assets];
   if (!media) throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_UNAVAILABLE');
@@ -52,27 +56,49 @@ export async function prepareExportMedia(
   const results = new Map(
     (await media.sourceProbes(ownerId, targets)).map((row) => [row.assetId, row]),
   );
+  // Observe all existing probes before admitting more when any receipt is unresolved.
+  if (
+    [...results.values()].some(
+      (result) => result.state === 'reconciling' && !(result.probe && result.etag),
+    )
+  )
+    throw new DramaError(HTTP_STATUS.CONFLICT, 'JIANYING_PROBE_UNKNOWN');
   let submitted = 0;
   const verified = new Map<string, JianyingAsset>();
   for (const asset of timed) {
+    signal.throwIfAborted();
     const result = results.get(asset.assetId)!;
     if (result.probe && result.etag) {
       verified.set(asset.assetId, assetMetadata(asset, result.probe, result.etag));
     } else if (result.state === null) {
       if (submitted >= 4) continue;
-      await media.createForBusiness(
-        { userId: ownerId },
-        {
-          operation: 'media.probe',
-          requestId: probeRequestId(exportId, asset.assetId),
-          inputs: [{ assetId: asset.assetId }],
-          parameters: { sourceRanges: true },
-        },
-        { output: null },
-      );
+      const actor = { userId: ownerId };
+      const requestId = probeRequestId(exportId, asset.assetId);
+      try {
+        await media.createForBusiness(
+          actor,
+          {
+            operation: 'media.probe',
+            requestId,
+            inputs: [{ assetId: asset.assetId }],
+            parameters: { sourceRanges: true },
+          },
+          { output: null },
+        );
+      } catch (error) {
+        signal.throwIfAborted();
+        if (!(error instanceof HttpError) || !retryableAdmission(error)) throw error;
+        // An unavailable lookup leaves the export observing its original probe IDs.
+        const job = await media.findForBusiness(actor, requestId).catch((failure: unknown) => {
+          if (!(failure instanceof HttpError) || !retryableAdmission(failure)) throw failure;
+          return undefined;
+        });
+        if (job === undefined) return null;
+        if (job === null) throw error;
+        if (job.status === 'reconciling')
+          throw new DramaError(HTTP_STATUS.CONFLICT, 'JIANYING_PROBE_UNKNOWN');
+      }
       submitted++;
-    } else if (result.state === 'reconciling') {
-      throw new DramaError(HTTP_STATUS.CONFLICT, 'JIANYING_PROBE_UNKNOWN');
     } else if (['succeeded', 'failed', 'cancelled'].includes(result.state)) {
       throw new DramaError(HTTP_STATUS.CONFLICT, 'JIANYING_ASSET_UNAVAILABLE');
     }

@@ -56,6 +56,7 @@ export interface StoryboardTaskPersistence {
     client: PoolClient,
     ownerId: string,
     episodeId: string,
+    options?: { readonly readOnly?: boolean; readonly includeShots?: boolean },
   ): Promise<StoryboardTaskSnapshot | null>;
   createVersion(
     client: PoolClient,

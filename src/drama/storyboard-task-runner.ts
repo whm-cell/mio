@@ -1,6 +1,8 @@
+import type { DramaTaskClient } from './media-task-lock.ts';
 import type { StructuredPromptSpec } from '../prompts/contracts.ts';
 import type { PromptRuntime } from '../prompts/runner.ts';
 import type { AccountCredentialSnapshot } from '../providers/contracts.ts';
+import { executeDramaPrompt } from './prompt-execution.ts';
 import { reworkPromptChunks } from './storyboard-plan.ts';
 import { storyboardGenerateSpec, storyboardReworkSpec } from './storyboard-spec.ts';
 import { STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST } from './storyboard-task-contracts.ts';
@@ -17,10 +19,12 @@ import type { DramaProviders, DramaTaskStore } from './tasks.ts';
 export type ClaimedStoryboardTask = StoryboardTaskRow & {
   readonly credential: AccountCredentialSnapshot;
 };
-type TaskFailure = { readonly state: 'failed' | 'unknown'; readonly error: string };
+type TaskFailure =
+  { readonly state: 'failed' | 'unknown'; readonly error: string } | { readonly state: 'pending' };
 type ChunkResult<T> = TaskFailure | { readonly state: 'succeeded'; readonly output: readonly T[] };
 
 async function runChunks<TInput, TOutput>(
+  client: DramaTaskClient,
   task: ClaimedStoryboardTask,
   runtime: PromptRuntime,
   store: DramaTaskStore,
@@ -32,15 +36,20 @@ async function runChunks<TInput, TOutput>(
   const snapshot = { ...task.snapshot, apiKey };
   const signal = new AbortController().signal;
   for (const input of inputs) {
-    const result = await runtime.executeStructuredPrompt({
-      ownerId: task.ownerId,
-      snapshot,
-      signal,
-      evidence: `${task.id}:${task.requestId}:${output.length}`,
-      spec,
-      input,
-      observe: (observation) => store.observe(task, observation),
-    });
+    const result = await executeDramaPrompt(
+      runtime,
+      {
+        ownerId: task.ownerId,
+        snapshot,
+        signal,
+        evidence: `${task.id}:${task.requestId}:${output.length}`,
+        spec,
+        input,
+        observe: (observation) => store.observe(client, task, observation),
+      },
+      output.length === 0 && task.observations.length === 0,
+    );
+    if (result.status === 'pending') return { state: 'pending' };
     if (result.status === 'unknown') return { state: 'unknown', error: result.error };
     if (result.status === 'cancelled') return { state: 'failed', error: 'CANCELLED' };
     if (result.status === 'failed') {
@@ -82,6 +91,7 @@ function combineRework(parts: readonly StoryboardReworkResult[]): StoryboardRewo
 }
 
 async function runPlan(
+  client: DramaTaskClient,
   task: ClaimedStoryboardTask,
   runtime: PromptRuntime,
   store: DramaTaskStore,
@@ -89,6 +99,7 @@ async function runPlan(
 ): Promise<TaskFailure | { readonly state: 'succeeded'; readonly output: StoryboardTaskOutput }> {
   if (task.action === 'storyboard_generate') {
     const result = await runChunks(
+      client,
       task,
       runtime,
       store,
@@ -101,6 +112,7 @@ async function runPlan(
     return { state: 'succeeded', output: { shots } };
   }
   const result = await runChunks(
+    client,
     task,
     runtime,
     store,
@@ -117,6 +129,7 @@ async function runPlan(
 }
 
 export async function executeStoryboardTask(
+  client: DramaTaskClient,
   task: ClaimedStoryboardTask,
   runtime: PromptRuntime,
   providers: DramaProviders,
@@ -127,16 +140,20 @@ export async function executeStoryboardTask(
   try {
     apiKey = providers.openAccountSnapshot(task.ownerId, task.credential);
   } catch {
-    await storyboards.settle(task, 'failed', null, 'PROVIDER_CREDENTIAL_UNAVAILABLE');
+    await storyboards.settle(client, task, 'failed', null, 'PROVIDER_CREDENTIAL_UNAVAILABLE');
     return;
   }
-  const result = await runPlan(task, runtime, store, apiKey).catch((): TaskFailure => ({
+  const result = await runPlan(client, task, runtime, store, apiKey).catch((): TaskFailure => ({
     state: 'unknown',
     error: 'EXECUTION_INTERRUPTED',
   }));
-  if (result.state !== 'succeeded') {
-    await storyboards.settle(task, result.state, null, result.error);
+  if (result.state === 'pending') {
+    await store.requeueUnstarted(client, task);
     return;
   }
-  await storyboards.settle(task, 'succeeded', result.output, null);
+  if (result.state !== 'succeeded') {
+    await storyboards.settle(client, task, result.state, null, result.error);
+    return;
+  }
+  await storyboards.settle(client, task, 'succeeded', result.output, null);
 }

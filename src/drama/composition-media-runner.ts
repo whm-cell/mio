@@ -1,11 +1,11 @@
 import type { PoolClient } from 'pg';
-import { HttpError } from '@mio/foundation/errors';
 import { createLogger } from '@mio/foundation/logging';
 import { markHistorySourceDeleted } from '../asset-library/history.ts';
 import { holdRenderInputs, renderColumns } from './composition-media-plan.ts';
 import type { CompositionRenderRow } from './composition-media-plan.ts';
 import type { DramaDatabase } from './database.ts';
-import { withMediaTaskLock } from './media-task-lock.ts';
+import { observeMediaDispatch, outputUnavailable } from './media-dispatch.ts';
+import { withDramaTaskLock } from './media-task-lock.ts';
 import { syncDramaReferences } from './references.ts';
 import type { DramaMedia } from './shot-media-contracts.ts';
 
@@ -54,8 +54,8 @@ async function dropRender(client: PoolClient, row: CompositionRenderRow) {
   ]);
 }
 
-async function markDispatch(db: DramaDatabase, row: CompositionRenderRow) {
-  return db.write(row.ownerId, async (client) => {
+async function markDispatch(db: DramaDatabase, session: PoolClient, row: CompositionRenderRow) {
+  return db.writeOnSession(session, row.ownerId, async (client) => {
     const current = await scope(client, row);
     if (!current.episode) {
       await dropRender(client, row);
@@ -75,8 +75,13 @@ async function markDispatch(db: DramaDatabase, row: CompositionRenderRow) {
   });
 }
 
-async function finish(db: DramaDatabase, row: CompositionRenderRow, job: MediaJob) {
-  await db.write(row.ownerId, async (client) => {
+async function finish(
+  db: DramaDatabase,
+  session: PoolClient,
+  row: CompositionRenderRow,
+  job: MediaJob,
+) {
+  await db.writeOnSession(session, row.ownerId, async (client) => {
     const current = await scope(client, row);
     if (job.status === 'succeeded' && !current.composition)
       await markHistorySourceDeleted(client, row.ownerId, row.snapshot.business.context!);
@@ -100,45 +105,56 @@ async function finish(db: DramaDatabase, row: CompositionRenderRow, job: MediaJo
         },
       ],
       'video',
+      { ownerLocked: true },
     );
     await save(client, row, 'succeeded', null, job.jobId, assetId, job.updatedAt);
   });
 }
 
-async function advance(db: DramaDatabase, row: CompositionRenderRow, media: DramaMedia) {
+async function advance(
+  db: DramaDatabase,
+  session: PoolClient,
+  row: CompositionRenderRow,
+  media: DramaMedia,
+) {
   const actor = { userId: row.ownerId };
   const lookup = () => media.findForBusiness(actor, row.nativeRequestId);
   let job =
     row.nativeJobId === null ? await lookup() : await media.getForBusiness(actor, row.nativeJobId);
   if (job === null) {
-    if (row.state === 'unknown' || !(await markDispatch(db, row))) return;
-    try {
-      job = (await media.createForBusiness(actor, row.snapshot.request, row.snapshot.business)).job;
-    } catch (error) {
-      job = await lookup();
-      if (job === null) {
-        // Native admission is idempotent. A lost acknowledgement never changes the request identity.
-        await db.write(row.ownerId, async (client) => {
-          const current = await scope(client, row);
-          if (!current.episode && error instanceof HttpError) {
-            await dropRender(client, row);
-          } else if (error instanceof HttpError) {
-            await save(client, row, 'failed', error.code);
-          } else {
-            await save(client, row, 'unknown', 'COMPOSITION_RENDER_ADMISSION_UNKNOWN');
-          }
-        });
-        return;
-      }
+    if (row.state === 'unknown' || !(await markDispatch(db, session, row))) return;
+    const found = await observeMediaDispatch(
+      async () =>
+        (await media.createForBusiness(actor, row.snapshot.request, row.snapshot.business)).job,
+      lookup,
+      'COMPOSITION_RENDER_ADMISSION_UNKNOWN',
+    );
+    if (found.job === null) {
+      await db.writeOnSession(session, row.ownerId, async (client) => {
+        const current = await scope(client, row);
+        if (!current.episode && found.status !== 'unknown') await dropRender(client, row);
+        else await save(client, row, found.status, found.errorCode);
+      });
+      return;
     }
+    job = found.job;
   }
   if (job.status === 'succeeded' || job.status === 'failed' || job.status === 'cancelled') {
-    await finish(db, row, job);
+    try {
+      await finish(db, session, row, job);
+    } catch (error) {
+      if (!outputUnavailable(error)) throw error;
+      await db.writeOnSession(session, row.ownerId, (client) =>
+        save(client, row, 'failed', error.code, job.jobId, null, job.updatedAt),
+      );
+    }
     return;
   }
   const state = job.status === 'reconciling' ? 'unknown' : 'running';
   if (row.state !== state || row.errorCode !== job.errorCode || row.nativeJobId !== job.jobId)
-    await db.write(row.ownerId, (client) => save(client, row, state, job.errorCode, job.jobId));
+    await db.writeOnSession(session, row.ownerId, (client) =>
+      save(client, row, state, job.errorCode, job.jobId),
+    );
 }
 
 export async function roundCompositionRenders(db: DramaDatabase, media: DramaMedia): Promise<void> {
@@ -153,7 +169,7 @@ export async function roundCompositionRenders(db: DramaDatabase, media: DramaMed
   );
   for (const { id } of rows) {
     try {
-      await withMediaTaskLock(db.pool, id, async (client) => {
+      await withDramaTaskLock(db.pool, id, async (client) => {
         const row = (
           await client.query<CompositionRenderRow>(
             `SELECT ${renderColumns} FROM mio_drama_composition_renders
@@ -161,7 +177,7 @@ export async function roundCompositionRenders(db: DramaDatabase, media: DramaMed
             [id],
           )
         ).rows[0];
-        if (row !== undefined) await advance(db, row, media);
+        if (row !== undefined) await advance(db, client, row, media);
       });
     } catch {
       log.error('DRAMA_COMPOSITION_RENDER_ROUND_FAILED');

@@ -1,7 +1,7 @@
+import type { DramaTaskClient } from './media-task-lock.ts';
 import { createLogger } from '@mio/foundation/logging';
-import { AssetLibraryError } from '../asset-library/contracts.ts';
-import { withMediaTaskLock } from './media-task-lock.ts';
-import { observeMediaDispatch } from './shot-media-runner.ts';
+import { withDramaTaskLock } from './media-task-lock.ts';
+import { observeMediaDispatch, outputUnavailable } from './media-dispatch.ts';
 import type { DramaVideos, ShotVideoResult, ShotVideoTaskRow } from './shot-video-contracts.ts';
 import { ShotVideoResults } from './shot-video-results.ts';
 import type { ShotVideoStore } from './shot-videos.ts';
@@ -50,7 +50,7 @@ export class ShotVideoRunner {
     );
     for (const { id } of tasks.rows) {
       try {
-        await withMediaTaskLock(pool, id, async (client) => {
+        await withDramaTaskLock(pool, id, async (client) => {
           const task = (
             await client.query<ShotVideoTaskRow>(
               `SELECT ${taskColumns} FROM mio_drama_tasks WHERE id=$1 AND action='shot_video'`,
@@ -61,12 +61,12 @@ export class ShotVideoRunner {
           const active = task.output.findIndex(
             (item) => item.status === 'pending' || item.status === 'processing',
           );
-          if (active >= 0) await this.advance(task, active, videos);
+          if (active >= 0) await this.advance(client, task, active, videos);
           else {
             for (const [index, result] of task.output.entries())
               if (
                 (result.status === 'unknown' || result.recovery !== undefined) &&
-                (await this.advance(task, index, videos))
+                (await this.advance(client, task, index, videos))
               )
                 break;
           }
@@ -78,6 +78,7 @@ export class ShotVideoRunner {
   }
 
   private async advance(
+    client: DramaTaskClient,
     task: ShotVideoTaskRow,
     index: number,
     videos: DramaVideos,
@@ -86,7 +87,7 @@ export class ShotVideoRunner {
     if (request === null) return false;
     const result = task.output[index]!;
     const dispatch = result.status === 'pending';
-    if (dispatch && !(await this.results.start(task, index, videos))) return true;
+    if (dispatch && !(await this.results.start(client, task, index, videos))) return true;
     const actor = { userId: task.ownerId };
     const found = await observeMediaDispatch(
       dispatch
@@ -99,8 +100,10 @@ export class ShotVideoRunner {
       'VIDEO_ADMISSION_UNKNOWN',
     );
     if (found.job === null) {
-      if (result.status === found.status && result.errorCode === found.errorCode) return false;
+      if (!dispatch && result.status === found.status && result.errorCode === found.errorCode)
+        return false;
       await this.results.save(
+        client,
         task,
         index,
         { ...result, status: found.status, errorCode: found.errorCode },
@@ -155,17 +158,20 @@ export class ShotVideoRunner {
         (!conflict || !fresh)
       )
         return false;
-      await this.results.save(task, index, next, videos, fresh);
+      await this.results.save(client, task, index, next, videos, fresh);
       return true;
     }
     try {
-      await this.results.finish(task, index, next, videos, job);
+      await this.results.finish(client, task, index, next, videos, job);
     } catch (error) {
-      if (!(error instanceof AssetLibraryError) || error.code !== 'ASSET_NOT_FOUND') throw error;
+      if (!outputUnavailable(error)) throw error;
+      const { recovery: discarded, ...unrecoverable } = next;
+      void discarded;
       await this.results.save(
+        client,
         task,
         index,
-        { ...next, status: 'failed', errorCode: error.code },
+        { ...unrecoverable, status: 'failed', errorCode: error.code },
         videos,
       );
     }

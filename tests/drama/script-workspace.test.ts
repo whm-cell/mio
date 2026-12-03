@@ -968,3 +968,87 @@ it('binds drama-script context with exactly three keys, adopts an explicit compl
   expect(f.providerTransport).not.toHaveBeenCalled();
   expect(f.modelResponses).toHaveLength(0);
 });
+
+it('keeps dialogue context bytes and published numbering while projecting out script bodies', async () => {
+  const p = await project();
+  const ownerId = f.owner.userId;
+  const conversationId = randomUUID(),
+    first = randomUUID(),
+    second = randomUUID();
+  const story: ScriptStructure = {
+    schema: 'mio.drama.structure.v1',
+    worldbuilding: '山城',
+    scriptDesign: '开场设计',
+    items: [
+      { itemId: first, title: '甲', summary: '先发生', text: '私有正文甲'.repeat(12_000) },
+      { itemId: second, title: '乙', summary: '再发生', text: '私有正文乙'.repeat(12_000) },
+    ],
+    subjects: [{ kind: 'prop', name: '钥匙', description: '铜制' }],
+  };
+  await f.pool.query(
+    'UPDATE mio_drama_script_workspaces SET conversation_id=$2 WHERE project_id=$1',
+    [p.id, conversationId],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_drama_episodes
+    (owner_id,project_id,episode_number,title,summary,text,item_id)
+    VALUES ($1,$2,8,'正式甲','正式概要甲',$3,$4),($1,$2,4,'正式乙','正式概要乙',$3,$5)`,
+    [ownerId, p.id, '未参与对话的分集正文字节'.repeat(8000), first, second],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_drama_structures
+    (owner_id,project_id,revision,data,published_revision,published_data)
+    VALUES($1,$2,1,$3,1,$3)`,
+    [ownerId, p.id, JSON.stringify(story)],
+  );
+  const resolve = () =>
+    f.dramaStore.dialogue.resolveContext({
+      ownerId,
+      conversationId,
+      signal: new AbortController().signal,
+    });
+  const summary = (episodeNumbers: readonly number[]) =>
+    JSON.stringify({
+      scriptDesign: story.scriptDesign,
+      episodes: story.items.map(({ itemId, title, summary }, index) => ({
+        itemId,
+        episodeNumber: episodeNumbers[index],
+        title,
+        summary,
+      })),
+    });
+  expect(await resolve()).toEqual({
+    ownerId,
+    conversationId,
+    snapshot: {
+      scriptSummary: summary([8, 4]),
+      worldbuilding: JSON.stringify({
+        visualStyle: p.visualStyle,
+        creationMode: p.creationMode,
+        aspectRatio: p.aspectRatio,
+        setting: '山城',
+      }),
+      characters: ['{"kind":"prop","name":"钥匙","description":"铜制"}'],
+    },
+  });
+
+  await f.pool.query('UPDATE mio_drama_structures SET published_data=$2 WHERE project_id=$1', [
+    p.id,
+    JSON.stringify({ ...story, items: [...story.items].reverse() }),
+  ]);
+  expect((await resolve())?.snapshot.scriptSummary).toBe(summary([1, 2]));
+
+  await f.pool.query(
+    'UPDATE mio_drama_structures SET data=NULL,published_data=NULL WHERE project_id=$1',
+    [p.id],
+  );
+  expect((await resolve())?.snapshot.scriptSummary).toBe(
+    JSON.stringify({
+      scriptDesign: '',
+      episodes: [
+        { itemId: second, episodeNumber: 4, title: '正式乙', summary: '正式概要乙' },
+        { itemId: first, episodeNumber: 8, title: '正式甲', summary: '正式概要甲' },
+      ],
+    }),
+  );
+});

@@ -31,15 +31,20 @@ export class SubjectStore {
   }
 
   /** One owned subject load; writers pass this snapshot down rather than reauthorizing it. */
-  async snapshot(client: Pick<PoolClient, 'query'>, ownerId: string, id: string, writing = false) {
+  async snapshot(
+    client: Pick<PoolClient, 'query'>,
+    ownerId: string,
+    id: string,
+    access: boolean | 'active' = false,
+  ) {
     const subject = (
       await client.query<SubjectRow>(
-        `SELECT ${subjectColumns} FROM mio_drama_subjects WHERE owner_id=$1 AND id=$2${writing ? ' FOR UPDATE' : ''}`,
+        `SELECT ${subjectColumns} FROM mio_drama_subjects WHERE owner_id=$1 AND id=$2${access === true ? ' FOR UPDATE' : ''}`,
         [ownerId, id],
       )
     ).rows[0];
     if (!subject) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'SUBJECT_NOT_FOUND');
-    const project = await this.db.project(client, ownerId, subject.projectId, writing);
+    const project = await this.db.project(client, ownerId, subject.projectId, access);
     return { subject, project };
   }
 
@@ -287,5 +292,6 @@ export async function syncSubjectReferences(
     projectId,
     [{ position: { kind: 'subject', id }, assetIds: assets.rows.map((row) => row.id) }],
     'image',
+    { ownerLocked: true },
   );
 }

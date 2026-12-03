@@ -66,23 +66,24 @@ export function deleteDramaAccount(store: AccountDomainStore, ownerId: string) {
         AND NOT EXISTS(SELECT 1 FROM mio_drama_episode_subjects s WHERE s.episode_id=e.id)
         AND NOT EXISTS(SELECT 1 FROM mio_drama_storyboard_sets v WHERE v.episode_id=e.id)
         AND NOT EXISTS(SELECT 1 FROM mio_drama_script_sources s WHERE s.episode_id=e.id)
-        AND NOT EXISTS(SELECT 1 FROM mio_drama_compositions c WHERE c.episode_id=e.id)
-        AND NOT EXISTS(SELECT 1 FROM mio_drama_exports x WHERE x.episode_id=e.id)
+        AND NOT EXISTS(SELECT 1 FROM mio_drama_compositions c WHERE c.owner_id=$1 AND c.episode_id=e.id)
+        AND NOT EXISTS(SELECT 1 FROM mio_drama_exports x WHERE x.owner_id=$1 AND x.episode_id=e.id)
       ORDER BY e.id LIMIT 100)`,
       [ownerId],
     );
     await client.query(
       `DELETE FROM mio_drama_projects WHERE id IN (
       SELECT p.id FROM mio_drama_projects p WHERE p.owner_id=$1
-        AND NOT EXISTS(SELECT 1 FROM mio_drama_operations o WHERE o.source_project_id=p.id)
-        AND NOT EXISTS(SELECT 1 FROM mio_drama_tasks t WHERE t.project_id=p.id)
-        AND NOT EXISTS(SELECT 1 FROM mio_drama_composition_renders r WHERE r.project_id=p.id)
-        AND NOT EXISTS(SELECT 1 FROM mio_drama_script_revisions r WHERE r.project_id=p.id)
+        AND NOT EXISTS(SELECT 1 FROM mio_drama_operations o WHERE o.owner_id=$1 AND o.source_project_id=p.id)
+        AND NOT EXISTS(SELECT 1 FROM mio_drama_tasks t WHERE t.owner_id=$1 AND t.project_id=p.id)
+        AND NOT EXISTS(SELECT 1 FROM mio_drama_composition_renders r WHERE r.owner_id=$1 AND r.project_id=p.id)
+        AND NOT EXISTS(SELECT 1 FROM mio_drama_exports x WHERE x.owner_id=$1 AND x.project_id=p.id)
+        AND NOT EXISTS(SELECT 1 FROM mio_drama_script_revisions r WHERE r.owner_id=$1 AND r.project_id=p.id)
         AND NOT EXISTS(SELECT 1 FROM mio_drama_script_sources s WHERE s.project_id=p.id)
-        AND NOT EXISTS(SELECT 1 FROM mio_drama_structures s WHERE s.project_id=p.id)
+        AND NOT EXISTS(SELECT 1 FROM mio_drama_structures s WHERE s.owner_id=$1 AND s.project_id=p.id)
         AND NOT EXISTS(SELECT 1 FROM mio_drama_subjects s WHERE s.project_id=p.id)
         AND NOT EXISTS(SELECT 1 FROM mio_drama_episodes e WHERE e.project_id=p.id)
-        AND NOT EXISTS(SELECT 1 FROM mio_drama_script_workspaces w WHERE w.project_id=p.id)
+        AND NOT EXISTS(SELECT 1 FROM mio_drama_script_workspaces w WHERE w.owner_id=$1 AND w.project_id=p.id)
       ORDER BY p.id LIMIT 100)`,
       [ownerId],
     );

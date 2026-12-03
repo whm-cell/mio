@@ -84,7 +84,9 @@ export async function syncShotImageInputs(
     });
   }
   if (holds.length > 0)
-    await syncDramaReferences(client, task.ownerId, task.projectId, holds, 'image');
+    await syncDramaReferences(client, task.ownerId, task.projectId, holds, 'image', {
+      ownerLocked: true,
+    });
 }
 
 export async function projectMediaSubjects(client: PoolClient, project: ProjectRow) {

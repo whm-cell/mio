@@ -6,7 +6,8 @@ import { createLogger } from '@mio/foundation/logging';
 import type { MediaBusinessContext } from '../compute/media/model.ts';
 import { DramaError } from './contracts.ts';
 import { checkRevision } from './database.ts';
-import { withMediaTaskLock } from './media-task-lock.ts';
+import { outputUnavailable, retryableAdmission } from './media-dispatch.ts';
+import { withDramaTaskLock } from './media-task-lock.ts';
 import { syncDramaReferences } from './references.ts';
 import type { TaskRow } from './script-contracts.ts';
 import type {
@@ -82,6 +83,7 @@ function pinMediaEditInput(client: PoolClient, task: ShotMediaEditTaskRow, relea
       },
     ],
     'video',
+    { ownerLocked: true },
   );
 }
 
@@ -179,13 +181,13 @@ export class ShotMediaEdits {
     );
     for (const { id } of rows) {
       try {
-        await withMediaTaskLock(pool, id, async (client) => {
+        await withDramaTaskLock(pool, id, async (client) => {
           const { rows } = await client.query<ShotMediaEditTaskRow>(
             `SELECT ${taskColumns} FROM mio_drama_tasks
               WHERE id=$1 AND state IN ('pending','running','unknown')`,
             [id],
           );
-          if (rows[0] !== undefined) await this.advance(rows[0], media);
+          if (rows[0] !== undefined) await this.advance(client, rows[0], media);
         });
       } catch {
         log.error('DRAMA_SHOT_MEDIA_EDIT_ROUND_FAILED');
@@ -203,22 +205,27 @@ export class ShotMediaEdits {
     });
   }
 
-  private async advance(task: ShotMediaEditTaskRow, media: DramaMedia) {
+  private async advance(session: PoolClient, task: ShotMediaEditTaskRow, media: DramaMedia) {
     const actor = { userId: task.ownerId };
     const { request, business } = task.input;
     let previousState = task.state;
     let previousError = task.errorCode;
-    let job =
-      task.state === 'pending' ? null : await media.findForBusiness(actor, request.requestId);
+    const lookup = () => media.findForBusiness(actor, request.requestId);
+    let job = task.state === 'pending' ? null : await lookup();
     if (job === null) {
-      const active = await this.storyboards.db.write(task.ownerId, async (client) => {
-        if ((await this.current(client, task)) === null) {
-          await this.persist(client, task, 'conflicted', 'REVISION_CONFLICT');
-          return false;
-        }
-        if (task.state !== 'running') await this.persist(client, task, 'running', null);
-        return true;
-      });
+      if (task.state === 'unknown') return;
+      const active = await this.storyboards.db.writeOnSession(
+        session,
+        task.ownerId,
+        async (client) => {
+          if ((await this.current(client, task)) === null) {
+            await this.persist(client, task, 'conflicted', 'REVISION_CONFLICT');
+            return false;
+          }
+          if (task.state !== 'running') await this.persist(client, task, 'running', null);
+          return true;
+        },
+      );
       if (!active) return;
       previousState = 'running';
       previousError = null;
@@ -226,35 +233,26 @@ export class ShotMediaEdits {
         job = (await media.createForBusiness(actor, request, business)).job;
       } catch (error) {
         if (!(error instanceof HttpError)) throw error;
-        await this.storyboards.db.write(task.ownerId, (client) =>
-          this.persist(client, task, 'failed', error.code),
-        );
-        return;
+        const retryable = retryableAdmission(error);
+        if (retryable) job = await lookup();
+        if (job === null) {
+          await this.storyboards.db.writeOnSession(session, task.ownerId, (client) =>
+            this.persist(client, task, retryable ? 'pending' : 'failed', error.code),
+          );
+          return;
+        }
       }
     }
+
     if (job.status === 'succeeded') {
-      const output = job.outputs[0]!;
-      await this.storyboards.db.write(task.ownerId, async (client) => {
-        const shot = await this.current(client, task);
-        if (shot === null) return this.persist(client, task, 'conflicted', 'REVISION_CONFLICT');
-        const candidate = await this.storyboards.appendCandidate(client, task.ownerId, shot, {
-          assetId: output.assetId,
-          mediaType: task.action === 'shot_frame' ? 'image' : 'video',
-          source: 'edited',
-          displayPrompt: null,
-          taskId: task.id,
-          outputIndex: 0,
-        });
-        const revision = await this.storyboards.touchShot(client, shot);
-        return this.persist(
-          client,
-          task,
-          'succeeded',
-          null,
-          { assetId: candidate.assetId, candidateId: candidate.id },
-          revision,
+      try {
+        await this.finish(session, task, job.outputs[0]!.assetId);
+      } catch (error) {
+        if (!outputUnavailable(error)) throw error;
+        await this.storyboards.db.writeOnSession(session, task.ownerId, (client) =>
+          this.persist(client, task, 'failed', error.code),
         );
-      });
+      }
       return;
     }
     const state =
@@ -264,9 +262,33 @@ export class ShotMediaEdits {
           ? 'unknown'
           : 'running';
     if (state !== previousState || job.errorCode !== previousError)
-      await this.storyboards.db.write(task.ownerId, (client) =>
+      await this.storyboards.db.writeOnSession(session, task.ownerId, (client) =>
         this.persist(client, task, state, job.errorCode),
       );
+  }
+
+  private async finish(session: PoolClient, task: ShotMediaEditTaskRow, assetId: string) {
+    await this.storyboards.db.writeOnSession(session, task.ownerId, async (client) => {
+      const shot = await this.current(client, task);
+      if (shot === null) return this.persist(client, task, 'conflicted', 'REVISION_CONFLICT');
+      const candidate = await this.storyboards.appendCandidate(client, task.ownerId, shot, {
+        assetId,
+        mediaType: task.action === 'shot_frame' ? 'image' : 'video',
+        source: 'edited',
+        displayPrompt: null,
+        taskId: task.id,
+        outputIndex: 0,
+      });
+      const revision = await this.storyboards.touchShot(client, shot);
+      return this.persist(
+        client,
+        task,
+        'succeeded',
+        null,
+        { assetId: candidate.assetId, candidateId: candidate.id },
+        revision,
+      );
+    });
   }
 
   private async persist(

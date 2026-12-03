@@ -16,7 +16,18 @@ export function legacySubjectImageTask(task?: TaskAlias) {
 }
 
 export const imageObservationIndexSQL = `
-CREATE INDEX IF NOT EXISTS mio_drama_tasks_image_observation ON mio_drama_tasks(created_at,id)
+-- Upgrade the previous time-only index once.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_index WHERE indrelid='mio_drama_tasks'::regclass
+      AND indexrelid=to_regclass('mio_drama_tasks_image_observation')
+      AND pg_get_indexdef(indexrelid,1,true)<>'action'
+  ) THEN
+    DROP INDEX mio_drama_tasks_image_observation;
+  END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS mio_drama_tasks_image_observation ON mio_drama_tasks(action,created_at,id)
   WHERE action IN ${imageActions} AND state IN ${stoppedStates}
     AND (output @? ${unsettledImage} OR (${legacySubjectImageTask()}));
 `;

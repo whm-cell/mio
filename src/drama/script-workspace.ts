@@ -23,6 +23,20 @@ export class ScriptWorkspace {
     return { ...workspace, project };
   }
 
+  async admission(
+    client: PoolClient,
+    ownerId: string,
+    projectId: string,
+    baseRevision: number,
+    writing = false,
+  ) {
+    const project = await this.db.project(client, ownerId, projectId, writing ? true : 'active');
+    const workspace = await this.db.workspaceState(client, projectId);
+    checkRevision(workspace.revision, baseRevision);
+    editable(workspace);
+    return { ...workspace, projectRevision: project.revision };
+  }
+
   async structure(
     client: Pick<PoolClient, 'query'>,
     projectId: string,
@@ -134,7 +148,7 @@ export class ScriptWorkspace {
   }
 }
 
-export function editable(workspace: WorkspaceRow): void {
+export function editable(workspace: Pick<WorkspaceRow, 'stage'>): void {
   if (workspace.stage === 'published')
     throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_PUBLISHED');
 }

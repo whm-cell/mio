@@ -545,3 +545,136 @@ describe('Jianying draft archive', () => {
     expect(putArchive).toHaveBeenCalledWith(key, archive.bytes, sha256Bytes(archive.bytes), signal);
   });
 });
+
+it('packages a JPEG with a harmless EXIF warning using its display geometry and original bytes', async () => {
+  const original = await sharp({
+    create: { width: 16, height: 9, channels: 3, background: '#5a93c8' },
+  })
+    .withMetadata({ orientation: 6 })
+    .jpeg()
+    .toBuffer();
+  const exif = original.indexOf(Buffer.from('Exif\0\0'));
+  expect(exif).toBeGreaterThan(0);
+  const tiff = exif + 6;
+  const ifd = tiff + original.readUInt32LE(tiff + 4);
+  const entry = Array.from(
+    { length: original.readUInt16LE(ifd) },
+    (_, index) => ifd + 2 + index * 12,
+  ).find((offset) => original.readUInt16LE(offset) === 0x0128)!;
+  expect(original.readUInt16LE(entry + 8)).toBe(2);
+  original.writeUInt16LE(4, entry + 8);
+
+  const warnings: string[] = [];
+  const metadata = await sharp(original)
+    .on('warning', (warning: string) => warnings.push(warning))
+    .metadata();
+  expect(warnings).toContain('unknown EXIF resolution unit');
+  expect(metadata).toMatchObject({ width: 16, height: 9, autoOrient: { width: 9, height: 16 } });
+
+  const image: JianyingAsset = {
+    assetId: randomUUID(),
+    key: 'warning-jpeg',
+    contentType: 'image/jpeg',
+    sizeBytes: original.length,
+    width: null,
+    height: null,
+    durationSeconds: null,
+  };
+  const archive = await buildJianyingExport(
+    {
+      ...videoDraft,
+      aspectRatio: 'auto',
+      items: [{ ...videoItem, kind: 'image', assetId: image.assetId }],
+    },
+    [image],
+    storage([image.key, original]),
+    signal,
+    identity,
+  );
+  const root = archive.filename.slice(0, -4);
+  const zip = openZip(archive.bytes);
+  expect(zip.read(root + '/Resources/' + image.assetId + '.jpg')).toEqual(original);
+  expect(JSON.parse(zip.read(root + '/draft_content.json').toString('utf8'))).toMatchObject({
+    materials: { videos: [{ width: 9, height: 16 }] },
+  });
+});
+
+it('reads mixed original batches in parallel and writes the same ZIP when completion order is reversed', async () => {
+  const photo = await sharp({
+    create: { width: 4, height: 3, channels: 3, background: '#446688' },
+  })
+    .jpeg()
+    .toBuffer();
+  const photos: JianyingAsset[] = Array.from({ length: 5 }, (_, i) => ({
+    assetId: randomUUID(),
+    key: 'photo' + i,
+    contentType: 'image/jpeg',
+    sizeBytes: photo.length,
+    width: null,
+    height: null,
+    durationSeconds: null,
+  }));
+  const videos: JianyingAsset[] = Array.from({ length: 7 }, (_, i) => ({
+    ...videoAsset,
+    assetId: randomUUID(),
+    key: 'video' + i,
+    etag: 'etag:video' + i,
+  }));
+  const voices: JianyingAsset[] = Array.from({ length: 2 }, (_, i) => ({
+    ...voiceAsset,
+    assetId: randomUUID(),
+    key: 'voice' + i,
+    etag: 'etag:voice' + i,
+  }));
+  const ordered = [photos[0]!, ...videos, ...photos.slice(1), ...voices];
+  const originals: [string, Buffer][] = ordered.map((asset) => [
+    asset.key,
+    asset.contentType === 'image/jpeg' ? photo : asset.contentType === 'video/mp4' ? video : voice,
+  ]);
+  const draft: JianyingDraft = {
+    ...videoDraft,
+    items: ordered.map((asset, index) => ({
+      ...videoItem,
+      assetId: asset.assetId,
+      startSeconds: index,
+      kind:
+        asset.contentType === 'image/jpeg'
+          ? 'image'
+          : asset.contentType === 'video/mp4'
+            ? 'video'
+            : 'audio',
+    })),
+    tracks: [...videoDraft.tracks, { kind: 'audio', index: 0 }],
+  };
+  const baseline = await buildJianyingExport(
+    draft,
+    ordered,
+    storage(...originals),
+    signal,
+    identity,
+  );
+  const objects = storage(...originals);
+  const data = new Map(originals);
+  const waiting: Array<() => void> = [];
+  let releasing = false;
+  objects.readMedia.mockImplementation(async (key) => {
+    if (!releasing) await new Promise<void>((resolve) => waiting.push(resolve));
+    return data.get(key)!;
+  });
+  const reversed = buildJianyingExport(draft, ordered, objects, signal, identity);
+  try {
+    // Photos finish in their metadata batches, then non-photo reads finish in ZIP order batches.
+    for (const count of [4, 1, 1, 4, 2, 2]) {
+      await vi.waitFor(() => expect(waiting).toHaveLength(count));
+      for (const release of waiting.splice(0).reverse()) release();
+    }
+    const actual = await reversed;
+    expect(actual.bytes).toEqual(baseline.bytes);
+    expect(actual.sha256).toBe(baseline.sha256);
+    expect(objects.readMedia).toHaveBeenCalledTimes(ordered.length);
+  } finally {
+    releasing = true;
+    for (const release of waiting.splice(0)) release();
+    await reversed.catch(() => {});
+  }
+});

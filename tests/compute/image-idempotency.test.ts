@@ -8,9 +8,78 @@ import type { GenerationRequest } from '../../src/generations/image/execution.ts
 import { createGenerationHandler } from '../../src/generations/image/http.ts';
 import type { ImageAdmissionSnapshot } from '../../src/providers/contracts.ts';
 import { generationFixture } from '../generations/fixture.ts';
+import { listenLoopback } from '../support/http-server.ts';
 
 const geometry = { left: 16, top: 0, right: 32, bottom: 8 };
 const reorderedGeometry = { bottom: 8, right: 32, top: 0, left: 16 };
+
+it.each([
+  ['image-vidu-q2', 'imageAssetId', 'generate'],
+  ['image-kling-v3-omni', 'imageAssetIds', 'generate'],
+  ['gpt-image-2', 'imageAssetId', 'edit'],
+] as const)(
+  'admits %s with %s and replays the omitted operation',
+  async (model, field, operation) => {
+    const isAsync = model !== 'gpt-image-2';
+    const f = await generationFixture(isAsync ? model : undefined);
+    const origin = 'https://app.fixture';
+    const handle = createGenerationHandler(await f.start(), async () => f.actor, [origin]);
+    const server = createServer((request, response) => void handle(request, response));
+    try {
+      const { port } = await listenLoopback(server);
+      const source = await f.addImageSource();
+      const intent = {
+        prompt: 'reference admission',
+        [field]: field === 'imageAssetId' ? source.assetId : [source.assetId],
+        ...(isAsync ? { async: true } : {}),
+      };
+      const requestId = randomUUID();
+      const modelRef = isAsync ? f.asyncModelRef : f.modelRef;
+      const snapshot = vi.spyOn(f.provider, 'snapshotImage');
+      if (!isAsync) {
+        const saved = await f.provider.snapshotImage(f.actor, modelRef);
+        // Older edit-capable OpenAI routes could also advertise reference generation.
+        snapshot.mockResolvedValueOnce({
+          ...saved,
+          route: {
+            ...saved.route,
+            paramSpec: { ...saved.route.paramSpec, allowGenerateReferences: true },
+          },
+        });
+      }
+      const post = (parameters: typeof intent & { operation?: typeof operation }) =>
+        fetch(`http://127.0.0.1:${port}/api/v1/compute/images`, {
+          method: 'POST',
+          headers: { origin, 'content-type': 'application/json' },
+          body: JSON.stringify({ requestId, modelRef, parameters }),
+        });
+      const accepted = await post(intent);
+      expect(accepted.status).toBe(202);
+      const { jobId } = await accepted.json();
+      const { rows } = await f.pool.query(
+        'SELECT command,admitted FROM mio_image_jobs WHERE id=$1',
+        [jobId],
+      );
+      expect(rows[0].admitted.operation).toBe('image.' + operation);
+      expect(rows[0].command.input).toMatchObject({
+        operation,
+        ...(isAsync ? { images: [source] } : { image: source }),
+      });
+      snapshot.mockClear();
+      const replay = await post(intent);
+      expect(replay.status).toBe(202);
+      expect(await replay.json()).toMatchObject({ jobId });
+      const changed = await post({ ...intent, operation });
+      expect(changed.status).toBe(409);
+      expect(await changed.json()).toMatchObject({ error: { code: 'REQUEST_CONFLICT' } });
+      expect(snapshot).not.toHaveBeenCalled();
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await f.close();
+    }
+  },
+);
 
 function legacyHash(modelRef: string, parameters: Record<string, unknown>): string {
   const topLevelOnly = Object.fromEntries(

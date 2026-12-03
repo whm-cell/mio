@@ -33,10 +33,12 @@ beforeAll(async () => {
     expect(submissions).toContain(id);
     queries.push(id);
     await heldQuery.get(id);
+    if (!ready.has(id))
+      return Response.json({ code: 0, data: { task_id: id, task_status: 'failed' } });
     return Response.json({
       code: 0,
       data: {
-        task_id: ready.has(id) ? id : 'different-upstream-task',
+        task_id: id,
         task_status: 'succeed',
         task_result: { images: [{ url: 'https://cdn.kling.example/recovered.png' }] },
       },

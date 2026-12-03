@@ -58,6 +58,30 @@ it('emits only allowed UUID correlations and contains sink failures', () => {
   ).not.toThrow();
 });
 
+it('limits upstream request IDs and sync failure labels to their diagnostic event', () => {
+  const lines: string[] = [];
+  const log = createLogger('app', 'generation-executor', (line) => {
+    lines.push(line);
+  });
+  const context = { driver: 'openai-images', errorCode: 'IMAGE_AUTH', requestId: 'ola.req:1' };
+  log.warn('IMAGE_SYNC_SUBMIT_FAILED', context);
+  expect(JSON.parse(lines[0]!)).toMatchObject(context);
+  log.warn('OTHER_EVENT', context);
+  log.warn('IMAGE_SYNC_SUBMIT_FAILED', {
+    driver: 'credential',
+    errorCode: 'raw-message',
+    requestId: 'x'.repeat(129),
+  });
+  for (const line of lines.slice(1))
+    expect(Object.keys(JSON.parse(line)).sort()).toEqual([
+      'component',
+      'event',
+      'level',
+      'service',
+      'timestamp',
+    ]);
+});
+
 it('whitelists safe integer image diagnostics and closed query outcomes', () => {
   const lines: string[] = [];
   const jobId = createId();

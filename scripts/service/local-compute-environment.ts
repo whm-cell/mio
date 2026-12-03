@@ -83,6 +83,7 @@ export function localWorkerEnvironment(
     MIO_COMPUTE_INSTANCE_ID: values.MIO_LOCAL_COMPUTE_INSTANCE_ID,
     ...Object.fromEntries(
       [
+        'MIO_COMPUTE_WORKER_INSTANCE_IDS',
         'MIO_COS_BUCKET',
         'MIO_COS_REGION',
         'MIO_COS_SECRET_ID',

@@ -5,6 +5,27 @@ export interface ShotDialogue {
   readonly speaker: string;
   readonly text: string;
   readonly subjectId?: string;
+  readonly emotion?: string;
+  readonly speed?: number;
+}
+
+export const SHOT_SPEECH_MIN_SPEED = 0.5;
+export const SHOT_SPEECH_MAX_SPEED = 2;
+
+export interface ShotDirectorMeta {
+  readonly shotGoal: string;
+  readonly emotionalTone: string;
+  readonly soundEffects: readonly string[];
+  readonly bgmMood: string;
+}
+
+export function shotDirectorMeta({
+  shotGoal = '',
+  emotionalTone = '',
+  soundEffects = [],
+  bgmMood = '',
+}: Partial<ShotDirectorMeta>): ShotDirectorMeta {
+  return { shotGoal, emotionalTone, soundEffects, bgmMood };
 }
 
 export interface DraftAssetReference {
@@ -27,7 +48,7 @@ export const emptyCreationForm: CreationForm = {
   references: [],
 };
 
-export interface ShotFields extends Omit<ImportedShot, 'dialogues'> {
+export interface ShotFields extends Omit<ImportedShot, 'dialogues'>, ShotDirectorMeta {
   readonly dialogues: readonly ShotDialogue[];
   readonly imagePrompt: string;
   readonly videoPrompt: string;

@@ -3,6 +3,7 @@ import type { ParseResult, PromptInput, StructuredPromptSpec } from '../prompts/
 import { formatDataBlock } from '../prompts/envelope.ts';
 import {
   storyboardGenerationSystem,
+  storyboardRegeneratePriorityPrefix,
   storyboardReworkSystem,
 } from './prompts/storyboard-templates.ts';
 import { createRefTable } from '../prompts/refs.ts';
@@ -19,6 +20,12 @@ import {
   subjectTable,
   validModelString,
 } from './storyboard-spec-fields.ts';
+import {
+  readStoryboardRequirements,
+  shotRequirementIssue,
+  storyboardTotalsIssue,
+} from './storyboard-spec-requirements.ts';
+import type { StoryboardRequirements } from './storyboard-spec-requirements.ts';
 import { STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST } from './storyboard-task-contracts.ts';
 import type {
   StoryboardAnalysisResult,
@@ -29,6 +36,8 @@ import type {
   StoryboardTaskChange,
   StoryboardTaskContent,
   StoryboardTaskNewShot,
+  StoryboardTaskShot,
+  StoryboardTotals,
 } from './storyboard-task-contracts.ts';
 
 const GENERATION_SCHEMA = 'mio.drama.storyboard.v1';
@@ -74,42 +83,46 @@ function withRepair<TInput, TOutput>(
       return {
         prompt:
           spec.buildInput(input).prompt +
-          '\nRepair the invalid JSON, retaining the declared subjects and targets.\n' +
+          '\n修复 JSON，按可验收要求修正画面细节和参数，保留原有主体、目标和剧本对白。\n' +
           formatDataBlock('invalid_output', raw) +
           '\n' +
           formatDataBlock('validation_issues', JSON.stringify(issues)),
         parse: (text) => spec.parseAndValidate(text, input),
+        temperature: 0.1,
       };
     },
   };
 }
 
-export function storyboardGenerateSpec(): StructuredPromptSpec<
-  StoryboardGeneratePromptInput,
-  readonly GenerationContent[]
-> {
+export function storyboardGenerateSpec(
+  requirements?: StoryboardRequirements,
+): StructuredPromptSpec<StoryboardGeneratePromptInput, readonly GenerationContent[]> {
   const system = storyboardGenerationSystem(GENERATION_SCHEMA, shotFieldInstructions);
   return withRepair({
     templateVersion: 'drama.storyboard_generate@v1',
     minOutputTokens: 512,
+    temperature: 0.3,
     buildInput(input) {
       const refs = subjectTable(input.subjects);
       return {
         system,
         sharedContext: sharedContext(input, refs.dictionary),
         prompt:
-          formatDataBlock('user_instruction', encodeShotText(input.instruction, refs)) +
+          (input.partial ? '当前只提供整集的一段，镜数与总时长要求由完整结果统一验收。\n' : '') +
+          storyboardRegeneratePriorityPrefix(encodeShotText(input.instruction, refs)) +
           '\n' +
           formatDataBlock('episode_text', encodeShotText(input.text, refs)),
       };
     },
-    parseAndValidate: parseGeneration,
+    parseAndValidate: (raw, input) =>
+      parseGeneration(raw, input, requirements ?? readStoryboardRequirements(input.instruction)),
   });
 }
 
 function parseGeneration(
   raw: string,
   input: StoryboardGeneratePromptInput,
+  requirements: StoryboardRequirements,
 ): ParseResult<readonly GenerationContent[]> {
   const json = readModelJson(raw);
   if (!json.ok) return json;
@@ -130,9 +143,41 @@ function parseGeneration(
     if (!parsed.ok) return parsed;
     // Complete mode requires exactly the whitelist and parses every supplied field.
     const content = parsed.value as StoryboardTaskContent;
+    const issue = shotRequirementIssue(content, requirements, ['shots', index], index + 1);
+    if (issue !== undefined) return { ok: false, issues: [issue] };
     shots.push({ ...content, subjectIds: subjectIds(content) });
   }
+  const issue = input.partial ? undefined : generationTotalsIssue(requirements, shots);
+  if (issue !== undefined) return { ok: false, issues: [issue] };
   return { ok: true, value: shots };
+}
+
+export function generationTotalsIssue(
+  requirements: StoryboardRequirements,
+  shots: readonly GenerationContent[],
+) {
+  return storyboardTotalsIssue(requirements, {
+    count: shots.length,
+    durationSeconds: shots.reduce((total, shot) => total + shot.durationSeconds, 0),
+  });
+}
+
+export function reworkTotalsIssue(
+  requirements: StoryboardRequirements,
+  shots: readonly StoryboardTaskShot[],
+  changes: readonly StoryboardTaskChange[],
+  outside?: StoryboardTotals,
+) {
+  const durations = new Map(
+    changes.map(({ shotId, changes }) => [shotId, changes.durationSeconds]),
+  );
+  return storyboardTotalsIssue(requirements, {
+    count: shots.length + (outside?.count ?? 0),
+    durationSeconds: shots.reduce(
+      (total, shot) => total + (durations.get(shot.id) ?? shot.durationSeconds),
+      outside?.durationSeconds ?? 0,
+    ),
+  });
 }
 
 function shotTable(input: StoryboardReworkPromptInput) {
@@ -153,9 +198,12 @@ function reworkInput(input: StoryboardReworkPromptInput): PromptInput {
       sharedContext(input, refs.dictionary) + '\n' + formatDataBlock('shot_refs', shots.dictionary),
     prompt:
       (input.partial
-        ? 'This is part of the selected shot sequence. Use empty targets or changes if the instruction applies to a different part.\n'
+        ? '这是已选镜头的一个分块。本块无相关镜头时返回空列表，镜数及总时长由完整结果统一验收。\n'
         : '') +
-      formatDataBlock('user_instruction', encodeShotText(input.instruction, refs)) +
+      (input.outsideSelection === undefined || input.mode === 'analyze'
+        ? ''
+        : `未选镜头共 ${input.outsideSelection.count} 镜、${input.outsideSelection.durationSeconds} 秒，原样计入整集镜数和总时长。\n`) +
+      storyboardRegeneratePriorityPrefix(encodeShotText(input.instruction, refs)) +
       '\n' +
       formatDataBlock(
         'shots',
@@ -167,6 +215,7 @@ function reworkInput(input: StoryboardReworkPromptInput): PromptInput {
 function parseRework(
   raw: string,
   input: StoryboardReworkPromptInput,
+  requirements: StoryboardRequirements,
 ): ParseResult<StoryboardReworkResult> {
   const json = readModelJson(raw);
   if (!json.ok) return json;
@@ -248,6 +297,13 @@ function parseRework(
     const parsed = parseShotContent(item.changes, refs, characters, [...path, 'changes'], false);
     if (!parsed.ok) return parsed;
     const updated = { ...shot, ...parsed.value };
+    const issue = shotRequirementIssue(
+      updated,
+      requirements,
+      [...path, 'changes'],
+      shot.shotNumber,
+    );
+    if (issue !== undefined) return { ok: false, issues: [issue] };
     const mentions = shotSubjectMentions(updated);
     const missing = [...shotSubjectMentions(shot)].filter((id) => !mentions.has(id));
     if (missing.length) {
@@ -261,27 +317,38 @@ function parseRework(
     const ids = [...new Set([...shot.subjectIds, ...subjectIds(updated, mentions)])];
     changes.push({ shotId: shot.id, changes: { ...parsed.value, subjectIds: ids } });
   }
-  return analyze
-    ? {
-        ok: true,
-        value: {
-          mode: 'analyze',
-          targets,
-          needsClarification: value.needsClarification === true,
-          clarification: typeof value.clarification === 'string' ? value.clarification : null,
-        },
-      }
-    : { ok: true, value: { mode: 'execute', changes } };
+  if (analyze)
+    return {
+      ok: true,
+      value: {
+        mode: 'analyze',
+        targets,
+        needsClarification: value.needsClarification === true,
+        clarification: typeof value.clarification === 'string' ? value.clarification : null,
+      },
+    };
+  for (const [index, shot] of input.shots.entries()) {
+    if (seen.has(shot.id)) continue;
+    const issue = shotRequirementIssue(shot, requirements, ['shots', index], shot.shotNumber);
+    if (issue !== undefined) return { ok: false, issues: [issue] };
+  }
+  const issue = input.partial
+    ? undefined
+    : reworkTotalsIssue(requirements, input.shots, changes, input.outsideSelection);
+  return issue === undefined
+    ? { ok: true, value: { mode: 'execute', changes } }
+    : { ok: false, issues: [issue] };
 }
 
-export function storyboardReworkSpec(): StructuredPromptSpec<
-  StoryboardReworkPromptInput,
-  StoryboardReworkResult
-> {
+export function storyboardReworkSpec(
+  requirements?: StoryboardRequirements,
+): StructuredPromptSpec<StoryboardReworkPromptInput, StoryboardReworkResult> {
   return withRepair({
     templateVersion: 'drama.storyboard_rework@v1',
     minOutputTokens: 256,
+    temperature: 0.2,
     buildInput: reworkInput,
-    parseAndValidate: parseRework,
+    parseAndValidate: (raw, input) =>
+      parseRework(raw, input, requirements ?? readStoryboardRequirements(input.instruction, true)),
   });
 }

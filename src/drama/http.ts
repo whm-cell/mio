@@ -53,7 +53,11 @@ import type { HistoryQuery, HistoryCursor, MediaType } from '../asset-library/co
 
 import type { AudioParameters } from '../audio/contracts.ts';
 import { STORYBOARD_SHOT_FIELDS } from './imports/index.ts';
-import { emptyCreationForm } from './storyboard-contracts.ts';
+import {
+  emptyCreationForm,
+  SHOT_SPEECH_MAX_SPEED,
+  SHOT_SPEECH_MIN_SPEED,
+} from './storyboard-contracts.ts';
 import type {
   CreationForm,
   ShotCandidateInput,
@@ -721,6 +725,10 @@ const shotFields = [
   'durationSeconds',
   'imagePrompt',
   'videoPrompt',
+  'shotGoal',
+  'emotionalTone',
+  'soundEffects',
+  'bgmMood',
   'subjectIds',
   'creationForm',
 ] as const;
@@ -756,6 +764,17 @@ function shotDuration(value: unknown): number {
   return value;
 }
 
+function speechSpeed(value: unknown): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isFinite(value) ||
+    value < SHOT_SPEECH_MIN_SPEED ||
+    value > SHOT_SPEECH_MAX_SPEED
+  )
+    invalid();
+  return value;
+}
+
 function readShotFields(body: Record<string, unknown>): Readonly<Partial<ShotFields>> {
   const fields: { -readonly [K in keyof ShotFields]?: ShotFields[K] } = {};
   const closed = STORYBOARD_SHOT_FIELDS;
@@ -765,6 +784,9 @@ function readShotFields(body: Record<string, unknown>): Readonly<Partial<ShotFie
     'ambientSound',
     'imagePrompt',
     'videoPrompt',
+    'shotGoal',
+    'emotionalTone',
+    'bgmMood',
   ] as const)
     if (body[key] !== undefined) fields[key] = text(body[key], 256 * 1024);
   if (body.shotNumber !== undefined) {
@@ -782,15 +804,21 @@ function readShotFields(body: Record<string, unknown>): Readonly<Partial<ShotFie
   if (body.composition !== undefined)
     fields.composition = choice(body.composition, closed.composition);
   if (body.subjectIds !== undefined) fields.subjectIds = uuidList(body.subjectIds, Infinity);
+  if (body.soundEffects !== undefined) {
+    if (!Array.isArray(body.soundEffects)) invalid();
+    fields.soundEffects = body.soundEffects.map((effect) => text(effect, 256 * 1024, true));
+  }
   if (body.dialogues !== undefined) {
     if (!Array.isArray(body.dialogues)) invalid();
     fields.dialogues = body.dialogues.map((raw) => {
       const line = object(raw);
-      keys(line, ['speaker', 'text', 'subjectId']);
+      keys(line, ['speaker', 'text', 'subjectId', 'emotion', 'speed']);
       return {
         speaker: text(line.speaker, 100, true),
         text: text(line.text, 256 * 1024, true),
         ...(line.subjectId === undefined ? {} : { subjectId: uuid(line.subjectId) }),
+        ...(line.emotion === undefined ? {} : { emotion: text(line.emotion, 100) }),
+        ...(line.speed === undefined ? {} : { speed: speechSpeed(line.speed) }),
       };
     });
   }
@@ -830,6 +858,10 @@ function createShotInput(body: Record<string, unknown>): ShotCreateInput {
       videoPrompt: fields.videoPrompt ?? '',
       subjectIds: fields.subjectIds ?? [],
       creationForm: fields.creationForm ?? emptyCreationForm,
+      shotGoal: fields.shotGoal ?? '',
+      emotionalTone: fields.emotionalTone ?? '',
+      soundEffects: fields.soundEffects ?? [],
+      bgmMood: fields.bgmMood ?? '',
     },
   };
 }

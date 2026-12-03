@@ -2,6 +2,8 @@ import type { ParseResult } from '../prompts/contracts.ts';
 import { createRefTable } from '../prompts/refs.ts';
 import type { RefTable } from '../prompts/refs.ts';
 import { STORYBOARD_SHOT_FIELDS } from './imports/shot-fields.ts';
+import { SHOT_SPEECH_MAX_SPEED, SHOT_SPEECH_MIN_SPEED } from './storyboard-contracts.ts';
+import type { ShotDialogue } from './storyboard-contracts.ts';
 import type {
   StoryboardTaskContent,
   StoryboardTaskShot,
@@ -14,6 +16,9 @@ const TEXT_FIELDS = [
   'ambientSound',
   'imagePrompt',
   'videoPrompt',
+  'shotGoal',
+  'emotionalTone',
+  'bgmMood',
 ] as const;
 const CHOICES = {
   framing: STORYBOARD_SHOT_FIELDS.framing,
@@ -28,15 +33,21 @@ const FIELD_NAMES = new Set<string>([
   ...Object.keys(CHOICES),
   'durationSeconds',
   'dialogues',
+  'soundEffects',
 ]);
+const DIALOGUE_FIELDS = new Set(['speaker', 'text', 'subjectRef', 'emotion', 'speed']);
+const genericDescription =
+  /一个人|某人|(?:人物|角色|主角)出现|(?:气氛|氛围)紧张|看[向着](?:远方|前方)|站在(?:那里|原地)|正在发生|电影感|有氛围/gu;
+const genericLighting = /电影感|有光影|光影感|昏暗|温暖|明亮|柔和|氛围感|有氛围/gu;
 type Path = readonly (string | number)[];
 
 export const shotFieldInstructions =
-  `Editable fields: ${[...FIELD_NAMES].join(', ')}. ` +
-  `Closed choices: ${JSON.stringify(CHOICES)}. durationSeconds is an integer from ${minDurationSeconds} to ${maxDurationSeconds}. ` +
-  'description is nonempty. lighting, ambientSound, imagePrompt and videoPrompt are strings. ' +
-  'dialogues is an ordered array of {speaker, text, subjectRef?}; subjectRef, when present, is a declared character code or null. ' +
-  'Mention supplied characters, scenes and props by writing @[R01] with their declared code in the relevant text.';
+  `可编辑字段：${[...FIELD_NAMES].join(', ')}。\n` +
+  `封闭选项：${JSON.stringify(CHOICES)}。每项只选一个值；durationSeconds 是 ${minDurationSeconds} 至 ${maxDurationSeconds} 的整数秒。\n` +
+  'soundEffects 为具体动作声的有序字符串数组，其他导演卡描述字段为字符串。' +
+  'dialogues 是有序数组 {speaker, text, subjectRef?, emotion?, speed?}；subjectRef 只使用角色代号或 null。' +
+  `有明确表演要求时填写 emotion 和 ${SHOT_SPEECH_MIN_SPEED} 至 ${SHOT_SPEECH_MAX_SPEED} 的数字 speed，其余省略。\n` +
+  '用对应代号 @[R01] 引用给定角色、场景或道具。';
 
 export function invalidShot(
   path: Path,
@@ -99,9 +110,11 @@ export function shotSubjectMentions(shot: StoryboardTaskContent): ReadonlySet<st
     for (const mention of text.matchAll(STORED_MENTION)) result.add(mention[1]!.toLowerCase());
   }
   for (const field of TEXT_FIELDS) add(shot[field]);
+  for (const effect of shot.soundEffects) add(effect);
   for (const dialogue of shot.dialogues) {
     add(dialogue.speaker);
     add(dialogue.text);
+    if (dialogue.emotion !== undefined) add(dialogue.emotion);
   }
   return result;
 }
@@ -130,9 +143,12 @@ export function promptShot(shot: StoryboardTaskShot, refs: RefTable<string>, sho
     ref: shotRef,
     shotNumber: shot.shotNumber,
     subjectRefs: shot.subjectIds.map(refs.encode).filter((code) => code !== undefined),
-    dialogues: shot.dialogues.map(({ speaker, text, subjectId }) => ({
+    soundEffects: shot.soundEffects.map((effect) => encodeShotText(effect, refs)),
+    dialogues: shot.dialogues.map(({ speaker, text, subjectId, emotion, ...delivery }) => ({
+      ...delivery,
       speaker: encodeShotText(speaker, refs),
       text: encodeShotText(text, refs),
+      ...(emotion === undefined ? {} : { emotion: encodeShotText(emotion, refs) }),
       ...(subjectId === undefined ? {} : { subjectRef: refs.encode(subjectId) }),
     })),
   };
@@ -160,6 +176,58 @@ function parseText(value: unknown, refs: RefTable<string>, path: Path): ParseRes
   return { ok: true, value: parts.join('') };
 }
 
+function parseDialogue(
+  raw: unknown,
+  refs: RefTable<string>,
+  characters: ReadonlySet<string>,
+  path: Path,
+): ParseResult<ShotDialogue> {
+  if (!modelRecord(raw) || Object.keys(raw).some((key) => !DIALOGUE_FIELDS.has(key)))
+    return invalidShot(path, 'Expected speaker, text and optional subjectRef, emotion and speed.');
+  const speaker = parseText(raw.speaker, refs, [...path, 'speaker']);
+  if (!speaker.ok) return speaker;
+  const text = parseText(raw.text, refs, [...path, 'text']);
+  if (!text.ok) return text;
+  if (!speaker.value.trim() || !text.value.trim())
+    return invalidShot(path, 'Speaker and dialogue must be nonempty.');
+  const { speed, subjectRef } = raw;
+  let emotion: string | undefined;
+  if (raw.emotion !== undefined) {
+    const parsed = parseText(raw.emotion, refs, [...path, 'emotion']);
+    if (!parsed.ok) return parsed;
+    if (Array.from(parsed.value).length > 100)
+      return invalidShot([...path, 'emotion'], 'Expected a string of up to 100 characters.');
+    emotion = parsed.value;
+  }
+  if (
+    speed !== undefined &&
+    (typeof speed !== 'number' ||
+      !Number.isFinite(speed) ||
+      speed < SHOT_SPEECH_MIN_SPEED ||
+      speed > SHOT_SPEECH_MAX_SPEED)
+  )
+    return invalidShot([...path, 'speed'], 'Expected a speech speed between 0.5 and 2.');
+  let subjectId: string | undefined;
+  if (subjectRef !== undefined && subjectRef !== null) {
+    if (typeof subjectRef !== 'string')
+      return invalidShot([...path, 'subjectRef'], 'Expected a declared character code.');
+    const resolved = refs.resolve(subjectRef);
+    if (!resolved.ok || !characters.has(resolved.value))
+      return invalidShot([...path, 'subjectRef'], 'Expected a declared character code.');
+    subjectId = resolved.value;
+  }
+  return {
+    ok: true,
+    value: {
+      speaker: speaker.value,
+      text: text.value,
+      ...(subjectId === undefined ? {} : { subjectId }),
+      ...(emotion === undefined ? {} : { emotion }),
+      ...(speed === undefined ? {} : { speed }),
+    },
+  };
+}
+
 function parseDialogues(
   value: unknown,
   refs: RefTable<string>,
@@ -169,31 +237,44 @@ function parseDialogues(
   if (!Array.isArray(value)) return invalidShot(path, 'Expected a dialogue array.');
   const dialogues: StoryboardTaskContent['dialogues'][number][] = [];
   for (const [index, raw] of value.entries()) {
-    const itemPath = [...path, index];
-    if (
-      !exactModelFields(raw, ['speaker', 'text']) &&
-      !exactModelFields(raw, ['speaker', 'text', 'subjectRef'])
-    ) {
-      return invalidShot(itemPath, 'Expected speaker, text and optional subjectRef.');
-    }
-    const speaker = parseText(raw.speaker, refs, [...itemPath, 'speaker']);
-    if (!speaker.ok) return speaker;
-    const text = parseText(raw.text, refs, [...itemPath, 'text']);
-    if (!text.ok) return text;
-    if (!speaker.value.trim() || !text.value.trim())
-      return invalidShot(itemPath, 'Speaker and dialogue must be nonempty.');
-    if (raw.subjectRef === undefined || raw.subjectRef === null) {
-      dialogues.push({ speaker: speaker.value, text: text.value });
-      continue;
-    }
-    if (typeof raw.subjectRef !== 'string')
-      return invalidShot([...itemPath, 'subjectRef'], 'Expected a declared character code.');
-    const resolved = refs.resolve(raw.subjectRef);
-    if (!resolved.ok || !characters.has(resolved.value))
-      return invalidShot([...itemPath, 'subjectRef'], 'Expected a declared character code.');
-    dialogues.push({ speaker: speaker.value, text: text.value, subjectId: resolved.value });
+    const parsed = parseDialogue(raw, refs, characters, [...path, index]);
+    if (!parsed.ok) return parsed;
+    dialogues.push(parsed.value);
   }
   return { ok: true, value: dialogues };
+}
+
+function parseSoundEffects(
+  value: unknown,
+  refs: RefTable<string>,
+  path: Path,
+): ParseResult<readonly string[]> {
+  if (!Array.isArray(value)) return invalidShot(path, 'Expected an array of sound effects.');
+  const effects: string[] = [];
+  for (const [index, effect] of value.entries()) {
+    const parsed = parseText(effect, refs, [...path, index]);
+    if (!parsed.ok) return parsed;
+    if (!parsed.value.trim()) return invalidShot([...path, index], 'Expected a specific sound.');
+    effects.push(parsed.value);
+  }
+  return { ok: true, value: effects };
+}
+
+function hasTextDetail(field: keyof StoryboardTaskContent, text: string): boolean {
+  // Reference codes represent identities and must not count as descriptive text.
+  const prose = text.replace(STORED_MENTION, '');
+  if (field === 'description' || field === 'lighting') {
+    const detail = prose.replace(
+      field === 'description' ? genericDescription : genericLighting,
+      '',
+    );
+    return (
+      (detail.match(/[\p{Letter}\p{Number}]/gu)?.length ?? 0) >= (field === 'description' ? 36 : 30)
+    );
+  }
+  if (field === 'imagePrompt' || field === 'videoPrompt')
+    return Array.from(prose.replace(/\s/gu, '')).length >= 50;
+  return true;
 }
 
 export function parseShotContent(
@@ -221,6 +302,10 @@ export function parseShotContent(
       const result = parseDialogues(value, refs, characters, fieldPath);
       if (!result.ok) return result;
       Object.assign(content, { dialogues: result.value });
+    } else if (field === 'soundEffects') {
+      const result = parseSoundEffects(value, refs, fieldPath);
+      if (!result.ok) return result;
+      Object.assign(content, { soundEffects: result.value });
     } else if (field === 'durationSeconds') {
       if (
         typeof value !== 'number' ||
@@ -249,8 +334,13 @@ export function parseShotContent(
     } else {
       const result = parseText(value, refs, fieldPath);
       if (!result.ok) return result;
-      if (field === 'description' && !result.value.trim())
-        return invalidShot(fieldPath, 'Description must be nonempty.');
+      if (!hasTextDetail(field, result.value))
+        return invalidShot(
+          fieldPath,
+          'Provide specific visual details or a complete generation prompt of the required length.',
+        );
+      if (complete && field === 'shotGoal' && !result.value.trim())
+        return invalidShot(fieldPath, 'Describe what this shot advances.');
       Object.assign(content, { [field]: result.value });
     }
   }

@@ -11,7 +11,7 @@ import { dramaSchemaSQL } from '../../src/drama/schema.ts';
 import { withDramaTaskLock } from '../../src/drama/media-task-lock.ts';
 import { createDramaService } from '../../src/drama/service.ts';
 import type { DramaPorts } from '../../src/drama/service.ts';
-import { emptyCreationForm } from '../../src/drama/storyboard-contracts.ts';
+import { emptyCreationForm, shotDirectorMeta } from '../../src/drama/storyboard-contracts.ts';
 import { DramaStore } from '../../src/drama/store.ts';
 import type { DramaConversations } from '../../src/drama/dialogue.ts';
 import type { DramaImages } from '../../src/drama/subject-images.ts';
@@ -266,6 +266,7 @@ it('reports a removed required reference during storyboard rework preparation', 
       videoPrompt: '',
       subjectIds: [],
       creationForm: emptyCreationForm,
+      ...shotDirectorMeta({}),
     },
   });
   const gate = blockedCall();

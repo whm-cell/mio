@@ -3,6 +3,7 @@ import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import type { EpisodeRow } from '../../src/drama/contracts.ts';
 import { planStoryboardRework } from '../../src/drama/storyboard-plan.ts';
 import { storyboardGenerateSpec, storyboardReworkSpec } from '../../src/drama/storyboard-spec.ts';
+import { readStoryboardRequirements } from '../../src/drama/storyboard-spec-requirements.ts';
 import type { ShotRow, StoryboardSetRow } from '../../src/drama/storyboard-contracts.ts';
 import type {
   StoryboardTaskRow,
@@ -96,19 +97,34 @@ async function board(id: string) {
   return json<{ set: StoryboardSetRow; shots: ShotRow[] }>(await api(storyboardPath(id)));
 }
 
+const descriptionDetail =
+  '主人公退到门框右侧伸手推开木门，微微皱眉看向桌边。前景是门槛和白瓷杯，尽头的衣架露出黑衣一角，她停步压低肩膀。';
+const lightingDetail =
+  '台灯从左前方投下琥珀色硬光，窗缝漏进偏蓝的辅光，照亮主人公的手掌，桌沿下压着狭长的影子。';
+const morningLighting =
+  '晨光沿着走廊斜照进窗棂，淡金色的主光落在门槛，窗前的白墙把漫反射送到桌面，下半幅仍处于冷色暗部。';
+const imageDetail =
+  '定格在敞开的木门右侧，主人公以披肩黑发和灰色布衣入画，手指贴着木纹。白瓷杯放在桌前，衣架留在后景，暖色硬光落在门扇与杯边，冷侧光描出肩线。';
+const videoDetail =
+  '镜头从木门斜侧缓推，主人公起初抓住门板，向内移步并转过肩膀，门缝扩大后让出桌沿与后墙。风声先变响，最后停在半掩的门与举起的手。';
+
 function modelShot(fields: Record<string, unknown> = {}) {
   return {
-    description: '门开，灯照进来。',
+    description: descriptionDetail,
     framing: '近景',
     cameraMotion: '固定机位',
     angle: '平视拍摄',
     composition: '中心构图',
-    lighting: '侧光',
+    lighting: lightingDetail,
     ambientSound: '风声',
     dialogues: [],
-    imagePrompt: '偏冷月色中的门框',
-    videoPrompt: '木门缓慢打开',
+    imagePrompt: imageDetail,
+    videoPrompt: videoDetail,
     durationSeconds: 5,
+    shotGoal: '从门外过渡到屋内，发现后墙挂着的外套。',
+    emotionalTone: '试探到警觉',
+    soundEffects: ['门闩碰到门槛时响了一声'],
+    bgmMood: '',
     ...fields,
   };
 }
@@ -151,11 +167,25 @@ it('runs generation and rework through the real routes, restores subject refs an
   const prop = await addSubject(projectId, 'prop', '同名');
   const start = f.modelRequests.length;
   const anchored = modelShot({
-    description: '@[R01]拾起@[R02]。',
-    dialogues: [{ speaker: '同名角色', text: '找到了。', subjectRef: 'R01' }],
+    description: '@[R01]拾起@[R02]。' + descriptionDetail,
+    dialogues: [
+      {
+        speaker: '同名角色',
+        text: '找到了。',
+        subjectRef: 'R01',
+        emotion: '见到@[R02]后的惊喜',
+        speed: 1.2,
+      },
+    ],
   });
   f.respond(generated({ ...anchored, cameraMotion: '固定镜头' }));
-  f.respond(generated(anchored, modelShot(), modelShot({ description: '门外一片静谧。' })));
+  f.respond(
+    generated(
+      anchored,
+      modelShot(),
+      modelShot({ description: '门外一片静谧。' + descriptionDetail }),
+    ),
+  );
   const admission = await json<StoryboardTaskRow>(
     await callTask(episode.id, 'generations', {
       requestId: randomUUID(),
@@ -170,6 +200,7 @@ it('runs generation and rework through the real routes, restores subject refs an
     observations: [expect.anything(), expect.anything()],
   });
   expect(f.modelRequests).toHaveLength(start + 2);
+  expect(f.modelRequests.slice(start).map(({ body }) => body.temperature)).toEqual([0.3, 0.1]);
   const prompt = JSON.stringify(f.modelRequests[start]!.body);
   expect(prompt).toContain('从门后开始，保持角色一致');
   expect(prompt).toContain('&lt;mio_material');
@@ -181,9 +212,12 @@ it('runs generation and rework through the real routes, restores subject refs an
   expect(initial.set.version).toBe(1);
   expect(first).toMatchObject({
     shotNumber: 1,
-    description: `@[${character.id}]拾起@[${prop.id}]。`,
+    description: `@[${character.id}]拾起@[${prop.id}]。` + descriptionDetail,
     subjectIds: [character.id, prop.id],
-    dialogues: [{ subjectId: character.id }],
+    dialogues: [{ subjectId: character.id, emotion: `见到@[${prop.id}]后的惊喜`, speed: 1.2 }],
+    shotGoal: anchored.shotGoal,
+    emotionalTone: anchored.emotionalTone,
+    soundEffects: anchored.soundEffects,
   });
   expect(second).toMatchObject({ shotNumber: 2 });
 
@@ -223,8 +257,14 @@ it('runs generation and rework through the real routes, restores subject refs an
     rework({
       mode: 'execute',
       changes: [
-        { ref: 'S01', changes: { description: '窗边放着@[R02]。', imagePrompt: '侧光中的@[R01]' } },
-        { ref: 'S02', changes: { lighting: '晨光入窗' } },
+        {
+          ref: 'S01',
+          changes: {
+            description: '窗边放着@[R02]。' + descriptionDetail,
+            imagePrompt: '侧光中的@[R01]。' + imageDetail,
+          },
+        },
+        { ref: 'S02', changes: { lighting: morningLighting, shotGoal: '确认屋内时辰' } },
       ],
     }),
   );
@@ -232,7 +272,7 @@ it('runs generation and rework through the real routes, restores subject refs an
     requestId: randomUUID(),
     mode: 'execute',
     baseSetRevision: initial.set.revision,
-    instruction: '将第1镜角色提及移到图像提示词里，第2镜改用晨光',
+    instruction: '将第1镜角色提及移到图像提示词里，第2镜改用晨光。总时长为15秒，共3个镜头',
     targetShotIds: [first!.id, second!.id],
   };
   const execution = await admittedRework(await callTask(episode.id, 'rework', executionInput));
@@ -244,18 +284,26 @@ it('runs generation and rework through the real routes, restores subject refs an
   expect(edited.set.id).toBe(initial.set.id);
   expect(edited.shots[0]).toMatchObject({
     id: first!.id,
-    description: `窗边放着@[${prop.id}]。`,
-    imagePrompt: `侧光中的@[${character.id}]`,
+    description: `窗边放着@[${prop.id}]。` + descriptionDetail,
+    imagePrompt: `侧光中的@[${character.id}]。` + imageDetail,
     subjectIds: [character.id, prop.id],
   });
-  expect(edited.shots[1]).toMatchObject({ id: second!.id, lighting: '晨光入窗' });
+  expect(edited.shots[1]).toMatchObject({
+    id: second!.id,
+    lighting: morningLighting,
+    shotGoal: '确认屋内时辰',
+  });
   expect(edited.shots[2]).toEqual(third);
   expect((await admittedRework(await callTask(episode.id, 'rework', executionInput))).id).toBe(
     execution.id,
   );
   expect(f.modelRequests).toHaveLength(start + 4);
+  expect(f.modelRequests.slice(start + 2).map(({ body }) => body.temperature)).toEqual([0.2, 0.2]);
+  expect(JSON.stringify(f.modelRequests[start + 3]!.body)).toContain('见到@[R02]后的惊喜');
 
-  f.respond(generated(modelShot({ description: '收束到木门特写。', framing: '特写' })));
+  f.respond(
+    generated(modelShot({ description: '收束到木门特写。' + descriptionDetail, framing: '特写' })),
+  );
   const regenerated = await json<StoryboardTaskRow>(
     await callTask(episode.id, 'generations', {
       requestId: randomUUID(),
@@ -270,7 +318,10 @@ it('runs generation and rework through the real routes, restores subject refs an
   });
   const replaced = await board(episode.id);
   expect(replaced.set.id).not.toBe(edited.set.id);
-  expect(replaced.shots[0]).toMatchObject({ description: '收束到木门特写。', framing: '特写' });
+  expect(replaced.shots[0]).toMatchObject({
+    description: '收束到木门特写。' + descriptionDetail,
+    framing: '特写',
+  });
   expect(await json(await api(`${storyboardPath(episode.id)}/versions`))).toMatchObject({
     items: [
       { id: replaced.set.id, isCurrent: true },
@@ -285,12 +336,12 @@ it('returns HTTP 409 on known lost refs and replays the same failed request with
   const initial = await createBoard(
     projectId,
     episode.id,
-    modelShot({ description: '@[R01]面对灯。' }),
+    modelShot({ description: '@[R01]面对灯。' + descriptionDetail }),
   );
   const before = f.modelRequests.length;
   const output = rework({
     mode: 'execute',
-    changes: [{ ref: 'S01', changes: { description: '灯亮了。' } }],
+    changes: [{ ref: 'S01', changes: { description: '灯亮了。' + descriptionDetail } }],
   });
   f.respond(output);
   f.respond(output);
@@ -335,7 +386,10 @@ it('settles conflicting storyboard revisions and keeps an interrupted request un
   f.modelResponses.push(async (request) => {
     entered.resolve();
     await release.promise;
-    return protocolResponse(request, generated(modelShot({ description: '模型生成的描述' })));
+    return protocolResponse(
+      request,
+      generated(modelShot({ description: '模型生成的描述。' + descriptionDetail })),
+    );
   });
   const pending = await json<StoryboardTaskRow>(
     await callTask(episode.id, 'generations', {
@@ -391,50 +445,111 @@ it('settles conflicting storyboard revisions and keeps an interrupted request un
   expect(await board(episode.id)).toEqual(edited);
 });
 
-it('plans chronological generation chunks before provider dispatch and assigns continuous shot numbers', async () => {
-  const text = [
-    '第一场 阿青出现。' + '夜雨。'.repeat(900),
-    '第二场 铜戒被找到。' + '街巷。'.repeat(950),
-  ].join('\n\n');
-  const { projectId, episode } = await projectEpisode(text);
-  const small = await f.chat(f.owner.userId, 8192);
-  const entered = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  const held = vi.spyOn(f.dramaStore.copies, 'round').mockImplementation(async () => {
-    entered.resolve();
-    await release.promise;
-  });
-  await entered.promise;
-  let accepted: StoryboardTaskRow;
-  let chunks: readonly string[];
-  try {
-    accepted = await json<StoryboardTaskRow>(
-      await callTask(episode.id, 'generations', {
+it.each([
+  ['至少生成2个镜头，总时长至少10秒', true],
+  ['总时长最多5秒', false],
+] as const)(
+  'checks the merged storyboard for %s across actual chunks',
+  async (instruction, succeeds) => {
+    const text = [
+      '第一场 阿青出现。' + '夜雨。'.repeat(900),
+      '第二场 铜戒被找到。' + '街巷。'.repeat(950),
+    ].join('\n\n');
+    const { projectId, episode } = await projectEpisode(text);
+    const small = await f.chat(f.owner.userId, 8192);
+    const response = (index: number) =>
+      generated(modelShot({ description: `片段 ${index + 1}。` + descriptionDetail }));
+    const first = Promise.withResolvers<void>();
+    f.modelResponses.push(async (request) => {
+      await first.promise;
+      return protocolResponse(request, response(0));
+    });
+    let accepted: StoryboardTaskRow;
+    let chunks: readonly string[];
+    try {
+      accepted = await json<StoryboardTaskRow>(
+        await callTask(episode.id, 'generations', {
+          requestId: randomUUID(),
+          modelRef: small.modelRef,
+          instruction,
+        }),
+        202,
+      );
+      chunks = (
+        await f.pool.query<{ input: { chunks: readonly string[] } }>(
+          'SELECT input FROM mio_drama_tasks WHERE id=$1',
+          [accepted.id],
+        )
+      ).rows[0]!.input.chunks;
+      expect(chunks.length).toBeGreaterThan(1);
+      expect(chunks.join('')).toBe(text);
+      for (let index = 1; index < chunks.length; index++) f.respond(response(index));
+    } finally {
+      first.resolve();
+    }
+    const completed = await task(projectId, accepted.id);
+    if (!succeeds) {
+      expect(completed).toMatchObject({
+        state: 'failed',
+        errorCode: 'STORYBOARD_REQUIREMENTS_UNMET',
+        output: null,
+      });
+      expect(await board(episode.id)).toEqual({ set: null, shots: [] });
+      return;
+    }
+    expect(completed).toMatchObject({ state: 'succeeded' });
+    expect(
+      (await board(episode.id)).shots.map((shot) => [shot.shotNumber, shot.description]),
+    ).toEqual(chunks.map((_, index) => [index + 1, `片段 ${index + 1}。` + descriptionDetail]));
+  },
+);
+
+it.each([18, 19])(
+  'merges rework chunks with unselected shots before accepting an episode total of %i',
+  async (total) => {
+    const { projectId, episode } = await projectEpisode();
+    const longShot = modelShot({ description: '雨走进门沿。'.repeat(245) });
+    const initial = await createBoard(projectId, episode.id, longShot, modelShot(), longShot);
+    const [first, untouched, third] = initial.shots;
+    const small = await f.chat(f.owner.userId, 9600);
+    for (const durationSeconds of [6, 7])
+      f.respond(
+        rework({ mode: 'execute', changes: [{ ref: 'S01', changes: { durationSeconds } }] }),
+      );
+    const accepted = await admittedRework(
+      await callTask(episode.id, 'rework', {
         requestId: randomUUID(),
         modelRef: small.modelRef,
-        instruction: '延续雨景',
+        mode: 'execute',
+        baseSetRevision: initial.set.revision,
+        targetShotIds: [first!.id, third!.id],
+        instruction: `第1镜时长为6秒，第3镜时长为7秒。整集共3个镜头，总时长为${total}秒`,
       }),
-      202,
     );
-    chunks = (
-      await f.pool.query<{ input: { chunks: readonly string[] } }>(
-        'SELECT input FROM mio_drama_tasks WHERE id=$1',
-        [accepted.id],
-      )
-    ).rows[0]!.input.chunks;
-    expect(chunks.length).toBeGreaterThan(1);
-    expect(chunks.join('')).toBe(text);
-    for (const [index] of chunks.entries())
-      f.respond(generated(modelShot({ description: `片段 ${index + 1}` })));
-  } finally {
-    held.mockRestore();
-    release.resolve();
-  }
-  expect(await task(projectId, accepted.id)).toMatchObject({ state: 'succeeded' });
-  expect(
-    (await board(episode.id)).shots.map((shot) => [shot.shotNumber, shot.description]),
-  ).toEqual(chunks.map((_, index) => [index + 1, `片段 ${index + 1}`]));
-});
+    const { rows } = await f.pool.query('SELECT input FROM mio_drama_tasks WHERE id=$1', [
+      accepted.id,
+    ]);
+    expect(rows[0]?.input).toMatchObject({
+      chunkEnds: [1, 2],
+      outsideSelection: { count: 1, durationSeconds: 5 },
+    });
+    const outcome = await task(projectId, accepted.id);
+    expect(outcome.observations).toHaveLength(2);
+    const current = await board(episode.id);
+    if (total === 19) {
+      expect(outcome).toMatchObject({
+        state: 'failed',
+        errorCode: 'STORYBOARD_REQUIREMENTS_UNMET',
+        output: null,
+      });
+      expect(current).toEqual(initial);
+      return;
+    }
+    expect(outcome).toMatchObject({ state: 'succeeded' });
+    expect(current.shots.map(({ durationSeconds }) => durationSeconds)).toEqual([6, 5, 7]);
+    expect(current.shots[1]).toEqual(untouched);
+  },
+);
 
 it('rejects invented subjects and targets at the model boundary, and splits long rework by complete shots', () => {
   const subjects: StoryboardTaskSubject[] = [{ id: randomUUID(), name: '角色', kind: 'character' }];
@@ -452,14 +567,14 @@ it('rejects invented subjects and targets at the model boundary, and splits long
   if (!initial.ok) throw new Error('invalid test shot');
   const shots: StoryboardTaskShot[] = Array.from({ length: 4 }, (_, index) => ({
     ...initial.value[0]!,
-    description: '雨走进门沿。'.repeat(320),
+    description: '雨走进门沿。'.repeat(245),
     shotNumber: index + 1,
     id: randomUUID(),
   }));
   expect(
     planStoryboardRework(
       { ...context, mode: 'execute', shots },
-      { contextWindow: 8192, maxOutputTokens: 2048 },
+      { contextWindow: 9600, maxOutputTokens: 2048 },
     ),
   ).toEqual([1, 2, 3, 4]);
   const invalid = rework({
@@ -474,4 +589,185 @@ it('rejects invented subjects and targets at the model boundary, and splits long
       partial: false,
     }),
   ).toMatchObject({ ok: false });
+});
+
+it.each([
+  ['镜头控制在3个镜头', { min: 3, max: 3 }],
+  ['分镜为4个分镜', { min: 4, max: 4 }],
+  ['镜头数：4，至少生成2镜，最多5个分镜', { min: 4, max: 4 }],
+  ['至少2个镜头，至多4个分镜', { min: 2, max: 4 }],
+  ['每个镜头5秒', {}],
+  ['第2个镜头时长为8秒', {}],
+])(
+  'reads the complete shot count in %s without treating seconds as a count',
+  (instruction, expected) => {
+    expect(readStoryboardRequirements(instruction).count).toEqual(expected);
+  },
+);
+
+it('checks each pinned director field and duration, separates total bounds, and never requires an aggregate of a single chunk', () => {
+  const spec = storyboardGenerateSpec();
+  const input = {
+    context: '{}',
+    subjects: [],
+    text: '开门',
+    instruction:
+      '镜头为2个镜头，总时长我控制11-12秒之间，每个分镜至少5秒，每镜最多7秒。景别：面部特写，运镜：缓推，拍摄角度：俯视，构图：三分法',
+  };
+  const good = modelShot({
+    framing: '特写',
+    cameraMotion: '缓推镜头',
+    angle: '俯视拍摄',
+    composition: '三分法构图',
+    durationSeconds: 6,
+  });
+  expect(spec.parseAndValidate(generated(good, good), input)).toMatchObject({ ok: true });
+  expect(spec.parseAndValidate(generated(good), { ...input, partial: true })).toMatchObject({
+    ok: true,
+  });
+  expect(spec.parseAndValidate(generated(good), input)).toMatchObject({
+    ok: false,
+    issues: [
+      { code: 'STORYBOARD_REQUIREMENTS_UNMET', message: expect.stringContaining('整集 1 镜') },
+    ],
+  });
+  for (const [field, value] of Object.entries({
+    framing: '近景',
+    cameraMotion: '固定机位',
+    angle: '平视拍摄',
+    composition: '留白构图',
+    durationSeconds: 8,
+  })) {
+    expect(
+      spec.parseAndValidate(generated(good, { ...good, [field]: value }), input),
+    ).toMatchObject({
+      ok: false,
+      issues: [{ path: ['shots', 1, field], code: 'STORYBOARD_REQUIREMENTS_UNMET' }],
+    });
+  }
+  expect(
+    spec.parseAndValidate(
+      generated({ ...good, durationSeconds: 5 }, { ...good, durationSeconds: 5 }),
+      input,
+    ),
+  ).toMatchObject({
+    ok: false,
+    issues: [{ message: expect.stringContaining('共 10 秒') }],
+  });
+  const exact = { ...input, instruction: '时长：6s，总分镜时长为12秒' };
+  expect(spec.parseAndValidate(generated(good, good), exact)).toMatchObject({ ok: true });
+  expect(
+    spec.parseAndValidate(generated(good, good), {
+      ...exact,
+      instruction: '时长：Xs，总时长最多12秒',
+    }),
+  ).toMatchObject({ ok: true });
+});
+
+it('checks real text detail and closes dialogue emotion and sound-effect references', () => {
+  const id = randomUUID();
+  const spec = storyboardGenerateSpec();
+  const input = {
+    context: '{}',
+    instruction: '',
+    text: '开门',
+    subjects: [{ id, name: '阿青', kind: 'character' as const }],
+  };
+  for (const [field, value] of Object.entries({
+    description: '@[R01]气氛紧张，人物出现。'.repeat(10),
+    lighting: '电影感，温暖柔和，有光影。'.repeat(10),
+    imagePrompt: '图'.repeat(49),
+    videoPrompt: '声'.repeat(49),
+  })) {
+    expect(spec.parseAndValidate(generated(modelShot({ [field]: value })), input)).toMatchObject({
+      ok: false,
+      issues: [{ path: ['shots', 0, field] }],
+    });
+  }
+  for (const [field, value] of Object.entries({ emotion: '见到@[R99]后慌张', speed: 2.01 })) {
+    expect(
+      spec.parseAndValidate(
+        generated(
+          modelShot({
+            dialogues: [{ speaker: '阿青', text: '开门。', [field]: value }],
+          }),
+        ),
+        input,
+      ),
+    ).toMatchObject({ ok: false, issues: [{ path: ['shots', 0, 'dialogues', 0, field] }] });
+  }
+  expect(
+    spec.parseAndValidate(generated(modelShot({ soundEffects: ['@[R99]发出的脚步声'] })), input),
+  ).toMatchObject({ ok: false });
+  expect(
+    spec.parseAndValidate(
+      generated(
+        modelShot({
+          soundEffects: ['@[R01]脚步落在石板上'],
+          dialogues: [{ speaker: '旁白', text: '开门。', emotion: '见到@[R01]后慌张', speed: 0.5 }],
+        }),
+      ),
+      input,
+    ),
+  ).toMatchObject({
+    ok: true,
+    value: [
+      {
+        soundEffects: [`@[${id}]脚步落在石板上`],
+        dialogues: [{ emotion: `见到@[${id}]后慌张`, speed: 0.5 }],
+        subjectIds: [id],
+      },
+    ],
+  });
+});
+
+it('keeps adjacent labeled changes on the explicit rework shot and applies its framing override', () => {
+  const intro = { context: '{}', subjects: [], instruction: '', text: '开门' };
+  const parsed = storyboardGenerateSpec().parseAndValidate(
+    generated(modelShot({ framing: '中景' })),
+    intro,
+  );
+  if (!parsed.ok) throw new Error('invalid test shot');
+  const shots = [1, 2, 3].map((shotNumber) => ({
+    ...parsed.value[0]!,
+    id: randomUUID(),
+    shotNumber,
+  }));
+  const input = {
+    ...intro,
+    mode: 'execute' as const,
+    shots,
+    partial: false,
+    instruction:
+      '所有镜头景别为中景。第2个镜头时长为8秒，景别改为人物近景，拍摄角度为俯视，第3镜运镜为缓推，统一构图为三分法。总时长18秒',
+  };
+  const changes = [
+    { ref: 'S01', changes: { composition: '三分法构图' } },
+    {
+      ref: 'S02',
+      changes: {
+        framing: '近景',
+        angle: '俯视拍摄',
+        durationSeconds: 8,
+        composition: '三分法构图',
+      },
+    },
+    { ref: 'S03', changes: { cameraMotion: '缓推镜头', composition: '三分法构图' } },
+  ];
+  const spec = storyboardReworkSpec();
+  expect(spec.parseAndValidate(rework({ mode: 'execute', changes }), input)).toMatchObject({
+    ok: true,
+  });
+  expect(
+    spec.parseAndValidate(
+      rework({
+        mode: 'execute',
+        changes: changes.filter(({ ref }) => ref !== 'S02'),
+      }),
+      input,
+    ),
+  ).toMatchObject({
+    ok: false,
+    issues: [{ code: 'STORYBOARD_REQUIREMENTS_UNMET', path: ['shots', 1, 'durationSeconds'] }],
+  });
 });

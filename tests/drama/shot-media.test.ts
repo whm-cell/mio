@@ -14,7 +14,7 @@ import { ShotMediaStore } from '../../src/drama/shot-media.ts';
 import type { ShotMediaTaskRow } from '../../src/drama/shot-media-contracts.ts';
 import { StoryboardStore } from '../../src/drama/storyboard-store.ts';
 import { StoryboardEditor } from '../../src/drama/storyboard-editor.ts';
-import { emptyCreationForm } from '../../src/drama/storyboard-contracts.ts';
+import { emptyCreationForm, shotDirectorMeta } from '../../src/drama/storyboard-contracts.ts';
 import type { ShotFields } from '../../src/drama/storyboard-contracts.ts';
 import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
 import { makeAudioRouteFixture } from '../providers/fixtures/onelink-audio-route.ts';
@@ -32,6 +32,7 @@ afterAll(async () => f?.close());
 
 function fields(shotNumber: number, overrides: Partial<ShotFields> = {}): ShotFields {
   return {
+    ...shotDirectorMeta({}),
     shotNumber,
     description: `画面 ${shotNumber}`,
     framing: '中景',

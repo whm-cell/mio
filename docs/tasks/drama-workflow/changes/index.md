@@ -1,9 +1,10 @@
 # 轻量变更索引
 
-| ID                              | 类型       | 标题                             | 父 PRD 章节          | 详情                                                |
-| ------------------------------- | ---------- | -------------------------------- | -------------------- | --------------------------------------------------- |
-| drama-admin-concurrency-setting | adjustment | 漫剧 Wave 2A 主体生图并发设置    | D3 · 主体            | [详情](./drama-admin-concurrency-setting/change.md) |
-| drama-p1-stabilization          | adjustment | 漫剧 Wave 1 稳定性加固           | 结构化任务与剧本对话 | [详情](./drama-p1-stabilization/change.md)          |
-| drama-scheduler-lane-isolation  | adjustment | 漫剧调度三通道隔离与事件唤醒降频 | 结构化任务与剧本对话 | [详情](./drama-scheduler-lane-isolation/change.md)  |
-| drama-script-structure-v2       | adjustment | 漫剧剧本结构与三阶段编排         | D2 · 剧本工作区      | [详情](./drama-script-structure-v2/change.md)       |
-| drama-subject-prompt-parity     | adjustment | 漫剧主体提取与中文生图提示       | D3 · 主体            | [详情](./drama-subject-prompt-parity/change.md)     |
+| ID                               | 类型       | 标题                             | 父 PRD 章节          | 详情                                                 |
+| -------------------------------- | ---------- | -------------------------------- | -------------------- | ---------------------------------------------------- |
+| drama-admin-concurrency-setting  | adjustment | 漫剧 Wave 2A 主体生图并发设置    | D3 · 主体            | [详情](./drama-admin-concurrency-setting/change.md)  |
+| drama-p1-stabilization           | adjustment | 漫剧 Wave 1 稳定性加固           | 结构化任务与剧本对话 | [详情](./drama-p1-stabilization/change.md)           |
+| drama-scheduler-lane-isolation   | adjustment | 漫剧调度三通道隔离与事件唤醒降频 | 结构化任务与剧本对话 | [详情](./drama-scheduler-lane-isolation/change.md)   |
+| drama-script-structure-v2        | adjustment | 漫剧剧本结构与三阶段编排         | D2 · 剧本工作区      | [详情](./drama-script-structure-v2/change.md)        |
+| drama-storyboard-director-parity | adjustment | 漫剧分镜导演卡与镜头媒体提示     | D4 · 分镜与分镜图    | [详情](./drama-storyboard-director-parity/change.md) |
+| drama-subject-prompt-parity      | adjustment | 漫剧主体提取与中文生图提示       | D3 · 主体            | [详情](./drama-subject-prompt-parity/change.md)      |

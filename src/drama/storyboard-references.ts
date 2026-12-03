@@ -101,6 +101,10 @@ export function mapShotReferences(
     ambientSound: text(fields.ambientSound),
     imagePrompt: text(fields.imagePrompt),
     videoPrompt: text(fields.videoPrompt),
+    shotGoal: text(fields.shotGoal),
+    emotionalTone: text(fields.emotionalTone),
+    soundEffects: fields.soundEffects.map(text),
+    bgmMood: text(fields.bgmMood),
     creationForm: {
       ...fields.creationForm,
       videoFramePrompt: text(fields.creationForm.videoFramePrompt),
@@ -109,14 +113,18 @@ export function mapShotReferences(
       const mapped = map(id);
       return mapped === undefined ? [] : [mapped];
     }),
-    dialogues: fields.dialogues.map(({ speaker, text: spoken, subjectId }) => {
-      const mapped = subjectId === undefined ? undefined : map(subjectId);
-      return {
-        speaker: text(speaker),
-        text: text(spoken),
-        ...(mapped === undefined ? {} : { subjectId: mapped }),
-      };
-    }),
+    dialogues: fields.dialogues.map(
+      ({ speaker, text: spoken, subjectId, emotion, ...delivery }) => {
+        const mapped = subjectId === undefined ? undefined : map(subjectId);
+        return {
+          ...delivery,
+          speaker: text(speaker),
+          text: text(spoken),
+          ...(emotion === undefined ? {} : { emotion: text(emotion) }),
+          ...(mapped === undefined ? {} : { subjectId: mapped }),
+        };
+      },
+    ),
   };
 }
 

@@ -12,7 +12,7 @@ import { ShotMediaRunner } from '../../src/drama/shot-media-runner.ts';
 import { ShotVideoRunner } from '../../src/drama/shot-video-runner.ts';
 import type { DramaVideos, ShotVideoResult } from '../../src/drama/shot-video-contracts.ts';
 import type { DramaMedia } from '../../src/drama/shot-media-contracts.ts';
-import { emptyCreationForm } from '../../src/drama/storyboard-contracts.ts';
+import { emptyCreationForm, shotDirectorMeta } from '../../src/drama/storyboard-contracts.ts';
 import { SubjectImageRunner } from '../../src/drama/subject-image-runner.ts';
 import type { DramaImages } from '../../src/drama/subject-images.ts';
 import type { SubjectImageResult, SubjectImageTaskRow } from '../../src/drama/subject-contracts.ts';
@@ -669,6 +669,7 @@ function createShot(s: Scene) {
       videoPrompt: '',
       subjectIds: [],
       creationForm: emptyCreationForm,
+      ...shotDirectorMeta({}),
     },
   });
 }

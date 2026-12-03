@@ -30,12 +30,23 @@ function targetShots(current: StoryboardTaskSnapshot['current'], request: Rework
   if (current === null || current.shots.length === 0) {
     throw new DramaError(HTTP_STATUS.CONFLICT, 'STORYBOARD_REQUIRED');
   }
-  if (request.targetShotIds === undefined) return current.shots.map(freezeTaskShot);
+  if (request.targetShotIds === undefined) return { shots: current.shots.map(freezeTaskShot) };
   const requested = new Set(request.targetShotIds);
   const selected = current.shots.filter((shot) => requested.has(shot.id));
   if (selected.length !== requested.size)
     throw new DramaError(HTTP_STATUS.NOT_FOUND, 'SHOT_NOT_FOUND');
-  return selected.map(freezeTaskShot);
+  const shots = selected.map(freezeTaskShot);
+  if (request.mode === 'analyze' || shots.length === current.shots.length) return { shots };
+  return {
+    shots,
+    outsideSelection: {
+      count: current.shots.length - selected.length,
+      durationSeconds: current.shots.reduce(
+        (total, shot) => total + (requested.has(shot.id) ? 0 : shot.durationSeconds),
+        0,
+      ),
+    },
+  };
 }
 
 function checkRequiredSubjects(
@@ -57,13 +68,13 @@ function planTask(
   requiredSubjects: ReadonlySet<string> | undefined;
 } {
   if ('mode' in input) {
-    const shots = targetShots(loaded.current, input);
+    const selection = targetShots(loaded.current, input);
     const requiredSubjects =
       input.mode === 'execute'
-        ? new Set(shots.flatMap((shot) => [...shotSubjectMentions(shot)]))
+        ? new Set(selection.shots.flatMap((shot) => [...shotSubjectMentions(shot)]))
         : undefined;
     if (requiredSubjects !== undefined) checkRequiredSubjects(base.subjects, requiredSubjects);
-    const context = { ...base, mode: input.mode, shots };
+    const context = { ...base, mode: input.mode, ...selection };
     return {
       plan: { ...context, chunkEnds: planStoryboardRework(context, snapshot) },
       requiredSubjects,
@@ -175,7 +186,7 @@ export class StoryboardTaskStore {
         title: episode.title,
         summary: episode.summary,
         visualStyle: project.visualStyle,
-        styleProfile: style.profile,
+        styleProfile: style.spec?.coreDna ?? style.profile,
         creationMode: project.creationMode,
         aspectRatio: project.aspectRatio,
         language: project.language,

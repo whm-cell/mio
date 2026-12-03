@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { registerAssetHistory } from '../../src/asset-library/history.ts';
 import { transaction } from '../../src/generations/transaction.ts';
+import { shotDirectorMeta } from '../../src/drama/storyboard-contracts.ts';
 import type { EpisodeRow, OperationRow, ProjectRow } from '../../src/drama/contracts.ts';
 import type {
   CreationForm,
@@ -96,6 +97,7 @@ it('admits one concurrent manual first shot and requires the current revision fo
     201,
   );
   expect(first).toMatchObject({
+    ...shotDirectorMeta({}),
     sortOrder: 0,
     revision: 1,
     description: '',
@@ -111,6 +113,12 @@ it('admits one concurrent manual first shot and requires the current revision fo
   });
   const chosenInput = first.shotNumber === left.shotNumber ? left : right;
   expect(await json(await call(episodePath + '/shots', chosenInput), 201)).toEqual(first);
+  expect(
+    await json(
+      await call(episodePath + '/shots', { ...chosenInput, ...shotDirectorMeta({}) }),
+      201,
+    ),
+  ).toEqual(first);
   const later = { ...requestId(), ...defaults, shotNumber: 3 };
   expect(await json(await call(episodePath + '/shots', later), 409)).toMatchObject({
     error: { code: 'REVISION_CONFLICT' },
@@ -153,6 +161,9 @@ it('admits one concurrent manual first shot and requires the current revision fo
     { framing: '远景' },
     { cameraMotion: '固定镜头' },
     { durationSeconds: 3 },
+    { soundEffects: '雨声' },
+    { dialogues: [{ speaker: '旁白', text: '天亮了。', speed: 2.01 }] },
+    { dialogues: [{ speaker: '旁白', text: '天亮了。', speed: '1' }] },
     { creationForm: { firstFrameAssetId: null, referenceAssetIds: [] } },
   ])
     expect(
@@ -281,7 +292,30 @@ it('restores a workbook version with independent finals, retains draft slots aft
       durationSeconds: null,
     }),
   );
-  await json(await call(path, { ...requestId(), baseRevision: 1, creationForm: form }, 'PATCH'));
+  await f.pool.query("UPDATE mio_drama_shots SET director_meta='{}' WHERE id=$1", [shot.id]);
+  expect((await json<CurrentBoard>(await call(board))).shots[0]).toMatchObject(
+    shotDirectorMeta({}),
+  );
+  const director = {
+    shotGoal: '交代场景中的来客',
+    emotionalTone: '惊讶到放松',
+    soundEffects: ['木门转轴轻响', '鞋跟碰到石阶'],
+    bgmMood: '低弦渐弱',
+  };
+  const dialogue = { speaker: '旁白', text: '门打开了。', speed: 2, emotion: '平静' };
+  const update = {
+    ...requestId(),
+    baseRevision: 1,
+    creationForm: form,
+    ...director,
+    dialogues: [dialogue],
+  };
+  const updated = await json(await call(path, update, 'PATCH'));
+  expect(updated).toMatchObject({ ...director, dialogues: [dialogue] });
+  expect(await json(await call(path, update, 'PATCH'))).toEqual(updated);
+  expect(
+    (await f.pool.query('SELECT director_meta FROM mio_drama_shots WHERE id=$1', [shot.id])).rows,
+  ).toEqual([{ director_meta: director }]);
   const add = (id: string, mediaType: 'image' | 'video', baseRevision: number) =>
     call(path + '/candidates', {
       ...requestId(),
@@ -407,6 +441,8 @@ it('restores a workbook version with independent finals, retains draft slots aft
     revision: newest.set.revision + 1,
   });
   expect(restored.shots[0]).toMatchObject({
+    ...director,
+    dialogues: [dialogue],
     id: shot.id,
     creationForm: form,
     finalImageAssetId: assetId,
@@ -440,6 +476,14 @@ it('restores a workbook version with independent finals, retains draft slots aft
         (await json<OperationRow>(await call('/api/v1/drama-operations/' + copy.id))).state,
     )
     .toBe('succeeded');
+  const copyEpisodes = await json<{ items: EpisodeRow[] }>(
+    await call('/api/v1/drama-projects/' + copy.projectId + '/episodes'),
+  );
+  const copyBoard = await json<CurrentBoard>(
+    await call('/api/v1/drama-episodes/' + copyEpisodes.items[0]!.id + '/storyboard'),
+  );
+  expect(copyBoard.shots[0]).toMatchObject({ ...director, dialogues: [dialogue] });
+  expect(copyBoard.shots[0]!.id).not.toBe(shot.id);
   expect(
     await resolve(copy.projectId, [assetId, video, firstFrame, pendingCandidate, source]),
   ).toMatchObject({

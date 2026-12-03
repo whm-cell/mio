@@ -171,6 +171,16 @@ export async function checkDramaSchema(database: Pick<Pool, 'query'>): Promise<v
   await database.query(`SELECT id,owner_id,project_id,set_id,sort_order,shot_number,description,framing,camera_motion,
     angle,composition,lighting,ambient_sound,dialogues,duration_seconds,revision,image_prompt,video_prompt,creation_form,
     final_image_candidate_id,final_video_candidate_id FROM mio_drama_shots LIMIT 0`);
+  const directorMeta = await database.query(
+    `SELECT 1
+    FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+    WHERE a.attrelid='mio_drama_shots'::regclass AND a.attname='director_meta'
+      AND a.atttypid='jsonb'::regtype AND a.attnotnull AND NOT a.attisdropped
+      AND pg_get_expr(d.adbin,d.adrelid)=$1`,
+    ["'{}'::jsonb"],
+  );
+  if (!directorMeta.rowCount)
+    throw new Error('DRAMA_SCHEMA: invalid mio_drama_shots.director_meta');
   await database.query(
     'SELECT owner_id,project_id,shot_id,subject_id,position FROM mio_drama_shot_subjects LIMIT 0',
   );

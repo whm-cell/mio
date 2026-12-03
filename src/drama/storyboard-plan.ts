@@ -34,7 +34,10 @@ export function planStoryboardGeneration(
 ): readonly string[] {
   const spec = storyboardGenerateSpec();
   const fits = promptBudget(snapshot);
-  return splitPromptText(input.text, (text) => fits(spec.buildInput({ ...input, text })));
+  if (fits(spec.buildInput(input))) return [input.text];
+  return splitPromptText(input.text, (text) =>
+    fits(spec.buildInput({ ...input, text, partial: true })),
+  );
 }
 
 export function planStoryboardRework(
@@ -74,6 +77,7 @@ export function* reworkPromptChunks(
       shots: plan.shots.slice(start, end),
       mode: plan.mode,
       partial: plan.chunkEnds.length > 1,
+      ...(plan.outsideSelection === undefined ? {} : { outsideSelection: plan.outsideSelection }),
     };
     start = end;
   }

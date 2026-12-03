@@ -299,6 +299,10 @@ describe('legacy drama projection', () => {
     expect(shot).toMatchObject({
       setId: currentSetId,
       framing: '旧景别文字',
+      shotGoal: '',
+      emotionalTone: '',
+      soundEffects: [],
+      bgmMood: '',
       dialogues: [],
       subjectIds: [subjectId],
       audioClips: [{ id: audioClipId, assetId: audio.storageObjectId }],

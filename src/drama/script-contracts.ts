@@ -64,6 +64,7 @@ export interface StructurePromptInput {
   readonly instruction: string;
   readonly episodeCount: number;
   readonly episodeDurationSeconds: number | null;
+  readonly partial?: boolean;
   readonly slots: readonly { readonly id: string; readonly label: string }[];
 }
 export type FrozenChat = Omit<ChatRuntimeSnapshot, 'apiKey'>;

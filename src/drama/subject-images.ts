@@ -85,7 +85,7 @@ export class SubjectImageStore {
               operation: 'generate',
               prompt: compileSubjectPrompt(
                 subject,
-                style,
+                style.spec ?? style.profile,
                 input.generationMode ?? subject.generationMode,
                 imageAssetIds.length > 0,
               ),

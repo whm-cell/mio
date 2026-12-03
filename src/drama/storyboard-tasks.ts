@@ -186,8 +186,8 @@ export class StoryboardTaskStore {
     const { plan, requiredSubjects } = planTask(base, loaded, input, snapshot);
     const templateVersion =
       action === 'storyboard_generate'
-        ? storyboardGenerateSpec.templateVersion
-        : storyboardReworkSpec.templateVersion;
+        ? storyboardGenerateSpec().templateVersion
+        : storyboardReworkSpec().templateVersion;
     const parameters = [
       ownerId,
       project.id,

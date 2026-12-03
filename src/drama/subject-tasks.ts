@@ -116,7 +116,7 @@ export class SubjectTaskStore {
         aspectRatio: project.aspectRatio,
         language: project.language,
       }),
-      styleProfile: style.profile,
+      styleProfile: style.spec ?? style.profile,
       episodes: episodes.map(({ id, episodeNumber, title }) => ({
         id,
         label: `${episodeNumber}: ${title}`,

@@ -5,8 +5,17 @@ import { transaction } from '../generations/transaction.ts';
 import { DramaError } from './contracts.ts';
 import { unusableDramaTaskClients } from './media-task-lock.ts';
 import type { ProjectRow, EpisodeRow, WorkspaceRow, VoiceCheck } from './contracts.ts';
+import { resolveVisualStyleSpec } from './visual-style-catalog.ts';
+import type { VisualStyleSpec } from './visual-style-catalog.ts';
 
 export type { PoolClient } from 'pg';
+
+export interface StyleSnapshot {
+  readonly profile: string;
+  readonly revision: number | null;
+  readonly name: string;
+  readonly spec?: VisualStyleSpec;
+}
 
 export const projectColumns = `id,owner_id AS "ownerId",name,description,cover_asset_id AS "coverAssetId",
   narrator_voice_ref AS "narratorVoiceRef",aspect_ratio AS "aspectRatio",creation_mode AS "creationMode",
@@ -195,19 +204,28 @@ export class DramaDatabase {
     ).rows[0]!;
   }
 
-  async styleSnapshot(client: PoolClient, ownerId: string, visualStyle: string) {
-    if (!visualStyle.startsWith('custom:')) return { profile: visualStyle, revision: null };
-    const style = await client.query<{ profile: string; revision: number }>(
-      'SELECT profile,revision FROM mio_visual_styles WHERE owner_id=$1 AND id=$2',
+  async styleSnapshot(
+    client: PoolClient,
+    ownerId: string,
+    visualStyle: string,
+  ): Promise<StyleSnapshot | undefined> {
+    if (!visualStyle.startsWith('custom:')) {
+      const spec = resolveVisualStyleSpec(visualStyle);
+      return spec === undefined
+        ? { profile: visualStyle, revision: null, name: visualStyle }
+        : { profile: spec.coreDna, revision: null, name: spec.name, spec };
+    }
+    const style = await client.query<{ profile: string; revision: number; name: string }>(
+      'SELECT profile,revision,name FROM mio_visual_styles WHERE owner_id=$1 AND id=$2',
       [ownerId, visualStyle.slice(7)],
     );
     return style.rows[0];
   }
 
-  async style(client: PoolClient, ownerId: string, visualStyle: string): Promise<string> {
+  async style(client: PoolClient, ownerId: string, visualStyle: string): Promise<StyleSnapshot> {
     const style = await this.styleSnapshot(client, ownerId, visualStyle);
     if (style === undefined) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STYLE_NOT_FOUND');
-    return style.profile;
+    return style;
   }
 
   async checkStyleRevision(

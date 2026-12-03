@@ -5,6 +5,7 @@ import { formatDataBlock } from '../prompts/envelope.ts';
 import { DramaError } from './contracts.ts';
 import type { ProjectRow } from './contracts.ts';
 import { checkRevision } from './database.ts';
+import type { StyleSnapshot } from './database.ts';
 import { shotHistoryContext } from './storyboard-references.ts';
 import { syncDramaReferences } from './references.ts';
 import type { DramaReference } from './references.ts';
@@ -117,7 +118,7 @@ function imageTarget(
   shot: ShotRow,
   previousTail: string | null,
   subjects: ReadonlyMap<string, MediaSubject>,
-  style: string,
+  style: StyleSnapshot,
   parameters: ShotImageGenerationInput['parameters'],
 ): ShotImageTarget {
   const { creationForm } = shot;
@@ -143,7 +144,14 @@ function imageTarget(
     text.replace(/@\[([^\]]+)\]/g, (mention, id: string) => names.get(id.toLowerCase()) ?? mention);
   const prompt = [
     'Create one storyboard image. Follow the shot framing and preserve the identities in the supplied reference images.',
-    formatDataBlock('visual_style', style),
+    formatDataBlock('visual_style', style.profile),
+    ...(style.spec === undefined
+      ? []
+      : [
+          'Apply the general visual exclusions to populated shots. Only use the empty-scene exclusions when the requested view is an empty establishing shot with no people.',
+          formatDataBlock('negative_prompt', style.spec.negativePrompt),
+          formatDataBlock('scene_negative_prompt', style.spec.sceneNegativePrompt),
+        ]),
     formatDataBlock('shot_description', expand(shot.description)),
     formatDataBlock('image_prompt', expand(shot.imagePrompt)),
     formatDataBlock(
@@ -186,7 +194,7 @@ export async function planShotImages(
   shots: readonly ShotRow[],
   precedingTail: string | null,
   input: ShotImageGenerationInput,
-  style: string,
+  style: StyleSnapshot,
 ): Promise<ShotImageTarget[]> {
   const subjects = new Map(
     (await projectMediaSubjects(client, project)).map((subject) => [subject.id, subject]),

@@ -14,7 +14,7 @@ import type {
   StructureItem,
   StructureSubject,
 } from './script-contracts.ts';
-import type { PoolClient } from './database.ts';
+import type { DramaDatabase, PoolClient, StyleSnapshot } from './database.ts';
 import type { ScriptWorkspace } from './script-workspace.ts';
 import { editable } from './script-workspace.ts';
 
@@ -30,12 +30,22 @@ type DialogueStructure = {
   publishedItemIds: readonly (string | null)[] | null;
 };
 
+// The draft column can be large. Project and owner both scope the checks before PostgreSQL reads it.
+const currentDraftProjection = `CASE WHEN NOT EXISTS (
+    SELECT 1 FROM mio_drama_structures s WHERE s.owner_id=w.owner_id AND s.project_id=w.project_id
+      AND s.data IS NOT NULL AND s.data<>'null'::jsonb
+  ) AND NOT EXISTS (
+    SELECT 1 FROM mio_drama_episodes e WHERE e.owner_id=w.owner_id AND e.project_id=w.project_id
+  ) THEN w.text ELSE '' END`;
+
 /** Fixed property order and domain-owned fields; native messages use only the three whitelisted keys. */
 function snapshot(
   project: ProjectRow,
   structure: DialogueStructure | null,
   episodes: readonly DialogueEpisode[],
   subjects: readonly StructureSubject[],
+  style: StyleSnapshot,
+  draft: string,
 ): ConversationProjectSnapshot {
   const data = structure?.data ?? null;
   const published = structure?.publishedItemIds;
@@ -63,12 +73,17 @@ function snapshot(
               title,
               summary,
             })),
+      ...(draft.trim().length === 0 ? {} : { currentDraft: draft }),
     }),
     worldbuilding: JSON.stringify({
       visualStyle: project.visualStyle,
       creationMode: project.creationMode,
       aspectRatio: project.aspectRatio,
       setting: data?.worldbuilding ?? '',
+      visualStyleName: style.name,
+      visualStyleDna: style.profile,
+      language: project.language,
+      notes: project.notes,
     }),
     characters: (subjects.length === 0 ? (data?.subjects ?? []) : subjects).map(
       ({ kind, name, description }) => JSON.stringify({ kind, name, description }),
@@ -76,7 +91,12 @@ function snapshot(
   };
 }
 
-async function dialogueSnapshot(client: PoolClient, project: ProjectRow) {
+async function dialogueSnapshot(
+  db: DramaDatabase,
+  client: PoolClient,
+  project: ProjectRow,
+  draft: string,
+) {
   const structure = await client.query<DialogueStructure>(
     `SELECT CASE WHEN data IS NULL OR data='null'::jsonb THEN NULL ELSE jsonb_build_object(
         'scriptDesign',data->'scriptDesign','worldbuilding',data->'worldbuilding',
@@ -102,7 +122,9 @@ async function dialogueSnapshot(client: PoolClient, project: ProjectRow) {
     'SELECT kind,name,description FROM mio_drama_subjects WHERE owner_id=$1 AND project_id=$2 ORDER BY kind,name,id',
     [project.ownerId, project.id],
   );
-  return snapshot(project, structure.rows[0] ?? null, episodes.rows, subjects.rows);
+  const style = await db.styleSnapshot(client, project.ownerId, project.visualStyle);
+  if (style === undefined) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STYLE_NOT_FOUND');
+  return snapshot(project, structure.rows[0] ?? null, episodes.rows, subjects.rows, style, draft);
 }
 
 export class DramaDialogue {
@@ -119,8 +141,9 @@ export class DramaDialogue {
     const { db } = this.workspace;
     return db.read(async (client) => {
       const linked = (
-        await client.query<{ projectId: string }>(
-          `SELECT project_id AS "projectId" FROM mio_drama_script_workspaces WHERE owner_id=$1 AND conversation_id=$2`,
+        await client.query<{ projectId: string; draft: string }>(
+          `SELECT project_id AS "projectId", ${currentDraftProjection} AS draft
+           FROM mio_drama_script_workspaces w WHERE owner_id=$1 AND conversation_id=$2`,
           [ownerId, conversationId],
         )
       ).rows[0];
@@ -129,7 +152,7 @@ export class DramaDialogue {
       return {
         ownerId,
         conversationId,
-        snapshot: await dialogueSnapshot(client, project),
+        snapshot: await dialogueSnapshot(db, client, project, linked.draft),
       };
     }, signal);
   };
@@ -138,11 +161,18 @@ export class DramaDialogue {
     const { db } = this.workspace;
     return db.write(actor.userId, async (client) => {
       const project = await db.project(client, actor.userId, projectId, true);
-      const workspace = await db.workspaceState(client, projectId);
+      const workspace = (
+        await client.query<Pick<WorkspaceRow, 'stage' | 'conversationId'> & { draft: string }>(
+          `SELECT stage,conversation_id AS "conversationId",
+            CASE WHEN conversation_id IS NULL THEN ${currentDraftProjection} ELSE '' END AS draft
+           FROM mio_drama_script_workspaces w WHERE owner_id=$1 AND project_id=$2`,
+          [actor.userId, projectId],
+        )
+      ).rows[0]!;
       if (workspace.conversationId !== null)
         return { conversationId: workspace.conversationId, purpose: 'drama-script' as const };
       editable(workspace);
-      const context = await dialogueSnapshot(client, project);
+      const context = await dialogueSnapshot(db, client, project, workspace.draft);
       // Reuse the conversation boundary's serializer and exact 64 KiB check, not a second limit implementation.
       await loadConversationProjectContext(
         async () => ({

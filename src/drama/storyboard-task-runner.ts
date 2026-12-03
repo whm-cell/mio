@@ -104,7 +104,7 @@ async function runPlan(
       runtime,
       store,
       apiKey,
-      storyboardGenerateSpec,
+      storyboardGenerateSpec(),
       generationPromptChunks(task.input),
     );
     if (result.state !== 'succeeded') return result;
@@ -117,7 +117,7 @@ async function runPlan(
     runtime,
     store,
     apiKey,
-    storyboardReworkSpec,
+    storyboardReworkSpec(),
     reworkPromptChunks(task.input),
   );
   if (result.state !== 'succeeded') return result;

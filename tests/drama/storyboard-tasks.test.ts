@@ -440,12 +440,12 @@ it('rejects invented subjects and targets at the model boundary, and splits long
   const subjects: StoryboardTaskSubject[] = [{ id: randomUUID(), name: '角色', kind: 'character' }];
   const context = { context: '{}', instruction: '重排光线', subjects };
   expect(
-    storyboardGenerateSpec.parseAndValidate(generated(modelShot({ description: '@[R99]走来' })), {
+    storyboardGenerateSpec().parseAndValidate(generated(modelShot({ description: '@[R99]走来' })), {
       ...context,
       text: '场景',
     }),
   ).toMatchObject({ ok: false });
-  const initial = storyboardGenerateSpec.parseAndValidate(generated(modelShot()), {
+  const initial = storyboardGenerateSpec().parseAndValidate(generated(modelShot()), {
     ...context,
     text: '场景',
   });
@@ -467,7 +467,7 @@ it('rejects invented subjects and targets at the model boundary, and splits long
     changes: [{ ref: 'S02', changes: { lighting: '午后' } }],
   });
   expect(
-    storyboardReworkSpec.parseAndValidate(invalid, {
+    storyboardReworkSpec().parseAndValidate(invalid, {
       ...context,
       mode: 'execute',
       shots: shots.slice(0, 1),

@@ -217,10 +217,7 @@ export function createGenerationRunner(
       return;
     }
     if (!(await store.submitting(row))) return;
-    let sent = false;
     const transport: typeof fetch = async (url, options) => {
-      if (row.command.expiresAt <= epochMs() || stop.aborted) throw new Error('IMAGE_DEADLINE');
-      sent = true;
       if (transports.transport) return transports.transport(url, options);
       // Fetch may replay reusable bodies on HTTP 421. A single-use stream blocks that POST replay.
       if (typeof options?.body === 'string') {
@@ -244,15 +241,35 @@ export function createGenerationRunner(
       }
       return fetch(url, options);
     };
-    const driver = protocol(row, reader, transport);
+    let sent = false;
+    let httpStatus: number | undefined;
+    const driver = protocol(row, reader, async (url, options) => {
+      if (row.command.expiresAt <= epochMs() || stop.aborted) throw new Error('IMAGE_DEADLINE');
+      sent = true;
+      const response = await transport(url, options);
+      httpStatus = response.status;
+      return response;
+    });
     const result = input.async
       ? await driver.submitAsync(input, key, bounded)
       : await driver.submit(input, key, bounded, reader);
     if (result.state === 'returned') await returned(row, result.images);
     else if (result.state === 'submitted') await store.submitted(row, result.upstreamTaskId);
-    else if (!sent && (row.command.expiresAt <= epochMs() || stop.aborted))
-      await store.terminal(row, 'rejected', 'IMAGE_CREDENTIAL_UNAVAILABLE');
-    else await store.terminal(row, result.state, result.code);
+    else {
+      const expiredBeforeSend = !sent && (row.command.expiresAt <= epochMs() || stop.aborted);
+      const errorCode = expiredBeforeSend ? 'IMAGE_CREDENTIAL_UNAVAILABLE' : result.code;
+      if (!input.async) {
+        const observed = result.observation;
+        log.warn('IMAGE_SYNC_SUBMIT_FAILED', {
+          jobId: row.id,
+          driver: row.command.route.driver,
+          ...(httpStatus === undefined ? {} : { httpStatus }),
+          ...(observed && 'requestId' in observed ? { requestId: observed.requestId } : {}),
+          errorCode,
+        });
+      }
+      await store.terminal(row, expiredBeforeSend ? 'rejected' : result.state, errorCode);
+    }
   };
   const expired = (row: GenerationExecution) => {
     const code = row.error_code;

@@ -1357,6 +1357,102 @@ describe('Routed vendor image protocols', () => {
     expect(transport).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    [
+      'OneLink message',
+      404,
+      { error: { code: 'ola_api_error', message: '模型 private-model 不存在' } },
+      true,
+    ],
+    ['English message', 404, { error: { message: 'MODEL private-model NOT FOUND' } }, true],
+    ['English existence', 404, { error: { message: 'private-model does not exist' } }, true],
+    ['explicit code', 404, { error: { code: 'model_not_found', message: key } }, true],
+    ['plain text', 404, 'model private-model not found', false],
+    [
+      'different error',
+      404,
+      { error: { code: 'ola_api_error', message: 'route not found' } },
+      false,
+    ],
+    ['top-level message', 404, { message: 'model private-model not found' }, false],
+    ['different status', 500, { error: { code: 'model_not_found' } }, false],
+  ] as const)(
+    'classifies %s on sync and async submission',
+    async (_name, status, body, missing) => {
+      const transport = vi.fn<typeof fetch>().mockImplementation(
+        async () =>
+          new Response(typeof body === 'string' ? body : JSON.stringify(body), {
+            status,
+            headers: { 'x-request-id': key },
+          }),
+      );
+      const sync = await createRoutedImageProtocol(SEEDREAM_ROUTE, 'generate', transport).submit(
+        input,
+        key,
+      );
+      const asyncResult = await testKling(transport).submit(
+        { ...input, async: true },
+        key,
+        AbortSignal.timeout(1000),
+      );
+      for (const result of [sync, asyncResult]) {
+        expect(result).toMatchObject(
+          missing
+            ? { state: 'rejected', code: 'IMAGE_MODEL_NOT_FOUND' }
+            : { state: 'unknown', code: 'IMAGE_SUBMISSION_UNKNOWN' },
+        );
+        expect(JSON.stringify(result)).not.toMatch(
+          /private-model|private-test-credential|route not found|ola_api_error|model_not_found/,
+        );
+      }
+      expect(transport.mock.calls.map(([, options]) => options?.method)).toEqual(['POST', 'POST']);
+    },
+  );
+
+  it.each([0, 1])(
+    'bounds both submission 404 bodies at 16 KiB (extra bytes: %i)',
+    async (extra) => {
+      const error = JSON.stringify({ error: { code: 'model_not_found', message: '模型' } });
+      const body = error + ' '.repeat(16 * 1024 - Buffer.byteLength(error) + extra);
+      const cancel = vi.fn();
+      const transport = vi.fn<typeof fetch>().mockImplementation(
+        async () =>
+          new Response(
+            new ReadableStream(
+              {
+                start(controller) {
+                  controller.enqueue(Buffer.from(body));
+                },
+                pull(controller) {
+                  controller.close();
+                },
+                cancel,
+              },
+              { highWaterMark: 0 },
+            ),
+            { status: 404 },
+          ),
+      );
+      const sync = await createRoutedImageProtocol(GPT_ROUTE, 'generate', transport).submit(
+        input,
+        key,
+      );
+      const asyncResult = await testVidu(transport, vi.fn()).submit(
+        { ...input, async: true },
+        key,
+        AbortSignal.timeout(1000),
+      );
+      for (const result of [sync, asyncResult])
+        expect(result).toMatchObject(
+          extra
+            ? { state: 'unknown', code: 'IMAGE_SUBMISSION_UNKNOWN' }
+            : { state: 'rejected', code: 'IMAGE_MODEL_NOT_FOUND' },
+        );
+      expect(transport).toHaveBeenCalledTimes(2);
+      expect(cancel).toHaveBeenCalledTimes(extra ? 2 : 0);
+    },
+  );
+
   it('validates all four vendor drivers and fails closed on sync submit for async-only routes', async () => {
     expect(IMAGE_DRIVERS).toEqual([
       'openai-images',

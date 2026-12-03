@@ -121,6 +121,10 @@ function matchesRequestHash(
   });
 }
 
+function referenceOperation(supportsEdit: boolean | null, allowGenerateReferences: boolean | null) {
+  return !supportsEdit && allowGenerateReferences ? 'generate' : 'edit';
+}
+
 function toolParameters(
   parameters: ImageRequestParameters,
   defaults: Pick<ImageRequestRecord, 'requiresAsync' | 'supportsEdit' | 'allowGenerateReferences'>,
@@ -130,7 +134,7 @@ function toolParameters(
   if (operation === undefined) {
     if (parameters.maskAssetId !== undefined) operation = 'edit';
     else if (parameters.imageAssetIds?.length)
-      operation = defaults.supportsEdit || !defaults.allowGenerateReferences ? 'edit' : 'generate';
+      operation = referenceOperation(defaults.supportsEdit, defaults.allowGenerateReferences);
   }
   return {
     ...parameters,
@@ -140,15 +144,14 @@ function toolParameters(
 }
 
 function references(parameters: ImageRequestParameters) {
-  const operation =
-    parameters.operation ??
-    (parameters.geometry !== undefined
-      ? 'outpaint'
-      : parameters.imageAssetId !== undefined ||
-          parameters.imageAssetIds !== undefined ||
-          parameters.maskAssetId !== undefined
-        ? 'edit'
-        : 'generate');
+  // Bare references leave the operation open until the route is known.
+  let operation = parameters.operation ?? undefined;
+  if (operation === undefined) {
+    if (parameters.geometry !== undefined) operation = 'outpaint';
+    else if (parameters.maskAssetId !== undefined) operation = 'edit';
+    else if (parameters.imageAssetId === undefined && parameters.imageAssetIds === undefined)
+      operation = 'generate';
+  }
   if (
     (operation === 'generate' &&
       (parameters.maskAssetId !== undefined || parameters.geometry !== undefined)) ||
@@ -157,7 +160,7 @@ function references(parameters: ImageRequestParameters) {
       parameters.imageAssetIds === undefined) ||
     (operation === 'outpaint' && parameters.geometry === undefined) ||
     (operation !== 'outpaint' && parameters.geometry !== undefined) ||
-    !['generate', 'edit', 'outpaint'].includes(operation) ||
+    (operation !== undefined && !['generate', 'edit', 'outpaint'].includes(operation)) ||
     (parameters.imageAssetId !== undefined && parameters.imageAssetIds !== undefined) ||
     (parameters.maskAssetId !== undefined && !isUuidV4(parameters.maskAssetId))
   )
@@ -169,16 +172,16 @@ function references(parameters: ImageRequestParameters) {
     !Array.isArray(ids) ||
     ids.some((id) => typeof id !== 'string') ||
     new Set(ids).size !== ids.length ||
-    ((operation === 'edit' || operation === 'outpaint') && ids.length < 1)
+    (operation !== 'generate' && ids.length < 1)
   )
     inputError();
-  return { operation: operation as ImageOperation, ids };
+  return { operation, ids };
 }
 
 function capability(
   snapshot: ImageAdmissionSnapshot,
   parameters: ImageRequestParameters,
-  operation: ImageOperation,
+  requestedOperation: ImageOperation | undefined,
   imageCount: number,
 ) {
   const route = snapshot.route;
@@ -188,6 +191,12 @@ function capability(
     route.driver !== snapshot.profile
   )
     throw new ProviderError(HTTP_STATUS.CONFLICT, 'ADAPTER_PENDING');
+  const operation =
+    requestedOperation ??
+    referenceOperation(
+      route.paramSpec.supportedOperations.includes('edit'),
+      route.paramSpec.allowGenerateReferences,
+    );
   const image = snapshot.capabilityMetadata?.image;
   if (
     (operation === 'generate' &&
@@ -205,12 +214,13 @@ function capability(
     (parameters.maskAssetId !== undefined && (!image?.mask || !route.paramSpec.allowMaskPng))
   )
     throw new GenerationError(HTTP_STATUS.CONFLICT, 'IMAGE_OPERATION_UNSUPPORTED');
-  return canonicalImageRouteConfig({
+  const frozen = canonicalImageRouteConfig({
     ...route,
     effectiveWatermark: route.paramSpec.allowWatermarkOverride
       ? (snapshot.defaultImageWatermark ?? route.requestDefaults.watermark ?? null)
       : (route.effectiveWatermark ?? route.requestDefaults.watermark ?? null),
   });
+  return { route: frozen, operation };
 }
 
 async function inputAsset(
@@ -330,8 +340,13 @@ export function createGenerationAdmission(
             allowGenerateReferences: snapshot.route.paramSpec.allowGenerateReferences,
           })
         : intent;
-      const { operation, ids } = httpReferences ?? references(parameters);
-      const route = capability(snapshot, parameters, operation, ids.length);
+      const { operation: requested, ids } = httpReferences ?? references(parameters);
+      const { operation, route } = capability(
+        snapshot,
+        parameters,
+        requested ?? (tool || history ? 'edit' : undefined),
+        ids.length,
+      );
       // Apply the multipart restriction to new admissions. Frozen jobs retain their wire behavior.
       if (
         route.driver === 'openai-images' &&
@@ -370,7 +385,7 @@ export function createGenerationAdmission(
               ...(operation === 'outpaint' ? { geometry } : {}),
             }
           : images.length
-            ? { images }
+            ? { operation, images }
             : {}),
       };
       if (!validateImageInputByRoute(input, route)) inputError();

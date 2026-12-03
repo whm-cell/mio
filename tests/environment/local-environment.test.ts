@@ -325,6 +325,7 @@ it('shares local COS settings while keeping B broker, journal and other credenti
       'MIO_COS_SECRET_ID=shared-id',
       'MIO_COS_SECRET_KEY=shared-key',
       'MIO_COS_SESSION_TOKEN=shared-token',
+      'MIO_COMPUTE_WORKER_INSTANCE_IDS=worker-one,worker-two',
       'MIO_LOCAL_COMPUTE_COS_SECRET_ID=legacy-worker-id',
       'MIO_LOCAL_COMPUTE_COS_SECRET_KEY=legacy-worker-key',
       'MIO_LOCAL_COMPUTE_COS_SESSION_TOKEN=legacy-worker-token',
@@ -342,6 +343,7 @@ it('shares local COS settings while keeping B broker, journal and other credenti
     MIO_COS_SESSION_TOKEN: 'inherited-token',
   });
   const worker = localWorkerEnvironment('test', test.values, test.host, root);
+  expect(worker.MIO_COMPUTE_WORKER_INSTANCE_IDS).toBe('worker-one,worker-two');
   expect(worker.MIO_COMPUTE_BROKER_USER).toBe('mio-test-b');
   expect(worker.MIO_COMPUTE_EXPECTED_COMMAND_USER).toBe('mio-test-a');
   expect(worker.MIO_COMPUTE_DIRECTORY).toBe(join(root, '.runtime/test/compute'));

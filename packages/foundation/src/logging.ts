@@ -9,6 +9,8 @@ export interface LogContext {
   messageId?: string;
   queryAttempt?: number;
   httpStatus?: number;
+  driver?: string;
+  errorCode?: string;
   upstreamCode?: number;
   queryOutcome?: 'processing' | 'returned' | 'retry' | 'failed' | 'unknown';
   queryMs?: number;
@@ -35,11 +37,34 @@ const standardSink: LogSink = (line, level) => {
   }
 };
 
-function safeContext(context: LogContext): LogContext {
+function safeContext(context: LogContext, event?: string): LogContext {
   const safe: LogContext = {};
   for (const key of ['requestId', 'jobId', 'attemptId', 'messageId'] as const) {
     const value = context[key];
     if (typeof value === 'string' && isUuidV4(value)) safe[key] = value;
+  }
+  if (event === 'IMAGE_SYNC_SUBMIT_FAILED') {
+    const { requestId, driver, errorCode } = context;
+    if (typeof requestId === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(requestId))
+      safe.requestId = requestId;
+    if (
+      driver &&
+      ['openai-images', 'volcengine-ark-images', 'vidu-images', 'kling-images'].includes(driver)
+    )
+      safe.driver = driver;
+    if (
+      errorCode &&
+      [
+        'IMAGE_AUTH',
+        'IMAGE_LIMITED',
+        'IMAGE_REJECTED',
+        'IMAGE_MODEL_NOT_FOUND',
+        'IMAGE_INPUT_INVALID',
+        'IMAGE_CREDENTIAL_UNAVAILABLE',
+        'IMAGE_SUBMISSION_UNKNOWN',
+      ].includes(errorCode)
+    )
+      safe.errorCode = errorCode;
   }
   for (const key of [
     'queryAttempt',
@@ -81,7 +106,7 @@ export function createLogger(service: string, component: string, sink: LogSink =
     try {
       const safeEvent = /^[A-Z][A-Z0-9_]{0,79}$/.test(event) ? event : 'INVALID_EVENT';
       const written = sink(
-        `${JSON.stringify({ timestamp: utcISOString(), level, service: safeService, component: safeComponent, event: safeEvent, ...context, ...safeContext(extra) })}\n`,
+        `${JSON.stringify({ timestamp: utcISOString(), level, service: safeService, component: safeComponent, event: safeEvent, ...context, ...safeContext(extra, safeEvent) })}\n`,
         level,
       );
       if (written) void written.catch(() => {});

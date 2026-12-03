@@ -56,7 +56,12 @@ export type ImageSubmission =
   | { state: 'unknown'; code: 'IMAGE_SUBMISSION_UNKNOWN'; observation?: ImageObservation }
   | {
       state: 'rejected';
-      code: 'IMAGE_INPUT_INVALID' | 'IMAGE_AUTH' | 'IMAGE_LIMITED' | 'IMAGE_REJECTED';
+      code:
+        | 'IMAGE_INPUT_INVALID'
+        | 'IMAGE_AUTH'
+        | 'IMAGE_LIMITED'
+        | 'IMAGE_REJECTED'
+        | 'IMAGE_MODEL_NOT_FOUND';
       observation?: ImageObservation;
     };
 
@@ -74,6 +79,7 @@ export type AsyncImageSubmission =
         | 'IMAGE_AUTH'
         | 'IMAGE_LIMITED'
         | 'IMAGE_REJECTED'
+        | 'IMAGE_MODEL_NOT_FOUND'
         | 'IMAGE_HANDLER_UNAVAILABLE';
       observation?: AsyncImageObservation;
     };
@@ -120,6 +126,7 @@ export interface AsyncImageTransport {
 export type ReadImage = (ref: ImageAssetRef, signal: AbortSignal) => Promise<Uint8Array>;
 
 const ASYNC_JSON_BODY_LIMIT = 1024 * 1024;
+const MODEL_ERROR_BODY_LIMIT = 16 * 1024;
 const SYNC_JSON_BODY_LIMIT = 128 * 1024 * 1024;
 
 const ASYNC_OBSERVATION_PATHS = [
@@ -298,14 +305,14 @@ export async function readAsyncJson(
   const reader = response.body?.getReader();
   if (!reader) return { payload: null, malformed: true, readFailed: false };
   const chunks: Uint8Array[] = [];
+  const limit = response.status === 404 ? MODEL_ERROR_BODY_LIMIT : ASYNC_JSON_BODY_LIMIT;
   let total = 0;
   try {
     for (;;) {
       const part = await reader.read();
       if (part.done) break;
       total += part.value.byteLength;
-      if (total > ASYNC_JSON_BODY_LIMIT)
-        return { payload: null, malformed: true, readFailed: false };
+      if (total > limit) return { payload: null, malformed: true, readFailed: false };
       chunks.push(part.value);
     }
     const text = Buffer.concat(chunks).toString('utf8');
@@ -420,17 +427,31 @@ export function extractUsage(
   }
 }
 
+function rejectedImageHttpCode(status: number, payload: Record<string, unknown> | null) {
+  if (status === 401 || status === 403) return 'IMAGE_AUTH';
+  if (status === 429) return 'IMAGE_LIMITED';
+  if (status === 400 || status === 422) return 'IMAGE_REJECTED';
+  if (status === 404) {
+    const error = jsonObject(payload?.error);
+    if (
+      error?.code === 'model_not_found' ||
+      (typeof error?.message === 'string' &&
+        /模型.*不存在|model.*not\s+found|does\s+not\s+exist/i.test(error.message))
+    )
+      return 'IMAGE_MODEL_NOT_FOUND';
+  }
+}
+
 export async function rejectSyncHttp(
   response: Response,
   observation: ImageObservation,
 ): Promise<ImageSubmission> {
-  await response.body?.cancel().catch(() => {});
+  let payload = null;
+  if (response.status === 404) payload = (await readAsyncJson(response)).payload;
+  else await response.body?.cancel().catch(() => {});
   const observed = Object.keys(observation).length ? { observation } : {};
-  if (response.status === 401 || response.status === 403)
-    return { state: 'rejected', code: 'IMAGE_AUTH', ...observed };
-  if (response.status === 429) return { state: 'rejected', code: 'IMAGE_LIMITED', ...observed };
-  if (response.status === 400 || response.status === 422)
-    return { state: 'rejected', code: 'IMAGE_REJECTED', ...observed };
+  const code = rejectedImageHttpCode(response.status, payload);
+  if (code) return { state: 'rejected', code, ...observed };
   return { state: 'unknown', code: 'IMAGE_SUBMISSION_UNKNOWN', ...observed };
 }
 
@@ -467,20 +488,17 @@ export function rejectAsyncSubmissionHttp(
   response: Response,
   payload: Record<string, unknown> | null,
 ): AsyncImageSubmission {
+  const code = rejectedImageHttpCode(response.status, payload);
   const errorCategory: AsyncImageErrorCategory =
-    response.status === 401 || response.status === 403
+    code === 'IMAGE_AUTH'
       ? 'auth'
-      : response.status === 429
+      : code === 'IMAGE_LIMITED'
         ? 'rate_limit'
-        : response.status === 400 || response.status === 422
+        : code
           ? 'rejected'
           : 'upstream';
   const observation = asyncResponseObservation(response, payload, false, errorCategory);
-  if (response.status === 401 || response.status === 403)
-    return { state: 'rejected', code: 'IMAGE_AUTH', observation };
-  if (response.status === 429) return { state: 'rejected', code: 'IMAGE_LIMITED', observation };
-  if (response.status === 400 || response.status === 422)
-    return { state: 'rejected', code: 'IMAGE_REJECTED', observation };
+  if (code) return { state: 'rejected', code, observation };
   return { state: 'unknown', code: 'IMAGE_SUBMISSION_UNKNOWN', observation };
 }
 

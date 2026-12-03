@@ -768,6 +768,58 @@ it('retains an old submitted task identity and unusable frozen template without 
   }
 }, 15000);
 
+it.each([
+  [404, 'rejected', 'IMAGE_MODEL_NOT_FOUND', 'req-onelink-404'],
+  [404, 'unknown', 'IMAGE_SUBMISSION_UNKNOWN', 'initial-image-key'],
+  [200, 'unknown', 'IMAGE_SUBMISSION_UNKNOWN', 'req-onelink-malformed'],
+] as const)(
+  'logs one redacted HTTP %i sync submission and settles the public job as %s',
+  async (httpStatus, status, errorCode, requestId) => {
+    const f = await generationFixture();
+    const logs = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    try {
+      const prompt = 'private image prompt';
+      const message = '模型 upstream-private-name 不存在';
+      const body =
+        status === 'rejected'
+          ? JSON.stringify({ error: { code: 'ola_api_error', message } })
+          : message;
+      f.transport.mockResolvedValueOnce(
+        new Response(body, { status: httpStatus, headers: { 'x-request-id': requestId } }),
+      );
+      const service = await f.start();
+      const { jobId } = await service.createImage(f.actor, randomUUID(), f.modelRef, { prompt });
+      await vi.waitFor(async () => {
+        const view = await service.getImage(f.actor, jobId);
+        expect(view).toMatchObject({ status, errorCode });
+        expect(JSON.stringify(view)).not.toMatch(
+          /initial-image-key|upstream-private-name|private image prompt/,
+        );
+      });
+      const diagnostic = logs.mock.calls
+        .map(([line]) => String(line))
+        .filter((line) => line.includes(jobId));
+      expect(diagnostic).toHaveLength(1);
+      expect(JSON.parse(diagnostic[0]!)).toEqual({
+        timestamp: expect.any(String),
+        level: 'warn',
+        service: 'app',
+        component: 'generation-executor',
+        event: 'IMAGE_SYNC_SUBMIT_FAILED',
+        jobId,
+        driver: 'openai-images',
+        httpStatus,
+        errorCode,
+        ...(requestId === 'initial-image-key' ? {} : { requestId }),
+      });
+      expect(f.transport).toHaveBeenCalledOnce();
+    } finally {
+      logs.mockRestore();
+      await f.close();
+    }
+  },
+);
+
 it('keeps an uncertain submission unknown across restarts and refuses a generation replay', async () => {
   const f = await generationFixture();
   try {

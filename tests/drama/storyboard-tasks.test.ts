@@ -166,7 +166,7 @@ it('runs generation and rework through the real routes, restores subject refs an
   const complete = await task(projectId, admission.id);
   expect(complete).toMatchObject({
     state: 'succeeded',
-    templateVersion: 'drama.storyboard_generate@v2',
+    templateVersion: 'drama.storyboard_generate@v1',
     observations: [expect.anything(), expect.anything()],
   });
   expect(f.modelRequests).toHaveLength(start + 2);

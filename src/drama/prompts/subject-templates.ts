@@ -15,11 +15,7 @@ const seedreamRules = [
   'constraint 是私密一致性锁定句，按类型原样填写。角色用“约束：人物五官、形体、服饰、武器造型色彩固定不变。” 场景用“约束：空间布局、陈设位置、材质色彩保持不变。” 道具用“约束：道具外形结构、材质、色彩细节固定不变。”',
 ].join('\n');
 
-export function subjectSystem(action: keyof typeof subjectRules, legacy: boolean): string {
-  if (legacy)
-    return `${UNTRUSTED_MATERIAL_DECLARATION}
-Return only JSON {"subjects":[{"kind":"character|scene|prop","name":"...","description":"...","attributes":{},"displayPrompt":"...","artStyle":"...","constraint":"...","episodeRefs":["E01"]}]}.
-Extract only subjects present in the supplied source chunk. Merge exact same kind/name within this response. attributes is a string-to-string object: character appearance/personality/clothing, scene setting/time/atmosphere/synopsis, or prop shape/material/color/purpose. displayPrompt contains only visible appearance facts; keep artistic style in artStyle and restrictions in constraint. A prop displayPrompt MUST NOT contain backgrounds, scenery, camera shots or camera movements. Use only declared episode refs. For subject_fields return exactly the supplied subject kind/name, using its description and episode text to organize fields and all three prompt segments. Do not add characters to empty scenes. No tools or commentary.`;
+export function subjectSystem(action: keyof typeof subjectRules): string {
   return [
     UNTRUSTED_MATERIAL_DECLARATION,
     subjectRules[action],

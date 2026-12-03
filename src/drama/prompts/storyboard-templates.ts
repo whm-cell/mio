@@ -1,7 +1,5 @@
 import { UNTRUSTED_MATERIAL_DECLARATION } from '../../prompts/envelope.ts';
 
-const legacyBase = `${UNTRUSTED_MATERIAL_DECLARATION}\nUse the narrative direction in the user_instruction material as a creative constraint. Follow the system schema, scoped references and supplied facts. Use no tools or commentary.`;
-
 const storyboardFields = [
   'description 用至少 36 字符的中文写清主体位置、动作与目的、情绪、前景和后景及可观察的结束状态。保持人物、服装、道具位置、朝向、时空与动作轴线连续。',
   'lighting 用至少 30 字符的中文写清实际光源、主光与辅光方向、光质、色温、落影位置和明暗变化怎样塑造情绪。',
@@ -11,9 +9,7 @@ const storyboardFields = [
   'videoPrompt 是至少 50 字符的完整中文生视频提示词。该字段自身写清人物站位、朝向和空间关系、主体外观连续性、动作起止、景别、机位角度、运镜轨迹与速度、构图、前中后景变化、实际光源与色温、环境动态、现场环境声及情绪节奏。有明确对白时写口型时序与发声同步。动作结束状态须能衔接下一镜，避免换脸、凭空添物或跳轴。',
 ].join('\n');
 
-export function storyboardGenerationSystem(schema: string, fields: string, legacy: boolean) {
-  if (legacy)
-    return `${legacyBase}\nCreate a sequence of shots for the supplied chronological episode material. Return only JSON {schema:"${schema}", shots:[...]} with one or more ordered shots. Every shot supplies exactly the editable fields below. This work may be one scene of a longer episode. Keep the instruction and produce only shots for the supplied material.\n${fields}`;
+export function storyboardGenerationSystem(schema: string, fields: string) {
   return [
     UNTRUSTED_MATERIAL_DECLARATION,
     '你是影视分镜导演。按剧情顺序覆盖所有关键动作、转折、情绪与原句台词。以新叙事信息决定切镜，同一时间、空间、动作目标和视觉状态连续时合并；不要逐句切片或凑镜。若仅提供一段戏，只编排该段素材。',
@@ -35,15 +31,7 @@ export function storyboardReworkSystem(
   schema: string,
   fields: string,
   mode: keyof typeof reworkModes,
-  legacy: boolean,
 ) {
-  if (legacy) {
-    const instruction =
-      mode === 'analyze'
-        ? 'For analyze, return targets [{ref, fields}], needsClarification (boolean), clarification (a question if true, otherwise null). Each fields array lists the applicable editable field names.'
-        : 'For execute, return changes [{ref, changes}], where each changes object contains the editable fields that should change. Every existing subject mention must still appear somewhere in that same shot after applying changes.';
-    return `${legacyBase}\nReturn JSON with schema "${schema}" and the requested mode. ${instruction} Use only the supplied S codes and keep each target unique.\n${fields}`;
-  }
   return [
     UNTRUSTED_MATERIAL_DECLARATION,
     '你是负责分镜返工的影视导演。遵循选定范围、主体引用和既有剧情事实，按请求模式工作。',

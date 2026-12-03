@@ -85,7 +85,7 @@ it.each([
   'builds %s with action-specific instructions, the schema and escaped source',
   (action, rules) => {
     const spec = structureSpec(action);
-    expect(spec.templateVersion).toBe(`drama.${action}@v2`);
+    expect(spec.templateVersion).toBe(`drama.${action}@v1`);
     const built = spec.buildInput(structureInput);
     expectEnvelope(built, 'script');
     expect(built.prompt).toContain(formatDataBlock('instruction', injection));
@@ -154,7 +154,7 @@ it.each([
   'builds %s with three Seedream5 segments and only positive style material',
   (action, rule) => {
     const spec = subjectSpec(action);
-    expect(spec.templateVersion).toBe(`drama.${action}@v2`);
+    expect(spec.templateVersion).toBe(`drama.${action}@v1`);
     const built = spec.buildInput(subjectInput);
     expectEnvelope(built, 'script');
     expect(built.system).toContain(rule);
@@ -179,7 +179,7 @@ it.each([
 
 it('uses closed shot fields, verbatim speech and mode-specific rework with scoped references', () => {
   const generation = storyboardGenerateSpec();
-  expect(generation.templateVersion).toBe('drama.storyboard_generate@v2');
+  expect(generation.templateVersion).toBe('drama.storyboard_generate@v1');
   const built = generation.buildInput(storyboardInput);
   expectEnvelope(built, 'episode_text');
   expect(built.prompt).toContain(formatDataBlock('user_instruction', injection));
@@ -219,7 +219,7 @@ it('uses closed shot fields, verbatim speech and mode-specific rework with scope
   ])
     expect(video).toContain(part);
   const rework = storyboardReworkSpec();
-  expect(rework.templateVersion).toBe('drama.storyboard_rework@v2');
+  expect(rework.templateVersion).toBe('drama.storyboard_rework@v1');
   const plan = { ...storyboardInput, shots: [], partial: false };
   const analyze = rework.buildInput({ ...plan, mode: 'analyze' });
   const execute = rework.buildInput({ ...plan, mode: 'execute' });
@@ -534,7 +534,7 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
     });
   });
 
-  it('continues a stored v1 script task with the original template and frozen input', async () => {
+  it('resumes a confirmed script from frozen input and sends the current rules under the fixed v1 label', async () => {
     const p = await project();
     const script = `/drama-projects/${p.id}/script`;
     const text = '阿青到了山门。';
@@ -561,12 +561,16 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
         'POST',
         202,
       );
-      expect(admitted.templateVersion).toBe('drama.script_confirm@v2');
-      await f.pool.query(
-        `UPDATE mio_drama_tasks SET template_version='drama.script_confirm@v1',
-          input=jsonb_build_array((input->0) - 'partial') WHERE id=$1 AND state='pending'`,
+      expect(admitted.templateVersion).toBe('drama.script_confirm@v1');
+      const stored = await f.pool.query<Pick<TaskRow, 'templateVersion' | 'state' | 'input'>>(
+        'SELECT template_version AS "templateVersion",state,input FROM mio_drama_tasks WHERE id=$1',
         [admitted.id],
       );
+      expect(stored.rows[0]).toMatchObject({
+        templateVersion: 'drama.script_confirm@v1',
+        state: 'pending',
+        input: [{ text, episodeCount: 1 }],
+      });
     } finally {
       paused.mockRestore();
     }
@@ -587,9 +591,9 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
     });
     expect(f.modelRequests).toHaveLength(before + 1);
     const payload = JSON.stringify(f.modelRequests[before]!.body);
-    expect(payload).toContain('Return only JSON with exactly these keys');
+    expect(payload).toContain('按场次核对人物');
+    expect(payload).toContain('事实清单');
     expect(payload).toContain(text);
-    expect(payload).not.toContain('事实清单');
   });
 
   it('dispatches resolved subject style once and keeps type controls and private segments out of task and media history', async () => {
@@ -620,7 +624,7 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
       'POST',
       202,
     );
-    expect(admitted.templateVersion).toBe('drama.subject_extract@v2');
+    expect(admitted.templateVersion).toBe('drama.subject_extract@v1');
     const done = await settled(p.id, admitted.id);
     expect(f.modelRequests).toHaveLength(before + 1);
     const modelPrompt = JSON.stringify(f.modelRequests[before]!.body);

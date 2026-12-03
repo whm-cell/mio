@@ -28,9 +28,7 @@ const rules: Readonly<Record<TaskAction, string>> = {
   ].join('\n'),
 };
 
-export function scriptSystem(action: TaskAction, schema: string, legacy: boolean): string {
-  if (legacy)
-    return `${UNTRUSTED_MATERIAL_DECLARATION}\nReturn only JSON with exactly these keys: schema ("${schema}"), worldbuilding (string), scriptDesign (string), subjects (array of {kind: "character"|"scene"|"prop", name: string, description: string}), items (ordered array of {ref, title, summary, text}). Use each declared episode ref exactly once in its declared order. Never invent references. Preserve source facts and follow the requested episode count and duration. Input may be one chronological scene chunk: return its contribution only, leaving text empty for episodes absent in this chunk. No tools, reasoning or commentary.`;
+export function scriptSystem(action: TaskAction, schema: string): string {
   return [
     UNTRUSTED_MATERIAL_DECLARATION,
     rules[action],

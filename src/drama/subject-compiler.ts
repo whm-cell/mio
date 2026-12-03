@@ -2,24 +2,12 @@ import type { GenerationMode, SubjectKind, SubjectRow } from './subject-contract
 import { formatDataBlock } from '../prompts/envelope.ts';
 import type { VisualStyleSpec } from './visual-style-catalog.ts';
 
-const singleLayouts = {
-  character:
-    'One complete single character image, full body on pure white, no sheet or extra panels.',
-  scene: 'One coherent empty environment image. No people, no characters, no crowds or panels.',
-  prop: 'One isolated complete object on pure white. No environment or characters.',
-};
-const legacyLayouts = {
-  character:
-    'Horizontal four-panel character sheet: left facial close-up; right three panels are full-body front, side and back views. Pure white background throughout. Same character, clothing and proportions in every panel.',
-  scene:
-    'Horizontal four-panel environment sheet of the same location from four coherent viewpoints. Empty establishing scenes only: no people, no characters, no crowds.',
-  prop: 'Horizontal four-panel object sheet: isolated object with detail, front, side and back views on pure white. No environment, supporting scenery or characters.',
-};
 const objectLayout =
   'One isolated complete object on pure white, single front view with clear margins. No cropping, additional objects, hands, people, environment or panels.';
 const layouts: Readonly<Record<SubjectKind, Readonly<Record<GenerationMode, string>>>> = {
   character: {
-    single: singleLayouts.character,
+    single:
+      'One complete single character image, full body on pure white, no sheet or extra panels.',
     three_view:
       'Horizontal four-panel character sheet. The left main close-up or medium close-up occupies 45–50% of the width. Place three equal-width, equal-height panels to its right in one row, aligned top and bottom, with thin dividers. The supporting views are front full-body, left side full-body, and back full-body, all from head to toe. Every panel shows the same character, facial features, hair, clothing, accessories, materials, colors and proportions. Pure white throughout, no environment, extra characters, extra props, labels or text.',
   },
@@ -34,11 +22,6 @@ const layouts: Readonly<Record<SubjectKind, Readonly<Record<GenerationMode, stri
 
 const universalGuards =
   'No watermarks, captions, labels, logos or UI. No unintended duplicates, inconsistent features, extra limbs, cropped required views or unrelated objects.';
-const legacyGuards = {
-  character: '',
-  scene: ' No humans, faces, silhouettes or crowds.',
-  prop: ' No background scenery, hands or people.',
-};
 const typeGuards = {
   character:
     '规避面部扭曲、五官错乱、畸形手指、肢体变形、体型漂移、服饰和配件变形、武器造型错乱、服饰颜色漂移、多余饰品、动态姿势、运动模糊、AI伪影和低细节。',
@@ -53,25 +36,17 @@ export function compileSubjectPrompt(
   styleProfile: string | VisualStyleSpec,
   mode: GenerationMode,
   hasReferences: boolean,
-  legacy = false,
 ): string {
   const { kind } = subject;
   const spec = typeof styleProfile === 'string' ? undefined : styleProfile;
   const dna = typeof styleProfile === 'string' ? styleProfile : styleProfile.coreDna;
-  const style = legacy
-    ? dna + '\n' + subject.artStyle
-    : [dna, spec?.[`${kind}Cue`], subject.artStyle].filter(Boolean).join('\n');
-  const layout = legacy
-    ? (mode === 'three_view' ? legacyLayouts : singleLayouts)[kind]
-    : layouts[kind][mode];
+  const style = [dna, spec?.[`${kind}Cue`], subject.artStyle].filter(Boolean).join('\n');
   const styleNegative = kind === 'scene' ? spec?.sceneNegativePrompt : spec?.negativePrompt;
-  const guards = legacy
-    ? universalGuards + legacyGuards[kind]
-    : [
-        universalGuards,
-        typeGuards[kind],
-        ...(styleNegative ? [formatDataBlock('style_negative_prompt', styleNegative)] : []),
-      ].join('\n');
+  const guards = [
+    universalGuards,
+    typeGuards[kind],
+    ...(styleNegative ? [formatDataBlock('style_negative_prompt', styleNegative)] : []),
+  ].join('\n');
   return [
     '1. STYLE DNA\n' + formatDataBlock('style_profile', style),
     '2. VISIBLE FACTS\n' + formatDataBlock('display_prompt', subject.displayPrompt),
@@ -80,7 +55,7 @@ export function compileSubjectPrompt(
       (hasReferences
         ? 'Preserve the identity, face, silhouette, materials, colors and defining details of supplied reference images; apply the requested layout without changing identity.'
         : 'Use the supplied visible facts as the identity specification.'),
-    '5. LAYOUT\n' + layout,
+    '5. LAYOUT\n' + layouts[kind][mode],
     '6. NEGATIVE GUARDS\n' + guards,
   ].join('\n\n');
 }

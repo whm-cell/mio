@@ -507,7 +507,7 @@ it.each([
     f.dramaStore.subjectTasks,
     f.dramaStore.storyboardTasks,
   );
-  const templateVersion = `drama.${action}@v2`;
+  const templateVersion = `drama.${action}@v1`;
   const id = await insertTask(s, action, input, null, 'pending', s.episode.id, 1, templateVersion);
   executeStructuredPrompt.mockRejectedValueOnce(noRuntime);
   await dispatchLLM.call(runner);

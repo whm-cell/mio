@@ -211,7 +211,7 @@ it('runs confirm, ordered structure edits, publish/reopen, resplit/regenerate an
   );
   expect(await task(p.id, resplit.id)).toMatchObject({
     state: 'succeeded',
-    templateVersion: 'drama.script_resplit@v2',
+    templateVersion: 'drama.script_resplit@v1',
     settledRevision: 7,
   });
   structure = await json<ActiveStructure>(await call(`${path}/structure`));
@@ -227,7 +227,7 @@ it('runs confirm, ordered structure edits, publish/reopen, resplit/regenerate an
   );
   expect(await task(p.id, regenerated.id)).toMatchObject({
     state: 'succeeded',
-    templateVersion: 'drama.episode_regenerate@v2',
+    templateVersion: 'drama.episode_regenerate@v1',
     settledRevision: 8,
   });
   await json(

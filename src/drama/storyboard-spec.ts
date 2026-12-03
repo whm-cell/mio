@@ -84,15 +84,13 @@ function withRepair<TInput, TOutput>(
   };
 }
 
-export function storyboardGenerateSpec(
-  templateVersion = 'drama.storyboard_generate@v2',
-): StructuredPromptSpec<StoryboardGeneratePromptInput, readonly GenerationContent[]> {
-  const legacy = templateVersion === 'drama.storyboard_generate@v1';
-  if (!legacy && templateVersion !== 'drama.storyboard_generate@v2')
-    throw new TypeError('Invalid frozen storyboard generation template version');
-  const system = storyboardGenerationSystem(GENERATION_SCHEMA, shotFieldInstructions, legacy);
+export function storyboardGenerateSpec(): StructuredPromptSpec<
+  StoryboardGeneratePromptInput,
+  readonly GenerationContent[]
+> {
+  const system = storyboardGenerationSystem(GENERATION_SCHEMA, shotFieldInstructions);
   return withRepair({
-    templateVersion,
+    templateVersion: 'drama.storyboard_generate@v1',
     minOutputTokens: 512,
     buildInput(input) {
       const refs = subjectTable(input.subjects);
@@ -146,11 +144,11 @@ function shotTable(input: StoryboardReworkPromptInput) {
   return result.value;
 }
 
-function reworkInput(input: StoryboardReworkPromptInput, legacy: boolean): PromptInput {
+function reworkInput(input: StoryboardReworkPromptInput): PromptInput {
   const refs = subjectTable(input.subjects);
   const shots = shotTable(input);
   return {
-    system: storyboardReworkSystem(REWORK_SCHEMA, shotFieldInstructions, input.mode, legacy),
+    system: storyboardReworkSystem(REWORK_SCHEMA, shotFieldInstructions, input.mode),
     sharedContext:
       sharedContext(input, refs.dictionary) + '\n' + formatDataBlock('shot_refs', shots.dictionary),
     prompt:
@@ -276,16 +274,14 @@ function parseRework(
     : { ok: true, value: { mode: 'execute', changes } };
 }
 
-export function storyboardReworkSpec(
-  templateVersion = 'drama.storyboard_rework@v2',
-): StructuredPromptSpec<StoryboardReworkPromptInput, StoryboardReworkResult> {
-  const legacy = templateVersion === 'drama.storyboard_rework@v1';
-  if (!legacy && templateVersion !== 'drama.storyboard_rework@v2')
-    throw new TypeError('Invalid frozen storyboard rework template version');
+export function storyboardReworkSpec(): StructuredPromptSpec<
+  StoryboardReworkPromptInput,
+  StoryboardReworkResult
+> {
   return withRepair({
-    templateVersion,
+    templateVersion: 'drama.storyboard_rework@v1',
     minOutputTokens: 256,
-    buildInput: (input) => reworkInput(input, legacy),
+    buildInput: reworkInput,
     parseAndValidate: parseRework,
   });
 }

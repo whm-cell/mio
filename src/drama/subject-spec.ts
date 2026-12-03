@@ -36,11 +36,7 @@ function refs(input: SubjectPromptInput) {
 function invalid(message: string): ParseResult<never> {
   return { ok: false, issues: [{ path: ['subjects'], code: 'SUBJECT_OUTPUT_INVALID', message }] };
 }
-function parse(
-  raw: string,
-  input: SubjectPromptInput,
-  legacy: boolean,
-): ParseResult<readonly ExtractedSubject[]> {
+function parse(raw: string, input: SubjectPromptInput): ParseResult<readonly ExtractedSubject[]> {
   const parsed = extractStrictJson(raw);
   if (!parsed.ok) return parsed;
   const value = parsed.value;
@@ -105,7 +101,6 @@ function parse(
           input.styleProfile,
           'three_view',
           true,
-          legacy,
         ),
       )
     )
@@ -146,21 +141,16 @@ function subjectStyleMaterial(style: SubjectPromptInput['styleProfile']): string
 
 export function subjectSpec(
   action: 'subject_extract' | 'subject_fields',
-  templateVersion = `drama.${action}@v2`,
 ): StructuredPromptSpec<SubjectPromptInput, readonly ExtractedSubject[]> {
-  const legacy = templateVersion === `drama.${action}@v1`;
-  if (!legacy && templateVersion !== `drama.${action}@v2`)
-    throw new TypeError('Invalid frozen subject template version');
-  const system = subjectSystem(action, legacy);
+  const system = subjectSystem(action);
   const buildInput = (input: SubjectPromptInput) => ({
     system,
     sharedContext:
       formatDataBlock('project', input.context) +
       '\n' +
       formatDataBlock('episode_refs', refs(input).dictionary) +
-      (legacy
-        ? ''
-        : '\n' + formatDataBlock('visual_style', subjectStyleMaterial(input.styleProfile))),
+      '\n' +
+      formatDataBlock('visual_style', subjectStyleMaterial(input.styleProfile)),
     prompt:
       `Action: ${action}\n` +
       formatDataBlock('subject', JSON.stringify(input.subject)) +
@@ -168,10 +158,10 @@ export function subjectSpec(
       formatDataBlock('script', input.text),
   });
   return {
-    templateVersion,
+    templateVersion: `drama.${action}@v1`,
     minOutputTokens: 512,
     buildInput,
-    parseAndValidate: (raw, input) => parse(raw, input, legacy),
+    parseAndValidate: parse,
     repair(input, raw, issues) {
       return {
         prompt:
@@ -180,7 +170,7 @@ export function subjectSpec(
           formatDataBlock('invalid_output', raw) +
           '\n' +
           formatDataBlock('validation_issues', JSON.stringify(issues)),
-        parse: (text) => parse(text, input, legacy),
+        parse: (text) => parse(text, input),
       };
     },
   };

@@ -1597,6 +1597,8 @@ describe('Routed vendor image protocols', () => {
     expect(JSON.stringify(submitted)).not.toContain('private-req');
     expect(JSON.stringify(submitted)).not.toContain('private-header-req');
     for (const inFlight of [
+      'created',
+      'CREATED',
       'not_start',
       'queued',
       'queueing',

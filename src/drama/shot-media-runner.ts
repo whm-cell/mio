@@ -1,8 +1,8 @@
-import { HttpError } from '@mio/foundation/errors';
+import type { DramaTaskClient } from './media-task-lock.ts';
 import { createLogger } from '@mio/foundation/logging';
-import { AssetLibraryError } from '../asset-library/contracts.ts';
 import { hasImageObservation, imageObservations } from './image-observation.ts';
-import { withMediaTaskLock } from './media-task-lock.ts';
+import { observeMediaDispatch, outputUnavailable } from './media-dispatch.ts';
+import { withDramaTaskLock } from './media-task-lock.ts';
 import { shotMediaActions } from './shot-media-contracts.ts';
 import type {
   DramaAudio,
@@ -55,31 +55,6 @@ function initialize(task: ShotMediaTaskRow): ShotMediaResult[] {
   );
 }
 
-/** A crash or ambiguous admission leaves only an observation path through the frozen request ID. */
-export async function observeMediaDispatch<T>(
-  start: (() => Promise<T>) | undefined,
-  lookup: () => Promise<T | null>,
-  unknownCode: string,
-): Promise<{ job: T } | { job: null; status: 'failed' | 'unknown'; errorCode: string }> {
-  let failure: unknown;
-  if (start !== undefined) {
-    try {
-      return { job: await start() };
-    } catch (error) {
-      failure = error;
-    }
-  }
-  const job = await lookup();
-  if (job !== null) return { job };
-  return failure instanceof HttpError
-    ? { job: null, status: 'failed', errorCode: failure.code }
-    : { job: null, status: 'unknown', errorCode: unknownCode };
-}
-
-function outputUnavailable(error: unknown): error is AssetLibraryError {
-  return error instanceof AssetLibraryError && error.code === 'ASSET_NOT_FOUND';
-}
-
 export class ShotMediaRunner {
   private readonly media: ShotMediaStore;
   private readonly images: (() => DramaImages | undefined) | undefined;
@@ -119,7 +94,7 @@ export class ShotMediaRunner {
     );
     for (const { id } of rows) {
       try {
-        await withMediaTaskLock(pool, id, async (client) => {
+        await withDramaTaskLock(pool, id, async (client) => {
           const observationJobs =
             images === undefined
               ? "'{}'::uuid[]"
@@ -132,7 +107,7 @@ export class ShotMediaRunner {
             )
           ).rows[0];
           if (task !== undefined)
-            await this.execute(task, images, audio, new Set(task.observationJobs));
+            await this.execute(client, task, images, audio, new Set(task.observationJobs));
         });
       } catch {
         log.error('DRAMA_SHOT_MEDIA_ROUND_FAILED');
@@ -141,6 +116,7 @@ export class ShotMediaRunner {
   }
 
   private async execute(
+    client: DramaTaskClient,
     task: ShotMediaTaskRow,
     images: DramaImages | undefined,
     audio: DramaAudio | undefined,
@@ -158,7 +134,8 @@ export class ShotMediaRunner {
           item.jobId !== null &&
           observationJobs.has(item.jobId)
         ) {
-          if (await this.advanceImage(task, progress, position, target, item, images)) return;
+          if (await this.advanceImage(client, task, progress, position, target, item, images))
+            return;
         }
       }
       return;
@@ -166,12 +143,13 @@ export class ShotMediaRunner {
     const target = task.input.targets[index]!;
     const current = progress[index]!;
     if (target.kind === 'image' && current.kind === 'image' && images !== undefined)
-      await this.advanceImage(task, progress, index, target, current, images);
+      await this.advanceImage(client, task, progress, index, target, current, images);
     if (target.kind === 'audio' && current.kind === 'audio' && audio !== undefined)
-      await this.advanceAudio(task, progress, index, target, current, audio);
+      await this.advanceAudio(client, task, progress, index, target, current, audio);
   }
 
   private async advanceImage(
+    client: DramaTaskClient,
     task: ShotMediaTaskRow,
     progress: readonly ShotMediaResult[],
     index: number,
@@ -182,7 +160,7 @@ export class ShotMediaRunner {
     const actor = { userId: task.ownerId };
     const dispatch = result.status === 'pending';
     if (dispatch) {
-      progress = await this.results.start(task, progress, index, {
+      progress = await this.results.start(client, task, progress, index, {
         ...result,
         status: 'processing',
       });
@@ -206,7 +184,7 @@ export class ShotMediaRunner {
       'IMAGE_ADMISSION_UNKNOWN',
     );
     if (found.job === null) {
-      await this.results.save(task, progress, index, {
+      await this.results.save(client, task, progress, index, {
         ...result,
         status: found.status,
         errorCode: found.errorCode,
@@ -232,6 +210,7 @@ export class ShotMediaRunner {
       )
         return false;
       await this.results.save(
+        client,
         task,
         progress,
         index,
@@ -241,10 +220,10 @@ export class ShotMediaRunner {
       return true;
     }
     try {
-      await this.results.finishImage(task, progress, index, target, next, job);
+      await this.results.finishImage(client, task, progress, index, target, next, job);
     } catch (error) {
       if (!outputUnavailable(error)) throw error;
-      await this.results.save(task, progress, index, {
+      await this.results.save(client, task, progress, index, {
         ...next,
         status: 'failed',
         errorCode: error.code,
@@ -254,6 +233,7 @@ export class ShotMediaRunner {
   }
 
   private async advanceAudio(
+    client: DramaTaskClient,
     task: ShotMediaTaskRow,
     progress: readonly ShotMediaResult[],
     index: number,
@@ -268,7 +248,7 @@ export class ShotMediaRunner {
     const dispatch = line.status === 'pending';
     if (dispatch) {
       lines[lineIndex] = { ...line, status: 'processing' };
-      progress = await this.results.start(task, progress, index, {
+      progress = await this.results.start(client, task, progress, index, {
         ...result,
         status: 'processing',
         lines,
@@ -320,16 +300,20 @@ export class ShotMediaRunner {
         durationMs: confirmed ? job.outputs[0]!.durationMs : null,
       };
     }
-    const next: ShotAudioResult = { ...result, status: 'processing', lines };
+    const next: ShotAudioResult = {
+      ...result,
+      status: found.job === null && found.status === 'pending' ? 'pending' : 'processing',
+      lines,
+    };
     if (lines.some((item) => active(item.status))) {
-      await this.results.save(task, progress, index, next);
+      await this.results.save(client, task, progress, index, next);
       return;
     }
     try {
-      await this.results.finishAudio(task, progress, index, target, next);
+      await this.results.finishAudio(client, task, progress, index, target, next);
     } catch (error) {
       if (!outputUnavailable(error)) throw error;
-      await this.results.save(task, progress, index, {
+      await this.results.save(client, task, progress, index, {
         ...next,
         status: 'failed',
         errorCode: error.code,

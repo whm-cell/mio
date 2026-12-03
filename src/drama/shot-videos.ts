@@ -72,9 +72,14 @@ export async function releaseShotVideoInputs(
   target: ShotVideoTarget,
 ): Promise<void> {
   if (target.request === null || videoAssetInputs(target.request).length === 0) return;
-  await syncDramaReferences(client, task.ownerId, task.projectId, [
-    { position: position(task, target.shotId), assetIds: [] },
-  ]);
+  await syncDramaReferences(
+    client,
+    task.ownerId,
+    task.projectId,
+    [{ position: position(task, target.shotId), assetIds: [] }],
+    undefined,
+    { ownerLocked: true },
+  );
 }
 
 export function videoOutcome(

@@ -46,6 +46,7 @@ export async function syncShotAudio(
       },
     ],
     'audio',
+    { ownerLocked: true },
   );
 }
 

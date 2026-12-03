@@ -56,8 +56,13 @@ export class StoryboardStore {
     ).rows;
   }
 
-  async taskSnapshot(client: PoolClient, ownerId: string, episodeId: string) {
-    const episode = await this.db.findEpisode(client, ownerId, episodeId, true);
+  async taskSnapshot(
+    client: PoolClient,
+    ownerId: string,
+    episodeId: string,
+    options?: { readonly readOnly?: boolean; readonly includeShots?: boolean },
+  ) {
+    const episode = await this.db.findEpisode(client, ownerId, episodeId, !options?.readOnly);
     if (episode === undefined) return null;
     const project = await this.db.project(client, ownerId, episode.projectId);
     const current = await this.current(client, episode.id);
@@ -65,7 +70,13 @@ export class StoryboardStore {
       episode,
       project,
       current:
-        current === null ? null : { ...current, shots: await this.listShots(client, current.id) },
+        current === null
+          ? null
+          : {
+              ...current,
+              shots:
+                options?.includeShots === false ? [] : await this.listShots(client, current.id),
+            },
     };
   }
 
@@ -287,6 +298,7 @@ export class StoryboardStore {
         },
       ],
       assets,
+      { ownerLocked: true },
     );
   }
 }

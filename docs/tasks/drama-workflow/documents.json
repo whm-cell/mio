@@ -10,6 +10,11 @@
       "identity": "docs/tasks/drama-workflow/changes/drama-scheduler-lane-isolation/change.md",
       "kind": "change",
       "path": "docs/tasks/drama-workflow/changes/drama-scheduler-lane-isolation/change.md"
+    },
+    {
+      "identity": "docs/tasks/drama-workflow/changes/drama-p1-stabilization/change.md",
+      "kind": "change",
+      "path": "docs/tasks/drama-workflow/changes/drama-p1-stabilization/change.md"
     }
   ]
 }

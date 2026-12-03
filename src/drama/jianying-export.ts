@@ -12,7 +12,7 @@ import {
   prepareJianyingDraft,
 } from './jianying-export-draft.ts';
 import type { JianyingDraft, JianyingAsset, JianyingIdentity } from './jianying-export-draft.ts';
-import { jianyingZipLayout, writeJianyingZip } from './jianying-export-zip.ts';
+import { jianyingZipLayout, readArchiveInOrder, writeJianyingZip } from './jianying-export-zip.ts';
 
 export type { JianyingDraft, JianyingAsset } from './jianying-export-draft.ts';
 
@@ -87,7 +87,6 @@ async function imageSize(bytes: Uint8Array, contentType: string) {
     const limitInputPixels = 40_000_000;
     const { format, autoOrient } = await sharp(input, {
       pages: 1,
-      failOn: 'warning',
       limitInputPixels,
     }).metadata();
     if (
@@ -122,12 +121,14 @@ export async function buildJianyingExport(
     throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
   const read = objects.readMedia.bind(objects);
   const images = new Map<string, Uint8Array>();
-  for (const asset of resources.values()) {
-    if (asset.kind !== 'photo') continue;
-    const original = await readOriginal(objects, read, asset, signal);
-    const geometry = await imageSize(original, asset.contentType);
+  const photos = [...resources.values()].filter((asset) => asset.kind === 'photo');
+  for await (const [asset, { original, geometry }] of readArchiveInOrder(photos, async (photo) => {
+    const original = await readOriginal(objects, read, photo, signal);
+    const geometry = await imageSize(original, photo.contentType);
     if (signal.aborted)
       throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
+    return { original, geometry };
+  })) {
     asset.width = geometry.width;
     asset.height = geometry.height;
     images.set(asset.assetId, original);

@@ -1266,7 +1266,8 @@ function storyboardRoute(path: string): Route | undefined {
       'audio-generations': { kind: 'episode-audios', methods: ['POST'] },
       'video-generations': { kind: 'episode-videos', methods: ['POST'] },
     };
-    const selected = suffix === undefined ? undefined : routes[suffix];
+    const selected =
+      suffix !== undefined && Object.hasOwn(routes, suffix) ? routes[suffix] : undefined;
     if (selected) return { ...selected, id };
     const source = suffix?.match(/^storyboard\/versions\/([^/]+)\/restore$/)?.[1];
     if (source && isUuidV4(source))
@@ -1297,8 +1298,8 @@ function storyboardRoute(path: string): Route | undefined {
     'candidate-edits': { kind: 'shot-edits', methods: ['POST'] },
     'generation-history': { kind: 'shot-history', methods: ['GET'] },
   };
-  const selected = routes[action ?? ''];
-  if (selected) return { ...selected, id: id! };
+  const key = action ?? '';
+  if (Object.hasOwn(routes, key)) return { ...routes[key]!, id: id! };
 }
 
 function compositionRoute(path: string): Route | undefined {
@@ -1358,9 +1359,10 @@ function route(path: string): Route | undefined {
       'candidate-edits': { kind: 'subject-edits', methods: ['POST'] },
       'generation-history': { kind: 'subject-history', methods: ['GET'] },
     };
-    return subjectRoute[2] === undefined
-      ? { kind: 'subject', id, methods: ['GET', 'PATCH', 'DELETE'] }
-      : { ...kinds[subjectRoute[2]]!, id };
+    const key = subjectRoute[2];
+    if (key === undefined) return { kind: 'subject', id, methods: ['GET', 'PATCH', 'DELETE'] };
+    if (Object.hasOwn(kinds, key)) return { ...kinds[key]!, id };
+    return;
   }
   const subjects = path.match(
     /^\/api\/v1\/(drama-projects|drama-episodes)\/([^/]+)\/(subjects|subject-generations|script\/extract-subjects)$/,
@@ -1404,7 +1406,8 @@ function route(path: string): Route | undefined {
       'script/dialogue': { kind: 'dialogue', methods: ['POST'] },
       'script/adoptions': { kind: 'adoptions', methods: ['POST'] },
     };
-    const selected = suffix === undefined ? undefined : routes[suffix];
+    const selected =
+      suffix !== undefined && Object.hasOwn(routes, suffix) ? routes[suffix] : undefined;
     if (selected) return { ...selected, id };
     const child = suffix?.match(
       /^script\/(?:revisions\/([^/]+)|structure\/items\/([^/]+)\/regenerate)$/,

@@ -23,8 +23,8 @@ export class ShotVideoResults {
     this.storyboard = storyboard;
   }
 
-  start(task: ShotVideoTaskRow, index: number, videos: DramaVideos) {
-    return this.storyboard.db.write(task.ownerId, async (client) => {
+  start(session: PoolClient, task: ShotVideoTaskRow, index: number, videos: DramaVideos) {
+    return this.storyboard.db.writeOnSession(session, task.ownerId, async (client) => {
       const current = task.output[index]!;
       const shot = await currentShot(client, task, index);
       await this.persist(
@@ -41,26 +41,28 @@ export class ShotVideoResults {
   }
 
   save(
+    session: PoolClient,
     task: ShotVideoTaskRow,
     index: number,
     result: ShotVideoResult,
     videos: DramaVideos,
     sourceProduced = false,
   ) {
-    return this.storyboard.db.write(task.ownerId, async (client) => {
+    return this.storyboard.db.writeOnSession(session, task.ownerId, async (client) => {
       if (sourceProduced) await currentShot(client, task, index);
       await this.persist(client, task, index, result, videos);
     });
   }
 
   finish(
+    session: PoolClient,
     task: ShotVideoTaskRow,
     index: number,
     result: ShotVideoResult,
     videos: DramaVideos,
     job: VideoJobView,
   ) {
-    return this.storyboard.db.write(task.ownerId, async (client) => {
+    return this.storyboard.db.writeOnSession(session, task.ownerId, async (client) => {
       const shot = await currentShot(client, task, index);
       const outputs = job.outputs.flatMap(({ assetId, status, index: outputIndex }) =>
         assetId !== null && status === 'registered' ? [{ assetId, outputIndex }] : [],

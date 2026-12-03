@@ -63,6 +63,20 @@ ALTER TABLE mio_drama_tasks ADD CONSTRAINT mio_drama_tasks_action_check CHECK(ac
   'subject_image','subject_edit','storyboard_generate','storyboard_rework','shot_image','shot_image_edit','shot_audio',
   'shot_video','shot_frame','shot_video_trim'
 ));
+-- Only replace the earlier recovery index, which omitted unknown jobs without a recovery marker.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_index WHERE indrelid='mio_drama_tasks'::regclass
+      AND indexrelid=to_regclass('mio_drama_tasks_video_recovery')
+      AND strpos(pg_get_expr(indpred,indrelid),'unknown')=0
+  ) THEN
+    DROP INDEX mio_drama_tasks_video_recovery;
+  END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS mio_drama_tasks_video_recovery ON mio_drama_tasks(created_at,id)
-  WHERE action='shot_video' AND state IN ('failed','conflicted') AND output @? '$[*].recovery';
+  WHERE action='shot_video' AND
+    (state='unknown' OR (state IN ('failed','conflicted') AND output @? '$[*].recovery'));
+CREATE INDEX IF NOT EXISTS mio_drama_tasks_media_edit_unknown ON mio_drama_tasks(created_at,id)
+  WHERE action IN ('shot_frame','shot_video_trim') AND state='unknown';
 `;

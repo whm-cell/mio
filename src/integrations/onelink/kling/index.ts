@@ -23,6 +23,7 @@ import type {
 } from '../shared/index.ts';
 
 const KLING_IN_FLIGHT_STATUSES = new Set([
+  'created',
   'not_start',
   'submitted',
   'queued',

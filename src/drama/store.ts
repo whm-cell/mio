@@ -99,8 +99,8 @@ export async function createDramaStore(
   const log = createLogger('app', 'drama');
   const pool = new Pool({
     connectionString: databaseURL,
-    // Three lanes can retain session locks. A fourth connection lets a short transaction proceed.
-    max: 4,
+    // Three lanes can retain session locks while serving independent requests.
+    max: 8,
     connectionTimeoutMillis: 5000,
     statement_timeout: 5000,
     query_timeout: 8000,

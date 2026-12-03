@@ -113,6 +113,7 @@ async function observeQuery(response: Response, attempt: number) {
             typeof status !== 'string'
               ? 'unknown'
               : [
+                    'created',
                     'not_start',
                     'submitted',
                     'queued',

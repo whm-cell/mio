@@ -79,6 +79,7 @@ export function syncCreationForm(
       },
     ],
     assets,
+    { ownerLocked: true },
   );
 }
 

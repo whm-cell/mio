@@ -1,8 +1,7 @@
 import type { DramaTaskClient } from './media-task-lock.ts';
 import { createLogger } from '@mio/foundation/logging';
-import { AssetLibraryError } from '../asset-library/contracts.ts';
 import { withDramaTaskLock } from './media-task-lock.ts';
-import { observeMediaDispatch } from './shot-media-runner.ts';
+import { observeMediaDispatch, outputUnavailable } from './media-dispatch.ts';
 import type { DramaVideos, ShotVideoResult, ShotVideoTaskRow } from './shot-video-contracts.ts';
 import { ShotVideoResults } from './shot-video-results.ts';
 import type { ShotVideoStore } from './shot-videos.ts';
@@ -101,7 +100,8 @@ export class ShotVideoRunner {
       'VIDEO_ADMISSION_UNKNOWN',
     );
     if (found.job === null) {
-      if (result.status === found.status && result.errorCode === found.errorCode) return false;
+      if (!dispatch && result.status === found.status && result.errorCode === found.errorCode)
+        return false;
       await this.results.save(
         client,
         task,
@@ -164,12 +164,14 @@ export class ShotVideoRunner {
     try {
       await this.results.finish(client, task, index, next, videos, job);
     } catch (error) {
-      if (!(error instanceof AssetLibraryError) || error.code !== 'ASSET_NOT_FOUND') throw error;
+      if (!outputUnavailable(error)) throw error;
+      const { recovery: discarded, ...unrecoverable } = next;
+      void discarded;
       await this.results.save(
         client,
         task,
         index,
-        { ...next, status: 'failed', errorCode: error.code },
+        { ...unrecoverable, status: 'failed', errorCode: error.code },
         videos,
       );
     }

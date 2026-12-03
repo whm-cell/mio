@@ -213,9 +213,21 @@ export class SubjectImageStore {
     task: SubjectImageTaskRow,
     target: SubjectImageTarget,
     progress: readonly SubjectImageResult[],
+    concurrency: number,
   ) {
     const { db } = this.subjects;
     return db.writeOnSession(session, task.ownerId, async (client) => {
+      const { rows } = await client.query<{ used: number }>(
+        `SELECT count(*)::integer AS used FROM (
+          SELECT 1 FROM mio_drama_tasks t
+          CROSS JOIN LATERAL jsonb_path_query(t.output, '$[*] ? (@.status == "processing")') AS targets
+          WHERE t.owner_id=$1 AND t.action IN ('subject_image','subject_edit')
+            AND t.state IN ('pending','running')
+          LIMIT $2
+        ) active`,
+        [task.ownerId, concurrency],
+      );
+      if (rows[0]!.used >= concurrency) return progress;
       const eligible = await client.query(
         `SELECT 1 FROM mio_drama_subjects s JOIN mio_drama_projects p ON p.id=s.project_id
         WHERE s.owner_id=$1 AND s.id=$2 AND s.revision=$3 AND p.status='active' AND p.revision=$4`,
@@ -297,10 +309,11 @@ export class SubjectImageStore {
     session: PoolClient,
     task: SubjectImageTaskRow,
     progress: readonly SubjectImageResult[],
+    releaseTarget?: string,
   ) {
     const { db } = this.subjects;
     return db.writeOnSession(session, task.ownerId, (client) =>
-      this.persist(client, task, progress),
+      this.persist(client, task, progress, releaseTarget),
     );
   }
 
@@ -308,6 +321,7 @@ export class SubjectImageStore {
     client: PoolClient,
     task: SubjectImageTaskRow,
     progress: readonly SubjectImageResult[],
+    releaseTarget?: string,
   ) {
     const state = progress.some((item) => item.status === 'pending' || item.status === 'processing')
       ? 'running'
@@ -318,15 +332,18 @@ export class SubjectImageStore {
           : progress.some((item) => item.status === 'failed')
             ? 'failed'
             : 'succeeded';
-    if (state !== 'running' && state !== task.state)
+    const releaseAll = state !== 'running' && state !== task.state;
+    if (releaseAll || releaseTarget !== undefined)
       await syncDramaReferences(
         client,
         task.ownerId,
         task.projectId,
-        task.input.map((target) => ({
-          position: { kind: 'subject', id: `${target.subjectId}/task/${task.id}` },
-          assetIds: [],
-        })),
+        (releaseAll ? task.input.map(({ subjectId }) => subjectId) : [releaseTarget!]).map(
+          (id) => ({
+            position: { kind: 'subject', id: `${id}/task/${task.id}` },
+            assetIds: [],
+          }),
+        ),
         undefined,
         { ownerLocked: true },
       );

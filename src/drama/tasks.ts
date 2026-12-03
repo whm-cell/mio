@@ -236,6 +236,15 @@ export class DramaTaskStore {
     );
   }
 
+  async requeueUnstarted(client: PoolClient, task: Pick<TaskRow, 'ownerId' | 'id'>): Promise<void> {
+    await this.workspace.db.writeOnSession(client, task.ownerId, async (writer) => {
+      await writer.query(
+        `UPDATE mio_drama_tasks SET state='pending',error_code=NULL WHERE owner_id=$1 AND id=$2 AND state='running'`,
+        [task.ownerId, task.id],
+      );
+    });
+  }
+
   settle(
     session: PoolClient,
     task: TaskRow,

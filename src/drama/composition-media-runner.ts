@@ -1,10 +1,10 @@
 import type { PoolClient } from 'pg';
-import { HttpError } from '@mio/foundation/errors';
 import { createLogger } from '@mio/foundation/logging';
 import { markHistorySourceDeleted } from '../asset-library/history.ts';
 import { holdRenderInputs, renderColumns } from './composition-media-plan.ts';
 import type { CompositionRenderRow } from './composition-media-plan.ts';
 import type { DramaDatabase } from './database.ts';
+import { observeMediaDispatch, outputUnavailable } from './media-dispatch.ts';
 import { withDramaTaskLock } from './media-task-lock.ts';
 import { syncDramaReferences } from './references.ts';
 import type { DramaMedia } from './shot-media-contracts.ts';
@@ -123,28 +123,31 @@ async function advance(
     row.nativeJobId === null ? await lookup() : await media.getForBusiness(actor, row.nativeJobId);
   if (job === null) {
     if (row.state === 'unknown' || !(await markDispatch(db, session, row))) return;
-    try {
-      job = (await media.createForBusiness(actor, row.snapshot.request, row.snapshot.business)).job;
-    } catch (error) {
-      job = await lookup();
-      if (job === null) {
-        // Native admission is idempotent. A lost acknowledgement never changes the request identity.
-        await db.writeOnSession(session, row.ownerId, async (client) => {
-          const current = await scope(client, row);
-          if (!current.episode && error instanceof HttpError) {
-            await dropRender(client, row);
-          } else if (error instanceof HttpError) {
-            await save(client, row, 'failed', error.code);
-          } else {
-            await save(client, row, 'unknown', 'COMPOSITION_RENDER_ADMISSION_UNKNOWN');
-          }
-        });
-        return;
-      }
+    const found = await observeMediaDispatch(
+      async () =>
+        (await media.createForBusiness(actor, row.snapshot.request, row.snapshot.business)).job,
+      lookup,
+      'COMPOSITION_RENDER_ADMISSION_UNKNOWN',
+    );
+    if (found.job === null) {
+      await db.writeOnSession(session, row.ownerId, async (client) => {
+        const current = await scope(client, row);
+        if (!current.episode && found.status !== 'unknown') await dropRender(client, row);
+        else await save(client, row, found.status, found.errorCode);
+      });
+      return;
     }
+    job = found.job;
   }
   if (job.status === 'succeeded' || job.status === 'failed' || job.status === 'cancelled') {
-    await finish(db, session, row, job);
+    try {
+      await finish(db, session, row, job);
+    } catch (error) {
+      if (!outputUnavailable(error)) throw error;
+      await db.writeOnSession(session, row.ownerId, (client) =>
+        save(client, row, 'failed', error.code, job.jobId, null, job.updatedAt),
+      );
+    }
     return;
   }
   const state = job.status === 'reconciling' ? 'unknown' : 'running';

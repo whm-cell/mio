@@ -1,8 +1,7 @@
 import type { DramaTaskClient } from './media-task-lock.ts';
-import { HttpError } from '@mio/foundation/errors';
 import { createLogger } from '@mio/foundation/logging';
-import { AssetLibraryError } from '../asset-library/contracts.ts';
 import { hasImageObservation, imageObservations } from './image-observation.ts';
+import { observeMediaDispatch, outputUnavailable } from './media-dispatch.ts';
 import { withDramaTaskLock } from './media-task-lock.ts';
 import { shotMediaActions } from './shot-media-contracts.ts';
 import type {
@@ -54,31 +53,6 @@ function initialize(task: ShotMediaTaskRow): ShotMediaResult[] {
           })),
         },
   );
-}
-
-/** A crash or ambiguous admission leaves only an observation path through the frozen request ID. */
-export async function observeMediaDispatch<T>(
-  start: (() => Promise<T>) | undefined,
-  lookup: () => Promise<T | null>,
-  unknownCode: string,
-): Promise<{ job: T } | { job: null; status: 'failed' | 'unknown'; errorCode: string }> {
-  let failure: unknown;
-  if (start !== undefined) {
-    try {
-      return { job: await start() };
-    } catch (error) {
-      failure = error;
-    }
-  }
-  const job = await lookup();
-  if (job !== null) return { job };
-  return failure instanceof HttpError
-    ? { job: null, status: 'failed', errorCode: failure.code }
-    : { job: null, status: 'unknown', errorCode: unknownCode };
-}
-
-function outputUnavailable(error: unknown): error is AssetLibraryError {
-  return error instanceof AssetLibraryError && error.code === 'ASSET_NOT_FOUND';
 }
 
 export class ShotMediaRunner {
@@ -326,7 +300,11 @@ export class ShotMediaRunner {
         durationMs: confirmed ? job.outputs[0]!.durationMs : null,
       };
     }
-    const next: ShotAudioResult = { ...result, status: 'processing', lines };
+    const next: ShotAudioResult = {
+      ...result,
+      status: found.job === null && found.status === 'pending' ? 'pending' : 'processing',
+      lines,
+    };
     if (lines.some((item) => active(item.status))) {
       await this.results.save(client, task, progress, index, next);
       return;

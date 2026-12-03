@@ -1,6 +1,7 @@
 import { createLogger } from '@mio/foundation/logging';
 import type { DramaTaskClient } from './media-task-lock.ts';
 import type { PromptRuntime } from '../prompts/runner.ts';
+import { executeDramaPrompt } from './prompt-execution.ts';
 import type { ScriptStructure, TaskRow } from './script-contracts.ts';
 import { withDramaTaskLock } from './media-task-lock.ts';
 import { structureSpec } from './structure-spec.ts';
@@ -100,15 +101,23 @@ export class DramaTaskRunner {
     const output: ScriptStructure[] = [];
     try {
       for (const [index, input] of task.input.entries()) {
-        const result = await this.runtime.executeStructuredPrompt({
-          ownerId: task.ownerId,
-          snapshot: { ...task.snapshot, apiKey },
-          signal: new AbortController().signal,
-          evidence: `${task.id}:${task.requestId}:${index}`,
-          spec: structureSpec(task.action),
-          input,
-          observe: (observation) => this.store.observe(client, task, observation),
-        });
+        const result = await executeDramaPrompt(
+          this.runtime,
+          {
+            ownerId: task.ownerId,
+            snapshot: { ...task.snapshot, apiKey },
+            signal: new AbortController().signal,
+            evidence: `${task.id}:${task.requestId}:${index}`,
+            spec: structureSpec(task.action),
+            input,
+            observe: (observation) => this.store.observe(client, task, observation),
+          },
+          index === 0 && task.observations.length === 0,
+        );
+        if (result.status === 'pending') {
+          await this.store.requeueUnstarted(client, task);
+          return;
+        }
         if (result.status !== 'succeeded') {
           await this.store.settle(
             client,
@@ -145,15 +154,23 @@ export class DramaTaskRunner {
     const output: (readonly ExtractedSubject[])[] = [];
     try {
       for (const [index, input] of task.input.chunks.entries()) {
-        const result = await this.runtime.executeStructuredPrompt({
-          ownerId: task.ownerId,
-          snapshot: { ...task.snapshot, apiKey },
-          signal: new AbortController().signal,
-          evidence: `${task.id}:${task.requestId}:${index}`,
-          spec: subjectSpec(task.action),
-          input,
-          observe: (observation) => this.store.observe(client, task, observation),
-        });
+        const result = await executeDramaPrompt(
+          this.runtime,
+          {
+            ownerId: task.ownerId,
+            snapshot: { ...task.snapshot, apiKey },
+            signal: new AbortController().signal,
+            evidence: `${task.id}:${task.requestId}:${index}`,
+            spec: subjectSpec(task.action),
+            input,
+            observe: (observation) => this.store.observe(client, task, observation),
+          },
+          index === 0 && task.observations.length === 0,
+        );
+        if (result.status === 'pending') {
+          await this.store.requeueUnstarted(client, task);
+          return;
+        }
         if (result.status !== 'succeeded') {
           await this.subjects.settle(
             client,

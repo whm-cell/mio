@@ -6,6 +6,7 @@ import { createLogger } from '@mio/foundation/logging';
 import type { MediaBusinessContext } from '../compute/media/model.ts';
 import { DramaError } from './contracts.ts';
 import { checkRevision } from './database.ts';
+import { outputUnavailable, retryableAdmission } from './media-dispatch.ts';
 import { withDramaTaskLock } from './media-task-lock.ts';
 import { syncDramaReferences } from './references.ts';
 import type { TaskRow } from './script-contracts.ts';
@@ -209,9 +210,10 @@ export class ShotMediaEdits {
     const { request, business } = task.input;
     let previousState = task.state;
     let previousError = task.errorCode;
-    let job =
-      task.state === 'pending' ? null : await media.findForBusiness(actor, request.requestId);
+    const lookup = () => media.findForBusiness(actor, request.requestId);
+    let job = task.state === 'pending' ? null : await lookup();
     if (job === null) {
+      if (task.state === 'unknown') return;
       const active = await this.storyboards.db.writeOnSession(
         session,
         task.ownerId,
@@ -231,35 +233,26 @@ export class ShotMediaEdits {
         job = (await media.createForBusiness(actor, request, business)).job;
       } catch (error) {
         if (!(error instanceof HttpError)) throw error;
+        const retryable = retryableAdmission(error);
+        if (retryable) job = await lookup();
+        if (job === null) {
+          await this.storyboards.db.writeOnSession(session, task.ownerId, (client) =>
+            this.persist(client, task, retryable ? 'pending' : 'failed', error.code),
+          );
+          return;
+        }
+      }
+    }
+
+    if (job.status === 'succeeded') {
+      try {
+        await this.finish(session, task, job.outputs[0]!.assetId);
+      } catch (error) {
+        if (!outputUnavailable(error)) throw error;
         await this.storyboards.db.writeOnSession(session, task.ownerId, (client) =>
           this.persist(client, task, 'failed', error.code),
         );
-        return;
       }
-    }
-    if (job.status === 'succeeded') {
-      const output = job.outputs[0]!;
-      await this.storyboards.db.writeOnSession(session, task.ownerId, async (client) => {
-        const shot = await this.current(client, task);
-        if (shot === null) return this.persist(client, task, 'conflicted', 'REVISION_CONFLICT');
-        const candidate = await this.storyboards.appendCandidate(client, task.ownerId, shot, {
-          assetId: output.assetId,
-          mediaType: task.action === 'shot_frame' ? 'image' : 'video',
-          source: 'edited',
-          displayPrompt: null,
-          taskId: task.id,
-          outputIndex: 0,
-        });
-        const revision = await this.storyboards.touchShot(client, shot);
-        return this.persist(
-          client,
-          task,
-          'succeeded',
-          null,
-          { assetId: candidate.assetId, candidateId: candidate.id },
-          revision,
-        );
-      });
       return;
     }
     const state =
@@ -272,6 +265,30 @@ export class ShotMediaEdits {
       await this.storyboards.db.writeOnSession(session, task.ownerId, (client) =>
         this.persist(client, task, state, job.errorCode),
       );
+  }
+
+  private async finish(session: PoolClient, task: ShotMediaEditTaskRow, assetId: string) {
+    await this.storyboards.db.writeOnSession(session, task.ownerId, async (client) => {
+      const shot = await this.current(client, task);
+      if (shot === null) return this.persist(client, task, 'conflicted', 'REVISION_CONFLICT');
+      const candidate = await this.storyboards.appendCandidate(client, task.ownerId, shot, {
+        assetId,
+        mediaType: task.action === 'shot_frame' ? 'image' : 'video',
+        source: 'edited',
+        displayPrompt: null,
+        taskId: task.id,
+        outputIndex: 0,
+      });
+      const revision = await this.storyboards.touchShot(client, shot);
+      return this.persist(
+        client,
+        task,
+        'succeeded',
+        null,
+        { assetId: candidate.assetId, candidateId: candidate.id },
+        revision,
+      );
+    });
   }
 
   private async persist(

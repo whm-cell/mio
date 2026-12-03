@@ -31,6 +31,7 @@ import {
 import type { ExportSnapshot } from './jianying-export-source.ts';
 import { prepareExportMedia } from './jianying-export-probe.ts';
 import type { DramaMedia } from './shot-media-contracts.ts';
+import { retryableAdmission } from './media-dispatch.ts';
 import { withDramaTaskLock } from './media-task-lock.ts';
 import { syncDramaReferences } from './references.ts';
 import type { StoryboardStore } from './storyboard-store.ts';
@@ -260,9 +261,22 @@ async function advance(
     });
   } catch (error) {
     if (!(error instanceof HttpError)) throw error;
-    const state = error.code === 'JIANYING_PROBE_UNKNOWN' ? 'unknown' : 'failed';
+    const retryable = retryableAdmission(error);
+    if (retryable && row.state !== 'unknown') {
+      await db.writeOnSession(session, row.ownerId, (client) =>
+        client.query(
+          `UPDATE mio_drama_exports SET state='pending',error_code=NULL,
+            next_attempt_at=clock_timestamp()+interval '5 seconds'
+          WHERE owner_id=$1 AND id=$2 AND prepared IS NULL AND state IN ('pending','running')`,
+          [row.ownerId, row.id],
+        ),
+      );
+      return;
+    }
+    const observing = retryable && row.state === 'unknown';
+    const state = error.code === 'JIANYING_PROBE_UNKNOWN' || observing ? 'unknown' : 'failed';
     await db.writeOnSession(session, row.ownerId, (client) =>
-      closeExport(client, row, state, error.code),
+      closeExport(client, row, state, observing ? row.errorCode : error.code),
     );
     return;
   }

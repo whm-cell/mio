@@ -15,7 +15,7 @@ import { splitPromptText } from './prompt-plan.ts';
 export function planStructure(input: {
   readonly action: TaskAction;
   readonly request: TaskInput;
-  readonly snapshot: FrozenChat;
+  readonly snapshot: Pick<FrozenChat, 'contextWindow' | 'maxOutputTokens'>;
   readonly text: string;
   readonly context: string;
   readonly itemId: string | null;
@@ -49,8 +49,13 @@ export function planStructure(input: {
     estimateTokens(builtBase.sharedContext ?? '') +
     output * 2 +
     1024;
-  const fits = (text: string) =>
-    fixedTokens + estimateTokens(spec.buildInput({ ...base, text }).prompt) <=
+  const fits = (text: string, partial: boolean) =>
+    fixedTokens + estimateTokens(spec.buildInput({ ...base, text, partial }).prompt) <=
     snapshot.contextWindow!;
-  return splitPromptText(input.text, fits).map((text) => ({ ...base, text }));
+  if (fits(input.text, false)) return [{ ...base, text: input.text }];
+  return splitPromptText(input.text, (text) => fits(text, true)).map((text) => ({
+    ...base,
+    text,
+    partial: true,
+  }));
 }

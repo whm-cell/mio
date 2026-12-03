@@ -211,7 +211,7 @@ it('runs confirm, ordered structure edits, publish/reopen, resplit/regenerate an
   );
   expect(await task(p.id, resplit.id)).toMatchObject({
     state: 'succeeded',
-    templateVersion: 'drama.script_resplit@v1',
+    templateVersion: 'drama.script_resplit@v2',
     settledRevision: 7,
   });
   structure = await json<ActiveStructure>(await call(`${path}/structure`));
@@ -227,7 +227,7 @@ it('runs confirm, ordered structure edits, publish/reopen, resplit/regenerate an
   );
   expect(await task(p.id, regenerated.id)).toMatchObject({
     state: 'succeeded',
-    templateVersion: 'drama.episode_regenerate@v1',
+    templateVersion: 'drama.episode_regenerate@v2',
     settledRevision: 8,
   });
   await json(
@@ -1027,6 +1027,10 @@ it('keeps dialogue context bytes and published numbering while projecting out sc
         creationMode: p.creationMode,
         aspectRatio: p.aspectRatio,
         setting: '山城',
+        visualStyleName: p.visualStyle,
+        visualStyleDna: p.visualStyle,
+        language: p.language,
+        notes: p.notes,
       }),
       characters: ['{"kind":"prop","name":"钥匙","description":"铜制"}'],
     },

@@ -1,7 +1,8 @@
 import { createRefTable } from '../prompts/refs.ts';
 import { extractStrictJson } from '../prompts/contracts.ts';
 import type { ParseResult, StructuredPromptSpec } from '../prompts/contracts.ts';
-import { formatDataBlock, UNTRUSTED_MATERIAL_DECLARATION } from '../prompts/envelope.ts';
+import { formatDataBlock } from '../prompts/envelope.ts';
+import { subjectSystem } from './prompts/subject-templates.ts';
 import type { ExtractedSubject, SubjectPromptInput } from './subject-contracts.ts';
 import { compileSubjectPrompt } from './subject-compiler.ts';
 import { imagePromptWithinBudget } from '../generations/image/contracts.ts';
@@ -16,10 +17,6 @@ const subjectKeys = [
   'constraint',
   'episodeRefs',
 ];
-const system = `${UNTRUSTED_MATERIAL_DECLARATION}
-Return only JSON {"subjects":[{"kind":"character|scene|prop","name":"...","description":"...","attributes":{},"displayPrompt":"...","artStyle":"...","constraint":"...","episodeRefs":["E01"]}]}.
-Extract only subjects present in the supplied source chunk. Merge exact same kind/name within this response. attributes is a string-to-string object: character appearance/personality/clothing, scene setting/time/atmosphere/synopsis, or prop shape/material/color/purpose. displayPrompt contains only visible appearance facts; keep artistic style in artStyle and restrictions in constraint. A prop displayPrompt MUST NOT contain backgrounds, scenery, camera shots or camera movements. Use only declared episode refs. For subject_fields return exactly the supplied subject kind/name, using its description and episode text to organize fields and all three prompt segments. Do not add characters to empty scenes. No tools or commentary.`;
-
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -39,7 +36,11 @@ function refs(input: SubjectPromptInput) {
 function invalid(message: string): ParseResult<never> {
   return { ok: false, issues: [{ path: ['subjects'], code: 'SUBJECT_OUTPUT_INVALID', message }] };
 }
-function parse(raw: string, input: SubjectPromptInput): ParseResult<readonly ExtractedSubject[]> {
+function parse(
+  raw: string,
+  input: SubjectPromptInput,
+  legacy: boolean,
+): ParseResult<readonly ExtractedSubject[]> {
   const parsed = extractStrictJson(raw);
   if (!parsed.ok) return parsed;
   const value = parsed.value;
@@ -104,6 +105,7 @@ function parse(raw: string, input: SubjectPromptInput): ParseResult<readonly Ext
           input.styleProfile,
           'three_view',
           true,
+          legacy,
         ),
       )
     )
@@ -136,15 +138,29 @@ function parse(raw: string, input: SubjectPromptInput): ParseResult<readonly Ext
   return { ok: true, value: output };
 }
 
+function subjectStyleMaterial(style: SubjectPromptInput['styleProfile']): string {
+  if (typeof style === 'string') return JSON.stringify({ coreDna: style });
+  const { coreDna, characterCue, sceneCue, propCue } = style;
+  return JSON.stringify({ coreDna, characterCue, sceneCue, propCue });
+}
+
 export function subjectSpec(
   action: 'subject_extract' | 'subject_fields',
+  templateVersion = `drama.${action}@v2`,
 ): StructuredPromptSpec<SubjectPromptInput, readonly ExtractedSubject[]> {
+  const legacy = templateVersion === `drama.${action}@v1`;
+  if (!legacy && templateVersion !== `drama.${action}@v2`)
+    throw new TypeError('Invalid frozen subject template version');
+  const system = subjectSystem(action, legacy);
   const buildInput = (input: SubjectPromptInput) => ({
     system,
     sharedContext:
       formatDataBlock('project', input.context) +
       '\n' +
-      formatDataBlock('episode_refs', refs(input).dictionary),
+      formatDataBlock('episode_refs', refs(input).dictionary) +
+      (legacy
+        ? ''
+        : '\n' + formatDataBlock('visual_style', subjectStyleMaterial(input.styleProfile))),
     prompt:
       `Action: ${action}\n` +
       formatDataBlock('subject', JSON.stringify(input.subject)) +
@@ -152,10 +168,10 @@ export function subjectSpec(
       formatDataBlock('script', input.text),
   });
   return {
-    templateVersion: `drama.${action}@v1`,
+    templateVersion,
     minOutputTokens: 512,
     buildInput,
-    parseAndValidate: parse,
+    parseAndValidate: (raw, input) => parse(raw, input, legacy),
     repair(input, raw, issues) {
       return {
         prompt:
@@ -164,7 +180,7 @@ export function subjectSpec(
           formatDataBlock('invalid_output', raw) +
           '\n' +
           formatDataBlock('validation_issues', JSON.stringify(issues)),
-        parse: (text) => parse(text, input),
+        parse: (text) => parse(text, input, legacy),
       };
     },
   };

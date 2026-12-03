@@ -455,12 +455,13 @@ async function insertTask(
   state = 'pending',
   itemId: string | null = null,
   revision = 1,
+  templateVersion = 'fixture',
 ) {
   const id = randomUUID();
   await f.pool.query(
     `INSERT INTO mio_drama_tasks(id,owner_id,project_id,request_id,base_revision,action,item_id,state,
       model_ref,template_version,snapshot,credential_snapshot,input,output)
-      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'fixture','{}','{}',$10,$11)`,
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'{}','{}',$11,$12)`,
     [
       id,
       s.ownerId,
@@ -471,6 +472,7 @@ async function insertTask(
       itemId,
       state,
       modelRef,
+      templateVersion,
       JSON.stringify(input),
       output === null ? null : JSON.stringify(output),
     ],
@@ -505,7 +507,8 @@ it.each([
     f.dramaStore.subjectTasks,
     f.dramaStore.storyboardTasks,
   );
-  const id = await insertTask(s, action, input, null, 'pending', s.episode.id);
+  const templateVersion = `drama.${action}@v2`;
+  const id = await insertTask(s, action, input, null, 'pending', s.episode.id, 1, templateVersion);
   executeStructuredPrompt.mockRejectedValueOnce(noRuntime);
   await dispatchLLM.call(runner);
   expect(await task(s, id)).toMatchObject({ state: 'pending', errorCode: null, observations: [] });
@@ -523,7 +526,16 @@ it.each([
     observations: [{ status: 200, finish: 'stop' }],
   });
 
-  const observed = await insertTask(s, action, input, null, 'pending', s.episode.id);
+  const observed = await insertTask(
+    s,
+    action,
+    input,
+    null,
+    'pending',
+    s.episode.id,
+    1,
+    templateVersion,
+  );
   executeStructuredPrompt.mockImplementationOnce(async ({ observe }) => {
     await observe({ status: 502, finish: 'error' });
     throw noRuntime;

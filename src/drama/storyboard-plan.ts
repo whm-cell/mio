@@ -32,23 +32,22 @@ export function planStoryboardGeneration(
   input: StoryboardGeneratePromptInput,
   snapshot: PromptBudgetSnapshot,
 ): readonly string[] {
+  const spec = storyboardGenerateSpec();
   const fits = promptBudget(snapshot);
-  return splitPromptText(input.text, (text) =>
-    fits(storyboardGenerateSpec.buildInput({ ...input, text })),
-  );
+  return splitPromptText(input.text, (text) => fits(spec.buildInput({ ...input, text })));
 }
 
 export function planStoryboardRework(
   input: Omit<StoryboardReworkPromptInput, 'partial'>,
   snapshot: PromptBudgetSnapshot,
 ): readonly number[] {
+  const spec = storyboardReworkSpec();
   const fits = promptBudget(snapshot);
-  if (fits(storyboardReworkSpec.buildInput({ ...input, partial: false })))
-    return [input.shots.length];
+  if (fits(spec.buildInput({ ...input, partial: false }))) return [input.shots.length];
   const ends: number[] = [];
   function split(start: number, end: number): void {
     const shots = input.shots.slice(start, end);
-    if (fits(storyboardReworkSpec.buildInput({ ...input, shots, partial: true }))) {
+    if (fits(spec.buildInput({ ...input, shots, partial: true }))) {
       ends.push(end);
       return;
     }

@@ -2,6 +2,7 @@ import type { ImageRequestParameters } from '../generations/image/contracts.ts';
 import type { ImageBusinessHistory } from '../generations/image/execution.ts';
 import type { EpisodeRow } from './contracts.ts';
 import type { TaskRow } from './script-contracts.ts';
+import type { VisualStyleSpec } from './visual-style-catalog.ts';
 
 export type SubjectKind = 'character' | 'scene' | 'prop';
 export type GenerationMode = 'single' | 'three_view';
@@ -76,7 +77,7 @@ export interface ExtractedSubject {
 export interface SubjectPromptInput {
   readonly text: string;
   readonly context: string;
-  readonly styleProfile: string;
+  readonly styleProfile: string | VisualStyleSpec;
   readonly episodes: readonly { readonly id: string; readonly label: string }[];
   readonly subject: Pick<
     SubjectRow,

@@ -5,6 +5,7 @@ import type { VideoBusinessCreateRequest } from '../generations/video/business.t
 import { formatDataBlock } from '../prompts/envelope.ts';
 import { DramaError } from './contracts.ts';
 import type { ProjectRow } from './contracts.ts';
+import type { StyleSnapshot } from './database.ts';
 import { projectMediaSubjects, resolveMediaSpeaker } from './shot-media-plan.ts';
 import type { MediaSubject } from './shot-media-plan.ts';
 import type {
@@ -169,7 +170,7 @@ function requestForShot(
   shot: ShotRow,
   input: ShotVideoGenerationInput,
   subjects: ReadonlyMap<string, MediaSubject>,
-  style: string,
+  style: StyleSnapshot,
   route: Route,
   dialogues: readonly Dialogue[],
   clips: ReadonlyMap<number, string> | undefined,
@@ -195,8 +196,10 @@ function requestForShot(
     });
   const meanings = full?.meanings ?? Array.from(named, (name) => `[@${name}]`);
   const providerPrompt = [
-    'Create one video for the described shot. Use the specified framing, motion and available references.',
-    formatDataBlock('visual_style', style),
+    'Create one continuous video for the described shot. Preserve the identities, positions, lighting and composition from the supplied references and respect the first and last frame when provided.',
+    'Carry each action from its initial pose through a visible progression to its specified ending state. Keep the camera on the planned trajectory at a consistent speed and keep faces, props and space continuous. Use the scene facts to show plausible environmental movement and matching sound.',
+    'When dialogue is supplied, deliver every line verbatim in order. Match the character’s mouth movement to speech timing and emotion, keep the supplied voice reference aligned and preserve silence between lines. Narration is off screen and does not move the on-screen characters’ lips.',
+    formatDataBlock('visual_style', style.profile),
     formatDataBlock('shot_description', mentions(shot.description)),
     formatDataBlock('video_prompt', mentions(displayPrompt)),
     formatDataBlock(
@@ -228,7 +231,7 @@ export async function planShotVideos(
   project: ProjectRow,
   shots: readonly ShotRow[],
   input: ShotVideoGenerationInput,
-  style: string,
+  style: StyleSnapshot,
   route: Route,
   batch: boolean,
 ) {

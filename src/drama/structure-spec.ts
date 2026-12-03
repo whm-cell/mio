@@ -1,11 +1,11 @@
 import { createRefTable } from '../prompts/refs.ts';
 import { extractStrictJson } from '../prompts/contracts.ts';
 import type { ParseResult, StructuredPromptSpec } from '../prompts/contracts.ts';
-import { formatDataBlock, UNTRUSTED_MATERIAL_DECLARATION } from '../prompts/envelope.ts';
+import { formatDataBlock } from '../prompts/envelope.ts';
+import { scriptSystem } from './prompts/script-templates.ts';
 import type { ScriptStructure, StructurePromptInput, TaskAction } from './script-contracts.ts';
 
 const schema = 'mio.drama.structure.v1';
-const system = `${UNTRUSTED_MATERIAL_DECLARATION}\nReturn only JSON with exactly these keys: schema ("${schema}"), worldbuilding (string), scriptDesign (string), subjects (array of {kind: "character"|"scene"|"prop", name: string, description: string}), items (ordered array of {ref, title, summary, text}). Use each declared episode ref exactly once in its declared order. Never invent references. Preserve source facts and follow the requested episode count and duration. Input may be one chronological scene chunk: return its contribution only, leaving text empty for episodes absent in this chunk. No tools, reasoning or commentary.`;
 
 function refs(input: StructurePromptInput) {
   const result = createRefTable('E', input.slots);
@@ -105,7 +105,12 @@ function parse(raw: string, input: StructurePromptInput): ParseResult<ScriptStru
 /** The three D2 specifications share one schema and the runtime's single repair budget. */
 export function structureSpec(
   action: TaskAction,
+  templateVersion = `drama.${action}@v2`,
 ): StructuredPromptSpec<StructurePromptInput, ScriptStructure> {
+  const legacy = templateVersion === `drama.${action}@v1`;
+  if (!legacy && templateVersion !== `drama.${action}@v2`)
+    throw new TypeError('Invalid frozen script template version');
+  const system = scriptSystem(action, schema, legacy);
   const buildInput = (input: StructurePromptInput) => ({
     system,
     sharedContext:
@@ -114,12 +119,13 @@ export function structureSpec(
       formatDataBlock('episode_refs', refs(input).dictionary),
     prompt:
       `Action: ${action}; episodeCount: ${input.episodeCount}; episodeDurationSeconds: ${JSON.stringify(input.episodeDurationSeconds)}\n` +
+      (!legacy && input.partial ? '当前输入是按顺序切分的一个剧本片段。\n' : '') +
       formatDataBlock('instruction', input.instruction) +
       '\n' +
       formatDataBlock('script', input.text),
   });
   return {
-    templateVersion: `drama.${action}@v1`,
+    templateVersion,
     minOutputTokens: 512,
     buildInput,
     parseAndValidate: parse,

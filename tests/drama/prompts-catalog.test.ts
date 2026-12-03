@@ -267,33 +267,89 @@ it('enforces ordered all-episode outlines and validates each body against the fr
   });
 });
 
+it('builds the complete extraction rules and only positive Seedream5 style material', () => {
+  const spec = subjectSpec('subject_extract');
+  expect(spec.templateVersion).toBe('drama.subject_extract@v1');
+  expect(spec.temperature).toBe(0.2);
+  const built = spec.buildInput(subjectInput);
+  expectEnvelope(built, 'script');
+  for (const value of [
+    '按场次核对',
+    '分类正确性守卫',
+    '1. 剧情分段',
+    '2. 角色识别',
+    '3. 场景识别',
+    '4. 道具识别',
+    '5. 细化描述',
+    '6. 视觉事实',
+    '7. 去重归并',
+    '8. 输出约束',
+    '静态视觉事实',
+    '提炼 1～2 句',
+    '勿复述完整风格原文',
+    'HEX',
+    '约束：人物五官、形体、服饰、武器造型色彩固定不变。',
+    '约束：空间布局、陈设位置、材质色彩保持不变。',
+    '约束：道具外形结构、材质、色彩细节固定不变。',
+  ])
+    expect(built.system).toContain(value);
+  for (const part of [xianxia.coreDna, xianxia.characterCue, xianxia.sceneCue, xianxia.propCue])
+    expect(built.sharedContext).toContain(part);
+  expect(built.sharedContext).toContain('E01');
+  expect(built.sharedContext).not.toContain(xianxia.negativePrompt);
+  expect(built.sharedContext).not.toContain(xianxia.sceneNegativePrompt);
+});
+
 it.each([
-  ['subject_extract', '按场次核对'],
-  ['subject_fields', '严格保留其 kind 和 name'],
+  ['character', '影视角色设定整理助手', '角色模板', '五官、形体、服饰、武器'],
+  ['scene', '影视场景设定整理助手', '场景模板', '空间布局、陈设位置、材质色彩'],
+  ['prop', '影视道具设定整理助手', '道具模板', '外形结构、材质、色彩'],
 ] as const)(
-  'builds %s with three Seedream5 segments and only positive style material',
-  (action, rule) => {
-    const spec = subjectSpec(action);
-    expect(spec.templateVersion).toBe(`drama.${action}@v1`);
-    const built = spec.buildInput(subjectInput);
+  'builds the %s-only field system and preserves the declared subject identity',
+  (kind, title, fields, constraint) => {
+    const spec = subjectSpec('subject_fields');
+    const input = {
+      ...subjectInput,
+      subject: {
+        id: randomUUID(),
+        kind,
+        name: '目标',
+        description: injection,
+        attributes: { 色彩: '灰', era: '现代' },
+        displayPrompt: '',
+      },
+    };
+    const built = spec.buildInput(input);
     expectEnvelope(built, 'script');
-    expect(built.system).toContain(rule);
-    for (const value of [
-      'Seedream5',
-      '静态视觉事实',
-      '提炼 1–2 句',
-      '勿复述完整风格原文',
-      'HEX',
-      '约束：人物五官、形体、服饰、武器造型色彩固定不变。',
-      '约束：空间布局、陈设位置、材质色彩保持不变。',
-      '约束：道具外形结构、材质、色彩细节固定不变。',
-    ])
-      expect(built.system).toContain(value);
-    for (const part of [xianxia.coreDna, xianxia.characterCue, xianxia.sceneCue, xianxia.propCue])
-      expect(built.sharedContext).toContain(part);
-    expect(built.sharedContext).toContain('E01');
-    expect(built.sharedContext).not.toContain(xianxia.negativePrompt);
-    expect(built.sharedContext).not.toContain(xianxia.sceneNegativePrompt);
+    expect(built.system).toContain('严格保留其 kind 和 name');
+    expect(built.system).toContain(title);
+    expect(built.system).toContain(fields);
+    expect(built.system).toContain(constraint);
+    expect(built.system.match(/(?:角色|场景|道具)模板/g)).toEqual([fields]);
+    const candidate = {
+      kind,
+      name: '目标',
+      description: '',
+      attributes: { 色彩: '灰', era: '现代' },
+      displayPrompt: '灰色织纹',
+      artStyle: '',
+      constraint: '',
+      episodeRefs: [],
+    };
+    expect(spec.parseAndValidate(JSON.stringify({ subjects: [candidate] }), input)).toMatchObject({
+      ok: true,
+      value: [{ attributes: { 色彩: '灰', era: '现代' } }],
+    });
+    expect(
+      spec.parseAndValidate(JSON.stringify({ subjects: [{ ...candidate, name: '其他' }] }), input)
+        .ok,
+    ).toBe(false);
+    expect(
+      spec.parseAndValidate(
+        JSON.stringify({ subjects: [{ ...candidate, evidence: ['原文'] }] }),
+        input,
+      ).ok,
+    ).toBe(false);
   },
 );
 
@@ -359,40 +415,62 @@ const subject = {
   constraint: 'PRIVATE_CONSTRAINT',
 };
 
-it('compiles six private layers, full style and type controls without mutating the display field', () => {
+it('compiles the six ordered Chinese layers with catalog style priority and no XML wrappers', () => {
   const prompt = compileSubjectPrompt(subject, xianxia, 'three_view', true);
-  expect(prompt.match(/^\d\. [A-Z ]+$/gm)).toEqual([
-    '1. STYLE DNA',
-    '2. VISIBLE FACTS',
-    '3. SUBJECT CONSTRAINTS',
-    '4. REFERENCE CONSISTENCY',
-    '5. LAYOUT',
-    '6. NEGATIVE GUARDS',
-  ]);
-  for (const value of [
+  const ordered = [
     xianxia.coreDna,
     xianxia.characterCue,
-    xianxia.negativePrompt,
     subject.displayPrompt,
-    subject.artStyle,
     subject.constraint,
-    '45–50%',
-    'equal-width, equal-height',
-    'front full-body, left side full-body, and back full-body',
-    '畸形手指',
-  ])
-    expect(prompt).toContain(value);
-  expect(prompt).not.toContain(xianxia.sceneNegativePrompt);
+    '遵循参考图中人物',
+    '参考拼版',
+    '负向规避',
+    xianxia.negativePrompt.replace(/。+$/u, ''),
+  ].map((part) => prompt.indexOf(part));
+  expect(ordered.every((index) => index >= 0)).toBe(true);
+  expect(ordered).toEqual([...ordered].sort((a, b) => a - b));
+  expect(prompt).not.toMatch(/<\/?mio_material|STYLE DNA|VISIBLE FACTS|LAYOUT/u);
+  expect(prompt).not.toContain(subject.artStyle);
+  expect(prompt).not.toContain(xianxia.sceneNegativePrompt.replace(/。+$/u, ''));
+  for (const part of ['45%至50%', '等宽等高', '正面、左侧和背面全身', '畸形手指'])
+    expect(prompt).toContain(part);
   const scene = compileSubjectPrompt({ ...subject, kind: 'scene' }, xianxia, 'three_view', false);
   expect(scene).toContain(xianxia.sceneCue);
-  expect(scene).toContain(xianxia.sceneNegativePrompt);
-  expect(scene).toContain('three secondary viewpoints');
-  expect(scene).toContain('Empty establishing scenes only');
-  const prop = compileSubjectPrompt({ ...subject, kind: 'prop' }, xianxia, 'three_view', false);
+  expect(scene).toContain(xianxia.sceneNegativePrompt.replace(/。+$/u, ''));
+  expect(scene).toContain('三张不同机位');
+  expect(scene).toContain('无人空镜');
+  expect(scene).not.toContain('遵循参考图');
+  const prop = compileSubjectPrompt(
+    { ...subject, kind: 'prop', constraint: '' },
+    xianxia,
+    'three_view',
+    false,
+  );
   expect(prop).toContain(xianxia.propCue);
-  expect(prop).toContain('isolated complete object on pure white');
+  expect(prop).toContain('纯白背景，孤立物体');
   expect(prop).toContain('道具结构崩坏');
+  expect(prop).toContain('约束：道具外形结构、材质、色彩细节固定不变');
   expect(subject.displayPrompt).toBe('银发，苎麻衣');
+});
+
+it('deduplicates catalog style from facts by the first 16 Unicode characters', () => {
+  const prefix = '远山云雾用灰青色罩染保留柔和墨韵与层次';
+  const feature = Array.from(prefix).slice(0, 16).join('');
+  const style = {
+    ...xianxia,
+    coreDna: prefix + '和阴影',
+    characterCue: prefix + '覆盖同一风格的简称',
+  };
+  const prompt = compileSubjectPrompt(
+    { ...subject, displayPrompt: feature + '，银发，苎麻衣' },
+    style,
+    'single',
+    false,
+  );
+  expect(prompt.match(new RegExp(feature, 'gu'))).toHaveLength(1);
+  expect(prompt).not.toContain(subject.artStyle);
+  expect(prompt).not.toContain(style.coreDna);
+  expect(prompt).not.toContain(style.characterCue);
 });
 
 it('keeps a long custom style intact in the model input and compiled layer while accepting concise private artStyle', () => {
@@ -403,7 +481,10 @@ it('keeps a long custom style intact in the model input and compiled layer while
   const artStyle = '宣纸墨线，靛青低饱和。';
   const fields = { ...subject, artStyle };
   expect(spec.buildInput(input).sharedContext).toContain(styleProfile);
-  expect(compileSubjectPrompt(fields, styleProfile, 'three_view', true)).toContain(styleProfile);
+  const prompt = compileSubjectPrompt(fields, styleProfile, 'three_view', true);
+  expect(prompt).toContain(styleProfile);
+  expect(prompt).not.toContain('宣纸墨线');
+  expect(compileSubjectPrompt(fields, ' \t\n　', 'three_view', true)).toContain('宣纸墨线');
   const output = (style: string) =>
     JSON.stringify({
       subjects: [
@@ -431,8 +512,8 @@ it('uses the fully composed prompt for the 32000-character image budget', () => 
     artStyle: 'a'.repeat(3000),
     constraint: 'c'.repeat(3000),
   };
-  const sizeWithoutStyle = compileSubjectPrompt(fields, '', 'three_view', true).length;
-  const styleProfile = 's'.repeat(IMAGE_MAX_PROMPT_CHARACTERS - sizeWithoutStyle - 1);
+  const sizeWithOneStyleCharacter = compileSubjectPrompt(fields, 's', 'three_view', true).length;
+  const styleProfile = 's'.repeat(IMAGE_MAX_PROMPT_CHARACTERS - sizeWithOneStyleCharacter + 1);
   const prompt = compileSubjectPrompt(fields, styleProfile, 'three_view', true);
   expect(prompt.length).toBe(32000);
   expect(imagePromptWithinBudget(prompt)).toBe(true);
@@ -717,15 +798,16 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
     ]);
   });
 
-  it('dispatches resolved subject style once and keeps type controls and private segments out of task and media history', async () => {
+  it('dispatches resolved subject style for extraction and coverage and keeps type controls and private segments out of task and media history', async () => {
     const p = await project();
     const episode = await addEpisode(p.id);
     const before = f.modelRequests.length;
+    const visible = { ...subject, displayPrompt: '银发覆过肩头，深灰苎麻长衣织纹清晰。'.repeat(5) };
     f.respond(
       JSON.stringify({
         subjects: [
           {
-            ...subject,
+            ...visible,
             name: '阿青',
             description: '年轻侦探',
             attributes: {},
@@ -734,6 +816,7 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
         ],
       }),
     );
+    f.respond('{"missingCharacters":[]}');
     const admitted = await api<TaskRow>(
       `/drama-projects/${p.id}/script/extract-subjects`,
       {
@@ -747,11 +830,11 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
     );
     expect(admitted.templateVersion).toBe('drama.subject_extract@v1');
     const done = await settled(p.id, admitted.id);
-    expect(f.modelRequests).toHaveLength(before + 1);
+    expect(f.modelRequests).toHaveLength(before + 2);
     const modelPrompt = JSON.stringify(f.modelRequests[before]!.body);
     expect(modelPrompt).toContain(xianxia.coreDna);
     expect(modelPrompt).toContain(xianxia.characterCue);
-    expect(modelPrompt).not.toContain(xianxia.negativePrompt);
+    expect(modelPrompt).not.toContain(xianxia.negativePrompt.replace(/。+$/u, ''));
     const durable = (
       await f.pool.query('SELECT input,snapshot FROM mio_drama_tasks WHERE id=$1', [admitted.id])
     ).rows[0]!;
@@ -778,14 +861,15 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
     const finished = await settled(p.id, started.id);
     const providerPrompt = JSON.parse(String(f.imageTransport.mock.calls.at(-1)![1]?.body)).prompt;
     expect(providerPrompt).toContain(xianxia.characterCue);
-    expect(providerPrompt).toContain(xianxia.negativePrompt);
+    expect(providerPrompt).toContain(xianxia.negativePrompt.replace(/。+$/u, ''));
     expect(providerPrompt).toContain(subject.constraint);
+    expect(providerPrompt).not.toMatch(/<\/?mio_material|STYLE DNA|PRIVATE_ART/u);
     const history = await api(path + '/generation-history');
-    expect(history).toMatchObject({ items: [{ displayPrompt: subject.displayPrompt }] });
+    expect(history).toMatchObject({ items: [{ displayPrompt: visible.displayPrompt }] });
     const publicView = JSON.stringify([done, finished, await api(path), history]);
     for (const privateValue of [
       xianxia.coreDna,
-      xianxia.negativePrompt,
+      xianxia.negativePrompt.replace(/。+$/u, ''),
       subject.artStyle,
       subject.constraint,
       'synthetic-drama-key',

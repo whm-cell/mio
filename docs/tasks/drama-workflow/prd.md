@@ -156,6 +156,8 @@ erDiagram
 
 **结果与非目标**：按集提取角色/场景/道具并跨集同名合并；字段与场景梗概梳理；角色绑定音色 `voiceRef` 与 Seedance 认证 `materialId`；单图与 `three_view` 三视图设定图生成、批量生成、候选图片二次编辑（客户端裁剪/翻转保存、路由已支持局部重绘/编辑）、选用/直传候选与参考图、唯一主图定稿及上下文同源历史。
 
+[主体提取与中文生图提示](changes/drama-subject-prompt-parity/change.md)记录角色覆盖审计、短提示富化和六层入模提示。
+
 **C0**
 
 - 冻结三类主体 Schema 与三段提示词结构：抽取同时产出用户可见可编辑的外观事实 `displayPrompt`（道具禁含背景/镜头词）与服务端隐藏的 `artStyle`、`constraint`；`extract-fields` 按主体类型统一承接角色/道具属性梳理与场景梗概提取。

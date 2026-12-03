@@ -12,6 +12,7 @@ import { structuredTaskPredicate } from './tasks.ts';
 import type { SubjectTaskStore, ClaimedSubjectTask } from './subject-tasks.ts';
 import { combineSubjects } from './subject-tasks.ts';
 import { subjectSpec } from './subject-spec.ts';
+import { refineSubjectExtraction } from './subject-prompt-refinement.ts';
 import type { ExtractedSubject } from './subject-contracts.ts';
 import { executeStoryboardTask } from './storyboard-task-runner.ts';
 import type { StoryboardTaskStore } from './storyboard-tasks.ts';
@@ -89,19 +90,20 @@ export class DramaTaskRunner {
       return;
     }
     const output: (readonly ExtractedSubject[])[] = [];
+    const execution = {
+      ownerId: task.ownerId,
+      snapshot: { ...task.snapshot, apiKey },
+      signal: new AbortController().signal,
+      observe: (observation: Parameters<DramaTaskStore['observe']>[2]) =>
+        this.store.observe(client, task, observation),
+    };
+    const spec = subjectSpec(task.action);
+    let combined: readonly ExtractedSubject[];
     try {
       for (const [index, input] of task.input.chunks.entries()) {
         const result = await executeDramaPrompt(
           this.runtime,
-          {
-            ownerId: task.ownerId,
-            snapshot: { ...task.snapshot, apiKey },
-            signal: new AbortController().signal,
-            evidence: `${task.id}:${task.requestId}:${index}`,
-            spec: subjectSpec(task.action),
-            input,
-            observe: (observation) => this.store.observe(client, task, observation),
-          },
+          { ...execution, evidence: `${task.id}:${task.requestId}:${index}`, spec, input },
           index === 0 && task.observations.length === 0,
         );
         if (result.status === 'pending') {
@@ -120,11 +122,39 @@ export class DramaTaskRunner {
         }
         output.push(result.value);
       }
+      combined = combineSubjects(output);
+      if (task.action === 'subject_extract' && combined.length <= 54) {
+        const refined = await refineSubjectExtraction(
+          combined,
+          task.input.chunks,
+          (spec, input, stage) =>
+            this.runtime.executeStructuredPrompt({
+              ...execution,
+              evidence: `${task.id}:${task.requestId}:${stage}`,
+              spec,
+              input,
+            }),
+        );
+        if (refined.status === 'unknown') {
+          await this.subjects.settle(client, task, 'unknown', null, refined.error);
+          return;
+        }
+        if (refined.status === 'failed') {
+          await this.subjects.settle(
+            client,
+            task,
+            'failed',
+            refined.value,
+            'SUBJECT_OUTPUT_TOO_LARGE',
+          );
+          return;
+        }
+        combined = refined.value;
+      }
     } catch {
       await this.subjects.settle(client, task, 'unknown', null, 'EXECUTION_INTERRUPTED');
       return;
     }
-    const combined = combineSubjects(output);
     if (combined.length > 54 || Buffer.byteLength(JSON.stringify(combined)) > 512 * 1024) {
       await this.subjects.settle(client, task, 'failed', combined, 'SUBJECT_OUTPUT_TOO_LARGE');
       return;

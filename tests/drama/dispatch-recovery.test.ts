@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { HttpError } from '@mio/foundation/errors';
+import { Client } from 'pg';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { computeSchemaSQL } from '../../src/compute/schema.ts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
+import { lockAssetOwner } from '../../src/asset-library/references.ts';
 import { observeMediaDispatch } from '../../src/drama/media-dispatch.ts';
 import { withDramaTaskLock } from '../../src/drama/media-task-lock.ts';
 import { syncDramaReferences } from '../../src/drama/references.ts';
@@ -248,6 +250,137 @@ it('reserves one remaining subject slot across concurrent task sessions', async 
   } finally {
     await f.pool.query('DELETE FROM mio_drama_tasks WHERE owner_id=$1', [s.ownerId]);
   }
+});
+
+it('reads each new admission from the live limit and settles previously admitted subject images', async () => {
+  const s = await scene();
+  const batch = await subjectBatch(
+    s,
+    (await subjects(s, 10)).map(({ id }) => id),
+  );
+  const ports = imagePorts();
+  ports.create.mockImplementation(async () => {
+    const job = imageJob('processing');
+    ports.byJob.set(job.jobId, job);
+    return job;
+  });
+  let concurrency = 2;
+  const runner = new SubjectImageRunner(
+    f.dramaStore.subjectImages,
+    () => ({ createBusinessImage: ports.create, getImage: ports.get, findImage: ports.find }),
+    () => concurrency,
+  );
+  const queries = vi.spyOn(Client.prototype, 'query');
+  try {
+    await runner.round();
+    expect(ports.create).toHaveBeenCalledTimes(2);
+    expect(await inFlight(s.ownerId)).toBe(2);
+
+    concurrency = 6;
+    await runner.round();
+    expect(ports.create).toHaveBeenCalledTimes(6);
+    expect(await inFlight(s.ownerId)).toBe(6);
+
+    const observing = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    ports.get.mockClear().mockImplementationOnce(async (_actor, id) => {
+      observing.resolve();
+      await resume.promise;
+      return ports.byJob.get(id)!;
+    });
+    const lowering = runner.round();
+    try {
+      await Promise.race([observing.promise, lowering]);
+      expect(ports.get).toHaveBeenCalledOnce();
+      concurrency = 2;
+      for (const [id, job] of [...ports.byJob].slice(0, 4))
+        ports.byJob.set(id, { ...job, status: 'completed' });
+    } finally {
+      resume.resolve();
+      await lowering;
+    }
+    expect(ports.get.mock.calls.map(([, id]) => id)).toEqual([...ports.byJob.keys()]);
+    expect(ports.create).toHaveBeenCalledTimes(6);
+    expect(await inFlight(s.ownerId)).toBe(2);
+
+    for (const count of [8, 10, 10]) {
+      ports.finish();
+      await runner.round();
+      expect(ports.create).toHaveBeenCalledTimes(count);
+      expect(await inFlight(s.ownerId)).toBeLessThanOrEqual(2);
+    }
+    const result = await task(s, batch.id);
+    expect(result.state).toBe('succeeded');
+    expect((result.output as SubjectImageResult[]).map(({ status }) => status)).toEqual(
+      Array.from({ length: 10 }, () => 'succeeded'),
+    );
+    expect(new Set(ports.create.mock.calls.map(([, requestId]) => requestId)).size).toBe(10);
+    expect(
+      queries.mock.calls.some(
+        ([sql]) => typeof sql === 'string' && sql.includes('mio_admin_global_settings'),
+      ),
+    ).toBe(false);
+  } finally {
+    queries.mockRestore();
+  }
+});
+
+it('checks a lower subject image limit after waiting for the owner lock', async () => {
+  const s = await scene();
+  const batch = await subjectBatch(
+    s,
+    (await subjects(s, 3)).map(({ id }) => id),
+  );
+  const ports = imagePorts();
+  let concurrency = 2;
+  const runner = new SubjectImageRunner(
+    f.dramaStore.subjectImages,
+    () => ({ createBusinessImage: ports.create, getImage: ports.get, findImage: ports.find }),
+    () => concurrency,
+  );
+  await runner.round();
+  expect(ports.create).toHaveBeenCalledTimes(2);
+
+  const locker = await f.pool.connect();
+  let admission: Promise<void> | undefined;
+  try {
+    await locker.query('BEGIN');
+    await lockAssetOwner(locker, s.ownerId);
+    const { rows } = await locker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+    concurrency = 6;
+    admission = runner.round();
+    let blocked = false;
+    for (let attempt = 0; attempt < 60 && !blocked; attempt++) {
+      const wait = await f.pool.query<{ blocked: boolean }>(
+        'SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1::int=ANY(pg_blocking_pids(pid))) AS blocked',
+        [rows[0]!.pid],
+      );
+      blocked = wait.rows[0]!.blocked;
+    }
+    expect(blocked).toBe(true);
+    concurrency = 2;
+  } finally {
+    try {
+      await locker.query('ROLLBACK');
+    } finally {
+      locker.release();
+      await admission;
+    }
+  }
+  expect(ports.create).toHaveBeenCalledTimes(2);
+  expect(await inFlight(s.ownerId)).toBe(2);
+  expect((await task(s, batch.id)).output).toEqual([
+    expect.objectContaining({ status: 'processing' }),
+    expect.objectContaining({ status: 'processing' }),
+    expect.objectContaining({ status: 'pending' }),
+  ]);
+
+  ports.finish();
+  await runner.round();
+  expect(ports.create).toHaveBeenCalledTimes(3);
+  ports.finish();
+  await runner.round();
+  expect(await task(s, batch.id)).toMatchObject({ state: 'succeeded' });
 });
 
 it('bounds each new subject dispatch round even when upstream reports capacity exhaustion or settles immediately', async () => {

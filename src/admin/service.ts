@@ -1,4 +1,5 @@
 import { createCreationRetentionSnapshot } from './creation-logs.ts';
+import { createDramaSettingsSnapshot, validateDramaSettingsUpdate } from './drama-settings.ts';
 import {
   createSiteDisplayHandler,
   createSiteDisplaySnapshot,
@@ -431,6 +432,7 @@ export function createAdminService(
 ) {
   const creationRetention = createCreationRetentionSnapshot(store);
   const storagePolicy = createStoragePolicySnapshot(store);
+  const dramaSettings = createDramaSettingsSnapshot(store);
   const siteDisplay = createSiteDisplaySnapshot(store);
   const cancellation = new AbortController();
   const activeProbes = new Set<Promise<AdminProbeDiscoveryResult>>();
@@ -1364,6 +1366,21 @@ export function createAdminService(
       return saved;
     },
 
+    getSubjectImageConcurrency(): number {
+      return dramaSettings.get();
+    },
+
+    getDramaSettings() {
+      assertOpen();
+      return store.readDramaSettings();
+    },
+
+    updateDramaSettings(principal: AdminPrincipal, input: Record<string, unknown>) {
+      assertOpen();
+      const validated = validateDramaSettingsUpdate(input);
+      return dramaSettings.save(() => store.updateDramaSettings(principal.admin, validated));
+    },
+
     getSiteDisplaySettings() {
       assertOpen();
       return siteDisplay.refresh();
@@ -1506,6 +1523,7 @@ export function createAdminService(
         closing = (async () => {
           await Promise.allSettled([
             siteDisplay.close(),
+            dramaSettings.close(),
             ...activeProbes,
             ...(activeOneLinkRegister ? [activeOneLinkRegister] : []),
           ]);

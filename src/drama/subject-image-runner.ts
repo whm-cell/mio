@@ -1,4 +1,5 @@
 import { createLogger } from '@mio/foundation/logging';
+import { DRAMA_SUBJECT_IMAGE_CONCURRENCY_DEFAULT } from '../admin/drama-settings.ts';
 import {
   hasImageObservation,
   imageObservations,
@@ -12,7 +13,6 @@ import type { SubjectImageResult, SubjectImageTaskRow } from './subject-contract
 import { taskColumns } from './tasks.ts';
 
 const log = createLogger('app', 'drama');
-const DEFAULT_SUBJECT_IMAGE_CONCURRENCY = 4;
 const finished = new Set(['completed', 'partial', 'failed', 'rejected']);
 
 type SubjectImageWork = SubjectImageTaskRow & {
@@ -24,9 +24,15 @@ type SubjectImageWork = SubjectImageTaskRow & {
 export class SubjectImageRunner {
   private readonly store: SubjectImageStore;
   private readonly images: () => DramaImages | undefined;
-  constructor(store: SubjectImageStore, images: () => DramaImages | undefined) {
+  private readonly subjectImageConcurrency: () => number;
+  constructor(
+    store: SubjectImageStore,
+    images: () => DramaImages | undefined,
+    subjectImageConcurrency = () => DRAMA_SUBJECT_IMAGE_CONCURRENCY_DEFAULT,
+  ) {
     this.store = store;
     this.images = images;
+    this.subjectImageConcurrency = subjectImageConcurrency;
   }
 
   async round(): Promise<void> {
@@ -113,18 +119,16 @@ export class SubjectImageRunner {
       const current = progress[index]!;
       const start = current.status === 'pending';
       if (start) {
-        if (
-          !canStart ||
-          started >= DEFAULT_SUBJECT_IMAGE_CONCURRENCY ||
-          processing >= DEFAULT_SUBJECT_IMAGE_CONCURRENCY
-        )
-          continue;
+        if (!canStart) continue;
+        const concurrency = this.subjectImageConcurrency();
+        if (started >= concurrency || processing >= concurrency) continue;
         const next = await this.store.startTarget(
           client,
           task,
           target,
           progress,
-          DEFAULT_SUBJECT_IMAGE_CONCURRENCY,
+          concurrency,
+          this.subjectImageConcurrency,
         );
         if (next === progress) {
           canStart = false;

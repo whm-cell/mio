@@ -1,5 +1,6 @@
 import { readCreationLogSettings, saveCreationLogSettings } from './creation-logs.ts';
 import type { CreationLogSettings } from './creation-logs.ts';
+import { defaultDramaSettings, readDramaSettings, saveDramaSettings } from './drama-settings.ts';
 import { readStorageSettings, saveStorageSettings } from './storage-store.ts';
 import type { StorageSettings } from './storage.ts';
 import type { validateStorageSettingsUpdate } from './storage-store.ts';
@@ -36,6 +37,8 @@ import type {
   AdminRouteTemplateUiHints,
   AdminRouteTemplateView,
   AdminStoredAuthSettings,
+  DramaSettings,
+  DramaSettingsUpdate,
   MonitoringWindow,
   OneLinkSsoRegistrationSource,
   OneLinkSsoRegistrationStatus,
@@ -301,6 +304,7 @@ export class AdminStore {
   readonly initialAuthSettings: AdminStoredAuthSettings | null;
   readonly initialCreationLogSettings: CreationLogSettings;
   readonly initialStorageSettings: StorageSettings;
+  readonly initialDramaSettings: DramaSettings;
   readonly initialStorageSettingsReadAt: number;
   readonly initialSiteDisplay: { settings: SiteDisplaySettings; readAt: number };
   readonly initialOneLinkSsoConfig: AdminOneLinkSsoConfigView | null;
@@ -326,6 +330,7 @@ export class AdminStore {
     oneLinkSsoEnv = 'dev',
     initialStorageSettingsReadAt = epochMs(),
     initialSiteDisplay = { settings: defaultSiteDisplaySettings, readAt: Number.NEGATIVE_INFINITY },
+    initialDramaSettings = defaultDramaSettings,
   ) {
     this.pool = pool;
     this.conversationsPool = conversationsPool;
@@ -334,6 +339,7 @@ export class AdminStore {
     this.initialAuthSettings = initialAuthSettings;
     this.initialCreationLogSettings = initialCreationLogSettings;
     this.initialStorageSettings = initialStorageSettings;
+    this.initialDramaSettings = initialDramaSettings;
     this.initialStorageSettingsReadAt = initialStorageSettingsReadAt;
     this.initialSiteDisplay = initialSiteDisplay;
     this.initialOneLinkSsoConfig = initialOneLinkSsoConfig;
@@ -1797,6 +1803,14 @@ export class AdminStore {
     return this.transaction((client) => saveStorageSettings(client, actor, input));
   }
 
+  readDramaSettings() {
+    return readDramaSettings(this.pool);
+  }
+
+  updateDramaSettings(actor: AdminAccountView, input: DramaSettingsUpdate) {
+    return this.transaction((client) => saveDramaSettings(client, actor, input));
+  }
+
   async readSiteDisplaySettings(): Promise<SiteDisplaySettings> {
     const { rows } = await this.pool.query<SiteDisplayRow>(
       "SELECT value,revision,updated_by,updated_at FROM mio_admin_global_settings WHERE setting_key='site_display'",
@@ -2218,6 +2232,7 @@ export async function createAdminStore(
       initialOneLinkRes,
       initialCreationLogSettings,
       initialStorageSettings,
+      initialDramaSettings,
     ] = await Promise.all([
       pool.query<GlobalSettingsRow>(
         "SELECT setting_key, value, revision, updated_by, created_at, updated_at FROM mio_admin_global_settings WHERE setting_key IN ('auth','site_display')",
@@ -2228,6 +2243,7 @@ export async function createAdminStore(
       ),
       readCreationLogSettings(pool),
       readStorageSettings(pool),
+      readDramaSettings(pool),
     ]);
     const initialAuthRow = initialGlobalRes.rows.find((row) => row.setting_key === 'auth');
     const initialAuthSettings = initialAuthRow ? toStoredAuthSettings(initialAuthRow) : null;
@@ -2267,6 +2283,7 @@ export async function createAdminStore(
       oneLinkSsoEnv,
       initialSettingsReadAt,
       initialSiteDisplay,
+      initialDramaSettings,
     );
   } catch (error) {
     await Promise.allSettled([

@@ -609,3 +609,31 @@
 服务内同步 `getStoragePolicy(): StorageSettings` 返回不可变快照，供用户用量热路径直接读取，单次读取不查询管理库。保存实例在事务成功完成后立即刷新，并从完成时刻重新计算最长 5 秒有效期，避免锁等待消耗刚保存配置的有效期。其他实例每秒后台刷新，查询取得的快照仍从查询开始时计时；慢查询和失败均不延长旧快照寿命，过期返回 503 `STORAGE_POLICY_UNAVAILABLE`。旧在途查询不能覆盖本机刚保存的新版本，卸载时停止轮询并等待在途刷新结束。此处短快照用于满足[个人中心 U6](../tasks/personal-center/prd.md#u6-存储用量与提醒)的同步读和跨实例收敛要求，不新增 Redis 缓存或通用配置框架。
 
 配额只用于计量和提醒，实际用量可超过配额；此配置不拦截上传、生成、查看、下载或清理，不新增空间预留、限写或降级字段。
+
+## GET /api/v1/admin/settings/drama
+
+身份：独立管理员 Cookie 会话，沿用管理域的 Origin 与响应头规则。
+
+输入：无查询参数或正文。
+
+成功：200 `{revision,subjectImageConcurrency,bounds:{min,max,default},updatedBy,updatedAt}`。首次设置前返回 `{"revision":0,"subjectImageConcurrency":4,"bounds":{"min":1,"max":16,"default":4},"updatedBy":null,"updatedAt":null}`。保存后返回正整数修订号、当前并发值、同一范围、操作者用户名及 ISO 8601 UTC 更新时间。
+
+错误：多余查询参数返回 400 `QUERY_INVALID`，无管理员会话返回 401 `ADMIN_UNAUTHORIZED`，持久配置损坏或管理库不可用时返回 503 `ADMIN_UNAVAILABLE`。其余响应沿用管理域共同约定。
+
+副作用：每次读取持久配置，缺行才返回缺省值。
+
+## PATCH /api/v1/admin/settings/drama
+
+身份：独立管理员 Cookie 会话，来源必须精确匹配允许列表。读取 JSON 正文前执行单次管理员会话鉴权。
+
+输入：JSON 请求体严格为 `{expectedRevision,subjectImageConcurrency}`。修订号为非负安全整数，并发值为 1–16 的安全整数，两个字段均必填。请求无查询参数。
+
+成功：200，结构同 GET。每次成功保存增加一个修订号，首次为 1。
+
+错误：非法字段返回 400 `ADMIN_INPUT_INVALID`，多余查询参数返回 400 `QUERY_INVALID`，旧修订号或首次写入竞争返回 409 `SETTINGS_CONFLICT`。无管理员会话返回 401 `ADMIN_UNAUTHORIZED`，持久配置损坏或管理库不可用时返回 503 `ADMIN_UNAVAILABLE`。其余响应沿用管理域共同约定。
+
+副作用：在管理库的同一个事务内更新 `mio_admin_global_settings` 的 `drama` 记录及 `settings.drama.update` 审计，`target_id='drama'`。审计记录操作者与前后状态，审计失败回滚配置。
+
+A 启动时读取一次配置。本实例保存事务提交后立即更新调度内存值，其他实例及外部数据库变更通过约 10 秒一次的异步读取收敛。刷新失败时继续使用最近有效值，正在读取的旧快照不能覆盖本实例刚保存的新值。主体生图和模型编辑在单用户派发准入前同步读取内存，已派发任务继续观察和结算。
+
+合并 main 后执行非破坏的 `pnpm admin:migrate --apply` 并重启 A，再通过 Wave 2B 管理后台实测保存与回读。

@@ -504,6 +504,108 @@ it.each([
   },
 );
 
+const numberedFraming = '共3镜，第1镜景别用特写，第2镜景别用全景';
+const framingOverride = '共3镜，所有镜头景别为中景，第1镜景别用特写';
+
+it.each([
+  {
+    label: 'single chunk matches',
+    chunked: false,
+    instruction: numberedFraming,
+    second: '全景',
+    succeeds: true,
+  },
+  {
+    label: 'first shot in a single chunk fails',
+    chunked: false,
+    instruction: numberedFraming,
+    first: '中景',
+    second: '全景',
+    succeeds: false,
+  },
+  {
+    label: 'merged numbers match',
+    chunked: true,
+    instruction: numberedFraming,
+    second: '全景',
+    succeeds: true,
+  },
+  {
+    label: 'second shot in a later chunk fails',
+    chunked: true,
+    instruction: numberedFraming,
+    second: '近景',
+    succeeds: false,
+  },
+  {
+    label: 'numbered framing overrides global framing',
+    chunked: true,
+    instruction: framingOverride,
+    second: '中景',
+    succeeds: true,
+  },
+  {
+    label: 'unassigned shot must still use global framing',
+    chunked: true,
+    instruction: framingOverride,
+    second: '全景',
+    succeeds: false,
+  },
+])(
+  'enforces numbered generation framing when $label',
+  async ({ chunked, instruction, first = '特写', second, succeeds }) => {
+    const text = chunked
+      ? '第一场 阿青出现。' +
+        '夜雨。'.repeat(500) +
+        '\n\n第二场 铜戒被找到。' +
+        '街巷。'.repeat(500)
+      : '阿青走到门前，在远处找到铜戒。';
+    const { projectId, episode } = await projectEpisode(text);
+    const selected = (await f.chat(f.owner.userId, chunked ? 10_000 : 32_768)).modelRef;
+    const shots = [first, second, '中景'].map((framing) => modelShot({ framing }));
+    if (chunked) {
+      f.respond(generated(shots[0]!));
+      f.respond(generated(...shots.slice(1)));
+    } else {
+      const result = generated(...shots);
+      f.respond(result);
+      if (!succeeds) f.respond(result);
+    }
+    const before = f.modelRequests.length;
+    const accepted = await json<StoryboardTaskRow>(
+      await callTask(episode.id, 'generations', {
+        requestId: randomUUID(),
+        modelRef: selected,
+        instruction,
+      }),
+      202,
+    );
+    const completed = await task(projectId, accepted.id);
+    const { rows } = await f.pool.query<{ chunks: number }>(
+      "SELECT jsonb_array_length(input->'chunks') AS chunks FROM mio_drama_tasks WHERE id=$1",
+      [accepted.id],
+    );
+    expect(rows[0]?.chunks).toBe(chunked ? 2 : 1);
+    expect(f.modelRequests.length - before).toBe(chunked || !succeeds ? 2 : 1);
+    const current = await board(episode.id);
+    if (succeeds) {
+      expect(completed).toMatchObject({ state: 'succeeded' });
+      expect(current.shots.map(({ shotNumber, framing }) => [shotNumber, framing])).toEqual([
+        [1, first],
+        [2, second],
+        [3, '中景'],
+      ]);
+    } else {
+      expect(completed).toMatchObject({
+        state: 'failed',
+        errorCode: 'STORYBOARD_REQUIREMENTS_UNMET',
+        output: null,
+      });
+      expect(current).toEqual({ set: null, shots: [] });
+    }
+  },
+);
+
 it.each([18, 19])(
   'merges rework chunks with unselected shots before accepting an episode total of %i',
   async (total) => {
@@ -638,12 +740,14 @@ it('checks each pinned director field and duration, separates total bounds, and 
     composition: '留白构图',
     durationSeconds: 8,
   })) {
-    expect(
-      spec.parseAndValidate(generated(good, { ...good, [field]: value }), input),
-    ).toMatchObject({
-      ok: false,
-      issues: [{ path: ['shots', 1, field], code: 'STORYBOARD_REQUIREMENTS_UNMET' }],
-    });
+    for (const partial of [false, true]) {
+      expect(
+        spec.parseAndValidate(generated(good, { ...good, [field]: value }), { ...input, partial }),
+      ).toMatchObject({
+        ok: false,
+        issues: [{ path: ['shots', 1, field], code: 'STORYBOARD_REQUIREMENTS_UNMET' }],
+      });
+    }
   }
   expect(
     spec.parseAndValidate(

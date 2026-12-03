@@ -4,40 +4,18 @@ import type { ScriptInput, WorkspaceRow } from './contracts.ts';
 import { workspaceColumns } from './database.ts';
 import { scriptSourcesQuery } from './script-sources.ts';
 import type { ScriptSource } from './script-sources.ts';
+import { MAX_DRAMA_EPISODES } from './script-contracts.ts';
 import type {
   RevisionInput,
   RestoreInput,
-  StructureOperation,
   StructurePatch,
+  StructureRow,
 } from './script-contracts.ts';
-import {
-  editable,
-  normalizeStoredStructure,
-  normalizeStructureRow,
-  structureColumns,
-} from './script-workspace.ts';
-import { MAX_DRAMA_EPISODES } from './script-contracts.ts';
-import type { ScriptWorkspace, StoredStructure, StoredStructureRow } from './script-workspace.ts';
+import { editable, structureColumns } from './script-workspace.ts';
+import type { ScriptWorkspace } from './script-workspace.ts';
 import { publishStructure } from './script-publish.ts';
 import type { PublishInput } from './script-contracts.ts';
 import { structureFitsBudget } from './structure-limits.ts';
-
-function operationForReplay(operation: StructureOperation) {
-  if (operation.op !== 'add') return operation;
-  const { keyPlotPoints, characters, scenes, props, cliffhanger, ...base } = operation.item;
-  // Store the historical request shape when extension fields have their default empty values.
-  return {
-    ...operation,
-    item: {
-      ...base,
-      ...(keyPlotPoints.length === 0 ? {} : { keyPlotPoints }),
-      ...(characters.length === 0 ? {} : { characters }),
-      ...(scenes.length === 0 ? {} : { scenes }),
-      ...(props.length === 0 ? {} : { props }),
-      ...(cliffhanger.length === 0 ? {} : { cliffhanger }),
-    },
-  };
-}
 
 export class ScriptStore {
   readonly workspace: ScriptWorkspace;
@@ -50,7 +28,7 @@ export class ScriptStore {
     const workspace = (
       await db.pool.query<
         WorkspaceRow & {
-          structure: StoredStructureRow | null;
+          structure: StructureRow | null;
           sources: readonly ScriptSource[];
           activeTasks: readonly { id: string; state: string }[];
         }
@@ -69,7 +47,7 @@ export class ScriptStore {
       )
     ).rows[0];
     if (!workspace) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'PROJECT_NOT_FOUND');
-    return { ...workspace, structure: normalizeStructureRow(workspace.structure) };
+    return workspace;
   }
 
   text(ownerId: string, projectId: string, input: ScriptInput) {
@@ -108,80 +86,62 @@ export class ScriptStore {
 
   patch(ownerId: string, projectId: string, input: StructurePatch) {
     const { db } = this.workspace;
-    const request = {
-      requestId: input.requestId,
-      baseRevision: input.baseRevision,
-      operations: input.operations.map(operationForReplay),
-    };
-    return db.write(ownerId, async (client) => {
-      const result = await db.replay<WorkspaceRow & { structure: StoredStructure }>(
-        client,
-        ownerId,
-        `structure:${projectId}`,
-        input.requestId,
-        request,
-        async () => {
-          const workspace = await this.workspace.lock(
-            client,
-            ownerId,
-            projectId,
-            input.baseRevision,
-          );
-          editable(workspace);
-          const current = await this.workspace.requireStructure(client, projectId);
-          let items = [...current.data.items];
-          for (const operation of input.operations) {
-            if (operation.op === 'add') {
-              if (
-                items.some((item) => item.itemId === operation.item.itemId) ||
-                operation.index > items.length
-              )
-                throw new DramaError(HTTP_STATUS.CONFLICT, 'STRUCTURE_ITEM_CONFLICT');
-              items.splice(operation.index, 0, operation.item);
-            } else if (operation.op === 'reorder') {
-              const byId = new Map(items.map((item) => [item.itemId, item]));
-              if (
-                operation.itemIds.length !== items.length ||
-                new Set(operation.itemIds).size !== items.length ||
-                operation.itemIds.some((id) => !byId.has(id))
-              )
-                throw new DramaError(HTTP_STATUS.CONFLICT, 'STRUCTURE_ORDER_CONFLICT');
-              items = operation.itemIds.map((id) => byId.get(id)!);
-            } else {
-              const index = items.findIndex((item) => item.itemId === operation.itemId);
-              if (index === -1)
-                throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STRUCTURE_ITEM_NOT_FOUND');
-              if (operation.op === 'remove') items.splice(index, 1);
-              else {
-                const { changes } = operation;
-                const prior = items[index]!;
-                items[index] = {
-                  ...prior,
-                  ...(changes.keyPlotPoints === undefined ||
-                  prior.summary !== prior.keyPlotPoints.join('、')
-                    ? {}
-                    : { summary: changes.keyPlotPoints.join('、') }),
-                  ...changes,
-                };
-              }
+    return db.write(ownerId, (client) =>
+      db.replay(client, ownerId, `structure:${projectId}`, input.requestId, input, async () => {
+        const workspace = await this.workspace.lock(client, ownerId, projectId, input.baseRevision);
+        editable(workspace);
+        const current = await this.workspace.requireStructure(client, projectId);
+        let items = [...current.data.items];
+        for (const operation of input.operations) {
+          if (operation.op === 'add') {
+            if (
+              items.some((item) => item.itemId === operation.item.itemId) ||
+              operation.index > items.length
+            )
+              throw new DramaError(HTTP_STATUS.CONFLICT, 'STRUCTURE_ITEM_CONFLICT');
+            items.splice(operation.index, 0, operation.item);
+          } else if (operation.op === 'reorder') {
+            const byId = new Map(items.map((item) => [item.itemId, item]));
+            if (
+              operation.itemIds.length !== items.length ||
+              new Set(operation.itemIds).size !== items.length ||
+              operation.itemIds.some((id) => !byId.has(id))
+            )
+              throw new DramaError(HTTP_STATUS.CONFLICT, 'STRUCTURE_ORDER_CONFLICT');
+            items = operation.itemIds.map((id) => byId.get(id)!);
+          } else {
+            const index = items.findIndex((item) => item.itemId === operation.itemId);
+            if (index === -1)
+              throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STRUCTURE_ITEM_NOT_FOUND');
+            if (operation.op === 'remove') items.splice(index, 1);
+            else {
+              const { changes } = operation;
+              const prior = items[index]!;
+              items[index] = {
+                ...prior,
+                ...(changes.keyPlotPoints === undefined ||
+                prior.summary !== prior.keyPlotPoints.join('、')
+                  ? {}
+                  : { summary: changes.keyPlotPoints.join('、') }),
+                ...changes,
+              };
             }
           }
-          if (items.length < 1 || items.length > MAX_DRAMA_EPISODES)
-            throw new DramaError(HTTP_STATUS.CONFLICT, 'STRUCTURE_EPISODE_LIMIT');
-          const structure = { ...current.data, items };
-          if (!structureFitsBudget(structure))
-            throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'STRUCTURE_TOO_LARGE');
-          const saved = await this.workspace.save(client, ownerId, projectId, {
-            text: workspace.text,
-            stage: 'structured',
-            source: 'manual',
-            structure,
-          });
-          return { ...saved, structure };
-        },
-      );
-      return { ...result, structure: normalizeStoredStructure(result.structure)! };
-    });
+        }
+        if (items.length < 1 || items.length > MAX_DRAMA_EPISODES)
+          throw new DramaError(HTTP_STATUS.CONFLICT, 'STRUCTURE_EPISODE_LIMIT');
+        const structure = { ...current.data, items };
+        if (!structureFitsBudget(structure))
+          throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'STRUCTURE_TOO_LARGE');
+        const saved = await this.workspace.save(client, ownerId, projectId, {
+          text: workspace.text,
+          stage: 'structured',
+          source: 'manual',
+          structure,
+        });
+        return { ...saved, structure };
+      }),
+    );
   }
 
   publish(ownerId: string, projectId: string, input: PublishInput) {

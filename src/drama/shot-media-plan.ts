@@ -125,6 +125,7 @@ function imageTarget(
   const { creationForm } = shot;
   const references = new Map<string, string>();
   const names = new Map<string, string>();
+  let hasCharacter = false;
   function add(assetId: string | null, label: string) {
     if (assetId !== null && !references.has(assetId)) references.set(assetId, label);
   }
@@ -132,6 +133,7 @@ function imageTarget(
     const subject = subjects.get(id);
     if (subject === undefined) continue;
     names.set(id, subject.name);
+    if (subject.kind === 'character') hasCharacter = true;
     add(subject.assetId, `已定稿${subjectLabels[subject.kind]}${subject.name}`);
   }
   add(previousTail, '上一镜尾帧');
@@ -142,6 +144,7 @@ function imageTarget(
   }
   const expand = (text: string) =>
     text.replace(/@\[([^\]]+)\]/g, (mention, id: string) => names.get(id.toLowerCase()) ?? mention);
+  const styleNegative = hasCharacter ? style.spec?.negativePrompt : style.spec?.sceneNegativePrompt;
   const prompt = [
     '生成一张分镜画面，使用指定景别与构图，保持人物、道具和场景与参考图一致。',
     `画面风格：${style.spec?.coreDna ?? style.profile}`,
@@ -151,6 +154,7 @@ function imageTarget(
     shot.lighting && `光影：${expand(shot.lighting)}`,
     shot.emotionalTone && `情绪：${expand(shot.emotionalTone)}`,
     ...[...references.values()].map((label, index) => `参考图${index + 1}用于${label}。`),
+    styleNegative && `负向规避：${styleNegative}`,
   ]
     .filter(Boolean)
     .join('\n');

@@ -390,7 +390,7 @@ describe('legacy drama projection', () => {
     expect(project.structure).toMatchObject({
       publishedData: null,
       data: {
-        schema: 'mio.drama.structure.v2',
+        schema: 'mio.drama.structure.v1',
         scriptDesign: {
           storySynopsis: '旧故事梗概',
           storyBackground: '',

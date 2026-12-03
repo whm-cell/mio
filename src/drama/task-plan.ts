@@ -65,7 +65,7 @@ export function scriptTaskTemplate(action: TaskAction): string {
     case 'script_confirm':
       return structureBlueprintSpec.templateVersion;
     case 'script_resplit':
-      return 'drama.script_resplit@v2';
+      return 'drama.script_resplit@v1';
     case 'episode_regenerate':
       return episodeRegenerateSpec.templateVersion;
   }

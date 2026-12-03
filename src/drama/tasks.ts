@@ -10,8 +10,7 @@ import { assertTemplateVersion } from '../prompts/contracts.ts';
 import { DramaError } from './contracts.ts';
 import { checkRevision } from './database.ts';
 import type { ScriptWorkspace } from './script-workspace.ts';
-import { editable, normalizeStoredStructure } from './script-workspace.ts';
-import type { StoredStructure } from './script-workspace.ts';
+import { editable } from './script-workspace.ts';
 import type {
   FrozenChat,
   ScriptStructure,
@@ -39,9 +38,8 @@ export type DramaProviders = Pick<
 export type ClaimedTask = (TaskRow | SubjectTaskRow | StoryboardTaskRow) & {
   readonly credential: AccountCredentialSnapshot;
 };
-type StoredTaskRow = Omit<TaskRow, 'output'> & { readonly output: StoredStructure | null };
 type FullTaskViewRow =
-  | StoredTaskRow
+  | TaskRow
   | SubjectTaskRow
   | SubjectImageTaskRow
   | StoryboardTaskRow
@@ -51,12 +49,6 @@ type FullTaskViewRow =
 
 type PublicColumns<Row> = Row extends unknown ? Omit<Row, 'snapshot' | 'input'> : never;
 type TaskViewRow = PublicColumns<FullTaskViewRow>;
-
-function isScriptAction(action: TaskViewRow['action']): action is TaskAction {
-  return (
-    action === 'script_confirm' || action === 'script_resplit' || action === 'episode_regenerate'
-  );
-}
 
 export async function freezeDramaChat(
   providers: DramaProviders,
@@ -107,11 +99,7 @@ export function taskView(row: TaskViewRow) {
               candidateIds,
               errorCode,
             }))
-          : row.action === 'script_confirm' ||
-              row.action === 'script_resplit' ||
-              row.action === 'episode_regenerate'
-            ? normalizeStoredStructure(row.output)
-            : row.output,
+          : row.output,
     observations: row.observations,
     errorCode: row.errorCode,
     settledRevision: row.settledRevision,
@@ -319,13 +307,6 @@ export class DramaTaskStore {
       if (project.status === 'archived') {
         await writer.query(
           `UPDATE mio_drama_tasks SET state='failed',error_code='PROJECT_ARCHIVED' WHERE id=$1`,
-          [id],
-        );
-        return null;
-      }
-      if (isScriptAction(row.action) && row.templateVersion !== scriptTaskTemplate(row.action)) {
-        await writer.query(
-          `UPDATE mio_drama_tasks SET state='failed',error_code='SCRIPT_TASK_TEMPLATE_UNSUPPORTED' WHERE id=$1`,
           [id],
         );
         return null;

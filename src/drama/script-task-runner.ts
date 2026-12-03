@@ -100,12 +100,10 @@ async function writeEpisodeDrafts(run: RunStage, inputs: readonly StructureEpiso
     ),
   );
   const rejections = workers.filter((worker) => worker.status === 'rejected');
-  if (
-    failures.some(({ status }) => status !== 'unknown') ||
-    rejections.some(({ reason }) => admissionUnavailable(reason))
-  )
+  const unexpected = rejections.find(({ reason }) => !admissionUnavailable(reason));
+  if (unexpected !== undefined) throw unexpected.reason;
+  if (failures.some(({ status }) => status !== 'unknown') || rejections.length > 0)
     return { state: 'failed', error: EPISODES_INCOMPLETE } as const;
-  if (rejections.length > 0) throw rejections[0]!.reason;
   const unknown = failures.find((result) => result?.status === 'unknown');
   if (unknown !== undefined) return taskFailure(unknown);
   return drafts;
@@ -139,7 +137,7 @@ export async function executeScriptTask(
       },
       unstarted && task.observations.length === 0,
     );
-  const schema = 'mio.drama.structure.v2' as const;
+  const schema = 'mio.drama.structure.v1' as const;
 
   if (task.action === 'episode_regenerate') {
     const plan = task.input;

@@ -4,60 +4,15 @@ import { DramaError } from './contracts.ts';
 import type { WorkspaceRow } from './contracts.ts';
 import type { DramaDatabase } from './database.ts';
 import { checkRevision, workspaceColumns } from './database.ts';
-import { emptyEpisodeDetails } from './script-contracts.ts';
 import type {
   ScriptRevision,
   ScriptStructure,
   StructureItem,
   StructureRow,
-  StructureSubject,
 } from './script-contracts.ts';
 
-type LegacyStructure<Item> = {
-  readonly schema: 'mio.drama.structure.v1';
-  readonly scriptDesign: string;
-  readonly worldbuilding: string;
-  readonly subjects: readonly Omit<StructureSubject, 'displayRole'>[];
-  readonly items: readonly Item[];
-};
-export type StoredStructure =
-  ScriptStructure | LegacyStructure<Pick<StructureItem, 'itemId' | 'title' | 'summary' | 'text'>>;
-export type StoredStructureRow = Omit<StructureRow, 'data' | 'publishedData'> & {
-  readonly data: StoredStructure | null;
-  readonly publishedData: StoredStructure | null;
-};
 type SummaryItem = Pick<StructureItem, 'itemId' | 'title' | 'summary'>;
 type StructureSummary = Omit<ScriptStructure, 'items'> & { readonly items: readonly SummaryItem[] };
-type StoredSummary = StructureSummary | LegacyStructure<SummaryItem>;
-
-export function normalizeStoredStructure(raw: StoredStructure | null): ScriptStructure | null;
-export function normalizeStoredStructure(raw: StoredSummary | null): StructureSummary | null;
-export function normalizeStoredStructure(raw: StoredSummary | null): StructureSummary | null {
-  if (raw === null || raw.schema === 'mio.drama.structure.v2') return raw;
-  if (raw.schema !== 'mio.drama.structure.v1')
-    throw new TypeError('Invalid stored script structure schema');
-  return {
-    schema: 'mio.drama.structure.v2',
-    scriptDesign: {
-      storySynopsis: raw.scriptDesign,
-      storyBackground: '',
-      worldSetting: raw.worldbuilding,
-      coreConflict: '',
-    },
-    subjects: raw.subjects.map((subject) => ({ ...subject, displayRole: '' })),
-    items: raw.items.map((item) => ({ ...item, ...emptyEpisodeDetails })),
-  };
-}
-
-export function normalizeStructureRow(row: StoredStructureRow | null): StructureRow | null {
-  return row === null
-    ? null
-    : {
-        ...row,
-        data: normalizeStoredStructure(row.data),
-        publishedData: normalizeStoredStructure(row.publishedData),
-      };
-}
 
 export const structureColumns = `revision,data,published_revision AS "publishedRevision",published_data AS "publishedData"`;
 const revisionColumns = `id,revision,source,text,stage,structure,restored_from AS "restoredFrom",created_at AS "createdAt"`;
@@ -94,30 +49,29 @@ export class ScriptWorkspace {
     client: Pick<PoolClient, 'query'>,
     projectId: string,
   ): Promise<StructureRow | null> {
-    const { rows } = await client.query<StoredStructureRow>(
+    const { rows } = await client.query<StructureRow>(
       `SELECT ${structureColumns} FROM mio_drama_structures WHERE project_id=$1`,
       [projectId],
     );
-    return normalizeStructureRow(rows[0] ?? null);
+    return rows[0] ?? null;
   }
 
   async taskSource(client: PoolClient, projectId: string) {
-    const row = (
-      await client.query<WorkspaceRow & { current: StoredStructure | null }>(
+    return (
+      await client.query<WorkspaceRow & { current: ScriptStructure | null }>(
         `SELECT ${workspaceColumns},
         (SELECT data FROM mio_drama_structures s WHERE s.project_id=w.project_id) AS current
        FROM mio_drama_script_workspaces w WHERE project_id=$1`,
         [projectId],
       )
     ).rows[0]!;
-    return { ...row, current: normalizeStoredStructure(row.current) };
   }
 
   /** Dialogue uses only outline fields and never transfers episode bodies from PostgreSQL. */
   async dialogueStructure(client: PoolClient, ownerId: string, projectId: string) {
     const { rows } = await client.query<{
-      data: StoredSummary | null;
-      publishedItemIds: readonly string[] | null;
+      readonly data: StructureSummary | null;
+      readonly publishedItemIds: readonly string[] | null;
     }>(
       `SELECT CASE WHEN data IS NULL OR data='null'::jsonb THEN NULL ELSE
         (data - 'items') || jsonb_build_object('items',ARRAY(
@@ -131,8 +85,7 @@ export class ScriptWorkspace {
        FROM mio_drama_structures WHERE owner_id=$1 AND project_id=$2`,
       [ownerId, projectId],
     );
-    const row = rows[0];
-    return row === undefined ? null : { ...row, data: normalizeStoredStructure(row.data) };
+    return rows[0] ?? null;
   }
 
   async requireStructure(
@@ -152,13 +105,13 @@ export class ScriptWorkspace {
     revisionId: string,
   ): Promise<ScriptRevision> {
     const row = (
-      await client.query<Omit<ScriptRevision, 'structure'> & { structure: StoredStructure | null }>(
+      await client.query<ScriptRevision>(
         `SELECT ${revisionColumns} FROM mio_drama_script_revisions WHERE owner_id=$1 AND project_id=$2 AND id=$3`,
         [ownerId, projectId, revisionId],
       )
     ).rows[0];
     if (!row) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'SCRIPT_REVISION_NOT_FOUND');
-    return { ...row, structure: normalizeStoredStructure(row.structure) };
+    return row;
   }
 
   /** Always appends, including restore. Published episodes are changed only by publish. */

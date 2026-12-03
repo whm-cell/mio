@@ -137,13 +137,31 @@ function parseGeneration(
   }
   const refs = subjectTable(input.subjects);
   const characters = characterIds(input);
+  // A local assignment can override a global field once the merged shot number is known.
+  const shotRequirements = input.partial
+    ? {
+        ...requirements,
+        assignments: requirements.assignments.filter(
+          ({ field, shotNumber }) =>
+            shotNumber === undefined &&
+            !requirements.assignments.some(
+              (assignment) => assignment.field === field && assignment.shotNumber !== undefined,
+            ),
+        ),
+      }
+    : requirements;
   const shots: GenerationContent[] = [];
   for (const [index, shot] of value.shots.entries()) {
     const parsed = parseShotContent(shot, refs, characters, ['shots', index], true);
     if (!parsed.ok) return parsed;
     // Complete mode requires exactly the whitelist and parses every supplied field.
     const content = parsed.value as StoryboardTaskContent;
-    const issue = shotRequirementIssue(content, requirements, ['shots', index], index + 1);
+    const issue = shotRequirementIssue(
+      content,
+      shotRequirements,
+      ['shots', index],
+      input.partial ? undefined : index + 1,
+    );
     if (issue !== undefined) return { ok: false, issues: [issue] };
     shots.push({ ...content, subjectIds: subjectIds(content) });
   }
@@ -349,6 +367,6 @@ export function storyboardReworkSpec(
     temperature: 0.2,
     buildInput: reworkInput,
     parseAndValidate: (raw, input) =>
-      parseRework(raw, input, requirements ?? readStoryboardRequirements(input.instruction, true)),
+      parseRework(raw, input, requirements ?? readStoryboardRequirements(input.instruction)),
   });
 }

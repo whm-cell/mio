@@ -133,6 +133,13 @@ it('builds four stage-specific systems with escaped inputs and a stable single-e
   expect(blueprint.system).toMatch(
     /storySynopsis[\s\S]*storyBackground[\s\S]*worldSetting[\s\S]*coreConflict/u,
   );
+  for (const range of [
+    'storySynopsis（24～220 字）',
+    'storyBackground（20～180 字）',
+    'worldSetting（18～180 字）',
+    'coreConflict（18～180 字）',
+  ])
+    expect(blueprint.system).toContain(range);
   expect(blueprint.system).toContain('displayRole');
   expect(blueprint.system).toContain('待补充');
   expect(outlines.system).toContain('按人物目标、冲突推进、转折和集尾停点自然拆集');
@@ -771,13 +778,13 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
         'POST',
         202,
       );
-      expect(admitted.templateVersion).toBe('drama.script_confirm@v2');
+      expect(admitted.templateVersion).toBe('drama.script_confirm@v1');
       const stored = await f.pool.query<Pick<TaskRow, 'templateVersion' | 'state' | 'input'>>(
         'SELECT template_version AS "templateVersion",state,input FROM mio_drama_tasks WHERE id=$1',
         [admitted.id],
       );
       expect(stored.rows[0]).toMatchObject({
-        templateVersion: 'drama.script_confirm@v2',
+        templateVersion: 'drama.script_confirm@v1',
         state: 'pending',
         input: { text, episodeCount: 1, previousItems: [] },
       });
@@ -790,9 +797,9 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
     queueEpisodeBodies(f.modelResponses, 1);
     await f.reload();
     expect(await settled(p.id, admitted.id)).toMatchObject({
-      templateVersion: 'drama.script_confirm@v2',
+      templateVersion: 'drama.script_confirm@v1',
       observations: [expect.anything(), expect.anything(), expect.anything()],
-      output: { schema: 'mio.drama.structure.v2', ...scriptBlueprint },
+      output: { schema: 'mio.drama.structure.v1', ...scriptBlueprint },
     });
     expect(f.modelRequests).toHaveLength(before + 3);
     const payload = JSON.stringify(f.modelRequests[before]!.body);
@@ -882,7 +889,7 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
     ])
       expect(publicView).not.toContain(privateValue);
   });
-  it('compiles the shot image with only catalog core style and preserves the user prompt in history', async () => {
+  it('compiles the shot image with catalog core style and subject-specific negatives, preserving the user prompt in history', async () => {
     const p = await project();
     const episode = await addEpisode(p.id);
     const role = await api<{ id: string }>(
@@ -945,12 +952,14 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
     expect(prompts).toHaveLength(2);
     expect(prompts[0]).toContain('阿青站在门前');
     expect(prompts[1]).toContain('无人山门空镜');
+    expect(prompts[0]?.endsWith(`负向规避：${xianxia.negativePrompt}`)).toBe(true);
+    expect(prompts[0]).not.toContain(xianxia.sceneNegativePrompt);
+    expect(prompts[1]?.endsWith(`负向规避：${xianxia.sceneNegativePrompt}`)).toBe(true);
+    expect(prompts[1]).not.toContain(xianxia.negativePrompt);
     for (const prompt of prompts) {
       expect(prompt).toContain(xianxia.coreDna);
       expect(prompt).toContain('生成一张分镜画面');
       expect(prompt).toContain('画面定格');
-      expect(prompt).not.toContain(xianxia.negativePrompt);
-      expect(prompt).not.toContain(xianxia.sceneNegativePrompt);
       expect(prompt).not.toContain(xianxia.characterCue);
       expect(prompt).not.toContain(xianxia.sceneCue);
       expect(prompt).not.toContain('<mio_material');

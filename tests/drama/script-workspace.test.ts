@@ -14,6 +14,10 @@ type ActiveStructure = StructureRow & { readonly data: ScriptStructure };
 import { syncDramaReferences } from '../../src/drama/references.ts';
 import { transaction } from '../../src/generations/transaction.ts';
 import { DramaTaskRunner } from '../../src/drama/task-runner.ts';
+import { executeScriptTask } from '../../src/drama/script-task-runner.ts';
+import { createPromptRuntime } from '../../src/prompts/runner.ts';
+import type { PromptModelCaller } from '../../src/prompts/contracts.ts';
+import { snapshot as promptSnapshot } from '../prompts/fixture.ts';
 import { emptyEpisodeDetails, MAX_DRAMA_EPISODES } from '../../src/drama/script-contracts.ts';
 import {
   episodeDraft,
@@ -141,7 +145,7 @@ it('runs confirm, ordered structure edits, publish/reopen, resplit/regenerate an
   });
   let structure = await json<ActiveStructure>(await call(`${path}/structure`));
   const [one, two, three] = structure.data.items;
-  expect(structure.data).toMatchObject({ schema: 'mio.drama.structure.v2', ...scriptBlueprint });
+  expect(structure.data).toMatchObject({ schema: 'mio.drama.structure.v1', ...scriptBlueprint });
   expect(one).toMatchObject({
     keyPlotPoints: ['沿途查证', '发现线索1'],
     summary: '沿途查证、发现线索1',
@@ -248,7 +252,7 @@ it('runs confirm, ordered structure edits, publish/reopen, resplit/regenerate an
   );
   expect(await task(p.id, resplit.id)).toMatchObject({
     state: 'succeeded',
-    templateVersion: 'drama.script_resplit@v2',
+    templateVersion: 'drama.script_resplit@v1',
     settledRevision: 7,
   });
   expect(f.modelRequests.slice(resplitBefore).map(({ body }) => body.temperature)).toEqual([
@@ -273,7 +277,7 @@ it('runs confirm, ordered structure edits, publish/reopen, resplit/regenerate an
   );
   expect(await task(p.id, regenerated.id)).toMatchObject({
     state: 'succeeded',
-    templateVersion: 'drama.episode_regenerate@v2',
+    templateVersion: 'drama.episode_regenerate@v1',
     settledRevision: 8,
   });
   expect(f.modelRequests.slice(regenerateBefore).map(({ body }) => body.temperature)).toEqual([
@@ -383,7 +387,7 @@ it('uses only 1+1 repair, freezes request identity and settles concurrent edits 
   }
   expect(await task(q.id, pending.id)).toMatchObject({
     state: 'conflicted',
-    output: { schema: 'mio.drama.structure.v2' },
+    output: { schema: 'mio.drama.structure.v1' },
     settledRevision: null,
   });
   expect(await json(await call(`${base(q.id)}/script`))).toMatchObject({
@@ -634,6 +638,62 @@ it('stops Stage 3 after a failed repair and leaves no partial structure', async 
   });
 });
 
+it('propagates an observation exception even when another episode already failed', async () => {
+  const snapshot = promptSnapshot('openai-chat', { contextWindow: 32768 });
+  const { apiKey, ...frozen } = snapshot;
+  const queued: TaskRow = {
+    id: randomUUID(),
+    requestId: randomUUID(),
+    ownerId: f.owner.userId,
+    projectId: randomUUID(),
+    baseRevision: 3,
+    itemId: null,
+    state: 'running',
+    modelRef: snapshot.modelRef,
+    templateVersion: 'drama.script_resplit@v1',
+    snapshot: frozen,
+    output: null,
+    observations: [],
+    errorCode: null,
+    settledRevision: null,
+    action: 'script_resplit',
+    input: {
+      text: '阿青离开山城寻找信物。',
+      project: '山城',
+      previousItems: [],
+      episodeCount: 2,
+      episodeDurationSeconds: null,
+      instruction: '',
+      blueprint: scriptBlueprint,
+    },
+  };
+  const failure = new Error('observation write unexpectedly threw');
+  const observation = { finish: 'stop' };
+  const callModel = vi
+    .fn<PromptModelCaller>()
+    .mockResolvedValueOnce({
+      status: 'succeeded',
+      text: JSON.stringify(episodeOutlines(2)),
+      observation,
+    })
+    .mockResolvedValueOnce({ status: 'failed', error: 'MODEL_UPSTREAM_ERROR' })
+    .mockImplementationOnce(async ({ observe }) => {
+      await observe(observation);
+      return { status: 'succeeded', text: JSON.stringify(episodeDraft(2)), observation };
+    });
+  const runtime = createPromptRuntime({ callModel, recordVerification: vi.fn() });
+  const observe = vi.fn(async () => {
+    throw failure;
+  });
+  await expect(executeScriptTask(queued, { ...frozen, apiKey }, runtime, observe)).rejects.toBe(
+    failure,
+  );
+  expect(callModel).toHaveBeenCalledTimes(3);
+  expect(callModel.mock.calls[1]?.[0].input.prompt).toContain('"episodeNumber":1,');
+  expect(callModel.mock.calls[2]?.[0].input.prompt).toContain('"episodeNumber":2,');
+  expect(observe).toHaveBeenCalledExactlyOnceWith(observation);
+});
+
 it('recovers running work as unknown without dispatch and serializes two competing runners', async () => {
   const p = await project();
   const round = vi.spyOn(DramaTaskRunner.prototype, 'round').mockResolvedValue();
@@ -698,6 +758,45 @@ it('recovers running work as unknown without dispatch and serializes two competi
   }
   expect((await task(q.id, pending.id)).state).toBe('succeeded');
   expect(f.modelRequests.length - before).toBe(5);
+});
+
+it('replays a structure add using the same defaults from the HTTP boundary', async () => {
+  const p = await project();
+  await confirm(p.id, 2, 1);
+  const path = `${base(p.id)}/script/structure`;
+  const item = { itemId: randomUUID(), title: '新增分集', summary: '', text: '' };
+  const input = {
+    requestId: randomUUID(),
+    baseRevision: 3,
+    operations: [{ op: 'add', index: 1, item }],
+  };
+  const added = await json(await call(path, input, 'PATCH'));
+  const fullItem = { ...item, ...emptyEpisodeDetails };
+  expect(added).toMatchObject({
+    revision: 4,
+    structure: { items: [expect.anything(), fullItem] },
+  });
+  expect(
+    await json(
+      await call(
+        path,
+        { ...input, operations: [{ ...input.operations[0], item: fullItem }] },
+        'PATCH',
+      ),
+    ),
+  ).toEqual(added);
+  await error(
+    await call(
+      path,
+      {
+        ...input,
+        operations: [{ ...input.operations[0], item: { ...fullItem, characters: ['阿青'] } }],
+      },
+      'PATCH',
+    ),
+    409,
+    'REQUEST_CONFLICT',
+  );
 });
 
 it('clears stale draft structure after manual text/restore while retaining the published snapshot and copied structure', async () => {
@@ -1094,15 +1193,31 @@ it('keeps dialogue context bytes and published numbering while projecting out sc
   const conversationId = randomUUID(),
     first = randomUUID(),
     second = randomUUID();
-  const story = {
-    schema: 'mio.drama.structure.v1' as const,
-    worldbuilding: '山城',
-    scriptDesign: '开场设计',
+  const story: ScriptStructure = {
+    schema: 'mio.drama.structure.v1',
+    scriptDesign: {
+      storySynopsis: '开场设计',
+      storyBackground: '城里封锁',
+      worldSetting: '山城',
+      coreConflict: '争夺钥匙',
+    },
     items: [
-      { itemId: first, title: '甲', summary: '先发生', text: '私有正文甲'.repeat(12_000) },
-      { itemId: second, title: '乙', summary: '再发生', text: '私有正文乙'.repeat(12_000) },
+      {
+        ...emptyEpisodeDetails,
+        itemId: first,
+        title: '甲',
+        summary: '先发生',
+        text: '私有正文甲'.repeat(12_000),
+      },
+      {
+        ...emptyEpisodeDetails,
+        itemId: second,
+        title: '乙',
+        summary: '再发生',
+        text: '私有正文乙'.repeat(12_000),
+      },
     ],
-    subjects: [{ kind: 'prop', name: '钥匙', description: '铜制' }],
+    subjects: [{ kind: 'prop', name: '钥匙', description: '铜制', displayRole: '' }],
   };
   await f.pool.query(
     'UPDATE mio_drama_script_workspaces SET conversation_id=$2 WHERE project_id=$1',
@@ -1129,8 +1244,8 @@ it('keeps dialogue context bytes and published numbering while projecting out sc
   const summary = (episodeNumbers: readonly number[]) =>
     [
       '故事梗概：开场设计',
-      '故事背景：',
-      '核心冲突：',
+      '故事背景：城里封锁',
+      '核心冲突：争夺钥匙',
       ...story.items.map(
         ({ title, summary }, index) => `第${episodeNumbers[index]}集：${title}\n${summary}`,
       ),
@@ -1154,124 +1269,11 @@ it('keeps dialogue context bytes and published numbering while projecting out sc
     },
   });
 
-  const revision = (
-    await f.pool.query<{ id: string }>(
-      `INSERT INTO mio_drama_script_revisions (owner_id,project_id,revision,source,text,stage,structure)
-     VALUES ($1,$2,7,'confirm','旧正文','structured',$3) RETURNING id`,
-      [ownerId, p.id, JSON.stringify(story)],
-    )
-  ).rows[0]!.id;
-  const taskId = (
-    await f.pool.query<{ id: string }>(
-      `INSERT INTO mio_drama_tasks(owner_id,project_id,request_id,base_revision,action,state,model_ref,template_version,snapshot,credential_snapshot,input,output)
-     VALUES ($1,$2,$3,1,'script_confirm','succeeded','fixture','drama.script_confirm@v1','{}','{}','[]',$4) RETURNING id`,
-      [ownerId, p.id, randomUUID(), JSON.stringify(story)],
-    )
-  ).rows[0]!.id;
-  const path = `${base(p.id)}/script`;
-  const v2Story = {
-    schema: 'mio.drama.structure.v2',
-    scriptDesign: {
-      storySynopsis: '开场设计',
-      storyBackground: '',
-      worldSetting: '山城',
-      coreConflict: '',
-    },
-    items: story.items.map((item) => ({ ...item, ...emptyEpisodeDetails })),
-    subjects: [{ ...story.subjects[0], displayRole: '' }],
-  };
-  expect(await json(await call(path))).toMatchObject({
-    structure: { data: v2Story, publishedData: v2Story },
-  });
-  expect(await json(await call(`${path}/structure`))).toMatchObject({
-    data: v2Story,
-    publishedData: v2Story,
-  });
-  expect(await json(await call(`${path}/revisions/${revision}`))).toMatchObject({
-    structure: v2Story,
-  });
-  expect(await task(p.id, taskId)).toMatchObject({ output: v2Story });
-  expect(
-    (
-      await f.pool.query(
-        "SELECT data->>'schema' AS schema FROM mio_drama_structures WHERE project_id=$1",
-        [p.id],
-      )
-    ).rows,
-  ).toEqual([{ schema: 'mio.drama.structure.v1' }]);
-
-  const addition = {
-    op: 'add',
-    index: 2,
-    item: { itemId: randomUUID(), title: '旧手工增集', summary: '', text: '' },
-  };
-  const oldPatch = { requestId: randomUUID(), baseRevision: 1, operations: [addition] };
-  await f.pool.query(
-    `INSERT INTO mio_drama_requests(owner_id,scope,request_id,input,response) VALUES ($1,$2,$3,$4,$5)`,
-    [
-      ownerId,
-      `structure:${p.id}`,
-      oldPatch.requestId,
-      JSON.stringify(oldPatch),
-      JSON.stringify({
-        stage: 'structured',
-        text: '旧正文',
-        revision: 2,
-        conversationId,
-        structure: story,
-      }),
-    ],
-  );
-  expect(await json(await call(`${path}/structure`, oldPatch, 'PATCH'))).toMatchObject({
-    structure: v2Story,
-  });
-  const explicitDefaults = { ...addition, item: { ...addition.item, ...emptyEpisodeDetails } };
-  expect(
-    await json(
-      await call(`${path}/structure`, { ...oldPatch, operations: [explicitDefaults] }, 'PATCH'),
-    ),
-  ).toMatchObject({
-    structure: v2Story,
-    revision: 2,
-  });
-  await error(
-    await call(
-      `${path}/structure`,
-      {
-        ...oldPatch,
-        operations: [
-          { ...explicitDefaults, item: { ...explicitDefaults.item, characters: ['阿青'] } },
-        ],
-      },
-      'PATCH',
-    ),
-    409,
-    'REQUEST_CONFLICT',
-  );
-
   await f.pool.query('UPDATE mio_drama_structures SET published_data=$2 WHERE project_id=$1', [
     p.id,
     JSON.stringify({ ...story, items: [...story.items].reverse() }),
   ]);
   expect((await resolve())?.snapshot.scriptSummary).toBe(summary([1, 2]));
-  await json(
-    await call(`${path}/restore`, {
-      requestId: randomUUID(),
-      baseRevision: 2,
-      revisionId: revision,
-    }),
-    201,
-  );
-  expect(await json(await call(`${path}/structure`))).toMatchObject({ data: v2Story });
-  expect(
-    (
-      await f.pool.query(
-        "SELECT data->>'schema' AS schema FROM mio_drama_structures WHERE project_id=$1",
-        [p.id],
-      )
-    ).rows,
-  ).toEqual([{ schema: 'mio.drama.structure.v2' }]);
-
   await f.pool.query(
     'UPDATE mio_drama_structures SET data=NULL,published_data=NULL WHERE project_id=$1',
     [p.id],
@@ -1283,6 +1285,7 @@ it('keeps dialogue context bytes and published numbering while projecting out sc
 
 it.each([
   ['## 第1集：起程\n旧正文\n\n## 第2集：到站\n旧续集  \n', '## 第4集：归来\n续写', true],
+  ['## 第1集：起程\n旧正文\n\n## 第2集：到站\n旧续集  \n', '\n\n## 第3集：归来\n续写', true],
   ['## 第1集：起程\n旧正文', '## 第1集：改写\n新正文', false],
   ['## 第1集：起程\n旧正文\n\n## 第3集：跳集\n旧续集', '## 第4集：归来\n续写', false],
   ['## 第1集：起程\n旧正文', '这里先讨论\n## 第2集：到站\n新正文', false],
@@ -1311,7 +1314,10 @@ it.each([
       .toBe('completed');
     const adoption = { requestId: randomUUID(), baseRevision: 3, conversationId, turnRequestId };
     const accepted = await json<WorkspaceRow>(await call(path + '/adoptions', adoption), 201);
-    expect(accepted).toMatchObject({ text: append ? draft + '\n\n' + reply : reply, revision: 4 });
+    expect(accepted).toMatchObject({
+      text: append ? draft.trimEnd() + '\n\n' + reply.trimStart() : reply,
+      revision: 4,
+    });
     expect(await json(await call(path + '/adoptions', adoption), 201)).toEqual(accepted);
   },
 );
@@ -1338,8 +1344,7 @@ it('rejects a continuation whose combined UTF-8 text exceeds 256 KiB', async () 
     )
     .toBe('completed');
   const headline = '## 第1集：起程\n';
-  const text =
-    headline + 'a'.repeat(256 * 1024 - Buffer.byteLength(headline) - 100) + ' '.repeat(100);
+  const text = headline + 'a'.repeat(256 * 1024 - Buffer.byteLength(headline));
   await json(await call(path + '/text', { requestId: randomUUID(), baseRevision: 3, text }, 'PUT'));
   const revisions = await json(await call(path + '/revisions'));
   await error(

@@ -23,7 +23,7 @@ type Requirement = {
   readonly shotNumber?: number;
 };
 
-const assign = '(?:[：:=]+|改成|改为|调整为|设置为|设为|使用|采用|为)';
+const assign = '(?:[：:=]+|改成|改为|调整为|设置为|设为|使用|采用|用|为)';
 const range = '[-－—–~～至到]';
 const minimum = '至少|不少于|不低于|最少|不得少于';
 const maximum = '不超过|最多|至多|不多于|不能超过|不得超过';
@@ -170,7 +170,7 @@ function parameterValue(field: Parameter, raw: string): string {
   return Object.entries(aliases[field]).find(([key]) => single.includes(key))?.[1] ?? raw;
 }
 
-export function readStoryboardRequirements(instruction: string, rework = false) {
+export function readStoryboardRequirements(instruction: string) {
   const length = durationBounds(instruction, eachDuration);
   const total = durationBounds(instruction, fullDuration);
   const count: Bounds = {};
@@ -183,7 +183,7 @@ export function readStoryboardRequirements(instruction: string, rework = false) 
   let numbered: string | undefined;
   for (const [, target, label, value] of instruction.matchAll(scopedAssignment)) {
     if (label === undefined || value === undefined) {
-      numbered = rework ? target : undefined;
+      numbered = target;
       continue;
     }
     const scope = numbered === undefined ? {} : { shotNumber: Number(numbered) };
@@ -224,9 +224,12 @@ export function shotRequirementIssue(
   shot: CameraFields,
   requirements: StoryboardRequirements,
   path: readonly (string | number)[],
-  shotNumber: number,
+  shotNumber?: number,
 ): ValidationIssue | undefined {
-  const local = requirements.assignments.filter(({ shotNumber: target }) => target === shotNumber);
+  const local =
+    shotNumber === undefined
+      ? []
+      : requirements.assignments.filter(({ shotNumber: target }) => target === shotNumber);
   const pinned =
     local.find(({ field, value }) => shot[field] !== value) ??
     requirements.assignments.find(

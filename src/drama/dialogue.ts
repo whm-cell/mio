@@ -87,12 +87,13 @@ const firstEpisodeHeading = /^## 第([1-9]\d*)集(?=[ \t：:—\r\n-]|$)/u;
 const allEpisodeHeadings = new RegExp(firstEpisodeHeading.source, 'gmu');
 
 function adoptedText(previous: string, incoming: string): string {
-  const next = firstEpisodeHeading.exec(incoming);
+  const trimmed = incoming.trimStart();
+  const next = firstEpisodeHeading.exec(trimmed);
   if (next === null) return incoming;
   let count = 0;
   for (const heading of previous.matchAll(allEpisodeHeadings))
     if (Number(heading[1]) !== ++count) return incoming;
-  return count > 0 && Number(next[1]) > count ? `${previous}\n\n${incoming}` : incoming;
+  return count > 0 && Number(next[1]) > count ? `${previous.trimEnd()}\n\n${trimmed}` : incoming;
 }
 
 async function dialogueSnapshot(

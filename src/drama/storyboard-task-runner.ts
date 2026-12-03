@@ -12,6 +12,7 @@ import {
 } from './storyboard-spec.ts';
 import {
   readStoryboardRequirements,
+  shotRequirementIssue,
   STORYBOARD_REQUIREMENTS_UNMET,
 } from './storyboard-spec-requirements.ts';
 import { STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST } from './storyboard-task-contracts.ts';
@@ -114,10 +115,7 @@ async function runPlan(
   store: DramaTaskStore,
   apiKey: string,
 ): Promise<TaskFailure | { readonly state: 'succeeded'; readonly output: StoryboardTaskOutput }> {
-  const requirements = readStoryboardRequirements(
-    task.input.instruction,
-    task.action === 'storyboard_rework',
-  );
+  const requirements = readStoryboardRequirements(task.input.instruction);
   if (task.action === 'storyboard_generate') {
     const result = await runChunks(
       client,
@@ -130,7 +128,15 @@ async function runPlan(
     );
     if (result.state !== 'succeeded') return result;
     const shots = result.output.flat().map((shot, index) => ({ ...shot, shotNumber: index + 1 }));
-    if (task.input.chunks.length > 1 && generationTotalsIssue(requirements, shots) !== undefined)
+    if (
+      task.input.chunks.length > 1 &&
+      (generationTotalsIssue(requirements, shots) !== undefined ||
+        shots.some(
+          (shot, index) =>
+            shotRequirementIssue(shot, requirements, ['shots', index], shot.shotNumber) !==
+            undefined,
+        ))
+    )
       return { state: 'failed', error: STORYBOARD_REQUIREMENTS_UNMET };
     return { state: 'succeeded', output: { shots } };
   }

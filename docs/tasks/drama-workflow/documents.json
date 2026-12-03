@@ -22,9 +22,9 @@
       "path": "docs/tasks/drama-workflow/changes/drama-admin-concurrency-setting/change.md"
     },
     {
-      "identity": "docs/tasks/drama-workflow/changes/drama-script-structure-v2/change.md",
+      "identity": "docs/tasks/drama-workflow/changes/drama-script-structure-parity/change.md",
       "kind": "change",
-      "path": "docs/tasks/drama-workflow/changes/drama-script-structure-v2/change.md"
+      "path": "docs/tasks/drama-workflow/changes/drama-script-structure-parity/change.md"
     },
     {
       "identity": "docs/tasks/drama-workflow/changes/drama-subject-prompt-parity/change.md",

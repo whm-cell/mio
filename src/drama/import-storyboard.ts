@@ -50,7 +50,7 @@ function buildStructure(
     (item) => existingIds.has(item.itemId) && !replaced.has(item.itemId),
   );
   const structure: ScriptStructure = {
-    schema: 'mio.drama.structure.v2',
+    schema: 'mio.drama.structure.v1',
     scriptDesign: previous?.scriptDesign ?? emptyScriptDesign,
     subjects: previous?.subjects ?? [],
     items: [

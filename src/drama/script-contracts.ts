@@ -55,7 +55,7 @@ export interface ScriptBlueprint {
 }
 
 export interface ScriptStructure extends ScriptBlueprint {
-  readonly schema: 'mio.drama.structure.v2';
+  readonly schema: 'mio.drama.structure.v1';
   readonly items: readonly StructureItem[];
 }
 export function structureFitsBudget(value: ScriptStructure): boolean {

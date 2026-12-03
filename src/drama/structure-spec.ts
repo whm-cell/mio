@@ -79,7 +79,7 @@ export const structureBlueprintSpec = scriptSpec<
   { readonly sharedContext: string },
   ScriptBlueprint
 >(
-  'drama.script_confirm@v2',
+  'drama.script_confirm@v1',
   0.2,
   ({ sharedContext }) => ({
     system: scriptBlueprintSystem,
@@ -121,7 +121,7 @@ export const structureEpisodeContentSpec = scriptSpec<StructureEpisodeContentInp
 );
 
 export const episodeRegenerateSpec = scriptSpec<EpisodeRegenerateInput, EpisodeDraft>(
-  'drama.episode_regenerate@v2',
+  'drama.episode_regenerate@v1',
   0.7,
   ({ sharedContext, outline, instruction }) => ({
     system: episodeRegenerateSystem,

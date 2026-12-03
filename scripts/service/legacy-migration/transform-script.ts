@@ -33,7 +33,7 @@ function normalizedStructure(shape: LegacyStructure | null, anchor: string): Str
   if (shape === null) return null;
   unique(shape.items, (item) => item.itemId, anchor);
   return {
-    schema: 'mio.drama.structure.v2',
+    schema: 'mio.drama.structure.v1',
     scriptDesign: {
       ...emptyScriptDesign,
       storySynopsis: shape.scriptDesign,
@@ -49,7 +49,7 @@ function normalizedStructure(shape: LegacyStructure | null, anchor: string): Str
 }
 function asStructure(episodes: readonly Episode[]): NonNullable<Structure> {
   return {
-    schema: 'mio.drama.structure.v2',
+    schema: 'mio.drama.structure.v1',
     scriptDesign: emptyScriptDesign,
     subjects: [],
     items: episodes.map((episode) => ({

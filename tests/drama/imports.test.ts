@@ -290,8 +290,19 @@ it('writes published structure, matched episodes and ordered versioned shots ato
   expect(structure).toMatchObject({
     publishedRevision: 2,
     publishedData: {
+      schema: 'mio.drama.structure.v1',
+      scriptDesign: { storySynopsis: '', storyBackground: '', worldSetting: '', coreConflict: '' },
+      subjects: [],
       items: [
-        { title: '相遇', text: '前镜\n小雨：到了\n\n后镜\n小雨：到了' },
+        {
+          title: '相遇',
+          text: '前镜\n小雨：到了\n\n后镜\n小雨：到了',
+          keyPlotPoints: [],
+          characters: [],
+          scenes: [],
+          props: [],
+          cliffhanger: '',
+        },
         { title: '序章', text: '小雨站在路口\n小雨：到了' },
       ],
     },

@@ -366,11 +366,11 @@ export function createDshConversationEngine(
     async history(id, afterSeq, limit, signal, projectDrafts) {
       const { events } = await ctx.mioKernel.history(id, signal);
       const items: HistoryItem[] = [];
-      const drafts = scriptDraftHistory(events, projectDrafts);
+      const drafts = projectDrafts ? scriptDraftHistory(events) : undefined;
       for (const [index, event] of events.entries()) {
         if (index > 0 && index % 128 === 0) await yieldToIO(undefined, { signal });
         signal?.throwIfAborted();
-        if (event.seq <= afterSeq || drafts.hidden.has(event.seq)) continue;
+        if (event.seq <= afterSeq || drafts?.hidden.has(event.seq)) continue;
         if (event.type === 'user/message' && event.data.source.kind === 'user') {
           const text = event.data.content
             .flatMap((block) => (block.type === 'text' ? [block.text] : []))
@@ -391,7 +391,7 @@ export function createDshConversationEngine(
         }
         if (event.type === 'assistant/message') {
           const text =
-            drafts.text.get(event.seq) ??
+            drafts?.text.get(event.seq) ??
             event.data.message.content
               .flatMap((block) => (block.type === 'text' ? [block.text] : []))
               .join('');
@@ -424,7 +424,7 @@ export function createDshConversationEngine(
         if (event.type === 'turn/end') {
           const reason = event.data.reason;
           const truncated = reason.kind === outputTruncation.reason;
-          const status = drafts.incomplete.has(event.seq)
+          const status = drafts?.incomplete.has(event.seq)
             ? 'failed'
             : reason.kind === 'completed' || truncated
               ? 'completed'

@@ -18,6 +18,7 @@ interface DialogueTurn {
   readonly appendCount: number | null;
   readonly acceptsTeaser: boolean;
   readonly sceneEstimates: boolean;
+  readonly estimateCalibration: boolean;
 }
 
 function sectionNumber(raw: string): number {
@@ -77,6 +78,15 @@ const episodeDuration = '(?:单集时长[：: ]*|(?:每|单)集(?:约|大约|控
 const durationAmount = '(' + serial + ')\\s*(秒|分钟)';
 const rewriteDuration = new RegExp('^' + episodeDuration + durationAmount + '$', 'u');
 const requestedDuration = new RegExp('(?:' + episodeDuration + '|只写\\s*)' + durationAmount, 'u');
+const clockRange = /\b(\d{1,2}:\d{2}(?::\d{2})?)\s*[-–—~～至到]\s*(\d{1,2}:\d{2}(?::\d{2})?)\b/u;
+const individuallyTimed = new RegExp(
+  '(?:第\\s*' +
+    serial +
+    '\\s*场|每场|各场|开场|首场|尾场|最后一场)' +
+    '[^。！？；，、,;\\r\\n]{0,12}?' +
+    durationAmount,
+  'u',
+);
 const discussion =
   /[？?]|讨论|聊聊|点评|评价|分析|(?:先|只|仅).{0,10}(?:大纲|提纲)|提建议|给(?:点|些|我)?建议|意见|你觉得|怎么看|怎么(?:改|写)|如何(?:改|写)|怎么样|为什么|是否(?:需要|应该)|\b(?:discuss|feedback|suggestions|what if|how (?:could|should))\b/iu;
 const negation =
@@ -172,6 +182,7 @@ export function readDialogueTurn(
   const text = userText.slice(header?.[0].length ?? 0).trim();
   const scope = inferScope(text, hasDraft);
   let { episodeCount, episodeDurationSeconds } = previous;
+  let explicitDuration = false;
   for (const setting of header?.[1]?.split('；') ?? []) {
     const [label, value] = setting.split('：');
     if (!value) continue;
@@ -180,7 +191,10 @@ export function readDialogueTurn(
       if (count !== undefined) episodeCount = count;
     } else if (label === '单集时长') {
       const duration = settingValue(value, '秒', 3600);
-      if (duration !== undefined) episodeDurationSeconds = duration;
+      if (duration !== undefined) {
+        episodeDurationSeconds = duration;
+        explicitDuration = duration !== null;
+      }
     }
   }
   const count = new RegExp('(?:共|成|续写|新增|追加|再写|写)\\s*(' + serial + ')\\s*集', 'u').exec(
@@ -200,13 +214,23 @@ export function readDialogueTurn(
   const duration = requestedDuration.exec(text);
   if (duration) {
     const seconds = sectionNumber(duration[1]!) * (duration[2] === '分钟' ? 60 : 1);
-    if (seconds > 0 && seconds <= 3600) episodeDurationSeconds = seconds;
+    if (seconds > 0 && seconds <= 3600) {
+      episodeDurationSeconds = seconds;
+      explicitDuration = true;
+    }
   }
   return {
     scope,
     settings: { episodeCount, episodeDurationSeconds },
     appendCount: specifiedCount ?? (/下一集|新一集|新的一集/u.test(text) ? 1 : null),
     acceptsTeaser: explicitPartial.test(text),
+    estimateCalibration:
+      explicitDuration &&
+      !clockRange.test(text) &&
+      !individuallyTimed.test(text) &&
+      !/\b(?:each scene|scene [0-9]+)[^.;,]{0,24}?[0-9]+\s*(?:seconds?|minutes?|s|m)\b/iu.test(
+        text,
+      ),
     sceneEstimates:
       /(?:分场|各场|每场|场次).{0,18}(?:秒|时长|用时|时间码)|(?:标注|标明|写出|注明).{0,18}(?:各场|每场|分场|场次)|(?:scene durations|duration (?:for|of) each scene|timecode for each scene)/iu.test(
         text,
@@ -367,26 +391,97 @@ export function applyDialogueTurn(previous: string, incoming: string, turn: Dial
 
 export type DialogueDraftIssue = 'NARRATION_FORMAT_INVALID' | 'SCENE_DURATION_MISMATCH';
 
+export interface EstimateAdjustment {
+  readonly targetSeconds: number;
+  readonly originalEpisodeSeconds: readonly number[];
+}
+
+type DialogueDelivery =
+  | { readonly draftIssue: DialogueDraftIssue }
+  | { readonly text: string; readonly estimateAdjustment?: EstimateAdjustment };
+
 const narrationLine = /^\s*(?:\*\*)?(?:旁白|Narration)(?:\*\*)?\s*[：:]\s*([^\r\n]+)/imu;
 const visualLine = /^\s*(?:\*\*)?(?:画面|Visual)(?:\*\*)?\s*[：:]\s*([^\r\n]+)/imu;
 const sceneEstimate =
-  /(?:^|[ \t（(])(?:约|预计|≈|~)?[ \t]*(\d{1,4})[ \t]*(?:秒|s(?:ec(?:onds?)?)?)(?:[ \t]*[)）])?[ \t]*$/iu;
+  /(?:^|[ \t（(])(?:约|预计|≈|~)?[ \t]*(\d{1,4})[ \t]*(?:秒|s(?:ec(?:onds?)?)?)(?:[ \t]*[)）])?[ \t]*$/diu;
+const MIN_CALIBRATED_SCENE_SECONDS = 2;
 
 function hasSceneLabel(scene: string, label: RegExp): boolean {
   const text = label.exec(scene)?.[1]?.trim();
   return text !== undefined && !/^(?:无|none|n\/a)$/iu.test(text) && hasBody(text);
 }
 
-/** Confirm only newly delivered whole episodes. Existing scene edits keep their scope. */
-export function validateDialogueDelivery(
+function sceneSeconds(heading: string, offset: number) {
+  const match = sceneEstimate.exec(heading.trimEnd());
+  const range = match?.indices?.[1];
+  return range === undefined
+    ? null
+    : {
+        seconds: Number(match![1]),
+        start: offset + range[0],
+        end: offset + range[1],
+      };
+}
+
+function timecodeSeconds(clock: string) {
+  const parts = clock.split(':').map(Number);
+  if (parts.slice(1).some((part) => part >= 60)) return NaN;
+  return parts.reduce((seconds, part) => seconds * 60 + part, 0);
+}
+
+function timecodesMatch(
+  ranges: readonly (RegExpExecArray | null)[],
+  estimates: readonly ReturnType<typeof sceneSeconds>[],
+  target: number,
+) {
+  let start: number | undefined;
+  let previous: number | undefined;
+  for (const [index, range] of ranges.entries()) {
+    if (!range) return false;
+    const from = timecodeSeconds(range[1]!);
+    const to = timecodeSeconds(range[2]!);
+    const estimate = estimates[index];
+    if (
+      !Number.isFinite(from) ||
+      !Number.isFinite(to) ||
+      to <= from ||
+      (previous !== undefined && from !== previous) ||
+      (estimate && estimate.seconds !== to - from)
+    )
+      return false;
+    start ??= from;
+    previous = to;
+  }
+  return start !== undefined && previous! - start === target;
+}
+
+function calibratedSeconds(values: readonly number[], total: number, target: number) {
+  const scaled = values.map((seconds, index) => ({
+    index,
+    seconds: Math.floor((seconds * target) / total),
+    remainder: (seconds * target) % total,
+  }));
+  const extra = target - scaled.reduce((sum, scene) => sum + scene.seconds, 0);
+  const order = [...scaled].sort((a, b) => b.remainder - a.remainder || a.index - b.index);
+  for (const scene of order.slice(0, extra)) scene.seconds++;
+  const seconds = scaled.map((scene) => scene.seconds);
+  return seconds.every((value) => value >= MIN_CALIBRATED_SCENE_SECONDS) ? seconds : null;
+}
+
+/** Read and, where only the total is fixed, proportionally calibrate new scene estimates. */
+export function prepareDialogueDelivery(
   text: string,
   turn: DialogueTurn,
   mode: CreationMode,
-): DialogueDraftIssue | undefined {
-  if (!['draft', 'rewrite', 'append'].includes(turn.scope.kind)) return;
+): DialogueDelivery {
+  if (!['draft', 'rewrite', 'append'].includes(turn.scope.kind)) return { text };
   const target = turn.settings.episodeDurationSeconds;
+  const originalEpisodeSeconds: number[] = [];
+  const edits: { start: number; end: number; seconds: number }[] = [];
   for (const episode of sections(text, '集')) {
-    const source = body(text, episode);
+    const rawBody = text.slice(episode.bodyStart, episode.end);
+    const source = rawBody.trimStart();
+    const offset = episode.bodyStart + rawBody.length - source.length;
     const scenes = sections(source, '场');
     if (
       mode === 'narration' &&
@@ -396,20 +491,57 @@ export function validateDialogueDelivery(
           return !hasSceneLabel(content, narrationLine) || !hasSceneLabel(content, visualLine);
         }))
     )
-      return 'NARRATION_FORMAT_INVALID';
+      return { draftIssue: 'NARRATION_FORMAT_INVALID' };
     if (target === null) continue;
-    const estimates = scenes.map(({ title }) => {
-      const seconds = sceneEstimate.exec(title)?.[1];
-      return seconds === undefined ? null : Number(seconds);
+    const estimates = scenes.map(({ start, bodyStart }) =>
+      sceneSeconds(source.slice(start, bodyStart), offset + start),
+    );
+    const ranges = scenes.map(({ start, bodyStart, end }) => {
+      const firstLine = source.slice(bodyStart, end).trimStart().split(/\r?\n/u, 1)[0]!;
+      return (
+        clockRange.exec(source.slice(start, bodyStart)) ??
+        (/^(?:[（(]|时间码[:： ]|Timecode[: ]|\d)/iu.test(firstLine)
+          ? clockRange.exec(firstLine)
+          : null)
+      );
     });
+    if (ranges.some(Boolean)) {
+      if (!timecodesMatch(ranges, estimates, target))
+        return { draftIssue: 'SCENE_DURATION_MISMATCH' };
+      continue;
+    }
+    if (!turn.sceneEstimates && estimates.every((estimate) => estimate === null)) continue;
+    if (!estimates.length || estimates.some((estimate) => !estimate || estimate.seconds < 1))
+      return { draftIssue: 'SCENE_DURATION_MISMATCH' };
+    const readings = estimates.filter((estimate) => estimate !== null);
+    const values = readings.map(({ seconds }) => seconds);
+    const total = values.reduce((sum, seconds) => sum + seconds, 0);
+    if (total === target) continue;
     if (
-      (turn.sceneEstimates || estimates.some((seconds) => seconds !== null)) &&
-      (!estimates.length ||
-        estimates.some((seconds) => seconds === null || seconds === 0) ||
-        estimates.reduce<number>((total, seconds) => total + (seconds ?? 0), 0) !== target)
+      !turn.estimateCalibration ||
+      clockRange.test(source) ||
+      values.some((seconds) => seconds < MIN_CALIBRATED_SCENE_SECONDS)
     )
-      return 'SCENE_DURATION_MISMATCH';
+      return { draftIssue: 'SCENE_DURATION_MISMATCH' };
+    const calibrated = calibratedSeconds(values, total, target);
+    if (!calibrated) return { draftIssue: 'SCENE_DURATION_MISMATCH' };
+    originalEpisodeSeconds.push(total);
+    edits.push(
+      ...readings.map((estimate, index) => ({ ...estimate, seconds: calibrated[index]! })),
+    );
   }
+  if (target === null || !edits.length) return { text };
+  let start = 0;
+  const chunks: string[] = [];
+  for (const edit of edits) {
+    chunks.push(text.slice(start, edit.start), String(edit.seconds));
+    start = edit.end;
+  }
+  chunks.push(text.slice(start));
+  return {
+    text: chunks.join(''),
+    estimateAdjustment: { targetSeconds: target, originalEpisodeSeconds },
+  };
 }
 
 export function dialogueEpisodes(text: string) {

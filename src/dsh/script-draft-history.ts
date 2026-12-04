@@ -31,14 +31,14 @@ interface DraftTrack {
   readonly continuation: DraftTurn[];
 }
 
-function draftTracks(events: readonly SessionEvent[], inputId?: string, projectDrafts?: true) {
-  const origins = new Set(inputId === undefined ? [] : [inputId]);
+function draftOrigins(events: readonly SessionEvent[]) {
+  const origins = new Set<string>();
   let candidate: string | undefined;
   for (const event of events) {
     if (event.type === 'user/message') {
       if (event.data.source.kind === SCRIPT_CONTINUATION_SOURCE)
         origins.add(event.data.source.originMessageId);
-      if (projectDrafts && event.data.source.kind === 'user') candidate = event.data.id;
+      if (event.data.source.kind === 'user') candidate = event.data.id;
     }
     if (candidate && event.type === 'assistant/message' && isAppendSurfaceEvent(event)) {
       if (
@@ -50,6 +50,10 @@ function draftTracks(events: readonly SessionEvent[], inputId?: string, projectD
       candidate = undefined;
     }
   }
+  return origins;
+}
+
+function draftTracks(events: readonly SessionEvent[], origins: ReadonlySet<string>) {
   const tracks = new Map<string, DraftTrack>();
   if (!origins.size) return tracks;
 
@@ -126,7 +130,7 @@ export function readDraftTurn(
   events: readonly SessionEvent[],
   inputMessageId: string,
 ): CompletedTurnText | undefined {
-  const track = draftTracks(events, inputMessageId).get(inputMessageId);
+  const track = draftTracks(events, new Set([inputMessageId])).get(inputMessageId);
   if (!track) return;
   const { original } = track;
   const output = manuscript(track);
@@ -148,11 +152,11 @@ export function readDraftTurn(
 }
 
 /** The raw append log retains all attempts. Public history presents one manuscript. */
-export function scriptDraftHistory(events: readonly SessionEvent[], projectDrafts?: true) {
+export function scriptDraftHistory(events: readonly SessionEvent[]) {
   const hidden = new Set<SessionSeq>();
   const text = new Map<SessionSeq, string>();
   const incomplete = new Set<SessionSeq>();
-  for (const track of draftTracks(events, undefined, projectDrafts).values()) {
+  for (const track of draftTracks(events, draftOrigins(events)).values()) {
     const output = manuscript(track);
     if (!output) continue;
     const { draft, last } = output;

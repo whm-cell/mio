@@ -1788,6 +1788,71 @@ it('keeps the original cutoff and stops before provider continuation when the ow
   expect(await json(await call(path))).toMatchObject({ text, revision: 4 });
 });
 
+it('calibrates all AI scene estimates to the explicit total in the adopted manuscript', async () => {
+  const p = await project('');
+  const path = base(p.id) + '/script';
+  await json(await call(base(p.id), { baseRevision: 1, creationMode: 'narration' }, 'PATCH'));
+  const { conversationId } = await json<{ conversationId: string }>(
+    await call(path + '/dialogue', { modelRef: chat.modelRef }),
+    201,
+  );
+  const prompt = '【目标集数：1集；单集时长：60秒】\n请写一集旁白剧本。请给各场次估时。';
+  const scenes = (times: number[]) =>
+    '## 第1集：回家\n\n' +
+    times
+      .map(
+        (value, i) =>
+          `### 第${i + 1}场：码头（约${value}秒）\n画面：老人撑伞，手里拿着药袋。\n旁白：码头上等船的人慢慢散去。`,
+      )
+      .join('\n\n');
+  const inconsistent = scenes([12, 12, 20, 16, 10]).replace(
+    '码头（约12秒）',
+    '码头 0:00–0:12（约12秒）',
+  );
+  const conflicts = await completedDialogue(
+    path,
+    conversationId,
+    { revision: 3 },
+    prompt,
+    inconsistent,
+  );
+  expect(conflicts).toMatchObject({
+    applied: false,
+    draftIssue: 'SCENE_DURATION_MISMATCH',
+    text: '',
+    revision: 3,
+  });
+  const tooShort = await completedDialogue(
+    path,
+    conversationId,
+    { revision: 3 },
+    prompt,
+    scenes([1, 68, 1]),
+  );
+  expect(tooShort).toMatchObject({
+    applied: false,
+    draftIssue: 'SCENE_DURATION_MISMATCH',
+    text: '',
+    revision: 3,
+  });
+  const corrected = await completedDialogue(
+    path,
+    conversationId,
+    { revision: 3 },
+    prompt,
+    scenes([12, 12, 20, 16, 10]),
+  );
+  const text = scenes([10, 10, 17, 14, 9]);
+  expect(corrected).toMatchObject({
+    applied: true,
+    revision: 4,
+    text,
+    estimateAdjustment: { targetSeconds: 60, originalEpisodeSeconds: [70] },
+    dialogueSettings: { episodeCount: 1, episodeDurationSeconds: 60 },
+  });
+  expect(await json(await call(path))).toMatchObject({ text, revision: 4 });
+}, 20000);
+
 it('accepts a complete one-minute single episode and restores its targets across a fresh script read and confirmation', async () => {
   const p = await project('');
   const path = base(p.id) + '/script';
@@ -1817,7 +1882,7 @@ it('accepts a complete one-minute single episode and restores its targets across
     path,
     conversationId,
     { revision: 3 },
-    prompt,
+    prompt + '第一场固定60秒。',
     reply.replace('约60秒', '约70秒'),
   );
   expect(wrongEstimate).toMatchObject({

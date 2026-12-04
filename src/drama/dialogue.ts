@@ -33,7 +33,8 @@ import {
   dialogueExcerpt,
   readDialogueTurn,
   renderDialogueEpisode,
-  validateDialogueDelivery,
+  prepareDialogueDelivery,
+  type EstimateAdjustment,
   type DialogueDraftIssue,
 } from './script-dialogue-turn.ts';
 
@@ -396,6 +397,7 @@ export class DramaDialogue {
     type Adoption = ScriptWorkspaceRow & {
       applied: boolean;
       draftIssue?: DialogueDraftIssue;
+      estimateAdjustment?: EstimateAdjustment;
     } & Pick<Awaited<ReturnType<DramaConversations['readCompletedTurnText']>>, 'truncation'>;
     const prior = await db.read(async (client) => {
       const existing = await db.replayed<Adoption>(
@@ -459,10 +461,11 @@ export class DramaDialogue {
         if (turn.scope.kind !== 'rewrite' && numbered.some(({ text }) => text === null))
           throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'SCRIPT_TOO_LARGE');
         const previous = numbered.length ? episodeDraft(numbered) : workspace.text;
-        const text = applyDialogueTurn(previous, body.text, turn);
+        const delivery = prepareDialogueDelivery(body.text, turn, project.creationMode);
+        if ('draftIssue' in delivery)
+          return { ...workspace, applied: false, draftIssue: delivery.draftIssue };
+        const text = applyDialogueTurn(previous, delivery.text, turn);
         if (text === null) return { ...workspace, applied: false };
-        const draftIssue = validateDialogueDelivery(body.text, turn, project.creationMode);
-        if (draftIssue) return { ...workspace, applied: false, draftIssue };
         if (
           current &&
           turn.scope.kind !== 'rewrite' &&
@@ -500,7 +503,11 @@ export class DramaDialogue {
           structure: updated,
           dialogueSettings,
         });
-        return { ...saved, applied: true };
+        return {
+          ...saved,
+          applied: true,
+          ...(delivery.estimateAdjustment && { estimateAdjustment: delivery.estimateAdjustment }),
+        };
       }),
     );
   }

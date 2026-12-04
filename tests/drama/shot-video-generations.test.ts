@@ -243,6 +243,68 @@ it('uses only held owner voice samples in a full video and respects the selected
   }
 });
 
+it('freezes frame prompt unset or explicitly empty and keeps manual image and video overrides independent', async () => {
+  const v = await nativeShotVideoFixture(f);
+  try {
+    const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'blue' } })
+      .png()
+      .toBuffer();
+    const frame = await f.uploadOriginal('首帧.png', 'image/png', png, v.owner);
+    const { episode, set, shots } = await scene(v, async () =>
+      [null, '', '自定义首帧词', '将首帧运动交给手工总词'].map((videoFramePrompt, index) =>
+        shotFields(index + 1, {
+          videoPrompt: '普通动态词' + index,
+          creationForm: {
+            ...emptyCreationForm,
+            firstFrameAssetId: frame,
+            videoFramePrompt,
+            ...(index === 3
+              ? { imagePromptOverride: '仅生图词', videoPromptOverride: '保存的视频总词' }
+              : {}),
+          },
+        }),
+      ),
+    );
+    const input = {
+      requestId: randomUUID(),
+      modelRef: v.modelRef,
+      expectedCapabilitiesVersion: v.capabilitiesVersion,
+      parameters: { mode: 'first_frame', durationSeconds: 4, generateAudio: false },
+    };
+    async function generate(path: string, request: object) {
+      const response = await f.api(path + '/video-generations', request, v.owner.cookie);
+      expect(response.status, await response.clone().text()).toBe(202);
+      const pending = (await response.json()) as PublicTask;
+      await vi.waitFor(
+        async () => {
+          await v.advance();
+          expect((await status(v, pending)).state).toBe('succeeded');
+        },
+        { timeout: 8000 },
+      );
+    }
+    await generate(episodePath(episode.id), { ...input, baseRevision: set.revision });
+    const actualPrompts = () =>
+      v.submissions.map(({ content }) => (content as { text: string }[])[0]!.text);
+    expect(actualPrompts()[0]).toContain('普通动态词0');
+    expect(actualPrompts()[1]).not.toContain('普通动态词1');
+    expect(actualPrompts()[2]).toContain('自定义首帧词');
+    expect(actualPrompts()[2]).not.toContain('普通动态词2');
+    expect(actualPrompts()[3]).toBe('保存的视频总词');
+
+    const changed = await f.dramaStore.storyboards.findShot(f.pool, v.actor.userId, shots[3]!.id);
+    await generate(shotPath(changed.id), {
+      ...input,
+      requestId: randomUUID(),
+      baseRevision: changed.revision,
+      promptOverride: '本次的视频总词',
+    });
+    expect(actualPrompts().at(-1)).toBe('本次的视频总词');
+  } finally {
+    await v.close();
+  }
+});
+
 it('compiles dialogue for text-to-video with no synthetic reference audio or private history', async () => {
   const v = await nativeShotVideoFixture(f);
   try {

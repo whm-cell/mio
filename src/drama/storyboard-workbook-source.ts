@@ -1,5 +1,4 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import type { PoolClient } from 'pg';
 import type { AssetLibraryService } from '../asset-library/service.ts';
 import { DramaError } from './contracts.ts';
 import { IMPORT_MAX_BYTES, parseStoryboardWorkbook } from './imports/index.ts';
@@ -13,30 +12,9 @@ import type {
 } from './storyboard-task-contracts.ts';
 
 export type ReadStoryboardWorkbook = AssetLibraryService['readDramaImport'];
-interface WorkbookSource {
+export interface WorkbookSource {
   readonly assetId: string;
   readonly episodeId: string | null;
-}
-
-export async function findStoryboardWorkbook(
-  client: PoolClient,
-  ownerId: string,
-  loaded: StoryboardTaskSnapshot,
-): Promise<WorkbookSource> {
-  const sourceId = loaded.current?.sourceId;
-  if (sourceId === null || sourceId === undefined)
-    throw new DramaError(HTTP_STATUS.CONFLICT, 'STORYBOARD_WORKBOOK_REQUIRED');
-  const {
-    rows: [source],
-  } = await client.query<WorkbookSource>(
-    `SELECT asset_id AS "assetId",episode_id AS "episodeId"
-     FROM mio_drama_script_sources WHERE owner_id=$1 AND project_id=$2 AND id=$3
-     AND kind='xlsx_import' AND (episode_id=$4 OR episode_id IS NULL)`,
-    [ownerId, loaded.project.id, sourceId, loaded.episode.id],
-  );
-  if (source === undefined)
-    throw new DramaError(HTTP_STATUS.CONFLICT, 'STORYBOARD_WORKBOOK_REQUIRED');
-  return source;
 }
 
 function legacyMatch(shot: ShotRow | undefined, row: WorkbookShot): shot is ShotRow {

@@ -731,7 +731,7 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 导演卡的镜头目标、情绪变化和配乐情绪为字符串，缺省为空串。`soundEffects` 为有序数组，元素为非空字符串，缺省为 `[]`。四项一起写入 `mio_drama_shots.director_meta`，数据库默认 `{}` 读取为相同空值。
 
-`dialogues` 为有序 `{speaker,text,subjectId?,voiceRef?,emotion?,speed?}[]`。emotion 为最多 100 字符的情感文本，speed 为 0.5–2.0 的数字，两项可以独立省略。主体提及以 `@[<subjectId>]` 存储，分镜文本、导演卡及对白中的显式提及与项目主体列表一起维护。`creationForm={videoFramePrompt,firstFrameAssetId,lastFrameAssetId,references}`，首尾帧分别为图片 ID 或 null，references 是有序 `{assetId,mediaType:'image'|'audio'|'video',role?}[]`。空字符串、空槽与空列表有效。U1 同事务校验并同步首尾帧和非主体参考资产的持有。所有可恢复版本各自持有保存的媒体。
+`dialogues` 为有序 `{speaker,text,subjectId?,voiceRef?,emotion?,speed?}[]`。emotion 为最多 100 字符的情感文本，speed 为 0.5–2.0 的数字，两项可以独立省略。主体提及以 `@[<subjectId>]` 存储，分镜文本、导演卡及对白中的显式提及与项目主体列表一起维护。`creationForm={videoFramePrompt,imagePromptOverride?,videoPromptOverride?,firstFrameAssetId,lastFrameAssetId,references}`，首尾帧分别为图片 ID 或 null，references 是有序 `{assetId,mediaType:'image'|'audio'|'video',role?}[]`。两类手工总词可独立编辑，传 null 清除。首尾帧专用词用 null 表示未设置，允许保存空字符串。U1 同事务校验并同步首尾帧和非主体参考资产的持有。所有可恢复版本各自持有保存的媒体。
 
 `ShotCandidate={id,shotId,assetId,mediaType,source,displayPrompt,taskId,outputIndex}`。来源为 `generated|edited|project_upload|library_selected`，独立定稿位以 assetId 查阅，不保存签名 URL。`ShotAudioClip={id,shotId,assetId,taskId,outputIndex,dialogueIndex,voiceRef,transcript,durationMs,speed,dialogueSpeed}`。生成与编辑/采纳由 U1 单点登记和签发，历史回收、删除候选与删除镜头的副作用各按本域约定生效。
 
@@ -941,7 +941,7 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 身份：active 项目当前分镜所有者。
 
-输入：`{requestId,baseRevision,modelRef,parameters?}`，镜头 revision，图片参数沿现有路由校验。
+输入：`{requestId,baseRevision,modelRef,parameters?,promptOverride?}`，镜头 revision，图片参数沿现有路由校验。
 
 成功：202 Task，成功写入镜头图像候选。
 
@@ -949,11 +949,13 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 副作用：冻结定稿主体图、当前草稿图槽及上镜尾帧。入模提示词以中文自然句拼接画面、拍摄参数和引用，主风格使用冻结的核心 DNA 或自定义项目风格。目录风格按镜头是否绑定角色选择角色或空镜的负向词，非空时在末尾以「负向规避：」写入。历史只接收用户显示词。对已知 jobId 使用现有 compute 恢复后，原任务可挂接异步查询失败子项的新输出。镜头已编辑、换版、删除或项目已归档时，原任务标为 conflicted。已删除镜头的迟到历史标记 sourceDeleted。恢复期间仅观察原生任务。
 
+非空的本次 `promptOverride` 优先于已保存 `creationForm.imagePromptOverride`。手工总词用作正文，项目风格和实际参考图编号继续提供。无手工总词时以镜头的图像专词与导演卡合成，仍能仅按镜头描述生成。
+
 ## POST /api/v1/drama-episodes/{episodeId}/image-generations
 
 身份：active 项目所有者。
 
-输入：`{requestId,baseRevision,modelRef,parameters?,onlyWithoutFinalImage?}`，baseRevision 对应当前分镜。
+输入：`{requestId,baseRevision,modelRef,parameters?,promptOverride?,onlyWithoutFinalImage?}`，baseRevision 对应当前分镜。
 
 成功：202 Task，结果按镜头出具。
 
@@ -1029,7 +1031,7 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 身份：active 项目当前分镜所有者。
 
-输入：`{requestId,baseRevision,modelRef,expectedCapabilitiesVersion,parameters}`。baseRevision 对应镜头。parameters 至少含 mode，支持 `text_to_video | first_frame | last_frame | start_end | reference_subjects | full`，以及 `ratio,resolution,durationSeconds,generateAudio,audioType,audioSetting,watermark,offPeak` 的可选标量。durationSeconds 若传入须为 4–15 整数秒，可选参数另依所选能力版本校验。提示词、媒体引用和主体从镜头数据与创作草稿取得。帧模式的用户显示词为 creationForm.videoFramePrompt，其余模式为 videoPrompt，合法空串照存。
+输入：`{requestId,baseRevision,modelRef,expectedCapabilitiesVersion,parameters,promptOverride?}`。baseRevision 对应镜头。parameters 至少含 mode，支持 `text_to_video | first_frame | last_frame | start_end | reference_subjects | full`，以及 `ratio,resolution,durationSeconds,generateAudio,audioType,audioSetting,watermark,offPeak` 的可选标量。durationSeconds 若传入须为 4–15 整数秒，可选参数另依所选能力版本校验。非空的本次 `promptOverride` 优先，其次为已保存 `creationForm.videoPromptOverride`，总词用作正文并继续携带实际引用及台词要求。无总词时，普通模式取 `videoPrompt`，帧模式取 `creationForm.videoFramePrompt`。帧词为 null 时沿用 `videoPrompt`，显式空串和原先已存空串保持空帧词，实际首尾帧继续提交。
 
 成功：202 Task，action 为 shot_video。output 按目标镜头给出 `{shotId,jobId,status,candidateIds,errorCode}`，原生生成成功且业务版本未变时写入视频候选。
 

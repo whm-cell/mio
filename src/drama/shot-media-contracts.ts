@@ -22,6 +22,7 @@ interface GenerationInput {
 }
 export interface ShotImageGenerationInput extends GenerationInput {
   readonly parameters: SubjectImageParameters;
+  readonly promptOverride?: string;
   readonly onlyWithoutFinalImage?: boolean;
 }
 export interface ShotAudioGenerationInput extends GenerationInput {

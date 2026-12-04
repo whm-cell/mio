@@ -77,3 +77,32 @@ export interface WorkbookShot extends ImportedShot {
   }[];
   readonly subjects: Readonly<Partial<Record<'人物' | '场景' | '道具', string>>>;
 }
+
+/** Only the normalized mirror and its original location belong to the persisted shot. */
+export function workbookShotFields({
+  shotNumber,
+  description,
+  framing,
+  cameraMotion,
+  angle,
+  composition,
+  lighting,
+  ambientSound,
+  dialogues,
+  durationSeconds,
+  sourceRow,
+}: WorkbookShot): ImportedShot & Pick<WorkbookShot, 'sourceRow'> {
+  return {
+    shotNumber,
+    description,
+    framing,
+    cameraMotion,
+    angle,
+    composition,
+    lighting,
+    ambientSound,
+    dialogues,
+    durationSeconds,
+    sourceRow,
+  };
+}

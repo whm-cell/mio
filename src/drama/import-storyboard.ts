@@ -5,6 +5,7 @@ import { DramaError } from './contracts.ts';
 import type { EpisodeRow } from './contracts.ts';
 import { episodeColumns } from './database.ts';
 import type { ImportedEpisode, WorkbookShot } from './imports/index.ts';
+import { workbookShotFields } from './imports/index.ts';
 import { emptyEpisodeDetails, emptyScriptDesign, MAX_DRAMA_EPISODES } from './script-contracts.ts';
 import type { ScriptStructure, StructureItem, StructureRow } from './script-contracts.ts';
 import { structureFitsBudget } from './structure-limits.ts';
@@ -144,8 +145,8 @@ export async function publishStoryboardWorkbook(
     ownerId,
     projectId,
     importedEpisodes.flatMap((episode, index) =>
-      episode.shots.map(({ sourceFields: _fields, subjects: _subjects, ...shot }, sortOrder) => ({
-        ...shot,
+      episode.shots.map((shot, sortOrder) => ({
+        ...workbookShotFields(shot),
         id: createId(),
         setId: sets[index]!.id,
         sortOrder,

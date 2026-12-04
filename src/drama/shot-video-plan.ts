@@ -266,10 +266,12 @@ function requestForShot(
   const full =
     mode === 'full' ? fullReferences(shot, selected, route, dialogues, clips, voices) : undefined;
   const inputs: SceneInputs = full?.inputs ?? sceneInputs(mode, shot, selected);
+  const override = input.promptOverride?.trim() || shot.creationForm.videoPromptOverride?.trim();
   const displayPrompt =
-    mode === 'first_frame' || mode === 'last_frame' || mode === 'start_end'
-      ? shot.creationForm.videoFramePrompt
-      : shot.videoPrompt;
+    override ||
+    (mode === 'first_frame' || mode === 'last_frame' || mode === 'start_end'
+      ? (shot.creationForm.videoFramePrompt ?? shot.videoPrompt)
+      : shot.videoPrompt);
   const named = new Set(inputs.subjects?.map(({ name }) => name));
   const mentions = (text: string) =>
     text.replace(/@\[([^\]]+)\]/g, (original, id: string) => {
@@ -278,22 +280,23 @@ function requestForShot(
       return named.has(subject.name) ? `[@${subject.name}]` : subject.name;
     });
   const meanings = full?.meanings ?? Array.from(named, (name) => `[@${name}]`);
-  const providerPrompt = [
-    '生成一段连续的分镜视频。按给定首尾帧衔接动作，保持参考中的人物、道具、站位、光影、构图和场景空间连续。',
-    '让动作从初始姿态连贯发展到结束状态。镜头沿指定轨迹行进，并呈现与环境变化相符的声音。',
-    `视觉风格：${style.profile}`,
-    shot.description && `分镜画面：${mentions(shot.description)}`,
-    displayPrompt && `动态画面：${mentions(displayPrompt)}`,
-    `用${shot.framing}，${shot.cameraMotion}，${shot.angle}，${shot.composition}。`,
-    shot.lighting && `光影：${mentions(shot.lighting)}`,
-    shot.shotGoal && `动作目标：${mentions(shot.shotGoal)}`,
-    shot.emotionalTone && `情绪：${mentions(shot.emotionalTone)}`,
-    shot.ambientSound && `环境声：${mentions(shot.ambientSound)}`,
-    shot.soundEffects.length > 0 && `动作声：${shot.soundEffects.map(mentions).join('、')}`,
-    shot.bgmMood && `配乐情绪：${mentions(shot.bgmMood)}`,
-    ...meanings,
-    mentions(speechPrompt(dialogues, full?.speech)),
-  ]
+  const motion = override
+    ? [mentions(override)]
+    : [
+        '生成一段连续的分镜视频。按给定首尾帧衔接动作，保持参考中的人物、道具、站位、光影、构图和场景空间连续。',
+        '让动作从初始姿态连贯发展到结束状态。镜头沿指定轨迹行进，并呈现与环境变化相符的声音。',
+        `视觉风格：${style.profile}`,
+        shot.description && `分镜画面：${mentions(shot.description)}`,
+        displayPrompt && `动态画面：${mentions(displayPrompt)}`,
+        `用${shot.framing}，${shot.cameraMotion}，${shot.angle}，${shot.composition}。`,
+        shot.lighting && `光影：${mentions(shot.lighting)}`,
+        shot.shotGoal && `动作目标：${mentions(shot.shotGoal)}`,
+        shot.emotionalTone && `情绪：${mentions(shot.emotionalTone)}`,
+        shot.ambientSound && `环境声：${mentions(shot.ambientSound)}`,
+        shot.soundEffects.length > 0 && `动作声：${shot.soundEffects.map(mentions).join('、')}`,
+        shot.bgmMood && `配乐情绪：${mentions(shot.bgmMood)}`,
+      ];
+  const providerPrompt = [...motion, ...meanings, mentions(speechPrompt(dialogues, full?.speech))]
     .filter(Boolean)
     .join('\n');
   return {

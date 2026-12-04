@@ -3,6 +3,8 @@ import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { AssetPrincipal } from '../assets/contracts.ts';
+import { IMAGE_MAX_PROMPT_CHARACTERS } from '../generations/image/routes.ts';
+import { VIDEO_MAX_PROMPT_CODEPOINTS } from '../generations/video/contracts.ts';
 import { readJsonBody, RequestBodyError } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
 import type {
@@ -735,10 +737,34 @@ const shotFields = [
 
 function readCreationForm(value: unknown): CreationForm {
   const body = object(value);
-  keys(body, ['videoFramePrompt', 'firstFrameAssetId', 'lastFrameAssetId', 'references']);
+  keys(body, [
+    'videoFramePrompt',
+    'imagePromptOverride',
+    'videoPromptOverride',
+    'firstFrameAssetId',
+    'lastFrameAssetId',
+    'references',
+  ]);
   if (!Array.isArray(body.references)) invalid();
   return {
-    videoFramePrompt: text(body.videoFramePrompt, 256 * 1024),
+    videoFramePrompt:
+      body.videoFramePrompt === null ? null : text(body.videoFramePrompt, 256 * 1024),
+    ...(body.imagePromptOverride === undefined
+      ? {}
+      : {
+          imagePromptOverride:
+            body.imagePromptOverride === null
+              ? null
+              : text(body.imagePromptOverride, IMAGE_MAX_PROMPT_CHARACTERS),
+        }),
+    ...(body.videoPromptOverride === undefined
+      ? {}
+      : {
+          videoPromptOverride:
+            body.videoPromptOverride === null
+              ? null
+              : text(body.videoPromptOverride, VIDEO_MAX_PROMPT_CODEPOINTS),
+        }),
     firstFrameAssetId: body.firstFrameAssetId === null ? null : uuid(body.firstFrameAssetId),
     lastFrameAssetId: body.lastFrameAssetId === null ? null : uuid(body.lastFrameAssetId),
     references: body.references.map((raw) => {
@@ -939,6 +965,7 @@ function shotImageInput(body: Record<string, unknown>, batch: boolean): ShotImag
     'baseRevision',
     'modelRef',
     'parameters',
+    'promptOverride',
     ...(batch ? ['onlyWithoutFinalImage'] : []),
   ]);
   if (body.onlyWithoutFinalImage !== undefined && typeof body.onlyWithoutFinalImage !== 'boolean')
@@ -947,6 +974,9 @@ function shotImageInput(body: Record<string, unknown>, batch: boolean): ShotImag
     ...revisionInput(body),
     modelRef: text(body.modelRef, 512, true),
     parameters: imageParameters(body.parameters),
+    ...(body.promptOverride === undefined
+      ? {}
+      : { promptOverride: text(body.promptOverride, IMAGE_MAX_PROMPT_CHARACTERS) }),
     ...(body.onlyWithoutFinalImage === undefined
       ? {}
       : { onlyWithoutFinalImage: body.onlyWithoutFinalImage }),
@@ -982,6 +1012,7 @@ function shotVideoInput(body: Record<string, unknown>, batch: boolean): ShotVide
     'modelRef',
     'expectedCapabilitiesVersion',
     'parameters',
+    'promptOverride',
     ...(batch ? ['onlyWithoutFinalVideo'] : []),
   ]);
   const source = object(body.parameters);
@@ -1012,6 +1043,9 @@ function shotVideoInput(body: Record<string, unknown>, batch: boolean): ShotVide
     modelRef,
     expectedCapabilitiesVersion: text(body.expectedCapabilitiesVersion, 200, true),
     parameters,
+    ...(body.promptOverride === undefined
+      ? {}
+      : { promptOverride: text(body.promptOverride, VIDEO_MAX_PROMPT_CODEPOINTS) }),
     ...(onlyWithoutFinalVideo === undefined ? {} : { onlyWithoutFinalVideo }),
   };
 }

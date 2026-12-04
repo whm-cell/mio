@@ -108,7 +108,7 @@ it('admits one concurrent manual first shot and requires the current revision fo
       firstFrameAssetId: null,
       lastFrameAssetId: null,
       references: [],
-      videoFramePrompt: '',
+      videoFramePrompt: null,
     },
   });
   const chosenInput = first.shotNumber === left.shotNumber ? left : right;

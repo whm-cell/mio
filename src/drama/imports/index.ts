@@ -12,7 +12,7 @@ import { readStoryboardWorkbook } from './storyboard.ts';
 import { readWordScript } from './word.ts';
 
 export { IMPORT_MAX_BYTES } from './limits.ts';
-export { STORYBOARD_SHOT_FIELDS } from './shot-fields.ts';
+export { STORYBOARD_SHOT_FIELDS, workbookShotFields } from './shot-fields.ts';
 export type {
   ImportedEpisode,
   ImportedShot,

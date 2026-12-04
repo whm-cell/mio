@@ -94,6 +94,7 @@ export function mapShotReferences(
       const mapped = map(id);
       return mapped === undefined ? match : '@[' + mapped + ']';
     });
+  const { videoFramePrompt, imagePromptOverride, videoPromptOverride } = fields.creationForm;
   return {
     ...fields,
     description: text(fields.description),
@@ -107,7 +108,13 @@ export function mapShotReferences(
     bgmMood: text(fields.bgmMood),
     creationForm: {
       ...fields.creationForm,
-      videoFramePrompt: text(fields.creationForm.videoFramePrompt),
+      videoFramePrompt: videoFramePrompt == null ? null : text(videoFramePrompt),
+      ...(typeof imagePromptOverride === 'string'
+        ? { imagePromptOverride: text(imagePromptOverride) }
+        : {}),
+      ...(typeof videoPromptOverride === 'string'
+        ? { videoPromptOverride: text(videoPromptOverride) }
+        : {}),
     },
     subjectIds: fields.subjectIds.flatMap((id) => {
       const mapped = map(id);

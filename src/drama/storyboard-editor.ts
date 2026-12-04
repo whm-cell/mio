@@ -6,7 +6,7 @@ import { verifyDramaImportFile } from '../asset-library/project-files.ts';
 import type { AssetLibraryService } from '../asset-library/service.ts';
 import { DramaError } from './contracts.ts';
 import { checkRevision } from './database.ts';
-import { IMPORT_MAX_BYTES, parseStoryboardWorkbook } from './imports/index.ts';
+import { IMPORT_MAX_BYTES, parseStoryboardWorkbook, workbookShotFields } from './imports/index.ts';
 import { saveScriptSource } from './script-sources.ts';
 import type { StoryboardStore } from './storyboard-store.ts';
 import { shotCandidateColumns } from './storyboard-store.ts';
@@ -100,6 +100,11 @@ export class StoryboardEditor {
         const fields = await resolveShotSubjects(client, ownerId, shot.projectId, {
           ...shot,
           ...input.fields,
+          ...(input.fields.creationForm === undefined
+            ? {}
+            : {
+                creationForm: { ...shot.creationForm, ...input.fields.creationForm },
+              }),
         });
         if (input.fields.dialogues !== undefined)
           await this.checkDialogueVoices(ownerId, input.fields.dialogues);
@@ -266,8 +271,8 @@ export class StoryboardEditor {
       IMPORT_MAX_BYTES,
     );
     const [parsed] = parseStoryboardWorkbook(file.bytes, 'episode');
-    const shots = parsed!.shots.map(({ sourceFields: _fields, subjects: _subjects, ...shot }) => ({
-      ...shot,
+    const shots = parsed!.shots.map((shot) => ({
+      ...workbookShotFields(shot),
       ...shotDirectorMeta({}),
       imagePrompt: '',
       videoPrompt: '',

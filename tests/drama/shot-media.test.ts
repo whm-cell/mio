@@ -431,6 +431,87 @@ function audioFixture(service: ReturnType<typeof Providers.createProviderService
   return { jobs, submit, deliver };
 }
 
+it('sends the one-time image prompt, then the saved manual image prompt, then the dedicated prompt after clearing', async () => {
+  const ownerSession = await f.register();
+  const owner = ownerSession.userId;
+  const p = await project(owner);
+  const s = await storyboard(owner, p.id, [
+    fields(1, {
+      imagePrompt: '专属静帧提示',
+      creationForm: {
+        ...emptyCreationForm,
+        imagePromptOverride: '手写图像总词',
+        videoPromptOverride: '手写视频总词',
+      },
+    }),
+  ]);
+  const shotId = s.shots[0]!.id;
+  const rawModel = 'doubao-seedream-4.5';
+  const { service, actor } = await providers(owner, [rawModel]);
+  await service.importRoutes([findFixtureRoute(rawModel, 'image.generate')]);
+  const modelRef = (await service.catalog(actor, 'image')).items[0]!.modelRef;
+  const path = '/api/v1/drama-shots/' + shotId;
+  const runner = new ShotMediaRunner(s.media, () => f.images);
+  const output = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'navy' } })
+    .jpeg()
+    .toBuffer();
+  async function submit(override?: string) {
+    const shot = await s.store.findShot(f.pool, owner, shotId);
+    const response = await f.api(
+      path + '/image-generations',
+      {
+        requestId: randomUUID(),
+        baseRevision: shot.revision,
+        modelRef,
+        parameters: { n: 1 },
+        ...(override === undefined ? {} : { promptOverride: override }),
+      },
+      ownerSession.cookie,
+    );
+    expect(response.status, await response.clone().text()).toBe(202);
+    const { id } = (await response.json()) as { id: string };
+    f.imageTransport.mockResolvedValueOnce(
+      Response.json({ data: [{ b64_json: output.toString('base64') }] }),
+    );
+    await vi.waitFor(
+      async () => {
+        await round.call(runner);
+        expect(await task(id)).toMatchObject({
+          state: 'succeeded',
+          output: [{ status: 'succeeded', errorCode: null }],
+        });
+      },
+      { timeout: 7000 },
+    );
+    return JSON.parse(String(f.imageTransport.mock.calls.at(-1)![1]?.body)).prompt as string;
+  }
+  const immediate = await submit('本次图像总词');
+  expect(immediate).toContain('本次图像总词');
+  expect(immediate).not.toContain('手写图像总词');
+  expect(immediate).not.toContain('专属静帧提示');
+  const stored = await submit();
+  expect(stored).toContain('手写图像总词');
+  expect(stored).not.toContain('手写视频总词');
+  const current = await s.store.findShot(f.pool, owner, shotId);
+  const cleared = await f.api(
+    path,
+    {
+      requestId: randomUUID(),
+      baseRevision: current.revision,
+      creationForm: { ...emptyCreationForm, imagePromptOverride: null },
+    },
+    ownerSession.cookie,
+    'PATCH',
+  );
+  expect(cleared.status, await cleared.clone().text()).toBe(200);
+  expect(await cleared.json()).toMatchObject({
+    creationForm: { imagePromptOverride: null, videoPromptOverride: '手写视频总词' },
+  });
+  const dedicated = await submit();
+  expect(dedicated).toContain('专属静帧提示');
+  expect(dedicated).not.toContain('手写图像总词');
+});
+
 it('freezes TTS lines and both voices, preserves one native history per clip, and marks a deleted shot on late delivery', async () => {
   const { userId: owner } = f.other;
   const rawModel = 'drama-tts-fixture';

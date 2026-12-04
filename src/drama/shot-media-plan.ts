@@ -120,7 +120,7 @@ function imageTarget(
   previousTail: string | null,
   subjects: ReadonlyMap<string, MediaSubject>,
   style: StyleSnapshot,
-  parameters: ShotImageGenerationInput['parameters'],
+  input: ShotImageGenerationInput,
 ): ShotImageTarget {
   const { creationForm } = shot;
   const references = new Map<string, string>();
@@ -145,14 +145,21 @@ function imageTarget(
   const expand = (text: string) =>
     text.replace(/@\[([^\]]+)\]/g, (mention, id: string) => names.get(id.toLowerCase()) ?? mention);
   const styleNegative = hasCharacter ? style.spec?.negativePrompt : style.spec?.sceneNegativePrompt;
+  const override = input.promptOverride?.trim() || creationForm.imagePromptOverride?.trim();
+  const stylePrompt = `画面风格：${style.spec?.coreDna ?? style.profile}`;
+  const picture = override
+    ? [expand(override), stylePrompt]
+    : [
+        '生成一张分镜画面，使用指定景别与构图，保持人物、道具和场景与参考图一致。',
+        stylePrompt,
+        shot.description && `分镜画面：${expand(shot.description)}`,
+        shot.imagePrompt && `画面定格：${expand(shot.imagePrompt)}`,
+        `用${shot.framing}，${shot.cameraMotion}，${shot.angle}，${shot.composition}。`,
+        shot.lighting && `光影：${expand(shot.lighting)}`,
+        shot.emotionalTone && `情绪：${expand(shot.emotionalTone)}`,
+      ];
   const prompt = [
-    '生成一张分镜画面，使用指定景别与构图，保持人物、道具和场景与参考图一致。',
-    `画面风格：${style.spec?.coreDna ?? style.profile}`,
-    shot.description && `分镜画面：${expand(shot.description)}`,
-    shot.imagePrompt && `画面定格：${expand(shot.imagePrompt)}`,
-    `用${shot.framing}，${shot.cameraMotion}，${shot.angle}，${shot.composition}。`,
-    shot.lighting && `光影：${expand(shot.lighting)}`,
-    shot.emotionalTone && `情绪：${expand(shot.emotionalTone)}`,
+    ...picture,
     ...[...references.values()].map((label, index) => `参考图${index + 1}用于${label}。`),
     styleNegative && `负向规避：${styleNegative}`,
   ]
@@ -164,13 +171,13 @@ function imageTarget(
     revision: shot.revision,
     requestId: createId(),
     parameters: {
-      ...parameters,
+      ...input.parameters,
       prompt,
       operation: 'generate',
       ...(references.size === 0 ? {} : { imageAssetIds: [...references.keys()] }),
     },
     history: {
-      displayPrompt: shot.imagePrompt,
+      displayPrompt: override || shot.imagePrompt,
       context: shotHistoryContext(shot.projectId, shot.id),
       sourceLabel: '镜头生图',
       sourceSnapshot: { episodeId: shot.episodeId, shotNumber: shot.shotNumber },
@@ -194,7 +201,7 @@ export async function planShotImages(
   let previousTail = precedingTail;
   for (const shot of shots) {
     if (!input.onlyWithoutFinalImage || shot.finalImageCandidateId === null)
-      targets.push(imageTarget(shot, previousTail, subjects, style, input.parameters));
+      targets.push(imageTarget(shot, previousTail, subjects, style, input));
     previousTail = shot.creationForm.lastFrameAssetId;
   }
   return targets;

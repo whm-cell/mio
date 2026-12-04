@@ -10,7 +10,9 @@ ALTER TABLE mio_drama_shots ADD COLUMN IF NOT EXISTS video_prompt text NOT NULL 
 ALTER TABLE mio_drama_shots ADD COLUMN IF NOT EXISTS source_row jsonb;
 ALTER TABLE mio_drama_shots ADD COLUMN IF NOT EXISTS director_meta jsonb NOT NULL DEFAULT '{}';
 ALTER TABLE mio_drama_shots ADD COLUMN IF NOT EXISTS creation_form jsonb NOT NULL DEFAULT
-  '{"videoFramePrompt":"","firstFrameAssetId":null,"lastFrameAssetId":null,"references":[]}';
+  '{"videoFramePrompt":null,"firstFrameAssetId":null,"lastFrameAssetId":null,"references":[]}';
+ALTER TABLE mio_drama_shots ALTER COLUMN creation_form SET DEFAULT
+  '{"videoFramePrompt":null,"firstFrameAssetId":null,"lastFrameAssetId":null,"references":[]}';
 ALTER TABLE mio_drama_shots ADD COLUMN IF NOT EXISTS final_image_candidate_id uuid;
 ALTER TABLE mio_drama_shots ADD COLUMN IF NOT EXISTS final_video_candidate_id uuid;
 CREATE UNIQUE INDEX IF NOT EXISTS mio_drama_shots_owner_project ON mio_drama_shots(owner_id,project_id,id);

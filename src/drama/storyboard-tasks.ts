@@ -10,11 +10,8 @@ import { planStoryboardGeneration, planStoryboardRework, promptBudget } from './
 import { checkSetRevision } from './storyboard-persistence.ts';
 import { freezeTaskShot, shotSubjectMentions, subjectNames } from './storyboard-spec-fields.ts';
 import { storyboardGenerateSpec, storyboardReworkSpec } from './storyboard-spec.ts';
-import {
-  findStoryboardWorkbook,
-  readStoryboardWorkbookRows,
-} from './storyboard-workbook-source.ts';
-import type { ReadStoryboardWorkbook } from './storyboard-workbook-source.ts';
+import { readStoryboardWorkbookRows } from './storyboard-workbook-source.ts';
+import type { ReadStoryboardWorkbook, WorkbookSource } from './storyboard-workbook-source.ts';
 import { planWorkbookPrompts, workbookTemplateVersion } from './storyboard-workbook-spec.ts';
 import { STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST } from './storyboard-task-contracts.ts';
 import type {
@@ -189,6 +186,26 @@ async function refsStillInProject(
 
 const subjectScope =
   'FROM mio_drama_subjects WHERE owner_id=$1 AND project_id=$2 ORDER BY kind,name,id';
+
+async function findStoryboardWorkbook(
+  client: PoolClient,
+  ownerId: string,
+  loaded: StoryboardTaskSnapshot,
+): Promise<WorkbookSource> {
+  const sourceId = loaded.current?.sourceId;
+  if (sourceId == null) throw new DramaError(HTTP_STATUS.CONFLICT, 'STORYBOARD_WORKBOOK_REQUIRED');
+  const {
+    rows: [source],
+  } = await client.query<WorkbookSource>(
+    `SELECT asset_id AS "assetId",episode_id AS "episodeId"
+     FROM mio_drama_script_sources WHERE owner_id=$1 AND project_id=$2 AND id=$3
+     AND kind='xlsx_import' AND (episode_id=$4 OR episode_id IS NULL)`,
+    [ownerId, loaded.project.id, sourceId, loaded.episode.id],
+  );
+  if (source === undefined)
+    throw new DramaError(HTTP_STATUS.CONFLICT, 'STORYBOARD_WORKBOOK_REQUIRED');
+  return source;
+}
 
 export class StoryboardTaskStore {
   private readonly storyboards: StoryboardTaskPersistence;

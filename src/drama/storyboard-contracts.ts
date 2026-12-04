@@ -36,14 +36,16 @@ export interface DraftAssetReference {
 }
 
 export interface CreationForm {
-  readonly videoFramePrompt: string;
+  readonly videoFramePrompt: string | null;
+  readonly imagePromptOverride?: string | null;
+  readonly videoPromptOverride?: string | null;
   readonly firstFrameAssetId: string | null;
   readonly lastFrameAssetId: string | null;
   readonly references: readonly DraftAssetReference[];
 }
 
 export const emptyCreationForm: CreationForm = {
-  videoFramePrompt: '',
+  videoFramePrompt: null,
   firstFrameAssetId: null,
   lastFrameAssetId: null,
   references: [],

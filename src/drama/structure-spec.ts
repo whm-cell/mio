@@ -4,6 +4,7 @@ import { formatDataBlock } from '../prompts/envelope.ts';
 import {
   episodeRegenerateSystem,
   formalEpisodeScriptSystem,
+  longScriptDesignSystem,
   longScriptOutlinesSystem,
   scriptPartFactsSystem,
   scriptBlueprintCharacterAuditSystem,
@@ -94,19 +95,20 @@ function scriptSpec<TInput, TOutput>(
 }
 
 export const structureBlueprintSpec = scriptSpec<
-  { readonly sharedContext: string; readonly fragments?: true },
+  { readonly sharedContext: string; readonly verifiedSubjects?: readonly StructureSubject[] },
   ScriptBlueprint
 >(
   'drama.script_confirm@v1',
   0.2,
-  ({ sharedContext, fragments }) => ({
-    system: scriptBlueprintSystem,
+  ({ sharedContext, verifiedSubjects }) => ({
+    system: verifiedSubjects === undefined ? scriptBlueprintSystem : longScriptDesignSystem,
     sharedContext,
-    prompt: fragments
-      ? '综合按原始顺序列出的各片段事实，形成完整剧本设计。保留最末片段的转折和结果，沿用已有主体的规范名称。'
-      : '通读原稿，提取剧本设计和主体库。',
+    prompt:
+      verifiedSubjects === undefined
+        ? '通读原稿，提取剧本设计和主体库。'
+        : '综合按原始顺序列出的各片段事实，形成完整剧本设计。保留最末片段的转折和结果。',
   }),
-  parseBlueprint,
+  (raw, { verifiedSubjects }) => parseBlueprint(raw, verifiedSubjects),
 );
 
 export const structureBlueprintCharacterAuditSpec = scriptSpec<
@@ -137,7 +139,7 @@ export const structureBlueprintRefreshSpec = scriptSpec<
       formatDataBlock('instruction', instruction),
     ].join('\n'),
   }),
-  parseBlueprint,
+  (raw) => parseBlueprint(raw),
 );
 
 export const structureOutlinesSpec = scriptSpec<StructureOutlinesInput, readonly EpisodeOutline[]>(
@@ -194,7 +196,7 @@ export const scriptPartFactsSpec = scriptSpec(
     sharedContext: structureSharedContext(source),
     prompt: '核对并提取当前片段。',
   }),
-  parseScriptPartFacts,
+  (raw, { text }) => parseScriptPartFacts(raw, text),
 );
 
 function parseLongOutlines(

@@ -6,7 +6,8 @@ const episodeReference = new RegExp('第\\s*(' + serial + ')\\s*集', 'gu');
 const sceneReference = new RegExp('第\\s*(' + serial + ')\\s*场', 'gu');
 
 export type DialogueScope =
-  | { readonly kind: 'discussion' | 'draft' | 'rewrite' | 'append' }
+  | { readonly kind: 'discussion' | 'draft' | 'append' }
+  | { readonly kind: 'rewrite'; readonly episodeCount: number | null }
   | { readonly kind: 'episode'; readonly episode: number }
   | { readonly kind: 'scene'; readonly episode: number | undefined; readonly scene: number };
 
@@ -32,27 +33,48 @@ function sectionNumber(raw: string): number {
 }
 
 const settingsLine = /^【((?:目标集数|集数|单集时长)：[^】\r\n]+)】\r?\n/u;
-const rewriteAction = '(?:重写|改写|重构|重做|重新(?:生成|写(?:一遍)?)|重来)';
-const wholeScript = '(?:整稿|全文|全剧|全本|(?:整部|整体|所有|全部|完整|整个)(?:剧本|原稿|故事))';
+const rewriteAction = '(?:重写|改写|重构|重做|重新(?:生成|写)|重来)';
+const wholeScript =
+  '(?:当前|这份|这个)?\\s*(?:整稿|全文|全剧|全本|(?:整部|整体|所有|全部|完整|整个)(?:剧本|原稿|故事))';
 const rewritePrefix =
-  '^(?:(?:请|请你|帮我|麻烦(?:你)?|我希望(?:你)?|我想(?:请你)?|这次|现在|直接|把|将)\\s*)*';
-const wholeRewriteEnd = '(?=\\s*(?:$|[：:]|(?:为|成).+|(?:吧|一遍|一版|一份|一次|一下)$))';
+  '^(?:(?:请(?:你|帮我)?|帮我|麻烦(?:你)?|我希望(?:你)?|我想(?:请你)?)\\s*)?' +
+  '(?:(?:这次|现在)\\s*)?(?:直接\\s*)?(?:(?:把|将)\\s*)?';
+const rewriteQuantity = '(?:一遍|一版|一份|一次|一下)?\\s*';
+const episodeAmount = '(' + serial + '|单)\\s*集';
+const changeEpisodeCount =
+  '(?:改写|重写|重分|拆分?|合并|压缩|缩减|浓缩|调整|改|写|分|缩|压)(?:为|成|到)\\s*';
 const fullRewrite = new RegExp(
   rewritePrefix +
     '(?:' +
     rewriteAction +
-    '(?:一下)?\\s*(?:当前|这份|这个)?\\s*' +
+    rewriteQuantity +
     wholeScript +
-    wholeRewriteEnd +
     '|' +
     wholeScript +
-    '(?:都|全部|重新|整体)?\\s*' +
+    '(?:都|全部|整体|从头)?\\s*' +
     rewriteAction +
-    wholeRewriteEnd +
     ')' +
-    '|^\\s*(?:please\\s+)?rewrite\\s+(?:the\\s+)?(?:whole|entire|full)\\s+script(?=\\s*(?:$|[:：]|(?:as|into)\\b|from scratch$|please$))',
-  'iu',
+    '\\s*' +
+    rewriteQuantity +
+    '(?:(?:为|成)\\s*' +
+    episodeAmount +
+    ')?\\s*吧?$',
+  'u',
 );
+const fullRepartition = new RegExp(
+  rewritePrefix + wholeScript + '\\s*' + changeEpisodeCount + episodeAmount + '\\s*吧?$',
+  'u',
+);
+const rewriteCount = new RegExp(
+  '^(?:请\\s*)?(?:' + changeEpisodeCount + '|共\\s*)' + episodeAmount + '\\s*吧?$',
+  'u',
+);
+const englishRewrite =
+  /^(?:please\s+)?rewrite\s+(?:the\s+)?(?:whole|entire|full)\s+script(?:\s+from scratch)?(?:\s+(?:as|into)\s+(one|[1-9]\d*)\s+episodes?)?(?:\s+please)?$/iu;
+const episodeDuration = '(?:单集时长[：: ]*|(?:每|单)集(?:约|大约|控制在)?\\s*)';
+const durationAmount = '(' + serial + ')\\s*(秒|分钟)';
+const rewriteDuration = new RegExp('^' + episodeDuration + durationAmount + '$', 'u');
+const requestedDuration = new RegExp('(?:' + episodeDuration + '|只写\\s*)' + durationAmount, 'u');
 const discussion =
   /[？?]|讨论|聊聊|点评|评价|分析|(?:先|只|仅).{0,10}(?:大纲|提纲)|提建议|给(?:点|些|我)?建议|意见|你觉得|怎么看|怎么(?:改|写)|如何(?:改|写)|怎么样|为什么|是否(?:需要|应该)|\b(?:discuss|feedback|suggestions|what if|how (?:could|should))\b/iu;
 const negation =
@@ -65,11 +87,50 @@ const writing =
   /写|创作|生成|编(?:一个|一部|写|个)|做(?:一个|一部|个)|\b(?:write|create|draft|generate)\b/iu;
 const explicitPartial = /试播|开放(?:式)?(?:结局|系列)|\bpilot\b|\bopen ended\b/iu;
 
+function rewriteScope(clauses: readonly string[]): DialogueScope | null {
+  const [first, ...following] = clauses;
+  if (!first) return null;
+  const colon = first.search(/[：:]/u);
+  const command = colon === -1 ? first : first.slice(0, colon).trim();
+  const whole =
+    fullRewrite.exec(command) ?? fullRepartition.exec(command) ?? englishRewrite.exec(command);
+  if (!whole) return null;
+
+  const counts = [whole[1]];
+  const durations = new Set<number>();
+  for (const clause of colon === -1 ? following : [first.slice(colon + 1).trim(), ...following]) {
+    const count = rewriteCount.exec(clause);
+    if (count) counts.push(count[1]);
+    else {
+      const duration = rewriteDuration.exec(clause);
+      if (!duration) return { kind: 'discussion' };
+      const seconds = sectionNumber(duration[1]!) * (duration[2] === '分钟' ? 60 : 1);
+      if (seconds < 1 || seconds > 3600) return { kind: 'discussion' };
+      durations.add(seconds);
+    }
+  }
+  const targets = new Set(
+    counts
+      .filter((count) => count !== undefined)
+      .map((count) => (/^(?:单|one)$/iu.test(count) ? 1 : sectionNumber(count))),
+  );
+  if (targets.size > 1 || durations.size > 1) return { kind: 'discussion' };
+  const episodeCount = targets.values().next().value ?? null;
+  if (episodeCount !== null && (episodeCount < 1 || episodeCount > MAX_DRAMA_EPISODES))
+    return { kind: 'discussion' };
+  return { kind: 'rewrite', episodeCount };
+}
+
 function inferScope(request: string, hasDraft: boolean): DialogueScope {
   // Quoted dialogue and example text cannot authorize a writeback scope.
-  const directive = request.replace(/“[^”]*”|「[^」]*」|"[^"]*"|《[^》]*》/gu, '');
-  const clauses = directive.split(/[，,。；;！!\r\n]/u).map((clause) => clause.trim());
-  const actionable = clauses.filter((clause) => clause && !negation.test(clause));
+  const directive = request.replace(/“[^”]*”|「[^」]*」|"[^"]*"|《[^》]*》/gu, '〈引文〉');
+  const clauses = directive
+    .split(/[，,。；;！!\r\n]/u)
+    .map((clause) => clause.trim().replace(/\s+/gu, ' '))
+    .filter(Boolean);
+  const rewrite = rewriteScope(clauses);
+  if (rewrite) return rewrite;
+  const actionable = clauses.filter((clause) => !negation.test(clause));
   if (actionable.length === 0 || discussion.test(actionable[0]!)) return { kind: 'discussion' };
   const action = actionable.find(
     (clause) => !discussion.test(clause) && (edit.test(clause) || append.test(clause)),
@@ -87,13 +148,6 @@ function inferScope(request: string, hasDraft: boolean): DialogueScope {
   if (hasDraft && edit.test(target) && scene !== undefined)
     return { kind: 'scene', episode, scene };
   if (hasDraft && edit.test(target) && episode !== undefined) return { kind: 'episode', episode };
-  const limited = clauses.some((clause) =>
-    /[？?]|(?:只|仅)(?:想|需|要)?(?:改|重写|修订|调整)|(?:其他(?:内容|剧集|场次)|其余).{0,12}(?:原样|不变|不动)/u.test(
-      clause,
-    ),
-  );
-  if (!limited && !/保留|保持|局部|举例/u.test(target) && fullRewrite.test(target))
-    return { kind: 'rewrite' };
   if (append.test(target)) return { kind: 'append' };
   if (!hasDraft && actionable.some((clause) => !discussion.test(clause) && writing.test(clause)))
     return { kind: 'draft' };
@@ -135,15 +189,13 @@ export function readDialogueTurn(
     /(?:单集(?:小品|剧本|短剧|完结|故事|试播)|(?:只写|仅写|写成|重写成)\s*(?:单集(?!时长)|一集))/u.test(
       text,
     );
-  if (scope.kind === 'draft' || scope.kind === 'rewrite') {
+  if (scope.kind === 'rewrite' && scope.episodeCount !== null) episodeCount = scope.episodeCount;
+  if (scope.kind === 'draft') {
     if (specifiedCount !== null && specifiedCount > 0 && specifiedCount <= MAX_DRAMA_EPISODES)
       episodeCount = specifiedCount;
     else if (single) episodeCount = 1;
   }
-  const duration =
-    /(?:单集时长[：: ]*|(?:每|单)集(?:约|大约|控制在)?\s*|只写\s*)([0-9一二两三四五六七八九十百]+)\s*(秒|分钟)/u.exec(
-      text,
-    );
+  const duration = requestedDuration.exec(text);
   if (duration) {
     const seconds = sectionNumber(duration[1]!) * (duration[2] === '分钟' ? 60 : 1);
     if (seconds > 0 && seconds <= 3600) episodeDurationSeconds = seconds;
@@ -274,6 +326,12 @@ export function applyDialogueTurn(previous: string, incoming: string, turn: Dial
   if (scope.kind !== 'append') {
     if (episodes.some((episode, index) => episode.number !== index + 1)) return null;
     if (turn.settings.episodeCount !== null && episodes.length !== turn.settings.episodeCount)
+      return null;
+    if (
+      scope.kind === 'rewrite' &&
+      turn.settings.episodeCount === null &&
+      episodes.length < sections(previous, '集').length
+    )
       return null;
     return incoming;
   }

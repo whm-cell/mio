@@ -211,15 +211,15 @@ async function compileLongScript(
     estimateTokens(built.prompt) <= remainingScriptPromptTokens(snapshot, built);
   let blueprint = existingBlueprint;
   if (!blueprint) {
+    const verifiedSubjects = [...subjects.values()];
     const knownNames =
-      '\n已识别主体：' +
-      JSON.stringify([...subjects.values()].map(({ kind, name }) => ({ kind, name })));
+      '\n已识别主体：' + JSON.stringify(verifiedSubjects.map(({ kind, name }) => ({ kind, name })));
     const finalizeBlueprint = (text: string) => ({
       sharedContext: structureSharedContext({
         project: plan.project,
         text: text + headingGuide + knownNames,
       }),
-      fragments: true as const,
+      verifiedSubjects,
     });
     const blueprintText = compactPartFacts(facts, (text) =>
       fits(structureBlueprintSpec.buildInput(finalizeBlueprint(text))),
@@ -231,10 +231,7 @@ async function compileLongScript(
       'blueprint-summary',
     );
     if (finalized.status !== 'succeeded') return taskFailure(finalized);
-    for (const subject of finalized.value.subjects) addSubject(subject);
-    if (subjects.size > MAX_STRUCTURE_SUBJECTS)
-      return { state: 'failed', error: 'STRUCTURE_OUTPUT_TOO_LARGE' };
-    blueprint = { scriptDesign: finalized.value.scriptDesign, subjects: [...subjects.values()] };
+    blueprint = finalized.value;
   }
   const frozenBlueprint = blueprint;
   const input = (text: string) => ({

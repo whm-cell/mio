@@ -1480,11 +1480,29 @@ it('adopts an auto DNF full draft, preserves scoped edits and distinct continuat
     '全剧改写 对白部分',
     '全文重写一遍开场',
     '整稿重写：只改开场',
+    '整稿重写：开场部分',
+    '整稿重写：“开场和对白”',
+    '重写整稿，算了，别重写整稿',
+    '重写整稿为一集，压成两集',
     'rewrite the whole script’s dialogue',
   ]) {
     const result = await completedDialogue(path, conversationId, draft, ambiguous, first);
     expect(result).toMatchObject({ applied: false, text: draft.text, revision: draft.revision });
   }
+
+  const missingEpisodes = await completedDialogue(
+    path,
+    conversationId,
+    draft,
+    '【目标集数：自动】\n请重写整稿',
+    first + '\n\n' + second,
+  );
+  expect(missingEpisodes).toMatchObject({
+    applied: false,
+    text: draft.text,
+    revision: draft.revision,
+  });
+  expect(promptMessages(f.modelRequests.at(-1)!.body).join('\n')).toContain('本轮操作：整稿重写');
 
   const editedScene = second.replace('主C捞起丢掉的钓线。', '主C在河里捞到奶爸的旧锅。');
   const scene = await completedDialogue(
@@ -1536,18 +1554,32 @@ it('adopts an auto DNF full draft, preserves scoped edits and distinct continuat
     '## 第2集：补给清单\n主C背着空包回营地，奶爸从身后拿出午饭。',
   );
   expect(duplicate).toMatchObject({ applied: false, revision: 7, text: continued.text });
-  const rewritten = await completedDialogue(
+  const fullRewrite = continued.text.replace('奶爸答应护送主C过河。', '奶爸背起主C走向渡口。');
+  const reworked = await completedDialogue(
     path,
     conversationId,
     continued,
-    '整稿重写，改成一集',
+    '全剧重写：单集时长：60秒',
+    fullRewrite,
+  );
+  expect(reworked).toMatchObject({
+    applied: true,
+    revision: 8,
+    text: fullRewrite,
+    dialogueSettings: { episodeCount: null, episodeDurationSeconds: 60 },
+  });
+  const rewritten = await completedDialogue(
+    path,
+    conversationId,
+    reworked,
+    '把整部剧本压成一集',
     first,
   );
-  expect(rewritten).toMatchObject({ applied: true, revision: 8, text: first });
+  expect(rewritten).toMatchObject({ applied: true, revision: 9, text: first });
   const revisions = await json<{ items: ScriptRevision[] }>(await call(path + '/revisions'));
   expect(
     revisions.items.filter((item) => item.source === 'dialogue').map((item) => item.revision),
-  ).toEqual([8, 7, 6, 5, 4]);
+  ).toEqual([9, 8, 7, 6, 5, 4]);
 }, 20000);
 
 it('accepts a complete one-minute single episode and restores its targets across a fresh script read and confirmation', async () => {
@@ -2236,30 +2268,54 @@ it.each([true, false])(
       paused.mockRestore();
     }
     const oldWei = {
-      kind: 'character',
+      kind: 'character' as const,
       name: '老魏',
       displayRole: '掌柜',
       description: '在故事最后归还钥匙的人。',
     };
-    for (const [index] of partEnds.entries()) {
+    const invented = { ...oldWei, name: '白衣祭司' };
+    const earlyEvidence = '首个事实：阿青拿到一把铜钥匙。';
+    const lateEvidence = '最后事实：老魏交还了铜钥匙。';
+    for (const [index, end] of partEnds.entries()) {
       const initial = index === 0;
       const final = index === partEnds.length - 1;
-      f.respond(
-        JSON.stringify({
-          facts: initial
-            ? '第一片段阿青拿到铜钥匙。'
-            : final
-              ? '最后片段老魏交还铜钥匙。'
-              : '阿青沿着铁轨查访。',
-          subjects: initial ? scriptBlueprint.subjects : final ? [oldWei] : [],
-        }),
-      );
+      const originalPart = source.slice(partEnds[index - 1] ?? 0, end);
+      const facts = initial
+        ? '第一片段阿青拿到铜钥匙。'
+        : final
+          ? '最后片段老魏交还铜钥匙。'
+          : '阿青沿着铁轨查访。';
+      const subjects = originalPart.includes(earlyEvidence)
+        ? [{ ...scriptBlueprint.subjects[0]!, evidence: earlyEvidence }]
+        : [];
+      if (final) {
+        expect(originalPart).toContain(lateEvidence);
+        expect(originalPart).not.toContain(earlyEvidence);
+        subjects.push({ ...oldWei, evidence: lateEvidence });
+        f.respond(
+          JSON.stringify({
+            facts,
+            subjects: [...subjects, { ...scriptBlueprint.subjects[0], evidence: earlyEvidence }],
+          }),
+        );
+      }
+      f.respond(JSON.stringify({ facts, subjects }));
     }
-    f.respond(JSON.stringify(scriptBlueprint));
+    f.respond(JSON.stringify({ ...scriptBlueprint, subjects: [invented] }));
+    f.respond(JSON.stringify({ scriptDesign: scriptBlueprint.scriptDesign }));
     const outlines = episodeOutlines(2);
     outlines.episodes[1]!.characters = ['阿青', '老魏'];
-    if (titled) f.respond(JSON.stringify(outlines));
-    else {
+    if (titled) {
+      f.respond(
+        JSON.stringify({
+          episodes: [
+            outlines.episodes[0],
+            { ...outlines.episodes[1], characters: [invented.name] },
+          ],
+        }),
+      );
+      f.respond(JSON.stringify(outlines));
+    } else {
       const ranges = outlines.episodes.map((outline, index) => ({
         ...outline,
         endPart: index === 0 ? 1 : partEnds.length,
@@ -2276,7 +2332,7 @@ it.each([true, false])(
       )
       .toBe('succeeded');
     const calls = f.modelRequests.slice(before).map(({ body }) => promptMessages(body));
-    expect(calls).toHaveLength(partEnds.length + (titled ? 2 : 3));
+    expect(calls).toHaveLength(partEnds.length + 5);
     const allParts = calls
       .slice(0, partEnds.length)
       .map((messages) => messages[1])
@@ -2284,10 +2340,16 @@ it.each([true, false])(
     expect(allParts).toContain('首个事实');
     if (titled) expect(calls[0]![1]).toContain('场前序幕');
     expect(calls[partEnds.length - 1]![1]).toContain('最后事实');
-    expect(calls[partEnds.length]![1]).toContain('第一片段阿青拿到铜钥匙');
-    expect(calls[partEnds.length]![1]).toContain('最后片段老魏交还铜钥匙');
+    expect(calls[partEnds.length]!.at(-1)).toContain('当前片段连续原文');
+    expect(calls[partEnds.length + 1]![1]).toContain('第一片段阿青拿到铜钥匙');
+    expect(calls[partEnds.length + 1]![1]).toContain('最后片段老魏交还铜钥匙');
+    expect(calls[partEnds.length + 2]!.at(-1)).toContain('请仅提供 scriptDesign');
+    const firstOutlineContext = calls[partEnds.length + 3]![1];
+    expect(firstOutlineContext).toContain('老魏');
+    expect(firstOutlineContext).not.toContain(invented.name);
     const { data } = await json<ActiveStructure>(await read(path + '/structure'));
-    expect(data.subjects).toContainEqual(oldWei);
+    expect(data.subjects).toEqual([...scriptBlueprint.subjects, oldWei]);
+    expect(data.items.at(-1)?.characters).toEqual(['阿青', '老魏']);
     expect(data.items).toHaveLength(2);
     expect(data.items.every((item) => !Object.hasOwn(item, 'episodeNumber'))).toBe(true);
     if (titled) {

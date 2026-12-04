@@ -156,7 +156,7 @@ export class DramaTaskStore {
       current: workspace.current,
     });
     const { snapshot, credential } = await freezeDramaChat(providers, actor, input.modelRef);
-    const plan = prepareScriptTaskBudget(requestedPlan, snapshot);
+    const plan = prepareScriptTaskBudget(requestedPlan, snapshot, workspace.current);
     const template = scriptTaskTemplate(action);
     assertTemplateVersion(template);
     const parameters = [

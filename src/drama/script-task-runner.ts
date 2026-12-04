@@ -11,6 +11,7 @@ import { SCRIPT_EPISODES_INCOMPLETE } from './script-contracts.ts';
 import type { ScriptProgressWriter } from './script-progress.ts';
 import { MAX_STRUCTURE_SUBJECTS } from './structure-limits.ts';
 import type {
+  ScriptBlueprint,
   ScriptEpisodeProgress,
   ScriptSplitPlan,
   ScriptStructure,
@@ -172,6 +173,7 @@ async function compileLongScript(
   plan: ScriptSplitPlan,
   ends: readonly number[],
   snapshot: ChatRuntimeSnapshot,
+  existingBlueprint?: ScriptBlueprint,
 ): Promise<TaskFailure | { readonly state: 'succeeded'; readonly output: ScriptStructure }> {
   const budgetError = { state: 'failed', error: 'MODEL_CONTEXT_BUDGET_INSUFFICIENT' } as const;
   const facts: string[] = [];
@@ -193,52 +195,53 @@ async function compileLongScript(
     );
     if (result.status !== 'succeeded') return taskFailure(result);
     facts.push(result.value.facts);
-    for (const subject of result.value.subjects) addSubject(subject);
+    if (!existingBlueprint) for (const subject of result.value.subjects) addSubject(subject);
     if (subjects.size > MAX_STRUCTURE_SUBJECTS)
       return { state: 'failed', error: 'STRUCTURE_OUTPUT_TOO_LARGE' };
     offset = end;
   }
 
-  const titled = titledLongEpisodes(plan);
+  const titled = existingBlueprint ? [] : titledLongEpisodes(plan);
   const headingGuide = titled.length
     ? '\n既有分集标题：' + JSON.stringify(titled.map(({ title }) => title))
     : '';
-  const knownNames =
-    '\n已识别主体：' +
-    JSON.stringify([...subjects.values()].map(({ kind, name }) => ({ kind, name })));
-  const finalizeBlueprint = (text: string) => ({
-    sharedContext: structureSharedContext({
-      project: plan.project,
-      text: text + headingGuide + knownNames,
-    }),
-    fragments: true as const,
-  });
   const fits = (built: PromptInput) =>
     estimateTokens(built.prompt) <= remainingScriptPromptTokens(snapshot, built);
-  const blueprintText = compactPartFacts(facts, (text) =>
-    fits(structureBlueprintSpec.buildInput(finalizeBlueprint(text))),
-  );
-  if (blueprintText === null) return budgetError;
-  const finalized = await run(
-    structureBlueprintSpec,
-    finalizeBlueprint(blueprintText),
-    'blueprint-summary',
-  );
-  if (finalized.status !== 'succeeded') return taskFailure(finalized);
-  for (const subject of finalized.value.subjects) addSubject(subject);
-  if (subjects.size > MAX_STRUCTURE_SUBJECTS)
-    return { state: 'failed', error: 'STRUCTURE_OUTPUT_TOO_LARGE' };
-  const blueprint = {
-    scriptDesign: finalized.value.scriptDesign,
-    subjects: [...subjects.values()],
-  };
+  let blueprint = existingBlueprint;
+  if (!blueprint) {
+    const knownNames =
+      '\n已识别主体：' +
+      JSON.stringify([...subjects.values()].map(({ kind, name }) => ({ kind, name })));
+    const finalizeBlueprint = (text: string) => ({
+      sharedContext: structureSharedContext({
+        project: plan.project,
+        text: text + headingGuide + knownNames,
+      }),
+      fragments: true as const,
+    });
+    const blueprintText = compactPartFacts(facts, (text) =>
+      fits(structureBlueprintSpec.buildInput(finalizeBlueprint(text))),
+    );
+    if (blueprintText === null) return budgetError;
+    const finalized = await run(
+      structureBlueprintSpec,
+      finalizeBlueprint(blueprintText),
+      'blueprint-summary',
+    );
+    if (finalized.status !== 'succeeded') return taskFailure(finalized);
+    for (const subject of finalized.value.subjects) addSubject(subject);
+    if (subjects.size > MAX_STRUCTURE_SUBJECTS)
+      return { state: 'failed', error: 'STRUCTURE_OUTPUT_TOO_LARGE' };
+    blueprint = { scriptDesign: finalized.value.scriptDesign, subjects: [...subjects.values()] };
+  }
+  const frozenBlueprint = blueprint;
   const input = (text: string) => ({
     sharedContext: structureSharedContext(
       { project: plan.project, text: text + headingGuide },
       blueprint,
     ),
-    subjectNames: episodeSubjectNames(blueprint.subjects),
-    action: 'script_confirm' as const,
+    subjectNames: episodeSubjectNames(frozenBlueprint.subjects),
+    action: existingBlueprint ? ('script_resplit' as const) : ('script_confirm' as const),
     episodeCount: titled.length || plan.episodeCount,
     episodeDurationSeconds: plan.episodeDurationSeconds,
     instruction: plan.instruction,
@@ -350,8 +353,15 @@ export async function executeScriptTask(
   }
 
   const plan = task.input;
-  if (task.action === 'script_confirm' && plan.sourcePartEnds)
-    return compileLongScript(run, plan, plan.sourcePartEnds, snapshot);
+  if (plan.sourcePartEnds)
+    return compileLongScript(
+      run,
+      plan,
+      plan.sourcePartEnds,
+      snapshot,
+      task.action === 'script_resplit' ? task.input.blueprint : undefined,
+    );
+
   const checkpoint = task.scriptCheckpoint;
   let blueprint;
   if (checkpoint) blueprint = checkpoint.blueprint;

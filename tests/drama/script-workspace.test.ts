@@ -2383,3 +2383,80 @@ it('resumes known failed and unstarted episodes on the original task after resta
   ]);
   expect(f.modelRequests).toHaveLength(before + 10);
 });
+
+it('repartitions a long hand-edited structure without restoring the uploaded manuscript', async () => {
+  const p = await project('旧上传稿：阿青没有拿到旧钥匙。');
+  const path = base(p.id) + '/script';
+  await confirm(p.id);
+  const { data } = await json<ActiveStructure>(await call(path + '/structure'));
+  const texts = [
+    '用户手稿头：阿青找到了失踪者。\n' + '雨'.repeat(4_100),
+    '人工改写的反转：写信的人其实是阿青的老师。\n' + '雪'.repeat(4_100),
+    '用户手稿尾：阿青与老师完成约定。',
+  ];
+  await json(
+    await call(
+      path + '/structure',
+      {
+        requestId: randomUUID(),
+        baseRevision: 3,
+        operations: data.items.map(({ itemId }, index) => ({
+          op: 'update',
+          itemId,
+          changes: { text: texts[index]! },
+        })),
+      },
+      'PATCH',
+    ),
+  );
+  const small = await f.chat(f.owner.userId, 8192);
+  const paused = vi.spyOn(DramaTaskRunner.prototype, 'round').mockResolvedValue();
+  let accepted: TaskRow;
+  let ends: readonly number[];
+  try {
+    accepted = await json<TaskRow>(
+      await call(path + '/structure/resplit', {
+        requestId: randomUUID(),
+        baseRevision: 4,
+        modelRef: small.modelRef,
+        episodeCount: 2,
+        instruction: '把现行三集拆成两集',
+      }),
+      202,
+    );
+    const stored = (
+      await f.pool.query('SELECT input FROM mio_drama_tasks WHERE id=$1', [accepted.id])
+    ).rows[0]!.input;
+    expect(stored.text).toBe(texts.join('\n\n'));
+    expect(stored.blueprint).toEqual(scriptBlueprint);
+    ends = stored.sourcePartEnds;
+    expect(ends.length).toBeGreaterThan(2);
+  } finally {
+    paused.mockRestore();
+  }
+
+  for (const [index] of ends.entries())
+    f.respond(JSON.stringify({ facts: '人工改稿片段 ' + (index + 1), subjects: [] }));
+  f.respond(
+    JSON.stringify({
+      episodes: episodeOutlines(2, '新版').episodes.map((episode, index) => ({
+        ...episode,
+        endPart: index === 0 ? 1 : ends.length,
+      })),
+    }),
+  );
+  const before = f.modelRequests.length;
+  f.drama.wake();
+  expect(await task(p.id, accepted.id)).toMatchObject({ state: 'succeeded', settledRevision: 5 });
+  const calls = f.modelRequests.slice(before).map(({ body }) => promptMessages(body).join('\n'));
+  expect(calls).toHaveLength(ends.length + 1);
+  expect(calls.join('\n')).toContain('人工改写的反转：写信的人其实是阿青的老师。');
+  expect(calls.join('\n')).not.toContain(p.workspace.text);
+  expect(calls.at(-1)).toContain('把现行三集拆成两集');
+  const { data: result } = await json<ActiveStructure>(await call(path + '/structure'));
+  expect(result).toMatchObject(scriptBlueprint);
+  expect(result.items.map(({ itemId }) => itemId)).toEqual(
+    data.items.slice(0, 2).map(({ itemId }) => itemId),
+  );
+  expect(result.items.map(({ text }) => text).join('')).toBe(texts.join('\n\n'));
+});

@@ -17,6 +17,7 @@ import type { ScriptWorkspace } from './script-workspace.ts';
 import { publishStructure } from './script-publish.ts';
 import type { PublishInput } from './script-contracts.ts';
 import { structureFitsBudget } from './structure-limits.ts';
+import { editScriptBlueprint } from './script-blueprint-edit.ts';
 
 export class ScriptStore {
   readonly workspace: ScriptWorkspace;
@@ -93,8 +94,19 @@ export class ScriptStore {
         editable(workspace);
         const current = await this.workspace.requireStructure(client, projectId);
         let items = [...current.data.items];
+        let blueprint = {
+          scriptDesign: current.data.scriptDesign,
+          subjects: current.data.subjects,
+        };
         for (const operation of input.operations) {
-          if (operation.op === 'add') {
+          if (
+            operation.op === 'updateDesign' ||
+            operation.op === 'addSubject' ||
+            operation.op === 'updateSubject' ||
+            operation.op === 'removeSubject'
+          ) {
+            blueprint = editScriptBlueprint(blueprint, items, operation);
+          } else if (operation.op === 'add') {
             if (
               items.some((item) => item.itemId === operation.item.itemId) ||
               operation.index > items.length
@@ -131,7 +143,7 @@ export class ScriptStore {
         }
         if (items.length < 1 || items.length > MAX_DRAMA_EPISODES)
           throw new DramaError(HTTP_STATUS.CONFLICT, 'STRUCTURE_EPISODE_LIMIT');
-        const structure = { ...current.data, items };
+        const structure = { ...current.data, ...blueprint, items };
         if (!structureFitsBudget(structure))
           throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'STRUCTURE_TOO_LARGE');
         const saved = await this.workspace.save(client, ownerId, projectId, {

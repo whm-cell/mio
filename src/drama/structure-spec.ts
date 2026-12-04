@@ -90,6 +90,23 @@ export const structureBlueprintSpec = scriptSpec<
   parseBlueprint,
 );
 
+export const structureBlueprintRefreshSpec = scriptSpec<
+  { readonly sharedContext: string; readonly instruction: string },
+  ScriptBlueprint
+>(
+  'drama.script_blueprint_refresh@v1',
+  0.2,
+  ({ sharedContext, instruction }) => ({
+    system: scriptBlueprintSystem,
+    sharedContext,
+    prompt: [
+      '依据当前各集正文重新提取四项剧本设计和主体库。已有蓝图中的主体名称供对照。分集正文和次序由工作区保留，无需重新创作。',
+      formatDataBlock('instruction', instruction),
+    ].join('\n'),
+  }),
+  parseBlueprint,
+);
+
 export const structureOutlinesSpec = scriptSpec<StructureOutlinesInput, readonly EpisodeOutline[]>(
   'drama.script_outlines@v1',
   0.3,

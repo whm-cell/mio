@@ -1959,3 +1959,118 @@ it('appends after the last legal high episode number and counts episodes indepen
     text: prior + '\n\n## 第206集：见面\n奶爸与主C在站台重聚。',
   });
 });
+
+it('edits blueprint fields and propagates roster changes, then refreshes only the blueprint', async () => {
+  const p = await project('上传原稿：钥匙落在山下。');
+  const path = base(p.id) + '/script';
+  await confirm(p.id);
+  const { data: initial } = await json<ActiveStructure>(await call(path + '/structure'));
+  const newText = '人工编排的新反转：阿青亲手把钥匙托付给老师。';
+  const newProp = { kind: 'prop', name: '丢失的铜钥匙', displayRole: '', description: '铜制钥匙' };
+  const edit = {
+    requestId: randomUUID(),
+    baseRevision: 3,
+    operations: [
+      { op: 'updateDesign', changes: { coreConflict: '人物需要决定是否把钥匙交给陌生人。' } },
+      { op: 'addSubject', subject: newProp },
+      {
+        op: 'update',
+        itemId: initial.items[1]!.itemId,
+        changes: { text: newText, props: [newProp.name] },
+      },
+      {
+        op: 'updateSubject',
+        kind: 'character',
+        name: '阿青',
+        changes: { name: '青禾', displayRole: '主人公', description: '手戴护腕的侦探' },
+      },
+      { op: 'updateSubject', kind: 'prop', name: newProp.name, changes: { name: '家传铜钥匙' } },
+    ],
+  };
+  const saved = await json<ScriptWorkspaceRow & { structure: ScriptStructure }>(
+    await call(path + '/structure', edit, 'PATCH'),
+  );
+  expect(await json(await call(path + '/structure', edit, 'PATCH'))).toEqual(saved);
+  expect(saved).toMatchObject({
+    revision: 4,
+    structure: { scriptDesign: { coreConflict: '人物需要决定是否把钥匙交给陌生人。' } },
+  });
+  expect(saved.structure.items.map(({ itemId, characters }) => [itemId, characters])).toEqual(
+    initial.items.map(({ itemId }) => [itemId, ['青禾']]),
+  );
+  expect(saved.structure.items[1]).toMatchObject({ text: newText, props: ['家传铜钥匙'] });
+  expect(saved.structure.subjects).toContainEqual({
+    kind: 'character',
+    name: '青禾',
+    displayRole: '主人公',
+    description: '手戴护腕的侦探',
+  });
+  await error(
+    await call(
+      path + '/structure',
+      {
+        requestId: randomUUID(),
+        baseRevision: 4,
+        operations: [{ op: 'addSubject', subject: { ...newProp, name: '家传铜钥匙' } }],
+      },
+      'PATCH',
+    ),
+    409,
+    'STRUCTURE_SUBJECT_CONFLICT',
+  );
+
+  const refreshedBlueprint = {
+    scriptDesign: scriptBlueprint.scriptDesign,
+    subjects: [
+      {
+        kind: 'scene',
+        name: '山上的教室',
+        displayRole: '',
+        description: '老师独自整理书柜的教室。',
+      },
+    ],
+  };
+  f.respond(JSON.stringify(refreshedBlueprint));
+  const before = f.modelRequests.length;
+  const job = await json<TaskRow>(
+    await call(path + '/structure/blueprint/extractions', {
+      requestId: randomUUID(),
+      baseRevision: 4,
+      modelRef: chat.modelRef,
+      instruction: '突出教室背景',
+    }),
+    202,
+  );
+  expect(job).toMatchObject({
+    action: 'script_blueprint_refresh',
+    templateVersion: 'drama.script_blueprint_refresh@v1',
+  });
+  expect(await task(p.id, job.id)).toMatchObject({ state: 'succeeded', settledRevision: 5 });
+  expect(f.modelRequests).toHaveLength(before + 1);
+  const messages = promptMessages(f.modelRequests[before]!.body);
+  expect(messages[1]).toContain(newText);
+  expect(messages[1]).not.toContain(p.workspace.text);
+  expect(messages.at(-1)).toContain('突出教室背景');
+  const { data: refreshed } = await json<ActiveStructure>(await call(path + '/structure'));
+  expect(refreshed.items).toEqual(saved.structure.items);
+  expect(refreshed.scriptDesign).toEqual(refreshedBlueprint.scriptDesign);
+  expect(refreshed.subjects.map(({ name }) => name)).toEqual(['山上的教室', '青禾', '家传铜钥匙']);
+
+  const removed = await json<ScriptWorkspaceRow & { structure: ScriptStructure }>(
+    await call(
+      path + '/structure',
+      {
+        requestId: randomUUID(),
+        baseRevision: 5,
+        operations: [{ op: 'removeSubject', kind: 'prop', name: '家传铜钥匙' }],
+      },
+      'PATCH',
+    ),
+  );
+  expect(removed.structure.items[1]).toMatchObject({
+    itemId: initial.items[1]!.itemId,
+    text: newText,
+    props: [],
+  });
+  expect(removed.structure.subjects.map(({ name }) => name)).toEqual(['山上的教室', '青禾']);
+});

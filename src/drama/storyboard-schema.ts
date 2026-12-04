@@ -60,7 +60,7 @@ CREATE INDEX IF NOT EXISTS mio_drama_shot_audio_order ON mio_drama_shot_audio_cl
 
 ALTER TABLE mio_drama_tasks DROP CONSTRAINT IF EXISTS mio_drama_tasks_action_check;
 ALTER TABLE mio_drama_tasks ADD CONSTRAINT mio_drama_tasks_action_check CHECK(action IN (
-  'script_confirm','script_resplit','episode_regenerate','subject_extract','subject_fields',
+  'script_confirm','script_resplit','episode_regenerate','script_blueprint_refresh','subject_extract','subject_fields',
   'subject_image','subject_edit','storyboard_generate','storyboard_rework','shot_image','shot_image_edit','shot_audio',
   'shot_video','shot_frame','shot_video_trim'
 ));

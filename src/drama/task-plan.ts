@@ -18,6 +18,7 @@ import { dialogueEpisodeBody, renderDialogueEpisode } from './script-dialogue-tu
 import { episodeSubjectNames } from './structure-spec-episode.ts';
 import {
   episodeRegenerateSpec,
+  structureBlueprintRefreshSpec,
   structureBlueprintSpec,
   structureOutlinesSpec,
   structureSharedContext,
@@ -68,6 +69,8 @@ export function scriptTaskTemplate(action: TaskAction): string {
       return structureBlueprintSpec.templateVersion;
     case 'script_resplit':
       return 'drama.script_resplit@v1';
+    case 'script_blueprint_refresh':
+      return structureBlueprintRefreshSpec.templateVersion;
     case 'episode_regenerate':
       return episodeRegenerateSpec.templateVersion;
   }
@@ -136,8 +139,10 @@ export function planStructure({
     return { action, input: { project: context, structure: current!, itemIndex, instruction } };
   }
 
-  const source = action === 'script_resplit' ? currentScriptText(current!) : text;
+  const source = action === 'script_confirm' ? text : currentScriptText(current!);
   if (source.trim().length === 0) throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_REQUIRED');
+  if (action === 'script_blueprint_refresh')
+    return { action, input: { text: source, project: context, structure: current!, instruction } };
   const plan: ScriptSplitPlan = {
     text: source,
     project: context,
@@ -155,6 +160,16 @@ export function planStructure({
 export function requireScriptTaskBudget(plan: ScriptTaskPlan, snapshot: PromptBudget) {
   if (plan.action === 'episode_regenerate') {
     requirePromptFit(snapshot, episodeRegenerateSpec.buildInput(regeneratePromptInput(plan.input)));
+    return;
+  }
+  if (plan.action === 'script_blueprint_refresh') {
+    requirePromptFit(
+      snapshot,
+      structureBlueprintRefreshSpec.buildInput({
+        sharedContext: structureSharedContext(plan.input, scriptBlueprint(plan.input.structure)),
+        instruction: plan.input.instruction,
+      }),
+    );
     return;
   }
   if (plan.action === 'script_confirm') {

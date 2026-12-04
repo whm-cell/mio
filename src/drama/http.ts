@@ -26,16 +26,20 @@ import {
 } from './script-contracts.ts';
 import {
   MAX_EPISODE_TEXT_BYTES,
+  MAX_SCRIPT_DESIGN_BYTES,
+  MAX_STRUCTURE_SUBJECT_DESCRIPTION_BYTES,
   MAX_STRUCTURE_SUBJECTS,
   MAX_STRUCTURE_SUBJECT_NAME_BYTES,
 } from './structure-limits.ts';
 import type {
   AdoptionInput,
+  BlueprintOperation,
   PublishInput,
   RestoreInput,
   RevisionInput,
   StructureOperation,
   StructurePatch,
+  StructureSubject,
   TaskInput,
 } from './script-contracts.ts';
 import type { ProviderPrincipal } from '../providers/contracts.ts';
@@ -327,9 +331,112 @@ function episodeDetails(item: Record<string, unknown>) {
   };
 }
 
+const structureDesignFields = [
+  'storySynopsis',
+  'storyBackground',
+  'worldSetting',
+  'coreConflict',
+] as const;
+const structureRosterFields = ['name', 'displayRole', 'description'] as const;
+function blueprintText(value: unknown, limit: number, required = false) {
+  const field = text(value, limit, required);
+  if (Buffer.byteLength(field) > limit) invalid();
+  return field;
+}
+function blueprintSubjectKind(value: unknown): StructureSubject['kind'] {
+  return choice(value, ['character', 'scene', 'prop']);
+}
+function blueprintDisplayRole(value: unknown, kind: StructureSubject['kind']) {
+  const role = blueprintText(value, 400);
+  if (kind !== 'character' && role !== '') invalid();
+  return role;
+}
+function blueprintOperation(
+  op: BlueprintOperation['op'],
+  operation: Record<string, unknown>,
+): BlueprintOperation {
+  if (op === 'updateDesign') {
+    keys(operation, ['op', 'changes']);
+    const changes = object(operation.changes);
+    keys(changes, structureDesignFields);
+    if (Object.keys(changes).length === 0) invalid();
+    return {
+      op,
+      changes: Object.fromEntries(
+        Object.entries(changes).map(([field, value]) => [
+          field,
+          blueprintText(value, MAX_SCRIPT_DESIGN_BYTES),
+        ]),
+      ),
+    };
+  }
+  if (op === 'addSubject') {
+    keys(operation, ['op', 'subject']);
+    const subject = object(operation.subject);
+    keys(subject, ['kind', ...structureRosterFields]);
+    const kind = blueprintSubjectKind(subject.kind);
+    return {
+      op,
+      subject: {
+        kind,
+        name: blueprintText(subject.name, MAX_STRUCTURE_SUBJECT_NAME_BYTES, true).trim(),
+        displayRole: blueprintDisplayRole(subject.displayRole, kind),
+        description: blueprintText(subject.description, MAX_STRUCTURE_SUBJECT_DESCRIPTION_BYTES),
+      },
+    };
+  }
+  const kind = blueprintSubjectKind(operation.kind);
+  const name = blueprintText(operation.name, MAX_STRUCTURE_SUBJECT_NAME_BYTES, true).trim();
+  if (op === 'removeSubject') {
+    keys(operation, ['op', 'kind', 'name']);
+    return { op, kind, name };
+  }
+  keys(operation, ['op', 'kind', 'name', 'changes']);
+  const changes = object(operation.changes);
+  keys(changes, structureRosterFields);
+  if (Object.keys(changes).length === 0) invalid();
+  return {
+    op,
+    kind,
+    name,
+    changes: {
+      ...(changes.name === undefined
+        ? {}
+        : { name: blueprintText(changes.name, MAX_STRUCTURE_SUBJECT_NAME_BYTES, true).trim() }),
+      ...(changes.displayRole === undefined
+        ? {}
+        : { displayRole: blueprintDisplayRole(changes.displayRole, kind) }),
+      ...(changes.description === undefined
+        ? {}
+        : {
+            description: blueprintText(
+              changes.description,
+              MAX_STRUCTURE_SUBJECT_DESCRIPTION_BYTES,
+            ),
+          }),
+    },
+  };
+}
+
 function structureOperation(value: unknown): StructureOperation {
   const operation = object(value);
-  const op = choice(operation.op, ['add', 'update', 'remove', 'reorder']);
+  const op = choice(operation.op, [
+    'add',
+    'update',
+    'remove',
+    'reorder',
+    'updateDesign',
+    'addSubject',
+    'updateSubject',
+    'removeSubject',
+  ]);
+  if (
+    op === 'updateDesign' ||
+    op === 'addSubject' ||
+    op === 'updateSubject' ||
+    op === 'removeSubject'
+  )
+    return blueprintOperation(op, operation);
   if (op === 'add') {
     keys(operation, ['op', 'item', 'index']);
     const item = object(operation.item);
@@ -1283,6 +1390,7 @@ type Kind =
   | 'confirm'
   | 'structure'
   | 'resplit'
+  | 'blueprint-refresh'
   | 'regenerate'
   | 'publish'
   | 'reopen'
@@ -1488,6 +1596,7 @@ function route(path: string): Route | undefined {
       'script/confirm': { kind: 'confirm', methods: ['POST'] },
       'script/structure': { kind: 'structure', methods: ['GET', 'PATCH'] },
       'script/structure/resplit': { kind: 'resplit', methods: ['POST'] },
+      'script/structure/blueprint/extractions': { kind: 'blueprint-refresh', methods: ['POST'] },
       'script/structure/publish': { kind: 'publish', methods: ['POST'] },
       'script/reopen': { kind: 'reopen', methods: ['POST'] },
       'script/revisions': { kind: 'revisions', methods: ['GET'] },
@@ -1726,6 +1835,9 @@ async function dispatch(
       return service.createTask(actor, id, 'script_confirm', null, taskInput(body));
     case 'resplit':
       return service.createTask(actor, id, 'script_resplit', null, taskInput(body));
+    case 'blueprint-refresh':
+      keys(body, ['requestId', 'baseRevision', 'modelRef', 'instruction']);
+      return service.createTask(actor, id, 'script_blueprint_refresh', null, taskInput(body));
     case 'regenerate':
       return service.createTask(
         actor,
@@ -1855,6 +1967,7 @@ export function createDramaHandler(
         [
           'confirm',
           'resplit',
+          'blueprint-refresh',
           'regenerate',
           'subject-extract',
           'subject-fields',

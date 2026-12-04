@@ -6,11 +6,13 @@ import type { StructuredPromptSpec } from '../prompts/contracts.ts';
 import type { PromptResult, PromptRuntime } from '../prompts/runner.ts';
 import type { ChatRuntimeSnapshot, ModelObservation } from '../providers/contracts.ts';
 import { executeDramaPrompt } from './prompt-execution.ts';
+import { retainReferencedSubjects } from './script-blueprint-edit.ts';
 import type { ScriptSplitPlan, ScriptStructure, TaskRow } from './script-contracts.ts';
 import type { EpisodeDraft } from './structure-spec-episode.ts';
 import { episodeSubjectNames } from './structure-spec-episode.ts';
 import {
   episodeRegenerateSpec,
+  structureBlueprintRefreshSpec,
   structureBlueprintSpec,
   structureEpisodeContentSpec,
   structureOutlinesSpec,
@@ -147,6 +149,28 @@ export async function executeScriptTask(
     return {
       state: 'succeeded',
       output: { schema, ...scriptBlueprint(plan.structure), items: [{ ...result.value, itemId }] },
+    };
+  }
+
+  if (task.action === 'script_blueprint_refresh') {
+    const plan = task.input;
+    const result = await run(
+      structureBlueprintRefreshSpec,
+      {
+        sharedContext: structureSharedContext(plan, scriptBlueprint(plan.structure)),
+        instruction: plan.instruction,
+      },
+      'blueprint-refresh',
+      true,
+    );
+    if (result.status !== 'succeeded') return taskFailure(result);
+    return {
+      state: 'succeeded',
+      output: {
+        ...plan.structure,
+        scriptDesign: result.value.scriptDesign,
+        subjects: retainReferencedSubjects(plan.structure, result.value.subjects),
+      },
     };
   }
 

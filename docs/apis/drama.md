@@ -245,9 +245,9 @@ ScriptStructure 使用 `mio.drama.structure.v1`，包含 `schema`、`scriptDesig
 - `subjects` 最多 54 项，每项包含 `kind`（`character | scene | prop`）、`name`、`displayRole` 和 `description`。主体名称非空且最多 300 UTF-8 字节，描述最多 16 KiB。非角色的 `displayRole` 为空。
 - `items` 为 1–200 个有序条目，每项包含稳定的 UUIDv4 `itemId`、`title`、`keyPlotPoints`、`characters`、`scenes`、`props`、`cliffhanger`、`summary`、`text`。标题非空且最多 100 字，摘要最多 3000 字，单集正文最多 256 KiB UTF-8。模型生成恰好两条 4–10 字要点、15–40 字且以句号结尾的钩子，以及仅引用冻结蓝图同类名称的主体数组。生成时 `summary` 为两条要点用顿号连接，手工摘要可独立编辑。
 
-`Task={id,projectId,requestId,baseRevision,action,itemId,state,modelRef,templateVersion,output,observations,errorCode,settledRevision}`。action 涵盖 `script_confirm | script_resplit | episode_regenerate | subject_extract | subject_fields | subject_image | subject_edit | storyboard_generate | storyboard_rework | shot_image | shot_image_edit | shot_audio | shot_video | shot_frame | shot_video_trim`；state 为 `pending | running | succeeded | failed | conflicted | unknown`。不返回入模上下文、路由快照或凭证；数据库仅保留加密凭证信封和去除 apiKey 的路由快照。observations 是现有 PromptRuntime 的出站观测摘要，不包含正文/思考/私有提示词。
+`Task={id,projectId,requestId,baseRevision,action,itemId,state,modelRef,templateVersion,output,observations,errorCode,settledRevision}`。action 涵盖 `script_confirm | script_resplit | episode_regenerate | script_blueprint_refresh | subject_extract | subject_fields | subject_image | subject_edit | storyboard_generate | storyboard_rework | shot_image | shot_image_edit | shot_audio | shot_video | shot_frame | shot_video_trim`；state 为 `pending | running | succeeded | failed | conflicted | unknown`。不返回入模上下文、路由快照或凭证；数据库仅保留加密凭证信封和去除 apiKey 的路由快照。observations 是现有 PromptRuntime 的出站观测摘要，不包含正文/思考/私有提示词。
 
-结构化任务受理时冻结输入、所选 `modelRef`、去除密钥的 `ChatRuntimeSnapshot` 和 `templateVersion`。剧本任务使用 `drama.script_confirm@v1`、`drama.script_resplit@v1`、`drama.episode_regenerate@v1`。主体和分镜任务沿用各自的模板、出站预算和分块规则。
+结构化任务受理时冻结输入、所选 `modelRef`、去除密钥的 `ChatRuntimeSnapshot` 和 `templateVersion`。剧本任务使用 `drama.script_confirm@v1`、`drama.script_resplit@v1`、`drama.episode_regenerate@v1`、`drama.script_blueprint_refresh@v1`。主体和分镜任务沿用各自的模板、出站预算和分块规则。
 
 剧本确认依次提取蓝图、生成全量大纲、为每集生成正文。确认沿用当前有效设定，自动集数由模型按剧情拆集。按集号验证连续大纲，以固定上限 4 并发执行每集正文。每集请求复用相同系统提示、已解析的项目风格、冻结蓝图和完整原稿，末条请求包含本集大纲及上一集的摘要与集尾停点。完稿后优先按标题复用已有条目 ID，其余按顺序复用可用 ID。模型须有 `contextWindow`，缺失为 409 MODEL_CONTEXT_WINDOW_REQUIRED。出站前核对完整输入及修复预算，首阶段放不下时受理返回 409 MODEL_CONTEXT_BUDGET_INSUFFICIENT。
 
@@ -350,6 +350,18 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 错误：404 STRUCTURE_ITEM_NOT_FOUND；409 STRUCTURE_REQUIRED/STRUCTURE_ITEM_CONFLICT/STRUCTURE_ORDER_CONFLICT/STRUCTURE_EPISODE_LIMIT/SCRIPT_PUBLISHED；编辑后的完整结构超出大小限额为 413 STRUCTURE_TOO_LARGE，不写入工作区或修订；其余见共同约定。
 
 副作用：事务性修改草稿，不修改已发布分集或资产持有，不调用模型。
+
+蓝图可在同一 operations 列表里编辑。updateDesign 的 changes 接受四项剧本设计中的一个或多个字段。addSubject 的 subject 包含 kind、name、displayRole、description。updateSubject 用 kind 和旧 name 定位，changes 可改名称、角色定位或描述。removeSubject 接收 kind 和 name。改名与删除同步当前分集的同类主体引用；分集的 ID、正文和顺序保留。重名返回 409 STRUCTURE_SUBJECT_CONFLICT，找不到条目返回 404 STRUCTURE_SUBJECT_NOT_FOUND。
+
+## POST /api/v1/drama-projects/{id}/script/structure/blueprint/extractions
+
+身份：已有当前草稿的 active 项目所有者。
+
+输入：{requestId,baseRevision,modelRef,instruction?}。
+
+成功：202 Task，action 为 script_blueprint_refresh。成功结算后更新四项设计与名单，保留每集正文、ID、顺序和当前阶段。仍被当前分集引用的名册条目继续保留。
+
+错误：409 STRUCTURE_REQUIRED，模型与预算错误同 confirm。
 
 ## POST /api/v1/drama-projects/{id}/script/structure/resplit
 

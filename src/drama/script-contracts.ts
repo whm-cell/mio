@@ -100,7 +100,23 @@ export interface TaskInput extends RevisionInput {
   readonly episodeDurationSeconds?: number | null;
   readonly instruction?: string;
 }
+type StructureSubjectChanges = Readonly<Partial<Omit<StructureSubject, 'kind'>>>;
+export type BlueprintOperation =
+  | { readonly op: 'updateDesign'; readonly changes: Readonly<Partial<ScriptDesign>> }
+  | { readonly op: 'addSubject'; readonly subject: StructureSubject }
+  | {
+      readonly op: 'updateSubject';
+      readonly kind: StructureSubject['kind'];
+      readonly name: string;
+      readonly changes: StructureSubjectChanges;
+    }
+  | {
+      readonly op: 'removeSubject';
+      readonly kind: StructureSubject['kind'];
+      readonly name: string;
+    };
 export type StructureOperation =
+  | BlueprintOperation
   | { readonly op: 'add'; readonly item: StructureItem; readonly index: number }
   | {
       readonly op: 'update';
@@ -122,7 +138,8 @@ export interface AdoptionInput extends RevisionInput {
 export interface RestoreInput extends RevisionInput {
   readonly revisionId: string;
 }
-export type TaskAction = 'script_confirm' | 'script_resplit' | 'episode_regenerate';
+export type TaskAction =
+  'script_confirm' | 'script_resplit' | 'episode_regenerate' | 'script_blueprint_refresh';
 export interface ScriptPromptSource {
   readonly text: string;
   readonly project: string;
@@ -140,6 +157,10 @@ export interface ScriptResplitPlan extends ScriptSplitPlan {
   readonly blueprint: ScriptBlueprint;
 }
 
+interface ScriptBlueprintRefreshPlan extends ScriptPromptSource {
+  readonly structure: ScriptStructure;
+  readonly instruction: string;
+}
 export interface EpisodeRegeneratePlan {
   readonly project: string;
   readonly structure: ScriptStructure;
@@ -166,7 +187,8 @@ interface ScriptTaskRow {
 export type ScriptTaskPlan =
   | { readonly action: 'script_confirm'; readonly input: ScriptSplitPlan }
   | { readonly action: 'script_resplit'; readonly input: ScriptResplitPlan }
-  | { readonly action: 'episode_regenerate'; readonly input: EpisodeRegeneratePlan };
+  | { readonly action: 'episode_regenerate'; readonly input: EpisodeRegeneratePlan }
+  | { readonly action: 'script_blueprint_refresh'; readonly input: ScriptBlueprintRefreshPlan };
 export type TaskRow = ScriptTaskRow & ScriptTaskPlan;
 
 export interface ScriptRevision {

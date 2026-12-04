@@ -30,7 +30,7 @@ import type { StoryboardTaskRow } from './storyboard-task-contracts.ts';
 const taskViewColumns = `id,owner_id AS "ownerId",project_id AS "projectId",request_id AS "requestId",base_revision AS "baseRevision",action,item_id AS "itemId",state,model_ref AS "modelRef",template_version AS "templateVersion",output,observations,error_code AS "errorCode",settled_revision AS "settledRevision"`;
 export const taskColumns = `${taskViewColumns},snapshot,input`;
 export const structuredTaskPredicate = `action IN
-  ('script_confirm','script_resplit','episode_regenerate','subject_extract','subject_fields','storyboard_generate','storyboard_rework')`;
+  ('script_confirm','script_resplit','episode_regenerate','script_blueprint_refresh','subject_extract','subject_fields','storyboard_generate','storyboard_rework')`;
 export type DramaProviders = Pick<
   ProviderService,
   'selectChat' | 'resolveChat' | 'snapshotAccount' | 'openAccountSnapshot'
@@ -266,7 +266,7 @@ export class DramaTaskStore {
             revision = (
               await this.workspace.save(client, task.ownerId, task.projectId, {
                 text: workspace.text,
-                stage: 'structured',
+                stage: task.action === 'script_blueprint_refresh' ? workspace.stage : 'structured',
                 source: 'confirm',
                 structure,
                 ...(task.action === 'script_confirm'

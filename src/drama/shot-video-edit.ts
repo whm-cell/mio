@@ -168,7 +168,7 @@ export async function probeShotVideoEdit(
   if (!probe?.hasVideo || !probe.width || !probe.height || !probe.sourceRanges?.video || !etag)
     throw new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VIDEO_EDIT_SOURCE_INVALID');
   const { video } = probe.sourceRanges;
-  const durationSeconds = video.end - video.start;
+  const durationSeconds = Number((video.end - video.start).toFixed(6));
   const ref = request.parameters.mode === 'video_ref';
   if (durationSeconds < (ref ? 2 : 3) - measureTolerance || durationSeconds > 15 + measureTolerance)
     throw new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VIDEO_EDIT_DURATION_UNSUPPORTED');
@@ -177,14 +177,15 @@ export async function probeShotVideoEdit(
   let postprocess: NonNullable<ShotVideoEditPlan['source']>['postprocess'] = null;
   if (ref) {
     const sorted = [...edit.durations].sort((a, b) => a - b);
-    const duration =
-      sorted.findLast((value) => value <= durationSeconds + measureTolerance) ?? sorted[0]!;
+    const duration = sorted.find((value) => value >= durationSeconds);
+    if (duration === undefined)
+      throw new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VIDEO_EDIT_DURATION_UNSUPPORTED');
     const ratio = closestRatio(edit.ratios, probe.width, probe.height);
     if (ratio === undefined)
       throw new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VIDEO_EDIT_ROUTE_UNSUPPORTED');
     parameters = { ...parameters, durationSeconds: duration, ratio };
     if (probe.hasAudio) postprocess = 'audio.remux';
-    else if (duration > durationSeconds + 0.05) postprocess = 'video.trim';
+    else if (duration > durationSeconds) postprocess = 'video.trim';
   }
   return {
     ...plan,
@@ -215,20 +216,24 @@ export async function finishShotVideoEdit(
   if (!operation) return video;
   const inputs = video.outputs.filter((output) => output.status === 'registered');
   const [result] = inputs;
-  if (inputs.length !== 1 || !result?.assetId || !result.durationSeconds)
+  if (
+    inputs.length !== 1 ||
+    !result?.assetId ||
+    !result.durationSeconds ||
+    result.durationSeconds + 0.001 < source.durationSeconds
+  )
     throw new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VIDEO_EDIT_OUTPUT_INVALID');
   const actor = { userId: ownerId };
   let job = await media.findForBusiness(actor, requestId);
   if (!job) {
     const output = { assetId: result.assetId };
-    const trim = source.durationSeconds < result.durationSeconds - 0.05;
     const request: MediaBusinessRequest =
       operation === 'audio.remux'
         ? {
             operation,
             requestId,
             inputs: [output, { assetId }],
-            parameters: trim ? { sourceDurationSeconds: source.durationSeconds } : {},
+            parameters: { sourceDurationSeconds: source.durationSeconds },
           }
         : {
             operation,
@@ -236,7 +241,7 @@ export async function finishShotVideoEdit(
             inputs: [output],
             parameters: {
               startSeconds: 0,
-              endSeconds: Math.min(source.durationSeconds, result.durationSeconds),
+              endSeconds: source.durationSeconds,
             },
           };
     const { context, sourceLabel, sourceSnapshot } = business;

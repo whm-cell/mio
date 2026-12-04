@@ -28,12 +28,8 @@ async function json<T>(response: Response, code = 200) {
   return (await response.json()) as T;
 }
 
-async function stage(modelId?: string, owner?: typeof f.owner) {
-  const native = await nativeShotVideoFixture(f, {
-    integrated: true,
-    ...(modelId ? { modelId } : {}),
-    ...(owner ? { owner } : {}),
-  });
+async function stage(options: Parameters<typeof nativeShotVideoFixture>[1] = {}) {
+  const native = await nativeShotVideoFixture(f, { ...options, integrated: true });
   onTestFinished(native.close);
   const ownerId = native.owner.userId;
   const project = await f.dramaStore.projects.create(ownerId, {
@@ -138,6 +134,7 @@ async function nextMedia(operation: MediaCommand['operation'], assetId?: string)
 
 async function publishMedia(command: MediaCommand, probe?: MediaProbe) {
   const prefix = mediaObjectPrefix(command.jobId, command.attemptId);
+  const name = command.operation === 'video.trim' ? 'trim.mp4' : 'remux.mp4';
   const file = (name: string, bytes: Buffer) => {
     const key = prefix + name;
     const sha256 = createHash('sha256').update(bytes).digest('hex');
@@ -159,8 +156,8 @@ async function publishMedia(command: MediaCommand, probe?: MediaProbe) {
           ? []
           : [
               {
-                ...file('remux.mp4', mp4),
-                name: 'remux.mp4',
+                ...file(name, mp4),
+                name,
                 role: 'primary',
                 contentType: 'video/mp4',
               },
@@ -181,21 +178,24 @@ async function publishMedia(command: MediaCommand, probe?: MediaProbe) {
   });
 }
 
-const probe = (seconds: number): MediaProbe => ({
+const probe = (seconds: number, hasAudio = true): MediaProbe => ({
   durationSeconds: seconds,
   format: 'mov,mp4',
   hasVideo: true,
-  hasAudio: true,
+  hasAudio,
   width: 1080,
   height: 1920,
   rotation: 0,
   sampleAspectRatio: '1:1',
   videoCodec: 'h264',
-  audioCodec: 'aac',
-  sampleRate: 48000,
-  channels: 1,
+  audioCodec: hasAudio ? 'aac' : null,
+  sampleRate: hasAudio ? 48000 : null,
+  channels: hasAudio ? 1 : null,
   fps: 30,
-  sourceRanges: { video: { start: 0, end: seconds }, audio: { start: 0, end: seconds } },
+  sourceRanges: {
+    video: { start: 0, end: seconds },
+    audio: hasAudio ? { start: 0, end: seconds } : null,
+  },
 });
 
 async function settle(
@@ -215,7 +215,7 @@ async function settle(
 }
 
 it('submits native 1080p edits for a held candidate, isolates the region and preserves the final choice', async () => {
-  const s = await stage('happyhorse-1.0-video-edit');
+  const s = await stage({ modelId: 'happyhorse-1.0-video-edit' });
   const base = { ...s.edit, mode: 'subtitle_remove' };
   const invalid = await s.submit({ ...base, region: { x: 0.9, y: 0.8, width: 0.2, height: 0.1 } });
   expect(invalid.status).toBe(400);
@@ -277,12 +277,12 @@ it('submits native 1080p edits for a held candidate, isolates the region and pre
 }, 28_000);
 
 it('anchors a declared Seedance 4K edit to the source aspect and restores audio before publishing the candidate', async () => {
-  const s = await stage();
+  const s = await stage({ durationOptions: [7, 8, 10] });
   const task = await json<EditTask>(
     await s.submit({ ...s.edit, mode: 'upscale', resolution: '4k' }),
     202,
   );
-  await publishMedia(await nextMedia('media.probe', s.source), probe(3.25));
+  await publishMedia(await nextMedia('media.probe', s.source), probe(7.75));
   await vi.waitFor(
     async () => {
       await s.native.advance();
@@ -298,14 +298,14 @@ it('anchors a declared Seedance 4K edit to the source aspect and restores audio 
   expect(s.native.submissions[0]).toMatchObject({
     resolution: '4k',
     ratio: '9:16',
-    duration: 4,
+    duration: 8,
     generate_audio: false,
     content: [
       { type: 'text', text: expect.stringContaining('4K') },
       { type: 'video_url', video_url: { url: expect.stringContaining(s.source) } },
     ],
   });
-  expect(remux.parameters).toEqual({ sourceDurationSeconds: 3.25 });
+  expect(remux.parameters).toEqual({ sourceDurationSeconds: 7.75 });
   expect(await s.observe(task)).toMatchObject({ state: 'running', output: [{ candidateIds: [] }] });
   const historyQuery = () =>
     f.pool.query<{ asset_id: string; producer_kind: string; display_prompt: string | null }>(
@@ -340,8 +340,70 @@ it('anchors a declared Seedance 4K edit to the source aspect and restores audio 
   expect((await s.current()).finalVideoCandidateId).toBe(s.candidate.id);
 }, 26_000);
 
+it('preserves the source length with silent and exact-slot video and rejects unsupported durations before submit', async () => {
+  const s = await stage({ owner: f.owner, durationOptions: [7, 8] });
+  const input = { ...s.edit, mode: 'upscale', resolution: '4k' };
+  const task = await json<EditTask>(await s.submit(input), 202);
+  await publishMedia(await nextMedia('media.probe', s.source), probe(7.75, false));
+  await vi.waitFor(
+    async () => {
+      await s.native.advance();
+      expect(f.mediaCommands.some(({ operation }) => operation === 'video.trim')).toBe(true);
+    },
+    { timeout: 14_000, interval: 75 },
+  );
+  const trim = await nextMedia('video.trim');
+  expect(trim.parameters).toEqual({ startSeconds: 0, endSeconds: 7.75 });
+  expect(s.native.submissions[0]).toMatchObject({ duration: 8, generate_audio: false });
+  expect(await s.observe(task)).toMatchObject({ state: 'running', output: [{ candidateIds: [] }] });
+  await publishMedia(trim);
+  expect((await settle(s, task, 'succeeded')).output[0]?.candidateIds).toHaveLength(1);
+
+  for (const [seconds, state] of [
+    [7, 'succeeded'],
+    [8.25, 'failed'],
+    [1.85, 'failed'],
+  ] as const) {
+    const assetId = await f.uploadOriginal(
+      `无声源片-${seconds}.mp4`,
+      'video/mp4',
+      mp4,
+      s.native.owner,
+    );
+    const candidate = await f.dramaStore.storyboardEditor.addCandidate(s.ownerId, s.shot.id, {
+      ...requestId(),
+      baseRevision: (await s.current()).revision,
+      assetId,
+      mediaType: 'video',
+      source: 'project_upload',
+    });
+    const edit = await json<EditTask>(
+      await s.submit({
+        ...input,
+        ...requestId(),
+        baseRevision: candidate.revision,
+        candidateId: candidate.id,
+      }),
+      202,
+    );
+    await publishMedia(await nextMedia('media.probe', assetId), probe(seconds, false));
+    const result = await settle(s, edit, state);
+    if (state === 'failed') {
+      expect(result).toMatchObject({
+        errorCode: 'SHOT_VIDEO_EDIT_DURATION_UNSUPPORTED',
+        output: [{ candidateIds: [] }],
+      });
+    } else {
+      expect(result.output[0]?.candidateIds).toHaveLength(1);
+    }
+  }
+  expect(s.native.submissions.map(({ duration }) => duration)).toEqual([8, 7]);
+  expect(f.mediaCommands.filter(({ operation }) => operation === 'video.trim')).toHaveLength(1);
+  expect((await s.current()).finalVideoCandidateId).toBe(s.candidate.id);
+}, 40_000);
+
 it('rejects unavailable 4K and short originals before provider traffic and keeps a lost supplier receipt unknown', async () => {
-  const unavailable = await stage(SEEDANCE_ARK_V25_MODEL_ID, f.other);
+  const unavailable = await stage({ modelId: SEEDANCE_ARK_V25_MODEL_ID, owner: f.other });
   expect(
     await json(
       await unavailable.submit({ ...unavailable.edit, mode: 'upscale', resolution: '4k' }),
@@ -351,7 +413,7 @@ it('rejects unavailable 4K and short originals before provider traffic and keeps
   expect(unavailable.native.submissions).toHaveLength(0);
   await unavailable.native.close();
 
-  const s = await stage('happyhorse-1.0-video-edit');
+  const s = await stage({ modelId: 'happyhorse-1.0-video-edit' });
   const input = { ...s.edit, mode: 'subtitle_remove' };
   const task = await json<EditTask>(await s.submit(input), 202);
   await publishMedia(await nextMedia('media.probe', s.source), probe(2.85));

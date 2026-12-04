@@ -759,6 +759,10 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 副作用：只读取保留版本。
 
+## GET /api/v1/drama-episodes/{episodeId}/storyboard/versions/{setId}
+
+分集所属项目所有者可读取指定保留版本，归档后也可读取。成功返回 200 `{set,shots}`，使用与当前分镜相同的 `ShotView` 和镜头顺序。媒体仍通过已有项目上下文签发。其它所有者、不属于本分集或不存在的版本返回 404 `STORYBOARD_VERSION_NOT_FOUND`。读取及媒体签发均无分镜更新或生成副作用。
+
 ## POST /api/v1/drama-episodes/{episodeId}/storyboard/versions/{setId}/restore
 
 身份：active 项目所有者。

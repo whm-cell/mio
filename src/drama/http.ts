@@ -1347,6 +1347,7 @@ type Kind =
   | 'subject-history'
   | 'storyboard'
   | 'storyboard-versions'
+  | 'storyboard-version'
   | 'storyboard-generations'
   | 'storyboard-workbook'
   | 'storyboard-order'
@@ -1398,9 +1399,12 @@ function storyboardRoute(path: string): Route | undefined {
     const selected =
       suffix !== undefined && Object.hasOwn(routes, suffix) ? routes[suffix] : undefined;
     if (selected) return { ...selected, id };
-    const source = suffix?.match(/^storyboard\/versions\/([^/]+)\/restore$/)?.[1];
+    const version = suffix?.match(/^storyboard\/versions\/([^/]+)(\/restore)?$/);
+    const source = version?.[1];
     if (source && isUuidV4(source))
-      return { kind: 'storyboard-restore', id, childId: source, methods: ['POST'] };
+      return version?.[2]
+        ? { kind: 'storyboard-restore', id, childId: source, methods: ['POST'] }
+        : { kind: 'storyboard-version', id, childId: source, methods: ['GET'] };
   }
   const shot = path.match(/^\/api\/v1\/drama-shots\/([^/]+)(?:\/([^/]+)(?:\/([^/]+))?)?$/);
   if (!shot?.[1] || !isUuidV4(shot[1])) return;
@@ -1678,6 +1682,8 @@ async function dispatch(
       return service.run((store) => store.storyboards.get(ownerId, id));
     case 'storyboard-versions':
       return service.run((store) => store.storyboards.versions(ownerId, id));
+    case 'storyboard-version':
+      return service.run((store) => store.storyboards.version(ownerId, id, selected.childId!));
     case 'storyboard-generations':
       return service.submitStoryboard(actor, id, generateStoryboardInput(body));
     case 'storyboard-rework':

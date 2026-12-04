@@ -221,14 +221,7 @@ export class StoryboardEditor {
           await db.episode(client, ownerId, episodeId);
           const current = await this.store.current(client, episodeId);
           checkSetRevision(current, input.baseSetRevision);
-          const target = (
-            await client.query<StoryboardSetRow>(
-              `SELECT ${storyboardSetColumns} FROM mio_drama_storyboard_sets WHERE episode_id=$1 AND id=$2`,
-              [episodeId, setId],
-            )
-          ).rows[0];
-          if (target === undefined)
-            throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STORYBOARD_VERSION_NOT_FOUND');
+          const target = await this.store.findVersion(client, ownerId, episodeId, setId);
           if (target.isCurrent) return target;
           await client.query('UPDATE mio_drama_storyboard_sets SET is_current=false WHERE id=$1', [
             current!.id,

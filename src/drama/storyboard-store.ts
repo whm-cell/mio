@@ -138,6 +138,26 @@ export class StoryboardStore {
     });
   }
 
+  async findVersion(client: Query, ownerId: string, episodeId: string, setId: string) {
+    const set = (
+      await client.query<StoryboardSetRow>(
+        `SELECT ${storyboardSetColumns} FROM mio_drama_storyboard_sets
+        WHERE owner_id=$1 AND episode_id=$2 AND id=$3`,
+        [ownerId, episodeId, setId],
+      )
+    ).rows[0];
+    if (set === undefined)
+      throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STORYBOARD_VERSION_NOT_FOUND');
+    return set;
+  }
+
+  version(ownerId: string, episodeId: string, setId: string) {
+    return this.db.read(async (client) => {
+      const set = await this.findVersion(client, ownerId, episodeId, setId);
+      return { set, shots: await this.shotViews(client, await this.listShots(client, set.id)) };
+    });
+  }
+
   async shotViews(client: Query, shots: readonly ShotRow[]) {
     if (shots.length === 0) return [];
     const finals = shots.flatMap(({ finalImageCandidateId, finalVideoCandidateId }) =>

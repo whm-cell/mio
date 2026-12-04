@@ -151,6 +151,7 @@ export interface ScriptSplitPlan extends ScriptPromptSource {
   readonly episodeCount: number | null;
   readonly episodeDurationSeconds: number | null;
   readonly previousItems: readonly EpisodeIdentity[];
+  readonly sourcePartEnds?: readonly number[];
 }
 
 export interface ScriptResplitPlan extends ScriptSplitPlan {

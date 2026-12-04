@@ -64,3 +64,17 @@ export const episodeRegenerateSystem = [
   episodeFields,
   episodeBody,
 ].join('\n');
+
+export const scriptPartFactsSystem = [
+  UNTRUSTED_MATERIAL_DECLARATION,
+  '你负责核对长篇剧本中的一个连续原文片段。提取片段中的行动、因果、转折、集尾停点及可确认的人物和主体。记录片段开始和最后发生的关键事，保留只在片段末尾出现的事实。',
+  '只输出严格 JSON，根字段 facts 和 subjects。facts 在 1800 UTF-8 字节内按原文顺序写清剧情，拒绝堆砌套话或接写。subjects 收录有稳定身份或实际作用的主体，每项为 kind、name、displayRole、description，使用原有名称。kind 为 character、scene 或 prop。非角色的 displayRole 为空字符串。',
+].join('\n');
+
+export const longScriptOutlinesSystem = [
+  scriptOutlinesSystem.replace(
+    '每个大纲只含 episodeNumber、title、keyPlotPoints、characters、scenes、props、cliffhanger。',
+    '每个大纲只含 episodeNumber、title、keyPlotPoints、characters、scenes、props、cliffhanger、endPart。',
+  ),
+  '输入原稿是顺序编号的原文片段事实。endPart 表示本集结束所使用的片段编号（从 1 开始、含该片段）。首集从片段 1 开始，之后每集从上一集 endPart 加一开始，最后一集用完全部片段。每集至少使用一个片段，不重叠、不跳过。',
+].join('\n');

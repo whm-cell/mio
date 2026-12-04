@@ -18,7 +18,7 @@ import type {
   TaskInput,
   TaskRow,
 } from './script-contracts.ts';
-import { planStructure, requireScriptTaskBudget, scriptTaskTemplate } from './task-plan.ts';
+import { planStructure, prepareScriptTaskBudget, scriptTaskTemplate } from './task-plan.ts';
 import { structureFitsBudget } from './structure-limits.ts';
 import type { SubjectImageTaskRow, SubjectTaskRow } from './subject-contracts.ts';
 import type { ShotMediaTaskRow } from './shot-media-contracts.ts';
@@ -143,7 +143,7 @@ export class DramaTaskStore {
     if (source.response !== undefined) return source.response;
 
     const { project, workspace, style } = source;
-    const plan = planStructure({
+    const requestedPlan = planStructure({
       action,
       request: action === 'script_confirm' ? { ...workspace.dialogueSettings, ...input } : input,
       text: workspace.text,
@@ -153,7 +153,7 @@ export class DramaTaskStore {
       current: workspace.current,
     });
     const { snapshot, credential } = await freezeDramaChat(providers, actor, input.modelRef);
-    requireScriptTaskBudget(plan, snapshot);
+    const plan = prepareScriptTaskBudget(requestedPlan, snapshot);
     const template = scriptTaskTemplate(action);
     assertTemplateVersion(template);
     const parameters = [

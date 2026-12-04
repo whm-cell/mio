@@ -338,3 +338,13 @@ export function dialogueExcerpt(text: string, scope: DialogueScope): string | nu
   );
   return matches.length === 1 ? matches[0]! : null;
 }
+
+/** Preserve each original body after its heading, including original line separators. */
+export function orderedScriptEpisodes(text: string) {
+  const episodes = sections(text, '集');
+  if (!episodes.length || episodes.some(({ number }, index) => number !== index + 1)) return [];
+  return episodes.map((episode) => ({
+    title: episode.title || '第' + episode.number + '集',
+    text: text.slice(episode.bodyStart, episode.end),
+  }));
+}

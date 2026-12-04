@@ -14,10 +14,17 @@ import type {
   TaskAction,
   TaskInput,
 } from './script-contracts.ts';
-import { dialogueEpisodeBody, renderDialogueEpisode } from './script-dialogue-turn.ts';
+import { splitPromptText } from './prompt-plan.ts';
+import { MAX_DRAMA_EPISODES } from './script-contracts.ts';
+import {
+  dialogueEpisodeBody,
+  orderedScriptEpisodes,
+  renderDialogueEpisode,
+} from './script-dialogue-turn.ts';
 import { episodeSubjectNames } from './structure-spec-episode.ts';
 import {
   episodeRegenerateSpec,
+  scriptPartFactsSpec,
   structureBlueprintRefreshSpec,
   structureBlueprintSpec,
   structureOutlinesSpec,
@@ -156,11 +163,42 @@ export function planStructure({
     : { action, input: { ...plan, blueprint: scriptBlueprint(current!) } };
 }
 
-/** Preflight the selected route before admitting the first complete-source stage. */
-export function requireScriptTaskBudget(plan: ScriptTaskPlan, snapshot: PromptBudget) {
+export function titledLongEpisodes(plan: ScriptSplitPlan) {
+  const episodes = orderedScriptEpisodes(plan.text);
+  return plan.instruction.trim() === '' &&
+    (plan.episodeCount === null || plan.episodeCount === episodes.length) &&
+    episodes.length <= MAX_DRAMA_EPISODES &&
+    episodes.every(({ title, text }) => Array.from(title).length <= 100 && text.trim())
+    ? episodes
+    : [];
+}
+
+function planLongConfirmation(plan: ScriptSplitPlan, snapshot: PromptBudget): ScriptSplitPlan {
+  const requestedParts = titledLongEpisodes(plan).length ? 1 : (plan.episodeCount ?? 1);
+  const maxLength = Math.ceil(plan.text.length / requestedParts);
+  const ends: number[] = [];
+  let offset = 0;
+  for (const part of splitPromptText(plan.text, (text) => {
+    if (text.length > maxLength) return false;
+    const built = scriptPartFactsSpec.buildInput({ project: plan.project, text });
+    return estimateTokens(built.prompt) <= remainingScriptPromptTokens(snapshot, built);
+  })) {
+    offset += part.length;
+    ends.push(offset);
+  }
+  if (ends.length < requestedParts || ends.length > MAX_DRAMA_EPISODES)
+    throw new DramaError(HTTP_STATUS.CONFLICT, 'MODEL_CONTEXT_BUDGET_INSUFFICIENT');
+  return { ...plan, sourcePartEnds: ends };
+}
+
+/** Freeze a bounded source plan before any model dispatch. */
+export function prepareScriptTaskBudget(
+  plan: ScriptTaskPlan,
+  snapshot: PromptBudget,
+): ScriptTaskPlan {
   if (plan.action === 'episode_regenerate') {
     requirePromptFit(snapshot, episodeRegenerateSpec.buildInput(regeneratePromptInput(plan.input)));
-    return;
+    return plan;
   }
   if (plan.action === 'script_blueprint_refresh') {
     requirePromptFit(
@@ -170,14 +208,14 @@ export function requireScriptTaskBudget(plan: ScriptTaskPlan, snapshot: PromptBu
         instruction: plan.input.instruction,
       }),
     );
-    return;
+    return plan;
   }
   if (plan.action === 'script_confirm') {
-    requirePromptFit(
-      snapshot,
-      structureBlueprintSpec.buildInput({ sharedContext: structureSharedContext(plan.input) }),
-    );
-    return;
+    const built = structureBlueprintSpec.buildInput({
+      sharedContext: structureSharedContext(plan.input),
+    });
+    if (estimateTokens(built.prompt) <= remainingScriptPromptTokens(snapshot, built)) return plan;
+    return { action: plan.action, input: planLongConfirmation(plan.input, snapshot) };
   }
   const { blueprint, episodeCount, episodeDurationSeconds, instruction } = plan.input;
   requirePromptFit(
@@ -191,4 +229,5 @@ export function requireScriptTaskBudget(plan: ScriptTaskPlan, snapshot: PromptBu
       instruction,
     }),
   );
+  return plan;
 }

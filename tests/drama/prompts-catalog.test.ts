@@ -4,7 +4,7 @@ import { buildConversationSystemPrompt } from '../../src/conversations/prompt.ts
 import type { EpisodeRow, ProjectRow, WorkspaceRow } from '../../src/drama/contracts.ts';
 import type { ScriptTaskPlan, TaskRow } from '../../src/drama/script-contracts.ts';
 import { DramaTaskRunner } from '../../src/drama/task-runner.ts';
-import { requireScriptTaskBudget } from '../../src/drama/task-plan.ts';
+import { prepareScriptTaskBudget } from '../../src/drama/task-plan.ts';
 import { estimateTokens } from '../../src/prompts/budget.ts';
 import {
   episodeRegenerateSpec,
@@ -167,7 +167,7 @@ it('builds four stage-specific systems with escaped inputs and a stable single-e
   ]).toEqual([0.2, 0.3, 0.35, 0.7]);
 });
 
-it('rejects one-token over budget with the full source and single repair reservation', () => {
+it('reserves one repair and switches to a bounded source plan when the full source is one token over', () => {
   const maxOutputTokens = 1024;
   const plan: ScriptTaskPlan = {
     action: 'script_confirm',
@@ -188,10 +188,17 @@ it('rejects one-token over budget with the full source and single repair reserva
     estimateTokens(built.prompt) +
     maxOutputTokens * 2 +
     1024;
-  expect(() => requireScriptTaskBudget(plan, { maxOutputTokens, contextWindow })).not.toThrow();
-  expect(() =>
-    requireScriptTaskBudget(plan, { maxOutputTokens, contextWindow: contextWindow - 1 }),
-  ).toThrow(expect.objectContaining({ code: 'MODEL_CONTEXT_BUDGET_INSUFFICIENT' }));
+  expect(prepareScriptTaskBudget(plan, { maxOutputTokens, contextWindow })).toEqual(plan);
+  const lesser = prepareScriptTaskBudget(plan, {
+    maxOutputTokens,
+    contextWindow: contextWindow - 1,
+  });
+  expect(lesser).toMatchObject({
+    action: 'script_confirm',
+    input: { text: plan.input.text, sourcePartEnds: expect.any(Array) },
+  });
+  if (lesser.action !== 'script_confirm') throw new Error('expected script confirmation');
+  expect(lesser.input.sourcePartEnds?.at(-1)).toBe(plan.input.text.length);
 });
 
 it('rejects placeholders, presentation boilerplate, redundant design and camera-only scene names', () => {

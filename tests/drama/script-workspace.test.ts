@@ -514,8 +514,8 @@ it('preserves matched downstream holders and blocks removed downstream episodes 
   ).toEqual([episodes[0]!.id, episodes[2]!.id]);
 });
 
-it('rejects a model window that cannot hold the complete source before dispatch', async () => {
-  const smallChat = await f.chat(f.other.userId, 8192);
+it('rejects a model window that cannot fit a source part and repair before dispatch', async () => {
+  const smallChat = await f.chat(f.other.userId, 4096);
   const text = Array.from(
     { length: 7 },
     (_, index) => `场景${index + 1}\n${'线索与人物动作。'.repeat(300)}\n\n`,
@@ -2137,3 +2137,103 @@ it('checks missed named characters against the whole original before closing dow
   ]);
   expect(data.items.map(({ characters }) => characters)).toEqual([['阿青'], ['阿青', '老魏']]);
 });
+
+it.each([true, false])(
+  'compiles a manuscript beyond the selected route window, with authored headings %s',
+  async (titled) => {
+    const small = await f.chat(f.other.userId, 8192);
+    const bodies = [
+      '首个事实：阿青拿到一把铜钥匙。\n' + '石'.repeat(4_300) + '\n\n',
+      '故事继续：阿青沿铁路线寻找所有者。\n' +
+        '沙'.repeat(4_300) +
+        '\n最后事实：老魏交还了铜钥匙。',
+    ];
+    const titles = ['门前拾物', '故事终点'];
+    const source = titled
+      ? bodies
+          .map((body, index) => '## 第' + (index + 1) + '集：' + titles[index] + '\n' + body)
+          .join('')
+      : bodies.join('');
+    const p = await project(source, f.other.cookie);
+    const path = base(p.id) + '/script';
+    const read = (url: string, payload?: unknown) =>
+      call(url, payload, payload === undefined ? 'GET' : 'POST', f.other.cookie);
+    const paused = vi.spyOn(DramaTaskRunner.prototype, 'round').mockResolvedValue();
+    let accepted: TaskRow;
+    let partEnds: number[];
+    try {
+      accepted = await json<TaskRow>(
+        await read(path + '/confirm', {
+          requestId: randomUUID(),
+          baseRevision: 2,
+          modelRef: small.modelRef,
+          episodeCount: 2,
+        }),
+        202,
+      );
+      const { rows } = await f.pool.query('SELECT input FROM mio_drama_tasks WHERE id=$1', [
+        accepted.id,
+      ]);
+      partEnds = rows[0]!.input.sourcePartEnds;
+      expect(partEnds.length).toBeGreaterThan(1);
+      expect(partEnds.at(-1)).toBe(source.length);
+      expect(rows[0]!.input.text).toBe(source);
+    } finally {
+      paused.mockRestore();
+    }
+    const oldWei = {
+      kind: 'character',
+      name: '老魏',
+      displayRole: '掌柜',
+      description: '在故事最后归还钥匙的人。',
+    };
+    for (const [index] of partEnds.entries()) {
+      const initial = index === 0;
+      const final = index === partEnds.length - 1;
+      f.respond(
+        JSON.stringify({
+          facts: initial
+            ? '第一片段阿青拿到铜钥匙。'
+            : final
+              ? '最后片段老魏交还铜钥匙。'
+              : '阿青沿着铁轨查访。',
+          subjects: initial ? scriptBlueprint.subjects : final ? [oldWei] : [],
+        }),
+      );
+    }
+    f.respond(JSON.stringify(scriptBlueprint));
+    const outlines = episodeOutlines(2);
+    outlines.episodes[1]!.characters = ['阿青', '老魏'];
+    if (titled) f.respond(JSON.stringify(outlines));
+    else {
+      const ranges = outlines.episodes.map((outline, index) => ({
+        ...outline,
+        endPart: index === 0 ? 1 : partEnds.length,
+      }));
+      f.respond(JSON.stringify({ episodes: [ranges[0], { ...ranges[1], endPart: 1 }] }));
+      f.respond(JSON.stringify({ episodes: ranges }));
+    }
+    const before = f.modelRequests.length;
+    f.drama.wake();
+    await expect
+      .poll(
+        async () => (await json<TaskRow>(await read(base(p.id) + '/tasks/' + accepted.id))).state,
+        { timeout: 12000 },
+      )
+      .toBe('succeeded');
+    const calls = f.modelRequests.slice(before).map(({ body }) => promptMessages(body));
+    expect(calls).toHaveLength(partEnds.length + (titled ? 2 : 3));
+    expect(calls[0]![1]).toContain('首个事实');
+    expect(calls[partEnds.length - 1]![1]).toContain('最后事实');
+    expect(calls[partEnds.length]![1]).toContain('第一片段阿青拿到铜钥匙');
+    expect(calls[partEnds.length]![1]).toContain('最后片段老魏交还铜钥匙');
+    const { data } = await json<ActiveStructure>(await read(path + '/structure'));
+    expect(data.subjects).toContainEqual(oldWei);
+    expect(data.items).toHaveLength(2);
+    expect(data.items.every((item) => !Object.hasOwn(item, 'episodeNumber'))).toBe(true);
+    if (titled) {
+      expect(data.items.map((item) => item.title)).toEqual(titles);
+      expect(data.items.map((item) => item.text)).toEqual(bodies);
+    } else expect(data.items.map((item) => item.text).join('')).toBe(source);
+  },
+);

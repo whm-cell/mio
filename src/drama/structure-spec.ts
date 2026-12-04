@@ -1,7 +1,10 @@
+import { extractStrictJson } from '../prompts/contracts.ts';
 import type { ParseResult, PromptInput, StructuredPromptSpec } from '../prompts/contracts.ts';
 import { formatDataBlock } from '../prompts/envelope.ts';
 import {
   episodeRegenerateSystem,
+  longScriptOutlinesSystem,
+  scriptPartFactsSystem,
   scriptBlueprintCharacterAuditSystem,
   scriptBlueprintSystem,
   scriptEpisodeContentSystem,
@@ -13,7 +16,12 @@ import type {
   StructureItem,
   StructureSubject,
 } from './script-contracts.ts';
-import { parseBlueprint, parseBlueprintCharacterAudit } from './structure-spec-blueprint.ts';
+import {
+  parseBlueprint,
+  parseBlueprintCharacterAudit,
+  parseScriptPartFacts,
+} from './structure-spec-blueprint.ts';
+import { exactFields, invalidStructure } from './structure-spec-fields.ts';
 import { parseEpisodeDraft, parseOutlines } from './structure-spec-episode.ts';
 import type {
   EpisodeDraft,
@@ -83,15 +91,17 @@ function scriptSpec<TInput, TOutput>(
 }
 
 export const structureBlueprintSpec = scriptSpec<
-  { readonly sharedContext: string },
+  { readonly sharedContext: string; readonly fragments?: true },
   ScriptBlueprint
 >(
   'drama.script_confirm@v1',
   0.2,
-  ({ sharedContext }) => ({
+  ({ sharedContext, fragments }) => ({
     system: scriptBlueprintSystem,
     sharedContext,
-    prompt: '通读原稿，提取剧本设计和主体库。',
+    prompt: fragments
+      ? '综合按原始顺序列出的各片段事实，形成完整剧本设计。保留最末片段的转折和结果，沿用已有主体的规范名称。'
+      : '通读原稿，提取剧本设计和主体库。',
   }),
   parseBlueprint,
 );
@@ -171,4 +181,75 @@ export const episodeRegenerateSpec = scriptSpec<EpisodeRegenerateInput, EpisodeD
     ].join('\n'),
   }),
   (raw, input) => parseEpisodeDraft(raw, input.subjectNames),
+);
+
+export const scriptPartFactsSpec = scriptSpec(
+  'drama.script_part_facts@v1',
+  0.2,
+  (source: ScriptPromptSource) => ({
+    system: scriptPartFactsSystem,
+    sharedContext: structureSharedContext(source),
+    prompt: '核对并提取当前片段。',
+  }),
+  parseScriptPartFacts,
+);
+
+function parseLongOutlines(
+  raw: string,
+  input: StructureOutlinesInput & { readonly partCount: number },
+): ParseResult<readonly { outline: EpisodeOutline; endPart: number }[]> {
+  const parsed = extractStrictJson(raw);
+  if (!parsed.ok) return parsed;
+  if (!exactFields(parsed.value, ['episodes']) || !Array.isArray(parsed.value.episodes))
+    return invalidStructure(['episodes'], '提供包含 endPart 的连续分集大纲。');
+
+  const ends: number[] = [];
+  const details: unknown[] = [];
+  for (const [index, episode] of parsed.value.episodes.entries()) {
+    if (typeof episode !== 'object' || episode === null || Array.isArray(episode))
+      return invalidStructure(['episodes', index], '必须提供一个大纲对象。');
+    const { endPart, ...outline } = episode as Record<string, unknown>;
+    if (
+      typeof endPart !== 'number' ||
+      !Number.isInteger(endPart) ||
+      endPart <= (ends.at(-1) ?? 0) ||
+      endPart > input.partCount
+    )
+      return invalidStructure(['episodes', index, 'endPart'], '片段编号必须连续覆盖原稿。');
+    ends.push(endPart);
+    details.push(outline);
+  }
+  if (ends.at(-1) !== input.partCount)
+    return invalidStructure(['episodes'], '最后一集必须覆盖到原稿的最后一个片段。');
+
+  const outlines = parseOutlines(
+    JSON.stringify({ episodes: details }),
+    input.subjectNames,
+    input.episodeCount,
+  );
+  return outlines.ok
+    ? {
+        ok: true as const,
+        value: outlines.value.map((outline, index) => ({ outline, endPart: ends[index]! })),
+      }
+    : outlines;
+}
+
+export const scriptLongOutlinesSpec = scriptSpec(
+  'drama.script_long_outlines@v1',
+  0.3,
+  (input: StructureOutlinesInput & { readonly partCount: number }) => ({
+    system: longScriptOutlinesSystem,
+    sharedContext: input.sharedContext,
+    prompt: [
+      '根据全部片段事实选择各集的结束片段，保留原有事件及其顺序。',
+      'partCount: ' + input.partCount,
+      'episodeCount: ' +
+        input.episodeCount +
+        '；episodeDurationSeconds: ' +
+        input.episodeDurationSeconds,
+      formatDataBlock('instruction', input.instruction),
+    ].join('\n'),
+  }),
+  parseLongOutlines,
 );

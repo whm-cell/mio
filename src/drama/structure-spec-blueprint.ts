@@ -179,3 +179,21 @@ export function parseBlueprintCharacterAudit(
   }
   return parseSubjects(candidates);
 }
+
+export function parseScriptPartFacts(raw: string): ParseResult<{
+  readonly facts: string;
+  readonly subjects: readonly StructureSubject[];
+}> {
+  const parsed = extractStrictJson(raw);
+  if (!parsed.ok) return parsed;
+  if (
+    !exactFields(parsed.value, ['facts', 'subjects']) ||
+    !modelText(parsed.value.facts, 1800) ||
+    !useful(parsed.value.facts)
+  )
+    return invalidStructure(['facts'], '请给出用于全剧分集的关键事实，最多 1800 UTF-8 字节。');
+  const subjects = parseSubjects(parsed.value.subjects);
+  return subjects.ok
+    ? { ok: true, value: { facts: parsed.value.facts, subjects: subjects.value } }
+    : subjects;
+}

@@ -2,17 +2,24 @@ import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import { estimateTokens } from '../prompts/budget.ts';
-import type { StructuredPromptSpec } from '../prompts/contracts.ts';
+import type { PromptInput, StructuredPromptSpec } from '../prompts/contracts.ts';
 import type { PromptResult, PromptRuntime } from '../prompts/runner.ts';
 import type { ChatRuntimeSnapshot, ModelObservation } from '../providers/contracts.ts';
 import { executeDramaPrompt } from './prompt-execution.ts';
 import { retainReferencedSubjects } from './script-blueprint-edit.ts';
 import { MAX_STRUCTURE_SUBJECTS } from './structure-limits.ts';
-import type { ScriptSplitPlan, ScriptStructure, TaskRow } from './script-contracts.ts';
+import type {
+  ScriptSplitPlan,
+  ScriptStructure,
+  StructureSubject,
+  TaskRow,
+} from './script-contracts.ts';
 import type { EpisodeDraft } from './structure-spec-episode.ts';
 import { episodeSubjectNames } from './structure-spec-episode.ts';
 import {
   episodeRegenerateSpec,
+  scriptLongOutlinesSpec,
+  scriptPartFactsSpec,
   structureBlueprintCharacterAuditSpec,
   structureBlueprintRefreshSpec,
   structureBlueprintSpec,
@@ -26,6 +33,7 @@ import {
   regeneratePromptInput,
   remainingScriptPromptTokens,
   scriptBlueprint,
+  titledLongEpisodes,
 } from './task-plan.ts';
 
 const EPISODE_CONCURRENCY = 4;
@@ -113,6 +121,144 @@ async function writeEpisodeDrafts(run: RunStage, inputs: readonly StructureEpiso
   return drafts;
 }
 
+function compactPartFacts(
+  facts: readonly string[],
+  fits: (text: string) => boolean,
+): string | null {
+  const points = facts.map((fact) => Array.from(fact));
+  for (
+    let limit = Math.max(...points.map((part) => part.length));
+    limit > 0;
+    limit = Math.floor(limit / 2)
+  ) {
+    const text = points
+      .map((part, index) => '片段 ' + (index + 1) + '：' + part.slice(0, limit).join(''))
+      .join('\n');
+    if (fits(text)) return text;
+  }
+  return null;
+}
+
+function episodeWithSource(
+  { episodeNumber, ...outline }: StructureEpisodeContentInput['outline'],
+  source: { readonly text: string; readonly title?: string },
+): EpisodeDraft {
+  void episodeNumber;
+  return { ...outline, ...source };
+}
+
+async function compileLongScript(
+  run: RunStage,
+  plan: ScriptSplitPlan,
+  ends: readonly number[],
+  snapshot: ChatRuntimeSnapshot,
+): Promise<TaskFailure | { readonly state: 'succeeded'; readonly output: ScriptStructure }> {
+  const budgetError = { state: 'failed', error: 'MODEL_CONTEXT_BUDGET_INSUFFICIENT' } as const;
+  const facts: string[] = [];
+  const subjects = new Map<string, StructureSubject>();
+  const addSubject = (subject: StructureSubject) => {
+    const key = subject.kind + ':' + subject.name.replace(/\s+/gu, '').toLowerCase();
+    if (!subjects.has(key)) subjects.set(key, subject);
+  };
+  let offset = 0;
+  for (const [index, end] of ends.entries()) {
+    const result = await run(
+      scriptPartFactsSpec,
+      {
+        project: plan.project,
+        text: plan.text.slice(offset, end),
+      },
+      'source:' + (index + 1),
+      index === 0,
+    );
+    if (result.status !== 'succeeded') return taskFailure(result);
+    facts.push(result.value.facts);
+    for (const subject of result.value.subjects) addSubject(subject);
+    if (subjects.size > MAX_STRUCTURE_SUBJECTS)
+      return { state: 'failed', error: 'STRUCTURE_OUTPUT_TOO_LARGE' };
+    offset = end;
+  }
+
+  const titled = titledLongEpisodes(plan);
+  const headingGuide = titled.length
+    ? '\n既有分集标题：' + JSON.stringify(titled.map(({ title }) => title))
+    : '';
+  const knownNames =
+    '\n已识别主体：' +
+    JSON.stringify([...subjects.values()].map(({ kind, name }) => ({ kind, name })));
+  const finalizeBlueprint = (text: string) => ({
+    sharedContext: structureSharedContext({
+      project: plan.project,
+      text: text + headingGuide + knownNames,
+    }),
+    fragments: true as const,
+  });
+  const fits = (built: PromptInput) =>
+    estimateTokens(built.prompt) <= remainingScriptPromptTokens(snapshot, built);
+  const blueprintText = compactPartFacts(facts, (text) =>
+    fits(structureBlueprintSpec.buildInput(finalizeBlueprint(text))),
+  );
+  if (blueprintText === null) return budgetError;
+  const finalized = await run(
+    structureBlueprintSpec,
+    finalizeBlueprint(blueprintText),
+    'blueprint-summary',
+  );
+  if (finalized.status !== 'succeeded') return taskFailure(finalized);
+  for (const subject of finalized.value.subjects) addSubject(subject);
+  if (subjects.size > MAX_STRUCTURE_SUBJECTS)
+    return { state: 'failed', error: 'STRUCTURE_OUTPUT_TOO_LARGE' };
+  const blueprint = {
+    scriptDesign: finalized.value.scriptDesign,
+    subjects: [...subjects.values()],
+  };
+  const input = (text: string) => ({
+    sharedContext: structureSharedContext(
+      { project: plan.project, text: text + headingGuide },
+      blueprint,
+    ),
+    subjectNames: episodeSubjectNames(blueprint.subjects),
+    action: 'script_confirm' as const,
+    episodeCount: titled.length || plan.episodeCount,
+    episodeDurationSeconds: plan.episodeDurationSeconds,
+    instruction: plan.instruction,
+    partCount: ends.length,
+  });
+  const text = compactPartFacts(facts, (summary) =>
+    fits(
+      titled.length
+        ? structureOutlinesSpec.buildInput(input(summary))
+        : scriptLongOutlinesSpec.buildInput(input(summary)),
+    ),
+  );
+  if (text === null) return budgetError;
+
+  let drafts: EpisodeDraft[];
+  if (titled.length) {
+    const outline = await run(structureOutlinesSpec, input(text), 'outlines');
+    if (outline.status !== 'succeeded') return taskFailure(outline);
+    drafts = outline.value.map((episode, index) => episodeWithSource(episode, titled[index]!));
+  } else {
+    const outline = await run(scriptLongOutlinesSpec, input(text), 'outlines');
+    if (outline.status !== 'succeeded') return taskFailure(outline);
+    let start = 0;
+    drafts = outline.value.map(({ outline, endPart }) => {
+      const end = ends[endPart - 1]!;
+      const text = plan.text.slice(start, end);
+      start = end;
+      return episodeWithSource(outline, { text });
+    });
+  }
+  return {
+    state: 'succeeded',
+    output: {
+      schema: 'mio.drama.structure.v1',
+      ...blueprint,
+      items: reuseEpisodeIds(drafts, plan.previousItems),
+    },
+  };
+}
+
 export async function executeScriptTask(
   task: TaskRow,
   snapshot: ChatRuntimeSnapshot,
@@ -177,6 +323,8 @@ export async function executeScriptTask(
   }
 
   const plan = task.input;
+  if (task.action === 'script_confirm' && plan.sourcePartEnds)
+    return compileLongScript(run, plan, plan.sourcePartEnds, snapshot);
   let blueprint;
   if (task.action === 'script_confirm') {
     const result = await run(

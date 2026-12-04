@@ -168,6 +168,23 @@ export interface EpisodeRegeneratePlan {
   readonly itemIndex: number;
   readonly instruction: string;
 }
+export const SCRIPT_EPISODES_INCOMPLETE = 'SCRIPT_DAG_EPISODES_INCOMPLETE';
+export type ScriptEpisodeState = 'running' | 'succeeded' | 'failed' | 'unknown';
+export interface ScriptEpisodeProgress {
+  readonly blueprint: ScriptBlueprint;
+  readonly outlines: readonly (Omit<StructureItem, 'itemId' | 'text'> & {
+    readonly episodeNumber: number;
+  })[];
+  readonly states: Readonly<Record<string, ScriptEpisodeState>>;
+  readonly drafts: Readonly<Record<string, Omit<StructureItem, 'itemId'> | null>>;
+  readonly recoveryUsed: boolean;
+}
+export interface ScriptProgressView {
+  readonly completedEpisodeNumbers: readonly number[];
+  readonly failedEpisodeNumbers: readonly number[];
+  readonly unknownEpisodeNumbers: readonly number[];
+  readonly canRecover: boolean;
+}
 export type FrozenChat = Omit<ChatRuntimeSnapshot, 'apiKey'>;
 interface ScriptTaskRow {
   readonly id: string;
@@ -182,6 +199,7 @@ interface ScriptTaskRow {
   readonly snapshot: FrozenChat;
   readonly output: ScriptStructure | null;
   readonly observations: readonly ModelObservation[];
+  readonly scriptCheckpoint?: ScriptEpisodeProgress | null;
   readonly errorCode: string | null;
   readonly settledRevision: number | null;
 }

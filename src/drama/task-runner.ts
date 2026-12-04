@@ -4,6 +4,7 @@ import type { PromptRuntime } from '../prompts/runner.ts';
 import { executeDramaPrompt } from './prompt-execution.ts';
 import type { TaskRow } from './script-contracts.ts';
 import { withDramaTaskLock } from './media-task-lock.ts';
+import { makeScriptProgressWriter } from './script-progress.ts';
 import { executeScriptTask } from './script-task-runner.ts';
 import { structureFitsBudget } from './structure-limits.ts';
 import type { DramaTaskStore } from './tasks.ts';
@@ -72,6 +73,7 @@ export class DramaTaskRunner {
       { ...task.snapshot, apiKey },
       this.runtime,
       (observation) => this.store.observe(client, task, observation),
+      makeScriptProgressWriter(client, task),
     ).catch(() => ({ state: 'unknown', error: 'EXECUTION_INTERRUPTED' }) as const);
     if (result.state === 'pending') return this.store.requeueUnstarted(client, task);
     if (result.state !== 'succeeded')

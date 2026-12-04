@@ -1437,7 +1437,8 @@ type Kind =
   | 'shot-audio'
   | 'shot-edits'
   | 'shot-history'
-  | 'task';
+  | 'task'
+  | 'episode-recovery';
 interface Route {
   readonly kind: Kind;
   readonly id: string;
@@ -1581,13 +1582,15 @@ function route(path: string): Route | undefined {
     };
   }
   const nested = path.match(
-    /^\/api\/v1\/drama-projects\/([^/]+)\/(script(?:\/.*)?|storyboard-imports|tasks\/([^/]+))$/,
+    /^\/api\/v1\/drama-projects\/([^/]+)\/(script(?:\/.*)?|storyboard-imports|tasks\/([^/]+)(\/episode-recovery)?)$/,
   );
   if (nested?.[1] && isUuidV4(nested[1])) {
     const id = nested[1];
     const suffix = nested[2];
     if (nested[3] && isUuidV4(nested[3]))
-      return { kind: 'task', id, childId: nested[3], methods: ['GET'] };
+      return nested[4]
+        ? { kind: 'episode-recovery', id, childId: nested[3], methods: ['POST'] }
+        : { kind: 'task', id, childId: nested[3], methods: ['GET'] };
     const routes: Readonly<Record<string, { kind: Kind; methods: readonly string[] }>> = {
       script: { kind: 'workspace', methods: ['GET'] },
       'script/text': { kind: 'workspace-text', methods: ['PUT'] },
@@ -1862,6 +1865,9 @@ async function dispatch(
       return service.run((store) => store.scripts.restore(ownerId, id, restoreInput(body)));
     case 'task':
       return service.run((store) => store.tasks.get(ownerId, id, selected.childId!));
+    case 'episode-recovery':
+      keys(body, ['requestId', 'baseRevision']);
+      return service.recoverScriptEpisodes(ownerId, id, selected.childId!, revisionInput(body));
     case 'dialogue':
       keys(body, ['modelRef']);
       return service.dialogue(
@@ -1968,6 +1974,7 @@ export function createDramaHandler(
           'confirm',
           'resplit',
           'blueprint-refresh',
+          'episode-recovery',
           'regenerate',
           'subject-extract',
           'subject-fields',

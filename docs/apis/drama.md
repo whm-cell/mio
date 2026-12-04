@@ -251,7 +251,7 @@ ScriptStructure 使用 `mio.drama.structure.v1`，包含 `schema`、`scriptDesig
 
 剧本确认依次提取蓝图、生成全量大纲、为每集生成正文。冻结蓝图前用完整原稿查漏角色，新增角色需有包含名字的原文证据，已提取的蓝图成员继续保留。失败或未知的审计沿同一任务结算。确认沿用当前有效设定，自动集数由模型按剧情拆集。按集号验证连续大纲，以固定上限 4 并发执行每集正文。每集请求复用相同系统提示、已解析的项目风格、冻结蓝图和完整原稿，末条请求包含本集大纲及上一集的摘要与集尾停点。完稿后优先按标题复用已有条目 ID，其余按顺序复用可用 ID。模型须有 `contextWindow`，缺失为 409 MODEL_CONTEXT_WINDOW_REQUIRED。出站前核对原文及修复预算。确认的完整原文超出所选窗口时，受理前冻结覆盖全稿的片段，逐片提取事实与名册，再据全部片段确定蓝图和分集。连续的原有分集标题在目标集数匹配且未指示重写时原样采用，所属正文按原文保留。其他长稿按模型给出的连续片段范围分集，结算前核对没有跳过或重叠，原文逐字保留。放不下最小片段与修复预算时受理返回 409 MODEL_CONTEXT_BUDGET_INSUFFICIENT。
 
-执行沿用无会话 PromptRuntime、`maxRetries=0` 和每次结构化调用的一次校验修复预算。输出截断不修复，出站未知不重发。蓝图或大纲无法完成时结束任务。有任何一集确定失败时停止启动新集，等已启动的集保存观测，以 `SCRIPT_DAG_EPISODES_INCOMPLETE` 结算 failed 且不发布部分结果。仅存在不确定出站时结算 unknown。意外执行异常优先交由 worker 按 unknown/EXECUTION_INTERRUPTED 结算。
+执行沿用无会话 PromptRuntime、`maxRetries=0` 和每次结构化调用的一次校验修复预算。输出截断不修复，出站未知不重发。蓝图或大纲无法完成时结束任务。有任何一集确定失败时停止启动新集，等已启动的集保存观测及成功的逐集正文，以 `SCRIPT_DAG_EPISODES_INCOMPLETE` 结算 failed，部分结果保留在任务内。仅存在不确定出站时结算 unknown。意外执行异常优先交由 worker 按 unknown/EXECUTION_INTERRUPTED 结算。
 
 worker 在独立连接持有每任务 advisory lock，以防并发执行；数据库事务不跨模型调用。进程丢失后已 running 的任务置 unknown/EXECUTION_INTERRUPTED，不再出站，pending 的任务可继续。成功结算短事务重新核对工作区 baseRevision 与项目状态；一致则写新结构和不可变修订，否则 conflicted，output 保留且不覆盖当前稿。归档项目不再启动 pending 任务；已运行结果不覆盖归档项目。GET 不触发执行或重发。
 
@@ -458,6 +458,16 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 错误：任务不存在、不属于本人或此项目为 404 DRAMA_TASK_NOT_FOUND；其余见共同约定。
 
 副作用：只读，不刷新供应商目录或重发 unknown 任务。
+
+## POST /api/v1/drama-projects/{id}/tasks/{taskId}/episode-recovery
+
+身份：active 项目所有者。
+
+输入：{requestId,baseRevision}，工作区当前修订及原任务 baseRevision 必须一致。相同请求 ID 同参数返回首次受理结果。
+
+成功：202 原 Task。对符合条件的失败任务启用一次恢复，复用冻态模型、蓝图和大纲，仅继续确定失败或未启动的分集。仍有未知出站、任务已恢复一次或无逐集检查点时返回 409 SCRIPT_EPISODE_RECOVERY_UNAVAILABLE。
+
+GET Task 的 scriptProgress 可能包含 completedEpisodeNumbers、failedEpisodeNumbers、unknownEpisodeNumbers 与 canRecover。已完成分集的正文保留至最终结算。重启留下的在途分集列入未知，原任务仍按执行中断结算。
 
 ## POST /api/v1/drama-projects/{id}/script/dialogue
 

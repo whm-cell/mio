@@ -7,8 +7,11 @@ import type { PromptResult, PromptRuntime } from '../prompts/runner.ts';
 import type { ChatRuntimeSnapshot, ModelObservation } from '../providers/contracts.ts';
 import { executeDramaPrompt } from './prompt-execution.ts';
 import { retainReferencedSubjects } from './script-blueprint-edit.ts';
+import { SCRIPT_EPISODES_INCOMPLETE } from './script-contracts.ts';
+import type { ScriptProgressWriter } from './script-progress.ts';
 import { MAX_STRUCTURE_SUBJECTS } from './structure-limits.ts';
 import type {
+  ScriptEpisodeProgress,
   ScriptSplitPlan,
   ScriptStructure,
   StructureSubject,
@@ -37,7 +40,6 @@ import {
 } from './task-plan.ts';
 
 const EPISODE_CONCURRENCY = 4;
-const EPISODES_INCOMPLETE = 'SCRIPT_DAG_EPISODES_INCOMPLETE';
 
 type TaskFailure =
   { readonly state: 'pending' } | { readonly state: 'failed' | 'unknown'; readonly error: string };
@@ -85,19 +87,37 @@ function admissionUnavailable(error: unknown): boolean {
   );
 }
 
-async function writeEpisodeDrafts(run: RunStage, inputs: readonly StructureEpisodeContentInput[]) {
+async function writeEpisodeDrafts(
+  run: RunStage,
+  inputs: readonly StructureEpisodeContentInput[],
+  prior: ScriptEpisodeProgress['drafts'],
+  progress?: ScriptProgressWriter,
+) {
   let cursor = 0;
   let stopped = false;
-  const drafts: EpisodeDraft[] = [];
+  const drafts = inputs.map((_input, index) => prior[index + 1] ?? undefined);
   const failures: Exclude<Results<EpisodeDraft>, { status: 'succeeded' }>[] = [];
   async function worker() {
     while (!stopped && cursor < inputs.length) {
       const index = cursor++;
-      const result = await run(structureEpisodeContentSpec, inputs[index]!, `episode:${index + 1}`);
-      if (result.status === 'succeeded') drafts[index] = result.value;
-      else {
+      if (drafts[index] !== undefined) continue;
+      const number = index + 1;
+      await progress?.episode(number, 'running');
+      const result = await run(
+        structureEpisodeContentSpec,
+        inputs[index]!,
+        'episode:' + number,
+      ).catch(async (error: unknown) => {
+        if (admissionUnavailable(error)) await progress?.episode(number, 'failed');
+        throw error;
+      });
+      if (result.status === 'succeeded') {
+        await progress?.episode(number, 'succeeded', result.value);
+        drafts[index] = result.value;
+      } else {
         failures[index] = result;
         stopped = true;
+        await progress?.episode(number, result.status === 'unknown' ? 'unknown' : 'failed');
       }
     }
   }
@@ -115,10 +135,10 @@ async function writeEpisodeDrafts(run: RunStage, inputs: readonly StructureEpiso
   const unexpected = rejections.find(({ reason }) => !admissionUnavailable(reason));
   if (unexpected !== undefined) throw unexpected.reason;
   if (failures.some(({ status }) => status !== 'unknown') || rejections.length > 0)
-    return { state: 'failed', error: EPISODES_INCOMPLETE } as const;
+    return { state: 'failed', error: SCRIPT_EPISODES_INCOMPLETE } as const;
   const unknown = failures.find((result) => result?.status === 'unknown');
   if (unknown !== undefined) return taskFailure(unknown);
-  return drafts;
+  return drafts as EpisodeDraft[];
 }
 
 function compactPartFacts(
@@ -264,14 +284,21 @@ export async function executeScriptTask(
   snapshot: ChatRuntimeSnapshot,
   runtime: PromptRuntime,
   observe: (observation: ModelObservation) => Promise<void>,
+  progress?: ScriptProgressWriter,
 ): Promise<TaskFailure | { readonly state: 'succeeded'; readonly output: ScriptStructure }> {
   const signal = new AbortController().signal;
-  let observed = Promise.resolve();
-  const observeInOrder = (observation: ModelObservation) => {
-    // pg sessions execute one query at a time. Each caller receives its own persistence result.
-    const write = observed.then(() => observe(observation));
-    observed = write.catch(() => undefined);
+  let persisted = Promise.resolve();
+  const persistInOrder = (operation: () => Promise<void>) => {
+    // Observations and checkpoints share a PostgreSQL session.
+    const write = persisted.then(operation);
+    persisted = write.catch(() => undefined);
     return write;
+  };
+  const observeInOrder = (observation: ModelObservation) =>
+    persistInOrder(() => observe(observation));
+  const episodeProgress: ScriptProgressWriter | undefined = progress && {
+    initialize: (state) => persistInOrder(() => progress.initialize(state)),
+    episode: (number, state, draft) => persistInOrder(() => progress.episode(number, state, draft)),
   };
   const run: RunStage = (spec, input, stage, unstarted = false) =>
     executeDramaPrompt(
@@ -325,8 +352,10 @@ export async function executeScriptTask(
   const plan = task.input;
   if (task.action === 'script_confirm' && plan.sourcePartEnds)
     return compileLongScript(run, plan, plan.sourcePartEnds, snapshot);
+  const checkpoint = task.scriptCheckpoint;
   let blueprint;
-  if (task.action === 'script_confirm') {
+  if (checkpoint) blueprint = checkpoint.blueprint;
+  else if (task.action === 'script_confirm') {
     const result = await run(
       structureBlueprintSpec,
       { sharedContext: structureSharedContext(plan) },
@@ -367,25 +396,29 @@ export async function executeScriptTask(
     episodeDurationSeconds: plan.episodeDurationSeconds,
     instruction: plan.instruction,
   };
-  if (task.action === 'script_confirm') {
-    const built = structureOutlinesSpec.buildInput(outlinesInput);
-    if (estimateTokens(built.prompt) > remainingScriptPromptTokens(snapshot, built))
-      return { state: 'failed', error: 'MODEL_CONTEXT_BUDGET_INSUFFICIENT' };
+  let frozenOutlines = checkpoint?.outlines;
+  if (frozenOutlines === undefined) {
+    if (task.action === 'script_confirm') {
+      const built = structureOutlinesSpec.buildInput(outlinesInput);
+      if (estimateTokens(built.prompt) > remainingScriptPromptTokens(snapshot, built))
+        return { state: 'failed', error: 'MODEL_CONTEXT_BUDGET_INSUFFICIENT' };
+    }
+    const outlines = await run(
+      structureOutlinesSpec,
+      outlinesInput,
+      'outlines',
+      task.action === 'script_resplit',
+    );
+    if (outlines.status !== 'succeeded') return taskFailure(outlines);
+    frozenOutlines = outlines.value;
   }
-  const outlines = await run(
-    structureOutlinesSpec,
-    outlinesInput,
-    'outlines',
-    task.action === 'script_resplit',
-  );
-  if (outlines.status !== 'succeeded') return taskFailure(outlines);
-  const inputs = outlines.value.map((outline, index) => ({
+  const inputs = frozenOutlines.map((outline, index, all) => ({
     sharedContext,
     subjectNames,
     outline,
     // The preceding outline is already frozen, so all episode writes can proceed independently.
-    previousSummary: outlines.value[index - 1]?.summary ?? '',
-    previousCliffhanger: outlines.value[index - 1]?.cliffhanger ?? '',
+    previousSummary: all[index - 1]?.summary ?? '',
+    previousCliffhanger: all[index - 1]?.cliffhanger ?? '',
   }));
   const promptBudget = remainingScriptPromptTokens(snapshot, {
     system: scriptEpisodeContentSystem,
@@ -397,9 +430,17 @@ export async function executeScriptTask(
         estimateTokens(structureEpisodeContentSpec.buildInput(input).prompt) > promptBudget,
     )
   )
-    return { state: 'failed', error: EPISODES_INCOMPLETE };
+    return { state: 'failed', error: SCRIPT_EPISODES_INCOMPLETE };
 
-  const episodes = await writeEpisodeDrafts(run, inputs);
+  if (!checkpoint)
+    await episodeProgress?.initialize({
+      blueprint,
+      outlines: frozenOutlines,
+      states: {},
+      drafts: {},
+      recoveryUsed: false,
+    });
+  const episodes = await writeEpisodeDrafts(run, inputs, checkpoint?.drafts ?? {}, episodeProgress);
   if ('state' in episodes) return episodes;
   return {
     state: 'succeeded',

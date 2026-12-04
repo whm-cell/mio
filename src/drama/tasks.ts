@@ -11,8 +11,11 @@ import { DramaError } from './contracts.ts';
 import { checkRevision } from './database.ts';
 import type { ScriptWorkspace } from './script-workspace.ts';
 import { editable } from './script-workspace.ts';
+import { scriptProgressView } from './script-progress.ts';
 import type {
   FrozenChat,
+  RevisionInput,
+  ScriptEpisodeProgress,
   ScriptStructure,
   TaskAction,
   TaskInput,
@@ -28,7 +31,7 @@ import { STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST } from './storyboard-task-cont
 import type { StoryboardTaskRow } from './storyboard-task-contracts.ts';
 
 const taskViewColumns = `id,owner_id AS "ownerId",project_id AS "projectId",request_id AS "requestId",base_revision AS "baseRevision",action,item_id AS "itemId",state,model_ref AS "modelRef",template_version AS "templateVersion",output,observations,error_code AS "errorCode",settled_revision AS "settledRevision"`;
-export const taskColumns = `${taskViewColumns},snapshot,input`;
+export const taskColumns = `${taskViewColumns},snapshot,input,script_progress AS "scriptCheckpoint"`;
 export const structuredTaskPredicate = `action IN
   ('script_confirm','script_resplit','episode_regenerate','script_blueprint_refresh','subject_extract','subject_fields','storyboard_generate','storyboard_rework')`;
 export type DramaProviders = Pick<
@@ -194,9 +197,17 @@ export class DramaTaskStore {
     const { db } = this.workspace;
     await db.project(db.pool, ownerId, projectId);
     const row = (
-      await db.pool.query<TaskViewRow & { readonly reworkMode: string | null }>(
+      await db.pool.query<
+        TaskViewRow & {
+          readonly reworkMode: string | null;
+          readonly progress: Pick<ScriptEpisodeProgress, 'states' | 'recoveryUsed'> | null;
+        }
+      >(
         `SELECT ${taskViewColumns},
-          CASE WHEN action='storyboard_rework' THEN input->>'mode' END AS "reworkMode"
+          CASE WHEN action='storyboard_rework' THEN input->>'mode' END AS "reworkMode",
+          CASE WHEN script_progress IS NOT NULL THEN
+            jsonb_build_object('states',script_progress->'states','recoveryUsed',script_progress->'recoveryUsed')
+          END AS progress
          FROM mio_drama_tasks WHERE owner_id=$1 AND project_id=$2 AND id=$3`,
         [ownerId, projectId, taskId],
       )
@@ -209,7 +220,50 @@ export class DramaTaskStore {
     ) {
       throw new DramaError(HTTP_STATUS.CONFLICT, STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST);
     }
-    return taskView(row);
+    return {
+      ...taskView(row),
+      ...(row.progress ? { scriptProgress: scriptProgressView(row, row.progress) } : {}),
+    };
+  }
+
+  recoverEpisodes(ownerId: string, projectId: string, taskId: string, input: RevisionInput) {
+    const { db } = this.workspace;
+    return db.write(ownerId, (client) =>
+      db.replay(
+        client,
+        ownerId,
+        'script-episode-recovery:' + projectId + ':' + taskId,
+        input.requestId,
+        input,
+        async () => {
+          await this.workspace.admission(client, ownerId, projectId, input.baseRevision, true);
+          const row = (
+            await client.query<TaskViewRow & { readonly progress: ScriptEpisodeProgress | null }>(
+              `SELECT ${taskViewColumns},script_progress AS progress FROM mio_drama_tasks
+           WHERE owner_id=$1 AND project_id=$2 AND id=$3 FOR UPDATE`,
+              [ownerId, projectId, taskId],
+            )
+          ).rows[0];
+          if (!row) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'DRAMA_TASK_NOT_FOUND');
+          checkRevision(row.baseRevision, input.baseRevision);
+          if (
+            (row.action !== 'script_confirm' && row.action !== 'script_resplit') ||
+            !row.progress ||
+            !scriptProgressView(row, row.progress).canRecover
+          )
+            throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_EPISODE_RECOVERY_UNAVAILABLE');
+
+          await client.query(
+            `UPDATE mio_drama_tasks SET state='pending',error_code=NULL,
+            script_progress=jsonb_set(script_progress,'{recoveryUsed}','true')
+           WHERE owner_id=$1 AND id=$2`,
+            [ownerId, taskId],
+          );
+          const queued = { ...row, state: 'pending' as const, errorCode: null };
+          return { ...taskView(queued), scriptProgress: scriptProgressView(queued, row.progress) };
+        },
+      ),
+    );
   }
 
   async observe(
@@ -283,7 +337,9 @@ export class DramaTaskStore {
         }
       }
       await client.query(
-        `UPDATE mio_drama_tasks SET state=$3,output=$4,error_code=$5,settled_revision=$6 WHERE owner_id=$1 AND id=$2`,
+        `UPDATE mio_drama_tasks SET state=$3,output=$4,error_code=$5,settled_revision=$6,
+          script_progress=CASE WHEN $3 IN ('succeeded','conflicted') THEN NULL ELSE script_progress END
+          WHERE owner_id=$1 AND id=$2`,
         [
           task.ownerId,
           task.id,

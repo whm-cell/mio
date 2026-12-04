@@ -6,6 +6,7 @@ import { protocolResponse } from '../onelink/fixture.ts';
 import type { ProjectRow, WorkspaceRow, EpisodeRow } from '../../src/drama/contracts.ts';
 import type {
   ScriptRevision,
+  ScriptProgressView,
   ScriptWorkspaceRow,
   ScriptStructure,
   StructureRow,
@@ -658,6 +659,21 @@ it('stops Stage 3 after a failed repair and leaves no partial structure', async 
       .filter((t) => t === 0.1),
   ).toHaveLength(1);
   expect(f.modelRequests.length - before).toBe(8);
+  const recoveryPath = base(p.id) + '/tasks/' + accepted.id;
+  const mixed = await json<{ scriptProgress: ScriptProgressView }>(await call(recoveryPath));
+  expect(mixed.scriptProgress).toMatchObject({ canRecover: false });
+  expect(mixed.scriptProgress.failedEpisodeNumbers).toHaveLength(1);
+  expect(mixed.scriptProgress.unknownEpisodeNumbers).toHaveLength(1);
+  await error(
+    await call(recoveryPath + '/episode-recovery', {
+      requestId: randomUUID(),
+      baseRevision: 2,
+    }),
+    409,
+    'SCRIPT_EPISODE_RECOVERY_UNAVAILABLE',
+  );
+  expect(f.modelRequests.length - before).toBe(8);
+
   expect(await json(await call(path))).toMatchObject({
     stage: 'draft',
     revision: 2,
@@ -734,7 +750,19 @@ it('recovers running work as unknown without dispatch and serializes two competi
       }),
       202,
     );
-    await f.pool.query("UPDATE mio_drama_tasks SET state='running' WHERE id=$1", [accepted.id]);
+    await f.pool.query(
+      "UPDATE mio_drama_tasks SET state='running',script_progress=$2 WHERE id=$1",
+      [
+        accepted.id,
+        {
+          blueprint: scriptBlueprint,
+          outlines: [],
+          recoveryUsed: false,
+          states: { 1: 'succeeded', 2: 'running' },
+          drafts: { 1: episodeDraft(1) },
+        },
+      ],
+    );
   } finally {
     round.mockRestore();
   }
@@ -743,6 +771,12 @@ it('recovers running work as unknown without dispatch and serializes two competi
   expect(await task(p.id, accepted.id)).toMatchObject({
     state: 'unknown',
     errorCode: 'EXECUTION_INTERRUPTED',
+    scriptProgress: {
+      completedEpisodeNumbers: [1],
+      failedEpisodeNumbers: [],
+      unknownEpisodeNumbers: [2],
+      canRecover: false,
+    },
   });
   expect(f.modelRequests.length).toBe(before);
   const q = await project();
@@ -2237,3 +2271,115 @@ it.each([true, false])(
     } else expect(data.items.map((item) => item.text).join('')).toBe(source);
   },
 );
+
+it('resumes known failed and unstarted episodes on the original task after restart', async () => {
+  const p = await project();
+  const path = base(p.id) + '/script';
+  const before = f.modelRequests.length;
+  f.respond(JSON.stringify(scriptBlueprint));
+  f.respond(emptyCharacterAudit);
+  f.respond(JSON.stringify(episodeOutlines(5)));
+  const firstWave = Promise.withResolvers<void>();
+  const readNumber = async (request: Request) =>
+    Number(/"episodeNumber":(\d+)/u.exec(promptMessages(await request.json()).at(-1)!)![1]);
+  const initial = async (request: Request) => {
+    const number = await readNumber(request);
+    if (number === 2) return protocolResponse(request, '{}');
+    await firstWave.promise;
+    return protocolResponse(request, JSON.stringify(episodeDraft(number, '保留')));
+  };
+  for (let index = 0; index < 5; index++) f.modelResponses.push(initial);
+  const decision = await json<TaskRow>(
+    await call(path + '/confirm', {
+      requestId: randomUUID(),
+      baseRevision: 2,
+      modelRef: chat.modelRef,
+      episodeCount: 5,
+    }),
+    202,
+  );
+  const taskPath = base(p.id) + '/tasks/' + decision.id;
+  try {
+    await expect
+      .poll(
+        async () =>
+          (await json<{ scriptProgress?: ScriptProgressView }>(await call(taskPath))).scriptProgress
+            ?.failedEpisodeNumbers,
+        { timeout: 12000 },
+      )
+      .toEqual([2]);
+  } finally {
+    firstWave.resolve();
+  }
+  expect(await task(p.id, decision.id)).toMatchObject({
+    state: 'failed',
+    errorCode: 'SCRIPT_DAG_EPISODES_INCOMPLETE',
+    settledRevision: null,
+    scriptProgress: {
+      completedEpisodeNumbers: [1, 3, 4],
+      failedEpisodeNumbers: [2],
+      unknownEpisodeNumbers: [],
+      canRecover: true,
+    },
+  });
+  expect(await json(await call(path))).toMatchObject({
+    stage: 'draft',
+    revision: 2,
+    structure: null,
+  });
+  expect(f.modelRequests).toHaveLength(before + 8);
+  await f.reload();
+
+  const recoveryInput = { requestId: randomUUID(), baseRevision: 2 };
+  const recovery = Promise.withResolvers<void>();
+  const rerun: number[] = [];
+  const completeEpisode = async (request: Request) => {
+    const number = await readNumber(request);
+    rerun.push(number);
+    await recovery.promise;
+    return protocolResponse(request, JSON.stringify(episodeDraft(number, '恢复')));
+  };
+  f.modelResponses.push(completeEpisode, completeEpisode);
+  try {
+    const accepted = await json<TaskRow>(
+      await call(taskPath + '/episode-recovery', recoveryInput),
+      202,
+    );
+    expect(accepted).toMatchObject({
+      id: decision.id,
+      requestId: decision.requestId,
+      state: 'pending',
+    });
+    expect(await json(await call(taskPath + '/episode-recovery', recoveryInput), 202)).toEqual(
+      accepted,
+    );
+    await expect.poll(() => [...rerun].sort()).toEqual([2, 5]);
+    await error(
+      await call(taskPath + '/episode-recovery', {
+        requestId: randomUUID(),
+        baseRevision: 2,
+      }),
+      409,
+      'SCRIPT_EPISODE_RECOVERY_UNAVAILABLE',
+    );
+  } finally {
+    recovery.resolve();
+  }
+  const final = await task(p.id, decision.id);
+  expect(final).toMatchObject({ state: 'succeeded', settledRevision: 3 });
+  expect(final.output!.items.map(({ title }) => title)).toEqual([
+    '保留1',
+    '恢复2',
+    '保留3',
+    '保留4',
+    '恢复5',
+  ]);
+  expect(final.output!.items.map(({ text }) => text)).toEqual([
+    '正文1',
+    '正文2',
+    '正文3',
+    '正文4',
+    '正文5',
+  ]);
+  expect(f.modelRequests).toHaveLength(before + 10);
+});

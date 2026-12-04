@@ -6,7 +6,7 @@ import type { DramaStore } from './store.ts';
 import type { PromptRuntime } from '../prompts/runner.ts';
 import type { ProviderPrincipal } from '../providers/contracts.ts';
 import type { DramaProviders } from './tasks.ts';
-import type { AdoptionInput, TaskAction, TaskInput } from './script-contracts.ts';
+import type { AdoptionInput, RevisionInput, TaskAction, TaskInput } from './script-contracts.ts';
 import type { DramaConversations } from './dialogue.ts';
 import type { ConversationProjectContextResolver } from '../conversations/project-context.ts';
 import { DramaTaskRunner } from './task-runner.ts';
@@ -244,6 +244,18 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'DRAMA_TASK_UNAVAILABLE');
       return runAndWake('llm', (current) =>
         current.tasks.create(actor, projectId, action, itemId, input, providers),
+      );
+    },
+    recoverScriptEpisodes(
+      ownerId: string,
+      projectId: string,
+      taskId: string,
+      input: RevisionInput,
+    ) {
+      if (runner === undefined)
+        throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'DRAMA_TASK_UNAVAILABLE');
+      return runAndWake('llm', (current) =>
+        current.tasks.recoverEpisodes(ownerId, projectId, taskId, input),
       );
     },
     createSubjectTask(

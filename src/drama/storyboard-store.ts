@@ -100,6 +100,18 @@ export class StoryboardStore {
     return shot;
   }
 
+  async videoCandidateAsset(client: Query, ownerId: string, shotId: string, candidateId: string) {
+    const source = (
+      await client.query<{ assetId: string }>(
+        `SELECT asset_id AS "assetId" FROM mio_drama_shot_candidates
+         WHERE owner_id=$1 AND shot_id=$2 AND id=$3 AND media_type='video'`,
+        [ownerId, shotId, candidateId],
+      )
+    ).rows[0];
+    if (source === undefined) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'CANDIDATE_NOT_FOUND');
+    return source.assetId;
+  }
+
   async loadShot(client: PoolClient, ownerId: string, id: string): Promise<ShotContext> {
     const shot = await this.findShot(client, ownerId, id);
     const episode = (await this.db.findEpisode(client, ownerId, shot.episodeId, true))!;

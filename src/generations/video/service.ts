@@ -411,10 +411,14 @@ export function createVideoGenerationService(
       if (command.inputSnapshot.length) {
         if (!inspectInputs) throw videoUnavailable();
         try {
+          const probed = business?.input.probedInput;
           command.inputObjects = await inspectInputs(
             actor.userId,
             command.inputSnapshot,
             AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+            probed === undefined
+              ? undefined
+              : { [probed.assetId]: { key: probed.key, etag: probed.etag } },
           );
         } catch (error) {
           readSignal.throwIfAborted();
@@ -464,6 +468,23 @@ export function createVideoGenerationService(
           writable,
         );
         return videoBusinessCapabilities(snapshot.route, snapshot.modelId, mode);
+      });
+    },
+    editAdmissionForBusiness(
+      actor: Pick<ProviderPrincipal, 'userId'>,
+      modelRef: string,
+      expectedCapabilitiesVersion: string,
+      mode: 'video_edit' | 'video_ref',
+    ) {
+      return admit(async () => {
+        const { route, modelId } = await currentSnapshot(
+          actor,
+          modelRef,
+          expectedCapabilitiesVersion,
+          mode,
+          writable,
+        );
+        return { driver: route.driver, modelId, parameters: route.paramSpec.parameters! };
       });
     },
     preflightForBusiness(

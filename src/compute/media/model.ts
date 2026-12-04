@@ -18,7 +18,12 @@ export type MediaBusinessRequest = Extract<
   MediaRequest,
   {
     operation:
-      'frames.extract' | 'video.trim' | 'composition.render' | 'audio.waveform' | 'media.probe';
+      | 'frames.extract'
+      | 'video.trim'
+      | 'composition.render'
+      | 'audio.waveform'
+      | 'audio.remux'
+      | 'media.probe';
   }
 >;
 

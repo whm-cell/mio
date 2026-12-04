@@ -42,9 +42,38 @@ export interface ShotVideoGenerationInput {
   readonly onlyWithoutFinalVideo?: boolean;
 }
 
+export interface SubtitleRemovalRegion {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export type ShotVideoEditInput = Pick<
+  ShotVideoGenerationInput,
+  'requestId' | 'baseRevision' | 'modelRef' | 'expectedCapabilitiesVersion'
+> & { readonly candidateId: string } & (
+    | { readonly mode: 'subtitle_remove'; readonly region?: SubtitleRemovalRegion }
+    | { readonly mode: 'upscale'; readonly resolution: '1080p' | '4k' }
+  );
+
+export interface ShotVideoEditPlan {
+  readonly assetId: string;
+  readonly key: string;
+  readonly requestId: string;
+  readonly postprocessRequestId: string;
+  readonly ratios: readonly string[];
+  readonly durations: readonly number[];
+  readonly source?: {
+    readonly durationSeconds: number;
+    readonly postprocess: 'audio.remux' | 'video.trim' | null;
+  };
+}
+
 export type DramaVideos = Pick<
   ReturnType<typeof createVideoGenerationService>,
   | 'admissionForBusiness'
+  | 'editAdmissionForBusiness'
   | 'preflightForBusiness'
   | 'reserveForBusiness'
   | 'releaseForBusiness'
@@ -75,6 +104,7 @@ export interface ShotVideoPlan {
   readonly setId: string;
   readonly targets: readonly ShotVideoTarget[];
   readonly preflight: VideoBusinessPreflight | null;
+  readonly edit?: ShotVideoEditPlan;
 }
 
 export interface ShotVideoTaskRow extends Omit<TaskRow, 'action' | 'input' | 'output'> {

@@ -97,7 +97,7 @@ import type {
   MediaWaveformInput,
 } from './composition-contracts.ts';
 import { MEDIA_MAX_ITEMS } from '@mio/compute-contracts';
-import type { ShotVideoGenerationInput } from './shot-video-contracts.ts';
+import type { ShotVideoEditInput, ShotVideoGenerationInput } from './shot-video-contracts.ts';
 
 function invalid(): never {
   throw new RequestBodyError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
@@ -1226,6 +1226,36 @@ function shotTrimInput(body: Record<string, unknown>): ShotTrimInput {
   };
 }
 
+function shotVideoEditInput(body: Record<string, unknown>): ShotVideoEditInput {
+  const mode = choice(body.mode, ['subtitle_remove', 'upscale']);
+  keys(body, [
+    'requestId',
+    'baseRevision',
+    'mode',
+    'candidateId',
+    'modelRef',
+    'expectedCapabilitiesVersion',
+    mode === 'upscale' ? 'resolution' : 'region',
+  ]);
+  const common = {
+    ...revisionInput(body),
+    candidateId: uuid(body.candidateId),
+    modelRef: text(body.modelRef, 512, true),
+    expectedCapabilitiesVersion: text(body.expectedCapabilitiesVersion, 200, true),
+  };
+  if (mode === 'upscale')
+    return { ...common, mode, resolution: choice(body.resolution, ['1080p', '4k']) };
+  if (body.region === undefined) return { ...common, mode };
+  const region = object(body.region);
+  keys(region, ['x', 'y', 'width', 'height']);
+  const x = ranged(region.x, 0, 1),
+    y = ranged(region.y, 0, 1);
+  const width = ranged(region.width, 0, 1),
+    height = ranged(region.height, 0, 1);
+  if (width <= 0 || height <= 0 || x + width > 1.000001 || y + height > 1.000001) invalid();
+  return { ...common, mode, region: { x, y, width, height } };
+}
+
 function ranged(value: unknown, min: number, max: number, integer = false): number {
   if (
     typeof value !== 'number' ||
@@ -1917,9 +1947,10 @@ async function dispatch(
     case 'shot-frame':
       return service.run((store) => store.shotMediaEdits.frame(ownerId, id, selected.childId!));
     case 'shot-edits':
-      return body.mode === 'trim'
-        ? service.trimShotVideo(ownerId, id, shotTrimInput(body))
-        : service.editShotImage(ownerId, id, candidateEdit(body, true));
+      if (body.mode === 'trim') return service.trimShotVideo(ownerId, id, shotTrimInput(body));
+      if (body.mode === 'upscale' || body.mode === 'subtitle_remove')
+        return service.createShotVideoEdit(ownerId, id, shotVideoEditInput(body));
+      return service.editShotImage(ownerId, id, candidateEdit(body, true));
     case 'shot-history':
       return service.shotHistory(actor, id, domainHistoryQuery(url.searchParams, ownerId, null));
     case 'workspace':
@@ -2099,7 +2130,8 @@ export function createDramaHandler(
           'jianying-exports',
         ].includes(selected.kind) ||
         (['subject-edits', 'shot-edits'].includes(selected.kind) && body.mode === 'model') ||
-        (selected.kind === 'shot-edits' && body.mode === 'trim');
+        (selected.kind === 'shot-edits' &&
+          ['trim', 'upscale', 'subtitle_remove'].includes(String(body.mode)));
       const status =
         selected.kind === 'copies' || asyncTask
           ? HTTP_STATUS.ACCEPTED

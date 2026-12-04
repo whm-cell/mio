@@ -80,8 +80,11 @@ export class ShotVideoResults {
               fresh.map((output) => ({
                 ...output,
                 mediaType: 'video',
-                source: 'generated',
-                displayPrompt: task.input.targets[index]!.request!.parameters.prompt,
+                source: task.input.edit === undefined ? 'generated' : 'edited',
+                displayPrompt:
+                  task.input.edit === undefined
+                    ? task.input.targets[index]!.request!.parameters.prompt
+                    : null,
                 taskId: task.id,
               })),
             );
@@ -132,7 +135,7 @@ export class ShotVideoResults {
     if (
       result.status !== 'pending' &&
       result.status !== 'processing' &&
-      (result.status !== 'unknown' || result.jobId !== null)
+      (result.status !== 'unknown' || (result.jobId !== null && task.input.edit === undefined))
     ) {
       await releaseShotVideoInputs(client, task, target);
       if (target.request !== null && result.jobId === null)

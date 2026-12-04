@@ -19,7 +19,11 @@ import type {
 } from './contracts.ts';
 import type { DramaService } from './service.ts';
 import type { ScriptImportInput } from './script-imports.ts';
-import { emptyEpisodeDetails, MAX_DRAMA_EPISODES } from './script-contracts.ts';
+import {
+  emptyEpisodeDetails,
+  MAX_DRAMA_EPISODE_NUMBER,
+  MAX_DRAMA_EPISODES,
+} from './script-contracts.ts';
 import {
   MAX_EPISODE_TEXT_BYTES,
   MAX_STRUCTURE_SUBJECTS,
@@ -186,7 +190,12 @@ function copyInput(body: Record<string, unknown>, nameLimit = 50): CopyInput {
   };
 }
 function episodeNumber(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 100000)
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < 1 ||
+    value > MAX_DRAMA_EPISODE_NUMBER
+  )
     invalid();
   return value;
 }

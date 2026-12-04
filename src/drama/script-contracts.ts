@@ -2,6 +2,7 @@ import type { ChatRuntimeSnapshot, ModelObservation } from '../providers/contrac
 import type { WorkspaceRow } from './contracts.ts';
 
 export const MAX_DRAMA_EPISODES = 200;
+export const MAX_DRAMA_EPISODE_NUMBER = 100_000;
 
 export const MAX_STRUCTURE_BYTES = 8 * 1024 * 1024;
 export const MAX_SCRIPT_DESIGN_BYTES = 16 * 1024;

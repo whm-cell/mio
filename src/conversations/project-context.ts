@@ -1,7 +1,7 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { ConversationError } from './contracts.ts';
 
-const MAX_PROJECT_CONTEXT_BYTES = 64 * 1024;
+export const MAX_PROJECT_CONTEXT_BYTES = 64 * 1024;
 
 export interface ConversationProjectSnapshot {
   readonly scriptSummary?: string;
@@ -14,6 +14,25 @@ interface ProjectContextLookup {
   readonly conversationId: string;
   readonly userText?: string;
   readonly signal: AbortSignal;
+}
+
+function serializeProjectSnapshot(
+  scriptSummary: string | undefined,
+  worldbuilding: string | undefined,
+  characters: readonly string[] | undefined,
+) {
+  return JSON.stringify({ scriptSummary, worldbuilding, characters });
+}
+
+export function projectContextFits({
+  scriptSummary,
+  worldbuilding,
+  characters,
+}: ConversationProjectSnapshot): boolean {
+  return (
+    Buffer.byteLength(serializeProjectSnapshot(scriptSummary, worldbuilding, characters)) <=
+    MAX_PROJECT_CONTEXT_BYTES
+  );
 }
 
 /** The business domain owns the lookup and can return null for an unlinked conversation. */
@@ -54,8 +73,10 @@ export async function loadConversationProjectContext(
     const characterNotes = characters === undefined ? undefined : Array.from(characters);
     if (characterNotes?.some((note) => typeof note !== 'string'))
       throw new Error('Invalid project character notes');
-    serialized = JSON.stringify({ scriptSummary, worldbuilding, characters: characterNotes });
-  } catch {
+    serialized = serializeProjectSnapshot(scriptSummary, worldbuilding, characterNotes);
+  } catch (error) {
+    if (error instanceof ConversationError && error.code === 'CONVERSATION_CONTEXT_TOO_LARGE')
+      throw error;
     throw new ConversationError(
       HTTP_STATUS.SERVICE_UNAVAILABLE,
       'CONVERSATION_CONTEXT_UNAVAILABLE',

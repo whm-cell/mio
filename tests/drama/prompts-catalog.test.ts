@@ -738,12 +738,10 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
       },
       'PUT',
     );
-    expect((await resolve())!.snapshot.scriptSummary).toBe(
-      '当前修订：4\n故事梗概：\n故事背景：\n核心冲突：\n当前有效剧本：\n' + bigDraft,
-    );
+    expect((await resolve())!.snapshot.scriptSummary).not.toContain(bigDraft);
     const rejected = await api<{ error: { code: string } }>(
       `/conversations/${linked.conversationId}/messages`,
-      { requestId: randomUUID(), text: '续写下一集' },
+      { requestId: randomUUID(), text: '请重写整稿' },
       'POST',
       413,
     );
@@ -752,7 +750,7 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
     const episode = await addEpisode(p.id);
     const after = (await resolve())!.snapshot.scriptSummary;
     expect(after).toContain('第3集：' + episode.title);
-    expect(after).toContain(bigDraft);
+    expect(after).not.toContain(bigDraft);
   });
 
   it('resumes a confirmed script from frozen input and sends the three stages under the frozen v2 task label', async () => {

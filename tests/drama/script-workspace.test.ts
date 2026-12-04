@@ -1398,6 +1398,14 @@ it('adopts an auto DNF full draft, preserves scoped edits and distinct continuat
   for (const unchanged of [discuss, truncated, wrong, shortened])
     expect(unchanged).toMatchObject({ applied: false, revision: 4, text: draft.text });
   expect(truncated).toMatchObject({ truncation: { reason: 'max-tokens' } });
+  for (const ambiguous of [
+    '重写整个开场，让角色更鲜明',
+    '重写所有对白，其他内容保持原样',
+    '重写整稿会更好吗？',
+  ]) {
+    const result = await completedDialogue(path, conversationId, draft, ambiguous, first);
+    expect(result).toMatchObject({ applied: false, text: draft.text, revision: draft.revision });
+  }
 
   const editedScene = second.replace('主C捞起丢掉的钓线。', '主C在河里捞到奶爸的旧锅。');
   const scene = await completedDialogue(
@@ -1686,4 +1694,249 @@ it('uses the hand-edited current structure in the conversation and preserves unc
     },
     before.items[2],
   ]);
+});
+
+it('fits complete snapshots above 48 KiB, then uses exact long-draft targets or its ending', async () => {
+  const p = await project();
+  const path = base(p.id) + '/script';
+  await confirm(p.id);
+  const { conversationId } = await json<{ conversationId: string }>(
+    await call(path + '/dialogue', { modelRef: chat.modelRef }),
+    201,
+  );
+  const resolve = async (userText: string) =>
+    (await f.ctx.mioConversationProjectContext({
+      ownerId: f.owner.userId,
+      conversationId,
+      userText,
+      signal: new AbortController().signal,
+    }))!.snapshot;
+  const { data } = await json<ActiveStructure>(await call(path + '/structure'));
+  async function update(revision: number, texts: string[]) {
+    return json<ScriptWorkspaceRow>(
+      await call(
+        path + '/structure',
+        {
+          requestId: randomUUID(),
+          baseRevision: revision,
+          operations: texts.map((text, index) => ({
+            op: 'update',
+            itemId: data.items[index]!.itemId,
+            changes: { text },
+          })),
+        },
+        'PATCH',
+      ),
+    );
+  }
+  const first = '保留上文：' + '字'.repeat(19_500);
+  const second = '不要替换的正文：阿青在操场门口遇见信使。';
+  const last = '最后一集独有：信使把信交给阿青。';
+  const nearLimit = await update(4, [first, second, last]);
+  const complete = await resolve('只修改第二集');
+  expect(complete.scriptSummary).toContain(first);
+  expect(complete.scriptSummary).toContain(last);
+  expect(Buffer.byteLength(JSON.stringify(complete))).toBeGreaterThan(48 * 1024);
+  expect(Buffer.byteLength(JSON.stringify(complete))).toBeLessThan(64 * 1024);
+
+  const longScene = '### 第1场：写字室\n' + '字'.repeat(23_000);
+  const shortScene = '### 第2场：放映厅\n银幕和故事中的古铜钥匙有关。';
+  const long = await update(nearLimit.revision, [longScene + '\n\n' + shortScene, second, last]);
+  const target = await resolve('只修改第二集');
+  expect(target.scriptSummary).toContain(second);
+  expect(target.scriptSummary).not.toContain(shortScene);
+  const scene = await resolve('只修改第一集第2场');
+  expect(scene.scriptSummary).toContain(shortScene);
+  expect(scene.scriptSummary).not.toContain(longScene);
+  const end = await resolve('续写下一集');
+  expect(end.scriptSummary).toContain(last);
+  expect(end.scriptSummary).not.toContain(second);
+  const before = f.modelRequests.length;
+  await error(
+    await call('/api/v1/conversations/' + conversationId + '/messages', {
+      requestId: randomUUID(),
+      text: '请重写整稿',
+    }),
+    413,
+    'CONVERSATION_CONTEXT_TOO_LARGE',
+  );
+  expect(f.modelRequests).toHaveLength(before);
+
+  const replacement = '### 第2场：放映厅\n阿青从银幕后找到了铜钥匙。';
+  const adopted = await completedDialogue(
+    path,
+    conversationId,
+    long,
+    '只修改第一集第2场',
+    replacement,
+  );
+  expect(adopted.applied).toBe(true);
+  const wire = promptMessages(f.modelRequests.at(-1)!.body).join('\n');
+  expect(wire).toContain('银幕和故事中的古铜钥匙有关。');
+  expect(wire).not.toContain('写字室');
+  const reloaded = (await json<ActiveStructure>(await call(path + '/structure'))).data;
+  expect(reloaded.items[0]!.text).toBe(longScene + '\n\n' + replacement);
+  expect(reloaded.items.slice(1).map(({ text }) => text)).toEqual([second, last]);
+});
+
+it('uses direct formal episode edits until the linked working item has its own body change', async () => {
+  const p = await project('上传原稿中的旧钥匙。');
+  const path = base(p.id) + '/script';
+  const { conversationId } = await json<{ conversationId: string }>(
+    await call(path + '/dialogue', { modelRef: chat.modelRef }),
+    201,
+  );
+  await confirm(p.id, 3);
+  await json(
+    await call(path + '/structure/publish', {
+      requestId: randomUUID(),
+      baseRevision: 4,
+      impactPolicy: 'preserve_downstream',
+    }),
+    201,
+  );
+  const { items } = await json<{ items: EpisodeRow[] }>(await call(base(p.id) + '/episodes'));
+  const first = items[0]!;
+  const formal = '正式分集手工更新：给阿青铜钥匙的人其实是母亲。';
+  await json(
+    await call(
+      '/api/v1/drama-episodes/' + first.id + '/script',
+      {
+        requestId: randomUUID(),
+        baseRevision: first.revision,
+        text: formal,
+      },
+      'PUT',
+    ),
+  );
+  const opened = await json<ScriptWorkspaceRow>(
+    await call(path + '/reopen', {
+      requestId: randomUUID(),
+      baseRevision: 5,
+    }),
+    201,
+  );
+  const resolve = async () =>
+    (await f.ctx.mioConversationProjectContext({
+      ownerId: f.owner.userId,
+      conversationId,
+      userText: '只改第1集',
+      signal: new AbortController().signal,
+    }))!.snapshot.scriptSummary!;
+  expect(await resolve()).toContain(formal);
+  const draft = '编排手工更新：铜钥匙是阿青在抽屉中亲手发现的。';
+  await json(
+    await call(
+      path + '/structure',
+      {
+        requestId: randomUUID(),
+        baseRevision: opened.revision,
+        operations: [{ op: 'update', itemId: first.itemId, changes: { text: draft } }],
+      },
+      'PATCH',
+    ),
+  );
+  const snapshot = await resolve();
+  expect(snapshot).toContain(draft);
+  expect(snapshot).not.toContain(formal);
+});
+
+it('refuses to adopt a partial source when combined formal bodies exceed manuscript storage', async () => {
+  const p = await project('');
+  const path = base(p.id) + '/script';
+  const originals: EpisodeRow[] = [];
+  for (const number of [1, 2]) {
+    const episode = await json<EpisodeRow>(
+      await call(base(p.id) + '/episodes', {
+        requestId: randomUUID(),
+        episodeNumber: number,
+        title: '独立剧集' + number,
+      }),
+      201,
+    );
+    const text =
+      '### 第1场：长场\n' +
+      '字'.repeat(47_000) +
+      '\n\n### 第2场：结尾\n独有句子留在第' +
+      number +
+      '集。';
+    originals.push(
+      await json(
+        await call(
+          '/api/v1/drama-episodes/' + episode.id + '/script',
+          {
+            requestId: randomUUID(),
+            baseRevision: episode.revision,
+            text,
+          },
+          'PUT',
+        ),
+      ),
+    );
+  }
+  const { conversationId } = await json<{ conversationId: string }>(
+    await call(path + '/dialogue', { modelRef: chat.modelRef }),
+    201,
+  );
+  const revisions = await json(await call(path + '/revisions'));
+  const conversation = '/api/v1/conversations/' + conversationId;
+  for (const [userText, reply] of [
+    ['续写下一集', '## 第3集：下一天\n阿青给信使送回原信。'],
+    ['只改第2集第2场', '### 第2场：新版结尾\n阿青把收到的钥匙装回盒子。'],
+  ] as const) {
+    const turnRequestId = randomUUID();
+    f.respond(reply);
+    await json(
+      await call(conversation + '/messages', { requestId: turnRequestId, text: userText }),
+      202,
+    );
+    await expect
+      .poll(
+        async () =>
+          (await json<{ status: string }>(await call(conversation + '/requests/' + turnRequestId)))
+            .status,
+        { timeout: 12000 },
+      )
+      .toBe('completed');
+    expect(promptMessages(f.modelRequests.at(-1)!.body).join('\n')).toContain(
+      '独有句子留在第2集。',
+    );
+    await error(
+      await call(path + '/adoptions', {
+        requestId: randomUUID(),
+        baseRevision: 3,
+        conversationId,
+        turnRequestId,
+      }),
+      413,
+      'SCRIPT_TOO_LARGE',
+    );
+  }
+  expect(await json(await call(path))).toMatchObject({ text: '', revision: 3, structure: null });
+  expect(await json(await call(path + '/revisions'))).toEqual(revisions);
+  expect((await json<{ items: EpisodeRow[] }>(await call(base(p.id) + '/episodes'))).items).toEqual(
+    originals as EpisodeRow[],
+  );
+}, 20000);
+
+it('appends after the last legal high episode number and counts episodes independently of numbering', async () => {
+  const prior = '## 第205集：迟到\n奶爸在散场前赶到。';
+  const p = await project(prior);
+  const path = base(p.id) + '/script';
+  const { conversationId } = await json<{ conversationId: string }>(
+    await call(path + '/dialogue', { modelRef: chat.modelRef }),
+    201,
+  );
+  const appended = await completedDialogue(
+    path,
+    conversationId,
+    { revision: 3 },
+    '追加一集',
+    '## 第1集：见面\n奶爸与主C在站台重聚。',
+  );
+  expect(appended).toMatchObject({
+    applied: true,
+    revision: 4,
+    text: prior + '\n\n## 第206集：见面\n奶爸与主C在站台重聚。',
+  });
 });

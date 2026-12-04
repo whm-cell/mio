@@ -13,7 +13,9 @@ import type {
   StructureRow,
 } from './script-contracts.ts';
 
-type SummaryItem = Pick<StructureItem, 'itemId' | 'title' | 'summary' | 'text'>;
+type SummaryItem = Pick<StructureItem, 'itemId' | 'title' | 'summary'> & {
+  readonly text: string | null;
+};
 type StructureSummary = Omit<ScriptStructure, 'items'> & { readonly items: readonly SummaryItem[] };
 
 export const structureColumns = `revision,data,published_revision AS "publishedRevision",published_data AS "publishedData"`;
@@ -69,12 +71,13 @@ export class ScriptWorkspace {
     ).rows[0]!;
   }
 
-  /** Keep oversized structured bodies out of the bounded conversation snapshot. */
+  /** Use the formal edit where the working item still carries its last published body. */
   async dialogueStructure(
     client: PoolClient,
     ownerId: string,
     projectId: string,
-    bodyBudget: number,
+    bodyBudget: number | null,
+    targetItemId?: string,
   ) {
     const { rows } = await client.query<{
       readonly data: StructureSummary | null;
@@ -83,15 +86,25 @@ export class ScriptWorkspace {
       `SELECT CASE WHEN data IS NULL OR data='null'::jsonb THEN NULL ELSE
         (data - 'items') || jsonb_build_object('items',ARRAY(
           SELECT jsonb_build_object('itemId',item->'itemId','title',item->'title','summary',item->'summary',
-            'text', CASE WHEN sum(octet_length(item->>'text')) OVER ()<=$3 THEN item->'text' ELSE '""'::jsonb END)
-          FROM jsonb_array_elements(data->'items') WITH ORDINALITY i(item,position) ORDER BY position
+            'text', CASE WHEN $3::integer IS NULL OR sum(octet_length(body)) OVER ()<=$3
+              OR item->>'itemId'=$4 THEN body END)
+          FROM (
+            SELECT draft.item,draft.position,
+              CASE WHEN formal.id IS NOT NULL AND prior.item->>'text'=draft.item->>'text'
+                THEN formal.text ELSE draft.item->>'text' END AS body
+            FROM jsonb_array_elements(data->'items') WITH ORDINALITY draft(item,position)
+            LEFT JOIN jsonb_array_elements(published_data->'items') prior(item)
+              ON prior.item->>'itemId'=draft.item->>'itemId'
+            LEFT JOIN mio_drama_episodes formal ON formal.owner_id=s.owner_id
+              AND formal.project_id=s.project_id AND formal.item_id::text=draft.item->>'itemId'
+          ) resolved ORDER BY position
         )) END AS data,
         CASE WHEN jsonb_typeof(published_data->'items')='array' THEN ARRAY(
           SELECT item->>'itemId' FROM jsonb_array_elements(published_data->'items')
             WITH ORDINALITY i(item,position) ORDER BY position
         ) END AS "publishedItemIds"
-       FROM mio_drama_structures WHERE owner_id=$1 AND project_id=$2`,
-      [ownerId, projectId, bodyBudget],
+       FROM mio_drama_structures s WHERE owner_id=$1 AND project_id=$2`,
+      [ownerId, projectId, bodyBudget, targetItemId ?? null],
     );
     return rows[0] ?? null;
   }

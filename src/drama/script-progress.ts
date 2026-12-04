@@ -1,4 +1,4 @@
-import type { PoolClient } from 'pg';
+import type { PoolClient } from './database.ts';
 import type {
   ScriptEpisodeProgress,
   ScriptEpisodeState,

@@ -359,9 +359,11 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 输入：{requestId,baseRevision,modelRef,instruction?}。
 
-成功：202 Task，action 为 script_blueprint_refresh。成功结算后更新四项设计与名单，保留每集正文、ID、顺序和当前阶段。仍被当前分集引用的名册条目继续保留。
+成功：202 Task，action 为 script_blueprint_refresh。
 
 错误：409 STRUCTURE_REQUIRED，模型与预算错误同 confirm。
+
+副作用：成功结算后更新四项设计与名单，保留每集正文、ID、顺序和当前阶段。仍被当前分集引用的名册条目继续保留。
 
 ## POST /api/v1/drama-projects/{id}/script/structure/resplit
 
@@ -465,9 +467,11 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 输入：{requestId,baseRevision,modelRef,instruction?,episodeDurationSeconds?}。baseRevision 使用正式分集 revision。相同请求 ID 和参数回放原任务。
 
-成功：202 Task，action 为 episode_script_generate。worker 使用冻结的项目名、解析风格、创作模式、画幅、语言、集标题、摘要和本轮要求。成功结算更新本集正文，draft 推进到 scripted。用既有项目任务 GET 查结果或重新读取分集。生成期间正式集或项目修订变化时结算 conflicted，保留候选正文。
+成功：202 Task，action 为 episode_script_generate。用既有项目任务 GET 查结果或重新读取分集。
 
 错误：非空正式集 409 EPISODE_SCRIPT_EXISTS；所有权、版本、准入、预算及未知出站沿现行任务协议。
+
+副作用：worker 使用冻结的项目名、解析风格、创作模式、画幅、语言、集标题、摘要和本轮要求。成功结算更新本集正文，draft 推进到 scripted。生成期间正式集或项目修订变化时结算 conflicted，保留候选正文。
 
 ## POST /api/v1/drama-projects/{id}/tasks/{taskId}/episode-recovery
 
@@ -475,7 +479,11 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 输入：{requestId,baseRevision}，工作区当前修订及原任务 baseRevision 必须一致。相同请求 ID 同参数返回首次受理结果。
 
-成功：202 原 Task。对符合条件的失败任务启用一次恢复，复用冻态模型、蓝图和大纲，仅继续确定失败或未启动的分集。仍有未知出站、任务已恢复一次或无逐集检查点时返回 409 SCRIPT_EPISODE_RECOVERY_UNAVAILABLE。
+成功：202 原 Task。
+
+错误：仍有未知出站、任务已恢复一次或无逐集检查点时返回 409 SCRIPT_EPISODE_RECOVERY_UNAVAILABLE。其余见共同约定。
+
+副作用：对符合条件的失败任务启用一次恢复，复用冻态模型、蓝图和大纲，仅继续确定失败或未启动的分集。
 
 GET Task 的 scriptProgress 可能包含 completedEpisodeNumbers、failedEpisodeNumbers、unknownEpisodeNumbers 与 canRecover。已完成分集的正文保留至最终结算。重启留下的在途分集列入未知，原任务仍按执行中断结算。
 

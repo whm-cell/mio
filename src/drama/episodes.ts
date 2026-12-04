@@ -1,8 +1,7 @@
-import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { DramaError } from './contracts.ts';
 import type { EpisodeCreate, EpisodePatch, EpisodeRow, ScriptInput } from './contracts.ts';
-import type { DramaDatabase } from './database.ts';
+import type { DramaDatabase, PoolClient } from './database.ts';
 import { checkRevision, episodeColumns } from './database.ts';
 import { releaseEpisodeReferences } from './references.ts';
 import { markEpisodeShotsDeleted } from './storyboard-references.ts';

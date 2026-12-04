@@ -13,7 +13,12 @@ import { SubjectImageRunner } from '../../src/drama/subject-image-runner.ts';
 import { DramaTaskRunner } from '../../src/drama/task-runner.ts';
 import type { SubjectImageResult, SubjectImageTaskRow } from '../../src/drama/subject-contracts.ts';
 import { DramaError } from '../../src/drama/contracts.ts';
-import { episodeDraft, promptMessages, scriptBlueprint } from './script-plan-fixture.ts';
+import {
+  emptyCharacterAudit,
+  episodeDraft,
+  promptMessages,
+  scriptBlueprint,
+} from './script-plan-fixture.ts';
 import { protocolResponse } from '../onelink/fixture.ts';
 
 let f: Awaited<ReturnType<typeof dramaFixture>>;
@@ -671,6 +676,7 @@ it('carries reviewed appearances and exact evidence across chunks and refreshes 
       ],
     }),
   );
+  f.respond(emptyCharacterAudit);
   f.respond(
     JSON.stringify({
       episodes: drafts.map(({ text, ...item }, index) => {

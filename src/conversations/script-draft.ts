@@ -1,7 +1,24 @@
 import type { ConversationEvent, ScriptDraftProgress } from './contracts.ts';
 
-export const scriptDraftPlanLine = /^<!-- mio-draft:([1-9]\d*) -->\s*\n/u;
+const plan = /^<!-- mio-draft:([1-9]\d*) -->[ \t]*(?:\r?\n|$)/u;
 const end = /(?:^|\n)<!-- mio-draft-end -->\s*$/u;
+const fenceStart = /^(\u0060{3}|~{3})(?:markdown|md|text)?[ \t]*(?:\r?\n|$)/iu;
+const draftControl = /^(?:<!-- mio-draft:[1-9]\d* -->|<!-- mio-draft-end -->)[ \t\r]*$/u;
+
+function unwrapScriptFence(raw: string) {
+  const source = raw.trim();
+  const fence = fenceStart.exec(source);
+  if (!fence) return source;
+  const finalLine = source.lastIndexOf('\n') + 1;
+  const unfenced = source.slice(
+    fence[0].length,
+    source.slice(finalLine).trim() === fence[1] ? finalLine : source.length,
+  );
+  return unfenced.trim();
+}
+
+export const hasMarkedScriptDraft = (raw: string) => plan.test(unwrapScriptFence(raw));
+
 const heading = /^(?:## 第([1-9]\d*)集[：:]\s*\S.*|### 第([1-9]\d*)场[：:]\s*\S.*)$/gmu;
 
 interface DraftScene {
@@ -32,12 +49,46 @@ export const scriptContinuationPrompt = ({ episode, scene, episodeCount }: Scrip
     '写出全部剩余剧情与主冲突的结果，最后一场真正结束后另起一行输出 <!-- mio-draft-end -->。按当前输出预算精炼后文。',
   ].join('\n');
 
-/** Keep server-owned manuscript markers out of the visible first-segment stream. */
+/** Project the same control lines as the persisted draft, retaining ordinary code blocks. */
 export function scriptDraftStream(emit: (event: ConversationEvent) => void, requestId: string) {
   let pending = '';
-  function write(text: string) {
-    const visible = text.replace(/^<!-- mio-draft(?:[:\s-][^\r\n]*)?(?:\r?\n|$)/gmu, '');
-    if (visible) emit({ type: 'text', requestId, text: visible });
+  let opening = '';
+  let fence: string | undefined;
+  let possibleClosing = '';
+  let marked: boolean | undefined;
+  const visible = (text: string) => {
+    if (text) emit({ type: 'text', requestId, text });
+  };
+  function write(line: string) {
+    if (marked === undefined) {
+      if (!line.trim()) {
+        opening += line;
+        return;
+      }
+      const startsFence = fenceStart.exec(line);
+      if (!fence && startsFence) {
+        fence = startsFence[1];
+        opening += line;
+        return;
+      }
+      marked = plan.test(line.trimStart());
+      if (!marked) visible(opening);
+      opening = '';
+    }
+    if (marked && fence && line.trim() === fence) {
+      visible(possibleClosing);
+      possibleClosing = line;
+      return;
+    }
+    if (possibleClosing) {
+      if (!line.trim()) {
+        possibleClosing += line;
+        return;
+      }
+      visible(possibleClosing);
+      possibleClosing = '';
+    }
+    if (!marked || !draftControl.test(line.trimEnd())) visible(line);
   }
   return {
     emit(event: ConversationEvent) {
@@ -45,15 +96,18 @@ export function scriptDraftStream(emit: (event: ConversationEvent) => void, requ
         emit(event);
         return;
       }
-      pending += event.text;
-      const line = pending.lastIndexOf('\n') + 1;
-      if (line > 0) {
-        write(pending.slice(0, line));
-        pending = pending.slice(line);
+      if (marked === false) {
+        visible(pending + event.text);
+        pending = '';
+        return;
       }
+      const lines = (pending + event.text).split('\n');
+      pending = lines.pop()!;
+      for (const line of lines) write(line + '\n');
     },
     finish() {
-      write(pending);
+      if (pending) write(pending);
+      if (marked === undefined) visible(opening);
     },
   };
 }
@@ -141,14 +195,22 @@ function scriptDraftBody(
   };
 }
 
+function visibleManuscript(text: string) {
+  return text
+    .split(/(?<=\n)/u)
+    .filter((line) => !draftControl.test(line.trimEnd()))
+    .join('')
+    .trim();
+}
+
 export function startScriptDraft(raw: string, cutoff: boolean): ScriptDraftBody | undefined {
-  const source = raw.trim();
-  const declared = scriptDraftPlanLine.exec(source);
+  const source = unwrapScriptFence(raw);
+  const declared = plan.exec(source);
   if (!declared) return;
   const episodeCount = Number(declared[1]);
   if (!Number.isSafeInteger(episodeCount)) return;
   const text = source.slice(declared[0].length);
-  return scriptDraftBody(text.replace(end, '').trim(), episodeCount, 0, cutoff, end.test(text));
+  return scriptDraftBody(visibleManuscript(text), episodeCount, 0, cutoff, end.test(text));
 }
 
 export function continueScriptDraft(
@@ -167,11 +229,11 @@ export function continueScriptDraft(
     )
   )
     return invalid;
-  const marked = raw.trim();
+  const marked = unwrapScriptFence(raw);
   // Models may repeat the current title as orientation. It is already in the
   // preserved prefix and can be discarded only when the episode is identical.
   const repeated = new RegExp(`^## 第${progress.episode}集[：:][^\n]+\n\\s*`, 'u');
-  const tail = marked.replace(end, '').replace(repeated, '').trim();
+  const tail = visibleManuscript(marked).replace(repeated, '').trim();
   const first = new RegExp(`^### 第${progress.scene}场[：:]`, 'u');
   if (!first.test(tail)) return invalid;
   const separation = progress.scene === 1 ? '\n' : '\n\n';

@@ -461,11 +461,12 @@ export class DramaDialogue {
         if (turn.scope.kind !== 'rewrite' && numbered.some(({ text }) => text === null))
           throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'SCRIPT_TOO_LARGE');
         const previous = numbered.length ? episodeDraft(numbered) : workspace.text;
-        const delivery = prepareDialogueDelivery(body.text, turn, project.creationMode);
+        const scoped = applyDialogueTurn(previous, body.text, turn);
+        if (!scoped) return { ...workspace, applied: false };
+        const delivery = prepareDialogueDelivery(scoped.text, turn, project.creationMode);
         if ('draftIssue' in delivery)
           return { ...workspace, applied: false, draftIssue: delivery.draftIssue };
-        const text = applyDialogueTurn(previous, delivery.text, turn);
-        if (text === null) return { ...workspace, applied: false };
+        const text = scoped.prefix + delivery.text;
         if (
           current &&
           turn.scope.kind !== 'rewrite' &&

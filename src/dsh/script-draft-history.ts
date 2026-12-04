@@ -4,7 +4,7 @@ import type { CompletedTurnText, ScriptContinuation } from '../conversations/con
 import { outputTruncation } from '../conversations/contracts.ts';
 import {
   continueScriptDraft,
-  scriptDraftPlanLine,
+  hasMarkedScriptDraft,
   startScriptDraft,
 } from '../conversations/script-draft.ts';
 import type { ScriptDraftBody } from '../conversations/script-draft.ts';
@@ -43,7 +43,7 @@ function draftOrigins(events: readonly SessionEvent[]) {
     if (candidate && event.type === 'assistant/message' && isAppendSurfaceEvent(event)) {
       if (
         event.data.message.content.some(
-          (part) => part.type === 'text' && scriptDraftPlanLine.test(part.text.trimStart()),
+          (part) => part.type === 'text' && hasMarkedScriptDraft(part.text),
         )
       )
         origins.add(candidate);
@@ -169,8 +169,7 @@ export function scriptDraftHistory(events: readonly SessionEvent[]) {
       hidden.delete(lastSeq);
       text.set(lastSeq, draft.text);
     }
-    if (track.continuation.length && last.ending?.kind === 'completed' && !draft.complete)
-      incomplete.add(last.ending.seq);
+    if (last.ending?.kind === 'completed' && !draft.complete) incomplete.add(last.ending.seq);
   }
   return { hidden, text, incomplete };
 }

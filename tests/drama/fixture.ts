@@ -479,9 +479,13 @@ export async function dramaFixture(
       },
       modelRequests,
       modelResponses,
-      async chat(ownerId = owner.userId, contextWindow = 32768) {
+      async chat(
+        ownerId = owner.userId,
+        contextWindow = 32768,
+        route?: ReturnType<typeof makeChatRouteFixture>,
+      ) {
         const store = await createProviderStore(providerConfig);
-        const modelId = `drama-chat-${randomUUID()}`;
+        const modelId = route?.rawModelId ?? `drama-chat-${randomUUID()}`;
         const service = createProviders(store, providerConfig, async () =>
           Response.json({ data: [{ id: modelId }] }),
         );
@@ -494,7 +498,8 @@ export async function dramaFixture(
             await service.save(actor, 0, 'synthetic-drama-key');
           await service.discover(actor);
           await store.importRoutes([
-            makeChatRouteFixture(modelId, 'openai', { maxOutputTokens: 2048, contextWindow }),
+            route ??
+              makeChatRouteFixture(modelId, 'openai', { maxOutputTokens: 2048, contextWindow }),
           ]);
           const model = (await service.catalog(actor, 'chat')).items.find(
             (item) => item.modelId === modelId,

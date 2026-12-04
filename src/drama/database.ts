@@ -5,6 +5,7 @@ import { transaction } from '../generations/transaction.ts';
 import { DramaError } from './contracts.ts';
 import { unusableDramaTaskClients } from './media-task-lock.ts';
 import type { ProjectRow, EpisodeRow, WorkspaceRow, VoiceCheck } from './contracts.ts';
+import type { ScriptWorkspaceRow } from './script-contracts.ts';
 import { resolveVisualStyleSpec } from './visual-style-catalog.ts';
 import type { VisualStyleSpec } from './visual-style-catalog.ts';
 
@@ -22,7 +23,7 @@ export const projectColumns = `id,owner_id AS "ownerId",name,description,cover_a
   visual_style AS "visualStyle",language,notes,status,revision,created_at AS "createdAt",updated_at AS "updatedAt"`;
 export const episodeColumns = `id,project_id AS "projectId",episode_number AS "episodeNumber",title,summary,
   text,item_id AS "itemId",status,revision`;
-export const workspaceColumns = `stage,text,revision,conversation_id AS "conversationId"`;
+export const workspaceColumns = `stage,text,revision,conversation_id AS "conversationId",dialogue_settings AS "dialogueSettings"`;
 
 /** Shared transaction boundary, not another input parser. Owner lock precedes project/asset locks. */
 export class DramaDatabase {
@@ -185,9 +186,12 @@ export class DramaDatabase {
     return row;
   }
 
-  async workspace(client: Pick<PoolClient, 'query'>, projectId: string): Promise<WorkspaceRow> {
+  async workspace(
+    client: Pick<PoolClient, 'query'>,
+    projectId: string,
+  ): Promise<ScriptWorkspaceRow> {
     return (
-      await client.query<WorkspaceRow>(
+      await client.query<ScriptWorkspaceRow>(
         `SELECT ${workspaceColumns} FROM mio_drama_script_workspaces WHERE project_id=$1`,
         [projectId],
       )

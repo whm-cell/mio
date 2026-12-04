@@ -5,17 +5,21 @@ import type { WorkspaceRow } from './contracts.ts';
 import type { DramaDatabase } from './database.ts';
 import { checkRevision, workspaceColumns } from './database.ts';
 import type {
+  ScriptDialogueSettings,
   ScriptRevision,
+  ScriptWorkspaceRow,
   ScriptStructure,
   StructureItem,
   StructureRow,
 } from './script-contracts.ts';
 
-type SummaryItem = Pick<StructureItem, 'itemId' | 'title' | 'summary'>;
+type SummaryItem = Pick<StructureItem, 'itemId' | 'title' | 'summary'> & {
+  readonly text: string | null;
+};
 type StructureSummary = Omit<ScriptStructure, 'items'> & { readonly items: readonly SummaryItem[] };
 
 export const structureColumns = `revision,data,published_revision AS "publishedRevision",published_data AS "publishedData"`;
-const revisionColumns = `id,revision,source,text,stage,structure,restored_from AS "restoredFrom",created_at AS "createdAt"`;
+const revisionColumns = `id,revision,source,text,stage,structure,dialogue_settings AS "dialogueSettings",restored_from AS "restoredFrom",created_at AS "createdAt"`;
 
 /** One project lock serializes all workspace transitions, not additional input validation. */
 export class ScriptWorkspace {
@@ -58,7 +62,7 @@ export class ScriptWorkspace {
 
   async taskSource(client: PoolClient, projectId: string) {
     return (
-      await client.query<WorkspaceRow & { current: ScriptStructure | null }>(
+      await client.query<ScriptWorkspaceRow & { current: ScriptStructure | null }>(
         `SELECT ${workspaceColumns},
         (SELECT data FROM mio_drama_structures s WHERE s.project_id=w.project_id) AS current
        FROM mio_drama_script_workspaces w WHERE project_id=$1`,
@@ -67,25 +71,60 @@ export class ScriptWorkspace {
     ).rows[0]!;
   }
 
-  /** Dialogue uses only outline fields and never transfers episode bodies from PostgreSQL. */
-  async dialogueStructure(client: PoolClient, ownerId: string, projectId: string) {
+  /** Use the formal edit where the working item still carries its last published body. */
+  async dialogueStructure(
+    client: PoolClient,
+    ownerId: string,
+    projectId: string,
+    bodyBudget: number | null,
+    targetItemId?: string,
+  ) {
     const { rows } = await client.query<{
       readonly data: StructureSummary | null;
       readonly publishedItemIds: readonly string[] | null;
     }>(
       `SELECT CASE WHEN data IS NULL OR data='null'::jsonb THEN NULL ELSE
         (data - 'items') || jsonb_build_object('items',ARRAY(
-          SELECT jsonb_build_object('itemId',item->'itemId','title',item->'title','summary',item->'summary')
-          FROM jsonb_array_elements(data->'items') WITH ORDINALITY i(item,position) ORDER BY position
+          SELECT jsonb_build_object('itemId',item->'itemId','title',item->'title','summary',item->'summary',
+            'text', CASE WHEN $3::integer IS NULL OR sum(octet_length(body)) OVER ()<=$3
+              OR item->>'itemId'=$4 THEN body END)
+          FROM (
+            SELECT draft.item,draft.position,
+              CASE WHEN formal.id IS NOT NULL AND prior.item->>'text'=draft.item->>'text'
+                THEN formal.text ELSE draft.item->>'text' END AS body
+            FROM jsonb_array_elements(data->'items') WITH ORDINALITY draft(item,position)
+            LEFT JOIN jsonb_array_elements(published_data->'items') prior(item)
+              ON prior.item->>'itemId'=draft.item->>'itemId'
+            LEFT JOIN mio_drama_episodes formal ON formal.owner_id=s.owner_id
+              AND formal.project_id=s.project_id AND formal.item_id::text=draft.item->>'itemId'
+          ) resolved ORDER BY position
         )) END AS data,
         CASE WHEN jsonb_typeof(published_data->'items')='array' THEN ARRAY(
           SELECT item->>'itemId' FROM jsonb_array_elements(published_data->'items')
             WITH ORDINALITY i(item,position) ORDER BY position
         ) END AS "publishedItemIds"
-       FROM mio_drama_structures WHERE owner_id=$1 AND project_id=$2`,
-      [ownerId, projectId],
+       FROM mio_drama_structures s WHERE owner_id=$1 AND project_id=$2`,
+      [ownerId, projectId, bodyBudget, targetItemId ?? null],
     );
     return rows[0] ?? null;
+  }
+
+  async effectiveStructure(
+    client: PoolClient,
+    ownerId: string,
+    projectId: string,
+    current: ScriptStructure,
+  ) {
+    const source = (await this.dialogueStructure(client, ownerId, projectId, null))?.data;
+    return source
+      ? {
+          ...current,
+          items: current.items.map((item, index) => {
+            const text = source.items[index]?.text;
+            return text == null || text === item.text ? item : { ...item, text };
+          }),
+        }
+      : current;
   }
 
   async requireStructure(
@@ -103,9 +142,9 @@ export class ScriptWorkspace {
     ownerId: string,
     projectId: string,
     revisionId: string,
-  ): Promise<ScriptRevision> {
+  ): Promise<ScriptRevision & Pick<ScriptWorkspaceRow, 'dialogueSettings'>> {
     const row = (
-      await client.query<ScriptRevision>(
+      await client.query<ScriptRevision & Pick<ScriptWorkspaceRow, 'dialogueSettings'>>(
         `SELECT ${revisionColumns} FROM mio_drama_script_revisions WHERE owner_id=$1 AND project_id=$2 AND id=$3`,
         [ownerId, projectId, revisionId],
       )
@@ -124,14 +163,17 @@ export class ScriptWorkspace {
       readonly stage: WorkspaceRow['stage'];
       readonly source: ScriptRevision['source'];
       readonly structure: ScriptStructure | null;
+      readonly dialogueSettings?: ScriptDialogueSettings;
       readonly restoredFrom?: string;
       readonly publish?: boolean;
     },
-  ): Promise<WorkspaceRow> {
+  ): Promise<ScriptWorkspaceRow> {
     const workspace = (
-      await client.query<WorkspaceRow>(
-        `UPDATE mio_drama_script_workspaces SET text=$3,stage=$4,revision=revision+1 WHERE owner_id=$1 AND project_id=$2 RETURNING ${workspaceColumns}`,
-        [ownerId, projectId, change.text, change.stage],
+      await client.query<ScriptWorkspaceRow>(
+        `UPDATE mio_drama_script_workspaces SET text=$3,stage=$4,revision=revision+1,
+          dialogue_settings=COALESCE($5,dialogue_settings)
+          WHERE owner_id=$1 AND project_id=$2 RETURNING ${workspaceColumns}`,
+        [ownerId, projectId, change.text, change.stage, change.dialogueSettings ?? null],
       )
     ).rows[0]!;
     if (change.structure !== null) {
@@ -156,8 +198,8 @@ export class ScriptWorkspace {
       );
     }
     await client.query(
-      `INSERT INTO mio_drama_script_revisions(owner_id,project_id,revision,source,text,stage,structure,restored_from)
-      VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+      `INSERT INTO mio_drama_script_revisions(owner_id,project_id,revision,source,text,stage,structure,restored_from,dialogue_settings)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
       [
         ownerId,
         projectId,
@@ -167,6 +209,7 @@ export class ScriptWorkspace {
         change.stage,
         JSON.stringify(change.structure),
         change.restoredFrom ?? null,
+        workspace.dialogueSettings,
       ],
     );
     return workspace;

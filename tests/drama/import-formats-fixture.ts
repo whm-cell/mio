@@ -1,4 +1,4 @@
-import { crc32, deflateRawSync } from 'node:zlib';
+import { crc32, deflateRawSync, gunzipSync } from 'node:zlib';
 
 const DOC_REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 const PACKAGE_REL = 'http://schemas.openxmlformats.org/package/2006/relationships';
@@ -185,4 +185,35 @@ export function wordDocument(body: string): Buffer {
     '_rels/.rels': originalPart('word/document.xml'),
     'word/document.xml': `${XML}<w:document xmlns:w="${WORD}"><w:body>${body}</w:body></w:document>`,
   });
+}
+
+// LibreOffice Writer exported these synthetic paragraphs using the MS Word 97 filter.
+const classicWordFixture =
+  'H4sIAAAAAAACE+2Z328UVRTHz53dLtNC2227FizVDmVtK7TbFii2FKTdlrIU+4MWWxWQ9McCBbpb2iViNIZoTHyQiDERH0yM' +
+  'CT5pDOofoC/65o/E8EB8wSdjYggaX0ik6/ecuVsmpbWzW6JU9jSf3pm7M/ece+65Z+6d+eH7ousfflb2M82TVvLQbDKXfI46' +
+  'BQpTJ34iQ9fNJpPJVHUyKytKbuuSx9CL8csBPOargAlyQR5YDdaAfFCgx9yvy6ysXBmgOP4SZNEeiqGcphcpHSlFxDjbc3PP' +
+  'rMvr3EpWf+b6U/k73flfaD8CqAgUgxIQAA9JTBCtBevAw6AMrAfl4BHwKKjQejegrNTHQZSPgSpQDWrA42AT2AxqQR0IgXrQ' +
+  'ABrBFrAVbANNYDt4AjSDFrBDnmdEO8Eu8CTYDdpAOwiDDtAJ9oAusBdEwD7QDfaDp0AP6AV9oB8cAANgEBwET4MhMAyeAc+C' +
+  '58Ah3ccj91nOVLDGk2fHkC/XkJj4yg6NLh6/nomx6fhM/FjCGo5Pj9d1xk+dnYzGEhITPYNc1xkfk0jg4xBO5PdQM/3Z8vmZ' +
+  'pWNR2cuIjKUYEZeHVg7dWZmwv/2/Jw3xuw+jFUdWm6QROq3juDFIm4KqPchRFN5Efd0eOgA6utfRZCTXOwP6u70Ui3jNBHi+' +
+  'O4dG8NvRSIv3H23potkKRYbqkvkToSh0jtME8upxmTmFVHL5JgUunyNfUGF29HX7oNgHxeXECm1F5YjjsJ/b2SbzLwz7x5GV' +
+  'LcRXlM4hR/PM81PxeEAptIh5d/lN1FlU71eqWFk49iJWJ2hGrjUwR7ntVYj3SrRbqdrEvjFYN4UrJtB+TOwrRmvnxL41sK9Y' +
+  'HLLdVHwr9/+Iqaqkh1tUlWSKfbhvXGzisxK5y9Y0JNeF1ZBkiH74P0rH5sYhgb8o7nT2KA/Zw+4LiWdMeMaEBQF4xkSbJkwI' +
+  'iJfbpH+ShCRqOU29YtqZi4/PmzS3am3TpeF3VPTbmU1S297Si8pNmB2EmyZh7AyM7kX5Akp+dHJ32HlNaMdNHA9iICdpFHdy' +
+  'MG6tcqe9HY6b0AE8AU2qaOl7OABGYem0ONweZAv6o9LWMRd92u+DJnKnKUZnMZCWQ2tCaqOo41Ta6rKtXlmMxMVStmKGfQYv' +
+  'KX/mPU614/RiazBze442LceeHinj8siJw2tsE1+TGgN+HHlJmReQfb9GSJ1QC6RM/YDdJWcemRCvXfTcVevRd1R7yJIDL2Vl' +
+  'OQ+bhnvf5rysYckgLR1daVtyfrG1IAeLsdBzma6//sEft/pO+D9+26TN1V9cY50v6/Wh0uurXJ1U8/T6aLVe9/BacVyvF6d0' +
+  'N3+9ba/9DG1/m0Ofm+OF5LePlOqxcuGzmwNfOl2jnwQF1DESPz0Sa17AYV6zlOoL3OtKJgvlKaP0sc9xPF/ekP839OS94SLX' +
+  '8DWBdALHsL1coMu5Nzc4f89YfmCWZdjGjxiLUce9VYa9K8jK/1PK5sXfvyUGXcs6PytZeaDll2hk2qJh2VvyjvL4QO3xfKp9' +
+  'iXp3DJcld787cGnqwk9vnTn83bDRkE99WPzzVXeuj8oe1t6j78B5gk7IpmUMV0zhz16an0LJO3DexyZk0c5bgZCsbrLyn4re' +
+  '/WflgRTF418KQnq9/5fz18VPsrLCxRMgfoHrqaOdDdTWTxTuN6jiyqsh68o37RuuxLyVYOPFmDcItuL3mi1U0OB+/8s1xtVv' +
+  'r74fWu9/5xL2v7W3PuXvAznz6g6T/Z1DafyOve5i9feT3Mvvf9zP+d8QFhw7fh2xNjWBO+SV4xSezaN0Mv1XMvAqa/SSfhvs' +
+  'Uk7OJRBeE0Qz9l8etLNeTxr62d7UTr+RDtIIep6pDQVafzrf/9jWplX2cQ4NYj0zKS99eez5nb7zTX3q68BiUgP9qW+GbvVb' +
+  '4BN9nFqJdaIcE0uiEoeud58Z9H8jSL33yblLc3r+aM5AP+eMxD2cw8v5/vs3gp1QCwAkAAA=';
+
+export const classicWordText =
+  '旧版 Word 剧本\n第一场：阿青走进山城。\nOld Word ending: the copper key returns.';
+
+export function classicWordDocument() {
+  return gunzipSync(Buffer.from(classicWordFixture, 'base64'));
 }

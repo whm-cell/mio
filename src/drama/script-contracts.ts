@@ -1,7 +1,8 @@
 import type { ChatRuntimeSnapshot, ModelObservation } from '../providers/contracts.ts';
-import type { WorkspaceRow } from './contracts.ts';
+import type { EpisodeRow, WorkspaceRow } from './contracts.ts';
 
 export const MAX_DRAMA_EPISODES = 200;
+export const MAX_DRAMA_EPISODE_NUMBER = 100_000;
 
 export const MAX_STRUCTURE_BYTES = 8 * 1024 * 1024;
 export const MAX_SCRIPT_DESIGN_BYTES = 16 * 1024;
@@ -85,13 +86,37 @@ export interface RevisionInput {
   readonly requestId: string;
   readonly baseRevision: number;
 }
+export interface ScriptDialogueSettings {
+  readonly episodeCount: number | null;
+  readonly episodeDurationSeconds: number | null;
+}
+export type ScriptWorkspaceRow = WorkspaceRow & {
+  readonly dialogueSettings: ScriptDialogueSettings;
+};
+
 export interface TaskInput extends RevisionInput {
   readonly modelRef: string;
-  readonly episodeCount?: number;
-  readonly episodeDurationSeconds?: number;
+  readonly episodeCount?: number | null;
+  readonly episodeDurationSeconds?: number | null;
   readonly instruction?: string;
 }
+type StructureSubjectChanges = Readonly<Partial<Omit<StructureSubject, 'kind'>>>;
+export type BlueprintOperation =
+  | { readonly op: 'updateDesign'; readonly changes: Readonly<Partial<ScriptDesign>> }
+  | { readonly op: 'addSubject'; readonly subject: StructureSubject }
+  | {
+      readonly op: 'updateSubject';
+      readonly kind: StructureSubject['kind'];
+      readonly name: string;
+      readonly changes: StructureSubjectChanges;
+    }
+  | {
+      readonly op: 'removeSubject';
+      readonly kind: StructureSubject['kind'];
+      readonly name: string;
+    };
 export type StructureOperation =
+  | BlueprintOperation
   | { readonly op: 'add'; readonly item: StructureItem; readonly index: number }
   | {
       readonly op: 'update';
@@ -113,7 +138,8 @@ export interface AdoptionInput extends RevisionInput {
 export interface RestoreInput extends RevisionInput {
   readonly revisionId: string;
 }
-export type TaskAction = 'script_confirm' | 'script_resplit' | 'episode_regenerate';
+export type TaskAction =
+  'script_confirm' | 'script_resplit' | 'episode_regenerate' | 'script_blueprint_refresh';
 export interface ScriptPromptSource {
   readonly text: string;
   readonly project: string;
@@ -125,17 +151,39 @@ export interface ScriptSplitPlan extends ScriptPromptSource {
   readonly episodeCount: number | null;
   readonly episodeDurationSeconds: number | null;
   readonly previousItems: readonly EpisodeIdentity[];
+  readonly sourcePartEnds?: readonly number[];
 }
 
 export interface ScriptResplitPlan extends ScriptSplitPlan {
   readonly blueprint: ScriptBlueprint;
 }
 
+interface ScriptBlueprintRefreshPlan extends ScriptPromptSource {
+  readonly structure: ScriptStructure;
+  readonly instruction: string;
+}
 export interface EpisodeRegeneratePlan {
   readonly project: string;
   readonly structure: ScriptStructure;
   readonly itemIndex: number;
   readonly instruction: string;
+}
+export const SCRIPT_EPISODES_INCOMPLETE = 'SCRIPT_DAG_EPISODES_INCOMPLETE';
+export type ScriptEpisodeState = 'running' | 'succeeded' | 'failed' | 'unknown';
+export interface ScriptEpisodeProgress {
+  readonly blueprint: ScriptBlueprint;
+  readonly outlines: readonly (Omit<StructureItem, 'itemId' | 'text'> & {
+    readonly episodeNumber: number;
+  })[];
+  readonly states: Readonly<Record<string, ScriptEpisodeState>>;
+  readonly drafts: Readonly<Record<string, Omit<StructureItem, 'itemId'> | null>>;
+  readonly recoveryUsed: boolean;
+}
+export interface ScriptProgressView {
+  readonly completedEpisodeNumbers: readonly number[];
+  readonly failedEpisodeNumbers: readonly number[];
+  readonly unknownEpisodeNumbers: readonly number[];
+  readonly canRecover: boolean;
 }
 export type FrozenChat = Omit<ChatRuntimeSnapshot, 'apiKey'>;
 interface ScriptTaskRow {
@@ -151,14 +199,33 @@ interface ScriptTaskRow {
   readonly snapshot: FrozenChat;
   readonly output: ScriptStructure | null;
   readonly observations: readonly ModelObservation[];
+  readonly scriptCheckpoint?: ScriptEpisodeProgress | null;
   readonly errorCode: string | null;
   readonly settledRevision: number | null;
 }
 export type ScriptTaskPlan =
   | { readonly action: 'script_confirm'; readonly input: ScriptSplitPlan }
   | { readonly action: 'script_resplit'; readonly input: ScriptResplitPlan }
-  | { readonly action: 'episode_regenerate'; readonly input: EpisodeRegeneratePlan };
+  | { readonly action: 'episode_regenerate'; readonly input: EpisodeRegeneratePlan }
+  | { readonly action: 'script_blueprint_refresh'; readonly input: ScriptBlueprintRefreshPlan };
 export type TaskRow = ScriptTaskRow & ScriptTaskPlan;
+export type EpisodeScriptGenerationInput = RevisionInput &
+  Pick<TaskInput, 'modelRef' | 'episodeDurationSeconds' | 'instruction'>;
+export interface EpisodeScriptGenerationPlan {
+  readonly project: string;
+  readonly projectRevision: number;
+  readonly episode: Pick<EpisodeRow, 'episodeNumber' | 'title' | 'summary'>;
+  readonly instruction: string;
+}
+export interface EpisodeScriptTaskRow extends Omit<
+  ScriptTaskRow,
+  'output' | 'itemId' | 'scriptCheckpoint'
+> {
+  readonly action: 'episode_script_generate';
+  readonly itemId: string;
+  readonly input: EpisodeScriptGenerationPlan;
+  readonly output: { readonly episodeId: string; readonly text: string } | null;
+}
 
 export interface ScriptRevision {
   readonly id: string;

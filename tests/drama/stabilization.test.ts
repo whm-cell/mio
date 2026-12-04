@@ -324,13 +324,13 @@ it('adopts without pinning the owner lock and replays before checking a newer re
   };
   const adopt = (source: DramaConversations, data = input) =>
     store.dialogue.adopt(actor, project.id, data, source);
-  const read = vi.fn(async () => ({ text: '已采用。' }));
+  const read = vi.fn(async () => ({ userText: '重写整稿', text: '## 第1集：山城\n已采用。' }));
   const fast = conversations(read);
   const gate = blockedCall();
   const waiting = adopt(
     conversations(async () => {
       await gate.wait();
-      return { text: '竞争的正文。' };
+      return { userText: '重写整稿', text: '## 第1集：山城\n竞争的正文。' };
     }),
   );
   let saved;
@@ -355,7 +355,7 @@ it('adopts without pinning the owner lock and replays before checking a newer re
   const rejected = adopt(
     conversations(async () => {
       await stale.wait();
-      return { text: '旧正文。' };
+      return { userText: '重写整稿', text: '## 第1集：山城\n旧正文。' };
     }),
     staleInput,
   );
@@ -375,7 +375,10 @@ it('adopts without pinning the owner lock and replays before checking a newer re
   }
   await expect(
     adopt(
-      conversations(async () => ({ text: '字'.repeat(87382) })),
+      conversations(async () => ({
+        userText: '重写整稿',
+        text: '## 第1集：山城\n' + '字'.repeat(87382),
+      })),
       {
         ...staleInput,
         baseRevision: edit.revision,

@@ -62,7 +62,7 @@ erDiagram
 ```
 
 - **项目（`PROJECT`）**：名称、描述、封面 `assetId`、画幅（`16:9 | 9:16 | 1:1`）、视觉风格（预设键值、`custom:<styleId>` 或自由风格词）、创作模式（`dialogue | narration`）、默认旁白音色 `narratorVoiceRef`（可空）、语言、备注、`revision`、状态（`active | archived`）。自定义风格 `/api/v1/visual-styles` 为用户级独立表。
-- **剧本工作区（`SCRIPT_WORKSPACE`）**：阶段为 `draft | dialogue | structured | published`；含当前正文、绑定 `conversationId`、草稿 `revision`。**剧本修订（`SCRIPT_REVISION`）**不可变，`source` 区分 `manual | upload | xlsx_import | dialogue | confirm | publish | episode_snapshot | migration`。**剧本源文件（`SCRIPT_SOURCE`）**引用上传的 `.txt/.md/.docx/.pdf/.xlsx` `assetId` 与解析摘要。
+- **剧本工作区（`SCRIPT_WORKSPACE`）**：阶段为 `draft | dialogue | structured | published`；含当前正文、绑定 `conversationId`、草稿 `revision`。**剧本修订（`SCRIPT_REVISION`）**不可变，`source` 区分 `manual | upload | xlsx_import | dialogue | confirm | publish | episode_snapshot | migration`。**剧本源文件（`SCRIPT_SOURCE`）**引用上传的 `.txt/.md/.markdown/.doc/.docx/.pdf/.xlsx` `assetId` 与解析摘要。
 - **结构化草稿（`STRUCTURE`）**：以 `mio.drama.structure.v1` 表达四项剧本设计、主体提纲与分集条目（带稳定 `itemId`）；草稿与已发布快照各自维护 `revision`。
 - **分集（`EPISODE`）**：集号、标题、摘要、单集正文、可选结构条目 `itemId`、状态（`draft → scripted → extracted → storyboarded → editing → edited`，单向推进；仅专用接口可进入 `editing`）与 `revision`。
 - **主体（`SUBJECT`）**：项目级，类型为 `character | scene | prop`。包含名称、描述、结构化属性、用户可编辑外观事实 `displayPrompt`、服务端保留的隐藏 `artStyle` 与 `constraint`、生成配置（含 `generationMode: 'single' | 'three_view'`）；角色专属可空 `voiceRef` 与 Seedance 认证 `materialId`。分集出现关系唯一由 `EPISODE_SUBJECT` 表达。
@@ -120,13 +120,13 @@ erDiagram
 
 ## D2 · 剧本工作区
 
-**结果与非目标**：整稿编辑与文档上传（`.txt/.md/.docx/.pdf`）、**项目级多集 Excel 分镜模板导入与原文件下载**、`drama-script` 多轮对话与显式采纳、剧本确认解构、结构增删改排、AI 重新分集与单集重写、发布为正式分集、回到对话、不可变历史修订恢复。
+**结果与非目标**：整稿编辑与文档上传（`.txt/.md/.markdown/.doc/.docx/.pdf`）、**项目级多集 Excel 分镜模板导入与原文件下载**、`drama-script` 多轮对话与显式采纳、剧本确认解构、结构增删改排、AI 重新分集与单集重写、发布为正式分集、回到对话、不可变历史修订恢复。
 
 [剧本结构与三阶段编排](changes/drama-script-structure-parity/change.md)记录本次结构、任务和对话能力的变更。
 
 **C0**
 
-- 文档导入接收 UTF-8 `.txt/.md`、从 `word/document.xml` 提取正文的 `.docx` 和带可提取文本的未加密 `.pdf`。空正文、损坏、加密或无文本层的扫描件返回 `400 IMPORT_INVALID`。读取本人已确认的私有直传原件并核对对象版本和长度，解析使用确定性文件内容。[导入原件与结果](../../apis/drama.md#d2b-导入原件与结果)
+- 文档导入接收 UTF-8 `.txt/.md/.markdown`、未加密 Word 97–2003 二进制 `.doc`、从 `word/document.xml` 提取正文的 `.docx` 和带可提取文本的未加密 `.pdf`。空正文、损坏、加密或无文本层的扫描件返回 `400 IMPORT_INVALID`。读取本人已确认的私有直传原件并核对对象版本和长度，解析使用确定性文件内容。[导入原件与结果](../../apis/drama.md#d2b-导入原件与结果)
 - JSON 请求体最多 2 MiB，文件另走私有直传，导入原件最多 16 MiB，累计解压或解码限额为 32 MiB。剧本正文最多 256 KiB UTF-8，结构整体最多 8 MiB，覆盖旧库约 170 KB 正文与 670 KB 草稿。超出相应字节限额返回 `413`。[正文与结构预算](../../apis/drama.md#d2-结构任务与修订约定)
 - 正式 `.xlsx` 模板首行依次为「分镜号、画面描述、景别、运镜、拍摄角度、构图、光影、环境音、台词分配、分镜时长」。按工作簿顺序读取 1–200 张有镜头的表，空白或仅有正确表头的表跳过，缺集号依有效表顺序编号。镜号在表内唯一，镜头保存行序，台词逐行填「角色：台词」，时长接收 4–15 的整数或相应 `s`、`秒` 文本。公式读取已保存结果。重复集号、错误表头、模板占位或非法字段返回 `400`。历史运镜 `固定镜头` 仅 Excel 导入归一为 `固定机位`。[项目级分镜模板导入](../../apis/drama.md#post-apiv1drama-projectsidstoryboard-imports)
 - 冻结 `drama-script` 会话快照向 `scriptSummary / worldbuilding / characters` 3 键的确定性序列化格式（受对话服务 `64 KiB` 上限约束）。

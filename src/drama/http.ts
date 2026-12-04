@@ -19,19 +19,27 @@ import type {
 } from './contracts.ts';
 import type { DramaService } from './service.ts';
 import type { ScriptImportInput } from './script-imports.ts';
-import { emptyEpisodeDetails, MAX_DRAMA_EPISODES } from './script-contracts.ts';
+import {
+  emptyEpisodeDetails,
+  MAX_DRAMA_EPISODE_NUMBER,
+  MAX_DRAMA_EPISODES,
+} from './script-contracts.ts';
 import {
   MAX_EPISODE_TEXT_BYTES,
+  MAX_SCRIPT_DESIGN_BYTES,
+  MAX_STRUCTURE_SUBJECT_DESCRIPTION_BYTES,
   MAX_STRUCTURE_SUBJECTS,
   MAX_STRUCTURE_SUBJECT_NAME_BYTES,
 } from './structure-limits.ts';
 import type {
   AdoptionInput,
+  BlueprintOperation,
   PublishInput,
   RestoreInput,
   RevisionInput,
   StructureOperation,
   StructurePatch,
+  StructureSubject,
   TaskInput,
 } from './script-contracts.ts';
 import type { ProviderPrincipal } from '../providers/contracts.ts';
@@ -186,7 +194,12 @@ function copyInput(body: Record<string, unknown>, nameLimit = 50): CopyInput {
   };
 }
 function episodeNumber(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 100000)
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < 1 ||
+    value > MAX_DRAMA_EPISODE_NUMBER
+  )
     invalid();
   return value;
 }
@@ -250,7 +263,7 @@ function taskInput(body: Record<string, unknown>): TaskInput {
   const count = body.episodeCount;
   const duration = body.episodeDurationSeconds;
   if (
-    count !== undefined &&
+    count != null &&
     (typeof count !== 'number' ||
       !Number.isInteger(count) ||
       count < 1 ||
@@ -258,15 +271,15 @@ function taskInput(body: Record<string, unknown>): TaskInput {
   )
     invalid();
   if (
-    duration !== undefined &&
+    duration != null &&
     (typeof duration !== 'number' || !Number.isInteger(duration) || duration < 1 || duration > 3600)
   )
     invalid();
   return {
     ...revisionInput(body),
     modelRef: text(body.modelRef, 512, true),
-    ...(count === undefined ? {} : { episodeCount: count as number }),
-    ...(duration === undefined ? {} : { episodeDurationSeconds: duration as number }),
+    ...(count === undefined ? {} : { episodeCount: count as number | null }),
+    ...(duration === undefined ? {} : { episodeDurationSeconds: duration as number | null }),
     ...(body.instruction === undefined ? {} : { instruction: text(body.instruction, 3000) }),
   };
 }
@@ -318,9 +331,112 @@ function episodeDetails(item: Record<string, unknown>) {
   };
 }
 
+const structureDesignFields = [
+  'storySynopsis',
+  'storyBackground',
+  'worldSetting',
+  'coreConflict',
+] as const;
+const structureRosterFields = ['name', 'displayRole', 'description'] as const;
+function blueprintText(value: unknown, limit: number, required = false) {
+  const field = text(value, limit, required);
+  if (Buffer.byteLength(field) > limit) invalid();
+  return field;
+}
+function blueprintSubjectKind(value: unknown): StructureSubject['kind'] {
+  return choice(value, ['character', 'scene', 'prop']);
+}
+function blueprintDisplayRole(value: unknown, kind: StructureSubject['kind']) {
+  const role = blueprintText(value, 400);
+  if (kind !== 'character' && role !== '') invalid();
+  return role;
+}
+function blueprintOperation(
+  op: BlueprintOperation['op'],
+  operation: Record<string, unknown>,
+): BlueprintOperation {
+  if (op === 'updateDesign') {
+    keys(operation, ['op', 'changes']);
+    const changes = object(operation.changes);
+    keys(changes, structureDesignFields);
+    if (Object.keys(changes).length === 0) invalid();
+    return {
+      op,
+      changes: Object.fromEntries(
+        Object.entries(changes).map(([field, value]) => [
+          field,
+          blueprintText(value, MAX_SCRIPT_DESIGN_BYTES),
+        ]),
+      ),
+    };
+  }
+  if (op === 'addSubject') {
+    keys(operation, ['op', 'subject']);
+    const subject = object(operation.subject);
+    keys(subject, ['kind', ...structureRosterFields]);
+    const kind = blueprintSubjectKind(subject.kind);
+    return {
+      op,
+      subject: {
+        kind,
+        name: blueprintText(subject.name, MAX_STRUCTURE_SUBJECT_NAME_BYTES, true).trim(),
+        displayRole: blueprintDisplayRole(subject.displayRole, kind),
+        description: blueprintText(subject.description, MAX_STRUCTURE_SUBJECT_DESCRIPTION_BYTES),
+      },
+    };
+  }
+  const kind = blueprintSubjectKind(operation.kind);
+  const name = blueprintText(operation.name, MAX_STRUCTURE_SUBJECT_NAME_BYTES, true).trim();
+  if (op === 'removeSubject') {
+    keys(operation, ['op', 'kind', 'name']);
+    return { op, kind, name };
+  }
+  keys(operation, ['op', 'kind', 'name', 'changes']);
+  const changes = object(operation.changes);
+  keys(changes, structureRosterFields);
+  if (Object.keys(changes).length === 0) invalid();
+  return {
+    op,
+    kind,
+    name,
+    changes: {
+      ...(changes.name === undefined
+        ? {}
+        : { name: blueprintText(changes.name, MAX_STRUCTURE_SUBJECT_NAME_BYTES, true).trim() }),
+      ...(changes.displayRole === undefined
+        ? {}
+        : { displayRole: blueprintDisplayRole(changes.displayRole, kind) }),
+      ...(changes.description === undefined
+        ? {}
+        : {
+            description: blueprintText(
+              changes.description,
+              MAX_STRUCTURE_SUBJECT_DESCRIPTION_BYTES,
+            ),
+          }),
+    },
+  };
+}
+
 function structureOperation(value: unknown): StructureOperation {
   const operation = object(value);
-  const op = choice(operation.op, ['add', 'update', 'remove', 'reorder']);
+  const op = choice(operation.op, [
+    'add',
+    'update',
+    'remove',
+    'reorder',
+    'updateDesign',
+    'addSubject',
+    'updateSubject',
+    'removeSubject',
+  ]);
+  if (
+    op === 'updateDesign' ||
+    op === 'addSubject' ||
+    op === 'updateSubject' ||
+    op === 'removeSubject'
+  )
+    return blueprintOperation(op, operation);
   if (op === 'add') {
     keys(operation, ['op', 'item', 'index']);
     const item = object(operation.item);
@@ -1264,6 +1380,7 @@ type Kind =
   | 'episodes'
   | 'episode'
   | 'script'
+  | 'episode-script-generation'
   | 'styles'
   | 'style'
   | 'operation'
@@ -1274,6 +1391,7 @@ type Kind =
   | 'confirm'
   | 'structure'
   | 'resplit'
+  | 'blueprint-refresh'
   | 'regenerate'
   | 'publish'
   | 'reopen'
@@ -1320,7 +1438,8 @@ type Kind =
   | 'shot-audio'
   | 'shot-edits'
   | 'shot-history'
-  | 'task';
+  | 'task'
+  | 'episode-recovery';
 interface Route {
   readonly kind: Kind;
   readonly id: string;
@@ -1444,6 +1563,9 @@ function route(path: string): Route | undefined {
     if (Object.hasOwn(kinds, key)) return { ...kinds[key]!, id };
     return;
   }
+  const episodeScript = path.match(/^\/api\/v1\/drama-episodes\/([^/]+)\/script\/generations$/u);
+  if (episodeScript?.[1] && isUuidV4(episodeScript[1]))
+    return { kind: 'episode-script-generation', id: episodeScript[1], methods: ['POST'] };
   const subjects = path.match(
     /^\/api\/v1\/(drama-projects|drama-episodes)\/([^/]+)\/(subjects|subject-generations|script\/extract-subjects)$/,
   );
@@ -1464,13 +1586,15 @@ function route(path: string): Route | undefined {
     };
   }
   const nested = path.match(
-    /^\/api\/v1\/drama-projects\/([^/]+)\/(script(?:\/.*)?|storyboard-imports|tasks\/([^/]+))$/,
+    /^\/api\/v1\/drama-projects\/([^/]+)\/(script(?:\/.*)?|storyboard-imports|tasks\/([^/]+)(\/episode-recovery)?)$/,
   );
   if (nested?.[1] && isUuidV4(nested[1])) {
     const id = nested[1];
     const suffix = nested[2];
     if (nested[3] && isUuidV4(nested[3]))
-      return { kind: 'task', id, childId: nested[3], methods: ['GET'] };
+      return nested[4]
+        ? { kind: 'episode-recovery', id, childId: nested[3], methods: ['POST'] }
+        : { kind: 'task', id, childId: nested[3], methods: ['GET'] };
     const routes: Readonly<Record<string, { kind: Kind; methods: readonly string[] }>> = {
       script: { kind: 'workspace', methods: ['GET'] },
       'script/text': { kind: 'workspace-text', methods: ['PUT'] },
@@ -1479,6 +1603,7 @@ function route(path: string): Route | undefined {
       'script/confirm': { kind: 'confirm', methods: ['POST'] },
       'script/structure': { kind: 'structure', methods: ['GET', 'PATCH'] },
       'script/structure/resplit': { kind: 'resplit', methods: ['POST'] },
+      'script/structure/blueprint/extractions': { kind: 'blueprint-refresh', methods: ['POST'] },
       'script/structure/publish': { kind: 'publish', methods: ['POST'] },
       'script/reopen': { kind: 'reopen', methods: ['POST'] },
       'script/revisions': { kind: 'revisions', methods: ['GET'] },
@@ -1717,6 +1842,9 @@ async function dispatch(
       return service.createTask(actor, id, 'script_confirm', null, taskInput(body));
     case 'resplit':
       return service.createTask(actor, id, 'script_resplit', null, taskInput(body));
+    case 'blueprint-refresh':
+      keys(body, ['requestId', 'baseRevision', 'modelRef', 'instruction']);
+      return service.createTask(actor, id, 'script_blueprint_refresh', null, taskInput(body));
     case 'regenerate':
       return service.createTask(
         actor,
@@ -1741,6 +1869,18 @@ async function dispatch(
       return service.run((store) => store.scripts.restore(ownerId, id, restoreInput(body)));
     case 'task':
       return service.run((store) => store.tasks.get(ownerId, id, selected.childId!));
+    case 'episode-script-generation':
+      keys(body, [
+        'requestId',
+        'baseRevision',
+        'modelRef',
+        'episodeDurationSeconds',
+        'instruction',
+      ]);
+      return service.generateEpisodeScript(actor, id, taskInput(body));
+    case 'episode-recovery':
+      keys(body, ['requestId', 'baseRevision']);
+      return service.recoverScriptEpisodes(ownerId, id, selected.childId!, revisionInput(body));
     case 'dialogue':
       keys(body, ['modelRef']);
       return service.dialogue(
@@ -1846,6 +1986,9 @@ export function createDramaHandler(
         [
           'confirm',
           'resplit',
+          'blueprint-refresh',
+          'episode-recovery',
+          'episode-script-generation',
           'regenerate',
           'subject-extract',
           'subject-fields',

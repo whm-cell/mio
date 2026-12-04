@@ -24,6 +24,7 @@ const run = vi.fn<ConversationEngine['run']>(async (_id, _request, _text, durabl
 });
 const readCompletedTurnText = vi.fn<NonNullable<ConversationEngine['readCompletedTurnText']>>(
   async () => ({
+    userText: '写第一场',
     text: 'native completed body',
   }),
 );
@@ -77,7 +78,9 @@ beforeAll(async () => {
 
 beforeEach(() => {
   run.mockClear();
-  readCompletedTurnText.mockReset().mockResolvedValue({ text: 'native completed body' });
+  readCompletedTurnText
+    .mockReset()
+    .mockResolvedValue({ userText: '写第一场', text: 'native completed body' });
   resolveContext.mockReset().mockResolvedValue(null);
 });
 
@@ -162,10 +165,12 @@ it('reads only owner-authorized completed drama requests with durable exact inpu
   ).rejects.toThrow('body read cancelled');
   expect(readCompletedTurnText).not.toHaveBeenCalled();
   readCompletedTurnText.mockResolvedValueOnce({
+    userText: '写第一场',
     text: 'exact native body',
     truncation: { reason: 'max-tokens', message: '已达输出上限' },
   });
   await expect(service.readCompletedTurnText(actor, drama.id, 'completed-body')).resolves.toEqual({
+    userText: '写第一场',
     text: 'exact native body',
     truncation: { reason: 'max-tokens', message: '已达输出上限' },
   });
@@ -299,6 +304,7 @@ it('reads the trusted source for authorized fresh drama requests and preserves i
   expect(resolveContext).toHaveBeenCalledExactlyOnceWith({
     ownerId: 'owner',
     conversationId: drama.id,
+    userText: '写第一场',
     signal: expect.any(AbortSignal),
   });
   expect(run.mock.calls[1]?.[9]).toEqual({

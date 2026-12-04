@@ -11,9 +11,10 @@ import { businessHolderType } from './references.ts';
 
 const textTypes = ['text/plain', 'text/markdown', 'text/x-markdown'];
 const pdfType = 'application/pdf';
+const docType = 'application/msword';
 const docxType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const xlsxType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-export const dramaSourceMimeTypes = [...textTypes, pdfType, docxType, xlsxType];
+export const dramaSourceMimeTypes = [...textTypes, pdfType, docType, docxType, xlsxType];
 export const dramaExportMimeType = 'application/zip';
 export const dramaSourceHolderPattern = '^(episode/[^/]+/)?source/[^/]+$';
 export const dramaExportHolderPattern = '^(episode/[^/]+/)?export/[^/]+$';
@@ -62,6 +63,8 @@ interface ImportFile {
 const scriptMimeTypes = new Map<string, readonly string[]>([
   ['txt', ['text/plain']],
   ['md', textTypes],
+  ['markdown', textTypes],
+  ['doc', [docType]],
   ['docx', [docxType]],
   ['pdf', [pdfType]],
 ]);

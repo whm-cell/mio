@@ -1,7 +1,7 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { ConversationError } from './contracts.ts';
 
-const MAX_PROJECT_CONTEXT_BYTES = 64 * 1024;
+export const MAX_PROJECT_CONTEXT_BYTES = 64 * 1024;
 
 export interface ConversationProjectSnapshot {
   readonly scriptSummary?: string;
@@ -12,7 +12,27 @@ export interface ConversationProjectSnapshot {
 interface ProjectContextLookup {
   readonly ownerId: string;
   readonly conversationId: string;
+  readonly userText?: string;
   readonly signal: AbortSignal;
+}
+
+function serializeProjectSnapshot(
+  scriptSummary: string | undefined,
+  worldbuilding: string | undefined,
+  characters: readonly string[] | undefined,
+) {
+  return JSON.stringify({ scriptSummary, worldbuilding, characters });
+}
+
+export function projectContextFits({
+  scriptSummary,
+  worldbuilding,
+  characters,
+}: ConversationProjectSnapshot): boolean {
+  return (
+    Buffer.byteLength(serializeProjectSnapshot(scriptSummary, worldbuilding, characters)) <=
+    MAX_PROJECT_CONTEXT_BYTES
+  );
 }
 
 /** The business domain owns the lookup and can return null for an unlinked conversation. */
@@ -20,15 +40,18 @@ export type ConversationProjectContextResolver = (lookup: ProjectContextLookup) 
   readonly ownerId: string;
   readonly conversationId: string;
   readonly snapshot: ConversationProjectSnapshot;
+  readonly scriptWriting?: true;
 } | null>;
 
 export async function loadConversationProjectContext(
   resolve: ConversationProjectContextResolver,
-  { ownerId, conversationId, signal }: ProjectContextLookup,
-): Promise<string | undefined> {
+  lookup: ProjectContextLookup,
+): Promise<{ readonly projectContext: string; readonly scriptWriting?: true } | undefined> {
+  const { ownerId, conversationId } = lookup;
   let serialized: string;
+  let scriptWriting: true | undefined;
   try {
-    const context = await resolve({ ownerId, conversationId, signal });
+    const context = await resolve(lookup);
     if (context === null) return;
     if (context.ownerId !== ownerId || context.conversationId !== conversationId)
       throw new Error('Project context ownership mismatch');
@@ -52,8 +75,11 @@ export async function loadConversationProjectContext(
     const characterNotes = characters === undefined ? undefined : Array.from(characters);
     if (characterNotes?.some((note) => typeof note !== 'string'))
       throw new Error('Invalid project character notes');
-    serialized = JSON.stringify({ scriptSummary, worldbuilding, characters: characterNotes });
-  } catch {
+    serialized = serializeProjectSnapshot(scriptSummary, worldbuilding, characterNotes);
+    if (context.scriptWriting === true) scriptWriting = true;
+  } catch (error) {
+    if (error instanceof ConversationError && error.code === 'CONVERSATION_CONTEXT_TOO_LARGE')
+      throw error;
     throw new ConversationError(
       HTTP_STATUS.SERVICE_UNAVAILABLE,
       'CONVERSATION_CONTEXT_UNAVAILABLE',
@@ -61,5 +87,5 @@ export async function loadConversationProjectContext(
   }
   if (Buffer.byteLength(serialized, 'utf8') > MAX_PROJECT_CONTEXT_BYTES)
     throw new ConversationError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'CONVERSATION_CONTEXT_TOO_LARGE');
-  return serialized;
+  return { projectContext: serialized, ...(scriptWriting && { scriptWriting }) };
 }

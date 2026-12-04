@@ -13,7 +13,7 @@ import * as Providers from '../../src/providers/service.ts';
 import type { ModelTransport } from '../../src/integrations/onelink/models.ts';
 import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
 import type { dramaFixture } from './fixture.ts';
-import { episodeDraft, scriptBlueprint } from './script-plan-fixture.ts';
+import { emptyCharacterAudit, episodeDraft, scriptBlueprint } from './script-plan-fixture.ts';
 
 type Fixture = Awaited<ReturnType<typeof dramaFixture>>;
 const taskPath = (project: string, taskId: string) => `${project}/tasks/${taskId}`;
@@ -114,6 +114,7 @@ export async function runStoryboardMilestone(f: Fixture): Promise<void> {
     text,
   }));
   f.respond(JSON.stringify(scriptBlueprint));
+  f.respond(emptyCharacterAudit);
   f.respond(
     JSON.stringify({
       episodes: drafts.map(({ text, ...outline }, index) => {

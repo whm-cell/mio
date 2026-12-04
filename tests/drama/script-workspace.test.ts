@@ -1736,6 +1736,71 @@ it('keeps a stopped continuation with missing ending out of the workspace and pr
   expect(await json(await call(path))).toMatchObject({ text: '', revision: 3 });
 }, 20000);
 
+it('shows a fenced first manuscript lacking its closing marker as failed and preserves readable partial text', async () => {
+  const p = await project('');
+  const path = base(p.id) + '/script';
+  const { conversationId } = await json<{ conversationId: string }>(
+    await call(path + '/dialogue', { modelRef: chat.modelRef }),
+    201,
+  );
+  const conversation = '/api/v1/conversations/' + conversationId;
+  const requestId = randomUUID();
+  const text = '## 第1集：一封信\n### 第1场：街角\n阿青捡起信。';
+  f.respond(['~~~md', '<!-- mio-draft:1 -->', text, '~~~'].join('\n'));
+  await json(await call(conversation + '/messages', { requestId, text: '创作一部完整剧本' }), 202);
+  await expect
+    .poll(async () => json<Receipt>(await call(conversation + '/requests/' + requestId)))
+    .toMatchObject({
+      status: 'failed',
+      error: 'SCRIPT_DRAFT_INCOMPLETE',
+    });
+  expect(await json(await call(conversation + '/history'))).toMatchObject({
+    items: [{ role: 'user' }, { role: 'assistant', text }, { role: 'status', status: 'failed' }],
+  });
+  await error(
+    await call(path + '/adoptions', {
+      requestId: randomUUID(),
+      baseRevision: 3,
+      conversationId,
+      turnRequestId: requestId,
+    }),
+    409,
+    'CONVERSATION_TURN_NOT_COMPLETED',
+  );
+  expect(await json(await call(path))).toMatchObject({ text: '', revision: 3 });
+});
+
+it.each(['继续写。', '追加一集。'])(
+  'deduplicates previously accepted episodes before calibrating appended scene estimates for %s',
+  async (instruction) => {
+    const p = await project('');
+    const path = base(p.id) + '/script';
+    const { conversationId } = await json<{ conversationId: string }>(
+      await call(path + '/dialogue', { modelRef: chat.modelRef }),
+      201,
+    );
+    const existing = '## 第1集：渡口\n### 第1场：岸边（约30秒）\n阿青在渡口等船。';
+    const next = '## 第2集：登船\n### 第1场：河面（约60秒）\n阿青坐船过河。';
+    const saved = await completedDialogue(
+      path,
+      conversationId,
+      { revision: 3 },
+      '【单集时长：30秒】\n写一个渡口剧本。',
+      existing,
+    );
+    expect(saved).toMatchObject({ applied: true, text: existing, revision: 4 });
+    const adopted = await completedDialogue(
+      path,
+      conversationId,
+      saved,
+      '【目标集数：自动；单集时长：60秒】\n' + instruction,
+      existing + '\n\n' + next,
+    );
+    expect(adopted).toMatchObject({ applied: true, text: existing + '\n\n' + next, revision: 5 });
+    expect(adopted).not.toHaveProperty('estimateAdjustment');
+  },
+);
+
 it('keeps the original cutoff and stops before provider continuation when the owner edits the workspace', async () => {
   const p = await project('');
   const path = base(p.id) + '/script';
@@ -1835,6 +1900,27 @@ it('calibrates all AI scene estimates to the explicit total in the adopted manus
     text: '',
     revision: 3,
   });
+  for (const [constraint, delivered] of [
+    ['三场各20秒。', [20, 20, 35]],
+    ['第一场20秒，第二场20秒，第三场20秒。', [10, 20, 30]],
+    ['Three scenes, twenty seconds each.', [20, 20, 35]],
+    ['Scene 1: twenty seconds. Scene 2: twenty seconds. Scene 3: twenty seconds.', [10, 20, 30]],
+    ['第一场固定20秒，其他场次按剧情安排。', [20, 20, 35]],
+  ] as const) {
+    const refused = await completedDialogue(
+      path,
+      conversationId,
+      { revision: 3 },
+      prompt + constraint,
+      scenes([...delivered]),
+    );
+    expect(refused).toMatchObject({
+      applied: false,
+      draftIssue: 'SCENE_DURATION_MISMATCH',
+      text: '',
+      revision: 3,
+    });
+  }
   const corrected = await completedDialogue(
     path,
     conversationId,
@@ -1896,7 +1982,13 @@ it('accepts a complete one-minute single episode and restores its targets across
     conversationId,
     { revision: 3 },
     prompt,
-    '<!-- mio-draft:1 -->\n' + reply + '\n<!-- mio-draft-end -->',
+    [
+      String.fromCharCode(96).repeat(3) + 'markdown',
+      '<!-- mio-draft:1 -->',
+      reply,
+      '<!-- mio-draft-end -->',
+      String.fromCharCode(96).repeat(3),
+    ].join('\n'),
   );
   const history = await json<{ items: { role: string; text?: string }[] }>(
     await call('/api/v1/conversations/' + conversationId + '/history'),

@@ -3,7 +3,7 @@ import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { AssetPrincipal } from '../assets/contracts.ts';
-import { IMAGE_MAX_PROMPT_CHARACTERS } from '../generations/image/routes.ts';
+import { IMAGE_MAX_PROMPT_CHARACTERS, validImageGeometry } from '../generations/image/routes.ts';
 import { VIDEO_MAX_PROMPT_CODEPOINTS } from '../generations/video/contracts.ts';
 import { readJsonBody, RequestBodyError } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
@@ -82,7 +82,7 @@ import type {
   ReworkStoryboardInput,
 } from './storyboard-task-contracts.ts';
 import type { ShotImageGenerationInput, ShotAudioGenerationInput } from './shot-media-contracts.ts';
-import type { ShotFrameInput, ShotTrimInput } from './shot-media-contracts.ts';
+import type { ShotFrameInput, ShotImageEditInput, ShotTrimInput } from './shot-media-contracts.ts';
 import { SHOT_VIDEO_MODES } from './shot-video-contracts.ts';
 import { COMPOSITION_ASPECT_RATIOS, COMPOSITION_RESOLUTIONS } from './composition-contracts.ts';
 import type {
@@ -771,7 +771,9 @@ function subjectGeneration(
     onlyWithoutPrimary: body.onlyWithoutPrimary === true,
   };
 }
-function candidateEdit(body: Record<string, unknown>): CandidateEditInput {
+function candidateEdit(body: Record<string, unknown>): CandidateEditInput;
+function candidateEdit(body: Record<string, unknown>, allowOutpaint: true): ShotImageEditInput;
+function candidateEdit(body: Record<string, unknown>, allowOutpaint = false): ShotImageEditInput {
   const mode = choice(body.mode, ['uploaded', 'model']);
   keys(body, [
     'requestId',
@@ -779,17 +781,22 @@ function candidateEdit(body: Record<string, unknown>): CandidateEditInput {
     'candidateId',
     'mode',
     ...(mode === 'uploaded' ? ['assetId'] : ['modelRef', 'instruction', 'parameters']),
+    ...(mode === 'model' && allowOutpaint ? ['operation'] : []),
   ]);
   const common = { ...revisionInput(body), candidateId: uuid(body.candidateId) };
-  return mode === 'uploaded'
-    ? { ...common, mode, assetId: uuid(body.assetId) }
-    : {
-        ...common,
-        mode,
-        modelRef: text(body.modelRef, 512, true),
-        instruction: text(body.instruction, 8000, true),
-        parameters: imageParameters(body.parameters),
-      };
+  if (mode === 'uploaded') return { ...common, mode, assetId: uuid(body.assetId) };
+  const model = {
+    ...common,
+    mode,
+    modelRef: text(body.modelRef, 512, true),
+    instruction: text(body.instruction, 8000, true),
+  };
+  if (body.operation === undefined)
+    return { ...model, parameters: imageParameters(body.parameters) };
+  const operation = choice(body.operation, ['outpaint']);
+  const { geometry, ...parameters } = object(body.parameters);
+  if (!validImageGeometry(geometry)) invalid();
+  return { ...model, operation, parameters: { ...imageParameters(parameters), geometry } };
 }
 function domainHistoryQuery(
   params: URLSearchParams,
@@ -1912,7 +1919,7 @@ async function dispatch(
     case 'shot-edits':
       return body.mode === 'trim'
         ? service.trimShotVideo(ownerId, id, shotTrimInput(body))
-        : service.editShotImage(ownerId, id, candidateEdit(body));
+        : service.editShotImage(ownerId, id, candidateEdit(body, true));
     case 'shot-history':
       return service.shotHistory(actor, id, domainHistoryQuery(url.searchParams, ownerId, null));
     case 'workspace':

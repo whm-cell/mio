@@ -512,6 +512,113 @@ it('sends the one-time image prompt, then the saved manual image prompt, then th
   expect(dedicated).not.toContain('手写图像总词');
 });
 
+it('outpaints the selected shot candidate through its declared native image route', async () => {
+  const session = await f.register();
+  const owner = session.userId;
+  const p = await project(owner);
+  const s = await storyboard(owner, p.id, [fields(1), fields(2)]);
+  const [shot, next] = s.shots;
+  const original = await sharp({
+    create: { width: 16, height: 16, channels: 4, background: '#3258ad' },
+  })
+    .png()
+    .toBuffer();
+  const mask = await sharp(original).negate().png().toBuffer();
+  const assetId = await f.uploadOriginal('original.png', 'image/png', original, session);
+  const maskAssetId = await f.uploadOriginal('mask.png', 'image/png', mask, session);
+  const candidate = await s.editor.addCandidate(owner, shot!.id, {
+    requestId: randomUUID(),
+    baseRevision: shot!.revision,
+    assetId,
+    mediaType: 'image',
+    source: 'library_selected',
+  });
+  const rawModel = 'gpt-image-2';
+  const { service, actor } = await providers(owner, [rawModel]);
+  const declaration = findFixtureRoute(rawModel, 'image.generate');
+  await service.importRoutes([declaration]);
+  const model = async () => (await service.catalog(actor, 'image')).items[0]!.modelRef;
+  const geometry = { left: 16, top: 0, right: 32, bottom: 0 };
+  const input = {
+    requestId: randomUUID(),
+    baseRevision: candidate.revision,
+    candidateId: candidate.id,
+    mode: 'model',
+    modelRef: await model(),
+    instruction: '延伸两侧的天空',
+    operation: 'outpaint',
+    parameters: { geometry, maskAssetId },
+  };
+  const path = `/api/v1/drama-shots/${shot!.id}`;
+  const call = (body: unknown) => f.api(path + '/candidate-edits', body, session.cookie);
+  expect(
+    (await call({ ...input, parameters: { geometry: { ...geometry, left: -1 } } })).status,
+  ).toBe(400);
+  const wrongShot = await f.api(
+    `/api/v1/drama-shots/${next!.id}/candidate-edits`,
+    {
+      ...input,
+      baseRevision: next!.revision,
+    },
+    session.cookie,
+  );
+  expect(wrongShot.status, await wrongShot.clone().text()).toBe(404);
+  expect(await wrongShot.json()).toMatchObject({ error: { code: 'CANDIDATE_NOT_FOUND' } });
+
+  const runner = new ShotMediaRunner(s.media, () => f.images);
+  const polls = async (payload: unknown, result: 'succeeded' | 'failed') => {
+    const response = await call(payload);
+    expect(response.status, await response.clone().text()).toBe(202);
+    const { id } = (await response.json()) as { id: string };
+    return vi.waitFor(
+      async () => {
+        await round.call(runner);
+        const state = await f.api(
+          `/api/v1/drama-projects/${p.id}/tasks/${id}`,
+          undefined,
+          session.cookie,
+        );
+        expect(state.status).toBe(200);
+        const record = await state.json();
+        expect(record).toMatchObject({ id, state: result });
+        return record;
+      },
+      { timeout: 7000 },
+    );
+  };
+  const calls = f.imageTransport.mock.calls.length;
+  expect(await polls(input, 'failed')).toMatchObject({
+    output: [{ status: 'failed', errorCode: 'IMAGE_OPERATION_UNSUPPORTED' }],
+  });
+  expect(f.imageTransport).toHaveBeenCalledTimes(calls);
+  await service.importRoutes([
+    {
+      ...declaration,
+      paramSpec: {
+        ...declaration.paramSpec,
+        supportedOperations: ['generate', 'edit', 'outpaint'],
+        allowOutpaintGeometry: true,
+      },
+    },
+  ]);
+  const finished = await polls(
+    { ...input, requestId: randomUUID(), modelRef: await model() },
+    'succeeded',
+  );
+  const body = await new Response(f.imageTransport.mock.calls.at(-1)![1]?.body).formData();
+  expect(JSON.parse(String(body.get('geometry')))).toEqual(geometry);
+  expect(Buffer.from(await (body.get('image') as File).arrayBuffer())).toEqual(original);
+  expect(Buffer.from(await (body.get('mask') as File).arrayBuffer())).toEqual(mask);
+  const response = await f.api(path + '/candidates', undefined, session.cookie);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({
+    items: expect.arrayContaining([
+      expect.objectContaining({ id: candidate.id, assetId }),
+      expect.objectContaining({ id: finished.output[0].candidateIds[0], taskId: finished.id }),
+    ]),
+  });
+}, 15000);
+
 it('freezes TTS lines and both voices, preserves one native history per clip, and marks a deleted shot on late delivery', async () => {
   const { userId: owner } = f.other;
   const rawModel = 'drama-tts-fixture';

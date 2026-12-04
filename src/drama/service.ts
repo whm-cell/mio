@@ -24,6 +24,7 @@ import type { DramaMedia, ShotFrameInput, ShotTrimInput } from './shot-media-con
 import type {
   DramaAudio,
   ShotAudioGenerationInput,
+  ShotImageEditInput,
   ShotImageGenerationInput,
   ShotMediaScope,
   VoiceReferenceAssetLookup,
@@ -398,7 +399,7 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
       if (result.state === 'unknown') wake('export');
       return result;
     },
-    editShotImage(ownerId: string, shotId: string, input: CandidateEditInput) {
+    editShotImage(ownerId: string, shotId: string, input: ShotImageEditInput) {
       if (input.mode === 'model' && ports.images?.() === undefined)
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
       const edit = (current: DramaStore) => current.shotMedia.editImage(ownerId, shotId, input);

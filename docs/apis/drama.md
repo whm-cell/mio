@@ -1069,6 +1069,8 @@ D3 文本 action 为 subject_extract/subject_fields。新批量任务使用 `dra
 
 输入：`{requestId,baseRevision,candidateId,mode,...}`。图片 uploaded 提供 `assetId`，图片 model 提供 `modelRef,instruction,parameters?`。视频 trim 提供 `startSeconds,endSeconds`。裁剪窗口须有正长度，起点可为 0，通用媒体 Worker 根据原片实际时长进一步校验。
 
+图片 model 默认使用 edit，可传 `parameters.maskAssetId` 引用本人 PNG 蒙版。扩图时另传 `operation: "outpaint"` 与 `parameters.geometry={left,top,right,bottom}`，单位为像素，各边为非负整数，至少一边大于 0。原图固定为本镜头 `candidateId` 所指图片。原生图片任务按所选模型校验操作、几何和蒙版能力。
+
 成功：uploaded 返回 201 候选，model 与 trim 返回 202 Task。视频裁剪以 action `shot_video_trim` 返回任务，成功 output 为 `{assetId,candidateId}`，可用项目任务 GET 查询。
 
 错误：404 CANDIDATE_NOT_FOUND/ASSET_NOT_FOUND、409 REVISION_CONFLICT、503 IMAGE_UNAVAILABLE/COMPUTE_UNAVAILABLE。

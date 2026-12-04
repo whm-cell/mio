@@ -15,6 +15,7 @@ import {
 } from './shot-media-plan.ts';
 import type {
   ShotAudioGenerationInput,
+  ShotImageEditInput,
   ShotImageGenerationInput,
   ShotMediaPlan,
   ShotMediaScope,
@@ -23,7 +24,6 @@ import type {
 import type { ShotRow } from './storyboard-contracts.ts';
 import { shotHistoryContext } from './storyboard-references.ts';
 import type { StoryboardStore } from './storyboard-store.ts';
-import type { CandidateEditInput } from './subject-contracts.ts';
 import { taskColumns, taskView } from './tasks.ts';
 
 export async function syncShotAudio(
@@ -119,7 +119,7 @@ export class ShotMediaStore {
     );
   }
 
-  editImage(ownerId: string, shotId: string, input: CandidateEditInput) {
+  editImage(ownerId: string, shotId: string, input: ShotImageEditInput) {
     const { db } = this.storyboard;
     return db.write(ownerId, (client) =>
       db.replay(
@@ -158,7 +158,7 @@ export class ShotMediaStore {
                   requestId: createId(),
                   parameters: {
                     ...input.parameters,
-                    operation: 'edit',
+                    operation: 'operation' in input ? input.operation : 'edit',
                     prompt: input.instruction,
                     imageAssetId: source.assetId,
                   },

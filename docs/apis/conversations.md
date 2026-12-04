@@ -14,7 +14,7 @@ BYOK 选模和 fresh 输入另可返回 404 PROVIDER_NOT_CONFIGURED；409 PROVID
 
 身份：当前登录用户，owner 由服务取得。
 
-输入：`{modelRef?,purpose?,reasoningEffort?}`。modelRef 为准确目录引用、非空且最多 512 字节。BYOK 下省略时选择本人显式 chat 默认，不自动替代；legacy 只接受省略该值。purpose 接受 `general`、`drama-script` 或 `audio`，省略时使用 `general`。`reasoningEffort` 可取 `low`、`medium`、`high`，选填以设置本会话的轮次默认档位。服务校验所选聊天路由当前明确支持该档位。用途与档位默认值在创建时固定。接口拒绝自定义系统提示词、项目关联标识与项目上下文。
+输入：`{modelRef?,purpose?,reasoningEffort?}`。modelRef 为准确目录引用、非空且最多 512 字节。BYOK 下省略时按[聊天默认规则](providers.md#get-apiv1providersonelinkmodels)选择模型。legacy 只接受省略该值。purpose 接受 `general`、`drama-script` 或 `audio`，省略时使用 `general`。`reasoningEffort` 可取 `low`、`medium`、`high`，选填以设置本会话的轮次默认档位。服务校验所选聊天路由当前明确支持该档位。用途与档位默认值在创建时固定。接口拒绝自定义系统提示词、项目关联标识与项目上下文。
 
 成功：201 `{id,createdAt,updatedAt,title:null,state:'ready',modelRef?,purpose?,reasoningEffort?}`。PG 映射和原生 Session 均达到本地创建屏障，初始 `updatedAt` 等于 `createdAt`。BYOK 返回冻结的 modelRef。剧本和音频会话返回 `purpose`，省略表示 `general`，亦适用于既有会话。音频会话返回 `audioSelection:{voiceRef:null,name:null,revision:0}`，创建要求 BYOK 聊天绑定和音频服务均已就绪。配置了会话默认档位时返回 `reasoningEffort`。
 

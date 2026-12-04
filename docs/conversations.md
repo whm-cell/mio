@@ -16,7 +16,7 @@
 
 未启用 provider 域时保留 legacy：没有 provider/model 仍可创建/查询，发送返回 `503 MODEL_UNAVAILABLE` 且不新增接收记录；未注册 provider 拒绝，不支持的 model 沿原驱动结算失败。启用[用户供应商域](providers.md)后公共对话统一使用 BYOK，当前用户缺配置不回退全局或他人 Key；同时存在的 legacy 环境不参与选模或缺配校验。已绑定 BYOK 的会话不能在 legacy 装配下改跑全局模型。已有请求 ID 始终先查询/去重。
 
-BYOK 创建使用平台目录的稳定 `modelRef` 或本人显式设置的 chat 默认。聊天资格要求目标已上架、平台聊天路由（`mio_provider_model_routes`）启用且就绪、本人 Key 启用且未被拒绝，并且该用途未被本人禁用。保存 Key 后可直接选模和提交。本人历史个人 UUID 与旧分类引用可解析到同一 raw ID。旧无绑定会话可读历史，下一次新发送前由 owner 显式选择模型。元数据、创建及切模不解密或联网，fresh 接收从一条 SQL 一致读取本人配置、平台模型和路由、用途偏好以及解析历史引用所需的本人记录，再解密。该读取确定本次准入所用的配置、上架和路由版本。已取得快照的运行继续原版本，后来的请求按会话绑定的模型核对新状态。未知 supplier context 在外层 DSH 省略；出站 `submitPath` 由路由受控提供并校验安全相对路径（`openai-chat` 为 `/v1/.../chat/completions`，`anthropic-messages` 为 `/v1/messages`），单轮输出上限取路由 `maxOutputTokens`（`1..65536`，未声明时沿用 Mio 默认 1024 tokens 政策）。HTTP 响应等待与流空闲默认 30 秒，显式支持推理的路由可声明到 120 秒。不支持的内容或选项在出站前拒绝。
+BYOK 创建使用平台目录的稳定 `modelRef`。省略时按[聊天默认规则](apis/providers.md#get-apiv1providersonelinkmodels)选择模型。聊天资格要求目标已上架、平台聊天路由（`mio_provider_model_routes`）启用且就绪、本人 Key 启用且未被拒绝，并且该用途未被本人禁用。保存 Key 后可直接选模和提交。本人历史个人 UUID 与旧分类引用可解析到同一 raw ID。旧无绑定会话可读历史，下一次新发送前由 owner 显式选择模型。元数据、创建及切模不解密或联网，fresh 接收从一条 SQL 一致读取本人配置、平台模型和路由、用途偏好以及解析历史引用所需的本人记录，再解密。该读取确定本次准入所用的配置、上架和路由版本。已取得快照的运行继续原版本，后来的请求按会话绑定的模型核对新状态。未知 supplier context 在外层 DSH 省略；出站 `submitPath` 由路由受控提供并校验安全相对路径（`openai-chat` 为 `/v1/.../chat/completions`，`anthropic-messages` 为 `/v1/messages`），单轮输出上限取路由 `maxOutputTokens`（`1..65536`，未声明时沿用 Mio 默认 1024 tokens 政策）。HTTP 响应等待与流空闲默认 30 秒，显式支持推理的路由可声明到 120 秒。不支持的内容或选项在出站前拒绝。
 
 平台聊天路由的 `cacheRetention` 随本轮适配快照冻结。Anthropic Messages 默认发送短期缓存标记，OpenAI Chat Completions 由上游处理自动前缀缓存。系统提示词的能力组合与历史前缀保持一致时，实际缓存读写仍取决于供应商与本轮输入，按实际返回用量观察。[供应商配置](providers.md#受控适配声明与实际验证)
 

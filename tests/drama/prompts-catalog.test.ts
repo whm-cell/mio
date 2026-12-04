@@ -15,6 +15,7 @@ import {
 } from '../../src/drama/structure-spec.ts';
 import { episodeSubjectNames } from '../../src/drama/structure-spec-episode.ts';
 import {
+  emptyCharacterAudit,
   episodeDraft,
   episodeOutlines,
   queueEpisodeBodies,
@@ -801,21 +802,22 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
     }
     const before = f.modelRequests.length;
     f.respond(JSON.stringify(scriptBlueprint));
+    f.respond(emptyCharacterAudit);
     f.respond(JSON.stringify(episodeOutlines(1)));
     queueEpisodeBodies(f.modelResponses, 1);
     await f.reload();
     expect(await settled(p.id, admitted.id)).toMatchObject({
       templateVersion: 'drama.script_confirm@v1',
-      observations: [expect.anything(), expect.anything(), expect.anything()],
+      observations: [expect.anything(), expect.anything(), expect.anything(), expect.anything()],
       output: { schema: 'mio.drama.structure.v1', ...scriptBlueprint },
     });
-    expect(f.modelRequests).toHaveLength(before + 3);
+    expect(f.modelRequests).toHaveLength(before + 4);
     const payload = JSON.stringify(f.modelRequests[before]!.body);
     expect(payload).toContain('按分集或场次核对人物');
     expect(payload).toContain('后半段的重要事实');
     expect(payload).toContain(text);
     expect(f.modelRequests.slice(before).map(({ body }) => body.temperature)).toEqual([
-      0.2, 0.3, 0.35,
+      0.2, 0.2, 0.3, 0.35,
     ]);
   });
 

@@ -2,12 +2,18 @@ import type { ParseResult, PromptInput, StructuredPromptSpec } from '../prompts/
 import { formatDataBlock } from '../prompts/envelope.ts';
 import {
   episodeRegenerateSystem,
+  scriptBlueprintCharacterAuditSystem,
   scriptBlueprintSystem,
   scriptEpisodeContentSystem,
   scriptOutlinesSystem,
 } from './prompts/script-templates.ts';
-import type { ScriptBlueprint, ScriptPromptSource, StructureItem } from './script-contracts.ts';
-import { parseBlueprint } from './structure-spec-blueprint.ts';
+import type {
+  ScriptBlueprint,
+  ScriptPromptSource,
+  StructureItem,
+  StructureSubject,
+} from './script-contracts.ts';
+import { parseBlueprint, parseBlueprintCharacterAudit } from './structure-spec-blueprint.ts';
 import { parseEpisodeDraft, parseOutlines } from './structure-spec-episode.ts';
 import type {
   EpisodeDraft,
@@ -88,6 +94,20 @@ export const structureBlueprintSpec = scriptSpec<
     prompt: '通读原稿，提取剧本设计和主体库。',
   }),
   parseBlueprint,
+);
+
+export const structureBlueprintCharacterAuditSpec = scriptSpec<
+  { readonly source: ScriptPromptSource; readonly characterNames: readonly string[] },
+  readonly StructureSubject[]
+>(
+  'drama.script_blueprint_character_audit@v1',
+  0.2,
+  ({ source, characterNames }) => ({
+    system: scriptBlueprintCharacterAuditSystem,
+    sharedContext: structureSharedContext(source),
+    prompt: formatDataBlock('character_names', JSON.stringify(characterNames)),
+  }),
+  (raw, { source }) => parseBlueprintCharacterAudit(raw, source.text),
 );
 
 export const structureBlueprintRefreshSpec = scriptSpec<

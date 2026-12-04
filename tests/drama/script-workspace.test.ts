@@ -21,6 +21,7 @@ import type { PromptModelCaller } from '../../src/prompts/contracts.ts';
 import { snapshot as promptSnapshot } from '../prompts/fixture.ts';
 import { emptyEpisodeDetails, MAX_DRAMA_EPISODES } from '../../src/drama/script-contracts.ts';
 import {
+  emptyCharacterAudit,
   episodeDraft,
   episodeOutlines,
   promptMessages,
@@ -99,6 +100,7 @@ async function task(id: string, taskId: string) {
 }
 async function confirm(id: string, baseRevision = 2, count = 3) {
   f.respond(JSON.stringify(scriptBlueprint));
+  f.respond(emptyCharacterAudit);
   queueSplit(count);
   const accepted = await json<TaskRow>(
     await call(`${base(id)}/script/confirm`, {
@@ -344,6 +346,7 @@ it('uses only 1+1 repair, freezes request identity and settles concurrent edits 
   const path = `${base(p.id)}/script`;
   const before = f.modelRequests.length;
   f.respond(JSON.stringify(scriptBlueprint));
+  f.respond(emptyCharacterAudit);
   const invalid = episodeOutlines(3);
   invalid.episodes[0]!.characters = ['未登记角色'];
   f.respond(JSON.stringify(invalid));
@@ -360,6 +363,7 @@ it('uses only 1+1 repair, freezes request identity and settles concurrent edits 
     observations: [
       { purpose: 'structured' },
       { purpose: 'structured' },
+      { purpose: 'structured' },
       { purpose: 'structured-repair' },
       { purpose: 'structured' },
       { purpose: 'structured' },
@@ -367,9 +371,9 @@ it('uses only 1+1 repair, freezes request identity and settles concurrent edits 
     ],
   });
   expect(f.modelRequests.slice(before).map(({ body }) => body.temperature)).toEqual([
-    0.2, 0.3, 0.1, 0.35, 0.35, 0.35,
+    0.2, 0.2, 0.3, 0.1, 0.35, 0.35, 0.35,
   ]);
-  expect(promptMessages(f.modelRequests[before + 2]!.body).at(-1)).toContain(
+  expect(promptMessages(f.modelRequests[before + 3]!.body).at(-1)).toContain(
     '"legalCandidates":["阿青"]',
   );
   expect(await json(await call(`${path}/confirm`, input), 202)).toEqual(accepted);
@@ -378,7 +382,7 @@ it('uses only 1+1 repair, freezes request identity and settles concurrent edits 
     409,
     'REQUEST_CONFLICT',
   );
-  expect(f.modelRequests.length - before).toBe(6);
+  expect(f.modelRequests.length - before).toBe(7);
   const q = await project();
   const entered = Promise.withResolvers<void>(),
     release = Promise.withResolvers<void>();
@@ -387,6 +391,7 @@ it('uses only 1+1 repair, freezes request identity and settles concurrent edits 
     await release.promise;
     return protocolResponse(request, JSON.stringify(scriptBlueprint));
   });
+  f.respond(emptyCharacterAudit);
   queueSplit(3);
   const pending = await json<TaskRow>(
     await call(`${base(q.id)}/script/confirm`, { ...input, requestId: randomUUID() }),
@@ -537,6 +542,7 @@ it('writes only the frozen 200 outlines with at most four active episodes and a 
   const p = await project('完整剧本原稿：阿青到达山城。');
   const before = f.modelRequests.length;
   f.respond(JSON.stringify(scriptBlueprint));
+  f.respond(emptyCharacterAudit);
   f.respond(JSON.stringify(episodeOutlines(MAX_DRAMA_EPISODES)));
   let active = 0;
   let peak = 0;
@@ -564,7 +570,7 @@ it('writes only the frozen 200 outlines with at most four active episodes and a 
     202,
   );
   try {
-    await expect.poll(() => f.modelRequests.length - before, { timeout: 5000 }).toBe(6);
+    await expect.poll(() => f.modelRequests.length - before, { timeout: 5000 }).toBe(7);
     await firstWave.promise;
     expect(peak).toBe(4);
   } finally {
@@ -572,15 +578,15 @@ it('writes only the frozen 200 outlines with at most four active episodes and a 
   }
   const result = await task(p.id, accepted.id);
   expect(result).toMatchObject({ state: 'succeeded', settledRevision: 3 });
-  expect(result.observations).toHaveLength(MAX_DRAMA_EPISODES + 2);
+  expect(result.observations).toHaveLength(MAX_DRAMA_EPISODES + 3);
   expect(result.output!.items.map(({ text }) => text)).toEqual(
     Array.from({ length: MAX_DRAMA_EPISODES }, (_, index) => `正文${index + 1}`),
   );
   expect(new Set(result.output!.items.map(({ itemId }) => itemId)).size).toBe(MAX_DRAMA_EPISODES);
   const requests = f.modelRequests.slice(before);
   expect(requests.every(({ body }) => body.model === chat.modelId)).toBe(true);
-  expect(promptMessages(requests[1]!.body).at(-1)).toContain('episodeCount: null');
-  const bodies = requests.slice(2).map(({ body }) => promptMessages(body));
+  expect(promptMessages(requests[2]!.body).at(-1)).toContain('episodeCount: null');
+  const bodies = requests.slice(3).map(({ body }) => promptMessages(body));
   expect(
     bodies.every((messages) => messages[0] === bodies[0]![0] && messages[1] === bodies[0]![1]),
   ).toBe(true);
@@ -595,6 +601,7 @@ it('stops Stage 3 after a failed repair and leaves no partial structure', async 
   const path = `${base(p.id)}/script`;
   const before = f.modelRequests.length;
   f.respond(JSON.stringify(scriptBlueprint));
+  f.respond(emptyCharacterAudit);
   f.respond(JSON.stringify(episodeOutlines(5)));
   const hold = Promise.withResolvers<void>();
   // Occupy all four initial slots. Invalid output from the first slot triggers its single repair.
@@ -619,7 +626,7 @@ it('stops Stage 3 after a failed repair and leaves no partial structure', async 
     202,
   );
   try {
-    await expect.poll(() => f.modelRequests.length - before, { timeout: 5000 }).toBe(7);
+    await expect.poll(() => f.modelRequests.length - before, { timeout: 5000 }).toBe(8);
     await expect
       .poll(
         async () =>
@@ -631,7 +638,7 @@ it('stops Stage 3 after a failed repair and leaves no partial structure', async 
           ).rows[0]!.n,
         { timeout: 5000 },
       )
-      .toBe(4);
+      .toBe(5);
   } finally {
     hold.resolve();
   }
@@ -650,7 +657,7 @@ it('stops Stage 3 after a failed repair and leaves no partial structure', async 
       .map(({ body }) => body.temperature)
       .filter((t) => t === 0.1),
   ).toHaveLength(1);
-  expect(f.modelRequests.length - before).toBe(7);
+  expect(f.modelRequests.length - before).toBe(8);
   expect(await json(await call(path))).toMatchObject({
     stage: 'draft',
     revision: 2,
@@ -746,6 +753,7 @@ it('recovers running work as unknown without dispatch and serializes two competi
     await release.promise;
     return protocolResponse(request, JSON.stringify(scriptBlueprint));
   });
+  f.respond(emptyCharacterAudit);
   queueSplit(3);
   const pending = await json<TaskRow>(
     await call(`${base(q.id)}/script/confirm`, {
@@ -777,7 +785,7 @@ it('recovers running work as unknown without dispatch and serializes two competi
     release.resolve();
   }
   expect((await task(q.id, pending.id)).state).toBe('succeeded');
-  expect(f.modelRequests.length - before).toBe(5);
+  expect(f.modelRequests.length - before).toBe(6);
 });
 
 it('replays a structure add using the same defaults from the HTTP boundary', async () => {
@@ -944,7 +952,7 @@ it('rejects oversized context and invalid HTTP fields before model dispatch', as
     'CONVERSATION_CONTEXT_TOO_LARGE',
   );
   expect(await json(await call(path))).toMatchObject({ conversationId: null });
-  expect(f.modelRequests.length - before).toBe(5);
+  expect(f.modelRequests.length - before).toBe(6);
 });
 
 async function bulkDraft(
@@ -1519,6 +1527,7 @@ it('accepts a complete one-minute single episode and restores its targets across
     dialogueSettings: adopted.dialogueSettings,
   });
   f.respond(JSON.stringify(scriptBlueprint));
+  f.respond(emptyCharacterAudit);
   queueSplit(1);
   const before = f.modelRequests.length;
   const accepted = await json<TaskRow>(
@@ -1530,11 +1539,12 @@ it('accepts a complete one-minute single episode and restores its targets across
     202,
   );
   expect(await task(p.id, accepted.id)).toMatchObject({ state: 'succeeded' });
-  const outlinePrompt = promptMessages(f.modelRequests[before + 1]!.body).at(-1);
+  const outlinePrompt = promptMessages(f.modelRequests[before + 2]!.body).at(-1);
   expect(outlinePrompt).toContain('episodeCount: 1');
   expect(outlinePrompt).toContain('episodeDurationSeconds: 60');
 
   f.respond(JSON.stringify(scriptBlueprint));
+  f.respond(emptyCharacterAudit);
   queueSplit(1);
   const explicit = await json<TaskRow>(
     await call(path + '/confirm', {
@@ -2073,4 +2083,57 @@ it('edits blueprint fields and propagates roster changes, then refreshes only th
     props: [],
   });
   expect(removed.structure.subjects.map(({ name }) => name)).toEqual(['山上的教室', '青禾']);
+});
+
+it('checks missed named characters against the whole original before closing downstream references', async () => {
+  const evidence = '老魏接过空药罐，从抽屉里掏出那张有油污的地址。';
+  const p = await project('阿青离开山城调查钥匙。\n\n她绕过车站，来到最后一间药铺。' + evidence);
+  const path = base(p.id) + '/script';
+  const lateCharacter = {
+    name: '老魏',
+    displayRole: '药铺掌柜',
+    description: '把地址交给阿青的老掌柜。',
+  };
+  const before = f.modelRequests.length;
+  f.respond(JSON.stringify(scriptBlueprint));
+  f.respond(
+    JSON.stringify({ missingCharacters: [{ ...lateCharacter, evidence: '老魏来自南方。' }] }),
+  );
+  f.respond(JSON.stringify({ missingCharacters: [{ ...lateCharacter, evidence }] }));
+  const outline = episodeOutlines(2);
+  outline.episodes[1]!.characters = ['阿青', '老魏'];
+  f.respond(JSON.stringify(outline));
+  for (const index of [1, 2]) {
+    f.modelResponses.push(async (request) => {
+      const text = promptMessages(await request.json()).at(-1)!;
+      const sequence = Number(/"episodeNumber":(\d+)/u.exec(text)![1]);
+      return protocolResponse(
+        request,
+        JSON.stringify(episodeDraft(sequence, '分集', outline.episodes[sequence - 1]!.characters)),
+      );
+    });
+    void index;
+  }
+  const admitted = await json<TaskRow>(
+    await call(path + '/confirm', {
+      requestId: randomUUID(),
+      baseRevision: 2,
+      modelRef: chat.modelRef,
+      episodeCount: 2,
+    }),
+    202,
+  );
+  expect(await task(p.id, admitted.id)).toMatchObject({ state: 'succeeded' });
+  const calls = f.modelRequests.slice(before).map(({ body }) => promptMessages(body));
+  expect(calls).toHaveLength(6);
+  expect(calls[1]![1]).toContain(evidence);
+  expect(calls[1]!.at(-1)).toContain('阿青');
+  expect(calls[2]!.at(-1)).toContain('逐字保留证据');
+  expect(calls[3]![1]).toContain('老魏');
+  const { data } = await json<ActiveStructure>(await call(path + '/structure'));
+  expect(data.subjects).toEqual([
+    ...scriptBlueprint.subjects,
+    { ...lateCharacter, kind: 'character' },
+  ]);
+  expect(data.items.map(({ characters }) => characters)).toEqual([['阿青'], ['阿青', '老魏']]);
 });

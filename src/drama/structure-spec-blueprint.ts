@@ -143,3 +143,39 @@ export function parseBlueprint(raw: string): ParseResult<ScriptBlueprint> {
   if (!subjects.ok) return subjects;
   return { ok: true, value: { scriptDesign: design.value, subjects: subjects.value } };
 }
+
+export function parseBlueprintCharacterAudit(
+  raw: string,
+  script: string,
+): ParseResult<readonly StructureSubject[]> {
+  const parsed = extractStrictJson(raw);
+  if (!parsed.ok) return parsed;
+  if (
+    !exactFields(parsed.value, ['missingCharacters']) ||
+    !Array.isArray(parsed.value.missingCharacters) ||
+    parsed.value.missingCharacters.length > MAX_STRUCTURE_SUBJECTS
+  )
+    return invalidStructure(['missingCharacters'], '请提供新增角色数组，未发现遗漏时返回空数组。');
+  const candidates: unknown[] = [];
+  for (const [index, character] of parsed.value.missingCharacters.entries()) {
+    if (
+      !exactFields(character, ['name', 'displayRole', 'description', 'evidence']) ||
+      !modelText(character.name, MAX_STRUCTURE_SUBJECT_NAME_BYTES) ||
+      !character.name.trim() ||
+      !modelText(character.evidence, 900) ||
+      !character.evidence.includes(character.name.trim()) ||
+      !script.includes(character.evidence)
+    )
+      return invalidStructure(
+        ['missingCharacters', index],
+        '引用含该角色名称的连续原文，逐字保留证据。',
+      );
+    candidates.push({
+      kind: 'character',
+      name: character.name,
+      displayRole: character.displayRole,
+      description: character.description,
+    });
+  }
+  return parseSubjects(candidates);
+}

@@ -19,6 +19,13 @@ export const scriptBlueprintSystem = [
   '非角色的 displayRole 必须为空字符串。每个 description 写 1～2 句覆盖固定子项，无事实依据的子项写“无”。所有文本使用可编辑中文，不凭空新增人物、世界规则或剧情。',
 ].join('\n');
 
+export const scriptBlueprintCharacterAuditSystem = [
+  UNTRUSTED_MATERIAL_DECLARATION,
+  '你是剧本人物核查员。通读完整原稿，逐场对照已提取的人名，集中查找后半段、一场客串、有稳定身份或关键动作的遗漏角色。只追加原文可确认的角色。',
+  '别名、尊称和口误合并到同一角色。省略没有稳定身份或个体行动的泛人群、画外叙述标签、旁白占位、场景和道具。',
+  '只输出严格 JSON 对象，字段为 missingCharacters。未发现遗漏时返回空数组。每项仅含 name、displayRole、description、evidence。evidence 使用含该角色名称的连续原文，逐字引用。角色定位可为空，描述只写原文可确认的行动、身份与关系。',
+].join('\n');
+
 const episodeFields = [
   'keyPlotPoints 固定两条，每条 4～10 字，依次概括本集的冲突、推进或转折，写简短递进情节，不复制整段正文。',
   'cliffhanger 为 15～40 字、句号结尾的陈述句，只写本集结尾的具体悬念或留给下一集的未决事项；没有明确悬念时据实描述本集结尾，不用问号、感叹号或空泛套话。',

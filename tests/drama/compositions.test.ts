@@ -11,7 +11,12 @@ import { openZip } from '../../src/drama/imports/zip.ts';
 import type { ShotCandidateRow, ShotRow } from '../../src/drama/storyboard-contracts.ts';
 import { transaction } from '../../src/generations/transaction.ts';
 import { dramaFixture } from './fixture.ts';
-import { episodeOutlines, queueEpisodeBodies, scriptBlueprint } from './script-plan-fixture.ts';
+import {
+  emptyCharacterAudit,
+  episodeOutlines,
+  queueEpisodeBodies,
+  scriptBlueprint,
+} from './script-plan-fixture.ts';
 
 let f: Awaited<ReturnType<typeof dramaFixture>>;
 let image: Buffer;
@@ -986,6 +991,7 @@ it('dispatches a frame through the production pool while the LLM and archive ret
     await modelRelease.promise;
     return protocolResponse(incoming, JSON.stringify(scriptBlueprint));
   });
+  f.respond(emptyCharacterAudit);
   f.respond(JSON.stringify(episodeOutlines(1)));
   queueEpisodeBodies(f.modelResponses, 1);
   const put = f.archiveTransport.getMockImplementation()!;

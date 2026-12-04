@@ -11,6 +11,8 @@ export const scriptBlueprint: ScriptBlueprint = {
   subjects: [{ kind: 'character', name: '阿青', displayRole: '主角', description: '年轻侦探' }],
 };
 
+export const emptyCharacterAudit = JSON.stringify({ missingCharacters: [] });
+
 export function episodeDraft(index: number, title = '分集', characters = ['阿青']) {
   return {
     title: `${title}${index}`,

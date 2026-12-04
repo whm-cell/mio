@@ -7,11 +7,13 @@ import type { PromptResult, PromptRuntime } from '../prompts/runner.ts';
 import type { ChatRuntimeSnapshot, ModelObservation } from '../providers/contracts.ts';
 import { executeDramaPrompt } from './prompt-execution.ts';
 import { retainReferencedSubjects } from './script-blueprint-edit.ts';
+import { MAX_STRUCTURE_SUBJECTS } from './structure-limits.ts';
 import type { ScriptSplitPlan, ScriptStructure, TaskRow } from './script-contracts.ts';
 import type { EpisodeDraft } from './structure-spec-episode.ts';
 import { episodeSubjectNames } from './structure-spec-episode.ts';
 import {
   episodeRegenerateSpec,
+  structureBlueprintCharacterAuditSpec,
   structureBlueprintRefreshSpec,
   structureBlueprintSpec,
   structureEpisodeContentSpec,
@@ -184,7 +186,27 @@ export async function executeScriptTask(
       true,
     );
     if (result.status !== 'succeeded') return taskFailure(result);
-    blueprint = result.value;
+    const characterNames = result.value.subjects
+      .filter(({ kind }) => kind === 'character')
+      .map(({ name }) => name);
+    const audit = await run(
+      structureBlueprintCharacterAuditSpec,
+      { source: plan, characterNames },
+      'character-audit',
+    );
+    if (audit.status !== 'succeeded') return taskFailure(audit);
+    const characterKey = (name: string) => name.replace(/\s+/gu, '').toLowerCase();
+    const known = new Set(characterNames.map(characterKey));
+    const subjects = [...result.value.subjects];
+    for (const character of audit.value) {
+      const key = characterKey(character.name);
+      if (known.has(key)) continue;
+      if (subjects.length >= MAX_STRUCTURE_SUBJECTS)
+        return { state: 'failed', error: 'STRUCTURE_OUTPUT_TOO_LARGE' };
+      known.add(key);
+      subjects.push(character);
+    }
+    blueprint = { ...result.value, subjects };
   } else blueprint = task.input.blueprint;
 
   const sharedContext = structureSharedContext(plan, blueprint);

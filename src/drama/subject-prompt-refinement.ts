@@ -33,6 +33,19 @@ function scriptExcerpt(
   return first.slice(0, limit).toWellFormed();
 }
 
+function appearancePromptSlot(
+  subject: ExtractedSubject,
+  episodeOrder: ReadonlyMap<string, number>,
+) {
+  const appearances = (subject.appearances ?? [])
+    .map((appearance, index) => ({ ...appearance, index }))
+    .sort((a, b) => episodeOrder.get(a.episodeId)! - episodeOrder.get(b.episodeId)!);
+  const slots = appearances.flatMap(({ index: appearanceIndex, facts }) =>
+    facts.map((fact, factIndex) => ({ appearanceIndex, factIndex, fact })),
+  );
+  return slots.find(({ fact }) => fact.displayPrompt.trim()) ?? slots[0];
+}
+
 export async function refineSubjectExtraction(
   extracted: readonly ExtractedSubject[],
   chunks: readonly SubjectPromptInput[],
@@ -76,20 +89,41 @@ export async function refineSubjectExtraction(
     }
   }
 
-  const candidates = combined.flatMap((subject, index) =>
-    effectiveSubjectPromptLength(subject.displayPrompt) < 60 ? [{ index, subject }] : [],
+  const episodeOrder = new Map(
+    chunks.flatMap(({ episodes }, index) => episodes.map(({ id }) => [id, index])),
   );
-  if (candidates.length === 0) return { status: 'succeeded', value: combined };
+  const candidates = new Map(
+    combined.flatMap((row, index) => {
+      const slot = appearancePromptSlot(row, episodeOrder);
+      const subject = slot
+        ? {
+            ...row,
+            description: slot.fact.description,
+            attributes: slot.fact.attributes,
+            displayPrompt: slot.fact.displayPrompt,
+            artStyle: slot.fact.artStyle,
+            constraint: slot.fact.constraint,
+          }
+        : row;
+      return effectiveSubjectPromptLength(subject.displayPrompt) < 60
+        ? [[index, { index, subject, slot }] as const]
+        : [];
+    }),
+  );
+  if (candidates.size === 0) return { status: 'succeeded', value: combined };
 
   const { context, styleProfile } = chunks[0]!;
-  const excerptLimit = Math.min(240, Math.floor(2500 / candidates.length));
+  const excerptLimit = Math.min(240, Math.floor(2500 / candidates.size));
   const enrich = await run(
     subjectPromptEnrichSpec,
     {
       project: { context, styleProfile },
-      candidates: candidates.map((candidate) => ({
-        ...candidate,
-        scriptExcerpt: scriptExcerpt(candidate.subject, chunks, excerptLimit),
+      candidates: Array.from(candidates.values(), ({ index, subject, slot }) => ({
+        index,
+        subject,
+        scriptExcerpt: slot
+          ? slot.fact.evidence.join('\n').slice(0, excerptLimit).toWellFormed()
+          : scriptExcerpt(subject, chunks, excerptLimit),
       })),
     },
     'prompt-enrich',
@@ -98,16 +132,17 @@ export async function refineSubjectExtraction(
   if (enrich.status === 'succeeded') {
     for (const [index, displayPrompt] of enrich.value) {
       const row = combined[index]!;
+      const slot = candidates.get(index)!.slot;
       combined[index] = {
         ...row,
         displayPrompt,
         appearances: (row.appearances ?? []).map((appearance, appearanceIndex) =>
-          appearanceIndex !== 0
+          appearanceIndex !== slot?.appearanceIndex
             ? appearance
             : {
                 ...appearance,
                 facts: appearance.facts.map((facts, factIndex) =>
-                  factIndex === 0 ? { ...facts, displayPrompt } : facts,
+                  factIndex === slot.factIndex ? { ...facts, displayPrompt } : facts,
                 ),
               },
         ),

@@ -163,6 +163,9 @@ function extractionProof(
   input: SubjectPromptInput,
 ): ParseResult<Pick<ExtractedSubject, 'aliases' | 'appearances'>> {
   const labels = proofNames(input, row.kind, row.name);
+  const completeNames = [...(input.roster?.known ?? []), ...(input.roster?.reviewed ?? [])]
+    .filter(({ kind }) => kind === row.kind)
+    .map(({ name }) => name);
   if (
     !Array.isArray(item.evidence) ||
     item.evidence.length < 1 ||
@@ -172,8 +175,7 @@ function extractionProof(
         text(quote, 960) &&
         quote.trim() &&
         Array.from(quote).length <= 240 &&
-        input.text.includes(quote) &&
-        labels.some((label) => sourceMentionsSubject(quote, label)),
+        labels.some((label) => sourceMentionsSubject(input.text, label, quote, completeNames)),
     )
   )
     return invalid('Evidence must quote this episode fragment verbatim and name the subject.');

@@ -9,12 +9,28 @@ import type {
 import { preferredSubjectFacts } from './subject-facts.ts';
 
 export function subjectNameKey(name: string): string {
-  const folded = name.normalize('NFKC').toLowerCase();
-  return folded.replace(/[^\p{L}\p{N}_]/gu, '') || folded;
+  return name.normalize('NFC');
 }
 
 export function subjectIdentityKey(kind: SubjectKind, name: string): string {
   return `${kind}:${subjectNameKey(name)}`;
+}
+
+/** Complete names outrank all alternate spellings. A shared alias resolves to no subject. */
+export function indexSubjectNames<T extends KnownSubject>(subjects: readonly T[]) {
+  const exact = new Map(
+    subjects.map((subject) => [subjectIdentityKey(subject.kind, subject.name), subject]),
+  );
+  const aliases = new Map<string, T | null>();
+  for (const subject of subjects) {
+    for (const alias of subject.aliases) {
+      const key = subjectIdentityKey(subject.kind, alias);
+      if (exact.has(key)) continue;
+      const prior = aliases.get(key);
+      aliases.set(key, prior === undefined || prior === subject ? subject : null);
+    }
+  }
+  return { exact, aliases };
 }
 
 interface NameGroup {
@@ -29,50 +45,75 @@ function identityGroups(
   roster: SubjectRoster | undefined,
   parts: readonly (readonly ExtractedSubject[])[],
 ) {
-  const distinct = new Set<string>();
-  for (const entries of [roster?.known ?? [], roster?.reviewed ?? [], ...parts]) {
-    const exact = new Map<string, string>();
-    for (const { kind, name } of entries) {
-      const key = subjectIdentityKey(kind, name);
-      const previous = exact.get(key);
-      if (previous !== undefined && previous !== name) distinct.add(key);
-      exact.set(key, name);
-    }
-  }
-  const keyOf = ({ kind, name }: Name) => {
-    const key = subjectIdentityKey(kind, name);
-    return distinct.has(key) ? `${key}/${name}` : key;
-  };
   const groups = new Map<string, NameGroup>();
   const register = (kind: SubjectKind, name: string, anchored: boolean) => {
-    const key = keyOf({ kind, name });
+    const key = subjectIdentityKey(kind, name);
     const group = groups.get(key) ?? { name, entries: new Map([[key, name]]), anchored };
     groups.set(key, group);
     return group;
   };
-  const link = ({ kind, name, aliases }: KnownSubject) => {
-    for (const alias of aliases) {
-      const left = register(kind, name, false);
-      const right = register(kind, alias, false);
-      if (left === right || (left.anchored && right.anchored)) continue;
-      const [primary, secondary] = right.anchored ? [right, left] : [left, right];
-      for (const [key, label] of secondary.entries) {
-        primary.entries.set(key, label);
-        groups.set(key, primary);
-      }
+  const frozen = indexSubjectNames(roster?.known ?? []);
+  const completeKeys = new Set([
+    ...frozen.exact.keys(),
+    ...(roster?.reviewed ?? []).map(({ kind, name }) => subjectIdentityKey(kind, name)),
+  ]);
+  const ambiguous = new Set<string>();
+  for (const { kind, name } of frozen.exact.values()) register(kind, name, true);
+  for (const [key, owner] of frozen.aliases) {
+    if (owner === null) {
+      ambiguous.add(key);
+      continue;
     }
-  };
-  for (const known of roster?.known ?? []) register(known.kind, known.name, true);
-  for (const known of roster?.known ?? []) link(known);
+    const group = register(owner.kind, owner.name, true);
+    const alias = owner.aliases.find((label) => subjectIdentityKey(owner.kind, label) === key)!;
+    groups.set(key, group);
+    group.entries.set(key, alias);
+  }
   for (const reviewed of roster?.reviewed ?? [])
     register(reviewed.kind, reviewed.name, true).name = reviewed.name;
-  for (const part of parts) {
-    for (const row of part) {
-      register(row.kind, row.name, false);
-      if (row.aliases?.length) link({ ...row, aliases: row.aliases });
+
+  const claims = new Map(
+    Array.from(frozen.aliases, ([key, owner]) => [
+      key,
+      owner === null ? undefined : groups.get(key),
+    ]),
+  );
+  const rows = parts.flat();
+  for (const row of rows) {
+    const group = register(row.kind, row.name, false);
+    for (const alias of row.aliases ?? []) {
+      const key = subjectIdentityKey(row.kind, alias);
+      const prior = claims.get(key);
+      if (prior !== undefined && prior !== group) ambiguous.add(key);
+      claims.set(key, group);
     }
   }
-  return (entry: Name) => groups.get(keyOf(entry));
+  for (const row of rows) {
+    const ownerKey = subjectIdentityKey(row.kind, row.name);
+    if (ambiguous.has(ownerKey) && !completeKeys.has(ownerKey)) continue;
+    for (const alias of row.aliases ?? []) {
+      const key = subjectIdentityKey(row.kind, alias);
+      if (ambiguous.has(key)) continue;
+      const left = register(row.kind, row.name, false);
+      const right = register(row.kind, alias, false);
+      if (left === right || (left.anchored && right.anchored)) continue;
+      const name = right.anchored ? right.name : left.name;
+      const [primary, secondary] =
+        right.anchored || (!left.anchored && right.entries.size > left.entries.size)
+          ? [right, left]
+          : [left, right];
+      primary.name = name;
+      for (const [entry, label] of secondary.entries) {
+        primary.entries.set(entry, label);
+        groups.set(entry, primary);
+      }
+    }
+  }
+  return ({ kind, name }: Name) => {
+    const key = subjectIdentityKey(kind, name);
+    const group = groups.get(key);
+    return ambiguous.has(key) && !completeKeys.has(key) ? undefined : group;
+  };
 }
 
 export function proofNames(
@@ -82,54 +123,88 @@ export function proofNames(
 ): readonly string[] {
   const roster = input.roster;
   if (!roster) return [name];
+  const index = indexSubjectNames(roster.known);
   const key = subjectIdentityKey(kind, name);
-  const registered = roster.known.find(
-    (row) =>
-      row.kind === kind &&
-      [row.name, ...row.aliases].some((label) => subjectIdentityKey(kind, label) === key),
-  );
-  const names = registered ? [name, registered.name, ...registered.aliases] : [name];
-  const keys = new Set(names.map(subjectNameKey));
-  for (const item of roster.reviewed) {
-    if (item.kind === kind && keys.has(subjectNameKey(item.name))) names.push(item.name);
+  const known = index.exact.get(key) ?? index.aliases.get(key);
+  if (!known) {
+    const reviewed = roster.reviewed.some(
+      (item) => subjectIdentityKey(item.kind, item.name) === key,
+    );
+    return known === null && !reviewed ? [] : [name];
   }
-  return names;
+  return [
+    known.name,
+    ...known.aliases.filter(
+      (label) => index.aliases.get(subjectIdentityKey(kind, label)) === known,
+    ),
+  ];
 }
 
-export function sourceMentionsSubject(quote: string, name: string): boolean {
-  const label = name.normalize('NFKC').toLowerCase();
-  const source = quote.normalize('NFKC').toLowerCase();
-  if (!/^[a-z0-9_]+$/u.test(label)) return source.includes(label);
-  return source.split(/[^a-z0-9_]+/u).includes(label);
+const wordSegments = new Intl.Segmenter('zh', { granularity: 'word' });
+const narrativeFollowers = new Set(
+  '的地得了着过在有说问答叫喊看望听提拿抱持戴披穿换脱追跑走停站坐等请来去回出入登拾捡放递搬开关推拉拍碰是一把被给向从将为对同和与及或且也又就正未已皆都再仍可会要能想不没却依',
+);
+const singleHan = /^\p{Script=Han}$/u;
+const rightNameJoiner = /^[-'’·][\p{L}\p{N}]/u;
+const leftNameJoiner = /[\p{L}\p{N}][-'’·]$/u;
+
+export function sourceMentionsSubject(
+  source: string,
+  name: string,
+  quote = source,
+  completeNames: readonly string[] = [],
+): boolean {
+  if (!name || !quote) return false;
+  for (let start = source.indexOf(quote); start >= 0; start = source.indexOf(quote, start + 1)) {
+    const limit = start + quote.length;
+    for (
+      let at = source.indexOf(name, start);
+      at >= 0 && at + name.length <= limit;
+      at = source.indexOf(name, at + 1)
+    ) {
+      const end = at + name.length;
+      const embedded = completeNames.some((label) => {
+        if (label.length <= name.length) return false;
+        const offset = label.indexOf(name);
+        return offset >= 0 && at >= offset && source.startsWith(label, at - offset);
+      });
+      if (embedded) continue;
+      const windowStart = Math.max(0, at - 24);
+      const window = source.slice(windowStart, end + 24).toWellFormed();
+      const segments = wordSegments.segment(window);
+      const left = at - windowStart;
+      const right = end - windowStart;
+      if (segments.containing(left)?.index !== left) continue;
+      if (right < window.length && segments.containing(right)?.index !== right) continue;
+      if (rightNameJoiner.test(window.slice(right)) || leftNameJoiner.test(window.slice(0, left)))
+        continue;
+      const next = segments.containing(right)?.segment ?? '';
+      // An unmarked, adjacent Han character can be the remainder of a longer name.
+      if (singleHan.test(next) && !narrativeFollowers.has(next)) continue;
+      return true;
+    }
+  }
+  return false;
 }
 
 export function quoteSupportsAlias(quote: string, name: string, alias: string): boolean {
   if (subjectNameKey(name) === subjectNameKey(alias) || !sourceMentionsSubject(quote, name))
     return false;
-  const source = quote.normalize('NFKC').toLowerCase();
+  const source = quote;
   const relationship = (left: string, right: string) => {
     const start = source.indexOf(left) + left.length;
     const end = source.indexOf(right, start);
     if (end < 0) return false;
     const between = source.slice(start, end).trim();
-    if (
-      between === '(' &&
-      source
-        .slice(end + right.length)
-        .trimStart()
-        .startsWith(')')
-    )
+    if (/^[（(]$/u.test(between) && /^[）)]/u.test(source.slice(end + right.length).trimStart()))
       return true;
-    const connector = between.replace(/[^\p{L}\p{N}]/gu, '');
+    const connector = between.replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
     return /^(?:也就是|也叫|又叫|又名|别名(?:是|为)?|绰号(?:是|为)?|外号(?:是|为)?|昵称(?:是|为)?|简称|人称|被称作|化名|aka|alsoknownas|nicknamed)$/u.test(
       connector,
     );
   };
-  const canonical = name.normalize('NFKC').toLowerCase();
-  const other = alias.normalize('NFKC').toLowerCase();
   return (
-    sourceMentionsSubject(quote, alias) &&
-    (relationship(canonical, other) || relationship(other, canonical))
+    sourceMentionsSubject(quote, alias) && (relationship(name, alias) || relationship(alias, name))
   );
 }
 
@@ -153,11 +228,14 @@ export function completeReviewedSubjects(
   const seen = new Set(rows.map((row) => groupOf(row)!));
   const episodeId = source.episodes[0]!.id;
   const additions: ExtractedSubject[] = [];
+  const completeNames = [...source.roster.known, ...source.roster.reviewed, ...rows].map(
+    ({ name }) => name,
+  );
   for (const { kind, name } of source.roster.listed) {
     const group = groupOf({ kind, name });
     if (group && seen.has(group)) continue;
-    const quote = proofNames(source, kind, name).find(
-      (label) => source.text.includes(label) && sourceMentionsSubject(source.text, label),
+    const quote = proofNames(source, kind, name).find((label) =>
+      sourceMentionsSubject(source.text, label, source.text, completeNames),
     );
     if (quote === undefined) continue;
     const canonical = group?.name ?? name;
@@ -186,7 +264,8 @@ export function combineSubjectContributions(
   const reviewed = new Map(roster?.reviewed.map((entry) => [groupOf(entry), entry]));
   const contributions = new Map<NameGroup, ExtractedSubject[]>();
   for (const row of parts.flat()) {
-    const group = groupOf(row)!;
+    const group = groupOf(row);
+    if (group === undefined) continue;
     if (!contributions.has(group)) contributions.set(group, []);
     contributions.get(group)!.push(row);
   }
@@ -202,7 +281,9 @@ export function combineSubjectContributions(
       ...rows[0]!,
       ...preferredSubjectFacts([...rows, reviewedFacts(reviewed.get(group))]),
       name: group.name,
-      aliases: [...group.entries.values()].filter((label) => label !== group.name),
+      aliases: [
+        ...new Set([...group.entries.values(), ...rows.flatMap(({ aliases }) => aliases ?? [])]),
+      ].filter((label) => label !== group.name),
       episodeIds: [...new Set(rows.flatMap((row) => row.episodeIds))],
       appearances: Array.from(appearances, ([episodeId, facts]) => ({ episodeId, facts })),
     };

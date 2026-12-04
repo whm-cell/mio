@@ -51,24 +51,36 @@ export function acceptSubjectFacts(
   aliases: readonly string[],
 ) {
   const authorship = new Map(Object.entries(prior?.extraction.authorship ?? {}));
-  const refreshed = (key: string, value: string | undefined, candidate: string) => {
+  const refreshed = (key: string, value: string | undefined, candidate: string | undefined) => {
     const source = authorship.get(key);
-    if (!candidate.trim() || source === 'editor' || (value?.trim() && source !== 'model'))
-      return value ?? '';
+    if (source === 'editor' || (value?.trim() && source !== 'model')) return value;
+    if (!candidate?.trim()) {
+      if (source !== 'model') return value;
+      authorship.delete(key);
+      return undefined;
+    }
     authorship.set(key, 'model');
     return candidate;
   };
-  const attributes = new Map(Object.entries(prior?.attributes ?? {}));
+  const oldAttributes = new Map(Object.entries(prior?.attributes ?? {}));
+  const attributes = new Map<string, string>();
+  for (const [name, value] of oldAttributes) {
+    const candidate = Object.hasOwn(proposed.attributes, name)
+      ? proposed.attributes[name]
+      : undefined;
+    const next = refreshed(attrKey(name), value, candidate);
+    if (next !== undefined) attributes.set(name, next);
+  }
   for (const [name, value] of Object.entries(proposed.attributes)) {
-    if (attributes.size === 32 && !attributes.has(name)) continue;
-    const next = refreshed(attrKey(name), attributes.get(name), value);
-    if (next || attributes.has(name)) attributes.set(name, next);
+    if (attributes.size === 32 || oldAttributes.has(name)) continue;
+    const next = refreshed(attrKey(name), undefined, value);
+    if (next !== undefined) attributes.set(name, next);
   }
   const fields = {
-    description: refreshed('description', prior?.description, proposed.description),
-    displayPrompt: refreshed('displayPrompt', prior?.displayPrompt, proposed.displayPrompt),
-    artStyle: refreshed('artStyle', prior?.artStyle, proposed.artStyle),
-    constraint: refreshed('constraint', prior?.constraint, proposed.constraint),
+    description: refreshed('description', prior?.description, proposed.description) ?? '',
+    displayPrompt: refreshed('displayPrompt', prior?.displayPrompt, proposed.displayPrompt) ?? '',
+    artStyle: refreshed('artStyle', prior?.artStyle, proposed.artStyle) ?? '',
+    constraint: refreshed('constraint', prior?.constraint, proposed.constraint) ?? '',
     attributes: Object.fromEntries(attributes),
   };
   return {

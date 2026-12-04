@@ -18,7 +18,7 @@ import {
   editedSubjectMetadata,
   preferredSubjectFacts,
 } from './subject-facts.ts';
-import { subjectIdentityKey, subjectTaskOutput } from './subject-extraction.ts';
+import { indexSubjectNames, subjectIdentityKey, subjectTaskOutput } from './subject-extraction.ts';
 import type {
   ExtractedSubject,
   SubjectAppearance,
@@ -442,48 +442,91 @@ type OrderedAppearance = {
 };
 
 function existingNames(subjects: readonly SubjectRow[], output: readonly ExtractedSubject[]) {
-  const exact = new Map<string, SubjectRow>(
-    subjects.map((row) => [`${row.kind}:${row.name}`, row]),
+  const { exact, aliases } = indexSubjectNames(
+    subjects.map((subject) => ({
+      kind: subject.kind,
+      name: subject.name,
+      aliases: subject.extraction.aliases ?? [],
+      subject,
+    })),
   );
-  const folded = new Map<string, SubjectRow | null>();
-  for (const row of subjects) {
-    for (const label of [row.name, ...(row.extraction.aliases ?? [])]) {
-      const key = subjectIdentityKey(row.kind, label);
-      const prior = folded.get(key);
-      folded.set(key, prior === undefined || prior === row ? row : null);
-    }
-  }
   const occupied = new Set(
     output.flatMap(({ kind, name }) => {
-      const row = exact.get(`${kind}:${name}`);
-      return row ? [row.id] : [];
+      const row = exact.get(subjectIdentityKey(kind, name));
+      return row ? [row.subject.id] : [];
     }),
   );
-  return ({ kind, name, aliases }: ExtractedSubject) => {
-    const direct = exact.get(`${kind}:${name}`);
-    if (direct) return direct;
-    const match = [name, ...(aliases ?? [])]
-      .map((label) => folded.get(subjectIdentityKey(kind, label)))
-      .find((row) => row && !occupied.has(row.id));
-    if (match) occupied.add(match.id);
-    return match ?? undefined;
+  return ({ kind, name }: ExtractedSubject) => {
+    const key = subjectIdentityKey(kind, name);
+    const direct = exact.get(key);
+    if (direct) return direct.subject;
+    const match = aliases.get(key)?.subject;
+    if (match === undefined || occupied.has(match.id)) return undefined;
+    occupied.add(match.id);
+    return match;
   };
 }
 
-async function retainedAppearances(client: PoolClient, projectId: string, ids: readonly string[]) {
-  const { rows } = await client.query<OrderedAppearance & { subjectId: string }>(
-    `SELECT s.subject_id AS "subjectId",e.episode_number AS "episodeNumber",s.extraction
+async function affectedAppearances(
+  client: PoolClient,
+  projectId: string,
+  selected: readonly string[],
+  extractedIds: readonly string[],
+) {
+  const { rows } = await client.query<{
+    readonly subjectId: string;
+    readonly episodeNumber: number;
+    readonly extraction: SubjectAppearance | null;
+  }>(
+    `WITH replaced AS (
+       SELECT DISTINCT subject_id FROM mio_drama_episode_subjects
+       WHERE project_id=$1 AND episode_id=ANY($2::uuid[]) AND extraction IS NOT NULL
+     )
+     SELECT s.subject_id AS "subjectId",e.episode_number AS "episodeNumber",
+       CASE WHEN s.episode_id=ANY($2::uuid[]) THEN NULL ELSE s.extraction END AS extraction
      FROM mio_drama_episode_subjects s JOIN mio_drama_episodes e
        ON e.project_id=s.project_id AND e.id=s.episode_id
-     WHERE s.project_id=$1 AND s.episode_id<>ALL($2::uuid[]) AND s.extraction IS NOT NULL`,
-    [projectId, ids],
+     WHERE s.project_id=$1 AND s.extraction IS NOT NULL AND
+       (s.subject_id=ANY($3::uuid[]) OR s.subject_id IN (SELECT subject_id FROM replaced))`,
+    [projectId, selected, extractedIds],
   );
-  const bySubject = new Map<string, OrderedAppearance[]>();
-  for (const row of rows) {
-    if (!bySubject.has(row.subjectId)) bySubject.set(row.subjectId, []);
-    bySubject.get(row.subjectId)!.push(row);
+  const removed = new Set<string>();
+  const retained = new Map<string, OrderedAppearance[]>();
+  for (const { subjectId, episodeNumber, extraction } of rows) {
+    if (extraction === null) {
+      removed.add(subjectId);
+      continue;
+    }
+    if (!retained.has(subjectId)) retained.set(subjectId, []);
+    retained.get(subjectId)!.push({ episodeNumber, extraction });
   }
-  return bySubject;
+  return { removed, retained };
+}
+
+function writeExtractedFacts(
+  client: PoolClient,
+  id: string,
+  fields: ReturnType<typeof acceptSubjectFacts>,
+) {
+  return client.query(
+    `UPDATE mio_drama_subjects SET description=$2,attributes=$3,display_prompt=$4,art_style=$5,
+     constraint_text=$6,extraction=$7,revision=revision+1 WHERE id=$1`,
+    [
+      id,
+      fields.description,
+      JSON.stringify(fields.attributes),
+      fields.displayPrompt,
+      fields.artStyle,
+      fields.constraint,
+      JSON.stringify(fields.extraction),
+    ],
+  );
+}
+
+function orderedAppearanceFacts(appearances: OrderedAppearance[]) {
+  return appearances
+    .sort((left, right) => left.episodeNumber - right.episodeNumber)
+    .flatMap(({ extraction }) => extraction.facts);
 }
 
 async function saveSubjectExtraction(
@@ -495,12 +538,17 @@ async function saveSubjectExtraction(
   const match = existingNames(existing, output);
   const episodes = new Map(task.input.episodes.map((episode) => [episode.id, episode]));
   const selected = [...episodes.keys()];
-  const retained = await retainedAppearances(client, task.projectId, selected);
+  const matches = output.map((item) => ({ item, prior: match(item) }));
+  const { removed, retained } = await affectedAppearances(
+    client,
+    task.projectId,
+    selected,
+    matches.flatMap(({ prior }) => (prior ? [prior.id] : [])),
+  );
   const links: { subjectId: string; episodeId: string; extraction: SubjectAppearance | null }[] =
     [];
   const result: ExtractedSubject[] = [];
-  for (const item of output) {
-    const prior = match(item);
+  for (const { item, prior } of matches) {
     const id = prior?.id ?? createId();
     const local = new Map(
       item.appearances?.map(({ episodeId, facts }) => [
@@ -514,8 +562,8 @@ async function saveSubjectExtraction(
         episodeNumber: episodes.get(episodeId)!.episodeNumber!,
         extraction,
       })),
-    ].sort((left, right) => left.episodeNumber - right.episodeNumber);
-    const facts = ordered.flatMap(({ extraction }) => extraction.facts);
+    ];
+    const facts = orderedAppearanceFacts(ordered);
     const name = prior?.name ?? item.name;
     const knownAliases = [item.name, ...(item.aliases ?? [])].filter((alias) => alias !== name);
     const fields = acceptSubjectFacts(prior, preferredSubjectFacts([...facts, item]), knownAliases);
@@ -528,24 +576,18 @@ async function saveSubjectExtraction(
         voiceRef: null,
         materialId: null,
       });
-    else
-      await client.query(
-        `UPDATE mio_drama_subjects SET description=$2,attributes=$3,display_prompt=$4,art_style=$5,
-         constraint_text=$6,extraction=$7,revision=revision+1 WHERE id=$1`,
-        [
-          id,
-          fields.description,
-          JSON.stringify(fields.attributes),
-          fields.displayPrompt,
-          fields.artStyle,
-          fields.constraint,
-          JSON.stringify(fields.extraction),
-        ],
-      );
+    else await writeExtractedFacts(client, id, fields);
+    removed.delete(id);
     for (const episodeId of item.episodeIds)
       links.push({ subjectId: id, episodeId, extraction: local.get(episodeId) ?? null });
     const { description, attributes, displayPrompt, artStyle, constraint } = fields;
     result.push({ ...item, name, description, attributes, displayPrompt, artStyle, constraint });
+  }
+  for (const prior of existing) {
+    if (!removed.has(prior.id)) continue;
+    const facts = orderedAppearanceFacts(retained.get(prior.id) ?? []);
+    const fields = acceptSubjectFacts(prior, preferredSubjectFacts(facts), []);
+    await writeExtractedFacts(client, prior.id, fields);
   }
   await client.query('DELETE FROM mio_drama_episode_subjects WHERE episode_id=ANY($1::uuid[])', [
     selected,

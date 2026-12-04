@@ -517,7 +517,7 @@ GET Task 的 scriptProgress 可能包含 completedEpisodeNumbers、failedEpisode
 
 绑定工作区的整稿可按[已知截断后的同轮接续](conversations.md#post-apiv1conversationsidrequestsrequestidresume)取得统一正文。已确定截断的局部稿返回 applied=false，采纳成功只发生在最后一段完成后。若原工作区修订已改变，返回 409 SCRIPT_DRAFT_SOURCE_CHANGED。此前已用独立采纳 requestId 提交过局部稿时，合并完成后的采纳仍用原 turnRequestId，以新的采纳 requestId 发起。
 
-narration 模式的新整稿、重写和新分集要求每场用项目语言分别写出可见画面和可听旁白。支持“画面／旁白”与 “Visual／Narration” 段标签。人物对白与画外广播另列。指定单集时长并要求或给出分场估时，须能读取每场标题末尾的秒数且合计等于目标，估时用于剧本文案。未要求分场估时且正文未列估时，仍按单集目标提供节奏要求。仅本轮明确给出总时长且没有指定各场时长，也没有起止时间码时，可按原比例校齐全部可读的正整数估时。每场校齐前后至少 2 秒，余数按原场序稳定分配。用户明确每场等时或逐场给定时长时，逐场核对并保留原要求；续写先按原稿正文去重，再校对确实新增的集。采纳正文只替换估时数字，响应可带 `estimateAdjustment={targetSeconds,originalEpisodeSeconds}`。起止时间码须连续且与单集总时长及已列秒数相符，保留原值。缺少画面与旁白对应或无法校对估时时，201 applied=false 可分别带 `draftIssue: NARRATION_FORMAT_INVALID` 或 `draftIssue: SCENE_DURATION_MISMATCH`，当前稿、设置、修订保持原值。
+narration 模式的新整稿、重写和新分集要求每场用项目语言分别写出可见画面和可听旁白。支持“画面／旁白”与 “Visual／Narration” 段标签。人物对白与画外广播另列。指定单集时长并要求或给出分场估时，须能读取每场标题末尾的秒数且合计等于目标，估时用于剧本文案。未要求分场估时且正文未列估时，仍按单集目标提供节奏要求。仅本轮明确给出总时长且没有指定各场时长，也没有起止时间码时，可按原比例校齐全部可读的正整数估时。每场校齐前后至少 2 秒，余数按原场序稳定分配。用户明确每场等时或逐场给定时长时，按指定集号、场号或末场逐项核对。部分指令可识别而其余场时无法核对时，同样返回时长不符。续写先按原稿正文去重，再校对确实新增的集。采纳正文只替换估时数字，响应可带 `estimateAdjustment={targetSeconds,originalEpisodeSeconds}`。起止时间码须连续且与单集总时长及已列秒数相符，保留原值。缺少画面与旁白对应或无法校对估时时，201 applied=false 可分别带 `draftIssue: NARRATION_FORMAT_INVALID` 或 `draftIssue: SCENE_DURATION_MISMATCH`，当前稿、设置、修订保持原值。
 
 ### D3 主体、提示词与图片任务
 

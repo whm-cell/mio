@@ -80,14 +80,6 @@ const durationAmount = '(' + serial + ')\\s*(秒|分钟)';
 const rewriteDuration = new RegExp('^' + episodeDuration + durationAmount + '$', 'u');
 const requestedDuration = new RegExp('(?:' + episodeDuration + '|只写\\s*)' + durationAmount, 'u');
 const clockRange = /\b(\d{1,2}:\d{2}(?::\d{2})?)\s*[-–—~～至到]\s*(\d{1,2}:\d{2}(?::\d{2})?)\b/u;
-const individuallyTimed = new RegExp(
-  '(?:第\\s*' +
-    serial +
-    '\\s*场|每场|各场|开场|首场|尾场|最后一场)' +
-    '[^。！？；，、,;\\r\\n]{0,12}?' +
-    durationAmount,
-  'u',
-);
 const discussion =
   /[？?]|讨论|聊聊|点评|评价|分析|(?:先|只|仅).{0,10}(?:大纲|提纲)|提建议|给(?:点|些|我)?建议|意见|你觉得|怎么看|怎么(?:改|写)|如何(?:改|写)|怎么样|为什么|是否(?:需要|应该)|\b(?:discuss|feedback|suggestions|what if|how (?:could|should))\b/iu;
 const negation =
@@ -174,10 +166,16 @@ function settingValue(value: string, unit: string, maximum: number): number | nu
   return number <= maximum ? number : undefined;
 }
 
-interface SceneTiming {
+type ScenePosition = number | 'last';
+
+interface EpisodeSceneTiming {
   readonly each: number | null;
   readonly count: number | null;
-  readonly byNumber: ReadonlyMap<number, number>;
+  readonly byScene: ReadonlyMap<ScenePosition, number>;
+}
+
+interface SceneTiming {
+  readonly episodes: ReadonlyMap<number | null, EpisodeSceneTiming>;
   readonly unresolved: boolean;
 }
 
@@ -253,15 +251,39 @@ const eachSceneTimingEnglish = new RegExp(
   '\\b' + englishDuration + '\\s+(?:per|for each)\\s+scene\\b',
   'giu',
 );
+const sceneTimingPosition = '(?:第\\s*(' + serial + ')\\s*场|(开场|首场|末场|尾场|最后一场))';
+const englishSceneTimingPosition =
+  '(?:scene\\s+([1-9]\\d*)|(' + [...ordinalEnglish, 'last', 'final'].join('|') + ')\\s+scene)';
 const singleTiming = new RegExp(
-  '第\\s*(' + serial + ')\\s*场[：: ]*(?:固定|约|大约|控制在|用时)?\\s*' + durationAmount,
+  sceneTimingPosition +
+    '[：: ]*(?:固定|约|大约|控制在|用时)?\\s*' +
+    durationAmount +
+    '(?!\\s*(?:以上|以下|以内|以外|至|到|[-–—~～]))',
   'gu',
 );
 const singleTimingEnglish = new RegExp(
-  '\\b(?:scene\\s+([1-9]\\d*)|(' +
-    ordinalEnglish.join('|') +
-    ')\\s+scene)[,: ]*(?:is|takes|lasts|exactly|about)?\\s*' +
+  '\\b' +
+    englishSceneTimingPosition +
+    '[,: ]*(?:is|takes|lasts|exactly|about)?\\s*' +
     englishDuration,
+  'giu',
+);
+const individuallyTimed = new RegExp(
+  '(?:' +
+    sceneTimingPosition +
+    '|每场|各场|' +
+    serial +
+    '\\s*场[，, ]*(?:各|每场))' +
+    '[^。！？；，、,;\\r\\n]{0,12}?' +
+    durationAmount,
+  'u',
+);
+const individuallyTimedEnglish = new RegExp(
+  '\\b(?:' + englishSceneTimingPosition + '|each scene)[^.;,\\r\\n]{0,24}?' + englishDuration,
+  'iu',
+);
+const timingEpisode = new RegExp(
+  '第\\s*(' + serial + ')\\s*集|\\bepisode\\s+([1-9]\\d*)\\b',
   'giu',
 );
 
@@ -273,20 +295,20 @@ function englishInteger(raw: string) {
   return tensEnglish.indexOf(base!) * 10 + (extra ? smallEnglish.indexOf(extra) : 0);
 }
 
-function readSceneTiming(text: string): SceneTiming {
+function readEpisodeSceneTiming(text: string): EpisodeSceneTiming & { unresolved: boolean } {
   let each: number | null = null;
   let count: number | null = null;
   let unresolved = false;
-  const byNumber = new Map<number, number>();
-  const register = (scene: number, seconds: number) => {
+  const byScene = new Map<ScenePosition, number>();
+  const register = (scene: ScenePosition, seconds: number) => {
     if (
-      scene < 1 ||
+      (typeof scene === 'number' && (!Number.isSafeInteger(scene) || scene < 1)) ||
       seconds < 1 ||
       seconds > 3600 ||
-      (byNumber.has(scene) && byNumber.get(scene) !== seconds)
+      (byScene.has(scene) && byScene.get(scene) !== seconds)
     )
       unresolved = true;
-    else byNumber.set(scene, seconds);
+    else byScene.set(scene, seconds);
   };
   const group = (scenes: number | null, seconds: number) => {
     if (
@@ -302,31 +324,68 @@ function readSceneTiming(text: string): SceneTiming {
   };
   const seconds = (value: number, unit: string) =>
     unit === '分钟' || unit.toLowerCase().startsWith('min') ? value * 60 : value;
-  for (const match of text.matchAll(uniformTiming))
-    group(sectionNumber(match[1]!), seconds(sectionNumber(match[2]!), match[3]!));
-  for (const match of text.matchAll(uniformTimingEnglish))
-    group(englishInteger(match[1]!), seconds(englishInteger(match[2]!), match[3]!));
-  for (const match of text.matchAll(uniformTimingEnglishBefore))
-    group(englishInteger(match[1]!), seconds(englishInteger(match[2]!), match[3]!));
-  for (const match of text.matchAll(eachSceneTiming))
-    group(null, seconds(sectionNumber(match[1]!), match[2]!));
-  for (const match of text.matchAll(eachSceneTimingEnglish))
-    group(null, seconds(englishInteger(match[1]!), match[2]!));
-  for (const match of text.matchAll(singleTiming))
-    register(sectionNumber(match[1]!), seconds(sectionNumber(match[2]!), match[3]!));
-  for (const match of text.matchAll(singleTimingEnglish))
-    register(
-      match[1] ? Number(match[1]) : ordinalEnglish.indexOf(match[2]!.toLowerCase()) + 1,
-      seconds(englishInteger(match[3]!), match[4]!),
-    );
-  const hasAny = each !== null || byNumber.size > 0;
-  if (
-    !hasAny &&
-    (individuallyTimed.test(text) ||
-      /\b(?:each scene|scene [0-9]+)[^.;,]{0,24}?[0-9]+\s*(?:seconds?|minutes?|s|m)\b/iu.test(text))
-  )
-    unresolved = true;
-  return { each, count, byNumber, unresolved };
+  let remaining = text;
+  // Remove each recognized instruction so a separate, unresolved one is still visible.
+  const read = (pattern: RegExp, apply: (...fields: string[]) => void) => {
+    remaining = remaining.replace(pattern, (_match, ...fields: string[]) => {
+      apply(...fields);
+      return '\n';
+    });
+  };
+  read(uniformTiming, (scenes, value, unit) =>
+    group(sectionNumber(scenes), seconds(sectionNumber(value), unit)),
+  );
+  const englishGroup = (scenes: string, value: string, unit: string) =>
+    group(englishInteger(scenes), seconds(englishInteger(value), unit));
+  read(uniformTimingEnglish, englishGroup);
+  read(uniformTimingEnglishBefore, englishGroup);
+  read(eachSceneTiming, (value, unit) => group(null, seconds(sectionNumber(value), unit)));
+  read(eachSceneTimingEnglish, (value, unit) => group(null, seconds(englishInteger(value), unit)));
+  read(singleTiming, (number, position, value, unit) => {
+    const scene = number ? sectionNumber(number) : /^(?:开场|首场)$/u.test(position) ? 1 : 'last';
+    register(scene, seconds(sectionNumber(value), unit));
+  });
+  read(singleTimingEnglish, (number, position, value, unit) => {
+    const scene = number
+      ? Number(number)
+      : ordinalEnglish.indexOf(position.toLowerCase()) + 1 || 'last';
+    register(scene, seconds(englishInteger(value), unit));
+  });
+  unresolved ||= individuallyTimed.test(remaining) || individuallyTimedEnglish.test(remaining);
+  return { each, count, byScene, unresolved };
+}
+
+function readSceneTiming(text: string): SceneTiming {
+  const fragments = new Map<number | null, string[]>();
+  let episode: number | null = null;
+  let start = 0;
+  function record(end: number) {
+    const existing = fragments.get(episode);
+    const fragment = text.slice(start, end);
+    if (existing) existing.push(fragment);
+    else fragments.set(episode, [fragment]);
+  }
+  // A numbered episode scopes the following scene assignments until the next episode label.
+  for (const match of text.matchAll(timingEpisode)) {
+    record(match.index);
+    episode = match[1] ? sectionNumber(match[1]) : Number(match[2]);
+    start = match.index + match[0].length;
+  }
+  record(text.length);
+  let unresolved = false;
+  const episodes = new Map<number | null, EpisodeSceneTiming>();
+  for (const [episode, parts] of fragments) {
+    const timing = readEpisodeSceneTiming(parts.join('\n'));
+    unresolved ||= timing.unresolved;
+    if (timing.each === null && timing.byScene.size === 0) continue;
+    if (
+      episode !== null &&
+      (!Number.isSafeInteger(episode) || episode < 1 || episode > MAX_DRAMA_EPISODE_NUMBER)
+    )
+      unresolved = true;
+    else episodes.set(episode, timing);
+  }
+  return { episodes, unresolved };
 }
 
 export function readDialogueTurn(
@@ -386,8 +445,7 @@ export function readDialogueTurn(
       explicitDuration &&
       !clockRange.test(text) &&
       !sceneTiming.unresolved &&
-      sceneTiming.each === null &&
-      sceneTiming.byNumber.size === 0,
+      sceneTiming.episodes.size === 0,
     sceneEstimates:
       /(?:分场|各场|每场|场次).{0,18}(?:秒|时长|用时|时间码)|(?:标注|标明|写出|注明).{0,18}(?:各场|每场|分场|场次)|(?:scene durations|duration (?:for|of) each scene|timecode for each scene)/iu.test(
         text,
@@ -616,18 +674,20 @@ function timecodeDurations(
 function sceneTimingMatches(
   numbers: readonly number[],
   durations: readonly number[],
-  required: SceneTiming,
+  requirements: readonly EpisodeSceneTiming[],
   target: number | null,
 ) {
-  if (
-    required.unresolved ||
-    (required.count !== null && required.count !== numbers.length) ||
-    (required.each !== null && durations.some((duration) => duration !== required.each)) ||
-    (target !== null && durations.reduce((sum, duration) => sum + duration, 0) !== target)
-  )
+  if (target !== null && durations.reduce((sum, duration) => sum + duration, 0) !== target)
     return false;
-  return [...required.byNumber].every(
-    ([number, seconds]) => durations[numbers.indexOf(number)] === seconds,
+  return requirements.every(
+    ({ count, each, byScene }) =>
+      (count === null || count === numbers.length) &&
+      (each === null || durations.every((duration) => duration === each)) &&
+      [...byScene].every(
+        ([position, seconds]) =>
+          (position === 'last' ? durations.at(-1) : durations[numbers.indexOf(position)]) ===
+          seconds,
+      ),
   );
 }
 
@@ -653,10 +713,21 @@ export function prepareDialogueDelivery(
   if (!['draft', 'rewrite', 'append'].includes(turn.scope.kind)) return { text };
   const target = turn.settings.episodeDurationSeconds;
   const timing = turn.sceneTiming;
-  const explicitlyTimed = timing.unresolved || timing.each !== null || timing.byNumber.size > 0;
+  const episodes = sections(text, '集');
+  const deliveredEpisodes = new Set(episodes.map(({ number }) => number));
+  if (
+    timing.unresolved ||
+    [...timing.episodes.keys()].some(
+      (episode) => episode !== null && !deliveredEpisodes.has(episode),
+    )
+  )
+    return { draftIssue: 'SCENE_DURATION_MISMATCH' };
   const originalEpisodeSeconds: number[] = [];
   const edits: { start: number; end: number; seconds: number }[] = [];
-  for (const episode of sections(text, '集')) {
+  for (const episode of episodes) {
+    const requirements = [timing.episodes.get(null), timing.episodes.get(episode.number)].filter(
+      (timing) => timing !== undefined,
+    );
     const rawBody = text.slice(episode.bodyStart, episode.end);
     const source = rawBody.trimStart();
     const offset = episode.bodyStart + rawBody.length - source.length;
@@ -670,7 +741,7 @@ export function prepareDialogueDelivery(
         }))
     )
       return { draftIssue: 'NARRATION_FORMAT_INVALID' };
-    if (target === null && !explicitlyTimed) continue;
+    if (target === null && !requirements.length) continue;
     const estimates = scenes.map(({ start, bodyStart }) =>
       sceneSeconds(source.slice(start, bodyStart), offset + start),
     );
@@ -690,7 +761,7 @@ export function prepareDialogueDelivery(
         !sceneTimingMatches(
           scenes.map(({ number }) => number),
           durations,
-          timing,
+          requirements,
           target,
         )
       )
@@ -699,7 +770,7 @@ export function prepareDialogueDelivery(
     }
     if (
       !turn.sceneEstimates &&
-      !explicitlyTimed &&
+      !requirements.length &&
       estimates.every((estimate) => estimate === null)
     )
       continue;
@@ -712,7 +783,7 @@ export function prepareDialogueDelivery(
       sceneTimingMatches(
         scenes.map(({ number }) => number),
         values,
-        timing,
+        requirements,
         target,
       )
     )

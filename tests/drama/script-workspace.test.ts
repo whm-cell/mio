@@ -1903,6 +1903,8 @@ it('calibrates all AI scene estimates to the explicit total in the adopted manus
   for (const [constraint, delivered] of [
     ['三场各20秒。', [20, 20, 35]],
     ['第一场20秒，第二场20秒，第三场20秒。', [10, 20, 30]],
+    ['第一场20秒，最后一场30秒。', [20, 20, 20]],
+    ['第一场20秒，第二场至少15秒。', [20, 10, 30]],
     ['Three scenes, twenty seconds each.', [20, 20, 35]],
     ['Scene 1: twenty seconds. Scene 2: twenty seconds. Scene 3: twenty seconds.', [10, 20, 30]],
     ['第一场固定20秒，其他场次按剧情安排。', [20, 20, 35]],
@@ -1938,6 +1940,57 @@ it('calibrates all AI scene estimates to the explicit total in the adopted manus
   });
   expect(await json(await call(path))).toMatchObject({ text, revision: 4 });
 }, 20000);
+
+it.each([
+  {
+    constraint: '第1集第一场20秒、第二场40秒；第2集第一场35秒、第二场25秒。',
+    first: [20, 40],
+    incorrect: [20, 40],
+    correct: [35, 25],
+  },
+  {
+    constraint: '第一场20秒，最后一场30秒。',
+    first: [20, 10, 30],
+    incorrect: [20, 20, 20],
+    correct: [20, 10, 30],
+  },
+])('checks scene estimates for $constraint', async ({ constraint, first, incorrect, correct }) => {
+  const p = await project('');
+  const path = base(p.id) + '/script';
+  const { conversationId } = await json<{ conversationId: string }>(
+    await call(path + '/dialogue', { modelRef: chat.modelRef }),
+    201,
+  );
+  const episode = (number: number, durations: number[]) =>
+    '## 第' +
+    number +
+    '集：回家\n\n' +
+    durations
+      .map(
+        (seconds, index) => '### 第' + (index + 1) + '场：线索（' + seconds + '秒）\n小青回到家。',
+      )
+      .join('\n\n');
+  const prompt = '【目标集数：2集；单集时长：60秒】\n请写两集短剧。' + constraint;
+  const before = { revision: 3 };
+  const rejected = await completedDialogue(
+    path,
+    conversationId,
+    before,
+    prompt,
+    episode(1, first) + '\n\n' + episode(2, incorrect),
+  );
+  expect(rejected).toMatchObject({
+    applied: false,
+    draftIssue: 'SCENE_DURATION_MISMATCH',
+    text: '',
+    ...before,
+  });
+  const text = episode(1, first) + '\n\n' + episode(2, correct);
+  const saved = await completedDialogue(path, conversationId, before, prompt, text);
+  expect(saved).toMatchObject({ applied: true, text, revision: 4 });
+  expect(saved).not.toHaveProperty('estimateAdjustment');
+  expect(await json(await call(path))).toMatchObject({ text, revision: 4 });
+});
 
 it('accepts a complete one-minute single episode and restores its targets across a fresh script read and confirmation', async () => {
   const p = await project('');

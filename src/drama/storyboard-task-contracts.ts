@@ -65,8 +65,12 @@ export interface StoryboardTaskPersistence {
     client: PoolClient,
     ownerId: string,
     episodeId: string,
-    options?: { readonly readOnly?: boolean },
+    options?: { readonly readOnly?: boolean; readonly includeShots?: boolean },
   ): Promise<StoryboardTaskSnapshot | null>;
+  generationParameters(
+    client: PoolClient,
+    setId: string,
+  ): Promise<readonly ExistingShotParameters[]>;
   createVersion(
     client: PoolClient,
     ownerId: string,
@@ -86,8 +90,8 @@ export interface StoryboardTaskPersistence {
 export type StoryboardTaskSubject = Pick<SubjectRow, 'id' | 'kind' | 'name'> &
   Partial<
     Pick<SubjectRow, 'description' | 'attributes' | 'displayPrompt' | 'constraint' | 'revision'>
-  >;
-type ExistingShotParameters = Pick<
+  > & { readonly inEpisode?: boolean };
+export type ExistingShotParameters = Pick<
   ShotFields,
   | 'shotNumber'
   | 'description'

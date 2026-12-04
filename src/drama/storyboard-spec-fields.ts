@@ -107,6 +107,17 @@ export function subjectTable(subjects: readonly StoryboardTaskSubject[]) {
   return result.value;
 }
 
+export function subjectNames(subject: StoryboardTaskSubject) {
+  return [
+    subject.name,
+    ...Object.entries(subject.attributes ?? {})
+      .filter(([key]) => ['别名', 'alias', 'aliases'].includes(key.toLowerCase()))
+      .flatMap(([, value]) => value.split(/[、，,；;|\n]/u)),
+  ]
+    .map((name) => name.normalize('NFKC').toLowerCase().trim())
+    .filter(Boolean);
+}
+
 export function encodeShotText(text: string, refs: RefTable<string>): string {
   return text.replace(STORED_MENTION, (_mention, id: string) => {
     const code = refs.encode(id.toLowerCase());

@@ -169,10 +169,10 @@ export const workbookSpec: StructuredPromptSpec<
 };
 
 export function planWorkbookPrompts(
-  context: StoryboardPromptContext,
+  context: Omit<StoryboardWorkbookPlan, 'workbookChunks'>,
   rows: readonly StoryboardWorkbookRow[],
   snapshot: FrozenChat,
-): StoryboardWorkbookPlan['workbookChunks'] {
+): StoryboardWorkbookPlan {
   const fits = promptBudget(snapshot);
   const chunks: (readonly StoryboardWorkbookRow[])[] = [];
   function add(rows: readonly StoryboardWorkbookRow[]): void {
@@ -192,7 +192,7 @@ export function planWorkbookPrompts(
   }
   for (let index = 0; index < rows.length; index += MAX_ROWS_PER_CHUNK)
     add(rows.slice(index, index + MAX_ROWS_PER_CHUNK));
-  return chunks;
+  return { ...context, workbookChunks: chunks };
 }
 
 const frame = { 全景: 'wide shot', 中景: 'medium shot', 近景: 'medium close-up', 特写: 'close-up' };

@@ -21,7 +21,7 @@ import {
   writeShotFields,
 } from './storyboard-persistence.ts';
 import type { ShotIdentity } from './storyboard-references.ts';
-import type { StoryboardTaskChange } from './storyboard-task-contracts.ts';
+import type { ExistingShotParameters, StoryboardTaskChange } from './storyboard-task-contracts.ts';
 import { syncCreationForm } from './storyboard-references.ts';
 import { syncDramaReferences } from './references.ts';
 
@@ -61,7 +61,7 @@ export class StoryboardStore {
     client: PoolClient,
     ownerId: string,
     episodeId: string,
-    options?: { readonly readOnly?: boolean },
+    options?: { readonly readOnly?: boolean; readonly includeShots?: boolean },
   ) {
     const episode = await this.db.findEpisode(client, ownerId, episodeId, !options?.readOnly);
     if (episode === undefined) return null;
@@ -71,8 +71,24 @@ export class StoryboardStore {
       episode,
       project,
       current:
-        current === null ? null : { ...current, shots: await this.listShots(client, current.id) },
+        current === null
+          ? null
+          : {
+              ...current,
+              shots:
+                options?.includeShots === false ? [] : await this.listShots(client, current.id),
+            },
     };
+  }
+
+  async generationParameters(client: PoolClient, setId: string) {
+    const { rows } = await client.query<ExistingShotParameters>(
+      `SELECT shot_number AS "shotNumber",description,framing,camera_motion AS "cameraMotion",
+        angle,composition,duration_seconds AS "durationSeconds"
+        FROM mio_drama_shots WHERE set_id=$1 ORDER BY sort_order`,
+      [setId],
+    );
+    return rows;
   }
 
   async findShot(client: Query, ownerId: string, id: string): Promise<ShotRow> {

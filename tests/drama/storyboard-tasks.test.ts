@@ -436,6 +436,62 @@ it('returns HTTP 409 on known lost refs and replays the same failed request with
   expect(await board(episode.id)).toEqual(initial);
 });
 
+it('keeps relevant subject facts and the closed dictionary when unrelated facts exceed the director budget', async () => {
+  const { projectId, episode } = await projectEpisode('门打开，眼前的人伸手接过铜戒。');
+  const relevant = await addSubject(projectId, 'character', '01守门人', {
+    description: '本集守门士官',
+    attributes: { 服饰: '蓝衣袖口绣银纹' },
+    displayPrompt: '左侧眉尾留一处伤痕',
+  });
+  await f.pool.query(
+    'INSERT INTO mio_drama_episode_subjects(owner_id,project_id,episode_id,subject_id) VALUES($1,$2,$3,$4)',
+    [f.owner.userId, projectId, episode.id, relevant.id],
+  );
+  const background = '他集不可见独家' + '另一个地点的拍摄设定。'.repeat(80);
+  for (let index = 0; index < 18; index++) {
+    await addSubject(projectId, 'character', '99他集人物' + index, {
+      description: background,
+      attributes: { 外观: background },
+      displayPrompt: background,
+    });
+  }
+  const start = f.modelRequests.length;
+  const first = await createBoard(
+    projectId,
+    episode.id,
+    modelShot({
+      description: '@[R01]从门后入画。' + descriptionDetail,
+    }),
+  );
+  const initial = JSON.stringify(f.modelRequests[start]!.body);
+  expect(initial).toContain('蓝衣袖口绣银纹');
+  expect(initial).toContain('左侧眉尾留一处伤痕');
+  expect(initial).toContain('99他集人物17');
+  expect(initial).not.toContain('他集不可见独家');
+  expect(first.shots[0]!.subjectIds).toEqual([relevant.id]);
+
+  f.respond(rework({ mode: 'execute', changes: [{ ref: 'S01', changes: { framing: '特写' } }] }));
+  const submitted = await admittedRework(
+    await callTask(episode.id, 'rework', {
+      requestId: randomUUID(),
+      baseSetRevision: first.set.revision,
+      mode: 'execute',
+      targetShotIds: [first.shots[0]!.id],
+      instruction: '只将第1镜改为特写',
+    }),
+  );
+  expect(await task(projectId, submitted.id)).toMatchObject({ state: 'succeeded' });
+  const local = JSON.stringify(f.modelRequests[start + 1]!.body);
+  expect(local).toContain('蓝衣袖口绣银纹');
+  expect(local).toContain('99他集人物17');
+  expect(local).not.toContain('他集不可见独家');
+  expect((await board(episode.id)).shots[0]).toMatchObject({
+    framing: '特写',
+    subjectIds: [relevant.id],
+  });
+  expect(f.modelRequests).toHaveLength(start + 2);
+});
+
 const workbookMime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 const workbookAnswer = (
   shots: readonly { sourceKey: string; imagePrompt: string; videoPrompt: string }[],

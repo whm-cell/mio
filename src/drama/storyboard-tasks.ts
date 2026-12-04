@@ -6,9 +6,9 @@ import { DramaError } from './contracts.ts';
 import type { ProjectRow } from './contracts.ts';
 import { assertProjectActive, checkRevision } from './database.ts';
 import type { FrozenChat } from './script-contracts.ts';
-import { planStoryboardGeneration, planStoryboardRework } from './storyboard-plan.ts';
+import { planStoryboardGeneration, planStoryboardRework, promptBudget } from './storyboard-plan.ts';
 import { checkSetRevision } from './storyboard-persistence.ts';
-import { freezeTaskShot, shotSubjectMentions } from './storyboard-spec-fields.ts';
+import { freezeTaskShot, shotSubjectMentions, subjectNames } from './storyboard-spec-fields.ts';
 import { storyboardGenerateSpec, storyboardReworkSpec } from './storyboard-spec.ts';
 import {
   findStoryboardWorkbook,
@@ -18,6 +18,7 @@ import type { ReadStoryboardWorkbook } from './storyboard-workbook-source.ts';
 import { planWorkbookPrompts, workbookTemplateVersion } from './storyboard-workbook-spec.ts';
 import { STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST } from './storyboard-task-contracts.ts';
 import type {
+  ExistingShotParameters,
   GenerateStoryboardInput,
   ReworkStoryboardInput,
   StoryboardGeneratePlan,
@@ -66,15 +67,38 @@ function checkRequiredSubjects(
     throw new DramaError(HTTP_STATUS.CONFLICT, STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST);
 }
 
+function scopedFacts(
+  subjects: readonly StoryboardTaskSubject[],
+  material: string,
+  required: ReadonlySet<string>,
+  includeEpisode: boolean,
+): readonly StoryboardTaskSubject[] {
+  const source = material.normalize('NFKC').toLowerCase();
+  return subjects.map((subject) => {
+    const { id, kind, name, revision, inEpisode } = subject;
+    if (
+      required.has(id) ||
+      (includeEpisode && inEpisode) ||
+      source.includes(`@[${id}]`) ||
+      subjectNames(subject).some((alias) => source.includes(alias))
+    )
+      return subject;
+    // Keep the closed R dictionary and admission revision even when dropping unrelated facts.
+    return { id, kind, name, ...(revision === undefined ? {} : { revision }) };
+  });
+}
+
 function planTask(
   base: StoryboardTaskPlanBase,
   loaded: StoryboardTaskSnapshot,
   input: GenerateStoryboardInput | ReworkStoryboardInput,
   snapshot: FrozenChat,
+  existingShots: readonly ExistingShotParameters[] | undefined,
 ): {
   plan: StoryboardGeneratePlan | StoryboardReworkPlan;
   requiredSubjects: ReadonlySet<string> | undefined;
 } {
+  const fits = promptBudget(snapshot);
   if ('mode' in input) {
     const selection = targetShots(loaded.current, input);
     const requiredSubjects =
@@ -82,42 +106,48 @@ function planTask(
         ? new Set(selection.shots.flatMap((shot) => [...shotSubjectMentions(shot)]))
         : undefined;
     if (requiredSubjects !== undefined) checkRequiredSubjects(base.subjects, requiredSubjects);
-    const context = { ...base, mode: input.mode, ...selection };
+    const rich = { ...base, mode: input.mode, ...selection };
+    const subjects = fits(storyboardReworkSpec().buildInput({ ...rich, partial: false }))
+      ? base.subjects
+      : scopedFacts(
+          base.subjects,
+          base.instruction + '\n' + JSON.stringify(selection.shots),
+          new Set(
+            selection.shots.flatMap(({ subjectIds, dialogues }) => [
+              ...subjectIds,
+              ...dialogues.flatMap(({ subjectId }) => (subjectId === undefined ? [] : [subjectId])),
+            ]),
+          ),
+          input.targetShotIds === undefined,
+        );
+    const context = { ...rich, subjects };
     return {
       plan: { ...context, chunkEnds: planStoryboardRework(context, snapshot) },
       requiredSubjects,
     };
   }
-  const context = {
+  const rich = {
     ...base,
-    ...(loaded.current === null
-      ? {}
-      : {
-          existingShots: loaded.current.shots.map(
-            ({
-              shotNumber,
-              description,
-              framing,
-              cameraMotion,
-              angle,
-              composition,
-              durationSeconds,
-            }) => ({
-              shotNumber,
-              description,
-              framing,
-              cameraMotion,
-              angle,
-              composition,
-              durationSeconds,
-            }),
-          ),
-        }),
+    ...(existingShots === undefined ? {} : { existingShots }),
   };
+  const text = loaded.episode.text;
+  const subjects = fits(storyboardGenerateSpec().buildInput({ ...rich, text }))
+    ? base.subjects
+    : scopedFacts(
+        base.subjects,
+        [
+          text,
+          base.instruction,
+          ...(existingShots ?? []).map(({ description }) => description),
+        ].join('\n'),
+        new Set(),
+        true,
+      );
+  const context = { ...rich, subjects };
   return {
     plan: {
       ...context,
-      chunks: planStoryboardGeneration({ ...context, text: loaded.episode.text }, snapshot),
+      chunks: planStoryboardGeneration({ ...context, text }, snapshot),
     },
     requiredSubjects: undefined,
   };
@@ -191,6 +221,7 @@ export class StoryboardTaskStore {
       if (response !== undefined) return { response };
       const loaded = await this.storyboards.taskSnapshot(client, ownerId, episodeId, {
         readOnly: true,
+        includeShots: rework || workbook,
       });
       if (loaded === null) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'EPISODE_NOT_FOUND');
       const { episode, project, current } = loaded;
@@ -205,16 +236,23 @@ export class StoryboardTaskStore {
         : undefined;
       const { rows: subjects } = await client.query<StoryboardTaskSubject>(
         `SELECT id,kind,name,revision,description,attributes,display_prompt AS "displayPrompt",
-          constraint_text AS "constraint" ${subjectScope}`,
-        [ownerId, project.id],
+          constraint_text AS "constraint", EXISTS (
+            SELECT 1 FROM mio_drama_episode_subjects es
+            WHERE es.episode_id=$3 AND es.subject_id=mio_drama_subjects.id
+          ) AS "inEpisode" ${subjectScope}`,
+        [ownerId, project.id, episodeId],
       );
       const style = await db.styleSnapshot(client, ownerId, project.visualStyle);
       if (style === undefined) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STYLE_NOT_FOUND');
-      return { loaded, subjects, style, workbookSource };
+      const existingShots =
+        current !== null && !rework && !workbook
+          ? await this.storyboards.generationParameters(client, current.id)
+          : undefined;
+      return { loaded, subjects, style, workbookSource, existingShots };
     });
     if (source.response !== undefined) return source.response;
 
-    const { loaded, subjects, style, workbookSource } = source;
+    const { loaded, subjects, style, workbookSource, existingShots } = source;
     const { episode, project, current } = loaded;
     if (workbookSource !== undefined && readWorkbook === undefined)
       throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
@@ -255,12 +293,21 @@ export class StoryboardTaskStore {
       requiredSubjects: ReadonlySet<string> | undefined;
     } =
       workbookRows === undefined
-        ? planTask(base, loaded, input, snapshot)
+        ? planTask(base, loaded, input, snapshot, existingShots)
         : {
-            plan: {
-              ...base,
-              workbookChunks: planWorkbookPrompts(base, workbookRows.rows, snapshot),
-            },
+            plan: planWorkbookPrompts(
+              {
+                ...base,
+                subjects: scopedFacts(
+                  subjects,
+                  '',
+                  new Set(workbookRows.rows.flatMap(({ shot }) => shot.subjectIds)),
+                  false,
+                ),
+              },
+              workbookRows.rows,
+              snapshot,
+            ),
             requiredSubjects: undefined,
           };
     const templateVersion =
@@ -376,7 +423,9 @@ export class StoryboardTaskStore {
       let revision: number | null = null;
       let result = output;
       if (state === 'succeeded' && output !== null) {
-        const loaded = await this.storyboards.taskSnapshot(client, task.ownerId, task.itemId);
+        const loaded = await this.storyboards.taskSnapshot(client, task.ownerId, task.itemId, {
+          includeShots: 'changes' in output,
+        });
         if (!sameSource(task, loaded) || !(await refsStillInProject(client, task, output))) {
           finalState = 'conflicted';
           finalError = 'REVISION_CONFLICT';

@@ -5,7 +5,7 @@ import { DramaError } from './contracts.ts';
 import { IMPORT_MAX_BYTES, parseStoryboardWorkbook } from './imports/index.ts';
 import type { WorkbookShot } from './imports/index.ts';
 import type { ShotRow } from './storyboard-contracts.ts';
-import { freezeTaskShot } from './storyboard-spec-fields.ts';
+import { freezeTaskShot, subjectNames } from './storyboard-spec-fields.ts';
 import type {
   StoryboardTaskSnapshot,
   StoryboardTaskSubject,
@@ -130,15 +130,9 @@ export async function readStoryboardWorkbookRows(
   const matches = matchWorkbookRows(sheets, loaded.current!.shots);
   const known = new Set(subjects.map(({ id }) => id));
   const names = subjects.map((subject) => ({
-    ...subject,
-    names: [
-      subject.name,
-      ...Object.entries(subject.attributes ?? {})
-        .filter(([key]) => ['别名', 'alias', 'aliases'].includes(key.toLowerCase()))
-        .flatMap(([, value]) => value.split(/[、，,；;|\n]/u)),
-    ]
-      .map(normalizedName)
-      .filter(Boolean),
+    id: subject.id,
+    kind: subject.kind,
+    names: subjectNames(subject),
   }));
   const characters = new Map<string, string | null>();
   for (const { kind, id, names: aliases } of names) {

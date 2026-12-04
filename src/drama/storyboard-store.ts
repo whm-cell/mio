@@ -27,9 +27,10 @@ import { syncDramaReferences } from './references.ts';
 
 export const shotCandidateColumns = `id,shot_id AS "shotId",asset_id AS "assetId",
   media_type AS "mediaType",source,display_prompt AS "displayPrompt",task_id AS "taskId",output_index AS "outputIndex"`;
-export const shotAudioColumns = `id,shot_id AS "shotId",asset_id AS "assetId",task_id AS "taskId",
-  output_index AS "outputIndex",dialogue_index AS "dialogueIndex",voice_ref AS "voiceRef",
-  transcript,duration_ms AS "durationMs",speed,dialogue_speed AS "dialogueSpeed"`;
+export const shotAudioColumns = `clip.id,clip.shot_id AS "shotId",clip.asset_id AS "assetId",
+  clip.task_id AS "taskId",clip.output_index AS "outputIndex",clip.dialogue_index AS "dialogueIndex",
+  clip.voice_ref AS "voiceRef",clip.transcript,clip.duration_ms AS "durationMs",clip.speed,
+  clip.dialogue_speed AS "dialogueSpeed"`;
 
 type Query = Pick<PoolClient, 'query'>;
 
@@ -172,8 +173,10 @@ export class StoryboardStore {
     const assets = new Map(candidates.map(({ id, assetId }) => [id, assetId]));
     const clips = (
       await client.query<ShotAudioClipRow>(
-        `SELECT ${shotAudioColumns} FROM mio_drama_shot_audio_clips
-        WHERE shot_id=ANY($1::uuid[]) ORDER BY shot_id,dialogue_index,id`,
+        `SELECT ${shotAudioColumns} FROM mio_drama_shot_audio_clips clip
+        LEFT JOIN mio_drama_tasks t ON t.id=clip.task_id AND t.owner_id=clip.owner_id
+        WHERE clip.shot_id=ANY($1::uuid[])
+        ORDER BY clip.shot_id,clip.dialogue_index,t.created_at DESC NULLS LAST,clip.id DESC`,
         [shots.map(({ id }) => id)],
       )
     ).rows;

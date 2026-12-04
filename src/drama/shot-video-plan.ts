@@ -266,12 +266,12 @@ function requestForShot(
   const full =
     mode === 'full' ? fullReferences(shot, selected, route, dialogues, clips, voices) : undefined;
   const inputs: SceneInputs = full?.inputs ?? sceneInputs(mode, shot, selected);
-  const override = input.promptOverride?.trim() || shot.creationForm.videoPromptOverride?.trim();
+  const frameMode = mode === 'first_frame' || mode === 'last_frame' || mode === 'start_end';
+  const override =
+    input.promptOverride?.trim() || (!frameMode && shot.creationForm.videoPromptOverride?.trim());
   const displayPrompt =
     override ||
-    (mode === 'first_frame' || mode === 'last_frame' || mode === 'start_end'
-      ? (shot.creationForm.videoFramePrompt ?? shot.videoPrompt)
-      : shot.videoPrompt);
+    (frameMode ? (shot.creationForm.videoFramePrompt ?? shot.videoPrompt) : shot.videoPrompt);
   const named = new Set(inputs.subjects?.map(({ name }) => name));
   const mentions = (text: string) =>
     text.replace(/@\[([^\]]+)\]/g, (original, id: string) => {

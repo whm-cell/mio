@@ -695,6 +695,76 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
     expect(submit.mock.calls.slice(3).map(([, , command]) => command.parameters?.speed)).toEqual([
       1.6, 1.6,
     ]);
+    const refreshed = await s.store.findShot(f.pool, owner, saved.id);
+    const newer = await s.media.createAudios(
+      owner,
+      { shotId: saved.id },
+      {
+        requestId: randomUUID(),
+        baseRevision: refreshed.revision,
+        modelRef,
+        parameters: { speed: 1.8 },
+      },
+    );
+    await vi.waitFor(
+      async () => {
+        await deliver();
+        await round.call(runner);
+        expect((await task(newer.id)).state).toBe('succeeded');
+      },
+      { timeout: 7000 },
+    );
+    // Put the latest UUID last in lexical order to isolate task chronology from the old random order.
+    await f.pool.query(
+      `UPDATE mio_drama_shot_audio_clips SET id=CASE WHEN task_id=$1 THEN $3::uuid ELSE $4::uuid END
+       WHERE task_id IN($1,$2) AND dialogue_index=0`,
+      [
+        newer.id,
+        overridden.id,
+        'ffffffff-ffff-4fff-8fff-fffffffffff0',
+        '00000000-0000-4000-8000-000000000001',
+      ],
+    );
+    const response = await f.api(
+      `/api/v1/drama-episodes/${s.episode.id}/storyboard`,
+      undefined,
+      f.other.cookie,
+    );
+    expect(response.status).toBe(200);
+    const board = (await response.json()) as Awaited<ReturnType<StoryboardStore['get']>>;
+    const matching = board.shots[0]!.audioClips.filter(({ dialogueIndex }) => dialogueIndex === 0);
+    expect(matching).toMatchObject([
+      {
+        taskId: newer.id,
+        voiceRef: explicit,
+        transcript: '往前走。',
+        dialogueSpeed: 1.25,
+        speed: 1.8,
+      },
+      {
+        taskId: overridden.id,
+        voiceRef: explicit,
+        transcript: '往前走。',
+        dialogueSpeed: 1.25,
+        speed: 1.6,
+      },
+    ]);
+    const resolved = await f.api(
+      '/api/v1/assets/resolve',
+      {
+        dramaProjectId: p.id,
+        assetIds: matching.map(({ assetId }) => assetId),
+      },
+      f.other.cookie,
+    );
+    expect(resolved.status).toBe(200);
+    expect(await resolved.json()).toMatchObject({
+      assets: matching.map(({ assetId }) => ({
+        assetId,
+        available: true,
+        originalUrl: expect.stringContaining(assetId),
+      })),
+    });
   } finally {
     await jobs.close();
   }

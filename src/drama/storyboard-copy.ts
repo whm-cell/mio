@@ -47,8 +47,8 @@ export async function copiedShotMedia(
   ).rows;
   const clips = (
     await client.query<ShotAudioClipRow>(
-      `SELECT ${shotAudioColumns} FROM mio_drama_shot_audio_clips
-      WHERE shot_id=ANY($1::uuid[]) ORDER BY shot_id,dialogue_index,id`,
+      `SELECT ${shotAudioColumns} FROM mio_drama_shot_audio_clips clip
+      WHERE clip.shot_id=ANY($1::uuid[]) ORDER BY clip.shot_id,clip.dialogue_index,clip.id`,
       [shots.map(({ id }) => id)],
     )
   ).rows;

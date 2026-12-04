@@ -741,7 +741,7 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 输入：分集路径，无查询参数。
 
-成功：200 `{set,shots}`，分镜按 sortOrder 排序。尚无版本时为 `{set:null,shots:[]}`。
+成功：200 `{set,shots}`，分镜按 sortOrder 排序。配音按对白行返回，同一行内按生成任务时间由新到旧。尚无版本时为 `{set:null,shots:[]}`。
 
 错误：404 EPISODE_NOT_FOUND。
 
@@ -1035,7 +1035,7 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 身份：active 项目当前分镜所有者。
 
-输入：`{requestId,baseRevision,modelRef,expectedCapabilitiesVersion,parameters,promptOverride?}`。baseRevision 对应镜头。parameters 至少含 mode，支持 `text_to_video | first_frame | last_frame | start_end | reference_subjects | full`，以及 `ratio,resolution,durationSeconds,generateAudio,audioType,audioSetting,watermark,offPeak` 的可选标量。durationSeconds 若传入须为 4–15 整数秒，可选参数另依所选能力版本校验。非空的本次 `promptOverride` 优先，其次为已保存 `creationForm.videoPromptOverride`，总词用作正文并继续携带实际引用及台词要求。无总词时，普通模式取 `videoPrompt`，帧模式取 `creationForm.videoFramePrompt`。帧词为 null 时沿用 `videoPrompt`，显式空串和原先已存空串保持空帧词，实际首尾帧继续提交。
+输入：`{requestId,baseRevision,modelRef,expectedCapabilitiesVersion,parameters,promptOverride?}`。baseRevision 对应镜头。parameters 至少含 mode，支持 `text_to_video | first_frame | last_frame | start_end | reference_subjects | full`，以及 `ratio,resolution,durationSeconds,generateAudio,audioType,audioSetting,watermark,offPeak` 的可选标量。durationSeconds 若传入须为 4–15 整数秒，可选参数另依所选能力版本校验。非空的本次 `promptOverride` 优先，总词用作正文并继续携带实际引用及台词要求。首帧、尾帧或首尾帧模式使用独立的 `creationForm.videoFramePrompt`，为 null 时沿用 `videoPrompt`，显式空串和原先已存空串保持空帧词。其它模式优先已保存的 `creationForm.videoPromptOverride`，未设置时使用 `videoPrompt`。
 
 成功：202 Task，action 为 shot_video。output 按目标镜头给出 `{shotId,jobId,status,candidateIds,errorCode}`，原生生成成功且业务版本未变时写入视频候选。
 

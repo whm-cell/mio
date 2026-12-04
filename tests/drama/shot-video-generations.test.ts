@@ -251,14 +251,14 @@ it('freezes frame prompt unset or explicitly empty and keeps manual image and vi
       .toBuffer();
     const frame = await f.uploadOriginal('首帧.png', 'image/png', png, v.owner);
     const { episode, set, shots } = await scene(v, async () =>
-      [null, '', '自定义首帧词', '将首帧运动交给手工总词'].map((videoFramePrompt, index) =>
+      [null, '', '自定义首帧词', '首帧动态保持独立'].map((videoFramePrompt, index) =>
         shotFields(index + 1, {
           videoPrompt: '普通动态词' + index,
           creationForm: {
             ...emptyCreationForm,
             firstFrameAssetId: frame,
             videoFramePrompt,
-            ...(index === 3
+            ...(index !== 2
               ? { imagePromptOverride: '仅生图词', videoPromptOverride: '保存的视频总词' }
               : {}),
           },
@@ -287,10 +287,13 @@ it('freezes frame prompt unset or explicitly empty and keeps manual image and vi
     const actualPrompts = () =>
       v.submissions.map(({ content }) => (content as { text: string }[])[0]!.text);
     expect(actualPrompts()[0]).toContain('普通动态词0');
+    expect(actualPrompts()[0]).not.toContain('保存的视频总词');
     expect(actualPrompts()[1]).not.toContain('普通动态词1');
+    expect(actualPrompts()[1]).not.toContain('保存的视频总词');
     expect(actualPrompts()[2]).toContain('自定义首帧词');
     expect(actualPrompts()[2]).not.toContain('普通动态词2');
-    expect(actualPrompts()[3]).toBe('保存的视频总词');
+    expect(actualPrompts()[3]).toContain('首帧动态保持独立');
+    expect(actualPrompts()[3]).not.toContain('保存的视频总词');
 
     const changed = await f.dramaStore.storyboards.findShot(f.pool, v.actor.userId, shots[3]!.id);
     await generate(shotPath(changed.id), {
@@ -300,6 +303,14 @@ it('freezes frame prompt unset or explicitly empty and keeps manual image and vi
       promptOverride: '本次的视频总词',
     });
     expect(actualPrompts().at(-1)).toBe('本次的视频总词');
+    const current = await f.dramaStore.storyboards.findShot(f.pool, v.actor.userId, changed.id);
+    await generate(shotPath(current.id), {
+      ...input,
+      requestId: randomUUID(),
+      baseRevision: current.revision,
+      parameters: { mode: 'text_to_video', durationSeconds: 4 },
+    });
+    expect(actualPrompts().at(-1)).toBe('保存的视频总词');
   } finally {
     await v.close();
   }

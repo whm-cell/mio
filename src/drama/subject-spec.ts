@@ -187,6 +187,7 @@ function extractionProof(
       .roster!.known.filter(({ kind }) => kind === row.kind)
       .flatMap(({ name, aliases }) => [name, ...aliases]),
     ...input.roster!.reviewed.filter(({ kind }) => kind === row.kind).map(({ name }) => name),
+    ...input.roster!.listed.filter(({ kind }) => kind === row.kind).map(({ name }) => name),
   ];
   if (
     !Array.isArray(item.evidence) ||

@@ -1008,6 +1008,33 @@ it('keeps complete names distinct, leaves a shared alias unresolved, and rejects
   ]);
 });
 
+it('uses complete manually listed names for omissions and model evidence', () => {
+  const names = ['张三', '张三丰'];
+  const source = {
+    text: '张三丰走进山门。',
+    context: '',
+    styleProfile: '',
+    subject: null,
+    episodes: [{ id: randomUUID(), label: '第一集' }],
+    roster: {
+      known: [],
+      reviewed: [],
+      listed: names.map((name) => ({ kind: 'character' as const, name })),
+    },
+  };
+  const spec = subjectSpec('subject_extract', undefined, true);
+  expect.soft(completeReviewedSubjects([], source).map(({ name }) => name)).toEqual(['张三丰']);
+  expect(
+    names.map(
+      (name) =>
+        spec.parseAndValidate(
+          JSON.stringify({ subjects: [proved(extracted(name), source.text)] }),
+          source,
+        ).ok,
+    ),
+  ).toEqual([false, true]);
+});
+
 it('keeps aliases with a unique owner when episode contributions merge', () => {
   const row = (name: string, aliases: string[]) => ({
     ...extracted(name),

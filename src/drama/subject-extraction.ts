@@ -195,7 +195,7 @@ export function completeReviewedSubjects(
   const seen = new Set(rows.map((row) => groupOf(row)!));
   const episodeId = source.episodes[0]!.id;
   const additions: ExtractedSubject[] = [];
-  const completeNames = [
+  const existingNames = [
     ...source.roster.known.flatMap(({ name, aliases }) => [name, ...aliases]),
     ...source.roster.reviewed.map(({ name }) => name),
     ...rows.flatMap(({ name, aliases }) => [name, ...(aliases ?? [])]),
@@ -203,6 +203,10 @@ export function completeReviewedSubjects(
   for (const { kind, name } of source.roster.listed) {
     const group = groupOf({ kind, name });
     if (group && seen.has(group)) continue;
+    const completeNames = [
+      ...existingNames,
+      ...source.roster.listed.filter((entry) => entry.kind === kind).map((entry) => entry.name),
+    ];
     const quote = proofNames(source, kind, name).find(
       (label) => subjectMentionIndex(source.text, label, completeNames) >= 0,
     );

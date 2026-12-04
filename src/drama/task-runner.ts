@@ -5,7 +5,7 @@ import { executeDramaPrompt } from './prompt-execution.ts';
 import type { TaskRow } from './script-contracts.ts';
 import { withDramaTaskLock } from './media-task-lock.ts';
 import { makeScriptProgressWriter } from './script-progress.ts';
-import { executeScriptTask } from './script-task-runner.ts';
+import { executeFormalEpisodeScript, executeScriptTask } from './script-task-runner.ts';
 import { structureFitsBudget } from './structure-limits.ts';
 import type { DramaTaskStore } from './tasks.ts';
 import type { ClaimedTask, DramaProviders } from './tasks.ts';
@@ -65,8 +65,27 @@ export class DramaTaskRunner {
     try {
       apiKey = this.providers.openAccountSnapshot(task.ownerId, task.credential);
     } catch {
-      await this.store.settle(client, task, 'failed', null, 'PROVIDER_CREDENTIAL_UNAVAILABLE');
-      return;
+      if (task.action === 'episode_script_generate')
+        return this.store.settleEpisodeScript(
+          client,
+          task,
+          'failed',
+          null,
+          'PROVIDER_CREDENTIAL_UNAVAILABLE',
+        );
+      return this.store.settle(client, task, 'failed', null, 'PROVIDER_CREDENTIAL_UNAVAILABLE');
+    }
+    if (task.action === 'episode_script_generate') {
+      const result = await executeFormalEpisodeScript(
+        task,
+        { ...task.snapshot, apiKey },
+        this.runtime,
+        (observation) => this.store.observe(client, task, observation),
+      ).catch(() => ({ state: 'unknown', error: 'EXECUTION_INTERRUPTED' }) as const);
+      if (result.state === 'pending') return this.store.requeueUnstarted(client, task);
+      return result.state === 'succeeded'
+        ? this.store.settleEpisodeScript(client, task, 'succeeded', result.text, null)
+        : this.store.settleEpisodeScript(client, task, result.state, null, result.error);
     }
     const result = await executeScriptTask(
       task,

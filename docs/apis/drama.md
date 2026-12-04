@@ -245,11 +245,11 @@ ScriptStructure 使用 `mio.drama.structure.v1`，包含 `schema`、`scriptDesig
 - `subjects` 最多 54 项，每项包含 `kind`（`character | scene | prop`）、`name`、`displayRole` 和 `description`。主体名称非空且最多 300 UTF-8 字节，描述最多 16 KiB。非角色的 `displayRole` 为空。
 - `items` 为 1–200 个有序条目，每项包含稳定的 UUIDv4 `itemId`、`title`、`keyPlotPoints`、`characters`、`scenes`、`props`、`cliffhanger`、`summary`、`text`。标题非空且最多 100 字，摘要最多 3000 字，单集正文最多 256 KiB UTF-8。模型生成恰好两条 4–10 字要点、15–40 字且以句号结尾的钩子，以及仅引用冻结蓝图同类名称的主体数组。生成时 `summary` 为两条要点用顿号连接，手工摘要可独立编辑。
 
-`Task={id,projectId,requestId,baseRevision,action,itemId,state,modelRef,templateVersion,output,observations,errorCode,settledRevision}`。action 涵盖 `script_confirm | script_resplit | episode_regenerate | script_blueprint_refresh | subject_extract | subject_fields | subject_image | subject_edit | storyboard_generate | storyboard_rework | shot_image | shot_image_edit | shot_audio | shot_video | shot_frame | shot_video_trim`；state 为 `pending | running | succeeded | failed | conflicted | unknown`。不返回入模上下文、路由快照或凭证；数据库仅保留加密凭证信封和去除 apiKey 的路由快照。observations 是现有 PromptRuntime 的出站观测摘要，不包含正文/思考/私有提示词。
+`Task={id,projectId,requestId,baseRevision,action,itemId,state,modelRef,templateVersion,output,observations,errorCode,settledRevision}`。action 涵盖 `script_confirm | script_resplit | episode_regenerate | script_blueprint_refresh | episode_script_generate | subject_extract | subject_fields | subject_image | subject_edit | storyboard_generate | storyboard_rework | shot_image | shot_image_edit | shot_audio | shot_video | shot_frame | shot_video_trim`；state 为 `pending | running | succeeded | failed | conflicted | unknown`。不返回入模上下文、路由快照或凭证；数据库仅保留加密凭证信封和去除 apiKey 的路由快照。observations 是现有 PromptRuntime 的出站观测摘要，不包含正文/思考/私有提示词。
 
 结构化任务受理时冻结输入、所选 `modelRef`、去除密钥的 `ChatRuntimeSnapshot` 和 `templateVersion`。剧本任务使用 `drama.script_confirm@v1`、`drama.script_resplit@v1`、`drama.episode_regenerate@v1`、`drama.script_blueprint_refresh@v1`。主体和分镜任务沿用各自的模板、出站预算和分块规则。
 
-剧本确认依次提取蓝图、生成全量大纲、为每集生成正文。冻结蓝图前用完整原稿查漏角色，新增角色需有包含名字的原文证据，已提取的蓝图成员继续保留。失败或未知的审计沿同一任务结算。确认沿用当前有效设定，自动集数由模型按剧情拆集。按集号验证连续大纲，以固定上限 4 并发执行每集正文。每集请求复用相同系统提示、已解析的项目风格、冻结蓝图和完整原稿，末条请求包含本集大纲及上一集的摘要与集尾停点。完稿后优先按标题复用已有条目 ID，其余按顺序复用可用 ID。模型须有 `contextWindow`，缺失为 409 MODEL_CONTEXT_WINDOW_REQUIRED。出站前核对原文及修复预算。确认的完整原文超出所选窗口时，受理前冻结覆盖全稿的片段，逐片提取事实与名册，再据全部片段确定蓝图和分集。连续的原有分集标题在目标集数匹配且未指示重写时原样采用，所属正文按原文保留。其他长稿按模型给出的连续片段范围分集，结算前核对没有跳过或重叠，原文逐字保留。重新分集的当前正文超预算时复用分片与连续覆盖模式，使用现行已修改的分集正文，沿用冻结蓝图，并按新目标分集。放不下最小片段与修复预算时受理返回 409 MODEL_CONTEXT_BUDGET_INSUFFICIENT。
+剧本确认依次提取蓝图、生成全量大纲、为每集生成正文。冻结蓝图前用完整原稿查漏角色，新增角色需有包含名字的原文证据，已提取的蓝图成员继续保留。失败或未知的审计沿同一任务结算。确认沿用当前有效设定，自动集数由模型按剧情拆集。按集号验证连续大纲，以固定上限 4 并发执行每集正文。每集请求复用相同系统提示、已解析的项目风格、冻结蓝图和完整原稿，末条请求包含本集大纲及上一集的摘要与集尾停点。完稿后优先按标题复用已有条目 ID，其余按顺序复用可用 ID。模型须有 `contextWindow`，缺失为 409 MODEL_CONTEXT_WINDOW_REQUIRED。出站前核对原文及修复预算。确认的完整原文超出所选窗口时，受理前冻结覆盖全稿的片段，逐片提取事实与名册，再据全部片段确定蓝图和分集。连续的原有分集标题在目标集数匹配且未指示重写时原样采用，所属正文按原文保留，首个标题前的原文也收入第一集。其他长稿按模型给出的连续片段范围分集，结算前核对没有跳过或重叠，原文逐字保留。重新分集的当前正文超预算时复用分片与连续覆盖模式，使用现行已修改的分集正文，沿用冻结蓝图，并按新目标分集。放不下最小片段与修复预算时受理返回 409 MODEL_CONTEXT_BUDGET_INSUFFICIENT。
 
 执行沿用无会话 PromptRuntime、`maxRetries=0` 和每次结构化调用的一次校验修复预算。输出截断不修复，出站未知不重发。蓝图或大纲无法完成时结束任务。有任何一集确定失败时停止启动新集，等已启动的集保存观测及成功的逐集正文，以 `SCRIPT_DAG_EPISODES_INCOMPLETE` 结算 failed，部分结果保留在任务内。仅存在不确定出站时结算 unknown。意外执行异常优先交由 worker 按 unknown/EXECUTION_INTERRUPTED 结算。
 
@@ -458,6 +458,16 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 错误：任务不存在、不属于本人或此项目为 404 DRAMA_TASK_NOT_FOUND；其余见共同约定。
 
 副作用：只读，不刷新供应商目录或重发 unknown 任务。
+
+## POST /api/v1/drama-episodes/{episodeId}/script/generations
+
+身份：active 项目所有者，指定正式分集当前正文为空。
+
+输入：{requestId,baseRevision,modelRef,instruction?,episodeDurationSeconds?}。baseRevision 使用正式分集 revision。相同请求 ID 和参数回放原任务。
+
+成功：202 Task，action 为 episode_script_generate。worker 使用冻结的项目名、解析风格、创作模式、画幅、语言、集标题、摘要和本轮要求。成功结算更新本集正文，draft 推进到 scripted。用既有项目任务 GET 查结果或重新读取分集。生成期间正式集或项目修订变化时结算 conflicted，保留候选正文。
+
+错误：非空正式集 409 EPISODE_SCRIPT_EXISTS；所有权、版本、准入、预算及未知出站沿现行任务协议。
 
 ## POST /api/v1/drama-projects/{id}/tasks/{taskId}/episode-recovery
 

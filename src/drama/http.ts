@@ -1380,6 +1380,7 @@ type Kind =
   | 'episodes'
   | 'episode'
   | 'script'
+  | 'episode-script-generation'
   | 'styles'
   | 'style'
   | 'operation'
@@ -1562,6 +1563,9 @@ function route(path: string): Route | undefined {
     if (Object.hasOwn(kinds, key)) return { ...kinds[key]!, id };
     return;
   }
+  const episodeScript = path.match(/^\/api\/v1\/drama-episodes\/([^/]+)\/script\/generations$/u);
+  if (episodeScript?.[1] && isUuidV4(episodeScript[1]))
+    return { kind: 'episode-script-generation', id: episodeScript[1], methods: ['POST'] };
   const subjects = path.match(
     /^\/api\/v1\/(drama-projects|drama-episodes)\/([^/]+)\/(subjects|subject-generations|script\/extract-subjects)$/,
   );
@@ -1865,6 +1869,15 @@ async function dispatch(
       return service.run((store) => store.scripts.restore(ownerId, id, restoreInput(body)));
     case 'task':
       return service.run((store) => store.tasks.get(ownerId, id, selected.childId!));
+    case 'episode-script-generation':
+      keys(body, [
+        'requestId',
+        'baseRevision',
+        'modelRef',
+        'episodeDurationSeconds',
+        'instruction',
+      ]);
+      return service.generateEpisodeScript(actor, id, taskInput(body));
     case 'episode-recovery':
       keys(body, ['requestId', 'baseRevision']);
       return service.recoverScriptEpisodes(ownerId, id, selected.childId!, revisionInput(body));
@@ -1975,6 +1988,7 @@ export function createDramaHandler(
           'resplit',
           'blueprint-refresh',
           'episode-recovery',
+          'episode-script-generation',
           'regenerate',
           'subject-extract',
           'subject-fields',

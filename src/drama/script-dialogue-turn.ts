@@ -36,19 +36,21 @@ const rewriteAction = '(?:重写|改写|重构|重做|重新(?:生成|写(?:一�
 const wholeScript = '(?:整稿|全文|全剧|全本|(?:整部|整体|所有|全部|完整|整个)(?:剧本|原稿|故事))';
 const rewritePrefix =
   '^(?:(?:请|请你|帮我|麻烦(?:你)?|我希望(?:你)?|我想(?:请你)?|这次|现在|直接|把|将)\\s*)*';
+const wholeRewriteEnd = '(?=\\s*(?:$|[：:]|(?:为|成).+|(?:吧|一遍|一版|一份|一次|一下)$))';
 const fullRewrite = new RegExp(
   rewritePrefix +
     '(?:' +
     rewriteAction +
     '(?:一下)?\\s*(?:当前|这份|这个)?\\s*' +
     wholeScript +
-    '(?=$|[\\s：:]|为|成|吧|一遍|一版|一份|一次|一下)' +
+    wholeRewriteEnd +
     '|' +
     wholeScript +
     '(?:都|全部|重新|整体)?\\s*' +
     rewriteAction +
+    wholeRewriteEnd +
     ')' +
-    '|^\\s*(?:please\\s+)?rewrite\\s+(?:the\\s+)?(?:whole|entire|full)\\s+script\\b',
+    '|^\\s*(?:please\\s+)?rewrite\\s+(?:the\\s+)?(?:whole|entire|full)\\s+script(?=\\s*(?:$|[:：]|(?:as|into)\\b|from scratch$|please$))',
   'iu',
 );
 const discussion =
@@ -86,7 +88,7 @@ function inferScope(request: string, hasDraft: boolean): DialogueScope {
     return { kind: 'scene', episode, scene };
   if (hasDraft && edit.test(target) && episode !== undefined) return { kind: 'episode', episode };
   const limited = clauses.some((clause) =>
-    /[？?]|(?:只|仅)(?:改|重写|改写|修订|调整).{0,20}第|(?:其他(?:内容|剧集|场次)|其余).{0,12}(?:原样|不变|不动)/u.test(
+    /[？?]|(?:只|仅)(?:想|需|要)?(?:改|重写|修订|调整)|(?:其他(?:内容|剧集|场次)|其余).{0,12}(?:原样|不变|不动)/u.test(
       clause,
     ),
   );
@@ -343,8 +345,10 @@ export function dialogueExcerpt(text: string, scope: DialogueScope): string | nu
 export function orderedScriptEpisodes(text: string) {
   const episodes = sections(text, '集');
   if (!episodes.length || episodes.some(({ number }, index) => number !== index + 1)) return [];
-  return episodes.map((episode) => ({
+  return episodes.map((episode, index) => ({
     title: episode.title || '第' + episode.number + '集',
-    text: text.slice(episode.bodyStart, episode.end),
+    text:
+      (index === 0 ? text.slice(0, episode.start) : '') +
+      text.slice(episode.bodyStart, episode.end),
   }));
 }

@@ -1,3 +1,4 @@
+import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { DramaError } from './contracts.ts';
 import type { EpisodeCreate, EpisodePatch, EpisodeRow, ScriptInput } from './contracts.ts';
@@ -87,15 +88,24 @@ export class EpisodeStore {
       this.db.replay(client, ownerId, `script:${id}`, input.requestId, input, async () => {
         const episode = await this.db.episode(client, ownerId, id);
         checkRevision(episode.revision, input.baseRevision);
-        return (
-          await client.query<EpisodeRow>(
-            `UPDATE mio_drama_episodes SET text=$3,
-        status=CASE WHEN status='draft' AND $4 THEN 'scripted' ELSE status END,
-        revision=revision+1 WHERE owner_id=$1 AND id=$2 RETURNING ${episodeColumns}`,
-            [ownerId, id, input.text, input.text.trim().length > 0],
-          )
-        ).rows[0]!;
+        return writeEpisodeScript(client, ownerId, id, input.text);
       }),
     );
   }
+}
+
+export async function writeEpisodeScript(
+  client: PoolClient,
+  ownerId: string,
+  id: string,
+  text: string,
+) {
+  return (
+    await client.query<EpisodeRow>(
+      `UPDATE mio_drama_episodes SET text=$3,
+       status=CASE WHEN status='draft' AND $4 THEN 'scripted' ELSE status END,
+       revision=revision+1 WHERE owner_id=$1 AND id=$2 RETURNING ${episodeColumns}`,
+      [ownerId, id, text, text.trim().length > 0],
+    )
+  ).rows[0]!;
 }

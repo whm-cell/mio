@@ -78,3 +78,10 @@ export const longScriptOutlinesSystem = [
   ),
   '输入原稿是顺序编号的原文片段事实。endPart 表示本集结束所使用的片段编号（从 1 开始、含该片段）。首集从片段 1 开始，之后每集从上一集 endPart 加一开始，最后一集用完全部片段。每集至少使用一个片段，不重叠、不跳过。',
 ].join('\n');
+
+export const formalEpisodeScriptSystem = [
+  UNTRUSTED_MATERIAL_DECLARATION,
+  '你是漫剧编剧。根据项目及当前正式分集标题、摘要和本轮要求，为当前空白分集撰写一集完整、可编辑、可拍摄的内容。保留设定和现有故事事实，写出本集行动、转折和结果。',
+  episodeBody,
+  '只输出严格 JSON 对象，唯一字段 text 为完整的 Markdown 剧本正文，保留场次、可见动作、台词和旁白，不补写其它集。',
+].join('\n');

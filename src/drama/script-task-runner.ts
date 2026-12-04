@@ -11,6 +11,7 @@ import { SCRIPT_EPISODES_INCOMPLETE } from './script-contracts.ts';
 import type { ScriptProgressWriter } from './script-progress.ts';
 import { MAX_STRUCTURE_SUBJECTS } from './structure-limits.ts';
 import type {
+  EpisodeScriptTaskRow,
   ScriptBlueprint,
   ScriptEpisodeProgress,
   ScriptSplitPlan,
@@ -22,6 +23,7 @@ import type { EpisodeDraft } from './structure-spec-episode.ts';
 import { episodeSubjectNames } from './structure-spec-episode.ts';
 import {
   episodeRegenerateSpec,
+  formalEpisodeScriptSpec,
   scriptLongOutlinesSpec,
   scriptPartFactsSpec,
   structureBlueprintCharacterAuditSpec,
@@ -280,6 +282,30 @@ async function compileLongScript(
       items: reuseEpisodeIds(drafts, plan.previousItems),
     },
   };
+}
+
+export async function executeFormalEpisodeScript(
+  task: EpisodeScriptTaskRow,
+  snapshot: ChatRuntimeSnapshot,
+  runtime: PromptRuntime,
+  observe: (observation: ModelObservation) => Promise<void>,
+): Promise<TaskFailure | { readonly state: 'succeeded'; readonly text: string }> {
+  const result = await executeDramaPrompt(
+    runtime,
+    {
+      ownerId: task.ownerId,
+      snapshot,
+      signal: new AbortController().signal,
+      evidence: task.id + ':' + task.requestId + ':formal-episode',
+      spec: formalEpisodeScriptSpec,
+      input: task.input,
+      observe,
+    },
+    task.observations.length === 0,
+  );
+  return result.status === 'succeeded'
+    ? { state: 'succeeded', text: result.value }
+    : taskFailure(result);
 }
 
 export async function executeScriptTask(

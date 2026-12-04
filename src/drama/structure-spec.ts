@@ -3,6 +3,7 @@ import type { ParseResult, PromptInput, StructuredPromptSpec } from '../prompts/
 import { formatDataBlock } from '../prompts/envelope.ts';
 import {
   episodeRegenerateSystem,
+  formalEpisodeScriptSystem,
   longScriptOutlinesSystem,
   scriptPartFactsSystem,
   scriptBlueprintCharacterAuditSystem,
@@ -11,6 +12,7 @@ import {
   scriptOutlinesSystem,
 } from './prompts/script-templates.ts';
 import type {
+  EpisodeScriptGenerationPlan,
   ScriptBlueprint,
   ScriptPromptSource,
   StructureItem,
@@ -21,7 +23,8 @@ import {
   parseBlueprintCharacterAudit,
   parseScriptPartFacts,
 } from './structure-spec-blueprint.ts';
-import { exactFields, invalidStructure } from './structure-spec-fields.ts';
+import { MAX_EPISODE_TEXT_BYTES } from './structure-limits.ts';
+import { exactFields, invalidStructure, modelText } from './structure-spec-fields.ts';
 import { parseEpisodeDraft, parseOutlines } from './structure-spec-episode.ts';
 import type {
   EpisodeDraft,
@@ -252,4 +255,28 @@ export const scriptLongOutlinesSpec = scriptSpec(
     ].join('\n'),
   }),
   parseLongOutlines,
+);
+
+export const formalEpisodeScriptSpec = scriptSpec<EpisodeScriptGenerationPlan, string>(
+  'drama.episode_script_generate@v1',
+  0.65,
+  (input) => ({
+    system: formalEpisodeScriptSystem,
+    sharedContext: formatDataBlock('project', input.project),
+    prompt: [
+      formatDataBlock('episode', JSON.stringify(input.episode)),
+      formatDataBlock('instruction', input.instruction),
+    ].join('\n'),
+  }),
+  (raw) => {
+    const output = extractStrictJson(raw);
+    if (!output.ok) return output;
+    if (
+      !exactFields(output.value, ['text']) ||
+      !modelText(output.value.text, MAX_EPISODE_TEXT_BYTES) ||
+      !output.value.text.trim()
+    )
+      return invalidStructure(['text'], '请输出可直接编辑的完整分集正文。');
+    return { ok: true, value: output.value.text };
+  },
 );

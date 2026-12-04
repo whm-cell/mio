@@ -105,7 +105,7 @@ ALTER TABLE mio_drama_script_revisions ADD COLUMN IF NOT EXISTS dialogue_setting
 CREATE TABLE IF NOT EXISTS mio_drama_tasks (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(), owner_id text NOT NULL, project_id uuid NOT NULL,
   request_id uuid NOT NULL, base_revision integer NOT NULL CHECK(base_revision>0),
-  action text NOT NULL CHECK(action IN ('script_confirm','script_resplit','episode_regenerate','script_blueprint_refresh')),
+  action text NOT NULL CHECK(action IN ('script_confirm','script_resplit','episode_regenerate','script_blueprint_refresh','episode_script_generate')),
   item_id uuid, state text NOT NULL DEFAULT 'pending'
     CHECK(state IN ('pending','running','succeeded','failed','conflicted','unknown')),
   model_ref text NOT NULL, template_version text NOT NULL, snapshot jsonb NOT NULL,

@@ -109,6 +109,24 @@ export class ScriptWorkspace {
     return rows[0] ?? null;
   }
 
+  async effectiveStructure(
+    client: PoolClient,
+    ownerId: string,
+    projectId: string,
+    current: ScriptStructure,
+  ) {
+    const source = (await this.dialogueStructure(client, ownerId, projectId, null))?.data;
+    return source
+      ? {
+          ...current,
+          items: current.items.map((item, index) => {
+            const text = source.items[index]?.text;
+            return text == null || text === item.text ? item : { ...item, text };
+          }),
+        }
+      : current;
+  }
+
   async requireStructure(
     client: Pick<PoolClient, 'query'>,
     projectId: string,

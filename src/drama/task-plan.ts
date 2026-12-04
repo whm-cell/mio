@@ -6,6 +6,7 @@ import type { ProjectRow } from './contracts.ts';
 import type { StyleSnapshot } from './database.ts';
 import type {
   EpisodeRegeneratePlan,
+  EpisodeScriptGenerationPlan,
   FrozenChat,
   ScriptBlueprint,
   ScriptSplitPlan,
@@ -24,6 +25,7 @@ import {
 import { episodeSubjectNames } from './structure-spec-episode.ts';
 import {
   episodeRegenerateSpec,
+  formalEpisodeScriptSpec,
   scriptPartFactsSpec,
   structureBlueprintRefreshSpec,
   structureBlueprintSpec,
@@ -102,6 +104,30 @@ function currentScriptText(structure: ScriptStructure) {
     .join('\n\n');
 }
 
+export function scriptProjectContext(
+  project: ProjectRow,
+  style: StyleSnapshot,
+  episodeDurationSeconds: number | null,
+) {
+  return JSON.stringify({
+    name: project.name,
+    visualStyle: project.visualStyle,
+    styleName: style.name,
+    styleProfile: style.profile,
+    creationMode: project.creationMode,
+    aspectRatio: project.aspectRatio,
+    language: project.language,
+    episodeDurationSeconds,
+  });
+}
+
+export function requireFormalEpisodeScriptBudget(
+  input: EpisodeScriptGenerationPlan,
+  snapshot: PromptBudget,
+) {
+  requirePromptFit(snapshot, formalEpisodeScriptSpec.buildInput(input));
+}
+
 /** Freeze source and episode identities at admission. */
 export function planStructure({
   action,
@@ -121,16 +147,7 @@ export function planStructure({
   readonly current: ScriptStructure | null;
 }): ScriptTaskPlan {
   const episodeDurationSeconds = request.episodeDurationSeconds ?? null;
-  const context = JSON.stringify({
-    name: project.name,
-    visualStyle: project.visualStyle,
-    styleName: style.name,
-    styleProfile: style.profile,
-    creationMode: project.creationMode,
-    aspectRatio: project.aspectRatio,
-    language: project.language,
-    episodeDurationSeconds,
-  });
+  const context = scriptProjectContext(project, style, episodeDurationSeconds);
   const instruction = request.instruction ?? '';
   if (action !== 'script_confirm' && current === null)
     throw new DramaError(

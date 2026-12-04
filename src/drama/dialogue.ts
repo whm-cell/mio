@@ -281,10 +281,13 @@ function applyStructure(
   const items = current.items.map((item, index) => {
     const replacement = next[index]!;
     const prior = episodes[index]!;
-    return replacement.text === dialogueEpisodeBody(prior.text ?? '').trim() &&
+    const effective = prior.text ?? item.text;
+    if (
+      replacement.text === dialogueEpisodeBody(effective).trim() &&
       replacement.title === prior.title
-      ? item
-      : { ...item, title: replacement.title || item.title, text: replacement.text };
+    )
+      return effective === item.text ? item : { ...item, text: effective };
+    return { ...item, title: replacement.title || item.title, text: replacement.text };
   });
   for (const episode of next.slice(items.length)) {
     items.push({

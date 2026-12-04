@@ -1,5 +1,5 @@
 import type { ChatRuntimeSnapshot, ModelObservation } from '../providers/contracts.ts';
-import type { WorkspaceRow } from './contracts.ts';
+import type { EpisodeRow, WorkspaceRow } from './contracts.ts';
 
 export const MAX_DRAMA_EPISODES = 200;
 export const MAX_DRAMA_EPISODE_NUMBER = 100_000;
@@ -209,6 +209,23 @@ export type ScriptTaskPlan =
   | { readonly action: 'episode_regenerate'; readonly input: EpisodeRegeneratePlan }
   | { readonly action: 'script_blueprint_refresh'; readonly input: ScriptBlueprintRefreshPlan };
 export type TaskRow = ScriptTaskRow & ScriptTaskPlan;
+export type EpisodeScriptGenerationInput = RevisionInput &
+  Pick<TaskInput, 'modelRef' | 'episodeDurationSeconds' | 'instruction'>;
+export interface EpisodeScriptGenerationPlan {
+  readonly project: string;
+  readonly projectRevision: number;
+  readonly episode: Pick<EpisodeRow, 'episodeNumber' | 'title' | 'summary'>;
+  readonly instruction: string;
+}
+export interface EpisodeScriptTaskRow extends Omit<
+  ScriptTaskRow,
+  'output' | 'itemId' | 'scriptCheckpoint'
+> {
+  readonly action: 'episode_script_generate';
+  readonly itemId: string;
+  readonly input: EpisodeScriptGenerationPlan;
+  readonly output: { readonly episodeId: string; readonly text: string } | null;
+}
 
 export interface ScriptRevision {
   readonly id: string;

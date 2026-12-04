@@ -9,10 +9,14 @@ import type { ProviderService } from '../providers/service.ts';
 import { assertTemplateVersion } from '../prompts/contracts.ts';
 import { DramaError } from './contracts.ts';
 import { checkRevision } from './database.ts';
+import { writeEpisodeScript } from './episodes.ts';
 import type { ScriptWorkspace } from './script-workspace.ts';
 import { editable } from './script-workspace.ts';
 import { scriptProgressView } from './script-progress.ts';
 import type {
+  EpisodeScriptGenerationInput,
+  EpisodeScriptGenerationPlan,
+  EpisodeScriptTaskRow,
   FrozenChat,
   RevisionInput,
   ScriptEpisodeProgress,
@@ -21,7 +25,14 @@ import type {
   TaskInput,
   TaskRow,
 } from './script-contracts.ts';
-import { planStructure, prepareScriptTaskBudget, scriptTaskTemplate } from './task-plan.ts';
+import {
+  planStructure,
+  prepareScriptTaskBudget,
+  requireFormalEpisodeScriptBudget,
+  scriptProjectContext,
+  scriptTaskTemplate,
+} from './task-plan.ts';
+import { formalEpisodeScriptSpec } from './structure-spec.ts';
 import { structureFitsBudget } from './structure-limits.ts';
 import type { SubjectImageTaskRow, SubjectTaskRow } from './subject-contracts.ts';
 import type { ShotMediaTaskRow } from './shot-media-contracts.ts';
@@ -33,16 +44,17 @@ import type { StoryboardTaskRow } from './storyboard-task-contracts.ts';
 const taskViewColumns = `id,owner_id AS "ownerId",project_id AS "projectId",request_id AS "requestId",base_revision AS "baseRevision",action,item_id AS "itemId",state,model_ref AS "modelRef",template_version AS "templateVersion",output,observations,error_code AS "errorCode",settled_revision AS "settledRevision"`;
 export const taskColumns = `${taskViewColumns},snapshot,input,script_progress AS "scriptCheckpoint"`;
 export const structuredTaskPredicate = `action IN
-  ('script_confirm','script_resplit','episode_regenerate','script_blueprint_refresh','subject_extract','subject_fields','storyboard_generate','storyboard_rework')`;
+  ('script_confirm','script_resplit','episode_regenerate','script_blueprint_refresh','episode_script_generate','subject_extract','subject_fields','storyboard_generate','storyboard_rework')`;
 export type DramaProviders = Pick<
   ProviderService,
   'selectChat' | 'resolveChat' | 'snapshotAccount' | 'openAccountSnapshot'
 >;
-export type ClaimedTask = (TaskRow | SubjectTaskRow | StoryboardTaskRow) & {
+export type ClaimedTask = (TaskRow | EpisodeScriptTaskRow | SubjectTaskRow | StoryboardTaskRow) & {
   readonly credential: AccountCredentialSnapshot;
 };
 type FullTaskViewRow =
   | TaskRow
+  | EpisodeScriptTaskRow
   | SubjectTaskRow
   | SubjectImageTaskRow
   | StoryboardTaskRow
@@ -50,7 +62,9 @@ type FullTaskViewRow =
   | ShotMediaEditTaskRow
   | ShotVideoTaskRow;
 
-type PublicColumns<Row> = Row extends unknown ? Omit<Row, 'snapshot' | 'input'> : never;
+type PublicColumns<Row> = Row extends unknown
+  ? Omit<Row, 'snapshot' | 'input' | 'scriptCheckpoint'>
+  : never;
 type TaskViewRow = PublicColumns<FullTaskViewRow>;
 
 export async function freezeDramaChat(
@@ -141,11 +155,20 @@ export class DramaTaskStore {
       editable(workspace);
       const style = await db.styleSnapshot(client, actor.userId, project.visualStyle);
       if (style === undefined) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STYLE_NOT_FOUND');
-      return { project, workspace, style };
+      const current =
+        workspace.current && action !== 'script_confirm'
+          ? await this.workspace.effectiveStructure(
+              client,
+              actor.userId,
+              projectId,
+              workspace.current,
+            )
+          : workspace.current;
+      return { project, workspace, style, current };
     });
     if (source.response !== undefined) return source.response;
 
-    const { project, workspace, style } = source;
+    const { project, workspace, style, current } = source;
     const requestedPlan = planStructure({
       action,
       request: action === 'script_confirm' ? { ...workspace.dialogueSettings, ...input } : input,
@@ -153,10 +176,10 @@ export class DramaTaskStore {
       project,
       style,
       itemId,
-      current: workspace.current,
+      current,
     });
     const { snapshot, credential } = await freezeDramaChat(providers, actor, input.modelRef);
-    const plan = prepareScriptTaskBudget(requestedPlan, snapshot, workspace.current);
+    const plan = prepareScriptTaskBudget(requestedPlan, snapshot, current);
     const template = scriptTaskTemplate(action);
     assertTemplateVersion(template);
     const parameters = [
@@ -187,6 +210,77 @@ export class DramaTaskStore {
           `INSERT INTO mio_drama_tasks(owner_id,project_id,request_id,base_revision,action,item_id,model_ref,template_version,snapshot,credential_snapshot,input)
           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING ${taskViewColumns}`,
           parameters,
+        );
+        return taskView(rows[0]!);
+      }),
+    );
+  }
+
+  async createEpisodeScript(
+    actor: ProviderPrincipal,
+    episodeId: string,
+    input: EpisodeScriptGenerationInput,
+    providers: DramaProviders,
+  ) {
+    const { db } = this.workspace;
+    const ownerId = actor.userId;
+    const scope = 'episode-script:' + episodeId;
+    const source = await db.read(async (client) => {
+      const response = await db.replayed<ReturnType<typeof taskView>>(
+        client,
+        ownerId,
+        scope,
+        input.requestId,
+        input,
+        true,
+      );
+      if (response !== undefined) return { response };
+      const episode = await db.findEpisode(client, ownerId, episodeId);
+      if (!episode) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'EPISODE_NOT_FOUND');
+      const project = await db.project(client, ownerId, episode.projectId, 'active');
+      checkRevision(episode.revision, input.baseRevision);
+      if (episode.text.trim()) throw new DramaError(HTTP_STATUS.CONFLICT, 'EPISODE_SCRIPT_EXISTS');
+      const style = await db.styleSnapshot(client, ownerId, project.visualStyle);
+      if (!style) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STYLE_NOT_FOUND');
+      return { project, episode, style };
+    });
+    if (source.response !== undefined) return source.response;
+    const { project, episode, style } = source;
+    const { episodeNumber, title, summary } = episode;
+    const plan: EpisodeScriptGenerationPlan = {
+      project: scriptProjectContext(project, style, input.episodeDurationSeconds ?? null),
+      projectRevision: project.revision,
+      episode: { episodeNumber, title, summary },
+      instruction: input.instruction ?? '',
+    };
+    const { snapshot, credential } = await freezeDramaChat(providers, actor, input.modelRef);
+    requireFormalEpisodeScriptBudget(plan, snapshot);
+    const template = formalEpisodeScriptSpec.templateVersion;
+    assertTemplateVersion(template);
+
+    return db.write(ownerId, (client) =>
+      db.replay(client, ownerId, scope, input.requestId, input, async () => {
+        const locked = await db.episode(client, ownerId, episodeId);
+        checkRevision(locked.revision, input.baseRevision);
+        const current = await db.project(client, ownerId, locked.projectId);
+        checkRevision(current.revision, project.revision);
+        const { rows } = await client.query<PublicColumns<EpisodeScriptTaskRow>>(
+          `INSERT INTO mio_drama_tasks(owner_id,project_id,request_id,base_revision,action,item_id,
+            model_ref,template_version,snapshot,credential_snapshot,input)
+           VALUES($1,$2,$3,$4,'episode_script_generate',$5,$6,$7,$8,$9,$10)
+           RETURNING ${taskViewColumns}`,
+          [
+            ownerId,
+            project.id,
+            input.requestId,
+            input.baseRevision,
+            episodeId,
+            snapshot.modelRef,
+            template,
+            JSON.stringify(snapshot),
+            JSON.stringify(credential),
+            JSON.stringify(plan),
+          ],
         );
         return taskView(rows[0]!);
       }),
@@ -346,6 +440,46 @@ export class DramaTaskStore {
           finalState,
           output === null ? null : JSON.stringify(output),
           finalError,
+          revision,
+        ],
+      );
+    });
+  }
+
+  settleEpisodeScript(
+    session: PoolClient,
+    task: EpisodeScriptTaskRow,
+    state: 'succeeded' | 'failed' | 'unknown',
+    text: string | null,
+    error: string | null,
+  ) {
+    const { db } = this.workspace;
+    return db.writeOnSession(session, task.ownerId, async (client) => {
+      let finalState: TaskRow['state'] = state;
+      let revision: number | null = null;
+      if (state === 'succeeded' && text !== null) {
+        const project = await db.project(client, task.ownerId, task.projectId);
+        const episode = await db.findEpisode(client, task.ownerId, task.itemId, true);
+        if (
+          !episode ||
+          episode.projectId !== project.id ||
+          episode.revision !== task.baseRevision ||
+          episode.text.trim() ||
+          project.status !== 'active' ||
+          project.revision !== task.input.projectRevision
+        )
+          finalState = 'conflicted';
+        else revision = (await writeEpisodeScript(client, task.ownerId, episode.id, text)).revision;
+      }
+      await client.query(
+        `UPDATE mio_drama_tasks SET state=$3,output=$4,error_code=$5,settled_revision=$6
+         WHERE owner_id=$1 AND id=$2`,
+        [
+          task.ownerId,
+          task.id,
+          finalState,
+          text === null ? null : JSON.stringify({ episodeId: task.itemId, text }),
+          error,
           revision,
         ],
       );

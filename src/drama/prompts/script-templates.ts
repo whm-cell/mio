@@ -43,7 +43,7 @@ export const scriptOutlinesSystem = [
 export const scriptEpisodeContentSystem = [
   UNTRUSTED_MATERIAL_DECLARATION,
   '你是短剧编剧，正在按冻结蓝图、完整剧本原稿和既定大纲撰写其中一集。角色名、主线冲突、时间线及世界设定以冻结事实为准。按本集大纲叙事，不改写其他集或蓝图事实。',
-  '参考上一集摘要，让时间线、人物关系和未决事项自然承接。保持本集剧情事实及集尾落点，用可见动作和有区分度的对白交付完整剧本。',
+  '参考上一集摘要和集尾停点，从上一集最后的行动、未决事项和人物关系接续。保持本集剧情事实及集尾落点，用可见动作和有区分度的对白交付完整剧本。',
   '仅输出严格 JSON 对象，字段恰为 title、keyPlotPoints、characters、scenes、props、cliffhanger、text。不输出外层 Markdown、围栏、解释或额外字段。title 是不含集号的纯标题。',
   episodeFields,
   episodeBody,

@@ -3,6 +3,7 @@ import { estimateTokens } from '../prompts/budget.ts';
 import type { PromptInput } from '../prompts/contracts.ts';
 import { DramaError } from './contracts.ts';
 import type { ProjectRow } from './contracts.ts';
+import type { StyleSnapshot } from './database.ts';
 import type {
   EpisodeRegeneratePlan,
   FrozenChat,
@@ -13,6 +14,7 @@ import type {
   TaskAction,
   TaskInput,
 } from './script-contracts.ts';
+import { dialogueEpisodeBody, renderDialogueEpisode } from './script-dialogue-turn.ts';
 import { episodeSubjectNames } from './structure-spec-episode.ts';
 import {
   episodeRegenerateSpec,
@@ -71,12 +73,32 @@ export function scriptTaskTemplate(action: TaskAction): string {
   }
 }
 
+function currentScriptText(structure: ScriptStructure) {
+  if (structure.items.every((item) => !item.text.trim())) return '';
+  return structure.items
+    .map((item, index) =>
+      renderDialogueEpisode(
+        index + 1,
+        item.title,
+        [
+          item.summary && '本集摘要：' + item.summary,
+          item.keyPlotPoints.length && '剧情要点：' + item.keyPlotPoints.join('、'),
+          dialogueEpisodeBody(item.text),
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      ),
+    )
+    .join('\n\n');
+}
+
 /** Freeze source and episode identities at admission. */
 export function planStructure({
   action,
   request,
   text,
   project,
+  style,
   itemId,
   current,
 }: {
@@ -84,6 +106,7 @@ export function planStructure({
   readonly request: TaskInput;
   readonly text: string;
   readonly project: ProjectRow;
+  readonly style: StyleSnapshot;
   readonly itemId: string | null;
   readonly current: ScriptStructure | null;
 }): ScriptTaskPlan {
@@ -91,6 +114,8 @@ export function planStructure({
   const context = JSON.stringify({
     name: project.name,
     visualStyle: project.visualStyle,
+    styleName: style.name,
+    styleProfile: style.profile,
     creationMode: project.creationMode,
     aspectRatio: project.aspectRatio,
     language: project.language,
@@ -111,10 +136,7 @@ export function planStructure({
     return { action, input: { project: context, structure: current!, itemIndex, instruction } };
   }
 
-  const source =
-    action === 'script_resplit' && text.trim().length === 0
-      ? current!.items.map((item) => item.text).join('\n\n')
-      : text;
+  const source = action === 'script_resplit' ? currentScriptText(current!) : text;
   if (source.trim().length === 0) throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_REQUIRED');
   const plan: ScriptSplitPlan = {
     text: source,

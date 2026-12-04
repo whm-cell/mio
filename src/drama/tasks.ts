@@ -136,16 +136,19 @@ export class DramaTaskStore {
       const workspace = await this.workspace.taskSource(client, projectId);
       checkRevision(workspace.revision, input.baseRevision);
       editable(workspace);
-      return { project, workspace };
+      const style = await db.styleSnapshot(client, actor.userId, project.visualStyle);
+      if (style === undefined) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STYLE_NOT_FOUND');
+      return { project, workspace, style };
     });
     if (source.response !== undefined) return source.response;
 
-    const { project, workspace } = source;
+    const { project, workspace, style } = source;
     const plan = planStructure({
       action,
       request: action === 'script_confirm' ? { ...workspace.dialogueSettings, ...input } : input,
       text: workspace.text,
       project,
+      style,
       itemId,
       current: workspace.current,
     });

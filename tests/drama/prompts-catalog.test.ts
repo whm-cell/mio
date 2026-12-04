@@ -110,12 +110,14 @@ it('builds four stage-specific systems with escaped inputs and a stable single-e
     subjectNames,
     outline: first!,
     previousSummary: '',
+    previousCliffhanger: '',
   });
   const continued = structureEpisodeContentSpec.buildInput({
     sharedContext,
     subjectNames,
     outline: second!,
     previousSummary: first!.summary,
+    previousCliffhanger: first!.cliffhanger,
   });
   const regenerate = episodeRegenerateSpec.buildInput({
     sharedContext,
@@ -149,6 +151,9 @@ it('builds four stage-specific systems with escaped inputs and a stable single-e
   expect(episode.sharedContext).toBe(continued.sharedContext);
   expect(episode.system).toBe(continued.system);
   expect(continued.prompt).toContain(formatDataBlock('previous_episode_summary', first!.summary));
+  expect(continued.prompt).toContain(
+    formatDataBlock('previous_episode_cliffhanger', first!.cliffhanger),
+  );
   expect(continued.prompt).not.toContain('<mio_material name="script">');
   expect(episode.system).not.toContain('美术风格：');
   expect(regenerate.system).toContain('只重写当前选中的一集');
@@ -251,6 +256,7 @@ it('enforces ordered all-episode outlines and validates each body against the fr
     subjectNames,
     outline: parsed.value[0]!,
     previousSummary: '',
+    previousCliffhanger: '',
   };
   const draft = episodeDraft(1);
   const body = (value: unknown) =>

@@ -190,7 +190,8 @@ export async function executeScriptTask(
     subjectNames,
     outline,
     // The preceding outline is already frozen, so all episode writes can proceed independently.
-    previousSummary: index === 0 ? '' : outlines.value[index - 1]!.summary,
+    previousSummary: outlines.value[index - 1]?.summary ?? '',
+    previousCliffhanger: outlines.value[index - 1]?.cliffhanger ?? '',
   }));
   const promptBudget = remainingScriptPromptTokens(snapshot, {
     system: scriptEpisodeContentSystem,

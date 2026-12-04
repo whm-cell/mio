@@ -124,6 +124,18 @@ it('runs confirm, ordered structure edits, publish/reopen, resplit/regenerate an
     409,
     'REVISION_CONFLICT',
   );
+  const artDirection = '低饱和靛蓝与手工铜版线条，人物边缘有粗纸纹理。';
+  const style = await json<{ id: string }>(
+    await call('/api/v1/visual-styles', {
+      requestId: randomUUID(),
+      name: '手工剧本风格',
+      profile: artDirection,
+    }),
+    201,
+  );
+  await json(
+    await call(base(p.id), { baseRevision: 1, visualStyle: 'custom:' + style.id }, 'PATCH'),
+  );
   const before = f.modelRequests.length;
   const structured = await confirm(p.id);
   expect(structured).toMatchObject({ stage: 'structured', revision: 3 });
@@ -131,6 +143,7 @@ it('runs confirm, ordered structure edits, publish/reopen, resplit/regenerate an
   expect(rawRequest.body).toMatchObject({ model: chat.modelId });
   expect(rawRequest.body).not.toHaveProperty('reasoning_effort');
   expect(rawRequest.body).not.toHaveProperty('tools');
+  expect(promptMessages(rawRequest.body)[1]).toContain(artDirection);
   const frozen = (
     await f.pool.query(
       'SELECT snapshot,credential_snapshot,input FROM mio_drama_tasks WHERE project_id=$1',
@@ -263,6 +276,11 @@ it('runs confirm, ordered structure edits, publish/reopen, resplit/regenerate an
   expect(promptMessages(f.modelRequests[resplitBefore]!.body).at(-1)).toContain(
     'episodeDurationSeconds: 60',
   );
+  const rescopedSource = promptMessages(f.modelRequests[resplitBefore]!.body)[1]!;
+  expect(rescopedSource).toContain('## 第2集：开端');
+  expect(rescopedSource).toContain('更新正文');
+  expect(rescopedSource).not.toContain(p.workspace.text);
+  expect(rescopedSource).toContain(artDirection);
   structure = await json<ActiveStructure>(await call(`${path}/structure`));
   const untouched = structure.data.items.slice(1);
   const regenerateBefore = f.modelRequests.length;
@@ -569,6 +587,7 @@ it('writes only the frozen 200 outlines with at most four active episodes and a 
   expect(bodies[0]![1]).toContain(p.workspace.text);
   const second = bodies.find((messages) => messages.at(-1)!.includes('"episodeNumber":2,'))!;
   expect(second.at(-1)).toContain('沿途查证、发现线索1');
+  expect(second.at(-1)).toContain(episodeOutlines(1).episodes[0]!.cliffhanger);
 }, 30_000);
 
 it('stops Stage 3 after a failed repair and leaves no partial structure', async () => {

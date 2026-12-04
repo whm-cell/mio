@@ -29,6 +29,7 @@ export interface StructureEpisodeContentInput {
   readonly subjectNames: SubjectNames;
   readonly outline: EpisodeOutline;
   readonly previousSummary: string;
+  readonly previousCliffhanger: string;
 }
 export interface EpisodeRegenerateInput {
   readonly sharedContext: string;
@@ -109,12 +110,13 @@ export const structureOutlinesSpec = scriptSpec<StructureOutlinesInput, readonly
 export const structureEpisodeContentSpec = scriptSpec<StructureEpisodeContentInput, EpisodeDraft>(
   'drama.script_episode_content@v1',
   0.35,
-  ({ sharedContext, outline, previousSummary }) => ({
+  ({ sharedContext, outline, previousSummary, previousCliffhanger }) => ({
     system: scriptEpisodeContentSystem,
     sharedContext,
     prompt: [
       formatDataBlock('episode_outline', JSON.stringify(outline)),
       formatDataBlock('previous_episode_summary', previousSummary),
+      formatDataBlock('previous_episode_cliffhanger', previousCliffhanger),
     ].join('\n'),
   }),
   (raw, input) => parseEpisodeDraft(raw, input.subjectNames),

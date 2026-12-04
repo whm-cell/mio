@@ -6,7 +6,7 @@ import type { Principal } from '../../src/conversations/contracts.ts';
 import { createConversationHandler } from '../../src/conversations/http.ts';
 import type { ConversationService } from '../../src/conversations/service.ts';
 import { createConversationService } from '../../src/conversations/service.ts';
-import { scriptDraftStream } from '../../src/conversations/script-draft.ts';
+import { scriptDraftStream, startScriptDraft } from '../../src/conversations/script-draft.ts';
 import type { ConversationStore } from '../../src/conversations/store.ts';
 import { ConversationError } from '../../src/conversations/contracts.ts';
 import type { ConversationEngine } from '../../src/conversations/contracts.ts';
@@ -132,7 +132,7 @@ it.each([0, 1])(
   },
 );
 
-it('removes only a control-marked outer fence from the manuscript stream', () => {
+it.each(['', '  '])('projects only recognized script controls with indent %j', (indent) => {
   const visible = (parts: readonly string[]) => {
     const emitted: string[] = [];
     const stream = scriptDraftStream((event) => {
@@ -145,17 +145,17 @@ it('removes only a control-marked outer fence from the manuscript stream', () =>
   const ticks = String.fromCharCode(96).repeat(3);
   const body =
     '## 第1集：回家\n' + ticks + 'txt\n一封信\n' + ticks + '\n### 第1场：门厅\n小宁找到信。\n';
-  expect(
-    visible([
-      ticks + 'mark',
-      'down\n<!-- mio-',
-      'draft:1 -->\n',
-      body,
-      '<!-- mio-draft-end -->\n' + ticks,
-    ]),
-  ).toBe(body);
-  const ordinary = ticks + 'md\n' + body + ticks;
+  const parts = [indent + '<!-- mio-', 'draft:1 -->\n', body, indent + '<!-- mio-draft-end -->\n'];
+  for (const reply of [parts, [ticks + 'mark', 'down\n', ...parts, ticks]]) {
+    expect(visible(reply)).toBe(body);
+    expect(startScriptDraft(reply.join(''), false)).toMatchObject({
+      text: body.trim(),
+      complete: true,
+    });
+  }
+  const ordinary = '  ' + ticks + 'md\n' + body + '  <!-- mio-draft-end -->\n' + ticks;
   expect(visible([ordinary.slice(0, 17), ordinary.slice(17)])).toBe(ordinary);
+  expect(startScriptDraft(ordinary, false)).toBeUndefined();
 });
 
 it('shares fresh checks for staggered streams and chooses a remaining member after the first exits', async () => {

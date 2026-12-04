@@ -35,8 +35,9 @@ export class ShotVideoRunner {
     if (videos === undefined) return;
     const { pool } = this.store.storyboard.db;
     const mediaReceiptChanged = this.media?.()
-      ? `EXISTS (SELECT 1 FROM mio_media_jobs m WHERE m.owner_id=t.owner_id
-          AND m.request_id=(t.input#>>'{edit,postprocessRequestId}')::uuid AND m.state<>'reconciling')`
+      ? `COALESCE((SELECT m.state<>'reconciling' FROM mio_media_jobs m WHERE m.owner_id=t.owner_id
+          AND m.request_id IN (j.request_id,(t.input#>>'{edit,postprocessRequestId}')::uuid)
+          ORDER BY (m.request_id=j.request_id) LIMIT 1),false)`
       : 'false';
     // The native producer limits each owner to five jobs. One lane handles a full episode
     // without treating its other shots as excess simultaneous admissions.
@@ -220,15 +221,18 @@ export class ShotVideoRunner {
         return true;
       }
       const media = this.media?.();
-      const final = edit?.source?.postprocess
-        ? media && (await finishShotVideoEdit(media, task.ownerId, edit, request.history, job))
-        : job;
+      const final =
+        edit && request.parameters.mode === 'video_ref'
+          ? media && (await finishShotVideoEdit(media, task.ownerId, edit, request, job))
+          : job;
       if (!final) {
         if (result.jobId !== job.id || result.status !== 'processing')
           await this.results.save(client, task, index, { ...next, status: 'processing' }, videos);
         return false;
       }
-      await this.results.finish(client, task, index, next, videos, final);
+      const publishHistory =
+        request.history.publish === false && final.outputs[0]?.assetId === registered[0]?.assetId;
+      await this.results.finish(client, task, index, next, videos, final, publishHistory);
     } catch (error) {
       if (task.input.edit && error instanceof HttpError && !outputUnavailable(error)) {
         if (retryableAdmission(error)) return false;

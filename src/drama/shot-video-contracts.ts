@@ -66,7 +66,7 @@ export interface ShotVideoEditPlan {
   readonly durations: readonly number[];
   readonly source?: {
     readonly durationSeconds: number;
-    readonly postprocess: 'audio.remux' | 'video.trim' | null;
+    readonly postprocess: 'audio.remux' | null;
   };
 }
 

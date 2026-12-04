@@ -1,9 +1,9 @@
 import type { ConversationEvent, ScriptDraftProgress } from './contracts.ts';
 
 const plan = /^<!-- mio-draft:([1-9]\d*) -->[ \t]*(?:\r?\n|$)/u;
-const end = /(?:^|\n)<!-- mio-draft-end -->\s*$/u;
+const end = /(?:^|\n)[^\S\r\n]*<!-- mio-draft-end -->\s*$/u;
 const fenceStart = /^(\u0060{3}|~{3})(?:markdown|md|text)?[ \t]*(?:\r?\n|$)/iu;
-const draftControl = /^(?:<!-- mio-draft:[1-9]\d* -->|<!-- mio-draft-end -->)[ \t\r]*$/u;
+const draftControl = /^(?:<!-- mio-draft:[1-9]\d* -->|<!-- mio-draft-end -->)$/u;
 
 function unwrapScriptFence(raw: string) {
   const source = raw.trim();
@@ -65,7 +65,7 @@ export function scriptDraftStream(emit: (event: ConversationEvent) => void, requ
         opening += line;
         return;
       }
-      const startsFence = fenceStart.exec(line);
+      const startsFence = fenceStart.exec(line.trimStart());
       if (!fence && startsFence) {
         fence = startsFence[1];
         opening += line;
@@ -88,7 +88,7 @@ export function scriptDraftStream(emit: (event: ConversationEvent) => void, requ
       visible(possibleClosing);
       possibleClosing = '';
     }
-    if (!marked || !draftControl.test(line.trimEnd())) visible(line);
+    if (!marked || !draftControl.test(line.trim())) visible(line);
   }
   return {
     emit(event: ConversationEvent) {
@@ -198,7 +198,7 @@ function scriptDraftBody(
 function visibleManuscript(text: string) {
   return text
     .split(/(?<=\n)/u)
-    .filter((line) => !draftControl.test(line.trimEnd()))
+    .filter((line) => !draftControl.test(line.trim()))
     .join('')
     .trim();
 }

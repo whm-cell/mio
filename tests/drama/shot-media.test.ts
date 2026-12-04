@@ -537,7 +537,13 @@ it('outpaints the selected shot candidate through its declared native image rout
   const { service, actor } = await providers(owner, [rawModel]);
   const declaration = findFixtureRoute(rawModel, 'image.generate');
   await service.importRoutes([declaration]);
-  const model = async () => (await service.catalog(actor, 'image')).items[0]!.modelRef;
+  const model = async () => {
+    const item = (await service.catalog(actor, 'image')).items.find(
+      ({ modelId }) => modelId === rawModel,
+    );
+    expect(item).toBeDefined();
+    return item!.modelRef;
+  };
   const geometry = { left: 16, top: 0, right: 32, bottom: 0 };
   const input = {
     requestId: randomUUID(),
@@ -580,7 +586,7 @@ it('outpaints the selected shot candidate through its declared native image rout
         );
         expect(state.status).toBe(200);
         const record = await state.json();
-        expect(record).toMatchObject({ id, state: result });
+        expect(record, JSON.stringify(record.output)).toMatchObject({ id, state: result });
         return record;
       },
       { timeout: 7000 },

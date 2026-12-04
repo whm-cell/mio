@@ -97,6 +97,7 @@ function timeline(p: Record<string, unknown>, count: number): void {
       [
         'inputIndex',
         'sourceStartSeconds',
+        'useSourceEnd',
         'speed',
         'volume',
         'muted',
@@ -120,6 +121,7 @@ function timeline(p: Record<string, unknown>, count: number): void {
       if (t.text !== undefined || t.style !== undefined) invalid();
     }
     optionalNumber(t, 'sourceStartSeconds', 0, 3600);
+    if (t.useSourceEnd !== undefined && (t.kind !== 'audio' || t.useSourceEnd !== true)) invalid();
     optionalNumber(t, 'speed', 0.5, 4);
     optionalNumber(t, 'volume', 0, 2);
     for (const key of ['hidden', 'muted'])

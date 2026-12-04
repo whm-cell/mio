@@ -1205,6 +1205,7 @@ D3 文本 action 为 subject_extract/subject_fields。新批量任务使用 `dra
 - `timeline` 最多 256 项，`libraryAssetIds` 最多 4,096 个不重复的本人 ready 媒体 ID。轨道设置项为 `{kind:'video'|'audio'|'subtitle',index,hidden?,locked?,volume?,isMain?,excludeGaps?}`，每种轨道 0..5。图像在视频轨。可省略的布尔字段 `isMain` 和 `excludeGaps` 保存编辑器的主轨及磁吸设置，GET 原样返回显式 false。渲染与剪映导出使用已保存的片段时间位置。
 - 每项包含 `kind:'video'|'image'|'audio'|'subtitle'`、`track`、`startSeconds`、`durationSeconds` 和可选 `hidden`，时间以秒计。音视频及图像项接受 `assetId,sourceStartSeconds?,speed?,volume?,muted?`，倍速为 0.5..4，音量为 0..2。视频及图像支持 `visualTransform:{x,y,scale,rotation,fit,width?,height?}`，fit 为 `contain | cover | manual`，manual 要求宽高。字幕支持 `text`、可选 `style`，草稿的 `subtitleStyle` 为其默认值，也可保存 null。
 - 分离原声时，同一 PATCH 将视频项设为 `hasAudio:false`，并在独立音频轨项中引用同一视频 `assetId`。渲染与 ZIP 使用同一草稿映射，视频项的本体音轨标记静音，音频项读取真实原声。0 秒、零音量和显式 false 原样保存。
+- 音频素材的片段可保存 `useSourceEnd:true`，从保存的 `sourceStartSeconds`（缺省为 0）播放到实测首条音频流末尾。此时保存的 `durationSeconds` 是编辑器估时。普通渲染和剪映工程按实际源窗口及倍速计算时长，时间轴的起点保持原值。左裁与拆分后的右片可继承该标记，右裁与显式设定源终点时清除。已有无标记片段按保存的源窗口校验。
 - 字幕项及工程默认样式支持 `positionX`、`positionY` 和 `textAlign`，使用计算服务相同的左上原点、字幕盒中心与框内对齐。显式 0 原样保存。可选 `fontFamily` 保存编辑器显示名，`serif` 和 `Noto Serif CJK SC` 使用 Noto Serif，其余显示名使用 Noto Sans。可选 `outlineOn:false` 在渲染与剪映输出时关闭描边，保存的 `outline` 宽度仍可在重新启用时使用。字幕项样式逐字段覆盖工程默认样式。[通用媒体计算](compute.md#post-apiv1computemedia)
 
 成功：200 更新后的 Composition。

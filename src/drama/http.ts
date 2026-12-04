@@ -1346,7 +1346,7 @@ function timelineItem(raw: unknown): CompositionTimelineItem {
           'speed',
           'volume',
           'muted',
-          ...(kind === 'audio' ? [] : ['visualTransform']),
+          kind === 'audio' ? 'useSourceEnd' : 'visualTransform',
           ...(kind === 'video' ? ['hasAudio'] : []),
         ],
   );
@@ -1366,12 +1366,14 @@ function timelineItem(raw: unknown): CompositionTimelineItem {
       text: text(input.text, 4096, true),
       ...(input.style === undefined ? {} : { style: subtitleStyle(input.style) }),
     };
+  if (input.useSourceEnd !== undefined && input.useSourceEnd !== true) invalid();
   return {
     ...common,
     assetId: uuid(input.assetId),
     ...(input.sourceStartSeconds === undefined
       ? {}
       : { sourceStartSeconds: mediaSecond(input.sourceStartSeconds) }),
+    ...(input.useSourceEnd === true ? { useSourceEnd: true } : {}),
     ...(input.speed === undefined ? {} : { speed: ranged(input.speed, 0.5, 4) }),
     ...(input.volume === undefined ? {} : { volume: ranged(input.volume, 0, 2) }),
     ...(input.muted === undefined ? {} : { muted: boolean(input.muted) }),

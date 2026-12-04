@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -222,6 +223,101 @@ describe('M4 real media through the process, journal, and file adapters', () => 
     expect(Math.max(...pixels(output, 0.95, 'crop=8:8:620:370'))).toBeLessThan(8);
     expect(setup.steps.some(({ id }) => id === 'probe-input-8')).toBe(false);
   }, 60000);
+
+  it.each([0, 0.125])(
+    'renders an MP3 through its probed end from source offset %s',
+    async (sourceStartSeconds) => {
+      const source = join(root, `fractional-${sourceStartSeconds}.mp3`);
+      ffmpeg(
+        '-f',
+        'lavfi',
+        '-i',
+        'sine=frequency=731:sample_rate=44100:duration=0.74',
+        '-c:a',
+        'libmp3lame',
+        '-write_xing',
+        '0',
+        source,
+      );
+      const exact = Number(
+        execFileSync(
+          'ffprobe',
+          [
+            '-v',
+            'error',
+            '-select_streams',
+            'a:0',
+            '-show_entries',
+            'stream=duration',
+            '-of',
+            'csv=p=0',
+            source,
+          ],
+          { encoding: 'utf8' },
+        ).trim(),
+      );
+      const rounded = Math.round(exact * 1000) / 1000;
+      expect(rounded).toBeGreaterThan(exact + 0.000002);
+      const startSeconds = 0.2;
+      const item: TimelineItem = {
+        kind: 'audio',
+        track: 0,
+        inputIndex: 0,
+        startSeconds,
+        durationSeconds: (rounded - sourceStartSeconds) / 2,
+        sourceStartSeconds,
+        speed: 2,
+      };
+      const parameters = {
+        resolution: '720p' as const,
+        durationSeconds: startSeconds + item.durationSeconds,
+        tracks: tracks('audio').slice(0, 1),
+      };
+      for (const invalid of [
+        item,
+        { ...item, sourceStartSeconds: rounded, useSourceEnd: true as const },
+      ]) {
+        const rejected = renderFixture(
+          root,
+          journal,
+          'composition.render',
+          { ...parameters, items: [invalid] },
+          [source],
+        );
+        await expect(renderComposition(rejected.command, rejected.context())).rejects.toMatchObject(
+          {
+            code: 'INPUT_INVALID',
+          },
+        );
+      }
+
+      const full = renderFixture(
+        root,
+        journal,
+        'composition.render',
+        {
+          ...parameters,
+          items: [{ ...item, useSourceEnd: true }],
+        },
+        [source],
+      );
+      const result = await renderComposition(full.command, full.context());
+      const args = full.steps.find(({ id }) => id === 'composition-mux')!.args;
+      const audio = args.indexOf('@file:input-0');
+      expect(args.slice(audio - 5, audio)).toEqual([
+        '-ss',
+        sourceStartSeconds.toFixed(6),
+        '-t',
+        (exact - sourceStartSeconds).toFixed(6),
+        '-i',
+      ]);
+      expect(args).toContainEqual(expect.stringContaining('adelay=8820S:all=1'));
+      const output = full.files.path(result.files[0]!.name);
+      expect(tone(audioSamples(output, 0.04, 0.07), 731)).toBeLessThan(10);
+      expect(tone(audioSamples(output, 0.32, 0.09), 731)).toBeGreaterThan(100);
+    },
+    30000,
+  );
 
   it.each([
     ['9:16', '720p', red, 720, 1280],

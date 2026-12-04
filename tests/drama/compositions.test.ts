@@ -1119,6 +1119,109 @@ it('reuses a verified probe for a 4-second silent final video on a 15-second sho
   ).toHaveLength(1);
 });
 
+it('preserves audio source-end intent and exports the exact source windows for newly placed and left-trimmed audio', async () => {
+  const { project, episode } = await scene();
+  await shot(episode.id);
+  await start(project.id, episode.id);
+  const assetId = await f.uploadOriginal('配音.mp3', 'audio/mpeg', Buffer.from('probe fixture'));
+  const initial = await composition(episode.id);
+  const first = {
+    kind: 'audio',
+    assetId,
+    track: 0,
+    startSeconds: 0.25,
+    durationSeconds: 0.848,
+    sourceStartSeconds: 0,
+    useSourceEnd: true,
+  } as const;
+  const right = { ...first, startSeconds: 1.5, sourceStartSeconds: 0.125, durationSeconds: 0.723 };
+  expect(
+    (
+      await api(
+        compositionPath(initial.id),
+        { ...request(), baseRevision: initial.revision, timeline: [{ ...first, kind: 'video' }] },
+        'PATCH',
+      )
+    ).status,
+  ).toBe(400);
+  const draft = await save(initial, { timeline: [first, right] });
+  expect(await json(await api(compositionPath(draft.id)))).toEqual(draft);
+  expect(draft.timeline).toEqual([first, right]);
+
+  const render = await renderDraft(draft);
+  expect(render.command.parameters).toMatchObject({
+    items: [
+      { inputIndex: 0, startSeconds: 0.25, durationSeconds: 0.848, useSourceEnd: true },
+      { inputIndex: 0, startSeconds: 1.5, sourceStartSeconds: 0.125, useSourceEnd: true },
+    ],
+  });
+  for (const format of [undefined, 'jypack'] as const) {
+    const accepted = await json<Export>(
+      await api(exportPath(episode.id), {
+        ...request(),
+        compositionId: draft.id,
+        ...(format ? { format } : {}),
+      }),
+      202,
+    );
+    if (!format)
+      await publishMedia(await probeFor(assetId), {
+        ...silentVideo,
+        durationSeconds: 0.847531,
+        format: 'mp3',
+        hasVideo: false,
+        hasAudio: true,
+        width: null,
+        height: null,
+        videoCodec: null,
+        audioCodec: 'mp3',
+        sampleRate: 44100,
+        channels: 1,
+        fps: null,
+        sourceRanges: { video: null, audio: { start: 0, end: 0.847531 } },
+      });
+    const outcome = await observe(episode.id, accepted.id);
+    let content: Content;
+    if (format) {
+      const outer = openZip(f.stored.get(`mio/raw/${outcome.assetId}/${outcome.assetId}`)!.bytes);
+      const folder = outcome.filename!.slice(0, -4);
+      const inner = openZip(outer.read(`${folder}/${folder.replace(/_剪映工程包$/u, '')}.jypack`));
+      content = JSON.parse(inner.read('draft_content.json').toString()) as Content;
+    } else {
+      content = packageOutput(outcome).content;
+    }
+    expect(content.tracks).toMatchObject([
+      {
+        type: 'audio',
+        segments: [
+          {
+            source_timerange: { start: 0, duration: 847_531 },
+            target_timerange: { start: 250_000, duration: 847_531 },
+          },
+          {
+            source_timerange: { start: 125_000, duration: 722_531 },
+            target_timerange: { start: 1_500_000, duration: 722_531 },
+          },
+        ],
+      },
+    ]);
+  }
+  const explicit = await save(draft, {
+    timeline: [{ kind: 'audio', assetId, track: 0, startSeconds: 0.25, durationSeconds: 0.848 }],
+  });
+  const invalid = await json<Export>(
+    await api(exportPath(episode.id), {
+      ...request(),
+      compositionId: explicit.id,
+    }),
+    202,
+  );
+  expect(await observe(episode.id, invalid.id, 'failed')).toMatchObject({
+    assetId: null,
+    errorCode: 'JIANYING_SOURCE_WINDOW_INVALID',
+  });
+});
+
 it('matches the selected soundtrack range when the picture lasts four seconds and its audio lasts two', async () => {
   const { project, episode } = await scene();
   await shot(episode.id);

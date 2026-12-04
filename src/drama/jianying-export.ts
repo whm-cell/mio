@@ -1,6 +1,7 @@
 import sharp from 'sharp';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { sha256Bytes } from '@mio/foundation/hash';
+import { sourceEndDuration } from '@mio/compute-contracts';
 import { AssetError, waitForObjectHead } from '../assets/contracts.ts';
 import type { AssetObjectStore } from '../assets/contracts.ts';
 import type { JianyingExportFormat } from './composition-contracts.ts';
@@ -127,6 +128,19 @@ export async function buildJianyingExport(
 ): Promise<Archive> {
   const plan = planJianyingDraft(draft, assets, format);
   const { name, resources } = plan;
+  const resolvedDraft: JianyingDraft = {
+    ...draft,
+    items: draft.items.map((item) => {
+      if (!item.useSourceEnd) return item;
+      const audio = resources.get(item.assetId!)!.sourceRanges!.audio!;
+      const durationSeconds = sourceEndDuration(audio, item.sourceStartSeconds, item.speed);
+      if (durationSeconds <= 0)
+        throw new DramaError(HTTP_STATUS.CONFLICT, 'JIANYING_SOURCE_WINDOW_INVALID');
+      if (item.startSeconds + durationSeconds > 3600)
+        throw new DramaError(HTTP_STATUS.CONFLICT, 'JIANYING_TIMELINE_INVALID');
+      return { ...item, durationSeconds };
+    }),
+  };
   // Reject impossible archives before reading any bytes. Image geometry determines the
   // final metadata lengths, which are checked again before the single ZIP allocation.
   checkLayout(name, [...resources.values()], format);
@@ -146,7 +160,7 @@ export async function buildJianyingExport(
     asset.height = geometry.height;
     images.set(asset.assetId, original);
   }
-  const metadata = prepareJianyingDraft(draft, plan, identity);
+  const metadata = prepareJianyingDraft(resolvedDraft, plan, identity);
   const originals = Array.from(resources.values(), (asset) => ({
     path: asset.path,
     sizeBytes: asset.sizeBytes,
@@ -162,7 +176,7 @@ export async function buildJianyingExport(
     format === 'jypack'
       ? jianyingNativeFiles(
           name,
-          draft,
+          resolvedDraft,
           identity,
           originals,
           new Map(Array.from(resources, ([id, { path }]) => [id, path])),

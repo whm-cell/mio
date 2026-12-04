@@ -1647,7 +1647,7 @@ it('automatically continues one definite cutoff, explicitly continues a later ch
       ).toMatchObject({ requestId }),
     ),
   );
-  const complete = { conversationId, requestId, status: 'completed' };
+  const complete = { conversationId, requestId, status: 'completed', scriptSegment: 2 };
   await expect
     .poll(async () => json<Receipt>(await call(receiptPath)), { timeout: 12000 })
     .toEqual(complete);

@@ -248,6 +248,7 @@ it('keeps a settled manuscript checkpoint across restart and never reclaims a se
       requestId,
       status: 'unknown',
       error: 'PROCESS_INTERRUPTED',
+      scriptSegment: 2,
     });
     expect(unknown.scriptDraft?.segment).toBe(2);
     expect(

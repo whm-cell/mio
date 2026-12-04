@@ -26,13 +26,11 @@ function coveredBySnapshot(
   { receipt, contextUsage }: StateEvent,
 ): boolean {
   const previous = baseline?.receipt;
-  if (
-    previous?.truncation &&
-    (receipt.status === 'input-persisted' || receipt.status === 'accepted')
-  )
-    return false;
-  if (previous?.requestId !== receipt.requestId || (contextUsage && !baseline?.contextUsage))
-    return false;
+  if (previous?.requestId !== receipt.requestId) return false;
+  const previousSegment = previous.scriptSegment ?? 0;
+  const segment = receipt.scriptSegment ?? 0;
+  if (previousSegment !== segment) return previousSegment > segment;
+  if (contextUsage && !baseline?.contextUsage) return false;
   if (previous.status === receipt.status) {
     return (
       (receipt.error === undefined || previous.error !== undefined) &&

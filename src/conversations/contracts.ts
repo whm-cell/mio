@@ -132,6 +132,7 @@ export interface Receipt {
   status: RequestStatus;
   error?: string;
   truncation?: typeof outputTruncation;
+  scriptSegment?: number;
   scriptProgress?: ScriptDraftProgress;
   scriptResumeError?: ScriptResumeError;
 }

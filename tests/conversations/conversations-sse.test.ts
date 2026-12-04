@@ -86,6 +86,51 @@ function streamHarness(service?: ConversationService) {
   };
 }
 
+it.each([0, 1])(
+  'deduplicates queued original state against a cutoff snapshot at segment %i',
+  async (segment) => {
+    const h = streamHarness();
+    const requestId = 'script-request';
+    const truncation = { reason: 'max-tokens', message: '已达输出上限' } as const;
+    h.subscribed.mockImplementationOnce(async (_actor, conversationId, emit) => {
+      const original = {
+        conversationId,
+        requestId,
+        status: 'input-persisted' as const,
+        ...(segment > 0 && { scriptSegment: segment }),
+      };
+      emit({ type: 'state', receipt: original });
+      if (segment) emit({ type: 'state', receipt: { ...original, scriptSegment: segment + 1 } });
+      return {
+        snapshot: {
+          conversationId,
+          activeRequestId: null,
+          receipt: { ...original, status: 'completed', truncation },
+        },
+        close: vi.fn(),
+      };
+    });
+    try {
+      const stream = await h.open();
+      const frames = stream.write.mock.calls.map(([data]) =>
+        JSON.parse(String(data).split('\n')[1]!.slice(6)),
+      );
+      expect(frames).toHaveLength(segment ? 2 : 1);
+      expect(frames[0]).toMatchObject({
+        type: 'snapshot',
+        receipt: { status: 'completed', truncation },
+      });
+      if (segment)
+        expect(frames[1]).toMatchObject({
+          type: 'state',
+          receipt: { status: 'input-persisted', scriptSegment: segment + 1 },
+        });
+    } finally {
+      h.close();
+    }
+  },
+);
+
 it('shares fresh checks for staggered streams and chooses a remaining member after the first exits', async () => {
   const h = streamHarness();
   h.principals.set('alternate-cookie', actor);

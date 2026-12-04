@@ -133,7 +133,7 @@ export async function prepareStoryboardMilestone(f: Fixture, episodeNumber: 1 | 
         }),
       }),
     );
-    for (const _ of drafts) {
+    for (let index = 0; index < drafts.length; index++) {
       f.modelResponses.push(async (request) => {
         const prompt = promptMessages(await request.json()).at(-1)!;
         const position = Number(/"episodeNumber":(\d+)/u.exec(prompt)![1]) - 1;
@@ -246,34 +246,33 @@ export async function prepareStoryboardMilestone(f: Fixture, episodeNumber: 1 | 
 
   const storyboard = `/api/v1/drama-episodes/${episode.id}/storyboard`;
   const start = f.modelRequests.length;
-  f.respond(
-    JSON.stringify({
-      schema: 'mio.drama.storyboard.v1',
-      shots: [
-        {
-          description:
-            '@[R01]在石桥栏杆旁折起伞沿，低头弯腰拾起纸条。她戒备地向身后张望，前景露出湿石台，河面在后景，结束时纸条停在左手掌心。',
-          framing: '近景',
-          cameraMotion: '固定机位',
-          angle: '平视拍摄',
-          composition: '三分法构图',
-          lighting:
-            '路灯从桥上右后方打下暖色硬光，河面反射冷色辅光，湿石板亮出一条斜线，栏杆在人物左脚旁投下长影。',
-          ambientSound: '雨声',
-          dialogues: [],
-          imagePrompt:
-            '特写定格在@[R01]弯腰捡纸条时，她穿深色长袖雨衣，前景有湿石台和白纸，背景是雨雾笼罩的石桥和河面，路灯暖光从右后方勾亮她的肩线。',
-          videoPrompt:
-            '镜头缓慢推向石台，@[R01]抬起折伞，湿石板上的雨点跳动，她弯腰把纸条捡起，最后把纸条放到左手掌心。暖色路灯从右后照进画面，雨声持续。',
-          durationSeconds: 5,
-          shotGoal: '展示主人公在石桥上拿到纸条',
-          emotionalTone: '小心试探',
-          soundEffects: [],
-          bgmMood: '',
-        },
-      ],
-    }),
-  );
+  const storyboardResponse = {
+    schema: 'mio.drama.storyboard.v1',
+    shots: [
+      {
+        description:
+          '@[R01]在石桥栏杆旁折起伞沿，低头弯腰拾起纸条。她戒备地向身后张望，前景露出湿石台，河面在后景，结束时纸条停在左手掌心。',
+        framing: '近景',
+        cameraMotion: '固定机位',
+        angle: '平视拍摄',
+        composition: '三分法构图',
+        lighting:
+          '路灯从桥上右后方打下暖色硬光，河面反射冷色辅光，湿石板亮出一条斜线，栏杆在人物左脚旁投下长影。',
+        ambientSound: '雨声',
+        dialogues: [],
+        imagePrompt:
+          '特写定格在@[R01]弯腰捡纸条时，她穿深色长袖雨衣，前景有湿石台和白纸，背景是雨雾笼罩的石桥和河面，路灯暖光从右后方勾亮她的肩线。',
+        videoPrompt:
+          '镜头缓慢推向石台，@[R01]抬起折伞，湿石板上的雨点跳动，她弯腰把纸条捡起，最后把纸条放到左手掌心。暖色路灯从右后照进画面，雨声持续。',
+        durationSeconds: 5,
+        shotGoal: '展示主人公在石桥上拿到纸条',
+        emotionalTone: '小心试探',
+        soundEffects: [],
+        bgmMood: '',
+      },
+    ],
+  };
+  f.respond(JSON.stringify(storyboardResponse));
   const generated = await submit<StoryboardGenerationResult>(`${storyboard}/generations`, {
     modelRef: models.chat,
   });
@@ -285,8 +284,31 @@ export async function prepareStoryboardMilestone(f: Fixture, episodeNumber: 1 | 
   expect(director).toContain(description);
   expect(director).toContain(episodeNumber === 2 ? '棕色雨衣' : '青色长衫');
   if (episodeNumber === 2) expect(director).not.toContain('青色长衫是旧棉布');
-  const current = await call<{ set: StoryboardSetRow; shots: ShotRow[] }>(storyboard);
+  let current = await call<{ set: StoryboardSetRow; shots: ShotRow[] }>(storyboard);
   expect(current).toMatchObject({ set: { version: 1 }, shots: [{ subjectIds: [subject.id] }] });
+  if (episodeNumber === 2) {
+    const before = f.modelRequests.length;
+    f.respond(
+      JSON.stringify({
+        ...storyboardResponse,
+        shots: [{ ...storyboardResponse.shots[0]!, durationSeconds: 8 }],
+      }),
+    );
+    const rebuilt = await submit<StoryboardGenerationResult>(`${storyboard}/generations`, {
+      modelRef: models.chat,
+      baseSetRevision: current.set.revision,
+      instruction: '总时长为 8 秒',
+    });
+    expect(rebuilt).toMatchObject({ itemId: episode.id, output: { totalDurationSeconds: 8 } });
+    const explicit = promptMessages(f.modelRequests[before]!.body).join('\n');
+    expect(explicit).toContain('总时长为 8 秒');
+    expect(explicit).not.toContain('发布时采用的整集时长规划参考');
+    current = await call<typeof current>(storyboard);
+    expect(current).toMatchObject({
+      set: { version: 2 },
+      shots: [{ durationSeconds: 8, subjectIds: [subject.id] }],
+    });
+  }
   const shot = current.shots[0]!;
   const shotPath = `/api/v1/drama-shots/${shot.id}`;
   const jpeg = await sharp({ create: { width: 3, height: 2, channels: 3, background: '#314759' } })

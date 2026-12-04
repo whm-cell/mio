@@ -214,6 +214,27 @@ async function settle(
   );
 }
 
+async function publishRenderedProbe(
+  s: Awaited<ReturnType<typeof stage>>,
+  task: EditTask,
+  duration: number,
+) {
+  const assetId = await vi.waitFor(
+    async () => {
+      await s.native.advance();
+      const jobId = (await s.observe(task)).output[0]?.jobId;
+      expect(jobId).toBeTruthy();
+      const native = await s.native.native.get(s.native.actor, jobId!);
+      const rendered = native.outputs.find(({ status }) => status === 'registered');
+      expect(rendered?.assetId).toBeTruthy();
+      return rendered!.assetId!;
+    },
+    { timeout: 14_000, interval: 75 },
+  );
+  await publishMedia(await nextMedia('media.probe', assetId), probe(duration, false));
+  return assetId;
+}
+
 it('submits native 1080p edits for a held candidate, isolates the region and preserves the final choice', async () => {
   const s = await stage({ modelId: 'happyhorse-1.0-video-edit' });
   const base = { ...s.edit, mode: 'subtitle_remove' };
@@ -283,6 +304,7 @@ it('anchors a declared Seedance 4K edit to the source aspect and restores audio 
     202,
   );
   await publishMedia(await nextMedia('media.probe', s.source), probe(7.75));
+  await publishRenderedProbe(s, task, 8);
   await vi.waitFor(
     async () => {
       await s.native.advance();
@@ -345,6 +367,7 @@ it('preserves the source length with silent and exact-slot video and rejects uns
   const input = { ...s.edit, mode: 'upscale', resolution: '4k' };
   const task = await json<EditTask>(await s.submit(input), 202);
   await publishMedia(await nextMedia('media.probe', s.source), probe(7.75, false));
+  await publishRenderedProbe(s, task, 8);
   await vi.waitFor(
     async () => {
       await s.native.advance();
@@ -387,6 +410,7 @@ it('preserves the source length with silent and exact-slot video and rejects uns
       202,
     );
     await publishMedia(await nextMedia('media.probe', assetId), probe(seconds, false));
+    const rendered = state === 'succeeded' ? await publishRenderedProbe(s, edit, 7) : null;
     const result = await settle(s, edit, state);
     if (state === 'failed') {
       expect(result).toMatchObject({
@@ -395,6 +419,11 @@ it('preserves the source length with silent and exact-slot video and rejects uns
       });
     } else {
       expect(result.output[0]?.candidateIds).toHaveLength(1);
+      const { rows } = await f.pool.query(
+        'SELECT asset_id,producer_kind FROM mio_asset_history WHERE project_id=$1 AND asset_id=$2',
+        [s.project.id, rendered],
+      );
+      expect(rows).toEqual([{ asset_id: rendered, producer_kind: 'video' }]);
     }
   }
   expect(s.native.submissions.map(({ duration }) => duration)).toEqual([8, 7]);

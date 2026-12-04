@@ -1,7 +1,7 @@
 import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
-import type { MediaBusinessRequest } from '../compute/media/model.ts';
+import type { MediaBusinessContext, MediaBusinessRequest } from '../compute/media/model.ts';
 import type { VideoBusinessCreateRequest } from '../generations/video/business.ts';
 import {
   SEEDANCE_ARK_V2_MODEL_IDS,
@@ -185,7 +185,6 @@ export async function probeShotVideoEdit(
       throw new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VIDEO_EDIT_ROUTE_UNSUPPORTED');
     parameters = { ...parameters, durationSeconds: duration, ratio };
     if (probe.hasAudio) postprocess = 'audio.remux';
-    else if (duration > durationSeconds) postprocess = 'video.trim';
   }
   return {
     ...plan,
@@ -197,7 +196,7 @@ export async function probeShotVideoEdit(
           ...request,
           parameters,
           probedInput: { assetId, key, etag },
-          history: postprocess ? { ...request.history, publish: false } : request.history,
+          history: ref ? { ...request.history, publish: false } : request.history,
         },
       },
     ],
@@ -208,52 +207,81 @@ export async function finishShotVideoEdit(
   media: DramaMedia,
   ownerId: string,
   edit: ShotVideoEditPlan,
-  business: VideoBusinessCreateRequest['history'],
+  request: VideoBusinessCreateRequest,
   video: VideoJobView,
 ) {
-  const { source, assetId, postprocessRequestId: requestId } = edit;
-  const operation = source?.postprocess;
-  if (!operation) return video;
+  const { source, assetId, postprocessRequestId } = edit;
   const inputs = video.outputs.filter((output) => output.status === 'registered');
   const [result] = inputs;
+  if (!source || inputs.length !== 1 || !result?.assetId)
+    throw new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VIDEO_EDIT_OUTPUT_INVALID');
+  const output = { assetId: result.assetId };
+  // The private video request ID also identifies its single output probe in the media queue.
+  const measured = await editMedia(
+    media,
+    ownerId,
+    {
+      operation: 'media.probe',
+      requestId: request.requestId,
+      inputs: [output],
+      parameters: { sourceRanges: true },
+    },
+    { output: null },
+  );
+  if (!measured) return null;
+  const probe = measured.data.probe;
+  const range = probe?.sourceRanges?.video;
+  const durationSeconds = range ? Number((range.end - range.start).toFixed(6)) : 0;
+  const restoreAudio = source.postprocess === 'audio.remux';
   if (
-    inputs.length !== 1 ||
-    !result?.assetId ||
-    !result.durationSeconds ||
-    result.durationSeconds + 0.001 < source.durationSeconds
+    !probe?.hasVideo ||
+    durationSeconds + 0.000001 < source.durationSeconds ||
+    (!restoreAudio && probe.hasAudio)
   )
     throw new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VIDEO_EDIT_OUTPUT_INVALID');
+  if (!restoreAudio && durationSeconds <= source.durationSeconds + 0.000001)
+    return { ...video, outputs: [{ ...result, durationSeconds }] };
+
+  const job = await editMedia(
+    media,
+    ownerId,
+    restoreAudio
+      ? {
+          operation: 'audio.remux',
+          requestId: postprocessRequestId,
+          inputs: [output, { assetId }],
+          parameters: { sourceDurationSeconds: source.durationSeconds },
+        }
+      : {
+          operation: 'video.trim',
+          requestId: postprocessRequestId,
+          inputs: [output],
+          parameters: { startSeconds: 0, endSeconds: source.durationSeconds },
+        },
+    {
+      context: request.history.context,
+      sourceLabel: request.history.sourceLabel,
+      sourceSnapshot: request.history.sourceSnapshot,
+      output: { role: 'primary' },
+    },
+  );
+  if (!job) return null;
+  const ready = job.outputs.find(({ role }) => role === 'primary');
+  if (!ready) throw new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VIDEO_EDIT_OUTPUT_INVALID');
+  return { ...video, outputs: [{ ...result, assetId: ready.assetId }] };
+}
+
+async function editMedia(
+  media: DramaMedia,
+  ownerId: string,
+  request: MediaBusinessRequest,
+  context: MediaBusinessContext,
+) {
   const actor = { userId: ownerId };
-  let job = await media.findForBusiness(actor, requestId);
+  let job = await media.findForBusiness(actor, request.requestId);
   if (!job) {
-    const output = { assetId: result.assetId };
-    const request: MediaBusinessRequest =
-      operation === 'audio.remux'
-        ? {
-            operation,
-            requestId,
-            inputs: [output, { assetId }],
-            parameters: { sourceDurationSeconds: source.durationSeconds },
-          }
-        : {
-            operation,
-            requestId,
-            inputs: [output],
-            parameters: {
-              startSeconds: 0,
-              endSeconds: source.durationSeconds,
-            },
-          };
-    const { context, sourceLabel, sourceSnapshot } = business;
     try {
-      job = (
-        await media.createForBusiness(actor, request, {
-          context,
-          sourceLabel,
-          sourceSnapshot,
-          output: { role: 'primary' },
-        })
-      ).job;
+      job = (await media.createForBusiness(actor, request, context)).job;
     } catch (error) {
       if (error instanceof HttpError && retryableAdmission(error)) return null;
       throw error;
@@ -263,8 +291,5 @@ export async function finishShotVideoEdit(
     throw new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VIDEO_EDIT_MEDIA_UNKNOWN');
   if (job.status === 'failed' || job.status === 'cancelled')
     throw new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VIDEO_EDIT_MEDIA_FAILED');
-  if (job.status !== 'succeeded') return null;
-  const ready = job.outputs.find(({ role }) => role === 'primary');
-  if (!ready) throw new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VIDEO_EDIT_OUTPUT_INVALID');
-  return { ...video, outputs: [{ ...result, assetId: ready.assetId }] };
+  return job.status === 'succeeded' ? job : null;
 }

@@ -293,7 +293,7 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 身份：active 项目所有者。
 
-输入：共同导入参数。支持 UTF-8 `.txt`（`text/plain`）和 `.md`（`text/plain`、`text/markdown` 或 `text/x-markdown`）、`.docx`（OOXML Word MIME）、`.pdf`（`application/pdf`）的可提取文本。正文上限 256 KiB UTF-8。
+输入：共同导入参数。支持 UTF-8 `.txt`（`text/plain`）和 `.md/.markdown`（`text/plain`、`text/markdown` 或 `text/x-markdown`）、`.doc`（`application/msword`，未加密 Word 97–2003 二进制）、`.docx`（OOXML Word MIME）、`.pdf`（`application/pdf`）的可提取文本。正文上限 256 KiB UTF-8。
 
 成功：201 `{stage,text,revision,conversationId,source}`。
 

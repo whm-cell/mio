@@ -7,6 +7,7 @@ const descendantBytes = 22;
 const extensions = new Map([
   ['text/plain', 'txt'],
   ['text/markdown', 'md'],
+  ['application/msword', 'doc'],
   ['text/x-markdown', 'md'],
   ['application/pdf', 'pdf'],
   ['application/zip', 'zip'],

@@ -14,6 +14,8 @@ import type {
   TaskRow,
 } from '../../src/drama/script-contracts.ts';
 import {
+  classicWordDocument,
+  classicWordText,
   storyboardHeaders,
   storyboardShotRow,
   storyboardWorkbook,
@@ -757,7 +759,12 @@ it('reopens an imported workbook and plans through the recorded episode texts', 
   queueEpisodeBodies(f.modelResponses, 2, '重拆', []);
   const resplit = await submit<ScriptResplitPlan>('/structure/resplit', 'script_resplit', 4);
   expect(resplit).toMatchObject({
-    text: first!.text + '\n\n重写后的正文',
+    text:
+      '## 第1集：' +
+      first!.title +
+      '\n' +
+      first!.text +
+      '\n\n## 第2集：重写1\n本集摘要：沿途查证、发现线索1\n剧情要点：沿途查证、发现线索1\n重写后的正文',
     episodeCount: null,
     blueprint: {
       scriptDesign: { storySynopsis: '', storyBackground: '', worldSetting: '', coreConflict: '' },
@@ -765,4 +772,61 @@ it('reopens an imported workbook and plans through the recorded episode texts', 
     },
   });
   expect((await json<Workspace>(await call(path))).text).toBe('');
+});
+
+it('uploads old Word and .markdown through the private manuscript source route', async () => {
+  const p = await project('旧格式导入');
+  const route = p.path + '/script/sources';
+  const initial = await f.uploadOriginal('剧本.DOC', 'application/msword', classicWordDocument());
+  const saved = await json<UploadedScript>(
+    await call(route, {
+      requestId: randomUUID(),
+      baseRevision: 1,
+      assetId: initial,
+    }),
+    201,
+  );
+  expect(saved).toMatchObject({
+    revision: 2,
+    text: classicWordText,
+    source: { assetId: initial, filename: '剧本.DOC', contentType: 'application/msword' },
+  });
+  const download = await json<{
+    assets: Array<{ available: boolean; contentType: string; downloadUrl?: string }>;
+  }>(await call('/api/v1/assets/resolve', { assetIds: [initial], dramaProjectId: p.id }));
+  expect(download.assets[0]).toMatchObject({
+    available: true,
+    contentType: 'application/msword',
+    downloadUrl: expect.any(String),
+  });
+  expect(f.objects.downloadUrl).toHaveBeenCalledWith(
+    expect.stringContaining('/' + initial + '/'),
+    '剧本.DOC',
+  );
+
+  const text = '# 第二稿\n阿青带着铜钥匙返回。\n';
+  const markdown = await f.uploadOriginal('第二稿.markdown', 'text/markdown', Buffer.from(text));
+  expect(
+    await json(
+      await call(route, { requestId: randomUUID(), baseRevision: 2, assetId: markdown }),
+      201,
+    ),
+  ).toMatchObject({
+    revision: 3,
+    text,
+    source: { assetId: markdown, filename: '第二稿.markdown' },
+  });
+
+  const forged = await f.uploadOriginal(
+    '伪造.doc',
+    'application/msword',
+    Buffer.from('不是旧版 Word 文件'),
+  );
+  expect(
+    await json(
+      await call(route, { requestId: randomUUID(), baseRevision: 3, assetId: forged }),
+      400,
+    ),
+  ).toMatchObject({ error: { code: 'IMPORT_INVALID' } });
+  expect(await json(await call(p.path + '/script'))).toMatchObject({ text, revision: 3 });
 });

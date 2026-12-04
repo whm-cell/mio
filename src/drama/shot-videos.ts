@@ -9,7 +9,11 @@ import type {
 import { DramaError } from './contracts.ts';
 import { syncDramaReferences } from './references.ts';
 import type { DramaReference } from './references.ts';
-import type { MediaDispatch, ShotMediaScope } from './shot-media-contracts.ts';
+import type {
+  MediaDispatch,
+  ShotMediaScope,
+  VoiceReferenceAssetLookup,
+} from './shot-media-contracts.ts';
 import { loadShotGenerationScope } from './shot-media-plan.ts';
 import type {
   DramaVideos,
@@ -106,6 +110,7 @@ export class ShotVideoStore {
     scope: ShotMediaScope,
     input: ShotVideoGenerationInput,
     videos: DramaVideos,
+    resolveVoiceAssets?: VoiceReferenceAssetLookup,
   ) {
     const { db } = this.storyboard;
     const actor = { userId: ownerId };
@@ -146,6 +151,7 @@ export class ShotVideoStore {
         style,
         route,
         batch,
+        resolveVoiceAssets,
       );
       return { scene, planned };
     });

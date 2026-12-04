@@ -1263,6 +1263,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           images: () => generations,
           ...(admin ? { subjectImageConcurrency: admin.getSubjectImageConcurrency } : {}),
           audio: () => audio,
+          voiceReferenceAssets: () => providers?.audioStore.voiceReferenceAssets,
           videos: () =>
             videoGenerations && providers && generationConfig?.videoEnabled && computeConfig
               ? videoGenerations

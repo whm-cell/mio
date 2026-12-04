@@ -1,6 +1,6 @@
 import type { AudioParameters } from '../audio/contracts.ts';
 import type { AudioJobService } from '../audio/jobs/service.ts';
-import type { AudioBusinessHistory } from '../audio/jobs/store.ts';
+import type { AudioBusinessHistory, createAudioStore } from '../audio/jobs/store.ts';
 import type { ImageRequestParameters } from '../generations/image/contracts.ts';
 import type { ImageBusinessHistory } from '../generations/image/execution.ts';
 import type { TaskRow, RevisionInput } from './script-contracts.ts';
@@ -12,6 +12,7 @@ export type DramaAudio = Pick<
   AudioJobService,
   'createBusinessAudio' | 'findBusinessAudio' | 'getBusinessAudio'
 >;
+export type VoiceReferenceAssetLookup = ReturnType<typeof createAudioStore>['voiceReferenceAssets'];
 export type ShotMediaScope = { readonly shotId: string } | { readonly episodeId: string };
 
 interface GenerationInput {

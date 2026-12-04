@@ -293,10 +293,20 @@ export function videoBusinessCapabilities(route: VideoRouteConfig, model: string
     supportedModes.includes(mode) &&
     parameters !== undefined &&
     parameters.maxInputs > 0;
+  const referenceAudio = fullSeedance && parameters.maxAudios > 0 && parameters.generateAudio;
   return {
     certifiedImages: fullSeedance && parameters.maxImages > 0,
     certifiedVideos: fullSeedance && parameters.maxVideos > 0,
-    referenceAudio: fullSeedance && parameters.maxAudios > 0 && parameters.generateAudio,
+    referenceAudio,
+    ...(referenceAudio
+      ? {
+          referenceAudioLimits: {
+            maxAudios: parameters.maxAudios,
+            maxInputs: parameters.maxInputs,
+            requiresVisual: parameters.referenceAudioRequiresVisual,
+          },
+        }
+      : {}),
   };
 }
 

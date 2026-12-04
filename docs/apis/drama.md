@@ -867,15 +867,15 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 身份：active 项目所有者。
 
-输入：`{requestId,baseSetRevision,modelRef,mode:'analyze'|'execute',instruction,targetShotIds?}`，可限定当前版本中的目标镜头。
+输入：`{requestId,baseSetRevision,modelRef,mode:'analyze'|'execute',instruction,targetShotIds?,analysisTaskId?}`，可限定当前版本中的目标镜头。确认方案时以 `mode:'execute'` 提交成功分析的 `Task.id`。分析须来自同一所有者、项目和分集，对应同一当前版本及修订，且无需继续澄清。显式选择有效的分析目标子集，省略 `targetShotIds` 执行分析中全部目标。省略 `analysisTaskId` 时沿用直接返工。
 
 任务模板为 `drama.storyboard_rework@v1`，按 analyze/execute 模式使用相应创作规范，温度为 0.2，修复温度为 0.1。
 
 成功：202 Task，analyze 返回目标镜头、字段与需澄清状态，execute 成功后返回变更与当前版本 revision。
 
-错误：409 REVISION_CONFLICT/STORYBOARD_REQUIRED/STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST。已知必留提及丢失由 POST、同请求重放或任务 GET 返回相同错误。
+错误：409 REVISION_CONFLICT/STORYBOARD_REQUIRED/STORYBOARD_REWORK_ANALYSIS_CONFLICT/STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST/STORYBOARD_REWORK_FIELD_SCOPE_VIOLATION。已知必留提及丢失或确认字段越界经一次修复仍无效时，POST、同请求重放及任务 GET 返回一致的冲突码。
 
-副作用：analyze 只给出方案。execute 按生成质量门禁检查本次修改的文本，保留必留主体提及。逐镜硬参数检查选定范围，镜数和总时长计入未选及未改镜头，按整集结果验收。硬要求未满足时沿生成端的失败规则处理。版本和分集仍匹配时，同事务更新目标镜头。短时间内尚未结算时以同一 taskId 查询，任务继续单次执行。
+副作用：analyze 只给出方案。确认后的 execute 按每镜分析结果约束字段赋值和清空，省略的字段及未选镜头原样保留。execute 按生成质量门禁检查本次修改的文本，保留必留主体提及。逐镜硬参数检查选定范围，镜数和总时长计入未选及未改镜头，按整集结果验收。硬要求未满足时沿生成端的失败规则处理。版本和分集仍匹配时，同事务更新目标镜头。短时间内尚未结算时以同一 taskId 查询，任务继续单次执行。
 
 ## GET /api/v1/drama-shots/{shotId}/candidates
 

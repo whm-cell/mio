@@ -436,6 +436,114 @@ it('returns HTTP 409 on known lost refs and replays the same failed request with
   expect(await board(episode.id)).toEqual(initial);
 });
 
+it('freezes confirmed rework fields, rejects changes or clearing outside scope and preserves other shots', async () => {
+  const { projectId, episode } = await projectEpisode();
+  const initial = await createBoard(
+    projectId,
+    episode.id,
+    modelShot({
+      dialogues: [{ speaker: '阿青', text: '等一下，我还没开门。', emotion: '停顿', speed: 0.9 }],
+    }),
+    modelShot(),
+  );
+  const [first, second] = initial.shots;
+  const instruction = '仅调整第一镜的光影';
+  f.respond(
+    rework({
+      mode: 'analyze',
+      targets: [{ ref: 'S01', fields: ['lighting'] }],
+      needsClarification: false,
+      clarification: null,
+    }),
+  );
+  const analyzed = await json<StoryboardTaskRow>(
+    await callTask(episode.id, 'rework', {
+      requestId: randomUUID(),
+      mode: 'analyze',
+      baseSetRevision: initial.set.revision,
+      instruction,
+    }),
+    202,
+  );
+  expect(await task(projectId, analyzed.id)).toMatchObject({
+    state: 'succeeded',
+    output: { targets: [{ shotId: first!.id, fields: ['lighting'] }] },
+  });
+  const input = {
+    requestId: randomUUID(),
+    mode: 'execute',
+    analysisTaskId: analyzed.id,
+    baseSetRevision: initial.set.revision,
+    instruction,
+    targetShotIds: [first!.id],
+  };
+  const before = f.modelRequests.length;
+  const analysisConflict = 'STORYBOARD_REWORK_ANALYSIS_CONFLICT';
+  await error(
+    await callTask(episode.id, 'rework', { ...input, targetShotIds: [second!.id] }),
+    409,
+    analysisConflict,
+  );
+  const another = await projectEpisode();
+  await createBoard(another.projectId, another.episode.id, modelShot());
+  const afterAnother = f.modelRequests.length;
+  expect(afterAnother).toBe(before + 1);
+  await error(await callTask(another.episode.id, 'rework', input), 409, analysisConflict);
+  expect(f.modelRequests).toHaveLength(afterAnother);
+
+  const outsideScope = rework({
+    mode: 'execute',
+    changes: [{ ref: 'S01', changes: { lighting: morningLighting, dialogues: [] } }],
+  });
+  f.respond(outsideScope);
+  f.respond(outsideScope);
+  const code = 'STORYBOARD_REWORK_FIELD_SCOPE_VIOLATION';
+  const response = await callTask(episode.id, 'rework', input);
+  if (response.status === 202) await json(response, 202);
+  else await error(response, 409, code);
+  const failedId = (
+    await f.pool.query<{ id: string }>('SELECT id FROM mio_drama_tasks WHERE request_id=$1', [
+      input.requestId,
+    ])
+  ).rows[0]!.id;
+  await vi.waitFor(
+    async () => error(await api(`${projectPath(projectId)}/tasks/${failedId}`), 409, code),
+    { timeout: 8000, interval: 50 },
+  );
+  await error(await callTask(episode.id, 'rework', input), 409, code);
+  expect(f.modelRequests).toHaveLength(afterAnother + 2);
+  expect(await board(episode.id)).toEqual(initial);
+
+  f.respond(outsideScope);
+  f.respond(
+    rework({ mode: 'execute', changes: [{ ref: 'S01', changes: { lighting: morningLighting } }] }),
+  );
+  const submitted = await admittedRework(
+    await callTask(episode.id, 'rework', {
+      ...input,
+      requestId: randomUUID(),
+      targetShotIds: undefined,
+    }),
+  );
+  expect(await task(projectId, submitted.id)).toMatchObject({ state: 'succeeded' });
+  const edited = await board(episode.id);
+  expect(edited.shots).toEqual([
+    { ...first!, revision: first!.revision + 1, lighting: morningLighting },
+    second,
+  ]);
+  expect(JSON.stringify(f.modelRequests[afterAnother + 2]!.body)).toContain('allowedChanges');
+  await error(
+    await callTask(episode.id, 'rework', {
+      ...input,
+      requestId: randomUUID(),
+      baseSetRevision: edited.set.revision,
+    }),
+    409,
+    analysisConflict,
+  );
+  expect(f.modelRequests).toHaveLength(afterAnother + 4);
+});
+
 it('keeps relevant subject facts and the closed dictionary when unrelated facts exceed the director budget', async () => {
   const { projectId, episode } = await projectEpisode('门打开，眼前的人伸手接过铜戒。');
   const relevant = await addSubject(projectId, 'character', '01守门人', {

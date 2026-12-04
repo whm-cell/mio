@@ -78,6 +78,7 @@ export function* reworkPromptChunks(
       mode: plan.mode,
       partial: plan.chunkEnds.length > 1,
       ...(plan.outsideSelection === undefined ? {} : { outsideSelection: plan.outsideSelection }),
+      ...(plan.allowedFields === undefined ? {} : { allowedFields: plan.allowedFields }),
     };
     start = end;
   }

@@ -7,6 +7,7 @@ import type { ShotFields, ShotRow } from './storyboard-contracts.ts';
 import type { SubjectRow } from './subject-contracts.ts';
 
 export const STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST = 'STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST';
+export const STORYBOARD_REWORK_FIELD_SCOPE_VIOLATION = 'STORYBOARD_REWORK_FIELD_SCOPE_VIOLATION';
 export type StoryboardTaskAction = 'storyboard_generate' | 'storyboard_rework';
 
 export interface StoryboardTotals {
@@ -29,10 +30,14 @@ export interface ReworkStoryboardInput {
   readonly mode: 'analyze' | 'execute';
   readonly instruction: string;
   readonly targetShotIds?: readonly string[];
+  readonly analysisTaskId?: string;
 }
 
 export type StoryboardTaskNewShot = Omit<ShotFields, 'creationForm'>;
 export type StoryboardTaskContent = Omit<StoryboardTaskNewShot, 'shotNumber' | 'subjectIds'>;
+export type StoryboardAllowedFields = Readonly<
+  Record<string, readonly (keyof StoryboardTaskContent)[]>
+>;
 export type StoryboardTaskShot = StoryboardTaskNewShot & { readonly id: string };
 export interface StoryboardTaskChange {
   readonly shotId: string;
@@ -116,6 +121,7 @@ export interface StoryboardReworkPromptInput extends StoryboardPromptContext {
   readonly shots: readonly StoryboardTaskShot[];
   readonly partial: boolean;
   readonly outsideSelection?: StoryboardTotals;
+  readonly allowedFields?: StoryboardAllowedFields;
 }
 
 export interface StoryboardTaskPlanBase extends StoryboardPromptContext {
@@ -135,12 +141,14 @@ export interface StoryboardWorkbookRow {
 export interface StoryboardWorkbookPlan extends StoryboardTaskPlanBase {
   readonly workbookChunks: readonly (readonly StoryboardWorkbookRow[])[];
 }
-export interface StoryboardReworkPlan extends StoryboardTaskPlanBase {
+export interface StoryboardReworkPlan
+  extends StoryboardTaskPlanBase, Pick<StoryboardReworkPromptInput, 'allowedFields'> {
   readonly mode: ReworkStoryboardInput['mode'];
   readonly shots: readonly StoryboardTaskShot[];
   /** End offsets of contiguous, non-empty chunks of shots. */
   readonly chunkEnds: readonly number[];
   readonly outsideSelection?: StoryboardTotals;
+  readonly analysisTaskId?: string;
 }
 
 export interface StoryboardGenerationResult {

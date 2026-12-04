@@ -16,7 +16,10 @@ import {
   shotRequirementIssue,
   STORYBOARD_REQUIREMENTS_UNMET,
 } from './storyboard-spec-requirements.ts';
-import { STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST } from './storyboard-task-contracts.ts';
+import {
+  STORYBOARD_REWORK_FIELD_SCOPE_VIOLATION,
+  STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST,
+} from './storyboard-task-contracts.ts';
 import type {
   StoryboardGeneratePlan,
   StoryboardGeneratePromptInput,
@@ -77,6 +80,7 @@ async function runChunks<TInput, TOutput>(
       const specific = result.issues?.find(
         ({ code }) =>
           code === STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST ||
+          code === STORYBOARD_REWORK_FIELD_SCOPE_VIOLATION ||
           code === STORYBOARD_REQUIREMENTS_UNMET,
       );
       return {

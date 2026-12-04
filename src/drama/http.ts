@@ -927,16 +927,27 @@ function generateStoryboardInput(body: Record<string, unknown>): GenerateStorybo
 }
 
 function reworkStoryboardInput(body: Record<string, unknown>): ReworkStoryboardInput {
-  keys(body, ['requestId', 'baseSetRevision', 'modelRef', 'instruction', 'mode', 'targetShotIds']);
+  keys(body, [
+    'requestId',
+    'baseSetRevision',
+    'modelRef',
+    'instruction',
+    'mode',
+    'targetShotIds',
+    'analysisTaskId',
+  ]);
+  const mode = choice(body.mode, ['analyze', 'execute']);
+  if (mode !== 'execute' && body.analysisTaskId !== undefined) return invalid();
   return {
     requestId: uuid(body.requestId),
     baseSetRevision: revision(body.baseSetRevision),
     modelRef: text(body.modelRef, 512, true),
     instruction: text(body.instruction, 8000, true),
-    mode: choice(body.mode, ['analyze', 'execute']),
+    mode,
     ...(body.targetShotIds === undefined
       ? {}
       : { targetShotIds: uuidList(body.targetShotIds, Infinity, false) }),
+    ...(body.analysisTaskId === undefined ? {} : { analysisTaskId: uuid(body.analysisTaskId) }),
   };
 }
 

@@ -26,7 +26,10 @@ import {
   storyboardTotalsIssue,
 } from './storyboard-spec-requirements.ts';
 import type { StoryboardRequirements } from './storyboard-spec-requirements.ts';
-import { STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST } from './storyboard-task-contracts.ts';
+import {
+  STORYBOARD_REWORK_FIELD_SCOPE_VIOLATION,
+  STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST,
+} from './storyboard-task-contracts.ts';
 import type {
   StoryboardAnalysisResult,
   StoryboardGeneratePromptInput,
@@ -219,7 +222,11 @@ function reworkInput(input: StoryboardReworkPromptInput): PromptInput {
   const refs = subjectTable(input.subjects);
   const shots = shotTable(input);
   return {
-    system: storyboardReworkSystem(REWORK_SCHEMA, shotFieldInstructions, input.mode),
+    system:
+      storyboardReworkSystem(REWORK_SCHEMA, shotFieldInstructions, input.mode) +
+      (input.allowedFields === undefined
+        ? ''
+        : '\n每镜的 allowedChanges 是已确认的字段，仅可写入或清空其中的字段，保留其余字段原文。'),
     sharedContext:
       sharedContext(input, refs.dictionary) + '\n' + formatDataBlock('shot_refs', shots.dictionary),
     prompt:
@@ -233,7 +240,14 @@ function reworkInput(input: StoryboardReworkPromptInput): PromptInput {
       '\n' +
       formatDataBlock(
         'shots',
-        JSON.stringify(input.shots.map((shot) => promptShot(shot, refs, shots.encode(shot.id)!))),
+        JSON.stringify(
+          input.shots.map((shot) => ({
+            ...promptShot(shot, refs, shots.encode(shot.id)!),
+            ...(input.allowedFields === undefined
+              ? {}
+              : { allowedChanges: input.allowedFields[shot.id] }),
+          })),
+        ),
       ),
   };
 }
@@ -302,7 +316,13 @@ function parseRework(
     if (!resolved.ok)
       return {
         ok: false,
-        issues: resolved.issues.map((issue) => ({ ...issue, path: [...path, 'ref'] })),
+        issues: resolved.issues.map((issue) => ({
+          ...issue,
+          path: [...path, 'ref'],
+          ...(input.allowedFields === undefined
+            ? {}
+            : { code: STORYBOARD_REWORK_FIELD_SCOPE_VIOLATION }),
+        })),
       };
     const shot = byId.get(resolved.value)!;
     if (seen.has(shot.id)) return invalidShot([...path, 'ref'], 'Each shot can appear only once.');
@@ -319,6 +339,19 @@ function parseRework(
       }
       targets.push({ shotId: shot.id, shotNumber: shot.shotNumber, fields });
       continue;
+    }
+    if (input.allowedFields !== undefined && modelRecord(item.changes)) {
+      const allowed = input.allowedFields[shot.id] ?? [];
+      const outside = Object.keys(item.changes).find(
+        (field) => !isShotField(field) || !allowed.includes(field),
+      );
+      if (outside !== undefined)
+        return invalidShot(
+          [...path, 'changes', outside],
+          'Change only the fields approved for this shot.',
+          STORYBOARD_REWORK_FIELD_SCOPE_VIOLATION,
+          allowed,
+        );
     }
     const parsed = parseShotContent(item.changes, refs, characters, [...path, 'changes'], false);
     if (!parsed.ok) return parsed;
@@ -339,7 +372,8 @@ function parseRework(
     );
     if (issue !== undefined) return { ok: false, issues: [issue] };
     const mentions = shotSubjectMentions(updated);
-    const missing = [...shotSubjectMentions(shot)].filter((id) => !mentions.has(id));
+    const previousMentions = shotSubjectMentions(shot);
+    const missing = [...previousMentions].filter((id) => !mentions.has(id));
     if (missing.length) {
       return invalidShot(
         [...path, 'changes'],
@@ -348,12 +382,20 @@ function parseRework(
         missing.map((id) => refs.encode(id) ?? '[unavailable subject]'),
       );
     }
-    const ids = [...new Set([...shot.subjectIds, ...subjectIds(updated, mentions)])];
+    const references = subjectIds(updated, mentions);
+    const known = new Set(
+      input.allowedFields === undefined
+        ? shot.subjectIds
+        : [...shot.subjectIds, ...subjectIds(shot, previousMentions)],
+    );
+    const added = references.filter((id) => !known.has(id));
     changes.push({
       shotId: shot.id,
       changes: {
         ...parsed.value,
-        subjectIds: ids,
+        ...(input.allowedFields === undefined || added.length
+          ? { subjectIds: [...shot.subjectIds, ...added] }
+          : {}),
         ...(dialogues === undefined ? {} : { dialogues }),
       },
     });

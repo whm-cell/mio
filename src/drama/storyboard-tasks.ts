@@ -18,6 +18,8 @@ import type {
   ExistingShotParameters,
   GenerateStoryboardInput,
   ReworkStoryboardInput,
+  StoryboardAllowedFields,
+  StoryboardAnalysisResult,
   StoryboardGeneratePlan,
   StoryboardReworkPlan,
   StoryboardTaskAction,
@@ -91,19 +93,30 @@ function planTask(
   input: GenerateStoryboardInput | ReworkStoryboardInput,
   snapshot: FrozenChat,
   existingShots: readonly ExistingShotParameters[] | undefined,
+  allowedFields: StoryboardAllowedFields | undefined,
 ): {
   plan: StoryboardGeneratePlan | StoryboardReworkPlan;
   requiredSubjects: ReadonlySet<string> | undefined;
 } {
   const fits = promptBudget(snapshot);
   if ('mode' in input) {
-    const selection = targetShots(loaded.current, input);
+    const selection = targetShots(
+      loaded.current,
+      allowedFields === undefined ? input : { ...input, targetShotIds: Object.keys(allowedFields) },
+    );
     const requiredSubjects =
       input.mode === 'execute'
         ? new Set(selection.shots.flatMap((shot) => [...shotSubjectMentions(shot)]))
         : undefined;
     if (requiredSubjects !== undefined) checkRequiredSubjects(base.subjects, requiredSubjects);
-    const rich = { ...base, mode: input.mode, ...selection };
+    const rich = {
+      ...base,
+      mode: input.mode,
+      ...selection,
+      ...(allowedFields === undefined
+        ? {}
+        : { analysisTaskId: input.analysisTaskId!, allowedFields }),
+    };
     const subjects = fits(storyboardReworkSpec().buildInput({ ...rich, partial: false }))
       ? base.subjects
       : scopedFacts(
@@ -115,7 +128,7 @@ function planTask(
               ...dialogues.flatMap(({ subjectId }) => (subjectId === undefined ? [] : [subjectId])),
             ]),
           ),
-          input.targetShotIds === undefined,
+          allowedFields === undefined && input.targetShotIds === undefined,
         );
     const context = { ...rich, subjects };
     return {
@@ -207,6 +220,32 @@ async function findStoryboardWorkbook(
   return source;
 }
 
+async function confirmedReworkFields(
+  client: PoolClient,
+  ownerId: string,
+  loaded: StoryboardTaskSnapshot,
+  input: ReworkStoryboardInput,
+): Promise<StoryboardAllowedFields> {
+  const { episode, project, current } = loaded;
+  const { rows } = await client.query<{ output: StoryboardAnalysisResult | null }>(
+    `SELECT output FROM mio_drama_tasks WHERE owner_id=$1 AND project_id=$2 AND item_id=$3 AND id=$4
+      AND action='storyboard_rework' AND state='succeeded' AND input->>'mode'='analyze'
+      AND base_revision=$5 AND input->'current'->>'id'=$6`,
+    [ownerId, project.id, episode.id, input.analysisTaskId, input.baseSetRevision, current!.id],
+  );
+  const analysis = rows[0]?.output;
+  const approved = new Map(analysis?.targets.map(({ shotId, fields }) => [shotId, fields]));
+  const selected = input.targetShotIds ?? [...approved.keys()];
+  if (
+    !analysis ||
+    analysis.needsClarification ||
+    !selected.length ||
+    selected.some((id) => !approved.has(id))
+  )
+    throw new DramaError(HTTP_STATUS.CONFLICT, 'STORYBOARD_REWORK_ANALYSIS_CONFLICT');
+  return Object.fromEntries(selected.map((id) => [id, approved.get(id)!]));
+}
+
 export class StoryboardTaskStore {
   private readonly storyboards: StoryboardTaskPersistence;
   constructor(storyboards: StoryboardTaskPersistence) {
@@ -246,6 +285,10 @@ export class StoryboardTaskStore {
       if (rework && current === null)
         throw new DramaError(HTTP_STATUS.CONFLICT, 'STORYBOARD_REQUIRED');
       checkSetRevision(current, input.baseSetRevision);
+      const allowedFields =
+        rework && input.analysisTaskId !== undefined
+          ? await confirmedReworkFields(client, ownerId, loaded, input)
+          : undefined;
       if (!rework && !workbook && (episode.status === 'draft' || !episode.text.trim()))
         throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_REQUIRED');
       const workbookSource = workbook
@@ -265,11 +308,11 @@ export class StoryboardTaskStore {
         current !== null && !rework && !workbook
           ? await this.storyboards.generationParameters(client, current.id)
           : undefined;
-      return { loaded, subjects, style, workbookSource, existingShots };
+      return { loaded, subjects, style, workbookSource, existingShots, allowedFields };
     });
     if (source.response !== undefined) return source.response;
 
-    const { loaded, subjects, style, workbookSource, existingShots } = source;
+    const { loaded, subjects, style, workbookSource, existingShots, allowedFields } = source;
     const { episode, project, current } = loaded;
     if (workbookSource !== undefined && readWorkbook === undefined)
       throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
@@ -310,7 +353,7 @@ export class StoryboardTaskStore {
       requiredSubjects: ReadonlySet<string> | undefined;
     } =
       workbookRows === undefined
-        ? planTask(base, loaded, input, snapshot, existingShots)
+        ? planTask(base, loaded, input, snapshot, existingShots, allowedFields)
         : {
             plan: planWorkbookPrompts(
               {

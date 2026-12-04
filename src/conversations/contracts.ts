@@ -59,12 +59,29 @@ export interface ConversationAudioTurn {
   selectAudioVoice(voiceRef: string): Promise<AudioSelection>;
 }
 
+export interface ScriptDraftPlan {
+  readonly revision: number;
+  readonly episodeCount: number | null;
+  readonly maxBodyBytes: number;
+}
+export interface ScriptDraftProgress {
+  readonly segment: number;
+  readonly episodeCount: number;
+  readonly episode: number;
+  readonly scene: number;
+}
+export interface ScriptContinuation {
+  readonly originMessageId: string;
+  readonly progress: ScriptDraftProgress;
+}
 export interface ConversationTurnContext {
   readonly purpose: ConversationPurpose;
   /** Validated UTF-8 JSON from the trusted project resolver for this turn. */
   readonly projectContext?: string;
   readonly scriptWriting?: true;
   readonly audio?: ConversationAudioTurn;
+  readonly scriptDraft?: ScriptDraftPlan;
+  readonly scriptContinuation?: ScriptContinuation;
 }
 
 export interface Conversation {
@@ -106,14 +123,27 @@ export interface ConversationRun {
   };
   observe(observation: ModelObservation): Promise<void>;
 }
+export type ScriptResumeError =
+  'SCRIPT_DRAFT_PLAN_MISSING' | 'SCRIPT_DRAFT_PROGRESS_UNAVAILABLE' | 'SCRIPT_DRAFT_SOURCE_CHANGED';
+
 export interface Receipt {
   conversationId: string;
   requestId: string;
   status: RequestStatus;
   error?: string;
   truncation?: typeof outputTruncation;
+  scriptProgress?: ScriptDraftProgress;
+  scriptResumeError?: ScriptResumeError;
 }
 export interface CompletedTurnText {
+  scriptDraft?: {
+    readonly episodeCount: number;
+    readonly complete: boolean;
+    readonly segment: number;
+    readonly progress?: ScriptDraftProgress;
+  };
+  workspaceRevision?: number;
+  hasTools?: true;
   userText: string;
   text: string;
   truncation?: typeof outputTruncation;
@@ -372,7 +402,13 @@ export interface ConversationEngine {
   /** Null means the native log has not been materialized; actual read failures still reject. */
   retainedAssetIds?(id: string): Promise<string[] | null>;
   rename(id: string, title: string): Promise<string>;
-  history(id: string, afterSeq: number, limit: number, signal?: AbortSignal): Promise<HistoryPage>;
+  history(
+    id: string,
+    afterSeq: number,
+    limit: number,
+    signal?: AbortSignal,
+    projectDrafts?: true,
+  ): Promise<HistoryPage>;
   /** Exact native input identity, never a request id, sequence guess or current surface lookup. */
   readCompletedTurnText?(
     id: string,

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm';
+import type { Receipt } from '../../src/conversations/contracts.ts';
 import { dramaFixture } from './fixture.ts';
 import { protocolResponse } from '../onelink/fixture.ts';
 import { makeChatRouteFixture } from '../providers/fixtures/onelink-routes-fixture.ts';
@@ -1589,6 +1590,204 @@ it('adopts an auto DNF full draft, preserves scoped edits and distinct continuat
   ).toEqual([9, 8, 7, 6, 5, 4]);
 }, 20000);
 
+it('automatically continues one definite cutoff, explicitly continues a later checkpoint once, and adopts one native manuscript', async () => {
+  const p = await project('');
+  const path = base(p.id) + '/script';
+  const { conversationId } = await json<{ conversationId: string }>(
+    await call(path + '/dialogue', { modelRef: chat.modelRef }),
+    201,
+  );
+  const conversation = '/api/v1/conversations/' + conversationId;
+  const requestId = randomUUID();
+  const receiptPath = conversation + '/requests/' + requestId;
+  const userText = '【目标集数：自动；单集时长：自动】\n请写一部跨越几十年的连载漫剧，完成结局。';
+  const first = '## 第1集：少年\n### 第1场：闸口\n小宁把钥匙寄存在闸口。';
+  const second = '## 第2集：归乡\n### 第1场：站台\n小宁成年后回家，发现闸口已拆。';
+  const third = '## 第3集：线索\n### 第1场：门厅\n小宁重遇旧友，拿到钥匙。';
+  const last = '## 第4集：重逢\n### 第1场：茶馆\n两人用钥匙打开箱子，修复家族来往。';
+  const initial = f.modelRequests.length;
+  f.respond(
+    '<!-- mio-draft:4 -->\n\n' + first + '\n\n## 第2集：归乡\n### 第1场：站台\n截断片段甲',
+    'max-tokens',
+  );
+  f.respond(second + '\n\n## 第3集：线索\n### 第1场：门厅\n截断片段乙', 'max-tokens');
+  await json(await call(conversation + '/messages', { requestId, text: userText }), 202);
+  const progress = { segment: 1, episodeCount: 4, episode: 3, scene: 1 };
+  await expect
+    .poll(async () => json<Receipt>(await call(receiptPath)), { timeout: 12000 })
+    .toMatchObject({
+      requestId,
+      status: 'completed',
+      truncation: { reason: 'max-tokens' },
+      scriptProgress: progress,
+    });
+  expect(f.modelRequests).toHaveLength(initial + 2);
+  const before = await json<ScriptWorkspaceRow>(await call(path));
+  const rejected = {
+    requestId: randomUUID(),
+    baseRevision: before.revision,
+    conversationId,
+    turnRequestId: requestId,
+  };
+  expect(await json(await call(path + '/adoptions', rejected), 201)).toMatchObject({
+    revision: before.revision,
+    text: '',
+    applied: false,
+  });
+  await error(
+    await call(receiptPath + '/resume', { segment: 1 }, 'POST', f.other.cookie),
+    404,
+    'CONVERSATION_NOT_FOUND',
+  );
+  f.respond(third + '\n\n' + last + '\n\n<!-- mio-draft-end -->');
+  await Promise.all(
+    [1, 1].map(async (segment) =>
+      expect(
+        await json<Receipt>(await call(receiptPath + '/resume', { segment }), 202),
+      ).toMatchObject({ requestId }),
+    ),
+  );
+  const complete = { conversationId, requestId, status: 'completed' };
+  await expect
+    .poll(async () => json<Receipt>(await call(receiptPath)), { timeout: 12000 })
+    .toEqual(complete);
+  expect(await json(await call(receiptPath + '/resume', { segment: 1 }), 202)).toEqual(complete);
+  expect(
+    await json(await call(conversation + '/messages', { requestId, text: userText }), 202),
+  ).toEqual(complete);
+  expect(f.modelRequests).toHaveLength(initial + 3);
+  const sent = f.modelRequests.slice(initial).map(({ body }) => promptMessages(body));
+  expect(sent[0]!.join('\n')).toContain('本段上限为 2048 tokens');
+  expect(sent[1]!.at(-1)).toContain('只从“### 第1场：场名”重写第2集');
+  expect(sent[2]!.at(-1)).toContain('只从“### 第1场：场名”重写第3集');
+  const text = [first, second, third, last].join('\n\n');
+  const history = await json(await call(conversation + '/history'));
+  expect(history).toMatchObject({
+    items: [
+      { role: 'user', text: userText },
+      { role: 'assistant', text },
+      { role: 'status', status: 'completed' },
+    ],
+  });
+  expect(
+    await json(await call(path + '/adoptions', { ...rejected, requestId: randomUUID() }), 201),
+  ).toMatchObject({
+    revision: before.revision + 1,
+    text,
+    applied: true,
+    dialogueSettings: { episodeCount: null, episodeDurationSeconds: null },
+  });
+  expect(await json(await call(path))).toMatchObject({ text, revision: before.revision + 1 });
+  const {
+    rows: [audit],
+  } = await f.pool.query(
+    'SELECT model_observations FROM mio_conversation_requests WHERE conversation_id=$1 AND request_id=$2',
+    [conversationId, requestId],
+  );
+  expect(audit.model_observations.map(({ finish }: { finish: string }) => finish)).toEqual([
+    'max-tokens',
+    'max-tokens',
+    'stop',
+  ]);
+}, 30000);
+
+it('keeps a stopped continuation with missing ending out of the workspace and prevents further replay', async () => {
+  const p = await project('');
+  const path = base(p.id) + '/script';
+  const { conversationId } = await json<{ conversationId: string }>(
+    await call(path + '/dialogue', { modelRef: chat.modelRef }),
+    201,
+  );
+  const conversation = '/api/v1/conversations/' + conversationId;
+  const requestId = randomUUID();
+  const receiptPath = conversation + '/requests/' + requestId;
+  const initial = f.modelRequests.length;
+  f.respond(
+    '<!-- mio-draft:2 -->\n## 第1集：相遇\n### 第1场：大厅\n小宁借伞。\n### 第2场：门外\n截断',
+    'max-tokens',
+  );
+  f.respond('### 第2场：门外\n小宁尚未找到归路。');
+  await json(
+    await call(conversation + '/messages', { requestId, text: '【目标集数：2集】\n创作一份剧本' }),
+    202,
+  );
+  await expect
+    .poll(async () => json<Receipt>(await call(receiptPath)), { timeout: 12000 })
+    .toMatchObject({
+      status: 'failed',
+      error: 'SCRIPT_DRAFT_INCOMPLETE',
+    });
+  expect(f.modelRequests).toHaveLength(initial + 2);
+  await error(
+    await call(receiptPath + '/resume', { segment: 1 }),
+    409,
+    'SCRIPT_DRAFT_RESUME_UNAVAILABLE',
+  );
+  await error(
+    await call(path + '/adoptions', {
+      requestId: randomUUID(),
+      baseRevision: 3,
+      conversationId,
+      turnRequestId: requestId,
+    }),
+    409,
+    'CONVERSATION_TURN_NOT_COMPLETED',
+  );
+  expect(await json(await call(path))).toMatchObject({ text: '', revision: 3 });
+}, 20000);
+
+it('keeps the original cutoff and stops before provider continuation when the owner edits the workspace', async () => {
+  const p = await project('');
+  const path = base(p.id) + '/script';
+  const { conversationId } = await json<{ conversationId: string }>(
+    await call(path + '/dialogue', { modelRef: chat.modelRef }),
+    201,
+  );
+  const conversation = '/api/v1/conversations/' + conversationId;
+  const requestId = randomUUID();
+  const receiptPath = conversation + '/requests/' + requestId;
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const before = f.modelRequests.length;
+  f.modelResponses.push(async (request) => {
+    entered.resolve();
+    await release.promise;
+    return protocolResponse(
+      request,
+      '<!-- mio-draft:1 -->\n## 第1集：回家\n### 第1场：湖岸\n阿青找到渡船。\n### 第2场：归途\n阿青登船',
+      false,
+      { ending: 'max-tokens' },
+    );
+  });
+  await json(
+    await call(conversation + '/messages', { requestId, text: '请写一个回家的剧本' }),
+    202,
+  );
+  const text = '用户在模型等待时保存的正文。';
+  try {
+    await entered.promise;
+    await json(
+      await call(path + '/text', { requestId: randomUUID(), baseRevision: 3, text }, 'PUT'),
+    );
+  } finally {
+    release.resolve();
+  }
+  await expect
+    .poll(async () => json<Receipt>(await call(receiptPath)), { timeout: 12000 })
+    .toMatchObject({
+      status: 'completed',
+      truncation: { reason: 'max-tokens' },
+      scriptResumeError: 'SCRIPT_DRAFT_SOURCE_CHANGED',
+    });
+  await error(
+    await call(receiptPath + '/resume', { segment: 0 }),
+    409,
+    'SCRIPT_DRAFT_RESUME_UNAVAILABLE',
+  );
+  expect(f.modelRequests).toHaveLength(before + 1);
+  expect(await json(await call(path))).toMatchObject({ text, revision: 4 });
+});
+
 it('accepts a complete one-minute single episode and restores its targets across a fresh script read and confirmation', async () => {
   const p = await project('');
   const path = base(p.id) + '/script';
@@ -1597,10 +1796,47 @@ it('accepts a complete one-minute single episode and restores its targets across
     await call(path + '/dialogue', { modelRef: chat.modelRef }),
     201,
   );
-  const prompt = '【单集时长：60秒】\n只写一分钟单集小品，描写阿青在操场找到信。';
+  const prompt =
+    '【单集时长：60秒】\n只写一分钟单集小品，描写阿青在操场找到信。请标注各场次约多少秒。';
   const reply =
-    '## 第1集：操场\n### 第1场：傍晚操场\n旁白：阿青从看台捡起失落的信，回身交还给同学。';
-  const adopted = await completedDialogue(path, conversationId, { revision: 3 }, prompt, reply);
+    '## 第1集：操场\n### 第1场：傍晚操场（约60秒）\n画面：阿青从看台捡起一封信，回身交还给同学。\n旁白：找了一整天的信，原来被风吹到了这里。';
+  const missingNarrator = await completedDialogue(
+    path,
+    conversationId,
+    { revision: 3 },
+    prompt,
+    reply.replace('旁白：', '画外广播：'),
+  );
+  expect(missingNarrator).toMatchObject({
+    applied: false,
+    draftIssue: 'NARRATION_FORMAT_INVALID',
+    revision: 3,
+    text: '',
+  });
+  const wrongEstimate = await completedDialogue(
+    path,
+    conversationId,
+    { revision: 3 },
+    prompt,
+    reply.replace('约60秒', '约70秒'),
+  );
+  expect(wrongEstimate).toMatchObject({
+    applied: false,
+    draftIssue: 'SCENE_DURATION_MISMATCH',
+    revision: 3,
+    text: '',
+  });
+  const adopted = await completedDialogue(
+    path,
+    conversationId,
+    { revision: 3 },
+    prompt,
+    '<!-- mio-draft:1 -->\n' + reply + '\n<!-- mio-draft-end -->',
+  );
+  const history = await json<{ items: { role: string; text?: string }[] }>(
+    await call('/api/v1/conversations/' + conversationId + '/history'),
+  );
+  expect(history.items.filter(({ role }) => role === 'assistant').at(-1)?.text).toBe(reply);
   expect(adopted).toMatchObject({
     applied: true,
     revision: 4,

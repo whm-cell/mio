@@ -110,6 +110,16 @@ BYOK 选模和 fresh 输入另可返回 404 PROVIDER_NOT_CONFIGURED；409 PROVID
 
 `list_video_models` 保留模型可用状态及各模式的 `mode`、`supported`。当前可用且支持 `text_to_video` 的模型在目录约束齐备时，才在该模式下返回 `submitParameters`。`required` 列出提交时必传的 `modelRef`、`prompt`，以及该型号要求的 `resolution`。`maxPromptCodepoints` 给出提示词的有效 Unicode 码点上限。`ratios`、`resolutions`、`durationSeconds` 分别列出 `ratio`、`resolution`、`durationSeconds` 的精确可选值，空列表表示对应字段应省略。`supportsGenerateAudio`、`supportsWatermark` 为 `true` 时对应字段可传 `true` 或 `false`，为 `false` 时应省略该字段。`submit_video_job` 只受理文生视频，提交时仍以当前能力校验为准。
 
+整稿创作与明确整稿重写可在同一回执下使用原生剧本接续。服务端以该项目和原始用户输入冻结工作区修订及集数要求，模型按路由真实的每段输出预算给出可核总集数及完结标记。只有完成持久化的原生 max-tokens、有效总集数和可保留的完整场次同时存在时，才使用同一模型从未完场自动接续一次。讨论、局改、附件、含工具结果、取消、失败或不明出站不会自动接续。自然结束并可采纳的既有格式无须增加标记。
+
+每段保留原生正文及模型观测。对话历史隐藏内部接续提示、计划与结束标记及被替换的片段，以最后一段的历史序号提供统一正文及轮次状态。接续期间使用同一 requestId 的状态通知，结算后从历史刷新合并正文。首段依旧可见。整稿需所有既定集和连续、有正文的场次，并在真实完成最后一场后交付结束标记，才可采纳已接续的内容。
+
+若自动接续再次确定截断并推进了断点，回执及 snapshot 带 `scriptProgress={segment,episodeCount,episode,scene}`。segment 从 0 开始，episodeCount 是首段已核定的计划总集数，episode 和 scene 是待重写的未完成场。截断且缺少计划、可核的下一场或原工作区已改变时，可带 `scriptResumeError`，分别为 SCRIPT_DRAFT_PLAN_MISSING、SCRIPT_DRAFT_PROGRESS_UNAVAILABLE、SCRIPT_DRAFT_SOURCE_CHANGED。原部分稿可读。
+
+### POST /api/v1/conversations/{id}/requests/{requestId}/resume
+
+绑定剧本会话的所有者传入 `{segment}`，值取当前回执的 scriptProgress。成功返回 202 同一 requestId 的回执，并从该场接续一段。同一已受理 segment 回放只读同一回执。原工作区修订、当前最新原 turn、同一模型配置和原生确定截断必须仍匹配。冲突返回 SCRIPT_DRAFT_SOURCE_CHANGED、SCRIPT_DRAFT_MODEL_CHANGED 或 SCRIPT_DRAFT_RESUME_UNAVAILABLE。重启后可读已结算截断的进度，已占用但未结算的段保留 unknown，不补发。结束但未完成已冻结范围返回 failed / SCRIPT_DRAFT_INCOMPLETE。对话 schema 增量添加可空的剧本进度元数据列，已有回执不回填。
+
 ## POST /api/v1/conversations/:id/compact
 
 身份：当前登录用户与对话 owner。

@@ -33,6 +33,8 @@ import {
   dialogueExcerpt,
   readDialogueTurn,
   renderDialogueEpisode,
+  validateDialogueDelivery,
+  type DialogueDraftIssue,
 } from './script-dialogue-turn.ts';
 
 export type DramaConversations = Pick<ConversationService, 'create' | 'readCompletedTurnText'>;
@@ -209,9 +211,19 @@ async function dialogueSnapshot(
   const hasDraft = raw !== null || outlines.length > 0;
   const turn = readDialogueTurn(userText ?? '', hasDraft, source.dialogueSettings);
   const base = snapshot(project, structure, outlines, subjects.rows, style, source, turn);
+  const { scope } = turn;
+  const currentEpisodeCount =
+    scope.kind === 'rewrite' ? (raw ? dialogueEpisodes(raw).length : outlines.length) : 0;
   const context = (value: ConversationProjectSnapshot) => ({
     snapshot: value,
     ...(turn.scope.kind !== 'discussion' && { scriptWriting: true as const }),
+    ...((scope.kind === 'draft' || scope.kind === 'rewrite') && {
+      scriptDraft: {
+        revision: source.revision,
+        maxBodyBytes: MAX_EPISODE_TEXT_BYTES,
+        episodeCount: turn.settings.episodeCount ?? (currentEpisodeCount || null),
+      },
+    }),
   });
   if (!hasDraft || !projectContextFits(base)) return context(base);
   const draft =
@@ -222,7 +234,6 @@ async function dialogueSnapshot(
   }
   if (userText === undefined) return context(base);
 
-  const { scope } = turn;
   if (scope.kind === 'discussion') {
     const summary = withDraft(base, '当前有效剧本', '正文超出会话可用空间，本轮提供大纲。');
     return context(projectContextFits(summary) ? summary : base);
@@ -382,10 +393,10 @@ export class DramaDialogue {
       if (workspace.conversationId !== input.conversationId)
         throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_CONVERSATION_MISMATCH');
     };
-    type Adoption = ScriptWorkspaceRow & { applied: boolean } & Pick<
-        Awaited<ReturnType<DramaConversations['readCompletedTurnText']>>,
-        'truncation'
-      >;
+    type Adoption = ScriptWorkspaceRow & {
+      applied: boolean;
+      draftIssue?: DialogueDraftIssue;
+    } & Pick<Awaited<ReturnType<DramaConversations['readCompletedTurnText']>>, 'truncation'>;
     const prior = await db.read(async (client) => {
       const existing = await db.replayed<Adoption>(
         client,
@@ -416,11 +427,12 @@ export class DramaDialogue {
           projectId,
           input.baseRevision,
         );
-        void project;
         editable(workspace);
         checkConversation(workspace);
         if (body.truncation !== undefined)
           return { ...workspace, applied: false, truncation: body.truncation };
+        if (body.workspaceRevision !== undefined && body.workspaceRevision !== workspace.revision)
+          throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_DRAFT_SOURCE_CHANGED');
 
         const current = (await this.workspace.structure(client, projectId))?.data ?? null;
         const useEpisodes = current !== null || !workspace.text.trim();
@@ -449,6 +461,8 @@ export class DramaDialogue {
         const previous = numbered.length ? episodeDraft(numbered) : workspace.text;
         const text = applyDialogueTurn(previous, body.text, turn);
         if (text === null) return { ...workspace, applied: false };
+        const draftIssue = validateDialogueDelivery(body.text, turn, project.creationMode);
+        if (draftIssue) return { ...workspace, applied: false, draftIssue };
         if (
           current &&
           turn.scope.kind !== 'rewrite' &&

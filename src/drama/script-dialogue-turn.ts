@@ -1,5 +1,6 @@
 import { MAX_DRAMA_EPISODE_NUMBER, MAX_DRAMA_EPISODES } from './script-contracts.ts';
 import type { ScriptDialogueSettings } from './script-contracts.ts';
+import type { CreationMode } from './contracts.ts';
 
 const serial = '[0-9零〇一二两三四五六七八九十百]+';
 const episodeReference = new RegExp('第\\s*(' + serial + ')\\s*集', 'gu');
@@ -16,6 +17,7 @@ interface DialogueTurn {
   readonly settings: ScriptDialogueSettings;
   readonly appendCount: number | null;
   readonly acceptsTeaser: boolean;
+  readonly sceneEstimates: boolean;
 }
 
 function sectionNumber(raw: string): number {
@@ -205,6 +207,10 @@ export function readDialogueTurn(
     settings: { episodeCount, episodeDurationSeconds },
     appendCount: specifiedCount ?? (/下一集|新一集|新的一集/u.test(text) ? 1 : null),
     acceptsTeaser: explicitPartial.test(text),
+    sceneEstimates:
+      /(?:分场|各场|每场|场次).{0,18}(?:秒|时长|用时|时间码)|(?:标注|标明|写出|注明).{0,18}(?:各场|每场|分场|场次)|(?:scene durations|duration (?:for|of) each scene|timecode for each scene)/iu.test(
+        text,
+      ),
   };
 }
 
@@ -357,6 +363,53 @@ export function applyDialogueTurn(previous: string, incoming: string, turn: Dial
   )
     return null;
   return [previous.trimEnd(), ...added].filter(Boolean).join('\n\n');
+}
+
+export type DialogueDraftIssue = 'NARRATION_FORMAT_INVALID' | 'SCENE_DURATION_MISMATCH';
+
+const narrationLine = /^\s*(?:\*\*)?(?:旁白|Narration)(?:\*\*)?\s*[：:]\s*([^\r\n]+)/imu;
+const visualLine = /^\s*(?:\*\*)?(?:画面|Visual)(?:\*\*)?\s*[：:]\s*([^\r\n]+)/imu;
+const sceneEstimate =
+  /(?:^|[ \t（(])(?:约|预计|≈|~)?[ \t]*(\d{1,4})[ \t]*(?:秒|s(?:ec(?:onds?)?)?)(?:[ \t]*[)）])?[ \t]*$/iu;
+
+function hasSceneLabel(scene: string, label: RegExp): boolean {
+  const text = label.exec(scene)?.[1]?.trim();
+  return text !== undefined && !/^(?:无|none|n\/a)$/iu.test(text) && hasBody(text);
+}
+
+/** Confirm only newly delivered whole episodes. Existing scene edits keep their scope. */
+export function validateDialogueDelivery(
+  text: string,
+  turn: DialogueTurn,
+  mode: CreationMode,
+): DialogueDraftIssue | undefined {
+  if (!['draft', 'rewrite', 'append'].includes(turn.scope.kind)) return;
+  const target = turn.settings.episodeDurationSeconds;
+  for (const episode of sections(text, '集')) {
+    const source = body(text, episode);
+    const scenes = sections(source, '场');
+    if (
+      mode === 'narration' &&
+      (!scenes.length ||
+        scenes.some((scene) => {
+          const content = body(source, scene);
+          return !hasSceneLabel(content, narrationLine) || !hasSceneLabel(content, visualLine);
+        }))
+    )
+      return 'NARRATION_FORMAT_INVALID';
+    if (target === null) continue;
+    const estimates = scenes.map(({ title }) => {
+      const seconds = sceneEstimate.exec(title)?.[1];
+      return seconds === undefined ? null : Number(seconds);
+    });
+    if (
+      (turn.sceneEstimates || estimates.some((seconds) => seconds !== null)) &&
+      (!estimates.length ||
+        estimates.some((seconds) => seconds === null || seconds === 0) ||
+        estimates.reduce<number>((total, seconds) => total + (seconds ?? 0), 0) !== target)
+    )
+      return 'SCENE_DURATION_MISMATCH';
+  }
 }
 
 export function dialogueEpisodes(text: string) {

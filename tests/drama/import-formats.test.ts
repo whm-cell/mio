@@ -23,6 +23,15 @@ describe('剧本原件', () => {
     expect(parseScriptDocument('script.md', Buffer.from('# 场景一  \n灯亮\n'))).toBe(
       '# 场景一  \n灯亮\n',
     );
+    expect(parseScriptDocument('剧本.markdown', Buffer.from('# 标题  \n换行'))).toBe(
+      '# 标题  \n换行',
+    );
+  });
+
+  it('拒绝 .doc 并提示转成 .docx', () => {
+    expect(() => parseScriptDocument('剧本.DOC', Buffer.from('剧本内容'))).toThrow(
+      expect.objectContaining({ ...invalid, message: expect.stringContaining('转换为 .docx') }),
+    );
   });
 
   it('还原 Word 段落、行内断行、实体与表格内正文', () => {
@@ -99,12 +108,13 @@ describe('Excel 分镜原件', () => {
       'shared',
     );
     const [first, second] = parseStoryboardWorkbook(workbook, 'project');
-    expect(first).toEqual({
+    expect(first).toMatchObject({
       episodeNumber: 7,
       title: '初遇 & 路口',
       shots: [
         {
           shotNumber: 8,
+          sourceRow: { sheetNumber: 2, rowNumber: 7, headerRow: 1, sheetName: '007、初遇 & 路口' },
           description: '门外 & 风',
           framing: '近景',
           cameraMotion: '固定机位',
@@ -120,6 +130,7 @@ describe('Excel 分镜原件', () => {
         },
         {
           shotNumber: 3,
+          sourceRow: { rowNumber: 1_048_576 },
           description: '小雨挥手',
           framing: '中景',
           cameraMotion: '跟拍镜头',
@@ -169,6 +180,23 @@ describe('Excel 分镜原件', () => {
     }
   });
 
+  it.each([
+    ['07_城门', '城门'],
+    ['07城门', '城门'],
+    ['07', '未命名'],
+  ])('从工作表名 %s 保留原集号和物理行', (name, title) => {
+    expect(
+      parseStoryboardWorkbook(
+        storyboardWorkbook([
+          { name, rows: [storyboardHeaders, storyboardShotRow], rowNumbers: [2, 5] },
+        ]),
+        'project',
+      ),
+    ).toMatchObject([
+      { episodeNumber: 7, title, shots: [{ sourceRow: { sheetName: name, rowNumber: 5 } }] },
+    ]);
+  });
+
   it('拒绝项目集号冲突和超过 200 张有效工作表', () => {
     const data = { name: '02.显式集号', rows: [storyboardHeaders, storyboardShotRow] };
     expect(() =>
@@ -188,19 +216,51 @@ describe('Excel 分镜原件', () => {
     );
   });
 
-  it('首个有值的工作表行必须是第 1 行且严格匹配分镜模板', () => {
-    const bodies = [
-      [null, storyboardHeaders, storyboardShotRow],
-      [['封面说明'], storyboardHeaders, storyboardShotRow],
-      [[...storyboardHeaders, '备注'], storyboardShotRow],
-    ];
-    for (const rows of bodies) {
-      expect(() =>
-        parseStoryboardWorkbook(storyboardWorkbook([{ name: '分镜', rows }]), 'project'),
-      ).toThrow(
-        expect.objectContaining({ ...invalid, message: expect.stringContaining('第 1 行的表头') }),
-      );
-    }
+  it('读取说明下方乱序和别名表头，保留实体、额外列与原行号', () => {
+    const bytes = storyboardWorkbook([
+      {
+        name: '3、北窗',
+        rowNumbers: [1, 11, 14, 37],
+        rows: [
+          ['分镜制作说明'],
+          ['出场角色', 'Shot Size', '动作描述', '镜次', 'Duration', '关键道具', '备注'],
+          ['小雨', '近景', '握住铜戒', 7, 8, '铜戒', '横版专用'],
+          [null, null, '炉火熄灭', null, null, null, '空镜'],
+        ],
+      },
+    ]);
+    const [episode] = parseStoryboardWorkbook(bytes, 'project');
+    expect(episode).toMatchObject({
+      episodeNumber: 3,
+      title: '北窗',
+      shots: [
+        {
+          shotNumber: 7,
+          description: '握住铜戒',
+          framing: '近景',
+          durationSeconds: 8,
+          sourceRow: { sheetNumber: 1, sheetName: '3、北窗', headerRow: 11, rowNumber: 14 },
+          sourceFields: expect.arrayContaining([{ column: 7, header: '备注', value: '横版专用' }]),
+          subjects: { 人物: '小雨', 道具: '铜戒' },
+        },
+        {
+          shotNumber: 1,
+          description: '炉火熄灭',
+          framing: '中景',
+          cameraMotion: '固定机位',
+          durationSeconds: 5,
+          sourceRow: { rowNumber: 37 },
+        },
+      ],
+    });
+    expect(() =>
+      parseStoryboardWorkbook(
+        storyboardWorkbook([
+          { name: '说明', rowNumbers: [61, 62], rows: [storyboardHeaders, storyboardShotRow] },
+        ]),
+        'project',
+      ),
+    ).toThrow(expect.objectContaining(invalid));
   });
 
   it.each([
@@ -210,13 +270,12 @@ describe('Excel 分镜原件', () => {
     [3, '固定', '运镜'],
     [4, '俯拍', '拍摄角度'],
     [5, '未知构图', '构图'],
-    [8, '这行缺少说话人', '台词分配'],
     [8, '小雨：', '台词分配'],
     [9, '3s', '分镜时长'],
     [9, '16秒', '分镜时长'],
     [9, '04s', '分镜时长'],
-    [9, '4 S', '分镜时长'],
-    [9, '4', '分镜时长'],
+    [9, '4 ss', '分镜时长'],
+    [9, '4分钟', '分镜时长'],
     [9, 4.5, '分镜时长'],
   ])('拒绝第 %i 列无效值 %s', (column, value, field) => {
     const row: (string | number)[] = [...storyboardShotRow];

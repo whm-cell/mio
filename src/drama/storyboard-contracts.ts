@@ -1,10 +1,11 @@
 import type { EpisodeRow, ProjectRow } from './contracts.ts';
-import type { ImportedShot } from './imports/index.ts';
+import type { ImportedShot, WorkbookRowLocation } from './imports/index.ts';
 
 export interface ShotDialogue {
   readonly speaker: string;
   readonly text: string;
   readonly subjectId?: string;
+  readonly voiceRef?: string;
   readonly emotion?: string;
   readonly speed?: number;
 }
@@ -35,14 +36,16 @@ export interface DraftAssetReference {
 }
 
 export interface CreationForm {
-  readonly videoFramePrompt: string;
+  readonly videoFramePrompt: string | null;
+  readonly imagePromptOverride?: string | null;
+  readonly videoPromptOverride?: string | null;
   readonly firstFrameAssetId: string | null;
   readonly lastFrameAssetId: string | null;
   readonly references: readonly DraftAssetReference[];
 }
 
 export const emptyCreationForm: CreationForm = {
-  videoFramePrompt: '',
+  videoFramePrompt: null,
   firstFrameAssetId: null,
   lastFrameAssetId: null,
   references: [],
@@ -73,6 +76,7 @@ export interface ShotRow extends ShotFields {
   readonly episodeId: string;
   readonly setId: string;
   readonly sortOrder: number;
+  readonly sourceRow?: WorkbookRowLocation | null;
   readonly revision: number;
   readonly finalImageCandidateId: string | null;
   readonly finalVideoCandidateId: string | null;
@@ -102,6 +106,8 @@ export interface ShotAudioClipRow {
   readonly voiceRef: string;
   readonly transcript: string;
   readonly durationMs: number | null;
+  readonly speed?: number | null;
+  readonly dialogueSpeed?: number | null;
 }
 
 export interface ShotContext {

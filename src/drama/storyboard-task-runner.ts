@@ -4,6 +4,7 @@ import type { PromptRuntime } from '../prompts/runner.ts';
 import type { AccountCredentialSnapshot } from '../providers/contracts.ts';
 import { executeDramaPrompt } from './prompt-execution.ts';
 import { reworkPromptChunks } from './storyboard-plan.ts';
+import { workbookSpec } from './storyboard-workbook-spec.ts';
 import {
   generationTotalsIssue,
   reworkTotalsIssue,
@@ -15,13 +16,17 @@ import {
   shotRequirementIssue,
   STORYBOARD_REQUIREMENTS_UNMET,
 } from './storyboard-spec-requirements.ts';
-import { STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST } from './storyboard-task-contracts.ts';
+import {
+  STORYBOARD_REWORK_FIELD_SCOPE_VIOLATION,
+  STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST,
+} from './storyboard-task-contracts.ts';
 import type {
   StoryboardGeneratePlan,
   StoryboardGeneratePromptInput,
   StoryboardReworkResult,
   StoryboardTaskOutput,
   StoryboardTaskRow,
+  StoryboardWorkbookPlan,
 } from './storyboard-task-contracts.ts';
 import type { StoryboardTaskStore } from './storyboard-tasks.ts';
 import type { DramaProviders, DramaTaskStore } from './tasks.ts';
@@ -66,6 +71,7 @@ async function runChunks<TInput, TOutput>(
       const specific = result.issues?.find(
         ({ code }) =>
           code === STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST ||
+          code === STORYBOARD_REWORK_FIELD_SCOPE_VIOLATION ||
           code === STORYBOARD_REQUIREMENTS_UNMET,
       );
       return {
@@ -81,15 +87,25 @@ async function runChunks<TInput, TOutput>(
 function* generationPromptChunks(
   plan: StoryboardGeneratePlan,
 ): Generator<StoryboardGeneratePromptInput> {
+  const { context, instruction, subjects, existingShots, episodeTargetDurationSeconds } = plan;
   for (const text of plan.chunks) {
     yield {
-      context: plan.context,
-      instruction: plan.instruction,
-      subjects: plan.subjects,
+      context,
+      instruction,
+      subjects,
+      ...(existingShots === undefined ? {} : { existingShots }),
+      ...(episodeTargetDurationSeconds === undefined ? {} : { episodeTargetDurationSeconds }),
       text,
       partial: plan.chunks.length > 1,
     };
   }
+}
+
+function* workbookPromptChunks(
+  plan: StoryboardWorkbookPlan,
+): Generator<Parameters<typeof workbookSpec.buildInput>[0]> {
+  for (const rows of plan.workbookChunks)
+    yield { context: plan.context, instruction: plan.instruction, subjects: plan.subjects, rows };
 }
 
 function combineRework(parts: readonly StoryboardReworkResult[]): StoryboardReworkResult {
@@ -117,6 +133,22 @@ async function runPlan(
 ): Promise<TaskFailure | { readonly state: 'succeeded'; readonly output: StoryboardTaskOutput }> {
   const requirements = readStoryboardRequirements(task.input.instruction);
   if (task.action === 'storyboard_generate') {
+    if ('workbookChunks' in task.input) {
+      const result = await runChunks(
+        client,
+        task,
+        runtime,
+        store,
+        apiKey,
+        workbookSpec,
+        workbookPromptChunks(task.input),
+      );
+      if (result.state !== 'succeeded') return result;
+      return {
+        state: 'succeeded',
+        output: { mode: 'workbook', changes: result.output.flat() },
+      };
+    }
     const result = await runChunks(
       client,
       task,
@@ -138,7 +170,11 @@ async function runPlan(
         ))
     )
       return { state: 'failed', error: STORYBOARD_REQUIREMENTS_UNMET };
-    return { state: 'succeeded', output: { shots } };
+    const totalDurationSeconds = shots.reduce(
+      (total, { durationSeconds }) => total + durationSeconds,
+      0,
+    );
+    return { state: 'succeeded', output: { shots, totalDurationSeconds } };
   }
   const result = await runChunks(
     client,

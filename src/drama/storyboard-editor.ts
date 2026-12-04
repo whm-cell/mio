@@ -6,7 +6,7 @@ import { verifyDramaImportFile } from '../asset-library/project-files.ts';
 import type { AssetLibraryService } from '../asset-library/service.ts';
 import { DramaError } from './contracts.ts';
 import { checkRevision } from './database.ts';
-import { IMPORT_MAX_BYTES, parseStoryboardWorkbook } from './imports/index.ts';
+import { IMPORT_MAX_BYTES, parseStoryboardWorkbook, workbookShotFields } from './imports/index.ts';
 import { saveScriptSource } from './script-sources.ts';
 import type { StoryboardStore } from './storyboard-store.ts';
 import { shotCandidateColumns } from './storyboard-store.ts';
@@ -29,6 +29,7 @@ import type {
   ShotCandidateInput,
   ShotCandidateRow,
   ShotCreateInput,
+  ShotFields,
   ShotFinalInput,
   ShotPatchInput,
   ShotRevisionInput,
@@ -47,6 +48,13 @@ export class StoryboardEditor {
     this.store = store;
   }
 
+  private async checkDialogueVoices(ownerId: string, dialogues: ShotFields['dialogues']) {
+    const voices = new Set(
+      dialogues.flatMap(({ voiceRef }) => (voiceRef === undefined ? [] : [voiceRef])),
+    );
+    for (const voice of voices) await this.store.db.checkVoice(ownerId, voice);
+  }
+
   create(ownerId: string, episodeId: string, input: ShotCreateInput) {
     const { db } = this.store;
     return db.write(ownerId, (client) =>
@@ -55,6 +63,7 @@ export class StoryboardEditor {
         const current = await this.store.current(client, episode.id);
         checkSetRevision(current, input.baseRevision);
         const fields = await resolveShotSubjects(client, ownerId, episode.projectId, input.fields);
+        await this.checkDialogueVoices(ownerId, fields.dialogues);
         if (current === null) {
           const set = await this.store.createVersion(client, ownerId, episode, current, [fields]);
           return { ...(await this.store.listShots(client, set.id))[0]!, setRevision: set.revision };
@@ -91,7 +100,14 @@ export class StoryboardEditor {
         const fields = await resolveShotSubjects(client, ownerId, shot.projectId, {
           ...shot,
           ...input.fields,
+          ...(input.fields.creationForm === undefined
+            ? {}
+            : {
+                creationForm: { ...shot.creationForm, ...input.fields.creationForm },
+              }),
         });
+        if (input.fields.dialogues !== undefined)
+          await this.checkDialogueVoices(ownerId, input.fields.dialogues);
         const saved = await writeShotFields(client, ownerId, shot.projectId, [
           { ...fields, id: shot.id },
         ]);
@@ -143,6 +159,7 @@ export class StoryboardEditor {
           {
             ...shot,
             id,
+            sourceRow: null,
             shotNumber,
             sortOrder: positions.length,
             finalImageCandidateId: media.candidateIds.get(shot.finalImageCandidateId ?? '') ?? null,
@@ -204,14 +221,7 @@ export class StoryboardEditor {
           await db.episode(client, ownerId, episodeId);
           const current = await this.store.current(client, episodeId);
           checkSetRevision(current, input.baseSetRevision);
-          const target = (
-            await client.query<StoryboardSetRow>(
-              `SELECT ${storyboardSetColumns} FROM mio_drama_storyboard_sets WHERE episode_id=$1 AND id=$2`,
-              [episodeId, setId],
-            )
-          ).rows[0];
-          if (target === undefined)
-            throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STORYBOARD_VERSION_NOT_FOUND');
+          const target = await this.store.findVersion(client, ownerId, episodeId, setId);
           if (target.isCurrent) return target;
           await client.query('UPDATE mio_drama_storyboard_sets SET is_current=false WHERE id=$1', [
             current!.id,
@@ -255,7 +265,7 @@ export class StoryboardEditor {
     );
     const [parsed] = parseStoryboardWorkbook(file.bytes, 'episode');
     const shots = parsed!.shots.map((shot) => ({
-      ...shot,
+      ...workbookShotFields(shot),
       ...shotDirectorMeta({}),
       imagePrompt: '',
       videoPrompt: '',

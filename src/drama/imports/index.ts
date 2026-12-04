@@ -12,8 +12,13 @@ import { readStoryboardWorkbook } from './storyboard.ts';
 import { readWordScript } from './word.ts';
 
 export { IMPORT_MAX_BYTES } from './limits.ts';
-export { STORYBOARD_SHOT_FIELDS } from './shot-fields.ts';
-export type { ImportedEpisode, ImportedShot } from './shot-fields.ts';
+export { STORYBOARD_SHOT_FIELDS, workbookShotFields } from './shot-fields.ts';
+export type {
+  ImportedEpisode,
+  ImportedShot,
+  WorkbookRowLocation,
+  WorkbookShot,
+} from './shot-fields.ts';
 
 function requireBytes(bytes: Buffer): void {
   if (bytes.length > IMPORT_MAX_BYTES) importTooLarge('原文件超过 16 MiB');
@@ -35,6 +40,7 @@ export function parseScriptDocument(filename: string, bytes: Buffer): string {
   switch (extension) {
     case '.txt':
     case '.md':
+    case '.markdown':
       content = readPlainScript(bytes);
       break;
     case '.docx':
@@ -44,7 +50,9 @@ export function parseScriptDocument(filename: string, bytes: Buffer): string {
       content = readPdfScript(bytes);
       break;
     default:
-      return invalidImport('剧本须使用 TXT、Markdown、Word DOCX 或 PDF 格式');
+      return invalidImport(
+        '剧本须使用 TXT、Markdown、DOCX 或 PDF 格式，旧版 Word 请先转换为 .docx',
+      );
   }
   const text = content.replace(/\r\n?/gu, '\n');
   if (Buffer.byteLength(text) > MAX_SCRIPT_BYTES) return scriptTooLarge();

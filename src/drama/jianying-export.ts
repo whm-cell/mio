@@ -1,18 +1,23 @@
 import sharp from 'sharp';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { sha256Bytes } from '@mio/foundation/hash';
+import { sourceEndDuration } from '@mio/compute-contracts';
 import { AssetError, waitForObjectHead } from '../assets/contracts.ts';
 import type { AssetObjectStore } from '../assets/contracts.ts';
+import type { JianyingExportFormat } from './composition-contracts.ts';
 import { DramaError } from './contracts.ts';
 import {
   checkJianyingItemCount,
   jianyingDraftName,
   jianyingResourceName,
+  jianyingResourcePath,
   planJianyingDraft,
   prepareJianyingDraft,
 } from './jianying-export-draft.ts';
 import type { JianyingDraft, JianyingAsset, JianyingIdentity } from './jianying-export-draft.ts';
+import { checkJianyingNativeBudget, jianyingNativeFiles } from './jianying-export-native.ts';
 import { jianyingZipLayout, readArchiveInOrder, writeJianyingZip } from './jianying-export-zip.ts';
+import type { JianyingZipFile } from './jianying-export-zip.ts';
 
 export type { JianyingDraft, JianyingAsset } from './jianying-export-draft.ts';
 
@@ -25,7 +30,15 @@ export function jianyingExportKey(assetId: string): string {
   return `mio/raw/${assetId}/${assetId}`;
 }
 
-function checkLayout(name: string, files: readonly { path: string; sizeBytes: number }[]): void {
+function checkLayout(
+  name: string,
+  files: readonly Pick<JianyingZipFile, 'path' | 'sizeBytes'>[],
+  format: JianyingExportFormat,
+): void {
+  if (format === 'jypack') {
+    checkJianyingNativeBudget(name, files, MAX_ZIP_BYTES);
+    return;
+  }
   jianyingZipLayout(
     [
       { path: `${name}/draft_content.json`, sizeBytes: 0 },
@@ -41,14 +54,16 @@ export function checkJianyingInputBudget(
   draftName: string,
   assets: readonly Pick<JianyingAsset, 'assetId' | 'contentType' | 'sizeBytes'>[],
   itemCount: number,
+  format: JianyingExportFormat = 'directory',
 ): void {
   checkJianyingItemCount(itemCount);
   checkLayout(
     jianyingDraftName(draftName),
     assets.map((asset) => ({
-      path: `Resources/${jianyingResourceName(asset)}`,
+      path: jianyingResourcePath(format, jianyingResourceName(asset)),
       sizeBytes: asset.sizeBytes,
     })),
+    format,
   );
 }
 
@@ -109,14 +124,26 @@ export async function buildJianyingExport(
   objects: Objects,
   signal: AbortSignal,
   identity: JianyingIdentity,
+  format: JianyingExportFormat = 'directory',
 ): Promise<Archive> {
-  const plan = planJianyingDraft(draft, assets);
+  const plan = planJianyingDraft(draft, assets, format);
   const { name, resources } = plan;
-  const contentPath = `${name}/draft_content.json`;
-  const metaPath = `${name}/draft_meta_info.json`;
+  const resolvedDraft: JianyingDraft = {
+    ...draft,
+    items: draft.items.map((item) => {
+      if (!item.useSourceEnd) return item;
+      const audio = resources.get(item.assetId!)!.sourceRanges!.audio!;
+      const durationSeconds = sourceEndDuration(audio, item.sourceStartSeconds, item.speed);
+      if (durationSeconds <= 0)
+        throw new DramaError(HTTP_STATUS.CONFLICT, 'JIANYING_SOURCE_WINDOW_INVALID');
+      if (item.startSeconds + durationSeconds > 3600)
+        throw new DramaError(HTTP_STATUS.CONFLICT, 'JIANYING_TIMELINE_INVALID');
+      return { ...item, durationSeconds };
+    }),
+  };
   // Reject impossible archives before reading any bytes. Image geometry determines the
   // final metadata lengths, which are checked again before the single ZIP allocation.
-  checkLayout(name, [...resources.values()]);
+  checkLayout(name, [...resources.values()], format);
   if (!objects.readMedia)
     throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
   const read = objects.readMedia.bind(objects);
@@ -133,29 +160,47 @@ export async function buildJianyingExport(
     asset.height = geometry.height;
     images.set(asset.assetId, original);
   }
-  const { contentJson, metaJson } = prepareJianyingDraft(draft, plan, identity);
-  const bytes = await writeJianyingZip(
-    [
-      {
-        path: contentPath,
-        sizeBytes: contentJson.length,
-        read: () => contentJson,
-      },
-      { path: metaPath, sizeBytes: metaJson.length, read: () => metaJson },
-      ...Array.from(resources.values(), (asset) => ({
-        path: `${name}/${asset.path}`,
-        sizeBytes: asset.sizeBytes,
-        read: () => {
-          const image = images.get(asset.assetId);
-          if (!image) return readOriginal(objects, read, asset, signal);
-          images.delete(asset.assetId);
-          return image;
-        },
-      })),
-    ],
-    MAX_ZIP_BYTES,
-  );
-  return { filename: `${name}.zip`, bytes, sha256: sha256Bytes(bytes) };
+  const metadata = prepareJianyingDraft(resolvedDraft, plan, identity);
+  const originals = Array.from(resources.values(), (asset) => ({
+    path: asset.path,
+    sizeBytes: asset.sizeBytes,
+    read: () => {
+      const image = images.get(asset.assetId);
+      if (!image) return readOriginal(objects, read, asset, signal);
+      images.delete(asset.assetId);
+      return image;
+    },
+  }));
+  const { contentJson, metaJson } = metadata;
+  const archive =
+    format === 'jypack'
+      ? jianyingNativeFiles(
+          name,
+          resolvedDraft,
+          identity,
+          originals,
+          new Map(Array.from(resources, ([id, { path }]) => [id, path])),
+          metadata,
+          MAX_ZIP_BYTES,
+        )
+      : {
+          filename: `${name}.zip`,
+          files: [
+            {
+              path: `${name}/draft_content.json`,
+              sizeBytes: contentJson.length,
+              read: () => contentJson,
+            },
+            {
+              path: `${name}/draft_meta_info.json`,
+              sizeBytes: metaJson.length,
+              read: () => metaJson,
+            },
+            ...originals.map((file) => ({ ...file, path: `${name}/${file.path}` })),
+          ],
+        };
+  const bytes = await writeJianyingZip(archive.files, MAX_ZIP_BYTES);
+  return { filename: archive.filename, bytes, sha256: sha256Bytes(bytes) };
 }
 
 export async function putJianyingExport(

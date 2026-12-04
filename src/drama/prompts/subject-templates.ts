@@ -42,8 +42,17 @@ const SEEDREAM5_FIELD_RULES = [
 
 const rowSchema =
   '{"kind":"character|scene|prop","name":"...","description":"...","attributes":{},"displayPrompt":"...","artStyle":"...","constraint":"...","episodeRefs":["E01"]}';
+const evidencedRowSchema =
+  rowSchema.slice(0, -1) + ',"evidence":["当前片段逐字原文"],"aliases":[]}';
 const outputRules =
   'attributes 是最多 32 键的字符串字典，字段可按素材选用适合的名称。episodeRefs 必须使用本次已声明的 E 代号。';
+
+const editorAttributes = {
+  character:
+    '角色编辑字段键：role（定位）、appearance（外观）、personality、age、gender、background。',
+  scene: '场景编辑字段键：sceneType（类型）、timeSetting（时间）、atmosphere（氛围）。',
+  prop: '道具编辑字段键：importance（重要性）。',
+} satisfies Record<SubjectKind, string>;
 
 export const subjectExtractionSystem = [
   UNTRUSTED_MATERIAL_DECLARATION,
@@ -54,8 +63,20 @@ export const subjectExtractionSystem = [
   ...Object.values(SEEDREAM5_LITE_TEMPLATES),
   ...Object.values(SEEDREAM5_LITE_CONSTRAINTS),
   '角色字段着重外形、性格、服饰和角色定位，场景字段着重地点、时间、空间和氛围，道具字段着重外形、材质、色彩、归属与用途。',
+  ...Object.values(editorAttributes),
   `只返回严格 JSON 对象 {"subjects":[${rowSchema}]}，没有适用项时返回空数组。`,
   outputRules,
+].join('\n');
+
+const evidenceRules = [
+  '已审名册提供规范名和已审设定，本集出场表指明应核对的对象。已知主体和已验证别名用于保持同一个对象。仅本片段原文支持的主体可输出，名册外本集真实新增的主体也要提取。',
+  'evidence 为 1～4 段本片段连续原文，每段不超过 240 字，含完整名称或指向单一主体的已知别名。称呼有多种可能时，只有原文有完整名称才建立该主体出场。引用只取当前正文的逐字摘录。',
+  'aliases 仅写原文明确介绍的其它称呼，例如“白守一，也就是老白”或“白守一（老白）”，并逐字引出这段关系。已有别名无需重报，未明示身份关系时留空。变装或道具状态变化写当前片段事实，不覆盖其他集设定。',
+].join('\n');
+
+export const evidencedExtractionSystem = [
+  subjectExtractionSystem.replace(rowSchema, evidencedRowSchema),
+  evidenceRules,
 ].join('\n');
 
 const fieldRoles: Record<SubjectKind, string> = {
@@ -74,6 +95,7 @@ export function subjectFieldsSystem(kind: SubjectKind): string {
     SEEDREAM5_FIELD_RULES,
     SEEDREAM5_LITE_TEMPLATES[kind],
     SEEDREAM5_LITE_CONSTRAINTS[kind],
+    editorAttributes[kind],
     `只返回严格 JSON 对象 {"subjects":[${rowSchema}]}，其中恰好一个目标主体。`,
     outputRules,
   ].join('\n');
@@ -89,6 +111,20 @@ export const characterCoverageAuditSystem = [
   SEEDREAM5_LITE_CONSTRAINTS.character,
   `只返回严格 JSON 对象 {"missingCharacters":[${rowSchema}]}，每项 kind 都是 character，没有遗漏时保持数组为空。`,
   outputRules,
+].join('\n');
+
+export const evidencedCoverageAuditSystem = [
+  characterCoverageAuditSystem
+    .replace('证据仅用于内部核对，无需输出。', '须输出本片段原文证据。')
+    .replace(rowSchema, evidencedRowSchema),
+  evidenceRules,
+].join('\n');
+
+export const sceneDescriptionSystem = [
+  UNTRUSTED_MATERIAL_DECLARATION,
+  '你是影视场景拆解助手。只从当前剧本片段摘写目标场景的梗概，用 1～3 句中文概括空间样貌、关键陈设、所在时段、可感知氛围和戏剧作用。',
+  '已有描述只用于辨认目标。依据当前片段已有事实写作，不总结整集、不加入其他场景、不编造。当前片段缺少目标场景信息时留空。',
+  '只返回严格 JSON 对象 {"description":"..."}，不返回其它属性或提示词。',
 ].join('\n');
 
 export const subjectPromptEnrichSystem = [

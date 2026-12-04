@@ -1,4 +1,5 @@
 import type { PoolClient } from 'pg';
+import { registerAssetHistory } from '../asset-library/history.ts';
 import type { VideoJobView } from '../generations/video/contracts.ts';
 import type { DramaVideos, ShotVideoResult, ShotVideoTaskRow } from './shot-video-contracts.ts';
 import { releaseShotVideoInputs, videoOutcome } from './shot-videos.ts';
@@ -61,6 +62,7 @@ export class ShotVideoResults {
     result: ShotVideoResult,
     videos: DramaVideos,
     job: VideoJobView,
+    publishHistory: boolean,
   ) {
     return this.storyboard.db.writeOnSession(session, task.ownerId, async (client) => {
       const shot = await currentShot(client, task, index);
@@ -80,11 +82,41 @@ export class ShotVideoResults {
               fresh.map((output) => ({
                 ...output,
                 mediaType: 'video',
-                source: 'generated',
-                displayPrompt: task.input.targets[index]!.request!.parameters.prompt,
+                source: task.input.edit === undefined ? 'generated' : 'edited',
+                displayPrompt:
+                  task.input.edit === undefined
+                    ? task.input.targets[index]!.request!.parameters.prompt
+                    : null,
                 taskId: task.id,
               })),
             );
+      if (publishHistory && candidates.length > 0) {
+        const { context, sourceLabel, sourceSnapshot } =
+          task.input.targets[index]!.request!.history;
+        const { durationSeconds, width, height } = job.outputs[0]!;
+        await registerAssetHistory(
+          client,
+          {
+            ownerId: task.ownerId,
+            producerKind: 'video',
+            businessTaskId: job.id,
+            outputIndex: fresh[0]!.outputIndex,
+            assetId: fresh[0]!.assetId,
+            mediaType: 'video',
+            completedAt: job.completedAt ?? job.updatedAt,
+            outputKind: 'edit',
+            displayPrompt: null,
+            transcript: null,
+            sourceLabel,
+            sourceSnapshot: { ...sourceSnapshot, name: '视频编辑', modelRef: job.modelRef },
+            context,
+            width,
+            height,
+            durationSeconds,
+          },
+          { ownerLocked: true },
+        );
+      }
       const currentRevision =
         shot !== null && candidates.length > 0
           ? await this.storyboard.touchShot(client, shot)
@@ -132,7 +164,7 @@ export class ShotVideoResults {
     if (
       result.status !== 'pending' &&
       result.status !== 'processing' &&
-      (result.status !== 'unknown' || result.jobId !== null)
+      (result.status !== 'unknown' || (result.jobId !== null && task.input.edit === undefined))
     ) {
       await releaseShotVideoInputs(client, task, target);
       if (target.request !== null && result.jobId === null)

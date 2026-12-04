@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS mio_drama_script_workspaces (
   revision integer NOT NULL DEFAULT 1 CHECK(revision>0),
   FOREIGN KEY(owner_id,project_id) REFERENCES mio_drama_projects(owner_id,id) ON DELETE CASCADE
 );
+ALTER TABLE mio_drama_script_workspaces ADD COLUMN IF NOT EXISTS dialogue_settings jsonb NOT NULL
+  DEFAULT '{"episodeCount":null,"episodeDurationSeconds":null}'::jsonb;
 CREATE TABLE IF NOT EXISTS mio_drama_episodes (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(), project_id uuid NOT NULL, owner_id text NOT NULL,
   episode_number integer NOT NULL CHECK(episode_number>0), title text NOT NULL,
@@ -98,10 +100,12 @@ CREATE TABLE IF NOT EXISTS mio_drama_script_revisions (
   UNIQUE(project_id,revision),
   FOREIGN KEY(owner_id,project_id) REFERENCES mio_drama_projects(owner_id,id) ON DELETE CASCADE
 );
+ALTER TABLE mio_drama_script_revisions ADD COLUMN IF NOT EXISTS dialogue_settings jsonb NOT NULL
+  DEFAULT '{"episodeCount":null,"episodeDurationSeconds":null}'::jsonb;
 CREATE TABLE IF NOT EXISTS mio_drama_tasks (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(), owner_id text NOT NULL, project_id uuid NOT NULL,
   request_id uuid NOT NULL, base_revision integer NOT NULL CHECK(base_revision>0),
-  action text NOT NULL CHECK(action IN ('script_confirm','script_resplit','episode_regenerate')),
+  action text NOT NULL CHECK(action IN ('script_confirm','script_resplit','episode_regenerate','script_blueprint_refresh','episode_script_generate')),
   item_id uuid, state text NOT NULL DEFAULT 'pending'
     CHECK(state IN ('pending','running','succeeded','failed','conflicted','unknown')),
   model_ref text NOT NULL, template_version text NOT NULL, snapshot jsonb NOT NULL,
@@ -110,6 +114,7 @@ CREATE TABLE IF NOT EXISTS mio_drama_tasks (
   created_at timestamptz NOT NULL DEFAULT now(),
   FOREIGN KEY(owner_id,project_id) REFERENCES mio_drama_projects(owner_id,id) ON DELETE CASCADE
 );
+ALTER TABLE mio_drama_tasks ADD COLUMN IF NOT EXISTS script_progress jsonb;
 CREATE INDEX IF NOT EXISTS mio_drama_tasks_owner_project ON mio_drama_tasks(owner_id,project_id);
 CREATE INDEX IF NOT EXISTS mio_drama_script_revisions_owner_project ON mio_drama_script_revisions(owner_id,project_id);
 CREATE INDEX IF NOT EXISTS mio_drama_structures_owner_project ON mio_drama_structures(owner_id,project_id);
@@ -130,7 +135,7 @@ export async function checkDramaSchema(database: Pick<Pool, 'query'>): Promise<v
   await database.query(`SELECT id,owner_id,name,description,cover_asset_id,narrator_voice_ref,
     aspect_ratio,creation_mode,visual_style,language,notes,status,revision,created_at,updated_at
     FROM mio_drama_projects LIMIT 0`);
-  await database.query(`SELECT project_id,owner_id,stage,text,conversation_id,revision
+  await database.query(`SELECT project_id,owner_id,stage,text,conversation_id,revision,dialogue_settings
     FROM mio_drama_script_workspaces LIMIT 0`);
   await database.query(`SELECT id,owner_id,project_id,episode_number,title,summary,text,item_id,status,revision
     FROM mio_drama_episodes LIMIT 0`);
@@ -145,16 +150,16 @@ export async function checkDramaSchema(database: Pick<Pool, 'query'>): Promise<v
     'SELECT project_id,owner_id,revision,data,published_revision,published_data FROM mio_drama_structures LIMIT 0',
   );
   await database.query(
-    'SELECT id,project_id,owner_id,revision,source,text,stage,structure,restored_from,created_at FROM mio_drama_script_revisions LIMIT 0',
+    'SELECT id,project_id,owner_id,revision,source,text,stage,structure,dialogue_settings,restored_from,created_at FROM mio_drama_script_revisions LIMIT 0',
   );
   await database.query(
-    'SELECT id,owner_id,project_id,request_id,base_revision,action,item_id,state,model_ref,template_version,snapshot,credential_snapshot,input,output,observations,error_code,settled_revision,created_at FROM mio_drama_tasks LIMIT 0',
+    'SELECT id,owner_id,project_id,request_id,base_revision,action,item_id,state,model_ref,template_version,snapshot,credential_snapshot,input,output,observations,script_progress,error_code,settled_revision,created_at FROM mio_drama_tasks LIMIT 0',
   );
   await database.query(`SELECT id,owner_id,project_id,kind,name,description,attributes,display_prompt,
-    art_style,constraint_text,generation_mode,voice_ref,material_id,primary_candidate_id,revision
+    art_style,constraint_text,generation_mode,voice_ref,material_id,primary_candidate_id,revision,extraction
     FROM mio_drama_subjects LIMIT 0`);
   await database.query(
-    'SELECT owner_id,project_id,episode_id,subject_id FROM mio_drama_episode_subjects LIMIT 0',
+    'SELECT owner_id,project_id,episode_id,subject_id,extraction FROM mio_drama_episode_subjects LIMIT 0',
   );
   await database.query(
     'SELECT id,owner_id,project_id,subject_id,asset_id,source,display_prompt,task_id,output_index,created_at FROM mio_drama_subject_candidates LIMIT 0',
@@ -169,7 +174,7 @@ export async function checkDramaSchema(database: Pick<Pool, 'query'>): Promise<v
     'SELECT id,owner_id,project_id,episode_id,source_id,version,revision,is_current,created_at FROM mio_drama_storyboard_sets LIMIT 0',
   );
   await database.query(`SELECT id,owner_id,project_id,set_id,sort_order,shot_number,description,framing,camera_motion,
-    angle,composition,lighting,ambient_sound,dialogues,duration_seconds,revision,image_prompt,video_prompt,creation_form,
+    angle,composition,lighting,ambient_sound,dialogues,duration_seconds,revision,image_prompt,video_prompt,creation_form,source_row,
     final_image_candidate_id,final_video_candidate_id FROM mio_drama_shots LIMIT 0`);
   const directorMeta = await database.query(
     `SELECT 1
@@ -187,7 +192,7 @@ export async function checkDramaSchema(database: Pick<Pool, 'query'>): Promise<v
   await database.query(`SELECT id,owner_id,project_id,shot_id,asset_id,media_type,source,display_prompt,
     task_id,output_index,created_at FROM mio_drama_shot_candidates LIMIT 0`);
   await database.query(`SELECT id,owner_id,project_id,shot_id,asset_id,task_id,output_index,dialogue_index,
-    voice_ref,transcript,duration_ms FROM mio_drama_shot_audio_clips LIMIT 0`);
+    voice_ref,transcript,duration_ms,speed,dialogue_speed FROM mio_drama_shot_audio_clips LIMIT 0`);
   const fences = await database.query(
     `SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
     WHERE n.nspname=ANY(current_schemas(false)) AND c.relname=ANY($1::text[])

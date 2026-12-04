@@ -63,6 +63,7 @@ export interface ConversationTurnContext {
   readonly purpose: ConversationPurpose;
   /** Validated UTF-8 JSON from the trusted project resolver for this turn. */
   readonly projectContext?: string;
+  readonly scriptWriting?: true;
   readonly audio?: ConversationAudioTurn;
 }
 
@@ -96,6 +97,7 @@ export interface ConversationRun {
   readonly requestId: string;
   readonly snapshot: ChatRuntimeSnapshot;
   readonly reasoningEffort?: ChatReasoningEffort;
+  readonly scriptWriting?: true;
   offloadableImages?(): number;
   assertStorageWriter?(): Promise<void>;
   readonly assetProtection?: {
@@ -112,6 +114,7 @@ export interface Receipt {
   truncation?: typeof outputTruncation;
 }
 export interface CompletedTurnText {
+  userText: string;
   text: string;
   truncation?: typeof outputTruncation;
 }

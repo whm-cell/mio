@@ -3,8 +3,10 @@ import { estimateTokens } from '../prompts/budget.ts';
 import type { PromptInput } from '../prompts/contracts.ts';
 import { DramaError } from './contracts.ts';
 import type { ProjectRow } from './contracts.ts';
+import type { StyleSnapshot } from './database.ts';
 import type {
   EpisodeRegeneratePlan,
+  EpisodeScriptGenerationPlan,
   FrozenChat,
   ScriptBlueprint,
   ScriptSplitPlan,
@@ -13,9 +15,19 @@ import type {
   TaskAction,
   TaskInput,
 } from './script-contracts.ts';
+import { splitPromptText } from './prompt-plan.ts';
+import { MAX_DRAMA_EPISODES } from './script-contracts.ts';
+import {
+  dialogueEpisodeBody,
+  orderedScriptEpisodes,
+  renderDialogueEpisode,
+} from './script-dialogue-turn.ts';
 import { episodeSubjectNames } from './structure-spec-episode.ts';
 import {
   episodeRegenerateSpec,
+  formalEpisodeScriptSpec,
+  scriptPartFactsSpec,
+  structureBlueprintRefreshSpec,
   structureBlueprintSpec,
   structureOutlinesSpec,
   structureSharedContext,
@@ -66,9 +78,54 @@ export function scriptTaskTemplate(action: TaskAction): string {
       return structureBlueprintSpec.templateVersion;
     case 'script_resplit':
       return 'drama.script_resplit@v1';
+    case 'script_blueprint_refresh':
+      return structureBlueprintRefreshSpec.templateVersion;
     case 'episode_regenerate':
       return episodeRegenerateSpec.templateVersion;
   }
+}
+
+function currentScriptText(structure: ScriptStructure) {
+  if (structure.items.every((item) => !item.text.trim())) return '';
+  return structure.items
+    .map((item, index) =>
+      renderDialogueEpisode(
+        index + 1,
+        item.title,
+        [
+          item.summary && '本集摘要：' + item.summary,
+          item.keyPlotPoints.length && '剧情要点：' + item.keyPlotPoints.join('、'),
+          dialogueEpisodeBody(item.text),
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      ),
+    )
+    .join('\n\n');
+}
+
+export function scriptProjectContext(
+  project: ProjectRow,
+  style: StyleSnapshot,
+  episodeDurationSeconds: number | null,
+) {
+  return JSON.stringify({
+    name: project.name,
+    visualStyle: project.visualStyle,
+    styleName: style.name,
+    styleProfile: style.profile,
+    creationMode: project.creationMode,
+    aspectRatio: project.aspectRatio,
+    language: project.language,
+    episodeDurationSeconds,
+  });
+}
+
+export function requireFormalEpisodeScriptBudget(
+  input: EpisodeScriptGenerationPlan,
+  snapshot: PromptBudget,
+) {
+  requirePromptFit(snapshot, formalEpisodeScriptSpec.buildInput(input));
 }
 
 /** Freeze source and episode identities at admission. */
@@ -77,6 +134,7 @@ export function planStructure({
   request,
   text,
   project,
+  style,
   itemId,
   current,
 }: {
@@ -84,18 +142,12 @@ export function planStructure({
   readonly request: TaskInput;
   readonly text: string;
   readonly project: ProjectRow;
+  readonly style: StyleSnapshot;
   readonly itemId: string | null;
   readonly current: ScriptStructure | null;
 }): ScriptTaskPlan {
   const episodeDurationSeconds = request.episodeDurationSeconds ?? null;
-  const context = JSON.stringify({
-    name: project.name,
-    visualStyle: project.visualStyle,
-    creationMode: project.creationMode,
-    aspectRatio: project.aspectRatio,
-    language: project.language,
-    episodeDurationSeconds,
-  });
+  const context = scriptProjectContext(project, style, episodeDurationSeconds);
   const instruction = request.instruction ?? '';
   if (action !== 'script_confirm' && current === null)
     throw new DramaError(
@@ -111,11 +163,10 @@ export function planStructure({
     return { action, input: { project: context, structure: current!, itemIndex, instruction } };
   }
 
-  const source =
-    action === 'script_resplit' && text.trim().length === 0
-      ? current!.items.map((item) => item.text).join('\n\n')
-      : text;
+  const source = action === 'script_confirm' ? text : currentScriptText(current!);
   if (source.trim().length === 0) throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_REQUIRED');
+  if (action === 'script_blueprint_refresh')
+    return { action, input: { text: source, project: context, structure: current!, instruction } };
   const plan: ScriptSplitPlan = {
     text: source,
     project: context,
@@ -129,29 +180,78 @@ export function planStructure({
     : { action, input: { ...plan, blueprint: scriptBlueprint(current!) } };
 }
 
-/** Preflight the selected route before admitting the first complete-source stage. */
-export function requireScriptTaskBudget(plan: ScriptTaskPlan, snapshot: PromptBudget) {
+export function titledLongEpisodes(plan: ScriptSplitPlan) {
+  const episodes = orderedScriptEpisodes(plan.text);
+  return plan.instruction.trim() === '' &&
+    (plan.episodeCount === null || plan.episodeCount === episodes.length) &&
+    episodes.length <= MAX_DRAMA_EPISODES &&
+    episodes.every(({ title, text }) => Array.from(title).length <= 100 && text.trim())
+    ? episodes
+    : [];
+}
+
+function planLongSource(
+  plan: ScriptSplitPlan,
+  snapshot: PromptBudget,
+  preserveHeadings: boolean,
+): ScriptSplitPlan {
+  const requestedParts =
+    preserveHeadings && titledLongEpisodes(plan).length ? 1 : (plan.episodeCount ?? 1);
+  const maxLength = Math.ceil(plan.text.length / requestedParts);
+  const ends: number[] = [];
+  let offset = 0;
+  for (const part of splitPromptText(plan.text, (text) => {
+    if (text.length > maxLength) return false;
+    const built = scriptPartFactsSpec.buildInput({ project: plan.project, text });
+    return estimateTokens(built.prompt) <= remainingScriptPromptTokens(snapshot, built);
+  })) {
+    offset += part.length;
+    ends.push(offset);
+  }
+  if (ends.length < requestedParts || ends.length > MAX_DRAMA_EPISODES)
+    throw new DramaError(HTTP_STATUS.CONFLICT, 'MODEL_CONTEXT_BUDGET_INSUFFICIENT');
+  return { ...plan, sourcePartEnds: ends };
+}
+
+/** Freeze a bounded source plan before any model dispatch. */
+export function prepareScriptTaskBudget(
+  plan: ScriptTaskPlan,
+  snapshot: PromptBudget,
+  current?: ScriptStructure | null,
+): ScriptTaskPlan {
   if (plan.action === 'episode_regenerate') {
     requirePromptFit(snapshot, episodeRegenerateSpec.buildInput(regeneratePromptInput(plan.input)));
-    return;
+    return plan;
   }
-  if (plan.action === 'script_confirm') {
+  if (plan.action === 'script_blueprint_refresh') {
     requirePromptFit(
       snapshot,
-      structureBlueprintSpec.buildInput({ sharedContext: structureSharedContext(plan.input) }),
+      structureBlueprintRefreshSpec.buildInput({
+        sharedContext: structureSharedContext(plan.input, scriptBlueprint(plan.input.structure)),
+        instruction: plan.input.instruction,
+      }),
     );
-    return;
+    return plan;
+  }
+  if (plan.action === 'script_confirm') {
+    const built = structureBlueprintSpec.buildInput({
+      sharedContext: structureSharedContext(plan.input),
+    });
+    if (estimateTokens(built.prompt) <= remainingScriptPromptTokens(snapshot, built)) return plan;
+    return { action: plan.action, input: planLongSource(plan.input, snapshot, true) };
   }
   const { blueprint, episodeCount, episodeDurationSeconds, instruction } = plan.input;
-  requirePromptFit(
-    snapshot,
-    structureOutlinesSpec.buildInput({
-      sharedContext: structureSharedContext(plan.input, blueprint),
-      subjectNames: episodeSubjectNames(blueprint.subjects),
-      action: plan.action,
-      episodeCount,
-      episodeDurationSeconds,
-      instruction,
-    }),
-  );
+  const built = structureOutlinesSpec.buildInput({
+    sharedContext: structureSharedContext(plan.input, blueprint),
+    subjectNames: episodeSubjectNames(blueprint.subjects),
+    action: plan.action,
+    episodeCount,
+    episodeDurationSeconds,
+    instruction,
+  });
+  if (estimateTokens(built.prompt) <= remainingScriptPromptTokens(snapshot, built)) return plan;
+  if (!current) throw new DramaError(HTTP_STATUS.CONFLICT, 'MODEL_CONTEXT_BUDGET_INSUFFICIENT');
+  const text = current.items.map((item) => dialogueEpisodeBody(item.text)).join('\n\n');
+  const source = planLongSource({ ...plan.input, text }, snapshot, false);
+  return { action: plan.action, input: { ...source, blueprint } };
 }

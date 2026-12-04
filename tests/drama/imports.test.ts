@@ -757,7 +757,12 @@ it('reopens an imported workbook and plans through the recorded episode texts', 
   queueEpisodeBodies(f.modelResponses, 2, '重拆', []);
   const resplit = await submit<ScriptResplitPlan>('/structure/resplit', 'script_resplit', 4);
   expect(resplit).toMatchObject({
-    text: first!.text + '\n\n重写后的正文',
+    text:
+      '## 第1集：' +
+      first!.title +
+      '\n' +
+      first!.text +
+      '\n\n## 第2集：重写1\n本集摘要：沿途查证、发现线索1\n剧情要点：沿途查证、发现线索1\n重写后的正文',
     episodeCount: null,
     blueprint: {
       scriptDesign: { storySynopsis: '', storyBackground: '', worldSetting: '', coreConflict: '' },
@@ -765,4 +770,44 @@ it('reopens an imported workbook and plans through the recorded episode texts', 
     },
   });
   expect((await json<Workspace>(await call(path))).text).toBe('');
+});
+
+it('rejects .doc without changing the workspace and accepts a private .markdown source', async () => {
+  const p = await project('导入稿件');
+  const route = p.path + '/script/sources';
+  const doc = await f.uploadOriginal('剧本.DOC', 'application/msword', Buffer.from('剧本'));
+  const reads = f.objects.readMedia.mock.calls.length;
+  const heads = f.objects.head.mock.calls.length;
+  expect(
+    await json(await call(route, { requestId: randomUUID(), baseRevision: 1, assetId: doc }), 400),
+  ).toMatchObject({
+    error: { code: 'IMPORT_INVALID', message: expect.stringContaining('转换为 .docx') },
+  });
+  expect(f.objects.readMedia).toHaveBeenCalledTimes(reads);
+  expect(f.objects.head).toHaveBeenCalledTimes(heads);
+
+  const text = '# 第二稿\n阿青带着铜钥匙返回。\n';
+  const markdown = await f.uploadOriginal('第二稿.markdown', 'text/markdown', Buffer.from(text));
+  expect(
+    await json<UploadedScript>(
+      await call(route, { requestId: randomUUID(), baseRevision: 1, assetId: markdown }),
+      201,
+    ),
+  ).toMatchObject({
+    revision: 2,
+    text,
+    source: { assetId: markdown, filename: '第二稿.markdown' },
+  });
+  const download = await json<{
+    assets: Array<{ available: boolean; contentType: string; downloadUrl?: string }>;
+  }>(await call('/api/v1/assets/resolve', { assetIds: [markdown], dramaProjectId: p.id }));
+  expect(download.assets[0]).toMatchObject({
+    available: true,
+    contentType: 'text/markdown',
+    downloadUrl: expect.any(String),
+  });
+  expect(f.objects.downloadUrl).toHaveBeenCalledWith(
+    expect.stringContaining('/' + markdown + '/'),
+    '第二稿.markdown',
+  );
 });

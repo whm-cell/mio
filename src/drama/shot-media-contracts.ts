@@ -1,17 +1,18 @@
 import type { AudioParameters } from '../audio/contracts.ts';
 import type { AudioJobService } from '../audio/jobs/service.ts';
-import type { AudioBusinessHistory } from '../audio/jobs/store.ts';
-import type { ImageRequestParameters } from '../generations/image/contracts.ts';
+import type { AudioBusinessHistory, createAudioStore } from '../audio/jobs/store.ts';
+import type { ImageGeometry, ImageRequestParameters } from '../generations/image/contracts.ts';
 import type { ImageBusinessHistory } from '../generations/image/execution.ts';
 import type { TaskRow, RevisionInput } from './script-contracts.ts';
 import type { MediaBusinessContext, MediaBusinessRequest } from '../compute/media/model.ts';
 import type { createMediaService } from '../compute/media/service.ts';
-import type { SubjectImageParameters } from './subject-contracts.ts';
+import type { CandidateEditInput, SubjectImageParameters } from './subject-contracts.ts';
 
 export type DramaAudio = Pick<
   AudioJobService,
   'createBusinessAudio' | 'findBusinessAudio' | 'getBusinessAudio'
 >;
+export type VoiceReferenceAssetLookup = ReturnType<typeof createAudioStore>['voiceReferenceAssets'];
 export type ShotMediaScope = { readonly shotId: string } | { readonly episodeId: string };
 
 interface GenerationInput {
@@ -21,11 +22,18 @@ interface GenerationInput {
 }
 export interface ShotImageGenerationInput extends GenerationInput {
   readonly parameters: SubjectImageParameters;
+  readonly promptOverride?: string;
   readonly onlyWithoutFinalImage?: boolean;
 }
 export interface ShotAudioGenerationInput extends GenerationInput {
   readonly parameters?: Partial<AudioParameters>;
 }
+export type ShotImageEditInput =
+  | CandidateEditInput
+  | (Extract<CandidateEditInput, { mode: 'model' }> & {
+      readonly operation: 'outpaint';
+      readonly parameters: SubjectImageParameters & { readonly geometry: ImageGeometry };
+    });
 
 interface ShotTarget {
   readonly shotId: string;
@@ -42,6 +50,7 @@ export interface ShotAudioLine {
   readonly dialogueIndex: number;
   readonly voiceRef: string;
   readonly text: string;
+  readonly speed?: number;
   readonly history: AudioBusinessHistory;
 }
 export interface ShotAudioTarget extends ShotTarget {
@@ -73,6 +82,7 @@ export interface ShotAudioLineResult extends MediaDispatch {
   readonly clipId: string | null;
   readonly assetId: string | null;
   readonly durationMs: number | null;
+  readonly speed?: number | null;
 }
 export interface ShotAudioResult {
   readonly kind: 'audio';

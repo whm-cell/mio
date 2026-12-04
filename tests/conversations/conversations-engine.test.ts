@@ -49,7 +49,8 @@ async function setup(script: ModelScript[]) {
 }
 
 it('correlates exact native message ids across equal prompts and returns completed or max-token bodies cold', async () => {
-  const truncated = textResponse('second body');
+  const partial = '<!-- 给作者的注记 -->\n第二段正文';
+  const truncated = textResponse(partial);
   truncated[truncated.length - 1] = { type: 'finish', reason: { kind: 'max-tokens' } };
   const { ctx, engine } = await setup([textResponse('first body'), truncated]);
   await engine.create('completed-body');
@@ -64,10 +65,12 @@ it('correlates exact native message ids across equal prompts and returns complet
   expect(durable.mock.calls.map(([id]) => id)).toEqual(inputs);
   expect(inputs[0]).not.toBe(inputs[1]);
   await expect(engine.readCompletedTurnText!('completed-body', inputs[0]!)).resolves.toEqual({
+    userText: 'same prompt',
     text: 'first body',
   });
   await expect(engine.readCompletedTurnText!('completed-body', inputs[1]!)).resolves.toEqual({
-    text: 'second body',
+    userText: 'same prompt',
+    text: partial,
     truncation: { reason: 'max-tokens', message: '已达输出上限' },
   });
   await expect(engine.readCompletedTurnText!('completed-body', 'first')).rejects.toMatchObject({
@@ -184,6 +187,7 @@ it('extracts only original non-interrupted assistant text, not tool, reasoning, 
   }
   expect((await ctx.mioKernel.readPersistedView('body-log')).deriveMessages()).toHaveLength(1);
   await expect(engine.readCompletedTurnText!('body-log', input.id)).resolves.toEqual({
+    userText: 'prompt',
     text: 'scene one\nscene two',
   });
 });

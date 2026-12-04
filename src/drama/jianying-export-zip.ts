@@ -9,11 +9,13 @@ const ZIP_VERSION = 20;
 const UTF8 = 0x0800;
 const DOS_DATE = 33; // 1980-01-01, the earliest DOS date.
 
-interface JianyingZipFile {
+export type JianyingZipFile = {
   readonly path: string;
   readonly sizeBytes: number;
-  readonly read: () => Uint8Array | Promise<Uint8Array>;
-}
+} & (
+  | { readonly read: () => Uint8Array | Promise<Uint8Array> }
+  | { readonly entries: readonly JianyingZipFile[] }
+);
 
 export function jianyingZipLayout(
   files: readonly Pick<JianyingZipFile, 'path' | 'sizeBytes'>[],
@@ -49,20 +51,32 @@ export async function* readArchiveInOrder<Item, Value>(
   }
 }
 
-/** STORE keeps the encoded originals intact and bounds the final allocation exactly. */
-export async function writeJianyingZip(
+async function fillArchive(
+  archive: Buffer,
   files: readonly JianyingZipFile[],
-  maxBytes: number,
-): Promise<Buffer> {
-  const { directoryStart, directorySize, total } = jianyingZipLayout(files, maxBytes);
-  const archive = Buffer.alloc(total);
+  layout: ReturnType<typeof jianyingZipLayout>,
+): Promise<void> {
+  const { directoryStart, directorySize } = layout;
   let local = 0;
   let directory = directoryStart;
-  for await (const [{ path, sizeBytes }, data] of readArchiveInOrder(files, ({ read }) => read())) {
-    const name = Buffer.from(path);
-    if (data.byteLength !== sizeBytes)
-      throw new DramaError(HTTP_STATUS.CONFLICT, 'JIANYING_ASSET_UNAVAILABLE');
-    const checksum = crc32(data);
+  for await (const [file, data] of readArchiveInOrder(files, (entry) =>
+    'read' in entry ? entry.read() : undefined,
+  )) {
+    const { sizeBytes } = file;
+    const name = Buffer.from(file.path);
+    const start = local + LOCAL_HEADER_BYTES + name.length;
+    if ('entries' in file) {
+      const nested = jianyingZipLayout(file.entries, sizeBytes);
+      if (nested.total !== sizeBytes)
+        throw new DramaError(HTTP_STATUS.CONFLICT, 'JIANYING_ASSET_UNAVAILABLE');
+      // Write the inner ZIP in its outer payload to keep one archive allocation.
+      await fillArchive(archive.subarray(start, start + sizeBytes), file.entries, nested);
+    } else {
+      if (data?.byteLength !== sizeBytes)
+        throw new DramaError(HTTP_STATUS.CONFLICT, 'JIANYING_ASSET_UNAVAILABLE');
+      archive.set(data, start);
+    }
+    const checksum = crc32(archive.subarray(start, start + sizeBytes));
 
     archive.writeUInt32LE(0x04034b50, local);
     archive.writeUInt16LE(ZIP_VERSION, local + 4);
@@ -73,7 +87,6 @@ export async function writeJianyingZip(
     archive.writeUInt32LE(sizeBytes, local + 22);
     archive.writeUInt16LE(name.length, local + 26);
     name.copy(archive, local + LOCAL_HEADER_BYTES);
-    archive.set(data, local + LOCAL_HEADER_BYTES + name.length);
 
     archive.writeUInt32LE(0x02014b50, directory);
     archive.writeUInt16LE(ZIP_VERSION, directory + 4);
@@ -95,5 +108,15 @@ export async function writeJianyingZip(
   archive.writeUInt16LE(files.length, directory + 10);
   archive.writeUInt32LE(directorySize, directory + 12);
   archive.writeUInt32LE(directoryStart, directory + 16);
+}
+
+/** STORE keeps the encoded originals intact and bounds the final allocation exactly. */
+export async function writeJianyingZip(
+  files: readonly JianyingZipFile[],
+  maxBytes: number,
+): Promise<Buffer> {
+  const layout = jianyingZipLayout(files, maxBytes);
+  const archive = Buffer.alloc(layout.total);
+  await fillArchive(archive, files, layout);
   return archive;
 }

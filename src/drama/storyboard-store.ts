@@ -21,14 +21,16 @@ import {
   writeShotFields,
 } from './storyboard-persistence.ts';
 import type { ShotIdentity } from './storyboard-references.ts';
+import type { ExistingShotParameters, StoryboardTaskChange } from './storyboard-task-contracts.ts';
 import { syncCreationForm } from './storyboard-references.ts';
 import { syncDramaReferences } from './references.ts';
 
 export const shotCandidateColumns = `id,shot_id AS "shotId",asset_id AS "assetId",
   media_type AS "mediaType",source,display_prompt AS "displayPrompt",task_id AS "taskId",output_index AS "outputIndex"`;
-export const shotAudioColumns = `id,shot_id AS "shotId",asset_id AS "assetId",task_id AS "taskId",
-  output_index AS "outputIndex",dialogue_index AS "dialogueIndex",voice_ref AS "voiceRef",
-  transcript,duration_ms AS "durationMs"`;
+export const shotAudioColumns = `clip.id,clip.shot_id AS "shotId",clip.asset_id AS "assetId",
+  clip.task_id AS "taskId",clip.output_index AS "outputIndex",clip.dialogue_index AS "dialogueIndex",
+  clip.voice_ref AS "voiceRef",clip.transcript,clip.duration_ms AS "durationMs",clip.speed,
+  clip.dialogue_speed AS "dialogueSpeed"`;
 
 type Query = Pick<PoolClient, 'query'>;
 
@@ -80,12 +82,34 @@ export class StoryboardStore {
     };
   }
 
+  async generationParameters(client: PoolClient, setId: string) {
+    const { rows } = await client.query<ExistingShotParameters>(
+      `SELECT shot_number AS "shotNumber",description,framing,camera_motion AS "cameraMotion",
+        angle,composition,duration_seconds AS "durationSeconds"
+        FROM mio_drama_shots WHERE set_id=$1 ORDER BY sort_order`,
+      [setId],
+    );
+    return rows;
+  }
+
   async findShot(client: Query, ownerId: string, id: string): Promise<ShotRow> {
     const shot = (
       await client.query<ShotRow>(`${shotSelect} WHERE s.owner_id=$1 AND s.id=$2`, [ownerId, id])
     ).rows[0];
     if (shot === undefined) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'SHOT_NOT_FOUND');
     return shot;
+  }
+
+  async videoCandidateAsset(client: Query, ownerId: string, shotId: string, candidateId: string) {
+    const source = (
+      await client.query<{ assetId: string }>(
+        `SELECT asset_id AS "assetId" FROM mio_drama_shot_candidates
+         WHERE owner_id=$1 AND shot_id=$2 AND id=$3 AND media_type='video'`,
+        [ownerId, shotId, candidateId],
+      )
+    ).rows[0];
+    if (source === undefined) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'CANDIDATE_NOT_FOUND');
+    return source.assetId;
   }
 
   async loadShot(client: PoolClient, ownerId: string, id: string): Promise<ShotContext> {
@@ -127,7 +151,27 @@ export class StoryboardStore {
     });
   }
 
-  async shotViews(client: Query, shots: readonly ShotRow[]) {
+  async findVersion(client: Query, ownerId: string, episodeId: string, setId: string) {
+    const set = (
+      await client.query<StoryboardSetRow>(
+        `SELECT ${storyboardSetColumns} FROM mio_drama_storyboard_sets
+        WHERE owner_id=$1 AND episode_id=$2 AND id=$3`,
+        [ownerId, episodeId, setId],
+      )
+    ).rows[0];
+    if (set === undefined)
+      throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STORYBOARD_VERSION_NOT_FOUND');
+    return set;
+  }
+
+  version(ownerId: string, episodeId: string, setId: string) {
+    return this.db.read(async (client) => {
+      const set = await this.findVersion(client, ownerId, episodeId, setId);
+      return { set, shots: await this.shotViews(client, await this.listShots(client, set.id)) };
+    });
+  }
+
+  async shotsWithFinalAssets(client: Query, shots: readonly ShotRow[]) {
     if (shots.length === 0) return [];
     const finals = shots.flatMap(({ finalImageCandidateId, finalVideoCandidateId }) =>
       [finalImageCandidateId, finalVideoCandidateId].filter((id) => id !== null),
@@ -139,18 +183,28 @@ export class StoryboardStore {
       )
     ).rows;
     const assets = new Map(candidates.map(({ id, assetId }) => [id, assetId]));
-    const clips = (
-      await client.query<ShotAudioClipRow>(
-        `SELECT ${shotAudioColumns} FROM mio_drama_shot_audio_clips
-        WHERE shot_id=ANY($1::uuid[]) ORDER BY shot_id,dialogue_index,id`,
-        [shots.map(({ id }) => id)],
-      )
-    ).rows;
-    const audio = Map.groupBy(clips, (clip) => clip.shotId);
     return shots.map((shot) => ({
       ...shot,
       finalImageAssetId: assets.get(shot.finalImageCandidateId ?? '') ?? null,
       finalVideoAssetId: assets.get(shot.finalVideoCandidateId ?? '') ?? null,
+    }));
+  }
+
+  async shotViews(client: Query, shots: readonly ShotRow[]) {
+    if (shots.length === 0) return [];
+    const finals = await this.shotsWithFinalAssets(client, shots);
+    const clips = (
+      await client.query<ShotAudioClipRow>(
+        `SELECT ${shotAudioColumns} FROM mio_drama_shot_audio_clips clip
+        LEFT JOIN mio_drama_tasks t ON t.id=clip.task_id AND t.owner_id=clip.owner_id
+        WHERE clip.shot_id=ANY($1::uuid[])
+        ORDER BY clip.shot_id,clip.dialogue_index,t.created_at DESC NULLS LAST,clip.id DESC`,
+        [shots.map(({ id }) => id)],
+      )
+    ).rows;
+    const audio = Map.groupBy(clips, (clip) => clip.shotId);
+    return finals.map((shot) => ({
+      ...shot,
       audioClips: audio.get(shot.id) ?? [],
     }));
   }
@@ -161,7 +215,7 @@ export class StoryboardStore {
     episode: EpisodeRow,
     current: Pick<StoryboardSetRow, 'id' | 'revision'> | null,
     shots: readonly (Omit<ShotFields, 'creationForm'> &
-      Partial<Pick<ShotFields, 'creationForm'>>)[],
+      Partial<Pick<ShotFields, 'creationForm'> & Pick<ShotRow, 'sourceRow'>>)[],
     sourceId: string | null = null,
   ): Promise<StoryboardSetRow> {
     const last = (
@@ -220,17 +274,14 @@ export class StoryboardStore {
     ownerId: string,
     episode: EpisodeRow,
     current: Pick<StoryboardSetRow, 'id' | 'revision'> & { readonly shots: readonly ShotRow[] },
-    changes: readonly {
-      shotId: string;
-      changes: Partial<Omit<ShotFields, 'creationForm' | 'shotNumber'>>;
-    }[],
+    changes: readonly StoryboardTaskChange[],
   ): Promise<StoryboardSetRow> {
     const byId = new Map(current.shots.map((shot) => [shot.id, shot]));
-    const edits = changes.map(({ shotId, changes }) => {
+    const edits = changes.map(({ shotId, changes, sourceRow }) => {
       const shot = byId.get(shotId);
       if (shot === undefined || shot.episodeId !== episode.id)
         throw new DramaError(HTTP_STATUS.NOT_FOUND, 'SHOT_NOT_FOUND');
-      return { ...shot, ...changes };
+      return { ...shot, ...changes, sourceRow: shot.sourceRow ?? sourceRow ?? null };
     });
     await writeShotFields(client, ownerId, episode.projectId, edits);
     return touchStoryboardSet(client, current.id);

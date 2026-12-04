@@ -1,3 +1,4 @@
+import { sourceEndDuration } from '@mio/compute-contracts';
 import type { MediaCommand, MediaProbe, TimelineItem, TimelineTrack } from '@mio/compute-contracts';
 import { mediaError, primaryStreamRange, probeInput } from './probe.ts';
 import type { MediaStreamRange } from './probe.ts';
@@ -57,6 +58,7 @@ async function resolveClips(
     }
     if (visual(item)) displaySize(probe);
     let sourceStart = 0;
+    let resolvedItem = item;
     if (item.kind !== 'image') {
       const stream = item.kind === 'audio' ? 'a' : 'V';
       if ((stream === 'a' && !probe.hasAudio) || probe.durationSeconds <= 0)
@@ -67,10 +69,15 @@ async function resolveClips(
         range = await primaryStreamRange(probe, context, index, stream);
         ranges.set(key, range);
       }
-      checkWindow(item.sourceStartSeconds ?? 0, item.durationSeconds * (item.speed ?? 1), range);
+      const offset = item.sourceStartSeconds ?? 0;
+      const speed = item.speed ?? 1;
+      if (item.useSourceEnd && range !== null) {
+        resolvedItem = { ...item, durationSeconds: sourceEndDuration(range, offset, speed) };
+      }
+      checkWindow(offset, resolvedItem.durationSeconds * speed, range);
       sourceStart = range.start;
     }
-    clips.push({ item, track, probe, sourceStart });
+    clips.push({ item: resolvedItem, track, probe, sourceStart });
   }
   return clips;
 }
@@ -279,8 +286,16 @@ export async function renderComposition(
   context: MediaFileExecutionContext,
 ) {
   const clips = await resolveClips(command, context);
-  const duration = command.parameters.durationSeconds;
-  const { base, canvas } = await renderPictureTimeline(context, clips, command.parameters);
+  const duration = clips.reduce(
+    (end, { item }) =>
+      item.useSourceEnd ? Math.max(end, item.startSeconds + item.durationSeconds) : end,
+    command.parameters.durationSeconds,
+  );
+  if (duration > 3600) throw mediaError('INPUT_TOO_LONG');
+  const { base, canvas } = await renderPictureTimeline(context, clips, {
+    ...command.parameters,
+    durationSeconds: duration,
+  });
   const audio = audioTimeline(clips, duration);
   const cues = clips
     .filter(({ item }) => item.kind === 'subtitle')

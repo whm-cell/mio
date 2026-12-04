@@ -3,6 +3,8 @@ import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { AssetPrincipal } from '../assets/contracts.ts';
+import { IMAGE_MAX_PROMPT_CHARACTERS, validImageGeometry } from '../generations/image/routes.ts';
+import { VIDEO_MAX_PROMPT_CODEPOINTS } from '../generations/video/contracts.ts';
 import { readJsonBody, RequestBodyError } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
 import type {
@@ -19,19 +21,27 @@ import type {
 } from './contracts.ts';
 import type { DramaService } from './service.ts';
 import type { ScriptImportInput } from './script-imports.ts';
-import { emptyEpisodeDetails, MAX_DRAMA_EPISODES } from './script-contracts.ts';
+import {
+  emptyEpisodeDetails,
+  MAX_DRAMA_EPISODE_NUMBER,
+  MAX_DRAMA_EPISODES,
+} from './script-contracts.ts';
 import {
   MAX_EPISODE_TEXT_BYTES,
+  MAX_SCRIPT_DESIGN_BYTES,
+  MAX_STRUCTURE_SUBJECT_DESCRIPTION_BYTES,
   MAX_STRUCTURE_SUBJECTS,
   MAX_STRUCTURE_SUBJECT_NAME_BYTES,
 } from './structure-limits.ts';
 import type {
   AdoptionInput,
+  BlueprintOperation,
   PublishInput,
   RestoreInput,
   RevisionInput,
   StructureOperation,
   StructurePatch,
+  StructureSubject,
   TaskInput,
 } from './script-contracts.ts';
 import type { ProviderPrincipal } from '../providers/contracts.ts';
@@ -49,6 +59,7 @@ import type {
   SubjectBatchGenerationInput,
   SubjectImageParameters,
 } from './subject-contracts.ts';
+import { AssetLibraryError } from '../asset-library/contracts.ts';
 import type { HistoryQuery, HistoryCursor, MediaType } from '../asset-library/contracts.ts';
 
 import type { AudioParameters } from '../audio/contracts.ts';
@@ -72,7 +83,7 @@ import type {
   ReworkStoryboardInput,
 } from './storyboard-task-contracts.ts';
 import type { ShotImageGenerationInput, ShotAudioGenerationInput } from './shot-media-contracts.ts';
-import type { ShotFrameInput, ShotTrimInput } from './shot-media-contracts.ts';
+import type { ShotFrameInput, ShotImageEditInput, ShotTrimInput } from './shot-media-contracts.ts';
 import { SHOT_VIDEO_MODES } from './shot-video-contracts.ts';
 import { COMPOSITION_ASPECT_RATIOS, COMPOSITION_RESOLUTIONS } from './composition-contracts.ts';
 import type {
@@ -80,13 +91,14 @@ import type {
   CompositionCreate,
   CompositionFields,
   CompositionPatch,
+  CompositionSubtitleStyle,
   CompositionTimelineItem,
+  CompositionTrackSettings,
   JianyingExportInput,
   MediaWaveformInput,
 } from './composition-contracts.ts';
 import { MEDIA_MAX_ITEMS } from '@mio/compute-contracts';
-import type { SubtitleStyle, TimelineTrack } from '@mio/compute-contracts';
-import type { ShotVideoGenerationInput } from './shot-video-contracts.ts';
+import type { ShotVideoEditInput, ShotVideoGenerationInput } from './shot-video-contracts.ts';
 
 function invalid(): never {
   throw new RequestBodyError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
@@ -186,7 +198,12 @@ function copyInput(body: Record<string, unknown>, nameLimit = 50): CopyInput {
   };
 }
 function episodeNumber(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 100000)
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < 1 ||
+    value > MAX_DRAMA_EPISODE_NUMBER
+  )
     invalid();
   return value;
 }
@@ -250,7 +267,7 @@ function taskInput(body: Record<string, unknown>): TaskInput {
   const count = body.episodeCount;
   const duration = body.episodeDurationSeconds;
   if (
-    count !== undefined &&
+    count != null &&
     (typeof count !== 'number' ||
       !Number.isInteger(count) ||
       count < 1 ||
@@ -258,15 +275,15 @@ function taskInput(body: Record<string, unknown>): TaskInput {
   )
     invalid();
   if (
-    duration !== undefined &&
+    duration != null &&
     (typeof duration !== 'number' || !Number.isInteger(duration) || duration < 1 || duration > 3600)
   )
     invalid();
   return {
     ...revisionInput(body),
     modelRef: text(body.modelRef, 512, true),
-    ...(count === undefined ? {} : { episodeCount: count as number }),
-    ...(duration === undefined ? {} : { episodeDurationSeconds: duration as number }),
+    ...(count === undefined ? {} : { episodeCount: count as number | null }),
+    ...(duration === undefined ? {} : { episodeDurationSeconds: duration as number | null }),
     ...(body.instruction === undefined ? {} : { instruction: text(body.instruction, 3000) }),
   };
 }
@@ -318,9 +335,112 @@ function episodeDetails(item: Record<string, unknown>) {
   };
 }
 
+const structureDesignFields = [
+  'storySynopsis',
+  'storyBackground',
+  'worldSetting',
+  'coreConflict',
+] as const;
+const structureRosterFields = ['name', 'displayRole', 'description'] as const;
+function blueprintText(value: unknown, limit: number, required = false) {
+  const field = text(value, limit, required);
+  if (Buffer.byteLength(field) > limit) invalid();
+  return field;
+}
+function blueprintSubjectKind(value: unknown): StructureSubject['kind'] {
+  return choice(value, ['character', 'scene', 'prop']);
+}
+function blueprintDisplayRole(value: unknown, kind: StructureSubject['kind']) {
+  const role = blueprintText(value, 400);
+  if (kind !== 'character' && role !== '') invalid();
+  return role;
+}
+function blueprintOperation(
+  op: BlueprintOperation['op'],
+  operation: Record<string, unknown>,
+): BlueprintOperation {
+  if (op === 'updateDesign') {
+    keys(operation, ['op', 'changes']);
+    const changes = object(operation.changes);
+    keys(changes, structureDesignFields);
+    if (Object.keys(changes).length === 0) invalid();
+    return {
+      op,
+      changes: Object.fromEntries(
+        Object.entries(changes).map(([field, value]) => [
+          field,
+          blueprintText(value, MAX_SCRIPT_DESIGN_BYTES),
+        ]),
+      ),
+    };
+  }
+  if (op === 'addSubject') {
+    keys(operation, ['op', 'subject']);
+    const subject = object(operation.subject);
+    keys(subject, ['kind', ...structureRosterFields]);
+    const kind = blueprintSubjectKind(subject.kind);
+    return {
+      op,
+      subject: {
+        kind,
+        name: blueprintText(subject.name, MAX_STRUCTURE_SUBJECT_NAME_BYTES, true).trim(),
+        displayRole: blueprintDisplayRole(subject.displayRole, kind),
+        description: blueprintText(subject.description, MAX_STRUCTURE_SUBJECT_DESCRIPTION_BYTES),
+      },
+    };
+  }
+  const kind = blueprintSubjectKind(operation.kind);
+  const name = blueprintText(operation.name, MAX_STRUCTURE_SUBJECT_NAME_BYTES, true).trim();
+  if (op === 'removeSubject') {
+    keys(operation, ['op', 'kind', 'name']);
+    return { op, kind, name };
+  }
+  keys(operation, ['op', 'kind', 'name', 'changes']);
+  const changes = object(operation.changes);
+  keys(changes, structureRosterFields);
+  if (Object.keys(changes).length === 0) invalid();
+  return {
+    op,
+    kind,
+    name,
+    changes: {
+      ...(changes.name === undefined
+        ? {}
+        : { name: blueprintText(changes.name, MAX_STRUCTURE_SUBJECT_NAME_BYTES, true).trim() }),
+      ...(changes.displayRole === undefined
+        ? {}
+        : { displayRole: blueprintDisplayRole(changes.displayRole, kind) }),
+      ...(changes.description === undefined
+        ? {}
+        : {
+            description: blueprintText(
+              changes.description,
+              MAX_STRUCTURE_SUBJECT_DESCRIPTION_BYTES,
+            ),
+          }),
+    },
+  };
+}
+
 function structureOperation(value: unknown): StructureOperation {
   const operation = object(value);
-  const op = choice(operation.op, ['add', 'update', 'remove', 'reorder']);
+  const op = choice(operation.op, [
+    'add',
+    'update',
+    'remove',
+    'reorder',
+    'updateDesign',
+    'addSubject',
+    'updateSubject',
+    'removeSubject',
+  ]);
+  if (
+    op === 'updateDesign' ||
+    op === 'addSubject' ||
+    op === 'updateSubject' ||
+    op === 'removeSubject'
+  )
+    return blueprintOperation(op, operation);
   if (op === 'add') {
     keys(operation, ['op', 'item', 'index']);
     const item = object(operation.item);
@@ -575,8 +695,15 @@ function extractSubjectsInput(body: Record<string, unknown>): SubjectExtractionI
   };
 }
 function fieldsInput(body: Record<string, unknown>): SubjectFieldsInput {
-  keys(body, ['requestId', 'baseRevision', 'modelRef']);
-  return { ...revisionInput(body), modelRef: text(body.modelRef, 512, true) };
+  keys(body, ['requestId', 'baseRevision', 'modelRef', 'field', 'episodeId']);
+  const input = { ...revisionInput(body), modelRef: text(body.modelRef, 512, true) };
+  if (body.field === undefined && body.episodeId === undefined) return input;
+  if (body.field !== 'description') invalid();
+  return {
+    ...input,
+    field: body.field,
+    ...(body.episodeId === undefined ? {} : { episodeId: uuid(body.episodeId) }),
+  };
 }
 function imageParameters(value: unknown): SubjectImageParameters {
   const fields = value === undefined ? {} : object(value);
@@ -645,7 +772,9 @@ function subjectGeneration(
     onlyWithoutPrimary: body.onlyWithoutPrimary === true,
   };
 }
-function candidateEdit(body: Record<string, unknown>): CandidateEditInput {
+function candidateEdit(body: Record<string, unknown>): CandidateEditInput;
+function candidateEdit(body: Record<string, unknown>, allowOutpaint: true): ShotImageEditInput;
+function candidateEdit(body: Record<string, unknown>, allowOutpaint = false): ShotImageEditInput {
   const mode = choice(body.mode, ['uploaded', 'model']);
   keys(body, [
     'requestId',
@@ -653,17 +782,22 @@ function candidateEdit(body: Record<string, unknown>): CandidateEditInput {
     'candidateId',
     'mode',
     ...(mode === 'uploaded' ? ['assetId'] : ['modelRef', 'instruction', 'parameters']),
+    ...(mode === 'model' && allowOutpaint ? ['operation'] : []),
   ]);
   const common = { ...revisionInput(body), candidateId: uuid(body.candidateId) };
-  return mode === 'uploaded'
-    ? { ...common, mode, assetId: uuid(body.assetId) }
-    : {
-        ...common,
-        mode,
-        modelRef: text(body.modelRef, 512, true),
-        instruction: text(body.instruction, 8000, true),
-        parameters: imageParameters(body.parameters),
-      };
+  if (mode === 'uploaded') return { ...common, mode, assetId: uuid(body.assetId) };
+  const model = {
+    ...common,
+    mode,
+    modelRef: text(body.modelRef, 512, true),
+    instruction: text(body.instruction, 8000, true),
+  };
+  if (body.operation === undefined)
+    return { ...model, parameters: imageParameters(body.parameters) };
+  const operation = choice(body.operation, ['outpaint']);
+  const { geometry, ...parameters } = object(body.parameters);
+  if (!validImageGeometry(geometry)) invalid();
+  return { ...model, operation, parameters: { ...imageParameters(parameters), geometry } };
 }
 function domainHistoryQuery(
   params: URLSearchParams,
@@ -735,10 +869,34 @@ const shotFields = [
 
 function readCreationForm(value: unknown): CreationForm {
   const body = object(value);
-  keys(body, ['videoFramePrompt', 'firstFrameAssetId', 'lastFrameAssetId', 'references']);
+  keys(body, [
+    'videoFramePrompt',
+    'imagePromptOverride',
+    'videoPromptOverride',
+    'firstFrameAssetId',
+    'lastFrameAssetId',
+    'references',
+  ]);
   if (!Array.isArray(body.references)) invalid();
   return {
-    videoFramePrompt: text(body.videoFramePrompt, 256 * 1024),
+    videoFramePrompt:
+      body.videoFramePrompt === null ? null : text(body.videoFramePrompt, 256 * 1024),
+    ...(body.imagePromptOverride === undefined
+      ? {}
+      : {
+          imagePromptOverride:
+            body.imagePromptOverride === null
+              ? null
+              : text(body.imagePromptOverride, IMAGE_MAX_PROMPT_CHARACTERS),
+        }),
+    ...(body.videoPromptOverride === undefined
+      ? {}
+      : {
+          videoPromptOverride:
+            body.videoPromptOverride === null
+              ? null
+              : text(body.videoPromptOverride, VIDEO_MAX_PROMPT_CODEPOINTS),
+        }),
     firstFrameAssetId: body.firstFrameAssetId === null ? null : uuid(body.firstFrameAssetId),
     lastFrameAssetId: body.lastFrameAssetId === null ? null : uuid(body.lastFrameAssetId),
     references: body.references.map((raw) => {
@@ -812,11 +970,14 @@ function readShotFields(body: Record<string, unknown>): Readonly<Partial<ShotFie
     if (!Array.isArray(body.dialogues)) invalid();
     fields.dialogues = body.dialogues.map((raw) => {
       const line = object(raw);
-      keys(line, ['speaker', 'text', 'subjectId', 'emotion', 'speed']);
+      keys(line, ['speaker', 'text', 'subjectId', 'voiceRef', 'emotion', 'speed']);
       return {
         speaker: text(line.speaker, 100, true),
         text: text(line.text, 256 * 1024, true),
         ...(line.subjectId === undefined ? {} : { subjectId: uuid(line.subjectId) }),
+        ...(line.voiceRef === undefined || line.voiceRef === null
+          ? {}
+          : { voiceRef: uuid(line.voiceRef) }),
         ...(line.emotion === undefined ? {} : { emotion: text(line.emotion, 100) }),
         ...(line.speed === undefined ? {} : { speed: speechSpeed(line.speed) }),
       };
@@ -885,28 +1046,40 @@ function importStoryboardInput(body: Record<string, unknown>): StoryboardImportI
 }
 
 function generateStoryboardInput(body: Record<string, unknown>): GenerateStoryboardInput {
-  keys(body, ['requestId', 'baseSetRevision', 'modelRef', 'instruction']);
+  keys(body, ['requestId', 'baseSetRevision', 'modelRef', 'instruction', 'source']);
   return {
     requestId: uuid(body.requestId),
     ...(body.baseSetRevision === undefined
       ? {}
       : { baseSetRevision: revision(body.baseSetRevision) }),
     modelRef: text(body.modelRef, 512, true),
+    ...(body.source === undefined ? {} : { source: choice(body.source, ['workbook'] as const) }),
     ...(body.instruction === undefined ? {} : { instruction: text(body.instruction, 8000) }),
   };
 }
 
 function reworkStoryboardInput(body: Record<string, unknown>): ReworkStoryboardInput {
-  keys(body, ['requestId', 'baseSetRevision', 'modelRef', 'instruction', 'mode', 'targetShotIds']);
+  keys(body, [
+    'requestId',
+    'baseSetRevision',
+    'modelRef',
+    'instruction',
+    'mode',
+    'targetShotIds',
+    'analysisTaskId',
+  ]);
+  const mode = choice(body.mode, ['analyze', 'execute']);
+  if (mode !== 'execute' && body.analysisTaskId !== undefined) return invalid();
   return {
     requestId: uuid(body.requestId),
     baseSetRevision: revision(body.baseSetRevision),
     modelRef: text(body.modelRef, 512, true),
     instruction: text(body.instruction, 8000, true),
-    mode: choice(body.mode, ['analyze', 'execute']),
+    mode,
     ...(body.targetShotIds === undefined
       ? {}
       : { targetShotIds: uuidList(body.targetShotIds, Infinity, false) }),
+    ...(body.analysisTaskId === undefined ? {} : { analysisTaskId: uuid(body.analysisTaskId) }),
   };
 }
 
@@ -935,6 +1108,7 @@ function shotImageInput(body: Record<string, unknown>, batch: boolean): ShotImag
     'baseRevision',
     'modelRef',
     'parameters',
+    'promptOverride',
     ...(batch ? ['onlyWithoutFinalImage'] : []),
   ]);
   if (body.onlyWithoutFinalImage !== undefined && typeof body.onlyWithoutFinalImage !== 'boolean')
@@ -943,6 +1117,9 @@ function shotImageInput(body: Record<string, unknown>, batch: boolean): ShotImag
     ...revisionInput(body),
     modelRef: text(body.modelRef, 512, true),
     parameters: imageParameters(body.parameters),
+    ...(body.promptOverride === undefined
+      ? {}
+      : { promptOverride: text(body.promptOverride, IMAGE_MAX_PROMPT_CHARACTERS) }),
     ...(body.onlyWithoutFinalImage === undefined
       ? {}
       : { onlyWithoutFinalImage: body.onlyWithoutFinalImage }),
@@ -978,6 +1155,7 @@ function shotVideoInput(body: Record<string, unknown>, batch: boolean): ShotVide
     'modelRef',
     'expectedCapabilitiesVersion',
     'parameters',
+    'promptOverride',
     ...(batch ? ['onlyWithoutFinalVideo'] : []),
   ]);
   const source = object(body.parameters);
@@ -1008,6 +1186,9 @@ function shotVideoInput(body: Record<string, unknown>, batch: boolean): ShotVide
     modelRef,
     expectedCapabilitiesVersion: text(body.expectedCapabilitiesVersion, 200, true),
     parameters,
+    ...(body.promptOverride === undefined
+      ? {}
+      : { promptOverride: text(body.promptOverride, VIDEO_MAX_PROMPT_CODEPOINTS) }),
     ...(onlyWithoutFinalVideo === undefined ? {} : { onlyWithoutFinalVideo }),
   };
 }
@@ -1046,6 +1227,36 @@ function shotTrimInput(body: Record<string, unknown>): ShotTrimInput {
   };
 }
 
+function shotVideoEditInput(body: Record<string, unknown>): ShotVideoEditInput {
+  const mode = choice(body.mode, ['subtitle_remove', 'upscale']);
+  keys(body, [
+    'requestId',
+    'baseRevision',
+    'mode',
+    'candidateId',
+    'modelRef',
+    'expectedCapabilitiesVersion',
+    mode === 'upscale' ? 'resolution' : 'region',
+  ]);
+  const common = {
+    ...revisionInput(body),
+    candidateId: uuid(body.candidateId),
+    modelRef: text(body.modelRef, 512, true),
+    expectedCapabilitiesVersion: text(body.expectedCapabilitiesVersion, 200, true),
+  };
+  if (mode === 'upscale')
+    return { ...common, mode, resolution: choice(body.resolution, ['1080p', '4k']) };
+  if (body.region === undefined) return { ...common, mode };
+  const region = object(body.region);
+  keys(region, ['x', 'y', 'width', 'height']);
+  const x = ranged(region.x, 0, 1),
+    y = ranged(region.y, 0, 1);
+  const width = ranged(region.width, 0, 1),
+    height = ranged(region.height, 0, 1);
+  if (width <= 0 || height <= 0 || x + width > 1.000001 || y + height > 1.000001) invalid();
+  return { ...common, mode, region: { x, y, width, height } };
+}
+
 function ranged(value: unknown, min: number, max: number, integer = false): number {
   if (
     typeof value !== 'number' ||
@@ -1063,15 +1274,34 @@ function boolean(value: unknown): boolean {
   return value;
 }
 
-function subtitleStyle(value: unknown): SubtitleStyle {
+function subtitleStyle(value: unknown): CompositionSubtitleStyle {
   const input = object(value);
-  const fields = { fontSize: [8, 240], outline: [0, 12], margin: [0, 500] } as const;
+  const fields = {
+    fontSize: [8, 240],
+    outline: [0, 12],
+    margin: [0, 500],
+    positionX: [0, 100],
+    positionY: [0, 100],
+  } as const;
   const colors = ['color', 'background', 'outlineColor'] as const;
-  keys(input, ['font', 'alignment', ...colors, ...Object.keys(fields)]);
-  const style: SubtitleStyle = {};
+  keys(input, [
+    'font',
+    'alignment',
+    'textAlign',
+    'fontFamily',
+    'outlineOn',
+    ...colors,
+    ...Object.keys(fields),
+  ]);
+  const style: CompositionSubtitleStyle = {
+    ...(input.fontFamily === undefined ? {} : { fontFamily: text(input.fontFamily, 100, true) }),
+    ...(input.outlineOn === undefined ? {} : { outlineOn: boolean(input.outlineOn) }),
+  };
   if (input.font !== undefined) style.font = choice(input.font, ['sans', 'serif']);
   if (input.alignment !== undefined)
     style.alignment = choice(input.alignment, ['bottom', 'middle', 'top']);
+  if (input.textAlign !== undefined)
+    style.textAlign = choice(input.textAlign, ['left', 'center', 'right']);
   for (const color of colors)
     if (input[color] !== undefined) {
       const rgb = text(input[color], 9);
@@ -1117,7 +1347,7 @@ function timelineItem(raw: unknown): CompositionTimelineItem {
           'speed',
           'volume',
           'muted',
-          ...(kind === 'audio' ? [] : ['visualTransform']),
+          kind === 'audio' ? 'useSourceEnd' : 'visualTransform',
           ...(kind === 'video' ? ['hasAudio'] : []),
         ],
   );
@@ -1137,12 +1367,14 @@ function timelineItem(raw: unknown): CompositionTimelineItem {
       text: text(input.text, 4096, true),
       ...(input.style === undefined ? {} : { style: subtitleStyle(input.style) }),
     };
+  if (input.useSourceEnd !== undefined && input.useSourceEnd !== true) invalid();
   return {
     ...common,
     assetId: uuid(input.assetId),
     ...(input.sourceStartSeconds === undefined
       ? {}
       : { sourceStartSeconds: mediaSecond(input.sourceStartSeconds) }),
+    ...(input.useSourceEnd === true ? { useSourceEnd: true } : {}),
     ...(input.speed === undefined ? {} : { speed: ranged(input.speed, 0.5, 4) }),
     ...(input.volume === undefined ? {} : { volume: ranged(input.volume, 0, 2) }),
     ...(input.muted === undefined ? {} : { muted: boolean(input.muted) }),
@@ -1153,12 +1385,12 @@ function timelineItem(raw: unknown): CompositionTimelineItem {
   };
 }
 
-function compositionTracks(value: unknown): TimelineTrack[] {
+function compositionTracks(value: unknown): CompositionTrackSettings[] {
   if (!Array.isArray(value) || value.length > 18) invalid();
   const ids = new Set<string>();
   return value.map((raw) => {
     const input = object(raw);
-    keys(input, ['kind', 'index', 'hidden', 'locked', 'volume']);
+    keys(input, ['kind', 'index', 'hidden', 'locked', 'volume', 'isMain', 'excludeGaps']);
     const kind = choice(input.kind, ['video', 'audio', 'subtitle']);
     const index = ranged(input.index, 0, 5, true);
     const id = `${kind}:${index}`;
@@ -1170,6 +1402,8 @@ function compositionTracks(value: unknown): TimelineTrack[] {
       ...(input.hidden === undefined ? {} : { hidden: boolean(input.hidden) }),
       ...(input.locked === undefined ? {} : { locked: boolean(input.locked) }),
       ...(input.volume === undefined ? {} : { volume: ranged(input.volume, 0, 2) }),
+      ...(input.isMain === undefined ? {} : { isMain: boolean(input.isMain) }),
+      ...(input.excludeGaps === undefined ? {} : { excludeGaps: boolean(input.excludeGaps) }),
     };
   });
 }
@@ -1234,11 +1468,12 @@ function copyComposition(body: Record<string, unknown>): CompositionCopy {
 }
 
 function jianyingExport(body: Record<string, unknown>): JianyingExportInput {
-  keys(body, ['requestId', 'compositionId', 'baseRevision']);
+  keys(body, ['requestId', 'compositionId', 'baseRevision', 'format']);
   return {
     requestId: uuid(body.requestId),
     ...(body.compositionId === undefined ? {} : { compositionId: uuid(body.compositionId) }),
     ...(body.baseRevision === undefined ? {} : { baseRevision: revision(body.baseRevision) }),
+    ...(body.format === undefined ? {} : { format: choice(body.format, ['jypack'] as const) }),
   };
 }
 
@@ -1264,6 +1499,7 @@ type Kind =
   | 'episodes'
   | 'episode'
   | 'script'
+  | 'episode-script-generation'
   | 'styles'
   | 'style'
   | 'operation'
@@ -1274,6 +1510,7 @@ type Kind =
   | 'confirm'
   | 'structure'
   | 'resplit'
+  | 'blueprint-refresh'
   | 'regenerate'
   | 'publish'
   | 'reopen'
@@ -1298,6 +1535,7 @@ type Kind =
   | 'subject-history'
   | 'storyboard'
   | 'storyboard-versions'
+  | 'storyboard-version'
   | 'storyboard-generations'
   | 'storyboard-workbook'
   | 'storyboard-order'
@@ -1320,7 +1558,8 @@ type Kind =
   | 'shot-audio'
   | 'shot-edits'
   | 'shot-history'
-  | 'task';
+  | 'task'
+  | 'episode-recovery';
 interface Route {
   readonly kind: Kind;
   readonly id: string;
@@ -1349,9 +1588,12 @@ function storyboardRoute(path: string): Route | undefined {
     const selected =
       suffix !== undefined && Object.hasOwn(routes, suffix) ? routes[suffix] : undefined;
     if (selected) return { ...selected, id };
-    const source = suffix?.match(/^storyboard\/versions\/([^/]+)\/restore$/)?.[1];
+    const version = suffix?.match(/^storyboard\/versions\/([^/]+)(\/restore)?$/);
+    const source = version?.[1];
     if (source && isUuidV4(source))
-      return { kind: 'storyboard-restore', id, childId: source, methods: ['POST'] };
+      return version?.[2]
+        ? { kind: 'storyboard-restore', id, childId: source, methods: ['POST'] }
+        : { kind: 'storyboard-version', id, childId: source, methods: ['GET'] };
   }
   const shot = path.match(/^\/api\/v1\/drama-shots\/([^/]+)(?:\/([^/]+)(?:\/([^/]+))?)?$/);
   if (!shot?.[1] || !isUuidV4(shot[1])) return;
@@ -1444,6 +1686,9 @@ function route(path: string): Route | undefined {
     if (Object.hasOwn(kinds, key)) return { ...kinds[key]!, id };
     return;
   }
+  const episodeScript = path.match(/^\/api\/v1\/drama-episodes\/([^/]+)\/script\/generations$/u);
+  if (episodeScript?.[1] && isUuidV4(episodeScript[1]))
+    return { kind: 'episode-script-generation', id: episodeScript[1], methods: ['POST'] };
   const subjects = path.match(
     /^\/api\/v1\/(drama-projects|drama-episodes)\/([^/]+)\/(subjects|subject-generations|script\/extract-subjects)$/,
   );
@@ -1464,13 +1709,15 @@ function route(path: string): Route | undefined {
     };
   }
   const nested = path.match(
-    /^\/api\/v1\/drama-projects\/([^/]+)\/(script(?:\/.*)?|storyboard-imports|tasks\/([^/]+))$/,
+    /^\/api\/v1\/drama-projects\/([^/]+)\/(script(?:\/.*)?|storyboard-imports|tasks\/([^/]+)(\/episode-recovery)?)$/,
   );
   if (nested?.[1] && isUuidV4(nested[1])) {
     const id = nested[1];
     const suffix = nested[2];
     if (nested[3] && isUuidV4(nested[3]))
-      return { kind: 'task', id, childId: nested[3], methods: ['GET'] };
+      return nested[4]
+        ? { kind: 'episode-recovery', id, childId: nested[3], methods: ['POST'] }
+        : { kind: 'task', id, childId: nested[3], methods: ['GET'] };
     const routes: Readonly<Record<string, { kind: Kind; methods: readonly string[] }>> = {
       script: { kind: 'workspace', methods: ['GET'] },
       'script/text': { kind: 'workspace-text', methods: ['PUT'] },
@@ -1479,6 +1726,7 @@ function route(path: string): Route | undefined {
       'script/confirm': { kind: 'confirm', methods: ['POST'] },
       'script/structure': { kind: 'structure', methods: ['GET', 'PATCH'] },
       'script/structure/resplit': { kind: 'resplit', methods: ['POST'] },
+      'script/structure/blueprint/extractions': { kind: 'blueprint-refresh', methods: ['POST'] },
       'script/structure/publish': { kind: 'publish', methods: ['POST'] },
       'script/reopen': { kind: 'reopen', methods: ['POST'] },
       'script/revisions': { kind: 'revisions', methods: ['GET'] },
@@ -1629,6 +1877,8 @@ async function dispatch(
       return service.run((store) => store.storyboards.get(ownerId, id));
     case 'storyboard-versions':
       return service.run((store) => store.storyboards.versions(ownerId, id));
+    case 'storyboard-version':
+      return service.run((store) => store.storyboards.version(ownerId, id, selected.childId!));
     case 'storyboard-generations':
       return service.submitStoryboard(actor, id, generateStoryboardInput(body));
     case 'storyboard-rework':
@@ -1700,9 +1950,10 @@ async function dispatch(
     case 'shot-frame':
       return service.run((store) => store.shotMediaEdits.frame(ownerId, id, selected.childId!));
     case 'shot-edits':
-      return body.mode === 'trim'
-        ? service.trimShotVideo(ownerId, id, shotTrimInput(body))
-        : service.editShotImage(ownerId, id, candidateEdit(body));
+      if (body.mode === 'trim') return service.trimShotVideo(ownerId, id, shotTrimInput(body));
+      if (body.mode === 'upscale' || body.mode === 'subtitle_remove')
+        return service.createShotVideoEdit(ownerId, id, shotVideoEditInput(body));
+      return service.editShotImage(ownerId, id, candidateEdit(body, true));
     case 'shot-history':
       return service.shotHistory(actor, id, domainHistoryQuery(url.searchParams, ownerId, null));
     case 'workspace':
@@ -1717,6 +1968,9 @@ async function dispatch(
       return service.createTask(actor, id, 'script_confirm', null, taskInput(body));
     case 'resplit':
       return service.createTask(actor, id, 'script_resplit', null, taskInput(body));
+    case 'blueprint-refresh':
+      keys(body, ['requestId', 'baseRevision', 'modelRef', 'instruction']);
+      return service.createTask(actor, id, 'script_blueprint_refresh', null, taskInput(body));
     case 'regenerate':
       return service.createTask(
         actor,
@@ -1741,6 +1995,18 @@ async function dispatch(
       return service.run((store) => store.scripts.restore(ownerId, id, restoreInput(body)));
     case 'task':
       return service.run((store) => store.tasks.get(ownerId, id, selected.childId!));
+    case 'episode-script-generation':
+      keys(body, [
+        'requestId',
+        'baseRevision',
+        'modelRef',
+        'episodeDurationSeconds',
+        'instruction',
+      ]);
+      return service.generateEpisodeScript(actor, id, taskInput(body));
+    case 'episode-recovery':
+      keys(body, ['requestId', 'baseRevision']);
+      return service.recoverScriptEpisodes(ownerId, id, selected.childId!, revisionInput(body));
     case 'dialogue':
       keys(body, ['modelRef']);
       return service.dialogue(
@@ -1794,8 +2060,8 @@ export function createDramaHandler(
   const allowed = new Set(origins);
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const requestId = startHttpResponse(response);
-    const fail = (status: number, code: string) =>
-      writeApiError(response, status, { code, message: code, requestId }, 'application/json');
+    const fail = (status: number, code: string, message = code) =>
+      writeApiError(response, status, { code, message, requestId }, 'application/json');
     try {
       const origin = request.headers.origin;
       if (origin !== undefined && !allowed.has(origin))
@@ -1846,6 +2112,9 @@ export function createDramaHandler(
         [
           'confirm',
           'resplit',
+          'blueprint-refresh',
+          'episode-recovery',
+          'episode-script-generation',
           'regenerate',
           'subject-extract',
           'subject-fields',
@@ -1864,7 +2133,8 @@ export function createDramaHandler(
           'jianying-exports',
         ].includes(selected.kind) ||
         (['subject-edits', 'shot-edits'].includes(selected.kind) && body.mode === 'model') ||
-        (selected.kind === 'shot-edits' && body.mode === 'trim');
+        (selected.kind === 'shot-edits' &&
+          ['trim', 'upscale', 'subtitle_remove'].includes(String(body.mode)));
       const status =
         selected.kind === 'copies' || asyncTask
           ? HTTP_STATUS.ACCEPTED
@@ -1881,6 +2151,8 @@ export function createDramaHandler(
         .writeHead(status, { 'content-type': 'application/json' })
         .end(JSON.stringify(result));
     } catch (error) {
+      if (error instanceof AssetLibraryError && error.code === 'IMPORT_INVALID')
+        return fail(error.status, error.code, error.message);
       if (error instanceof HttpError) return fail(error.status, error.code);
       const pg = error as { code?: string; constraint?: string; message?: string };
       if (

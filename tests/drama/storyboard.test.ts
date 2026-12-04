@@ -108,7 +108,7 @@ it('admits one concurrent manual first shot and requires the current revision fo
       firstFrameAssetId: null,
       lastFrameAssetId: null,
       references: [],
-      videoFramePrompt: '',
+      videoFramePrompt: null,
     },
   });
   const chosenInput = first.shotNumber === left.shotNumber ? left : right;
@@ -256,7 +256,7 @@ it('restores a workbook version with independent finals, retains draft slots aft
     ).rows,
   ).toEqual([{ holder_type: 'drama_project:' + project.id }]);
 
-  const assetId = await f.asset();
+  const assetId = await f.uploadOriginal('历史定稿.png', 'image/png', Buffer.from('ready image'));
   const firstFrame = await f.asset();
   const pendingCandidate = await f.asset();
   const video = await f.uploadOriginal('已有视频.mp4', 'video/mp4', Buffer.from('ready fixture'));
@@ -401,6 +401,35 @@ it('restores a workbook version with independent finals, retains draft slots aft
   expect(await json(await call(projectPath + '/overview'))).toMatchObject({
     media: { shots: [{ shotId: shot.id, imageAssetId: assetId, videoAssetId: video }] },
   });
+  const sourceForDownload = (id: string) => ({
+    kind: 'business_reference',
+    assetId: id,
+    context: { type: 'drama_project', id: project.id },
+    positionId: `episode/${episode.id}/shot-candidate/${shot.id}`,
+  });
+  const items = [before.shots[0]!.finalImageAssetId!, before.shots[0]!.finalVideoAssetId!].map(
+    sourceForDownload,
+  );
+  const manifest = await json<{ files: unknown[] }>(
+    await call('/api/v1/downloads/manifest', { items }),
+  );
+  expect(manifest.files).toHaveLength(2);
+  expect(manifest.files).toEqual(
+    expect.arrayContaining(
+      items.map((source) =>
+        expect.objectContaining({
+          assetId: source.assetId,
+          source,
+          downloadUrl: expect.stringContaining('attachment'),
+        }),
+      ),
+    ),
+  );
+  expect(
+    await json(await call('/api/v1/downloads/manifest', { items }, 'POST', f.other.cookie), 404),
+  ).toMatchObject({
+    error: { code: 'ASSET_NOT_FOUND' },
+  });
   const replacement = await f.uploadOriginal(
     '新版.xlsx',
     xlsx,
@@ -417,10 +446,37 @@ it('restores a workbook version with independent finals, retains draft slots aft
   expect(reimported.set).toMatchObject({ version: 2, revision: before.set.revision + 1 });
   const newest = await json<CurrentBoard>(await call(board));
   expect(newest.shots[0]).toMatchObject({ finalImageAssetId: null, finalVideoAssetId: null });
-  expect(await resolve(project.id, [assetId])).toMatchObject({
-    assets: [{ assetId, available: true }],
+  const versionPath = board + '/versions/' + imported.set.id;
+  const observedRequests = f.modelRequests.length;
+  expect(await json(await call(versionPath))).toEqual({
+    set: { ...before.set, isCurrent: false },
+    shots: before.shots,
   });
-  const restorePath = board + '/versions/' + imported.set.id + '/restore';
+  expect(await resolve(project.id, [assetId, video])).toMatchObject({
+    assets: [assetId, video].map((id) => ({
+      assetId: id,
+      available: true,
+      downloadUrl: expect.any(String),
+    })),
+  });
+  expect(await json(await call(versionPath, undefined, 'GET', f.other.cookie), 404)).toMatchObject({
+    error: { code: 'STORYBOARD_VERSION_NOT_FOUND' },
+  });
+  const otherEpisode = await json<EpisodeRow>(
+    await call(projectPath + '/episodes', { ...requestId(), episodeNumber: 2, title: '第二集' }),
+    201,
+  );
+  expect(
+    await json(
+      await call(
+        `/api/v1/drama-episodes/${otherEpisode.id}/storyboard/versions/${imported.set.id}`,
+      ),
+      404,
+    ),
+  ).toMatchObject({ error: { code: 'STORYBOARD_VERSION_NOT_FOUND' } });
+  expect(await json(await call(board))).toEqual(newest);
+  expect(f.modelRequests).toHaveLength(observedRequests);
+  const restorePath = versionPath + '/restore';
   expect(
     await json(
       await call(restorePath, {

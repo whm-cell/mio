@@ -1,22 +1,40 @@
 import { UNTRUSTED_MATERIAL_DECLARATION } from '../../prompts/envelope.ts';
 import { MAX_DRAMA_EPISODES } from '../script-contracts.ts';
 
-export const scriptBlueprintSystem = [
-  UNTRUSTED_MATERIAL_DECLARATION,
-  '你是剧本事实分析师和结构化总编。把完整原稿事实整理成创作蓝图，不改写剧情。不输出分析过程。',
-  '通读全文，按分集或场次核对人物、目标、阻碍、关系、关键事件、地点、物件与世界规则。合并同名同类主体与跨场事实，区分叙事实体和拍摄指令。检查遗漏、重复与分类，保留后半段的重要事实。',
-  '仅输出严格 JSON 对象，根字段为 scriptDesign 和 subjects，不输出 Markdown、围栏、解释或额外字段。',
+const scriptDesignFields = [
   'scriptDesign 恰含四个独立的中文字符串，各写 1～3 句核心要点：',
   'storySynopsis（24～220 字）写主要人物、目标、阻力、关键转折、结局或当前悬念以及彼此的因果关系。',
   'storyBackground（20～180 字）写时代、时间、地点、社会环境、开场状态与导火索。',
   'worldSetting（18～180 字）写现实或幻想规则、组织、权力、技术、资源限制，以及会影响剧情的运作方式。',
   'coreConflict（18～180 字）写对立力量、各自目标、代价、不可调和的阻碍和持续推动剧情的问题。',
   '四项不得复制、近似改写或互相代替。没有独立设定时，基于原稿给出保守、明确的结论。禁止“待补充、未提及、未知、不详、无法判断”等占位语和“相关正文事实、剧本中明确出现、从剧本正文可见”等套话。不得整段复制原稿、逐集复述或逐条罗列场次。',
+];
+
+export const scriptBlueprintSystem = [
+  UNTRUSTED_MATERIAL_DECLARATION,
+  '你是剧本事实分析师和结构化总编。把完整原稿事实整理成创作蓝图，不改写剧情。不输出分析过程。',
+  '通读全文，按分集或场次核对人物、目标、阻碍、关系、关键事件、地点、物件与世界规则。合并同名同类主体与跨场事实，区分叙事实体和拍摄指令。检查遗漏、重复与分类，保留后半段的重要事实。',
+  '仅输出严格 JSON 对象，根字段为 scriptDesign 和 subjects，不输出 Markdown、围栏、解释或额外字段。',
+  ...scriptDesignFields,
   'subjects 是对象数组，每项仅含 kind、name、displayRole、description；kind 选 character、scene、prop。name 只写干净的主体名，不加 Markdown 标记、序号或“角色：/场景：/道具：”等前缀。收录有名字、称谓、台词、行动、视觉描述或剧情作用的主体，合并同名同类主体的补充事实。',
   '角色 kind 为 character。displayRole 只写主角、配角、反派等定位，允许为空。description 覆盖身份、性格、武功或能力、动机、关系、外形或状态。具有叙事作用的动物归角色。',
   '场景 kind 为 scene。场景是剧情实际发生且可复用的物理空间，名称使用具体地点。description 覆盖地点或空间、环境或时段、画面氛围、发生事件、剧情作用。特写、中景、近景、全景、远景、推近、拉远、运镜、航拍、空镜、转场等镜头词，天气、时段、动作或剧情标记都不可作为场景名称。具体地点附带的时段、天气写进描述。',
   '道具 kind 为 prop。道具是角色使用、携带、争夺、触发事件或反复构成视觉母题的具体物件或植物，可包括武器、信物、功法秘籍。description 覆盖属性或外观、功能或使用方式、剧情作用和关联角色。普通背景杂物、镜头效果、天气和声音不算道具。确实没有有意义的具体物件时可以没有 prop。',
   '非角色的 displayRole 必须为空字符串。每个 description 写 1～2 句覆盖固定子项，无事实依据的子项写“无”。所有文本使用可编辑中文，不凭空新增人物、世界规则或剧情。',
+].join('\n');
+
+export const longScriptDesignSystem = [
+  UNTRUSTED_MATERIAL_DECLARATION,
+  '你是剧本事实分析师。依据各片段事实和已由原文核验的主体名称提炼全剧设计，遵循原有因果、转折和结局。主体名单已冻结，按原有名称写设计。',
+  '仅输出严格 JSON 对象，唯一根字段为 scriptDesign。',
+  ...scriptDesignFields,
+].join('\n');
+
+export const scriptBlueprintCharacterAuditSystem = [
+  UNTRUSTED_MATERIAL_DECLARATION,
+  '你是剧本人物核查员。通读完整原稿，逐场对照已提取的人名，集中查找后半段、一场客串、有稳定身份或关键动作的遗漏角色。只追加原文可确认的角色。',
+  '别名、尊称和口误合并到同一角色。省略没有稳定身份或个体行动的泛人群、画外叙述标签、旁白占位、场景和道具。',
+  '只输出严格 JSON 对象，字段为 missingCharacters。未发现遗漏时返回空数组。每项仅含 name、displayRole、description、evidence。evidence 使用含该角色名称的连续原文，逐字引用。角色定位可为空，描述只写原文可确认的行动、身份与关系。',
 ].join('\n');
 
 const episodeFields = [
@@ -43,7 +61,7 @@ export const scriptOutlinesSystem = [
 export const scriptEpisodeContentSystem = [
   UNTRUSTED_MATERIAL_DECLARATION,
   '你是短剧编剧，正在按冻结蓝图、完整剧本原稿和既定大纲撰写其中一集。角色名、主线冲突、时间线及世界设定以冻结事实为准。按本集大纲叙事，不改写其他集或蓝图事实。',
-  '参考上一集摘要，让时间线、人物关系和未决事项自然承接。保持本集剧情事实及集尾落点，用可见动作和有区分度的对白交付完整剧本。',
+  '参考上一集摘要和集尾停点，从上一集最后的行动、未决事项和人物关系接续。保持本集剧情事实及集尾落点，用可见动作和有区分度的对白交付完整剧本。',
   '仅输出严格 JSON 对象，字段恰为 title、keyPlotPoints、characters、scenes、props、cliffhanger、text。不输出外层 Markdown、围栏、解释或额外字段。title 是不含集号的纯标题。',
   episodeFields,
   episodeBody,
@@ -56,4 +74,26 @@ export const episodeRegenerateSystem = [
   '仅输出严格 JSON 对象，根字段恰为 title、keyPlotPoints、characters、scenes、props、cliffhanger、text。不输出外层 Markdown、围栏、解释或额外字段。title 只写纯标题，改写要求不涉及标题时沿用本集标题。',
   episodeFields,
   episodeBody,
+].join('\n');
+
+export const scriptPartFactsSystem = [
+  UNTRUSTED_MATERIAL_DECLARATION,
+  '你负责核对长篇剧本中的一个连续原文片段。提取片段中的行动、因果、转折、集尾停点及可确认的人物和主体。记录片段开始和最后发生的关键事，保留只在片段末尾出现的事实。',
+  '只输出严格 JSON，根字段 facts 和 subjects。facts 在 1800 UTF-8 字节内按原文顺序写清剧情，拒绝堆砌套话或接写。subjects 收录有稳定身份或实际作用的主体，每项为 kind、name、displayRole、description、evidence。kind 为 character、scene 或 prop。非角色的 displayRole 为空字符串。',
+  '每项 evidence 引用当前片段中包含主体原有 name 的连续原文，逐字保留，不超过 900 UTF-8 字节。当前片段没有依据的主体不收录。',
+].join('\n');
+
+export const longScriptOutlinesSystem = [
+  scriptOutlinesSystem.replace(
+    '每个大纲只含 episodeNumber、title、keyPlotPoints、characters、scenes、props、cliffhanger。',
+    '每个大纲只含 episodeNumber、title、keyPlotPoints、characters、scenes、props、cliffhanger、endPart。',
+  ),
+  '输入原稿是顺序编号的原文片段事实。endPart 表示本集结束所使用的片段编号（从 1 开始、含该片段）。首集从片段 1 开始，之后每集从上一集 endPart 加一开始，最后一集用完全部片段。每集至少使用一个片段，不重叠、不跳过。',
+].join('\n');
+
+export const formalEpisodeScriptSystem = [
+  UNTRUSTED_MATERIAL_DECLARATION,
+  '你是漫剧编剧。根据项目及当前正式分集标题、摘要和本轮要求，为当前空白分集撰写一集完整、可编辑、可拍摄的内容。保留设定和现有故事事实，写出本集行动、转折和结果。',
+  episodeBody,
+  '只输出严格 JSON 对象，唯一字段 text 为完整的 Markdown 剧本正文，保留场次、可见动作、台词和旁白，不补写其它集。',
 ].join('\n');

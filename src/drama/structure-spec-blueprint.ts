@@ -93,15 +93,22 @@ function parseDesign(raw: unknown): ParseResult<ScriptDesign> {
   return { ok: true, value: design };
 }
 
-function parseSubjects(raw: unknown): ParseResult<readonly StructureSubject[]> {
+const subjectFields = ['kind', 'name', 'displayRole', 'description'];
+
+function hasSourceEvidence(source: string, name: string, evidence: unknown): boolean {
+  return modelText(evidence, 900) && evidence.includes(name.trim()) && source.includes(evidence);
+}
+
+function parseSubjects(raw: unknown, source?: string): ParseResult<readonly StructureSubject[]> {
   if (!Array.isArray(raw) || raw.length > MAX_STRUCTURE_SUBJECTS)
     return invalidStructure(['subjects'], '必须提供主体数组，最多 54 项。');
   const subjects: StructureSubject[] = [];
   const seen = new Set<string>();
+  const fields = source === undefined ? subjectFields : [...subjectFields, 'evidence'];
   for (const [index, subject] of raw.entries()) {
     const path = ['subjects', index];
-    if (!exactFields(subject, ['kind', 'name', 'displayRole', 'description']))
-      return invalidStructure(path, '主体必须含 kind、name、displayRole、description。');
+    if (!exactFields(subject, fields))
+      return invalidStructure(path, `主体必须含 ${fields.join('、')}。`);
     const { kind, name, displayRole, description } = subject;
     if (kind !== 'character' && kind !== 'scene' && kind !== 'prop')
       return invalidStructure([...path, 'kind'], '主体类型必须为 character、scene 或 prop。');
@@ -111,6 +118,11 @@ function parseSubjects(raw: unknown): ParseResult<readonly StructureSubject[]> {
       /^(?:[#*]|\d+[.、]|(?:角色|场景|道具)\s*[:：])/u.test(name.trim())
     )
       return invalidStructure([...path, 'name'], '请使用干净的主体名称。');
+    if (source !== undefined && !hasSourceEvidence(source, name, subject.evidence))
+      return invalidStructure(
+        [...path, 'evidence'],
+        '引用含该主体名称的当前片段连续原文，逐字保留证据。',
+      );
     if (kind === 'scene' && isSceneLabel(name))
       return invalidStructure([...path, 'name'], '场景必须是实际地点，不能是镜头语言或叙事标记。');
     if (
@@ -129,17 +141,77 @@ function parseSubjects(raw: unknown): ParseResult<readonly StructureSubject[]> {
   return { ok: true, value: subjects };
 }
 
-export function parseBlueprint(raw: string): ParseResult<ScriptBlueprint> {
+export function parseBlueprint(
+  raw: string,
+  verifiedSubjects?: readonly StructureSubject[],
+): ParseResult<ScriptBlueprint> {
   if (Buffer.byteLength(raw) > MAX_STRUCTURE_BYTES)
     return invalidStructure([], '输出超过结构大小上限。');
   const parsed = extractStrictJson(raw);
   if (!parsed.ok) return parsed;
   const value = parsed.value;
-  if (!exactFields(value, ['scriptDesign', 'subjects']))
-    return invalidStructure([], '请仅提供 scriptDesign 和 subjects。');
+  const fields = verifiedSubjects === undefined ? ['scriptDesign', 'subjects'] : ['scriptDesign'];
+  if (!exactFields(value, fields)) return invalidStructure([], `请仅提供 ${fields.join(' 和 ')}。`);
   const design = parseDesign(value.scriptDesign);
   if (!design.ok) return design;
+  if (verifiedSubjects !== undefined)
+    return { ok: true, value: { scriptDesign: design.value, subjects: verifiedSubjects } };
   const subjects = parseSubjects(value.subjects);
   if (!subjects.ok) return subjects;
   return { ok: true, value: { scriptDesign: design.value, subjects: subjects.value } };
+}
+
+export function parseBlueprintCharacterAudit(
+  raw: string,
+  script: string,
+): ParseResult<readonly StructureSubject[]> {
+  const parsed = extractStrictJson(raw);
+  if (!parsed.ok) return parsed;
+  if (
+    !exactFields(parsed.value, ['missingCharacters']) ||
+    !Array.isArray(parsed.value.missingCharacters) ||
+    parsed.value.missingCharacters.length > MAX_STRUCTURE_SUBJECTS
+  )
+    return invalidStructure(['missingCharacters'], '请提供新增角色数组，未发现遗漏时返回空数组。');
+  const candidates: unknown[] = [];
+  for (const [index, character] of parsed.value.missingCharacters.entries()) {
+    if (
+      !exactFields(character, ['name', 'displayRole', 'description', 'evidence']) ||
+      !modelText(character.name, MAX_STRUCTURE_SUBJECT_NAME_BYTES) ||
+      !character.name.trim() ||
+      !hasSourceEvidence(script, character.name, character.evidence)
+    )
+      return invalidStructure(
+        ['missingCharacters', index],
+        '引用含该角色名称的连续原文，逐字保留证据。',
+      );
+    candidates.push({
+      kind: 'character',
+      name: character.name,
+      displayRole: character.displayRole,
+      description: character.description,
+    });
+  }
+  return parseSubjects(candidates);
+}
+
+export function parseScriptPartFacts(
+  raw: string,
+  source: string,
+): ParseResult<{
+  readonly facts: string;
+  readonly subjects: readonly StructureSubject[];
+}> {
+  const parsed = extractStrictJson(raw);
+  if (!parsed.ok) return parsed;
+  if (
+    !exactFields(parsed.value, ['facts', 'subjects']) ||
+    !modelText(parsed.value.facts, 1800) ||
+    !useful(parsed.value.facts)
+  )
+    return invalidStructure(['facts'], '请给出用于全剧分集的关键事实，最多 1800 UTF-8 字节。');
+  const subjects = parseSubjects(parsed.value.subjects, source);
+  return subjects.ok
+    ? { ok: true, value: { facts: parsed.value.facts, subjects: subjects.value } }
+    : subjects;
 }

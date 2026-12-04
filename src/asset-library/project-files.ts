@@ -11,9 +11,10 @@ import { businessHolderType } from './references.ts';
 
 const textTypes = ['text/plain', 'text/markdown', 'text/x-markdown'];
 const pdfType = 'application/pdf';
+const docType = 'application/msword';
 const docxType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const xlsxType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-export const dramaSourceMimeTypes = [...textTypes, pdfType, docxType, xlsxType];
+export const dramaSourceMimeTypes = [...textTypes, pdfType, docType, docxType, xlsxType];
 export const dramaExportMimeType = 'application/zip';
 export const dramaSourceHolderPattern = '^(episode/[^/]+/)?source/[^/]+$';
 export const dramaExportHolderPattern = '^(episode/[^/]+/)?export/[^/]+$';
@@ -62,6 +63,7 @@ interface ImportFile {
 const scriptMimeTypes = new Map<string, readonly string[]>([
   ['txt', ['text/plain']],
   ['md', textTypes],
+  ['markdown', textTypes],
   ['docx', [docxType]],
   ['pdf', [pdfType]],
 ]);
@@ -137,7 +139,13 @@ export async function readDramaImportFile(
       ? extension !== 'xlsx' || mime !== xlsxType
       : !scriptMimeTypes.get(extension)?.includes(mime))
   )
-    throw new AssetLibraryError(HTTP_STATUS.BAD_REQUEST, 'IMPORT_INVALID');
+    throw new AssetLibraryError(
+      HTTP_STATUS.BAD_REQUEST,
+      'IMPORT_INVALID',
+      kind === 'upload' && extension === 'doc'
+        ? '不支持 .doc 格式，请先转换为 .docx 再上传'
+        : undefined,
+    );
   if (file.size > maxBytes)
     throw new AssetLibraryError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'IMPORT_TOO_LARGE');
   if (!objects.readMedia)

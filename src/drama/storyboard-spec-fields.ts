@@ -91,10 +91,33 @@ export function subjectTable(subjects: readonly StoryboardTaskSubject[]) {
       id: subject.id,
       label: `${subject.name} (${subject.kind} ${index + 1})`,
       category: subject.kind,
+      ...(subject.description === undefined
+        ? {}
+        : {
+            summary: JSON.stringify({
+              description: subject.description,
+              attributes: subject.attributes,
+              displayPrompt: subject.displayPrompt,
+              constraint: subject.constraint,
+              aliases: subject.aliases,
+            }),
+          }),
     })),
   );
   if (!result.ok) throw new TypeError('Invalid frozen storyboard subjects');
   return result.value;
+}
+
+export function subjectNames(subject: StoryboardTaskSubject) {
+  return [
+    subject.name,
+    ...(subject.aliases ?? []),
+    ...Object.entries(subject.attributes ?? {})
+      .filter(([key]) => ['别名', 'alias', 'aliases'].includes(key.toLowerCase()))
+      .flatMap(([, value]) => value.split(/[、，,；;|\n]/u)),
+  ]
+    .map((name) => name.normalize('NFKC').toLowerCase().trim())
+    .filter(Boolean);
 }
 
 export function encodeShotText(text: string, refs: RefTable<string>): string {
@@ -144,8 +167,8 @@ export function promptShot(shot: StoryboardTaskShot, refs: RefTable<string>, sho
     shotNumber: shot.shotNumber,
     subjectRefs: shot.subjectIds.map(refs.encode).filter((code) => code !== undefined),
     soundEffects: shot.soundEffects.map((effect) => encodeShotText(effect, refs)),
-    dialogues: shot.dialogues.map(({ speaker, text, subjectId, emotion, ...delivery }) => ({
-      ...delivery,
+    dialogues: shot.dialogues.map(({ speaker, text, subjectId, emotion, speed }) => ({
+      ...(speed === undefined ? {} : { speed }),
       speaker: encodeShotText(speaker, refs),
       text: encodeShotText(text, refs),
       ...(emotion === undefined ? {} : { emotion: encodeShotText(emotion, refs) }),
@@ -155,7 +178,7 @@ export function promptShot(shot: StoryboardTaskShot, refs: RefTable<string>, sho
 }
 
 /** Restore the closed subject codes while scanning each prose field once. */
-function parseText(value: unknown, refs: RefTable<string>, path: Path): ParseResult<string> {
+export function parseText(value: unknown, refs: RefTable<string>, path: Path): ParseResult<string> {
   if (!validModelString(value)) return invalidShot(path, 'Expected a valid string.');
   const parts: string[] = [];
   let cursor = 0;
@@ -283,6 +306,7 @@ export function parseShotContent(
   characters: ReadonlySet<string>,
   path: Path,
   complete: boolean,
+  allowEmptyText = false,
 ): ParseResult<Readonly<Partial<StoryboardTaskContent>>> {
   if (!modelRecord(raw)) return invalidShot(path, 'Expected shot fields.');
   const entries = Object.entries(raw);
@@ -334,7 +358,7 @@ export function parseShotContent(
     } else {
       const result = parseText(value, refs, fieldPath);
       if (!result.ok) return result;
-      if (!hasTextDetail(field, result.value))
+      if (!(allowEmptyText && result.value === '') && !hasTextDetail(field, result.value))
         return invalidShot(
           fieldPath,
           'Provide specific visual details or a complete generation prompt of the required length.',

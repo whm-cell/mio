@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -222,6 +223,101 @@ describe('M4 real media through the process, journal, and file adapters', () => 
     expect(Math.max(...pixels(output, 0.95, 'crop=8:8:620:370'))).toBeLessThan(8);
     expect(setup.steps.some(({ id }) => id === 'probe-input-8')).toBe(false);
   }, 60000);
+
+  it.each([0, 0.125])(
+    'renders an MP3 through its probed end from source offset %s',
+    async (sourceStartSeconds) => {
+      const source = join(root, `fractional-${sourceStartSeconds}.mp3`);
+      ffmpeg(
+        '-f',
+        'lavfi',
+        '-i',
+        'sine=frequency=731:sample_rate=44100:duration=0.74',
+        '-c:a',
+        'libmp3lame',
+        '-write_xing',
+        '0',
+        source,
+      );
+      const exact = Number(
+        execFileSync(
+          'ffprobe',
+          [
+            '-v',
+            'error',
+            '-select_streams',
+            'a:0',
+            '-show_entries',
+            'stream=duration',
+            '-of',
+            'csv=p=0',
+            source,
+          ],
+          { encoding: 'utf8' },
+        ).trim(),
+      );
+      const rounded = Math.round(exact * 1000) / 1000;
+      expect(rounded).toBeGreaterThan(exact + 0.000002);
+      const startSeconds = 0.2;
+      const item: TimelineItem = {
+        kind: 'audio',
+        track: 0,
+        inputIndex: 0,
+        startSeconds,
+        durationSeconds: (rounded - sourceStartSeconds) / 2,
+        sourceStartSeconds,
+        speed: 2,
+      };
+      const parameters = {
+        resolution: '720p' as const,
+        durationSeconds: startSeconds + item.durationSeconds,
+        tracks: tracks('audio').slice(0, 1),
+      };
+      for (const invalid of [
+        item,
+        { ...item, sourceStartSeconds: rounded, useSourceEnd: true as const },
+      ]) {
+        const rejected = renderFixture(
+          root,
+          journal,
+          'composition.render',
+          { ...parameters, items: [invalid] },
+          [source],
+        );
+        await expect(renderComposition(rejected.command, rejected.context())).rejects.toMatchObject(
+          {
+            code: 'INPUT_INVALID',
+          },
+        );
+      }
+
+      const full = renderFixture(
+        root,
+        journal,
+        'composition.render',
+        {
+          ...parameters,
+          items: [{ ...item, useSourceEnd: true }],
+        },
+        [source],
+      );
+      const result = await renderComposition(full.command, full.context());
+      const args = full.steps.find(({ id }) => id === 'composition-mux')!.args;
+      const audio = args.indexOf('@file:input-0');
+      expect(args.slice(audio - 5, audio)).toEqual([
+        '-ss',
+        sourceStartSeconds.toFixed(6),
+        '-t',
+        (exact - sourceStartSeconds).toFixed(6),
+        '-i',
+      ]);
+      expect(args).toContainEqual(expect.stringContaining('adelay=8820S:all=1'));
+      const output = full.files.path(result.files[0]!.name);
+      expect(tone(audioSamples(output, 0.04, 0.07), 731)).toBeLessThan(10);
+      expect(tone(audioSamples(output, 0.32, 0.09), 731)).toBeGreaterThan(100);
+    },
+    30000,
+  );
 
   it.each([
     ['9:16', '720p', red, 720, 1280],
@@ -766,6 +862,75 @@ describe('M4 real media through the process, journal, and file adapters', () => 
     expect(counts.blue).toBeGreaterThan(5);
     expect(dominantColors(pixels(output, 1.9, 'crop=224:112:208:124')).white).toBe(0);
   }, 45000);
+
+  it.each([
+    { aspectRatio: '16:9', width: 1280, height: 720, positionX: 25, textAlign: 'left', anchor: 4 },
+    { aspectRatio: '9:16', width: 720, height: 1280, positionX: 75, textAlign: 'right', anchor: 6 },
+  ] as const)(
+    'burns positioned, aligned captions onto a $aspectRatio composition',
+    async ({ aspectRatio, width, height, positionX, textAlign, anchor }) => {
+      const fixture = renderFixture(
+        root,
+        journal,
+        'composition.render',
+        {
+          resolution: '720p',
+          aspectRatio,
+          durationSeconds: 1,
+          tracks: [
+            { kind: 'video', index: 0 },
+            { kind: 'subtitle', index: 0 },
+          ],
+          items: [
+            visual(0, 0, 0, 1),
+            {
+              kind: 'subtitle',
+              track: 0,
+              startSeconds: 0,
+              durationSeconds: 0.5,
+              text: '明暗分明\n夜',
+              style: {
+                fontSize: 96,
+                background: '#00ff00',
+                positionX,
+                positionY: 25,
+                textAlign,
+                alignment: 'bottom',
+                margin: 0,
+              },
+            },
+            {
+              kind: 'subtitle',
+              track: 0,
+              startSeconds: 0.5,
+              durationSeconds: 0.5,
+              text: '边界',
+              style: { fontSize: 120, background: '#00ff00', positionX: 0, positionY: 0 },
+            },
+          ],
+        },
+        [red],
+      );
+      const result = await renderComposition(fixture.command, fixture.context());
+      const output = fixture.files.path(result.files[0]!.name);
+      expect(
+        await probeFile(result.files[0]!.name, 'positioned-caption', fixture.context()),
+      ).toMatchObject({ width, height });
+      const expectedRegion = (width * positionX) / 100 - width / 8;
+      const farEdge = positionX === 25 ? (3 * width) / 4 : 0;
+      const crop = (x: number) => `crop=${width / 4}:${height / 2}:${x}:0`;
+      expect(dominantColors(pixels(output, 0.2, crop(expectedRegion))).white).toBeGreaterThan(60);
+      expect(dominantColors(pixels(output, 0.2, crop(farEdge))).white).toBe(0);
+      expect(dominantColors(pixels(output, 0.75, 'crop=40:40:0:0')).green).toBeGreaterThan(60);
+      expect(
+        dominantColors(pixels(output, 0.75, `crop=40:40:${width / 2}:${height / 2}`)).green,
+      ).toBe(0);
+      expect(readFileSync(fixture.files.path('subtitles.ass'), 'utf8')).toContain(
+        `\\an${anchor}\\pos(`,
+      );
+    },
+    45000,
+  );
 
   it('renders a 4K still, reuses verified steps after restart, and rejects changed or oversize files', async () => {
     const setup = renderFixture(

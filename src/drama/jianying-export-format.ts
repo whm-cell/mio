@@ -157,6 +157,8 @@ function solid(hex: string) {
   return { alpha: hex.length === 9 ? channel(7) : 1, color: [channel(1), channel(3), channel(5)] };
 }
 
+const subtitleAlignments = { left: 0, center: 1, right: 2 } as const;
+
 export function draftSubtitle(
   id: string,
   text: string,
@@ -171,7 +173,9 @@ export function draftSubtitle(
   // Draft text size uses half the display pixel size. Clip position is measured from the center.
   const position = 1 - (2 * (style?.margin ?? 36)) / 1080 - size / canvas.height;
   const alignment = style?.alignment ?? 'bottom';
-  const y = alignment === 'middle' ? 0 : alignment === 'top' ? position : -position;
+  const presetY = alignment === 'middle' ? 0 : alignment === 'top' ? position : -position;
+  const x = (2 * (style?.positionX ?? 50)) / 100 - 1;
+  const y = style?.positionY === undefined ? presetY : 1 - (2 * style.positionY) / 100;
   const textStyle = {
     fill: { alpha: 1, content: { render_type: 'solid', solid: solid(fill) } },
     range: [0, text.length],
@@ -184,7 +188,7 @@ export function draftSubtitle(
       type: 'text',
       content: JSON.stringify({ text, styles: [textStyle] }),
       base_content: text,
-      alignment: 1,
+      alignment: subtitleAlignments[style?.textAlign ?? 'center'],
       font_size: size / 2,
       text_size: size,
       font_name: style?.font === 'serif' ? 'Noto Serif CJK SC' : '',
@@ -202,7 +206,7 @@ export function draftSubtitle(
       line_feed: 1,
       line_max_width: 0.82,
     },
-    clip: clipSettings(0, y),
+    clip: clipSettings(x, y),
   };
 }
 

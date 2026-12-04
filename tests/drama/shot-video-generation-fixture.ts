@@ -32,11 +32,18 @@ const audioModelId = 'shot-video-test-tts';
 /** Real admission, material guards, executor receipts, protocol encoding and output registration. */
 export async function nativeShotVideoFixture(
   f: Fixture,
-  options: { integrated?: boolean; modelId?: string; outputCount?: number } = {},
+  options: {
+    integrated?: boolean;
+    modelId?: string;
+    outputCount?: number;
+    owner?: Fixture['owner'];
+    durationOptions?: readonly number[];
+  } = {},
 ) {
   const rawModelId = options.modelId ?? SEEDANCE_ARK_V2_MODEL_IDS[0];
   const kling = rawModelId === KLING_OMNI_MODEL;
-  const owner = await f.register();
+  const happyhorse = rawModelId.startsWith('happyhorse-');
+  const owner = options.owner ?? (await f.register());
   const actor = { userId: owner.userId, sessionId: 'native-shot-video-test' };
   const directory = await mkdtemp(join(tmpdir(), 'mio-native-shot-video-'));
   const cleanup: (() => Promise<unknown>)[] = [
@@ -62,10 +69,19 @@ export async function nativeShotVideoFixture(
     cleanup.push(() => providers.close());
     await providers.save(actor, 0, 'synthetic-video-fixture-key');
     await providers.discover(actor);
-    await providers.importRoutes([
-      ...legacyVideoRouteEntries([rawModelId]),
-      makeAudioRouteFixture(audioModelId),
-    ]);
+    const { durationOptions } = options;
+    const routes = legacyVideoRouteEntries([rawModelId]).map((route) =>
+      durationOptions
+        ? {
+            ...route,
+            paramSpec: {
+              ...route.paramSpec,
+              parameters: { ...route.paramSpec.parameters, durations: durationOptions },
+            },
+          }
+        : route,
+    );
+    await providers.importRoutes([...routes, makeAudioRouteFixture(audioModelId)]);
     const modelRef = (await providers.catalog(actor, 'video')).items.find(
       (item) => item.modelId === rawModelId,
     )!.modelRef;
@@ -152,12 +168,26 @@ export async function nativeShotVideoFixture(
         const reply = responses.shift() ?? 'succeeded';
         if (reply === 'unknown') throw new Error('synthetic video acknowledgement lost');
         jobs.set(id, reply);
-        return Response.json(kling ? { code: 0, data: { task_id: id } } : { id });
+        return Response.json(
+          kling
+            ? { code: 0, data: { task_id: id } }
+            : happyhorse
+              ? { output: { task_id: id } }
+              : { id },
+        );
       }
       expect(init?.method).toBe('GET');
       const id = new URL(String(url)).pathname.split('/').at(-1)!;
       const status = jobs.get(id);
       expect(status).toBeDefined();
+      if (happyhorse)
+        return Response.json({
+          output: {
+            task_id: id,
+            task_status: status!.toUpperCase(),
+            video_url: 'https://supplier.invalid/result.mp4',
+          },
+        });
       if (kling)
         return Response.json({
           code: 0,
@@ -180,7 +210,7 @@ export async function nativeShotVideoFixture(
     const runNative = createVideoRunner(
       executor,
       () => providers,
-      async (_row, _url, index) => {
+      async (row, _url, index) => {
         if (failedOutputs.has(index)) throw new Error('VIDEO_STORAGE_UNAVAILABLE');
         const assetId = randomUUID();
         const key = `mio/derived/video/${assetId}.mp4`;
@@ -198,8 +228,10 @@ export async function nativeShotVideoFixture(
           contentType: 'video/mp4',
           width: 16,
           height: 16,
-          durationMs: 4000,
-          hasAudio: false,
+          durationMs: options.durationOptions
+            ? (row.command.request.parameters.durationSeconds ?? 4) * 1000
+            : 4000,
+          hasAudio: happyhorse,
         };
       },
       stop.signal,

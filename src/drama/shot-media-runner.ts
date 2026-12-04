@@ -244,6 +244,8 @@ export class ShotMediaRunner {
     const lineIndex = result.lines.findIndex((line) => active(line.status));
     const line = result.lines[lineIndex]!;
     const input = target.lines[lineIndex]!;
+    const parameters =
+      input.speed === undefined ? target.parameters : { speed: input.speed, ...target.parameters };
     const lines = Array.from(result.lines);
     const dispatch = line.status === 'pending';
     if (dispatch) {
@@ -266,7 +268,7 @@ export class ShotMediaRunner {
                 modelRef: task.modelRef,
                 voiceRef: input.voiceRef,
                 text: input.text,
-                ...(target.parameters === undefined ? {} : { parameters: target.parameters }),
+                ...(parameters === undefined ? {} : { parameters }),
               },
               input.history,
             )
@@ -298,6 +300,7 @@ export class ShotMediaRunner {
         errorCode: job.errorCode,
         assetId: confirmed ? job.outputs[0]!.assetId : null,
         durationMs: confirmed ? job.outputs[0]!.durationMs : null,
+        speed: confirmed ? (job.parameters?.speed ?? null) : null,
       };
     }
     const next: ShotAudioResult = {

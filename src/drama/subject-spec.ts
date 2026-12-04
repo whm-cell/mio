@@ -4,6 +4,9 @@ import type { ParseResult, PromptInput, StructuredPromptSpec } from '../prompts/
 import { formatDataBlock } from '../prompts/envelope.ts';
 import {
   characterCoverageAuditSystem,
+  evidencedCoverageAuditSystem,
+  evidencedExtractionSystem,
+  sceneDescriptionSystem,
   subjectExtractionSystem,
   subjectFieldsSystem,
   subjectPromptEnrichSystem,
@@ -11,6 +14,7 @@ import {
 import type { ExtractedSubject, SubjectPromptInput } from './subject-contracts.ts';
 import { compileSubjectPrompt } from './subject-compiler.ts';
 import { imagePromptWithinBudget } from '../generations/image/contracts.ts';
+import { proofNames, subjectMentionIndex, subjectNameKey } from './subject-extraction.ts';
 
 const subjectKeys = [
   'kind',
@@ -32,6 +36,22 @@ function text(value: unknown, max: number): value is string {
     !value.includes('\u0000') &&
     Buffer.byteLength(value) <= max
   );
+}
+function extractedAttributes(
+  kind: ExtractedSubject['kind'],
+  attributes: Readonly<Record<string, string>>,
+): Readonly<Record<string, string>> {
+  if (kind !== 'scene') return attributes;
+  const { scene_type, time_setting, ...fields } = attributes;
+  return {
+    ...fields,
+    ...(scene_type !== undefined && fields.sceneType === undefined
+      ? { sceneType: scene_type }
+      : {}),
+    ...(time_setting !== undefined && fields.timeSetting === undefined
+      ? { timeSetting: time_setting }
+      : {}),
+  };
 }
 function refs(input: SubjectPromptInput) {
   const result = createRefTable('E', input.episodes);
@@ -59,12 +79,13 @@ function parseSubjects(
   )
     return invalid('Expected a bounded subjects array.');
   const table = refs(input);
+  const requiresEvidence = input.subject === null && input.roster !== undefined;
   const output: ExtractedSubject[] = [];
   const names = new Set<string>();
   for (const item of value[field]) {
     if (
       !record(item) ||
-      Object.keys(item).length !== subjectKeys.length ||
+      Object.keys(item).length !== subjectKeys.length + (requiresEvidence ? 2 : 0) ||
       !subjectKeys.every((key) => key in item) ||
       (item.kind !== 'character' && item.kind !== 'scene' && item.kind !== 'prop') ||
       (field === 'missingCharacters' && item.kind !== 'character') ||
@@ -112,18 +133,109 @@ function parseSubjects(
       if (episodeIds.includes(resolved.value)) return invalid('Duplicate episode ref.');
       episodeIds.push(resolved.value);
     }
-    output.push({
+    const row = {
       kind: item.kind,
       name,
       description: item.description,
-      attributes: item.attributes as Readonly<Record<string, string>>,
+      attributes: extractedAttributes(
+        item.kind,
+        item.attributes as Readonly<Record<string, string>>,
+      ),
       displayPrompt: item.displayPrompt,
       artStyle: item.artStyle,
       constraint: item.constraint,
       episodeIds,
-    });
+    } satisfies ExtractedSubject;
+    if (!requiresEvidence) {
+      output.push(row);
+      continue;
+    }
+    const proof = extractionProof(item, row, input);
+    if (!proof.ok) return proof;
+    output.push({ ...row, ...proof.value });
   }
   return { ok: true, value: output };
+}
+
+function quoteNamesSubject(
+  source: string,
+  quote: string,
+  names: readonly string[],
+  completeNames: readonly string[],
+): boolean {
+  for (let start = source.indexOf(quote); start >= 0; start = source.indexOf(quote, start + 1)) {
+    if (
+      names.every(
+        (name) =>
+          subjectMentionIndex(source, name, completeNames, start, start + quote.length) >= 0,
+      )
+    )
+      return true;
+  }
+  return false;
+}
+
+function extractionProof(
+  item: Readonly<Record<string, unknown>>,
+  row: ExtractedSubject,
+  input: SubjectPromptInput,
+): ParseResult<Pick<ExtractedSubject, 'aliases' | 'appearances'>> {
+  const labels = proofNames(input, row.kind, row.name);
+  const completeNames = [
+    row.name,
+    ...input
+      .roster!.known.filter(({ kind }) => kind === row.kind)
+      .flatMap(({ name, aliases }) => [name, ...aliases]),
+    ...input.roster!.reviewed.filter(({ kind }) => kind === row.kind).map(({ name }) => name),
+    ...input.roster!.listed.filter(({ kind }) => kind === row.kind).map(({ name }) => name),
+  ];
+  if (
+    !Array.isArray(item.evidence) ||
+    item.evidence.length < 1 ||
+    item.evidence.length > 4 ||
+    !item.evidence.every(
+      (quote) =>
+        text(quote, 960) &&
+        quote.trim() &&
+        Array.from(quote).length <= 240 &&
+        labels.some((label) => quoteNamesSubject(input.text, quote, [label], completeNames)),
+    )
+  )
+    return invalid('Evidence must quote this episode fragment verbatim and name the subject.');
+  const evidence = [...new Set(item.evidence as string[])];
+  if (
+    !Array.isArray(item.aliases) ||
+    item.aliases.length > 8 ||
+    !item.aliases.every(
+      (alias) =>
+        text(alias, 400) &&
+        alias.trim() &&
+        Array.from(alias).length <= 100 &&
+        subjectNameKey(alias.trim()) !== subjectNameKey(row.name) &&
+        evidence.some((quote) =>
+          quoteNamesSubject(
+            input.text,
+            quote,
+            [row.name, alias.trim()],
+            [...completeNames, alias.trim()],
+          ),
+        ),
+    )
+  )
+    return invalid('Alias evidence must name the same subject and both spellings.');
+  const { description, attributes, displayPrompt, artStyle, constraint } = row;
+  return {
+    ok: true,
+    value: {
+      aliases: item.aliases.map((alias: string) => alias.trim()),
+      appearances: [
+        {
+          episodeId: row.episodeIds[0]!,
+          facts: [{ description, attributes, displayPrompt, artStyle, constraint, evidence }],
+        },
+      ],
+    },
+  };
 }
 
 function displayPromptIssue(
@@ -153,6 +265,13 @@ function sharedSubjectContext(input: SubjectPromptInput): string {
     formatDataBlock('project', input.context),
     formatDataBlock('episode_refs', refs(input).dictionary),
     formatDataBlock('visual_style', subjectStyleMaterial(input.styleProfile)),
+    ...(input.roster === undefined
+      ? []
+      : [
+          formatDataBlock('reviewed_subjects', JSON.stringify(input.roster.reviewed)),
+          formatDataBlock('known_subjects', JSON.stringify(input.roster.known)),
+          formatDataBlock('episode_appearances', JSON.stringify(input.roster.listed)),
+        ]),
   ].join('\n');
 }
 
@@ -184,13 +303,18 @@ function calibratedSubjectSpec<TInput, TOutput>(
 
 export function subjectSpec(
   action: 'subject_extract' | 'subject_fields',
+  field?: 'description',
+  grounded = false,
 ): StructuredPromptSpec<SubjectPromptInput, readonly ExtractedSubject[]> {
+  if (field === 'description') return sceneDescriptionSpec;
   return calibratedSubjectSpec(
-    `drama.${action}@v1`,
+    `drama.${action}@v${grounded ? 2 : 1}`,
     (input) => ({
       system:
         action === 'subject_extract'
-          ? subjectExtractionSystem
+          ? grounded
+            ? evidencedExtractionSystem
+            : subjectExtractionSystem
           : subjectFieldsSystem(input.subject!.kind),
       sharedContext: sharedSubjectContext(input),
       prompt: [
@@ -203,6 +327,52 @@ export function subjectSpec(
   );
 }
 
+const sceneDescriptionSpec = calibratedSubjectSpec<SubjectPromptInput, readonly ExtractedSubject[]>(
+  'drama.subject_fields@v2',
+  (input) => ({
+    system: sceneDescriptionSystem,
+    sharedContext: sharedSubjectContext(input),
+    prompt: [
+      formatDataBlock(
+        'scene',
+        JSON.stringify({
+          name: input.subject!.name,
+          description: input.subject!.description,
+        }),
+      ),
+      formatDataBlock('script', input.text),
+    ].join('\n'),
+  }),
+  (raw, input) => {
+    const parsed = extractStrictJson(raw);
+    if (!parsed.ok) return parsed;
+    const value = parsed.value;
+    if (
+      !record(value) ||
+      Object.keys(value).length !== 1 ||
+      !text(value.description, 12000) ||
+      Array.from(value.description).length > 3000
+    )
+      return invalid('Provide only the description grounded in this scene fragment.');
+    const { kind, name, attributes, displayPrompt } = input.subject!;
+    return {
+      ok: true,
+      value: [
+        {
+          kind,
+          name,
+          description: value.description.trim(),
+          attributes,
+          displayPrompt,
+          artStyle: '',
+          constraint: '',
+          episodeIds: input.episodes.map(({ id }) => id),
+        },
+      ],
+    };
+  },
+);
+
 interface CoverageInput {
   readonly source: SubjectPromptInput;
   readonly characterNames: readonly string[];
@@ -214,7 +384,8 @@ export const characterCoverageAuditSpec = calibratedSubjectSpec<
 >(
   'drama.subject_character_audit@v1',
   ({ source, characterNames }) => ({
-    system: characterCoverageAuditSystem,
+    system:
+      source.roster === undefined ? characterCoverageAuditSystem : evidencedCoverageAuditSystem,
     sharedContext: sharedSubjectContext(source),
     prompt: [
       formatDataBlock('extracted_characters', JSON.stringify(characterNames)),

@@ -62,7 +62,7 @@ erDiagram
 ```
 
 - **项目（`PROJECT`）**：名称、描述、封面 `assetId`、画幅（`16:9 | 9:16 | 1:1`）、视觉风格（预设键值、`custom:<styleId>` 或自由风格词）、创作模式（`dialogue | narration`）、默认旁白音色 `narratorVoiceRef`（可空）、语言、备注、`revision`、状态（`active | archived`）。自定义风格 `/api/v1/visual-styles` 为用户级独立表。
-- **剧本工作区（`SCRIPT_WORKSPACE`）**：阶段为 `draft | dialogue | structured | published`；含当前正文、绑定 `conversationId`、草稿 `revision`。**剧本修订（`SCRIPT_REVISION`）**不可变，`source` 区分 `manual | upload | xlsx_import | dialogue | confirm | publish | episode_snapshot | migration`。**剧本源文件（`SCRIPT_SOURCE`）**引用上传的 `.txt/.md/.docx/.pdf/.xlsx` `assetId` 与解析摘要。
+- **剧本工作区（`SCRIPT_WORKSPACE`）**：阶段为 `draft | dialogue | structured | published`；含当前正文、绑定 `conversationId`、草稿 `revision`。**剧本修订（`SCRIPT_REVISION`）**不可变，`source` 区分 `manual | upload | xlsx_import | dialogue | confirm | publish | episode_snapshot | migration`。**剧本源文件（`SCRIPT_SOURCE`）**引用上传的 `.txt/.md/.markdown/.docx/.pdf/.xlsx` `assetId` 与解析摘要。
 - **结构化草稿（`STRUCTURE`）**：以 `mio.drama.structure.v1` 表达四项剧本设计、主体提纲与分集条目（带稳定 `itemId`）；草稿与已发布快照各自维护 `revision`。
 - **分集（`EPISODE`）**：集号、标题、摘要、单集正文、可选结构条目 `itemId`、状态（`draft → scripted → extracted → storyboarded → editing → edited`，单向推进；仅专用接口可进入 `editing`）与 `revision`。
 - **主体（`SUBJECT`）**：项目级，类型为 `character | scene | prop`。包含名称、描述、结构化属性、用户可编辑外观事实 `displayPrompt`、服务端保留的隐藏 `artStyle` 与 `constraint`、生成配置（含 `generationMode: 'single' | 'three_view'`）；角色专属可空 `voiceRef` 与 Seedance 认证 `materialId`。分集出现关系唯一由 `EPISODE_SUBJECT` 表达。
@@ -120,13 +120,13 @@ erDiagram
 
 ## D2 · 剧本工作区
 
-**结果与非目标**：整稿编辑与文档上传（`.txt/.md/.docx/.pdf`）、**项目级多集 Excel 分镜模板导入与原文件下载**、`drama-script` 多轮对话与显式采纳、剧本确认解构、结构增删改排、AI 重新分集与单集重写、发布为正式分集、回到对话、不可变历史修订恢复。
+**结果与非目标**：整稿编辑与文档上传（`.txt/.md/.markdown/.docx/.pdf`）、**项目级多集 Excel 分镜模板导入与原文件下载**、`drama-script` 多轮对话与显式采纳、剧本确认解构、结构增删改排、AI 重新分集与单集重写、发布为正式分集、回到对话、不可变历史修订恢复。
 
 [剧本结构与三阶段编排](changes/drama-script-structure-parity/change.md)记录本次结构、任务和对话能力的变更。
 
 **C0**
 
-- 文档导入接收 UTF-8 `.txt/.md`、从 `word/document.xml` 提取正文的 `.docx` 和带可提取文本的未加密 `.pdf`。空正文、损坏、加密或无文本层的扫描件返回 `400 IMPORT_INVALID`。读取本人已确认的私有直传原件并核对对象版本和长度，解析使用确定性文件内容。[导入原件与结果](../../apis/drama.md#d2b-导入原件与结果)
+- 文档导入接收 UTF-8 `.txt/.md/.markdown`、从 `word/document.xml` 提取正文的 `.docx` 和带可提取文本的未加密 `.pdf`。旧版 `.doc` 返回 `400 IMPORT_INVALID`，提示先转换为 `.docx`。空正文、损坏、加密或无文本层的扫描件返回 `400 IMPORT_INVALID`。读取本人已确认的私有直传原件并核对对象版本和长度，解析使用确定性文件内容。[导入原件与结果](../../apis/drama.md#d2b-导入原件与结果)
 - JSON 请求体最多 2 MiB，文件另走私有直传，导入原件最多 16 MiB，累计解压或解码限额为 32 MiB。剧本正文最多 256 KiB UTF-8，结构整体最多 8 MiB，覆盖旧库约 170 KB 正文与 670 KB 草稿。超出相应字节限额返回 `413`。[正文与结构预算](../../apis/drama.md#d2-结构任务与修订约定)
 - 正式 `.xlsx` 模板首行依次为「分镜号、画面描述、景别、运镜、拍摄角度、构图、光影、环境音、台词分配、分镜时长」。按工作簿顺序读取 1–200 张有镜头的表，空白或仅有正确表头的表跳过，缺集号依有效表顺序编号。镜号在表内唯一，镜头保存行序，台词逐行填「角色：台词」，时长接收 4–15 的整数或相应 `s`、`秒` 文本。公式读取已保存结果。重复集号、错误表头、模板占位或非法字段返回 `400`。历史运镜 `固定镜头` 仅 Excel 导入归一为 `固定机位`。[项目级分镜模板导入](../../apis/drama.md#post-apiv1drama-projectsidstoryboard-imports)
 - 冻结 `drama-script` 会话快照向 `scriptSummary / worldbuilding / characters` 3 键的确定性序列化格式（受对话服务 `64 KiB` 上限约束）。
@@ -193,6 +193,7 @@ erDiagram
 - 每集至多一个当前分镜。重拆和有效导入创建新版本，旧版本保留可恢复。恢复旧版沿用其版本号，并推进当前版本及被恢复镜头的 revision。首次创建省略对应版本修订号，已有当前版本时按最新 revision 核对，缺失或陈旧返回 `409 REVISION_CONFLICT`。[分镜版本与恢复](../../apis/drama.md#d4-分镜版本和镜头约定)
 - 跨镜 `rework` 的 `analyze` 返回目标镜头、字段与是否需澄清。`execute` 按 `baseSetRevision` 校验并更新目标镜头，必留 `@[Ref]` 继续出现在相应镜头的可编辑内容中。结算确定丢失时，POST、同请求重放或任务 GET 返回 `409 STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST`。[跨镜改写](../../apis/drama.md#post-apiv1drama-episodesepisodeidstoryboardrework)
 - 镜头 `creationForm` 单独保存 `videoFramePrompt`、首尾帧及非主体参考槽，各可恢复版本分别同步显式持有。图片定稿、视频定稿和配音均按各自业务位置关联媒体。[分镜和镜头约定](../../apis/drama.md#d4-分镜版本和镜头约定)
+- 镜头图片扩图使用同镜头的原图片候选及声明 `outpaint` 和 `geometry` 的模型。扩图四边以像素为单位，均为非负整数，至少一边大于 0。新图保存为候选，用户决定是否定稿。[候选编辑](../../apis/drama.md#post-apiv1drama-shotsshotidcandidate-edits)
 
 | 接口                                                                                                      | 输入、返回与副作用                                                                                                                                      |
 | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -217,13 +218,14 @@ erDiagram
 
 ## D5 · 分镜视频
 
-**结果与非目标**：分镜单镜与整集批量生视频（文生视频、首帧/尾帧/首尾帧、`@主体` 多参考、Seedance 认证素材引用及角色音画同出口型驱动）、视频候选选用/直传与定稿、首尾帧及**任意秒时间戳抽帧**、镜头视频时间裁剪（`video.trim`）。不含 Mio 视频底座已明确暂缓的“视频去字幕”与“视频超清”。
+**结果与非目标**：分镜单镜与整集批量生视频（文生视频、首帧/尾帧/首尾帧、`@主体` 多参考、Seedance 认证素材引用及角色音画同出口型驱动）、视频候选选用/直传与定稿、首尾帧及**任意秒时间戳抽帧**、镜头视频时间裁剪（`video.trim`）、条件满足时可对同镜头的原候选去字幕或超清。
 
 **C0**
 
 - 客户端从所选模型的 `video-capabilities` 读取能力版本，提交 `modelRef` 和 `expectedCapabilitiesVersion`。单镜按镜头 revision 受理，批量按当前分镜版本 revision 受理。服务端基于模式冻结正文、首尾帧草稿槽、主体定稿、认证素材及口播输入，普通视频生产复用现有计算服务。[视频能力](../../apis/compute.md#get-apiv1computevideo-capabilitiesmodelref) · [分镜视频契约](../../apis/drama.md#d5-视频与媒体编辑)
 - 帧模式以 `creationForm.videoFramePrompt` 为用户显示词，其余模式使用 `videoPrompt`。支持认证素材的路由验证本地 `materialId` 归属及有效状态，失效时拦截并引导重认证，网络故障沿对应上游错误报告。上游 `supplier_asset_id`、适用口播路由的对白及参考音频限于私有入模输入，接口和 U1 历史只保留用户可见 `displayPrompt` 及已登记业务 ID。[单镜视频受理](../../apis/drama.md#post-apiv1drama-shotsshotidvideo-generations)
 - `frames.extract` 支持 `position: 'first' | 'last'` 与任意非负秒 `timestampSeconds`。每次只登记所选帧的候选和单条历史，返回的 `assetId` 可显式保存到下一镜的草稿参考槽。视频裁剪保存新候选，定稿由用户独立选择。[抽帧与视频裁剪](../../apis/drama.md#post-apiv1drama-shotsshotidframes)
+- 去字幕和 1080p 超清使用声明相应分辨率与 `audio_setting=origin` 的 HappyHorse `video_edit` 路由，实际源片须为 3–15 秒。去字幕可选画面内的归一化区域。4K 超清使用明确声明 4K 的 Seedance `video_ref` 路由，实际源片须为 2–15 秒。按路由选择画幅和能覆盖原片的最小时长档，所有档均过短时在提交前拒绝。通用媒体服务按需回封原声，并将较长结果裁回原片画面时长，再登记为新视频候选。[候选编辑](../../apis/drama.md#post-apiv1drama-shotsshotidcandidate-edits)
 
 | 接口                                                                                                      | 输入、返回与副作用                                                                                                                     |
 | --------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
@@ -255,7 +257,7 @@ erDiagram
 
 **C1 要点**：先落 `start-edit` 状态守卫与包含 `libraryAssetIds` 的工程存储及引用同步，再接通波形、预览与显式画幅多轨渲染，最后落地分镜/工程双入口剪映包导出与总览成片概况挂接。
 
-**验收**：自动化核对未分镜分集 `start-edit` 的 `409`，清理生成历史与回收站后草稿素材箱与时间线媒体仍可读。以 `16:9` 素材渲染 `9:16` 工程并核对分离原声、两版成片的画幅和音轨、总览倒序及各自 U1 历史（`H08, P02`）。双入口剪映 ZIP 核对 JSON 结构、字段、版本、字节预算、实际在轨引用与原件字节、私有下载、业务持有及零 U1 历史增量。剪映专业版 11.4.0 本机未安装，真机导入留待前端联调人工验收。[验收环境](#验收环境)
+**验收**：自动化核对未分镜分集 `start-edit` 的 `409`，清理生成历史与回收站后草稿素材箱与时间线媒体仍可读。以 `16:9` 素材渲染 `9:16` 工程并核对分离原声、两版成片的画幅和音轨、总览倒序及各自 U1 历史（`H08, P02`）。双入口剪映 ZIP 自动核对 JSON 结构、字段、版本、字节预算、实际在轨引用与原件字节、私有下载、业务持有及零 U1 历史增量。本次旧前端功能覆盖以分镜直出与工程导出各自取得实际文件作为剪映验收。特定桌面客户端版本的导入兼容性单独记录。[验收环境](#验收环境)
 
 ## 条件触发与远期范围
 
@@ -265,7 +267,6 @@ erDiagram
 | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | 特定上游未就绪视频驱动或视频模型（如 Veo、Kling 子类） | 随[视频 PRD](../onelink-video-generation/prd.md) 对应路由驱动解除 `ADAPTER_PENDING` 后自动通过 `video-capabilities` 开放，漫剧无需改表                 |
 | 视频类认证素材入库（`ML-09`）与失效重认证（`ML-12`）   | 随[万联素材库 PRD](../onelink-material-library/prd.md) 对应条件单元完成后接入；图片类真人/虚拟认证素材本期已可直接用于 D3/D5                           |
-| 模型侧扩图（`outpaint`）、视频去字幕与视频超清         | 待上游 `geometry` 协议实证或视频编辑驱动立项后开放；当前前端按路由能力元数据隐藏未开放编辑按钮，后端不预留 `501` 空桩接口                              |
 | 通用多选下载与清单签发                                 | 留待统一资产库 U4，当前分支使用带 `dramaProjectId` 的资产解析完成单文件下载。[U4 范围](../unified-asset-library/prd.md#u4--添加到新画布与下载清单签名) |
 
 ## 旧前端功能覆盖
@@ -297,7 +298,7 @@ erDiagram
 | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 后端自动化          | 在常驻隔离回归通道走正式 HTTP、插件与持久化入口，使用可控供应商和存储替身。覆盖幂等、并发冲突、`@[Ref]` 拦截、部分成功、版本恢复，以及 D6 剪映 ZIP 的格式、原件字节、持有和 U1 隔离。按最终候选记录静态检查及回归结论。 |
 | 常驻 `mio_dev` 实测 | 现场结果以当前候选的实际证据为准。LLM、图片、视频、配音、通用媒体计算与私有 COS 按各自实际调用保留请求、任务、资产、版本和结果。                                                                                        |
-| 客户端人工          | 剪映专业版 11.4.0 本机未安装，分镜直出与工程导出的实际导入留待前端联调人工核对。                                                                                                                                        |
+| 客户端人工          | 核对实际前端流程。特定剪映客户端版本的导入兼容性单独记录，本次旧前端功能覆盖验收使用两个来源的实际导出文件。                                                                                                            |
 | 远端 CI             | 对最终 Git 候选另取当前 `pnpm check` 结论，待证据齐备后按任务流程交回接受。                                                                                                                                             |
 
 [常驻环境](../../local-environments.md#自动化回归与人工数据) · [验证与接受](../../coordination.md#验证与接受)

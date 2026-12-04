@@ -16,7 +16,7 @@ import type {
   ShotMediaScope,
   ShotMediaTaskRow,
 } from './shot-media-contracts.ts';
-import type { ShotDialogue, ShotRow } from './storyboard-contracts.ts';
+import type { ShotAudioClipRow, ShotDialogue, ShotRow } from './storyboard-contracts.ts';
 import type { StoryboardStore } from './storyboard-store.ts';
 import type { SubjectKind } from './subject-contracts.ts';
 
@@ -113,6 +113,75 @@ export function resolveMediaSpeaker(subjects: readonly MediaSubject[]) {
     subjectId === undefined ? spokenBy.get(speaker.toLowerCase()) : characters.get(subjectId);
 }
 
+export type MediaDialogue = Pick<ShotDialogue, 'speaker' | 'text' | 'emotion' | 'speed'> & {
+  readonly index: number;
+  readonly voiceRef: string | null;
+};
+
+interface SpeechReference extends Pick<ShotAudioClipRow, 'assetId' | 'durationMs'> {
+  readonly shotId: string;
+  readonly index: number;
+}
+
+export function shotMediaDialogues(
+  shots: readonly ShotRow[],
+  project: ProjectRow,
+  subjects: readonly MediaSubject[],
+): ReadonlyMap<string, readonly MediaDialogue[]> {
+  const speakerFor = resolveMediaSpeaker(subjects);
+  return new Map(
+    shots.map((shot) => [
+      shot.id,
+      shot.dialogues.map((dialogue, index) => {
+        const narration = dialogue.speaker === '旁白';
+        const subject = narration ? undefined : speakerFor(dialogue);
+        return {
+          ...dialogue,
+          index,
+          speaker: subject?.name ?? dialogue.speaker,
+          text: dialogue.text,
+          voiceRef:
+            dialogue.voiceRef ??
+            (narration ? project.narratorVoiceRef : (subject?.voiceRef ?? null)),
+        };
+      }),
+    ]),
+  );
+}
+
+/** Only the latest clip for the same line text and bound voice represents the current dialogue. */
+export async function latestShotSpeechClips(
+  client: PoolClient,
+  project: ProjectRow,
+  dialogueByShot: ReadonlyMap<string, readonly MediaDialogue[]>,
+) {
+  const desired = Array.from(dialogueByShot).flatMap(([shotId, dialogues]) =>
+    dialogues
+      .filter(({ voiceRef }) => voiceRef !== null)
+      .map(({ index, text, voiceRef, speed }) => ({ shotId, index, text, voiceRef, speed })),
+  );
+  if (desired.length === 0) return new Map<string, Map<number, SpeechReference>>();
+  const clips = await client.query<SpeechReference>(
+    `SELECT DISTINCT ON (clip.shot_id,clip.dialogue_index) clip.shot_id AS "shotId",
+      clip.dialogue_index AS index,clip.asset_id AS "assetId",clip.duration_ms AS "durationMs"
+     FROM jsonb_to_recordset($3::jsonb) AS d("shotId" uuid,index integer,text text,"voiceRef" uuid,speed double precision)
+     JOIN mio_drama_shot_audio_clips clip ON clip.shot_id=d."shotId" AND clip.dialogue_index=d.index
+       AND clip.transcript=d.text AND clip.voice_ref=d."voiceRef"
+       AND clip.dialogue_speed IS NOT DISTINCT FROM d.speed
+       AND (d.speed IS NULL OR clip.speed=d.speed)
+     LEFT JOIN mio_drama_tasks t ON t.id=clip.task_id AND t.owner_id=clip.owner_id
+     WHERE clip.owner_id=$1 AND clip.project_id=$2
+     ORDER BY clip.shot_id,clip.dialogue_index,t.created_at DESC NULLS LAST,clip.id DESC`,
+    [project.ownerId, project.id, JSON.stringify(desired)],
+  );
+  return new Map(
+    Array.from(
+      Map.groupBy(clips.rows, (clip) => clip.shotId),
+      ([shotId, rows]) => [shotId, new Map(rows.map((row) => [row.index, row]))],
+    ),
+  );
+}
+
 const subjectLabels = { character: '角色', scene: '场景', prop: '道具' } as const;
 
 function imageTarget(
@@ -120,7 +189,7 @@ function imageTarget(
   previousTail: string | null,
   subjects: ReadonlyMap<string, MediaSubject>,
   style: StyleSnapshot,
-  parameters: ShotImageGenerationInput['parameters'],
+  input: ShotImageGenerationInput,
 ): ShotImageTarget {
   const { creationForm } = shot;
   const references = new Map<string, string>();
@@ -145,14 +214,21 @@ function imageTarget(
   const expand = (text: string) =>
     text.replace(/@\[([^\]]+)\]/g, (mention, id: string) => names.get(id.toLowerCase()) ?? mention);
   const styleNegative = hasCharacter ? style.spec?.negativePrompt : style.spec?.sceneNegativePrompt;
+  const override = input.promptOverride?.trim() || creationForm.imagePromptOverride?.trim();
+  const stylePrompt = `画面风格：${style.spec?.coreDna ?? style.profile}`;
+  const picture = override
+    ? [expand(override), stylePrompt]
+    : [
+        '生成一张分镜画面，使用指定景别与构图，保持人物、道具和场景与参考图一致。',
+        stylePrompt,
+        shot.description && `分镜画面：${expand(shot.description)}`,
+        shot.imagePrompt && `画面定格：${expand(shot.imagePrompt)}`,
+        `用${shot.framing}，${shot.cameraMotion}，${shot.angle}，${shot.composition}。`,
+        shot.lighting && `光影：${expand(shot.lighting)}`,
+        shot.emotionalTone && `情绪：${expand(shot.emotionalTone)}`,
+      ];
   const prompt = [
-    '生成一张分镜画面，使用指定景别与构图，保持人物、道具和场景与参考图一致。',
-    `画面风格：${style.spec?.coreDna ?? style.profile}`,
-    shot.description && `分镜画面：${expand(shot.description)}`,
-    shot.imagePrompt && `画面定格：${expand(shot.imagePrompt)}`,
-    `用${shot.framing}，${shot.cameraMotion}，${shot.angle}，${shot.composition}。`,
-    shot.lighting && `光影：${expand(shot.lighting)}`,
-    shot.emotionalTone && `情绪：${expand(shot.emotionalTone)}`,
+    ...picture,
     ...[...references.values()].map((label, index) => `参考图${index + 1}用于${label}。`),
     styleNegative && `负向规避：${styleNegative}`,
   ]
@@ -164,13 +240,13 @@ function imageTarget(
     revision: shot.revision,
     requestId: createId(),
     parameters: {
-      ...parameters,
+      ...input.parameters,
       prompt,
       operation: 'generate',
       ...(references.size === 0 ? {} : { imageAssetIds: [...references.keys()] }),
     },
     history: {
-      displayPrompt: shot.imagePrompt,
+      displayPrompt: override || shot.imagePrompt,
       context: shotHistoryContext(shot.projectId, shot.id),
       sourceLabel: '镜头生图',
       sourceSnapshot: { episodeId: shot.episodeId, shotNumber: shot.shotNumber },
@@ -194,7 +270,7 @@ export async function planShotImages(
   let previousTail = precedingTail;
   for (const shot of shots) {
     if (!input.onlyWithoutFinalImage || shot.finalImageCandidateId === null)
-      targets.push(imageTarget(shot, previousTail, subjects, style, input.parameters));
+      targets.push(imageTarget(shot, previousTail, subjects, style, input));
     previousTail = shot.creationForm.lastFrameAssetId;
   }
   return targets;
@@ -218,7 +294,8 @@ export async function planShotAudio(
         const { speaker, text } = dialogue;
         const narration = speaker === '旁白';
         const role = speakerFor(dialogue);
-        const voiceRef = narration ? project.narratorVoiceRef : role?.voiceRef;
+        const voiceRef =
+          dialogue.voiceRef ?? (narration ? project.narratorVoiceRef : role?.voiceRef);
         if (voiceRef === null || voiceRef === undefined)
           throw new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VOICE_REQUIRED');
         return {
@@ -226,6 +303,7 @@ export async function planShotAudio(
           dialogueIndex,
           voiceRef,
           text,
+          ...(dialogue.speed === undefined ? {} : { speed: dialogue.speed }),
           history: {
             context: shotHistoryContext(project.id, shot.id),
             sourceLabel: narration ? '镜头旁白配音' : '镜头对白配音',

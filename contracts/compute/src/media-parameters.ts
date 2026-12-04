@@ -32,13 +32,28 @@ function style(value: unknown): SubtitleStyle {
   fields(
     s,
     [],
-    ['font', 'fontSize', 'color', 'background', 'outlineColor', 'outline', 'alignment', 'margin'],
+    [
+      'font',
+      'fontSize',
+      'color',
+      'background',
+      'outlineColor',
+      'outline',
+      'alignment',
+      'margin',
+      'positionX',
+      'positionY',
+      'textAlign',
+    ],
   );
   if (s.font !== undefined) choice(s.font, ['sans', 'serif']);
   if (s.fontSize !== undefined) number(s.fontSize, 8, 240);
   if (s.outline !== undefined) number(s.outline, 0, 12);
   if (s.margin !== undefined) number(s.margin, 0, 500);
   if (s.alignment !== undefined) choice(s.alignment, ['bottom', 'middle', 'top']);
+  if (s.positionX !== undefined) number(s.positionX, 0, 100);
+  if (s.positionY !== undefined) number(s.positionY, 0, 100);
+  if (s.textAlign !== undefined) choice(s.textAlign, ['left', 'center', 'right']);
   for (const k of ['color', 'background', 'outlineColor'])
     if (s[k] !== undefined && !/^#[a-fA-F0-9]{6}(?:[a-fA-F0-9]{2})?$/.test(string(s[k], 9)))
       invalid();
@@ -82,6 +97,7 @@ function timeline(p: Record<string, unknown>, count: number): void {
       [
         'inputIndex',
         'sourceStartSeconds',
+        'useSourceEnd',
         'speed',
         'volume',
         'muted',
@@ -105,6 +121,7 @@ function timeline(p: Record<string, unknown>, count: number): void {
       if (t.text !== undefined || t.style !== undefined) invalid();
     }
     optionalNumber(t, 'sourceStartSeconds', 0, 3600);
+    if (t.useSourceEnd !== undefined && (t.kind !== 'audio' || t.useSourceEnd !== true)) invalid();
     optionalNumber(t, 'speed', 0.5, 4);
     optionalNumber(t, 'volume', 0, 2);
     for (const key of ['hidden', 'muted'])

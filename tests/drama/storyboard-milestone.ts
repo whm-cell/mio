@@ -2,18 +2,26 @@ import { randomUUID } from 'node:crypto';
 import sharp from 'sharp';
 import { expect, vi } from 'vitest';
 import type { EpisodeRow } from '../../src/drama/contracts.ts';
+import type { ScriptWorkspaceRow, StructureRow } from '../../src/drama/script-contracts.ts';
 import type {
   ShotCandidateRow,
   ShotRow,
   StoryboardSetRow,
 } from '../../src/drama/storyboard-contracts.ts';
 import type { ShotImageResult } from '../../src/drama/shot-media-contracts.ts';
+import type { StoryboardGenerationResult } from '../../src/drama/storyboard-task-contracts.ts';
 import type { CandidateRow, SubjectRow } from '../../src/drama/subject-contracts.ts';
 import * as Providers from '../../src/providers/service.ts';
 import type { ModelTransport } from '../../src/integrations/onelink/models.ts';
 import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
 import type { dramaFixture } from './fixture.ts';
-import { episodeDraft, scriptBlueprint } from './script-plan-fixture.ts';
+import {
+  emptyCharacterAudit,
+  episodeDraft,
+  promptMessages,
+  scriptBlueprint,
+} from './script-plan-fixture.ts';
+import { protocolResponse } from '../onelink/fixture.ts';
 
 type Fixture = Awaited<ReturnType<typeof dramaFixture>>;
 const taskPath = (project: string, taskId: string) => `${project}/tasks/${taskId}`;
@@ -41,7 +49,7 @@ async function milestoneModels(f: Fixture) {
   };
 }
 
-export async function runStoryboardMilestone(f: Fixture): Promise<void> {
+export async function prepareStoryboardMilestone(f: Fixture, episodeNumber: 1 | 2 = 1) {
   const models = await milestoneModels(f);
   async function call<T>(
     path: string,
@@ -65,7 +73,7 @@ export async function runStoryboardMilestone(f: Fixture): Promise<void> {
   async function submit<T = unknown>(
     path: string,
     body: object,
-  ): Promise<{ id: string; settledRevision: number; output: T }> {
+  ): Promise<{ id: string; itemId: string; settledRevision: number; output: T }> {
     const admitted = await call<{ id: string }>(
       path,
       { requestId: randomUUID(), ...body },
@@ -75,6 +83,7 @@ export async function runStoryboardMilestone(f: Fixture): Promise<void> {
     const read = () =>
       call<{
         id: string;
+        itemId: string;
         state: string;
         errorCode: string | null;
         settledRevision: number;
@@ -105,7 +114,7 @@ export async function runStoryboardMilestone(f: Fixture): Promise<void> {
   expect(written.text).toBe(text);
   const summaries = [
     { title: '雨巷', summary: '桥上出现纸条。', text: '阿青从石桥上拾起纸条。' },
-    { title: '渡口', summary: '顺着纸条找到渡口。', text: '阿青来到渡口调查线索。' },
+    { title: '渡口', summary: '顺着纸条找到渡口。', text: '阿青穿棕色雨衣来到桥边渡口。' },
     { title: '回家', summary: '祖母听到奇遇。', text: '阿青回家向祖母讲述这一夜。' },
   ];
   const drafts = summaries.map(({ title, text }, index) => ({
@@ -114,18 +123,29 @@ export async function runStoryboardMilestone(f: Fixture): Promise<void> {
     text,
   }));
   f.respond(JSON.stringify(scriptBlueprint));
-  f.respond(
-    JSON.stringify({
-      episodes: drafts.map(({ text, ...outline }, index) => {
-        void text;
-        return { episodeNumber: index + 1, ...outline };
+  f.respond(emptyCharacterAudit);
+  const queueEpisodes = () => {
+    f.respond(
+      JSON.stringify({
+        episodes: drafts.map(({ text, ...outline }, index) => {
+          void text;
+          return { episodeNumber: index + 1, ...outline };
+        }),
       }),
-    }),
-  );
-  for (const draft of drafts) f.respond(JSON.stringify(draft));
+    );
+    for (let index = 0; index < drafts.length; index++) {
+      f.modelResponses.push(async (request) => {
+        const prompt = promptMessages(await request.json()).at(-1)!;
+        const position = Number(/"episodeNumber":(\d+)/u.exec(prompt)![1]) - 1;
+        return protocolResponse(request, JSON.stringify(drafts[position]));
+      });
+    }
+  };
+  queueEpisodes();
   const confirmation = await submit(`${script}/confirm`, {
     baseRevision: written.revision,
     episodeCount: 3,
+    episodeDurationSeconds: 60,
     modelRef: models.chat,
   });
   const published = await call<{ revision: number; stage: string }>(`${script}/structure/publish`, {
@@ -138,8 +158,16 @@ export async function runStoryboardMilestone(f: Fixture): Promise<void> {
   expect(episodes.map(({ title, status }) => [title, status])).toEqual(
     summaries.map(({ title }) => [title, 'scripted']),
   );
-  const firstEpisode = episodes[0]!;
-  for (let index = 0; index < episodes.length; index += 1) {
+  const publishedStructure = await call<StructureRow>(`${script}/structure`);
+  expect(episodes.map(({ episodeNumber, itemId, text }) => [episodeNumber, itemId, text])).toEqual(
+    publishedStructure.publishedData!.items.map(({ itemId, text }, index) => [
+      index + 1,
+      itemId,
+      text,
+    ]),
+  );
+  const episode = episodes[episodeNumber - 1]!;
+  for (const [index, { text }] of drafts.entries()) {
     f.respond(
       JSON.stringify({
         subjects: [
@@ -147,11 +175,13 @@ export async function runStoryboardMilestone(f: Fixture): Promise<void> {
             kind: 'character',
             name: '阿青',
             description: '撑折伞的青年人',
-            attributes: { appearance: '青色长衫' },
+            attributes: { appearance: index === 1 ? '棕色雨衣' : '青色长衫' },
             displayPrompt: '穿青色长衫的阿青立于雨巷',
             artStyle: '',
             constraint: '',
             episodeRefs: ['E01'],
+            evidence: [text],
+            aliases: [],
           },
         ],
       }),
@@ -171,13 +201,20 @@ export async function runStoryboardMilestone(f: Fixture): Promise<void> {
     modelRef: models.chat,
   });
   const { items: subjects } = await call<{ items: SubjectRow[] }>(
-    `${project}/subjects?kind=character&episodeId=${firstEpisode.id}`,
+    `${project}/subjects?kind=character&episodeId=${episode.id}`,
   );
   expect(subjects).toMatchObject([{ name: '阿青', displayPrompt: fittedAppearance }]);
   const subject = subjects[0]!;
   const subjectPath = `/api/v1/drama-subjects/${subject.id}`;
+  const description = '创作者校对的黑发侦探，沿桥寻找线索';
+  const edited = await call<SubjectRow>(
+    subjectPath,
+    { baseRevision: subject.revision, description },
+    'PATCH',
+    200,
+  );
   await submit(`${subjectPath}/generations`, {
-    baseRevision: subject.revision,
+    baseRevision: edited.revision,
     modelRef: models.portrait,
     parameters: { n: 1 },
   });
@@ -191,38 +228,87 @@ export async function runStoryboardMilestone(f: Fixture): Promise<void> {
     'PUT',
   );
 
-  const storyboard = `/api/v1/drama-episodes/${firstEpisode.id}/storyboard`;
-  f.respond(
-    JSON.stringify({
-      schema: 'mio.drama.storyboard.v1',
-      shots: [
-        {
-          description:
-            '@[R01]在石桥栏杆旁折起伞沿，低头弯腰拾起纸条。她戒备地向身后张望，前景露出湿石台，河面在后景，结束时纸条停在左手掌心。',
-          framing: '近景',
-          cameraMotion: '固定机位',
-          angle: '平视拍摄',
-          composition: '三分法构图',
-          lighting:
-            '路灯从桥上右后方打下暖色硬光，河面反射冷色辅光，湿石板亮出一条斜线，栏杆在人物左脚旁投下长影。',
-          ambientSound: '雨声',
-          dialogues: [],
-          imagePrompt:
-            '特写定格在@[R01]弯腰捡纸条时，她穿深色长袖雨衣，前景有湿石台和白纸，背景是雨雾笼罩的石桥和河面，路灯暖光从右后方勾亮她的肩线。',
-          videoPrompt:
-            '镜头缓慢推向石台，@[R01]抬起折伞，湿石板上的雨点跳动，她弯腰把纸条捡起，最后把纸条放到左手掌心。暖色路灯从右后照进画面，雨声持续。',
-          durationSeconds: 5,
-          shotGoal: '展示主人公在石桥上拿到纸条',
-          emotionalTone: '小心试探',
-          soundEffects: [],
-          bgmMood: '',
-        },
-      ],
-    }),
-  );
-  await submit(`${storyboard}/generations`, { modelRef: models.chat });
-  const current = await call<{ set: StoryboardSetRow; shots: ShotRow[] }>(storyboard);
+  const reopened = await call<ScriptWorkspaceRow>(`${script}/reopen`, {
+    requestId: randomUUID(),
+    baseRevision: published.revision,
+  });
+  f.respond(JSON.stringify(scriptBlueprint));
+  f.respond(emptyCharacterAudit);
+  queueEpisodes();
+  await submit(`${script}/confirm`, {
+    baseRevision: reopened.revision,
+    episodeCount: 3,
+    episodeDurationSeconds: 90,
+    modelRef: models.chat,
+  });
+  const draftScript = await call<ScriptWorkspaceRow>(script);
+  expect(draftScript.dialogueSettings.episodeDurationSeconds).toBe(90);
+
+  const storyboard = `/api/v1/drama-episodes/${episode.id}/storyboard`;
+  const start = f.modelRequests.length;
+  const storyboardResponse = {
+    schema: 'mio.drama.storyboard.v1',
+    shots: [
+      {
+        description:
+          '@[R01]在石桥栏杆旁折起伞沿，低头弯腰拾起纸条。她戒备地向身后张望，前景露出湿石台，河面在后景，结束时纸条停在左手掌心。',
+        framing: '近景',
+        cameraMotion: '固定机位',
+        angle: '平视拍摄',
+        composition: '三分法构图',
+        lighting:
+          '路灯从桥上右后方打下暖色硬光，河面反射冷色辅光，湿石板亮出一条斜线，栏杆在人物左脚旁投下长影。',
+        ambientSound: '雨声',
+        dialogues: [],
+        imagePrompt:
+          '特写定格在@[R01]弯腰捡纸条时，她穿深色长袖雨衣，前景有湿石台和白纸，背景是雨雾笼罩的石桥和河面，路灯暖光从右后方勾亮她的肩线。',
+        videoPrompt:
+          '镜头缓慢推向石台，@[R01]抬起折伞，湿石板上的雨点跳动，她弯腰把纸条捡起，最后把纸条放到左手掌心。暖色路灯从右后照进画面，雨声持续。',
+        durationSeconds: 5,
+        shotGoal: '展示主人公在石桥上拿到纸条',
+        emotionalTone: '小心试探',
+        soundEffects: [],
+        bgmMood: '',
+      },
+    ],
+  };
+  f.respond(JSON.stringify(storyboardResponse));
+  const generated = await submit<StoryboardGenerationResult>(`${storyboard}/generations`, {
+    modelRef: models.chat,
+  });
+  expect(generated).toMatchObject({ itemId: episode.id, output: { totalDurationSeconds: 5 } });
+  const director = promptMessages(f.modelRequests[start]!.body).join('\n');
+  expect(director).toContain(`"episodeNumber":${episodeNumber}`);
+  expect(director).toContain('发布时采用的整集时长规划参考为 60 秒');
+  expect(director).not.toContain('规划参考为 90 秒');
+  expect(director).toContain(description);
+  expect(director).toContain(episodeNumber === 2 ? '棕色雨衣' : '青色长衫');
+  if (episodeNumber === 2) expect(director).not.toContain('青色长衫是旧棉布');
+  let current = await call<{ set: StoryboardSetRow; shots: ShotRow[] }>(storyboard);
   expect(current).toMatchObject({ set: { version: 1 }, shots: [{ subjectIds: [subject.id] }] });
+  if (episodeNumber === 2) {
+    const before = f.modelRequests.length;
+    f.respond(
+      JSON.stringify({
+        ...storyboardResponse,
+        shots: [{ ...storyboardResponse.shots[0]!, durationSeconds: 8 }],
+      }),
+    );
+    const rebuilt = await submit<StoryboardGenerationResult>(`${storyboard}/generations`, {
+      modelRef: models.chat,
+      baseSetRevision: current.set.revision,
+      instruction: '总时长为 8 秒',
+    });
+    expect(rebuilt).toMatchObject({ itemId: episode.id, output: { totalDurationSeconds: 8 } });
+    const explicit = promptMessages(f.modelRequests[before]!.body).join('\n');
+    expect(explicit).toContain('总时长为 8 秒');
+    expect(explicit).not.toContain('发布时采用的整集时长规划参考');
+    current = await call<typeof current>(storyboard);
+    expect(current).toMatchObject({
+      set: { version: 2 },
+      shots: [{ durationSeconds: 8, subjectIds: [subject.id] }],
+    });
+  }
   const shot = current.shots[0]!;
   const shotPath = `/api/v1/drama-shots/${shot.id}`;
   const jpeg = await sharp({ create: { width: 3, height: 2, channels: 3, background: '#314759' } })
@@ -257,7 +343,51 @@ export async function runStoryboardMilestone(f: Fixture): Promise<void> {
   expect(imageJob.command.input.images.map(({ assetId }) => assetId)).toEqual([portrait.assetId]);
   const { items: candidates } = await call<{ items: ShotCandidateRow[] }>(`${shotPath}/candidates`);
   expect(candidates.map(({ id }) => id)).toEqual(image.output[0]!.candidateIds);
+  const latest = (await call<{ shots: ShotRow[] }>(storyboard)).shots[0]!;
+  await call(
+    `${shotPath}/final`,
+    {
+      requestId: randomUUID(),
+      baseRevision: latest.revision,
+      candidateId: candidates[0]!.id,
+      mediaType: 'image',
+    },
+    'PUT',
+  );
+  const finalShot = (await call<{ shots: ShotRow[] }>(storyboard)).shots[0]!;
+  expect(finalShot.finalImageCandidateId).toBe(candidates[0]!.id);
+  return {
+    call,
+    projectId,
+    project,
+    script,
+    episode,
+    subject,
+    subjectPath,
+    portrait,
+    storyboard,
+    shotPath,
+    finalShot,
+    jpeg,
+    models,
+    supplierBody,
+  };
+}
 
+export async function runStoryboardMilestone(f: Fixture): Promise<void> {
+  const {
+    call,
+    project,
+    script,
+    subject,
+    subjectPath,
+    portrait,
+    storyboard,
+    shotPath,
+    jpeg,
+    models,
+    supplierBody,
+  } = await prepareStoryboardMilestone(f);
   const readWorkspace = () =>
     Promise.all([
       call(script),

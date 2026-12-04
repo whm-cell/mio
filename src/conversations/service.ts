@@ -302,7 +302,8 @@ export function createConversationService(
       }
     })();
     pending.set(key, running);
-    void running.finally(() => pending.delete(key));
+    const release = () => pending.delete(key);
+    void running.then(release, release);
     return accepted;
   };
   const selectAudioVoice = (
@@ -657,7 +658,7 @@ export function createConversationService(
             preparingImages--;
           }
         }
-        let projectContext: string | undefined;
+        let projectContext: Awaited<ReturnType<typeof loadConversationProjectContext>>;
         const received = await receive(
           actor,
           id,
@@ -698,6 +699,7 @@ export function createConversationService(
               projectContext = await loadConversationProjectContext(resolveProjectContext, {
                 ownerId: row.owner_id,
                 conversationId: row.id,
+                userText: text,
                 signal: admissionStop.signal,
               });
             return snapshot && effort !== undefined
@@ -783,7 +785,7 @@ export function createConversationService(
               {
                 purpose: received.row.purpose,
                 ...(audioTurn ? { audio: audioTurn } : {}),
-                ...(projectContext !== undefined ? { projectContext } : {}),
+                ...projectContext,
               },
             ),
           async () => {

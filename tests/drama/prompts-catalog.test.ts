@@ -4,7 +4,7 @@ import { buildConversationSystemPrompt } from '../../src/conversations/prompt.ts
 import type { EpisodeRow, ProjectRow, WorkspaceRow } from '../../src/drama/contracts.ts';
 import type { ScriptTaskPlan, TaskRow } from '../../src/drama/script-contracts.ts';
 import { DramaTaskRunner } from '../../src/drama/task-runner.ts';
-import { requireScriptTaskBudget } from '../../src/drama/task-plan.ts';
+import { prepareScriptTaskBudget } from '../../src/drama/task-plan.ts';
 import { estimateTokens } from '../../src/prompts/budget.ts';
 import {
   episodeRegenerateSpec,
@@ -15,6 +15,7 @@ import {
 } from '../../src/drama/structure-spec.ts';
 import { episodeSubjectNames } from '../../src/drama/structure-spec-episode.ts';
 import {
+  emptyCharacterAudit,
   episodeDraft,
   episodeOutlines,
   queueEpisodeBodies,
@@ -110,12 +111,14 @@ it('builds four stage-specific systems with escaped inputs and a stable single-e
     subjectNames,
     outline: first!,
     previousSummary: '',
+    previousCliffhanger: '',
   });
   const continued = structureEpisodeContentSpec.buildInput({
     sharedContext,
     subjectNames,
     outline: second!,
     previousSummary: first!.summary,
+    previousCliffhanger: first!.cliffhanger,
   });
   const regenerate = episodeRegenerateSpec.buildInput({
     sharedContext,
@@ -149,6 +152,9 @@ it('builds four stage-specific systems with escaped inputs and a stable single-e
   expect(episode.sharedContext).toBe(continued.sharedContext);
   expect(episode.system).toBe(continued.system);
   expect(continued.prompt).toContain(formatDataBlock('previous_episode_summary', first!.summary));
+  expect(continued.prompt).toContain(
+    formatDataBlock('previous_episode_cliffhanger', first!.cliffhanger),
+  );
   expect(continued.prompt).not.toContain('<mio_material name="script">');
   expect(episode.system).not.toContain('美术风格：');
   expect(regenerate.system).toContain('只重写当前选中的一集');
@@ -161,7 +167,7 @@ it('builds four stage-specific systems with escaped inputs and a stable single-e
   ]).toEqual([0.2, 0.3, 0.35, 0.7]);
 });
 
-it('rejects one-token over budget with the full source and single repair reservation', () => {
+it('reserves one repair and switches to a bounded source plan when the full source is one token over', () => {
   const maxOutputTokens = 1024;
   const plan: ScriptTaskPlan = {
     action: 'script_confirm',
@@ -182,10 +188,17 @@ it('rejects one-token over budget with the full source and single repair reserva
     estimateTokens(built.prompt) +
     maxOutputTokens * 2 +
     1024;
-  expect(() => requireScriptTaskBudget(plan, { maxOutputTokens, contextWindow })).not.toThrow();
-  expect(() =>
-    requireScriptTaskBudget(plan, { maxOutputTokens, contextWindow: contextWindow - 1 }),
-  ).toThrow(expect.objectContaining({ code: 'MODEL_CONTEXT_BUDGET_INSUFFICIENT' }));
+  expect(prepareScriptTaskBudget(plan, { maxOutputTokens, contextWindow })).toEqual(plan);
+  const lesser = prepareScriptTaskBudget(plan, {
+    maxOutputTokens,
+    contextWindow: contextWindow - 1,
+  });
+  expect(lesser).toMatchObject({
+    action: 'script_confirm',
+    input: { text: plan.input.text, sourcePartEnds: expect.any(Array) },
+  });
+  if (lesser.action !== 'script_confirm') throw new Error('expected script confirmation');
+  expect(lesser.input.sourcePartEnds?.at(-1)).toBe(plan.input.text.length);
 });
 
 it('rejects placeholders, presentation boilerplate, redundant design and camera-only scene names', () => {
@@ -251,6 +264,7 @@ it('enforces ordered all-episode outlines and validates each body against the fr
     subjectNames,
     outline: parsed.value[0]!,
     previousSummary: '',
+    previousCliffhanger: '',
   };
   const draft = episodeDraft(1);
   const body = (value: unknown) =>
@@ -681,7 +695,7 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
     });
   });
 
-  it('injects the complete draft only before a formal episode or structure exists and enforces the UTF-8 limit', async () => {
+  it('injects the effective draft and enforces the UTF-8 limit even after a formal episode is added', async () => {
     const p = await project();
     const script = `/drama-projects/${p.id}/script`;
     const draft = ` ## 第2集 山门\n阿青站在门前。 `;
@@ -709,10 +723,11 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
     const snapshot = (await resolve())!.snapshot;
     expect(Object.keys(snapshot)).toEqual(['scriptSummary', 'worldbuilding', 'characters']);
     expect(snapshot.scriptSummary).toBe(
-      '故事梗概：\n故事背景：\n核心冲突：\n当前剧本原稿：\n' + draft,
+      '当前修订：3\n故事梗概：\n故事背景：\n核心冲突：\n当前有效剧本：\n' + draft,
     );
     expect(snapshot.worldbuilding).toBe(
       [
+        '项目名称：' + p.name,
         '世界观设定：',
         '视觉风格：' + xianxia.id,
         '风格名称：' + xianxia.name,
@@ -721,6 +736,9 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
         '画幅：16:9',
         '语言：zh-CN',
         '项目备注：夜色为主',
+        '本轮操作：讨论或待明确范围',
+        '目标集数：自动',
+        '单集时长：自动',
       ].join('\n'),
     );
     const before = f.modelRequests.length;
@@ -734,21 +752,19 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
       },
       'PUT',
     );
-    expect((await resolve())!.snapshot.scriptSummary).toBe(
-      '故事梗概：\n故事背景：\n核心冲突：\n当前剧本原稿：\n' + bigDraft,
-    );
+    expect((await resolve())!.snapshot.scriptSummary).not.toContain(bigDraft);
     const rejected = await api<{ error: { code: string } }>(
       `/conversations/${linked.conversationId}/messages`,
-      { requestId: randomUUID(), text: '续写下一集' },
+      { requestId: randomUUID(), text: '请重写整稿' },
       'POST',
       413,
     );
     expect(rejected.error.code).toBe('CONVERSATION_CONTEXT_TOO_LARGE');
     expect(f.modelRequests).toHaveLength(before);
     const episode = await addEpisode(p.id);
-    expect((await resolve())!.snapshot.scriptSummary).toBe(
-      `故事梗概：\n故事背景：\n核心冲突：\n第3集：${episode.title}\n`,
-    );
+    const after = (await resolve())!.snapshot.scriptSummary;
+    expect(after).toContain('第3集：' + episode.title);
+    expect(after).not.toContain(bigDraft);
   });
 
   it('resumes a confirmed script from frozen input and sends the three stages under the frozen v2 task label', async () => {
@@ -793,21 +809,22 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
     }
     const before = f.modelRequests.length;
     f.respond(JSON.stringify(scriptBlueprint));
+    f.respond(emptyCharacterAudit);
     f.respond(JSON.stringify(episodeOutlines(1)));
     queueEpisodeBodies(f.modelResponses, 1);
     await f.reload();
     expect(await settled(p.id, admitted.id)).toMatchObject({
       templateVersion: 'drama.script_confirm@v1',
-      observations: [expect.anything(), expect.anything(), expect.anything()],
+      observations: [expect.anything(), expect.anything(), expect.anything(), expect.anything()],
       output: { schema: 'mio.drama.structure.v1', ...scriptBlueprint },
     });
-    expect(f.modelRequests).toHaveLength(before + 3);
+    expect(f.modelRequests).toHaveLength(before + 4);
     const payload = JSON.stringify(f.modelRequests[before]!.body);
     expect(payload).toContain('按分集或场次核对人物');
     expect(payload).toContain('后半段的重要事实');
     expect(payload).toContain(text);
     expect(f.modelRequests.slice(before).map(({ body }) => body.temperature)).toEqual([
-      0.2, 0.3, 0.35,
+      0.2, 0.2, 0.3, 0.35,
     ]);
   });
 
@@ -825,6 +842,8 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
             description: '年轻侦探',
             attributes: {},
             episodeRefs: ['E01'],
+            evidence: ['阿青到了山门。'],
+            aliases: [],
           },
         ],
       }),
@@ -841,7 +860,7 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
       'POST',
       202,
     );
-    expect(admitted.templateVersion).toBe('drama.subject_extract@v1');
+    expect(admitted.templateVersion).toBe('drama.subject_extract@v2');
     const done = await settled(p.id, admitted.id);
     expect(f.modelRequests).toHaveLength(before + 2);
     const modelPrompt = JSON.stringify(f.modelRequests[before]!.body);

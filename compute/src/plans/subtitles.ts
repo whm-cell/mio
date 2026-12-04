@@ -17,6 +17,11 @@ interface StyledCue extends SubtitleCue {
 }
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+const horizontalAnchors = {
+  left: { ass: '\\an4', offset: -0.5 },
+  center: { ass: '', offset: 0 },
+  right: { ass: '\\an6', offset: 0.5 },
+} as const;
 
 function timestamp(centiseconds: number): string {
   return `${Math.floor(centiseconds / 360000)}:${String(Math.floor(centiseconds / 6000) % 60).padStart(2, '0')}:${String(Math.floor(centiseconds / 100) % 60).padStart(2, '0')}.${String(centiseconds % 100).padStart(2, '0')}`;
@@ -70,13 +75,26 @@ function layoutCue(cue: StyledCue, canvas: Display, font: Fonts[keyof Fonts]) {
   const width = Math.max(...lines.map((line) => font.width(line, size)));
   const height = lines.length * size * font.heightInEm;
   const margin = style.margin === undefined ? canvas.height * 0.1 : style.margin * scale;
-  const centerY =
+  const presetCenterY =
     style.alignment === 'top'
       ? margin + height / 2
       : style.alignment === 'middle'
         ? canvas.height / 2
         : canvas.height - margin;
-  return { lines, width, height, centerY, ink, stroke, outline, size: size * font.heightInEm };
+  const centerX = (canvas.width * (style.positionX ?? 50)) / 100;
+  const centerY =
+    style.positionY === undefined ? presetCenterY : (canvas.height * style.positionY) / 100;
+  return {
+    lines,
+    width,
+    height,
+    centerX,
+    centerY,
+    ink,
+    stroke,
+    outline,
+    size: size * font.heightInEm,
+  };
 }
 
 function assScript(cues: StyledCue[], canvas: Display, fonts: Fonts): string {
@@ -110,7 +128,7 @@ function assScript(cues: StyledCue[], canvas: Display, fonts: Fonts): string {
     const prefix = `${start},${end},${name},,0,0,0,,`;
     if (cue.style?.background && box.width > 0) {
       const background = assColor(cue.style.background);
-      const x = (width / 2 - box.width / 2).toFixed(3);
+      const x = (box.centerX - box.width / 2).toFixed(3);
       const y = (box.centerY - box.height / 2).toFixed(3);
       const w = box.width.toFixed(3);
       const h = box.height.toFixed(3);
@@ -118,7 +136,10 @@ function assScript(cues: StyledCue[], canvas: Display, fonts: Fonts): string {
         `Dialogue: ${layer},${prefix}{\\an7\\pos(${x},${y})\\bord0\\shad0\\1c&H${background.rgb}&\\1a&H${background.alpha}&\\p1}m 0 0 l ${w} 0 ${w} ${h} 0 ${h}{\\p0}`,
       );
     }
-    const position = `\\pos(${width / 2},${box.centerY.toFixed(3)})`;
+    // ASS aligns lines to the selected edge. Offset that edge from the saved box center.
+    const anchor = horizontalAnchors[cue.style?.textAlign ?? 'center'];
+    const x = Number((box.centerX + anchor.offset * box.width).toFixed(3));
+    const position = `${anchor.ass}\\pos(${x},${box.centerY.toFixed(3)})`;
     const text = box.lines.join('\\N');
     if (box.outline > 0)
       events.push(`Dialogue: ${layer + 1},${prefix}{${position}\\1a&HFF&}${text}`);

@@ -594,44 +594,47 @@ export class VideoExecutionStore {
             [row.owner_id, output.assetId, row.id],
           );
           const { request, history, certifiedImages } = row.command;
-          const edit = request.parameters.mode === 'video_edit';
+          const edit = request.parameters.mode === 'video_edit' || history?.outputKind === 'edit';
           const workbench = row.command.source === 'workbench';
-          const registered = await registerAssetHistory(client, {
-            ownerId: row.owner_id,
-            producerKind: 'video',
-            businessTaskId: row.id,
-            outputIndex: index,
-            assetId: output.assetId,
-            mediaType: 'video',
-            completedAt: utcISOString(),
-            outputKind: edit ? 'edit' : 'generation',
-            displayPrompt: edit ? null : request.parameters.prompt,
-            transcript: null,
-            sourceLabel: history?.sourceLabel ?? (edit ? '视频编辑' : '生视频'),
-            sourceSnapshot: workbench
-              ? {
-                  modelRef: request.modelRef,
-                  parameters: publicVideoParameters(request.parameters, certifiedImages),
-                }
-              : {
-                  ...history?.sourceSnapshot,
-                  name: edit ? '视频编辑' : '视频生成',
-                  modelId: row.route_snapshot.modelId,
-                },
-            ...(workbench
-              ? { context: { contextType: 'workbench' } }
-              : history
-                ? { context: history.context }
-                : {}),
-            width: output.width,
-            height: output.height,
-            durationSeconds: output.durationMs / 1000,
-          });
+          const registered =
+            history?.publish === false
+              ? null
+              : await registerAssetHistory(client, {
+                  ownerId: row.owner_id,
+                  producerKind: 'video',
+                  businessTaskId: row.id,
+                  outputIndex: index,
+                  assetId: output.assetId,
+                  mediaType: 'video',
+                  completedAt: utcISOString(),
+                  outputKind: edit ? 'edit' : 'generation',
+                  displayPrompt: edit ? null : request.parameters.prompt,
+                  transcript: null,
+                  sourceLabel: history?.sourceLabel ?? (edit ? '视频编辑' : '生视频'),
+                  sourceSnapshot: workbench
+                    ? {
+                        modelRef: request.modelRef,
+                        parameters: publicVideoParameters(request.parameters, certifiedImages),
+                      }
+                    : {
+                        ...history?.sourceSnapshot,
+                        name: edit ? '视频编辑' : '视频生成',
+                        modelId: row.route_snapshot.modelId,
+                      },
+                  ...(workbench
+                    ? { context: { contextType: 'workbench' } }
+                    : history
+                      ? { context: history.context }
+                      : {}),
+                  width: output.width,
+                  height: output.height,
+                  durationSeconds: output.durationMs / 1000,
+                });
           const inputAssetIds =
-            workbench && registered.state === 'active'
+            workbench && registered?.state === 'active'
               ? row.command.inputSnapshot.map(({ assetId }) => assetId)
               : [];
-          if (inputAssetIds.length)
+          if (registered && inputAssetIds.length)
             await addAssetHolders(client, row.owner_id, [
               { type: 'history_input', id: registered.historyId, assetIds: inputAssetIds },
             ]);

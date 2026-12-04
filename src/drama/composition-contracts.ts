@@ -11,10 +11,24 @@ export const COMPOSITION_RESOLUTIONS = ['720p', '1080p', '4k'] as const;
 export type CompositionAspectRatio = (typeof COMPOSITION_ASPECT_RATIOS)[number];
 export type CompositionResolution = MediaParameters['composition.render']['resolution'];
 
-export interface CompositionTimelineItem extends Omit<TimelineItem, 'inputIndex' | 'transform'> {
+export interface CompositionSubtitleStyle extends SubtitleStyle {
+  readonly fontFamily?: string;
+  readonly outlineOn?: boolean;
+}
+
+export interface CompositionTimelineItem extends Omit<
+  TimelineItem,
+  'inputIndex' | 'transform' | 'style'
+> {
   readonly assetId?: string;
   readonly visualTransform?: TimelineItem['transform'];
   readonly hasAudio?: boolean;
+  readonly style?: CompositionSubtitleStyle;
+}
+
+export interface CompositionTrackSettings extends TimelineTrack {
+  readonly isMain?: boolean;
+  readonly excludeGaps?: boolean;
 }
 
 export interface CompositionFields {
@@ -23,8 +37,8 @@ export interface CompositionFields {
   readonly aspectRatio: CompositionAspectRatio;
   readonly timeline: readonly CompositionTimelineItem[];
   readonly libraryAssetIds: readonly string[];
-  readonly trackSettings: readonly TimelineTrack[];
-  readonly subtitleStyle: SubtitleStyle | null;
+  readonly trackSettings: readonly CompositionTrackSettings[];
+  readonly subtitleStyle: CompositionSubtitleStyle | null;
 }
 
 export interface CompositionRow {
@@ -57,7 +71,10 @@ export interface JianyingExportInput {
   readonly requestId: string;
   readonly compositionId?: string;
   readonly baseRevision?: number;
+  readonly format?: 'jypack';
 }
+
+export type JianyingExportFormat = 'directory' | NonNullable<JianyingExportInput['format']>;
 
 export type CompositionRenderInput = RevisionInput;
 

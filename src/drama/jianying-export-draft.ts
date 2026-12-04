@@ -9,6 +9,7 @@ import { sha256Utf8 } from '@mio/foundation/hash';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { mediaExtension } from '../assets/contracts.ts';
+import type { JianyingExportFormat } from './composition-contracts.ts';
 import { DramaError } from './contracts.ts';
 import {
   draftDefaults,
@@ -21,12 +22,23 @@ import {
 type CompositionParameters = MediaParameters['composition.render'];
 type DraftItem = Omit<TimelineItem, 'inputIndex'> & { readonly assetId?: string };
 
+export interface JianyingShotListRow {
+  readonly shotNumber: number;
+  readonly kind: 'image' | 'video' | 'audio';
+  readonly assetId?: string;
+  readonly startSeconds: number;
+  readonly durationSeconds: number;
+  readonly dialogue: string;
+  readonly description: string;
+}
+
 export interface JianyingDraft {
   readonly name: string;
   readonly resolution: CompositionParameters['resolution'];
   readonly aspectRatio: NonNullable<CompositionParameters['aspectRatio']>;
   readonly tracks: readonly TimelineTrack[];
   readonly items: readonly DraftItem[];
+  readonly shotList?: readonly JianyingShotListRow[];
 }
 
 export interface JianyingAsset {
@@ -112,6 +124,11 @@ export function checkJianyingItemCount(count: number): void {
     throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'JIANYING_EXPORT_TOO_LARGE');
 }
 
+export function checkJianyingTextBudget(bytes: number): void {
+  if (bytes > MAX_DRAFT_JSON_BYTES)
+    throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'JIANYING_EXPORT_TOO_LARGE');
+}
+
 export function jianyingResourceName(
   asset: Pick<JianyingAsset, 'assetId' | 'contentType' | 'sizeBytes'>,
 ): string {
@@ -121,7 +138,15 @@ export function jianyingResourceName(
   return `${asset.assetId}.${extension}`;
 }
 
-export function planJianyingDraft(draft: JianyingDraft, assets: readonly JianyingAsset[]) {
+export function jianyingResourcePath(format: JianyingExportFormat, filename: string) {
+  return `${format === 'jypack' ? 'materials' : 'Resources'}/${filename}`;
+}
+
+export function planJianyingDraft(
+  draft: JianyingDraft,
+  assets: readonly JianyingAsset[],
+  format: JianyingExportFormat,
+) {
   checkJianyingItemCount(draft.items.length);
   const byId = new Map(assets.map((asset) => [asset.assetId, asset]));
   const resources = new Map<string, Resource>();
@@ -161,7 +186,7 @@ export function planJianyingDraft(draft: JianyingDraft, assets: readonly Jianyin
         throw new DramaError(HTTP_STATUS.CONFLICT, 'JIANYING_ASSET_UNAVAILABLE');
       resource = {
         ...asset,
-        path: `Resources/${filename}`,
+        path: jianyingResourcePath(format, filename),
         filename,
         kind,
         duration,
@@ -177,7 +202,7 @@ export function planJianyingDraft(draft: JianyingDraft, assets: readonly Jianyin
       throw new DramaError(HTTP_STATUS.CONFLICT, 'JIANYING_ASSET_UNAVAILABLE');
   }
   if (!resources.size) throw new DramaError(HTTP_STATUS.CONFLICT, 'JIANYING_MEDIA_REQUIRED');
-  return { name: jianyingDraftName(draft.name), resources };
+  return { name: jianyingDraftName(draft.name), resources, format };
 }
 
 const trackOrder = { video: 0, audio: 1, subtitle: 2 } as const;
@@ -187,7 +212,7 @@ export function prepareJianyingDraft(
   plan: ReturnType<typeof planJianyingDraft>,
   identity: JianyingIdentity,
 ) {
-  const { name, resources } = plan;
+  const { name, resources, format } = plan;
   // Rebuild the same package if the private PUT returns no receipt.
   let sequence = 0;
   const nextId = () => {
@@ -246,8 +271,7 @@ export function prepareJianyingDraft(
     if (item.kind === 'subtitle') {
       const text = item.text ?? '';
       subtitleBytes += Buffer.byteLength(text);
-      if (subtitleBytes > MAX_DRAFT_JSON_BYTES)
-        throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'JIANYING_EXPORT_TOO_LARGE');
+      checkJianyingTextBudget(subtitleBytes);
       const subtitle = draftSubtitle(nextId(), text, item.style, canvas);
       id = subtitle.material.id;
       materials.texts.push(subtitle.material);
@@ -353,11 +377,11 @@ export function prepareJianyingDraft(
     id,
     name,
     version: 360000,
-    new_version: '114.0.0',
+    new_version: format === 'jypack' ? '185.0.0' : '114.0.0',
     fps: 30,
     create_time: created,
     update_time: created,
-    canvas_config: canvas,
+    canvas_config: format === 'jypack' ? { ...canvas, ratio: 'original' } : canvas,
     duration,
     materials,
     tracks: tracks.map(({ track, id, segments }) => ({
@@ -390,7 +414,6 @@ export function prepareJianyingDraft(
   };
   const contentJson = Buffer.from(JSON.stringify(content));
   const metaJson = Buffer.from(JSON.stringify(meta));
-  if (contentJson.length + metaJson.length > MAX_DRAFT_JSON_BYTES)
-    throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'JIANYING_EXPORT_TOO_LARGE');
+  checkJianyingTextBudget(contentJson.length + metaJson.length);
   return { contentJson, metaJson };
 }

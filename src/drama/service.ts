@@ -6,20 +6,32 @@ import type { DramaStore } from './store.ts';
 import type { PromptRuntime } from '../prompts/runner.ts';
 import type { ProviderPrincipal } from '../providers/contracts.ts';
 import type { DramaProviders } from './tasks.ts';
-import type { AdoptionInput, TaskAction, TaskInput } from './script-contracts.ts';
+import type {
+  AdoptionInput,
+  EpisodeScriptGenerationInput,
+  RevisionInput,
+  TaskAction,
+  TaskInput,
+} from './script-contracts.ts';
 import type { DramaConversations } from './dialogue.ts';
 import type { ConversationProjectContextResolver } from '../conversations/project-context.ts';
 import { DramaTaskRunner } from './task-runner.ts';
 import { SubjectImageRunner } from './subject-image-runner.ts';
 import { ShotMediaRunner } from './shot-media-runner.ts';
 import { ShotVideoRunner } from './shot-video-runner.ts';
-import type { DramaVideos, ShotVideoGenerationInput } from './shot-video-contracts.ts';
+import type {
+  DramaVideos,
+  ShotVideoEditInput,
+  ShotVideoGenerationInput,
+} from './shot-video-contracts.ts';
 import type { DramaMedia, ShotFrameInput, ShotTrimInput } from './shot-media-contracts.ts';
 import type {
   DramaAudio,
   ShotAudioGenerationInput,
+  ShotImageEditInput,
   ShotImageGenerationInput,
   ShotMediaScope,
+  VoiceReferenceAssetLookup,
 } from './shot-media-contracts.ts';
 import type {
   GenerateStoryboardInput,
@@ -53,6 +65,7 @@ export interface DramaPorts {
   readonly images?: () => DramaImages | undefined;
   readonly subjectImageConcurrency?: () => number;
   readonly audio?: () => DramaAudio | undefined;
+  readonly voiceReferenceAssets?: () => VoiceReferenceAssetLookup | undefined;
   readonly videos?: () => DramaVideos | undefined;
   readonly media?: () => DramaMedia | undefined;
   readonly objects?: () => AssetObjectStore | undefined;
@@ -82,7 +95,7 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
       ? undefined
       : new ShotMediaRunner(store.shotMedia, ports.images, ports.audio);
   const shotVideoRunner = ports.videos
-    ? new ShotVideoRunner(store.shotVideos, ports.videos)
+    ? new ShotVideoRunner(store.shotVideos, ports.videos, ports.media)
     : undefined;
   const active = new Set<Promise<unknown>>();
   const log = createLogger('app', 'drama');
@@ -190,6 +203,9 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
         action,
         input,
         providers,
+        !('mode' in input) && input.source === 'workbook'
+          ? ports.library?.()?.readDramaImport
+          : undefined,
       );
       wake('llm');
       if (!('mode' in input) || input.mode !== 'execute') return admitted;
@@ -244,6 +260,30 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'DRAMA_TASK_UNAVAILABLE');
       return runAndWake('llm', (current) =>
         current.tasks.create(actor, projectId, action, itemId, input, providers),
+      );
+    },
+    generateEpisodeScript(
+      actor: ProviderPrincipal,
+      episodeId: string,
+      input: EpisodeScriptGenerationInput,
+    ) {
+      const providers = ports.providers;
+      if (providers === undefined || runner === undefined)
+        throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'DRAMA_TASK_UNAVAILABLE');
+      return runAndWake('llm', (current) =>
+        current.tasks.createEpisodeScript(actor, episodeId, input, providers),
+      );
+    },
+    recoverScriptEpisodes(
+      ownerId: string,
+      projectId: string,
+      taskId: string,
+      input: RevisionInput,
+    ) {
+      if (runner === undefined)
+        throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'DRAMA_TASK_UNAVAILABLE');
+      return runAndWake('llm', (current) =>
+        current.tasks.recoverEpisodes(ownerId, projectId, taskId, input),
       );
     },
     createSubjectTask(
@@ -319,7 +359,16 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
       const videos = ports.videos?.();
       if (!videos) throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VIDEO_UNAVAILABLE');
       return runAndWake('dispatch', (current) =>
-        current.shotVideos.create(ownerId, scope, input, videos),
+        current.shotVideos.create(ownerId, scope, input, videos, ports.voiceReferenceAssets?.()),
+      );
+    },
+    createShotVideoEdit(ownerId: string, shotId: string, input: ShotVideoEditInput) {
+      const videos = ports.videos?.();
+      if (!videos) throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VIDEO_UNAVAILABLE');
+      if (!ports.media?.())
+        throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_UNAVAILABLE');
+      return runAndWake('dispatch', (current) =>
+        current.shotVideos.create(ownerId, { shotId }, input, videos),
       );
     },
     extractShotFrame(ownerId: string, shotId: string, input: ShotFrameInput) {
@@ -363,7 +412,7 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
       if (result.state === 'unknown') wake('export');
       return result;
     },
-    editShotImage(ownerId: string, shotId: string, input: CandidateEditInput) {
+    editShotImage(ownerId: string, shotId: string, input: ShotImageEditInput) {
       if (input.mode === 'model' && ports.images?.() === undefined)
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
       const edit = (current: DramaStore) => current.shotMedia.editImage(ownerId, shotId, input);

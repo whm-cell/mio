@@ -66,6 +66,7 @@ function view(row: ExportRow) {
     projectId: row.projectId,
     episodeId: row.episodeId,
     source: row.source,
+    format: row.snapshot.format ?? 'directory',
     compositionId: row.compositionId,
     requestId: row.requestId,
     state: row.state,
@@ -253,10 +254,14 @@ async function buildArchive(
       checkBuildDeadline(signal);
       return assets === null
         ? null
-        : buildJianyingExport(exportDraft(row.snapshot, assets), assets, objects, signal, {
-            id: row.id,
-            createdAt: row.createdAt,
-          });
+        : buildJianyingExport(
+            exportDraft(row.snapshot, assets),
+            assets,
+            objects,
+            signal,
+            { id: row.id, createdAt: row.createdAt },
+            row.snapshot.format,
+          );
     }, signal);
   } catch (error) {
     checkBuildDeadline(signal);
@@ -351,15 +356,9 @@ export class JianyingExports {
       const scope = `jianying-export:${episodeId}`;
       const id = await db.replay(client, ownerId, scope, input.requestId, input, async () => {
         const { compositionId } = input;
-        const { projectId, snapshot } =
+        const { projectId, snapshot: source } =
           compositionId === undefined
-            ? await storyboardExportSource(
-                client,
-                this.boards,
-                ownerId,
-                episodeId,
-                input.baseRevision,
-              )
+            ? await storyboardExportSource(client, this.boards, ownerId, episodeId, input)
             : await compositionExportSource(
                 client,
                 this.compositions,
@@ -368,6 +367,10 @@ export class JianyingExports {
                 compositionId,
                 input.baseRevision,
               );
+        const snapshot: ExportSnapshot = {
+          ...source,
+          ...(input.format ? { format: input.format } : {}),
+        };
         const itemCount =
           snapshot.source === 'composition'
             ? snapshot.draft.items.length
@@ -375,10 +378,11 @@ export class JianyingExports {
                 (count, shot) =>
                   count +
                   shot.audioClips.length +
-                  (shot.finalVideoAssetId !== null || shot.finalImageAssetId !== null ? 1 : 0),
+                  (shot.finalVideoAssetId !== null || shot.finalImageAssetId !== null ? 1 : 0) +
+                  (shot.text?.dialogue ? 1 : 0),
                 0,
               );
-        checkJianyingInputBudget(snapshot.draft.name, snapshot.assets, itemCount);
+        checkJianyingInputBudget(snapshot.draft.name, snapshot.assets, itemCount, snapshot.format);
         const row = (
           await client.query<ExportRow>(
             `INSERT INTO mio_drama_exports(id,owner_id,project_id,episode_id,source,composition_id,

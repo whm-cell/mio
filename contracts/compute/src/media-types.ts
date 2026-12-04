@@ -30,6 +30,9 @@ export interface SubtitleStyle {
   outline?: number;
   alignment?: 'bottom' | 'middle' | 'top';
   margin?: number;
+  positionX?: number;
+  positionY?: number;
+  textAlign?: 'left' | 'center' | 'right';
 }
 export interface TimelineTrack {
   kind: 'video' | 'audio' | 'subtitle';
@@ -45,6 +48,7 @@ export interface TimelineItem {
   startSeconds: number;
   durationSeconds: number;
   sourceStartSeconds?: number;
+  useSourceEnd?: true;
   speed?: number;
   volume?: number;
   muted?: boolean;
@@ -197,6 +201,11 @@ export interface MediaFile extends MediaObject {
 export interface MediaStreamRange {
   start: number;
   end: number;
+}
+
+/** Timeline duration from the selected source in-point through the probed audio end. */
+export function sourceEndDuration(range: MediaStreamRange, sourceStartSeconds = 0, speed = 1) {
+  return (range.end - sourceStartSeconds) / speed;
 }
 
 /** Windows use seconds relative to the container start, including lead-in before a stream starts. */

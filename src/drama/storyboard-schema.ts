@@ -7,9 +7,12 @@ ALTER TABLE mio_drama_script_sources ADD CONSTRAINT mio_drama_source_episode
 CREATE INDEX IF NOT EXISTS mio_drama_source_episode ON mio_drama_script_sources(episode_id) WHERE episode_id IS NOT NULL;
 ALTER TABLE mio_drama_shots ADD COLUMN IF NOT EXISTS image_prompt text NOT NULL DEFAULT '';
 ALTER TABLE mio_drama_shots ADD COLUMN IF NOT EXISTS video_prompt text NOT NULL DEFAULT '';
+ALTER TABLE mio_drama_shots ADD COLUMN IF NOT EXISTS source_row jsonb;
 ALTER TABLE mio_drama_shots ADD COLUMN IF NOT EXISTS director_meta jsonb NOT NULL DEFAULT '{}';
 ALTER TABLE mio_drama_shots ADD COLUMN IF NOT EXISTS creation_form jsonb NOT NULL DEFAULT
-  '{"videoFramePrompt":"","firstFrameAssetId":null,"lastFrameAssetId":null,"references":[]}';
+  '{"videoFramePrompt":null,"firstFrameAssetId":null,"lastFrameAssetId":null,"references":[]}';
+ALTER TABLE mio_drama_shots ALTER COLUMN creation_form SET DEFAULT
+  '{"videoFramePrompt":null,"firstFrameAssetId":null,"lastFrameAssetId":null,"references":[]}';
 ALTER TABLE mio_drama_shots ADD COLUMN IF NOT EXISTS final_image_candidate_id uuid;
 ALTER TABLE mio_drama_shots ADD COLUMN IF NOT EXISTS final_video_candidate_id uuid;
 CREATE UNIQUE INDEX IF NOT EXISTS mio_drama_shots_owner_project ON mio_drama_shots(owner_id,project_id,id);
@@ -57,10 +60,12 @@ CREATE TABLE IF NOT EXISTS mio_drama_shot_audio_clips (
 CREATE INDEX IF NOT EXISTS mio_drama_shot_audio_owner ON mio_drama_shot_audio_clips(owner_id,id);
 CREATE INDEX IF NOT EXISTS mio_drama_shot_audio_asset ON mio_drama_shot_audio_clips(owner_id,asset_id);
 CREATE INDEX IF NOT EXISTS mio_drama_shot_audio_order ON mio_drama_shot_audio_clips(shot_id,dialogue_index,id);
+ALTER TABLE mio_drama_shot_audio_clips ADD COLUMN IF NOT EXISTS speed double precision;
+ALTER TABLE mio_drama_shot_audio_clips ADD COLUMN IF NOT EXISTS dialogue_speed double precision;
 
 ALTER TABLE mio_drama_tasks DROP CONSTRAINT IF EXISTS mio_drama_tasks_action_check;
 ALTER TABLE mio_drama_tasks ADD CONSTRAINT mio_drama_tasks_action_check CHECK(action IN (
-  'script_confirm','script_resplit','episode_regenerate','subject_extract','subject_fields',
+  'script_confirm','script_resplit','episode_regenerate','script_blueprint_refresh','episode_script_generate','subject_extract','subject_fields',
   'subject_image','subject_edit','storyboard_generate','storyboard_rework','shot_image','shot_image_edit','shot_audio',
   'shot_video','shot_frame','shot_video_trim'
 ));

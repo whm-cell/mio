@@ -92,7 +92,11 @@ export async function remuxAudio(
   const duration = parameters.sourceDurationSeconds ?? videoEnd;
   if (duration > videoEnd + 0.000001) throw mediaError('INPUT_INVALID');
   const file: LocalMediaFile = { name: 'remux.mp4', role: 'primary', contentType: 'video/mp4' };
-  // Keep the source video duration; short audio ends naturally and long audio is cut.
+  // A shorter window must cut the decoded frames: stream copy can retain reordered frames past -t.
+  const videoCodec =
+    videoEnd - duration > 0.000001
+      ? ['libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p']
+      : ['copy'];
   await context.run({
     id: 'remux-audio',
     tool: 'ffmpeg',
@@ -110,7 +114,7 @@ export async function remuxAudio(
       '-map',
       '1:a:0',
       '-c:v',
-      'copy',
+      ...videoCodec,
       '-c:a',
       'aac',
       '-t',

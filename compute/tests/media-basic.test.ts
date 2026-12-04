@@ -15,6 +15,7 @@ import { MediaProcessAdapter } from '../src/adapters/media-process.ts';
 import { waveform } from '../src/plans/audio.ts';
 import { executeBasic } from '../src/plans/basic.ts';
 import { probeFile, probeInput } from '../src/plans/probe.ts';
+import { executeTrim } from '../src/plans/trim.ts';
 
 const root = mkdtempSync(join(tmpdir(), 'mio-media-basic-'));
 const journal = new Journal(root, 'basic-operations', true);
@@ -541,6 +542,77 @@ describe('real FFmpeg media plans through production process/file adapters', () 
       code: 'INPUT_INVALID',
     });
   });
+  it('cuts a fractional video window at decoded frames and retains audible source audio in the tail', async () => {
+    const generated = join(root, 'generated-8s.mp4');
+    const original = join(root, 'original-7.75s.mp4');
+    ffmpeg([
+      '-f',
+      'lavfi',
+      '-i',
+      'testsrc2=size=180x320:rate=24:duration=8',
+      '-c:v',
+      'libx264',
+      '-bf',
+      '2',
+      '-an',
+      generated,
+    ]);
+    ffmpeg([
+      '-f',
+      'lavfi',
+      '-i',
+      'testsrc2=size=180x320:rate=24:duration=7.75',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=880:sample_rate=48000:duration=7.75',
+      '-c:v',
+      'libx264',
+      '-c:a',
+      'aac',
+      original,
+    ]);
+    const remux = setup('audio.remux', { sourceDurationSeconds: 7.75 }, [generated, original]);
+    const remuxResult = await executeBasic(remux.command, remux.context);
+    const name = remuxResult.files[0]!.name;
+    expect(await probeFile(name, 'check-fractional-remux', remux.context)).toMatchObject({
+      width: 180,
+      height: 320,
+      durationSeconds: 7.75,
+      hasAudio: true,
+    });
+    const tail = execFileSync('ffmpeg', [
+      '-v',
+      'error',
+      '-ss',
+      '7.5',
+      '-i',
+      remux.files.path(name),
+      '-map',
+      '0:a:0',
+      '-t',
+      '0.2',
+      '-f',
+      's16le',
+      '-',
+    ]);
+    expect(tail.length).toBe(19_200);
+    expect(tail.some((byte) => byte !== 0)).toBe(true);
+
+    const silent = setup('video.trim', { startSeconds: 0, endSeconds: 7.75 }, [generated]);
+    const trimmed = await executeTrim(
+      silent.command as Extract<MediaCommand, { operation: 'video.trim' }>,
+      silent.context,
+    );
+    expect(
+      await probeFile(trimmed.files[0]!.name, 'check-fractional-trim', silent.context),
+    ).toMatchObject({
+      width: 180,
+      height: 320,
+      durationSeconds: 7.75,
+      hasAudio: false,
+    });
+  }, 15000);
   it.each([videoWithLongAudio, videoWithoutStreamDuration])(
     'cuts the remux audio at the actual primary video end in %s',
     async (source) => {

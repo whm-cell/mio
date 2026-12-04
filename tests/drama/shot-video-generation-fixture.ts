@@ -37,6 +37,7 @@ export async function nativeShotVideoFixture(
     modelId?: string;
     outputCount?: number;
     owner?: Fixture['owner'];
+    durationOptions?: readonly number[];
   } = {},
 ) {
   const rawModelId = options.modelId ?? SEEDANCE_ARK_V2_MODEL_IDS[0];
@@ -68,10 +69,19 @@ export async function nativeShotVideoFixture(
     cleanup.push(() => providers.close());
     await providers.save(actor, 0, 'synthetic-video-fixture-key');
     await providers.discover(actor);
-    await providers.importRoutes([
-      ...legacyVideoRouteEntries([rawModelId]),
-      makeAudioRouteFixture(audioModelId),
-    ]);
+    const { durationOptions } = options;
+    const routes = legacyVideoRouteEntries([rawModelId]).map((route) =>
+      durationOptions
+        ? {
+            ...route,
+            paramSpec: {
+              ...route.paramSpec,
+              parameters: { ...route.paramSpec.parameters, durations: durationOptions },
+            },
+          }
+        : route,
+    );
+    await providers.importRoutes([...routes, makeAudioRouteFixture(audioModelId)]);
     const modelRef = (await providers.catalog(actor, 'video')).items.find(
       (item) => item.modelId === rawModelId,
     )!.modelRef;
@@ -200,7 +210,7 @@ export async function nativeShotVideoFixture(
     const runNative = createVideoRunner(
       executor,
       () => providers,
-      async (_row, _url, index) => {
+      async (row, _url, index) => {
         if (failedOutputs.has(index)) throw new Error('VIDEO_STORAGE_UNAVAILABLE');
         const assetId = randomUUID();
         const key = `mio/derived/video/${assetId}.mp4`;
@@ -218,7 +228,9 @@ export async function nativeShotVideoFixture(
           contentType: 'video/mp4',
           width: 16,
           height: 16,
-          durationMs: 4000,
+          durationMs: options.durationOptions
+            ? (row.command.request.parameters.durationSeconds ?? 4) * 1000
+            : 4000,
           hasAudio: happyhorse,
         };
       },

@@ -1071,13 +1071,13 @@ D3 文本 action 为 subject_extract/subject_fields。新批量任务使用 `dra
 
 图片 model 默认使用 edit，可传 `parameters.maskAssetId` 引用本人 PNG 蒙版。扩图时另传 `operation: "outpaint"` 与 `parameters.geometry={left,top,right,bottom}`，单位为像素，各边为非负整数，至少一边大于 0。原图固定为本镜头 `candidateId` 所指图片。原生图片任务按所选模型校验操作、几何和蒙版能力。
 
-视频 `subtitle_remove` 与 `upscale` 提供 `modelRef,expectedCapabilitiesVersion`，candidateId 为本镜视频候选，baseRevision 为本镜修订。去字幕输出 1080p，可传 `region:{x,y,width,height}`。各值为 0 至 1，宽高必须为正，框须完整位于画面内，供应商优先处理框内区域。超清传 `resolution:'1080p'|'4k'`。去字幕和 1080p 使用声明该档与 `audio_setting=origin` 的 HappyHorse `video_edit`，沿原片比例及时长。4K 需所选 Seedance `video_ref` 路由明确声明该档，参考原片比例及允许的时长档位。源视频实际画面时长分别须为 3–15 秒和 2–15 秒。
+视频 `subtitle_remove` 与 `upscale` 提供 `modelRef,expectedCapabilitiesVersion`，candidateId 为本镜视频候选，baseRevision 为本镜修订。去字幕输出 1080p，可传 `region:{x,y,width,height}`。各值为 0 至 1，宽高必须为正，框须完整位于画面内，供应商优先处理框内区域。超清传 `resolution:'1080p'|'4k'`。去字幕和 1080p 使用声明该档与 `audio_setting=origin` 的 HappyHorse `video_edit`，沿原片比例及时长。4K 需所选 Seedance `video_ref` 路由明确声明该档，参考原片比例并使用能覆盖原片画面时长的最小合法档。可用档均短于原片时在源片探测阶段拒绝。源视频实际画面时长分别须为 3–15 秒和 2–15 秒。
 
 成功：uploaded 返回 201 候选，model、trim、去字幕与超清返回 202 Task。裁剪 action 为 `shot_video_trim`，成功 output 为 `{assetId,candidateId}`。去字幕与超清 action 为 `shot_video`，同既有分镜视频任务从项目任务 GET 读取，成功的 `output[0].candidateIds` 为本镜新候选。
 
-错误：400 BODY_INVALID、404 CANDIDATE_NOT_FOUND/ASSET_NOT_FOUND、409 REVISION_CONFLICT/SHOT_VIDEO_EDIT_ROUTE_UNSUPPORTED/VIDEO_CAPABILITIES_STALE、503 IMAGE_UNAVAILABLE/COMPUTE_UNAVAILABLE/VIDEO_UNAVAILABLE。源片探测与实际时长错误在已受理任务中返回 `SHOT_VIDEO_EDIT_SOURCE_INVALID` 或 `SHOT_VIDEO_EDIT_DURATION_UNSUPPORTED`，探测通过后才向视频供应商提交。回封或截短失败记录 `SHOT_VIDEO_EDIT_MEDIA_FAILED`，回执待确认返回 `unknown` 和 `SHOT_VIDEO_EDIT_MEDIA_UNKNOWN`，并观察原任务。
+错误：400 BODY_INVALID、404 CANDIDATE_NOT_FOUND/ASSET_NOT_FOUND、409 REVISION_CONFLICT/SHOT_VIDEO_EDIT_ROUTE_UNSUPPORTED/VIDEO_CAPABILITIES_STALE、503 IMAGE_UNAVAILABLE/COMPUTE_UNAVAILABLE/VIDEO_UNAVAILABLE。源片探测与实际时长错误在已受理任务中返回 `SHOT_VIDEO_EDIT_SOURCE_INVALID` 或 `SHOT_VIDEO_EDIT_DURATION_UNSUPPORTED`，探测通过后才向视频供应商提交。用于回封或裁短的生成结果不完整时记录 `SHOT_VIDEO_EDIT_OUTPUT_INVALID`。回封或截短失败记录 `SHOT_VIDEO_EDIT_MEDIA_FAILED`，回执待确认返回 `unknown` 和 `SHOT_VIDEO_EDIT_MEDIA_UNKNOWN`，并观察原任务。
 
-副作用：编辑结果成为新的候选，保留原候选及定稿。4K 编辑调用现有媒体服务为有声源片回封原声，按必要的时长上限生成最终文件。只在镜头上下文登记最终可用文件的编辑历史，displayPrompt 为 null。重复 requestId 复用同一任务，供应商回执未知时查询原请求，继续使用原任务身份。
+副作用：编辑结果成为新的候选，保留原候选及定稿。4K 编辑调用现有媒体服务为有声源片回封原声，生成档比原片长时裁回原片画面时长。只在镜头上下文登记最终可用文件的编辑历史，displayPrompt 为 null。重复 requestId 复用同一任务，供应商回执未知时查询原请求，继续使用原任务身份。
 
 ## GET /api/v1/drama-shots/{shotId}/generation-history
 

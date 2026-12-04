@@ -16,7 +16,7 @@ import type {
   ShotMediaScope,
   ShotMediaTaskRow,
 } from './shot-media-contracts.ts';
-import type { ShotDialogue, ShotRow } from './storyboard-contracts.ts';
+import type { ShotAudioClipRow, ShotDialogue, ShotRow } from './storyboard-contracts.ts';
 import type { StoryboardStore } from './storyboard-store.ts';
 import type { SubjectKind } from './subject-contracts.ts';
 
@@ -111,6 +111,75 @@ export function resolveMediaSpeaker(subjects: readonly MediaSubject[]) {
   }
   return ({ speaker, subjectId }: Pick<ShotDialogue, 'speaker' | 'subjectId'>) =>
     subjectId === undefined ? spokenBy.get(speaker.toLowerCase()) : characters.get(subjectId);
+}
+
+export type MediaDialogue = Pick<ShotDialogue, 'speaker' | 'text' | 'emotion' | 'speed'> & {
+  readonly index: number;
+  readonly voiceRef: string | null;
+};
+
+interface SpeechReference extends Pick<ShotAudioClipRow, 'assetId' | 'durationMs'> {
+  readonly shotId: string;
+  readonly index: number;
+}
+
+export function shotMediaDialogues(
+  shots: readonly ShotRow[],
+  project: ProjectRow,
+  subjects: readonly MediaSubject[],
+): ReadonlyMap<string, readonly MediaDialogue[]> {
+  const speakerFor = resolveMediaSpeaker(subjects);
+  return new Map(
+    shots.map((shot) => [
+      shot.id,
+      shot.dialogues.map((dialogue, index) => {
+        const narration = dialogue.speaker === '旁白';
+        const subject = narration ? undefined : speakerFor(dialogue);
+        return {
+          ...dialogue,
+          index,
+          speaker: subject?.name ?? dialogue.speaker,
+          text: dialogue.text,
+          voiceRef:
+            dialogue.voiceRef ??
+            (narration ? project.narratorVoiceRef : (subject?.voiceRef ?? null)),
+        };
+      }),
+    ]),
+  );
+}
+
+/** Only the latest clip for the same line text and bound voice represents the current dialogue. */
+export async function latestShotSpeechClips(
+  client: PoolClient,
+  project: ProjectRow,
+  dialogueByShot: ReadonlyMap<string, readonly MediaDialogue[]>,
+) {
+  const desired = Array.from(dialogueByShot).flatMap(([shotId, dialogues]) =>
+    dialogues
+      .filter(({ voiceRef }) => voiceRef !== null)
+      .map(({ index, text, voiceRef, speed }) => ({ shotId, index, text, voiceRef, speed })),
+  );
+  if (desired.length === 0) return new Map<string, Map<number, SpeechReference>>();
+  const clips = await client.query<SpeechReference>(
+    `SELECT DISTINCT ON (clip.shot_id,clip.dialogue_index) clip.shot_id AS "shotId",
+      clip.dialogue_index AS index,clip.asset_id AS "assetId",clip.duration_ms AS "durationMs"
+     FROM jsonb_to_recordset($3::jsonb) AS d("shotId" uuid,index integer,text text,"voiceRef" uuid,speed double precision)
+     JOIN mio_drama_shot_audio_clips clip ON clip.shot_id=d."shotId" AND clip.dialogue_index=d.index
+       AND clip.transcript=d.text AND clip.voice_ref=d."voiceRef"
+       AND clip.dialogue_speed IS NOT DISTINCT FROM d.speed
+       AND (d.speed IS NULL OR clip.speed=d.speed)
+     LEFT JOIN mio_drama_tasks t ON t.id=clip.task_id AND t.owner_id=clip.owner_id
+     WHERE clip.owner_id=$1 AND clip.project_id=$2
+     ORDER BY clip.shot_id,clip.dialogue_index,t.created_at DESC NULLS LAST,clip.id DESC`,
+    [project.ownerId, project.id, JSON.stringify(desired)],
+  );
+  return new Map(
+    Array.from(
+      Map.groupBy(clips.rows, (clip) => clip.shotId),
+      ([shotId, rows]) => [shotId, new Map(rows.map((row) => [row.index, row]))],
+    ),
+  );
 }
 
 const subjectLabels = { character: '角色', scene: '场景', prop: '道具' } as const;

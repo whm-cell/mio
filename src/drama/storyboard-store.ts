@@ -159,7 +159,7 @@ export class StoryboardStore {
     });
   }
 
-  async shotViews(client: Query, shots: readonly ShotRow[]) {
+  async shotsWithFinalAssets(client: Query, shots: readonly ShotRow[]) {
     if (shots.length === 0) return [];
     const finals = shots.flatMap(({ finalImageCandidateId, finalVideoCandidateId }) =>
       [finalImageCandidateId, finalVideoCandidateId].filter((id) => id !== null),
@@ -171,6 +171,16 @@ export class StoryboardStore {
       )
     ).rows;
     const assets = new Map(candidates.map(({ id, assetId }) => [id, assetId]));
+    return shots.map((shot) => ({
+      ...shot,
+      finalImageAssetId: assets.get(shot.finalImageCandidateId ?? '') ?? null,
+      finalVideoAssetId: assets.get(shot.finalVideoCandidateId ?? '') ?? null,
+    }));
+  }
+
+  async shotViews(client: Query, shots: readonly ShotRow[]) {
+    if (shots.length === 0) return [];
+    const finals = await this.shotsWithFinalAssets(client, shots);
     const clips = (
       await client.query<ShotAudioClipRow>(
         `SELECT ${shotAudioColumns} FROM mio_drama_shot_audio_clips clip
@@ -181,10 +191,8 @@ export class StoryboardStore {
       )
     ).rows;
     const audio = Map.groupBy(clips, (clip) => clip.shotId);
-    return shots.map((shot) => ({
+    return finals.map((shot) => ({
       ...shot,
-      finalImageAssetId: assets.get(shot.finalImageCandidateId ?? '') ?? null,
-      finalVideoAssetId: assets.get(shot.finalVideoCandidateId ?? '') ?? null,
       audioClips: audio.get(shot.id) ?? [],
     }));
   }

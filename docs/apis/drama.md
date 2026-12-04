@@ -761,7 +761,15 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 ## GET /api/v1/drama-episodes/{episodeId}/storyboard/versions/{setId}
 
-分集所属项目所有者可读取指定保留版本，归档后也可读取。成功返回 200 `{set,shots}`，使用与当前分镜相同的 `ShotView` 和镜头顺序。媒体仍通过已有项目上下文签发。其它所有者、不属于本分集或不存在的版本返回 404 `STORYBOARD_VERSION_NOT_FOUND`。读取及媒体签发均无分镜更新或生成副作用。
+身份：分集所属项目所有者，归档可读。
+
+输入：分集 ID 与保留的版本 ID，无查询参数。
+
+成功：200 `{set,shots}`，使用与当前分镜相同的 `ShotView` 和镜头顺序。媒体仍通过已有项目上下文签发。
+
+错误：其它所有者、不属于本分集或不存在的版本返回 404 `STORYBOARD_VERSION_NOT_FOUND`。
+
+副作用：只读，无分镜更新或生成。
 
 ## POST /api/v1/drama-episodes/{episodeId}/storyboard/versions/{setId}/restore
 
@@ -1212,9 +1220,9 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 身份：活动项目与分集所有者。
 
-输入：`{requestId,compositionId?,baseRevision?}`。工程须在本分集，若传 revision 则必须匹配所选草稿或当前分镜版本。省略工程时按当前镜头顺序优先使用定稿视频、其次定稿图，再添加各镜保存的配音。单有配音也能导出。直出的视频段取镜头配置与实际占用时长的较短值。
+输入：`{requestId,compositionId?,baseRevision?,format?:'jypack'}`。工程须在本分集，若传 revision 则必须匹配所选草稿或当前分镜版本。指定工程时按保存的时间线、素材和字幕导出。省略工程时按当前镜头顺序优先使用定稿视频、其次定稿图，每句只采用与当前原文、有效音色和语速匹配的最新配音。单有配音也能导出。直出的视频段取镜头配置与实际占用时长的较短值。
 
-成功：202 导出记录，结构同导出 GET。私有 ZIP 面向剪映专业版 11.4.0，`version=360000`、`new_version="114.0.0"`。最多 128 MiB、两个 JSON 总计最多 2 MiB、最多 4,096 项，内含 `draft_content.json`、`draft_meta_info.json` 和实际引用的唯一原件。
+成功：202 导出记录，结构同导出 GET。省略 format 时为既有目录 ZIP，含 `draft_content.json`、`draft_meta_info.json` 和 `Resources/`，沿用 `version=360000`、`new_version="114.0.0"`。`format:'jypack'` 使用旧端原生布局和版本，外 ZIP 内含 `.jypack`、`字幕.srt`、`分镜清单.csv`、`导入说明.txt`。内层原生包带相同内容的 `draft_content.json` 和 `draft_info.json`、元信息、`draft_settings`、`Timelines/` 以及相对路径 `materials/` 的实际原件。分镜直出以实际片段占用为字幕时间，清单保留原镜号和画面。编辑工程的 SRT 来自可见字幕轨。外包最多 128 MiB，两个主 JSON 合计最多 2 MiB，时间线最多 4,096 项。
 
 错误：无实际媒体为 409 `JIANYING_MEDIA_REQUIRED`，声明的大小下界超过容量会在探测原件前返回 413 `JIANYING_EXPORT_TOO_LARGE`。工程超出原件源窗口会终止为 `JIANYING_SOURCE_WINDOW_INVALID`，无法验证媒体或所需音轨为 `JIANYING_ASSET_UNAVAILABLE`。
 
@@ -1226,8 +1234,8 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 输入：分集 ID 与导出 ID，无查询参数。
 
-成功：200 `{id,projectId,episodeId,source,compositionId,requestId,state,assetId,filename,errorCode,createdAt,completedAt}`。source 为 `storyboard | composition`，state 为 `pending | running | succeeded | failed | conflicted | unknown`。成功后可通过 `POST /api/v1/assets/resolve` 携带 `{dramaProjectId,assetIds:[assetId]}` 获取 `assets[0].downloadUrl`。
+成功：200 `{id,projectId,episodeId,source,format,compositionId,requestId,state,assetId,filename,errorCode,createdAt,completedAt}`。source 为 `storyboard | composition`，format 为 `directory | jypack`，state 为 `pending | running | succeeded | failed | conflicted | unknown`。成功后可通过 `POST /api/v1/assets/resolve` 携带 `{dramaProjectId,assetIds:[assetId]}` 获取 `assets[0].downloadUrl`。
 
 错误：其它项目、分集、owner 或已删除任务返回 404 `JIANYING_EXPORT_NOT_FOUND`。
 
-副作用：查询 `unknown` 时异步观察已发出任务的原件探测状态或同一对象回执。本机未安装剪映专业版 11.4.0 客户端，实际导入待前端联调人工验收。
+副作用：查询 `unknown` 时异步观察已发出任务的原件探测状态或同一对象回执。原生包的剪映客户端导入沿桌面验收确认。

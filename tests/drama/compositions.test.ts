@@ -1,15 +1,21 @@
+import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { MEDIA_PROFILE, MEDIA_VERSION, mediaObjectPrefix } from '@mio/compute-contracts';
 import type { MediaCommand, MediaManifest, MediaProbe } from '@mio/compute-contracts';
 import sharp from 'sharp';
-import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, expect, it, onTestFinished, vi } from 'vitest';
 import type { CompositionFields } from '../../src/drama/composition-contracts.ts';
 import type { EpisodeRow, ProjectRow, WorkspaceRow } from '../../src/drama/contracts.ts';
 import type { TaskRow } from '../../src/drama/script-contracts.ts';
 import { protocolResponse } from '../onelink/fixture.ts';
+import { writeVideoProbeFixture } from '../support/video-probe-fixtures.ts';
 import { openZip } from '../../src/drama/imports/zip.ts';
 import type { ShotCandidateRow, ShotRow } from '../../src/drama/storyboard-contracts.ts';
 import { transaction } from '../../src/generations/transaction.ts';
+import { syncShotAudio } from '../../src/drama/shot-media.ts';
 import { dramaFixture } from './fixture.ts';
 import { episodeOutlines, queueEpisodeBodies, scriptBlueprint } from './script-plan-fixture.ts';
 
@@ -38,6 +44,7 @@ type Export = {
   id: string;
   state: string;
   source: string;
+  format: 'directory' | 'jypack';
   assetId: string | null;
   filename: string | null;
   errorCode: string | null;
@@ -295,6 +302,58 @@ const silentVideo: MediaProbe = {
   fps: 30,
   sourceRanges: { video: { start: 0, end: 4 }, audio: null },
 };
+
+function inspectPlayableOriginal(path: string): MediaProbe {
+  const parsed = JSON.parse(
+    execFileSync(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-show_entries',
+        'format=duration,format_name:stream=codec_type,codec_name,start_time,duration,width,height,sample_rate,channels',
+        '-of',
+        'json',
+        path,
+      ],
+      { encoding: 'utf8' },
+    ),
+  ) as {
+    format: { duration: string; format_name: string };
+    streams: {
+      codec_type: string;
+      codec_name: string;
+      start_time?: string;
+      duration: string;
+      width?: number;
+      height?: number;
+      sample_rate?: string;
+      channels?: number;
+    }[];
+  };
+  const video = parsed.streams.find(({ codec_type }) => codec_type === 'video');
+  const audio = parsed.streams.find(({ codec_type }) => codec_type === 'audio');
+  function range(stream: typeof video) {
+    if (stream === undefined) return null;
+    const start = Number(stream.start_time ?? 0);
+    return { start, end: start + Number(stream.duration) };
+  }
+  return {
+    ...silentVideo,
+    durationSeconds: Number(parsed.format.duration),
+    format: parsed.format.format_name,
+    hasVideo: video !== undefined,
+    hasAudio: audio !== undefined,
+    width: video?.width ?? null,
+    height: video?.height ?? null,
+    videoCodec: video?.codec_name ?? null,
+    audioCodec: audio?.codec_name ?? null,
+    sampleRate: audio?.sample_rate === undefined ? null : Number(audio.sample_rate),
+    channels: audio?.channels ?? null,
+    fps: video === undefined ? null : 24,
+    sourceRanges: { video: range(video), audio: range(audio) },
+  };
+}
 
 async function probeFor(assetId: string, offset = 0) {
   return vi.waitFor(
@@ -707,6 +766,251 @@ it('exports exact direct and composition original bytes, preserving auto portrai
     ).rows,
   ).toEqual([first.assetId, second.assetId].sort().map((asset_id) => ({ asset_id })));
 });
+
+it('exports playable native Jianying archives from the storyboard and a saved editing timeline', async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'mio-jianying-native-'));
+  onTestFinished(() => rm(scratch, { recursive: true, force: true }));
+  const videoPath = writeVideoProbeFixture(scratch, 'mp4');
+  function speechFile(name: string, frequency: number) {
+    const path = join(scratch, name);
+    execFileSync('ffmpeg', [
+      '-nostdin',
+      '-v',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      `sine=frequency=${frequency}:sample_rate=16000:duration=0.75`,
+      '-c:a',
+      'pcm_s16le',
+      path,
+    ]);
+    return path;
+  }
+  const latestPath = speechFile('current.wav', 600);
+  const oldPath = speechFile('older.wav', 420);
+  const [videoBytes, latestBytes, oldBytes] = await Promise.all(
+    [videoPath, latestPath, oldPath].map((path) => readFile(path)),
+  );
+  const { project, episode } = await scene();
+  const voiceRef = await f.voice();
+  await json(
+    await api(
+      projectPath(project.id),
+      { baseRevision: project.revision, narratorVoiceRef: voiceRef },
+      'PATCH',
+    ),
+  );
+  const first = await shot(episode.id);
+  const line = '向前走，别回头。';
+  const spoken = await json<ShotRow>(
+    await api(
+      `/drama-shots/${first.id}`,
+      {
+        ...request(),
+        baseRevision: first.revision,
+        dialogues: [{ speaker: '旁白', text: line, speed: 1.2 }],
+      },
+      'PATCH',
+    ),
+  );
+  const video = await f.uploadOriginal('实测镜头.mp4', 'video/mp4', videoBytes!);
+  await settleAutoDerivative(video);
+  await final(spoken, video, 'video');
+  const latest = await f.uploadOriginal('新配音.wav', 'audio/wav', latestBytes!);
+  const old = await f.uploadOriginal('旧配音.wav', 'audio/wav', oldBytes!);
+  const owner = f.owner.userId;
+  await f.dramaStore.storyboards.db.write(owner, async (client) => {
+    const inputs = [
+      {
+        assetId: old,
+        text: line,
+        voiceRef,
+        speed: 1.2,
+        dialogueSpeed: 1.2,
+        time: '2026-06-01T00:00:00Z',
+      },
+      {
+        assetId: latest,
+        text: line,
+        voiceRef,
+        speed: 1.2,
+        dialogueSpeed: 1.2,
+        time: '2026-06-01T00:00:01Z',
+      },
+      {
+        assetId: old,
+        text: '旧台词。',
+        voiceRef,
+        speed: 1.2,
+        dialogueSpeed: 1.2,
+        time: '2026-06-01T00:00:02Z',
+      },
+      {
+        assetId: old,
+        text: line,
+        voiceRef: randomUUID(),
+        speed: 1.2,
+        dialogueSpeed: 1.2,
+        time: '2026-06-01T00:00:03Z',
+      },
+      {
+        assetId: old,
+        text: line,
+        voiceRef,
+        speed: 0.8,
+        dialogueSpeed: 1.2,
+        time: '2026-06-01T00:00:04Z',
+      },
+    ];
+    for (const clip of inputs) {
+      const taskId = randomUUID();
+      await client.query(
+        `INSERT INTO mio_drama_tasks(id,owner_id,project_id,request_id,base_revision,action,item_id,state,
+          model_ref,template_version,snapshot,credential_snapshot,input,created_at)
+         VALUES($1,$2,$3,$1,1,'shot_audio',$4,'succeeded','fixture','drama.shot_audio@v1','{}','{}','{}',$5)`,
+        [taskId, owner, project.id, first.id, clip.time],
+      );
+      await client.query(
+        `INSERT INTO mio_drama_shot_audio_clips(owner_id,project_id,shot_id,asset_id,task_id,
+          output_index,dialogue_index,voice_ref,transcript,duration_ms,speed,dialogue_speed)
+         VALUES($1,$2,$3,$4,$5,0,0,$6,$7,600,$8,$9)`,
+        [
+          owner,
+          project.id,
+          first.id,
+          clip.assetId,
+          taskId,
+          clip.voiceRef,
+          clip.text,
+          clip.speed,
+          clip.dialogueSpeed,
+        ],
+      );
+    }
+    await syncShotAudio(client, owner, spoken);
+  });
+
+  const directInput = { ...request(), format: 'jypack' };
+  const admitted = await json<Export>(await api(exportPath(episode.id), directInput), 202);
+  expect(admitted).toMatchObject({ source: 'storyboard', format: 'jypack' });
+  const mediaSources = [
+    { id: video, path: videoPath, bytes: videoBytes! },
+    { id: latest, path: latestPath, bytes: latestBytes! },
+    { id: old, path: oldPath, bytes: oldBytes! },
+  ] as const;
+  for (const { id, path } of mediaSources.slice(0, 2)) {
+    await publishMedia(await probeFor(id), inspectPlayableOriginal(path));
+  }
+  const direct = await observe(episode.id, admitted.id);
+  expect(await json(await api(exportPath(episode.id), directInput), 202)).toEqual(direct);
+  expect(await resolve(project.id, direct.assetId!)).toMatchObject({
+    available: true,
+    downloadUrl: expect.stringContaining(direct.assetId!),
+  });
+  expect(await resolve(project.id, direct.assetId!, f.other.cookie)).toMatchObject({
+    available: false,
+  });
+
+  await start(project.id, episode.id);
+  const draft = await save(await composition(episode.id), {
+    timeline: [
+      { kind: 'video', assetId: video, track: 0, startSeconds: 0, durationSeconds: 1.25 },
+      { kind: 'audio', assetId: old, track: 0, startSeconds: 0.25, durationSeconds: 0.5 },
+      {
+        kind: 'subtitle',
+        track: 0,
+        startSeconds: 0.25,
+        durationSeconds: 0.75,
+        text: '编辑工程保留的字幕。',
+      },
+    ],
+  });
+  const requested = await json<Export>(
+    await api(exportPath(episode.id), {
+      ...request(),
+      format: 'jypack',
+      compositionId: draft.id,
+      baseRevision: draft.revision,
+    }),
+    202,
+  );
+  await publishMedia(await probeFor(old), inspectPlayableOriginal(oldPath));
+  const saved = await observe(episode.id, requested.id);
+  expect(saved).toMatchObject({ source: 'composition', format: 'jypack' });
+  expect(await resolve(project.id, saved.assetId!)).toMatchObject({
+    available: true,
+    downloadUrl: expect.stringContaining(saved.assetId!),
+  });
+
+  const evidence = process.env.MIO_JIANYING_FIXTURE_OUTPUT;
+  if (evidence) await mkdir(evidence, { recursive: true });
+  for (const { output, voice, excluded, caption, audioStart } of [
+    { output: direct, voice: latest, excluded: old, caption: line, audioStart: 0 },
+    {
+      output: saved,
+      voice: old,
+      excluded: latest,
+      caption: '编辑工程保留的字幕。',
+      audioStart: 250_000,
+    },
+  ]) {
+    const bytes = f.stored.get(`mio/raw/${output.assetId}/${output.assetId}`)!.bytes;
+    const outer = openZip(bytes);
+    const root = output.filename!.slice(0, -4);
+    const nativeBytes = outer.read(`${root}/${root.replace(/_剪映工程包$/u, '')}.jypack`);
+    const inner = openZip(nativeBytes);
+    const content = inner.read('draft_content.json');
+    expect(inner.read('draft_info.json')).toEqual(content);
+    expect(inner.read('draft_settings').toString()).toContain('draft_create_time=');
+    const registry = JSON.parse(inner.read('Timelines/project.json').toString()) as {
+      main_timeline_id: string;
+    };
+    expect(inner.read(`Timelines/${registry.main_timeline_id}/draft_info.json`)).toEqual(content);
+    expect(inner.read(`Timelines/${registry.main_timeline_id}/draft_content.json`)).toEqual(
+      content,
+    );
+    expect(JSON.parse(inner.read('draft_meta_info.json').toString())).toMatchObject({
+      tm_duration: 1_250_000,
+    });
+    expect(JSON.parse(content.toString())).toMatchObject({
+      new_version: '185.0.0',
+      duration: 1_250_000,
+      materials: {
+        videos: [{ path: `materials/${video}.mp4`, has_audio: true }],
+        audios: [{ path: `materials/${voice}.wav` }],
+        texts: [expect.objectContaining({ base_content: expect.stringContaining(caption) })],
+      },
+      tracks: [
+        { type: 'video', segments: [{ target_timerange: { start: 0, duration: 1_250_000 } }] },
+        {
+          type: 'audio',
+          segments: [
+            {
+              target_timerange: {
+                start: audioStart,
+                duration: output.source === 'storyboard' ? 600_000 : 500_000,
+              },
+            },
+          ],
+        },
+        { type: 'text', segments: [{ target_timerange: { start: audioStart } }] },
+      ],
+    });
+    expect(inner.read(`materials/${video}.mp4`)).toEqual(videoBytes);
+    expect(inner.read(`materials/${voice}.wav`)).toEqual(
+      mediaSources.find(({ id }) => id === voice)!.bytes,
+    );
+    expect(() => inner.read(`materials/${excluded}.wav`)).toThrow();
+    expect(outer.read(`${root}/字幕.srt`).toString()).toContain(caption);
+    expect(outer.read(`${root}/分镜清单.csv`).toString()).toContain(`materials/${video}.mp4`);
+    expect(outer.read(`${root}/导入说明.txt`).toString()).toContain('导入草稿');
+    if (evidence) {
+      await writeFile(join(evidence, `${output.source}.zip`), bytes);
+      await writeFile(join(evidence, `${output.source}.jypack`), nativeBytes);
+    }
+  }
+}, 30_000);
 
 it('reuses a verified probe for a 4-second silent final video on a 15-second shot and fails a composition source window beyond EOF', async () => {
   const { project, episode } = await scene();

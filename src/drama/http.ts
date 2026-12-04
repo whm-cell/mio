@@ -1283,11 +1283,12 @@ function copyComposition(body: Record<string, unknown>): CompositionCopy {
 }
 
 function jianyingExport(body: Record<string, unknown>): JianyingExportInput {
-  keys(body, ['requestId', 'compositionId', 'baseRevision']);
+  keys(body, ['requestId', 'compositionId', 'baseRevision', 'format']);
   return {
     requestId: uuid(body.requestId),
     ...(body.compositionId === undefined ? {} : { compositionId: uuid(body.compositionId) }),
     ...(body.baseRevision === undefined ? {} : { baseRevision: revision(body.baseRevision) }),
+    ...(body.format === undefined ? {} : { format: choice(body.format, ['jypack'] as const) }),
   };
 }
 

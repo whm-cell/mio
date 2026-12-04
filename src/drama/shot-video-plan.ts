@@ -5,8 +5,12 @@ import type { VideoBusinessCreateRequest } from '../generations/video/business.t
 import { DramaError } from './contracts.ts';
 import type { ProjectRow } from './contracts.ts';
 import type { StyleSnapshot } from './database.ts';
-import { projectMediaSubjects, resolveMediaSpeaker } from './shot-media-plan.ts';
-import type { MediaSubject } from './shot-media-plan.ts';
+import {
+  latestShotSpeechClips,
+  projectMediaSubjects,
+  shotMediaDialogues,
+} from './shot-media-plan.ts';
+import type { MediaDialogue, MediaSubject } from './shot-media-plan.ts';
 import type { VoiceReferenceAssetLookup } from './shot-media-contracts.ts';
 import type {
   DramaVideos,
@@ -14,84 +18,22 @@ import type {
   ShotVideoResult,
   ShotVideoTarget,
 } from './shot-video-contracts.ts';
-import type { ShotDialogue, ShotRow } from './storyboard-contracts.ts';
+import type { ShotRow } from './storyboard-contracts.ts';
 import { shotHistoryContext } from './storyboard-references.ts';
 
 type Route = Awaited<ReturnType<DramaVideos['admissionForBusiness']>>;
 type Parameters = VideoBusinessCreateRequest['parameters'];
 type Reference = NonNullable<Parameters['references']>[number];
 type SceneInputs = Pick<Parameters, 'firstFrame' | 'lastFrame' | 'references' | 'subjects'>;
-type Dialogue = Pick<ShotDialogue, 'speaker' | 'text' | 'emotion' | 'speed'> & {
-  readonly index: number;
-  readonly voiceRef: string | null;
-};
 type Media = 'image' | 'audio' | 'video';
 type Slot = { readonly media: Media; readonly label: string };
 const slotLabels = { image: '参考图', audio: '参考音频', video: '参考视频' } as const;
 
-interface SpeechReference {
-  readonly shotId: string;
-  readonly index: number;
-  readonly assetId: string;
-}
-
-function sceneDialogues(
-  shot: ShotRow,
-  project: ProjectRow,
-  speakerFor: ReturnType<typeof resolveMediaSpeaker>,
-): Dialogue[] {
-  return shot.dialogues.map((dialogue, index) => {
-    const narration = dialogue.speaker === '旁白';
-    const subject = narration ? undefined : speakerFor(dialogue);
-    return {
-      ...dialogue,
-      index,
-      speaker: subject?.name ?? dialogue.speaker,
-      text: dialogue.text,
-      voiceRef:
-        dialogue.voiceRef ?? (narration ? project.narratorVoiceRef : (subject?.voiceRef ?? null)),
-    };
-  });
-}
-
-/** Only the latest clip for the same line text and bound voice represents the current dialogue. */
-async function speechReferences(
-  client: PoolClient,
-  project: ProjectRow,
-  dialogueByShot: ReadonlyMap<string, readonly Dialogue[]>,
-) {
-  const desired = Array.from(dialogueByShot).flatMap(([shotId, dialogues]) =>
-    dialogues
-      .filter(({ voiceRef }) => voiceRef !== null)
-      .map(({ index, text, voiceRef, speed }) => ({ shotId, index, text, voiceRef, speed })),
-  );
-  if (desired.length === 0) return new Map<string, Map<number, string>>();
-  const clips = await client.query<SpeechReference>(
-    `SELECT DISTINCT ON (clip.shot_id,clip.dialogue_index) clip.shot_id AS "shotId",
-      clip.dialogue_index AS index,clip.asset_id AS "assetId"
-     FROM jsonb_to_recordset($3::jsonb) AS d("shotId" uuid,index integer,text text,"voiceRef" uuid,speed double precision)
-     JOIN mio_drama_shot_audio_clips clip ON clip.shot_id=d."shotId" AND clip.dialogue_index=d.index
-       AND clip.transcript=d.text AND clip.voice_ref=d."voiceRef"
-       AND clip.dialogue_speed IS NOT DISTINCT FROM d.speed
-       AND (d.speed IS NULL OR clip.speed=d.speed)
-     LEFT JOIN mio_drama_tasks t ON t.id=clip.task_id AND t.owner_id=clip.owner_id
-     WHERE clip.owner_id=$1 AND clip.project_id=$2
-     ORDER BY clip.shot_id,clip.dialogue_index,t.created_at DESC NULLS LAST,clip.id DESC`,
-    [project.ownerId, project.id, JSON.stringify(desired)],
-  );
-  return new Map(
-    Array.from(
-      Map.groupBy(clips.rows, (clip) => clip.shotId),
-      ([shotId, rows]) => [shotId, new Map(rows.map(({ index, assetId }) => [index, assetId]))],
-    ),
-  );
-}
-
 async function boundVoiceReferences(
   client: PoolClient,
   ownerId: string,
-  dialogues: ReadonlyMap<string, readonly Dialogue[]>,
-  clips: Awaited<ReturnType<typeof speechReferences>>,
+  dialogues: ReadonlyMap<string, readonly MediaDialogue[]>,
+  clips: Awaited<ReturnType<typeof latestShotSpeechClips>>,
   resolve: VoiceReferenceAssetLookup,
 ) {
   const voiceRefs = new Set<string>();
@@ -133,8 +75,8 @@ function fullReferences(
   shot: ShotRow,
   subjects: readonly MediaSubject[],
   route: Route,
-  dialogues: readonly Dialogue[],
-  clips: ReadonlyMap<number, string> | undefined,
+  dialogues: readonly MediaDialogue[],
+  clips: ReadonlyMap<number, { readonly assetId: string }> | undefined,
   voices: ReadonlyMap<string, string> | undefined,
 ) {
   const refs: Reference[] = [];
@@ -183,7 +125,7 @@ function fullReferences(
   }
 
   for (const { index } of dialogues) {
-    const label = addAudio(clips?.get(index));
+    const label = addAudio(clips?.get(index)?.assetId);
     if (label !== undefined) speech.set(index, label);
   }
   for (const { index, voiceRef } of dialogues) {
@@ -195,7 +137,10 @@ function fullReferences(
   return { inputs: { references: refs }, meanings, speech };
 }
 
-function speechPrompt(dialogues: readonly Dialogue[], references?: ReadonlyMap<number, string>) {
+function speechPrompt(
+  dialogues: readonly MediaDialogue[],
+  references?: ReadonlyMap<number, string>,
+) {
   if (dialogues.length === 0) return '';
   const lines = dialogues.map(({ index, speaker, text, emotion, speed }) => {
     const delivery = [
@@ -254,8 +199,8 @@ function requestForShot(
   subjects: ReadonlyMap<string, MediaSubject>,
   style: StyleSnapshot,
   route: Route,
-  dialogues: readonly Dialogue[],
-  clips: ReadonlyMap<number, string> | undefined,
+  dialogues: readonly MediaDialogue[],
+  clips: ReadonlyMap<number, { readonly assetId: string }> | undefined,
   voices: ReadonlyMap<string, string> | undefined,
 ): VideoBusinessCreateRequest {
   const { mode } = input.parameters;
@@ -325,13 +270,10 @@ export async function planShotVideos(
 ) {
   const subjects = await projectMediaSubjects(client, project);
   const byId = new Map(subjects.map((subject) => [subject.id, subject]));
-  const speakerFor = resolveMediaSpeaker(subjects);
-  const dialogues = new Map(
-    shots.map((shot) => [shot.id, sceneDialogues(shot, project, speakerFor)] as const),
-  );
+  const dialogues = shotMediaDialogues(shots, project, subjects);
   const speech =
     input.parameters.mode === 'full' && route.referenceAudio
-      ? await speechReferences(client, project, dialogues)
+      ? await latestShotSpeechClips(client, project, dialogues)
       : undefined;
   const voices =
     speech !== undefined && resolveVoiceAssets !== undefined

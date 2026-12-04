@@ -57,7 +57,10 @@ export interface JianyingExportInput {
   readonly requestId: string;
   readonly compositionId?: string;
   readonly baseRevision?: number;
+  readonly format?: 'jypack';
 }
+
+export type JianyingExportFormat = 'directory' | NonNullable<JianyingExportInput['format']>;
 
 export type CompositionRenderInput = RevisionInput;
 

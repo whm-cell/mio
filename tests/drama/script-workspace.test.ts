@@ -55,6 +55,61 @@ async function json<T>(response: Response, status = 200): Promise<T> {
 async function error(response: Response, status: number, code: string) {
   expect(await json(response, status)).toMatchObject({ error: { code } });
 }
+
+it('binds new ordinary and script conversations to the current platform default and keeps saved bindings', async () => {
+  const before = f.modelRequests.length;
+  const set = (rawModelId: string) =>
+    f.pool.query(
+      "INSERT INTO mio_provider_platform_defaults(usage,raw_model_id) VALUES('chat',$1) ON CONFLICT(provider_type,usage) DO UPDATE SET raw_model_id=EXCLUDED.raw_model_id",
+      [rawModelId],
+    );
+  const other = await f.chat();
+  await set(chat.modelId);
+  try {
+    const conversationPath = '/api/v1/conversations';
+    const original = await json<{ id: string; modelRef: string }>(
+      await call(conversationPath, {}),
+      201,
+    );
+    expect(original.modelRef).toBe(chat.modelRef);
+    const script = base((await project('')).id) + '/script/dialogue';
+    const linked = await json<{ conversationId: string }>(await call(script, {}), 201);
+    const binding = async (id: string) =>
+      (
+        await f.pool.query<{ model_ref: string }>(
+          "SELECT model_binding->>'modelRef' AS model_ref FROM mio_conversations WHERE id=$1",
+          [id],
+        )
+      ).rows[0]!.model_ref;
+    expect(await binding(linked.conversationId)).toBe(chat.modelRef);
+
+    await set(other.modelId);
+    expect(await json(await call(conversationPath, {}), 201)).toMatchObject({
+      modelRef: other.modelRef,
+    });
+    expect(
+      await json(await call(conversationPath, { modelRef: chat.modelRef }), 201),
+    ).toMatchObject({ modelRef: chat.modelRef });
+    expect(await json(await call(script, {}), 201)).toEqual(linked);
+    expect(await binding(linked.conversationId)).toBe(chat.modelRef);
+    expect(await binding(original.id)).toBe(chat.modelRef);
+    await f.pool.query(
+      "DELETE FROM mio_provider_platform_defaults WHERE provider_type='onelink' AND usage='chat'",
+    );
+    await error(await call(conversationPath, {}), 409, 'MODEL_DEFAULT_NOT_SET');
+    await error(
+      await call(base((await project('')).id) + '/script/dialogue', {}),
+      409,
+      'MODEL_DEFAULT_NOT_SET',
+    );
+    expect(f.modelRequests).toHaveLength(before);
+  } finally {
+    await f.pool.query(
+      "DELETE FROM mio_provider_platform_defaults WHERE provider_type='onelink' AND usage='chat'",
+    );
+  }
+});
+
 function queueSplit(count: number, title?: string) {
   f.respond(JSON.stringify(episodeOutlines(count, title)));
   queueEpisodeBodies(f.modelResponses, count, title);

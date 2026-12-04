@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { expect, it, vi } from 'vitest';
+import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { callPromptModel } from '../../src/dsh/prompt-caller.ts';
 import type { PromptRuntime } from '../../src/prompts/runner.ts';
 import { createPromptRuntime } from '../../src/prompts/runner.ts';
@@ -8,6 +9,7 @@ import { startCanvasTextExecutions } from '../../src/canvas/text-worker.ts';
 import { generationFixture } from '../generations/fixture.ts';
 import { protocolResponse } from '../onelink/fixture.ts';
 import { snapshot, thinkingResponse } from '../prompts/fixture.ts';
+import { providerSqlFixture } from '../providers/fixtures/provider-sql-fixture.ts';
 import { canvasFixture, document, node, serveCanvas } from './fixture.ts';
 
 const link = (fromId: string, toId: string, order = 0) => ({
@@ -50,6 +52,91 @@ function setupText(
     },
   };
 }
+
+it('admits canvas text via the platform default and freezes the selected model in the execution', async () => {
+  const ids = ['canvas-default-a', 'canvas-default-b'];
+  const f = await providerSqlFixture(ids);
+  await f.pool.query(assetSchemaSQL);
+  await f.store.importRoutes(
+    ids.map((id) => ({
+      ...f.route(id),
+      capabilityMetadata: { contextWindow: 16384 },
+    })),
+  );
+  const api = await serveCanvas(
+    f.database.url,
+    f.actor,
+    randomUUID(),
+    false,
+    undefined,
+    undefined,
+    undefined,
+    {
+      ports: {
+        provider: f.service,
+        runtime: {
+          executeTextPrompt: async () => {
+            throw new Error('Unexpected execution');
+          },
+        },
+      },
+      start: false,
+    },
+  );
+  const { firstCanvasId } = await api.project();
+  const canvas = 'canvases/' + firstCanvasId;
+  expect(
+    (
+      await api.request(canvas, 'PATCH', {
+        requestId: randomUUID(),
+        baseRevision: 0,
+        document: document(ids.map((id) => node(id, 'text'))),
+      })
+    ).status,
+  ).toBe(200);
+  const start = (nodeId: string) =>
+    api.request(canvas + '/executions', 'POST', {
+      requestId: randomUUID(),
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      operation: 'text.generate',
+      nodeId,
+      parameters: { prompt: 'Fixture prompt' },
+    });
+  const unset = await start(ids[0]!);
+  expect(unset.status).toBe(409);
+  expect(await unset.json()).toMatchObject({ error: { code: 'MODEL_DEFAULT_NOT_SET' } });
+  const [a, b] = ids;
+  const select = (rawModelId: string) =>
+    f.adminService.updatePlatformDefault(f.principal, { usage: 'chat', rawModelId });
+  const first = await select(a!);
+  const accepted = await start(a!);
+  expect(accepted.status, await accepted.clone().text()).toBe(202);
+  const { executionId } = await accepted.json();
+  const second = await select(b!);
+  await f.service.preference(f.actor, 1, second.platformDefaults[0]!.modelRef!, {
+    usage: 'chat',
+    enabled: false,
+  });
+  const denied = await start(b!);
+  expect(denied.status).toBe(409);
+  expect(await denied.json()).toMatchObject({ error: { code: 'MODEL_DEFAULT_INVALID' } });
+  const { rows } = await f.pool.query(
+    'SELECT id,prepared FROM mio_canvas_executions WHERE canvas_id=$1',
+    [firstCanvasId],
+  );
+  expect(rows).toEqual([
+    expect.objectContaining({
+      id: executionId,
+      prepared: expect.objectContaining({
+        binding: expect.objectContaining({
+          modelId: a,
+          modelRef: first.platformDefaults[0]!.modelRef,
+        }),
+      }),
+    }),
+  ]);
+});
 
 it('runs concurrent pure-text nodes, isolates upstream material, and preserves selected text in the canvas and envelopes it for images', async () => {
   const f = await generationFixture();

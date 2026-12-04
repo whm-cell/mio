@@ -1193,6 +1193,268 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
   expect(candidatesRes.newCount).toBe(1); // internal-embedding-v1
 });
 
+it('serves live platform defaults, preserves invalid personal defaults and clears them by usage over HTTP', async () => {
+  const models = '/api/v1/providers/onelink/models';
+  const adminModels = '/api/v1/admin/models';
+  const defaultsPath = adminModels + '/defaults';
+  const platformA = 'defaults-chat-A';
+  const platformB = 'defaults-chat-B';
+  const personal = 'defaults-personal';
+  const ready = (id: string) => makeChatRouteFixture(id, 'openai', { contextWindow: 16384 });
+  const error = async (response: Response, status: number, code: string) => {
+    expect(response.status, await response.clone().text()).toBe(status);
+    expect(await response.json()).toMatchObject({ error: { code } });
+  };
+  const set = (rawModelId: string | null, usage = 'chat') =>
+    requestApi(defaultsPath, 'PUT', { usage, rawModelId }, adminCookie);
+  const users = [];
+  for (const label of ['one', 'two']) {
+    const signup = await requestApi('/api/auth/sign-up/email', 'POST', {
+      email: `model-defaults-${label}@example.test`,
+      password: 'synthetic-test-password-5384',
+      name: `Defaults ${label}`,
+    });
+    expect(signup.status).toBe(200);
+    const cookie = extractCookie(signup.headers.getSetCookie());
+    expect(
+      (
+        await requestApi(
+          '/api/v1/providers/onelink/credential',
+          'PUT',
+          {
+            apiKey: 'synthetic-provider-key',
+            expectedRevision: 0,
+          },
+          cookie,
+        )
+      ).status,
+    ).toBe(200);
+    users.push(cookie);
+  }
+  const [one, two] = users;
+  const read = async (cookie: string) =>
+    (await requestApi(models, 'GET', undefined, cookie)).json();
+  const edit = (cookie: string, value: Record<string, unknown>) =>
+    requestApi(models, 'PATCH', value, cookie);
+  const empty = (usage: string) => ({
+    usage,
+    rawModelId: null,
+    modelRef: null,
+    displayLabel: null,
+    updatedBy: null,
+    updatedAt: null,
+  });
+  expect(await (await requestApi(adminModels, 'GET', undefined, adminCookie)).json()).toMatchObject(
+    {
+      platformDefaults: ['chat', 'image', 'video'].map(empty),
+    },
+  );
+  const body = { usage: 'chat', rawModelId: platformA };
+  await error(await requestApi(defaultsPath, 'PUT', body, one), 401, 'ADMIN_UNAUTHORIZED');
+  await error(
+    await requestApi(defaultsPath, 'PUT', body, adminCookie, { origin: origin + '/' }),
+    403,
+    'ORIGIN_DENIED',
+  );
+  await error(
+    await requestApi(defaultsPath, 'PUT', body, adminCookie, { 'content-type': 'text/plain' }),
+    415,
+    'JSON_REQUIRED',
+  );
+  const preflight = await requestApi(defaultsPath, 'OPTIONS');
+  expect(preflight.status).toBe(204);
+  expect(preflight.headers.get('access-control-allow-methods')).toBe('PUT, OPTIONS');
+  for (const invalid of [
+    { usage: 'chat' },
+    { rawModelId: null },
+    { ...body, extra: false },
+    { ...body, usage: 'voice' },
+    { ...body, rawModelId: '' },
+    { ...body, rawModelId: 42 },
+    [],
+  ])
+    await error(
+      await requestApi(defaultsPath, 'PUT', invalid, adminCookie),
+      400,
+      'ADMIN_INPUT_INVALID',
+    );
+  await error(await set(platformA), 404, 'MODEL_NOT_FOUND');
+  expect(
+    (
+      await requestApi(
+        adminModels,
+        'POST',
+        { rawModelId: platformA, displayLabel: 'Platform A' },
+        adminCookie,
+      )
+    ).status,
+  ).toBe(201);
+  await error(await set(platformA), 409, 'MODEL_HIDDEN');
+  await providerStore.importRoutes([
+    makeChatRouteFixture(platformA, 'openai'),
+    ready(platformB),
+    ready(personal),
+    { ...findFixtureRoute('gpt-image-2', 'image.generate'), rawModelId: personal },
+  ]);
+  expect(
+    (
+      await requestApi(
+        adminModels,
+        'PATCH',
+        { rawModelId: platformA, userVisible: true },
+        adminCookie,
+      )
+    ).status,
+  ).toBe(200);
+  await error(await set(platformA), 409, 'MODEL_CONTEXT_WINDOW_REQUIRED');
+  await error(await set(platformA, 'image'), 409, 'ADAPTER_PENDING');
+  await providerStore.importRoutes([ready(platformA)]);
+  const authenticate = vi.spyOn(adminService, 'authenticate');
+  const response = await set(platformA);
+  expect(response.status, await response.clone().text()).toBe(200);
+  expect(authenticate).toHaveBeenCalledTimes(1);
+  authenticate.mockRestore();
+  const {
+    platformDefaults: [configured],
+  } = await response.json();
+  const refA = configured.modelRef;
+  expect(configured).toEqual({
+    usage: 'chat',
+    rawModelId: platformA,
+    modelRef: expect.stringMatching(/^onelink:model:/),
+    displayLabel: 'Platform A',
+    updatedBy: expect.any(String),
+    updatedAt: expect.any(String),
+  });
+  expect(
+    await (
+      await requestApi(adminModels + '?q=does-not-match', 'GET', undefined, adminCookie)
+    ).json(),
+  ).toEqual({
+    summary: expect.any(Object),
+    items: [],
+    platformDefaults: [configured, empty('image'), empty('video')],
+  });
+  const enabled = {
+    usage: 'chat',
+    modelRef: refA,
+    source: 'platform',
+    effective: true,
+    unavailableReason: null,
+    platformModelRef: refA,
+  };
+  const initial = await read(one!);
+  const refPersonal = initial.items.find(
+    (item: { modelId: string }) => item.modelId === personal,
+  ).modelRef;
+  expect(initial.defaults[0]).toEqual(enabled);
+  expect(initial.items).toContainEqual(
+    expect.objectContaining({
+      modelRef: refA,
+      isDefault: false,
+      preferences: [],
+    }),
+  );
+  expect((await read(two!)).defaults[0]).toEqual(enabled);
+  expect(
+    (await edit(two!, { modelRef: refA, expectedRevision: 1, usage: 'chat', enabled: false }))
+      .status,
+  ).toBe(200);
+  expect((await read(two!)).defaults[0]).toEqual({
+    ...enabled,
+    effective: false,
+    unavailableReason: 'MODEL_DISABLED',
+  });
+  expect(
+    (
+      await edit(one!, {
+        modelRef: refPersonal,
+        expectedRevision: 1,
+        usage: 'chat',
+        isDefault: true,
+      })
+    ).status,
+  ).toBe(200);
+  expect((await read(one!)).defaults[0]).toEqual({
+    ...enabled,
+    modelRef: refPersonal,
+    source: 'user',
+  });
+
+  await providerStore.importRoutes([{ ...ready(personal), enabled: false }]);
+  expect((await read(one!)).defaults[0]).toEqual({
+    ...enabled,
+    modelRef: refPersonal,
+    source: 'user',
+    effective: false,
+    unavailableReason: 'ADAPTER_PENDING',
+  });
+  await error(await set(personal), 409, 'MODEL_ROUTE_DISABLED');
+  const clear = { modelRef: refPersonal, expectedRevision: 2, usage: 'chat', isDefault: false };
+  await error(
+    await edit(one!, { ...clear, expectedRevision: 1 }),
+    409,
+    'PROVIDER_REVISION_CONFLICT',
+  );
+  for (const extra of [
+    { enabled: true },
+    { name: 'mixed' },
+    { description: 'mixed' },
+    { isDefault: true },
+  ])
+    await error(await edit(one!, { ...clear, ...extra }), 409, 'ADAPTER_PENDING');
+  expect(
+    (
+      await requestApi(
+        adminModels,
+        'PATCH',
+        { rawModelId: personal, userVisible: false },
+        adminCookie,
+      )
+    ).status,
+  ).toBe(200);
+  expect((await read(one!)).defaults[0]).toEqual({
+    ...enabled,
+    modelRef: refPersonal,
+    source: 'user',
+    effective: false,
+    unavailableReason: 'MODEL_HIDDEN',
+  });
+  expect(
+    (await requestApi(adminModels, 'DELETE', { rawModelId: personal }, adminCookie)).status,
+  ).toBe(200);
+  expect((await read(one!)).defaults[0]).toEqual({
+    ...enabled,
+    modelRef: refPersonal,
+    source: 'user',
+    effective: false,
+    unavailableReason: 'MODEL_HIDDEN',
+  });
+  const removed = await edit(one!, clear);
+  expect(removed.status, await removed.clone().text()).toBe(200);
+  expect(await removed.json()).toMatchObject({ revision: 3 });
+  expect((await read(one!)).defaults[0]).toEqual(enabled);
+
+  const changed = await set(platformB);
+  expect(changed.status).toBe(200);
+  const refB = (await changed.json()).platformDefaults[0].modelRef;
+  for (const cookie of [one!, two!])
+    expect((await read(cookie)).defaults[0]).toEqual({
+      ...enabled,
+      modelRef: refB,
+      platformModelRef: refB,
+    });
+  expect((await set(null)).status).toBe(200);
+  expect((await read(two!)).defaults[0]).toEqual({
+    usage: 'chat',
+    modelRef: null,
+    source: null,
+    effective: false,
+    unavailableReason: 'MODEL_DEFAULT_NOT_SET',
+    platformModelRef: null,
+  });
+});
+
 it('aggregates runtime image/conversation/compute outbox monitoring plus full-tier RabbitMQ and Redis telemetry', async () => {
   // Validate Redis & RabbitMQ config guardrails
   expect(() =>

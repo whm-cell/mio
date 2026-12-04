@@ -30,6 +30,7 @@ import {
   CHAT_PROFILES,
   ProviderError,
   categories,
+  isPlatformDefaultUsage,
   isProviderOperation,
 } from '../providers/contracts.ts';
 import type { Category, PlatformRouteRecord } from '../providers/contracts.ts';
@@ -54,6 +55,7 @@ import type {
   AdminOneLinkSsoRegisterView,
   AdminOneLinkSsoRuntimeView,
   AdminOneLinkSsoView,
+  AdminPlatformDefault,
   AdminPrincipal,
   AdminProbeDiscoveryResult,
   AdminRouteTemplateUiHints,
@@ -916,7 +918,11 @@ export function createAdminService(
       category?: string;
       status?: string;
       visibility?: string;
-    }): Promise<{ summary: AdminCatalogSummary; items: AdminModelCatalogItem[] }> {
+    }): Promise<{
+      summary: AdminCatalogSummary;
+      items: AdminModelCatalogItem[];
+      platformDefaults: AdminPlatformDefault[];
+    }> {
       assertOpen();
       if (filters.category !== undefined && !categories.includes(filters.category as Category)) {
         throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
@@ -1108,7 +1114,24 @@ export function createAdminService(
         return true;
       });
 
-      return { summary, items: filtered };
+      return { summary, items: filtered, platformDefaults: raw.platformDefaults };
+    },
+
+    async updatePlatformDefault(principal: AdminPrincipal, input: Record<string, unknown>) {
+      assertOpen();
+      const { usage, rawModelId } = input;
+      if (
+        Object.keys(input).length !== 2 ||
+        !isPlatformDefaultUsage(usage) ||
+        (rawModelId !== null && (!isValidRawModelId(rawModelId) || !rawModelId.isWellFormed()))
+      )
+        throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
+      const platformDefaults = await store.updatePlatformDefault(
+        principal.admin,
+        usage,
+        rawModelId,
+      );
+      return { platformDefaults };
     },
 
     async publishRoutes(
@@ -1149,16 +1172,21 @@ export function createAdminService(
         throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
       }
       const summary = parseOptionalBoundedString(input.summary, 500) ?? null;
-      const deleted = await providers.deleteRoutes(
-        input.rawModelId,
-        {
-          actorType: 'admin',
-          actorId: principal.admin.id,
-          actorName: principal.admin.username,
-          summary,
-        },
-        input.operation,
-      );
+      const deleted = await providers
+        .deleteRoutes(
+          input.rawModelId,
+          {
+            actorType: 'admin',
+            actorId: principal.admin.id,
+            actorName: principal.admin.username,
+            summary,
+          },
+          input.operation,
+        )
+        .catch((error: unknown) => {
+          if (error instanceof ProviderError) throw new AdminError(error.status, error.code);
+          throw error;
+        });
       if (deleted.length === 0) {
         throw new AdminError(HTTP_STATUS.NOT_FOUND, 'ROUTE_NOT_FOUND');
       }

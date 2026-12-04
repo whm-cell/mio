@@ -75,7 +75,11 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 平台条目使用各账号共享的 `modelRef=onelink:model:<catalog.model_key>` 与 `modelKey`，`modelId` 为精确 raw ID。条目含 `name`、`description`、二者的可空用户覆盖、分类、分类来源、供应商元数据、发现成员状态与版本、历史引用及调用备注。名称优先使用本人覆盖，再取平台展示名或 raw ID。描述优先使用本人覆盖，再取平台描述、供应商字符串描述或平台展示名。空字符串是实际覆盖。`discovered` 仅表示当前 Key 最近一次成功发现命中该型号，`curated` 固定为 `false`。没有个人行时 `membership='historical'`，个人发现版本与时间为空。
 
-`adaptation` 包含当前路由的操作、厂商、驱动、实现状态、声明版本、来源、能力元数据和本人 `verification`（状态及 `at/evidence/testedTuple`）。路由就绪时使用部署声明的能力。本人偏好项包含 `usage/enabled/isDefault/effectiveDefault`。defaults 为各用途返回目标、有效性和错误码；失效仍保留目标。顶层 `runnable`、`enabled`、`protocol` 和 `isDefault` 表示 chat；图片和视频分别查看 `image` 和 `video`。
+`adaptation` 包含当前路由的操作、厂商、驱动、实现状态、声明版本、来源、能力元数据和本人 `verification`（状态及 `at/evidence/testedTuple`）。路由就绪时使用部署声明的能力。本人偏好项包含 `usage/enabled/isDefault/effectiveDefault`。顶层 `runnable`、`enabled`、`protocol` 和 `isDefault` 表示 chat；图片和视频分别查看 `image` 和 `video`。条目和偏好的 `isDefault` 仅表示个人设置。
+
+`defaults` 按 `chat`、`image`、`video`、`voice`、`music` 返回 `{usage,modelRef,source,effective,unavailableReason,platformModelRef}`。前三类支持平台默认，`platformModelRef` 为当前平台引用或 null。个人有默认时 `source='user'`，失效时仍保留其 `modelRef` 和原有原因，`effective=false`。个人无默认且平台已设置时 `source='platform'`，`modelRef=platformModelRef`，按当前账号供应商、用途启停和路由检查有效性。该账号禁用此用途的目标型号时返回 `MODEL_DISABLED`。两者均无时 `source` 与两个引用均为 null，`effective=false`，原因是 `MODEL_DEFAULT_NOT_SET`。有效时 `unavailableReason=null`。
+
+未显式选模且尚未绑定的聊天使用同一解析。已配置可用供应商的账号在目标失效时收到 409 `MODEL_DEFAULT_INVALID`，该用途无默认时收到 409 `MODEL_DEFAULT_NOT_SET`。
 
 chat `adaptation.metadata.inputModalities` 是部署声明的输入类型，缺省为纯文本；只有明确包含 `text` 和 `image` 才允许对话图片。可选图片预算及缺省值见[供应商规范](../providers.md)。现有 chat `verification.status` 不区分文本和视觉，文本成功不能作为视觉调用证据。
 
@@ -87,7 +91,7 @@ chat `adaptation.metadata.inputModalities` 是部署声明的输入类型，缺�
 
 错误：400 QUERY_INVALID；其余见共同约定。
 
-副作用：一条只读 SQL 一致读取平台目录和路由，以及当前用户的可选配置、偏好、实测、展示覆盖和发现状态。查询不解密或访问供应商。
+副作用：一条只读 SQL 一致读取平台目录、路由、平台默认，以及当前用户的可选配置、偏好、实测、展示覆盖和发现状态。查询不解密或访问供应商。
 
 ## PATCH /api/v1/providers/onelink/models
 
@@ -95,7 +99,7 @@ chat `adaptation.metadata.inputModalities` 是部署声明的输入类型，缺�
 
 输入：`{modelRef,expectedRevision,name?,description?,usage?,enabled?,isDefault?}`，至少一个展示字段或布尔偏好。展示字段接受字符串或 null，分别最多 100、500 个 Unicode 字符；null 清除覆盖，省略不变，空字符串保留为覆盖。JSON 解码后的字符串拒绝 NUL 和未配对的 UTF-16 代理项；原始正文沿共同 JSON 读取流程解码，不额外严格校验 UTF-8 字节。仅编辑展示字段无需 usage 或运行资格，可为可见的平台型号首次保存个人覆盖。修改偏好时新稳定引用须指定 usage；旧 `onelink:<category>:<rawId>` 可用其 category 表达旧用途，raw ID 无损解析。usage 接受五类业务用途，平台偏好可修改 chat、image 和 video；没有偏好字段时不得单独提供 usage。
 
-成功：200 ProviderView；同用途至多一个默认。设默认须平台型号已上架、路由就绪并且该用途启用；原子清除同用途旧默认。禁用保留默认目标但使 effective=false，不选替代。
+成功：200 ProviderView。同用途至多一个个人默认。设默认须平台型号已上架、路由就绪并且该用途启用，原子清除同用途旧个人默认。禁用保留默认目标并标为 `effective=false`。仅提交 `{modelRef,expectedRevision,usage,isDefault:false}` 可按用途清除个人默认。配置行锁和修订检查通过后，即使原目标已下架、停用或删除也可清除并递增 revision。携带 `enabled`、`name`、`description` 或 `isDefault:true` 时继续核验相应模型资格。
 
 错误：400 MODEL_USAGE_REQUIRED，404 PROVIDER_NOT_CONFIGURED，409 PROVIDER_DISABLED、PROVIDER_AUTH_REJECTED、MODEL_NOT_FOUND、MODEL_HIDDEN、LEGACY_MODEL_REF_INVALID、ADAPTER_PENDING、MODEL_ROUTE_DISABLED、MODEL_USAGE_UNSUPPORTED、MODEL_DISABLED 或 PROVIDER_REVISION_CONFLICT。语音路径仍保留发现资格错误。
 

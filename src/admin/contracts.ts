@@ -3,6 +3,7 @@ import type { AuthRuntimePolicy, AuthSmsMode } from '../auth/config.ts';
 import type {
   Category,
   PlatformCatalogModelRecord,
+  PlatformDefaultUsage,
   PlatformModelOriginSource,
   PlatformRouteRecord,
   PlatformRouteRevisionRecord,
@@ -128,6 +129,15 @@ export interface AdminCatalogSummary {
   readonly hiddenFromUsers: number;
 }
 
+export interface AdminPlatformDefault {
+  readonly usage: PlatformDefaultUsage;
+  readonly rawModelId: string | null;
+  readonly modelRef: string | null;
+  readonly displayLabel: string | null;
+  readonly updatedBy: string | null;
+  readonly updatedAt: string | null;
+}
+
 export interface AdminRouteTemplateUiHints {
   readonly recommendedSizes?: readonly string[];
   readonly recommendedAspectRatios?: readonly string[];
@@ -207,6 +217,7 @@ export interface UnifiedModelRawSources {
     sample_metadata: Record<string, unknown> | null;
   }[];
   readonly routeRows: readonly (PlatformRouteRecord & { updated_at: Date })[];
+  readonly platformDefaults: AdminPlatformDefault[];
 }
 
 export interface AdminRevisionsView {

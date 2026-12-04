@@ -334,6 +334,17 @@ CREATE TABLE IF NOT EXISTS mio_provider_catalog_models (
   updated_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (provider_type, raw_model_id)
 );
+CREATE TABLE IF NOT EXISTS mio_provider_platform_defaults (
+  provider_type text NOT NULL DEFAULT 'onelink' CHECK (provider_type = 'onelink'),
+  usage text NOT NULL CHECK (usage IN ('chat','image','video')),
+  raw_model_id text COLLATE "C" NOT NULL,
+  updated_by text,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (provider_type, usage),
+  CONSTRAINT mio_provider_platform_defaults_catalog_fkey
+    FOREIGN KEY (provider_type, raw_model_id)
+    REFERENCES mio_provider_catalog_models(provider_type, raw_model_id) ON DELETE RESTRICT
+);
 CREATE TABLE IF NOT EXISTS mio_provider_model_route_revisions (
   id uuid PRIMARY KEY,
   provider_type text NOT NULL DEFAULT 'onelink'
@@ -479,6 +490,10 @@ export async function checkProviderSchema(pool: Pick<Pool, 'query'>): Promise<vo
       [2950, 25, 25, 25, 25, 25, 25, 3802, 16, 25, 25, 25, 1184, 1184],
     ],
     [
+      'SELECT provider_type,usage,raw_model_id,updated_by,updated_at FROM mio_provider_platform_defaults LIMIT 0',
+      [25, 25, 25, 25, 1184],
+    ],
+    [
       'SELECT id,provider_type,raw_model_id,operation,declaration_version,action,actor_type,actor_id,actor_name,summary,before_route,after_route,created_at FROM mio_provider_model_route_revisions LIMIT 0',
       [2950, 25, 25, 25, 23, 25, 25, 25, 25, 25, 3802, 3802, 1184],
     ],
@@ -537,6 +552,7 @@ export async function checkProviderSchema(pool: Pick<Pool, 'query'>): Promise<vo
     ['mio_provider_model_verifications', ['provider_id', 'raw_model_id', 'operation']],
     ['mio_provider_model_preferences', ['provider_id', 'raw_model_id', 'usage']],
     ['mio_provider_catalog_models', ['provider_type', 'raw_model_id']],
+    ['mio_provider_platform_defaults', ['provider_type', 'usage']],
     ['mio_provider_model_route_revisions', ['id']],
     ['mio_provider_voice_catalogs', ['provider_id']],
     ['mio_provider_voices', ['id']],
@@ -565,6 +581,19 @@ export async function checkProviderSchema(pool: Pick<Pool, 'query'>): Promise<vo
     )
       throw new Error(`PROVIDER_SCHEMA: primary key required on ${table}`);
   }
+  const defaultsForeignKey = await pool.query(`
+    SELECT 1 FROM pg_constraint c
+    WHERE c.contype='f' AND c.convalidated AND c.conenforced AND c.confdeltype='r'
+      AND c.conrelid='mio_provider_platform_defaults'::regclass
+      AND c.confrelid='mio_provider_catalog_models'::regclass
+      AND ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY k(num,position)
+        JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.num ORDER BY k.position)
+        = ARRAY['provider_type','raw_model_id']
+      AND ARRAY(SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY k(num,position)
+        JOIN pg_attribute a ON a.attrelid=c.confrelid AND a.attnum=k.num ORDER BY k.position)
+        = ARRAY['provider_type','raw_model_id']`);
+  if (!defaultsForeignKey.rows.length)
+    throw new Error('PROVIDER_SCHEMA: platform default catalog foreign key required');
   const keys = await pool.query<{ keys_valid: boolean; catalog_valid: boolean }>(
     providerModelKeysCheckSQL,
   );

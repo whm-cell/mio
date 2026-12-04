@@ -35,6 +35,64 @@ async function seed(pool: Pool, discovery: unknown, credential = 1) {
   );
   return id;
 }
+
+it('creates platform defaults additively and checks their exact columns, primary key and foreign key', async () =>
+  databaseTest(async (pool) => {
+    await pool.query(providerSchemaSQL);
+    await pool.query('DROP TABLE mio_provider_platform_defaults');
+    await expect(checkProviderSchema(pool)).rejects.toMatchObject({ code: '42P01' });
+    const id = await seed(pool, null);
+    await pool.query("INSERT INTO mio_provider_catalog_models(raw_model_id) VALUES('Exact-Chat')");
+    await pool.query(
+      "INSERT INTO mio_provider_model_preferences(provider_id,raw_model_id,usage,enabled,is_default) VALUES($1,'Exact-Chat','chat',true,true)",
+      [id],
+    );
+    await pool.query(providerSchemaSQL);
+    await pool.query(
+      "INSERT INTO mio_provider_platform_defaults(usage,raw_model_id) VALUES('chat','Exact-Chat')",
+    );
+    await pool.query(providerSchemaSQL);
+    await checkProviderSchema(pool);
+    expect(
+      (await pool.query('SELECT provider_id,is_default FROM mio_provider_model_preferences')).rows,
+    ).toEqual([{ provider_id: id, is_default: true }]);
+    await expect(
+      pool.query(
+        "INSERT INTO mio_provider_platform_defaults(usage,raw_model_id) VALUES('video','exact-chat')",
+      ),
+    ).rejects.toMatchObject({ code: '23503' });
+    await expect(
+      pool.query("DELETE FROM mio_provider_catalog_models WHERE raw_model_id='Exact-Chat'"),
+    ).rejects.toMatchObject({
+      code: '23001',
+      constraint: 'mio_provider_platform_defaults_catalog_fkey',
+    });
+    await expect(
+      pool.query(
+        "INSERT INTO mio_provider_platform_defaults(usage,raw_model_id) VALUES('voice','Exact-Chat')",
+      ),
+    ).rejects.toMatchObject({ code: '23514' });
+    await pool.query(`ALTER TABLE mio_provider_platform_defaults DROP CONSTRAINT mio_provider_platform_defaults_pkey,
+      ADD PRIMARY KEY (usage,provider_type)`);
+    await expect(checkProviderSchema(pool)).rejects.toThrow(
+      'primary key required on mio_provider_platform_defaults',
+    );
+    await pool.query(`ALTER TABLE mio_provider_platform_defaults DROP CONSTRAINT mio_provider_platform_defaults_pkey,
+      ADD PRIMARY KEY (provider_type,usage),
+      DROP CONSTRAINT mio_provider_platform_defaults_catalog_fkey;
+      CREATE TABLE wrong_target (provider_type text, raw_model_id text COLLATE "C", PRIMARY KEY (provider_type,raw_model_id));
+      INSERT INTO wrong_target VALUES('onelink','Exact-Chat');
+      ALTER TABLE mio_provider_platform_defaults ADD CONSTRAINT mio_provider_platform_defaults_catalog_fkey
+      FOREIGN KEY (provider_type,raw_model_id) REFERENCES wrong_target(provider_type,raw_model_id) ON DELETE RESTRICT`);
+    await expect(checkProviderSchema(pool)).rejects.toThrow(
+      'platform default catalog foreign key required',
+    );
+    await pool.query(
+      'ALTER TABLE mio_provider_platform_defaults ALTER COLUMN updated_by TYPE varchar',
+    );
+    await expect(checkProviderSchema(pool)).rejects.toThrow('incompatible columns');
+  }));
+
 it('upgrades all three installed operation constraints atomically without losing existing revisions', async () =>
   databaseTest(async (pool) => {
     await pool.query(providerSchemaSQL);

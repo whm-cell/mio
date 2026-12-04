@@ -26,6 +26,11 @@ const ERROR_MESSAGES: Record<string, string> = {
   COMPUTE_OPS_UNAVAILABLE: 'Compute worker observability service is unavailable',
   MODEL_ALREADY_EXISTS: 'Model ID already exists in platform catalog',
   MODEL_NOT_FOUND: 'Target model was not found in platform catalog',
+  MODEL_HIDDEN: 'Target model is hidden from users',
+  ADAPTER_PENDING: 'Target model adapter is unavailable for this usage',
+  MODEL_ROUTE_DISABLED: 'Target model route is disabled',
+  MODEL_CONTEXT_WINDOW_REQUIRED: 'A chat platform default requires a valid context window',
+  PLATFORM_DEFAULT_IN_USE: 'Clear or change the platform model default before this mutation',
   TEMPLATE_KEY_TAKEN: 'Template key already exists',
   TEMPLATE_NOT_FOUND: 'Target route template was not found',
   SETTINGS_CONFLICT: 'Global settings were modified concurrently; reload and retry',
@@ -138,6 +143,7 @@ const KNOWN_ROUTES: Record<string, readonly string[]> = {
   '/onelink/sso': ['GET', 'PATCH'],
   '/onelink/sso/register': ['POST'],
   '/models': ['GET', 'POST', 'PATCH', 'DELETE'],
+  '/models/defaults': ['PUT'],
   '/models/import': ['POST'],
   '/routes': ['POST', 'DELETE'],
   '/routes/rollback': ['POST'],
@@ -298,6 +304,17 @@ const ROUTE_HANDLERS: Record<string, (ctx: RouteContext) => Promise<void>> = {
       'summary',
     ]);
     sendJson(response, HTTP_STATUS.OK, await service.deleteModel(principal, body));
+  },
+
+  'PUT /models/defaults': async ({ response, service, readAuthJson }) => {
+    const { principal, body } = await readAuthJson(['usage', 'rawModelId']).catch(
+      (error: unknown) => {
+        if (error instanceof RequestBodyError && error.code === 'BODY_INVALID')
+          throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
+        throw error;
+      },
+    );
+    sendJson(response, HTTP_STATUS.OK, await service.updatePlatformDefault(principal, body));
   },
 
   'POST /models/import': async ({ response, service, readAuthJson }) => {

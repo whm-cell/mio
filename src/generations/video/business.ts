@@ -27,7 +27,15 @@ export interface VideoBusinessHistory {
   readonly context: HistoryContext;
   readonly sourceLabel: string;
   readonly sourceSnapshot: Readonly<Record<string, unknown>>;
+  readonly outputKind?: 'edit';
+  readonly publish?: false;
 }
+
+type ProbedVideoInput = {
+  readonly assetId: string;
+  readonly key: string;
+  readonly etag: string;
+};
 
 /** Server-only input. The normal request carries the display prompt and ordinary assets. */
 export interface VideoBusinessCreateRequest extends Omit<VideoCreateRequest, 'parameters'> {
@@ -36,6 +44,7 @@ export interface VideoBusinessCreateRequest extends Omit<VideoCreateRequest, 'pa
   };
   readonly providerPrompt: string;
   readonly history: VideoBusinessHistory;
+  readonly probedInput?: ProbedVideoInput;
 }
 
 /** Private observations can survive the orchestration queue without another remote lookup. */
@@ -73,9 +82,22 @@ export function decodeBusinessVideo(input: VideoBusinessCreateRequest) {
     },
   };
   const inputHash = sha256Utf8(
-    JSON.stringify([request, certified, providerPrompt, canonicalImageValue(input.history)]),
+    JSON.stringify([
+      request,
+      certified,
+      providerPrompt,
+      canonicalImageValue(input.history),
+      ...(input.probedInput === undefined ? [] : [input.probedInput]),
+    ]),
   );
-  return { request, certified, providerPrompt, inputHash, history: input.history };
+  return {
+    request,
+    certified,
+    providerPrompt,
+    inputHash,
+    history: input.history,
+    probedInput: input.probedInput,
+  };
 }
 
 export type DecodedBusinessVideo = ReturnType<typeof decodeBusinessVideo>;

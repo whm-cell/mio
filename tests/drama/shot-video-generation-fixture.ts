@@ -32,11 +32,17 @@ const audioModelId = 'shot-video-test-tts';
 /** Real admission, material guards, executor receipts, protocol encoding and output registration. */
 export async function nativeShotVideoFixture(
   f: Fixture,
-  options: { integrated?: boolean; modelId?: string; outputCount?: number } = {},
+  options: {
+    integrated?: boolean;
+    modelId?: string;
+    outputCount?: number;
+    owner?: Fixture['owner'];
+  } = {},
 ) {
   const rawModelId = options.modelId ?? SEEDANCE_ARK_V2_MODEL_IDS[0];
   const kling = rawModelId === KLING_OMNI_MODEL;
-  const owner = await f.register();
+  const happyhorse = rawModelId.startsWith('happyhorse-');
+  const owner = options.owner ?? (await f.register());
   const actor = { userId: owner.userId, sessionId: 'native-shot-video-test' };
   const directory = await mkdtemp(join(tmpdir(), 'mio-native-shot-video-'));
   const cleanup: (() => Promise<unknown>)[] = [
@@ -152,12 +158,26 @@ export async function nativeShotVideoFixture(
         const reply = responses.shift() ?? 'succeeded';
         if (reply === 'unknown') throw new Error('synthetic video acknowledgement lost');
         jobs.set(id, reply);
-        return Response.json(kling ? { code: 0, data: { task_id: id } } : { id });
+        return Response.json(
+          kling
+            ? { code: 0, data: { task_id: id } }
+            : happyhorse
+              ? { output: { task_id: id } }
+              : { id },
+        );
       }
       expect(init?.method).toBe('GET');
       const id = new URL(String(url)).pathname.split('/').at(-1)!;
       const status = jobs.get(id);
       expect(status).toBeDefined();
+      if (happyhorse)
+        return Response.json({
+          output: {
+            task_id: id,
+            task_status: status!.toUpperCase(),
+            video_url: 'https://supplier.invalid/result.mp4',
+          },
+        });
       if (kling)
         return Response.json({
           code: 0,
@@ -199,7 +219,7 @@ export async function nativeShotVideoFixture(
           width: 16,
           height: 16,
           durationMs: 4000,
-          hasAudio: false,
+          hasAudio: happyhorse,
         };
       },
       stop.signal,

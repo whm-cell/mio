@@ -2,6 +2,7 @@ import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import type { ExpectedReferenceMedia } from '../asset-library/references.ts';
+import { loadDramaProjectMedia } from '../asset-library/project-files.ts';
 import type {
   VideoBusinessCreateRequest,
   VideoBusinessPreflight,
@@ -17,12 +18,14 @@ import type {
 import { loadShotGenerationScope } from './shot-media-plan.ts';
 import type {
   DramaVideos,
+  ShotVideoEditInput,
   ShotVideoGenerationInput,
   ShotVideoPlan,
   ShotVideoResult,
   ShotVideoTarget,
   ShotVideoTaskRow,
 } from './shot-video-contracts.ts';
+import { planShotVideoEdit } from './shot-video-edit.ts';
 import { planShotVideos } from './shot-video-plan.ts';
 import { currentMediaShot } from './storyboard-references.ts';
 import type { StoryboardStore } from './storyboard-store.ts';
@@ -108,7 +111,7 @@ export class ShotVideoStore {
   async create(
     ownerId: string,
     scope: ShotMediaScope,
-    input: ShotVideoGenerationInput,
+    input: ShotVideoGenerationInput | ShotVideoEditInput,
     videos: DramaVideos,
     resolveVoiceAssets?: VoiceReferenceAssetLookup,
   ) {
@@ -133,6 +136,35 @@ export class ShotVideoStore {
         scope,
         input.baseRevision,
       );
+      if ('mode' in input) {
+        const shot = scene.shots[0]!;
+        const assetId = await this.storyboard.videoCandidateAsset(
+          client,
+          ownerId,
+          shot.id,
+          input.candidateId,
+        );
+        const [asset] = await loadDramaProjectMedia(client, ownerId, scene.project.id, [assetId]);
+        const { edit, request } = await planShotVideoEdit(ownerId, shot, input, asset!, videos);
+        return {
+          scene,
+          edit,
+          planned: {
+            targets: [
+              { shotId: shot.id, revision: shot.revision, request },
+            ] satisfies ShotVideoTarget[],
+            results: [
+              {
+                shotId: shot.id,
+                jobId: null,
+                candidateIds: [],
+                status: 'pending',
+                errorCode: null,
+              },
+            ] satisfies ShotVideoResult[],
+          },
+        };
+      }
       const route = await videos.admissionForBusiness(
         actor,
         input.modelRef,
@@ -156,7 +188,7 @@ export class ShotVideoStore {
       return { scene, planned };
     });
     if ('previous' in local) return local.previous;
-    const { scene, planned } = local;
+    const { scene, planned, edit } = local;
     const requests = planned.targets.flatMap(({ request }) => (request === null ? [] : [request]));
     let preflight: VideoBusinessPreflight | null = null;
     try {
@@ -183,6 +215,7 @@ export class ShotVideoStore {
           setId: scene.setId,
           targets: planned.targets,
           preflight,
+          ...(edit === undefined ? {} : { edit }),
         };
         await this.checkCurrent(client, ownerId, scene.project.id, plan, scope, input.baseRevision);
         const taskId = createId();
@@ -244,7 +277,7 @@ export class ShotVideoStore {
     ownerId: string,
     projectId: string,
     itemId: string,
-    input: ShotVideoGenerationInput,
+    input: Pick<ShotVideoGenerationInput, 'requestId' | 'modelRef' | 'baseRevision'>,
     plan: ShotVideoPlan,
     results: readonly ShotVideoResult[],
   ) {

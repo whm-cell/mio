@@ -123,16 +123,13 @@ export class ShotMediaEdits {
       db.replay(client, ownerId, `${action}:shot:${shotId}`, input.requestId, input, async () => {
         const { shot } = await this.storyboards.loadShot(client, ownerId, shotId);
         checkRevision(shot.revision, input.baseRevision);
-        const source = (
-          await client.query<{ assetId: string }>(
-            `SELECT asset_id AS "assetId" FROM mio_drama_shot_candidates
-             WHERE shot_id=$1 AND id=$2 AND media_type='video'`,
-            [shotId, input.candidateId],
-          )
-        ).rows[0];
-        if (source === undefined)
-          throw new DramaError(HTTP_STATUS.NOT_FOUND, 'CANDIDATE_NOT_FOUND');
-        const { request, output, target } = mediaEditPlan(input, source.assetId);
+        const assetId = await this.storyboards.videoCandidateAsset(
+          client,
+          ownerId,
+          shotId,
+          input.candidateId,
+        );
+        const { request, output, target } = mediaEditPlan(input, assetId);
         const plan: MediaEditScope = {
           episodeId: shot.episodeId,
           setId: shot.setId,

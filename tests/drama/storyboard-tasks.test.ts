@@ -722,7 +722,7 @@ it('fills imported workbook prompts by explicit row key while retaining the set,
   expect(await task(projectId, pending.id)).toMatchObject({
     state: 'succeeded',
     templateVersion: 'drama.storyboard_workbook@v1',
-    output: { mode: 'workbook', fallbackRows: [], storyboardSet: { id: before.set.id } },
+    output: { mode: 'workbook', storyboardSet: { id: before.set.id } },
   });
   const after = await board(episodeId);
   expect(after.set.sourceId).toBe(source.id);
@@ -848,7 +848,7 @@ it('matches workbook speakers using aliases proven by extraction and preserves a
   );
   expect(await task(projectId, pending.id)).toMatchObject({
     state: 'succeeded',
-    output: { fallbackRows: [] },
+    output: { mode: 'workbook' },
   });
   const after = await board(episodeId);
   expect(after.shots.map(({ subjectIds }) => subjectIds)).toEqual([
@@ -870,7 +870,7 @@ it('matches workbook speakers using aliases proven by extraction and preserves a
   ]);
 });
 
-it('keeps an unlisted longer name distinct from a known character in free workbook text', async () => {
+it('matches Chinese names in workbook prose without guessing a word from the next character', async () => {
   const { projectId, episode } = await projectEpisode();
   const character = await addSubject(projectId, 'character', '张三');
   const scene = await addSubject(projectId, 'scene', '镇门');
@@ -883,7 +883,7 @@ it('keeps an unlisted longer name distinct from a known character in free workbo
         name,
         rows: [
           ['镜号', '动作描述', '时长'],
-          [1, '张三丰走到镇门。', 8],
+          [1, '张三眺望镇门。', 8],
           [2, '张三走到镇门。', 5],
         ],
       },
@@ -912,16 +912,16 @@ it('keeps an unlisted longer name distinct from a known character in free workbo
   );
   expect(await task(projectId, pending.id)).toMatchObject({
     state: 'succeeded',
-    output: { fallbackRows: [] },
+    output: { mode: 'workbook' },
   });
   const output = await board(episode.id);
   expect(output.shots.map(({ subjectIds }) => subjectIds)).toEqual([
-    [scene.id],
+    [character.id, scene.id],
     [character.id, scene.id],
   ]);
 });
 
-it('recovers an old single-episode import by matching original facts, records fallback and rejects unverifiable rows', async () => {
+it('retains old imported shots on invalid or truncated workbook output and only saves verified rows', async () => {
   const { projectId, episode } = await projectEpisode();
   const assetId = await f.uploadOriginal(
     '单集原表.xlsx',
@@ -938,33 +938,48 @@ it('recovers an old single-episode import by matching original facts, records fa
   const clearSourceRow = () =>
     f.pool.query('UPDATE mio_drama_shots SET source_row=NULL WHERE set_id=$1', [imported.set.id]);
   await clearSourceRow();
-  const requests = f.modelRequests.length;
-  f.respond(
-    workbookAnswer([
-      { sourceKey: '错误原行', imagePrompt: 'Freeze the action.', videoPrompt: '推镜。' },
-    ]),
-  );
-  f.respond(
-    workbookAnswer([{ sourceKey: '单集镜头:5', imagePrompt: '中文图词', videoPrompt: '推镜。' }]),
-  );
+  const before = await board(episode.id);
   const workbookRun = (baseSetRevision: number) =>
     callTask(episode.id, 'generations', {
       requestId: randomUUID(),
       baseSetRevision,
       source: 'workbook',
     });
-  const pending = await json<StoryboardTaskRow>(await workbookRun(imported.set.revision), 202);
+  const wrong = workbookAnswer([
+    { sourceKey: '错误原行', imagePrompt: 'Freeze the action.', videoPrompt: '推镜。' },
+  ]);
+  const valid = workbookAnswer([
+    {
+      sourceKey: '单集镜头:5',
+      imagePrompt: 'Freeze the lantern in midair.',
+      videoPrompt: '镜头跟随灯笼抬起。',
+    },
+  ]);
+  for (const errorCode of ['MODEL_OUTPUT_INVALID', 'MODEL_OUTPUT_TRUNCATED'] as const) {
+    const requests = f.modelRequests.length;
+    f.respond(wrong);
+    f.respond(wrong, errorCode === 'MODEL_OUTPUT_TRUNCATED' ? 'max-tokens' : undefined);
+    const pending = await json<StoryboardTaskRow>(await workbookRun(before.set.revision), 202);
+    expect(await task(projectId, pending.id)).toMatchObject({
+      state: 'failed',
+      errorCode,
+      output: null,
+    });
+    expect(f.modelRequests).toHaveLength(requests + 2);
+    expect(await board(episode.id)).toEqual(before);
+  }
+  const requests = f.modelRequests.length;
+  f.respond(valid);
+  const pending = await json<StoryboardTaskRow>(await workbookRun(before.set.revision), 202);
   expect(await task(projectId, pending.id)).toMatchObject({
     state: 'succeeded',
-    output: {
-      fallbackRows: [{ sheetName: '单集镜头', rowNumber: 5, reason: 'MODEL_OUTPUT_INVALID' }],
-    },
+    output: { mode: 'workbook' },
   });
   const after = await board(episode.id);
   expect(after.shots[0]).toMatchObject({
     sourceRow: { sheetName: '单集镜头', rowNumber: 5 },
-    imagePrompt: expect.stringContaining('Freeze the action'),
-    videoPrompt: expect.stringContaining(storyboardShotRow[1]),
+    imagePrompt: 'Freeze the lantern in midair.',
+    videoPrompt: '镜头跟随灯笼抬起。',
     description: storyboardShotRow[1],
   });
   await clearSourceRow();
@@ -973,7 +988,7 @@ it('recovers an old single-episode import by matching original facts, records fa
     '旧镜头无可验证的原表描述',
   ]);
   await error(await workbookRun(after.set.revision), 409, 'STORYBOARD_WORKBOOK_ROW_CONFLICT');
-  expect(f.modelRequests).toHaveLength(requests + 2);
+  expect(f.modelRequests).toHaveLength(requests + 1);
 });
 
 it('settles conflicting storyboard revisions and keeps an interrupted request unknown without another attempt', async () => {

@@ -1,7 +1,7 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { DramaError } from './contracts.ts';
-import type { WorkspaceRow } from './contracts.ts';
+import type { EpisodeRow, WorkspaceRow } from './contracts.ts';
 import type { DramaDatabase } from './database.ts';
 import { checkRevision, workspaceColumns } from './database.ts';
 import type {
@@ -9,14 +9,13 @@ import type {
   ScriptRevision,
   ScriptWorkspaceRow,
   ScriptStructure,
-  StructureItem,
+  ScriptBlueprint,
   StructureRow,
 } from './script-contracts.ts';
 
-type SummaryItem = Pick<StructureItem, 'itemId' | 'title' | 'summary'> & {
+export type DialogueEpisode = Pick<EpisodeRow, 'itemId' | 'episodeNumber' | 'title' | 'summary'> & {
   readonly text: string | null;
 };
-type StructureSummary = Omit<ScriptStructure, 'items'> & { readonly items: readonly SummaryItem[] };
 
 export const structureColumns = `revision,data,published_revision AS "publishedRevision",published_data AS "publishedData"`;
 const revisionColumns = `id,revision,source,text,stage,structure,dialogue_settings AS "dialogueSettings",restored_from AS "restoredFrom",created_at AS "createdAt"`;
@@ -71,42 +70,64 @@ export class ScriptWorkspace {
     ).rows[0]!;
   }
 
-  /** Use the formal edit where the working item still carries its last published body. */
-  async dialogueStructure(
+  /** Project the effective bodies once. An over-budget snapshot transfers only its requested episode. */
+  async dialogueSource(
     client: PoolClient,
     ownerId: string,
     projectId: string,
     bodyBudget: number | null,
-    targetItemId?: string,
+    target: number | 'last' | undefined,
+    includeStructure = false,
   ) {
     const { rows } = await client.query<{
-      readonly data: StructureSummary | null;
-      readonly publishedItemIds: readonly string[] | null;
+      readonly blueprint: ScriptBlueprint | null;
+      readonly current: ScriptStructure | null;
+      readonly episodes: DialogueEpisode[];
     }>(
-      `SELECT CASE WHEN data IS NULL OR data='null'::jsonb THEN NULL ELSE
-        (data - 'items') || jsonb_build_object('items',ARRAY(
-          SELECT jsonb_build_object('itemId',item->'itemId','title',item->'title','summary',item->'summary',
-            'text', CASE WHEN $3::integer IS NULL OR sum(octet_length(body)) OVER ()<=$3
-              OR item->>'itemId'=$4 THEN body END)
-          FROM (
-            SELECT draft.item,draft.position,
-              CASE WHEN formal.id IS NOT NULL AND prior.item->>'text'=draft.item->>'text'
-                THEN formal.text ELSE draft.item->>'text' END AS body
-            FROM jsonb_array_elements(data->'items') WITH ORDINALITY draft(item,position)
-            LEFT JOIN jsonb_array_elements(published_data->'items') prior(item)
-              ON prior.item->>'itemId'=draft.item->>'itemId'
-            LEFT JOIN mio_drama_episodes formal ON formal.owner_id=s.owner_id
-              AND formal.project_id=s.project_id AND formal.item_id::text=draft.item->>'itemId'
-          ) resolved ORDER BY position
-        )) END AS data,
-        CASE WHEN jsonb_typeof(published_data->'items')='array' THEN ARRAY(
-          SELECT item->>'itemId' FROM jsonb_array_elements(published_data->'items')
-            WITH ORDINALITY i(item,position) ORDER BY position
-        ) END AS "publishedItemIds"
-       FROM mio_drama_structures s WHERE owner_id=$1 AND project_id=$2`,
-      [ownerId, projectId, bodyBudget, targetItemId ?? null],
+      `WITH story AS (
+         SELECT data, published_data->'items' AS published FROM mio_drama_structures
+         WHERE owner_id=$1 AND project_id=$2 AND data IS NOT NULL AND data<>'null'::jsonb
+       ), formal AS (
+         SELECT item_id,episode_number,title,summary,text FROM mio_drama_episodes
+         WHERE owner_id=$1 AND project_id=$2
+       ), working AS (
+         SELECT d.* FROM story s, jsonb_array_elements(s.data->'items') WITH ORDINALITY d(item,position)
+       ), published AS (
+         SELECT p.* FROM story s, jsonb_array_elements(s.published) WITH ORDINALITY p(item,position)
+       ), numbering AS (
+         SELECT count(*) AS count, bool_and(p.item->'itemId' IS NOT DISTINCT FROM d.item->'itemId') AS retained
+         FROM published p LEFT JOIN working d USING (position)
+       ), episodes AS (
+         SELECT d.position, d.item->>'itemId' AS id, d.item->>'title' AS title, d.item->>'summary' AS summary,
+           CASE WHEN n.retained THEN COALESCE(f.episode_number,
+             (SELECT COALESCE(max(episode_number),0) FROM formal)+d.position-n.count)
+             ELSE d.position END AS number,
+           CASE WHEN f.item_id IS NOT NULL AND p.item->>'text'=d.item->>'text'
+             THEN f.text ELSE d.item->>'text' END AS body
+         FROM numbering n, working d
+         LEFT JOIN published p ON p.item->>'itemId'=d.item->>'itemId'
+         LEFT JOIN formal f ON f.item_id::text=d.item->>'itemId'
+         UNION ALL
+         SELECT episode_number,item_id::text,title,summary,episode_number,text FROM formal
+         WHERE NOT EXISTS (SELECT 1 FROM story)
+       )
+       SELECT (SELECT data-'items' FROM story) AS blueprint,
+         CASE WHEN $6 THEN (SELECT data FROM story) END AS current,
+         ARRAY(SELECT jsonb_build_object('itemId',id,'episodeNumber',number,'title',title,'summary',summary,
+           'text',CASE WHEN $3::integer IS NULL OR sum(octet_length(body)) OVER ()<=$3
+             OR number=$4 OR ($5 AND number=max(number) OVER ())
+             OR ($6 AND EXISTS (SELECT 1 FROM story)) THEN body END)
+           FROM episodes ORDER BY position) AS episodes`,
+      [
+        ownerId,
+        projectId,
+        bodyBudget,
+        typeof target === 'number' ? target : null,
+        target === 'last',
+        includeStructure,
+      ],
     );
-    return rows[0] ?? null;
+    return rows[0]!;
   }
 
   async effectiveStructure(
@@ -115,16 +136,14 @@ export class ScriptWorkspace {
     projectId: string,
     current: ScriptStructure,
   ) {
-    const source = (await this.dialogueStructure(client, ownerId, projectId, null))?.data;
-    return source
-      ? {
-          ...current,
-          items: current.items.map((item, index) => {
-            const text = source.items[index]?.text;
-            return text == null || text === item.text ? item : { ...item, text };
-          }),
-        }
-      : current;
+    const { episodes } = await this.dialogueSource(client, ownerId, projectId, null, undefined);
+    return {
+      ...current,
+      items: current.items.map((item, index) => {
+        const text = episodes[index]!.text!;
+        return text === item.text ? item : { ...item, text };
+      }),
+    };
   }
 
   async requireStructure(

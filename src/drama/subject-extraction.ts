@@ -140,75 +140,39 @@ export function proofNames(
   ];
 }
 
-const wordSegments = new Intl.Segmenter('zh', { granularity: 'word' });
-const narrativeFollowers = new Set(
-  '的地得了着过在有说问答叫喊看望听提拿抱持戴披穿换脱追跑走停站坐等请来去回出入登拾捡放递搬开关推拉拍碰是一把被给向从将为对同和与及或且也又就正未已皆都再仍可会要能想不没却依',
-);
-const singleHan = /^\p{Script=Han}$/u;
-const rightNameJoiner = /^[-'’·][\p{L}\p{N}]/u;
-const leftNameJoiner = /[\p{L}\p{N}][-'’·]$/u;
-
-/** Whether a known label occupies a complete name at this occurrence in the prose. */
-export function subjectNameBoundary(source: string, start: number, end: number): boolean {
-  const windowStart = Math.max(0, start - 24);
-  const window = source.slice(windowStart, end + 24).toWellFormed();
-  const segments = wordSegments.segment(window);
-  const left = start - windowStart;
-  const right = end - windowStart;
-  if (segments.containing(left)?.index !== left) return false;
-  if (right < window.length && segments.containing(right)?.index !== right) return false;
-  if (rightNameJoiner.test(window.slice(right)) || leftNameJoiner.test(window.slice(0, left)))
-    return false;
-  const next = segments.containing(right)?.segment ?? '';
-  // An unmarked, adjacent Han character can be the remainder of a longer name.
-  return !singleHan.test(next) || narrativeFollowers.has(next);
+function wordCharacter(value: string): boolean {
+  return (
+    value === '_' || (value >= '0' && value <= '9') || value.toLowerCase() !== value.toUpperCase()
+  );
 }
 
-export function sourceMentionsSubject(
+/** Return the first complete name in the requested span of the original source. */
+export function subjectMentionIndex(
   source: string,
   name: string,
-  quote = source,
-  completeNames: readonly string[] = [],
-): boolean {
-  if (!name || !quote) return false;
-  for (let start = source.indexOf(quote); start >= 0; start = source.indexOf(quote, start + 1)) {
-    const limit = start + quote.length;
-    for (
-      let at = source.indexOf(name, start);
-      at >= 0 && at + name.length <= limit;
-      at = source.indexOf(name, at + 1)
-    ) {
-      const end = at + name.length;
-      const embedded = completeNames.some((label) => {
-        if (label.length <= name.length) return false;
-        const offset = label.indexOf(name);
-        return offset >= 0 && at >= offset && source.startsWith(label, at - offset);
-      });
-      if (!embedded && subjectNameBoundary(source, at, end)) return true;
-    }
-  }
-  return false;
-}
-
-export function quoteSupportsAlias(quote: string, name: string, alias: string): boolean {
-  if (subjectNameKey(name) === subjectNameKey(alias) || !sourceMentionsSubject(quote, name))
-    return false;
-  const source = quote;
-  const relationship = (left: string, right: string) => {
-    const start = source.indexOf(left) + left.length;
-    const end = source.indexOf(right, start);
-    if (end < 0) return false;
-    const between = source.slice(start, end).trim();
-    if (/^[（(]$/u.test(between) && /^[）)]/u.test(source.slice(end + right.length).trimStart()))
-      return true;
-    const connector = between.replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
-    return /^(?:也就是|也叫|又叫|又名|别名(?:是|为)?|绰号(?:是|为)?|外号(?:是|为)?|昵称(?:是|为)?|简称|人称|被称作|化名|aka|alsoknownas|nicknamed)$/u.test(
-      connector,
+  completeNames: readonly string[],
+  from = 0,
+  limit = source.length,
+): number {
+  for (
+    let at = source.indexOf(name, from);
+    at >= 0 && at + name.length <= limit;
+    at = source.indexOf(name, at + 1)
+  ) {
+    const end = at + name.length;
+    if (
+      (wordCharacter(name.charAt(0)) && wordCharacter(source.charAt(at - 1))) ||
+      (wordCharacter(name.charAt(name.length - 1)) && wordCharacter(source.charAt(end)))
+    )
+      continue;
+    const embedded = completeNames.some(
+      (longer) =>
+        longer.length > name.length &&
+        source.slice(Math.max(0, end - longer.length), at + longer.length).includes(longer),
     );
-  };
-  return (
-    sourceMentionsSubject(quote, alias) && (relationship(name, alias) || relationship(alias, name))
-  );
+    if (!embedded) return at;
+  }
+  return -1;
 }
 
 function reviewedFacts(entry: SubjectRoster['reviewed'][number] | undefined) {
@@ -231,14 +195,16 @@ export function completeReviewedSubjects(
   const seen = new Set(rows.map((row) => groupOf(row)!));
   const episodeId = source.episodes[0]!.id;
   const additions: ExtractedSubject[] = [];
-  const completeNames = [...source.roster.known, ...source.roster.reviewed, ...rows].map(
-    ({ name }) => name,
-  );
+  const completeNames = [
+    ...source.roster.known.flatMap(({ name, aliases }) => [name, ...aliases]),
+    ...source.roster.reviewed.map(({ name }) => name),
+    ...rows.flatMap(({ name, aliases }) => [name, ...(aliases ?? [])]),
+  ];
   for (const { kind, name } of source.roster.listed) {
     const group = groupOf({ kind, name });
     if (group && seen.has(group)) continue;
-    const quote = proofNames(source, kind, name).find((label) =>
-      sourceMentionsSubject(source.text, label, source.text, completeNames),
+    const quote = proofNames(source, kind, name).find(
+      (label) => subjectMentionIndex(source.text, label, completeNames) >= 0,
     );
     if (quote === undefined) continue;
     const canonical = group?.name ?? name;
@@ -284,9 +250,9 @@ export function combineSubjectContributions(
       ...rows[0]!,
       ...preferredSubjectFacts([...rows, reviewedFacts(reviewed.get(group))]),
       name: group.name,
-      aliases: [
-        ...new Set([...group.entries.values(), ...rows.flatMap(({ aliases }) => aliases ?? [])]),
-      ].filter((label) => label !== group.name),
+      aliases: [...group.entries.values()].filter(
+        (name) => name !== group.name && groupOf({ kind: rows[0]!.kind, name }) === group,
+      ),
       episodeIds: [...new Set(rows.flatMap((row) => row.episodeIds))],
       appearances: Array.from(appearances, ([episodeId, facts]) => ({ episodeId, facts })),
     };

@@ -14,7 +14,7 @@ import { readStoryboardWorkbookRows } from './storyboard-workbook-source.ts';
 import type { ReadStoryboardWorkbook, WorkbookSource } from './storyboard-workbook-source.ts';
 import { planWorkbookPrompts, workbookTemplateVersion } from './storyboard-workbook-spec.ts';
 import type { SubjectAppearance, SubjectRow } from './subject-contracts.ts';
-import { sourceMentionsSubject } from './subject-extraction.ts';
+import { subjectMentionIndex } from './subject-extraction.ts';
 import { acceptSubjectFacts, preferredSubjectFacts } from './subject-facts.ts';
 import { subjectColumns } from './subjects.ts';
 import { STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST } from './storyboard-task-contracts.ts';
@@ -85,11 +85,7 @@ function scopedFacts(
       required.has(id) ||
       (includeEpisode && inEpisode) ||
       source.includes(`@[${id}]`) ||
-      names[index]!.some((alias) =>
-        kind === 'character'
-          ? sourceMentionsSubject(source, alias, source, completeNames)
-          : source.includes(alias),
-      )
+      names[index]!.some((alias) => subjectMentionIndex(source, alias, completeNames) >= 0)
     )
       return subject;
     // Keep the closed R dictionary and admission revision even when dropping unrelated facts.

@@ -14,7 +14,7 @@ import {
 import type { ExtractedSubject, SubjectPromptInput } from './subject-contracts.ts';
 import { compileSubjectPrompt } from './subject-compiler.ts';
 import { imagePromptWithinBudget } from '../generations/image/contracts.ts';
-import { proofNames, quoteSupportsAlias, sourceMentionsSubject } from './subject-extraction.ts';
+import { proofNames, subjectMentionIndex, subjectNameKey } from './subject-extraction.ts';
 
 const subjectKeys = [
   'kind',
@@ -157,15 +157,37 @@ function parseSubjects(
   return { ok: true, value: output };
 }
 
+function quoteNamesSubject(
+  source: string,
+  quote: string,
+  names: readonly string[],
+  completeNames: readonly string[],
+): boolean {
+  for (let start = source.indexOf(quote); start >= 0; start = source.indexOf(quote, start + 1)) {
+    if (
+      names.every(
+        (name) =>
+          subjectMentionIndex(source, name, completeNames, start, start + quote.length) >= 0,
+      )
+    )
+      return true;
+  }
+  return false;
+}
+
 function extractionProof(
   item: Readonly<Record<string, unknown>>,
   row: ExtractedSubject,
   input: SubjectPromptInput,
 ): ParseResult<Pick<ExtractedSubject, 'aliases' | 'appearances'>> {
   const labels = proofNames(input, row.kind, row.name);
-  const completeNames = [...(input.roster?.known ?? []), ...(input.roster?.reviewed ?? [])]
-    .filter(({ kind }) => kind === row.kind)
-    .map(({ name }) => name);
+  const completeNames = [
+    row.name,
+    ...input
+      .roster!.known.filter(({ kind }) => kind === row.kind)
+      .flatMap(({ name, aliases }) => [name, ...aliases]),
+    ...input.roster!.reviewed.filter(({ kind }) => kind === row.kind).map(({ name }) => name),
+  ];
   if (
     !Array.isArray(item.evidence) ||
     item.evidence.length < 1 ||
@@ -175,7 +197,7 @@ function extractionProof(
         text(quote, 960) &&
         quote.trim() &&
         Array.from(quote).length <= 240 &&
-        labels.some((label) => sourceMentionsSubject(input.text, label, quote, completeNames)),
+        labels.some((label) => quoteNamesSubject(input.text, quote, [label], completeNames)),
     )
   )
     return invalid('Evidence must quote this episode fragment verbatim and name the subject.');
@@ -188,7 +210,15 @@ function extractionProof(
         text(alias, 400) &&
         alias.trim() &&
         Array.from(alias).length <= 100 &&
-        evidence.some((quote) => quoteSupportsAlias(quote, row.name, alias.trim())),
+        subjectNameKey(alias.trim()) !== subjectNameKey(row.name) &&
+        evidence.some((quote) =>
+          quoteNamesSubject(
+            input.text,
+            quote,
+            [row.name, alias.trim()],
+            [...completeNames, alias.trim()],
+          ),
+        ),
     )
   )
     return invalid('Alias evidence must name the same subject and both spellings.');

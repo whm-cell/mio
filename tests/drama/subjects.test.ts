@@ -5,8 +5,9 @@ import type { ProjectRow, EpisodeRow, WorkspaceRow } from '../../src/drama/contr
 import type { CandidateRow, SubjectRow } from '../../src/drama/subject-contracts.ts';
 import { subjectSpec } from '../../src/drama/subject-spec.ts';
 import {
+  combineSubjectContributions,
   completeReviewedSubjects,
-  sourceMentionsSubject,
+  subjectMentionIndex,
 } from '../../src/drama/subject-extraction.ts';
 import { compileSubjectPrompt } from '../../src/drama/subject-compiler.ts';
 import { SubjectImageRunner } from '../../src/drama/subject-image-runner.ts';
@@ -433,19 +434,19 @@ it('rejects invalid prop/model outputs once, deterministic chunks before dispatc
     subject: null,
   };
   const grounded = subjectSpec('subject_extract', undefined, true);
-  const cooccurrence = '白守一转过身，看见老白坐在门边。';
-  expect(
-    grounded.parseAndValidate(
-      JSON.stringify({
-        subjects: [proved(extracted('白守一'), cooccurrence, ['老白'])],
-      }),
-      {
-        ...input,
-        text: cooccurrence,
-        roster: { known: [], reviewed: [], listed: [] },
-      },
-    ).ok,
-  ).toBe(false);
+  const source = '白守一披上外套，街坊在门口唤他老白。';
+  const evidence = {
+    ...input,
+    text: source,
+    roster: { known: [], reviewed: [], listed: [] },
+  };
+  for (const [quote, accepted] of [
+    [source, true],
+    ['白守一披上外套', false],
+  ] as const) {
+    const raw = JSON.stringify({ subjects: [proved(extracted('白守一'), quote, ['老白'])] });
+    expect(grounded.parseAndValidate(raw, evidence).ok).toBe(accepted);
+  }
   expect(
     spec.parseAndValidate(
       JSON.stringify({
@@ -645,7 +646,7 @@ it('carries reviewed appearances and exact evidence across chunks and refreshes 
   const base = `/api/v1/drama-projects/${p.id}`;
   const name = '白守一';
   const alias = '老白';
-  const debut = '守门人白守一，也就是老白，穿青色短褂来到旧剧场。';
+  const debut = '守门人白守一穿青色短褂来到旧剧场，邻里唤他老白。';
   const later = '白守一拾起随身铜印。';
   const disguise = '老白换上白色戏服，在台口守候。';
   const newcomer = '夜哨阿荧提灯闯进门来。';
@@ -928,6 +929,7 @@ it('keeps complete names distinct, leaves a shared alias unresolved, and rejects
     const held = await subject(p.id, { name: '小陈' });
     await json(await call(path(held.id), { baseRevision: held.revision, name }, 'PATCH'));
   }
+  await subject(p.id, { name: '张三丰' });
   const quotes = [
     'A-1 是蓝队的门卫。',
     'A1 是红队的首领。',
@@ -989,12 +991,38 @@ it('keeps complete names distinct, leaves a shared alias unresolved, and rejects
     styleProfile: '',
     subject: null,
     episodes: [{ id: episodes[3]!.id, label: '第四集' }],
-    roster: { reviewed: [reviewed], known: [], listed: [reviewed] },
+    roster: {
+      reviewed: [reviewed],
+      known: [{ kind: 'character' as const, name: '张三丰', aliases: [] }],
+      listed: [reviewed],
+    },
   };
-  expect(sourceMentionsSubject(source.text, '张三')).toBe(false);
+  expect(subjectMentionIndex(source.text, '张三', ['张三丰'])).toBe(-1);
+  expect(subjectMentionIndex('灯照着张三眺望远方。', '张三', [])).toBe(3);
+  const latin = 'Anna 遇见 Ann2 和 Ann。';
+  expect(subjectMentionIndex(latin, 'Ann', [])).toBe(latin.lastIndexOf('Ann'));
+  expect(subjectMentionIndex('A12 与 312 并列', '12', [])).toBe(-1);
   expect(completeReviewedSubjects([], source)).toEqual([]);
   expect(completeReviewedSubjects([], { ...source, text: '张三走进大门。' })).toMatchObject([
     { name: '张三', episodeIds: [episodes[3]!.id] },
+  ]);
+});
+
+it('keeps aliases with a unique owner when episode contributions merge', () => {
+  const row = (name: string, aliases: string[]) => ({
+    ...extracted(name),
+    kind: 'character' as const,
+    episodeIds: [],
+    aliases,
+  });
+  const merged = combineSubjectContributions([
+    [row('小林', ['阿林', '队长'])],
+    [row('大林', ['队长'])],
+    [row('队长', [])],
+  ]);
+  expect(merged.map(({ name, aliases }) => ({ name, aliases }))).toEqual([
+    { name: '小林', aliases: ['阿林'] },
+    { name: '大林', aliases: [] },
   ]);
 });
 

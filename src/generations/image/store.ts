@@ -131,14 +131,18 @@ async function settleImageQuery(
     : { state: 'failed', code: outcome.code };
 }
 
+type NotifyImageSettled = (contextType: string | undefined) => void;
+
 export class GenerationStore {
   private readonly pool: Pool;
   private readonly videos: VideoGenerationStore;
+  private readonly notifySettled: NotifyImageSettled | undefined;
   private executor: PoolClient | undefined;
   private executorFailure: (() => void) | undefined;
 
-  constructor(pool: Pool) {
+  constructor(pool: Pool, notifySettled?: NotifyImageSettled) {
     this.pool = pool;
+    this.notifySettled = notifySettled;
     this.videos = new VideoGenerationStore(pool);
   }
 
@@ -362,7 +366,7 @@ export class GenerationStore {
   }
 
   async terminal(row: GenerationExecution, state: string, code: string | null): Promise<void> {
-    await transaction(this.pool, async (client) => {
+    const saved = await transaction(this.pool, async (client) => {
       const changed = await client.query(
         "UPDATE mio_image_executions SET phase='done',claim_id=NULL,snapshot=NULL,updated_at=now() WHERE job_id=$1 AND claim_id=$2 RETURNING job_id",
         [row.id, row.claim_id],
@@ -374,7 +378,9 @@ export class GenerationStore {
         );
         await recordGenerationCreationLog(client.query.bind(client), 'image', row.id, state, code);
       }
+      return changed.rowCount;
     });
+    if (saved) this.notifySettled?.(row.command.history?.context.contextType);
   }
 
   async submitted(row: GenerationExecution, taskId: string): Promise<void> {
@@ -482,7 +488,7 @@ export class GenerationStore {
     outputs: GeneratedObject[],
     outcome: ImageQueryOutcome | { state: MaterializationState; ref: CheckpointRef },
   ): Promise<string | undefined> {
-    return transaction(this.pool, async (client) => {
+    const settled = await transaction(this.pool, async (client) => {
       const owned = await client.query(
         'SELECT job_id FROM mio_image_executions WHERE job_id=$1 AND claim_id=$2 FOR UPDATE',
         [row.id, row.claim_id],
@@ -528,8 +534,10 @@ export class GenerationStore {
         'UPDATE mio_image_executions SET phase=$3,claim_id=NULL,checkpoint=$4,snapshot=NULL WHERE job_id=$1 AND claim_id=$2',
         [row.id, row.claim_id, phase, ref === null ? null : JSON.stringify(ref)],
       );
-      return state;
+      return { state, phase };
     });
+    if (settled?.phase === 'done') this.notifySettled?.(row.command.history?.context.contextType);
+    return settled?.state;
   }
 
   private async acceptOutputBatch(
@@ -756,12 +764,15 @@ export class GenerationStore {
   }
 }
 
-export async function createGenerationStore(databaseURL: string): Promise<GenerationStore> {
+export async function createGenerationStore(
+  databaseURL: string,
+  notifySettled?: NotifyImageSettled,
+): Promise<GenerationStore> {
   const pool = new Pool({ connectionString: databaseURL, max: 10, connectionTimeoutMillis: 5000 });
   pool.on('error', () => log.error('GENERATION_DATABASE_CONNECTION_ERROR'));
   try {
     await checkGenerationSchema(pool);
-    return new GenerationStore(pool);
+    return new GenerationStore(pool, notifySettled);
   } catch (error) {
     await pool.end();
     throw error;

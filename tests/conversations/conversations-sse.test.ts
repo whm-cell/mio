@@ -6,7 +6,6 @@ import type { Principal } from '../../src/conversations/contracts.ts';
 import { createConversationHandler } from '../../src/conversations/http.ts';
 import type { ConversationService } from '../../src/conversations/service.ts';
 import { createConversationService } from '../../src/conversations/service.ts';
-import { scriptDraftStream, startScriptDraft } from '../../src/conversations/script-draft.ts';
 import type { ConversationStore } from '../../src/conversations/store.ts';
 import { ConversationError } from '../../src/conversations/contracts.ts';
 import type { ConversationEngine } from '../../src/conversations/contracts.ts';
@@ -86,77 +85,6 @@ function streamHarness(service?: ConversationService) {
     close: endpoint.close,
   };
 }
-
-it.each([0, 1])(
-  'deduplicates queued original state against a cutoff snapshot at segment %i',
-  async (segment) => {
-    const h = streamHarness();
-    const requestId = 'script-request';
-    const truncation = { reason: 'max-tokens', message: '已达输出上限' } as const;
-    h.subscribed.mockImplementationOnce(async (_actor, conversationId, emit) => {
-      const original = {
-        conversationId,
-        requestId,
-        status: 'input-persisted' as const,
-        ...(segment > 0 && { scriptSegment: segment }),
-      };
-      emit({ type: 'state', receipt: original });
-      if (segment) emit({ type: 'state', receipt: { ...original, scriptSegment: segment + 1 } });
-      return {
-        snapshot: {
-          conversationId,
-          activeRequestId: null,
-          receipt: { ...original, status: 'completed', truncation },
-        },
-        close: vi.fn(),
-      };
-    });
-    try {
-      const stream = await h.open();
-      const frames = stream.write.mock.calls.map(([data]) =>
-        JSON.parse(String(data).split('\n')[1]!.slice(6)),
-      );
-      expect(frames).toHaveLength(segment ? 2 : 1);
-      expect(frames[0]).toMatchObject({
-        type: 'snapshot',
-        receipt: { status: 'completed', truncation },
-      });
-      if (segment)
-        expect(frames[1]).toMatchObject({
-          type: 'state',
-          receipt: { status: 'input-persisted', scriptSegment: segment + 1 },
-        });
-    } finally {
-      h.close();
-    }
-  },
-);
-
-it.each(['', '  '])('projects only recognized script controls with indent %j', (indent) => {
-  const visible = (parts: readonly string[]) => {
-    const emitted: string[] = [];
-    const stream = scriptDraftStream((event) => {
-      if (event.type === 'text') emitted.push(event.text);
-    }, 'draft');
-    for (const text of parts) stream.emit({ type: 'text', requestId: 'draft', text });
-    stream.finish();
-    return emitted.join('');
-  };
-  const ticks = String.fromCharCode(96).repeat(3);
-  const body =
-    '## 第1集：回家\n' + ticks + 'txt\n一封信\n' + ticks + '\n### 第1场：门厅\n小宁找到信。\n';
-  const parts = [indent + '<!-- mio-', 'draft:1 -->\n', body, indent + '<!-- mio-draft-end -->\n'];
-  for (const reply of [parts, [ticks + 'mark', 'down\n', ...parts, ticks]]) {
-    expect(visible(reply)).toBe(body);
-    expect(startScriptDraft(reply.join(''), false)).toMatchObject({
-      text: body.trim(),
-      complete: true,
-    });
-  }
-  const ordinary = '  ' + ticks + 'md\n' + body + '  <!-- mio-draft-end -->\n' + ticks;
-  expect(visible([ordinary.slice(0, 17), ordinary.slice(17)])).toBe(ordinary);
-  expect(startScriptDraft(ordinary, false)).toBeUndefined();
-});
 
 it('shares fresh checks for staggered streams and chooses a remaining member after the first exits', async () => {
   const h = streamHarness();

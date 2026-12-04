@@ -33,23 +33,6 @@ function rowKey({ sourceRow }: StoryboardWorkbookRow): string {
   return `${sourceRow.sheetName}:${sourceRow.rowNumber}`;
 }
 
-function resultRow(
-  row: StoryboardWorkbookRow,
-  imagePrompt: string,
-  videoPrompt: string,
-): StoryboardTaskChange {
-  return {
-    shotId: row.shot.id,
-    sourceRow: row.sourceRow,
-    changes: {
-      imagePrompt,
-      videoPrompt,
-      subjectIds: row.shot.subjectIds,
-      dialogues: row.shot.dialogues,
-    },
-  };
-}
-
 function parsePromptPair(
   item: Record<string, unknown>,
   row: StoryboardWorkbookRow,
@@ -83,7 +66,19 @@ function parsePromptPair(
   if (!image.ok) return image;
   const video = parseText(item.videoPrompt.trim(), rowRefs, [...path, 'videoPrompt']);
   if (!video.ok) return video;
-  return { ok: true as const, value: resultRow(row, image.value, video.value) };
+  return {
+    ok: true as const,
+    value: {
+      shotId: row.shot.id,
+      sourceRow: row.sourceRow,
+      changes: {
+        imagePrompt: image.value,
+        videoPrompt: video.value,
+        subjectIds: row.shot.subjectIds,
+        dialogues: row.shot.dialogues,
+      },
+    },
+  };
 }
 
 function parseWorkbookPrompts(
@@ -193,28 +188,4 @@ export function planWorkbookPrompts(
   for (let index = 0; index < rows.length; index += MAX_ROWS_PER_CHUNK)
     add(rows.slice(index, index + MAX_ROWS_PER_CHUNK));
   return { ...context, workbookChunks: chunks };
-}
-
-const frame = { 全景: 'wide shot', 中景: 'medium shot', 近景: 'medium close-up', 特写: 'close-up' };
-export function fallbackWorkbookPrompts({ rows }: WorkbookPromptInput) {
-  return rows.map((row) => {
-    const { shot } = row;
-    const subjects = shot.subjectIds.map((id) => `@[${id}]`).join(', ');
-    const image = [
-      `Freeze the action from the storyboard in a ${frame[shot.framing]}.`,
-      subjects && `Keep ${subjects} consistent with the supplied reference material.`,
-      'Match the specified camera angle, spatial composition, light direction and project style.',
-    ]
-      .filter(Boolean)
-      .join(' ');
-    const video = [
-      `${shot.durationSeconds} 秒内用${shot.framing}、${shot.cameraMotion}、${shot.angle}和${shot.composition}完成镜头。`,
-      shot.description,
-      shot.lighting,
-      shot.ambientSound,
-    ]
-      .filter(Boolean)
-      .join('\n');
-    return resultRow(row, image, Array.from(video).slice(0, 3000).join(''));
-  });
 }

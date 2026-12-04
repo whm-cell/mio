@@ -231,7 +231,9 @@ export class ShotVideoRunner {
         return false;
       }
       const publishHistory =
-        request.history.publish === false && final.outputs[0]?.assetId === registered[0]?.assetId;
+        edit !== undefined &&
+        request.history.publish === false &&
+        final.outputs[0]?.assetId === registered[0]?.assetId;
       await this.results.finish(client, task, index, next, videos, final, publishHistory);
     } catch (error) {
       if (task.input.edit && error instanceof HttpError && !outputUnavailable(error)) {

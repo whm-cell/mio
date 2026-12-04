@@ -170,7 +170,6 @@ it('migrates pre-truncation receipts in place without deriving a terminal marker
           truncation_reason: null,
           audio_context: null,
           input_message_id: null,
-          script_draft: null,
         },
       })),
     );
@@ -188,75 +187,6 @@ it('migrates pre-truncation receipts in place without deriving a terminal marker
       });
     }
     expect((await store.owned(actor, id)).active_request).toBeNull();
-  } finally {
-    await store?.close();
-    await pool.end();
-    await database.close();
-  }
-});
-
-it('keeps a settled manuscript checkpoint across restart and never reclaims a segment left in flight', async () => {
-  const database = await authDatabase();
-  const pool = new Pool({ connectionString: database.url });
-  const actor = { userId: randomUUID(), sessionId: randomUUID() };
-  const id = randomUUID();
-  const requestId = 'original';
-  const progress = { segment: 1, episodeCount: 3, episode: 2, scene: 3 };
-  let store: Awaited<ReturnType<typeof createConversationStore>> | undefined;
-  try {
-    await pool.query(conversationSchemaSQL);
-    store = await createConversationStore(database.url);
-    await store.create(actor, id, undefined, 'drama-script');
-    await store.setReady(id, true);
-    await store.receive(actor, id, requestId, 'digest', async () => undefined);
-    await store.inputPersisted(id, requestId, 'durable-native-id', {
-      revision: 3,
-      episodeCount: null,
-      maxBodyBytes: 256 * 1024,
-    });
-    const before = await store.turnInput(actor, id, requestId);
-    await store.claimDraftContinuation(
-      actor,
-      id,
-      requestId,
-      { ...progress, segment: 0 },
-      before.row,
-      true,
-    );
-    await store.finish(id, requestId, 'completed', undefined, 'max-tokens', progress);
-    await store.close();
-    store = await createConversationStore(database.url);
-
-    const recovered = await store.turnInput(actor, id, requestId);
-    expect(recovered).toMatchObject({
-      inputMessageId: 'durable-native-id',
-      receipt: { status: 'completed', scriptProgress: progress },
-      scriptDraft: { revision: 3, segment: 1 },
-    });
-    expect(
-      await store.claimDraftContinuation(actor, id, requestId, progress, recovered.row, false),
-    ).toMatchObject({
-      fresh: true,
-      receipt: { status: 'input-persisted' },
-    });
-    await store.close();
-    store = await createConversationStore(database.url);
-
-    const unknown = await store.turnInput(actor, id, requestId);
-    expect(unknown.receipt).toEqual({
-      conversationId: id,
-      requestId,
-      status: 'unknown',
-      error: 'PROCESS_INTERRUPTED',
-      scriptSegment: 2,
-    });
-    expect(unknown.scriptDraft?.segment).toBe(2);
-    expect(
-      await store.claimDraftContinuation(actor, id, requestId, progress, unknown.row, false),
-    ).toEqual({
-      fresh: false,
-      receipt: unknown.receipt,
-    });
   } finally {
     await store?.close();
     await pool.end();

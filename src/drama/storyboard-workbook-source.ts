@@ -5,7 +5,7 @@ import { IMPORT_MAX_BYTES, parseStoryboardWorkbook } from './imports/index.ts';
 import type { WorkbookShot } from './imports/index.ts';
 import type { ShotRow } from './storyboard-contracts.ts';
 import { freezeTaskShot, subjectNames } from './storyboard-spec-fields.ts';
-import { subjectNameBoundary } from './subject-extraction.ts';
+import { subjectMentionIndex } from './subject-extraction.ts';
 import type {
   StoryboardTaskSnapshot,
   StoryboardTaskSubject,
@@ -109,21 +109,13 @@ function workbookSubjectNames(subjects: readonly StoryboardTaskSubject[]) {
     for (const name of indexes.canonical.keys()) words.add(name);
     for (const alias of indexes.aliases.keys()) words.add(alias);
   }
-  const alternatives = [...words]
-    .sort((left, right) => right.length - left.length)
-    .map((name) => {
-      const literal = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const left = /^[a-z0-9_]/u.test(name) ? '(?<![a-z0-9_])' : '';
-      const right = /[a-z0-9_]$/u.test(name) ? '(?![a-z0-9_])' : '';
-      return `${left}${literal}${right}`;
-    });
   return {
     find(kind: SubjectKind, name: string) {
       const indexes = byKind.get(kind);
       const canonical = indexes?.canonical.get(name);
       return canonical === undefined ? indexes?.aliases.get(name) : canonical;
     },
-    mentions: alternatives.length ? new RegExp(alternatives.join('|'), 'gu') : null,
+    labels: [...words],
   };
 }
 
@@ -171,18 +163,13 @@ export async function readStoryboardWorkbookRows(
       }
       return false;
     });
-    if (names.mentions !== null) {
-      for (const match of text.matchAll(names.mentions)) {
-        const name = match[0];
-        const start = match.index;
-        const ids = inferredKinds
-          .filter(
-            (kind) => kind !== 'character' || subjectNameBoundary(text, start, start + name.length),
-          )
-          .map((kind) => names.find(kind, name))
-          .filter(Boolean);
-        if (ids.length === 1 && ids[0]) subjectIds.add(ids[0]);
-      }
+    const mentions = names.labels
+      .map((name) => ({ name, at: subjectMentionIndex(text, name, names.labels) }))
+      .filter(({ at }) => at >= 0)
+      .sort((a, b) => a.at - b.at);
+    for (const { name } of mentions) {
+      const ids = inferredKinds.map((kind) => names.find(kind, name)).filter(Boolean);
+      if (ids.length === 1 && ids[0]) subjectIds.add(ids[0]);
     }
     return {
       sourceRow: row.sourceRow,

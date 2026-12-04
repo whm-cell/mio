@@ -178,7 +178,6 @@ export type StoryboardReworkResult = StoryboardAnalysisResult | StoryboardExecut
 export interface StoryboardWorkbookResult {
   readonly mode: 'workbook';
   readonly changes: readonly StoryboardTaskChange[];
-  readonly fallbackRows: readonly (WorkbookRowLocation & { readonly reason: string })[];
   readonly storyboardSet?: StoryboardVersion;
 }
 export type StoryboardTaskOutput =

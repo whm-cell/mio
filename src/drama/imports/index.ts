@@ -10,7 +10,6 @@ import { readPdfScript } from './pdf.ts';
 import type { ImportedEpisode } from './shot-fields.ts';
 import { readStoryboardWorkbook } from './storyboard.ts';
 import { readWordScript } from './word.ts';
-import { readBinaryWordScript } from './word-binary.ts';
 
 export { IMPORT_MAX_BYTES } from './limits.ts';
 export { STORYBOARD_SHOT_FIELDS, workbookShotFields } from './shot-fields.ts';
@@ -44,9 +43,6 @@ export function parseScriptDocument(filename: string, bytes: Buffer): string {
     case '.markdown':
       content = readPlainScript(bytes);
       break;
-    case '.doc':
-      content = readBinaryWordScript(bytes);
-      break;
     case '.docx':
       content = readWordScript(bytes);
       break;
@@ -54,7 +50,9 @@ export function parseScriptDocument(filename: string, bytes: Buffer): string {
       content = readPdfScript(bytes);
       break;
     default:
-      return invalidImport('剧本须使用 TXT、Markdown、Word DOC／DOCX 或 PDF 格式');
+      return invalidImport(
+        '剧本须使用 TXT、Markdown、DOCX 或 PDF 格式，旧版 Word 请先转换为 .docx',
+      );
   }
   const text = content.replace(/\r\n?/gu, '\n');
   if (Buffer.byteLength(text) > MAX_SCRIPT_BYTES) return scriptTooLarge();

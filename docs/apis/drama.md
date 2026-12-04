@@ -293,11 +293,11 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 身份：active 项目所有者。
 
-输入：共同导入参数。支持 UTF-8 `.txt`（`text/plain`）和 `.md/.markdown`（`text/plain`、`text/markdown` 或 `text/x-markdown`）、`.doc`（`application/msword`，未加密 Word 97–2003 二进制）、`.docx`（OOXML Word MIME）、`.pdf`（`application/pdf`）的可提取文本。正文上限 256 KiB UTF-8。
+输入：共同导入参数。支持 UTF-8 `.txt`（`text/plain`）和 `.md/.markdown`（`text/plain`、`text/markdown` 或 `text/x-markdown`）、`.docx`（OOXML Word MIME）、`.pdf`（`application/pdf`）的可提取文本。正文上限 256 KiB UTF-8。
 
 成功：201 `{stage,text,revision,conversationId,source}`。
 
-错误：空正文、无文本层或不支持的文档返回 `400 IMPORT_INVALID`。正文超限返回 `413 SCRIPT_TOO_LARGE`。已发布状态须先 reopen，否则返回 `409 SCRIPT_PUBLISHED`。其余见导入原件与本域共同约定。
+错误：空正文、无文本层或不支持的文档返回 `400 IMPORT_INVALID`。上传旧版 `.doc` 时提示先转换为 `.docx`。正文超限返回 `413 SCRIPT_TOO_LARGE`。已发布状态须先 reopen，否则返回 `409 SCRIPT_PUBLISHED`。其余见导入原件与本域共同约定。
 
 副作用：同事务写入 `upload` 修订和 `SCRIPT_SOURCE` 持有。以手工整稿相同的规则存正文和阶段，清空当前草稿并保留已发布结构及分集。
 
@@ -515,9 +515,7 @@ GET Task 的 scriptProgress 可能包含 completedEpisodeNumbers、failedEpisode
 
 副作用：校验 owner、purpose、completed receipt 和持久 input_message_id。使用该原生用户消息判断写入范围，并读取同轮持久、非 interrupted 的助手正文。首稿和明确重写整稿要求连续集号、非空正文及指定集数。自动集数的整稿重写须覆盖至少现有集数，明确指定了更少的集数时可合并。整稿操作须直接指向全稿，例如「重写整稿，改成一集」或「把全剧压成一集」。撤回、冲突和无法确定全稿范围的追加要求保留为对话。续写从已有最大集号加一，仅追加新正文并跳过重复正文。局改须唯一定位指定集或场，保留其他集正文、条目 ID 与顺序。采纳与重放保持原有工作区锁和幂等事务。写入不调用模型、不新增 U1 历史，正式分集仍由发布更新。
 
-绑定工作区的整稿可按[已知截断后的同轮接续](conversations.md#post-apiv1conversationsidrequestsrequestidresume)取得统一正文。已确定截断的局部稿返回 applied=false，采纳成功只发生在最后一段完成后。若原工作区修订已改变，返回 409 SCRIPT_DRAFT_SOURCE_CHANGED。此前已用独立采纳 requestId 提交过局部稿时，合并完成后的采纳仍用原 turnRequestId，以新的采纳 requestId 发起。
-
-narration 模式的新整稿、重写和新分集要求每场用项目语言分别写出可见画面和可听旁白。支持“画面／旁白”与 “Visual／Narration” 段标签。人物对白与画外广播另列。指定单集时长并要求或给出分场估时，须能读取每场标题末尾的秒数且合计等于目标，估时用于剧本文案。未要求分场估时且正文未列估时，仍按单集目标提供节奏要求。仅本轮明确给出总时长且没有指定各场时长，也没有起止时间码时，可按原比例校齐全部可读的正整数估时。每场校齐前后至少 2 秒，余数按原场序稳定分配。用户明确每场等时或逐场给定时长时，按指定集号、场号或末场逐项核对。部分指令可识别而其余场时无法核对时，同样返回时长不符。续写先按原稿正文去重，再校对确实新增的集。采纳正文只替换估时数字，响应可带 `estimateAdjustment={targetSeconds,originalEpisodeSeconds}`。起止时间码须连续且与单集总时长及已列秒数相符，保留原值。缺少画面与旁白对应或无法校对估时时，201 applied=false 可分别带 `draftIssue: NARRATION_FORMAT_INVALID` 或 `draftIssue: SCENE_DURATION_MISMATCH`，当前稿、设置、修订保持原值。
+单集时长随设置传给模型。采纳保留正文中各场的原始时长表述。对话达到输出上限时，原回执带 `truncation.reason='max-tokens'`，已输出的文字保留在对话历史。用户可发送一条新消息明确要求续写。
 
 ### D3 主体、提示词与图片任务
 
@@ -527,7 +525,7 @@ narration 模式的新整稿、重写和新分集要求每场用项目语言分�
 
 D3 文本 action 为 subject_extract/subject_fields。新批量任务使用 `drama.subject_extract@v2`，整项字段整理使用 `drama.subject_fields@v1`，场景描述单栏使用 `drama.subject_fields@v2`。受理时冻结模型与已解析的项目风格。主体提取按分集和段落使用出站预算切块，三类字段整理使用各自的提示词。所有调用使用现有无会话 PromptRuntime 和闭合的 RefTable 引用，默认采样温度 0.2，单次校验修复温度 0.1。编辑栏属性使用角色 `role, appearance, personality, age, gender, background`、场景 `sceneType, timeSetting, atmosphere`、道具 `importance`。属性仍允许额外键，总计最多 32 项。
 
-抽取冻结已发布结构的名册、各正式分集按 itemId 对应的出场表以及已有主体名称与已确认别名。每条新结果须引当前片段的逐字原文，其中含同类完整名称或可唯一定位主体的已确认别名。标点与空格参与完整名称比对，多个主体共享的称呼须有完整名称才能确定归属。可据当前原文补齐出场表漏项，也接受有原文证据的名册外新主体。
+抽取冻结已发布结构的名册、各正式分集按 itemId 对应的出场表以及已有主体名称与已确认别名。每条新结果须引当前片段的逐字原文，其中含同类完整名称或可唯一定位主体的已确认别名。拉丁字母和数字须匹配完整词，中文名的命中位置须排除嵌在较长已知主体名中的情况。新增别名须与规范名出现在同一条原文证据中，且只归属一个同类主体。可据当前原文补齐出场表漏项，也接受有原文证据的名册外新主体。
 
 同一主体保留各集原文证据及该集各片段提取的事实。全局设定按集序取最早有值的事实，以后续事实补空，集内变装仍能从该集事实读取。重新提取所选分集时，新增、保留或撤下的出场都会触发全局模型字段重算。已失去全部依据的模型字段会清除。人工改名、手工设值、清空、删除属性键，以及缺少来源记录的非空设定均继续保留。其它集的关系及取证保留。
 
@@ -925,7 +923,7 @@ D3 文本 action 为 subject_extract/subject_fields。新批量任务使用 `dra
 
 全项目主体代号固定。预算有余时可带完整主体设定，需收缩时优先保留剧本、指令、既有镜头提及或已关联本集的主体事实。选镜返工以目标镜头为范围，工作簿补词以原行匹配的主体为范围。
 
-工作簿模式从当前 set 的 `sourceId` 验证所属原件与原表行，并将其冻结给 `drama.storyboard_workbook@v1`。工作表名开头的显式集号支持 `07_城门`、`07城门`、`07` 等写法。原表已填写的角色、场景和道具列按分隔项与各自类型的规范名或唯一别名精确匹配。未填写的列从画面和对白识别完整名称，同位置先匹配长名。旧已导入镜头按原件及镜号、画面、对白和拍摄参数匹配唯一工作表，成功时回填 `sourceRow`。缺少工作簿版本返回 `409 STORYBOARD_WORKBOOK_REQUIRED`，无法逐行核对返回 `409 STORYBOARD_WORKBOOK_ROW_CONFLICT`。每批最多 12 行，校验工作表及行号恰覆盖一遍，生成英文图像词和中文视频词。已知输出无效或截断后使用本地配词，`output.fallbackRows` 记录行位置和原因。未知出站沿原任务结算规则保留。成功在当前版本更新提示词、主体引用和匹配对白的说话人 ID，保持原镜 ID、顺序、画面、对白原文和时长。导入和打开工作簿分镜从此处独立。
+工作簿模式从当前 set 的 `sourceId` 验证所属原件与原表行，并将其冻结给 `drama.storyboard_workbook@v1`。工作表名开头的显式集号支持 `07_城门`、`07城门`、`07` 等写法。原表已填写的角色、场景和道具列按分隔项与各自类型的规范名或唯一别名精确匹配。未填写的列从画面和对白按完整名称或唯一别名识别，排除较长已知名称内的短名。旧已导入镜头按原件及镜号、画面、对白和拍摄参数匹配唯一工作表，成功时回填 `sourceRow`。缺少工作簿版本返回 `409 STORYBOARD_WORKBOOK_REQUIRED`，无法逐行核对返回 `409 STORYBOARD_WORKBOOK_ROW_CONFLICT`。每批最多 12 行，校验工作表及行号恰覆盖一遍，生成英文图像词和中文视频词。单批已完整输出但校验失败时修复一次。任何一次输出达到上限，任务以 `failed` 和 `MODEL_OUTPUT_TRUNCATED` 结算。修复输出仍未通过校验时，以 `failed` 和 `MODEL_OUTPUT_INVALID` 结算。失败保留原分镜和提示词。未知出站沿原任务结算规则保留。成功在当前版本更新提示词、主体引用和匹配对白的说话人 ID，保持原镜 ID、顺序、画面、对白原文和时长。导入和打开工作簿分镜从此处独立。
 
 ## POST /api/v1/drama-episodes/{episodeId}/storyboard/rework
 

@@ -26,20 +26,13 @@ function coveredBySnapshot(
   { receipt, contextUsage }: StateEvent,
 ): boolean {
   const previous = baseline?.receipt;
-  if (previous?.requestId !== receipt.requestId) return false;
-  const previousSegment = previous.scriptSegment ?? 0;
-  const segment = receipt.scriptSegment ?? 0;
-  if (previousSegment !== segment) return previousSegment > segment;
-  if (contextUsage && !baseline?.contextUsage) return false;
+  if (previous?.requestId !== receipt.requestId || (contextUsage && !baseline?.contextUsage))
+    return false;
   if (previous.status === receipt.status) {
     return (
       (receipt.error === undefined || previous.error !== undefined) &&
       (receipt.truncation === undefined ||
-        previous.truncation?.reason === receipt.truncation.reason) &&
-      (receipt.scriptProgress === undefined ||
-        previous.scriptProgress?.segment === receipt.scriptProgress.segment) &&
-      (receipt.scriptResumeError === undefined ||
-        previous.scriptResumeError === receipt.scriptResumeError)
+        previous.truncation?.reason === receipt.truncation.reason)
     );
   }
   return (
@@ -230,10 +223,8 @@ export function createConversationHandler(
         ['messages', 'cancel', 'compact', 'forks'].includes(action ?? '')
       )
         methods = ['POST'];
-      else if (validId && action === 'requests' && validRequestId(receiptId)) {
-        if (parts.length === 3) methods = ['GET'];
-        if (parts.length === 4 && parts[3] === 'resume') methods = ['POST'];
-      }
+      else if (validId && action === 'requests' && validRequestId(receiptId) && parts.length === 3)
+        methods = ['GET'];
       if (!methods) return fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
       const method = request.method ?? '';
       const allow = [...methods, 'OPTIONS'].join(', ');
@@ -291,21 +282,19 @@ export function createConversationHandler(
       const expected =
         action === 'messages'
           ? ['requestId', 'text', 'imageAssetIds', 'reasoningEffort', 'audioContext']
-          : action === 'requests' && method === 'POST'
-            ? ['segment']
-            : action === 'compact'
-              ? ['requestId']
-              : action === 'forks'
-                ? ['requestId', 'turnEndSeq']
-                : creating
-                  ? ['modelRef', 'purpose', 'reasoningEffort']
-                  : action === 'model'
-                    ? ['modelRef']
-                    : action === 'audio-selection'
-                      ? ['voiceRef', 'expectedRevision']
-                      : method === 'PATCH'
-                        ? ['title']
-                        : [];
+          : action === 'compact'
+            ? ['requestId']
+            : action === 'forks'
+              ? ['requestId', 'turnEndSeq']
+              : creating
+                ? ['modelRef', 'purpose', 'reasoningEffort']
+                : action === 'model'
+                  ? ['modelRef']
+                  : action === 'audio-selection'
+                    ? ['voiceRef', 'expectedRevision']
+                    : method === 'PATCH'
+                      ? ['title']
+                      : [];
       if (Object.keys(value).some((key) => !expected.includes(key)))
         return fail(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
       const reasoningEffort = value.reasoningEffort;
@@ -410,18 +399,8 @@ export function createConversationHandler(
           response.removeListener('close', abort);
         }
       }
-      if (action === 'requests') {
-        if (method === 'POST') {
-          const { segment } = value;
-          if (typeof segment !== 'number' || !Number.isSafeInteger(segment) || segment < 0)
-            return fail(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
-          return send(
-            HTTP_STATUS.ACCEPTED,
-            await service.resumeScriptDraft(actor, id!, receiptId!, segment),
-          );
-        }
+      if (action === 'requests')
         return send(HTTP_STATUS.OK, await service.request(actor, id!, receiptId!));
-      }
       if (action === 'forks') {
         const { requestId, turnEndSeq } = value;
         if (

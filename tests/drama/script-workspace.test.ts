@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { Client } from 'pg';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm';
-import type { Receipt } from '../../src/conversations/contracts.ts';
 import { dramaFixture } from './fixture.ts';
 import { protocolResponse } from '../onelink/fixture.ts';
 import { makeChatRouteFixture } from '../providers/fixtures/onelink-routes-fixture.ts';
@@ -1177,6 +1177,30 @@ it('rejects completed turns without body text and leaves the draft, structure an
   );
 });
 
+async function withSingleDialogueRead<T>(read: () => Promise<T>, ...ids: string[]) {
+  const statements = vi.spyOn(Client.prototype, 'query');
+  try {
+    const result = await read();
+    const calls: readonly (readonly unknown[])[] = statements.mock.calls;
+    const reads = calls.flatMap(([sql, values]) =>
+      typeof sql === 'string' &&
+      (sql.startsWith('SELECT') || sql.startsWith('WITH')) &&
+      Array.isArray(values) &&
+      ids.some((id) => values.includes(id))
+        ? [sql]
+        : [],
+    );
+    for (const table of ['mio_drama_structures', 'mio_drama_episodes'])
+      expect(
+        reads.filter((sql) => sql.includes(table)),
+        table,
+      ).toHaveLength(1);
+    return result;
+  } finally {
+    statements.mockRestore();
+  }
+}
+
 it('binds drama-script context with exactly three keys, adopts an explicit completed old turn and adds no media history', async () => {
   const p = await project();
   await confirm(p.id);
@@ -1231,7 +1255,10 @@ it('binds drama-script context with exactly three keys, adopts an explicit compl
     conversationId: linked.conversationId,
     turnRequestId: 'older-turn',
   };
-  const adopted = await json<WorkspaceRow>(await call(`${path}/adoptions`, adoption), 201);
+  const adopted = await withSingleDialogueRead(
+    async () => json<WorkspaceRow>(await call(`${path}/adoptions`, adoption), 201),
+    p.id,
+  );
   expect(adopted).toMatchObject({
     text: '## 第1集：再开场\n第一轮正文',
     applied: true,
@@ -1424,21 +1451,22 @@ it('adopts an auto DNF full draft, preserves scoped edits and distinct continuat
   const second =
     '## 第2集：过河\n### 第1场：码头\n奶爸误带鱼竿。\n\n### 第2场：小船\n主C捞起丢掉的钓线。';
   const third = '## 第3集：假冠军\n两人发现抢走奖品的是误入舞台的兔子。';
-  const fourth = '## 第4集：谢幕\n奶爸把奖品分给全队，主C宣布以后自己背补给。';
+  const fourth =
+    '## 第4集：谢幕\n**奶爸把奖品分给全队。**\n下集预告：主C指着这四个字，笑着关掉了投影。';
   const script = [first, second, third, fourth].join('\n\n');
 
-  const missingPayoff = await completedDialogue(
+  const emptyEpisode = await completedDialogue(
     path,
     conversationId,
     { revision: 3 },
     setup,
-    first + '\n\n## 下集预告：鱼竿',
+    '## 第1集：约定\n### 第1场：河边\n',
   );
-  expect(missingPayoff).toMatchObject({ applied: false, text: '', revision: 3 });
+  expect(emptyEpisode).toMatchObject({ applied: false, text: '', revision: 3 });
   const draft = await completedDialogue(
     path,
     conversationId,
-    missingPayoff,
+    emptyEpisode,
     setup,
     '# 奶爸与主C\n\n' + script,
   );
@@ -1467,6 +1495,7 @@ it('adopts an auto DNF full draft, preserves scoped edits and distinct continuat
     '你觉得怎么修改第2集？先给建议',
     first,
   );
+  const beforeCutoff = f.modelRequests.length;
   const truncated = await completedDialogue(
     path,
     conversationId,
@@ -1475,6 +1504,7 @@ it('adopts an auto DNF full draft, preserves scoped edits and distinct continuat
     first,
     'max-tokens',
   );
+  expect(f.modelRequests).toHaveLength(beforeCutoff + 1);
   const wrong = await completedDialogue(path, conversationId, draft, '只改第2集', first);
   const shortened = await completedDialogue(path, conversationId, draft, '请改写得更搞笑', first);
   for (const unchanged of [discuss, truncated, wrong, shortened])
@@ -1590,270 +1620,7 @@ it('adopts an auto DNF full draft, preserves scoped edits and distinct continuat
   ).toEqual([9, 8, 7, 6, 5, 4]);
 }, 20000);
 
-it('automatically continues one definite cutoff, explicitly continues a later checkpoint once, and adopts one native manuscript', async () => {
-  const p = await project('');
-  const path = base(p.id) + '/script';
-  const { conversationId } = await json<{ conversationId: string }>(
-    await call(path + '/dialogue', { modelRef: chat.modelRef }),
-    201,
-  );
-  const conversation = '/api/v1/conversations/' + conversationId;
-  const requestId = randomUUID();
-  const receiptPath = conversation + '/requests/' + requestId;
-  const userText = '【目标集数：自动；单集时长：自动】\n请写一部跨越几十年的连载漫剧，完成结局。';
-  const first = '## 第1集：少年\n### 第1场：闸口\n小宁把钥匙寄存在闸口。';
-  const second = '## 第2集：归乡\n### 第1场：站台\n小宁成年后回家，发现闸口已拆。';
-  const third = '## 第3集：线索\n### 第1场：门厅\n小宁重遇旧友，拿到钥匙。';
-  const last = '## 第4集：重逢\n### 第1场：茶馆\n两人用钥匙打开箱子，修复家族来往。';
-  const initial = f.modelRequests.length;
-  f.respond(
-    '<!-- mio-draft:4 -->\n\n' + first + '\n\n## 第2集：归乡\n### 第1场：站台\n截断片段甲',
-    'max-tokens',
-  );
-  f.respond(second + '\n\n## 第3集：线索\n### 第1场：门厅\n截断片段乙', 'max-tokens');
-  await json(await call(conversation + '/messages', { requestId, text: userText }), 202);
-  const progress = { segment: 1, episodeCount: 4, episode: 3, scene: 1 };
-  await expect
-    .poll(async () => json<Receipt>(await call(receiptPath)), { timeout: 12000 })
-    .toMatchObject({
-      requestId,
-      status: 'completed',
-      truncation: { reason: 'max-tokens' },
-      scriptProgress: progress,
-    });
-  expect(f.modelRequests).toHaveLength(initial + 2);
-  const before = await json<ScriptWorkspaceRow>(await call(path));
-  const rejected = {
-    requestId: randomUUID(),
-    baseRevision: before.revision,
-    conversationId,
-    turnRequestId: requestId,
-  };
-  expect(await json(await call(path + '/adoptions', rejected), 201)).toMatchObject({
-    revision: before.revision,
-    text: '',
-    applied: false,
-  });
-  await error(
-    await call(receiptPath + '/resume', { segment: 1 }, 'POST', f.other.cookie),
-    404,
-    'CONVERSATION_NOT_FOUND',
-  );
-  f.respond(third + '\n\n' + last + '\n\n<!-- mio-draft-end -->');
-  await Promise.all(
-    [1, 1].map(async (segment) =>
-      expect(
-        await json<Receipt>(await call(receiptPath + '/resume', { segment }), 202),
-      ).toMatchObject({ requestId }),
-    ),
-  );
-  const complete = { conversationId, requestId, status: 'completed', scriptSegment: 2 };
-  await expect
-    .poll(async () => json<Receipt>(await call(receiptPath)), { timeout: 12000 })
-    .toEqual(complete);
-  expect(await json(await call(receiptPath + '/resume', { segment: 1 }), 202)).toEqual(complete);
-  expect(
-    await json(await call(conversation + '/messages', { requestId, text: userText }), 202),
-  ).toEqual(complete);
-  expect(f.modelRequests).toHaveLength(initial + 3);
-  const sent = f.modelRequests.slice(initial).map(({ body }) => promptMessages(body));
-  expect(sent[0]!.join('\n')).toContain('本段上限为 2048 tokens');
-  expect(sent[1]!.at(-1)).toContain('只从“### 第1场：场名”重写第2集');
-  expect(sent[2]!.at(-1)).toContain('只从“### 第1场：场名”重写第3集');
-  const text = [first, second, third, last].join('\n\n');
-  const history = await json(await call(conversation + '/history'));
-  expect(history).toMatchObject({
-    items: [
-      { role: 'user', text: userText },
-      { role: 'assistant', text },
-      { role: 'status', status: 'completed' },
-    ],
-  });
-  expect(
-    await json(await call(path + '/adoptions', { ...rejected, requestId: randomUUID() }), 201),
-  ).toMatchObject({
-    revision: before.revision + 1,
-    text,
-    applied: true,
-    dialogueSettings: { episodeCount: null, episodeDurationSeconds: null },
-  });
-  expect(await json(await call(path))).toMatchObject({ text, revision: before.revision + 1 });
-  const {
-    rows: [audit],
-  } = await f.pool.query(
-    'SELECT model_observations FROM mio_conversation_requests WHERE conversation_id=$1 AND request_id=$2',
-    [conversationId, requestId],
-  );
-  expect(audit.model_observations.map(({ finish }: { finish: string }) => finish)).toEqual([
-    'max-tokens',
-    'max-tokens',
-    'stop',
-  ]);
-}, 30000);
-
-it('keeps a stopped continuation with missing ending out of the workspace and prevents further replay', async () => {
-  const p = await project('');
-  const path = base(p.id) + '/script';
-  const { conversationId } = await json<{ conversationId: string }>(
-    await call(path + '/dialogue', { modelRef: chat.modelRef }),
-    201,
-  );
-  const conversation = '/api/v1/conversations/' + conversationId;
-  const requestId = randomUUID();
-  const receiptPath = conversation + '/requests/' + requestId;
-  const initial = f.modelRequests.length;
-  f.respond(
-    '<!-- mio-draft:2 -->\n## 第1集：相遇\n### 第1场：大厅\n小宁借伞。\n### 第2场：门外\n截断',
-    'max-tokens',
-  );
-  f.respond('### 第2场：门外\n小宁尚未找到归路。');
-  await json(
-    await call(conversation + '/messages', { requestId, text: '【目标集数：2集】\n创作一份剧本' }),
-    202,
-  );
-  await expect
-    .poll(async () => json<Receipt>(await call(receiptPath)), { timeout: 12000 })
-    .toMatchObject({
-      status: 'failed',
-      error: 'SCRIPT_DRAFT_INCOMPLETE',
-    });
-  expect(f.modelRequests).toHaveLength(initial + 2);
-  await error(
-    await call(receiptPath + '/resume', { segment: 1 }),
-    409,
-    'SCRIPT_DRAFT_RESUME_UNAVAILABLE',
-  );
-  await error(
-    await call(path + '/adoptions', {
-      requestId: randomUUID(),
-      baseRevision: 3,
-      conversationId,
-      turnRequestId: requestId,
-    }),
-    409,
-    'CONVERSATION_TURN_NOT_COMPLETED',
-  );
-  expect(await json(await call(path))).toMatchObject({ text: '', revision: 3 });
-}, 20000);
-
-it('shows a fenced first manuscript lacking its closing marker as failed and preserves readable partial text', async () => {
-  const p = await project('');
-  const path = base(p.id) + '/script';
-  const { conversationId } = await json<{ conversationId: string }>(
-    await call(path + '/dialogue', { modelRef: chat.modelRef }),
-    201,
-  );
-  const conversation = '/api/v1/conversations/' + conversationId;
-  const requestId = randomUUID();
-  const text = '## 第1集：一封信\n### 第1场：街角\n阿青捡起信。';
-  f.respond(['~~~md', '<!-- mio-draft:1 -->', text, '~~~'].join('\n'));
-  await json(await call(conversation + '/messages', { requestId, text: '创作一部完整剧本' }), 202);
-  await expect
-    .poll(async () => json<Receipt>(await call(conversation + '/requests/' + requestId)))
-    .toMatchObject({
-      status: 'failed',
-      error: 'SCRIPT_DRAFT_INCOMPLETE',
-    });
-  expect(await json(await call(conversation + '/history'))).toMatchObject({
-    items: [{ role: 'user' }, { role: 'assistant', text }, { role: 'status', status: 'failed' }],
-  });
-  await error(
-    await call(path + '/adoptions', {
-      requestId: randomUUID(),
-      baseRevision: 3,
-      conversationId,
-      turnRequestId: requestId,
-    }),
-    409,
-    'CONVERSATION_TURN_NOT_COMPLETED',
-  );
-  expect(await json(await call(path))).toMatchObject({ text: '', revision: 3 });
-});
-
-it.each(['继续写。', '追加一集。'])(
-  'deduplicates previously accepted episodes before calibrating appended scene estimates for %s',
-  async (instruction) => {
-    const p = await project('');
-    const path = base(p.id) + '/script';
-    const { conversationId } = await json<{ conversationId: string }>(
-      await call(path + '/dialogue', { modelRef: chat.modelRef }),
-      201,
-    );
-    const existing = '## 第1集：渡口\n### 第1场：岸边（约30秒）\n阿青在渡口等船。';
-    const next = '## 第2集：登船\n### 第1场：河面（约60秒）\n阿青坐船过河。';
-    const saved = await completedDialogue(
-      path,
-      conversationId,
-      { revision: 3 },
-      '【单集时长：30秒】\n写一个渡口剧本。',
-      existing,
-    );
-    expect(saved).toMatchObject({ applied: true, text: existing, revision: 4 });
-    const adopted = await completedDialogue(
-      path,
-      conversationId,
-      saved,
-      '【目标集数：自动；单集时长：60秒】\n' + instruction,
-      existing + '\n\n' + next,
-    );
-    expect(adopted).toMatchObject({ applied: true, text: existing + '\n\n' + next, revision: 5 });
-    expect(adopted).not.toHaveProperty('estimateAdjustment');
-  },
-);
-
-it('keeps the original cutoff and stops before provider continuation when the owner edits the workspace', async () => {
-  const p = await project('');
-  const path = base(p.id) + '/script';
-  const { conversationId } = await json<{ conversationId: string }>(
-    await call(path + '/dialogue', { modelRef: chat.modelRef }),
-    201,
-  );
-  const conversation = '/api/v1/conversations/' + conversationId;
-  const requestId = randomUUID();
-  const receiptPath = conversation + '/requests/' + requestId;
-  const entered = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  const before = f.modelRequests.length;
-  f.modelResponses.push(async (request) => {
-    entered.resolve();
-    await release.promise;
-    return protocolResponse(
-      request,
-      '<!-- mio-draft:1 -->\n## 第1集：回家\n### 第1场：湖岸\n阿青找到渡船。\n### 第2场：归途\n阿青登船',
-      false,
-      { ending: 'max-tokens' },
-    );
-  });
-  await json(
-    await call(conversation + '/messages', { requestId, text: '请写一个回家的剧本' }),
-    202,
-  );
-  const text = '用户在模型等待时保存的正文。';
-  try {
-    await entered.promise;
-    await json(
-      await call(path + '/text', { requestId: randomUUID(), baseRevision: 3, text }, 'PUT'),
-    );
-  } finally {
-    release.resolve();
-  }
-  await expect
-    .poll(async () => json<Receipt>(await call(receiptPath)), { timeout: 12000 })
-    .toMatchObject({
-      status: 'completed',
-      truncation: { reason: 'max-tokens' },
-      scriptResumeError: 'SCRIPT_DRAFT_SOURCE_CHANGED',
-    });
-  await error(
-    await call(receiptPath + '/resume', { segment: 0 }),
-    409,
-    'SCRIPT_DRAFT_RESUME_UNAVAILABLE',
-  );
-  expect(f.modelRequests).toHaveLength(before + 1);
-  expect(await json(await call(path))).toMatchObject({ text, revision: 4 });
-});
-
-it('calibrates all AI scene estimates to the explicit total in the adopted manuscript', async () => {
+it('adopts unchanged scene estimates and narration and restores the requested duration across confirmation', async () => {
   const p = await project('');
   const path = base(p.id) + '/script';
   await json(await call(base(p.id), { baseRevision: 1, creationMode: 'narration' }, 'PATCH'));
@@ -1861,192 +1628,10 @@ it('calibrates all AI scene estimates to the explicit total in the adopted manus
     await call(path + '/dialogue', { modelRef: chat.modelRef }),
     201,
   );
-  const prompt = '【目标集数：1集；单集时长：60秒】\n请写一集旁白剧本。请给各场次估时。';
-  const scenes = (times: number[]) =>
-    '## 第1集：回家\n\n' +
-    times
-      .map(
-        (value, i) =>
-          `### 第${i + 1}场：码头（约${value}秒）\n画面：老人撑伞，手里拿着药袋。\n旁白：码头上等船的人慢慢散去。`,
-      )
-      .join('\n\n');
-  const inconsistent = scenes([12, 12, 20, 16, 10]).replace(
-    '码头（约12秒）',
-    '码头 0:00–0:12（约12秒）',
-  );
-  const conflicts = await completedDialogue(
-    path,
-    conversationId,
-    { revision: 3 },
-    prompt,
-    inconsistent,
-  );
-  expect(conflicts).toMatchObject({
-    applied: false,
-    draftIssue: 'SCENE_DURATION_MISMATCH',
-    text: '',
-    revision: 3,
-  });
-  const tooShort = await completedDialogue(
-    path,
-    conversationId,
-    { revision: 3 },
-    prompt,
-    scenes([1, 68, 1]),
-  );
-  expect(tooShort).toMatchObject({
-    applied: false,
-    draftIssue: 'SCENE_DURATION_MISMATCH',
-    text: '',
-    revision: 3,
-  });
-  for (const [constraint, delivered] of [
-    ['三场各20秒。', [20, 20, 35]],
-    ['第一场20秒，第二场20秒，第三场20秒。', [10, 20, 30]],
-    ['第一场20秒，最后一场30秒。', [20, 20, 20]],
-    ['第一场20秒，第二场至少15秒。', [20, 10, 30]],
-    ['Three scenes, twenty seconds each.', [20, 20, 35]],
-    ['Scene 1: twenty seconds. Scene 2: twenty seconds. Scene 3: twenty seconds.', [10, 20, 30]],
-    ['第一场固定20秒，其他场次按剧情安排。', [20, 20, 35]],
-  ] as const) {
-    const refused = await completedDialogue(
-      path,
-      conversationId,
-      { revision: 3 },
-      prompt + constraint,
-      scenes([...delivered]),
-    );
-    expect(refused).toMatchObject({
-      applied: false,
-      draftIssue: 'SCENE_DURATION_MISMATCH',
-      text: '',
-      revision: 3,
-    });
-  }
-  const corrected = await completedDialogue(
-    path,
-    conversationId,
-    { revision: 3 },
-    prompt,
-    scenes([12, 12, 20, 16, 10]),
-  );
-  const text = scenes([10, 10, 17, 14, 9]);
-  expect(corrected).toMatchObject({
-    applied: true,
-    revision: 4,
-    text,
-    estimateAdjustment: { targetSeconds: 60, originalEpisodeSeconds: [70] },
-    dialogueSettings: { episodeCount: 1, episodeDurationSeconds: 60 },
-  });
-  expect(await json(await call(path))).toMatchObject({ text, revision: 4 });
-}, 20000);
-
-it.each([
-  {
-    constraint: '第1集第一场20秒、第二场40秒；第2集第一场35秒、第二场25秒。',
-    first: [20, 40],
-    incorrect: [20, 40],
-    correct: [35, 25],
-  },
-  {
-    constraint: '第一场20秒，最后一场30秒。',
-    first: [20, 10, 30],
-    incorrect: [20, 20, 20],
-    correct: [20, 10, 30],
-  },
-])('checks scene estimates for $constraint', async ({ constraint, first, incorrect, correct }) => {
-  const p = await project('');
-  const path = base(p.id) + '/script';
-  const { conversationId } = await json<{ conversationId: string }>(
-    await call(path + '/dialogue', { modelRef: chat.modelRef }),
-    201,
-  );
-  const episode = (number: number, durations: number[]) =>
-    '## 第' +
-    number +
-    '集：回家\n\n' +
-    durations
-      .map(
-        (seconds, index) => '### 第' + (index + 1) + '场：线索（' + seconds + '秒）\n小青回到家。',
-      )
-      .join('\n\n');
-  const prompt = '【目标集数：2集；单集时长：60秒】\n请写两集短剧。' + constraint;
-  const before = { revision: 3 };
-  const rejected = await completedDialogue(
-    path,
-    conversationId,
-    before,
-    prompt,
-    episode(1, first) + '\n\n' + episode(2, incorrect),
-  );
-  expect(rejected).toMatchObject({
-    applied: false,
-    draftIssue: 'SCENE_DURATION_MISMATCH',
-    text: '',
-    ...before,
-  });
-  const text = episode(1, first) + '\n\n' + episode(2, correct);
-  const saved = await completedDialogue(path, conversationId, before, prompt, text);
-  expect(saved).toMatchObject({ applied: true, text, revision: 4 });
-  expect(saved).not.toHaveProperty('estimateAdjustment');
-  expect(await json(await call(path))).toMatchObject({ text, revision: 4 });
-});
-
-it('accepts a complete one-minute single episode and restores its targets across a fresh script read and confirmation', async () => {
-  const p = await project('');
-  const path = base(p.id) + '/script';
-  await json(await call(base(p.id), { baseRevision: 1, creationMode: 'narration' }, 'PATCH'));
-  const { conversationId } = await json<{ conversationId: string }>(
-    await call(path + '/dialogue', { modelRef: chat.modelRef }),
-    201,
-  );
-  const prompt =
-    '【单集时长：60秒】\n只写一分钟单集小品，描写阿青在操场找到信。请标注各场次约多少秒。';
+  const prompt = '【单集时长：60秒】\n只写一分钟单集小品，标注每场秒数，描写阿青在操场找到信。';
   const reply =
-    '## 第1集：操场\n### 第1场：傍晚操场（约60秒）\n画面：阿青从看台捡起一封信，回身交还给同学。\n旁白：找了一整天的信，原来被风吹到了这里。';
-  const missingNarrator = await completedDialogue(
-    path,
-    conversationId,
-    { revision: 3 },
-    prompt,
-    reply.replace('旁白：', '画外广播：'),
-  );
-  expect(missingNarrator).toMatchObject({
-    applied: false,
-    draftIssue: 'NARRATION_FORMAT_INVALID',
-    revision: 3,
-    text: '',
-  });
-  const wrongEstimate = await completedDialogue(
-    path,
-    conversationId,
-    { revision: 3 },
-    prompt + '第一场固定60秒。',
-    reply.replace('约60秒', '约70秒'),
-  );
-  expect(wrongEstimate).toMatchObject({
-    applied: false,
-    draftIssue: 'SCENE_DURATION_MISMATCH',
-    revision: 3,
-    text: '',
-  });
-  const adopted = await completedDialogue(
-    path,
-    conversationId,
-    { revision: 3 },
-    prompt,
-    [
-      String.fromCharCode(96).repeat(3) + 'markdown',
-      '<!-- mio-draft:1 -->',
-      reply,
-      '<!-- mio-draft-end -->',
-      String.fromCharCode(96).repeat(3),
-    ].join('\n'),
-  );
-  const history = await json<{ items: { role: string; text?: string }[] }>(
-    await call('/api/v1/conversations/' + conversationId + '/history'),
-  );
-  expect(history.items.filter(({ role }) => role === 'assistant').at(-1)?.text).toBe(reply);
+    '## 第1集：操场\n### 第1场：操场（约40秒）\n阿青从看台捡起信。\n### 第2场：教室（约30秒）\n阿青把信交给同学。';
+  const adopted = await completedDialogue(path, conversationId, { revision: 3 }, prompt, reply);
   expect(adopted).toMatchObject({
     applied: true,
     revision: 4,
@@ -2308,7 +1893,7 @@ it('fits complete snapshots above 48 KiB, then uses exact long-draft targets or 
   const longScene = '### 第1场：写字室\n' + '字'.repeat(23_000);
   const shortScene = '### 第2场：放映厅\n银幕和故事中的古铜钥匙有关。';
   const long = await update(nearLimit.revision, [longScene + '\n\n' + shortScene, second, last]);
-  const target = await resolve('只修改第二集');
+  const target = await withSingleDialogueRead(() => resolve('只修改第二集'), p.id, conversationId);
   expect(target.scriptSummary).toContain(second);
   expect(target.scriptSummary).not.toContain(shortScene);
   const scene = await resolve('只修改第一集第2场');

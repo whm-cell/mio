@@ -929,7 +929,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       }
     }
     if (generationConfig && assetConfig && assetResources) {
-      const store = await createGenerationStore(assetConfig.databaseURL);
+      const store = await createGenerationStore(assetConfig.databaseURL, (contextType) => {
+        if (contextType === 'drama_subject' || contextType === 'drama_shot')
+          drama?.wake('dispatch');
+      });
       let ownedGenerations: GenerationService | undefined;
       let videoAdmission: ReturnType<typeof createVideoGenerationService> | undefined;
       let videoExecutor: Awaited<ReturnType<typeof createVideoExecutor>> | undefined;

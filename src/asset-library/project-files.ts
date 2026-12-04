@@ -64,7 +64,6 @@ const scriptMimeTypes = new Map<string, readonly string[]>([
   ['txt', ['text/plain']],
   ['md', textTypes],
   ['markdown', textTypes],
-  ['doc', [docType]],
   ['docx', [docxType]],
   ['pdf', [pdfType]],
 ]);
@@ -140,7 +139,13 @@ export async function readDramaImportFile(
       ? extension !== 'xlsx' || mime !== xlsxType
       : !scriptMimeTypes.get(extension)?.includes(mime))
   )
-    throw new AssetLibraryError(HTTP_STATUS.BAD_REQUEST, 'IMPORT_INVALID');
+    throw new AssetLibraryError(
+      HTTP_STATUS.BAD_REQUEST,
+      'IMPORT_INVALID',
+      kind === 'upload' && extension === 'doc'
+        ? '不支持 .doc 格式，请先转换为 .docx 再上传'
+        : undefined,
+    );
   if (file.size > maxBytes)
     throw new AssetLibraryError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'IMPORT_TOO_LARGE');
   if (!objects.readMedia)

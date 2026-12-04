@@ -7,8 +7,6 @@ import {
 } from '../../src/drama/imports/index.ts';
 import { inflatePart } from '../../src/drama/imports/limits.ts';
 import {
-  classicWordDocument,
-  classicWordText,
   storyboardHeaders,
   storyboardShotRow,
   storyboardWorkbook,
@@ -25,22 +23,14 @@ describe('剧本原件', () => {
     expect(parseScriptDocument('script.md', Buffer.from('# 场景一  \n灯亮\n'))).toBe(
       '# 场景一  \n灯亮\n',
     );
-  });
-
-  it('读取真实 Word 97 二进制正文和 Markdown 长扩展名', () => {
-    const document = classicWordDocument();
-    expect(parseScriptDocument('剧本.DOC', document)).toBe(classicWordText);
     expect(parseScriptDocument('剧本.markdown', Buffer.from('# 标题  \n换行'))).toBe(
       '# 标题  \n换行',
     );
   });
 
-  it('拒绝伪装成旧 Word 的 DOCX 和截断的复合文件', () => {
-    expect(() => parseScriptDocument('改名.doc', wordDocument('<w:p/>'))).toThrow(
-      expect.objectContaining(invalid),
-    );
-    expect(() => parseScriptDocument('截断.doc', classicWordDocument().subarray(0, -512))).toThrow(
-      expect.objectContaining(invalid),
+  it('拒绝 .doc 并提示转成 .docx', () => {
+    expect(() => parseScriptDocument('剧本.DOC', Buffer.from('剧本内容'))).toThrow(
+      expect.objectContaining({ ...invalid, message: expect.stringContaining('转换为 .docx') }),
     );
   });
 

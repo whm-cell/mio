@@ -1,6 +1,5 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { ConversationError } from './contracts.ts';
-import type { ScriptDraftPlan } from './contracts.ts';
 
 export const MAX_PROJECT_CONTEXT_BYTES = 64 * 1024;
 
@@ -42,24 +41,15 @@ export type ConversationProjectContextResolver = (lookup: ProjectContextLookup) 
   readonly conversationId: string;
   readonly snapshot: ConversationProjectSnapshot;
   readonly scriptWriting?: true;
-  readonly scriptDraft?: ScriptDraftPlan;
 } | null>;
 
 export async function loadConversationProjectContext(
   resolve: ConversationProjectContextResolver,
   lookup: ProjectContextLookup,
-): Promise<
-  | {
-      readonly projectContext: string;
-      readonly scriptWriting?: true;
-      readonly scriptDraft?: ScriptDraftPlan;
-    }
-  | undefined
-> {
+): Promise<{ readonly projectContext: string; readonly scriptWriting?: true } | undefined> {
   const { ownerId, conversationId } = lookup;
   let serialized: string;
   let scriptWriting: true | undefined;
-  let scriptDraft: ScriptDraftPlan | undefined;
   try {
     const context = await resolve(lookup);
     if (context === null) return;
@@ -87,7 +77,6 @@ export async function loadConversationProjectContext(
       throw new Error('Invalid project character notes');
     serialized = serializeProjectSnapshot(scriptSummary, worldbuilding, characterNotes);
     if (context.scriptWriting === true) scriptWriting = true;
-    if (context.scriptDraft) scriptDraft = context.scriptDraft;
   } catch (error) {
     if (error instanceof ConversationError && error.code === 'CONVERSATION_CONTEXT_TOO_LARGE')
       throw error;
@@ -98,9 +87,5 @@ export async function loadConversationProjectContext(
   }
   if (Buffer.byteLength(serialized, 'utf8') > MAX_PROJECT_CONTEXT_BYTES)
     throw new ConversationError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'CONVERSATION_CONTEXT_TOO_LARGE');
-  return {
-    projectContext: serialized,
-    ...(scriptWriting && { scriptWriting }),
-    ...(scriptDraft && { scriptDraft }),
-  };
+  return { projectContext: serialized, ...(scriptWriting && { scriptWriting }) };
 }

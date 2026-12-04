@@ -25,8 +25,6 @@ ALTER TABLE mio_conversations ADD COLUMN IF NOT EXISTS model_binding jsonb;
 ALTER TABLE mio_conversation_requests ADD COLUMN IF NOT EXISTS model_binding jsonb;
 ALTER TABLE mio_conversation_requests ADD COLUMN IF NOT EXISTS model_observations jsonb NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE mio_conversation_requests ADD COLUMN IF NOT EXISTS input_message_id text;
-ALTER TABLE mio_conversation_requests ADD COLUMN IF NOT EXISTS script_draft jsonb
-  CHECK (script_draft IS NULL OR jsonb_typeof(script_draft)='object');
 ALTER TABLE mio_conversation_requests ADD COLUMN IF NOT EXISTS truncation_reason text
   CHECK (truncation_reason IS NULL OR (status='completed' AND truncation_reason='max-tokens'));
 ALTER TABLE mio_conversations
@@ -91,8 +89,8 @@ export async function checkConversationSchema(database: Pick<Pool, 'query'>): Pr
     ],
     [
       'mio_conversation_requests',
-      'conversation_id,request_id,digest,status,error_code,created_at,updated_at,model_binding,model_observations,truncation_reason,audio_context,input_message_id,script_draft',
-      [2950, 25, 25, 25, 25, 1184, 1184, 3802, 3802, 25, 3802, 25, 3802],
+      'conversation_id,request_id,digest,status,error_code,created_at,updated_at,model_binding,model_observations,truncation_reason,audio_context,input_message_id',
+      [2950, 25, 25, 25, 25, 1184, 1184, 3802, 3802, 25, 3802, 25],
     ],
   ] as const) {
     const result = await database.query(`SELECT ${columns} FROM ${table} LIMIT 0`);

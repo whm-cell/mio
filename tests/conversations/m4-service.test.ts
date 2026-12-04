@@ -150,7 +150,13 @@ it('reads only owner-authorized completed drama requests with durable exact inpu
     return 'max-tokens';
   });
   await json(await send(drama.id, 'completed-body'), 202);
-  await completed(drama.id, 'completed-body');
+  expect(await completed(drama.id, 'completed-body')).toEqual({
+    conversationId: drama.id,
+    requestId: 'completed-body',
+    status: 'completed',
+    truncation: { reason: 'max-tokens', message: '已达输出上限' },
+  });
+  expect(run).toHaveBeenCalledTimes(1);
   await expect(
     service.readCompletedTurnText({ ...actor, userId: 'other' }, drama.id, 'completed-body'),
   ).rejects.toMatchObject({ status: 404, code: 'CONVERSATION_NOT_FOUND' });

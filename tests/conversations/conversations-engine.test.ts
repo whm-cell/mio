@@ -49,7 +49,8 @@ async function setup(script: ModelScript[]) {
 }
 
 it('correlates exact native message ids across equal prompts and returns completed or max-token bodies cold', async () => {
-  const truncated = textResponse('second body');
+  const partial = '<!-- 给作者的注记 -->\n第二段正文';
+  const truncated = textResponse(partial);
   truncated[truncated.length - 1] = { type: 'finish', reason: { kind: 'max-tokens' } };
   const { ctx, engine } = await setup([textResponse('first body'), truncated]);
   await engine.create('completed-body');
@@ -69,7 +70,7 @@ it('correlates exact native message ids across equal prompts and returns complet
   });
   await expect(engine.readCompletedTurnText!('completed-body', inputs[1]!)).resolves.toEqual({
     userText: 'same prompt',
-    text: 'second body',
+    text: partial,
     truncation: { reason: 'max-tokens', message: '已达输出上限' },
   });
   await expect(engine.readCompletedTurnText!('completed-body', 'first')).rejects.toMatchObject({

@@ -4,7 +4,6 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createLogger } from '@mio/foundation/logging';
 import { createId } from '@mio/foundation/identifiers';
 import { sha256Utf8 } from '@mio/foundation/hash';
-import { isDeepStrictEqual } from 'node:util';
 import {
   ConversationError,
   emptyAudioSelection,
@@ -14,10 +13,6 @@ import {
 import { audioAction, canonicalAudioContext, freezeConversationAudio } from './audio-context.ts';
 import type {
   CaptureContextUsage,
-  CompletedTurnText,
-  ScriptContinuation,
-  ScriptDraftProgress,
-  ScriptResumeError,
   ContextUsage,
   Conversation,
   ConversationAudioTools,
@@ -35,8 +30,7 @@ import type {
 import type { ConversationCursor } from './cursor.ts';
 import { loadConversationProjectContext } from './project-context.ts';
 import type { ConversationProjectContextResolver } from './project-context.ts';
-import { scriptContinuationPrompt, scriptDraftStream } from './script-draft.ts';
-import { projectConversation, requestModelBinding } from './store.ts';
+import { projectConversation } from './store.ts';
 import type { ConversationStore } from './store.ts';
 import { ProviderError, supportsChatReasoning } from '../providers/contracts.ts';
 import type { ProviderService } from '../providers/service.ts';
@@ -48,13 +42,6 @@ const log = createLogger('app', 'conversations');
 const IMAGE_PREPARATION_CONCURRENCY = 2;
 // A separate operation in the same requestId namespace as text and vision sends.
 const COMPACTION_DIGEST = 'compact:v1';
-type RequestRunResult =
-  | ConversationRunResult
-  | { status: 'failed'; error: 'SCRIPT_DRAFT_INCOMPLETE' }
-  | { status: typeof outputTruncation.reason; scriptProgress: ScriptDraftProgress }
-  | { status: typeof outputTruncation.reason; scriptResumeError: ScriptResumeError };
-type TurnInput = Awaited<ReturnType<ConversationStore['turnInput']>>;
-type DraftContext = NonNullable<Awaited<ReturnType<typeof loadConversationProjectContext>>>;
 const publicContextUsage = ({ estimatedTokens, contextWindow, compacted }: ContextUsage) => ({
   estimatedTokens,
   contextWindow,
@@ -249,7 +236,7 @@ export function createConversationService(
     actor: Principal,
     accepted: Receipt,
     dshSessionId: string,
-    run: (captureContextUsage: CaptureContextUsage) => Promise<RequestRunResult>,
+    run: (captureContextUsage: CaptureContextUsage) => Promise<ConversationRunResult>,
     settleActivity?: () => Promise<void>,
   ) => {
     const { conversationId: id, requestId } = accepted;
@@ -281,9 +268,7 @@ export function createConversationService(
         const truncated = status === outputTruncation.reason;
         const error =
           typeof result !== 'string'
-            ? 'error' in result
-              ? result.error
-              : undefined
+            ? result.error
             : status === 'failed'
               ? 'MODEL_FAILED'
               : status === 'unknown'
@@ -296,12 +281,6 @@ export function createConversationService(
             truncated ? 'completed' : status,
             error,
             truncated ? outputTruncation.reason : undefined,
-            typeof result === 'object' && 'scriptProgress' in result
-              ? result.scriptProgress
-              : undefined,
-            typeof result === 'object' && 'scriptResumeError' in result
-              ? result.scriptResumeError
-              : undefined,
           ),
         );
       } catch {
@@ -319,154 +298,13 @@ export function createConversationService(
         await syncAssetHolds(actor, id, dshSessionId).catch(() =>
           log.warn('CONVERSATION_STORAGE_HOLDERS_UNAVAILABLE'),
         );
+        cancellations.delete(key);
       }
     })();
     pending.set(key, running);
-    const release = () => {
-      if (pending.get(key) !== running) return;
-      cancellations.delete(key);
-      pending.delete(key);
-    };
+    const release = () => pending.delete(key);
     void running.then(release, release);
     return accepted;
-  };
-  const nativeDraft = async (input: TurnInput, signal?: AbortSignal) => {
-    if (!input.inputMessageId || !engine.readCompletedTurnText)
-      throw new ConversationError(HTTP_STATUS.CONFLICT, 'CONVERSATION_TURN_CORRELATION_MISSING');
-    return engine.readCompletedTurnText(input.row.dsh_session_id, input.inputMessageId, signal);
-  };
-
-  const currentDraftContext = async (input: TurnInput, body: CompletedTurnText) => {
-    if (!resolveProjectContext || !input.scriptDraft) return;
-    const { revision, episodeCount, maxBodyBytes } = input.scriptDraft;
-    const context = await loadConversationProjectContext(resolveProjectContext, {
-      ownerId: input.row.owner_id,
-      conversationId: input.row.id,
-      userText: body.userText,
-      signal: admissionStop.signal,
-    });
-    if (
-      context?.scriptDraft &&
-      isDeepStrictEqual(context.scriptDraft, { revision, episodeCount, maxBodyBytes })
-    )
-      return context;
-  };
-
-  const draftResult = (
-    input: TurnInput,
-    body: CompletedTurnText,
-    result: ConversationRunResult,
-  ): RequestRunResult => {
-    const manuscript = body.scriptDraft;
-    const plan = input.scriptDraft!;
-    const matched =
-      manuscript &&
-      manuscript.segment === plan.segment &&
-      (plan.episodeCount === null || manuscript.episodeCount === plan.episodeCount);
-    if (
-      result === 'completed' &&
-      ((manuscript && !matched) ||
-        (matched && !manuscript.complete) ||
-        (plan.segment > 0 && !manuscript))
-    )
-      return { status: 'failed', error: 'SCRIPT_DRAFT_INCOMPLETE' };
-    if (result === outputTruncation.reason) {
-      if (!manuscript && !body.hasTools) {
-        return { status: result, scriptResumeError: 'SCRIPT_DRAFT_PLAN_MISSING' };
-      }
-      if (
-        body.truncation?.reason === result &&
-        matched &&
-        manuscript.progress &&
-        !body.hasTools &&
-        Buffer.byteLength(body.text) <= plan.maxBodyBytes
-      )
-        return { status: result, scriptProgress: manuscript.progress };
-      return { status: result, scriptResumeError: 'SCRIPT_DRAFT_PROGRESS_UNAVAILABLE' };
-    }
-    return result;
-  };
-
-  const readDraftOutcome = async (
-    actor: Principal,
-    id: string,
-    requestId: string,
-    result: ConversationRunResult,
-  ) => {
-    if (result !== 'completed' && result !== outputTruncation.reason) return;
-    const input = await store.turnInput(actor, id, requestId);
-    if (!input.scriptDraft || !input.inputMessageId || !engine.readCompletedTurnText) return;
-    try {
-      const body = await nativeDraft(input, admissionStop.signal);
-      return { input, body, result: draftResult(input, body, result) };
-    } catch (error) {
-      // A provider can reach its limit without producing any visible text.
-      if (!(error instanceof ConversationError) || error.code !== 'CONVERSATION_TURN_UNAVAILABLE')
-        throw error;
-      const unavailable: RequestRunResult =
-        result === 'completed'
-          ? { status: 'failed', error: 'SCRIPT_DRAFT_INCOMPLETE' }
-          : { status: result, scriptResumeError: 'SCRIPT_DRAFT_PROGRESS_UNAVAILABLE' };
-      return { input, result: unavailable };
-    }
-  };
-
-  const runContinuation = async (
-    actor: Principal,
-    binding: ConversationRun,
-    continuation: ScriptContinuation,
-    context: DraftContext,
-    capture: CaptureContextUsage,
-  ): Promise<RequestRunResult> => {
-    const { conversationId: id, requestId, dshSessionId } = binding;
-    if (cancellations.has(`${id}:${requestId}`)) return 'cancelled';
-    const result = await engine.run(
-      dshSessionId,
-      requestId,
-      scriptContinuationPrompt(continuation.progress),
-      async () => {},
-      (event) => {
-        // A segment may replace a visibly truncated scene. History supplies the
-        // consolidated body after settlement instead of appending mixed text.
-        if (event.type !== 'text') publish(id, event);
-      },
-      binding,
-      [],
-      undefined,
-      capture,
-      { purpose: 'drama-script', ...context, scriptContinuation: continuation },
-    );
-    return (await readDraftOutcome(actor, id, requestId, result))?.result ?? result;
-  };
-
-  const finishScriptDraft = async (
-    actor: Principal,
-    binding: ConversationRun,
-    result: ConversationRunResult,
-    capture: CaptureContextUsage,
-  ): Promise<RequestRunResult> => {
-    const { conversationId: id, requestId } = binding;
-    const outcome = await readDraftOutcome(actor, id, requestId, result);
-    const progress =
-      outcome && typeof outcome.result === 'object' && 'scriptProgress' in outcome.result
-        ? outcome.result.scriptProgress
-        : undefined;
-    if (!outcome?.body || !progress) return outcome?.result ?? result;
-    if (cancellations.has(`${id}:${requestId}`)) return 'cancelled';
-    const context = await currentDraftContext(outcome.input, outcome.body);
-    if (!context)
-      return { status: outputTruncation.reason, scriptResumeError: 'SCRIPT_DRAFT_SOURCE_CHANGED' };
-    await store.claimDraftContinuation(actor, id, requestId, progress, outcome.input.row, true);
-    return runContinuation(
-      actor,
-      binding,
-      {
-        originMessageId: outcome.input.inputMessageId!,
-        progress,
-      },
-      context,
-      capture,
-    );
   };
   const selectAudioVoice = (
     actor: Principal,
@@ -685,13 +523,7 @@ export function createConversationService(
         stopped.throwIfAborted();
         const row = await store.owned(actor, id);
         stopped.throwIfAborted();
-        return engine.history(
-          row.dsh_session_id,
-          after,
-          limit,
-          stopped,
-          row.purpose === 'drama-script' ? true : undefined,
-        );
+        return engine.history(row.dsh_session_id, after, limit, stopped);
       });
     },
     readCompletedTurnText(actor: Principal, id: string, requestId: string, signal?: AbortSignal) {
@@ -714,73 +546,10 @@ export function createConversationService(
             HTTP_STATUS.SERVICE_UNAVAILABLE,
             'CONVERSATION_TURN_UNAVAILABLE',
           );
-        if (input.scriptDraft?.segment && !input.latest)
-          throw new ConversationError(HTTP_STATUS.CONFLICT, 'SCRIPT_DRAFT_RESUME_UNAVAILABLE');
-        const body = await nativeDraft(input, stopped);
-        return {
-          ...body,
-          ...(input.scriptDraft && { workspaceRevision: input.scriptDraft.revision }),
-        };
-      });
-    },
-    resumeScriptDraft(actor: Principal, id: string, requestId: string, segment: number) {
-      return receiveInOrder(actor, id, requestId, async () => {
-        const input = await store.turnInput(actor, id, requestId);
-        if (input.row.purpose !== 'drama-script' || !input.scriptDraft)
-          throw new ConversationError(HTTP_STATUS.CONFLICT, 'SCRIPT_DRAFT_RESUME_UNAVAILABLE');
-        if (segment < input.scriptDraft.segment) return input.receipt;
-        const progress = input.receipt.scriptProgress;
-        if (
-          !input.latest ||
-          !progress ||
-          segment !== progress.segment ||
-          !providers ||
-          !input.row.model_binding ||
-          !input.modelBinding ||
-          !input.inputMessageId
-        )
-          throw new ConversationError(HTTP_STATUS.CONFLICT, 'SCRIPT_DRAFT_RESUME_UNAVAILABLE');
-        await pending.get(`${id}:${requestId}`);
-        const body = await nativeDraft(input, admissionStop.signal);
-        if (
-          !body.truncation ||
-          body.hasTools ||
-          !isDeepStrictEqual(body.scriptDraft?.progress, progress)
-        )
-          throw new ConversationError(HTTP_STATUS.CONFLICT, 'SCRIPT_DRAFT_RESUME_UNAVAILABLE');
-        const context = await currentDraftContext(input, body);
-        if (!context)
-          throw new ConversationError(HTTP_STATUS.CONFLICT, 'SCRIPT_DRAFT_SOURCE_CHANGED');
-        const snapshot = await providerAction(() =>
-          providers.resolveChat(actor, input.row.model_binding!),
-        );
-        const effort = input.modelBinding.reasoningEffort;
-        requireReasoning(snapshot, effort);
-        const bound =
-          effort === undefined ? snapshot : Object.freeze({ ...snapshot, reasoningEffort: effort });
-        if (!isDeepStrictEqual(requestModelBinding(bound), input.modelBinding))
-          throw new ConversationError(HTTP_STATUS.CONFLICT, 'SCRIPT_DRAFT_MODEL_CHANGED');
-        const claimed = await store.claimDraftContinuation(
-          actor,
-          id,
-          requestId,
-          progress,
-          input.row,
-          false,
-        );
-        if (!claimed.fresh) return claimed.receipt;
-        const binding = bindRun(actor, id, input.row.dsh_session_id, requestId, bound, effort);
-        return startRequest(actor, claimed.receipt, input.row.dsh_session_id, (capture) =>
-          runContinuation(
-            actor,
-            binding,
-            {
-              originMessageId: input.inputMessageId!,
-              progress,
-            },
-            context,
-            capture,
-          ),
+        return engine.readCompletedTurnText(
+          input.row.dsh_session_id,
+          input.inputMessageId,
+          stopped,
         );
       });
     },
@@ -986,17 +755,13 @@ export function createConversationService(
           actor,
           received.receipt,
           nativeId,
-          async (capture) => {
-            const scriptDraft =
-              binding && images.length === 0 ? projectContext?.scriptDraft : undefined;
-            const emit = (event: ConversationEvent) => publish(id, event);
-            const draftStream = scriptDraft && scriptDraftStream(emit, requestId);
-            const result = await engine.run(
+          (capture) =>
+            engine.run(
               nativeId,
               requestId,
               text,
               async (inputMessageId) => {
-                await store.inputPersisted(id, requestId, inputMessageId, scriptDraft);
+                await store.inputPersisted(id, requestId, inputMessageId);
                 if (!protectStorageHolders)
                   await syncAssetHolds(actor, id, nativeId).catch(() =>
                     log.warn('CONVERSATION_STORAGE_HOLDERS_UNAVAILABLE'),
@@ -1006,7 +771,7 @@ export function createConversationService(
                   receipt: { conversationId: id, requestId, status: 'input-persisted' },
                 });
               },
-              draftStream ? draftStream.emit : emit,
+              (event) => publish(id, event),
               binding,
               images,
               (eventTimeMs, autoTitle) => {
@@ -1020,18 +785,9 @@ export function createConversationService(
               {
                 purpose: received.row.purpose,
                 ...(audioTurn ? { audio: audioTurn } : {}),
-                ...(projectContext && {
-                  projectContext: projectContext.projectContext,
-                  ...(projectContext.scriptWriting && { scriptWriting: true as const }),
-                }),
-                ...(scriptDraft && { scriptDraft }),
+                ...projectContext,
               },
-            );
-            draftStream?.finish();
-            return scriptDraft && binding
-              ? finishScriptDraft(actor, binding, result, capture)
-              : result;
-          },
+            ),
           async () => {
             const retry = retryActivity;
             retryActivity = undefined;

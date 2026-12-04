@@ -59,6 +59,7 @@ import type {
   SubjectBatchGenerationInput,
   SubjectImageParameters,
 } from './subject-contracts.ts';
+import { AssetLibraryError } from '../asset-library/contracts.ts';
 import type { HistoryQuery, HistoryCursor, MediaType } from '../asset-library/contracts.ts';
 
 import type { AudioParameters } from '../audio/contracts.ts';
@@ -2059,8 +2060,8 @@ export function createDramaHandler(
   const allowed = new Set(origins);
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const requestId = startHttpResponse(response);
-    const fail = (status: number, code: string) =>
-      writeApiError(response, status, { code, message: code, requestId }, 'application/json');
+    const fail = (status: number, code: string, message = code) =>
+      writeApiError(response, status, { code, message, requestId }, 'application/json');
     try {
       const origin = request.headers.origin;
       if (origin !== undefined && !allowed.has(origin))
@@ -2150,6 +2151,8 @@ export function createDramaHandler(
         .writeHead(status, { 'content-type': 'application/json' })
         .end(JSON.stringify(result));
     } catch (error) {
+      if (error instanceof AssetLibraryError && error.code === 'IMPORT_INVALID')
+        return fail(error.status, error.code, error.message);
       if (error instanceof HttpError) return fail(error.status, error.code);
       const pg = error as { code?: string; constraint?: string; message?: string };
       if (

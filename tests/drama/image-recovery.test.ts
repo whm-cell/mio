@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, expect, it, onTestFinished, vi } from 'vitest';
 import type { EpisodeRow, ProjectRow } from '../../src/drama/contracts.ts';
 import type { ShotCandidateRow, ShotRow } from '../../src/drama/storyboard-contracts.ts';
 import type { CandidateRow, SubjectRow } from '../../src/drama/subject-contracts.ts';
@@ -159,6 +159,12 @@ async function recover(jobId: string) {
   return result.assetIds[0]!;
 }
 
+function watchDispatch() {
+  const wake = vi.spyOn(f.drama, 'wake');
+  onTestFinished(() => wake.mockRestore());
+  return wake;
+}
+
 function startImage(path: string, baseRevision: number) {
   return api(path, { ...request(), baseRevision, modelRef, parameters: { async: true } });
 }
@@ -288,8 +294,10 @@ it('attaches the same original job to a failed subject task and produces one U1 
   const { project } = await scene();
   const subject = await json<SubjectRow>(await createSubject(project.id), 201);
   const path = `/drama-subjects/${subject.id}`;
+  const wake = watchDispatch();
   const accepted = await json<Task>(await startImage(path + '/generations', subject.revision), 202);
   const { output } = await readTask(project.id, accepted.id, 'failed');
+  expect(wake).toHaveBeenCalledWith('dispatch');
   expect(output![0]).toMatchObject({ errorCode: 'IMAGE_QUERY_FAILED', candidateIds: [] });
   const jobId = output![0]!.jobId!;
   const finish = SubjectImageStore.prototype.finishTarget;
@@ -369,11 +377,13 @@ it.each(['edited', 'deleted', 'switched', 'archived'] as const)(
     const { project, episode } = await scene();
     const initial = await shot(episode.id);
     const path = `/drama-shots/${initial.id}`;
+    const wake = watchDispatch();
     const accepted = await json<Task>(
       await startImage(path + '/image-generations', initial.revision),
       202,
     );
     const { output } = await readTask(project.id, accepted.id, 'failed');
+    expect(wake).toHaveBeenCalledWith('dispatch');
     const jobId = output![0]!.jobId!;
     if (change === 'edited')
       await json(

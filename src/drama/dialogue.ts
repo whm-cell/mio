@@ -13,18 +13,19 @@ import type {
   ConversationProjectSnapshot,
 } from '../conversations/project-context.ts';
 import { DramaError } from './contracts.ts';
-import type { EpisodeRow, ProjectRow, WorkspaceRow } from './contracts.ts';
+import type { ProjectRow, WorkspaceRow } from './contracts.ts';
 import { emptyEpisodeDetails, emptyScriptDesign } from './script-contracts.ts';
 import type {
   AdoptionInput,
   ScriptDialogueSettings,
+  ScriptBlueprint,
   ScriptStructure,
   ScriptWorkspaceRow,
   StructureSubject,
 } from './script-contracts.ts';
 import { MAX_EPISODE_TEXT_BYTES, structureFitsBudget } from './structure-limits.ts';
 import type { PoolClient, StyleSnapshot } from './database.ts';
-import type { ScriptWorkspace } from './script-workspace.ts';
+import type { DialogueEpisode, ScriptWorkspace } from './script-workspace.ts';
 import { editable } from './script-workspace.ts';
 import {
   applyDialogueTurn,
@@ -33,43 +34,14 @@ import {
   dialogueExcerpt,
   readDialogueTurn,
   renderDialogueEpisode,
-  prepareDialogueDelivery,
-  type EstimateAdjustment,
-  type DialogueDraftIssue,
 } from './script-dialogue-turn.ts';
 
 export type DramaConversations = Pick<ConversationService, 'create' | 'readCompletedTurnText'>;
 
-type DialogueEpisode = Pick<EpisodeRow, 'itemId' | 'episodeNumber' | 'title' | 'summary'> & {
-  readonly text: string | null;
-};
-type DialogueStructure = Awaited<ReturnType<ScriptWorkspace['dialogueStructure']>>;
 type DialogueSubject = Pick<StructureSubject, 'kind' | 'name' | 'description'>;
 type DraftSnapshot = Pick<ScriptWorkspaceRow, 'revision' | 'dialogueSettings'> & { draft: string };
 
-const currentDraftProjection = `CASE WHEN NOT EXISTS (
-    SELECT 1 FROM mio_drama_structures s WHERE s.owner_id=w.owner_id AND s.project_id=w.project_id
-      AND s.data IS NOT NULL AND s.data<>'null'::jsonb
-  ) THEN w.text ELSE '' END`;
 const settingsProjection = 'revision,dialogue_settings AS "dialogueSettings"';
-
-function numberedEpisodes(
-  episodes: readonly DialogueEpisode[],
-  items: readonly Pick<DialogueEpisode, 'itemId' | 'title' | 'summary' | 'text'>[],
-  published: readonly string[] | null | undefined,
-): DialogueEpisode[] {
-  const retainsOrder =
-    published?.length && published.every((id, index) => id === items[index]?.itemId);
-  const formal = retainsOrder
-    ? new Map(episodes.map(({ itemId, episodeNumber }) => [itemId, episodeNumber]))
-    : new Map<string, number>();
-  const max = retainsOrder ? episodes.reduce((n, item) => Math.max(n, item.episodeNumber), 0) : 0;
-  return items.map((item, index) => ({
-    ...item,
-    episodeNumber:
-      formal.get(item.itemId!) ?? (retainsOrder ? max + index + 1 - published.length : index + 1),
-  }));
-}
 
 function episodeDraft(episodes: readonly DialogueEpisode[]) {
   return episodes
@@ -82,14 +54,13 @@ function episodeDraft(episodes: readonly DialogueEpisode[]) {
 /** Fixed property order and domain-owned fields; native messages use only the three whitelisted keys. */
 function snapshot(
   project: ProjectRow,
-  structure: DialogueStructure,
+  data: ScriptBlueprint | null,
   outlines: readonly DialogueEpisode[],
   subjects: readonly DialogueSubject[],
   style: StyleSnapshot,
   source: DraftSnapshot,
-  turn: ReturnType<typeof readDialogueTurn>,
+  turn: ReturnType<typeof readDialogueTurn>['existing'],
 ): ConversationProjectSnapshot {
-  const data = structure?.data;
   const design = data?.scriptDesign ?? emptyScriptDesign;
   const { scope, settings } = turn;
   const kindNames = { character: '角色', scene: '场景', prop: '道具' };
@@ -138,23 +109,6 @@ function snapshot(
   };
 }
 
-async function readEpisodes(
-  client: PoolClient,
-  ownerId: string,
-  projectId: string,
-  bodyBudget: number | null,
-  targetNumber?: number,
-) {
-  return (
-    await client.query<DialogueEpisode>(
-      `SELECT item_id AS "itemId",episode_number AS "episodeNumber",title,summary,
-       CASE WHEN $3::integer IS NULL OR sum(octet_length(text)) OVER ()<=$3 OR episode_number=$4 THEN text END AS text
-     FROM mio_drama_episodes WHERE owner_id=$1 AND project_id=$2 ORDER BY episode_number,id`,
-      [ownerId, projectId, bodyBudget, targetNumber ?? null],
-    )
-  ).rows;
-}
-
 function withDraft(
   base: ConversationProjectSnapshot,
   label: string,
@@ -187,44 +141,29 @@ async function dialogueSnapshot(
   userText?: string,
 ) {
   const { ownerId, id, visualStyle } = project;
-  const structure = await workspace.dialogueStructure(
+  const turns = readDialogueTurn(userText ?? '', source.dialogueSettings);
+  const requested = turns.existing.scope;
+  const targetNumber =
+    requested.kind === 'append' ? 'last' : 'episode' in requested ? requested.episode : undefined;
+  const { blueprint, episodes: outlines } = await workspace.dialogueSource(
     client,
     ownerId,
     id,
     MAX_PROJECT_CONTEXT_BYTES,
+    targetNumber,
   );
-  const formal = await readEpisodes(
-    client,
-    ownerId,
-    id,
-    structure?.data || source.draft.trim() ? 0 : MAX_PROJECT_CONTEXT_BYTES,
-  );
-  const outlines = structure?.data
-    ? numberedEpisodes(formal, structure.data.items, structure.publishedItemIds)
-    : formal;
   const subjects = await client.query<DialogueSubject>(
     'SELECT kind,name,description FROM mio_drama_subjects WHERE owner_id=$1 AND project_id=$2 ORDER BY kind,name,id',
     [ownerId, id],
   );
-  const style = await workspace.db.styleSnapshot(client, ownerId, visualStyle);
-  if (style === undefined) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STYLE_NOT_FOUND');
-  const raw = source.draft.trim() ? source.draft : null;
+  const style = await workspace.db.style(client, ownerId, visualStyle);
+  const raw = !blueprint && source.draft.trim() ? source.draft : null;
   const hasDraft = raw !== null || outlines.length > 0;
-  const turn = readDialogueTurn(userText ?? '', hasDraft, source.dialogueSettings);
-  const base = snapshot(project, structure, outlines, subjects.rows, style, source, turn);
-  const { scope } = turn;
-  const currentEpisodeCount =
-    scope.kind === 'rewrite' ? (raw ? dialogueEpisodes(raw).length : outlines.length) : 0;
+  const turn = hasDraft ? turns.existing : turns.initial;
+  const base = snapshot(project, blueprint, outlines, subjects.rows, style, source, turn);
   const context = (value: ConversationProjectSnapshot) => ({
     snapshot: value,
     ...(turn.scope.kind !== 'discussion' && { scriptWriting: true as const }),
-    ...((scope.kind === 'draft' || scope.kind === 'rewrite') && {
-      scriptDraft: {
-        revision: source.revision,
-        maxBodyBytes: MAX_EPISODE_TEXT_BYTES,
-        episodeCount: turn.settings.episodeCount ?? (currentEpisodeCount || null),
-      },
-    }),
   });
   if (!hasDraft || !projectContextFits(base)) return context(base);
   const draft =
@@ -235,35 +174,15 @@ async function dialogueSnapshot(
   }
   if (userText === undefined) return context(base);
 
+  const { scope } = turn;
   if (scope.kind === 'discussion') {
     const summary = withDraft(base, '当前有效剧本', '正文超出会话可用空间，本轮提供大纲。');
     return context(projectContextFits(summary) ? summary : base);
   }
   let scopedDraft = draft;
   if (scopedDraft === null) {
-    const number =
-      scope.kind === 'append'
-        ? outlines.reduce((max, episode) => Math.max(max, episode.episodeNumber), 0)
-        : 'episode' in scope
-          ? scope.episode
-          : undefined;
-    const target = outlines.find(({ episodeNumber }) => episodeNumber === number);
-    if (target) {
-      const selected = structure?.data
-        ? (
-            await workspace.dialogueStructure(
-              client,
-              ownerId,
-              id,
-              MAX_PROJECT_CONTEXT_BYTES,
-              target.itemId!,
-            )
-          )?.data?.items.find(({ itemId }) => itemId === target.itemId)?.text
-        : (await readEpisodes(client, ownerId, id, MAX_PROJECT_CONTEXT_BYTES, number)).find(
-            ({ episodeNumber }) => episodeNumber === number,
-          )?.text;
-      if (selected) scopedDraft = episodeDraft([{ ...target, text: selected }]);
-    }
+    const target = outlines.find(({ text }) => text !== null);
+    if (target?.text) scopedDraft = episodeDraft([target]);
   }
 
   if (scopedDraft !== null) {
@@ -290,7 +209,7 @@ function applyStructure(
   current: ScriptStructure | null,
   episodes: readonly DialogueEpisode[],
   text: string,
-  kind: ReturnType<typeof readDialogueTurn>['scope']['kind'],
+  kind: ReturnType<typeof readDialogueTurn>['existing']['scope']['kind'],
 ): ScriptStructure | null {
   if (!current || kind === 'draft' || kind === 'rewrite') return null;
   const next = dialogueEpisodes(text);
@@ -333,7 +252,7 @@ export class DramaDialogue {
     return db.read(async (client) => {
       const linked = (
         await client.query<DraftSnapshot & { projectId: string }>(
-          `SELECT project_id AS "projectId", ${settingsProjection}, ${currentDraftProjection} AS draft
+          `SELECT project_id AS "projectId", ${settingsProjection}, text AS draft
            FROM mio_drama_script_workspaces w WHERE owner_id=$1 AND conversation_id=$2`,
           [ownerId, conversationId],
         )
@@ -355,7 +274,7 @@ export class DramaDialogue {
       const workspace = (
         await client.query<Pick<WorkspaceRow, 'stage' | 'conversationId'> & DraftSnapshot>(
           `SELECT stage,conversation_id AS "conversationId", ${settingsProjection},
-            CASE WHEN conversation_id IS NULL THEN ${currentDraftProjection} ELSE '' END AS draft
+            CASE WHEN conversation_id IS NULL THEN text ELSE '' END AS draft
            FROM mio_drama_script_workspaces w WHERE owner_id=$1 AND project_id=$2`,
           [actor.userId, projectId],
         )
@@ -394,11 +313,10 @@ export class DramaDialogue {
       if (workspace.conversationId !== input.conversationId)
         throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_CONVERSATION_MISMATCH');
     };
-    type Adoption = ScriptWorkspaceRow & {
-      applied: boolean;
-      draftIssue?: DialogueDraftIssue;
-      estimateAdjustment?: EstimateAdjustment;
-    } & Pick<Awaited<ReturnType<DramaConversations['readCompletedTurnText']>>, 'truncation'>;
+    type Adoption = ScriptWorkspaceRow & { applied: boolean } & Pick<
+        Awaited<ReturnType<DramaConversations['readCompletedTurnText']>>,
+        'truncation'
+      >;
     const prior = await db.read(async (client) => {
       const existing = await db.replayed<Adoption>(
         client,
@@ -429,44 +347,29 @@ export class DramaDialogue {
           projectId,
           input.baseRevision,
         );
+        void project;
         editable(workspace);
         checkConversation(workspace);
         if (body.truncation !== undefined)
           return { ...workspace, applied: false, truncation: body.truncation };
-        if (body.workspaceRevision !== undefined && body.workspaceRevision !== workspace.revision)
-          throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_DRAFT_SOURCE_CHANGED');
 
-        const current = (await this.workspace.structure(client, projectId))?.data ?? null;
-        const useEpisodes = current !== null || !workspace.text.trim();
-        const formal = useEpisodes
-          ? await readEpisodes(
-              client,
-              actor.userId,
-              projectId,
-              current ? 0 : MAX_EPISODE_TEXT_BYTES,
-            )
-          : [];
-        const projected = current
-          ? await this.workspace.dialogueStructure(client, actor.userId, projectId, null)
-          : null;
-        const numbered = projected?.data
-          ? numberedEpisodes(formal, projected.data.items, projected.publishedItemIds)
-          : formal;
-        const turn = readDialogueTurn(
-          body.userText,
-          numbered.length > 0 || workspace.text.trim().length > 0,
-          workspace.dialogueSettings,
+        const { current, episodes } = await this.workspace.dialogueSource(
+          client,
+          actor.userId,
+          projectId,
+          MAX_EPISODE_TEXT_BYTES,
+          undefined,
+          true,
         );
+        const numbered = current || !workspace.text.trim() ? episodes : [];
+        const turns = readDialogueTurn(body.userText, workspace.dialogueSettings);
+        const turn = numbered.length || workspace.text.trim() ? turns.existing : turns.initial;
         if (turn.scope.kind === 'discussion') return { ...workspace, applied: false };
         if (turn.scope.kind !== 'rewrite' && numbered.some(({ text }) => text === null))
           throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'SCRIPT_TOO_LARGE');
         const previous = numbered.length ? episodeDraft(numbered) : workspace.text;
-        const scoped = applyDialogueTurn(previous, body.text, turn);
-        if (!scoped) return { ...workspace, applied: false };
-        const delivery = prepareDialogueDelivery(scoped.text, turn, project.creationMode);
-        if ('draftIssue' in delivery)
-          return { ...workspace, applied: false, draftIssue: delivery.draftIssue };
-        const text = scoped.prefix + delivery.text;
+        const text = applyDialogueTurn(previous, body.text, turn);
+        if (text === null) return { ...workspace, applied: false };
         if (
           current &&
           turn.scope.kind !== 'rewrite' &&
@@ -504,11 +407,7 @@ export class DramaDialogue {
           structure: updated,
           dialogueSettings,
         });
-        return {
-          ...saved,
-          applied: true,
-          ...(delivery.estimateAdjustment && { estimateAdjustment: delivery.estimateAdjustment }),
-        };
+        return { ...saved, applied: true };
       }),
     );
   }

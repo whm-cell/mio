@@ -38,6 +38,7 @@ const HEADERS = {
     '脚本内容',
     '分镜内容',
     '分镜画面',
+    '内容',
     '文案',
     '提示词',
     '绘图提示词',
@@ -63,6 +64,8 @@ const HEADERS = {
     '对白旁白',
     '台词旁白',
     '旁白',
+    '解说',
+    '画外音',
     '字幕',
     '配音',
     'dialogue',
@@ -90,16 +93,52 @@ const headerAliases = new Map<string, Header>(
   ),
 );
 const SUBJECT_HEADERS = ['人物', '场景', '道具'] as const;
+const AMBIGUOUS_NARRATIVE_HEADERS = new Set(['内容', '文案', 'content', 'prompt']);
+const FALLBACK_NARRATIVE_HEADER =
+  /画面|视觉|描述|内容|动作|剧情|文案|提示|脚本|场景|description|visual|content|action|prompt|script|scene/u;
 const HEADER_SCAN_LIMIT = 60;
 // Each line becomes an object even when source cells reuse the same shared string.
 const MAX_DIALOGUE_LINES = 100_000;
 
-function headerName(value: string | number): Header | undefined {
-  return headerAliases.get(
-    String(value)
-      .toLowerCase()
-      .replace(/[\s\-_/：:()（）\[\]【】·、,.，。]+/gu, ''),
-  );
+function normalizeHeader(value: string | number) {
+  return String(value)
+    .toLowerCase()
+    .replace(/[\s\-_/：:()（）\[\]【】·、,.，。]+/gu, '');
+}
+
+function findHeader(
+  rows: readonly { number: number; cells: ReadonlyMap<number, string | number> }[],
+) {
+  let best: { index: number; score: number; columns: ReadonlyMap<Header, number> } | undefined;
+  for (const [index, row] of rows.entries()) {
+    if (row.number > HEADER_SCAN_LIMIT) break;
+    const columns = new Map<Header, number>();
+    let fallback: number | undefined;
+    for (const [column, value] of row.cells) {
+      const key = normalizeHeader(value);
+      const name = headerAliases.get(key);
+      if (name !== undefined && !columns.has(name)) columns.set(name, column);
+      if (name === undefined && fallback === undefined && FALLBACK_NARRATIVE_HEADER.test(key))
+        fallback = column;
+    }
+    const recognized = columns.size;
+    if (!columns.has('画面描述') && fallback !== undefined && recognized > 0)
+      columns.set('画面描述', fallback);
+    const picture = columns.get('画面描述');
+    if (
+      picture === undefined ||
+      (columns.size === 1 &&
+        AMBIGUOUS_NARRATIVE_HEADERS.has(normalizeHeader(row.cells.get(picture)!)))
+    )
+      continue;
+    // Prefer direct aliases, then the more complete header. Keep the earlier row on a tie.
+    const score =
+      recognized * ((Object.keys(HEADERS).length + 1) * 31) +
+      columns.size * 31 +
+      Math.min(row.cells.size, 30);
+    if (best === undefined || best.score < score) best = { index, score, columns };
+  }
+  return best;
 }
 
 function rowError(sheet: number, row: number, message: string): never {
@@ -123,9 +162,9 @@ function parseDialogues(
   for (const [line] of value.matchAll(/[^\n]+/gu)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    const groups = /^([^:：]+)[:：](.+)$/u.exec(trimmed);
-    const speaker = groups?.[1]?.trim();
-    const text = groups?.[2]?.trim();
+    const groups = /^([^:：]*)[:：](.*)$/u.exec(trimmed);
+    const speaker = groups === null ? '旁白' : groups[1]?.trim();
+    const text = groups === null ? trimmed : groups[2]?.trim();
     if (!speaker || !text) return error();
     if (result.length === remaining) importTooLarge('Excel 台词条目超过 100000 项');
     result.push({ speaker, text });
@@ -167,7 +206,7 @@ function parseShot(
       ? 5
       : typeof duration === 'number'
         ? duration
-        : Number(/^([1-9]\d*)[s秒]$/u.exec(duration)?.[1]);
+        : Number(/^([1-9]\d*)(?:\s*[s秒])?$/iu.exec(duration)?.[1]);
   const fields = STORYBOARD_SHOT_FIELDS;
   if (
     !Number.isInteger(seconds) ||
@@ -194,7 +233,7 @@ function parseShot(
     lighting: cell('光影'),
     ambientSound: cell('环境音'),
     dialogues: parseDialogues(cell('台词分配'), remainingDialogues, () =>
-      rowError(sheet, row, '的台词分配必须逐行填写“角色：台词”'),
+      rowError(sheet, row, '的台词分配有空白说话人或正文'),
     ),
     durationSeconds: seconds,
     sourceRow,
@@ -243,20 +282,11 @@ export function readStoryboardWorkbook(
       ? `项目级导入须有 1 至 ${MAX_DRAMA_EPISODES} 张有效工作表`
       : '单集导入须有且仅有 1 张有效工作表';
   for (const sheet of readWorkbook(bytes)) {
-    if (!sheet.rows.length) continue;
-    const headerIndex = sheet.rows.findIndex(
-      ({ number, cells }) =>
-        number <= HEADER_SCAN_LIMIT &&
-        [...cells.values()].some((value) => headerName(value) === '画面描述'),
-    );
-    const header = sheet.rows[headerIndex];
-    if (header === undefined) return rowError(sheet.position, 1, '未找到包含画面描述的分镜表头');
-    const columns = new Map<Header, number>();
-    for (const [column, value] of header.cells) {
-      const name = headerName(value);
-      if (name !== undefined && !columns.has(name)) columns.set(name, column);
-    }
-    const data = sheet.rows.slice(headerIndex + 1);
+    const headerMatch = findHeader(sheet.rows);
+    if (headerMatch === undefined) continue;
+    const { index, columns } = headerMatch;
+    const header = sheet.rows[index]!;
+    const data = sheet.rows.slice(index + 1);
     if (!data.length) continue;
     if (episodes.length === maxSheets) return invalidImport(sheetCountMessage);
     const identity = sheetIdentity(sheet.name, sheet.position, episodes.length + 1);

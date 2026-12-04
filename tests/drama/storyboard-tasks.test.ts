@@ -502,14 +502,16 @@ it('fills imported workbook prompts by explicit row key while retaining the set,
   const actor = await addSubject(projectId, 'character', '阿青', { attributes: { 别名: '青青' } });
   const prop = await addSubject(projectId, 'prop', '铜戒');
   const workbook = storyboardWorkbook([
+    { name: '封面说明', rows: [['Content'], ['填表说明'], ['按场景填写镜头']] },
     {
       name: '01.北窗',
-      rowNumbers: [1, 3, 8, 12],
+      rowNumbers: [1, 2, 3, 8, 12],
       rows: [
+        ['文案'],
         ['制作说明'],
         ['序号', '动作描述', '人物', '对白', 'Duration', '道具'],
-        [7, '握住铜戒', '青青', '青青：找到了。', 6, '铜戒'],
-        [2, '炉火熄灭', null, null, 4],
+        [7, '握住铜戒', '青青', '青青：找到了。', '8 秒', '铜戒'],
+        [2, '炉火熄灭', null, '风忽然停了。', 4],
       ],
     },
     { name: '02.走廊', rows: [storyboardHeaders, storyboardShotRow] },
@@ -528,16 +530,28 @@ it('fills imported workbook prompts by explicit row key while retaining the set,
     201,
   );
   const [first, other] = episodes;
+  expect(episodes).toHaveLength(2);
   const episodeId = first!.episodeId;
   const before = await board(episodeId);
   const otherBefore = await board(other!.episodeId);
   expect(f.modelRequests).toHaveLength(requests);
   expect(
-    before.shots.map(({ shotNumber, sourceRow }) => [shotNumber, sourceRow?.rowNumber]),
+    before.shots.map(({ shotNumber, sourceRow, durationSeconds }) => [
+      shotNumber,
+      sourceRow?.rowNumber,
+      durationSeconds,
+    ]),
   ).toEqual([
-    [7, 8],
-    [2, 12],
+    [7, 8, 8],
+    [2, 12, 4],
   ]);
+  expect(before.shots[0]?.sourceRow).toEqual({
+    sheetNumber: 2,
+    sheetName: '01.北窗',
+    headerRow: 3,
+    rowNumber: 8,
+  });
+  expect(before.shots[1]?.dialogues).toEqual([{ speaker: '旁白', text: '风忽然停了。' }]);
   f.respond(
     workbookAnswer([
       {

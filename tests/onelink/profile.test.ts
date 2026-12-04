@@ -134,8 +134,8 @@ beforeAll(async () => {
     owners.push(((await response.json()) as { user: { id: string } }).user.id);
   }
   const unset = await call('/api/v1/conversations', 'POST', {}, 2);
-  expect(unset.status).toBe(409);
-  expect(await unset.json()).toMatchObject({ error: { code: 'MODEL_DEFAULT_NOT_SET' } });
+  expect(unset.status).toBe(404);
+  expect(await unset.json()).toMatchObject({ error: { code: 'PROVIDER_NOT_CONFIGURED' } });
   const explicit = await call('/api/v1/conversations', 'POST', { modelRef: ref }, 2);
   expect(explicit.status).toBe(404);
   expect(await explicit.json()).toMatchObject({ error: { code: 'PROVIDER_NOT_CONFIGURED' } });
@@ -153,7 +153,9 @@ beforeAll(async () => {
         )
       ).status,
     ).toBe(200);
-    expect((await call('/api/v1/conversations', 'POST', {}, owner)).status).toBe(409);
+    const withoutDefault = await call('/api/v1/conversations', 'POST', {}, owner);
+    expect(withoutDefault.status).toBe(409);
+    expect(await withoutDefault.json()).toMatchObject({ error: { code: 'MODEL_DEFAULT_NOT_SET' } });
     await refresh(owner);
     await importDeclaration(env, owners[owner]!, await revision(owner), ref, 'openai-chat');
     await importDeclaration(

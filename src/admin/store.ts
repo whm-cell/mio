@@ -969,14 +969,14 @@ export class AdminStore {
     rawModelId: string | null,
   ): Promise<AdminPlatformDefault[]> {
     return this.transaction(async (client) => {
-      let clearedModelId: string | null = null;
+      let previousModelId: string | null;
       if (rawModelId === null) {
         const { rows } = await client.query<{ raw_model_id: string }>(
           `DELETE FROM mio_provider_platform_defaults WHERE provider_type='onelink' AND usage=$1
            RETURNING raw_model_id`,
           [usage],
         );
-        clearedModelId = rows[0]?.raw_model_id ?? null;
+        previousModelId = rows[0]?.raw_model_id ?? null;
       } else {
         // Match route imports: lock the catalog key before locking or reading the operation.
         const model = await lockCatalogModel(client, rawModelId);
@@ -1008,12 +1008,14 @@ export class AdminStore {
         }
         const reason = platformDefaultRouteError(route, true);
         if (reason) throw new AdminError(HTTP_STATUS.CONFLICT, reason);
-        await client.query(
+        const replaced = await client.query<{ raw_model_id: string | null }>(
           `INSERT INTO mio_provider_platform_defaults(usage,raw_model_id,updated_by)
            VALUES($1,$2,$3) ON CONFLICT(provider_type,usage) DO UPDATE SET
-             raw_model_id=EXCLUDED.raw_model_id,updated_by=EXCLUDED.updated_by,updated_at=now()`,
+             raw_model_id=EXCLUDED.raw_model_id,updated_by=EXCLUDED.updated_by,updated_at=now()
+           RETURNING OLD.raw_model_id AS raw_model_id`,
           [usage, rawModelId, actor.username],
         );
+        previousModelId = replaced.rows[0]!.raw_model_id;
       }
       await client.query(
         `INSERT INTO mio_admin_audit_logs(id,actor_id,actor_name,action,target_id,summary,before_state,after_state)
@@ -1027,7 +1029,7 @@ export class AdminStore {
           rawModelId === null
             ? `Cleared platform default for ${usage}`
             : `Set platform default for ${usage}`,
-          clearedModelId === null ? null : JSON.stringify({ usage, rawModelId: clearedModelId }),
+          previousModelId === null ? null : JSON.stringify({ usage, rawModelId: previousModelId }),
           JSON.stringify({ usage, rawModelId }),
         ],
       );

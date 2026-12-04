@@ -79,7 +79,7 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 `defaults` 按 `chat`、`image`、`video`、`voice`、`music` 返回 `{usage,modelRef,source,effective,unavailableReason,platformModelRef}`。前三类支持平台默认，`platformModelRef` 为当前平台引用或 null。个人有默认时 `source='user'`，失效时仍保留其 `modelRef` 和原有原因，`effective=false`。个人无默认且平台已设置时 `source='platform'`，`modelRef=platformModelRef`，按当前账号供应商、用途启停和路由检查有效性。该账号禁用此用途的目标型号时返回 `MODEL_DISABLED`。两者均无时 `source` 与两个引用均为 null，`effective=false`，原因是 `MODEL_DEFAULT_NOT_SET`。有效时 `unavailableReason=null`。
 
-未显式选模且尚未绑定的聊天使用同一解析。该用途无默认时返回 409 `MODEL_DEFAULT_NOT_SET`。选择平台默认时，账号无配置、已禁用、凭据被拒或型号无效均返回 409 `MODEL_DEFAULT_INVALID`，目录仍返回具体原因。已有个人默认遵循既有账号错误优先级；供应商可用时，个人目标失效返回 409 `MODEL_DEFAULT_INVALID`。
+未显式选模且尚未绑定的聊天先检查账号。供应商未配置返回 404 `PROVIDER_NOT_CONFIGURED`，已禁用返回 409 `PROVIDER_DISABLED`，凭据被拒返回 409 `PROVIDER_AUTH_REJECTED`。账号可用后使用同一默认解析，两类默认均未设置返回 409 `MODEL_DEFAULT_NOT_SET`，所选默认失效返回 409 `MODEL_DEFAULT_INVALID`。目录仍返回各用途的具体原因。
 
 chat `adaptation.metadata.inputModalities` 是部署声明的输入类型，缺省为纯文本；只有明确包含 `text` 和 `image` 才允许对话图片。可选图片预算及缺省值见[供应商规范](../providers.md)。现有 chat `verification.status` 不区分文本和视觉，文本成功不能作为视觉调用证据。
 
@@ -99,7 +99,9 @@ chat `adaptation.metadata.inputModalities` 是部署声明的输入类型，缺�
 
 输入：`{modelRef,expectedRevision,name?,description?,usage?,enabled?,isDefault?}`，至少一个展示字段或布尔偏好。展示字段接受字符串或 null，分别最多 100、500 个 Unicode 字符；null 清除覆盖，省略不变，空字符串保留为覆盖。JSON 解码后的字符串拒绝 NUL 和未配对的 UTF-16 代理项；原始正文沿共同 JSON 读取流程解码，不额外严格校验 UTF-8 字节。仅编辑展示字段无需 usage 或运行资格，可为可见的平台型号首次保存个人覆盖。修改偏好时新稳定引用须指定 usage；旧 `onelink:<category>:<rawId>` 可用其 category 表达旧用途，raw ID 无损解析。usage 接受五类业务用途，平台偏好可修改 chat、image 和 video；没有偏好字段时不得单独提供 usage。
 
-成功：200 ProviderView。同用途至多一个个人默认。设默认须平台型号已上架、路由就绪并且该用途启用，原子清除同用途旧个人默认。禁用保留默认目标并标为 `effective=false`。仅提交 `{modelRef,expectedRevision,usage,isDefault:false}` 可按用途清除个人默认。配置行锁和修订检查通过后，即使原目标已下架、停用或删除也可清除并递增 revision。携带 `enabled`、`name`、`description` 或 `isDefault:true` 时继续核验相应模型资格。
+只提交 `{modelRef,expectedRevision,isDefault:false,usage?}` 时按用途清除个人默认。使用旧引用可省略 `usage`，沿用引用中的用途。历史默认的 `modelRef` 为 null 时可原样提交，但必须显式提供 `chat`、`image` 或 `video`。其它修改须提供字符串 `modelRef`。
+
+成功：200 ProviderView。同用途至多一个个人默认。设默认须平台型号已上架、路由就绪并且该用途启用，原子清除同用途旧个人默认。禁用保留默认目标并标为 `effective=false`。纯清除在配置行锁和修订检查通过后执行，即使原目标已下架、停用或删除仍可清除并递增 revision。携带 `enabled`、`name`、`description` 或 `isDefault:true` 时继续核验相应模型资格。
 
 错误：400 MODEL_USAGE_REQUIRED，404 PROVIDER_NOT_CONFIGURED，409 PROVIDER_DISABLED、PROVIDER_AUTH_REJECTED、MODEL_NOT_FOUND、MODEL_HIDDEN、LEGACY_MODEL_REF_INVALID、ADAPTER_PENDING、MODEL_ROUTE_DISABLED、MODEL_USAGE_UNSUPPORTED、MODEL_DISABLED 或 PROVIDER_REVISION_CONFLICT。语音路径仍保留发现资格错误。
 

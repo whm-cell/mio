@@ -1479,6 +1479,81 @@ it('serves live platform defaults, preserves invalid personal defaults and clear
   });
 });
 
+it('clears historical personal defaults over HTTP using a null or legacy reference', async () => {
+  const signup = await requestApi('/api/auth/sign-up/email', 'POST', {
+    email: 'historical-default@example.test',
+    password: 'synthetic-test-password-5384',
+    name: 'Historical default',
+  });
+  expect(signup.status).toBe(200);
+  const cookie = extractCookie(signup.headers.getSetCookie());
+  const saved = await requestApi(
+    '/api/v1/providers/onelink/credential',
+    'PUT',
+    { apiKey: 'synthetic-provider-key', expectedRevision: 0 },
+    cookie,
+  );
+  expect(saved.status).toBe(200);
+  const provider = (await saved.json()) as { id: string; revision: number };
+  const path = '/api/v1/providers/onelink/models';
+  const readDefault = async () =>
+    (await (await requestApi(path, 'GET', undefined, cookie)).json()).defaults[0];
+  const edit = (body: Record<string, unknown>) => requestApi(path, 'PATCH', body, cookie);
+  const legacyRef = 'onelink:chat:historical-missing';
+  const seed = (modelRef: string | null) =>
+    pool.query(
+      `INSERT INTO mio_provider_model_preferences(provider_id,raw_model_id,usage,enabled,is_default,model_ref)
+       VALUES($1,'historical-missing','chat',true,true,$2)
+       ON CONFLICT(provider_id,raw_model_id,usage) DO UPDATE SET is_default=true,model_ref=EXCLUDED.model_ref`,
+      [provider.id, modelRef],
+    );
+  await seed(null);
+  const historical = await readDefault();
+  expect(historical).toMatchObject({ source: 'user', modelRef: null, effective: false });
+  const clear = {
+    modelRef: historical.modelRef,
+    expectedRevision: provider.revision,
+    usage: 'chat',
+    isDefault: false,
+  };
+  for (const [body, status, code] of [
+    [{ ...clear, enabled: true }, 400, 'BODY_INVALID'],
+    [{ ...clear, name: 'mixed' }, 400, 'BODY_INVALID'],
+    [{ ...clear, description: 'mixed' }, 400, 'BODY_INVALID'],
+    [{ ...clear, isDefault: true }, 400, 'BODY_INVALID'],
+    [{ ...clear, modelRef: undefined }, 400, 'BODY_INVALID'],
+    [{ ...clear, usage: undefined }, 400, 'MODEL_USAGE_REQUIRED'],
+    [{ ...clear, usage: 'voice' }, 400, 'BODY_INVALID'],
+    [{ ...clear, usage: 'unknown' }, 400, 'BODY_INVALID'],
+    [{ ...clear, expectedRevision: provider.revision - 1 }, 409, 'PROVIDER_REVISION_CONFLICT'],
+  ] as const) {
+    const response = await edit(body);
+    expect(response.status).toBe(status);
+    expect(await response.json()).toMatchObject({ error: { code } });
+  }
+  expect(await readDefault()).toEqual(historical);
+  const cleared = await edit(clear);
+  expect(cleared.status).toBe(200);
+  const { revision } = (await cleared.json()) as { revision: number };
+  expect(revision).toBe(provider.revision + 1);
+  expect(await readDefault()).toMatchObject({ source: null, modelRef: null });
+
+  await seed(legacyRef);
+  expect(await readDefault()).toMatchObject({
+    source: 'user',
+    modelRef: legacyRef,
+    effective: false,
+  });
+  const legacyCleared = await edit({
+    modelRef: legacyRef,
+    isDefault: false,
+    expectedRevision: revision,
+  });
+  expect(legacyCleared.status).toBe(200);
+  expect(await legacyCleared.json()).toMatchObject({ revision: revision + 1 });
+  expect(await readDefault()).toMatchObject({ source: null, modelRef: null });
+});
+
 it('aggregates runtime image/conversation/compute outbox monitoring plus full-tier RabbitMQ and Redis telemetry', async () => {
   // Validate Redis & RabbitMQ config guardrails
   expect(() =>

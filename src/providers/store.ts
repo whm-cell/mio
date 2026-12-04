@@ -259,7 +259,7 @@ export class ProviderStore {
   async preference(
     owner: string,
     expected: number,
-    modelRef: string,
+    modelRef: string | null,
     usage: Category | undefined,
     patch: ModelPatch,
   ): Promise<ProviderView> {
@@ -267,15 +267,16 @@ export class ProviderStore {
       const row = await this.locked(client, owner, expected);
       if (
         patch.isDefault === false &&
-        isPlatformDefaultUsage(patch.usage) &&
+        isPlatformDefaultUsage(usage) &&
         !('enabled' in patch || 'name' in patch || 'description' in patch)
       ) {
         await client.query(
           'UPDATE mio_provider_model_preferences SET is_default=false,updated_at=now() WHERE provider_id=$1 AND usage=$2 AND is_default',
-          [row.id, patch.usage],
+          [row.id, usage],
         );
         return this.advancePreferenceRevision(client, row.id);
       }
+      if (modelRef === null) throw new ProviderError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
       const state = (
         await client.query<ProviderState>(
           providerModelStateSQL,

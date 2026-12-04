@@ -130,19 +130,18 @@ export function createProviderService(
       modelRef === undefined ? await store.catalogState(actor.userId, false) : undefined;
     const row = catalog ?? (await store.modelState(actor.userId, modelRef!));
     assertOpen();
+    if (!row || row.id === null)
+      throw new ProviderError(HTTP_STATUS.NOT_FOUND, 'PROVIDER_NOT_CONFIGURED');
+    const admissionError = catalog
+      ? providerReadinessError(row)
+      : platformModelError(row, modelRef!);
+    if (admissionError) throw new ProviderError(HTTP_STATUS.CONFLICT, admissionError);
     const selectedDefault = catalog && resolveModelDefault(catalog, 'chat', videoRuntime);
     if (selectedDefault?.view.source === null)
       throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_DEFAULT_NOT_SET');
-    if (selectedDefault?.view.source === 'platform' && !selectedDefault.view.effective)
+    if (selectedDefault && !selectedDefault.view.effective)
       throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_DEFAULT_INVALID');
-    if (!row || row.id === null)
-      throw new ProviderError(HTTP_STATUS.NOT_FOUND, 'PROVIDER_NOT_CONFIGURED');
     const model = selectedDefault ? selectedDefault.model : row.catalog_models[0];
-    const modelError = selectedDefault
-      ? (providerReadinessError(row) ??
-        (selectedDefault.view.effective ? null : 'MODEL_DEFAULT_INVALID'))
-      : platformModelError(row, modelRef!);
-    if (modelError) throw new ProviderError(HTTP_STATUS.CONFLICT, modelError);
     const id = model!.raw_model_id;
     const adaptation = selectedDefault
       ? selectedDefault.route
@@ -473,9 +472,15 @@ export function createProviderService(
       assertOpen();
       return store.settings(actor.userId, expected, patch);
     },
-    preference(actor: ProviderPrincipal, expected: number, modelRef: string, patch: ModelPatch) {
+    preference(
+      actor: ProviderPrincipal,
+      expected: number,
+      modelRef: string | null,
+      patch: ModelPatch,
+    ) {
       assertOpen();
-      const usage = patch.usage ?? legacyReference(modelRef)?.usage;
+      const usage =
+        patch.usage ?? (modelRef === null ? undefined : legacyReference(modelRef)?.usage);
       if (('enabled' in patch || 'isDefault' in patch) && !usage)
         throw new ProviderError(HTTP_STATUS.BAD_REQUEST, 'MODEL_USAGE_REQUIRED');
       return store.preference(actor.userId, expected, modelRef, usage, patch);

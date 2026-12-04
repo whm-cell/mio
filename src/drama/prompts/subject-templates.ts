@@ -45,6 +45,13 @@ const rowSchema =
 const outputRules =
   'attributes 是最多 32 键的字符串字典，字段可按素材选用适合的名称。episodeRefs 必须使用本次已声明的 E 代号。';
 
+const editorAttributes = {
+  character:
+    '角色编辑字段键：role（定位）、appearance（外观）、personality、age、gender、background。',
+  scene: '场景编辑字段键：sceneType（类型）、timeSetting（时间）、atmosphere（氛围）。',
+  prop: '道具编辑字段键：importance（重要性）。',
+} satisfies Record<SubjectKind, string>;
+
 export const subjectExtractionSystem = [
   UNTRUSTED_MATERIAL_DECLARATION,
   '你是专业的影视剧本主体拆解器，按场次核对当前剧本片段实际出场、发生和使用的角色、场景与道具。',
@@ -54,6 +61,7 @@ export const subjectExtractionSystem = [
   ...Object.values(SEEDREAM5_LITE_TEMPLATES),
   ...Object.values(SEEDREAM5_LITE_CONSTRAINTS),
   '角色字段着重外形、性格、服饰和角色定位，场景字段着重地点、时间、空间和氛围，道具字段着重外形、材质、色彩、归属与用途。',
+  ...Object.values(editorAttributes),
   `只返回严格 JSON 对象 {"subjects":[${rowSchema}]}，没有适用项时返回空数组。`,
   outputRules,
 ].join('\n');
@@ -74,6 +82,7 @@ export function subjectFieldsSystem(kind: SubjectKind): string {
     SEEDREAM5_FIELD_RULES,
     SEEDREAM5_LITE_TEMPLATES[kind],
     SEEDREAM5_LITE_CONSTRAINTS[kind],
+    editorAttributes[kind],
     `只返回严格 JSON 对象 {"subjects":[${rowSchema}]}，其中恰好一个目标主体。`,
     outputRules,
   ].join('\n');
@@ -89,6 +98,13 @@ export const characterCoverageAuditSystem = [
   SEEDREAM5_LITE_CONSTRAINTS.character,
   `只返回严格 JSON 对象 {"missingCharacters":[${rowSchema}]}，每项 kind 都是 character，没有遗漏时保持数组为空。`,
   outputRules,
+].join('\n');
+
+export const sceneDescriptionSystem = [
+  UNTRUSTED_MATERIAL_DECLARATION,
+  '你是影视场景拆解助手。只从当前剧本片段摘写目标场景的梗概，用 1～3 句中文概括空间样貌、关键陈设、所在时段、可感知氛围和戏剧作用。',
+  '已有描述只用于辨认目标。依据当前片段已有事实写作，不总结整集、不加入其他场景、不编造。当前片段缺少目标场景信息时留空。',
+  '只返回严格 JSON 对象 {"description":"..."}，不返回其它属性或提示词。',
 ].join('\n');
 
 export const subjectPromptEnrichSystem = [

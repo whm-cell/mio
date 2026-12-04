@@ -4,6 +4,7 @@ import type { ParseResult, PromptInput, StructuredPromptSpec } from '../prompts/
 import { formatDataBlock } from '../prompts/envelope.ts';
 import {
   characterCoverageAuditSystem,
+  sceneDescriptionSystem,
   subjectExtractionSystem,
   subjectFieldsSystem,
   subjectPromptEnrichSystem,
@@ -184,7 +185,9 @@ function calibratedSubjectSpec<TInput, TOutput>(
 
 export function subjectSpec(
   action: 'subject_extract' | 'subject_fields',
+  field?: 'description',
 ): StructuredPromptSpec<SubjectPromptInput, readonly ExtractedSubject[]> {
+  if (field === 'description') return sceneDescriptionSpec;
   return calibratedSubjectSpec(
     `drama.${action}@v1`,
     (input) => ({
@@ -202,6 +205,52 @@ export function subjectSpec(
     parseSubjects,
   );
 }
+
+const sceneDescriptionSpec = calibratedSubjectSpec<SubjectPromptInput, readonly ExtractedSubject[]>(
+  'drama.subject_fields@v2',
+  (input) => ({
+    system: sceneDescriptionSystem,
+    sharedContext: sharedSubjectContext(input),
+    prompt: [
+      formatDataBlock(
+        'scene',
+        JSON.stringify({
+          name: input.subject!.name,
+          description: input.subject!.description,
+        }),
+      ),
+      formatDataBlock('script', input.text),
+    ].join('\n'),
+  }),
+  (raw, input) => {
+    const parsed = extractStrictJson(raw);
+    if (!parsed.ok) return parsed;
+    const value = parsed.value;
+    if (
+      !record(value) ||
+      Object.keys(value).length !== 1 ||
+      !text(value.description, 12000) ||
+      Array.from(value.description).length > 3000
+    )
+      return invalid('Provide only the description grounded in this scene fragment.');
+    const { kind, name, attributes, displayPrompt } = input.subject!;
+    return {
+      ok: true,
+      value: [
+        {
+          kind,
+          name,
+          description: value.description.trim(),
+          attributes,
+          displayPrompt,
+          artStyle: '',
+          constraint: '',
+          episodeIds: input.episodes.map(({ id }) => id),
+        },
+      ],
+    };
+  },
+);
 
 interface CoverageInput {
   readonly source: SubjectPromptInput;

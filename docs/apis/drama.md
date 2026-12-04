@@ -479,7 +479,7 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 `Candidate={id,subjectId,assetId,source,displayPrompt,taskId,outputIndex}`；source 为 generated/edited/project_upload/library_selected。参考图独立成表，不自动变成候选或定稿。所有媒体仅存 assetId、不存 URL。主体写入修改 revision，媒体与引用写入同事务；候选移除不删除历史，删除主图候选仅清空主图。删除主体释放主体媒体位置并把已有上下文历史标为 sourceDeleted，迟到成功结果不重新创建主体或候选。
 
-D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 `drama.subject_extract@v1` 与 `drama.subject_fields@v1`。受理时冻结模型与已解析的项目风格。主体提取按分集和段落使用出站预算切块，三类字段整理使用各自的提示词。所有调用使用现有无会话 PromptRuntime 和闭合的 RefTable 引用，默认采样温度 0.2，单次校验修复温度 0.1。属性继续接受最多 32 项的字符串字典。
+D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 `drama.subject_extract@v1` 与 `drama.subject_fields@v1`。场景描述单栏使用 `drama.subject_fields@v2`。受理时冻结模型与已解析的项目风格。主体提取按分集和段落使用出站预算切块，三类字段整理使用各自的提示词。所有调用使用现有无会话 PromptRuntime 和闭合的 RefTable 引用，默认采样温度 0.2，单次校验修复温度 0.1。编辑栏属性使用角色 `role, appearance, personality, age, gender, background`、场景 `sceneType, timeSetting, atmosphere`、道具 `importance`。属性仍允许额外键，总计最多 32 项。
 
 抽取合并同类同名主体，保留首份事实和全部已确认分集关系。在同一任务锁中，按冻结片段审计角色名册，只追加已确认的遗漏角色。新增角色使主体超出 54 项时，停止后续审计及富化，以 SUBJECT_OUTPUT_TOO_LARGE 保留审计前的合并结果。随后将包括新增角色在内的有效文字（Unicode 字母及数字）少于 60 的可编辑提示，结合其关联分集的有界原文一次批量扩写为 150–600 字。确定失败时保留已取得的主结果及调用观测，未知出站结算 unknown 并保留原任务。落库核对项目、工作区、源分集和受影响主体版本，过期结果结算 conflicted。
 
@@ -587,13 +587,13 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 身份：active 项目所有者。
 
-输入：`{requestId,baseRevision,modelRef}`，baseRevision 为 Subject revision。
+输入：`{requestId,baseRevision,modelRef,field?,episodeId?}`，baseRevision 为 Subject revision。省略 field 时整理整项，场景可用 `field: 'description'` 只抽取描述。此时可用 episodeId 指定关联分集，省略时取集号最早且含正式正文的关联分集。
 
-成功：202 Task，action=subject_fields；成功更新 description、attributes 和三段提示词，主体 revision 加 1。
+成功：202 Task，action=subject_fields。成功落库时主体 revision 加 1。整项更新 description、attributes 和三段提示词，场景单栏仅更新 description，可经 GET Subject 读取。
 
-错误：409 REVISION_CONFLICT/MODEL_CONTEXT_WINDOW_REQUIRED/MODEL_CONTEXT_BUDGET_INSUFFICIENT；其余见共同约定。
+错误：404 EPISODE_NOT_FOUND（指定分集未绑定该场景）；409 REVISION_CONFLICT/SCENE_SUBJECT_REQUIRED/SCRIPT_REQUIRED/MODEL_CONTEXT_WINDOW_REQUIRED/MODEL_CONTEXT_BUDGET_INSUFFICIENT；其余见共同约定。所选正文无法提供场景梗概时任务失败为 SCENE_DESCRIPTION_NOT_FOUND。
 
-副作用：从主体描述与绑定分集梳理对应类型属性/场景梗概；不改变类型、名称、音色、认证素材、定稿、参考图或出现关系，不新增媒体历史。
+副作用：整项结合已有数据与绑定分集梳理类型属性。场景单栏从所选正文摘写物理空间、所处时段、关键陈设、氛围与戏剧作用，保留其它编辑栏。两种任务都保留类型、名称、音色、认证素材、定稿、参考图及出现关系，不新增媒体历史。
 
 ## GET /api/v1/drama-subjects/{subjectId}/candidates
 

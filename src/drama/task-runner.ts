@@ -97,7 +97,7 @@ export class DramaTaskRunner {
       observe: (observation: Parameters<DramaTaskStore['observe']>[2]) =>
         this.store.observe(client, task, observation),
     };
-    const spec = subjectSpec(task.action);
+    const spec = subjectSpec(task.action, task.input.field);
     let combined: readonly ExtractedSubject[];
     try {
       for (const [index, input] of task.input.chunks.entries()) {
@@ -122,7 +122,17 @@ export class DramaTaskRunner {
         }
         output.push(result.value);
       }
-      combined = combineSubjects(output);
+      if (task.input.field === 'description') {
+        const descriptions = output.flat().filter(({ description }) => description.length > 0);
+        const first = descriptions[0];
+        if (first === undefined) {
+          return this.subjects.settle(client, task, 'failed', null, 'SCENE_DESCRIPTION_NOT_FOUND');
+        }
+        const description = [...new Set(descriptions.map((row) => row.description))].join('\n');
+        if (Array.from(description).length > 3000)
+          return this.subjects.settle(client, task, 'failed', null, 'SUBJECT_OUTPUT_TOO_LARGE');
+        combined = [{ ...first, description }];
+      } else combined = combineSubjects(output);
       if (task.action === 'subject_extract' && combined.length <= 54) {
         const refined = await refineSubjectExtraction(
           combined,

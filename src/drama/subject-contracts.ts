@@ -63,6 +63,8 @@ export interface SubjectFieldsInput {
   readonly requestId: string;
   readonly baseRevision: number;
   readonly modelRef: string;
+  readonly field?: 'description';
+  readonly episodeId?: string;
 }
 export interface ExtractedSubject {
   readonly kind: SubjectKind;
@@ -90,6 +92,7 @@ export interface SubjectTaskPlan {
   readonly subjects: readonly { readonly id: string; readonly revision: number }[];
   readonly episodes: readonly Pick<EpisodeRow, 'id' | 'revision'>[];
   readonly chunks: readonly SubjectPromptInput[];
+  readonly field?: 'description';
 }
 export interface SubjectTaskRow extends Omit<TaskRow, 'action' | 'input' | 'output'> {
   readonly action: 'subject_extract' | 'subject_fields';

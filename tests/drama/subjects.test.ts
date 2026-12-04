@@ -483,6 +483,76 @@ it('rejects invalid prop/model outputs once, deterministic chunks before dispatc
   }
 });
 
+it('extracts only the scene description from a selected linked script and preserves editor fields', async () => {
+  const p = await project();
+  const first = await episode(p.id, 1, '钟楼旁的街道，商贩在晨雾中推着手车。');
+  const second = await episode(p.id, 2, '辰时，旧剧场的红色帷幕落下。空荡的观众席上积了灰。');
+  const attributes = { sceneType: '手改的室内', timeSetting: '午夜', atmosphere: '寂静' };
+  const s = await subject(p.id, {
+    kind: 'scene',
+    name: '旧剧场',
+    description: '先前描述',
+    attributes,
+    displayPrompt: '手改的木质地板',
+  });
+  for (const item of [first, second]) {
+    await json(
+      await call(
+        `/api/v1/drama-episodes/${item.id}/subjects`,
+        { baseRevision: item.revision, subjectIds: [s.id] },
+        'PUT',
+      ),
+    );
+  }
+
+  const { modelRef } = await f.chat();
+  const modelCalls = f.modelRequests.length;
+  const description = '辰时的旧剧场红色帷幕低垂，空荡的观众席覆着一层灰。';
+  f.respond(JSON.stringify({ description, attributes: { timeSetting: '辰时' } }));
+  f.respond(JSON.stringify({ description }));
+  const admitted = await json<Task>(
+    await call(`${path(s.id)}/extract-fields`, {
+      requestId: randomUUID(),
+      baseRevision: s.revision,
+      modelRef,
+      field: 'description',
+      episodeId: second.id,
+    }),
+    202,
+  );
+  expect((await task(p.id, admitted.id)).state).toBe('succeeded');
+  expect(f.modelRequests.slice(modelCalls)).toHaveLength(2);
+  const prompt = promptMessages(f.modelRequests[modelCalls]!.body).join('\n');
+  expect(prompt).toContain('辰时，旧剧场的红色帷幕落下');
+  expect(prompt).not.toContain('商贩在晨雾中');
+  expect(await get(s.id)).toMatchObject({
+    description,
+    attributes,
+    name: s.name,
+    displayPrompt: s.displayPrompt,
+    revision: s.revision + 1,
+  });
+  expect(await json(await call(path(s.id)))).toMatchObject({
+    episodeIds: expect.arrayContaining([first.id, second.id]),
+  });
+
+  const unlinked = await episode(p.id, 3);
+  const next = {
+    requestId: randomUUID(),
+    baseRevision: s.revision + 1,
+    modelRef,
+    field: 'description',
+  };
+  await json(await call(`${path(s.id)}/extract-fields`, { ...next, episodeId: unlinked.id }), 404);
+  f.respond('{"description":""}');
+  const absent = await json<Task>(await call(`${path(s.id)}/extract-fields`, next), 202);
+  expect(await task(p.id, absent.id)).toMatchObject({
+    state: 'failed',
+    errorCode: 'SCENE_DESCRIPTION_NOT_FOUND',
+  });
+  expect(await get(s.id)).toMatchObject({ description, revision: s.revision + 1 });
+});
+
 it('keeps references out of candidates, enforces owners/revisions, and never promotes another candidate after primary removal', async () => {
   const p = await project(),
     s = await subject(p.id);

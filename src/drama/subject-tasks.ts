@@ -31,7 +31,8 @@ type SubjectEpisode = Pick<
 function episodeSelection(extract: boolean) {
   return extract
     ? 'id=ANY($2::uuid[])'
-    : 'id IN (SELECT episode_id FROM mio_drama_episode_subjects WHERE subject_id=$2)';
+    : `id IN (SELECT episode_id FROM mio_drama_episode_subjects WHERE subject_id=$2)
+       AND ($3::uuid IS NULL OR id=$3)`;
 }
 
 function subjectRevisions(client: PoolClient, projectId: string) {
@@ -70,6 +71,8 @@ export class SubjectTaskStore {
     const extract = 'episodeIds' in input;
     const baseRevision = extract ? input.sourceRevision : input.baseRevision;
     const episodeIds = extract ? input.episodeIds : id;
+    const field = extract ? undefined : input.field;
+    const sceneEpisodeId = extract ? undefined : input.episodeId;
     const source = await db.read(async (client) => {
       const response = await db.replayed<ReturnType<typeof taskView>>(
         client,
@@ -88,16 +91,22 @@ export class SubjectTaskStore {
       const project = loaded?.project ?? (await db.project(client, ownerId, id, 'active'));
       const workspace = await db.workspaceState(client, project.id);
       checkRevision(subject?.revision ?? workspace.revision, baseRevision);
-      const { rows: episodes } = await client.query<SubjectEpisode>(
+      if (field === 'description' && subject?.kind !== 'scene')
+        throw new DramaError(HTTP_STATUS.CONFLICT, 'SCENE_SUBJECT_REQUIRED');
+      const { rows } = await client.query<SubjectEpisode>(
         `SELECT id,revision,episode_number AS "episodeNumber",title,text,status FROM mio_drama_episodes
         WHERE project_id=$1 AND ${episodeSelection(extract)} ORDER BY episode_number,id`,
-        [project.id, episodeIds],
+        extract ? [project.id, episodeIds] : [project.id, id, sceneEpisodeId ?? null],
       );
-      if (extract && episodes.length !== input.episodeIds.length)
+      if ((extract && rows.length !== input.episodeIds.length) || (sceneEpisodeId && !rows.length))
         throw new DramaError(HTTP_STATUS.NOT_FOUND, 'EPISODE_NOT_FOUND');
+      const episodes =
+        field === 'description'
+          ? rows.filter((episode) => episode.status !== 'draft' && episode.text.trim()).slice(0, 1)
+          : rows;
       if (
-        extract &&
-        episodes.some((episode) => episode.status === 'draft' || episode.text.trim().length === 0)
+        (field === 'description' && episodes.length === 0) ||
+        (extract && episodes.some((episode) => episode.status === 'draft' || !episode.text.trim()))
       )
         throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_REQUIRED');
       const { rows: subjects } = await subjectRevisions(client, project.id);
@@ -142,9 +151,12 @@ export class SubjectTaskStore {
       : [
           {
             ...base,
-            text: episodes
-              .map((episode) => `${episode.episodeNumber}: ${episode.title}\n${episode.text}`)
-              .join('\n\n'),
+            text:
+              field === 'description'
+                ? episodes[0]!.text
+                : episodes
+                    .map((episode) => `${episode.episodeNumber}: ${episode.title}\n${episode.text}`)
+                    .join('\n\n'),
           },
         ];
     const plan = {
@@ -152,7 +164,8 @@ export class SubjectTaskStore {
       sourceRevision: workspace.revision,
       subjects,
       episodes: episodes.map(({ id, revision }) => ({ id, revision })),
-      chunks: sources.flatMap((item) => planSubject(item, action, snapshot)),
+      chunks: sources.flatMap((item) => planSubject(item, action, snapshot, field)),
+      ...(field === undefined ? {} : { field }),
     };
     const parameters = [
       ownerId,
@@ -162,7 +175,7 @@ export class SubjectTaskStore {
       action,
       subject?.id ?? null,
       snapshot.modelRef,
-      subjectSpec(action).templateVersion,
+      subjectSpec(action, field).templateVersion,
       JSON.stringify(snapshot),
       JSON.stringify(credential),
       JSON.stringify(plan),
@@ -198,7 +211,7 @@ export class SubjectTaskStore {
     baseRevision: number,
     plan: Pick<
       SubjectTaskRow['input'],
-      'projectRevision' | 'sourceRevision' | 'episodes' | 'subjects'
+      'projectRevision' | 'sourceRevision' | 'episodes' | 'subjects' | 'field'
     >,
     episodeIds: string | readonly string[],
   ) {
@@ -222,7 +235,9 @@ export class SubjectTaskStore {
     const { rows } = await client.query<RevisionRow>(
       `SELECT id,revision FROM mio_drama_episodes WHERE project_id=$1 AND
         ${episodeSelection(extract)} ORDER BY episode_number,id`,
-      [projectId, episodeIds],
+      extract
+        ? [projectId, episodeIds]
+        : [projectId, subjectId, plan.field ? plan.episodes[0]!.id : null],
     );
     if (extract && rows.length !== plan.episodes.length)
       throw new DramaError(HTTP_STATUS.NOT_FOUND, 'EPISODE_NOT_FOUND');
@@ -250,28 +265,19 @@ export class SubjectTaskStore {
       let revision: number | null = null;
       if (state === 'succeeded' && output !== null) {
         const workspace = await db.workspace(client, task.projectId);
+        const extract = task.action === 'subject_extract';
         const episodes = await client.query<{ id: string; revision: number }>(
-          `SELECT id,revision FROM mio_drama_episodes WHERE project_id=$1 AND ${
-            task.action === 'subject_fields'
-              ? 'id IN (SELECT episode_id FROM mio_drama_episode_subjects WHERE subject_id=$2)'
-              : 'id=ANY($2::uuid[])'
-          } ORDER BY id`,
-          [
-            task.projectId,
-            task.action === 'subject_fields'
-              ? task.itemId
-              : task.input.episodes.map((episode) => episode.id),
-          ],
+          `SELECT id,revision FROM mio_drama_episodes WHERE project_id=$1 AND
+          ${episodeSelection(extract)} ORDER BY episode_number,id`,
+          extract
+            ? [task.projectId, task.input.episodes.map((episode) => episode.id)]
+            : [task.projectId, task.itemId, task.input.field ? task.input.episodes[0]!.id : null],
         );
         const subjects = await client.query<SubjectRow>(
           `SELECT ${subjectColumns} FROM mio_drama_subjects WHERE project_id=$1 ORDER BY id`,
           [task.projectId],
         );
-        const sameEpisodes =
-          episodes.rows.length === task.input.episodes.length &&
-          task.input.episodes.every((old) =>
-            episodes.rows.some((row) => row.id === old.id && row.revision === old.revision),
-          );
+        const sameEpisodes = sameRevisions(episodes.rows, task.input.episodes);
         const sameSubjects =
           task.action === 'subject_fields'
             ? subjects.rows.some(
@@ -291,7 +297,13 @@ export class SubjectTaskStore {
           !sameSubjects
         )
           finalState = 'conflicted';
-        else if (task.action === 'subject_fields') {
+        else if (task.input.field === 'description') {
+          const saved = await client.query<{ revision: number }>(
+            `UPDATE mio_drama_subjects SET description=$2,revision=revision+1 WHERE id=$1 RETURNING revision`,
+            [task.itemId, output[0]!.description],
+          );
+          revision = saved.rows[0]!.revision;
+        } else if (task.action === 'subject_fields') {
           const fields = output[0]!;
           const saved = await client.query<{ revision: number }>(
             `UPDATE mio_drama_subjects SET description=$2,attributes=$3,display_prompt=$4,art_style=$5,constraint_text=$6,revision=revision+1 WHERE id=$1 RETURNING revision`,
@@ -322,10 +334,11 @@ function planSubject(
   input: SubjectPromptInput,
   action: 'subject_extract' | 'subject_fields',
   snapshot: FrozenChat,
+  field?: 'description',
 ): readonly SubjectPromptInput[] {
   if (snapshot.contextWindow === undefined)
     throw new DramaError(HTTP_STATUS.CONFLICT, 'MODEL_CONTEXT_WINDOW_REQUIRED');
-  const spec = subjectSpec(action);
+  const spec = subjectSpec(action, field);
   const built = spec.buildInput({ ...input, text: '' });
   const fixed =
     estimateTokens(built.system) +

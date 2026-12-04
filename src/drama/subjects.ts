@@ -8,6 +8,7 @@ import type { CopyInput } from './contracts.ts';
 import type {
   CandidateRow,
   MaterialCheck,
+  SubjectAppearance,
   SubjectCreate,
   SubjectPatch,
   SubjectQuery,
@@ -16,11 +17,12 @@ import type {
 import { subjectView } from './subject-contracts.ts';
 import { syncDramaReferences } from './references.ts';
 import { markHistorySourceDeleted } from '../asset-library/history.ts';
+import { editedSubjectMetadata } from './subject-facts.ts';
 
 export const subjectColumns = `id,owner_id AS "ownerId",project_id AS "projectId",kind,name,description,attributes,
   display_prompt AS "displayPrompt",art_style AS "artStyle",constraint_text AS "constraint",
   generation_mode AS "generationMode",voice_ref AS "voiceRef",material_id AS "materialId",
-  primary_candidate_id AS "primaryCandidateId",revision`;
+  primary_candidate_id AS "primaryCandidateId",revision,extraction`;
 
 export class SubjectStore {
   readonly db: DramaDatabase;
@@ -78,8 +80,8 @@ export class SubjectStore {
         `SELECT asset_id AS "assetId",is_primary AS "primary" FROM mio_drama_subject_references WHERE subject_id=$1 ORDER BY position`,
         [id],
       ),
-      this.db.pool.query<{ id: string }>(
-        'SELECT episode_id AS id FROM mio_drama_episode_subjects WHERE subject_id=$1 ORDER BY episode_id',
+      this.db.pool.query<{ id: string; extraction: SubjectAppearance | null }>(
+        'SELECT episode_id AS id,extraction FROM mio_drama_episode_subjects WHERE subject_id=$1 ORDER BY episode_id',
         [id],
       ),
     ]);
@@ -87,6 +89,24 @@ export class SubjectStore {
       ...subjectView(row),
       references: references.rows,
       episodeIds: episodes.rows.map((item) => item.id),
+      appearances: episodes.rows.flatMap(({ id, extraction }) =>
+        extraction === null
+          ? []
+          : [
+              {
+                episodeId: id,
+                episodeRevision: extraction.episodeRevision,
+                facts: extraction.facts.map(
+                  ({ evidence, description, attributes, displayPrompt }) => ({
+                    evidence,
+                    description,
+                    attributes,
+                    displayPrompt,
+                  }),
+                ),
+              },
+            ],
+      ),
     };
   }
 
@@ -129,7 +149,7 @@ export class SubjectStore {
         (
           await client.query<SubjectRow>(
             `UPDATE mio_drama_subjects SET name=$3,description=$4,attributes=$5,display_prompt=$6,generation_mode=$7,
-        voice_ref=$8,material_id=$9,revision=revision+1 WHERE owner_id=$1 AND id=$2 RETURNING ${subjectColumns}`,
+        voice_ref=$8,material_id=$9,extraction=$10,revision=revision+1 WHERE owner_id=$1 AND id=$2 RETURNING ${subjectColumns}`,
             [
               ownerId,
               id,
@@ -140,6 +160,7 @@ export class SubjectStore {
               fields.generationMode,
               fields.voiceRef,
               fields.materialId,
+              JSON.stringify(editedSubjectMetadata(row, fields)),
             ],
           )
         ).rows[0]!,
@@ -183,6 +204,7 @@ export class SubjectStore {
         const copied = await insertSubject(client, ownerId, row.projectId, target, {
           ...row,
           name: input.name ?? `${Array.from(row.name).slice(0, 97).join('')} 副本`,
+          extraction: {},
         });
         await client.query(
           `INSERT INTO mio_drama_subject_candidates(id,owner_id,project_id,subject_id,asset_id,source,display_prompt)
@@ -229,10 +251,13 @@ export class SubjectStore {
       );
       if (subjects.rowCount !== subjectIds.length)
         throw new DramaError(HTTP_STATUS.NOT_FOUND, 'SUBJECT_NOT_FOUND');
-      await client.query('DELETE FROM mio_drama_episode_subjects WHERE episode_id=$1', [episodeId]);
+      await client.query(
+        'DELETE FROM mio_drama_episode_subjects WHERE episode_id=$1 AND subject_id<>ALL($2::uuid[])',
+        [episodeId, subjectIds],
+      );
       await client.query(
         `INSERT INTO mio_drama_episode_subjects(owner_id,project_id,episode_id,subject_id)
-        SELECT $1,$2,$3,id FROM unnest($4::uuid[]) id`,
+        SELECT $1,$2,$3,id FROM unnest($4::uuid[]) id ON CONFLICT(episode_id,subject_id) DO NOTHING`,
         [ownerId, episode.projectId, episodeId, subjectIds],
       );
       await client.query('UPDATE mio_drama_episodes SET revision=revision+1 WHERE id=$1', [
@@ -248,13 +273,17 @@ export async function insertSubject(
   ownerId: string,
   projectId: string,
   id: string,
-  fields: Omit<SubjectRow, 'id' | 'ownerId' | 'projectId' | 'revision' | 'primaryCandidateId'>,
+  fields: Omit<
+    SubjectRow,
+    'id' | 'ownerId' | 'projectId' | 'revision' | 'primaryCandidateId' | 'extraction'
+  > &
+    Partial<Pick<SubjectRow, 'extraction'>>,
 ): Promise<SubjectRow> {
   return (
     await client.query<SubjectRow>(
       `INSERT INTO mio_drama_subjects(id,owner_id,project_id,kind,name,description,attributes,
-    display_prompt,art_style,constraint_text,generation_mode,voice_ref,material_id)
-    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING ${subjectColumns}`,
+    display_prompt,art_style,constraint_text,generation_mode,voice_ref,material_id,extraction)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING ${subjectColumns}`,
       [
         id,
         ownerId,
@@ -269,6 +298,7 @@ export async function insertSubject(
         fields.generationMode,
         fields.voiceRef,
         fields.materialId,
+        JSON.stringify(fields.extraction ?? {}),
       ],
     )
   ).rows[0]!;

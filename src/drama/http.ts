@@ -691,8 +691,15 @@ function extractSubjectsInput(body: Record<string, unknown>): SubjectExtractionI
   };
 }
 function fieldsInput(body: Record<string, unknown>): SubjectFieldsInput {
-  keys(body, ['requestId', 'baseRevision', 'modelRef']);
-  return { ...revisionInput(body), modelRef: text(body.modelRef, 512, true) };
+  keys(body, ['requestId', 'baseRevision', 'modelRef', 'field', 'episodeId']);
+  const input = { ...revisionInput(body), modelRef: text(body.modelRef, 512, true) };
+  if (body.field === undefined && body.episodeId === undefined) return input;
+  if (body.field !== 'description') invalid();
+  return {
+    ...input,
+    field: body.field,
+    ...(body.episodeId === undefined ? {} : { episodeId: uuid(body.episodeId) }),
+  };
 }
 function imageParameters(value: unknown): SubjectImageParameters {
   const fields = value === undefined ? {} : object(value);

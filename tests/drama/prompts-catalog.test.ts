@@ -842,6 +842,8 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
             description: '年轻侦探',
             attributes: {},
             episodeRefs: ['E01'],
+            evidence: ['阿青到了山门。'],
+            aliases: [],
           },
         ],
       }),
@@ -858,7 +860,7 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
       'POST',
       202,
     );
-    expect(admitted.templateVersion).toBe('drama.subject_extract@v1');
+    expect(admitted.templateVersion).toBe('drama.subject_extract@v2');
     const done = await settled(p.id, admitted.id);
     expect(f.modelRequests).toHaveLength(before + 2);
     const modelPrompt = JSON.stringify(f.modelRequests[before]!.body);

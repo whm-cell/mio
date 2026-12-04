@@ -521,9 +521,13 @@ GET Task 的 scriptProgress 可能包含 completedEpisodeNumbers、failedEpisode
 
 `Candidate={id,subjectId,assetId,source,displayPrompt,taskId,outputIndex}`；source 为 generated/edited/project_upload/library_selected。参考图独立成表，不自动变成候选或定稿。所有媒体仅存 assetId、不存 URL。主体写入修改 revision，媒体与引用写入同事务；候选移除不删除历史，删除主图候选仅清空主图。删除主体释放主体媒体位置并把已有上下文历史标为 sourceDeleted，迟到成功结果不重新创建主体或候选。
 
-D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 `drama.subject_extract@v1` 与 `drama.subject_fields@v1`。受理时冻结模型与已解析的项目风格。主体提取按分集和段落使用出站预算切块，三类字段整理使用各自的提示词。所有调用使用现有无会话 PromptRuntime 和闭合的 RefTable 引用，默认采样温度 0.2，单次校验修复温度 0.1。属性继续接受最多 32 项的字符串字典。
+D3 文本 action 为 subject_extract/subject_fields。新批量任务使用 `drama.subject_extract@v2`，整项字段整理使用 `drama.subject_fields@v1`，场景描述单栏使用 `drama.subject_fields@v2`。受理时冻结模型与已解析的项目风格。主体提取按分集和段落使用出站预算切块，三类字段整理使用各自的提示词。所有调用使用现有无会话 PromptRuntime 和闭合的 RefTable 引用，默认采样温度 0.2，单次校验修复温度 0.1。编辑栏属性使用角色 `role, appearance, personality, age, gender, background`、场景 `sceneType, timeSetting, atmosphere`、道具 `importance`。属性仍允许额外键，总计最多 32 项。
 
-抽取合并同类同名主体，保留首份事实和全部已确认分集关系。在同一任务锁中，按冻结片段审计角色名册，只追加已确认的遗漏角色。新增角色使主体超出 54 项时，停止后续审计及富化，以 SUBJECT_OUTPUT_TOO_LARGE 保留审计前的合并结果。随后将包括新增角色在内的有效文字（Unicode 字母及数字）少于 60 的可编辑提示，结合其关联分集的有界原文一次批量扩写为 150–600 字。确定失败时保留已取得的主结果及调用观测，未知出站结算 unknown 并保留原任务。落库核对项目、工作区、源分集和受影响主体版本，过期结果结算 conflicted。
+抽取冻结已发布结构的名册、各正式分集按 itemId 对应的出场表以及已有主体名称与已确认别名。每条新结果须引当前片段的逐字原文，其中含同类完整名称或可唯一定位主体的已确认别名。标点与空格参与完整名称比对，多个主体共享的称呼须有完整名称才能确定归属。可据当前原文补齐出场表漏项，也接受有原文证据的名册外新主体。
+
+同一主体保留各集原文证据及该集各片段提取的事实。全局设定按集序取最早有值的事实，以后续事实补空，集内变装仍能从该集事实读取。重新提取所选分集时，新增、保留或撤下的出场都会触发全局模型字段重算。已失去全部依据的模型字段会清除。人工改名、手工设值、清空、删除属性键，以及缺少来源记录的非空设定均继续保留。其它集的关系及取证保留。
+
+在同一任务锁中，按冻结片段审计角色名册，并追加有原文证据的漏项。新增角色使主体超出 54 项时，停止后续审计及富化，以 SUBJECT_OUTPUT_TOO_LARGE 保留审计前的合并结果。有效文字（Unicode 字母及数字）少于 60 的可编辑提示一次批量扩写为 150–600 字。每项仅使用该提示所属分集片段的有界证据及局部事实，并回填同一片段。确定失败时保留已取得的主结果及调用观测，未知出站结算 unknown 并保留原任务。落库核对项目、工作区、源分集和受影响主体版本，过期结果结算 conflicted。
 
 图片 action 为 subject_image/subject_edit，使用既有图片应用服务。私有生图提示按美术风格、主体事实、一致性约束、图生图保留句、版式及负向规避的顺序，用中文句号拼接。有风格库条目时，采用 coreDna 和该主体类型的风格说明，以每段前 16 字匹配去重。角色三视图为横向四栏，左侧主视图及右侧正、侧、背全身辅视图均为白底。场景多角度为四栏无人空镜，道具为白底孤立物。用户可编辑提示及生成历史仍使用独立的 displayPrompt，图片编辑历史固定为 null。普通 `/compute/images` 不接受内部可信历史元数据，模型、路由和参考图准入沿用图片底座。
 
@@ -559,7 +563,7 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 输入：主体 ID，无查询参数。
 
-成功：200 `{...Subject,references:[{assetId,primary}],episodeIds}`，参考图按保存顺序，分集 ID 有序。
+成功：200 `{...Subject,references:[{assetId,primary}],episodeIds,appearances}`，参考图按保存顺序，分集 ID 有序。appearances 给出已有逐字取证的 `{episodeId,episodeRevision,facts:[{evidence,description,attributes,displayPrompt}]}`，episodeRevision 为取证时正式分集 revision，evidence 为原文摘录数组。手动维护且无抽取原件的链接只出现在 episodeIds。
 
 错误：404 SUBJECT_NOT_FOUND；其余见共同约定。
 
@@ -619,23 +623,23 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 输入：`{requestId,sourceRevision,episodeIds,modelRef}`；sourceRevision 是 Script 工作区 revision，episodeIds 为 1–200 个不同的本项目分集。
 
-成功：202 Task，action=subject_extract；经现有项目 tasks 接口查询。
+成功：202 Task，action=subject_extract。用现有项目 tasks 接口查询；v2 完成时 output 按主体给出当前名称和事实字段，并返回 `episodeIds` 和 `evidence:[{episodeId,quotes}]`，quotes 为所选分集原文摘录。
 
 错误：409 SCRIPT_REQUIRED/REVISION_CONFLICT/MODEL_CONTEXT_WINDOW_REQUIRED/MODEL_CONTEXT_BUDGET_INSUFFICIENT；其余见共同约定及供应商契约。
 
-副作用：冻结有正文的分集并按 Spec 执行；成功跨集同名合并、覆盖所选分集出现关系，scripted 推进 extracted，不回退后续状态。失败、未知、冲突不改主体或分集；纯文本不入媒体历史。
+副作用：冻结正式正文与上述名册信息；成功按规范名或已确认别名合并，更新所选分集的出现关系及其原文证据，scripted 推进 extracted，不回退后续状态。失败、未知、冲突不改主体或分集；纯文本不入媒体历史。
 
 ## POST /api/v1/drama-subjects/{subjectId}/extract-fields
 
 身份：active 项目所有者。
 
-输入：`{requestId,baseRevision,modelRef}`，baseRevision 为 Subject revision。
+输入：`{requestId,baseRevision,modelRef,field?,episodeId?}`，baseRevision 为 Subject revision。省略 field 时整理整项，场景可用 `field: 'description'` 只抽取描述。此时可用 episodeId 指定关联分集，省略时取集号最早且含正式正文的关联分集。
 
-成功：202 Task，action=subject_fields；成功更新 description、attributes 和三段提示词，主体 revision 加 1。
+成功：202 Task，action=subject_fields。成功落库时主体 revision 加 1。整项更新 description、attributes 和三段提示词，场景单栏仅更新 description，可经 GET Subject 读取。
 
-错误：409 REVISION_CONFLICT/MODEL_CONTEXT_WINDOW_REQUIRED/MODEL_CONTEXT_BUDGET_INSUFFICIENT；其余见共同约定。
+错误：404 EPISODE_NOT_FOUND（指定分集未绑定该场景）；409 REVISION_CONFLICT/SCENE_SUBJECT_REQUIRED/SCRIPT_REQUIRED/MODEL_CONTEXT_WINDOW_REQUIRED/MODEL_CONTEXT_BUDGET_INSUFFICIENT；其余见共同约定。所选正文无法提供场景梗概时任务失败为 SCENE_DESCRIPTION_NOT_FOUND。
 
-副作用：从主体描述与绑定分集梳理对应类型属性/场景梗概；不改变类型、名称、音色、认证素材、定稿、参考图或出现关系，不新增媒体历史。
+副作用：整项结合已有数据与绑定分集梳理类型属性。场景单栏从所选正文摘写物理空间、所处时段、关键陈设、氛围与戏剧作用，保留其它编辑栏。两种任务都保留类型、名称、音色、认证素材、定稿、参考图及出现关系，不新增媒体历史。
 
 ## GET /api/v1/drama-subjects/{subjectId}/candidates
 

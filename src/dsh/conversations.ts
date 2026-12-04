@@ -37,6 +37,12 @@ import type {
   ModelFailure,
 } from '../conversations/contracts.ts';
 import { buildConversationSystemPrompt } from '../conversations/prompt.ts';
+import { scriptDraftPrompt } from '../conversations/script-draft.ts';
+import {
+  readDraftTurn,
+  SCRIPT_CONTINUATION_SOURCE,
+  scriptDraftHistory,
+} from './script-draft-history.ts';
 import { parseImageJobPresentationMeta, registerConversationImageTools } from './image-tools.ts';
 import { parseVideoJobPresentationMeta, registerConversationVideoTools } from './video-tools.ts';
 import { parseAudioJobPresentationMeta, registerConversationAudioTools } from './audio-tools.ts';
@@ -58,6 +64,7 @@ import { authorizeConversationAudioTools, authorizeConversationImageTools } from
 import { conversationImageAssetId } from './vision.ts';
 import { registerVisionTool } from './vision-tool.ts';
 import type { ChatRuntimeSnapshot, ChatSelection } from '../providers/contracts.ts';
+import { snapshotMaxTokens } from '../providers/contracts.ts';
 
 const MAX_TURN_STEPS = 8;
 interface ActiveRequest {
@@ -356,13 +363,14 @@ export function createDshConversationEngine(
           );
         },
       }),
-    async history(id, afterSeq, limit, signal) {
+    async history(id, afterSeq, limit, signal, projectDrafts) {
       const { events } = await ctx.mioKernel.history(id, signal);
       const items: HistoryItem[] = [];
+      const drafts = scriptDraftHistory(events, projectDrafts);
       for (const [index, event] of events.entries()) {
         if (index > 0 && index % 128 === 0) await yieldToIO(undefined, { signal });
         signal?.throwIfAborted();
-        if (event.seq <= afterSeq) continue;
+        if (event.seq <= afterSeq || drafts.hidden.has(event.seq)) continue;
         if (event.type === 'user/message' && event.data.source.kind === 'user') {
           const text = event.data.content
             .flatMap((block) => (block.type === 'text' ? [block.text] : []))
@@ -382,9 +390,11 @@ export function createDshConversationEngine(
             });
         }
         if (event.type === 'assistant/message') {
-          const text = event.data.message.content
-            .flatMap((block) => (block.type === 'text' ? [block.text] : []))
-            .join('');
+          const text =
+            drafts.text.get(event.seq) ??
+            event.data.message.content
+              .flatMap((block) => (block.type === 'text' ? [block.text] : []))
+              .join('');
           if (text)
             items.push({
               seq: event.seq,
@@ -414,8 +424,9 @@ export function createDshConversationEngine(
         if (event.type === 'turn/end') {
           const reason = event.data.reason;
           const truncated = reason.kind === outputTruncation.reason;
-          const status =
-            reason.kind === 'completed' || truncated
+          const status = drafts.incomplete.has(event.seq)
+            ? 'failed'
+            : reason.kind === 'completed' || truncated
               ? 'completed'
               : reason.kind === 'interrupted'
                 ? 'interrupted'
@@ -444,9 +455,12 @@ export function createDshConversationEngine(
       // Original append events survive compaction. Do not read the current model
       // surface or synthesize recovery turn endings for this completed-body port.
       const { events } = await ctx.mioKernel.readPersistedHistory(id, signal);
+      const manuscript = readDraftTurn(events, inputMessageId);
+      if (manuscript) return manuscript;
       let turn: number | undefined;
       let userText: string | undefined;
       const text: string[] = [];
+      let hasTools = false;
       for (const [index, event] of events.entries()) {
         if (index > 0 && index % 128 === 0) await yieldToIO(undefined, { signal });
         signal?.throwIfAborted();
@@ -475,6 +489,7 @@ export function createDshConversationEngine(
           for (const block of event.data.message.content)
             if (block.type === 'text') text.push(block.text);
         }
+        if (userText !== undefined && event.type === 'tool/result') hasTools = true;
         if (event.type === 'turn/end') {
           if (userText !== undefined) {
             if (
@@ -487,6 +502,7 @@ export function createDshConversationEngine(
               return {
                 userText,
                 text: body,
+                ...(hasTools && { hasTools: true as const }),
                 ...(event.data.reason.kind === outputTruncation.reason
                   ? { truncation: outputTruncation }
                   : {}),
@@ -571,6 +587,18 @@ export function createDshConversationEngine(
           const audioPurpose = turnContext?.purpose === 'audio';
           const mediaPurpose = !audioPurpose && turnContext?.purpose !== 'drama-script';
           const audioTurn = turnContext?.audio;
+          const draft = turnContext?.scriptDraft;
+          if (draft && !turnContext.scriptContinuation) {
+            agentCtx.systemPrompt.section({
+              name: 'mio-script-manuscript',
+              order: 1,
+              interpolate: false,
+              text: scriptDraftPrompt(
+                draft.episodeCount,
+                observedBinding ? snapshotMaxTokens(observedBinding.snapshot) : undefined,
+              ),
+            });
+          }
           const inspection =
             mediaPurpose &&
             Boolean(vision && observedBinding?.snapshot.inputModalities?.includes('image'));
@@ -643,7 +671,7 @@ export function createDshConversationEngine(
             if (inspection) registerVisionTool(agentCtx, observedBinding, vision!);
           }
           const compactStep =
-            compaction && onelink && observedBinding
+            compaction && onelink && observedBinding && !turnContext?.scriptContinuation
               ? async (
                   trigger: 'pressure' | 'context-overflow',
                   turn: number,
@@ -773,7 +801,7 @@ export function createDshConversationEngine(
             if (session !== agent.session) return;
             if (event.type === 'user/message') {
               if (projectContext?.message.id === event.data.id) projectContext.seq = event.seq;
-              if (event.data.source.kind === 'user' && event.data.id === submittedId) {
+              if (event.data.id === submittedId) {
                 inputSeq = event.seq;
                 humanInput.resolve(event.time);
               }
@@ -800,7 +828,9 @@ export function createDshConversationEngine(
                 attachment: { ...image, attachmentId: AttachmentId(image.attachmentId) },
               })),
             ],
-            source: { kind: 'user' },
+            source: turnContext?.scriptContinuation
+              ? { kind: SCRIPT_CONTINUATION_SOURCE, ...turnContext.scriptContinuation }
+              : { kind: 'user' },
           });
           submittedId = message.id;
           handle.agent.followup(message);

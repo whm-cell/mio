@@ -515,6 +515,10 @@ GET Task 的 scriptProgress 可能包含 completedEpisodeNumbers、failedEpisode
 
 副作用：校验 owner、purpose、completed receipt 和持久 input_message_id。使用该原生用户消息判断写入范围，并读取同轮持久、非 interrupted 的助手正文。首稿和明确重写整稿要求连续集号、非空正文及指定集数。自动集数的整稿重写须覆盖至少现有集数，明确指定了更少的集数时可合并。整稿操作须直接指向全稿，例如「重写整稿，改成一集」或「把全剧压成一集」。撤回、冲突和无法确定全稿范围的追加要求保留为对话。续写从已有最大集号加一，仅追加新正文并跳过重复正文。局改须唯一定位指定集或场，保留其他集正文、条目 ID 与顺序。采纳与重放保持原有工作区锁和幂等事务。写入不调用模型、不新增 U1 历史，正式分集仍由发布更新。
 
+绑定工作区的整稿可按[已知截断后的同轮接续](conversations.md#post-apiv1conversationsidrequestsrequestidresume)取得统一正文。已确定截断的局部稿返回 applied=false，采纳成功只发生在最后一段完成后。若原工作区修订已改变，返回 409 SCRIPT_DRAFT_SOURCE_CHANGED。此前已用独立采纳 requestId 提交过局部稿时，合并完成后的采纳仍用原 turnRequestId，以新的采纳 requestId 发起。
+
+narration 模式的新整稿、重写和新分集要求每场用项目语言分别写出可见画面和可听旁白。支持“画面／旁白”与 “Visual／Narration” 段标签。人物对白与画外广播另列。指定单集时长并要求或给出分场估时，须能读取每场标题末尾的秒数且合计等于目标，估时用于剧本文案。未要求分场估时且正文未列估时，仍按单集目标提供节奏要求。缺少画面与旁白对应或场次估时不符时，201 applied=false 可分别带 `draftIssue: NARRATION_FORMAT_INVALID` 或 `draftIssue: SCENE_DURATION_MISMATCH`，当前稿、设置、修订保持原值。
+
 ### D3 主体、提示词与图片任务
 
 `Subject={id,projectId,kind,name,description,attributes,displayPrompt,generationMode,voiceRef,materialId,revision,primaryCandidateId}`。kind 为 `character | scene | prop`；name 非空、最多 100 字，同项目同 kind/name 唯一；description/displayPrompt 默认空、各最多 3000 字。attributes 为最多 32 项的字符串字典，键非空且最多 50 字、值最多 1000 字。generationMode 默认为 single，可选 three_view。voiceRef/materialId 默认 null，仅 character 可绑定；绑定分别通过本人可用音色和本人 active 素材查询，绝不触发配音或认证请求。服务端 artStyle/constraint 不在公共 Subject、Task.output、Candidate 或 U1 历史中出现。

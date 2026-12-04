@@ -25,6 +25,9 @@ import type {
   RequestStatus,
   TerminalRequestStatus,
   ModelObservation,
+  ScriptDraftPlan,
+  ScriptDraftProgress,
+  ScriptResumeError,
 } from './contracts.ts';
 import type {
   ChatReasoningEffort,
@@ -58,6 +61,28 @@ export interface ConversationRow {
 type RequestModelSnapshot = ChatRuntimeSnapshot & {
   readonly reasoningEffort?: ChatReasoningEffort;
 };
+interface ScriptDraftState extends ScriptDraftPlan {
+  readonly segment: number;
+  readonly progress?: ScriptDraftProgress;
+  readonly resumeError?: ScriptResumeError;
+}
+
+export const requestModelBinding = (snapshot: RequestModelSnapshot) => ({
+  providerConfigId: snapshot.providerConfigId,
+  providerRevision: snapshot.providerRevision,
+  credentialVersion: snapshot.credentialVersion,
+  catalogVersion: snapshot.catalogVersion,
+  modelKey: snapshot.modelKey,
+  adaptationVersion: snapshot.adaptationVersion,
+  operation: snapshot.operation,
+  profile: snapshot.profile,
+  modelRef: snapshot.modelRef,
+  modelId: snapshot.modelId,
+  protocol: snapshot.protocol,
+  capabilityVersion: snapshot.capabilityVersion,
+  ...(snapshot.reasoningEffort !== undefined ? { reasoningEffort: snapshot.reasoningEffort } : {}),
+});
+
 interface RequestRow {
   conversation_id: string;
   request_id: string;
@@ -65,9 +90,11 @@ interface RequestRow {
   status: RequestStatus;
   error_code: string | null;
   truncation_reason: string | null;
+  script_draft: ScriptDraftState | null;
 }
 type ReceiptRow = Omit<RequestRow, 'digest'>;
-const receiptColumns = 'conversation_id, request_id, status, error_code, truncation_reason';
+const receiptColumns =
+  'conversation_id, request_id, status, error_code, truncation_reason, script_draft';
 const replayRequest = `SELECT ${receiptColumns}, digest
   FROM mio_conversation_requests WHERE conversation_id=$1 AND request_id=$2`;
 const receipt = (row: ReceiptRow): Receipt => ({
@@ -75,7 +102,13 @@ const receipt = (row: ReceiptRow): Receipt => ({
   requestId: row.request_id,
   status: row.status,
   ...(row.error_code ? { error: row.error_code } : {}),
-  ...(row.truncation_reason === outputTruncation.reason ? { truncation: outputTruncation } : {}),
+  ...(row.truncation_reason === outputTruncation.reason
+    ? {
+        truncation: outputTruncation,
+        ...(row.script_draft?.progress && { scriptProgress: row.script_draft.progress }),
+        ...(row.script_draft?.resumeError && { scriptResumeError: row.script_draft.resumeError }),
+      }
+    : {}),
 });
 export const projectConversation = (row: ConversationRow): Conversation => ({
   id: row.id,
@@ -583,13 +616,29 @@ export class ConversationStore {
   async turnInput(actor: Principal, id: string, requestId: string) {
     const row = await this.owned(actor, id);
     const request = (
-      await this.pool.query<ReceiptRow & { input_message_id: string | null }>(
-        `SELECT ${receiptColumns}, input_message_id FROM mio_conversation_requests WHERE conversation_id=$1 AND request_id=$2`,
+      await this.pool.query<
+        ReceiptRow & {
+          input_message_id: string | null;
+          model_binding: ReturnType<typeof requestModelBinding> | null;
+          latest: boolean;
+        }
+      >(
+        `SELECT ${receiptColumns}, input_message_id, model_binding,
+           request_id=(SELECT request_id FROM mio_conversation_requests
+             WHERE conversation_id=$1 ORDER BY created_at DESC,request_id DESC LIMIT 1) AS latest
+         FROM mio_conversation_requests WHERE conversation_id=$1 AND request_id=$2`,
         [id, requestId],
       )
     ).rows[0];
     if (!request) throw new ConversationError(HTTP_STATUS.NOT_FOUND, 'REQUEST_NOT_FOUND');
-    return { row, receipt: receipt(request), inputMessageId: request.input_message_id };
+    return {
+      row,
+      receipt: receipt(request),
+      inputMessageId: request.input_message_id,
+      scriptDraft: request.script_draft,
+      modelBinding: request.model_binding,
+      latest: request.latest,
+    };
   }
   /** Authorize and check an existing request before any mutable provider or asset lookup. */
   async existing(
@@ -710,25 +759,7 @@ export class ConversationStore {
       const audioContext = await resolveAudio?.(row);
       this.assertActive();
       // Only explicit non-secret fields may cross the persistence boundary.
-      const binding = snapshot
-        ? {
-            providerConfigId: snapshot.providerConfigId,
-            providerRevision: snapshot.providerRevision,
-            credentialVersion: snapshot.credentialVersion,
-            catalogVersion: snapshot.catalogVersion,
-            modelKey: snapshot.modelKey,
-            adaptationVersion: snapshot.adaptationVersion,
-            operation: snapshot.operation,
-            profile: snapshot.profile,
-            modelRef: snapshot.modelRef,
-            modelId: snapshot.modelId,
-            protocol: snapshot.protocol,
-            capabilityVersion: snapshot.capabilityVersion,
-            ...(snapshot.reasoningEffort !== undefined
-              ? { reasoningEffort: snapshot.reasoningEffort }
-              : {}),
-          }
-        : null;
+      const binding = snapshot ? requestModelBinding(snapshot) : null;
       return this.transaction(async (client) => {
         const current = await this.readReception(actor, id, requestId, digest, client);
         if (current.old) return { row: current.row, receipt: receipt(current.old), fresh: false };
@@ -768,13 +799,84 @@ export class ConversationStore {
       [id, requestId, JSON.stringify([observation])],
     );
   }
-  async inputPersisted(id: string, requestId: string, inputMessageId?: string): Promise<void> {
+  async inputPersisted(
+    id: string,
+    requestId: string,
+    inputMessageId?: string,
+    draft?: ScriptDraftPlan,
+  ): Promise<void> {
     this.assertActive();
     await this.pool.query(
-      `UPDATE mio_conversation_requests SET status='input-persisted',input_message_id=$3,updated_at=now() WHERE conversation_id=$1 AND request_id=$2 AND status='accepted'`,
-      [id, requestId, inputMessageId ?? null],
+      `UPDATE mio_conversation_requests SET status='input-persisted',input_message_id=$3,
+         script_draft=$4::jsonb, updated_at=now()
+       WHERE conversation_id=$1 AND request_id=$2 AND status='accepted'`,
+      [
+        id,
+        requestId,
+        inputMessageId ?? null,
+        draft && inputMessageId ? JSON.stringify({ ...draft, segment: 0 }) : null,
+      ],
     );
   }
+
+  /** Occupy a single native continuation before it can make a provider request. */
+  async claimDraftContinuation(
+    actor: Principal,
+    id: string,
+    requestId: string,
+    progress: ScriptDraftProgress,
+    prepared: ConversationRow,
+    automatic: boolean,
+  ) {
+    return this.inConversationOrder(id, () =>
+      this.transaction(async (client) => {
+        const row = await this.readOwned(actor, id, client);
+        const request = (
+          await client.query<ReceiptRow>(
+            `SELECT ${receiptColumns} FROM mio_conversation_requests
+             WHERE conversation_id=$1 ORDER BY created_at DESC,request_id DESC LIMIT 1`,
+            [id],
+          )
+        ).rows[0];
+        if (
+          request?.request_id !== requestId ||
+          !request.script_draft ||
+          row.purpose !== 'drama-script'
+        )
+          throw new ConversationError(HTTP_STATUS.CONFLICT, 'SCRIPT_DRAFT_RESUME_UNAVAILABLE');
+        const draft = request.script_draft;
+        if (!automatic && progress.segment < draft.segment)
+          return { fresh: false, receipt: receipt(request) };
+        this.assertPrepared(prepared, row);
+        requireUnarchived(row);
+        const eligible = automatic
+          ? row.active_request === requestId &&
+            request.status === 'input-persisted' &&
+            draft.segment === 0
+          : row.active_request === null &&
+            request.status === 'completed' &&
+            request.truncation_reason === outputTruncation.reason &&
+            isDeepStrictEqual(draft.progress, progress);
+        if (!eligible || progress.segment !== draft.segment)
+          throw new ConversationError(HTTP_STATUS.CONFLICT, 'SCRIPT_DRAFT_RESUME_UNAVAILABLE');
+        const changed = (
+          await client.query<ReceiptRow>(
+            `UPDATE mio_conversation_requests SET status='input-persisted',truncation_reason=NULL,
+               script_draft=(script_draft-'progress')||jsonb_build_object('segment',$3::integer),updated_at=now()
+             WHERE conversation_id=$1 AND request_id=$2 RETURNING ${receiptColumns}`,
+            [id, requestId, draft.segment + 1],
+          )
+        ).rows[0]!;
+        if (!automatic)
+          await client.query('UPDATE mio_conversations SET active_request=$2 WHERE id=$1', [
+            id,
+            requestId,
+          ]);
+        return { fresh: true, receipt: receipt(changed) };
+      }),
+    );
+  }
+
   async inputAdmitted(
     id: string,
     requestId: string,
@@ -829,6 +931,8 @@ export class ConversationStore {
     status: TerminalRequestStatus,
     error?: string,
     truncationReason?: typeof outputTruncation.reason,
+    scriptProgress?: ScriptDraftProgress,
+    scriptResumeError?: ScriptResumeError,
   ): Promise<Receipt> {
     return this.inConversationOrder(id, () =>
       this.transaction(async (client) => {
@@ -837,10 +941,20 @@ export class ConversationStore {
         this.assertActive();
         const changed = (
           await client.query<ReceiptRow>(
-            `UPDATE mio_conversation_requests SET status=$3,error_code=$4,truncation_reason=$5,updated_at=now()
+            `UPDATE mio_conversation_requests SET status=$3,error_code=$4,truncation_reason=$5,
+             script_draft=script_draft||jsonb_strip_nulls(jsonb_build_object('progress',$6::jsonb,'resumeError',$7::text)),
+             updated_at=now()
            WHERE conversation_id=$1 AND request_id=$2 AND status IN ('accepted','input-persisted')
            RETURNING ${receiptColumns}`,
-            [id, requestId, status, error ?? null, truncationReason ?? null],
+            [
+              id,
+              requestId,
+              status,
+              error ?? null,
+              truncationReason ?? null,
+              scriptProgress ? JSON.stringify(scriptProgress) : null,
+              scriptResumeError ?? null,
+            ],
           )
         ).rows[0];
         if (changed)

@@ -58,5 +58,22 @@ export interface ImportedShot {
 export interface ImportedEpisode {
   readonly episodeNumber: number;
   readonly title: string;
-  readonly shots: readonly ImportedShot[];
+  readonly shots: readonly WorkbookShot[];
+}
+
+export interface WorkbookRowLocation {
+  readonly sheetNumber: number;
+  readonly sheetName: string;
+  readonly headerRow: number;
+  readonly rowNumber: number;
+}
+
+export interface WorkbookShot extends ImportedShot {
+  readonly sourceRow: WorkbookRowLocation;
+  readonly sourceFields: readonly {
+    readonly column: number;
+    readonly header: string;
+    readonly value: string | number;
+  }[];
+  readonly subjects: Readonly<Partial<Record<'人物' | '场景' | '道具', string>>>;
 }

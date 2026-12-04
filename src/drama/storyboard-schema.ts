@@ -7,6 +7,7 @@ ALTER TABLE mio_drama_script_sources ADD CONSTRAINT mio_drama_source_episode
 CREATE INDEX IF NOT EXISTS mio_drama_source_episode ON mio_drama_script_sources(episode_id) WHERE episode_id IS NOT NULL;
 ALTER TABLE mio_drama_shots ADD COLUMN IF NOT EXISTS image_prompt text NOT NULL DEFAULT '';
 ALTER TABLE mio_drama_shots ADD COLUMN IF NOT EXISTS video_prompt text NOT NULL DEFAULT '';
+ALTER TABLE mio_drama_shots ADD COLUMN IF NOT EXISTS source_row jsonb;
 ALTER TABLE mio_drama_shots ADD COLUMN IF NOT EXISTS director_meta jsonb NOT NULL DEFAULT '{}';
 ALTER TABLE mio_drama_shots ADD COLUMN IF NOT EXISTS creation_form jsonb NOT NULL DEFAULT
   '{"videoFramePrompt":"","firstFrameAssetId":null,"lastFrameAssetId":null,"references":[]}';

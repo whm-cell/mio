@@ -1,5 +1,5 @@
 import type { EpisodeRow, ProjectRow } from './contracts.ts';
-import type { ImportedShot } from './imports/index.ts';
+import type { ImportedShot, WorkbookRowLocation } from './imports/index.ts';
 
 export interface ShotDialogue {
   readonly speaker: string;
@@ -73,6 +73,7 @@ export interface ShotRow extends ShotFields {
   readonly episodeId: string;
   readonly setId: string;
   readonly sortOrder: number;
+  readonly sourceRow?: WorkbookRowLocation | null;
   readonly revision: number;
   readonly finalImageCandidateId: string | null;
   readonly finalVideoCandidateId: string | null;

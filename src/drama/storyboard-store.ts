@@ -155,7 +155,7 @@ export class StoryboardStore {
     episode: EpisodeRow,
     current: Pick<StoryboardSetRow, 'id' | 'revision'> | null,
     shots: readonly (Omit<ShotFields, 'creationForm'> &
-      Partial<Pick<ShotFields, 'creationForm'>>)[],
+      Partial<Pick<ShotFields, 'creationForm'> & Pick<ShotRow, 'sourceRow'>>)[],
     sourceId: string | null = null,
   ): Promise<StoryboardSetRow> {
     const last = (

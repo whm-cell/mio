@@ -143,6 +143,7 @@ export class StoryboardEditor {
           {
             ...shot,
             id,
+            sourceRow: null,
             shotNumber,
             sortOrder: positions.length,
             finalImageCandidateId: media.candidateIds.get(shot.finalImageCandidateId ?? '') ?? null,
@@ -254,7 +255,7 @@ export class StoryboardEditor {
       IMPORT_MAX_BYTES,
     );
     const [parsed] = parseStoryboardWorkbook(file.bytes, 'episode');
-    const shots = parsed!.shots.map((shot) => ({
+    const shots = parsed!.shots.map(({ sourceFields: _fields, subjects: _subjects, ...shot }) => ({
       ...shot,
       ...shotDirectorMeta({}),
       imagePrompt: '',

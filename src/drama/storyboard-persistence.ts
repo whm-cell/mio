@@ -1,13 +1,19 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { DramaError } from './contracts.ts';
-import type { ShotDirectorMeta, ShotFields, StoryboardSetRow } from './storyboard-contracts.ts';
+import type {
+  ShotDirectorMeta,
+  ShotFields,
+  ShotRow,
+  StoryboardSetRow,
+} from './storyboard-contracts.ts';
 import { emptyCreationForm, shotDirectorMeta } from './storyboard-contracts.ts';
 
 export const storyboardSetColumns = `id,project_id AS "projectId",episode_id AS "episodeId",
   source_id AS "sourceId",version,revision,is_current AS "isCurrent",created_at AS "createdAt"`;
 export const shotSelect = `SELECT s.id,s.project_id AS "projectId",v.episode_id AS "episodeId",
   s.set_id AS "setId",s.sort_order AS "sortOrder",s.shot_number AS "shotNumber",
+  s.source_row AS "sourceRow",
   s.description,s.framing,s.camera_motion AS "cameraMotion",s.angle,s.composition,s.lighting,
   s.ambient_sound AS "ambientSound",s.dialogues,s.duration_seconds AS "durationSeconds",
   s.image_prompt AS "imagePrompt",s.video_prompt AS "videoPrompt",s.creation_form AS "creationForm",
@@ -35,6 +41,7 @@ export type ShotSeed = Omit<ShotFields, OptionalShotSeedField> &
     readonly id: string;
     readonly setId: string;
     readonly sortOrder: number;
+    readonly sourceRow?: ShotRow['sourceRow'];
     readonly finalImageCandidateId?: string | null;
     readonly finalVideoCandidateId?: string | null;
   };
@@ -83,12 +90,12 @@ export async function insertShotRows(
   await client.query(
     `INSERT INTO mio_drama_shots(id,owner_id,project_id,set_id,sort_order,shot_number,description,
       framing,camera_motion,angle,composition,lighting,ambient_sound,dialogues,duration_seconds,
-      image_prompt,video_prompt,creation_form,director_meta,final_image_candidate_id,final_video_candidate_id)
+      image_prompt,video_prompt,creation_form,director_meta,source_row,final_image_candidate_id,final_video_candidate_id)
     SELECT id,$1,$2,"setId","sortOrder","shotNumber",description,framing,"cameraMotion",angle,
       composition,lighting,"ambientSound",dialogues,"durationSeconds",COALESCE("imagePrompt",''),
-      COALESCE("videoPrompt",''),COALESCE("creationForm",$4::jsonb),"directorMeta","finalImageCandidateId","finalVideoCandidateId"
+      COALESCE("videoPrompt",''),COALESCE("creationForm",$4::jsonb),"directorMeta","sourceRow","finalImageCandidateId","finalVideoCandidateId"
     FROM jsonb_to_recordset($3::jsonb) AS s(id uuid,"setId" uuid,"sortOrder" integer,${rowFields},
-      "finalImageCandidateId" uuid,"finalVideoCandidateId" uuid)`,
+      "sourceRow" jsonb,"finalImageCandidateId" uuid,"finalVideoCandidateId" uuid)`,
     [ownerId, projectId, input, JSON.stringify(emptyCreationForm)],
   );
   await insertShotSubjects(client, ownerId, projectId, input);

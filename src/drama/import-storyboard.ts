@@ -4,7 +4,7 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { DramaError } from './contracts.ts';
 import type { EpisodeRow } from './contracts.ts';
 import { episodeColumns } from './database.ts';
-import type { ImportedEpisode, ImportedShot } from './imports/index.ts';
+import type { ImportedEpisode, WorkbookShot } from './imports/index.ts';
 import { emptyEpisodeDetails, emptyScriptDesign, MAX_DRAMA_EPISODES } from './script-contracts.ts';
 import type { ScriptStructure, StructureItem, StructureRow } from './script-contracts.ts';
 import { structureFitsBudget } from './structure-limits.ts';
@@ -13,14 +13,15 @@ import { insertShotRows, insertStoryboardSets } from './storyboard-persistence.t
 interface WorkbookEpisode extends Pick<StructureItem, 'itemId' | 'title' | 'summary' | 'text'> {
   readonly id: string;
   readonly episodeNumber: number;
-  readonly shots: readonly ImportedShot[];
+  readonly shots: readonly WorkbookShot[];
 }
 
-function episodeText(shots: readonly ImportedShot[]): string {
+function episodeText(shots: readonly WorkbookShot[]): string {
   return shots
     .map((shot) =>
       [
         shot.description,
+        ...Object.entries(shot.subjects).map(([kind, names]) => `${kind}：${names}`),
         ...shot.dialogues.map((dialogue) => `${dialogue.speaker}：${dialogue.text}`),
       ].join('\n'),
     )
@@ -143,7 +144,7 @@ export async function publishStoryboardWorkbook(
     ownerId,
     projectId,
     importedEpisodes.flatMap((episode, index) =>
-      episode.shots.map((shot, sortOrder) => ({
+      episode.shots.map(({ sourceFields: _fields, subjects: _subjects, ...shot }, sortOrder) => ({
         ...shot,
         id: createId(),
         setId: sets[index]!.id,

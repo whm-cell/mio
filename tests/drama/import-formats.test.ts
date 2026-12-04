@@ -99,12 +99,13 @@ describe('Excel 分镜原件', () => {
       'shared',
     );
     const [first, second] = parseStoryboardWorkbook(workbook, 'project');
-    expect(first).toEqual({
+    expect(first).toMatchObject({
       episodeNumber: 7,
       title: '初遇 & 路口',
       shots: [
         {
           shotNumber: 8,
+          sourceRow: { sheetNumber: 2, rowNumber: 7, headerRow: 1, sheetName: '007、初遇 & 路口' },
           description: '门外 & 风',
           framing: '近景',
           cameraMotion: '固定机位',
@@ -120,6 +121,7 @@ describe('Excel 分镜原件', () => {
         },
         {
           shotNumber: 3,
+          sourceRow: { rowNumber: 1_048_576 },
           description: '小雨挥手',
           framing: '中景',
           cameraMotion: '跟拍镜头',
@@ -188,19 +190,51 @@ describe('Excel 分镜原件', () => {
     );
   });
 
-  it('首个有值的工作表行必须是第 1 行且严格匹配分镜模板', () => {
-    const bodies = [
-      [null, storyboardHeaders, storyboardShotRow],
-      [['封面说明'], storyboardHeaders, storyboardShotRow],
-      [[...storyboardHeaders, '备注'], storyboardShotRow],
-    ];
-    for (const rows of bodies) {
-      expect(() =>
-        parseStoryboardWorkbook(storyboardWorkbook([{ name: '分镜', rows }]), 'project'),
-      ).toThrow(
-        expect.objectContaining({ ...invalid, message: expect.stringContaining('第 1 行的表头') }),
-      );
-    }
+  it('读取说明下方乱序和别名表头，保留实体、额外列与原行号', () => {
+    const bytes = storyboardWorkbook([
+      {
+        name: '3、北窗',
+        rowNumbers: [1, 11, 14, 37],
+        rows: [
+          ['分镜制作说明'],
+          ['出场角色', 'Shot Size', '动作描述', '镜次', 'Duration', '关键道具', '备注'],
+          ['小雨', '近景', '握住铜戒', 7, 8, '铜戒', '横版专用'],
+          [null, null, '炉火熄灭', null, null, null, '空镜'],
+        ],
+      },
+    ]);
+    const [episode] = parseStoryboardWorkbook(bytes, 'project');
+    expect(episode).toMatchObject({
+      episodeNumber: 3,
+      title: '北窗',
+      shots: [
+        {
+          shotNumber: 7,
+          description: '握住铜戒',
+          framing: '近景',
+          durationSeconds: 8,
+          sourceRow: { sheetNumber: 1, sheetName: '3、北窗', headerRow: 11, rowNumber: 14 },
+          sourceFields: expect.arrayContaining([{ column: 7, header: '备注', value: '横版专用' }]),
+          subjects: { 人物: '小雨', 道具: '铜戒' },
+        },
+        {
+          shotNumber: 1,
+          description: '炉火熄灭',
+          framing: '中景',
+          cameraMotion: '固定机位',
+          durationSeconds: 5,
+          sourceRow: { rowNumber: 37 },
+        },
+      ],
+    });
+    expect(() =>
+      parseStoryboardWorkbook(
+        storyboardWorkbook([
+          { name: '说明', rowNumbers: [61, 62], rows: [storyboardHeaders, storyboardShotRow] },
+        ]),
+        'project',
+      ),
+    ).toThrow(expect.objectContaining(invalid));
   });
 
   it.each([

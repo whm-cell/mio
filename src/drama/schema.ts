@@ -169,7 +169,7 @@ export async function checkDramaSchema(database: Pick<Pool, 'query'>): Promise<v
     'SELECT id,owner_id,project_id,episode_id,source_id,version,revision,is_current,created_at FROM mio_drama_storyboard_sets LIMIT 0',
   );
   await database.query(`SELECT id,owner_id,project_id,set_id,sort_order,shot_number,description,framing,camera_motion,
-    angle,composition,lighting,ambient_sound,dialogues,duration_seconds,revision,image_prompt,video_prompt,creation_form,
+    angle,composition,lighting,ambient_sound,dialogues,duration_seconds,revision,image_prompt,video_prompt,creation_form,source_row,
     final_image_candidate_id,final_video_candidate_id FROM mio_drama_shots LIMIT 0`);
   const directorMeta = await database.query(
     `SELECT 1

@@ -1,23 +1,106 @@
 import { MAX_DRAMA_EPISODES } from '../script-contracts.ts';
 import { importTooLarge, invalidImport } from './limits.ts';
 import { STORYBOARD_SHOT_FIELDS } from './shot-fields.ts';
-import type { ImportedEpisode, ImportedShot } from './shot-fields.ts';
+import type {
+  ImportedEpisode,
+  ImportedShot,
+  WorkbookRowLocation,
+  WorkbookShot,
+} from './shot-fields.ts';
 import { readWorkbook } from './spreadsheet.ts';
 
-const HEADERS = [
-  '分镜号',
-  '画面描述',
-  '景别',
-  '运镜',
-  '拍摄角度',
-  '构图',
-  '光影',
-  '环境音',
-  '台词分配',
-  '分镜时长',
-];
+const HEADERS = {
+  分镜号: [
+    '镜号',
+    '镜头号',
+    '序号',
+    '编号',
+    '分镜编号',
+    '镜次',
+    'shot',
+    'shotno',
+    'shotnumber',
+    'shotid',
+  ],
+  画面描述: [
+    '画面',
+    '画面内容',
+    '镜头描述',
+    '分镜描述',
+    '内容描述',
+    '画面描写',
+    '镜头内容',
+    '镜头画面',
+    '视觉描述',
+    '视觉内容',
+    '动作描述',
+    '剧情描述',
+    '脚本内容',
+    '分镜内容',
+    '分镜画面',
+    '文案',
+    '提示词',
+    '绘图提示词',
+    'description',
+    'visualdescription',
+    'visual',
+    'shotdescription',
+    'shotcontent',
+    'content',
+    'action',
+    'prompt',
+  ],
+  景别: ['镜头景别', '景别类型', 'shotsize', 'framing'],
+  运镜: ['镜头运动', '机位运动', '运镜方式', '运动镜头', 'cameramovement'],
+  拍摄角度: ['角度', '拍摄视角', '机位角度', '镜头角度', '视角', 'cameraangle'],
+  构图: ['构图方式', 'composition'],
+  光影: ['灯光', '光线', 'lighting', 'light'],
+  环境音: ['环境声', '环境声音', '音效', 'sound', 'ambience', 'ambientsound'],
+  台词分配: [
+    '台词',
+    '对白',
+    '人物台词',
+    '对白旁白',
+    '台词旁白',
+    '旁白',
+    '字幕',
+    '配音',
+    'dialogue',
+    'voiceover',
+  ],
+  分镜时长: [
+    '分镜时长秒',
+    '时长',
+    '镜头时长',
+    '镜头时长秒',
+    '分镜长度',
+    '持续时长',
+    '秒数',
+    'duration',
+    'durationseconds',
+  ],
+  人物: ['角色', '出场人物', '出场角色', 'characters', 'character'],
+  场景: ['地点', '场景名称', 'scene', 'location'],
+  道具: ['关键道具', '道具名称', 'props', 'prop'],
+} as const;
+type Header = keyof typeof HEADERS;
+const headerAliases = new Map<string, Header>(
+  (Object.keys(HEADERS) as Header[]).flatMap((name) =>
+    [name, ...HEADERS[name]].map((alias) => [alias, name] as const),
+  ),
+);
+const SUBJECT_HEADERS = ['人物', '场景', '道具'] as const;
+const HEADER_SCAN_LIMIT = 60;
 // Each line becomes an object even when source cells reuse the same shared string.
 const MAX_DIALOGUE_LINES = 100_000;
+
+function headerName(value: string | number): Header | undefined {
+  return headerAliases.get(
+    String(value)
+      .toLowerCase()
+      .replace(/[\s\-_/：:()（）\[\]【】·、,.，。]+/gu, ''),
+  );
+}
 
 function rowError(sheet: number, row: number, message: string): never {
   return invalidImport(`第 ${sheet} 张工作表第 ${row} 行${message}`);
@@ -52,14 +135,17 @@ function parseDialogues(
 
 function parseShot(
   cells: ReadonlyMap<number, string | number>,
-  sheet: number,
-  row: number,
+  headers: ReadonlyMap<number, string | number>,
+  columns: ReadonlyMap<Header, number>,
+  sourceRow: WorkbookRowLocation,
+  defaultShotNumber: number,
   remainingDialogues: number,
-): ImportedShot {
-  const cell = (column: number) => String(cells.get(column) ?? '');
-  for (const [column, value] of cells) {
-    const header = HEADERS[column - 1];
-    if (!header) return rowError(sheet, row, '包含分镜模板以外的列');
+): WorkbookShot {
+  const { sheetNumber: sheet, rowNumber: row } = sourceRow;
+  const raw = (header: Header) => cells.get(columns.get(header) ?? 0);
+  const cell = (header: Header) => String(raw(header) ?? '');
+  for (const [header, column] of columns) {
+    const value = cells.get(column);
     if (
       typeof value === 'string' &&
       (value === '请输入' || value.startsWith('请从括号中选择填入'))
@@ -67,18 +153,21 @@ function parseShot(
       return rowError(sheet, row, `的${header}仍是模板占位内容`);
     }
   }
-  const shotNumber = Number(cell(1));
-  if (!/^\d+$/u.test(cell(1)) || shotNumber < 1 || shotNumber > 2_147_483_647) {
+  const number = cell('分镜号');
+  const shotNumber = number ? Number(number) : defaultShotNumber;
+  if (number && (!/^\d+$/u.test(number) || shotNumber < 1 || shotNumber > 2_147_483_647)) {
     return rowError(sheet, row, '的分镜号必须是有效的正整数');
   }
-  const description = cell(2);
+  const description = cell('画面描述');
   if (!description) return rowError(sheet, row, '缺少画面描述');
-  const motion = cell(4) === '固定镜头' ? '固定机位' : cell(4);
-  const duration = cells.get(10);
+  const motion = cell('运镜') === '固定镜头' ? '固定机位' : cell('运镜');
+  const duration = raw('分镜时长');
   const seconds =
-    typeof duration === 'number'
-      ? duration
-      : Number(/^([1-9]\d*)[s秒]$/u.exec(duration ?? '')?.[1]);
+    duration === undefined
+      ? 5
+      : typeof duration === 'number'
+        ? duration
+        : Number(/^([1-9]\d*)[s秒]$/u.exec(duration)?.[1]);
   const fields = STORYBOARD_SHOT_FIELDS;
   if (
     !Number.isInteger(seconds) ||
@@ -90,18 +179,33 @@ function parseShot(
   return {
     shotNumber,
     description,
-    framing: parseChoice(fields.framing, cell(3), () => rowError(sheet, row, '的景别无效')),
-    cameraMotion: parseChoice(fields.cameraMotion, motion, () =>
+    framing: parseChoice(fields.framing, cell('景别') || '中景', () =>
+      rowError(sheet, row, '的景别无效'),
+    ),
+    cameraMotion: parseChoice(fields.cameraMotion, motion || '固定机位', () =>
       rowError(sheet, row, '的运镜无效'),
     ),
-    angle: parseChoice(fields.angle, cell(5), () => rowError(sheet, row, '的拍摄角度无效')),
-    composition: parseChoice(fields.composition, cell(6), () => rowError(sheet, row, '的构图无效')),
-    lighting: cell(7),
-    ambientSound: cell(8),
-    dialogues: parseDialogues(cell(9), remainingDialogues, () =>
+    angle: parseChoice(fields.angle, cell('拍摄角度') || '平视拍摄', () =>
+      rowError(sheet, row, '的拍摄角度无效'),
+    ),
+    composition: parseChoice(fields.composition, cell('构图') || '中心构图', () =>
+      rowError(sheet, row, '的构图无效'),
+    ),
+    lighting: cell('光影'),
+    ambientSound: cell('环境音'),
+    dialogues: parseDialogues(cell('台词分配'), remainingDialogues, () =>
       rowError(sheet, row, '的台词分配必须逐行填写“角色：台词”'),
     ),
     durationSeconds: seconds,
+    sourceRow,
+    sourceFields: Array.from(cells, ([column, value]) => ({
+      column,
+      header: String(headers.get(column) ?? ''),
+      value,
+    })),
+    subjects: Object.fromEntries(
+      SUBJECT_HEADERS.map((name) => [name, cell(name)]).filter(([, value]) => value),
+    ),
   };
 }
 
@@ -139,23 +243,46 @@ export function readStoryboardWorkbook(
       ? `项目级导入须有 1 至 ${MAX_DRAMA_EPISODES} 张有效工作表`
       : '单集导入须有且仅有 1 张有效工作表';
   for (const sheet of readWorkbook(bytes)) {
-    const [header, ...data] = sheet.rows;
-    if (!header) continue;
-    if (
-      header.number !== 1 ||
-      header.cells.size !== HEADERS.length ||
-      !HEADERS.every((name, index) => header.cells.get(index + 1) === name)
-    ) {
-      return rowError(sheet.position, 1, '的表头与分镜模板不符');
+    if (!sheet.rows.length) continue;
+    const headerIndex = sheet.rows.findIndex(
+      ({ number, cells }) =>
+        number <= HEADER_SCAN_LIMIT &&
+        [...cells.values()].some((value) => headerName(value) === '画面描述'),
+    );
+    const header = sheet.rows[headerIndex];
+    if (header === undefined) return rowError(sheet.position, 1, '未找到包含画面描述的分镜表头');
+    const columns = new Map<Header, number>();
+    for (const [column, value] of header.cells) {
+      const name = headerName(value);
+      if (name !== undefined && !columns.has(name)) columns.set(name, column);
     }
+    const data = sheet.rows.slice(headerIndex + 1);
     if (!data.length) continue;
     if (episodes.length === maxSheets) return invalidImport(sheetCountMessage);
     const identity = sheetIdentity(sheet.name, sheet.position, episodes.length + 1);
     if (episodeNumbers.has(identity.episodeNumber)) return invalidImport('工作簿中的分集编号重复');
     episodeNumbers.add(identity.episodeNumber);
     const shotNumbers = new Set<number>();
+    const numberedColumn = columns.get('分镜号') ?? 0;
+    const reserved = new Set(data.map(({ cells }) => Number(cells.get(numberedColumn))));
+    let nextNumber = 1;
     const shots = data.map((row) => {
-      const shot = parseShot(row.cells, sheet.position, row.number, remainingDialogues);
+      const numbered = row.cells.has(numberedColumn);
+      if (!numbered) while (reserved.has(nextNumber)) nextNumber++;
+      const sourceRow = {
+        sheetNumber: sheet.position,
+        sheetName: sheet.name,
+        headerRow: header.number,
+        rowNumber: row.number,
+      };
+      const shot = parseShot(
+        row.cells,
+        header.cells,
+        columns,
+        sourceRow,
+        numbered ? 0 : nextNumber++,
+        remainingDialogues,
+      );
       remainingDialogues -= shot.dialogues.length;
       if (shotNumbers.has(shot.shotNumber))
         return rowError(sheet.position, row.number, '的分镜号重复');

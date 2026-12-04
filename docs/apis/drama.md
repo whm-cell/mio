@@ -305,7 +305,7 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 身份：active 项目所有者。
 
-输入：共同导入参数，原件为 OOXML 工作簿 MIME 的 `.xlsx` 分镜模板。工作簿须包含 1–200 张有镜头的分集工作表，无集号的分集按有效表顺序分配编号。第一行使用模板表头。镜号为表内唯一正整数，镜头依照行序保存。景别、运镜、角度、构图使用闭集枚举，时长允许 4–15 的整数单元格，或 `4s` 至 `15s`、`4秒` 至 `15秒` 的文本。公式读取工作簿已保存的结果。
+输入：共同导入参数，原件为 OOXML 工作簿 MIME 的 `.xlsx` 分镜模板。工作簿须包含 1–200 张有镜头的分集工作表，无集号的分集按有效表顺序分配编号。前 60 行识别标准名称或别名表头，允许前置说明、重排列及自定义列，画面描述必填。镜号为表内唯一正整数，空镜号按行分配未占用的编号。景别、运镜、角度、构图使用闭集枚举，时长允许 4–15 的整数单元格，或 `4s` 至 `15s`、`4秒` 至 `15秒` 的文本。缺省为中景、固定机位、平视拍摄、中心构图、5 秒。公式读取工作簿已保存的结果。
 
 成功：201 `{stage:'published',text,revision,conversationId,source,episodes}`。`episodes` 依工作表顺序返回 `{episodeId,episodeNumber,title,storyboardSetId,version,shotCount}`。
 
@@ -782,6 +782,8 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 错误：400 IMPORT_INVALID、404 ASSET_NOT_FOUND、409 REVISION_CONFLICT、413 IMPORT_TOO_LARGE。
 
 副作用：提交记录单集来源、持有及新镜头，已完成的分集标题和剧本文本继续使用原值。源资产采用单集业务持有。
+
+项目与单集导入建立镜头的只读 `sourceRow={sheetNumber,sheetName,headerRow,rowNumber}`，与当前分镜版本的 `sourceId` 一起定位原件。镜头按原表行序入库，角色、场景、道具列纳入项目级导入的分集正文。用户复制出的单个镜头没有独立的原表行。
 
 ## POST /api/v1/drama-episodes/{episodeId}/shots
 

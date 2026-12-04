@@ -91,6 +91,16 @@ export function subjectTable(subjects: readonly StoryboardTaskSubject[]) {
       id: subject.id,
       label: `${subject.name} (${subject.kind} ${index + 1})`,
       category: subject.kind,
+      ...(subject.description === undefined
+        ? {}
+        : {
+            summary: JSON.stringify({
+              description: subject.description,
+              attributes: subject.attributes,
+              displayPrompt: subject.displayPrompt,
+              constraint: subject.constraint,
+            }),
+          }),
     })),
   );
   if (!result.ok) throw new TypeError('Invalid frozen storyboard subjects');

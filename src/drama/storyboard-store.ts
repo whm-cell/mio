@@ -60,7 +60,7 @@ export class StoryboardStore {
     client: PoolClient,
     ownerId: string,
     episodeId: string,
-    options?: { readonly readOnly?: boolean; readonly includeShots?: boolean },
+    options?: { readonly readOnly?: boolean },
   ) {
     const episode = await this.db.findEpisode(client, ownerId, episodeId, !options?.readOnly);
     if (episode === undefined) return null;
@@ -70,13 +70,7 @@ export class StoryboardStore {
       episode,
       project,
       current:
-        current === null
-          ? null
-          : {
-              ...current,
-              shots:
-                options?.includeShots === false ? [] : await this.listShots(client, current.id),
-            },
+        current === null ? null : { ...current, shots: await this.listShots(client, current.id) },
     };
   }
 

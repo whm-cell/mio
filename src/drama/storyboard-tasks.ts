@@ -80,10 +80,36 @@ function planTask(
       requiredSubjects,
     };
   }
+  const context = {
+    ...base,
+    ...(loaded.current === null
+      ? {}
+      : {
+          existingShots: loaded.current.shots.map(
+            ({
+              shotNumber,
+              description,
+              framing,
+              cameraMotion,
+              angle,
+              composition,
+              durationSeconds,
+            }) => ({
+              shotNumber,
+              description,
+              framing,
+              cameraMotion,
+              angle,
+              composition,
+              durationSeconds,
+            }),
+          ),
+        }),
+  };
   return {
     plan: {
-      ...base,
-      chunks: planStoryboardGeneration({ ...base, text: loaded.episode.text }, snapshot),
+      ...context,
+      chunks: planStoryboardGeneration({ ...context, text: loaded.episode.text }, snapshot),
     },
     requiredSubjects: undefined,
   };
@@ -123,8 +149,8 @@ async function refsStillInProject(
   return found.rowCount === unique.length;
 }
 
-const subjectQuery =
-  'SELECT id,kind,name FROM mio_drama_subjects WHERE owner_id=$1 AND project_id=$2 ORDER BY kind,name,id';
+const subjectScope =
+  'FROM mio_drama_subjects WHERE owner_id=$1 AND project_id=$2 ORDER BY kind,name,id';
 
 export class StoryboardTaskStore {
   private readonly storyboards: StoryboardTaskPersistence;
@@ -155,7 +181,6 @@ export class StoryboardTaskStore {
       if (response !== undefined) return { response };
       const loaded = await this.storyboards.taskSnapshot(client, ownerId, episodeId, {
         readOnly: true,
-        includeShots: rework,
       });
       if (loaded === null) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'EPISODE_NOT_FOUND');
       const { episode, project, current } = loaded;
@@ -165,10 +190,11 @@ export class StoryboardTaskStore {
       checkSetRevision(current, input.baseSetRevision);
       if (!rework && (episode.status === 'draft' || !episode.text.trim()))
         throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_REQUIRED');
-      const { rows: subjects } = await client.query<StoryboardTaskSubject>(subjectQuery, [
-        ownerId,
-        project.id,
-      ]);
+      const { rows: subjects } = await client.query<StoryboardTaskSubject>(
+        `SELECT id,kind,name,revision,description,attributes,display_prompt AS "displayPrompt",
+          constraint_text AS "constraint" ${subjectScope}`,
+        [ownerId, project.id],
+      );
       const style = await db.styleSnapshot(client, ownerId, project.visualStyle);
       if (style === undefined) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STYLE_NOT_FOUND');
       return { loaded, subjects, style };
@@ -183,6 +209,8 @@ export class StoryboardTaskStore {
       episodeRevision: episode.revision,
       current: current === null ? null : { id: current.id, revision: current.revision },
       context: JSON.stringify({
+        projectName: project.name,
+        episodeNumber: episode.episodeNumber,
         title: episode.title,
         summary: episode.summary,
         visualStyle: project.visualStyle,
@@ -264,15 +292,20 @@ export class StoryboardTaskStore {
     if (source.setId !== (plan.current?.id ?? null))
       throw new DramaError(HTTP_STATUS.CONFLICT, 'REVISION_CONFLICT');
 
-    const { rows: subjects } = await client.query<StoryboardTaskSubject>(subjectQuery, [
-      ownerId,
-      source.projectId,
-    ]);
+    const { rows: subjects } = await client.query<StoryboardTaskSubject>(
+      `SELECT id,kind,name,revision ${subjectScope}`,
+      [ownerId, source.projectId],
+    );
     if (
       subjects.length !== plan.subjects.length ||
-      subjects.some(({ id, kind, name }, index) => {
+      subjects.some(({ id, kind, name, revision }, index) => {
         const frozen = plan.subjects[index]!;
-        return id !== frozen.id || kind !== frozen.kind || name !== frozen.name;
+        return (
+          id !== frozen.id ||
+          kind !== frozen.kind ||
+          name !== frozen.name ||
+          revision !== frozen.revision
+        );
       })
     ) {
       if (requiredSubjects !== undefined) checkRequiredSubjects(subjects, requiredSubjects);

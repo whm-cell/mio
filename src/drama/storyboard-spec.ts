@@ -111,6 +111,14 @@ export function storyboardGenerateSpec(
           (input.partial ? '当前只提供整集的一段，镜数与总时长要求由完整结果统一验收。\n' : '') +
           storyboardRegeneratePriorityPrefix(encodeShotText(input.instruction, refs)) +
           '\n' +
+          (input.existingShots === undefined
+            ? ''
+            : '这是整集重做。按旧镜号逐镜参照既有画面与参数，优先落实本轮要求。区分整集镜数或总时长、各镜默认参数、指定镜号的覆盖；指定镜号的参数不套给其他镜头。分块时仅编排本段剧本。\n' +
+              formatDataBlock(
+                'existing_storyboard_parameters',
+                encodeShotText(JSON.stringify(input.existingShots), refs),
+              ) +
+              '\n') +
           formatDataBlock('episode_text', encodeShotText(input.text, refs)),
       };
     },

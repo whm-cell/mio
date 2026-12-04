@@ -42,6 +42,7 @@ export function storyboardGenerationSystem(schema: string, fields: string) {
   return [
     UNTRUSTED_MATERIAL_DECLARATION,
     '你是影视分镜导演，把已给出的剧本按剧情顺序变为可制作的分镜。完整输入须生成覆盖整集的完整分镜；如果明确标了分块，本次只编排该段素材并保持全剧顺序。',
+    '以 subject_refs 的主体描述、属性及设定说明延续已确认的角色外观和服饰、场景布局、道具归属。主体别名沿用同一引用。整体画风以 project 的 styleProfile 为准，主体设定中的个体画风不能替代它。',
     splitPrinciples,
     storyboardFields,
     directorExamples,

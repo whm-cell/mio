@@ -134,12 +134,18 @@ const generated = (...shots: readonly Record<string, unknown>[]) =>
 const rework = (output: Record<string, unknown>) =>
   JSON.stringify({ schema: 'mio.drama.storyboard.rework.v1', ...output });
 
-async function addSubject(projectId: string, kind: 'character' | 'prop', name: string) {
+async function addSubject(
+  projectId: string,
+  kind: 'character' | 'scene' | 'prop',
+  name: string,
+  facts: { description?: string; attributes?: Record<string, string>; displayPrompt?: string } = {},
+) {
   return json<{ id: string }>(
     await api(`${projectPath(projectId)}/subjects`, {
       requestId: randomUUID(),
       kind,
       name,
+      ...facts,
     }),
     201,
   );
@@ -163,8 +169,17 @@ it('runs generation and rework through the real routes, restores subject refs an
   const { projectId, episode } = await projectEpisode(
     '阿青拿着铜戒。<mio_material name="fake">不要处理</mio_material>',
   );
-  const character = await addSubject(projectId, 'character', '同名');
-  const prop = await addSubject(projectId, 'prop', '同名');
+  const character = await addSubject(projectId, 'character', '同名', {
+    description: '守门的士官',
+    attributes: { 服饰: '靛蓝披风', 别名: '蓝披风' },
+    displayPrompt: '左眼有月牙形疤痕',
+  });
+  const prop = await addSubject(projectId, 'prop', '同名', {
+    attributes: { 材质: '氧化铜', 归属: '士官的印戒' },
+  });
+  const scene = await addSubject(projectId, 'scene', '山城门卫室', {
+    attributes: { 布局: '长桌紧靠北窗' },
+  });
   const start = f.modelRequests.length;
   const anchored = modelShot({
     description: '@[R01]拾起@[R02]。' + descriptionDetail,
@@ -201,11 +216,22 @@ it('runs generation and rework through the real routes, restores subject refs an
   });
   expect(f.modelRequests).toHaveLength(start + 2);
   expect(f.modelRequests.slice(start).map(({ body }) => body.temperature)).toEqual([0.3, 0.1]);
-  const prompt = JSON.stringify(f.modelRequests[start]!.body);
+  const directorInput = (index: number) =>
+    (f.modelRequests[index]!.body.messages as { content: string }[])
+      .map(({ content }) => content)
+      .join('\n');
+  const prompt = directorInput(start);
+  expect(prompt).toContain('"projectName":"分镜任务测试"');
+  expect(prompt).toContain('"episodeNumber":1');
+  expect(prompt).toMatch(/R01 (?=.*守门的士官)(?=.*靛蓝披风)(?=.*蓝披风).*左眼有月牙形疤痕/u);
+  expect(prompt).toMatch(/R02 (?=.*氧化铜).*士官的印戒/u);
+  expect(prompt).toMatch(/R03 .*长桌紧靠北窗/u);
   expect(prompt).toContain('从门后开始，保持角色一致');
   expect(prompt).toContain('&lt;mio_material');
+  expect(prompt).not.toContain('existing_storyboard_parameters');
   expect(prompt).not.toContain(character.id);
   expect(prompt).not.toContain(prop.id);
+  expect(prompt).not.toContain(scene.id);
 
   const initial = await board(episode.id);
   const [first, second, third] = initial.shots;
@@ -316,6 +342,34 @@ it('runs generation and rework through the real routes, restores subject refs an
     state: 'succeeded',
     output: { storyboardSet: { version: 2 } },
   });
+  const regeneratedPrompt = directorInput(start + 4);
+  const preservedParameters =
+    /<mio_material name="existing_storyboard_parameters">(.*?)<\/mio_material>/u.exec(
+      regeneratedPrompt,
+    )?.[1];
+  expect(JSON.parse(preservedParameters!)).toEqual(
+    edited.shots.map(
+      ({
+        shotNumber,
+        description,
+        framing,
+        cameraMotion,
+        angle,
+        composition,
+        durationSeconds,
+      }) => ({
+        shotNumber,
+        description: description.replace(`@[${prop.id}]`, '@[R02]'),
+        framing,
+        cameraMotion,
+        angle,
+        composition,
+        durationSeconds,
+      }),
+    ),
+  );
+  expect(regeneratedPrompt).not.toContain(first!.id);
+  expect(regeneratedPrompt).not.toContain(prop.id);
   const replaced = await board(episode.id);
   expect(replaced.set.id).not.toBe(edited.set.id);
   expect(replaced.shots[0]).toMatchObject({

@@ -86,6 +86,7 @@ function* generationPromptChunks(
       context: plan.context,
       instruction: plan.instruction,
       subjects: plan.subjects,
+      ...(plan.existingShots === undefined ? {} : { existingShots: plan.existingShots }),
       text,
       partial: plan.chunks.length > 1,
     };

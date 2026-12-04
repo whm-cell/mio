@@ -61,7 +61,7 @@ export interface StoryboardTaskPersistence {
     client: PoolClient,
     ownerId: string,
     episodeId: string,
-    options?: { readonly readOnly?: boolean; readonly includeShots?: boolean },
+    options?: { readonly readOnly?: boolean },
   ): Promise<StoryboardTaskSnapshot | null>;
   createVersion(
     client: PoolClient,
@@ -79,7 +79,20 @@ export interface StoryboardTaskPersistence {
   ): Promise<StoryboardVersion>;
 }
 
-export type StoryboardTaskSubject = Pick<SubjectRow, 'id' | 'kind' | 'name'>;
+export type StoryboardTaskSubject = Pick<SubjectRow, 'id' | 'kind' | 'name'> &
+  Partial<
+    Pick<SubjectRow, 'description' | 'attributes' | 'displayPrompt' | 'constraint' | 'revision'>
+  >;
+type ExistingShotParameters = Pick<
+  ShotFields,
+  | 'shotNumber'
+  | 'description'
+  | 'framing'
+  | 'cameraMotion'
+  | 'angle'
+  | 'composition'
+  | 'durationSeconds'
+>;
 export interface StoryboardPromptContext {
   readonly context: string;
   readonly instruction: string;
@@ -88,6 +101,7 @@ export interface StoryboardPromptContext {
 export interface StoryboardGeneratePromptInput extends StoryboardPromptContext {
   readonly text: string;
   readonly partial?: boolean;
+  readonly existingShots?: readonly ExistingShotParameters[];
 }
 export interface StoryboardReworkPromptInput extends StoryboardPromptContext {
   readonly mode: ReworkStoryboardInput['mode'];
@@ -101,7 +115,8 @@ export interface StoryboardTaskPlanBase extends StoryboardPromptContext {
   readonly episodeRevision: number;
   readonly current: Pick<StoryboardVersion, 'id' | 'revision'> | null;
 }
-export interface StoryboardGeneratePlan extends StoryboardTaskPlanBase {
+export interface StoryboardGeneratePlan
+  extends StoryboardTaskPlanBase, Pick<StoryboardGeneratePromptInput, 'existingShots'> {
   readonly chunks: readonly string[];
 }
 export interface StoryboardReworkPlan extends StoryboardTaskPlanBase {

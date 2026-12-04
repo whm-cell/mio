@@ -542,6 +542,42 @@ it('freezes confirmed rework fields, rejects changes or clearing outside scope a
     analysisConflict,
   );
   expect(f.modelRequests).toHaveLength(afterAnother + 4);
+
+  const clear = { baseSetRevision: edited.set.revision, instruction: '仅清空第一镜的光影' };
+  f.respond(
+    rework({
+      mode: 'analyze',
+      targets: [{ ref: 'S01', fields: ['lighting'] }],
+      needsClarification: false,
+      clarification: null,
+    }),
+  );
+  const clearAnalysis = await admittedRework(
+    await callTask(episode.id, 'rework', { ...clear, mode: 'analyze', requestId: randomUUID() }),
+  );
+  expect(await task(projectId, clearAnalysis.id)).toMatchObject({
+    state: 'succeeded',
+    output: { targets: [{ shotId: first!.id, fields: ['lighting'] }] },
+  });
+  const clearRequests = f.modelRequests.length;
+  f.respond(
+    rework({ mode: 'execute', changes: [{ ref: 'S01', changes: { lighting: '光线柔和' } }] }),
+  );
+  f.respond(rework({ mode: 'execute', changes: [{ ref: 'S01', changes: { lighting: '' } }] }));
+  const cleared = await admittedRework(
+    await callTask(episode.id, 'rework', {
+      ...clear,
+      mode: 'execute',
+      analysisTaskId: clearAnalysis.id,
+      requestId: randomUUID(),
+    }),
+  );
+  expect(await task(projectId, cleared.id)).toMatchObject({ state: 'succeeded' });
+  expect(f.modelRequests).toHaveLength(clearRequests + 2);
+  expect((await board(episode.id)).shots).toEqual([
+    { ...edited.shots[0]!, revision: edited.shots[0]!.revision + 1, lighting: '' },
+    second,
+  ]);
 });
 
 it('keeps relevant subject facts and the closed dictionary when unrelated facts exceed the director budget', async () => {
@@ -716,14 +752,53 @@ it('fills imported workbook prompts by explicit row key while retaining the set,
   expect(f.objects.readMedia).toHaveBeenCalledTimes(reads);
 });
 
-it('matches explicit workbook names and aliases by type and consumes longer names in inferred text', async () => {
-  const { projectId } = await projectEpisode();
+it('matches workbook speakers using aliases proven by extraction and preserves ambiguous and longer names', async () => {
+  const proof = ['张三丰也叫老道。', '张三丰也叫老张。'];
+  const { projectId, episode } = await projectEpisode(proof.join('\n') + '\n张三在城门外等候。');
   const short = await addSubject(projectId, 'character', '张三', { attributes: { 别名: '老张' } });
-  const long = await addSubject(projectId, 'character', '张三丰', {
-    attributes: { 别名: '三丰、老张' },
-  });
-  const wrongKind = await addSubject(projectId, 'prop', '三丰');
+  const wrongKind = await addSubject(projectId, 'prop', '老道');
   const scene = await addSubject(projectId, 'scene', '城门');
+  const appearance =
+    '黑发束成道髻，一支旧木簪从发髻右侧穿出，两鬓夹杂银丝。高颧骨下留着斑白短须，宽松深褐色道袍下摆布满尘土，腰间以黑绳束紧。左手握竹柄布伞。';
+  f.respond(
+    JSON.stringify({
+      subjects: [
+        {
+          kind: 'character',
+          name: '张三丰',
+          description: '在城门等候的道士',
+          attributes: { appearance: '深褐色道袍' },
+          displayPrompt: appearance,
+          artStyle: '',
+          constraint: '',
+          episodeRefs: ['E01'],
+          evidence: proof,
+          aliases: ['老道', '老张'],
+        },
+      ],
+    }),
+  );
+  f.respond('{"missingCharacters":[]}');
+  const script = `${projectPath(projectId)}/script`;
+  const current = await json<{ revision: number }>(await api(script));
+  const extracted = await json<{ id: string }>(
+    await api(`${script}/extract-subjects`, {
+      requestId: randomUUID(),
+      sourceRevision: current.revision,
+      episodeIds: [episode.id],
+      modelRef,
+    }),
+    202,
+  );
+  expect(await task(projectId, extracted.id)).toMatchObject({
+    state: 'succeeded',
+    output: [{ name: '张三丰', evidence: [{ episodeId: episode.id, quotes: proof }] }],
+  });
+  const { items: characters } = await json<{ items: { id: string; name: string }[] }>(
+    await api(`${projectPath(projectId)}/subjects?kind=character`),
+  );
+  const long = characters.find(({ name }) => name === '张三丰')!;
+  expect(long).toBeDefined();
   const name = '07_城门';
   const assetId = await f.uploadOriginal(
     '第七集.xlsx',
@@ -733,10 +808,10 @@ it('matches explicit workbook names and aliases by type and consumes longer name
         name,
         rowNumbers: [1, 4, 7, 12],
         rows: [
-          ['镜号', '动作描述', '出场角色', '场景', '时长'],
-          [11, '张三也在场。', '张三丰；三丰、老张', '城门', 8],
-          [12, '张三丰向前一步。', null, null, 5],
-          [13, '雨点沿瓦片落下。', '老张', null, 5],
+          ['镜号', '动作描述', '出场角色', '场景', '时长', '台词'],
+          [11, '张三也在场。', '老道', '城门', 8, '老道：找到了。'],
+          [12, '张三丰向前一步。', null, null, 5, null],
+          [13, '雨点沿瓦片落下。', '老张', null, 5, '老张：下雨了。'],
         ],
       },
     ]),
@@ -781,12 +856,68 @@ it('matches explicit workbook names and aliases by type and consumes longer name
     [long.id],
     [],
   ]);
+  expect(after.shots[0]!.dialogues).toEqual([
+    { speaker: '老道', subjectId: long.id, text: '找到了。' },
+  ]);
+  expect(after.shots[2]!.dialogues).toEqual([{ speaker: '老张', text: '下雨了。' }]);
+  expect(after.shots.map(({ durationSeconds }) => durationSeconds)).toEqual([8, 5, 5]);
   expect(after.shots.flatMap(({ subjectIds }) => subjectIds)).not.toContain(short.id);
   expect(after.shots.flatMap(({ subjectIds }) => subjectIds)).not.toContain(wrongKind.id);
   expect(after.shots.map(({ sourceRow }) => [sourceRow?.sheetName, sourceRow?.rowNumber])).toEqual([
     [name, 4],
     [name, 7],
     [name, 12],
+  ]);
+});
+
+it('keeps an unlisted longer name distinct from a known character in free workbook text', async () => {
+  const { projectId, episode } = await projectEpisode();
+  const character = await addSubject(projectId, 'character', '张三');
+  const scene = await addSubject(projectId, 'scene', '镇门');
+  const name = '镇门';
+  const assetId = await f.uploadOriginal(
+    '镇门.xlsx',
+    workbookMime,
+    storyboardWorkbook([
+      {
+        name,
+        rows: [
+          ['镜号', '动作描述', '时长'],
+          [1, '张三丰走到镇门。', 8],
+          [2, '张三走到镇门。', 5],
+        ],
+      },
+    ]),
+  );
+  await json(
+    await api(storyboardPath(episode.id) + '/imports', { requestId: randomUUID(), assetId }),
+    201,
+  );
+  const imported = await board(episode.id);
+  f.respond(
+    workbookAnswer(
+      [2, 3].map((row) => ({
+        sourceKey: `${name}:${row}`,
+        imagePrompt: 'A figure approaches the gate.',
+        videoPrompt: '跟拍人物走到镇门。',
+      })),
+    ),
+  );
+  const pending = await admittedRework(
+    await callTask(episode.id, 'generations', {
+      requestId: randomUUID(),
+      baseSetRevision: imported.set.revision,
+      source: 'workbook',
+    }),
+  );
+  expect(await task(projectId, pending.id)).toMatchObject({
+    state: 'succeeded',
+    output: { fallbackRows: [] },
+  });
+  const output = await board(episode.id);
+  expect(output.shots.map(({ subjectIds }) => subjectIds)).toEqual([
+    [scene.id],
+    [character.id, scene.id],
   ]);
 });
 

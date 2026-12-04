@@ -17,6 +17,7 @@ import type { ShotCandidateRow, ShotRow } from '../../src/drama/storyboard-contr
 import { transaction } from '../../src/generations/transaction.ts';
 import { syncShotAudio } from '../../src/drama/shot-media.ts';
 import { dramaFixture } from './fixture.ts';
+import { prepareStoryboardMilestone } from './storyboard-milestone.ts';
 import {
   emptyCharacterAudit,
   episodeOutlines,
@@ -27,7 +28,7 @@ import {
 let f: Awaited<ReturnType<typeof dramaFixture>>;
 let image: Buffer;
 beforeAll(async () => {
-  f = await dramaFixture({ imports: true, media: true, exports: true });
+  f = await dramaFixture({ imports: true, images: true, media: true, exports: true });
   image = await sharp({
     create: { width: 360, height: 640, channels: 3, background: '#333355' },
   })
@@ -772,7 +773,7 @@ it('exports exact direct and composition original bytes, preserving auto portrai
   ).toEqual([first.assetId, second.assetId].sort().map((asset_id) => ({ asset_id })));
 });
 
-it('exports playable native Jianying archives from the storyboard and a saved editing timeline', async () => {
+it('takes a published script through selected media, rendering and both playable native Jianying exports', async () => {
   const scratch = await mkdtemp(join(tmpdir(), 'mio-jianying-native-'));
   onTestFinished(() => rm(scratch, { recursive: true, force: true }));
   const videoPath = writeVideoProbeFixture(scratch, 'mp4');
@@ -797,7 +798,8 @@ it('exports playable native Jianying archives from the storyboard and a saved ed
   const [videoBytes, latestBytes, oldBytes] = await Promise.all(
     [videoPath, latestPath, oldPath].map((path) => readFile(path)),
   );
-  const { project, episode } = await scene();
+  const { projectId, episode, finalShot: first } = await prepareStoryboardMilestone(f, 2);
+  const project = await json<ProjectRow>(await api(projectPath(projectId)));
   const voiceRef = await f.voice();
   await json(
     await api(
@@ -806,7 +808,6 @@ it('exports playable native Jianying archives from the storyboard and a saved ed
       'PATCH',
     ),
   );
-  const first = await shot(episode.id);
   const line = '向前走，别回头。';
   const spoken = await json<ShotRow>(
     await api(
@@ -919,6 +920,10 @@ it('exports playable native Jianying archives from the storyboard and a saved ed
 
   await start(project.id, episode.id);
   const draft = await save(await composition(episode.id), {
+    trackSettings: [
+      { kind: 'video', index: 0, isMain: true, excludeGaps: false },
+      { kind: 'audio', index: 0, isMain: false, excludeGaps: true },
+    ],
     timeline: [
       { kind: 'video', assetId: video, track: 0, startSeconds: 0, durationSeconds: 1.25 },
       { kind: 'audio', assetId: old, track: 0, startSeconds: 0.25, durationSeconds: 0.5 },
@@ -931,6 +936,26 @@ it('exports playable native Jianying archives from the storyboard and a saved ed
       },
     ],
   });
+  await f.reload();
+  expect(await json(await api(compositionPath(draft.id)))).toEqual(draft);
+  const rendered = await renderDraft(draft);
+  expect(rendered).toMatchObject({
+    state: 'succeeded',
+    command: {
+      parameters: {
+        tracks: [
+          { kind: 'video', index: 0 },
+          { kind: 'audio', index: 0 },
+          { kind: 'subtitle', index: 0 },
+        ],
+        items: expect.arrayContaining([
+          expect.objectContaining({ kind: 'audio', startSeconds: 0.25 }),
+        ]),
+      },
+    },
+  });
+  expect(JSON.stringify(rendered.command.parameters)).not.toMatch(/isMain|excludeGaps/u);
+  expect(await resolve(project.id, rendered.assetId)).toMatchObject({ available: true });
   const requested = await json<Export>(
     await api(exportPath(episode.id), {
       ...request(),
@@ -1015,7 +1040,7 @@ it('exports playable native Jianying archives from the storyboard and a saved ed
       await writeFile(join(evidence, `${output.source}.jypack`), nativeBytes);
     }
   }
-}, 30_000);
+}, 45_000);
 
 it('reuses a verified probe for a 4-second silent final video on a 15-second shot and fails a composition source window beyond EOF', async () => {
   const { project, episode } = await scene();

@@ -95,7 +95,7 @@ export interface StoryboardTaskPersistence {
 export type StoryboardTaskSubject = Pick<SubjectRow, 'id' | 'kind' | 'name'> &
   Partial<
     Pick<SubjectRow, 'description' | 'attributes' | 'displayPrompt' | 'constraint' | 'revision'>
-  > & { readonly inEpisode?: boolean };
+  > & { readonly inEpisode?: boolean; readonly aliases?: readonly string[] };
 export type ExistingShotParameters = Pick<
   ShotFields,
   | 'shotNumber'
@@ -115,6 +115,7 @@ export interface StoryboardGeneratePromptInput extends StoryboardPromptContext {
   readonly text: string;
   readonly partial?: boolean;
   readonly existingShots?: readonly ExistingShotParameters[];
+  readonly episodeTargetDurationSeconds?: number;
 }
 export interface StoryboardReworkPromptInput extends StoryboardPromptContext {
   readonly mode: ReworkStoryboardInput['mode'];
@@ -130,7 +131,9 @@ export interface StoryboardTaskPlanBase extends StoryboardPromptContext {
   readonly current: Pick<StoryboardVersion, 'id' | 'revision'> | null;
 }
 export interface StoryboardGeneratePlan
-  extends StoryboardTaskPlanBase, Pick<StoryboardGeneratePromptInput, 'existingShots'> {
+  extends
+    StoryboardTaskPlanBase,
+    Pick<StoryboardGeneratePromptInput, 'existingShots' | 'episodeTargetDurationSeconds'> {
   readonly chunks: readonly string[];
 }
 export interface StoryboardWorkbookRow {
@@ -153,6 +156,7 @@ export interface StoryboardReworkPlan
 
 export interface StoryboardGenerationResult {
   readonly shots: readonly StoryboardTaskNewShot[];
+  readonly totalDurationSeconds: number;
   readonly storyboardSet?: StoryboardVersion;
 }
 export interface StoryboardAnalysisResult {

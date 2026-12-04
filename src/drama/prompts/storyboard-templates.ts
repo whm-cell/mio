@@ -66,7 +66,13 @@ export function storyboardReworkSystem(
     UNTRUSTED_MATERIAL_DECLARATION,
     '你是负责分镜返工的影视导演。遵循选定范围、主体引用和既有剧情事实，按请求模式工作。',
     reworkModes[mode],
-    ...(mode === 'execute' ? [storyboardFields, directorExamples] : []),
+    ...(mode === 'execute'
+      ? [
+          storyboardFields,
+          directorExamples,
+          '在已确认的字段范围内，用户明确要求清空文字时返回空字符串，要求清空列表时返回空数组。省略未要求修改的字段。',
+        ]
+      : []),
     `仅返回严格 JSON，包含 schema "${schema}"、mode "${mode}" 和该模式的字段。RefTable 中的 S 代号是唯一合法镜头引用，目标不重复；当前分块没有相关镜头时返回空列表。不得输出解释、工具调用或代码围栏。\n${fields}`,
   ].join('\n');
 }

@@ -96,12 +96,14 @@ async function runChunks<TInput, TOutput>(
 function* generationPromptChunks(
   plan: StoryboardGeneratePlan,
 ): Generator<StoryboardGeneratePromptInput> {
+  const { context, instruction, subjects, existingShots, episodeTargetDurationSeconds } = plan;
   for (const text of plan.chunks) {
     yield {
-      context: plan.context,
-      instruction: plan.instruction,
-      subjects: plan.subjects,
-      ...(plan.existingShots === undefined ? {} : { existingShots: plan.existingShots }),
+      context,
+      instruction,
+      subjects,
+      ...(existingShots === undefined ? {} : { existingShots }),
+      ...(episodeTargetDurationSeconds === undefined ? {} : { episodeTargetDurationSeconds }),
       text,
       partial: plan.chunks.length > 1,
     };
@@ -182,7 +184,11 @@ async function runPlan(
         ))
     )
       return { state: 'failed', error: STORYBOARD_REQUIREMENTS_UNMET };
-    return { state: 'succeeded', output: { shots } };
+    const totalDurationSeconds = shots.reduce(
+      (total, { durationSeconds }) => total + durationSeconds,
+      0,
+    );
+    return { state: 'succeeded', output: { shots, totalDurationSeconds } };
   }
   const result = await runChunks(
     client,

@@ -909,13 +909,15 @@ D3 文本 action 为 subject_extract/subject_fields。新批量任务使用 `dra
 
 输入：`{requestId,modelRef,baseSetRevision?,instruction?,source?:'workbook'}`。省略 source 时需要分集正文。显式 `source:'workbook'` 需要当前工作簿版本和对应 `baseSetRevision`。
 
-成功：202 Task，成功后返回新分镜版本和结构化结果。
+成功：202 Task。正文生成完成后返回新分镜版本、镜头及 `output.totalDurationSeconds`，为本次生成镜头的时长之和。
 
 错误：409 SCRIPT_REQUIRED/REVISION_CONFLICT、503 DRAMA_TASK_UNAVAILABLE。
 
 副作用：受理冻结分集、当前 set、主体、风格核心 DNA、所选模型及 `drama.storyboard_generate@v1`。生成温度为 0.3，按预算分块，严格校验封闭字段和主体引用。模型生成的画面描述至少 36 个有效文字，光影至少 30 个，排除泛泛描述，图像和视频生成词各至少 50 个字符。模型输出不符合时，每个分块沿用至多一次修复，温度为 0.1。单块按输出顺序的实际镜号验收逐镜要求。多块先在块内校验单镜时长和可直接判断的全局参数，再合并连续编号并按整集镜号校验逐镜要求。指定镜头的同字段要求覆盖全局参数，有此类覆盖的字段在合并后裁决。镜数和总时长按整集验收。硬要求未满足时任务 failed，errorCode 为 STORYBOARD_REQUIREMENTS_UNMET。全部通过才创建新分镜版本，原版本保留。
 
-导演上下文包括项目名、集号和随主体代号冻结的描述、属性及设定。项目风格和主体连续性事实分别传入。当前 set 存在时，整集重做还读取该版本各镜的镜号、画面、景别、运镜、角度、构图和时长，沿同一预算规划。
+导演上下文包括项目名、集号和随主体代号冻结的描述、属性及设定。正文生成沿用已校对的主体名称与别名，以本集提取事实补充上下文，并保留人工编辑的主体字段。镜头引用存回规范主体 ID，下游素材沿该 ID 查找定稿。项目风格和主体连续性事实分别传入。当前 set 存在时，整集重做还读取该版本各镜的镜号、画面、景别、运镜、角度、构图和时长，沿同一预算规划。
+
+正式分集依据其结构项 ID 读取发布修订的 `episodeDurationSeconds`，作为整集时长规划参考。草稿设置的更改随下次发布生效。显式镜头指令优先，每个分块只规划各自覆盖的剧情。输出时长为分镜阶段的规划结果，成片时长由编辑工程的实际轨道决定。工作簿补词沿用原表行秒数。
 
 全项目主体代号固定。预算有余时可带完整主体设定，需收缩时优先保留剧本、指令、既有镜头提及或已关联本集的主体事实。选镜返工以目标镜头为范围，工作簿补词以原行匹配的主体为范围。
 
@@ -1192,7 +1194,7 @@ D3 文本 action 为 subject_extract/subject_fields。新批量任务使用 `dra
 输入：`requestId,baseRevision` 加至少一个草稿字段。数组赋值替换整个数组。
 
 - `name` 最长 100 字符，显式空字符串可保存。`resolution` 为 `720p | 1080p | 4k`，`aspectRatio` 为 `16:9 | 9:16 | 1:1 | auto`。
-- `timeline` 最多 256 项，`libraryAssetIds` 最多 4,096 个不重复的本人 ready 媒体 ID。轨道设置项为 `{kind:'video'|'audio'|'subtitle',index,hidden?,locked?,volume?}`，每种轨道 0..5。图像在视频轨。
+- `timeline` 最多 256 项，`libraryAssetIds` 最多 4,096 个不重复的本人 ready 媒体 ID。轨道设置项为 `{kind:'video'|'audio'|'subtitle',index,hidden?,locked?,volume?,isMain?,excludeGaps?}`，每种轨道 0..5。图像在视频轨。可省略的布尔字段 `isMain` 和 `excludeGaps` 保存编辑器的主轨及磁吸设置，GET 原样返回显式 false。渲染与剪映导出使用已保存的片段时间位置。
 - 每项包含 `kind:'video'|'image'|'audio'|'subtitle'`、`track`、`startSeconds`、`durationSeconds` 和可选 `hidden`，时间以秒计。音视频及图像项接受 `assetId,sourceStartSeconds?,speed?,volume?,muted?`，倍速为 0.5..4，音量为 0..2。视频及图像支持 `visualTransform:{x,y,scale,rotation,fit,width?,height?}`，fit 为 `contain | cover | manual`，manual 要求宽高。字幕支持 `text`、可选 `style`，草稿的 `subtitleStyle` 为其默认值，也可保存 null。
 - 分离原声时，同一 PATCH 将视频项设为 `hasAudio:false`，并在独立音频轨项中引用同一视频 `assetId`。渲染与 ZIP 使用同一草稿映射，视频项的本体音轨标记静音，音频项读取真实原声。0 秒、零音量和显式 false 原样保存。
 

@@ -17,13 +17,18 @@ export interface CompositionTimelineItem extends Omit<TimelineItem, 'inputIndex'
   readonly hasAudio?: boolean;
 }
 
+export interface CompositionTrackSettings extends TimelineTrack {
+  readonly isMain?: boolean;
+  readonly excludeGaps?: boolean;
+}
+
 export interface CompositionFields {
   readonly name: string;
   readonly resolution: CompositionResolution;
   readonly aspectRatio: CompositionAspectRatio;
   readonly timeline: readonly CompositionTimelineItem[];
   readonly libraryAssetIds: readonly string[];
-  readonly trackSettings: readonly TimelineTrack[];
+  readonly trackSettings: readonly CompositionTrackSettings[];
   readonly subtitleStyle: SubtitleStyle | null;
 }
 

@@ -5,6 +5,7 @@ import { IMPORT_MAX_BYTES, parseStoryboardWorkbook } from './imports/index.ts';
 import type { WorkbookShot } from './imports/index.ts';
 import type { ShotRow } from './storyboard-contracts.ts';
 import { freezeTaskShot, subjectNames } from './storyboard-spec-fields.ts';
+import { subjectNameBoundary } from './subject-extraction.ts';
 import type {
   StoryboardTaskSnapshot,
   StoryboardTaskSubject,
@@ -171,8 +172,15 @@ export async function readStoryboardWorkbookRows(
       return false;
     });
     if (names.mentions !== null) {
-      for (const [name] of text.matchAll(names.mentions)) {
-        const ids = inferredKinds.map((kind) => names.find(kind, name)).filter(Boolean);
+      for (const match of text.matchAll(names.mentions)) {
+        const name = match[0];
+        const start = match.index;
+        const ids = inferredKinds
+          .filter(
+            (kind) => kind !== 'character' || subjectNameBoundary(text, start, start + name.length),
+          )
+          .map((kind) => names.find(kind, name))
+          .filter(Boolean);
         if (ids.length === 1 && ids[0]) subjectIds.add(ids[0]);
       }
     }

@@ -7,8 +7,17 @@ export function timelineTrackKind(kind: CompositionTimelineItem['kind']): Timeli
 
 /** Both media processing and packaging consume the same frozen positions and effective values. */
 export function compositionDraft(draft: CompositionFields) {
-  const tracks = new Map(
-    draft.trackSettings.map((track) => [`${track.kind}:${track.index}`, track]),
+  const tracks = new Map<string, TimelineTrack>(
+    draft.trackSettings.map(({ kind, index, hidden, locked, volume }) => [
+      `${kind}:${index}`,
+      {
+        kind,
+        index,
+        ...(hidden === undefined ? {} : { hidden }),
+        ...(locked === undefined ? {} : { locked }),
+        ...(volume === undefined ? {} : { volume }),
+      },
+    ]),
   );
   const items = draft.timeline.map(({ visualTransform, hasAudio, ...item }) => {
     const kind = timelineTrackKind(item.kind);

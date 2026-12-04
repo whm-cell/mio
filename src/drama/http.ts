@@ -91,11 +91,12 @@ import type {
   CompositionFields,
   CompositionPatch,
   CompositionTimelineItem,
+  CompositionTrackSettings,
   JianyingExportInput,
   MediaWaveformInput,
 } from './composition-contracts.ts';
 import { MEDIA_MAX_ITEMS } from '@mio/compute-contracts';
-import type { SubtitleStyle, TimelineTrack } from '@mio/compute-contracts';
+import type { SubtitleStyle } from '@mio/compute-contracts';
 import type { ShotVideoGenerationInput } from './shot-video-contracts.ts';
 
 function invalid(): never {
@@ -1325,12 +1326,12 @@ function timelineItem(raw: unknown): CompositionTimelineItem {
   };
 }
 
-function compositionTracks(value: unknown): TimelineTrack[] {
+function compositionTracks(value: unknown): CompositionTrackSettings[] {
   if (!Array.isArray(value) || value.length > 18) invalid();
   const ids = new Set<string>();
   return value.map((raw) => {
     const input = object(raw);
-    keys(input, ['kind', 'index', 'hidden', 'locked', 'volume']);
+    keys(input, ['kind', 'index', 'hidden', 'locked', 'volume', 'isMain', 'excludeGaps']);
     const kind = choice(input.kind, ['video', 'audio', 'subtitle']);
     const index = ranged(input.index, 0, 5, true);
     const id = `${kind}:${index}`;
@@ -1342,6 +1343,8 @@ function compositionTracks(value: unknown): TimelineTrack[] {
       ...(input.hidden === undefined ? {} : { hidden: boolean(input.hidden) }),
       ...(input.locked === undefined ? {} : { locked: boolean(input.locked) }),
       ...(input.volume === undefined ? {} : { volume: ranged(input.volume, 0, 2) }),
+      ...(input.isMain === undefined ? {} : { isMain: boolean(input.isMain) }),
+      ...(input.excludeGaps === undefined ? {} : { excludeGaps: boolean(input.excludeGaps) }),
     };
   });
 }

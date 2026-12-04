@@ -99,6 +99,7 @@ export function subjectTable(subjects: readonly StoryboardTaskSubject[]) {
               attributes: subject.attributes,
               displayPrompt: subject.displayPrompt,
               constraint: subject.constraint,
+              aliases: subject.aliases,
             }),
           }),
     })),
@@ -110,6 +111,7 @@ export function subjectTable(subjects: readonly StoryboardTaskSubject[]) {
 export function subjectNames(subject: StoryboardTaskSubject) {
   return [
     subject.name,
+    ...(subject.aliases ?? []),
     ...Object.entries(subject.attributes ?? {})
       .filter(([key]) => ['别名', 'alias', 'aliases'].includes(key.toLowerCase()))
       .flatMap(([, value]) => value.split(/[、，,；;|\n]/u)),
@@ -304,6 +306,7 @@ export function parseShotContent(
   characters: ReadonlySet<string>,
   path: Path,
   complete: boolean,
+  allowEmptyText = false,
 ): ParseResult<Readonly<Partial<StoryboardTaskContent>>> {
   if (!modelRecord(raw)) return invalidShot(path, 'Expected shot fields.');
   const entries = Object.entries(raw);
@@ -355,7 +358,7 @@ export function parseShotContent(
     } else {
       const result = parseText(value, refs, fieldPath);
       if (!result.ok) return result;
-      if (!hasTextDetail(field, result.value))
+      if (!(allowEmptyText && result.value === '') && !hasTextDetail(field, result.value))
         return invalidShot(
           fieldPath,
           'Provide specific visual details or a complete generation prompt of the required length.',

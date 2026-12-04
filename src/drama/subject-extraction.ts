@@ -148,6 +148,22 @@ const singleHan = /^\p{Script=Han}$/u;
 const rightNameJoiner = /^[-'’·][\p{L}\p{N}]/u;
 const leftNameJoiner = /[\p{L}\p{N}][-'’·]$/u;
 
+/** Whether a known label occupies a complete name at this occurrence in the prose. */
+export function subjectNameBoundary(source: string, start: number, end: number): boolean {
+  const windowStart = Math.max(0, start - 24);
+  const window = source.slice(windowStart, end + 24).toWellFormed();
+  const segments = wordSegments.segment(window);
+  const left = start - windowStart;
+  const right = end - windowStart;
+  if (segments.containing(left)?.index !== left) return false;
+  if (right < window.length && segments.containing(right)?.index !== right) return false;
+  if (rightNameJoiner.test(window.slice(right)) || leftNameJoiner.test(window.slice(0, left)))
+    return false;
+  const next = segments.containing(right)?.segment ?? '';
+  // An unmarked, adjacent Han character can be the remainder of a longer name.
+  return !singleHan.test(next) || narrativeFollowers.has(next);
+}
+
 export function sourceMentionsSubject(
   source: string,
   name: string,
@@ -168,20 +184,7 @@ export function sourceMentionsSubject(
         const offset = label.indexOf(name);
         return offset >= 0 && at >= offset && source.startsWith(label, at - offset);
       });
-      if (embedded) continue;
-      const windowStart = Math.max(0, at - 24);
-      const window = source.slice(windowStart, end + 24).toWellFormed();
-      const segments = wordSegments.segment(window);
-      const left = at - windowStart;
-      const right = end - windowStart;
-      if (segments.containing(left)?.index !== left) continue;
-      if (right < window.length && segments.containing(right)?.index !== right) continue;
-      if (rightNameJoiner.test(window.slice(right)) || leftNameJoiner.test(window.slice(0, left)))
-        continue;
-      const next = segments.containing(right)?.segment ?? '';
-      // An unmarked, adjacent Han character can be the remainder of a longer name.
-      if (singleHan.test(next) && !narrativeFollowers.has(next)) continue;
-      return true;
+      if (!embedded && subjectNameBoundary(source, at, end)) return true;
     }
   }
   return false;

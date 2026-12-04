@@ -849,7 +849,7 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 身份：active 项目所有者。
 
-输入：`{requestId,modelRef,baseSetRevision?,instruction?}`，需要分集正文。
+输入：`{requestId,modelRef,baseSetRevision?,instruction?,source?:'workbook'}`。省略 source 时需要分集正文。显式 `source:'workbook'` 需要当前工作簿版本和对应 `baseSetRevision`。
 
 成功：202 Task，成功后返回新分镜版本和结构化结果。
 
@@ -858,6 +858,8 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 副作用：受理冻结分集、当前 set、主体、风格核心 DNA、所选模型及 `drama.storyboard_generate@v1`。生成温度为 0.3，按预算分块，严格校验封闭字段和主体引用。模型生成的画面描述至少 36 个有效文字，光影至少 30 个，排除泛泛描述，图像和视频生成词各至少 50 个字符。模型输出不符合时，每个分块沿用至多一次修复，温度为 0.1。单块按输出顺序的实际镜号验收逐镜要求。多块先在块内校验单镜时长和可直接判断的全局参数，再合并连续编号并按整集镜号校验逐镜要求。指定镜头的同字段要求覆盖全局参数，有此类覆盖的字段在合并后裁决。镜数和总时长按整集验收。硬要求未满足时任务 failed，errorCode 为 STORYBOARD_REQUIREMENTS_UNMET。全部通过才创建新分镜版本，原版本保留。
 
 导演上下文包括项目名、集号和随主体代号冻结的描述、属性及设定。项目风格和主体连续性事实分别传入。当前 set 存在时，整集重做还读取该版本各镜的镜号、画面、景别、运镜、角度、构图和时长，沿同一预算规划。
+
+工作簿模式从当前 set 的 `sourceId` 验证所属原件与原表行，并将其冻结给 `drama.storyboard_workbook@v1`。旧已导入镜头按原件及镜号、画面、对白和拍摄参数匹配唯一工作表，成功时回填 `sourceRow`。缺少工作簿版本返回 `409 STORYBOARD_WORKBOOK_REQUIRED`，无法逐行核对返回 `409 STORYBOARD_WORKBOOK_ROW_CONFLICT`。每批最多 12 行，校验工作表及行号恰覆盖一遍，生成英文图像词和中文视频词。已知输出无效或截断后使用本地配词，`output.fallbackRows` 记录行位置和原因。未知出站沿原任务结算规则保留。成功在当前版本更新提示词、主体引用和匹配对白的说话人 ID，保持原镜 ID、顺序、画面、对白原文和时长。导入和打开工作簿分镜从此处独立。
 
 ## POST /api/v1/drama-episodes/{episodeId}/storyboard/rework
 

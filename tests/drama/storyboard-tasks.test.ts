@@ -10,13 +10,18 @@ import type {
   StoryboardTaskShot,
   StoryboardTaskSubject,
 } from '../../src/drama/storyboard-task-contracts.ts';
+import {
+  storyboardHeaders,
+  storyboardShotRow,
+  storyboardWorkbook,
+} from './import-formats-fixture.ts';
 import { protocolResponse } from '../onelink/fixture.ts';
 import { dramaFixture } from './fixture.ts';
 
 let f: Awaited<ReturnType<typeof dramaFixture>>;
 let modelRef: string;
 beforeAll(async () => {
-  f = await dramaFixture();
+  f = await dramaFixture({ imports: true });
   modelRef = (await f.chat()).modelRef;
 }, 45000);
 afterAll(async () => {
@@ -429,6 +434,163 @@ it('returns HTTP 409 on known lost refs and replays the same failed request with
   );
   expect(f.modelRequests).toHaveLength(before + 2);
   expect(await board(episode.id)).toEqual(initial);
+});
+
+const workbookMime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+const workbookAnswer = (
+  shots: readonly { sourceKey: string; imagePrompt: string; videoPrompt: string }[],
+) => JSON.stringify({ schema: 'mio.drama.storyboard.workbook.v1', shots });
+
+it('fills imported workbook prompts by explicit row key while retaining the set, fields and dialogue text', async () => {
+  const { projectId } = await projectEpisode();
+  const actor = await addSubject(projectId, 'character', '阿青', { attributes: { 别名: '青青' } });
+  const prop = await addSubject(projectId, 'prop', '铜戒');
+  const workbook = storyboardWorkbook([
+    {
+      name: '01.北窗',
+      rowNumbers: [1, 3, 8, 12],
+      rows: [
+        ['制作说明'],
+        ['序号', '动作描述', '人物', '对白', 'Duration', '道具'],
+        [7, '握住铜戒', '青青', '青青：找到了。', 6, '铜戒'],
+        [2, '炉火熄灭', null, null, 4],
+      ],
+    },
+    { name: '02.走廊', rows: [storyboardHeaders, storyboardShotRow] },
+  ]);
+  const assetId = await f.uploadOriginal('两集原表.xlsx', workbookMime, workbook);
+  const requests = f.modelRequests.length;
+  const { episodes, source } = await json<{
+    episodes: { episodeId: string }[];
+    source: { id: string };
+  }>(
+    await api(projectPath(projectId) + '/storyboard-imports', {
+      assetId,
+      baseRevision: 1,
+      requestId: randomUUID(),
+    }),
+    201,
+  );
+  const [first, other] = episodes;
+  const episodeId = first!.episodeId;
+  const before = await board(episodeId);
+  const otherBefore = await board(other!.episodeId);
+  expect(f.modelRequests).toHaveLength(requests);
+  expect(
+    before.shots.map(({ shotNumber, sourceRow }) => [shotNumber, sourceRow?.rowNumber]),
+  ).toEqual([
+    [7, 8],
+    [2, 12],
+  ]);
+  f.respond(
+    workbookAnswer([
+      {
+        sourceKey: '01.北窗:12',
+        imagePrompt: 'Freeze the extinguished hearth.',
+        videoPrompt: '火光减弱后熄灭。',
+      },
+      {
+        sourceKey: '01.北窗:8',
+        imagePrompt: 'Freeze @[R01] gripping @[R02].',
+        videoPrompt: '缓缓转向指间仍握着的戒指。',
+      },
+    ]),
+  );
+  const input = {
+    requestId: randomUUID(),
+    baseSetRevision: before.set.revision,
+    source: 'workbook',
+  };
+  const pending = await json<StoryboardTaskRow>(
+    await callTask(episodeId, 'generations', input),
+    202,
+  );
+  expect(await task(projectId, pending.id)).toMatchObject({
+    state: 'succeeded',
+    templateVersion: 'drama.storyboard_workbook@v1',
+    output: { mode: 'workbook', fallbackRows: [], storyboardSet: { id: before.set.id } },
+  });
+  const after = await board(episodeId);
+  expect(after.set.sourceId).toBe(source.id);
+  expect(after.shots[0]).toEqual({
+    ...before.shots[0],
+    revision: before.shots[0]!.revision + 1,
+    dialogues: [{ speaker: '青青', text: '找到了。', subjectId: actor.id }],
+    subjectIds: [actor.id, prop.id],
+    imagePrompt: `Freeze @[${actor.id}] gripping @[${prop.id}].`,
+    videoPrompt: '缓缓转向指间仍握着的戒指。',
+  });
+  expect(after.shots[1]).toMatchObject({
+    id: before.shots[1]!.id,
+    imagePrompt: 'Freeze the extinguished hearth.',
+  });
+  expect(await board(other!.episodeId)).toEqual(otherBefore);
+  const prompt = JSON.stringify(f.modelRequests[requests]!.body);
+  expect(prompt).toContain('01.北窗:8');
+  expect(prompt).toContain('动作描述');
+  expect(prompt).not.toContain(actor.id);
+  expect(prompt).not.toContain(prop.id);
+  const reads = f.objects.readMedia.mock.calls.length;
+  expect(await json(await callTask(episodeId, 'generations', input), 202)).toMatchObject({
+    id: pending.id,
+  });
+  expect(f.modelRequests).toHaveLength(requests + 1);
+  expect(f.objects.readMedia).toHaveBeenCalledTimes(reads);
+});
+
+it('recovers an old single-episode import by matching original facts, records fallback and rejects unverifiable rows', async () => {
+  const { projectId, episode } = await projectEpisode();
+  const assetId = await f.uploadOriginal(
+    '单集原表.xlsx',
+    workbookMime,
+    storyboardWorkbook([
+      { name: '单集镜头', rowNumbers: [1, 5], rows: [storyboardHeaders, storyboardShotRow] },
+    ]),
+  );
+  await json(
+    await api(storyboardPath(episode.id) + '/imports', { requestId: randomUUID(), assetId }),
+    201,
+  );
+  const imported = await board(episode.id);
+  const clearSourceRow = () =>
+    f.pool.query('UPDATE mio_drama_shots SET source_row=NULL WHERE set_id=$1', [imported.set.id]);
+  await clearSourceRow();
+  const requests = f.modelRequests.length;
+  f.respond(
+    workbookAnswer([
+      { sourceKey: '错误原行', imagePrompt: 'Freeze the action.', videoPrompt: '推镜。' },
+    ]),
+  );
+  f.respond(
+    workbookAnswer([{ sourceKey: '单集镜头:5', imagePrompt: '中文图词', videoPrompt: '推镜。' }]),
+  );
+  const workbookRun = (baseSetRevision: number) =>
+    callTask(episode.id, 'generations', {
+      requestId: randomUUID(),
+      baseSetRevision,
+      source: 'workbook',
+    });
+  const pending = await json<StoryboardTaskRow>(await workbookRun(imported.set.revision), 202);
+  expect(await task(projectId, pending.id)).toMatchObject({
+    state: 'succeeded',
+    output: {
+      fallbackRows: [{ sheetName: '单集镜头', rowNumber: 5, reason: 'MODEL_OUTPUT_INVALID' }],
+    },
+  });
+  const after = await board(episode.id);
+  expect(after.shots[0]).toMatchObject({
+    sourceRow: { sheetName: '单集镜头', rowNumber: 5 },
+    imagePrompt: expect.stringContaining('Freeze the action'),
+    videoPrompt: expect.stringContaining(storyboardShotRow[1]),
+    description: storyboardShotRow[1],
+  });
+  await clearSourceRow();
+  await f.pool.query('UPDATE mio_drama_shots SET description=$2 WHERE set_id=$1', [
+    imported.set.id,
+    '旧镜头无可验证的原表描述',
+  ]);
+  await error(await workbookRun(after.set.revision), 409, 'STORYBOARD_WORKBOOK_ROW_CONFLICT');
+  expect(f.modelRequests).toHaveLength(requests + 2);
 });
 
 it('settles conflicting storyboard revisions and keeps an interrupted request unknown without another attempt', async () => {

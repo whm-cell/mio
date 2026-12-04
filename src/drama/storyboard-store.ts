@@ -21,6 +21,7 @@ import {
   writeShotFields,
 } from './storyboard-persistence.ts';
 import type { ShotIdentity } from './storyboard-references.ts';
+import type { StoryboardTaskChange } from './storyboard-task-contracts.ts';
 import { syncCreationForm } from './storyboard-references.ts';
 import { syncDramaReferences } from './references.ts';
 
@@ -214,17 +215,14 @@ export class StoryboardStore {
     ownerId: string,
     episode: EpisodeRow,
     current: Pick<StoryboardSetRow, 'id' | 'revision'> & { readonly shots: readonly ShotRow[] },
-    changes: readonly {
-      shotId: string;
-      changes: Partial<Omit<ShotFields, 'creationForm' | 'shotNumber'>>;
-    }[],
+    changes: readonly StoryboardTaskChange[],
   ): Promise<StoryboardSetRow> {
     const byId = new Map(current.shots.map((shot) => [shot.id, shot]));
-    const edits = changes.map(({ shotId, changes }) => {
+    const edits = changes.map(({ shotId, changes, sourceRow }) => {
       const shot = byId.get(shotId);
       if (shot === undefined || shot.episodeId !== episode.id)
         throw new DramaError(HTTP_STATUS.NOT_FOUND, 'SHOT_NOT_FOUND');
-      return { ...shot, ...changes };
+      return { ...shot, ...changes, sourceRow: shot.sourceRow ?? sourceRow ?? null };
     });
     await writeShotFields(client, ownerId, episode.projectId, edits);
     return touchStoryboardSet(client, current.id);

@@ -885,13 +885,14 @@ function importStoryboardInput(body: Record<string, unknown>): StoryboardImportI
 }
 
 function generateStoryboardInput(body: Record<string, unknown>): GenerateStoryboardInput {
-  keys(body, ['requestId', 'baseSetRevision', 'modelRef', 'instruction']);
+  keys(body, ['requestId', 'baseSetRevision', 'modelRef', 'instruction', 'source']);
   return {
     requestId: uuid(body.requestId),
     ...(body.baseSetRevision === undefined
       ? {}
       : { baseSetRevision: revision(body.baseSetRevision) }),
     modelRef: text(body.modelRef, 512, true),
+    ...(body.source === undefined ? {} : { source: choice(body.source, ['workbook'] as const) }),
     ...(body.instruction === undefined ? {} : { instruction: text(body.instruction, 8000) }),
   };
 }

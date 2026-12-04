@@ -4,6 +4,7 @@ import type { PromptRuntime } from '../prompts/runner.ts';
 import type { AccountCredentialSnapshot } from '../providers/contracts.ts';
 import { executeDramaPrompt } from './prompt-execution.ts';
 import { reworkPromptChunks } from './storyboard-plan.ts';
+import { fallbackWorkbookPrompts, workbookSpec } from './storyboard-workbook-spec.ts';
 import {
   generationTotalsIssue,
   reworkTotalsIssue,
@@ -22,6 +23,8 @@ import type {
   StoryboardReworkResult,
   StoryboardTaskOutput,
   StoryboardTaskRow,
+  StoryboardWorkbookPlan,
+  StoryboardWorkbookResult,
 } from './storyboard-task-contracts.ts';
 import type { StoryboardTaskStore } from './storyboard-tasks.ts';
 import type { DramaProviders, DramaTaskStore } from './tasks.ts';
@@ -41,6 +44,7 @@ async function runChunks<TInput, TOutput>(
   apiKey: string,
   spec: StructuredPromptSpec<TInput, TOutput>,
   inputs: Iterable<TInput>,
+  fallback?: (input: TInput, reason: string) => TOutput,
 ): Promise<ChunkResult<TOutput>> {
   const output: TOutput[] = [];
   const snapshot = { ...task.snapshot, apiKey };
@@ -63,6 +67,13 @@ async function runChunks<TInput, TOutput>(
     if (result.status === 'unknown') return { state: 'unknown', error: result.error };
     if (result.status === 'cancelled') return { state: 'failed', error: 'CANCELLED' };
     if (result.status === 'failed') {
+      if (
+        fallback !== undefined &&
+        (result.error === 'MODEL_OUTPUT_INVALID' || result.error === 'MODEL_OUTPUT_TRUNCATED')
+      ) {
+        output.push(fallback(input, result.error));
+        continue;
+      }
       const specific = result.issues?.find(
         ({ code }) =>
           code === STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST ||
@@ -93,6 +104,13 @@ function* generationPromptChunks(
   }
 }
 
+function* workbookPromptChunks(
+  plan: StoryboardWorkbookPlan,
+): Generator<Parameters<typeof workbookSpec.buildInput>[0]> {
+  for (const rows of plan.workbookChunks)
+    yield { context: plan.context, instruction: plan.instruction, subjects: plan.subjects, rows };
+}
+
 function combineRework(parts: readonly StoryboardReworkResult[]): StoryboardReworkResult {
   const first = parts[0]!;
   if (first.mode === 'analyze') {
@@ -118,6 +136,27 @@ async function runPlan(
 ): Promise<TaskFailure | { readonly state: 'succeeded'; readonly output: StoryboardTaskOutput }> {
   const requirements = readStoryboardRequirements(task.input.instruction);
   if (task.action === 'storyboard_generate') {
+    if ('workbookChunks' in task.input) {
+      const fallbackRows: StoryboardWorkbookResult['fallbackRows'][number][] = [];
+      const result = await runChunks(
+        client,
+        task,
+        runtime,
+        store,
+        apiKey,
+        workbookSpec,
+        workbookPromptChunks(task.input),
+        (input, reason) => {
+          fallbackRows.push(...input.rows.map(({ sourceRow }) => ({ ...sourceRow, reason })));
+          return fallbackWorkbookPrompts(input);
+        },
+      );
+      if (result.state !== 'succeeded') return result;
+      return {
+        state: 'succeeded',
+        output: { mode: 'workbook', fallbackRows, changes: result.output.flat() },
+      };
+    }
     const result = await runChunks(
       client,
       task,

@@ -165,7 +165,7 @@ export function promptShot(shot: StoryboardTaskShot, refs: RefTable<string>, sho
 }
 
 /** Restore the closed subject codes while scanning each prose field once. */
-function parseText(value: unknown, refs: RefTable<string>, path: Path): ParseResult<string> {
+export function parseText(value: unknown, refs: RefTable<string>, path: Path): ParseResult<string> {
   if (!validModelString(value)) return invalidShot(path, 'Expected a valid string.');
   const parts: string[] = [];
   let cursor = 0;

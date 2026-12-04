@@ -115,7 +115,7 @@ export async function writeShotFields(
   client: PoolClient,
   ownerId: string,
   projectId: string,
-  shots: readonly (ShotFields & { readonly id: string })[],
+  shots: readonly (ShotFields & Pick<ShotRow, 'id' | 'sourceRow'>)[],
 ): Promise<readonly { id: string; revision: number }[]> {
   const input = encodeShotRows(shots);
   const { rows } = await client.query<{ id: string; revision: number }>(
@@ -123,8 +123,9 @@ export async function writeShotFields(
       framing=f.framing,camera_motion=f."cameraMotion",angle=f.angle,composition=f.composition,
       lighting=f.lighting,ambient_sound=f."ambientSound",dialogues=f.dialogues,
       duration_seconds=f."durationSeconds",image_prompt=f."imagePrompt",video_prompt=f."videoPrompt",
-      creation_form=f."creationForm",director_meta=f."directorMeta",revision=s.revision+1
-    FROM jsonb_to_recordset($3::jsonb) AS f(id uuid,${rowFields})
+      creation_form=f."creationForm",director_meta=f."directorMeta",
+      source_row=COALESCE(s.source_row,f."sourceRow"),revision=s.revision+1
+    FROM jsonb_to_recordset($3::jsonb) AS f(id uuid,${rowFields},"sourceRow" jsonb)
     WHERE s.owner_id=$1 AND s.project_id=$2 AND s.id=f.id RETURNING s.id,s.revision`,
     [ownerId, projectId, input],
   );

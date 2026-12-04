@@ -1,6 +1,7 @@
 import type { PoolClient } from 'pg';
 import type { EpisodeRow, ProjectRow } from './contracts.ts';
 import type { DramaDatabase } from './database.ts';
+import type { WorkbookRowLocation, WorkbookShot } from './imports/index.ts';
 import type { TaskRow } from './script-contracts.ts';
 import type { ShotFields, ShotRow } from './storyboard-contracts.ts';
 import type { SubjectRow } from './subject-contracts.ts';
@@ -18,6 +19,7 @@ export interface GenerateStoryboardInput {
   readonly modelRef: string;
   readonly baseSetRevision?: number;
   readonly instruction?: string;
+  readonly source?: 'workbook';
 }
 
 export interface ReworkStoryboardInput {
@@ -35,6 +37,7 @@ export type StoryboardTaskShot = StoryboardTaskNewShot & { readonly id: string }
 export interface StoryboardTaskChange {
   readonly shotId: string;
   readonly changes: Readonly<Partial<Omit<StoryboardTaskNewShot, 'shotNumber'>>>;
+  readonly sourceRow?: WorkbookRowLocation;
 }
 
 interface StoryboardVersion {
@@ -46,6 +49,7 @@ interface StoryboardVersion {
 interface StoryboardTaskCurrent {
   readonly id: string;
   readonly revision: number;
+  readonly sourceId: string | null;
   readonly shots: readonly ShotRow[];
 }
 
@@ -119,6 +123,14 @@ export interface StoryboardGeneratePlan
   extends StoryboardTaskPlanBase, Pick<StoryboardGeneratePromptInput, 'existingShots'> {
   readonly chunks: readonly string[];
 }
+export interface StoryboardWorkbookRow {
+  readonly shot: StoryboardTaskShot;
+  readonly sourceRow: WorkbookRowLocation;
+  readonly sourceFields: WorkbookShot['sourceFields'];
+}
+export interface StoryboardWorkbookPlan extends StoryboardTaskPlanBase {
+  readonly workbookChunks: readonly (readonly StoryboardWorkbookRow[])[];
+}
 export interface StoryboardReworkPlan extends StoryboardTaskPlanBase {
   readonly mode: ReworkStoryboardInput['mode'];
   readonly shots: readonly StoryboardTaskShot[];
@@ -147,7 +159,14 @@ export interface StoryboardExecutionResult {
   readonly storyboardSet?: StoryboardVersion;
 }
 export type StoryboardReworkResult = StoryboardAnalysisResult | StoryboardExecutionResult;
-export type StoryboardTaskOutput = StoryboardGenerationResult | StoryboardReworkResult;
+export interface StoryboardWorkbookResult {
+  readonly mode: 'workbook';
+  readonly changes: readonly StoryboardTaskChange[];
+  readonly fallbackRows: readonly (WorkbookRowLocation & { readonly reason: string })[];
+  readonly storyboardSet?: StoryboardVersion;
+}
+export type StoryboardTaskOutput =
+  StoryboardGenerationResult | StoryboardReworkResult | StoryboardWorkbookResult;
 type StoredTaskBase = Omit<TaskRow, 'action' | 'input' | 'output' | 'itemId'> & {
   readonly itemId: string;
 };
@@ -155,8 +174,8 @@ export type StoryboardTaskRow = StoredTaskBase &
   (
     | {
         readonly action: 'storyboard_generate';
-        readonly input: StoryboardGeneratePlan;
-        readonly output: StoryboardGenerationResult | null;
+        readonly input: StoryboardGeneratePlan | StoryboardWorkbookPlan;
+        readonly output: StoryboardGenerationResult | StoryboardWorkbookResult | null;
       }
     | {
         readonly action: 'storyboard_rework';

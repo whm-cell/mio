@@ -190,6 +190,9 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
         action,
         input,
         providers,
+        !('mode' in input) && input.source === 'workbook'
+          ? ports.library?.()?.readDramaImport
+          : undefined,
       );
       wake('llm');
       if (!('mode' in input) || input.mode !== 'execute') return admitted;

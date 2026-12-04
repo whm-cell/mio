@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import type { Server } from 'node:http';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { legacyVideoRouteEntries } from '../../scripts/service/legacy-video-routes.ts';
 import { readAdminConfig } from '../../src/admin/config.ts';
 import type { AdminPrincipal, AdminStoredAuthSettings } from '../../src/admin/contracts.ts';
 import { createAdminHandler, readAdminSessionCookie } from '../../src/admin/http.ts';
@@ -1034,7 +1035,7 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
     items: {
       rawModelId: string;
       videoRoute: Record<string, unknown> | null;
-      videoRouteMeta: { enabled: boolean; driver: string } | null;
+      videoRouteMeta: { enabled: boolean; driver: string; runtimeAvailable: boolean } | null;
       userVerifiedVideoCount: number;
     }[];
   };
@@ -1042,7 +1043,7 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
     adminVideoProjection.items.find((i) => i.rawModelId === 'doubao-seedream-4.5'),
   ).toMatchObject({
     videoRoute: { operation: 'video.generate', driver: 'kling-videos' },
-    videoRouteMeta: { enabled: true, driver: 'kling-videos' },
+    videoRouteMeta: { enabled: true, driver: 'kling-videos', runtimeAvailable: false },
     userVerifiedVideoCount: 0,
   });
   const userWithVideoRoute = (await (
@@ -1191,6 +1192,36 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
   expect(candidatesRes.existingCount).toBe(1); // deepseek-v4.1-flash
   expect(candidatesRes.ignoredCount).toBe(1); // doubao-seedream-4.5
   expect(candidatesRes.newCount).toBe(1); // internal-embedding-v1
+});
+
+it('reports runtime availability for each declared video route over HTTP', async () => {
+  await providerStore.importRoutes([
+    ...legacyVideoRouteEntries(['video-kling-v3', 'veo-3.1']),
+    makeChatRouteFixture('video-runtime-chat-only', 'openai'),
+  ]);
+  const response = await requestApi('/api/v1/admin/models', 'GET', undefined, adminCookie);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({
+    items: expect.arrayContaining([
+      expect.objectContaining({
+        rawModelId: 'video-kling-v3',
+        videoRouteMeta: expect.objectContaining({
+          enabled: true,
+          driver: 'kling-videos',
+          runtimeAvailable: true,
+        }),
+      }),
+      expect.objectContaining({
+        rawModelId: 'veo-3.1',
+        videoRouteMeta: expect.objectContaining({
+          enabled: true,
+          driver: 'veo-videos',
+          runtimeAvailable: false,
+        }),
+      }),
+      expect.objectContaining({ rawModelId: 'video-runtime-chat-only', videoRouteMeta: null }),
+    ]),
+  });
 });
 
 it('serves live platform defaults, preserves invalid personal defaults and clears them by usage over HTTP', async () => {

@@ -35,11 +35,13 @@ import {
 } from '../providers/contracts.ts';
 import type { Category, PlatformRouteRecord } from '../providers/contracts.ts';
 import {
+  resolveVideoRoute,
   serializeRouteInputSnapshot,
   validateModelRouteEntry,
   validateRouteImportPayload,
 } from '../providers/onelink/router.ts';
 import { AUDIO_ROUTES } from '../providers/onelink/audio.ts';
+import { videoRouteRuntimeAvailable } from '../providers/onelink/video-route.ts';
 import { VOICE_DRIVER } from '../providers/onelink/voices.ts';
 import type { ProviderService } from '../providers/service.ts';
 import { AdminError, SMS_BYPASS_CODE_PATTERN, isAuthSmsMode } from './contracts.ts';
@@ -979,6 +981,7 @@ export function createAdminService(
           const chat = chatRoutes.get(rawModelId);
           const image = imageRoutes.get(rawModelId);
           const video = videoRoutes.get(rawModelId);
+          const resolvedVideo = video && resolveVideoRoute(video);
           const voice = audioRoutes.get(rawModelId) ?? [];
           const category: Category | null =
             cat.category ??
@@ -1037,6 +1040,8 @@ export function createAdminService(
             videoRouteMeta: video
               ? {
                   enabled: video.enabled,
+                  runtimeAvailable:
+                    resolvedVideo !== undefined && videoRouteRuntimeAvailable(resolvedVideo.route),
                   declarationVersion: video.declaration_version,
                   driver: video.driver,
                   vendor: video.vendor,

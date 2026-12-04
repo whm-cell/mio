@@ -166,6 +166,8 @@
 
 成功：200 `{summary,items,platformDefaults}`。以平台模型主表 `mio_provider_catalog_models` 为权威来源，合并探测命中标记、跨用户脱敏发现/实测统计、平台路由及可见状态，不暴露普通用户账号明细或私有凭据。每个模型的 `audioRoutes` 返回语音操作的 `operation`、`route`、`enabled`、`declarationVersion`、`verifiedUserCount` 和 `updatedAt`。`status` 筛选和路由汇总包含语音操作。实测人数按 raw ID 及操作聚合本人记录。chat、image、video 核对凭据与路由声明版本以及操作、驱动，语音还核对当前成功发现版本。
 
+存在视频路由时，`videoRouteMeta.runtimeAvailable` 必为布尔值，表示该声明是否可解析且具备运行支持。模型上架状态与路由启停分别由 `policy.userVisible` 和 `videoRouteMeta.enabled` 表示。无视频路由时 `videoRouteMeta` 为 null。
+
 `platformDefaults` 固定按 chat、image、video 返回三项 `{usage,rawModelId,modelRef,displayLabel,updatedBy,updatedAt}`，不受列表筛选影响。未设置用途时除 `usage` 外均为 null。已设置时 `modelRef` 为平台模型的稳定引用，`displayLabel` 为当前可空展示名称，`updatedBy` 为写入管理员用户名，`updatedAt` 为 ISO 8601 时间。
 
 错误：400 `QUERY_INVALID`；其余见共同约定。

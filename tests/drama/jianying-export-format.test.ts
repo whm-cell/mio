@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { buildJianyingExport, putJianyingExport } from '../../src/drama/jianying-export.ts';
 import type { JianyingAsset, JianyingDraft } from '../../src/drama/jianying-export.ts';
 import { openZip } from '../../src/drama/imports/zip.ts';
-import { writeJianyingZip } from '../../src/drama/jianying-export-zip.ts';
+import { jianyingZipLayout, writeJianyingZip } from '../../src/drama/jianying-export-zip.ts';
 
 const signal = new AbortController().signal;
 const identity = { id: randomUUID(), createdAt: new Date('2026-11-30T00:00:00Z') };
@@ -240,6 +240,9 @@ describe('Jianying draft archive', () => {
     const oversize = { ...videoAsset, sizeBytes: 128 * 1024 ** 2 };
     await expect(
       buildJianyingExport(videoDraft, [oversize], objects, signal, identity),
+    ).rejects.toMatchObject({ status: 413, code: 'JIANYING_EXPORT_TOO_LARGE' });
+    await expect(
+      buildJianyingExport(videoDraft, [oversize], objects, signal, identity, 'jypack'),
     ).rejects.toMatchObject({ status: 413, code: 'JIANYING_EXPORT_TOO_LARGE' });
     const items = Array.from({ length: 180 }, (_, index) => ({
       kind: 'subtitle' as const,
@@ -508,14 +511,42 @@ describe('Jianying draft archive', () => {
     ).rejects.toMatchObject({ status: 409, message: 'JIANYING_ASSET_UNAVAILABLE' });
   });
 
-  it('rebuilds byte-identical content from the persisted export identity', async () => {
-    const build = () => buildJianyingExport(videoDraft, [videoAsset], storage(), signal, identity);
-    const first = await build();
-    const next = await build();
-    expect(next.bytes).toEqual(first.bytes);
-    expect(
-      JSON.parse(openZip(next.bytes).read('第一集/draft_content.json').toString('utf8')),
-    ).toMatchObject({ id: identity.id, create_time: identity.createdAt.getTime() * 1000 });
+  it.each(['directory', 'jypack'] as const)(
+    'rebuilds byte-identical %s content from the saved identity',
+    async (format) => {
+      const build = () =>
+        buildJianyingExport(videoDraft, [videoAsset], storage(), signal, identity, format);
+      const first = await build();
+      const next = await build();
+      expect(next.bytes).toEqual(first.bytes);
+      const archive = openZip(next.bytes);
+      const content =
+        format === 'jypack'
+          ? openZip(archive.read('第一集_剪映工程包/第一集.jypack')).read('draft_content.json')
+          : archive.read('第一集/draft_content.json');
+      expect(JSON.parse(content.toString('utf8'))).toMatchObject({
+        id: identity.id,
+        create_time: identity.createdAt.getTime() * 1000,
+      });
+    },
+  );
+
+  it('counts an embedded native ZIP and its outer headers against the same byte budget', async () => {
+    const source = Buffer.from('one asset');
+    const read = vi.fn(() => source);
+    const inner = [{ path: 'materials/source.mp4', sizeBytes: source.length, read }];
+    const files = [
+      { path: 'first.jypack', sizeBytes: jianyingZipLayout(inner, 1024).total, entries: inner },
+    ];
+    const exact = jianyingZipLayout(files, 1024).total;
+    await expect(writeJianyingZip(files, exact - 1)).rejects.toMatchObject({ status: 413 });
+    expect(read).not.toHaveBeenCalled();
+    const bytes = await writeJianyingZip(files, exact);
+    expect(bytes).toHaveLength(exact);
+    expect(openZip(openZip(bytes).read('first.jypack')).read('materials/source.mp4')).toEqual(
+      source,
+    );
+    expect(read).toHaveBeenCalledOnce();
   });
 
   it('passes the exact ZIP bytes and SHA-256 to the private archive writer', async () => {

@@ -38,7 +38,10 @@ import type { SubjectImageTaskRow, SubjectTaskRow } from './subject-contracts.ts
 import type { ShotMediaTaskRow } from './shot-media-contracts.ts';
 import type { ShotMediaEditTaskRow } from './shot-media-contracts.ts';
 import type { ShotVideoTaskRow } from './shot-video-contracts.ts';
-import { STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST } from './storyboard-task-contracts.ts';
+import {
+  STORYBOARD_REWORK_FIELD_SCOPE_VIOLATION,
+  STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST,
+} from './storyboard-task-contracts.ts';
 import type { StoryboardTaskRow } from './storyboard-task-contracts.ts';
 
 const taskViewColumns = `id,owner_id AS "ownerId",project_id AS "projectId",request_id AS "requestId",base_revision AS "baseRevision",action,item_id AS "itemId",state,model_ref AS "modelRef",template_version AS "templateVersion",output,observations,error_code AS "errorCode",settled_revision AS "settledRevision"`;
@@ -311,9 +314,10 @@ export class DramaTaskStore {
     if (
       row.action === 'storyboard_rework' &&
       row.reworkMode === 'execute' &&
-      row.errorCode === STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST
+      (row.errorCode === STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST ||
+        row.errorCode === STORYBOARD_REWORK_FIELD_SCOPE_VIOLATION)
     ) {
-      throw new DramaError(HTTP_STATUS.CONFLICT, STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST);
+      throw new DramaError(HTTP_STATUS.CONFLICT, row.errorCode);
     }
     return {
       ...taskView(row),

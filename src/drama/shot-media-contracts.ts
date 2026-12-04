@@ -1,6 +1,6 @@
 import type { AudioParameters } from '../audio/contracts.ts';
 import type { AudioJobService } from '../audio/jobs/service.ts';
-import type { AudioBusinessHistory } from '../audio/jobs/store.ts';
+import type { AudioBusinessHistory, createAudioStore } from '../audio/jobs/store.ts';
 import type { ImageRequestParameters } from '../generations/image/contracts.ts';
 import type { ImageBusinessHistory } from '../generations/image/execution.ts';
 import type { TaskRow, RevisionInput } from './script-contracts.ts';
@@ -12,6 +12,7 @@ export type DramaAudio = Pick<
   AudioJobService,
   'createBusinessAudio' | 'findBusinessAudio' | 'getBusinessAudio'
 >;
+export type VoiceReferenceAssetLookup = ReturnType<typeof createAudioStore>['voiceReferenceAssets'];
 export type ShotMediaScope = { readonly shotId: string } | { readonly episodeId: string };
 
 interface GenerationInput {
@@ -21,6 +22,7 @@ interface GenerationInput {
 }
 export interface ShotImageGenerationInput extends GenerationInput {
   readonly parameters: SubjectImageParameters;
+  readonly promptOverride?: string;
   readonly onlyWithoutFinalImage?: boolean;
 }
 export interface ShotAudioGenerationInput extends GenerationInput {
@@ -42,6 +44,7 @@ export interface ShotAudioLine {
   readonly dialogueIndex: number;
   readonly voiceRef: string;
   readonly text: string;
+  readonly speed?: number;
   readonly history: AudioBusinessHistory;
 }
 export interface ShotAudioTarget extends ShotTarget {
@@ -73,6 +76,7 @@ export interface ShotAudioLineResult extends MediaDispatch {
   readonly clipId: string | null;
   readonly assetId: string | null;
   readonly durationMs: number | null;
+  readonly speed?: number | null;
 }
 export interface ShotAudioResult {
   readonly kind: 'audio';

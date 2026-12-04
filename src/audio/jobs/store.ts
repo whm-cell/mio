@@ -151,6 +151,19 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
     assetOutbox: createAudioAssetOutbox(query, transaction),
     owned,
     request,
+    async voiceReferenceAssets(owner: string, voiceRefs: readonly string[]) {
+      if (voiceRefs.length === 0) return new Map<string, readonly string[]>();
+      const { rows } = await query<{ id: string; assets: string[] }>(
+        `SELECT v.id,array_remove(ARRAY[j.input->>'sampleAssetId',v.preview_asset_id::text],NULL) AS assets
+         FROM mio_provider_voices v JOIN mio_provider_configs p ON p.id=v.provider_id
+         LEFT JOIN mio_audio_jobs j ON j.id=v.local_clone_job_id AND j.owner_id=p.owner_id
+           AND j.kind='clone' AND j.status='ready'
+         WHERE p.owner_id=$1 AND v.id=ANY($2::uuid[]) AND v.clone_status='ready'
+           AND v.present AND v.deleted_at IS NULL`,
+        [owner, voiceRefs],
+      );
+      return new Map(rows.map(({ id, assets }) => [id, assets]));
+    },
     /** One provider snapshot spans publication, the voice/record commit and delayed media delivery. */
     async gcAssetIds(owner: string): Promise<string[]> {
       const { rows } = await query<{ asset_id: string }>(

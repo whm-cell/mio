@@ -105,6 +105,217 @@ async function status(v: Native, task: PublicTask) {
   return response.json() as Promise<PublicTask>;
 }
 
+it('uses only held owner voice samples in a full video and respects the selected audio limit', async () => {
+  const v = await nativeShotVideoFixture(f, { integrated: true });
+  try {
+    const ownerId = v.actor.userId;
+    const [cloneVoice, previewVoice, overflowVoice, foreignVoice] = await Promise.all(
+      Array.from({ length: 4 }, () => v.voice()),
+    );
+    const [manual, cloneSource, clonePreview, preview, overflow, foreign] = await Promise.all([
+      existingSpeech(ownerId, 'manual'),
+      existingSpeech(ownerId, 'clone original sample'),
+      existingSpeech(ownerId, 'clone audition'),
+      existingSpeech(ownerId, 'system audition'),
+      existingSpeech(ownerId, 'voice beyond route cap'),
+      existingSpeech(f.other.userId, 'other owner'),
+    ]);
+    const cloneId = randomUUID();
+    await f.pool.query(
+      `INSERT INTO mio_audio_jobs(id,owner_id,request_id,digest,kind,status,input,admission,output_asset_id,output_key)
+       VALUES($1,$2,$3,'voice-reference-fixture','clone','ready',$4,'{}',$5,'fixture')`,
+      [
+        cloneId,
+        ownerId,
+        randomUUID(),
+        JSON.stringify({ sampleAssetId: cloneSource }),
+        clonePreview,
+      ],
+    );
+    await f.pool.query('UPDATE mio_provider_voices SET local_clone_job_id=$2 WHERE id=$1', [
+      cloneVoice,
+      cloneId,
+    ]);
+    await f.pool.query(
+      `UPDATE mio_provider_voices v SET preview_asset_id=a.asset
+       FROM unnest($1::uuid[],$2::uuid[]) AS a(voice,asset) WHERE v.id=a.voice`,
+      [
+        [cloneVoice, previewVoice, overflowVoice, foreignVoice],
+        [clonePreview, preview, overflow, foreign],
+      ],
+    );
+    const assets = new AssetStore(f.pool);
+    await assets.applyAudioAssetEvent(randomUUID(), {
+      ownerId,
+      holders: [
+        {
+          holderType: 'provider_voice',
+          holderId: cloneVoice!,
+          assetIds: [cloneSource, clonePreview],
+        },
+        { holderType: 'provider_voice', holderId: previewVoice!, assetIds: [preview] },
+        { holderType: 'provider_voice', holderId: overflowVoice!, assetIds: [overflow] },
+      ],
+    });
+    expect(
+      (
+        await f.pool.query(
+          "SELECT holder_id,asset_id FROM mio_asset_holders WHERE owner_id=$1 AND holder_type='provider_voice'",
+          [ownerId],
+        )
+      ).rows,
+    ).toEqual(
+      expect.arrayContaining([
+        { holder_id: cloneVoice, asset_id: cloneSource },
+        { holder_id: previewVoice, asset_id: preview },
+      ]),
+    );
+    const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'pink' } })
+      .png()
+      .toBuffer();
+    const visual = await f.uploadOriginal('场景.png', 'image/png', png, v.owner);
+    const { shots } = await scene(v, async () => [
+      shotFields(1, {
+        dialogues: [
+          { speaker: '越权样本', text: '无参考。', voiceRef: foreignVoice! },
+          { speaker: '阿青', text: '我找到了。', voiceRef: cloneVoice!, speed: 1.3 },
+          { speaker: '旁白', text: '房间安静下来。', voiceRef: previewVoice! },
+          { speaker: '阿青', text: '继续前进。', voiceRef: cloneVoice! },
+          { speaker: '路人', text: '等等。', voiceRef: overflowVoice! },
+        ],
+        creationForm: {
+          ...emptyCreationForm,
+          references: [
+            { assetId: visual, mediaType: 'image' },
+            { assetId: manual, mediaType: 'audio' },
+          ],
+        },
+      }),
+    ]);
+    const shot = shots[0]!;
+    const response = await f.api(
+      shotPath(shot.id) + '/video-generations',
+      {
+        requestId: randomUUID(),
+        modelRef: v.modelRef,
+        baseRevision: shot.revision,
+        expectedCapabilitiesVersion: v.capabilitiesVersion,
+        parameters: { mode: 'full', durationSeconds: 4, generateAudio: false },
+      },
+      v.owner.cookie,
+    );
+    expect(response.status, await response.clone().text()).toBe(202);
+    const pending = (await response.json()) as PublicTask;
+    await vi.waitFor(
+      async () => {
+        await v.advance();
+        expect((await status(v, pending)).state).toBe('succeeded');
+      },
+      { timeout: 8000 },
+    );
+    const content = v.submissions[0]!.content as {
+      type: string;
+      text?: string;
+      audio_url?: { url: string };
+    }[];
+    expect(
+      content.filter(({ type }) => type === 'audio_url').map(({ audio_url }) => audio_url!.url),
+    ).toEqual([
+      expect.stringContaining(manual),
+      expect.stringContaining(cloneSource),
+      expect.stringContaining(preview),
+    ]);
+    expect(content[0]?.text).toContain('阿青（参考音频2音色，语速1.3x）：我找到了。');
+    expect(content[0]?.text).toContain('旁白（参考音频3音色）：房间安静下来。');
+    expect(content[0]?.text).toContain('阿青（参考音频2音色）：继续前进。');
+    expect(content[0]?.text).toContain('越权样本：无参考。');
+    expect(content[0]?.text).toContain('路人：等等。');
+    expect(content[0]?.text).toContain('音色素材仅参考声音特征');
+    expect(JSON.stringify(content)).not.toContain(clonePreview);
+    expect(
+      await f.pool.query(
+        'SELECT count(*)::int AS count FROM mio_audio_jobs WHERE owner_id=$1 AND kind=$2',
+        [ownerId, 'tts'],
+      ),
+    ).toMatchObject({ rows: [{ count: 0 }] });
+  } finally {
+    await v.close();
+  }
+});
+
+it('freezes frame prompt unset or explicitly empty and keeps manual image and video overrides independent', async () => {
+  const v = await nativeShotVideoFixture(f);
+  try {
+    const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'blue' } })
+      .png()
+      .toBuffer();
+    const frame = await f.uploadOriginal('首帧.png', 'image/png', png, v.owner);
+    const { episode, set, shots } = await scene(v, async () =>
+      [null, '', '自定义首帧词', '首帧动态保持独立'].map((videoFramePrompt, index) =>
+        shotFields(index + 1, {
+          videoPrompt: '普通动态词' + index,
+          creationForm: {
+            ...emptyCreationForm,
+            firstFrameAssetId: frame,
+            videoFramePrompt,
+            ...(index !== 2
+              ? { imagePromptOverride: '仅生图词', videoPromptOverride: '保存的视频总词' }
+              : {}),
+          },
+        }),
+      ),
+    );
+    const input = {
+      requestId: randomUUID(),
+      modelRef: v.modelRef,
+      expectedCapabilitiesVersion: v.capabilitiesVersion,
+      parameters: { mode: 'first_frame', durationSeconds: 4, generateAudio: false },
+    };
+    async function generate(path: string, request: object) {
+      const response = await f.api(path + '/video-generations', request, v.owner.cookie);
+      expect(response.status, await response.clone().text()).toBe(202);
+      const pending = (await response.json()) as PublicTask;
+      await vi.waitFor(
+        async () => {
+          await v.advance();
+          expect((await status(v, pending)).state).toBe('succeeded');
+        },
+        { timeout: 8000 },
+      );
+    }
+    await generate(episodePath(episode.id), { ...input, baseRevision: set.revision });
+    const actualPrompts = () =>
+      v.submissions.map(({ content }) => (content as { text: string }[])[0]!.text);
+    expect(actualPrompts()[0]).toContain('普通动态词0');
+    expect(actualPrompts()[0]).not.toContain('保存的视频总词');
+    expect(actualPrompts()[1]).not.toContain('普通动态词1');
+    expect(actualPrompts()[1]).not.toContain('保存的视频总词');
+    expect(actualPrompts()[2]).toContain('自定义首帧词');
+    expect(actualPrompts()[2]).not.toContain('普通动态词2');
+    expect(actualPrompts()[3]).toContain('首帧动态保持独立');
+    expect(actualPrompts()[3]).not.toContain('保存的视频总词');
+
+    const changed = await f.dramaStore.storyboards.findShot(f.pool, v.actor.userId, shots[3]!.id);
+    await generate(shotPath(changed.id), {
+      ...input,
+      requestId: randomUUID(),
+      baseRevision: changed.revision,
+      promptOverride: '本次的视频总词',
+    });
+    expect(actualPrompts().at(-1)).toBe('本次的视频总词');
+    const current = await f.dramaStore.storyboards.findShot(f.pool, v.actor.userId, changed.id);
+    await generate(shotPath(current.id), {
+      ...input,
+      requestId: randomUUID(),
+      baseRevision: current.revision,
+      parameters: { mode: 'text_to_video', durationSeconds: 4 },
+    });
+    expect(actualPrompts().at(-1)).toBe('保存的视频总词');
+  } finally {
+    await v.close();
+  }
+});
+
 it('compiles dialogue for text-to-video with no synthetic reference audio or private history', async () => {
   const v = await nativeShotVideoFixture(f);
   try {
@@ -213,14 +424,16 @@ it('freezes suitable references, verifies certified material before admission an
     const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'yellow' } })
       .png()
       .toBuffer();
-    const [draft, propImage, manual, matched, changedVoice, changedText] = await Promise.all([
-      f.uploadOriginal('draft.png', 'image/png', png, v.owner),
-      f.uploadOriginal('prop.png', 'image/png', png, v.owner),
-      existingSpeech(userId, 'manual reference'),
-      existingSpeech(userId, 'current line'),
-      existingSpeech(userId, 'wrong voice'),
-      existingSpeech(userId, 'wrong text'),
-    ]);
+    const [draft, propImage, manual, matched, changedVoice, changedText, oldSpeed] =
+      await Promise.all([
+        f.uploadOriginal('draft.png', 'image/png', png, v.owner),
+        f.uploadOriginal('prop.png', 'image/png', png, v.owner),
+        existingSpeech(userId, 'manual reference'),
+        existingSpeech(userId, 'current line'),
+        existingSpeech(userId, 'wrong voice'),
+        existingSpeech(userId, 'wrong text'),
+        existingSpeech(userId, 'previous speaking rate'),
+      ]);
     const line = '这段台词只供上游口型同步。';
     const { p, shots } = await scene(v, async (projectId) => {
       const roles = f.dramaStore.subjects;
@@ -283,17 +496,20 @@ it('freezes suitable references, verifies certified material before admission an
     const roleId = shot.dialogues[0]!.subjectId!;
     await f.dramaStore.storyboards.db.write(userId, async (client) => {
       await client.query(
-        `INSERT INTO mio_drama_shot_audio_clips(owner_id,project_id,shot_id,asset_id,dialogue_index,voice_ref,transcript)
-         SELECT $1,$2,$3,asset_id,line_number,voice_ref,transcript
-         FROM unnest($4::uuid[],$5::uuid[],$6::text[],$7::int[]) d(asset_id,voice_ref,transcript,line_number)`,
+        `INSERT INTO mio_drama_shot_audio_clips(owner_id,project_id,shot_id,asset_id,dialogue_index,voice_ref,transcript,speed,dialogue_speed)
+         SELECT $1,$2,$3,asset_id,line_number,voice_ref,transcript,speed,dialogue_speed
+         FROM unnest($4::uuid[],$5::uuid[],$6::text[],$7::int[],$8::float8[],$9::float8[])
+         d(asset_id,voice_ref,transcript,line_number,speed,dialogue_speed)`,
         [
           userId,
           p.id,
           shot.id,
-          [matched, matched, changedVoice, changedText],
-          [voiceRef, voiceRef, oldVoice, voiceRef],
-          [line, line, line, '以前的台词'],
-          [0, 1, 0, 0],
+          [matched, matched, changedVoice, changedText, oldSpeed],
+          [voiceRef, voiceRef, oldVoice, voiceRef, voiceRef],
+          [line, line, line, '以前的台词', line],
+          [0, 1, 0, 0, 0],
+          [1.2, 1, 1.2, 1.2, 0.8],
+          [1.2, null, 1.2, 1.2, 0.8],
         ],
       );
       await syncShotAudio(client, userId, shot);

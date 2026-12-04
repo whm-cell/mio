@@ -3,6 +3,8 @@ import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { AssetPrincipal } from '../assets/contracts.ts';
+import { IMAGE_MAX_PROMPT_CHARACTERS } from '../generations/image/routes.ts';
+import { VIDEO_MAX_PROMPT_CODEPOINTS } from '../generations/video/contracts.ts';
 import { readJsonBody, RequestBodyError } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
 import type {
@@ -858,10 +860,34 @@ const shotFields = [
 
 function readCreationForm(value: unknown): CreationForm {
   const body = object(value);
-  keys(body, ['videoFramePrompt', 'firstFrameAssetId', 'lastFrameAssetId', 'references']);
+  keys(body, [
+    'videoFramePrompt',
+    'imagePromptOverride',
+    'videoPromptOverride',
+    'firstFrameAssetId',
+    'lastFrameAssetId',
+    'references',
+  ]);
   if (!Array.isArray(body.references)) invalid();
   return {
-    videoFramePrompt: text(body.videoFramePrompt, 256 * 1024),
+    videoFramePrompt:
+      body.videoFramePrompt === null ? null : text(body.videoFramePrompt, 256 * 1024),
+    ...(body.imagePromptOverride === undefined
+      ? {}
+      : {
+          imagePromptOverride:
+            body.imagePromptOverride === null
+              ? null
+              : text(body.imagePromptOverride, IMAGE_MAX_PROMPT_CHARACTERS),
+        }),
+    ...(body.videoPromptOverride === undefined
+      ? {}
+      : {
+          videoPromptOverride:
+            body.videoPromptOverride === null
+              ? null
+              : text(body.videoPromptOverride, VIDEO_MAX_PROMPT_CODEPOINTS),
+        }),
     firstFrameAssetId: body.firstFrameAssetId === null ? null : uuid(body.firstFrameAssetId),
     lastFrameAssetId: body.lastFrameAssetId === null ? null : uuid(body.lastFrameAssetId),
     references: body.references.map((raw) => {
@@ -935,11 +961,14 @@ function readShotFields(body: Record<string, unknown>): Readonly<Partial<ShotFie
     if (!Array.isArray(body.dialogues)) invalid();
     fields.dialogues = body.dialogues.map((raw) => {
       const line = object(raw);
-      keys(line, ['speaker', 'text', 'subjectId', 'emotion', 'speed']);
+      keys(line, ['speaker', 'text', 'subjectId', 'voiceRef', 'emotion', 'speed']);
       return {
         speaker: text(line.speaker, 100, true),
         text: text(line.text, 256 * 1024, true),
         ...(line.subjectId === undefined ? {} : { subjectId: uuid(line.subjectId) }),
+        ...(line.voiceRef === undefined || line.voiceRef === null
+          ? {}
+          : { voiceRef: uuid(line.voiceRef) }),
         ...(line.emotion === undefined ? {} : { emotion: text(line.emotion, 100) }),
         ...(line.speed === undefined ? {} : { speed: speechSpeed(line.speed) }),
       };
@@ -1008,28 +1037,40 @@ function importStoryboardInput(body: Record<string, unknown>): StoryboardImportI
 }
 
 function generateStoryboardInput(body: Record<string, unknown>): GenerateStoryboardInput {
-  keys(body, ['requestId', 'baseSetRevision', 'modelRef', 'instruction']);
+  keys(body, ['requestId', 'baseSetRevision', 'modelRef', 'instruction', 'source']);
   return {
     requestId: uuid(body.requestId),
     ...(body.baseSetRevision === undefined
       ? {}
       : { baseSetRevision: revision(body.baseSetRevision) }),
     modelRef: text(body.modelRef, 512, true),
+    ...(body.source === undefined ? {} : { source: choice(body.source, ['workbook'] as const) }),
     ...(body.instruction === undefined ? {} : { instruction: text(body.instruction, 8000) }),
   };
 }
 
 function reworkStoryboardInput(body: Record<string, unknown>): ReworkStoryboardInput {
-  keys(body, ['requestId', 'baseSetRevision', 'modelRef', 'instruction', 'mode', 'targetShotIds']);
+  keys(body, [
+    'requestId',
+    'baseSetRevision',
+    'modelRef',
+    'instruction',
+    'mode',
+    'targetShotIds',
+    'analysisTaskId',
+  ]);
+  const mode = choice(body.mode, ['analyze', 'execute']);
+  if (mode !== 'execute' && body.analysisTaskId !== undefined) return invalid();
   return {
     requestId: uuid(body.requestId),
     baseSetRevision: revision(body.baseSetRevision),
     modelRef: text(body.modelRef, 512, true),
     instruction: text(body.instruction, 8000, true),
-    mode: choice(body.mode, ['analyze', 'execute']),
+    mode,
     ...(body.targetShotIds === undefined
       ? {}
       : { targetShotIds: uuidList(body.targetShotIds, Infinity, false) }),
+    ...(body.analysisTaskId === undefined ? {} : { analysisTaskId: uuid(body.analysisTaskId) }),
   };
 }
 
@@ -1058,6 +1099,7 @@ function shotImageInput(body: Record<string, unknown>, batch: boolean): ShotImag
     'baseRevision',
     'modelRef',
     'parameters',
+    'promptOverride',
     ...(batch ? ['onlyWithoutFinalImage'] : []),
   ]);
   if (body.onlyWithoutFinalImage !== undefined && typeof body.onlyWithoutFinalImage !== 'boolean')
@@ -1066,6 +1108,9 @@ function shotImageInput(body: Record<string, unknown>, batch: boolean): ShotImag
     ...revisionInput(body),
     modelRef: text(body.modelRef, 512, true),
     parameters: imageParameters(body.parameters),
+    ...(body.promptOverride === undefined
+      ? {}
+      : { promptOverride: text(body.promptOverride, IMAGE_MAX_PROMPT_CHARACTERS) }),
     ...(body.onlyWithoutFinalImage === undefined
       ? {}
       : { onlyWithoutFinalImage: body.onlyWithoutFinalImage }),
@@ -1101,6 +1146,7 @@ function shotVideoInput(body: Record<string, unknown>, batch: boolean): ShotVide
     'modelRef',
     'expectedCapabilitiesVersion',
     'parameters',
+    'promptOverride',
     ...(batch ? ['onlyWithoutFinalVideo'] : []),
   ]);
   const source = object(body.parameters);
@@ -1131,6 +1177,9 @@ function shotVideoInput(body: Record<string, unknown>, batch: boolean): ShotVide
     modelRef,
     expectedCapabilitiesVersion: text(body.expectedCapabilitiesVersion, 200, true),
     parameters,
+    ...(body.promptOverride === undefined
+      ? {}
+      : { promptOverride: text(body.promptOverride, VIDEO_MAX_PROMPT_CODEPOINTS) }),
     ...(onlyWithoutFinalVideo === undefined ? {} : { onlyWithoutFinalVideo }),
   };
 }
@@ -1357,11 +1406,12 @@ function copyComposition(body: Record<string, unknown>): CompositionCopy {
 }
 
 function jianyingExport(body: Record<string, unknown>): JianyingExportInput {
-  keys(body, ['requestId', 'compositionId', 'baseRevision']);
+  keys(body, ['requestId', 'compositionId', 'baseRevision', 'format']);
   return {
     requestId: uuid(body.requestId),
     ...(body.compositionId === undefined ? {} : { compositionId: uuid(body.compositionId) }),
     ...(body.baseRevision === undefined ? {} : { baseRevision: revision(body.baseRevision) }),
+    ...(body.format === undefined ? {} : { format: choice(body.format, ['jypack'] as const) }),
   };
 }
 
@@ -1423,6 +1473,7 @@ type Kind =
   | 'subject-history'
   | 'storyboard'
   | 'storyboard-versions'
+  | 'storyboard-version'
   | 'storyboard-generations'
   | 'storyboard-workbook'
   | 'storyboard-order'
@@ -1475,9 +1526,12 @@ function storyboardRoute(path: string): Route | undefined {
     const selected =
       suffix !== undefined && Object.hasOwn(routes, suffix) ? routes[suffix] : undefined;
     if (selected) return { ...selected, id };
-    const source = suffix?.match(/^storyboard\/versions\/([^/]+)\/restore$/)?.[1];
+    const version = suffix?.match(/^storyboard\/versions\/([^/]+)(\/restore)?$/);
+    const source = version?.[1];
     if (source && isUuidV4(source))
-      return { kind: 'storyboard-restore', id, childId: source, methods: ['POST'] };
+      return version?.[2]
+        ? { kind: 'storyboard-restore', id, childId: source, methods: ['POST'] }
+        : { kind: 'storyboard-version', id, childId: source, methods: ['GET'] };
   }
   const shot = path.match(/^\/api\/v1\/drama-shots\/([^/]+)(?:\/([^/]+)(?:\/([^/]+))?)?$/);
   if (!shot?.[1] || !isUuidV4(shot[1])) return;
@@ -1761,6 +1815,8 @@ async function dispatch(
       return service.run((store) => store.storyboards.get(ownerId, id));
     case 'storyboard-versions':
       return service.run((store) => store.storyboards.versions(ownerId, id));
+    case 'storyboard-version':
+      return service.run((store) => store.storyboards.version(ownerId, id, selected.childId!));
     case 'storyboard-generations':
       return service.submitStoryboard(actor, id, generateStoryboardInput(body));
     case 'storyboard-rework':

@@ -26,6 +26,7 @@ import type {
   ShotAudioGenerationInput,
   ShotImageGenerationInput,
   ShotMediaScope,
+  VoiceReferenceAssetLookup,
 } from './shot-media-contracts.ts';
 import type {
   GenerateStoryboardInput,
@@ -59,6 +60,7 @@ export interface DramaPorts {
   readonly images?: () => DramaImages | undefined;
   readonly subjectImageConcurrency?: () => number;
   readonly audio?: () => DramaAudio | undefined;
+  readonly voiceReferenceAssets?: () => VoiceReferenceAssetLookup | undefined;
   readonly videos?: () => DramaVideos | undefined;
   readonly media?: () => DramaMedia | undefined;
   readonly objects?: () => AssetObjectStore | undefined;
@@ -196,6 +198,9 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
         action,
         input,
         providers,
+        !('mode' in input) && input.source === 'workbook'
+          ? ports.library?.()?.readDramaImport
+          : undefined,
       );
       wake('llm');
       if (!('mode' in input) || input.mode !== 'execute') return admitted;
@@ -349,7 +354,7 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
       const videos = ports.videos?.();
       if (!videos) throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VIDEO_UNAVAILABLE');
       return runAndWake('dispatch', (current) =>
-        current.shotVideos.create(ownerId, scope, input, videos),
+        current.shotVideos.create(ownerId, scope, input, videos, ports.voiceReferenceAssets?.()),
       );
     },
     extractShotFrame(ownerId: string, shotId: string, input: ShotFrameInput) {

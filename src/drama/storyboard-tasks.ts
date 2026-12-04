@@ -1,18 +1,25 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { PoolClient } from 'pg';
+import { verifyDramaImportFile } from '../asset-library/project-files.ts';
 import type { ProviderPrincipal } from '../providers/contracts.ts';
 import { DramaError } from './contracts.ts';
 import type { ProjectRow } from './contracts.ts';
 import { assertProjectActive, checkRevision } from './database.ts';
 import type { FrozenChat } from './script-contracts.ts';
-import { planStoryboardGeneration, planStoryboardRework } from './storyboard-plan.ts';
+import { planStoryboardGeneration, planStoryboardRework, promptBudget } from './storyboard-plan.ts';
 import { checkSetRevision } from './storyboard-persistence.ts';
-import { freezeTaskShot, shotSubjectMentions } from './storyboard-spec-fields.ts';
+import { freezeTaskShot, shotSubjectMentions, subjectNames } from './storyboard-spec-fields.ts';
 import { storyboardGenerateSpec, storyboardReworkSpec } from './storyboard-spec.ts';
+import { readStoryboardWorkbookRows } from './storyboard-workbook-source.ts';
+import type { ReadStoryboardWorkbook, WorkbookSource } from './storyboard-workbook-source.ts';
+import { planWorkbookPrompts, workbookTemplateVersion } from './storyboard-workbook-spec.ts';
 import { STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST } from './storyboard-task-contracts.ts';
 import type {
+  ExistingShotParameters,
   GenerateStoryboardInput,
   ReworkStoryboardInput,
+  StoryboardAllowedFields,
+  StoryboardAnalysisResult,
   StoryboardGeneratePlan,
   StoryboardReworkPlan,
   StoryboardTaskAction,
@@ -22,6 +29,7 @@ import type {
   StoryboardTaskRow,
   StoryboardTaskSnapshot,
   StoryboardTaskSubject,
+  StoryboardWorkbookPlan,
 } from './storyboard-task-contracts.ts';
 import { freezeDramaChat, taskColumns, taskView } from './tasks.ts';
 import type { DramaProviders } from './tasks.ts';
@@ -58,32 +66,98 @@ function checkRequiredSubjects(
     throw new DramaError(HTTP_STATUS.CONFLICT, STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST);
 }
 
+function scopedFacts(
+  subjects: readonly StoryboardTaskSubject[],
+  material: string,
+  required: ReadonlySet<string>,
+  includeEpisode: boolean,
+): readonly StoryboardTaskSubject[] {
+  const source = material.normalize('NFKC').toLowerCase();
+  return subjects.map((subject) => {
+    const { id, kind, name, revision, inEpisode } = subject;
+    if (
+      required.has(id) ||
+      (includeEpisode && inEpisode) ||
+      source.includes(`@[${id}]`) ||
+      subjectNames(subject).some((alias) => source.includes(alias))
+    )
+      return subject;
+    // Keep the closed R dictionary and admission revision even when dropping unrelated facts.
+    return { id, kind, name, ...(revision === undefined ? {} : { revision }) };
+  });
+}
+
 function planTask(
   base: StoryboardTaskPlanBase,
   loaded: StoryboardTaskSnapshot,
   input: GenerateStoryboardInput | ReworkStoryboardInput,
   snapshot: FrozenChat,
+  existingShots: readonly ExistingShotParameters[] | undefined,
+  allowedFields: StoryboardAllowedFields | undefined,
 ): {
   plan: StoryboardGeneratePlan | StoryboardReworkPlan;
   requiredSubjects: ReadonlySet<string> | undefined;
 } {
+  const fits = promptBudget(snapshot);
   if ('mode' in input) {
-    const selection = targetShots(loaded.current, input);
+    const selection = targetShots(
+      loaded.current,
+      allowedFields === undefined ? input : { ...input, targetShotIds: Object.keys(allowedFields) },
+    );
     const requiredSubjects =
       input.mode === 'execute'
         ? new Set(selection.shots.flatMap((shot) => [...shotSubjectMentions(shot)]))
         : undefined;
     if (requiredSubjects !== undefined) checkRequiredSubjects(base.subjects, requiredSubjects);
-    const context = { ...base, mode: input.mode, ...selection };
+    const rich = {
+      ...base,
+      mode: input.mode,
+      ...selection,
+      ...(allowedFields === undefined
+        ? {}
+        : { analysisTaskId: input.analysisTaskId!, allowedFields }),
+    };
+    const subjects = fits(storyboardReworkSpec().buildInput({ ...rich, partial: false }))
+      ? base.subjects
+      : scopedFacts(
+          base.subjects,
+          base.instruction + '\n' + JSON.stringify(selection.shots),
+          new Set(
+            selection.shots.flatMap(({ subjectIds, dialogues }) => [
+              ...subjectIds,
+              ...dialogues.flatMap(({ subjectId }) => (subjectId === undefined ? [] : [subjectId])),
+            ]),
+          ),
+          allowedFields === undefined && input.targetShotIds === undefined,
+        );
+    const context = { ...rich, subjects };
     return {
       plan: { ...context, chunkEnds: planStoryboardRework(context, snapshot) },
       requiredSubjects,
     };
   }
+  const rich = {
+    ...base,
+    ...(existingShots === undefined ? {} : { existingShots }),
+  };
+  const text = loaded.episode.text;
+  const subjects = fits(storyboardGenerateSpec().buildInput({ ...rich, text }))
+    ? base.subjects
+    : scopedFacts(
+        base.subjects,
+        [
+          text,
+          base.instruction,
+          ...(existingShots ?? []).map(({ description }) => description),
+        ].join('\n'),
+        new Set(),
+        true,
+      );
+  const context = { ...rich, subjects };
   return {
     plan: {
-      ...base,
-      chunks: planStoryboardGeneration({ ...base, text: loaded.episode.text }, snapshot),
+      ...context,
+      chunks: planStoryboardGeneration({ ...context, text }, snapshot),
     },
     requiredSubjects: undefined,
   };
@@ -111,7 +185,7 @@ async function refsStillInProject(
   const ids =
     'shots' in output
       ? output.shots.flatMap((shot) => shot.subjectIds)
-      : output.mode === 'execute'
+      : 'changes' in output
         ? output.changes.flatMap(({ changes }) => changes.subjectIds ?? [])
         : [];
   if (!ids.length) return true;
@@ -123,8 +197,54 @@ async function refsStillInProject(
   return found.rowCount === unique.length;
 }
 
-const subjectQuery =
-  'SELECT id,kind,name FROM mio_drama_subjects WHERE owner_id=$1 AND project_id=$2 ORDER BY kind,name,id';
+const subjectScope =
+  'FROM mio_drama_subjects WHERE owner_id=$1 AND project_id=$2 ORDER BY kind,name,id';
+
+async function findStoryboardWorkbook(
+  client: PoolClient,
+  ownerId: string,
+  loaded: StoryboardTaskSnapshot,
+): Promise<WorkbookSource> {
+  const sourceId = loaded.current?.sourceId;
+  if (sourceId == null) throw new DramaError(HTTP_STATUS.CONFLICT, 'STORYBOARD_WORKBOOK_REQUIRED');
+  const {
+    rows: [source],
+  } = await client.query<WorkbookSource>(
+    `SELECT asset_id AS "assetId",episode_id AS "episodeId"
+     FROM mio_drama_script_sources WHERE owner_id=$1 AND project_id=$2 AND id=$3
+     AND kind='xlsx_import' AND (episode_id=$4 OR episode_id IS NULL)`,
+    [ownerId, loaded.project.id, sourceId, loaded.episode.id],
+  );
+  if (source === undefined)
+    throw new DramaError(HTTP_STATUS.CONFLICT, 'STORYBOARD_WORKBOOK_REQUIRED');
+  return source;
+}
+
+async function confirmedReworkFields(
+  client: PoolClient,
+  ownerId: string,
+  loaded: StoryboardTaskSnapshot,
+  input: ReworkStoryboardInput,
+): Promise<StoryboardAllowedFields> {
+  const { episode, project, current } = loaded;
+  const { rows } = await client.query<{ output: StoryboardAnalysisResult | null }>(
+    `SELECT output FROM mio_drama_tasks WHERE owner_id=$1 AND project_id=$2 AND item_id=$3 AND id=$4
+      AND action='storyboard_rework' AND state='succeeded' AND input->>'mode'='analyze'
+      AND base_revision=$5 AND input->'current'->>'id'=$6`,
+    [ownerId, project.id, episode.id, input.analysisTaskId, input.baseSetRevision, current!.id],
+  );
+  const analysis = rows[0]?.output;
+  const approved = new Map(analysis?.targets.map(({ shotId, fields }) => [shotId, fields]));
+  const selected = input.targetShotIds ?? [...approved.keys()];
+  if (
+    !analysis ||
+    analysis.needsClarification ||
+    !selected.length ||
+    selected.some((id) => !approved.has(id))
+  )
+    throw new DramaError(HTTP_STATUS.CONFLICT, 'STORYBOARD_REWORK_ANALYSIS_CONFLICT');
+  return Object.fromEntries(selected.map((id) => [id, approved.get(id)!]));
+}
 
 export class StoryboardTaskStore {
   private readonly storyboards: StoryboardTaskPersistence;
@@ -138,11 +258,13 @@ export class StoryboardTaskStore {
     action: StoryboardTaskAction,
     input: GenerateStoryboardInput | ReworkStoryboardInput,
     providers: DramaProviders,
+    readWorkbook?: ReadStoryboardWorkbook,
   ) {
     const { db } = this.storyboards;
     const ownerId = actor.userId;
     const scope = `${action}:${episodeId}`;
     const rework = 'mode' in input;
+    const workbook = !rework && input.source === 'workbook';
     const source = await db.read(async (client) => {
       const response = await db.replayed<ReturnType<typeof taskView>>(
         client,
@@ -155,7 +277,7 @@ export class StoryboardTaskStore {
       if (response !== undefined) return { response };
       const loaded = await this.storyboards.taskSnapshot(client, ownerId, episodeId, {
         readOnly: true,
-        includeShots: rework,
+        includeShots: rework || workbook,
       });
       if (loaded === null) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'EPISODE_NOT_FOUND');
       const { episode, project, current } = loaded;
@@ -163,26 +285,55 @@ export class StoryboardTaskStore {
       if (rework && current === null)
         throw new DramaError(HTTP_STATUS.CONFLICT, 'STORYBOARD_REQUIRED');
       checkSetRevision(current, input.baseSetRevision);
-      if (!rework && (episode.status === 'draft' || !episode.text.trim()))
+      const allowedFields =
+        rework && input.analysisTaskId !== undefined
+          ? await confirmedReworkFields(client, ownerId, loaded, input)
+          : undefined;
+      if (!rework && !workbook && (episode.status === 'draft' || !episode.text.trim()))
         throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_REQUIRED');
-      const { rows: subjects } = await client.query<StoryboardTaskSubject>(subjectQuery, [
-        ownerId,
-        project.id,
-      ]);
+      const workbookSource = workbook
+        ? await findStoryboardWorkbook(client, ownerId, loaded)
+        : undefined;
+      const { rows: subjects } = await client.query<StoryboardTaskSubject>(
+        `SELECT id,kind,name,revision,description,attributes,display_prompt AS "displayPrompt",
+          constraint_text AS "constraint", EXISTS (
+            SELECT 1 FROM mio_drama_episode_subjects es
+            WHERE es.episode_id=$3 AND es.subject_id=mio_drama_subjects.id
+          ) AS "inEpisode" ${subjectScope}`,
+        [ownerId, project.id, episodeId],
+      );
       const style = await db.styleSnapshot(client, ownerId, project.visualStyle);
       if (style === undefined) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STYLE_NOT_FOUND');
-      return { loaded, subjects, style };
+      const existingShots =
+        current !== null && !rework && !workbook
+          ? await this.storyboards.generationParameters(client, current.id)
+          : undefined;
+      return { loaded, subjects, style, workbookSource, existingShots, allowedFields };
     });
     if (source.response !== undefined) return source.response;
 
-    const { loaded, subjects, style } = source;
+    const { loaded, subjects, style, workbookSource, existingShots, allowedFields } = source;
     const { episode, project, current } = loaded;
+    if (workbookSource !== undefined && readWorkbook === undefined)
+      throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
+    const workbookRows =
+      workbookSource === undefined
+        ? undefined
+        : await readStoryboardWorkbookRows(
+            readWorkbook!,
+            ownerId,
+            loaded,
+            workbookSource,
+            subjects,
+          );
     const { snapshot, credential } = await freezeDramaChat(providers, actor, input.modelRef);
     const base = {
       projectRevision: project.revision,
       episodeRevision: episode.revision,
       current: current === null ? null : { id: current.id, revision: current.revision },
       context: JSON.stringify({
+        projectName: project.name,
+        episodeNumber: episode.episodeNumber,
         title: episode.title,
         summary: episode.summary,
         visualStyle: project.visualStyle,
@@ -194,11 +345,37 @@ export class StoryboardTaskStore {
       subjects,
       instruction: input.instruction ?? '',
     };
-    const { plan, requiredSubjects } = planTask(base, loaded, input, snapshot);
+    const {
+      plan,
+      requiredSubjects,
+    }: {
+      plan: StoryboardGeneratePlan | StoryboardReworkPlan | StoryboardWorkbookPlan;
+      requiredSubjects: ReadonlySet<string> | undefined;
+    } =
+      workbookRows === undefined
+        ? planTask(base, loaded, input, snapshot, existingShots, allowedFields)
+        : {
+            plan: planWorkbookPrompts(
+              {
+                ...base,
+                subjects: scopedFacts(
+                  subjects,
+                  '',
+                  new Set(workbookRows.rows.flatMap(({ shot }) => shot.subjectIds)),
+                  false,
+                ),
+              },
+              workbookRows.rows,
+              snapshot,
+            ),
+            requiredSubjects: undefined,
+          };
     const templateVersion =
-      action === 'storyboard_generate'
-        ? storyboardGenerateSpec().templateVersion
-        : storyboardReworkSpec().templateVersion;
+      workbookRows !== undefined
+        ? workbookTemplateVersion
+        : action === 'storyboard_generate'
+          ? storyboardGenerateSpec().templateVersion
+          : storyboardReworkSpec().templateVersion;
     const parameters = [
       ownerId,
       project.id,
@@ -217,6 +394,14 @@ export class StoryboardTaskStore {
       db.replay(client, ownerId, scope, input.requestId, input, async () => {
         await this.checkSource(client, ownerId, episodeId, plan, input, requiredSubjects);
         await db.checkStyleRevision(client, ownerId, project.visualStyle, style.revision);
+        if (workbookRows !== undefined)
+          await verifyDramaImportFile(
+            client,
+            ownerId,
+            project.id,
+            workbookRows.assetId,
+            workbookRows.file,
+          );
         const { rows } = await client.query<StoryboardTaskRow>(
           `INSERT INTO mio_drama_tasks(owner_id,project_id,request_id,base_revision,action,item_id,model_ref,template_version,snapshot,credential_snapshot,input)
           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING ${taskColumns}`,
@@ -264,15 +449,20 @@ export class StoryboardTaskStore {
     if (source.setId !== (plan.current?.id ?? null))
       throw new DramaError(HTTP_STATUS.CONFLICT, 'REVISION_CONFLICT');
 
-    const { rows: subjects } = await client.query<StoryboardTaskSubject>(subjectQuery, [
-      ownerId,
-      source.projectId,
-    ]);
+    const { rows: subjects } = await client.query<StoryboardTaskSubject>(
+      `SELECT id,kind,name,revision ${subjectScope}`,
+      [ownerId, source.projectId],
+    );
     if (
       subjects.length !== plan.subjects.length ||
-      subjects.some(({ id, kind, name }, index) => {
+      subjects.some(({ id, kind, name, revision }, index) => {
         const frozen = plan.subjects[index]!;
-        return id !== frozen.id || kind !== frozen.kind || name !== frozen.name;
+        return (
+          id !== frozen.id ||
+          kind !== frozen.kind ||
+          name !== frozen.name ||
+          revision !== frozen.revision
+        );
       })
     ) {
       if (requiredSubjects !== undefined) checkRequiredSubjects(subjects, requiredSubjects);
@@ -293,7 +483,9 @@ export class StoryboardTaskStore {
       let revision: number | null = null;
       let result = output;
       if (state === 'succeeded' && output !== null) {
-        const loaded = await this.storyboards.taskSnapshot(client, task.ownerId, task.itemId);
+        const loaded = await this.storyboards.taskSnapshot(client, task.ownerId, task.itemId, {
+          includeShots: 'changes' in output,
+        });
         if (!sameSource(task, loaded) || !(await refsStillInProject(client, task, output))) {
           finalState = 'conflicted';
           finalError = 'REVISION_CONFLICT';
@@ -311,7 +503,7 @@ export class StoryboardTaskStore {
           );
           result = { ...output, storyboardSet: { id, version, revision: setRevision } };
           revision = setRevision;
-        } else if (output.mode === 'execute') {
+        } else if ('changes' in output) {
           const {
             id,
             version,

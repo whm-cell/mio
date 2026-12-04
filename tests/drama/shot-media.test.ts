@@ -431,6 +431,87 @@ function audioFixture(service: ReturnType<typeof Providers.createProviderService
   return { jobs, submit, deliver };
 }
 
+it('sends the one-time image prompt, then the saved manual image prompt, then the dedicated prompt after clearing', async () => {
+  const ownerSession = await f.register();
+  const owner = ownerSession.userId;
+  const p = await project(owner);
+  const s = await storyboard(owner, p.id, [
+    fields(1, {
+      imagePrompt: '专属静帧提示',
+      creationForm: {
+        ...emptyCreationForm,
+        imagePromptOverride: '手写图像总词',
+        videoPromptOverride: '手写视频总词',
+      },
+    }),
+  ]);
+  const shotId = s.shots[0]!.id;
+  const rawModel = 'doubao-seedream-4.5';
+  const { service, actor } = await providers(owner, [rawModel]);
+  await service.importRoutes([findFixtureRoute(rawModel, 'image.generate')]);
+  const modelRef = (await service.catalog(actor, 'image')).items[0]!.modelRef;
+  const path = '/api/v1/drama-shots/' + shotId;
+  const runner = new ShotMediaRunner(s.media, () => f.images);
+  const output = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'navy' } })
+    .jpeg()
+    .toBuffer();
+  async function submit(override?: string) {
+    const shot = await s.store.findShot(f.pool, owner, shotId);
+    const response = await f.api(
+      path + '/image-generations',
+      {
+        requestId: randomUUID(),
+        baseRevision: shot.revision,
+        modelRef,
+        parameters: { n: 1 },
+        ...(override === undefined ? {} : { promptOverride: override }),
+      },
+      ownerSession.cookie,
+    );
+    expect(response.status, await response.clone().text()).toBe(202);
+    const { id } = (await response.json()) as { id: string };
+    f.imageTransport.mockResolvedValueOnce(
+      Response.json({ data: [{ b64_json: output.toString('base64') }] }),
+    );
+    await vi.waitFor(
+      async () => {
+        await round.call(runner);
+        expect(await task(id)).toMatchObject({
+          state: 'succeeded',
+          output: [{ status: 'succeeded', errorCode: null }],
+        });
+      },
+      { timeout: 7000 },
+    );
+    return JSON.parse(String(f.imageTransport.mock.calls.at(-1)![1]?.body)).prompt as string;
+  }
+  const immediate = await submit('本次图像总词');
+  expect(immediate).toContain('本次图像总词');
+  expect(immediate).not.toContain('手写图像总词');
+  expect(immediate).not.toContain('专属静帧提示');
+  const stored = await submit();
+  expect(stored).toContain('手写图像总词');
+  expect(stored).not.toContain('手写视频总词');
+  const current = await s.store.findShot(f.pool, owner, shotId);
+  const cleared = await f.api(
+    path,
+    {
+      requestId: randomUUID(),
+      baseRevision: current.revision,
+      creationForm: { ...emptyCreationForm, imagePromptOverride: null },
+    },
+    ownerSession.cookie,
+    'PATCH',
+  );
+  expect(cleared.status, await cleared.clone().text()).toBe(200);
+  expect(await cleared.json()).toMatchObject({
+    creationForm: { imagePromptOverride: null, videoPromptOverride: '手写视频总词' },
+  });
+  const dedicated = await submit();
+  expect(dedicated).toContain('专属静帧提示');
+  expect(dedicated).not.toContain('手写图像总词');
+});
+
 it('freezes TTS lines and both voices, preserves one native history per clip, and marks a deleted shot on late delivery', async () => {
   const { userId: owner } = f.other;
   const rawModel = 'drama-tts-fixture';
@@ -442,19 +523,26 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
       `INSERT INTO mio_provider_voices(provider_id,source,upstream_id,name,descriptions,seen_seq)
      SELECT p.id,'system',v.id,v.id,'[]',1 FROM mio_provider_configs p
      CROSS JOIN unnest($2::text[]) v(id) WHERE p.owner_id=$1 RETURNING id,upstream_id`,
-      [owner, ['character-voice', 'narrator-voice']],
+      [owner, ['character-voice', 'narrator-voice', 'explicit-voice']],
     )
   ).rows;
   const voices = new Map(voiceRows.map(({ id, upstream_id }) => [upstream_id, id]));
   const roleVoice = voices.get('character-voice')!,
-    narrator = voices.get('narrator-voice')!;
+    narrator = voices.get('narrator-voice')!,
+    explicit = voices.get('explicit-voice')!;
   const p = await project(owner, narrator);
   const subject = await character(owner, p.id, roleVoice);
   const s = await storyboard(owner, p.id, [
     fields(1, {
       dialogues: [
-        { speaker: '阿青', subjectId: subject.id, text: '往前走。' },
-        { speaker: '旁白', text: '已经天亮。' },
+        {
+          speaker: '阿青',
+          subjectId: subject.id,
+          text: '往前走。',
+          speed: 1.25,
+          voiceRef: explicit,
+        },
+        { speaker: '旁白', text: '已经天亮。', speed: 0.85 },
       ],
     }),
     fields(2, { dialogues: [{ speaker: '阿青', text: '再见。' }] }),
@@ -470,7 +558,7 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
     baseRevision: subject.revision,
     voiceRef: null,
   });
-  await f.dramaStore.projects.patch(owner, p.id, {
+  const cleared = await f.dramaStore.projects.patch(owner, p.id, {
     baseRevision: p.revision,
     narratorVoiceRef: null,
   });
@@ -520,16 +608,31 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
         command.text,
         command.upstreamVoiceId,
         command.parameters?.pitch,
+        command.parameters?.speed,
       ]),
     ).toEqual([
-      ['往前走。', 'character-voice', 0],
-      ['已经天亮。', 'narrator-voice', 0],
-      ['再见。', 'character-voice', 0],
+      ['往前走。', 'explicit-voice', 0, 1.25],
+      ['已经天亮。', 'narrator-voice', 0, 0.85],
+      ['再见。', 'character-voice', 0, 1],
     ]);
     const saved = (await s.store.get(owner, s.episode.id)).shots[0]!;
     expect(saved.audioClips).toMatchObject([
-      { dialogueIndex: 0, voiceRef: roleVoice, transcript: '往前走。', durationMs: 1500 },
-      { dialogueIndex: 1, voiceRef: narrator, transcript: '已经天亮。', durationMs: 1500 },
+      {
+        dialogueIndex: 0,
+        voiceRef: explicit,
+        transcript: '往前走。',
+        durationMs: 1500,
+        speed: 1.25,
+        dialogueSpeed: 1.25,
+      },
+      {
+        dialogueIndex: 1,
+        voiceRef: narrator,
+        transcript: '已经天亮。',
+        durationMs: 1500,
+        speed: 0.85,
+        dialogueSpeed: 0.85,
+      },
     ]);
     await s.media.removeAudio(owner, saved.id, saved.audioClips[0]!.id, saved.revision);
     expect(
@@ -566,6 +669,102 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
         source_deleted: true,
       },
     ]);
+    await f.dramaStore.projects.patch(owner, p.id, {
+      baseRevision: cleared.revision,
+      narratorVoiceRef: narrator,
+    });
+    const latest = await s.store.findShot(f.pool, owner, saved.id);
+    const overridden = await s.media.createAudios(
+      owner,
+      { shotId: latest.id },
+      {
+        requestId: randomUUID(),
+        baseRevision: latest.revision,
+        modelRef,
+        parameters: { speed: 1.6 },
+      },
+    );
+    await vi.waitFor(
+      async () => {
+        await deliver();
+        await round.call(runner);
+        expect((await task(overridden.id)).state).toBe('succeeded');
+      },
+      { timeout: 7000 },
+    );
+    expect(submit.mock.calls.slice(3).map(([, , command]) => command.parameters?.speed)).toEqual([
+      1.6, 1.6,
+    ]);
+    const refreshed = await s.store.findShot(f.pool, owner, saved.id);
+    const newer = await s.media.createAudios(
+      owner,
+      { shotId: saved.id },
+      {
+        requestId: randomUUID(),
+        baseRevision: refreshed.revision,
+        modelRef,
+        parameters: { speed: 1.8 },
+      },
+    );
+    await vi.waitFor(
+      async () => {
+        await deliver();
+        await round.call(runner);
+        expect((await task(newer.id)).state).toBe('succeeded');
+      },
+      { timeout: 7000 },
+    );
+    // Put the latest UUID last in lexical order to isolate task chronology from the old random order.
+    await f.pool.query(
+      `UPDATE mio_drama_shot_audio_clips SET id=CASE WHEN task_id=$1 THEN $3::uuid ELSE $4::uuid END
+       WHERE task_id IN($1,$2) AND dialogue_index=0`,
+      [
+        newer.id,
+        overridden.id,
+        'ffffffff-ffff-4fff-8fff-fffffffffff0',
+        '00000000-0000-4000-8000-000000000001',
+      ],
+    );
+    const response = await f.api(
+      `/api/v1/drama-episodes/${s.episode.id}/storyboard`,
+      undefined,
+      f.other.cookie,
+    );
+    expect(response.status).toBe(200);
+    const board = (await response.json()) as Awaited<ReturnType<StoryboardStore['get']>>;
+    const matching = board.shots[0]!.audioClips.filter(({ dialogueIndex }) => dialogueIndex === 0);
+    expect(matching).toMatchObject([
+      {
+        taskId: newer.id,
+        voiceRef: explicit,
+        transcript: '往前走。',
+        dialogueSpeed: 1.25,
+        speed: 1.8,
+      },
+      {
+        taskId: overridden.id,
+        voiceRef: explicit,
+        transcript: '往前走。',
+        dialogueSpeed: 1.25,
+        speed: 1.6,
+      },
+    ]);
+    const resolved = await f.api(
+      '/api/v1/assets/resolve',
+      {
+        dramaProjectId: p.id,
+        assetIds: matching.map(({ assetId }) => assetId),
+      },
+      f.other.cookie,
+    );
+    expect(resolved.status).toBe(200);
+    expect(await resolved.json()).toMatchObject({
+      assets: matching.map(({ assetId }) => ({
+        assetId,
+        available: true,
+        originalUrl: expect.stringContaining(assetId),
+      })),
+    });
   } finally {
     await jobs.close();
   }

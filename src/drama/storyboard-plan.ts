@@ -13,7 +13,7 @@ import type {
 
 type PromptBudgetSnapshot = Pick<FrozenChat, 'contextWindow' | 'maxOutputTokens'>;
 
-function promptBudget(snapshot: PromptBudgetSnapshot): (input: PromptInput) => boolean {
+export function promptBudget(snapshot: PromptBudgetSnapshot): (input: PromptInput) => boolean {
   const window = snapshot.contextWindow;
   if (window === undefined) {
     throw new DramaError(HTTP_STATUS.CONFLICT, 'MODEL_CONTEXT_WINDOW_REQUIRED');
@@ -78,6 +78,7 @@ export function* reworkPromptChunks(
       mode: plan.mode,
       partial: plan.chunkEnds.length > 1,
       ...(plan.outsideSelection === undefined ? {} : { outsideSelection: plan.outsideSelection }),
+      ...(plan.allowedFields === undefined ? {} : { allowedFields: plan.allowedFields }),
     };
     start = end;
   }

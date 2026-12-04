@@ -38,6 +38,7 @@ export interface ShotVideoGenerationInput {
   readonly modelRef: string;
   readonly expectedCapabilitiesVersion: string;
   readonly parameters: ShotVideoParameters;
+  readonly promptOverride?: string;
   readonly onlyWithoutFinalVideo?: boolean;
 }
 

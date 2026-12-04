@@ -2,7 +2,6 @@ import type { PoolClient } from 'pg';
 import { createId } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { VideoBusinessCreateRequest } from '../generations/video/business.ts';
-import { formatDataBlock } from '../prompts/envelope.ts';
 import { DramaError } from './contracts.ts';
 import type { ProjectRow } from './contracts.ts';
 import type { StyleSnapshot } from './database.ts';
@@ -14,19 +13,20 @@ import type {
   ShotVideoResult,
   ShotVideoTarget,
 } from './shot-video-contracts.ts';
-import type { ShotRow } from './storyboard-contracts.ts';
+import type { ShotDialogue, ShotRow } from './storyboard-contracts.ts';
 import { shotHistoryContext } from './storyboard-references.ts';
 
 type Route = Awaited<ReturnType<DramaVideos['admissionForBusiness']>>;
 type Parameters = VideoBusinessCreateRequest['parameters'];
 type Reference = NonNullable<Parameters['references']>[number];
 type SceneInputs = Pick<Parameters, 'firstFrame' | 'lastFrame' | 'references' | 'subjects'>;
-type Dialogue = {
+type Dialogue = Pick<ShotDialogue, 'speaker' | 'text' | 'emotion' | 'speed'> & {
   readonly index: number;
-  readonly speaker: string;
-  readonly text: string;
   readonly voiceRef: string | null;
 };
+type Media = 'image' | 'audio' | 'video';
+type Slot = { readonly media: Media; readonly label: string };
+const slotLabels = { image: '参考图', audio: '参考音频', video: '参考视频' } as const;
 
 interface SpeechReference {
   readonly shotId: string;
@@ -43,6 +43,7 @@ function sceneDialogues(
     const narration = dialogue.speaker === '旁白';
     const subject = narration ? undefined : speakerFor(dialogue);
     return {
+      ...dialogue,
       index,
       speaker: subject?.name ?? dialogue.speaker,
       text: dialogue.text,
@@ -100,14 +101,14 @@ function fullReferences(
 ) {
   const refs: Reference[] = [];
   const sequences = { image: 0, audio: 0, video: 0 };
-  const slots = new Map<string, string>();
-  function add(reference: Reference): string {
+  const slots = new Map<string, Slot>();
+  function add(reference: Reference): Slot {
     const material = 'materialId' in reference;
     const media = material ? 'image' : (reference.mediaType ?? 'image');
     const key = material ? `material/${reference.materialId}` : `asset/${reference.assetId}`;
     const existing = slots.get(key);
     if (existing !== undefined) return existing;
-    const slot = `${media} ${++sequences[media]}`;
+    const slot = { media, label: `${slotLabels[media]}${++sequences[media]}` };
     slots.set(key, slot);
     refs.push(reference);
     return slot;
@@ -116,26 +117,49 @@ function fullReferences(
   for (const { assetId, mediaType, role } of shot.creationForm.references) {
     const slot = add({ assetId, mediaType, role: `reference_${mediaType}` });
     if (role !== undefined && role !== `reference_${mediaType}`)
-      meanings.push(`${slot} is ${role}`);
+      meanings.push(`${slot.label}用于${role}。`);
   }
   for (const subject of subjects) {
     const { name, kind, assetId, materialId } = subject;
     if (route.certifiedImages && kind === 'character' && materialId !== null) {
-      meanings.push(`${add({ materialId })} is ${name}`);
+      meanings.push(`${add({ materialId }).label}对应${name}。`);
     } else if (assetId !== null) {
-      meanings.push(`${add({ assetId, mediaType: 'image', role: 'reference_image' })} is ${name}`);
+      meanings.push(
+        `${add({ assetId, mediaType: 'image', role: 'reference_image' }).label}对应${name}。`,
+      );
     }
   }
-  const speech = dialogues.map(({ index, speaker, text }) => {
+  const speech = new Map<number, string>();
+  for (const { index } of dialogues) {
     const audio = clips?.get(index);
-    const voice =
-      audio === undefined
-        ? ''
-        : ` (use ${add({ assetId: audio, mediaType: 'audio', role: 'reference_audio' })} for the voice)`;
-    return `${speaker}${voice}: ${text}`;
-  });
+    if (audio === undefined) continue;
+    const slot = add({ assetId: audio, mediaType: 'audio', role: 'reference_audio' });
+    if (slot.media === 'audio') speech.set(index, slot.label);
+  }
   if (refs.length === 0) referencesRequired();
   return { inputs: { references: refs }, meanings, speech };
+}
+
+function speechPrompt(dialogues: readonly Dialogue[], references?: ReadonlyMap<number, string>) {
+  if (dialogues.length === 0) return '';
+  const lines = dialogues.map(({ index, speaker, text, emotion, speed }) => {
+    const delivery = [
+      references?.get(index),
+      speed === undefined
+        ? undefined
+        : `语速${Number.isInteger(speed) ? speed.toFixed(1) : speed}x`,
+      emotion ? `情感${emotion}` : undefined,
+    ].filter((value) => value !== undefined);
+    return `${speaker}${delivery.length ? `（${delivery.join('，')}）` : ''}：${text}`;
+  });
+  const audio = [...new Set(references?.values())];
+  return [
+    '【台词与旁白】',
+    ...lines,
+    '【配音要求】',
+    ...(audio.length === 0 ? [] : [`音色贴合各句标注的${audio.join('、')}。`]),
+    '按原顺序逐句完整念出，保留停顿。人物口型与语调、情感和发声时序自然同步。旁白为画外音，画内人物不随旁白动嘴。',
+  ].join('\n');
 }
 
 function referenceSubjects(subjects: readonly MediaSubject[]) {
@@ -196,22 +220,23 @@ function requestForShot(
     });
   const meanings = full?.meanings ?? Array.from(named, (name) => `[@${name}]`);
   const providerPrompt = [
-    'Create one continuous video for the described shot. Preserve the identities, positions, lighting and composition from the supplied references and respect the first and last frame when provided.',
-    'Carry each action from its initial pose through a visible progression to its specified ending state. Keep the camera on the planned trajectory at a consistent speed and keep faces, props and space continuous. Use the scene facts to show plausible environmental movement and matching sound.',
-    'When dialogue is supplied, deliver every line verbatim in order. Match the character’s mouth movement to speech timing and emotion, keep the supplied voice reference aligned and preserve silence between lines. Narration is off screen and does not move the on-screen characters’ lips.',
-    formatDataBlock('visual_style', style.profile),
-    formatDataBlock('shot_description', mentions(shot.description)),
-    formatDataBlock('video_prompt', mentions(displayPrompt)),
-    formatDataBlock(
-      'camera',
-      [shot.framing, shot.cameraMotion, shot.angle, shot.composition, shot.lighting].join('\n'),
-    ),
-    formatDataBlock('sound', shot.ambientSound),
-    ...(meanings.length === 0 ? [] : [formatDataBlock('references', meanings.join('\n'))]),
-    ...(full === undefined || full.speech.length === 0
-      ? []
-      : [formatDataBlock('dialogues', mentions(full.speech.join('\n')))]),
-  ].join('\n');
+    '生成一段连续的分镜视频。按给定首尾帧衔接动作，保持参考中的人物、道具、站位、光影、构图和场景空间连续。',
+    '让动作从初始姿态连贯发展到结束状态。镜头沿指定轨迹行进，并呈现与环境变化相符的声音。',
+    `视觉风格：${style.profile}`,
+    shot.description && `分镜画面：${mentions(shot.description)}`,
+    displayPrompt && `动态画面：${mentions(displayPrompt)}`,
+    `用${shot.framing}，${shot.cameraMotion}，${shot.angle}，${shot.composition}。`,
+    shot.lighting && `光影：${mentions(shot.lighting)}`,
+    shot.shotGoal && `动作目标：${mentions(shot.shotGoal)}`,
+    shot.emotionalTone && `情绪：${mentions(shot.emotionalTone)}`,
+    shot.ambientSound && `环境声：${mentions(shot.ambientSound)}`,
+    shot.soundEffects.length > 0 && `动作声：${shot.soundEffects.map(mentions).join('、')}`,
+    shot.bgmMood && `配乐情绪：${mentions(shot.bgmMood)}`,
+    ...meanings,
+    mentions(speechPrompt(dialogues, full?.speech)),
+  ]
+    .filter(Boolean)
+    .join('\n');
   return {
     requestId: createId(),
     modelRef: input.modelRef,
@@ -239,11 +264,12 @@ export async function planShotVideos(
   const byId = new Map(subjects.map((subject) => [subject.id, subject]));
   const speakerFor = resolveMediaSpeaker(subjects);
   const dialogues = new Map(
-    input.parameters.mode === 'full' && route.referenceAudio
-      ? shots.map((shot) => [shot.id, sceneDialogues(shot, project, speakerFor)] as const)
-      : [],
+    shots.map((shot) => [shot.id, sceneDialogues(shot, project, speakerFor)] as const),
   );
-  const speech = await speechReferences(client, project, dialogues);
+  const speech =
+    input.parameters.mode === 'full' && route.referenceAudio
+      ? await speechReferences(client, project, dialogues)
+      : undefined;
   const targets: ShotVideoTarget[] = [];
   const results: ShotVideoResult[] = [];
   for (const shot of shots) {
@@ -258,8 +284,8 @@ export async function planShotVideos(
           byId,
           style,
           route,
-          dialogues.get(shot.id) ?? [],
-          speech.get(shot.id),
+          dialogues.get(shot.id)!,
+          speech?.get(shot.id),
         ),
       });
       results.push({ ...result, status: 'pending', errorCode: null });

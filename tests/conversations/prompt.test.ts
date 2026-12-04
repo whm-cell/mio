@@ -134,9 +134,11 @@ describe('conversation platform system prompt', () => {
       expect(drama).toContain('【剧本创作工作区】');
       expect(drama).toContain('分场、对白和旁白');
       expect(drama).toContain('区分已确认的设定与本轮创作建议');
-      expect(drama.match(/【生图与改图能力】[\s\S]*$/)?.[0]).toEqual(
-        general.match(/【生图与改图能力】[\s\S]*$/)?.[0],
-      );
+      if (capabilities.imageGeneration || capabilities.imageInspection)
+        expect(drama.match(/【生图与改图能力】[\s\S]*$/)?.[0]).toEqual(
+          general.match(/【生图与改图能力】[\s\S]*$/)?.[0],
+        );
+      else expect(drama).not.toMatch(/【生图与改图能力】|【图片素材查看能力】|【视频生成能力】/u);
     },
   );
 });

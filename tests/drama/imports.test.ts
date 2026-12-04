@@ -1,13 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { dramaFixture } from './fixture.ts';
+import { episodeDraft, episodeOutlines, queueEpisodeBodies } from './script-plan-fixture.ts';
 import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
 import { accountClosureTables } from '../../src/account-deletion/domain-schema.ts';
 import { releaseDeletedAccountHolds } from '../../src/assets/account-deletion.ts';
 import { deleteDramaAccount } from '../../src/drama/account-deletion.ts';
 import type { OperationRow, ProjectRow, WorkspaceRow } from '../../src/drama/contracts.ts';
 import type {
-  StructurePromptInput,
+  EpisodeRegeneratePlan,
+  ScriptResplitPlan,
   StructureRow,
   TaskRow,
 } from '../../src/drama/script-contracts.ts';
@@ -288,8 +290,19 @@ it('writes published structure, matched episodes and ordered versioned shots ato
   expect(structure).toMatchObject({
     publishedRevision: 2,
     publishedData: {
+      schema: 'mio.drama.structure.v1',
+      scriptDesign: { storySynopsis: '', storyBackground: '', worldSetting: '', coreConflict: '' },
+      subjects: [],
       items: [
-        { title: '相遇', text: '前镜\n小雨：到了\n\n后镜\n小雨：到了' },
+        {
+          title: '相遇',
+          text: '前镜\n小雨：到了\n\n后镜\n小雨：到了',
+          keyPlotPoints: [],
+          characters: [],
+          scenes: [],
+          props: [],
+          cliffhanger: '',
+        },
         { title: '序章', text: '小雨站在路口\n小雨：到了' },
       ],
     },
@@ -643,7 +656,7 @@ it('uses imported formal numbers in dialogue context until the draft reorders th
   const structure = await json<StructureRow>(await call(p.path + '/script/structure'));
   const [first, second] = structure.data!.items;
   const path = '/api/v1/conversations/' + conversationId;
-  async function seeNumbers(requestId: string, expected: readonly unknown[]) {
+  async function seeNumbers(requestId: string, expected: readonly string[]) {
     f.respond('已读取项目分集');
     await json(await call(path + '/messages', { requestId, text: '列出分集' }), 202);
     await expect
@@ -658,15 +671,12 @@ it('uses imported formal numbers in dialogue context until the draft reorders th
       conversationId,
       signal: new AbortController().signal,
     });
-    expect(JSON.parse(context!.snapshot.scriptSummary!).episodes).toEqual(expected);
+    expect(context!.snapshot.scriptSummary?.match(/^第\d+集：.*$/gmu)).toEqual(expected);
     const serialized = JSON.stringify(context!.snapshot);
     const wire = JSON.stringify(f.modelRequests.at(-1)!.body);
     expect(wire).toContain(JSON.stringify(serialized).slice(1, -1));
   }
-  const published = [
-    { itemId: first!.itemId, episodeNumber: 7, title: '路口', summary: '' },
-    { itemId: second!.itemId, episodeNumber: 2, title: '返程', summary: '' },
-  ];
+  const published = ['第7集：路口', '第2集：返程'];
   await seeNumbers('imported-published', published);
   await json(
     await call(p.path + '/script/reopen', { requestId: randomUUID(), baseRevision: 3 }),
@@ -684,10 +694,7 @@ it('uses imported formal numbers in dialogue context until the draft reorders th
       'PATCH',
     ),
   );
-  await seeNumbers('imported-reordered', [
-    { ...published[1], episodeNumber: 1 },
-    { ...published[0], episodeNumber: 2 },
-  ]);
+  await seeNumbers('imported-reordered', ['第1集：返程', '第2集：路口']);
 });
 
 it('reopens an imported workbook and plans through the recorded episode texts', async () => {
@@ -720,26 +727,7 @@ it('reopens an imported workbook and plans through the recorded episode texts', 
   });
   expect(f.modelRequests).toHaveLength(before);
 
-  async function submit(
-    route: string,
-    action: TaskRow['action'],
-    baseRevision: number,
-    count: number,
-  ) {
-    f.respond(
-      JSON.stringify({
-        schema: 'mio.drama.structure.v1',
-        worldbuilding: '',
-        scriptDesign: '',
-        subjects: [],
-        items: Array.from({ length: count }, (_, index) => ({
-          ref: 'E0' + (index + 1),
-          title: '重写' + (index + 1),
-          summary: '',
-          text: '重写后的正文',
-        })),
-      }),
-    );
+  async function submit<T>(route: string, action: TaskRow['action'], baseRevision: number) {
     const task = await json<TaskRow>(
       await call(path + route, { ...input, requestId: randomUUID(), baseRevision }),
       202,
@@ -751,21 +739,30 @@ it('reopens an imported workbook and plans through the recorded episode texts', 
       })
       .toBe('succeeded');
     return (
-      await f.pool.query<{ input: StructurePromptInput[] }>(
-        'SELECT input FROM mio_drama_tasks WHERE id=$1',
-        [task.id],
-      )
+      await f.pool.query<{ input: T }>('SELECT input FROM mio_drama_tasks WHERE id=$1', [task.id])
     ).rows[0]!.input;
   }
 
-  const regenerated = await submit(
+  f.respond(JSON.stringify({ ...episodeDraft(1, '重写', []), text: '重写后的正文' }));
+  const regenerated = await submit<EpisodeRegeneratePlan>(
     '/structure/items/' + second!.itemId + '/regenerate',
     'episode_regenerate',
     3,
-    1,
   );
-  expect(regenerated.map(({ text }) => text)).toEqual([second!.text]);
-  const resplit = await submit('/structure/resplit', 'script_resplit', 4, 2);
-  expect(resplit.map(({ text }) => text)).toEqual([first!.text + '\n\n重写后的正文']);
+  expect(regenerated.structure.items[regenerated.itemIndex]).toMatchObject({
+    itemId: second!.itemId,
+    text: second!.text,
+  });
+  f.respond(JSON.stringify(episodeOutlines(2, '重拆', [])));
+  queueEpisodeBodies(f.modelResponses, 2, '重拆', []);
+  const resplit = await submit<ScriptResplitPlan>('/structure/resplit', 'script_resplit', 4);
+  expect(resplit).toMatchObject({
+    text: first!.text + '\n\n重写后的正文',
+    episodeCount: null,
+    blueprint: {
+      scriptDesign: { storySynopsis: '', storyBackground: '', worldSetting: '', coreConflict: '' },
+      subjects: [],
+    },
+  });
   expect((await json<Workspace>(await call(path))).text).toBe('');
 });

@@ -169,22 +169,22 @@ describe('Excel 分镜原件', () => {
     }
   });
 
-  it('拒绝项目集号冲突和超过 10 张有效工作表', () => {
+  it('拒绝项目集号冲突和超过 200 张有效工作表', () => {
     const data = { name: '02.显式集号', rows: [storyboardHeaders, storyboardShotRow] };
     expect(() =>
       parseStoryboardWorkbook(storyboardWorkbook([data, { ...data, name: '顺序集号' }]), 'project'),
     ).toThrow(
       expect.objectContaining({ ...invalid, message: expect.stringContaining('分集编号重复') }),
     );
-    const sheets = Array.from({ length: 11 }, (_, index) => ({
+    const sheets = Array.from({ length: 201 }, (_, index) => ({
       ...data,
       name: `${index + 1}、第${index + 1}集`,
     }));
     expect(
-      parseStoryboardWorkbook(storyboardWorkbook(sheets.slice(0, 10)), 'project'),
-    ).toHaveLength(10);
+      parseStoryboardWorkbook(storyboardWorkbook(sheets.slice(0, 200)), 'project'),
+    ).toHaveLength(200);
     expect(() => parseStoryboardWorkbook(storyboardWorkbook(sheets), 'project')).toThrow(
-      expect.objectContaining({ ...invalid, message: expect.stringContaining('1 至 10 张') }),
+      expect.objectContaining({ ...invalid, message: expect.stringContaining('1 至 200 张') }),
     );
   });
 

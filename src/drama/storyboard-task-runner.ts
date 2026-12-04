@@ -4,7 +4,17 @@ import type { PromptRuntime } from '../prompts/runner.ts';
 import type { AccountCredentialSnapshot } from '../providers/contracts.ts';
 import { executeDramaPrompt } from './prompt-execution.ts';
 import { reworkPromptChunks } from './storyboard-plan.ts';
-import { storyboardGenerateSpec, storyboardReworkSpec } from './storyboard-spec.ts';
+import {
+  generationTotalsIssue,
+  reworkTotalsIssue,
+  storyboardGenerateSpec,
+  storyboardReworkSpec,
+} from './storyboard-spec.ts';
+import {
+  readStoryboardRequirements,
+  shotRequirementIssue,
+  STORYBOARD_REQUIREMENTS_UNMET,
+} from './storyboard-spec-requirements.ts';
 import { STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST } from './storyboard-task-contracts.ts';
 import type {
   StoryboardGeneratePlan,
@@ -53,12 +63,14 @@ async function runChunks<TInput, TOutput>(
     if (result.status === 'unknown') return { state: 'unknown', error: result.error };
     if (result.status === 'cancelled') return { state: 'failed', error: 'CANCELLED' };
     if (result.status === 'failed') {
-      const referenceLost = result.issues?.some(
-        (issue) => issue.code === STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST,
+      const specific = result.issues?.find(
+        ({ code }) =>
+          code === STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST ||
+          code === STORYBOARD_REQUIREMENTS_UNMET,
       );
       return {
         state: 'failed',
-        error: referenceLost ? STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST : result.error,
+        error: specific?.code ?? result.error,
       };
     }
     output.push(result.value);
@@ -70,7 +82,13 @@ function* generationPromptChunks(
   plan: StoryboardGeneratePlan,
 ): Generator<StoryboardGeneratePromptInput> {
   for (const text of plan.chunks) {
-    yield { context: plan.context, instruction: plan.instruction, subjects: plan.subjects, text };
+    yield {
+      context: plan.context,
+      instruction: plan.instruction,
+      subjects: plan.subjects,
+      text,
+      partial: plan.chunks.length > 1,
+    };
   }
 }
 
@@ -97,6 +115,7 @@ async function runPlan(
   store: DramaTaskStore,
   apiKey: string,
 ): Promise<TaskFailure | { readonly state: 'succeeded'; readonly output: StoryboardTaskOutput }> {
+  const requirements = readStoryboardRequirements(task.input.instruction);
   if (task.action === 'storyboard_generate') {
     const result = await runChunks(
       client,
@@ -104,11 +123,21 @@ async function runPlan(
       runtime,
       store,
       apiKey,
-      storyboardGenerateSpec(),
+      storyboardGenerateSpec(requirements),
       generationPromptChunks(task.input),
     );
     if (result.state !== 'succeeded') return result;
     const shots = result.output.flat().map((shot, index) => ({ ...shot, shotNumber: index + 1 }));
+    if (
+      task.input.chunks.length > 1 &&
+      (generationTotalsIssue(requirements, shots) !== undefined ||
+        shots.some(
+          (shot, index) =>
+            shotRequirementIssue(shot, requirements, ['shots', index], shot.shotNumber) !==
+            undefined,
+        ))
+    )
+      return { state: 'failed', error: STORYBOARD_REQUIREMENTS_UNMET };
     return { state: 'succeeded', output: { shots } };
   }
   const result = await runChunks(
@@ -117,13 +146,23 @@ async function runPlan(
     runtime,
     store,
     apiKey,
-    storyboardReworkSpec(),
+    storyboardReworkSpec(requirements),
     reworkPromptChunks(task.input),
   );
   if (result.state !== 'succeeded') return result;
   const output = combineRework(result.output);
-  if (output.mode === 'execute' && !output.changes.length) {
-    return { state: 'failed', error: 'STORYBOARD_REWORK_NO_CHANGES' };
+  if (output.mode === 'execute') {
+    if (
+      task.input.chunkEnds.length > 1 &&
+      reworkTotalsIssue(
+        requirements,
+        task.input.shots,
+        output.changes,
+        task.input.outsideSelection,
+      ) !== undefined
+    )
+      return { state: 'failed', error: STORYBOARD_REQUIREMENTS_UNMET };
+    if (!output.changes.length) return { state: 'failed', error: 'STORYBOARD_REWORK_NO_CHANGES' };
   }
   return { state: 'succeeded', output };
 }

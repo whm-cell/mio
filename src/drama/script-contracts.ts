@@ -1,24 +1,80 @@
 import type { ChatRuntimeSnapshot, ModelObservation } from '../providers/contracts.ts';
 import type { WorkspaceRow } from './contracts.ts';
 
+export const MAX_DRAMA_EPISODES = 200;
+
+export const MAX_STRUCTURE_BYTES = 8 * 1024 * 1024;
+export const MAX_SCRIPT_DESIGN_BYTES = 16 * 1024;
+export const MAX_EPISODE_TEXT_BYTES = 256 * 1024;
+export const MAX_STRUCTURE_SUBJECTS = 54;
+export const MAX_STRUCTURE_SUBJECT_NAME_BYTES = 300;
+export const MAX_STRUCTURE_SUBJECT_DESCRIPTION_BYTES = 16 * 1024;
+
+export interface ScriptDesign {
+  readonly storySynopsis: string;
+  readonly storyBackground: string;
+  readonly worldSetting: string;
+  readonly coreConflict: string;
+}
+
+export const emptyScriptDesign: ScriptDesign = {
+  storySynopsis: '',
+  storyBackground: '',
+  worldSetting: '',
+  coreConflict: '',
+};
+
 export interface StructureItem {
   readonly itemId: string;
   readonly title: string;
+  readonly keyPlotPoints: readonly string[];
+  readonly characters: readonly string[];
+  readonly scenes: readonly string[];
+  readonly props: readonly string[];
+  readonly cliffhanger: string;
   readonly summary: string;
   readonly text: string;
 }
+export const emptyEpisodeDetails = {
+  keyPlotPoints: [],
+  characters: [],
+  scenes: [],
+  props: [],
+  cliffhanger: '',
+} as const;
+
 export interface StructureSubject {
   readonly kind: 'character' | 'scene' | 'prop';
   readonly name: string;
+  readonly displayRole: string;
   readonly description: string;
 }
-export interface ScriptStructure {
-  readonly schema: 'mio.drama.structure.v1';
-  readonly worldbuilding: string;
-  readonly scriptDesign: string;
+export interface ScriptBlueprint {
+  readonly scriptDesign: ScriptDesign;
   readonly subjects: readonly StructureSubject[];
+}
+
+export interface ScriptStructure extends ScriptBlueprint {
+  readonly schema: 'mio.drama.structure.v1';
   readonly items: readonly StructureItem[];
 }
+export function structureFitsBudget(value: ScriptStructure): boolean {
+  return (
+    value.subjects.length <= MAX_STRUCTURE_SUBJECTS &&
+    value.items.length >= 1 &&
+    value.items.length <= MAX_DRAMA_EPISODES &&
+    Object.values(value.scriptDesign).every(
+      (field) => Buffer.byteLength(field) <= MAX_SCRIPT_DESIGN_BYTES,
+    ) &&
+    value.items.every(
+      (item) =>
+        Buffer.byteLength(item.text) <= MAX_EPISODE_TEXT_BYTES &&
+        Array.from(item.summary).length <= 3000,
+    ) &&
+    Buffer.byteLength(JSON.stringify(value)) <= MAX_STRUCTURE_BYTES
+  );
+}
+
 export interface StructureRow {
   readonly revision: number;
   readonly data: ScriptStructure | null;
@@ -58,34 +114,52 @@ export interface RestoreInput extends RevisionInput {
   readonly revisionId: string;
 }
 export type TaskAction = 'script_confirm' | 'script_resplit' | 'episode_regenerate';
-export interface StructurePromptInput {
+export interface ScriptPromptSource {
   readonly text: string;
-  readonly context: string;
+  readonly project: string;
+}
+
+type EpisodeIdentity = Pick<StructureItem, 'title' | 'itemId'>;
+export interface ScriptSplitPlan extends ScriptPromptSource {
   readonly instruction: string;
-  readonly episodeCount: number;
+  readonly episodeCount: number | null;
   readonly episodeDurationSeconds: number | null;
-  readonly partial?: boolean;
-  readonly slots: readonly { readonly id: string; readonly label: string }[];
+  readonly previousItems: readonly EpisodeIdentity[];
+}
+
+export interface ScriptResplitPlan extends ScriptSplitPlan {
+  readonly blueprint: ScriptBlueprint;
+}
+
+export interface EpisodeRegeneratePlan {
+  readonly project: string;
+  readonly structure: ScriptStructure;
+  readonly itemIndex: number;
+  readonly instruction: string;
 }
 export type FrozenChat = Omit<ChatRuntimeSnapshot, 'apiKey'>;
-export interface TaskRow {
+interface ScriptTaskRow {
   readonly id: string;
   readonly ownerId: string;
   readonly projectId: string;
   readonly requestId: string;
   readonly baseRevision: number;
-  readonly action: TaskAction;
   readonly itemId: string | null;
   readonly state: 'pending' | 'running' | 'succeeded' | 'failed' | 'conflicted' | 'unknown';
   readonly modelRef: string;
   readonly templateVersion: string;
   readonly snapshot: FrozenChat;
-  readonly input: readonly StructurePromptInput[];
   readonly output: ScriptStructure | null;
   readonly observations: readonly ModelObservation[];
   readonly errorCode: string | null;
   readonly settledRevision: number | null;
 }
+export type ScriptTaskPlan =
+  | { readonly action: 'script_confirm'; readonly input: ScriptSplitPlan }
+  | { readonly action: 'script_resplit'; readonly input: ScriptResplitPlan }
+  | { readonly action: 'episode_regenerate'; readonly input: EpisodeRegeneratePlan };
+export type TaskRow = ScriptTaskRow & ScriptTaskPlan;
+
 export interface ScriptRevision {
   readonly id: string;
   readonly revision: number;

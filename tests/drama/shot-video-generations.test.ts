@@ -5,7 +5,7 @@ import { AssetStore } from '../../src/assets/store.ts';
 import { KLING_OMNI_MODEL } from '../../src/generations/video/driver-capabilities.ts';
 import type { ShotVideoTaskRow } from '../../src/drama/shot-video-contracts.ts';
 import { syncShotAudio } from '../../src/drama/shot-media.ts';
-import { emptyCreationForm } from '../../src/drama/storyboard-contracts.ts';
+import { emptyCreationForm, shotDirectorMeta } from '../../src/drama/storyboard-contracts.ts';
 import type { ShotFields } from '../../src/drama/storyboard-contracts.ts';
 import { dramaFixture } from './fixture.ts';
 import {
@@ -56,6 +56,7 @@ async function scene(v: Native, shots: (projectId: string) => Promise<ShotFields
 
 function shotFields(shotNumber: number, fields: Partial<ShotFields> = {}): ShotFields {
   return {
+    ...shotDirectorMeta({}),
     shotNumber,
     description: '人物缓缓进入室内。',
     framing: '中景',
@@ -103,6 +104,56 @@ async function status(v: Native, task: PublicTask) {
   expect(response.status, await response.clone().text()).toBe(200);
   return response.json() as Promise<PublicTask>;
 }
+
+it('compiles dialogue for text-to-video with no synthetic reference audio or private history', async () => {
+  const v = await nativeShotVideoFixture(f);
+  try {
+    const displayPrompt = '镜头沿桌沿推进';
+    const line = '再靠近一点。';
+    const { shots } = await scene(v, async () => [
+      shotFields(1, {
+        videoPrompt: displayPrompt,
+        dialogues: [
+          { speaker: '阿青', text: line, emotion: '警觉' },
+          { speaker: '旁白', text: '外面雨还在下。' },
+        ],
+      }),
+    ]);
+    const shot = shots[0]!;
+    const response = await f.api(
+      shotPath(shot.id) + '/video-generations',
+      {
+        requestId: randomUUID(),
+        baseRevision: shot.revision,
+        modelRef: v.modelRef,
+        expectedCapabilitiesVersion: v.capabilitiesVersion,
+        parameters: { mode: 'text_to_video', durationSeconds: 4 },
+      },
+      v.owner.cookie,
+    );
+    expect(response.status, await response.clone().text()).toBe(202);
+    const admitted = (await response.json()) as PublicTask;
+    let jobId: string | null = null;
+    await vi.waitFor(async () => {
+      await v.advance();
+      const finished = await status(v, admitted);
+      expect(finished.state).toBe('succeeded');
+      jobId = finished.output[0]!.jobId;
+    });
+    expect(v.submissions).toHaveLength(1);
+    expect(v.submissions[0]).toMatchObject({
+      content: [{ type: 'text', text: expect.stringContaining(`阿青（情感警觉）：${line}`) }],
+    });
+    const compiled = JSON.stringify(v.submissions[0]);
+    expect(compiled).toContain('旁白：外面雨还在下。');
+    expect(compiled).toContain('【配音要求】');
+    expect(compiled).not.toContain('参考音频');
+    expect(compiled).not.toContain('<mio_material');
+    expect((await v.native.get(v.actor, jobId!)).effectiveParameters.prompt).toBe(displayPrompt);
+  } finally {
+    await v.close();
+  }
+});
 
 it('rejects a certified project portrait on the next shot after a real refresh corrects its type to video', async () => {
   const v = await nativeShotVideoFixture(f);
@@ -162,9 +213,10 @@ it('freezes suitable references, verifies certified material before admission an
     const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'yellow' } })
       .png()
       .toBuffer();
-    const [draft, propImage, matched, changedVoice, changedText] = await Promise.all([
+    const [draft, propImage, manual, matched, changedVoice, changedText] = await Promise.all([
       f.uploadOriginal('draft.png', 'image/png', png, v.owner),
       f.uploadOriginal('prop.png', 'image/png', png, v.owner),
+      existingSpeech(userId, 'manual reference'),
       existingSpeech(userId, 'current line'),
       existingSpeech(userId, 'wrong voice'),
       existingSpeech(userId, 'wrong text'),
@@ -206,10 +258,23 @@ it('freezes suitable references, verifies certified material before admission an
         shotFields(1, {
           description: `@[${role.id}] 提着 @[${prop.id}] 进门`,
           subjectIds: [role.id, prop.id],
-          dialogues: [{ speaker: role.name, subjectId: role.id, text: line }],
+          dialogues: [
+            {
+              speaker: role.name,
+              subjectId: role.id,
+              text: line,
+              emotion: `看见@[${prop.id}]后放松`,
+              speed: 1.2,
+            },
+            { speaker: role.name, subjectId: role.id, text: line },
+            { speaker: '旁白', text: '夜已经深了。', speed: 1 },
+          ],
           creationForm: {
             ...emptyCreationForm,
-            references: [{ assetId: draft!, mediaType: 'image', role: '场景参考' }],
+            references: [
+              { assetId: draft!, mediaType: 'image', role: '场景参考' },
+              { assetId: manual, mediaType: 'audio', role: '声音素材' },
+            ],
           },
         }),
       ];
@@ -219,14 +284,16 @@ it('freezes suitable references, verifies certified material before admission an
     await f.dramaStore.storyboards.db.write(userId, async (client) => {
       await client.query(
         `INSERT INTO mio_drama_shot_audio_clips(owner_id,project_id,shot_id,asset_id,dialogue_index,voice_ref,transcript)
-         SELECT $1,$2,$3,asset_id,0,voice_ref,transcript FROM unnest($4::uuid[],$5::uuid[],$6::text[]) d(asset_id,voice_ref,transcript)`,
+         SELECT $1,$2,$3,asset_id,line_number,voice_ref,transcript
+         FROM unnest($4::uuid[],$5::uuid[],$6::text[],$7::int[]) d(asset_id,voice_ref,transcript,line_number)`,
         [
           userId,
           p.id,
           shot.id,
-          [matched, changedVoice, changedText],
-          [voiceRef, oldVoice, voiceRef],
-          [line, line, '以前的台词'],
+          [matched, matched, changedVoice, changedText],
+          [voiceRef, voiceRef, oldVoice, voiceRef],
+          [line, line, line, '以前的台词'],
+          [0, 1, 0, 0],
         ],
       );
       await syncShotAudio(client, userId, shot);
@@ -300,6 +367,11 @@ it('freezes suitable references, verifies certified material before admission an
           role: 'reference_image',
         },
         {
+          type: 'audio_url',
+          audio_url: { url: expect.stringContaining(manual) },
+          role: 'reference_audio',
+        },
+        {
           type: 'image_url',
           image_url: { url: 'asset://' + v.supplierAssetId },
           role: 'reference_image',
@@ -316,6 +388,14 @@ it('freezes suitable references, verifies certified material before admission an
         },
       ],
     });
+    const compiled = JSON.stringify(v.submissions[0]);
+    expect(compiled).toContain('【台词与旁白】');
+    expect(compiled).toContain(`阿青（参考音频2，语速1.2x，情感看见古灯后放松）：${line}`);
+    expect(compiled).toContain(`阿青（参考音频2）：${line}`);
+    expect(compiled).toContain('旁白（语速1.0x）：夜已经深了。');
+    expect(compiled).toContain('【配音要求】');
+    expect(compiled).not.toContain('参考音频3');
+    expect(compiled).not.toContain('<mio_material');
     const job = await v.native.get(v.actor, finished.output[0]!.jobId!);
     expect(job.requestId).toBe(references.rows[0]!.request_id);
     expect(job.effectiveParameters.prompt).toBe('');
@@ -332,6 +412,7 @@ it('freezes suitable references, verifies certified material before admission an
       v.supplierAssetId,
       'asset://',
       matched!,
+      manual,
       changedVoice!,
       changedText!,
     ])

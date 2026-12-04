@@ -1,8 +1,13 @@
 import { createRefTable } from '../prompts/refs.ts';
 import { extractStrictJson } from '../prompts/contracts.ts';
-import type { ParseResult, StructuredPromptSpec } from '../prompts/contracts.ts';
+import type { ParseResult, PromptInput, StructuredPromptSpec } from '../prompts/contracts.ts';
 import { formatDataBlock } from '../prompts/envelope.ts';
-import { subjectSystem } from './prompts/subject-templates.ts';
+import {
+  characterCoverageAuditSystem,
+  subjectExtractionSystem,
+  subjectFieldsSystem,
+  subjectPromptEnrichSystem,
+} from './prompts/subject-templates.ts';
 import type { ExtractedSubject, SubjectPromptInput } from './subject-contracts.ts';
 import { compileSubjectPrompt } from './subject-compiler.ts';
 import { imagePromptWithinBudget } from '../generations/image/contracts.ts';
@@ -36,7 +41,11 @@ function refs(input: SubjectPromptInput) {
 function invalid(message: string): ParseResult<never> {
   return { ok: false, issues: [{ path: ['subjects'], code: 'SUBJECT_OUTPUT_INVALID', message }] };
 }
-function parse(raw: string, input: SubjectPromptInput): ParseResult<readonly ExtractedSubject[]> {
+function parseSubjects(
+  raw: string,
+  input: SubjectPromptInput,
+  field: 'subjects' | 'missingCharacters' = 'subjects',
+): ParseResult<readonly ExtractedSubject[]> {
   const parsed = extractStrictJson(raw);
   if (!parsed.ok) return parsed;
   const value = parsed.value;
@@ -44,20 +53,21 @@ function parse(raw: string, input: SubjectPromptInput): ParseResult<readonly Ext
     Buffer.byteLength(raw) > 512 * 1024 ||
     !record(value) ||
     Object.keys(value).length !== 1 ||
-    !Array.isArray(value.subjects) ||
-    value.subjects.length > 54 ||
-    (input.subject !== null && value.subjects.length !== 1)
+    !Array.isArray(value[field]) ||
+    value[field].length > 54 ||
+    (input.subject !== null && value[field].length !== 1)
   )
     return invalid('Expected a bounded subjects array.');
   const table = refs(input);
   const output: ExtractedSubject[] = [];
   const names = new Set<string>();
-  for (const item of value.subjects) {
+  for (const item of value[field]) {
     if (
       !record(item) ||
       Object.keys(item).length !== subjectKeys.length ||
       !subjectKeys.every((key) => key in item) ||
       (item.kind !== 'character' && item.kind !== 'scene' && item.kind !== 'prop') ||
+      (field === 'missingCharacters' && item.kind !== 'character') ||
       !text(item.name, 400) ||
       Array.from(item.name).length > 100 ||
       item.name.trim().length === 0 ||
@@ -80,33 +90,16 @@ function parse(raw: string, input: SubjectPromptInput): ParseResult<readonly Ext
       (item.kind !== input.subject.kind || item.name !== input.subject.name)
     )
       return invalid('Field extraction must preserve the subject kind/name.');
-    if (
-      item.kind === 'prop' &&
-      /背景|景别|运镜|全景|中景|近景|特写|(?:跟拍|环绕|推拉|摇移)镜头|background|camera\s+(?:shot|movement|angle|pan)|close[- ]?up|wide shot/iu.test(
-        item.displayPrompt,
-      )
-    )
-      return invalid(
-        'Prop displayPrompt must contain object facts only, with no background, shot or camera movement instructions.',
-      );
-    if (
-      !imagePromptWithinBudget(
-        compileSubjectPrompt(
-          {
-            kind: item.kind,
-            displayPrompt: item.displayPrompt,
-            artStyle: item.artStyle,
-            constraint: item.constraint,
-          },
-          input.styleProfile,
-          'three_view',
-          true,
-        ),
-      )
-    )
-      return invalid(
-        'The composed image prompt exceeds the image service budget. Shorten the three prompt segments while preserving visible facts.',
-      );
+    const displayIssue = displayPromptIssue(
+      {
+        kind: item.kind,
+        displayPrompt: item.displayPrompt,
+        artStyle: item.artStyle,
+        constraint: item.constraint,
+      },
+      input.styleProfile,
+    );
+    if (displayIssue !== null) return invalid(displayIssue);
     const name = item.name.trim();
     const key = JSON.stringify([item.kind, name]);
     if (names.has(key)) return invalid('Duplicate subject kind/name.');
@@ -133,45 +126,199 @@ function parse(raw: string, input: SubjectPromptInput): ParseResult<readonly Ext
   return { ok: true, value: output };
 }
 
+function displayPromptIssue(
+  subject: Pick<ExtractedSubject, 'kind' | 'displayPrompt' | 'artStyle' | 'constraint'>,
+  style: SubjectPromptInput['styleProfile'],
+): string | null {
+  if (
+    subject.kind === 'prop' &&
+    /背景|景别|运镜|全景|中景|近景|特写|(?:跟拍|环绕|推拉|摇移)镜头|background|camera\s+(?:shot|movement|angle|pan)|close[- ]?up|wide shot/iu.test(
+      subject.displayPrompt,
+    )
+  )
+    return 'Prop displayPrompt must contain object facts only, with no background, shot or camera movement instructions.';
+  if (!imagePromptWithinBudget(compileSubjectPrompt(subject, style, 'three_view', true)))
+    return 'The composed image prompt exceeds the image service budget. Shorten the three prompt segments while preserving visible facts.';
+  return null;
+}
+
 function subjectStyleMaterial(style: SubjectPromptInput['styleProfile']): string {
   if (typeof style === 'string') return JSON.stringify({ coreDna: style });
   const { coreDna, characterCue, sceneCue, propCue } = style;
   return JSON.stringify({ coreDna, characterCue, sceneCue, propCue });
 }
 
-export function subjectSpec(
-  action: 'subject_extract' | 'subject_fields',
-): StructuredPromptSpec<SubjectPromptInput, readonly ExtractedSubject[]> {
-  const system = subjectSystem(action);
-  const buildInput = (input: SubjectPromptInput) => ({
-    system,
-    sharedContext:
-      formatDataBlock('project', input.context) +
-      '\n' +
-      formatDataBlock('episode_refs', refs(input).dictionary) +
-      '\n' +
-      formatDataBlock('visual_style', subjectStyleMaterial(input.styleProfile)),
-    prompt:
-      `Action: ${action}\n` +
-      formatDataBlock('subject', JSON.stringify(input.subject)) +
-      '\n' +
-      formatDataBlock('script', input.text),
-  });
+function sharedSubjectContext(input: SubjectPromptInput): string {
+  return [
+    formatDataBlock('project', input.context),
+    formatDataBlock('episode_refs', refs(input).dictionary),
+    formatDataBlock('visual_style', subjectStyleMaterial(input.styleProfile)),
+  ].join('\n');
+}
+
+function calibratedSubjectSpec<TInput, TOutput>(
+  templateVersion: string,
+  buildInput: (input: TInput) => PromptInput,
+  parse: (raw: string, input: TInput) => ParseResult<TOutput>,
+): StructuredPromptSpec<TInput, TOutput> {
   return {
-    templateVersion: `drama.${action}@v1`,
+    templateVersion,
+    temperature: 0.2,
     minOutputTokens: 512,
     buildInput,
     parseAndValidate: parse,
     repair(input, raw, issues) {
       return {
-        prompt:
-          buildInput(input).prompt +
-          '\nRepair once, preserving source facts and declared refs.\n' +
-          formatDataBlock('invalid_output', raw) +
-          '\n' +
+        temperature: 0.1,
+        prompt: [
+          buildInput(input).prompt,
+          '请按本任务规则一次性修正校验错误，保留原剧本事实和已声明的引用，仅返回完整 JSON。',
+          formatDataBlock('invalid_output', raw),
           formatDataBlock('validation_issues', JSON.stringify(issues)),
+        ].join('\n'),
         parse: (text) => parse(text, input),
       };
     },
   };
 }
+
+export function subjectSpec(
+  action: 'subject_extract' | 'subject_fields',
+): StructuredPromptSpec<SubjectPromptInput, readonly ExtractedSubject[]> {
+  return calibratedSubjectSpec(
+    `drama.${action}@v1`,
+    (input) => ({
+      system:
+        action === 'subject_extract'
+          ? subjectExtractionSystem
+          : subjectFieldsSystem(input.subject!.kind),
+      sharedContext: sharedSubjectContext(input),
+      prompt: [
+        `Action: ${action}`,
+        formatDataBlock('subject', JSON.stringify(input.subject)),
+        formatDataBlock('script', input.text),
+      ].join('\n'),
+    }),
+    parseSubjects,
+  );
+}
+
+interface CoverageInput {
+  readonly source: SubjectPromptInput;
+  readonly characterNames: readonly string[];
+}
+
+export const characterCoverageAuditSpec = calibratedSubjectSpec<
+  CoverageInput,
+  readonly ExtractedSubject[]
+>(
+  'drama.subject_character_audit@v1',
+  ({ source, characterNames }) => ({
+    system: characterCoverageAuditSystem,
+    sharedContext: sharedSubjectContext(source),
+    prompt: [
+      formatDataBlock('extracted_characters', JSON.stringify(characterNames)),
+      formatDataBlock('script', source.text),
+    ].join('\n'),
+  }),
+  (raw, input) => parseSubjects(raw, input.source, 'missingCharacters'),
+);
+
+interface PromptCandidate {
+  readonly index: number;
+  readonly subject: ExtractedSubject;
+  readonly scriptExcerpt: string;
+}
+interface EnrichmentInput {
+  readonly project: Pick<SubjectPromptInput, 'context' | 'styleProfile'>;
+  readonly candidates: readonly PromptCandidate[];
+}
+
+function candidateRefs(input: EnrichmentInput) {
+  const table = createRefTable(
+    'S',
+    input.candidates.map(({ index, subject }) => ({
+      id: index,
+      label: `${index + 1}. ${subject.kind}: ${subject.name}`,
+    })),
+  );
+  if (!table.ok) throw new TypeError('Invalid frozen subject prompt candidates');
+  return table.value;
+}
+
+export function effectiveSubjectPromptLength(value: string): number {
+  return Array.from(value.replace(/[^\p{L}\p{N}]/gu, '')).length;
+}
+
+function parseEnrichedPrompts(
+  raw: string,
+  input: EnrichmentInput,
+): ParseResult<ReadonlyMap<number, string>> {
+  const parsed = extractStrictJson(raw);
+  if (!parsed.ok) return parsed;
+  const value = parsed.value;
+  if (
+    !record(value) ||
+    Object.keys(value).length !== 1 ||
+    !Array.isArray(value.items) ||
+    value.items.length !== input.candidates.length
+  )
+    return invalid('Provide exactly one enriched prompt per declared subject.');
+  const table = candidateRefs(input);
+  const candidates = new Map(input.candidates.map(({ index, subject }) => [index, subject]));
+  const output = new Map<number, string>();
+  for (const item of value.items) {
+    if (
+      !record(item) ||
+      Object.keys(item).length !== 2 ||
+      typeof item.ref !== 'string' ||
+      !text(item.displayPrompt, 2400)
+    )
+      return invalid('An enriched subject requires a reference and a displayPrompt.');
+    const reference = table.resolve(item.ref);
+    if (!reference.ok) return reference;
+    const index = reference.value;
+    const displayPrompt = item.displayPrompt.trim();
+    const length = effectiveSubjectPromptLength(displayPrompt);
+    if (output.has(index) || length < 150 || Array.from(displayPrompt).length > 600)
+      return invalid('Each declared subject must receive one 150–600 character prompt.');
+    const subject = candidates.get(index)!;
+    const issue = displayPromptIssue({ ...subject, displayPrompt }, input.project.styleProfile);
+    if (issue !== null) return invalid(issue);
+    output.set(index, displayPrompt);
+  }
+  return { ok: true, value: output };
+}
+
+export const subjectPromptEnrichSpec = calibratedSubjectSpec<
+  EnrichmentInput,
+  ReadonlyMap<number, string>
+>(
+  'drama.subject_prompt_enrich@v1',
+  (input) => {
+    const table = candidateRefs(input);
+    return {
+      system: subjectPromptEnrichSystem,
+      sharedContext: [
+        formatDataBlock('project', input.project.context),
+        formatDataBlock('visual_style', subjectStyleMaterial(input.project.styleProfile)),
+        formatDataBlock('subject_refs', table.dictionary),
+      ].join('\n'),
+      prompt: formatDataBlock(
+        'subjects',
+        JSON.stringify(
+          input.candidates.map(({ index, subject, scriptExcerpt }) => ({
+            ref: table.encode(index),
+            kind: subject.kind,
+            name: subject.name,
+            description: subject.description,
+            attributes: subject.attributes,
+            displayPrompt: subject.displayPrompt,
+            scriptExcerpt,
+          })),
+        ),
+      ),
+    };
+  },
+  parseEnrichedPrompts,
+);

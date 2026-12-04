@@ -157,6 +157,12 @@ describe.each(profiles)('stateless prompt SDK boundary (%s)', (profile) => {
       expect(f.requests).toHaveLength(2);
       expect(f.recordVerification).toHaveBeenCalledTimes(2);
       expect(f.requests.map(({ body }) => body.max_tokens)).toEqual([1024, 512]);
+      expect(f.callModel.mock.calls.map(([request]) => request.temperature)).toEqual([
+        undefined,
+        0.1,
+      ]);
+      expect(f.requests[0]!.body).not.toHaveProperty('temperature');
+      expect(f.requests[1]!.body.temperature).toBe(0.1);
       const first = f.requests[0]!.body;
       const second = f.requests[1]!.body;
       expect(second.system).toEqual(first.system);
@@ -166,6 +172,25 @@ describe.each(profiles)('stateless prompt SDK boundary (%s)', (profile) => {
       await f.runtime.close();
     },
   );
+
+  it('uses an explicit zero sampling temperature in both attempts', async () => {
+    const f = fixture(profile, (request, index) =>
+      protocolResponse(request, index === 1 ? 'bad' : validOutput),
+    );
+    const current = f.request.spec;
+    const result = await f.runtime.executeStructuredPrompt({
+      ...f.request,
+      spec: {
+        ...current,
+        temperature: 0,
+        repair: (...args) => ({ ...current.repair!(...args), temperature: 0 }),
+      },
+    });
+    expect(result.status).toBe('succeeded');
+    expect(f.callModel.mock.calls.map(([request]) => request.temperature)).toEqual([0, 0]);
+    expect(f.requests.map(({ body }) => body.temperature)).toEqual([0, 0]);
+    await f.runtime.close();
+  });
 
   it.each(['{"character":7}', '{"character":"C99"}'])(
     'fails after an invalid repair %s with no third dispatch',

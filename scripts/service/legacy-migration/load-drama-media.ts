@@ -4,6 +4,7 @@ import { compositionAssetIds } from '../../../src/drama/composition-model.ts';
 import type { DramaReference } from '../../../src/drama/references.ts';
 import { syncDramaReferences } from '../../../src/drama/references.ts';
 import { creationAssets } from '../../../src/drama/storyboard-references.ts';
+import { shotDirectorMeta } from '../../../src/drama/storyboard-contracts.ts';
 import { handoffAssetBootstrap } from '../../../src/asset-library/references.ts';
 import type { MigrationPlan } from './load-model.ts';
 
@@ -42,19 +43,21 @@ export async function insertStoryboards(client: PoolClient, project: Project, ow
     [ownerId, project.id, JSON.stringify(project.storyboardSets)],
   );
   // Historical shot labels are stored text. New storyboard authoring uses a narrower enum.
-  const shots = JSON.stringify(project.shots);
+  const shots = JSON.stringify(
+    project.shots.map((shot) => ({ ...shot, directorMeta: shotDirectorMeta(shot) })),
+  );
   await client
     .query(
       `INSERT INTO mio_drama_shots(id,owner_id,project_id,set_id,sort_order,shot_number,description,
       framing,camera_motion,angle,composition,lighting,ambient_sound,dialogues,duration_seconds,
-      image_prompt,video_prompt,creation_form,final_image_candidate_id,final_video_candidate_id,revision)
+      image_prompt,video_prompt,creation_form,director_meta,final_image_candidate_id,final_video_candidate_id,revision)
     SELECT s.id,$1,$2,s."setId",s."sortOrder",s."shotNumber",s.description,s.framing,s."cameraMotion",
       s.angle,s.composition,s.lighting,s."ambientSound",s.dialogues,s."durationSeconds",
-      s."imagePrompt",s."videoPrompt",s."creationForm",s."finalImageCandidateId",s."finalVideoCandidateId",s.revision
+      s."imagePrompt",s."videoPrompt",s."creationForm",s."directorMeta",s."finalImageCandidateId",s."finalVideoCandidateId",s.revision
     FROM jsonb_to_recordset($3::jsonb) AS s(id uuid,"setId" uuid,"episodeId" uuid,"sortOrder" integer,"shotNumber" integer,
       description text,framing text,"cameraMotion" text,angle text,composition text,lighting text,
       "ambientSound" text,dialogues jsonb,"durationSeconds" integer,"imagePrompt" text,"videoPrompt" text,
-      "creationForm" jsonb,"finalImageCandidateId" uuid,"finalVideoCandidateId" uuid,revision integer)
+      "creationForm" jsonb,"directorMeta" jsonb,"finalImageCandidateId" uuid,"finalVideoCandidateId" uuid,revision integer)
     JOIN mio_drama_storyboard_sets v ON v.owner_id=$1 AND v.project_id=$2 AND v.id=s."setId" AND v.episode_id=s."episodeId"`,
       [ownerId, project.id, shots],
     )

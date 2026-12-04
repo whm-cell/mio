@@ -1,7 +1,6 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
-import { formatDataBlock } from '../prompts/envelope.ts';
 import { DramaError } from './contracts.ts';
 import type { ProjectRow } from './contracts.ts';
 import { checkRevision } from './database.ts';
@@ -114,6 +113,8 @@ export function resolveMediaSpeaker(subjects: readonly MediaSubject[]) {
     subjectId === undefined ? spokenBy.get(speaker.toLowerCase()) : characters.get(subjectId);
 }
 
+const subjectLabels = { character: '角色', scene: '场景', prop: '道具' } as const;
+
 function imageTarget(
   shot: ShotRow,
   previousTail: string | null,
@@ -124,6 +125,7 @@ function imageTarget(
   const { creationForm } = shot;
   const references = new Map<string, string>();
   const names = new Map<string, string>();
+  let hasCharacter = false;
   function add(assetId: string | null, label: string) {
     if (assetId !== null && !references.has(assetId)) references.set(assetId, label);
   }
@@ -131,42 +133,31 @@ function imageTarget(
     const subject = subjects.get(id);
     if (subject === undefined) continue;
     names.set(id, subject.name);
-    add(subject.assetId, `final ${subject.kind} ${subject.name}`);
+    if (subject.kind === 'character') hasCharacter = true;
+    add(subject.assetId, `已定稿${subjectLabels[subject.kind]}${subject.name}`);
   }
-  add(previousTail, 'previous shot last frame');
-  add(creationForm.firstFrameAssetId, 'draft first frame');
-  add(creationForm.lastFrameAssetId, 'draft last frame');
+  add(previousTail, '上一镜尾帧');
+  add(creationForm.firstFrameAssetId, '草稿首帧');
+  add(creationForm.lastFrameAssetId, '草稿尾帧');
   for (const reference of creationForm.references) {
-    if (reference.mediaType === 'image')
-      add(reference.assetId, reference.role ?? 'draft reference');
+    if (reference.mediaType === 'image') add(reference.assetId, reference.role ?? '草稿参考图');
   }
   const expand = (text: string) =>
     text.replace(/@\[([^\]]+)\]/g, (mention, id: string) => names.get(id.toLowerCase()) ?? mention);
+  const styleNegative = hasCharacter ? style.spec?.negativePrompt : style.spec?.sceneNegativePrompt;
   const prompt = [
-    'Create one storyboard image. Follow the shot framing and preserve the identities in the supplied reference images.',
-    formatDataBlock('visual_style', style.profile),
-    ...(style.spec === undefined
-      ? []
-      : [
-          'Apply the general visual exclusions to populated shots. Only use the empty-scene exclusions when the requested view is an empty establishing shot with no people.',
-          formatDataBlock('negative_prompt', style.spec.negativePrompt),
-          formatDataBlock('scene_negative_prompt', style.spec.sceneNegativePrompt),
-        ]),
-    formatDataBlock('shot_description', expand(shot.description)),
-    formatDataBlock('image_prompt', expand(shot.imagePrompt)),
-    formatDataBlock(
-      'camera',
-      [shot.framing, shot.cameraMotion, shot.angle, shot.composition, shot.lighting].join('\n'),
-    ),
-    ...(references.size === 0
-      ? []
-      : [
-          formatDataBlock(
-            'reference_images',
-            [...references.values()].map((label, index) => `${index + 1}. ${label}`).join('\n'),
-          ),
-        ]),
-  ].join('\n');
+    '生成一张分镜画面，使用指定景别与构图，保持人物、道具和场景与参考图一致。',
+    `画面风格：${style.spec?.coreDna ?? style.profile}`,
+    shot.description && `分镜画面：${expand(shot.description)}`,
+    shot.imagePrompt && `画面定格：${expand(shot.imagePrompt)}`,
+    `用${shot.framing}，${shot.cameraMotion}，${shot.angle}，${shot.composition}。`,
+    shot.lighting && `光影：${expand(shot.lighting)}`,
+    shot.emotionalTone && `情绪：${expand(shot.emotionalTone)}`,
+    ...[...references.values()].map((label, index) => `参考图${index + 1}用于${label}。`),
+    styleNegative && `负向规避：${styleNegative}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
   return {
     kind: 'image',
     shotId: shot.id,

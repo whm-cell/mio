@@ -4,6 +4,7 @@ import type { ScriptInput, WorkspaceRow } from './contracts.ts';
 import { workspaceColumns } from './database.ts';
 import { scriptSourcesQuery } from './script-sources.ts';
 import type { ScriptSource } from './script-sources.ts';
+import { MAX_DRAMA_EPISODES } from './script-contracts.ts';
 import type {
   RevisionInput,
   RestoreInput,
@@ -113,10 +114,21 @@ export class ScriptStore {
             if (index === -1)
               throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STRUCTURE_ITEM_NOT_FOUND');
             if (operation.op === 'remove') items.splice(index, 1);
-            else items[index] = { ...items[index]!, ...operation.changes };
+            else {
+              const { changes } = operation;
+              const prior = items[index]!;
+              items[index] = {
+                ...prior,
+                ...(changes.keyPlotPoints === undefined ||
+                prior.summary !== prior.keyPlotPoints.join('、')
+                  ? {}
+                  : { summary: changes.keyPlotPoints.join('、') }),
+                ...changes,
+              };
+            }
           }
         }
-        if (items.length < 1 || items.length > 10)
+        if (items.length < 1 || items.length > MAX_DRAMA_EPISODES)
           throw new DramaError(HTTP_STATUS.CONFLICT, 'STRUCTURE_EPISODE_LIMIT');
         const structure = { ...current.data, items };
         if (!structureFitsBudget(structure))

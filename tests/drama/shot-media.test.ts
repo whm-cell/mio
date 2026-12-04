@@ -11,10 +11,12 @@ import type { ModelTransport } from '../../src/integrations/onelink/models.ts';
 import * as Providers from '../../src/providers/service.ts';
 import { ShotMediaRunner } from '../../src/drama/shot-media-runner.ts';
 import { ShotMediaStore } from '../../src/drama/shot-media.ts';
+import { planShotImages } from '../../src/drama/shot-media-plan.ts';
 import type { ShotMediaTaskRow } from '../../src/drama/shot-media-contracts.ts';
 import { StoryboardStore } from '../../src/drama/storyboard-store.ts';
 import { StoryboardEditor } from '../../src/drama/storyboard-editor.ts';
-import { emptyCreationForm } from '../../src/drama/storyboard-contracts.ts';
+import { resolveVisualStyleSpec } from '../../src/drama/visual-style-catalog.ts';
+import { emptyCreationForm, shotDirectorMeta } from '../../src/drama/storyboard-contracts.ts';
 import type { ShotFields } from '../../src/drama/storyboard-contracts.ts';
 import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
 import { makeAudioRouteFixture } from '../providers/fixtures/onelink-audio-route.ts';
@@ -32,6 +34,7 @@ afterAll(async () => f?.close());
 
 function fields(shotNumber: number, overrides: Partial<ShotFields> = {}): ShotFields {
   return {
+    ...shotDirectorMeta({}),
     shotNumber,
     description: `画面 ${shotNumber}`,
     framing: '中景',
@@ -50,7 +53,11 @@ function fields(shotNumber: number, overrides: Partial<ShotFields> = {}): ShotFi
   };
 }
 
-async function project(owner: string, narratorVoiceRef: string | null = null) {
+async function project(
+  owner: string,
+  narratorVoiceRef: string | null = null,
+  visualStyle = 'PRIVATE_FROZEN_STYLE',
+) {
   return f.dramaStore.projects.create(owner, {
     requestId: randomUUID(),
     name: '镜头媒体',
@@ -59,7 +66,7 @@ async function project(owner: string, narratorVoiceRef: string | null = null) {
     narratorVoiceRef,
     aspectRatio: '16:9',
     creationMode: 'dialogue',
-    visualStyle: 'PRIVATE_FROZEN_STYLE',
+    visualStyle,
     language: 'zh',
     notes: '',
   });
@@ -121,6 +128,52 @@ async function providers(owner: string, modelIds: string[]) {
   await service.discover(actor);
   return { service, actor };
 }
+
+it('freezes distinct catalog negatives at the end of character and empty shot prompts', async () => {
+  const owner = f.owner.userId;
+  const style = resolveVisualStyleSpec('xianxia-3d')!;
+  const p = await project(owner, null, style.id);
+  const person = await character(owner, p.id);
+  const landscape = await f.dramaStore.subjects.create(owner, p.id, {
+    requestId: randomUUID(),
+    name: '山门',
+    kind: 'scene',
+    description: '',
+    attributes: {},
+    displayPrompt: '',
+    generationMode: 'single',
+    voiceRef: null,
+    materialId: null,
+  });
+  const s = await storyboard(owner, p.id, [
+    fields(1, { subjectIds: [landscape.id, person.id] }),
+    fields(2, { subjectIds: [landscape.id] }),
+  ]);
+  const targets = await s.store.db.read(async (client) =>
+    planShotImages(
+      client,
+      p,
+      s.shots,
+      null,
+      {
+        requestId: randomUUID(),
+        baseRevision: s.set.revision,
+        modelRef: 'fixture-model',
+        parameters: { n: 1 },
+        onlyWithoutFinalImage: false,
+      },
+      await s.store.db.style(client, owner, p.visualStyle),
+    ),
+  );
+  const prompts = targets.map(({ parameters }) => parameters.prompt);
+  expect(prompts).toHaveLength(2);
+  const [characterPrompt, scenePrompt] = prompts;
+  expect(characterPrompt?.endsWith(`负向规避：${style.negativePrompt}`)).toBe(true);
+  expect(characterPrompt).not.toContain(style.sceneNegativePrompt);
+  expect(scenePrompt?.endsWith(`负向规避：${style.sceneNegativePrompt}`)).toBe(true);
+  expect(scenePrompt).not.toContain(style.negativePrompt);
+  for (const prompt of prompts) expect(prompt).not.toContain('<mio_material');
+});
 
 it('uses frozen subject, preceding tail and ordered draft images in a batch, and only exposes the saved display prompt', async () => {
   const owner = f.owner.userId;
@@ -211,6 +264,7 @@ it('uses frozen subject, preceding tail and ordered draft images in a batch, and
   const providerBody = JSON.parse(String(f.imageTransport.mock.calls.at(-1)![1]?.body));
   expect(providerBody.prompt).toContain('PRIVATE_FROZEN_STYLE');
   expect(providerBody.prompt).toContain('阿青 走进房间');
+  expect(providerBody.prompt).not.toContain('负向规避：');
   expect(providerBody.image).toHaveLength(3);
   const frozenJob = (
     await f.pool.query('SELECT command FROM mio_image_jobs WHERE owner_id=$1', [owner])

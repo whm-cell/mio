@@ -63,7 +63,7 @@ erDiagram
 
 - **项目（`PROJECT`）**：名称、描述、封面 `assetId`、画幅（`16:9 | 9:16 | 1:1`）、视觉风格（预设键值、`custom:<styleId>` 或自由风格词）、创作模式（`dialogue | narration`）、默认旁白音色 `narratorVoiceRef`（可空）、语言、备注、`revision`、状态（`active | archived`）。自定义风格 `/api/v1/visual-styles` 为用户级独立表。
 - **剧本工作区（`SCRIPT_WORKSPACE`）**：阶段为 `draft | dialogue | structured | published`；含当前正文、绑定 `conversationId`、草稿 `revision`。**剧本修订（`SCRIPT_REVISION`）**不可变，`source` 区分 `manual | upload | xlsx_import | dialogue | confirm | publish | episode_snapshot | migration`。**剧本源文件（`SCRIPT_SOURCE`）**引用上传的 `.txt/.md/.docx/.pdf/.xlsx` `assetId` 与解析摘要。
-- **结构化草稿（`STRUCTURE`）**：以 `mio.drama.structure.v1` 表达整体设定、剧本设计、主体提纲与分集条目（带稳定 `itemId`）；草稿与已发布快照各自维护 `revision`。
+- **结构化草稿（`STRUCTURE`）**：以 `mio.drama.structure.v1` 表达四项剧本设计、主体提纲与分集条目（带稳定 `itemId`）；草稿与已发布快照各自维护 `revision`。
 - **分集（`EPISODE`）**：集号、标题、摘要、单集正文、可选结构条目 `itemId`、状态（`draft → scripted → extracted → storyboarded → editing → edited`，单向推进；仅专用接口可进入 `editing`）与 `revision`。
 - **主体（`SUBJECT`）**：项目级，类型为 `character | scene | prop`。包含名称、描述、结构化属性、用户可编辑外观事实 `displayPrompt`、服务端保留的隐藏 `artStyle` 与 `constraint`、生成配置（含 `generationMode: 'single' | 'three_view'`）；角色专属可空 `voiceRef` 与 Seedance 认证 `materialId`。分集出现关系唯一由 `EPISODE_SUBJECT` 表达。
 - **分镜集与镜头（`STORYBOARD_SET` / `SHOT`）**：`STORYBOARD_SET.episode_id` 严格非空，每集唯一当前版本，重拆或导入生成新版本并保留旧版本可恢复。`SHOT` 包含镜号、排序、画面描述、五字段闭集参数（景别 `全景|中景|近景|特写`、运镜 11 项、视角 10 项、构图 9 项、整数时长 `4..15` 秒）、光影、声场描述（环境音/音效/配乐情绪）、结构化对白段落 `dialogues`、图文提示词与 `@[Ref]` 主体提及列表，以及创作面板草稿快照 `creationForm`（独立的 `videoFramePrompt` 与首尾帧/参考槽非主体 `assetId`）。
@@ -85,12 +85,12 @@ erDiagram
 
 **结构化文本任务（复用提示词底座 P1–P2）**：剧本确认、重新分集、单集重写、主体提取、主体字段梳理、智能分镜、分集跨镜自然语言改写共用同一套确定性流水线：
 
-1. **受理与出站前确定性分块**：短事务核对 `baseRevision`，冻结输入快照、`modelRef`、`ChatRuntimeSnapshot` 与 `templateVersion`（`<domain>.<action>@v<N>`），写入 `DRAMA_TASK` 返回任务 ID。超长剧本在**出站前**通过提示词底座 `estimateTokens` 确定性判定是否按集/按场切块执行——**严禁先整集盲跑失败后再 `catch` 降级分片重跑，严禁暗中替换用户选定的 `modelRef`**。
+1. **受理与出站前确定性分块**：短事务核对 `baseRevision`，冻结输入快照、`modelRef`、`ChatRuntimeSnapshot` 与 `templateVersion`（`<domain>.<action>@v<N>`），写入 `DRAMA_TASK` 返回任务 ID。主体和分镜等可分块任务在出站前通过提示词底座 `estimateTokens` 判定输入分块。剧本任务按蓝图、大纲及逐集正文组织出站，完整原稿放入冻结上下文——**严禁先整集盲跑失败后再 `catch` 降级分片重跑，严禁暗中替换用户选定的 `modelRef`**。
 2. **组装与调用**：使用 `{ system, sharedContext?, prompt }` 与 `formatDataBlock` 隔离不可信剧本/指令，实体引用编码为提示词底座 `RefTable` 短代号（分镜正文提及在漫剧层基于 `RefTable` 编码为 `@[Ref]`）；经无会话 `executeStructuredPrompt` 单次出站（`maxRetries: 0`，默认关闭 `reasoningEffort`，无条件剥离 `thinking` 块，核对 `minOutputTokens`）。
 3. **严格校验与唯一 1 次修复**：输出必须通过领域 Schema、五字段闭集枚举、`RefTable` 实体还原及漫剧层 `@[Ref]` 必留提及核验（**严禁后端对缺失/非法枚举静默填充 `?? '中景'` 等默认值**）；首轮 `stop` 校验失败最多触发 1 次修复调用，仍失败则置 `failed`，出站未明置 `unknown`（绝不重发）。
 4. **乐观锁结算**：短事务核对受理时的 `baseRevision`，一致则落盘新版本，已变化则标为 `conflicted` 并保留结果不覆盖用户新编辑。
 
-**剧本对话（复用已验收对话服务）**：每个项目工作区绑定一个 `purpose: 'drama-script'` 会话，消息、SSE 流、主动中断与取消直接走[对话 API](../../apis/conversations.md)。漫剧将项目的 `visualStyle`、`creationMode`、`aspectRatio`、分集大纲及主体/场景设定确定性编码进 [project-context.ts](../../../src/conversations/project-context.ts) 规定的 `scriptSummary`、`worldbuilding`、`characters` 三个白名单键中（由对话服务统一执行 JSON 序列化并限制在 `64 KiB` 内），只有用户显式调用采纳接口时才写入新剧本修订。后台多任务调度的通道隔离与事件唤醒优化按[漫剧调度三通道隔离与事件唤醒降频](changes/drama-scheduler-lane-isolation/change.md)（见[变更索引](changes/index.md)）推进。
+**剧本对话（复用已验收对话服务）**：每个项目工作区绑定一个 `purpose: 'drama-script'` 会话，消息、SSE 流、主动中断与取消直接走[对话 API](../../apis/conversations.md)。漫剧将项目的 `visualStyle`、`creationMode`、`aspectRatio`、分集大纲及主体/场景设定以中文纯文本写入 [project-context.ts](../../../src/conversations/project-context.ts) 规定的 `scriptSummary`、`worldbuilding`、`characters` 三个白名单键中（由对话服务统一执行 JSON 序列化并限制在 `64 KiB` 内），只有用户显式调用采纳接口时才写入新剧本修订。后台多任务调度的通道隔离与事件唤醒优化按[漫剧调度三通道隔离与事件唤醒降频](changes/drama-scheduler-lane-isolation/change.md)（见[变更索引](changes/index.md)）推进。
 
 会话锁、任务结算及轮询与读取的后续维护见[漫剧 Wave 1 稳定性加固](changes/drama-p1-stabilization/change.md)。
 
@@ -122,11 +122,13 @@ erDiagram
 
 **结果与非目标**：整稿编辑与文档上传（`.txt/.md/.docx/.pdf`）、**项目级多集 Excel 分镜模板导入与原文件下载**、`drama-script` 多轮对话与显式采纳、剧本确认解构、结构增删改排、AI 重新分集与单集重写、发布为正式分集、回到对话、不可变历史修订恢复。
 
+[剧本结构与三阶段编排](changes/drama-script-structure-parity/change.md)记录本次结构、任务和对话能力的变更。
+
 **C0**
 
 - 文档导入接收 UTF-8 `.txt/.md`、从 `word/document.xml` 提取正文的 `.docx` 和带可提取文本的未加密 `.pdf`。空正文、损坏、加密或无文本层的扫描件返回 `400 IMPORT_INVALID`。读取本人已确认的私有直传原件并核对对象版本和长度，解析使用确定性文件内容。[导入原件与结果](../../apis/drama.md#d2b-导入原件与结果)
-- JSON 请求体最多 2 MiB，文件另走私有直传，导入原件最多 16 MiB，累计解压或解码限额为 32 MiB。剧本正文最多 256 KiB UTF-8，结构整体最多 1 MiB，覆盖旧库约 170 KB 正文与 670 KB 草稿。超出相应字节限额返回 `413`。[正文与结构预算](../../apis/drama.md#d2-结构任务与修订约定)
-- 正式 `.xlsx` 模板首行依次为「分镜号、画面描述、景别、运镜、拍摄角度、构图、光影、环境音、台词分配、分镜时长」。按工作簿顺序读取 1–10 张有镜头的表，空白或仅有正确表头的表跳过，缺集号依有效表顺序编号。镜号在表内唯一，镜头保存行序，台词逐行填「角色：台词」，时长接收 4–15 的整数或相应 `s`、`秒` 文本。公式读取已保存结果。重复集号、错误表头、模板占位或非法字段返回 `400`。历史运镜 `固定镜头` 仅 Excel 导入归一为 `固定机位`。[项目级分镜模板导入](../../apis/drama.md#post-apiv1drama-projectsidstoryboard-imports)
+- JSON 请求体最多 2 MiB，文件另走私有直传，导入原件最多 16 MiB，累计解压或解码限额为 32 MiB。剧本正文最多 256 KiB UTF-8，结构整体最多 8 MiB，覆盖旧库约 170 KB 正文与 670 KB 草稿。超出相应字节限额返回 `413`。[正文与结构预算](../../apis/drama.md#d2-结构任务与修订约定)
+- 正式 `.xlsx` 模板首行依次为「分镜号、画面描述、景别、运镜、拍摄角度、构图、光影、环境音、台词分配、分镜时长」。按工作簿顺序读取 1–200 张有镜头的表，空白或仅有正确表头的表跳过，缺集号依有效表顺序编号。镜号在表内唯一，镜头保存行序，台词逐行填「角色：台词」，时长接收 4–15 的整数或相应 `s`、`秒` 文本。公式读取已保存结果。重复集号、错误表头、模板占位或非法字段返回 `400`。历史运镜 `固定镜头` 仅 Excel 导入归一为 `固定机位`。[项目级分镜模板导入](../../apis/drama.md#post-apiv1drama-projectsidstoryboard-imports)
 - 冻结 `drama-script` 会话快照向 `scriptSummary / worldbuilding / characters` 3 键的确定性序列化格式（受对话服务 `64 KiB` 上限约束）。
 - `mio.drama.structure.v1` 按稳定 `itemId` 重发布，匹配的正式分集及下游关系继续保留。对于被移除分集，`preserve_downstream` 在已有持有或状态已超出 `scripted` 时返回 `409 STRUCTURE_DOWNSTREAM_CONFLICT`，`archive_removed` 明确删除该分集并通过资产库释放该集的持有。其他分集和 U1 历史继续保留。[结构发布](../../apis/drama.md#post-apiv1drama-projectsidscriptstructurepublish)
 
@@ -146,13 +148,15 @@ erDiagram
 | 新增 `GET .../script/revisions`、`GET .../script/revisions/{revisionId}`、`POST .../restore`    | 剧本修订历史列表、详情与恢复（恢复写入一条新修订）                                                                                      |
 | 新增 `GET /drama-projects/{id}/tasks/{taskId}`                                                  | 查询 `DRAMA_TASK` 状态、所用 `templateVersion`、观测摘要、结算结果或 `conflicted` 详情                                                  |
 
-**C1 要点**：基于提示词底座 P1–P2 先打通 `DRAMA_TASK` 受理、出站前分块判定、`1+1` 校验修复与 `baseRevision` 结算内核，落地 `confirm / resplit / regenerate` 与结构发布，再完成文档上传、项目级 `.xlsx` 多集导入及对话采纳。
+**C1 要点**：基于提示词底座 P1–P2 先打通 `DRAMA_TASK` 受理、出站前预算判定、`1+1` 校验修复与 `baseRevision` 结算内核，落地 `confirm / resplit / regenerate` 与结构发布，再完成文档上传、项目级 `.xlsx` 多集导入及对话采纳。
 
 **验收**：手写或上传剧本确认解构、结构编辑乐观锁、发布 3 集对应、空项目直接导入多集 `.xlsx` 生成分集与分镜且原 `.xlsx` 可受控下载、受理后并发改稿结算为 `conflicted`、模拟 `unknown` 零重发、对话显式采纳生效且零媒体生成历史增量（`H07`）。
 
 ## D3 · 主体
 
 **结果与非目标**：按集提取角色/场景/道具并跨集同名合并；字段与场景梗概梳理；角色绑定音色 `voiceRef` 与 Seedance 认证 `materialId`；单图与 `three_view` 三视图设定图生成、批量生成、候选图片二次编辑（客户端裁剪/翻转保存、路由已支持局部重绘/编辑）、选用/直传候选与参考图、唯一主图定稿及上下文同源历史。
+
+[主体提取与中文生图提示](changes/drama-subject-prompt-parity/change.md)记录角色覆盖审计、短提示富化和六层入模提示。
 
 **C0**
 
@@ -179,11 +183,13 @@ erDiagram
 
 ## D4 · 分镜与分镜图
 
+[分镜导演卡与镜头媒体提示](changes/drama-storyboard-director-parity/change.md)记录本期导演卡、重分镜硬参数及镜图和视频入模提示的调整。
+
 **结果与非目标**：单集智能分镜与带指令重新分镜（覆盖即新版本）、单集 `.xlsx` 导入、镜头增删改排与复制、**分集级跨多镜自然语言改写（含 `@[Ref]` 防丢校验）**、创作面板草稿快照（含引用保护）、**镜头对白/旁白配音合成**、镜头生图（自动带入定稿主体图与上镜尾帧）、镜头图片二次编辑、图片定稿、多版本恢复与上下文同源历史。
 
 **C0**
 
-- 镜头使用五字段闭集。`framing` 4 项、`cameraMotion` 11 项（包括 `固定机位`）、`angle` 10 项、`composition` 9 项，`durationSeconds` 为 4–15 的整数。模型越界由 `Spec.parseAndValidate` 报错，沿提示词底座完成唯一一次修复。[镜头字段和完整枚举](../../apis/drama.md#d4-分镜版本和镜头约定)
+- 镜头使用五字段闭集。`framing` 4 项、`cameraMotion` 11 项（包括 `固定机位`）、`angle` 10 项、`composition` 9 项，`durationSeconds` 为 4–15 的整数。模型越界由 `Spec.parseAndValidate` 报错，沿提示词底座完成唯一一次修复。多块生成先验收可确定的全局参数和单镜时长，合并后按整集镜号验收逐镜参数、镜数和总时长。[镜头字段和完整枚举](../../apis/drama.md#d4-分镜版本和镜头约定)
 - 每集至多一个当前分镜。重拆和有效导入创建新版本，旧版本保留可恢复。恢复旧版沿用其版本号，并推进当前版本及被恢复镜头的 revision。首次创建省略对应版本修订号，已有当前版本时按最新 revision 核对，缺失或陈旧返回 `409 REVISION_CONFLICT`。[分镜版本与恢复](../../apis/drama.md#d4-分镜版本和镜头约定)
 - 跨镜 `rework` 的 `analyze` 返回目标镜头、字段与是否需澄清。`execute` 按 `baseSetRevision` 校验并更新目标镜头，必留 `@[Ref]` 继续出现在相应镜头的可编辑内容中。结算确定丢失时，POST、同请求重放或任务 GET 返回 `409 STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST`。[跨镜改写](../../apis/drama.md#post-apiv1drama-episodesepisodeidstoryboardrework)
 - 镜头 `creationForm` 单独保存 `videoFramePrompt`、首尾帧及非主体参考槽，各可恢复版本分别同步显式持有。图片定稿、视频定稿和配音均按各自业务位置关联媒体。[分镜和镜头约定](../../apis/drama.md#d4-分镜版本和镜头约定)

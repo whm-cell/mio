@@ -59,6 +59,24 @@ it('discovers uninstalled drama without DDL and checks migrated columns/fences i
   }
 });
 
+it('requires the single director_meta column to be jsonb, non-null, and default to an empty object', async () => {
+  const f = await schemaFixture();
+  await f.pool.query(dramaSchemaSQL);
+  for (const definition of [
+    '',
+    "director_meta text NOT NULL DEFAULT '{}'",
+    "director_meta jsonb DEFAULT '{}'",
+    "director_meta jsonb NOT NULL DEFAULT '[]'",
+  ]) {
+    await f.pool.query('ALTER TABLE mio_drama_shots DROP COLUMN director_meta');
+    if (definition) await f.pool.query('ALTER TABLE mio_drama_shots ADD COLUMN ' + definition);
+    await expect(checkDramaSchema(f.pool)).rejects.toThrow('invalid mio_drama_shots.director_meta');
+    if (!definition) await f.pool.query(dramaSchemaSQL);
+  }
+  await f.pool.query("ALTER TABLE mio_drama_shots ALTER COLUMN director_meta SET DEFAULT '{}'");
+  await expect(checkDramaSchema(f.pool)).resolves.toBeUndefined();
+});
+
 it('fences every owned table after closure and bounds cleanup without parent cascades bypassing the batch', async () => {
   const f = await schemaFixture();
   await f.pool.query(dramaSchemaSQL);

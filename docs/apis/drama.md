@@ -239,13 +239,21 @@
 
 `Script={stage,text,revision,conversationId,structure,sources,activeTasks}`，stage 为 `draft | dialogue | structured | published`；sources 为最新一次导入的 `[ScriptSource]`（无导入时为空数组），activeTasks 仅含 pending/running 的 `{id,state}`。`structure` 为 null 或 `{revision,data,publishedRevision,publishedData}`；data 是当前结构草稿（可空），publishedData 是最后发布快照（可空），两者分别保留 revision。手改整稿、采纳对话及恢复纯文本修订会清空当前结构而保留发布快照；旧分集不随之删除。正文 UTF-8 最多 256 KiB，超限 413 BODY_TOO_LARGE；published 阶段修改整稿、结构、生成或采纳前须先 reopen，否则 409 SCRIPT_PUBLISHED。
 
-`Structure={schema:'mio.drama.structure.v1',worldbuilding,scriptDesign,subjects,items}`，结构整体最多 1 MiB；worldbuilding/scriptDesign 各最多 64 KiB。subjects 最多 54 项，每项 `{kind:'character'|'scene'|'prop',name,description}`，name 非空且最多 300 UTF-8 字节，description 最多 16 KiB。items 为 1–10 个有序 `{itemId,title,summary,text}`，itemId 为稳定 UUIDv4，标题非空最多 100 字、摘要最多 3000 字、正文最多 256 KiB。模型只输出冻结 `RefTable` 中 E01 等短代号，解析时一次性还原 itemId；重复、缺失、错序、非法类型及额外字段不填默认值。
+ScriptStructure 使用 `mio.drama.structure.v1`，包含 `schema`、`scriptDesign`、`subjects` 和 `items`。草稿、已发布快照、修订和结构化任务输出使用该结构。整包最多 8 MiB。
+
+- `scriptDesign` 包含 `storySynopsis`、`storyBackground`、`worldSetting`、`coreConflict`，分别是故事梗概、故事背景、世界观设定、核心冲突。每项最多 16 KiB。模型生成蓝图时按字段顺序要求 24–220、20–180、18–180、18–180 个有效文字。
+- `subjects` 最多 54 项，每项包含 `kind`（`character | scene | prop`）、`name`、`displayRole` 和 `description`。主体名称非空且最多 300 UTF-8 字节，描述最多 16 KiB。非角色的 `displayRole` 为空。
+- `items` 为 1–200 个有序条目，每项包含稳定的 UUIDv4 `itemId`、`title`、`keyPlotPoints`、`characters`、`scenes`、`props`、`cliffhanger`、`summary`、`text`。标题非空且最多 100 字，摘要最多 3000 字，单集正文最多 256 KiB UTF-8。模型生成恰好两条 4–10 字要点、15–40 字且以句号结尾的钩子，以及仅引用冻结蓝图同类名称的主体数组。生成时 `summary` 为两条要点用顿号连接，手工摘要可独立编辑。
 
 `Task={id,projectId,requestId,baseRevision,action,itemId,state,modelRef,templateVersion,output,observations,errorCode,settledRevision}`。action 涵盖 `script_confirm | script_resplit | episode_regenerate | subject_extract | subject_fields | subject_image | subject_edit | storyboard_generate | storyboard_rework | shot_image | shot_image_edit | shot_audio | shot_video | shot_frame | shot_video_trim`；state 为 `pending | running | succeeded | failed | conflicted | unknown`。不返回入模上下文、路由快照或凭证；数据库仅保留加密凭证信封和去除 apiKey 的路由快照。observations 是现有 PromptRuntime 的出站观测摘要，不包含正文/思考/私有提示词。
 
-结构化任务在短事务中受理并冻结输入、所选 modelRef、ChatRuntimeSnapshot 和 `templateVersion`。七个结构化 action 的现行模板标识统一为 `drama.<action>@v1`。执行按 action 应用对应的现行规则，分镜返工按请求中的 mode 选择规则。选中路由必须声明 contextWindow，缺失为 409 MODEL_CONTEXT_WINDOW_REQUIRED；固定上下文及输出预算本身放不下为 409 MODEL_CONTEXT_BUDGET_INSUFFICIENT。episodeCount 省略时沿用当前集数，尚无结构时默认 3；regenerate 固定 1 集。仅在出站前用 estimateTokens 按集/场/段落切块，超长段落按 Unicode 码点确定性二分，所有块使用同一冻结模型和分集引用。各块经无会话 executeStructuredPrompt，maxRetries=0，不设置 reasoningEffort；stop 输出校验失败仅修复一次，max-tokens 不修复，未知不重发。不捕获失败后改为分块或换模。多块按原顺序拼接正文/摘要及设定，同 kind/name 主体确定性合并；合并超过结构限额时 failed。
+结构化任务受理时冻结输入、所选 `modelRef`、去除密钥的 `ChatRuntimeSnapshot` 和 `templateVersion`。剧本任务使用 `drama.script_confirm@v1`、`drama.script_resplit@v1`、`drama.episode_regenerate@v1`。主体和分镜任务沿用各自的模板、出站预算和分块规则。
 
-worker 在独立连接持有每任务 advisory lock，以防并发执行；数据库事务不跨模型调用。进程丢失后已 running 的任务置 unknown/EXECUTION_INTERRUPTED，不再出站，pending 可继续。成功结算短事务重新核对工作区 baseRevision 与项目状态；一致则写新结构和不可变修订，否则 conflicted，output 保留且不覆盖当前稿。归档项目不再启动 pending 任务；已运行结果不覆盖归档项目。GET 不触发执行或重发。
+剧本确认依次提取蓝图、生成全量大纲、为每集生成正文。省略 `episodeCount` 时传入 null，由模型按剧情拆集。按集号验证连续大纲，以固定上限 4 并发执行每集正文。每集请求复用相同系统提示与项目、冻结蓝图和完整原稿，末条请求只包含当前大纲和上一集大纲的摘要。完稿后优先按标题复用已有条目 ID，其余按顺序复用可用 ID。模型须有 `contextWindow`，缺失为 409 MODEL_CONTEXT_WINDOW_REQUIRED。出站前核对完整输入及修复预算，首阶段放不下时受理返回 409 MODEL_CONTEXT_BUDGET_INSUFFICIENT。
+
+执行沿用无会话 PromptRuntime、`maxRetries=0` 和每次结构化调用的一次校验修复预算。输出截断不修复，出站未知不重发。蓝图或大纲无法完成时结束任务。有任何一集确定失败时停止启动新集，等已启动的集保存观测，以 `SCRIPT_DAG_EPISODES_INCOMPLETE` 结算 failed 且不发布部分结果。仅存在不确定出站时结算 unknown。意外执行异常优先交由 worker 按 unknown/EXECUTION_INTERRUPTED 结算。
+
+worker 在独立连接持有每任务 advisory lock，以防并发执行；数据库事务不跨模型调用。进程丢失后已 running 的任务置 unknown/EXECUTION_INTERRUPTED，不再出站，pending 的任务可继续。成功结算短事务重新核对工作区 baseRevision 与项目状态；一致则写新结构和不可变修订，否则 conflicted，output 保留且不覆盖当前稿。归档项目不再启动 pending 任务；已运行结果不覆盖归档项目。GET 不触发执行或重发。
 
 `ScriptRevision={id,revision,source,text,stage,structure,restoredFrom,createdAt}`；列表不返回 text/structure，详情返回完整内容。本期写入来源为 manual、dialogue、confirm、publish、upload、xlsx_import；恢复通过 restoredFrom 追溯原修订、保留原 source，绝不修改旧修订。
 
@@ -297,11 +305,11 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 身份：active 项目所有者。
 
-输入：共同导入参数，原件为 OOXML 工作簿 MIME 的 `.xlsx` 分镜模板。工作簿须包含 1–10 张有镜头的分集工作表，无集号的分集按有效表顺序分配编号。第一行使用模板表头。镜号为表内唯一正整数，镜头依照行序保存。景别、运镜、角度、构图使用闭集枚举，时长允许 4–15 的整数单元格，或 `4s` 至 `15s`、`4秒` 至 `15秒` 的文本。公式读取工作簿已保存的结果。
+输入：共同导入参数，原件为 OOXML 工作簿 MIME 的 `.xlsx` 分镜模板。工作簿须包含 1–200 张有镜头的分集工作表，无集号的分集按有效表顺序分配编号。第一行使用模板表头。镜号为表内唯一正整数，镜头依照行序保存。景别、运镜、角度、构图使用闭集枚举，时长允许 4–15 的整数单元格，或 `4s` 至 `15s`、`4秒` 至 `15秒` 的文本。公式读取工作簿已保存的结果。
 
 成功：201 `{stage:'published',text,revision,conversationId,source,episodes}`。`episodes` 依工作表顺序返回 `{episodeId,episodeNumber,title,storyboardSetId,version,shotCount}`。
 
-错误：无效表头、占位内容、重复集号、未知枚举、公式缺结果或无效内容返回 `400 IMPORT_INVALID`。合并超过 10 个发布条目返回 `409 STRUCTURE_EPISODE_LIMIT`，结构超过既有字节预算返回 `413 IMPORT_TOO_LARGE`。其余见导入原件与本域共同约定。
+错误：无效表头、占位内容、重复集号、未知枚举、公式缺结果或无效内容返回 `400 IMPORT_INVALID`。合并超过 200 个发布条目返回 `409 STRUCTURE_EPISODE_LIMIT`，结构超过既有字节预算返回 `413 IMPORT_TOO_LARGE`。其余见导入原件与本域共同约定。
 
 副作用：按集号沿用匹配分集 ID 及其既有有效结构 `itemId`，更新标题及由镜头描述和对白组成的分集正文。未导入分集继续保留，未被替换且仍有正式分集的已发布条目按原顺序附在导入条目之后。同事务发布结构、追加 `xlsx_import` 修订并为每个导入分集写入与该集关联的当前分镜。首个版本为 1，再导入创建新的当前版本并保留旧版。分集推进到 `storyboarded`，后续阶段与项目整稿原样保留。
 
@@ -311,7 +319,7 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 身份：active 项目所有者。
 
-输入：`{requestId,baseRevision,modelRef,episodeCount?,episodeDurationSeconds?,instruction?}`；modelRef 非空最多 512 字，episodeCount 为 1–10 整数，episodeDurationSeconds 为 1–3600 整数，instruction 最多 3000 字。未指定时长为 null，不猜测路由/时长。
+输入：`{requestId,baseRevision,modelRef,episodeCount?,episodeDurationSeconds?,instruction?}`；modelRef 非空最多 512 字，episodeCount 为 1–200 整数，episodeDurationSeconds 为 1–3600 整数，instruction 最多 3000 字。省略集数时按剧情自适应，省略时长时使用 null。
 
 成功：202 Task（首次 pending）；成功结算后进入 structured，追加 confirm 修订。
 
@@ -335,7 +343,7 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 身份：active 项目所有者。
 
-输入：`{requestId,baseRevision,operations}`，operations 为 1–100 个按顺序执行的闭集操作：`{op:'add',item,index}`（0 起始位置）、`{op:'update',itemId,changes:{title?,summary?,text?}}`（至少一项）、`{op:'remove',itemId}`、`{op:'reorder',itemIds}`（当前完整互异 ID 排列）。字段上限同 Structure。
+输入：`{requestId,baseRevision,operations}`，operations 为 1–100 个按顺序执行的闭集操作：`{op:'add',item,index}`（0 起始位置）、`{op:'update',itemId,changes}`（至少一项）、`{op:'remove',itemId}`、`{op:'reorder',itemIds}`（当前完整互异 ID 排列）。add 省略的 keyPlotPoints、characters、scenes、props 使用空数组，cliffhanger 使用空字符串。幂等请求比对使用完成缺省值后的输入。update 可选修改 title、summary、text、keyPlotPoints、characters、scenes、props、cliffhanger。条目引用的主体名称沿用 300 UTF-8 字节上限。其余字段上限同 ScriptStructure。
 
 成功：200 `{stage,text,revision,conversationId,structure}`，structure 为更新后的 Structure，进入 structured 并追加 manual 修订。
 
@@ -347,13 +355,13 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 身份：active 项目所有者。
 
-输入：同 confirm，必须已有有效当前结构，reopen 后可使用保留的结构。整稿为空时，按当前结构顺序使用分集正文，仍执行出站前分块。
+输入：同 confirm，必须已有有效当前结构，reopen 后可使用保留的结构。整稿为空时，按当前结构顺序使用分集正文。
 
-成功：202 Task，templateVersion=`drama.script_resplit@v1`；成功结算生成新结构修订并进入 structured。沿用已有位置的 itemId，增加的分集分配新 ID。
+成功：202 Task，templateVersion=`drama.script_resplit@v1`；成功结算生成新结构修订并进入 structured。优先按标题、其次按顺序沿用已有 itemId，新增分集分配新 ID。
 
 错误：409 STRUCTURE_REQUIRED；其余同 confirm。
 
-副作用：复用同一任务流水线，不隐式发布、不新增媒体历史。
+副作用：复用当前 scriptDesign 和 subjects 作为冻结蓝图，直接按重分集指令及集数、时长目标执行大纲和正文两阶段。现有发布分集和媒体历史继续保留。
 
 ## POST /api/v1/drama-projects/{id}/script/structure/items/{itemId}/regenerate
 
@@ -365,7 +373,7 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 错误：404 STRUCTURE_ITEM_NOT_FOUND、409 STRUCTURE_REQUIRED；其余同 confirm。
 
-副作用：复用同一任务流水线，不隐式修改正式分集或媒体历史。
+副作用：仅执行单集改写，保留正式分集和媒体历史。
 
 ## POST /api/v1/drama-projects/{id}/script/structure/publish
 
@@ -449,7 +457,7 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 错误：503 CONVERSATION_UNAVAILABLE；新建时快照超过 64 KiB 为 413 CONVERSATION_CONTEXT_TOO_LARGE，未创建会话或绑定；其他模型/对话错误沿现有对话契约。
 
-副作用：仅创建/复用 ConversationService 会话，不生成正文、不写修订或媒体历史。项目锁串行绑定。每轮消息由对话服务读取本轮项目快照，固定使用三键。scriptSummary 为 `{scriptDesign,episodes:[{itemId,episodeNumber,title,summary}],currentDraft?}` 的确定性 JSON 字符串。没有有效结构时使用正式分集大纲。仅在结构为空、没有正式分集且工作区正文非空白时附带完整 `currentDraft`。worldbuilding 为 `{visualStyle,creationMode,aspectRatio,setting,visualStyleName,visualStyleDna,language,notes}` 的确定性 JSON 字符串。预置风格展开目录名称和完整核心 DNA，自定义风格使用本人现有名称和 Profile，其他自由文本原样使用。characters 为 `{kind,name,description}` JSON 字符串数组，优先使用已保存主体，否则使用当前结构中的主体。统一由现有对话边界序列化并按 64 KiB UTF-8 上限拒绝，不截断。消息、SSE、取消与换模继续走[对话 API](conversations.md)。
+副作用：创建或复用 `drama-script` 会话。项目锁串行绑定。每轮项目资料继续使用 `scriptSummary`、`worldbuilding`、`characters` 三键，值为可读的中文文本。剧本概要包含故事梗概、故事背景、核心冲突和分集大纲；世界观包含世界设定和项目风格、创作模式、画幅、语言、备注。已保存的主体优先，当前结构的主体作为空主体库时的来源。无结构及正式分集时附带非空完整原稿。对话边界对单层 JSON 应用 64 KiB UTF-8 上限，超额拒绝。预置风格包含目录名称和核心 DNA，自定义风格包含本人风格名称与 Profile。此类会话只提供剧本协作，不注册生图、查图和生视频工具。消息、SSE、取消与换模继续走[对话 API](conversations.md)。
 
 对话快照的有效结构仍沿已发布条目顺序时，稳定 `itemId` 对应正式集号，包括 Excel 的跳号与逆序。未发布或重排的当前结构按条目顺序编号。
 
@@ -463,7 +471,7 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 错误：409 SCRIPT_CONVERSATION_MISMATCH/SCRIPT_PUBLISHED；指定请求非 completed 为 409 CONVERSATION_TURN_NOT_COMPLETED，无持久输入关联为 409 CONVERSATION_TURN_CORRELATION_MISSING；原生日志中该轮缺失、未成功结束或无非空正文为 409 CONVERSATION_TURN_UNAVAILABLE；正文超过 256 KiB 为 413 SCRIPT_TOO_LARGE；归属/请求不存在沿对话 404，读取端口不可用为 503 CONVERSATION_TURN_UNAVAILABLE。
 
-副作用：通过 ConversationService 校验 owner、purpose 与 completed receipt，按持久 input_message_id 定位该原生轮次，仅采纳已持久、非 interrupted 的 assistant text；不采纳工具、thinking、流式 attempt、替代副本或其他轮次，不用“最新助手消息”或输入文本猜测。旧请求缺关联明确拒绝。采纳和新修订落盘同一工作区锁与幂等事务，清空当前结构、保留最后发布快照与分集；不调用模型或新增 U1 媒体历史。
+副作用：通过 ConversationService 校验 owner、purpose 与 completed receipt，按持久 input_message_id 定位该原生轮次，仅采纳已持久、非 interrupted 的 assistant text；不采纳工具、thinking、流式 attempt、替代副本或其他轮次，不用“最新助手消息”或输入文本猜测。旧请求缺关联明确拒绝。采纳和新修订在同一工作区锁与幂等事务落盘，清空当前结构并保留最后发布快照与分集。旧稿包含从 `## 第1集` 到 `## 第N集` 的连续标题且回复忽略开头空白后是更高集号的同格式标题时，去除旧稿末尾与回复开头的空白，再用两个换行符拼接。其余情况写入回复正文。合并后的 UTF-8 正文超过 256 KiB 返回 413 SCRIPT_TOO_LARGE。采纳不调用模型或新增 U1 媒体历史。
 
 ### D3 主体、提示词与图片任务
 
@@ -471,9 +479,11 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 `Candidate={id,subjectId,assetId,source,displayPrompt,taskId,outputIndex}`；source 为 generated/edited/project_upload/library_selected。参考图独立成表，不自动变成候选或定稿。所有媒体仅存 assetId、不存 URL。主体写入修改 revision，媒体与引用写入同事务；候选移除不删除历史，删除主图候选仅清空主图。删除主体释放主体媒体位置并把已有上下文历史标为 sourceDeleted，迟到成功结果不重新创建主体或候选。
 
-D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 `drama.subject_extract@v1` 与 `drama.subject_fields@v1`。受理时冻结已解析的风格，抽取材料只包含核心 DNA 和主体类型的正向指引。按分集、场/段落在出站前以 estimateTokens 切块；所有块沿同一冻结模型与 RefTable，maxRetries=0、仅一次修复，未知不重发。模型一次性解析三段提示词和结构化属性；道具 displayPrompt 不得含背景/镜头词。跨块同 kind/name 取首贡献的事实、合并出现关系；跨集写同一项目主体。成功前核对项目、工作区、源分集和受影响主体版本，过期 conflicted 保留脱敏结果，不覆盖新编辑。
+D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 `drama.subject_extract@v1` 与 `drama.subject_fields@v1`。受理时冻结模型与已解析的项目风格。主体提取按分集和段落使用出站预算切块，三类字段整理使用各自的提示词。所有调用使用现有无会话 PromptRuntime 和闭合的 RefTable 引用，默认采样温度 0.2，单次校验修复温度 0.1。属性继续接受最多 32 项的字符串字典。
 
-图片 action 为 subject_image/subject_edit，使用既有图片应用服务。六层编译依次是项目风格 DNA（custom 读取本人 Profile 并融合 artStyle）、displayPrompt、constraint、参考图一致性、single/three_view 版式和负向护栏。three_view 角色横向四栏：左脸部特写，右正/侧/背纯白底全身；场景为四栏无人空镜；道具为纯白底孤立物。只有私有 providerPrompt 发往模型；生成历史与候选只保留 displayPrompt，编辑固定 null。普通 `/compute/images` 不接受这套内部可信历史元数据，路由/模型/参考图大小等准入仍由图片底座负责。
+抽取合并同类同名主体，保留首份事实和全部已确认分集关系。在同一任务锁中，按冻结片段审计角色名册，只追加已确认的遗漏角色。新增角色使主体超出 54 项时，停止后续审计及富化，以 SUBJECT_OUTPUT_TOO_LARGE 保留审计前的合并结果。随后将包括新增角色在内的有效文字（Unicode 字母及数字）少于 60 的可编辑提示，结合其关联分集的有界原文一次批量扩写为 150–600 字。确定失败时保留已取得的主结果及调用观测，未知出站结算 unknown 并保留原任务。落库核对项目、工作区、源分集和受影响主体版本，过期结果结算 conflicted。
+
+图片 action 为 subject_image/subject_edit，使用既有图片应用服务。私有生图提示按美术风格、主体事实、一致性约束、图生图保留句、版式及负向规避的顺序，用中文句号拼接。有风格库条目时，采用 coreDna 和该主体类型的风格说明，以每段前 16 字匹配去重。角色三视图为横向四栏，左侧主视图及右侧正、侧、背全身辅视图均为白底。场景多角度为四栏无人空镜，道具为白底孤立物。用户可编辑提示及生成历史仍使用独立的 displayPrompt，图片编辑历史固定为 null。普通 `/compute/images` 不接受内部可信历史元数据，模型、路由和参考图准入沿用图片底座。
 
 图片受理冻结主体版本、参考图、参数和每主体内部请求 ID，DRAMA_TASK 保存逐主体进度。出站标记先持久化，重启继续观察已受理的图片请求。缺少原受理回执时标为 unknown。对已知 jobId 使用现有 compute 恢复后，原任务按输出索引挂接新完成的图片；这同样适用于原生异步查询曾失败的子项。恢复只观察原生任务，无自动恢复或第二次生成。批量结算保留其他已成功的候选。版本过期或主体删除时保持 conflicted，已删除主体的迟到历史标记 sourceDeleted。项目复制只复制主体当前定稿候选和参考图，主体单独复制复制现有候选/参考集合，均不新增历史。
 
@@ -565,7 +575,7 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 身份：active 项目所有者。
 
-输入：`{requestId,sourceRevision,episodeIds,modelRef}`；sourceRevision 是 Script 工作区 revision，episodeIds 为 1–10 个不同的本项目分集。
+输入：`{requestId,sourceRevision,episodeIds,modelRef}`；sourceRevision 是 Script 工作区 revision，episodeIds 为 1–200 个不同的本项目分集。
 
 成功：202 Task，action=subject_extract；经现有项目 tasks 接口查询。
 
@@ -667,7 +677,7 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 错误：503 IMAGE_UNAVAILABLE；409 REVISION_CONFLICT/REQUEST_CONFLICT；路由/大小/参数失败在逐项任务中保留底座错误码；其余见共同约定。
 
-副作用：编译六层私有提示词并提交原模型，输出追加候选和 U1 同源历史，不自动定稿。生成 displayPrompt 保留受理快照；过期不覆盖主体。参数、参考图、模型和私有词不从 Task 返回。
+副作用：编译六层私有提示词并提交原模型，输出追加候选和 U1 同源历史，不自动定稿。风格层使用目录风格或非空项目自定义风格；只有项目自定义风格为空白时才回退主体私有风格。生成 displayPrompt 保留受理快照；过期不覆盖主体。参数、参考图、模型和私有词不从 Task 返回。
 
 ## POST /api/v1/drama-projects/{id}/subject-generations
 
@@ -709,7 +719,7 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 每集至多一个当前版本。版本编号按本集生成顺序递增，恢复旧版保留其版本编号。当前版本 revision 在编辑、重拆、导入和切换时递增，切换也会推进被恢复镜头的 revision。首次人工添加、导入和生成时省略相应的 baseRevision 或 baseSetRevision。已有当前版本时必须提交其 revision，漏带或过期为 409 REVISION_CONFLICT。重放已提交请求仍返回原回执。
 
-`StoryboardSet={id,projectId,episodeId,sourceId,version,revision,isCurrent,createdAt}`。新版本保存来源与有序数据，`episodeId` 始终为本集。`Shot` 包含 `id,projectId,episodeId,setId,shotNumber,sortOrder,revision,description,framing,cameraMotion,angle,composition,lighting,ambientSound,dialogues,durationSeconds,imagePrompt,videoPrompt,subjectIds,creationForm,finalImageCandidateId,finalVideoCandidateId`。读取视图额外给出 `finalImageAssetId,finalVideoAssetId,audioClips`。无定稿时相应 ID 为 null。`sortOrder` 从 0 开始，排序与正整数镜号独立。
+`StoryboardSet={id,projectId,episodeId,sourceId,version,revision,isCurrent,createdAt}`。新版本保存来源与有序数据，`episodeId` 始终为本集。`Shot` 包含 `id,projectId,episodeId,setId,shotNumber,sortOrder,revision,description,framing,cameraMotion,angle,composition,lighting,ambientSound,dialogues,durationSeconds,imagePrompt,videoPrompt,subjectIds,creationForm,finalImageCandidateId,finalVideoCandidateId`，以及导演卡 `shotGoal,emotionalTone,soundEffects,bgmMood`。读取视图额外给出 `finalImageAssetId,finalVideoAssetId,audioClips`。无定稿时相应 ID 为 null。`sortOrder` 从 0 开始，排序与正整数镜号独立。
 
 | 字段              | 允许值                                                                                                                         |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------ |
@@ -719,7 +729,9 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 | `composition`     | 三分法构图、中心构图、前景构图、对角线构图、对称构图、框架构图、三角形构图、留白构图、引导线构图                               |
 | `durationSeconds` | 4 到 15 的整数                                                                                                                 |
 
-`dialogues` 为有序 `{speaker,text,subjectId?}[]`，主体提及以 `@[<subjectId>]` 存储。用户可保存项目主体列表，分镜文本及对白中的显式提及与列表一起维护。`creationForm={videoFramePrompt,firstFrameAssetId,lastFrameAssetId,references}`，首尾帧分别为图片 ID 或 null，references 是有序 `{assetId,mediaType:'image'|'audio'|'video',role?}[]`。空字符串、空槽与空列表有效。U1 同事务校验并同步首尾帧和非主体参考资产的持有。所有可恢复版本各自持有保存的媒体。
+导演卡的镜头目标、情绪变化和配乐情绪为字符串，缺省为空串。`soundEffects` 为有序数组，元素为非空字符串，缺省为 `[]`。四项一起写入 `mio_drama_shots.director_meta`，数据库默认 `{}` 读取为相同空值。
+
+`dialogues` 为有序 `{speaker,text,subjectId?,emotion?,speed?}[]`。emotion 为最多 100 字符的情感文本，speed 为 0.5–2.0 的数字，两项可以独立省略。主体提及以 `@[<subjectId>]` 存储，分镜文本、导演卡及对白中的显式提及与项目主体列表一起维护。`creationForm={videoFramePrompt,firstFrameAssetId,lastFrameAssetId,references}`，首尾帧分别为图片 ID 或 null，references 是有序 `{assetId,mediaType:'image'|'audio'|'video',role?}[]`。空字符串、空槽与空列表有效。U1 同事务校验并同步首尾帧和非主体参考资产的持有。所有可恢复版本各自持有保存的媒体。
 
 `ShotCandidate={id,shotId,assetId,mediaType,source,displayPrompt,taskId,outputIndex}`。来源为 `generated|edited|project_upload|library_selected`，独立定稿位以 assetId 查阅，不保存签名 URL。`ShotAudioClip={id,shotId,assetId,taskId,outputIndex,dialogueIndex,voiceRef,transcript,durationMs}`。生成与编辑/采纳由 U1 单点登记和签发，历史回收、删除候选与删除镜头的副作用各按本域约定生效。
 
@@ -817,7 +829,7 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 错误：404 SHOT_NOT_FOUND、409 REVISION_CONFLICT/STORYBOARD_NOT_CURRENT。
 
-副作用：在原镜之后插入新镜头，分配未用镜号，复制当前定稿、配音及草稿槽并建立独立持有。复用原资产，不拷贝物理文件或生成历史。
+副作用：在原镜之后插入新镜头，分配未用镜号，复制导演卡、当前定稿、配音及草稿槽并建立独立持有。复用原资产，不拷贝物理文件或生成历史。
 
 ## PUT /api/v1/drama-episodes/{episodeId}/storyboard/order
 
@@ -841,7 +853,7 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 错误：409 SCRIPT_REQUIRED/REVISION_CONFLICT、503 DRAMA_TASK_UNAVAILABLE。
 
-副作用：受理冻结分集、当前 set、主体、风格核心 DNA、所选模型及 `drama.storyboard_generate@v1`。成功生成新当前版本，保留旧版本。按既有 PromptRuntime 做预算分块、枚举/结构严格校验以及一次修复。
+副作用：受理冻结分集、当前 set、主体、风格核心 DNA、所选模型及 `drama.storyboard_generate@v1`。生成温度为 0.3，按预算分块，严格校验封闭字段和主体引用。模型生成的画面描述至少 36 个有效文字，光影至少 30 个，排除泛泛描述，图像和视频生成词各至少 50 个字符。模型输出不符合时，每个分块沿用至多一次修复，温度为 0.1。单块按输出顺序的实际镜号验收逐镜要求。多块先在块内校验单镜时长和可直接判断的全局参数，再合并连续编号并按整集镜号校验逐镜要求。指定镜头的同字段要求覆盖全局参数，有此类覆盖的字段在合并后裁决。镜数和总时长按整集验收。硬要求未满足时任务 failed，errorCode 为 STORYBOARD_REQUIREMENTS_UNMET。全部通过才创建新分镜版本，原版本保留。
 
 ## POST /api/v1/drama-episodes/{episodeId}/storyboard/rework
 
@@ -849,13 +861,13 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 输入：`{requestId,baseSetRevision,modelRef,mode:'analyze'|'execute',instruction,targetShotIds?}`，可限定当前版本中的目标镜头。
 
-任务模板为 `drama.storyboard_rework@v1`，按 analyze/execute 模式使用相应创作规范。
+任务模板为 `drama.storyboard_rework@v1`，按 analyze/execute 模式使用相应创作规范，温度为 0.2，修复温度为 0.1。
 
 成功：202 Task，analyze 返回目标镜头、字段与需澄清状态，execute 成功后返回变更与当前版本 revision。
 
 错误：409 REVISION_CONFLICT/STORYBOARD_REQUIRED/STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST。已知必留提及丢失由 POST、同请求重放或任务 GET 返回相同错误。
 
-副作用：analyze 只给出方案。execute 在版本与分集未变化时更新目标镜头，保留必留主体提及。短时间内尚未结算时以同一 taskId 查询，任务继续单次执行。
+副作用：analyze 只给出方案。execute 按生成质量门禁检查本次修改的文本，保留必留主体提及。逐镜硬参数检查选定范围，镜数和总时长计入未选及未改镜头，按整集结果验收。硬要求未满足时沿生成端的失败规则处理。版本和分集仍匹配时，同事务更新目标镜头。短时间内尚未结算时以同一 taskId 查询，任务继续单次执行。
 
 ## GET /api/v1/drama-shots/{shotId}/candidates
 
@@ -927,7 +939,7 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 错误：404 SHOT_NOT_FOUND、409 REVISION_CONFLICT、503 IMAGE_UNAVAILABLE。
 
-副作用：冻结定稿主体图、当前草稿图槽及上镜尾帧。入模提示词使用冻结的风格核心 DNA 和适用的风格负向词，其中无人空镜使用空镜专用负向词。历史只接收用户显示词。对已知 jobId 使用现有 compute 恢复后，原任务可挂接异步查询失败子项的新输出。镜头已编辑、换版、删除或项目已归档时，原任务标为 conflicted。已删除镜头的迟到历史标记 sourceDeleted。恢复期间仅观察原生任务。
+副作用：冻结定稿主体图、当前草稿图槽及上镜尾帧。入模提示词以中文自然句拼接画面、拍摄参数和引用，主风格使用冻结的核心 DNA 或自定义项目风格。目录风格按镜头是否绑定角色选择角色或空镜的负向词，非空时在末尾以「负向规避：」写入。历史只接收用户显示词。对已知 jobId 使用现有 compute 恢复后，原任务可挂接异步查询失败子项的新输出。镜头已编辑、换版、删除或项目已归档时，原任务标为 conflicted。已删除镜头的迟到历史标记 sourceDeleted。恢复期间仅观察原生任务。
 
 ## POST /api/v1/drama-episodes/{episodeId}/image-generations
 
@@ -1015,7 +1027,7 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 错误：400 BODY_INVALID/VIDEO_MODE_UNSUPPORTED/VIDEO_INPUT_INVALID、404 SHOT_NOT_FOUND/MATERIAL_NOT_FOUND、409 REVISION_CONFLICT/SHOT_VIDEO_FRAME_REQUIRED/SHOT_VIDEO_REFERENCES_REQUIRED/VIDEO_CAPABILITIES_STALE/MATERIAL_NOT_ACTIVE。认证核验暂不可用时返回对应上游错误，503 VIDEO_UNAVAILABLE 表示视频服务未挂载。
 
-副作用：首帧、尾帧、首尾帧模式冻结相应草稿槽。全能多参在支持认证素材的所选路由验证本地 materialId 和上游状态，受理时保护在途素材。口播内容和参考音频只进入适用路由的私有入模输入，接口及原生历史保留用户可见显示词和已登记业务 ID。历史由原生视频生产者登记。原生任务部分成功时保持已登记候选；同一原生任务显式恢复后，仅按原始索引追加新登记的输出。镜头已变更、移除或项目归档时保留业务冲突，已移除镜头的迟到历史标为 sourceDeleted。
+副作用：首帧、尾帧、首尾帧模式冻结相应草稿槽。全能多参在支持认证素材的所选路由验证本地 materialId 和上游状态，受理时保护在途素材。私有入模提示以中文自然句和「台词与旁白」「配音要求」拼接。全能多参且路由支持参考音频时，使用与当前台词和音色匹配的音频片段，按实际提交的音频引用顺序编号，相同资产复用编号。无匹配引用、语速或情感时分别省略该项。接口及原生历史保留用户可见显示词和已登记业务 ID。历史由原生视频生产者登记。原生任务部分成功时保持已登记候选；同一原生任务显式恢复后，仅按原始索引追加新登记的输出。镜头已变更、移除或项目归档时保留业务冲突，已移除镜头的迟到历史标为 sourceDeleted。
 
 ## POST /api/v1/drama-episodes/{episodeId}/video-generations
 

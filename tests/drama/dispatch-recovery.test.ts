@@ -12,7 +12,7 @@ import { ShotMediaRunner } from '../../src/drama/shot-media-runner.ts';
 import { ShotVideoRunner } from '../../src/drama/shot-video-runner.ts';
 import type { DramaVideos, ShotVideoResult } from '../../src/drama/shot-video-contracts.ts';
 import type { DramaMedia } from '../../src/drama/shot-media-contracts.ts';
-import { emptyCreationForm } from '../../src/drama/storyboard-contracts.ts';
+import { emptyCreationForm, shotDirectorMeta } from '../../src/drama/storyboard-contracts.ts';
 import { SubjectImageRunner } from '../../src/drama/subject-image-runner.ts';
 import type { DramaImages } from '../../src/drama/subject-images.ts';
 import type { SubjectImageResult, SubjectImageTaskRow } from '../../src/drama/subject-contracts.ts';
@@ -21,6 +21,7 @@ import type { DramaProviders } from '../../src/drama/tasks.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
 import type { PromptExecution, PromptRuntime } from '../../src/prompts/runner.ts';
 import { dramaFixture } from './fixture.ts';
+import { scriptBlueprint } from './script-plan-fixture.ts';
 
 let f: Awaited<ReturnType<typeof dramaFixture>>;
 const dispatchLLM = DramaTaskRunner.prototype.round;
@@ -461,7 +462,7 @@ async function insertTask(
   await f.pool.query(
     `INSERT INTO mio_drama_tasks(id,owner_id,project_id,request_id,base_revision,action,item_id,state,
       model_ref,template_version,snapshot,credential_snapshot,input,output)
-      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'{}','{}',$11,$12)`,
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$13,'{}',$11,$12)`,
     [
       id,
       s.ownerId,
@@ -475,13 +476,26 @@ async function insertTask(
       templateVersion,
       JSON.stringify(input),
       output === null ? null : JSON.stringify(output),
+      JSON.stringify(
+        action === 'script_confirm' ? { contextWindow: 32768, maxOutputTokens: 2048 } : {},
+      ),
     ],
   );
   return id;
 }
 
 it.each([
-  ['script_confirm', [{}, {}]],
+  [
+    'script_confirm',
+    {
+      text: '阿青抵达山城。',
+      project: '{}',
+      instruction: '',
+      episodeCount: 1,
+      episodeDurationSeconds: null,
+      previousItems: [],
+    },
+  ],
   ['subject_extract', { chunks: [{}, {}] }],
   [
     'storyboard_generate',
@@ -496,9 +510,10 @@ it.each([
     snapshotAccount: vi.fn(),
     openAccountSnapshot: () => 'fixture',
   };
+  const firstValue = action === 'script_confirm' ? scriptBlueprint : [];
   const executeStructuredPrompt = vi.fn(async ({ observe }: PromptExecution) => {
     await observe({ status: 200, finish: 'stop' });
-    return { status: 'succeeded', value: [] };
+    return { status: 'succeeded', value: firstValue };
   });
   const runner = new DramaTaskRunner(
     f.dramaStore.tasks,
@@ -507,7 +522,7 @@ it.each([
     f.dramaStore.subjectTasks,
     f.dramaStore.storyboardTasks,
   );
-  const templateVersion = `drama.${action}@v1`;
+  const templateVersion = `drama.${action}@v${action === 'script_confirm' ? 2 : 1}`;
   const id = await insertTask(s, action, input, null, 'pending', s.episode.id, 1, templateVersion);
   executeStructuredPrompt.mockRejectedValueOnce(noRuntime);
   await dispatchLLM.call(runner);
@@ -516,7 +531,7 @@ it.each([
   executeStructuredPrompt
     .mockImplementationOnce(async ({ observe }) => {
       await observe({ status: 200, finish: 'stop' });
-      return { status: 'succeeded', value: [] };
+      return { status: 'succeeded', value: firstValue };
     })
     .mockRejectedValueOnce(noRuntime);
   await dispatchLLM.call(runner);
@@ -654,6 +669,7 @@ function createShot(s: Scene) {
       videoPrompt: '',
       subjectIds: [],
       creationForm: emptyCreationForm,
+      ...shotDirectorMeta({}),
     },
   });
 }

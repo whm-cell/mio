@@ -9,6 +9,7 @@ import { SubjectImageRunner } from '../../src/drama/subject-image-runner.ts';
 import { DramaTaskRunner } from '../../src/drama/task-runner.ts';
 import type { SubjectImageResult, SubjectImageTaskRow } from '../../src/drama/subject-contracts.ts';
 import { DramaError } from '../../src/drama/contracts.ts';
+import { promptMessages } from './script-plan-fixture.ts';
 
 let f: Awaited<ReturnType<typeof dramaFixture>>;
 beforeAll(async () => {
@@ -94,6 +95,7 @@ interface Task {
   state: string;
   output: unknown;
   errorCode: string | null;
+  observations: readonly { purpose: string; finish: string }[];
 }
 async function task(projectId: string, id: string) {
   let result: Task;
@@ -119,11 +121,62 @@ function extracted(name = '阿青', kind = 'character', refs = ['E01']) {
   };
 }
 
-it('extracts three episodes, merges exact kind/name once, records appearances, and exposes no private prompt segments', async () => {
+const expandedCharacter =
+  '肤色微暖，眉骨分明，黑发在耳侧收起。深色棉布长衫的衣襟和衣袖保留细密织纹。'.repeat(7);
+const expandedCharacterTwo =
+  '脸颊有日晒痕迹，灰发束起，额角和手背纹理清晰。褪色蓝灰棉衣带有细密缝线和旧磨痕。'.repeat(7);
+const exactThreshold = '刮痕'.repeat(30);
+
+function emptyAudits(count: number) {
+  for (let index = 0; index < count; index++) f.respond('{"missingCharacters":[]}');
+}
+
+it('audits after merge, enriches every short subject together, and preserves appearance relations and private fields', async () => {
   const p = await project();
-  const episodes = await Promise.all([1, 2, 3].map((n) => episode(p.id, n)));
+  const episodes = await Promise.all(
+    [1, 2, 3].map((n) =>
+      episode(
+        p.id,
+        n,
+        n === 2 ? '阿青请船夫递来铜戒。船夫袖口缝有一圈红线。' : '阿青在古城调查一枚铜戒。',
+      ),
+    ),
+  );
   const chat = await f.chat();
-  for (let index = 0; index < 3; index++) f.respond(JSON.stringify({ subjects: [extracted()] }));
+  const beforeExtraction = f.modelRequests.length;
+  const prop = { ...extracted('铜戒', 'prop'), displayPrompt: exactThreshold };
+  for (let index = 0; index < 3; index++)
+    f.respond(JSON.stringify({ subjects: [extracted(), prop] }));
+  emptyAudits(1);
+  f.respond(
+    JSON.stringify({
+      missingCharacters: [
+        { ...extracted(), attributes: { appearance: '不得覆盖' } },
+        {
+          ...extracted('船夫'),
+          attributes: { 服饰: '蓝灰棉衣' },
+          displayPrompt: '灰发，短衫' + '， '.repeat(31),
+        },
+      ],
+    }),
+  );
+  emptyAudits(1);
+  f.respond(
+    JSON.stringify({
+      items: [
+        { ref: 'S01', displayPrompt: expandedCharacter },
+        { ref: 'S99', displayPrompt: expandedCharacterTwo },
+      ],
+    }),
+  );
+  f.respond(
+    JSON.stringify({
+      items: [
+        { ref: 'S01', displayPrompt: expandedCharacter },
+        { ref: 'S02', displayPrompt: expandedCharacterTwo },
+      ],
+    }),
+  );
   const body = {
     requestId: randomUUID(),
     sourceRevision: 1,
@@ -134,7 +187,24 @@ it('extracts three episodes, merges exact kind/name once, records appearances, a
     await call(`/api/v1/drama-projects/${p.id}/script/extract-subjects`, body),
     202,
   );
-  expect((await task(p.id, admitted.id)).state).toBe('succeeded');
+  const settled = await task(p.id, admitted.id);
+  expect(settled.state).toBe('succeeded');
+  const captured = f.modelRequests.slice(beforeExtraction);
+  expect(captured.map(({ body }) => body.temperature)).toEqual([
+    0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.1,
+  ]);
+  expect(settled.observations.map(({ purpose }) => purpose)).toEqual([
+    ...Array(7).fill('structured'),
+    'structured-repair',
+  ]);
+  expect(promptMessages(captured[3]!.body).at(-1)).toContain('["阿青"]');
+  expect(promptMessages(captured[5]!.body).at(-1)).toContain('["阿青","船夫"]');
+  const enrich = promptMessages(captured[6]!.body).at(-1)!;
+  expect(enrich).toContain('"name":"船夫"');
+  expect(enrich).toContain('船夫袖口缝有一圈红线');
+  expect(enrich).toContain('"scriptExcerpt"');
+  expect(enrich).toContain('"name":"阿青"');
+  expect(enrich).not.toContain('"name":"铜戒"');
   expect(
     await json(await call(`/api/v1/drama-projects/${p.id}/script/extract-subjects`, body), 202),
   ).toMatchObject({ id: admitted.id });
@@ -143,8 +213,19 @@ it('extracts three episodes, merges exact kind/name once, records appearances, a
       `/api/v1/drama-projects/${p.id}/subjects?kind=character&episodeId=${episodes[1]!.id}`,
     ),
   );
-  expect(list.items).toHaveLength(1);
-  const s = list.items[0]!;
+  expect(list.items.map(({ name }) => name).sort()).toEqual(['船夫', '阿青']);
+  const s = list.items.find(({ name }) => name === '阿青')!;
+  const added = list.items.find(({ name }) => name === '船夫')!;
+  expect(s).toMatchObject({ attributes: { appearance: '黑发' }, displayPrompt: expandedCharacter });
+  expect(added).toMatchObject({
+    attributes: { 服饰: '蓝灰棉衣' },
+    displayPrompt: expandedCharacterTwo,
+  });
+  expect(await json(await call(path(added.id)))).toMatchObject({ episodeIds: [episodes[1]!.id] });
+  const props = await json<{ items: SubjectRow[] }>(
+    await call(`/api/v1/drama-projects/${p.id}/subjects?kind=prop`),
+  );
+  expect(props.items).toMatchObject([{ name: '铜戒', displayPrompt: exactThreshold }]);
   const detail = await json<SubjectRow & { episodeIds: string[] }>(await call(path(s.id)));
   expect(detail.episodeIds.sort()).toEqual(episodes.map((e) => e.id).sort());
   expect(detail).not.toHaveProperty('artStyle');
@@ -172,10 +253,127 @@ it('extracts three episodes, merges exact kind/name once, records appearances, a
   expect((await task(p.id, fields.id)).state).toBe('succeeded');
   expect((await get(s.id)).attributes).toMatchObject({ appearance: '银发' });
   expect(f.modelRequests.length).toBe(before + 1);
+  expect(f.modelRequests[before]!.body.temperature).toBe(0.2);
+  expect(promptMessages(f.modelRequests[before]!.body)[0]).toContain('影视角色设定整理助手');
   expect(
     (await f.pool.query('SELECT count(*) FROM mio_asset_history WHERE project_id=$1', [p.id]))
       .rows[0].count,
   ).toBe('0');
+});
+
+it.each(['known', 'unknown'] as const)(
+  'preserves the subject task boundary after a %s supplemental failure',
+  async (mode) => {
+    const p = await project();
+    const e = await episode(p.id, 1);
+    const chat = await f.chat();
+    f.respond(JSON.stringify({ subjects: [extracted()] }));
+    f.respond(
+      mode === 'known' ? '{}' : '{"missingCharacters":[]}',
+      mode === 'unknown' ? 'incomplete' : undefined,
+    );
+    if (mode === 'known') {
+      f.respond('{}');
+      f.respond('{"items":[]}');
+      f.respond('{"items":[]}');
+    }
+    const before = f.modelRequests.length;
+    const endpoint = `/api/v1/drama-projects/${p.id}/script/extract-subjects`;
+    const input = {
+      requestId: randomUUID(),
+      sourceRevision: 1,
+      episodeIds: [e.id],
+      modelRef: chat.modelRef,
+    };
+    const admitted = await json<Task>(await call(endpoint, input), 202);
+    const settled = await task(p.id, admitted.id);
+    expect(settled.state).toBe(mode === 'known' ? 'succeeded' : 'unknown');
+    expect(settled.observations).toHaveLength(mode === 'known' ? 5 : 2);
+    const list = await json<{ items: SubjectRow[] }>(
+      await call(`/api/v1/drama-projects/${p.id}/subjects`),
+    );
+    if (mode === 'known')
+      expect(list.items).toMatchObject([{ name: '阿青', displayPrompt: '黑发，蓝色长衫' }]);
+    else expect(list.items).toEqual([]);
+    expect(await json(await call(endpoint, input), 202)).toMatchObject({ id: admitted.id });
+    expect(f.modelRequests.length - before).toBe(mode === 'known' ? 5 : 2);
+  },
+);
+
+it('enriches distinct exact names even when reference labels normalize their spacing', async () => {
+  const p = await project();
+  const firstName = '型号 A  01';
+  const secondName = '型号 A 01';
+  const e = await episode(p.id, 1, `柜台有 ${firstName} 与 ${secondName}，二者需要分别备查。`);
+  const chat = await f.chat();
+  const prompt = '圆铜外壳边缘留有细窄磨痕，底面有浅淡的编号刻线。'.repeat(8);
+  f.respond(
+    JSON.stringify({
+      subjects: [
+        { ...extracted(firstName, 'prop'), displayPrompt: '👨‍👩‍👧‍👦'.repeat(20) },
+        extracted(secondName, 'prop'),
+      ],
+    }),
+  );
+  emptyAudits(1);
+  f.respond(
+    JSON.stringify({
+      items: [
+        { ref: 'S01', displayPrompt: prompt },
+        { ref: 'S02', displayPrompt: '背面' + prompt },
+      ],
+    }),
+  );
+  const before = f.modelRequests.length;
+  const admitted = await json<Task>(
+    await call(`/api/v1/drama-projects/${p.id}/script/extract-subjects`, {
+      requestId: randomUUID(),
+      sourceRevision: 1,
+      episodeIds: [e.id],
+      modelRef: chat.modelRef,
+    }),
+    202,
+  );
+  expect(await task(p.id, admitted.id)).toMatchObject({
+    state: 'succeeded',
+    output: [
+      { name: firstName, displayPrompt: prompt },
+      { name: secondName, displayPrompt: '背面' + prompt },
+    ],
+  });
+  const enrichment = promptMessages(f.modelRequests[before + 2]!.body).at(-1)!;
+  expect(enrichment).toContain('"ref":"S01","kind":"prop","name":"型号 A  01"');
+  expect(enrichment).toContain('"ref":"S02","kind":"prop","name":"型号 A 01"');
+  expect(f.modelRequests.length - before).toBe(3);
+});
+
+it('stops auditing and keeps the original merged output when the next role exceeds 54', async () => {
+  const p = await project();
+  const first = await episode(p.id, 1, '船夫走到码头。');
+  const second = await episode(p.id, 2, '第二段陈述。');
+  const chat = await f.chat();
+  const initial = Array.from({ length: 54 }, (_, index) => extracted(`角色${index + 1}`));
+  f.respond(JSON.stringify({ subjects: initial }));
+  f.respond('{"subjects":[]}');
+  f.respond(JSON.stringify({ missingCharacters: [extracted('船夫')] }));
+  const before = f.modelRequests.length;
+  const admitted = await json<Task>(
+    await call(`/api/v1/drama-projects/${p.id}/script/extract-subjects`, {
+      requestId: randomUUID(),
+      sourceRevision: 1,
+      episodeIds: [first.id, second.id],
+      modelRef: chat.modelRef,
+    }),
+    202,
+  );
+  const settled = await task(p.id, admitted.id);
+  expect(settled).toMatchObject({ state: 'failed', errorCode: 'SUBJECT_OUTPUT_TOO_LARGE' });
+  expect((settled.output as SubjectRow[]).map(({ name }) => name)).toEqual(
+    initial.map(({ name }) => name),
+  );
+  expect(settled.observations).toHaveLength(3);
+  expect(f.modelRequests.length - before).toBe(3);
+  expect(await json(await call(`/api/v1/drama-projects/${p.id}/subjects`))).toEqual({ items: [] });
 });
 
 it('rejects invalid prop/model outputs once, deterministic chunks before dispatch, and conflicted or unknown work never overwrites or resends', async () => {
@@ -263,7 +461,10 @@ it('rejects invalid prop/model outputs once, deterministic chunks before dispatc
     expect(frozen.chunks.length).toBeGreaterThan(1);
     expect(frozen.chunks.map((chunk: { text: string }) => chunk.text).join('')).toBe(e.text);
     for (let index = 0; index < frozen.chunks.length; index++)
-      f.respond(JSON.stringify({ subjects: [extracted()] }));
+      f.respond(
+        JSON.stringify({ subjects: [{ ...extracted(), displayPrompt: expandedCharacter }] }),
+      );
+    emptyAudits(frozen.chunks.length);
     await call(
       `/api/v1/drama-episodes/${e.id}/script`,
       { requestId: randomUUID(), baseRevision: e.revision, text: '并发改稿' },
@@ -486,8 +687,8 @@ it('sends the six-layer three_view compiler upstream while candidates, task view
   });
   const request = JSON.parse(String(f.imageTransport.mock.calls.at(-1)![1]?.body));
   expect(request.prompt).toContain('PRIVATE_PROFILE_DNA');
-  expect(request.prompt).toContain('Horizontal four-panel character sheet');
-  expect(request.prompt).toContain('Pure white');
+  expect(request.prompt).toContain('右侧等宽等高的正面、左侧和背面全身辅视图横向排列');
+  expect(request.prompt).toContain('纯白背景');
   expect(request.prompt).toContain(s.displayPrompt);
   const candidates = await json<{ items: CandidateRow[] }>(await call(`${path(s.id)}/candidates`));
   expect(candidates.items).toHaveLength(1);
@@ -977,11 +1178,9 @@ it('compiles scene and prop layout variants without changing the display facts',
     revision: 1,
     primaryCandidateId: null,
   };
-  expect(compileSubjectPrompt(base, '水彩', 'three_view', true)).toContain(
-    'Empty establishing scenes only',
-  );
+  expect(compileSubjectPrompt(base, '水彩', 'three_view', true)).toContain('无人空镜');
   expect(compileSubjectPrompt({ ...base, kind: 'prop' }, '水彩', 'single', false)).toContain(
-    'isolated complete object on pure white',
+    '纯白背景，孤立物体',
   );
   expect(base.displayPrompt).toBe('青石街道');
 });

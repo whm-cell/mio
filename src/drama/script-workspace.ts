@@ -4,7 +4,15 @@ import { DramaError } from './contracts.ts';
 import type { WorkspaceRow } from './contracts.ts';
 import type { DramaDatabase } from './database.ts';
 import { checkRevision, workspaceColumns } from './database.ts';
-import type { ScriptRevision, ScriptStructure, StructureRow } from './script-contracts.ts';
+import type {
+  ScriptRevision,
+  ScriptStructure,
+  StructureItem,
+  StructureRow,
+} from './script-contracts.ts';
+
+type SummaryItem = Pick<StructureItem, 'itemId' | 'title' | 'summary'>;
+type StructureSummary = Omit<ScriptStructure, 'items'> & { readonly items: readonly SummaryItem[] };
 
 export const structureColumns = `revision,data,published_revision AS "publishedRevision",published_data AS "publishedData"`;
 const revisionColumns = `id,revision,source,text,stage,structure,restored_from AS "restoredFrom",created_at AS "createdAt"`;
@@ -41,14 +49,43 @@ export class ScriptWorkspace {
     client: Pick<PoolClient, 'query'>,
     projectId: string,
   ): Promise<StructureRow | null> {
-    return (
-      (
-        await client.query<StructureRow>(
-          `SELECT ${structureColumns} FROM mio_drama_structures WHERE project_id=$1`,
-          [projectId],
-        )
-      ).rows[0] ?? null
+    const { rows } = await client.query<StructureRow>(
+      `SELECT ${structureColumns} FROM mio_drama_structures WHERE project_id=$1`,
+      [projectId],
     );
+    return rows[0] ?? null;
+  }
+
+  async taskSource(client: PoolClient, projectId: string) {
+    return (
+      await client.query<WorkspaceRow & { current: ScriptStructure | null }>(
+        `SELECT ${workspaceColumns},
+        (SELECT data FROM mio_drama_structures s WHERE s.project_id=w.project_id) AS current
+       FROM mio_drama_script_workspaces w WHERE project_id=$1`,
+        [projectId],
+      )
+    ).rows[0]!;
+  }
+
+  /** Dialogue uses only outline fields and never transfers episode bodies from PostgreSQL. */
+  async dialogueStructure(client: PoolClient, ownerId: string, projectId: string) {
+    const { rows } = await client.query<{
+      readonly data: StructureSummary | null;
+      readonly publishedItemIds: readonly string[] | null;
+    }>(
+      `SELECT CASE WHEN data IS NULL OR data='null'::jsonb THEN NULL ELSE
+        (data - 'items') || jsonb_build_object('items',ARRAY(
+          SELECT jsonb_build_object('itemId',item->'itemId','title',item->'title','summary',item->'summary')
+          FROM jsonb_array_elements(data->'items') WITH ORDINALITY i(item,position) ORDER BY position
+        )) END AS data,
+        CASE WHEN jsonb_typeof(published_data->'items')='array' THEN ARRAY(
+          SELECT item->>'itemId' FROM jsonb_array_elements(published_data->'items')
+            WITH ORDINALITY i(item,position) ORDER BY position
+        ) END AS "publishedItemIds"
+       FROM mio_drama_structures WHERE owner_id=$1 AND project_id=$2`,
+      [ownerId, projectId],
+    );
+    return rows[0] ?? null;
   }
 
   async requireStructure(

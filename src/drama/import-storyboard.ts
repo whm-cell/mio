@@ -5,11 +5,12 @@ import { DramaError } from './contracts.ts';
 import type { EpisodeRow } from './contracts.ts';
 import { episodeColumns } from './database.ts';
 import type { ImportedEpisode, ImportedShot } from './imports/index.ts';
+import { emptyEpisodeDetails, emptyScriptDesign, MAX_DRAMA_EPISODES } from './script-contracts.ts';
 import type { ScriptStructure, StructureItem, StructureRow } from './script-contracts.ts';
 import { structureFitsBudget } from './structure-limits.ts';
 import { insertShotRows, insertStoryboardSets } from './storyboard-persistence.ts';
 
-interface WorkbookEpisode extends StructureItem {
+interface WorkbookEpisode extends Pick<StructureItem, 'itemId' | 'title' | 'summary' | 'text'> {
   readonly id: string;
   readonly episodeNumber: number;
   readonly shots: readonly ImportedShot[];
@@ -50,20 +51,20 @@ function buildStructure(
   );
   const structure: ScriptStructure = {
     schema: 'mio.drama.structure.v1',
-    worldbuilding: previous?.worldbuilding ?? '',
-    scriptDesign: previous?.scriptDesign ?? '',
+    scriptDesign: previous?.scriptDesign ?? emptyScriptDesign,
     subjects: previous?.subjects ?? [],
     items: [
       ...importedEpisodes.map(({ itemId, title, summary, text }) => ({
         itemId,
         title,
+        ...emptyEpisodeDetails,
         summary,
         text,
       })),
       ...retained,
     ],
   };
-  if (structure.items.length > 10)
+  if (structure.items.length > MAX_DRAMA_EPISODES)
     throw new DramaError(HTTP_STATUS.CONFLICT, 'STRUCTURE_EPISODE_LIMIT');
   if (!structureFitsBudget(structure))
     throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'IMPORT_TOO_LARGE');

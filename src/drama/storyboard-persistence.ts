@@ -1,8 +1,8 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { DramaError } from './contracts.ts';
-import type { ShotFields, StoryboardSetRow } from './storyboard-contracts.ts';
-import { emptyCreationForm } from './storyboard-contracts.ts';
+import type { ShotDirectorMeta, ShotFields, StoryboardSetRow } from './storyboard-contracts.ts';
+import { emptyCreationForm, shotDirectorMeta } from './storyboard-contracts.ts';
 
 export const storyboardSetColumns = `id,project_id AS "projectId",episode_id AS "episodeId",
   source_id AS "sourceId",version,revision,is_current AS "isCurrent",created_at AS "createdAt"`;
@@ -11,6 +11,10 @@ export const shotSelect = `SELECT s.id,s.project_id AS "projectId",v.episode_id 
   s.description,s.framing,s.camera_motion AS "cameraMotion",s.angle,s.composition,s.lighting,
   s.ambient_sound AS "ambientSound",s.dialogues,s.duration_seconds AS "durationSeconds",
   s.image_prompt AS "imagePrompt",s.video_prompt AS "videoPrompt",s.creation_form AS "creationForm",
+  COALESCE(s.director_meta->>'shotGoal','') AS "shotGoal",
+  COALESCE(s.director_meta->>'emotionalTone','') AS "emotionalTone",
+  COALESCE(s.director_meta->'soundEffects','[]'::jsonb) AS "soundEffects",
+  COALESCE(s.director_meta->>'bgmMood','') AS "bgmMood",
   s.final_image_candidate_id AS "finalImageCandidateId",s.final_video_candidate_id AS "finalVideoCandidateId",
   s.revision,ARRAY(SELECT subject_id FROM mio_drama_shot_subjects r
     WHERE r.shot_id=s.id ORDER BY r.position) AS "subjectIds"
@@ -24,11 +28,10 @@ export interface StoryboardSetSeed {
   readonly revision?: number;
 }
 
-export type ShotSeed = Omit<
-  ShotFields,
-  'imagePrompt' | 'videoPrompt' | 'creationForm' | 'subjectIds'
-> &
-  Partial<Pick<ShotFields, 'imagePrompt' | 'videoPrompt' | 'creationForm' | 'subjectIds'>> & {
+type OptionalShotSeedField =
+  'imagePrompt' | 'videoPrompt' | 'creationForm' | 'subjectIds' | keyof ShotDirectorMeta;
+export type ShotSeed = Omit<ShotFields, OptionalShotSeedField> &
+  Partial<Pick<ShotFields, OptionalShotSeedField>> & {
     readonly id: string;
     readonly setId: string;
     readonly sortOrder: number;
@@ -38,7 +41,11 @@ export type ShotSeed = Omit<
 
 const rowFields = `"shotNumber" integer,description text,framing text,"cameraMotion" text,angle text,
   composition text,lighting text,"ambientSound" text,dialogues jsonb,"durationSeconds" integer,
-  "imagePrompt" text,"videoPrompt" text,"creationForm" jsonb`;
+  "imagePrompt" text,"videoPrompt" text,"creationForm" jsonb,"directorMeta" jsonb`;
+
+function encodeShotRows<T extends Partial<ShotDirectorMeta>>(shots: readonly T[]) {
+  return JSON.stringify(shots.map((shot) => ({ ...shot, directorMeta: shotDirectorMeta(shot) })));
+}
 
 export function checkSetRevision(
   current: Pick<StoryboardSetRow, 'revision'> | null,
@@ -72,14 +79,14 @@ export async function insertShotRows(
   shots: readonly ShotSeed[],
 ): Promise<void> {
   if (shots.length === 0) return;
-  const input = JSON.stringify(shots);
+  const input = encodeShotRows(shots);
   await client.query(
     `INSERT INTO mio_drama_shots(id,owner_id,project_id,set_id,sort_order,shot_number,description,
       framing,camera_motion,angle,composition,lighting,ambient_sound,dialogues,duration_seconds,
-      image_prompt,video_prompt,creation_form,final_image_candidate_id,final_video_candidate_id)
+      image_prompt,video_prompt,creation_form,director_meta,final_image_candidate_id,final_video_candidate_id)
     SELECT id,$1,$2,"setId","sortOrder","shotNumber",description,framing,"cameraMotion",angle,
       composition,lighting,"ambientSound",dialogues,"durationSeconds",COALESCE("imagePrompt",''),
-      COALESCE("videoPrompt",''),COALESCE("creationForm",$4::jsonb),"finalImageCandidateId","finalVideoCandidateId"
+      COALESCE("videoPrompt",''),COALESCE("creationForm",$4::jsonb),"directorMeta","finalImageCandidateId","finalVideoCandidateId"
     FROM jsonb_to_recordset($3::jsonb) AS s(id uuid,"setId" uuid,"sortOrder" integer,${rowFields},
       "finalImageCandidateId" uuid,"finalVideoCandidateId" uuid)`,
     [ownerId, projectId, input, JSON.stringify(emptyCreationForm)],
@@ -103,13 +110,13 @@ export async function writeShotFields(
   projectId: string,
   shots: readonly (ShotFields & { readonly id: string })[],
 ): Promise<readonly { id: string; revision: number }[]> {
-  const input = JSON.stringify(shots);
+  const input = encodeShotRows(shots);
   const { rows } = await client.query<{ id: string; revision: number }>(
     `UPDATE mio_drama_shots s SET shot_number=f."shotNumber",description=f.description,
       framing=f.framing,camera_motion=f."cameraMotion",angle=f.angle,composition=f.composition,
       lighting=f.lighting,ambient_sound=f."ambientSound",dialogues=f.dialogues,
       duration_seconds=f."durationSeconds",image_prompt=f."imagePrompt",video_prompt=f."videoPrompt",
-      creation_form=f."creationForm",revision=s.revision+1
+      creation_form=f."creationForm",director_meta=f."directorMeta",revision=s.revision+1
     FROM jsonb_to_recordset($3::jsonb) AS f(id uuid,${rowFields})
     WHERE s.owner_id=$1 AND s.project_id=$2 AND s.id=f.id RETURNING s.id,s.revision`,
     [ownerId, projectId, input],

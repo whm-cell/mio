@@ -1638,6 +1638,27 @@ export function apply(ctx: Context) {
     );
   });
 
+  it('keeps media tools and their disabled disclaimers out of script dialogue', async () => {
+    const response = await call('/api/v1/conversations', 'POST', { purpose: 'drama-script' });
+    expect(response.status, await response.clone().text()).toBe(201);
+    const { id } = (await response.json()) as { id: string };
+    const start = chatRequests.length;
+    const submitted = await call(`/api/v1/conversations/${id}/messages`, 'POST', {
+      requestId: 'drama-text-only',
+      text: '续写下一集的对白。',
+    });
+    expect(submitted.status, await submitted.clone().text()).toBe(202);
+    expect(await waitReceiptStatus(id, 'drama-text-only')).toMatchObject({ status: 'completed' });
+    const requests = chatRequests.slice(start);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.tools.map(({ function: tool }) => tool?.name)).toEqual(['counted_fixture']);
+    const modelInput = requests[0]!.messages
+      .map(({ content }) => extractMessageText(content))
+      .join('\n');
+    expect(modelInput).toContain('【剧本创作工作区】');
+    expect(modelInput).not.toMatch(/【生图与改图能力】|【图片素材查看能力】|【视频生成能力】/u);
+  });
+
   it('shows only the public image in workbench history while preserving the real DSH tool image in all history', async () => {
     const conversationId = await createConversation();
     const requestId = 'workbench-history-tool';

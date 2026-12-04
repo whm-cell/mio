@@ -1,4 +1,8 @@
 import {
+  MAX_STRUCTURE_SUBJECT_DESCRIPTION_BYTES,
+  MAX_STRUCTURE_SUBJECT_NAME_BYTES,
+} from '../../../src/drama/script-contracts.ts';
+import {
   boolean,
   choice,
   entity,
@@ -27,11 +31,17 @@ import { optionalTime, resultCompletionColumns, sourceTime } from './time.ts';
 export const subjectKind = choice('character', 'scene', 'prop');
 const stage = choice('draft', 'dialogue', 'structured', 'published');
 
-const structure = object({
+const legacyStructure = object({
   schema: choice('mio.drama.structure.v1'),
   worldbuilding: plainText,
   scriptDesign: plainText,
-  subjects: items(object({ kind: subjectKind, name: named(100), description: plainText })),
+  subjects: items(
+    object({
+      kind: subjectKind,
+      name: text(MAX_STRUCTURE_SUBJECT_NAME_BYTES, 1),
+      description: optional(text(MAX_STRUCTURE_SUBJECT_DESCRIPTION_BYTES), ''),
+    }),
+  ),
   items: items(object({ itemId: uuid, title: named(100), summary: plainText, text: plainText })),
 });
 
@@ -47,8 +57,8 @@ const workspace = object({
   text: plainText,
   parsedText: maybe(text()),
   revision,
-  structure: maybe(structure),
-  publishedStructure: maybe(structure),
+  structure: maybe(legacyStructure),
+  publishedStructure: maybe(legacyStructure),
   publishedRevision: maybe(positive),
   lastUploadedFile: maybe(
     object({ ...scriptSourceFields, createdAt: sourceTime('script_workspaces.last_uploaded_at') }),
@@ -70,7 +80,7 @@ const scriptRevision = object({
   ),
   text: plainText,
   stage,
-  structure: maybe(structure),
+  structure: maybe(legacyStructure),
   restoredFrom: maybe(uuid),
   episodeId: maybe(uuid),
   createdAt: sourceTime('script_revisions.created_at'),
@@ -310,4 +320,4 @@ export type LegacyShot = ReturnType<typeof shot>;
 export type LegacySubject = ReturnType<typeof subject>;
 export type LegacyComposition = ReturnType<typeof composition>;
 export type LegacyFrozenDraft = ReturnType<typeof frozenDraft>;
-export type LegacyStructure = ReturnType<typeof structure>;
+export type LegacyStructure = ReturnType<typeof legacyStructure>;

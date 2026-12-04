@@ -13,6 +13,7 @@ import * as Providers from '../../src/providers/service.ts';
 import type { ModelTransport } from '../../src/integrations/onelink/models.ts';
 import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
 import type { dramaFixture } from './fixture.ts';
+import { episodeDraft, scriptBlueprint } from './script-plan-fixture.ts';
 
 type Fixture = Awaited<ReturnType<typeof dramaFixture>>;
 const taskPath = (project: string, taskId: string) => `${project}/tasks/${taskId}`;
@@ -107,15 +108,21 @@ export async function runStoryboardMilestone(f: Fixture): Promise<void> {
     { title: '渡口', summary: '顺着纸条找到渡口。', text: '阿青来到渡口调查线索。' },
     { title: '回家', summary: '祖母听到奇遇。', text: '阿青回家向祖母讲述这一夜。' },
   ];
+  const drafts = summaries.map(({ title, text }, index) => ({
+    ...episodeDraft(index + 1),
+    title,
+    text,
+  }));
+  f.respond(JSON.stringify(scriptBlueprint));
   f.respond(
     JSON.stringify({
-      schema: 'mio.drama.structure.v1',
-      worldbuilding: '雨夜古城',
-      scriptDesign: '循线找人',
-      subjects: [{ kind: 'character', name: '阿青', description: '撑折伞的青年人' }],
-      items: summaries.map((item, index) => ({ ref: `E0${index + 1}`, ...item })),
+      episodes: drafts.map(({ text, ...outline }, index) => {
+        void text;
+        return { episodeNumber: index + 1, ...outline };
+      }),
     }),
   );
+  for (const draft of drafts) f.respond(JSON.stringify(draft));
   const confirmation = await submit(`${script}/confirm`, {
     baseRevision: written.revision,
     episodeCount: 3,
@@ -150,6 +157,14 @@ export async function runStoryboardMilestone(f: Fixture): Promise<void> {
       }),
     );
   }
+  for (let index = 0; index < episodes.length; index++) {
+    f.respond('{"missingCharacters":[]}');
+  }
+  const fittedAppearance =
+    '黑发齐耳，眉毛平直，左侧衣襟缝有暗纹。青色长衫是旧棉布，袖口略深，掌心撑一把带竹骨的灰布折伞。'.repeat(
+      4,
+    );
+  f.respond(JSON.stringify({ items: [{ ref: 'S01', displayPrompt: fittedAppearance }] }));
   await submit(`${script}/extract-subjects`, {
     sourceRevision: published.revision,
     episodeIds: episodes.map(({ id }) => id),
@@ -158,7 +173,7 @@ export async function runStoryboardMilestone(f: Fixture): Promise<void> {
   const { items: subjects } = await call<{ items: SubjectRow[] }>(
     `${project}/subjects?kind=character&episodeId=${firstEpisode.id}`,
   );
-  expect(subjects).toMatchObject([{ name: '阿青' }]);
+  expect(subjects).toMatchObject([{ name: '阿青', displayPrompt: fittedAppearance }]);
   const subject = subjects[0]!;
   const subjectPath = `/api/v1/drama-subjects/${subject.id}`;
   await submit(`${subjectPath}/generations`, {
@@ -182,17 +197,25 @@ export async function runStoryboardMilestone(f: Fixture): Promise<void> {
       schema: 'mio.drama.storyboard.v1',
       shots: [
         {
-          description: '@[R01]在石桥上拾起纸条。',
+          description:
+            '@[R01]在石桥栏杆旁折起伞沿，低头弯腰拾起纸条。她戒备地向身后张望，前景露出湿石台，河面在后景，结束时纸条停在左手掌心。',
           framing: '近景',
           cameraMotion: '固定机位',
           angle: '平视拍摄',
           composition: '三分法构图',
-          lighting: '路灯映在湿石板',
+          lighting:
+            '路灯从桥上右后方打下暖色硬光，河面反射冷色辅光，湿石板亮出一条斜线，栏杆在人物左脚旁投下长影。',
           ambientSound: '雨声',
           dialogues: [],
-          imagePrompt: '@[R01]弯腰拾起纸条，背景是雨中的石桥',
-          videoPrompt: '她抬起折伞，手伸向纸条',
+          imagePrompt:
+            '特写定格在@[R01]弯腰捡纸条时，她穿深色长袖雨衣，前景有湿石台和白纸，背景是雨雾笼罩的石桥和河面，路灯暖光从右后方勾亮她的肩线。',
+          videoPrompt:
+            '镜头缓慢推向石台，@[R01]抬起折伞，湿石板上的雨点跳动，她弯腰把纸条捡起，最后把纸条放到左手掌心。暖色路灯从右后照进画面，雨声持续。',
           durationSeconds: 5,
+          shotGoal: '展示主人公在石桥上拿到纸条',
+          emotionalTone: '小心试探',
+          soundEffects: [],
+          bgmMood: '',
         },
       ],
     }),

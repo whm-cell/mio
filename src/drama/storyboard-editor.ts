@@ -24,6 +24,7 @@ import {
   syncCreationForm,
 } from './storyboard-references.ts';
 import { copiedShotMedia, insertCopiedShotMedia, syncCopiedShotMedia } from './storyboard-copy.ts';
+import { shotDirectorMeta } from './storyboard-contracts.ts';
 import type {
   ShotCandidateInput,
   ShotCandidateRow,
@@ -255,6 +256,7 @@ export class StoryboardEditor {
     const [parsed] = parseStoryboardWorkbook(file.bytes, 'episode');
     const shots = parsed!.shots.map((shot) => ({
       ...shot,
+      ...shotDirectorMeta({}),
       imagePrompt: '',
       videoPrompt: '',
       subjectIds: [],

@@ -12,6 +12,7 @@ import { assertTemplateVersion } from './contracts.ts';
 import type {
   PromptInput,
   PromptModelCaller,
+  PromptModelRequest,
   StructuredPromptSpec,
   ValidationIssue,
 } from './contracts.ts';
@@ -107,7 +108,10 @@ export function createPromptRuntime(ports: PromptRuntimePorts): PromptRuntime {
     input: PromptInput,
     purpose: 'structured' | 'structured-repair' | 'prompt-text',
     observations: ModelObservation[],
-    maxOutputTokens?: number,
+    {
+      maxOutputTokens,
+      temperature,
+    }: Pick<PromptModelRequest, 'maxOutputTokens' | 'temperature'> = {},
   ) =>
     ports.callModel({
       ownerId: request.ownerId,
@@ -119,6 +123,7 @@ export function createPromptRuntime(ports: PromptRuntimePorts): PromptRuntime {
         ? {}
         : { reasoningEffort: request.reasoningEffort }),
       ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+      ...(temperature === undefined ? {} : { temperature }),
       async observe(observation) {
         observations.push(observation);
         await request.observe(observation);
@@ -144,7 +149,11 @@ export function createPromptRuntime(ports: PromptRuntimePorts): PromptRuntime {
             : { status: 'failed', error: blocked, observations };
         assertTemplateVersion(request.spec.templateVersion);
         const input = request.spec.buildInput(request.input);
-        const first = await attempt(request, input, 'structured', observations);
+        const first = await attempt(request, input, 'structured', observations, {
+          ...(request.spec.temperature === undefined
+            ? {}
+            : { temperature: request.spec.temperature }),
+        });
         if (first.status !== 'succeeded') return { ...first, observations };
         if (first.observation.finish === 'max-tokens')
           return { status: 'failed', error: 'MODEL_OUTPUT_TRUNCATED', observations };
@@ -164,7 +173,12 @@ export function createPromptRuntime(ports: PromptRuntimePorts): PromptRuntime {
           { ...input, prompt: repair.prompt },
           'structured-repair',
           observations,
-          repair.maxOutputTokens,
+          {
+            ...(repair.maxOutputTokens === undefined
+              ? {}
+              : { maxOutputTokens: repair.maxOutputTokens }),
+            temperature: repair.temperature ?? 0.1,
+          },
         );
         if (second.status !== 'succeeded') return { ...second, observations };
         if (second.observation.finish === 'max-tokens')

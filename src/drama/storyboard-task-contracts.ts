@@ -8,6 +8,11 @@ import type { SubjectRow } from './subject-contracts.ts';
 export const STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST = 'STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST';
 export type StoryboardTaskAction = 'storyboard_generate' | 'storyboard_rework';
 
+export interface StoryboardTotals {
+  readonly count: number;
+  readonly durationSeconds: number;
+}
+
 export interface GenerateStoryboardInput {
   readonly requestId: string;
   readonly modelRef: string;
@@ -82,11 +87,13 @@ export interface StoryboardPromptContext {
 }
 export interface StoryboardGeneratePromptInput extends StoryboardPromptContext {
   readonly text: string;
+  readonly partial?: boolean;
 }
 export interface StoryboardReworkPromptInput extends StoryboardPromptContext {
   readonly mode: ReworkStoryboardInput['mode'];
   readonly shots: readonly StoryboardTaskShot[];
   readonly partial: boolean;
+  readonly outsideSelection?: StoryboardTotals;
 }
 
 export interface StoryboardTaskPlanBase extends StoryboardPromptContext {
@@ -102,6 +109,7 @@ export interface StoryboardReworkPlan extends StoryboardTaskPlanBase {
   readonly shots: readonly StoryboardTaskShot[];
   /** End offsets of contiguous, non-empty chunks of shots. */
   readonly chunkEnds: readonly number[];
+  readonly outsideSelection?: StoryboardTotals;
 }
 
 export interface StoryboardGenerationResult {

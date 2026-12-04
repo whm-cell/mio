@@ -8,6 +8,7 @@ import type { DramaScope } from './drama-media.ts';
 import type { PlacedShot } from './transform-boards.ts';
 import { archive, identity, issue, nativeId, stableId, unique } from './transform-core.ts';
 import { voiceRef } from './transform-subjects.ts';
+import { shotDirectorMeta } from '../../../src/drama/storyboard-contracts.ts';
 
 type Subject = LegacyDrama['subjects'][number];
 type Candidate = MigrationShot['candidates'][number];
@@ -247,6 +248,7 @@ function projectShot(
       durationSeconds,
       imagePrompt: row.imagePrompt,
       videoPrompt: row.videoPrompt,
+      ...shotDirectorMeta({}),
       subjectIds,
       creationForm: form,
       revision: row.revision,

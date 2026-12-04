@@ -1,3 +1,4 @@
+import { MAX_DRAMA_EPISODES } from '../script-contracts.ts';
 import { importTooLarge, invalidImport } from './limits.ts';
 import { STORYBOARD_SHOT_FIELDS } from './shot-fields.ts';
 import type { ImportedEpisode, ImportedShot } from './shot-fields.ts';
@@ -131,11 +132,11 @@ export function readStoryboardWorkbook(
 ): readonly ImportedEpisode[] {
   const episodes: ImportedEpisode[] = [];
   const episodeNumbers = new Set<number>();
-  const maxSheets = scope === 'project' ? 10 : 1;
+  const maxSheets = scope === 'project' ? MAX_DRAMA_EPISODES : 1;
   let remainingDialogues = MAX_DIALOGUE_LINES;
   const sheetCountMessage =
     scope === 'project'
-      ? '项目级导入须有 1 至 10 张有效工作表'
+      ? `项目级导入须有 1 至 ${MAX_DRAMA_EPISODES} 张有效工作表`
       : '单集导入须有且仅有 1 张有效工作表';
   for (const sheet of readWorkbook(bytes)) {
     const [header, ...data] = sheet.rows;

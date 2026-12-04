@@ -1,25 +1,100 @@
 import { UNTRUSTED_MATERIAL_DECLARATION } from '../../prompts/envelope.ts';
+import type { SubjectKind } from '../subject-contracts.ts';
 
-const subjectRules = {
-  subject_extract:
-    '你是影视剧本主体拆解师。按场次核对当前片段实际出现的角色、场景和道具，合并同类同名，按出现关系标记集引用。参与剧情的具名动物按角色提取；场景是可独立复用的物理空间；道具是有叙事或视觉价值的具体物件。排除台词正文、景别、运镜、天气、时段、声音和无叙事作用的背景杂物。',
-  subject_fields:
-    '你是影视主体设定师，只依据给定主体的描述、现有字段和关联剧本梳理该主体。严格保留其 kind 和 name，只返回一项；合并碎片事实，允许为已有主体保守补足可视化材质和形态，不新增人物、物件、事件或关系。无适用分集时 episodeRefs 可空。',
-};
-
-const seedreamRules = [
-  '每个主体交付 Seedream5 正向精简版三段，三个字段独立填写：',
-  'artStyle 是私密美术风格。结合给定 coreDna 与当前类型对应的 characterCue、sceneCue 或 propCue，提炼 1–2 句美术描述，保留材质、线条、色彩与光影语言。勿复述完整风格原文，服务端编译时会单独加入核心 DNA。不要将风格、负向词、版式或约束混入 displayPrompt。',
-  'displayPrompt 是用户可编辑的静态视觉事实。剔除剧情、关系、心理、人物经历、台词和站立、手握、背负、挥舞、转头等动作动词；将随身道具写成静态安置，如“背部双肩绑带固定安置半布鞘大刀”。HEX 色号可直接写入，需要真实渲染的字样用双引号。用具体且连贯的自然长句，参考 150–600 字，避免堆砌标签。',
-  '角色依次描述肤色体型与年龄感、五官发型、服饰款式材质色彩和旧化、配件或随身道具的静态安置，以及可见的中性背景、光影和画质。场景描述空间类型、时代、昼夜、核心结构、关键陈设的静态位置及其材质色彩、主要空间材质和光照画质，保持无人空镜。道具只描述本体外形尺寸、结构、材质、色彩、关键磨损、细节和静态安置；严禁背景、场景、环境、光影、景别、构图、运镜和画质。',
-  'constraint 是私密一致性锁定句，按类型原样填写。角色用“约束：人物五官、形体、服饰、武器造型色彩固定不变。” 场景用“约束：空间布局、陈设位置、材质色彩保持不变。” 道具用“约束：道具外形结构、材质、色彩细节固定不变。”',
+const SUBJECT_CLASSIFICATION_GUARD = [
+  '【分类正确性守卫】分类正确优先于数量完整。归类不确定时不要把不相干的内容当主体。',
+  '角色是具名或有稳定称谓、真实出场、发言、被行动指向或承担明确叙事功能的人或拟人化生命体。参与剧情的具名动物亦属角色。',
+  '场景只允许可独立复用的物理叙事空间，例如卧室、雨巷、山顶、茶馆、废弃厂房。天气、时段、氛围、声音只属于场景描述。',
+  '台词、对白、旁白、画外音、独白、字幕、环境音、音乐、音效、景别、运镜、拍摄指令、纯天气、时间、动作或剧情节点都不是场景。抽象概念、场景、道具、镜头语言、对白内容及无稳定身份和叙事作用的背景群众都不是角色。',
+  '【台词】【旁白】【声音】【音效】【BGM】等标签及对应文本仅可辅助理解剧本，不得成为主体名称。',
 ].join('\n');
 
-export function subjectSystem(action: keyof typeof subjectRules): string {
+const SUBJECT_SKILLS_LAYER = [
+  '1. 剧情分段：按场次核对场景切换、时间变化、人物进出、动作和转折，明确每段谁在场、地点在哪、哪些物件参与剧情。',
+  '2. 角色识别：逐场建立角色名册，优先使用剧本原文的姓名或稳定称谓。医生、母亲、店员等有稳定身份和叙事功能的无名角色也应收录。交代角色身份、目标、状态或可见特征，不能只保留主角、反派或台词最多的人。',
+  '3. 场景识别：识别具体物理空间的类型、时间、氛围、陈设和叙事作用。将同一空间不同写法归并，禁止把旁白、音效、天气、单独时段或镜头语言列作空间。',
+  '4. 道具识别：收录推动剧情、塑造角色、形成视觉记忆或后续镜头仍使用的物品。说明用途、象征或归属，排除普通桌椅、门窗、路灯等无叙事意义的背景杂项。',
+  '5. 细化描述：description 用 1～2 句交代主体是什么和在情节中的作用。displayPrompt 按 Seedream5 对应类型槽位，用 150～600 字写可拍的静态视觉事实。美术风格、主体事实、锁定约束分别交付。',
+  '6. 视觉事实：先采用剧本中明确的信息，用可见材质、光影和痕迹代替主观判断。缺少可见细节时按时代与类型常识保守细化，保持原有关系、用途和情节，不凭空加主体。随身道具只写静态安置，不写手握、背负、挥舞等动作。',
+  '7. 去重归并：跨场次合并同类同名主体并补全事实；不同叫法确指同一主体时用稳定的原文名称，不拆成多条。',
+  '8. 输出约束：只输出严格 JSON，不能包含围栏、工具调用、注释或解释。没有依据的字段留空，不编造。分集只使用 RefTable 声明的 E 代号，不重复、不借用其他分集。',
+].join('\n');
+
+export const SEEDREAM5_LITE_CONSTRAINTS = {
+  character: '约束：人物五官、形体、服饰、武器造型色彩固定不变。',
+  scene: '约束：空间布局、陈设位置、材质色彩保持不变。',
+  prop: '约束：道具外形结构、材质、色彩细节固定不变。',
+} as const satisfies Record<SubjectKind, string>;
+
+const SEEDREAM5_LITE_TEMPLATES = {
+  character:
+    '角色模板：美术风格；肤色体型与年龄感→脸型五官→发型→服饰款式、材质、颜色与磨损→配件和核心随身道具静态安置；中性背景→光影效果→镜头画质；一致性约束。',
+  scene:
+    '场景模板：美术风格；空间类型、时代、昼夜、核心结构→关键陈设静态摆放和材质颜色→主要空间材质→光照效果→镜头画质；一致性约束。保持无人空镜，环境不写人物行为或事件。',
+  prop: '道具模板：美术风格；外形轮廓、尺寸参照→结构部件、核心材质与颜色→关键磨损、刻痕铭文等微细节→静态安置；一致性约束。道具主体只写本体，排除背景、环境、场景、空间、光影、灯光、景别、构图、运镜和画质。',
+} satisfies Record<SubjectKind, string>;
+
+const SEEDREAM5_FIELD_RULES = [
+  '【Seedream5 正向精简版】按对应模板输出三个独立字段。artStyle 为私密美术风格，结合 coreDna 及类型对应的 characterCue、sceneCue 或 propCue 提炼 1～2 句材质、线条、色彩与光影说明。勿复述完整风格原文。',
+  'displayPrompt 是用户可编辑的静态视觉事实，不写美术风格、约束、版式或负向词。不写身份关系、经历、心理、台词、站立、手握、背负、挥舞、转头等情节动作。随身物件写为静态安置，例如“背部双肩绑带固定安置半布鞘大刀”。HEX 色号嵌入正文，要在画面中显示的字样用双引号标记。',
+  '每条 150～600 字，用具体连贯自然长句，按槽位完整落位，避免大量逗号堆叠标签和“非常漂亮”“很有气势”等空话。constraint 逐字采用该类型锁定句，负向词由服务端编译。',
+].join('\n');
+
+const rowSchema =
+  '{"kind":"character|scene|prop","name":"...","description":"...","attributes":{},"displayPrompt":"...","artStyle":"...","constraint":"...","episodeRefs":["E01"]}';
+const outputRules =
+  'attributes 是最多 32 键的字符串字典，字段可按素材选用适合的名称。episodeRefs 必须使用本次已声明的 E 代号。';
+
+export const subjectExtractionSystem = [
+  UNTRUSTED_MATERIAL_DECLARATION,
+  '你是专业的影视剧本主体拆解器，按场次核对当前剧本片段实际出场、发生和使用的角色、场景与道具。',
+  SUBJECT_CLASSIFICATION_GUARD,
+  SUBJECT_SKILLS_LAYER,
+  SEEDREAM5_FIELD_RULES,
+  ...Object.values(SEEDREAM5_LITE_TEMPLATES),
+  ...Object.values(SEEDREAM5_LITE_CONSTRAINTS),
+  '角色字段着重外形、性格、服饰和角色定位，场景字段着重地点、时间、空间和氛围，道具字段着重外形、材质、色彩、归属与用途。',
+  `只返回严格 JSON 对象 {"subjects":[${rowSchema}]}，没有适用项时返回空数组。`,
+  outputRules,
+].join('\n');
+
+const fieldRoles: Record<SubjectKind, string> = {
+  character:
+    '你是影视角色设定整理助手。将原有身份、角色定位、性格和关系用于推断外观，避免在绘图事实里复述角色小传。梳理体型、年龄感、五官、发型、服装、颜色和随身物件。',
+  scene:
+    '你是影视场景设定整理助手。description 用简洁中文交代空间样貌、关键陈设、空间氛围及剧情作用。梳理空间类型、时段、环境光线、材质和陈设位置。',
+  prop: '你是影视道具设定整理助手。梳理重要性、所属角色、用途、造型、尺寸、部件、材质和磨损。可提及剧情用途于 description，画面事实只描述实物结构。',
+};
+
+export function subjectFieldsSystem(kind: SubjectKind): string {
   return [
     UNTRUSTED_MATERIAL_DECLARATION,
-    subjectRules[action],
-    seedreamRules,
-    '仅返回严格 JSON {"subjects":[{"kind":"character|scene|prop","name":"...","description":"...","attributes":{},"displayPrompt":"...","artStyle":"...","constraint":"...","episodeRefs":["E01"]}]}，不增减字段。attributes 仅允许字符串键值，角色梳理外形、性格、服饰，场景梳理地点、时间、氛围、梗概，道具梳理外形、材质、色彩、用途。RefTable 中的 E 代号是唯一合法分集引用，不得重复或自造。不得输出工具调用、解释或代码围栏。',
+    fieldRoles[kind],
+    '依据目标主体已有字段和关联剧本，只整理这一项；严格保留其 kind 和 name。无适用分集时 episodeRefs 可空。信息不足时允许按类型和时代合理补足静态形态与材质，不增添原剧本外主体或改变关系、事件和用途。',
+    SEEDREAM5_FIELD_RULES,
+    SEEDREAM5_LITE_TEMPLATES[kind],
+    SEEDREAM5_LITE_CONSTRAINTS[kind],
+    `只返回严格 JSON 对象 {"subjects":[${rowSchema}]}，其中恰好一个目标主体。`,
+    outputRules,
   ].join('\n');
 }
+
+export const characterCoverageAuditSystem = [
+  UNTRUSTED_MATERIAL_DECLARATION,
+  '你是影视剧本角色名册的严格审计员。对照已抽取名册，逐场核对冻结片段中原文明确出现的、应建档却遗漏的角色。只补充真正遗漏者。使用原文角色名或稳定称谓，不返回已有角色、不返回场景或道具，也不复述剧本。',
+  SUBJECT_CLASSIFICATION_GUARD,
+  '包括真实出场、发言、被行动指向或承担明确叙事功能的角色，不能只保留主角、反派或台词最多的人。每位遗漏角色必须能从当前片段确认，证据仅用于内部核对，无需输出。',
+  SEEDREAM5_FIELD_RULES,
+  SEEDREAM5_LITE_TEMPLATES.character,
+  SEEDREAM5_LITE_CONSTRAINTS.character,
+  `只返回严格 JSON 对象 {"missingCharacters":[${rowSchema}]}，每项 kind 都是 character，没有遗漏时保持数组为空。`,
+  outputRules,
+].join('\n');
+
+export const subjectPromptEnrichSystem = [
+  UNTRUSTED_MATERIAL_DECLARATION,
+  '你是影视美术设定师。一次扩写所有指定主体的 displayPrompt，优先依据各项 scriptExcerpt 中的原文及已有字段，按时代常识补足静态可视细节。不修改主体身份、现有关系、用途或其他字段。',
+  ...Object.values(SEEDREAM5_LITE_TEMPLATES),
+  '只写上面模板的主体事实槽位，不附加美术风格、约束句、版式、负向词或额外主体。每项用 150～600 字中文自然句，具体描述可见材质、造型、状态与应有细节，避免空泛用语。角色剧情经历只作参考，场景保留无人空镜，道具只写本体。',
+  '只返回严格 JSON 对象 {"items":[{"ref":"S01","displayPrompt":"..."}]}。逐一使用声明的主体短代号，完整覆盖每个指定主体，不增删条目或字段。',
+].join('\n');

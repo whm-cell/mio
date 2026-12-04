@@ -1,140 +1,135 @@
-import { createRefTable } from '../prompts/refs.ts';
-import { extractStrictJson } from '../prompts/contracts.ts';
-import type { ParseResult, StructuredPromptSpec } from '../prompts/contracts.ts';
+import type { ParseResult, PromptInput, StructuredPromptSpec } from '../prompts/contracts.ts';
 import { formatDataBlock } from '../prompts/envelope.ts';
-import { scriptSystem } from './prompts/script-templates.ts';
-import type { ScriptStructure, StructurePromptInput, TaskAction } from './script-contracts.ts';
+import {
+  episodeRegenerateSystem,
+  scriptBlueprintSystem,
+  scriptEpisodeContentSystem,
+  scriptOutlinesSystem,
+} from './prompts/script-templates.ts';
+import type { ScriptBlueprint, ScriptPromptSource, StructureItem } from './script-contracts.ts';
+import { parseBlueprint } from './structure-spec-blueprint.ts';
+import { parseEpisodeDraft, parseOutlines } from './structure-spec-episode.ts';
+import type {
+  EpisodeDraft,
+  EpisodeOutline,
+  episodeSubjectNames,
+} from './structure-spec-episode.ts';
 
-const schema = 'mio.drama.structure.v1';
-
-function refs(input: StructurePromptInput) {
-  const result = createRefTable('E', input.slots);
-  if (!result.ok) throw new TypeError('Invalid frozen episode references');
-  return result.value;
+type SubjectNames = ReturnType<typeof episodeSubjectNames>;
+export interface StructureOutlinesInput {
+  readonly sharedContext: string;
+  readonly subjectNames: SubjectNames;
+  readonly action: 'script_confirm' | 'script_resplit';
+  readonly episodeCount: number | null;
+  readonly episodeDurationSeconds: number | null;
+  readonly instruction: string;
 }
-function record(value: unknown, allowed: readonly string[]): value is Record<string, unknown> {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    !Array.isArray(value) &&
-    Object.keys(value).length === allowed.length &&
-    allowed.every((key) => key in value)
-  );
+export interface StructureEpisodeContentInput {
+  readonly sharedContext: string;
+  readonly subjectNames: SubjectNames;
+  readonly outline: EpisodeOutline;
+  readonly previousSummary: string;
 }
-function string(value: unknown, max: number): value is string {
-  return (
-    typeof value === 'string' &&
-    value.isWellFormed() &&
-    !value.includes('\u0000') &&
-    Buffer.byteLength(value) <= max
-  );
-}
-function invalid(path: readonly (string | number)[], message: string): ParseResult<never> {
-  return { ok: false, issues: [{ path, code: 'STRUCTURE_INVALID', message }] };
+export interface EpisodeRegenerateInput {
+  readonly sharedContext: string;
+  readonly subjectNames: SubjectNames;
+  readonly outline: Omit<StructureItem, 'itemId' | 'text'>;
+  readonly instruction: string;
 }
 
-/** Model text is parsed once here, including closed references and all domain fields. */
-function parse(raw: string, input: StructurePromptInput): ParseResult<ScriptStructure> {
-  const parsed = extractStrictJson(raw);
-  if (!parsed.ok) return parsed;
-  const value = parsed.value;
-  if (
-    Buffer.byteLength(raw) > 1024 * 1024 ||
-    !record(value, ['schema', 'worldbuilding', 'scriptDesign', 'subjects', 'items']) ||
-    value.schema !== schema ||
-    !string(value.worldbuilding, 65536) ||
-    !string(value.scriptDesign, 65536) ||
-    !Array.isArray(value.subjects) ||
-    value.subjects.length > 54 ||
-    !Array.isArray(value.items) ||
-    value.items.length !== input.slots.length
-  )
-    return invalid([], 'Expected mio.drama.structure.v1 with the declared episode count.');
-  const subjects: ScriptStructure['subjects'][number][] = [];
-  for (const [index, subject] of value.subjects.entries()) {
-    if (
-      !record(subject, ['kind', 'name', 'description']) ||
-      (subject.kind !== 'character' && subject.kind !== 'scene' && subject.kind !== 'prop') ||
-      !string(subject.name, 300) ||
-      subject.name.trim().length === 0 ||
-      !string(subject.description, 16384)
-    )
-      return invalid(['subjects', index], 'Invalid subject kind, name or description.');
-    subjects.push({ kind: subject.kind, name: subject.name, description: subject.description });
-  }
-  const table = refs(input);
-  const items: ScriptStructure['items'][number][] = [];
-  for (const [index, item] of value.items.entries()) {
-    if (
-      !record(item, ['ref', 'title', 'summary', 'text']) ||
-      typeof item.ref !== 'string' ||
-      !string(item.title, 400) ||
-      Array.from(item.title).length > 100 ||
-      item.title.trim().length === 0 ||
-      !string(item.summary, 12000) ||
-      Array.from(item.summary).length > 3000 ||
-      !string(item.text, 256 * 1024)
-    )
-      return invalid(['items', index], 'Invalid episode fields.');
-    const resolved = table.resolve(item.ref);
-    if (!resolved.ok) return resolved;
-    if (resolved.value !== input.slots[index]!.id)
-      return invalid(
-        ['items', index, 'ref'],
-        'Episode references must match the declared order exactly.',
-      );
-    items.push({
-      itemId: resolved.value,
-      title: item.title,
-      summary: item.summary,
-      text: item.text,
-    });
-  }
+export function structureSharedContext(
+  source: ScriptPromptSource,
+  blueprint?: ScriptBlueprint,
+): string {
+  return [
+    formatDataBlock('project', source.project),
+    ...(blueprint === undefined ? [] : [formatDataBlock('blueprint', JSON.stringify(blueprint))]),
+    formatDataBlock('script', source.text),
+  ].join('\n');
+}
+
+function scriptSpec<TInput, TOutput>(
+  templateVersion: string,
+  temperature: number,
+  buildInput: (input: TInput) => PromptInput,
+  parse: (raw: string, input: TInput) => ParseResult<TOutput>,
+): StructuredPromptSpec<TInput, TOutput> {
   return {
-    ok: true,
-    value: {
-      schema,
-      worldbuilding: value.worldbuilding,
-      scriptDesign: value.scriptDesign,
-      subjects,
-      items,
-    },
-  };
-}
-
-/** The three D2 specifications share one schema and the runtime's single repair budget. */
-export function structureSpec(
-  action: TaskAction,
-): StructuredPromptSpec<StructurePromptInput, ScriptStructure> {
-  const system = scriptSystem(action, schema);
-  const buildInput = (input: StructurePromptInput) => ({
-    system,
-    sharedContext:
-      formatDataBlock('project', input.context) +
-      '\n' +
-      formatDataBlock('episode_refs', refs(input).dictionary),
-    prompt:
-      `Action: ${action}; episodeCount: ${input.episodeCount}; episodeDurationSeconds: ${JSON.stringify(input.episodeDurationSeconds)}\n` +
-      (input.partial ? '当前输入是按顺序切分的一个剧本片段。\n' : '') +
-      formatDataBlock('instruction', input.instruction) +
-      '\n' +
-      formatDataBlock('script', input.text),
-  });
-  return {
-    templateVersion: `drama.${action}@v1`,
+    templateVersion,
+    temperature,
     minOutputTokens: 512,
     buildInput,
     parseAndValidate: parse,
     repair(input, raw, issues) {
       return {
-        prompt:
-          buildInput(input).prompt +
-          '\nRepair the invalid JSON once, keeping all source facts and declared refs.\n' +
-          formatDataBlock('invalid_output', raw) +
-          '\n' +
+        temperature: 0.1,
+        prompt: [
+          buildInput(input).prompt,
+          '输出有误。依据同一份创作资料一次性修正下列问题，仅返回完整的正确 JSON。',
+          formatDataBlock('invalid_output', raw),
           formatDataBlock('validation_issues', JSON.stringify(issues)),
+        ].join('\n'),
         parse: (text) => parse(text, input),
       };
     },
   };
 }
+
+export const structureBlueprintSpec = scriptSpec<
+  { readonly sharedContext: string },
+  ScriptBlueprint
+>(
+  'drama.script_confirm@v1',
+  0.2,
+  ({ sharedContext }) => ({
+    system: scriptBlueprintSystem,
+    sharedContext,
+    prompt: '通读原稿，提取剧本设计和主体库。',
+  }),
+  parseBlueprint,
+);
+
+export const structureOutlinesSpec = scriptSpec<StructureOutlinesInput, readonly EpisodeOutline[]>(
+  'drama.script_outlines@v1',
+  0.3,
+  (input) => ({
+    system: scriptOutlinesSystem,
+    sharedContext: input.sharedContext,
+    prompt: [
+      input.action === 'script_resplit'
+        ? '重新分集：按目标和本轮指令重排现有剧本。'
+        : '按剧情自然拆集并交付全部大纲。',
+      `episodeCount: ${input.episodeCount}; episodeDurationSeconds: ${input.episodeDurationSeconds}`,
+      formatDataBlock('instruction', input.instruction),
+    ].join('\n'),
+  }),
+  (raw, input) => parseOutlines(raw, input.subjectNames, input.episodeCount),
+);
+
+export const structureEpisodeContentSpec = scriptSpec<StructureEpisodeContentInput, EpisodeDraft>(
+  'drama.script_episode_content@v1',
+  0.35,
+  ({ sharedContext, outline, previousSummary }) => ({
+    system: scriptEpisodeContentSystem,
+    sharedContext,
+    prompt: [
+      formatDataBlock('episode_outline', JSON.stringify(outline)),
+      formatDataBlock('previous_episode_summary', previousSummary),
+    ].join('\n'),
+  }),
+  (raw, input) => parseEpisodeDraft(raw, input.subjectNames),
+);
+
+export const episodeRegenerateSpec = scriptSpec<EpisodeRegenerateInput, EpisodeDraft>(
+  'drama.episode_regenerate@v1',
+  0.7,
+  ({ sharedContext, outline, instruction }) => ({
+    system: episodeRegenerateSystem,
+    sharedContext,
+    prompt: [
+      formatDataBlock('episode_outline', JSON.stringify(outline)),
+      formatDataBlock('instruction', instruction),
+    ].join('\n'),
+  }),
+  (raw, input) => parseEpisodeDraft(raw, input.subjectNames),
+);

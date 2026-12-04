@@ -257,13 +257,18 @@ export function resolveModelDefault(
           : source === 'platform'
             ? platformDefaultRouteError(route, videoRuntime)
             : platformRouteError(route, preference, videoRuntime));
+  let modelRef = platformModelRef;
+  if (personalDefault) {
+    const currentRef = key ? modelReference(key) : null;
+    // A catalog row recreated under the same raw ID can have a new public reference.
+    modelRef =
+      reason === null
+        ? (currentRef ?? personalDefault.model_ref)
+        : (personalDefault.model_ref ?? currentRef);
+  }
   const view: ModelDefaultView = {
     usage,
-    modelRef: personalDefault
-      ? key
-        ? modelReference(key)
-        : personalDefault.model_ref
-      : platformModelRef,
+    modelRef,
     source,
     effective: reason === null,
     unavailableReason: reason,

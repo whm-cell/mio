@@ -1442,6 +1442,18 @@ it('serves live platform defaults, preserves invalid personal defaults and clear
     effective: false,
     unavailableReason: 'MODEL_HIDDEN',
   });
+  const recreated = await requestApi(adminModels, 'POST', { rawModelId: personal }, adminCookie);
+  expect(recreated.status, await recreated.clone().text()).toBe(201);
+  const { model: replacement } = await recreated.json();
+  expect(replacement).toMatchObject({ raw_model_id: personal, user_visible: false });
+  expect(`onelink:model:${replacement.model_key}`).not.toBe(refPersonal);
+  expect((await read(one!)).defaults[0]).toEqual({
+    ...enabled,
+    modelRef: refPersonal,
+    source: 'user',
+    effective: false,
+    unavailableReason: 'MODEL_HIDDEN',
+  });
   const removed = await edit(one!, clear);
   expect(removed.status, await removed.clone().text()).toBe(200);
   expect(await removed.json()).toMatchObject({ revision: 3 });

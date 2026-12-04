@@ -1,6 +1,6 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { DramaError } from './contracts.ts';
-import type { ScriptInput, WorkspaceRow } from './contracts.ts';
+import type { ScriptInput } from './contracts.ts';
 import { workspaceColumns } from './database.ts';
 import { scriptSourcesQuery } from './script-sources.ts';
 import type { ScriptSource } from './script-sources.ts';
@@ -8,6 +8,7 @@ import { MAX_DRAMA_EPISODES } from './script-contracts.ts';
 import type {
   RevisionInput,
   RestoreInput,
+  ScriptWorkspaceRow,
   StructurePatch,
   StructureRow,
 } from './script-contracts.ts';
@@ -27,7 +28,7 @@ export class ScriptStore {
     const { db } = this.workspace;
     const workspace = (
       await db.pool.query<
-        WorkspaceRow & {
+        ScriptWorkspaceRow & {
           structure: StructureRow | null;
           sources: readonly ScriptSource[];
           activeTasks: readonly { id: string; state: string }[];
@@ -185,6 +186,7 @@ export class ScriptStore {
           source: prior.source,
           structure: prior.structure,
           restoredFrom: prior.id,
+          dialogueSettings: prior.dialogueSettings,
         });
       }),
     );

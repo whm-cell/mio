@@ -112,6 +112,7 @@ export interface Receipt {
   truncation?: typeof outputTruncation;
 }
 export interface CompletedTurnText {
+  userText: string;
   text: string;
   truncation?: typeof outputTruncation;
 }

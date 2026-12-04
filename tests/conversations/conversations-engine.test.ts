@@ -64,9 +64,11 @@ it('correlates exact native message ids across equal prompts and returns complet
   expect(durable.mock.calls.map(([id]) => id)).toEqual(inputs);
   expect(inputs[0]).not.toBe(inputs[1]);
   await expect(engine.readCompletedTurnText!('completed-body', inputs[0]!)).resolves.toEqual({
+    userText: 'same prompt',
     text: 'first body',
   });
   await expect(engine.readCompletedTurnText!('completed-body', inputs[1]!)).resolves.toEqual({
+    userText: 'same prompt',
     text: 'second body',
     truncation: { reason: 'max-tokens', message: '已达输出上限' },
   });
@@ -184,6 +186,7 @@ it('extracts only original non-interrupted assistant text, not tool, reasoning, 
   }
   expect((await ctx.mioKernel.readPersistedView('body-log')).deriveMessages()).toHaveLength(1);
   await expect(engine.readCompletedTurnText!('body-log', input.id)).resolves.toEqual({
+    userText: 'prompt',
     text: 'scene one\nscene two',
   });
 });

@@ -250,7 +250,7 @@ function taskInput(body: Record<string, unknown>): TaskInput {
   const count = body.episodeCount;
   const duration = body.episodeDurationSeconds;
   if (
-    count !== undefined &&
+    count != null &&
     (typeof count !== 'number' ||
       !Number.isInteger(count) ||
       count < 1 ||
@@ -258,15 +258,15 @@ function taskInput(body: Record<string, unknown>): TaskInput {
   )
     invalid();
   if (
-    duration !== undefined &&
+    duration != null &&
     (typeof duration !== 'number' || !Number.isInteger(duration) || duration < 1 || duration > 3600)
   )
     invalid();
   return {
     ...revisionInput(body),
     modelRef: text(body.modelRef, 512, true),
-    ...(count === undefined ? {} : { episodeCount: count as number }),
-    ...(duration === undefined ? {} : { episodeDurationSeconds: duration as number }),
+    ...(count === undefined ? {} : { episodeCount: count as number | null }),
+    ...(duration === undefined ? {} : { episodeDurationSeconds: duration as number | null }),
     ...(body.instruction === undefined ? {} : { instruction: text(body.instruction, 3000) }),
   };
 }

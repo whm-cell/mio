@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS mio_drama_script_workspaces (
   revision integer NOT NULL DEFAULT 1 CHECK(revision>0),
   FOREIGN KEY(owner_id,project_id) REFERENCES mio_drama_projects(owner_id,id) ON DELETE CASCADE
 );
+ALTER TABLE mio_drama_script_workspaces ADD COLUMN IF NOT EXISTS dialogue_settings jsonb NOT NULL
+  DEFAULT '{"episodeCount":null,"episodeDurationSeconds":null}'::jsonb;
 CREATE TABLE IF NOT EXISTS mio_drama_episodes (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(), project_id uuid NOT NULL, owner_id text NOT NULL,
   episode_number integer NOT NULL CHECK(episode_number>0), title text NOT NULL,
@@ -98,6 +100,8 @@ CREATE TABLE IF NOT EXISTS mio_drama_script_revisions (
   UNIQUE(project_id,revision),
   FOREIGN KEY(owner_id,project_id) REFERENCES mio_drama_projects(owner_id,id) ON DELETE CASCADE
 );
+ALTER TABLE mio_drama_script_revisions ADD COLUMN IF NOT EXISTS dialogue_settings jsonb NOT NULL
+  DEFAULT '{"episodeCount":null,"episodeDurationSeconds":null}'::jsonb;
 CREATE TABLE IF NOT EXISTS mio_drama_tasks (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(), owner_id text NOT NULL, project_id uuid NOT NULL,
   request_id uuid NOT NULL, base_revision integer NOT NULL CHECK(base_revision>0),
@@ -130,7 +134,7 @@ export async function checkDramaSchema(database: Pick<Pool, 'query'>): Promise<v
   await database.query(`SELECT id,owner_id,name,description,cover_asset_id,narrator_voice_ref,
     aspect_ratio,creation_mode,visual_style,language,notes,status,revision,created_at,updated_at
     FROM mio_drama_projects LIMIT 0`);
-  await database.query(`SELECT project_id,owner_id,stage,text,conversation_id,revision
+  await database.query(`SELECT project_id,owner_id,stage,text,conversation_id,revision,dialogue_settings
     FROM mio_drama_script_workspaces LIMIT 0`);
   await database.query(`SELECT id,owner_id,project_id,episode_number,title,summary,text,item_id,status,revision
     FROM mio_drama_episodes LIMIT 0`);
@@ -145,7 +149,7 @@ export async function checkDramaSchema(database: Pick<Pool, 'query'>): Promise<v
     'SELECT project_id,owner_id,revision,data,published_revision,published_data FROM mio_drama_structures LIMIT 0',
   );
   await database.query(
-    'SELECT id,project_id,owner_id,revision,source,text,stage,structure,restored_from,created_at FROM mio_drama_script_revisions LIMIT 0',
+    'SELECT id,project_id,owner_id,revision,source,text,stage,structure,dialogue_settings,restored_from,created_at FROM mio_drama_script_revisions LIMIT 0',
   );
   await database.query(
     'SELECT id,owner_id,project_id,request_id,base_revision,action,item_id,state,model_ref,template_version,snapshot,credential_snapshot,input,output,observations,error_code,settled_revision,created_at FROM mio_drama_tasks LIMIT 0',

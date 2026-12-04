@@ -12,6 +12,7 @@ export interface ConversationProjectSnapshot {
 interface ProjectContextLookup {
   readonly ownerId: string;
   readonly conversationId: string;
+  readonly userText?: string;
   readonly signal: AbortSignal;
 }
 
@@ -24,11 +25,12 @@ export type ConversationProjectContextResolver = (lookup: ProjectContextLookup) 
 
 export async function loadConversationProjectContext(
   resolve: ConversationProjectContextResolver,
-  { ownerId, conversationId, signal }: ProjectContextLookup,
+  lookup: ProjectContextLookup,
 ): Promise<string | undefined> {
+  const { ownerId, conversationId } = lookup;
   let serialized: string;
   try {
-    const context = await resolve({ ownerId, conversationId, signal });
+    const context = await resolve(lookup);
     if (context === null) return;
     if (context.ownerId !== ownerId || context.conversationId !== conversationId)
       throw new Error('Project context ownership mismatch');

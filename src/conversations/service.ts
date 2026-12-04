@@ -698,6 +698,7 @@ export function createConversationService(
               projectContext = await loadConversationProjectContext(resolveProjectContext, {
                 ownerId: row.owner_id,
                 conversationId: row.id,
+                userText: text,
                 signal: admissionStop.signal,
               });
             return snapshot && effort !== undefined

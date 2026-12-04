@@ -85,10 +85,18 @@ export interface RevisionInput {
   readonly requestId: string;
   readonly baseRevision: number;
 }
+export interface ScriptDialogueSettings {
+  readonly episodeCount: number | null;
+  readonly episodeDurationSeconds: number | null;
+}
+export type ScriptWorkspaceRow = WorkspaceRow & {
+  readonly dialogueSettings: ScriptDialogueSettings;
+};
+
 export interface TaskInput extends RevisionInput {
   readonly modelRef: string;
-  readonly episodeCount?: number;
-  readonly episodeDurationSeconds?: number;
+  readonly episodeCount?: number | null;
+  readonly episodeDurationSeconds?: number | null;
   readonly instruction?: string;
 }
 export type StructureOperation =

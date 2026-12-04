@@ -681,7 +681,7 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
     });
   });
 
-  it('injects the complete draft only before a formal episode or structure exists and enforces the UTF-8 limit', async () => {
+  it('injects the effective draft and enforces the UTF-8 limit even after a formal episode is added', async () => {
     const p = await project();
     const script = `/drama-projects/${p.id}/script`;
     const draft = ` ## 第2集 山门\n阿青站在门前。 `;
@@ -709,10 +709,11 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
     const snapshot = (await resolve())!.snapshot;
     expect(Object.keys(snapshot)).toEqual(['scriptSummary', 'worldbuilding', 'characters']);
     expect(snapshot.scriptSummary).toBe(
-      '故事梗概：\n故事背景：\n核心冲突：\n当前剧本原稿：\n' + draft,
+      '当前修订：3\n故事梗概：\n故事背景：\n核心冲突：\n当前有效剧本：\n' + draft,
     );
     expect(snapshot.worldbuilding).toBe(
       [
+        '项目名称：' + p.name,
         '世界观设定：',
         '视觉风格：' + xianxia.id,
         '风格名称：' + xianxia.name,
@@ -721,6 +722,9 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
         '画幅：16:9',
         '语言：zh-CN',
         '项目备注：夜色为主',
+        '本轮操作：讨论或待明确范围',
+        '目标集数：自动',
+        '单集时长：自动',
       ].join('\n'),
     );
     const before = f.modelRequests.length;
@@ -735,7 +739,7 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
       'PUT',
     );
     expect((await resolve())!.snapshot.scriptSummary).toBe(
-      '故事梗概：\n故事背景：\n核心冲突：\n当前剧本原稿：\n' + bigDraft,
+      '当前修订：4\n故事梗概：\n故事背景：\n核心冲突：\n当前有效剧本：\n' + bigDraft,
     );
     const rejected = await api<{ error: { code: string } }>(
       `/conversations/${linked.conversationId}/messages`,
@@ -746,9 +750,9 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
     expect(rejected.error.code).toBe('CONVERSATION_CONTEXT_TOO_LARGE');
     expect(f.modelRequests).toHaveLength(before);
     const episode = await addEpisode(p.id);
-    expect((await resolve())!.snapshot.scriptSummary).toBe(
-      `故事梗概：\n故事背景：\n核心冲突：\n第3集：${episode.title}\n`,
-    );
+    const after = (await resolve())!.snapshot.scriptSummary;
+    expect(after).toContain('第3集：' + episode.title);
+    expect(after).toContain(bigDraft);
   });
 
   it('resumes a confirmed script from frozen input and sends the three stages under the frozen v2 task label', async () => {

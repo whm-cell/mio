@@ -445,13 +445,13 @@ export function createDshConversationEngine(
       // surface or synthesize recovery turn endings for this completed-body port.
       const { events } = await ctx.mioKernel.readPersistedHistory(id, signal);
       let turn: number | undefined;
-      let matched = false;
+      let userText: string | undefined;
       const text: string[] = [];
       for (const [index, event] of events.entries()) {
         if (index > 0 && index % 128 === 0) await yieldToIO(undefined, { signal });
         signal?.throwIfAborted();
         if (event.type === 'turn/start') {
-          if (matched) break;
+          if (userText !== undefined) break;
           turn = event.data.turn;
         }
         if (
@@ -461,10 +461,12 @@ export function createDshConversationEngine(
           event.data.id === inputMessageId
         ) {
           if (turn === undefined) break;
-          matched = true;
+          userText = event.data.content
+            .flatMap((block) => (block.type === 'text' ? [block.text] : []))
+            .join('');
         }
         if (
-          matched &&
+          userText !== undefined &&
           event.type === 'assistant/message' &&
           event.data.turn === turn &&
           isAppendSurfaceEvent(event) &&
@@ -474,7 +476,7 @@ export function createDshConversationEngine(
             if (block.type === 'text') text.push(block.text);
         }
         if (event.type === 'turn/end') {
-          if (matched) {
+          if (userText !== undefined) {
             if (
               event.data.turn === turn &&
               (event.data.reason.kind === 'completed' ||
@@ -483,6 +485,7 @@ export function createDshConversationEngine(
               const body = text.join('');
               if (body.trim().length === 0) break;
               return {
+                userText,
                 text: body,
                 ...(event.data.reason.kind === outputTruncation.reason
                   ? { truncation: outputTruncation }

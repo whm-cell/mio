@@ -143,7 +143,7 @@ export class DramaTaskStore {
     const { project, workspace } = source;
     const plan = planStructure({
       action,
-      request: input,
+      request: action === 'script_confirm' ? { ...workspace.dialogueSettings, ...input } : input,
       text: workspace.text,
       project,
       itemId,
@@ -266,6 +266,14 @@ export class DramaTaskStore {
                 stage: 'structured',
                 source: 'confirm',
                 structure,
+                ...(task.action === 'script_confirm'
+                  ? {
+                      dialogueSettings: {
+                        episodeCount: task.input.episodeCount,
+                        episodeDurationSeconds: task.input.episodeDurationSeconds,
+                      },
+                    }
+                  : {}),
               })
             ).revision;
           }

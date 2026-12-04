@@ -130,29 +130,30 @@ export function createProviderService(
       modelRef === undefined ? await store.catalogState(actor.userId, false) : undefined;
     const row = catalog ?? (await store.modelState(actor.userId, modelRef!));
     assertOpen();
+    const selectedDefault = catalog && resolveModelDefault(catalog, 'chat', videoRuntime);
+    if (selectedDefault?.view.source === null)
+      throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_DEFAULT_NOT_SET');
+    if (selectedDefault?.view.source === 'platform' && !selectedDefault.view.effective)
+      throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_DEFAULT_INVALID');
     if (!row || row.id === null)
       throw new ProviderError(HTTP_STATUS.NOT_FOUND, 'PROVIDER_NOT_CONFIGURED');
-    const selectedDefault = catalog && resolveModelDefault(catalog, 'chat', videoRuntime);
     const model = selectedDefault ? selectedDefault.model : row.catalog_models[0];
     const modelError = selectedDefault
       ? (providerReadinessError(row) ??
-        (selectedDefault.view.source === null
-          ? 'MODEL_DEFAULT_NOT_SET'
-          : selectedDefault.view.effective
-            ? null
-            : 'MODEL_DEFAULT_INVALID'))
+        (selectedDefault.view.effective ? null : 'MODEL_DEFAULT_INVALID'))
       : platformModelError(row, modelRef!);
     if (modelError) throw new ProviderError(HTTP_STATUS.CONFLICT, modelError);
     const id = model!.raw_model_id;
     const adaptation = selectedDefault
       ? selectedDefault.route
       : resolveEffectiveChat(row.routes, id);
-    const preference = row.preferences.find(
-      (pref) => pref.raw_model_id === id && pref.usage === 'chat',
-    );
     const routeError = selectedDefault
       ? null
-      : platformRouteError(adaptation, preference, videoRuntime);
+      : platformRouteError(
+          adaptation,
+          row.preferences.find((pref) => pref.raw_model_id === id && pref.usage === 'chat'),
+          videoRuntime,
+        );
     if (routeError || adaptation?.operation !== 'chat')
       throw new ProviderError(HTTP_STATUS.CONFLICT, routeError ?? 'MODEL_DEFAULT_INVALID');
     const selection: ChatSelection = Object.freeze({

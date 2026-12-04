@@ -26,7 +26,7 @@ beforeAll(async () => {
 afterEach(async () => {
   await Promise.all(services.splice(0).map((service) => service.close()));
   await pool.query(
-    'TRUNCATE mio_provider_model_route_revisions, mio_provider_model_routes, mio_provider_catalog_models',
+    'TRUNCATE mio_provider_model_route_revisions, mio_provider_model_routes, mio_provider_catalog_models, mio_provider_platform_defaults',
   );
 });
 

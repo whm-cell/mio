@@ -543,10 +543,12 @@ export class ProviderStore {
     operation?: ProviderOperation,
   ): Promise<RouteRevisionResult[]> {
     return this.transaction(async (client) => {
-      await client.query(
+      const catalog = await client.query(
         "SELECT model_key FROM mio_provider_catalog_models WHERE provider_type='onelink' AND raw_model_id=$1 FOR UPDATE",
         [rawModelId],
       );
+      // A miss does not lock the key. A later statement could see a concurrently created model.
+      if (!catalog.rows.length) return [];
       return deleteProviderRoutes(client, rawModelId, actor, operation);
     });
   }

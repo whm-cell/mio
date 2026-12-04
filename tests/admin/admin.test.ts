@@ -1307,6 +1307,18 @@ it('serves live platform defaults, preserves invalid personal defaults and clear
     ).status,
   ).toBe(200);
   await error(await set(platformA), 409, 'MODEL_CONTEXT_WINDOW_REQUIRED');
+  for (const contextWindow of [0, 1.5, '8192']) {
+    await pool.query(
+      "UPDATE mio_provider_model_routes SET capability_metadata=$2::jsonb WHERE raw_model_id=$1 AND operation='chat'",
+      [platformA, JSON.stringify({ contextWindow })],
+    );
+    await error(await set(platformA), 409, 'MODEL_CONTEXT_WINDOW_REQUIRED');
+  }
+  await pool.query(
+    "UPDATE mio_provider_model_routes SET capability_metadata=$2::jsonb WHERE raw_model_id=$1 AND operation='chat'",
+    [platformA, JSON.stringify({ contextWindow: 0, inputModalities: ['audio'] })],
+  );
+  await error(await set(platformA), 409, 'ADAPTER_PENDING');
   await error(await set(platformA, 'image'), 409, 'ADAPTER_PENDING');
   await providerStore.importRoutes([ready(platformA)]);
   const authenticate = vi.spyOn(adminService, 'authenticate');

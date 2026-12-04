@@ -216,12 +216,24 @@ export function resolveModelDefault(
 ) {
   const personalDefault = state.preferences.find((item) => item.usage === usage && item.is_default);
   const platformTarget = state.platform_defaults.find((item) => item.usage === usage);
+  const target = personalDefault ?? platformTarget;
+  if (!target) {
+    const view: ModelDefaultView = {
+      usage,
+      modelRef: null,
+      source: null,
+      effective: false,
+      unavailableReason: 'MODEL_DEFAULT_NOT_SET',
+      platformModelRef: null,
+    };
+    return { view, model: undefined, route: undefined };
+  }
   const platformModel =
     platformTarget &&
     state.catalog_models.find((item) => item.raw_model_id === platformTarget.raw_model_id);
   const platformModelRef = platformModel ? modelReference(platformModel.model_key) : null;
-  const source = personalDefault ? 'user' : platformTarget ? 'platform' : null;
-  const id = personalDefault?.raw_model_id ?? platformTarget?.raw_model_id;
+  const source = personalDefault ? 'user' : 'platform';
+  const id = target.raw_model_id;
   const model =
     id === platformTarget?.raw_model_id
       ? platformModel
@@ -233,24 +245,25 @@ export function resolveModelDefault(
   const preference =
     personalDefault ??
     state.preferences.find((item) => item.usage === usage && item.raw_model_id === id);
-  const route =
-    supported && id !== undefined ? resolveUsageRoute(state.routes, id, usage) : undefined;
+  const route = supported ? resolveUsageRoute(state.routes, id, usage) : undefined;
   const reason =
-    source === null
-      ? 'MODEL_DEFAULT_NOT_SET'
-      : (providerReadinessError(state.id === null ? null : state) ??
-        (!supported
-          ? 'MODEL_USAGE_UNSUPPORTED'
-          : !model?.user_visible
-            ? 'MODEL_HIDDEN'
-            : preference?.enabled === false
-              ? 'MODEL_DISABLED'
-              : source === 'platform'
-                ? platformDefaultRouteError(route, videoRuntime)
-                : platformRouteError(route, preference, videoRuntime)));
+    providerReadinessError(state.id === null ? null : state) ??
+    (!supported
+      ? 'MODEL_USAGE_UNSUPPORTED'
+      : !model?.user_visible
+        ? 'MODEL_HIDDEN'
+        : preference?.enabled === false
+          ? 'MODEL_DISABLED'
+          : source === 'platform'
+            ? platformDefaultRouteError(route, videoRuntime)
+            : platformRouteError(route, preference, videoRuntime));
   const view: ModelDefaultView = {
     usage,
-    modelRef: key ? modelReference(key) : (personalDefault?.model_ref ?? platformModelRef),
+    modelRef: personalDefault
+      ? key
+        ? modelReference(key)
+        : personalDefault.model_ref
+      : platformModelRef,
     source,
     effective: reason === null,
     unavailableReason: reason,

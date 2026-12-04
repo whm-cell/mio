@@ -987,10 +987,26 @@ export class AdminStore {
            FOR UPDATE`,
           [rawModelId, platformDefaultOperations[usage]],
         );
-        const reason =
-          rows[0]?.enabled === false
-            ? 'MODEL_ROUTE_DISABLED'
-            : platformDefaultRouteError(resolveUsageRoute(rows, rawModelId, usage), true);
+        const stored = rows[0];
+        if (stored?.enabled === false)
+          throw new AdminError(HTTP_STATUS.CONFLICT, 'MODEL_ROUTE_DISABLED');
+        let route = resolveUsageRoute(rows, rawModelId, usage);
+        if (
+          usage === 'chat' &&
+          !route &&
+          stored?.capability_metadata?.contextWindow !== undefined
+        ) {
+          // Isolate a malformed stored window from other route failures. A route without it
+          // still fails the platform default check below.
+          const capabilityMetadata = { ...stored.capability_metadata };
+          delete capabilityMetadata.contextWindow;
+          route = resolveUsageRoute(
+            [{ ...stored, capability_metadata: capabilityMetadata }],
+            rawModelId,
+            usage,
+          );
+        }
+        const reason = platformDefaultRouteError(route, true);
         if (reason) throw new AdminError(HTTP_STATUS.CONFLICT, reason);
         await client.query(
           `INSERT INTO mio_provider_platform_defaults(usage,raw_model_id,updated_by)

@@ -79,7 +79,7 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 `defaults` 按 `chat`、`image`、`video`、`voice`、`music` 返回 `{usage,modelRef,source,effective,unavailableReason,platformModelRef}`。前三类支持平台默认，`platformModelRef` 为当前平台引用或 null。个人有默认时 `source='user'`，失效时仍保留其 `modelRef` 和原有原因，`effective=false`。个人无默认且平台已设置时 `source='platform'`，`modelRef=platformModelRef`，按当前账号供应商、用途启停和路由检查有效性。该账号禁用此用途的目标型号时返回 `MODEL_DISABLED`。两者均无时 `source` 与两个引用均为 null，`effective=false`，原因是 `MODEL_DEFAULT_NOT_SET`。有效时 `unavailableReason=null`。
 
-未显式选模且尚未绑定的聊天使用同一解析。已配置可用供应商的账号在目标失效时收到 409 `MODEL_DEFAULT_INVALID`，该用途无默认时收到 409 `MODEL_DEFAULT_NOT_SET`。
+未显式选模且尚未绑定的聊天使用同一解析。该用途无默认时返回 409 `MODEL_DEFAULT_NOT_SET`。选择平台默认时，账号无配置、已禁用、凭据被拒或型号无效均返回 409 `MODEL_DEFAULT_INVALID`，目录仍返回具体原因。已有个人默认遵循既有账号错误优先级；供应商可用时，个人目标失效返回 409 `MODEL_DEFAULT_INVALID`。
 
 chat `adaptation.metadata.inputModalities` 是部署声明的输入类型，缺省为纯文本；只有明确包含 `text` 和 `image` 才允许对话图片。可选图片预算及缺省值见[供应商规范](../providers.md)。现有 chat `verification.status` 不区分文本和视觉，文本成功不能作为视觉调用证据。
 

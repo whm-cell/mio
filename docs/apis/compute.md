@@ -73,6 +73,8 @@ MediaJobView 含 `jobId`、`requestId`、`operation`、`profile`、`inputs`、`p
 
 字幕项提供文本与可选样式；`cues` 每项含 `startSeconds`、`endSeconds` 和 `text`。`font` 为 `sans` 或 `serif`，使用随 B 发布的 Noto CJK。字号 `fontSize`、边距 `margin` 和描边 `outline` 按 1080p 像素设置并随输出高度换算。`color`、`outlineColor`、`background` 为 `#RRGGBB` 或 `#RRGGBBAA`。`alignment` 为 `bottom`、`middle` 或 `top`。字幕烧录和带字幕的口播在 `data.subtitles` 返回原始提示文本和时间。媒体输入、参数与字幕均使用结构化字段。ASS 覆盖、FFmpeg 表达式和路径由 B 生成。
 
+`positionX` 和 `positionY` 可分别指定字幕盒中心在画布上的 0–100 百分比，原点为左上，向右和向下为正。显式 `positionY` 优先于竖直预设和边距。缺省 X 居中，缺省 Y 按 `alignment` 和 `margin` 计算。`textAlign` 可取 `left`、`center` 或 `right`，控制各行在盒内的对齐，缺省为 `center`。
+
 启用新增操作的 A 前，应将全部媒体编码消费者 B 更新至支持该操作的版本，完成字体和 libass 能力自检后再切换 A。B 缺少必需能力时按 `CAPABILITY_UNAVAILABLE` 报告通用媒体任务。
 
 A 与 B 对同一 attempt 仲裁取消和成功。A 已提交成功时，取消返回原成功结果。取消先持久化时，后续已完成的结果结束为 `cancelled`，输出保留在内部对账中。B 收到取消后跳过未开始作业，运行中先终止并回收实际进程，再报告取消。已知回收中断、执行超时及瞬时存储失败可自动开启下一 attempt。人工重试需要 `failed` 状态，自动与人工合计最多三次。已取消及待对账的任务禁止新 attempt。

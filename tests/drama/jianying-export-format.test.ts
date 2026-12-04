@@ -514,8 +514,23 @@ describe('Jianying draft archive', () => {
   it.each(['directory', 'jypack'] as const)(
     'rebuilds byte-identical %s content from the saved identity',
     async (format) => {
+      const draft: JianyingDraft = {
+        ...videoDraft,
+        tracks: [...videoDraft.tracks, { kind: 'subtitle', index: 0 }],
+        items: [
+          ...videoDraft.items,
+          {
+            kind: 'subtitle',
+            track: 0,
+            startSeconds: 0,
+            durationSeconds: 1,
+            text: '保存的字幕位置',
+            style: { positionX: 25, positionY: 75, textAlign: 'left' },
+          },
+        ],
+      };
       const build = () =>
-        buildJianyingExport(videoDraft, [videoAsset], storage(), signal, identity, format);
+        buildJianyingExport(draft, [videoAsset], storage(), signal, identity, format);
       const first = await build();
       const next = await build();
       expect(next.bytes).toEqual(first.bytes);
@@ -527,6 +542,11 @@ describe('Jianying draft archive', () => {
       expect(JSON.parse(content.toString('utf8'))).toMatchObject({
         id: identity.id,
         create_time: identity.createdAt.getTime() * 1000,
+        materials: { texts: [{ alignment: 0 }] },
+        tracks: [
+          { type: 'video' },
+          { type: 'text', segments: [{ clip: { transform: { x: -0.5, y: -0.5 } } }] },
+        ],
       });
     },
   );

@@ -153,6 +153,7 @@ describe('media contract', () => {
     expect(() => parseMediaRequest(rawRequest)).toThrow('MEDIA_INPUT_INVALID');
   });
   it('enforces business limits and timeline ownership of referenced tracks/inputs', () => {
+    const subtitle = { cues: [{ startSeconds: 0, endSeconds: 1, text: '定位字幕' }] };
     for (const [operation, parameters] of [
       ['video.trim', { startSeconds: 0, endSeconds: 600.01 }],
       ['video.trim', { startSeconds: 2, endSeconds: 1 }],
@@ -161,8 +162,17 @@ describe('media contract', () => {
       ['frames.extract', { mode: 'interval', intervalSeconds: 0 }],
       ['audio.extract', { profile: 'asr', format: 'mp3' }],
       ['subtitle.burn', { cues: [{ startSeconds: 1, endSeconds: 1, text: 'a' }] }],
+      ['subtitle.burn', { ...subtitle, style: { positionX: -1 } }],
+      ['subtitle.burn', { ...subtitle, style: { positionY: 100.1 } }],
+      ['subtitle.burn', { ...subtitle, style: { textAlign: 'justify' } }],
     ] as const)
       expect(() => parseMediaRequest({ ...request(operation), parameters })).toThrow();
+    const positioned = { ...subtitle, style: { positionX: 0, positionY: 0, textAlign: 'left' } };
+    expect(
+      parseMediaRequest({ ...request('subtitle.burn'), parameters: positioned }),
+    ).toMatchObject({
+      parameters: positioned,
+    });
     const p = examples['composition.render'] as { items: Record<string, unknown>[] };
     expect(() =>
       parseMediaRequest({

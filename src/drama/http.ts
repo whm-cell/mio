@@ -90,13 +90,13 @@ import type {
   CompositionCreate,
   CompositionFields,
   CompositionPatch,
+  CompositionSubtitleStyle,
   CompositionTimelineItem,
   CompositionTrackSettings,
   JianyingExportInput,
   MediaWaveformInput,
 } from './composition-contracts.ts';
 import { MEDIA_MAX_ITEMS } from '@mio/compute-contracts';
-import type { SubtitleStyle } from '@mio/compute-contracts';
 import type { ShotVideoGenerationInput } from './shot-video-contracts.ts';
 
 function invalid(): never {
@@ -1236,15 +1236,34 @@ function boolean(value: unknown): boolean {
   return value;
 }
 
-function subtitleStyle(value: unknown): SubtitleStyle {
+function subtitleStyle(value: unknown): CompositionSubtitleStyle {
   const input = object(value);
-  const fields = { fontSize: [8, 240], outline: [0, 12], margin: [0, 500] } as const;
+  const fields = {
+    fontSize: [8, 240],
+    outline: [0, 12],
+    margin: [0, 500],
+    positionX: [0, 100],
+    positionY: [0, 100],
+  } as const;
   const colors = ['color', 'background', 'outlineColor'] as const;
-  keys(input, ['font', 'alignment', ...colors, ...Object.keys(fields)]);
-  const style: SubtitleStyle = {};
+  keys(input, [
+    'font',
+    'alignment',
+    'textAlign',
+    'fontFamily',
+    'outlineOn',
+    ...colors,
+    ...Object.keys(fields),
+  ]);
+  const style: CompositionSubtitleStyle = {
+    ...(input.fontFamily === undefined ? {} : { fontFamily: text(input.fontFamily, 100, true) }),
+    ...(input.outlineOn === undefined ? {} : { outlineOn: boolean(input.outlineOn) }),
+  };
   if (input.font !== undefined) style.font = choice(input.font, ['sans', 'serif']);
   if (input.alignment !== undefined)
     style.alignment = choice(input.alignment, ['bottom', 'middle', 'top']);
+  if (input.textAlign !== undefined)
+    style.textAlign = choice(input.textAlign, ['left', 'center', 'right']);
   for (const color of colors)
     if (input[color] !== undefined) {
       const rgb = text(input[color], 9);

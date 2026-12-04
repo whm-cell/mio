@@ -30,6 +30,9 @@ export interface SubtitleStyle {
   outline?: number;
   alignment?: 'bottom' | 'middle' | 'top';
   margin?: number;
+  positionX?: number;
+  positionY?: number;
+  textAlign?: 'left' | 'center' | 'right';
 }
 export interface TimelineTrack {
   kind: 'video' | 'audio' | 'subtitle';

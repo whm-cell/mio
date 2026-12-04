@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -766,6 +766,75 @@ describe('M4 real media through the process, journal, and file adapters', () => 
     expect(counts.blue).toBeGreaterThan(5);
     expect(dominantColors(pixels(output, 1.9, 'crop=224:112:208:124')).white).toBe(0);
   }, 45000);
+
+  it.each([
+    { aspectRatio: '16:9', width: 1280, height: 720, positionX: 25, textAlign: 'left', anchor: 4 },
+    { aspectRatio: '9:16', width: 720, height: 1280, positionX: 75, textAlign: 'right', anchor: 6 },
+  ] as const)(
+    'burns positioned, aligned captions onto a $aspectRatio composition',
+    async ({ aspectRatio, width, height, positionX, textAlign, anchor }) => {
+      const fixture = renderFixture(
+        root,
+        journal,
+        'composition.render',
+        {
+          resolution: '720p',
+          aspectRatio,
+          durationSeconds: 1,
+          tracks: [
+            { kind: 'video', index: 0 },
+            { kind: 'subtitle', index: 0 },
+          ],
+          items: [
+            visual(0, 0, 0, 1),
+            {
+              kind: 'subtitle',
+              track: 0,
+              startSeconds: 0,
+              durationSeconds: 0.5,
+              text: '明暗分明\n夜',
+              style: {
+                fontSize: 96,
+                background: '#00ff00',
+                positionX,
+                positionY: 25,
+                textAlign,
+                alignment: 'bottom',
+                margin: 0,
+              },
+            },
+            {
+              kind: 'subtitle',
+              track: 0,
+              startSeconds: 0.5,
+              durationSeconds: 0.5,
+              text: '边界',
+              style: { fontSize: 120, background: '#00ff00', positionX: 0, positionY: 0 },
+            },
+          ],
+        },
+        [red],
+      );
+      const result = await renderComposition(fixture.command, fixture.context());
+      const output = fixture.files.path(result.files[0]!.name);
+      expect(
+        await probeFile(result.files[0]!.name, 'positioned-caption', fixture.context()),
+      ).toMatchObject({ width, height });
+      const expectedRegion = (width * positionX) / 100 - width / 8;
+      const farEdge = positionX === 25 ? (3 * width) / 4 : 0;
+      const crop = (x: number) => `crop=${width / 4}:${height / 2}:${x}:0`;
+      expect(dominantColors(pixels(output, 0.2, crop(expectedRegion))).white).toBeGreaterThan(60);
+      expect(dominantColors(pixels(output, 0.2, crop(farEdge))).white).toBe(0);
+      expect(dominantColors(pixels(output, 0.75, 'crop=40:40:0:0')).green).toBeGreaterThan(60);
+      expect(
+        dominantColors(pixels(output, 0.75, `crop=40:40:${width / 2}:${height / 2}`)).green,
+      ).toBe(0);
+      expect(readFileSync(fixture.files.path('subtitles.ass'), 'utf8')).toContain(
+        `\\an${anchor}\\pos(`,
+      );
+    },
+    45000,
+  );
 
   it('renders a 4K still, reuses verified steps after restart, and rejects changed or oversize files', async () => {
     const setup = renderFixture(

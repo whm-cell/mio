@@ -924,6 +924,14 @@ it('takes a published script through selected media, rendering and both playable
       { kind: 'video', index: 0, isMain: true, excludeGaps: false },
       { kind: 'audio', index: 0, isMain: false, excludeGaps: true },
     ],
+    subtitleStyle: {
+      fontFamily: 'Microsoft YaHei',
+      outline: 6,
+      outlineOn: false,
+      positionX: 0,
+      positionY: 75,
+      textAlign: 'left',
+    },
     timeline: [
       { kind: 'video', assetId: video, track: 0, startSeconds: 0, durationSeconds: 1.25 },
       { kind: 'audio', assetId: old, track: 0, startSeconds: 0.25, durationSeconds: 0.5 },
@@ -933,6 +941,7 @@ it('takes a published script through selected media, rendering and both playable
         startSeconds: 0.25,
         durationSeconds: 0.75,
         text: '编辑工程保留的字幕。',
+        style: { positionY: 0, textAlign: 'right' },
       },
     ],
   });
@@ -950,18 +959,31 @@ it('takes a published script through selected media, rendering and both playable
         ],
         items: expect.arrayContaining([
           expect.objectContaining({ kind: 'audio', startSeconds: 0.25 }),
+          expect.objectContaining({
+            kind: 'subtitle',
+            style: { font: 'sans', outline: 0, positionX: 0, positionY: 0, textAlign: 'right' },
+          }),
         ]),
       },
     },
   });
-  expect(JSON.stringify(rendered.command.parameters)).not.toMatch(/isMain|excludeGaps/u);
+  expect(JSON.stringify(rendered.command.parameters)).not.toMatch(
+    /isMain|excludeGaps|fontFamily|outlineOn/u,
+  );
   expect(await resolve(project.id, rendered.assetId)).toMatchObject({ available: true });
+  const enabledOutline = await save(draft, {
+    subtitleStyle: { ...draft.subtitleStyle, outlineOn: true },
+  });
+  expect(enabledOutline).toMatchObject({
+    revision: draft.revision + 1,
+    subtitleStyle: { outline: 6, outlineOn: true },
+  });
   const requested = await json<Export>(
     await api(exportPath(episode.id), {
       ...request(),
       format: 'jypack',
-      compositionId: draft.id,
-      baseRevision: draft.revision,
+      compositionId: enabledOutline.id,
+      baseRevision: enabledOutline.revision,
     }),
     202,
   );
@@ -1027,6 +1049,16 @@ it('takes a published script through selected media, rendering and both playable
         { type: 'text', segments: [{ target_timerange: { start: audioStart } }] },
       ],
     });
+    const nativeDraft = JSON.parse(content.toString());
+    if (output.source === 'composition') {
+      expect(nativeDraft.materials.texts[0]).toMatchObject({
+        alignment: 2,
+        border_width: 6 / 1080,
+      });
+      expect(nativeDraft.tracks[2].segments[0]).toMatchObject({
+        clip: { transform: { x: -1, y: 1 } },
+      });
+    } else expect(nativeDraft.materials.texts[0]).toMatchObject({ alignment: 1 });
     expect(inner.read(`materials/${video}.mp4`)).toEqual(videoBytes);
     expect(inner.read(`materials/${voice}.wav`)).toEqual(
       mediaSources.find(({ id }) => id === voice)!.bytes,

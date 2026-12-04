@@ -86,6 +86,45 @@ function normalizedName(value: string): string {
 }
 
 const referenceFields = { character: '人物', scene: '场景', prop: '道具' } as const;
+type SubjectKind = StoryboardTaskSubject['kind'];
+type NameIndex = Map<string, string | null>;
+
+function rememberName(index: NameIndex, name: string, id: string) {
+  const existing = index.get(name);
+  index.set(name, existing === undefined || existing === id ? id : null);
+}
+
+function workbookSubjectNames(subjects: readonly StoryboardTaskSubject[]) {
+  const byKind = new Map<SubjectKind, { canonical: NameIndex; aliases: NameIndex }>();
+  const words = new Set<string>();
+  for (const [kind, typed] of Map.groupBy(subjects, ({ kind }) => kind)) {
+    const indexes = { canonical: new Map(), aliases: new Map() };
+    byKind.set(kind, indexes);
+    for (const subject of typed) {
+      const [name, ...aliases] = subjectNames(subject);
+      if (name !== undefined) rememberName(indexes.canonical, name, subject.id);
+      for (const alias of aliases) rememberName(indexes.aliases, alias, subject.id);
+    }
+    for (const name of indexes.canonical.keys()) words.add(name);
+    for (const alias of indexes.aliases.keys()) words.add(alias);
+  }
+  const alternatives = [...words]
+    .sort((left, right) => right.length - left.length)
+    .map((name) => {
+      const literal = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const left = /^[a-z0-9_]/u.test(name) ? '(?<![a-z0-9_])' : '';
+      const right = /[a-z0-9_]$/u.test(name) ? '(?![a-z0-9_])' : '';
+      return `${left}${literal}${right}`;
+    });
+  return {
+    find(kind: SubjectKind, name: string) {
+      const indexes = byKind.get(kind);
+      const canonical = indexes?.canonical.get(name);
+      return canonical === undefined ? indexes?.aliases.get(name) : canonical;
+    },
+    mentions: alternatives.length ? new RegExp(alternatives.join('|'), 'gu') : null,
+  };
+}
 
 export async function readStoryboardWorkbookRows(
   read: ReadStoryboardWorkbook,
@@ -107,22 +146,11 @@ export async function readStoryboardWorkbookRows(
   );
   const matches = matchWorkbookRows(sheets, loaded.current!.shots);
   const known = new Set(subjects.map(({ id }) => id));
-  const names = subjects.map((subject) => ({
-    id: subject.id,
-    kind: subject.kind,
-    names: subjectNames(subject),
-  }));
-  const characters = new Map<string, string | null>();
-  for (const { kind, id, names: aliases } of names) {
-    if (kind !== 'character') continue;
-    for (const alias of aliases) {
-      const existing = characters.get(alias);
-      characters.set(alias, existing === undefined || existing === id ? id : null);
-    }
-  }
+  const names = workbookSubjectNames(subjects);
+  const referenceKinds = Object.keys(referenceFields) as SubjectKind[];
   const rows: StoryboardWorkbookRow[] = matches.map(({ row, shot }) => {
     const dialogues = shot.dialogues.map((line) => {
-      const subjectId = characters.get(normalizedName(line.speaker));
+      const subjectId = names.find('character', normalizedName(line.speaker));
       return line.subjectId !== undefined || line.speaker === '旁白' || !subjectId
         ? line
         : { ...line, subjectId };
@@ -133,10 +161,20 @@ export async function readStoryboardWorkbookRows(
     const subjectIds = new Set(shot.subjectIds.filter((id) => known.has(id)));
     for (const { subjectId } of dialogues)
       if (subjectId !== undefined && known.has(subjectId)) subjectIds.add(subjectId);
-    for (const { id, kind, names: aliases } of names) {
+    const inferredKinds = referenceKinds.filter((kind) => {
       const field = row.subjects[referenceFields[kind]];
-      const material = field === undefined ? text : normalizedName(field);
-      if (aliases.some((alias) => material.includes(alias))) subjectIds.add(id);
+      if (field === undefined) return true;
+      for (const value of normalizedName(field).split(/[、,;|/\n]/u)) {
+        const id = names.find(kind, value.trim());
+        if (id) subjectIds.add(id);
+      }
+      return false;
+    });
+    if (names.mentions !== null) {
+      for (const [name] of text.matchAll(names.mentions)) {
+        const ids = inferredKinds.map((kind) => names.find(kind, name)).filter(Boolean);
+        if (ids.length === 1 && ids[0]) subjectIds.add(ids[0]);
+      }
     }
     return {
       sourceRow: row.sourceRow,

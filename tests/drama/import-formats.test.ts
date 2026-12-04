@@ -171,6 +171,23 @@ describe('Excel 分镜原件', () => {
     }
   });
 
+  it.each([
+    ['07_城门', '城门'],
+    ['07城门', '城门'],
+    ['07', '未命名'],
+  ])('从工作表名 %s 保留原集号和物理行', (name, title) => {
+    expect(
+      parseStoryboardWorkbook(
+        storyboardWorkbook([
+          { name, rows: [storyboardHeaders, storyboardShotRow], rowNumbers: [2, 5] },
+        ]),
+        'project',
+      ),
+    ).toMatchObject([
+      { episodeNumber: 7, title, shots: [{ sourceRow: { sheetName: name, rowNumber: 5 } }] },
+    ]);
+  });
+
   it('拒绝项目集号冲突和超过 200 张有效工作表', () => {
     const data = { name: '02.显式集号', rows: [storyboardHeaders, storyboardShotRow] };
     expect(() =>

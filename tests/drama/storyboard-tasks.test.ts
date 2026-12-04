@@ -608,6 +608,80 @@ it('fills imported workbook prompts by explicit row key while retaining the set,
   expect(f.objects.readMedia).toHaveBeenCalledTimes(reads);
 });
 
+it('matches explicit workbook names and aliases by type and consumes longer names in inferred text', async () => {
+  const { projectId } = await projectEpisode();
+  const short = await addSubject(projectId, 'character', '张三', { attributes: { 别名: '老张' } });
+  const long = await addSubject(projectId, 'character', '张三丰', {
+    attributes: { 别名: '三丰、老张' },
+  });
+  const wrongKind = await addSubject(projectId, 'prop', '三丰');
+  const scene = await addSubject(projectId, 'scene', '城门');
+  const name = '07_城门';
+  const assetId = await f.uploadOriginal(
+    '第七集.xlsx',
+    workbookMime,
+    storyboardWorkbook([
+      {
+        name,
+        rowNumbers: [1, 4, 7, 12],
+        rows: [
+          ['镜号', '动作描述', '出场角色', '场景', '时长'],
+          [11, '张三也在场。', '张三丰；三丰、老张', '城门', 8],
+          [12, '张三丰向前一步。', null, null, 5],
+          [13, '雨点沿瓦片落下。', '老张', null, 5],
+        ],
+      },
+    ]),
+  );
+  const initialRequests = f.modelRequests.length;
+  const { episodes } = await json<{ episodes: { episodeId: string; episodeNumber: number }[] }>(
+    await api(projectPath(projectId) + '/storyboard-imports', {
+      assetId,
+      baseRevision: 1,
+      requestId: randomUUID(),
+    }),
+    201,
+  );
+  expect(episodes.map(({ episodeNumber }) => episodeNumber)).toEqual([7]);
+  const episodeId = episodes[0]!.episodeId;
+  const imported = await board(episodeId);
+  expect(f.modelRequests).toHaveLength(initialRequests);
+  f.respond(
+    workbookAnswer(
+      [4, 7, 12].map((line) => ({
+        sourceKey: `${name}:${line}`,
+        imagePrompt: 'Freeze the position.',
+        videoPrompt: '固定机位轻推。',
+      })),
+    ),
+  );
+  const pending = await json<StoryboardTaskRow>(
+    await callTask(episodeId, 'generations', {
+      requestId: randomUUID(),
+      baseSetRevision: imported.set.revision,
+      source: 'workbook',
+    }),
+    202,
+  );
+  expect(await task(projectId, pending.id)).toMatchObject({
+    state: 'succeeded',
+    output: { fallbackRows: [] },
+  });
+  const after = await board(episodeId);
+  expect(after.shots.map(({ subjectIds }) => subjectIds)).toEqual([
+    [long.id, scene.id],
+    [long.id],
+    [],
+  ]);
+  expect(after.shots.flatMap(({ subjectIds }) => subjectIds)).not.toContain(short.id);
+  expect(after.shots.flatMap(({ subjectIds }) => subjectIds)).not.toContain(wrongKind.id);
+  expect(after.shots.map(({ sourceRow }) => [sourceRow?.sheetName, sourceRow?.rowNumber])).toEqual([
+    [name, 4],
+    [name, 7],
+    [name, 12],
+  ]);
+});
+
 it('recovers an old single-episode import by matching original facts, records fallback and rejects unverifiable rows', async () => {
   const { projectId, episode } = await projectEpisode();
   const assetId = await f.uploadOriginal(

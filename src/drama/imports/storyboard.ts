@@ -255,13 +255,14 @@ function sheetIdentity(
 ): { episodeNumber: number; title: string } {
   // Excel titles are limited to 31 characters. Allow the domain title and an explicit number.
   if (name.length > 256) return invalidImport(`第 ${position} 张工作表名称过长`);
-  const match = /^\s*(?:0*([1-9]\d*)\s*[.、\-:：\s]\s*)?(.+?)\s*$/u.exec(name);
-  const episodeNumber = match?.[1] ? Number(match[1]) : fallback;
-  const title = match?.[2]?.trim();
+  const match = /^(\d+)\s*[.。．、:：_\-—·]*\s*(.*)$/u.exec(name.trim());
+  const episodeNumber = match ? Number(match[1]) : fallback;
+  const label = (match ? match[2]! : name).trim();
+  const title = label === '单集名称' ? '未命名' : label || '未命名';
   if (
-    !title ||
     Array.from(title).length > 100 ||
     !Number.isSafeInteger(episodeNumber) ||
+    episodeNumber < 1 ||
     episodeNumber > 100_000
   ) {
     return invalidImport(`第 ${position} 张工作表名称或集号无效`);

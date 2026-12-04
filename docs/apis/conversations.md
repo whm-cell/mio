@@ -114,7 +114,7 @@ BYOK 选模和 fresh 输入另可返回 404 PROVIDER_NOT_CONFIGURED；409 PROVID
 
 每段保留原生正文及模型观测。对话历史隐藏内部接续提示、计划与结束标记及被替换的片段，以最后一段的历史序号提供统一正文及轮次状态。接续期间使用同一 requestId 的状态通知，结算后从历史刷新合并正文。首段依旧可见。整稿需所有既定集和连续、有正文的场次，并在真实完成最后一场后交付结束标记，才可采纳已接续的内容。
 
-若自动接续再次确定截断并推进了断点，回执及 snapshot 带 `scriptProgress={segment,episodeCount,episode,scene}`。segment 从 0 开始，episodeCount 是首段已核定的计划总集数，episode 和 scene 是待重写的未完成场。截断且缺少计划、可核的下一场或原工作区已改变时，可带 `scriptResumeError`，分别为 SCRIPT_DRAFT_PLAN_MISSING、SCRIPT_DRAFT_PROGRESS_UNAVAILABLE、SCRIPT_DRAFT_SOURCE_CHANGED。原部分稿可读。
+若自动接续再次确定截断并推进了断点，回执及 snapshot 带 `scriptProgress={segment,episodeCount,episode,scene}`。segment 从 0 开始，episodeCount 是首段已核定的计划总集数，episode 和 scene 是待重写的未完成场。已进入接续的回执含 `scriptSegment`，用于同一 requestId 的状态排序，首段和通用会话省略。截断且缺少计划、可核的下一场或原工作区已改变时，可带 `scriptResumeError`，分别为 SCRIPT_DRAFT_PLAN_MISSING、SCRIPT_DRAFT_PROGRESS_UNAVAILABLE、SCRIPT_DRAFT_SOURCE_CHANGED。原部分稿可读。
 
 ### POST /api/v1/conversations/{id}/requests/{requestId}/resume
 

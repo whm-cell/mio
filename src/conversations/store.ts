@@ -102,6 +102,7 @@ const receipt = (row: ReceiptRow): Receipt => ({
   requestId: row.request_id,
   status: row.status,
   ...(row.error_code ? { error: row.error_code } : {}),
+  ...(row.script_draft?.segment && { scriptSegment: row.script_draft.segment }),
   ...(row.truncation_reason === outputTruncation.reason
     ? {
         truncation: outputTruncation,

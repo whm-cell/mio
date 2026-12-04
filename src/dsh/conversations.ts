@@ -502,7 +502,10 @@ export function createDshConversationEngine(
               return {
                 userText,
                 text: body,
-                ...(hasTools && { hasTools: true as const }),
+                ...(hasTools &&
+                  event.data.reason.kind === outputTruncation.reason && {
+                    hasTools: true as const,
+                  }),
                 ...(event.data.reason.kind === outputTruncation.reason
                   ? { truncation: outputTruncation }
                   : {}),

@@ -82,13 +82,14 @@ export function taskView(row: TaskViewRow) {
     output:
       row.action === 'subject_extract' || row.action === 'subject_fields'
         ? (row.output?.map(
-            ({ kind, name, description, attributes, displayPrompt, episodeIds }) => ({
+            ({ kind, name, description, attributes, displayPrompt, episodeIds, evidence }) => ({
               kind,
               name,
               description,
               attributes,
               displayPrompt,
               episodeIds,
+              ...(evidence === undefined ? {} : { evidence }),
             }),
           ) ?? null)
         : row.action === 'shot_video'

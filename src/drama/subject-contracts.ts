@@ -1,7 +1,7 @@
 import type { ImageRequestParameters } from '../generations/image/contracts.ts';
 import type { ImageBusinessHistory } from '../generations/image/execution.ts';
 import type { EpisodeRow } from './contracts.ts';
-import type { TaskRow } from './script-contracts.ts';
+import type { StructureSubject, TaskRow } from './script-contracts.ts';
 import type { VisualStyleSpec } from './visual-style-catalog.ts';
 
 export type SubjectKind = 'character' | 'scene' | 'prop';
@@ -24,6 +24,22 @@ export interface SubjectRow extends SubjectFields {
   readonly constraint: string;
   readonly revision: number;
   readonly primaryCandidateId: string | null;
+  readonly extraction: SubjectExtractionMetadata;
+}
+export type SubjectFactFields = Pick<
+  SubjectRow,
+  'description' | 'attributes' | 'displayPrompt' | 'artStyle' | 'constraint'
+>;
+export interface SubjectExtractionMetadata {
+  readonly aliases?: readonly string[];
+  readonly authorship?: Readonly<Record<string, 'editor' | 'model'>>;
+}
+export interface SubjectAppearance {
+  readonly episodeRevision: number;
+  readonly facts: readonly SubjectAppearanceFact[];
+}
+export interface SubjectAppearanceFact extends SubjectFactFields {
+  readonly evidence: readonly string[];
 }
 export type SubjectCreate = SubjectFields & { readonly requestId: string };
 export type SubjectPatch = Readonly<Partial<Omit<SubjectFields, 'kind'>>> & {
@@ -66,15 +82,26 @@ export interface SubjectFieldsInput {
   readonly field?: 'description';
   readonly episodeId?: string;
 }
-export interface ExtractedSubject {
+export interface ExtractedSubject extends SubjectFactFields {
   readonly kind: SubjectKind;
   readonly name: string;
-  readonly description: string;
-  readonly attributes: Readonly<Record<string, string>>;
-  readonly displayPrompt: string;
-  readonly artStyle: string;
-  readonly constraint: string;
   readonly episodeIds: readonly string[];
+  readonly aliases?: readonly string[];
+  readonly appearances?: readonly {
+    readonly episodeId: string;
+    readonly facts: readonly SubjectAppearanceFact[];
+  }[];
+  readonly evidence?: readonly { readonly episodeId: string; readonly quotes: readonly string[] }[];
+}
+export interface KnownSubject {
+  readonly kind: SubjectKind;
+  readonly name: string;
+  readonly aliases: readonly string[];
+}
+export interface SubjectRoster {
+  readonly reviewed: readonly StructureSubject[];
+  readonly known: readonly KnownSubject[];
+  readonly listed: readonly Pick<KnownSubject, 'kind' | 'name'>[];
 }
 export interface SubjectPromptInput {
   readonly text: string;
@@ -85,12 +112,15 @@ export interface SubjectPromptInput {
     SubjectRow,
     'id' | 'kind' | 'name' | 'description' | 'attributes' | 'displayPrompt'
   > | null;
+  readonly roster?: SubjectRoster;
 }
 export interface SubjectTaskPlan {
   readonly projectRevision: number;
   readonly sourceRevision: number;
   readonly subjects: readonly { readonly id: string; readonly revision: number }[];
-  readonly episodes: readonly Pick<EpisodeRow, 'id' | 'revision'>[];
+  readonly episodes: readonly (Pick<EpisodeRow, 'id' | 'revision'> & {
+    readonly episodeNumber?: number;
+  })[];
   readonly chunks: readonly SubjectPromptInput[];
   readonly field?: 'description';
 }

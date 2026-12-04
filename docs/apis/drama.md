@@ -479,9 +479,13 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 `Candidate={id,subjectId,assetId,source,displayPrompt,taskId,outputIndex}`；source 为 generated/edited/project_upload/library_selected。参考图独立成表，不自动变成候选或定稿。所有媒体仅存 assetId、不存 URL。主体写入修改 revision，媒体与引用写入同事务；候选移除不删除历史，删除主图候选仅清空主图。删除主体释放主体媒体位置并把已有上下文历史标为 sourceDeleted，迟到成功结果不重新创建主体或候选。
 
-D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 `drama.subject_extract@v1` 与 `drama.subject_fields@v1`。场景描述单栏使用 `drama.subject_fields@v2`。受理时冻结模型与已解析的项目风格。主体提取按分集和段落使用出站预算切块，三类字段整理使用各自的提示词。所有调用使用现有无会话 PromptRuntime 和闭合的 RefTable 引用，默认采样温度 0.2，单次校验修复温度 0.1。编辑栏属性使用角色 `role, appearance, personality, age, gender, background`、场景 `sceneType, timeSetting, atmosphere`、道具 `importance`。属性仍允许额外键，总计最多 32 项。
+D3 文本 action 为 subject_extract/subject_fields。新批量任务使用 `drama.subject_extract@v2`，整项字段整理使用 `drama.subject_fields@v1`，场景描述单栏使用 `drama.subject_fields@v2`。受理时冻结模型与已解析的项目风格。主体提取按分集和段落使用出站预算切块，三类字段整理使用各自的提示词。所有调用使用现有无会话 PromptRuntime 和闭合的 RefTable 引用，默认采样温度 0.2，单次校验修复温度 0.1。编辑栏属性使用角色 `role, appearance, personality, age, gender, background`、场景 `sceneType, timeSetting, atmosphere`、道具 `importance`。属性仍允许额外键，总计最多 32 项。
 
-抽取合并同类同名主体，保留首份事实和全部已确认分集关系。在同一任务锁中，按冻结片段审计角色名册，只追加已确认的遗漏角色。新增角色使主体超出 54 项时，停止后续审计及富化，以 SUBJECT_OUTPUT_TOO_LARGE 保留审计前的合并结果。随后将包括新增角色在内的有效文字（Unicode 字母及数字）少于 60 的可编辑提示，结合其关联分集的有界原文一次批量扩写为 150–600 字。确定失败时保留已取得的主结果及调用观测，未知出站结算 unknown 并保留原任务。落库核对项目、工作区、源分集和受影响主体版本，过期结果结算 conflicted。
+抽取冻结已发布结构的名册、各正式分集按 itemId 对应的出场表以及已有主体名称与已确认别名。每条新结果须引当前片段的逐字原文，其中含名称或已确认称呼。可据当前原文补齐出场表漏项，也接受有原文证据的名册外新主体。经证实的别名与同类同一名称归入同一主体，独立的受审主体保留各自身份。
+
+同一主体保留各集原文证据及该集各片段提取的事实。全局设定按集序取最早有值的事实，以后续事实补空，集内变装仍能从该集事实读取。再次提取刷新模型持有或未人工修改的空字段，并保护人工改名、手工设值、清空与删除属性键。原先无来源记录的非空主体字段作为既有设定保留。所选分集更新出现关系，其它集的关系及取证保留。
+
+在同一任务锁中，按冻结片段审计角色名册，并追加有原文证据的漏项。新增角色使主体超出 54 项时，停止后续审计及富化，以 SUBJECT_OUTPUT_TOO_LARGE 保留审计前的合并结果。随后将包括新增角色在内的有效文字（Unicode 字母及数字）少于 60 的可编辑提示，结合其关联分集的有界原文一次批量扩写为 150–600 字。确定失败时保留已取得的主结果及调用观测，未知出站结算 unknown 并保留原任务。落库核对项目、工作区、源分集和受影响主体版本，过期结果结算 conflicted。
 
 图片 action 为 subject_image/subject_edit，使用既有图片应用服务。私有生图提示按美术风格、主体事实、一致性约束、图生图保留句、版式及负向规避的顺序，用中文句号拼接。有风格库条目时，采用 coreDna 和该主体类型的风格说明，以每段前 16 字匹配去重。角色三视图为横向四栏，左侧主视图及右侧正、侧、背全身辅视图均为白底。场景多角度为四栏无人空镜，道具为白底孤立物。用户可编辑提示及生成历史仍使用独立的 displayPrompt，图片编辑历史固定为 null。普通 `/compute/images` 不接受内部可信历史元数据，模型、路由和参考图准入沿用图片底座。
 
@@ -517,7 +521,7 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 输入：主体 ID，无查询参数。
 
-成功：200 `{...Subject,references:[{assetId,primary}],episodeIds}`，参考图按保存顺序，分集 ID 有序。
+成功：200 `{...Subject,references:[{assetId,primary}],episodeIds,appearances}`，参考图按保存顺序，分集 ID 有序。appearances 给出已有逐字取证的 `{episodeId,episodeRevision,facts:[{evidence,description,attributes,displayPrompt}]}`，episodeRevision 为取证时正式分集 revision，evidence 为原文摘录数组。手动维护且无抽取原件的链接只出现在 episodeIds。
 
 错误：404 SUBJECT_NOT_FOUND；其余见共同约定。
 
@@ -577,11 +581,11 @@ D3 文本 action 为 subject_extract/subject_fields，templateVersion 分别为 
 
 输入：`{requestId,sourceRevision,episodeIds,modelRef}`；sourceRevision 是 Script 工作区 revision，episodeIds 为 1–200 个不同的本项目分集。
 
-成功：202 Task，action=subject_extract；经现有项目 tasks 接口查询。
+成功：202 Task，action=subject_extract。用现有项目 tasks 接口查询；v2 完成时 output 按主体给出当前名称和事实字段，并返回 `episodeIds` 和 `evidence:[{episodeId,quotes}]`，quotes 为所选分集原文摘录。
 
 错误：409 SCRIPT_REQUIRED/REVISION_CONFLICT/MODEL_CONTEXT_WINDOW_REQUIRED/MODEL_CONTEXT_BUDGET_INSUFFICIENT；其余见共同约定及供应商契约。
 
-副作用：冻结有正文的分集并按 Spec 执行；成功跨集同名合并、覆盖所选分集出现关系，scripted 推进 extracted，不回退后续状态。失败、未知、冲突不改主体或分集；纯文本不入媒体历史。
+副作用：冻结正式正文与上述名册信息；成功按规范名或已确认别名合并，更新所选分集的出现关系及其原文证据，scripted 推进 extracted，不回退后续状态。失败、未知、冲突不改主体或分集；纯文本不入媒体历史。
 
 ## POST /api/v1/drama-subjects/{subjectId}/extract-fields
 

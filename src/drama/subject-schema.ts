@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS mio_drama_episode_subjects (
   FOREIGN KEY(owner_id,project_id,episode_id) REFERENCES mio_drama_episodes(owner_id,project_id,id) ON DELETE CASCADE,
   FOREIGN KEY(owner_id,project_id,subject_id) REFERENCES mio_drama_subjects(owner_id,project_id,id) ON DELETE CASCADE
 );
+ALTER TABLE mio_drama_subjects ADD COLUMN IF NOT EXISTS extraction jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE mio_drama_episode_subjects ADD COLUMN IF NOT EXISTS extraction jsonb;
 CREATE INDEX IF NOT EXISTS mio_drama_subject_episodes ON mio_drama_episode_subjects(subject_id,episode_id);
 CREATE TABLE IF NOT EXISTS mio_drama_subject_candidates (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(), owner_id text NOT NULL, project_id uuid NOT NULL,

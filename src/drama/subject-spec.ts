@@ -4,6 +4,8 @@ import type { ParseResult, PromptInput, StructuredPromptSpec } from '../prompts/
 import { formatDataBlock } from '../prompts/envelope.ts';
 import {
   characterCoverageAuditSystem,
+  evidencedCoverageAuditSystem,
+  evidencedExtractionSystem,
   sceneDescriptionSystem,
   subjectExtractionSystem,
   subjectFieldsSystem,
@@ -12,6 +14,7 @@ import {
 import type { ExtractedSubject, SubjectPromptInput } from './subject-contracts.ts';
 import { compileSubjectPrompt } from './subject-compiler.ts';
 import { imagePromptWithinBudget } from '../generations/image/contracts.ts';
+import { proofNames, quoteSupportsAlias, sourceMentionsSubject } from './subject-extraction.ts';
 
 const subjectKeys = [
   'kind',
@@ -33,6 +36,22 @@ function text(value: unknown, max: number): value is string {
     !value.includes('\u0000') &&
     Buffer.byteLength(value) <= max
   );
+}
+function extractedAttributes(
+  kind: ExtractedSubject['kind'],
+  attributes: Readonly<Record<string, string>>,
+): Readonly<Record<string, string>> {
+  if (kind !== 'scene') return attributes;
+  const { scene_type, time_setting, ...fields } = attributes;
+  return {
+    ...fields,
+    ...(scene_type !== undefined && fields.sceneType === undefined
+      ? { sceneType: scene_type }
+      : {}),
+    ...(time_setting !== undefined && fields.timeSetting === undefined
+      ? { timeSetting: time_setting }
+      : {}),
+  };
 }
 function refs(input: SubjectPromptInput) {
   const result = createRefTable('E', input.episodes);
@@ -60,12 +79,13 @@ function parseSubjects(
   )
     return invalid('Expected a bounded subjects array.');
   const table = refs(input);
+  const requiresEvidence = input.subject === null && input.roster !== undefined;
   const output: ExtractedSubject[] = [];
   const names = new Set<string>();
   for (const item of value[field]) {
     if (
       !record(item) ||
-      Object.keys(item).length !== subjectKeys.length ||
+      Object.keys(item).length !== subjectKeys.length + (requiresEvidence ? 2 : 0) ||
       !subjectKeys.every((key) => key in item) ||
       (item.kind !== 'character' && item.kind !== 'scene' && item.kind !== 'prop') ||
       (field === 'missingCharacters' && item.kind !== 'character') ||
@@ -113,18 +133,76 @@ function parseSubjects(
       if (episodeIds.includes(resolved.value)) return invalid('Duplicate episode ref.');
       episodeIds.push(resolved.value);
     }
-    output.push({
+    const row = {
       kind: item.kind,
       name,
       description: item.description,
-      attributes: item.attributes as Readonly<Record<string, string>>,
+      attributes: extractedAttributes(
+        item.kind,
+        item.attributes as Readonly<Record<string, string>>,
+      ),
       displayPrompt: item.displayPrompt,
       artStyle: item.artStyle,
       constraint: item.constraint,
       episodeIds,
-    });
+    } satisfies ExtractedSubject;
+    if (!requiresEvidence) {
+      output.push(row);
+      continue;
+    }
+    const proof = extractionProof(item, row, input);
+    if (!proof.ok) return proof;
+    output.push({ ...row, ...proof.value });
   }
   return { ok: true, value: output };
+}
+
+function extractionProof(
+  item: Readonly<Record<string, unknown>>,
+  row: ExtractedSubject,
+  input: SubjectPromptInput,
+): ParseResult<Pick<ExtractedSubject, 'aliases' | 'appearances'>> {
+  const labels = proofNames(input, row.kind, row.name);
+  if (
+    !Array.isArray(item.evidence) ||
+    item.evidence.length < 1 ||
+    item.evidence.length > 4 ||
+    !item.evidence.every(
+      (quote) =>
+        text(quote, 960) &&
+        quote.trim() &&
+        Array.from(quote).length <= 240 &&
+        input.text.includes(quote) &&
+        labels.some((label) => sourceMentionsSubject(quote, label)),
+    )
+  )
+    return invalid('Evidence must quote this episode fragment verbatim and name the subject.');
+  const evidence = [...new Set(item.evidence as string[])];
+  if (
+    !Array.isArray(item.aliases) ||
+    item.aliases.length > 8 ||
+    !item.aliases.every(
+      (alias) =>
+        text(alias, 400) &&
+        alias.trim() &&
+        Array.from(alias).length <= 100 &&
+        evidence.some((quote) => quoteSupportsAlias(quote, row.name, alias.trim())),
+    )
+  )
+    return invalid('Alias evidence must name the same subject and both spellings.');
+  const { description, attributes, displayPrompt, artStyle, constraint } = row;
+  return {
+    ok: true,
+    value: {
+      aliases: item.aliases.map((alias: string) => alias.trim()),
+      appearances: [
+        {
+          episodeId: row.episodeIds[0]!,
+          facts: [{ description, attributes, displayPrompt, artStyle, constraint, evidence }],
+        },
+      ],
+    },
+  };
 }
 
 function displayPromptIssue(
@@ -154,6 +232,13 @@ function sharedSubjectContext(input: SubjectPromptInput): string {
     formatDataBlock('project', input.context),
     formatDataBlock('episode_refs', refs(input).dictionary),
     formatDataBlock('visual_style', subjectStyleMaterial(input.styleProfile)),
+    ...(input.roster === undefined
+      ? []
+      : [
+          formatDataBlock('reviewed_subjects', JSON.stringify(input.roster.reviewed)),
+          formatDataBlock('known_subjects', JSON.stringify(input.roster.known)),
+          formatDataBlock('episode_appearances', JSON.stringify(input.roster.listed)),
+        ]),
   ].join('\n');
 }
 
@@ -186,14 +271,17 @@ function calibratedSubjectSpec<TInput, TOutput>(
 export function subjectSpec(
   action: 'subject_extract' | 'subject_fields',
   field?: 'description',
+  grounded = false,
 ): StructuredPromptSpec<SubjectPromptInput, readonly ExtractedSubject[]> {
   if (field === 'description') return sceneDescriptionSpec;
   return calibratedSubjectSpec(
-    `drama.${action}@v1`,
+    `drama.${action}@v${grounded ? 2 : 1}`,
     (input) => ({
       system:
         action === 'subject_extract'
-          ? subjectExtractionSystem
+          ? grounded
+            ? evidencedExtractionSystem
+            : subjectExtractionSystem
           : subjectFieldsSystem(input.subject!.kind),
       sharedContext: sharedSubjectContext(input),
       prompt: [
@@ -263,7 +351,8 @@ export const characterCoverageAuditSpec = calibratedSubjectSpec<
 >(
   'drama.subject_character_audit@v1',
   ({ source, characterNames }) => ({
-    system: characterCoverageAuditSystem,
+    system:
+      source.roster === undefined ? characterCoverageAuditSystem : evidencedCoverageAuditSystem,
     sharedContext: sharedSubjectContext(source),
     prompt: [
       formatDataBlock('extracted_characters', JSON.stringify(characterNames)),

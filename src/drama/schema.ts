@@ -151,10 +151,10 @@ export async function checkDramaSchema(database: Pick<Pool, 'query'>): Promise<v
     'SELECT id,owner_id,project_id,request_id,base_revision,action,item_id,state,model_ref,template_version,snapshot,credential_snapshot,input,output,observations,error_code,settled_revision,created_at FROM mio_drama_tasks LIMIT 0',
   );
   await database.query(`SELECT id,owner_id,project_id,kind,name,description,attributes,display_prompt,
-    art_style,constraint_text,generation_mode,voice_ref,material_id,primary_candidate_id,revision
+    art_style,constraint_text,generation_mode,voice_ref,material_id,primary_candidate_id,revision,extraction
     FROM mio_drama_subjects LIMIT 0`);
   await database.query(
-    'SELECT owner_id,project_id,episode_id,subject_id FROM mio_drama_episode_subjects LIMIT 0',
+    'SELECT owner_id,project_id,episode_id,subject_id,extraction FROM mio_drama_episode_subjects LIMIT 0',
   );
   await database.query(
     'SELECT id,owner_id,project_id,subject_id,asset_id,source,display_prompt,task_id,output_index,created_at FROM mio_drama_subject_candidates LIMIT 0',

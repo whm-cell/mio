@@ -42,6 +42,8 @@ const SEEDREAM5_FIELD_RULES = [
 
 const rowSchema =
   '{"kind":"character|scene|prop","name":"...","description":"...","attributes":{},"displayPrompt":"...","artStyle":"...","constraint":"...","episodeRefs":["E01"]}';
+const evidencedRowSchema =
+  rowSchema.slice(0, -1) + ',"evidence":["当前片段逐字原文"],"aliases":[]}';
 const outputRules =
   'attributes 是最多 32 键的字符串字典，字段可按素材选用适合的名称。episodeRefs 必须使用本次已声明的 E 代号。';
 
@@ -64,6 +66,17 @@ export const subjectExtractionSystem = [
   ...Object.values(editorAttributes),
   `只返回严格 JSON 对象 {"subjects":[${rowSchema}]}，没有适用项时返回空数组。`,
   outputRules,
+].join('\n');
+
+const evidenceRules = [
+  '已审名册提供规范名和已审设定，本集出场表指明应核对的对象。已知主体和已验证别名用于保持同一个对象。仅本片段原文支持的主体可输出，名册外本集真实新增的主体也要提取。',
+  'evidence 为 1～4 段本片段连续原文，每段不超过 240 字，必须含该主体名或已知别名，不得改写，也不得用集标题、名册或其他集替代原文。',
+  'aliases 仅写原文明确介绍的其它称呼，例如“白守一，也就是老白”或“白守一（老白）”，并逐字引出这段关系。已有别名无需重报，未明示身份关系时留空。变装或道具状态变化写当前片段事实，不覆盖其他集设定。',
+].join('\n');
+
+export const evidencedExtractionSystem = [
+  subjectExtractionSystem.replace(rowSchema, evidencedRowSchema),
+  evidenceRules,
 ].join('\n');
 
 const fieldRoles: Record<SubjectKind, string> = {
@@ -98,6 +111,13 @@ export const characterCoverageAuditSystem = [
   SEEDREAM5_LITE_CONSTRAINTS.character,
   `只返回严格 JSON 对象 {"missingCharacters":[${rowSchema}]}，每项 kind 都是 character，没有遗漏时保持数组为空。`,
   outputRules,
+].join('\n');
+
+export const evidencedCoverageAuditSystem = [
+  characterCoverageAuditSystem
+    .replace('证据仅用于内部核对，无需输出。', '须输出本片段原文证据。')
+    .replace(rowSchema, evidencedRowSchema),
+  evidenceRules,
 ].join('\n');
 
 export const sceneDescriptionSystem = [

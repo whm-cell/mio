@@ -1,6 +1,7 @@
 import type { StructuredPromptSpec } from '../prompts/contracts.ts';
 import type { PromptResult } from '../prompts/runner.ts';
 import type { ExtractedSubject, SubjectPromptInput } from './subject-contracts.ts';
+import { combineSubjectContributions, subjectNameKey } from './subject-extraction.ts';
 import {
   characterCoverageAuditSpec,
   effectiveSubjectPromptLength,
@@ -12,10 +13,6 @@ type RunSubjectStage = <TInput, TOutput>(
   input: TInput,
   stage: string,
 ) => Promise<PromptResult<TOutput>>;
-
-function characterKey(name: string): string {
-  return name.replace(/\s+/gu, '').toLowerCase();
-}
 
 function scriptExcerpt(
   subject: ExtractedSubject,
@@ -44,26 +41,37 @@ export async function refineSubjectExtraction(
   | { readonly status: 'succeeded' | 'failed'; readonly value: readonly ExtractedSubject[] }
   | Extract<PromptResult<never>, { status: 'unknown' }>
 > {
-  const combined = [...extracted];
+  let combined = [...extracted];
+  const roster = chunks[0]?.roster;
   const characterNames = new Map(
     extracted
       .filter(({ kind }) => kind === 'character')
-      .map(({ name }) => [characterKey(name), name]),
+      .map((row) => [subjectNameKey(row.name), row]),
   );
   for (const [index, source] of chunks.entries()) {
     const audit = await run(
       characterCoverageAuditSpec,
-      { source, characterNames: [...characterNames.values()] },
+      { source, characterNames: [...characterNames.values()].map(({ name }) => name) },
       `character-audit:${index}`,
     );
     if (audit.status === 'unknown') return audit;
     if (audit.status === 'succeeded') {
-      for (const character of audit.value) {
-        const key = characterKey(character.name);
-        if (characterNames.has(key)) continue;
-        if (combined.length === 54) return { status: 'failed', value: extracted };
-        characterNames.set(key, character.name);
-        combined.push(character);
+      const existingEpisode = new Set(
+        roster === undefined
+          ? characterNames.keys()
+          : combined
+              .filter(
+                (row) =>
+                  row.kind === 'character' && row.episodeIds.includes(source.episodes[0]!.id),
+              )
+              .flatMap(({ name, aliases }) => [name, ...(aliases ?? [])].map(subjectNameKey)),
+      );
+      const additions = audit.value.filter((row) => !existingEpisode.has(subjectNameKey(row.name)));
+      if (additions.length) {
+        combined = [...combineSubjectContributions([combined, additions], roster)];
+        if (combined.length > 54) return { status: 'failed', value: extracted };
+        for (const row of combined)
+          if (row.kind === 'character') characterNames.set(subjectNameKey(row.name), row);
       }
     }
   }
@@ -88,8 +96,23 @@ export async function refineSubjectExtraction(
   );
   if (enrich.status === 'unknown') return enrich;
   if (enrich.status === 'succeeded') {
-    for (const [index, displayPrompt] of enrich.value)
-      combined[index] = { ...combined[index]!, displayPrompt };
+    for (const [index, displayPrompt] of enrich.value) {
+      const row = combined[index]!;
+      combined[index] = {
+        ...row,
+        displayPrompt,
+        appearances: (row.appearances ?? []).map((appearance, appearanceIndex) =>
+          appearanceIndex !== 0
+            ? appearance
+            : {
+                ...appearance,
+                facts: appearance.facts.map((facts, factIndex) =>
+                  factIndex === 0 ? { ...facts, displayPrompt } : facts,
+                ),
+              },
+        ),
+      };
+    }
   }
   return { status: 'succeeded', value: combined };
 }

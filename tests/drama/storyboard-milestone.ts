@@ -139,7 +139,7 @@ export async function runStoryboardMilestone(f: Fixture): Promise<void> {
     summaries.map(({ title }) => [title, 'scripted']),
   );
   const firstEpisode = episodes[0]!;
-  for (let index = 0; index < episodes.length; index += 1) {
+  for (const { text } of drafts) {
     f.respond(
       JSON.stringify({
         subjects: [
@@ -152,6 +152,8 @@ export async function runStoryboardMilestone(f: Fixture): Promise<void> {
             artStyle: '',
             constraint: '',
             episodeRefs: ['E01'],
+            evidence: [text],
+            aliases: [],
           },
         ],
       }),

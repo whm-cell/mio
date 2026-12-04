@@ -1,20 +1,29 @@
-import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { AccountCredentialSnapshot, ProviderPrincipal } from '../providers/contracts.ts';
 import type { PoolClient } from 'pg';
 import { estimateTokens } from '../prompts/budget.ts';
 import { DramaError } from './contracts.ts';
 import { checkRevision } from './database.ts';
 import type { EpisodeRow } from './contracts.ts';
-import type { FrozenChat } from './script-contracts.ts';
+import type { FrozenChat, StructureItem, StructureSubject } from './script-contracts.ts';
 import type { DramaProviders } from './tasks.ts';
 import { freezeDramaChat, taskColumns, taskView } from './tasks.ts';
 import type { SubjectStore } from './subjects.ts';
 import { insertSubject, subjectColumns } from './subjects.ts';
 import { subjectSpec } from './subject-spec.ts';
 import { splitPromptText } from './prompt-plan.ts';
+import {
+  acceptSubjectFacts,
+  editedSubjectMetadata,
+  preferredSubjectFacts,
+} from './subject-facts.ts';
+import { subjectIdentityKey, subjectTaskOutput } from './subject-extraction.ts';
 import type {
   ExtractedSubject,
+  SubjectAppearance,
+  SubjectKind,
+  SubjectRoster,
   SubjectExtractionInput,
   SubjectFieldsInput,
   SubjectPromptInput,
@@ -25,7 +34,7 @@ import type {
 type RevisionRow = { id: string; revision: number };
 type SubjectEpisode = Pick<
   EpisodeRow,
-  'id' | 'revision' | 'episodeNumber' | 'title' | 'text' | 'status'
+  'id' | 'revision' | 'episodeNumber' | 'title' | 'text' | 'status' | 'itemId'
 >;
 
 function episodeSelection(extract: boolean) {
@@ -94,7 +103,7 @@ export class SubjectTaskStore {
       if (field === 'description' && subject?.kind !== 'scene')
         throw new DramaError(HTTP_STATUS.CONFLICT, 'SCENE_SUBJECT_REQUIRED');
       const { rows } = await client.query<SubjectEpisode>(
-        `SELECT id,revision,episode_number AS "episodeNumber",title,text,status FROM mio_drama_episodes
+        `SELECT id,revision,episode_number AS "episodeNumber",title,text,status,item_id AS "itemId" FROM mio_drama_episodes
         WHERE project_id=$1 AND ${episodeSelection(extract)} ORDER BY episode_number,id`,
         extract ? [project.id, episodeIds] : [project.id, id, sceneEpisodeId ?? null],
       );
@@ -109,15 +118,36 @@ export class SubjectTaskStore {
         (extract && episodes.some((episode) => episode.status === 'draft' || !episode.text.trim()))
       )
         throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_REQUIRED');
-      const { rows: subjects } = await subjectRevisions(client, project.id);
+      const known = extract
+        ? (
+            await client.query<
+              Pick<SubjectRow, 'id' | 'revision' | 'kind' | 'name' | 'extraction'>
+            >(
+              'SELECT id,revision,kind,name,extraction FROM mio_drama_subjects WHERE project_id=$1 ORDER BY id',
+              [project.id],
+            )
+          ).rows
+        : [];
+      const roster = extract
+        ? await publishedSubjectRoster(
+            client,
+            project.id,
+            episodes.flatMap(({ itemId }) => (itemId === null ? [] : [itemId])),
+          )
+        : undefined;
       const style = await db.styleSnapshot(client, ownerId, project.visualStyle);
-      return { project, workspace, subject, episodes, subjects, style };
+      return { project, workspace, subject, episodes, known, roster, style };
     });
     if (source.response !== undefined) return source.response;
 
-    const { project, workspace, subject, episodes, subjects, style } = source;
+    const { project, workspace, subject, episodes, known, roster, style } = source;
     const { snapshot, credential } = await freezeDramaChat(providers, actor, input.modelRef);
     if (style === undefined) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STYLE_NOT_FOUND');
+    const knownIdentities = known.map(({ kind, name, extraction }) => ({
+      kind,
+      name,
+      aliases: extraction.aliases ?? [],
+    }));
     const base: SubjectPromptInput = {
       text: '',
       context: JSON.stringify({
@@ -147,6 +177,11 @@ export class SubjectTaskStore {
           ...base,
           episodes: [base.episodes[index]!],
           text: episode.text,
+          roster: {
+            reviewed: roster!.reviewed,
+            known: knownIdentities,
+            listed: roster!.appearances.get(episode.itemId ?? '') ?? [],
+          },
         }))
       : [
           {
@@ -162,8 +197,12 @@ export class SubjectTaskStore {
     const plan = {
       projectRevision: project.revision,
       sourceRevision: workspace.revision,
-      subjects,
-      episodes: episodes.map(({ id, revision }) => ({ id, revision })),
+      subjects: known.map(({ id, revision }) => ({ id, revision })),
+      episodes: episodes.map(({ id, revision, episodeNumber }) => ({
+        id,
+        revision,
+        episodeNumber,
+      })),
       chunks: sources.flatMap((item) => planSubject(item, action, snapshot, field)),
       ...(field === undefined ? {} : { field }),
     };
@@ -175,7 +214,7 @@ export class SubjectTaskStore {
       action,
       subject?.id ?? null,
       snapshot.modelRef,
-      subjectSpec(action, field).templateVersion,
+      subjectSpec(action, field, extract).templateVersion,
       JSON.stringify(snapshot),
       JSON.stringify(credential),
       JSON.stringify(plan),
@@ -263,6 +302,7 @@ export class SubjectTaskStore {
       const project = await db.project(client, task.ownerId, task.projectId);
       let finalState: SubjectTaskRow['state'] = state;
       let revision: number | null = null;
+      let result = output;
       if (state === 'succeeded' && output !== null) {
         const workspace = await db.workspace(client, task.projectId);
         const extract = task.action === 'subject_extract';
@@ -278,17 +318,10 @@ export class SubjectTaskStore {
           [task.projectId],
         );
         const sameEpisodes = sameRevisions(episodes.rows, task.input.episodes);
-        const sameSubjects =
-          task.action === 'subject_fields'
-            ? subjects.rows.some(
-                (row) => row.id === task.itemId && row.revision === task.baseRevision,
-              )
-            : subjects.rows.length === task.input.subjects.length &&
-              task.input.subjects.every(
-                (old, index) =>
-                  subjects.rows[index]?.id === old.id &&
-                  subjects.rows[index]?.revision === old.revision,
-              );
+        const target = subjects.rows.find((row) => row.id === task.itemId);
+        const sameSubjects = extract
+          ? sameRevisions(subjects.rows, task.input.subjects)
+          : target?.revision === task.baseRevision;
         if (
           project.status === 'archived' ||
           project.revision !== task.input.projectRevision ||
@@ -298,15 +331,17 @@ export class SubjectTaskStore {
         )
           finalState = 'conflicted';
         else if (task.input.field === 'description') {
+          const next = { ...target!, description: output[0]!.description };
           const saved = await client.query<{ revision: number }>(
-            `UPDATE mio_drama_subjects SET description=$2,revision=revision+1 WHERE id=$1 RETURNING revision`,
-            [task.itemId, output[0]!.description],
+            `UPDATE mio_drama_subjects SET description=$2,extraction=$3,revision=revision+1 WHERE id=$1 RETURNING revision`,
+            [task.itemId, next.description, JSON.stringify(editedSubjectMetadata(target!, next))],
           );
           revision = saved.rows[0]!.revision;
         } else if (task.action === 'subject_fields') {
           const fields = output[0]!;
           const saved = await client.query<{ revision: number }>(
-            `UPDATE mio_drama_subjects SET description=$2,attributes=$3,display_prompt=$4,art_style=$5,constraint_text=$6,revision=revision+1 WHERE id=$1 RETURNING revision`,
+            `UPDATE mio_drama_subjects SET description=$2,attributes=$3,display_prompt=$4,art_style=$5,
+              constraint_text=$6,extraction=$7,revision=revision+1 WHERE id=$1 RETURNING revision`,
             [
               task.itemId,
               fields.description,
@@ -314,17 +349,24 @@ export class SubjectTaskStore {
               fields.displayPrompt,
               fields.artStyle,
               fields.constraint,
+              JSON.stringify(editedSubjectMetadata(target!, fields)),
             ],
           );
           revision = saved.rows[0]!.revision;
         } else {
-          await saveExtraction(client, task, output, subjects.rows);
+          result = await saveSubjectExtraction(client, task, output, subjects.rows);
           revision = workspace.revision;
         }
       }
       await client.query(
         `UPDATE mio_drama_tasks SET state=$2,output=$3,error_code=$4,settled_revision=$5 WHERE id=$1`,
-        [task.id, finalState, output === null ? null : JSON.stringify(output), error, revision],
+        [
+          task.id,
+          finalState,
+          result === null ? null : JSON.stringify(subjectTaskOutput(result)),
+          error,
+          revision,
+        ],
       );
     });
   }
@@ -338,7 +380,7 @@ function planSubject(
 ): readonly SubjectPromptInput[] {
   if (snapshot.contextWindow === undefined)
     throw new DramaError(HTTP_STATUS.CONFLICT, 'MODEL_CONTEXT_WINDOW_REQUIRED');
-  const spec = subjectSpec(action, field);
+  const spec = subjectSpec(action, field, input.roster !== undefined);
   const built = spec.buildInput({ ...input, text: '' });
   const fixed =
     estimateTokens(built.system) +
@@ -352,69 +394,174 @@ function planSubject(
   ).map((text) => ({ ...input, text }));
 }
 
-async function saveExtraction(
+const appearanceFields = {
+  character: 'characters',
+  scene: 'scenes',
+  prop: 'props',
+} as const satisfies Record<SubjectKind, keyof StructureItem>;
+
+async function publishedSubjectRoster(
+  client: PoolClient,
+  projectId: string,
+  itemIds: readonly string[],
+) {
+  const { rows } = await client.query<{
+    readonly reviewed: readonly StructureSubject[];
+    readonly items: readonly Pick<StructureItem, 'itemId' | 'characters' | 'scenes' | 'props'>[];
+  }>(
+    `SELECT published_data->'subjects' AS reviewed,
+       (SELECT coalesce(jsonb_agg(jsonb_build_object(
+          'itemId', item->'itemId', 'characters', item->'characters',
+          'scenes', item->'scenes', 'props', item->'props')), '[]')
+        FROM jsonb_array_elements(published_data->'items') item
+        WHERE item->>'itemId'=ANY($2::text[])) AS items
+     FROM mio_drama_structures WHERE project_id=$1 AND published_data IS NOT NULL`,
+    [projectId, itemIds],
+  );
+  const source = rows[0];
+  return {
+    reviewed:
+      source?.reviewed.map((item) => ({
+        ...item,
+        description: Array.from(item.description).slice(0, 400).join(''),
+      })) ?? [],
+    appearances: new Map(
+      source?.items.map((item) => [
+        item.itemId,
+        (Object.keys(appearanceFields) as SubjectKind[]).flatMap((kind) =>
+          (item[appearanceFields[kind]] ?? []).map((name) => ({ kind, name })),
+        ) satisfies SubjectRoster['listed'],
+      ]),
+    ),
+  };
+}
+
+type OrderedAppearance = {
+  readonly episodeNumber: number;
+  readonly extraction: SubjectAppearance;
+};
+
+function existingNames(subjects: readonly SubjectRow[], output: readonly ExtractedSubject[]) {
+  const exact = new Map<string, SubjectRow>(
+    subjects.map((row) => [`${row.kind}:${row.name}`, row]),
+  );
+  const folded = new Map<string, SubjectRow | null>();
+  for (const row of subjects) {
+    for (const label of [row.name, ...(row.extraction.aliases ?? [])]) {
+      const key = subjectIdentityKey(row.kind, label);
+      const prior = folded.get(key);
+      folded.set(key, prior === undefined || prior === row ? row : null);
+    }
+  }
+  const occupied = new Set(
+    output.flatMap(({ kind, name }) => {
+      const row = exact.get(`${kind}:${name}`);
+      return row ? [row.id] : [];
+    }),
+  );
+  return ({ kind, name, aliases }: ExtractedSubject) => {
+    const direct = exact.get(`${kind}:${name}`);
+    if (direct) return direct;
+    const match = [name, ...(aliases ?? [])]
+      .map((label) => folded.get(subjectIdentityKey(kind, label)))
+      .find((row) => row && !occupied.has(row.id));
+    if (match) occupied.add(match.id);
+    return match ?? undefined;
+  };
+}
+
+async function retainedAppearances(client: PoolClient, projectId: string, ids: readonly string[]) {
+  const { rows } = await client.query<OrderedAppearance & { subjectId: string }>(
+    `SELECT s.subject_id AS "subjectId",e.episode_number AS "episodeNumber",s.extraction
+     FROM mio_drama_episode_subjects s JOIN mio_drama_episodes e
+       ON e.project_id=s.project_id AND e.id=s.episode_id
+     WHERE s.project_id=$1 AND s.episode_id<>ALL($2::uuid[]) AND s.extraction IS NOT NULL`,
+    [projectId, ids],
+  );
+  const bySubject = new Map<string, OrderedAppearance[]>();
+  for (const row of rows) {
+    if (!bySubject.has(row.subjectId)) bySubject.set(row.subjectId, []);
+    bySubject.get(row.subjectId)!.push(row);
+  }
+  return bySubject;
+}
+
+async function saveSubjectExtraction(
   client: PoolClient,
   task: SubjectTaskRow,
   output: readonly ExtractedSubject[],
   existing: readonly SubjectRow[],
-) {
-  const byName = new Map(existing.map((row) => [JSON.stringify([row.kind, row.name]), row]));
-  const links: { subjectId: string; episodeId: string }[] = [];
+): Promise<readonly ExtractedSubject[]> {
+  const match = existingNames(existing, output);
+  const episodes = new Map(task.input.episodes.map((episode) => [episode.id, episode]));
+  const selected = [...episodes.keys()];
+  const retained = await retainedAppearances(client, task.projectId, selected);
+  const links: { subjectId: string; episodeId: string; extraction: SubjectAppearance | null }[] =
+    [];
+  const result: ExtractedSubject[] = [];
   for (const item of output) {
-    const prior = byName.get(JSON.stringify([item.kind, item.name]));
+    const prior = match(item);
     const id = prior?.id ?? createId();
+    const local = new Map(
+      item.appearances?.map(({ episodeId, facts }) => [
+        episodeId,
+        { episodeRevision: episodes.get(episodeId)!.revision, facts },
+      ]),
+    );
+    const ordered = [
+      ...(retained.get(id) ?? []),
+      ...Array.from(local, ([episodeId, extraction]) => ({
+        episodeNumber: episodes.get(episodeId)!.episodeNumber!,
+        extraction,
+      })),
+    ].sort((left, right) => left.episodeNumber - right.episodeNumber);
+    const facts = ordered.flatMap(({ extraction }) => extraction.facts);
+    const name = prior?.name ?? item.name;
+    const knownAliases = [item.name, ...(item.aliases ?? [])].filter((alias) => alias !== name);
+    const fields = acceptSubjectFacts(prior, preferredSubjectFacts([...facts, item]), knownAliases);
     if (prior === undefined)
       await insertSubject(client, task.ownerId, task.projectId, id, {
-        ...item,
+        ...fields,
+        kind: item.kind,
+        name,
         generationMode: 'single',
         voiceRef: null,
         materialId: null,
       });
     else
       await client.query(
-        `UPDATE mio_drama_subjects SET description=$2,attributes=$3,display_prompt=$4,art_style=$5,constraint_text=$6,revision=revision+1 WHERE id=$1`,
+        `UPDATE mio_drama_subjects SET description=$2,attributes=$3,display_prompt=$4,art_style=$5,
+         constraint_text=$6,extraction=$7,revision=revision+1 WHERE id=$1`,
         [
           id,
-          item.description,
-          JSON.stringify(item.attributes),
-          item.displayPrompt,
-          item.artStyle,
-          item.constraint,
+          fields.description,
+          JSON.stringify(fields.attributes),
+          fields.displayPrompt,
+          fields.artStyle,
+          fields.constraint,
+          JSON.stringify(fields.extraction),
         ],
       );
-    for (const episodeId of item.episodeIds) links.push({ subjectId: id, episodeId });
+    for (const episodeId of item.episodeIds)
+      links.push({ subjectId: id, episodeId, extraction: local.get(episodeId) ?? null });
+    const { description, attributes, displayPrompt, artStyle, constraint } = fields;
+    result.push({ ...item, name, description, attributes, displayPrompt, artStyle, constraint });
   }
   await client.query('DELETE FROM mio_drama_episode_subjects WHERE episode_id=ANY($1::uuid[])', [
-    task.input.episodes.map((episode) => episode.id),
+    selected,
   ]);
   await client.query(
-    `INSERT INTO mio_drama_episode_subjects(owner_id,project_id,episode_id,subject_id)
-    SELECT $1,$2,x."episodeId",x."subjectId" FROM jsonb_to_recordset($3::jsonb) x("episodeId" uuid,"subjectId" uuid)`,
+    `INSERT INTO mio_drama_episode_subjects(owner_id,project_id,episode_id,subject_id,extraction)
+     SELECT $1,$2,x."episodeId",x."subjectId",x.extraction
+     FROM jsonb_to_recordset($3::jsonb) x("episodeId" uuid,"subjectId" uuid,extraction jsonb)`,
     [task.ownerId, task.projectId, JSON.stringify(links)],
   );
   await client.query(
-    `UPDATE mio_drama_episodes SET status=CASE WHEN status IN ('draft','scripted') THEN 'extracted' ELSE status END,revision=revision+1 WHERE id=ANY($1::uuid[])`,
-    [task.input.episodes.map((episode) => episode.id)],
+    `UPDATE mio_drama_episodes SET status=CASE WHEN status IN ('draft','scripted') THEN 'extracted' ELSE status END,
+     revision=revision+1 WHERE id=ANY($1::uuid[])`,
+    [selected],
   );
-}
-
-/** Stable first contribution owns facts; all chunks contribute appearance relations, with no second LLM merge. */
-export function combineSubjects(
-  parts: readonly (readonly ExtractedSubject[])[],
-): readonly ExtractedSubject[] {
-  const byName = new Map<string, ExtractedSubject>();
-  for (const part of parts)
-    for (const item of part) {
-      const key = JSON.stringify([item.kind, item.name]);
-      const previous = byName.get(key);
-      byName.set(
-        key,
-        previous === undefined
-          ? item
-          : { ...previous, episodeIds: [...new Set([...previous.episodeIds, ...item.episodeIds])] },
-      );
-    }
-  return [...byName.values()];
+  return result;
 }
 
 export type ClaimedSubjectTask = SubjectTaskRow & {

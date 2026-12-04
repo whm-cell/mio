@@ -150,14 +150,16 @@ export class ShotMediaResults {
           dialogueIndex: line.dialogueIndex,
           voiceRef: input.voiceRef,
           transcript: input.text,
+          speed: line.speed ?? null,
+          dialogueSpeed: input.speed ?? null,
         };
       });
       await client.query(
         `INSERT INTO mio_drama_shot_audio_clips(id,owner_id,project_id,shot_id,asset_id,task_id,output_index,
-          dialogue_index,voice_ref,transcript,duration_ms)
-         SELECT id,$1,$2,$3,"assetId",$4,"dialogueIndex","dialogueIndex","voiceRef",transcript,"durationMs"
+          dialogue_index,voice_ref,transcript,duration_ms,speed,dialogue_speed)
+         SELECT id,$1,$2,$3,"assetId",$4,"dialogueIndex","dialogueIndex","voiceRef",transcript,"durationMs",speed,"dialogueSpeed"
          FROM jsonb_to_recordset($5::jsonb) AS line(id uuid,"assetId" uuid,"dialogueIndex" integer,
-          "voiceRef" uuid,transcript text,"durationMs" integer)`,
+          "voiceRef" uuid,transcript text,"durationMs" integer,speed double precision,"dialogueSpeed" double precision)`,
         [task.ownerId, task.projectId, shot.id, task.id, JSON.stringify(clips)],
       );
       await syncShotAudio(client, task.ownerId, shot);

@@ -165,8 +165,8 @@ export function promptShot(shot: StoryboardTaskShot, refs: RefTable<string>, sho
     shotNumber: shot.shotNumber,
     subjectRefs: shot.subjectIds.map(refs.encode).filter((code) => code !== undefined),
     soundEffects: shot.soundEffects.map((effect) => encodeShotText(effect, refs)),
-    dialogues: shot.dialogues.map(({ speaker, text, subjectId, emotion, ...delivery }) => ({
-      ...delivery,
+    dialogues: shot.dialogues.map(({ speaker, text, subjectId, emotion, speed }) => ({
+      ...(speed === undefined ? {} : { speed }),
       speaker: encodeShotText(speaker, refs),
       text: encodeShotText(text, refs),
       ...(emotion === undefined ? {} : { emotion: encodeShotText(emotion, refs) }),

@@ -442,19 +442,26 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
       `INSERT INTO mio_provider_voices(provider_id,source,upstream_id,name,descriptions,seen_seq)
      SELECT p.id,'system',v.id,v.id,'[]',1 FROM mio_provider_configs p
      CROSS JOIN unnest($2::text[]) v(id) WHERE p.owner_id=$1 RETURNING id,upstream_id`,
-      [owner, ['character-voice', 'narrator-voice']],
+      [owner, ['character-voice', 'narrator-voice', 'explicit-voice']],
     )
   ).rows;
   const voices = new Map(voiceRows.map(({ id, upstream_id }) => [upstream_id, id]));
   const roleVoice = voices.get('character-voice')!,
-    narrator = voices.get('narrator-voice')!;
+    narrator = voices.get('narrator-voice')!,
+    explicit = voices.get('explicit-voice')!;
   const p = await project(owner, narrator);
   const subject = await character(owner, p.id, roleVoice);
   const s = await storyboard(owner, p.id, [
     fields(1, {
       dialogues: [
-        { speaker: '阿青', subjectId: subject.id, text: '往前走。' },
-        { speaker: '旁白', text: '已经天亮。' },
+        {
+          speaker: '阿青',
+          subjectId: subject.id,
+          text: '往前走。',
+          speed: 1.25,
+          voiceRef: explicit,
+        },
+        { speaker: '旁白', text: '已经天亮。', speed: 0.85 },
       ],
     }),
     fields(2, { dialogues: [{ speaker: '阿青', text: '再见。' }] }),
@@ -470,7 +477,7 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
     baseRevision: subject.revision,
     voiceRef: null,
   });
-  await f.dramaStore.projects.patch(owner, p.id, {
+  const cleared = await f.dramaStore.projects.patch(owner, p.id, {
     baseRevision: p.revision,
     narratorVoiceRef: null,
   });
@@ -520,16 +527,31 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
         command.text,
         command.upstreamVoiceId,
         command.parameters?.pitch,
+        command.parameters?.speed,
       ]),
     ).toEqual([
-      ['往前走。', 'character-voice', 0],
-      ['已经天亮。', 'narrator-voice', 0],
-      ['再见。', 'character-voice', 0],
+      ['往前走。', 'explicit-voice', 0, 1.25],
+      ['已经天亮。', 'narrator-voice', 0, 0.85],
+      ['再见。', 'character-voice', 0, 1],
     ]);
     const saved = (await s.store.get(owner, s.episode.id)).shots[0]!;
     expect(saved.audioClips).toMatchObject([
-      { dialogueIndex: 0, voiceRef: roleVoice, transcript: '往前走。', durationMs: 1500 },
-      { dialogueIndex: 1, voiceRef: narrator, transcript: '已经天亮。', durationMs: 1500 },
+      {
+        dialogueIndex: 0,
+        voiceRef: explicit,
+        transcript: '往前走。',
+        durationMs: 1500,
+        speed: 1.25,
+        dialogueSpeed: 1.25,
+      },
+      {
+        dialogueIndex: 1,
+        voiceRef: narrator,
+        transcript: '已经天亮。',
+        durationMs: 1500,
+        speed: 0.85,
+        dialogueSpeed: 0.85,
+      },
     ]);
     await s.media.removeAudio(owner, saved.id, saved.audioClips[0]!.id, saved.revision);
     expect(
@@ -565,6 +587,32 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
         transcript: '再见。',
         source_deleted: true,
       },
+    ]);
+    await f.dramaStore.projects.patch(owner, p.id, {
+      baseRevision: cleared.revision,
+      narratorVoiceRef: narrator,
+    });
+    const latest = await s.store.findShot(f.pool, owner, saved.id);
+    const overridden = await s.media.createAudios(
+      owner,
+      { shotId: latest.id },
+      {
+        requestId: randomUUID(),
+        baseRevision: latest.revision,
+        modelRef,
+        parameters: { speed: 1.6 },
+      },
+    );
+    await vi.waitFor(
+      async () => {
+        await deliver();
+        await round.call(runner);
+        expect((await task(overridden.id)).state).toBe('succeeded');
+      },
+      { timeout: 7000 },
+    );
+    expect(submit.mock.calls.slice(3).map(([, , command]) => command.parameters?.speed)).toEqual([
+      1.6, 1.6,
     ]);
   } finally {
     await jobs.close();

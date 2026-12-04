@@ -218,7 +218,8 @@ export async function planShotAudio(
         const { speaker, text } = dialogue;
         const narration = speaker === '旁白';
         const role = speakerFor(dialogue);
-        const voiceRef = narration ? project.narratorVoiceRef : role?.voiceRef;
+        const voiceRef =
+          dialogue.voiceRef ?? (narration ? project.narratorVoiceRef : role?.voiceRef);
         if (voiceRef === null || voiceRef === undefined)
           throw new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VOICE_REQUIRED');
         return {
@@ -226,6 +227,7 @@ export async function planShotAudio(
           dialogueIndex,
           voiceRef,
           text,
+          ...(dialogue.speed === undefined ? {} : { speed: dialogue.speed }),
           history: {
             context: shotHistoryContext(project.id, shot.id),
             sourceLabel: narration ? '镜头旁白配音' : '镜头对白配音',

@@ -5,6 +5,7 @@ export interface ShotDialogue {
   readonly speaker: string;
   readonly text: string;
   readonly subjectId?: string;
+  readonly voiceRef?: string;
   readonly emotion?: string;
   readonly speed?: number;
 }
@@ -103,6 +104,8 @@ export interface ShotAudioClipRow {
   readonly voiceRef: string;
   readonly transcript: string;
   readonly durationMs: number | null;
+  readonly speed?: number | null;
+  readonly dialogueSpeed?: number | null;
 }
 
 export interface ShotContext {

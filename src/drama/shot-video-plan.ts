@@ -47,7 +47,8 @@ function sceneDialogues(
       index,
       speaker: subject?.name ?? dialogue.speaker,
       text: dialogue.text,
-      voiceRef: narration ? project.narratorVoiceRef : (subject?.voiceRef ?? null),
+      voiceRef:
+        dialogue.voiceRef ?? (narration ? project.narratorVoiceRef : (subject?.voiceRef ?? null)),
     };
   });
 }
@@ -61,15 +62,17 @@ async function speechReferences(
   const desired = Array.from(dialogueByShot).flatMap(([shotId, dialogues]) =>
     dialogues
       .filter(({ voiceRef }) => voiceRef !== null)
-      .map(({ index, text, voiceRef }) => ({ shotId, index, text, voiceRef })),
+      .map(({ index, text, voiceRef, speed }) => ({ shotId, index, text, voiceRef, speed })),
   );
   if (desired.length === 0) return new Map<string, Map<number, string>>();
   const clips = await client.query<SpeechReference>(
     `SELECT DISTINCT ON (clip.shot_id,clip.dialogue_index) clip.shot_id AS "shotId",
       clip.dialogue_index AS index,clip.asset_id AS "assetId"
-     FROM jsonb_to_recordset($3::jsonb) AS d("shotId" uuid,index integer,text text,"voiceRef" uuid)
+     FROM jsonb_to_recordset($3::jsonb) AS d("shotId" uuid,index integer,text text,"voiceRef" uuid,speed double precision)
      JOIN mio_drama_shot_audio_clips clip ON clip.shot_id=d."shotId" AND clip.dialogue_index=d.index
        AND clip.transcript=d.text AND clip.voice_ref=d."voiceRef"
+       AND clip.dialogue_speed IS NOT DISTINCT FROM d.speed
+       AND (d.speed IS NULL OR clip.speed=d.speed)
      LEFT JOIN mio_drama_tasks t ON t.id=clip.task_id AND t.owner_id=clip.owner_id
      WHERE clip.owner_id=$1 AND clip.project_id=$2
      ORDER BY clip.shot_id,clip.dialogue_index,t.created_at DESC NULLS LAST,clip.id DESC`,

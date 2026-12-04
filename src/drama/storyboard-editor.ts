@@ -29,6 +29,7 @@ import type {
   ShotCandidateInput,
   ShotCandidateRow,
   ShotCreateInput,
+  ShotFields,
   ShotFinalInput,
   ShotPatchInput,
   ShotRevisionInput,
@@ -47,6 +48,13 @@ export class StoryboardEditor {
     this.store = store;
   }
 
+  private async checkDialogueVoices(ownerId: string, dialogues: ShotFields['dialogues']) {
+    const voices = new Set(
+      dialogues.flatMap(({ voiceRef }) => (voiceRef === undefined ? [] : [voiceRef])),
+    );
+    for (const voice of voices) await this.store.db.checkVoice(ownerId, voice);
+  }
+
   create(ownerId: string, episodeId: string, input: ShotCreateInput) {
     const { db } = this.store;
     return db.write(ownerId, (client) =>
@@ -55,6 +63,7 @@ export class StoryboardEditor {
         const current = await this.store.current(client, episode.id);
         checkSetRevision(current, input.baseRevision);
         const fields = await resolveShotSubjects(client, ownerId, episode.projectId, input.fields);
+        await this.checkDialogueVoices(ownerId, fields.dialogues);
         if (current === null) {
           const set = await this.store.createVersion(client, ownerId, episode, current, [fields]);
           return { ...(await this.store.listShots(client, set.id))[0]!, setRevision: set.revision };
@@ -92,6 +101,8 @@ export class StoryboardEditor {
           ...shot,
           ...input.fields,
         });
+        if (input.fields.dialogues !== undefined)
+          await this.checkDialogueVoices(ownerId, input.fields.dialogues);
         const saved = await writeShotFields(client, ownerId, shot.projectId, [
           { ...fields, id: shot.id },
         ]);

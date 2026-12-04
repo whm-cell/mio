@@ -812,11 +812,14 @@ function readShotFields(body: Record<string, unknown>): Readonly<Partial<ShotFie
     if (!Array.isArray(body.dialogues)) invalid();
     fields.dialogues = body.dialogues.map((raw) => {
       const line = object(raw);
-      keys(line, ['speaker', 'text', 'subjectId', 'emotion', 'speed']);
+      keys(line, ['speaker', 'text', 'subjectId', 'voiceRef', 'emotion', 'speed']);
       return {
         speaker: text(line.speaker, 100, true),
         text: text(line.text, 256 * 1024, true),
         ...(line.subjectId === undefined ? {} : { subjectId: uuid(line.subjectId) }),
+        ...(line.voiceRef === undefined || line.voiceRef === null
+          ? {}
+          : { voiceRef: uuid(line.voiceRef) }),
         ...(line.emotion === undefined ? {} : { emotion: text(line.emotion, 100) }),
         ...(line.speed === undefined ? {} : { speed: speechSpeed(line.speed) }),
       };

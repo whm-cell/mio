@@ -89,10 +89,10 @@ export async function insertCopiedShotMedia(
   if (media.clips.length !== 0)
     await client.query(
       `INSERT INTO mio_drama_shot_audio_clips(id,owner_id,project_id,shot_id,asset_id,
-        dialogue_index,voice_ref,transcript,duration_ms)
-      SELECT id,$1,$2,"shotId","assetId","dialogueIndex","voiceRef",transcript,"durationMs"
+        dialogue_index,voice_ref,transcript,duration_ms,speed,dialogue_speed)
+      SELECT id,$1,$2,"shotId","assetId","dialogueIndex","voiceRef",transcript,"durationMs",speed,"dialogueSpeed"
       FROM jsonb_to_recordset($3::jsonb) AS c(id uuid,"shotId" uuid,"assetId" uuid,"dialogueIndex" integer,
-        "voiceRef" uuid,transcript text,"durationMs" integer)`,
+        "voiceRef" uuid,transcript text,"durationMs" integer,speed double precision,"dialogueSpeed" double precision)`,
       [ownerId, projectId, JSON.stringify(media.clips)],
     );
 }

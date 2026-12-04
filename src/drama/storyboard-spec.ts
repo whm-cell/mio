@@ -322,6 +322,14 @@ function parseRework(
     }
     const parsed = parseShotContent(item.changes, refs, characters, [...path, 'changes'], false);
     if (!parsed.ok) return parsed;
+    const dialogues = parsed.value.dialogues?.map((line, index) => {
+      const previous = shot.dialogues[index];
+      return previous?.voiceRef !== undefined &&
+        previous.speaker === line.speaker &&
+        (line.subjectId === undefined || previous.subjectId === line.subjectId)
+        ? { ...line, voiceRef: previous.voiceRef }
+        : line;
+    });
     const updated = { ...shot, ...parsed.value };
     const issue = shotRequirementIssue(
       updated,
@@ -341,7 +349,14 @@ function parseRework(
       );
     }
     const ids = [...new Set([...shot.subjectIds, ...subjectIds(updated, mentions)])];
-    changes.push({ shotId: shot.id, changes: { ...parsed.value, subjectIds: ids } });
+    changes.push({
+      shotId: shot.id,
+      changes: {
+        ...parsed.value,
+        subjectIds: ids,
+        ...(dialogues === undefined ? {} : { dialogues }),
+      },
+    });
   }
   if (analyze)
     return {

@@ -58,6 +58,8 @@ CREATE TABLE IF NOT EXISTS mio_drama_shot_audio_clips (
 CREATE INDEX IF NOT EXISTS mio_drama_shot_audio_owner ON mio_drama_shot_audio_clips(owner_id,id);
 CREATE INDEX IF NOT EXISTS mio_drama_shot_audio_asset ON mio_drama_shot_audio_clips(owner_id,asset_id);
 CREATE INDEX IF NOT EXISTS mio_drama_shot_audio_order ON mio_drama_shot_audio_clips(shot_id,dialogue_index,id);
+ALTER TABLE mio_drama_shot_audio_clips ADD COLUMN IF NOT EXISTS speed double precision;
+ALTER TABLE mio_drama_shot_audio_clips ADD COLUMN IF NOT EXISTS dialogue_speed double precision;
 
 ALTER TABLE mio_drama_tasks DROP CONSTRAINT IF EXISTS mio_drama_tasks_action_check;
 ALTER TABLE mio_drama_tasks ADD CONSTRAINT mio_drama_tasks_action_check CHECK(action IN (

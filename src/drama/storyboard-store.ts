@@ -29,7 +29,7 @@ export const shotCandidateColumns = `id,shot_id AS "shotId",asset_id AS "assetId
   media_type AS "mediaType",source,display_prompt AS "displayPrompt",task_id AS "taskId",output_index AS "outputIndex"`;
 export const shotAudioColumns = `id,shot_id AS "shotId",asset_id AS "assetId",task_id AS "taskId",
   output_index AS "outputIndex",dialogue_index AS "dialogueIndex",voice_ref AS "voiceRef",
-  transcript,duration_ms AS "durationMs"`;
+  transcript,duration_ms AS "durationMs",speed,dialogue_speed AS "dialogueSpeed"`;
 
 type Query = Pick<PoolClient, 'query'>;
 

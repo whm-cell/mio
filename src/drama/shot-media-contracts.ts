@@ -42,6 +42,7 @@ export interface ShotAudioLine {
   readonly dialogueIndex: number;
   readonly voiceRef: string;
   readonly text: string;
+  readonly speed?: number;
   readonly history: AudioBusinessHistory;
 }
 export interface ShotAudioTarget extends ShotTarget {
@@ -73,6 +74,7 @@ export interface ShotAudioLineResult extends MediaDispatch {
   readonly clipId: string | null;
   readonly assetId: string | null;
   readonly durationMs: number | null;
+  readonly speed?: number | null;
 }
 export interface ShotAudioResult {
   readonly kind: 'audio';

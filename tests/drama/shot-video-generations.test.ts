@@ -213,14 +213,16 @@ it('freezes suitable references, verifies certified material before admission an
     const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'yellow' } })
       .png()
       .toBuffer();
-    const [draft, propImage, manual, matched, changedVoice, changedText] = await Promise.all([
-      f.uploadOriginal('draft.png', 'image/png', png, v.owner),
-      f.uploadOriginal('prop.png', 'image/png', png, v.owner),
-      existingSpeech(userId, 'manual reference'),
-      existingSpeech(userId, 'current line'),
-      existingSpeech(userId, 'wrong voice'),
-      existingSpeech(userId, 'wrong text'),
-    ]);
+    const [draft, propImage, manual, matched, changedVoice, changedText, oldSpeed] =
+      await Promise.all([
+        f.uploadOriginal('draft.png', 'image/png', png, v.owner),
+        f.uploadOriginal('prop.png', 'image/png', png, v.owner),
+        existingSpeech(userId, 'manual reference'),
+        existingSpeech(userId, 'current line'),
+        existingSpeech(userId, 'wrong voice'),
+        existingSpeech(userId, 'wrong text'),
+        existingSpeech(userId, 'previous speaking rate'),
+      ]);
     const line = '这段台词只供上游口型同步。';
     const { p, shots } = await scene(v, async (projectId) => {
       const roles = f.dramaStore.subjects;
@@ -283,17 +285,20 @@ it('freezes suitable references, verifies certified material before admission an
     const roleId = shot.dialogues[0]!.subjectId!;
     await f.dramaStore.storyboards.db.write(userId, async (client) => {
       await client.query(
-        `INSERT INTO mio_drama_shot_audio_clips(owner_id,project_id,shot_id,asset_id,dialogue_index,voice_ref,transcript)
-         SELECT $1,$2,$3,asset_id,line_number,voice_ref,transcript
-         FROM unnest($4::uuid[],$5::uuid[],$6::text[],$7::int[]) d(asset_id,voice_ref,transcript,line_number)`,
+        `INSERT INTO mio_drama_shot_audio_clips(owner_id,project_id,shot_id,asset_id,dialogue_index,voice_ref,transcript,speed,dialogue_speed)
+         SELECT $1,$2,$3,asset_id,line_number,voice_ref,transcript,speed,dialogue_speed
+         FROM unnest($4::uuid[],$5::uuid[],$6::text[],$7::int[],$8::float8[],$9::float8[])
+         d(asset_id,voice_ref,transcript,line_number,speed,dialogue_speed)`,
         [
           userId,
           p.id,
           shot.id,
-          [matched, matched, changedVoice, changedText],
-          [voiceRef, voiceRef, oldVoice, voiceRef],
-          [line, line, line, '以前的台词'],
-          [0, 1, 0, 0],
+          [matched, matched, changedVoice, changedText, oldSpeed],
+          [voiceRef, voiceRef, oldVoice, voiceRef, voiceRef],
+          [line, line, line, '以前的台词', line],
+          [0, 1, 0, 0, 0],
+          [1.2, 1, 1.2, 1.2, 0.8],
+          [1.2, null, 1.2, 1.2, 0.8],
         ],
       );
       await syncShotAudio(client, userId, shot);

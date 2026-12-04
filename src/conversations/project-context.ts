@@ -40,14 +40,16 @@ export type ConversationProjectContextResolver = (lookup: ProjectContextLookup) 
   readonly ownerId: string;
   readonly conversationId: string;
   readonly snapshot: ConversationProjectSnapshot;
+  readonly scriptWriting?: true;
 } | null>;
 
 export async function loadConversationProjectContext(
   resolve: ConversationProjectContextResolver,
   lookup: ProjectContextLookup,
-): Promise<string | undefined> {
+): Promise<{ readonly projectContext: string; readonly scriptWriting?: true } | undefined> {
   const { ownerId, conversationId } = lookup;
   let serialized: string;
+  let scriptWriting: true | undefined;
   try {
     const context = await resolve(lookup);
     if (context === null) return;
@@ -74,6 +76,7 @@ export async function loadConversationProjectContext(
     if (characterNotes?.some((note) => typeof note !== 'string'))
       throw new Error('Invalid project character notes');
     serialized = serializeProjectSnapshot(scriptSummary, worldbuilding, characterNotes);
+    if (context.scriptWriting === true) scriptWriting = true;
   } catch (error) {
     if (error instanceof ConversationError && error.code === 'CONVERSATION_CONTEXT_TOO_LARGE')
       throw error;
@@ -84,5 +87,5 @@ export async function loadConversationProjectContext(
   }
   if (Buffer.byteLength(serialized, 'utf8') > MAX_PROJECT_CONTEXT_BYTES)
     throw new ConversationError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'CONVERSATION_CONTEXT_TOO_LARGE');
-  return serialized;
+  return { projectContext: serialized, ...(scriptWriting && { scriptWriting }) };
 }

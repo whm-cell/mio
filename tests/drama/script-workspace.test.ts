@@ -3,6 +3,7 @@ import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm';
 import { dramaFixture } from './fixture.ts';
 import { protocolResponse } from '../onelink/fixture.ts';
+import { makeChatRouteFixture } from '../providers/fixtures/onelink-routes-fixture.ts';
 import type { ProjectRow, WorkspaceRow, EpisodeRow } from '../../src/drama/contracts.ts';
 import type {
   ScriptRevision,
@@ -1375,12 +1376,17 @@ async function completedDialogue(
   userText: string,
   reply: string,
   ending?: 'max-tokens',
+  reasoningEffort?: 'low' | 'high',
 ) {
   const conversation = '/api/v1/conversations/' + conversationId;
   const turnRequestId = randomUUID();
   f.respond(reply, ending);
   await json(
-    await call(conversation + '/messages', { requestId: turnRequestId, text: userText }),
+    await call(conversation + '/messages', {
+      requestId: turnRequestId,
+      text: userText,
+      ...(reasoningEffort && { reasoningEffort }),
+    }),
     202,
   );
   await expect
@@ -1441,6 +1447,7 @@ it('adopts an auto DNF full draft, preserves scoped edits and distinct continuat
     text: '# 奶爸与主C\n\n' + script,
     dialogueSettings: { episodeCount: null, episodeDurationSeconds: null },
   });
+  expect(f.modelRequests.at(-1)!.body).not.toHaveProperty('thinking');
   const wire = promptMessages(f.modelRequests.at(-1)!.body).join('\n');
   for (const prefix of [
     '项目名称：剧本工作区',
@@ -2743,4 +2750,77 @@ it('keeps a formal episode owner edit when asynchronous writing completes on its
   });
   const { items } = await json<{ items: EpisodeRow[] }>(await call(base(p.id) + '/episodes'));
   expect(items[0]).toMatchObject({ id: target.id, revision: 2, text: '由作者现场改过的稿件。' });
+});
+
+it('reserves the declared DeepSeek budget for default script writing while preserving explicit reasoning', async () => {
+  const route = makeChatRouteFixture('deepseek-v4.1-flash', 'deepseek', { maxOutputTokens: 4096 });
+  const selection = await f.chat(f.owner.userId, undefined, route);
+  const p = await project('');
+  const path = base(p.id) + '/script';
+  const { conversationId } = await json<{ conversationId: string }>(
+    await call(path + '/dialogue', { modelRef: selection.modelRef }),
+    201,
+  );
+  const before = f.modelRequests.length;
+  const truncated = await completedDialogue(
+    path,
+    conversationId,
+    { revision: 3 },
+    '为我写一个dnf奶爸与主C的搞笑剧本',
+    '## 第1集：组队\n人群里挤出江白，一身白板装备',
+    'max-tokens',
+  );
+  expect(truncated).toMatchObject({ applied: false, text: '', revision: 3 });
+  expect(f.modelRequests).toHaveLength(before + 1);
+  expect(f.modelRequests.at(-1)!.body).toMatchObject({
+    thinking: { type: 'disabled' },
+    max_tokens: 4096,
+    model: route.rawModelId,
+  });
+  expect(f.modelRequests.at(-1)!.body).not.toHaveProperty('reasoning_effort');
+
+  const draft = '## 第1集：渡河\n奶爸误带鱼竿，最后用它拉回船。主C把奖品分给了奶爸。';
+  const saved = await completedDialogue(path, conversationId, truncated, '写一个渡河小品', draft);
+  expect(saved).toMatchObject({ applied: true, revision: 4, text: draft });
+  const discussion = await completedDialogue(path, conversationId, saved, '你觉得怎么样？', draft);
+  expect(discussion).toMatchObject({ applied: false, revision: 4, text: draft });
+  expect(f.modelRequests.at(-1)!.body).not.toHaveProperty('thinking');
+
+  const general = await json<{ id: string }>(
+    await call('/api/v1/conversations', { modelRef: selection.modelRef }),
+    201,
+  );
+  const requestId = randomUUID();
+  const generalPath = '/api/v1/conversations/' + general.id;
+  f.respond(draft);
+  await json(await call(generalPath + '/messages', { requestId, text: '写一个渡河小品' }), 202);
+  await expect
+    .poll(
+      async () =>
+        (await json<{ status: string }>(await call(generalPath + '/requests/' + requestId))).status,
+    )
+    .toBe('completed');
+  expect(f.modelRequests.at(-1)!.body).not.toHaveProperty('thinking');
+
+  await f.chat(f.owner.userId, undefined, {
+    ...route,
+    capabilityMetadata: {
+      ...route.capabilityMetadata,
+      reasoning: { supported: true, efforts: ['high'] },
+    },
+  });
+  await completedDialogue(
+    path,
+    conversationId,
+    saved,
+    '请重写整稿',
+    draft.replace('鱼竿', '鱼网'),
+    undefined,
+    'high',
+  );
+  expect(f.modelRequests.at(-1)!.body).toMatchObject({
+    thinking: { type: 'enabled' },
+    reasoning_effort: 'high',
+    max_tokens: 4096,
+  });
 });

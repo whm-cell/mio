@@ -518,6 +518,8 @@ export function createDshConversationEngine(
       const observedBinding = binding
         ? {
             ...binding,
+            ...(turnContext?.purpose === 'drama-script' &&
+              turnContext.scriptWriting && { scriptWriting: true as const }),
             offloadableImages: () => oldImageCount(),
             observe: async (observation: Parameters<typeof binding.observe>[0]) => {
               try {

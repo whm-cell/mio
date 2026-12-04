@@ -209,19 +209,23 @@ async function dialogueSnapshot(
   const hasDraft = raw !== null || outlines.length > 0;
   const turn = readDialogueTurn(userText ?? '', hasDraft, source.dialogueSettings);
   const base = snapshot(project, structure, outlines, subjects.rows, style, source, turn);
-  if (!hasDraft || !projectContextFits(base)) return base;
+  const context = (value: ConversationProjectSnapshot) => ({
+    snapshot: value,
+    ...(turn.scope.kind !== 'discussion' && { scriptWriting: true as const }),
+  });
+  if (!hasDraft || !projectContextFits(base)) return context(base);
   const draft =
     raw ?? (outlines.every(({ text }) => text !== null) ? episodeDraft(outlines) : null);
   if (draft !== null) {
     const complete = withDraft(base, '当前有效剧本', draft);
-    if (projectContextFits(complete)) return complete;
+    if (projectContextFits(complete)) return context(complete);
   }
-  if (userText === undefined) return base;
+  if (userText === undefined) return context(base);
 
   const { scope } = turn;
   if (scope.kind === 'discussion') {
     const summary = withDraft(base, '当前有效剧本', '正文超出会话可用空间，本轮提供大纲。');
-    return projectContextFits(summary) ? summary : base;
+    return context(projectContextFits(summary) ? summary : base);
   }
   let scopedDraft = draft;
   if (scopedDraft === null) {
@@ -260,10 +264,10 @@ async function dialogueSnapshot(
       const excerpt = dialogueExcerpt(scopedDraft, selectedScope);
       if (excerpt === null) continue;
       const focused = withDraft(base, '当前有效剧本选段', excerpt);
-      if (projectContextFits(focused)) return focused;
+      if (projectContextFits(focused)) return context(focused);
       if (scope.kind === 'append') {
         const ending = fitEnding(base, excerpt);
-        if (ending !== undefined) return ending;
+        if (ending !== undefined) return context(ending);
       }
     }
   }
@@ -327,7 +331,7 @@ export class DramaDialogue {
       return {
         ownerId,
         conversationId,
-        snapshot: await dialogueSnapshot(this.workspace, client, project, linked, userText),
+        ...(await dialogueSnapshot(this.workspace, client, project, linked, userText)),
       };
     }, signal);
   };
@@ -353,7 +357,7 @@ export class DramaDialogue {
         async () => ({
           ownerId: actor.userId,
           conversationId: projectId,
-          snapshot: context,
+          snapshot: context.snapshot,
         }),
         { ownerId: actor.userId, conversationId: projectId, signal: new AbortController().signal },
       );

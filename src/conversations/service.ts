@@ -657,7 +657,7 @@ export function createConversationService(
             preparingImages--;
           }
         }
-        let projectContext: string | undefined;
+        let projectContext: Awaited<ReturnType<typeof loadConversationProjectContext>>;
         const received = await receive(
           actor,
           id,
@@ -784,7 +784,7 @@ export function createConversationService(
               {
                 purpose: received.row.purpose,
                 ...(audioTurn ? { audio: audioTurn } : {}),
-                ...(projectContext !== undefined ? { projectContext } : {}),
+                ...projectContext,
               },
             ),
           async () => {

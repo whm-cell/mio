@@ -43,6 +43,7 @@ import type {
 } from '../contracts.ts';
 
 const MEMBERSHIP_SOURCES = new Set(['onelink-v1-models', 'legacy-complete-discovery']);
+const DEFAULT_CHAT_MAX_OUTPUT_TOKENS = 1024;
 const CHAT_PATH_PATTERN = /^\/[A-Za-z0-9._/-]+$/;
 
 function isChatProfile(value: unknown): value is ChatProfile {
@@ -221,16 +222,18 @@ function validateChatMetadata(value: unknown): AdaptationCapabilityMetadata {
     )
       invalidRoute();
   }
+  const { contextWindow, maxOutputTokens } = value;
   if (
     'contextWindow' in value &&
-    (!Number.isSafeInteger(value.contextWindow) || Number(value.contextWindow) < 1)
+    (typeof contextWindow !== 'number' || !Number.isSafeInteger(contextWindow) || contextWindow < 1)
   )
     invalidRoute();
   if (
     'maxOutputTokens' in value &&
-    (!Number.isSafeInteger(value.maxOutputTokens) ||
-      Number(value.maxOutputTokens) < 1 ||
-      Number(value.maxOutputTokens) > 65_536)
+    (typeof maxOutputTokens !== 'number' ||
+      !Number.isSafeInteger(maxOutputTokens) ||
+      maxOutputTokens < 1 ||
+      (typeof contextWindow === 'number' && maxOutputTokens > contextWindow))
   )
     invalidRoute();
   const { cacheRetention } = value;
@@ -277,10 +280,8 @@ function validateChatMetadata(value: unknown): AdaptationCapabilityMetadata {
       invalidRoute();
   }
   return {
-    ...(typeof value.contextWindow === 'number' ? { contextWindow: value.contextWindow } : {}),
-    ...(typeof value.maxOutputTokens === 'number'
-      ? { maxOutputTokens: value.maxOutputTokens }
-      : {}),
+    ...(typeof contextWindow === 'number' ? { contextWindow } : {}),
+    ...(typeof maxOutputTokens === 'number' ? { maxOutputTokens } : {}),
     ...(cacheRetention !== undefined ? { cacheRetention } : {}),
     ...(reasoning !== undefined ? { reasoning } : {}),
     ...(streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs } : {}),
@@ -683,20 +684,7 @@ export function resolveChatRoute(row: PlatformRouteRecord): ResolvedChatRoute | 
   } catch {
     return undefined;
   }
-  const maxTokens = row.capability_metadata?.maxOutputTokens;
-  const maxOutputTokens =
-    typeof maxTokens === 'number' &&
-    Number.isSafeInteger(maxTokens) &&
-    maxTokens >= 1 &&
-    maxTokens <= 65_536
-      ? maxTokens
-      : 1024;
-  const contextWindow =
-    typeof row.capability_metadata?.contextWindow === 'number' &&
-    Number.isSafeInteger(row.capability_metadata.contextWindow) &&
-    row.capability_metadata.contextWindow >= 1
-      ? row.capability_metadata.contextWindow
-      : undefined;
+  const { maxOutputTokens = DEFAULT_CHAT_MAX_OUTPUT_TOKENS, contextWindow } = metadata;
   return {
     operation: 'chat',
     vendor: row.vendor,

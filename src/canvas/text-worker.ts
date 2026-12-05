@@ -1,6 +1,8 @@
 import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createLogger } from '@mio/foundation/logging';
+import { effectiveOutputBudget } from '../prompts/budget.ts';
+import { snapshotMaxTokens } from '../providers/contracts.ts';
 import type {
   CanvasExecutionStatus,
   ExecutionOutput,
@@ -9,7 +11,12 @@ import type {
 import { claimExecution, deferExecution, settleExecution } from './execution-store.ts';
 import { isStorableText } from './document.ts';
 import type { CanvasStore } from './store.ts';
-import { textActor, textBindingFingerprint, textPrompt } from './text-prompt.ts';
+import {
+  CANVAS_TEXT_OUTPUT_BUDGET,
+  textActor,
+  textBindingFingerprint,
+  textPrompt,
+} from './text-prompt.ts';
 import type { CanvasTextPorts } from './text-prompt.ts';
 import {
   beginTextExecution,
@@ -79,6 +86,10 @@ async function runText(
         signal,
         evidence: 'canvas:' + row.id,
         input,
+        maxOutputTokens: effectiveOutputBudget(
+          snapshotMaxTokens(snapshot),
+          CANVAS_TEXT_OUTPUT_BUDGET,
+        ),
         observe: (observation) => recordTextObservation(store, row, observation),
       });
     });

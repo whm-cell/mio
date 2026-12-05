@@ -1,6 +1,6 @@
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { estimateTokens } from '../prompts/budget.ts';
+import { estimateTokens, remainingPromptTokens } from '../prompts/budget.ts';
 import type { PromptInput } from '../prompts/contracts.ts';
 import { formatDataBlock, UNTRUSTED_MATERIAL_DECLARATION } from '../prompts/envelope.ts';
 import type { PromptRuntime } from '../prompts/runner.ts';
@@ -14,6 +14,8 @@ export interface CanvasTextPorts {
   readonly runtime: Pick<PromptRuntime, 'executeTextPrompt'>;
   readonly provider: Pick<ProviderService, 'selectChat' | 'resolveChat'>;
 }
+
+export const CANVAS_TEXT_OUTPUT_BUDGET = 32_768;
 
 export type PreparedText = Extract<PreparedExecution, { operation: 'text.generate' }>;
 
@@ -83,16 +85,17 @@ export function prepareText(
   };
   if (prepared.prompt === null && !prepared.sources.some((source) => source.text.trim()))
     invalidBody();
-  const body = textPrompt(prepared);
-  const window = snapshot.contextWindow;
-  if (
-    window !== undefined &&
-    estimateTokens(body.system) +
-      estimateTokens(body.prompt) +
-      estimateTokens(body.sharedContext ?? '') +
-      snapshotMaxTokens(snapshot) >
-      window
-  )
-    throw new CanvasError(HTTP_STATUS.BAD_REQUEST, 'CANVAS_TEXT_BUDGET_EXCEEDED');
+  const { contextWindow } = snapshot;
+  if (contextWindow !== undefined) {
+    const body = textPrompt(prepared);
+    const remaining = remainingPromptTokens(
+      { contextWindow, maxOutputTokens: snapshotMaxTokens(snapshot) },
+      body,
+      CANVAS_TEXT_OUTPUT_BUDGET,
+      false,
+    );
+    if (estimateTokens(body.prompt) > remaining)
+      throw new CanvasError(HTTP_STATUS.BAD_REQUEST, 'CANVAS_TEXT_BUDGET_EXCEEDED');
+  }
   return prepared;
 }

@@ -27,6 +27,7 @@ import type {} from '@deepseek-ai/dsh-compaction-tool-result-pruner';
 import {
   CONVERSATION_COMPACTION_PROMPT,
   compactionThreshold,
+  conversationTurnOutputBudget,
 } from '../conversations/compaction.ts';
 import type { ContextUsage, ConversationRun } from '../conversations/contracts.ts';
 import type { ProjectContext } from './conversation-context.ts';
@@ -149,7 +150,11 @@ export class ConversationCompaction extends CompactionEngine {
       if (request.turn.firstStep && trigger === 'pressure') await this.prune(session, signal);
       return null;
     }
-    const threshold = compactionThreshold(window, snapshotMaxTokens(request.binding.snapshot));
+    const { snapshot, reasoningEffort } = request.binding;
+    const threshold = compactionThreshold(
+      window,
+      conversationTurnOutputBudget(snapshot, reasoningEffort),
+    );
     const pending = request.turn.pending.reduce(
       (sum, message) => sum + meter.estimateMessage(message),
       0,

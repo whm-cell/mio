@@ -197,16 +197,15 @@ function wireModel(
   model: Model<Api>,
   effort: SimpleStreamOptions['reasoning'],
   vendor: ChatRuntimeSnapshot['vendor'],
-  disableScriptThinking: boolean,
 ): Model<Api> {
-  if (disableScriptThinking)
+  const deepseekCompletions = model.api === 'openai-completions' && vendor === 'deepseek';
+  if (deepseekCompletions && effort === undefined)
     return { ...model, reasoning: true, compat: { ...model.compat, thinkingFormat: 'deepseek' } };
   if (!model.reasoning) return model;
-  // Preserve the old wire defaults for turns without a selection and for summaries.
   if (effort === undefined) return { ...model, reasoning: false };
   if (model.api === 'anthropic-messages')
     return { ...model, compat: { ...model.compat, forceAdaptiveThinking: true } };
-  if (vendor === 'deepseek')
+  if (deepseekCompletions)
     return {
       ...model,
       compat: {
@@ -224,7 +223,6 @@ export function requestAdapter(
   facts: OneLinkResponseFacts,
   execution: { started: boolean },
   resolveAttachments?: () => ReturnType<typeof visionAttachmentStore>,
-  disableScriptThinking = false,
 ): PiAiAdapter {
   const { protocol, submitPath, baseUrl } = resolveChatEndpoint(snapshot);
   const maxTokens = snapshotMaxTokens(snapshot);
@@ -283,7 +281,7 @@ export function requestAdapter(
         api.stream(selected, context, requestOptions(options)),
       streamSimple: (selected, context, options) =>
         api.streamSimple(
-          wireModel(selected, options?.reasoning, snapshot.vendor, disableScriptThinking),
+          wireModel(selected, options?.reasoning, snapshot.vendor),
           context,
           requestOptions(options),
         ),
@@ -422,21 +420,11 @@ export class OneLinkAdapter extends LlmAdapter {
     const facts: OneLinkResponseFacts = {};
     const expected = new Map();
     const execution = { started: false };
-    // This exact OneLink route enables DeepSeek thinking by default and shares the declared output budget with it.
-    const disableScriptThinking =
-      run.scriptWriting === true &&
-      run.reasoningEffort === undefined &&
-      !this.compactionGrants.has(signal!) &&
-      run.snapshot.vendor === 'deepseek' &&
-      run.snapshot.protocol === 'openai-chat' &&
-      run.snapshot.submitPath === '/v1/chat/completions' &&
-      run.snapshot.modelId === 'deepseek-v4.1-flash';
     const inner = await requestAdapter(
       run.snapshot,
       facts,
       execution,
       this.vision ? () => visionAttachmentStore(this.vision!, run.userId, expected) : undefined,
-      disableScriptThinking,
     ).prepareCall(provider, model, signal);
     return {
       model: metadata(provider, model, run.snapshot),

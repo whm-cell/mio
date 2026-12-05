@@ -432,6 +432,13 @@ it('seeds dynamic DB protocol templates once, supports full template CRUD, and n
   ]);
   expect(list1.drivers.audio).toEqual(['minimax-voices', 'minimax-tts', 'minimax-clone']);
   expect(list1.items).toHaveLength(7);
+  const chatTemplates = list1.items.filter(
+    ({ routeTemplate }) => routeTemplate.operation === 'chat',
+  );
+  expect(chatTemplates).toHaveLength(2);
+  for (const { routeTemplate } of chatTemplates) {
+    expect(routeTemplate.capabilityMetadata).not.toHaveProperty('maxOutputTokens');
+  }
 
   // Invalid routeTemplate is rejected with 400 ROUTE_INVALID
   const badTpl = await requestApi(
@@ -743,7 +750,8 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
   }
   // 3. Publish chat route v1 for deepseek-v4.1-flash & set user default
   const routeV1 = makeChatRouteFixture('deepseek-v4.1-flash', 'openai', {
-    maxOutputTokens: 2048,
+    contextWindow: 1_048_576,
+    maxOutputTokens: 393_216,
     source: 'OneLink official chat spec',
     sourceVersion: '2026-11-01',
   });
@@ -754,6 +762,28 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
     adminCookie,
   );
   expect(pubV1.status).toBe(200);
+  const invalidBudget = await requestApi(
+    '/api/v1/admin/routes',
+    'POST',
+    {
+      route: {
+        ...routeV1,
+        capabilityMetadata: { contextWindow: 384_000, maxOutputTokens: 393_216 },
+      },
+      summary: 'Output exceeds context',
+    },
+    adminCookie,
+  );
+  expect(invalidBudget.status).toBe(400);
+  expect(await invalidBudget.json()).toMatchObject({ error: { code: 'ROUTE_INVALID' } });
+  expect(
+    (
+      await pool.query(
+        "SELECT capability_metadata FROM mio_provider_model_routes WHERE raw_model_id=$1 AND operation='chat'",
+        [routeV1.rawModelId],
+      )
+    ).rows,
+  ).toEqual([{ capability_metadata: { contextWindow: 1_048_576, maxOutputTokens: 393_216 } }]);
   const v1RevisionId = ((await pubV1.json()) as { revisions: { id: string }[] }).revisions[0]!.id;
 
   expect(
@@ -1457,6 +1487,11 @@ it('serves live platform defaults, preserves invalid personal defaults and clear
     [platformA, JSON.stringify({ contextWindow: 0, inputModalities: ['audio'] })],
   );
   await error(await set(platformA), 409, 'ADAPTER_PENDING');
+  await pool.query(
+    "UPDATE mio_provider_model_routes SET capability_metadata=$2::jsonb WHERE raw_model_id=$1 AND operation='chat'",
+    [platformA, JSON.stringify({ contextWindow: 384_000, maxOutputTokens: 393_216 })],
+  );
+  await error(await set(platformA), 409, 'MODEL_CONTEXT_WINDOW_REQUIRED');
   await error(await set(platformA, 'image'), 409, 'ADAPTER_PENDING');
   await providerStore.importRoutes([ready(platformA)]);
   const authenticate = vi.spyOn(adminService, 'authenticate');

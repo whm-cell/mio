@@ -163,7 +163,6 @@ async function dialogueSnapshot(
   const base = snapshot(project, blueprint, outlines, subjects.rows, style, source, turn);
   const context = (value: ConversationProjectSnapshot) => ({
     snapshot: value,
-    ...(turn.scope.kind !== 'discussion' && { scriptWriting: true as const }),
   });
   if (!hasDraft || !projectContextFits(base)) return context(base);
   const draft =

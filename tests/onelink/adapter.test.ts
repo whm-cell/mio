@@ -39,6 +39,7 @@ const snapshot = (anthropic = false, apiKey = 'synthetic-owner-key') =>
     modelId: anthropic ? 'future-messages:route-K' : 'future-text:route-Q',
     protocol: anthropic ? ('anthropic-messages' as const) : ('openai-chat' as const),
     capabilityVersion: 'onelink-text-v1',
+    maxOutputTokens: 1024,
     apiKey,
   });
 function binding(

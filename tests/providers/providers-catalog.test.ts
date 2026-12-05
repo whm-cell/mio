@@ -154,6 +154,28 @@ it('limits route imports to sourced, implemented vendor drivers and rejects endp
     expect(() => validateModelRouteEntry({ ...entry, ...patch })).toThrow('ROUTE_INVALID');
 });
 
+it('validates both declared chat limits as positive safe integers and enforces the context ceiling', () => {
+  const route = findFixtureRoute('deepseek-v4.1-flash', 'chat');
+  for (const value of [1, 393_216, Number.MAX_SAFE_INTEGER]) {
+    const capabilityMetadata = { contextWindow: value, maxOutputTokens: value };
+    expect(validateModelRouteEntry({ ...route, capabilityMetadata }).capabilityMetadata).toEqual(
+      capabilityMetadata,
+    );
+  }
+  for (const value of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, '393216', null]) {
+    for (const field of ['contextWindow', 'maxOutputTokens'])
+      expect(() =>
+        validateModelRouteEntry({ ...route, capabilityMetadata: { [field]: value } }),
+      ).toThrow('ROUTE_INVALID');
+  }
+  expect(() =>
+    validateModelRouteEntry({
+      ...route,
+      capabilityMetadata: { contextWindow: 384_000, maxOutputTokens: 393_216 },
+    }),
+  ).toThrow('ROUTE_INVALID');
+});
+
 it('accepts only explicit bounded reasoning capability on chat declarations', () => {
   const route = findFixtureRoute('deepseek-v4.1-flash', 'chat');
   for (const metadata of [

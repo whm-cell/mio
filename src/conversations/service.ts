@@ -785,7 +785,7 @@ export function createConversationService(
               {
                 purpose: received.row.purpose,
                 ...(audioTurn ? { audio: audioTurn } : {}),
-                ...projectContext,
+                ...(projectContext === undefined ? {} : { projectContext }),
               },
             ),
           async () => {

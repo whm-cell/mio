@@ -151,7 +151,7 @@ describe.each(profiles)('live entry through actual SDK transport (%s)', (profile
     const bodies: Record<string, unknown>[] = [];
     await reply('{"probe":"initial"}', bodies, true);
     await reply('{"probe":"repaired"}', bodies, true);
-    const context = setup();
+    const context = setup(393_216);
     const events: Record<string, unknown>[] = [];
     const result = await runLivePrompt(
       async () => context,
@@ -171,10 +171,11 @@ describe.each(profiles)('live entry through actual SDK transport (%s)', (profile
         'tool_choice',
         'response_format',
         'reasoning_effort',
-        'thinking',
         'output_config',
       ])
         expect(body).not.toHaveProperty(key);
+      if (profile === 'openai-chat') expect(body.thinking).toEqual({ type: 'disabled' });
+      else expect(body).not.toHaveProperty('thinking');
     }
     const observations = events.filter((event) => event.event === 'observation');
     expect(observations).toMatchObject([

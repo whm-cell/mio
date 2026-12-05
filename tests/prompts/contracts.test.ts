@@ -92,6 +92,7 @@ it.each([
 it('keeps system/shared prefixes byte-stable while only the task prompt changes', () => {
   const spec: StructuredPromptSpec<{ readonly task: string }, unknown> = {
     templateVersion: 'fixture.generate@v1',
+    maxOutputTokens: 128,
     buildInput: ({ task }) => ({
       system: UNTRUSTED_MATERIAL_DECLARATION,
       sharedContext: formatDataBlock('shared', '固定资料 {{literal}}'),

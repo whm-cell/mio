@@ -53,16 +53,27 @@ function setupText(
   };
 }
 
-it('admits canvas text via the platform default and freezes the selected model in the execution', async () => {
-  const ids = ['canvas-default-a', 'canvas-default-b'];
-  const f = await providerSqlFixture(ids);
+it('keeps each admitted platform model and sends a bounded text request for both large windows', async () => {
+  const [a, b] = ['canvas-default-a', 'canvas-default-b'] as const;
+  const f = await providerSqlFixture([a, b]);
   await f.pool.query(assetSchemaSQL);
-  await f.store.importRoutes(
-    ids.map((id) => ({
-      ...f.route(id),
-      capabilityMetadata: { contextWindow: 16384 },
-    })),
-  );
+  await f.store.importRoutes([
+    {
+      ...f.route(a),
+      vendor: 'deepseek',
+      capabilityMetadata: { contextWindow: 1_048_576, maxOutputTokens: 393_216 },
+    },
+    {
+      ...f.route(b),
+      vendor: 'deepseek',
+      capabilityMetadata: { contextWindow: 204_800, maxOutputTokens: 131_072 },
+    },
+  ]);
+  const runtime = createPromptRuntime({
+    callModel: callPromptModel,
+    recordVerification: async () => {},
+  });
+  const ports = { provider: f.service, runtime };
   const api = await serveCanvas(
     f.database.url,
     f.actor,
@@ -71,71 +82,91 @@ it('admits canvas text via the platform default and freezes the selected model i
     undefined,
     undefined,
     undefined,
-    {
-      ports: {
-        provider: f.service,
-        runtime: {
-          executeTextPrompt: async () => {
-            throw new Error('Unexpected execution');
-          },
-        },
-      },
-      start: false,
-    },
+    { ports, start: false },
   );
   const { firstCanvasId } = await api.project();
   const canvas = 'canvases/' + firstCanvasId;
+  const executions = canvas + '/executions';
   expect(
     (
       await api.request(canvas, 'PATCH', {
         requestId: randomUUID(),
         baseRevision: 0,
-        document: document(ids.map((id) => node(id, 'text'))),
+        document: document([a, b, 'denied'].map((id) => node(id, 'text'))),
       })
     ).status,
   ).toBe(200);
   const start = (nodeId: string) =>
-    api.request(canvas + '/executions', 'POST', {
+    api.request(executions, 'POST', {
       requestId: randomUUID(),
       baseRevision: 1,
       expectedOutputVersion: 0,
       operation: 'text.generate',
       nodeId,
-      parameters: { prompt: 'Fixture prompt' },
+      parameters: { prompt: 'Fixture prompt ' + nodeId },
     });
-  const unset = await start(ids[0]!);
+  const unset = await start(a);
   expect(unset.status).toBe(409);
   expect(await unset.json()).toMatchObject({ error: { code: 'MODEL_DEFAULT_NOT_SET' } });
-  const [a, b] = ids;
   const select = (rawModelId: string) =>
     f.adminService.updatePlatformDefault(f.principal, { usage: 'chat', rawModelId });
-  const first = await select(a!);
-  const accepted = await start(a!);
-  expect(accepted.status, await accepted.clone().text()).toBe(202);
-  const { executionId } = await accepted.json();
-  const second = await select(b!);
-  await f.service.preference(f.actor, 1, second.platformDefaults[0]!.modelRef!, {
-    usage: 'chat',
-    enabled: false,
-  });
-  const denied = await start(b!);
+  const selected = [];
+  for (const id of [a, b]) {
+    const { platformDefaults } = await select(id);
+    const accepted = await start(id);
+    expect(accepted.status, await accepted.clone().text()).toBe(202);
+    selected.push({
+      modelId: id,
+      modelRef: platformDefaults[0]!.modelRef!,
+      executionId: (await accepted.json()).executionId,
+    });
+  }
+  await f.service.preference(f.actor, 1, selected[1]!.modelRef, { usage: 'chat', enabled: false });
+  const denied = await start('denied');
   expect(denied.status).toBe(409);
   expect(await denied.json()).toMatchObject({ error: { code: 'MODEL_DEFAULT_INVALID' } });
   const { rows } = await f.pool.query(
     'SELECT id,prepared FROM mio_canvas_executions WHERE canvas_id=$1',
     [firstCanvasId],
   );
-  expect(rows).toEqual([
-    expect.objectContaining({
-      id: executionId,
-      prepared: expect.objectContaining({
-        binding: expect.objectContaining({
-          modelId: a,
-          modelRef: first.platformDefaults[0]!.modelRef,
-        }),
-      }),
-    }),
-  ]);
+  expect(rows).toHaveLength(2);
+  for (const { executionId, modelId, modelRef } of selected) {
+    expect(rows.find(({ id }) => id === executionId)?.prepared.binding).toMatchObject({
+      modelId,
+      modelRef,
+    });
+  }
+  // Restore availability before the worker revalidates both frozen choices.
+  await f.service.preference(f.actor, 2, selected[1]!.modelRef, { usage: 'chat', enabled: true });
+
+  const requests: Record<string, unknown>[] = [];
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    const body = (await request.clone().json()) as Record<string, unknown>;
+    requests.push(body);
+    return protocolResponse(request, '生成 ' + body.model);
+  });
+  const worker = startCanvasTextExecutions(api.store, ports);
+  try {
+    for (const { executionId, modelId } of selected) {
+      const read = async () => (await api.request(executions + '/' + executionId)).json();
+      await expect.poll(async () => (await read()).status).toBe('succeeded');
+      expect(await read()).toMatchObject({
+        outputs: [{ text: '生成 ' + modelId }],
+        modelObservation: { purpose: 'prompt-text', finish: 'stop' },
+      });
+    }
+    expect(requests).toHaveLength(2);
+    for (const model of [a, b]) {
+      const request = requests.find((body) => body.model === model);
+      expect(request).toMatchObject({ model, max_tokens: 32_768, thinking: { type: 'disabled' } });
+      expect(request).not.toHaveProperty('reasoning_effort');
+    }
+  } finally {
+    await worker.close();
+    await runtime.close();
+    vi.unstubAllGlobals();
+  }
 });
 
 it('runs concurrent pure-text nodes, isolates upstream material, and preserves selected text in the canvas and envelopes it for images', async () => {
@@ -151,7 +182,7 @@ it('runs concurrent pure-text nodes, isolates upstream material, and preserves s
     observed.push(serialized);
     await gate.promise;
     return thinkingResponse(request, serialized.includes('执行 A') ? authored : '第二个节点', 15);
-  });
+  }, 8192);
   let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
   try {
     const images = await f.start();
@@ -222,6 +253,8 @@ it('runs concurrent pure-text nodes, isolates upstream material, and preserves s
     expect(accepted.every((item) => item.status === 202)).toBe(true);
     const [first, second] = await Promise.all(accepted.map((item) => item.json()));
     await expect.poll(() => observed.length).toBe(2);
+    for (const wire of observed)
+      expect(JSON.parse(wire)).toMatchObject({ max_tokens: 256, thinking: { type: 'disabled' } });
     const firstWire = observed.find((item) => item.includes('执行 A'))!;
     expect(firstWire).toContain('&lt;/mio_material&gt;');
     expect(firstWire.indexOf('source-1')).toBeLessThan(firstWire.indexOf('source-2'));
@@ -419,7 +452,7 @@ it('reports zero observations before dispatch, aborts after dispatch and on comm
 
 it('applies the admitted context budget and will not rebind a queued text execution after key rotation', async () => {
   const f = await canvasFixture();
-  const text = setupText((request) => protocolResponse(request, 'never called'), 360);
+  const text = setupText((request) => protocolResponse(request, 'never called'), 1384);
   const api = await serveCanvas(
     f.database.url,
     f.actor,

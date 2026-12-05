@@ -7,6 +7,7 @@ import {
 } from '@deepseek-ai/dsh-llm';
 import type { FinishReason, RequestMessage } from '@deepseek-ai/dsh-llm';
 import type { ModelFailure } from '../providers/contracts.ts';
+import { effectiveOutputBudget } from '../prompts/budget.ts';
 import type { PromptModelCaller, PromptModelResult } from '../prompts/contracts.ts';
 import { UNTRUSTED_MATERIAL_DECLARATION } from '../prompts/envelope.ts';
 import {
@@ -60,13 +61,16 @@ export const callPromptModel: PromptModelCaller = async (request) => {
         source: { kind: 'user' },
       }),
     );
-    const maxTokens = snapshotMaxTokens(snapshot);
+    const modelMaxOutputTokens = snapshotMaxTokens(snapshot);
     for await (const chunk of call.stream({
       provider,
       model: snapshot.modelId,
       messages,
       signal,
-      maxTokens: Math.min(maxTokens, request.maxOutputTokens ?? maxTokens),
+      maxTokens: effectiveOutputBudget(
+        modelMaxOutputTokens,
+        request.maxOutputTokens ?? modelMaxOutputTokens,
+      ),
       ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
       ...(request.reasoningEffort === undefined
         ? {}

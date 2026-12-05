@@ -35,6 +35,7 @@ function snapshot(overrides: Partial<ChatRuntimeSnapshot> = {}): ChatRuntimeSnap
     modelId: 'runtime-route-Q',
     protocol: 'openai-chat',
     capabilityVersion: 'fixture',
+    maxOutputTokens: 1024,
     apiKey: 'synthetic-fixture-key',
     reasoning: { supported: true, efforts: ['low', 'high'] },
     ...overrides,
@@ -177,26 +178,17 @@ afterEach(() => {
 });
 
 it.each([
-  ['openai-chat', 'openai'],
-  ['openai-chat', 'deepseek'],
-  ['anthropic-messages', 'anthropic'],
+  ['openai-chat', 'openai', 8192, 1024],
+  ['openai-chat', 'deepseek', 1_048_576, 393_216],
+  ['openai-chat', 'deepseek', 204_800, 131_072],
+  ['anthropic-messages', 'anthropic', 8192, 1024],
 ] as const)(
-  'uses exact %s/%s reasoning controls per turn and keeps native reasoning out of history',
-  async (protocol, vendor) => {
+  'uses exact %s/%s reasoning controls in context %i and keeps native reasoning out of history',
+  async (protocol, vendor, contextWindow, maxOutputTokens) => {
     const fixture = await engineFixture();
-    const route = snapshot({ protocol, profile: protocol, vendor });
-    const noOptions = snapshot({
-      protocol,
-      profile: protocol,
-      vendor,
-      reasoning: { supported: true },
-    });
-    const ordinary = snapshot({
-      protocol,
-      profile: protocol,
-      vendor,
-      reasoning: { supported: false },
-    });
+    const route = snapshot({ protocol, profile: protocol, vendor, contextWindow, maxOutputTokens });
+    const noOptions = { ...route, reasoning: { supported: true } };
+    const ordinary = { ...route, reasoning: { supported: false } };
     const requests: Record<string, unknown>[] = [];
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
       requests.push((await new Request(input, init).json()) as Record<string, unknown>);
@@ -218,7 +210,7 @@ it.each([
         [2, 'low'],
       ] as const) {
         const request = requests[index];
-        expect(request?.max_tokens).toBe(1024);
+        expect(request?.max_tokens).toBe(vendor === 'deepseek' ? 32_768 : 1024);
         if (protocol === 'anthropic-messages') {
           expect(request?.thinking).toEqual({ type: 'adaptive', display: 'summarized' });
           expect(request?.output_config).toEqual({ effort });
@@ -231,9 +223,10 @@ it.each([
       }
       for (const index of [1, 3]) {
         const request = requests[index];
-        expect(request?.max_tokens).toBe(1024);
+        expect(request?.max_tokens).toBe(vendor === 'deepseek' ? 16_384 : 1024);
         expect(request).not.toHaveProperty('reasoning_effort');
-        expect(request).not.toHaveProperty('thinking');
+        if (vendor === 'deepseek') expect(request?.thinking).toEqual({ type: 'disabled' });
+        else expect(request).not.toHaveProperty('thinking');
         expect(request).not.toHaveProperty('output_config');
         expect(JSON.stringify(request?.messages)).not.toContain('"reasoning_content":""');
       }
@@ -330,7 +323,12 @@ it.each([0, 4])(
 it('keeps reasoning within the trusted request and auxiliary one-shot context', async () => {
   const adapter = new OneLinkAdapter();
   const observations: ModelObservation[] = [];
-  const run = binding('reasoning', snapshot({ contextWindow: 8192 }), observations, 'high');
+  const run = binding(
+    'reasoning',
+    snapshot({ contextWindow: 8192, vendor: 'deepseek' }),
+    observations,
+    'high',
+  );
   const signal = new AbortController().signal;
   const release = adapter.bind(signal, run);
   const options = llmOptions(run, signal);
@@ -364,6 +362,10 @@ it('keeps reasoning within the trusted request and auxiliary one-shot context', 
     release();
     await expect(collect(prepared.stream(picked))).rejects.toThrow('binding');
     expect(requests.map((body) => body.reasoning_effort)).toEqual([undefined, 'high']);
+    expect(requests.map((body) => body.thinking)).toEqual([
+      { type: 'disabled' },
+      { type: 'enabled' },
+    ]);
     expect(observations.map((value) => [value.purpose, value.usage?.reasoningTokens])).toEqual([
       ['compaction', 0],
       [undefined, 0],

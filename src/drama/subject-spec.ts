@@ -1,5 +1,6 @@
 import { createRefTable } from '../prompts/refs.ts';
 import { extractStrictJson } from '../prompts/contracts.ts';
+import { STRUCTURED_OUTPUT_BUDGET } from '../prompts/budget.ts';
 import type { ParseResult, PromptInput, StructuredPromptSpec } from '../prompts/contracts.ts';
 import { formatDataBlock } from '../prompts/envelope.ts';
 import {
@@ -284,6 +285,7 @@ function calibratedSubjectSpec<TInput, TOutput>(
     templateVersion,
     temperature: 0.2,
     minOutputTokens: 512,
+    maxOutputTokens: STRUCTURED_OUTPUT_BUDGET,
     buildInput,
     parseAndValidate: parse,
     repair(input, raw, issues) {

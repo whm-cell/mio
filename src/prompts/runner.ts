@@ -35,6 +35,7 @@ export interface StructuredPromptRequest<TInput, TOutput> extends PromptExecutio
 }
 export interface TextPromptRequest extends PromptExecution {
   readonly input: PromptInput;
+  readonly maxOutputTokens?: number;
 }
 export type PromptFailure =
   | ModelFailure
@@ -142,7 +143,10 @@ export function createPromptRuntime(ports: PromptRuntimePorts): PromptRuntime {
     executeStructuredPrompt(request) {
       return admit(async () => {
         const observations: ModelObservation[] = [];
-        const blocked = preflight(request, request.spec.minOutputTokens);
+        const { spec } = request;
+        if (spec.minOutputTokens !== undefined && spec.minOutputTokens > spec.maxOutputTokens)
+          throw new TypeError('Prompt minOutputTokens exceeds maxOutputTokens');
+        const blocked = preflight(request, spec.minOutputTokens);
         if (blocked)
           return blocked === 'cancelled'
             ? { status: 'cancelled', observations }
@@ -150,9 +154,8 @@ export function createPromptRuntime(ports: PromptRuntimePorts): PromptRuntime {
         assertTemplateVersion(request.spec.templateVersion);
         const input = request.spec.buildInput(request.input);
         const first = await attempt(request, input, 'structured', observations, {
-          ...(request.spec.temperature === undefined
-            ? {}
-            : { temperature: request.spec.temperature }),
+          maxOutputTokens: spec.maxOutputTokens,
+          ...(spec.temperature === undefined ? {} : { temperature: spec.temperature }),
         });
         if (first.status !== 'succeeded') return { ...first, observations };
         if (first.observation.finish === 'max-tokens')
@@ -174,9 +177,7 @@ export function createPromptRuntime(ports: PromptRuntimePorts): PromptRuntime {
           'structured-repair',
           observations,
           {
-            ...(repair.maxOutputTokens === undefined
-              ? {}
-              : { maxOutputTokens: repair.maxOutputTokens }),
+            maxOutputTokens: repair.maxOutputTokens ?? spec.maxOutputTokens,
             temperature: repair.temperature ?? 0.1,
           },
         );
@@ -202,7 +203,11 @@ export function createPromptRuntime(ports: PromptRuntimePorts): PromptRuntime {
           return blocked === 'cancelled'
             ? { status: 'cancelled', observations }
             : { status: 'failed', error: blocked, observations };
-        const result = await attempt(request, request.input, 'prompt-text', observations);
+        const result = await attempt(request, request.input, 'prompt-text', observations, {
+          ...(request.maxOutputTokens === undefined
+            ? {}
+            : { maxOutputTokens: request.maxOutputTokens }),
+        });
         if (result.status !== 'succeeded') return { ...result, observations };
         return result.observation.finish === 'max-tokens'
           ? { status: 'failed', error: 'MODEL_OUTPUT_TRUNCATED', observations }

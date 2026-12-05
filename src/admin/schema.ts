@@ -321,7 +321,6 @@ const initialRouteTemplatesSeedJson = JSON.stringify([
       sourceVersion: '2026-11',
       enabled: true,
       capabilityMetadata: {
-        maxOutputTokens: 4096,
         inputModalities: ['text'],
       },
     },
@@ -351,7 +350,6 @@ const initialRouteTemplatesSeedJson = JSON.stringify([
       sourceVersion: '2026-11',
       enabled: true,
       capabilityMetadata: {
-        maxOutputTokens: 4096,
         inputModalities: ['text', 'image'],
       },
     },

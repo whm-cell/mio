@@ -23,6 +23,25 @@ afterEach(async () => {
   }
 });
 
+it('keeps the system wire role and omits thinking on other non-reasoning Chat Completions requests', async () => {
+  const f = fixture('openai-chat');
+  const result = await f.runtime.executeStructuredPrompt({
+    ...f.request,
+    snapshot: { ...f.request.snapshot, vendor: 'openai' },
+  });
+  expect(result.status).toBe('succeeded');
+  expect(f.requests).toHaveLength(1);
+  const { body } = f.requests[0]!;
+  expect(body).not.toHaveProperty('thinking');
+  expect(body).not.toHaveProperty('reasoning_effort');
+  expect(body.messages).toMatchObject([
+    { role: 'system', content: system + '\n\n' + UNTRUSTED_MATERIAL_DECLARATION },
+    { role: 'user' },
+    { role: 'user' },
+  ]);
+  await f.runtime.close();
+});
+
 describe.each(profiles)('stateless prompt SDK boundary (%s)', (profile) => {
   it('succeeds once, persists one observation, preserves prefixes, and has no session/tools/files or JSON wire override', async () => {
     const f = fixture(profile);
@@ -54,6 +73,8 @@ describe.each(profiles)('stateless prompt SDK boundary (%s)', (profile) => {
     );
     expect(body.max_tokens).toBe(1024);
     expect(body.model).toBe(f.request.snapshot.modelId);
+    if (profile === 'openai-chat') expect(body.thinking).toEqual({ type: 'disabled' });
+    else expect(body).not.toHaveProperty('thinking');
     const encoded = JSON.stringify(body);
     expect(encoded).toContain(system);
     expect(encoded).toContain(UNTRUSTED_MATERIAL_DECLARATION);
@@ -65,7 +86,6 @@ describe.each(profiles)('stateless prompt SDK boundary (%s)', (profile) => {
       'session_id',
       'attachments',
       'reasoning_effort',
-      'thinking',
     ])
       expect(body).not.toHaveProperty(absent);
     for (const header of [
@@ -76,9 +96,16 @@ describe.each(profiles)('stateless prompt SDK boundary (%s)', (profile) => {
     ])
       expect(request.headers.has(header)).toBe(false);
     const messages = body.messages as { role: string }[];
-    expect(messages.map((message) => message.role)).toEqual(
-      profile === 'openai-chat' ? ['system', 'user', 'user'] : ['user', 'user'],
-    );
+    if (profile === 'openai-chat') {
+      const input = f.request.spec.buildInput(f.request.input);
+      expect(messages).toEqual([
+        { role: 'developer', content: system + '\n\n' + UNTRUSTED_MATERIAL_DECLARATION },
+        { role: 'user', content: input.sharedContext },
+        { role: 'user', content: input.prompt },
+      ]);
+    } else {
+      expect(messages.map((message) => message.role)).toEqual(['user', 'user']);
+    }
     await f.runtime.close();
   });
 
@@ -92,8 +119,11 @@ describe.each(profiles)('stateless prompt SDK boundary (%s)', (profile) => {
         observations: [{ usage: { reasoningTokens: tokens } }],
       });
       expect(JSON.stringify(result)).not.toContain('PRIVATE THINKING');
-      for (const field of ['reasoning_effort', 'thinking', 'output_config'])
-        expect(f.requests[0]!.body).not.toHaveProperty(field);
+      const { body } = f.requests[0]!;
+      for (const field of ['reasoning_effort', 'output_config'])
+        expect(body).not.toHaveProperty(field);
+      if (profile === 'openai-chat') expect(body.thinking).toEqual({ type: 'disabled' });
+      else expect(body).not.toHaveProperty('thinking');
       await f.runtime.close();
     },
   );
@@ -132,6 +162,18 @@ describe.each(profiles)('stateless prompt SDK boundary (%s)', (profile) => {
       await f.runtime.close();
     },
   );
+
+  it('rejects a spec with a minimum above its own output budget before dispatch', async () => {
+    const f = fixture(profile);
+    await expect(
+      f.runtime.executeStructuredPrompt({
+        ...f.request,
+        spec: { ...f.request.spec, minOutputTokens: 769, maxOutputTokens: 768 },
+      }),
+    ).rejects.toThrow('Prompt minOutputTokens exceeds maxOutputTokens');
+    expect(f.transport).not.toHaveBeenCalled();
+    await f.runtime.close();
+  });
 
   it.each(['{"character":7}', '{"character":"C99"}'])(
     'performs exactly one repair for invalid output %s, preserving system/shared prefix',
@@ -209,7 +251,7 @@ describe.each(profiles)('stateless prompt SDK boundary (%s)', (profile) => {
   );
 
   it.each([undefined, 4096])(
-    'uses snapshot budget for omitted or larger repair limit %s',
+    'uses the spec budget for an omitted repair limit and caps an explicit limit %s at the route',
     async (limit) => {
       const f = fixture(profile, (request, index) =>
         protocolResponse(request, index === 1 ? 'bad' : validOutput),
@@ -219,6 +261,7 @@ describe.each(profiles)('stateless prompt SDK boundary (%s)', (profile) => {
         ...f.request,
         spec: {
           ...current,
+          maxOutputTokens: 768,
           repair: (...args) => {
             const repair = current.repair!(...args);
             return {
@@ -229,10 +272,13 @@ describe.each(profiles)('stateless prompt SDK boundary (%s)', (profile) => {
           },
         },
       });
-      expect(f.requests.map(({ body }) => body.max_tokens)).toEqual([1024, 1024]);
+      expect(f.requests.map(({ body }) => body.max_tokens)).toEqual([
+        768,
+        limit === undefined ? 768 : 1024,
+      ]);
       expect(f.callModel.mock.calls.map(([request]) => request.maxOutputTokens)).toEqual([
-        undefined,
-        limit,
+        768,
+        limit ?? 768,
       ]);
       await f.runtime.close();
     },
@@ -261,21 +307,33 @@ describe.each(profiles)('stateless prompt SDK boundary (%s)', (profile) => {
     await f.runtime.close();
   });
 
-  it('has a one-call plain text path with thinking filtered and empty shared context preserved', async () => {
-    const f = fixture(profile, (request) => thinkingResponse(request, 'canvas plain text', 12));
-    const result = await f.runtime.executeTextPrompt({
-      ...f.request,
-      input: { system, sharedContext: '', prompt: 'Transform upstream text' },
-    });
-    expect(result).toMatchObject({
-      status: 'succeeded',
-      value: 'canvas plain text',
-      observations: [{ purpose: 'prompt-text', usage: { reasoningTokens: 12 } }],
-    });
-    expect(f.callModel.mock.calls[0]![0].input.sharedContext).toBe('');
-    expect(f.requests).toHaveLength(1);
-    await f.runtime.close();
-  });
+  it.each([
+    [8192, 384],
+    [4096, 1],
+  ] as const)(
+    'preserves empty shared context, filters thinking, and sends one text request in a %i-token window',
+    async (contextWindow, wireMaxTokens) => {
+      const f = fixture(profile, (request) => thinkingResponse(request, 'canvas plain text', 12));
+      const result = await f.runtime.executeTextPrompt({
+        ...f.request,
+        snapshot: { ...f.request.snapshot, contextWindow },
+        input: { system, sharedContext: '', prompt: 'Transform upstream text' },
+        maxOutputTokens: 384,
+      });
+      expect(result).toMatchObject({
+        status: 'succeeded',
+        value: 'canvas plain text',
+        observations: [{ purpose: 'prompt-text', usage: { reasoningTokens: 12 } }],
+      });
+      expect(f.callModel.mock.calls[0]![0]).toMatchObject({
+        input: { sharedContext: '' },
+        maxOutputTokens: 384,
+      });
+      expect(f.requests).toHaveLength(1);
+      expect(f.requests[0]!.body.max_tokens).toBe(wireMaxTokens);
+      await f.runtime.close();
+    },
+  );
 
   it.each([
     ['empty', '', UNTRUSTED_MATERIAL_DECLARATION],

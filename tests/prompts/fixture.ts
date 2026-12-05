@@ -84,6 +84,7 @@ export function spec(
 ): StructuredPromptSpec<FixtureInput, { characterId: string }> {
   return {
     templateVersion: 'fixture.cast@v1',
+    maxOutputTokens: 2048,
     buildInput: (input) => ({ system, sharedContext: input.refs.dictionary, prompt: input.prompt }),
     parseAndValidate: parseOutput,
     repair: (input, raw, issues) => ({

@@ -1,5 +1,6 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { PoolClient } from 'pg';
+import { ProviderError, snapshotMaxTokens } from '../providers/contracts.ts';
 import type {
   AccountCredentialSnapshot,
   ModelObservation,
@@ -510,11 +511,21 @@ export class DramaTaskStore {
         return null;
       }
       const project = await db.project(writer, row.ownerId, row.projectId);
-      if (project.status === 'archived') {
-        await writer.query(
-          `UPDATE mio_drama_tasks SET state='failed',error_code='PROJECT_ARCHIVED' WHERE id=$1`,
-          [id],
-        );
+      let errorCode: string | undefined;
+      if (project.status === 'archived') errorCode = 'PROJECT_ARCHIVED';
+      else {
+        try {
+          snapshotMaxTokens(row.snapshot);
+        } catch (error) {
+          if (!(error instanceof ProviderError)) throw error;
+          errorCode = error.code;
+        }
+      }
+      if (errorCode !== undefined) {
+        await writer.query(`UPDATE mio_drama_tasks SET state='failed',error_code=$2 WHERE id=$1`, [
+          id,
+          errorCode,
+        ]);
         return null;
       }
       await writer.query(`UPDATE mio_drama_tasks SET state='running' WHERE id=$1`, [id]);

@@ -106,6 +106,7 @@ beforeEach(() => {
     catalogVersion: 1,
     adaptationVersion: 1,
     capabilityVersion: 'fixture',
+    maxOutputTokens: 1024,
     operation: 'chat',
     profile: 'openai-chat',
     apiKey: 'fixture',

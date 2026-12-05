@@ -58,6 +58,7 @@ function fixtureModel(
     modelId,
     protocol,
     capabilityVersion: 'fixture-v1',
+    maxOutputTokens: 1024,
     apiKey: 'synthetic-fixture-only',
     inputModalities,
   };

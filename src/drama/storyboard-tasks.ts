@@ -105,8 +105,9 @@ function planTask(
   plan: StoryboardGeneratePlan | StoryboardReworkPlan;
   requiredSubjects: ReadonlySet<string> | undefined;
 } {
-  const fits = promptBudget(snapshot);
   if ('mode' in input) {
+    const spec = storyboardReworkSpec();
+    const fits = promptBudget(snapshot, spec);
     const selection = targetShots(
       loaded.current,
       allowedFields === undefined ? input : { ...input, targetShotIds: Object.keys(allowedFields) },
@@ -124,7 +125,7 @@ function planTask(
         ? {}
         : { analysisTaskId: input.analysisTaskId!, allowedFields }),
     };
-    const subjects = fits(storyboardReworkSpec().buildInput({ ...rich, partial: false }))
+    const subjects = fits(spec.buildInput({ ...rich, partial: false }))
       ? base.subjects
       : scopedFacts(
           base.subjects,
@@ -149,7 +150,9 @@ function planTask(
     ...(episodeTargetDurationSeconds === undefined ? {} : { episodeTargetDurationSeconds }),
   };
   const text = loaded.episode.text;
-  const subjects = fits(storyboardGenerateSpec().buildInput({ ...rich, text }))
+  const spec = storyboardGenerateSpec();
+  const fits = promptBudget(snapshot, spec);
+  const subjects = fits(spec.buildInput({ ...rich, text }))
     ? base.subjects
     : scopedFacts(
         base.subjects,

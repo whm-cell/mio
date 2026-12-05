@@ -29,6 +29,7 @@ const ERROR_MESSAGES: Record<string, string> = {
   MODEL_HIDDEN: 'Target model is hidden from users',
   ADAPTER_PENDING: 'Target model adapter is unavailable for this usage',
   MODEL_ROUTE_DISABLED: 'Target model route is disabled',
+  MODEL_ROUTE_REQUIRED: 'Model requires at least one enabled route before becoming visible',
   MODEL_CONTEXT_WINDOW_REQUIRED: 'A chat platform default requires a valid context window',
   PLATFORM_DEFAULT_IN_USE: 'Clear or change the platform model default before this mutation',
   TEMPLATE_KEY_TAKEN: 'Template key already exists',

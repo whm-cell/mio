@@ -722,7 +722,12 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
   ] as const) {
     const response = await requestApi(path, method, input, adminCookie);
     expect(response.status).toBe(409);
-    expect(await response.json()).toMatchObject({ error: { code: 'MODEL_ROUTE_REQUIRED' } });
+    expect(await response.json()).toMatchObject({
+      error: {
+        code: 'MODEL_ROUTE_REQUIRED',
+        message: 'Model requires at least one enabled route before becoming visible',
+      },
+    });
   }
   for (const method of ['POST', 'PATCH']) {
     const response = await requestApi(

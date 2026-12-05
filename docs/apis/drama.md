@@ -247,11 +247,11 @@ ScriptStructure 使用 `mio.drama.structure.v1`，包含 `schema`、`scriptDesig
 
 `Task={id,projectId,requestId,baseRevision,action,itemId,state,modelRef,templateVersion,output,observations,errorCode,settledRevision}`。action 涵盖 `script_confirm | script_resplit | episode_regenerate | script_blueprint_refresh | episode_script_generate | subject_extract | subject_fields | subject_image | subject_edit | storyboard_generate | storyboard_rework | shot_image | shot_image_edit | shot_audio | shot_video | shot_frame | shot_video_trim`；state 为 `pending | running | succeeded | failed | conflicted | unknown`。不返回入模上下文、路由快照或凭证；数据库仅保留加密凭证信封和去除 apiKey 的路由快照。observations 是现有 PromptRuntime 的出站观测摘要，不包含正文/思考/私有提示词。
 
-结构化任务受理时冻结输入、所选 `modelRef`、去除密钥的 `ChatRuntimeSnapshot` 和 `templateVersion`。剧本任务使用 `drama.script_confirm@v1`、`drama.script_resplit@v1`、`drama.episode_regenerate@v1`、`drama.script_blueprint_refresh@v1`、`drama.episode_script_generate@v1`。主体和分镜任务沿用各自的模板、出站预算和分块规则。
+结构化任务受理时冻结输入、所选 `modelRef`、去除密钥的 `ChatRuntimeSnapshot` 和 `templateVersion`。剧本任务使用 `drama.script_confirm@v1`、`drama.script_resplit@v1`、`drama.episode_regenerate@v1`、`drama.script_blueprint_refresh@v1`、`drama.episode_script_generate@v1`。Mio 向 SDK 提交冻结的 `maxOutputTokens` 与模板预算的较小值。蓝图提取、分集正文、单集重写、正式集正文生成与分镜生成的模板预算为 32,768 tokens。蓝图角色审计、分集大纲、长稿片段事实、长稿连续大纲、蓝图更新、主体提取与字段整理、主体角色审计及提示词补全、分镜返工和工作簿补词的预算为 16,384 tokens。规划时从窗口扣除系统与共享输入的估算、单次有效输出预算及 1024 tokens 余量。有修复的模板须为首轮和修复各预留一份有效输出预算。
 
 剧本确认依次提取蓝图、生成全量大纲、为每集生成正文。冻结蓝图前用完整原稿查漏角色，新增角色需有包含名字的原文证据，已提取的蓝图成员继续保留。失败或未知的审计沿同一任务结算。确认沿用当前有效设定，自动集数由模型按剧情拆集。按集号验证连续大纲，以固定上限 4 并发执行每集正文。每集请求复用相同系统提示、已解析的项目风格、冻结蓝图和完整原稿，末条请求包含本集大纲及上一集的摘要与集尾停点。完稿后优先按标题复用已有条目 ID，其余按顺序复用可用 ID。模型须有 `contextWindow`，缺失为 409 MODEL_CONTEXT_WINDOW_REQUIRED。出站前核对原文及修复预算。确认的完整原文超出所选窗口时，受理前冻结覆盖全稿的片段，逐片提取事实与名册，新增主体须有包含原名的本片段连续原文。综合设计从全部片段提炼并沿用已核验名册。连续的原有分集标题在目标集数匹配且未指示重写时原样采用，所属正文按原文保留，首个标题前的原文也收入第一集。其他长稿按模型给出的连续片段范围分集，结算前核对没有跳过或重叠，原文逐字保留。重新分集的当前正文超预算时复用分片与连续覆盖模式，使用现行已修改的分集正文，沿用冻结蓝图，并按新目标分集。放不下最小片段与修复预算时受理返回 409 MODEL_CONTEXT_BUDGET_INSUFFICIENT。
 
-执行沿用无会话 PromptRuntime、`maxRetries=0` 和每次结构化调用的一次校验修复预算。输出截断不修复，出站未知不重发。蓝图或大纲无法完成时结束任务。有任何一集确定失败时停止启动新集，等已启动的集保存观测及成功的逐集正文，以 `SCRIPT_DAG_EPISODES_INCOMPLETE` 结算 failed，部分结果保留在任务内。仅存在不确定出站时结算 unknown。意外执行异常优先交由 worker 按 unknown/EXECUTION_INTERRUPTED 结算。
+执行沿用无会话 PromptRuntime、`maxRetries=0` 和每次结构化调用的一次校验修复预算。任一次调用输出截断以 `MODEL_OUTPUT_TRUNCATED` 结束该调用，出站未知沿原任务结算。蓝图或大纲无法完成时结束任务。有任何一集确定失败时停止启动新集，等已启动的集保存观测及成功的逐集正文，以 `SCRIPT_DAG_EPISODES_INCOMPLETE` 结算 failed，部分结果保留在任务内。仅存在不确定出站时结算 unknown。意外执行异常优先交由 worker 按 unknown/EXECUTION_INTERRUPTED 结算。
 
 worker 在独立连接持有每任务 advisory lock，以防并发执行；数据库事务不跨模型调用。进程丢失后已 running 的任务置 unknown/EXECUTION_INTERRUPTED，不再出站，pending 的任务可继续。成功结算短事务重新核对工作区 baseRevision 与项目状态；一致则写新结构和不可变修订，否则 conflicted，output 保留且不覆盖当前稿。归档项目不再启动 pending 任务；已运行结果不覆盖归档项目。GET 不触发执行或重发。
 
@@ -499,7 +499,7 @@ GET Task 的 scriptProgress 可能包含 completedEpisodeNumbers、failedEpisode
 
 副作用：创建或复用剧本会话。项目锁串行绑定。每轮快照沿用 scriptSummary、worldbuilding、characters 三键，包含项目名、创作模式、语言、画幅、解析后的风格、设定、修订号及当前有效正文。当前结构正文优先。结构条目与其发布时的正文相同时，采用正式分集的现行正文。无当前结构时依次采用整稿和正式分集。完整快照按序列化后的 64 KiB UTF-8 限额检查。全稿放不下时，分集或分场改稿提供可唯一定位的目标正文，续写提供最后一集或稿尾，讨论提供大纲。需要全稿或无法取得足够目标上下文的写作请求会在出站前返回 413 CONVERSATION_CONTEXT_TOO_LARGE。主体使用已保存的项目主体，主体库为空时使用结构名册。预置风格提供目录名称与核心说明，自定义风格提供本人风格名和 Profile。
 
-消息、SSE、取消及换模沿用[对话 API](conversations.md)。原生用户消息可首行附加「【目标集数：3集；单集时长：60秒】」后换行写用户原文。每项可用「自动」。旧客户端可只传一项或只提交原文。根据本轮请求提供整稿、续写、分集或分场改稿、整稿重写、讨论的范围提示。会话仅开放剧本协作。 已确认的 DeepSeek V4.1 Flash OneLink OpenAI 路由在默认创作时显式关闭模型自动思考，把该路由声明的输出预算用于正文。用户选用推理档位时沿用该档。
+消息、SSE、取消及换模沿用[对话 API](conversations.md)。原生用户消息可首行附加「【目标集数：3集；单集时长：60秒】」后换行写用户原文。每项可用「自动」。旧客户端可只传一项或只提交原文。根据本轮请求提供整稿、续写、分集或分场改稿、整稿重写、讨论的范围提示。会话仅开放剧本协作。DeepSeek 的 OneLink Chat Completions 路由在未选档时明确关闭思考，显式选档时启用思考并传递所选档位。对话出站预算采用同一轮次规则，无会话结构化任务使用各模板的预算。[OneLink 集成](../integrations/onelink.md)
 
 快照按当前结构条目顺序展示。已发布顺序仍匹配时按稳定 itemId 取正式集号，包括 Excel 的跳号与逆序。
 

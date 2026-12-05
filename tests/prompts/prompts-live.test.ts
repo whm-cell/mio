@@ -151,7 +151,7 @@ describe.each(profiles)('live entry through actual SDK transport (%s)', (profile
     const bodies: Record<string, unknown>[] = [];
     await reply('{"probe":"initial"}', bodies, true);
     await reply('{"probe":"repaired"}', bodies, true);
-    const context = setup();
+    const context = setup(393_216);
     const events: Record<string, unknown>[] = [];
     const result = await runLivePrompt(
       async () => context,
@@ -163,18 +163,21 @@ describe.each(profiles)('live entry through actual SDK transport (%s)', (profile
       upstreamPosts: 2,
       blockedPosts: 0,
     });
-    expect(bodies).toHaveLength(2);
+    expect(events.filter(({ event }) => event === 'ready')).toMatchObject([
+      { route: { maxOutputTokens: 393_216 }, probeOutputBudget: 1024 },
+    ]);
+    expect(bodies.map(({ max_tokens }) => max_tokens)).toEqual([1024, 1024]);
     for (const body of bodies) {
-      expect(body.max_tokens).toBe(1024);
       for (const key of [
         'tools',
         'tool_choice',
         'response_format',
         'reasoning_effort',
-        'thinking',
         'output_config',
       ])
         expect(body).not.toHaveProperty(key);
+      if (profile === 'openai-chat') expect(body.thinking).toEqual({ type: 'disabled' });
+      else expect(body).not.toHaveProperty('thinking');
     }
     const observations = events.filter((event) => event.event === 'observation');
     expect(observations).toMatchObject([

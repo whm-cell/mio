@@ -254,11 +254,13 @@ it('uses the latest private project context on normal messages across a packed P
   expect(wires).toHaveLength(3);
   const messages = wires.map(({ path: target, body }) => {
     expect(target).toBe('/v1/chat/completions');
+    expect(body.thinking).toEqual({ type: 'disabled' });
+    expect(body).not.toHaveProperty('reasoning_effort');
     return body.messages as { role: string; content: unknown }[];
   });
   const prefix = messages[0]![0]!;
   expect(prefix).toEqual({
-    role: 'system',
+    role: 'developer',
     content: expect.stringContaining('【剧本创作工作区】'),
   });
   expect(messages.map((request) => request[0])).toEqual([prefix, prefix, prefix]);

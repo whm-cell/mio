@@ -29,7 +29,7 @@
 
 固定 `@earendil-works/pi-ai@1.5.0` 按冻结的聊天路由发送缓存策略。`anthropic-messages` 默认用 `short` 在公开 SDK 允许的断点发 `cache_control: {type:'ephemeral'}`，`long` 额外请求 `ttl:'1h'`，`none` 不发送缓存标记。`openai-chat` 依赖上游自动前缀缓存，省略 `prompt_cache_key`、`prompt_cache_retention` 与 SDK 会话关联头。实际缓存可用性和读写量由供应商响应确认。
 
-选中已声明的推理档位时，`openai-chat` 编码 `reasoning_effort`。声明 `vendor: 'deepseek'` 的该协议路由使用固定 SDK 的 DeepSeek 兼容项，额外编码 `thinking.type: 'enabled'` 并保留工具衔接所需的 `reasoning_content`。`anthropic-messages` 当前的可选档位对应支持自适应推理的模型，编码 `thinking.type: 'adaptive'` 和 `output_config.effort`，输出上限沿原路由；仅支持旧版预算的模型可声明推理支持并省略可选档位。未选档的普通请求和辅助摘要都沿原协议参数与上游默认。本地目录和 SDK 协议编码结果不能代替端点的实际档位证据。
+选中已声明的推理档位时，`openai-chat` 编码 `reasoning_effort`。该协议且 `vendor: 'deepseek'` 的路由额外编码 `thinking.type: 'enabled'`，并保留工具衔接所需的 `reasoning_content`。同一类路由未选档时明确发送 `thinking.type: 'disabled'`，适用于普通对话、剧本协作、压缩摘要、无会话结构化任务及画布文本。`anthropic-messages` 的显式档位对应支持自适应推理的模型，编码 `thinking.type: 'adaptive'` 和 `output_config.effort`。仅支持旧版预算的模型可声明推理支持并省略可选档位。固定 pi-ai SDK 为 DeepSeek Chat Completions 的这两种思考模式使用 `developer` 角色编码系统提示，提示文本与消息顺序沿原输入。其他 Chat Completions 和所有 Messages 路由未选档时省略思考控制字段，其他 Chat Completions 未选档时使用 `system` 角色。本地目录和 SDK 协议编码结果不能代替端点的实际档位证据。
 
 固定 SDK 的公开响应观察钩子读取上游明确报告的 `completion_tokens_details.reasoning_tokens`（Chat Completions）或 `output_tokens_details.thinking_tokens`（Messages）。合法值按原计数进入 `model_observations.usage.reasoningTokens`，显式零也保留。字段缺失时省略，输出用量沿 SDK 原值，已经包含的思考 token 不另行累加。提前结束流时，已报告的推理用量可作为 `partial` 观察独立保存。
 
@@ -39,11 +39,11 @@ M3 在声明了上下文窗口的路由上使用同一请求冻结的账号、�
 
 明确声明视觉输入的 chat 路由沿相同固定端点与认证，通过公开 PiAi 编码向 OpenAI 或 Anthropic 协议发送有界图片预览。预算预检和旧图卸载发生在供应商 transport 启动之前；本地失败或卸载重试不登记虚假的上游调用观察。测试替身的线级成功不等于真实视觉模型已验证，现有 chat verified 也不区分文字与图片。
 
-Mio 文本输出上限按路由/适配 `maxOutputTokens`（合法范围 `1..65536`，未配置时默认 `1024`）执行，未知 supplier context/最大输出不从 SDK 默认大容量推导。普通路由的 HTTP 请求期限和 SDK 流式空闲期限均为 30 秒。明确支持推理的路由可声明最长 120 秒的 `streamIdleTimeoutMs`，并同时用于 HTTP 请求期限和流式空闲期限。普通 check 使用协议替身；独立 conversations-live 经正式用户入口执行真实文本，失败记录实际白名单观察。各协议保留确定性回归，真实验证目标与开发安排沿[万联 PRD](../tasks/onelink-integration/prd.md)与[万联原厂协议路由 PRD](../tasks/onelink-vendor-routing/prd.md)，实际接受范围与限制见对应成果入口。各目标依据对应的成功观察分别验证，尚无成功观察时保持 `unverified`。
+路由声明的 `maxOutputTokens` 和 `contextWindow` 均须为正安全整数，两项均有值时最大输出须在上下文窗口内。解析路由时以 1024 tokens 作为缺省输出能力，未知供应商上下文保持未知。Mio 向固定 SDK 提交冻结输出能力与业务预算的较小值。已知窗口下，SDK 发包前还按其输入估算和 4,096 tokens 余量收紧 `max_tokens`，最低为 1 token。对话未选档为 16,384 tokens，选档为 32,768 tokens，摘要按窗口另外限制为至多 1024 tokens。结构化任务按模板使用 16,384 或 32,768 tokens，画布文本为 32,768 tokens。普通路由的 HTTP 请求期限和 SDK 流式空闲期限均为 30 秒。明确支持推理的路由可声明最长 120 秒的 `streamIdleTimeoutMs`，并同时用于 HTTP 请求期限和流式空闲期限。普通 check 使用协议替身；独立 conversations-live 经正式用户入口执行真实文本，失败记录实际白名单观察。各协议保留确定性回归，真实验证目标与开发安排沿[万联 PRD](../tasks/onelink-integration/prd.md)与[万联原厂协议路由 PRD](../tasks/onelink-vendor-routing/prd.md)，实际接受范围与限制见对应成果入口。各目标依据对应的成功观察分别验证，尚无成功观察时保持 `unverified`。
 
 无会话提示词沿同一双协议 SDK/transport 执行，每个尝试显式使用当次冻结的本人路由快照，无 session、工具、附件或 ambient 凭据。`reasoningEffort` 默认省略；显式选择须由 `supportsChatReasoning` 放行，输出始终剥离 thinking/reasoning 块。只复用既有 `streamIdleTimeoutMs`，不增加空闲计时器；SDK 与网络重试均为零，不注入 `response_format` / `json_object`。
 
-结构化首轮仅在明确 `stop` 且 Spec 校验失败并声明 repair 时允许一次 `structured-repair`；首轮 `max-tokens` 直接失败，修复输出上限取路由预算与声明修复预算的较小值。`minOutputTokens` 不足返回 `MODEL_MAX_TOKENS_INSUFFICIENT`，不支持的显式思考档位返回 `MODEL_REASONING_UNSUPPORTED`，均零出站。出站前取消零观测；活动传输取消持久化 `aborted` 后返回 cancelled，非主动取消的未确认流中断返回 `unknown / MODEL_STREAM_INTERRUPTED`。观测落库失败优先返回 `unknown / OBSERVATION_UNAVAILABLE`，包括活动取消；上述 unknown 路径绝不重发。正常调用、修复及纯文本观测分别标识 `structured`、`structured-repair`、`prompt-text`，两次尝试按顺序保留。只在观测持久化后、实际 HTTP 200 且终止为 stop/max-tokens 时登记 chat 验证；验证写入失败沿既有对话语义记录脱敏诊断，不推翻已持久观察。普通回归使用[双协议替身](../../tests/prompts/runner.test.ts)，真实模型及业务接受另行取证。
+结构化首轮仅在明确 `stop` 且 Spec 校验失败并声明 repair 时允许一次 `structured-repair`；首轮或修复收到 `max-tokens` 都以 `MODEL_OUTPUT_TRUNCATED` 失败。修复取路由能力与修复预算的较小值，未单独声明修复预算时沿用模板预算。`minOutputTokens` 不足返回 `MODEL_MAX_TOKENS_INSUFFICIENT`，不支持的显式思考档位返回 `MODEL_REASONING_UNSUPPORTED`，均零出站。出站前取消零观测；活动传输取消持久化 `aborted` 后返回 cancelled，非主动取消的未确认流中断返回 `unknown / MODEL_STREAM_INTERRUPTED`。观测落库失败优先返回 `unknown / OBSERVATION_UNAVAILABLE`，包括活动取消；上述 unknown 路径绝不重发。正常调用、修复及纯文本观测分别标识 `structured`、`structured-repair`、`prompt-text`，两次尝试按顺序保留。只在观测持久化后、实际 HTTP 200 且终止为 stop/max-tokens 时登记 chat 验证；验证写入失败沿既有对话语义记录脱敏诊断，不推翻已持久观察。普通回归使用[双协议替身](../../tests/prompts/runner.test.ts)，真实模型及业务接受另行取证。
 
 已实现的 MiniMax 配音与复刻沿[语音路由声明](../providers.md#音频操作和音色登记)固定相对路径。接收任务时冻结精确模型、参数、音色及加密凭据并持久化提交意图。配音发送 JSON，复刻发送 multipart，复刻样本须有当次授权和本人资产校验。HTTP 成功仍需解析业务状态和输出；只有确认的供应商结果才写实测验证。提交结果未知时保留原任务；已收到的输出沿本地检查点继续发布。音色浏览与刷新查询本人本地库。[音频 API](../apis/audio.md)
 

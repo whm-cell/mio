@@ -130,6 +130,7 @@ it('returns the owner terminal image card in an old and new native session after
     modelId: 'deepseek-v4.1-flash',
     protocol: 'openai-chat',
     capabilityVersion: 'onelink-text-v1',
+    maxOutputTokens: 1024,
     apiKey: 'synthetic-key',
     inputModalities: ['text', 'image'],
   } satisfies ConversationRun['snapshot'];

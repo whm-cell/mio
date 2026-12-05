@@ -1,5 +1,6 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { extractStrictJson } from '../prompts/contracts.ts';
+import { STRUCTURED_OUTPUT_BUDGET } from '../prompts/budget.ts';
 import type { ParseResult, StructuredPromptSpec } from '../prompts/contracts.ts';
 import { formatDataBlock, UNTRUSTED_MATERIAL_DECLARATION } from '../prompts/envelope.ts';
 import { DramaError } from './contracts.ts';
@@ -122,6 +123,7 @@ export const workbookSpec: StructuredPromptSpec<
 > = {
   templateVersion: workbookTemplateVersion,
   minOutputTokens: 512,
+  maxOutputTokens: STRUCTURED_OUTPUT_BUDGET,
   temperature: 0.2,
   buildInput(input) {
     const refs = subjectTable(input.subjects);
@@ -168,7 +170,7 @@ export function planWorkbookPrompts(
   rows: readonly StoryboardWorkbookRow[],
   snapshot: FrozenChat,
 ): StoryboardWorkbookPlan {
-  const fits = promptBudget(snapshot);
+  const fits = promptBudget(snapshot, workbookSpec);
   const chunks: (readonly StoryboardWorkbookRow[])[] = [];
   function add(rows: readonly StoryboardWorkbookRow[]): void {
     if (fits(workbookSpec.buildInput({ ...context, rows }))) {

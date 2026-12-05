@@ -1,6 +1,6 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { estimateTokens } from '../prompts/budget.ts';
-import type { PromptInput } from '../prompts/contracts.ts';
+import { estimateTokens, remainingPromptTokens } from '../prompts/budget.ts';
+import type { PromptInput, StructuredPromptSpec } from '../prompts/contracts.ts';
 import { DramaError } from './contracts.ts';
 import type { ProjectRow } from './contracts.ts';
 import type { StyleSnapshot } from './database.ts';
@@ -35,24 +35,29 @@ import {
 
 type PromptBudget = Pick<FrozenChat, 'contextWindow' | 'maxOutputTokens'>;
 
-export function remainingScriptPromptTokens(
+export function remainingScriptPromptTokens<TInput, TOutput>(
   snapshot: PromptBudget,
   shared: Omit<PromptInput, 'prompt'>,
+  spec: Pick<StructuredPromptSpec<TInput, TOutput>, 'maxOutputTokens' | 'repair'>,
 ): number {
-  if (snapshot.contextWindow === undefined)
+  const { contextWindow, maxOutputTokens } = snapshot;
+  if (contextWindow === undefined)
     throw new DramaError(HTTP_STATUS.CONFLICT, 'MODEL_CONTEXT_WINDOW_REQUIRED');
-  // Reserve both the completion and its copy in the one permitted repair prompt.
-  return (
-    snapshot.contextWindow -
-    (snapshot.maxOutputTokens ?? 1024) * 2 -
-    1024 -
-    estimateTokens(shared.system) -
-    estimateTokens(shared.sharedContext ?? '')
+  return remainingPromptTokens(
+    { contextWindow, maxOutputTokens },
+    shared,
+    spec.maxOutputTokens,
+    Boolean(spec.repair),
   );
 }
 
-function requirePromptFit(snapshot: PromptBudget, built: PromptInput) {
-  if (estimateTokens(built.prompt) > remainingScriptPromptTokens(snapshot, built))
+function requirePromptFit<TInput, TOutput>(
+  snapshot: PromptBudget,
+  spec: StructuredPromptSpec<TInput, TOutput>,
+  input: TInput,
+) {
+  const built = spec.buildInput(input);
+  if (estimateTokens(built.prompt) > remainingScriptPromptTokens(snapshot, built, spec))
     throw new DramaError(HTTP_STATUS.CONFLICT, 'MODEL_CONTEXT_BUDGET_INSUFFICIENT');
 }
 
@@ -125,7 +130,7 @@ export function requireFormalEpisodeScriptBudget(
   input: EpisodeScriptGenerationPlan,
   snapshot: PromptBudget,
 ) {
-  requirePromptFit(snapshot, formalEpisodeScriptSpec.buildInput(input));
+  requirePromptFit(snapshot, formalEpisodeScriptSpec, input);
 }
 
 /** Freeze source and episode identities at admission. */
@@ -203,7 +208,10 @@ function planLongSource(
   for (const part of splitPromptText(plan.text, (text) => {
     if (text.length > maxLength) return false;
     const built = scriptPartFactsSpec.buildInput({ project: plan.project, text });
-    return estimateTokens(built.prompt) <= remainingScriptPromptTokens(snapshot, built);
+    return (
+      estimateTokens(built.prompt) <=
+      remainingScriptPromptTokens(snapshot, built, scriptPartFactsSpec)
+    );
   })) {
     offset += part.length;
     ends.push(offset);
@@ -220,24 +228,25 @@ export function prepareScriptTaskBudget(
   current?: ScriptStructure | null,
 ): ScriptTaskPlan {
   if (plan.action === 'episode_regenerate') {
-    requirePromptFit(snapshot, episodeRegenerateSpec.buildInput(regeneratePromptInput(plan.input)));
+    requirePromptFit(snapshot, episodeRegenerateSpec, regeneratePromptInput(plan.input));
     return plan;
   }
   if (plan.action === 'script_blueprint_refresh') {
-    requirePromptFit(
-      snapshot,
-      structureBlueprintRefreshSpec.buildInput({
-        sharedContext: structureSharedContext(plan.input, scriptBlueprint(plan.input.structure)),
-        instruction: plan.input.instruction,
-      }),
-    );
+    requirePromptFit(snapshot, structureBlueprintRefreshSpec, {
+      sharedContext: structureSharedContext(plan.input, scriptBlueprint(plan.input.structure)),
+      instruction: plan.input.instruction,
+    });
     return plan;
   }
   if (plan.action === 'script_confirm') {
     const built = structureBlueprintSpec.buildInput({
       sharedContext: structureSharedContext(plan.input),
     });
-    if (estimateTokens(built.prompt) <= remainingScriptPromptTokens(snapshot, built)) return plan;
+    if (
+      estimateTokens(built.prompt) <=
+      remainingScriptPromptTokens(snapshot, built, structureBlueprintSpec)
+    )
+      return plan;
     return { action: plan.action, input: planLongSource(plan.input, snapshot, true) };
   }
   const { blueprint, episodeCount, episodeDurationSeconds, instruction } = plan.input;
@@ -249,7 +258,11 @@ export function prepareScriptTaskBudget(
     episodeDurationSeconds,
     instruction,
   });
-  if (estimateTokens(built.prompt) <= remainingScriptPromptTokens(snapshot, built)) return plan;
+  if (
+    estimateTokens(built.prompt) <=
+    remainingScriptPromptTokens(snapshot, built, structureOutlinesSpec)
+  )
+    return plan;
   if (!current) throw new DramaError(HTTP_STATUS.CONFLICT, 'MODEL_CONTEXT_BUDGET_INSUFFICIENT');
   const text = current.items.map((item) => dialogueEpisodeBody(item.text)).join('\n\n');
   const source = planLongSource({ ...plan.input, text }, snapshot, false);

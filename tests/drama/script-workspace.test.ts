@@ -173,6 +173,49 @@ async function confirm(id: string, baseRevision = 2, count = 3) {
   return json<WorkspaceRow>(await call(`${base(id)}/script`));
 }
 
+it.each([
+  [1_048_576, 393_216],
+  [204_800, 131_072],
+])(
+  'admits a full script and sends stage budgets within a %i-token window',
+  async (contextWindow, maxOutputTokens) => {
+    const route = makeChatRouteFixture('script-budget-' + contextWindow, 'deepseek', {
+      contextWindow,
+      maxOutputTokens,
+    });
+    const { modelRef } = await f.chat(f.owner.userId, undefined, route);
+    const source = '阿青穿过山城，找到一枚铜戒。'.repeat(100);
+    const p = await project(source);
+    const first = f.modelRequests.length;
+    f.respond(JSON.stringify(scriptBlueprint));
+    f.respond(emptyCharacterAudit);
+    queueSplit(1);
+    const accepted = await json<TaskRow>(
+      await call(base(p.id) + '/script/confirm', {
+        requestId: randomUUID(),
+        baseRevision: 2,
+        episodeCount: 1,
+        modelRef,
+      }),
+      202,
+    );
+    expect(await task(p.id, accepted.id)).toMatchObject({ state: 'succeeded', errorCode: null });
+    const { rows } = await f.pool.query('SELECT input, snapshot FROM mio_drama_tasks WHERE id=$1', [
+      accepted.id,
+    ]);
+    expect(rows[0]!.input.text).toBe(source);
+    expect(rows[0]!.input).not.toHaveProperty('sourcePartEnds');
+    expect(rows[0]!.snapshot).toMatchObject({ contextWindow, maxOutputTokens });
+    expect(rows[0]!.snapshot).not.toHaveProperty('apiKey');
+    const posts = f.modelRequests.slice(first).map(({ body }) => body);
+    expect(posts.map((body) => body.max_tokens)).toEqual([32_768, 16_384, 16_384, 32_768]);
+    for (const body of posts) {
+      expect(body.thinking).toEqual({ type: 'disabled' });
+      expect(body).not.toHaveProperty('reasoning_effort');
+    }
+  },
+);
+
 it('runs confirm, ordered structure edits, publish/reopen, resplit/regenerate and immutable restore through authenticated HTTP', async () => {
   const p = await project();
   const path = `${base(p.id)}/script`;
@@ -2838,8 +2881,11 @@ it('keeps a formal episode owner edit when asynchronous writing completes on its
   expect(items[0]).toMatchObject({ id: target.id, revision: 2, text: '由作者现场改过的稿件。' });
 });
 
-it('reserves the declared DeepSeek budget for default script writing while preserving explicit reasoning', async () => {
-  const route = makeChatRouteFixture('deepseek-v4.1-flash', 'deepseek', { maxOutputTokens: 4096 });
+it('uses the conversation budgets and one DeepSeek policy for writing, discussion and general turns', async () => {
+  const route = makeChatRouteFixture('deepseek-fixture-unlisted-variant', 'deepseek', {
+    contextWindow: 204_800,
+    maxOutputTokens: 131_072,
+  });
   const selection = await f.chat(f.owner.userId, undefined, route);
   const p = await project('');
   const path = base(p.id) + '/script';
@@ -2860,7 +2906,7 @@ it('reserves the declared DeepSeek budget for default script writing while prese
   expect(f.modelRequests).toHaveLength(before + 1);
   expect(f.modelRequests.at(-1)!.body).toMatchObject({
     thinking: { type: 'disabled' },
-    max_tokens: 4096,
+    max_tokens: 16_384,
     model: route.rawModelId,
   });
   expect(f.modelRequests.at(-1)!.body).not.toHaveProperty('reasoning_effort');
@@ -2870,7 +2916,10 @@ it('reserves the declared DeepSeek budget for default script writing while prese
   expect(saved).toMatchObject({ applied: true, revision: 4, text: draft });
   const discussion = await completedDialogue(path, conversationId, saved, '你觉得怎么样？', draft);
   expect(discussion).toMatchObject({ applied: false, revision: 4, text: draft });
-  expect(f.modelRequests.at(-1)!.body).not.toHaveProperty('thinking');
+  expect(f.modelRequests.at(-1)!.body).toMatchObject({
+    max_tokens: 16_384,
+    thinking: { type: 'disabled' },
+  });
 
   const general = await json<{ id: string }>(
     await call('/api/v1/conversations', { modelRef: selection.modelRef }),
@@ -2886,7 +2935,10 @@ it('reserves the declared DeepSeek budget for default script writing while prese
         (await json<{ status: string }>(await call(generalPath + '/requests/' + requestId))).status,
     )
     .toBe('completed');
-  expect(f.modelRequests.at(-1)!.body).not.toHaveProperty('thinking');
+  expect(f.modelRequests.at(-1)!.body).toMatchObject({
+    max_tokens: 16_384,
+    thinking: { type: 'disabled' },
+  });
 
   await f.chat(f.owner.userId, undefined, {
     ...route,
@@ -2907,6 +2959,6 @@ it('reserves the declared DeepSeek budget for default script writing while prese
   expect(f.modelRequests.at(-1)!.body).toMatchObject({
     thinking: { type: 'enabled' },
     reasoning_effort: 'high',
-    max_tokens: 4096,
+    max_tokens: 32_768,
   });
 });

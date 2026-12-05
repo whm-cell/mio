@@ -8,10 +8,11 @@ import { readLocalEnvironment } from '../../scripts/service/local-environment.ts
 import { callPromptModel } from '../../src/dsh/prompt-caller.ts';
 import { ONELINK_ORIGIN } from '../../src/integrations/onelink/models.ts';
 import { readProviderConfig } from '../../src/providers/config.ts';
-import { ProviderError, snapshotMaxTokens } from '../../src/providers/contracts.ts';
+import { ProviderError } from '../../src/providers/contracts.ts';
 import type { ChatRuntimeSnapshot } from '../../src/providers/contracts.ts';
 import { createProviderService } from '../../src/providers/service.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
+import { effectiveOutputBudget } from '../../src/prompts/budget.ts';
 import { extractStrictJson } from '../../src/prompts/contracts.ts';
 import type { StructuredPromptSpec } from '../../src/prompts/contracts.ts';
 import { createPromptRuntime } from '../../src/prompts/runner.ts';
@@ -93,6 +94,7 @@ async function existingDevSetup(ownerId: string): Promise<LivePromptSetup> {
 const probeSpec: StructuredPromptSpec<void, true> = {
   templateVersion: 'probe.structured@v1',
   minOutputTokens: 64,
+  maxOutputTokens: 1024,
   buildInput: () => ({
     system: 'Return only the exact JSON object requested. Do not include explanations.',
     prompt: 'Return {"probe":"initial"}.',
@@ -155,25 +157,22 @@ export async function runLivePrompt(prepare: () => Promise<LivePromptSetup>, rec
     }
     if (!setup.ready)
       return { status: 'prerequisite-failed', reason: setup.reason, ...audit.counts() };
-    // A smaller request budget is intentional; the admitted route and credential stay unchanged.
-    const maxOutputTokens = Math.min(
-      snapshotMaxTokens(setup.snapshot),
-      setup.snapshot.reasoning?.supported ? 1024 : 128,
-    );
-    const snapshot = Object.freeze({ ...setup.snapshot, maxOutputTokens });
+    const { snapshot } = setup;
+    const spec = snapshot.reasoning?.supported ? probeSpec : { ...probeSpec, maxOutputTokens: 128 };
     const evidence = 'prompt-live:' + createId();
     record({
       event: 'ready',
       environment: 'mio_dev',
       evidence,
       templateVersion: probeSpec.templateVersion,
+      probeOutputBudget: effectiveOutputBudget(snapshot.maxOutputTokens, spec.maxOutputTokens),
       route: {
         modelId: snapshot.modelId,
         profile: snapshot.profile,
         credentialVersion: snapshot.credentialVersion,
         catalogVersion: snapshot.catalogVersion,
         adaptationVersion: snapshot.adaptationVersion,
-        maxOutputTokens,
+        maxOutputTokens: snapshot.maxOutputTokens,
         reasoningSupported: snapshot.reasoning?.supported === true,
         reasoningEffort: 'omitted',
         streamIdleTimeoutMs: snapshot.streamIdleTimeoutMs,
@@ -188,7 +187,7 @@ export async function runLivePrompt(prepare: () => Promise<LivePromptSetup>, rec
       snapshot,
       signal: new AbortController().signal,
       evidence,
-      spec: probeSpec,
+      spec,
       input: undefined,
       async observe(observation) {
         // Deliberate allowlist: no upstream IDs, raw text, secrets, signatures or response bodies.

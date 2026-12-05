@@ -197,6 +197,7 @@ const chatModel: ChatRuntimeSnapshot = {
   modelKey: 'gc-fixture-chat',
   modelRef: 'onelink:chat:gc-fixture-chat',
   capabilityVersion: 'fixture-v1',
+  maxOutputTokens: 1024,
   inputModalities: ['text', 'image'],
   imageBudget: {
     maxRequestImages: 4,

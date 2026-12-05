@@ -207,8 +207,10 @@ async function compileLongScript(
   const headingGuide = titled.length
     ? '\n既有分集标题：' + JSON.stringify(titled.map(({ title }) => title))
     : '';
-  const fits = (built: PromptInput) =>
-    estimateTokens(built.prompt) <= remainingScriptPromptTokens(snapshot, built);
+  const fits = <TInput, TOutput>(
+    built: PromptInput,
+    spec: Pick<StructuredPromptSpec<TInput, TOutput>, 'maxOutputTokens' | 'repair'>,
+  ) => estimateTokens(built.prompt) <= remainingScriptPromptTokens(snapshot, built, spec);
   let blueprint = existingBlueprint;
   if (!blueprint) {
     const verifiedSubjects = [...subjects.values()];
@@ -222,7 +224,7 @@ async function compileLongScript(
       verifiedSubjects,
     });
     const blueprintText = compactPartFacts(facts, (text) =>
-      fits(structureBlueprintSpec.buildInput(finalizeBlueprint(text))),
+      fits(structureBlueprintSpec.buildInput(finalizeBlueprint(text)), structureBlueprintSpec),
     );
     if (blueprintText === null) return budgetError;
     const finalized = await run(
@@ -247,11 +249,9 @@ async function compileLongScript(
     partCount: ends.length,
   });
   const text = compactPartFacts(facts, (summary) =>
-    fits(
-      titled.length
-        ? structureOutlinesSpec.buildInput(input(summary))
-        : scriptLongOutlinesSpec.buildInput(input(summary)),
-    ),
+    titled.length
+      ? fits(structureOutlinesSpec.buildInput(input(summary)), structureOutlinesSpec)
+      : fits(scriptLongOutlinesSpec.buildInput(input(summary)), scriptLongOutlinesSpec),
   );
   if (text === null) return budgetError;
 
@@ -433,7 +433,10 @@ export async function executeScriptTask(
   if (frozenOutlines === undefined) {
     if (task.action === 'script_confirm') {
       const built = structureOutlinesSpec.buildInput(outlinesInput);
-      if (estimateTokens(built.prompt) > remainingScriptPromptTokens(snapshot, built))
+      if (
+        estimateTokens(built.prompt) >
+        remainingScriptPromptTokens(snapshot, built, structureOutlinesSpec)
+      )
         return { state: 'failed', error: 'MODEL_CONTEXT_BUDGET_INSUFFICIENT' };
     }
     const outlines = await run(
@@ -453,10 +456,11 @@ export async function executeScriptTask(
     previousSummary: all[index - 1]?.summary ?? '',
     previousCliffhanger: all[index - 1]?.cliffhanger ?? '',
   }));
-  const promptBudget = remainingScriptPromptTokens(snapshot, {
-    system: scriptEpisodeContentSystem,
-    sharedContext,
-  });
+  const promptBudget = remainingScriptPromptTokens(
+    snapshot,
+    { system: scriptEpisodeContentSystem, sharedContext },
+    structureEpisodeContentSpec,
+  );
   if (
     inputs.some(
       (input) =>

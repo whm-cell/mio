@@ -1,3 +1,4 @@
+import { LONG_STRUCTURED_OUTPUT_BUDGET, STRUCTURED_OUTPUT_BUDGET } from '../prompts/budget.ts';
 import { extractStrictJson } from '../prompts/contracts.ts';
 import type { ParseResult, PromptInput, StructuredPromptSpec } from '../prompts/contracts.ts';
 import { formatDataBlock } from '../prompts/envelope.ts';
@@ -69,6 +70,7 @@ export function structureSharedContext(
 
 function scriptSpec<TInput, TOutput>(
   templateVersion: string,
+  maxOutputTokens: number,
   temperature: number,
   buildInput: (input: TInput) => PromptInput,
   parse: (raw: string, input: TInput) => ParseResult<TOutput>,
@@ -77,6 +79,7 @@ function scriptSpec<TInput, TOutput>(
     templateVersion,
     temperature,
     minOutputTokens: 512,
+    maxOutputTokens,
     buildInput,
     parseAndValidate: parse,
     repair(input, raw, issues) {
@@ -99,6 +102,7 @@ export const structureBlueprintSpec = scriptSpec<
   ScriptBlueprint
 >(
   'drama.script_confirm@v1',
+  LONG_STRUCTURED_OUTPUT_BUDGET,
   0.2,
   ({ sharedContext, verifiedSubjects }) => ({
     system: verifiedSubjects === undefined ? scriptBlueprintSystem : longScriptDesignSystem,
@@ -116,6 +120,7 @@ export const structureBlueprintCharacterAuditSpec = scriptSpec<
   readonly StructureSubject[]
 >(
   'drama.script_blueprint_character_audit@v1',
+  STRUCTURED_OUTPUT_BUDGET,
   0.2,
   ({ source, characterNames }) => ({
     system: scriptBlueprintCharacterAuditSystem,
@@ -130,6 +135,7 @@ export const structureBlueprintRefreshSpec = scriptSpec<
   ScriptBlueprint
 >(
   'drama.script_blueprint_refresh@v1',
+  STRUCTURED_OUTPUT_BUDGET,
   0.2,
   ({ sharedContext, instruction }) => ({
     system: scriptBlueprintSystem,
@@ -144,6 +150,7 @@ export const structureBlueprintRefreshSpec = scriptSpec<
 
 export const structureOutlinesSpec = scriptSpec<StructureOutlinesInput, readonly EpisodeOutline[]>(
   'drama.script_outlines@v1',
+  STRUCTURED_OUTPUT_BUDGET,
   0.3,
   (input) => ({
     system: scriptOutlinesSystem,
@@ -161,6 +168,7 @@ export const structureOutlinesSpec = scriptSpec<StructureOutlinesInput, readonly
 
 export const structureEpisodeContentSpec = scriptSpec<StructureEpisodeContentInput, EpisodeDraft>(
   'drama.script_episode_content@v1',
+  LONG_STRUCTURED_OUTPUT_BUDGET,
   0.35,
   ({ sharedContext, outline, previousSummary, previousCliffhanger }) => ({
     system: scriptEpisodeContentSystem,
@@ -176,6 +184,7 @@ export const structureEpisodeContentSpec = scriptSpec<StructureEpisodeContentInp
 
 export const episodeRegenerateSpec = scriptSpec<EpisodeRegenerateInput, EpisodeDraft>(
   'drama.episode_regenerate@v1',
+  LONG_STRUCTURED_OUTPUT_BUDGET,
   0.7,
   ({ sharedContext, outline, instruction }) => ({
     system: episodeRegenerateSystem,
@@ -190,6 +199,7 @@ export const episodeRegenerateSpec = scriptSpec<EpisodeRegenerateInput, EpisodeD
 
 export const scriptPartFactsSpec = scriptSpec(
   'drama.script_part_facts@v1',
+  STRUCTURED_OUTPUT_BUDGET,
   0.2,
   (source: ScriptPromptSource) => ({
     system: scriptPartFactsSystem,
@@ -242,6 +252,7 @@ function parseLongOutlines(
 
 export const scriptLongOutlinesSpec = scriptSpec(
   'drama.script_long_outlines@v1',
+  STRUCTURED_OUTPUT_BUDGET,
   0.3,
   (input: StructureOutlinesInput & { readonly partCount: number }) => ({
     system: longScriptOutlinesSystem,
@@ -261,6 +272,7 @@ export const scriptLongOutlinesSpec = scriptSpec(
 
 export const formalEpisodeScriptSpec = scriptSpec<EpisodeScriptGenerationPlan, string>(
   'drama.episode_script_generate@v1',
+  LONG_STRUCTURED_OUTPUT_BUDGET,
   0.65,
   (input) => ({
     system: formalEpisodeScriptSystem,

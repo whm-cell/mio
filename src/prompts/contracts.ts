@@ -27,6 +27,7 @@ export type ParseResult<T> =
 export interface StructuredPromptSpec<TInput, TOutput> {
   readonly templateVersion: string;
   readonly minOutputTokens?: number;
+  readonly maxOutputTokens: number;
   readonly temperature?: number;
   readonly buildInput: (input: TInput) => PromptInput;
   readonly parseAndValidate: (rawText: string, input: TInput) => ParseResult<TOutput>;

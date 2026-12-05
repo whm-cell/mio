@@ -678,6 +678,7 @@ it.each([
     modelId: 'prompt-test-model',
     protocol: scenario.anthropic ? ('anthropic-messages' as const) : ('openai-chat' as const),
     capabilityVersion: 'onelink-text-v1',
+    maxOutputTokens: 1024,
     apiKey: 'synthetic-key',
     inputModalities: scenario.imageModality
       ? (['text', 'image'] as ('text' | 'image')[])

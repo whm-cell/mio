@@ -139,7 +139,7 @@ async function dialogueSnapshot(
   project: ProjectRow,
   source: DraftSnapshot,
   userText?: string,
-) {
+): Promise<ConversationProjectSnapshot> {
   const { ownerId, id, visualStyle } = project;
   const turns = readDialogueTurn(userText ?? '', source.dialogueSettings);
   const requested = turns.existing.scope;
@@ -161,23 +161,19 @@ async function dialogueSnapshot(
   const hasDraft = raw !== null || outlines.length > 0;
   const turn = hasDraft ? turns.existing : turns.initial;
   const base = snapshot(project, blueprint, outlines, subjects.rows, style, source, turn);
-  const context = (value: ConversationProjectSnapshot) => ({
-    snapshot: value,
-    ...(turn.scope.kind !== 'discussion' && { scriptWriting: true as const }),
-  });
-  if (!hasDraft || !projectContextFits(base)) return context(base);
+  if (!hasDraft || !projectContextFits(base)) return base;
   const draft =
     raw ?? (outlines.every(({ text }) => text !== null) ? episodeDraft(outlines) : null);
   if (draft !== null) {
     const complete = withDraft(base, '当前有效剧本', draft);
-    if (projectContextFits(complete)) return context(complete);
+    if (projectContextFits(complete)) return complete;
   }
-  if (userText === undefined) return context(base);
+  if (userText === undefined) return base;
 
   const { scope } = turn;
   if (scope.kind === 'discussion') {
     const summary = withDraft(base, '当前有效剧本', '正文超出会话可用空间，本轮提供大纲。');
-    return context(projectContextFits(summary) ? summary : base);
+    return projectContextFits(summary) ? summary : base;
   }
   let scopedDraft = draft;
   if (scopedDraft === null) {
@@ -195,10 +191,10 @@ async function dialogueSnapshot(
       const excerpt = dialogueExcerpt(scopedDraft, selectedScope);
       if (excerpt === null) continue;
       const focused = withDraft(base, '当前有效剧本选段', excerpt);
-      if (projectContextFits(focused)) return context(focused);
+      if (projectContextFits(focused)) return focused;
       if (scope.kind === 'append') {
         const ending = fitEnding(base, excerpt);
-        if (ending !== undefined) return context(ending);
+        if (ending !== undefined) return ending;
       }
     }
   }
@@ -262,7 +258,7 @@ export class DramaDialogue {
       return {
         ownerId,
         conversationId,
-        ...(await dialogueSnapshot(this.workspace, client, project, linked, userText)),
+        snapshot: await dialogueSnapshot(this.workspace, client, project, linked, userText),
       };
     }, signal);
   };
@@ -282,13 +278,13 @@ export class DramaDialogue {
       if (workspace.conversationId !== null)
         return { conversationId: workspace.conversationId, purpose: 'drama-script' as const };
       editable(workspace);
-      const context = await dialogueSnapshot(this.workspace, client, project, workspace);
+      const snapshot = await dialogueSnapshot(this.workspace, client, project, workspace);
       // Reuse the conversation boundary's serializer and exact 64 KiB check.
       await loadConversationProjectContext(
         async () => ({
           ownerId: actor.userId,
           conversationId: projectId,
-          snapshot: context.snapshot,
+          snapshot,
         }),
         { ownerId: actor.userId, conversationId: projectId, signal: new AbortController().signal },
       );

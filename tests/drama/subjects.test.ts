@@ -20,6 +20,7 @@ import {
   promptMessages,
   scriptBlueprint,
 } from './script-plan-fixture.ts';
+import { makeChatRouteFixture } from '../providers/fixtures/onelink-routes-fixture.ts';
 import { protocolResponse } from '../onelink/fixture.ts';
 
 let f: Awaited<ReturnType<typeof dramaFixture>>;
@@ -546,6 +547,42 @@ it('rejects invalid prop/model outputs once, deterministic chunks before dispatc
     held.mockRestore();
   }
 });
+
+it.each([
+  [1_048_576, 393_216],
+  [204_800, 131_072],
+])(
+  'admits subject extraction and audit with task budgets in a %i-token window',
+  async (contextWindow, maxOutputTokens) => {
+    const p = await project();
+    const e = await episode(p.id, 1);
+    const route = makeChatRouteFixture('subject-budget-' + contextWindow, 'deepseek', {
+      contextWindow,
+      maxOutputTokens,
+    });
+    const { modelRef } = await f.chat(f.owner.userId, undefined, route);
+    const before = f.modelRequests.length;
+    f.respond(
+      JSON.stringify({
+        subjects: [{ ...proved(extracted(), e.text), displayPrompt: expandedCharacter }],
+      }),
+    );
+    emptyAudits(1);
+    const completed = await extractEpisodes(p.id, [e.id], modelRef);
+    expect(completed).toMatchObject({ state: 'succeeded', errorCode: null });
+    const { rows } = await f.pool.query('SELECT input, snapshot FROM mio_drama_tasks WHERE id=$1', [
+      completed.id,
+    ]);
+    expect(rows[0]!.input.chunks).toHaveLength(1);
+    expect(rows[0]!.snapshot).toMatchObject({ contextWindow, maxOutputTokens });
+    const posts = f.modelRequests.slice(before).map(({ body }) => body);
+    expect(posts.map((body) => body.max_tokens)).toEqual([16_384, 16_384]);
+    for (const body of posts) {
+      expect(body.thinking).toEqual({ type: 'disabled' });
+      expect(body).not.toHaveProperty('reasoning_effort');
+    }
+  },
+);
 
 it('extracts only the scene description from a selected linked script and preserves editor fields', async () => {
   const p = await project();

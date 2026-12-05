@@ -2,7 +2,7 @@ import { createId } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { AccountCredentialSnapshot, ProviderPrincipal } from '../providers/contracts.ts';
 import type { PoolClient } from 'pg';
-import { estimateTokens } from '../prompts/budget.ts';
+import { estimateTokens, remainingPromptTokens } from '../prompts/budget.ts';
 import { DramaError } from './contracts.ts';
 import { checkRevision } from './database.ts';
 import type { EpisodeRow } from './contracts.ts';
@@ -378,19 +378,20 @@ function planSubject(
   snapshot: FrozenChat,
   field?: 'description',
 ): readonly SubjectPromptInput[] {
-  if (snapshot.contextWindow === undefined)
+  const { contextWindow, maxOutputTokens } = snapshot;
+  if (contextWindow === undefined)
     throw new DramaError(HTTP_STATUS.CONFLICT, 'MODEL_CONTEXT_WINDOW_REQUIRED');
   const spec = subjectSpec(action, field, input.roster !== undefined);
   const built = spec.buildInput({ ...input, text: '' });
-  const fixed =
-    estimateTokens(built.system) +
-    estimateTokens(built.sharedContext ?? '') +
-    (snapshot.maxOutputTokens ?? 1024) * 2 +
-    1024;
+  const remaining = remainingPromptTokens(
+    { contextWindow, maxOutputTokens },
+    built,
+    spec.maxOutputTokens,
+    Boolean(spec.repair),
+  );
   return splitPromptText(
     input.text,
-    (text) =>
-      fixed + estimateTokens(spec.buildInput({ ...input, text }).prompt) <= snapshot.contextWindow!,
+    (text) => estimateTokens(spec.buildInput({ ...input, text }).prompt) <= remaining,
   ).map((text) => ({ ...input, text }));
 }
 

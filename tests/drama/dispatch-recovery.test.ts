@@ -477,12 +477,48 @@ async function insertTask(
       JSON.stringify(input),
       output === null ? null : JSON.stringify(output),
       JSON.stringify(
-        action === 'script_confirm' ? { contextWindow: 32768, maxOutputTokens: 2048 } : {},
+        action === 'script_confirm' ||
+          action === 'subject_extract' ||
+          action === 'storyboard_generate'
+          ? { contextWindow: 32768, maxOutputTokens: 2048 }
+          : {},
       ),
     ],
   );
   return id;
 }
+
+it('settles a corrupt pending frozen chat binding before credentials or runtime are opened', async () => {
+  const s = await scene();
+  const id = await insertTask(s, 'subject_extract', { chunks: [{}] });
+  expect(
+    (
+      await f.pool.query(
+        "UPDATE mio_drama_tasks SET snapshot=snapshot-'maxOutputTokens' WHERE id=$1 AND state='pending'",
+        [id],
+      )
+    ).rowCount,
+  ).toBe(1);
+  const executeStructuredPrompt = vi.fn();
+  const openAccountSnapshot = vi.fn();
+  const runner = new DramaTaskRunner(
+    f.dramaStore.tasks,
+    { executeStructuredPrompt } as unknown as PromptRuntime,
+    { selectChat: vi.fn(), resolveChat: vi.fn(), snapshotAccount: vi.fn(), openAccountSnapshot },
+    f.dramaStore.subjectTasks,
+    f.dramaStore.storyboardTasks,
+  );
+  const first = f.modelRequests.length;
+  await dispatchLLM.call(runner);
+  expect(await task(s, id)).toMatchObject({
+    state: 'failed',
+    errorCode: 'BINDING_REQUIRED',
+    observations: [],
+  });
+  expect(openAccountSnapshot).not.toHaveBeenCalled();
+  expect(executeStructuredPrompt).not.toHaveBeenCalled();
+  expect(f.modelRequests).toHaveLength(first);
+});
 
 it.each([
   [

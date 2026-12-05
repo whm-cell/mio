@@ -1,4 +1,5 @@
 import { extractStrictJson } from '../prompts/contracts.ts';
+import { LONG_STRUCTURED_OUTPUT_BUDGET, STRUCTURED_OUTPUT_BUDGET } from '../prompts/budget.ts';
 import type { ParseResult, PromptInput, StructuredPromptSpec } from '../prompts/contracts.ts';
 import { formatDataBlock } from '../prompts/envelope.ts';
 import {
@@ -104,6 +105,7 @@ export function storyboardGenerateSpec(
   return withRepair({
     templateVersion: 'drama.storyboard_generate@v1',
     minOutputTokens: 512,
+    maxOutputTokens: LONG_STRUCTURED_OUTPUT_BUDGET,
     temperature: 0.3,
     buildInput(input) {
       const refs = subjectTable(input.subjects);
@@ -446,6 +448,7 @@ export function storyboardReworkSpec(
   return withRepair({
     templateVersion: 'drama.storyboard_rework@v1',
     minOutputTokens: 256,
+    maxOutputTokens: STRUCTURED_OUTPUT_BUDGET,
     temperature: 0.2,
     buildInput: reworkInput,
     parseAndValidate: (raw, input) =>

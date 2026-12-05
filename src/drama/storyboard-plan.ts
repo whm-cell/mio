@@ -1,6 +1,6 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { estimateTokens } from '../prompts/budget.ts';
-import type { PromptInput } from '../prompts/contracts.ts';
+import { estimateTokens, remainingPromptTokens } from '../prompts/budget.ts';
+import type { PromptInput, StructuredPromptSpec } from '../prompts/contracts.ts';
 import { DramaError } from './contracts.ts';
 import { splitPromptText } from './prompt-plan.ts';
 import type { FrozenChat } from './script-contracts.ts';
@@ -13,19 +13,21 @@ import type {
 
 type PromptBudgetSnapshot = Pick<FrozenChat, 'contextWindow' | 'maxOutputTokens'>;
 
-export function promptBudget(snapshot: PromptBudgetSnapshot): (input: PromptInput) => boolean {
-  const window = snapshot.contextWindow;
-  if (window === undefined) {
+export function promptBudget<TInput, TOutput>(
+  snapshot: PromptBudgetSnapshot,
+  spec: Pick<StructuredPromptSpec<TInput, TOutput>, 'maxOutputTokens' | 'repair'>,
+): (input: PromptInput) => boolean {
+  const { contextWindow, maxOutputTokens } = snapshot;
+  if (contextWindow === undefined)
     throw new DramaError(HTTP_STATUS.CONFLICT, 'MODEL_CONTEXT_WINDOW_REQUIRED');
-  }
-  // Reserve the selected route's output plus the original output and diagnostics for its repair.
-  const reserve = (snapshot.maxOutputTokens ?? 1024) * 2 + 1024;
   return (input) =>
-    reserve +
-      estimateTokens(input.system) +
-      estimateTokens(input.sharedContext ?? '') +
-      estimateTokens(input.prompt) <=
-    window;
+    estimateTokens(input.prompt) <=
+    remainingPromptTokens(
+      { contextWindow, maxOutputTokens },
+      input,
+      spec.maxOutputTokens,
+      Boolean(spec.repair),
+    );
 }
 
 export function planStoryboardGeneration(
@@ -33,7 +35,7 @@ export function planStoryboardGeneration(
   snapshot: PromptBudgetSnapshot,
 ): readonly string[] {
   const spec = storyboardGenerateSpec();
-  const fits = promptBudget(snapshot);
+  const fits = promptBudget(snapshot, spec);
   if (fits(spec.buildInput(input))) return [input.text];
   return splitPromptText(input.text, (text) =>
     fits(spec.buildInput({ ...input, text, partial: true })),
@@ -45,7 +47,7 @@ export function planStoryboardRework(
   snapshot: PromptBudgetSnapshot,
 ): readonly number[] {
   const spec = storyboardReworkSpec();
-  const fits = promptBudget(snapshot);
+  const fits = promptBudget(snapshot, spec);
   if (fits(spec.buildInput({ ...input, partial: false }))) return [input.shots.length];
   const ends: number[] = [];
   function split(start: number, end: number): void {

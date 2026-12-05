@@ -19,6 +19,7 @@ import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persis
 import { normalizeSessionTitle } from '@deepseek-ai/dsh-session-title';
 import { PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { conversationTurnOutputBudget } from '../conversations/compaction.ts';
 import type { ConversationConfig } from '../conversations/config.ts';
 import {
   ConversationError,
@@ -57,7 +58,11 @@ import { OBSERVATION_UNAVAILABLE, onelinkRoute, registerOneLink } from './onelin
 import { authorizeConversationAudioTools, authorizeConversationImageTools } from './policy.ts';
 import { conversationImageAssetId } from './vision.ts';
 import { registerVisionTool } from './vision-tool.ts';
-import type { ChatRuntimeSnapshot, ChatSelection } from '../providers/contracts.ts';
+import type {
+  ChatReasoningEffort,
+  ChatRuntimeSnapshot,
+  ChatSelection,
+} from '../providers/contracts.ts';
 
 const MAX_TURN_STEPS = 8;
 interface ActiveRequest {
@@ -150,15 +155,18 @@ export function createDshConversationEngine(
     ...(config.model ? { model: config.model } : {}),
     maxTokens: 1024,
   };
-  const selectedOptions = (selection?: ChatSelection | ChatRuntimeSnapshot) =>
+  const selectedOptions = (
+    selection?: ChatSelection | ChatRuntimeSnapshot,
+    reasoningEffort?: ChatReasoningEffort,
+  ) =>
     selection
       ? {
           provider: onelinkRoute(selection),
           model: selection.modelId,
           maxTokens:
-            'maxOutputTokens' in selection && selection.maxOutputTokens !== undefined
-              ? selection.maxOutputTokens
-              : 1024,
+            'maxOutputTokens' in selection
+              ? conversationTurnOutputBudget(selection, reasoningEffort)
+              : options.maxTokens,
         }
       : options;
 
@@ -507,7 +515,7 @@ export function createDshConversationEngine(
       )
         return Promise.reject(new Error('MIO_BINDING_REQUIRED'));
       const releases = new Map<AbortSignal, () => void>();
-      const runOptions = selectedOptions(binding?.snapshot);
+      const runOptions = selectedOptions(binding?.snapshot, binding?.reasoningEffort);
       const reasoningEffort =
         binding?.reasoningEffort === undefined
           ? undefined
@@ -518,8 +526,6 @@ export function createDshConversationEngine(
       const observedBinding = binding
         ? {
             ...binding,
-            ...(turnContext?.purpose === 'drama-script' &&
-              turnContext.scriptWriting && { scriptWriting: true as const }),
             offloadableImages: () => oldImageCount(),
             observe: async (observation: Parameters<typeof binding.observe>[0]) => {
               try {

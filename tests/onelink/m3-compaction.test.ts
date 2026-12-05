@@ -53,6 +53,7 @@ function snapshot(
     modelId: 'fixture-model',
     protocol,
     capabilityVersion: 'fixture-v1',
+    maxOutputTokens: 1024,
     apiKey: secret,
     ...(contextWindow === null ? {} : { contextWindow }),
   });
@@ -421,6 +422,59 @@ it('prunes only historical large tool results before using one drama summary and
     ),
   ).toBe(true);
 });
+
+it.each([
+  [1_048_576, 393_216],
+  [204_800, 131_072],
+])(
+  'uses the turn budget for pressure and a 1024-token summary within %i tokens',
+  async (contextWindow, maxOutputTokens) => {
+    const fixture = await setup({ contextWindow });
+    const route: ChatRuntimeSnapshot = {
+      ...fixture.route,
+      vendor: 'deepseek',
+      maxOutputTokens,
+      reasoning: { supported: true, efforts: ['high'] },
+    };
+    expect(await fixture.run('world', world, route)).toBe('completed');
+    const meter = fixture.ctx.get('tokenMeter')!;
+    const measure = meter.measure.bind(meter);
+    // Keep the native nodes for compaction and set measured pressure around the 80% boundary.
+    let totalTokens = Math.floor(contextWindow * 0.75);
+    const pressure = vi.spyOn(meter, 'measure').mockImplementation((...args) => ({
+      ...measure(...args),
+      totalTokens,
+    }));
+    try {
+      fixture.respond((call) =>
+        fixture.answer(call, call.options.purpose === 'compaction' ? summary : '继续'),
+      );
+      expect(await fixture.run('below', '接续港口场景', route)).toBe('completed');
+      expect(fixture.calls.map(({ options }) => options.purpose)).toEqual([undefined, undefined]);
+      expect(fixture.calls[1]!.body).toMatchObject({
+        max_tokens: 16_384,
+        thinking: { type: 'disabled' },
+      });
+
+      totalTokens = Math.floor(contextWindow * 0.82);
+      expect(await fixture.run('above', '收束调查线', route, 'high')).toBe('completed');
+      const [auxiliary, reply] = fixture.calls.slice(2);
+      expect(fixture.calls).toHaveLength(4);
+      expect(auxiliary?.options.purpose).toBe('compaction');
+      expect(auxiliary?.body).toMatchObject({ max_tokens: 1024, thinking: { type: 'disabled' } });
+      expect(auxiliary?.body).not.toHaveProperty('reasoning_effort');
+      expect(reply?.options.purpose).toBeUndefined();
+      expect(reply?.body).toMatchObject({
+        max_tokens: 32_768,
+        thinking: { type: 'enabled' },
+        reasoning_effort: 'high',
+      });
+      expect(reply?.wire).toContain(summary);
+    } finally {
+      pressure.mockRestore();
+    }
+  },
+);
 
 it('preserves authorized edit inputs and masks when the model summary omits them', async () => {
   const fixture = await setup({ images: true });

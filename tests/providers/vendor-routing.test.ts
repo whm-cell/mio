@@ -27,6 +27,7 @@ import { checkProviderSchema, providerSchemaSQL } from '../../src/providers/sche
 import { createProviderService } from '../../src/providers/service.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
 import { protocolResponse } from '../onelink/fixture.ts';
+import { providerSqlFixture } from './fixtures/provider-sql-fixture.ts';
 import { authDatabase } from '../support/auth-database.ts';
 import { legacyProviderAdaptationTablesSQL } from './fixtures/provider-legacy-schema.ts';
 import { kernelRuntime, ScriptedModel } from '../support/kernel-runtime.ts';
@@ -38,6 +39,29 @@ import {
 } from './fixtures/onelink-routes-fixture.ts';
 
 afterEach(() => vi.unstubAllGlobals());
+
+it('loads large declared chat capabilities while isolating one corrupt route from the catalog', async () => {
+  const [valid, damaged] = ['wide-chat', 'damaged-chat'] as const;
+  const f = await providerSqlFixture([valid, damaged]);
+  const full = { contextWindow: 1_048_576, maxOutputTokens: 393_216 };
+  await f.store.importRoutes([{ ...f.route(valid), capabilityMetadata: full }]);
+  await f.pool.query(
+    "UPDATE mio_provider_model_routes SET capability_metadata=$2::jsonb WHERE raw_model_id=$1 AND operation='chat'",
+    [damaged, JSON.stringify({ ...full, contextWindow: 384_000 })],
+  );
+
+  const { items } = await f.service.catalog(f.actor, 'chat');
+  const good = items.find(({ modelId }) => modelId === valid)!;
+  const bad = items.find(({ modelId }) => modelId === damaged)!;
+  expect(items).toHaveLength(2);
+  expect(good).toMatchObject({ runnable: true, adaptation: { metadata: full } });
+  expect(bad).toMatchObject({ runnable: false, unavailableReason: 'ADAPTER_PENDING' });
+  const selection = await f.service.selectChat(f.actor, good.modelRef);
+  expect(await f.service.resolveChat(f.actor, selection)).toMatchObject(full);
+  await expect(f.service.selectChat(f.actor, bad.modelRef)).rejects.toMatchObject({
+    code: 'ADAPTER_PENDING',
+  });
+});
 
 function encodeSampleJpeg(): Uint8Array {
   const encoded = spawnSync(

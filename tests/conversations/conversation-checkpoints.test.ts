@@ -42,6 +42,7 @@ const snapshot = {
   modelId: 'fixture-model',
   protocol: 'openai-chat',
   capabilityVersion: 'onelink-text-v1',
+  maxOutputTokens: 1024,
   apiKey: 'synthetic-private-key',
 } as const;
 

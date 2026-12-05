@@ -15,6 +15,7 @@ import {
   storyboardShotRow,
   storyboardWorkbook,
 } from './import-formats-fixture.ts';
+import { makeChatRouteFixture } from '../providers/fixtures/onelink-routes-fixture.ts';
 import { protocolResponse } from '../onelink/fixture.ts';
 import { dramaFixture } from './fixture.ts';
 
@@ -169,6 +170,53 @@ async function createBoard(
   expect(await task(projectId, pending.id)).toMatchObject({ state: 'succeeded' });
   return board(episodeId);
 }
+
+it.each([
+  [1_048_576, 393_216],
+  [204_800, 131_072],
+])(
+  'admits generation and rework with their own budgets in a %i-token window',
+  async (contextWindow, maxOutputTokens) => {
+    const route = makeChatRouteFixture('storyboard-budget-' + contextWindow, 'deepseek', {
+      contextWindow,
+      maxOutputTokens,
+    });
+    const selected = await f.chat(f.owner.userId, undefined, route);
+    const { projectId, episode } = await projectEpisode();
+    const firstPost = f.modelRequests.length;
+    f.respond(generated(modelShot()));
+    const generation = await json<StoryboardTaskRow>(
+      await callTask(episode.id, 'generations', {
+        requestId: randomUUID(),
+        modelRef: selected.modelRef,
+      }),
+      202,
+    );
+    expect(await task(projectId, generation.id)).toMatchObject({
+      state: 'succeeded',
+      errorCode: null,
+    });
+    const current = await board(episode.id);
+    f.respond(rework({ mode: 'execute', changes: [{ ref: 'S01', changes: { framing: '特写' } }] }));
+    const edit = await admittedRework(
+      await callTask(episode.id, 'rework', {
+        requestId: randomUUID(),
+        modelRef: selected.modelRef,
+        baseSetRevision: current.set.revision,
+        mode: 'execute',
+        targetShotIds: [current.shots[0]!.id],
+        instruction: '只将第1镜改为特写',
+      }),
+    );
+    expect(await task(projectId, edit.id)).toMatchObject({ state: 'succeeded', errorCode: null });
+    const posts = f.modelRequests.slice(firstPost).map(({ body }) => body);
+    expect(posts.map((body) => body.max_tokens)).toEqual([32_768, 16_384]);
+    for (const body of posts) {
+      expect(body.thinking).toEqual({ type: 'disabled' });
+      expect(body).not.toHaveProperty('reasoning_effort');
+    }
+  },
+);
 
 it('runs generation and rework through the real routes, restores subject refs and saves a new generation version', async () => {
   const { projectId, episode } = await projectEpisode(
@@ -710,10 +758,19 @@ it('fills imported workbook prompts by explicit row key while retaining the set,
       },
     ]),
   );
+  const { modelRef: wideModel } = await f.chat(
+    f.owner.userId,
+    undefined,
+    makeChatRouteFixture('workbook-budget-chat', 'deepseek', {
+      contextWindow: 204_800,
+      maxOutputTokens: 131_072,
+    }),
+  );
   const input = {
     requestId: randomUUID(),
     baseSetRevision: before.set.revision,
     source: 'workbook',
+    modelRef: wideModel,
   };
   const pending = await json<StoryboardTaskRow>(
     await callTask(episodeId, 'generations', input),
@@ -739,7 +796,9 @@ it('fills imported workbook prompts by explicit row key while retaining the set,
     imagePrompt: 'Freeze the extinguished hearth.',
   });
   expect(await board(other!.episodeId)).toEqual(otherBefore);
-  const prompt = JSON.stringify(f.modelRequests[requests]!.body);
+  const wire = f.modelRequests[requests]!.body;
+  expect(wire).toMatchObject({ max_tokens: 16_384, thinking: { type: 'disabled' } });
+  const prompt = JSON.stringify(wire);
   expect(prompt).toContain('01.北窗:8');
   expect(prompt).toContain('动作描述');
   expect(prompt).not.toContain(actor.id);

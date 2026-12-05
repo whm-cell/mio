@@ -32,6 +32,7 @@ const snapshot = (anthropic: boolean) => ({
   modelId: 'fixture-model',
   protocol: anthropic ? ('anthropic-messages' as const) : ('openai-chat' as const),
   capabilityVersion: 'fixture',
+  maxOutputTokens: 1024,
   apiKey: 'synthetic-key',
   inputModalities: ['text', 'image'] as ('text' | 'image')[],
   imageBudget: { ...DEFAULT_CHAT_IMAGE_BUDGET, maxRequestImages: 1 },

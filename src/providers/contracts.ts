@@ -357,7 +357,7 @@ export interface ChatRuntimeSnapshot extends ChatSelection, VerificationSnapshot
   readonly operation: 'chat';
   readonly profile: ChatProfile;
   readonly submitPath?: string;
-  readonly maxOutputTokens?: number;
+  readonly maxOutputTokens: number;
   readonly contextWindow?: number;
   readonly cacheRetention?: ChatCacheRetention;
   readonly reasoning?: ChatReasoningCapability;
@@ -366,10 +366,10 @@ export interface ChatRuntimeSnapshot extends ChatSelection, VerificationSnapshot
   readonly imageBudget?: ChatImageBudget;
   readonly apiKey: string;
 }
-/** One route-owned output budget, shared by stateless and conversation calls. */
-export function snapshotMaxTokens(snapshot: ChatRuntimeSnapshot): number {
-  const maxTokens = snapshot.maxOutputTokens ?? 1024;
-  if (!Number.isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > 65536)
+/** Also used at the FrozenChat JSONB boundary, whose values have no TypeScript guarantees. */
+export function snapshotMaxTokens(snapshot: Pick<ChatRuntimeSnapshot, 'maxOutputTokens'>): number {
+  const maxTokens = snapshot?.maxOutputTokens;
+  if (!Number.isSafeInteger(maxTokens) || maxTokens < 1)
     throw new ProviderError(
       HTTP_STATUS.BAD_REQUEST,
       'BINDING_REQUIRED',

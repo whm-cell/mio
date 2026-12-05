@@ -108,11 +108,11 @@ pnpm providers:route <--stdin | routes.json>
 
 基础视频路由 operation 为 `video.generate`，仅接受五个固定 driver（`volcengine-ark-videos`、`kling-videos`、`vidu-videos`、`veo-videos`、`happyhorse-videos`）、各 driver 固定 submit/query 路径和八个基础模式；路径、默认项与输出声明均不可配置任意字段。受控路由必须另有完整参数边界，只有平台已上架且路由启用、用户配置可用、驱动已装配时可提交。显式 `MIO_VIDEO_GENERATIONS_ENABLED=true` 且 A/B、生成域、COS 与供应商配置就绪时，方舟、Kling、Vidu 和 HappyHorse 可执行；Veo 的鉴权下载和内联产物尚未接入，保持 `ADAPTER_PENDING`。路由导入不创建用户成员或验证记录；仅在成功物化并登记资产后按本人凭据和声明版本写真实验证。`node scripts/service/import-legacy-video-routes.ts` 默认只预览当前成员中的精确旧型号，`--apply` 只新增缺失路线并保留来源摘要，不覆盖已有路线。取消和手动恢复入口尚未开放；单次提交、后台恢复和资产消费见[计算 HTTP](apis/compute.md#post-apiv1computevideos)。
 
-平台路由提供 chat、image、video 的实际操作分类。可选文本 `capabilityMetadata.contextWindow` 为正整数，`capabilityMetadata.maxOutputTokens` 为 `1..65536` 正整数（缺省按 1024 执行）。未知上下文/价格/工具/媒体能力不补值。来源明确是部署路由声明，不冒充供应商元数据。路由入口不创造成员、不接收任意外部主机 URL/Key/verified，不开放普通用户管理 API（平台管理员通过独立鉴权的[管理后台 HTTP](apis/admin.md)维护路由、修订回滚与模型策略）。每次实质路由更新递增 `declaration_version`、追加 `mio_provider_model_route_revisions` 快照并使旧版本验证回到 `unverified`，分类变化保留身份/偏好。
+平台路由提供 chat、image、video 的实际操作分类。可选的聊天路由字段 `capabilityMetadata.contextWindow` 与 `capabilityMetadata.maxOutputTokens` 都是正安全整数。两项均声明时，最大输出不得超过上下文窗口。管理员写入不合法声明时收到 `400 ROUTE_INVALID`。目录逐条解析路由，损坏的声明对应不可运行的条目。运行时解析缺省的 `maxOutputTokens` 时使用 1024 tokens。两个内置聊天路由模板在首次播种时省略最大输出字段，管理员可按型号填写。迁移保留已有聊天模板和路由的声明值。未知上下文/价格/工具/媒体能力不补值。来源明确是部署路由声明，不冒充供应商元数据。路由入口不创造成员、不接收任意外部主机 URL/Key/verified，不开放普通用户管理 API（平台管理员通过独立鉴权的[管理后台 HTTP](apis/admin.md)维护路由、修订回滚与模型策略）。每次实质路由更新递增 `declaration_version`、追加 `mio_provider_model_route_revisions` 快照并使旧版本验证回到 `unverified`，分类变化保留身份/偏好。
 
 文本路由可声明 `capabilityMetadata.cacheRetention`，值限于 `none`、`short`、`long`。该字段随 fresh 请求的路由快照冻结。`anthropic-messages` 缺省为 `short`，发送 `cache_control` 的 `ephemeral` 标记。`long` 在该标记上添加 `ttl: '1h'`，须确认目标支持并显式配置。`none` 省略标记。`openai-chat` 由上游自动处理前缀缓存，Mio 保持原请求形状，省略显式缓存字段与会话关联头。实际缓存读写以对应调用的供应商用量为准。[OneLink 集成](integrations/onelink.md#使用经验与适用条件)
 
-聊天路由通过 `capabilityMetadata.reasoning` 声明推理支持。`{supported: true, efforts: ['low', 'high']}` 开放已核对的档位，列表如有提供须非空、互异，值限 `low`、`medium`、`high`。`{supported: true}` 允许投影上游默认产生的实时思考。未声明或声明 `{supported: false}` 时，平台目录显示 `supported: false`。只有 `supported: true` 的路由可设 `capabilityMetadata.streamIdleTimeoutMs`，范围为 `1..120000` 的整数。省略时为 30 秒。创建会话时校验显式档位，接纳新消息时按当前路由重新校验并冻结能力和期限。推理能力以管理员路由声明为准，和目录成员、当前凭据、实际单次模型观测各自独立。[OneLink 集成](integrations/onelink.md#使用经验与适用条件)
+聊天路由通过 `capabilityMetadata.reasoning` 声明推理支持。`{supported: true, efforts: ['low', 'high']}` 开放已核对的档位，列表如有提供须非空、互异，值限 `low`、`medium`、`high`。`{supported: true}` 允许投影上游默认产生的实时思考。未声明或声明 `{supported: false}` 时，平台目录显示 `supported: false`。只有 `supported: true` 的路由可设 `capabilityMetadata.streamIdleTimeoutMs`，范围为 `1..120000` 的整数。省略时为 30 秒。创建会话时校验显式档位，接纳新消息时按当前路由重新校验并冻结能力和期限。推理能力以管理员路由声明为准，和目录成员、当前凭据、实际单次模型观测各自独立。最大输出能力随路由版本冻结，Mio 向 SDK 提交冻结能力与业务预算的较小值。[OneLink 集成](integrations/onelink.md#使用经验与适用条件)
 
 管理员隐藏或删除平台模型后，用户目录即时移除该型号，新提交拒绝并返回 `409 MODEL_HIDDEN`。已经受理的任务沿既有快照和任务身份处理。
 
@@ -160,7 +160,7 @@ selectChat 一致读取本人配置、平台目录、适配、偏好，不解密
 
 无会话结构化验证另用 `MIO_RUN_LIVE_PROMPT=yes node tests/prompts/prompts-live.ts <existing-owner-id> <new-evidence-file>`（例如将原件写入 `.runtime/prompt-live.jsonl`）。只有开关精确为 `yes` 才读取开发配置和本人已加密凭据；普通 `pnpm test` / `pnpm check` 保持离线。入口从常驻 `mio_dev` 通过 `selectChat` / `resolveChat` 读取该 owner 现有的启用 chat 默认，不创建或登录账号、不发现目录、不改写凭据或路由、不迁移。开发库未就绪，或缺配置、可用凭据、默认路由时，输出脱敏前置原因及 0 次上游 POST。
 
-该探针复用正式 runner/caller，省略 `reasoningEffort`，将请求输出预算限制为路由上限内的 128 tokens（支持推理的路由为 1024），首轮 `stop` 后由 Spec 故意触发唯一一次修复。Node `fetch` 和 SDK `undici` 共用的 dispatcher 在实际 dispatch 前计数，本次运行最多放行 2 次上游 POST；未知传输结果、截断或观测写入失败均不重发。新证据文件排他创建并逐条持久化，只保留路由版本、终态、token/`reasoningTokens` 和 POST 计数，不保存 Key、签名、原始提示词或响应。成功观测沿现有供应商验证记录保留；入口不启动 Agent、Session、DSH 会话 JSONL 持久化或工具。已尝试出站后沿原件核对，不能为补证盲目另开探针；脚本成功也不代表独立审查、人类接受或生产就绪。
+该探针复用正式 runner/caller，省略 `reasoningEffort`，将请求输出预算限制为路由上限内的 128 tokens（支持推理的路由为 1024），首轮 `stop` 后由 Spec 故意触发唯一一次修复。Node `fetch` 和 SDK `undici` 共用的 dispatcher 在实际 dispatch 前计数，本次运行最多放行 2 次上游 POST；未知传输结果、截断或观测写入失败均不重发。`ready.route.maxOutputTokens` 记录冻结的路由能力，`ready.probeOutputBudget` 记录交给 SDK 的单次探针上限。新证据文件排他创建并逐条持久化，只保留受控路由元数据、探针上限、终态、token/`reasoningTokens` 和 POST 计数，不保存 Key、签名、原始提示词或响应。成功观测沿现有供应商验证记录保留；入口不启动 Agent、Session、DSH 会话 JSONL 持久化或工具。已尝试出站后沿原件核对，不能为补证盲目另开探针；脚本成功也不代表独立审查、人类接受或生产就绪。
 
 ## 注销关闭栅栏
 

@@ -163,9 +163,11 @@ describe.each(profiles)('live entry through actual SDK transport (%s)', (profile
       upstreamPosts: 2,
       blockedPosts: 0,
     });
-    expect(bodies).toHaveLength(2);
+    expect(events.filter(({ event }) => event === 'ready')).toMatchObject([
+      { route: { maxOutputTokens: 393_216 }, probeOutputBudget: 1024 },
+    ]);
+    expect(bodies.map(({ max_tokens }) => max_tokens)).toEqual([1024, 1024]);
     for (const body of bodies) {
-      expect(body.max_tokens).toBe(1024);
       for (const key of [
         'tools',
         'tool_choice',

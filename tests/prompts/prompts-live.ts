@@ -12,6 +12,7 @@ import { ProviderError } from '../../src/providers/contracts.ts';
 import type { ChatRuntimeSnapshot } from '../../src/providers/contracts.ts';
 import { createProviderService } from '../../src/providers/service.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
+import { effectiveOutputBudget } from '../../src/prompts/budget.ts';
 import { extractStrictJson } from '../../src/prompts/contracts.ts';
 import type { StructuredPromptSpec } from '../../src/prompts/contracts.ts';
 import { createPromptRuntime } from '../../src/prompts/runner.ts';
@@ -164,13 +165,14 @@ export async function runLivePrompt(prepare: () => Promise<LivePromptSetup>, rec
       environment: 'mio_dev',
       evidence,
       templateVersion: probeSpec.templateVersion,
+      probeOutputBudget: effectiveOutputBudget(snapshot.maxOutputTokens, spec.maxOutputTokens),
       route: {
         modelId: snapshot.modelId,
         profile: snapshot.profile,
         credentialVersion: snapshot.credentialVersion,
         catalogVersion: snapshot.catalogVersion,
         adaptationVersion: snapshot.adaptationVersion,
-        maxOutputTokens: Math.min(snapshot.maxOutputTokens, spec.maxOutputTokens),
+        maxOutputTokens: snapshot.maxOutputTokens,
         reasoningSupported: snapshot.reasoning?.supported === true,
         reasoningEffort: 'omitted',
         streamIdleTimeoutMs: snapshot.streamIdleTimeoutMs,

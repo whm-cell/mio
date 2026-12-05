@@ -27,6 +27,7 @@ const ERROR_MESSAGES: Record<string, string> = {
   MODEL_ALREADY_EXISTS: 'Model ID already exists in platform catalog',
   MODEL_NOT_FOUND: 'Target model was not found in platform catalog',
   MODEL_HIDDEN: 'Target model is hidden from users',
+  MODEL_USAGE_UNSUPPORTED: 'Target model is not classified for this usage',
   ADAPTER_PENDING: 'Target model adapter is unavailable for this usage',
   MODEL_ROUTE_DISABLED: 'Target model route is disabled',
   MODEL_ROUTE_REQUIRED: 'Model requires at least one enabled route before becoming visible',

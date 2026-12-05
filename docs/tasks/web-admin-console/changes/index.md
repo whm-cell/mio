@@ -1,5 +1,6 @@
 # 轻量变更索引
 
-| ID                           | 类型    | 标题                         | 父 PRD 章节                                                         | 详情                                             |
-| ---------------------------- | ------- | ---------------------------- | ------------------------------------------------------------------- | ------------------------------------------------ |
-| admin-site-display-banner-qr | feature | 首页横幅与社群二维码站点展示 | 3.2 Unit 2：admin-global-settings（全局配置热生效与手机验证码策略） | [详情](./admin-site-display-banner-qr/change.md) |
+| ID                                 | 类型    | 标题                         | 父 PRD 章节                                                              | 详情                                                   |
+| ---------------------------------- | ------- | ---------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------ |
+| admin-five-platform-model-defaults | feature | 五类平台默认模型             | 3.1 Unit 1：web-admin-console（后台管理 API、模型策略与独立 Web 控制台） | [详情](./admin-five-platform-model-defaults/change.md) |
+| admin-site-display-banner-qr       | feature | 首页横幅与社群二维码站点展示 | 3.2 Unit 2：admin-global-settings（全局配置热生效与手机验证码策略）      | [详情](./admin-site-display-banner-qr/change.md)       |

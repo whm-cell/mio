@@ -166,11 +166,13 @@
 
 成功：200 `{summary,items,platformDefaults}`。以平台模型主表 `mio_provider_catalog_models` 为权威来源，合并探测命中标记、跨用户脱敏发现/实测统计、平台路由及可见状态，不暴露普通用户账号明细或私有凭据。每个模型的 `audioRoutes` 返回语音操作的 `operation`、`route`、`enabled`、`declarationVersion`、`verifiedUserCount` 和 `updatedAt`。`status` 筛选和路由汇总包含语音操作。实测人数按 raw ID 及操作聚合本人记录。chat、image、video 核对凭据与路由声明版本以及操作、驱动，语音还核对当前成功发现版本。
 
+操作为 `audio.tts` 的条目还返回布尔值 `runtimeAvailable`。已启用且通过语音合成运行时路由校验时为 `true`。平台默认语音候选还须满足 `policy.userVisible` 为 `true`。
+
 存在图片路由时，`imageRouteMeta.runtimeAvailable` 必为布尔值，路由已启用、可按运行时规则解析且满足异步执行要求时为 `true`。要求异步的路由须声明支持异步 `generate`。无图片路由时 `imageRouteMeta` 为 `null`。
 
 存在视频路由时，`videoRouteMeta.runtimeAvailable` 必为布尔值，表示该声明是否可解析且具备运行支持。模型上架状态与路由启停分别由 `policy.userVisible` 和 `videoRouteMeta.enabled` 表示。无视频路由时 `videoRouteMeta` 为 null。
 
-`platformDefaults` 固定按 chat、image、video 返回三项 `{usage,rawModelId,modelRef,displayLabel,updatedBy,updatedAt}`，不受列表筛选影响。未设置用途时除 `usage` 外均为 null。已设置时 `modelRef` 为平台模型的稳定引用，`displayLabel` 为当前可空展示名称，`updatedBy` 为写入管理员用户名，`updatedAt` 为 ISO 8601 时间。
+`platformDefaults` 固定按 chat、image、video、voice、music 返回五项 `{usage,rawModelId,modelRef,displayLabel,updatedBy,updatedAt}`，不受列表筛选影响。未设置用途时除 `usage` 外均为 null。已设置时 `modelRef` 为平台模型的稳定引用，`displayLabel` 为当前可空展示名称，`updatedBy` 为写入管理员用户名，`updatedAt` 为 ISO 8601 时间。音乐候选为平台目录中已归类为 `music` 的型号，允许隐藏且无路由。
 
 错误：400 `QUERY_INVALID`；其余见共同约定。
 
@@ -180,13 +182,13 @@
 
 身份：当前登录管理员，使用精确匹配允许列表的 Origin。读取 JSON 前执行单次会话鉴权。
 
-输入：仅 `{usage,rawModelId}`。用途为 `chat`、`image` 或 `video`。字符串为精确的目录型号，null 清除该用途。
+输入：仅 `{usage,rawModelId}`。用途为 `chat`、`image`、`video`、`voice` 或 `music`。字符串为精确的目录型号，null 清除该用途。
 
-成功：200 `{platformDefaults}`，与模型通览的三项结构相同。
+成功：200 `{platformDefaults}`，与模型通览的五项结构相同。chat、image、video、voice 要求型号上架及用途路由可运行，voice 对应 `audio.tts`。music 要求型号的目录分类为 `music`，允许保持隐藏且无路由。两个新增用途供后台查看和维护。
 
-错误：输入非法返回 400 `ADMIN_INPUT_INVALID`；型号不存在返回 404 `MODEL_NOT_FOUND`；型号未上架返回 409 `MODEL_HIDDEN`；路由缺失、适配未就绪或不受运行支持返回 409 `ADAPTER_PENDING`；路由停用返回 409 `MODEL_ROUTE_DISABLED`；chat 路由没有正安全整数 `contextWindow` 返回 409 `MODEL_CONTEXT_WINDOW_REQUIRED`。其余见共同约定。
+错误：输入非法返回 400 `ADMIN_INPUT_INVALID`；型号不存在返回 404 `MODEL_NOT_FOUND`；需要上架的型号未上架返回 409 `MODEL_HIDDEN`；路由缺失、适配未就绪或不受运行支持返回 409 `ADAPTER_PENDING`；路由停用返回 409 `MODEL_ROUTE_DISABLED`；chat 路由没有正安全整数 `contextWindow` 返回 409 `MODEL_CONTEXT_WINDOW_REQUIRED`；music 选择其他分类或未分类型号返回 409 `MODEL_USAGE_UNSUPPORTED`。其余见共同约定。
 
-副作用：设置在事务内锁定目录行与对应操作路由，核验资格后写入供应商域默认表及 `model.default.update` 审计。清除幂等删除并在同一事务记录 `model.default.clear`。
+副作用：设置在事务内锁定目录行，需要路由的用途再锁定对应操作路由。核验资格后写入供应商域默认表及 `model.default.update` 审计。清除幂等删除并在同一事务记录 `model.default.clear`。
 
 ## POST /api/v1/admin/models
 
@@ -208,7 +210,7 @@
 
 成功：200 `{model}`。
 
-错误：目标不存在返回 404 `MODEL_NOT_FOUND`，请求上架但无启用路由返回 409 `MODEL_ROUTE_REQUIRED`，隐藏平台默认引用的型号返回 409 `PLATFORM_DEFAULT_IN_USE`，输入非法返回 400 `ADMIN_INPUT_INVALID`。
+错误：目标不存在返回 404 `MODEL_NOT_FOUND`，请求上架但无启用路由返回 409 `MODEL_ROUTE_REQUIRED`。隐藏需要上架的平台默认型号，或修改已设为音乐默认的型号的 `music` 分类，返回 409 `PLATFORM_DEFAULT_IN_USE`。输入非法返回 400 `ADMIN_INPUT_INVALID`。
 
 副作用：在目录行锁内校验上架资格，更新平台模型和可见状态，登记变更前后快照。
 

@@ -12,6 +12,11 @@
       "path": "docs/tasks/web-admin-console/design.md"
     },
     {
+      "identity": "docs/tasks/web-admin-console/changes/admin-five-platform-model-defaults/change.md",
+      "kind": "change",
+      "path": "docs/tasks/web-admin-console/changes/admin-five-platform-model-defaults/change.md"
+    },
+    {
       "identity": "docs/tasks/web-admin-console/changes/admin-site-display-banner-qr/change.md",
       "kind": "change",
       "path": "docs/tasks/web-admin-console/changes/admin-site-display-banner-qr/change.md"

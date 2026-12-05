@@ -2,6 +2,7 @@ import { accountClosureSchemaSQL } from '../account-deletion/domain-schema.ts';
 import type { Pool } from 'pg';
 import { audioSchemaSQL, checkAudioSchema } from '../audio/jobs/schema.ts';
 import { voiceSchemaSQL, checkVoiceSchema } from '../audio/voices/schema.ts';
+import { categories } from './contracts.ts';
 import {
   checkProviderOperations,
   providerOperationCheck,
@@ -14,6 +15,16 @@ import {
   providerModelKeysUpgradeSQL,
 } from './schema-migration.ts';
 export { providerReferencesSQL } from './schema-migration.ts';
+
+const platformDefaultUsageValues = categories.map((usage) => `'${usage}'`);
+const platformDefaultUsageCheck = `CHECK (usage IN (${platformDefaultUsageValues.join(',')}))`;
+const platformDefaultUsageDefinition = `CHECK ((usage = ANY (ARRAY[${platformDefaultUsageValues.map((value) => `${value}::text`).join(', ')}])))`;
+const currentPlatformDefaultUsageSQL = `
+  SELECT 1 FROM pg_constraint
+  WHERE conrelid='mio_provider_platform_defaults'::regclass
+    AND contype='c' AND convalidated AND conenforced
+    AND conname='mio_provider_platform_defaults_usage_check'
+    AND pg_get_constraintdef(oid)=$usage_definition$${platformDefaultUsageDefinition}$usage_definition$`;
 
 /** Explicit migration only. Startup runs the read-only check below. */
 export const providerSchemaSQL = `
@@ -336,7 +347,7 @@ CREATE TABLE IF NOT EXISTS mio_provider_catalog_models (
 );
 CREATE TABLE IF NOT EXISTS mio_provider_platform_defaults (
   provider_type text NOT NULL DEFAULT 'onelink' CHECK (provider_type = 'onelink'),
-  usage text NOT NULL CHECK (usage IN ('chat','image','video')),
+  usage text NOT NULL CONSTRAINT mio_provider_platform_defaults_usage_check ${platformDefaultUsageCheck},
   raw_model_id text COLLATE "C" NOT NULL,
   updated_by text,
   updated_at timestamptz NOT NULL DEFAULT now(),
@@ -345,6 +356,13 @@ CREATE TABLE IF NOT EXISTS mio_provider_platform_defaults (
     FOREIGN KEY (provider_type, raw_model_id)
     REFERENCES mio_provider_catalog_models(provider_type, raw_model_id) ON DELETE RESTRICT
 );
+DO $$ BEGIN
+  IF NOT EXISTS (${currentPlatformDefaultUsageSQL}) THEN
+    ALTER TABLE mio_provider_platform_defaults
+      DROP CONSTRAINT IF EXISTS mio_provider_platform_defaults_usage_check,
+      ADD CONSTRAINT mio_provider_platform_defaults_usage_check ${platformDefaultUsageCheck};
+  END IF;
+END $$;
 CREATE TABLE IF NOT EXISTS mio_provider_model_route_revisions (
   id uuid PRIMARY KEY,
   provider_type text NOT NULL DEFAULT 'onelink'
@@ -581,8 +599,8 @@ export async function checkProviderSchema(pool: Pick<Pool, 'query'>): Promise<vo
     )
       throw new Error(`PROVIDER_SCHEMA: primary key required on ${table}`);
   }
-  const defaultsForeignKey = await pool.query(`
-    SELECT 1 FROM pg_constraint c
+  const defaults = await pool.query<{ catalog_fk: boolean; usage_check: boolean }>(`
+    SELECT EXISTS (SELECT 1 FROM pg_constraint c
     WHERE c.contype='f' AND c.convalidated AND c.conenforced AND c.confdeltype='r'
       AND c.conrelid='mio_provider_platform_defaults'::regclass
       AND c.confrelid='mio_provider_catalog_models'::regclass
@@ -591,9 +609,13 @@ export async function checkProviderSchema(pool: Pick<Pool, 'query'>): Promise<vo
         = ARRAY['provider_type','raw_model_id']
       AND ARRAY(SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY k(num,position)
         JOIN pg_attribute a ON a.attrelid=c.confrelid AND a.attnum=k.num ORDER BY k.position)
-        = ARRAY['provider_type','raw_model_id']`);
-  if (!defaultsForeignKey.rows.length)
+        = ARRAY['provider_type','raw_model_id']) AS catalog_fk,
+      EXISTS (${currentPlatformDefaultUsageSQL}) AS usage_check`);
+  const defaultConstraints = defaults.rows[0]!;
+  if (!defaultConstraints.catalog_fk)
     throw new Error('PROVIDER_SCHEMA: platform default catalog foreign key required');
+  if (!defaultConstraints.usage_check)
+    throw new Error('PROVIDER_SCHEMA: platform default usage constraint required');
   const keys = await pool.query<{ keys_valid: boolean; catalog_valid: boolean }>(
     providerModelKeysCheckSQL,
   );

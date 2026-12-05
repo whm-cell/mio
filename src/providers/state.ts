@@ -1,3 +1,4 @@
+import { modelDefaultUsages } from './contracts.ts';
 import type { CredentialEnvelope } from './credentials.ts';
 import type {
   Discovery,
@@ -60,6 +61,7 @@ export const providerStateSQL = (includeVerifications = true) => `SELECT c.*,
     WITH defaults AS MATERIALIZED (
       SELECT usage,raw_model_id FROM mio_provider_platform_defaults
       WHERE provider_type=platform.provider_type
+        AND usage IN (${modelDefaultUsages.map((usage) => `'${usage}'`).join(',')})
     ), catalog AS MATERIALIZED (
       SELECT cat.* FROM mio_provider_catalog_models cat
       WHERE cat.provider_type=platform.provider_type AND (

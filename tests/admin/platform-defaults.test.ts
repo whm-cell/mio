@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { legacyVideoRouteEntries } from '../../scripts/service/legacy-video-routes.ts';
 import { createProviderService } from '../../src/providers/service.ts';
+import { makeAudioRouteFixture } from '../providers/fixtures/onelink-audio-route.ts';
 import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
 import { providerSqlFixture } from '../providers/fixtures/provider-sql-fixture.ts';
 
@@ -31,7 +32,15 @@ it('protects only the referenced operations and rolls back rejected publish, rol
   expect(catalog.items).toMatchObject([
     { rawModelId: id, imageRouteMeta: { enabled: true, runtimeAvailable: true } },
   ]);
-  expect(new Set(catalog.platformDefaults.map((item) => item.modelRef)).size).toBe(1);
+  const modelRef = catalog.platformDefaults[0]!.modelRef;
+  expect(modelRef).toMatch(/^onelink:model:/);
+  expect(catalog.platformDefaults.map((item) => item.modelRef)).toEqual([
+    modelRef,
+    modelRef,
+    modelRef,
+    null,
+    null,
+  ]);
   // A runnable update to a referenced route still succeeds.
   await expect(
     f.store.importRoutes([{ ...chat, sourceVersion: 'new-source' }]),
@@ -72,7 +81,13 @@ it('protects only the referenced operations and rolls back rejected publish, rol
   expect(afterDelete.items).toMatchObject([
     { rawModelId: id, imageRoute: null, imageRouteMeta: null },
   ]);
-  expect(afterDelete.platformDefaults.map((item) => item.rawModelId)).toEqual([id, null, id]);
+  expect(afterDelete.platformDefaults.map((item) => item.rawModelId)).toEqual([
+    id,
+    null,
+    id,
+    null,
+    null,
+  ]);
   await expect(
     f.adminService.updatePlatformDefault(f.principal, { usage: 'image', rawModelId: id }),
   ).rejects.toMatchObject({ status: 409, code: 'ADAPTER_PENDING' });
@@ -188,21 +203,27 @@ it('audits the row replaced by each concurrent setter of the same usage', async 
 });
 
 it.each([
-  ['hide', 'MODEL_HIDDEN'],
-  ['delete', 'MODEL_NOT_FOUND'],
-  ['disable', 'MODEL_ROUTE_DISABLED'],
-  ['remove', 'ADAPTER_PENDING'],
+  ['hide', 'MODEL_HIDDEN', 'chat'],
+  ['delete', 'MODEL_NOT_FOUND', 'chat'],
+  ['disable', 'MODEL_ROUTE_DISABLED', 'chat'],
+  ['remove', 'ADAPTER_PENDING', 'chat'],
+  ['disable TTS', 'MODEL_ROUTE_DISABLED', 'voice'],
+  ['reclassify music', 'MODEL_USAGE_UNSUPPORTED', 'music'],
 ] as const)(
   'serializes default writes with %s in both lock orders',
-  async (mutation, mutationError) => {
+  async (mutation, mutationError, usage) => {
     for (const setterFirst of [true, false]) {
       const id = 'rack';
       const f = await providerSqlFixture([id]);
       const chat = { ...f.route(id), capabilityMetadata: { contextWindow: 16384 } };
+      const tts = makeAudioRouteFixture(id);
       await f.store.importRoutes([
         chat,
         { ...findFixtureRoute('gpt-image-2', 'image.generate'), rawModelId: id },
+        ...(usage === 'voice' ? [tts] : []),
       ]);
+      if (usage === 'music')
+        await f.adminService.updateModel(f.principal, { rawModelId: id, category: 'music' });
       const locked = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
       const holder = f.peer(async (sql) => {
@@ -218,7 +239,7 @@ it.each([
       });
       const follower = f.peer();
       const set = (peer: typeof holder) =>
-        peer.adminService.updatePlatformDefault(f.principal, { usage: 'chat', rawModelId: id });
+        peer.adminService.updatePlatformDefault(f.principal, { usage, rawModelId: id });
       const mutate = (peer: typeof holder) => {
         switch (mutation) {
           case 'hide':
@@ -232,6 +253,13 @@ it.each([
             return peer.store.importRoutes([{ ...chat, enabled: false }]);
           case 'remove':
             return peer.store.deleteRoutes(id, cli, 'chat');
+          case 'disable TTS':
+            return peer.store.importRoutes([{ ...tts, enabled: false }]);
+          case 'reclassify music':
+            return peer.adminService.updateModel(f.principal, {
+              rawModelId: id,
+              category: null,
+            });
         }
       };
       const observed = (request: Promise<unknown>) =>
@@ -251,12 +279,37 @@ it.each([
       expect(await second).toMatchObject({
         code: setterFirst ? 'PLATFORM_DEFAULT_IN_USE' : mutationError,
       });
-      expect((await f.adminService.listModels({})).platformDefaults[0]!.rawModelId).toBe(
+      const { platformDefaults } = await f.adminService.listModels({});
+      expect(platformDefaults.find((item) => item.usage === usage)?.rawModelId).toBe(
         setterFirst ? id : null,
       );
     }
   },
 );
+
+it('preserves the discovered audio directories and keeps hidden music private after saving presets', async () => {
+  const voice = 'discovered-voice';
+  const music = 'discovered-hidden-music';
+  const f = await providerSqlFixture([voice, music]);
+  await f.store.importRoutes([
+    makeAudioRouteFixture(voice),
+    makeAudioRouteFixture(voice, 'audio.voices.list'),
+  ]);
+  await f.store.deleteRoutes(music, cli, 'chat');
+  await f.adminService.updateModel(f.principal, { rawModelId: music, category: 'music' });
+  const read = async () => ({
+    catalog: await f.service.catalog(f.actor),
+    voices: await f.service.listVoiceModels(f.actor),
+    synthesis: await f.service.listAudioModels(f.actor, 'tts'),
+  });
+  const before = await read();
+  expect(before.voices).toMatchObject([{ modelId: voice, voice: { generationAvailable: true } }]);
+  expect(before.synthesis).toMatchObject([{ modelId: voice }]);
+  expect(before.catalog.items.map(({ modelId }) => modelId)).not.toContain(music);
+  await f.adminService.updatePlatformDefault(f.principal, { usage: 'voice', rawModelId: voice });
+  await f.adminService.updatePlatformDefault(f.principal, { usage: 'music', rawModelId: music });
+  expect(await read()).toEqual(before);
+});
 
 it('cannot delete a default route created after a catalog lock miss', async () => {
   const id = 'new-during-delete';

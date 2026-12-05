@@ -1,14 +1,16 @@
+import { resolveAudioRoute } from './onelink/audio.ts';
 import { videoCapabilityModes, videoRouteRuntimeAvailable } from './onelink/video-route.ts';
-import { categories, isPlatformDefaultUsage } from './contracts.ts';
+import { categories, isModelDefaultUsage } from './contracts.ts';
 import type {
   Category,
+  ModelDefaultUsage,
   ModelDefaultView,
   ModelRecord,
   ModelPreference,
   PlatformCatalogModelRecord,
-  PlatformDefaultUsage,
   PlatformRouteRecord,
   ProviderOperation,
+  RoutedPlatformDefaultUsage,
   VerificationRecord,
 } from './contracts.ts';
 import type { ProviderCatalogState, ProviderRow, ProviderState } from './state.ts';
@@ -120,7 +122,7 @@ export function resolveEffectiveVideo(routes: readonly PlatformRouteRecord[], id
 export function resolveUsageRoute(
   routes: readonly PlatformRouteRecord[],
   id: string,
-  usage: PlatformDefaultUsage,
+  usage: ModelDefaultUsage,
 ) {
   if (usage === 'chat') return resolveEffectiveChat(routes, id);
   if (usage === 'image') return resolveEffectiveImage(routes, id);
@@ -143,13 +145,32 @@ export function platformRouteError(
   return null;
 }
 
-export function platformDefaultRouteError(route: PlatformRoute | undefined, videoRuntime: boolean) {
+function platformDefaultRouteError(route: PlatformRoute | undefined, videoRuntime: boolean) {
   return (
     platformRouteError(route, undefined, videoRuntime) ??
     (route?.operation === 'chat' && route.contextWindow === undefined
       ? 'MODEL_CONTEXT_WINDOW_REQUIRED'
       : null)
   );
+}
+
+/** The same route requirements apply when selecting a default and when editing its route. */
+export function platformDefaultDeclarationError(
+  route: PlatformRouteRecord | undefined,
+  usage: RoutedPlatformDefaultUsage,
+): string | null {
+  if (!route) return 'ADAPTER_PENDING';
+  if (!route.enabled) return 'MODEL_ROUTE_DISABLED';
+  if (usage === 'voice') return resolveAudioRoute(route, 'tts') ? null : 'ADAPTER_PENDING';
+
+  let resolved = resolveUsageRoute([route], route.raw_model_id, usage);
+  if (usage === 'chat' && !resolved && route.capability_metadata?.contextWindow !== undefined) {
+    // An invalid window has its own error if the rest of the route is valid.
+    const capabilityMetadata = { ...route.capability_metadata };
+    delete capabilityMetadata.contextWindow;
+    resolved = resolveChatRoute({ ...route, capability_metadata: capabilityMetadata });
+  }
+  return platformDefaultRouteError(resolved, true);
 }
 
 function videoReady(route: ResolvedVideoRoute, videoRuntime: boolean) {
@@ -238,7 +259,7 @@ export function resolveModelDefault(
     id === platformTarget?.raw_model_id
       ? platformModel
       : state.catalog_models.find((item) => item.raw_model_id === id);
-  const supported = isPlatformDefaultUsage(usage);
+  const supported = isModelDefaultUsage(usage);
   const key = supported
     ? model?.model_key
     : state.models.find((item) => item.raw_model_id === id)?.model_key;
@@ -393,7 +414,7 @@ export function catalogView(
     const route = routes.find(
       (item) =>
         item.enabled &&
-        isPlatformDefaultUsage(item.classification) &&
+        isModelDefaultUsage(item.classification) &&
         (!category || item.classification === category),
     );
     if (!route) continue;
@@ -411,7 +432,7 @@ export function catalogView(
       ),
     );
   }
-  if (!category || !isPlatformDefaultUsage(category)) {
+  if (!category || !isModelDefaultUsage(category)) {
     for (const model of state.models) {
       const id = model.raw_model_id;
       if (id === null || items.has(id)) continue;
@@ -419,11 +440,11 @@ export function catalogView(
       if (platform ? !platform.user_visible : whitelist) continue;
       const declaration = context.routes
         .get(id)
-        ?.find((route) => !isPlatformDefaultUsage(route.classification));
+        ?.find((route) => !isModelDefaultUsage(route.classification));
       const classification = declaration?.classification ?? platform?.category;
       if (
         !classification ||
-        isPlatformDefaultUsage(classification) ||
+        isModelDefaultUsage(classification) ||
         (category && category !== classification)
       )
         continue;

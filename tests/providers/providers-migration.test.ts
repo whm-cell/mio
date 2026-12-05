@@ -67,9 +67,16 @@ it('creates platform defaults additively and checks their exact columns, primary
       code: '23001',
       constraint: 'mio_provider_platform_defaults_catalog_fkey',
     });
+    for (const usage of ['voice', 'music']) {
+      const inserted = await pool.query(
+        "INSERT INTO mio_provider_platform_defaults(usage,raw_model_id) VALUES($1,'Exact-Chat')",
+        [usage],
+      );
+      expect(inserted.rowCount).toBe(1);
+    }
     await expect(
       pool.query(
-        "INSERT INTO mio_provider_platform_defaults(usage,raw_model_id) VALUES('voice','Exact-Chat')",
+        "INSERT INTO mio_provider_platform_defaults(usage,raw_model_id) VALUES('audio.tts','Exact-Chat')",
       ),
     ).rejects.toMatchObject({ code: '23514' });
     await pool.query(`ALTER TABLE mio_provider_platform_defaults DROP CONSTRAINT mio_provider_platform_defaults_pkey,
@@ -91,6 +98,57 @@ it('creates platform defaults additively and checks their exact columns, primary
       'ALTER TABLE mio_provider_platform_defaults ALTER COLUMN updated_by TYPE varchar',
     );
     await expect(checkProviderSchema(pool)).rejects.toThrow('incompatible columns');
+  }));
+
+it('upgrades the installed three-usage constraint with the provider CLI and preserves all defaults on replay', async () =>
+  databaseTest(async (pool) => {
+    await pool.query(providerSchemaSQL);
+    await pool.query(`ALTER TABLE mio_provider_platform_defaults
+      DROP CONSTRAINT mio_provider_platform_defaults_usage_check,
+      ADD CONSTRAINT mio_provider_platform_defaults_usage_check CHECK (usage IN ('chat','image','video'));
+      INSERT INTO mio_provider_catalog_models(raw_model_id,category) VALUES
+        ('old-chat','chat'),('old-image','image'),('old-video','video'),('new-voice','voice'),('new-music','music');
+      INSERT INTO mio_provider_platform_defaults (usage,raw_model_id,updated_by,updated_at) VALUES
+        ('chat','old-chat','legacy-admin','2026-12-04T12:00:00Z'),
+        ('image','old-image','legacy-admin','2026-12-04T12:00:01Z'),
+        ('video','old-video','legacy-admin','2026-12-04T12:00:02Z')`);
+    const rows = async () =>
+      (await pool.query('SELECT * FROM mio_provider_platform_defaults ORDER BY usage')).rows;
+    const oldRows = await rows();
+    await expect(checkProviderSchema(pool)).rejects.toThrow('platform default usage constraint');
+    await expect(
+      pool.query(
+        "INSERT INTO mio_provider_platform_defaults(usage,raw_model_id) VALUES('music','new-music')",
+      ),
+    ).rejects.toMatchObject({ code: '23514' });
+    const migrate = () => {
+      const result = spawnSync(
+        process.execPath,
+        ['scripts/service/migrate-providers.ts', '--apply'],
+        {
+          env: providerEnv((pool.options as { connectionString: string }).connectionString),
+          encoding: 'utf8',
+          timeout: 7_500,
+        },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain('Provider schema is current.');
+    };
+    migrate();
+    expect(await rows()).toEqual(oldRows);
+    await pool.query(`INSERT INTO mio_provider_platform_defaults(usage,raw_model_id) VALUES
+      ('voice','new-voice'),('music','new-music')`);
+    const upgradedRows = await rows();
+    expect(upgradedRows.map(({ usage }) => usage)).toEqual([
+      'chat',
+      'image',
+      'music',
+      'video',
+      'voice',
+    ]);
+    migrate();
+    expect(await rows()).toEqual(upgradedRows);
+    await expect(checkProviderSchema(pool)).resolves.toBeUndefined();
   }));
 
 it('upgrades all three installed operation constraints atomically without losing existing revisions', async () =>
@@ -1099,7 +1157,8 @@ it('reruns current provider columns without blocking readers of the guarded tabl
     await pool.query(providerSchemaSQL);
     await blocker.query('BEGIN');
     await blocker.query(`LOCK TABLE mio_provider_configs, mio_provider_models,
-      mio_provider_model_verifications, mio_provider_model_route_revisions IN ACCESS SHARE MODE`);
+      mio_provider_model_verifications, mio_provider_model_route_revisions,
+      mio_provider_platform_defaults IN ACCESS SHARE MODE`);
     const result = spawnSync(
       process.execPath,
       ['scripts/service/migrate-providers.ts', '--apply'],

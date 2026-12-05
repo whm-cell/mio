@@ -52,6 +52,8 @@
   - **独立前端构建与联调验证**：`mio-admin-web` 零硬编码模板并通过 `pnpm build`；本地 `mio_dev` 完成显式迁移与 `pnpm monitor:init:dev` 后，经真实浏览器验证记住账号密码、模型导入/CRUD、动态模板管理及 RabbitMQ/Redis 实时监控看板。
   - **交付门禁**：完成源码 `quality-review` 与 `norms-review`，待用户审阅确认后按协议执行交付。
 
+平台默认的五类管理配置按[五类平台默认模型变更](changes/admin-five-platform-model-defaults/change.md)推进。
+
 ### 3.2 Unit 2：`admin-global-settings`（全局配置热生效与手机验证码策略）
 
 - **目标与成果归属**：绑定本 PRD 成果键 `admin-global-settings`，将邮箱/密码登录开关与手机短信验证策略（`live` / `bypass` / `disabled` 及 6 位固定测试验证码）收口到管理后台「全局配置」菜单与 `mio_admin_global_settings` 表，实现无需重启的在线热生效与脱敏审计。

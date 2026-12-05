@@ -15,28 +15,18 @@ import type { PoolClient } from 'pg';
 import type { AuthRuntimePolicy, AuthSmsMode } from '../auth/config.ts';
 import type { DiscoveredModel } from '../integrations/onelink/models.ts';
 import type { OneLinkSsoRegisterResult } from '../integrations/onelink/sso.ts';
-import {
-  modelReference,
-  platformDefaultRouteError,
-  resolveUsageRoute,
-} from '../providers/catalog.ts';
-import {
-  platformDefaultOperations,
-  platformDefaultUsages,
-  ProviderError,
-} from '../providers/contracts.ts';
+import { modelReference, platformDefaultDeclarationError } from '../providers/catalog.ts';
+import { categories, platformDefaultOperations, ProviderError } from '../providers/contracts.ts';
 import type {
   Category,
   PlatformCatalogModelRecord,
-  PlatformDefaultTarget,
-  PlatformDefaultUsage,
   PlatformModelOriginSource,
   PlatformRouteRecord,
   ProviderOperation,
   PlatformRouteRevisionRecord,
 } from '../providers/contracts.ts';
 import { checkProviderSchema } from '../providers/schema.ts';
-import { assertNoPlatformDefault, deleteProviderRoutes } from '../providers/store.ts';
+import { deleteProviderRoutes, readPlatformDefaultUsages } from '../providers/store.ts';
 import type { AdminConfig } from './config.ts';
 import { AdminError, SMS_BYPASS_CODE_PATTERN, isAuthSmsMode } from './contracts.ts';
 import type {
@@ -327,20 +317,20 @@ async function lockCatalogModel(client: PoolClient, rawModelId: string) {
 async function platformDefaultsView(
   queryable: Pick<Pool, 'query'>,
 ): Promise<AdminPlatformDefault[]> {
-  const { rows } = await queryable.query<
-    PlatformDefaultTarget & {
-      model_key: string;
-      display_label: string | null;
-      updated_by: string | null;
-      updated_at: Date;
-    }
-  >(
+  const { rows } = await queryable.query<{
+    usage: Category;
+    raw_model_id: string;
+    model_key: string;
+    display_label: string | null;
+    updated_by: string | null;
+    updated_at: Date;
+  }>(
     `SELECT d.usage,d.raw_model_id,c.model_key,c.display_label,d.updated_by,d.updated_at
      FROM mio_provider_platform_defaults d JOIN mio_provider_catalog_models c
        ON c.provider_type=d.provider_type AND c.raw_model_id=d.raw_model_id
      WHERE d.provider_type='onelink'`,
   );
-  return platformDefaultUsages.map((usage) => {
+  return categories.map((usage) => {
     const row = rows.find((item) => item.usage === usage);
     return {
       usage,
@@ -965,7 +955,7 @@ export class AdminStore {
 
   async updatePlatformDefault(
     actor: AdminAccountView,
-    usage: PlatformDefaultUsage,
+    usage: Category,
     rawModelId: string | null,
   ): Promise<AdminPlatformDefault[]> {
     return this.transaction(async (client) => {
@@ -980,34 +970,20 @@ export class AdminStore {
       } else {
         // Match route imports: lock the catalog key before locking or reading the operation.
         const model = await lockCatalogModel(client, rawModelId);
-        if (!model.user_visible) throw new AdminError(HTTP_STATUS.CONFLICT, 'MODEL_HIDDEN');
-        const { rows } = await client.query<PlatformRouteRecord>(
-          `SELECT * FROM mio_provider_model_routes
-           WHERE provider_type='onelink' AND raw_model_id=$1 COLLATE "C" AND operation=$2
-           FOR UPDATE`,
-          [rawModelId, platformDefaultOperations[usage]],
-        );
-        const stored = rows[0];
-        if (stored?.enabled === false)
-          throw new AdminError(HTTP_STATUS.CONFLICT, 'MODEL_ROUTE_DISABLED');
-        let route = resolveUsageRoute(rows, rawModelId, usage);
-        if (
-          usage === 'chat' &&
-          !route &&
-          stored?.capability_metadata?.contextWindow !== undefined
-        ) {
-          // Isolate a malformed stored window from other route failures. A route without it
-          // still fails the platform default check below.
-          const capabilityMetadata = { ...stored.capability_metadata };
-          delete capabilityMetadata.contextWindow;
-          route = resolveUsageRoute(
-            [{ ...stored, capability_metadata: capabilityMetadata }],
-            rawModelId,
-            usage,
+        if (usage === 'music') {
+          if (model.category !== usage)
+            throw new AdminError(HTTP_STATUS.CONFLICT, 'MODEL_USAGE_UNSUPPORTED');
+        } else {
+          if (!model.user_visible) throw new AdminError(HTTP_STATUS.CONFLICT, 'MODEL_HIDDEN');
+          const { rows } = await client.query<PlatformRouteRecord>(
+            `SELECT * FROM mio_provider_model_routes
+             WHERE provider_type='onelink' AND raw_model_id=$1 COLLATE "C" AND operation=$2
+             FOR UPDATE`,
+            [rawModelId, platformDefaultOperations[usage]],
           );
+          const reason = platformDefaultDeclarationError(rows[0], usage);
+          if (reason) throw new AdminError(HTTP_STATUS.CONFLICT, reason);
         }
-        const reason = platformDefaultRouteError(route, true);
-        if (reason) throw new AdminError(HTTP_STATUS.CONFLICT, reason);
         const replaced = await client.query<{ raw_model_id: string | null }>(
           `INSERT INTO mio_provider_platform_defaults(usage,raw_model_id,updated_by)
            VALUES($1,$2,$3) ON CONFLICT(provider_type,usage) DO UPDATE SET
@@ -1179,12 +1155,18 @@ export class AdminStore {
   ): Promise<PlatformCatalogModelRecord> {
     return this.transaction(async (client) => {
       const before = await lockCatalogModel(client, input.rawModelId);
-      if (input.userVisible === false) await assertNoPlatformDefault(client, input.rawModelId);
       const nextDisplayLabel =
         input.displayLabel !== undefined ? input.displayLabel : before.display_label;
       const nextVendorLabel =
         input.vendorLabel !== undefined ? input.vendorLabel : before.vendor_label;
       const nextCategory = input.category !== undefined ? input.category : before.category;
+      const hidesModel = input.userVisible === false;
+      const changesMusicCategory = before.category === 'music' && nextCategory !== 'music';
+      if (hidesModel || changesMusicCategory) {
+        const defaults = await readPlatformDefaultUsages(client, input.rawModelId);
+        if (defaults.some((usage) => (usage === 'music' ? changesMusicCategory : hidesModel)))
+          throw new AdminError(HTTP_STATUS.CONFLICT, 'PLATFORM_DEFAULT_IN_USE');
+      }
       const nextDescription =
         input.description !== undefined ? input.description : before.description;
       const nextUserVisible =

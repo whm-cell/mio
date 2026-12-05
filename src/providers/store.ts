@@ -7,14 +7,14 @@ import { createLogger } from '@mio/foundation/logging';
 import { createId } from '@mio/foundation/identifiers';
 import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
-import { isPlatformDefaultUsage, platformDefaultOperations, ProviderError } from './contracts.ts';
+import { isModelDefaultUsage, platformDefaultOperations, ProviderError } from './contracts.ts';
 import type {
   Discovery,
   ProviderView,
   Category,
-  PlatformDefaultUsage,
   PlatformRouteRecord,
   ProviderOperation,
+  RoutedPlatformDefaultUsage,
   RouteRevisionAction,
   RouteRevisionActor,
   VerificationSnapshot,
@@ -30,7 +30,7 @@ import {
   legacyReference,
   modelReferenceKey,
   platformModelError,
-  platformDefaultRouteError,
+  platformDefaultDeclarationError,
   platformRouteError,
   voiceMembershipError,
   modelReference,
@@ -267,7 +267,7 @@ export class ProviderStore {
       const row = await this.locked(client, owner, expected);
       if (
         patch.isDefault === false &&
-        isPlatformDefaultUsage(usage) &&
+        isModelDefaultUsage(usage) &&
         !('enabled' in patch || 'name' in patch || 'description' in patch)
       ) {
         await client.query(
@@ -286,7 +286,7 @@ export class ProviderStore {
       const platform = state.catalog_models[0];
       const personal = state.models[0];
       if ('enabled' in patch || 'isDefault' in patch) {
-        if (!isPlatformDefaultUsage(usage)) {
+        if (!isModelDefaultUsage(usage)) {
           const reason = voiceMembershipError(
             state,
             personal,
@@ -474,7 +474,7 @@ export class ProviderStore {
       }
       if (writes.length) {
         const changedDefaults = await client.query<
-          PlatformRouteRecord & { usage: PlatformDefaultUsage }
+          PlatformRouteRecord & { usage: RoutedPlatformDefaultUsage }
         >(
           `WITH incoming AS MATERIALIZED (
           SELECT * FROM jsonb_to_recordset($1::jsonb) AS i(
@@ -510,12 +510,7 @@ export class ProviderStore {
         );
         // This statement starts after acquiring the catalog locks and sees prior committed defaults.
         for (const route of changedDefaults.rows) {
-          if (
-            platformDefaultRouteError(
-              resolveUsageRoute([route], route.raw_model_id, route.usage),
-              true,
-            )
-          )
+          if (platformDefaultDeclarationError(route, route.usage))
             throw new ProviderError(HTTP_STATUS.CONFLICT, 'PLATFORM_DEFAULT_IN_USE');
         }
         await client.query(
@@ -801,22 +796,13 @@ export class ProviderStore {
   }
 }
 
-/** The caller must hold the model catalog lock so a setter cannot attach a new default. */
-export async function assertNoPlatformDefault(
-  client: PoolClient,
-  rawModelId: string,
-  operation?: ProviderOperation,
-) {
-  const references = await client.query<{ usage: PlatformDefaultUsage }>(
+/** Mutation callers hold the model catalog lock while checking these references. */
+export async function readPlatformDefaultUsages(client: PoolClient, rawModelId: string) {
+  const { rows } = await client.query<{ usage: Category }>(
     'SELECT usage FROM mio_provider_platform_defaults WHERE provider_type=\'onelink\' AND raw_model_id=$1 COLLATE "C"',
     [rawModelId],
   );
-  if (
-    references.rows.some(
-      ({ usage }) => operation === undefined || platformDefaultOperations[usage] === operation,
-    )
-  )
-    throw new ProviderError(HTTP_STATUS.CONFLICT, 'PLATFORM_DEFAULT_IN_USE');
+  return rows.map(({ usage }) => usage);
 }
 
 async function hideCatalogWithoutRoutes(client: PoolClient, rawIds: string[]) {
@@ -838,7 +824,15 @@ export async function deleteProviderRoutes(
   actor: RouteRevisionActor,
   operation?: ProviderOperation,
 ): Promise<RouteRevisionResult[]> {
-  await assertNoPlatformDefault(client, rawModelId, operation);
+  const defaults = await readPlatformDefaultUsages(client, rawModelId);
+  if (
+    defaults.some(
+      (usage) =>
+        usage !== 'music' &&
+        (operation === undefined || platformDefaultOperations[usage] === operation),
+    )
+  )
+    throw new ProviderError(HTTP_STATUS.CONFLICT, 'PLATFORM_DEFAULT_IN_USE');
   const rows = (
     await client.query<PlatformRouteRecord>(
       `SELECT * FROM mio_provider_model_routes WHERE provider_type='onelink'

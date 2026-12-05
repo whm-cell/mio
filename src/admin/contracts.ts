@@ -3,7 +3,6 @@ import type { AuthRuntimePolicy, AuthSmsMode } from '../auth/config.ts';
 import type {
   Category,
   PlatformCatalogModelRecord,
-  PlatformDefaultUsage,
   PlatformModelOriginSource,
   PlatformRouteRecord,
   PlatformRouteRevisionRecord,
@@ -117,6 +116,7 @@ export interface AdminAudioRouteView {
   readonly operation: Extract<ProviderOperation, `audio.${string}`>;
   readonly route: Record<string, unknown>;
   readonly enabled: boolean;
+  readonly runtimeAvailable?: boolean;
   readonly declarationVersion: number;
   readonly verifiedUserCount: number;
   readonly updatedAt: string;
@@ -132,7 +132,7 @@ export interface AdminCatalogSummary {
 }
 
 export interface AdminPlatformDefault {
-  readonly usage: PlatformDefaultUsage;
+  readonly usage: Category;
   readonly rawModelId: string | null;
   readonly modelRef: string | null;
   readonly displayLabel: string | null;

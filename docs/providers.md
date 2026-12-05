@@ -18,7 +18,7 @@
 
 `model_preferences` 按 `(provider_id, raw_model_id, usage)` 保存偏好，部分唯一索引保证每个账号每种用途至多一个默认。`model_verifications` 按 `(provider_id, raw_model_id, operation)` 记录实测。两者直接外键关联 `configs(id)`，即使没有个人发现行也可保存。各表按 C collation 精确匹配 raw ID。
 
-`mio_provider_platform_defaults` 由供应商显式迁移创建并保留已有个人偏好。主键 `(provider_type, usage)` 为 OneLink 的 chat、image、video 分别保留一个位置。精确的 `(provider_type, raw_model_id)` 外键指向平台目录并限制删除。记录包含可空的 `updated_by` 和必填的 `updated_at`。供应商启动只读核对列类型和组合主外键。管理服务关闭时，供应商仍读取同一张表。
+`mio_provider_platform_defaults` 由供应商显式迁移创建。主键 `(provider_type, usage)` 为 OneLink 的 chat、image、video、voice、music 分别保留一个位置。升级扩大用途 CHECK 并保留已有平台默认和个人偏好。精确的 `(provider_type, raw_model_id)` 外键指向平台目录并限制删除。记录包含可空的 `updated_by` 和必填的 `updated_at`。供应商启动只读核对列类型、用途 CHECK 和组合主外键。管理服务关闭时，供应商仍读取同一张表。
 
 升级幂等回填平台 UUID 和偏好、实测的 raw ID，删除旧补录开关及旧人工补行的合成元数据，保留这些行的历史 UUID 和用户覆盖。无启用路由的可见模型在迁移中下架。历史 `model_policies` 与匹配启用路由的 `model_adaptations` 继续先回填再退役。新写入模型默认下架；初次由路由导入登记的模型按该批是否有启用路由决定初始可见性。
 
@@ -66,7 +66,9 @@ chat、image 和 video 以平台模型表和对应启用路由驱动显示与准
 
 供应商禁用阻止新调用，仍可显式发现。chat、image、video 分别解析默认项。个人已设默认时始终优先，禁用、下架、删除或路由失效时保留原引用及错误；个人清除后才采用该用途的平台默认。平台默认也按当前账号的配置、用途偏好和路由判断资格。模型目录与未显式选模的聊天从同一条 MVCC 查询读取目录、个人偏好和最多三条平台默认。管理变更提交后，下次请求即读取新值。已有聊天绑定继续使用其绑定模型。
 
-管理员只能将可见且用途路由已就绪的型号设为平台默认。chat 路由须声明正的安全整数 `contextWindow`，image 路由须达到 `asyncReady`，video 路由须启用且受当前代码运行支持。目录、路由与平台默认写入在事务内按目录键、操作路由、默认项顺序取得所需锁。下架或删除所引用的模型，停用、删除或改坏引用用途的路由，均返回 `PLATFORM_DEFAULT_IN_USE` 并回滚整笔写入。路由启用后，已存在模型的可见性由管理员控制；停用或删除最后一条启用路由会在同一事务下架。[管理 API](apis/admin.md#put-apiv1adminmodelsdefaults)
+chat、image、video、voice 的平台默认须使用已上架且用途路由就绪的型号。chat 路由须声明正的安全整数 `contextWindow`，image 路由须达到 `asyncReady`，video 路由须启用且受当前代码运行支持，voice 须通过 `audio.tts` 运行时路由校验。music 须使用目录分类为 `music` 的型号，允许隐藏且无路由。语音和音乐默认仅供管理后台配置。普通用户仍通过音频目录显式选择支持合成的模型和音色。
+
+目录、路由与平台默认写入在事务内按目录键、操作路由、默认项顺序取得所需锁。删除所引用的模型、下架需要上架的平台默认型号、改变已设为音乐默认的型号的 `music` 分类，以及停用、删除或改坏所引用的用途路由，均返回 `PLATFORM_DEFAULT_IN_USE` 并回滚整笔写入。路由启用后，已存在模型的可见性由管理员控制。停用或删除最后一条启用路由会在同一事务下架。[管理 API](apis/admin.md#put-apiv1adminmodelsdefaults)
 
 已受理异步图片的已知上游任务沿任务所属 `user_id` 查询当前保存的 Key，不因禁用新准入、目录刷新或 Key 版本变化而改变归属；Key 无法解密时保留任务，供应商拒绝或不同账户无权查询时不能承诺上游结果可取回。发送时取得的 Key 是一次出站快照，与并发轮换并非原子操作。
 

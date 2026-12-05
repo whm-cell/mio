@@ -30,7 +30,6 @@ import {
   CHAT_PROFILES,
   ProviderError,
   categories,
-  isPlatformDefaultUsage,
   isProviderOperation,
 } from '../providers/contracts.ts';
 import type { Category, PlatformRouteRecord } from '../providers/contracts.ts';
@@ -41,7 +40,7 @@ import {
   validateModelRouteEntry,
   validateRouteImportPayload,
 } from '../providers/onelink/router.ts';
-import { AUDIO_ROUTES } from '../providers/onelink/audio.ts';
+import { AUDIO_ROUTES, resolveAudioRoute } from '../providers/onelink/audio.ts';
 import { videoRouteRuntimeAvailable } from '../providers/onelink/video-route.ts';
 import { VOICE_DRIVER } from '../providers/onelink/voices.ts';
 import type { ProviderService } from '../providers/service.ts';
@@ -966,6 +965,9 @@ export function createAdminService(
             operation: route.operation,
             route: serializeRouteInputSnapshot(route),
             enabled: route.enabled,
+            ...(route.operation === 'audio.tts'
+              ? { runtimeAvailable: resolveAudioRoute(route, 'tts') !== undefined }
+              : {}),
             declarationVersion: route.declaration_version,
             verifiedUserCount,
             updatedAt: route.updated_at.toISOString(),
@@ -1130,10 +1132,11 @@ export function createAdminService(
 
     async updatePlatformDefault(principal: AdminPrincipal, input: Record<string, unknown>) {
       assertOpen();
-      const { usage, rawModelId } = input;
+      const { rawModelId } = input;
+      const usage = categories.find((category) => category === input.usage);
       if (
         Object.keys(input).length !== 2 ||
-        !isPlatformDefaultUsage(usage) ||
+        !usage ||
         (rawModelId !== null && (!isValidRawModelId(rawModelId) || !rawModelId.isWellFormed()))
       )
         throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');

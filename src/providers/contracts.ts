@@ -15,16 +15,20 @@ export interface ProviderPrincipal {
 }
 export const categories = ['chat', 'image', 'video', 'voice', 'music'] as const;
 export type Category = (typeof categories)[number];
-export const platformDefaultUsages = ['chat', 'image', 'video'] as const;
-export type PlatformDefaultUsage = (typeof platformDefaultUsages)[number];
+/** Usages that currently consume defaults in the user catalog and runtime. */
+export const modelDefaultUsages = ['chat', 'image', 'video'] as const;
+export type ModelDefaultUsage = (typeof modelDefaultUsages)[number];
+export type RoutedPlatformDefaultUsage = Exclude<Category, 'music'>;
 export const platformDefaultOperations = {
   chat: 'chat',
   image: 'image.generate',
   video: 'video.generate',
-} as const;
+  voice: 'audio.tts',
+  music: null,
+} as const satisfies Record<Category, ProviderOperation | null>;
 
-export function isPlatformDefaultUsage(value: unknown): value is PlatformDefaultUsage {
-  return platformDefaultUsages.some((usage) => usage === value);
+export function isModelDefaultUsage(value: unknown): value is ModelDefaultUsage {
+  return modelDefaultUsages.some((usage) => usage === value);
 }
 
 export const providerOperations = [
@@ -128,7 +132,7 @@ export interface ModelPreference {
 }
 
 export interface PlatformDefaultTarget {
-  usage: PlatformDefaultUsage;
+  usage: ModelDefaultUsage;
   raw_model_id: string;
 }
 

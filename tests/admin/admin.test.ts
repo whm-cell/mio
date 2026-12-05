@@ -1384,7 +1384,7 @@ it('serves live platform defaults, preserves invalid personal defaults and clear
   });
   expect(await (await requestApi(adminModels, 'GET', undefined, adminCookie)).json()).toMatchObject(
     {
-      platformDefaults: ['chat', 'image', 'video'].map(empty),
+      platformDefaults: ['chat', 'image', 'video', 'voice', 'music'].map(empty),
     },
   );
   const body = { usage: 'chat', rawModelId: platformA };
@@ -1406,7 +1406,7 @@ it('serves live platform defaults, preserves invalid personal defaults and clear
     { usage: 'chat' },
     { rawModelId: null },
     { ...body, extra: false },
-    { ...body, usage: 'voice' },
+    { ...body, usage: 'audio.tts' },
     { ...body, rawModelId: '' },
     { ...body, rawModelId: 42 },
     [],
@@ -1483,7 +1483,7 @@ it('serves live platform defaults, preserves invalid personal defaults and clear
   ).toEqual({
     summary: expect.any(Object),
     items: [],
-    platformDefaults: [configured, empty('image'), empty('video')],
+    platformDefaults: [configured, empty('image'), empty('video'), empty('voice'), empty('music')],
   });
   const enabled = {
     usage: 'chat',
@@ -1615,6 +1615,242 @@ it('serves live platform defaults, preserves invalid personal defaults and clear
     unavailableReason: 'MODEL_DEFAULT_NOT_SET',
     platformModelRef: null,
   });
+});
+
+it('persists, replaces and clears all five platform defaults over administrator HTTP', async () => {
+  const models = '/api/v1/admin/models';
+  const targets = [
+    ['chat', 'five-chat-a', 'five-chat-b'],
+    ['image', 'five-image-a', 'five-image-b'],
+    ['video', 'video-kling-v3', 'video-kling-v3-omni'],
+    ['voice', 'five-voice-a', 'five-voice-b'],
+    ['music', 'five-music-a', 'five-music-b'],
+  ] as const;
+  const post = (path: string, value: unknown) => requestApi(path, 'POST', value, adminCookie);
+  for (const rawModelId of ['five-music-a', 'five-music-b']) {
+    const created = await post(models, { rawModelId, category: 'music' });
+    expect(created.status).toBe(201);
+    expect(await created.json()).toMatchObject({ model: { user_visible: false } });
+  }
+  await providerStore.importRoutes([
+    ...targets[0]
+      .slice(1)
+      .map((id) => makeChatRouteFixture(id, 'openai', { contextWindow: 16384 })),
+    ...targets[1].slice(1).map((id) => ({
+      ...findFixtureRoute('gpt-image-2', 'image.generate'),
+      rawModelId: id,
+    })),
+    ...legacyVideoRouteEntries(targets[2].slice(1)),
+    ...targets[3].slice(1).map((id) => makeAudioRouteFixture(id)),
+  ]);
+  const set = (usage: string, rawModelId: string | null) =>
+    requestApi(`${models}/defaults`, 'PUT', { usage, rawModelId }, adminCookie);
+  const databaseDefaults = async () =>
+    (
+      await pool.query<{ raw_model_id: string }>(
+        'SELECT raw_model_id FROM mio_provider_platform_defaults ORDER BY raw_model_id COLLATE "C"',
+      )
+    ).rows.map(({ raw_model_id }) => raw_model_id);
+  for (const index of [1, 2] as const) {
+    for (const target of targets) {
+      const [usage] = target;
+      const response = await set(usage, target[index]);
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect(await response.json()).toMatchObject({
+        platformDefaults: expect.arrayContaining([
+          expect.objectContaining({
+            usage,
+            rawModelId: target[index],
+            modelRef: expect.stringMatching(/^onelink:model:/),
+            updatedBy: expect.any(String),
+            updatedAt: expect.any(String),
+          }),
+        ]),
+      });
+    }
+    const response = await requestApi(
+      `${models}?q=five-matches-nothing`,
+      'GET',
+      undefined,
+      adminCookie,
+    );
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.items).toEqual([]);
+    expect(
+      body.platformDefaults.map(({ usage, rawModelId }: { usage: string; rawModelId: string }) => [
+        usage,
+        rawModelId,
+      ]),
+    ).toEqual(targets.map((target) => [target[0], target[index]]));
+    expect(await databaseDefaults()).toEqual(targets.map((target) => target[index]).sort());
+  }
+  for (const [usage, , secondId] of targets) {
+    expect((await set(usage, null)).status).toBe(200);
+    expect(
+      (
+        await pool.query(
+          `SELECT before_state,after_state FROM mio_admin_audit_logs
+           WHERE action='model.default.clear' AND target_id=$1
+           AND before_state->>'rawModelId'=$2`,
+          [usage, secondId],
+        )
+      ).rows,
+    ).toEqual([
+      { before_state: { usage, rawModelId: secondId }, after_state: { usage, rawModelId: null } },
+    ]);
+  }
+  expect(await databaseDefaults()).toEqual([]);
+  const cleared = await set('music', null);
+  expect(cleared.status).toBe(200);
+  expect(await cleared.json()).toEqual({
+    platformDefaults: targets.map(([usage]) => ({
+      usage,
+      rawModelId: null,
+      modelRef: null,
+      displayLabel: null,
+      updatedBy: null,
+      updatedAt: null,
+    })),
+  });
+});
+
+it('matches TTS availability to eligibility and keeps a saved music preset private over HTTP', async () => {
+  const models = '/api/v1/admin/models';
+  const routes = '/api/v1/admin/routes';
+  const userModels = '/api/v1/providers/onelink/models';
+  const tts = makeAudioRouteFixture('preset-voice-target');
+  const voiceList = makeAudioRouteFixture(tts.rawModelId, 'audio.voices.list');
+  const broken = makeAudioRouteFixture('preset-voice-broken');
+  const listOnly = makeAudioRouteFixture('preset-voice-list-only', 'audio.voices.list');
+  const music = 'preset-music-hidden';
+  await providerStore.importRoutes([tts, voiceList, broken, listOnly]);
+  await pool.query(
+    "UPDATE mio_provider_model_routes SET param_spec='{}'::jsonb WHERE raw_model_id=$1 AND operation='audio.tts'",
+    [broken.rawModelId],
+  );
+  const admin = (path: string, method: string, body?: unknown) =>
+    requestApi(path, method, body, adminCookie);
+  const set = (usage: string, rawModelId: string | null) =>
+    admin(`${models}/defaults`, 'PUT', { usage, rawModelId });
+  const expectError = async (request: Promise<Response>, status: number, code: string) => {
+    const response = await request;
+    expect(response.status, await response.clone().text()).toBe(status);
+    expect(await response.json()).toMatchObject({ error: { code } });
+  };
+  expect((await admin(models, 'POST', { rawModelId: music, category: 'music' })).status).toBe(201);
+  await expectError(set('music', tts.rawModelId), 409, 'MODEL_USAGE_UNSUPPORTED');
+  await expectError(set('voice', listOnly.rawModelId), 409, 'ADAPTER_PENDING');
+  await expectError(set('voice', broken.rawModelId), 409, 'ADAPTER_PENDING');
+  expect((await admin(routes, 'POST', { route: { ...tts, enabled: false } })).status).toBe(200);
+  await expectError(set('voice', tts.rawModelId), 409, 'MODEL_ROUTE_DISABLED');
+  const info = await admin(`${models}?q=preset-voice-`, 'GET');
+  expect(info.status).toBe(200);
+  expect(await info.json()).toMatchObject({
+    items: [
+      {
+        rawModelId: broken.rawModelId,
+        audioRoutes: [{ operation: 'audio.tts', enabled: true, runtimeAvailable: false }],
+      },
+      {
+        rawModelId: listOnly.rawModelId,
+        audioRoutes: [{ operation: 'audio.voices.list', enabled: true }],
+      },
+      {
+        rawModelId: tts.rawModelId,
+        audioRoutes: [
+          { operation: 'audio.tts', enabled: false, runtimeAvailable: false },
+          { operation: 'audio.voices.list', enabled: true },
+        ],
+      },
+    ],
+  });
+  expect((await admin(routes, 'POST', { route: tts })).status).toBe(200);
+  const hide = (rawModelId: string) => admin(models, 'PATCH', { rawModelId, userVisible: false });
+  const reclassify = (rawModelId: string) => admin(models, 'PATCH', { rawModelId, category: null });
+  const remove = (rawModelId: string) => admin(models, 'DELETE', { rawModelId });
+  expect((await hide(tts.rawModelId)).status).toBe(200);
+  await expectError(set('voice', tts.rawModelId), 409, 'MODEL_HIDDEN');
+  expect(
+    (await admin(models, 'PATCH', { rawModelId: tts.rawModelId, userVisible: true })).status,
+  ).toBe(200);
+  const ready = await admin(`${models}?q=${tts.rawModelId}`, 'GET');
+  expect(await ready.json()).toMatchObject({
+    items: [
+      {
+        rawModelId: tts.rawModelId,
+        policy: { userVisible: true },
+        audioRoutes: [
+          { operation: 'audio.tts', enabled: true, runtimeAvailable: true },
+          { operation: 'audio.voices.list', enabled: true },
+        ],
+      },
+    ],
+  });
+  const ordinary = await requestApi(userModels, 'GET', undefined, userCookie);
+  expect(ordinary.status).toBe(200);
+  const before = await ordinary.json();
+  expect((await set('voice', tts.rawModelId)).status).toBe(200);
+  expect((await set('music', music)).status).toBe(200);
+  const sameCatalog = await requestApi(userModels, 'GET', undefined, userCookie);
+  expect(sameCatalog.status).toBe(200);
+  expect(await sameCatalog.json()).toEqual(before);
+  await expectError(requestApi(models, 'GET', undefined, userCookie), 401, 'ADMIN_UNAUTHORIZED');
+  const publicMusic = await requestApi(
+    `${userModels}?category=music`,
+    'GET',
+    undefined,
+    userCookie,
+  );
+  expect(await publicMusic.json()).toMatchObject({
+    items: [],
+    defaults: expect.arrayContaining([
+      expect.objectContaining({
+        usage: 'voice',
+        source: null,
+        modelRef: null,
+        platformModelRef: null,
+      }),
+      expect.objectContaining({
+        usage: 'music',
+        source: null,
+        modelRef: null,
+        platformModelRef: null,
+      }),
+    ]),
+  });
+  await expectError(hide(tts.rawModelId), 409, 'PLATFORM_DEFAULT_IN_USE');
+  await expectError(
+    admin(routes, 'POST', { route: { ...tts, enabled: false } }),
+    409,
+    'PLATFORM_DEFAULT_IN_USE',
+  );
+  await expectError(
+    admin(routes, 'DELETE', { rawModelId: tts.rawModelId, operation: 'audio.tts' }),
+    409,
+    'PLATFORM_DEFAULT_IN_USE',
+  );
+  expect(
+    (await admin(routes, 'DELETE', { rawModelId: tts.rawModelId, operation: 'audio.voices.list' }))
+      .status,
+  ).toBe(200);
+  await expectError(remove(tts.rawModelId), 409, 'PLATFORM_DEFAULT_IN_USE');
+  await expectError(remove(music), 409, 'PLATFORM_DEFAULT_IN_USE');
+  await expectError(reclassify(music), 409, 'PLATFORM_DEFAULT_IN_USE');
+  expect((await hide(music)).status).toBe(200);
+  const musicInfo = await admin(`${models}?q=${music}`, 'GET');
+  expect(await musicInfo.json()).toMatchObject({
+    items: [
+      { rawModelId: music, category: 'music', policy: { userVisible: false }, audioRoutes: [] },
+    ],
+    platformDefaults: expect.arrayContaining([
+      expect.objectContaining({ usage: 'music', rawModelId: music }),
+    ]),
+  });
+  expect((await set('voice', null)).status).toBe(200);
+  expect((await set('music', null)).status).toBe(200);
+  expect((await reclassify(music)).status).toBe(200);
+  expect((await remove(music)).status).toBe(200);
 });
 
 it('clears historical personal defaults over HTTP using a null or legacy reference', async () => {

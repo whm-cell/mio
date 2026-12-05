@@ -164,11 +164,27 @@
 
 输入：可选查询参数 `q`（关键词）、`category`（`chat|image|video|voice|music`）、`status`（`enabled|disabled|pending`）、`visibility`（`visible|hidden`）。
 
-成功：200 `{summary,items}`。以平台模型主表 `mio_provider_catalog_models` 为权威来源，合并探测命中标记、跨用户脱敏发现/实测统计、平台路由及可见状态，不暴露普通用户账号明细或私有凭据。每个模型的 `audioRoutes` 返回语音操作的 `operation`、`route`、`enabled`、`declarationVersion`、`verifiedUserCount` 和 `updatedAt`。`status` 筛选和路由汇总包含语音操作。实测人数按 raw ID 及操作聚合本人记录。chat、image、video 核对凭据与路由声明版本以及操作、驱动，语音还核对当前成功发现版本。
+成功：200 `{summary,items,platformDefaults}`。以平台模型主表 `mio_provider_catalog_models` 为权威来源，合并探测命中标记、跨用户脱敏发现/实测统计、平台路由及可见状态，不暴露普通用户账号明细或私有凭据。每个模型的 `audioRoutes` 返回语音操作的 `operation`、`route`、`enabled`、`declarationVersion`、`verifiedUserCount` 和 `updatedAt`。`status` 筛选和路由汇总包含语音操作。实测人数按 raw ID 及操作聚合本人记录。chat、image、video 核对凭据与路由声明版本以及操作、驱动，语音还核对当前成功发现版本。
+
+存在视频路由时，`videoRouteMeta.runtimeAvailable` 必为布尔值，表示该声明是否可解析且具备运行支持。模型上架状态与路由启停分别由 `policy.userVisible` 和 `videoRouteMeta.enabled` 表示。无视频路由时 `videoRouteMeta` 为 null。
+
+`platformDefaults` 固定按 chat、image、video 返回三项 `{usage,rawModelId,modelRef,displayLabel,updatedBy,updatedAt}`，不受列表筛选影响。未设置用途时除 `usage` 外均为 null。已设置时 `modelRef` 为平台模型的稳定引用，`displayLabel` 为当前可空展示名称，`updatedBy` 为写入管理员用户名，`updatedAt` 为 ISO 8601 时间。
 
 错误：400 `QUERY_INVALID`；其余见共同约定。
 
 副作用：只读聚合查询，不解密、不联网。
+
+## PUT /api/v1/admin/models/defaults
+
+身份：当前登录管理员，使用精确匹配允许列表的 Origin。读取 JSON 前执行单次会话鉴权。
+
+输入：仅 `{usage,rawModelId}`。用途为 `chat`、`image` 或 `video`。字符串为精确的目录型号，null 清除该用途。
+
+成功：200 `{platformDefaults}`，与模型通览的三项结构相同。
+
+错误：输入非法返回 400 `ADMIN_INPUT_INVALID`；型号不存在返回 404 `MODEL_NOT_FOUND`；型号未上架返回 409 `MODEL_HIDDEN`；路由缺失、适配未就绪或不受运行支持返回 409 `ADAPTER_PENDING`；路由停用返回 409 `MODEL_ROUTE_DISABLED`；chat 路由没有正安全整数 `contextWindow` 返回 409 `MODEL_CONTEXT_WINDOW_REQUIRED`。其余见共同约定。
+
+副作用：设置在事务内锁定目录行与对应操作路由，核验资格后写入供应商域默认表及 `model.default.update` 审计。清除幂等删除并在同一事务记录 `model.default.clear`。
 
 ## POST /api/v1/admin/models
 
@@ -190,7 +206,7 @@
 
 成功：200 `{model}`。
 
-错误：目标不存在返回 404 `MODEL_NOT_FOUND`，请求上架但无启用路由返回 409 `MODEL_ROUTE_REQUIRED`，输入非法返回 400 `ADMIN_INPUT_INVALID`。
+错误：目标不存在返回 404 `MODEL_NOT_FOUND`，请求上架但无启用路由返回 409 `MODEL_ROUTE_REQUIRED`，隐藏平台默认引用的型号返回 409 `PLATFORM_DEFAULT_IN_USE`，输入非法返回 400 `ADMIN_INPUT_INVALID`。
 
 副作用：在目录行锁内校验上架资格，更新平台模型和可见状态，登记变更前后快照。
 
@@ -202,7 +218,7 @@
 
 成功：200 `{ok:true,rawModelId,deletedRoutesCount}`。
 
-错误：目标不存在返回 404 `MODEL_NOT_FOUND`；其余见共同约定。
+错误：目标不存在返回 404 `MODEL_NOT_FOUND`；删除平台默认引用的型号返回 409 `PLATFORM_DEFAULT_IN_USE`；其余见共同约定。
 
 副作用：级联删除该模型关联的平台路由（追加 `action='delete'` 修订快照），从 `mio_provider_catalog_models` 移除该模型，用户目录立即移除该型号并阻止新调用，可选写入 `mio_admin_ignored_models` 防止后续预览默认勾选，并记录删除审计。
 
@@ -214,7 +230,7 @@
 
 成功：200 `{total,inserted,updated,unchanged,revisions}`。
 
-错误：路由规格不合法返回 400 `ROUTE_INVALID`；其余见共同约定。
+错误：路由规格不合法返回 400 `ROUTE_INVALID`；变更会使平台默认引用的操作失效时返回 409 `PLATFORM_DEFAULT_IN_USE`，整批回滚；其余见共同约定。
 
 副作用：在事务内登记平台模型、写入路由与修订快照。新登记模型按该批是否有启用路由决定可见状态；已有目录的可见设置保留，停用最后一条启用路由时同步下架。实质变更及删除后重建使用新声明版本，旧观察失效。
 
@@ -226,7 +242,7 @@
 
 成功：200 `{deleted:{id,rawModelId,operation,declarationVersion,action:'delete'}}`。
 
-错误：目标路由不存在返回 404 `ROUTE_NOT_FOUND`；其余见共同约定。
+错误：目标路由不存在返回 404 `ROUTE_NOT_FOUND`；删除平台默认引用的操作返回 409 `PLATFORM_DEFAULT_IN_USE`；其余见共同约定。
 
 副作用：删除指定操作的平台路由并写入 `action='delete'`、`after_route=null` 修订快照。删除最后一条启用路由时同步下架。
 
@@ -238,7 +254,7 @@
 
 成功：200 `{revisionId,rawModelId,operation,declarationVersion,unchanged}`。
 
-错误：未知修订 ID 返回 404 `REVISION_NOT_FOUND`，指向 `delete` 空快照修订返回 400 `REVISION_NOT_RESTORABLE`；其余见共同约定。
+错误：未知修订 ID 返回 404 `REVISION_NOT_FOUND`，指向 `delete` 空快照修订返回 400 `REVISION_NOT_RESTORABLE`；回滚会使平台默认引用的操作失效时返回 409 `PLATFORM_DEFAULT_IN_USE`；其余见共同约定。
 
 副作用：读取目标历史修订的 `after_route` 重新经同一校验与版本递增事务发布为新版本，并写入 `action='rollback'` 修订记录。
 

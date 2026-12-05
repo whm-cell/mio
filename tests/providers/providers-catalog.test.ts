@@ -82,7 +82,14 @@ it('retains the original 92-entry snapshot only as a migration/test reference', 
     Object.values(legacyCapabilityProfileById).every((key) => legacyCapabilityProfiles[key]),
   ).toBe(true);
   expect(
-    catalogView({ id: null, models: [], preferences: [], routes: [], catalog_models: [] }).items,
+    catalogView({
+      id: null,
+      models: [],
+      preferences: [],
+      routes: [],
+      catalog_models: [],
+      platform_defaults: [],
+    }).items,
   ).toEqual([]);
 });
 
@@ -500,6 +507,7 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
     ],
     catalog_models: [platformModel(modelKey, 'image-kling-v3', 'image')],
     preferences: [],
+    platform_defaults: [],
   };
 
   // Disabled or corrupted async route (missing query_path_template) stays ADAPTER_PENDING

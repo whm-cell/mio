@@ -1,0 +1,406 @@
+import { randomUUID } from 'node:crypto';
+import { expect, it } from 'vitest';
+import { legacyVideoRouteEntries } from '../../scripts/service/legacy-video-routes.ts';
+import { createProviderService } from '../../src/providers/service.ts';
+import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
+import { providerSqlFixture } from '../providers/fixtures/provider-sql-fixture.ts';
+
+const inUse = { status: 409, code: 'PLATFORM_DEFAULT_IN_USE' };
+const cli = { actorType: 'cli', actorName: 'fixture' } as const;
+
+it('protects only the referenced operations and rolls back rejected publish, rollback and delete mutations', async () => {
+  const id = 'video-kling-v3';
+  const f = await providerSqlFixture([id]);
+  const chat = { ...f.route(id), capabilityMetadata: { contextWindow: 16384 } };
+  const image = { ...findFixtureRoute('gpt-image-2', 'image.generate'), rawModelId: id };
+  const video = legacyVideoRouteEntries([id])[0]!;
+  const initial = await f.adminService.listRevisions(id, undefined);
+  const oldChatRevision = initial.routeRevisions[0]!.id;
+  await f.store.importRoutes([chat, image, video]);
+  for (const usage of ['chat', 'image', 'video']) {
+    const result = await f.adminService.updatePlatformDefault(f.principal, {
+      usage,
+      rawModelId: id,
+    });
+    expect(result.platformDefaults.find((item) => item.usage === usage)).toMatchObject({
+      rawModelId: id,
+      updatedBy: f.account.username,
+    });
+  }
+  expect(
+    new Set((await f.adminService.listModels({})).platformDefaults.map((item) => item.modelRef))
+      .size,
+  ).toBe(1);
+  // A runnable update to a referenced route still succeeds.
+  await expect(
+    f.store.importRoutes([{ ...chat, sourceVersion: 'new-source' }]),
+  ).resolves.toMatchObject({ updated: 1 });
+
+  const before = await f.adminService.listRevisions(id, undefined);
+  await expect(
+    f.adminService.publishRoutes(f.principal, {
+      routes: [{ ...chat, enabled: false }, f.route('new-catalog-in-rejected-batch')],
+    }),
+  ).rejects.toMatchObject(inUse);
+  await expect(
+    f.adminService.rollbackRoute(f.principal, { revisionId: oldChatRevision }),
+  ).rejects.toMatchObject(inUse);
+  await expect(f.store.importRoutes([{ ...image, enabled: false }])).rejects.toMatchObject(inUse);
+  await expect(f.store.importRoutes([{ ...video, enabled: false }])).rejects.toMatchObject(inUse);
+  await expect(
+    f.adminService.updateModel(f.principal, { rawModelId: id, userVisible: false }),
+  ).rejects.toMatchObject(inUse);
+  await expect(
+    f.adminService.deleteModel(f.principal, { rawModelId: id, ignoreFutureImports: true }),
+  ).rejects.toMatchObject(inUse);
+  await expect(
+    f.adminService.deleteRoute(f.principal, { rawModelId: id, operation: 'video.generate' }),
+  ).rejects.toMatchObject(inUse);
+  await expect(f.store.deleteRoutes(id, cli)).rejects.toMatchObject(inUse);
+  expect(await f.adminService.listRevisions(id, undefined)).toEqual(before);
+  expect(await f.adminService.listModels({ q: 'new-catalog-in-rejected-batch' })).toMatchObject({
+    items: [],
+  });
+  expect(await f.count('SELECT count(*)::int AS n FROM mio_admin_ignored_models')).toBe(0);
+
+  await f.adminService.updatePlatformDefault(f.principal, { usage: 'image', rawModelId: null });
+  await expect(
+    f.adminService.deleteRoute(f.principal, { rawModelId: id, operation: 'image.generate' }),
+  ).resolves.toMatchObject({ deleted: { operation: 'image.generate' } });
+  expect(
+    (await f.adminService.listModels({})).platformDefaults.map((item) => item.rawModelId),
+  ).toEqual([id, null, id]);
+  await expect(f.store.deleteRoutes(id, cli, 'chat')).rejects.toMatchObject(inUse);
+});
+
+it('keeps platform writes and audits atomic and clears idempotently', async () => {
+  const id = 'audit-target';
+  const successor = 'audit-successor';
+  const f = await providerSqlFixture([id, successor]);
+  await f.store.importRoutes(
+    [id, successor].map((rawModelId) => ({
+      ...f.route(rawModelId),
+      capabilityMetadata: { contextWindow: 16384 },
+    })),
+  );
+  const change = (rawModelId: string | null) =>
+    f.adminService.updatePlatformDefault(f.principal, { usage: 'chat', rawModelId });
+  const read = async () => (await f.adminService.listModels({})).platformDefaults[0]!;
+  await f.pool.query(`ALTER TABLE mio_admin_audit_logs ADD CONSTRAINT reject_default_audit
+    CHECK (action NOT IN ('model.default.update','model.default.clear')) NOT VALID`);
+  await expect(change(id)).rejects.toMatchObject({ code: 'ADMIN_UNAVAILABLE' });
+  expect((await read()).rawModelId).toBeNull();
+  await f.pool.query('ALTER TABLE mio_admin_audit_logs DROP CONSTRAINT reject_default_audit');
+  await change(id);
+  await change(successor);
+  await f.pool.query(`ALTER TABLE mio_admin_audit_logs ADD CONSTRAINT reject_default_clear
+    CHECK (action <> 'model.default.clear') NOT VALID`);
+  await expect(change(null)).rejects.toMatchObject({ code: 'ADMIN_UNAVAILABLE' });
+  expect((await read()).rawModelId).toBe(successor);
+  await f.pool.query('ALTER TABLE mio_admin_audit_logs DROP CONSTRAINT reject_default_clear');
+  await change(null);
+  expect(await change(null)).toEqual({
+    platformDefaults: (await f.adminService.listModels({})).platformDefaults,
+  });
+  expect((await read()).rawModelId).toBeNull();
+  const audit = await f.pool.query(
+    "SELECT action,target_id,before_state,after_state FROM mio_admin_audit_logs WHERE action LIKE 'model.default.%' ORDER BY created_at",
+  );
+  expect(audit.rows).toEqual([
+    {
+      action: 'model.default.update',
+      target_id: 'chat',
+      before_state: null,
+      after_state: { usage: 'chat', rawModelId: id },
+    },
+    {
+      action: 'model.default.update',
+      target_id: 'chat',
+      before_state: { usage: 'chat', rawModelId: id },
+      after_state: { usage: 'chat', rawModelId: successor },
+    },
+    {
+      action: 'model.default.clear',
+      target_id: 'chat',
+      before_state: { usage: 'chat', rawModelId: successor },
+      after_state: { usage: 'chat', rawModelId: null },
+    },
+    {
+      action: 'model.default.clear',
+      target_id: 'chat',
+      before_state: null,
+      after_state: { usage: 'chat', rawModelId: null },
+    },
+  ]);
+});
+
+it('audits the row replaced by each concurrent setter of the same usage', async () => {
+  const firstId = 'audit-first';
+  const secondId = 'audit-second';
+  const ids = [firstId, secondId];
+  const f = await providerSqlFixture(ids);
+  await f.store.importRoutes(
+    ids.map((id) => ({ ...f.route(id), capabilityMetadata: { contextWindow: 16384 } })),
+  );
+  const written = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const holder = f.peer(async (sql) => {
+    if (sql.startsWith('INSERT INTO mio_provider_platform_defaults')) {
+      written.resolve();
+      await release.promise;
+    }
+  });
+  const follower = f.peer();
+  const first = holder.adminService.updatePlatformDefault(f.principal, {
+    usage: 'chat',
+    rawModelId: firstId,
+  });
+  await written.promise;
+  const second = follower.adminService.updatePlatformDefault(f.principal, {
+    usage: 'chat',
+    rawModelId: secondId,
+  });
+  try {
+    await f.waitBlocked(follower.name);
+  } finally {
+    release.resolve();
+    await Promise.all([first, second]);
+  }
+  expect(
+    (
+      await f.pool.query(
+        "SELECT before_state,after_state FROM mio_admin_audit_logs WHERE action='model.default.update' ORDER BY created_at",
+      )
+    ).rows,
+  ).toEqual([
+    { before_state: null, after_state: { usage: 'chat', rawModelId: firstId } },
+    {
+      before_state: { usage: 'chat', rawModelId: firstId },
+      after_state: { usage: 'chat', rawModelId: secondId },
+    },
+  ]);
+});
+
+it.each([
+  ['hide', 'MODEL_HIDDEN'],
+  ['delete', 'MODEL_NOT_FOUND'],
+  ['disable', 'MODEL_ROUTE_DISABLED'],
+  ['remove', 'ADAPTER_PENDING'],
+] as const)(
+  'serializes default writes with %s in both lock orders',
+  async (mutation, mutationError) => {
+    for (const setterFirst of [true, false]) {
+      const id = 'rack';
+      const f = await providerSqlFixture([id]);
+      const chat = { ...f.route(id), capabilityMetadata: { contextWindow: 16384 } };
+      await f.store.importRoutes([
+        chat,
+        { ...findFixtureRoute('gpt-image-2', 'image.generate'), rawModelId: id },
+      ]);
+      const locked = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const holder = f.peer(async (sql) => {
+        if (
+          sql.startsWith('INSERT INTO mio_provider_catalog_models') ||
+          (sql.startsWith('SELECT') &&
+            sql.includes('FROM mio_provider_catalog_models') &&
+            sql.includes('FOR UPDATE'))
+        ) {
+          locked.resolve();
+          await release.promise;
+        }
+      });
+      const follower = f.peer();
+      const set = (peer: typeof holder) =>
+        peer.adminService.updatePlatformDefault(f.principal, { usage: 'chat', rawModelId: id });
+      const mutate = (peer: typeof holder) => {
+        switch (mutation) {
+          case 'hide':
+            return peer.adminService.updateModel(f.principal, {
+              rawModelId: id,
+              userVisible: false,
+            });
+          case 'delete':
+            return peer.adminService.deleteModel(f.principal, { rawModelId: id });
+          case 'disable':
+            return peer.store.importRoutes([{ ...chat, enabled: false }]);
+          case 'remove':
+            return peer.store.deleteRoutes(id, cli, 'chat');
+        }
+      };
+      const observed = (request: Promise<unknown>) =>
+        request.then(
+          () => null,
+          (error: unknown) => error,
+        );
+      const first = observed(setterFirst ? set(holder) : mutate(holder));
+      await locked.promise;
+      const second = observed(setterFirst ? mutate(follower) : set(follower));
+      try {
+        await f.waitBlocked(follower.name);
+      } finally {
+        release.resolve();
+      }
+      expect(await first).toBeNull();
+      expect(await second).toMatchObject({
+        code: setterFirst ? 'PLATFORM_DEFAULT_IN_USE' : mutationError,
+      });
+      expect((await f.adminService.listModels({})).platformDefaults[0]!.rawModelId).toBe(
+        setterFirst ? id : null,
+      );
+    }
+  },
+);
+
+it('cannot delete a default route created after a catalog lock miss', async () => {
+  const id = 'new-during-delete';
+  const f = await providerSqlFixture([]);
+  const readDefaults = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const deleter = f.peer(async (sql) => {
+    // The old path continued after a lock miss. Pause after its empty reference check.
+    if (sql.startsWith('SELECT usage FROM mio_provider_platform_defaults')) {
+      readDefaults.resolve();
+      await finish.promise;
+    }
+  });
+  const removal = deleter.store.deleteRoutes(id, cli, 'chat');
+  try {
+    await Promise.race([readDefaults.promise, removal]);
+    await f.store.importRoutes([{ ...f.route(id), capabilityMetadata: { contextWindow: 16384 } }]);
+    await f.adminService.updatePlatformDefault(f.principal, { usage: 'chat', rawModelId: id });
+  } finally {
+    finish.resolve();
+  }
+  expect(await removal).toEqual([]);
+  expect(await f.service.selectChat(f.actor)).toMatchObject({ modelId: id });
+});
+
+it('retains an unavailable historical personal choice without substituting the platform reference', async () => {
+  const id = 'platform-for-legacy';
+  const f = await providerSqlFixture([id]);
+  await f.store.importRoutes([{ ...f.route(id), capabilityMetadata: { contextWindow: 16384 } }]);
+  const result = await f.adminService.updatePlatformDefault(f.principal, {
+    usage: 'chat',
+    rawModelId: id,
+  });
+  const ref = result.platformDefaults[0]!.modelRef;
+  await f.pool.query(
+    `INSERT INTO mio_provider_model_preferences(provider_id,raw_model_id,usage,enabled,is_default,model_ref)
+     VALUES($1,'deleted-before-reference-backfill','chat',true,true,NULL)`,
+    [f.providerId],
+  );
+  expect((await f.service.catalog(f.actor)).defaults[0]).toEqual({
+    usage: 'chat',
+    modelRef: null,
+    source: 'user',
+    effective: false,
+    unavailableReason: 'MODEL_HIDDEN',
+    platformModelRef: ref,
+  });
+  await expect(f.service.selectChat(f.actor)).rejects.toMatchObject({
+    status: 409,
+    code: 'MODEL_DEFAULT_INVALID',
+  });
+});
+
+it('reads account-specific defaults without an admin service or upstream discovery', async () => {
+  const id = 'video-kling-v3';
+  const f = await providerSqlFixture([id]);
+  const chat = { ...f.route(id), capabilityMetadata: { contextWindow: 32768 } };
+  await f.store.importRoutes([chat, legacyVideoRouteEntries([id])[0]!]);
+  const runtime = createProviderService(
+    f.store,
+    { ...f.config, catalogWhitelist: false },
+    async () => {
+      throw new Error('EXTERNAL_REQUEST_FORBIDDEN');
+    },
+    true,
+  );
+  const a = f.actor;
+  const b = { userId: randomUUID(), sessionId: 'never-discovered' };
+  const read = async (actor: typeof a, usage: 'chat' | 'video') =>
+    (await runtime.catalog(actor)).defaults.find((item) => item.usage === usage);
+  const notSet = { status: 409, code: 'MODEL_DEFAULT_NOT_SET' };
+  const invalid = { status: 409, code: 'MODEL_DEFAULT_INVALID' };
+  const notConfigured = { status: 404, code: 'PROVIDER_NOT_CONFIGURED' };
+  const disabled = { status: 409, code: 'PROVIDER_DISABLED' };
+  const rejected = { status: 409, code: 'PROVIDER_AUTH_REJECTED' };
+  await expect(runtime.selectChat(b)).rejects.toMatchObject(notConfigured);
+  await f.pool.query(
+    "INSERT INTO mio_provider_platform_defaults(usage,raw_model_id) VALUES ('chat',$1),('video',$1)",
+    [id],
+  );
+  const selection = await runtime.selectChat(a);
+  const ref = selection.modelRef;
+  expect(await read(b, 'chat')).toEqual({
+    usage: 'chat',
+    modelRef: ref,
+    platformModelRef: ref,
+    source: 'platform',
+    effective: false,
+    unavailableReason: 'PROVIDER_NOT_CONFIGURED',
+  });
+  await expect(runtime.selectChat(b)).rejects.toMatchObject(notConfigured);
+  await expect(runtime.selectChat(b, ref)).rejects.toMatchObject(notConfigured);
+  const provider = await runtime.save(b, 0, 'synthetic-sql-key');
+  expect(await runtime.selectChat(b)).toMatchObject({
+    modelRef: ref,
+    providerConfigId: provider.id,
+  });
+  const videoPreference = await runtime.preference(b, provider.revision, ref, {
+    usage: 'video',
+    enabled: false,
+  });
+  expect(await read(b, 'video')).toMatchObject({
+    source: 'platform',
+    effective: false,
+    unavailableReason: 'MODEL_DISABLED',
+  });
+  expect(await read(a, 'video')).toMatchObject({
+    source: 'platform',
+    effective: true,
+    unavailableReason: null,
+  });
+  expect(await read(b, 'chat')).toMatchObject({ source: 'platform', effective: true });
+  const chatPreference = await runtime.preference(b, videoPreference.revision, ref, {
+    usage: 'chat',
+    enabled: false,
+  });
+  await expect(runtime.selectChat(b)).rejects.toMatchObject(invalid);
+  const stopped = await runtime.settings(b, chatPreference.revision, { enabled: false });
+  expect(await read(b, 'chat')).toMatchObject({
+    source: 'platform',
+    effective: false,
+    unavailableReason: 'PROVIDER_DISABLED',
+  });
+  await expect(runtime.selectChat(b)).rejects.toMatchObject(disabled);
+  await f.pool.query(
+    "UPDATE mio_provider_configs SET enabled=true,credential_auth_state='rejected' WHERE id=$1",
+    [provider.id],
+  );
+  expect(await read(b, 'chat')).toMatchObject({
+    source: 'platform',
+    effective: false,
+    unavailableReason: 'PROVIDER_AUTH_REJECTED',
+  });
+  await expect(runtime.selectChat(b)).rejects.toMatchObject(rejected);
+  await f.pool.query("DELETE FROM mio_provider_platform_defaults WHERE usage='chat'");
+  await expect(runtime.selectChat(b)).rejects.toMatchObject(rejected);
+  await runtime.settings(b, stopped.revision, { enabled: false });
+  await expect(runtime.selectChat(b)).rejects.toMatchObject(disabled);
+  await f.pool.query(
+    "UPDATE mio_provider_configs SET enabled=true,credential_auth_state='valid' WHERE id=$1",
+    [provider.id],
+  );
+  await expect(runtime.selectChat(b)).rejects.toMatchObject(notSet);
+  expect(await f.service.catalog(a)).toMatchObject({
+    defaults: expect.arrayContaining([
+      expect.objectContaining({
+        usage: 'video',
+        unavailableReason: 'ADAPTER_PENDING',
+        effective: false,
+      }),
+    ]),
+  });
+});

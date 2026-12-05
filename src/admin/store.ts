@@ -15,16 +15,28 @@ import type { PoolClient } from 'pg';
 import type { AuthRuntimePolicy, AuthSmsMode } from '../auth/config.ts';
 import type { DiscoveredModel } from '../integrations/onelink/models.ts';
 import type { OneLinkSsoRegisterResult } from '../integrations/onelink/sso.ts';
+import {
+  modelReference,
+  platformDefaultRouteError,
+  resolveUsageRoute,
+} from '../providers/catalog.ts';
+import {
+  platformDefaultOperations,
+  platformDefaultUsages,
+  ProviderError,
+} from '../providers/contracts.ts';
 import type {
   Category,
   PlatformCatalogModelRecord,
+  PlatformDefaultTarget,
+  PlatformDefaultUsage,
   PlatformModelOriginSource,
   PlatformRouteRecord,
   ProviderOperation,
   PlatformRouteRevisionRecord,
 } from '../providers/contracts.ts';
 import { checkProviderSchema } from '../providers/schema.ts';
-import { deleteProviderRoutes } from '../providers/store.ts';
+import { assertNoPlatformDefault, deleteProviderRoutes } from '../providers/store.ts';
 import type { AdminConfig } from './config.ts';
 import { AdminError, SMS_BYPASS_CODE_PATTERN, isAuthSmsMode } from './contracts.ts';
 import type {
@@ -32,6 +44,7 @@ import type {
   AdminAuditLogRecord,
   AdminComputeMonitoringSummary,
   AdminOneLinkSsoConfigView,
+  AdminPlatformDefault,
   AdminPrincipal,
   AdminRevisionsView,
   AdminRouteTemplateUiHints,
@@ -300,6 +313,46 @@ async function requireEnabledRoutes(client: PoolClient, rawModelIds: string[]) {
   if (missing.rows.length) throw new AdminError(HTTP_STATUS.CONFLICT, 'MODEL_ROUTE_REQUIRED');
 }
 
+async function lockCatalogModel(client: PoolClient, rawModelId: string) {
+  const result = await client.query<CatalogModelDbRow>(
+    `SELECT * FROM mio_provider_catalog_models
+     WHERE provider_type='onelink' AND raw_model_id=$1 COLLATE "C" FOR UPDATE`,
+    [rawModelId],
+  );
+  const model = result.rows[0];
+  if (!model) throw new AdminError(HTTP_STATUS.NOT_FOUND, 'MODEL_NOT_FOUND');
+  return model;
+}
+
+async function platformDefaultsView(
+  queryable: Pick<Pool, 'query'>,
+): Promise<AdminPlatformDefault[]> {
+  const { rows } = await queryable.query<
+    PlatformDefaultTarget & {
+      model_key: string;
+      display_label: string | null;
+      updated_by: string | null;
+      updated_at: Date;
+    }
+  >(
+    `SELECT d.usage,d.raw_model_id,c.model_key,c.display_label,d.updated_by,d.updated_at
+     FROM mio_provider_platform_defaults d JOIN mio_provider_catalog_models c
+       ON c.provider_type=d.provider_type AND c.raw_model_id=d.raw_model_id
+     WHERE d.provider_type='onelink'`,
+  );
+  return platformDefaultUsages.map((usage) => {
+    const row = rows.find((item) => item.usage === usage);
+    return {
+      usage,
+      rawModelId: row?.raw_model_id ?? null,
+      modelRef: row ? modelReference(row.model_key) : null,
+      displayLabel: row?.display_label ?? null,
+      updatedBy: row?.updated_by ?? null,
+      updatedAt: row?.updated_at.toISOString() ?? null,
+    };
+  });
+}
+
 export class AdminStore {
   readonly initialAuthSettings: AdminStoredAuthSettings | null;
   readonly initialCreationLogSettings: CreationLogSettings;
@@ -387,7 +440,13 @@ export class AdminStore {
         }
       }
       if (error instanceof AdminError) throw error;
+      if (error instanceof ProviderError) throw new AdminError(error.status, error.code);
       const pgErr = error as { code?: string; constraint?: string } | null;
+      if (
+        pgErr?.code === '23001' &&
+        pgErr.constraint === 'mio_provider_platform_defaults_catalog_fkey'
+      )
+        throw new AdminError(HTTP_STATUS.CONFLICT, 'PLATFORM_DEFAULT_IN_USE');
       if (pgErr?.code === '23505') {
         const constraint = pgErr.constraint ?? '';
         if (constraint.includes('template_key')) {
@@ -804,7 +863,7 @@ export class AdminStore {
   }
 
   async readUnifiedModelSources(): Promise<UnifiedModelRawSources> {
-    const [catalog, benchmark, userStats, routes] = await Promise.all([
+    const [catalog, benchmark, userStats, routes, platformDefaults] = await Promise.all([
       this.pool.query<CatalogModelDbRow>(
         "SELECT * FROM mio_provider_catalog_models WHERE provider_type='onelink'",
       ),
@@ -893,13 +952,89 @@ export class AdminStore {
       this.pool.query<PlatformRouteRecord & { updated_at: Date }>(
         "SELECT * FROM mio_provider_model_routes WHERE provider_type='onelink'",
       ),
+      platformDefaultsView(this.pool),
     ]);
     return {
       catalogRows: catalog.rows,
       benchmarkRows: benchmark.rows,
       userStatsRows: userStats.rows,
       routeRows: routes.rows,
+      platformDefaults,
     };
+  }
+
+  async updatePlatformDefault(
+    actor: AdminAccountView,
+    usage: PlatformDefaultUsage,
+    rawModelId: string | null,
+  ): Promise<AdminPlatformDefault[]> {
+    return this.transaction(async (client) => {
+      let previousModelId: string | null;
+      if (rawModelId === null) {
+        const { rows } = await client.query<{ raw_model_id: string }>(
+          `DELETE FROM mio_provider_platform_defaults WHERE provider_type='onelink' AND usage=$1
+           RETURNING raw_model_id`,
+          [usage],
+        );
+        previousModelId = rows[0]?.raw_model_id ?? null;
+      } else {
+        // Match route imports: lock the catalog key before locking or reading the operation.
+        const model = await lockCatalogModel(client, rawModelId);
+        if (!model.user_visible) throw new AdminError(HTTP_STATUS.CONFLICT, 'MODEL_HIDDEN');
+        const { rows } = await client.query<PlatformRouteRecord>(
+          `SELECT * FROM mio_provider_model_routes
+           WHERE provider_type='onelink' AND raw_model_id=$1 COLLATE "C" AND operation=$2
+           FOR UPDATE`,
+          [rawModelId, platformDefaultOperations[usage]],
+        );
+        const stored = rows[0];
+        if (stored?.enabled === false)
+          throw new AdminError(HTTP_STATUS.CONFLICT, 'MODEL_ROUTE_DISABLED');
+        let route = resolveUsageRoute(rows, rawModelId, usage);
+        if (
+          usage === 'chat' &&
+          !route &&
+          stored?.capability_metadata?.contextWindow !== undefined
+        ) {
+          // Isolate a malformed stored window from other route failures. A route without it
+          // still fails the platform default check below.
+          const capabilityMetadata = { ...stored.capability_metadata };
+          delete capabilityMetadata.contextWindow;
+          route = resolveUsageRoute(
+            [{ ...stored, capability_metadata: capabilityMetadata }],
+            rawModelId,
+            usage,
+          );
+        }
+        const reason = platformDefaultRouteError(route, true);
+        if (reason) throw new AdminError(HTTP_STATUS.CONFLICT, reason);
+        const replaced = await client.query<{ raw_model_id: string | null }>(
+          `INSERT INTO mio_provider_platform_defaults(usage,raw_model_id,updated_by)
+           VALUES($1,$2,$3) ON CONFLICT(provider_type,usage) DO UPDATE SET
+             raw_model_id=EXCLUDED.raw_model_id,updated_by=EXCLUDED.updated_by,updated_at=now()
+           RETURNING OLD.raw_model_id AS raw_model_id`,
+          [usage, rawModelId, actor.username],
+        );
+        previousModelId = replaced.rows[0]!.raw_model_id;
+      }
+      await client.query(
+        `INSERT INTO mio_admin_audit_logs(id,actor_id,actor_name,action,target_id,summary,before_state,after_state)
+         VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb)`,
+        [
+          createId(),
+          actor.id,
+          actor.username,
+          rawModelId === null ? 'model.default.clear' : 'model.default.update',
+          usage,
+          rawModelId === null
+            ? `Cleared platform default for ${usage}`
+            : `Set platform default for ${usage}`,
+          previousModelId === null ? null : JSON.stringify({ usage, rawModelId: previousModelId }),
+          JSON.stringify({ usage, rawModelId }),
+        ],
+      );
+      return platformDefaultsView(client);
+    });
   }
 
   async importCatalogModels(
@@ -1043,14 +1178,8 @@ export class AdminStore {
     },
   ): Promise<PlatformCatalogModelRecord> {
     return this.transaction(async (client) => {
-      const before = (
-        await client.query<CatalogModelDbRow>(
-          `SELECT * FROM mio_provider_catalog_models
-           WHERE provider_type='onelink' AND raw_model_id=$1 COLLATE "C" FOR UPDATE`,
-          [input.rawModelId],
-        )
-      ).rows[0];
-      if (!before) throw new AdminError(HTTP_STATUS.NOT_FOUND, 'MODEL_NOT_FOUND');
+      const before = await lockCatalogModel(client, input.rawModelId);
+      if (input.userVisible === false) await assertNoPlatformDefault(client, input.rawModelId);
       const nextDisplayLabel =
         input.displayLabel !== undefined ? input.displayLabel : before.display_label;
       const nextVendorLabel =
@@ -1114,14 +1243,7 @@ export class AdminStore {
     },
   ): Promise<number> {
     return this.transaction(async (client) => {
-      const before = (
-        await client.query<CatalogModelDbRow>(
-          `SELECT * FROM mio_provider_catalog_models
-           WHERE provider_type='onelink' AND raw_model_id=$1 COLLATE "C" FOR UPDATE`,
-          [input.rawModelId],
-        )
-      ).rows[0];
-      if (!before) throw new AdminError(HTTP_STATUS.NOT_FOUND, 'MODEL_NOT_FOUND');
+      const before = await lockCatalogModel(client, input.rawModelId);
       const deletedRoutes = await deleteProviderRoutes(client, input.rawModelId, {
         actorType: 'admin',
         actorId: actor.id,

@@ -15,6 +15,18 @@ export interface ProviderPrincipal {
 }
 export const categories = ['chat', 'image', 'video', 'voice', 'music'] as const;
 export type Category = (typeof categories)[number];
+export const platformDefaultUsages = ['chat', 'image', 'video'] as const;
+export type PlatformDefaultUsage = (typeof platformDefaultUsages)[number];
+export const platformDefaultOperations = {
+  chat: 'chat',
+  image: 'image.generate',
+  video: 'video.generate',
+} as const;
+
+export function isPlatformDefaultUsage(value: unknown): value is PlatformDefaultUsage {
+  return platformDefaultUsages.some((usage) => usage === value);
+}
+
 export const providerOperations = [
   'chat',
   'image.generate',
@@ -113,6 +125,20 @@ export interface ModelPreference {
   usage: Category;
   enabled: boolean;
   is_default: boolean;
+}
+
+export interface PlatformDefaultTarget {
+  usage: PlatformDefaultUsage;
+  raw_model_id: string;
+}
+
+export interface ModelDefaultView {
+  usage: Category;
+  modelRef: string | null;
+  source: 'user' | 'platform' | null;
+  effective: boolean;
+  unavailableReason: string | null;
+  platformModelRef: string | null;
 }
 
 export const CHAT_PROFILES = ['openai-chat', 'anthropic-messages'] as const;

@@ -1,10 +1,12 @@
 import { videoCapabilityModes, videoRouteRuntimeAvailable } from './onelink/video-route.ts';
-import { categories } from './contracts.ts';
+import { categories, isPlatformDefaultUsage } from './contracts.ts';
 import type {
   Category,
+  ModelDefaultView,
   ModelRecord,
   ModelPreference,
   PlatformCatalogModelRecord,
+  PlatformDefaultUsage,
   PlatformRouteRecord,
   ProviderOperation,
   VerificationRecord,
@@ -115,6 +117,16 @@ export function resolveEffectiveVideo(routes: readonly PlatformRouteRecord[], id
   return route && resolveVideoRoute(route);
 }
 
+export function resolveUsageRoute(
+  routes: readonly PlatformRouteRecord[],
+  id: string,
+  usage: PlatformDefaultUsage,
+) {
+  if (usage === 'chat') return resolveEffectiveChat(routes, id);
+  if (usage === 'image') return resolveEffectiveImage(routes, id);
+  return resolveEffectiveVideo(routes, id);
+}
+
 export function platformRouteError(
   route: PlatformRoute | undefined,
   preference: ModelPreference | undefined,
@@ -129,6 +141,15 @@ export function platformRouteError(
   )
     return 'ADAPTER_PENDING';
   return null;
+}
+
+export function platformDefaultRouteError(route: PlatformRoute | undefined, videoRuntime: boolean) {
+  return (
+    platformRouteError(route, undefined, videoRuntime) ??
+    (route?.operation === 'chat' && route.contextWindow === undefined
+      ? 'MODEL_CONTEXT_WINDOW_REQUIRED'
+      : null)
+  );
 }
 
 function videoReady(route: ResolvedVideoRoute, videoRuntime: boolean) {
@@ -164,10 +185,6 @@ function buildAdaptationView<Route extends PlatformRoute>(
   };
 }
 
-function platformUsage(usage: Category) {
-  return usage === 'chat' || usage === 'image' || usage === 'video';
-}
-
 type CatalogContext = ReturnType<typeof catalogContext>;
 function catalogContext(state: ProviderCatalogState, videoRuntime: boolean) {
   const row = state.id === null ? null : state;
@@ -191,35 +208,73 @@ function catalogContext(state: ProviderCatalogState, videoRuntime: boolean) {
   return { row, models, catalog, routes, preferences, verifications, videoRuntime };
 }
 
-function defaultModelView(context: CatalogContext, usage: Category, preference?: ModelPreference) {
-  if (!preference)
-    return { usage, modelRef: null, effective: false, unavailableReason: 'MODEL_DEFAULT_NOT_SET' };
-  const { row, models, routes, catalog, videoRuntime } = context;
-  const id = preference.raw_model_id;
-  const platform = catalog.get(id);
-  const personal = models.get(id);
-  const platformDefault = platformUsage(usage);
-  const key = platformDefault ? platform?.model_key : personal?.model_key;
-  const modelRef = key ? modelReference(key) : preference.model_ref;
-  const modelRoutes = routes.get(id) ?? [];
-  const route =
-    usage === 'chat'
-      ? resolveEffectiveChat(modelRoutes, id)
-      : usage === 'image'
-        ? resolveEffectiveImage(modelRoutes, id)
-        : usage === 'video'
-          ? resolveEffectiveVideo(modelRoutes, id)
-          : undefined;
+/** The same snapshot decides the visible default and unbound chat selection. */
+export function resolveModelDefault(
+  state: ProviderCatalogState,
+  usage: Category,
+  videoRuntime: boolean,
+) {
+  const personalDefault = state.preferences.find((item) => item.usage === usage && item.is_default);
+  const platformTarget = state.platform_defaults.find((item) => item.usage === usage);
+  const target = personalDefault ?? platformTarget;
+  if (!target) {
+    const view: ModelDefaultView = {
+      usage,
+      modelRef: null,
+      source: null,
+      effective: false,
+      unavailableReason: 'MODEL_DEFAULT_NOT_SET',
+      platformModelRef: null,
+    };
+    return { view, model: undefined, route: undefined };
+  }
+  const platformModel =
+    platformTarget &&
+    state.catalog_models.find((item) => item.raw_model_id === platformTarget.raw_model_id);
+  const platformModelRef = platformModel ? modelReference(platformModel.model_key) : null;
+  const source = personalDefault ? 'user' : 'platform';
+  const id = target.raw_model_id;
+  const model =
+    id === platformTarget?.raw_model_id
+      ? platformModel
+      : state.catalog_models.find((item) => item.raw_model_id === id);
+  const supported = isPlatformDefaultUsage(usage);
+  const key = supported
+    ? model?.model_key
+    : state.models.find((item) => item.raw_model_id === id)?.model_key;
+  const preference =
+    personalDefault ??
+    state.preferences.find((item) => item.usage === usage && item.raw_model_id === id);
+  const route = supported ? resolveUsageRoute(state.routes, id, usage) : undefined;
   const reason =
-    providerReadinessError(row) ??
-    (!platformDefault
+    providerReadinessError(state.id === null ? null : state) ??
+    (!supported
       ? 'MODEL_USAGE_UNSUPPORTED'
-      : !platform?.user_visible
+      : !model?.user_visible
         ? 'MODEL_HIDDEN'
-        : preference.enabled
-          ? platformRouteError(route, preference, videoRuntime)
-          : 'MODEL_DISABLED');
-  return { usage, modelRef, effective: reason === null, unavailableReason: reason };
+        : preference?.enabled === false
+          ? 'MODEL_DISABLED'
+          : source === 'platform'
+            ? platformDefaultRouteError(route, videoRuntime)
+            : platformRouteError(route, preference, videoRuntime));
+  let modelRef = platformModelRef;
+  if (personalDefault) {
+    const currentRef = key ? modelReference(key) : null;
+    // A catalog row recreated under the same raw ID can have a new public reference.
+    modelRef =
+      reason === null
+        ? (currentRef ?? personalDefault.model_ref)
+        : (personalDefault.model_ref ?? currentRef);
+  }
+  const view: ModelDefaultView = {
+    usage,
+    modelRef,
+    source,
+    effective: reason === null,
+    unavailableReason: reason,
+    platformModelRef,
+  };
+  return { view, model, route };
 }
 
 function modelItem(
@@ -230,7 +285,7 @@ function modelItem(
   classification: Category,
   key: string,
   id: string,
-  defaults: ReturnType<typeof defaultModelView>[],
+  defaults: ModelDefaultView[],
 ) {
   const { row, routes, preferences, verifications, videoRuntime } = context;
   const modelRoutes = routes.get(id) ?? [];
@@ -329,13 +384,7 @@ export function catalogView(
   videoRuntime = false,
 ) {
   const context = catalogContext(state, videoRuntime);
-  const defaults = categories.map((usage) =>
-    defaultModelView(
-      context,
-      usage,
-      state.preferences.find((p) => p.usage === usage && p.is_default),
-    ),
-  );
+  const defaults = categories.map((usage) => resolveModelDefault(state, usage, videoRuntime).view);
   const items = new Map<string, ReturnType<typeof modelItem>>();
   for (const platform of state.catalog_models) {
     if (!platform.user_visible) continue;
@@ -344,7 +393,7 @@ export function catalogView(
     const route = routes.find(
       (item) =>
         item.enabled &&
-        platformUsage(item.classification) &&
+        isPlatformDefaultUsage(item.classification) &&
         (!category || item.classification === category),
     );
     if (!route) continue;
@@ -362,7 +411,7 @@ export function catalogView(
       ),
     );
   }
-  if (!category || !platformUsage(category)) {
+  if (!category || !isPlatformDefaultUsage(category)) {
     for (const model of state.models) {
       const id = model.raw_model_id;
       if (id === null || items.has(id)) continue;
@@ -370,11 +419,11 @@ export function catalogView(
       if (platform ? !platform.user_visible : whitelist) continue;
       const declaration = context.routes
         .get(id)
-        ?.find((route) => !platformUsage(route.classification));
+        ?.find((route) => !isPlatformDefaultUsage(route.classification));
       const classification = declaration?.classification ?? platform?.category;
       if (
         !classification ||
-        platformUsage(classification) ||
+        isPlatformDefaultUsage(classification) ||
         (category && category !== classification)
       )
         continue;

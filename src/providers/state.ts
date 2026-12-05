@@ -5,6 +5,7 @@ import type {
   ModelRecord,
   ModelPreference,
   PlatformCatalogModelRecord,
+  PlatformDefaultTarget,
   PlatformRouteRecord,
   VerificationRecord,
 } from './contracts.ts';
@@ -39,13 +40,15 @@ interface ProviderModelData {
 }
 
 export type ProviderState = ProviderRow & ProviderModelData;
-export type ProviderCatalogState = ProviderState | ({ id: null } & ProviderModelData);
+export type ProviderCatalogState = (ProviderState | ({ id: null } & ProviderModelData)) & {
+  platform_defaults: PlatformDefaultTarget[];
+};
 
 export const providerStateSQL = (includeVerifications = true) => `SELECT c.*,
   COALESCE((SELECT jsonb_agg(m ORDER BY m.raw_model_id COLLATE "C",m.model_key)
     FROM mio_provider_models m WHERE m.provider_id=c.id),'[]') AS models,
   COALESCE((SELECT jsonb_agg(p) FROM mio_provider_model_preferences p WHERE p.provider_id=c.id),'[]') AS preferences,
-  scoped.routes, scoped.catalog_models${
+  scoped.routes, scoped.catalog_models, scoped.platform_defaults${
     includeVerifications
       ? `,
   COALESCE((SELECT jsonb_agg(v) FROM mio_provider_model_verifications v WHERE v.provider_id=c.id),'[]') AS verifications`
@@ -54,13 +57,16 @@ export const providerStateSQL = (includeVerifications = true) => `SELECT c.*,
   FROM (VALUES ('onelink'::text)) platform(provider_type)
   LEFT JOIN mio_provider_configs c ON c.owner_id=$1 AND c.provider_type=platform.provider_type
   CROSS JOIN LATERAL (
-    WITH catalog AS MATERIALIZED (
+    WITH defaults AS MATERIALIZED (
+      SELECT usage,raw_model_id FROM mio_provider_platform_defaults
+      WHERE provider_type=platform.provider_type
+    ), catalog AS MATERIALIZED (
       SELECT cat.* FROM mio_provider_catalog_models cat
       WHERE cat.provider_type=platform.provider_type AND (
         (cat.user_visible AND EXISTS (
           SELECT 1 FROM mio_provider_model_routes r WHERE r.provider_type=cat.provider_type
             AND r.raw_model_id=cat.raw_model_id AND r.enabled AND r.operation NOT LIKE 'audio.%'
-        )) OR EXISTS (
+        )) OR cat.raw_model_id IN (SELECT raw_model_id FROM defaults) OR EXISTS (
           SELECT 1 FROM mio_provider_model_preferences p
           WHERE p.provider_id=c.id AND p.raw_model_id=cat.raw_model_id
         ) OR EXISTS (
@@ -69,6 +75,7 @@ export const providerStateSQL = (includeVerifications = true) => `SELECT c.*,
       )
     )
     SELECT
+      COALESCE((SELECT jsonb_agg(d) FROM defaults d),'[]') AS platform_defaults,
       COALESCE((SELECT jsonb_agg(r ORDER BY r.raw_model_id COLLATE "C",r.operation)
         FROM mio_provider_model_routes r
         WHERE r.provider_type=platform.provider_type AND (

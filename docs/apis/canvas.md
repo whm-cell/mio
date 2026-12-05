@@ -336,7 +336,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 输入：`{requestId,nodeId,baseRevision,expectedOutputVersion,operation,modelRef?,expectedCapabilitiesVersion?,parameters}`。支持下列操作。
 
-- `text.generate` 在文本节点执行单轮无会话文本请求。可传 `modelRef`，否则采用本人默认聊天模型。参数只接受可选 `prompt`。
+- `text.generate` 在文本节点执行单轮无会话文本请求。省略 `modelRef` 时按[聊天默认规则](providers.md#get-apiv1providersonelinkmodels)选择模型。参数只接受可选 `prompt`。
 - `image.generate` 以已选文本及请求提示词生成图片，按路由能力接受参考图。
 - `image.edit` 使用参考图编辑，按路由能力接受 `maskAssetId` 的 PNG 蒙版。
 - `image.outpaint` 使用 `geometry` 的 `left,top,right,bottom` 四个整数，模型路由须显式开放 `allowOutpaintGeometry`。

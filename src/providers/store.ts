@@ -7,11 +7,12 @@ import { createLogger } from '@mio/foundation/logging';
 import { createId } from '@mio/foundation/identifiers';
 import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
-import { ProviderError } from './contracts.ts';
+import { isPlatformDefaultUsage, platformDefaultOperations, ProviderError } from './contracts.ts';
 import type {
   Discovery,
   ProviderView,
   Category,
+  PlatformDefaultUsage,
   PlatformRouteRecord,
   ProviderOperation,
   RouteRevisionAction,
@@ -29,12 +30,14 @@ import {
   legacyReference,
   modelReferenceKey,
   platformModelError,
+  platformDefaultRouteError,
   platformRouteError,
   voiceMembershipError,
   modelReference,
   resolveEffectiveChat,
   resolveEffectiveImage,
   resolveEffectiveVideo,
+  resolveUsageRoute,
 } from './catalog.ts';
 import {
   bindRouteImport,
@@ -256,12 +259,24 @@ export class ProviderStore {
   async preference(
     owner: string,
     expected: number,
-    modelRef: string,
+    modelRef: string | null,
     usage: Category | undefined,
     patch: ModelPatch,
   ): Promise<ProviderView> {
     return this.transaction(async (client) => {
       const row = await this.locked(client, owner, expected);
+      if (
+        patch.isDefault === false &&
+        isPlatformDefaultUsage(usage) &&
+        !('enabled' in patch || 'name' in patch || 'description' in patch)
+      ) {
+        await client.query(
+          'UPDATE mio_provider_model_preferences SET is_default=false,updated_at=now() WHERE provider_id=$1 AND usage=$2 AND is_default',
+          [row.id, usage],
+        );
+        return this.advancePreferenceRevision(client, row.id);
+      }
+      if (modelRef === null) throw new ProviderError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
       const state = (
         await client.query<ProviderState>(
           providerModelStateSQL,
@@ -271,7 +286,7 @@ export class ProviderStore {
       const platform = state.catalog_models[0];
       const personal = state.models[0];
       if ('enabled' in patch || 'isDefault' in patch) {
-        if (usage !== 'chat' && usage !== 'image' && usage !== 'video') {
+        if (!isPlatformDefaultUsage(usage)) {
           const reason = voiceMembershipError(
             state,
             personal,
@@ -283,12 +298,7 @@ export class ProviderStore {
         const modelError = platformModelError(state, modelRef);
         if (modelError) throw new ProviderError(HTTP_STATUS.CONFLICT, modelError);
         const id = platform!.raw_model_id;
-        const route =
-          usage === 'chat'
-            ? resolveEffectiveChat(state.routes, id)
-            : usage === 'image'
-              ? resolveEffectiveImage(state.routes, id)
-              : resolveEffectiveVideo(state.routes, id);
+        const route = resolveUsageRoute(state.routes, id, usage);
         const routeError = platformRouteError(route, undefined, true);
         if (routeError) throw new ProviderError(HTTP_STATUS.CONFLICT, routeError);
         const old = state.preferences.find((p) => p.usage === usage);
@@ -339,15 +349,18 @@ export class ProviderStore {
           ],
         );
       }
-      return providerView(
-        (
-          await client.query<ProviderRow>(
-            'UPDATE mio_provider_configs SET revision=revision+1,updated_at=now() WHERE id=$1 RETURNING *',
-            [row.id],
-          )
-        ).rows[0]!,
-      );
+      return this.advancePreferenceRevision(client, row.id);
     });
+  }
+  private async advancePreferenceRevision(
+    client: PoolClient,
+    providerId: string,
+  ): Promise<ProviderView> {
+    const updated = await client.query<ProviderRow>(
+      'UPDATE mio_provider_configs SET revision=revision+1,updated_at=now() WHERE id=$1 RETURNING *',
+      [providerId],
+    );
+    return providerView(updated.rows[0]!);
   }
   /** Controlled deployment or admin route import. Never creates user catalog members or sets verified. */
   async importRouteEntries(
@@ -460,7 +473,9 @@ export class ProviderStore {
         else inserted += 1;
       }
       if (writes.length) {
-        await client.query(
+        const changedDefaults = await client.query<
+          PlatformRouteRecord & { usage: PlatformDefaultUsage }
+        >(
           `WITH incoming AS MATERIALIZED (
           SELECT * FROM jsonb_to_recordset($1::jsonb) AS i(
             "providerType" text,"rawModelId" text,operation text,vendor text,driver text,classification text,
@@ -475,16 +490,34 @@ export class ProviderStore {
           ) SELECT "providerType","rawModelId",operation,vendor,driver,classification,"submitPath","editPath",
             "queryPathTemplate","paramSpec","requestDefaults","outputSpec","capabilityMetadata",
             "sourceKind",source,"sourceVersion",enabled,"declarationVersion" FROM incoming WHERE "isNew"
-            ORDER BY "rawModelId" COLLATE "C",operation COLLATE "C" RETURNING raw_model_id
-        ) UPDATE mio_provider_model_routes r SET vendor=i.vendor,driver=i.driver,classification=i.classification,
+            ORDER BY "rawModelId" COLLATE "C",operation COLLATE "C" RETURNING *
+        ), updated AS (
+          UPDATE mio_provider_model_routes r SET vendor=i.vendor,driver=i.driver,classification=i.classification,
           submit_path=i."submitPath",edit_path=i."editPath",query_path_template=i."queryPathTemplate",
           param_spec=i."paramSpec",request_defaults=i."requestDefaults",output_spec=i."outputSpec",
           capability_metadata=i."capabilityMetadata",source_kind=i."sourceKind",source=i.source,
           source_version=i."sourceVersion",enabled=i.enabled,declaration_version=i."declarationVersion",updated_at=now()
           FROM incoming i WHERE NOT i."isNew" AND r.provider_type=i."providerType"
-            AND r.raw_model_id=i."rawModelId" COLLATE "C" AND r.operation=i.operation`,
-          [JSON.stringify(writes)],
+            AND r.raw_model_id=i."rawModelId" COLLATE "C" AND r.operation=i.operation
+          RETURNING r.*
+        )
+        SELECT d.usage,changed.* FROM mio_provider_platform_defaults d
+        JOIN (SELECT * FROM inserted UNION ALL SELECT * FROM updated) changed
+          ON changed.provider_type=d.provider_type AND changed.raw_model_id=d.raw_model_id
+            AND changed.operation=($2::jsonb ->> d.usage)
+        WHERE d.provider_type='onelink'`,
+          [JSON.stringify(writes), JSON.stringify(platformDefaultOperations)],
         );
+        // This statement starts after acquiring the catalog locks and sees prior committed defaults.
+        for (const route of changedDefaults.rows) {
+          if (
+            platformDefaultRouteError(
+              resolveUsageRoute([route], route.raw_model_id, route.usage),
+              true,
+            )
+          )
+            throw new ProviderError(HTTP_STATUS.CONFLICT, 'PLATFORM_DEFAULT_IN_USE');
+        }
         await client.query(
           `INSERT INTO mio_provider_model_route_revisions (
           id,provider_type,raw_model_id,operation,declaration_version,action,actor_type,actor_id,actor_name,summary,before_route,after_route
@@ -511,10 +544,12 @@ export class ProviderStore {
     operation?: ProviderOperation,
   ): Promise<RouteRevisionResult[]> {
     return this.transaction(async (client) => {
-      await client.query(
+      const catalog = await client.query(
         "SELECT model_key FROM mio_provider_catalog_models WHERE provider_type='onelink' AND raw_model_id=$1 FOR UPDATE",
         [rawModelId],
       );
+      // A miss does not lock the key. A later statement could see a concurrently created model.
+      if (!catalog.rows.length) return [];
       return deleteProviderRoutes(client, rawModelId, actor, operation);
     });
   }
@@ -765,6 +800,25 @@ export class ProviderStore {
     return (this.closing ??= this.pool.end());
   }
 }
+
+/** The caller must hold the model catalog lock so a setter cannot attach a new default. */
+export async function assertNoPlatformDefault(
+  client: PoolClient,
+  rawModelId: string,
+  operation?: ProviderOperation,
+) {
+  const references = await client.query<{ usage: PlatformDefaultUsage }>(
+    'SELECT usage FROM mio_provider_platform_defaults WHERE provider_type=\'onelink\' AND raw_model_id=$1 COLLATE "C"',
+    [rawModelId],
+  );
+  if (
+    references.rows.some(
+      ({ usage }) => operation === undefined || platformDefaultOperations[usage] === operation,
+    )
+  )
+    throw new ProviderError(HTTP_STATUS.CONFLICT, 'PLATFORM_DEFAULT_IN_USE');
+}
+
 async function hideCatalogWithoutRoutes(client: PoolClient, rawIds: string[]) {
   await client.query(
     `UPDATE mio_provider_catalog_models c SET user_visible=false,updated_at=now()
@@ -784,6 +838,7 @@ export async function deleteProviderRoutes(
   actor: RouteRevisionActor,
   operation?: ProviderOperation,
 ): Promise<RouteRevisionResult[]> {
+  await assertNoPlatformDefault(client, rawModelId, operation);
   const rows = (
     await client.query<PlatformRouteRecord>(
       `SELECT * FROM mio_provider_model_routes WHERE provider_type='onelink'

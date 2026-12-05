@@ -3,6 +3,7 @@ import type { AuthRuntimePolicy, AuthSmsMode } from '../auth/config.ts';
 import type {
   Category,
   PlatformCatalogModelRecord,
+  PlatformDefaultUsage,
   PlatformModelOriginSource,
   PlatformRouteRecord,
   PlatformRouteRevisionRecord,
@@ -101,6 +102,7 @@ export interface AdminModelCatalogItem {
   } | null;
   readonly videoRouteMeta: {
     readonly enabled: boolean;
+    readonly runtimeAvailable: boolean;
     readonly declarationVersion: number;
     readonly driver: string;
     readonly vendor: string;
@@ -126,6 +128,15 @@ export interface AdminCatalogSummary {
   readonly configuredDisabled: number;
   readonly pendingRoutes: number;
   readonly hiddenFromUsers: number;
+}
+
+export interface AdminPlatformDefault {
+  readonly usage: PlatformDefaultUsage;
+  readonly rawModelId: string | null;
+  readonly modelRef: string | null;
+  readonly displayLabel: string | null;
+  readonly updatedBy: string | null;
+  readonly updatedAt: string | null;
 }
 
 export interface AdminRouteTemplateUiHints {
@@ -207,6 +218,7 @@ export interface UnifiedModelRawSources {
     sample_metadata: Record<string, unknown> | null;
   }[];
   readonly routeRows: readonly (PlatformRouteRecord & { updated_at: Date })[];
+  readonly platformDefaults: AdminPlatformDefault[];
 }
 
 export interface AdminRevisionsView {

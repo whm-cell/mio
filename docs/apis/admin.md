@@ -150,7 +150,7 @@
 
 身份：当前登录管理员。
 
-输入：`{items}`，单批 1 至 500 项，每项支持 `{rawModelId,displayLabel?,vendorLabel?,category?,description?,supplierMetadata?,userVisible?,callNotes?}`。
+输入：`{items}`，单批 1 至 500 项，每项支持 `{rawModelId,displayLabel?,vendorLabel?,category?,description?,supplierMetadata?,userVisible?,callNotes?}`。省略 `category` 时根据型号 ID 推断分类。显式传入 `null` 或空字符串时，新模型的主表分类存为 `null`。
 
 成功：200 `{imported,updated,skipped}`，其中 `updated=0`。已存在的 ID 计入 skipped 并保留平台配置。
 
@@ -165,6 +165,8 @@
 输入：可选查询参数 `q`（关键词）、`category`（`chat|image|video|voice|music`）、`status`（`enabled|disabled|pending`）、`visibility`（`visible|hidden`）。
 
 成功：200 `{summary,items,platformDefaults}`。以平台模型主表 `mio_provider_catalog_models` 为权威来源，合并探测命中标记、跨用户脱敏发现/实测统计、平台路由及可见状态，不暴露普通用户账号明细或私有凭据。每个模型的 `audioRoutes` 返回语音操作的 `operation`、`route`、`enabled`、`declarationVersion`、`verifiedUserCount` 和 `updatedAt`。`status` 筛选和路由汇总包含语音操作。实测人数按 raw ID 及操作聚合本人记录。chat、image、video 核对凭据与路由声明版本以及操作、驱动，语音还核对当前成功发现版本。
+
+存在图片路由时，`imageRouteMeta.runtimeAvailable` 必为布尔值，路由已启用、可按运行时规则解析且满足异步执行要求时为 `true`。要求异步的路由须声明支持异步 `generate`。无图片路由时 `imageRouteMeta` 为 `null`。
 
 存在视频路由时，`videoRouteMeta.runtimeAvailable` 必为布尔值，表示该声明是否可解析且具备运行支持。模型上架状态与路由启停分别由 `policy.userVisible` 和 `videoRouteMeta.enabled` 表示。无视频路由时 `videoRouteMeta` 为 null。
 
@@ -264,7 +266,7 @@
 
 输入：无查询参数。
 
-成功：200 `{drivers:{chat,image,audio},categories,items}`，返回服务端已实现的协议驱动枚举及数据库中按 `sortOrder` 排序的全部动态快捷配置模板（含 `routeTemplate` 与 `uiHints`）。
+成功：200 `{drivers:{chat,image,video,audio},categories,items}`，返回服务端已实现的协议驱动枚举及数据库中按 `sortOrder` 排序的全部动态快捷配置模板（含 `routeTemplate` 与 `uiHints`）。
 
 错误：见共同约定。
 

@@ -27,10 +27,11 @@ it('protects only the referenced operations and rolls back rejected publish, rol
       updatedBy: f.account.username,
     });
   }
-  expect(
-    new Set((await f.adminService.listModels({})).platformDefaults.map((item) => item.modelRef))
-      .size,
-  ).toBe(1);
+  const catalog = await f.adminService.listModels({});
+  expect(catalog.items).toMatchObject([
+    { rawModelId: id, imageRouteMeta: { enabled: true, runtimeAvailable: true } },
+  ]);
+  expect(new Set(catalog.platformDefaults.map((item) => item.modelRef)).size).toBe(1);
   // A runnable update to a referenced route still succeeds.
   await expect(
     f.store.importRoutes([{ ...chat, sourceVersion: 'new-source' }]),
@@ -67,9 +68,14 @@ it('protects only the referenced operations and rolls back rejected publish, rol
   await expect(
     f.adminService.deleteRoute(f.principal, { rawModelId: id, operation: 'image.generate' }),
   ).resolves.toMatchObject({ deleted: { operation: 'image.generate' } });
-  expect(
-    (await f.adminService.listModels({})).platformDefaults.map((item) => item.rawModelId),
-  ).toEqual([id, null, id]);
+  const afterDelete = await f.adminService.listModels({});
+  expect(afterDelete.items).toMatchObject([
+    { rawModelId: id, imageRoute: null, imageRouteMeta: null },
+  ]);
+  expect(afterDelete.platformDefaults.map((item) => item.rawModelId)).toEqual([id, null, id]);
+  await expect(
+    f.adminService.updatePlatformDefault(f.principal, { usage: 'image', rawModelId: id }),
+  ).rejects.toMatchObject({ status: 409, code: 'ADAPTER_PENDING' });
   await expect(f.store.deleteRoutes(id, cli, 'chat')).rejects.toMatchObject(inUse);
 });
 

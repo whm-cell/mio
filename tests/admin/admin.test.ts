@@ -412,7 +412,7 @@ it('seeds dynamic DB protocol templates once, supports full template CRUD, and n
   const list1 = (await (
     await requestApi('/api/v1/admin/templates', 'GET', undefined, adminCookie)
   ).json()) as {
-    drivers: { chat: string[]; image: string[]; video: string[] };
+    drivers: { chat: string[]; image: string[]; video: string[]; audio: string[] };
     items: {
       id: string;
       templateKey: string;
@@ -430,6 +430,7 @@ it('seeds dynamic DB protocol templates once, supports full template CRUD, and n
     'veo-videos',
     'happyhorse-videos',
   ]);
+  expect(list1.drivers.audio).toEqual(['minimax-voices', 'minimax-tts', 'minimax-clone']);
   expect(list1.items).toHaveLength(7);
 
   // Invalid routeTemplate is rejected with 400 ROUTE_INVALID
@@ -706,6 +707,7 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
   for (const body of [
     { items: [{ rawModelId: 'rejected' }], overwriteMetadata: true },
     { items: [{ rawModelId: 'rejected', allowUndiscovered: true }] },
+    { items: [{ rawModelId: 'rejected', category: 'unknown' }] },
   ]) {
     const response = await requestApi('/api/v1/admin/models/import', 'POST', body, adminCookie);
     expect(response.status).toBe(400);
@@ -1199,6 +1201,42 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
   expect(candidatesRes.newCount).toBe(1); // internal-embedding-v1
 });
 
+it('infers the import category only when the field is omitted', async () => {
+  const prefix = 'image-import-category';
+  const omitted = `${prefix}-omitted`;
+  const explicitNull = `${prefix}-null`;
+  const empty = `${prefix}-empty`;
+  const imported = await requestApi(
+    '/api/v1/admin/models/import',
+    'POST',
+    {
+      items: [
+        { rawModelId: omitted },
+        { rawModelId: explicitNull, category: null },
+        { rawModelId: empty, category: '' },
+      ],
+    },
+    adminCookie,
+  );
+  expect(imported.status).toBe(200);
+  expect(await imported.json()).toEqual({ imported: 3, updated: 0, skipped: 0 });
+
+  const response = await requestApi(
+    `/api/v1/admin/models?q=${prefix}`,
+    'GET',
+    undefined,
+    adminCookie,
+  );
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({
+    items: [
+      { rawModelId: empty, category: null, policy: { userVisible: false } },
+      { rawModelId: explicitNull, category: null, policy: { userVisible: false } },
+      { rawModelId: omitted, category: 'image', policy: { userVisible: false } },
+    ],
+  });
+});
+
 it('reports runtime availability for each declared video route over HTTP', async () => {
   await providerStore.importRoutes([
     ...legacyVideoRouteEntries(['video-kling-v3', 'veo-3.1']),
@@ -1227,6 +1265,70 @@ it('reports runtime availability for each declared video route over HTTP', async
       expect.objectContaining({ rawModelId: 'video-runtime-chat-only', videoRouteMeta: null }),
     ]),
   });
+});
+
+it('reports image route runtime availability consistently with default eligibility over HTTP', async () => {
+  const models = '/api/v1/admin/models';
+  const ready = 'image-runtime-ready';
+  const pending = 'image-runtime-edit-only';
+  const editable = findFixtureRoute('gpt-image-2', 'image.generate');
+  const published = await requestApi(
+    '/api/v1/admin/routes',
+    'POST',
+    {
+      routes: [
+        { ...findFixtureRoute('image-kling-v3', 'image.generate'), rawModelId: ready },
+        {
+          ...editable,
+          rawModelId: pending,
+          queryPathTemplate: '/v1/images/tasks/{task_id}',
+          paramSpec: {
+            ...editable.paramSpec,
+            requiresAsync: true,
+            async: { operations: ['edit'], maxQueries: 16, maxAgeSeconds: 3600 },
+          },
+        },
+      ],
+    },
+    adminCookie,
+  );
+  expect(published.status, await published.clone().text()).toBe(200);
+  for (const rawModelId of [ready, pending]) {
+    const visible = await requestApi(
+      models,
+      'PATCH',
+      { rawModelId, userVisible: true },
+      adminCookie,
+    );
+    expect(visible.status).toBe(200);
+  }
+
+  const response = await requestApi(`${models}?q=image-runtime-`, 'GET', undefined, adminCookie);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({
+    items: [
+      {
+        rawModelId: pending,
+        imageRoute: { paramSpec: { requiresAsync: true, async: { operations: ['edit'] } } },
+        imageRouteMeta: { enabled: true, runtimeAvailable: false },
+      },
+      { rawModelId: ready, imageRouteMeta: { enabled: true, runtimeAvailable: true } },
+    ],
+  });
+
+  const setDefault = (rawModelId: string | null) =>
+    requestApi(`${models}/defaults`, 'PUT', { usage: 'image', rawModelId }, adminCookie);
+  const rejected = await setDefault(pending);
+  expect(rejected.status).toBe(409);
+  expect(await rejected.json()).toMatchObject({ error: { code: 'ADAPTER_PENDING' } });
+  const configured = await setDefault(ready);
+  expect(configured.status).toBe(200);
+  expect(await configured.json()).toMatchObject({
+    platformDefaults: expect.arrayContaining([
+      expect.objectContaining({ usage: 'image', rawModelId: ready, modelRef: expect.any(String) }),
+    ]),
+  });
+  expect((await setDefault(null)).status).toBe(200);
 });
 
 it('serves live platform defaults, preserves invalid personal defaults and clears them by usage over HTTP', async () => {

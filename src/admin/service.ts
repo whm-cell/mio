@@ -35,6 +35,7 @@ import {
 } from '../providers/contracts.ts';
 import type { Category, PlatformRouteRecord } from '../providers/contracts.ts';
 import {
+  resolveImageRoute,
   resolveVideoRoute,
   serializeRouteInputSnapshot,
   validateModelRouteEntry,
@@ -811,7 +812,10 @@ export function createAdminService(
           vendorLabel:
             parseOptionalVendorLabel(raw.vendorLabel) ??
             inferHeuristicVendor(raw.rawModelId, supplierMetadata),
-          category: parseOptionalCategory(raw.category) ?? inferHeuristicCategory(raw.rawModelId),
+          category:
+            raw.category === undefined
+              ? inferHeuristicCategory(raw.rawModelId)
+              : (parseOptionalCategory(raw.category) ?? null),
           description: parseOptionalBoundedString(raw.description, 1000) ?? descriptionFromSupplier,
           supplierMetadata,
           userVisible: raw.userVisible ?? false,
@@ -981,6 +985,7 @@ export function createAdminService(
           const chat = chatRoutes.get(rawModelId);
           const image = imageRoutes.get(rawModelId);
           const video = videoRoutes.get(rawModelId);
+          const resolvedImage = image && resolveImageRoute(image);
           const resolvedVideo = video && resolveVideoRoute(video);
           const voice = audioRoutes.get(rawModelId) ?? [];
           const category: Category | null =
@@ -1031,6 +1036,7 @@ export function createAdminService(
             imageRouteMeta: image
               ? {
                   enabled: image.enabled,
+                  runtimeAvailable: resolvedImage?.asyncReady === true,
                   declarationVersion: image.declaration_version,
                   driver: image.driver,
                   vendor: image.vendor,

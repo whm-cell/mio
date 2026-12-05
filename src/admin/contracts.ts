@@ -95,6 +95,7 @@ export interface AdminModelCatalogItem {
   } | null;
   readonly imageRouteMeta: {
     readonly enabled: boolean;
+    readonly runtimeAvailable: boolean;
     readonly declarationVersion: number;
     readonly driver: string;
     readonly vendor: string;

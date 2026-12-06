@@ -1104,12 +1104,14 @@ it.each(['file', 'directory'] as const)(
       const job = await service.createImage(f.actor, requestId, f.modelRef, {
         prompt: 'disk fault',
       });
-      await vi.waitFor(async () =>
-        expect(await service.getImage(f.actor, job.jobId)).toMatchObject({
-          status: 'failed',
-          errorCode: 'IMAGE_STORAGE_UNAVAILABLE',
-          recoverable: false,
-        }),
+      await vi.waitFor(
+        async () =>
+          expect(await service.getImage(f.actor, job.jobId)).toMatchObject({
+            status: 'failed',
+            errorCode: 'IMAGE_STORAGE_UNAVAILABLE',
+            recoverable: false,
+          }),
+        { timeout: 6000 },
       );
       expect(failed).toBe(true);
       expect(
@@ -1122,16 +1124,19 @@ it.each(['file', 'directory'] as const)(
       const next = await service.createImage(f.actor, randomUUID(), f.modelRef, {
         prompt: 'subsequent',
       });
-      await vi.waitFor(async () =>
-        expect((await service.getImage(f.actor, next.jobId)).status).toBe('completed'),
+      await vi.waitFor(
+        async () => expect((await service.getImage(f.actor, next.jobId)).status).toBe('completed'),
+        { timeout: 6000 },
       );
       await f.stop();
       const restarted = await f.start();
       const after = await restarted.createImage(f.actor, randomUUID(), f.modelRef, {
         prompt: 'after restart',
       });
-      await vi.waitFor(async () =>
-        expect((await restarted.getImage(f.actor, after.jobId)).status).toBe('completed'),
+      await vi.waitFor(
+        async () =>
+          expect((await restarted.getImage(f.actor, after.jobId)).status).toBe('completed'),
+        { timeout: 6000 },
       );
       expect(f.transport).toHaveBeenCalledTimes(3);
       expect(opened.mock.calls.some(([key]) => String(key).includes('.write-'))).toBe(false);

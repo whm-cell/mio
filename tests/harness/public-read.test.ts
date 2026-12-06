@@ -20,7 +20,8 @@ async function fixture() {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'mio-public-read-')));
   scratch.push(root);
   const catalog = await documentCatalog(project);
-  const prd = catalog.documents.find((entry) => entry.kind === 'prd')!.identity;
+  const prdEntry = catalog.documents.find((entry) => entry.kind === 'prd')!;
+  const prd = prdEntry.identity;
   const book = structuredClone((await readBook(project, prd, catalog)).book);
   const paths = bookPaths(prd, catalog);
   book.results[0]!.verification = 'Synthetic pagination observation. '.repeat(200);
@@ -30,12 +31,11 @@ async function fixture() {
     [paths.records]: json(book),
     [paths.report]: renderBook(book, paths.currentPath),
   };
-  for (const entry of catalog.documents)
+  for (const entry of catalog.documents.filter((entry) => entry.registry === prdEntry.registry))
     for (const path of new Set([entry.path, ...(entry.aliases ?? [])]))
       files[path] = await readFile(join(project, path), 'utf8');
   files[taskIndexPath] = taskIndex;
-  for (const registry of catalog.registries)
-    files[registry] = await readFile(join(project, registry), 'utf8');
+  files[prdEntry.registry] = await readFile(join(project, prdEntry.registry), 'utf8');
   for (const [path, bytes] of Object.entries(files)) {
     await mkdir(dirname(join(root, path)), { recursive: true });
     await writeFile(join(root, path), bytes);

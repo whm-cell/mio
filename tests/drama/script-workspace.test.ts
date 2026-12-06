@@ -722,19 +722,21 @@ it('stops Stage 3 after a failed repair and leaves no partial structure', async 
   f.respond(emptyCharacterAudit);
   f.respond(JSON.stringify(episodeOutlines(5)));
   const hold = Promise.withResolvers<void>();
-  // Occupy all four initial slots. Invalid output from the first slot triggers its single repair.
-  f.respond('{}');
-  for (let index = 0; index < 3; index++)
-    f.modelResponses.push(async (request) => {
-      await hold.promise;
-      return protocolResponse(
-        request,
-        JSON.stringify(episodeDraft(2)),
-        false,
-        index === 0 ? { ending: 'incomplete' } : {},
-      );
-    });
-  f.respond('{}');
+  // Route concurrent Stage 3 slots by episode number so episode 1's fast repair never steals a held slot.
+  const stage3Response = async (request: Request) => {
+    const number = Number(
+      /"episodeNumber":(\d+)/u.exec(promptMessages(await request.json()).at(-1)!)![1],
+    );
+    if (number === 1) return protocolResponse(request, '{}');
+    await hold.promise;
+    return protocolResponse(
+      request,
+      JSON.stringify(episodeDraft(number)),
+      false,
+      number === 2 ? { ending: 'incomplete' } : {},
+    );
+  };
+  for (let index = 0; index < 5; index++) f.modelResponses.push(stage3Response);
   const accepted = await json<TaskRow>(
     await call(`${path}/confirm`, {
       requestId: randomUUID(),

@@ -553,6 +553,9 @@ async function packFiles(
         ON j.owner_id=$1 AND j.operation='video.derivatives' AND j.state='succeeded'
           AND j.inputs->0->>'assetId'=root.id::text
       JOIN mio_media_files f ON f.job_id=j.id
+    ), linked_inputs AS MATERIALIZED (
+      SELECT jsonb_build_array(jsonb_build_object('assetId',input.id,'key',input.raw_key)) AS needle
+      FROM linked l JOIN mio_assets input ON input.id=l.id AND input.owner_id=$1
     ), relevant AS MATERIALIZED (
       SELECT j.id,j.attempt_id,j.command_id,j.inputs,
         CASE WHEN j.operation='video.derivatives' THEN j.inputs->0->>'assetId' END AS source_id
@@ -560,11 +563,7 @@ async function packFiles(
         AND (j.id=(SELECT job_id FROM mio_media_files WHERE asset_id=$2)
           OR (j.operation='video.derivatives' AND j.inputs->0->>'assetId' IN(SELECT id::text FROM linked))
           OR (NOT EXISTS(SELECT 1 FROM mio_media_files output WHERE output.job_id=j.id)
-            AND EXISTS(
-              SELECT 1 FROM linked l JOIN mio_assets input ON input.id=l.id AND input.owner_id=$1
-              WHERE j.inputs @> jsonb_build_array(jsonb_build_object('assetId',input.id,'key',input.raw_key)
-              )
-            )))
+            AND EXISTS(SELECT 1 FROM linked_inputs li WHERE j.inputs @> li.needle)))
     ), manifests AS MATERIALIZED (
       SELECT j.*, receipt.manifest_key FROM relevant j LEFT JOIN LATERAL (
         SELECT i.payload->'manifest'->>'key' AS manifest_key FROM mio_media_inbox i

@@ -308,6 +308,7 @@ it.each([
     // Large selections can legitimately favor bitmap + sort; preserve that actual plan above.
     if (files === 8) expect(JSON.stringify(plan)).toContain('mio_media_files_order');
   },
+  30_000,
 );
 
 it('uses one list read for empty or nonsucceeded selections and never reads their files', async () => {

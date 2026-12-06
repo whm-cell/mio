@@ -8,8 +8,9 @@ export async function readPublicResult(root: string, args: string[]) {
   const { positionals, options } = readOptions(args);
   if (positionals.length < 1 || positionals.length > 2)
     throw new Error('WORK_READ_RESULT: use read-result <prd> [key] with optional --select');
-  const prd = resolvePrd(positionals[0]!, await documentCatalog(root));
-  const { book } = await readBook(root, prd);
+  const catalog = await documentCatalog(root);
+  const prd = resolvePrd(positionals[0]!, catalog);
+  const { book } = await readBook(root, prd, catalog);
   const key = positionals[1];
   const command = ['read-result', positionals[0]!];
   if (key === undefined) {

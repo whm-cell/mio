@@ -83,13 +83,26 @@ function scriptSpec<TInput, TOutput>(
     buildInput,
     parseAndValidate: parse,
     repair(input, raw, issues) {
+      const candidateFields = new Set<string>();
+      const repairIssues = issues.map((issue) => {
+        const { legalCandidates, ...diagnostic } = issue;
+        if (legalCandidates === undefined) return issue;
+        const field = issue.path.findLast((part) => typeof part === 'string');
+        if (field === undefined) return issue;
+        if (candidateFields.has(field)) return diagnostic;
+        candidateFields.add(field);
+        return issue;
+      });
       return {
         temperature: 0.1,
         prompt: [
           buildInput(input).prompt,
           '输出有误。依据同一份创作资料一次性修正下列问题，仅返回完整的正确 JSON。',
+          ...(repairIssues.some((issue, index) => issue !== issues[index])
+            ? ['同一主体字段的诊断共用首次列出的 legalCandidates 名单。']
+            : []),
           formatDataBlock('invalid_output', raw),
-          formatDataBlock('validation_issues', JSON.stringify(issues)),
+          formatDataBlock('validation_issues', JSON.stringify(repairIssues)),
         ].join('\n'),
         parse: (text) => parse(text, input),
       };

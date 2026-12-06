@@ -1,7 +1,8 @@
 import { createLogger } from '@mio/foundation/logging';
 import type { DramaTaskClient } from './media-task-lock.ts';
 import type { PromptRuntime } from '../prompts/runner.ts';
-import { executeDramaPrompt } from './prompt-execution.ts';
+import { createDramaPromptRunner, dramaPromptFailure } from './prompt-execution.ts';
+import type { DramaPromptRunner } from './prompt-execution.ts';
 import type { TaskRow } from './script-contracts.ts';
 import { withDramaTaskLock } from './media-task-lock.ts';
 import { makeScriptProgressWriter } from './script-progress.ts';
@@ -49,43 +50,38 @@ export class DramaTaskRunner {
   }
 
   private async execute(client: DramaTaskClient, task: ClaimedTask): Promise<void> {
-    if (task.action === 'storyboard_generate' || task.action === 'storyboard_rework') {
-      if (this.storyboards === undefined) throw new TypeError('Storyboard task store required');
-      await executeStoryboardTask(
-        client,
-        task,
-        this.runtime,
-        this.providers,
-        this.store,
-        this.storyboards,
-      );
-      return;
-    }
-    if (isSubjectTask(task)) {
-      await this.executeSubjects(client, task);
-      return;
-    }
     let apiKey: string;
     try {
       apiKey = this.providers.openAccountSnapshot(task.ownerId, task.credential);
     } catch {
+      const error = 'PROVIDER_CREDENTIAL_UNAVAILABLE';
+      if (task.action === 'storyboard_generate' || task.action === 'storyboard_rework')
+        return this.storyboards!.settle(client, task, 'failed', null, error);
+      if (isSubjectTask(task)) return this.subjects.settle(client, task, 'failed', null, error);
       if (task.action === 'episode_script_generate')
-        return this.store.settleEpisodeScript(
-          client,
-          task,
-          'failed',
-          null,
-          'PROVIDER_CREDENTIAL_UNAVAILABLE',
-        );
-      return this.store.settle(client, task, 'failed', null, 'PROVIDER_CREDENTIAL_UNAVAILABLE');
+        return this.store.settleEpisodeScript(client, task, 'failed', null, error);
+      return this.store.settle(client, task, 'failed', null, error);
+    }
+    const snapshot = { ...task.snapshot, apiKey };
+    const execution = createDramaPromptRunner(this.runtime, task, snapshot, {
+      beforeAttempt: () =>
+        this.providers.assertChatRouteAvailable({ userId: task.ownerId }, task.snapshot),
+      observe: (observation) => this.store.observe(client, task, observation),
+      recordValidationIssues: (issues) => this.store.recordValidationIssues(client, task, issues),
+    });
+    if (task.action === 'storyboard_generate' || task.action === 'storyboard_rework') {
+      if (this.storyboards === undefined) throw new TypeError('Storyboard task store required');
+      await executeStoryboardTask(client, task, execution.run, this.store, this.storyboards);
+      return;
+    }
+    if (isSubjectTask(task)) {
+      await this.executeSubjects(client, task, execution.run);
+      return;
     }
     if (task.action === 'episode_script_generate') {
-      const result = await executeFormalEpisodeScript(
-        task,
-        { ...task.snapshot, apiKey },
-        this.runtime,
-        (observation) => this.store.observe(client, task, observation),
-      ).catch(() => ({ state: 'unknown', error: 'EXECUTION_INTERRUPTED' }) as const);
+      const result = await executeFormalEpisodeScript(task, execution.run).catch(
+        dramaPromptFailure,
+      );
       if (result.state === 'pending') return this.store.requeueUnstarted(client, task);
       return result.state === 'succeeded'
         ? this.store.settleEpisodeScript(client, task, 'succeeded', result.text, null)
@@ -93,11 +89,10 @@ export class DramaTaskRunner {
     }
     const result = await executeScriptTask(
       task,
-      { ...task.snapshot, apiKey },
-      this.runtime,
-      (observation) => this.store.observe(client, task, observation),
+      snapshot,
+      execution,
       makeScriptProgressWriter(client, task),
-    ).catch(() => ({ state: 'unknown', error: 'EXECUTION_INTERRUPTED' }) as const);
+    ).catch(dramaPromptFailure);
     if (result.state === 'pending') return this.store.requeueUnstarted(client, task);
     if (result.state !== 'succeeded')
       return this.store.settle(client, task, result.state, null, result.error);
@@ -106,32 +101,18 @@ export class DramaTaskRunner {
     return this.store.settle(client, task, 'succeeded', result.output, null);
   }
 
-  private async executeSubjects(client: DramaTaskClient, task: ClaimedSubjectTask): Promise<void> {
-    let apiKey: string;
-    try {
-      apiKey = this.providers.openAccountSnapshot(task.ownerId, task.credential);
-    } catch {
-      await this.subjects.settle(client, task, 'failed', null, 'PROVIDER_CREDENTIAL_UNAVAILABLE');
-      return;
-    }
+  private async executeSubjects(
+    client: DramaTaskClient,
+    task: ClaimedSubjectTask,
+    run: DramaPromptRunner['run'],
+  ): Promise<void> {
     const output: (readonly ExtractedSubject[])[] = [];
-    const execution = {
-      ownerId: task.ownerId,
-      snapshot: { ...task.snapshot, apiKey },
-      signal: new AbortController().signal,
-      observe: (observation: Parameters<DramaTaskStore['observe']>[2]) =>
-        this.store.observe(client, task, observation),
-    };
     const roster = task.input.chunks[0]?.roster;
     const spec = subjectSpec(task.action, task.input.field, roster !== undefined);
     let combined: readonly ExtractedSubject[];
     try {
       for (const [index, input] of task.input.chunks.entries()) {
-        const result = await executeDramaPrompt(
-          this.runtime,
-          { ...execution, evidence: `${task.id}:${task.requestId}:${index}`, spec, input },
-          index === 0 && task.observations.length === 0,
-        );
+        const result = await run(spec, input, String(index), index === 0);
         if (result.status === 'pending') {
           await this.store.requeueUnstarted(client, task);
           return;
@@ -164,17 +145,7 @@ export class DramaTaskRunner {
             ? combineSubjectContributions(output, roster)
             : output[0]!;
       if (task.action === 'subject_extract' && combined.length <= 54) {
-        const refined = await refineSubjectExtraction(
-          combined,
-          task.input.chunks,
-          (spec, input, stage) =>
-            this.runtime.executeStructuredPrompt({
-              ...execution,
-              evidence: `${task.id}:${task.requestId}:${stage}`,
-              spec,
-              input,
-            }),
-        );
+        const refined = await refineSubjectExtraction(combined, task.input.chunks, run);
         if (refined.status === 'unknown') {
           await this.subjects.settle(client, task, 'unknown', null, refined.error);
           return;
@@ -191,8 +162,9 @@ export class DramaTaskRunner {
         }
         combined = refined.value;
       }
-    } catch {
-      await this.subjects.settle(client, task, 'unknown', null, 'EXECUTION_INTERRUPTED');
+    } catch (error) {
+      const failure = dramaPromptFailure(error);
+      await this.subjects.settle(client, task, failure.state, null, failure.error);
       return;
     }
     if (

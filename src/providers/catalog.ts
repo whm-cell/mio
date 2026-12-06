@@ -146,12 +146,14 @@ export function platformRouteError(
 }
 
 function platformDefaultRouteError(route: PlatformRoute | undefined, videoRuntime: boolean) {
-  return (
-    platformRouteError(route, undefined, videoRuntime) ??
-    (route?.operation === 'chat' && route.contextWindow === undefined
-      ? 'MODEL_CONTEXT_WINDOW_REQUIRED'
-      : null)
-  );
+  const routeError = platformRouteError(route, undefined, videoRuntime);
+  if (routeError !== null) return routeError;
+  if (route?.operation === 'chat') {
+    if (route.contextWindow === undefined) return 'MODEL_CONTEXT_WINDOW_REQUIRED';
+    if (route.capabilityMetadata.maxOutputTokens === undefined)
+      return 'MODEL_MAX_OUTPUT_TOKENS_REQUIRED';
+  }
+  return null;
 }
 
 /** The same route requirements apply when selecting a default and when editing its route. */

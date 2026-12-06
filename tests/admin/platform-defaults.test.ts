@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { legacyVideoRouteEntries } from '../../scripts/service/legacy-video-routes.ts';
+import { adminSchemaSQL } from '../../src/admin/schema.ts';
 import { createProviderService } from '../../src/providers/service.ts';
 import { makeAudioRouteFixture } from '../providers/fixtures/onelink-audio-route.ts';
 import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
@@ -9,10 +10,153 @@ import { providerSqlFixture } from '../providers/fixtures/provider-sql-fixture.t
 const inUse = { status: 409, code: 'PLATFORM_DEFAULT_IN_USE' };
 const cli = { actorType: 'cli', actorName: 'fixture' } as const;
 
+it.each(['openai-chat', 'anthropic-messages'])(
+  'clears only old system seed budgets and records the migration once for %s',
+  async (systemKey) => {
+    const id = 'chat-budget-migration';
+    const f = await providerSqlFixture([id]);
+    const key = 'chat_template_clear_default_max_output_v1';
+    await f.store.importRoutes([
+      { ...f.route(id), capabilityMetadata: { contextWindow: 16384, maxOutputTokens: 4096 } },
+    ]);
+    await f.pool.query(
+      `UPDATE mio_admin_route_templates SET
+        route_template=jsonb_set(route_template,'{capabilityMetadata,maxOutputTokens}','4096'),
+        updated_by=CASE WHEN template_key=$1 THEN 'system-seed' ELSE 'fixture-admin' END
+        WHERE template_key IN ('openai-chat','anthropic-messages')`,
+      [systemKey],
+    );
+    await f.pool.query(
+      `INSERT INTO mio_admin_route_templates(id,template_key,label,operation,vendor,driver,route_template,updated_by)
+        SELECT gen_random_uuid(),'custom-chat',label,operation,vendor,driver,route_template,'system-seed'
+        FROM mio_admin_route_templates WHERE template_key=$1`,
+      [systemKey],
+    );
+    await f.pool.query('DELETE FROM mio_admin_seed_history WHERE seed_key=$1', [key]);
+    const templates = async () =>
+      (
+        await f.pool
+          .query(`SELECT template_key AS key, route_template AS route, updated_by AS actor,
+        updated_at AS updated FROM mio_admin_route_templates
+        WHERE operation='chat' ORDER BY template_key`)
+      ).rows;
+    const route = async () =>
+      (await f.pool.query('SELECT * FROM mio_provider_model_routes WHERE raw_model_id=$1', [id]))
+        .rows;
+    const before = await templates();
+    const beforeRoute = await route();
+    await f.pool.query(adminSchemaSQL);
+    const migrated = await templates();
+    for (const [index, entry] of migrated.entries()) {
+      if (entry.key === systemKey) {
+        const { maxOutputTokens, ...metadata } = before[index]!.route.capabilityMetadata;
+        expect(maxOutputTokens).toBe(4096);
+        expect(entry.route).toEqual({ ...before[index]!.route, capabilityMetadata: metadata });
+      } else expect(entry).toEqual(before[index]);
+    }
+    await f.pool.query(adminSchemaSQL);
+    expect(await templates()).toEqual(migrated);
+    expect(await route()).toEqual(beforeRoute);
+    expect(
+      (await f.pool.query('SELECT seed_key FROM mio_admin_seed_history WHERE seed_key=$1', [key]))
+        .rows,
+    ).toEqual([{ seed_key: key }]);
+  },
+);
+
+it('keeps the ordinary fallback, rejects missing explicit default budgets and protects an existing default', async () => {
+  const id = 'explicit-chat-budget';
+  const f = await providerSqlFixture([id]);
+  const ordinary = { ...f.route(id), capabilityMetadata: { contextWindow: 16384 } };
+  const selectDefault = () =>
+    f.adminService.updatePlatformDefault(f.principal, { usage: 'chat', rawModelId: id });
+  await f.store.importRoutes([ordinary]);
+  const selection = await f.service.selectChat(f.actor, 'onelink:chat:' + id);
+  expect(await f.service.resolveChat(f.actor, selection)).toMatchObject({ maxOutputTokens: 1024 });
+  await expect(selectDefault()).rejects.toMatchObject({
+    status: 409,
+    code: 'MODEL_MAX_OUTPUT_TOKENS_REQUIRED',
+  });
+  await f.pool.query(
+    "INSERT INTO mio_provider_platform_defaults(usage,raw_model_id) VALUES('chat',$1)",
+    [id],
+  );
+  expect((await f.service.catalog(f.actor, 'chat')).defaults[0]).toMatchObject({
+    source: 'platform',
+    effective: false,
+    unavailableReason: 'MODEL_MAX_OUTPUT_TOKENS_REQUIRED',
+  });
+  const explicit = {
+    ...ordinary,
+    capabilityMetadata: { ...ordinary.capabilityMetadata, maxOutputTokens: 4096 },
+  };
+  await f.store.importRoutes([explicit]);
+  await selectDefault();
+  await expect(f.store.importRoutes([ordinary])).rejects.toMatchObject(inUse);
+  expect(await f.service.resolveChat(f.actor, selection)).toMatchObject({ maxOutputTokens: 4096 });
+});
+
+it('distinguishes unavailable frozen chat routes without refreshing their selection', async () => {
+  const id = 'frozen-exact-route-guard';
+  const f = await providerSqlFixture([id]);
+  const visible = (flag: boolean) =>
+    f.pool.query('UPDATE mio_provider_catalog_models SET user_visible=$2 WHERE raw_model_id=$1', [
+      id,
+      flag,
+    ]);
+  const image = { ...findFixtureRoute('gpt-image-2', 'image.generate'), rawModelId: id };
+  await f.store.importRoutes([image]);
+  const selected = await f.service.selectChat(f.actor, 'onelink:chat:' + id);
+  const check = (binding = selected, actor = f.actor) =>
+    f.service.assertChatRouteAvailable(actor, binding);
+  const modelKey = f.models[0]!.model_key;
+  const historical = { ...selected, modelKey, modelRef: 'onelink:model:' + modelKey };
+  const missing = { status: 409, code: 'MODEL_NOT_FOUND' };
+  await check();
+  await check(historical);
+  await expect(check({ ...historical, modelId: id.toUpperCase() })).rejects.toMatchObject(missing);
+  await expect(check({ ...historical, modelKey: randomUUID() })).rejects.toMatchObject(missing);
+  await expect(check({ ...historical, providerConfigId: randomUUID() })).rejects.toMatchObject(
+    missing,
+  );
+  await expect(check(historical, { ...f.actor, userId: randomUUID() })).rejects.toMatchObject(
+    missing,
+  );
+  await visible(false);
+  await expect(check(historical)).rejects.toMatchObject({ status: 409, code: 'MODEL_HIDDEN' });
+  await expect(check()).rejects.toMatchObject({ status: 409, code: 'MODEL_HIDDEN' });
+  await visible(true);
+  await f.store.importRoutes([{ ...f.route(id), enabled: false }]);
+  await expect(check()).rejects.toMatchObject({ status: 409, code: 'MODEL_ROUTE_DISABLED' });
+  await f.store.deleteRoutes(id, cli, 'chat');
+  await expect(check()).rejects.toMatchObject({ status: 409, code: 'ADAPTER_PENDING' });
+  await f.store.importRoutes([f.route(id)]);
+  await f.pool.query(
+    'UPDATE mio_provider_model_routes SET capability_metadata=\'{"inputModalities":["audio"]}\' WHERE raw_model_id=$1 AND operation=\'chat\'',
+    [id],
+  );
+  await expect(check()).rejects.toMatchObject({ status: 409, code: 'ADAPTER_PENDING' });
+  await f.store.importRoutes([f.route(id)]);
+  await f.pool.query(
+    'UPDATE mio_provider_catalog_models SET model_key=gen_random_uuid() WHERE raw_model_id=$1',
+    [id],
+  );
+  await expect(check()).rejects.toMatchObject(missing);
+  await check(historical);
+  await f.pool.query('DELETE FROM mio_provider_models WHERE provider_id=$1 AND model_key=$2', [
+    f.providerId,
+    modelKey,
+  ]);
+  await expect(check(historical)).rejects.toMatchObject(missing);
+});
+
 it('protects only the referenced operations and rolls back rejected publish, rollback and delete mutations', async () => {
   const id = 'video-kling-v3';
   const f = await providerSqlFixture([id]);
-  const chat = { ...f.route(id), capabilityMetadata: { contextWindow: 16384 } };
+  const chat = {
+    ...f.route(id),
+    capabilityMetadata: { contextWindow: 16384, maxOutputTokens: 2048 },
+  };
   const image = { ...findFixtureRoute('gpt-image-2', 'image.generate'), rawModelId: id };
   const video = legacyVideoRouteEntries([id])[0]!;
   const initial = await f.adminService.listRevisions(id, undefined);
@@ -101,7 +245,7 @@ it('keeps platform writes and audits atomic and clears idempotently', async () =
   await f.store.importRoutes(
     [id, successor].map((rawModelId) => ({
       ...f.route(rawModelId),
-      capabilityMetadata: { contextWindow: 16384 },
+      capabilityMetadata: { contextWindow: 16384, maxOutputTokens: 2048 },
     })),
   );
   const change = (rawModelId: string | null) =>
@@ -161,7 +305,10 @@ it('audits the row replaced by each concurrent setter of the same usage', async 
   const ids = [firstId, secondId];
   const f = await providerSqlFixture(ids);
   await f.store.importRoutes(
-    ids.map((id) => ({ ...f.route(id), capabilityMetadata: { contextWindow: 16384 } })),
+    ids.map((id) => ({
+      ...f.route(id),
+      capabilityMetadata: { contextWindow: 16384, maxOutputTokens: 2048 },
+    })),
   );
   const written = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
@@ -215,7 +362,10 @@ it.each([
     for (const setterFirst of [true, false]) {
       const id = 'rack';
       const f = await providerSqlFixture([id]);
-      const chat = { ...f.route(id), capabilityMetadata: { contextWindow: 16384 } };
+      const chat = {
+        ...f.route(id),
+        capabilityMetadata: { contextWindow: 16384, maxOutputTokens: 2048 },
+      };
       const tts = makeAudioRouteFixture(id);
       await f.store.importRoutes([
         chat,
@@ -326,7 +476,9 @@ it('cannot delete a default route created after a catalog lock miss', async () =
   const removal = deleter.store.deleteRoutes(id, cli, 'chat');
   try {
     await Promise.race([readDefaults.promise, removal]);
-    await f.store.importRoutes([{ ...f.route(id), capabilityMetadata: { contextWindow: 16384 } }]);
+    await f.store.importRoutes([
+      { ...f.route(id), capabilityMetadata: { contextWindow: 16384, maxOutputTokens: 2048 } },
+    ]);
     await f.adminService.updatePlatformDefault(f.principal, { usage: 'chat', rawModelId: id });
   } finally {
     finish.resolve();
@@ -338,7 +490,9 @@ it('cannot delete a default route created after a catalog lock miss', async () =
 it('retains an unavailable historical personal choice without substituting the platform reference', async () => {
   const id = 'platform-for-legacy';
   const f = await providerSqlFixture([id]);
-  await f.store.importRoutes([{ ...f.route(id), capabilityMetadata: { contextWindow: 16384 } }]);
+  await f.store.importRoutes([
+    { ...f.route(id), capabilityMetadata: { contextWindow: 16384, maxOutputTokens: 2048 } },
+  ]);
   const result = await f.adminService.updatePlatformDefault(f.principal, {
     usage: 'chat',
     rawModelId: id,
@@ -366,7 +520,10 @@ it('retains an unavailable historical personal choice without substituting the p
 it('reads account-specific defaults without an admin service or upstream discovery', async () => {
   const id = 'video-kling-v3';
   const f = await providerSqlFixture([id]);
-  const chat = { ...f.route(id), capabilityMetadata: { contextWindow: 32768 } };
+  const chat = {
+    ...f.route(id),
+    capabilityMetadata: { contextWindow: 32768, maxOutputTokens: 2048 },
+  };
   await f.store.importRoutes([chat, legacyVideoRouteEntries([id])[0]!]);
   const runtime = createProviderService(
     f.store,

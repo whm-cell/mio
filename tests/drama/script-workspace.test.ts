@@ -19,6 +19,7 @@ import { syncDramaReferences } from '../../src/drama/references.ts';
 import { transaction } from '../../src/generations/transaction.ts';
 import { DramaTaskRunner } from '../../src/drama/task-runner.ts';
 import { executeScriptTask } from '../../src/drama/script-task-runner.ts';
+import { createDramaPromptRunner } from '../../src/drama/prompt-execution.ts';
 import { createPromptRuntime } from '../../src/prompts/runner.ts';
 import type { PromptModelCaller } from '../../src/prompts/contracts.ts';
 import { snapshot as promptSnapshot } from '../prompts/fixture.ts';
@@ -794,6 +795,111 @@ it('stops Stage 3 after a failed repair and leaves no partial structure', async 
   });
 });
 
+it('adds validation issues to the two originating attempts across interleaved episode observations', async () => {
+  const p = await project();
+  f.respond(JSON.stringify(scriptBlueprint));
+  f.respond(emptyCharacterAudit);
+  f.respond(JSON.stringify(episodeOutlines(2)));
+  const repairStarted = Promise.withResolvers<void>();
+  const selectiveResponse = async (request: Request) => {
+    const body = (await request.json()) as Record<string, unknown>;
+    const prompt = promptMessages(body).at(-1)!;
+    const number = Number(/"episodeNumber":(\d+)/u.exec(prompt)![1]);
+    const repaired = body.temperature === 0.1;
+    const attempt = repaired ? 'episode-one-repair' : 'episode-' + number;
+    if (number === 2) await repairStarted.promise;
+    if (repaired) {
+      repairStarted.resolve();
+      await vi.waitFor(
+        async () => {
+          expect(
+            (
+              await f.pool.query(
+                `SELECT observations FROM mio_drama_tasks
+           WHERE project_id=$1 AND observations @> '[{"providerRequestId":"episode-2"}]'`,
+                [p.id],
+              )
+            ).rowCount,
+          ).toBe(1);
+        },
+        { timeout: 3000 },
+      );
+    }
+    const response = protocolResponse(
+      request,
+      number === 2 ? JSON.stringify(episodeDraft(2)) : repaired ? '{}' : 'invalid-episode-text',
+    );
+    response.headers.set('x-request-id', attempt);
+    return response;
+  };
+  f.modelResponses.push(selectiveResponse, selectiveResponse, selectiveResponse);
+  const queued = await json<TaskRow>(
+    await call(base(p.id) + '/script/confirm', {
+      requestId: randomUUID(),
+      baseRevision: 2,
+      episodeCount: 2,
+      modelRef: chat.modelRef,
+    }),
+    202,
+  );
+  const result = await task(p.id, queued.id);
+  expect(result).toMatchObject({ state: 'failed', errorCode: 'SCRIPT_DAG_EPISODES_INCOMPLETE' });
+  const episodes = result.observations.slice(3);
+  expect(episodes.map(({ providerRequestId }) => providerRequestId)).toEqual([
+    'episode-1',
+    'episode-2',
+    'episode-one-repair',
+  ]);
+  expect(episodes[0]).toMatchObject({
+    purpose: 'structured',
+    validationIssues: [{ code: 'INVALID_JSON' }],
+  });
+  expect(episodes[1]).not.toHaveProperty('validationIssues');
+  expect(episodes[2]).toMatchObject({
+    purpose: 'structured-repair',
+    validationIssues: [{ code: 'STRUCTURE_INVALID' }],
+  });
+});
+
+it('keeps the concrete route failure when an episode repair loses authorization during parallel drafting', async () => {
+  const p = await project();
+  const selection = await f.chat();
+  const before = f.modelRequests.length;
+  f.respond(JSON.stringify(scriptBlueprint));
+  f.respond(emptyCharacterAudit);
+  f.respond(JSON.stringify(episodeOutlines(2)));
+  const started = Promise.withResolvers<void>();
+  let inFlight = 0;
+  const respond = async (request: Request) => {
+    const prompt = promptMessages((await request.json()) as Record<string, unknown>).at(-1)!;
+    const number = Number(/"episodeNumber":(\d+)/u.exec(prompt)![1]);
+    if (++inFlight === 2) started.resolve();
+    await started.promise;
+    if (number === 1) {
+      await f.pool.query(
+        'UPDATE mio_provider_catalog_models SET user_visible=false WHERE raw_model_id=$1',
+        [selection.modelId],
+      );
+      return protocolResponse(request, '{}');
+    }
+    return protocolResponse(request, JSON.stringify(episodeDraft(number)));
+  };
+  f.modelResponses.push(respond, respond);
+  const queued = await json<TaskRow>(
+    await call(base(p.id) + '/script/confirm', {
+      requestId: randomUUID(),
+      baseRevision: 2,
+      episodeCount: 2,
+      modelRef: selection.modelRef,
+    }),
+    202,
+  );
+  const result = await task(p.id, queued.id);
+  expect(result).toMatchObject({ state: 'failed', errorCode: 'MODEL_HIDDEN' });
+  expect(result.observations).toHaveLength(5);
+  expect(f.modelRequests).toHaveLength(before + 5);
+});
+
 it('propagates an observation exception even when another episode already failed', async () => {
   const snapshot = promptSnapshot('openai-chat', { contextWindow: 32768 });
   const { apiKey, ...frozen } = snapshot;
@@ -841,9 +947,17 @@ it('propagates an observation exception even when another episode already failed
   const observe = vi.fn(async () => {
     throw failure;
   });
-  await expect(executeScriptTask(queued, { ...frozen, apiKey }, runtime, observe)).rejects.toBe(
-    failure,
+  const execution = createDramaPromptRunner(
+    runtime,
+    queued,
+    { ...frozen, apiKey },
+    {
+      beforeAttempt: vi.fn(),
+      observe,
+      recordValidationIssues: vi.fn(),
+    },
   );
+  await expect(executeScriptTask(queued, snapshot, execution)).rejects.toBe(failure);
   expect(callModel).toHaveBeenCalledTimes(3);
   expect(callModel.mock.calls[1]?.[0].input.prompt).toContain('"episodeNumber":1,');
   expect(callModel.mock.calls[2]?.[0].input.prompt).toContain('"episodeNumber":2,');
@@ -920,6 +1034,7 @@ it('recovers running work as unknown without dispatch and serializes two competi
         resolveChat: vi.fn(),
         snapshotAccount: vi.fn(),
         openAccountSnapshot: vi.fn(),
+        assertChatRouteAvailable: vi.fn(),
       },
       f.dramaStore.subjectTasks,
     );

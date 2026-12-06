@@ -280,7 +280,7 @@ it('compacts through the packed Profile, restores its history and limits overflo
   expect(summary.body).not.toHaveProperty('reasoning_effort');
   expect(summary.body.tools ?? []).toEqual([]);
   const summaryMessages = summary.body.messages as { role: string; content: string }[];
-  expect(summaryMessages.map(({ role }) => role)).toEqual(['developer', 'user']);
+  expect(summaryMessages.map(({ role }) => role)).toEqual(['system', 'user']);
   expect(summaryMessages[0]!.content).toContain('世界观与时代设定');
   expect(JSON.parse(summaryMessages[1]!.content)).toMatchObject({
     rows: expect.arrayContaining([{ role: 'user', text: original }]),

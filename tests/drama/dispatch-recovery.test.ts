@@ -504,7 +504,13 @@ it('settles a corrupt pending frozen chat binding before credentials or runtime 
   const runner = new DramaTaskRunner(
     f.dramaStore.tasks,
     { executeStructuredPrompt } as unknown as PromptRuntime,
-    { selectChat: vi.fn(), resolveChat: vi.fn(), snapshotAccount: vi.fn(), openAccountSnapshot },
+    {
+      selectChat: vi.fn(),
+      resolveChat: vi.fn(),
+      snapshotAccount: vi.fn(),
+      openAccountSnapshot,
+      assertChatRouteAvailable: vi.fn(),
+    },
     f.dramaStore.subjectTasks,
     f.dramaStore.storyboardTasks,
   );
@@ -545,6 +551,7 @@ it.each([
     resolveChat: vi.fn(),
     snapshotAccount: vi.fn(),
     openAccountSnapshot: () => 'fixture',
+    assertChatRouteAvailable: vi.fn(),
   };
   const firstValue = action === 'script_confirm' ? scriptBlueprint : [];
   const executeStructuredPrompt = vi.fn(async ({ observe }: PromptExecution) => {

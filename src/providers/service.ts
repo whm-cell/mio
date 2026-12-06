@@ -37,9 +37,10 @@ import {
   resolveEffectiveVideo,
   resolveModelDefault,
   modelReference,
+  modelReferenceKey,
   legacyReference,
 } from './catalog.ts';
-import { validateRouteImportPayload } from './onelink/router.ts';
+import { resolveChatRoute, validateRouteImportPayload } from './onelink/router.ts';
 import type { ValidatedModelRoute } from './onelink/router.ts';
 import { videoCapabilityModes } from './onelink/video-route.ts';
 import { discoverModels, DiscoveryError } from '../integrations/onelink/models.ts';
@@ -393,6 +394,38 @@ export function createProviderService(
       return (await selectChatRoute(actor, modelRef, reasoningEffort)).selection;
     },
     selectChatRoute,
+    async assertChatRouteAvailable(
+      actor: Pick<ProviderPrincipal, 'userId'>,
+      selected: ChatSelection,
+    ): Promise<void> {
+      assertOpen();
+      const row = await store.modelState(actor.userId, selected.modelRef);
+      assertOpen();
+      const model = row?.catalog_models[0];
+      const personal = row?.models[0];
+      const key = modelReferenceKey(selected.modelRef);
+      const personalKey =
+        personal?.raw_model_id === selected.modelId ? personal.model_key : undefined;
+      // Historical work may have frozen this owner's personal UUID before platform UUIDs existed.
+      if (
+        !model ||
+        row?.id !== selected.providerConfigId ||
+        model.raw_model_id !== selected.modelId ||
+        key === null ||
+        (selected.modelKey !== undefined && selected.modelKey !== key) ||
+        (model.model_key !== key && personalKey !== key)
+      )
+        throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_NOT_FOUND');
+      if (!model.user_visible) throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_HIDDEN');
+
+      const route = row.routes.find(
+        ({ operation, raw_model_id }) => operation === 'chat' && raw_model_id === selected.modelId,
+      );
+      if (route?.enabled === false)
+        throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_ROUTE_DISABLED');
+      if (!route || !resolveChatRoute(route))
+        throw new ProviderError(HTTP_STATUS.CONFLICT, 'ADAPTER_PENDING');
+    },
     async chatContextWindow(
       actor: ProviderPrincipal,
       selected: ChatSelection,
@@ -403,8 +436,14 @@ export function createProviderService(
     async resolveChat(
       actor: ProviderPrincipal,
       selected: ChatSelection,
+      options?: { readonly requireExplicitMaxOutputTokens: true },
     ): Promise<ChatRuntimeSnapshot> {
       const { row, selection, adaptation } = await boundChatState(actor, selected);
+      if (
+        options?.requireExplicitMaxOutputTokens &&
+        adaptation.capabilityMetadata.maxOutputTokens === undefined
+      )
+        throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_MAX_OUTPUT_TOKENS_REQUIRED');
       const apiKey = decryptCredential(
         row,
         { ownerId: actor.userId, providerId: row.id, credentialVersion: row.credential_version },

@@ -200,7 +200,11 @@ function wireModel(
 ): Model<Api> {
   const deepseekCompletions = model.api === 'openai-completions' && vendor === 'deepseek';
   if (deepseekCompletions && effort === undefined)
-    return { ...model, reasoning: true, compat: { ...model.compat, thinkingFormat: 'deepseek' } };
+    return {
+      ...model,
+      reasoning: true,
+      compat: { ...model.compat, thinkingFormat: 'deepseek', supportsDeveloperRole: false },
+    };
   if (!model.reasoning) return model;
   if (effort === undefined) return { ...model, reasoning: false };
   if (model.api === 'anthropic-messages')
@@ -211,6 +215,7 @@ function wireModel(
       compat: {
         ...model.compat,
         thinkingFormat: 'deepseek',
+        supportsDeveloperRole: false,
         requiresReasoningContentOnAssistantMessages: true,
       },
     };

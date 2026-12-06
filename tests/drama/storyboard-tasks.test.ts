@@ -1025,6 +1025,16 @@ it('retains old imported shots on invalid or truncated workbook output and only 
       output: null,
     });
     expect(f.modelRequests).toHaveLength(requests + 2);
+    const result = await task(projectId, pending.id);
+    expect(result.observations.map(({ purpose }) => purpose)).toEqual([
+      'structured',
+      'structured-repair',
+    ]);
+    for (const observation of result.observations) {
+      if (errorCode === 'MODEL_OUTPUT_INVALID')
+        expect(observation.validationIssues).toHaveLength(1);
+      else expect(observation).not.toHaveProperty('validationIssues');
+    }
     expect(await board(episode.id)).toEqual(before);
   }
   const requests = f.modelRequests.length;

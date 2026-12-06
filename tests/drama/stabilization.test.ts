@@ -82,6 +82,7 @@ function providers(wait = async () => {}): DramaProviders {
         ReturnType<DramaProviders['snapshotAccount']>
       >,
     openAccountSnapshot: () => 'fixture',
+    assertChatRouteAvailable: vi.fn(),
   };
 }
 

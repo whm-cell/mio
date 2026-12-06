@@ -1368,7 +1368,8 @@ it('serves live platform defaults, preserves invalid personal defaults and clear
   const platformA = 'defaults-chat-A';
   const platformB = 'defaults-chat-B';
   const personal = 'defaults-personal';
-  const ready = (id: string) => makeChatRouteFixture(id, 'openai', { contextWindow: 16384 });
+  const ready = (id: string) =>
+    makeChatRouteFixture(id, 'openai', { contextWindow: 16384, maxOutputTokens: 1024 });
   const error = async (response: Response, status: number, code: string) => {
     expect(response.status, await response.clone().text()).toBe(status);
     expect(await response.json()).toMatchObject({ error: { code } });
@@ -1492,6 +1493,17 @@ it('serves live platform defaults, preserves invalid personal defaults and clear
     [platformA, JSON.stringify({ contextWindow: 384_000, maxOutputTokens: 393_216 })],
   );
   await error(await set(platformA), 409, 'MODEL_CONTEXT_WINDOW_REQUIRED');
+  await providerStore.importRoutes([
+    makeChatRouteFixture(platformA, 'openai', { contextWindow: 16384 }),
+  ]);
+  const missingOutputBudget = await set(platformA);
+  expect(missingOutputBudget.status).toBe(409);
+  expect(await missingOutputBudget.json()).toMatchObject({
+    error: {
+      code: 'MODEL_MAX_OUTPUT_TOKENS_REQUIRED',
+      message: 'A chat platform default requires an explicit maxOutputTokens value',
+    },
+  });
   await error(await set(platformA, 'image'), 409, 'ADAPTER_PENDING');
   await providerStore.importRoutes([ready(platformA)]);
   const authenticate = vi.spyOn(adminService, 'authenticate');
@@ -1670,7 +1682,9 @@ it('persists, replaces and clears all five platform defaults over administrator 
   await providerStore.importRoutes([
     ...targets[0]
       .slice(1)
-      .map((id) => makeChatRouteFixture(id, 'openai', { contextWindow: 16384 })),
+      .map((id) =>
+        makeChatRouteFixture(id, 'openai', { contextWindow: 16384, maxOutputTokens: 2048 }),
+      ),
     ...targets[1].slice(1).map((id) => ({
       ...findFixtureRoute('gpt-image-2', 'image.generate'),
       rawModelId: id,

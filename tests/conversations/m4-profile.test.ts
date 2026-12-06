@@ -260,7 +260,7 @@ it('uses the latest private project context on normal messages across a packed P
   });
   const prefix = messages[0]![0]!;
   expect(prefix).toEqual({
-    role: 'developer',
+    role: 'system',
     content: expect.stringContaining('【剧本创作工作区】'),
   });
   expect(messages.map((request) => request[0])).toEqual([prefix, prefix, prefix]);

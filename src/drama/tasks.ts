@@ -51,7 +51,11 @@ export const structuredTaskPredicate = `action IN
   ('script_confirm','script_resplit','episode_regenerate','script_blueprint_refresh','episode_script_generate','subject_extract','subject_fields','storyboard_generate','storyboard_rework')`;
 export type DramaProviders = Pick<
   ProviderService,
-  'selectChat' | 'resolveChat' | 'snapshotAccount' | 'openAccountSnapshot'
+  | 'selectChat'
+  | 'resolveChat'
+  | 'assertChatRouteAvailable'
+  | 'snapshotAccount'
+  | 'openAccountSnapshot'
 >;
 export type ClaimedTask = (TaskRow | EpisodeScriptTaskRow | SubjectTaskRow | StoryboardTaskRow) & {
   readonly credential: AccountCredentialSnapshot;
@@ -77,7 +81,13 @@ export async function freezeDramaChat(
   modelRef: string,
 ): Promise<{ snapshot: FrozenChat; credential: AccountCredentialSnapshot }> {
   const selection = await providers.selectChat(actor, modelRef);
-  const runtime = await providers.resolveChat(actor, selection);
+  const runtime = await providers
+    .resolveChat(actor, selection, { requireExplicitMaxOutputTokens: true })
+    .catch((error: unknown) => {
+      if (error instanceof ProviderError && error.code === 'MODEL_MAX_OUTPUT_TOKENS_REQUIRED')
+        throw new DramaError(HTTP_STATUS.CONFLICT, error.code);
+      throw error;
+    });
   const credential = await providers.snapshotAccount(actor.userId);
   if (
     credential.providerConfigId !== runtime.providerConfigId ||
@@ -370,10 +380,30 @@ export class DramaTaskStore {
     client: PoolClient,
     task: Pick<TaskRow, 'ownerId' | 'id'>,
     observation: ModelObservation,
+  ): Promise<number> {
+    const { rows } = await client.query<{ index: number }>(
+      `UPDATE mio_drama_tasks SET observations=observations || $3::jsonb WHERE owner_id=$1 AND id=$2
+       RETURNING jsonb_array_length(observations) - 1 AS index`,
+      [task.ownerId, task.id, JSON.stringify([observation])],
+    );
+    return rows[0]!.index;
+  }
+
+  async recordValidationIssues(
+    client: PoolClient,
+    task: Pick<TaskRow, 'ownerId' | 'id'>,
+    issues: Readonly<Record<number, NonNullable<ModelObservation['validationIssues']>>>,
   ): Promise<void> {
     await client.query(
-      `UPDATE mio_drama_tasks SET observations=observations || $3::jsonb WHERE owner_id=$1 AND id=$2`,
-      [task.ownerId, task.id, JSON.stringify([observation])],
+      `UPDATE mio_drama_tasks SET observations=(
+         SELECT jsonb_agg(
+           CASE WHEN $3::jsonb ? (ordinal - 1)::text
+                THEN jsonb_set(observation, '{validationIssues}', $3::jsonb -> (ordinal - 1)::text)
+                ELSE observation END ORDER BY ordinal
+         )
+         FROM jsonb_array_elements(observations) WITH ORDINALITY AS items(observation, ordinal)
+       ) WHERE owner_id=$1 AND id=$2`,
+      [task.ownerId, task.id, JSON.stringify(issues)],
     );
   }
 

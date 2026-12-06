@@ -1,8 +1,8 @@
 import type { DramaTaskClient } from './media-task-lock.ts';
 import type { StructuredPromptSpec } from '../prompts/contracts.ts';
-import type { PromptRuntime } from '../prompts/runner.ts';
 import type { AccountCredentialSnapshot } from '../providers/contracts.ts';
-import { executeDramaPrompt } from './prompt-execution.ts';
+import { dramaPromptFailure } from './prompt-execution.ts';
+import type { DramaPromptRunner } from './prompt-execution.ts';
 import { reworkPromptChunks } from './storyboard-plan.ts';
 import { workbookSpec } from './storyboard-workbook-spec.ts';
 import {
@@ -29,7 +29,7 @@ import type {
   StoryboardWorkbookPlan,
 } from './storyboard-task-contracts.ts';
 import type { StoryboardTaskStore } from './storyboard-tasks.ts';
-import type { DramaProviders, DramaTaskStore } from './tasks.ts';
+import type { DramaTaskStore } from './tasks.ts';
 
 export type ClaimedStoryboardTask = StoryboardTaskRow & {
   readonly credential: AccountCredentialSnapshot;
@@ -39,31 +39,13 @@ type TaskFailure =
 type ChunkResult<T> = TaskFailure | { readonly state: 'succeeded'; readonly output: readonly T[] };
 
 async function runChunks<TInput, TOutput>(
-  client: DramaTaskClient,
-  task: ClaimedStoryboardTask,
-  runtime: PromptRuntime,
-  store: DramaTaskStore,
-  apiKey: string,
+  run: DramaPromptRunner['run'],
   spec: StructuredPromptSpec<TInput, TOutput>,
   inputs: Iterable<TInput>,
 ): Promise<ChunkResult<TOutput>> {
   const output: TOutput[] = [];
-  const snapshot = { ...task.snapshot, apiKey };
-  const signal = new AbortController().signal;
   for (const input of inputs) {
-    const result = await executeDramaPrompt(
-      runtime,
-      {
-        ownerId: task.ownerId,
-        snapshot,
-        signal,
-        evidence: `${task.id}:${task.requestId}:${output.length}`,
-        spec,
-        input,
-        observe: (observation) => store.observe(client, task, observation),
-      },
-      output.length === 0 && task.observations.length === 0,
-    );
+    const result = await run(spec, input, String(output.length), output.length === 0);
     if (result.status === 'pending') return { state: 'pending' };
     if (result.status === 'unknown') return { state: 'unknown', error: result.error };
     if (result.status === 'cancelled') return { state: 'failed', error: 'CANCELLED' };
@@ -125,24 +107,13 @@ function combineRework(parts: readonly StoryboardReworkResult[]): StoryboardRewo
 }
 
 async function runPlan(
-  client: DramaTaskClient,
   task: ClaimedStoryboardTask,
-  runtime: PromptRuntime,
-  store: DramaTaskStore,
-  apiKey: string,
+  run: DramaPromptRunner['run'],
 ): Promise<TaskFailure | { readonly state: 'succeeded'; readonly output: StoryboardTaskOutput }> {
   const requirements = readStoryboardRequirements(task.input.instruction);
   if (task.action === 'storyboard_generate') {
     if ('workbookChunks' in task.input) {
-      const result = await runChunks(
-        client,
-        task,
-        runtime,
-        store,
-        apiKey,
-        workbookSpec,
-        workbookPromptChunks(task.input),
-      );
+      const result = await runChunks(run, workbookSpec, workbookPromptChunks(task.input));
       if (result.state !== 'succeeded') return result;
       return {
         state: 'succeeded',
@@ -150,11 +121,7 @@ async function runPlan(
       };
     }
     const result = await runChunks(
-      client,
-      task,
-      runtime,
-      store,
-      apiKey,
+      run,
       storyboardGenerateSpec(requirements),
       generationPromptChunks(task.input),
     );
@@ -177,11 +144,7 @@ async function runPlan(
     return { state: 'succeeded', output: { shots, totalDurationSeconds } };
   }
   const result = await runChunks(
-    client,
-    task,
-    runtime,
-    store,
-    apiKey,
+    run,
     storyboardReworkSpec(requirements),
     reworkPromptChunks(task.input),
   );
@@ -206,22 +169,11 @@ async function runPlan(
 export async function executeStoryboardTask(
   client: DramaTaskClient,
   task: ClaimedStoryboardTask,
-  runtime: PromptRuntime,
-  providers: DramaProviders,
+  run: DramaPromptRunner['run'],
   store: DramaTaskStore,
   storyboards: StoryboardTaskStore,
 ): Promise<void> {
-  let apiKey: string;
-  try {
-    apiKey = providers.openAccountSnapshot(task.ownerId, task.credential);
-  } catch {
-    await storyboards.settle(client, task, 'failed', null, 'PROVIDER_CREDENTIAL_UNAVAILABLE');
-    return;
-  }
-  const result = await runPlan(client, task, runtime, store, apiKey).catch((): TaskFailure => ({
-    state: 'unknown',
-    error: 'EXECUTION_INTERRUPTED',
-  }));
+  const result = await runPlan(task, run).catch(dramaPromptFailure);
   if (result.state === 'pending') {
     await store.requeueUnstarted(client, task);
     return;

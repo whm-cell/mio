@@ -1,5 +1,6 @@
 import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import type { ModelValidationIssue } from '@mio/foundation/logging';
 import type {
   ImageDriver,
   ImageGeometryEdge,
@@ -65,6 +66,7 @@ export interface ModelObservation {
   readonly finish: string;
   readonly failureCode?: string;
   readonly purpose?: 'compaction' | 'structured' | 'structured-repair' | 'prompt-text';
+  readonly validationIssues?: readonly ModelValidationIssue[];
 }
 export type ChatReasoningCapability =
   | { readonly supported: false }

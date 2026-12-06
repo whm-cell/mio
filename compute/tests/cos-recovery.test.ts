@@ -1,8 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
+import type COSClient from 'cos-nodejs-sdk-v5';
 import { afterEach, expect, it, vi } from 'vitest';
 import { paths, probePath } from '../src/adapters/media.ts';
 
@@ -120,99 +123,158 @@ it('continues to hash the full downloaded content for video recovery verificatio
   expect(getObjectStream).toHaveBeenCalledTimes(2);
 });
 
-it('downloads a private probe source conditionally and verifies the streamed bytes and digest', async () => {
+it('verifies video and audio through the actual conditional COS response before consuming bytes', async () => {
+  const { default: COS } = await import('cos-nodejs-sdk-v5');
+  const { ObjectStore } = await import('../src/adapters/cos.ts');
   const bytes = Buffer.from('private-video-probe-source');
   const sha256 = createHash('sha256').update(bytes).digest('hex');
   const jobId = randomUUID();
-  const outputIndex = 0;
   const attemptId = randomUUID();
   const messageId = randomUUID();
+  const source = {
+    stagingKey: `mio/staging/video/${jobId}/0/${attemptId}.media`,
+    sizeBytes: bytes.length,
+    etag: '"staging-etag"',
+    sha256,
+  };
   const command = {
     version: 1 as const,
     type: 'video.probe' as const,
     messageId,
     jobId,
-    outputIndex,
+    outputIndex: 0,
     attemptId,
     attempt: 1 as const,
-    source: {
-      stagingKey: `mio/staging/video/${jobId}/${outputIndex}/${attemptId}.media`,
-      sizeBytes: bytes.length,
-      etag: '"staging-etag"',
-      sha256,
-    },
+    source,
   };
-  const headObject = vi.fn(async () => ({
-    ETag: command.source.etag,
-    headers: {
-      'content-length': String(bytes.length),
-      'x-cos-meta-sha256': sha256,
-    },
-  }));
-  const getObjectStream = vi.fn(() => Readable.from(bytes));
-  const store = await createObjectStore(async () => ({}), headObject, getObjectStream);
-  const root = mkdtempSync(join(tmpdir(), 'mio-video-probe-cos-'));
+  const audio = {
+    assetId: randomUUID(),
+    key: 'fixture-audio',
+    sizeBytes: source.sizeBytes,
+    etag: source.etag,
+    sha256,
+  };
+  const verifiedHeaders = {
+    'content-length': String(bytes.length),
+    etag: source.etag,
+    'x-cos-meta-sha256': sha256,
+  };
+  let reply: { status: number; headers: Record<string, string>; body: Buffer } = {
+    status: 200,
+    headers: verifiedHeaders,
+    body: bytes,
+  };
+  const requests: {
+    method: string | undefined;
+    key: string | undefined;
+    etag: string | undefined;
+  }[] = [];
+  const server = createServer((request, response) => {
+    requests.push({ method: request.method, key: request.url, etag: request.headers['if-match'] });
+    response.writeHead(reply.status, reply.headers).end(reply.body);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('TEST_SERVER_ADDRESS');
+  const original = COS.prototype.getObject;
+  const get = vi.spyOn(COS.prototype, 'getObject').mockImplementation(function (
+    this: COSClient,
+    ...args
+  ) {
+    const client = this as unknown as { options: { Domain: string; Protocol: string } };
+    client.options.Domain = `http://127.0.0.1:${address.port}`;
+    client.options.Protocol = 'http:';
+    return original.apply(this, args);
+  });
+  const head = vi
+    .spyOn(COS.prototype, 'headObject')
+    .mockRejectedValue(new Error('unexpected HEAD'));
+  const root = mkdtempSync(join(tmpdir(), 'mio-probe-cos-'));
   directories.push(root);
-  const path = await store.downloadVideoProbe(command, root, AbortSignal.timeout(5000));
-  expect(path).toBe(probePath(root, messageId));
-  expect(readFileSync(path)).toEqual(bytes);
-  expect(headObject).toHaveBeenCalledWith(
-    expect.objectContaining({ Key: command.source.stagingKey }),
-  );
-  expect(getObjectStream).toHaveBeenCalledWith(
-    expect.objectContaining({ Key: command.source.stagingKey, IfMatch: command.source.etag }),
-  );
-  headObject.mockRejectedValueOnce(
-    Object.assign(new Error('fixture missing object'), {
-      statusCode: 404,
-    }),
-  );
-  await expect(store.downloadVideoProbe(command, root, AbortSignal.timeout(5000))).rejects.toThrow(
-    'SOURCE_CHANGED',
-  );
-  expect(getObjectStream).toHaveBeenCalledOnce();
-});
+  const store = new ObjectStore({
+    bucket: 'mio-test-1234567890',
+    region: 'ap-shanghai',
+    secretId: 'fixture',
+    secretKey: 'fixture',
+  });
+  const download = () => store.downloadVideoProbe(command, root, AbortSignal.timeout(5000));
+  try {
+    const path = await download();
+    expect(path).toBe(probePath(root, messageId));
+    expect(readFileSync(path)).toEqual(bytes);
+    expect(get).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ Key: source.stagingKey, IfMatch: source.etag }),
+      expect.any(Function),
+    );
+    const inspectionId = randomUUID();
+    await expect(
+      store.downloadAudio(audio, root, inspectionId, AbortSignal.timeout(5000)),
+    ).resolves.toBe(sha256);
+    expect(readFileSync(paths(root, inspectionId).input)).toEqual(bytes);
+    const legacyId = randomUUID();
+    reply = {
+      status: 200,
+      headers: { 'content-length': String(bytes.length), etag: source.etag },
+      body: bytes,
+    };
+    await expect(
+      store.downloadAudio(audio, root, legacyId, AbortSignal.timeout(5000)),
+    ).resolves.toBeNull();
+    expect(readFileSync(paths(root, legacyId).input)).toEqual(bytes);
 
-it('rejects an ETag or streamed digest mismatch before returning a probe file', async () => {
-  const expected = Buffer.from('expected-private-video');
-  const changed = Buffer.from('mutated--private-video');
-  const sha256 = createHash('sha256').update(expected).digest('hex');
-  const jobId = randomUUID();
-  const outputIndex = 0;
-  const attemptId = randomUUID();
-  const messageId = randomUUID();
-  const command = {
-    version: 1 as const,
-    type: 'video.probe' as const,
-    messageId,
-    jobId,
-    outputIndex,
-    attemptId,
-    attempt: 1 as const,
-    source: {
-      stagingKey: `mio/staging/video/${jobId}/${outputIndex}/${attemptId}.media`,
-      sizeBytes: expected.length,
-      etag: '"staging-etag"',
-      sha256,
-    },
-  };
-  const store = await createObjectStore(
-    async () => ({}),
-    async () => ({
-      ETag: command.source.etag,
-      headers: {
-        'content-length': String(expected.length),
-        'x-cos-meta-sha256': sha256,
-      },
-    }),
-    () => Readable.from(changed),
-  );
-  const root = mkdtempSync(join(tmpdir(), 'mio-video-probe-cos-'));
-  directories.push(root);
-  await expect(store.downloadVideoProbe(command, root, AbortSignal.timeout(5000))).rejects.toThrow(
-    'SOURCE_CHANGED',
-  );
-  expect(() => readFileSync(probePath(root, messageId))).toThrow();
+    const errorBody = Buffer.from('<Error><Code>Unavailable</Code></Error>'.repeat(16));
+    for (const [status, code] of [
+      [404, 'SOURCE_CHANGED'],
+      [412, 'SOURCE_CHANGED'],
+      [408, 'STORAGE_FAILURE'],
+      [429, 'STORAGE_FAILURE'],
+      [503, 'STORAGE_FAILURE'],
+    ] as const) {
+      reply = { status, headers: { 'content-type': 'application/xml' }, body: errorBody };
+      await expect(download()).rejects.toThrow(code);
+      expect(() => readFileSync(path)).toThrow();
+      const audioRead = store.downloadAudio(audio, root, randomUUID(), AbortSignal.timeout(5000));
+      if (status === 404) await expect(audioRead).rejects.toMatchObject({ statusCode: 404 });
+      else
+        await expect(audioRead).rejects.toThrow(
+          status === 412 ? 'INPUT_CHANGED' : 'STORAGE_FAILURE',
+        );
+    }
+    reply = {
+      status: 200,
+      headers: { ...verifiedHeaders, 'content-length': String(bytes.length - 1) },
+      body: bytes.subarray(1),
+    };
+    await expect(download()).rejects.toThrow('SOURCE_CHANGED');
+    await expect(
+      store.downloadAudio(audio, root, randomUUID(), AbortSignal.timeout(5000)),
+    ).rejects.toThrow('INPUT_CHANGED');
+
+    for (const headers of [
+      { ...verifiedHeaders, etag: '"other"' },
+      { ...verifiedHeaders, 'x-cos-meta-sha256': 'b'.repeat(64) },
+    ]) {
+      reply = { status: 200, headers, body: bytes };
+      await expect(download()).rejects.toThrow('SOURCE_CHANGED');
+      await expect(
+        store.downloadAudio(audio, root, randomUUID(), AbortSignal.timeout(5000)),
+      ).rejects.toThrow('INPUT_CHANGED');
+    }
+    reply = { status: 200, headers: verifiedHeaders, body: Buffer.alloc(bytes.length) };
+    await expect(download()).rejects.toThrow('SOURCE_CHANGED');
+    expect(() => readFileSync(path)).toThrow();
+
+    expect(head).not.toHaveBeenCalled();
+    expect(requests.length).toBeGreaterThanOrEqual(2);
+    for (const value of requests) expect(value).toMatchObject({ method: 'GET', etag: source.etag });
+  } finally {
+    head.mockRestore();
+    get.mockRestore();
+    server.closeAllConnections();
+    server.close();
+    await once(server, 'close');
+  }
 });
 
 it('sets private ACL and immutable checksums on both media outputs and the manifest PUT', async () => {

@@ -83,7 +83,20 @@ function kling(data: Record<string, unknown>, expectedId: string): VideoQueryRes
   if (code !== 0) return failed;
   const status = task.task_status;
   if (typeof status !== 'string' || !status.trim()) return invalid;
-  if (['submitted', 'processing', 'running'].includes(status)) return { state: 'processing' };
+  const inFlight = /^[A-Z_]+$/.test(status) ? status.toLowerCase() : status;
+  if (
+    [
+      'created',
+      'not_start',
+      'submitted',
+      'queued',
+      'queueing',
+      'in_progress',
+      'processing',
+      'running',
+    ].includes(inFlight)
+  )
+    return { state: 'processing' };
   if (['failed', 'cancelled', 'canceled'].includes(status)) return failed;
   if (status !== 'succeed') return statusUnknown;
   const videos = object(task.task_result).videos;

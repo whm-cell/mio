@@ -519,7 +519,7 @@ export async function openStableCanvasServices(
         const executor = await createVideoExecutor(
           videoStore,
           () => provider,
-          createVideoMaterializer(objects, generation.dataDirectory, probe.probeVideo),
+          await createVideoMaterializer(objects, generation.dataDirectory, probe.probeVideo),
           {
             protocol: createVideoProtocol,
             cleanup: createVideoCleanup(objects, generation.dataDirectory),

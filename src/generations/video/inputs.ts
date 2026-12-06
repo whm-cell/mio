@@ -3,6 +3,7 @@ import { AssetError, MAX_ASSET_BYTES, waitForObjectHead } from '../../assets/con
 import type { AssetObjectStore } from '../../assets/contracts.ts';
 import type { AssetStore } from '../../assets/store.ts';
 import { GenerationError } from '../errors.ts';
+import { readGenerationReferences } from '../reference-reads.ts';
 import type { VideoAssetReference } from './contracts.ts';
 import type { VideoJobCommand } from './execution.ts';
 import { matchesVideoInputFormat } from './input-format.ts';
@@ -47,51 +48,74 @@ export function createVideoInputResolver(
   ): Promise<NonNullable<VideoJobCommand['inputObjects']>> => {
     if (!references.length) return {};
     signal.throwIfAborted();
-    const ids = [...new Set(references.map((input) => input.assetId))];
-    const assets = await store.readyOwned(ownerId, ids);
+    const ids = new Set(references.map((input) => input.assetId));
+    const assets = await store.readyOwned(ownerId, [...ids]);
+    signal.throwIfAborted();
     const byId = new Map(
       assets.map((asset) => [
         asset.id,
         { ...asset, content_type: asset.content_type.toLowerCase() },
       ]),
     );
+    const reads: {
+      id: string;
+      key: string;
+      contentType: string;
+      size: number;
+      etag: string | null;
+    }[] = [];
+    // Complete local checks in request order before issuing any COS request.
     for (const reference of references) {
       const asset = byId.get(reference.assetId);
       if (!asset) throw new GenerationError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
       if (!asset.content_type.startsWith(`${reference.mediaType ?? 'image'}/`))
         throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
+      if (!ids.delete(asset.id)) continue;
+      const frozen = expected?.[asset.id];
+      const size = Number(asset.size_bytes);
+      if (
+        size < 1 ||
+        size > MAX_ASSET_BYTES ||
+        (expected &&
+          (frozen?.key !== asset.raw_key || (asset.raw_etag && asset.raw_etag !== frozen.etag)))
+      )
+        throw new GenerationError(HTTP_STATUS.CONFLICT, 'VIDEO_INPUT_CHANGED');
+      reads.push({
+        id: asset.id,
+        key: asset.raw_key,
+        contentType: asset.content_type,
+        size,
+        etag: expected ? frozen!.etag : asset.raw_etag,
+      });
     }
     if (!objects.materialUrl || !objects.readPrefix)
       throw new GenerationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VIDEO_UNAVAILABLE');
-    const identities: NonNullable<VideoJobCommand['inputObjects']> = {};
-    for (const id of ids) {
-      signal.throwIfAborted();
-      const asset = byId.get(id)!;
-      const stillAvailable = async () => (await store.readyOwned(ownerId, [id])).length !== 0;
-      const head = await waitForObjectHead(() => objects.head(asset.raw_key, signal), signal).catch(
-        (error: unknown) => objectReadFailure(error, signal, stillAvailable),
-      );
-      signal.throwIfAborted();
-      const frozen = expected?.[id];
-      if (
-        head.size !== Number(asset.size_bytes) ||
-        head.size < 1 ||
-        head.size > MAX_ASSET_BYTES ||
-        !head.etag ||
-        (asset.raw_etag && asset.raw_etag !== head.etag) ||
-        (expected && (frozen?.key !== asset.raw_key || frozen.etag !== head.etag))
-      )
-        throw new GenerationError(HTTP_STATUS.CONFLICT, 'VIDEO_INPUT_CHANGED');
-      if (head.size < 2) throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
-      const bytes = await objects
-        .readPrefix(asset.raw_key, head.etag, head.size, MAX_SIGNATURE_BYTES, signal)
-        .catch((error: unknown) => objectReadFailure(error, signal, stillAvailable, true));
-      signal.throwIfAborted();
-      if (!matchesVideoInputFormat(bytes, asset.content_type))
-        throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
-      identities[id] = { key: asset.raw_key, etag: head.etag };
-    }
-    return identities;
+    const identities = await readGenerationReferences(
+      reads,
+      async ({ id, key, size, etag: known, contentType }) => {
+        signal.throwIfAborted();
+        let etag = known;
+        const stillAvailable = async () => (await store.readyOwned(ownerId, [id])).length !== 0;
+        if (!etag || size < 2) {
+          const head = await waitForObjectHead(() => objects.head(key, signal), signal).catch(
+            (error: unknown) => objectReadFailure(error, signal, stillAvailable),
+          );
+          signal.throwIfAborted();
+          if (head.size !== size || !head.etag || (etag && etag !== head.etag))
+            throw new GenerationError(HTTP_STATUS.CONFLICT, 'VIDEO_INPUT_CHANGED');
+          if (size < 2) throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
+          etag = head.etag;
+        }
+        const bytes = await objects.readPrefix!(key, etag, size, MAX_SIGNATURE_BYTES, signal).catch(
+          (error: unknown) => objectReadFailure(error, signal, stillAvailable, true),
+        );
+        signal.throwIfAborted();
+        if (!matchesVideoInputFormat(bytes, contentType))
+          throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
+        return [id, { key, etag }] as const;
+      },
+    );
+    return Object.fromEntries(identities);
   };
   return {
     inspect,

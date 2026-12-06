@@ -93,7 +93,8 @@ function videoProbeFailure(
     return code;
   if (code === 'EXECUTION_TIMEOUT') return 'EXECUTION_TIMEOUT';
   if (error instanceof MediaError && error.code === 'PROBE_FAILED') return 'PROBE_FAILED';
-  if ((error as { statusCode?: number } | null)?.statusCode === 412) return 'SOURCE_CHANGED';
+  const status = (error as { statusCode?: number } | null)?.statusCode;
+  if (status === 404 || status === 412) return 'SOURCE_CHANGED';
   if (code === 'WORKER_STOPPED') return 'WORKER_INTERRUPTED';
   return 'STORAGE_FAILURE';
 }

@@ -992,8 +992,20 @@ describe('bounded OneLink video protocol', () => {
         code: 0,
         data: { task_id: 'original', task_status: status },
       }),
-      processing: 'processing',
-      unknown: ['awaiting worker'],
+      processing: [
+        'created',
+        'not_start',
+        'submitted',
+        'queued',
+        'queueing',
+        'in_progress',
+        'processing',
+        'running',
+        'CREATED',
+        'QUEUED',
+        'IN_PROGRESS',
+      ],
+      unknown: ['awaiting worker', 'in progress', 'Queued', ' queued '],
       failed: ['failed', 'cancelled'],
     },
     {
@@ -1004,7 +1016,7 @@ describe('bounded OneLink video protocol', () => {
         task_id: 'original',
         output: { task_id: 'original', task_status: status },
       }),
-      processing: 'RUNNING',
+      processing: ['RUNNING'],
       unknown: ['UNKNOWN', 'AWAITING_WORKER'],
       failed: ['FAILED', 'CANCELED'],
     },
@@ -1012,11 +1024,11 @@ describe('bounded OneLink video protocol', () => {
     '$driver distinguishes unknown task states from failure and malformed states',
     async ({ driver, taskId, path, response, processing, unknown, failed }) => {
       const cases = [
-        { statuses: [processing], result: { state: 'processing' } },
+        { statuses: processing, result: { state: 'processing' } },
         { statuses: unknown, result: { state: 'unknown', code: 'VIDEO_QUERY_STATUS_UNKNOWN' } },
         { statuses: failed, result: { state: 'failed', code: 'VIDEO_UPSTREAM_FAILED' } },
         {
-          statuses: [undefined, null, '', '  ', 0, [processing], { status: processing }],
+          statuses: [undefined, null, '', '  ', 0, [processing[0]], { status: processing[0] }],
           result: { state: 'failed', code: 'VIDEO_RESPONSE_INVALID' },
         },
       ];

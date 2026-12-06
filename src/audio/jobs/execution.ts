@@ -36,6 +36,7 @@ async function materialize(
   assets: AudioAssets,
   download: typeof downloadAudio,
   signal: AbortSignal,
+  freshSubmission: boolean,
 ) {
   const limit = AUDIO_INSPECTION_LIMITS.output;
   const keyPrefix = `mio/raw/${job.output_asset_id}/`;
@@ -60,29 +61,43 @@ async function materialize(
   if (!objects.putAudio) throw new AudioError(503, 'AUDIO_STORAGE_UNAVAILABLE');
   const sizeBytes = bytes.byteLength;
   const sha256 = sha256Bytes(bytes);
-  let head = await objects.head(job.output_key).catch((error: unknown) => {
-    if ((error as { statusCode?: number } | null)?.statusCode === 404) return;
-    throw new AudioError(503, 'AUDIO_STORAGE_UNAVAILABLE');
-  });
-  const reused = head !== undefined;
+  let head = freshSubmission
+    ? undefined
+    : await objects.head(job.output_key).catch((error: unknown) => {
+        if ((error as { statusCode?: number } | null)?.statusCode === 404) return;
+        throw new AudioError(503, 'AUDIO_STORAGE_UNAVAILABLE');
+      });
+  let reused = head !== undefined;
+  let etag = head?.etag;
   if (!head) {
     const format = job.input.parameters?.format ?? 'mp3';
     await assets.rememberObject(job.owner_id, job.output_key);
-    await objects.putAudio(job.output_key, bytes, format, sha256, signal);
-    head = await objects.head(job.output_key);
+    const uploaded = await objects
+      .putAudio(job.output_key, bytes, format, sha256, signal)
+      .catch((error: unknown) => {
+        if (freshSubmission && (error as { statusCode?: number } | null)?.statusCode === 409)
+          return;
+        throw error;
+      });
+    if (freshSubmission && uploaded) etag = uploaded.etag;
+    else {
+      head = await objects.head(job.output_key);
+      etag = head.etag;
+      reused = uploaded === undefined;
+    }
   }
-  if (!head.etag || head.size !== sizeBytes || head.sha256 !== sha256)
+  if (!etag || (head && (head.size !== sizeBytes || head.sha256 !== sha256)))
     throw new AudioError(409, 'AUDIO_OUTPUT_MISMATCH');
 
   signal.throwIfAborted();
-  await store.stored(job, head.etag, sha256);
+  await store.stored(job, etag, sha256);
   const inspection = await media.inspect(
     {
       jobId: job.id,
       assetId: job.output_asset_id,
       key: job.output_key,
       sizeBytes,
-      etag: head.etag,
+      etag,
       purpose: 'output',
       sha256,
     },
@@ -108,7 +123,7 @@ async function materialize(
     contentType: inspection.mimeType,
     sizeBytes,
     key: job.output_key,
-    etag: head.etag,
+    etag,
   };
   try {
     if (reused) {
@@ -116,11 +131,7 @@ async function materialize(
       // Confirm ownership and inspected bytes before changing that exact key.
       await assets.checkAudioPublicationIdentity(publication);
       if (!objects.ensureAudioPrivate) throw new AudioError(503, 'AUDIO_STORAGE_UNAVAILABLE');
-      await objects.ensureAudioPrivate(
-        job.output_key,
-        { sizeBytes, etag: head.etag, sha256 },
-        signal,
-      );
+      await objects.ensureAudioPrivate(job.output_key, { sizeBytes, etag, sha256 }, signal);
     }
     await assets.publishAudio(publication);
   } catch (error) {
@@ -161,10 +172,11 @@ export function createAudioExecution(
 ) {
   return async (original: AudioJobRow) => {
     let job = original;
+    const freshSubmission = original.status === 'queued';
     const signal = AbortSignal.any([stop, AbortSignal.timeout(30 * 60 * 1000)]);
     try {
       signal.throwIfAborted();
-      if (job.status === 'queued') {
+      if (freshSubmission) {
         const sample =
           job.kind === 'clone'
             ? await readCloneSample(job, assets, objects, media, signal)
@@ -208,7 +220,7 @@ export function createAudioExecution(
               log.warn('AUDIO_VERIFICATION_WRITE_FAILED', { jobId: job.id });
             });
       }
-      await materialize(job, store, objects, media, assets, download, signal);
+      await materialize(job, store, objects, media, assets, download, signal, freshSubmission);
     } catch (error) {
       const code = error instanceof AudioError ? error.code : 'AUDIO_PROCESSING_UNAVAILABLE';
       const missingOutput = job.status === 'materializing' && !job.output_bytes && !job.output_url;

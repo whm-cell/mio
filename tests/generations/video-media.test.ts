@@ -32,7 +32,11 @@ import { VideoSubmissionReceipts } from '../../src/generations/video/submission-
 import { VideoGenerationStore } from '../../src/generations/video/store.ts';
 import type { VideoCreateRequest } from '../../src/generations/video/contracts.ts';
 import { VideoResultUrlExpired } from '../../src/generations/video/execution.ts';
-import type { VideoExecution, VideoProtocol } from '../../src/generations/video/execution.ts';
+import type {
+  VideoExecution,
+  VideoMaterializer,
+  VideoProtocol,
+} from '../../src/generations/video/execution.ts';
 import type { withPublicHttps } from '../../src/integrations/onelink/public-https.ts';
 import { createCosStorage } from '../../src/integrations/cos.ts';
 import { authDatabase } from '../support/auth-database.ts';
@@ -164,7 +168,11 @@ async function fixture() {
   ) as unknown as typeof withPublicHttps;
   const probe = vi.fn<VideoProbe>(async () => ({ ...mp4ProbeMetadata }));
   const row = { id: randomUUID(), owner_id: randomUUID() } as VideoExecution;
-  const start = (root = directory) => createVideoMaterializer(objects, root, probe, download);
+  const start = (root = directory): VideoMaterializer => {
+    let initialized: Promise<VideoMaterializer> | undefined;
+    return async (...args) =>
+      (await (initialized ??= createVideoMaterializer(objects, root, probe, download)))(...args);
+  };
   return {
     bytes,
     directory,
@@ -195,6 +203,138 @@ async function interruptCopy(
 }
 
 describe('durable video materialization', () => {
+  it('syncs the parent once at startup and the new job directory entry once across outputs', async () => {
+    const f = await fixture();
+    const syncParent = vi.fn(async () => {});
+    const syncVideo = vi.fn(async () => {});
+    const root = await observeDirectorySync(f.directory, syncParent);
+    try {
+      const run = await createVideoMaterializer(f.objects, f.directory, f.probe, f.download);
+      expect(syncParent).toHaveBeenCalledOnce();
+      const written = vi.spyOn(process.stdout, 'write');
+      try {
+        await run(f.row, video, 0, AbortSignal.timeout(5000), true);
+        await run(f.row, video, 1, AbortSignal.timeout(5000), true);
+        expect(syncParent).toHaveBeenCalledOnce();
+        expect(f.objects.head).not.toHaveBeenCalled();
+        const steps = written.mock.calls.flatMap(([line]) =>
+          typeof line === 'string' && line.includes('"event":"VIDEO_STEP"')
+            ? [JSON.parse(line) as Record<string, unknown>]
+            : [],
+        );
+        for (const outputIndex of [0, 1]) {
+          expect(steps).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                level: 'info',
+                jobId: f.row.id,
+                outputIndex,
+                totalBytes: f.bytes.length,
+                downloadMs: expect.any(Number),
+                downloadTtfbMs: expect.any(Number),
+                downloadBodyMs: expect.any(Number),
+              }),
+              expect.objectContaining({
+                jobId: f.row.id,
+                outputIndex,
+                cosPutMs: expect.any(Number),
+              }),
+              expect.objectContaining({
+                jobId: f.row.id,
+                outputIndex,
+                probeMs: expect.any(Number),
+              }),
+              expect.objectContaining({
+                jobId: f.row.id,
+                outputIndex,
+                cosCopyMs: expect.any(Number),
+              }),
+            ]),
+          );
+        }
+      } finally {
+        written.mockRestore();
+      }
+      root.mockRestore();
+      const videoRoot = await observeDirectorySync(join(f.directory, 'video'), syncVideo);
+      try {
+        const secondJob = { ...f.row, id: randomUUID() };
+        await run(secondJob, video, 0, AbortSignal.timeout(5000), true);
+        await run(secondJob, video, 1, AbortSignal.timeout(5000), true);
+        expect(syncVideo).toHaveBeenCalledOnce();
+      } finally {
+        videoRoot.mockRestore();
+      }
+    } finally {
+      root.mockRestore();
+      await f.close();
+    }
+  });
+
+  it('holds overlapping work on a new job directory, then recreates it after a failed parent sync', async () => {
+    const f = await fixture();
+    const materialize = await createVideoMaterializer(f.objects, f.directory, f.probe, f.download);
+    const overlapping = await createVideoMaterializer(f.objects, f.directory, f.probe, f.download);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const failure = Object.assign(new Error('job directory parent sync failed'), { code: 'EIO' });
+    let syncs = 0;
+    const observe = await observeDirectorySync(join(f.directory, 'video'), async () => {
+      if (++syncs !== 1) return;
+      entered.resolve();
+      await release.promise;
+      throw failure;
+    });
+    const work: Promise<unknown>[] = [];
+    const signal = AbortSignal.timeout(5000);
+    try {
+      const first = materialize(f.row, video, 0, signal, true);
+      work.push(first);
+      await Promise.race([
+        entered.promise,
+        first.then(() => {
+          throw new Error('video wrote its media before the directory sync');
+        }),
+      ]);
+      const second = overlapping(f.row, video, 1, signal, true);
+      work.push(second);
+      const initial = Promise.allSettled([first, second]);
+      const otherJob = { ...f.row, id: randomUUID() };
+      const other = materialize(otherJob, video, 0, signal, true);
+      work.push(other);
+      void other.catch(() => {});
+      await vi.waitFor(() =>
+        expect(f.probe).toHaveBeenCalledWith(
+          expect.objectContaining({ jobId: otherJob.id }),
+          expect.any(AbortSignal),
+        ),
+      );
+      await other;
+      expect(f.download).toHaveBeenCalledOnce();
+      expect(f.objects.head).not.toHaveBeenCalled();
+      expect(f.objects.putVideo).toHaveBeenCalledOnce();
+      expect(f.objects.copy).toHaveBeenCalledOnce();
+      expect(f.probe).toHaveBeenCalledOnce();
+      expect(await readdir(f.checkpoint(''))).toEqual([]);
+      release.resolve();
+      expect(await initial).toEqual([
+        { status: 'rejected', reason: failure },
+        { status: 'rejected', reason: failure },
+      ]);
+      await expect(readdir(f.checkpoint(''))).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(materialize(f.row, video, 0, signal, true)).resolves.toMatchObject({ index: 0 });
+      await expect(overlapping(f.row, video, 1, signal, true)).resolves.toMatchObject({ index: 1 });
+      expect(syncs).toBe(3);
+      expect(f.objects.putVideo).toHaveBeenCalledTimes(3);
+      expect(f.objects.copy).toHaveBeenCalledTimes(3);
+    } finally {
+      release.resolve();
+      await Promise.allSettled(work);
+      observe.mockRestore();
+      await f.close();
+    }
+  });
+
   it.each([undefined, true])(
     'uses one MD5-checked staging PUT and one copy bound to the probed source (fresh result %s)',
     async (freshResult) => {
@@ -218,18 +358,20 @@ describe('durable video materialization', () => {
         });
         const head = vi.mocked(f.objects.head);
         expect(head.mock.calls.map(([key]) => key)).toEqual(
-          freshResult ? [stagingKey, output.key] : [stagingKey, stagingKey, output.key, output.key],
+          freshResult ? [] : [stagingKey, stagingKey, output.key, output.key],
         );
         const headCalls = head.mock.invocationCallOrder;
         const [putCall] = vi.mocked(f.objects.putVideo!).mock.invocationCallOrder;
+        const [probeCall] = f.probe.mock.invocationCallOrder;
         const [copyCall] = vi.mocked(f.objects.copy).mock.invocationCallOrder;
-        const stageVerification = headCalls[freshResult ? 0 : 1]!;
-        expect(putCall).toBeLessThan(stageVerification);
-        expect(stageVerification).toBeLessThan(f.probe.mock.invocationCallOrder[0]!);
-        expect(copyCall).toBeLessThan(headCalls[freshResult ? 1 : 3]!);
+        expect(putCall).toBeLessThan(probeCall!);
+        expect(probeCall).toBeLessThan(copyCall!);
         if (!freshResult) {
           expect(headCalls[0]).toBeLessThan(putCall!);
+          expect(putCall).toBeLessThan(headCalls[1]!);
+          expect(headCalls[1]).toBeLessThan(probeCall!);
           expect(headCalls[2]).toBeLessThan(copyCall!);
+          expect(copyCall).toBeLessThan(headCalls[3]!);
         }
         head.mockClear();
         expect(await f.start()(f.row, video, 0, AbortSignal.timeout(5000))).toEqual(output);
@@ -339,7 +481,7 @@ describe('durable video materialization', () => {
                 expect(heads).toEqual([stageKey, rawKey, rawKey]);
               } else {
                 expect(rawEtag).toBe(competing.etag);
-                expect(heads).toEqual([stageKey, rawKey]);
+                expect(heads).toEqual([rawKey]);
               }
               expect(f.probe).toHaveBeenCalledTimes(1);
               expect(copy).toHaveBeenCalledTimes(1);
@@ -350,9 +492,7 @@ describe('durable video materialization', () => {
                 expect(f.probe).not.toHaveBeenCalled();
                 expect(copy).not.toHaveBeenCalled();
               } else {
-                expect(heads).toEqual(
-                  outcome === 'different digest' ? [stageKey, rawKey] : [stageKey],
-                );
+                expect(heads).toEqual(outcome === 'different digest' ? [rawKey] : []);
                 expect(copy).toHaveBeenCalledTimes(1);
               }
             }
@@ -414,9 +554,7 @@ describe('durable video materialization', () => {
         const { stagingKey } = f.probe.mock.calls[0]![0].source;
         const head = vi.mocked(f.objects.head);
         expect(head.mock.calls.map(([key]) => key)).toEqual(
-          boundary === 'media'
-            ? [stagingKey, newer.key]
-            : [stagingKey, stagingKey, newer.key, newer.key],
+          boundary === 'media' ? [] : [stagingKey, stagingKey, newer.key, newer.key],
         );
         head.mockClear();
         const winner = await readFile(receipt, 'utf8');
@@ -1338,7 +1476,7 @@ describe('durable video materialization', () => {
       expect(f.saved.get(original[1])?.etag).toBe('copied-before-shutdown');
       expect(JSON.parse(await readFile(f.checkpoint('0.json'), 'utf8')).rawEtag).toBeUndefined();
       const head = vi.mocked(f.objects.head);
-      expect(head.mock.calls.map(([key]) => key)).toEqual([original[0]]);
+      expect(head).not.toHaveBeenCalled();
       head.mockClear();
       const restored = await f.start()(f.row, video, 0, AbortSignal.timeout(5000));
       expect(restored).toMatchObject({ key: original[1], etag: 'copied-before-shutdown' });
@@ -1374,13 +1512,15 @@ describe('durable video materialization', () => {
       const command = f.probe.mock.calls[0]![0];
       expect(receipt.etag).toBe(command.source.etag);
       expect(receipt.rawEtag).toBeUndefined();
-      expect(vi.mocked(f.objects.head).mock.calls.map(([key]) => key)).toEqual([
-        command.source.stagingKey,
-      ]);
+      expect(f.objects.head).not.toHaveBeenCalled();
       await expect(f.start()(f.row, video, 0, AbortSignal.timeout(5000))).rejects.toThrow(
         'VIDEO_OBJECT_MISMATCH',
       );
       const target = `mio/raw/${receipt.assetId}/${receipt.attemptId}`;
+      expect(vi.mocked(f.objects.head).mock.calls.map(([key]) => key)).toEqual([
+        target,
+        command.source.stagingKey,
+      ]);
       expect(vi.mocked(f.objects.copy).mock.calls.map((args) => args.slice(0, 4))).toEqual([
         [command.source.stagingKey, target, command.source.etag, 'private'],
       ]);
@@ -1393,7 +1533,7 @@ describe('durable video materialization', () => {
     }
   });
 
-  it('requires staging HEAD to match the fresh PUT acknowledgement before probing', async () => {
+  it('binds the probe to the fresh PUT acknowledgement and never copies a changed source', async () => {
     const f = await fixture();
     try {
       const put = vi.mocked(f.objects.putVideo!);
@@ -1402,13 +1542,17 @@ describe('durable video materialization', () => {
         ...(await upload(...args)),
         etag: 'acknowledged-staging-etag',
       }));
+      f.probe.mockImplementationOnce(async ({ source }) => {
+        expect(source.etag).toBe('acknowledged-staging-etag');
+        if (f.saved.get(source.stagingKey)?.etag !== source.etag)
+          throw new Error('VIDEO_SOURCE_CHANGED');
+        return mp4ProbeMetadata;
+      });
       await expect(f.run(f.row, video, 0, AbortSignal.timeout(5000), true)).rejects.toThrow(
-        'VIDEO_OBJECT_MISMATCH',
+        'VIDEO_SOURCE_CHANGED',
       );
-      expect(vi.mocked(f.objects.head).mock.calls.map(([key]) => key)).toEqual([
-        put.mock.calls[0]![0],
-      ]);
-      expect(f.probe).not.toHaveBeenCalled();
+      expect(f.objects.head).not.toHaveBeenCalled();
+      expect(f.probe).toHaveBeenCalledOnce();
       expect(f.objects.copy).not.toHaveBeenCalled();
       expect(JSON.parse(await readFile(f.checkpoint('0.json'), 'utf8')).etag).toBeUndefined();
     } finally {
@@ -1424,14 +1568,14 @@ describe('durable video materialization', () => {
         await copy(...args);
         return { etag: 'copy-acknowledged-etag' };
       });
-      await expect(f.run(f.row, video, 0, AbortSignal.timeout(5000), true)).rejects.toThrow(
+      await expect(f.run(f.row, video, 0, AbortSignal.timeout(5000))).rejects.toThrow(
         'VIDEO_OBJECT_MISMATCH',
       );
       const receipt = JSON.parse(await readFile(f.checkpoint('0.json'), 'utf8'));
       expect(receipt.rawEtag).toBe('copy-acknowledged-etag');
       const [stage, raw] = vi.mocked(f.objects.copy).mock.calls[0]!;
       const head = vi.mocked(f.objects.head);
-      expect(head.mock.calls.map(([key]) => key)).toEqual([stage, raw]);
+      expect(head.mock.calls.map(([key]) => key)).toEqual([stage, stage, raw, raw]);
       head.mockClear();
       await expect(f.start()(f.row, video, 0, AbortSignal.timeout(5000))).rejects.toThrow(
         'VIDEO_OBJECT_MISMATCH',

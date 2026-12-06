@@ -1,6 +1,7 @@
 import { epochMs, monotonicMs } from '@mio/foundation/time';
 import { createLogger } from '@mio/foundation/logging';
 import type { ProviderService } from '../../providers/service.ts';
+import { readGenerationReferences } from '../reference-reads.ts';
 import { imageReferencesWithinBudget, isImageDriver } from './contracts.ts';
 import type { ImageAssetRef } from './contracts.ts';
 import {
@@ -199,7 +200,9 @@ export function createGenerationRunner(
       return;
     }
     try {
-      for (const ref of sources) await reader(ref, bounded);
+      const distinct = new Map<string, ImageAssetRef>();
+      for (const ref of sources) if (!distinct.has(ref.assetId)) distinct.set(ref.assetId, ref);
+      await readGenerationReferences([...distinct.values()], (ref) => reader(ref, bounded));
     } catch (error) {
       if (!(error instanceof Error) || error.message !== 'IMAGE_INPUT_INVALID') throw error;
       await store.terminal(row, 'rejected', 'IMAGE_INPUT_INVALID');

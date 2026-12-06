@@ -11,6 +11,7 @@ import COS from 'cos-nodejs-sdk-v5';
 import { describe, expect, it, vi } from 'vitest';
 import type { MockInstance } from 'vitest';
 import { probeVideoFile } from '../../compute/src/adapters/media.ts';
+import { MAX_ASSET_BYTES } from '../../src/assets/contracts.ts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import { HistoryStore } from '../../src/asset-library/history-store.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
@@ -461,7 +462,7 @@ async function startAssetHttpFixture(
       audioCodec: null,
     };
   });
-  const materialize = createVideoMaterializer(objects, directory, probe, download);
+  const materialize = await createVideoMaterializer(objects, directory, probe, download);
   const transports: VideoTransports = {
     protocol: createVideoProtocol,
     transport: upstream,
@@ -600,6 +601,8 @@ async function startAssetHttpFixture(
     pool,
     store,
     service,
+    inputs,
+    assets,
     provider,
     modelRef,
     materialId,
@@ -1496,10 +1499,11 @@ describe('video admission replay', () => {
         },
       ]);
 
-      f.objects.head.mockImplementationOnce(async () => {
+      const readPrefix = f.objects.readPrefix.getMockImplementation()!;
+      f.objects.readPrefix.mockImplementationOnce(async (...args) => {
         entered.resolve();
         await resume.promise;
-        return asset.head;
+        return readPrefix(...args);
       });
       dispatch = f.runNext();
       await Promise.race([
@@ -2430,11 +2434,74 @@ describe('video asset admission over HTTP', () => {
     }
   });
 
+  it.each(['success', 'out-of-order failure'] as const)(
+    'bounds known reference reads at four and preserves input order on %s',
+    async (scenario) => {
+      const f = await assetHttpFixture();
+      const gates = Array.from({ length: 6 }, () => Promise.withResolvers<void>());
+      let turn: Promise<unknown> | undefined;
+      try {
+        const files = await Promise.all(
+          gates.map(() => f.addAsset(actor.userId, 'ready', 'image/png', true)),
+        );
+        const refs = files.map(({ assetId }) => ({ assetId }));
+        const order: number[] = [];
+        let active = 0;
+        let peak = 0;
+        const original = f.objects.readPrefix.getMockImplementation()!;
+        f.objects.readPrefix.mockImplementation(async (...args) => {
+          const index = files.findIndex(({ key }) => key === args[0]);
+          active++;
+          peak = Math.max(peak, active);
+          order.push(index);
+          try {
+            await gates[index]!.promise;
+            if (scenario !== 'success') {
+              if (index === 2) throw Object.assign(new Error('later change'), { statusCode: 412 });
+              if (index === 0) return Buffer.alloc(8);
+            }
+            return await original(...args);
+          } finally {
+            active--;
+          }
+        });
+        turn = f.inputs.resolve(actor.userId, refs, AbortSignal.timeout(5000));
+        const observed = Promise.allSettled([turn]);
+        await vi.waitFor(() => expect(order).toEqual([0, 1, 2, 3]));
+        gates[2]!.resolve();
+        if (scenario === 'success') {
+          await vi.waitFor(() => expect(order).toContain(4));
+          gates[3]!.resolve();
+          await vi.waitFor(() => expect(order).toContain(5));
+          gates.forEach(({ resolve }) => resolve());
+          expect(Object.keys((await turn) as object)).toEqual(refs.map(({ assetId }) => assetId));
+          expect(f.objects.materialUrl.mock.calls).toEqual(files.map(({ key }) => [key]));
+        } else {
+          await vi.waitFor(() => expect(active).toBe(3));
+          gates.forEach(({ resolve }) => resolve());
+          const [failure] = await observed;
+          expect(failure).toMatchObject({
+            status: 'rejected',
+            reason: { status: 400, code: 'VIDEO_INPUT_INVALID' },
+          });
+          expect(order).toEqual([0, 1, 2, 3]);
+          expect(f.objects.materialUrl).not.toHaveBeenCalled();
+        }
+        expect(peak).toBe(4);
+        expect(f.objects.head).not.toHaveBeenCalled();
+      } finally {
+        gates.forEach(({ resolve }) => resolve());
+        await turn?.catch(() => {});
+        await f.close();
+      }
+    },
+  );
+
   it('submits from persisted frozen input objects with ordered, duplicated reference slots', async () => {
     const f = await assetHttpFixture();
     try {
-      const audio = await f.addAsset(actor.userId, 'ready', 'audio/x-wav', false, wave);
-      const image = await f.addAsset();
+      const audio = await f.addAsset(actor.userId, 'ready', 'audio/x-wav', true, wave);
+      const image = await f.addAsset(actor.userId, 'ready', 'image/png', true);
       const references: VideoAssetReference[] = [
         { assetId: image.assetId },
         { assetId: audio.assetId, mediaType: 'audio' },
@@ -2454,7 +2521,6 @@ describe('video asset admission over HTTP', () => {
         [job.id],
       );
       expect(persisted.rows).toEqual([{ owner_id: actor.userId, input_objects: frozen }]);
-      const heads = [image, audio].map(({ key }) => [key, expect.any(AbortSignal)]);
       const reads = [image, audio].map(({ key, head }) => [
         key,
         head.etag,
@@ -2462,21 +2528,18 @@ describe('video asset admission over HTTP', () => {
         expect.any(Number),
         expect.any(AbortSignal),
       ]);
-      expect(f.objects.head.mock.calls).toEqual(heads);
+      expect(f.objects.head).not.toHaveBeenCalled();
       expect(f.objects.readPrefix.mock.calls).toEqual(reads);
       expect(f.objects.materialUrl).not.toHaveBeenCalled();
       expect(f.upstream).not.toHaveBeenCalled();
 
       expect((await f.runNext()).id).toBe(job.id);
-      expect(f.objects.head.mock.calls).toEqual([...heads, ...heads]);
+      expect(f.objects.head).not.toHaveBeenCalled();
       expect(f.objects.readPrefix.mock.calls).toEqual([...reads, ...reads]);
       expect(f.objects.materialUrl.mock.calls).toEqual([[image.key], [audio.key]]);
       expect(f.upstream).toHaveBeenCalledOnce();
-      const submittedHeads = f.objects.head.mock.invocationCallOrder.slice(heads.length);
       const submittedReads = f.objects.readPrefix.mock.invocationCallOrder.slice(reads.length);
       const [firstSignature, lastSignature] = f.objects.materialUrl.mock.invocationCallOrder;
-      for (const [index, head] of submittedHeads.entries())
-        expect(head).toBeLessThan(submittedReads[index]!);
       expect(Math.max(...submittedReads)).toBeLessThan(firstSignature!);
       expect(lastSignature!).toBeLessThan(f.upstream.mock.invocationCallOrder[0]!);
       const [endpoint, outbound] = f.upstream.mock.calls[0]!;
@@ -2544,7 +2607,7 @@ describe('video asset admission over HTTP', () => {
       if (failed) return response.writeHead(failed).end();
       const end = /^bytes=0-(\d+)$/.exec(range ?? '');
       if (!end) return response.writeHead(400).end();
-      const length = Number(end[1]) + 1;
+      const length = Math.min(head.size, Number(end[1]) + 1);
       return response
         .writeHead(206, {
           'content-length': length,
@@ -2565,6 +2628,16 @@ describe('video asset admission over HTTP', () => {
       client.options.Domain = `http://127.0.0.1:${address.port}`;
       client.options.Protocol = 'http:';
       return original.apply(this, args);
+    });
+    const getObject = COS.prototype.getObject;
+    const getToFixture = vi.spyOn(COS.prototype, 'getObject').mockImplementation(function (
+      this: COS,
+      ...args
+    ) {
+      const client = this as unknown as { options: { Domain: string; Protocol: string } };
+      client.options.Domain = `http://127.0.0.1:${address.port}`;
+      client.options.Protocol = 'http:';
+      return getObject.apply(this, args);
     });
     try {
       const storage = createCosStorage({
@@ -2588,6 +2661,22 @@ describe('video asset admission over HTTP', () => {
         ),
       );
       const video = await f.addAsset(actor.userId, 'ready', 'video/mp4', true, videos.get('mp4')!);
+      const oneByte = await f.addAsset(actor.userId, 'ready', 'image/png', true, Buffer.from([0]));
+      const tiny = await f.post([{ assetId: oneByte.assetId }]);
+      expect(tiny.status).toBe(400);
+      expect(await tiny.json()).toMatchObject({ error: { code: 'VIDEO_INPUT_INVALID' } });
+      expect(requests.splice(0)).toEqual([
+        { method: 'HEAD', key: oneByte.key, range: undefined, etag: undefined },
+      ]);
+      const shrunk = await f.addAsset(actor.userId, 'ready', 'image/png', true);
+      f.heads.set(shrunk.key, { ...shrunk.head, size: 2 });
+      f.inputBytes.set(shrunk.key, png.subarray(0, 2));
+      const changed = await f.post([{ assetId: shrunk.assetId }]);
+      expect(changed.status).toBe(409);
+      expect(await changed.json()).toMatchObject({ error: { code: 'VIDEO_INPUT_CHANGED' } });
+      expect(requests.splice(0)).toEqual([
+        { method: 'GET', key: shrunk.key, range: expect.any(String), etag: shrunk.head.etag },
+      ]);
       const invalid = await f.post([{ assetId: fake.assetId }]);
       expect(invalid.status).toBe(400);
       expect(await invalid.json()).toMatchObject({ error: { code: 'VIDEO_INPUT_INVALID' } });
@@ -2619,20 +2708,27 @@ describe('video asset admission over HTTP', () => {
         { assetId: video.assetId, mediaType: 'video' },
       ];
       requests.length = 0;
-      const expectedReads = [image, audio, video].flatMap(({ key, head }) => [
-        { method: 'HEAD', key, range: undefined, etag: undefined },
-        {
-          method: 'GET',
+      const expectedReads = [image, audio, video].map(({ key, head }) => ({
+        method: 'GET',
+        key,
+        range: `bytes=0-${Math.min(head.size - 1, 1024) - 1}`,
+        etag: head.etag,
+      }));
+      const expectedAdmission = [
+        ...[image, audio].map(({ key }) => ({
+          method: 'HEAD',
           key,
-          range: `bytes=0-${Math.min(head.size - 1, 1024) - 1}`,
-          etag: head.etag,
-        },
-      ]);
+          range: undefined,
+          etag: undefined,
+        })),
+        ...expectedReads,
+      ];
       const accepted = await f.post(refs);
       expect(accepted.status).toBe(202);
       const job = await accepted.json();
       expect(job.inputSnapshot).toEqual(refs);
-      expect(requests).toEqual(expectedReads);
+      expect(requests).toHaveLength(expectedAdmission.length);
+      expect(requests).toEqual(expect.arrayContaining(expectedAdmission));
       expect(f.objects.materialUrl).not.toHaveBeenCalled();
       const row = await f.runNext();
       expect(row.id).toBe(job.id);
@@ -2644,7 +2740,9 @@ describe('video asset admission over HTTP', () => {
           ]),
         ),
       );
-      expect(requests).toEqual([...expectedReads, ...expectedReads]);
+      const outboundReads = requests.slice(expectedAdmission.length);
+      expect(outboundReads).toHaveLength(expectedReads.length);
+      expect(outboundReads).toEqual(expect.arrayContaining(expectedReads));
       expect(f.objects.materialUrl.mock.calls).toEqual([[image.key], [audio.key], [video.key]]);
       expect(f.upstream).toHaveBeenCalledTimes(1);
       expect(f.upstream.mock.calls[0]![1]?.method).toBe('POST');
@@ -2656,6 +2754,7 @@ describe('video asset admission over HTTP', () => {
       ]);
     } finally {
       pointToFixture.mockRestore();
+      getToFixture.mockRestore();
       cos.closeAllConnections();
       cos.close();
       await once(cos, 'close');
@@ -2721,10 +2820,7 @@ describe('video asset admission over HTTP', () => {
       const job = await accepted.json();
       expect(job.inputSnapshot).toEqual(references);
       expect(JSON.stringify(job)).not.toMatch(/mio\/raw|raw-etag|signature=/);
-      expect(f.objects.head.mock.calls).toEqual([
-        [second.key, expect.any(AbortSignal)],
-        [first.key, expect.any(AbortSignal)],
-      ]);
+      expect(f.objects.head.mock.calls).toEqual([[first.key, expect.any(AbortSignal)]]);
       expect(f.objects.materialUrl).not.toHaveBeenCalled();
       f.heads.set(first.key, { ...first.head, etag: 'replaced-etag' });
       const row = await f.runNext();
@@ -2766,21 +2862,38 @@ describe('video asset admission over HTTP', () => {
     }
   });
 
-  it.each(['key', 'condition'] as const)(
-    'rejects before signing when the frozen input %s changes after admission',
-    async (change) => {
+  it.each([
+    ['key', 1, 4],
+    ['key', 4, 4],
+    ['etag', 1, 4],
+    ['etag', 4, 4],
+    ['condition', 1, 1],
+  ] as const)(
+    'rejects a change to frozen input %s in slot %s of %s before signing',
+    async (change, slot, count) => {
       const f = await assetHttpFixture();
       try {
-        const input = await f.addAsset();
-        const response = await f.post([{ assetId: input.assetId }]);
+        const files = await Promise.all(
+          Array.from({ length: count }, () => f.addAsset(actor.userId, 'ready', 'image/png', true)),
+        );
+        const input = files[slot - 1]!;
+        const response = await f.post(files.map(({ assetId }) => ({ assetId })));
         expect(response.status).toBe(202);
         const job = await response.json();
+        expect(f.objects.readPrefix).toHaveBeenCalledTimes(count);
+        f.objects.readPrefix.mockClear();
+        f.objects.head.mockClear();
         if (change === 'key') {
           const replacement = input.key + '-replaced';
           f.heads.set(replacement, input.head);
           f.inputBytes.set(replacement, png);
           await f.pool.query('UPDATE mio_assets SET raw_key=$1 WHERE id=$2', [
             replacement,
+            input.assetId,
+          ]);
+        } else if (change === 'etag') {
+          await f.pool.query('UPDATE mio_assets SET source_etag=$1 WHERE id=$2', [
+            'changed-registered-etag',
             input.assetId,
           ]);
         } else {
@@ -2793,10 +2906,43 @@ describe('video asset admission over HTTP', () => {
           state: 'rejected',
           error: { code: 'VIDEO_INPUT_OR_CREDENTIAL_UNAVAILABLE' },
         });
-        expect(f.objects.readPrefix).toHaveBeenCalledTimes(change === 'key' ? 1 : 2);
+        expect(f.objects.readPrefix).toHaveBeenCalledTimes(change === 'condition' ? 1 : 0);
+        expect(f.objects.head).not.toHaveBeenCalled();
         expect(f.objects.readPrefix.mock.calls.every(([key]) => key === input.key)).toBe(true);
         expect(f.objects.materialUrl).not.toHaveBeenCalled();
         expect(f.upstream).not.toHaveBeenCalled();
+      } finally {
+        await f.close();
+      }
+    },
+  );
+
+  it.each(['first', 'last'] as const)(
+    'reports the %s oversized registered reference before any storage call',
+    async (position) => {
+      const f = await assetHttpFixture();
+      try {
+        const oversized = await f.addAsset();
+        const other = await f.addAsset(position === 'first' ? randomUUID() : actor.userId);
+        const refs = position === 'first' ? [oversized, other] : [other, oversized];
+        const readyOwned = f.assets.readyOwned.bind(f.assets);
+        // The current database constraint forbids persisting an oversized registration.
+        vi.spyOn(f.assets, 'readyOwned').mockImplementationOnce(async (...args) =>
+          (await readyOwned(...args)).map((asset) =>
+            asset.id === oversized.assetId
+              ? { ...asset, size_bytes: String(MAX_ASSET_BYTES + 1) }
+              : asset,
+          ),
+        );
+        const response = await f.post(refs.map(({ assetId }) => ({ assetId })));
+        expect(response.status).toBe(409);
+        expect(await response.json()).toMatchObject({ error: { code: 'VIDEO_INPUT_CHANGED' } });
+        expect(f.objects.head).not.toHaveBeenCalled();
+        expect(f.objects.readPrefix).not.toHaveBeenCalled();
+        expect(f.objects.materialUrl).not.toHaveBeenCalled();
+        expect(f.upstream).not.toHaveBeenCalled();
+        expect(f.wake).not.toHaveBeenCalled();
+        expect((await f.pool.query('SELECT id FROM mio_video_jobs')).rows).toEqual([]);
       } finally {
         await f.close();
       }
@@ -2847,7 +2993,7 @@ describe('video asset admission over HTTP', () => {
   });
 
   it.each(['admission', 'submission', 'legacy-admission'] as const)(
-    'halts a hung HEAD during video %s without signing or submitting',
+    'halts a hung historical HEAD during video %s without signing or submitting',
     async (stage) => {
       const f = await assetHttpFixture();
       const reply = Promise.withResolvers<COS.HeadObjectResult>();
@@ -2890,6 +3036,10 @@ describe('video asset admission over HTTP', () => {
           const accepted = await f.post(references);
           expect(accepted.status).toBe(202);
           const job = await accepted.json();
+          await f.pool.query(
+            "UPDATE mio_video_jobs SET command=command-'inputObjects' WHERE id=$1",
+            [job.id],
+          );
           f.objects.head.mockImplementationOnce(storage.head);
           const pending = f.runNext();
           await started.promise;

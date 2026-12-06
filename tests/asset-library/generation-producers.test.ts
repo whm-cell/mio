@@ -334,7 +334,7 @@ async function videoFixture() {
       return { etag: 'raw-etag' };
     }),
   };
-  const materialize = createVideoMaterializer(
+  const materialize = await createVideoMaterializer(
     objects,
     directory,
     async () => ({

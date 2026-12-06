@@ -1,5 +1,8 @@
 import COS from 'cos-nodejs-sdk-v5';
+import type { IncomingHttpHeaders, IncomingMessage } from 'node:http';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type {
+  AudioInspectCommandV1,
   ComputeCommandV1,
   MediaInputSnapshot,
   VideoProbeCommandV1,
@@ -67,6 +70,18 @@ function storageReadError(error: unknown): unknown {
   return error;
 }
 
+function matchesObjectHeaders(
+  headers: IncomingHttpHeaders,
+  input: { sizeBytes: number; etag: string; sha256?: string },
+): boolean {
+  const sha256 = headers['x-cos-meta-sha256'];
+  return (
+    Number(headers['content-length']) === input.sizeBytes &&
+    headers.etag === input.etag &&
+    (typeof sha256 !== 'string' || input.sha256 === undefined || sha256 === input.sha256)
+  );
+}
+
 export class ObjectStore {
   readonly #client: COS;
   readonly #bucket: string;
@@ -111,30 +126,51 @@ export class ObjectStore {
     directory: string,
     signal: AbortSignal,
   ): Promise<string> {
-    if (signal.aborted) throw new Error('EXECUTION_TIMEOUT');
     const source = command.source;
-    const actual = await this.head(source.stagingKey, signal);
-    if (
-      !actual ||
-      actual.sizeBytes !== source.sizeBytes ||
-      actual.etag !== source.etag ||
-      (actual.sha256 !== null && actual.sha256 !== source.sha256)
-    )
-      throw new Error('SOURCE_CHANGED');
-    const stream = this.#client.getObjectStream({
-      Bucket: this.#bucket,
-      Region: this.#region,
-      Key: source.stagingKey,
-      IfMatch: source.etag,
-    }) as Readable;
-    return drainProbeInput(
-      stream,
-      directory,
-      command.messageId,
-      source.sizeBytes,
-      source.sha256,
+    return this.#readMedia(
+      source.stagingKey,
+      source.etag,
       signal,
+      (stream) =>
+        drainProbeInput(
+          stream,
+          directory,
+          command.messageId,
+          source.sizeBytes,
+          source.sha256,
+          signal,
+        ),
+      (headers) =>
+        matchesObjectHeaders(headers, source) ? undefined : new Error('SOURCE_CHANGED'),
+    ).catch((error: unknown) => {
+      if (
+        (error as { statusCode?: number } | null)?.statusCode === HTTP_STATUS.NOT_FOUND ||
+        (error instanceof Error && error.message === 'INPUT_CHANGED')
+      )
+        throw new Error('SOURCE_CHANGED', { cause: error });
+      throw error;
+    });
+  }
+
+  async downloadAudio(
+    input: AudioInspectCommandV1['input'],
+    directory: string,
+    inspectionId: string,
+    signal: AbortSignal,
+  ): Promise<string | null> {
+    let sha256: string | null = null;
+    await this.#readMedia(
+      input.key,
+      input.etag,
+      signal,
+      (stream) => drainInput(stream, directory, inspectionId, input.sizeBytes, signal),
+      (headers) => {
+        if (!matchesObjectHeaders(headers, input)) return new Error('INPUT_CHANGED');
+        const digest = headers['x-cos-meta-sha256'];
+        if (typeof digest === 'string') sha256 = digest;
+      },
     );
+    return sha256;
   }
 
   async #readMedia<T>(
@@ -142,26 +178,29 @@ export class ObjectStore {
     etag: string,
     signal: AbortSignal,
     consume: (stream: Readable) => Promise<T>,
+    checkHeaders?: (headers: IncomingHttpHeaders) => Error | undefined,
   ): Promise<T> {
     signal.throwIfAborted();
     const stream = new PassThrough();
     // Keep late SDK errors contained even when local admission or the caller has stopped.
     stream.on('error', () => {});
     stream.once('pipe', (sender: NodeJS.ReadableStream) => {
-      sender.once('response', (response: { statusCode?: number }) => {
-        if (response.statusCode !== 200)
-          stream.destroy(
-            Object.assign(new Error('MEDIA_OBJECT_RESPONSE'), {
-              statusCode: response.statusCode,
-            }),
-          );
-      });
+      sender.once(
+        'response',
+        ({ statusCode, headers }: Pick<IncomingMessage, 'statusCode' | 'headers'>) => {
+          const failure =
+            statusCode === HTTP_STATUS.OK
+              ? checkHeaders?.(headers)
+              : Object.assign(new Error('MEDIA_OBJECT_RESPONSE'), { statusCode });
+          if (failure) stream.destroy(failure);
+        },
+      );
     });
     const completed = new Promise<void>((resolve, reject) => {
       this.#client.getObject(
         { Bucket: this.#bucket, Region: this.#region, Key: key, IfMatch: etag, Output: stream },
         (error, result) => {
-          if (error || result.statusCode !== 200) {
+          if (error || result.statusCode !== HTTP_STATUS.OK) {
             const failure = Object.assign(new Error('MEDIA_OBJECT_RESPONSE'), {
               statusCode: error?.statusCode ?? result?.statusCode,
               code: error?.code,

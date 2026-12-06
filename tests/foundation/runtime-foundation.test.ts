@@ -82,7 +82,7 @@ it('limits upstream request IDs and sync failure labels to their diagnostic even
     ]);
 });
 
-it('whitelists safe integer image diagnostics and closed query outcomes', () => {
+it('whitelists safe integer media diagnostics and closed query outcomes', () => {
   const lines: string[] = [];
   const jobId = createId();
   const log = createLogger('app', 'generation-executor', (line) => {
@@ -96,11 +96,16 @@ it('whitelists safe integer image diagnostics and closed query outcomes', () => 
     downloadMs: 23,
     downloadTtfbMs: 7,
     downloadBodyMs: 16,
+    outputIndex: 1,
     cosPutMs: 57,
+    probeMs: 12,
+    cosCopyMs: 6,
     totalBytes: Number.MAX_SAFE_INTEGER,
   };
   for (const queryOutcome of ['processing', 'returned', 'retry', 'failed', 'unknown'] as const) {
     log.child({ jobId, queryOutcome }).info('IMAGE_ASYNC_STEP', metrics);
+    expect(JSON.parse(lines.at(-1)!)).toMatchObject({ jobId, ...metrics, queryOutcome });
+    log.child({ jobId, queryOutcome }).info('VIDEO_STEP', metrics);
     expect(JSON.parse(lines.at(-1)!)).toMatchObject({ jobId, ...metrics, queryOutcome });
   }
   for (const value of [
@@ -124,7 +129,10 @@ it('whitelists safe integer image diagnostics and closed query outcomes', () => 
       downloadMs: value,
       downloadTtfbMs: value,
       downloadBodyMs: value,
+      outputIndex: value,
       cosPutMs: value,
+      probeMs: value,
+      cosCopyMs: value,
       totalBytes: value,
       upstreamTaskId: 'private-task',
       prompt: 'private-prompt',

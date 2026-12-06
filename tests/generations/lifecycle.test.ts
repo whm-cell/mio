@@ -636,10 +636,17 @@ it.each(['later reference', 'mask'] as const)(
   async (fault) => {
     const f = await generationFixture();
     const submitting = vi.spyOn(f.store, 'submitting');
+    const releaseFirst = Promise.withResolvers<void>();
     try {
       const source = await f.addImageSource();
       const jpeg = await sharp(f.bytes).jpeg().toBuffer();
       const mislabeled = await f.addImageSource(jpeg, 'image/png');
+      const read = vi.mocked(f.objects.readImage!);
+      const original = read.getMockImplementation()!;
+      read.mockImplementationOnce(async (...args) => {
+        await releaseFirst.promise;
+        return original(...args);
+      });
       const service = await f.start();
       const job = await service.createImage(
         f.actor,
@@ -656,6 +663,11 @@ it.each(['later reference', 'mask'] as const)(
               }),
         },
       );
+      await vi.waitFor(() =>
+        expect(read.mock.calls.map(([key]) => key)).toEqual([source.key, mislabeled.key]),
+      );
+      expect(submitting).not.toHaveBeenCalled();
+      releaseFirst.resolve();
       await vi.waitFor(
         async () =>
           expect((await service.getImage(f.actor, job.jobId)).status).not.toBe('accepted'),
@@ -671,6 +683,7 @@ it.each(['later reference', 'mask'] as const)(
       expect(f.transport).not.toHaveBeenCalled();
       expect(f.asyncTransport.submit).not.toHaveBeenCalled();
     } finally {
+      releaseFirst.resolve();
       submitting.mockRestore();
       await f.close();
     }
@@ -707,6 +720,7 @@ it('retries a failed conditional read before submitting verified image and mask 
     );
     expect(read.mock.calls.map(([key, etag, size]) => [key, etag, size])).toEqual([
       [source.key, source.etag, source.sizeBytes],
+      [mask.key, mask.etag, mask.sizeBytes],
       [source.key, source.etag, source.sizeBytes],
       [mask.key, mask.etag, mask.sizeBytes],
     ]);

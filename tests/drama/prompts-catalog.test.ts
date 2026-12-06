@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildConversationSystemPrompt } from '../../src/conversations/prompt.ts';
 import type { EpisodeRow, ProjectRow, WorkspaceRow } from '../../src/drama/contracts.ts';
-import type { ScriptTaskPlan, TaskRow } from '../../src/drama/script-contracts.ts';
+import type { ScriptBlueprint, ScriptTaskPlan, TaskRow } from '../../src/drama/script-contracts.ts';
 import { DramaTaskRunner } from '../../src/drama/task-runner.ts';
 import { prepareScriptTaskBudget } from '../../src/drama/task-plan.ts';
 import { estimateTokens, remainingPromptTokens } from '../../src/prompts/budget.ts';
@@ -341,11 +341,14 @@ it.each([
 });
 
 it('keeps precise diagnostics across episodes, including unknown and duplicate names', () => {
-  const roster = episodeSubjectNames([
-    ...scriptBlueprint.subjects,
-    { kind: 'scene', name: '巷口', displayRole: '', description: '夜间查访的场景。' },
-    { kind: 'prop', name: '钥匙', displayRole: '', description: '带在身上的钥匙。' },
-  ]);
+  const blueprint: ScriptBlueprint = {
+    ...scriptBlueprint,
+    subjects: [
+      ...scriptBlueprint.subjects,
+      { kind: 'scene', name: '巷口', displayRole: '', description: '夜间查访的场景。' },
+      { kind: 'prop', name: '钥匙', displayRole: '', description: '带在身上的钥匙。' },
+    ],
+  };
   const [first, second] = episodeOutlines(2).episodes;
   const raw = JSON.stringify({
     items: 'unexpected root key matching another schema field',
@@ -371,7 +374,12 @@ it('keeps precise diagnostics across episodes, including unknown and duplicate n
       },
     ],
   });
-  const input = { ...outlineInput, subjectNames: roster, episodeCount: 2 };
+  const input = {
+    ...outlineInput,
+    sharedContext: structureSharedContext(source, blueprint),
+    subjectNames: episodeSubjectNames(blueprint.subjects),
+    episodeCount: 2,
+  };
   const parsed = structureOutlinesSpec.parseAndValidate(raw, input);
   if (parsed.ok) throw new Error('expected invalid outlines');
   expect(parsed.issues.map(({ path, code }) => [path, code])).toEqual([
@@ -422,19 +430,20 @@ it('keeps precise diagnostics across episodes, including unknown and duplicate n
     expect(messages).toEqual(expect.arrayContaining([expect.stringContaining(message)]));
 
   const repair = structureOutlinesSpec.repair!(input, raw, parsed.issues);
+  expect(structureOutlinesSpec.buildInput(input).sharedContext).toContain(
+    formatDataBlock('blueprint', JSON.stringify(blueprint)),
+  );
   expect(repair.prompt).toContain(formatDataBlock('instruction', input.instruction));
   expect(repair.prompt).toContain(formatDataBlock('invalid_output', raw));
+  const diagnostics = parsed.issues.map(({ path, code, message }) => ({ path, code, message }));
   expect(repair.prompt).toContain(
     formatDataBlock(
       'validation_issues',
       JSON.stringify([
-        ...parsed.issues.slice(0, 10),
-        ...parsed.issues.slice(10, 13).map(({ path, code, message }) => ({
-          path,
-          code,
-          message,
-        })),
-        ...parsed.issues.slice(13),
+        ...diagnostics.slice(0, 9),
+        { ...diagnostics[9], additionalPaths: [diagnostics[10]!.path] },
+        { ...diagnostics[11], additionalPaths: [diagnostics[12]!.path] },
+        ...diagnostics.slice(13),
       ]),
     ),
   );
@@ -624,83 +633,127 @@ it('validates long source coverage alongside episode details and keeps the stric
   });
 });
 
-it('keeps long outline repair within the frozen window when many names fail validation', async () => {
-  const contextWindow = 8192;
-  const maxOutputTokens = 1024;
-  const partCount = 10;
-  const characters = Array.from({ length: MAX_STRUCTURE_SUBJECTS }, (_, index) => ({
-    kind: 'character' as const,
-    name: '沈' + String.fromCodePoint(0x4e00 + index) + '川',
-    displayRole: '证人',
-    description: '知晓钥匙下落的证人',
-  }));
-  const names = characters.map(({ name }) => name);
-  const facts = Array.from(
-    { length: partCount },
-    (_, index) => `片段 ${index + 1}：${'证人沿山路查访旧案。'.repeat(12)}`,
-  ).join('\n');
-  const input = {
-    ...outlineInput,
-    sharedContext: structureSharedContext(
-      { text: facts, project: '山城' },
-      { ...scriptBlueprint, subjects: characters },
-    ),
-    subjectNames: episodeSubjectNames(characters),
-    episodeCount: 1,
-    partCount,
-  };
-  const outline = episodeOutlines(1, undefined, [names[0]!]).episodes[0]!;
-  const unknownNames = Array.from({ length: 20 }, (_, index) => '未登记' + index);
-  const first = JSON.stringify({
-    episodes: [{ ...outline, endPart: partCount, characters: unknownNames }],
-  });
-  const corrected = JSON.stringify({ episodes: [{ ...outline, endPart: partCount }] });
-  const built = scriptLongOutlinesSpec.buildInput(input);
-  expect(estimateTokens(built.prompt)).toBeLessThanOrEqual(
-    remainingPromptTokens(
-      { contextWindow, maxOutputTokens },
-      built,
-      scriptLongOutlinesSpec.maxOutputTokens,
-      true,
-    ),
-  );
-
-  const f = promptFixture('openai-chat', async (request, attempt) => {
-    const body = (await request.json()) as Record<string, unknown>;
-    const inputTokens = promptMessages(body).reduce(
-      (sum, message) => sum + estimateTokens(message),
-      0,
+it.each([1, 10])(
+  'keeps long outline repair in budget for %i episodes with invalid names',
+  async (episodeCount) => {
+    const contextWindow = 8192;
+    const maxOutputTokens = 1024;
+    const partCount = 10;
+    const diagnosticsPerEpisode = 20 / episodeCount;
+    const surnames = Array.from(
+      '赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦尤许何吕施张孔曹严华金魏陶姜戚谢邹喻柏水窦章云苏潘葛奚范彭郎鲁韦昌马苗凤花',
+    ).slice(0, MAX_STRUCTURE_SUBJECTS);
+    const characters = surnames.map((surname) => ({
+      kind: 'character' as const,
+      name: surname + '明远',
+      displayRole: '配角',
+      description: '巡守城门时交接钥匙。',
+    }));
+    const knownName = characters[0]!.name;
+    const blueprint = {
+      scriptDesign: {
+        storySynopsis: '人物寻找原稿。',
+        storyBackground: '山城下雨。',
+        worldSetting: '街坊熟识。',
+        coreConflict: '钥匙意外被盗。',
+      },
+      subjects: characters,
+    };
+    const facts = Array.from(
+      { length: partCount },
+      (_, index) => `片段 ${index + 1}：${'调查钟声之后人们合作寻找失落的原稿。'.repeat(13)}`,
+    ).join('\n');
+    const input = {
+      ...outlineInput,
+      sharedContext: structureSharedContext({ text: facts, project: '叙事短剧' }, blueprint),
+      subjectNames: episodeSubjectNames(characters),
+      episodeCount,
+      episodeDurationSeconds: null,
+      instruction: '',
+      partCount,
+    };
+    const correctedEpisodes = Array.from({ length: episodeCount }, (_, index) => ({
+      episodeNumber: index + 1,
+      title: '寻找线索',
+      keyPlotPoints: ['发现线索', '追查真相'],
+      characters: [knownName],
+      scenes: [],
+      props: [],
+      cliffhanger: '他最终还是没有在城楼深处找到那把钥匙。',
+      endPart: ((index + 1) * partCount) / episodeCount,
+    }));
+    const first = JSON.stringify({
+      episodes: correctedEpisodes.map((episode, index) => ({
+        ...episode,
+        characters: Array.from(
+          { length: diagnosticsPerEpisode },
+          (_, offset) => '误名' + (index * diagnosticsPerEpisode + offset),
+        ),
+      })),
+    });
+    const corrected = JSON.stringify({ episodes: correctedEpisodes });
+    const built = scriptLongOutlinesSpec.buildInput(input);
+    expect(estimateTokens(built.prompt)).toBeLessThanOrEqual(
+      remainingPromptTokens(
+        { contextWindow, maxOutputTokens },
+        built,
+        scriptLongOutlinesSpec.maxOutputTokens,
+        true,
+      ),
     );
-    if (inputTokens + Number(body.max_tokens) > contextWindow)
-      return Response.json({ error: { code: 'context_length_exceeded' } }, { status: 400 });
-    return protocolResponse(request, attempt === 1 ? first : corrected);
-  });
-  try {
-    const result = await f.runtime.executeStructuredPrompt({
-      ...f.request,
-      snapshot: { ...f.request.snapshot, contextWindow, maxOutputTokens },
-      spec: scriptLongOutlinesSpec,
-      input,
+
+    const f = promptFixture('openai-chat', async (request, attempt) => {
+      const body = (await request.json()) as Record<string, unknown>;
+      const inputTokens = promptMessages(body).reduce(
+        (sum, message) => sum + estimateTokens(message),
+        0,
+      );
+      const outputBudget = Number(body.max_tokens);
+      if (inputTokens + outputBudget > contextWindow)
+        return Response.json({ error: { code: 'context_length_exceeded' } }, { status: 400 });
+      const output = attempt === 1 ? first : corrected;
+      return protocolResponse(
+        request,
+        output,
+        false,
+        estimateTokens(output) > outputBudget ? { ending: 'max-tokens' } : {},
+      );
     });
-    expect(result).toMatchObject({
-      status: 'succeeded',
-      value: [{ endPart: partCount, outline: { characters: [names[0]] } }],
-      observations: [{ purpose: 'structured' }, { purpose: 'structured-repair' }],
-    });
-    expect(f.requests.map(({ body }) => body.max_tokens)).toEqual([
-      maxOutputTokens,
-      maxOutputTokens,
-    ]);
-    const repairPrompt = promptMessages(f.requests[1]!.body).at(-1)!;
-    expect(repairPrompt).toContain('"legalCandidates":' + JSON.stringify(names));
-    expect(repairPrompt.split('"legalCandidates":')).toHaveLength(2);
-    for (const index of unknownNames.keys())
-      expect(repairPrompt).toContain(`"path":["episodes",0,"characters",${index}]`);
-  } finally {
-    await f.runtime.close();
-    vi.unstubAllGlobals();
-  }
-});
+    try {
+      const result = await f.runtime.executeStructuredPrompt({
+        ...f.request,
+        snapshot: { ...f.request.snapshot, contextWindow, maxOutputTokens },
+        spec: scriptLongOutlinesSpec,
+        input,
+      });
+      expect(result).toMatchObject({
+        status: 'succeeded',
+        value: correctedEpisodes.map(({ episodeNumber, endPart }) => ({
+          endPart,
+          outline: { episodeNumber, characters: [knownName] },
+        })),
+        observations: [{ purpose: 'structured' }, { purpose: 'structured-repair' }],
+      });
+      expect(f.requests.map(({ body }) => body.max_tokens)).toEqual([
+        maxOutputTokens,
+        maxOutputTokens,
+      ]);
+      const firstMessages = promptMessages(f.requests[0]!.body);
+      const repairMessages = promptMessages(f.requests[1]!.body);
+      expect(repairMessages.slice(0, -1)).toEqual(firstMessages.slice(0, -1));
+      expect(repairMessages[1]).toContain(formatDataBlock('blueprint', JSON.stringify(blueprint)));
+      const repairPrompt = repairMessages.at(-1)!;
+      expect(repairPrompt).not.toContain('"legalCandidates":');
+      expect(repairPrompt.split('STRUCTURE_SUBJECT_UNKNOWN')).toHaveLength(2);
+      for (const [index] of correctedEpisodes.entries())
+        for (let offset = 0; offset < diagnosticsPerEpisode; offset++)
+          expect(repairPrompt).toContain(JSON.stringify(['episodes', index, 'characters', offset]));
+    } finally {
+      await f.runtime.close();
+      vi.unstubAllGlobals();
+    }
+  },
+);
 
 it('directs repair to the earlier endPart when it leaves no part for the final episode', () => {
   const input = { ...outlineInput, episodeCount: 2, partCount: 5 };

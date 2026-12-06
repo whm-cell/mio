@@ -1,6 +1,11 @@
 import { LONG_STRUCTURED_OUTPUT_BUDGET, STRUCTURED_OUTPUT_BUDGET } from '../prompts/budget.ts';
 import { extractStrictJson } from '../prompts/contracts.ts';
-import type { ParseResult, PromptInput, StructuredPromptSpec } from '../prompts/contracts.ts';
+import type {
+  ParseResult,
+  PromptInput,
+  StructuredPromptSpec,
+  ValidationIssue,
+} from '../prompts/contracts.ts';
 import { formatDataBlock } from '../prompts/envelope.ts';
 import {
   episodeRegenerateSystem,
@@ -35,6 +40,7 @@ import type {
 } from './structure-spec-episode.ts';
 
 type SubjectNames = ReturnType<typeof episodeSubjectNames>;
+type RepairIssue = ValidationIssue & { additionalPaths?: ValidationIssue['path'][] };
 export interface StructureOutlinesInput {
   readonly sharedContext: string;
   readonly subjectNames: SubjectNames;
@@ -83,24 +89,32 @@ function scriptSpec<TInput, TOutput>(
     buildInput,
     parseAndValidate: parse,
     repair(input, raw, issues) {
-      const candidateFields = new Set<string>();
-      const repairIssues = issues.map((issue) => {
-        const { legalCandidates, ...diagnostic } = issue;
-        if (legalCandidates === undefined) return issue;
-        const field = issue.path.findLast((part) => typeof part === 'string');
-        if (field === undefined) return issue;
-        if (candidateFields.has(field)) return diagnostic;
-        candidateFields.add(field);
-        return issue;
-      });
+      const subjectIssues = new Map<string, RepairIssue>();
+      const repairIssues: RepairIssue[] = [];
+      for (const issue of issues) {
+        const { path, code, legalCandidates, ...details } = issue;
+        const field = path.findLast((part) => typeof part === 'string');
+        if (legalCandidates === undefined || field === undefined) {
+          repairIssues.push(issue);
+          continue;
+        }
+        const issueGroup = field + ':' + code;
+        const grouped = subjectIssues.get(issueGroup);
+        if (grouped !== undefined) {
+          (grouped.additionalPaths ??= []).push(path);
+          continue;
+        }
+        const first: RepairIssue = { path, code, ...details };
+        subjectIssues.set(issueGroup, first);
+        repairIssues.push(first);
+      }
       return {
         temperature: 0.1,
         prompt: [
           buildInput(input).prompt,
-          '输出有误。依据同一份创作资料一次性修正下列问题，仅返回完整的正确 JSON。',
-          ...(repairIssues.some((issue, index) => issue !== issues[index])
-            ? ['同一主体字段的诊断共用首次列出的 legalCandidates 名单。']
-            : []),
+          subjectIssues.size > 0
+            ? '修正各处，仅返回完整 JSON。名称取自共享蓝图的同类主体，additionalPaths 沿用该条诊断。'
+            : '输出有误。依据同一份创作资料一次性修正下列问题，仅返回完整的正确 JSON。',
           formatDataBlock('invalid_output', raw),
           formatDataBlock('validation_issues', JSON.stringify(repairIssues)),
         ].join('\n'),

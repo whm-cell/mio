@@ -489,9 +489,11 @@ it('uses only 1+1 repair, freezes request identity and settles concurrent edits 
   expect(f.modelRequests.slice(before).map(({ body }) => body.temperature)).toEqual([
     0.2, 0.2, 0.3, 0.1, 0.35, 0.35, 0.35,
   ]);
-  expect(promptMessages(f.modelRequests[before + 3]!.body).at(-1)).toContain(
-    '"legalCandidates":["阿青"]',
+  const repairMessages = promptMessages(f.modelRequests[before + 3]!.body);
+  expect(repairMessages[1]).toContain(
+    formatDataBlock('blueprint', JSON.stringify(scriptBlueprint)),
   );
+  expect(repairMessages.at(-1)).toContain('名称取自共享蓝图的同类主体');
   expect(await json(await call(`${path}/confirm`, input), 202)).toEqual(accepted);
   await error(
     await call(`${path}/confirm`, { ...input, episodeCount: 2 }),
@@ -841,10 +843,12 @@ it('keeps two outline failures attributable without exposing raw repair data in 
       output: null,
     });
     expect(f.modelRequests).toHaveLength(before + 4);
-    const repair = promptMessages(f.modelRequests[before + 3]!.body).at(-1)!;
+    const messages = promptMessages(f.modelRequests[before + 3]!.body);
+    expect(messages[1]).toContain(formatDataBlock('blueprint', JSON.stringify(scriptBlueprint)));
+    const repair = messages.at(-1)!;
     expect(repair).toContain(formatDataBlock('invalid_output', initial));
     expect(repair).toContain('"path":["episodes",0,"' + privateKey + '"]');
-    expect(repair).toContain('"legalCandidates":["阿青"]');
+    expect(repair).toContain('名称取自共享蓝图的同类主体');
     expect(repair).toContain('第 1 集的 characters 第 1 项不匹配本类型的蓝图主体');
 
     const [original, repaired] = result.observations.slice(2);

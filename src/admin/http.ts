@@ -32,6 +32,8 @@ const ERROR_MESSAGES: Record<string, string> = {
   MODEL_ROUTE_DISABLED: 'Target model route is disabled',
   MODEL_ROUTE_REQUIRED: 'Model requires at least one enabled route before becoming visible',
   MODEL_CONTEXT_WINDOW_REQUIRED: 'A chat platform default requires a valid context window',
+  MODEL_MAX_OUTPUT_TOKENS_REQUIRED:
+    'A chat platform default requires an explicit maxOutputTokens value',
   PLATFORM_DEFAULT_IN_USE: 'Clear or change the platform model default before this mutation',
   TEMPLATE_KEY_TAKEN: 'Template key already exists',
   TEMPLATE_NOT_FOUND: 'Target route template was not found',

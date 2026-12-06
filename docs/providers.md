@@ -66,11 +66,13 @@ chat、image 和 video 以平台模型表和对应启用路由驱动显示与准
 
 供应商禁用阻止新调用，仍可显式发现。chat、image、video 分别解析默认项。个人已设默认时始终优先，禁用、下架、删除或路由失效时保留原引用及错误；个人清除后才采用该用途的平台默认。平台默认也按当前账号的配置、用途偏好和路由判断资格。模型目录与未显式选模的聊天从同一条 MVCC 查询读取目录、个人偏好和最多三条平台默认。管理变更提交后，下次请求即读取新值。已有聊天绑定继续使用其绑定模型。
 
-chat、image、video、voice 的平台默认须使用已上架且用途路由就绪的型号。chat 路由须声明正的安全整数 `contextWindow`，image 路由须达到 `asyncReady`，video 路由须启用且受当前代码运行支持，voice 须通过 `audio.tts` 运行时路由校验。music 须使用目录分类为 `music` 的型号，允许隐藏且无路由。语音和音乐默认仅供管理后台配置。普通用户仍通过音频目录显式选择支持合成的模型和音色。
+chat、image、video、voice 的平台默认须使用已上架且用途路由就绪的型号。chat 路由须显式声明正安全整数 `contextWindow` 和 `maxOutputTokens`，image 路由须达到 `asyncReady`，video 路由须启用且受当前代码运行支持，voice 须通过 `audio.tts` 运行时路由校验。music 须使用目录分类为 `music` 的型号，允许隐藏且无路由。语音和音乐默认仅供管理后台配置。普通用户仍通过音频目录显式选择支持合成的模型和音色。
 
-目录、路由与平台默认写入在事务内按目录键、操作路由、默认项顺序取得所需锁。删除所引用的模型、下架需要上架的平台默认型号、改变已设为音乐默认的型号的 `music` 分类，以及停用、删除或改坏所引用的用途路由，均返回 `PLATFORM_DEFAULT_IN_USE` 并回滚整笔写入。路由启用后，已存在模型的可见性由管理员控制。停用或删除最后一条启用路由会在同一事务下架。[管理 API](apis/admin.md#put-apiv1adminmodelsdefaults)
+目录、路由与平台默认写入在事务内按目录键、操作路由、默认项顺序取得所需锁。删除所引用的模型、下架需要上架的平台默认型号、改变已设为音乐默认的型号的 `music` 分类，以及停用、删除或改坏所引用的用途路由（含清空默认 chat 的上下文或输出预算），均返回 `PLATFORM_DEFAULT_IN_USE` 并回滚整笔写入。路由启用后，已存在模型的可见性由管理员控制。停用或删除最后一条启用路由会在同一事务下架。[管理 API](apis/admin.md#put-apiv1adminmodelsdefaults)
 
 已受理异步图片的已知上游任务沿任务所属 `user_id` 查询当前保存的 Key，不因禁用新准入、目录刷新或 Key 版本变化而改变归属；Key 无法解密时保留任务，供应商拒绝或不同账户无权查询时不能承诺上游结果可取回。发送时取得的 Key 是一次出站快照，与并发轮换并非原子操作。
+
+已经受理的漫剧结构化任务逐次出站复核冻结型号的上架状态及 chat 路由的存在、启用和适配状态。路由预算调整后的已受理任务仍按其冻结参数执行。失效时尚未开始的调用直接失败，已经出站的调用继续收敛。[漫剧 API](apis/drama.md)
 
 用户为可见平台模型首次保存名称或描述覆盖时，按配置和 raw ID 写入个人历史行。之后刷新会复用该行，发现状态以真实成功快照为准。只改偏好时直接写入偏好表。组合修改共用配置行锁和 revision。
 
@@ -108,7 +110,7 @@ pnpm providers:route <--stdin | routes.json>
 
 基础视频路由 operation 为 `video.generate`，仅接受五个固定 driver（`volcengine-ark-videos`、`kling-videos`、`vidu-videos`、`veo-videos`、`happyhorse-videos`）、各 driver 固定 submit/query 路径和八个基础模式；路径、默认项与输出声明均不可配置任意字段。受控路由必须另有完整参数边界，只有平台已上架且路由启用、用户配置可用、驱动已装配时可提交。显式 `MIO_VIDEO_GENERATIONS_ENABLED=true` 且 A/B、生成域、COS 与供应商配置就绪时，方舟、Kling、Vidu 和 HappyHorse 可执行；Veo 的鉴权下载和内联产物尚未接入，保持 `ADAPTER_PENDING`。路由导入不创建用户成员或验证记录；仅在成功物化并登记资产后按本人凭据和声明版本写真实验证。`node scripts/service/import-legacy-video-routes.ts` 默认只预览当前成员中的精确旧型号，`--apply` 只新增缺失路线并保留来源摘要，不覆盖已有路线。取消和手动恢复入口尚未开放；单次提交、后台恢复和资产消费见[计算 HTTP](apis/compute.md#post-apiv1computevideos)。
 
-平台路由提供 chat、image、video 的实际操作分类。可选的聊天路由字段 `capabilityMetadata.contextWindow` 与 `capabilityMetadata.maxOutputTokens` 都是正安全整数。两项均声明时，最大输出不得超过上下文窗口。管理员写入不合法声明时收到 `400 ROUTE_INVALID`。目录逐条解析路由，损坏的声明对应不可运行的条目。运行时解析缺省的 `maxOutputTokens` 时使用 1024 tokens。两个内置聊天路由模板在首次播种时省略最大输出字段，管理员可按型号填写。迁移保留已有聊天模板和路由的声明值。未知上下文/价格/工具/媒体能力不补值。来源明确是部署路由声明，不冒充供应商元数据。路由入口不创造成员、不接收任意外部主机 URL/Key/verified，不开放普通用户管理 API（平台管理员通过独立鉴权的[管理后台 HTTP](apis/admin.md)维护路由、修订回滚与模型策略）。每次实质路由更新递增 `declaration_version`、追加 `mio_provider_model_route_revisions` 快照并使旧版本验证回到 `unverified`，分类变化保留身份/偏好。
+平台路由提供 chat、image、video 的实际操作分类。可选的聊天路由字段 `capabilityMetadata.contextWindow` 与 `capabilityMetadata.maxOutputTokens` 都是正安全整数。两项均声明时，最大输出不得超过上下文窗口。管理员写入不合法声明时收到 `400 ROUTE_INVALID`。目录逐条解析路由，损坏的声明对应不可运行的条目。普通 chat 运行时解析缺省的 `maxOutputTokens` 时使用 1024 tokens。平台默认 chat 和漫剧结构化任务准入使用显式的路由输出上限，缺失返回 `MODEL_MAX_OUTPUT_TOKENS_REQUIRED`。平台默认先核对 `contextWindow`。两个内置聊天路由模板在首次播种时省略最大输出字段，管理员可按型号填写。`pnpm admin:migrate --apply` 一次性清除旧版系统种子中 `openai-chat`、`anthropic-messages` 模板遗留的 4096 输出值，仅作用于操作为 `chat` 且最后写入者为 `system-seed` 的匹配模板。未知上下文/价格/工具/媒体能力不补值。来源明确是部署路由声明，不冒充供应商元数据。路由入口不创造成员、不接收任意外部主机 URL/Key/verified，不开放普通用户管理 API（平台管理员通过独立鉴权的[管理后台 HTTP](apis/admin.md)维护路由、修订回滚与模型策略）。每次实质路由更新递增 `declaration_version`、追加 `mio_provider_model_route_revisions` 快照并使旧版本验证回到 `unverified`，分类变化保留身份/偏好。
 
 文本路由可声明 `capabilityMetadata.cacheRetention`，值限于 `none`、`short`、`long`。该字段随 fresh 请求的路由快照冻结。`anthropic-messages` 缺省为 `short`，发送 `cache_control` 的 `ephemeral` 标记。`long` 在该标记上添加 `ttl: '1h'`，须确认目标支持并显式配置。`none` 省略标记。`openai-chat` 由上游自动处理前缀缓存，Mio 保持原请求形状，省略显式缓存字段与会话关联头。实际缓存读写以对应调用的供应商用量为准。[OneLink 集成](integrations/onelink.md#使用经验与适用条件)
 

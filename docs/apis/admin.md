@@ -184,9 +184,9 @@
 
 输入：仅 `{usage,rawModelId}`。用途为 `chat`、`image`、`video`、`voice` 或 `music`。字符串为精确的目录型号，null 清除该用途。
 
-成功：200 `{platformDefaults}`，与模型通览的五项结构相同。chat、image、video、voice 要求型号上架及用途路由可运行，voice 对应 `audio.tts`。music 要求型号的目录分类为 `music`，允许保持隐藏且无路由。两个新增用途供后台查看和维护。
+成功：200 `{platformDefaults}`，与模型通览的五项结构相同。chat、image、video、voice 要求型号上架及用途路由可运行，voice 对应 `audio.tts`。chat 路由须显式声明 `contextWindow` 和 `maxOutputTokens`，两项均为正安全整数，最大输出须在窗口内。music 要求型号的目录分类为 `music`，允许保持隐藏且无路由。两个新增用途供后台查看和维护。
 
-错误：输入非法返回 400 `ADMIN_INPUT_INVALID`；型号不存在返回 404 `MODEL_NOT_FOUND`；需要上架的型号未上架返回 409 `MODEL_HIDDEN`；路由缺失、适配未就绪或不受运行支持返回 409 `ADAPTER_PENDING`；路由停用返回 409 `MODEL_ROUTE_DISABLED`；chat 路由没有正安全整数 `contextWindow` 返回 409 `MODEL_CONTEXT_WINDOW_REQUIRED`；music 选择其他分类或未分类型号返回 409 `MODEL_USAGE_UNSUPPORTED`。其余见共同约定。
+错误：输入非法返回 400 `ADMIN_INPUT_INVALID`；型号不存在返回 404 `MODEL_NOT_FOUND`；需要上架的型号未上架返回 409 `MODEL_HIDDEN`；路由缺失、适配未就绪或不受运行支持返回 409 `ADAPTER_PENDING`；路由停用返回 409 `MODEL_ROUTE_DISABLED`；chat 路由先核对 `contextWindow`，缺失或不合规返回 409 `MODEL_CONTEXT_WINDOW_REQUIRED`，通过后缺显式 `maxOutputTokens` 返回 409 `MODEL_MAX_OUTPUT_TOKENS_REQUIRED`；music 选择其他分类或未分类型号返回 409 `MODEL_USAGE_UNSUPPORTED`。其余见共同约定。
 
 副作用：设置在事务内锁定目录行，需要路由的用途再锁定对应操作路由。核验资格后写入供应商域默认表及 `model.default.update` 审计。清除幂等删除并在同一事务记录 `model.default.clear`。
 
@@ -234,9 +234,11 @@
 
 成功：200 `{total,inserted,updated,unchanged,revisions}`。
 
-错误：路由规格不合法返回 400 `ROUTE_INVALID`；变更会使平台默认引用的操作失效时返回 409 `PLATFORM_DEFAULT_IN_USE`，整批回滚；其余见共同约定。
+错误：路由规格不合法返回 400 `ROUTE_INVALID`。使平台默认引用的操作失效的变更，包括清空默认 chat 的显式输出上限，返回 409 `PLATFORM_DEFAULT_IN_USE` 并回滚整批。其余见共同约定。
 
 副作用：在事务内登记平台模型、写入路由与修订快照。新登记模型按该批是否有启用路由决定可见状态；已有目录的可见设置保留，停用最后一条启用路由时同步下架。实质变更及删除后重建使用新声明版本，旧观察失效。
+
+模型下架、删除或改变 chat 路由后，已受理的漫剧结构化任务在下一次出站前按冻结型号复核资格。任务可能以 `MODEL_HIDDEN`、`MODEL_NOT_FOUND`、`MODEL_ROUTE_DISABLED` 或 `ADAPTER_PENDING` 结算。查看漫剧任务时，模型输出校验失败的观测可含 `observations[].validationIssues`。任务结果通过漫剧接口读取，管理写入仍按其自己的规则返回 HTTP 状态。[漫剧任务](drama.md)
 
 ## DELETE /api/v1/admin/routes
 
@@ -269,6 +271,8 @@
 输入：无查询参数。
 
 成功：200 `{drivers:{chat,image,video,audio},categories,items}`，返回服务端已实现的协议驱动枚举及数据库中按 `sortOrder` 排序的全部动态快捷配置模板（含 `routeTemplate` 与 `uiHints`）。
+
+从旧版升级到包含本迁移的版本后执行 `pnpm admin:migrate --apply` 可清理系统种子聊天模板的历史默认输出预算。该迁移仅对 `openai-chat`、`anthropic-messages` 中操作为 `chat`、写入者为 `system-seed` 且值为 4096 的记录去除该字段，并在种子历史记录完成。管理员模板及业务路由使用原有声明。
 
 错误：见共同约定。
 

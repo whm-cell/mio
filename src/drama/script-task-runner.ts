@@ -3,9 +3,9 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import { estimateTokens } from '../prompts/budget.ts';
 import type { PromptInput, StructuredPromptSpec } from '../prompts/contracts.ts';
-import type { PromptResult, PromptRuntime } from '../prompts/runner.ts';
-import type { ChatRuntimeSnapshot, ModelObservation } from '../providers/contracts.ts';
-import { executeDramaPrompt } from './prompt-execution.ts';
+import type { ChatRuntimeSnapshot } from '../providers/contracts.ts';
+import { isChatRouteAvailabilityFailure } from './prompt-execution.ts';
+import type { DramaPromptResult, DramaPromptRunner } from './prompt-execution.ts';
 import { retainReferencedSubjects } from './script-blueprint-edit.ts';
 import { SCRIPT_EPISODES_INCOMPLETE } from './script-contracts.ts';
 import type { ScriptProgressWriter } from './script-progress.ts';
@@ -46,15 +46,11 @@ const EPISODE_CONCURRENCY = 4;
 
 type TaskFailure =
   { readonly state: 'pending' } | { readonly state: 'failed' | 'unknown'; readonly error: string };
-type Results<T> = PromptResult<T> | { readonly status: 'pending' };
-type RunStage = <Input, Output>(
-  spec: StructuredPromptSpec<Input, Output>,
-  input: Input,
-  stage: string,
-  unstarted?: boolean,
-) => Promise<Results<Output>>;
+type RunStage = DramaPromptRunner['run'];
 
-function taskFailure(result: Exclude<Results<unknown>, { status: 'succeeded' }>): TaskFailure {
+function taskFailure(
+  result: Exclude<DramaPromptResult<unknown>, { status: 'succeeded' }>,
+): TaskFailure {
   if (result.status === 'pending') return { state: 'pending' };
   if (result.status === 'unknown') return { state: 'unknown', error: result.error };
   return { state: 'failed', error: result.status === 'cancelled' ? 'CANCELLED' : result.error };
@@ -99,7 +95,7 @@ async function writeEpisodeDrafts(
   let cursor = 0;
   let stopped = false;
   const drafts = inputs.map((_input, index) => prior[index + 1] ?? undefined);
-  const failures: Exclude<Results<EpisodeDraft>, { status: 'succeeded' }>[] = [];
+  const failures: Exclude<DramaPromptResult<EpisodeDraft>, { status: 'succeeded' }>[] = [];
   async function worker() {
     while (!stopped && cursor < inputs.length) {
       const index = cursor++;
@@ -111,7 +107,8 @@ async function writeEpisodeDrafts(
         inputs[index]!,
         'episode:' + number,
       ).catch(async (error: unknown) => {
-        if (admissionUnavailable(error)) await progress?.episode(number, 'failed');
+        if (admissionUnavailable(error) || isChatRouteAvailabilityFailure(error))
+          await progress?.episode(number, 'failed');
         throw error;
       });
       if (result.status === 'succeeded') {
@@ -283,23 +280,9 @@ async function compileLongScript(
 
 export async function executeFormalEpisodeScript(
   task: EpisodeScriptTaskRow,
-  snapshot: ChatRuntimeSnapshot,
-  runtime: PromptRuntime,
-  observe: (observation: ModelObservation) => Promise<void>,
+  run: RunStage,
 ): Promise<TaskFailure | { readonly state: 'succeeded'; readonly text: string }> {
-  const result = await executeDramaPrompt(
-    runtime,
-    {
-      ownerId: task.ownerId,
-      snapshot,
-      signal: new AbortController().signal,
-      evidence: task.id + ':' + task.requestId + ':formal-episode',
-      spec: formalEpisodeScriptSpec,
-      input: task.input,
-      observe,
-    },
-    task.observations.length === 0,
-  );
+  const result = await run(formalEpisodeScriptSpec, task.input, 'formal-episode', true);
   return result.status === 'succeeded'
     ? { state: 'succeeded', text: result.value }
     : taskFailure(result);
@@ -308,38 +291,13 @@ export async function executeFormalEpisodeScript(
 export async function executeScriptTask(
   task: TaskRow,
   snapshot: ChatRuntimeSnapshot,
-  runtime: PromptRuntime,
-  observe: (observation: ModelObservation) => Promise<void>,
+  { run, persist }: DramaPromptRunner,
   progress?: ScriptProgressWriter,
 ): Promise<TaskFailure | { readonly state: 'succeeded'; readonly output: ScriptStructure }> {
-  const signal = new AbortController().signal;
-  let persisted = Promise.resolve();
-  const persistInOrder = (operation: () => Promise<void>) => {
-    // Observations and checkpoints share a PostgreSQL session.
-    const write = persisted.then(operation);
-    persisted = write.catch(() => undefined);
-    return write;
-  };
-  const observeInOrder = (observation: ModelObservation) =>
-    persistInOrder(() => observe(observation));
   const episodeProgress: ScriptProgressWriter | undefined = progress && {
-    initialize: (state) => persistInOrder(() => progress.initialize(state)),
-    episode: (number, state, draft) => persistInOrder(() => progress.episode(number, state, draft)),
+    initialize: (state) => persist(() => progress.initialize(state)),
+    episode: (number, state, draft) => persist(() => progress.episode(number, state, draft)),
   };
-  const run: RunStage = (spec, input, stage, unstarted = false) =>
-    executeDramaPrompt(
-      runtime,
-      {
-        ownerId: task.ownerId,
-        snapshot,
-        signal,
-        evidence: `${task.id}:${task.requestId}:${stage}`,
-        spec,
-        input,
-        observe: observeInOrder,
-      },
-      unstarted && task.observations.length === 0,
-    );
   const schema = 'mio.drama.structure.v1' as const;
 
   if (task.action === 'episode_regenerate') {

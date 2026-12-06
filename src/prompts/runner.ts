@@ -28,6 +28,7 @@ export interface PromptExecution {
   readonly evidence: string;
   readonly reasoningEffort?: ChatReasoningEffort;
   readonly observe: (observation: ModelObservation) => Promise<void>;
+  readonly beforeAttempt?: () => Promise<void>;
 }
 export interface StructuredPromptRequest<TInput, TOutput> extends PromptExecution {
   readonly spec: StructuredPromptSpec<TInput, TOutput>;
@@ -49,6 +50,7 @@ export type PromptResult<T> = (
       readonly status: 'failed';
       readonly error: PromptFailure;
       readonly issues?: readonly ValidationIssue[];
+      readonly initialIssues?: readonly ValidationIssue[];
     }
   | { readonly status: 'cancelled' }
   | {
@@ -104,7 +106,7 @@ export function createPromptRuntime(ports: PromptRuntimePorts): PromptRuntime {
       if (active === 0) drained?.();
     });
   }
-  const attempt = (
+  const attempt = async (
     request: PromptExecution,
     input: PromptInput,
     purpose: 'structured' | 'structured-repair' | 'prompt-text',
@@ -113,8 +115,9 @@ export function createPromptRuntime(ports: PromptRuntimePorts): PromptRuntime {
       maxOutputTokens,
       temperature,
     }: Pick<PromptModelRequest, 'maxOutputTokens' | 'temperature'> = {},
-  ) =>
-    ports.callModel({
+  ) => {
+    if (request.beforeAttempt !== undefined) await request.beforeAttempt();
+    return ports.callModel({
       ownerId: request.ownerId,
       snapshot: request.snapshot,
       signal: request.signal,
@@ -139,6 +142,7 @@ export function createPromptRuntime(ports: PromptRuntimePorts): PromptRuntime {
         }
       },
     });
+  };
   return {
     executeStructuredPrompt(request) {
       return admit(async () => {
@@ -190,6 +194,7 @@ export function createPromptRuntime(ports: PromptRuntimePorts): PromptRuntime {
           : {
               status: 'failed',
               error: 'MODEL_OUTPUT_INVALID',
+              initialIssues: parsed.issues,
               issues: repaired.issues,
               observations,
             };

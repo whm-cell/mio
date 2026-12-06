@@ -1,31 +1,141 @@
 import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import type { PromptRuntime, StructuredPromptRequest } from '../prompts/runner.ts';
+import { createLogger, summarizeModelValidationIssues } from '@mio/foundation/logging';
+import type { ModelValidationIssue } from '@mio/foundation/logging';
+import type { PromptResult, PromptRuntime } from '../prompts/runner.ts';
+import type { StructuredPromptSpec } from '../prompts/contracts.ts';
+import { ProviderError } from '../providers/contracts.ts';
+import type { ChatRuntimeSnapshot, ModelObservation } from '../providers/contracts.ts';
+import type { ClaimedTask } from './tasks.ts';
 
-/** Only the runtime's pre-admission rejection can safely leave an unstarted task pending. */
-export async function executeDramaPrompt<TInput, TOutput>(
-  runtime: PromptRuntime,
-  request: StructuredPromptRequest<TInput, TOutput>,
-  unstarted: boolean,
-) {
-  if (!unstarted) return runtime.executeStructuredPrompt(request);
-  let observed = false;
-  try {
-    return await runtime.executeStructuredPrompt({
-      ...request,
-      observe(observation) {
-        observed = true;
-        return request.observe(observation);
-      },
-    });
-  } catch (error) {
-    if (
-      !observed &&
-      error instanceof HttpError &&
-      error.status === HTTP_STATUS.SERVICE_UNAVAILABLE &&
-      error.code === 'PROMPT_RUNTIME_UNAVAILABLE'
-    )
-      return { status: 'pending' as const };
-    throw error;
-  }
+const log = createLogger('app', 'drama');
+
+export type DramaPromptResult<T> = PromptResult<T> | { readonly status: 'pending' };
+type TaskIdentity = Pick<ClaimedTask, 'id' | 'ownerId' | 'requestId' | 'action' | 'observations'>;
+interface DramaPromptPorts {
+  readonly beforeAttempt: () => Promise<void>;
+  readonly observe: (observation: ModelObservation) => Promise<number>;
+  readonly recordValidationIssues: (
+    issues: Readonly<Record<number, readonly ModelValidationIssue[]>>,
+  ) => Promise<void>;
 }
+
+export function isChatRouteAvailabilityFailure(error: unknown): error is ProviderError {
+  return (
+    error instanceof ProviderError &&
+    error.status === HTTP_STATUS.CONFLICT &&
+    ['MODEL_HIDDEN', 'MODEL_NOT_FOUND', 'MODEL_ROUTE_DISABLED', 'ADAPTER_PENDING'].includes(
+      error.code,
+    )
+  );
+}
+
+export function dramaPromptFailure(error: unknown) {
+  return isChatRouteAvailabilityFailure(error)
+    ? { state: 'failed' as const, error: error.code }
+    : { state: 'unknown' as const, error: 'EXECUTION_INTERRUPTED' };
+}
+
+export function createDramaPromptRunner(
+  runtime: PromptRuntime,
+  task: TaskIdentity,
+  snapshot: ChatRuntimeSnapshot,
+  ports: DramaPromptPorts,
+) {
+  const signal = new AbortController().signal;
+  let persisted = Promise.resolve();
+  function persist<T>(operation: () => Promise<T>): Promise<T> {
+    // Observations and checkpoints share a PostgreSQL session.
+    const write = persisted.then(operation);
+    persisted = write.then(
+      () => undefined,
+      () => undefined,
+    );
+    return write;
+  }
+
+  function run<TInput, TOutput>(
+    spec: StructuredPromptSpec<TInput, TOutput>,
+    input: TInput,
+    stage: string,
+  ): Promise<PromptResult<TOutput>>;
+  function run<TInput, TOutput>(
+    spec: StructuredPromptSpec<TInput, TOutput>,
+    input: TInput,
+    stage: string,
+    unstarted: boolean,
+  ): Promise<DramaPromptResult<TOutput>>;
+  async function run<TInput, TOutput>(
+    spec: StructuredPromptSpec<TInput, TOutput>,
+    input: TInput,
+    stage: string,
+    unstarted = false,
+  ): Promise<DramaPromptResult<TOutput>> {
+    let observed = false;
+    const positions: number[] = [];
+    try {
+      const result = await runtime.executeStructuredPrompt({
+        spec,
+        input,
+        ownerId: task.ownerId,
+        snapshot,
+        signal,
+        evidence: `${task.id}:${task.requestId}:${stage}`,
+        beforeAttempt: ports.beforeAttempt,
+        async observe(observation) {
+          observed = true;
+          positions.push(await persist(() => ports.observe(observation)));
+        },
+      });
+      if (result.status === 'failed' && result.error === 'MODEL_OUTPUT_INVALID') {
+        const updates: Record<number, readonly ModelValidationIssue[]> = {};
+        const validationIssues: Partial<
+          Record<'structured' | 'structured-repair', readonly ModelValidationIssue[]>
+        > = {};
+        for (const [index, observation] of result.observations.entries()) {
+          const position = positions[index];
+          const { purpose } = observation;
+          if (
+            position === undefined ||
+            (purpose !== 'structured' && purpose !== 'structured-repair')
+          )
+            continue;
+          const issues =
+            purpose === 'structured' ? (result.initialIssues ?? result.issues) : result.issues;
+          if (issues === undefined) continue;
+          const summary = summarizeModelValidationIssues(issues);
+          updates[position] = summary;
+          validationIssues[purpose] = summary;
+        }
+        if (Object.keys(updates).length > 0) {
+          log.warn('MODEL_OUTPUT_INVALID', {
+            taskId: task.id,
+            action: task.action,
+            stage,
+            validationIssues,
+          });
+          // The original observations are already durable and parsing has a known result.
+          await persist(() => ports.recordValidationIssues(updates)).catch(() =>
+            log.error('DRAMA_VALIDATION_ISSUES_UNAVAILABLE'),
+          );
+        }
+      }
+      return result;
+    } catch (error) {
+      // Only the runtime's pre-admission rejection can safely leave an unstarted task pending.
+      if (
+        unstarted &&
+        task.observations.length === 0 &&
+        !observed &&
+        error instanceof HttpError &&
+        error.status === HTTP_STATUS.SERVICE_UNAVAILABLE &&
+        error.code === 'PROMPT_RUNTIME_UNAVAILABLE'
+      )
+        return { status: 'pending' };
+      throw error;
+    }
+  }
+  return { run, persist };
+}
+
+export type DramaPromptRunner = ReturnType<typeof createDramaPromptRunner>;

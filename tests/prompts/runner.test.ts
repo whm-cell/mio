@@ -1,3 +1,4 @@
+import { createLogger } from '@mio/foundation/logging';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -40,6 +41,30 @@ it('keeps the system wire role and omits thinking on other non-reasoning Chat Co
     { role: 'user' },
   ]);
   await f.runtime.close();
+});
+
+it('emits only fixed diagnostics even if a validator passes arbitrary messages, paths, codes or keys', () => {
+  let emitted = '';
+  const logger = createLogger('app', 'drama', (line) => {
+    emitted = line;
+  });
+  const injected = {
+    path: ['subjects', 0, 'attributes', 'displayPrompt', 'PRIVATE_PATH_LABEL'],
+    code: 'PRIVATE_CODE',
+    message: 'PRIVATE_MESSAGE'.repeat(20),
+    PRIVATE_EXTRA_KEY: 'PRIVATE_EXTRA_VALUE',
+  };
+  logger.warn('MODEL_OUTPUT_INVALID', {
+    validationIssues: { structured: Array.from({ length: 12 }, () => injected) },
+  });
+  expect(emitted).not.toContain('PRIVATE');
+  const parsed = JSON.parse(emitted);
+  expect(parsed.validationIssues.structured).toHaveLength(10);
+  expect(parsed.validationIssues.structured[0]).toEqual({
+    path: ['subjects', 0, 'attributes', '*', '*'],
+    code: 'VALIDATION_ERROR',
+    message: 'Model output failed validation.',
+  });
 });
 
 describe.each(profiles)('stateless prompt SDK boundary (%s)', (profile) => {
@@ -99,7 +124,7 @@ describe.each(profiles)('stateless prompt SDK boundary (%s)', (profile) => {
     if (profile === 'openai-chat') {
       const input = f.request.spec.buildInput(f.request.input);
       expect(messages).toEqual([
-        { role: 'developer', content: system + '\n\n' + UNTRUSTED_MATERIAL_DECLARATION },
+        { role: 'system', content: system + '\n\n' + UNTRUSTED_MATERIAL_DECLARATION },
         { role: 'user', content: input.sharedContext },
         { role: 'user', content: input.prompt },
       ]);
@@ -139,6 +164,8 @@ describe.each(profiles)('stateless prompt SDK boundary (%s)', (profile) => {
         ? { reasoning_effort: 'high', thinking: { type: 'enabled' }, max_tokens: 1024 }
         : { thinking: { type: 'adaptive' }, output_config: { effort: 'high' }, max_tokens: 1024 },
     );
+    if (profile === 'openai-chat')
+      expect((f.requests[0]!.body.messages as { role: string }[])[0]?.role).toBe('system');
     await f.runtime.close();
   });
 
@@ -249,6 +276,30 @@ describe.each(profiles)('stateless prompt SDK boundary (%s)', (profile) => {
       await f.runtime.close();
     },
   );
+
+  it('returns the separately validated initial and repair issues after observing both calls', async () => {
+    const f = fixture(profile, (request, index) =>
+      protocolResponse(request, index === 1 ? 'invalid-json' : '{"character":"C99"}'),
+    );
+    const result = await f.runtime.executeStructuredPrompt(f.request);
+    expect(result).toMatchObject({
+      status: 'failed',
+      error: 'MODEL_OUTPUT_INVALID',
+      initialIssues: [{ code: 'INVALID_JSON' }],
+      issues: [{ code: 'UNKNOWN_REF_CODE' }],
+    });
+    expect(vi.mocked(f.request.observe).mock.calls.map(([observed]) => observed.purpose)).toEqual([
+      'structured',
+      'structured-repair',
+    ]);
+    expect(
+      vi
+        .mocked(f.request.observe)
+        .mock.calls.flat()
+        .every((observed) => !('validationIssues' in observed)),
+    ).toBe(true);
+    await f.runtime.close();
+  });
 
   it.each([undefined, 4096])(
     'uses the spec budget for an omitted repair limit and caps an explicit limit %s at the route',

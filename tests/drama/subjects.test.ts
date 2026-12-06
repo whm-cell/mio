@@ -4,6 +4,8 @@ import { dramaFixture } from './fixture.ts';
 import type { ProjectRow, EpisodeRow, WorkspaceRow } from '../../src/drama/contracts.ts';
 import type { CandidateRow, SubjectRow } from '../../src/drama/subject-contracts.ts';
 import { subjectSpec } from '../../src/drama/subject-spec.ts';
+import type { ModelObservation } from '../../src/providers/contracts.ts';
+import { summarizeModelValidationIssues } from '@mio/foundation/logging';
 import {
   combineSubjectContributions,
   completeReviewedSubjects,
@@ -107,7 +109,7 @@ interface Task {
   state: string;
   output: unknown;
   errorCode: string | null;
-  observations: readonly { purpose: string; finish: string }[];
+  observations: readonly ModelObservation[];
 }
 async function task(projectId: string, id: string) {
   let result: Task;
@@ -424,6 +426,430 @@ it('stops auditing and keeps the original merged output when the next role excee
   expect(f.modelRequests.length - before).toBe(3);
   expect(await json(await call(`/api/v1/drama-projects/${p.id}/subjects`))).toEqual({ items: [] });
 });
+
+it('folds whitespace only for missed literal quotes and preserves complete names and punctuation', () => {
+  const source = '白守一  拿起外套。\r\n邻居叫他老白。张三丰说等候。';
+  const spec = subjectSpec('subject_extract', undefined, true);
+  const input = {
+    text: source,
+    context: '',
+    styleProfile: '水墨',
+    episodes: [{ id: randomUUID(), label: '第一集' }],
+    subject: null,
+    roster: { known: [], reviewed: [], listed: [{ kind: 'character' as const, name: '张三丰' }] },
+  };
+  const parse = (name: string, quote: string, aliases: string[] = [], text = source) =>
+    spec.parseAndValidate(JSON.stringify({ subjects: [proved(extracted(name), quote, aliases)] }), {
+      ...input,
+      text,
+    });
+  expect(parse('白守一', '白守一 拿起外套。\n邻居叫他老白。', ['老白']).ok).toBe(true);
+  expect(parse('白守一', '白守一 拿起外套。 邻居叫他老白。', ['老白']).ok).toBe(true);
+  for (const [name, quote, aliases, code] of [
+    ['白守一', '白守一 拿起外套!\n邻居叫他老白。', [], 'SUBJECT_EVIDENCE_NOT_CONTIGUOUS'],
+    ['白守一', '白守一拿起外套。', [], 'SUBJECT_EVIDENCE_NOT_CONTIGUOUS'],
+    ['白守一', '白守一 拿起外套。', ['老白'], 'SUBJECT_ALIAS_EVIDENCE_MISSING'],
+    ['三丰', '三丰说等候。', [], 'SUBJECT_EVIDENCE_NAME_MISSING'],
+  ] as const) {
+    expect(parse(name, quote, [...aliases])).toMatchObject({ ok: false, issues: [{ code }] });
+  }
+  expect(parse('型号 A  01', '型号 A 01 已登场。', [], '型号 A  01  已登场。').ok).toBe(true);
+  expect(parse('型号 A 01', '型号 A 01 已登场。', [], '型号 A  01  已登场。')).toMatchObject({
+    ok: false,
+    issues: [{ code: 'SUBJECT_EVIDENCE_NAME_MISSING' }],
+  });
+  expect(parse('三丰', '三丰说 等候。', [], '张三丰说  等候。')).toMatchObject({
+    ok: false,
+    issues: [{ code: 'SUBJECT_EVIDENCE_NAME_MISSING' }],
+  });
+  expect(parse('三丰', '三丰说 等候。', [], '张三丰说 等候。三丰说  等候。')).toMatchObject({
+    ok: false,
+    issues: [{ code: 'SUBJECT_EVIDENCE_NAME_MISSING' }],
+  });
+});
+
+it('reports count errors together with invalid entries in subject collections', () => {
+  const source = '铜戒也叫圆环。';
+  const input = {
+    text: source,
+    context: '',
+    styleProfile: '水墨',
+    episodes: [{ id: randomUUID(), label: '第一集' }],
+    subject: null,
+    roster: { known: [], reviewed: [], listed: [] },
+  };
+  const spec = subjectSpec('subject_extract', undefined, true);
+  const row = proved(extracted('铜戒', 'prop'), source);
+  const parse = (fields: Record<string, unknown>) =>
+    spec.parseAndValidate(JSON.stringify({ subjects: [{ ...row, ...fields }] }), input);
+  const malformed = parse({
+    attributes: {
+      material: false,
+      ...Object.fromEntries(
+        Array.from({ length: 32 }, (_, index) => ['field' + index, index === 30 ? false : '铜']),
+      ),
+    },
+    episodeRefs: ['E99', false],
+    evidence: ['并非连续的引文。', false, source, source, source],
+    aliases: [false, '没有证据的别名', ...Array<string>(7).fill('圆环')],
+  });
+  expect(malformed.ok).toBe(false);
+  if (malformed.ok) throw new Error('expected collection validation to fail');
+  expect(malformed.issues.map(({ path, code }) => [path.slice(2), code])).toEqual([
+    [['attributes', 'field31'], 'SUBJECT_ATTRIBUTES_INVALID'],
+    [['attributes', 'material'], 'SUBJECT_ATTRIBUTES_INVALID'],
+    [['attributes', 'field30'], 'SUBJECT_ATTRIBUTES_INVALID'],
+    [['episodeRefs'], 'SUBJECT_EPISODE_REFS_INVALID'],
+    [['episodeRefs', 0], 'UNKNOWN_REF_CODE'],
+    [['episodeRefs', 1], 'SUBJECT_EPISODE_REF_INVALID'],
+    [['evidence'], 'SUBJECT_EVIDENCE_INVALID'],
+    [['evidence', 0], 'SUBJECT_EVIDENCE_NOT_CONTIGUOUS'],
+    [['evidence', 1], 'SUBJECT_EVIDENCE_INVALID'],
+    [['aliases'], 'SUBJECT_ALIASES_INVALID'],
+    [['aliases', 0], 'SUBJECT_ALIAS_INVALID'],
+    [['aliases', 1], 'SUBJECT_ALIAS_EVIDENCE_MISSING'],
+  ]);
+  expect(malformed.issues[0]?.message).toContain('Remove excess keys beginning with this key');
+  expect(malformed.issues[6]?.message).toContain('Remove the excess entry at evidence[4]');
+  expect(malformed.issues[9]?.message).toContain('Remove the excess entry at aliases[8]');
+  expect(parse({ attributes: [], episodeRefs: '', evidence: {}, aliases: true })).toMatchObject({
+    ok: false,
+    issues: ['attributes', 'episodeRefs', 'evidence', 'aliases'].map((field) => ({
+      path: ['subjects', 0, field],
+      message: expect.stringContaining('Subject 1 ("铜戒")'),
+    })),
+  });
+  const episodes = Array.from({ length: 22 }, (_, index) => ({
+    id: randomUUID(),
+    label: '分集 ' + (index + 1),
+  }));
+  const episodeRefs = Array.from(
+    { length: 21 },
+    (_, index) => 'E' + String(index + 1).padStart(2, '0'),
+  );
+  expect(
+    spec.parseAndValidate(
+      JSON.stringify({
+        subjects: [{ ...row, episodeRefs: [...episodeRefs, 'E99'] }],
+      }),
+      { ...input, episodes },
+    ),
+  ).toMatchObject({
+    ok: false,
+    issues: [{ path: ['subjects', 0, 'episodeRefs', 21], code: 'UNKNOWN_REF_CODE' }],
+  });
+  expect(
+    spec.parseAndValidate(
+      JSON.stringify({
+        subjects: [{ ...row, episodeRefs: [...episodeRefs, 'BROKEN', 'E22'] }],
+      }),
+      { ...input, episodes },
+    ),
+  ).toMatchObject({
+    ok: false,
+    issues: [
+      { path: ['subjects', 0, 'episodeRefs'], code: 'SUBJECT_EPISODE_REFS_INVALID' },
+      { path: ['subjects', 0, 'episodeRefs', 21], code: 'UNKNOWN_REF_CODE' },
+    ],
+  });
+});
+
+it('reports invalid subject rows alongside the root count and limits diagnostics to 20', () => {
+  const input = {
+    text: '',
+    context: '',
+    styleProfile: '水墨',
+    episodes: [{ id: randomUUID(), label: '第一集' }],
+    subject: null,
+  };
+  const spec = subjectSpec('subject_extract');
+  const subjects = Array.from({ length: 54 }, (_, index) => extracted('主体 ' + (index + 1)));
+  expect(
+    spec.parseAndValidate(
+      JSON.stringify({
+        subjects: [...subjects.slice(0, 53), { ...subjects[53], displayPrompt: 1 }, null, null],
+      }),
+      input,
+    ),
+  ).toMatchObject({
+    ok: false,
+    issues: [
+      {
+        path: ['subjects'],
+        code: 'SUBJECT_OUTPUT_INVALID',
+        message: expect.stringContaining(
+          'Remove the excess entries from subjects[54] through subjects[55]',
+        ),
+      },
+      { path: ['subjects', 53, 'displayPrompt'], code: 'SUBJECT_FIELD_INVALID' },
+    ],
+  });
+  const capped = spec.parseAndValidate(JSON.stringify({ subjects: Array(55).fill(null) }), input);
+  expect(capped).toMatchObject({ ok: false });
+  if (capped.ok) throw new Error('expected invalid subject rows');
+  expect(capped.issues).toHaveLength(20);
+  expect(capped.issues.at(-1)?.path).toEqual(['subjects', 18]);
+
+  const target = {
+    id: randomUUID(),
+    kind: 'character' as const,
+    name: '阿青',
+    description: '',
+    displayPrompt: '',
+    attributes: {},
+  };
+  const fields = subjectSpec('subject_fields');
+  expect(
+    fields.parseAndValidate(
+      JSON.stringify({
+        subjects: [{ ...extracted(), displayPrompt: false }, null],
+      }),
+      { ...input, subject: target },
+    ),
+  ).toMatchObject({
+    ok: false,
+    issues: [
+      {
+        path: ['subjects'],
+        code: 'SUBJECT_OUTPUT_INVALID',
+        message: expect.stringContaining('Remove the excess entry at subjects[1]'),
+      },
+      { path: ['subjects', 0, 'displayPrompt'], code: 'SUBJECT_FIELD_INVALID' },
+      { path: ['subjects', 1], code: 'SUBJECT_ITEM_INVALID' },
+    ],
+  });
+});
+
+it('keeps complete paths for different long keys in repair and masks them in public diagnostics', () => {
+  const input = {
+    text: '',
+    context: '',
+    styleProfile: '水墨',
+    episodes: [{ id: randomUUID(), label: '第一集' }],
+    subject: null,
+  };
+  const validAttribute = 'a'.repeat(200);
+  const extraPrefix = 'b'.repeat(120);
+  const attributes = [validAttribute + 'z', validAttribute + 'y'];
+  const outer = [extraPrefix + 'outer1', extraPrefix + 'outer2'];
+  const inner = [extraPrefix + 'inner1', extraPrefix + 'inner2'];
+  const raw = JSON.stringify({
+    subjects: [
+      {
+        ...extracted(),
+        attributes: { [validAttribute]: '铜', [attributes[0]!]: '黑', [attributes[1]!]: '白' },
+        [inner[0]!]: 1,
+        [inner[1]!]: 2,
+      },
+    ],
+    [outer[0]!]: 3,
+    [outer[1]!]: 4,
+  });
+  const spec = subjectSpec('subject_extract');
+  const result = spec.parseAndValidate(raw, input);
+  expect(result.ok).toBe(false);
+  if (result.ok) throw new Error('expected distinct invalid keys');
+  expect(result.issues.map(({ path }) => path)).toEqual([
+    ...outer.map((key) => [key]),
+    ...inner.map((key) => ['subjects', 0, key]),
+    ...attributes.map((key) => ['subjects', 0, 'attributes', key]),
+  ]);
+  for (const { code, message } of result.issues) {
+    expect(message).not.toContain(extraPrefix);
+    expect(message).not.toContain(validAttribute);
+    if (code === 'SUBJECT_FIELD_UNEXPECTED')
+      expect(message).toContain('See the full key in the path.');
+  }
+  expect(spec.repair!(input, raw, result.issues).prompt).toContain(JSON.stringify(result.issues));
+  expect(summarizeModelValidationIssues(result.issues).map(({ path }) => path)).toEqual([
+    ['*'],
+    ['*'],
+    ['subjects', 0, '*'],
+    ['subjects', 0, '*'],
+    ['subjects', 0, 'attributes', '*'],
+    ['subjects', 0, 'attributes', '*'],
+  ]);
+});
+
+it('reports all distinct forbidden prop terms and the combined image budget in the same repair', () => {
+  const spec = subjectSpec('subject_extract');
+  const input = {
+    text: '',
+    context: '',
+    styleProfile: 's'.repeat(16_384),
+    episodes: [{ id: randomUUID(), label: '第一集' }],
+    subject: null,
+  };
+  const prop = {
+    ...extracted('铜戒', 'prop'),
+    displayPrompt: '背景有景别，镜头拉到特写，背景'.padEnd(11_900, 'x'),
+    constraint: 'c'.repeat(4_000),
+  };
+  const raw = JSON.stringify({ subjects: [prop] });
+  const invalid = spec.parseAndValidate(raw, input);
+  expect(invalid.ok).toBe(false);
+  if (invalid.ok) throw new Error('expected prop prompt validation to fail');
+  expect(invalid.issues).toEqual([
+    {
+      path: ['subjects', 0, 'displayPrompt'],
+      code: 'SUBJECT_PROP_PROMPT_FORBIDDEN_TERM',
+      message:
+        'Subject 1 ("铜戒"): Remove the forbidden terms "背景", "景别", "特写" and describe only the object\'s visible facts.',
+    },
+    {
+      path: ['subjects', 0, 'displayPrompt'],
+      code: 'SUBJECT_IMAGE_PROMPT_TOO_LARGE',
+      message: expect.stringContaining('Shorten displayPrompt, artStyle or constraint'),
+    },
+  ]);
+  const repair = spec.repair!(input, raw, invalid.issues);
+  expect(repair.prompt).toContain(JSON.stringify(invalid.issues));
+});
+
+it.each(['openai-chat', 'anthropic-messages'] as const)(
+  'reports multi-subject fields to repair and persists and logs only redacted round diagnostics for %s',
+  async (driver) => {
+    const p = await project();
+    const scriptSecret = 'SENSITIVE_SCRIPT_MATERIAL';
+    const keySecret = 'SENSITIVE_EXTRA_KEY';
+    const valueSecret = 'SENSITIVE_MODEL_VALUE';
+    const names = Array.from({ length: 10 }, (_, index) => '机密道具名' + (index + 1));
+    const lines = names.map((name) => `${name}上沾有泥土。`);
+    const text = scriptSecret + lines.join('\n');
+    const ep = await episode(p.id, 1, text);
+    const route = makeChatRouteFixture('diagnostics-' + driver, 'openai', {
+      driver,
+      contextWindow: 32768,
+      maxOutputTokens: 2048,
+    });
+    const chat = await f.chat(f.owner.userId, undefined, route);
+    const rows = names.map((name, index) => ({
+      ...proved(extracted(name, 'prop'), lines[index]!),
+      displayPrompt: '运镜 ' + valueSecret,
+    }));
+    const initial = JSON.stringify({
+      subjects: [
+        { ...rows[0], [keySecret]: valueSecret, description: 1 },
+        { ...rows[1], evidence: ['不存在的完整引文。', lines[0]] },
+        { ...rows[2], aliases: ['未经证实的别名'] },
+        ...rows.slice(3),
+      ],
+    });
+    const repaired = JSON.stringify({
+      subjects: [{ ...rows[0], displayPrompt: '铜器', episodeRefs: ['E99'] }],
+    });
+    const parsed = subjectSpec('subject_extract', undefined, true).parseAndValidate(initial, {
+      text,
+      context: '',
+      styleProfile: '水墨',
+      episodes: [{ id: ep.id, label: '第一集' }],
+      subject: null,
+      roster: { known: [], reviewed: [], listed: [] },
+    });
+    expect(parsed.ok).toBe(false);
+    if (parsed.ok) throw new Error('expected model output to fail validation');
+    for (const [index, name] of names.entries()) {
+      expect(parsed.issues).toContainEqual({
+        path: ['subjects', index, 'displayPrompt'],
+        code: 'SUBJECT_PROP_PROMPT_FORBIDDEN_TERM',
+        message: expect.stringContaining(
+          `Subject ${index + 1} ("${name}"): Remove the forbidden term "运镜"`,
+        ),
+      });
+    }
+    expect(parsed.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          path: ['subjects', 0, keySecret],
+          code: 'SUBJECT_FIELD_UNEXPECTED',
+          message: expect.stringContaining(JSON.stringify(keySecret)),
+        }),
+        expect.objectContaining({
+          path: ['subjects', 0, 'description'],
+          code: 'SUBJECT_FIELD_INVALID',
+        }),
+        expect.objectContaining({
+          path: ['subjects', 1, 'evidence', 0],
+          code: 'SUBJECT_EVIDENCE_NOT_CONTIGUOUS',
+        }),
+        expect.objectContaining({
+          path: ['subjects', 1, 'evidence', 1],
+          code: 'SUBJECT_EVIDENCE_NAME_MISSING',
+        }),
+        expect.objectContaining({
+          path: ['subjects', 2, 'aliases', 0],
+          code: 'SUBJECT_ALIAS_EVIDENCE_MISSING',
+        }),
+      ]),
+    );
+
+    const log = vi.spyOn(process.stderr, 'write');
+    try {
+      const before = f.modelRequests.length;
+      f.respond(initial);
+      f.respond(repaired);
+      const settled = await extractEpisodes(p.id, [ep.id], chat.modelRef);
+      expect(settled).toMatchObject({ state: 'failed', errorCode: 'MODEL_OUTPUT_INVALID' });
+      expect(f.modelRequests).toHaveLength(before + 2);
+      const repairMessages = promptMessages(f.modelRequests[before + 1]!.body);
+      expect(repairMessages.join('\n')).toContain(names.at(-1));
+      const bounds = { status: 200, finish: 'stop', usage: { inputTokens: 5, outputTokens: 4 } };
+      expect(settled.observations).toMatchObject([
+        { ...bounds, purpose: 'structured' },
+        {
+          ...bounds,
+          purpose: 'structured-repair',
+          validationIssues: [
+            {
+              path: ['subjects', 0, 'episodeRefs', 0],
+              code: 'UNKNOWN_REF_CODE',
+              message: 'Unknown reference code.',
+            },
+          ],
+        },
+      ]);
+      const [first, second] = settled.observations;
+      expect(first!.validationIssues).toHaveLength(10);
+      expect(first!.validationIssues![0]).toEqual({
+        path: ['subjects', 0, '*'],
+        code: 'SUBJECT_FIELD_UNEXPECTED',
+        message: 'Unexpected subject field.',
+      });
+      const { rows: stored } = await f.pool.query<{ observations: readonly ModelObservation[] }>(
+        'SELECT observations FROM mio_drama_tasks WHERE id=$1',
+        [settled.id],
+      );
+      expect(stored[0]!.observations).toEqual(settled.observations);
+      const line = log.mock.calls
+        .map(([value]) => String(value))
+        .find((value) => value.includes('MODEL_OUTPUT_INVALID') && value.includes(settled.id));
+      expect(JSON.parse(line!)).toMatchObject({
+        component: 'drama',
+        event: 'MODEL_OUTPUT_INVALID',
+        taskId: settled.id,
+        action: 'subject_extract',
+        stage: '0',
+        validationIssues: {
+          structured: first!.validationIssues,
+          'structured-repair': second!.validationIssues,
+        },
+      });
+      const publicData = line + JSON.stringify(stored);
+      for (const secret of [
+        scriptSecret,
+        keySecret,
+        valueSecret,
+        ...names,
+        'E99',
+        '运镜',
+        'legalCandidates',
+      ])
+        expect(publicData).not.toContain(secret);
+    } finally {
+      log.mockRestore();
+    }
+  },
+);
 
 it('rejects invalid prop/model outputs once, deterministic chunks before dispatch, and conflicted or unknown work never overwrites or resends', async () => {
   const spec = subjectSpec('subject_extract');
@@ -1619,6 +2045,170 @@ it('isolates four deletion kinds and preserves adopted media through history pur
       }),
     ),
   ).toMatchObject({ assets: [{ available: true }] });
+});
+
+it('rejects new structured work without an explicit output budget and stops an already queued hidden model', async () => {
+  const p = await project();
+  const s = await subject(p.id);
+  const unbudgeted = await f.chat(
+    f.owner.userId,
+    undefined,
+    makeChatRouteFixture('structured-without-explicit-budget', 'openai', { contextWindow: 32768 }),
+  );
+  const admitted = (modelRef: string) =>
+    call(`${path(s.id)}/extract-fields`, {
+      requestId: randomUUID(),
+      baseRevision: s.revision,
+      modelRef,
+    });
+  const before = f.modelRequests.length;
+  expect(await json(await admitted(unbudgeted.modelRef), 409)).toMatchObject({
+    error: { code: 'MODEL_MAX_OUTPUT_TOKENS_REQUIRED' },
+  });
+
+  const chat = await f.chat();
+  const worker = vi.spyOn(DramaTaskRunner.prototype, 'round').mockResolvedValue();
+  let pending: Task;
+  try {
+    pending = await json<Task>(await admitted(chat.modelRef), 202);
+    expect(pending.state).toBe('pending');
+    await f.pool.query(
+      'UPDATE mio_provider_catalog_models SET user_visible=false WHERE raw_model_id=$1',
+      [chat.modelId],
+    );
+  } finally {
+    worker.mockRestore();
+  }
+  expect(await task(p.id, pending.id)).toMatchObject({
+    state: 'failed',
+    errorCode: 'MODEL_HIDDEN',
+    observations: [],
+  });
+  expect(f.modelRequests).toHaveLength(before);
+});
+
+it.each(['chunk', 'repair', 'audit'] as const)(
+  'stops the next %s after the chat route is disabled while the first call is in flight',
+  async (next) => {
+    const p = await project();
+    const first = await episode(p.id, 1);
+    const episodes = next === 'chunk' ? [first, await episode(p.id, 2)] : [first];
+    const modelId = 'gpt-image-2';
+    await f.imageModel(f.owner.userId, modelId);
+    const chat = await f.chat(
+      f.owner.userId,
+      undefined,
+      makeChatRouteFixture(modelId, 'openai', { contextWindow: 32768, maxOutputTokens: 2048 }),
+    );
+    const before = f.modelRequests.length;
+    f.modelResponses.push(async (request) => {
+      await f.pool.query(
+        "UPDATE mio_provider_model_routes SET enabled=false WHERE raw_model_id=$1 AND operation='chat'",
+        [modelId],
+      );
+      const text =
+        next === 'repair'
+          ? 'invalid-json'
+          : JSON.stringify({
+              subjects: [proved(extracted(), first.text)],
+            });
+      return protocolResponse(request, text);
+    });
+    const settled = await extractEpisodes(
+      p.id,
+      episodes.map(({ id }) => id),
+      chat.modelRef,
+    );
+    expect(settled).toMatchObject({
+      state: 'failed',
+      errorCode: 'MODEL_ROUTE_DISABLED',
+      observations: [{ purpose: 'structured', finish: 'stop' }],
+    });
+    expect(settled.observations[0]).not.toHaveProperty('validationIssues');
+    expect(f.modelRequests).toHaveLength(before + 1);
+  },
+);
+
+it('keeps the frozen budget in the repair after the live chat route budget changes', async () => {
+  const p = await project();
+  const s = await subject(p.id);
+  const chat = await f.chat();
+  const before = f.modelRequests.length;
+  f.modelResponses.push(async (request) => {
+    await f.pool.query(
+      "UPDATE mio_provider_model_routes SET capability_metadata=jsonb_set(capability_metadata,'{maxOutputTokens}','1024') WHERE raw_model_id=$1 AND operation='chat'",
+      [chat.modelId],
+    );
+    return protocolResponse(request, '{}');
+  });
+  f.respond(JSON.stringify({ subjects: [extracted('阿青', 'character', [])] }));
+  const queued = await json<Task>(
+    await call(`${path(s.id)}/extract-fields`, {
+      requestId: randomUUID(),
+      baseRevision: s.revision,
+      modelRef: chat.modelRef,
+    }),
+    202,
+  );
+  expect(await task(p.id, queued.id)).toMatchObject({ state: 'succeeded' });
+  expect(f.modelRequests.slice(before).map(({ body }) => [body.model, body.max_tokens])).toEqual([
+    [chat.modelId, 2048],
+    [chat.modelId, 2048],
+  ]);
+});
+
+it('retains the known model outcome and both observations if only the annotation write fails', async () => {
+  const p = await project();
+  const s = await subject(p.id);
+  const chat = await f.chat();
+  await f.pool.query(
+    `ALTER TABLE mio_drama_tasks ADD CONSTRAINT fixture_reject_validation_issues
+     CHECK (project_id <> '${p.id}'::uuid OR NOT (observations @? '$[*].validationIssues')) NOT VALID`,
+  );
+  const log = vi.spyOn(process.stderr, 'write');
+  try {
+    const before = f.modelRequests.length;
+    f.respond('invalid-first-attempt');
+    f.respond('{"subjects":[]}');
+    const accepted = await json<Task>(
+      await call(`${path(s.id)}/extract-fields`, {
+        requestId: randomUUID(),
+        baseRevision: s.revision,
+        modelRef: chat.modelRef,
+      }),
+      202,
+    );
+    const settled = await task(p.id, accepted.id);
+    expect(settled).toMatchObject({
+      state: 'failed',
+      errorCode: 'MODEL_OUTPUT_INVALID',
+      observations: [
+        { purpose: 'structured', finish: 'stop' },
+        { purpose: 'structured-repair', finish: 'stop' },
+      ],
+    });
+    expect(settled.observations.every((entry) => !('validationIssues' in entry))).toBe(true);
+    expect(f.modelRequests).toHaveLength(before + 2);
+    const lines = log.mock.calls.map(([value]) => String(value));
+    const diagnostic = lines.find(
+      (value) => value.includes('MODEL_OUTPUT_INVALID') && value.includes(settled.id),
+    );
+    expect(JSON.parse(diagnostic!)).toMatchObject({
+      action: 'subject_fields',
+      validationIssues: {
+        structured: [{ code: 'INVALID_JSON' }],
+        'structured-repair': [{ code: 'SUBJECT_OUTPUT_INVALID' }],
+      },
+    });
+    expect(
+      lines.some((value) => value.includes('"event":"DRAMA_VALIDATION_ISSUES_UNAVAILABLE"')),
+    ).toBe(true);
+  } finally {
+    log.mockRestore();
+    await f.pool.query(
+      'ALTER TABLE mio_drama_tasks DROP CONSTRAINT fixture_reject_validation_issues',
+    );
+  }
 });
 
 it('repairs subject fields only once and never resends an unknown structured request', async () => {

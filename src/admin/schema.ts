@@ -574,6 +574,16 @@ BEGIN
         AND param_spec#>>'{async,maxQueries}'='8';
     END IF;
   END IF;
+  INSERT INTO mio_admin_seed_history (seed_key) VALUES ('chat_template_clear_default_max_output_v1')
+    ON CONFLICT DO NOTHING;
+  IF FOUND THEN
+    UPDATE mio_admin_route_templates
+    SET route_template=route_template #- '{capabilityMetadata,maxOutputTokens}',
+      updated_at=now()
+    WHERE template_key IN ('openai-chat','anthropic-messages')
+      AND operation='chat' AND updated_by='system-seed'
+      AND route_template#>>'{capabilityMetadata,maxOutputTokens}'='4096';
+  END IF;
   IF NOT EXISTS (SELECT 1 FROM mio_admin_seed_history WHERE seed_key = 'catalog_backfill_v1') THEN
     IF to_regclass('mio_provider_catalog_models') IS NOT NULL THEN
       INSERT INTO mio_provider_catalog_models (

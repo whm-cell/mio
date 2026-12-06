@@ -547,7 +547,7 @@ it('validates long source coverage alongside episode details and keeps the stric
       {
         path: ['episodes', 1, 'endPart'],
         code: 'STRUCTURE_END_PART_INVALID',
-        message: expect.stringContaining('须大于'),
+        message: expect.stringContaining('原稿最后一个片段的整数编号 5'),
       },
       { path: ['episodes', 1, 'cliffhanger'], code: 'STRUCTURE_CLIFFHANGER_INVALID' },
     ],
@@ -559,7 +559,36 @@ it('validates long source coverage alongside episode details and keeps the stric
       {
         path: ['episodes', 1, 'endPart'],
         code: 'STRUCTURE_END_PART_INVALID',
-        message: expect.stringContaining('原稿最后一个片段 5'),
+        message: expect.stringContaining('原稿最后一个片段的整数编号 5'),
+      },
+    ],
+  });
+  const repeatedEnd = JSON.stringify({
+    episodes: [
+      { ...first, endPart: 2 },
+      { ...second, endPart: 2 },
+      { ...episodeOutlines(3).episodes[2], endPart: 5 },
+    ],
+  });
+  expect(
+    scriptLongOutlinesSpec.parseAndValidate(repeatedEnd, { ...input, episodeCount: 3 }),
+  ).toMatchObject({
+    ok: false,
+    issues: [
+      {
+        path: ['episodes', 1, 'endPart'],
+        code: 'STRUCTURE_END_PART_INVALID',
+        message: expect.stringContaining('须改为 3～4 的整数'),
+      },
+    ],
+  });
+  expect(parse({ episodes: [{ ...first, endPart: 2 }] })).toMatchObject({
+    ok: false,
+    issues: [
+      {
+        path: ['episodes'],
+        code: 'STRUCTURE_EPISODES_INVALID',
+        message: expect.stringContaining('须恰好提供 2 集'),
       },
     ],
   });
@@ -580,6 +609,136 @@ it('validates long source coverage alongside episode details and keeps the stric
     issues: [{ path: [], code: 'STRUCTURE_INVALID' }],
   });
 });
+
+it('directs repair to the earlier endPart when it leaves no part for the final episode', () => {
+  const input = { ...outlineInput, episodeCount: 2, partCount: 5 };
+  const [first, second] = episodeOutlines(2).episodes;
+  const raw = JSON.stringify({
+    episodes: [
+      { ...first, endPart: 5 },
+      { ...second, endPart: 5 },
+    ],
+  });
+  const parsed = scriptLongOutlinesSpec.parseAndValidate(raw, input);
+  if (parsed.ok) throw new Error('expected invalid source coverage');
+  expect(parsed.issues).toEqual([
+    {
+      path: ['episodes', 0, 'endPart'],
+      code: 'STRUCTURE_END_PART_INVALID',
+      message: expect.stringContaining('须改为 1～4 的整数，给后续 1 集各留至少一个片段'),
+    },
+  ]);
+
+  const repair = scriptLongOutlinesSpec.repair!(input, raw, parsed.issues);
+  expect(repair.prompt).toContain(
+    formatDataBlock('validation_issues', JSON.stringify(parsed.issues)),
+  );
+  const corrected = JSON.stringify({
+    episodes: [
+      { ...first, endPart: 4 },
+      { ...second, endPart: 5 },
+    ],
+  });
+  expect(repair.parse(corrected)).toMatchObject({
+    ok: true,
+    value: [{ endPart: 4 }, { endPart: 5 }],
+  });
+});
+
+it('preserves the minimum part required by each missing or invalid earlier boundary', () => {
+  const [first, second, third, fourth] = episodeOutlines(4).episodes;
+  const input = { ...outlineInput, episodeCount: 3, partCount: 5 };
+  const raw = JSON.stringify({
+    episodes: [
+      { ...first, endPart: 5 },
+      { ...second, endPart: 1 },
+      { ...third, endPart: 5 },
+    ],
+  });
+  const parsed = scriptLongOutlinesSpec.parseAndValidate(raw, input);
+  if (parsed.ok) throw new Error('expected conflicting endPart values');
+  expect(parsed.issues).toMatchObject([
+    {
+      path: ['episodes', 0, 'endPart'],
+      code: 'STRUCTURE_END_PART_INVALID',
+      message: expect.stringContaining('须改为 1～3 的整数'),
+    },
+    {
+      path: ['episodes', 1, 'endPart'],
+      code: 'STRUCTURE_END_PART_INVALID',
+      message: expect.stringContaining('须改为 2～4 的整数'),
+    },
+  ]);
+  expect(
+    scriptLongOutlinesSpec.repair!(input, raw, parsed.issues).parse(
+      JSON.stringify({
+        episodes: [
+          { ...first, endPart: 1 },
+          { ...second, endPart: 2 },
+          { ...third, endPart: 5 },
+        ],
+      }),
+    ),
+  ).toMatchObject({ ok: true, value: [{ endPart: 1 }, { endPart: 2 }, { endPart: 5 }] });
+
+  expect(
+    scriptLongOutlinesSpec.parseAndValidate(
+      JSON.stringify({
+        episodes: [
+          { ...first, endPart: 2 },
+          second,
+          { ...third, endPart: 3 },
+          { ...fourth, endPart: 6 },
+        ],
+      }),
+      { ...input, episodeCount: 4, partCount: 6 },
+    ),
+  ).toMatchObject({
+    ok: false,
+    issues: [
+      { path: ['episodes', 1, 'endPart'], code: 'STRUCTURE_FIELD_REQUIRED' },
+      {
+        path: ['episodes', 2, 'endPart'],
+        code: 'STRUCTURE_END_PART_INVALID',
+        message: expect.stringContaining('须改为 4～5 的整数'),
+      },
+    ],
+  });
+});
+
+it.each([
+  { episodeCount: null, advice: '请将集数减少至 2 集以内' },
+  { episodeCount: 2, advice: '请按指定的 2 集重新分集' },
+])(
+  'reports count feasibility with target $episodeCount before position-specific coverage issues',
+  ({ episodeCount, advice }) => {
+    const input = { ...outlineInput, episodeCount, partCount: 2 };
+    const [first, second, third] = episodeOutlines(3).episodes;
+    const episodes = [
+      { ...first, endPart: 1 },
+      { ...second, endPart: 2 },
+      { ...third, endPart: 2, cliffhanger: ' ' },
+    ];
+    const raw = JSON.stringify({ episodes });
+    const parsed = scriptLongOutlinesSpec.parseAndValidate(raw, input);
+    if (parsed.ok) throw new Error('expected invalid episode count');
+    expect(parsed.issues).toMatchObject([
+      {
+        path: ['episodes'],
+        code: 'STRUCTURE_EPISODES_INVALID',
+        message: expect.stringContaining(advice),
+      },
+      { path: ['episodes', 2, 'cliffhanger'], code: 'STRUCTURE_CLIFFHANGER_INVALID' },
+    ]);
+
+    const repair = scriptLongOutlinesSpec.repair!(input, raw, parsed.issues);
+    const corrected = JSON.stringify({ episodes: episodes.slice(0, 2) });
+    expect(repair.parse(corrected)).toMatchObject({
+      ok: true,
+      value: [{ endPart: 1 }, { endPart: 2 }],
+    });
+  },
+);
 
 it('builds the complete extraction rules and only positive Seedream5 style material', () => {
   const spec = subjectSpec('subject_extract');

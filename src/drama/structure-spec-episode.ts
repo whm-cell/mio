@@ -195,8 +195,9 @@ function parseEpisodeJson(raw: string, label: string): ParseResult<unknown> {
 function parseEpisodeList(
   raw: unknown,
   episodeCount: number | null,
+  partCount: number | undefined,
   validation: EpisodeValidation,
-): readonly unknown[] | undefined {
+): { list: readonly unknown[]; countIsValid: boolean } | undefined {
   if (raw === undefined) return undefined;
   const code = 'STRUCTURE_EPISODES_INVALID';
   const path = ['episodes'];
@@ -204,37 +205,61 @@ function parseEpisodeList(
     validation.report(path, code, '的 episodes 必须是分集数组。');
     return undefined;
   }
-  if (raw.length < 1 || raw.length > MAX_DRAMA_EPISODES)
-    validation.report(
-      path,
-      code,
-      `的 episodes 有 ${raw.length} 集，请提供 1～${MAX_DRAMA_EPISODES} 集。`,
-    );
-  else if (episodeCount !== null && raw.length !== episodeCount)
-    validation.report(
-      path,
-      code,
-      `的 episodes 有 ${raw.length} 集，须恰好提供 ${episodeCount} 集。`,
-    );
-  return raw;
+
+  let countIssue: string | undefined;
+  if (partCount !== undefined && raw.length > partCount) {
+    const correction =
+      episodeCount === null
+        ? `请将集数减少至 ${Math.min(partCount, MAX_DRAMA_EPISODES)} 集以内`
+        : `请按指定的 ${episodeCount} 集重新分集`;
+    countIssue = `的 episodes 有 ${raw.length} 集，原稿只有 ${partCount} 个片段。${correction}，每集至少使用一个片段。`;
+  } else if (raw.length < 1 || raw.length > MAX_DRAMA_EPISODES) {
+    countIssue = `的 episodes 有 ${raw.length} 集，请提供 1～${MAX_DRAMA_EPISODES} 集。`;
+  } else if (episodeCount !== null && raw.length !== episodeCount) {
+    countIssue = `的 episodes 有 ${raw.length} 集，须恰好提供 ${episodeCount} 集。`;
+  }
+
+  if (countIssue !== undefined) validation.report(path, code, countIssue);
+  return { list: raw, countIsValid: countIssue === undefined };
 }
 
 function parseEndPart(
   raw: unknown,
-  previousEnd: number,
+  minimumEndPart: number,
   partCount: number,
-  last: boolean,
+  laterEpisodes: number | undefined,
   validation: EpisodeValidation,
 ): number | undefined {
   if (raw === undefined) return undefined;
   const code = 'STRUCTURE_END_PART_INVALID';
   const path = ['endPart'];
+  if (laterEpisodes === 0) {
+    if (raw === partCount && Number.isInteger(raw)) return raw;
+    validation.report(
+      path,
+      code,
+      `是最后一集，请将 endPart 设为原稿最后一个片段的整数编号 ${partCount}。`,
+    );
+    return undefined;
+  }
+
+  const lower = laterEpisodes === undefined ? 1 : minimumEndPart;
+  const upper = partCount - (laterEpisodes ?? 0);
   if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1 || raw > partCount)
-    validation.report(path, code, `的 endPart 须为 1～${partCount} 的整数。`);
-  else if (raw <= previousEnd)
-    validation.report(path, code, `的 endPart 须大于此前已覆盖的结束片段编号 ${previousEnd}。`);
-  else if (last && raw !== partCount)
-    validation.report(path, code, `是最后一集，endPart 须覆盖到原稿最后一个片段 ${partCount}。`);
+    validation.report(path, code, `的 endPart 须为 ${lower}～${upper} 的整数。`);
+  else if (laterEpisodes === undefined) return raw;
+  else if (raw > upper)
+    validation.report(
+      path,
+      code,
+      `的 endPart 为 ${raw}，须改为 ${lower}～${upper} 的整数，给后续 ${laterEpisodes} 集各留至少一个片段。`,
+    );
+  else if (raw < lower)
+    validation.report(
+      path,
+      code,
+      `的 endPart 为 ${raw}，须改为 ${lower}～${upper} 的整数，使编号递增且每集至少使用一个片段。`,
+    );
   else return raw;
   return undefined;
 }
@@ -263,14 +288,17 @@ export function parseOutlines(
   const issues: ValidationIssue[] = [];
   const root = structureIssues(issues, [], label);
   if (!root.checkFields(parsed.value, ['episodes'])) return { ok: false, issues };
-  const list = parseEpisodeList(parsed.value.episodes, episodeCount, root);
-  if (list === undefined) return { ok: false, issues };
+  const parsedEpisodes = parseEpisodeList(parsed.value.episodes, episodeCount, partCount, root);
+  if (parsedEpisodes === undefined) return { ok: false, issues };
 
+  const { list, countIsValid } = parsedEpisodes;
   const fields = partCount === undefined ? outlineFields : longOutlineFields;
   const episodes: (EpisodeOutline | LongEpisodeOutline)[] = [];
-  let previousEnd = 0;
+  let minimumEndPart = 0;
   for (const [index, item] of list.entries()) {
     if (root.full) break;
+    // Every episode needs a part, even if its endPart is missing or invalid.
+    minimumEndPart += 1;
     const episodeNumber = index + 1;
     const validation = structureIssues(issues, ['episodes', index], `第 ${episodeNumber} 集`);
     if (!validation.checkFields(item, fields, legal)) continue;
@@ -286,12 +314,12 @@ export function parseOutlines(
         ? undefined
         : parseEndPart(
             item.endPart,
-            previousEnd,
+            minimumEndPart,
             partCount,
-            episodeNumber === list.length,
+            countIsValid ? list.length - episodeNumber : undefined,
             validation,
           );
-    if (endPart !== undefined) previousEnd = endPart;
+    if (endPart !== undefined) minimumEndPart = endPart;
     const details = parseDetails(item, legal, validation);
     if (issues.length > 0 || title === undefined || details === undefined) continue;
     const outline = { ...details, episodeNumber, title };

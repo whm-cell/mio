@@ -243,7 +243,7 @@ ScriptStructure 使用 `mio.drama.structure.v1`，包含 `schema`、`scriptDesig
 
 - `scriptDesign` 包含 `storySynopsis`、`storyBackground`、`worldSetting`、`coreConflict`，分别是故事梗概、故事背景、世界观设定、核心冲突。每项最多 16 KiB。模型生成蓝图时按字段顺序要求 24–220、20–180、18–180、18–180 个有效文字。
 - `subjects` 最多 54 项，每项包含 `kind`（`character | scene | prop`）、`name`、`displayRole` 和 `description`。主体名称非空且最多 300 UTF-8 字节，描述最多 16 KiB。非角色的 `displayRole` 为空。
-- `items` 为 1–200 个有序条目，每项包含稳定的 UUIDv4 `itemId`、`title`、`keyPlotPoints`、`characters`、`scenes`、`props`、`cliffhanger`、`summary`、`text`。标题非空且最多 100 字，摘要最多 3000 字，单集正文最多 256 KiB UTF-8。模型生成恰好两条 4–10 字要点、15–40 字且以句号结尾的钩子，以及仅引用冻结蓝图同类名称的主体数组。生成时 `summary` 为两条要点用顿号连接，手工摘要可独立编辑。
+- `items` 为 1–200 个有序条目，每项包含稳定的 UUIDv4 `itemId`、`title`、`keyPlotPoints`、`characters`、`scenes`、`props`、`cliffhanger`、`summary`、`text`。标题非空且最多 100 字，摘要最多 3000 字，单集正文最多 256 KiB UTF-8。模型生成的 `keyPlotPoints` 原始数组为 1–3 条，提示词优先写两条。每条原始值最多 120 UTF-8 字节，去除首尾空白后按 Unicode 码点计为 2–30 字。校验后按首次出现顺序去重，以顿号连接为 `summary`。生成的 `cliffhanger` 原始值最多 320 UTF-8 字节，去除首尾空白后为 1–80 字，句末标点随语气。主体数组只引用冻结蓝图中同类型的完整名称，每个名称至多出现一次。手工摘要可独立编辑。
 
 `Task={id,projectId,requestId,baseRevision,action,itemId,state,modelRef,templateVersion,output,observations,errorCode,settledRevision}`。action 涵盖 `script_confirm | script_resplit | episode_regenerate | script_blueprint_refresh | episode_script_generate | subject_extract | subject_fields | subject_image | subject_edit | storyboard_generate | storyboard_rework | shot_image | shot_image_edit | shot_audio | shot_video | shot_frame | shot_video_trim`；state 为 `pending | running | succeeded | failed | conflicted | unknown`。不返回入模上下文、路由快照或凭证；数据库仅保留加密凭证信封和去除 apiKey 的路由快照。observations 是现有 PromptRuntime 的出站观测摘要，不包含正文/思考/私有提示词。
 
@@ -253,7 +253,17 @@ ScriptStructure 使用 `mio.drama.structure.v1`，包含 `schema`、`scriptDesig
 
 执行沿用无会话 PromptRuntime、`maxRetries=0` 和每次结构化调用的一次校验修复预算。每次出站前按已冻结的精确型号复核目录和 chat 路由。队列首个调用、各步骤与分块、主体查漏和补词及修复尝试均适用。目录型号缺失、型号下架、chat 路由停用、路由缺失或适配未就绪分别以 `MODEL_NOT_FOUND`、`MODEL_HIDDEN`、`MODEL_ROUTE_DISABLED`、`ADAPTER_PENDING` 结算 `failed`。失效后的尝试零出站，已出站的并行调用继续收敛。预算调整后继续使用受理时冻结的设置。
 
-首轮及修复轮的结果均未通过校验时，在各自已有的 `structured` 和 `structured-repair` 观测附加 `validationIssues`，每轮最多 10 条 `{path,code,message}`。诊断采用固定字段和消息，未知路径分量以 `*` 显示。两轮观测照常保留 HTTP 状态、用量和终止原因。服务日志记录任务 ID、action、阶段和同样脱敏的摘要。附加摘要写入失败时，任务仍按已确定的校验结果结算，保留原出站观测。主体校验可一次向修复模型指出多个主体的字段错误，包含主体序号、名称及具体修改要求。引文先匹配连续原文，未命中时才折叠换行与连续空白，保持标点和完整名称边界。
+大纲与单集正文均校验严格 JSON，只接受各层约定的字段。大纲仅返回 `episodes` 根字段，各集从 1 连续编号，有指定集数时须恰好命中。大纲不含 `text`，单集正文须含非空 `text`。生成标题原始值最多 400 UTF-8 字节，去除首尾空白后为 1–100 字。长稿大纲另含严格递增的 `endPart`，最后一集结束于原稿最后一个片段。分集修复输入最多携带 20 条诊断，给出字段或数组索引、具体修改要求及适用的蓝图候选名称。
+
+首轮及修复轮的结果均未通过校验时，在各自已有的 `structured` 和 `structured-repair` 观测附加 `validationIssues`，每轮最多 10 条 `{path,code,message}`。诊断采用固定字段和消息，未知路径分量及额外字段名以 `*` 显示。两轮观测照常保留 HTTP 状态、用量和终止原因。服务日志记录任务 ID、action、阶段和同样脱敏的摘要。附加摘要写入失败时，任务仍按已确定的校验结果结算，保留原出站观测。主体校验可一次向修复模型指出多个主体的字段错误，包含主体序号、名称及具体修改要求。引文先匹配连续原文，未命中时才折叠换行与连续空白，保持标点和完整名称边界。
+
+分集生成的诊断码按具体错误记录。
+
+- `STRUCTURE_OBJECT_INVALID` 表示根值或分集条目不是对象，`STRUCTURE_EPISODES_INVALID` 表示集数或分集数组无效。
+- `STRUCTURE_FIELD_REQUIRED` 或 `STRUCTURE_FIELD_UNEXPECTED` 表示字段缺失或多余，`STRUCTURE_EPISODE_NUMBER_INVALID` 表示集号与条目位置不符。
+- `STRUCTURE_TITLE_INVALID`、`STRUCTURE_TEXT_INVALID`、`STRUCTURE_PLOT_POINTS_INVALID` 或 `STRUCTURE_CLIFFHANGER_INVALID` 分别对应标题、正文、要点或钩子不满足要求。
+- `STRUCTURE_SUBJECT_LIST_INVALID` 表示主体列表类型错误，`STRUCTURE_SUBJECT_UNKNOWN` 或 `STRUCTURE_SUBJECT_DUPLICATE` 表示数组成员与同类蓝图名称不匹配或重复。
+- `STRUCTURE_END_PART_INVALID` 表示长稿结束片段编号越界、未递增或最后一集未覆盖原稿末尾。JSON 解析错误保留 `INVALID_JSON`。
 
 任一次调用输出截断以 `MODEL_OUTPUT_TRUNCATED` 结束该调用，出站未知沿原任务结算。蓝图或大纲无法完成时结束任务。有任何一集确定失败时停止启动新集，等已启动的集保存观测及成功的逐集正文，部分结果保留在任务内。模型调用或校验导致的分集失败返回 `SCRIPT_DAG_EPISODES_INCOMPLETE`，出站资格失效使用前述具体错误码。仅存在不确定出站时结算 unknown。意外执行异常优先交由 worker 按 unknown/EXECUTION_INTERRUPTED 结算。
 
@@ -347,7 +357,7 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 身份：active 项目所有者。
 
-输入：`{requestId,baseRevision,operations}`，operations 为 1–100 个按顺序执行的闭集操作：`{op:'add',item,index}`（0 起始位置）、`{op:'update',itemId,changes}`（至少一项）、`{op:'remove',itemId}`、`{op:'reorder',itemIds}`（当前完整互异 ID 排列）。add 省略的 keyPlotPoints、characters、scenes、props 使用空数组，cliffhanger 使用空字符串。幂等请求比对使用完成缺省值后的输入。update 可选修改 title、summary、text、keyPlotPoints、characters、scenes、props、cliffhanger。条目引用的主体名称沿用 300 UTF-8 字节上限。其余字段上限同 ScriptStructure。
+输入：`{requestId,baseRevision,operations}`，operations 为 1–100 个按顺序执行的闭集操作：`{op:'add',item,index}`（0 起始位置）、`{op:'update',itemId,changes}`（至少一项）、`{op:'remove',itemId}`、`{op:'reorder',itemIds}`（当前完整互异 ID 排列）。add 省略的 keyPlotPoints、characters、scenes、props 使用空数组，cliffhanger 使用空字符串。幂等请求比对使用完成缺省值后的输入。update 可选修改 title、summary、text、keyPlotPoints、characters、scenes、props、cliffhanger。手工编辑允许 `keyPlotPoints` 为 0–3 条，每条非空且最多 30 个 Unicode 码点，`cliffhanger` 最多 80 个 Unicode 码点并允许空字符串。条目引用的主体名称沿用 300 UTF-8 字节上限。其余字段上限同 ScriptStructure。
 
 成功：200 `{stage,text,revision,conversationId,structure}`，structure 为更新后的 Structure，进入 structured 并追加 manual 修订。
 

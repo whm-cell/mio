@@ -22,6 +22,7 @@ import { executeScriptTask } from '../../src/drama/script-task-runner.ts';
 import { createDramaPromptRunner } from '../../src/drama/prompt-execution.ts';
 import { createPromptRuntime } from '../../src/prompts/runner.ts';
 import type { PromptModelCaller } from '../../src/prompts/contracts.ts';
+import { formatDataBlock } from '../../src/prompts/envelope.ts';
 import { snapshot as promptSnapshot } from '../prompts/fixture.ts';
 import { emptyEpisodeDetails, MAX_DRAMA_EPISODES } from '../../src/drama/script-contracts.ts';
 import {
@@ -488,9 +489,11 @@ it('uses only 1+1 repair, freezes request identity and settles concurrent edits 
   expect(f.modelRequests.slice(before).map(({ body }) => body.temperature)).toEqual([
     0.2, 0.2, 0.3, 0.1, 0.35, 0.35, 0.35,
   ]);
-  expect(promptMessages(f.modelRequests[before + 3]!.body).at(-1)).toContain(
-    '"legalCandidates":["阿青"]',
+  const repairMessages = promptMessages(f.modelRequests[before + 3]!.body);
+  expect(repairMessages[1]).toContain(
+    formatDataBlock('blueprint', JSON.stringify(scriptBlueprint)),
   );
+  expect(repairMessages.at(-1)).toContain('名称取自共享蓝图的同类主体');
   expect(await json(await call(`${path}/confirm`, input), 202)).toEqual(accepted);
   await error(
     await call(`${path}/confirm`, { ...input, episodeCount: 2 }),
@@ -795,6 +798,138 @@ it('stops Stage 3 after a failed repair and leaves no partial structure', async 
   });
 });
 
+it('keeps two outline failures attributable without exposing raw repair data in storage or logs', async () => {
+  const privateScript = 'OUTLINE_PRIVATE_SCRIPT';
+  const privateKey = 'OUTLINE_PRIVATE_FIELD';
+  const privateBody = 'OUTLINE_PRIVATE_BODY';
+  const privateName = 'OUTLINE_PRIVATE_SUBJECT';
+  const p = await project('阿青沿山城旧路追查线索。' + privateScript);
+  const [first, second] = episodeOutlines(2).episodes;
+  const initial = JSON.stringify({
+    episodes: [
+      {
+        ...first,
+        episodeNumber: 3,
+        text: privateBody,
+        [privateKey]: privateBody,
+        characters: Array.from({ length: 21 }, (_, index) => privateName + index),
+      },
+      second,
+    ],
+  });
+  const retry = JSON.stringify({
+    episodes: [first, { ...second, keyPlotPoints: [], cliffhanger: '火'.repeat(81) }],
+  });
+  const before = f.modelRequests.length;
+  f.respond(JSON.stringify(scriptBlueprint));
+  f.respond(emptyCharacterAudit);
+  f.respond(initial);
+  f.respond(retry);
+  const log = vi.spyOn(process.stderr, 'write');
+  try {
+    const queued = await json<TaskRow>(
+      await call(base(p.id) + '/script/confirm', {
+        requestId: randomUUID(),
+        baseRevision: 2,
+        episodeCount: 2,
+        modelRef: chat.modelRef,
+      }),
+      202,
+    );
+    const result = await task(p.id, queued.id);
+    expect(result).toMatchObject({
+      state: 'failed',
+      errorCode: 'MODEL_OUTPUT_INVALID',
+      output: null,
+    });
+    expect(f.modelRequests).toHaveLength(before + 4);
+    const messages = promptMessages(f.modelRequests[before + 3]!.body);
+    expect(messages[1]).toContain(formatDataBlock('blueprint', JSON.stringify(scriptBlueprint)));
+    const repair = messages.at(-1)!;
+    expect(repair).toContain(formatDataBlock('invalid_output', initial));
+    expect(repair).toContain('"path":["episodes",0,"' + privateKey + '"]');
+    expect(repair).toContain('名称取自共享蓝图的同类主体');
+    expect(repair).toContain('第 1 集的 characters 第 1 项不匹配本类型的蓝图主体');
+
+    const [original, repaired] = result.observations.slice(2);
+    expect(original).toMatchObject({ purpose: 'structured', status: 200, finish: 'stop' });
+    expect(original!.validationIssues).toHaveLength(10);
+    expect(original!.validationIssues!.slice(0, 4)).toEqual([
+      {
+        path: ['episodes', 0, '*'],
+        code: 'STRUCTURE_FIELD_UNEXPECTED',
+        message: 'Unexpected script structure field.',
+      },
+      {
+        path: ['episodes', 0, '*'],
+        code: 'STRUCTURE_FIELD_UNEXPECTED',
+        message: 'Unexpected script structure field.',
+      },
+      {
+        path: ['episodes', 0, 'episodeNumber'],
+        code: 'STRUCTURE_EPISODE_NUMBER_INVALID',
+        message: 'Episode number does not match its position.',
+      },
+      {
+        path: ['episodes', 0, 'characters', 0],
+        code: 'STRUCTURE_SUBJECT_UNKNOWN',
+        message: 'Subject name does not match the frozen blueprint kind.',
+      },
+    ]);
+    expect(repaired).toMatchObject({
+      purpose: 'structured-repair',
+      status: 200,
+      finish: 'stop',
+      validationIssues: [
+        {
+          path: ['episodes', 1, 'keyPlotPoints'],
+          code: 'STRUCTURE_PLOT_POINTS_INVALID',
+          message: 'Invalid episode plot points.',
+        },
+        {
+          path: ['episodes', 1, 'cliffhanger'],
+          code: 'STRUCTURE_CLIFFHANGER_INVALID',
+          message: 'Invalid episode cliffhanger.',
+        },
+      ],
+    });
+    const {
+      rows: [stored],
+    } = await f.pool.query<Pick<TaskRow, 'observations'>>(
+      'SELECT observations FROM mio_drama_tasks WHERE id=$1',
+      [result.id],
+    );
+    expect(stored!.observations).toEqual(result.observations);
+    const line = log.mock.calls
+      .map(([value]) => String(value))
+      .find((value) => value.includes('MODEL_OUTPUT_INVALID') && value.includes(result.id));
+    expect(JSON.parse(line!)).toMatchObject({
+      component: 'drama',
+      event: 'MODEL_OUTPUT_INVALID',
+      taskId: result.id,
+      action: 'script_confirm',
+      stage: 'outlines',
+      validationIssues: {
+        structured: original!.validationIssues,
+        'structured-repair': repaired!.validationIssues,
+      },
+    });
+    const publicData = line + JSON.stringify(result) + JSON.stringify(stored);
+    for (const value of [
+      privateScript,
+      privateKey,
+      privateBody,
+      privateName,
+      '阿青',
+      'legalCandidates',
+      '火'.repeat(81),
+    ])
+      expect(publicData).not.toContain(value);
+  } finally {
+    log.mockRestore();
+  }
+});
+
 it('adds validation issues to the two originating attempts across interleaved episode observations', async () => {
   const p = await project();
   f.respond(JSON.stringify(scriptBlueprint));
@@ -827,7 +962,11 @@ it('adds validation issues to the two originating attempts across interleaved ep
     }
     const response = protocolResponse(
       request,
-      number === 2 ? JSON.stringify(episodeDraft(2)) : repaired ? '{}' : 'invalid-episode-text',
+      number === 2
+        ? JSON.stringify(episodeDraft(2))
+        : repaired
+          ? JSON.stringify({ ...episodeDraft(1), text: undefined })
+          : 'invalid-episode-text',
     );
     response.headers.set('x-request-id', attempt);
     return response;
@@ -857,7 +996,7 @@ it('adds validation issues to the two originating attempts across interleaved ep
   expect(episodes[1]).not.toHaveProperty('validationIssues');
   expect(episodes[2]).toMatchObject({
     purpose: 'structured-repair',
-    validationIssues: [{ code: 'STRUCTURE_INVALID' }],
+    validationIssues: [{ path: ['text'], code: 'STRUCTURE_FIELD_REQUIRED' }],
   });
 });
 
@@ -1087,6 +1226,66 @@ it('replays a structure add using the same defaults from the HTTP boundary', asy
     409,
     'REQUEST_CONFLICT',
   );
+});
+
+it('accepts three 30-character points and an 80-character hook in structure edits, including clear', async () => {
+  const p = await project();
+  const workspace = await confirm(p.id, 2, 1);
+  const path = base(p.id) + '/script/structure';
+  const original = (await json<ActiveStructure>(await call(path))).data.items[0]!;
+  const extraId = randomUUID();
+  const bounds = {
+    keyPlotPoints: ['首'.repeat(30), '转'.repeat(30), '🗝'.repeat(30)],
+    cliffhanger: '🚪'.repeat(79) + '？',
+  };
+  const patch = (baseRevision: number, operations: unknown) =>
+    call(path, { requestId: randomUUID(), baseRevision, operations }, 'PATCH');
+  expect(
+    await json(
+      await patch(workspace.revision, [
+        {
+          op: 'add',
+          index: 1,
+          item: { itemId: extraId, title: '新增分集', summary: '', text: '', ...bounds },
+        },
+        { op: 'update', itemId: original.itemId, changes: bounds },
+      ]),
+    ),
+  ).toMatchObject({
+    revision: workspace.revision + 1,
+    structure: {
+      items: [
+        { itemId: original.itemId, ...bounds },
+        { itemId: extraId, ...bounds },
+      ],
+    },
+  });
+  for (const changes of [
+    { keyPlotPoints: ['一', '二', '三', '四'] },
+    { keyPlotPoints: ['雨'.repeat(31)] },
+    { keyPlotPoints: [' '] },
+    { cliffhanger: '门'.repeat(81) },
+  ])
+    await error(
+      await patch(workspace.revision + 1, [{ op: 'update', itemId: extraId, changes }]),
+      400,
+      'BODY_INVALID',
+    );
+  expect(
+    await json(
+      await patch(workspace.revision + 1, [
+        { op: 'update', itemId: extraId, changes: { keyPlotPoints: [], cliffhanger: '' } },
+      ]),
+    ),
+  ).toMatchObject({
+    revision: workspace.revision + 2,
+    structure: {
+      items: [
+        expect.objectContaining(bounds),
+        { itemId: extraId, keyPlotPoints: [], cliffhanger: '' },
+      ],
+    },
+  });
 });
 
 it('clears stale draft structure after manual text/restore while retaining the published snapshot and copied structure', async () => {

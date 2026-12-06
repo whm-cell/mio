@@ -38,8 +38,8 @@ export const scriptBlueprintCharacterAuditSystem = [
 ].join('\n');
 
 const episodeFields = [
-  'keyPlotPoints 固定两条，每条 4～10 字，依次概括本集的冲突、推进或转折，写简短递进情节，不复制整段正文。',
-  'cliffhanger 为 15～40 字、句号结尾的陈述句，只写本集结尾的具体悬念或留给下一集的未决事项；没有明确悬念时据实描述本集结尾，不用问号、感叹号或空泛套话。',
+  'keyPlotPoints 优先写两条，允许 1～3 条，每条 2～30 字。按本集的冲突、推进或转折写简短递进的情节，不复制整段正文。',
+  'cliffhanger 非空且最多 80 字，写本集结尾的具体悬念或留给下一集的未决事项。没有明确悬念时按剧情自然收束，句末标点随语气。',
   'characters、scenes、props 是按类型列出的名称数组，只填本集实际出场或使用的主体，去重并逐字使用蓝图里的名称；没有该类主体时填空数组。',
 ].join('\n');
 

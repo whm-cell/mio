@@ -1,6 +1,11 @@
 import { LONG_STRUCTURED_OUTPUT_BUDGET, STRUCTURED_OUTPUT_BUDGET } from '../prompts/budget.ts';
 import { extractStrictJson } from '../prompts/contracts.ts';
-import type { ParseResult, PromptInput, StructuredPromptSpec } from '../prompts/contracts.ts';
+import type {
+  ParseResult,
+  PromptInput,
+  StructuredPromptSpec,
+  ValidationIssue,
+} from '../prompts/contracts.ts';
 import { formatDataBlock } from '../prompts/envelope.ts';
 import {
   episodeRegenerateSystem,
@@ -35,6 +40,7 @@ import type {
 } from './structure-spec-episode.ts';
 
 type SubjectNames = ReturnType<typeof episodeSubjectNames>;
+type RepairIssue = ValidationIssue & { additionalPaths?: ValidationIssue['path'][] };
 export interface StructureOutlinesInput {
   readonly sharedContext: string;
   readonly subjectNames: SubjectNames;
@@ -83,13 +89,34 @@ function scriptSpec<TInput, TOutput>(
     buildInput,
     parseAndValidate: parse,
     repair(input, raw, issues) {
+      const subjectIssues = new Map<string, RepairIssue>();
+      const repairIssues: RepairIssue[] = [];
+      for (const issue of issues) {
+        const { path, code, legalCandidates, ...details } = issue;
+        const field = path.findLast((part) => typeof part === 'string');
+        if (legalCandidates === undefined || field === undefined) {
+          repairIssues.push(issue);
+          continue;
+        }
+        const issueGroup = field + ':' + code;
+        const grouped = subjectIssues.get(issueGroup);
+        if (grouped !== undefined) {
+          (grouped.additionalPaths ??= []).push(path);
+          continue;
+        }
+        const first: RepairIssue = { path, code, ...details };
+        subjectIssues.set(issueGroup, first);
+        repairIssues.push(first);
+      }
       return {
         temperature: 0.1,
         prompt: [
           buildInput(input).prompt,
-          '输出有误。依据同一份创作资料一次性修正下列问题，仅返回完整的正确 JSON。',
+          subjectIssues.size > 0
+            ? '修正各处，仅返回完整 JSON。名称取自共享蓝图的同类主体，additionalPaths 沿用该条诊断。'
+            : '输出有误。依据同一份创作资料一次性修正下列问题，仅返回完整的正确 JSON。',
           formatDataBlock('invalid_output', raw),
-          formatDataBlock('validation_issues', JSON.stringify(issues)),
+          formatDataBlock('validation_issues', JSON.stringify(repairIssues)),
         ].join('\n'),
         parse: (text) => parse(text, input),
       };
@@ -179,7 +206,7 @@ export const structureEpisodeContentSpec = scriptSpec<StructureEpisodeContentInp
       formatDataBlock('previous_episode_cliffhanger', previousCliffhanger),
     ].join('\n'),
   }),
-  (raw, input) => parseEpisodeDraft(raw, input.subjectNames),
+  (raw, input) => parseEpisodeDraft(raw, input.subjectNames, input.outline.episodeNumber),
 );
 
 export const episodeRegenerateSpec = scriptSpec<EpisodeRegenerateInput, EpisodeDraft>(
@@ -209,47 +236,6 @@ export const scriptPartFactsSpec = scriptSpec(
   (raw, { text }) => parseScriptPartFacts(raw, text),
 );
 
-function parseLongOutlines(
-  raw: string,
-  input: StructureOutlinesInput & { readonly partCount: number },
-): ParseResult<readonly { outline: EpisodeOutline; endPart: number }[]> {
-  const parsed = extractStrictJson(raw);
-  if (!parsed.ok) return parsed;
-  if (!exactFields(parsed.value, ['episodes']) || !Array.isArray(parsed.value.episodes))
-    return invalidStructure(['episodes'], '提供包含 endPart 的连续分集大纲。');
-
-  const ends: number[] = [];
-  const details: unknown[] = [];
-  for (const [index, episode] of parsed.value.episodes.entries()) {
-    if (typeof episode !== 'object' || episode === null || Array.isArray(episode))
-      return invalidStructure(['episodes', index], '必须提供一个大纲对象。');
-    const { endPart, ...outline } = episode as Record<string, unknown>;
-    if (
-      typeof endPart !== 'number' ||
-      !Number.isInteger(endPart) ||
-      endPart <= (ends.at(-1) ?? 0) ||
-      endPart > input.partCount
-    )
-      return invalidStructure(['episodes', index, 'endPart'], '片段编号必须连续覆盖原稿。');
-    ends.push(endPart);
-    details.push(outline);
-  }
-  if (ends.at(-1) !== input.partCount)
-    return invalidStructure(['episodes'], '最后一集必须覆盖到原稿的最后一个片段。');
-
-  const outlines = parseOutlines(
-    JSON.stringify({ episodes: details }),
-    input.subjectNames,
-    input.episodeCount,
-  );
-  return outlines.ok
-    ? {
-        ok: true as const,
-        value: outlines.value.map((outline, index) => ({ outline, endPart: ends[index]! })),
-      }
-    : outlines;
-}
-
 export const scriptLongOutlinesSpec = scriptSpec(
   'drama.script_long_outlines@v1',
   STRUCTURED_OUTPUT_BUDGET,
@@ -267,7 +253,7 @@ export const scriptLongOutlinesSpec = scriptSpec(
       formatDataBlock('instruction', input.instruction),
     ].join('\n'),
   }),
-  parseLongOutlines,
+  (raw, input) => parseOutlines(raw, input.subjectNames, input.episodeCount, input.partCount),
 );
 
 export const formalEpisodeScriptSpec = scriptSpec<EpisodeScriptGenerationPlan, string>(

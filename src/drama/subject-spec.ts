@@ -80,6 +80,10 @@ type SubjectIssue = (
   legalCandidates?: readonly string[],
 ) => void;
 const MAX_SUBJECT_ISSUES = 20;
+const MAX_SUBJECTS = 54;
+const MAX_SUBJECT_ATTRIBUTES = 32;
+const MAX_SUBJECT_QUOTES = 4;
+const MAX_SUBJECT_ALIASES = 8;
 
 function subjectName(value: unknown): value is string {
   return text(value, 400) && value.trim().length > 0 && Array.from(value).length <= 100;
@@ -120,10 +124,18 @@ function parseSubjectValues(
   const displayOk = checkText('displayPrompt', displayPrompt, 12000);
   const styleOk = checkText('artStyle', artStyle, 4000);
   const constraintOk = checkText('constraint', constraint, 4000);
-  const attributesOk = record(attributes) && Object.keys(attributes).length <= 32;
-  if (attributesOk) {
-    for (const [key, value] of Object.entries(attributes)) {
-      if (!text(key, 200) || !text(value, 4000))
+  const hasAttributes = record(attributes);
+  const attributeNames = hasAttributes ? Object.keys(attributes) : [];
+  const attributesOk = hasAttributes && attributeNames.length <= MAX_SUBJECT_ATTRIBUTES;
+  if (hasAttributes) {
+    if (!attributesOk)
+      report(
+        ['attributes'],
+        'SUBJECT_ATTRIBUTES_INVALID',
+        `Keep at most ${MAX_SUBJECT_ATTRIBUTES} attributes.`,
+      );
+    for (const key of attributeNames.slice(0, MAX_SUBJECT_ATTRIBUTES)) {
+      if (!text(key, 200) || !text(attributes[key], 4000))
         report(
           ['attributes', key.slice(0, 200).toWellFormed()],
           'SUBJECT_ATTRIBUTES_INVALID',
@@ -131,15 +143,23 @@ function parseSubjectValues(
         );
     }
   } else if (Object.hasOwn(item, 'attributes'))
-    report(['attributes'], 'SUBJECT_ATTRIBUTES_INVALID', 'Provide at most 32 string attributes.');
+    report(['attributes'], 'SUBJECT_ATTRIBUTES_INVALID', 'Provide an object with string values.');
+
   const episodeIds: string[] = [];
-  if (
-    Array.isArray(episodeRefs) &&
-    episodeRefs.length <= input.episodes.length &&
-    (input.subject !== null || episodeRefs.length > 0)
-  ) {
+  const minRefs = input.subject === null ? 1 : 0;
+  const maxRefs = input.episodes.length;
+  if (Array.isArray(episodeRefs)) {
+    const invalidCount = episodeRefs.length < minRefs || episodeRefs.length > maxRefs;
+    if (invalidCount)
+      report(
+        ['episodeRefs'],
+        'SUBJECT_EPISODE_REFS_INVALID',
+        `Provide ${minRefs} to ${maxRefs} declared episode codes.`,
+      );
+    // Resolution is a lookup. Sample excess entries up to the diagnostic limit.
+    const candidates = invalidCount ? episodeRefs.slice(0, MAX_SUBJECT_ISSUES) : episodeRefs;
     const seen = new Set<string>();
-    for (const [index, code] of episodeRefs.entries()) {
+    for (const [index, code] of candidates.entries()) {
       if (typeof code !== 'string') {
         report(
           ['episodeRefs', index],
@@ -163,10 +183,11 @@ function parseSubjectValues(
     report(
       ['episodeRefs'],
       'SUBJECT_EPISODE_REFS_INVALID',
-      `Provide ${input.subject === null ? 1 : 0} to ${input.episodes.length} declared episode codes.`,
+      'Provide an array of declared episode codes.',
     );
+
   if (validKind && displayOk) {
-    const displayIssue = displayPromptIssue(
+    const displayIssues = displayPromptIssues(
       {
         kind,
         displayPrompt,
@@ -175,7 +196,7 @@ function parseSubjectValues(
       },
       input.styleProfile,
     );
-    if (displayIssue !== null) report(['displayPrompt'], displayIssue.code, displayIssue.message);
+    for (const issue of displayIssues) report(['displayPrompt'], issue.code, issue.message);
   }
   if (
     !validKind ||
@@ -212,19 +233,22 @@ function parseSubjects(
       field,
     ]);
   const items = value[field];
-  if (!Array.isArray(items) || items.length > 54 || (input.subject !== null && items.length !== 1))
-    return invalid(
-      input.subject === null
-        ? `Provide a ${field} array of at most 54 items.`
-        : `Provide one item in ${field}.`,
-      [field],
-    );
-  const table = refs(input);
-  const requiresEvidence = input.subject === null && input.roster !== undefined;
-  const expectedKeys = requiresEvidence ? [...subjectKeys, 'evidence', 'aliases'] : subjectKeys;
   const issues: ValidationIssue[] = [];
+  if (
+    !Array.isArray(items) ||
+    items.length > MAX_SUBJECTS ||
+    (input.subject !== null && items.length !== 1)
+  )
+    issues.push({
+      path: [field],
+      code: 'SUBJECT_OUTPUT_INVALID',
+      message:
+        input.subject === null
+          ? `Provide a ${field} array of at most ${MAX_SUBJECTS} items.`
+          : `Provide a ${field} array containing exactly one item.`,
+    });
   const unexpectedFields = Object.keys(value).filter((key) => key !== field);
-  for (const key of unexpectedFields.slice(0, MAX_SUBJECT_ISSUES)) {
+  for (const key of unexpectedFields.slice(0, MAX_SUBJECT_ISSUES - issues.length)) {
     const label = key.slice(0, 100).toWellFormed();
     issues.push({
       path: [label],
@@ -233,11 +257,15 @@ function parseSubjects(
     });
   }
 
+  if (!Array.isArray(items)) return { ok: false, issues };
+  const table = refs(input);
+  const requiresEvidence = input.subject === null && input.roster !== undefined;
+  const expectedKeys = requiresEvidence ? [...subjectKeys, 'evidence', 'aliases'] : subjectKeys;
   const output: ExtractedSubject[] = [];
   const names = new Set<string>();
   let foldedScript: ReturnType<typeof foldSourceWithOffsets> | undefined;
   const normalizedSource = () => (foldedScript ??= foldSourceWithOffsets(input.text));
-  for (const [index, item] of items.entries()) {
+  for (const [index, item] of items.slice(0, MAX_SUBJECTS).entries()) {
     if (issues.length >= MAX_SUBJECT_ISSUES) break;
     const start = issues.length;
     const name = record(item) && subjectName(item.name) ? item.name.trim() : null;
@@ -398,8 +426,14 @@ function extractionProof(
           ...roster.listed.filter((entry) => entry.kind === kind).map(({ name }) => name),
         ];
   const evidence: string[] = [];
-  if (Array.isArray(quotes) && quotes.length >= 1 && quotes.length <= 4) {
-    for (const [index, quote] of quotes.entries()) {
+  if (Array.isArray(quotes)) {
+    if (quotes.length < 1 || quotes.length > MAX_SUBJECT_QUOTES)
+      report(
+        ['evidence'],
+        'SUBJECT_EVIDENCE_INVALID',
+        `Provide 1 to ${MAX_SUBJECT_QUOTES} quotes from this episode.`,
+      );
+    for (const [index, quote] of quotes.slice(0, MAX_SUBJECT_QUOTES).entries()) {
       const path = ['evidence', index];
       if (!text(quote, 960) || !quote.trim() || Array.from(quote).length > 240) {
         report(path, 'SUBJECT_EVIDENCE_INVALID', 'Use a nonempty quote of up to 240 characters.');
@@ -424,12 +458,18 @@ function extractionProof(
     report(
       ['evidence'],
       'SUBJECT_EVIDENCE_INVALID',
-      'Provide between one and four quotes from this episode.',
+      'Provide an array of quotes from this episode.',
     );
 
   const aliases: string[] = [];
-  if (Array.isArray(spellings) && spellings.length <= 8) {
-    for (const [index, alias] of spellings.entries()) {
+  if (Array.isArray(spellings)) {
+    if (spellings.length > MAX_SUBJECT_ALIASES)
+      report(
+        ['aliases'],
+        'SUBJECT_ALIASES_INVALID',
+        `Keep at most ${MAX_SUBJECT_ALIASES} alternate names.`,
+      );
+    for (const [index, alias] of spellings.slice(0, MAX_SUBJECT_ALIASES).entries()) {
       const path = ['aliases', index];
       if (
         !subjectName(alias) ||
@@ -464,31 +504,32 @@ function extractionProof(
       else aliases.push(spelling);
     }
   } else if (Object.hasOwn(item, 'aliases'))
-    report(
-      ['aliases'],
-      'SUBJECT_ALIASES_INVALID',
-      'Provide an array of at most eight alternate names.',
-    );
+    report(['aliases'], 'SUBJECT_ALIASES_INVALID', 'Provide an array of alternate names.');
   return { aliases, evidence };
 }
 
-function displayPromptIssue(
+const propForbiddenTerms =
+  /背景|景别|运镜|全景|中景|近景|特写|(?:跟拍|环绕|推拉|摇移)镜头|background|camera\s+(?:shot|movement|angle|pan)|close[- ]?up|wide shot/giu;
+
+function displayPromptIssues(
   subject: Pick<ExtractedSubject, 'kind' | 'displayPrompt'> & {
     readonly artStyle: string | undefined;
     readonly constraint: string | undefined;
   },
   style: SubjectPromptInput['styleProfile'],
-): Pick<ValidationIssue, 'code' | 'message'> | null {
+): readonly Pick<ValidationIssue, 'code' | 'message'>[] {
+  const issues: Pick<ValidationIssue, 'code' | 'message'>[] = [];
   if (subject.kind === 'prop') {
-    const match =
-      /背景|景别|运镜|全景|中景|近景|特写|(?:跟拍|环绕|推拉|摇移)镜头|background|camera\s+(?:shot|movement|angle|pan)|close[- ]?up|wide shot/iu.exec(
-        subject.displayPrompt,
-      );
-    if (match)
-      return {
+    const terms = new Set<string>();
+    for (const [match] of subject.displayPrompt.matchAll(propForbiddenTerms))
+      terms.add(normalizeQuoteWhitespace(match).toLowerCase());
+    if (terms.size > 0) {
+      const labels = Array.from(terms, (term) => JSON.stringify(term)).join(', ');
+      issues.push({
         code: 'SUBJECT_PROP_PROMPT_FORBIDDEN_TERM',
-        message: `Remove the forbidden term ${JSON.stringify(normalizeQuoteWhitespace(match[0]))} and describe only the object's visible facts.`,
-      };
+        message: `Remove the forbidden ${terms.size === 1 ? 'term' : 'terms'} ${labels} and describe only the object's visible facts.`,
+      });
+    }
   }
   const { artStyle, constraint } = subject;
   if (
@@ -498,12 +539,12 @@ function displayPromptIssue(
       compileSubjectPrompt({ ...subject, artStyle, constraint }, style, 'three_view', true),
     )
   )
-    return {
+    issues.push({
       code: 'SUBJECT_IMAGE_PROMPT_TOO_LARGE',
       message:
         'Shorten displayPrompt, artStyle or constraint to fit the image service budget while preserving visible facts.',
-    };
-  return null;
+    });
+  return issues;
 }
 
 function subjectStyleMaterial(style: SubjectPromptInput['styleProfile']): string {
@@ -707,13 +748,16 @@ function parseEnrichedPrompts(
     if (output.has(index) || length < 150 || Array.from(displayPrompt).length > 600)
       return invalid('Each declared subject must receive one 150–600 character prompt.');
     const subject = candidates.get(index)!;
-    const issue = displayPromptIssue({ ...subject, displayPrompt }, input.project.styleProfile);
-    if (issue !== null)
-      return invalid(
-        `Subject ${index + 1} (${JSON.stringify(subject.name)}): ${issue.message}`,
-        ['items', position, 'displayPrompt'],
-        issue.code,
-      );
+    const issues = displayPromptIssues({ ...subject, displayPrompt }, input.project.styleProfile);
+    if (issues.length > 0)
+      return {
+        ok: false,
+        issues: issues.map(({ code, message }) => ({
+          path: ['items', position, 'displayPrompt'],
+          code,
+          message: `Subject ${index + 1} (${JSON.stringify(subject.name)}): ${message}`,
+        })),
+      };
     output.set(index, displayPrompt);
   }
   return { ok: true, value: output };

@@ -272,7 +272,7 @@
 
 成功：200 `{drivers:{chat,image,video,audio},categories,items}`，返回服务端已实现的协议驱动枚举及数据库中按 `sortOrder` 排序的全部动态快捷配置模板（含 `routeTemplate` 与 `uiHints`）。
 
-部署旧版本后执行 `pnpm admin:migrate --apply` 可清理系统种子聊天模板的历史默认输出预算。该迁移仅对 `openai-chat`、`anthropic-messages` 中操作为 `chat`、写入者为 `system-seed` 且值为 4096 的记录去除该字段，并在种子历史记录完成。管理员模板及业务路由使用原有声明。
+从旧版升级到包含本迁移的版本后执行 `pnpm admin:migrate --apply` 可清理系统种子聊天模板的历史默认输出预算。该迁移仅对 `openai-chat`、`anthropic-messages` 中操作为 `chat`、写入者为 `system-seed` 且值为 4096 的记录去除该字段，并在种子历史记录完成。管理员模板及业务路由使用原有声明。
 
 错误：见共同约定。
 

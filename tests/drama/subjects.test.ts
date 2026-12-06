@@ -467,6 +467,163 @@ it('folds whitespace only for missed literal quotes and preserves complete names
   });
 });
 
+it('reports count errors together with invalid entries in subject collections', () => {
+  const source = '铜戒也叫圆环。';
+  const input = {
+    text: source,
+    context: '',
+    styleProfile: '水墨',
+    episodes: [{ id: randomUUID(), label: '第一集' }],
+    subject: null,
+    roster: { known: [], reviewed: [], listed: [] },
+  };
+  const spec = subjectSpec('subject_extract', undefined, true);
+  const row = proved(extracted('铜戒', 'prop'), source);
+  const parse = (fields: Record<string, unknown>) =>
+    spec.parseAndValidate(JSON.stringify({ subjects: [{ ...row, ...fields }] }), input);
+  const malformed = parse({
+    attributes: {
+      material: false,
+      ...Object.fromEntries(Array.from({ length: 32 }, (_, index) => ['field' + index, '铜'])),
+    },
+    episodeRefs: ['E99', false],
+    evidence: ['并非连续的引文。', false, source, source, source],
+    aliases: [false, '没有证据的别名', ...Array<string>(7).fill('圆环')],
+  });
+  expect(malformed.ok).toBe(false);
+  if (malformed.ok) throw new Error('expected collection validation to fail');
+  expect(malformed.issues.map(({ path, code }) => [path.slice(2), code])).toEqual([
+    [['attributes'], 'SUBJECT_ATTRIBUTES_INVALID'],
+    [['attributes', 'material'], 'SUBJECT_ATTRIBUTES_INVALID'],
+    [['episodeRefs'], 'SUBJECT_EPISODE_REFS_INVALID'],
+    [['episodeRefs', 0], 'UNKNOWN_REF_CODE'],
+    [['episodeRefs', 1], 'SUBJECT_EPISODE_REF_INVALID'],
+    [['evidence'], 'SUBJECT_EVIDENCE_INVALID'],
+    [['evidence', 0], 'SUBJECT_EVIDENCE_NOT_CONTIGUOUS'],
+    [['evidence', 1], 'SUBJECT_EVIDENCE_INVALID'],
+    [['aliases'], 'SUBJECT_ALIASES_INVALID'],
+    [['aliases', 0], 'SUBJECT_ALIAS_INVALID'],
+    [['aliases', 1], 'SUBJECT_ALIAS_EVIDENCE_MISSING'],
+  ]);
+  expect(parse({ attributes: [], episodeRefs: '', evidence: {}, aliases: true })).toMatchObject({
+    ok: false,
+    issues: ['attributes', 'episodeRefs', 'evidence', 'aliases'].map((field) => ({
+      path: ['subjects', 0, field],
+      message: expect.stringContaining('Subject 1 ("铜戒")'),
+    })),
+  });
+  const episodes = Array.from({ length: 22 }, (_, index) => ({
+    id: randomUUID(),
+    label: '分集 ' + (index + 1),
+  }));
+  const episodeRefs = Array.from(
+    { length: 21 },
+    (_, index) => 'E' + String(index + 1).padStart(2, '0'),
+  );
+  expect(
+    spec.parseAndValidate(
+      JSON.stringify({
+        subjects: [{ ...row, episodeRefs: [...episodeRefs, 'E99'] }],
+      }),
+      { ...input, episodes },
+    ),
+  ).toMatchObject({
+    ok: false,
+    issues: [{ path: ['subjects', 0, 'episodeRefs', 21], code: 'UNKNOWN_REF_CODE' }],
+  });
+});
+
+it('reports invalid subject rows alongside the root count and limits diagnostics to 20', () => {
+  const input = {
+    text: '',
+    context: '',
+    styleProfile: '水墨',
+    episodes: [{ id: randomUUID(), label: '第一集' }],
+    subject: null,
+  };
+  const spec = subjectSpec('subject_extract');
+  const subjects = Array.from({ length: 54 }, (_, index) => extracted('主体 ' + (index + 1)));
+  expect(
+    spec.parseAndValidate(
+      JSON.stringify({
+        subjects: [{ ...subjects[0], displayPrompt: 1 }, ...subjects.slice(1), null],
+      }),
+      input,
+    ),
+  ).toMatchObject({
+    ok: false,
+    issues: [
+      { path: ['subjects'], code: 'SUBJECT_OUTPUT_INVALID' },
+      { path: ['subjects', 0, 'displayPrompt'], code: 'SUBJECT_FIELD_INVALID' },
+    ],
+  });
+  const capped = spec.parseAndValidate(JSON.stringify({ subjects: Array(55).fill(null) }), input);
+  expect(capped).toMatchObject({ ok: false });
+  if (capped.ok) throw new Error('expected invalid subject rows');
+  expect(capped.issues).toHaveLength(20);
+  expect(capped.issues.at(-1)?.path).toEqual(['subjects', 18]);
+
+  const target = {
+    id: randomUUID(),
+    kind: 'character' as const,
+    name: '阿青',
+    description: '',
+    displayPrompt: '',
+    attributes: {},
+  };
+  const fields = subjectSpec('subject_fields');
+  expect(
+    fields.parseAndValidate(
+      JSON.stringify({
+        subjects: [{ ...extracted(), displayPrompt: false }, null],
+      }),
+      { ...input, subject: target },
+    ),
+  ).toMatchObject({
+    ok: false,
+    issues: [
+      { path: ['subjects'], code: 'SUBJECT_OUTPUT_INVALID' },
+      { path: ['subjects', 0, 'displayPrompt'], code: 'SUBJECT_FIELD_INVALID' },
+      { path: ['subjects', 1], code: 'SUBJECT_ITEM_INVALID' },
+    ],
+  });
+});
+
+it('reports all distinct forbidden prop terms and the combined image budget in the same repair', () => {
+  const spec = subjectSpec('subject_extract');
+  const input = {
+    text: '',
+    context: '',
+    styleProfile: 's'.repeat(16_384),
+    episodes: [{ id: randomUUID(), label: '第一集' }],
+    subject: null,
+  };
+  const prop = {
+    ...extracted('铜戒', 'prop'),
+    displayPrompt: '背景有景别，镜头拉到特写，背景'.padEnd(11_900, 'x'),
+    constraint: 'c'.repeat(4_000),
+  };
+  const raw = JSON.stringify({ subjects: [prop] });
+  const invalid = spec.parseAndValidate(raw, input);
+  expect(invalid.ok).toBe(false);
+  if (invalid.ok) throw new Error('expected prop prompt validation to fail');
+  expect(invalid.issues).toEqual([
+    {
+      path: ['subjects', 0, 'displayPrompt'],
+      code: 'SUBJECT_PROP_PROMPT_FORBIDDEN_TERM',
+      message:
+        'Subject 1 ("铜戒"): Remove the forbidden terms "背景", "景别", "特写" and describe only the object\'s visible facts.',
+    },
+    {
+      path: ['subjects', 0, 'displayPrompt'],
+      code: 'SUBJECT_IMAGE_PROMPT_TOO_LARGE',
+      message: expect.stringContaining('Shorten displayPrompt, artStyle or constraint'),
+    },
+  ]);
+  const repair = spec.repair!(input, raw, invalid.issues);
+  expect(repair.prompt).toContain(JSON.stringify(invalid.issues));
+});
+
 it.each(['openai-chat', 'anthropic-messages'] as const)(
   'reports multi-subject fields to repair and persists and logs only redacted round diagnostics for %s',
   async (driver) => {

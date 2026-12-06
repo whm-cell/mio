@@ -8,12 +8,14 @@ import { prepareScriptTaskBudget } from '../../src/drama/task-plan.ts';
 import { estimateTokens } from '../../src/prompts/budget.ts';
 import {
   episodeRegenerateSpec,
+  scriptLongOutlinesSpec,
   structureBlueprintSpec,
   structureEpisodeContentSpec,
   structureOutlinesSpec,
   structureSharedContext,
 } from '../../src/drama/structure-spec.ts';
 import { episodeSubjectNames } from '../../src/drama/structure-spec-episode.ts';
+import { MAX_STRUCTURE_BYTES } from '../../src/drama/structure-limits.ts';
 import {
   emptyCharacterAudit,
   episodeDraft,
@@ -149,6 +151,13 @@ it('builds four stage-specific systems with escaped inputs and a stable single-e
   expect(outlines.prompt).toContain('重新分集');
   expect(outlines.prompt).toContain('episodeCount: null; episodeDurationSeconds: 60');
   expect(outlines.prompt).toContain(formatDataBlock('instruction', injection));
+  const long = scriptLongOutlinesSpec.buildInput({ ...outlineInput, partCount: 5 });
+  expect(long.system).toContain('endPart');
+  for (const { system } of [outlines, long, episode, regenerate]) {
+    expect(system).toContain('优先写两条，允许 1～3 条，每条 2～30 字');
+    expect(system).toContain('cliffhanger 非空且最多 80 字');
+    expect(system).toContain('按剧情自然收束，句末标点随语气');
+  }
   expect(episode.sharedContext).toBe(continued.sharedContext);
   expect(episode.system).toBe(continued.system);
   expect(continued.prompt).toContain(formatDataBlock('previous_episode_summary', first!.summary));
@@ -244,47 +253,331 @@ it('rejects placeholders, presentation boilerplate, redundant design and camera-
     ).toMatchObject({ ok: false, issues: [{ path: ['subjects', 0, 'name'] }] });
 });
 
-it('enforces ordered all-episode outlines and validates each body against the frozen type and names', () => {
-  const outlines = episodeOutlines(2);
-  for (const episodes of [
-    [],
-    [outlines.episodes[1], outlines.episodes[0]],
-    episodeOutlines(201).episodes,
-    [{ ...outlines.episodes[0], keyPlotPoints: ['过短', '推进调查'] }],
-    [{ ...outlines.episodes[0], cliffhanger: '下一集是什么？' }],
-    [{ ...outlines.episodes[0], text: '大纲不能附正文' }],
-  ])
-    expect(
-      structureOutlinesSpec.parseAndValidate(JSON.stringify({ episodes }), outlineInput).ok,
-    ).toBe(false);
-  const parsed = structureOutlinesSpec.parseAndValidate(JSON.stringify(outlines), outlineInput);
-  if (!parsed.ok) throw new Error(JSON.stringify(parsed.issues));
+it.each([
+  {
+    name: 'one point in episode two and a short question',
+    points: [' 发现线索 '],
+    cliffhanger: ' 谁？ ',
+    expected: ['发现线索'],
+  },
+  {
+    name: 'three points spanning 2–30 code points and an 80-character exclamation',
+    points: ['失踪', '寻访失踪者时再次发现关键新线索', '🗝'.repeat(30)],
+    cliffhanger: '火'.repeat(79) + '！',
+    expected: ['失踪', '寻访失踪者时再次发现关键新线索', '🗝'.repeat(30)],
+  },
+  {
+    name: 'ordered deduplication and a one-character ending without punctuation',
+    points: [' 转身 ', '灯灭', '转身'],
+    cliffhanger: '醒',
+    expected: ['转身', '灯灭'],
+  },
+  {
+    name: 'a hook between 41 and 80 Unicode code points',
+    points: ['发现线索', ' 夜归 '],
+    cliffhanger: '🚪'.repeat(41),
+    expected: ['发现线索', '夜归'],
+  },
+])('normalizes $name across the episode specs', ({ points, cliffhanger, expected }) => {
+  const [first, second] = episodeOutlines(2).episodes;
+  const actual = { ...second!, title: ' 第五次回头 ', keyPlotPoints: points, cliffhanger };
+  const expectedOutline = {
+    ...actual,
+    title: '第五次回头',
+    keyPlotPoints: expected,
+    cliffhanger: cliffhanger.trim(),
+    summary: expected.join('、'),
+  };
+  const input = { ...outlineInput, episodeCount: 2 };
+  expect(
+    structureOutlinesSpec.parseAndValidate(JSON.stringify({ episodes: [first, actual] }), input),
+  ).toEqual({
+    ok: true,
+    value: [expect.objectContaining({ episodeNumber: 1 }), expectedOutline],
+  });
+  expect(
+    scriptLongOutlinesSpec.parseAndValidate(
+      JSON.stringify({
+        episodes: [
+          { ...first, endPart: 2 },
+          { ...actual, endPart: 5 },
+        ],
+      }),
+      { ...input, partCount: 5 },
+    ),
+  ).toEqual({
+    ok: true,
+    value: [
+      { outline: expect.objectContaining({ episodeNumber: 1 }), endPart: 2 },
+      { outline: expectedOutline, endPart: 5 },
+    ],
+  });
+
+  const text = '  保留正文原样。  ';
+  const draft = JSON.stringify({ ...actual, episodeNumber: undefined, text });
   const episodeInput = {
     sharedContext,
     subjectNames,
-    outline: parsed.value[0]!,
+    outline: expectedOutline,
     previousSummary: '',
     previousCliffhanger: '',
   };
-  const draft = episodeDraft(1);
-  const body = (value: unknown) =>
-    structureEpisodeContentSpec.parseAndValidate(JSON.stringify(value), episodeInput);
-  expect(body(draft)).toEqual({
+  const expectedDraft = { ...expectedOutline, text };
+  const { episodeNumber, ...value } = expectedDraft;
+  expect(episodeNumber).toBe(2);
+  expect(structureEpisodeContentSpec.parseAndValidate(draft, episodeInput)).toEqual({
     ok: true,
-    value: { ...draft, summary: draft.keyPlotPoints.join('、') },
+    value,
   });
-  expect(body({ ...draft, text: '  ' })).toMatchObject({ ok: false, issues: [{ path: ['text'] }] });
-  expect(body({ ...draft, cliffhanger: draft.cliffhanger.replace('。', '？') })).toMatchObject({
-    ok: false,
-    issues: [{ path: ['cliffhanger'] }],
+  expect(
+    episodeRegenerateSpec.parseAndValidate(draft, {
+      ...episodeInput,
+      instruction: '',
+    }),
+  ).toEqual({ ok: true, value });
+});
+
+it('keeps precise diagnostics across episodes, including unknown and duplicate names', () => {
+  const roster = episodeSubjectNames([
+    ...scriptBlueprint.subjects,
+    { kind: 'scene', name: '巷口', displayRole: '', description: '夜间查访的场景。' },
+    { kind: 'prop', name: '钥匙', displayRole: '', description: '带在身上的钥匙。' },
+  ]);
+  const [first, second] = episodeOutlines(2).episodes;
+  const raw = JSON.stringify({
+    items: 'unexpected root key matching another schema field',
+    episodes: [
+      {
+        ...first,
+        episodeNumber: 3,
+        title: '界'.repeat(101),
+        keyPlotPoints: [' 一 ', '界'.repeat(31), '🗝'.repeat(31)],
+        characters: ['巷口', '巷口', '阿青', '阿青'],
+        scenes: null,
+        props: undefined,
+        cliffhanger: '  ',
+        text: '大纲不能附正文',
+        unexpectedKey: 'unexpected value',
+      },
+      {
+        ...second,
+        episodeNumber: undefined,
+        title: undefined,
+        keyPlotPoints: [],
+        cliffhanger: '雨'.repeat(81),
+      },
+    ],
   });
-  expect(body({ ...draft, characters: ['陌生角色'] })).toMatchObject({
+  const input = { ...outlineInput, subjectNames: roster, episodeCount: 2 };
+  const parsed = structureOutlinesSpec.parseAndValidate(raw, input);
+  if (parsed.ok) throw new Error('expected invalid outlines');
+  expect(parsed.issues.map(({ path, code }) => [path, code])).toEqual([
+    [['items'], 'STRUCTURE_FIELD_UNEXPECTED'],
+    [['episodes', 0, 'props'], 'STRUCTURE_FIELD_REQUIRED'],
+    [['episodes', 0, 'text'], 'STRUCTURE_FIELD_UNEXPECTED'],
+    [['episodes', 0, 'unexpectedKey'], 'STRUCTURE_FIELD_UNEXPECTED'],
+    [['episodes', 0, 'episodeNumber'], 'STRUCTURE_EPISODE_NUMBER_INVALID'],
+    [['episodes', 0, 'title'], 'STRUCTURE_TITLE_INVALID'],
+    [['episodes', 0, 'keyPlotPoints', 0], 'STRUCTURE_PLOT_POINTS_INVALID'],
+    [['episodes', 0, 'keyPlotPoints', 1], 'STRUCTURE_PLOT_POINTS_INVALID'],
+    [['episodes', 0, 'keyPlotPoints', 2], 'STRUCTURE_PLOT_POINTS_INVALID'],
+    [['episodes', 0, 'characters', 0], 'STRUCTURE_SUBJECT_UNKNOWN'],
+    [['episodes', 0, 'characters', 1], 'STRUCTURE_SUBJECT_UNKNOWN'],
+    [['episodes', 0, 'characters', 1], 'STRUCTURE_SUBJECT_DUPLICATE'],
+    [['episodes', 0, 'characters', 3], 'STRUCTURE_SUBJECT_DUPLICATE'],
+    [['episodes', 0, 'scenes'], 'STRUCTURE_SUBJECT_LIST_INVALID'],
+    [['episodes', 0, 'cliffhanger'], 'STRUCTURE_CLIFFHANGER_INVALID'],
+    [['episodes', 1, 'episodeNumber'], 'STRUCTURE_FIELD_REQUIRED'],
+    [['episodes', 1, 'title'], 'STRUCTURE_FIELD_REQUIRED'],
+    [['episodes', 1, 'keyPlotPoints'], 'STRUCTURE_PLOT_POINTS_INVALID'],
+    [['episodes', 1, 'cliffhanger'], 'STRUCTURE_CLIFFHANGER_INVALID'],
+  ]);
+  expect(parsed.issues).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ path: ['episodes', 0, 'props'], legalCandidates: ['钥匙'] }),
+      expect.objectContaining({ path: ['episodes', 0, 'scenes'], legalCandidates: ['巷口'] }),
+      expect.objectContaining({
+        path: ['episodes', 0, 'characters', 1],
+        code: 'STRUCTURE_SUBJECT_UNKNOWN',
+        legalCandidates: ['阿青'],
+      }),
+      expect.objectContaining({
+        path: ['episodes', 0, 'characters', 3],
+        code: 'STRUCTURE_SUBJECT_DUPLICATE',
+        legalCandidates: ['阿青'],
+      }),
+    ]),
+  );
+  const messages = parsed.issues.map(({ message }) => message);
+  for (const message of [
+    '第 1 集的 keyPlotPoints 第 1 条为 1 字',
+    '第 1 集的 keyPlotPoints 第 2 条为 31 字',
+    '第 1 集的 keyPlotPoints 第 3 条须为有效文本，原始值最多 120 UTF-8 字节',
+    '第 1 集的 cliffhanger 为空',
+    '第 2 集的 cliffhanger 为 81 字',
+  ])
+    expect(messages).toEqual(expect.arrayContaining([expect.stringContaining(message)]));
+
+  const repair = structureOutlinesSpec.repair!(input, raw, parsed.issues);
+  expect(repair.prompt).toContain(formatDataBlock('instruction', input.instruction));
+  expect(repair.prompt).toContain(formatDataBlock('invalid_output', raw));
+  expect(repair.prompt).toContain(
+    formatDataBlock('validation_issues', JSON.stringify(parsed.issues)),
+  );
+});
+
+it('accumulates count, object and array-entry issues and caps the repair list at twenty', () => {
+  const input = { ...outlineInput, episodeCount: 2 };
+  const parse = (value: unknown) =>
+    structureOutlinesSpec.parseAndValidate(JSON.stringify(value), input);
+  expect(parse(null)).toMatchObject({
     ok: false,
-    issues: [{ path: ['characters'], legalCandidates: ['阿青'] }],
+    issues: [{ path: [], code: 'STRUCTURE_OBJECT_INVALID' }],
   });
-  expect(body({ ...draft, props: ['阿青'] })).toMatchObject({
+  expect(parse({})).toMatchObject({
     ok: false,
-    issues: [{ path: ['props'], legalCandidates: [] }],
+    issues: [{ path: ['episodes'], code: 'STRUCTURE_FIELD_REQUIRED' }],
+  });
+  for (const episodes of [null, [], episodeOutlines(201).episodes])
+    expect(parse({ episodes })).toMatchObject({
+      ok: false,
+      issues: [{ path: ['episodes'], code: 'STRUCTURE_EPISODES_INVALID' }],
+    });
+  expect(parse({ episodes: [null] })).toMatchObject({
+    ok: false,
+    issues: [
+      {
+        path: ['episodes'],
+        code: 'STRUCTURE_EPISODES_INVALID',
+        message: expect.stringContaining('恰好提供 2 集'),
+      },
+      { path: ['episodes', 0], code: 'STRUCTURE_OBJECT_INVALID' },
+    ],
+  });
+  const [first, second] = episodeOutlines(2).episodes;
+  const many = parse({ episodes: [first, { ...second, characters: Array(30).fill(123) }] });
+  if (many.ok) throw new Error('expected too many issues');
+  expect(many.issues).toHaveLength(20);
+  expect(many.issues.map(({ path }) => path)).toEqual(
+    Array.from({ length: 20 }, (_, index) => ['episodes', 1, 'characters', index]),
+  );
+});
+
+it('requires all single-episode fields and independent valid details and text', () => {
+  const parsed = structureOutlinesSpec.parseAndValidate(
+    JSON.stringify(episodeOutlines(2)),
+    outlineInput,
+  );
+  if (!parsed.ok) throw new Error(JSON.stringify(parsed.issues));
+  const input = {
+    sharedContext,
+    subjectNames,
+    outline: parsed.value[1]!,
+    previousSummary: '',
+    previousCliffhanger: '',
+  };
+  const draft = episodeDraft(2);
+  const parse = (value: unknown) =>
+    structureEpisodeContentSpec.parseAndValidate(JSON.stringify(value), input);
+  expect(
+    parse({
+      ...draft,
+      episodeNumber: 2,
+      title: ' '.repeat(400) + '题',
+      text: '  ',
+      keyPlotPoints: ['转身', '转身', '转身', '转身'],
+      props: ['阿青'],
+      cliffhanger: '🚪'.repeat(81),
+    }),
+  ).toMatchObject({
+    ok: false,
+    issues: [
+      { path: ['episodeNumber'], code: 'STRUCTURE_FIELD_UNEXPECTED' },
+      { path: ['title'], code: 'STRUCTURE_TITLE_INVALID' },
+      {
+        path: ['text'],
+        code: 'STRUCTURE_TEXT_INVALID',
+        message: expect.stringContaining('第 2 集'),
+      },
+      {
+        path: ['keyPlotPoints'],
+        code: 'STRUCTURE_PLOT_POINTS_INVALID',
+        message: expect.stringContaining('有 4 条'),
+      },
+      { path: ['props', 0], code: 'STRUCTURE_SUBJECT_UNKNOWN', legalCandidates: [] },
+      {
+        path: ['cliffhanger'],
+        code: 'STRUCTURE_CLIFFHANGER_INVALID',
+        message: expect.stringContaining('320 UTF-8 字节'),
+      },
+    ],
+  });
+  expect(
+    parse({ ...draft, text: undefined, keyPlotPoints: '转身', cliffhanger: null }),
+  ).toMatchObject({
+    ok: false,
+    issues: [
+      { path: ['text'], code: 'STRUCTURE_FIELD_REQUIRED' },
+      {
+        path: ['keyPlotPoints'],
+        code: 'STRUCTURE_PLOT_POINTS_INVALID',
+        message: expect.stringContaining('数组'),
+      },
+      { path: ['cliffhanger'], code: 'STRUCTURE_CLIFFHANGER_INVALID' },
+    ],
+  });
+});
+
+it('validates long source coverage alongside episode details and keeps the strict JSON boundary', () => {
+  const input = { ...outlineInput, episodeCount: 2, partCount: 5 };
+  const [first, second] = episodeOutlines(2).episodes;
+  const parse = (value: unknown) =>
+    scriptLongOutlinesSpec.parseAndValidate(JSON.stringify(value), input);
+  expect(
+    parse({
+      episodes: [
+        { ...first, endPart: 2, keyPlotPoints: [] },
+        { ...second, endPart: 2, cliffhanger: ' ' },
+      ],
+    }),
+  ).toMatchObject({
+    ok: false,
+    issues: [
+      { path: ['episodes', 0, 'keyPlotPoints'], code: 'STRUCTURE_PLOT_POINTS_INVALID' },
+      {
+        path: ['episodes', 1, 'endPart'],
+        code: 'STRUCTURE_END_PART_INVALID',
+        message: expect.stringContaining('须大于'),
+      },
+      { path: ['episodes', 1, 'cliffhanger'], code: 'STRUCTURE_CLIFFHANGER_INVALID' },
+    ],
+  });
+  expect(parse({ episodes: [first, { ...second, endPart: 4 }] })).toMatchObject({
+    ok: false,
+    issues: [
+      { path: ['episodes', 0, 'endPart'], code: 'STRUCTURE_FIELD_REQUIRED' },
+      {
+        path: ['episodes', 1, 'endPart'],
+        code: 'STRUCTURE_END_PART_INVALID',
+        message: expect.stringContaining('原稿最后一个片段 5'),
+      },
+    ],
+  });
+  const valid = JSON.stringify({
+    episodes: [
+      { ...first, endPart: 2 },
+      { ...second, endPart: 5 },
+    ],
+  });
+  expect(scriptLongOutlinesSpec.parseAndValidate('下面是大纲：' + valid, input)).toMatchObject({
+    ok: false,
+    issues: [{ code: 'INVALID_JSON' }],
+  });
+  expect(
+    scriptLongOutlinesSpec.parseAndValidate(' '.repeat(MAX_STRUCTURE_BYTES) + valid, input),
+  ).toMatchObject({
+    ok: false,
+    issues: [{ path: [], code: 'STRUCTURE_INVALID' }],
   });
 });
 

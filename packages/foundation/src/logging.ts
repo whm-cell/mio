@@ -13,6 +13,19 @@ const validationMessages = new Map<string, string>([
   ['UNKNOWN_REF_CODE', 'Unknown reference code.'],
   ['REF_NAME_CONFLICT', 'Name does not match the reference.'],
   ['STRUCTURE_INVALID', 'Invalid script structure field.'],
+  ['STRUCTURE_OBJECT_INVALID', 'Expected a script structure object.'],
+  ['STRUCTURE_EPISODES_INVALID', 'Invalid episode list.'],
+  ['STRUCTURE_FIELD_REQUIRED', 'Required script structure field is missing.'],
+  ['STRUCTURE_FIELD_UNEXPECTED', 'Unexpected script structure field.'],
+  ['STRUCTURE_EPISODE_NUMBER_INVALID', 'Episode number does not match its position.'],
+  ['STRUCTURE_TITLE_INVALID', 'Invalid episode title.'],
+  ['STRUCTURE_TEXT_INVALID', 'Invalid episode text.'],
+  ['STRUCTURE_PLOT_POINTS_INVALID', 'Invalid episode plot points.'],
+  ['STRUCTURE_CLIFFHANGER_INVALID', 'Invalid episode cliffhanger.'],
+  ['STRUCTURE_SUBJECT_LIST_INVALID', 'Expected an array of subject names.'],
+  ['STRUCTURE_SUBJECT_UNKNOWN', 'Subject name does not match the frozen blueprint kind.'],
+  ['STRUCTURE_SUBJECT_DUPLICATE', 'Duplicate episode subject name.'],
+  ['STRUCTURE_END_PART_INVALID', 'Invalid episode ending part.'],
   ['STORYBOARD_OUTPUT_INVALID', 'Invalid storyboard field.'],
   ['STORYBOARD_REQUIREMENTS_UNMET', 'Storyboard requirements were not met.'],
   ['STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST', 'Required subject reference is missing.'],
@@ -82,6 +95,7 @@ const validationFields = new Set([
   'coreConflict',
   'facts',
   'episodes',
+  'episodeNumber',
   'title',
   'text',
   'summary',
@@ -124,7 +138,8 @@ export function summarizeModelValidationIssues(
     return {
       path: path.slice(0, 8).map((segment, index) => {
         if (
-          (code === 'SUBJECT_FIELD_UNEXPECTED' && index === path.length - 1) ||
+          ((code === 'SUBJECT_FIELD_UNEXPECTED' || code === 'STRUCTURE_FIELD_UNEXPECTED') &&
+            index === path.length - 1) ||
           path[index - 1] === 'attributes'
         )
           return '*';

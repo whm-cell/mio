@@ -317,8 +317,8 @@ function structureSubjectNames(value: unknown): readonly string[] {
 }
 
 function keyPlotPoints(value: unknown): readonly string[] {
-  if (!Array.isArray(value) || value.length > 2) invalid();
-  return value.map((entry) => text(entry, 10, true));
+  if (!Array.isArray(value) || value.length > 3) invalid();
+  return value.map((entry) => text(entry, 30, true));
 }
 
 function episodeDetails(item: Record<string, unknown>) {
@@ -331,7 +331,7 @@ function episodeDetails(item: Record<string, unknown>) {
       : { characters: structureSubjectNames(item.characters) }),
     ...(item.scenes === undefined ? {} : { scenes: structureSubjectNames(item.scenes) }),
     ...(item.props === undefined ? {} : { props: structureSubjectNames(item.props) }),
-    ...(item.cliffhanger === undefined ? {} : { cliffhanger: text(item.cliffhanger, 40) }),
+    ...(item.cliffhanger === undefined ? {} : { cliffhanger: text(item.cliffhanger, 80) }),
   };
 }
 

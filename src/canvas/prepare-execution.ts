@@ -13,6 +13,7 @@ export async function readExecutionSources(
   canvasId: string,
   nodeId: string,
   videoOrder: boolean,
+  includeText = true,
 ): Promise<readonly FrozenSource[]> {
   // Video source arrays use field-local binding orders. Preserve the editor's ordering across fields.
   const { rows } = await client.query<
@@ -23,7 +24,7 @@ export async function readExecutionSources(
     }
   >(
     `SELECT n.node_id AS "nodeId",n.current_result_id AS "resultId",n.output_version AS "outputVersion",
-      CASE WHEN COALESCE(sum(octet_length(r.text_body)) OVER (),0)<=$4 THEN r.text_body END AS text,
+      ${includeText ? 'CASE WHEN COALESCE(sum(octet_length(r.text_body)) OVER (),0)<=$4 THEN r.text_body END' : 'NULL::text'} AS text,
       COALESCE(sum(octet_length(r.text_body)) OVER (),0)>$4 AS oversized,
       r.asset_id AS "assetId",r.material_id AS "materialId",n.node_type AS "nodeType",
       r.granted_asset_id IS NOT NULL AS granted

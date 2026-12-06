@@ -88,7 +88,11 @@ export class ProviderStore {
   private readonly pool: Pool;
   private readonly config: ProviderConfig;
   private closing: Promise<void> | undefined;
-  constructor(pool: Pool, config: ProviderConfig) {
+  constructor(
+    pool: Pool,
+    config: ProviderConfig,
+    wakeCanvasAudio?: (downstreamId: string) => Promise<void>,
+  ) {
     this.pool = pool;
     this.config = config;
     const query = <Row extends object>(sql: string, values?: unknown[]) =>
@@ -103,6 +107,7 @@ export class ProviderStore {
           ),
         ),
       Boolean(config.catalogWhitelist),
+      wakeCanvasAudio,
     );
   }
 
@@ -881,7 +886,10 @@ export async function deleteProviderRoutes(
   }));
 }
 
-export async function createProviderStore(config: ProviderConfig) {
+export async function createProviderStore(
+  config: ProviderConfig,
+  wakeCanvasAudio?: (downstreamId: string) => Promise<void>,
+) {
   const pool = new Pool({
     connectionString: config.databaseURL,
     max: 5,
@@ -893,7 +901,7 @@ export async function createProviderStore(config: ProviderConfig) {
   pool.on('error', () => log.error('PROVIDER_DATABASE_CONNECTION_ERROR'));
   try {
     await checkProviderSchema(pool);
-    const store = new ProviderStore(pool, config);
+    const store = new ProviderStore(pool, config, wakeCanvasAudio);
     return Object.assign(store, {
       importRoutes: bindRouteImport(store.importRouteEntries.bind(store)),
     });

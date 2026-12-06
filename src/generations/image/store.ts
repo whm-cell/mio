@@ -132,18 +132,25 @@ async function settleImageQuery(
 }
 
 type NotifyImageSettled = (contextType: string | undefined) => void;
+type WakeCanvas = (downstreamId: string) => Promise<void>;
 
 export class GenerationStore {
   private readonly pool: Pool;
   private readonly videos: VideoGenerationStore;
   private readonly notifySettled: NotifyImageSettled | undefined;
+  private readonly wakeCanvas: WakeCanvas | undefined;
   private executor: PoolClient | undefined;
   private executorFailure: (() => void) | undefined;
 
-  constructor(pool: Pool, notifySettled?: NotifyImageSettled) {
+  constructor(
+    pool: Pool,
+    notifySettled?: NotifyImageSettled,
+    wakeCanvas?: { image: WakeCanvas; video: WakeCanvas },
+  ) {
     this.pool = pool;
     this.notifySettled = notifySettled;
-    this.videos = new VideoGenerationStore(pool);
+    this.wakeCanvas = wakeCanvas?.image;
+    this.videos = new VideoGenerationStore(pool, wakeCanvas?.video);
   }
 
   videoStore() {
@@ -380,7 +387,10 @@ export class GenerationStore {
       }
       return changed.rowCount;
     });
-    if (saved) this.notifySettled?.(row.command.history?.context.contextType);
+    if (saved) {
+      void this.wakeCanvas?.(row.id).catch(() => {});
+      this.notifySettled?.(row.command.history?.context.contextType);
+    }
   }
 
   async submitted(row: GenerationExecution, taskId: string): Promise<void> {
@@ -509,7 +519,7 @@ export class GenerationStore {
         previousIndex = index;
         return { index, output };
       });
-      await this.acceptOutputBatch(client, row, indexed);
+      const addedOutputs = await this.acceptOutputBatch(client, row, indexed);
       const ref = 'ref' in outcome ? outcome.ref : null;
       const { state, code } =
         'ref' in outcome
@@ -534,8 +544,10 @@ export class GenerationStore {
         'UPDATE mio_image_executions SET phase=$3,claim_id=NULL,checkpoint=$4,snapshot=NULL WHERE job_id=$1 AND claim_id=$2',
         [row.id, row.claim_id, phase, ref === null ? null : JSON.stringify(ref)],
       );
-      return { state, phase };
+      return { state, phase, addedOutputs };
     });
+    if (settled && (settled.phase === 'done' || settled.addedOutputs))
+      void this.wakeCanvas?.(row.id).catch(() => {});
     if (settled?.phase === 'done') this.notifySettled?.(row.command.history?.context.contextType);
     return settled?.state;
   }
@@ -545,7 +557,7 @@ export class GenerationStore {
     row: GenerationExecution,
     outputs: { index: number; output: GeneratedObject }[],
   ) {
-    if (!outputs.length) return;
+    if (!outputs.length) return false;
     const { rows } = await client.query<{
       output_index: number;
       raw_key: string;
@@ -569,7 +581,7 @@ export class GenerationStore {
         throw new GenerationError(HTTP_STATUS.CONFLICT, 'RESULT_CONFLICT');
       return false;
     });
-    if (!pending.length) return;
+    if (!pending.length) return false;
     const ids = pending.map(() => createId());
     const indexes = pending.map(({ index }) => index);
     await lockAssetOwner(client, row.owner_id);
@@ -675,6 +687,7 @@ export class GenerationStore {
       holders.length ? [...ids, ...inputAssetIds] : ids,
       ownerLock,
     );
+    return true;
   }
 
   async imageRecover(owner: string, id: string): Promise<void> {
@@ -767,12 +780,13 @@ export class GenerationStore {
 export async function createGenerationStore(
   databaseURL: string,
   notifySettled?: NotifyImageSettled,
+  wakeCanvas?: { image: WakeCanvas; video: WakeCanvas },
 ): Promise<GenerationStore> {
   const pool = new Pool({ connectionString: databaseURL, max: 10, connectionTimeoutMillis: 5000 });
   pool.on('error', () => log.error('GENERATION_DATABASE_CONNECTION_ERROR'));
   try {
     await checkGenerationSchema(pool);
-    return new GenerationStore(pool, notifySettled);
+    return new GenerationStore(pool, notifySettled, wakeCanvas);
   } catch (error) {
     await pool.end();
     throw error;

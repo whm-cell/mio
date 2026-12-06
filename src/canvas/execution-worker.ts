@@ -1,6 +1,7 @@
 import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createLogger } from '@mio/foundation/logging';
+import { monotonicMs } from '@mio/foundation/time';
 import type { GenerationService } from '../generations/image/service.ts';
 import { remoteImageOperations } from './execution-contracts.ts';
 import type { CanvasOperation, ExecutionRow } from './execution-contracts.ts';
@@ -9,6 +10,7 @@ import {
   deferExecution,
   readImageRecovery,
   settleExecution,
+  wakeCanvasExecutionsByDownstream,
 } from './execution-store.ts';
 import type { ExecutionOutcome } from './execution-store.ts';
 import { visibleImagePrompt } from './prepare-execution.ts';
@@ -122,55 +124,128 @@ export function startExecutionReconciler(
   run: (row: ExecutionRow, signal: AbortSignal) => Promise<ExecutionOutcome>,
 ) {
   const stop = new AbortController();
-  let working: Promise<void> | undefined;
-  const wake = () => {
-    if (operations.length === 0 || stop.signal.aborted || working) return;
-    working = (async () => {
-      for (let count = 0; count < 10 && !stop.signal.aborted; count++) {
-        const row = await claimExecution(store, operations);
-        if (!row) return;
-        try {
-          stop.signal.throwIfAborted();
-          await settleExecution(store, row, await run(row, stop.signal));
-        } catch (error) {
-          if (stop.signal.aborted) {
-            await deferExecution(store, row, 0);
-            return;
-          }
-          if (
-            error instanceof HttpError &&
-            error.status >= HTTP_STATUS.BAD_REQUEST &&
-            error.status < HTTP_STATUS.TOO_MANY_REQUESTS
-          ) {
-            await settleExecution(store, row, {
-              status: 'failed',
-              downstreamId: row.downstream_id,
-              outputs: [],
-              errorCode: error.code,
-              canRecover: false,
-              recoveryUntil: null,
-            });
-          } else {
-            log.warn('CANVAS_EXECUTION_RECONCILIATION_PENDING');
-            await deferExecution(store, row, 5);
-          }
-        }
+  const active = new Set<Promise<void>>();
+  const leased = new Set<ExecutionRow>();
+  const wokenDownstreamIds = new Set<string>();
+  let claiming: Promise<void> | undefined;
+  let wakeRequested = false;
+  let claimRetryAt = 0;
+  let downstreamWakeSequence = 0;
+
+  const wakeJob = async (id: string) => {
+    if (stop.signal.aborted || operations.length === 0) return;
+    if ([...leased].some((row) => row.downstream_id === id)) wokenDownstreamIds.add(id);
+    if (await wakeCanvasExecutionsByDownstream(store, operations, id)) wake();
+  };
+
+  const reconcile = async (row: ExecutionRow) => {
+    const id = row.downstream_id;
+    const wakeAtClaim = downstreamWakeSequence;
+    leased.add(row);
+    try {
+      stop.signal.throwIfAborted();
+      const outcome = await run(row, stop.signal);
+      if (
+        row.recovery_checkpoint === null &&
+        row.status === 'running' &&
+        id !== null &&
+        outcome.status === 'running' &&
+        outcome.downstreamId === id &&
+        outcome.outputs.length === 0 &&
+        outcome.canRecover === row.can_recover &&
+        outcome.errorCode === row.error_code &&
+        (outcome.recoveryUntil?.getTime() ?? null) === (row.recovery_until?.getTime() ?? null)
+      ) {
+        await deferExecution(store, row, wokenDownstreamIds.delete(id) ? 0 : 1);
+      } else {
+        await settleExecution(store, row, outcome);
+        // A completion can commit before the initial downstream ID is visible to its wake SQL.
+        if (
+          id === null &&
+          outcome.status === 'running' &&
+          outcome.downstreamId !== null &&
+          downstreamWakeSequence !== wakeAtClaim
+        )
+          await wakeJob(outcome.downstreamId).catch(() => {});
       }
-    })()
-      .catch(() => log.error('CANVAS_EXECUTION_WORKER_UNAVAILABLE'))
+    } catch (error) {
+      if (stop.signal.aborted) {
+        await deferExecution(store, row, 0);
+      } else if (
+        error instanceof HttpError &&
+        error.status >= HTTP_STATUS.BAD_REQUEST &&
+        error.status < HTTP_STATUS.TOO_MANY_REQUESTS
+      ) {
+        await settleExecution(store, row, {
+          status: 'failed',
+          downstreamId: id,
+          outputs: [],
+          errorCode: error.code,
+          canRecover: false,
+          recoveryUntil: null,
+        });
+      } else {
+        log.warn('CANVAS_EXECUTION_RECONCILIATION_PENDING');
+        await deferExecution(store, row, 5);
+      }
+    } finally {
+      leased.delete(row);
+      // A wake received during the final write can be overwritten by that write's run_after.
+      if (id !== null && wokenDownstreamIds.delete(id)) await wakeJob(id).catch(() => {});
+    }
+  };
+
+  const claim = () => {
+    if (
+      !wakeRequested ||
+      operations.length === 0 ||
+      stop.signal.aborted ||
+      claiming ||
+      active.size >= 2 ||
+      monotonicMs() < claimRetryAt
+    )
+      return;
+    wakeRequested = false;
+    claiming = claimExecution(store, operations)
+      .then((row) => {
+        if (!row) return;
+        wakeRequested = true;
+        const work = reconcile(row)
+          .catch(() => log.error('CANVAS_EXECUTION_WORKER_UNAVAILABLE'))
+          .finally(() => {
+            active.delete(work);
+            wake();
+          });
+        active.add(work);
+      })
+      .catch(() => {
+        claimRetryAt = monotonicMs() + 1000;
+        log.error('CANVAS_EXECUTION_WORKER_UNAVAILABLE');
+      })
       .finally(() => {
-        working = undefined;
+        claiming = undefined;
+        claim();
       });
   };
+  function wake() {
+    wakeRequested = true;
+    claim();
+  }
+
   const timer = setInterval(wake, 1000);
   timer.unref();
   wake();
   return {
     wake,
+    wakeDownstream(id: string) {
+      downstreamWakeSequence++;
+      return wakeJob(id);
+    },
     async close() {
       stop.abort();
       clearInterval(timer);
-      await working;
+      await claiming;
+      await Promise.allSettled([...active]);
     },
   };
 }

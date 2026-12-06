@@ -321,7 +321,7 @@ export async function openCanvasStore(
 ): Promise<CanvasStore | undefined> {
   const pool = new Pool({
     connectionString: databaseURL,
-    max: 5,
+    max: 10,
     connectionTimeoutMillis: 5000,
     statement_timeout: 5000,
     query_timeout: 8000,

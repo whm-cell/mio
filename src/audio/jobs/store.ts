@@ -113,7 +113,12 @@ export interface AudioRecordRow {
   createdAt: Date;
 }
 
-export function createAudioStore(query: AudioQuery, transaction: Transaction, whitelist = false) {
+export function createAudioStore(
+  query: AudioQuery,
+  transaction: Transaction,
+  whitelist = false,
+  wakeCanvas?: (downstreamId: string) => Promise<void>,
+) {
   const owned = async (owner: string, id: string, q = query) => {
     const row = (
       await q<AudioJobViewRow>(
@@ -321,8 +326,9 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
         return { created: true, job: row };
       });
     },
-    claim() {
-      return transaction(async (q) => {
+    async claim() {
+      const expiredIds: string[] = [];
+      const job = await transaction(async (q) => {
         const locked = await q<{ acquired: boolean }>(
           `SELECT pg_try_advisory_xact_lock(hashtext(current_schema()), hashtext('mio-audio-execution')) AS acquired`,
         );
@@ -334,12 +340,16 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
              WHERE status='submitted' AND (lease_until IS NULL OR lease_until<=now())
                AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=mio_audio_jobs.owner_id)
              RETURNING id,owner_id,kind
+           ), updated_voices AS (
+             UPDATE mio_provider_voices v SET clone_status='failed',error_code='AUDIO_SUBMIT_UNKNOWN',updated_at=now()
+             FROM expired j WHERE j.kind='clone' AND v.local_clone_job_id=j.id
+             RETURNING j.id,(v.deleted_at IS NOT NULL) AS deleted
            )
-           UPDATE mio_provider_voices v SET clone_status='failed',error_code='AUDIO_SUBMIT_UNKNOWN',updated_at=now()
-           FROM expired j WHERE j.kind='clone' AND v.local_clone_job_id=j.id
-           RETURNING j.id,j.owner_id,(v.deleted_at IS NOT NULL) AS deleted`,
+           SELECT j.id,j.owner_id,COALESCE(v.deleted,false) AS deleted
+           FROM expired j LEFT JOIN updated_voices v USING (id)`,
         );
         for (const row of expired.rows) {
+          expiredIds.push(row.id);
           if (row.deleted)
             await enqueueAudioAssetEvent(q, {
               ownerId: row.owner_id,
@@ -367,6 +377,8 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
           )
         ).rows[0];
       });
+      for (const id of expiredIds) void wakeCanvas?.(id).catch(() => {});
+      return job;
     },
     async beginSubmission(job: AudioJobRow) {
       const updated = await query(
@@ -411,12 +423,12 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
       status: 'queued' | 'failed' | 'unknown' | 'materializing',
       code: string | null,
     ) {
-      await transaction(async (q) => {
+      const settled = await transaction(async (q) => {
         const changed = await q<{
-          id: string;
           kind: AudioOperation;
           status: string;
           upstream_voice_id: string | null;
+          recoverable: boolean;
         }>(
           `UPDATE mio_audio_jobs SET status=CASE WHEN status='materializing' AND $3='unknown'
              THEN 'materializing' ELSE $3 END,
@@ -426,7 +438,9 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
             output_url=CASE WHEN $3='failed' THEN NULL ELSE output_url END,
             lease_id=NULL,lease_until=NULL,updated_at=now()
            WHERE id=$1 AND lease_id=$2 AND status NOT IN ('ready','failed','cancelled','unknown')
-           RETURNING id,kind,status,upstream_voice_id`,
+           RETURNING kind,status,upstream_voice_id,
+             (status='materializing' AND error_code IS NOT NULL AND
+              (output_bytes IS NOT NULL OR output_url IS NOT NULL)) AS recoverable`,
           [job.id, job.lease_id, status, code],
         );
         const final = changed.rows[0];
@@ -441,7 +455,11 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
         // The failed update above clears both output checkpoint columns atomically.
         if (final?.status === 'failed' && !final.upstream_voice_id)
           await enqueueAudioCreationLog(q, job.id, 'failed');
+        return (
+          final && (final.status === 'failed' || final.status === 'unknown' || final.recoverable)
+        );
       });
+      if (settled) void wakeCanvas?.(job.id).catch(() => {});
     },
     async recover(owner: string, id: string) {
       const job = await owned(owner, id);
@@ -463,7 +481,7 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
       return updated.rows[0] ?? owned(owner, id);
     },
     async cancel(owner: string, id: string) {
-      return transaction(async (q) => {
+      const cancelled = await transaction(async (q) => {
         const finish = `(status='queued' OR
           (status='materializing' AND lease_id IS NULL AND error_code IS NOT NULL))`;
         const updated = await q<AudioJobViewRow>(
@@ -488,8 +506,10 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
               holders: [{ holderType: 'audio_job', holderId: id, assetIds: [] }],
             });
         }
-        return cancelled ?? owned(owner, id, q);
+        return { job: cancelled ?? (await owned(owner, id, q)), changed: Boolean(cancelled) };
       });
+      if (cancelled.changed) void wakeCanvas?.(id).catch(() => {});
+      return cancelled.job;
     },
     deleteVoice(owner: string, id: string) {
       return transaction(async (q) => {
@@ -529,8 +549,9 @@ export function createAudioStore(query: AudioQuery, transaction: Transaction, wh
         });
       });
     },
-    publish(job: AudioJobRow, inspection: AudioInspection) {
-      return transaction((q) => publish(q, job, inspection));
+    async publish(job: AudioJobRow, inspection: AudioInspection) {
+      await transaction((q) => publish(q, job, inspection));
+      void wakeCanvas?.(job.id).catch(() => {});
     },
     async records(owner: string, before: string | null, limit: number) {
       return (

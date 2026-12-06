@@ -83,8 +83,10 @@ const ownerViewSQL = `
 
 export class MediaStore {
   private readonly pool: Pool;
-  constructor(pool: Pool) {
+  private readonly wakeCanvas: ((downstreamId: string) => Promise<void>) | undefined;
+  constructor(pool: Pool, wakeCanvas?: (downstreamId: string) => Promise<void>) {
     this.pool = pool;
+    this.wakeCanvas = wakeCanvas;
   }
   async sourceProbes(
     ownerId: string,
@@ -252,7 +254,7 @@ export class MediaStore {
     });
   }
   async control(owner: string, id: string, action: 'cancel' | 'recover') {
-    return computeTransaction(this.pool, async (client) => {
+    const { updated, cancelled } = await computeTransaction(this.pool, async (client) => {
       const job = (
         await client.query<MediaJobRow>(
           'SELECT * FROM mio_media_jobs WHERE id=$1 AND owner_id=$2 AND business_context IS NULL FOR UPDATE',
@@ -266,8 +268,11 @@ export class MediaStore {
         action === 'cancel' && job.state === 'reconciling'
           ? Boolean(await recoveryMediaResult(client, job))
           : false;
-      return controlMedia(client, job, action, settledResult);
+      const updated = await controlMedia(client, job, action, settledResult);
+      return { updated, cancelled: action === 'cancel' && updated !== job };
     });
+    if (cancelled) void this.wakeCanvas?.(id).catch(() => {});
+    return updated;
   }
   async retry(owner: string, id: string, requestId: string) {
     return computeTransaction(this.pool, async (client) => {
@@ -325,9 +330,10 @@ export class MediaStore {
     manifest?: MediaManifest,
     verificationError?: string,
   ): Promise<void> {
-    return computeTransaction(this.pool, (client) =>
+    const settled = await computeTransaction(this.pool, (client) =>
       acceptMedia(client, result, manifest, verificationError),
     );
+    if (settled) void this.wakeCanvas?.(result.jobId).catch(() => {});
   }
   async claim(
     lane: MediaCommandLane,
@@ -375,7 +381,10 @@ export class MediaStore {
     return this.pool.end();
   }
 }
-export async function createMediaStore(databaseURL: string): Promise<MediaStore> {
+export async function createMediaStore(
+  databaseURL: string,
+  wakeCanvas?: (downstreamId: string) => Promise<void>,
+): Promise<MediaStore> {
   const pool = new Pool({
     connectionString: databaseURL,
     max: 5,
@@ -387,7 +396,7 @@ export async function createMediaStore(databaseURL: string): Promise<MediaStore>
   pool.on('error', () => log.error('MEDIA_DATABASE_CONNECTION_ERROR'));
   try {
     await checkMediaSchema(pool);
-    return new MediaStore(pool);
+    return new MediaStore(pool, wakeCanvas);
   } catch {
     await pool.end();
     throw new Error('MEDIA_SCHEMA: run compute:migrate and check database access');
@@ -641,7 +650,7 @@ async function acceptMedia(
   result: MediaResult,
   manifest?: MediaManifest,
   verificationError?: string,
-): Promise<void> {
+): Promise<boolean | undefined> {
   if (await guardDeletedResult(client, 'media', result.jobId)) throw new AccountResultClosed();
   const inserted = await client.query(
     'INSERT INTO mio_media_inbox(id,payload) VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING id',
@@ -696,7 +705,7 @@ async function acceptMedia(
         "UPDATE mio_media_jobs SET state='reconciling',error_code=$2,updated_at=now() WHERE id=$1",
         [job.id, verificationError],
       );
-      return;
+      return true;
     }
     if (
       !manifest ||
@@ -708,12 +717,14 @@ async function acceptMedia(
       throw new MediaError(HTTP_STATUS.CONFLICT, 'MEDIA_MANIFEST_MISMATCH');
     await registerFiles(client, job, manifest);
   } else if (result.state === 'failed') {
-    if (job.attempt < 3 && retryable.has(result.errorCode)) await nextMediaAttempt(client, job);
-    else
-      await client.query(
-        "UPDATE mio_media_jobs SET state='failed',error_code=$2,updated_at=now() WHERE id=$1",
-        [job.id, result.errorCode],
-      );
+    if (job.attempt < 3 && retryable.has(result.errorCode)) {
+      await nextMediaAttempt(client, job);
+      return;
+    }
+    await client.query(
+      "UPDATE mio_media_jobs SET state='failed',error_code=$2,updated_at=now() WHERE id=$1",
+      [job.id, result.errorCode],
+    );
   } else if (result.state === 'cancelled') {
     await client.query(
       "UPDATE mio_media_jobs SET state='cancelled',error_code=NULL,updated_at=now() WHERE id=$1",
@@ -724,10 +735,12 @@ async function acceptMedia(
       "UPDATE mio_media_jobs SET state=CASE WHEN cancel_requested THEN 'cancel_requested' ELSE 'reconciling' END,error_code=$2,updated_at=now() WHERE id=$1",
       [job.id, result.errorCode],
     );
+    return !job.cancel_requested;
   } else if (job.state !== 'reconciling' && !job.cancel_requested) {
     await client.query(
       "UPDATE mio_media_jobs SET state='running',stage=$2,progress=CASE WHEN stage=$2 THEN GREATEST(progress,$3) ELSE $3 END,updated_at=now() WHERE id=$1",
       [job.id, result.stage, result.progress],
     );
   }
+  return result.state !== 'running';
 }

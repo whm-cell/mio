@@ -4,8 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { legacyVideoRouteEntries } from '../../scripts/service/legacy-video-routes.ts';
+import { createExecution, preflightVideoExecution } from '../../src/canvas/execution-store.ts';
 import { startCanvasMediaExecutions } from '../../src/canvas/media-worker.ts';
+import { readExecutionSources } from '../../src/canvas/prepare-execution.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
+import { transaction } from '../../src/generations/transaction.ts';
 import { decodeVideoCreateRequest } from '../../src/generations/video/contracts.ts';
 import { createVideoRunner } from '../../src/generations/video/runner.ts';
 import { createVideoGenerationService } from '../../src/generations/video/service.ts';
@@ -296,6 +299,87 @@ async function nativeCanvasFixture(materialType: 'image' | 'video' = 'image') {
     },
   };
 }
+
+it('omits immutable video source text during admission and rechecks source identity, presence, size and grants', async () => {
+  const f = await nativeCanvasFixture();
+  const input = {
+    requestId: randomUUID(),
+    nodeId: 'video',
+    operation: 'video.generate',
+    baseRevision: 1,
+    expectedOutputVersion: 0,
+    modelRef,
+    expectedCapabilitiesVersion: capabilities,
+    parameters: { mode: 'full', prompt: '画布视频', generateAudio: false },
+  } as const;
+  const canvasId = f.firstCanvasId;
+  const preflight = await preflightVideoExecution(
+    f.api.store,
+    f.ownerId,
+    canvasId,
+    input,
+    f.native,
+  );
+  const sources = await readExecutionSources(
+    f.pool,
+    f.ownerId,
+    canvasId,
+    input.nodeId,
+    true,
+    false,
+  );
+  expect(
+    sources.map(({ nodeId, resultId, outputVersion }) => ({ nodeId, resultId, outputVersion })),
+  ).toEqual(preflight.usedInputs);
+  expect(sources.every(({ text }) => text === null)).toBe(true);
+  const assetId = await f.asset(f.otherId);
+  await f.pool.query(
+    'INSERT INTO mio_canvas_granted_assets(owner_id,canvas_id,asset_id,source_owner_id) VALUES($1,$2,$3,$4)',
+    [f.ownerId, canvasId, assetId, f.otherId],
+  );
+  const replaceResult = (text: boolean) => `
+    WITH replacement AS (
+      INSERT INTO mio_canvas_results(id,owner_id,canvas_id,node_id,batch_id,output_index,${text ? 'text_body' : 'granted_asset_id'})
+        SELECT gen_random_uuid(),owner_id,canvas_id,node_id,batch_id,1,${text ? "repeat('x',2097153)" : '$4::uuid'}
+        FROM mio_canvas_results WHERE owner_id=$1 AND canvas_id=$2 AND id=$3 RETURNING id,node_id
+    )
+    UPDATE mio_canvas_nodes n SET current_result_id=r.id,output_version=output_version+1
+      FROM replacement r WHERE n.owner_id=$1 AND n.canvas_id=$2 AND n.node_id=r.node_id`;
+  for (const [code, status, mutation, values] of [
+    [
+      'UPSTREAM_RESULT_CHANGED',
+      409,
+      'UPDATE mio_canvas_nodes SET output_version=output_version+1 WHERE owner_id=$1 AND canvas_id=$2 AND node_id=$3',
+      ['words'],
+    ],
+    [
+      'UPSTREAM_RESULT_REQUIRED',
+      409,
+      'UPDATE mio_canvas_nodes SET current_result_id=NULL WHERE owner_id=$1 AND canvas_id=$2 AND node_id=$3',
+      ['words'],
+    ],
+    ['CANVAS_EXECUTION_SNAPSHOT_TOO_LARGE', 413, replaceResult(true), [f.words.resultId]],
+    ['CANVAS_GRANTED_MEDIA_READ_ONLY', 409, replaceResult(false), [f.ordinary.resultId, assetId]],
+  ] as const) {
+    await expect(
+      transaction(f.api.store.pool, async (client) => {
+        await client.query(mutation, [f.ownerId, canvasId, ...values]);
+        return createExecution(
+          f.api.store,
+          client,
+          f.ownerId,
+          canvasId,
+          input,
+          () => true,
+          undefined,
+          undefined,
+          preflight,
+        );
+      }),
+    ).rejects.toMatchObject({ status, code });
+  }
+  expect((await f.pool.query('SELECT id FROM mio_canvas_executions')).rows).toEqual([]);
+});
 
 async function verifyCertifiedCanvasVideo(materialType: 'image' | 'video') {
   const f = await nativeCanvasFixture(materialType);

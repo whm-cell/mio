@@ -67,10 +67,16 @@ export class VideoExecutionStore {
   private executor: { client: PoolClient; onError: () => void; lost: boolean } | undefined;
   private readonly pool: Pool;
   private readonly capacity: (client: PoolClient, ownerId: string) => Promise<void>;
+  private readonly wakeCanvas: ((downstreamId: string) => Promise<void>) | undefined;
 
-  constructor(pool: Pool, capacity: (client: PoolClient, ownerId: string) => Promise<void>) {
+  constructor(
+    pool: Pool,
+    capacity: (client: PoolClient, ownerId: string) => Promise<void>,
+    wakeCanvas?: (downstreamId: string) => Promise<void>,
+  ) {
     this.pool = pool;
     this.capacity = capacity;
+    this.wakeCanvas = wakeCanvas;
   }
 
   async accountClosed(owner: string): Promise<boolean> {
@@ -239,7 +245,8 @@ export class VideoExecutionStore {
     receipt: VideoSubmissionReceipt,
     canReplay: boolean,
   ): Promise<VideoSubmissionDisposition> {
-    return transaction(this.pool, async (client) => {
+    let becameUnknown = false;
+    const disposition = await transaction<VideoSubmissionDisposition>(this.pool, async (client) => {
       // Match the admission lock order before touching either job row.
       await client.query('SELECT pg_advisory_xact_lock($1)', [VIDEO_QUOTA_LOCK]);
       const execution = (
@@ -318,8 +325,11 @@ export class VideoExecutionStore {
             waiting ? null : 'VIDEO_SUBMISSION_UNKNOWN',
           ],
         );
+      becameUnknown = !waiting && submitting;
       return 'confirmed';
     });
+    if (becameUnknown) void this.wakeCanvas?.(receipt.jobId).catch(() => {});
+    return disposition;
   }
 
   async beginQuery(row: VideoExecution) {
@@ -461,14 +471,16 @@ export class VideoExecutionStore {
       values: [row.id, row.claim_id, state, code],
       query_timeout: CLAIM_SETTLEMENT_TIMEOUT_MS,
     };
-    await transaction(this.pool, async (client) => {
+    const saved = await transaction(this.pool, async (client) => {
       const changed = await client.query<{ owner_id: string; has_materials: boolean }>(settlement);
       const job = changed.rows[0];
       if (job?.has_materials && state === 'rejected')
         await releaseAttachedVideoMaterials(client, job.owner_id, row.id);
       if (changed.rowCount)
         await recordGenerationCreationLog(client.query.bind(client), 'video', row.id, state, code);
+      return changed.rowCount;
     });
+    if (saved) void this.wakeCanvas?.(row.id).catch(() => {});
   }
 
   async terminal(
@@ -477,7 +489,7 @@ export class VideoExecutionStore {
     code: string | null,
     signal?: AbortSignal,
   ): Promise<boolean> {
-    return transaction(
+    const saved = await transaction(
       this.pool,
       async (client) => {
         const changed = await client.query(
@@ -499,6 +511,8 @@ export class VideoExecutionStore {
       },
       signal,
     );
+    if (saved) void this.wakeCanvas?.(row.id).catch(() => {});
+    return saved;
   }
 
   async outputProgress(id: string) {

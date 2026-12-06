@@ -242,6 +242,7 @@ export async function createExecution(
           canvasId,
           input.nodeId,
           operation === 'video.generate',
+          operation !== 'video.generate',
         );
   let prepared: PreparedExecution;
   if (input.operation === 'image.transform') {
@@ -542,6 +543,20 @@ export async function deferExecution(store: CanvasStore, row: ExecutionRow, seco
         AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=e.owner_id)`,
     [row.id, row.lease_id, seconds],
   );
+}
+
+export async function wakeCanvasExecutionsByDownstream(
+  store: CanvasStore,
+  operations: readonly CanvasOperation[],
+  downstreamId: string,
+): Promise<boolean> {
+  const updated = await store.pool.query(
+    `UPDATE mio_canvas_executions e SET run_after=now()
+      WHERE operation=ANY($1::text[]) AND status IN ('queued','running') AND downstream_id=$2
+        AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=e.owner_id)`,
+    [operations, downstreamId],
+  );
+  return Boolean(updated.rowCount);
 }
 
 export interface ExecutionOutcome {

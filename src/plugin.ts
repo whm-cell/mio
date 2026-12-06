@@ -358,6 +358,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     let canvasDerivatives: ReturnType<typeof startCanvasDerivatives> | undefined;
     let canvasExecutions: ReturnType<typeof startCanvasExecutions> | undefined;
     let canvasMediaExecutions: ReturnType<typeof startCanvasMediaExecutions> | undefined;
+    const wakeCanvasMedia = async (id: string) => canvasMediaExecutions?.wakeDownstream(id);
     let canvasMedia: CanvasMediaPorts = {};
     let canvasComputeMedia: CanvasMediaPorts['media'];
     let canvasTextExecutions: ReturnType<typeof startCanvasTextExecutions> | undefined;
@@ -580,7 +581,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     }
     let media: ReturnType<typeof createMediaService> | undefined;
     if (computeConfig && assetConfig && assetResources) {
-      const store = await createMediaStore(assetConfig.databaseURL);
+      const store = await createMediaStore(assetConfig.databaseURL, wakeCanvasMedia);
       try {
         const acquired = (media = createMediaService(
           store,
@@ -679,7 +680,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       }
     }
     if (providerConfig) {
-      const store = await createProviderStore(providerConfig);
+      const store = await createProviderStore(providerConfig, wakeCanvasMedia);
       let ownedProviders: ProviderService | undefined;
       let providerClosing: Promise<void> | undefined;
       // Both normal teardown and startup failure join the same drain before touching the pool.
@@ -929,10 +930,17 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       }
     }
     if (generationConfig && assetConfig && assetResources) {
-      const store = await createGenerationStore(assetConfig.databaseURL, (contextType) => {
-        if (contextType === 'drama_subject' || contextType === 'drama_shot')
-          drama?.wake('dispatch');
-      });
+      const store = await createGenerationStore(
+        assetConfig.databaseURL,
+        (contextType) => {
+          if (contextType === 'drama_subject' || contextType === 'drama_shot')
+            drama?.wake('dispatch');
+        },
+        {
+          image: async (id) => canvasExecutions?.wakeDownstream(id),
+          video: wakeCanvasMedia,
+        },
+      );
       let ownedGenerations: GenerationService | undefined;
       let videoAdmission: ReturnType<typeof createVideoGenerationService> | undefined;
       let videoExecutor: Awaited<ReturnType<typeof createVideoExecutor>> | undefined;

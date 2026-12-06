@@ -85,6 +85,19 @@ const MAX_SUBJECT_ATTRIBUTES = 32;
 const MAX_SUBJECT_QUOTES = 4;
 const MAX_SUBJECT_ALIASES = 8;
 
+function removeExcessEntries(field: string, max: number, length: number): string {
+  const first = `${field}[${max}]`;
+  return length - max === 1
+    ? `Remove the excess entry at ${first}.`
+    : `Remove the excess entries from ${first} through ${field}[${length - 1}].`;
+}
+
+function unexpectedFieldMessage(key: string, label = 'field'): string {
+  if (key.length <= 100) return `Remove the unexpected ${label} ${JSON.stringify(key)}.`;
+  const preview = key.slice(0, 100).toWellFormed() + '…';
+  return `Remove the unexpected ${label} ${JSON.stringify(preview)}. See the full key in the path.`;
+}
+
 function subjectName(value: unknown): value is string {
   return text(value, 400) && value.trim().length > 0 && Array.from(value).length <= 100;
 }
@@ -126,18 +139,19 @@ function parseSubjectValues(
   const constraintOk = checkText('constraint', constraint, 4000);
   const hasAttributes = record(attributes);
   const attributeNames = hasAttributes ? Object.keys(attributes) : [];
-  const attributesOk = hasAttributes && attributeNames.length <= MAX_SUBJECT_ATTRIBUTES;
+  const excessAttribute = attributeNames[MAX_SUBJECT_ATTRIBUTES];
+  const attributesOk = hasAttributes && excessAttribute === undefined;
   if (hasAttributes) {
-    if (!attributesOk)
+    if (excessAttribute !== undefined)
       report(
-        ['attributes'],
+        ['attributes', excessAttribute],
         'SUBJECT_ATTRIBUTES_INVALID',
-        `Keep at most ${MAX_SUBJECT_ATTRIBUTES} attributes.`,
+        `Keep at most ${MAX_SUBJECT_ATTRIBUTES} attributes. Remove excess keys beginning with this key (${attributeNames.length - MAX_SUBJECT_ATTRIBUTES} total).`,
       );
     for (const key of attributeNames.slice(0, MAX_SUBJECT_ATTRIBUTES)) {
       if (!text(key, 200) || !text(attributes[key], 4000))
         report(
-          ['attributes', key.slice(0, 200).toWellFormed()],
+          ['attributes', key],
           'SUBJECT_ATTRIBUTES_INVALID',
           'Use string keys up to 200 bytes and string values up to 4000 bytes.',
         );
@@ -156,8 +170,8 @@ function parseSubjectValues(
         'SUBJECT_EPISODE_REFS_INVALID',
         `Provide ${minRefs} to ${maxRefs} declared episode codes.`,
       );
-    // Resolution is a lookup. Sample excess entries up to the diagnostic limit.
-    const candidates = invalidCount ? episodeRefs.slice(0, MAX_SUBJECT_ISSUES) : episodeRefs;
+    // A prefix of maxRefs + MAX_SUBJECT_ISSUES entries must contain the full issue budget.
+    const candidates = episodeRefs.slice(0, maxRefs + MAX_SUBJECT_ISSUES);
     const seen = new Set<string>();
     for (const [index, code] of candidates.entries()) {
       if (typeof code !== 'string') {
@@ -234,26 +248,31 @@ function parseSubjects(
     ]);
   const items = value[field];
   const issues: ValidationIssue[] = [];
+  const maxItems = input.subject === null ? MAX_SUBJECTS : 1;
   if (
     !Array.isArray(items) ||
-    items.length > MAX_SUBJECTS ||
-    (input.subject !== null && items.length !== 1)
-  )
+    items.length > maxItems ||
+    (input.subject !== null && items.length === 0)
+  ) {
+    const expected =
+      input.subject === null
+        ? `Provide a ${field} array of at most ${maxItems} items.`
+        : `Provide a ${field} array containing exactly one item.`;
     issues.push({
       path: [field],
       code: 'SUBJECT_OUTPUT_INVALID',
       message:
-        input.subject === null
-          ? `Provide a ${field} array of at most ${MAX_SUBJECTS} items.`
-          : `Provide a ${field} array containing exactly one item.`,
+        Array.isArray(items) && items.length > maxItems
+          ? `${expected} ${removeExcessEntries(field, maxItems, items.length)}`
+          : expected,
     });
+  }
   const unexpectedFields = Object.keys(value).filter((key) => key !== field);
   for (const key of unexpectedFields.slice(0, MAX_SUBJECT_ISSUES - issues.length)) {
-    const label = key.slice(0, 100).toWellFormed();
     issues.push({
-      path: [label],
+      path: [key],
       code: 'SUBJECT_FIELD_UNEXPECTED',
-      message: `Remove the unexpected top-level field ${JSON.stringify(label)}.`,
+      message: unexpectedFieldMessage(key, 'top-level field'),
     });
   }
 
@@ -288,14 +307,8 @@ function parseSubjects(
         report([key], 'SUBJECT_FIELD_REQUIRED', `Add the required field "${key}".`);
     }
     for (const key of Object.keys(item)) {
-      if (!expectedKeys.includes(key)) {
-        const label = key.slice(0, 100).toWellFormed();
-        report(
-          [label],
-          'SUBJECT_FIELD_UNEXPECTED',
-          `Remove the unexpected field ${JSON.stringify(label)}.`,
-        );
-      }
+      if (!expectedKeys.includes(key))
+        report([key], 'SUBJECT_FIELD_UNEXPECTED', unexpectedFieldMessage(key));
     }
 
     const row = parseSubjectValues(item, input, field === 'missingCharacters', table, report);
@@ -431,7 +444,9 @@ function extractionProof(
       report(
         ['evidence'],
         'SUBJECT_EVIDENCE_INVALID',
-        `Provide 1 to ${MAX_SUBJECT_QUOTES} quotes from this episode.`,
+        quotes.length === 0
+          ? 'Provide at least one quote from this episode.'
+          : `Keep at most ${MAX_SUBJECT_QUOTES} quotes. ${removeExcessEntries('evidence', MAX_SUBJECT_QUOTES, quotes.length)}`,
       );
     for (const [index, quote] of quotes.slice(0, MAX_SUBJECT_QUOTES).entries()) {
       const path = ['evidence', index];
@@ -467,7 +482,7 @@ function extractionProof(
       report(
         ['aliases'],
         'SUBJECT_ALIASES_INVALID',
-        `Keep at most ${MAX_SUBJECT_ALIASES} alternate names.`,
+        `Keep at most ${MAX_SUBJECT_ALIASES} alternate names. ${removeExcessEntries('aliases', MAX_SUBJECT_ALIASES, spellings.length)}`,
       );
     for (const [index, alias] of spellings.slice(0, MAX_SUBJECT_ALIASES).entries()) {
       const path = ['aliases', index];

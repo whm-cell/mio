@@ -5,6 +5,7 @@ import type { ProjectRow, EpisodeRow, WorkspaceRow } from '../../src/drama/contr
 import type { CandidateRow, SubjectRow } from '../../src/drama/subject-contracts.ts';
 import { subjectSpec } from '../../src/drama/subject-spec.ts';
 import type { ModelObservation } from '../../src/providers/contracts.ts';
+import { summarizeModelValidationIssues } from '@mio/foundation/logging';
 import {
   combineSubjectContributions,
   completeReviewedSubjects,
@@ -484,7 +485,9 @@ it('reports count errors together with invalid entries in subject collections', 
   const malformed = parse({
     attributes: {
       material: false,
-      ...Object.fromEntries(Array.from({ length: 32 }, (_, index) => ['field' + index, '铜'])),
+      ...Object.fromEntries(
+        Array.from({ length: 32 }, (_, index) => ['field' + index, index === 30 ? false : '铜']),
+      ),
     },
     episodeRefs: ['E99', false],
     evidence: ['并非连续的引文。', false, source, source, source],
@@ -493,8 +496,9 @@ it('reports count errors together with invalid entries in subject collections', 
   expect(malformed.ok).toBe(false);
   if (malformed.ok) throw new Error('expected collection validation to fail');
   expect(malformed.issues.map(({ path, code }) => [path.slice(2), code])).toEqual([
-    [['attributes'], 'SUBJECT_ATTRIBUTES_INVALID'],
+    [['attributes', 'field31'], 'SUBJECT_ATTRIBUTES_INVALID'],
     [['attributes', 'material'], 'SUBJECT_ATTRIBUTES_INVALID'],
+    [['attributes', 'field30'], 'SUBJECT_ATTRIBUTES_INVALID'],
     [['episodeRefs'], 'SUBJECT_EPISODE_REFS_INVALID'],
     [['episodeRefs', 0], 'UNKNOWN_REF_CODE'],
     [['episodeRefs', 1], 'SUBJECT_EPISODE_REF_INVALID'],
@@ -505,6 +509,9 @@ it('reports count errors together with invalid entries in subject collections', 
     [['aliases', 0], 'SUBJECT_ALIAS_INVALID'],
     [['aliases', 1], 'SUBJECT_ALIAS_EVIDENCE_MISSING'],
   ]);
+  expect(malformed.issues[0]?.message).toContain('Remove excess keys beginning with this key');
+  expect(malformed.issues[6]?.message).toContain('Remove the excess entry at evidence[4]');
+  expect(malformed.issues[9]?.message).toContain('Remove the excess entry at aliases[8]');
   expect(parse({ attributes: [], episodeRefs: '', evidence: {}, aliases: true })).toMatchObject({
     ok: false,
     issues: ['attributes', 'episodeRefs', 'evidence', 'aliases'].map((field) => ({
@@ -531,6 +538,20 @@ it('reports count errors together with invalid entries in subject collections', 
     ok: false,
     issues: [{ path: ['subjects', 0, 'episodeRefs', 21], code: 'UNKNOWN_REF_CODE' }],
   });
+  expect(
+    spec.parseAndValidate(
+      JSON.stringify({
+        subjects: [{ ...row, episodeRefs: [...episodeRefs, 'BROKEN', 'E22'] }],
+      }),
+      { ...input, episodes },
+    ),
+  ).toMatchObject({
+    ok: false,
+    issues: [
+      { path: ['subjects', 0, 'episodeRefs'], code: 'SUBJECT_EPISODE_REFS_INVALID' },
+      { path: ['subjects', 0, 'episodeRefs', 21], code: 'UNKNOWN_REF_CODE' },
+    ],
+  });
 });
 
 it('reports invalid subject rows alongside the root count and limits diagnostics to 20', () => {
@@ -546,15 +567,21 @@ it('reports invalid subject rows alongside the root count and limits diagnostics
   expect(
     spec.parseAndValidate(
       JSON.stringify({
-        subjects: [{ ...subjects[0], displayPrompt: 1 }, ...subjects.slice(1), null],
+        subjects: [...subjects.slice(0, 53), { ...subjects[53], displayPrompt: 1 }, null, null],
       }),
       input,
     ),
   ).toMatchObject({
     ok: false,
     issues: [
-      { path: ['subjects'], code: 'SUBJECT_OUTPUT_INVALID' },
-      { path: ['subjects', 0, 'displayPrompt'], code: 'SUBJECT_FIELD_INVALID' },
+      {
+        path: ['subjects'],
+        code: 'SUBJECT_OUTPUT_INVALID',
+        message: expect.stringContaining(
+          'Remove the excess entries from subjects[54] through subjects[55]',
+        ),
+      },
+      { path: ['subjects', 53, 'displayPrompt'], code: 'SUBJECT_FIELD_INVALID' },
     ],
   });
   const capped = spec.parseAndValidate(JSON.stringify({ subjects: Array(55).fill(null) }), input);
@@ -582,11 +609,66 @@ it('reports invalid subject rows alongside the root count and limits diagnostics
   ).toMatchObject({
     ok: false,
     issues: [
-      { path: ['subjects'], code: 'SUBJECT_OUTPUT_INVALID' },
+      {
+        path: ['subjects'],
+        code: 'SUBJECT_OUTPUT_INVALID',
+        message: expect.stringContaining('Remove the excess entry at subjects[1]'),
+      },
       { path: ['subjects', 0, 'displayPrompt'], code: 'SUBJECT_FIELD_INVALID' },
       { path: ['subjects', 1], code: 'SUBJECT_ITEM_INVALID' },
     ],
   });
+});
+
+it('keeps complete paths for different long keys in repair and masks them in public diagnostics', () => {
+  const input = {
+    text: '',
+    context: '',
+    styleProfile: '水墨',
+    episodes: [{ id: randomUUID(), label: '第一集' }],
+    subject: null,
+  };
+  const validAttribute = 'a'.repeat(200);
+  const extraPrefix = 'b'.repeat(120);
+  const attributes = [validAttribute + 'z', validAttribute + 'y'];
+  const outer = [extraPrefix + 'outer1', extraPrefix + 'outer2'];
+  const inner = [extraPrefix + 'inner1', extraPrefix + 'inner2'];
+  const raw = JSON.stringify({
+    subjects: [
+      {
+        ...extracted(),
+        attributes: { [validAttribute]: '铜', [attributes[0]!]: '黑', [attributes[1]!]: '白' },
+        [inner[0]!]: 1,
+        [inner[1]!]: 2,
+      },
+    ],
+    [outer[0]!]: 3,
+    [outer[1]!]: 4,
+  });
+  const spec = subjectSpec('subject_extract');
+  const result = spec.parseAndValidate(raw, input);
+  expect(result.ok).toBe(false);
+  if (result.ok) throw new Error('expected distinct invalid keys');
+  expect(result.issues.map(({ path }) => path)).toEqual([
+    ...outer.map((key) => [key]),
+    ...inner.map((key) => ['subjects', 0, key]),
+    ...attributes.map((key) => ['subjects', 0, 'attributes', key]),
+  ]);
+  for (const { code, message } of result.issues) {
+    expect(message).not.toContain(extraPrefix);
+    expect(message).not.toContain(validAttribute);
+    if (code === 'SUBJECT_FIELD_UNEXPECTED')
+      expect(message).toContain('See the full key in the path.');
+  }
+  expect(spec.repair!(input, raw, result.issues).prompt).toContain(JSON.stringify(result.issues));
+  expect(summarizeModelValidationIssues(result.issues).map(({ path }) => path)).toEqual([
+    ['*'],
+    ['*'],
+    ['subjects', 0, '*'],
+    ['subjects', 0, '*'],
+    ['subjects', 0, 'attributes', '*'],
+    ['subjects', 0, 'attributes', '*'],
+  ]);
 });
 
 it('reports all distinct forbidden prop terms and the combined image budget in the same repair', () => {
@@ -680,6 +762,7 @@ it.each(['openai-chat', 'anthropic-messages'] as const)(
         expect.objectContaining({
           path: ['subjects', 0, keySecret],
           code: 'SUBJECT_FIELD_UNEXPECTED',
+          message: expect.stringContaining(JSON.stringify(keySecret)),
         }),
         expect.objectContaining({
           path: ['subjects', 0, 'description'],

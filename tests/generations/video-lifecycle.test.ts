@@ -1098,9 +1098,15 @@ describe('durable video execution', () => {
 it.each(['rotated', 'disabled', 'asset-changed', 'unchanged', 'legacy', 'legacy-invalid'] as const)(
   'checks the current admission after resolving the frozen input when %s',
   async (scenario) => {
-    const f = await fixture(scenario.startsWith('legacy') ? 'legacy' : 'frozen');
-    const headStarted = Promise.withResolvers<void>();
-    const headRelease = Promise.withResolvers<void>();
+    const legacy = scenario.startsWith('legacy');
+    const f = await fixture(legacy ? 'legacy' : 'frozen');
+    if (legacy)
+      await f.pool.query('UPDATE mio_assets SET staging_key=$2 WHERE id=$1', [
+        f.asset.assetId,
+        'mio/staging/' + f.asset.assetId,
+      ]);
+    const readStarted = Promise.withResolvers<void>();
+    const readRelease = Promise.withResolvers<void>();
     const prefix = Buffer.alloc(255);
     // The historical ready PNG record may refer to actual WAVE data.
     Buffer.from(
@@ -1115,15 +1121,14 @@ it.each(['rotated', 'disabled', 'asset-changed', 'unchanged', 'legacy', 'legacy-
       copy: vi.fn(),
       delete: vi.fn(),
       materialUrl: vi.fn(() => 'https://cos.fixture/first-frame'),
-      readPrefix: vi.fn(async () => prefix),
-      head: vi.fn(async () => {
-        headStarted.resolve();
-        await headRelease.promise;
-        return {
-          size: 256,
-          etag: scenario === 'asset-changed' ? 'changed-etag' : f.asset.etag,
-        };
+      readPrefix: vi.fn(async () => {
+        readStarted.resolve();
+        await readRelease.promise;
+        if (scenario === 'asset-changed')
+          throw Object.assign(new Error('frozen object changed'), { statusCode: 412 });
+        return prefix;
       }),
+      head: vi.fn(async () => ({ size: 256, etag: f.asset.etag })),
     };
     const inputs = createVideoInputResolver(new AssetStore(f.pool), objects);
     const run = f.runner({
@@ -1134,7 +1139,12 @@ it.each(['rotated', 'disabled', 'asset-changed', 'unchanged', 'legacy', 'legacy-
     const accepted = scenario === 'unchanged' || scenario === 'legacy';
     const pending = accepted ? Promise.all([run(row), run(row)]) : run(row);
     try {
-      await headStarted.promise;
+      await Promise.race([
+        readStarted.promise,
+        pending.then(() => {
+          throw new Error('video settled before the conditional input read');
+        }),
+      ]);
       expect(f.provider.snapshotVideo).not.toHaveBeenCalled();
       expect(f.provider.openImageSnapshot).not.toHaveBeenCalled();
       expect(f.protocol.submit).not.toHaveBeenCalled();
@@ -1147,19 +1157,22 @@ it.each(['rotated', 'disabled', 'asset-changed', 'unchanged', 'legacy', 'legacy-
       if (scenario === 'disabled')
         f.provider.snapshotVideo.mockRejectedValueOnce(new Error('MODEL_DISABLED'));
     } finally {
-      headRelease.resolve();
+      readRelease.resolve();
       await pending;
     }
-    expect(objects.head).toHaveBeenCalledWith(f.asset.key, expect.any(AbortSignal));
-    if (scenario === 'asset-changed') expect(objects.readPrefix).not.toHaveBeenCalled();
-    else
-      expect(objects.readPrefix).toHaveBeenCalledWith(
-        f.asset.key,
-        f.asset.etag,
-        256,
-        1024,
-        expect.any(AbortSignal),
+    if (legacy) {
+      expect(objects.head).toHaveBeenCalledWith(f.asset.key, expect.any(AbortSignal));
+      expect(vi.mocked(objects.head).mock.invocationCallOrder[0]).toBeLessThan(
+        vi.mocked(objects.readPrefix!).mock.invocationCallOrder[0]!,
       );
+    } else expect(objects.head).not.toHaveBeenCalled();
+    expect(objects.readPrefix).toHaveBeenCalledWith(
+      f.asset.key,
+      f.asset.etag,
+      256,
+      1024,
+      expect.any(AbortSignal),
+    );
     if (scenario === 'asset-changed' || scenario === 'legacy-invalid') {
       expect(f.provider.snapshotVideo).not.toHaveBeenCalled();
       expect(objects.materialUrl).not.toHaveBeenCalled();

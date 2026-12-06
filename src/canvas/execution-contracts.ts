@@ -179,6 +179,7 @@ export interface ExecutionRow {
   readonly downstream_id: string | null;
   readonly can_recover: boolean;
   readonly current_can_recover?: boolean;
+  readonly recovery_until: Date | null;
   readonly recovery_checkpoint:
     ImageRecoveryCheckpoint | { readonly nativeRevision: string } | null;
   readonly error_code: string | null;

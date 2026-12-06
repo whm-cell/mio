@@ -145,6 +145,20 @@ async function fixture(modelId = 'audio-job-' + randomUUID()) {
       });
     },
   );
+  const putAudio = vi.fn<NonNullable<AssetObjectStore['putAudio']>>(
+    async (key, bytes, format, sha256) => {
+      if (failUpload) throw new Error('COS_OFFLINE');
+      const item = { bytes: Buffer.from(bytes), etag: 'etag-' + randomUUID(), sha256 };
+      objects.set(key, item);
+      return {
+        key,
+        sizeBytes: bytes.length,
+        sha256,
+        etag: item.etag,
+        contentType: 'audio/' + format,
+      };
+    },
+  );
   const storage: AssetObjectStore = {
     uploadUrl: () => '',
     downloadUrl: () => '',
@@ -158,18 +172,7 @@ async function fixture(modelId = 'audio-job-' + randomUUID()) {
       expect(item.bytes.length).toBe(size);
       return item.bytes;
     },
-    putAudio: async (key, bytes, format, sha256) => {
-      if (failUpload) throw new Error('COS_OFFLINE');
-      const item = { bytes: Buffer.from(bytes), etag: 'etag-' + randomUUID(), sha256 };
-      objects.set(key, item);
-      return {
-        key,
-        sizeBytes: bytes.length,
-        sha256,
-        etag: item.etag,
-        contentType: 'audio/' + format,
-      };
-    },
+    putAudio,
   };
   const submit = vi.fn<typeof submitAudio>(async () => ({ bytes: output }));
   const download = vi.fn<typeof downloadAudio>(async () => output);
@@ -259,6 +262,7 @@ async function fixture(modelId = 'audio-job-' + randomUUID()) {
     modelId,
     head,
     headObject,
+    putAudio,
     readSampleBytes: (key: string) => objects.get(key)!.bytes,
     ensureAudioPrivate,
     submit,
@@ -457,12 +461,34 @@ it('submits the chosen voice upstream ID and keeps the record snapshot immutable
   const { job } = await f.jobs.create(f.actor, { ...f.body, voiceRef });
   const ready = await f.settled(job.jobId, 'ready');
   expect(f.submit).toHaveBeenCalledTimes(1);
+  expect(f.head).not.toHaveBeenCalled();
+  expect(f.putAudio).toHaveBeenCalledOnce();
+  expect(f.ensureAudioPrivate).not.toHaveBeenCalled();
   expect(f.submit.mock.calls[0]?.[2]).toMatchObject({ upstreamVoiceId: 'fixture-voice-b' });
   await pool.query('UPDATE mio_provider_voices SET name=$2 WHERE id=$1', [voiceRef, '改名']);
   expect(await f.jobs.record(f.actor, ready.recordId!)).toMatchObject({
     voiceRef,
     voiceSnapshot: { name: '音色 B' },
   });
+});
+it('verifies the exact object and its ACL on a fresh audio write collision', async () => {
+  const f = await fixture();
+  const put = f.putAudio.getMockImplementation()!;
+  f.putAudio.mockImplementationOnce(async (...args) => {
+    await put(...args);
+    throw Object.assign(new Error('fixture collision'), { statusCode: 409 });
+  });
+  const { job } = await f.jobs.create(f.actor, f.body);
+  await f.settled(job.jobId, 'ready');
+  const [key] = f.putAudio.mock.calls[0]!;
+  expect(f.putAudio).toHaveBeenCalledOnce();
+  expect(f.head).toHaveBeenCalledExactlyOnceWith(key);
+  expect(f.ensureAudioPrivate).toHaveBeenCalledExactlyOnceWith(
+    key,
+    expect.objectContaining({ etag: expect.any(String), sizeBytes: f.output.length }),
+    expect.any(AbortSignal),
+  );
+  expect(f.submit).toHaveBeenCalledOnce();
 });
 it('recovers upload and publication failure using the saved output without another supplier call', async () => {
   const f = await fixture();
@@ -490,6 +516,11 @@ it('recovers upload and publication failure using the saved output without anoth
   await f.jobs.recover(f.actor, job.jobId);
   await f.settled(job.jobId, 'ready');
   expect(f.submit).toHaveBeenCalledTimes(1);
+  expect(f.head.mock.calls.map(([key]) => key)).toEqual([
+    registered.key,
+    registered.key,
+    registered.key,
+  ]);
   expect(f.ensureAudioPrivate).toHaveBeenCalledWith(
     registered.key,
     expect.objectContaining({
@@ -574,12 +605,16 @@ it.each(['inspection', 'download', 'object identity'])(
     else if (failure === 'download') {
       f.submit.mockResolvedValueOnce({ url: 'https://audio-fixture.invalid/output.wav' });
       f.download.mockResolvedValueOnce(new Uint8Array());
-    } else
+    } else {
+      f.putAudio.mockRejectedValueOnce(
+        Object.assign(new Error('fixture collision'), { statusCode: 409 }),
+      );
       f.head.mockResolvedValueOnce({
         size: f.output.length,
         etag: 'other-etag',
         sha256: '0'.repeat(64),
       });
+    }
     const { job } = await f.jobs.create(f.actor, f.body);
     const failed = await f.settled(job.jobId, 'failed');
     expect(failed).toMatchObject({

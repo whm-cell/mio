@@ -203,7 +203,10 @@ it('stops waiting for a hung SDK HEAD and detaches the abort listener', async ()
 });
 
 it('passes conditional copy and non-overwrite headers to the official SDK', async () => {
-  const copy = vi.spyOn(COS.prototype, 'request').mockResolvedValue({});
+  const copy = vi.spyOn(COS.prototype, 'request').mockResolvedValue({
+    statusCode: 200,
+    CopyObjectResult: { ETag: '"copied"' },
+  });
   try {
     const storage = createCosStorage(copyFixture);
     const signal = AbortSignal.timeout(3000);
@@ -231,7 +234,7 @@ it('passes conditional copy and non-overwrite headers to the official SDK', asyn
   }
 });
 
-it.each(['acknowledged', 'xml-error', 'connection-reset'] as const)(
+it.each(['acknowledged', 'xml-error', 'invalid-etag', 'http-201', 'connection-reset'] as const)(
   'sends one conditional video copy at the SDK transport on %s',
   async (outcome) => {
     const size = 41;
@@ -270,7 +273,9 @@ it.each(['acknowledged', 'xml-error', 'connection-reset'] as const)(
           request.socket.destroy();
           return;
         }
-        response.end('<CopyObjectResult><ETag>&quot;raw&quot;</ETag></CopyObjectResult>');
+        if (outcome === 'http-201') response.writeHead(201);
+        const returnedEtag = outcome === 'invalid-etag' ? 'invalid tag' : '&quot;raw&quot;';
+        response.end(`<CopyObjectResult><ETag>${returnedEtag}</ETag></CopyObjectResult>`);
       });
     });
     server.listen(0, '127.0.0.1');
@@ -286,7 +291,7 @@ it.each(['acknowledged', 'xml-error', 'connection-reset'] as const)(
         signal: AbortSignal.timeout(5000),
       });
       if (outcome === 'acknowledged') await expect(result).resolves.toEqual({ etag: '"raw"' });
-      else if (outcome === 'xml-error')
+      else if (outcome !== 'connection-reset')
         await expect(result).rejects.toThrow('COS_VIDEO_COPY_ACK_INVALID');
       else await expect(result).rejects.toMatchObject({ code: 'ECONNRESET' });
       if (outcome !== 'xml-error') {
@@ -663,6 +668,7 @@ it('validates a conditional prefix on the actual SDK wire and distinguishes iden
     'wrong-start': { status: 206, headers: { ...good, 'content-range': 'bytes 1-8/1000000' } },
     'wrong-end': { status: 206, headers: { ...good, 'content-range': 'bytes 0-6/1000000' } },
     'wrong-total': { status: 206, headers: { ...good, 'content-range': 'bytes 0-7/1000001' } },
+    shrunk: { status: 206, headers: { ...good, 'content-range': 'bytes 0-4/5' }, body: '12345' },
     'missing-range': { status: 206, headers: { etag: tag } },
     'malformed-range': { status: 206, headers: { ...good, 'content-range': 'bytes 0-7/*' } },
     'wrong-etag': { status: 206, headers: { ...good, etag: '"other"' } },
@@ -697,7 +703,7 @@ it('validates a conditional prefix on the actual SDK wire and distinguishes iden
     await expect(read('small-object', 5)).resolves.toEqual(Buffer.from('1234'));
     for (const key of ['wrong-start', 'wrong-end', 'missing-range', 'malformed-range'] as const)
       await expect(read(key)).rejects.toThrow('ASSET_RANGE_RESPONSE');
-    for (const key of ['wrong-total', 'wrong-etag', 'wrong-length'] as const)
+    for (const key of ['wrong-total', 'shrunk', 'wrong-etag', 'wrong-length'] as const)
       await expect(read(key)).rejects.toMatchObject({ status: 409, code: 'ASSET_SOURCE_CHANGED' });
     for (const key of ['short', 'overlong'] as const)
       await expect(read(key)).rejects.toMatchObject({ status: 409, code: 'ASSET_SIZE_MISMATCH' });
@@ -775,7 +781,7 @@ it('streams video staging with MD5, private access and non-overwrite metadata', 
   const received: Buffer[] = [];
   const put = vi.spyOn(COS.prototype, 'putObject').mockImplementation(async (parameters) => {
     for await (const part of parameters.Body as Readable) received.push(Buffer.from(part));
-    return { ETag: '"video-etag"', Location: '' };
+    return { statusCode: 200, ETag: '"video-etag"', Location: '' };
   });
   const storage = createCosStorage({
     databaseURL: 'postgresql://example.invalid/media',
@@ -817,6 +823,22 @@ it('streams video staging with MD5, private access and non-overwrite metadata', 
       storage.putVideo!(key, Readable.from(bytes), bytes.length, sha256, md5, AbortSignal.abort()),
     ).rejects.toThrow();
     expect(put).toHaveBeenCalledTimes(1);
+    for (const acknowledgement of [
+      { statusCode: 201, ETag: '"video-etag"' },
+      { statusCode: 200, ETag: 'bad tag' },
+    ]) {
+      put.mockResolvedValueOnce({ ...acknowledgement, Location: '' });
+      await expect(
+        storage.putVideo!(
+          key,
+          Readable.from(bytes),
+          bytes.length,
+          sha256,
+          md5,
+          AbortSignal.timeout(5000),
+        ),
+      ).rejects.toThrow('VIDEO_OUTPUT_MISMATCH');
+    }
   } finally {
     put.mockRestore();
   }
@@ -985,7 +1007,10 @@ it('signs private non-overwrite direct PUT headers for all uploads and applies p
   const put = vi
     .spyOn(COS.prototype, 'putObject')
     .mockResolvedValue({ statusCode: 200, ETag: '"audio"', Location: '' });
-  const copy = vi.spyOn(COS.prototype, 'request').mockResolvedValue({});
+  const copy = vi.spyOn(COS.prototype, 'request').mockResolvedValue({
+    statusCode: 200,
+    CopyObjectResult: { ETag: '"copied"' },
+  });
   const signal = AbortSignal.timeout(3000);
   try {
     const directUrl = new URL(storage.uploadUrl('mio/raw/known/attempt', bytes.length));

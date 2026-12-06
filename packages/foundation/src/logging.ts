@@ -176,7 +176,10 @@ export interface LogContext {
   downloadMs?: number;
   downloadTtfbMs?: number;
   downloadBodyMs?: number;
+  outputIndex?: number;
   cosPutMs?: number;
+  probeMs?: number;
+  cosCopyMs?: number;
   totalBytes?: number;
 }
 export type LogSink = (line: string, level: LogLevel) => void | Promise<void>;
@@ -250,7 +253,10 @@ function safeContext(context: LogContext, event?: string, component?: string): L
     'downloadMs',
     'downloadTtfbMs',
     'downloadBodyMs',
+    'outputIndex',
     'cosPutMs',
+    'probeMs',
+    'cosCopyMs',
     'totalBytes',
   ] as const) {
     const value = context[key];

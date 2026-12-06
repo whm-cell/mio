@@ -22,10 +22,10 @@ function prefixResponseError(
 ): Error | undefined {
   const range = headers['content-range']?.match(/^bytes 0-(\d+)\/(\d+)$/i);
   const total = Number(range?.[2]);
-  if (Number(range?.[1]) !== length - 1 || !Number.isSafeInteger(total) || total < length)
-    return new Error('ASSET_RANGE_RESPONSE');
+  if (!Number.isSafeInteger(total)) return new Error('ASSET_RANGE_RESPONSE');
+  if (total !== objectSize) return new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+  if (Number(range?.[1]) !== length - 1 || total < length) return new Error('ASSET_RANGE_RESPONSE');
   if (
-    total !== objectSize ||
     (headers['content-length'] !== undefined && headers['content-length'] !== String(length)) ||
     (headers.etag !== undefined && headers.etag !== etag)
   )
@@ -432,7 +432,8 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
           }),
         );
         signal.throwIfAborted();
-        if (!uploaded.ETag) throw new Error('VIDEO_OUTPUT_MISMATCH');
+        if (uploaded.statusCode !== HTTP_STATUS.OK || !validObjectETag(uploaded.ETag))
+          throw new Error('VIDEO_OUTPUT_MISMATCH');
         return { key: Key, sizeBytes, sha256, etag: uploaded.ETag, contentType: 'video/mp4' };
       } finally {
         signal.removeEventListener('abort', abort);
@@ -460,14 +461,12 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
       );
       signal.throwIfAborted();
       // COS can return HTTP 200 with an XML Error instead of CopyObjectResult.
-      if (sha256 === undefined) {
-        if (copied.Error) throw new Error('COS_COPY_ACK_INVALID');
-        return;
-      }
       const copiedEtag: unknown = copied.CopyObjectResult?.ETag;
-      if (copied.Error || typeof copiedEtag !== 'string' || !copiedEtag)
-        throw new Error('COS_VIDEO_COPY_ACK_INVALID');
-      return { etag: copiedEtag };
+      if (copied.statusCode !== HTTP_STATUS.OK || copied.Error || !validObjectETag(copiedEtag))
+        throw new Error(
+          sha256 === undefined ? 'COS_COPY_ACK_INVALID' : 'COS_VIDEO_COPY_ACK_INVALID',
+        );
+      if (sha256 !== undefined) return { etag: copiedEtag };
     },
     async delete(Key, signal) {
       try {

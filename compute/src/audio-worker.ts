@@ -31,6 +31,7 @@ function failureCode(error: unknown, signal: AbortSignal): AudioInspectFailure {
   if (
     failure?.statusCode === 412 ||
     failure?.statusCode === 404 ||
+    failure?.message === 'INPUT_CHANGED' ||
     failure?.message === 'INPUT_SIZE_MISMATCH' ||
     failure?.message === 'INPUT_TOO_LARGE'
   )
@@ -39,7 +40,7 @@ function failureCode(error: unknown, signal: AbortSignal): AudioInspectFailure {
 }
 
 export class AudioWorker {
-  private readonly store: Pick<ObjectStore, 'download' | 'head'>;
+  private readonly store: Pick<ObjectStore, 'downloadAudio'>;
   private readonly broker: Pick<Broker, 'publishAudio'>;
   private readonly directory: string;
   private readonly scratch: string;
@@ -47,7 +48,7 @@ export class AudioWorker {
   private readonly slots: ResourceSlots;
 
   constructor(
-    store: Pick<ObjectStore, 'download' | 'head'>,
+    store: Pick<ObjectStore, 'downloadAudio'>,
     broker: Pick<Broker, 'publishAudio'>,
     directory: string,
     scratch: string,
@@ -73,18 +74,15 @@ export class AudioWorker {
     try {
       removeFiles(this.scratch, inspectionId);
       requireSpace(this.directory, input.sizeBytes);
-      const head = await this.store.head(input.key, signal);
-      if (
-        !head ||
-        head.etag !== input.etag ||
-        head.sizeBytes !== input.sizeBytes ||
-        (input.sha256 !== undefined && head.sha256 !== null && head.sha256 !== input.sha256)
-      )
-        throw new MediaError('INPUT_CHANGED');
       this.slots.phase(executionId, 'downloading');
-      await this.store.download({ input, attemptId: inspectionId }, this.scratch, signal);
+      const objectSha256 = await this.store.downloadAudio(
+        input,
+        this.scratch,
+        inspectionId,
+        signal,
+      );
       this.slots.phase(executionId, 'processing');
-      return await inspectAudio(this.scratch, local, head.sha256, signal);
+      return await inspectAudio(this.scratch, local, objectSha256, signal);
     } finally {
       removeFiles(this.scratch, inspectionId);
     }

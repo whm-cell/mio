@@ -255,9 +255,9 @@ HappyHorse `reference_subjects` 提交时先按 `subjects` 及每个主体的 `i
 
 `parameters.references` 允许按原顺序混用资产引用（`{assetId,mediaType?,role?}`）与仅含单字段的认证引用 `{materialId}`。两类标识均为 UUID v4，同一槽位只能选一种。服务端先解析本人 active 素材的真实类型并核验当前上游状态。图片要求 `certifiedImages`，视频要求 `certifiedVideos`。各类型与普通引用共用 `maxImages`、`maxVideos` 和 `maxInputs`。模式未开放认证引用时先返回 400 VIDEO_MATERIAL_MODE_UNSUPPORTED。已开放至少一种认证引用的模式下，总槽数超出 `maxInputs` 的认证引用请求在上游查询前返回 400 VIDEO_INPUT_INVALID。直接入口在视频任务事务内冻结并附着素材引用。画布业务从类型匹配的绑定节点投影认证槽位，受理时冻结引用，原生视频任务接管。Seedance 载荷的认证视频槽为 `{type:"video_url",video_url:{url:"asset://<upstreamAssetId>"},role:"reference_video"}`。历史命令 `certifiedImages` 的槽位缺少 `mediaType` 时按图片编码。素材不存在或非本人为 `404 MATERIAL_NOT_FOUND`，模式不支持为 `400 VIDEO_MATERIAL_MODE_UNSUPPORTED`，素材失效为 `409 MATERIAL_NOT_ACTIVE`，无法确认上游状态为 `503 MATERIAL_VERIFICATION_UNAVAILABLE`。同一请求键和参数已被并发请求受理时，返回原任务。有效参数保留本地 `materialId` 与原槽位，`inputSnapshot` 保留普通资产参考（含 `reference_audio`）；两处均无上游素材标识。
 
-首次准入核对归属、ready 状态、MIME 和实际长度。MIME 不区分大小写。服务对每个不同的对象使用 HEAD 返回的 ETag 发出条件范围 GET，流式读取至多 1 KiB 的开头字节。读取须返回 206，范围须与请求相符，总长度须与 HEAD 和资产登记相同。实际收到的字节数须与范围相符，响应携带 ETag 时须与条件值相同。服务按声明 MIME 比对文件签名或容器标识。例如声明为 PNG 的资产须含 PNG 签名，MP4 和 MOV 分别核对文件品牌。确认共享容器的具体音轨、视频轨及可播放性仍需完整媒体探测。
+首次准入核对归属、ready 状态、MIME 和实际长度。MIME 不区分大小写。对有原件 ETag 且登记长度至少为 2 字节的资产，服务直接用登记的 ETag 发出一次带 `If-Match` 的范围 GET，流式读取至多 1 KiB 的开头字节。没有原件 ETag 的旧资产先通过 HEAD 核对长度及取得 ETag。登记长度为 1 字节的对象通过 HEAD 核对身份后返回 `VIDEO_INPUT_INVALID`。范围读取须返回 206，总长度须与资产登记相同，范围和实际收到的字节数须与请求相符，响应携带 ETag 时须与条件值相同。服务按声明 MIME 比对文件签名或容器标识。声明为 PNG 的资产须含 PNG 签名，MP4 和 MOV 分别核对文件品牌。确认共享容器的具体音轨、视频轨及可播放性仍需完整媒体探测。
 
-准入后内部冻结实际原件键和 ETag。生成 POST 前按同一份对象身份重新执行上述验证，全部验证通过才签发私有地址。请求中的引用顺序保留。缺少对象快照的旧任务同样校验本人当前 ready 资产的实际对象字节。准入阶段，对象身份或长度变化返回 `VIDEO_INPUT_CHANGED`。忽略范围、范围响应格式不符或 COS 读失败返回 `VIDEO_UNAVAILABLE`。MIME 或字节签名不匹配返回 `VIDEO_INPUT_INVALID`。
+准入后内部冻结实际原件键和 ETag。准入和出站复核均按引用顺序完成整批可由登记记录核对的检查，通过后才访问 COS。生成 POST 前用冻结 ETag 按上述方式复核对象及字节签名。全部验证通过才签发私有地址。多个不同原件同时核验，最多并发 4 个。重复引用复用同一次核验，签发及报错保留原引用顺序。缺少对象快照的旧任务同样核验本人当前 ready 资产的实际对象字节。准入阶段，对象身份或长度变化返回 `VIDEO_INPUT_CHANGED`，包括范围响应表明对象已缩容。忽略范围、范围响应格式不符或 COS 读取失败返回 `VIDEO_UNAVAILABLE`。MIME 或字节签名不匹配返回 `VIDEO_INPUT_INVALID`。
 
 支持水印的路由在省略 `watermark` 时冻结本人供应商的默认值。发送原生声音默认值的 Kling 型号在省略 `generateAudio` 时冻结启用值，路由声明决定是否允许调用方显式设置。未提供本地声音默认值的驱动保留字段的省略语义。重放按原输入查找已受理任务，沿用该任务的有效参数。
 
@@ -273,7 +273,7 @@ HappyHorse `reference_subjects` 提交时先按 `subjects` 及每个主体的 `i
 
 回包任务身份冲突或所需身份无效时进入 `unknown`，错误码为 `VIDEO_QUERY_IDENTITY_INVALID`。Kling 或 HappyHorse 回包中的任务身份相符且返回非空的未识别状态时，任务进入 `unknown`，错误码为 `VIDEO_QUERY_STATUS_UNKNOWN`。身份已通过核验且所需状态字段缺失或无效时为 `failed`，错误码为 `VIDEO_RESPONSE_INVALID`。上游明确失败或取消时为 `failed`，错误码为 `VIDEO_UPSTREAM_FAILED`。
 
-有可用结果时，按供应商原始数组索引 (0–15) 持久化结果地址。混合数组的无效项保留原索引并记录 `VIDEO_RESULT_INVALID`。结果结构无效、数组为空或超限、没有任何有效地址时，维持 `failed` 和 `VIDEO_RESPONSE_INVALID`。地址持久化后，A 将视频流式下载到恢复目录，以 Content-MD5 上传私有 staging。单输出最多 512 MiB。B 按实际 staging ETag 核验字节并确认容器是 MP4、含可解码的真实视频帧及有效尾段，同时返回尺寸、时长与声音信息。封面图不能充当视频流。MOV、3GP、容器或数据包不可完整读取以及首帧或尾段解码失败的结果无法通过。A 只接受 B 返回的 `container: 'mp4'` 验证结果，按绑定的 ETag 条件复制同一对象到不可覆盖的私有 raw 键，核对长度、SHA-256 元数据、MIME 和已知复制 ETag。登记的资产以 `.mp4` 命名，类型为 `video/mp4`。
+有可用结果时，按供应商原始数组索引 (0–15) 持久化结果地址。混合数组的无效项保留原索引并记录 `VIDEO_RESULT_INVALID`。结果结构无效、数组为空或超限、没有任何有效地址时，维持 `failed` 和 `VIDEO_RESPONSE_INVALID`。地址持久化后，A 将视频流式下载到恢复目录，以 Content-MD5 上传不可覆盖的私有 staging。单输出最多 512 MiB。B 使用实得 staging ETag 进行条件 GET，先核对响应状态、长度、ETag 和已有 SHA-256 元数据，再校验完整字节与 SHA-256。B 确认容器是 MP4、含可解码的真实视频帧及有效尾段，同时返回尺寸、时长与声音信息。封面图不能充当视频流。MOV、3GP、容器或数据包不可完整读取以及首帧或尾段解码失败的结果无法通过。A 只接受 B 返回的 `container: 'mp4'` 验证结果，按绑定的 ETag 条件复制同一对象到不可覆盖的私有 raw 键。新上传和新复制以 HTTP 200 和有效 ETag 确认。遇到键冲突、恢复已有回执或从 raw 恢复 staging 时，仍通过 HEAD 核对已有对象的长度、SHA-256 元数据、MIME 和已知 ETag。登记的资产以 `.mp4` 命名，类型为 `video/mp4`。
 
 A 对同一实际恢复根目录内的并行下载合并计算预留。每次按最多 512 MiB 准入，扣除活动下载已写入且已分配的字节后，仍须留出至少 64 MiB 可用磁盘空间。下载或发布失败时仅清理本次独占创建的随机临时文件，保留规范媒体文件、回执和其他临时路径。
 

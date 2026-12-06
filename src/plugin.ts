@@ -121,6 +121,7 @@ import {
 import { readOneLinkSsoConfig } from './integrations/onelink/sso.ts';
 import { readGenerationConfig } from './generations/config.ts';
 import { createGenerationStore } from './generations/image/store.ts';
+import { createPublicHttpsDownloader } from './integrations/onelink/public-https.ts';
 import { createGenerationService } from './generations/image/service.ts';
 import type { GenerationService } from './generations/image/service.ts';
 import { createGenerationHandler } from './generations/image/http.ts';
@@ -358,6 +359,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     let canvasDerivatives: ReturnType<typeof startCanvasDerivatives> | undefined;
     let canvasExecutions: ReturnType<typeof startCanvasExecutions> | undefined;
     let canvasMediaExecutions: ReturnType<typeof startCanvasMediaExecutions> | undefined;
+    const wakeCanvasMedia = async (id: string) => canvasMediaExecutions?.wakeDownstream(id);
     let canvasMedia: CanvasMediaPorts = {};
     let canvasComputeMedia: CanvasMediaPorts['media'];
     let canvasTextExecutions: ReturnType<typeof startCanvasTextExecutions> | undefined;
@@ -580,7 +582,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     }
     let media: ReturnType<typeof createMediaService> | undefined;
     if (computeConfig && assetConfig && assetResources) {
-      const store = await createMediaStore(assetConfig.databaseURL);
+      const store = await createMediaStore(assetConfig.databaseURL, wakeCanvasMedia);
       try {
         const acquired = (media = createMediaService(
           store,
@@ -679,7 +681,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       }
     }
     if (providerConfig) {
-      const store = await createProviderStore(providerConfig);
+      const store = await createProviderStore(providerConfig, wakeCanvasMedia);
       let ownedProviders: ProviderService | undefined;
       let providerClosing: Promise<void> | undefined;
       // Both normal teardown and startup failure join the same drain before touching the pool.
@@ -929,17 +931,28 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       }
     }
     if (generationConfig && assetConfig && assetResources) {
-      const store = await createGenerationStore(assetConfig.databaseURL, (contextType) => {
-        if (contextType === 'drama_subject' || contextType === 'drama_shot')
-          drama?.wake('dispatch');
-      });
+      const store = await createGenerationStore(
+        assetConfig.databaseURL,
+        (contextType) => {
+          if (contextType === 'drama_subject' || contextType === 'drama_shot')
+            drama?.wake('dispatch');
+        },
+        {
+          image: async (id) => canvasExecutions?.wakeDownstream(id),
+          video: wakeCanvasMedia,
+        },
+      );
       let ownedGenerations: GenerationService | undefined;
       let videoAdmission: ReturnType<typeof createVideoGenerationService> | undefined;
       let videoExecutor: Awaited<ReturnType<typeof createVideoExecutor>> | undefined;
       let videoInputs: ReturnType<typeof createVideoInputResolver> | undefined;
+      let videoDownloader: ReturnType<typeof createPublicHttpsDownloader> | undefined;
       let videoClosing: Promise<void> | undefined;
       const closeVideo = () =>
-        (videoClosing ??= closeVideoResources(videoAdmission, videoExecutor));
+        (videoClosing ??= closeMioResources(
+          () => closeVideoResources(videoAdmission, videoExecutor),
+          () => videoDownloader?.close(),
+        ));
       try {
         const acquired =
           (generations =
@@ -956,10 +969,16 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           const { store: assetStore, objects } = assetResources;
           const probe = compute.probeVideo;
           const inputs = (videoInputs = createVideoInputResolver(assetStore, objects));
+          videoDownloader = createPublicHttpsDownloader();
           videoExecutor = await createVideoExecutor(
             videoStore,
             () => providers,
-            createVideoMaterializer(objects, generationConfig.dataDirectory, probe),
+            await createVideoMaterializer(
+              objects,
+              generationConfig.dataDirectory,
+              probe,
+              videoDownloader.download,
+            ),
             {
               protocol: createVideoProtocol,
               cleanup: createVideoCleanup(objects, generationConfig.dataDirectory),

@@ -60,21 +60,19 @@ function command(sizeBytes = 100): AudioInspectCommandV1 {
   };
 }
 
-function fixture(body: Buffer, headDigest?: string, slots?: ResourceSlots) {
+function fixture(body: Buffer, objectDigest?: string | null, slots?: ResourceSlots) {
   const sha256 = createHash('sha256').update(body).digest('hex');
-  const head = vi.fn(async () => ({
-    sizeBytes: body.length,
-    etag: '"etag"',
-    sha256: headDigest ?? sha256,
-  }));
-  const download = vi.fn(async (value, path, signal) => {
-    await drainInput(Readable.from([body]), path, value.attemptId, value.input.sizeBytes, signal);
-  });
+  const downloadAudio = vi.fn<ConstructorParameters<typeof AudioWorker>[0]['downloadAudio']>(
+    async (input, path, inspectionId, signal) => {
+      await drainInput(Readable.from([body]), path, inspectionId, input.sizeBytes, signal);
+      return objectDigest === undefined ? sha256 : objectDigest;
+    },
+  );
   const publishAudio = vi.fn<(message: AudioInspectResultV1) => Promise<void>>(async () => {});
   const scratch = prepareAudioDirectory(directory);
   const stop = new AbortController();
   const worker = new AudioWorker(
-    { head, download },
+    { downloadAudio },
     { publishAudio },
     directory,
     scratch,
@@ -82,7 +80,7 @@ function fixture(body: Buffer, headDigest?: string, slots?: ResourceSlots) {
     slots,
   );
   const req = command(body.length);
-  return { worker, req, head, download, publishAudio, sha256, scratch, stop };
+  return { worker, req, downloadAudio, publishAudio, sha256, scratch, stop };
 }
 
 it('parses exact resource identities and applies purpose-specific bounds before I/O', () => {
@@ -108,7 +106,7 @@ it('parses exact resource identities and applies purpose-specific bounds before 
 
 it('decodes the complete object and only ACKs after a confirmed result', async () => {
   const body = wave(11);
-  const { worker, req, publishAudio, sha256, scratch, download } = fixture(body);
+  const { worker, req, publishAudio, sha256, scratch, downloadAudio } = fixture(body);
   req.input.sha256 = sha256;
   const confirm = Promise.withResolvers<void>();
   publishAudio.mockReturnValueOnce(confirm.promise);
@@ -144,7 +142,12 @@ it('decodes the complete object and only ACKs after a confirmed result', async (
         inspection: { ...emitted.inspection, mimeType: 'audio/mpeg' },
       }),
     ).toThrow('AUDIO_MESSAGE_INVALID');
-    expect(download.mock.calls[0]?.[0].input).toEqual(req.input);
+    expect(downloadAudio).toHaveBeenCalledExactlyOnceWith(
+      req.input,
+      scratch,
+      expect.any(String),
+      expect.any(AbortSignal),
+    );
     expect(await readdir(scratch)).toEqual([]);
     expect(ack).not.toHaveBeenCalled();
   } finally {
@@ -187,35 +190,43 @@ it.each([
   expect(await readdir(scratch)).toEqual([]);
 });
 
-it('rejects changed object identity before downloading and leaves a failed publication unacked', async () => {
-  const { worker, req, head, download, publishAudio } = fixture(wave(11));
-  head.mockResolvedValueOnce({
-    sizeBytes: req.input.sizeBytes,
-    etag: '"changed"',
-    sha256: '0'.repeat(64),
-  });
+it('reports a changed conditional read and leaves a failed publication unacked', async () => {
+  const { worker, req, downloadAudio, publishAudio, scratch } = fixture(wave(11));
+  downloadAudio.mockRejectedValueOnce(new Error('INPUT_CHANGED'));
   publishAudio.mockRejectedValueOnce(new Error('CONFIRM_TIMEOUT'));
   const ack = vi.fn();
   await expect(worker.handle(req, ack)).rejects.toThrow('CONFIRM_TIMEOUT');
-  expect(download).not.toHaveBeenCalled();
+  expect(await readdir(scratch)).toEqual([]);
   expect(ack).not.toHaveBeenCalled();
   expect(publishAudio).toHaveBeenCalledWith(
     expect.objectContaining({ state: 'failed', errorCode: 'AUDIO_INPUT_CHANGED' }),
   );
 });
 
+it('checks the frozen audio digest from bytes when the object has no SHA metadata', async () => {
+  const { worker, req, publishAudio, scratch } = fixture(wave(11), null);
+  req.input.sha256 = 'f'.repeat(64);
+  const ack = vi.fn();
+  await worker.handle(req, ack);
+  expect(publishAudio).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ state: 'failed', errorCode: 'AUDIO_INPUT_CHANGED' }),
+  );
+  expect(ack).toHaveBeenCalledOnce();
+  expect(await readdir(scratch)).toEqual([]);
+});
+
 it('uses the process-wide probe slot through confirmation and keeps encode admission independent', async () => {
   const slots = new ResourceSlots();
   const releaseReserved = slots.acquire('probe');
   expect(releaseReserved).not.toBeNull();
-  const { worker, req, head, publishAudio } = fixture(wave(11), undefined, slots);
+  const { worker, req, downloadAudio, publishAudio } = fixture(wave(11), undefined, slots);
   const confirmed = Promise.withResolvers<void>();
   publishAudio.mockReturnValueOnce(confirmed.promise);
   const ack = vi.fn();
   const work = worker.handle(req, ack);
   try {
     await Promise.resolve();
-    expect(head).not.toHaveBeenCalled();
+    expect(downloadAudio).not.toHaveBeenCalled();
     releaseReserved!();
     await vi.waitFor(() => expect(publishAudio).toHaveBeenCalledOnce(), { timeout: 5000 });
     expect(slots.available('probe')).toBe(false);

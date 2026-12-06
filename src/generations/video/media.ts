@@ -2,8 +2,9 @@ import { createHash } from 'node:crypto';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId, isUuidV4 } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
+import { monotonicMs } from '@mio/foundation/time';
 import { constants, lstatSync, realpathSync, statfsSync } from 'node:fs';
-import { link, mkdir, open, readFile, rename, lstat, unlink } from 'node:fs/promises';
+import { link, mkdir, open, readFile, rename, lstat, rmdir, unlink } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { VideoProbeCommandV1, VideoProbeMetadataV1 } from '@mio/compute-contracts';
@@ -26,6 +27,7 @@ interface VideoDownload {
 }
 
 const activeDownloads = new Map<string, Set<VideoDownload>>();
+const creatingVideoDirectories = new Map<string, Promise<void>>();
 
 interface SavedVideo {
   jobId: string;
@@ -50,6 +52,39 @@ async function syncDirectory(directory: string) {
   } finally {
     await handle.close();
   }
+}
+
+function prepareJobDirectory(
+  videoDirectory: string,
+  directory: string,
+  canonicalDirectory: string,
+): Promise<void> {
+  const pending = creatingVideoDirectories.get(canonicalDirectory);
+  if (pending) return pending;
+  const ready = (async () => {
+    let created = false;
+    try {
+      await mkdir(directory, { mode: 0o700 });
+      created = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    if (created) {
+      try {
+        await syncDirectory(videoDirectory);
+      } catch (error) {
+        // No reader in this process can use the directory before creation has settled.
+        await rmdir(directory).catch((cleanupError: NodeJS.ErrnoException) => {
+          if (cleanupError.code !== 'ENOENT') log.error('VIDEO_DIRECTORY_CLEANUP_FAILED');
+        });
+        throw error;
+      }
+    }
+    const info = await lstat(directory);
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('VIDEO_DIRECTORY_INVALID');
+  })().finally(() => creatingVideoDirectories.delete(canonicalDirectory));
+  creatingVideoDirectories.set(canonicalDirectory, ready);
+  return ready;
 }
 
 async function publish(
@@ -175,12 +210,17 @@ async function writeDownloadedVideo(
   handle: FileHandle,
   signal: AbortSignal,
   download: typeof withPublicHttps,
+  step: ReturnType<typeof createLogger>,
 ) {
   signal.throwIfAborted();
   const hash = createHash('sha256');
   const md5 = createHash('md5');
   let sizeBytes = 0;
+  const started = monotonicMs();
+  let headersAt = started;
+  let bodyAt = started;
   await download(new URL(url), signal, async (response) => {
+    headersAt = monotonicMs();
     signal.throwIfAborted();
     if ([401, 403, 404, 410].includes(response.status)) throw new VideoResultUrlExpired();
     if (response.status !== 200 || !response.body) throw new Error('VIDEO_DOWNLOAD_FAILED');
@@ -203,9 +243,16 @@ async function writeDownloadedVideo(
     }
     if (sizeBytes < 1 || (declared !== null && sizeBytes !== Number(declared)))
       throw new Error('VIDEO_DOWNLOAD_INCOMPLETE');
+    bodyAt = monotonicMs();
   });
   signal.throwIfAborted();
   await handle.sync();
+  step.info('VIDEO_STEP', {
+    downloadMs: Math.round(monotonicMs() - started),
+    downloadTtfbMs: Math.round(headersAt - started),
+    downloadBodyMs: Math.round(bodyAt - headersAt),
+    totalBytes: sizeBytes,
+  });
   return { sizeBytes, sha256: hash.digest('hex'), contentMd5: md5.digest('base64') };
 }
 
@@ -214,6 +261,7 @@ async function downloadVideo(
   file: string,
   signal: AbortSignal,
   download: typeof withPublicHttps,
+  step: ReturnType<typeof createLogger>,
   expected?: Pick<SavedVideo, 'sizeBytes' | 'sha256'>,
 ) {
   signal.throwIfAborted();
@@ -224,7 +272,7 @@ async function downloadVideo(
   try {
     const handle = await open(temporary, 'wx', 0o600);
     pending.owned = true;
-    const actual = await writeDownloadedVideo(url, handle, signal, download).finally(() =>
+    const actual = await writeDownloadedVideo(url, handle, signal, download, step).finally(() =>
       handle.close(),
     );
     if (expected && (actual.sizeBytes !== expected.sizeBytes || actual.sha256 !== expected.sha256))
@@ -300,12 +348,16 @@ function requireVerifiedMp4(media: VideoProbeMetadataV1 | undefined) {
 }
 
 /** Keep the durable media receipt until its asset transaction has committed. */
-export function createVideoMaterializer(
+export async function createVideoMaterializer(
   objects: AssetObjectStore,
   dataDirectory: string,
   probe: VideoProbe,
   download: typeof withPublicHttps = withPublicHttps,
-): VideoMaterializer {
+): Promise<VideoMaterializer> {
+  const videoDirectory = join(dataDirectory, 'video');
+  await mkdir(videoDirectory, { recursive: true, mode: 0o700 });
+  await syncDirectory(dataDirectory);
+  const canonicalVideoDirectory = realpathSync(videoDirectory);
   const readHead = (key: string, signal: AbortSignal) =>
     waitForObjectHead(() => objects.head(key, signal), signal);
   const existingObject = (key: string, signal: AbortSignal) =>
@@ -326,8 +378,10 @@ export function createVideoMaterializer(
     etag: string,
     sha256: string,
     signal: AbortSignal,
+    step: ReturnType<typeof createLogger>,
   ) => {
     signal.throwIfAborted();
+    const started = monotonicMs();
     const copied = await objects.copy(source, target, etag, 'private', {
       contentType: VIDEO_CONTENT_TYPE,
       sha256,
@@ -335,28 +389,24 @@ export function createVideoMaterializer(
     });
     signal.throwIfAborted();
     if (!copied?.etag) throw new Error('VIDEO_OBJECT_MISMATCH');
+    step.info('VIDEO_STEP', { cosCopyMs: Math.round(monotonicMs() - started) });
     return copied.etag;
   };
   return async (row, video, index, stop, freshResult?: boolean) => {
     const stagingSignal = AbortSignal.any([stop, AbortSignal.timeout(VIDEO_IO_TIMEOUT_MS)]);
     stagingSignal.throwIfAborted();
-    const videoDirectory = join(dataDirectory, 'video');
+    const step = log.child({ jobId: row.id, outputIndex: index });
     const directory = join(videoDirectory, row.id);
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    const info = await lstat(directory);
-    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('VIDEO_DIRECTORY_INVALID');
+    await prepareJobDirectory(videoDirectory, directory, join(canonicalVideoDirectory, row.id));
     const file = join(directory, `${index}.media`);
     const receipt = join(directory, `${index}.json`);
     let saved = await readReceipt(receipt, row.id, index, stagingSignal);
     let contentMd5: string | undefined;
     let publishedMedia = false;
     if (!saved) {
-      // Persist new directory entries before storing output identity or bytes in them.
-      await syncDirectory(dataDirectory);
-      await syncDirectory(videoDirectory);
       let actual = await digestFile(file, stagingSignal);
       if (!actual) {
-        actual = await downloadVideo(video.url, file, stagingSignal, download);
+        actual = await downloadVideo(video.url, file, stagingSignal, download, step);
         publishedMedia = actual !== undefined;
       }
       if (!actual) {
@@ -399,7 +449,7 @@ export function createVideoMaterializer(
     let rawObject = createdReceipt ? undefined : await existingRaw(rawKey, saved, stagingSignal);
     let finalizingSignal = stagingSignal;
     const needsProbe = saved.media?.container !== 'mp4';
-    let object =
+    const object =
       !skipPrewriteHead && (needsProbe || !rawObject)
         ? await existingObject(key, stagingSignal)
         : undefined;
@@ -407,11 +457,12 @@ export function createVideoMaterializer(
     const rebuildStage = !!saved.media && !rawObject && !object;
     let media: VideoProbeMetadataV1;
     if (needsProbe || rebuildStage) {
-      if (!object) {
+      let stagedEtag = object?.etag;
+      if (stagedEtag === undefined) {
         if (!rawObject && contentMd5 === undefined) {
           const actual =
             (await digestFile(file, stagingSignal)) ??
-            (await downloadVideo(video.url, file, stagingSignal, download, saved)) ??
+            (await downloadVideo(video.url, file, stagingSignal, download, step, saved)) ??
             (await digestFile(file, stagingSignal));
           if (!actual || actual.sha256 !== saved.sha256 || actual.sizeBytes !== saved.sizeBytes)
             throw new Error('VIDEO_CHECKPOINT_INVALID');
@@ -424,11 +475,18 @@ export function createVideoMaterializer(
           delete saved.etag;
           await save(receipt, saved, stagingSignal);
         }
-        let stagedEtag: string | undefined;
         if (rawObject && saved.rawEtag) {
-          stagedEtag = await copyVideo(rawKey, key, saved.rawEtag, saved.sha256, stagingSignal);
+          stagedEtag = await copyVideo(
+            rawKey,
+            key,
+            saved.rawEtag,
+            saved.sha256,
+            stagingSignal,
+            step,
+          );
         } else {
           if (contentMd5 === undefined) throw new Error('VIDEO_CHECKPOINT_INVALID');
+          const started = monotonicMs();
           stagedEtag = await putStagingVideo(
             objects,
             key,
@@ -437,12 +495,18 @@ export function createVideoMaterializer(
             contentMd5,
             stagingSignal,
           ).catch(reconcileTargetCollision);
+          if (stagedEtag !== undefined)
+            step.info('VIDEO_STEP', { cosPutMs: Math.round(monotonicMs() - started) });
         }
-        object = await readHead(key, stagingSignal);
-        verifyVideoObject(object, saved, stagedEtag);
+        if (!skipPrewriteHead || stagedEtag === undefined) {
+          const staged = await readHead(key, stagingSignal);
+          verifyVideoObject(staged, saved, stagedEtag);
+          stagedEtag = staged.etag;
+        }
       }
       stagingSignal.throwIfAborted();
       // Compute owns its queue, execution, and reply deadlines.
+      const started = monotonicMs();
       const result = await probe(
         {
           version: 1,
@@ -456,22 +520,24 @@ export function createVideoMaterializer(
             stagingKey: key,
             sizeBytes: saved.sizeBytes,
             sha256: saved.sha256,
-            etag: object.etag,
+            etag: stagedEtag,
           },
         },
         stop,
       );
       media = requireVerifiedMp4(result);
+      step.info('VIDEO_STEP', { probeMs: Math.round(monotonicMs() - started) });
       finalizingSignal = AbortSignal.any([stop, AbortSignal.timeout(VIDEO_IO_TIMEOUT_MS)]);
       saved.media = media;
-      saved.etag = object.etag;
+      saved.etag = stagedEtag;
       await save(receipt, saved, finalizingSignal);
     } else {
       media = requireVerifiedMp4(saved.media);
     }
     if (!skipPrewriteHead && (createdReceipt || rebuildStage))
       rawObject = await existingRaw(rawKey, saved, finalizingSignal);
-    if (!rawObject) {
+    let rawEtag = rawObject?.etag;
+    if (!rawEtag) {
       if (!saved.etag) throw new Error('VIDEO_OBJECT_MISMATCH');
       const copiedEtag = await copyVideo(
         key,
@@ -479,16 +545,21 @@ export function createVideoMaterializer(
         saved.etag,
         saved.sha256,
         finalizingSignal,
+        step,
       ).catch(reconcileTargetCollision);
       if (copiedEtag !== undefined) {
         saved.rawEtag = copiedEtag;
         await save(receipt, saved, finalizingSignal);
       }
-      rawObject = await readHead(rawKey, finalizingSignal);
-      verifyVideoObject(rawObject, saved, saved.rawEtag);
+      if (skipPrewriteHead && copiedEtag !== undefined) rawEtag = copiedEtag;
+      else {
+        const raw = await readHead(rawKey, finalizingSignal);
+        verifyVideoObject(raw, saved, saved.rawEtag);
+        rawEtag = raw.etag;
+      }
     }
     if (!saved.rawEtag) {
-      saved.rawEtag = rawObject.etag;
+      saved.rawEtag = rawEtag;
       await save(receipt, saved, finalizingSignal);
     }
     finalizingSignal.throwIfAborted();
@@ -496,7 +567,7 @@ export function createVideoMaterializer(
       index,
       assetId: saved.assetId,
       key: rawKey,
-      etag: rawObject.etag,
+      etag: rawEtag,
       sha256: saved.sha256,
       sizeBytes: saved.sizeBytes,
       contentType: VIDEO_CONTENT_TYPE,

@@ -225,15 +225,16 @@ function parseEpisodeList(
 
 function parseEndPart(
   raw: unknown,
-  minimumEndPart: number,
+  precedingEnd: number,
   partCount: number,
   laterEpisodes: number | undefined,
+  finalEpisode: boolean,
   validation: EpisodeValidation,
 ): number | undefined {
   if (raw === undefined) return undefined;
   const code = 'STRUCTURE_END_PART_INVALID';
   const path = ['endPart'];
-  if (laterEpisodes === 0) {
+  if (finalEpisode) {
     if (raw === partCount && Number.isInteger(raw)) return raw;
     validation.report(
       path,
@@ -243,12 +244,22 @@ function parseEndPart(
     return undefined;
   }
 
-  const lower = laterEpisodes === undefined ? 1 : minimumEndPart;
+  const lower = laterEpisodes === undefined ? 1 : precedingEnd + 1;
   const upper = partCount - (laterEpisodes ?? 0);
-  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1 || raw > partCount)
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1 || raw > partCount) {
     validation.report(path, code, `的 endPart 须为 ${lower}～${upper} 的整数。`);
-  else if (laterEpisodes === undefined) return raw;
-  else if (raw > upper)
+    return undefined;
+  }
+  if (laterEpisodes === undefined) {
+    if (raw <= precedingEnd)
+      validation.report(
+        path,
+        code,
+        `的 endPart 为 ${raw}，未大于前一集的 ${precedingEnd}。请删减或合并冲突分集，或调整保留分集的 endPart，使编号严格递增。`,
+      );
+    return raw;
+  }
+  if (raw > upper)
     validation.report(
       path,
       code,
@@ -292,13 +303,15 @@ export function parseOutlines(
   if (parsedEpisodes === undefined) return { ok: false, issues };
 
   const { list, countIsValid } = parsedEpisodes;
+  const keepEpisodes = countIsValid || (episodeCount !== null && list.length < episodeCount);
   const fields = partCount === undefined ? outlineFields : longOutlineFields;
   const episodes: (EpisodeOutline | LongEpisodeOutline)[] = [];
-  let minimumEndPart = 0;
+  let previousEndPart = 0;
   for (const [index, item] of list.entries()) {
     if (root.full) break;
-    // Every episode needs a part, even if its endPart is missing or invalid.
-    minimumEndPart += 1;
+    const precedingEnd = previousEndPart;
+    // Keep one part for an invalid boundary when the episode can stay in the list.
+    previousEndPart = keepEpisodes ? precedingEnd + 1 : 0;
     const episodeNumber = index + 1;
     const validation = structureIssues(issues, ['episodes', index], `第 ${episodeNumber} 集`);
     if (!validation.checkFields(item, fields, legal)) continue;
@@ -314,12 +327,13 @@ export function parseOutlines(
         ? undefined
         : parseEndPart(
             item.endPart,
-            minimumEndPart,
+            precedingEnd,
             partCount,
-            countIsValid ? list.length - episodeNumber : undefined,
+            keepEpisodes ? list.length - episodeNumber : undefined,
+            countIsValid && episodeNumber === list.length,
             validation,
           );
-    if (endPart !== undefined) minimumEndPart = endPart;
+    if (endPart !== undefined) previousEndPart = endPart;
     const details = parseDetails(item, legal, validation);
     if (issues.length > 0 || title === undefined || details === undefined) continue;
     const outline = { ...details, episodeNumber, title };

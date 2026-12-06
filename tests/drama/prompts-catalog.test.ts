@@ -681,44 +681,141 @@ it('preserves the minimum part required by each missing or invalid earlier bound
     ),
   ).toMatchObject({ ok: true, value: [{ endPart: 1 }, { endPart: 2 }, { endPart: 5 }] });
 
+  const missingEnd = JSON.stringify({
+    episodes: [
+      { ...first, endPart: 2 },
+      second,
+      { ...third, endPart: 3 },
+      { ...fourth, endPart: 6 },
+    ],
+  });
+  const boundaryIssues = [
+    { path: ['episodes', 1, 'endPart'], code: 'STRUCTURE_FIELD_REQUIRED' },
+    {
+      path: ['episodes', 2, 'endPart'],
+      code: 'STRUCTURE_END_PART_INVALID',
+      message: expect.stringContaining('须改为 4～5 的整数'),
+    },
+  ];
   expect(
-    scriptLongOutlinesSpec.parseAndValidate(
-      JSON.stringify({
-        episodes: [
-          { ...first, endPart: 2 },
-          second,
-          { ...third, endPart: 3 },
-          { ...fourth, endPart: 6 },
-        ],
-      }),
-      { ...input, episodeCount: 4, partCount: 6 },
-    ),
+    scriptLongOutlinesSpec.parseAndValidate(missingEnd, {
+      ...input,
+      episodeCount: 4,
+      partCount: 6,
+    }),
+  ).toMatchObject({ ok: false, issues: boundaryIssues });
+  expect(
+    scriptLongOutlinesSpec.parseAndValidate(missingEnd, {
+      ...input,
+      episodeCount: 5,
+      partCount: 6,
+    }),
   ).toMatchObject({
     ok: false,
-    issues: [
-      { path: ['episodes', 1, 'endPart'], code: 'STRUCTURE_FIELD_REQUIRED' },
-      {
-        path: ['episodes', 2, 'endPart'],
-        code: 'STRUCTURE_END_PART_INVALID',
-        message: expect.stringContaining('须改为 4～5 的整数'),
-      },
-    ],
+    issues: [{ path: ['episodes'], code: 'STRUCTURE_EPISODES_INVALID' }, ...boundaryIssues],
   });
 });
 
 it.each([
-  { episodeCount: null, advice: '请将集数减少至 2 集以内' },
-  { episodeCount: 2, advice: '请按指定的 2 集重新分集' },
+  { ends: [2, 2], issueIndex: 1, range: '3～5', corrected: [2, 3, 5] },
+  { ends: [3, 2], issueIndex: 1, range: '4～5', corrected: [3, 4, 5] },
+  { ends: [5, 2], issueIndex: 0, range: '1～4', corrected: [1, 2, 5] },
 ])(
-  'reports count feasibility with target $episodeCount before position-specific coverage issues',
-  ({ episodeCount, advice }) => {
-    const input = { ...outlineInput, episodeCount, partCount: 2 };
-    const [first, second, third] = episodeOutlines(3).episodes;
-    const episodes = [
-      { ...first, endPart: 1 },
-      { ...second, endPart: 2 },
-      { ...third, endPart: 2, cliffhanger: ' ' },
-    ];
+  'diagnoses existing boundary conflicts when episodes are still missing ($ends)',
+  ({ ends, issueIndex, range, corrected }) => {
+    const input = { ...outlineInput, episodeCount: 3, partCount: 5 };
+    const raw = JSON.stringify({
+      episodes: episodeOutlines(2).episodes.map((episode, index) => ({
+        ...episode,
+        endPart: ends[index],
+        cliffhanger: index === 1 ? ' ' : episode.cliffhanger,
+      })),
+    });
+    const parsed = scriptLongOutlinesSpec.parseAndValidate(raw, input);
+    if (parsed.ok) throw new Error('expected invalid episode count and source coverage');
+    expect(parsed.issues).toMatchObject([
+      { path: ['episodes'], code: 'STRUCTURE_EPISODES_INVALID' },
+      {
+        path: ['episodes', issueIndex, 'endPart'],
+        code: 'STRUCTURE_END_PART_INVALID',
+        message: expect.stringContaining(`须改为 ${range} 的整数`),
+      },
+      { path: ['episodes', 1, 'cliffhanger'], code: 'STRUCTURE_CLIFFHANGER_INVALID' },
+    ]);
+
+    const repair = scriptLongOutlinesSpec.repair!(input, raw, parsed.issues);
+    expect(
+      repair.parse(
+        JSON.stringify({
+          episodes: episodeOutlines(3).episodes.map((episode, index) => ({
+            ...episode,
+            endPart: corrected[index],
+          })),
+        }),
+      ),
+    ).toMatchObject({ ok: true, value: corrected.map((endPart) => ({ endPart })) });
+  },
+);
+
+it.each([
+  { ends: [2, 4], corrected: [2, 4, 5] },
+  { ends: [4, 5], corrected: [2, 4, 5] },
+  { ends: [1, 5], corrected: [1, 3, 5] },
+])(
+  'allows an episode to be inserted without changing ordered existing boundaries ($ends)',
+  ({ ends, corrected }) => {
+    const input = { ...outlineInput, episodeCount: 3, partCount: 5 };
+    const raw = JSON.stringify({
+      episodes: episodeOutlines(2).episodes.map((episode, index) => ({
+        ...episode,
+        endPart: ends[index],
+      })),
+    });
+    const parsed = scriptLongOutlinesSpec.parseAndValidate(raw, input);
+    if (parsed.ok) throw new Error('expected invalid episode count');
+    expect(parsed.issues).toMatchObject([
+      { path: ['episodes'], code: 'STRUCTURE_EPISODES_INVALID' },
+    ]);
+
+    const repair = scriptLongOutlinesSpec.repair!(input, raw, parsed.issues);
+    expect(
+      repair.parse(
+        JSON.stringify({
+          episodes: episodeOutlines(3).episodes.map((episode, index) => ({
+            ...episode,
+            endPart: corrected[index],
+          })),
+        }),
+      ),
+    ).toMatchObject({ ok: true, value: corrected.map((endPart) => ({ endPart })) });
+  },
+);
+
+it.each([
+  {
+    episodeCount: null,
+    partCount: 2,
+    ends: [1, 2, 2],
+    conflict: 2,
+    advice: '请将集数减少至 2 集以内',
+  },
+  {
+    episodeCount: 2,
+    partCount: 2,
+    ends: [1, 2, 2],
+    conflict: 2,
+    advice: '请按指定的 2 集重新分集',
+  },
+  { episodeCount: 2, partCount: 5, ends: [4, 2, 5], conflict: 1, advice: '须恰好提供 2 集' },
+])(
+  'suggests removing a conflicting boundary when reducing episodes to target $episodeCount ($ends)',
+  ({ episodeCount, partCount, ends, conflict, advice }) => {
+    const input = { ...outlineInput, episodeCount, partCount };
+    const episodes = episodeOutlines(3).episodes.map((episode, index) => ({
+      ...episode,
+      endPart: ends[index],
+      cliffhanger: index === conflict ? ' ' : episode.cliffhanger,
+    }));
     const raw = JSON.stringify({ episodes });
     const parsed = scriptLongOutlinesSpec.parseAndValidate(raw, input);
     if (parsed.ok) throw new Error('expected invalid episode count');
@@ -728,14 +825,21 @@ it.each([
         code: 'STRUCTURE_EPISODES_INVALID',
         message: expect.stringContaining(advice),
       },
-      { path: ['episodes', 2, 'cliffhanger'], code: 'STRUCTURE_CLIFFHANGER_INVALID' },
+      {
+        path: ['episodes', conflict, 'endPart'],
+        code: 'STRUCTURE_END_PART_INVALID',
+        message: expect.stringContaining('请删减或合并冲突分集'),
+      },
+      { path: ['episodes', conflict, 'cliffhanger'], code: 'STRUCTURE_CLIFFHANGER_INVALID' },
     ]);
 
     const repair = scriptLongOutlinesSpec.repair!(input, raw, parsed.issues);
-    const corrected = JSON.stringify({ episodes: episodes.slice(0, 2) });
-    expect(repair.parse(corrected)).toMatchObject({
+    const retained = episodes
+      .filter((_, index) => index !== conflict)
+      .map((episode, index) => ({ ...episode, episodeNumber: index + 1 }));
+    expect(repair.parse(JSON.stringify({ episodes: retained }))).toMatchObject({
       ok: true,
-      value: [{ endPart: 1 }, { endPart: 2 }],
+      value: retained.map(({ endPart }) => ({ endPart })),
     });
   },
 );

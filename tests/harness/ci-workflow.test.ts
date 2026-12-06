@@ -19,7 +19,7 @@ interface WorkflowJob {
   needs?: string | string[];
   if?: string;
   env?: Record<string, string | number>;
-  services?: Record<string, { image: string }>;
+  services?: Record<string, { image: string; options?: string }>;
   steps: WorkflowStep[];
 }
 
@@ -138,10 +138,13 @@ describe('Foundation checks CI workflow contract', () => {
     expect(service.if).toBe(
       "${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.mode != 'harness') }}",
     );
-    expect(String(service.env?.VITEST_MAX_WORKERS)).toBe('4');
+    expect(String(service.env?.VITEST_MAX_WORKERS)).toBe('3');
     expect(Object.keys(service.services ?? {})).toEqual(['postgres', 'rabbitmq']);
     expect(service.services?.rabbitmq?.image).toMatch(/^rabbitmq:4\.4\.0-management@sha256:/);
     expect(service.services?.postgres?.image).toBe(harness.services?.postgres?.image);
+    const postgresHealthCommand = '--health-cmd "pg_isready -U mio_test -d mio_auth_test"';
+    expect(harness.services?.postgres?.options).toContain(postgresHealthCommand);
+    expect(service.services?.postgres?.options).toContain(postgresHealthCommand);
 
     const prepackIndex = service.steps.findIndex((step) =>
       step.run?.includes('MIO_TEST_PACKED_ARCHIVE='),

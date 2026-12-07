@@ -19,6 +19,7 @@ import type { SubjectImageResult, SubjectImageTaskRow } from '../../src/drama/su
 import { DramaTaskRunner } from '../../src/drama/task-runner.ts';
 import type { DramaProviders } from '../../src/drama/tasks.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
+import { VIDEO_GLOBAL_QUOTA } from '../../src/generations/video/contracts.ts';
 import type { PromptExecution, PromptRuntime } from '../../src/prompts/runner.ts';
 import { dramaFixture } from './fixture.ts';
 import { scriptBlueprint } from './script-plan-fixture.ts';
@@ -711,11 +712,12 @@ it('settles a missing subject output once and releases only that target while ot
   }
 });
 
-function createShot(s: Scene) {
+function createShot(s: Scene, shotNumber = 1, baseRevision?: number) {
   return f.dramaStore.storyboardEditor.create(s.ownerId, s.episode.id, {
     ...request(),
+    ...(baseRevision === undefined ? {} : { baseRevision }),
     fields: {
-      shotNumber: 1,
+      shotNumber,
       description: '阿青登山',
       framing: '中景',
       cameraMotion: '固定机位',
@@ -1073,3 +1075,87 @@ it.each(['shot_image', 'shot_video'] as const)(
     }
   },
 );
+
+it('observes at global video capacity and defers new admissions for a refused owner', async () => {
+  const first = await scene();
+  const other = await scene();
+  const firstShot = await createShot(first);
+  const secondShot = await createShot(first, 2, firstShot.setRevision);
+  const otherShot = await createShot(other);
+  const targets = [firstShot, secondShot, otherShot].map(({ id, revision }) => ({
+    shotId: id,
+    revision,
+    request: { ...request(), parameters: { prompt: '阿青登山' } },
+  }));
+  const add = (s: Scene, shot: typeof firstShot, items: typeof targets) =>
+    insertTask(
+      s,
+      'shot_video',
+      { episodeId: s.episode.id, setId: shot.setId, targets: items, preflight: null },
+      items.map(({ shotId }) => ({
+        shotId,
+        status: 'pending',
+        jobId: null,
+        errorCode: null,
+        candidateIds: [],
+      })),
+    );
+  const ownTask = await add(first, firstShot, targets.slice(0, 2));
+  const otherTask = await add(other, otherShot, targets.slice(2));
+  const accepted = (id: string) => ({ id, state: 'accepted', error: null, outputs: [] });
+  const createForBusiness = vi.fn(
+    async (_actor: unknown, { requestId }: { requestId: string }) => ({
+      job: accepted(requestId),
+    }),
+  );
+  createForBusiness.mockRejectedValueOnce(new HttpError(503, 'MEDIA_CAPACITY'));
+  const findByRequest = vi.fn(async () => null);
+  const get = vi.fn(async (_actor: unknown, id: string) => accepted(id));
+  const source = { createForBusiness, findByRequest, get } as unknown as DramaVideos;
+  const runner = new ShotVideoRunner(f.dramaStore.shotVideos, () => source);
+  const [refused, deferred, admitted] = targets.map(({ request }) => request.requestId);
+  const attempts = () => createForBusiness.mock.calls.map(([, input]) => input.requestId);
+  const globalJobs = randomUUID();
+  const clearGlobalJobs = () =>
+    f.pool.query('DELETE FROM mio_video_jobs WHERE input_hash=$1', [globalJobs]);
+  try {
+    await runner.round();
+    expect(attempts()).toEqual([refused, admitted]);
+    expect(findByRequest).toHaveBeenCalledExactlyOnceWith({ userId: first.ownerId }, refused);
+    expect(await task(first, ownTask)).toMatchObject({
+      output: [
+        { status: 'pending', jobId: null, errorCode: 'MEDIA_CAPACITY' },
+        { status: 'pending', jobId: null, errorCode: null },
+      ],
+    });
+    expect(await task(other, otherTask)).toMatchObject({
+      output: [{ status: 'processing', jobId: admitted }],
+    });
+
+    await f.pool.query(
+      `INSERT INTO mio_video_jobs(id,owner_id,request_id,input_hash,command,state)
+       SELECT gen_random_uuid(),'independent-owner-'||i,gen_random_uuid(),$1,'{}',
+         (ARRAY['accepted','submitted','processing','materializing'])[1+i%4]
+       FROM generate_series(1,$2::integer) i`,
+      [globalJobs, VIDEO_GLOBAL_QUOTA],
+    );
+    await runner.round();
+    expect(get).toHaveBeenCalledExactlyOnceWith({ userId: other.ownerId }, admitted);
+    expect(attempts()).toEqual([refused, admitted]);
+    await clearGlobalJobs();
+
+    await runner.round();
+    expect(attempts()).toEqual([refused, admitted, refused, deferred]);
+    expect(await task(first, ownTask)).toMatchObject({
+      output: [
+        { status: 'processing', jobId: refused, errorCode: null },
+        { status: 'processing', jobId: deferred, errorCode: null },
+      ],
+    });
+  } finally {
+    await clearGlobalJobs();
+    await f.pool.query('DELETE FROM mio_drama_tasks WHERE id=ANY($1::uuid[])', [
+      [ownTask, otherTask],
+    ]);
+  }
+});

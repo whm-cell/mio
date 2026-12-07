@@ -675,6 +675,99 @@ it('freezes suitable references, verifies certified material before admission an
   }
 });
 
+it.each([5, 6])(
+  'fills the five native slots across %i single-shot tasks and settles their own candidates',
+  async (count) => {
+    const v = await nativeShotVideoFixture(f);
+    try {
+      const { shots } = await scene(v, async () =>
+        Array.from({ length: count }, (_, index) => shotFields(index + 1)),
+      );
+      const tasks: PublicTask[] = [];
+      for (const shot of shots) {
+        const response = await f.api(
+          shotPath(shot.id) + '/video-generations',
+          {
+            requestId: randomUUID(),
+            baseRevision: shot.revision,
+            modelRef: v.modelRef,
+            expectedCapabilitiesVersion: v.capabilitiesVersion,
+            parameters: { mode: 'text_to_video' },
+          },
+          v.owner.cookie,
+        );
+        expect(response.status, await response.clone().text()).toBe(202);
+        tasks.push((await response.json()) as PublicTask);
+      }
+      const create = vi.spyOn(v.native, 'createForBusiness');
+      const queued = tasks[5];
+      const queuedVersion = async () =>
+        (
+          await f.pool.query('SELECT xmin::text AS version FROM mio_drama_tasks WHERE id=$1', [
+            queued!.id,
+          ])
+        ).rows[0];
+      const originalVersion = queued && (await queuedVersion());
+      await v.runner.round();
+      expect(create).toHaveBeenCalledTimes(5);
+      const active = await Promise.all(tasks.slice(0, 5).map((task) => status(v, task)));
+      for (const [index, task] of active.entries()) {
+        expect(task.output).toMatchObject([
+          {
+            shotId: shots[index]!.id,
+            status: 'processing',
+            errorCode: null,
+            jobId: expect.any(String),
+          },
+        ]);
+        expect((await v.native.get(v.actor, task.output[0]!.jobId!)).state).toBe('accepted');
+      }
+      if (queued) {
+        await v.runner.round();
+        await v.runner.round();
+        expect(create).toHaveBeenCalledTimes(5);
+        expect(await queuedVersion()).toEqual(originalVersion);
+        expect(await status(v, queued)).toMatchObject({
+          state: 'pending',
+          output: [{ status: 'pending', jobId: null, errorCode: null }],
+        });
+
+        await v.advanceNative();
+        await v.advanceNative();
+        await v.runner.round();
+        expect(create).toHaveBeenCalledTimes(6);
+        expect(await status(v, queued)).toMatchObject({
+          state: 'running',
+          output: [{ status: 'processing', jobId: expect.any(String), errorCode: null }],
+        });
+      }
+
+      for (let index = 0; index < (queued ? 5 : count) * 2; index++) await v.advanceNative();
+      await v.runner.round();
+      expect(v.submissions).toHaveLength(count);
+      for (const [index, task] of tasks.entries()) {
+        const shotId = shots[index]!.id;
+        const finished = await status(v, task);
+        expect(finished).toMatchObject({
+          state: 'succeeded',
+          output: [
+            { shotId, status: 'succeeded', errorCode: null, candidateIds: [expect.any(String)] },
+          ],
+        });
+        const result = finished.output[0]!;
+        const job = await v.native.get(v.actor, result.jobId!);
+        const { rows } = await f.pool.query(
+          'SELECT id,asset_id FROM mio_drama_shot_candidates WHERE shot_id=$1',
+          [shotId],
+        );
+        expect(rows).toEqual([{ id: result.candidateIds[0], asset_id: job.outputs[0]!.assetId }]);
+      }
+    } finally {
+      await v.close();
+    }
+  },
+);
+
 it('skips video finals, retains partial batch results and never re-submits an unknown native request', async () => {
   const v = await nativeShotVideoFixture(f);
   try {
@@ -715,13 +808,39 @@ it('skips video finals, retains partial batch results and never re-submits an un
     const admitted = await f.api(route, request, v.owner.cookie);
     expect(admitted.status, await admitted.clone().text()).toBe(202);
     const task = (await admitted.json()) as PublicTask;
+    await v.runner.round();
+    const dispatched = await status(v, task);
+    expect(dispatched.output).toMatchObject(
+      shots
+        .slice(1)
+        .map(({ id: shotId }) => ({ shotId, status: 'processing', jobId: expect.any(String) })),
+    );
+    // Match the executor's creation order to the scripted transport replies.
+    await f.pool.query(
+      `UPDATE mio_video_jobs j SET created_at=now()-interval '1 minute'+p.position*interval '1 second'
+       FROM unnest($1::uuid[]) WITH ORDINALITY p(id,position) WHERE j.id=p.id`,
+      [dispatched.output.map(({ jobId }) => jobId)],
+    );
     v.responses.push('succeeded', 'failed', 'unknown');
-    let final = task;
-    await vi.waitFor(async () => {
-      await v.advance();
-      final = await status(v, task);
-      expect(final.state).toBe('unknown');
+    await v.advanceNative();
+    // Let the next two jobs settle while the first result is still being queried.
+    await f.pool.query('UPDATE mio_video_jobs SET created_at=now() WHERE id=$1', [
+      dispatched.output[0]!.jobId,
+    ]);
+    for (let index = 0; index < 3; index++) await v.advanceNative();
+    await v.runner.round();
+    expect(await status(v, task)).toMatchObject({
+      state: 'running',
+      output: [
+        { status: 'processing', candidateIds: [] },
+        { status: 'failed', errorCode: 'VIDEO_UPSTREAM_FAILED' },
+        { status: 'unknown', errorCode: 'VIDEO_SUBMISSION_UNKNOWN' },
+      ],
     });
+    await v.advanceNative();
+    await v.runner.round();
+    const final = await status(v, task);
+    expect(final.state).toBe('unknown');
     expect(final.output).toMatchObject([
       { shotId: shots[1]!.id, status: 'succeeded', candidateIds: [expect.any(String)] },
       { shotId: shots[2]!.id, status: 'failed', errorCode: 'VIDEO_UPSTREAM_FAILED' },

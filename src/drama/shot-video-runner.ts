@@ -1,12 +1,14 @@
 import type { DramaTaskClient } from './media-task-lock.ts';
 import { HttpError } from '@mio/foundation/errors';
 import { createLogger } from '@mio/foundation/logging';
+import { VIDEO_GLOBAL_QUOTA, VIDEO_USER_QUOTA } from '../generations/video/contracts.ts';
 import { withDramaTaskLock } from './media-task-lock.ts';
 import { observeMediaDispatch, outputUnavailable, retryableAdmission } from './media-dispatch.ts';
 import type { DramaMedia } from './shot-media-contracts.ts';
-import type { DramaVideos, ShotVideoResult, ShotVideoTaskRow } from './shot-video-contracts.ts';
+import type { DramaVideos, ShotVideoResult } from './shot-video-contracts.ts';
 import { finishShotVideoEdit, probeShotVideoEdit } from './shot-video-edit.ts';
 import { ShotVideoResults } from './shot-video-results.ts';
+import type { ShotVideoTaskProgress } from './shot-video-results.ts';
 import type { ShotVideoStore } from './shot-videos.ts';
 import { taskColumns } from './tasks.ts';
 
@@ -39,13 +41,11 @@ export class ShotVideoRunner {
           AND m.request_id IN (j.request_id,(t.input#>>'{edit,postprocessRequestId}')::uuid)
           ORDER BY (m.request_id=j.request_id) LIMIT 1),false)`
       : 'false';
-    // The native producer limits each owner to five jobs. One lane handles a full episode
-    // without treating its other shots as excess simultaneous admissions.
-    const tasks = await pool.query<{ id: string }>(
-      `SELECT id FROM (SELECT DISTINCT ON (t.owner_id) t.id,t.created_at
-       FROM mio_drama_tasks t WHERE t.action='shot_video'
-       AND (t.state IN ('pending','running') OR (
-         (t.state='unknown' OR (t.state IN ('failed','conflicted') AND t.output @? '$[*].recovery'))
+    const observing = await pool.query<{ id: string }>(
+      `SELECT t.id FROM mio_drama_tasks t WHERE t.action='shot_video'
+       AND ((t.state IN ('pending','running') AND t.output @? '$[*] ? (@.status == "processing")') OR (
+         (t.state='unknown' OR (t.state IN ('failed','conflicted') AND t.output @? '$[*].recovery')
+           OR (t.state IN ('pending','running') AND t.output @? '$[*] ? (@.status == "unknown" || exists(@.recovery))'))
          AND EXISTS (
            SELECT 1 FROM jsonb_array_elements(t.input->'targets') WITH ORDINALITY v(target,position)
            JOIN mio_video_jobs j ON j.owner_id=t.owner_id AND j.request_id=(v.target#>>'{request,requestId}')::uuid
@@ -61,49 +61,95 @@ export class ShotVideoRunner {
          )
        ))
        AND NOT EXISTS (SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=t.owner_id)
-       ORDER BY t.owner_id,t.created_at,t.id) eligible ORDER BY created_at,id LIMIT 20`,
+       ORDER BY t.created_at,t.id LIMIT 50`,
     );
-    for (const { id } of tasks.rows) {
-      try {
-        await withDramaTaskLock(pool, id, async (client) => {
-          const task = (
-            await client.query<ShotVideoTaskRow>(
-              `SELECT ${taskColumns} FROM mio_drama_tasks WHERE id=$1 AND action='shot_video'`,
-              [id],
-            )
-          ).rows[0];
-          if (task === undefined) return;
-          const active = task.output.findIndex(
-            (item) => item.status === 'pending' || item.status === 'processing',
-          );
-          if (active >= 0) await this.advance(client, task, active, videos);
-          else {
-            for (const [index, result] of task.output.entries())
-              if (
-                (result.status === 'unknown' || result.recovery !== undefined) &&
-                (await this.advance(client, task, index, videos))
-              )
-                break;
-          }
-        });
-      } catch {
-        log.error('DRAMA_SHOT_VIDEO_ROUND_FAILED');
-      }
+    for (const { id } of observing.rows) {
+      await this.runTask(id, async (client, task) => {
+        for (const [index, result] of task.output.entries()) {
+          if (result.status === 'processing' || result.status === 'unknown' || result.recovery)
+            await this.advance(client, task, index, videos);
+        }
+      });
+    }
+
+    // A round uses the native job counts to avoid unnecessary attempts. The producer
+    // still enforces capacity under its quota lock when other admissions race this snapshot.
+    const { rows: counts } = await pool.query<{ ownerId: string; active: number }>(
+      `SELECT owner_id AS "ownerId",count(*)::integer AS active FROM mio_video_jobs
+       WHERE state IN ('accepted','submitted','processing','materializing') GROUP BY owner_id`,
+    );
+    let globalActive = counts.reduce((total, { active }) => total + active, 0);
+    if (globalActive >= VIDEO_GLOBAL_QUOTA) return;
+    const activeByOwner = new Map(counts.map(({ ownerId, active }) => [ownerId, active]));
+    const exhausted = new Set(
+      counts.filter(({ active }) => active >= VIDEO_USER_QUOTA).map(({ ownerId }) => ownerId),
+    );
+    // Bound each owner's share of the candidates so one backlog cannot fill the round.
+    const waiting = await pool.query<{ id: string; ownerId: string }>(
+      `SELECT id,owner_id AS "ownerId" FROM (
+         SELECT t.id,t.owner_id,t.created_at,
+           row_number() OVER (PARTITION BY t.owner_id ORDER BY t.created_at,t.id) AS position
+         FROM mio_drama_tasks t WHERE t.action='shot_video'
+         AND t.state IN ('pending','running') AND t.output @? '$[*] ? (@.status == "pending")'
+         AND NOT (t.owner_id=ANY($1::text[]))
+         AND NOT EXISTS (SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=t.owner_id)
+       ) waiting WHERE position<=$2 ORDER BY created_at,id LIMIT $3`,
+      [[...exhausted], VIDEO_USER_QUOTA, VIDEO_GLOBAL_QUOTA],
+    );
+    for (const { id, ownerId } of waiting.rows) {
+      if (globalActive >= VIDEO_GLOBAL_QUOTA) break;
+      if (exhausted.has(ownerId)) continue;
+      await this.runTask(id, async (client, task) => {
+        let active = activeByOwner.get(ownerId) ?? 0;
+        const exhaust = () => {
+          exhausted.add(ownerId);
+        };
+        for (const [index, result] of task.output.entries()) {
+          if (globalActive >= VIDEO_GLOBAL_QUOTA || exhausted.has(ownerId)) break;
+          if (result.status !== 'pending') continue;
+          await this.advance(client, task, index, videos, exhaust);
+          if (task.output[index]!.status !== 'processing') continue;
+          activeByOwner.set(ownerId, ++active);
+          globalActive++;
+          if (active >= VIDEO_USER_QUOTA) exhaust();
+        }
+      });
+    }
+  }
+
+  private async runTask(
+    id: string,
+    run: (client: DramaTaskClient, task: ShotVideoTaskProgress) => Promise<void>,
+  ): Promise<void> {
+    const { pool } = this.store.storyboard.db;
+    try {
+      await withDramaTaskLock(pool, id, async (client) => {
+        const task = (
+          await client.query<ShotVideoTaskProgress>(
+            `SELECT ${taskColumns} FROM mio_drama_tasks WHERE id=$1 AND action='shot_video'`,
+            [id],
+          )
+        ).rows[0];
+        if (task !== undefined) await run(client, task);
+      });
+    } catch {
+      log.error('DRAMA_SHOT_VIDEO_ROUND_FAILED');
     }
   }
 
   private async advance(
     client: DramaTaskClient,
-    task: ShotVideoTaskRow,
+    task: ShotVideoTaskProgress,
     index: number,
     videos: DramaVideos,
-  ): Promise<boolean> {
+    onCapacityRefusal?: () => void,
+  ): Promise<void> {
     if (task.input.edit && !task.input.edit.source) {
       const media = this.media?.();
-      if (!media) return false;
+      if (!media) return;
       try {
         const prepared = await probeShotVideoEdit(media, task.ownerId, task.input);
-        if (!prepared) return false;
+        if (!prepared) return;
         await this.store.storyboard.db.writeOnSession(client, task.ownerId, (tx) =>
           tx.query('UPDATE mio_drama_tasks SET input=$2 WHERE id=$1', [
             task.id,
@@ -113,8 +159,8 @@ export class ShotVideoRunner {
         task = { ...task, input: prepared };
       } catch (error) {
         if (!(error instanceof HttpError)) throw error;
-        if (retryableAdmission(error)) return false;
-        await this.results.save(
+        if (retryableAdmission(error)) return;
+        return this.results.save(
           client,
           task,
           index,
@@ -125,14 +171,13 @@ export class ShotVideoRunner {
           },
           videos,
         );
-        return true;
       }
     }
     const { request } = task.input.targets[index]!;
-    if (request === null) return false;
+    if (request === null) return;
     const result = task.output[index]!;
     const dispatch = result.status === 'pending';
-    if (dispatch && !(await this.results.start(client, task, index, videos))) return true;
+    if (dispatch && !(await this.results.start(client, task, index, videos))) return;
     const actor = { userId: task.ownerId };
     const found = await observeMediaDispatch(
       dispatch
@@ -145,16 +190,16 @@ export class ShotVideoRunner {
       'VIDEO_ADMISSION_UNKNOWN',
     );
     if (found.job === null) {
+      if (found.status === 'pending') onCapacityRefusal?.();
       if (!dispatch && result.status === found.status && result.errorCode === found.errorCode)
-        return false;
-      await this.results.save(
+        return;
+      return this.results.save(
         client,
         task,
         index,
         { ...result, status: found.status, errorCode: found.errorCode },
         videos,
       );
-      return true;
     }
     const job = found.job;
     const finished = terminal.has(job.state);
@@ -162,7 +207,7 @@ export class ShotVideoRunner {
     const registered = job.outputs.filter(({ status }) => status === 'registered');
     const seen = new Set(recovered?.observedIndexes);
     const fresh = registered.some(({ index }) => !seen.has(index));
-    if (job.state === 'partial' && recovered?.nativeState === 'partial' && !fresh) return false;
+    if (job.state === 'partial' && recovered?.nativeState === 'partial' && !fresh) return;
     const conflict = result.status === 'conflicted';
     const status = conflict
       ? 'conflicted'
@@ -202,14 +247,13 @@ export class ShotVideoRunner {
         (recovered === undefined || recovered.nativeState === job.state) &&
         (!conflict || !fresh)
       )
-        return false;
-      await this.results.save(client, task, index, next, videos, fresh);
-      return true;
+        return;
+      return this.results.save(client, task, index, next, videos, fresh);
     }
     try {
       const edit = task.input.edit;
       if (edit && (next.status !== 'succeeded' || registered.length !== 1)) {
-        await this.results.save(
+        return await this.results.save(
           client,
           task,
           index,
@@ -218,7 +262,6 @@ export class ShotVideoRunner {
             : next,
           videos,
         );
-        return true;
       }
       const media = this.media?.();
       const final =
@@ -227,32 +270,38 @@ export class ShotVideoRunner {
           : job;
       if (!final) {
         if (result.jobId !== job.id || result.status !== 'processing')
-          await this.results.save(client, task, index, { ...next, status: 'processing' }, videos);
-        return false;
+          return await this.results.save(
+            client,
+            task,
+            index,
+            { ...next, status: 'processing' },
+            videos,
+          );
+        return;
       }
       const publishHistory =
         edit !== undefined &&
         request.history.publish === false &&
         final.outputs[0]?.assetId === registered[0]?.assetId;
-      await this.results.finish(client, task, index, next, videos, final, publishHistory);
+      return await this.results.finish(client, task, index, next, videos, final, publishHistory);
     } catch (error) {
       if (task.input.edit && error instanceof HttpError && !outputUnavailable(error)) {
-        if (retryableAdmission(error)) return false;
+        if (retryableAdmission(error)) return;
         const status = error.code === 'SHOT_VIDEO_EDIT_MEDIA_UNKNOWN' ? 'unknown' : 'failed';
         if (result.status !== status || result.errorCode !== error.code)
-          await this.results.save(
+          return this.results.save(
             client,
             task,
             index,
             { ...next, status, errorCode: error.code },
             videos,
           );
-        return false;
+        return;
       }
       if (!outputUnavailable(error)) throw error;
       const { recovery: discarded, ...unrecoverable } = next;
       void discarded;
-      await this.results.save(
+      return this.results.save(
         client,
         task,
         index,
@@ -260,6 +309,5 @@ export class ShotVideoRunner {
         videos,
       );
     }
-    return true;
   }
 }

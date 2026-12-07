@@ -247,7 +247,7 @@ ScriptStructure 使用 `mio.drama.structure.v1`，包含 `schema`、`scriptDesig
 
 `Task={id,projectId,requestId,baseRevision,action,itemId,state,modelRef,templateVersion,output,observations,errorCode,settledRevision}`。action 涵盖 `script_confirm | script_resplit | episode_regenerate | script_blueprint_refresh | episode_script_generate | subject_extract | subject_fields | subject_image | subject_edit | storyboard_generate | storyboard_rework | shot_image | shot_image_edit | shot_audio | shot_video | shot_frame | shot_video_trim`；state 为 `pending | running | succeeded | failed | conflicted | unknown`。不返回入模上下文、路由快照或凭证；数据库仅保留加密凭证信封和去除 apiKey 的路由快照。observations 是现有 PromptRuntime 的出站观测摘要，不包含正文/思考/私有提示词。
 
-结构化任务受理时冻结输入、所选 `modelRef`、去除密钥的 `ChatRuntimeSnapshot` 和 `templateVersion`。新受理任务需要路由显式声明 `maxOutputTokens`，缺失返回 409 `MODEL_MAX_OUTPUT_TOKENS_REQUIRED`。剧本任务使用 `drama.script_confirm@v1`、`drama.script_resplit@v1`、`drama.episode_regenerate@v1`、`drama.script_blueprint_refresh@v1`、`drama.episode_script_generate@v1`。Mio 向 SDK 提交冻结的 `maxOutputTokens` 与模板预算的较小值。蓝图提取、分集正文、单集重写、正式集正文生成与分镜生成的模板预算为 32,768 tokens。蓝图角色审计、分集大纲、长稿片段事实、长稿连续大纲、蓝图更新、主体提取与字段整理、主体角色审计及提示词补全、分镜返工和工作簿补词的预算为 16,384 tokens。规划时从窗口扣除系统与共享输入的估算、单次有效输出预算及 1024 tokens 余量。有修复的模板须为首轮和修复各预留一份有效输出预算。
+结构化任务受理时冻结输入、所选 `modelRef`、去除密钥的 `ChatRuntimeSnapshot` 和 `templateVersion`。新受理任务需要路由显式声明 `maxOutputTokens`，缺失返回 409 `MODEL_MAX_OUTPUT_TOKENS_REQUIRED`。剧本任务使用 `drama.script_confirm@v1`、`drama.script_resplit@v1`、`drama.episode_regenerate@v1`、`drama.script_blueprint_refresh@v1`、`drama.episode_script_generate@v1`。Mio 向 SDK 提交冻结的 `maxOutputTokens` 与模板预算的较小值。蓝图提取、分集正文、单集重写、正式集正文生成与分镜生成的模板预算为 32,768 tokens。蓝图角色审计、分集大纲、长稿片段事实、长稿连续大纲、蓝图更新、主体发现、主体视觉卡、主体字段整理、分镜返工和工作簿补词的预算为 16,384 tokens。规划时从窗口扣除系统与共享输入的估算、单次有效输出预算及 1024 tokens 余量。有修复的模板须为首轮和修复各预留一份有效输出预算。
 
 剧本确认依次提取蓝图、生成全量大纲、为每集生成正文。冻结蓝图前用完整原稿查漏角色，新增角色需有包含名字的原文证据，已提取的蓝图成员继续保留。失败或未知的审计沿同一任务结算。确认沿用当前有效设定，自动集数由模型按剧情拆集。按集号验证连续大纲，以固定上限 4 并发执行每集正文。每集请求复用相同系统提示、已解析的项目风格、冻结蓝图和完整原稿，末条请求包含本集大纲及上一集的摘要与集尾停点。完稿后优先按标题复用已有条目 ID，其余按顺序复用可用 ID。模型须有 `contextWindow`，缺失为 409 MODEL_CONTEXT_WINDOW_REQUIRED。出站前核对原文及修复预算。确认的完整原文超出所选窗口时，受理前冻结覆盖全稿的片段，逐片提取事实与名册，新增主体须有包含原名的本片段连续原文。综合设计从全部片段提炼并沿用已核验名册。连续的原有分集标题在目标集数匹配且未指示重写时原样采用，所属正文按原文保留，首个标题前的原文也收入第一集。其他长稿按模型给出的连续片段范围分集，结算前核对没有跳过或重叠，原文逐字保留。重新分集的当前正文超预算时复用分片与连续覆盖模式，使用现行已修改的分集正文，沿用冻结蓝图，并按新目标分集。放不下最小片段与修复预算时受理返回 409 MODEL_CONTEXT_BUDGET_INSUFFICIENT。
 
@@ -537,13 +537,15 @@ GET Task 的 scriptProgress 可能包含 completedEpisodeNumbers、failedEpisode
 
 `Candidate={id,subjectId,assetId,source,displayPrompt,taskId,outputIndex}`；source 为 generated/edited/project_upload/library_selected。参考图独立成表，不自动变成候选或定稿。所有媒体仅存 assetId、不存 URL。主体写入修改 revision，媒体与引用写入同事务；候选移除不删除历史，删除主图候选仅清空主图。删除主体释放主体媒体位置并把已有上下文历史标为 sourceDeleted，迟到成功结果不重新创建主体或候选。
 
-D3 文本 action 为 subject_extract/subject_fields。新批量任务使用 `drama.subject_extract@v2`，整项字段整理使用 `drama.subject_fields@v1`，场景描述单栏使用 `drama.subject_fields@v2`。受理时冻结模型与已解析的项目风格。主体提取按分集和段落使用出站预算切块，三类字段整理使用各自的提示词。所有调用使用现有无会话 PromptRuntime 和闭合的 RefTable 引用，默认采样温度 0.2，单次校验修复温度 0.1。编辑栏属性使用角色 `role, appearance, personality, age, gender, background`、场景 `sceneType, timeSetting, atmosphere`、道具 `importance`。属性仍允许额外键，总计最多 32 项。
+D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.subject_extract@v3`，冻结模型、已解析的项目风格、所选分集原文、已审名册、按 itemId 对应的出场表以及已有主体和别名。历史未出站任务保留原模板版本记录，读取原冻结片段并使用当前两阶段执行链。旧快照未保存已有卡时，按冻结的主体 ID 和版本读取同版卡。整项字段整理使用 `drama.subject_fields@v1`，场景描述单栏使用 `drama.subject_fields@v2`。编辑栏属性使用角色 `role, appearance, personality, age, gender, background`、场景 `sceneType, timeSetting, atmosphere`、道具 `importance`，总计最多 32 项。
 
-抽取冻结已发布结构的名册、各正式分集按 itemId 对应的出场表以及已有主体名称与已确认别名。每条新结果须引当前片段的逐字原文，其中含同类完整名称或可唯一定位主体的已确认别名。拉丁字母和数字须匹配完整词，中文名的命中位置须排除嵌在较长已知主体名中的情况。新增别名须与规范名出现在同一条原文证据中，且只归属一个同类主体。可据当前原文补齐出场表漏项，也接受有原文证据的名册外新主体。
+主体发现 `drama.subject_discover@v1` 先用本集出场表、已有主体名称和可唯一定位的已确认别名扫描原文。超出主体名称存储上限的名册项记日志并过滤。匹配忽略空白及间隔号，折叠 ASCII 大小写，检查字母数字词界和嵌套在较长已知名中的短名。已有同类主体共享折叠键时按逐字证据确认归属。证据取完整命中所在的原文句或行，每条最多 240 字。发现按分集最多 4 路并发，超长分集按出站预算预先切块并按顺序处理，前块核实的新主体可承接后块别名。发现输入把按 kind 分组且省略空组的名称清单和本集正文放在同一条消息。模型先核对本集待确认的规范名，再核对其余项目名称。matched 和 aliases 优先按 kind 和规范名归位。省略 kind 或填错合法 kind 时，仅归入全部候选名称中逐字唯一且可承接该条目的规范名。跨类型同名须写明正确的 kind。简称、称谓或组合主体的指代必须逐字摘录本集单段连续原文并归回规范名。已本地核实的出场无需再次提交。补充指代作为本集证据，新增名称与实际指代折叠一致时才压制本集各片段中的重复新增。持久别名须在同一条连续原文中分别完整出现规范名和别名，两处不重叠，按别名在原文中的实际拼写裁定归属。相同拼写只归属一个同类主体。
 
-同一主体保留各集原文证据及该集各片段提取的事实。全局设定按集序取最早有值的事实，以后续事实补空，集内变装仍能从该集事实读取。重新提取所选分集时，新增、保留或撤下的出场都会触发全局模型字段重算。已失去全部依据的模型字段会清除。人工改名、手工设值、清空、删除属性键，以及缺少来源记录的非空设定均继续保留。其它集的关系及取证保留。
+跨集按主体身份合并并保留各集原文证据。超过 54 个主体时以 `SUBJECT_OUTPUT_TOO_LARGE` 结算。已有非空描述和可编辑提示的主体复用原卡。其余主体按冻结模型窗口顺序装批，每批最多 8 个，单主体仍超预算时以 `MODEL_CONTEXT_BUDGET_INSUFFICIENT` 结算。`drama.subject_cards@v1` 最多 4 路并发。输入包括项目风格摘要、闭合主体引用、已有描述与属性，以及按规范名、已归属别名和已核实指代摘取的本集剧本原句。摘录去重并跨集轮询，每集先取一段，再补到每集最多四段，单段最多 200 字，每主体最多 600 字。角色和道具的短对白排在动作和描写之后。场次头可接续首段相邻描写，跳过紧邻一行出场人物信息，遇下一场即停，描写最多 180 字。画卡摘录仅用于模型输入，持久证据沿用发现阶段原句。模型按主体引用返回描述、属性和 80–250 字静态可编辑提示。服务端依据存储和生图预算裁剪提示，接受简短的有效提示，填入该主体的固定一致性约束，由现有图片编译器提供项目风格。描述缺失时沿用已有或已审描述，仍无依据则留空。缺少有效提示时沿用已有提示，无已有提示则留空。合并后的视觉字段写入本轮各出场的事实，各集继续保留自己的证据。
 
-在同一任务锁中，按冻结片段审计角色名册，并追加有原文证据的漏项。新增角色使主体超出 54 项时，停止后续审计及富化，以 SUBJECT_OUTPUT_TOO_LARGE 保留审计前的合并结果。有效文字（Unicode 字母及数字）少于 60 的可编辑提示一次批量扩写为 150–600 字。每项仅使用该提示所属分集片段的有界证据及局部事实，并回填同一片段。确定失败时保留已取得的主结果及调用观测，未知出站结算 unknown 并保留原任务。落库核对项目、工作区、源分集和受影响主体版本，过期结果结算 conflicted。
+发现与视觉卡均为无会话 PromptRuntime 调用，温度 0.2。顶层须为合法 JSON 对象。发现的三个数组可省略，出现时必须为数组，视觉卡必须返回 `items` 数组。数组内无效条目记入脱敏结构化日志，有效条目及已核实的出场保留。首轮正常结束但顶层或数组结构无效时以温度 0.1 执行一次修复，仍无效结算为 `MODEL_OUTPUT_INVALID`。截断结算为 `MODEL_OUTPUT_TRUNCATED`，首轮截断直接结算。等在途调用及观测落地后才结算；失败与未知均保留已有出场，未知出站保留原任务。首次出站前运行时拒绝受理才重新排队。落库核对项目、工作区、源分集和主体版本，过期结果结算 `conflicted`。
+
+全局模型字段按集序取最早有值的事实，以后续事实补空。重新提取所选分集时，新增、保留或撤下的出场都会触发全局模型字段重算。已失去全部依据的模型字段会清除。人工改名、手工设值、清空、删除属性键，以及缺少来源记录的非空设定均继续保留。其它集的关系及证据保留。
 
 图片 action 为 subject_image/subject_edit，使用既有图片应用服务。私有生图提示按美术风格、主体事实、一致性约束、图生图保留句、版式及负向规避的顺序，用中文句号拼接。有风格库条目时，采用 coreDna 和该主体类型的风格说明，以每段前 16 字匹配去重。角色三视图为横向四栏，左侧主视图及右侧正、侧、背全身辅视图均为白底。场景多角度为四栏无人空镜，道具为白底孤立物。用户可编辑提示及生成历史仍使用独立的 displayPrompt，图片编辑历史固定为 null。普通 `/compute/images` 不接受内部可信历史元数据，模型、路由和参考图准入沿用图片底座。
 
@@ -639,7 +641,7 @@ D3 文本 action 为 subject_extract/subject_fields。新批量任务使用 `dra
 
 输入：`{requestId,sourceRevision,episodeIds,modelRef}`；sourceRevision 是 Script 工作区 revision，episodeIds 为 1–200 个不同的本项目分集。
 
-成功：202 Task，action=subject_extract。用现有项目 tasks 接口查询；v2 完成时 output 按主体给出当前名称和事实字段，并返回 `episodeIds` 和 `evidence:[{episodeId,quotes}]`，quotes 为所选分集原文摘录。
+成功：202 Task，action=subject_extract。用现有项目 tasks 接口查询。任务成功后，`output` 按主体给出当前名称和事实字段，并返回 `episodeIds` 和 `evidence:[{episodeId,quotes}]`，quotes 为所选分集原文摘录。
 
 错误：409 SCRIPT_REQUIRED/REVISION_CONFLICT/MODEL_CONTEXT_WINDOW_REQUIRED/MODEL_CONTEXT_BUDGET_INSUFFICIENT；其余见共同约定及供应商契约。
 

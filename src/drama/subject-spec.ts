@@ -10,18 +10,32 @@ import type {
 } from '../prompts/contracts.ts';
 import { formatDataBlock } from '../prompts/envelope.ts';
 import {
-  characterCoverageAuditSystem,
-  evidencedCoverageAuditSystem,
-  evidencedExtractionSystem,
   sceneDescriptionSystem,
-  subjectExtractionSystem,
   subjectFieldsSystem,
-  subjectPromptEnrichSystem,
+  subjectDiscoverSystem,
+  subjectCardsSystem,
+  SEEDREAM5_LITE_CONSTRAINTS,
 } from './prompts/subject-templates.ts';
-import type { ExtractedSubject, SubjectPromptInput } from './subject-contracts.ts';
+import type {
+  ExtractedSubject,
+  FrozenSubjectCard,
+  SubjectFactFields,
+  SubjectKind,
+  SubjectPromptInput,
+} from './subject-contracts.ts';
 import { compileSubjectPrompt } from './subject-compiler.ts';
-import { imagePromptWithinBudget } from '../generations/image/contracts.ts';
-import { proofNames, subjectMentionIndex, subjectNameKey } from './subject-extraction.ts';
+import {
+  IMAGE_MAX_PROMPT_CHARACTERS,
+  imagePromptWithinBudget,
+} from '../generations/image/contracts.ts';
+import {
+  foldSubjectText,
+  isStorableSubjectName,
+  subjectAppearance,
+  namedDiscoveryTarget,
+  subjectIdentityKey,
+} from './subject-extraction.ts';
+import type { prepareSubjectDiscovery } from './subject-extraction.ts';
 
 const subjectKeys = [
   'kind',
@@ -80,10 +94,8 @@ type SubjectIssue = (
   legalCandidates?: readonly string[],
 ) => void;
 const MAX_SUBJECT_ISSUES = 20;
-const MAX_SUBJECTS = 54;
+export const MAX_SUBJECTS = 54;
 const MAX_SUBJECT_ATTRIBUTES = 32;
-const MAX_SUBJECT_QUOTES = 4;
-const MAX_SUBJECT_ALIASES = 8;
 
 function removeExcessEntries(field: string, max: number, length: number): string {
   const first = `${field}[${max}]`;
@@ -98,27 +110,18 @@ function unexpectedFieldMessage(key: string, label = 'field'): string {
   return `Remove the unexpected ${label} ${JSON.stringify(preview)}. See the full key in the path.`;
 }
 
-function subjectName(value: unknown): value is string {
-  return text(value, 400) && value.trim().length > 0 && Array.from(value).length <= 100;
-}
-
 function parseSubjectValues(
   item: Record<string, unknown>,
   input: SubjectPromptInput,
-  characterOnly: boolean,
   table: RefTable<string>,
   report: SubjectIssue,
 ): ExtractedSubject | undefined {
   const { kind, name, description, attributes, displayPrompt, artStyle, constraint, episodeRefs } =
     item;
   const validKind = kind === 'character' || kind === 'scene' || kind === 'prop';
-  if (Object.hasOwn(item, 'kind') && (!validKind || (characterOnly && kind !== 'character')))
-    report(
-      ['kind'],
-      'SUBJECT_KIND_INVALID',
-      characterOnly ? 'Use kind "character".' : 'Use kind "character", "scene" or "prop".',
-    );
-  const validName = subjectName(name);
+  if (Object.hasOwn(item, 'kind') && !validKind)
+    report(['kind'], 'SUBJECT_KIND_INVALID', 'Use kind "character", "scene" or "prop".');
+  const validName = isStorableSubjectName(name);
   if (Object.hasOwn(item, 'name') && !validName)
     report(['name'], 'SUBJECT_NAME_INVALID', 'Provide a nonempty name of up to 100 characters.');
   if (input.subject !== null) {
@@ -160,7 +163,7 @@ function parseSubjectValues(
     report(['attributes'], 'SUBJECT_ATTRIBUTES_INVALID', 'Provide an object with string values.');
 
   const episodeIds: string[] = [];
-  const minRefs = input.subject === null ? 1 : 0;
+  const minRefs = 0;
   const maxRefs = input.episodes.length;
   if (Array.isArray(episodeRefs)) {
     const invalidCount = episodeRefs.length < minRefs || episodeRefs.length > maxRefs;
@@ -237,27 +240,20 @@ function parseSubjectValues(
 function parseSubjects(
   raw: string,
   input: SubjectPromptInput,
-  field: 'subjects' | 'missingCharacters' = 'subjects',
 ): ParseResult<readonly ExtractedSubject[]> {
   const parsed = extractStrictJson(raw);
   if (!parsed.ok) return parsed;
   const value = parsed.value;
   if (Buffer.byteLength(raw) > 512 * 1024 || !record(value))
     return invalid('Provide a JSON object containing the subject array within the output limit.', [
-      field,
+      'subjects',
     ]);
+  const field = 'subjects';
   const items = value[field];
   const issues: ValidationIssue[] = [];
-  const maxItems = input.subject === null ? MAX_SUBJECTS : 1;
-  if (
-    !Array.isArray(items) ||
-    items.length > maxItems ||
-    (input.subject !== null && items.length === 0)
-  ) {
-    const expected =
-      input.subject === null
-        ? `Provide a ${field} array of at most ${maxItems} items.`
-        : `Provide a ${field} array containing exactly one item.`;
+  const maxItems = 1;
+  if (!Array.isArray(items) || items.length > maxItems || items.length === 0) {
+    const expected = 'Provide a subjects array containing exactly one item.';
     issues.push({
       path: [field],
       code: 'SUBJECT_OUTPUT_INVALID',
@@ -278,16 +274,12 @@ function parseSubjects(
 
   if (!Array.isArray(items)) return { ok: false, issues };
   const table = refs(input);
-  const requiresEvidence = input.subject === null && input.roster !== undefined;
-  const expectedKeys = requiresEvidence ? [...subjectKeys, 'evidence', 'aliases'] : subjectKeys;
   const output: ExtractedSubject[] = [];
   const names = new Set<string>();
-  let foldedScript: ReturnType<typeof foldSourceWithOffsets> | undefined;
-  const normalizedSource = () => (foldedScript ??= foldSourceWithOffsets(input.text));
   for (const [index, item] of items.slice(0, MAX_SUBJECTS).entries()) {
     if (issues.length >= MAX_SUBJECT_ISSUES) break;
     const start = issues.length;
-    const name = record(item) && subjectName(item.name) ? item.name.trim() : null;
+    const name = record(item) && isStorableSubjectName(item.name) ? item.name.trim() : null;
     const prefix = `Subject ${index + 1}${name === null ? '' : ` (${JSON.stringify(name)})`}`;
     const report: SubjectIssue = (path, code, message, legalCandidates) => {
       if (issues.length < MAX_SUBJECT_ISSUES)
@@ -302,16 +294,16 @@ function parseSubjects(
       report([], 'SUBJECT_ITEM_INVALID', 'Provide a subject object.');
       continue;
     }
-    for (const key of expectedKeys) {
+    for (const key of subjectKeys) {
       if (!Object.hasOwn(item, key))
         report([key], 'SUBJECT_FIELD_REQUIRED', `Add the required field "${key}".`);
     }
     for (const key of Object.keys(item)) {
-      if (!expectedKeys.includes(key))
+      if (!subjectKeys.includes(key))
         report([key], 'SUBJECT_FIELD_UNEXPECTED', unexpectedFieldMessage(key));
     }
 
-    const row = parseSubjectValues(item, input, field === 'missingCharacters', table, report);
+    const row = parseSubjectValues(item, input, table, report);
     const identity: Pick<ExtractedSubject, 'kind' | 'name'> | undefined =
       item.kind === 'character' || item.kind === 'scene' || item.kind === 'prop'
         ? name === null
@@ -324,206 +316,12 @@ function parseSubjects(
         report(['name'], 'SUBJECT_DUPLICATE', 'Combine this duplicate kind/name into one subject.');
       names.add(key);
     }
-    const proof = requiresEvidence
-      ? extractionProof(item, identity, input, normalizedSource, report)
-      : undefined;
-    if (row === undefined || issues.length !== start) continue;
-    if (proof === undefined) output.push(row);
-    else {
-      const { description, attributes, displayPrompt, artStyle, constraint } = row;
-      output.push({
-        ...row,
-        aliases: proof.aliases,
-        appearances: [
-          {
-            episodeId: row.episodeIds[0]!,
-            facts: [
-              {
-                description,
-                attributes,
-                displayPrompt,
-                artStyle,
-                constraint,
-                evidence: proof.evidence,
-              },
-            ],
-          },
-        ],
-      });
-    }
+    if (row !== undefined && issues.length === start) output.push(row);
   }
   return issues.length ? { ok: false, issues } : { ok: true, value: output };
 }
 
-function normalizeQuoteWhitespace(text: string): string {
-  return text.replace(/\s+/gu, ' ');
-}
-
-// Map collapsed whitespace boundaries back to the original script for the existing name check.
-function foldSourceWithOffsets(source: string) {
-  const boundaries: { end: number; removed: number }[] = [];
-  let removed = 0;
-  const text = source.replace(/\s+/gu, (run: string, offset: number) => {
-    if (run.length > 1) {
-      const end = offset - removed + 1;
-      removed += run.length - 1;
-      boundaries.push({ end, removed });
-    }
-    return ' ';
-  });
-  return {
-    text,
-    originalOffset(offset: number) {
-      let start = 0;
-      let end = boundaries.length;
-      while (start < end) {
-        const middle = Math.floor((start + end) / 2);
-        if (boundaries[middle]!.end <= offset) start = middle + 1;
-        else end = middle;
-      }
-      return offset + (boundaries[start - 1]?.removed ?? 0);
-    },
-  };
-}
-
-function quoteNamesSubject(
-  source: string,
-  quote: string,
-  names: readonly (readonly string[])[],
-  completeNames: readonly string[],
-  normalizedSource: () => ReturnType<typeof foldSourceWithOffsets>,
-): 'missing-quote' | 'missing-name' | 'matched' {
-  let start = source.indexOf(quote);
-  const folded = start === -1 ? normalizedSource() : undefined;
-  const searchable = folded?.text ?? source;
-  if (folded !== undefined) {
-    quote = normalizeQuoteWhitespace(quote);
-    start = searchable.indexOf(quote);
-    if (start === -1) return 'missing-quote';
-  }
-  for (; start >= 0; start = searchable.indexOf(quote, start + 1)) {
-    const from = folded?.originalOffset(start) ?? start;
-    const to = folded?.originalOffset(start + quote.length) ?? start + quote.length;
-    if (
-      names.some((labels) =>
-        labels.every((name) => subjectMentionIndex(source, name, completeNames, from, to) >= 0),
-      )
-    )
-      return 'matched';
-  }
-  return 'missing-name';
-}
-
-function extractionProof(
-  item: Readonly<Record<string, unknown>>,
-  subject: Pick<ExtractedSubject, 'kind' | 'name'> | undefined,
-  input: SubjectPromptInput,
-  normalizedSource: () => ReturnType<typeof foldSourceWithOffsets>,
-  report: SubjectIssue,
-) {
-  const { evidence: quotes, aliases: spellings } = item;
-  const roster = input.roster!;
-  const { kind, name } = subject ?? {};
-  const names = subject
-    ? proofNames(input, subject.kind, subject.name).map((label) => [label])
-    : [[]];
-  const completeNames =
-    name === undefined
-      ? []
-      : [
-          name,
-          ...roster.known
-            .filter((entry) => entry.kind === kind)
-            .flatMap(({ name, aliases }) => [name, ...aliases]),
-          ...roster.reviewed.filter((entry) => entry.kind === kind).map(({ name }) => name),
-          ...roster.listed.filter((entry) => entry.kind === kind).map(({ name }) => name),
-        ];
-  const evidence: string[] = [];
-  if (Array.isArray(quotes)) {
-    if (quotes.length < 1 || quotes.length > MAX_SUBJECT_QUOTES)
-      report(
-        ['evidence'],
-        'SUBJECT_EVIDENCE_INVALID',
-        quotes.length === 0
-          ? 'Provide at least one quote from this episode.'
-          : `Keep at most ${MAX_SUBJECT_QUOTES} quotes. ${removeExcessEntries('evidence', MAX_SUBJECT_QUOTES, quotes.length)}`,
-      );
-    for (const [index, quote] of quotes.slice(0, MAX_SUBJECT_QUOTES).entries()) {
-      const path = ['evidence', index];
-      if (!text(quote, 960) || !quote.trim() || Array.from(quote).length > 240) {
-        report(path, 'SUBJECT_EVIDENCE_INVALID', 'Use a nonempty quote of up to 240 characters.');
-        continue;
-      }
-      const outcome = quoteNamesSubject(input.text, quote, names, completeNames, normalizedSource);
-      if (outcome === 'missing-quote')
-        report(
-          path,
-          'SUBJECT_EVIDENCE_NOT_CONTIGUOUS',
-          'Quote a continuous passage from this episode fragment, keeping the original wording and punctuation.',
-        );
-      else if (outcome === 'missing-name')
-        report(
-          path,
-          'SUBJECT_EVIDENCE_NAME_MISSING',
-          'Use a quote that contains the complete subject name or an unambiguous known alias.',
-        );
-      else if (!evidence.includes(quote)) evidence.push(quote);
-    }
-  } else if (Object.hasOwn(item, 'evidence'))
-    report(
-      ['evidence'],
-      'SUBJECT_EVIDENCE_INVALID',
-      'Provide an array of quotes from this episode.',
-    );
-
-  const aliases: string[] = [];
-  if (Array.isArray(spellings)) {
-    if (spellings.length > MAX_SUBJECT_ALIASES)
-      report(
-        ['aliases'],
-        'SUBJECT_ALIASES_INVALID',
-        `Keep at most ${MAX_SUBJECT_ALIASES} alternate names. ${removeExcessEntries('aliases', MAX_SUBJECT_ALIASES, spellings.length)}`,
-      );
-    for (const [index, alias] of spellings.slice(0, MAX_SUBJECT_ALIASES).entries()) {
-      const path = ['aliases', index];
-      if (
-        !subjectName(alias) ||
-        (name !== undefined && subjectNameKey(alias.trim()) === subjectNameKey(name))
-      ) {
-        report(
-          path,
-          'SUBJECT_ALIAS_INVALID',
-          'Use a nonempty alternate name of up to 100 characters, distinct from the subject name.',
-        );
-        continue;
-      }
-      const spelling = alias.trim();
-      if (
-        name !== undefined &&
-        !evidence.some(
-          (quote) =>
-            quoteNamesSubject(
-              input.text,
-              quote,
-              [[name, spelling]],
-              [...completeNames, spelling],
-              normalizedSource,
-            ) === 'matched',
-        )
-      )
-        report(
-          path,
-          'SUBJECT_ALIAS_EVIDENCE_MISSING',
-          'Provide evidence that names this subject and the alternate spelling together in one quote.',
-        );
-      else aliases.push(spelling);
-    }
-  } else if (Object.hasOwn(item, 'aliases'))
-    report(['aliases'], 'SUBJECT_ALIASES_INVALID', 'Provide an array of alternate names.');
-  return { aliases, evidence };
-}
-
-const propForbiddenTerms =
+const fieldPropForbiddenTerms =
   /背景|景别|运镜|全景|中景|近景|特写|(?:跟拍|环绕|推拉|摇移)镜头|background|camera\s+(?:shot|movement|angle|pan)|close[- ]?up|wide shot/giu;
 
 function displayPromptIssues(
@@ -536,8 +334,8 @@ function displayPromptIssues(
   const issues: Pick<ValidationIssue, 'code' | 'message'>[] = [];
   if (subject.kind === 'prop') {
     const terms = new Set<string>();
-    for (const [match] of subject.displayPrompt.matchAll(propForbiddenTerms))
-      terms.add(normalizeQuoteWhitespace(match).toLowerCase());
+    for (const [match] of subject.displayPrompt.matchAll(fieldPropForbiddenTerms))
+      terms.add(match.replace(/\s+/gu, ' ').toLowerCase());
     if (terms.size > 0) {
       const labels = Array.from(terms, (term) => JSON.stringify(term)).join(', ');
       issues.push({
@@ -573,13 +371,6 @@ function sharedSubjectContext(input: SubjectPromptInput): string {
     formatDataBlock('project', input.context),
     formatDataBlock('episode_refs', refs(input).dictionary),
     formatDataBlock('visual_style', subjectStyleMaterial(input.styleProfile)),
-    ...(input.roster === undefined
-      ? []
-      : [
-          formatDataBlock('reviewed_subjects', JSON.stringify(input.roster.reviewed)),
-          formatDataBlock('known_subjects', JSON.stringify(input.roster.known)),
-          formatDataBlock('episode_appearances', JSON.stringify(input.roster.listed)),
-        ]),
   ].join('\n');
 }
 
@@ -610,24 +401,17 @@ function calibratedSubjectSpec<TInput, TOutput>(
   };
 }
 
-export function subjectSpec(
-  action: 'subject_extract' | 'subject_fields',
+export function subjectFieldsSpec(
   field?: 'description',
-  grounded = false,
 ): StructuredPromptSpec<SubjectPromptInput, readonly ExtractedSubject[]> {
   if (field === 'description') return sceneDescriptionSpec;
   return calibratedSubjectSpec(
-    `drama.${action}@v${grounded ? 2 : 1}`,
+    'drama.subject_fields@v1',
     (input) => ({
-      system:
-        action === 'subject_extract'
-          ? grounded
-            ? evidencedExtractionSystem
-            : subjectExtractionSystem
-          : subjectFieldsSystem(input.subject!.kind),
+      system: subjectFieldsSystem(input.subject!.kind),
       sharedContext: sharedSubjectContext(input),
       prompt: [
-        `Action: ${action}`,
+        'Action: subject_fields',
         formatDataBlock('subject', JSON.stringify(input.subject)),
         formatDataBlock('script', input.text),
       ].join('\n'),
@@ -682,131 +466,431 @@ const sceneDescriptionSpec = calibratedSubjectSpec<SubjectPromptInput, readonly 
   },
 );
 
-interface CoverageInput {
-  readonly source: SubjectPromptInput;
-  readonly characterNames: readonly string[];
+type ReportIssue = (path: ValidationIssue['path'], code: string, message: string) => void;
+
+interface SubjectStageOutput<T> {
+  readonly output: T;
+  readonly issues: readonly ValidationIssue[];
 }
 
-export const characterCoverageAuditSpec = calibratedSubjectSpec<
-  CoverageInput,
-  readonly ExtractedSubject[]
+function subjectStage<TInput, TOutput>(
+  name: 'subject_discover' | 'subject_cards',
+  maxOutputTokens: number,
+  buildInput: (input: TInput) => PromptInput,
+  parse: (root: Record<string, unknown>, input: TInput, report: ReportIssue) => TOutput,
+): StructuredPromptSpec<TInput, SubjectStageOutput<TOutput>> {
+  const optionalArrays = name === 'subject_discover';
+  const keys = optionalArrays ? ['matched', 'added', 'aliases'] : ['items'];
+  const parseAndValidate = (
+    raw: string,
+    input: TInput,
+  ): ParseResult<SubjectStageOutput<TOutput>> => {
+    const json = extractStrictJson(raw);
+    if (!json.ok) return json;
+    if (!record(json.value)) return invalid('Return a JSON object.', []);
+    const root = json.value;
+    const issues: ValidationIssue[] = [];
+    const report: ReportIssue = (path, code, message) => {
+      if (issues.length < MAX_SUBJECT_ISSUES) issues.push({ path, code, message });
+    };
+    for (const key of keys) {
+      if (!(optionalArrays && root[key] === undefined) && !Array.isArray(root[key]))
+        report([key], 'SUBJECT_OUTPUT_INVALID', 'Expected an array of subject entries.');
+    }
+    if (issues.length) return { ok: false, issues };
+    const output = parse(root, input, report);
+    return { ok: true, value: { output, issues } };
+  };
+  return {
+    templateVersion: `drama.${name}@v1`,
+    temperature: 0.2,
+    minOutputTokens: 512,
+    maxOutputTokens,
+    buildInput,
+    parseAndValidate,
+    repair(input, raw, issues) {
+      return {
+        temperature: 0.1,
+        prompt: [
+          buildInput(input).prompt,
+          '上一条结果未能完成解析。按本任务规则仅返回一个完整精简的 JSON 对象。',
+          formatDataBlock('invalid_output', raw),
+          formatDataBlock('validation_issues', JSON.stringify(issues)),
+        ].join('\n'),
+        parse: (text) => parseAndValidate(text, input),
+      };
+    },
+  };
+}
+
+function stageRows(root: Record<string, unknown>, key: string): readonly unknown[] {
+  return (root[key] ?? []) as readonly unknown[];
+}
+
+function sourceLabel(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.isWellFormed() &&
+    !value.includes('\u0000') &&
+    foldSubjectText(value).length > 0
+  );
+}
+
+function discoveryName(value: unknown): value is string {
+  return isStorableSubjectName(value) && foldSubjectText(value).length > 0;
+}
+
+export interface SubjectDiscoveryInput {
+  readonly text: string;
+  readonly episodeId: string;
+  readonly offset?: number;
+  readonly discovery: ReturnType<typeof prepareSubjectDiscovery>;
+  readonly earlierAdded?: ReadonlyMap<string, Pick<ExtractedSubject, 'kind' | 'name'>>;
+}
+
+export interface SubjectDiscoveryContribution {
+  readonly subject: ExtractedSubject;
+  readonly mention?: {
+    readonly type: 'matched' | 'added' | 'existing';
+    readonly spelling: string;
+  };
+}
+
+function parseSubjectDiscovery(
+  root: Record<string, unknown>,
+  { episodeId, text, offset = 0, discovery, earlierAdded }: SubjectDiscoveryInput,
+  report: ReportIssue,
+): readonly SubjectDiscoveryContribution[] {
+  const output: SubjectDiscoveryContribution[] = [];
+  const { targets, names } = discovery;
+  const end = offset + text.length;
+  for (const [index, item] of stageRows(root, 'matched').entries()) {
+    const row = record(item) ? item : undefined;
+    const target = row && discoveryName(row.name) ? targets(row.name, row.kind) : undefined;
+    if (!row || !target) {
+      report(
+        ['matched', index, 'name'],
+        'SUBJECT_NAME_INVALID',
+        'Use an unresolved name from the supplied lists. Specify the kind for a shared name.',
+      );
+      continue;
+    }
+    const { mention } = row;
+    const quote = sourceLabel(mention)
+      ? discovery.mentionQuote(target, mention, offset, end)
+      : undefined;
+    if (typeof mention !== 'string' || !quote) {
+      report(
+        ['matched', index, 'mention'],
+        'SUBJECT_EVIDENCE_NAME_MISSING',
+        'Use a complete mention in the episode.',
+      );
+      continue;
+    }
+    output.push({
+      subject: subjectAppearance(target, episodeId, quote.quote),
+      mention: { type: 'matched', spelling: quote.spelling },
+    });
+  }
+
+  const targetsForAlias = new Map(names);
+  for (const [key, subject] of earlierAdded ?? []) targetsForAlias.set(key, subject);
+  for (const [index, item] of stageRows(root, 'added').entries()) {
+    if (
+      !record(item) ||
+      !discoveryName(item.name) ||
+      (item.kind !== 'character' && item.kind !== 'scene' && item.kind !== 'prop')
+    ) {
+      report(
+        ['added', index],
+        'SUBJECT_ITEM_INVALID',
+        'Use a subject kind and a nonempty name of up to 100 characters.',
+      );
+      continue;
+    }
+    const { kind, name } = item;
+    const target = discovery.addedTarget(kind, name.trim());
+    const subject = target ?? { kind, name: name.trim() };
+    const mention = item.mention === undefined ? name : item.mention;
+    const quote =
+      sourceLabel(mention) && target !== null
+        ? discovery.mentionQuote({ kind, name: name.trim() }, mention, offset, end)
+        : undefined;
+    if (!quote) {
+      report(
+        ['added', index, 'mention'],
+        'SUBJECT_EVIDENCE_NAME_MISSING',
+        'Use an unambiguous complete mention in the episode.',
+      );
+      continue;
+    }
+    targetsForAlias.set(subjectIdentityKey(subject.kind, subject.name), subject);
+    output.push({
+      subject: subjectAppearance(subject, episodeId, quote.quote),
+      mention: { type: target === undefined ? 'added' : 'existing', spelling: quote.spelling },
+    });
+  }
+
+  const aliasTargets = namedDiscoveryTarget(targetsForAlias);
+  for (const [index, item] of stageRows(root, 'aliases').entries()) {
+    if (
+      !record(item) ||
+      !discoveryName(item.name) ||
+      !discoveryName(item.alias) ||
+      foldSubjectText(item.name) === foldSubjectText(item.alias) ||
+      !sourceLabel(item.quote)
+    ) {
+      report(
+        ['aliases', index],
+        'SUBJECT_ALIAS_INVALID',
+        'Provide a name, a distinct alias and a continuous quote.',
+      );
+      continue;
+    }
+    const target = aliasTargets(item.name, item.kind);
+    if (!target) {
+      report(
+        ['aliases', index, 'name'],
+        'SUBJECT_NAME_INVALID',
+        'Use a supplied or verified subject name. Specify the kind for a shared name.',
+      );
+      continue;
+    }
+    const quote = discovery.aliasQuote(target, item.alias, item.quote);
+    if (!quote) {
+      report(
+        ['aliases', index, 'quote'],
+        'SUBJECT_ALIAS_EVIDENCE_MISSING',
+        'Both names must occur together in a continuous source quote.',
+      );
+      continue;
+    }
+    if (!isStorableSubjectName(quote.spelling)) {
+      report(
+        ['aliases', index, 'alias'],
+        'SUBJECT_ALIAS_INVALID',
+        'The original alias does not fit the subject name limit.',
+      );
+      continue;
+    }
+    output.push({ subject: subjectAppearance(target, episodeId, quote.quote, [quote.spelling]) });
+  }
+  return output;
+}
+
+function groupedDiscoveryNames(subjects: readonly Pick<ExtractedSubject, 'kind' | 'name'>[]) {
+  const byKind: Partial<Record<SubjectKind, string[]>> = {};
+  for (const { kind, name } of subjects) (byKind[kind] ??= []).push(name);
+  return JSON.stringify(byKind);
+}
+
+export const subjectDiscoverSpec = subjectStage<
+  SubjectDiscoveryInput,
+  readonly SubjectDiscoveryContribution[]
 >(
-  'drama.subject_character_audit@v1',
-  ({ source, characterNames }) => ({
-    system:
-      source.roster === undefined ? characterCoverageAuditSystem : evidencedCoverageAuditSystem,
-    sharedContext: sharedSubjectContext(source),
+  'subject_discover',
+  STRUCTURED_OUTPUT_BUDGET,
+  ({ text, discovery }) => ({
+    system: subjectDiscoverSystem,
     prompt: [
-      formatDataBlock('extracted_characters', JSON.stringify(characterNames)),
-      formatDataBlock('script', source.text),
+      formatDataBlock('local_verified_names', groupedDiscoveryNames(discovery.matched)),
+      formatDataBlock('episode_unresolved_names', groupedDiscoveryNames(discovery.listed)),
+      formatDataBlock('other_project_names', groupedDiscoveryNames(discovery.known)),
+      formatDataBlock('script', text),
     ].join('\n'),
   }),
-  (raw, input) => parseSubjects(raw, input.source, 'missingCharacters'),
+  parseSubjectDiscovery,
 );
 
-interface PromptCandidate {
-  readonly index: number;
-  readonly subject: ExtractedSubject;
-  readonly scriptExcerpt: string;
+export interface SubjectCardCandidate {
+  readonly subject: Pick<FrozenSubjectCard, 'kind' | 'name'>;
+  readonly existingDescription: string;
+  readonly existingAttributes: FrozenSubjectCard['attributes'];
+  readonly existingPrompt: string;
+  readonly scriptExcerpts: string;
 }
-interface EnrichmentInput {
-  readonly project: Pick<SubjectPromptInput, 'context' | 'styleProfile'>;
-  readonly candidates: readonly PromptCandidate[];
+export interface SubjectCardsInput {
+  readonly styleProfile: SubjectPromptInput['styleProfile'];
+  readonly candidates: readonly SubjectCardCandidate[];
 }
 
-function candidateRefs(input: EnrichmentInput) {
+function cardRefs({ candidates }: SubjectCardsInput) {
   const table = createRefTable(
     'S',
-    input.candidates.map(({ index, subject }) => ({
+    candidates.map(({ subject }, index) => ({
       id: index,
       label: `${index + 1}. ${subject.kind}: ${subject.name}`,
     })),
   );
-  if (!table.ok) throw new TypeError('Invalid frozen subject prompt candidates');
+  if (!table.ok) throw new TypeError('Invalid frozen subject card candidates');
   return table.value;
 }
 
-export function effectiveSubjectPromptLength(value: string): number {
-  return Array.from(value.replace(/[^\p{L}\p{N}]/gu, '')).length;
+function clipText(value: string, length: number): string {
+  return Array.from(value).slice(0, length).join('').trim();
 }
 
-function parseEnrichedPrompts(
-  raw: string,
-  input: EnrichmentInput,
-): ParseResult<ReadonlyMap<number, string>> {
-  const parsed = extractStrictJson(raw);
-  if (!parsed.ok) return parsed;
-  const value = parsed.value;
-  if (
-    !record(value) ||
-    Object.keys(value).length !== 1 ||
-    !Array.isArray(value.items) ||
-    value.items.length !== input.candidates.length
-  )
-    return invalid('Provide exactly one enriched prompt per declared subject.');
-  const table = candidateRefs(input);
-  const candidates = new Map(input.candidates.map(({ index, subject }) => [index, subject]));
-  const output = new Map<number, string>();
-  for (const [position, item] of value.items.entries()) {
-    if (
-      !record(item) ||
-      Object.keys(item).length !== 2 ||
-      typeof item.ref !== 'string' ||
-      !text(item.displayPrompt, 2400)
-    )
-      return invalid('An enriched subject requires a reference and a displayPrompt.');
-    const reference = table.resolve(item.ref);
-    if (!reference.ok) return reference;
-    const index = reference.value;
-    const displayPrompt = item.displayPrompt.trim();
-    const length = effectiveSubjectPromptLength(displayPrompt);
-    if (output.has(index) || length < 150 || Array.from(displayPrompt).length > 600)
-      return invalid('Each declared subject must receive one 150–600 character prompt.');
-    const subject = candidates.get(index)!;
-    const issues = displayPromptIssues({ ...subject, displayPrompt }, input.project.styleProfile);
-    if (issues.length > 0)
-      return {
-        ok: false,
-        issues: issues.map(({ code, message }) => ({
-          path: ['items', position, 'displayPrompt'],
-          code,
-          message: `Subject ${index + 1} (${JSON.stringify(subject.name)}): ${message}`,
-        })),
-      };
-    output.set(index, displayPrompt);
+function softText(value: unknown): string {
+  return typeof value === 'string' && value.isWellFormed() && !value.includes('\u0000')
+    ? value.trim()
+    : '';
+}
+
+function cardAttributes(
+  kind: SubjectKind,
+  raw: unknown,
+  existing: Readonly<Record<string, string>>,
+) {
+  const fields = new Map<string, string>();
+  for (const source of [record(raw) ? raw : {}, existing]) {
+    const valid = Object.fromEntries(
+      Object.entries(source).filter(
+        (entry): entry is [string, string] =>
+          softText(entry[0]).length > 0 &&
+          typeof entry[1] === 'string' &&
+          entry[1].isWellFormed() &&
+          !entry[1].includes('\u0000'),
+      ),
+    );
+    const normalized = extractedAttributes(kind, valid);
+    const entries = Object.entries(normalized);
+    if (kind === 'scene') {
+      for (const key of ['timeSetting', 'sceneType'])
+        if (normalized[key] !== undefined) entries.unshift([key, normalized[key]]);
+    }
+    for (const [key, value] of entries) {
+      const clipped = clipText(key, 50);
+      if (!fields.has(clipped)) fields.set(clipped, clipText(value, 1000));
+      if (fields.size === MAX_SUBJECT_ATTRIBUTES) return Object.fromEntries(fields);
+    }
   }
-  return { ok: true, value: output };
+  return Object.fromEntries(fields);
 }
 
-export const subjectPromptEnrichSpec = calibratedSubjectSpec<
-  EnrichmentInput,
-  ReadonlyMap<number, string>
+export function completeSubjectCard(
+  { subject, existingDescription, existingAttributes, existingPrompt }: SubjectCardCandidate,
+  style: SubjectCardsInput['styleProfile'],
+  item?: Readonly<Record<string, unknown>>,
+): SubjectFactFields {
+  const description = clipText(softText(item?.description) || existingDescription, 3000);
+  let displayPrompt = clipText(softText(item?.displayPrompt) || existingPrompt, 3000);
+  const artStyle = '';
+  const constraint = SEEDREAM5_LITE_CONSTRAINTS[subject.kind];
+  const compilerInput = { kind: subject.kind, displayPrompt, constraint, artStyle };
+  if (!imagePromptWithinBudget(compileSubjectPrompt(compilerInput, style, 'three_view', true))) {
+    const fixed = compileSubjectPrompt(
+      { ...compilerInput, displayPrompt: '' },
+      style,
+      'three_view',
+      true,
+    );
+    const available = Math.max(0, IMAGE_MAX_PROMPT_CHARACTERS - fixed.length - 1);
+    displayPrompt = displayPrompt
+      .slice(0, available)
+      .replace(/[\uD800-\uDBFF]$/u, '')
+      .trimEnd();
+  }
+  return {
+    description,
+    attributes: cardAttributes(subject.kind, item?.attributes, existingAttributes),
+    displayPrompt,
+    artStyle,
+    constraint,
+  };
+}
+
+function parseSubjectCards(
+  root: Record<string, unknown>,
+  input: SubjectCardsInput,
+  report: ReportIssue,
+): ReadonlyMap<number, SubjectFactFields> {
+  const table = cardRefs(input);
+  const output = new Map<number, SubjectFactFields>();
+  for (const [index, item] of stageRows(root, 'items').entries()) {
+    const ref = record(item) && typeof item.ref === 'string' ? table.resolve(item.ref) : undefined;
+    if (!record(item) || ref?.ok !== true) {
+      report(['items', index, 'ref'], 'UNKNOWN_REF_CODE', 'Use a declared subject reference.');
+      continue;
+    }
+    if (output.has(ref.value)) {
+      report(['items', index, 'ref'], 'SUBJECT_DUPLICATE', 'Return each subject reference once.');
+      continue;
+    }
+    for (const field of ['description', 'displayPrompt'] as const) {
+      const value = item[field];
+      if (
+        value !== undefined &&
+        (typeof value !== 'string' || !value.isWellFormed() || value.includes('\u0000'))
+      )
+        report(['items', index, field], 'SUBJECT_FIELD_INVALID', 'Use a string for this field.');
+    }
+    if (
+      item.attributes !== undefined &&
+      (!record(item.attributes) ||
+        Object.values(item.attributes).some((value) => typeof value !== 'string'))
+    )
+      report(
+        ['items', index, 'attributes'],
+        'SUBJECT_ATTRIBUTES_INVALID',
+        'Use a string dictionary.',
+      );
+    output.set(
+      ref.value,
+      completeSubjectCard(input.candidates[ref.value]!, input.styleProfile, item),
+    );
+  }
+  for (const [index] of input.candidates.entries()) {
+    if (!output.has(index))
+      report(
+        ['items'],
+        'SUBJECT_FIELD_REQUIRED',
+        `No card was returned for ${table.encode(index)}.`,
+      );
+  }
+  return output;
+}
+
+function cardStyleSummary(style: SubjectCardsInput['styleProfile']) {
+  return JSON.stringify(
+    typeof style === 'string'
+      ? { coreDna: clipText(style, 600) }
+      : {
+          coreDna: clipText(style.coreDna, 400),
+          characterCue: clipText(style.characterCue, 200),
+          sceneCue: clipText(style.sceneCue, 200),
+          propCue: clipText(style.propCue, 200),
+        },
+  );
+}
+
+export const subjectCardsSpec = subjectStage<
+  SubjectCardsInput,
+  ReadonlyMap<number, SubjectFactFields>
 >(
-  'drama.subject_prompt_enrich@v1',
+  'subject_cards',
+  STRUCTURED_OUTPUT_BUDGET,
   (input) => {
-    const table = candidateRefs(input);
+    const table = cardRefs(input);
     return {
-      system: subjectPromptEnrichSystem,
+      system: subjectCardsSystem,
       sharedContext: [
-        formatDataBlock('project', input.project.context),
-        formatDataBlock('visual_style', subjectStyleMaterial(input.project.styleProfile)),
+        formatDataBlock('visual_style', cardStyleSummary(input.styleProfile)),
         formatDataBlock('subject_refs', table.dictionary),
       ].join('\n'),
       prompt: formatDataBlock(
         'subjects',
         JSON.stringify(
-          input.candidates.map(({ index, subject, scriptExcerpt }) => ({
+          input.candidates.map((candidate, index) => ({
             ref: table.encode(index),
-            kind: subject.kind,
-            name: subject.name,
-            description: subject.description,
-            attributes: subject.attributes,
-            displayPrompt: subject.displayPrompt,
-            scriptExcerpt,
+            kind: candidate.subject.kind,
+            name: candidate.subject.name,
+            existingDescription: candidate.existingDescription,
+            existingAttributes: candidate.existingAttributes,
+            scriptExcerpts: candidate.scriptExcerpts,
           })),
         ),
       ),
     };
   },
-  parseEnrichedPrompts,
+  parseSubjectCards,
 );

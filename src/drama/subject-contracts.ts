@@ -98,6 +98,10 @@ export interface KnownSubject {
   readonly name: string;
   readonly aliases: readonly string[];
 }
+export type FrozenSubjectCard = Pick<
+  SubjectRow,
+  'kind' | 'name' | 'description' | 'attributes' | 'displayPrompt'
+>;
 export interface SubjectRoster {
   readonly reviewed: readonly StructureSubject[];
   readonly known: readonly KnownSubject[];
@@ -122,6 +126,7 @@ export interface SubjectTaskPlan {
     readonly episodeNumber?: number;
   })[];
   readonly chunks: readonly SubjectPromptInput[];
+  readonly knownCards?: readonly FrozenSubjectCard[];
   readonly field?: 'description';
 }
 export interface SubjectTaskRow extends Omit<TaskRow, 'action' | 'input' | 'output'> {

@@ -167,29 +167,7 @@ export async function prepareStoryboardMilestone(f: Fixture, episodeNumber: 1 | 
     ]),
   );
   const episode = episodes[episodeNumber - 1]!;
-  for (const [index, { text }] of drafts.entries()) {
-    f.respond(
-      JSON.stringify({
-        subjects: [
-          {
-            kind: 'character',
-            name: '阿青',
-            description: '撑折伞的青年人',
-            attributes: { appearance: index === 1 ? '棕色雨衣' : '青色长衫' },
-            displayPrompt: '穿青色长衫的阿青立于雨巷',
-            artStyle: '',
-            constraint: '',
-            episodeRefs: ['E01'],
-            evidence: [text],
-            aliases: [],
-          },
-        ],
-      }),
-    );
-  }
-  for (let index = 0; index < episodes.length; index++) {
-    f.respond('{"missingCharacters":[]}');
-  }
+  for (let index = 0; index < episodes.length; index++) f.respond('{}');
   const fittedAppearance =
     '黑发齐耳，眉毛平直，左侧衣襟缝有暗纹。青色长衫是旧棉布，袖口略深，掌心撑一把带竹骨的灰布折伞。'.repeat(
       4,
@@ -282,8 +260,8 @@ export async function prepareStoryboardMilestone(f: Fixture, episodeNumber: 1 | 
   expect(director).toContain('发布时采用的整集时长规划参考为 60 秒');
   expect(director).not.toContain('规划参考为 90 秒');
   expect(director).toContain(description);
-  expect(director).toContain(episodeNumber === 2 ? '棕色雨衣' : '青色长衫');
-  if (episodeNumber === 2) expect(director).not.toContain('青色长衫是旧棉布');
+  expect(director).toContain(episode.text);
+  expect(director).toContain(fittedAppearance);
   let current = await call<{ set: StoryboardSetRow; shots: ShotRow[] }>(storyboard);
   expect(current).toMatchObject({ set: { version: 1 }, shots: [{ subjectIds: [subject.id] }] });
   if (episodeNumber === 2) {

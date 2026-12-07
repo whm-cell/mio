@@ -18,6 +18,7 @@ import {
 import { makeChatRouteFixture } from '../providers/fixtures/onelink-routes-fixture.ts';
 import { protocolResponse } from '../onelink/fixture.ts';
 import { dramaFixture } from './fixture.ts';
+import { promptMessages } from './script-plan-fixture.ts';
 
 let f: Awaited<ReturnType<typeof dramaFixture>>;
 let modelRef: string;
@@ -821,23 +822,32 @@ it('matches workbook speakers using aliases proven by extraction and preserves a
     '黑发束成道髻，一支旧木簪从发髻右侧穿出，两鬓夹杂银丝。高颧骨下留着斑白短须，宽松深褐色道袍下摆布满尘土，腰间以黑绳束紧。左手握竹柄布伞。';
   f.respond(
     JSON.stringify({
-      subjects: [
-        {
-          kind: 'character',
-          name: '张三丰',
-          description: '在城门等候的道士',
-          attributes: { appearance: '深褐色道袍' },
-          displayPrompt: appearance,
-          artStyle: '',
-          constraint: '',
-          episodeRefs: ['E01'],
-          evidence: proof,
-          aliases: ['老道', '老张'],
-        },
+      added: [{ kind: 'character', name: '张三丰' }],
+      aliases: [
+        { name: '张三丰', alias: '老道', quote: proof[0] },
+        { name: '张三丰', alias: '老张', quote: proof[1] },
       ],
     }),
   );
-  f.respond('{"missingCharacters":[]}');
+  f.modelResponses.push(async (request) => {
+    const prompt = promptMessages(await request.json()).at(-1)!;
+    const refs = [...prompt.matchAll(/"ref":"(S\d+)","kind":"[^"]+","name":"([^"]+)"/gu)];
+    return protocolResponse(
+      request,
+      JSON.stringify({
+        items: refs.map(([, ref, name]) =>
+          name === '张三丰'
+            ? {
+                ref,
+                description: '在城门等候的道士',
+                attributes: { appearance: '深褐色道袍' },
+                displayPrompt: appearance,
+              }
+            : { ref, description: name, attributes: {}, displayPrompt: name },
+        ),
+      }),
+    );
+  });
   const script = `${projectPath(projectId)}/script`;
   const current = await json<{ revision: number }>(await api(script));
   const extracted = await json<{ id: string }>(
@@ -851,7 +861,12 @@ it('matches workbook speakers using aliases proven by extraction and preserves a
   );
   expect(await task(projectId, extracted.id)).toMatchObject({
     state: 'succeeded',
-    output: [{ name: '张三丰', evidence: [{ episodeId: episode.id, quotes: proof }] }],
+    output: expect.arrayContaining([
+      expect.objectContaining({
+        name: '张三丰',
+        evidence: [{ episodeId: episode.id, quotes: proof }],
+      }),
+    ]),
   });
   const { items: characters } = await json<{ items: { id: string; name: string }[] }>(
     await api(`${projectPath(projectId)}/subjects?kind=character`),

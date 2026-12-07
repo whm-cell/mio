@@ -1,3 +1,4 @@
+import { epochMs } from '@mio/foundation/time';
 import { sha256Bytes } from '@mio/foundation/hash';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createLogger } from '@mio/foundation/logging';
@@ -173,6 +174,7 @@ async function inspectOutput(
   sha256: string,
   signal: AbortSignal,
 ) {
+  const expiresAt = epochMs() + AUDIO_VIDEO_REFERENCE.writeWindowMs;
   if (videoReferenceAssetId) {
     await assets.rememberObject(job.owner_id, audioVideoReferenceKey(videoReferenceAssetId));
   }
@@ -185,7 +187,9 @@ async function inspectOutput(
       etag,
       purpose: 'output',
       sha256,
-      ...(videoReferenceAssetId ? { videoReferenceAssetId } : {}),
+      ...(videoReferenceAssetId
+        ? { videoReferenceAssetId, videoReferenceExpiresAt: expiresAt }
+        : {}),
     },
     signal,
   );

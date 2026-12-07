@@ -188,7 +188,12 @@ it('reserves one observation across two shots and takes over the exact input in 
       certifiedImages: true,
       certifiedVideos: true,
       referenceAudio: true,
-      referenceAudioLimits: { maxAudios: 3, maxInputs: 15, requiresVisual: true },
+      referenceAudioLimits: {
+        maxAudios: 3,
+        maxInputs: 15,
+        requiresVisual: true,
+        maxTotalDurationMs: 15_000,
+      },
     });
     await expect(f.native.preflightForBusiness(other, [first])).rejects.toMatchObject({
       status: 404,

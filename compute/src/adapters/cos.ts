@@ -1,3 +1,4 @@
+import { epochMs } from '@mio/foundation/time';
 import COS from 'cos-nodejs-sdk-v5';
 import type { IncomingHttpHeaders, IncomingMessage } from 'node:http';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
@@ -320,10 +321,12 @@ export class ObjectStore {
     directory: string,
     executionId: string,
     digest: MediaDigest & { md5: string },
+    expiresAt: number,
     signal: AbortSignal,
   ): Promise<string> {
     let object = await this.head(key, signal);
     if (!object) {
+      if (epochMs() >= expiresAt) throw new Error('EXECUTION_TIMEOUT');
       try {
         await this.#put(
           key,

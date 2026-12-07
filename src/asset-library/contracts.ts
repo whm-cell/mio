@@ -31,6 +31,7 @@ export interface HistoryRegistration {
 }
 export interface AudioAssetEvent {
   readonly ownerId: string;
+  readonly discardVoiceReferenceAssetId?: string;
   readonly history?: HistoryRegistration;
   /** Only verified producer-owned outputs, never the user's input sample upload. */
   readonly bootstrapAssetIds?: readonly string[];

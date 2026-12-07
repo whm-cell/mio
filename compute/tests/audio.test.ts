@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -105,7 +106,11 @@ it('parses exact resource identities and applies purpose-specific bounds before 
   ])
     expect(() => parseAudioInspectCommandV1(invalid)).toThrow('AUDIO_MESSAGE_INVALID');
   const output = { ...request, purpose: 'output' };
-  const derivedInput = { ...request.input, videoReferenceAssetId: randomUUID() };
+  const derivedInput = {
+    ...request.input,
+    videoReferenceAssetId: randomUUID(),
+    videoReferenceExpiresAt: Date.now() + 120_000,
+  };
   expect(parseAudioInspectCommandV1({ ...output, input: derivedInput }).input).toEqual(
     derivedInput,
   );
@@ -188,7 +193,11 @@ it('derives and fully decodes a four-second MP3 from the existing downloaded aud
   const command = {
     ...req,
     purpose: 'output' as const,
-    input: { ...req.input, videoReferenceAssetId: assetId },
+    input: {
+      ...req.input,
+      videoReferenceAssetId: assetId,
+      videoReferenceExpiresAt: Date.now() + 120_000,
+    },
   };
   const ack = vi.fn();
   await worker.handle(command, ack);
@@ -201,6 +210,7 @@ it('derives and fully decodes a four-second MP3 from the existing downloaded aud
       size: expect.any(Number),
       sha256: expect.stringMatching(/^[0-9a-f]{64}$/),
     }),
+    expect.any(Number),
     expect.any(AbortSignal),
   );
   const result = parseAudioInspectResultV1(publishAudio.mock.calls[0]![0]);
@@ -299,3 +309,91 @@ it('uses the process-wide probe slot through confirmation and keeps encode admis
   expect(slots.available('probe')).toBe(true);
   expect(ack).toHaveBeenCalledOnce();
 });
+
+it('converts short Layer II audio detected in the MP3 demuxer into a real Layer III reference', async () => {
+  const path = join(directory, 'layer-ii.mp3');
+  execFileSync(
+    'ffmpeg',
+    [
+      '-nostdin',
+      '-y',
+      '-v',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=440:sample_rate=32000',
+      '-t',
+      '3',
+      '-c:a',
+      'mp2',
+      '-f',
+      'mp2',
+      path,
+    ],
+    { timeout: 10_000, stdio: 'ignore' },
+  );
+  const f = fixture(await readFile(path));
+  const assetId = randomUUID();
+  await f.worker.handle(
+    {
+      ...f.req,
+      purpose: 'output',
+      input: {
+        ...f.req.input,
+        videoReferenceAssetId: assetId,
+        videoReferenceExpiresAt: Date.now() + 120_000,
+      },
+    },
+    vi.fn(),
+  );
+  expect(f.publishAudio.mock.calls[0]![0]).toMatchObject({
+    state: 'succeeded',
+    inspection: {
+      format: 'mp3',
+      codec: 'mp2',
+      videoReference: { assetId, durationMs: expect.any(Number) },
+    },
+  });
+  expect(f.publishVoiceReference).toHaveBeenCalledOnce();
+});
+
+it.each(['queued', 'in-flight'] as const)(
+  'closes a %s reference write after its original dispatch deadline',
+  async (phase) => {
+    const f = fixture(wave(11));
+    const now = Date.now();
+    const expiresAt = now + (phase === 'queued' ? -1 : 120_000);
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      if (phase === 'in-flight') {
+        const download = f.downloadAudio.getMockImplementation()!;
+        f.downloadAudio.mockImplementationOnce(async (...args) => {
+          const result = await download(...args);
+          clock.mockReturnValue(expiresAt + 1);
+          return result;
+        });
+      }
+      await f.worker.handle(
+        {
+          ...f.req,
+          purpose: 'output',
+          input: {
+            ...f.req.input,
+            videoReferenceAssetId: randomUUID(),
+            videoReferenceExpiresAt: expiresAt,
+          },
+        },
+        vi.fn(),
+      );
+      expect(f.downloadAudio).toHaveBeenCalledTimes(phase === 'queued' ? 0 : 1);
+      expect(f.publishVoiceReference).not.toHaveBeenCalled();
+      expect(f.publishAudio.mock.calls[0]![0]).toMatchObject({
+        state: 'failed',
+        errorCode: 'AUDIO_INSPECTION_TIMEOUT',
+      });
+    } finally {
+      clock.mockRestore();
+    }
+  },
+);

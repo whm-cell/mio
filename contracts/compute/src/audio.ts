@@ -12,6 +12,7 @@ export const AUDIO_VIDEO_REFERENCE = {
   minDurationMs: 2000,
   targetDurationMs: 4000,
   maxDurationMs: 5000,
+  writeWindowMs: 120_000,
 } as const;
 
 export function audioVideoReferenceKey(assetId: string) {
@@ -40,6 +41,7 @@ interface AudioObject {
   etag: string;
   sha256?: string;
   videoReferenceAssetId?: string;
+  videoReferenceExpiresAt?: number;
 }
 
 export interface AudioVideoReference {
@@ -159,7 +161,8 @@ export function parseAudioInspectCommandV1(value: unknown): AudioInspectCommandV
   const input = object(message.input);
   const keys = ['assetId', 'key', 'sizeBytes', 'etag'];
   if (Object.hasOwn(input, 'sha256')) keys.push('sha256');
-  if (Object.hasOwn(input, 'videoReferenceAssetId')) keys.push('videoReferenceAssetId');
+  const writesReference = Object.hasOwn(input, 'videoReferenceAssetId');
+  if (writesReference) keys.push('videoReferenceAssetId', 'videoReferenceExpiresAt');
   fields(input, keys);
   if (
     message.version !== 1 ||
@@ -174,10 +177,11 @@ export function parseAudioInspectCommandV1(value: unknown): AudioInspectCommandV
     !boundedInteger(input.sizeBytes, 1, AUDIO_INSPECTION_LIMITS[message.purpose].maxBytes) ||
     !validEtag(input.etag) ||
     (Object.hasOwn(input, 'sha256') && !isDigest(input.sha256)) ||
-    (Object.hasOwn(input, 'videoReferenceAssetId') &&
+    (writesReference &&
       (message.purpose !== 'output' ||
         !id(input.videoReferenceAssetId) ||
-        input.videoReferenceAssetId === input.assetId))
+        input.videoReferenceAssetId === input.assetId ||
+        !boundedInteger(input.videoReferenceExpiresAt, 1, Number.MAX_SAFE_INTEGER)))
   )
     return invalid();
   const rawPrefix = `mio/raw/${input.assetId}/`;
@@ -197,7 +201,10 @@ export function parseAudioInspectCommandV1(value: unknown): AudioInspectCommandV
       etag: input.etag,
       ...(typeof input.sha256 === 'string' ? { sha256: input.sha256 } : {}),
       ...(typeof input.videoReferenceAssetId === 'string'
-        ? { videoReferenceAssetId: input.videoReferenceAssetId }
+        ? {
+            videoReferenceAssetId: input.videoReferenceAssetId,
+            videoReferenceExpiresAt: input.videoReferenceExpiresAt as number,
+          }
         : {}),
     },
   };

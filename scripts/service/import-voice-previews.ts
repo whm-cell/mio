@@ -6,6 +6,7 @@ import { checkAssetSchema } from '../../src/assets/schema.ts';
 import { createCosStorage } from '../../src/integrations/cos.ts';
 import { readProviderConfig } from '../../src/providers/config.ts';
 import { checkProviderSchema } from '../../src/providers/schema.ts';
+import { createProviderStore } from '../../src/providers/store.ts';
 import {
   applyVoicePreviewMigration,
   backfillClonedVoiceReferences,
@@ -153,24 +154,58 @@ export async function runVoicePreviewImport(argv: string[]): Promise<number> {
       whitelist: Boolean(providerConfig.catalogWhitelist),
       stagingDirectory: resolve(args.stagingDirectory),
     };
-    const plans = args.allOwners
+    let plans = args.allOwners
       ? await planAllVoicePreviewMigrations(providerPool, options)
       : [await planVoicePreviewMigration(providerPool, { ...options, ownerId: args.ownerId! })];
+    const registrations = plans.flatMap((plan) =>
+      plan.registrations.map((voice) => ({ plan, voice })),
+    );
+    let registered = 0;
+    if (objects && registrations.length > 0) {
+      const store = await createProviderStore(providerConfig);
+      try {
+        for (const { plan, voice } of registrations) {
+          const result = await store.registerSystemVoice(
+            {
+              ownerId: plan.ownerId,
+              modelRef: 'onelink:model:' + plan.modelKey,
+              upstreamId: voice.upstreamId,
+              name: voice.name,
+              evidence: 'Existing verified system voice registration ' + voice.sourceVoiceRef,
+            },
+            true,
+            true,
+          );
+          if (!result.exists && result.voiceRef !== null) registered++;
+        }
+      } finally {
+        await store.close();
+      }
+      plans = await planAllVoicePreviewMigrations(providerPool, options);
+    }
     const entries = plans.flatMap((plan) => plan.entries);
     const shortReferences = entries.filter((entry) => entry.reference);
     if (!objects) {
       const alreadyBound = entries.filter((entry) => entry.alreadyBound).length;
+      const plannedShort = registrations.filter(({ voice }) => voice.durationMs >= 2000).length;
       console.log(
         JSON.stringify({
           mode: 'preview',
           modelId: options.modelId,
           owners: plans.length,
           ...(!args.allOwners ? { ownerId: args.ownerId, providerId: plans[0]!.providerId } : {}),
-          count: entries.length,
+          count: entries.length + registrations.length,
           totalBytes: plans.reduce((sum, plan) => sum + plan.totalBytes, 0),
           alreadyBound,
-          pending: entries.length - alreadyBound,
-          shortReferences: shortReferences.length,
+          pending:
+            entries.filter(
+              (entry) =>
+                !entry.alreadyBound || (entry.reference !== null && !entry.referenceAlreadyBound),
+            ).length + registrations.length,
+          shortReferences: shortReferences.length + plannedShort,
+          plannedRegistrations: registrations.length,
+          pendingShortReferences:
+            shortReferences.filter((entry) => !entry.referenceAlreadyBound).length + plannedShort,
           writes: 0,
         }),
       );
@@ -194,6 +229,7 @@ export async function runVoicePreviewImport(argv: string[]): Promise<number> {
         mode: 'apply',
         ...totals,
         ...holds,
+        registered,
         count: entries.length,
         owners: plans.length,
       }),

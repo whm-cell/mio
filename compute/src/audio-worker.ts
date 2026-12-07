@@ -1,3 +1,4 @@
+import { epochMs } from '@mio/foundation/time';
 import type {
   AudioInspectCommandV1,
   AudioInspectFailure,
@@ -78,6 +79,9 @@ export class AudioWorker {
     executionId: string,
   ): Promise<AudioInspection> {
     const { input } = command;
+    const expiresAt = input.videoReferenceExpiresAt;
+    if (expiresAt !== undefined && epochMs() >= expiresAt)
+      throw new MediaError('EXECUTION_TIMEOUT');
     const local = { ...command, inspectionId: executionId };
     const inspectionId = local.inspectionId;
     try {
@@ -108,12 +112,15 @@ export class AudioWorker {
         inspection.durationMs,
         signal,
       );
+      if (expiresAt === undefined || epochMs() >= expiresAt)
+        throw new MediaError('EXECUTION_TIMEOUT');
       this.slots.phase(executionId, 'finalizing');
       const etag = await this.store.publishVoiceReference(
         audioVideoReferenceKey(assetId),
         this.scratch,
         inspectionId,
         digest,
+        expiresAt,
         signal,
       );
       return {
@@ -155,7 +162,10 @@ export class AudioWorker {
     ack: () => void,
     executionId: string,
   ): Promise<void> {
-    const signal = AbortSignal.any([this.stop, AbortSignal.timeout(150_000)]);
+    const deadline = command.input.videoReferenceExpiresAt;
+    const durationMs =
+      deadline === undefined ? 150_000 : Math.max(0, Math.min(150_000, deadline - epochMs()));
+    const signal = AbortSignal.any([this.stop, AbortSignal.timeout(durationMs)]);
     const base = {
       version: 1 as const,
       type: 'audio.inspect.result' as const,

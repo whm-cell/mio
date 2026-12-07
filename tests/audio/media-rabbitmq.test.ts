@@ -86,7 +86,12 @@ it('routes out-of-order results to independent stream cursors', async () => {
         sha256: 'b'.repeat(64),
         etag: '"reference"',
       };
-      const first = { ...input(), purpose: 'output' as const, videoReferenceAssetId: referenceId };
+      const first = {
+        ...input(),
+        purpose: 'output' as const,
+        videoReferenceAssetId: referenceId,
+        videoReferenceExpiresAt: Date.now() + 120_000,
+      };
       const second = input();
       const seen = new Set<string>();
       const workerFailure = Promise.withResolvers<never>();

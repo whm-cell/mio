@@ -11,6 +11,7 @@ import { selectAudioModel } from '../../src/providers/audio-admission.ts';
 import { providerModelStateSQL } from '../../src/providers/state.ts';
 import {
   createAudioAssetOutbox,
+  enqueueAudioAssetEvent,
   enqueueAudioVoiceAssets,
 } from '../../src/audio/jobs/asset-outbox.ts';
 import type { ProviderState } from '../../src/providers/state.ts';
@@ -39,7 +40,7 @@ export interface StagedVoicePreview extends StagedRecording {
 }
 
 export interface VoicePreviewManifest {
-  version: 1;
+  version: 1 | 2;
   sourceManifestSha256: string;
   entries: StagedVoicePreview[];
 }
@@ -50,6 +51,10 @@ interface VoiceRow {
   preview_asset_id: string | null;
   video_reference_asset_id: string | null;
   video_reference_duration_ms: number | null;
+  registration_model_key: string | null;
+  present: boolean;
+  clone_status: string;
+  deleted_at: Date | null;
 }
 
 export interface PlannedVoicePreview extends StagedVoicePreview {
@@ -58,7 +63,14 @@ export interface PlannedVoicePreview extends StagedVoicePreview {
   assetId: string;
   objectKey: string;
   alreadyBound: boolean;
+  referenceAlreadyBound: boolean;
   reference: (StagedRecording & { assetId: string }) | null;
+}
+
+interface SystemVoiceRegistration {
+  readonly upstreamId: string;
+  readonly name: string;
+  readonly sourceVoiceRef: string;
 }
 
 export interface VoicePreviewPlan {
@@ -71,6 +83,7 @@ export interface VoicePreviewPlan {
   adaptationVersion: number;
   whitelist: boolean;
   entries: PlannedVoicePreview[];
+  registrations: (SystemVoiceRegistration & { durationMs: number; sizeBytes: number })[];
   totalBytes: number;
 }
 
@@ -150,7 +163,7 @@ function stagedManifest(value: unknown): VoicePreviewManifest {
     Object.keys(value).some(
       (key) => !['version', 'sourceManifestSha256', 'entries'].includes(key),
     ) ||
-    value.version !== 1 ||
+    (value.version !== 1 && value.version !== 2) ||
     typeof value.sourceManifestSha256 !== 'string' ||
     !/^[a-f0-9]{64}$/.test(value.sourceManifestSha256) ||
     !Array.isArray(value.entries) ||
@@ -219,7 +232,7 @@ function stagedManifest(value: unknown): VoicePreviewManifest {
         : { shortReference: shortReference as unknown as StagedRecording }),
     };
   });
-  return { version: 1, sourceManifestSha256: value.sourceManifestSha256, entries };
+  return { version: value.version, sourceManifestSha256: value.sourceManifestSha256, entries };
 }
 
 export async function inspectMp3(path: string): Promise<number> {
@@ -318,7 +331,7 @@ export async function stageVoicePreviews(options: {
   const unexpected = (await readdir(filesDirectory)).filter((file) => !expected.has(file));
   if (unexpected.length > 0) throw new Error('VOICE_PREVIEW_STAGING_EXTRA_FILE');
   const manifest: VoicePreviewManifest = {
-    version: 1,
+    version: 2,
     sourceManifestSha256: sha256(source.raw),
     entries: staged,
   };
@@ -336,7 +349,15 @@ export async function loadStagedVoicePreviews(
   const { value } = await readBoundedJson(resolve(root, 'manifest.json'), STAGED_MANIFEST_LIMIT);
   const manifest = stagedManifest(value);
   await mapConcurrent(manifest.entries, 8, async (entry) => {
-    await stagedBytes(resolve(root, 'files', entry.file), entry);
+    const source = resolve(root, 'files', entry.file);
+    await stagedBytes(source, entry);
+    if (manifest.version === 1) {
+      entry.durationMs = await inspectMp3(source);
+      if (entry.durationMs > maxDurationMs && !entry.shortReference)
+        throw new Error(
+          'VOICE_PREVIEW_RESTAGE_REQUIRED: run --stage again with the original manifest and MP3 files',
+        );
+    }
     if (entry.shortReference)
       await stagedBytes(resolve(root, 'references', entry.file), entry.shortReference);
   });
@@ -404,35 +425,47 @@ export async function planVoicePreviewMigration(
   if (!options.ownerId.trim() || !options.modelId.trim())
     throw new Error('VOICE_PREVIEW_TARGET_REQUIRED');
   const manifest = await loadStagedVoicePreviews(options.stagingDirectory);
-  return planOwnerVoicePreviews(pool, options, manifest, false);
+  return planOwnerVoicePreviews(pool, options, manifest);
 }
 
 async function planOwnerVoicePreviews(
   pool: Pick<Pool, 'query'>,
   options: { ownerId: string; modelId: string; whitelist?: boolean },
   manifest: VoicePreviewManifest,
-  allOwners: boolean,
+  shared?: ReadonlyMap<string, SystemVoiceRegistration>,
 ): Promise<VoicePreviewPlan> {
   const whitelist = Boolean(options.whitelist);
   const target = await previewTarget(pool, options.ownerId, options.modelId, whitelist);
   const rows = (
     await pool.query<VoiceRow>(
-      `SELECT v.id AS voice_ref,v.upstream_id,v.preview_asset_id,
-        v.video_reference_asset_id,v.video_reference_duration_ms
+      `SELECT v.id AS voice_ref,v.upstream_id,v.preview_asset_id,v.video_reference_asset_id,
+        v.video_reference_duration_ms,v.registration_model_key,v.present,v.clone_status,v.deleted_at
        FROM mio_provider_voices v
-       WHERE v.provider_id=$1 AND v.source='system' AND v.present
-        AND v.deleted_at IS NULL AND v.clone_status='ready'
-        AND (v.registration_model_key IS NULL OR v.registration_model_key=$2)
-        AND v.upstream_id=ANY($3::text[])`,
-      [target.providerId, target.modelKey, manifest.entries.map((entry) => entry.upstreamId)],
+       WHERE v.provider_id=$1 AND v.source='system' AND v.upstream_id=ANY($2::text[])`,
+      [target.providerId, manifest.entries.map((entry) => entry.upstreamId)],
     )
   ).rows;
   const byUpstream = new Map(rows.map((row) => [row.upstream_id, row]));
-  const missing = manifest.entries.filter((entry) => !byUpstream.has(entry.upstreamId));
-  if (!allOwners && missing.length > 0)
+  const active = new Map(
+    rows
+      .filter(
+        (v) =>
+          v.present &&
+          v.deleted_at === null &&
+          v.clone_status === 'ready' &&
+          (v.registration_model_key === null || v.registration_model_key === target.modelKey),
+      )
+      .map((row) => [row.upstream_id, row]),
+  );
+  const missing = manifest.entries.filter((entry) => !active.has(entry.upstreamId));
+  if (!shared && missing.length > 0)
     throw new Error(`VOICE_PREVIEW_VOICE_UNAVAILABLE:${missing.length}`);
+  const registrations = missing.flatMap(({ upstreamId, durationMs, sizeBytes }) => {
+    const identity = shared?.get(upstreamId);
+    return byUpstream.has(upstreamId) || !identity ? [] : [{ ...identity, durationMs, sizeBytes }];
+  });
   const entries = manifest.entries.flatMap((entry) => {
-    const voice = byUpstream.get(entry.upstreamId);
+    const voice = active.get(entry.upstreamId);
     if (!voice) return [];
     const assetId = voice.preview_asset_id ?? deterministicAssetId(target.providerId, entry.sha256);
     const reference = entry.shortReference
@@ -452,6 +485,10 @@ async function planOwnerVoicePreviews(
       assetId,
       objectKey: previewObjectKey(assetId),
       alreadyBound: voice.preview_asset_id !== null,
+      referenceAlreadyBound:
+        reference !== null &&
+        voice.video_reference_asset_id === reference.assetId &&
+        voice.video_reference_duration_ms === reference.durationMs,
       reference,
     };
   });
@@ -461,7 +498,8 @@ async function planOwnerVoicePreviews(
     ...target,
     whitelist,
     entries,
-    totalBytes: entries.reduce((total, entry) => total + entry.sizeBytes, 0),
+    registrations,
+    totalBytes: [...entries, ...registrations].reduce((total, entry) => total + entry.sizeBytes, 0),
   };
 }
 
@@ -471,29 +509,38 @@ export async function planAllVoicePreviewMigrations(
 ): Promise<VoicePreviewPlan[]> {
   const manifest = await loadStagedVoicePreviews(options.stagingDirectory);
   const { rows } = await pool.query<{ owner_id: string }>(
-    `SELECT DISTINCT c.owner_id FROM mio_provider_configs c
+    `SELECT c.owner_id FROM mio_provider_configs c
      JOIN mio_provider_models m ON m.provider_id=c.id AND m.raw_model_id=$1 COLLATE "C"
-     JOIN mio_provider_voices v ON v.provider_id=c.id AND v.source='system'
-       AND (v.registration_model_key IS NULL OR v.registration_model_key=m.model_key)
      WHERE c.enabled AND c.credential_auth_state<>'rejected'
        AND m.membership_state='current' AND m.catalog_version=c.catalog_version
        AND m.credential_version=c.credential_version
-       AND v.present AND v.clone_status='ready' AND v.deleted_at IS NULL
-       AND v.upstream_id=ANY($2::text[])
        AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts x WHERE x.user_id=c.owner_id)
      ORDER BY c.owner_id`,
+    [options.modelId],
+  );
+  const verified = await pool.query<SystemVoiceRegistration>(
+    `SELECT DISTINCT ON(v.upstream_id) v.upstream_id AS "upstreamId",v.name,v.id AS "sourceVoiceRef"
+     FROM mio_provider_voices v JOIN mio_provider_models m ON m.model_key=v.registration_model_key
+      AND m.provider_id=v.provider_id
+     JOIN mio_provider_configs p ON p.id=v.provider_id
+     WHERE m.raw_model_id=$1 COLLATE "C" AND v.source='system' AND v.present
+      AND v.clone_status='ready' AND v.deleted_at IS NULL AND NULLIF(btrim(v.registration_evidence),'') IS NOT NULL
+      AND v.upstream_id=ANY($2::text[])
+      AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts x WHERE x.user_id=p.owner_id)
+     ORDER BY v.upstream_id,v.created_at,v.id`,
     [options.modelId, manifest.entries.map((entry) => entry.upstreamId)],
   );
+  const shared = new Map(verified.rows.map((v) => [v.upstreamId, v]));
   const plans: VoicePreviewPlan[] = [];
   for (const { owner_id: ownerId } of rows) {
     let plan: VoicePreviewPlan;
     try {
-      plan = await planOwnerVoicePreviews(pool, { ...options, ownerId }, manifest, true);
+      plan = await planOwnerVoicePreviews(pool, { ...options, ownerId }, manifest, shared);
     } catch (error) {
       if (error instanceof Error && error.message === 'VOICE_PREVIEW_MODEL_UNAVAILABLE') continue;
       throw error;
     }
-    if (plan.entries.length) plans.push(plan);
+    if (plan.entries.length || plan.registrations.length) plans.push(plan);
   }
   return plans;
 }
@@ -762,22 +809,25 @@ export async function deliverVoiceImportHolders(
   providerPool: Pool,
   assetPool: Pool,
   voiceRefs: readonly string[],
+  discardEvents: readonly string[] = [],
 ) {
-  if (!voiceRefs.length) return { delivered: 0, pending: 0 };
-  const pending = async () =>
-    (
-      await providerPool.query<{ event_id: string }>(
-        `SELECT o.event_id FROM mio_audio_asset_outbox o
+  if (!voiceRefs.length && !discardEvents.length) return { delivered: 0, pending: 0 };
+  const { rows: initial } = await providerPool.query<{ event_id: string; owner_id: string }>(
+    `SELECT event_id,owner_id FROM (
+      SELECT o.event_id,o.owner_id,o.event_seq FROM mio_audio_asset_outbox o
       JOIN mio_provider_voices v ON (o.payload->'holders'->0->>'holderId')=v.id::text
       JOIN mio_provider_configs p ON p.id=v.provider_id AND p.owner_id=o.owner_id
       WHERE v.id=ANY($1::uuid[]) AND o.delivered_at IS NULL AND o.payload->'history' IS NULL
        AND jsonb_array_length(o.payload->'holders')=1
        AND o.payload#>>'{holders,0,holderType}'='provider_voice'
-       AND (o.payload#>'{holders,0,assetIds}') ? v.video_reference_asset_id::text
-      ORDER BY o.event_seq`,
-        [voiceRefs],
-      )
-    ).rows.map(({ event_id }) => event_id);
+       AND ((o.payload#>'{holders,0,assetIds}') ? v.video_reference_asset_id::text
+         OR (v.deleted_at IS NOT NULL AND o.payload#>'{holders,0,assetIds}'='[]'::jsonb))
+      UNION SELECT event_id,owner_id,event_seq FROM mio_audio_asset_outbox
+       WHERE event_id=ANY($2::uuid[]) AND delivered_at IS NULL
+    ) targets ORDER BY event_seq`,
+    [voiceRefs, discardEvents],
+  );
+  if (!initial.length) return { delivered: 0, pending: 0 };
   const query = providerPool.query.bind(providerPool);
   const outbox = createAudioAssetOutbox(query, async (action) => {
     const client = await providerPool.connect();
@@ -796,15 +846,34 @@ export async function deliverVoiceImportHolders(
   const assets = new AssetStore(assetPool);
   const receive = (id: string, event: Parameters<AssetStore['applyAudioAssetEvent']>[1]) =>
     assets.applyAudioAssetEvent(id, event);
-  const first = await pending();
-  let last = first;
-  while (last.length) {
-    await outbox.deliverVoiceImports(last, receive);
-    const remaining = await pending();
-    if (remaining.length >= last.length) break;
-    last = remaining;
+  const byOwner = Map.groupBy(initial, ({ owner_id }) => owner_id);
+  const cursors = new Map(Array.from(byOwner, ([owner]) => [owner, 0]));
+  while (cursors.size) {
+    const batch: { owner: string; position: number; eventId: string }[] = [];
+    for (const [owner, position] of cursors) {
+      batch.push({ owner, position, eventId: byOwner.get(owner)![position]!.event_id });
+      if (batch.length === 20) break;
+    }
+    const identities = batch.map(({ eventId }) => eventId);
+    await outbox.deliverVoiceImports(identities, receive);
+    const { rows } = await providerPool.query<{ event_id: string }>(
+      'SELECT event_id FROM mio_audio_asset_outbox WHERE event_id=ANY($1::uuid[]) AND delivered_at IS NOT NULL',
+      [identities],
+    );
+    const settled = new Set(rows.map(({ event_id }) => event_id));
+    for (const { owner, position, eventId } of batch) {
+      if (settled.has(eventId) && position + 1 < byOwner.get(owner)!.length)
+        cursors.set(owner, position + 1);
+      else cursors.delete(owner);
+    }
   }
-  return { delivered: first.length - last.length, pending: last.length };
+  const {
+    rows: [state],
+  } = await providerPool.query<{ pending: number }>(
+    'SELECT count(*)::integer AS pending FROM mio_audio_asset_outbox WHERE event_id=ANY($1::uuid[]) AND delivered_at IS NULL',
+    [initial.map(({ event_id }) => event_id)],
+  );
+  return { delivered: initial.length - state!.pending, pending: state!.pending };
 }
 
 interface CloneReferenceTarget {
@@ -835,6 +904,8 @@ export async function backfillClonedVoiceReferences(
     matched: rows.length,
     missing: targets.length,
     bound: 0,
+    existing: 0,
+    obsolete: 0,
     failed: 0,
     delivered: 0,
     pending: 0,
@@ -843,10 +914,12 @@ export async function backfillClonedVoiceReferences(
   if (!objects.putAudio || !objects.ensureAudioPrivate || !objects.readAudio)
     throw new Error('VOICE_PREVIEW_COS_WRITE_UNAVAILABLE');
   const assets = new AssetStore(assetPool);
+  const discardEvents: string[] = [];
   for (const target of targets) {
     try {
-      await backfillCloneReference(providerPool, assets, objects, target);
-      report.bound++;
+      const completion = await backfillCloneReference(providerPool, assets, objects, target);
+      report[completion.status]++;
+      if (completion.eventId) discardEvents.push(completion.eventId);
     } catch {
       report.failed++;
     }
@@ -857,6 +930,7 @@ export async function backfillClonedVoiceReferences(
       providerPool,
       assetPool,
       rows.map(({ id }) => id),
+      discardEvents,
     )),
   };
 }
@@ -892,6 +966,15 @@ async function backfillCloneReference(
     const media = await inspectAudioFile(source, 'output', signal);
     if (media.mimeType !== preview.content_type || media.durationMs < minDurationMs)
       throw new Error('VOICE_PREVIEW_SOURCE_INVALID');
+    await objects.ensureAudioPrivate!(
+      preview.raw_key,
+      {
+        sizeBytes: bytes.length,
+        etag: preview.source_etag,
+        sha256: sha256(bytes),
+      },
+      signal,
+    );
     const reference =
       media.format === 'mp3' && media.codec === 'mp3' && media.durationMs <= maxDurationMs
         ? { assetId: preview.id, durationMs: media.durationMs }
@@ -904,7 +987,7 @@ async function backfillCloneReference(
             media.durationMs,
             signal,
           );
-    await bindClonedReference(providerPool, target, reference);
+    return await bindClonedReference(providerPool, target, reference);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -968,8 +1051,41 @@ async function bindClonedReference(
         reference.durationMs,
       ],
     );
-    if (changed.rowCount) await enqueueAudioVoiceAssets(client.query.bind(client), target.id);
+    if (changed.rowCount) {
+      await enqueueAudioVoiceAssets(client.query.bind(client), target.id);
+      await client.query('COMMIT');
+      return { status: 'bound' as const };
+    }
+    const matched = await client.query(
+      `SELECT v.id FROM mio_provider_voices v JOIN mio_provider_configs p ON p.id=v.provider_id
+       WHERE v.id=$1 AND p.owner_id=$2 AND v.preview_asset_id=$3 AND v.video_reference_asset_id=$4
+        AND v.video_reference_duration_ms=$5 AND v.source='voice_cloning' AND v.present
+        AND v.clone_status='ready' AND v.deleted_at IS NULL`,
+      [
+        target.id,
+        target.owner_id,
+        target.preview_asset_id,
+        reference.assetId,
+        reference.durationMs,
+      ],
+    );
+    if (matched.rowCount) {
+      await client.query('COMMIT');
+      return { status: 'existing' as const };
+    }
+    let eventId: string | undefined;
+    if (
+      reference.assetId !== target.preview_asset_id &&
+      !(await client.query('SELECT 1 FROM mio_closed_accounts WHERE user_id=$1', [target.owner_id]))
+        .rowCount
+    )
+      eventId = await enqueueAudioAssetEvent(client.query.bind(client), {
+        ownerId: target.owner_id,
+        holders: [],
+        discardVoiceReferenceAssetId: reference.assetId,
+      });
     await client.query('COMMIT');
+    return { status: 'obsolete' as const, eventId };
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;

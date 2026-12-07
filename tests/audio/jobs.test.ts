@@ -1437,6 +1437,28 @@ it('closes fresh clone admission when the exact route is disabled during asset H
   expect(f.submit).not.toHaveBeenCalled();
 });
 
+function useLongCloneAudition(f: Awaited<ReturnType<typeof fixture>>) {
+  const referenceHash = 'b'.repeat(64);
+  f.inspect.mockImplementation(async (input) => {
+    const original = await f.inspectObject(input);
+    if (!input.videoReferenceAssetId) return original;
+    return {
+      ...original,
+      durationMs: 13_000,
+      format: 'wav',
+      mimeType: 'audio/wav',
+      codec: 'pcm_s16le',
+      videoReference: {
+        assetId: input.videoReferenceAssetId,
+        durationMs: 4000,
+        sizeBytes: 7500,
+        sha256: referenceHash,
+        etag: 'voice-reference-etag',
+      },
+    };
+  });
+}
+
 it('settles a confirmed but too-short clone audition without exposing a ready voice or sending again', async () => {
   const f = await fixture();
   const sampleId = await f.sample();
@@ -1466,25 +1488,7 @@ it('settles a confirmed but too-short clone audition without exposing a ready vo
 it('preserves the full clone audition and resumes the same private reference checkpoint after publication failure', async () => {
   const f = await fixture();
   const sampleId = await f.sample();
-  const referenceHash = 'b'.repeat(64);
-  f.inspect.mockImplementation(async (input) => {
-    const original = await f.inspectObject(input);
-    if (!input.videoReferenceAssetId) return original;
-    return {
-      ...original,
-      durationMs: 13_000,
-      format: 'wav',
-      mimeType: 'audio/wav',
-      codec: 'pcm_s16le',
-      videoReference: {
-        assetId: input.videoReferenceAssetId,
-        durationMs: 4000,
-        sizeBytes: 7500,
-        sha256: referenceHash,
-        etag: 'voice-reference-etag',
-      },
-    };
-  });
+  useLongCloneAudition(f);
   f.failPublish(true);
   const { job } = await cloneWithAudition(f, sampleId);
   await vi.waitFor(async () =>
@@ -1556,6 +1560,55 @@ it('preserves the full clone audition and resumes the same private reference che
   expect(await held()).toEqual([]);
   expect(await f.baseStore.gcAssetIds(f.actor.userId)).not.toContain(privateAsset!.assetId);
   expect(await f.baseStore.gcAssetIds(f.actor.userId)).toContain(output!.assetId);
+});
+
+it('retires a failed publication locator after cancelling a recoverable clone, with the original sample still held', async () => {
+  const f = await fixture();
+  const sampleId = await f.sample();
+  useLongCloneAudition(f);
+  f.publishAudio.mockImplementation(async (input) => {
+    if (input.storageClass === 'internal') throw new Error('FIXTURE_ANCHOR_PUBLICATION_FAILED');
+    return f.assets.publishAudio(input);
+  });
+  const { job } = await cloneWithAudition(f, sampleId);
+  await vi.waitFor(async () =>
+    expect((await f.jobs.get(f.actor, job.jobId)).recoverable).toBe(true),
+  );
+  const recorded = f.publishAudio.mock.calls.find(
+    ([published]) => published.storageClass === 'internal',
+  );
+  expect(recorded).toBeDefined();
+  const [reference] = recorded!;
+  const cancelled = await f.jobs.cancel(f.actor, job.jobId);
+  expect(cancelled).toMatchObject({
+    status: 'cancelled',
+    upstreamConfirmed: true,
+    recoverable: false,
+  });
+  const receive = (id: string, event: Parameters<AssetStore['applyAudioAssetEvent']>[1]) =>
+    f.assets.applyAudioAssetEvent(id, event);
+  for (let round = 0; round < 3; round++) await f.baseStore.assetOutbox.deliver(receive);
+  expect(
+    (
+      await assetPool.query(
+        'SELECT state,media_asset_id,next_attempt_at>now() AS deferred FROM mio_asset_gc_objects WHERE object_key=$1',
+        [reference.key],
+      )
+    ).rows,
+  ).toEqual([{ state: 'pending', media_asset_id: reference.assetId, deferred: true }]);
+  expect(
+    (await assetPool.query('SELECT 1 FROM mio_assets WHERE id=$1', [reference.assetId])).rowCount,
+  ).toBe(0);
+  expect(
+    (
+      await assetPool.query(
+        "SELECT 1 FROM mio_asset_holders WHERE owner_id=$1 AND asset_id=$2 AND holder_type='audio_job'",
+        [f.actor.userId, sampleId],
+      )
+    ).rowCount,
+  ).toBe(1);
+  expect(await f.jobs.recover(f.actor, job.jobId)).toEqual(cancelled);
+  expect(f.submit).toHaveBeenCalledOnce();
 });
 
 it('keeps an accepted clone on the frozen route after the route closes', async () => {
@@ -2014,6 +2067,7 @@ it.each(['before-settlement', 'after-tts'] as const)(
   'keeps a clone tombstoned when deleted %s and releases only voice-related holders',
   async (when) => {
     const f = await fixture();
+    if (when === 'before-settlement') useLongCloneAudition(f);
     const { call, cloneInput } = await workbenchHttp(f);
     const sampleId = await f.sample();
     const offered = Promise.withResolvers<void>();
@@ -2088,6 +2142,27 @@ it.each(['before-settlement', 'after-tts'] as const)(
         ).rowCount,
       ).toBe(0);
       expect(await f.baseStore.gcAssetIds(f.actor.userId)).not.toContain(sampleId);
+      if (when === 'before-settlement') {
+        const privateAsset = f.publishAudio.mock.calls.find(
+          ([published]) => published.storageClass === 'internal',
+        )?.[0];
+        expect(privateAsset).toMatchObject({ assetKind: 'derived', storageClass: 'internal' });
+        expect(
+          (
+            await assetPool.query('SELECT 1 FROM mio_asset_holders WHERE asset_id=$1', [
+              privateAsset!.assetId,
+            ])
+          ).rowCount,
+        ).toBe(0);
+        expect(
+          (
+            await pool.query(
+              'SELECT video_reference_asset_id FROM mio_provider_voices WHERE id=$1',
+              [voiceRef],
+            )
+          ).rows,
+        ).toEqual([{ video_reference_asset_id: null }]);
+      }
       const histories = (
         await assetPool.query(
           'SELECT business_task_id,context_type FROM mio_asset_history WHERE owner_id=$1 ORDER BY context_type NULLS FIRST',

@@ -10,6 +10,8 @@ import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
 import { createAudioStore } from '../../src/audio/jobs/store.ts';
 import { createMediaAssetGc } from '../../src/assets/gc.ts';
 import { AssetStore } from '../../src/assets/store.ts';
+import { createProviderStore } from '../../src/providers/store.ts';
+import { runVoicePreviewImport } from '../../scripts/service/import-voice-previews.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
 import {
@@ -849,4 +851,232 @@ it('backfills a historical cloned audition without another supplier invocation a
     assetId: referenceId,
     ownerId: owner,
   });
+});
+
+it('plans and supplies a verified system identity to a new account without reviving an inactive identity', async () => {
+  const fixture = await stageFixture({ verified: 'verified.mp3' });
+  writeMp3(join(fixture.source, 'verified.mp3'), 3.5);
+  const modelId = 'shared-system-audio-' + randomUUID();
+  const [source, newcomer, inactive, wrongModel] = Array.from({ length: 4 }, () =>
+    randomUUID(),
+  ) as [string, string, string, string];
+  const sourceProvider = await createTarget(source, modelId, ['verified']);
+  await pool.query(
+    "UPDATE mio_provider_voices SET registration_evidence='observed fixture sound' WHERE provider_id=$1",
+    [sourceProvider],
+  );
+  await createTarget(newcomer, modelId, []);
+  const inactiveProvider = await createTarget(inactive, modelId, ['verified']);
+  await pool.query('UPDATE mio_provider_voices SET present=false WHERE provider_id=$1', [
+    inactiveProvider,
+  ]);
+  await createTarget(wrongModel, modelId + '-different', []);
+  const options = { modelId, stagingDirectory: fixture.staging, whitelist: false };
+  await stageVoicePreviews({
+    ...options,
+    sourceManifest: fixture.manifest,
+    sourceDirectory: fixture.source,
+  });
+  const plans = await planAllVoicePreviewMigrations(pool, options);
+  expect(plans.map((plan) => plan.ownerId).sort()).toEqual([source, newcomer].sort());
+  const newPlan = plans.find((plan) => plan.ownerId === newcomer)!;
+  const [identity] = newPlan.registrations;
+  expect(identity).toMatchObject({ upstreamId: 'verified', sourceVoiceRef: expect.any(String) });
+  expect(newPlan.entries).toEqual([]);
+  const config = {
+    databaseURL: database.url,
+    masterKey: randomBytes(32),
+    masterKeyId: 'preview-fixture',
+  };
+  const provider = await createProviderStore(config);
+  try {
+    await expect(
+      provider.registerSystemVoice(
+        {
+          ownerId: newcomer,
+          modelRef: 'onelink:model:' + newPlan.modelKey,
+          upstreamId: identity!.upstreamId,
+          name: identity!.name,
+          evidence: 'Existing verified system voice registration ' + identity!.sourceVoiceRef,
+        },
+        true,
+        true,
+      ),
+    ).resolves.toMatchObject({ exists: false, voiceRef: expect.any(String) });
+    const bound = await planAllVoicePreviewMigrations(pool, options);
+    const objects = new FakeObjects();
+    for (const plan of bound)
+      await expect(
+        applyVoicePreviewMigration(pool, assets, objects, plan, options),
+      ).resolves.toMatchObject({ bound: 1, uploaded: 1, failed: 0 });
+    const voiceRefs = bound.flatMap((plan) => plan.entries.map((entry) => entry.voiceRef));
+    await expect(deliverVoiceImportHolders(pool, assets, voiceRefs)).resolves.toMatchObject({
+      delivered: 2,
+      pending: 0,
+    });
+    expect(new Set(bound.flatMap((plan) => plan.entries.map((entry) => entry.assetId))).size).toBe(
+      2,
+    );
+    expect(
+      (
+        await pool.query('SELECT present FROM mio_provider_voices WHERE provider_id=$1', [
+          inactiveProvider,
+        ])
+      ).rows,
+    ).toEqual([{ present: false }]);
+    expect(
+      (
+        await pool.query(
+          'SELECT count(*)::integer AS count FROM mio_provider_model_verifications WHERE provider_id=$1',
+          [newPlan.providerId],
+        )
+      ).rows[0]?.count,
+    ).toBe(0);
+    const rerun = await planAllVoicePreviewMigrations(pool, options);
+    expect(
+      rerun.every(
+        (plan) => plan.registrations.length === 0 && plan.entries[0]?.referenceAlreadyBound,
+      ),
+    ).toBe(true);
+  } finally {
+    await provider.close();
+  }
+});
+
+it('reports work still needed for a bound preview without its short reference in both CLI previews', async () => {
+  const fixture = await stageFixture({ source: 'bound-preview.mp3' });
+  writeMp3(join(fixture.source, 'bound-preview.mp3'), 3);
+  const stagingDirectory = fixture.staging;
+  await stageVoicePreviews({
+    stagingDirectory,
+    sourceManifest: fixture.manifest,
+    sourceDirectory: fixture.source,
+  });
+  const ownerId = randomUUID(),
+    modelId = 'upgrade-preview-' + randomUUID();
+  const providerId = await createTarget(ownerId, modelId, ['source']);
+  await pool.query('UPDATE mio_provider_voices SET preview_asset_id=$2 WHERE provider_id=$1', [
+    providerId,
+    randomUUID(),
+  ]);
+  vi.stubEnv('MIO_PROVIDERS_DATABASE_URL', database.url);
+  vi.stubEnv('MIO_PROVIDERS_MASTER_KEY', randomBytes(32).toString('base64'));
+  vi.stubEnv('MIO_PROVIDERS_MASTER_KEY_ID', 'fixture');
+  vi.stubEnv('MIO_ASSETS_DATABASE_URL', assetDatabase.url);
+  vi.stubEnv('MIO_PROVIDERS_CATALOG_WHITELIST', 'false');
+  vi.stubEnv('MIO_ADMIN_ENABLED', 'false');
+  const output = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const args = ['--model-id', modelId, '--staging-directory', stagingDirectory];
+  try {
+    await expect(runVoicePreviewImport([...args, '--owner-id', ownerId])).resolves.toBe(0);
+    await expect(runVoicePreviewImport([...args, '--all-owners'])).resolves.toBe(0);
+    expect(output.mock.calls.map(([line]) => JSON.parse(line))).toEqual([
+      expect.objectContaining({
+        alreadyBound: 1,
+        pending: 1,
+        pendingShortReferences: 1,
+        writes: 0,
+      }),
+      expect.objectContaining({
+        alreadyBound: 1,
+        pending: 1,
+        pendingShortReferences: 1,
+        writes: 0,
+      }),
+    ]);
+  } finally {
+    output.mockRestore();
+    vi.unstubAllEnvs();
+  }
+});
+
+it('remeasures a v1 stage around two seconds and requires restaging an old long preview', async () => {
+  const fixture = await stageFixture({ source: 'old.mp3' });
+  const options = {
+    stagingDirectory: fixture.staging,
+    sourceManifest: fixture.manifest,
+    sourceDirectory: fixture.source,
+  };
+  const stagedPath = join(fixture.staging, 'manifest.json');
+  const source = join(fixture.source, 'old.mp3');
+  const writeOld = async (duration: number) => {
+    writeMp3(source, duration);
+    const manifest = await stageVoicePreviews(options);
+    const entry = { ...manifest.entries[0]! };
+    delete entry.shortReference;
+    await writeFile(
+      stagedPath,
+      JSON.stringify({
+        ...manifest,
+        version: 1,
+        entries: [{ ...entry, durationMs: duration < 2 ? 2040 : entry.durationMs }],
+      }),
+    );
+  };
+  await writeOld(1.98);
+  const measured = await loadStagedVoicePreviews(fixture.staging);
+  expect(measured.entries[0]?.durationMs).toBe(1980);
+  expect(measured.entries[0]?.shortReference).toBeUndefined();
+  await writeOld(7);
+  await expect(loadStagedVoicePreviews(fixture.staging)).rejects.toThrow(
+    'VOICE_PREVIEW_RESTAGE_REQUIRED',
+  );
+  const renewed = await stageVoicePreviews(options);
+  expect(renewed.entries[0]).toMatchObject({
+    durationMs: 7000,
+    shortReference: { durationMs: 4000 },
+  });
+});
+
+it('drops the new anchor when a saved clone is deleted between upload and binding', async () => {
+  const root = await temporaryRoot();
+  const audition = join(root, 'source.mp3');
+  writeMp3(audition, 8);
+  const bytes = await readFile(audition),
+    digest = createHash('sha256').update(bytes).digest('hex');
+  const owner = randomUUID(),
+    voiceRef = randomUUID(),
+    preview = randomUUID();
+  const provider = await createTarget(owner, 'concurrent-clone-' + randomUUID(), []);
+  const objects = new FakeObjects(),
+    store = new AssetStore(assets);
+  const key = 'mio/raw/' + preview + '/voice-preview.mp3';
+  const saved = await objects.putAudio(key, bytes, 'mp3', digest, new AbortController().signal);
+  await store.publishAudio({
+    assetId: preview,
+    ownerId: owner,
+    filename: 'voice-preview.mp3',
+    contentType: 'audio/mpeg',
+    sizeBytes: bytes.length,
+    key,
+    etag: saved.etag,
+  });
+  await store.applyAudioAssetEvent(randomUUID(), {
+    ownerId: owner,
+    holders: [{ holderType: 'audio_record', holderId: randomUUID(), assetIds: [preview] }],
+    bootstrapAssetIds: [preview],
+  });
+  await pool.query(
+    "INSERT INTO mio_provider_voices(id,provider_id,source,upstream_id,name,descriptions,seen_seq,preview_asset_id) VALUES($1,$2,'voice_cloning','old-concurrent','old-concurrent','[]',1,$3)",
+    [voiceRef, provider, preview],
+  );
+  const { audio, gc } = audioProtection(objects);
+  const put = objects.putAudio.bind(objects);
+  vi.spyOn(objects, 'putAudio').mockImplementationOnce(async (...args) => {
+    const uploaded = await put(...args);
+    await audio.deleteVoice(owner, voiceRef);
+    return uploaded;
+  });
+  const report = await backfillClonedVoiceReferences(pool, assets, objects, owner);
+  expect(report).toMatchObject({ bound: 0, obsolete: 1, failed: 0, pending: 0 });
+  const anchor = objects.uploads[1]!.split('/')[2]!;
+  expect(await gc.inspect(owner, anchor)).toMatchObject({ assetId: anchor, ownerId: owner });
+  expect(await gc.inspect(owner, preview)).toBeNull();
+  expect(
+    (
+      await pool.query('SELECT video_reference_asset_id FROM mio_provider_voices WHERE id=$1', [
+        voiceRef,
+      ])
+    ).rows,
+  ).toEqual([{ video_reference_asset_id: null }]);
 });

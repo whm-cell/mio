@@ -2,13 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { mediaObjectPrefix } from '@mio/compute-contracts';
+import { audioVideoReferenceKey, mediaObjectPrefix } from '@mio/compute-contracts';
 import type { MediaManifest, MediaRequest, MediaResult } from '@mio/compute-contracts';
 import { sha256Bytes } from '@mio/foundation/hash';
 import { Pool } from 'pg';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
-import { createMediaAssetGc } from '../../src/assets/gc.ts';
+import { collectDeletedAccountAssets } from '../../src/assets/account-deletion.ts';
+import { createAssetGc, createMediaAssetGc } from '../../src/assets/gc.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { handoffAssetBootstrap } from '../../src/asset-library/references.ts';
 import { mediaHls } from '../../src/compute/media/hls.ts';
@@ -462,4 +463,75 @@ it('resumes completed video cleanup only for the same owner and exact acknowledg
   await cleanup();
   expect(objects.delete).toHaveBeenCalledExactlyOnceWith(staging, signal);
   await expect(readFile(receipt)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it.each(['queued', 'in-flight'] as const)(
+  'defers the exact %s voice-reference locator past its write window on account closure',
+  async (phase) => {
+    const f = await mediaFixture();
+    const owner = randomUUID(),
+      key = audioVideoReferenceKey(randomUUID());
+    const domain = new AccountDomainStore(f.pool),
+      store = new AssetStore(f.pool);
+    const accountGc = createAssetGc(domain, f.objects, true);
+    const finalizedAt = new Date();
+    await store.rememberObject(owner, key);
+    await domain.closeAccount(owner, finalizedAt);
+    const collect = (closedAt: Date) =>
+      collectDeletedAccountAssets(
+        domain,
+        accountGc,
+        owner,
+        closedAt,
+        signal,
+        async () => {},
+        async () => {},
+      );
+    const gcState = async () =>
+      (await f.pool.query('SELECT state FROM mio_asset_gc_objects WHERE object_key=$1', [key]))
+        .rows[0]?.state;
+    expect(await collect(finalizedAt)).toMatchObject({ done: false });
+    expect(await gcState()).toBe('held');
+    expect(f.objects.delete).not.toHaveBeenCalled();
+    if (phase === 'in-flight') f.contents.set(key, Buffer.from('late-private-clip'));
+    expect(await collect(new Date(finalizedAt.getTime() - 301_000))).toMatchObject({ done: true });
+    expect(await gcState()).toBe('deleted');
+    expect(f.contents.has(key)).toBe(false);
+  },
+);
+
+it('retires only the cancelled owner reservation and accepts a late PUT before collecting', async () => {
+  const f = await mediaFixture();
+  const store = new AssetStore(f.pool);
+  const anchor = randomUUID(),
+    key = audioVideoReferenceKey(anchor);
+  const otherOwner = randomUUID(),
+    otherKey = audioVideoReferenceKey(randomUUID());
+  await store.rememberObject(f.ownerId, key);
+  await store.rememberObject(otherOwner, otherKey);
+  f.contents.set(otherKey, Buffer.from('another owner'));
+  const event = { ownerId: f.ownerId, holders: [], discardVoiceReferenceAssetId: anchor };
+  const id = randomUUID();
+  await store.applyAudioAssetEvent(id, event);
+  await store.applyAudioAssetEvent(id, event);
+  const before = await f.pool.query(
+    'SELECT object_key,state FROM mio_asset_gc_objects WHERE object_key=ANY($1::text[]) ORDER BY object_key',
+    [[key, otherKey]],
+  );
+  expect(before.rows).toEqual(
+    expect.arrayContaining([
+      { object_key: key, state: 'pending' },
+      { object_key: otherKey, state: 'held' },
+    ]),
+  );
+  const collector = gc(f);
+  await collector.collect(f.ownerId, signal);
+  expect(f.objects.delete).not.toHaveBeenCalled();
+  f.contents.set(key, Buffer.from('late private output'));
+  await f.pool.query('UPDATE mio_asset_gc_objects SET next_attempt_at=now() WHERE object_key=$1', [
+    key,
+  ]);
+  await collector.collect(f.ownerId, signal);
+  expect(f.contents.has(key)).toBe(false);
+  expect(f.contents.get(otherKey)?.toString()).toBe('another owner');
 });

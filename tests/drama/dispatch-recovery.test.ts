@@ -538,7 +538,7 @@ it.each([
       previousItems: [],
     },
   ],
-  ['subject_extract', { chunks: [{}, {}] }],
+  ['subject_extract', null],
   [
     'storyboard_generate',
     { context: '', instruction: '', subjects: [], chunks: ['first', 'second'] },
@@ -553,10 +553,26 @@ it.each([
     openAccountSnapshot: () => 'fixture',
     assertChatRouteAvailable: vi.fn(),
   };
-  const firstValue = action === 'script_confirm' ? scriptBlueprint : [];
+  const firstValue =
+    action === 'script_confirm'
+      ? scriptBlueprint
+      : action === 'subject_extract'
+        ? { output: [], issues: [] }
+        : [];
+  const plan = input ?? {
+    chunks: ['阿青抵达山城。', '阿青来到城门。'].map((text) => ({
+      text,
+      episodes: [{ id: s.episode.id, label: '第一集' }],
+      context: '',
+      styleProfile: '',
+      subject: null,
+    })),
+  };
+  const observation = { status: 200, finish: 'stop' };
+
   const executeStructuredPrompt = vi.fn(async ({ observe }: PromptExecution) => {
-    await observe({ status: 200, finish: 'stop' });
-    return { status: 'succeeded', value: firstValue };
+    await observe(observation);
+    return { status: 'succeeded', value: firstValue, observations: [observation] };
   });
   const runner = new DramaTaskRunner(
     f.dramaStore.tasks,
@@ -566,15 +582,15 @@ it.each([
     f.dramaStore.storyboardTasks,
   );
   const templateVersion = `drama.${action}@v${action === 'script_confirm' ? 2 : 1}`;
-  const id = await insertTask(s, action, input, null, 'pending', s.episode.id, 1, templateVersion);
+  const id = await insertTask(s, action, plan, null, 'pending', s.episode.id, 1, templateVersion);
   executeStructuredPrompt.mockRejectedValueOnce(noRuntime);
   await dispatchLLM.call(runner);
   expect(await task(s, id)).toMatchObject({ state: 'pending', errorCode: null, observations: [] });
   expect(executeStructuredPrompt).toHaveBeenCalledTimes(1);
   executeStructuredPrompt
     .mockImplementationOnce(async ({ observe }) => {
-      await observe({ status: 200, finish: 'stop' });
-      return { status: 'succeeded', value: firstValue };
+      await observe(observation);
+      return { status: 'succeeded', value: firstValue, observations: [observation] };
     })
     .mockRejectedValueOnce(noRuntime);
   await dispatchLLM.call(runner);
@@ -587,7 +603,7 @@ it.each([
   const observed = await insertTask(
     s,
     action,
-    input,
+    plan,
     null,
     'pending',
     s.episode.id,

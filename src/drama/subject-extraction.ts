@@ -2,6 +2,7 @@ import type {
   ExtractedSubject,
   KnownSubject,
   SubjectAppearanceFact,
+  SubjectFactFields,
   SubjectKind,
   SubjectPromptInput,
   SubjectRoster,
@@ -69,8 +70,7 @@ function identityGroups(
     groups.set(key, group);
     group.entries.set(key, alias);
   }
-  for (const reviewed of roster?.reviewed ?? [])
-    register(reviewed.kind, reviewed.name, true).name = reviewed.name;
+  for (const { kind, name } of roster?.reviewed ?? []) register(kind, name, true);
 
   const claims = new Map(
     Array.from(frozen.aliases, ([key, owner]) => [
@@ -116,30 +116,6 @@ function identityGroups(
   };
 }
 
-export function proofNames(
-  input: SubjectPromptInput,
-  kind: SubjectKind,
-  name: string,
-): readonly string[] {
-  const roster = input.roster;
-  if (!roster) return [name];
-  const index = indexSubjectNames(roster.known);
-  const key = subjectIdentityKey(kind, name);
-  const known = index.exact.get(key) ?? index.aliases.get(key);
-  if (!known) {
-    const reviewed = roster.reviewed.some(
-      (item) => subjectIdentityKey(item.kind, item.name) === key,
-    );
-    return known === null && !reviewed ? [] : [name];
-  }
-  return [
-    known.name,
-    ...known.aliases.filter(
-      (label) => index.aliases.get(subjectIdentityKey(kind, label)) === known,
-    ),
-  ];
-}
-
 function wordCharacter(value: string): boolean {
   return (
     value === '_' || (value >= '0' && value <= '9') || value.toLowerCase() !== value.toUpperCase()
@@ -175,7 +151,7 @@ export function subjectMentionIndex(
   return -1;
 }
 
-function reviewedFacts(entry: SubjectRoster['reviewed'][number] | undefined) {
+function reviewedSubjectFacts(entry?: SubjectRoster['reviewed'][number]): SubjectFactFields {
   return {
     description: entry?.description ?? '',
     attributes: entry?.displayRole && entry.kind === 'character' ? { role: entry.displayRole } : {},
@@ -183,49 +159,6 @@ function reviewedFacts(entry: SubjectRoster['reviewed'][number] | undefined) {
     artStyle: '',
     constraint: '',
   };
-}
-
-/** A reviewed appearance can fill a model omission only where its name or established alias is in the text. */
-export function completeReviewedSubjects(
-  rows: readonly ExtractedSubject[],
-  source: SubjectPromptInput,
-): readonly ExtractedSubject[] {
-  if (!source.roster?.listed.length) return rows;
-  const groupOf = identityGroups(source.roster, [rows]);
-  const seen = new Set(rows.map((row) => groupOf(row)!));
-  const episodeId = source.episodes[0]!.id;
-  const additions: ExtractedSubject[] = [];
-  const existingNames = [
-    ...source.roster.known.flatMap(({ name, aliases }) => [name, ...aliases]),
-    ...source.roster.reviewed.map(({ name }) => name),
-    ...rows.flatMap(({ name, aliases }) => [name, ...(aliases ?? [])]),
-  ];
-  for (const { kind, name } of source.roster.listed) {
-    const group = groupOf({ kind, name });
-    if (group && seen.has(group)) continue;
-    const completeNames = [
-      ...existingNames,
-      ...source.roster.listed.filter((entry) => entry.kind === kind).map((entry) => entry.name),
-    ];
-    const quote = proofNames(source, kind, name).find(
-      (label) => subjectMentionIndex(source.text, label, completeNames) >= 0,
-    );
-    if (quote === undefined) continue;
-    const canonical = group?.name ?? name;
-    const reviewed = source.roster.reviewed.find(
-      (entry) => subjectIdentityKey(entry.kind, entry.name) === subjectIdentityKey(kind, canonical),
-    );
-    const fields = reviewedFacts(reviewed);
-    if (group) seen.add(group);
-    additions.push({
-      kind,
-      name: canonical,
-      ...fields,
-      episodeIds: [episodeId],
-      appearances: [{ episodeId, facts: [{ ...fields, evidence: [quote] }] }],
-    });
-  }
-  return [...rows, ...additions];
 }
 
 /** Canonical identity is resolved before merging facts, including aliases established in a later chunk. */
@@ -252,7 +185,7 @@ export function combineSubjectContributions(
     }
     return {
       ...rows[0]!,
-      ...preferredSubjectFacts([...rows, reviewedFacts(reviewed.get(group))]),
+      ...preferredSubjectFacts([...rows, reviewedSubjectFacts(reviewed.get(group))]),
       name: group.name,
       aliases: [...group.entries.values()].filter(
         (name) => name !== group.name && groupOf({ kind: rows[0]!.kind, name }) === group,
@@ -261,6 +194,242 @@ export function combineSubjectContributions(
       appearances: Array.from(appearances, ([episodeId, facts]) => ({ episodeId, facts })),
     };
   });
+}
+
+const ignoredNameCharacters = /[·•・\s]+/gu;
+const sentenceBoundary = /[。！？；.!?;\r\n]/u;
+
+export function foldSubjectText(value: string): string {
+  return value.replace(ignoredNameCharacters, '');
+}
+
+function foldedIdentity(kind: SubjectKind, name: string): string {
+  return subjectIdentityKey(kind, foldSubjectText(name));
+}
+
+function containingSentence(source: string, start: number, end: number): string {
+  let left = start;
+  let right = end;
+  while (left > Math.max(0, start - 480) && !sentenceBoundary.test(source.charAt(left - 1))) left--;
+  while (right < Math.min(source.length, end + 480)) {
+    if (sentenceBoundary.test(source.charAt(right++))) break;
+  }
+  while (/['"’”」』）】》〕]/u.test(source.charAt(right))) right++;
+  const before = Array.from(source.slice(left, start).trimStart()).slice(-240);
+  const mention = Array.from(source.slice(start, Math.min(end, start + 480))).slice(0, 240);
+  const after = Array.from(source.slice(end, right).trimEnd()).slice(0, 240);
+  const sentence = [...before, ...mention, ...after];
+  const offset = Math.max(
+    0,
+    Math.min(before.length - Math.floor((240 - mention.length) / 2), sentence.length - 240),
+  );
+  return sentence
+    .slice(offset, offset + 240)
+    .join('')
+    .trim();
+}
+
+/** Searches a folded episode once, with its original offsets retained for source quotes. */
+function episodeEvidence(source: string, labels: readonly string[]) {
+  const offsets = new Uint32Array(source.length);
+  const runs: string[] = [];
+  let cursor = 0;
+  for (const { 0: run, index } of source.matchAll(/[^·•・\s]+/gu)) {
+    runs.push(run);
+    for (let offset = index; offset < index + run.length; offset++) offsets[cursor++] = offset;
+  }
+  const folded = runs.join('');
+  const completeNames = [...new Set(labels.map(foldSubjectText))].filter(Boolean);
+  const longerNames = new Map<string, readonly string[]>();
+
+  function adjacentWord(offset: number, step: -1 | 1): boolean {
+    while (/[·•・]/u.test(source.charAt(offset))) offset += step;
+    return wordCharacter(source.charAt(offset));
+  }
+
+  function atWordBoundary(start: number, end: number): boolean {
+    return (
+      !(wordCharacter(folded.charAt(start)) && adjacentWord(offsets[start]! - 1, -1)) &&
+      !(wordCharacter(folded.charAt(end - 1)) && adjacentWord(offsets[end - 1]! + 1, 1))
+    );
+  }
+
+  function embedded(name: string, start: number, end: number) {
+    let longer = longerNames.get(name);
+    if (longer === undefined) {
+      longer = completeNames.filter((label) => label.length > name.length && label.includes(name));
+      longerNames.set(name, longer);
+    }
+    for (const label of longer) {
+      const from = Math.max(0, end - label.length);
+      const window = folded.slice(from, start + label.length);
+      for (let at = window.indexOf(label); at >= 0; at = window.indexOf(label, at + 1)) {
+        if (atWordBoundary(from + at, from + at + label.length)) return true;
+      }
+    }
+    return false;
+  }
+
+  function match(label: string, from = 0, limit = folded.length, exact = false) {
+    const name = foldSubjectText(label);
+    if (!name) return -1;
+    for (
+      let at = folded.indexOf(name, from);
+      at >= 0 && at + name.length <= limit;
+      at = folded.indexOf(name, at + 1)
+    ) {
+      const end = at + name.length;
+      if (
+        atWordBoundary(at, end) &&
+        !embedded(name, at, end) &&
+        (!exact || source.slice(offsets[at]!, offsets[end - 1]! + 1) === label)
+      )
+        return at;
+    }
+    return -1;
+  }
+
+  function sentence(label: string, at: number) {
+    const end = at + foldSubjectText(label).length;
+    return containingSentence(source, offsets[at]!, offsets[end - 1]! + 1);
+  }
+
+  function foldedOffset(originalOffset: number) {
+    let left = 0;
+    let right = cursor;
+    while (left < right) {
+      const pivot = (left + right) >>> 1;
+      if (offsets[pivot]! < originalOffset) left = pivot + 1;
+      else right = pivot;
+    }
+    return left;
+  }
+
+  return {
+    find(label: string, exact = false, start = 0, end = source.length) {
+      const from = start === 0 ? 0 : foldedOffset(start);
+      const limit = end === source.length ? folded.length : foldedOffset(end);
+      const at = match(label, from, limit, exact);
+      return at >= 0 ? sentence(label, at) : undefined;
+    },
+    aliasQuote(quote: string, name: string, alias: string) {
+      const text = foldSubjectText(quote);
+      if (!text) return undefined;
+      for (let at = folded.indexOf(text); at >= 0; at = folded.indexOf(text, at + 1)) {
+        const end = at + text.length;
+        const nameAt = match(name, at, end);
+        if (nameAt >= 0 && match(alias, at, end) >= 0) return sentence(name, nameAt);
+      }
+      return undefined;
+    },
+  };
+}
+
+export function namedDiscoveryTarget(names: readonly Name[]) {
+  const exact = new Map<string, Name | null>();
+  const folded = new Map<string, Name | null>();
+  for (const subject of names) {
+    for (const [index, key] of [
+      [exact, subjectNameKey(subject.name)],
+      [folded, foldSubjectText(subject.name)],
+    ] as const) {
+      const prior = index.get(key);
+      index.set(key, prior === undefined || prior === subject ? subject : null);
+    }
+  }
+  return (name: string) => {
+    const direct = exact.get(subjectNameKey(name));
+    return direct === undefined ? folded.get(foldSubjectText(name)) : direct;
+  };
+}
+
+export function prepareSubjectDiscovery(source: SubjectPromptInput) {
+  const roster = source.roster ?? { known: [], reviewed: [], listed: [] };
+  const indexed = indexSubjectNames(roster.known);
+  const known = new Map<string, Name>(indexed.exact);
+  for (const entry of roster.reviewed) {
+    const key = subjectIdentityKey(entry.kind, entry.name);
+    if (!known.has(key) && !indexed.aliases.get(key)) known.set(key, entry);
+  }
+  const listed = new Map<string, Name>();
+  for (const entry of roster.listed) {
+    const key = subjectIdentityKey(entry.kind, entry.name);
+    const target = known.get(key) ?? indexed.aliases.get(key) ?? entry;
+    listed.set(subjectIdentityKey(target.kind, target.name), target);
+  }
+  const names = new Map([...known, ...listed]);
+  const owners = new Map<string, Set<Name>>();
+  const labels = new Set(roster.listed.map(({ name }) => name));
+  const register = (subject: Name, label: string) => {
+    labels.add(label);
+    const key = foldedIdentity(subject.kind, label);
+    const group = owners.get(key);
+    if (group) group.add(subject);
+    else owners.set(key, new Set([subject]));
+  };
+  for (const entry of names.values()) register(entry, entry.name);
+  for (const entry of roster.known)
+    for (const alias of entry.aliases)
+      if (indexed.aliases.get(subjectIdentityKey(entry.kind, alias)) === entry)
+        register(entry, alias);
+
+  const evidence = episodeEvidence(source.text, [...labels]);
+  const local = new Map<string, { subject: Name; quote: string }>();
+  for (const [key, entry] of names) {
+    if (!listed.has(key) && !indexed.exact.has(key)) continue;
+    const { kind, name } = entry;
+    const found =
+      evidence.find(name, true) ??
+      (owners.get(foldedIdentity(kind, name))?.size === 1 ? evidence.find(name) : undefined);
+    let quote = found;
+    for (const alias of indexed.exact.get(key)?.aliases ?? []) {
+      if (quote !== undefined) break;
+      if (
+        indexed.aliases.get(subjectIdentityKey(kind, alias)) === entry &&
+        owners.get(foldedIdentity(kind, alias))?.size === 1
+      )
+        quote = evidence.find(alias);
+    }
+    if (quote !== undefined) local.set(key, { subject: entry, quote });
+  }
+  const unlisted = [...known].filter(([key]) => !listed.has(key) && !local.has(key));
+  const pending = [...listed].filter(([key]) => !local.has(key));
+  return {
+    local,
+    evidence,
+    names,
+    targets: namedDiscoveryTarget([...pending, ...unlisted].map(([, entry]) => entry)),
+    addedTarget(kind: SubjectKind, name: string) {
+      const key = subjectIdentityKey(kind, name);
+      const exact = names.get(key) ?? indexed.aliases.get(key);
+      if (exact !== undefined) return exact;
+      const group = owners.get(foldedIdentity(kind, name));
+      if (group?.size !== 1) return undefined;
+      const owner = group.values().next().value!;
+      // A literal name can name a separate subject when the episode also has the known spelling.
+      return evidence.find(name, true) && evidence.find(owner.name, true) ? undefined : owner;
+    },
+    listed: [...new Set(pending.map(([, { name }]) => name))],
+    known: [...new Set(unlisted.map(([, { name }]) => name))],
+    matched: [...new Set([...local.values()].map(({ subject }) => subject.name))],
+  };
+}
+
+export function subjectAppearance(
+  { kind, name }: Name,
+  episodeId: string,
+  quote: string,
+  aliases?: readonly string[],
+): ExtractedSubject {
+  const fields = reviewedSubjectFacts();
+  return {
+    kind,
+    name,
+    ...fields,
+    ...(aliases === undefined ? {} : { aliases }),
+    episodeIds: [episodeId],
+    appearances: [{ episodeId, facts: [{ ...fields, evidence: [quote] }] }],
+  };
 }
 
 /** Persist the quote index with the task. The episode links own the associated facts. */

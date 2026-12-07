@@ -26,7 +26,13 @@ import {
 } from './script-plan-fixture.ts';
 import { protocolResponse } from '../onelink/fixture.ts';
 import { fixture as promptFixture } from '../prompts/fixture.ts';
-import { subjectSpec } from '../../src/drama/subject-spec.ts';
+import {
+  subjectCardsSpec,
+  subjectDiscoverSpec,
+  subjectFieldsSpec,
+} from '../../src/drama/subject-spec.ts';
+import { prepareSubjectDiscovery } from '../../src/drama/subject-extraction.ts';
+import { SEEDREAM5_LITE_CONSTRAINTS } from '../../src/drama/prompts/subject-templates.ts';
 import { compileSubjectPrompt } from '../../src/drama/subject-compiler.ts';
 import { storyboardGenerateSpec, storyboardReworkSpec } from '../../src/drama/storyboard-spec.ts';
 import {
@@ -989,37 +995,48 @@ it.each([
   },
 );
 
-it('builds the complete extraction rules and only positive Seedream5 style material', () => {
-  const spec = subjectSpec('subject_extract');
-  expect(spec.templateVersion).toBe('drama.subject_extract@v1');
-  expect(spec.temperature).toBe(0.2);
-  const built = spec.buildInput(subjectInput);
-  expectEnvelope(built, 'script');
-  for (const value of [
-    '按场次核对',
-    '分类正确性守卫',
-    '1. 剧情分段',
-    '2. 角色识别',
-    '3. 场景识别',
-    '4. 道具识别',
-    '5. 细化描述',
-    '6. 视觉事实',
-    '7. 去重归并',
-    '8. 输出约束',
-    '静态视觉事实',
-    '提炼 1～2 句',
-    '勿复述完整风格原文',
-    'HEX',
-    '约束：人物五官、形体、服饰、武器造型色彩固定不变。',
-    '约束：空间布局、陈设位置、材质色彩保持不变。',
-    '约束：道具外形结构、材质、色彩细节固定不变。',
-  ])
-    expect(built.system).toContain(value);
-  for (const part of [xianxia.coreDna, xianxia.characterCue, xianxia.sceneCue, xianxia.propCue])
-    expect(built.sharedContext).toContain(part);
-  expect(built.sharedContext).toContain('E01');
+it('uses name-only discovery and a bounded project style with closed visual card refs', () => {
+  const roster = {
+    known: [{ kind: 'character' as const, name: '阿青', aliases: [] }],
+    listed: [{ kind: 'character' as const, name: '老白' }],
+    reviewed: [
+      { kind: 'scene' as const, name: '渡口', description: '已审渡口描写', displayRole: '' },
+    ],
+  };
+  const text = '阿青' + injection;
+  const discovery = prepareSubjectDiscovery({ ...subjectInput, text, roster });
+  const discovered = subjectDiscoverSpec.buildInput({ episodeId: refs[0]!.id, text, discovery });
+  expect(subjectDiscoverSpec.templateVersion).toBe('drama.subject_discover@v1');
+  expect(discovered.system).toContain('分类正确性守卫');
+  expect(discovered.sharedContext).toContain('matched_names">["阿青"]');
+  expect(discovered.sharedContext).toContain('listed_names">["老白"]');
+  expect(discovered.sharedContext).toContain('known_names">["渡口"]');
+  expect(discovered.sharedContext).not.toContain('已审渡口描写');
+  expect(discovered.sharedContext).not.toContain(xianxia.coreDna);
+  expect(discovered.prompt).toContain(formatDataBlock('script', text));
+  expect(discovered.prompt).not.toContain('<system>');
+
+  const built = subjectCardsSpec.buildInput({
+    styleProfile: xianxia,
+    candidates: [
+      {
+        subject: { name: '渡口', kind: 'scene' },
+        existingDescription: '已审渡口描写',
+        existingAttributes: {},
+        existingPrompt: '现存提示',
+        scriptExcerpts: injection,
+      },
+    ],
+  });
+  expect(subjectCardsSpec.templateVersion).toBe('drama.subject_cards@v1');
+  expect(built.system).toContain('80～250 字');
+  expect(built.sharedContext).toContain(xianxia.coreDna);
+  expect(built.sharedContext).toContain('S01');
   expect(built.sharedContext).not.toContain(xianxia.negativePrompt);
-  expect(built.sharedContext).not.toContain(xianxia.sceneNegativePrompt);
+  expect(built.prompt).toContain('已审渡口描写');
+  expect(built.prompt).toContain('"ref":"S01"');
+  expect(built.prompt).not.toContain('现存提示');
+  expect(built.prompt).not.toContain('<system>');
 });
 
 it.each([
@@ -1029,7 +1046,7 @@ it.each([
 ] as const)(
   'builds the %s-only field system and preserves the declared subject identity',
   (kind, title, fields, constraint) => {
-    const spec = subjectSpec('subject_fields');
+    const spec = subjectFieldsSpec();
     const input = {
       ...subjectInput,
       subject: {
@@ -1204,8 +1221,12 @@ it('deduplicates catalog style from facts by the first 16 Unicode characters', (
 it('keeps a long custom style intact in the model input and compiled layer while accepting concise private artStyle', () => {
   const styleProfile = '纸上墨线与靛青渐变。'.repeat(195);
   expect(Buffer.byteLength(styleProfile)).toBeGreaterThan(4000);
-  const input = { ...subjectInput, styleProfile };
-  const spec = subjectSpec('subject_extract');
+  const input = {
+    ...subjectInput,
+    styleProfile,
+    subject: { ...subject, id: randomUUID(), name: '阿青', description: '', attributes: {} },
+  };
+  const spec = subjectFieldsSpec();
   const artStyle = '宣纸墨线，靛青低饱和。';
   const fields = { ...subject, artStyle };
   expect(spec.buildInput(input).sharedContext).toContain(styleProfile);
@@ -1248,11 +1269,20 @@ it('uses the fully composed prompt for the 32000-character image budget', () => 
   const raw = JSON.stringify({
     subjects: [{ ...fields, name: '阿青', description: '', attributes: {}, episodeRefs: ['E01'] }],
   });
-  const spec = subjectSpec('subject_extract');
-  expect(spec.parseAndValidate(raw, { ...subjectInput, styleProfile }).ok).toBe(true);
-  expect(spec.parseAndValidate(raw, { ...subjectInput, styleProfile: styleProfile + 's' }).ok).toBe(
-    false,
-  );
+  const spec = subjectFieldsSpec();
+  const input = {
+    ...subjectInput,
+    subject: {
+      ...subject,
+      id: randomUUID(),
+      name: '阿青',
+      description: '',
+      attributes: {},
+    },
+    styleProfile,
+  };
+  expect(spec.parseAndValidate(raw, input).ok).toBe(true);
+  expect(spec.parseAndValidate(raw, { ...input, styleProfile: styleProfile + 's' }).ok).toBe(false);
 });
 
 it('keeps general prompt bytes and adds only drama script workflow guidance', () => {
@@ -1529,27 +1559,26 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
     ]);
   });
 
-  it('dispatches resolved subject style for extraction and coverage and keeps type controls and private segments out of task and media history', async () => {
+  it('uses frozen project style for unique visual cards and compiled generation and keeps type controls and private segments out of task and media history', async () => {
     const p = await project();
     const episode = await addEpisode(p.id);
     const before = f.modelRequests.length;
     const visible = { ...subject, displayPrompt: '银发覆过肩头，深灰苎麻长衣织纹清晰。'.repeat(5) };
+    f.respond('{"added":[{"kind":"character","name":"阿青"}]}');
     f.respond(
       JSON.stringify({
-        subjects: [
+        items: [
           {
-            ...visible,
-            name: '阿青',
+            ref: 'S01',
             description: '年轻侦探',
             attributes: {},
-            episodeRefs: ['E01'],
-            evidence: ['阿青到了山门。'],
-            aliases: [],
+            displayPrompt: visible.displayPrompt,
+            artStyle: subject.artStyle,
+            constraint: subject.constraint,
           },
         ],
       }),
     );
-    f.respond('{"missingCharacters":[]}');
     const admitted = await api<TaskRow>(
       `/drama-projects/${p.id}/script/extract-subjects`,
       {
@@ -1561,10 +1590,13 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
       'POST',
       202,
     );
-    expect(admitted.templateVersion).toBe('drama.subject_extract@v2');
+    expect(admitted.templateVersion).toBe('drama.subject_extract@v3');
     const done = await settled(p.id, admitted.id);
     expect(f.modelRequests).toHaveLength(before + 2);
-    const modelPrompt = JSON.stringify(f.modelRequests[before]!.body);
+    const discovery = JSON.stringify(f.modelRequests[before]!.body);
+    expect(discovery).toContain('阿青到了山门。');
+    expect(discovery).not.toContain(xianxia.coreDna);
+    const modelPrompt = JSON.stringify(f.modelRequests[before + 1]!.body);
     expect(modelPrompt).toContain(xianxia.coreDna);
     expect(modelPrompt).toContain(xianxia.characterCue);
     expect(modelPrompt).not.toContain(xianxia.negativePrompt.replace(/。+$/u, ''));
@@ -1595,7 +1627,7 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
     const providerPrompt = JSON.parse(String(f.imageTransport.mock.calls.at(-1)![1]?.body)).prompt;
     expect(providerPrompt).toContain(xianxia.characterCue);
     expect(providerPrompt).toContain(xianxia.negativePrompt.replace(/。+$/u, ''));
-    expect(providerPrompt).toContain(subject.constraint);
+    expect(providerPrompt).toContain(SEEDREAM5_LITE_CONSTRAINTS.character.replace(/。$/u, ''));
     expect(providerPrompt).not.toMatch(/<\/?mio_material|STYLE DNA|PRIVATE_ART/u);
     const history = await api(path + '/generation-history');
     expect(history).toMatchObject({ items: [{ displayPrompt: visible.displayPrompt }] });

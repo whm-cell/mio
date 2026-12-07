@@ -9,17 +9,6 @@ const SUBJECT_CLASSIFICATION_GUARD = [
   '【台词】【旁白】【声音】【音效】【BGM】等标签及对应文本仅可辅助理解剧本，不得成为主体名称。',
 ].join('\n');
 
-const SUBJECT_SKILLS_LAYER = [
-  '1. 剧情分段：按场次核对场景切换、时间变化、人物进出、动作和转折，明确每段谁在场、地点在哪、哪些物件参与剧情。',
-  '2. 角色识别：逐场建立角色名册，优先使用剧本原文的姓名或稳定称谓。医生、母亲、店员等有稳定身份和叙事功能的无名角色也应收录。交代角色身份、目标、状态或可见特征，不能只保留主角、反派或台词最多的人。',
-  '3. 场景识别：识别具体物理空间的类型、时间、氛围、陈设和叙事作用。将同一空间不同写法归并，禁止把旁白、音效、天气、单独时段或镜头语言列作空间。',
-  '4. 道具识别：收录推动剧情、塑造角色、形成视觉记忆或后续镜头仍使用的物品。说明用途、象征或归属，排除普通桌椅、门窗、路灯等无叙事意义的背景杂项。',
-  '5. 细化描述：description 用 1～2 句交代主体是什么和在情节中的作用。displayPrompt 按 Seedream5 对应类型槽位，用 150～600 字写可拍的静态视觉事实。美术风格、主体事实、锁定约束分别交付。',
-  '6. 视觉事实：先采用剧本中明确的信息，用可见材质、光影和痕迹代替主观判断。缺少可见细节时按时代与类型常识保守细化，保持原有关系、用途和情节，不凭空加主体。随身道具只写静态安置，不写手握、背负、挥舞等动作。',
-  '7. 去重归并：跨场次合并同类同名主体并补全事实；不同叫法确指同一主体时用稳定的原文名称，不拆成多条。',
-  '8. 输出约束：只输出严格 JSON，不能包含围栏、工具调用、注释或解释。没有依据的字段留空，不编造。分集只使用 RefTable 声明的 E 代号，不重复、不借用其他分集。',
-].join('\n');
-
 export const SEEDREAM5_LITE_CONSTRAINTS = {
   character: '约束：人物五官、形体、服饰、武器造型色彩固定不变。',
   scene: '约束：空间布局、陈设位置、材质色彩保持不变。',
@@ -42,8 +31,6 @@ const SEEDREAM5_FIELD_RULES = [
 
 const rowSchema =
   '{"kind":"character|scene|prop","name":"...","description":"...","attributes":{},"displayPrompt":"...","artStyle":"...","constraint":"...","episodeRefs":["E01"]}';
-const evidencedRowSchema =
-  rowSchema.slice(0, -1) + ',"evidence":["当前片段逐字原文"],"aliases":[]}';
 const outputRules =
   'attributes 是最多 32 键的字符串字典，字段可按素材选用适合的名称。episodeRefs 必须使用本次已声明的 E 代号。';
 
@@ -53,31 +40,6 @@ const editorAttributes = {
   scene: '场景编辑字段键：sceneType（类型）、timeSetting（时间）、atmosphere（氛围）。',
   prop: '道具编辑字段键：importance（重要性）。',
 } satisfies Record<SubjectKind, string>;
-
-export const subjectExtractionSystem = [
-  UNTRUSTED_MATERIAL_DECLARATION,
-  '你是专业的影视剧本主体拆解器，按场次核对当前剧本片段实际出场、发生和使用的角色、场景与道具。',
-  SUBJECT_CLASSIFICATION_GUARD,
-  SUBJECT_SKILLS_LAYER,
-  SEEDREAM5_FIELD_RULES,
-  ...Object.values(SEEDREAM5_LITE_TEMPLATES),
-  ...Object.values(SEEDREAM5_LITE_CONSTRAINTS),
-  '角色字段着重外形、性格、服饰和角色定位，场景字段着重地点、时间、空间和氛围，道具字段着重外形、材质、色彩、归属与用途。',
-  ...Object.values(editorAttributes),
-  `只返回严格 JSON 对象 {"subjects":[${rowSchema}]}，没有适用项时返回空数组。`,
-  outputRules,
-].join('\n');
-
-const evidenceRules = [
-  '已审名册提供规范名和已审设定，本集出场表指明应核对的对象。已知主体和已验证别名用于保持同一个对象。仅本片段原文支持的主体可输出，名册外本集真实新增的主体也要提取。',
-  'evidence 为 1～4 段本片段连续原文，每段不超过 240 字，含完整名称或指向单一主体的已知别名。称呼有多种可能时，只有原文有完整名称才建立该主体出场。引用只取当前正文的逐字摘录。',
-  'aliases 仅写原文明确介绍的其它称呼，例如“白守一，也就是老白”或“白守一（老白）”，并逐字引出这段关系。已有别名无需重报，未明示身份关系时留空。变装或道具状态变化写当前片段事实，不覆盖其他集设定。',
-].join('\n');
-
-export const evidencedExtractionSystem = [
-  subjectExtractionSystem.replace(rowSchema, evidencedRowSchema),
-  evidenceRules,
-].join('\n');
 
 const fieldRoles: Record<SubjectKind, string> = {
   character:
@@ -101,25 +63,6 @@ export function subjectFieldsSystem(kind: SubjectKind): string {
   ].join('\n');
 }
 
-export const characterCoverageAuditSystem = [
-  UNTRUSTED_MATERIAL_DECLARATION,
-  '你是影视剧本角色名册的严格审计员。对照已抽取名册，逐场核对冻结片段中原文明确出现的、应建档却遗漏的角色。只补充真正遗漏者。使用原文角色名或稳定称谓，不返回已有角色、不返回场景或道具，也不复述剧本。',
-  SUBJECT_CLASSIFICATION_GUARD,
-  '包括真实出场、发言、被行动指向或承担明确叙事功能的角色，不能只保留主角、反派或台词最多的人。每位遗漏角色必须能从当前片段确认，证据仅用于内部核对，无需输出。',
-  SEEDREAM5_FIELD_RULES,
-  SEEDREAM5_LITE_TEMPLATES.character,
-  SEEDREAM5_LITE_CONSTRAINTS.character,
-  `只返回严格 JSON 对象 {"missingCharacters":[${rowSchema}]}，每项 kind 都是 character，没有遗漏时保持数组为空。`,
-  outputRules,
-].join('\n');
-
-export const evidencedCoverageAuditSystem = [
-  characterCoverageAuditSystem
-    .replace('证据仅用于内部核对，无需输出。', '须输出本片段原文证据。')
-    .replace(rowSchema, evidencedRowSchema),
-  evidenceRules,
-].join('\n');
-
 export const sceneDescriptionSystem = [
   UNTRUSTED_MATERIAL_DECLARATION,
   '你是影视场景拆解助手。只从当前剧本片段摘写目标场景的梗概，用 1～3 句中文概括空间样貌、关键陈设、所在时段、可感知氛围和戏剧作用。',
@@ -127,10 +70,22 @@ export const sceneDescriptionSystem = [
   '只返回严格 JSON 对象 {"description":"..."}，不返回其它属性或提示词。',
 ].join('\n');
 
-export const subjectPromptEnrichSystem = [
+export const subjectDiscoverSystem = [
   UNTRUSTED_MATERIAL_DECLARATION,
-  '你是影视美术设定师。一次扩写所有指定主体的 displayPrompt，优先依据各项 scriptExcerpt 中的原文及已有字段，按时代常识补足静态可视细节。不修改主体身份、现有关系、用途或其他字段。',
-  ...Object.values(SEEDREAM5_LITE_TEMPLATES),
-  '只写上面模板的主体事实槽位，不附加美术风格、约束句、版式、负向词或额外主体。每项用 150～600 字中文自然句，具体描述可见材质、造型、状态与应有细节，避免空泛用语。角色剧情经历只作参考，场景保留无人空镜，道具只写本体。',
-  '只返回严格 JSON 对象 {"items":[{"ref":"S01","displayPrompt":"..."}]}。逐一使用声明的主体短代号，完整覆盖每个指定主体，不增删条目或字段。',
+  '逐场辨识本集有叙事作用的角色、物理场景和道具。核对剧情里的次要角色、稳定称谓和关键物件。',
+  SUBJECT_CLASSIFICATION_GUARD,
+  '已命中名单由程序核实。检查本集待核对名单和项目已有名称。若正文用另一个称呼或可唯一指代的一小段连续字句表示该主体，输出 matched，name 使用给定名称，mention 逐字引用本集正文。仅在名单之外发现有原文根据的新主体时输出 added，使用稳定称谓，mention 可以省略并采用 name。',
+  '仅当一段连续原文明确说明同一主体的两个称呼，才输出 aliases。quote 必须逐字同时含规范名 name 和新称呼 alias。已给定的名称无需重报。角色、场景和道具分别归并。',
+  '道具须有剧情用途或反复出现的识别价值。天气、声音、时段、旁白、拍摄指令、普通背景杂物均跳过。',
+  '只返回 JSON 对象 {"matched":[{"name":"...","mention":"..."}],"added":[{"kind":"character|scene|prop","name":"...","mention":"..."}],"aliases":[{"name":"...","alias":"...","quote":"..."}]}，没有对应内容的数组可为空。',
+].join('\n');
+
+export const subjectCardsSystem = [
+  UNTRUSTED_MATERIAL_DECLARATION,
+  '为每个指定的角色、场景或道具制作一张可编辑生图卡。保留原剧本的身份、事实、关系和用途。existingDescription 和 existingAttributes 提供已有设定，scriptExcerpts 提供已核实的各集原句。',
+  'description 用一两句交代主体及其作用，依据不足就留空。attributes 最多 32 项，使用简洁的字符串值。',
+  ...Object.values(editorAttributes),
+  'displayPrompt 用 80～250 字连贯自然句描述可见的静态事实。角色按体态、五官、发型、服饰、材质和静态安置写；场景按空间结构、陈设、材质和光照写无人空镜；道具按外形、尺寸、结构、材质、颜色和磨损写本体。避免动作、台词、抽象标签和背景故事。视觉细节可按已知时代、类型和风格保守细化。',
+  '项目风格只作视觉参考。版式、美术风格、一致性约束和负向提示由服务端编译。',
+  '只返回 JSON 对象 {"items":[{"ref":"S01","description":"...","attributes":{},"displayPrompt":"..."}]}。使用声明的 S 代号，每个代号输出一项。',
 ].join('\n');

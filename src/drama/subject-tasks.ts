@@ -11,14 +11,19 @@ import type { DramaProviders } from './tasks.ts';
 import { freezeDramaChat, taskColumns, taskView } from './tasks.ts';
 import type { SubjectStore } from './subjects.ts';
 import { insertSubject, subjectColumns } from './subjects.ts';
-import { subjectSpec } from './subject-spec.ts';
+import { subjectDiscoverSpec, subjectFieldsSpec } from './subject-spec.ts';
 import { splitPromptText } from './prompt-plan.ts';
 import {
   acceptSubjectFacts,
   editedSubjectMetadata,
   preferredSubjectFacts,
 } from './subject-facts.ts';
-import { indexSubjectNames, subjectIdentityKey, subjectTaskOutput } from './subject-extraction.ts';
+import {
+  indexSubjectNames,
+  prepareSubjectDiscovery,
+  subjectIdentityKey,
+  subjectTaskOutput,
+} from './subject-extraction.ts';
 import type {
   ExtractedSubject,
   SubjectAppearance,
@@ -30,6 +35,8 @@ import type {
   SubjectRow,
   SubjectTaskRow,
 } from './subject-contracts.ts';
+
+export const SUBJECT_EXTRACT_TEMPLATE = 'drama.subject_extract@v3';
 
 type RevisionRow = { id: string; revision: number };
 type SubjectEpisode = Pick<
@@ -121,9 +128,20 @@ export class SubjectTaskStore {
       const known = extract
         ? (
             await client.query<
-              Pick<SubjectRow, 'id' | 'revision' | 'kind' | 'name' | 'extraction'>
+              Pick<
+                SubjectRow,
+                | 'id'
+                | 'revision'
+                | 'kind'
+                | 'name'
+                | 'extraction'
+                | 'description'
+                | 'attributes'
+                | 'displayPrompt'
+              >
             >(
-              'SELECT id,revision,kind,name,extraction FROM mio_drama_subjects WHERE project_id=$1 ORDER BY id',
+              `SELECT id,revision,kind,name,extraction,description,attributes,display_prompt AS "displayPrompt"
+               FROM mio_drama_subjects WHERE project_id=$1 ORDER BY id`,
               [project.id],
             )
           ).rows
@@ -203,7 +221,18 @@ export class SubjectTaskStore {
         revision,
         episodeNumber,
       })),
-      chunks: sources.flatMap((item) => planSubject(item, action, snapshot, field)),
+      chunks: sources.flatMap((item) => planSubject(item, snapshot, field)),
+      ...(extract
+        ? {
+            knownCards: known.map(({ kind, name, description, attributes, displayPrompt }) => ({
+              kind,
+              name,
+              description,
+              attributes,
+              displayPrompt,
+            })),
+          }
+        : {}),
       ...(field === undefined ? {} : { field }),
     };
     const parameters = [
@@ -214,7 +243,7 @@ export class SubjectTaskStore {
       action,
       subject?.id ?? null,
       snapshot.modelRef,
-      subjectSpec(action, field, extract).templateVersion,
+      extract ? SUBJECT_EXTRACT_TEMPLATE : subjectFieldsSpec(field).templateVersion,
       JSON.stringify(snapshot),
       JSON.stringify(credential),
       JSON.stringify(plan),
@@ -306,8 +335,11 @@ export class SubjectTaskStore {
       if (state === 'succeeded' && output !== null) {
         const workspace = await db.workspace(client, task.projectId);
         const extract = task.action === 'subject_extract';
-        const episodes = await client.query<{ id: string; revision: number }>(
-          `SELECT id,revision FROM mio_drama_episodes WHERE project_id=$1 AND
+        const episodes = await client.query<
+          Pick<SubjectEpisode, 'id' | 'revision' | 'episodeNumber'>
+        >(
+          `SELECT id,revision,episode_number AS "episodeNumber"
+          FROM mio_drama_episodes WHERE project_id=$1 AND
           ${episodeSelection(extract)} ORDER BY episode_number,id`,
           extract
             ? [task.projectId, task.input.episodes.map((episode) => episode.id)]
@@ -354,7 +386,7 @@ export class SubjectTaskStore {
           );
           revision = saved.rows[0]!.revision;
         } else {
-          result = await saveSubjectExtraction(client, task, output, subjects.rows);
+          result = await saveSubjectExtraction(client, task, output, subjects.rows, episodes.rows);
           revision = workspace.revision;
         }
       }
@@ -374,25 +406,32 @@ export class SubjectTaskStore {
 
 function planSubject(
   input: SubjectPromptInput,
-  action: 'subject_extract' | 'subject_fields',
   snapshot: FrozenChat,
   field?: 'description',
 ): readonly SubjectPromptInput[] {
   const { contextWindow, maxOutputTokens } = snapshot;
   if (contextWindow === undefined)
     throw new DramaError(HTTP_STATUS.CONFLICT, 'MODEL_CONTEXT_WINDOW_REQUIRED');
-  const spec = subjectSpec(action, field, input.roster !== undefined);
-  const built = spec.buildInput({ ...input, text: '' });
+  const discoveryInput =
+    input.roster === undefined
+      ? undefined
+      : { discovery: prepareSubjectDiscovery(input), episodeId: input.episodes[0]!.id };
+  const fields = subjectFieldsSpec(field);
+  const build =
+    discoveryInput === undefined
+      ? (text: string) => fields.buildInput({ ...input, text })
+      : (text: string) => subjectDiscoverSpec.buildInput({ ...discoveryInput, text });
+  const spec = discoveryInput === undefined ? fields : subjectDiscoverSpec;
+  const built = build('');
   const remaining = remainingPromptTokens(
     { contextWindow, maxOutputTokens },
     built,
     spec.maxOutputTokens,
     Boolean(spec.repair),
   );
-  return splitPromptText(
-    input.text,
-    (text) => estimateTokens(spec.buildInput({ ...input, text }).prompt) <= remaining,
-  ).map((text) => ({ ...input, text }));
+  return splitPromptText(input.text, (text) => estimateTokens(build(text).prompt) <= remaining).map(
+    (text) => ({ ...input, text }),
+  );
 }
 
 const appearanceFields = {
@@ -535,9 +574,10 @@ async function saveSubjectExtraction(
   task: SubjectTaskRow,
   output: readonly ExtractedSubject[],
   existing: readonly SubjectRow[],
+  selectedEpisodes: readonly Pick<SubjectEpisode, 'id' | 'revision' | 'episodeNumber'>[],
 ): Promise<readonly ExtractedSubject[]> {
   const match = existingNames(existing, output);
-  const episodes = new Map(task.input.episodes.map((episode) => [episode.id, episode]));
+  const episodes = new Map(selectedEpisodes.map((episode) => [episode.id, episode]));
   const selected = [...episodes.keys()];
   const matches = output.map((item) => ({ item, prior: match(item) }));
   const { removed, retained } = await affectedAppearances(
@@ -560,7 +600,7 @@ async function saveSubjectExtraction(
     const ordered = [
       ...(retained.get(id) ?? []),
       ...Array.from(local, ([episodeId, extraction]) => ({
-        episodeNumber: episodes.get(episodeId)!.episodeNumber!,
+        episodeNumber: episodes.get(episodeId)!.episodeNumber,
         extraction,
       })),
     ];

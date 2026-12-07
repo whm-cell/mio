@@ -142,7 +142,7 @@ pnpm audio:voices:import --owner-id <id> --model-ref <ref> --voice-id <id> --nam
 
 登记限定为本人配置、一个上游音色和已发现的 TTS 模型。同身份重放保留 `voiceRef`、收藏和试听。换 Key 后保留目录条目和收藏，重新发现且路由仍启用时恢复相应系统音色的使用资格。复刻音色需属于本人有效凭据或已有的当前目录快照。用户刷新只读取本地音色。
 
-有授权试听文件时，使用 `pnpm audio:previews:import --stage --source-manifest <file> --source-directory <dir>` 准备清单与 MP3 文件，再用 `pnpm audio:previews:import --owner-id <id> --model-id <exact-id>` 查看计划。核对后加 `--apply`，脚本复用私有资产登记并绑定对应音色。试听资产按本人配置和文件摘要使用固定文件名。重跑可补齐已登记资产但绑定失败的步骤。复用旧试听前须核对本人音色绑定、资产所有者、就绪状态、对象标识、大小、类型、ETag 和内容摘要，并确认该 COS 对象的 ACL 为私有。无法确认时保留已有绑定或待绑定的资产记录，通过复跑继续恢复。[音频 API](apis/audio.md)
+有授权试听文件时，用 `pnpm audio:previews:import --stage --source-manifest <file> --source-directory <dir>` 按实测解码时长准备 MP3 和版本 2 清单。导入仅读取版本 2 清单。实测 2–5 秒的 MP3 可兼作短音色样本，较长试听保留完整文件并额外裁出约 4 秒的 MP3。用 `--owner-id <id> --model-id <exact-id>` 预览单账号计划，或用 `--all-owners --model-id <exact-id>` 匹配已配置相同模型的账号，沿已验证的登记补齐系统音色身份，核对后加 `--apply`。既有试听按原身份验证并补齐短样本。独立短样本在每个账号下登记为私有内部衍生资产。绑定中断可按同一对象重跑，有序 outbox 完成持有交接。既有就绪克隆可用 `--backfill-clones` 预览，加 `--apply` 后沿同一规则就地补齐。 [音频 API](apis/audio.md)
 
 ### 模型扩展边界
 

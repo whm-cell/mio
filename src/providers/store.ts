@@ -633,6 +633,7 @@ export class ProviderStore {
       evidence: string;
     },
     apply: boolean,
+    onlyMissing = false,
   ) {
     for (const [value, max] of [
       [input.ownerId, 256],
@@ -682,21 +683,25 @@ export class ProviderStore {
         voiceRef: existing?.id ?? null,
         exists: Boolean(existing),
       };
-      if (!apply) return result;
+      if (!apply || (onlyMissing && existing)) return result;
       const saved = await client.query<{ id: string }>(
         `INSERT INTO mio_provider_voices (
            provider_id,source,upstream_id,name,descriptions,seen_seq,registration_model_key,registration_evidence
          ) VALUES ($1,'system',$2,$3,'[]'::jsonb,1,$4,$5)
-         ON CONFLICT(provider_id,source,upstream_id) DO UPDATE SET name=EXCLUDED.name,present=true,
+         ON CONFLICT(provider_id,source,upstream_id) ${
+           onlyMissing
+             ? 'DO NOTHING'
+             : `DO UPDATE SET name=EXCLUDED.name,present=true,
            registration_model_key=EXCLUDED.registration_model_key,
            registration_evidence=EXCLUDED.registration_evidence,updated_at=now()
          WHERE (mio_provider_voices.name,mio_provider_voices.present,
                 mio_provider_voices.registration_model_key,mio_provider_voices.registration_evidence)
-           IS DISTINCT FROM (EXCLUDED.name,true,EXCLUDED.registration_model_key,EXCLUDED.registration_evidence)
+           IS DISTINCT FROM (EXCLUDED.name,true,EXCLUDED.registration_model_key,EXCLUDED.registration_evidence)`
+         }
          RETURNING id`,
         [state.id, input.upstreamId, input.name.trim(), model.model_key, input.evidence.trim()],
       );
-      return { ...result, voiceRef: saved.rows[0]?.id ?? existing!.id };
+      return { ...result, voiceRef: saved.rows[0]?.id ?? existing?.id ?? null };
     };
     return apply
       ? this.transaction(async (client) => {

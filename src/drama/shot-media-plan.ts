@@ -118,7 +118,9 @@ export type MediaDialogue = Pick<ShotDialogue, 'speaker' | 'text' | 'emotion' | 
   readonly voiceRef: string | null;
 };
 
-interface SpeechReference extends Pick<ShotAudioClipRow, 'assetId' | 'durationMs'> {
+export interface SpeechReference extends Pick<ShotAudioClipRow, 'assetId' | 'durationMs'> {
+  readonly contentType: string | null;
+  readonly ready: boolean;
   readonly shotId: string;
   readonly index: number;
 }
@@ -163,12 +165,16 @@ export async function latestShotSpeechClips(
   if (desired.length === 0) return new Map<string, Map<number, SpeechReference>>();
   const clips = await client.query<SpeechReference>(
     `SELECT DISTINCT ON (clip.shot_id,clip.dialogue_index) clip.shot_id AS "shotId",
-      clip.dialogue_index AS index,clip.asset_id AS "assetId",clip.duration_ms AS "durationMs"
+      clip.dialogue_index AS index,clip.asset_id AS "assetId",clip.duration_ms AS "durationMs",
+      a.content_type AS "contentType",COALESCE(a.state='ready' AND a.raw_key IS NOT NULL
+        AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects g WHERE g.object_key=a.raw_key
+          AND g.state IN ('pending','deleting','deleted')),false) AS ready
      FROM jsonb_to_recordset($3::jsonb) AS d("shotId" uuid,index integer,text text,"voiceRef" uuid,speed double precision)
      JOIN mio_drama_shot_audio_clips clip ON clip.shot_id=d."shotId" AND clip.dialogue_index=d.index
        AND clip.transcript=d.text AND clip.voice_ref=d."voiceRef"
        AND clip.dialogue_speed IS NOT DISTINCT FROM d.speed
        AND (d.speed IS NULL OR clip.speed=d.speed)
+     LEFT JOIN mio_assets a ON a.id=clip.asset_id AND a.owner_id=clip.owner_id
      LEFT JOIN mio_drama_tasks t ON t.id=clip.task_id AND t.owner_id=clip.owner_id
      WHERE clip.owner_id=$1 AND clip.project_id=$2
      ORDER BY clip.shot_id,clip.dialogue_index,t.created_at DESC NULLS LAST,clip.id DESC`,

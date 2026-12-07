@@ -29,6 +29,7 @@ import { pipeline } from 'node:stream/promises';
 import {
   AUDIO_INSPECTION_LIMITS,
   AUDIO_MIME_TYPES,
+  AUDIO_VIDEO_REFERENCE,
   COMPUTE_MAX_MEDIA_BYTES,
 } from '@mio/compute-contracts';
 import type {
@@ -1095,8 +1096,8 @@ export function prepareAudioDirectory(directory: string): string {
   )
     throw new Error('AUDIO_DIRECTORY_INVALID');
   for (const filename of readdirSync(path)) {
-    if (filename.endsWith('.input') && isUuidV4(filename.slice(0, -6)))
-      rmSync(join(path, filename));
+    const suffix = ['.input', '.voice-reference.mp3'].find((part) => filename.endsWith(part));
+    if (suffix && isUuidV4(filename.slice(0, -suffix.length))) rmSync(join(path, filename));
   }
   return path;
 }
@@ -1107,6 +1108,20 @@ type AudioProbe = {
 };
 
 const audioDemuxers = ['-protocol_whitelist', 'file', '-format_whitelist', 'mp3,wav,mov,flac'];
+
+export function voiceReferencePath(directory: string, executionId: string) {
+  if (!isUuidV4(executionId)) throw new Error('ATTEMPT_ID_INVALID');
+  return join(resolve(directory), executionId + '.voice-reference.mp3');
+}
+
+export function readVoiceReference(directory: string, executionId: string) {
+  return createReadStream(voiceReferencePath(directory, executionId));
+}
+
+export function removeAudioFiles(directory: string, executionId: string) {
+  rmSync(voiceReferencePath(directory, executionId), { force: true });
+  removeFiles(directory, executionId);
+}
 
 async function probeAudio(
   input: string,
@@ -1173,8 +1188,32 @@ export async function inspectAudio(
     (command.input.sha256 !== undefined && digest.sha256 !== command.input.sha256)
   )
     throw new MediaError('INPUT_CHANGED');
-  const media = await probeAudio(input, command.purpose, signal);
-  const { minDurationMs, maxDurationMs } = AUDIO_INSPECTION_LIMITS[command.purpose];
+  return {
+    ...(await inspectAudioFile(input, command.purpose, signal)),
+    sizeBytes: digest.size,
+    sha256: digest.sha256,
+  };
+}
+
+export async function inspectAudioFile(
+  input: string,
+  purpose: AudioInspectCommandV1['purpose'],
+  signal: AbortSignal,
+) {
+  const media = await probeAudio(input, purpose, signal);
+  const { minDurationMs, maxDurationMs } = AUDIO_INSPECTION_LIMITS[purpose];
+  return {
+    ...media,
+    durationMs: await decodedAudioDuration(input, minDurationMs, maxDurationMs, signal),
+  };
+}
+
+async function decodedAudioDuration(
+  input: string,
+  minDurationMs: number,
+  maxDurationMs: number,
+  signal: AbortSignal,
+) {
   const decoded = await runProcess(
     'ffmpeg',
     [
@@ -1216,10 +1255,60 @@ export async function inspectAudio(
   const durationMs = Number(clocks.at(-1)?.[1]) / 1000;
   if (!Number.isFinite(durationMs) || durationMs < minDurationMs || durationMs > maxDurationMs)
     throw new MediaError('INPUT_TOO_LONG');
-  return {
-    ...media,
-    durationMs: Math.round(durationMs),
-    sizeBytes: digest.size,
-    sha256: digest.sha256,
-  };
+  return Math.round(durationMs);
+}
+
+/** Encode from the verified source already on the worker's private disk. */
+export async function makeVoiceReference(
+  input: string,
+  output: string,
+  durationMs: number,
+  signal: AbortSignal,
+) {
+  const { minDurationMs, targetDurationMs, maxDurationMs } = AUDIO_VIDEO_REFERENCE;
+  const result = await runProcess(
+    'ffmpeg',
+    [
+      '-hide_banner',
+      '-nostdin',
+      '-v',
+      'error',
+      '-xerror',
+      '-err_detect',
+      'explode',
+      ...audioDemuxers,
+      '-i',
+      input,
+      '-map',
+      '0:a:0',
+      '-map_metadata',
+      '-1',
+      '-t',
+      String(Math.min(durationMs, targetDurationMs) / 1000),
+      '-ar',
+      '32000',
+      '-ac',
+      '1',
+      '-c:a',
+      'libmp3lame',
+      '-b:a',
+      '128k',
+      '-fflags',
+      '+bitexact',
+      '-f',
+      'mp3',
+      '-n',
+      output,
+    ],
+    signal,
+  );
+  if (result.aborted) throw new MediaError('EXECUTION_TIMEOUT');
+  if (result.exitCode !== 0) throw new MediaError('OUTPUT_INVALID');
+  const verifiedDurationMs = await decodedAudioDuration(
+    output,
+    minDurationMs,
+    maxDurationMs,
+    signal,
+  );
+  return { durationMs: verifiedDurationMs, ...(await fileDigest(output, signal)) };
 }

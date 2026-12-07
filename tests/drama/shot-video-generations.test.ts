@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import sharp from 'sharp';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { AssetStore } from '../../src/assets/store.ts';
+import { VIDEO_USER_QUOTA } from '../../src/generations/video/contracts.ts';
 import { KLING_OMNI_MODEL } from '../../src/generations/video/driver-capabilities.ts';
 import type { ShotVideoTaskRow } from '../../src/drama/shot-video-contracts.ts';
 import { syncShotAudio } from '../../src/drama/shot-media.ts';
@@ -103,6 +104,14 @@ async function status(v: Native, task: PublicTask) {
   );
   expect(response.status, await response.clone().text()).toBe(200);
   return response.json() as Promise<PublicTask>;
+}
+
+async function orderNativeWork(ids: readonly string[]) {
+  await f.pool.query(
+    `UPDATE mio_video_jobs j SET created_at=now()-interval '1 minute'+p.position*interval '1 second'
+     FROM unnest($1::uuid[]) WITH ORDINALITY p(id,position) WHERE j.id=p.id`,
+    [ids],
+  );
 }
 
 it('uses only held owner voice samples in a full video and respects the selected audio limit', async () => {
@@ -731,10 +740,37 @@ it.each([5, 6])(
           state: 'pending',
           output: [{ status: 'pending', jobId: null, errorCode: null }],
         });
+      }
 
+      const jobIds = active.map(({ output }) => output[0]!.jobId!);
+      await orderNativeWork(jobIds);
+      for (const jobId of jobIds) {
         await v.advanceNative();
-        await v.advanceNative();
-        await v.runner.round();
+        // Leave every submitted provider job waiting while the executor claims the next admission.
+        await f.pool.query('UPDATE mio_video_jobs SET created_at=now() WHERE id=$1', [jobId]);
+      }
+      expect(v.submissions).toHaveLength(5);
+      for (const jobId of jobIds) {
+        expect(await v.native.get(v.actor, jobId)).toMatchObject({
+          state: 'submitted',
+          stage: 'waiting',
+        });
+      }
+
+      await orderNativeWork(jobIds.toReversed());
+      await v.advanceNative();
+      await v.runner.round();
+      expect(await status(v, active[4]!)).toMatchObject({
+        state: 'succeeded',
+        output: [{ shotId: shots[4]!.id, candidateIds: [expect.any(String)] }],
+      });
+      for (const task of active.slice(0, 4)) {
+        expect(await status(v, task)).toMatchObject({
+          state: 'running',
+          output: [{ status: 'processing', candidateIds: [] }],
+        });
+      }
+      if (queued) {
         expect(create).toHaveBeenCalledTimes(6);
         expect(await status(v, queued)).toMatchObject({
           state: 'running',
@@ -742,7 +778,7 @@ it.each([5, 6])(
         });
       }
 
-      for (let index = 0; index < (queued ? 5 : count) * 2; index++) await v.advanceNative();
+      for (let index = 0; index < (queued ? 6 : 4); index++) await v.advanceNative();
       await v.runner.round();
       expect(v.submissions).toHaveLength(count);
       for (const [index, task] of tasks.entries()) {
@@ -767,6 +803,56 @@ it.each([5, 6])(
     }
   },
 );
+
+it('bounds attempts on an archived episode and settles the remaining conflicts next round', async () => {
+  const v = await nativeShotVideoFixture(f);
+  try {
+    const { p, episode, set, shots } = await scene(v, async () =>
+      Array.from({ length: VIDEO_USER_QUOTA + 2 }, (_, index) => shotFields(index + 1)),
+    );
+    const response = await f.api(
+      episodePath(episode.id) + '/video-generations',
+      {
+        requestId: randomUUID(),
+        baseRevision: set.revision,
+        modelRef: v.modelRef,
+        expectedCapabilitiesVersion: v.capabilitiesVersion,
+        parameters: { mode: 'text_to_video' },
+      },
+      v.owner.cookie,
+    );
+    expect(response.status, await response.clone().text()).toBe(202);
+    const admitted = (await response.json()) as PublicTask;
+    const removed = await f.api(
+      `/api/v1/drama-projects/${p.id}`,
+      { baseRevision: p.revision },
+      v.owner.cookie,
+      'DELETE',
+    );
+    expect(removed.status, await removed.clone().text()).toBe(200);
+    const create = vi.spyOn(v.native, 'createForBusiness');
+    const conflict = { status: 'conflicted', jobId: null, errorCode: 'REVISION_CONFLICT' };
+    await v.runner.round();
+    expect(await status(v, admitted)).toMatchObject({
+      state: 'running',
+      output: shots.map(({ id: shotId }, index) => ({
+        shotId,
+        ...(index < VIDEO_USER_QUOTA
+          ? conflict
+          : { status: 'pending', jobId: null, errorCode: null }),
+      })),
+    });
+
+    await v.runner.round();
+    expect(await status(v, admitted)).toMatchObject({
+      state: 'conflicted',
+      output: shots.map(({ id: shotId }) => ({ shotId, ...conflict })),
+    });
+    expect(create).not.toHaveBeenCalled();
+  } finally {
+    await v.close();
+  }
+});
 
 it('skips video finals, retains partial batch results and never re-submits an unknown native request', async () => {
   const v = await nativeShotVideoFixture(f);
@@ -816,11 +902,7 @@ it('skips video finals, retains partial batch results and never re-submits an un
         .map(({ id: shotId }) => ({ shotId, status: 'processing', jobId: expect.any(String) })),
     );
     // Match the executor's creation order to the scripted transport replies.
-    await f.pool.query(
-      `UPDATE mio_video_jobs j SET created_at=now()-interval '1 minute'+p.position*interval '1 second'
-       FROM unnest($1::uuid[]) WITH ORDINALITY p(id,position) WHERE j.id=p.id`,
-      [dispatched.output.map(({ jobId }) => jobId)],
-    );
+    await orderNativeWork(dispatched.output.map(({ jobId }) => jobId!));
     v.responses.push('succeeded', 'failed', 'unknown');
     await v.advanceNative();
     // Let the next two jobs settle while the first result is still being queried.

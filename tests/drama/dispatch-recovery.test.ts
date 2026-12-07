@@ -1159,3 +1159,80 @@ it('observes at global video capacity and defers new admissions for a refused ow
     ]);
   }
 });
+
+it('reaches a completed video behind a full observation page of stable tasks', async () => {
+  const s = await scene();
+  const shot = await createShot(s);
+  const input = {
+    episodeId: s.episode.id,
+    setId: shot.setId,
+    targets: [
+      {
+        shotId: shot.id,
+        revision: shot.revision,
+        request: { ...request(), parameters: { prompt: '阿青登山' } },
+      },
+    ],
+    preflight: null,
+  };
+  const work: { id: string; jobId: string }[] = [];
+  for (let index = 0; index <= VIDEO_GLOBAL_QUOTA; index++) {
+    const jobId = randomUUID();
+    const id = await insertTask(
+      s,
+      'shot_video',
+      input,
+      [{ shotId: shot.id, jobId, status: 'processing', errorCode: null, candidateIds: [] }],
+      'running',
+    );
+    work.push({ id, jobId });
+  }
+  const ordered = [
+    ...work.slice(0, -2),
+    ...work.slice(-2).sort((a, b) => a.id.localeCompare(b.id)),
+  ];
+  const ids = ordered.map(({ id }) => id);
+  const completed = ordered.at(-1)!;
+  const assetId = await f.asset(s.ownerId);
+  await f.pool.query("UPDATE mio_assets SET content_type='video/mp4' WHERE id=$1", [assetId]);
+  // The cursor boundary is within one millisecond, and the last two rows share a timestamp.
+  await f.pool.query(
+    `UPDATE mio_drama_tasks t SET created_at=date_trunc('second',now())+least(p.position,$2)*interval '1 microsecond'
+     FROM unnest($1::uuid[]) WITH ORDINALITY p(id,position) WHERE t.id=p.id`,
+    [ids, VIDEO_GLOBAL_QUOTA],
+  );
+  const get = vi.fn(async (_actor: unknown, id: string) => ({
+    id,
+    state: id === completed.jobId ? 'completed' : 'processing',
+    error: null,
+    outputs:
+      id === completed.jobId ? [{ assetId, status: 'registered', index: 0, errorCode: null }] : [],
+  }));
+  const source = { get } as unknown as DramaVideos;
+  const runner = new ShotVideoRunner(f.dramaStore.shotVideos, () => source);
+  try {
+    await runner.round();
+    expect(get.mock.calls.map(([, id]) => id)).toEqual(
+      ordered.slice(0, -1).map(({ jobId }) => jobId),
+    );
+    expect(await task(s, completed.id)).toMatchObject({ state: 'running' });
+    get.mockClear();
+
+    await runner.round();
+    expect(get).toHaveBeenCalledExactlyOnceWith({ userId: s.ownerId }, completed.jobId);
+    const settled = await task(s, completed.id);
+    expect(settled).toMatchObject({
+      state: 'succeeded',
+      output: [{ status: 'succeeded', candidateIds: [expect.any(String)] }],
+    });
+    expect(
+      (
+        await f.pool.query('SELECT asset_id FROM mio_drama_shot_candidates WHERE shot_id=$1', [
+          shot.id,
+        ])
+      ).rows,
+    ).toEqual([{ asset_id: assetId }]);
+  } finally {
+    await f.pool.query('DELETE FROM mio_drama_tasks WHERE id=ANY($1::uuid[])', [ids]);
+  }
+});

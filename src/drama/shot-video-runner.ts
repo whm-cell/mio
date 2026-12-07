@@ -14,12 +14,15 @@ import { taskColumns } from './tasks.ts';
 
 const log = createLogger('app', 'drama');
 const terminal = new Set(['completed', 'partial', 'failed', 'rejected', 'cancelled']);
+const observationBatchSize = 50;
+type ObservationPosition = { id: string; createdAt: string };
 
 export class ShotVideoRunner {
   private readonly store: ShotVideoStore;
   private readonly videos: () => DramaVideos | undefined;
   private readonly media: (() => DramaMedia | undefined) | undefined;
   private readonly results: ShotVideoResults;
+  private observationPosition: ObservationPosition | undefined;
 
   constructor(
     store: ShotVideoStore,
@@ -41,8 +44,9 @@ export class ShotVideoRunner {
           AND m.request_id IN (j.request_id,(t.input#>>'{edit,postprocessRequestId}')::uuid)
           ORDER BY (m.request_id=j.request_id) LIMIT 1),false)`
       : 'false';
-    const observing = await pool.query<{ id: string }>(
-      `SELECT t.id FROM mio_drama_tasks t WHERE t.action='shot_video'
+    const observeAfter = (position: ObservationPosition | undefined) =>
+      pool.query<ObservationPosition>(
+        `SELECT t.id,t.created_at::text AS "createdAt" FROM mio_drama_tasks t WHERE t.action='shot_video'
        AND ((t.state IN ('pending','running') AND t.output @? '$[*] ? (@.status == "processing")') OR (
          (t.state='unknown' OR (t.state IN ('failed','conflicted') AND t.output @? '$[*].recovery')
            OR (t.state IN ('pending','running') AND t.output @? '$[*] ? (@.status == "unknown" || exists(@.recovery))'))
@@ -61,9 +65,17 @@ export class ShotVideoRunner {
          )
        ))
        AND NOT EXISTS (SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=t.owner_id)
-       ORDER BY t.created_at,t.id LIMIT 50`,
-    );
-    for (const { id } of observing.rows) {
+       AND ($1::timestamptz IS NULL OR (t.created_at,t.id)>($1::timestamptz,$2::uuid))
+       ORDER BY t.created_at,t.id LIMIT $3`,
+        [position?.createdAt ?? null, position?.id ?? null, observationBatchSize + 1],
+      );
+    let { rows: observing } = await observeAfter(this.observationPosition);
+    if (this.observationPosition && observing.length === 0)
+      ({ rows: observing } = await observeAfter(undefined));
+    // Continue beyond a full page only when there is more work. Keep PG's timestamp precision.
+    this.observationPosition =
+      observing.length > observationBatchSize ? observing[observationBatchSize - 1] : undefined;
+    for (const { id } of observing.slice(0, observationBatchSize)) {
       await this.runTask(id, async (client, task) => {
         for (const [index, result] of task.output.entries()) {
           if (result.status === 'processing' || result.status === 'unknown' || result.recovery)
@@ -80,7 +92,10 @@ export class ShotVideoRunner {
     );
     let globalActive = counts.reduce((total, { active }) => total + active, 0);
     if (globalActive >= VIDEO_GLOBAL_QUOTA) return;
-    const activeByOwner = new Map(counts.map(({ ownerId, active }) => [ownerId, active]));
+    let globalAttempts = 0;
+    const budgets = new Map(
+      counts.map(({ ownerId, active }) => [ownerId, { active, attempts: 0 }]),
+    );
     const exhausted = new Set(
       counts.filter(({ active }) => active >= VIDEO_USER_QUOTA).map(({ ownerId }) => ownerId),
     );
@@ -97,21 +112,29 @@ export class ShotVideoRunner {
       [[...exhausted], VIDEO_USER_QUOTA, VIDEO_GLOBAL_QUOTA],
     );
     for (const { id, ownerId } of waiting.rows) {
-      if (globalActive >= VIDEO_GLOBAL_QUOTA) break;
+      if (globalActive >= VIDEO_GLOBAL_QUOTA || globalAttempts >= VIDEO_GLOBAL_QUOTA) break;
       if (exhausted.has(ownerId)) continue;
       await this.runTask(id, async (client, task) => {
-        let active = activeByOwner.get(ownerId) ?? 0;
+        const budget = budgets.get(ownerId) ?? { active: 0, attempts: 0 };
+        budgets.set(ownerId, budget);
         const exhaust = () => {
           exhausted.add(ownerId);
         };
         for (const [index, result] of task.output.entries()) {
-          if (globalActive >= VIDEO_GLOBAL_QUOTA || exhausted.has(ownerId)) break;
+          if (
+            globalActive >= VIDEO_GLOBAL_QUOTA ||
+            globalAttempts >= VIDEO_GLOBAL_QUOTA ||
+            exhausted.has(ownerId)
+          )
+            break;
           if (result.status !== 'pending') continue;
+          // Revision conflicts and refusals take work without occupying a native slot.
+          globalAttempts++;
+          if (++budget.attempts >= VIDEO_USER_QUOTA) exhaust();
           await this.advance(client, task, index, videos, exhaust);
           if (task.output[index]!.status !== 'processing') continue;
-          activeByOwner.set(ownerId, ++active);
           globalActive++;
-          if (active >= VIDEO_USER_QUOTA) exhaust();
+          if (++budget.active >= VIDEO_USER_QUOTA) exhaust();
         }
       });
     }

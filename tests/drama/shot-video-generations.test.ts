@@ -1175,7 +1175,7 @@ it.each([
 it.each([14_000, null])(
   'counts manual audio with duration %s toward the input slots and still adds the 2.0 anchor',
   async (durationMs) => {
-    const v = await nativeShotVideoFixture(f);
+    const v = await nativeShotVideoFixture(f, { integrated: true });
     try {
       const owner = v.actor.userId;
       const voice = await v.voice();

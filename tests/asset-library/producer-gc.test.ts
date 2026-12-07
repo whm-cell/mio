@@ -467,14 +467,15 @@ it('resumes completed video cleanup only for the same owner and exact acknowledg
 
 it.each([
   { filename: 'voice-reference.mp3', state: 'held' },
-  { filename: 'cover.webp', state: 'pending' },
+  { filename: '字幕.vtt', state: 'held' },
+  { filename: 'pack/chapter..final.wav', state: 'pending' },
   { filename: 'receipt.json', state: 'deleting' },
 ])(
   'protects a $state $filename reservation through the account write window and any active lease',
   async ({ filename, state }) => {
     const f = await mediaFixture();
     const owner = randomUUID(),
-      key = `mio/raw/${randomUUID()}/${filename}`;
+      key = `mio/derived/${randomUUID()}/${filename}`;
     const domain = new AccountDomainStore(f.pool),
       store = new AssetStore(f.pool);
     const accountGc = createAssetGc(domain, f.objects, true);
@@ -539,6 +540,50 @@ it.each([
     expect(f.contents.has(key)).toBe(false);
   },
 );
+
+it('queues an owned internal raw key on closure while keeping foreign keys, dot segments and manifests strict', async () => {
+  const f = await mediaFixture();
+  const domain = new AccountDomainStore(f.pool);
+  const store = new AssetStore(f.pool);
+  const collector = createAssetGc(domain, f.objects, true);
+  const assetId = randomUUID();
+  const filename = '字幕..final.vtt';
+  const prefix = `mio/raw/${assetId}/`;
+  const key = prefix + filename;
+  const foreign = prefix + '另一个账号.vtt';
+  const traversal = prefix + '..';
+  await store.rememberObject(f.otherId, foreign);
+  await store.rememberObject(f.otherId, traversal);
+  await expect(collector.enqueue(f.ownerId, [foreign])).rejects.toThrow('ASSET_GC_KEY_INVALID');
+  await expect(collector.enqueue(f.ownerId, [prefix + '未登记.vtt'])).rejects.toThrow(
+    'ASSET_GC_KEY_INVALID',
+  );
+  await expect(collector.enqueue(f.otherId, [traversal])).rejects.toThrow('ASSET_GC_KEY_INVALID');
+  await store.publishAudio({
+    assetId,
+    ownerId: f.ownerId,
+    filename,
+    contentType: 'text/vtt',
+    sizeBytes: 42,
+    key,
+    etag: 'fixture',
+    assetKind: 'derived',
+    storageClass: 'internal',
+  });
+  await expect(
+    collector.enqueue(f.ownerId, [key], { key, etag: 'fixture', sha256: '0'.repeat(64) }),
+  ).rejects.toThrow('ASSET_GC_KEY_INVALID');
+  await store.applyAudioAssetEvent(randomUUID(), {
+    ownerId: f.ownerId,
+    holders: [],
+    bootstrapAssetIds: [assetId],
+  });
+  f.contents.set(key, Buffer.alloc(42));
+  await domain.closeAccount(f.ownerId, new Date());
+  await collector.enqueue(f.ownerId, [key]);
+  expect(await collector.collect(f.ownerId, signal)).toEqual({ done: true, remaining: 0 });
+  expect(f.objects.delete).toHaveBeenCalledExactlyOnceWith(key, signal);
+});
 
 it('retires only owned and unpublished reservations, then collects a late PUT by its exact key', async () => {
   const f = await mediaFixture();

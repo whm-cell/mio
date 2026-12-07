@@ -82,16 +82,23 @@ export async function enqueueAssetGc(
   manifest?: { key: string; etag: string; sha256: string },
   closedAttemptReplay = false,
 ): Promise<void> {
-  if (
-    keys.length > 4097 ||
-    keys.some(
-      (key) => !/^mio\/(raw|derived|media)\/[A-Za-z0-9/_ .-]+$/.test(key) || key.includes('..'),
-    ) ||
-    (manifest && !keys.includes(manifest.key))
-  )
+  if (keys.length > 4097 || (manifest && !keys.includes(manifest.key)))
     throw new Error('ASSET_GC_KEY_INVALID');
   const unique = [...new Set(keys)].sort();
   if (!unique.length) return;
+  const ownerProof = unique.filter((key) => !/^[A-Za-z0-9/_ .-]+$/.test(key) || key.includes('..'));
+  if (
+    unique.some(
+      (key) =>
+        !/^mio\/(raw|derived|media)\//.test(key) ||
+        key.split('/').some((segment) => ['', '.', '..'].includes(segment)),
+    ) ||
+    (ownerProof.length &&
+      (manifest ||
+        closedAttemptReplay ||
+        ownerProof.some((key) => /[\\\u0000-\u001f\u007f]/.test(key))))
+  )
+    throw new Error('ASSET_GC_KEY_INVALID');
   // One manifest and all members become eligible atomically.
   // Registered media and ordinary binds take these same rows before any exact-key lease.
   await client.query(
@@ -102,6 +109,23 @@ export async function enqueueAssetGc(
     "SELECT pg_advisory_xact_lock(hashtextextended('mio:asset-gc:'||k,0)) FROM unnest($1::text[]) k ORDER BY k",
     [unique],
   );
+  if (ownerProof.length) {
+    const { rows } = await client.query<RegisteredObject | { id: null }>(
+      `SELECT a.id,k AS raw_key,a.asset_kind,a.storage_class,a.filename
+       FROM unnest($1::text[]) k
+       LEFT JOIN mio_assets a ON a.raw_key=k
+       LEFT JOIN mio_asset_gc_objects g ON g.object_key=k
+       WHERE (a.owner_id=$2 AND a.asset_kind='derived' AND a.storage_class='internal'
+          AND a.raw_key LIKE 'mio/raw/%')
+         OR (a.id IS NULL AND g.owner_id=$2)`,
+      [ownerProof, owner],
+    );
+    if (
+      rows.length !== ownerProof.length ||
+      rows.some((row) => row.id !== null && !originalKey(row))
+    )
+      throw new Error('ASSET_GC_KEY_INVALID');
+  }
   if (
     manifest &&
     (

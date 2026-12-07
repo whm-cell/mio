@@ -547,7 +547,7 @@ const CARD_EXCERPT_CHARACTERS = 200;
 const CARD_EXCERPTS_PER_EPISODE = 4;
 const SCENE_DESCRIPTION_CHARACTERS = 180;
 const explicitSceneHeading =
-  /^(?:#|第\s*[\d〇零一二三四五六七八九十百两]+\s*场|\d+\s*[-—–]\s*\d+|(?:INT(?:\.?\/EXT)?|EXT(?:\.?\/INT)?|I\/E)\.)/iu;
+  /^(?:#|场景\s*[:：]|第\s*[\d〇零一二三四五六七八九十百两]+\s*场|\d+\s*[-—–]\s*\d+|(?:INT(?:\.?\/EXT)?|EXT(?:\.?\/INT)?|I\/E)\.)/iu;
 const castLine = /^(?:出场人物|出场|人物)\s*[:：]/u;
 const dialogueLine = /^[^\s:：。！？]+(?:[ \t]+[^\s:：。！？]+)*[ \t]*[:：]/u;
 

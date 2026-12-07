@@ -1174,6 +1174,31 @@ it('retains a distinct new name that shares only the matched original mention', 
   ]);
 });
 
+it('keeps the verified mention for a registered subject returned in added', async () => {
+  const p = await project();
+  const known = await subject(p.id, { name: '周全', displayPrompt: '' });
+  const first = '斗笠客在檐下脱下大氅。';
+  const second = '斗笠客露出银发。';
+  const ep = await episode(p.id, 1, first + second);
+  const { modelRef } = await f.chat();
+  const before = f.modelRequests.length;
+  f.respond(JSON.stringify({ added: [addedSubject('周全', 'character', '斗笠客')] }));
+  f.respond(JSON.stringify({ items: [card()] }));
+  expect(await extractEpisodes(p.id, [ep.id], modelRef)).toMatchObject({
+    state: 'succeeded',
+    output: [{ name: '周全', evidence: [{ episodeId: ep.id, quotes: [first] }] }],
+  });
+  const requests = f.modelRequests.slice(before);
+  expect(requests).toHaveLength(2);
+  expect(cardRows(promptMessages(requests[1]!.body).at(-1)!)).toMatchObject([
+    { name: '周全', scriptExcerpts: first + '\n' + second },
+  ]);
+  const { items } = await json<{ items: SubjectRow[] }>(
+    await call('/api/v1/drama-projects/' + p.id + '/subjects?episodeId=' + ep.id),
+  );
+  expect(items.map(({ id, name }) => ({ id, name }))).toEqual([{ id: known.id, name: '周全' }]);
+});
+
 it('accepts a later discovery chunk alias for a new subject verified by the earlier chunk', async () => {
   const p = await project();
   const early = '药铺老板推开木门。';
@@ -1257,6 +1282,7 @@ it('round-robins visual excerpts across episodes and keeps scene descriptions an
   const p = await project();
   const character = await subject(p.id, { name: '白守一', displayPrompt: '' });
   const scene = await subject(p.id, { kind: 'scene', name: '旧剧场', displayPrompt: '' });
+  await subject(p.id, { kind: 'scene', name: '新看台' });
   await subject(p.id, { kind: 'scene', name: '旧仓', displayPrompt: '' });
   const dialogue = '白守一：嗯。';
   const aliasQuote = '白守一也叫老白。';
@@ -1278,8 +1304,8 @@ it('round-robins visual excerpts across episodes and keeps scene descriptions an
       heading,
       '出场人物：白守一、引路人',
       scenery,
-      '第2场 新看台',
-      '天窗外只剩空架。',
+      '场景：新看台',
+      '新看台刷满鲜红油漆。',
       warehouse,
       '人物:出场者',
       warehouseScenery + '水'.repeat(190) + '。',
@@ -1291,7 +1317,7 @@ it('round-robins visual excerpts across episodes and keeps scene descriptions an
   const episodes = await Promise.all(texts.map((text, index) => episode(p.id, index + 1, text)));
   const { modelRef } = await f.chat();
   const before = f.modelRequests.length;
-  for (const _ of episodes) {
+  for (let index = 0; index < episodes.length; index++) {
     f.modelResponses.push(async (request) => {
       const prompt = promptMessages(await request.json()).at(-1)!;
       let rows = {};
@@ -1370,7 +1396,7 @@ it('splits a full batch of 600-character card excerpts to fit an 8K model window
   });
   const { modelRef } = await f.chat(f.owner.userId, 8192, route);
   const before = f.modelRequests.length;
-  for (const _ of episodes)
+  for (let index = 0; index < episodes.length; index++)
     f.respond(JSON.stringify({ added: names.map((name) => addedSubject(name, 'prop')) }));
   for (let index = 0; index < 2; index++) {
     f.modelResponses.push(async (request) => {
@@ -1393,7 +1419,12 @@ it('splits a full batch of 600-character card excerpts to fit an 8K model window
   expect(requests).toHaveLength(5);
   const batches = requests.slice(3).map(({ body }) => cardRows(promptMessages(body).at(-1)!));
   expect(batches.map((rows) => rows.length)).toEqual([4, 4]);
-  expect(batches.flat().map(({ name }) => name)).toEqual(names);
+  const groups = batches.map((rows) => rows.map(({ name }) => name));
+  expect(groups.sort((a, b) => a[0]!.localeCompare(b[0]!))).toEqual([
+    names.slice(0, 4),
+    names.slice(4),
+  ]);
+  expect(settled.output).toMatchObject(names.map((name) => ({ name })));
   for (const { scriptExcerpts } of batches.flat()) {
     expect(Array.from(scriptExcerpts)).toHaveLength(600);
     expect(scriptExcerpts.split('\n')).toMatchObject(

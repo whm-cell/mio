@@ -551,7 +551,7 @@ export interface SubjectDiscoveryInput {
 export interface SubjectDiscoveryContribution {
   readonly subject: ExtractedSubject;
   readonly mention?: {
-    readonly type: 'matched' | 'added';
+    readonly type: 'matched' | 'added' | 'existing';
     readonly spelling: string;
   };
 }
@@ -627,7 +627,7 @@ function parseSubjectDiscovery(
     targetsForAlias.set(subjectIdentityKey(subject.kind, subject.name), subject);
     output.push({
       subject: subjectAppearance(subject, episodeId, quote.quote),
-      ...(target === undefined ? { mention: { type: 'added', spelling: quote.spelling } } : {}),
+      mention: { type: target === undefined ? 'added' : 'existing', spelling: quote.spelling },
     });
   }
 

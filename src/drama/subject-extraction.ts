@@ -9,6 +9,19 @@ import type {
 } from './subject-contracts.ts';
 import { preferredSubjectFacts } from './subject-facts.ts';
 
+const MAX_SUBJECT_NAME_CHARACTERS = 100;
+
+export function isStorableSubjectName(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length <= MAX_SUBJECT_NAME_CHARACTERS * 2 &&
+    value.isWellFormed() &&
+    !value.includes('\u0000') &&
+    value.trim().length > 0 &&
+    Array.from(value).length <= MAX_SUBJECT_NAME_CHARACTERS
+  );
+}
+
 export function subjectNameKey(name: string): string {
   return name.normalize('NFC');
 }
@@ -379,21 +392,28 @@ export function namedDiscoveryTarget(names: readonly Name[]) {
 
 export function prepareSubjectDiscovery(source: SubjectPromptInput) {
   const roster = source.roster ?? { known: [], reviewed: [], listed: [] };
-  const indexed = indexSubjectNames(roster.known);
+  let invalidRosterName = false;
+  const storable = ({ name }: Name) => {
+    const valid = isStorableSubjectName(name) && foldSubjectText(name).length > 0;
+    if (!valid) invalidRosterName = true;
+    return valid;
+  };
+  const stored = roster.known.filter(storable);
+  const indexed = indexSubjectNames(stored);
   const known = new Map<string, Name>(indexed.exact);
-  for (const entry of roster.reviewed) {
+  for (const entry of roster.reviewed.filter(storable)) {
     const key = subjectIdentityKey(entry.kind, entry.name);
     if (!known.has(key) && !indexed.aliases.get(key)) known.set(key, entry);
   }
   const listed = new Map<string, Name>();
-  for (const entry of roster.listed) {
+  for (const entry of roster.listed.filter(storable)) {
     const key = subjectIdentityKey(entry.kind, entry.name);
     const target = known.get(key) ?? indexed.aliases.get(key) ?? entry;
     listed.set(subjectIdentityKey(target.kind, target.name), target);
   }
   const names = new Map([...known, ...listed]);
   const owners = new Map<string, Set<Name>>();
-  const labels = new Set(roster.listed.map(({ name }) => name));
+  const labels = new Set([...roster.listed, ...roster.reviewed].map(({ name }) => name));
   const register = (subject: Name, label: string) => {
     labels.add(label);
     const key = foldedIdentity(subject.kind, label);
@@ -402,7 +422,7 @@ export function prepareSubjectDiscovery(source: SubjectPromptInput) {
     else owners.set(key, new Set([subject]));
   };
   for (const entry of names.values()) register(entry, entry.name);
-  for (const entry of roster.known)
+  for (const entry of stored)
     for (const alias of entry.aliases)
       if (indexed.aliases.get(subjectIdentityKey(entry.kind, alias)) === entry)
         register(entry, alias);
@@ -432,6 +452,7 @@ export function prepareSubjectDiscovery(source: SubjectPromptInput) {
     (owners.get(foldedIdentity(kind, name))?.size ?? 0) > 1;
   return {
     local,
+    invalidRosterName,
     mentionQuote(
       subject: Name,
       mention: string,

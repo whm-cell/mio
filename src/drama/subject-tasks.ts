@@ -26,6 +26,7 @@ import {
 } from './subject-extraction.ts';
 import type {
   ExtractedSubject,
+  FrozenSubjectCard,
   SubjectAppearance,
   SubjectKind,
   SubjectRoster,
@@ -269,6 +270,25 @@ export class SubjectTaskStore {
         return taskView(rows[0]!);
       }),
     );
+  }
+
+  async withFrozenCards(client: PoolClient, task: ClaimedSubjectTask): Promise<ClaimedSubjectTask> {
+    const { input } = task;
+    if (
+      task.action !== 'subject_extract' ||
+      input.knownCards !== undefined ||
+      !input.subjects.length
+    )
+      return task;
+    // Older accepted plans recorded the row identities and revisions without copying their cards.
+    const { rows: knownCards } = await client.query<FrozenSubjectCard>(
+      `SELECT s.kind,s.name,s.description,s.attributes,s.display_prompt AS "displayPrompt"
+       FROM jsonb_to_recordset($3::jsonb) AS frozen(id uuid,revision integer)
+       JOIN mio_drama_subjects s USING(id,revision)
+       WHERE s.owner_id=$1 AND s.project_id=$2 ORDER BY s.id`,
+      [task.ownerId, task.projectId, JSON.stringify(input.subjects)],
+    );
+    return { ...task, input: { ...input, knownCards } };
   }
 
   private async checkSource(

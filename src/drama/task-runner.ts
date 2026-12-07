@@ -67,7 +67,10 @@ export class DramaTaskRunner {
       return;
     }
     if (isSubjectTask(task)) {
-      const result = await executeSubjectTask(task, execution.run).catch(dramaPromptFailure);
+      const result = await this.subjects
+        .withFrozenCards(client, task)
+        .then((frozen) => executeSubjectTask(frozen, execution.run))
+        .catch(dramaPromptFailure);
       if (result.state === 'pending') return this.store.requeueUnstarted(client, task);
       if (result.state !== 'succeeded')
         return this.subjects.settle(client, task, result.state, null, result.error);

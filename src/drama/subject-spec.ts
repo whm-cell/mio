@@ -30,6 +30,7 @@ import {
 } from '../generations/image/contracts.ts';
 import {
   foldSubjectText,
+  isStorableSubjectName,
   subjectAppearance,
   namedDiscoveryTarget,
   subjectIdentityKey,
@@ -109,10 +110,6 @@ function unexpectedFieldMessage(key: string, label = 'field'): string {
   return `Remove the unexpected ${label} ${JSON.stringify(preview)}. See the full key in the path.`;
 }
 
-function subjectName(value: unknown): value is string {
-  return text(value, 400) && value.trim().length > 0 && Array.from(value).length <= 100;
-}
-
 function parseSubjectValues(
   item: Record<string, unknown>,
   input: SubjectPromptInput,
@@ -124,7 +121,7 @@ function parseSubjectValues(
   const validKind = kind === 'character' || kind === 'scene' || kind === 'prop';
   if (Object.hasOwn(item, 'kind') && !validKind)
     report(['kind'], 'SUBJECT_KIND_INVALID', 'Use kind "character", "scene" or "prop".');
-  const validName = subjectName(name);
+  const validName = isStorableSubjectName(name);
   if (Object.hasOwn(item, 'name') && !validName)
     report(['name'], 'SUBJECT_NAME_INVALID', 'Provide a nonempty name of up to 100 characters.');
   if (input.subject !== null) {
@@ -282,7 +279,7 @@ function parseSubjects(
   for (const [index, item] of items.slice(0, MAX_SUBJECTS).entries()) {
     if (issues.length >= MAX_SUBJECT_ISSUES) break;
     const start = issues.length;
-    const name = record(item) && subjectName(item.name) ? item.name.trim() : null;
+    const name = record(item) && isStorableSubjectName(item.name) ? item.name.trim() : null;
     const prefix = `Subject ${index + 1}${name === null ? '' : ` (${JSON.stringify(name)})`}`;
     const report: SubjectIssue = (path, code, message, legalCandidates) => {
       if (issues.length < MAX_SUBJECT_ISSUES)
@@ -540,7 +537,7 @@ function sourceLabel(value: unknown): value is string {
 }
 
 function discoveryName(value: unknown): value is string {
-  return subjectName(value) && foldSubjectText(value).length > 0;
+  return isStorableSubjectName(value) && foldSubjectText(value).length > 0;
 }
 
 export interface SubjectDiscoveryInput {

@@ -112,6 +112,7 @@ async function discoverSubjects(task: ClaimedSubjectTask, run: Run) {
     else parts.push(chunk);
   }
   let observed = task.observations.length > 0;
+  let reportedRosterName = false;
   const discovered = await runSubjectBatches(
     [...episodes],
     async ([episodeId, chunks], index, stopped) => {
@@ -119,6 +120,10 @@ async function discoverSubjects(task: ClaimedSubjectTask, run: Run) {
         ...chunks[0]!,
         text: chunks.map(({ text }) => text).join(''),
       });
+      if (discovery.invalidRosterName && !reportedRosterName) {
+        log.warn('SUBJECT_ROSTER_NAME_FILTERED', { requestId: task.requestId });
+        reportedRosterName = true;
+      }
       const output = [...discovery.local.values()].map(({ subject, quote }) =>
         subjectAppearance(subject, episodeId, quote),
       );

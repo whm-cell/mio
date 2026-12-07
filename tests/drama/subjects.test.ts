@@ -458,6 +458,84 @@ it('executes a pending historical v2 snapshot with the same two stages', async (
   expect(promptMessages(f.modelRequests[before + 1]!.body)[0]).toContain('可编辑生图卡');
 });
 
+it.each([false, true])(
+  'honors existing card revisions in a historical pending snapshot after edit=%s',
+  async (edited) => {
+    const p = await project();
+    const base = '/api/v1/drama-projects/' + p.id;
+    const oldCard = await subject(p.id, {
+      description: '冻结时的已有描述',
+      displayPrompt: '浅青背心，短黑发',
+    });
+    const ep = await episode(p.id, 1);
+    const { modelRef } = await f.chat();
+    const paused = vi.spyOn(DramaTaskRunner.prototype, 'round').mockResolvedValue();
+    const before = f.modelRequests.length;
+    let admitted: Task;
+    try {
+      admitted = await json<Task>(
+        await call(base + '/script/extract-subjects', {
+          requestId: randomUUID(),
+          sourceRevision: 1,
+          episodeIds: [ep.id],
+          modelRef,
+        }),
+        202,
+      );
+      await f.pool.query(
+        "UPDATE mio_drama_tasks SET template_version='drama.subject_extract@v2',input=input - 'knownCards' WHERE id=$1",
+        [admitted.id],
+      );
+      if (edited)
+        await json(
+          await call(
+            path(oldCard.id),
+            {
+              baseRevision: oldCard.revision,
+              description: '受理之后的手改',
+            },
+            'PATCH',
+          ),
+        );
+      f.respond('{}');
+      if (edited) f.respond(JSON.stringify({ items: [card()] }));
+    } finally {
+      paused.mockRestore();
+    }
+    const settled = await task(p.id, admitted.id);
+    const captured = f.modelRequests.slice(before);
+    if (edited) {
+      expect(settled.state).toBe('conflicted');
+      expect(captured).toHaveLength(2);
+      const visual = promptMessages(captured[1]!.body).at(-1)!;
+      expect(visual).not.toContain('受理之后的手改');
+      expect(visual).toContain('"existingDescription":""');
+      expect(await get(oldCard.id)).toMatchObject({
+        description: '受理之后的手改',
+        displayPrompt: oldCard.displayPrompt,
+        episodeIds: [],
+      });
+    } else {
+      expect(settled).toMatchObject({
+        state: 'succeeded',
+        output: [
+          {
+            name: '阿青',
+            description: oldCard.description,
+            displayPrompt: oldCard.displayPrompt,
+          },
+        ],
+      });
+      expect(captured).toHaveLength(1);
+      expect(await get(oldCard.id)).toMatchObject({
+        description: oldCard.description,
+        displayPrompt: oldCard.displayPrompt,
+        episodeIds: [ep.id],
+      });
+    }
+  },
+);
+
 it('runs four discoveries and four card batches concurrently and covers each repeated subject only once', async () => {
   const p = await project();
   const base = '/api/v1/drama-projects/' + p.id;
@@ -974,6 +1052,64 @@ it('takes a later complete mention when the first occurrence cannot fit a 240-ch
       expect(output.value.output).toEqual([]);
       expect(output.value.issues).toHaveLength(2);
     }
+  }
+});
+
+it('keeps an unstorable published roster name out of discovery and saves its valid companion', async () => {
+  const p = await project();
+  const longName = 'A'.repeat(106);
+  const ep = await episode(p.id, 1, longName + '守门。阿青走了进来。');
+  const itemId = randomUUID();
+  await f.pool.query('UPDATE mio_drama_episodes SET item_id=$2 WHERE id=$1', [ep.id, itemId]);
+  await f.pool.query(
+    `INSERT INTO mio_drama_structures(owner_id,project_id,revision,published_revision,published_data)
+     VALUES($1,$2,1,1,$3)`,
+    [
+      f.owner.userId,
+      p.id,
+      {
+        subjects: [
+          { kind: 'character', name: longName, displayRole: '', description: '过长的已审名称' },
+          { kind: 'character', name: '阿青', displayRole: '', description: '已审角色' },
+        ],
+        items: [{ itemId, characters: [longName, '阿青'], scenes: [], props: [] }],
+      },
+    ],
+  );
+  const { modelRef } = await f.chat();
+  const before = f.modelRequests.length;
+  f.respond(
+    JSON.stringify({
+      matched: [{ name: longName, mention: longName }],
+      added: [addedSubject(longName)],
+    }),
+  );
+  f.respond(JSON.stringify({ items: [card()] }));
+  const log = vi.spyOn(process.stderr, 'write');
+  try {
+    expect(await extractEpisodes(p.id, [ep.id], modelRef)).toMatchObject({
+      state: 'succeeded',
+      output: [{ name: '阿青', episodeIds: [ep.id] }],
+    });
+    const requests = f.modelRequests.slice(before);
+    expect(requests).toHaveLength(2);
+    const discovery = promptMessages(requests[0]!.body).at(-1)!;
+    expect(discovery).toContain('local_verified_names">["阿青"]');
+    expect(discovery).toContain('episode_unresolved_names">[]');
+    expect(discovery).toContain('other_project_names">[]');
+    expect(discovery).toContain(ep.text);
+    expect(promptMessages(requests[1]!.body).at(-1)).not.toContain(longName);
+    expect(
+      log.mock.calls
+        .map(([line]) => String(line))
+        .filter((line) => line.includes('SUBJECT_ROSTER_NAME_FILTERED')),
+    ).toHaveLength(1);
+    const { items } = await json<{ items: SubjectRow[] }>(
+      await call('/api/v1/drama-projects/' + p.id + '/subjects?episodeId=' + ep.id),
+    );
+    expect(items.map(({ name }) => name)).toEqual(['阿青']);
+  } finally {
+    log.mockRestore();
   }
 });
 

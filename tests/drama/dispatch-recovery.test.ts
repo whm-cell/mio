@@ -560,6 +560,7 @@ it.each([
         ? { output: [], issues: [] }
         : [];
   const plan = input ?? {
+    subjects: [],
     chunks: ['阿青抵达山城。', '阿青来到城门。'].map((text) => ({
       text,
       episodes: [{ id: s.episode.id, label: '第一集' }],

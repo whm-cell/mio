@@ -6,6 +6,7 @@ import {
   failCloneVoice,
 } from './asset-outbox.ts';
 import { voiceReferenceAssetId, voiceReferenceForInspection } from './video-reference.ts';
+import { audioVideoReferenceKey } from '@mio/compute-contracts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { VoiceError } from '../voices/contracts.ts';
 import { createId } from '@mio/foundation/identifiers';
@@ -126,6 +127,11 @@ export interface AudioRecordRow {
 
 export type VoiceReferenceAsset =
   { state: 'ready'; assetId: string; durationMs: number } | { state: 'missing_sample' };
+
+function releaseCloneReference(previewAssetId: string) {
+  const assetId = voiceReferenceAssetId(previewAssetId);
+  return { bootstrapAssetIds: [assetId], retireUnpublishedKeys: [audioVideoReferenceKey(assetId)] };
+}
 
 export function createAudioStore(
   query: AudioQuery,
@@ -485,9 +491,7 @@ export function createAudioStore(
             await enqueueAudioAssetEvent(q, {
               ownerId: job.owner_id,
               holders: release ? [{ holderType: 'audio_job', holderId: job.id, assetIds: [] }] : [],
-              ...(discard
-                ? { discardVoiceReferenceAssetId: voiceReferenceAssetId(job.output_asset_id) }
-                : {}),
+              ...(discard ? releaseCloneReference(job.output_asset_id) : {}),
             });
         }
         // The failed update above clears both output checkpoint columns atomically.
@@ -543,7 +547,7 @@ export function createAudioStore(
             ownerId: owner,
             holders: release ? [{ holderType: 'audio_job', holderId: id, assetIds: [] }] : [],
             ...(cancelled.upstream_confirmed
-              ? { discardVoiceReferenceAssetId: voiceReferenceAssetId(cancelled.output_asset_id) }
+              ? releaseCloneReference(cancelled.output_asset_id)
               : {}),
           });
         }
@@ -736,10 +740,12 @@ async function publish(q: AudioQuery, job: AudioJobRow, inspection: AudioInspect
   const workbench = job.kind === 'tts' && job.input.source === 'workbench';
   const event: AudioAssetEvent = {
     ownerId: job.owner_id,
-    bootstrapAssetIds: [job.output_asset_id],
-    ...(job.kind === 'clone' && !cloneUsable && inspection.videoReference
-      ? { discardVoiceReferenceAssetId: inspection.videoReference.assetId }
-      : {}),
+    bootstrapAssetIds: [
+      job.output_asset_id,
+      ...(job.kind === 'clone' && !cloneUsable && inspection.videoReference
+        ? [inspection.videoReference.assetId]
+        : []),
+    ],
     history: {
       ownerId: job.owner_id,
       producerKind: 'audio',

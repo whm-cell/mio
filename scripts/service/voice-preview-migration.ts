@@ -40,7 +40,7 @@ export interface StagedVoicePreview extends StagedRecording {
 }
 
 export interface VoicePreviewManifest {
-  version: 1 | 2;
+  version: 2;
   sourceManifestSha256: string;
   entries: StagedVoicePreview[];
 }
@@ -163,7 +163,7 @@ function stagedManifest(value: unknown): VoicePreviewManifest {
     Object.keys(value).some(
       (key) => !['version', 'sourceManifestSha256', 'entries'].includes(key),
     ) ||
-    (value.version !== 1 && value.version !== 2) ||
+    value.version !== 2 ||
     typeof value.sourceManifestSha256 !== 'string' ||
     !/^[a-f0-9]{64}$/.test(value.sourceManifestSha256) ||
     !Array.isArray(value.entries) ||
@@ -349,15 +349,7 @@ export async function loadStagedVoicePreviews(
   const { value } = await readBoundedJson(resolve(root, 'manifest.json'), STAGED_MANIFEST_LIMIT);
   const manifest = stagedManifest(value);
   await mapConcurrent(manifest.entries, 8, async (entry) => {
-    const source = resolve(root, 'files', entry.file);
-    await stagedBytes(source, entry);
-    if (manifest.version === 1) {
-      entry.durationMs = await inspectMp3(source);
-      if (entry.durationMs > maxDurationMs && !entry.shortReference)
-        throw new Error(
-          'VOICE_PREVIEW_RESTAGE_REQUIRED: run --stage again with the original manifest and MP3 files',
-        );
-    }
+    await stagedBytes(resolve(root, 'files', entry.file), entry);
     if (entry.shortReference)
       await stagedBytes(resolve(root, 'references', entry.file), entry.shortReference);
   });
@@ -1082,7 +1074,7 @@ async function bindClonedReference(
       eventId = await enqueueAudioAssetEvent(client.query.bind(client), {
         ownerId: target.owner_id,
         holders: [],
-        discardVoiceReferenceAssetId: reference.assetId,
+        bootstrapAssetIds: [reference.assetId],
       });
     await client.query('COMMIT');
     return { status: 'obsolete' as const, eventId };

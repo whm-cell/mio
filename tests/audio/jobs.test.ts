@@ -1592,11 +1592,11 @@ it('retires a failed publication locator after cancelling a recoverable clone, w
   expect(
     (
       await assetPool.query(
-        'SELECT state,media_asset_id,next_attempt_at>now() AS deferred FROM mio_asset_gc_objects WHERE object_key=$1',
+        'SELECT state,owner_id,next_attempt_at>now() AS deferred FROM mio_asset_gc_objects WHERE object_key=$1',
         [reference.key],
       )
     ).rows,
-  ).toEqual([{ state: 'pending', media_asset_id: reference.assetId, deferred: true }]);
+  ).toEqual([{ state: 'pending', owner_id: f.actor.userId, deferred: true }]);
   expect(
     (await assetPool.query('SELECT 1 FROM mio_assets WHERE id=$1', [reference.assetId])).rowCount,
   ).toBe(0);

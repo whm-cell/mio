@@ -1,5 +1,4 @@
 import type { PoolClient } from 'pg';
-import { AUDIO_VIDEO_REFERENCE } from '@mio/compute-contracts';
 import { createId } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { VideoBusinessCreateRequest } from '../generations/video/business.ts';
@@ -23,6 +22,7 @@ import type { ShotRow } from './storyboard-contracts.ts';
 import { shotHistoryContext } from './storyboard-references.ts';
 
 type Route = Awaited<ReturnType<DramaVideos['admissionForBusiness']>>;
+type AudioLimits = NonNullable<Route['referenceAudioLimits']>;
 type Parameters = VideoBusinessCreateRequest['parameters'];
 type Reference = NonNullable<Parameters['references']>[number];
 type SceneInputs = Pick<Parameters, 'firstFrame' | 'lastFrame' | 'references' | 'subjects'>;
@@ -34,44 +34,20 @@ type VoiceReferences = Awaited<ReturnType<VoiceReferenceAssetLookup>>;
 type SpeechAsset = { readonly assetId: string; readonly durationMs: number };
 type ShotSpeechClips = ReadonlyMap<number, SpeechReference> | undefined;
 
-function videoSpeechClip(clip: SpeechReference | undefined): SpeechAsset | undefined {
+function videoSpeechClip(
+  clip: SpeechReference | undefined,
+  limits: AudioLimits,
+): SpeechAsset | undefined {
   if (
     !clip?.ready ||
-    (clip.contentType !== 'audio/mpeg' && clip.contentType !== 'audio/wav') ||
+    clip.contentType === null ||
+    !limits.contentTypes.includes(clip.contentType) ||
     clip.durationMs === null ||
-    clip.durationMs < 2000 ||
-    clip.durationMs > 15_000
+    clip.durationMs < limits.minDurationMs ||
+    clip.durationMs > limits.maxDurationMs
   )
     return;
   return { assetId: clip.assetId, durationMs: clip.durationMs };
-}
-
-async function manualAudioDurations(
-  client: PoolClient,
-  ownerId: string,
-  shots: readonly ShotRow[],
-) {
-  const ids = [
-    ...new Set(
-      shots.flatMap(({ creationForm }) =>
-        creationForm.references
-          .filter(({ mediaType }) => mediaType === 'audio')
-          .map(({ assetId }) => assetId),
-      ),
-    ),
-  ];
-  if (!ids.length) return new Map<string, number>();
-  const { rows } = await client.query<{ asset_id: string; duration_ms: number }>(
-    `SELECT measured.asset_id,max(measured.duration_ms)::integer AS duration_ms FROM (
-      SELECT h.asset_id,ceil(h.duration_seconds*1000) AS duration_ms FROM mio_asset_history h
-      WHERE h.owner_id=$1 AND h.asset_id=ANY($2::uuid[]) AND h.media_type='audio'
-        AND h.producer_kind='audio' AND h.completed_at IS NOT NULL AND h.duration_seconds>0
-      UNION ALL SELECT clip.asset_id,clip.duration_ms FROM mio_drama_shot_audio_clips clip
-      WHERE clip.owner_id=$1 AND clip.asset_id=ANY($2::uuid[]) AND clip.duration_ms>0
-    ) measured GROUP BY measured.asset_id`,
-    [ownerId, ids],
-  );
-  return new Map(rows.map(({ asset_id, duration_ms }) => [asset_id, duration_ms]));
 }
 
 async function boundVoiceReferences(
@@ -79,6 +55,7 @@ async function boundVoiceReferences(
   ownerId: string,
   dialogues: ReadonlyMap<string, readonly MediaDialogue[]>,
   resolve: VoiceReferenceAssetLookup,
+  limits: AudioLimits,
 ) {
   const voiceRefs = new Set<string>();
   for (const lines of dialogues.values()) {
@@ -87,19 +64,28 @@ async function boundVoiceReferences(
   if (!voiceRefs.size) return new Map<string, never>();
   const candidates = await resolve(ownerId, [...voiceRefs]);
   const desired = Array.from(candidates).flatMap(([voiceRef, candidate]) =>
-    candidate.state === 'ready' ? [{ voiceRef, assetId: candidate.assetId }] : [],
+    candidate.state === 'ready'
+      ? [{ voiceRef, assetId: candidate.assetId, durationMs: candidate.durationMs }]
+      : [],
   );
   if (!desired.length) return candidates;
   const { rows } = await client.query<{ voiceRef: string }>(
     `SELECT d."voiceRef"
-     FROM jsonb_to_recordset($2::jsonb) AS d("voiceRef" uuid,"assetId" uuid)
+     FROM jsonb_to_recordset($2::jsonb) AS d("voiceRef" uuid,"assetId" uuid,"durationMs" integer)
      JOIN mio_assets a ON a.owner_id=$1 AND a.id=d."assetId"
      JOIN mio_asset_holders h ON h.owner_id=a.owner_id AND h.asset_id=a.id
        AND h.holder_type='provider_voice' AND h.holder_id=d."voiceRef"::text
-     WHERE a.state='ready' AND a.raw_key IS NOT NULL AND a.content_type IN ('audio/mpeg','audio/wav')
+     WHERE a.state='ready' AND a.raw_key IS NOT NULL AND a.content_type=ANY($3::text[])
+       AND d."durationMs" BETWEEN $4 AND $5
        AND NOT EXISTS (SELECT 1 FROM mio_asset_gc_objects g WHERE g.object_key=a.raw_key
          AND g.state IN ('pending','deleting','deleted'))`,
-    [ownerId, JSON.stringify(desired)],
+    [
+      ownerId,
+      JSON.stringify(desired),
+      limits.contentTypes,
+      limits.minDurationMs,
+      limits.maxDurationMs,
+    ],
   );
   const usable = new Set(rows.map(({ voiceRef }) => voiceRef));
   for (const { voiceRef } of desired)
@@ -123,7 +109,7 @@ function fullReferences(
   dialogues: readonly MediaDialogue[],
   clips: ShotSpeechClips,
   voices: VoiceReferences | undefined,
-  durationByManualAsset: ReadonlyMap<string, number> | undefined,
+  limits: AudioLimits | undefined,
 ) {
   const refs: Reference[] = [];
   const sequences = { image: 0, audio: 0, video: 0 };
@@ -156,25 +142,14 @@ function fullReferences(
     }
   }
   const speech = new Map<number, string>();
-  const limits =
-    clips === undefined && voices === undefined ? undefined : route.referenceAudioLimits;
   let availableDurationMs = limits?.maxTotalDurationMs ?? Infinity;
-  if (durationByManualAsset) {
-    const manual = new Set(
-      shot.creationForm.references
-        .filter(({ mediaType }) => mediaType === 'audio')
-        .map(({ assetId }) => assetId),
-    );
-    for (const assetId of manual)
-      availableDurationMs -= durationByManualAsset.get(assetId) ?? Infinity;
-  }
   function canAddAudio() {
     return (
       limits !== undefined &&
       sequences.audio < limits.maxAudios &&
       refs.length < limits.maxInputs &&
       (!limits.requiresVisual || sequences.image + sequences.video > 0) &&
-      availableDurationMs >= AUDIO_VIDEO_REFERENCE.minDurationMs
+      availableDurationMs >= limits.minDurationMs
     );
   }
   function addAudio(asset: SpeechAsset | undefined) {
@@ -188,7 +163,7 @@ function fullReferences(
 
   const byVoice = new Map<string, string>();
   for (const { index, voiceRef } of dialogues) {
-    const label = addAudio(videoSpeechClip(clips?.get(index)));
+    const label = limits && addAudio(videoSpeechClip(clips?.get(index), limits));
     if (label === undefined) continue;
     speech.set(index, label);
     if (voiceRef !== null && !byVoice.has(voiceRef)) byVoice.set(voiceRef, label);
@@ -270,7 +245,7 @@ function requestForShot(
   dialogues: readonly MediaDialogue[],
   clips: ShotSpeechClips,
   voices: VoiceReferences | undefined,
-  durationByManualAsset: ReadonlyMap<string, number> | undefined,
+  limits: AudioLimits | undefined,
 ): VideoBusinessCreateRequest {
   const { mode } = input.parameters;
   const selected = shot.subjectIds.flatMap((id) => {
@@ -279,7 +254,7 @@ function requestForShot(
   });
   const full =
     mode === 'full'
-      ? fullReferences(shot, selected, route, dialogues, clips, voices, durationByManualAsset)
+      ? fullReferences(shot, selected, route, dialogues, clips, voices, limits)
       : undefined;
   const inputs: SceneInputs = full?.inputs ?? sceneInputs(mode, shot, selected);
   const frameMode = mode === 'first_frame' || mode === 'last_frame' || mode === 'start_end';
@@ -342,20 +317,15 @@ export async function planShotVideos(
   const subjects = await projectMediaSubjects(client, project);
   const byId = new Map(subjects.map((subject) => [subject.id, subject]));
   const dialogues = shotMediaDialogues(shots, project, subjects);
-  const speech =
-    input.parameters.mode === 'full' &&
-    route.referenceAudio &&
-    input.parameters.generateAudio !== false
-      ? await latestShotSpeechClips(client, project, dialogues)
+  const limits =
+    input.parameters.mode === 'full' && input.parameters.generateAudio !== false
+      ? route.referenceAudioLimits
       : undefined;
+  const speech = limits && (await latestShotSpeechClips(client, project, dialogues));
   const voices =
-    speech !== undefined && resolveVoiceAssets !== undefined
-      ? await boundVoiceReferences(client, project.ownerId, dialogues, resolveVoiceAssets)
-      : undefined;
-  const durationByManualAsset =
-    speech !== undefined && route.referenceAudioLimits?.maxTotalDurationMs !== undefined
-      ? await manualAudioDurations(client, project.ownerId, shots)
-      : undefined;
+    limits &&
+    resolveVoiceAssets &&
+    (await boundVoiceReferences(client, project.ownerId, dialogues, resolveVoiceAssets, limits));
   const targets: ShotVideoTarget[] = [];
   const results: ShotVideoResult[] = [];
   for (const shot of shots) {
@@ -373,7 +343,7 @@ export async function planShotVideos(
           dialogues.get(shot.id)!,
           speech?.get(shot.id),
           voices,
-          durationByManualAsset,
+          limits,
         ),
       });
       results.push({ ...result, status: 'pending', errorCode: null });

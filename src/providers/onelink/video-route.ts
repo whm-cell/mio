@@ -303,6 +303,9 @@ export function videoBusinessCapabilities(route: VideoRouteConfig, model: string
             maxAudios: parameters.maxAudios,
             maxInputs: parameters.maxInputs,
             requiresVisual: parameters.referenceAudioRequiresVisual,
+            minDurationMs: 2000,
+            maxDurationMs: 15_000,
+            contentTypes: ['audio/mpeg', 'audio/wav'] as readonly string[],
             ...(seedanceV2 ? { maxTotalDurationMs: 15_000 } : {}),
           },
         }

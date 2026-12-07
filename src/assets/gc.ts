@@ -10,6 +10,14 @@ import type { AccountDomainStore } from '../account-deletion/domain-store.ts';
 import type { AssetObjectStore } from './contracts.ts';
 
 export const canvasGrantRetention = 'independent_canvas_grant';
+export const accountWriteWindowMs = 300_000;
+const ordinaryGcQueue = `(g.media_asset_id IS NOT NULL OR NOT EXISTS(
+  SELECT 1 FROM mio_asset_gc_requests r WHERE r.object_key=g.object_key))`;
+const claimableOrdinaryGc = `${ordinaryGcQueue}
+  AND (NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=g.owner_id)
+    OR EXISTS(SELECT 1 FROM mio_assets a WHERE a.raw_key=g.object_key))`;
+const dueGcObject = `g.next_attempt_at<=clock_timestamp()
+  AND (g.state='pending' OR (g.state='deleting' AND g.lease_until<=clock_timestamp()))`;
 const activeCanvasGrant = `FROM mio_canvas_granted_assets g
   WHERE g.source_owner_id=a.owner_id AND g.asset_id=a.id
     AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=g.owner_id)`;
@@ -114,6 +122,13 @@ export async function enqueueAssetGc(
     LEFT JOIN jsonb_to_recordset($3::jsonb) r(key text,refs integer) ON r.key=k
     ON CONFLICT(object_key) DO UPDATE SET state=EXCLUDED.state,lease_id=NULL,lease_until=NULL,
       media_asset_id=NULL,
+      next_attempt_at=GREATEST(mio_asset_gc_objects.next_attempt_at, (
+        SELECT c.finalized_at+$4::integer*interval '1 millisecond' FROM mio_closed_accounts c
+        WHERE c.user_id=mio_asset_gc_objects.owner_id
+          AND (mio_asset_gc_objects.state='held' OR NOT EXISTS(
+            SELECT 1 FROM mio_asset_gc_requests r WHERE r.object_key=EXCLUDED.object_key))
+          AND NOT EXISTS(SELECT 1 FROM mio_assets a WHERE a.raw_key=EXCLUDED.object_key)
+      )),
       retained_reason=COALESCE(EXCLUDED.retained_reason,mio_asset_gc_objects.retained_reason),
       retained_refs=COALESCE(EXCLUDED.retained_refs,mio_asset_gc_objects.retained_refs)
     WHERE (mio_asset_gc_objects.media_asset_id IS NULL OR (
@@ -122,7 +137,7 @@ export async function enqueueAssetGc(
         AND EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=$2)
         AND NOT EXISTS(SELECT 1 FROM mio_assets a WHERE a.raw_key=EXCLUDED.object_key)
       )) AND (EXCLUDED.state='pending' OR mio_asset_gc_objects.state NOT IN ('deleting','deleted'))`,
-    [unique, owner, JSON.stringify(retained)],
+    [unique, owner, JSON.stringify(retained), accountWriteWindowMs],
   );
   await client.query(
     `INSERT INTO mio_asset_gc_requests(owner_id,object_key,settled_at)
@@ -218,11 +233,13 @@ export function createAssetGc(
           );
       }
     }
+    const queue = media
+      ? `g.owner_id=$1 AND ${claimableOrdinaryGc}`
+      : `g.media_asset_id IS NULL AND EXISTS(SELECT 1 FROM mio_asset_gc_requests r
+          WHERE r.object_key=g.object_key AND r.owner_id=$1 AND r.settled_at IS NULL)`;
     const rows = await store.read<{ object_key: string }>(
       `SELECT g.object_key FROM mio_asset_gc_objects g
-      ${media ? '' : 'JOIN mio_asset_gc_requests r ON r.object_key=g.object_key'}
-      WHERE ${media ? 'g.owner_id=$1 AND g.media_asset_id IS NOT NULL' : 'r.owner_id=$1 AND r.settled_at IS NULL AND g.media_asset_id IS NULL'}
-      AND g.next_attempt_at<=clock_timestamp() AND (g.state='pending' OR (g.state='deleting' AND g.lease_until<=clock_timestamp()))
+      WHERE ${queue} AND ${dueGcObject}
       ORDER BY g.next_attempt_at,g.object_key LIMIT 10`,
       [owner],
     );
@@ -231,55 +248,46 @@ export function createAssetGc(
       if (objects.hasPendingWrites(row.object_key)) {
         await store.transaction(owner, async (client) => {
           await client.query(
-            `UPDATE mio_asset_gc_objects SET next_attempt_at=clock_timestamp()+interval '1 minute'
-            WHERE object_key=$1 AND state='pending' AND (media_asset_id IS NOT NULL)=$2`,
-            [row.object_key, media],
+            `UPDATE mio_asset_gc_objects g SET next_attempt_at=GREATEST(next_attempt_at,clock_timestamp()+interval '1 minute')
+            WHERE object_key=$2 AND state='pending' AND ${queue}`,
+            [owner, row.object_key],
           );
         });
         continue;
       }
       const lease = createId();
       const claimed = await store.transaction(owner, async (client) => {
+        if (media)
+          await client.query(
+            "SELECT pg_advisory_xact_lock_shared(hashtextextended('mio:closed-account:'||$1,0))",
+            [owner],
+          );
         await client.query(
           "SELECT pg_advisory_xact_lock(hashtextextended('mio:asset-gc:'||$1,0))",
           [row.object_key],
         );
         const item = (
           await client.query<{
-            state: string;
-            leased: boolean;
-            due: boolean;
-            attempts: number;
-            media_asset_id: string | null;
+            recovering: boolean;
             retained_reason: string | null;
             requested_at: string | null;
           }>(
-            `SELECT g.state,g.attempts,g.media_asset_id,g.retained_reason,next_attempt_at<=clock_timestamp() AS due,
-              lease_until>clock_timestamp() AS leased,
+            `SELECT g.attempts>0 OR g.state='deleting' AS recovering,g.retained_reason,
               CASE WHEN g.retained_reason='${canvasGrantRetention}' THEN
-                (SELECT requested_at::text FROM mio_asset_gc_requests r WHERE r.object_key=g.object_key AND r.owner_id=$2)
+                (SELECT requested_at::text FROM mio_asset_gc_requests r WHERE r.object_key=g.object_key AND r.owner_id=$1)
               END AS requested_at
-              FROM mio_asset_gc_objects g WHERE object_key=$1 FOR UPDATE`,
-            [row.object_key, owner],
+              FROM mio_asset_gc_objects g WHERE object_key=$2 AND ${queue} AND ${dueGcObject} FOR UPDATE`,
+            [owner, row.object_key],
           )
         ).rows[0];
-        if (
-          !item ||
-          media !== (item.media_asset_id !== null) ||
-          !item.due ||
-          !['pending', 'deleting'].includes(item.state) ||
-          (item.state === 'deleting' && item.leased)
-        )
-          return false;
-        if (item.media_asset_id === null && !(await canDeleteAccountKey(client, row.object_key)))
-          return false;
+        if (!item || (!media && !(await canDeleteAccountKey(client, row.object_key)))) return false;
         await client.query(
           `UPDATE mio_asset_gc_objects SET state='deleting',lease_id=$2,
           lease_until=clock_timestamp()+interval '30 seconds' WHERE object_key=$1`,
           [row.object_key, lease],
         );
         return {
-          recovering: item.attempts > 0 || item.state === 'deleting',
+          recovering: item.recovering,
           canvasSource: item.retained_reason === canvasGrantRetention,
           requestedAt: item.requested_at,
         };
@@ -343,7 +351,7 @@ export function createAssetGc(
         `SELECT count(*)::integer AS remaining FROM
       (SELECT 1 FROM ${
         media
-          ? `mio_asset_gc_objects WHERE owner_id=$1 AND media_asset_id IS NOT NULL
+          ? `mio_asset_gc_objects g WHERE owner_id=$1 AND ${ordinaryGcQueue}
         AND state IN ('pending','deleting')`
           : 'mio_asset_gc_requests WHERE owner_id=$1 AND settled_at IS NULL'
       }
@@ -423,7 +431,6 @@ interface RegisteredObject {
   raw_key: string;
   readonly asset_kind: string;
   readonly storage_class: string;
-  readonly content_type: string;
   readonly filename: string;
 }
 interface MediaPackFile {
@@ -463,9 +470,9 @@ function liveHolderConditions(tables: ReadonlySet<string>, audioSource: boolean)
           AND a.content_type='image/webp' AND a.filename ~ '^avatar-[0-9a-f-]{36}\\.webp$'
       )`,
     `h.holder_type='asset' AND h.holder_id=a.id::text AND a.asset_kind='derived'
-      AND a.storage_class='internal' AND a.content_type='audio/mpeg'
-      AND a.filename IN ('voice-preview.mp3','voice-reference.mp3') AND a.source_etag IS NOT NULL
-      AND a.staging_key=a.raw_key AND a.raw_key='mio/raw/'||a.id::text||'/'||a.filename`,
+      AND a.storage_class='internal' AND a.source_etag IS NOT NULL
+      AND a.staging_key=a.raw_key AND a.raw_key='mio/raw/'||a.id::text||'/'||a.filename
+      AND a.filename NOT LIKE '%/%' AND a.filename NOT IN ('','.','..')`,
     `h.holder_type='asset' AND h.holder_id=a.id::text AND a.staging_key=a.raw_key
       AND a.asset_kind='original' AND a.content_type LIKE 'audio/%'
       ${audioSource ? "AND a.filename='voice-preview.mp3'" : ''}`,
@@ -596,14 +603,14 @@ function originalKey(asset: RegisteredObject): boolean {
   const [scope, category, group, ...path] = asset.raw_key.split('/');
   if (scope !== 'mio' || group === undefined || !isUuidV4(group)) return false;
   if (category === 'raw') {
-    if (group !== asset.id || path.length !== 1) return false;
+    const [filename] = path;
+    if (group !== asset.id || filename === undefined || path.length !== 1) return false;
     return (
-      isUuidV4(path[0]!) ||
+      isUuidV4(filename) ||
       (asset.asset_kind === 'derived' &&
         asset.storage_class === 'internal' &&
-        asset.content_type === 'audio/mpeg' &&
-        asset.filename === path[0] &&
-        (path[0] === 'voice-preview.mp3' || path[0] === 'voice-reference.mp3'))
+        asset.filename === filename &&
+        !['', '.', '..'].includes(filename))
     );
   }
   if (category !== 'derived') return false;
@@ -678,14 +685,12 @@ async function freezeMediaAsset(
   deleteEnabled: boolean,
   audioSource: boolean,
 ): Promise<MediaGcInspection> {
-  const root = (
-    await client.query<RegisteredObject>(
-      `SELECT id,raw_key,asset_kind,storage_class,content_type,filename FROM mio_assets WHERE owner_id=$1 AND id=$2 AND state='ready'
+  const root = await client.query(
+    `SELECT 1 FROM mio_assets WHERE owner_id=$1 AND id=$2 AND state='ready'
       AND raw_key IS NOT NULL FOR UPDATE`,
-      [ownerId, id],
-    )
-  ).rows[0];
-  if (!root) return { outcome: 'missing' };
+    [ownerId, id],
+  );
+  if (!root.rowCount) return { outcome: 'missing' };
   if (
     crossDatabaseHolds.has(id) ||
     (await hasLiveHolders(client, ownerId, [id], tables, audioSource))
@@ -726,7 +731,7 @@ async function freezeMediaAsset(
   ];
   const assets = (
     await client.query<RegisteredObject>(
-      `SELECT id,raw_key,asset_kind,storage_class,content_type,filename FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND state='ready'
+      `SELECT id,raw_key,asset_kind,storage_class,filename FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND state='ready'
       AND raw_key IS NOT NULL ORDER BY id FOR UPDATE`,
       [ownerId, ids],
     )
@@ -943,7 +948,7 @@ export function createMediaAssetGc(
     async pendingOwners() {
       return (
         await store.read<{ owner_id: string }>(
-          `SELECT owner_id FROM mio_asset_gc_objects WHERE media_asset_id IS NOT NULL
+          `SELECT owner_id FROM mio_asset_gc_objects g WHERE ${claimableOrdinaryGc}
           AND next_attempt_at<=statement_timestamp()
           AND (state='pending' OR (state='deleting' AND lease_until<=statement_timestamp()))
           GROUP BY owner_id ORDER BY min(next_attempt_at),owner_id LIMIT 10`,

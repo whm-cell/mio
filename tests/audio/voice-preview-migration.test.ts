@@ -990,42 +990,16 @@ it('reports work still needed for a bound preview without its short reference in
   }
 });
 
-it('remeasures a v1 stage around two seconds and requires restaging an old long preview', async () => {
+it('rejects a version 1 stage and loads the same files with a version 2 manifest', async () => {
   const fixture = await stageFixture({ source: 'old.mp3' });
-  const options = {
-    stagingDirectory: fixture.staging,
-    sourceManifest: fixture.manifest,
-    sourceDirectory: fixture.source,
-  };
-  const stagedPath = join(fixture.staging, 'manifest.json');
-  const source = join(fixture.source, 'old.mp3');
-  const writeOld = async (duration: number) => {
-    writeMp3(source, duration);
-    const manifest = await stageVoicePreviews(options);
-    const entry = { ...manifest.entries[0]! };
-    delete entry.shortReference;
-    await writeFile(
-      stagedPath,
-      JSON.stringify({
-        ...manifest,
-        version: 1,
-        entries: [{ ...entry, durationMs: duration < 2 ? 2040 : entry.durationMs }],
-      }),
-    );
-  };
-  await writeOld(1.98);
-  const measured = await loadStagedVoicePreviews(fixture.staging);
-  expect(measured.entries[0]?.durationMs).toBe(1980);
-  expect(measured.entries[0]?.shortReference).toBeUndefined();
-  await writeOld(7);
+  const manifest = await fixture.stage();
+  const path = join(fixture.staging, 'manifest.json');
+  await writeFile(path, JSON.stringify({ ...manifest, version: 1 }));
   await expect(loadStagedVoicePreviews(fixture.staging)).rejects.toThrow(
-    'VOICE_PREVIEW_RESTAGE_REQUIRED',
+    'VOICE_PREVIEW_MANIFEST_INVALID',
   );
-  const renewed = await stageVoicePreviews(options);
-  expect(renewed.entries[0]).toMatchObject({
-    durationMs: 7000,
-    shortReference: { durationMs: 4000 },
-  });
+  await expect(fixture.stage()).resolves.toEqual(manifest);
+  await expect(loadStagedVoicePreviews(fixture.staging)).resolves.toEqual(manifest);
 });
 
 it('drops the new anchor when a saved clone is deleted between upload and binding', async () => {

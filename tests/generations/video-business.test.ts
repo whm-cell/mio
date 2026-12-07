@@ -192,6 +192,9 @@ it('reserves one observation across two shots and takes over the exact input in 
         maxAudios: 3,
         maxInputs: 15,
         requiresVisual: true,
+        minDurationMs: 2000,
+        maxDurationMs: 15_000,
+        contentTypes: ['audio/mpeg', 'audio/wav'],
         maxTotalDurationMs: 15_000,
       },
     });

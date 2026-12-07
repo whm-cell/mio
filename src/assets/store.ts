@@ -1,11 +1,15 @@
-import { audioVideoReferenceKey } from '@mio/compute-contracts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
 import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
 import { AccountDomainStore } from '../account-deletion/domain-store.ts';
-import { createMediaAssetGc, rememberAssetObjects, startMediaAssetGc } from './gc.ts';
+import {
+  accountWriteWindowMs,
+  createMediaAssetGc,
+  rememberAssetObjects,
+  startMediaAssetGc,
+} from './gc.ts';
 import type { AssetObjectStore } from './contracts.ts';
 import type { StorageHolderSource } from './storage-worker.ts';
 import { checkAssetSchema } from './schema.ts';
@@ -71,25 +75,22 @@ const cleanableStaging = `((state<>'ready' AND raw_key IS NULL) OR (raw_key IS N
 const intentJob = `j.owner_id=i.owner_id AND j.request_id=i.request_id AND j.operation='video.derivatives'
   AND j.parameters->>'profile'=i.profile AND j.inputs->0->>'assetId'=i.asset_id::text`;
 
-async function discardVoiceReference(client: PoolClient, ownerId: string, assetId: string) {
-  const key = audioVideoReferenceKey(assetId);
-  // Published anchors use the ordinary ready-asset GC after relinquishing their
-  // bootstrap. Any independent holder is still authoritative.
+async function retireUnpublishedObjects(
+  client: PoolClient,
+  ownerId: string,
+  keys: readonly string[],
+) {
+  // Serialize retirement with publication through the same exact-key lock.
   await client.query(
-    `DELETE FROM mio_asset_holders h USING mio_assets a WHERE a.id=$1 AND a.owner_id=$2
-      AND a.raw_key=$3 AND a.asset_kind='derived' AND a.storage_class='internal'
-      AND h.asset_id=a.id AND h.owner_id=a.owner_id AND h.holder_type='asset'
-      AND h.holder_id=a.id::text`,
-    [assetId, ownerId, key],
+    "SELECT pg_advisory_xact_lock(hashtextextended('mio:asset-gc:'||k,0)) FROM unnest($1::text[]) k ORDER BY k",
+    [[...new Set(keys)]],
   );
-  // Only the original owner may retire a never-published exact reservation.
-  // The normal media GC collector observes this durable key after the PUT window.
   await client.query(
-    `UPDATE mio_asset_gc_objects g SET state='pending',media_asset_id=$1,
-      next_attempt_at=clock_timestamp()+interval '5 minutes'
-      WHERE g.object_key=$3 AND g.owner_id=$2 AND g.state='held'
+    `UPDATE mio_asset_gc_objects g SET state='pending',
+      next_attempt_at=clock_timestamp()+$3::integer*interval '1 millisecond'
+      WHERE g.object_key=ANY($1::text[]) AND g.owner_id=$2 AND g.state='held'
         AND NOT EXISTS(SELECT 1 FROM mio_assets a WHERE a.raw_key=g.object_key)`,
-    [assetId, ownerId, key],
+    [keys, ownerId, accountWriteWindowMs],
   );
 }
 
@@ -277,23 +278,24 @@ export class AssetStore {
         await replaceAssetHolders(
           client,
           event.ownerId,
-          event.holders.map((holder) => ({
-            type: holder.holderType,
-            id: holder.holderId,
-            assetIds: holder.assetIds,
-          })),
+          [
+            ...event.holders.map((holder) => ({
+              type: holder.holderType,
+              id: holder.holderId,
+              assetIds: holder.assetIds,
+            })),
+            ...(event.bootstrapAssetIds ?? []).map((id) => ({ type: 'asset', id, assetIds: [] })),
+          ],
           undefined,
           ownerLock,
         );
-        if (event.history) await registerAssetHistory(client, event.history, ownerLock);
-        const bootstrapIds = [
-          ...(event.history ? [event.history.assetId] : []),
-          ...(event.bootstrapAssetIds ?? []),
-        ];
-        if (bootstrapIds.length)
-          await handoffAssetBootstrap(client, event.ownerId, bootstrapIds, ownerLock);
-        if (event.discardVoiceReferenceAssetId)
-          await discardVoiceReference(client, event.ownerId, event.discardVoiceReferenceAssetId);
+        if (event.history) {
+          await registerAssetHistory(client, event.history, ownerLock);
+          if (!event.bootstrapAssetIds?.includes(event.history.assetId))
+            await handoffAssetBootstrap(client, event.ownerId, [event.history.assetId], ownerLock);
+        }
+        if (event.retireUnpublishedKeys?.length)
+          await retireUnpublishedObjects(client, event.ownerId, event.retireUnpublishedKeys);
       }
       await client.query('COMMIT');
     } catch (error) {

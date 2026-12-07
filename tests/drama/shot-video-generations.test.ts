@@ -1173,7 +1173,7 @@ it.each([
 );
 
 it.each([14_000, null])(
-  'accounts for %s milliseconds of manual audio before adding a 2.0 voice reference',
+  'counts manual audio with duration %s toward the input slots and still adds the 2.0 anchor',
   async (durationMs) => {
     const v = await nativeShotVideoFixture(f);
     try {
@@ -1232,11 +1232,15 @@ it.each([14_000, null])(
         { timeout: 8000 },
       );
       expect(v.submissions[0]!.content).toEqual([
-        expect.objectContaining({ type: 'text' }),
+        expect.objectContaining({ type: 'text', text: expect.stringContaining('参考音频2音色') }),
         expect.objectContaining({ type: 'image_url' }),
         expect.objectContaining({
           type: 'audio_url',
           audio_url: { url: expect.stringContaining(manual) },
+        }),
+        expect.objectContaining({
+          type: 'audio_url',
+          audio_url: { url: expect.stringContaining(anchor) },
         }),
       ]);
     } finally {

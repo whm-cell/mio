@@ -1,5 +1,5 @@
 import type { AccountDomainStore } from '../account-deletion/domain-store.ts';
-import { canvasGrantRetention } from './gc.ts';
+import { accountWriteWindowMs, canvasGrantRetention } from './gc.ts';
 import type { AssetGc } from './gc.ts';
 import { releaseCanvasAccountRows } from '../canvas/account-deletion.ts';
 
@@ -94,11 +94,6 @@ export function releaseDeletedAccountHolds(store: AccountDomainStore, owner: str
 
 const pendingStagingUpload = `(staging_key LIKE 'mio/staging/%' OR (raw_key IS NULL AND staging_key LIKE 'mio/raw/%'))`;
 
-// Worker voice-reference PUTs are bounded by the dispatch deadline. Keep this
-// exact write-ahead locator until the existing five-minute cleanup window closes.
-const workerVoiceReferenceKey =
-  '^mio/raw/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/voice-reference[.]mp3$';
-
 export async function collectDeletedAccountAssets(
   store: AccountDomainStore,
   gc: AssetGc,
@@ -109,7 +104,7 @@ export async function collectDeletedAccountAssets(
   drain: () => Promise<void>,
 ) {
   await drain();
-  const cutoff = new Date(finalizedAt.getTime() + 300_000);
+  const cutoff = new Date(finalizedAt.getTime() + accountWriteWindowMs);
   await store.transaction(owner, async (client) => {
     await client.query(
       `UPDATE mio_assets SET expires_at=LEAST(expires_at,clock_timestamp())
@@ -124,77 +119,56 @@ export async function collectDeletedAccountAssets(
        AND staging_deleted_at<$2 AND $2::timestamptz<=clock_timestamp() ORDER BY id LIMIT 100)`,
       [owner, cutoff],
     );
-  });
-  // A cancelled, unpublished reference may already be queued by media GC.
-  // Transfer it to the account cleanup after the same fixed write window.
-  await store.transaction(owner, async (client) => {
+    // Take over unpublished reservations after their write window and any active lease.
     await client.query(
       `UPDATE mio_asset_gc_objects g SET state='held',media_asset_id=NULL,lease_id=NULL,lease_until=NULL
-       WHERE g.object_key IN (SELECT queued.object_key FROM mio_asset_gc_objects queued
-         WHERE queued.owner_id=$1 AND $2::timestamptz<=clock_timestamp()
-          AND queued.object_key ~ $3 AND queued.media_asset_id IS NOT NULL
-          AND (queued.state='pending' OR (queued.state='deleting' AND queued.lease_until<=clock_timestamp()))
-          AND NOT EXISTS(SELECT 1 FROM mio_assets a WHERE a.raw_key=queued.object_key)
-         ORDER BY queued.object_key LIMIT 100 FOR UPDATE SKIP LOCKED)`,
-      [owner, cutoff, workerVoiceReferenceKey],
+       WHERE g.object_key IN (SELECT q.object_key FROM mio_asset_gc_objects q
+         WHERE q.owner_id=$1 AND $2::timestamptz<=clock_timestamp()
+          AND (q.state='pending' OR (q.state='deleting' AND q.lease_until<=clock_timestamp()))
+          AND (q.media_asset_id IS NOT NULL
+            OR NOT EXISTS(SELECT 1 FROM mio_asset_gc_requests r WHERE r.object_key=q.object_key))
+          AND NOT EXISTS(SELECT 1 FROM mio_assets a WHERE a.raw_key=q.object_key)
+         ORDER BY q.object_key LIMIT 100 FOR UPDATE SKIP LOCKED)`,
+      [owner, cutoff],
     );
   });
   const candidates = await store.read<{ key: string }>(
-    `SELECT raw_key AS key FROM mio_assets a WHERE owner_id=$1 AND raw_key IS NOT NULL
-    AND ($2::timestamptz<=clock_timestamp() OR raw_key !~ $3)
-    AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_requests r WHERE r.owner_id=$1 AND r.object_key=a.raw_key) LIMIT 100`,
-    [owner, cutoff, workerVoiceReferenceKey],
-  );
-  const held = await store.read<{ key: string }>(
-    `SELECT object_key AS key FROM mio_asset_gc_objects g WHERE owner_id=$1 AND state='held'
-    AND ($2::timestamptz<=clock_timestamp() OR object_key !~ $3)
-    AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_requests r WHERE r.owner_id=$1 AND r.object_key=g.object_key) LIMIT 100`,
-    [owner, cutoff, workerVoiceReferenceKey],
+    `(SELECT raw_key AS key FROM mio_assets a WHERE owner_id=$1 AND raw_key IS NOT NULL
+        AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_requests r WHERE r.owner_id=$1 AND r.object_key=a.raw_key) LIMIT 100)
+     UNION ALL
+     (SELECT object_key FROM mio_asset_gc_objects WHERE owner_id=$1 AND state='held' LIMIT 100)`,
+    [owner],
   );
   await gc.enqueue(
     owner,
-    [...candidates, ...held].map((row) => row.key),
+    candidates.map(({ key }) => key),
   );
   await cleanStaging();
   signal.throwIfAborted();
-  if (
-    !(
-      await store.read<{ due: boolean }>('SELECT clock_timestamp()>=$1::timestamptz AS due', [
-        cutoff,
-      ])
-    )[0]!.due
-  )
-    return { done: false, remaining: 1 };
-  const staging = (
-    await store.read<{ count: string }>(
-      `SELECT count(*) FROM mio_assets WHERE owner_id=$1
-    AND ${pendingStagingUpload} AND (staging_deleted_at IS NULL OR staging_deleted_at<$2)`,
-      [owner, cutoff],
-    )
-  )[0]!.count;
-  if (staging !== '0') return { done: false, remaining: Number(staging) };
+  const [clock] = await store.read<{ due: boolean }>(
+    'SELECT clock_timestamp()>=$1::timestamptz AS due',
+    [cutoff],
+  );
+  if (!clock!.due) return { done: false, remaining: 1 };
+  const [staging] = await store.read<{ count: string }>(
+    `SELECT count(*) FROM mio_assets WHERE owner_id=$1
+     AND ${pendingStagingUpload} AND (staging_deleted_at IS NULL OR staging_deleted_at<$2)`,
+    [owner, cutoff],
+  );
+  if (staging!.count !== '0') return { done: false, remaining: Number(staging!.count) };
   const result = await gc.collect(owner, signal);
-  const missing =
-    Number(
-      (
-        await store.read<{ count: string }>(
-          `SELECT count(*) FROM mio_assets a WHERE owner_id=$1 AND raw_key IS NOT NULL
-    AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_requests r WHERE r.owner_id=$1 AND r.object_key=a.raw_key)`,
-          [owner],
-        )
-      )[0]!.count,
-    ) +
-    Number(
-      (
-        await store.read<{ count: string }>(
-          `SELECT count(*) FROM mio_asset_gc_objects g WHERE owner_id=$1
-    AND (state='held' OR (g.object_key ~ $2 AND g.media_asset_id IS NOT NULL AND state IN ('pending','deleting')
-      AND NOT EXISTS(SELECT 1 FROM mio_assets a WHERE a.raw_key=g.object_key)))
-    AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_requests r WHERE r.owner_id=$1 AND r.object_key=g.object_key)`,
-          [owner, workerVoiceReferenceKey],
-        )
-      )[0]!.count,
-    );
+  const [scan] = await store.read<{ missing: string }>(
+    `SELECT
+      (SELECT count(*) FROM mio_assets a WHERE owner_id=$1 AND raw_key IS NOT NULL
+        AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_requests r WHERE r.owner_id=$1 AND r.object_key=a.raw_key))
+      + (SELECT count(*) FROM mio_asset_gc_objects g WHERE owner_id=$1
+        AND (state='held' OR (state IN ('pending','deleting')
+          AND NOT EXISTS(SELECT 1 FROM mio_assets a WHERE a.raw_key=g.object_key)
+          AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_requests r WHERE r.owner_id=$1 AND r.object_key=g.object_key))))
+      AS missing`,
+    [owner],
+  );
+  const missing = Number(scan!.missing);
   return { done: result.done && missing === 0, remaining: result.remaining + missing };
 }
 

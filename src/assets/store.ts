@@ -2,8 +2,14 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
 import { Pool } from 'pg';
+import type { PoolClient } from 'pg';
 import { AccountDomainStore } from '../account-deletion/domain-store.ts';
-import { createMediaAssetGc, rememberAssetObjects, startMediaAssetGc } from './gc.ts';
+import {
+  accountWriteWindowMs,
+  createMediaAssetGc,
+  rememberAssetObjects,
+  startMediaAssetGc,
+} from './gc.ts';
 import type { AssetObjectStore } from './contracts.ts';
 import type { StorageHolderSource } from './storage-worker.ts';
 import { checkAssetSchema } from './schema.ts';
@@ -46,6 +52,8 @@ interface AudioPublication {
   sizeBytes: number;
   key: string;
   etag: string;
+  assetKind?: 'derived';
+  storageClass?: 'internal';
 }
 
 interface DerivativeIntent {
@@ -66,6 +74,25 @@ const cleanableStaging = `((state<>'ready' AND raw_key IS NULL) OR (raw_key IS N
 // Both the immutable request and its payload must belong to this intent.
 const intentJob = `j.owner_id=i.owner_id AND j.request_id=i.request_id AND j.operation='video.derivatives'
   AND j.parameters->>'profile'=i.profile AND j.inputs->0->>'assetId'=i.asset_id::text`;
+
+async function retireUnpublishedObjects(
+  client: PoolClient,
+  ownerId: string,
+  keys: readonly string[],
+) {
+  // Serialize retirement with publication through the same exact-key lock.
+  await client.query(
+    "SELECT pg_advisory_xact_lock(hashtextextended('mio:asset-gc:'||k,0)) FROM unnest($1::text[]) k ORDER BY k",
+    [[...new Set(keys)]],
+  );
+  await client.query(
+    `UPDATE mio_asset_gc_objects g SET state='pending',
+      next_attempt_at=clock_timestamp()+$3::integer*interval '1 millisecond'
+      WHERE g.object_key=ANY($1::text[]) AND g.owner_id=$2 AND g.state='held'
+        AND NOT EXISTS(SELECT 1 FROM mio_assets a WHERE a.raw_key=g.object_key)`,
+    [keys, ownerId, accountWriteWindowMs],
+  );
+}
 
 export class AssetStore {
   private readonly pool: Pool;
@@ -182,25 +209,38 @@ export class AssetStore {
     try {
       await client.query('BEGIN');
       await lockAssetOwner(client, input.ownerId);
+      const values = [
+        input.assetId,
+        input.ownerId,
+        input.filename,
+        input.contentType,
+        input.sizeBytes,
+        input.key,
+        input.etag,
+        input.assetKind ?? 'original',
+        input.storageClass ?? 'content',
+      ];
       const result = await client.query(
-        `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,expires_at,staging_deleted_at)
-       VALUES($1,$2,$3,$4,$5,$6,$6,'ready',$7,now(),now())
-       ON CONFLICT(id) DO UPDATE SET id=EXCLUDED.id
-       WHERE mio_assets.owner_id=EXCLUDED.owner_id AND mio_assets.state='ready'
-         AND mio_assets.raw_key=EXCLUDED.raw_key AND mio_assets.source_etag=EXCLUDED.source_etag
-         AND mio_assets.size_bytes=EXCLUDED.size_bytes AND mio_assets.content_type=EXCLUDED.content_type
-         AND mio_assets.filename=EXCLUDED.filename`,
-        [
-          input.assetId,
-          input.ownerId,
-          input.filename,
-          input.contentType,
-          input.sizeBytes,
-          input.key,
-          input.etag,
-        ],
+        `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,expires_at,staging_deleted_at,asset_kind,storage_class)
+         VALUES($1,$2,$3,$4,$5,$6,$6,'ready',$7,now(),now(),$8,$9)
+         ON CONFLICT(id) DO NOTHING`,
+        values,
       );
-      if (!result.rowCount) throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+      if (!result.rowCount) {
+        const existing = await client.query(
+          `SELECT id FROM mio_assets WHERE id=$1 AND owner_id=$2 AND filename=$3
+           AND content_type=$4 AND size_bytes=$5 AND raw_key=$6 AND state='ready'
+           AND source_etag=$7 AND asset_kind=$8 AND storage_class=$9`,
+          values,
+        );
+        if (!existing.rowCount) throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+      } else if (input.storageClass === 'internal') {
+        // Keep the media row live until the provider's ordered holder event takes over.
+        await client.query(
+          "INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id) VALUES($1,$2::uuid,'asset',$2::uuid::text)",
+          [input.ownerId, input.assetId],
+        );
+      }
       await client.query('COMMIT');
     } catch (error) {
       await client.query('ROLLBACK');
@@ -238,21 +278,24 @@ export class AssetStore {
         await replaceAssetHolders(
           client,
           event.ownerId,
-          event.holders.map((holder) => ({
-            type: holder.holderType,
-            id: holder.holderId,
-            assetIds: holder.assetIds,
-          })),
+          [
+            ...event.holders.map((holder) => ({
+              type: holder.holderType,
+              id: holder.holderId,
+              assetIds: holder.assetIds,
+            })),
+            ...(event.bootstrapAssetIds ?? []).map((id) => ({ type: 'asset', id, assetIds: [] })),
+          ],
           undefined,
           ownerLock,
         );
-        if (event.history) await registerAssetHistory(client, event.history, ownerLock);
-        const bootstrapIds = [
-          ...(event.history ? [event.history.assetId] : []),
-          ...(event.bootstrapAssetIds ?? []),
-        ];
-        if (bootstrapIds.length)
-          await handoffAssetBootstrap(client, event.ownerId, bootstrapIds, ownerLock);
+        if (event.history) {
+          await registerAssetHistory(client, event.history, ownerLock);
+          if (!event.bootstrapAssetIds?.includes(event.history.assetId))
+            await handoffAssetBootstrap(client, event.ownerId, [event.history.assetId], ownerLock);
+        }
+        if (event.retireUnpublishedKeys?.length)
+          await retireUnpublishedObjects(client, event.ownerId, event.retireUnpublishedKeys);
       }
       await client.query('COMMIT');
     } catch (error) {

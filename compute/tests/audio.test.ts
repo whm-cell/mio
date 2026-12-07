@@ -1,18 +1,20 @@
+import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import {
   AUDIO_INSPECT_PROFILE,
   AUDIO_MAX_SAMPLE_BYTES,
+  audioVideoReferenceKey,
   parseAudioInspectCommandV1,
   parseAudioInspectResultV1,
   type AudioInspectCommandV1,
   type AudioInspectResultV1,
 } from '@mio/compute-contracts';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { drainInput, prepareAudioDirectory } from '../src/adapters/media.ts';
+import { drainInput, prepareAudioDirectory, voiceReferencePath } from '../src/adapters/media.ts';
 import { AudioWorker } from '../src/audio-worker.ts';
 import { ResourceSlots } from '../src/resource-slots.ts';
 
@@ -68,11 +70,20 @@ function fixture(body: Buffer, objectDigest?: string | null, slots?: ResourceSlo
       return objectDigest === undefined ? sha256 : objectDigest;
     },
   );
+  const publishVoiceReference = vi.fn<
+    ConstructorParameters<typeof AudioWorker>[0]['publishVoiceReference']
+  >(async (_key, dir, attemptId, digest) => {
+    const bytes = await readFile(voiceReferencePath(dir, attemptId));
+    expect(bytes.length).toBe(digest.size);
+    expect(createHash('sha256').update(bytes).digest('hex')).toBe(digest.sha256);
+    expect(bytes.subarray(0, 3).toString()).toBe('ID3');
+    return '"reference-etag"';
+  });
   const publishAudio = vi.fn<(message: AudioInspectResultV1) => Promise<void>>(async () => {});
   const scratch = prepareAudioDirectory(directory);
   const stop = new AbortController();
   const worker = new AudioWorker(
-    { downloadAudio },
+    { downloadAudio, publishVoiceReference },
     { publishAudio },
     directory,
     scratch,
@@ -80,7 +91,7 @@ function fixture(body: Buffer, objectDigest?: string | null, slots?: ResourceSlo
     slots,
   );
   const req = command(body.length);
-  return { worker, req, downloadAudio, publishAudio, sha256, scratch, stop };
+  return { worker, req, downloadAudio, publishAudio, publishVoiceReference, sha256, scratch, stop };
 }
 
 it('parses exact resource identities and applies purpose-specific bounds before I/O', () => {
@@ -95,6 +106,23 @@ it('parses exact resource identities and applies purpose-specific bounds before 
   ])
     expect(() => parseAudioInspectCommandV1(invalid)).toThrow('AUDIO_MESSAGE_INVALID');
   const output = { ...request, purpose: 'output' };
+  const derivedInput = {
+    ...request.input,
+    videoReferenceAssetId: randomUUID(),
+    videoReferenceExpiresAt: Date.now() + 120_000,
+  };
+  expect(parseAudioInspectCommandV1({ ...output, input: derivedInput }).input).toEqual(
+    derivedInput,
+  );
+  expect(() => parseAudioInspectCommandV1({ ...request, input: derivedInput })).toThrow(
+    'AUDIO_MESSAGE_INVALID',
+  );
+  expect(() =>
+    parseAudioInspectCommandV1({
+      ...output,
+      input: { ...derivedInput, videoReferenceAssetId: request.input.assetId },
+    }),
+  ).toThrow('AUDIO_MESSAGE_INVALID');
   expect(parseAudioInspectCommandV1(output)).toEqual(output);
   expect(() =>
     parseAudioInspectCommandV1({
@@ -154,6 +182,47 @@ it('decodes the complete object and only ACKs after a confirmed result', async (
     confirm.resolve();
     await work;
   }
+  expect(ack).toHaveBeenCalledOnce();
+});
+
+it('derives and fully decodes a four-second MP3 from the existing downloaded audition', async () => {
+  const { worker, req, downloadAudio, publishAudio, publishVoiceReference, scratch } = fixture(
+    wave(11),
+  );
+  const assetId = randomUUID();
+  const command = {
+    ...req,
+    purpose: 'output' as const,
+    input: {
+      ...req.input,
+      videoReferenceAssetId: assetId,
+      videoReferenceExpiresAt: Date.now() + 120_000,
+    },
+  };
+  const ack = vi.fn();
+  await worker.handle(command, ack);
+  expect(downloadAudio).toHaveBeenCalledOnce();
+  expect(publishVoiceReference).toHaveBeenCalledExactlyOnceWith(
+    audioVideoReferenceKey(assetId),
+    scratch,
+    expect.any(String),
+    expect.objectContaining({
+      size: expect.any(Number),
+      sha256: expect.stringMatching(/^[0-9a-f]{64}$/),
+    }),
+    expect.any(Number),
+    expect.any(AbortSignal),
+  );
+  const result = parseAudioInspectResultV1(publishAudio.mock.calls[0]![0]);
+  expect(result).toMatchObject({
+    state: 'succeeded',
+    inspection: {
+      durationMs: 11_000,
+      format: 'wav',
+      videoReference: { assetId, durationMs: 4000, etag: '"reference-etag"' },
+    },
+  });
+  expect(await readdir(scratch)).toEqual([]);
   expect(ack).toHaveBeenCalledOnce();
 });
 
@@ -240,3 +309,91 @@ it('uses the process-wide probe slot through confirmation and keeps encode admis
   expect(slots.available('probe')).toBe(true);
   expect(ack).toHaveBeenCalledOnce();
 });
+
+it('converts short Layer II audio detected in the MP3 demuxer into a real Layer III reference', async () => {
+  const path = join(directory, 'layer-ii.mp3');
+  execFileSync(
+    'ffmpeg',
+    [
+      '-nostdin',
+      '-y',
+      '-v',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=440:sample_rate=32000',
+      '-t',
+      '3',
+      '-c:a',
+      'mp2',
+      '-f',
+      'mp2',
+      path,
+    ],
+    { timeout: 10_000, stdio: 'ignore' },
+  );
+  const f = fixture(await readFile(path));
+  const assetId = randomUUID();
+  await f.worker.handle(
+    {
+      ...f.req,
+      purpose: 'output',
+      input: {
+        ...f.req.input,
+        videoReferenceAssetId: assetId,
+        videoReferenceExpiresAt: Date.now() + 120_000,
+      },
+    },
+    vi.fn(),
+  );
+  expect(f.publishAudio.mock.calls[0]![0]).toMatchObject({
+    state: 'succeeded',
+    inspection: {
+      format: 'mp3',
+      codec: 'mp2',
+      videoReference: { assetId, durationMs: expect.any(Number) },
+    },
+  });
+  expect(f.publishVoiceReference).toHaveBeenCalledOnce();
+});
+
+it.each(['queued', 'in-flight'] as const)(
+  'closes a %s reference write after its original dispatch deadline',
+  async (phase) => {
+    const f = fixture(wave(11));
+    const now = Date.now();
+    const expiresAt = now + (phase === 'queued' ? -1 : 120_000);
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      if (phase === 'in-flight') {
+        const download = f.downloadAudio.getMockImplementation()!;
+        f.downloadAudio.mockImplementationOnce(async (...args) => {
+          const result = await download(...args);
+          clock.mockReturnValue(expiresAt + 1);
+          return result;
+        });
+      }
+      await f.worker.handle(
+        {
+          ...f.req,
+          purpose: 'output',
+          input: {
+            ...f.req.input,
+            videoReferenceAssetId: randomUUID(),
+            videoReferenceExpiresAt: expiresAt,
+          },
+        },
+        vi.fn(),
+      );
+      expect(f.downloadAudio).toHaveBeenCalledTimes(phase === 'queued' ? 0 : 1);
+      expect(f.publishVoiceReference).not.toHaveBeenCalled();
+      expect(f.publishAudio.mock.calls[0]![0]).toMatchObject({
+        state: 'failed',
+        errorCode: 'AUDIO_INSPECTION_TIMEOUT',
+      });
+    } finally {
+      clock.mockRestore();
+    }
+  },
+);

@@ -2,13 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { mediaObjectPrefix } from '@mio/compute-contracts';
+import { audioVideoReferenceKey, mediaObjectPrefix } from '@mio/compute-contracts';
 import type { MediaManifest, MediaRequest, MediaResult } from '@mio/compute-contracts';
 import { sha256Bytes } from '@mio/foundation/hash';
 import { Pool } from 'pg';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
-import { createMediaAssetGc } from '../../src/assets/gc.ts';
+import { collectDeletedAccountAssets } from '../../src/assets/account-deletion.ts';
+import { createAssetGc, createMediaAssetGc } from '../../src/assets/gc.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { handoffAssetBootstrap } from '../../src/asset-library/references.ts';
 import { mediaHls } from '../../src/compute/media/hls.ts';
@@ -462,4 +463,183 @@ it('resumes completed video cleanup only for the same owner and exact acknowledg
   await cleanup();
   expect(objects.delete).toHaveBeenCalledExactlyOnceWith(staging, signal);
   await expect(readFile(receipt)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it.each([
+  { filename: 'voice-reference.mp3', state: 'held' },
+  { filename: '字幕.vtt', state: 'held' },
+  { filename: 'pack/chapter..final.wav', state: 'pending' },
+  { filename: 'receipt.json', state: 'deleting' },
+])(
+  'protects a $state $filename reservation through the account write window and any active lease',
+  async ({ filename, state }) => {
+    const f = await mediaFixture();
+    const owner = randomUUID(),
+      key = `mio/derived/${randomUUID()}/${filename}`;
+    const domain = new AccountDomainStore(f.pool),
+      store = new AssetStore(f.pool);
+    const accountGc = createAssetGc(domain, f.objects, true);
+    const mediaGc = createMediaAssetGc(domain, f.objects, [], true);
+    const finalizedAt = new Date();
+    await store.rememberObject(owner, key);
+    await f.pool.query(
+      `UPDATE mio_asset_gc_objects SET state=$2,next_attempt_at=now(),
+        lease_id=CASE WHEN $2='deleting' THEN gen_random_uuid() END,
+        media_asset_id=CASE WHEN $2='deleting' THEN gen_random_uuid() END,
+        lease_until=CASE WHEN $2='deleting' THEN now()+interval '1 minute' END
+       WHERE object_key=$1`,
+      [key, state],
+    );
+    if (state === 'pending') {
+      const runTransaction = domain.transaction.bind(domain);
+      vi.spyOn(domain, 'transaction').mockImplementationOnce(async (userId, run) => {
+        await domain.closeAccount(owner, finalizedAt);
+        return runTransaction(userId, run);
+      });
+      await mediaGc.collect(owner, signal);
+      expect(f.objects.delete).not.toHaveBeenCalled();
+    } else {
+      await domain.closeAccount(owner, finalizedAt);
+    }
+    const collect = (closedAt: Date) =>
+      collectDeletedAccountAssets(
+        domain,
+        accountGc,
+        owner,
+        closedAt,
+        signal,
+        async () => {},
+        async () => {},
+      );
+    const gcState = async () =>
+      (await f.pool.query('SELECT state FROM mio_asset_gc_objects WHERE object_key=$1', [key]))
+        .rows[0]?.state;
+    expect(await collect(finalizedAt)).toMatchObject({ done: false });
+    expect(await gcState()).toBe(state === 'held' ? 'pending' : state);
+    await accountGc.collect(owner, signal);
+    await mediaGc.collect(owner, signal);
+    expect(f.objects.delete).not.toHaveBeenCalled();
+    f.contents.set(key, Buffer.from('late private output'));
+    const past = new Date(finalizedAt.getTime() - 301_000);
+    await domain.closeAccount(owner, past);
+    await f.pool.query(
+      'UPDATE mio_asset_gc_objects SET next_attempt_at=now() WHERE object_key=$1',
+      [key],
+    );
+    if (state === 'deleting') {
+      expect(await collect(past)).toMatchObject({ done: false, remaining: 1 });
+      expect(f.objects.delete).not.toHaveBeenCalled();
+      await f.pool.query('UPDATE mio_asset_gc_objects SET lease_until=now() WHERE object_key=$1', [
+        key,
+      ]);
+    }
+    await mediaGc.collect(owner, signal);
+    expect(f.objects.delete).not.toHaveBeenCalled();
+    expect(await collect(past)).toMatchObject({ done: true });
+    expect(await gcState()).toBe('deleted');
+    expect(f.contents.has(key)).toBe(false);
+  },
+);
+
+it('queues an owned internal raw key on closure while keeping foreign keys, dot segments and manifests strict', async () => {
+  const f = await mediaFixture();
+  const domain = new AccountDomainStore(f.pool);
+  const store = new AssetStore(f.pool);
+  const collector = createAssetGc(domain, f.objects, true);
+  const assetId = randomUUID();
+  const filename = '字幕\\..\tfinal.vtt';
+  const prefix = `mio/raw/${assetId}/`;
+  const key = prefix + filename;
+  const foreign = prefix + '另一个账号.vtt';
+  const traversal = prefix + '..';
+  await store.rememberObject(f.otherId, foreign);
+  await store.rememberObject(f.otherId, traversal);
+  await expect(collector.enqueue(f.ownerId, [foreign])).rejects.toThrow('ASSET_GC_KEY_INVALID');
+  await expect(collector.enqueue(f.ownerId, [prefix + '未登记.vtt'])).rejects.toThrow(
+    'ASSET_GC_KEY_INVALID',
+  );
+  await expect(collector.enqueue(f.otherId, [traversal])).rejects.toThrow('ASSET_GC_KEY_INVALID');
+  await store.publishAudio({
+    assetId,
+    ownerId: f.ownerId,
+    filename,
+    contentType: 'text/vtt',
+    sizeBytes: 42,
+    key,
+    etag: 'fixture',
+    assetKind: 'derived',
+    storageClass: 'internal',
+  });
+  await expect(
+    collector.enqueue(f.ownerId, [key], { key, etag: 'fixture', sha256: '0'.repeat(64) }),
+  ).rejects.toThrow('ASSET_GC_KEY_INVALID');
+  await store.applyAudioAssetEvent(randomUUID(), {
+    ownerId: f.ownerId,
+    holders: [],
+    bootstrapAssetIds: [assetId],
+  });
+  f.contents.set(key, Buffer.alloc(42));
+  await domain.closeAccount(f.ownerId, new Date());
+  await collector.enqueue(f.ownerId, [key]);
+  expect(await collector.collect(f.ownerId, signal)).toEqual({ done: true, remaining: 0 });
+  expect(f.objects.delete).toHaveBeenCalledExactlyOnceWith(key, signal);
+});
+
+it('retires only owned and unpublished reservations, then collects a late PUT by its exact key', async () => {
+  const f = await mediaFixture();
+  const store = new AssetStore(f.pool);
+  const key = `mio/derived/${randomUUID()}/pack/receipt.json`,
+    published = `mio/raw/${f.assetId}/cover.webp`,
+    otherKey = audioVideoReferenceKey(randomUUID());
+  await store.rememberObject(f.ownerId, key);
+  await store.rememberObject(randomUUID(), otherKey);
+  await store.rememberObject(f.ownerId, published);
+  await f.pool.query(
+    `UPDATE mio_assets SET content_type='image/webp',filename='cover.webp',raw_key=$2,staging_key=$2,
+      source_etag='verified',asset_kind='derived',storage_class='internal' WHERE id=$1`,
+    [f.assetId, published],
+  );
+  f.contents.set(otherKey, Buffer.from('another owner'));
+  const event = {
+    ownerId: f.ownerId,
+    holders: [],
+    retireUnpublishedKeys: [key, otherKey, published, audioVideoReferenceKey(randomUUID())],
+  };
+  const id = randomUUID();
+  await store.applyAudioAssetEvent(id, event);
+  await store.applyAudioAssetEvent(id, event);
+  const before = await f.pool.query(
+    'SELECT object_key,state FROM mio_asset_gc_objects WHERE object_key=ANY($1::text[]) ORDER BY object_key',
+    [event.retireUnpublishedKeys],
+  );
+  expect(before.rows).toHaveLength(3);
+  expect(before.rows).toEqual(
+    expect.arrayContaining([
+      { object_key: key, state: 'pending' },
+      { object_key: otherKey, state: 'held' },
+      { object_key: published, state: 'held' },
+    ]),
+  );
+  const collector = gc(f);
+  await collector.collect(f.ownerId, signal);
+  expect(f.objects.delete).not.toHaveBeenCalled();
+  f.contents.set(key, Buffer.from('late private output'));
+  await f.pool.query('UPDATE mio_asset_gc_objects SET next_attempt_at=now() WHERE object_key=$1', [
+    key,
+  ]);
+  expect(await collector.pendingOwners()).toContain(f.ownerId);
+  await collector.collect(f.ownerId, signal);
+  expect(f.contents.has(key)).toBe(false);
+  expect(f.contents.get(otherKey)?.toString()).toBe('another owner');
+  expect(await collector.inspect(f.ownerId, f.assetId)).toBeNull();
+  await store.applyAudioAssetEvent(randomUUID(), {
+    ownerId: f.ownerId,
+    holders: [],
+    bootstrapAssetIds: [f.assetId],
+  });
+  expect(await collector.inspect(f.ownerId, f.assetId)).toEqual({
+    assetId: f.assetId,
+    ownerId: f.ownerId,
+    exactObjectKeys: [published],
+  });
 });

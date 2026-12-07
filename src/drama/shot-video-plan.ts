@@ -10,7 +10,7 @@ import {
   projectMediaSubjects,
   shotMediaDialogues,
 } from './shot-media-plan.ts';
-import type { MediaDialogue, MediaSubject } from './shot-media-plan.ts';
+import type { MediaDialogue, MediaSubject, SpeechReference } from './shot-media-plan.ts';
 import type { VoiceReferenceAssetLookup } from './shot-media-contracts.ts';
 import type {
   DramaVideos,
@@ -22,6 +22,7 @@ import type { ShotRow } from './storyboard-contracts.ts';
 import { shotHistoryContext } from './storyboard-references.ts';
 
 type Route = Awaited<ReturnType<DramaVideos['admissionForBusiness']>>;
+type AudioLimits = NonNullable<Route['referenceAudioLimits']>;
 type Parameters = VideoBusinessCreateRequest['parameters'];
 type Reference = NonNullable<Parameters['references']>[number];
 type SceneInputs = Pick<Parameters, 'firstFrame' | 'lastFrame' | 'references' | 'subjects'>;
@@ -29,37 +30,67 @@ type Media = 'image' | 'audio' | 'video';
 type Slot = { readonly media: Media; readonly label: string };
 const slotLabels = { image: '参考图', audio: '参考音频', video: '参考视频' } as const;
 
+type VoiceReferences = Awaited<ReturnType<VoiceReferenceAssetLookup>>;
+type SpeechAsset = { readonly assetId: string; readonly durationMs: number };
+type ShotSpeechClips = ReadonlyMap<number, SpeechReference> | undefined;
+
+function videoSpeechClip(
+  clip: SpeechReference | undefined,
+  limits: AudioLimits,
+): SpeechAsset | undefined {
+  if (
+    !clip?.ready ||
+    clip.contentType === null ||
+    !limits.contentTypes.includes(clip.contentType) ||
+    clip.durationMs === null ||
+    clip.durationMs < limits.minDurationMs ||
+    clip.durationMs > limits.maxDurationMs
+  )
+    return;
+  return { assetId: clip.assetId, durationMs: clip.durationMs };
+}
+
 async function boundVoiceReferences(
   client: PoolClient,
   ownerId: string,
   dialogues: ReadonlyMap<string, readonly MediaDialogue[]>,
-  clips: Awaited<ReturnType<typeof latestShotSpeechClips>>,
   resolve: VoiceReferenceAssetLookup,
+  limits: AudioLimits,
 ) {
   const voiceRefs = new Set<string>();
-  for (const [shotId, lines] of dialogues) {
-    for (const { index, voiceRef } of lines)
-      if (voiceRef !== null && !clips.get(shotId)?.has(index)) voiceRefs.add(voiceRef);
+  for (const lines of dialogues.values()) {
+    for (const { voiceRef } of lines) if (voiceRef !== null) voiceRefs.add(voiceRef);
   }
-  if (!voiceRefs.size) return new Map<string, string>();
+  if (!voiceRefs.size) return new Map<string, never>();
   const candidates = await resolve(ownerId, [...voiceRefs]);
-  const desired = Array.from(candidates).flatMap(([voiceRef, assets]) =>
-    assets.map((assetId, position) => ({ voiceRef, assetId, position })),
+  const desired = Array.from(candidates).flatMap(([voiceRef, candidate]) =>
+    candidate.state === 'ready'
+      ? [{ voiceRef, assetId: candidate.assetId, durationMs: candidate.durationMs }]
+      : [],
   );
-  if (!desired.length) return new Map<string, string>();
-  const { rows } = await client.query<{ voiceRef: string; assetId: string }>(
-    `SELECT DISTINCT ON (d."voiceRef") d."voiceRef",a.id AS "assetId"
-     FROM jsonb_to_recordset($2::jsonb) AS d("voiceRef" uuid,"assetId" uuid,position integer)
+  if (!desired.length) return candidates;
+  const { rows } = await client.query<{ voiceRef: string }>(
+    `SELECT d."voiceRef"
+     FROM jsonb_to_recordset($2::jsonb) AS d("voiceRef" uuid,"assetId" uuid,"durationMs" integer)
      JOIN mio_assets a ON a.owner_id=$1 AND a.id=d."assetId"
      JOIN mio_asset_holders h ON h.owner_id=a.owner_id AND h.asset_id=a.id
        AND h.holder_type='provider_voice' AND h.holder_id=d."voiceRef"::text
-     WHERE a.state='ready' AND a.raw_key IS NOT NULL AND a.content_type ~* '^audio/'
+     WHERE a.state='ready' AND a.raw_key IS NOT NULL AND a.content_type=ANY($3::text[])
+       AND d."durationMs" BETWEEN $4 AND $5
        AND NOT EXISTS (SELECT 1 FROM mio_asset_gc_objects g WHERE g.object_key=a.raw_key
-         AND g.state IN ('pending','deleting','deleted'))
-     ORDER BY d."voiceRef",d.position`,
-    [ownerId, JSON.stringify(desired)],
+         AND g.state IN ('pending','deleting','deleted'))`,
+    [
+      ownerId,
+      JSON.stringify(desired),
+      limits.contentTypes,
+      limits.minDurationMs,
+      limits.maxDurationMs,
+    ],
   );
-  return new Map(rows.map(({ voiceRef, assetId }) => [voiceRef, assetId]));
+  const usable = new Set(rows.map(({ voiceRef }) => voiceRef));
+  for (const { voiceRef } of desired)
+    if (!usable.has(voiceRef)) candidates.set(voiceRef, { state: 'missing_sample' });
+  return candidates;
 }
 
 function frame(assetId: string | null): { assetId: string } {
@@ -76,8 +107,9 @@ function fullReferences(
   subjects: readonly MediaSubject[],
   route: Route,
   dialogues: readonly MediaDialogue[],
-  clips: ReadonlyMap<number, { readonly assetId: string }> | undefined,
-  voices: ReadonlyMap<string, string> | undefined,
+  clips: ShotSpeechClips,
+  voices: VoiceReferences | undefined,
+  limits: AudioLimits | undefined,
 ) {
   const refs: Reference[] = [];
   const sequences = { image: 0, audio: 0, video: 0 };
@@ -110,28 +142,39 @@ function fullReferences(
     }
   }
   const speech = new Map<number, string>();
-  const limits = route.referenceAudioLimits;
-  function addAudio(assetId: string | undefined) {
-    if (assetId === undefined || limits === undefined) return;
-    const existing = slots.get(`asset/${assetId}`);
+  let availableDurationMs = limits?.maxTotalDurationMs ?? Infinity;
+  function canAddAudio() {
+    return (
+      limits !== undefined &&
+      sequences.audio < limits.maxAudios &&
+      refs.length < limits.maxInputs &&
+      (!limits.requiresVisual || sequences.image + sequences.video > 0) &&
+      availableDurationMs >= limits.minDurationMs
+    );
+  }
+  function addAudio(asset: SpeechAsset | undefined) {
+    if (asset === undefined || limits === undefined) return;
+    const existing = slots.get('asset/' + asset.assetId);
     if (existing !== undefined) return existing.media === 'audio' ? existing.label : undefined;
-    if (
-      sequences.audio >= limits.maxAudios ||
-      refs.length >= limits.maxInputs ||
-      (limits.requiresVisual && sequences.image + sequences.video === 0)
-    )
-      return;
-    return add({ assetId, mediaType: 'audio', role: 'reference_audio' }).label;
+    if (!canAddAudio() || asset.durationMs > availableDurationMs) return;
+    availableDurationMs -= asset.durationMs;
+    return add({ assetId: asset.assetId, mediaType: 'audio', role: 'reference_audio' }).label;
   }
 
-  for (const { index } of dialogues) {
-    const label = addAudio(clips?.get(index)?.assetId);
-    if (label !== undefined) speech.set(index, label);
+  const byVoice = new Map<string, string>();
+  for (const { index, voiceRef } of dialogues) {
+    const label = limits && addAudio(videoSpeechClip(clips?.get(index), limits));
+    if (label === undefined) continue;
+    speech.set(index, label);
+    if (voiceRef !== null && !byVoice.has(voiceRef)) byVoice.set(voiceRef, label);
   }
   for (const { index, voiceRef } of dialogues) {
     if (voiceRef === null || speech.has(index)) continue;
-    const label = addAudio(voices?.get(voiceRef));
-    if (label !== undefined) speech.set(index, `${label}音色`);
+    const voice = voices?.get(voiceRef);
+    const label = byVoice.get(voiceRef) ?? addAudio(voice?.state === 'ready' ? voice : undefined);
+    if (label !== undefined) speech.set(index, label + '音色');
+    else if (voice?.state === 'missing_sample' && canAddAudio())
+      throw new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VIDEO_VOICE_SAMPLE_REQUIRED');
   }
   if (refs.length === 0) referencesRequired();
   return { inputs: { references: refs }, meanings, speech };
@@ -200,8 +243,9 @@ function requestForShot(
   style: StyleSnapshot,
   route: Route,
   dialogues: readonly MediaDialogue[],
-  clips: ReadonlyMap<number, { readonly assetId: string }> | undefined,
-  voices: ReadonlyMap<string, string> | undefined,
+  clips: ShotSpeechClips,
+  voices: VoiceReferences | undefined,
+  limits: AudioLimits | undefined,
 ): VideoBusinessCreateRequest {
   const { mode } = input.parameters;
   const selected = shot.subjectIds.flatMap((id) => {
@@ -209,7 +253,9 @@ function requestForShot(
     return subject === undefined ? [] : [subject];
   });
   const full =
-    mode === 'full' ? fullReferences(shot, selected, route, dialogues, clips, voices) : undefined;
+    mode === 'full'
+      ? fullReferences(shot, selected, route, dialogues, clips, voices, limits)
+      : undefined;
   const inputs: SceneInputs = full?.inputs ?? sceneInputs(mode, shot, selected);
   const frameMode = mode === 'first_frame' || mode === 'last_frame' || mode === 'start_end';
   const override =
@@ -241,9 +287,9 @@ function requestForShot(
         shot.soundEffects.length > 0 && `动作声：${shot.soundEffects.map(mentions).join('、')}`,
         shot.bgmMood && `配乐情绪：${mentions(shot.bgmMood)}`,
       ];
-  const providerPrompt = [...motion, ...meanings, mentions(speechPrompt(dialogues, full?.speech))]
-    .filter(Boolean)
-    .join('\n');
+  const words =
+    input.parameters.generateAudio === false ? '' : speechPrompt(dialogues, full?.speech);
+  const providerPrompt = [...motion, ...meanings, mentions(words)].filter(Boolean).join('\n');
   return {
     requestId: createId(),
     modelRef: input.modelRef,
@@ -271,14 +317,15 @@ export async function planShotVideos(
   const subjects = await projectMediaSubjects(client, project);
   const byId = new Map(subjects.map((subject) => [subject.id, subject]));
   const dialogues = shotMediaDialogues(shots, project, subjects);
-  const speech =
-    input.parameters.mode === 'full' && route.referenceAudio
-      ? await latestShotSpeechClips(client, project, dialogues)
+  const limits =
+    input.parameters.mode === 'full' && input.parameters.generateAudio !== false
+      ? route.referenceAudioLimits
       : undefined;
+  const speech = limits && (await latestShotSpeechClips(client, project, dialogues));
   const voices =
-    speech !== undefined && resolveVoiceAssets !== undefined
-      ? await boundVoiceReferences(client, project.ownerId, dialogues, speech, resolveVoiceAssets)
-      : undefined;
+    limits &&
+    resolveVoiceAssets &&
+    (await boundVoiceReferences(client, project.ownerId, dialogues, resolveVoiceAssets, limits));
   const targets: ShotVideoTarget[] = [];
   const results: ShotVideoResult[] = [];
   for (const shot of shots) {
@@ -296,6 +343,7 @@ export async function planShotVideos(
           dialogues.get(shot.id)!,
           speech?.get(shot.id),
           voices,
+          limits,
         ),
       });
       results.push({ ...result, status: 'pending', errorCode: null });

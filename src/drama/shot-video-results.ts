@@ -6,6 +6,9 @@ import { releaseShotVideoInputs, videoOutcome } from './shot-videos.ts';
 import { currentMediaShot } from './storyboard-references.ts';
 import type { StoryboardStore } from './storyboard-store.ts';
 
+/** Progress owned by the task lock and updated only after each write commits. */
+export type ShotVideoTaskProgress = ShotVideoTaskRow & { readonly output: ShotVideoResult[] };
+
 function currentShot(client: PoolClient, task: ShotVideoTaskRow, index: number) {
   const { shotId, revision } = task.input.targets[index]!;
   return currentMediaShot(client, {
@@ -24,11 +27,16 @@ export class ShotVideoResults {
     this.storyboard = storyboard;
   }
 
-  start(session: PoolClient, task: ShotVideoTaskRow, index: number, videos: DramaVideos) {
-    return this.storyboard.db.writeOnSession(session, task.ownerId, async (client) => {
+  async start(
+    session: PoolClient,
+    task: ShotVideoTaskProgress,
+    index: number,
+    videos: DramaVideos,
+  ) {
+    const saved = await this.storyboard.db.writeOnSession(session, task.ownerId, async (client) => {
       const current = task.output[index]!;
       const shot = await currentShot(client, task, index);
-      await this.persist(
+      return this.persist(
         client,
         task,
         index,
@@ -37,34 +45,36 @@ export class ShotVideoResults {
           : { ...current, status: 'processing' },
         videos,
       );
-      return shot !== null;
     });
+    task.output[index] = saved;
+    return saved.status === 'processing';
   }
 
-  save(
+  async save(
     session: PoolClient,
-    task: ShotVideoTaskRow,
+    task: ShotVideoTaskProgress,
     index: number,
     result: ShotVideoResult,
     videos: DramaVideos,
     sourceProduced = false,
   ) {
-    return this.storyboard.db.writeOnSession(session, task.ownerId, async (client) => {
+    const saved = await this.storyboard.db.writeOnSession(session, task.ownerId, async (client) => {
       if (sourceProduced) await currentShot(client, task, index);
-      await this.persist(client, task, index, result, videos);
+      return this.persist(client, task, index, result, videos);
     });
+    task.output[index] = saved;
   }
 
-  finish(
+  async finish(
     session: PoolClient,
-    task: ShotVideoTaskRow,
+    task: ShotVideoTaskProgress,
     index: number,
     result: ShotVideoResult,
     videos: DramaVideos,
     job: VideoJobView,
     publishHistory: boolean,
   ) {
-    return this.storyboard.db.writeOnSession(session, task.ownerId, async (client) => {
+    const saved = await this.storyboard.db.writeOnSession(session, task.ownerId, async (client) => {
       const shot = await currentShot(client, task, index);
       const outputs = job.outputs.flatMap(({ assetId, status, index: outputIndex }) =>
         assetId !== null && status === 'registered' ? [{ assetId, outputIndex }] : [],
@@ -129,7 +139,7 @@ export class ShotVideoResults {
         })),
       ].sort((first, second) => first.outputIndex - second.outputIndex);
       const conflict = shot === null && outputs.length > 0;
-      await this.persist(
+      return this.persist(
         client,
         task,
         index,
@@ -151,6 +161,7 @@ export class ShotVideoResults {
         videos,
       );
     });
+    task.output[index] = saved;
   }
 
   private async persist(
@@ -159,7 +170,7 @@ export class ShotVideoResults {
     index: number,
     result: ShotVideoResult,
     videos: DramaVideos,
-  ) {
+  ): Promise<ShotVideoResult> {
     const target = task.input.targets[index]!;
     if (
       result.status !== 'pending' &&
@@ -175,12 +186,15 @@ export class ShotVideoResults {
     const next = Array.from(task.output);
     next[index] = result;
     const outcome = videoOutcome(next);
-    const running = outcome.status === 'pending' || outcome.status === 'processing';
+    const state =
+      outcome.status === 'pending' || outcome.status === 'processing' ? 'running' : outcome.status;
+    const errorCode = state === 'running' ? null : outcome.errorCode;
     await client.query('UPDATE mio_drama_tasks SET state=$2,output=$3,error_code=$4 WHERE id=$1', [
       task.id,
-      running ? 'running' : outcome.status,
+      state,
       JSON.stringify(next),
-      running ? null : outcome.errorCode,
+      errorCode,
     ]);
+    return result;
   }
 }

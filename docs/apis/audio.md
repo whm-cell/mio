@@ -10,7 +10,7 @@
 
 写入要求精确允许 Origin。带正文的写入使用 application/json，读取正文前完成单次会话鉴权。删除音色使用无正文请求，单次鉴权即放行。GET 若提供 Origin 也须允许。OPTIONS 无需登录但须允许 Origin，返回 204 和实际支持的方法。JSON 上限 160 KiB、期限 10 秒，拒绝额外字段。未知路径 404 NOT_FOUND、错误方法 405 METHOD_NOT_ALLOWED、错误媒体类型 415 JSON_REQUIRED。未登录 401 UNAUTHORIZED，Origin 缺失/不允许分别 403 ORIGIN_REQUIRED/ORIGIN_DENIED，正文/查询错误 400 BODY_INVALID/QUERY_INVALID。正文读取错误沿[请求原语](index.md#运行时公共能力)。
 
-voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是不同引用。来源是 system、voice_cloning、voice_generation。 声音列表和详情提供可空的 registrationModelRef。受控登记绑定某一型号时，客户端可用它与所选 TTS modelRef 筛选。资源归属不绑定 Key 指纹。轮换保留引用、收藏和历史元数据，当前可用性另行判断。列表、详情及收藏响应的 generationAvailable 同时要求音色当前可用、具有 TTS 路由资格且当前服务已装配配音任务。仅启用 providers 时，音色仍可查，generationAvailable 为 false。previewAssetId 仅引用已验证试听。未知语言、口音、性别、年龄为 null，标签取自本地元数据。
+voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是不同引用。来源是 system、voice_cloning、voice_generation。 声音列表和详情提供可空的 registrationModelRef。受控登记绑定某一型号时，客户端可用它与所选 TTS modelRef 筛选。资源归属不绑定 Key 指纹。轮换保留引用、收藏和历史元数据，当前可用性另行判断。列表、详情及收藏响应的 generationAvailable 同时要求音色当前可用、具有 TTS 路由资格且当前服务已装配配音任务。仅启用 providers 时，音色仍可查，generationAvailable 为 false。previewAssetId 仅引用已验证试听。 供漫剧视频使用的 2–5 秒短音色样本由服务端持有，独立样本按内部衍生资产登记且不计入个人存储配额。未知语言、口音、性别、年龄为 null，标签取自本地元数据。
 
 ## GET /api/v1/audio/models
 
@@ -82,7 +82,7 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 
 错误：共同错误。系统音色、他人音色、不存在或已删除的引用返回 404 VOICE_NOT_FOUND。意外正文返回 400 BODY_INVALID。
 
-副作用：删除与克隆结算在同一音色行上排序，后续本地刷新继续排除该音色。音色的样本和试听持有由 outbox 释放，已经生成的配音、试听作品及其独立历史继续可见。
+副作用：删除与克隆结算在同一音色行上排序，后续本地刷新继续排除该音色。音色的克隆原样本、试听和短音色样本持有由 outbox 释放，已经生成的配音、试听作品及其独立历史继续可见。
 
 ## POST /api/v1/audio/jobs
 
@@ -106,7 +106,7 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 
 脚本标识及试听版本随任务落库供审计。当前 OneLink 复刻网关的 ASR 文本校验尚无实证，复刻提交使用音频样本和服务端固定试听文案。
 
-成功：返回统一任务，新建 202、相同输入复用 200。准入时分配稳定 voiceRef，音色立即以 pending 可查。供应商专用 multipart 只提交一次。供应商确认成功后保留确定音色 ID。试听验证、COS 和 Asset／音色／记录发布后进入 ready，稳定 voiceRef 可用于后续 TTS。供应商确认而试听缺失时，保留 upstreamConfirmed 和错误，任务及音色进入 failed。
+成功：返回统一任务，新建 202、相同输入复用 200。准入时分配稳定 voiceRef，音色立即以 pending 可查。供应商专用 multipart 只提交一次。供应商确认成功后保留确定音色 ID。试听验证、短音色样本和 Asset／音色／记录发布后进入 ready，稳定 voiceRef 可用于后续 TTS。供应商确认而试听缺失或实测短于 2 秒时，保留 upstreamConfirmed 和错误，任务及音色进入 failed。
 
 错误：共同错误。未授权为 400 AUDIO_SAMPLE_AUTHORIZATION_REQUIRED。版本、标签、备注错误分别为 400 AUDIO_CLONE_SCRIPT_INVALID、AUDIO_CLONE_TAGS_INVALID、AUDIO_CLONE_NOTES_INVALID。样本体积、格式或时长无效返回 400，样本变化为 409 AUDIO_SAMPLE_CHANGED，供应商确认后缺少试听为 409 AUDIO_AUDITION_MISSING。上游被拒为 AUDIO_UPSTREAM_REJECTED，提交结果未知为 AUDIO_SUBMIT_UNKNOWN。样本持有准入确认时已不可访问（含对象键已被 GC 认领）返回 404 ASSET_NOT_FOUND，而非暂时性存储错误。
 
@@ -177,6 +177,8 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 副作用：只读持久记录。本人通过 [Asset GET](assets.md#get-apiv1assetsid) 取得同一资产的五分钟 playbackUrl 及 downloadUrl。地址到期后按 assetId 重新获取。
 
 ### 执行和恢复
+
+克隆短音色样本由媒体 Worker 复用已下载的试听派生。实测 2–5 秒且编解码器为 MP3 的试听可直接双用，其他合规试听转为目标约 4 秒的私有 MP3。恢复使用已物化检查点和固定资产身份。派生写入从下发起两分钟内开始，注销沿既有五分钟窗口等待后回收该固定键。取消或失败后有序释放已登记锚点的临时持有，并将确认仅作预约的孤立键交给精确键回收。
 
 供应商截止 180 秒，处理租期 30 分钟。输出最多 100 MiB，实测最多 3600 秒。 上传样本随签发响应发送 private ACL 头。新成品和试听显式写入 private ACL。恢复时仅对任务生成的固定对象键，以及归属、内容、大小和 ETag 均匹配的同一文件补齐私有权限。成功发布后清除 PG 内的输出字节或临时地址。检查点短暂失败时可重试本地保存，提交意图始终对应一次供应商 POST。submitted 过期转 unknown，queued 和 materializing 可以收回过期租期并按原身份继续。关闭时等待准入、调度和执行收束，再关闭媒体与数据库连接。
 

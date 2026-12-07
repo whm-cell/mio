@@ -2,6 +2,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import sharp from 'sharp';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { AssetStore } from '../../src/assets/store.ts';
+import {
+  SEEDANCE_ARK_V25_MODEL_ID,
+  VIDEO_USER_QUOTA,
+} from '../../src/generations/video/contracts.ts';
 import { KLING_OMNI_MODEL } from '../../src/generations/video/driver-capabilities.ts';
 import type { ShotVideoTaskRow } from '../../src/drama/shot-video-contracts.ts';
 import { syncShotAudio } from '../../src/drama/shot-media.ts';
@@ -75,7 +79,7 @@ function shotFields(shotNumber: number, fields: Partial<ShotFields> = {}): ShotF
   };
 }
 
-async function existingSpeech(ownerId: string, label: string) {
+async function existingSpeech(ownerId: string, label: string, contentType = 'audio/wav') {
   const assetId = randomUUID();
   const key = `mio/raw/${assetId}/${randomUUID()}`;
   const bytes = Buffer.concat([Buffer.from('RIFF\x20\x00\x00\x00WAVE'), Buffer.from(label)]);
@@ -89,8 +93,34 @@ async function existingSpeech(ownerId: string, label: string) {
     key,
     etag,
     sizeBytes: bytes.length,
-    contentType: 'audio/wav',
+    contentType,
     filename: `${label}.wav`,
+  });
+  return assetId;
+}
+
+async function measuredSpeech(ownerId: string, label: string, durationMs: number) {
+  const assetId = await existingSpeech(ownerId, label);
+  await new AssetStore(f.pool).applyAudioAssetEvent(randomUUID(), {
+    ownerId,
+    holders: [],
+    history: {
+      ownerId,
+      assetId,
+      producerKind: 'audio',
+      businessTaskId: randomUUID(),
+      outputIndex: 0,
+      mediaType: 'audio',
+      completedAt: new Date().toISOString(),
+      outputKind: 'generation',
+      displayPrompt: null,
+      transcript: null,
+      sourceLabel: label,
+      sourceSnapshot: {},
+      width: null,
+      height: null,
+      durationSeconds: durationMs / 1000,
+    },
   });
   return assetId;
 }
@@ -105,21 +135,33 @@ async function status(v: Native, task: PublicTask) {
   return response.json() as Promise<PublicTask>;
 }
 
-it('uses only held owner voice samples in a full video and respects the selected audio limit', async () => {
+async function orderNativeWork(ids: readonly string[]) {
+  await f.pool.query(
+    `UPDATE mio_video_jobs j SET created_at=now()-interval '1 minute'+p.position*interval '1 second'
+     FROM unnest($1::uuid[]) WITH ORDINALITY p(id,position) WHERE j.id=p.id`,
+    [ids],
+  );
+}
+
+async function checkHeldOwnerVoiceSamples(manualDurationMs: number | null) {
   const v = await nativeShotVideoFixture(f, { integrated: true });
   try {
     const ownerId = v.actor.userId;
     const [cloneVoice, previewVoice, overflowVoice, foreignVoice] = await Promise.all(
       Array.from({ length: 4 }, () => v.voice()),
     );
-    const [manual, cloneSource, clonePreview, preview, overflow, foreign] = await Promise.all([
-      existingSpeech(ownerId, 'manual'),
-      existingSpeech(ownerId, 'clone original sample'),
-      existingSpeech(ownerId, 'clone audition'),
-      existingSpeech(ownerId, 'system audition'),
-      existingSpeech(ownerId, 'voice beyond route cap'),
-      existingSpeech(f.other.userId, 'other owner'),
-    ]);
+    const [manual, cloneSource, clonePreview, cloneAnchor, preview, overflow, foreign] =
+      await Promise.all([
+        manualDurationMs === null
+          ? existingSpeech(ownerId, 'unmeasured audio')
+          : measuredSpeech(ownerId, 'manual', manualDurationMs),
+        existingSpeech(ownerId, 'clone original sample'),
+        existingSpeech(ownerId, 'clone audition'),
+        existingSpeech(ownerId, 'clone short anchor'),
+        existingSpeech(ownerId, 'system audition'),
+        existingSpeech(ownerId, 'voice beyond route cap'),
+        existingSpeech(f.other.userId, 'other owner'),
+      ]);
     const cloneId = randomUUID();
     await f.pool.query(
       `INSERT INTO mio_audio_jobs(id,owner_id,request_id,digest,kind,status,input,admission,output_asset_id,output_key)
@@ -137,13 +179,16 @@ it('uses only held owner voice samples in a full video and respects the selected
       cloneId,
     ]);
     await f.pool.query(
-      `UPDATE mio_provider_voices v SET preview_asset_id=a.asset
-       FROM unnest($1::uuid[],$2::uuid[]) AS a(voice,asset) WHERE v.id=a.voice`,
+      `UPDATE mio_provider_voices v SET preview_asset_id=a.preview,video_reference_asset_id=a.anchor,
+        video_reference_duration_ms=CASE WHEN a.anchor IS NOT NULL THEN 4000 END
+       FROM unnest($1::uuid[],$2::uuid[],$3::uuid[]) AS a(voice,preview,anchor) WHERE v.id=a.voice`,
       [
         [cloneVoice, previewVoice, overflowVoice, foreignVoice],
         [clonePreview, preview, overflow, foreign],
+        [cloneAnchor, preview, null, foreign],
       ],
     );
+    await f.pool.query('UPDATE mio_provider_voices SET present=false WHERE id=$1', [foreignVoice]);
     const assets = new AssetStore(f.pool);
     await assets.applyAudioAssetEvent(randomUUID(), {
       ownerId,
@@ -151,7 +196,7 @@ it('uses only held owner voice samples in a full video and respects the selected
         {
           holderType: 'provider_voice',
           holderId: cloneVoice!,
-          assetIds: [cloneSource, clonePreview],
+          assetIds: [cloneSource, clonePreview, cloneAnchor],
         },
         { holderType: 'provider_voice', holderId: previewVoice!, assetIds: [preview] },
         { holderType: 'provider_voice', holderId: overflowVoice!, assetIds: [overflow] },
@@ -200,7 +245,7 @@ it('uses only held owner voice samples in a full video and respects the selected
         modelRef: v.modelRef,
         baseRevision: shot.revision,
         expectedCapabilitiesVersion: v.capabilitiesVersion,
-        parameters: { mode: 'full', durationSeconds: 4, generateAudio: false },
+        parameters: { mode: 'full', durationSeconds: 4, generateAudio: true },
       },
       v.owner.cookie,
     );
@@ -213,17 +258,19 @@ it('uses only held owner voice samples in a full video and respects the selected
       },
       { timeout: 8000 },
     );
-    const content = v.submissions[0]!.content as {
-      type: string;
-      text?: string;
-      audio_url?: { url: string };
-    }[];
-    expect(
-      content.filter(({ type }) => type === 'audio_url').map(({ audio_url }) => audio_url!.url),
-    ).toEqual([
-      expect.stringContaining(manual),
-      expect.stringContaining(cloneSource),
-      expect.stringContaining(preview),
+    const content = v.submissions[0]!.content as { text?: string }[];
+    expect(content).toEqual([
+      expect.objectContaining({ type: 'text' }),
+      expect.objectContaining({
+        type: 'image_url',
+        image_url: { url: expect.stringContaining(visual) },
+      }),
+      ...[manual, cloneAnchor, preview].map((assetId) =>
+        expect.objectContaining({
+          type: 'audio_url',
+          audio_url: { url: expect.stringContaining(assetId) },
+        }),
+      ),
     ]);
     expect(content[0]?.text).toContain('阿青（参考音频2音色，语速1.3x）：我找到了。');
     expect(content[0]?.text).toContain('旁白（参考音频3音色）：房间安静下来。');
@@ -232,6 +279,7 @@ it('uses only held owner voice samples in a full video and respects the selected
     expect(content[0]?.text).toContain('路人：等等。');
     expect(content[0]?.text).toContain('音色素材仅参考声音特征');
     expect(JSON.stringify(content)).not.toContain(clonePreview);
+    expect(JSON.stringify(content)).not.toContain(cloneSource);
     expect(
       await f.pool.query(
         'SELECT count(*)::int AS count FROM mio_audio_jobs WHERE owner_id=$1 AND kind=$2',
@@ -241,7 +289,12 @@ it('uses only held owner voice samples in a full video and respects the selected
   } finally {
     await v.close();
   }
-});
+}
+
+it.each([3000, 14_000, null])(
+  'uses held owner voice samples within the audio limit with manual duration %s',
+  checkHeldOwnerVoiceSamples,
+);
 
 it('freezes frame prompt unset or explicitly empty and keeps manual image and video overrides independent', async () => {
   const v = await nativeShotVideoFixture(f);
@@ -428,7 +481,7 @@ it('freezes suitable references, verifies certified material before admission an
       await Promise.all([
         f.uploadOriginal('draft.png', 'image/png', png, v.owner),
         f.uploadOriginal('prop.png', 'image/png', png, v.owner),
-        existingSpeech(userId, 'manual reference'),
+        measuredSpeech(userId, 'manual reference', 3000),
         existingSpeech(userId, 'current line'),
         existingSpeech(userId, 'wrong voice'),
         existingSpeech(userId, 'wrong text'),
@@ -496,8 +549,8 @@ it('freezes suitable references, verifies certified material before admission an
     const roleId = shot.dialogues[0]!.subjectId!;
     await f.dramaStore.storyboards.db.write(userId, async (client) => {
       await client.query(
-        `INSERT INTO mio_drama_shot_audio_clips(owner_id,project_id,shot_id,asset_id,dialogue_index,voice_ref,transcript,speed,dialogue_speed)
-         SELECT $1,$2,$3,asset_id,line_number,voice_ref,transcript,speed,dialogue_speed
+        `INSERT INTO mio_drama_shot_audio_clips(owner_id,project_id,shot_id,asset_id,dialogue_index,voice_ref,transcript,speed,dialogue_speed,duration_ms)
+         SELECT $1,$2,$3,asset_id,line_number,voice_ref,transcript,speed,dialogue_speed,3000
          FROM unnest($4::uuid[],$5::uuid[],$6::text[],$7::int[],$8::float8[],$9::float8[])
          d(asset_id,voice_ref,transcript,line_number,speed,dialogue_speed)`,
         [
@@ -519,7 +572,7 @@ it('freezes suitable references, verifies certified material before admission an
       baseRevision: shot.revision,
       modelRef: v.modelRef,
       expectedCapabilitiesVersion: v.capabilitiesVersion,
-      parameters: { mode: 'full', durationSeconds: 4, generateAudio: false },
+      parameters: { mode: 'full', durationSeconds: 4, generateAudio: true },
     };
     const submit = () => f.api(shotPath(shot.id) + '/video-generations', request, v.owner.cookie);
     v.materialState.status = 'Failed';
@@ -574,7 +627,7 @@ it('freezes suitable references, verifies certified material before admission an
     });
     expect(v.submissions).toHaveLength(1);
     expect(v.submissions[0]).toMatchObject({
-      generate_audio: false,
+      generate_audio: true,
       content: [
         { type: 'text', text: expect.stringContaining(line) },
         {
@@ -675,6 +728,176 @@ it('freezes suitable references, verifies certified material before admission an
   }
 });
 
+it.each([5, 6])(
+  'fills the five native slots across %i single-shot tasks and settles their own candidates',
+  async (count) => {
+    const v = await nativeShotVideoFixture(f);
+    try {
+      const { shots } = await scene(v, async () =>
+        Array.from({ length: count }, (_, index) => shotFields(index + 1)),
+      );
+      const tasks: PublicTask[] = [];
+      for (const shot of shots) {
+        const response = await f.api(
+          shotPath(shot.id) + '/video-generations',
+          {
+            requestId: randomUUID(),
+            baseRevision: shot.revision,
+            modelRef: v.modelRef,
+            expectedCapabilitiesVersion: v.capabilitiesVersion,
+            parameters: { mode: 'text_to_video' },
+          },
+          v.owner.cookie,
+        );
+        expect(response.status, await response.clone().text()).toBe(202);
+        tasks.push((await response.json()) as PublicTask);
+      }
+      const create = vi.spyOn(v.native, 'createForBusiness');
+      const queued = tasks[5];
+      const queuedVersion = async () =>
+        (
+          await f.pool.query('SELECT xmin::text AS version FROM mio_drama_tasks WHERE id=$1', [
+            queued!.id,
+          ])
+        ).rows[0];
+      const originalVersion = queued && (await queuedVersion());
+      await v.runner.round();
+      expect(create).toHaveBeenCalledTimes(5);
+      const active = await Promise.all(tasks.slice(0, 5).map((task) => status(v, task)));
+      for (const [index, task] of active.entries()) {
+        expect(task.output).toMatchObject([
+          {
+            shotId: shots[index]!.id,
+            status: 'processing',
+            errorCode: null,
+            jobId: expect.any(String),
+          },
+        ]);
+        expect((await v.native.get(v.actor, task.output[0]!.jobId!)).state).toBe('accepted');
+      }
+      if (queued) {
+        await v.runner.round();
+        await v.runner.round();
+        expect(create).toHaveBeenCalledTimes(5);
+        expect(await queuedVersion()).toEqual(originalVersion);
+        expect(await status(v, queued)).toMatchObject({
+          state: 'pending',
+          output: [{ status: 'pending', jobId: null, errorCode: null }],
+        });
+      }
+
+      const jobIds = active.map(({ output }) => output[0]!.jobId!);
+      await orderNativeWork(jobIds);
+      for (const jobId of jobIds) {
+        await v.advanceNative();
+        // Leave every submitted provider job waiting while the executor claims the next admission.
+        await f.pool.query('UPDATE mio_video_jobs SET created_at=now() WHERE id=$1', [jobId]);
+      }
+      expect(v.submissions).toHaveLength(5);
+      for (const jobId of jobIds) {
+        expect(await v.native.get(v.actor, jobId)).toMatchObject({
+          state: 'submitted',
+          stage: 'waiting',
+        });
+      }
+
+      await orderNativeWork(jobIds.toReversed());
+      await v.advanceNative();
+      await v.runner.round();
+      expect(await status(v, active[4]!)).toMatchObject({
+        state: 'succeeded',
+        output: [{ shotId: shots[4]!.id, candidateIds: [expect.any(String)] }],
+      });
+      for (const task of active.slice(0, 4)) {
+        expect(await status(v, task)).toMatchObject({
+          state: 'running',
+          output: [{ status: 'processing', candidateIds: [] }],
+        });
+      }
+      if (queued) {
+        expect(create).toHaveBeenCalledTimes(6);
+        expect(await status(v, queued)).toMatchObject({
+          state: 'running',
+          output: [{ status: 'processing', jobId: expect.any(String), errorCode: null }],
+        });
+      }
+
+      for (let index = 0; index < (queued ? 6 : 4); index++) await v.advanceNative();
+      await v.runner.round();
+      expect(v.submissions).toHaveLength(count);
+      for (const [index, task] of tasks.entries()) {
+        const shotId = shots[index]!.id;
+        const finished = await status(v, task);
+        expect(finished).toMatchObject({
+          state: 'succeeded',
+          output: [
+            { shotId, status: 'succeeded', errorCode: null, candidateIds: [expect.any(String)] },
+          ],
+        });
+        const result = finished.output[0]!;
+        const job = await v.native.get(v.actor, result.jobId!);
+        const { rows } = await f.pool.query(
+          'SELECT id,asset_id FROM mio_drama_shot_candidates WHERE shot_id=$1',
+          [shotId],
+        );
+        expect(rows).toEqual([{ id: result.candidateIds[0], asset_id: job.outputs[0]!.assetId }]);
+      }
+    } finally {
+      await v.close();
+    }
+  },
+);
+
+it('bounds attempts on an archived episode and settles the remaining conflicts next round', async () => {
+  const v = await nativeShotVideoFixture(f);
+  try {
+    const { p, episode, set, shots } = await scene(v, async () =>
+      Array.from({ length: VIDEO_USER_QUOTA + 2 }, (_, index) => shotFields(index + 1)),
+    );
+    const response = await f.api(
+      episodePath(episode.id) + '/video-generations',
+      {
+        requestId: randomUUID(),
+        baseRevision: set.revision,
+        modelRef: v.modelRef,
+        expectedCapabilitiesVersion: v.capabilitiesVersion,
+        parameters: { mode: 'text_to_video' },
+      },
+      v.owner.cookie,
+    );
+    expect(response.status, await response.clone().text()).toBe(202);
+    const admitted = (await response.json()) as PublicTask;
+    const removed = await f.api(
+      `/api/v1/drama-projects/${p.id}`,
+      { baseRevision: p.revision },
+      v.owner.cookie,
+      'DELETE',
+    );
+    expect(removed.status, await removed.clone().text()).toBe(200);
+    const create = vi.spyOn(v.native, 'createForBusiness');
+    const conflict = { status: 'conflicted', jobId: null, errorCode: 'REVISION_CONFLICT' };
+    await v.runner.round();
+    expect(await status(v, admitted)).toMatchObject({
+      state: 'running',
+      output: shots.map(({ id: shotId }, index) => ({
+        shotId,
+        ...(index < VIDEO_USER_QUOTA
+          ? conflict
+          : { status: 'pending', jobId: null, errorCode: null }),
+      })),
+    });
+
+    await v.runner.round();
+    expect(await status(v, admitted)).toMatchObject({
+      state: 'conflicted',
+      output: shots.map(({ id: shotId }) => ({ shotId, ...conflict })),
+    });
+    expect(create).not.toHaveBeenCalled();
+  } finally {
+    await v.close();
+  }
+});
+
 it('skips video finals, retains partial batch results and never re-submits an unknown native request', async () => {
   const v = await nativeShotVideoFixture(f);
   try {
@@ -715,13 +938,35 @@ it('skips video finals, retains partial batch results and never re-submits an un
     const admitted = await f.api(route, request, v.owner.cookie);
     expect(admitted.status, await admitted.clone().text()).toBe(202);
     const task = (await admitted.json()) as PublicTask;
+    await v.runner.round();
+    const dispatched = await status(v, task);
+    expect(dispatched.output).toMatchObject(
+      shots
+        .slice(1)
+        .map(({ id: shotId }) => ({ shotId, status: 'processing', jobId: expect.any(String) })),
+    );
+    // Match the executor's creation order to the scripted transport replies.
+    await orderNativeWork(dispatched.output.map(({ jobId }) => jobId!));
     v.responses.push('succeeded', 'failed', 'unknown');
-    let final = task;
-    await vi.waitFor(async () => {
-      await v.advance();
-      final = await status(v, task);
-      expect(final.state).toBe('unknown');
+    await v.advanceNative();
+    // Let the next two jobs settle while the first result is still being queried.
+    await f.pool.query('UPDATE mio_video_jobs SET created_at=now() WHERE id=$1', [
+      dispatched.output[0]!.jobId,
+    ]);
+    for (let index = 0; index < 3; index++) await v.advanceNative();
+    await v.runner.round();
+    expect(await status(v, task)).toMatchObject({
+      state: 'running',
+      output: [
+        { status: 'processing', candidateIds: [] },
+        { status: 'failed', errorCode: 'VIDEO_UPSTREAM_FAILED' },
+        { status: 'unknown', errorCode: 'VIDEO_SUBMISSION_UNKNOWN' },
+      ],
     });
+    await v.advanceNative();
+    await v.runner.round();
+    const final = await status(v, task);
+    expect(final.state).toBe('unknown');
     expect(final.output).toMatchObject([
       { shotId: shots[1]!.id, status: 'succeeded', candidateIds: [expect.any(String)] },
       { shotId: shots[2]!.id, status: 'failed', errorCode: 'VIDEO_UPSTREAM_FAILED' },
@@ -928,4 +1173,213 @@ it.each([
     }
   },
   30_000,
+);
+
+it('rejects a missing own sample for a sound-enabled shot, accepts mute, and isolates the failure in an episode', async () => {
+  const v = await nativeShotVideoFixture(f, { integrated: true });
+  try {
+    const voice = await v.voice();
+    const foreign = await existingSpeech(f.other.userId, 'not the actor sample');
+    await f.pool.query(
+      'UPDATE mio_provider_voices SET video_reference_asset_id=$2,video_reference_duration_ms=3000 WHERE id=$1',
+      [voice, foreign],
+    );
+    const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'pink' } })
+      .png()
+      .toBuffer();
+    const visual = await f.uploadOriginal('visual.png', 'image/png', png, v.owner);
+    const creationForm = {
+      ...emptyCreationForm,
+      references: [{ assetId: visual, mediaType: 'image' as const }],
+    };
+    const { shots, episode } = await scene(v, async () => [
+      shotFields(1, {
+        creationForm,
+        dialogues: [{ speaker: '甲', text: '这句不能在静音提示出现', voiceRef: voice }],
+      }),
+      shotFields(2, { creationForm }),
+    ]);
+    const [first] = shots;
+    const request = {
+      modelRef: v.modelRef,
+      expectedCapabilitiesVersion: v.capabilitiesVersion,
+      baseRevision: first!.revision,
+      parameters: { mode: 'full', generateAudio: true, durationSeconds: 4 },
+    };
+    const rejected = await f.api(
+      shotPath(first!.id) + '/video-generations',
+      { ...request, requestId: randomUUID() },
+      v.owner.cookie,
+    );
+    expect(rejected.status).toBe(409);
+    expect(await rejected.json()).toMatchObject({
+      error: { code: 'SHOT_VIDEO_VOICE_SAMPLE_REQUIRED' },
+    });
+    expect(v.submissions).toHaveLength(0);
+    const muted = await f.api(
+      shotPath(first!.id) + '/video-generations',
+      {
+        ...request,
+        requestId: randomUUID(),
+        parameters: { ...request.parameters, generateAudio: false },
+      },
+      v.owner.cookie,
+    );
+    expect(muted.status, await muted.clone().text()).toBe(202);
+    const mutedTask = (await muted.json()) as PublicTask;
+    await vi.waitFor(
+      async () => {
+        await v.advance();
+        expect((await status(v, mutedTask)).state).toBe('succeeded');
+      },
+      { timeout: 8000 },
+    );
+    expect(v.submissions[0]).toMatchObject({
+      generate_audio: false,
+      content: [
+        expect.objectContaining({ type: 'text' }),
+        expect.objectContaining({ type: 'image_url' }),
+      ],
+    });
+    const serialized = JSON.stringify(v.submissions[0]!.content);
+    expect(serialized).not.toMatch(/台词与旁白|配音要求|这句不能在静音提示出现|reference_audio/);
+    const bulk = await f.api(
+      episodePath(episode.id) + '/video-generations',
+      {
+        ...request,
+        requestId: randomUUID(),
+        baseRevision: (await f.dramaStore.storyboards.current(f.pool, episode.id))!.revision,
+      },
+      v.owner.cookie,
+    );
+    expect(bulk.status, await bulk.clone().text()).toBe(202);
+    const bulkTask = (await bulk.json()) as PublicTask;
+    await vi.waitFor(
+      async () => {
+        await v.advance();
+        expect((await status(v, bulkTask)).output).toEqual([
+          expect.objectContaining({
+            shotId: first!.id,
+            status: 'failed',
+            errorCode: 'SHOT_VIDEO_VOICE_SAMPLE_REQUIRED',
+          }),
+          expect.objectContaining({ shotId: shots[1]!.id, status: 'succeeded' }),
+        ]);
+      },
+      { timeout: 8000 },
+    );
+    expect(v.submissions).toHaveLength(2);
+  } finally {
+    await v.close();
+  }
+});
+
+it.each([
+  { modelId: undefined, expectedClipCount: 1 },
+  { modelId: SEEDANCE_ARK_V25_MODEL_ID, expectedClipCount: 2 },
+])(
+  'uses same-video voice reuse after invalid or budget-excluded clips for $modelId',
+  async ({ modelId, expectedClipCount }) => {
+    const v = await nativeShotVideoFixture(f, {
+      integrated: true,
+      ...(modelId ? { modelId } : {}),
+    });
+    try {
+      const owner = v.actor.userId;
+      const voice = await v.voice();
+      const [valid, tooShort, flac, second] = await Promise.all([
+        existingSpeech(owner, 'current line'),
+        existingSpeech(owner, 'short line'),
+        existingSpeech(owner, 'wrong media type', 'audio/flac'),
+        existingSpeech(owner, 'another current line'),
+      ]);
+      const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'pink' } })
+        .png()
+        .toBuffer();
+      const visual = await f.uploadOriginal('scene.png', 'image/png', png, v.owner);
+      const dialogue = ['第一句', '太短的句子', '不适用格式', '最后一句'].map((text) => ({
+        speaker: '甲',
+        voiceRef: voice,
+        text,
+      }));
+      const { shots } = await scene(v, async () => [
+        shotFields(1, {
+          dialogues: dialogue,
+          creationForm: {
+            ...emptyCreationForm,
+            references: [{ assetId: visual, mediaType: 'image' }],
+          },
+        }),
+      ]);
+      const [shot] = shots;
+      await f.dramaStore.storyboards.db.write(owner, async (client) => {
+        await client.query(
+          `INSERT INTO mio_drama_shot_audio_clips(owner_id,project_id,shot_id,asset_id,dialogue_index,voice_ref,transcript,duration_ms)
+         SELECT $1,$2,$3,clip,idx::integer-1,$4,text,duration
+         FROM unnest($5::uuid[],$6::text[],$7::int[]) WITH ORDINALITY AS d(clip,text,duration,idx)`,
+          [
+            owner,
+            shot!.projectId,
+            shot!.id,
+            voice,
+            [valid, tooShort, flac, second],
+            dialogue.map((d) => d.text),
+            [12_000, 1999, 4000, 7000],
+          ],
+        );
+        await client.query(
+          `INSERT INTO mio_drama_shot_audio_clips(id,owner_id,project_id,shot_id,asset_id,dialogue_index,voice_ref,transcript,duration_ms)
+           VALUES('ffffffff-ffff-4fff-bfff-ffffffffffff',$1,$2,$3,$4,1,$5,$6,1999)`,
+          [owner, shot!.projectId, shot!.id, tooShort, voice, dialogue[1]!.text],
+        );
+        await client.query(
+          `INSERT INTO mio_drama_shot_audio_clips(id,owner_id,project_id,shot_id,asset_id,dialogue_index,voice_ref,transcript,duration_ms)
+           VALUES('00000000-0000-4000-8000-000000000000',$1,$2,$3,$4,1,$5,$6,3000)`,
+          [owner, shot!.projectId, shot!.id, second, voice, dialogue[1]!.text],
+        );
+        await syncShotAudio(client, owner, shot!);
+      });
+      const response = await f.api(
+        shotPath(shot!.id) + '/video-generations',
+        {
+          requestId: randomUUID(),
+          modelRef: v.modelRef,
+          expectedCapabilitiesVersion: v.capabilitiesVersion,
+          baseRevision: shot!.revision,
+          parameters: { mode: 'full', generateAudio: true, durationSeconds: 4 },
+        },
+        v.owner.cookie,
+      );
+      expect(response.status, await response.clone().text()).toBe(202);
+      const task = (await response.json()) as PublicTask;
+      await vi.waitFor(
+        async () => {
+          await v.advance();
+          expect((await status(v, task)).state).toBe('succeeded');
+        },
+        { timeout: 8000 },
+      );
+      const content = v.submissions[0]!.content as {
+        type: string;
+        text?: string;
+        audio_url?: { url: string };
+      }[];
+      const audio = content
+        .filter(({ type }) => type === 'audio_url')
+        .map(({ audio_url }) => audio_url!.url);
+      expect(audio).toEqual(
+        expectedClipCount === 1
+          ? [expect.stringContaining(valid)]
+          : [expect.stringContaining(valid), expect.stringContaining(second)],
+      );
+      expect(content[0]!.text).toContain('甲（参考音频1）：第一句');
+      expect(content[0]!.text).toContain('甲（参考音频1音色）：太短的句子');
+      expect(content[0]!.text).toContain('甲（参考音频1音色）：不适用格式');
+      expect(content[0]!.text).toContain(
+        expectedClipCount === 1 ? '甲（参考音频1音色）：最后一句' : '甲（参考音频2）：最后一句',
+      );
+    } finally {
+      await v.close();
+    }
+  },
 );

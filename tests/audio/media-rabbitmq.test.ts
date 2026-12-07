@@ -78,7 +78,20 @@ it('routes out-of-order results to independent stream cursors', async () => {
       const secondWorker = await Broker.connect(workerBrokerUrl, userB, userA);
       const bothArrived = Promise.withResolvers<void>();
       const published = Promise.withResolvers<void>();
-      const first = input();
+      const referenceId = randomUUID();
+      const reference = {
+        assetId: referenceId,
+        durationMs: 4000,
+        sizeBytes: 64000,
+        sha256: 'b'.repeat(64),
+        etag: '"reference"',
+      };
+      const first = {
+        ...input(),
+        purpose: 'output' as const,
+        videoReferenceAssetId: referenceId,
+        videoReferenceExpiresAt: Date.now() + 120_000,
+      };
       const second = input();
       const seen = new Set<string>();
       const workerFailure = Promise.withResolvers<never>();
@@ -93,7 +106,13 @@ it('routes out-of-order results to independent stream cursors', async () => {
             await bothArrived.promise;
             if (command.jobId === first.jobId) {
               await published.promise;
-              await worker.publishAudio(result(command, 11_000));
+              expect(command.input.videoReferenceAssetId).toBe(referenceId);
+              const completed = result(command, 11_000);
+              if (completed.state !== 'succeeded') throw new Error('EXPECTED_AUDIO_INSPECTION');
+              await worker.publishAudio({
+                ...completed,
+                inspection: { ...completed.inspection, videoReference: reference },
+              });
             } else {
               // A different command ID with the same inspection/job must not settle the waiter.
               await worker.publishAudio({ ...result(command, 12_001), commandId: randomUUID() });
@@ -118,7 +137,7 @@ it('routes out-of-order results to independent stream cursors', async () => {
             workerFailure.promise,
           ]),
         ).resolves.toEqual([
-          expect.objectContaining({ durationMs: 11_000 }),
+          expect.objectContaining({ durationMs: 11_000, videoReference: reference }),
           expect.objectContaining({ durationMs: 12_000 }),
         ]);
         expect(seen).toEqual(new Set([first.jobId, second.jobId]));

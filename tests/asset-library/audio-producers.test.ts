@@ -139,6 +139,7 @@ async function job(kind: 'tts' | 'clone' = 'tts', owner = randomUUID()) {
     output_asset_id: output,
     output_key: `mio/raw/${output}/${randomUUID()}`,
     lease_id: lease,
+    inspection: null,
   };
   return { row, sample: sample!, output, owner, providerId };
 }

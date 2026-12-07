@@ -547,13 +547,20 @@ export interface SubjectDiscoveryInput {
   readonly discovery: ReturnType<typeof prepareSubjectDiscovery>;
 }
 
+export interface SubjectDiscoveryContribution {
+  readonly subject: ExtractedSubject;
+  readonly mention?: {
+    readonly type: 'matched' | 'added';
+    readonly spelling: string;
+  };
+}
+
 function parseSubjectDiscovery(
   root: Record<string, unknown>,
   { episodeId, text, offset = 0, discovery }: SubjectDiscoveryInput,
   report: ReportIssue,
-): readonly ExtractedSubject[] {
-  const output: ExtractedSubject[] = [];
-  const matchedMentions = new Set<string>();
+): readonly SubjectDiscoveryContribution[] {
+  const output: SubjectDiscoveryContribution[] = [];
   const { targets, names } = discovery;
   const end = offset + text.length;
   for (const [index, item] of stageRows(root, 'matched').entries()) {
@@ -578,8 +585,10 @@ function parseSubjectDiscovery(
       );
       continue;
     }
-    matchedMentions.add(subjectIdentityKey(target.kind, foldSubjectText(mention)));
-    output.push(subjectAppearance(target, episodeId, quote));
+    output.push({
+      subject: subjectAppearance(target, episodeId, quote.quote),
+      mention: { type: 'matched', spelling: quote.spelling },
+    });
   }
 
   const targetsForAlias = new Map(names);
@@ -602,7 +611,7 @@ function parseSubjectDiscovery(
     const mention = item.mention === undefined ? name : item.mention;
     const quote =
       sourceLabel(mention) && target !== null
-        ? discovery.mentionQuote(subject, mention, offset, end, target === undefined)
+        ? discovery.mentionQuote({ kind, name: name.trim() }, mention, offset, end)
         : undefined;
     if (!quote) {
       report(
@@ -612,20 +621,11 @@ function parseSubjectDiscovery(
       );
       continue;
     }
-    if (
-      target === undefined &&
-      typeof mention === 'string' &&
-      matchedMentions.has(subjectIdentityKey(kind, foldSubjectText(mention)))
-    ) {
-      report(
-        ['added', index, 'mention'],
-        'SUBJECT_DUPLICATE',
-        'Use the already matched subject for this mention.',
-      );
-      continue;
-    }
     targetsForAlias.set(subjectIdentityKey(subject.kind, subject.name), subject);
-    output.push(subjectAppearance(subject, episodeId, quote));
+    output.push({
+      subject: subjectAppearance(subject, episodeId, quote.quote),
+      ...(target === undefined ? { mention: { type: 'added', spelling: quote.spelling } } : {}),
+    });
   }
 
   const aliasTargets = namedDiscoveryTarget([...targetsForAlias.values()]);
@@ -654,12 +654,23 @@ function parseSubjectDiscovery(
       );
       continue;
     }
-    output.push(subjectAppearance(target, episodeId, quote, [item.alias.trim()]));
+    if (!isStorableSubjectName(quote.spelling)) {
+      report(
+        ['aliases', index, 'alias'],
+        'SUBJECT_ALIAS_INVALID',
+        'The original alias does not fit the subject name limit.',
+      );
+      continue;
+    }
+    output.push({ subject: subjectAppearance(target, episodeId, quote.quote, [quote.spelling]) });
   }
   return output;
 }
 
-export const subjectDiscoverSpec = subjectStage<SubjectDiscoveryInput, readonly ExtractedSubject[]>(
+export const subjectDiscoverSpec = subjectStage<
+  SubjectDiscoveryInput,
+  readonly SubjectDiscoveryContribution[]
+>(
   'subject_discover',
   STRUCTURED_OUTPUT_BUDGET,
   ({ text, discovery }) => ({

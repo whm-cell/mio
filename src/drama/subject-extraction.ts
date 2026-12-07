@@ -319,9 +319,10 @@ function episodeEvidence(source: string, labels: readonly string[]) {
     return -1;
   }
 
-  function sentence(label: string, at: number) {
-    const end = at + foldSubjectText(label).length;
-    return containingSentence(source, offsets[at]!, offsets[end - 1]! + 1);
+  function found(label: string, at: number) {
+    const from = offsets[at]!;
+    const to = offsets[at + foldSubjectText(label).length - 1]! + 1;
+    return { quote: containingSentence(source, from, to), spelling: source.slice(from, to) };
   }
 
   function foldedOffset(originalOffset: number) {
@@ -344,7 +345,7 @@ function episodeEvidence(source: string, labels: readonly string[]) {
         inside < 0 && (from > 0 || limit < folded.length)
           ? match(label, 0, folded.length, exact, anchor)
           : inside;
-      return at >= 0 ? sentence(label, at) : undefined;
+      return at >= 0 ? found(label, at) : undefined;
     },
     aliasQuote(quote: string, name: string, alias: string, exactName: boolean) {
       const text = foldSubjectText(quote);
@@ -356,16 +357,23 @@ function episodeEvidence(source: string, labels: readonly string[]) {
         !text.includes(foldedAlias)
       )
         return undefined;
-      const nameSize = foldedName.length;
-      const aliasSize = foldedAlias.length;
-      for (let at = folded.indexOf(text); at >= 0; at = folded.indexOf(text, at + 1)) {
-        const end = at + text.length;
-        const nameAt = match(name, at, end, exactName);
-        if (nameAt >= 0 && match(alias, nameAt + nameSize, end) >= 0) return sentence(name, nameAt);
-        const aliasAt = match(alias, at, end);
-        if (aliasAt < 0) continue;
-        const afterAlias = match(name, aliasAt + aliasSize, end, exactName);
-        if (afterAlias >= 0) return sentence(name, afterAlias);
+      const aliasProof = (nameAt: number, aliasAt: number) => ({
+        quote: found(name, nameAt).quote,
+        spelling: found(alias, aliasAt).spelling,
+      });
+      for (const exactAlias of [true, false]) {
+        for (let at = folded.indexOf(text); at >= 0; at = folded.indexOf(text, at + 1)) {
+          const end = at + text.length;
+          const nameAt = match(name, at, end, exactName);
+          if (nameAt >= 0) {
+            const afterName = match(alias, nameAt + foldedName.length, end, exactAlias);
+            if (afterName >= 0) return aliasProof(nameAt, afterName);
+          }
+          const aliasAt = match(alias, at, end, exactAlias);
+          if (aliasAt < 0) continue;
+          const afterAlias = match(name, aliasAt + foldedAlias.length, end, exactName);
+          if (afterAlias >= 0) return aliasProof(afterAlias, aliasAt);
+        }
       }
       return undefined;
     },
@@ -438,13 +446,13 @@ export function prepareSubjectDiscovery(source: SubjectPromptInput) {
     let quote = found;
     for (const alias of indexed.exact.get(key)?.aliases ?? []) {
       if (quote !== undefined) break;
-      if (
-        indexed.aliases.get(subjectIdentityKey(kind, alias)) === entry &&
-        owners.get(foldedIdentity(kind, alias))?.size === 1
-      )
-        quote = evidence.find(alias);
+      if (indexed.aliases.get(subjectIdentityKey(kind, alias)) === entry) {
+        quote =
+          evidence.find(alias, true) ??
+          (owners.get(foldedIdentity(kind, alias))?.size === 1 ? evidence.find(alias) : undefined);
+      }
     }
-    if (quote !== undefined) local.set(key, { subject: entry, quote });
+    if (quote !== undefined) local.set(key, { subject: entry, quote: quote.quote });
   }
   const unlisted = [...known].filter(([key]) => !listed.has(key) && !local.has(key));
   const pending = [...listed].filter(([key]) => !local.has(key));
@@ -453,20 +461,13 @@ export function prepareSubjectDiscovery(source: SubjectPromptInput) {
   return {
     local,
     invalidRosterName,
-    mentionQuote(
-      subject: Name,
-      mention: string,
-      start: number,
-      end: number,
-      preferLiteral = false,
-    ) {
+    mentionQuote(subject: Name, mention: string, start: number, end: number) {
       if (
         requiresExactName(subject) &&
         foldSubjectText(mention).includes(foldSubjectText(subject.name))
       )
         return evidence.find(mention, false, start, end, subject.name);
-      const literal = preferLiteral ? evidence.find(mention, true, start, end) : undefined;
-      return literal ?? evidence.find(mention, false, start, end);
+      return evidence.find(mention, true, start, end) ?? evidence.find(mention, false, start, end);
     },
     aliasQuote(subject: Name, alias: string, quote: string) {
       return evidence.aliasQuote(quote, subject.name, alias, requiresExactName(subject));

@@ -169,6 +169,21 @@ const addedSubject = (name = '阿青', kind = 'character', mention?: string) => 
   name,
   ...(mention === undefined ? {} : { mention }),
 });
+function parseDiscovery(
+  raw: string,
+  parameters: Parameters<typeof subjectDiscoverSpec.parseAndValidate>[1],
+) {
+  const parsed = subjectDiscoverSpec.parseAndValidate(raw, parameters);
+  if (!parsed.ok) return parsed;
+  return {
+    ok: true as const,
+    value: {
+      output: parsed.value.output.map(({ subject }) => subject),
+      issues: parsed.value.issues,
+    },
+  };
+}
+
 const card = (ref = 'S01', data: Record<string, unknown> = {}) => ({
   ref,
   description: '剧本中出现的主体',
@@ -788,7 +803,7 @@ it('uses raw episode offsets for folded mentions and requires both names in a co
     'Ann 转身。',
     '伊 ・ 娃说：「我是小·伊。」',
   ]);
-  const parsed = subjectDiscoverSpec.parseAndValidate(
+  const parsed = parseDiscovery(
     JSON.stringify({
       matched: [{ name: '守 夜员', mention: '最后一名 守夜人' }],
       added: [
@@ -810,7 +825,7 @@ it('uses raw episode offsets for folded mentions and requires both names in a co
       output: [
         { name: '守夜员', appearances: [{ facts: [{ evidence: ['最后一名守夜人抬灯。'] }] }] },
         { name: 'Ann', appearances: [{ facts: [{ evidence: ['Ann 转身。'] }] }] },
-        { name: '伊娃', aliases: ['小伊'] },
+        { name: '伊娃', aliases: ['小·伊'] },
       ],
       issues: [
         { path: ['added', 0, 'mention'], code: 'SUBJECT_EVIDENCE_NAME_MISSING' },
@@ -886,7 +901,7 @@ it.each([
     episodes: [{ id: episodeId, label: '第一集' }],
     roster: { known: [{ kind: 'character', name: '林', aliases: [] }], reviewed: [], listed: [] },
   });
-  const parsed = subjectDiscoverSpec.parseAndValidate(
+  const parsed = parseDiscovery(
     JSON.stringify({
       added: [addedSubject('小林')],
       aliases: [{ name: '林', alias: '小林', quote: text }],
@@ -925,10 +940,11 @@ it('requires an independent literal spelling for a new name colliding with two k
       },
     });
     expect(discovery.local.size).toBe(2);
-    const parsed = subjectDiscoverSpec.parseAndValidate(
-      JSON.stringify({ added: [addedSubject(fullNewName, 'prop')] }),
-      { episodeId, text, discovery },
-    );
+    const parsed = parseDiscovery(JSON.stringify({ added: [addedSubject(fullNewName, 'prop')] }), {
+      episodeId,
+      text,
+      discovery,
+    });
     if (!parsed.ok) throw new Error('expected valid discovery');
     if (text === first) {
       expect(parsed.value.output).toEqual([]);
@@ -968,7 +984,7 @@ it('gives each ambiguous known spelling its own literal evidence without blockin
   const discovery = prepare(firstOnly);
   expect(discovery.matched).toEqual([firstName]);
   expect(
-    subjectDiscoverSpec.parseAndValidate(
+    parseDiscovery(
       JSON.stringify({
         matched: [
           { name: secondName, mention: secondName },
@@ -992,7 +1008,7 @@ it('gives each ambiguous known spelling its own literal evidence without blockin
   });
   const text = firstQuote + secondQuote;
   expect(
-    subjectDiscoverSpec.parseAndValidate(
+    parseDiscovery(
       JSON.stringify({
         added: [addedSubject(firstName, 'prop'), addedSubject(secondName, 'prop')],
       }),
@@ -1028,7 +1044,7 @@ it('takes a later complete mention when the first occurrence cannot fit a 240-ch
         listed: [],
       },
     });
-    const output = subjectDiscoverSpec.parseAndValidate(
+    const output = parseDiscovery(
       JSON.stringify({
         added: [
           addedSubject('极长引文', 'scene', wide + '已经出现'),
@@ -1112,6 +1128,141 @@ it('keeps an unstorable published roster name out of discovery and saves its val
     log.mockRestore();
   }
 });
+
+it.each([
+  [false, false],
+  [false, true],
+  [true, false],
+] as const)(
+  'assigns alias ownership by original spelling with distinctSpellings=%s and existingAlias=%s',
+  async (distinct, existingAlias) => {
+    const p = await project();
+    const first = await subject(p.id, { name: existingAlias ? '阿林' : '周全' });
+    if (existingAlias)
+      await json(
+        await call(path(first.id), { baseRevision: first.revision, name: '周全' }, 'PATCH'),
+      );
+    const second = await subject(p.id, { name: '吴勇' });
+    const firstQuote = '周全又名阿林。';
+    const secondQuote = distinct ? '吴勇又名阿·林。' : '吴勇又名阿林。';
+    const ep = await episode(p.id, 1, firstQuote + secondQuote);
+    const { modelRef } = await f.chat();
+    const before = f.modelRequests.length;
+    f.respond(
+      JSON.stringify({
+        aliases: [
+          { name: '周全', alias: '阿林', quote: firstQuote },
+          { name: '吴勇', alias: '阿·林', quote: secondQuote },
+        ],
+      }),
+    );
+    const settled = await extractEpisodes(p.id, [ep.id], modelRef);
+    expect(settled.state).toBe('succeeded');
+    expect(f.modelRequests.length - before).toBe(1);
+    const { rows } = await f.pool.query(
+      'SELECT id,extraction FROM mio_drama_subjects WHERE project_id=$1',
+      [p.id],
+    );
+    const aliases = new Map(rows.map(({ id, extraction }) => [id, extraction.aliases]));
+    expect(aliases.get(first.id)).toEqual(distinct || existingAlias ? ['阿林'] : []);
+    expect(aliases.get(second.id)).toEqual(distinct ? ['阿·林'] : []);
+  },
+);
+
+it('keeps two independently proved spellings with the same folded form in one episode', async () => {
+  const p = await project();
+  const held = await subject(p.id, { name: '门房老人', displayPrompt: '' });
+  const first = '李 明在东街修表。';
+  const second = '李·明在门房值夜。';
+  const ep = await episode(p.id, 1, first + second);
+  const { modelRef } = await f.chat();
+  const before = f.modelRequests.length;
+  f.respond(
+    JSON.stringify({
+      matched: [{ name: '门房老人', mention: '李·明' }],
+      added: [addedSubject('李 明')],
+    }),
+  );
+  f.respond(JSON.stringify({ items: [card(), card('S02')] }));
+  expect(await extractEpisodes(p.id, [ep.id], modelRef)).toMatchObject({
+    state: 'succeeded',
+    output: [
+      { name: '门房老人', evidence: [{ episodeId: ep.id, quotes: [second] }] },
+      { name: '李 明', evidence: [{ episodeId: ep.id, quotes: [first] }] },
+    ],
+  });
+  expect(f.modelRequests.length - before).toBe(2);
+  expect(promptMessages(f.modelRequests[before + 1]!.body).at(-1)).toContain('"name":"李 明"');
+  expect(await get(held.id)).toMatchObject({ name: '门房老人' });
+});
+
+it.each([false, true])(
+  'deduplicates a temporary mention across episode chunks after added-first=%s and keeps it distinct in another episode',
+  async (addedFirst) => {
+    const p = await project();
+    const base = '/api/v1/drama-projects/' + p.id;
+    const held = await subject(p.id, { name: '北门守夜人', displayPrompt: '' });
+    const texts = ['老汉举起灯笼。', '老汉同侍卫交班。'];
+    const first = await episode(p.id, 1, texts.join(''));
+    const other = await episode(p.id, 2, '东街的老汉拿着表盒。');
+    const { modelRef } = await f.chat();
+    const paused = vi.spyOn(DramaTaskRunner.prototype, 'round').mockResolvedValue();
+    const before = f.modelRequests.length;
+    let admitted: Task;
+    try {
+      admitted = await json<Task>(
+        await call(base + '/script/extract-subjects', {
+          requestId: randomUUID(),
+          sourceRevision: 1,
+          episodeIds: [first.id, other.id],
+          modelRef,
+        }),
+        202,
+      );
+      const { rows } = await f.pool.query<{ input: { chunks: { text: string }[] } }>(
+        'SELECT input FROM mio_drama_tasks WHERE id=$1',
+        [admitted.id],
+      );
+      const [frozen, second] = rows[0]!.input.chunks;
+      const chunks = [...texts.map((text) => ({ ...frozen, text })), second];
+      await f.pool.query(
+        "UPDATE mio_drama_tasks SET input=jsonb_set(input,'{chunks}',$2::jsonb) WHERE id=$1",
+        [admitted.id, JSON.stringify(chunks)],
+      );
+      const matchedText = texts[addedFirst ? 1 : 0];
+      for (let index = 0; index < chunks.length; index++) {
+        f.modelResponses.push(async (request) => {
+          const prompt = promptMessages(await request.json()).at(-1)!;
+          return protocolResponse(
+            request,
+            JSON.stringify(
+              prompt.includes(matchedText!)
+                ? { matched: [{ name: '北门守夜人', mention: '老汉' }] }
+                : { added: [addedSubject('老汉')] },
+            ),
+          );
+        });
+      }
+      f.respond(JSON.stringify({ items: [card(), card('S02')] }));
+    } finally {
+      paused.mockRestore();
+    }
+    const result = await task(p.id, admitted.id);
+    expect(result).toMatchObject({
+      state: 'succeeded',
+      output: [
+        { name: '北门守夜人', episodeIds: [first.id] },
+        { name: '老汉', episodeIds: [other.id] },
+      ],
+    });
+    expect(f.modelRequests.length - before).toBe(4);
+    expect(await get(held.id)).toMatchObject({ episodeIds: [first.id] });
+    const { rows } = await f.pool.query('SELECT extraction FROM mio_drama_subjects WHERE id=$1', [
+      held.id,
+    ]);
+    expect(rows[0]!.extraction.aliases).toEqual([]);
+  },
+);
 
 it('clips soft visual card fields, normalizes scene attributes, and fits the fully composed image budget', () => {
   const input = {

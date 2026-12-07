@@ -23,7 +23,11 @@ import {
   subjectDiscoverSpec,
   subjectFieldsSpec,
 } from './subject-spec.ts';
-import type { SubjectCardCandidate, SubjectCardsInput } from './subject-spec.ts';
+import type {
+  SubjectCardCandidate,
+  SubjectCardsInput,
+  SubjectDiscoveryContribution,
+} from './subject-spec.ts';
 import type { ClaimedSubjectTask } from './subject-tasks.ts';
 
 const log = createLogger('app', 'drama');
@@ -103,6 +107,41 @@ function reportFilteredItems(
   });
 }
 
+function episodeDiscoveryOutput(
+  local: readonly ExtractedSubject[],
+  discovered: readonly SubjectDiscoveryContribution[],
+) {
+  const matched = new Set(
+    discovered.flatMap(({ subject, mention }) =>
+      mention?.type === 'matched' ? [subjectIdentityKey(subject.kind, mention.spelling)] : [],
+    ),
+  );
+  if (matched.size === 0)
+    return { output: [...local, ...discovered.map(({ subject }) => subject)], suppressed: false };
+  const suppressedNames = new Set<string>();
+  const retained = discovered.filter(({ subject, mention }) => {
+    if (
+      mention?.type !== 'added' ||
+      !matched.has(subjectIdentityKey(subject.kind, mention.spelling))
+    )
+      return true;
+    suppressedNames.add(subjectIdentityKey(subject.kind, subject.name));
+    return false;
+  });
+  const confirmed = new Set(
+    [
+      ...local,
+      ...retained.map(({ subject }) => subject).filter(({ aliases }) => !aliases?.length),
+    ].map(({ kind, name }) => subjectIdentityKey(kind, name)),
+  );
+  const output = [...local];
+  for (const { subject } of retained) {
+    const key = subjectIdentityKey(subject.kind, subject.name);
+    if (!suppressedNames.has(key) || confirmed.has(key)) output.push(subject);
+  }
+  return { output, suppressed: suppressedNames.size > 0 };
+}
+
 async function discoverSubjects(task: ClaimedSubjectTask, run: Run) {
   const episodes = new Map<string, SubjectPromptInput[]>();
   for (const chunk of task.input.chunks) {
@@ -124,9 +163,10 @@ async function discoverSubjects(task: ClaimedSubjectTask, run: Run) {
         log.warn('SUBJECT_ROSTER_NAME_FILTERED', { requestId: task.requestId });
         reportedRosterName = true;
       }
-      const output = [...discovery.local.values()].map(({ subject, quote }) =>
+      const local = [...discovery.local.values()].map(({ subject, quote }) =>
         subjectAppearance(subject, episodeId, quote),
       );
+      const contributions: SubjectDiscoveryContribution[] = [];
       let offset = 0;
       for (const [part, { text }] of chunks.entries()) {
         if (stopped()) break;
@@ -144,9 +184,11 @@ async function discoverSubjects(task: ClaimedSubjectTask, run: Run) {
           result.value.issues,
           result.observations,
         );
-        output.push(...result.value.output);
+        contributions.push(...result.value.output);
         offset += text.length;
       }
+      const { output, suppressed } = episodeDiscoveryOutput(local, contributions);
+      if (suppressed) log.warn('SUBJECT_EPISODE_MENTION_DUPLICATE', { requestId: task.requestId });
       return { state: 'succeeded', output };
     },
   );

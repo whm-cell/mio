@@ -125,7 +125,9 @@ async function materialize(
     inspection.videoReference
       ? inspection.videoReference.assetId !== videoReferenceAssetId
       : videoReferenceAssetId !== undefined &&
-        (inspection.format !== 'mp3' || inspection.durationMs > AUDIO_VIDEO_REFERENCE.maxDurationMs)
+        (inspection.format !== 'mp3' ||
+          inspection.codec !== 'mp3' ||
+          inspection.durationMs > AUDIO_VIDEO_REFERENCE.maxDurationMs)
   )
     throw new AudioError(503, 'AUDIO_PROCESSING_UNAVAILABLE');
   if (videoReferenceAssetId && !job.inspection) await store.inspected(job, inspection);

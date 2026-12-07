@@ -69,6 +69,8 @@
       "src/providers/audio-admission.ts",
       "src/audio/voices/contracts.ts",
       "src/audio/jobs/asset-outbox.ts",
+      "src/audio/jobs/video-reference.ts",
+      "compute/src/adapters/media.ts",
       "src/auth/admin-password.ts",
       "src/admin/config.ts",
       "src/admin/contracts.ts",

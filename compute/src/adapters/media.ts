@@ -1188,13 +1188,23 @@ export async function inspectAudio(
     (command.input.sha256 !== undefined && digest.sha256 !== command.input.sha256)
   )
     throw new MediaError('INPUT_CHANGED');
-  const media = await probeAudio(input, command.purpose, signal);
-  const { minDurationMs, maxDurationMs } = AUDIO_INSPECTION_LIMITS[command.purpose];
+  return {
+    ...(await inspectAudioFile(input, command.purpose, signal)),
+    sizeBytes: digest.size,
+    sha256: digest.sha256,
+  };
+}
+
+export async function inspectAudioFile(
+  input: string,
+  purpose: AudioInspectCommandV1['purpose'],
+  signal: AbortSignal,
+) {
+  const media = await probeAudio(input, purpose, signal);
+  const { minDurationMs, maxDurationMs } = AUDIO_INSPECTION_LIMITS[purpose];
   return {
     ...media,
     durationMs: await decodedAudioDuration(input, minDurationMs, maxDurationMs, signal),
-    sizeBytes: digest.size,
-    sha256: digest.sha256,
   };
 }
 

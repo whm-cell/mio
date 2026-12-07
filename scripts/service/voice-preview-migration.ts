@@ -1,29 +1,41 @@
-import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, resolve } from 'node:path';
-import { promisify } from 'node:util';
+import { tmpdir } from 'node:os';
+import { AUDIO_VIDEO_REFERENCE, audioVideoReferenceKey } from '@mio/compute-contracts';
+import { inspectAudioFile, makeVoiceReference } from '../../compute/src/adapters/media.ts';
 import type { Pool, PoolClient } from 'pg';
 import type { AssetRow } from '../../src/assets/store.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { selectAudioModel } from '../../src/providers/audio-admission.ts';
 import { providerModelStateSQL } from '../../src/providers/state.ts';
-import { enqueueAudioVoiceAssets } from '../../src/audio/jobs/asset-outbox.ts';
+import {
+  createAudioAssetOutbox,
+  enqueueAudioVoiceAssets,
+} from '../../src/audio/jobs/asset-outbox.ts';
 import type { ProviderState } from '../../src/providers/state.ts';
 
-const execFileAsync = promisify(execFile);
+import {
+  publishVoiceReference,
+  voiceReferenceAssetId,
+} from '../../src/audio/jobs/video-reference.ts';
+
+const { minDurationMs, maxDurationMs } = AUDIO_VIDEO_REFERENCE;
 const SOURCE_MANIFEST_LIMIT = 2 * 1024 * 1024;
 const STAGED_MANIFEST_LIMIT = 4 * 1024 * 1024;
 const PREVIEW_BYTES_LIMIT = 20 * 1024 * 1024;
 const PREVIEW_DURATION_LIMIT_MS = 300_000;
 const PREVIEW_ASSET_FILENAME = 'voice-preview.mp3';
 
-export interface StagedVoicePreview {
-  upstreamId: string;
-  file: string;
+interface StagedRecording {
   sizeBytes: number;
   sha256: string;
   durationMs: number;
+}
+export interface StagedVoicePreview extends StagedRecording {
+  upstreamId: string;
+  file: string;
+  shortReference?: StagedRecording;
 }
 
 export interface VoicePreviewManifest {
@@ -36,6 +48,8 @@ interface VoiceRow {
   voice_ref: string;
   upstream_id: string;
   preview_asset_id: string | null;
+  video_reference_asset_id: string | null;
+  video_reference_duration_ms: number | null;
 }
 
 export interface PlannedVoicePreview extends StagedVoicePreview {
@@ -44,6 +58,7 @@ export interface PlannedVoicePreview extends StagedVoicePreview {
   assetId: string;
   objectKey: string;
   alreadyBound: boolean;
+  reference: (StagedRecording & { assetId: string }) | null;
 }
 
 export interface VoicePreviewPlan {
@@ -66,6 +81,7 @@ export interface PreviewObjectStore {
     expected: { sizeBytes: number; etag: string; sha256?: string },
     signal: AbortSignal,
   ): Promise<void>;
+  readAudio?(key: string, etag: string, size: number, signal: AbortSignal): Promise<Uint8Array>;
   putAudio?(
     key: string,
     bytes: Uint8Array,
@@ -148,7 +164,10 @@ function stagedManifest(value: unknown): VoicePreviewManifest {
     assertPlainObject(item);
     if (
       Object.keys(item).some(
-        (key) => !['upstreamId', 'file', 'sizeBytes', 'sha256', 'durationMs'].includes(key),
+        (key) =>
+          !['upstreamId', 'file', 'sizeBytes', 'sha256', 'durationMs', 'shortReference'].includes(
+            key,
+          ),
       ) ||
       typeof item.upstreamId !== 'string' ||
       typeof item.file !== 'string' ||
@@ -170,45 +189,46 @@ function stagedManifest(value: unknown): VoicePreviewManifest {
       throw new Error('VOICE_PREVIEW_MANIFEST_DUPLICATE');
     upstreamIds.add(item.upstreamId);
     files.add(item.file);
+    const shortReference = item.shortReference;
+    if (shortReference !== undefined) {
+      assertPlainObject(shortReference);
+      if (
+        Object.keys(shortReference).length !== 3 ||
+        typeof shortReference.sizeBytes !== 'number' ||
+        !Number.isSafeInteger(shortReference.sizeBytes) ||
+        shortReference.sizeBytes < 1 ||
+        shortReference.sizeBytes > PREVIEW_BYTES_LIMIT ||
+        typeof shortReference.sha256 !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(shortReference.sha256) ||
+        typeof shortReference.durationMs !== 'number' ||
+        !Number.isSafeInteger(shortReference.durationMs) ||
+        shortReference.durationMs < minDurationMs ||
+        shortReference.durationMs > maxDurationMs ||
+        item.durationMs <= maxDurationMs
+      )
+        throw new Error('VOICE_PREVIEW_MANIFEST_INVALID');
+    }
     return {
       upstreamId: item.upstreamId,
       file: item.file,
       sizeBytes: item.sizeBytes,
       sha256: item.sha256,
       durationMs: item.durationMs,
+      ...(shortReference === undefined
+        ? {}
+        : { shortReference: shortReference as unknown as StagedRecording }),
     };
   });
   return { version: 1, sourceManifestSha256: value.sourceManifestSha256, entries };
 }
 
 export async function inspectMp3(path: string): Promise<number> {
-  const { stdout } = await execFileAsync(
-    'ffprobe',
-    [
-      '-v',
-      'error',
-      '-select_streams',
-      'a:0',
-      '-show_entries',
-      'stream=codec_name:format=format_name,duration',
-      '-of',
-      'json',
-      path,
-    ],
-    { maxBuffer: 64 * 1024, timeout: 30_000 },
+  const { format, codec, durationMs } = await inspectAudioFile(
+    path,
+    'output',
+    AbortSignal.timeout(30_000),
   );
-  const result = JSON.parse(stdout) as {
-    streams?: { codec_name?: string }[];
-    format?: { format_name?: string; duration?: string };
-  };
-  const durationMs = Math.round(Number(result.format?.duration) * 1000);
-  if (
-    result.streams?.[0]?.codec_name !== 'mp3' ||
-    !result.format?.format_name?.split(',').includes('mp3') ||
-    !Number.isSafeInteger(durationMs) ||
-    durationMs < 1 ||
-    durationMs > PREVIEW_DURATION_LIMIT_MS
-  )
+  if (format !== 'mp3' || codec !== 'mp3' || durationMs > PREVIEW_DURATION_LIMIT_MS)
     throw new Error('VOICE_PREVIEW_AUDIO_INVALID');
   return durationMs;
 }
@@ -265,12 +285,34 @@ export async function stageVoicePreviews(options: {
     const targetPath = resolve(filesDirectory, entry.file);
     await atomicWrite(targetPath, bytes);
     const durationMs = await inspect(targetPath);
-    return {
+    const staged: StagedVoicePreview = {
       ...entry,
       sizeBytes: bytes.length,
       sha256: sha256(bytes),
       durationMs,
     };
+    if (durationMs > maxDurationMs) {
+      const references = resolve(root, 'references');
+      await mkdir(references, { recursive: true, mode: 0o700 });
+      const temporary = resolve(references, randomUUID() + '.mp3');
+      try {
+        const clipped = await makeVoiceReference(
+          targetPath,
+          temporary,
+          durationMs,
+          AbortSignal.timeout(30_000),
+        );
+        await rename(temporary, resolve(references, entry.file));
+        staged.shortReference = {
+          durationMs: clipped.durationMs,
+          sizeBytes: clipped.size,
+          sha256: clipped.sha256,
+        };
+      } finally {
+        await rm(temporary, { force: true });
+      }
+    }
+    return staged;
   });
   const expected = new Set(staged.map((entry) => entry.file));
   const unexpected = (await readdir(filesDirectory)).filter((file) => !expected.has(file));
@@ -294,17 +336,23 @@ export async function loadStagedVoicePreviews(
   const { value } = await readBoundedJson(resolve(root, 'manifest.json'), STAGED_MANIFEST_LIMIT);
   const manifest = stagedManifest(value);
   await mapConcurrent(manifest.entries, 8, async (entry) => {
-    const path = resolve(root, 'files', entry.file);
-    const info = await lstat(path);
-    if (!info.isFile() || info.isSymbolicLink() || info.size !== entry.sizeBytes)
-      throw new Error('VOICE_PREVIEW_STAGING_CHANGED');
-    if (sha256(await readFile(path)) !== entry.sha256)
-      throw new Error('VOICE_PREVIEW_STAGING_CHANGED');
+    await stagedBytes(resolve(root, 'files', entry.file), entry);
+    if (entry.shortReference)
+      await stagedBytes(resolve(root, 'references', entry.file), entry.shortReference);
   });
   const expected = new Set(manifest.entries.map((entry) => entry.file));
   if ((await readdir(resolve(root, 'files'))).some((file) => !expected.has(file)))
     throw new Error('VOICE_PREVIEW_STAGING_EXTRA_FILE');
   return manifest;
+}
+
+async function stagedBytes(path: string, recording: StagedRecording) {
+  const info = await lstat(path);
+  if (!info.isFile() || info.isSymbolicLink() || info.size !== recording.sizeBytes)
+    throw new Error('VOICE_PREVIEW_STAGING_CHANGED');
+  const bytes = await readFile(path);
+  if (sha256(bytes) !== recording.sha256) throw new Error('VOICE_PREVIEW_STAGING_CHANGED');
+  return bytes;
 }
 
 function deterministicAssetId(providerId: string, digest: string): string {
@@ -356,13 +404,24 @@ export async function planVoicePreviewMigration(
   if (!options.ownerId.trim() || !options.modelId.trim())
     throw new Error('VOICE_PREVIEW_TARGET_REQUIRED');
   const manifest = await loadStagedVoicePreviews(options.stagingDirectory);
+  return planOwnerVoicePreviews(pool, options, manifest, false);
+}
+
+async function planOwnerVoicePreviews(
+  pool: Pick<Pool, 'query'>,
+  options: { ownerId: string; modelId: string; whitelist?: boolean },
+  manifest: VoicePreviewManifest,
+  allOwners: boolean,
+): Promise<VoicePreviewPlan> {
   const whitelist = Boolean(options.whitelist);
   const target = await previewTarget(pool, options.ownerId, options.modelId, whitelist);
   const rows = (
     await pool.query<VoiceRow>(
-      `SELECT v.id AS voice_ref,v.upstream_id,v.preview_asset_id
+      `SELECT v.id AS voice_ref,v.upstream_id,v.preview_asset_id,
+        v.video_reference_asset_id,v.video_reference_duration_ms
        FROM mio_provider_voices v
        WHERE v.provider_id=$1 AND v.source='system' AND v.present
+        AND v.deleted_at IS NULL AND v.clone_status='ready'
         AND (v.registration_model_key IS NULL OR v.registration_model_key=$2)
         AND v.upstream_id=ANY($3::text[])`,
       [target.providerId, target.modelKey, manifest.entries.map((entry) => entry.upstreamId)],
@@ -370,10 +429,22 @@ export async function planVoicePreviewMigration(
   ).rows;
   const byUpstream = new Map(rows.map((row) => [row.upstream_id, row]));
   const missing = manifest.entries.filter((entry) => !byUpstream.has(entry.upstreamId));
-  if (missing.length > 0) throw new Error(`VOICE_PREVIEW_VOICE_UNAVAILABLE:${missing.length}`);
-  const entries = manifest.entries.map((entry) => {
-    const voice = byUpstream.get(entry.upstreamId)!;
+  if (!allOwners && missing.length > 0)
+    throw new Error(`VOICE_PREVIEW_VOICE_UNAVAILABLE:${missing.length}`);
+  const entries = manifest.entries.flatMap((entry) => {
+    const voice = byUpstream.get(entry.upstreamId);
+    if (!voice) return [];
     const assetId = voice.preview_asset_id ?? deterministicAssetId(target.providerId, entry.sha256);
+    const reference = entry.shortReference
+      ? { ...entry.shortReference, assetId: voiceReferenceAssetId(assetId) }
+      : entry.durationMs >= minDurationMs && entry.durationMs <= maxDurationMs
+        ? {
+            sizeBytes: entry.sizeBytes,
+            sha256: entry.sha256,
+            durationMs: entry.durationMs,
+            assetId,
+          }
+        : null;
     return {
       ...entry,
       voiceRef: voice.voice_ref,
@@ -381,6 +452,7 @@ export async function planVoicePreviewMigration(
       assetId,
       objectKey: previewObjectKey(assetId),
       alreadyBound: voice.preview_asset_id !== null,
+      reference,
     };
   });
   return {
@@ -393,13 +465,46 @@ export async function planVoicePreviewMigration(
   };
 }
 
+export async function planAllVoicePreviewMigrations(
+  pool: Pick<Pool, 'query'>,
+  options: { modelId: string; stagingDirectory: string; whitelist: boolean },
+): Promise<VoicePreviewPlan[]> {
+  const manifest = await loadStagedVoicePreviews(options.stagingDirectory);
+  const { rows } = await pool.query<{ owner_id: string }>(
+    `SELECT DISTINCT c.owner_id FROM mio_provider_configs c
+     JOIN mio_provider_models m ON m.provider_id=c.id AND m.raw_model_id=$1 COLLATE "C"
+     JOIN mio_provider_voices v ON v.provider_id=c.id AND v.source='system'
+       AND (v.registration_model_key IS NULL OR v.registration_model_key=m.model_key)
+     WHERE c.enabled AND c.credential_auth_state<>'rejected'
+       AND m.membership_state='current' AND m.catalog_version=c.catalog_version
+       AND m.credential_version=c.credential_version
+       AND v.present AND v.clone_status='ready' AND v.deleted_at IS NULL
+       AND v.upstream_id=ANY($2::text[])
+       AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts x WHERE x.user_id=c.owner_id)
+     ORDER BY c.owner_id`,
+    [options.modelId, manifest.entries.map((entry) => entry.upstreamId)],
+  );
+  const plans: VoicePreviewPlan[] = [];
+  for (const { owner_id: ownerId } of rows) {
+    let plan: VoicePreviewPlan;
+    try {
+      plan = await planOwnerVoicePreviews(pool, { ...options, ownerId }, manifest, true);
+    } catch (error) {
+      if (error instanceof Error && error.message === 'VOICE_PREVIEW_MODEL_UNAVAILABLE') continue;
+      throw error;
+    }
+    if (plan.entries.length) plans.push(plan);
+  }
+  return plans;
+}
+
 function previewObjectKey(assetId: string) {
   return `mio/raw/${assetId}/${PREVIEW_ASSET_FILENAME}`;
 }
 
 function assertPreviewObject(
   head: Awaited<ReturnType<PreviewObjectStore['head']>>,
-  entry: PlannedVoicePreview,
+  entry: StagedRecording,
 ) {
   if (head.size !== entry.sizeBytes || head.sha256 !== entry.sha256 || !head.etag)
     throw new Error('VOICE_PREVIEW_OBJECT_CONFLICT');
@@ -429,10 +534,12 @@ async function plannedVoice(
 ) {
   const voice = (
     await database.query<VoiceRow>(
-      `SELECT v.id AS voice_ref,v.upstream_id,v.preview_asset_id
+      `SELECT v.id AS voice_ref,v.upstream_id,v.preview_asset_id,
+        v.video_reference_asset_id,v.video_reference_duration_ms
        FROM mio_provider_voices v JOIN mio_provider_configs c ON c.id=v.provider_id
        WHERE c.owner_id=$1 AND v.provider_id=$2 AND v.id=$3 AND v.source='system'
-        AND v.upstream_id=$4 AND v.present
+        AND v.upstream_id=$4 AND v.present AND v.deleted_at IS NULL AND v.clone_status='ready'
+        AND NOT EXISTS (SELECT 1 FROM mio_closed_accounts x WHERE x.user_id=c.owner_id)
         AND (v.registration_model_key IS NULL OR v.registration_model_key=$5)${locking ? ' FOR UPDATE OF v' : ''}`,
       [plan.ownerId, plan.providerId, entry.voiceRef, entry.upstreamId, plan.modelKey],
     )
@@ -441,6 +548,13 @@ async function plannedVoice(
   if (
     (entry.alreadyBound || voice.preview_asset_id !== null) &&
     voice.preview_asset_id !== entry.assetId
+  )
+    throw new Error('VOICE_PREVIEW_BINDING_CHANGED');
+  if (
+    entry.reference &&
+    voice.video_reference_asset_id !== null &&
+    (voice.video_reference_asset_id !== entry.reference.assetId ||
+      voice.video_reference_duration_ms !== entry.reference.durationMs)
   )
     throw new Error('VOICE_PREVIEW_BINDING_CHANGED');
   return voice;
@@ -467,14 +581,21 @@ async function bindPreviewVoice(
     )
       throw new Error('VOICE_PREVIEW_MODEL_CHANGED');
     const voice = await plannedVoice(client, plan, entry, true);
-    if (voice.preview_asset_id) {
-      await enqueueAudioVoiceAssets(client.query.bind(client), entry.voiceRef);
+    if (voice.preview_asset_id && (!entry.reference || voice.video_reference_asset_id)) {
       await client.query('COMMIT');
       return 'existing';
     }
     const updated = await client.query(
-      'UPDATE mio_provider_voices SET preview_asset_id=$2,updated_at=now() WHERE id=$1 AND preview_asset_id IS NULL',
-      [entry.voiceRef, entry.assetId],
+      `UPDATE mio_provider_voices SET preview_asset_id=$2,
+         video_reference_asset_id=COALESCE($3,video_reference_asset_id),
+         video_reference_duration_ms=COALESCE($4,video_reference_duration_ms),updated_at=now()
+       WHERE id=$1`,
+      [
+        entry.voiceRef,
+        entry.assetId,
+        entry.reference?.assetId ?? null,
+        entry.reference?.durationMs ?? null,
+      ],
     );
     if (updated.rowCount !== 1) throw new Error('VOICE_PREVIEW_VOICE_CHANGED');
     await enqueueAudioVoiceAssets(client.query.bind(client), entry.voiceRef);
@@ -484,6 +605,35 @@ async function bindPreviewVoice(
     await client.query('ROLLBACK');
     throw error;
   }
+}
+
+async function receiveRecording(
+  objects: PreviewObjectStore,
+  assets: AssetStore,
+  ownerId: string,
+  key: string,
+  recording: StagedRecording,
+  bytes: () => Promise<Uint8Array>,
+  signal: AbortSignal,
+) {
+  let head: Awaited<ReturnType<PreviewObjectStore['head']>>;
+  let uploaded = false;
+  try {
+    head = await objects.head(key);
+  } catch (error) {
+    if (!objectMissing(error)) throw error;
+    const body = await bytes();
+    await assets.rememberObject(ownerId, key);
+    try {
+      await objects.putAudio!(key, body, 'mp3', recording.sha256, signal);
+      uploaded = true;
+    } catch (conflict) {
+      if ((conflict as { statusCode?: number })?.statusCode !== 409) throw conflict;
+    }
+    head = await objects.head(key);
+  }
+  assertPreviewObject(head, recording);
+  return { etag: head.etag, uploaded };
 }
 
 export async function applyVoicePreviewMigration(
@@ -506,14 +656,8 @@ export async function applyVoicePreviewMigration(
     throw new Error('VOICE_PREVIEW_CONCURRENCY_INVALID');
   const signal = options.signal ?? new AbortController().signal;
   const assets = new AssetStore(assetPool);
-  const ensurePrivate = (entry: PlannedVoicePreview, etag: string) =>
-    objects.ensureAudioPrivate!(
-      entry.objectKey,
-      { sizeBytes: entry.sizeBytes, sha256: entry.sha256, etag },
-      signal,
-    );
   const results = await mapConcurrent(plan.entries, concurrency, async (entry) => {
-    let uploaded = false;
+    let uploaded = 0;
     try {
       signal.throwIfAborted();
       if (
@@ -529,45 +673,69 @@ export async function applyVoicePreviewMigration(
         const head = await objects.head(entry.objectKey);
         assertPreviewObject(head, entry);
         assertPreviewAsset(asset, entry, head.etag);
-        await ensurePrivate(entry, head.etag);
-        const providerClient = await providerPool.connect();
+        await objects.ensureAudioPrivate!(
+          entry.objectKey,
+          { sizeBytes: entry.sizeBytes, sha256: entry.sha256, etag: head.etag },
+          signal,
+        );
+      } else {
+        const { etag, uploaded: wrote } = await receiveRecording(
+          objects,
+          assets,
+          plan.ownerId,
+          entry.objectKey,
+          entry,
+          () => stagedBytes(resolve(options.stagingDirectory, 'files', entry.file), entry),
+          signal,
+        );
+        uploaded += Number(wrote);
+        if (!wrote) await plannedVoice(providerPool, plan, entry);
         try {
-          return { status: await bindPreviewVoice(providerClient, plan, entry) };
-        } finally {
-          providerClient.release();
+          await assets.publishAudio({
+            assetId: entry.assetId,
+            ownerId: plan.ownerId,
+            filename: PREVIEW_ASSET_FILENAME,
+            contentType: 'audio/mpeg',
+            sizeBytes: entry.sizeBytes,
+            key: entry.objectKey,
+            etag,
+            ...(entry.reference?.assetId === entry.assetId
+              ? { assetKind: 'derived' as const, storageClass: 'internal' as const }
+              : {}),
+          });
+        } catch (error) {
+          if (!(error instanceof Error && 'code' in error && error.code === 'ASSET_SOURCE_CHANGED'))
+            throw error;
+          // Keep a ready import checkpoint or earlier preview with the same content identity.
+          assertPreviewAsset(await assets.owned(entry.assetId, plan.ownerId), entry, etag);
         }
+        if (!wrote)
+          await objects.ensureAudioPrivate!(
+            entry.objectKey,
+            { sizeBytes: entry.sizeBytes, sha256: entry.sha256, etag },
+            signal,
+          );
       }
-      const bytes = await readFile(resolve(options.stagingDirectory, 'files', entry.file));
-      if (bytes.length !== entry.sizeBytes || sha256(bytes) !== entry.sha256)
-        throw new Error('VOICE_PREVIEW_STAGING_CHANGED');
-      let head: Awaited<ReturnType<PreviewObjectStore['head']>>;
-      try {
-        head = await objects.head(entry.objectKey);
-      } catch (error) {
-        if (!objectMissing(error)) throw error;
-        await objects.putAudio!(entry.objectKey, bytes, 'mp3', entry.sha256, signal);
-        uploaded = true;
-        head = await objects.head(entry.objectKey);
+      if (entry.reference && entry.reference.assetId !== entry.assetId) {
+        const reference = entry.reference;
+        const { etag, uploaded: wrote } = await receiveRecording(
+          objects,
+          assets,
+          plan.ownerId,
+          audioVideoReferenceKey(reference.assetId),
+          reference,
+          () => stagedBytes(resolve(options.stagingDirectory, 'references', entry.file), reference),
+          signal,
+        );
+        uploaded += Number(wrote);
+        await publishVoiceReference(assets, plan.ownerId, { ...reference, etag });
+        if (!wrote)
+          await objects.ensureAudioPrivate!(
+            audioVideoReferenceKey(reference.assetId),
+            { sizeBytes: reference.sizeBytes, sha256: reference.sha256, etag },
+            signal,
+          );
       }
-      assertPreviewObject(head, entry);
-      if (!uploaded) await plannedVoice(providerPool, plan, entry);
-      try {
-        await assets.publishAudio({
-          assetId: entry.assetId,
-          ownerId: plan.ownerId,
-          filename: PREVIEW_ASSET_FILENAME,
-          contentType: 'audio/mpeg',
-          sizeBytes: entry.sizeBytes,
-          key: entry.objectKey,
-          etag: head.etag,
-        });
-      } catch (error) {
-        if (!(error instanceof Error && 'code' in error && error.code === 'ASSET_SOURCE_CHANGED'))
-          throw error;
-        // An older preview may have been recorded under its source filename before it was bound.
-        assertPreviewAsset(await assets.owned(entry.assetId, plan.ownerId), entry, head.etag);
-      }
-      if (!uploaded) await ensurePrivate(entry, head.etag);
       const providerClient = await providerPool.connect();
       try {
         return { status: await bindPreviewVoice(providerClient, plan, entry), uploaded };
@@ -580,12 +748,232 @@ export async function applyVoicePreviewMigration(
   });
   const report = { bound: 0, existing: 0, uploaded: 0, reconciled: 0, failed: 0 };
   for (const result of results) {
-    if (result.uploaded) report.uploaded++;
+    report.uploaded += result.uploaded;
     if (result.status === 'failed') report.failed++;
     else {
       report[result.status]++;
-      if (!result.uploaded && result.status === 'bound') report.reconciled++;
+      if (result.uploaded === 0 && result.status === 'bound') report.reconciled++;
     }
   }
   return report;
+}
+
+export async function deliverVoiceImportHolders(
+  providerPool: Pool,
+  assetPool: Pool,
+  voiceRefs: readonly string[],
+) {
+  if (!voiceRefs.length) return { delivered: 0, pending: 0 };
+  const pending = async () =>
+    (
+      await providerPool.query<{ event_id: string }>(
+        `SELECT o.event_id FROM mio_audio_asset_outbox o
+      JOIN mio_provider_voices v ON (o.payload->'holders'->0->>'holderId')=v.id::text
+      JOIN mio_provider_configs p ON p.id=v.provider_id AND p.owner_id=o.owner_id
+      WHERE v.id=ANY($1::uuid[]) AND o.delivered_at IS NULL AND o.payload->'history' IS NULL
+       AND jsonb_array_length(o.payload->'holders')=1
+       AND o.payload#>>'{holders,0,holderType}'='provider_voice'
+       AND (o.payload#>'{holders,0,assetIds}') ? v.video_reference_asset_id::text
+      ORDER BY o.event_seq`,
+        [voiceRefs],
+      )
+    ).rows.map(({ event_id }) => event_id);
+  const query = providerPool.query.bind(providerPool);
+  const outbox = createAudioAssetOutbox(query, async (action) => {
+    const client = await providerPool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await action(client.query.bind(client));
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  });
+  const assets = new AssetStore(assetPool);
+  const receive = (id: string, event: Parameters<AssetStore['applyAudioAssetEvent']>[1]) =>
+    assets.applyAudioAssetEvent(id, event);
+  const first = await pending();
+  let last = first;
+  while (last.length) {
+    await outbox.deliverVoiceImports(last, receive);
+    const remaining = await pending();
+    if (remaining.length >= last.length) break;
+    last = remaining;
+  }
+  return { delivered: first.length - last.length, pending: last.length };
+}
+
+interface CloneReferenceTarget {
+  id: string;
+  owner_id: string;
+  preview_asset_id: string | null;
+}
+
+export async function backfillClonedVoiceReferences(
+  providerPool: Pool,
+  assetPool: Pool,
+  objects: PreviewObjectStore | undefined,
+  ownerId?: string,
+) {
+  const { rows } = await providerPool.query<
+    CloneReferenceTarget & { video_reference_asset_id: string | null }
+  >(
+    `SELECT v.id,p.owner_id,v.preview_asset_id,v.video_reference_asset_id FROM mio_provider_voices v
+     JOIN mio_provider_configs p ON p.id=v.provider_id
+     WHERE v.source='voice_cloning' AND v.present AND v.clone_status='ready' AND v.deleted_at IS NULL
+      AND ($1::text IS NULL OR p.owner_id=$1)
+      AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts x WHERE x.user_id=p.owner_id)
+     ORDER BY v.id`,
+    [ownerId ?? null],
+  );
+  const targets = rows.filter((row) => !row.video_reference_asset_id);
+  const report = {
+    matched: rows.length,
+    missing: targets.length,
+    bound: 0,
+    failed: 0,
+    delivered: 0,
+    pending: 0,
+  };
+  if (!objects) return report;
+  if (!objects.putAudio || !objects.ensureAudioPrivate || !objects.readAudio)
+    throw new Error('VOICE_PREVIEW_COS_WRITE_UNAVAILABLE');
+  const assets = new AssetStore(assetPool);
+  for (const target of targets) {
+    try {
+      await backfillCloneReference(providerPool, assets, objects, target);
+      report.bound++;
+    } catch {
+      report.failed++;
+    }
+  }
+  return {
+    ...report,
+    ...(await deliverVoiceImportHolders(
+      providerPool,
+      assetPool,
+      rows.map(({ id }) => id),
+    )),
+  };
+}
+
+async function backfillCloneReference(
+  providerPool: Pool,
+  assets: AssetStore,
+  objects: PreviewObjectStore,
+  target: CloneReferenceTarget,
+) {
+  if (!target.preview_asset_id) throw new Error('VOICE_PREVIEW_SOURCE_INVALID');
+  const preview = await assets.owned(target.preview_asset_id, target.owner_id);
+  if (
+    preview.state !== 'ready' ||
+    !preview.raw_key ||
+    !preview.source_etag ||
+    !preview.content_type.startsWith('audio/')
+  )
+    throw new Error('VOICE_PREVIEW_SOURCE_INVALID');
+  const signal = AbortSignal.timeout(120_000);
+  const directory = await mkdtemp(resolve(tmpdir(), 'mio-clone-reference-'));
+  try {
+    const source = resolve(directory, 'audition');
+    const bytes = await objects.readAudio!(
+      preview.raw_key,
+      preview.source_etag,
+      Number(preview.size_bytes),
+      signal,
+    );
+    if (bytes.length !== Number(preview.size_bytes))
+      throw new Error('VOICE_PREVIEW_SOURCE_CHANGED');
+    await writeFile(source, bytes, { mode: 0o600 });
+    const media = await inspectAudioFile(source, 'output', signal);
+    if (media.mimeType !== preview.content_type || media.durationMs < minDurationMs)
+      throw new Error('VOICE_PREVIEW_SOURCE_INVALID');
+    const reference =
+      media.format === 'mp3' && media.codec === 'mp3' && media.durationMs <= maxDurationMs
+        ? { assetId: preview.id, durationMs: media.durationMs }
+        : await publishClippedClone(
+            assets,
+            objects,
+            preview,
+            source,
+            resolve(directory, 'reference.mp3'),
+            media.durationMs,
+            signal,
+          );
+    await bindClonedReference(providerPool, target, reference);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+async function publishClippedClone(
+  assets: AssetStore,
+  objects: PreviewObjectStore,
+  preview: AssetRow,
+  source: string,
+  output: string,
+  durationMs: number,
+  signal: AbortSignal,
+) {
+  const clip = await makeVoiceReference(source, output, durationMs, signal);
+  const assetId = voiceReferenceAssetId(preview.id);
+  const recording = {
+    assetId,
+    sizeBytes: clip.size,
+    sha256: clip.sha256,
+    durationMs: clip.durationMs,
+  };
+  const { etag, uploaded } = await receiveRecording(
+    objects,
+    assets,
+    preview.owner_id,
+    audioVideoReferenceKey(assetId),
+    recording,
+    () => stagedBytes(output, recording),
+    signal,
+  );
+  await publishVoiceReference(assets, preview.owner_id, { ...recording, etag });
+  if (!uploaded)
+    await objects.ensureAudioPrivate!(
+      audioVideoReferenceKey(assetId),
+      { sizeBytes: recording.sizeBytes, sha256: recording.sha256, etag },
+      signal,
+    );
+  return recording;
+}
+
+async function bindClonedReference(
+  pool: Pool,
+  target: CloneReferenceTarget,
+  reference: { assetId: string; durationMs: number },
+) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const changed = await client.query(
+      `UPDATE mio_provider_voices v SET video_reference_asset_id=$4,video_reference_duration_ms=$5,updated_at=now()
+       FROM mio_provider_configs p WHERE p.id=v.provider_id AND v.id=$1 AND p.owner_id=$2
+        AND v.preview_asset_id=$3 AND v.source='voice_cloning' AND v.present AND v.clone_status='ready'
+        AND v.deleted_at IS NULL AND v.video_reference_asset_id IS NULL
+        AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts x WHERE x.user_id=p.owner_id)`,
+      [
+        target.id,
+        target.owner_id,
+        target.preview_asset_id,
+        reference.assetId,
+        reference.durationMs,
+      ],
+    );
+    if (changed.rowCount) await enqueueAudioVoiceAssets(client.query.bind(client), target.id);
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 }

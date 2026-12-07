@@ -1,14 +1,22 @@
+import { execFileSync } from 'node:child_process';
 import { makeAudioRouteFixture } from '../providers/fixtures/onelink-audio-route.ts';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Pool } from 'pg';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
+import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
+import { createAudioStore } from '../../src/audio/jobs/store.ts';
+import { createMediaAssetGc } from '../../src/assets/gc.ts';
+import { AssetStore } from '../../src/assets/store.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
 import {
   applyVoicePreviewMigration,
+  backfillClonedVoiceReferences,
+  deliverVoiceImportHolders,
+  planAllVoicePreviewMigrations,
   loadStagedVoicePreviews,
   planVoicePreviewMigration,
   stageVoicePreviews,
@@ -140,6 +148,14 @@ class FakeObjects implements PreviewObjectStore {
     this.privateKeys.add(key);
     return { key, sizeBytes: body.length, sha256: digest, etag };
   }
+  async readAudio(key: string, etag: string, sizeBytes: number, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const object = this.objects.get(key);
+    if (!object || object.etag !== etag || object.bytes.length !== sizeBytes)
+      throw new Error('FIXTURE_AUDIO_IDENTITY');
+    return object.bytes;
+  }
+
   async ensureAudioPrivate(
     key: string,
     expected: { sizeBytes: number; sha256?: string; etag: string },
@@ -617,4 +633,220 @@ it('binds different voices concurrently under config SHARE while rotation and sa
       )
     ).rows[0].n,
   ).toBe(2);
+});
+
+function writeMp3(file: string, duration: number) {
+  execFileSync(
+    'ffmpeg',
+    [
+      '-nostdin',
+      '-y',
+      '-v',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=300:sample_rate=32000',
+      '-t',
+      String(duration),
+      '-c:a',
+      'libmp3lame',
+      file,
+    ],
+    { timeout: 10_000, stdio: 'ignore' },
+  );
+}
+
+function audioProtection(objects: FakeObjects) {
+  const domain = new AccountDomainStore(pool);
+  const audio = createAudioStore(pool.query.bind(pool), (run) =>
+    domain.transaction('voice-test', (client) => run(client.query.bind(client))),
+  );
+  const gc = createMediaAssetGc(
+    new AccountDomainStore(assets),
+    {
+      head: objects.head.bind(objects),
+      copy: async () => {},
+      delete: async () => {},
+      uploadUrl: () => '',
+      downloadUrl: () => '',
+    },
+    [
+      {
+        type: 'audio',
+        read: async (owner) => [
+          { type: 'audio', id: owner, assetIds: await audio.gcAssetIds(owner) },
+        ],
+      },
+    ],
+    false,
+  );
+  return { audio, gc };
+}
+
+it('stages an actual long MP3, preserves the preview, and transfers the independent anchor after a provider bind interruption', async () => {
+  const fixture = await stageFixture({ voiceA: 'voice-a.mp3' });
+  writeMp3(join(fixture.source, 'voice-a.mp3'), 7);
+  const options = { stagingDirectory: fixture.staging };
+  const staged = await stageVoicePreviews({
+    ...options,
+    sourceManifest: fixture.manifest,
+    sourceDirectory: fixture.source,
+  });
+  expect(staged.entries[0]?.durationMs).toBe(7000);
+  expect(staged.entries[0]?.shortReference?.durationMs).toBe(4000);
+
+  const ownerId = randomUUID(),
+    secondOwnerId = randomUUID(),
+    unregistered = randomUUID();
+  const modelId = 'speech-voice-anchors-' + randomUUID();
+  const provider = await createTarget(ownerId, modelId, ['voiceA']);
+  await createTarget(secondOwnerId, modelId, ['voiceA', 'other']);
+  await createTarget(unregistered, modelId, ['different']);
+  const plans = await planAllVoicePreviewMigrations(pool, {
+    ...options,
+    modelId,
+    whitelist: false,
+  });
+  expect(plans.map((plan) => plan.ownerId).sort()).toEqual([ownerId, secondOwnerId].sort());
+  const plan = plans.find((target) => target.ownerId === ownerId)!;
+  const [entry] = plan.entries;
+  expect(entry!.reference?.assetId).not.toBe(entry!.assetId);
+  const referenceId = entry!.reference!.assetId;
+  const other = plans.find((target) => target.ownerId === secondOwnerId)!;
+  expect(other.entries[0]!.reference!.assetId).not.toBe(referenceId);
+
+  const objects = new FakeObjects();
+  const { gc } = audioProtection(objects);
+  const apply = () => applyVoicePreviewMigration(pool, assets, objects, plan, options);
+  await pool.query('DELETE FROM mio_provider_voices WHERE id=$1', [entry!.voiceRef]);
+  await expect(apply()).resolves.toEqual({
+    bound: 0,
+    existing: 0,
+    uploaded: 2,
+    reconciled: 0,
+    failed: 1,
+  });
+  expect(await gc.inspect(ownerId, referenceId)).toBeNull();
+  expect(
+    (
+      await assets.query('SELECT holder_type FROM mio_asset_holders WHERE asset_id=$1', [
+        referenceId,
+      ])
+    ).rows,
+  ).toEqual([{ holder_type: 'asset' }]);
+
+  await pool.query(
+    "INSERT INTO mio_provider_voices(id,provider_id,source,upstream_id,name,descriptions,seen_seq) VALUES($1,$2,'system','voiceA','voiceA','[]',1)",
+    [entry!.voiceRef, provider],
+  );
+  await expect(apply()).resolves.toEqual({
+    bound: 1,
+    existing: 0,
+    uploaded: 0,
+    reconciled: 1,
+    failed: 0,
+  });
+  await expect(
+    applyVoicePreviewMigration(pool, assets, objects, other, options),
+  ).resolves.toMatchObject({ bound: 1, uploaded: 2 });
+  await expect(
+    deliverVoiceImportHolders(
+      pool,
+      assets,
+      plans.flatMap((target) => target.entries.map((v) => v.voiceRef)),
+    ),
+  ).resolves.toEqual({ delivered: 2, pending: 0 });
+  expect(
+    (
+      await assets.query(
+        `SELECT a.owner_id,a.asset_kind,a.storage_class,a.content_type,h.holder_type,
+      EXISTS(SELECT 1 FROM mio_storage_objects s WHERE s.object_key=a.raw_key AND s.owner_id=a.owner_id) AS charged
+     FROM mio_assets a JOIN mio_asset_holders h ON h.owner_id=a.owner_id AND h.asset_id=a.id WHERE a.id=$1`,
+        [referenceId],
+      )
+    ).rows,
+  ).toEqual([
+    {
+      owner_id: ownerId,
+      asset_kind: 'derived',
+      storage_class: 'internal',
+      content_type: 'audio/mpeg',
+      holder_type: 'provider_voice',
+      charged: false,
+    },
+  ]);
+  expect(await gc.inspect(ownerId, referenceId)).toBeNull();
+  await expect(apply()).resolves.toEqual({
+    bound: 0,
+    existing: 1,
+    uploaded: 0,
+    reconciled: 0,
+    failed: 0,
+  });
+});
+
+it('backfills a historical cloned audition without another supplier invocation and releases its anchor on voice deletion', async () => {
+  const root = await temporaryRoot();
+  const file = join(root, 'audition.mp3');
+  writeMp3(file, 8);
+  const bytes = await readFile(file);
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  const owner = randomUUID(),
+    voiceRef = randomUUID(),
+    preview = randomUUID();
+  const provider = await createTarget(owner, 'historical-model-' + randomUUID(), []);
+  const objects = new FakeObjects();
+  const key = 'mio/raw/' + preview + '/voice-preview.mp3';
+  const saved = await objects.putAudio(key, bytes, 'mp3', digest, new AbortController().signal);
+  await new AssetStore(assets).publishAudio({
+    assetId: preview,
+    ownerId: owner,
+    filename: 'voice-preview.mp3',
+    contentType: 'audio/mpeg',
+    sizeBytes: bytes.length,
+    key,
+    etag: saved.etag,
+  });
+  await pool.query(
+    "INSERT INTO mio_provider_voices(id,provider_id,source,upstream_id,name,descriptions,seen_seq,preview_asset_id) VALUES($1,$2,'voice_cloning','historical','historical','[]',1,$3)",
+    [voiceRef, provider, preview],
+  );
+  const backfill = () => backfillClonedVoiceReferences(pool, assets, objects, owner);
+  expect(await backfill()).toMatchObject({
+    matched: 1,
+    missing: 1,
+    bound: 1,
+    failed: 0,
+    delivered: 1,
+    pending: 0,
+  });
+  expect(await backfill()).toMatchObject({
+    matched: 1,
+    missing: 0,
+    bound: 0,
+    failed: 0,
+    delivered: 0,
+    pending: 0,
+  });
+  const [row] = (
+    await pool.query(
+      'SELECT preview_asset_id,video_reference_asset_id,video_reference_duration_ms FROM mio_provider_voices WHERE id=$1',
+      [voiceRef],
+    )
+  ).rows;
+  expect(row).toMatchObject({ preview_asset_id: preview, video_reference_duration_ms: 4000 });
+  const referenceId = row.video_reference_asset_id;
+  expect(referenceId).not.toBe(preview);
+  expect(objects.uploads).toHaveLength(2);
+  const { audio, gc } = audioProtection(objects);
+  expect(await gc.inspect(owner, referenceId)).toBeNull();
+  await audio.deleteVoice(owner, voiceRef);
+  await audio.assetOutbox.deliver(
+    new AssetStore(assets).applyAudioAssetEvent.bind(new AssetStore(assets)),
+  );
+  expect(await gc.inspect(owner, referenceId)).toMatchObject({
+    assetId: referenceId,
+    ownerId: owner,
+  });
 });

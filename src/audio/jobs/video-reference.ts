@@ -19,6 +19,7 @@ export function voiceReferenceForInspection(previewAssetId: string, inspection: 
   if (inspection.videoReference) return inspection.videoReference;
   if (
     inspection.format === 'mp3' &&
+    inspection.codec === 'mp3' &&
     inspection.durationMs >= minDurationMs &&
     inspection.durationMs <= maxDurationMs
   )

@@ -126,20 +126,21 @@ export function createAudioAssetOutbox(
       );
       return true;
     });
-  const deliverRows = async (receive: Receive) => {
+  const deliverRows = async (receive: Receive, eventIds?: readonly string[]) => {
     const lease = createId();
     const { rows } = await query<{ event_id: string; payload: AudioAssetEvent }>(
       `UPDATE mio_audio_asset_outbox SET lease_id=$1,lease_until=statement_timestamp()+interval '30 seconds'
        WHERE event_id IN (
          SELECT o.event_id FROM mio_audio_asset_outbox o
          WHERE o.delivered_at IS NULL AND o.next_attempt_at<=statement_timestamp()
+         AND ($2::uuid[] IS NULL OR o.event_id=ANY($2::uuid[]))
          AND (o.lease_until IS NULL OR o.lease_until<=statement_timestamp())
          AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=o.owner_id)
          AND NOT EXISTS(SELECT 1 FROM mio_audio_asset_outbox prior
            WHERE prior.owner_id=o.owner_id AND prior.delivered_at IS NULL AND prior.event_seq<o.event_seq)
          ORDER BY o.event_seq LIMIT 20 FOR UPDATE SKIP LOCKED)
        RETURNING event_id,payload`,
-      [lease],
+      [lease, eventIds ?? null],
     );
     for (const row of rows) {
       const eligible = await query(
@@ -184,6 +185,9 @@ export function createAudioAssetOutbox(
       return (running ??= deliverRows(receive).finally(() => {
         running = undefined;
       }));
+    },
+    async deliverVoiceImports(eventIds: readonly string[], receive: Receive) {
+      if (eventIds.length) await deliverRows(receive, eventIds);
     },
     /** A clone is not runnable until its persisted sample pin has reached the media database. */
     async admit(jobId: string, receive: Receive): Promise<void> {

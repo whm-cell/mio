@@ -97,6 +97,7 @@ export class AudioWorker {
         !assetId ||
         inspection.durationMs < AUDIO_VIDEO_REFERENCE.minDurationMs ||
         (inspection.format === 'mp3' &&
+          inspection.codec === 'mp3' &&
           inspection.durationMs <= AUDIO_VIDEO_REFERENCE.maxDurationMs)
       ) {
         return inspection;

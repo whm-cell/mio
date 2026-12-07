@@ -184,28 +184,38 @@ export class AssetStore {
     try {
       await client.query('BEGIN');
       await lockAssetOwner(client, input.ownerId);
+      const values = [
+        input.assetId,
+        input.ownerId,
+        input.filename,
+        input.contentType,
+        input.sizeBytes,
+        input.key,
+        input.etag,
+        input.assetKind ?? 'original',
+        input.storageClass ?? 'content',
+      ];
       const result = await client.query(
         `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,expires_at,staging_deleted_at,asset_kind,storage_class)
-       VALUES($1,$2,$3,$4,$5,$6,$6,'ready',$7,now(),now(),$8,$9)
-       ON CONFLICT(id) DO UPDATE SET id=EXCLUDED.id
-       WHERE mio_assets.owner_id=EXCLUDED.owner_id AND mio_assets.state='ready'
-         AND mio_assets.raw_key=EXCLUDED.raw_key AND mio_assets.source_etag=EXCLUDED.source_etag
-         AND mio_assets.size_bytes=EXCLUDED.size_bytes AND mio_assets.content_type=EXCLUDED.content_type
-         AND mio_assets.filename=EXCLUDED.filename AND mio_assets.asset_kind=EXCLUDED.asset_kind
-         AND mio_assets.storage_class=EXCLUDED.storage_class`,
-        [
-          input.assetId,
-          input.ownerId,
-          input.filename,
-          input.contentType,
-          input.sizeBytes,
-          input.key,
-          input.etag,
-          input.assetKind ?? 'original',
-          input.storageClass ?? 'content',
-        ],
+         VALUES($1,$2,$3,$4,$5,$6,$6,'ready',$7,now(),now(),$8,$9)
+         ON CONFLICT(id) DO NOTHING`,
+        values,
       );
-      if (!result.rowCount) throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+      if (!result.rowCount) {
+        const existing = await client.query(
+          `SELECT id FROM mio_assets WHERE id=$1 AND owner_id=$2 AND filename=$3
+           AND content_type=$4 AND size_bytes=$5 AND raw_key=$6 AND state='ready'
+           AND source_etag=$7 AND asset_kind=$8 AND storage_class=$9`,
+          values,
+        );
+        if (!existing.rowCount) throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+      } else if (input.storageClass === 'internal') {
+        // Keep the media row live until the provider's ordered holder event takes over.
+        await client.query(
+          "INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id) VALUES($1,$2::uuid,'asset',$2::uuid::text)",
+          [input.ownerId, input.assetId],
+        );
+      }
       await client.query('COMMIT');
     } catch (error) {
       await client.query('ROLLBACK');

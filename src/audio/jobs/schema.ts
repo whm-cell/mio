@@ -75,12 +75,17 @@ INSERT INTO mio_audio_asset_outbox(event_id,owner_id,payload)
 INSERT INTO mio_audio_asset_outbox(event_id,owner_id,payload)
  SELECT md5('mio:audio-voice-holder:'||v.id::text)::uuid,p.owner_id,
    jsonb_build_object('ownerId',p.owner_id,'bootstrapAssetIds',
-     to_jsonb(array_remove(ARRAY[v.preview_asset_id::text],NULL)),'holders',jsonb_build_array(
+     to_jsonb(refs.published),'holders',jsonb_build_array(
      jsonb_build_object('holderType','provider_voice','holderId',v.id,'assetIds',
-       to_jsonb(array_remove(ARRAY[v.preview_asset_id::text,j.input->>'sampleAssetId'],NULL)))))
+       to_jsonb(refs.published ||
+         CASE WHEN j.input->>'sampleAssetId'=ANY(refs.published) OR j.input->>'sampleAssetId' IS NULL
+           THEN ARRAY[]::text[] ELSE ARRAY[j.input->>'sampleAssetId'] END))))
  FROM mio_provider_voices v JOIN mio_provider_configs p ON p.id=v.provider_id
  LEFT JOIN mio_audio_jobs j ON j.id=v.local_clone_job_id AND j.owner_id=p.owner_id
- WHERE (v.preview_asset_id IS NOT NULL OR j.input->>'sampleAssetId' IS NOT NULL)
+ CROSS JOIN LATERAL (SELECT array_remove(ARRAY[v.preview_asset_id::text,
+   CASE WHEN v.video_reference_asset_id IS DISTINCT FROM v.preview_asset_id
+     THEN v.video_reference_asset_id::text END],NULL) AS published) refs
+ WHERE (cardinality(refs.published)>0 OR j.input->>'sampleAssetId' IS NOT NULL)
  AND v.clone_status='ready' AND v.deleted_at IS NULL
  AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=p.owner_id)
  ORDER BY v.created_at,v.id ON CONFLICT(event_id) DO NOTHING;`;

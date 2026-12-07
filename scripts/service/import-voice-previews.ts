@@ -8,6 +8,9 @@ import { readProviderConfig } from '../../src/providers/config.ts';
 import { checkProviderSchema } from '../../src/providers/schema.ts';
 import {
   applyVoicePreviewMigration,
+  backfillClonedVoiceReferences,
+  deliverVoiceImportHolders,
+  planAllVoicePreviewMigrations,
   planVoicePreviewMigration,
   stageVoicePreviews,
 } from './voice-preview-migration.ts';
@@ -15,11 +18,15 @@ import {
 const usage = `Usage:
   audio:previews:import --stage --source-manifest <file> --source-directory <dir> [--staging-directory <dir>]
   audio:previews:import --owner-id <id> --model-id <id> [--staging-directory <dir>]
-  audio:previews:import --apply --owner-id <id> --model-id <id> [--staging-directory <dir>] [--concurrency <1..8>]`;
+  audio:previews:import [--apply] --all-owners --model-id <id> [--staging-directory <dir>] [--concurrency <1..8>]
+  audio:previews:import --apply --owner-id <id> --model-id <id> [--staging-directory <dir>] [--concurrency <1..8>]
+  audio:previews:import --backfill-clones [--apply] [--owner-id <id>]`;
 
 interface Arguments {
   stage: boolean;
   apply: boolean;
+  allOwners: boolean;
+  backfillClones: boolean;
   sourceManifest?: string;
   sourceDirectory?: string;
   stagingDirectory: string;
@@ -32,6 +39,8 @@ function argumentsFrom(argv: string[]): Arguments {
   const result: Arguments = {
     stage: false,
     apply: false,
+    allOwners: false,
+    backfillClones: false,
     stagingDirectory: '.runtime/dev/voice-previews',
     concurrency: 4,
   };
@@ -40,6 +49,8 @@ function argumentsFrom(argv: string[]): Arguments {
     if (key === '--') continue;
     if (key === '--stage') result.stage = true;
     else if (key === '--apply') result.apply = true;
+    else if (key === '--all-owners') result.allOwners = true;
+    else if (key === '--backfill-clones') result.backfillClones = true;
     else if (
       [
         '--source-manifest',
@@ -60,12 +71,24 @@ function argumentsFrom(argv: string[]): Arguments {
       else result.concurrency = Number(value);
     } else throw new Error(usage);
   }
-  if (result.stage === result.apply && result.stage) throw new Error(usage);
   if (result.stage) {
-    if (!result.sourceManifest || !result.sourceDirectory || result.ownerId || result.modelId)
+    if (
+      result.apply ||
+      result.allOwners ||
+      result.backfillClones ||
+      !result.sourceManifest ||
+      !result.sourceDirectory ||
+      result.ownerId ||
+      result.modelId
+    )
       throw new Error(usage);
-  } else if (!result.ownerId || !result.modelId || result.sourceManifest || result.sourceDirectory)
-    throw new Error(usage);
+  } else {
+    if (result.sourceManifest || result.sourceDirectory) throw new Error(usage);
+    if (result.backfillClones) {
+      if (result.allOwners || result.modelId) throw new Error(usage);
+    } else if (!result.modelId || Boolean(result.ownerId) === result.allOwners)
+      throw new Error(usage);
+  }
   if (!Number.isInteger(result.concurrency) || result.concurrency < 1 || result.concurrency > 8)
     throw new Error(usage);
   return result;
@@ -107,42 +130,75 @@ export async function runVoicePreviewImport(argv: string[]): Promise<number> {
   try {
     await checkAssetSchema(assetPool);
     await checkProviderSchema(providerPool);
-    const plan = await planVoicePreviewMigration(providerPool, {
-      ownerId: args.ownerId!,
+    const config = args.apply ? readAssetConfig() : undefined;
+    if (args.apply && !config) throw new Error('VOICE_PREVIEW_COS_CONFIG_REQUIRED');
+    const objects = config && createCosStorage(config);
+    if (args.backfillClones) {
+      const report = await backfillClonedVoiceReferences(
+        providerPool,
+        assetPool,
+        objects,
+        args.ownerId,
+      );
+      console.log(
+        JSON.stringify({
+          mode: args.apply ? 'backfill-clones-apply' : 'backfill-clones-preview',
+          ...report,
+        }),
+      );
+      return report.failed === 0 && report.pending === 0 ? 0 : 1;
+    }
+    const options = {
       modelId: args.modelId!,
       whitelist: Boolean(providerConfig.catalogWhitelist),
       stagingDirectory: resolve(args.stagingDirectory),
-    });
-    if (!args.apply) {
+    };
+    const plans = args.allOwners
+      ? await planAllVoicePreviewMigrations(providerPool, options)
+      : [await planVoicePreviewMigration(providerPool, { ...options, ownerId: args.ownerId! })];
+    const entries = plans.flatMap((plan) => plan.entries);
+    const shortReferences = entries.filter((entry) => entry.reference);
+    if (!objects) {
+      const alreadyBound = entries.filter((entry) => entry.alreadyBound).length;
       console.log(
         JSON.stringify({
           mode: 'preview',
-          ownerId: plan.ownerId,
-          modelId: plan.modelId,
-          providerId: plan.providerId,
-          count: plan.entries.length,
-          totalBytes: plan.totalBytes,
-          alreadyBound: plan.entries.filter((entry) => entry.alreadyBound).length,
-          pending: plan.entries.filter((entry) => !entry.alreadyBound).length,
+          modelId: options.modelId,
+          owners: plans.length,
+          ...(!args.allOwners ? { ownerId: args.ownerId, providerId: plans[0]!.providerId } : {}),
+          count: entries.length,
+          totalBytes: plans.reduce((sum, plan) => sum + plan.totalBytes, 0),
+          alreadyBound,
+          pending: entries.length - alreadyBound,
+          shortReferences: shortReferences.length,
           writes: 0,
         }),
       );
       return 0;
     }
-    const config = readAssetConfig();
-    if (!config) throw new Error('VOICE_PREVIEW_COS_CONFIG_REQUIRED');
-    const report = await applyVoicePreviewMigration(
+    const totals = { bound: 0, existing: 0, uploaded: 0, reconciled: 0, failed: 0 };
+    for (const plan of plans) {
+      const report = await applyVoicePreviewMigration(providerPool, assetPool, objects, plan, {
+        stagingDirectory: options.stagingDirectory,
+        concurrency: args.concurrency,
+      });
+      for (const key of Object.keys(totals) as (keyof typeof totals)[]) totals[key] += report[key];
+    }
+    const holds = await deliverVoiceImportHolders(
       providerPool,
       assetPool,
-      createCosStorage(config),
-      plan,
-      {
-        stagingDirectory: resolve(args.stagingDirectory),
-        concurrency: args.concurrency,
-      },
+      shortReferences.map(({ voiceRef }) => voiceRef),
     );
-    console.log(JSON.stringify({ mode: 'apply', ...report, count: plan.entries.length }));
-    return report.failed === 0 ? 0 : 1;
+    console.log(
+      JSON.stringify({
+        mode: 'apply',
+        ...totals,
+        ...holds,
+        count: entries.length,
+        owners: plans.length,
+      }),
+    );
+    return totals.failed === 0 && holds.pending === 0 ? 0 : 1;
   } finally {
     await Promise.all([providerPool.end(), assetPool.end()]);
   }

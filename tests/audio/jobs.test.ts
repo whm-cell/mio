@@ -1544,6 +1544,12 @@ it('preserves the full clone audition and resumes the same private reference che
       )
       .then(({ rows }) => rows.map((row) => row.asset_id).sort());
   expect(await held()).toEqual([sampleId, output!.assetId, privateAsset!.assetId].sort());
+  // The legacy holder migration must carry today's anchor, including when its stable
+  // event ID has not yet been allocated for a voice first published by current A.
+  await pool.query(providerSchemaSQL);
+  await pool.query(providerSchemaSQL);
+  await drain();
+  expect(await held()).toEqual([sampleId, output!.assetId, privateAsset!.assetId].sort());
   const { call } = await workbenchHttp(f);
   expect((await call('/voices/' + ready.voiceRef, 'DELETE')).status).toBe(204);
   await drain();

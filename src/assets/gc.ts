@@ -421,6 +421,10 @@ type MediaGcInspection =
 interface RegisteredObject {
   id: string;
   raw_key: string;
+  readonly asset_kind: string;
+  readonly storage_class: string;
+  readonly content_type: string;
+  readonly filename: string;
 }
 interface MediaPackFile {
   readonly id: string | null;
@@ -458,6 +462,10 @@ function liveHolderConditions(tables: ReadonlySet<string>, audioSource: boolean)
         OR a.staging_key=a.raw_key AND a.raw_key='mio/raw/'||a.id::text||'/'||a.id::text
           AND a.content_type='image/webp' AND a.filename ~ '^avatar-[0-9a-f-]{36}\\.webp$'
       )`,
+    `h.holder_type='asset' AND h.holder_id=a.id::text AND a.asset_kind='derived'
+      AND a.storage_class='internal' AND a.content_type='audio/mpeg'
+      AND a.filename IN ('voice-preview.mp3','voice-reference.mp3') AND a.source_etag IS NOT NULL
+      AND a.staging_key=a.raw_key AND a.raw_key='mio/raw/'||a.id::text||'/'||a.filename`,
     `h.holder_type='asset' AND h.holder_id=a.id::text AND a.staging_key=a.raw_key
       AND a.asset_kind='original' AND a.content_type LIKE 'audio/%'
       ${audioSource ? "AND a.filename='voice-preview.mp3'" : ''}`,
@@ -587,7 +595,17 @@ async function packFiles(
 function originalKey(asset: RegisteredObject): boolean {
   const [scope, category, group, ...path] = asset.raw_key.split('/');
   if (scope !== 'mio' || group === undefined || !isUuidV4(group)) return false;
-  if (category === 'raw') return group === asset.id && path.length === 1 && isUuidV4(path[0]!);
+  if (category === 'raw') {
+    if (group !== asset.id || path.length !== 1) return false;
+    return (
+      isUuidV4(path[0]!) ||
+      (asset.asset_kind === 'derived' &&
+        asset.storage_class === 'internal' &&
+        asset.content_type === 'audio/mpeg' &&
+        asset.filename === path[0] &&
+        (path[0] === 'voice-preview.mp3' || path[0] === 'voice-reference.mp3'))
+    );
+  }
   if (category !== 'derived') return false;
   if (path.length === 1) return group === asset.id && path[0] === 'avatar.webp';
   if (path.length !== 2) return false;
@@ -662,7 +680,7 @@ async function freezeMediaAsset(
 ): Promise<MediaGcInspection> {
   const root = (
     await client.query<RegisteredObject>(
-      `SELECT id,raw_key FROM mio_assets WHERE owner_id=$1 AND id=$2 AND state='ready'
+      `SELECT id,raw_key,asset_kind,storage_class,content_type,filename FROM mio_assets WHERE owner_id=$1 AND id=$2 AND state='ready'
       AND raw_key IS NOT NULL FOR UPDATE`,
       [ownerId, id],
     )
@@ -708,7 +726,7 @@ async function freezeMediaAsset(
   ];
   const assets = (
     await client.query<RegisteredObject>(
-      `SELECT id,raw_key FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND state='ready'
+      `SELECT id,raw_key,asset_kind,storage_class,content_type,filename FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND state='ready'
       AND raw_key IS NOT NULL ORDER BY id FOR UPDATE`,
       [ownerId, ids],
     )

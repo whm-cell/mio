@@ -995,7 +995,7 @@ it.each([
   },
 );
 
-it('uses name-only discovery and a bounded project style with closed visual card refs', () => {
+it('groups discovery names by kind and uses a bounded project style with closed visual card refs', () => {
   const roster = {
     known: [{ kind: 'character' as const, name: '阿青', aliases: [] }],
     listed: [{ kind: 'character' as const, name: '老白' }],
@@ -1008,10 +1008,13 @@ it('uses name-only discovery and a bounded project style with closed visual card
   const discovered = subjectDiscoverSpec.buildInput({ episodeId: refs[0]!.id, text, discovery });
   expect(subjectDiscoverSpec.templateVersion).toBe('drama.subject_discover@v1');
   expect(discovered.system).toContain('分类正确性守卫');
+  expect(discovered.system).toContain('跨类型同名时必须提供 kind');
+  expect(discovered.system).toContain('单段连续原文，禁止拼接或改写');
+  expect(discovered.system).not.toMatch(/石桥值夜人|木盒里压着一把钥匙/u);
   expect(discovered.sharedContext).toBeUndefined();
-  expect(discovered.prompt).toContain('local_verified_names">["阿青"]');
-  expect(discovered.prompt).toContain('episode_unresolved_names">["老白"]');
-  expect(discovered.prompt).toContain('other_project_names">["渡口"]');
+  expect(discovered.prompt).toContain('local_verified_names">{"character":["阿青"]}');
+  expect(discovered.prompt).toContain('episode_unresolved_names">{"character":["老白"]}');
+  expect(discovered.prompt).toContain('other_project_names">{"scene":["渡口"]}');
   expect(discovered.prompt).not.toContain('已审渡口描写');
   expect(discovered.prompt).not.toContain(xianxia.coreDna);
   expect(discovered.prompt).toContain(formatDataBlock('script', text));

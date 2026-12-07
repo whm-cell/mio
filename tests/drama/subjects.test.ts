@@ -192,6 +192,12 @@ const card = (ref = 'S01', data: Record<string, unknown> = {}) => ({
   ...data,
 });
 
+function cardRows(prompt: string) {
+  const data = /<mio_material name="subjects">(.+)<\/mio_material>/u.exec(prompt)?.[1];
+  if (!data) throw new Error('Expected visual card request.');
+  return JSON.parse(data) as { ref: string; name: string; scriptExcerpts: string }[];
+}
+
 it('merges discoveries before cards, reuses a complete known prop, and keeps each episode original evidence', async () => {
   const p = await project();
   const base = '/api/v1/drama-projects/' + p.id;
@@ -251,7 +257,7 @@ it('merges discoveries before cards, reuses a complete known prop, and keeps eac
   const captured = f.modelRequests.slice(before).map(({ body }) => promptMessages(body).join('\n'));
   expect(captured).toHaveLength(4);
   for (const request of captured.slice(0, 3)) {
-    expect(request).toContain('local_verified_names">["铜戒"]');
+    expect(request).toContain('local_verified_names">{"prop":["铜戒"]}');
     expect(request).not.toMatch(/visual_style|既有描述|displayPrompt|关键线索/);
   }
   const cardsPrompt = captured[3]!;
@@ -374,48 +380,83 @@ it.each([
   expect(f.modelRequests.length - before).toBe(purposes.length);
 });
 
-it('gives two exact distinct names separate cards when the script proves both spellings', async () => {
-  const p = await project();
-  const before = f.modelRequests.length;
-  const existingName = '型号 A  01';
-  const addedName = '型号 A 01';
-  const known = await subject(p.id, {
-    kind: 'prop',
-    name: existingName,
-    description: '旧型号',
-    displayPrompt: '',
-  });
-  const ep = await episode(p.id, 1, `柜台有 ${existingName} 与 ${addedName}，二者需要分别备查。`);
-  const { modelRef } = await f.chat();
-  f.respond(JSON.stringify({ added: [addedSubject(addedName, 'prop')] }));
-  f.respond(
-    JSON.stringify({
-      items: [
-        card('S01', { displayPrompt: '旧型号铜壳' }),
-        card('S02', { displayPrompt: '新型号铝壳' }),
-      ],
-    }),
-  );
-  const settled = await extractEpisodes(p.id, [ep.id], modelRef);
-  expect(settled).toMatchObject({
-    state: 'succeeded',
-    output: [
-      { name: existingName, displayPrompt: '旧型号铜壳' },
-      { name: addedName, displayPrompt: '新型号铝壳' },
-    ],
-  });
-  const captures = f.modelRequests.slice(before);
-  expect(captures).toHaveLength(2);
-  const prompt = promptMessages(captures[1]!.body).at(-1)!;
-  expect(prompt).toContain(`"ref":"S01","kind":"prop","name":"${existingName}"`);
-  expect(prompt).toContain(`"ref":"S02","kind":"prop","name":"${addedName}"`);
-  const { items } = await json<{ items: SubjectRow[] }>(
-    await call('/api/v1/drama-projects/' + p.id + '/subjects?episodeId=' + ep.id),
-  );
-  expect(items).toHaveLength(2);
-  expect(items.find(({ name }) => name === existingName)?.id).toBe(known.id);
-  expect(items.find(({ name }) => name === addedName)?.id).not.toBe(known.id);
-});
+it.each([false, true])(
+  'keeps folded appearances on their registered identities with two subjects=%s',
+  async (twoSubjects) => {
+    const p = await project();
+    const before = f.modelRequests.length;
+    const existingName = '型号 A  01';
+    const addedName = '型号 A 01';
+    const known = await subject(p.id, {
+      kind: 'prop',
+      name: existingName,
+      description: '旧型号',
+      displayPrompt: '',
+    });
+    const secondKnown = twoSubjects
+      ? await subject(p.id, {
+          kind: 'prop',
+          name: addedName,
+          description: '新型号',
+          displayPrompt: '',
+        })
+      : undefined;
+    const firstQuote = '第一柜有 ' + existingName + '。';
+    const secondQuote = '第二柜有 ' + addedName + '。';
+    const ep = await episode(p.id, 1, firstQuote + secondQuote);
+    const { modelRef } = await f.chat();
+    f.respond(JSON.stringify({ added: [addedSubject(addedName, 'prop')] }));
+    f.modelResponses.push(async (request) => {
+      const entries = cardRows(promptMessages(await request.json()).at(-1)!);
+      return protocolResponse(
+        request,
+        JSON.stringify({
+          items: entries.map(({ ref, name }) =>
+            card(ref, { displayPrompt: name === existingName ? '旧型号铜壳' : '新型号铝壳' }),
+          ),
+        }),
+      );
+    });
+    const settled = await extractEpisodes(p.id, [ep.id], modelRef);
+    expect(settled).toMatchObject({
+      state: 'succeeded',
+      output: expect.arrayContaining([
+        expect.objectContaining({
+          name: existingName,
+          displayPrompt: '旧型号铜壳',
+          evidence: [
+            { episodeId: ep.id, quotes: twoSubjects ? [firstQuote] : [firstQuote, secondQuote] },
+          ],
+        }),
+        ...(twoSubjects
+          ? [
+              expect.objectContaining({
+                name: addedName,
+                displayPrompt: '新型号铝壳',
+                evidence: [{ episodeId: ep.id, quotes: [secondQuote] }],
+              }),
+            ]
+          : []),
+      ]),
+    });
+    expect(settled.output).toHaveLength(twoSubjects ? 2 : 1);
+    const captures = f.modelRequests.slice(before);
+    expect(captures).toHaveLength(2);
+    const entries = cardRows(promptMessages(captures[1]!.body).at(-1)!);
+    expect(entries).toHaveLength(twoSubjects ? 2 : 1);
+    expect(entries.find(({ name }) => name === existingName)?.scriptExcerpts).toBe(
+      twoSubjects ? firstQuote : firstQuote + '\n' + secondQuote,
+    );
+    if (twoSubjects)
+      expect(entries.find(({ name }) => name === addedName)?.scriptExcerpts).toBe(secondQuote);
+    const { items } = await json<{ items: SubjectRow[] }>(
+      await call('/api/v1/drama-projects/' + p.id + '/subjects?episodeId=' + ep.id),
+    );
+    expect(items).toHaveLength(twoSubjects ? 2 : 1);
+    expect(items.find(({ name }) => name === existingName)?.id).toBe(known.id);
+    expect(items.find(({ name }) => name === addedName)?.id).toBe(secondKnown?.id);
+  },
+);
 
 it('settles the unique-subject cap before sending any cards request', async () => {
   const p = await project();
@@ -805,14 +846,14 @@ it('uses raw episode offsets for folded mentions and requires both names in a co
   ]);
   const parsed = parseDiscovery(
     JSON.stringify({
-      matched: [{ name: '守 夜员', mention: '最后一名 守夜人' }],
+      matched: [{ name: '守夜员', mention: '最后一名 守夜人' }],
       added: [
         { kind: 'character', name: '张三', mention: '张三' },
         { kind: 'character', name: 'Ann', mention: 'Ann' },
         { kind: 'invalid', name: 'Ann' },
       ],
       aliases: [
-        { name: '伊 娃', alias: '小伊', quote: '伊娃说：「我是小伊。」' },
+        { name: '伊娃', alias: '小伊', quote: '伊娃说：「我是小伊。」' },
         { name: '伊娃', alias: 'Ann', quote: '伊娃说：「我是小伊。」' },
         { name: '伊娃', alias: '小伊', quote: '伊娃说：我是小伊。' },
       ],
@@ -839,13 +880,229 @@ it('uses raw episode offsets for folded mentions and requires both names in a co
   expect(parsed.value.output[0]).not.toHaveProperty('aliases');
 });
 
+it('folds only ASCII letters and name spacing while keeping punctuation and word boundaries', () => {
+  const text =
+    '李: 明早出门。\n1-1 和 A-1 已登记。\nA1 报到，A·12 留档。\nB:1 B/1 B—1 B–1。\né馆关门。';
+  const episodeId = randomUUID();
+  const roster = {
+    known: [],
+    reviewed: [],
+    listed: ['李明早', '李:明早', '11', '1-1', 'A-1', 'A1', '12', 'A12', 'B1', 'É馆'].map(
+      (name) => ({ kind: 'prop' as const, name }),
+    ),
+  };
+  const discovery = prepareSubjectDiscovery({
+    text,
+    context: '',
+    styleProfile: '',
+    subject: null,
+    episodes: [{ id: episodeId, label: '第一集' }],
+    roster,
+  });
+  expect([...discovery.local.values()].map(({ subject, quote }) => [subject.name, quote])).toEqual([
+    ['李:明早', '李: 明早出门。'],
+    ['1-1', '1-1 和 A-1 已登记。'],
+    ['A-1', '1-1 和 A-1 已登记。'],
+    ['A1', 'A1 报到，A·12 留档。'],
+    ['A12', 'A1 报到，A·12 留档。'],
+  ]);
+  const parsed = parseDiscovery(
+    JSON.stringify({
+      added: ['李明早', '11', '12', 'B1', 'É馆'].map((name) => addedSubject(name, 'prop')),
+    }),
+    { text, episodeId, discovery },
+  );
+  expect(parsed).toMatchObject({
+    ok: true,
+    value: {
+      output: [],
+      issues: Array.from({ length: 5 }, (_, index) => ({
+        path: ['added', index, 'mention'],
+        code: 'SUBJECT_EVIDENCE_NAME_MISSING',
+      })),
+    },
+  });
+});
+
+it.each([false, true])(
+  'uses ASCII case folded scene evidence only for a unique owner, collision=%s',
+  async (collision) => {
+    const p = await project();
+    const main = await subject(p.id, { kind: 'scene', name: 'BOSS房', displayPrompt: '' });
+    if (collision) await subject(p.id, { kind: 'scene', name: 'boss房', displayPrompt: '' });
+    const verified = '𠮷字匾立在' + (collision ? 'BOSS房' : 'boss房') + '正门。';
+    const unowned = 'Boss房里铺着来源不清的红毯。';
+    const ep = await episode(p.id, 1, verified + (collision ? unowned : ''));
+    const { modelRef } = await f.chat();
+    const before = f.modelRequests.length;
+    f.respond('{}');
+    f.respond(JSON.stringify({ items: [card()] }));
+    expect(await extractEpisodes(p.id, [ep.id], modelRef)).toMatchObject({
+      state: 'succeeded',
+      output: [{ name: 'BOSS房', evidence: [{ episodeId: ep.id, quotes: [verified] }] }],
+    });
+    const requests = f.modelRequests.slice(before);
+    expect(requests).toHaveLength(2);
+    expect(cardRows(promptMessages(requests[1]!.body).at(-1)!)).toEqual([
+      expect.objectContaining({ name: 'BOSS房', scriptExcerpts: verified }),
+    ]);
+    expect(await get(main.id)).toMatchObject({ episodeIds: [ep.id] });
+  },
+);
+
+it('checks an alias quote against the actual spelling of a shared folded owner', () => {
+  const first = 'BOSS房又名后台。';
+  const second = 'boss房又名后台。';
+  const text = first + second;
+  const episodeId = randomUUID();
+  const discovery = prepareSubjectDiscovery({
+    text,
+    context: '',
+    styleProfile: '',
+    subject: null,
+    episodes: [{ id: episodeId, label: '第一集' }],
+    roster: {
+      known: ['BOSS房', 'boss房'].map((name) => ({ kind: 'scene', name, aliases: [] })),
+      listed: [],
+      reviewed: [],
+    },
+  });
+  expect(
+    parseDiscovery(
+      JSON.stringify({
+        aliases: [
+          { kind: 'scene', name: 'boss房', alias: '后台', quote: first },
+          { kind: 'scene', name: 'boss房', alias: '后台', quote: second },
+        ],
+      }),
+      { text, episodeId, discovery },
+    ),
+  ).toMatchObject({
+    ok: true,
+    value: {
+      output: [
+        { name: 'boss房', aliases: ['后台'], appearances: [{ facts: [{ evidence: [second] }] }] },
+      ],
+      issues: [{ path: ['aliases', 0, 'quote'], code: 'SUBJECT_ALIAS_EVIDENCE_MISSING' }],
+    },
+  });
+});
+
+it('requires kind to resolve a name shared with a local subject and logs rejected items without source text', async () => {
+  const p = await project();
+  await subject(p.id, { name: '青龙' });
+  const objectQuote = '柜中玉件刻着青龙，又称鱼纹玉。';
+  const childQuote = '井边童子抱着布包，邻里唤他小井。';
+  const ep = await episode(p.id, 1, '青龙脱下蓝大氅。' + objectQuote + childQuote);
+  await f.pool.query(
+    'INSERT INTO mio_drama_structures(owner_id,project_id,revision,published_revision,published_data) VALUES($1,$2,1,1,$3)',
+    [
+      f.owner.userId,
+      p.id,
+      {
+        items: [],
+        subjects: [
+          { kind: 'prop', name: '青龙', displayRole: '', description: '' },
+          { kind: 'character', name: '井边童子', displayRole: '', description: '' },
+        ],
+      },
+    ],
+  );
+  const { modelRef } = await f.chat();
+  const before = f.modelRequests.length;
+  const match = { name: '青龙', mention: '玉件' };
+  const alias = { name: '青龙', alias: '鱼纹玉', quote: objectQuote };
+  f.respond(
+    JSON.stringify({
+      matched: [
+        match,
+        { ...match, kind: 'character' },
+        { ...match, kind: 'scene' },
+        { ...match, kind: 'prop' },
+        { name: '井边童子', kind: 'prop', mention: '布包' },
+        { name: '井边童子', kind: 'invalid', mention: '小井' },
+      ],
+      aliases: [
+        alias,
+        { ...alias, kind: 'scene' },
+        { ...alias, kind: 'prop' },
+        { name: '井边童子', kind: 'scene', alias: '小井', quote: childQuote },
+      ],
+    }),
+  );
+  f.respond(JSON.stringify({ items: [card(), card('S02')] }));
+  const log = vi.spyOn(process.stderr, 'write');
+  try {
+    const settled = await extractEpisodes(p.id, [ep.id], modelRef);
+    expect(settled).toMatchObject({
+      state: 'succeeded',
+      output: [
+        { kind: 'character', name: '青龙', evidence: [{ quotes: ['青龙脱下蓝大氅。'] }] },
+        { kind: 'prop', name: '青龙', evidence: [{ quotes: [objectQuote] }] },
+        { kind: 'character', name: '井边童子', evidence: [{ quotes: [childQuote] }] },
+      ],
+    });
+    const requests = f.modelRequests.slice(before);
+    expect(requests).toHaveLength(2);
+    const prompt = promptMessages(requests[0]!.body).at(-1)!;
+    expect(prompt).toContain('local_verified_names">{"character":["青龙"]}');
+    expect(prompt).toContain('other_project_names">{"prop":["青龙"],"character":["井边童子"]}');
+    const records = log.mock.calls
+      .map(([line]) => String(line))
+      .filter((line) => line.includes(settled.id) && line.includes('MODEL_OUTPUT_INVALID'));
+    expect(records).toHaveLength(1);
+    expect(records[0]).not.toMatch(/青龙|鱼纹玉|木件|玉件|小井|井边童子/u);
+    expect(JSON.parse(records[0]!)).toMatchObject({
+      stage: 'source:1',
+      validationIssues: {
+        structured: [
+          ...[0, 1, 2, 5].map((index) => ({
+            path: ['*', index, 'name'],
+            code: 'SUBJECT_NAME_INVALID',
+          })),
+          ...[0, 1].map((index) => ({
+            path: ['aliases', index, 'name'],
+            code: 'SUBJECT_NAME_INVALID',
+          })),
+        ],
+      },
+    });
+    const { rows } = await f.pool.query(
+      'SELECT kind,name,extraction FROM mio_drama_subjects WHERE project_id=$1 ORDER BY kind,name',
+      [p.id],
+    );
+    expect(rows).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: 'prop',
+          name: '青龙',
+          extraction: expect.objectContaining({ aliases: ['鱼纹玉'] }),
+        }),
+        expect.objectContaining({
+          kind: 'character',
+          name: '井边童子',
+          extraction: expect.objectContaining({ aliases: ['小井'] }),
+        }),
+        expect.objectContaining({
+          kind: 'character',
+          name: '青龙',
+          extraction: expect.objectContaining({ aliases: [] }),
+        }),
+      ]),
+    );
+  } finally {
+    log.mockRestore();
+  }
+});
+
 it('uses a literal matched mention for one card and keeps it out of durable aliases', async () => {
   const p = await project();
   const guardName = '校门值夜人';
   const propName = '木盒与钥匙';
   const guard = await subject(p.id, { name: guardName, displayPrompt: '' });
   const box = await subject(p.id, { kind: 'prop', name: propName, displayPrompt: '' });
-  const ep = await episode(p.id, 1, '值夜人提起木盒，拿出钥匙。');
+  const orphanQuote = '值夜人又名更夫。';
+  const ep = await episode(p.id, 1, '值夜人提起木盒，拿出钥匙。' + orphanQuote);
   const { modelRef } = await f.chat();
   const before = f.modelRequests.length;
   f.respond(
@@ -855,6 +1112,7 @@ it('uses a literal matched mention for one card and keeps it out of durable alia
         { name: propName, mention: '木盒，拿出钥匙' },
       ],
       added: [addedSubject('值夜人')],
+      aliases: [{ name: '值夜人', alias: '更夫', quote: orphanQuote }],
     }),
   );
   f.respond(
@@ -873,7 +1131,7 @@ it('uses a literal matched mention for one card and keeps it out of durable alia
   expect(captured).toHaveLength(2);
   const discovery = promptMessages(captured[0]!.body);
   expect(discovery).toHaveLength(2);
-  expect(discovery[1]).toContain('episode_unresolved_names">[]');
+  expect(discovery[1]).toContain('episode_unresolved_names">{}');
   expect(discovery[1]).toContain('other_project_names">');
   expect(discovery[1]).toContain(propName);
   expect(discovery[1]).toContain(ep.text);
@@ -885,6 +1143,284 @@ it('uses a literal matched mention for one card and keeps it out of durable alia
   );
   expect(rows.map(({ id }) => id).sort()).toEqual([guard.id, box.id].sort());
   expect(rows.every(({ extraction }) => extraction.aliases.length === 0)).toBe(true);
+});
+
+it('retains a distinct new name that shares only the matched original mention', async () => {
+  const p = await project();
+  await subject(p.id, { name: '面馆掌柜', displayPrompt: '' });
+  const line = '老板穿浅灰围裙，向等餐的客人收款。';
+  const ep = await episode(p.id, 1, line);
+  const { modelRef } = await f.chat();
+  const before = f.modelRequests.length;
+  f.respond(
+    JSON.stringify({
+      matched: [{ name: '面馆掌柜', mention: '老板' }],
+      added: [addedSubject('钱老板', 'character', '老板')],
+    }),
+  );
+  f.respond(JSON.stringify({ items: [card(), card('S02')] }));
+  expect(await extractEpisodes(p.id, [ep.id], modelRef)).toMatchObject({
+    state: 'succeeded',
+    output: [
+      { name: '面馆掌柜', evidence: [{ episodeId: ep.id, quotes: [line] }] },
+      { name: '钱老板', evidence: [{ episodeId: ep.id, quotes: [line] }] },
+    ],
+  });
+  const requests = f.modelRequests.slice(before);
+  expect(requests).toHaveLength(2);
+  expect(cardRows(promptMessages(requests[1]!.body).at(-1)!)).toMatchObject([
+    { name: '面馆掌柜', scriptExcerpts: line },
+    { name: '钱老板', scriptExcerpts: line },
+  ]);
+});
+
+it('accepts a later discovery chunk alias for a new subject verified by the earlier chunk', async () => {
+  const p = await project();
+  const early = '药铺老板推开木门。';
+  const later = '药铺老板又名陈掌柜。';
+  const first = early + '暮色渐深。'.repeat(290) + '\n\n';
+  const second = '柜外吹过一阵风。'.repeat(170) + later;
+  const ep = await episode(p.id, 1, first + second);
+  const { modelRef } = await f.chat(f.owner.userId, 8192);
+  const before = f.modelRequests.length;
+  f.respond(JSON.stringify({ added: [addedSubject('药铺老板')] }));
+  f.respond(
+    JSON.stringify({
+      aliases: [{ kind: 'character', name: '药铺老板', alias: '陈掌柜', quote: later }],
+    }),
+  );
+  f.respond(JSON.stringify({ items: [card()] }));
+  expect(await extractEpisodes(p.id, [ep.id], modelRef)).toMatchObject({
+    state: 'succeeded',
+    output: [{ name: '药铺老板', evidence: [{ episodeId: ep.id, quotes: [early, later] }] }],
+  });
+  const requests = f.modelRequests.slice(before);
+  expect(requests).toHaveLength(3);
+  expect(promptMessages(requests[0]!.body).at(-1)).toContain(early);
+  expect(promptMessages(requests[0]!.body).at(-1)).not.toContain(later);
+  expect(promptMessages(requests[1]!.body).at(-1)).toContain(later);
+  const { rows } = await f.pool.query(
+    'SELECT name,extraction FROM mio_drama_subjects WHERE project_id=$1',
+    [p.id],
+  );
+  expect(rows).toMatchObject([{ name: '药铺老板', extraction: { aliases: ['陈掌柜'] } }]);
+});
+
+it('uses a merged alias for excerpts in another episode without persisting extra evidence', async () => {
+  const p = await project();
+  const firstQuote = '周全掀开风衣。';
+  const aliasQuote = '周全又名黑鹰。';
+  const secondQuote = '周全到渡口。';
+  const costume = '黑鹰换上雪白衣袍。';
+  const first = await episode(p.id, 1, firstQuote + aliasQuote);
+  const second = await episode(p.id, 2, secondQuote + costume);
+  const { modelRef } = await f.chat();
+  const before = f.modelRequests.length;
+  for (let index = 0; index < 2; index++) {
+    f.modelResponses.push(async (request) => {
+      const prompt = promptMessages(await request.json()).at(-1)!;
+      return protocolResponse(
+        request,
+        JSON.stringify({
+          added: [addedSubject('周全')],
+          aliases: prompt.includes(aliasQuote)
+            ? [{ name: '周全', alias: '黑鹰', quote: aliasQuote }]
+            : [],
+        }),
+      );
+    });
+  }
+  f.respond(JSON.stringify({ items: [card()] }));
+  expect(await extractEpisodes(p.id, [first.id, second.id], modelRef)).toMatchObject({
+    state: 'succeeded',
+    output: [
+      {
+        name: '周全',
+        evidence: [
+          { episodeId: first.id, quotes: [firstQuote, aliasQuote] },
+          { episodeId: second.id, quotes: [secondQuote] },
+        ],
+      },
+    ],
+  });
+  const requests = f.modelRequests.slice(before);
+  expect(requests).toHaveLength(3);
+  expect(cardRows(promptMessages(requests[2]!.body).at(-1)!)).toMatchObject([
+    {
+      name: '周全',
+      scriptExcerpts: [firstQuote, secondQuote, aliasQuote, costume].join('\n'),
+    },
+  ]);
+});
+
+it('round-robins visual excerpts across episodes and keeps scene descriptions and later outfits out of stored evidence', async () => {
+  const p = await project();
+  const character = await subject(p.id, { name: '白守一', displayPrompt: '' });
+  const scene = await subject(p.id, { kind: 'scene', name: '旧剧场', displayPrompt: '' });
+  await subject(p.id, { kind: 'scene', name: '旧仓', displayPrompt: '' });
+  const dialogue = '白守一：嗯。';
+  const aliasQuote = '白守一也叫老白。';
+  const heading = '### 旧剧场';
+  const scenery = '吊灯忽明忽暗，雨水沿铁架滴落\n座椅下积着浅水。';
+  const warehouse = 'INT. 旧仓';
+  const warehouseScenery = '墙面是裸露的青砖，';
+  const darkCoat = '老白披着墨色短褂，';
+  const disguise = '戏班伙计换上白色戏服，';
+  const autumnWear = '白守一系赭色宽腰带，';
+  const winterWear = '白守一穿起毛领灰袄，';
+  const action = (lead: string) => lead + '手背有细线织纹，'.repeat(26) + '沿墙走过。';
+  const texts = [
+    [
+      dialogue,
+      action(darkCoat),
+      action('白守一束着蓝发绳，'),
+      aliasQuote,
+      heading,
+      '出场人物：白守一、引路人',
+      scenery,
+      '第2场 新看台',
+      '天窗外只剩空架。',
+      warehouse,
+      '人物:出场者',
+      warehouseScenery + '水'.repeat(190) + '。',
+    ].join('\n'),
+    action(disguise),
+    action(autumnWear),
+    action(winterWear),
+  ];
+  const episodes = await Promise.all(texts.map((text, index) => episode(p.id, index + 1, text)));
+  const { modelRef } = await f.chat();
+  const before = f.modelRequests.length;
+  for (const _ of episodes) {
+    f.modelResponses.push(async (request) => {
+      const prompt = promptMessages(await request.json()).at(-1)!;
+      let rows = {};
+      if (prompt.includes(darkCoat))
+        rows = { aliases: [{ name: '白守一', alias: '老白', quote: aliasQuote }] };
+      if (prompt.includes(disguise)) rows = { matched: [{ name: '白守一', mention: '戏班伙计' }] };
+      return protocolResponse(request, JSON.stringify(rows));
+    });
+  }
+  f.respond(JSON.stringify({ items: [card(), card('S02'), card('S03')] }));
+  const settled = await extractEpisodes(
+    p.id,
+    episodes.map(({ id }) => id),
+    modelRef,
+  );
+  expect(settled).toMatchObject({ state: 'succeeded' });
+  const requests = f.modelRequests.slice(before);
+  expect(requests).toHaveLength(5);
+  const rows = cardRows(promptMessages(requests[4]!.body).at(-1)!);
+  const visual = rows.find(({ name }) => name === '白守一')!.scriptExcerpts;
+  expect(Array.from(visual)).toHaveLength(600);
+  const excerpts = visual.split('\n');
+  expect(excerpts).toHaveLength(4);
+  [darkCoat, disguise, autumnWear, winterWear].forEach((start, index) => {
+    expect(excerpts[index]!.startsWith(start)).toBe(true);
+  });
+  expect(visual).not.toContain(dialogue);
+  expect(rows.find(({ name }) => name === '旧剧场')!.scriptExcerpts).toBe(heading + '\n' + scenery);
+  expect(rows.find(({ name }) => name === '旧仓')!.scriptExcerpts).toBe(
+    warehouse + '\n' + warehouseScenery + '水'.repeat(180 - warehouseScenery.length),
+  );
+  const stage1 = settled.output as {
+    name: string;
+    evidence: { episodeId: string; quotes: string[] }[];
+  }[];
+  const forRole = stage1.find(({ name }) => name === '白守一')!;
+  expect(forRole.evidence[0]).toEqual({
+    episodeId: episodes[0]!.id,
+    quotes: [dialogue, aliasQuote],
+  });
+  expect(forRole.evidence.slice(1).map(({ quotes }) => quotes)).toMatchObject(
+    [disguise, autumnWear, winterWear].map((start) => [expect.stringContaining(start)]),
+  );
+  expect(stage1.find(({ name }) => name === '旧剧场')!.evidence).toEqual([
+    { episodeId: episodes[0]!.id, quotes: [heading] },
+  ]);
+  const { rows: stored } = await f.pool.query(
+    'SELECT subject_id,extraction FROM mio_drama_episode_subjects WHERE episode_id=$1',
+    [episodes[0]!.id],
+  );
+  const evidence = new Map(
+    stored.map(({ subject_id, extraction }) => [subject_id, extraction.facts[0].evidence]),
+  );
+  expect(evidence.get(character.id)).toEqual([dialogue, aliasQuote]);
+  expect(evidence.get(scene.id)).toEqual([heading]);
+  expect(JSON.stringify(settled.output)).not.toMatch(/scriptExcerpts|吊灯忽明忽暗|墨色短褂/u);
+});
+
+it('splits a full batch of 600-character card excerpts to fit an 8K model window', async () => {
+  const p = await project();
+  const names = Array.from({ length: 8 }, (_, index) => '石印' + (index + 1));
+  const episodes = await Promise.all(
+    [1, 2, 3].map((index) =>
+      episode(
+        p.id,
+        index,
+        names
+          .map((name) => name + '在第' + index + '处留痕，' + '纹'.repeat(215) + '。')
+          .join('\n'),
+      ),
+    ),
+  );
+  const route = makeChatRouteFixture('cards-8k-' + randomUUID(), 'openai', {
+    contextWindow: 8192,
+    maxOutputTokens: 1920,
+  });
+  const { modelRef } = await f.chat(f.owner.userId, 8192, route);
+  const before = f.modelRequests.length;
+  for (const _ of episodes)
+    f.respond(JSON.stringify({ added: names.map((name) => addedSubject(name, 'prop')) }));
+  for (let index = 0; index < 2; index++) {
+    f.modelResponses.push(async (request) => {
+      const rows = cardRows(promptMessages(await request.json()).at(-1)!);
+      return protocolResponse(
+        request,
+        JSON.stringify({
+          items: rows.map(({ ref }) => card(ref, { displayPrompt: '棱角磨损的石印' })),
+        }),
+      );
+    });
+  }
+  const settled = await extractEpisodes(
+    p.id,
+    episodes.map(({ id }) => id),
+    modelRef,
+  );
+  expect(settled).toMatchObject({ state: 'succeeded' });
+  const requests = f.modelRequests.slice(before);
+  expect(requests).toHaveLength(5);
+  const batches = requests.slice(3).map(({ body }) => cardRows(promptMessages(body).at(-1)!));
+  expect(batches.map((rows) => rows.length)).toEqual([4, 4]);
+  expect(batches.flat().map(({ name }) => name)).toEqual(names);
+  for (const { scriptExcerpts } of batches.flat()) {
+    expect(Array.from(scriptExcerpts)).toHaveLength(600);
+    expect(scriptExcerpts.split('\n')).toMatchObject(
+      [1, 2, 3].map((index) => expect.stringContaining('第' + index + '处留痕')),
+    );
+  }
+});
+
+it('fails before sending any cards when a single card cannot fit the model window', async () => {
+  const p = await project();
+  await subject(p.id, {
+    name: '阿青',
+    displayPrompt: '',
+    attributes: Object.fromEntries(
+      Array.from({ length: 8 }, (_, index) => ['设定' + index, '纹'.repeat(500)]),
+    ),
+  });
+  const ep = await episode(p.id, 1);
+  const { modelRef } = await f.chat(f.owner.userId, 8192);
+  const before = f.modelRequests.length;
+  f.respond('{}');
+  expect(await extractEpisodes(p.id, [ep.id], modelRef)).toMatchObject({
+    state: 'failed',
+    errorCode: 'MODEL_CONTEXT_BUDGET_INSUFFICIENT',
+    output: null,
+  });
+  expect(f.modelRequests.length - before).toBe(1);
 });
 
 it.each([
@@ -993,7 +1529,7 @@ it('gives each ambiguous known spelling its own literal evidence without blockin
     });
   const firstOnly = firstQuote + alternateQuote;
   const discovery = prepare(firstOnly);
-  expect(discovery.matched).toEqual([firstName]);
+  expect(discovery.matched.map(({ name }) => name)).toEqual([firstName]);
   expect(
     parseDiscovery(
       JSON.stringify({
@@ -1033,6 +1569,38 @@ it('gives each ambiguous known spelling its own literal evidence without blockin
         { name: secondName, appearances: [{ facts: [{ evidence: [secondQuote] }] }] },
       ],
       issues: [],
+    },
+  });
+});
+
+it('does not assign a shared folded name from inside a longer registered name', () => {
+  const text = '大李明推门。';
+  const episodeId = randomUUID();
+  const discovery = prepareSubjectDiscovery({
+    text,
+    context: '',
+    styleProfile: '',
+    subject: null,
+    episodes: [{ id: episodeId, label: '第一集' }],
+    roster: {
+      known: ['李明', '李·明', '大李明'].map((name) => ({ kind: 'character', name, aliases: [] })),
+      reviewed: [],
+      listed: [],
+    },
+  });
+  expect(discovery.matched.map(({ name }) => name)).toEqual(['大李明']);
+  expect(
+    parseDiscovery(
+      JSON.stringify({
+        matched: [{ kind: 'character', name: '李明', mention: '大李明推门' }],
+      }),
+      { text, episodeId, discovery },
+    ),
+  ).toMatchObject({
+    ok: true,
+    value: {
+      output: [],
+      issues: [{ path: ['matched', 0, 'mention'], code: 'SUBJECT_EVIDENCE_NAME_MISSING' }],
     },
   });
 });
@@ -1121,9 +1689,9 @@ it('keeps an unstorable published roster name out of discovery and saves its val
     const requests = f.modelRequests.slice(before);
     expect(requests).toHaveLength(2);
     const discovery = promptMessages(requests[0]!.body).at(-1)!;
-    expect(discovery).toContain('local_verified_names">["阿青"]');
-    expect(discovery).toContain('episode_unresolved_names">[]');
-    expect(discovery).toContain('other_project_names">[]');
+    expect(discovery).toContain('local_verified_names">{"character":["阿青"]}');
+    expect(discovery).toContain('episode_unresolved_names">{}');
+    expect(discovery).toContain('other_project_names">{}');
     expect(discovery).toContain(ep.text);
     expect(promptMessages(requests[1]!.body).at(-1)).not.toContain(longName);
     expect(
@@ -1203,7 +1771,10 @@ it('keeps two independently proved spellings with the same folded form in one ep
     ],
   });
   expect(f.modelRequests.length - before).toBe(2);
-  expect(promptMessages(f.modelRequests[before + 1]!.body).at(-1)).toContain('"name":"李 明"');
+  expect(cardRows(promptMessages(f.modelRequests[before + 1]!.body).at(-1)!)).toMatchObject([
+    { name: '门房老人', scriptExcerpts: second },
+    { name: '李 明', scriptExcerpts: first },
+  ]);
   expect(await get(held.id)).toMatchObject({ name: '门房老人' });
 });
 

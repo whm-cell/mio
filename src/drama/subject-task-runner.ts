@@ -11,6 +11,8 @@ import type {
 } from './subject-contracts.ts';
 import {
   combineSubjectContributions,
+  episodeSubjectExcerpts,
+  foldSubjectText,
   prepareSubjectDiscovery,
   subjectAppearance,
   subjectIdentityKey,
@@ -111,18 +113,20 @@ function episodeDiscoveryOutput(
   local: readonly ExtractedSubject[],
   discovered: readonly SubjectDiscoveryContribution[],
 ) {
+  const localContributions = local.map((subject) => ({ subject }));
   const matched = new Set(
     discovered.flatMap(({ subject, mention }) =>
       mention?.type === 'matched' ? [subjectIdentityKey(subject.kind, mention.spelling)] : [],
     ),
   );
   if (matched.size === 0)
-    return { output: [...local, ...discovered.map(({ subject }) => subject)], suppressed: false };
+    return { output: [...localContributions, ...discovered], suppressed: false };
   const suppressedNames = new Set<string>();
   const retained = discovered.filter(({ subject, mention }) => {
     if (
       mention?.type !== 'added' ||
-      !matched.has(subjectIdentityKey(subject.kind, mention.spelling))
+      !matched.has(subjectIdentityKey(subject.kind, mention.spelling)) ||
+      foldSubjectText(subject.name) !== foldSubjectText(mention.spelling)
     )
       return true;
     suppressedNames.add(subjectIdentityKey(subject.kind, subject.name));
@@ -134,12 +138,19 @@ function episodeDiscoveryOutput(
       ...retained.map(({ subject }) => subject).filter(({ aliases }) => !aliases?.length),
     ].map(({ kind, name }) => subjectIdentityKey(kind, name)),
   );
-  const output = [...local];
-  for (const { subject } of retained) {
+  const output: SubjectDiscoveryContribution[] = [...localContributions];
+  for (const contribution of retained) {
+    const { subject } = contribution;
     const key = subjectIdentityKey(subject.kind, subject.name);
-    if (!suppressedNames.has(key) || confirmed.has(key)) output.push(subject);
+    if (!suppressedNames.has(key) || confirmed.has(key)) output.push(contribution);
   }
   return { output, suppressed: suppressedNames.size > 0 };
+}
+
+interface EpisodeSubjectDiscovery {
+  readonly text: string;
+  readonly contributions: readonly SubjectDiscoveryContribution[];
+  readonly excerptNames: ReturnType<typeof prepareSubjectDiscovery>['excerptNames'];
 }
 
 async function discoverSubjects(task: ClaimedSubjectTask, run: Run) {
@@ -154,10 +165,11 @@ async function discoverSubjects(task: ClaimedSubjectTask, run: Run) {
   let reportedRosterName = false;
   const discovered = await runSubjectBatches(
     [...episodes],
-    async ([episodeId, chunks], index, stopped) => {
+    async ([episodeId, chunks], index, stopped): Promise<Outcome<EpisodeSubjectDiscovery>> => {
+      const episodeText = chunks.map(({ text }) => text).join('');
       const discovery = prepareSubjectDiscovery({
         ...chunks[0]!,
-        text: chunks.map(({ text }) => text).join(''),
+        text: episodeText,
       });
       if (discovery.invalidRosterName && !reportedRosterName) {
         log.warn('SUBJECT_ROSTER_NAME_FILTERED', { requestId: task.requestId });
@@ -167,12 +179,13 @@ async function discoverSubjects(task: ClaimedSubjectTask, run: Run) {
         subjectAppearance(subject, episodeId, quote),
       );
       const contributions: SubjectDiscoveryContribution[] = [];
+      const earlierAdded = new Map<string, Pick<ExtractedSubject, 'kind' | 'name'>>();
       let offset = 0;
       for (const [part, { text }] of chunks.entries()) {
         if (stopped()) break;
         const result = await run(
           subjectDiscoverSpec,
-          { episodeId, offset, text, discovery },
+          { episodeId, offset, text, discovery, earlierAdded },
           'discover:' + (index + 1) + ':' + (part + 1),
           true,
         );
@@ -185,11 +198,18 @@ async function discoverSubjects(task: ClaimedSubjectTask, run: Run) {
           result.observations,
         );
         contributions.push(...result.value.output);
+        for (const { subject, mention } of result.value.output) {
+          if (mention?.type === 'added')
+            earlierAdded.set(subjectIdentityKey(subject.kind, subject.name), subject);
+        }
         offset += text.length;
       }
       const { output, suppressed } = episodeDiscoveryOutput(local, contributions);
       if (suppressed) log.warn('SUBJECT_EPISODE_MENTION_DUPLICATE', { requestId: task.requestId });
-      return { state: 'succeeded', output };
+      return {
+        state: 'succeeded',
+        output: { text: episodeText, contributions: output, excerptNames: discovery.excerptNames },
+      };
     },
   );
   if (discovered.state === 'pending' && observed)
@@ -197,14 +217,71 @@ async function discoverSubjects(task: ClaimedSubjectTask, run: Run) {
   return discovered;
 }
 
-function scriptExcerpts(subject: ExtractedSubject): string {
-  const quotes = new Set(
-    subject.appearances?.flatMap(({ facts }) => facts.flatMap(({ evidence }) => evidence)),
+function roundRobinExcerpts(episodes: readonly (readonly string[])[]): string {
+  const used = new Set<string>();
+  const fragments: string[] = [];
+  let remaining = 600;
+  for (let round = 0; remaining > 0; round++) {
+    const excerpts = episodes.flatMap((quotes) => quotes[round] ?? []);
+    if (!excerpts.length) break;
+    const available = [...new Set(excerpts)].filter((excerpt) => !used.has(excerpt));
+    for (const [index, excerpt] of available.entries()) {
+      const separator = fragments.length ? 1 : 0;
+      const share = round === 0 ? available.length - index : 1;
+      const limit = Math.floor((remaining - separator - (share - 1)) / share);
+      if (limit <= 0) break;
+      const fragment = Array.from(excerpt).slice(0, limit);
+      fragments.push(fragment.join('').trimEnd());
+      used.add(excerpt);
+      remaining -= fragment.length + separator;
+    }
+  }
+  return fragments.join('\n');
+}
+
+function collectScriptExcerpts(
+  episodes: readonly EpisodeSubjectDiscovery[],
+  subjects: readonly ExtractedSubject[],
+  pending: readonly ExtractedSubject[],
+) {
+  if (!pending.length) return new Map<ExtractedSubject, string>();
+  const needsCard = new Set(pending);
+  const byName = new Map<string, ExtractedSubject>();
+  for (const subject of subjects) {
+    for (const name of [subject.name, ...(subject.aliases ?? [])])
+      byName.set(subjectIdentityKey(subject.kind, name), subject);
+  }
+  const episodeQuotes = new Map<ExtractedSubject, (readonly string[])[]>();
+  for (const { contributions, text, excerptNames } of episodes) {
+    const targets = new Map<ExtractedSubject, Set<string>>();
+    for (const { subject, mention } of contributions) {
+      const owner = byName.get(subjectIdentityKey(subject.kind, subject.name));
+      if (!owner) continue;
+      let keywords = targets.get(owner);
+      if (!keywords) {
+        keywords = new Set([owner.name, ...(owner.aliases ?? [])]);
+        targets.set(owner, keywords);
+      }
+      keywords.add(subject.name);
+      if (mention) keywords.add(mention.spelling);
+    }
+    if (!targets.size) continue;
+    for (const [subject, quotes] of episodeSubjectExcerpts(
+      text,
+      subjects,
+      targets,
+      needsCard,
+      excerptNames,
+    )) {
+      if (!quotes.length) continue;
+      const prior = episodeQuotes.get(subject);
+      if (prior) prior.push(quotes);
+      else episodeQuotes.set(subject, [quotes]);
+    }
+  }
+  return new Map(
+    Array.from(episodeQuotes, ([subject, quotes]) => [subject, roundRobinExcerpts(quotes)]),
   );
-  return Array.from([...quotes].join('\n'))
-    .slice(0, 600)
-    .join('')
-    .trimEnd();
 }
 
 function withSubjectCard(subject: ExtractedSubject, fields: SubjectFactFields): ExtractedSubject {
@@ -221,6 +298,7 @@ function withSubjectCard(subject: ExtractedSubject, fields: SubjectFactFields): 
 async function fillSubjectCards(
   task: ClaimedSubjectTask,
   subjects: readonly ExtractedSubject[],
+  episodes: readonly EpisodeSubjectDiscovery[],
   run: Run,
 ): Promise<Outcome<readonly ExtractedSubject[]>> {
   const { styleProfile } = task.input.chunks[0]!;
@@ -236,22 +314,41 @@ async function fillSubjectCards(
       existingDescription: card?.description.trim() ? card.description : subject.description,
       existingAttributes: { ...subject.attributes, ...card?.attributes },
       existingPrompt: card?.displayPrompt ?? '',
-      scriptExcerpts: scriptExcerpts(subject),
+      scriptExcerpts: '',
     };
     if (card?.description.trim() && card.displayPrompt.trim())
       output[index] = withSubjectCard(subject, completeSubjectCard(candidate, styleProfile));
     else pending.push({ index, candidate });
   }
+  const excerpts = collectScriptExcerpts(
+    episodes,
+    subjects,
+    pending.map(({ index }) => subjects[index]!),
+  );
   const batches: (typeof pending)[] = [];
-  for (let start = 0; start < pending.length; start += CARD_BATCH_SIZE)
-    batches.push(pending.slice(start, start + CARD_BATCH_SIZE));
+  let batch: typeof pending = [];
+  for (const { index, candidate } of pending) {
+    const next = { ...candidate, scriptExcerpts: excerpts.get(subjects[index]!) ?? '' };
+    if (
+      batch.length === CARD_BATCH_SIZE ||
+      !cardsFitBudget(task.snapshot, {
+        styleProfile,
+        candidates: [...batch.map((entry) => entry.candidate), next],
+      })
+    ) {
+      if (!batch.length || !cardsFitBudget(task.snapshot, { styleProfile, candidates: [next] }))
+        return { state: 'failed', error: 'MODEL_CONTEXT_BUDGET_INSUFFICIENT' };
+      batches.push(batch);
+      batch = [];
+    }
+    batch.push({ index, candidate: next });
+  }
+  if (batch.length) batches.push(batch);
 
   const inputs = batches.map((batch) => ({
     styleProfile,
     candidates: batch.map(({ candidate }) => candidate),
   }));
-  if (inputs.some((input) => !cardsFitBudget(task.snapshot, input)))
-    return { state: 'failed', error: 'MODEL_CONTEXT_BUDGET_INSUFFICIENT' };
   const result = await runSubjectBatches(inputs, async (input, index) => {
     const response = await run(subjectCardsSpec, input, 'cards:' + (index + 1));
     if (response.status !== 'succeeded') return promptFailure(response);
@@ -295,9 +392,12 @@ async function executeSubjectExtraction(
   const result = await discoverSubjects(task, run);
   if (result.state !== 'succeeded') return result;
   const roster = task.input.chunks[0]!.roster;
-  const subjects = combineSubjectContributions(result.output, roster);
+  const subjects = combineSubjectContributions(
+    result.output.map(({ contributions }) => contributions.map(({ subject }) => subject)),
+    roster,
+  );
   if (subjects.length > MAX_SUBJECTS) return { state: 'failed', error: 'SUBJECT_OUTPUT_TOO_LARGE' };
-  return fillSubjectCards(task, subjects, run);
+  return fillSubjectCards(task, subjects, result.output, run);
 }
 
 async function executeSubjectFields(

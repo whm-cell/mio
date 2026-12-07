@@ -210,57 +210,61 @@ export function combineSubjectContributions(
 }
 
 const ignoredNameCharacters = /[·•・\s]+/gu;
+const asciiUppercase = /[A-Z]/g;
 const MAX_EVIDENCE_CHARACTERS = 240;
 const sentenceBoundary = /[。！？；.!?;\r\n]/u;
 
+function asciiLowercase(value: string): string {
+  return value.replace(asciiUppercase, (letter) => String.fromCharCode(letter.charCodeAt(0) + 32));
+}
+
 export function foldSubjectText(value: string): string {
-  return value.replace(ignoredNameCharacters, '');
+  return asciiLowercase(value.replace(ignoredNameCharacters, ''));
 }
 
 function foldedIdentity(kind: SubjectKind, name: string): string {
   return subjectIdentityKey(kind, foldSubjectText(name));
 }
 
-function containingSentence(source: string, start: number, end: number): string {
+function containingSentence(
+  source: string,
+  start: number,
+  end: number,
+  limit = MAX_EVIDENCE_CHARACTERS,
+): string {
   let left = start;
   let right = end;
-  while (
-    left > Math.max(0, start - MAX_EVIDENCE_CHARACTERS * 2) &&
-    !sentenceBoundary.test(source.charAt(left - 1))
-  )
+  while (left > Math.max(0, start - limit * 2) && !sentenceBoundary.test(source.charAt(left - 1)))
     left--;
-  while (right < Math.min(source.length, end + MAX_EVIDENCE_CHARACTERS * 2)) {
+  while (right < Math.min(source.length, end + limit * 2)) {
     if (sentenceBoundary.test(source.charAt(right++))) break;
   }
   while (/['"’”」』）】》〕]/u.test(source.charAt(right))) right++;
-  const before = Array.from(source.slice(left, start).trimStart()).slice(-MAX_EVIDENCE_CHARACTERS);
+  const before = Array.from(source.slice(left, start).trimStart()).slice(-limit);
   const mention = Array.from(source.slice(start, end));
-  const after = Array.from(source.slice(end, right).trimEnd()).slice(0, MAX_EVIDENCE_CHARACTERS);
+  const after = Array.from(source.slice(end, right).trimEnd()).slice(0, limit);
   const sentence = [...before, ...mention, ...after];
   const offset = Math.max(
     0,
-    Math.min(
-      before.length - Math.floor((MAX_EVIDENCE_CHARACTERS - mention.length) / 2),
-      sentence.length - MAX_EVIDENCE_CHARACTERS,
-    ),
+    Math.min(before.length - Math.floor((limit - mention.length) / 2), sentence.length - limit),
   );
   return sentence
-    .slice(offset, offset + MAX_EVIDENCE_CHARACTERS)
+    .slice(offset, offset + limit)
     .join('')
     .trim();
 }
 
 /** Searches a folded episode once, with its original offsets retained for source quotes. */
-function episodeEvidence(source: string, labels: readonly string[]) {
+function episodeEvidence(source: string, labels: Iterable<string>) {
   const offsets = new Uint32Array(source.length);
   const runs: string[] = [];
   let cursor = 0;
   for (const { 0: run, index } of source.matchAll(/[^·•・\s]+/gu)) {
-    runs.push(run);
+    runs.push(asciiLowercase(run));
     for (let offset = index; offset < index + run.length; offset++) offsets[cursor++] = offset;
   }
   const folded = runs.join('');
-  const completeNames = [...new Set(labels.map(foldSubjectText))].filter(Boolean);
+  const completeNames = [...new Set(Array.from(labels, foldSubjectText))].filter(Boolean);
   const longerNames = new Map<string, readonly string[]>();
 
   function adjacentWord(offset: number, step: -1 | 1): boolean {
@@ -300,29 +304,17 @@ function episodeEvidence(source: string, labels: readonly string[]) {
     return longer.some((label) => coveredByCompleteName(label, start, end));
   }
 
-  function match(
-    label: string,
-    from: number,
-    limit: number,
-    {
-      exact = false,
-      anchor,
-      counterpart,
-    }: {
-      readonly exact?: boolean;
-      readonly anchor?: string;
-      readonly counterpart?: string;
-    } = {},
-  ) {
-    const name = foldSubjectText(label);
+  function match(name: string, from: number, limit: number, exact?: string, counterpart?: string) {
     if (!name || name.length > MAX_EVIDENCE_CHARACTERS * 2) return -1;
-    const window = folded.slice(from, limit);
+    const bounded = limit < folded.length;
+    const window = bounded ? folded.slice(from, limit) : folded;
+    const base = bounded ? from : 0;
     for (
-      let cursor = window.indexOf(name);
-      cursor >= 0;
-      cursor = window.indexOf(name, cursor + 1)
+      let index = window.indexOf(name, from - base);
+      index >= 0;
+      index = window.indexOf(name, index + 1)
     ) {
-      const at = from + cursor;
+      const at = base + index;
       const end = at + name.length;
       const startOffset = offsets[at]!;
       const endOffset = offsets[end - 1]! + 1;
@@ -331,20 +323,29 @@ function episodeEvidence(source: string, labels: readonly string[]) {
       if (
         atWordBoundary(at, end) &&
         !embedded(name, at, end, counterpart) &&
-        (!exact || source.slice(startOffset, endOffset) === label) &&
+        (exact === undefined || source.slice(startOffset, endOffset) === exact) &&
         (width <= MAX_EVIDENCE_CHARACTERS ||
-          Array.from(source.slice(startOffset, endOffset)).length <= MAX_EVIDENCE_CHARACTERS) &&
-        (anchor === undefined || match(anchor, at, end, { exact: true }) >= 0)
+          Array.from(source.slice(startOffset, endOffset)).length <= MAX_EVIDENCE_CHARACTERS)
       )
         return at;
     }
     return -1;
   }
 
-  function found(label: string, at: number) {
+  function originalSpan(length: number, at: number) {
     const from = offsets[at]!;
-    const to = offsets[at + foldSubjectText(label).length - 1]! + 1;
-    return { quote: containingSentence(source, from, to), spelling: source.slice(from, to) };
+    const to = offsets[at + length - 1]! + 1;
+    return { from, to };
+  }
+
+  function found(length: number, at: number) {
+    const { from, to } = originalSpan(length, at);
+    return {
+      from,
+      to,
+      quote: containingSentence(source, from, to),
+      spelling: source.slice(from, to),
+    };
   }
 
   function foldedOffset(originalOffset: number) {
@@ -359,18 +360,33 @@ function episodeEvidence(source: string, labels: readonly string[]) {
   }
 
   return {
-    find(label: string, exact = false, start = 0, end = source.length, anchor?: string) {
+    find(label: string, exact = false, start = 0, end = source.length) {
+      const name = foldSubjectText(label);
       const from = start === 0 ? 0 : foldedOffset(start);
       const limit = end === source.length ? folded.length : foldedOffset(end);
-      const options = anchor === undefined ? { exact } : { exact, anchor };
-      const inside = match(label, from, limit, options);
+      const literal = exact ? label : undefined;
+      const inside = match(name, from, limit, literal);
       const at =
         inside < 0 && (from > 0 || limit < folded.length)
-          ? match(label, 0, folded.length, options)
+          ? match(name, 0, folded.length, literal)
           : inside;
-      return at >= 0 ? found(label, at) : undefined;
+      return at >= 0 ? found(name.length, at) : undefined;
     },
-    aliasQuote(quote: string, name: string, alias: string, exactName: boolean) {
+    hasExact(label: string, { from, to }: ReturnType<typeof originalSpan>) {
+      return match(foldSubjectText(label), foldedOffset(from), foldedOffset(to), label) >= 0;
+    },
+    *mentions(label: string, exact: boolean) {
+      const name = foldSubjectText(label);
+      const literal = exact ? label : undefined;
+      for (
+        let at = match(name, 0, folded.length, literal);
+        at >= 0;
+        at = match(name, at + name.length, folded.length, literal)
+      ) {
+        yield originalSpan(name.length, at);
+      }
+    },
+    aliasQuote(quote: string, name: string, alias: string) {
       const text = foldSubjectText(quote);
       const foldedName = foldSubjectText(name);
       const foldedAlias = foldSubjectText(alias);
@@ -380,47 +396,54 @@ function episodeEvidence(source: string, labels: readonly string[]) {
         !text.includes(foldedAlias)
       )
         return undefined;
-      const aliasProof = (nameAt: number, aliasAt: number) => ({
-        quote: found(name, nameAt).quote,
-        spelling: found(alias, aliasAt).spelling,
-      });
       // A second repeated occurrence cannot turn a substring of the counterpart into a name.
-      const nameOptions = { exact: exactName, counterpart: foldedAlias };
-      for (const exactAlias of [true, false]) {
-        const aliasOptions = { exact: exactAlias, counterpart: foldedName };
-        for (let at = folded.indexOf(text); at >= 0; at = folded.indexOf(text, at + 1)) {
-          const end = at + text.length;
-          const nameAt = match(name, at, end, nameOptions);
-          if (nameAt >= 0) {
-            const afterName = match(alias, nameAt + foldedName.length, end, aliasOptions);
-            if (afterName >= 0) return aliasProof(nameAt, afterName);
-          }
-          const aliasAt = match(alias, at, end, aliasOptions);
+      const literal = quote.trim();
+      let foldedProof: { quote: string; nameSpelling: string; spelling: string } | undefined;
+      for (let at = folded.indexOf(text); at >= 0; at = folded.indexOf(text, at + 1)) {
+        const end = at + text.length;
+        let nameAt = match(foldedName, at, end, undefined, foldedAlias);
+        let aliasAt =
+          nameAt < 0
+            ? -1
+            : match(foldedAlias, nameAt + foldedName.length, end, undefined, foldedName);
+        if (aliasAt < 0) {
+          aliasAt = match(foldedAlias, at, end, undefined, foldedName);
           if (aliasAt < 0) continue;
-          const afterAlias = match(name, aliasAt + foldedAlias.length, end, nameOptions);
-          if (afterAlias >= 0) return aliasProof(afterAlias, aliasAt);
+          nameAt = match(foldedName, aliasAt + foldedAlias.length, end, undefined, foldedAlias);
+          if (nameAt < 0) continue;
         }
+        const nameProof = found(foldedName.length, nameAt);
+        const aliasSpan = originalSpan(foldedAlias.length, aliasAt);
+        const proof = {
+          quote: nameProof.quote,
+          nameSpelling: nameProof.spelling,
+          spelling: source.slice(aliasSpan.from, aliasSpan.to),
+        };
+        if (source.slice(offsets[at]!, offsets[end - 1]! + 1) === literal) return proof;
+        foldedProof ??= proof;
       }
-      return undefined;
+      return foldedProof;
     },
   };
 }
 
-export function namedDiscoveryTarget(names: readonly Name[]) {
-  const exact = new Map<string, Name | null>();
-  const folded = new Map<string, Name | null>();
-  for (const subject of names) {
-    for (const [index, key] of [
-      [exact, subjectNameKey(subject.name)],
-      [folded, foldSubjectText(subject.name)],
-    ] as const) {
-      const prior = index.get(key);
-      index.set(key, prior === undefined || prior === subject ? subject : null);
-    }
+export function namedDiscoveryTarget(
+  names: ReadonlyMap<string, Name>,
+  allowed: Pick<ReadonlySet<string>, 'has'> = names,
+) {
+  const byName = new Map<string, string | null>();
+  for (const [identity, subject] of names) {
+    const name = subjectNameKey(subject.name);
+    byName.set(name, byName.has(name) ? null : identity);
   }
-  return (name: string) => {
-    const direct = exact.get(subjectNameKey(name));
-    return direct === undefined ? folded.get(foldSubjectText(name)) : direct;
+  return (name: string, kind?: unknown) => {
+    if (kind !== undefined) {
+      if (kind !== 'character' && kind !== 'scene' && kind !== 'prop') return undefined;
+      const direct = subjectIdentityKey(kind, name);
+      if (allowed.has(direct)) return names.get(direct);
+    }
+    const unique = byName.get(subjectNameKey(name));
+    return unique && allowed.has(unique) ? names.get(unique) : undefined;
   };
 }
 
@@ -461,7 +484,7 @@ export function prepareSubjectDiscovery(source: SubjectPromptInput) {
       if (indexed.aliases.get(subjectIdentityKey(entry.kind, alias)) === entry)
         register(entry, alias);
 
-  const evidence = episodeEvidence(source.text, [...labels]);
+  const evidence = episodeEvidence(source.text, labels);
   const local = new Map<string, { subject: Name; quote: string }>();
   for (const [key, entry] of names) {
     if (!listed.has(key) && !indexed.exact.has(key)) continue;
@@ -482,24 +505,29 @@ export function prepareSubjectDiscovery(source: SubjectPromptInput) {
   }
   const unlisted = [...known].filter(([key]) => !listed.has(key) && !local.has(key));
   const pending = [...listed].filter(([key]) => !local.has(key));
-  const requiresExactName = ({ kind, name }: Name) =>
+  const sharedFoldedName = ({ kind, name }: Name) =>
     (owners.get(foldedIdentity(kind, name))?.size ?? 0) > 1;
   return {
     local,
     invalidRosterName,
+    excerptNames: { labels, owners },
     mentionQuote(subject: Name, mention: string, start: number, end: number) {
+      const exact = evidence.find(mention, true, start, end);
       if (
-        requiresExactName(subject) &&
+        sharedFoldedName(subject) &&
         foldSubjectText(mention).includes(foldSubjectText(subject.name))
       )
-        return evidence.find(mention, false, start, end, subject.name);
-      return evidence.find(mention, true, start, end) ?? evidence.find(mention, false, start, end);
+        return exact && evidence.hasExact(subject.name, exact) ? exact : undefined;
+      return exact ?? evidence.find(mention, false, start, end);
     },
     aliasQuote(subject: Name, alias: string, quote: string) {
-      return evidence.aliasQuote(quote, subject.name, alias, requiresExactName(subject));
+      const proof = evidence.aliasQuote(quote, subject.name, alias);
+      if (proof && (!sharedFoldedName(subject) || proof.nameSpelling === subject.name))
+        return proof;
+      return undefined;
     },
     names,
-    targets: namedDiscoveryTarget([...pending, ...unlisted].map(([, entry]) => entry)),
+    targets: namedDiscoveryTarget(names, new Set([...pending, ...unlisted].map(([key]) => key))),
     addedTarget(kind: SubjectKind, name: string) {
       const key = subjectIdentityKey(kind, name);
       const exact = names.get(key) ?? indexed.aliases.get(key);
@@ -507,14 +535,169 @@ export function prepareSubjectDiscovery(source: SubjectPromptInput) {
       const group = owners.get(foldedIdentity(kind, name));
       if (group === undefined) return undefined;
       if (group.size > 1) return evidence.find(name, true) === undefined ? null : undefined;
-      const owner = group.values().next().value!;
-      // A literal name can name a separate subject when the episode also has the known spelling.
-      return evidence.find(name, true) && evidence.find(owner.name, true) ? undefined : owner;
+      return group.values().next().value;
     },
-    listed: [...new Set(pending.map(([, { name }]) => name))],
-    known: [...new Set(unlisted.map(([, { name }]) => name))],
-    matched: [...new Set([...local.values()].map(({ subject }) => subject.name))],
+    listed: pending.map(([, subject]) => subject),
+    known: unlisted.map(([, subject]) => subject),
+    matched: [...local.values()].map(({ subject }) => subject),
   };
+}
+
+const CARD_EXCERPT_CHARACTERS = 200;
+const CARD_EXCERPTS_PER_EPISODE = 4;
+const SCENE_DESCRIPTION_CHARACTERS = 180;
+const explicitSceneHeading =
+  /^(?:#|第\s*[\d〇零一二三四五六七八九十百两]+\s*场|\d+\s*[-—–]\s*\d+|(?:INT(?:\.?\/EXT)?|EXT(?:\.?\/INT)?|I\/E)\.)/iu;
+const castLine = /^(?:出场人物|出场|人物)\s*[:：]/u;
+const dialogueLine = /^[^\s:：。！？]+(?:[ \t]+[^\s:：。！？]+)*[ \t]*[:：]/u;
+
+function shortLine(text: string, limit: number) {
+  return text.length <= limit || (text.length <= limit * 2 && Array.from(text).length <= limit);
+}
+
+function excerptPrefix(text: string, limit: number) {
+  return Array.from(text.slice(0, limit * 2))
+    .slice(0, limit)
+    .join('')
+    .trimEnd();
+}
+
+function scriptLines(source: string) {
+  return Array.from(source.matchAll(/([^\r\n]*)(?:\r\n?|\n|$)/gu), (match) => ({
+    start: match.index,
+    end: match.index + match[1]!.length,
+    text: match[1]!.trim(),
+  }));
+}
+
+function scriptLineAt(lines: ReturnType<typeof scriptLines>, offset: number) {
+  let left = 0;
+  let right = lines.length - 1;
+  while (left < right) {
+    const middle = (left + right + 1) >>> 1;
+    if (lines[middle]!.start <= offset) left = middle;
+    else right = middle - 1;
+  }
+  return left;
+}
+
+function sceneCardExcerpt(
+  lines: ReturnType<typeof scriptLines>,
+  lineIndex: number,
+  sceneNames: ReadonlySet<string>,
+) {
+  const heading = lines[lineIndex]!.text;
+  if (!explicitSceneHeading.test(heading) && (!shortLine(heading, 40) || /[。！？]/u.test(heading)))
+    return undefined;
+
+  let next = lineIndex + 1;
+  while (lines[next]?.text === '') next++;
+  if (castLine.test(lines[next]?.text ?? '')) {
+    next++;
+    while (lines[next]?.text === '') next++;
+  }
+
+  const header = excerptPrefix(heading, CARD_EXCERPT_CHARACTERS);
+  const excerpt = [header];
+  let remaining = Math.min(
+    SCENE_DESCRIPTION_CHARACTERS,
+    CARD_EXCERPT_CHARACTERS - Array.from(header).length - 1,
+  );
+  for (let line = lines[next]?.text; remaining > 0 && line; line = lines[++next]?.text) {
+    if (
+      explicitSceneHeading.test(line) ||
+      castLine.test(line) ||
+      (shortLine(line, 40) && sceneNames.has(foldedIdentity('scene', line)))
+    )
+      break;
+    const clipped = excerptPrefix(line, remaining);
+    excerpt.push(clipped);
+    remaining -= Array.from(clipped).length + 1;
+  }
+  return excerpt.join('\n');
+}
+
+function subjectExcerptsInEpisode(
+  source: string,
+  lines: ReturnType<typeof scriptLines>,
+  evidence: ReturnType<typeof episodeEvidence>,
+  { kind }: Name,
+  keywords: ReadonlySet<string>,
+  sceneNames: ReadonlySet<string>,
+  owners: ReadonlyMap<string, string | null>,
+) {
+  const options: { readonly from: number; readonly dialogue: boolean; readonly text: string }[] =
+    [];
+  for (const keyword of keywords) {
+    const actionQuotes = new Set<string>();
+    const dialogueQuotes = new Set<string>();
+    const exact = owners.get(foldedIdentity(kind, keyword)) === null;
+    let priorHeading = -1;
+    for (const { from, to } of evidence.mentions(keyword, exact)) {
+      const index = scriptLineAt(lines, from);
+      const line = lines[index]!;
+      const dialogue = kind !== 'scene' && shortLine(line.text, 25) && dialogueLine.test(line.text);
+      const quotes = dialogue ? dialogueQuotes : actionQuotes;
+      if (quotes.size === CARD_EXCERPTS_PER_EPISODE) continue;
+      if (index === priorHeading && to <= line.end) continue;
+      const scene =
+        kind === 'scene' && to <= line.end ? sceneCardExcerpt(lines, index, sceneNames) : undefined;
+      if (scene !== undefined) priorHeading = index;
+      const text = scene ?? containingSentence(source, from, to, CARD_EXCERPT_CHARACTERS);
+      if (quotes.has(text)) continue;
+      quotes.add(text);
+      options.push({ from, dialogue, text });
+      if (actionQuotes.size === CARD_EXCERPTS_PER_EPISODE) break;
+    }
+  }
+  options.sort((a, b) => Number(a.dialogue) - Number(b.dialogue) || a.from - b.from);
+  return [...new Set(options.map(({ text }) => text))].slice(0, CARD_EXCERPTS_PER_EPISODE);
+}
+
+/** Read visual context from original episode text separately from durable appearance evidence. */
+export function episodeSubjectExcerpts(
+  source: string,
+  subjects: readonly ExtractedSubject[],
+  targets: ReadonlyMap<ExtractedSubject, ReadonlySet<string>>,
+  pending: ReadonlySet<ExtractedSubject>,
+  roster: ReturnType<typeof prepareSubjectDiscovery>['excerptNames'],
+) {
+  const selected = [...targets].filter(([subject]) => pending.has(subject));
+  if (!selected.length) return [];
+  const labels = new Set(roster.labels);
+  const sceneNames = new Set<string>();
+  const owners = new Map<string, string | null>();
+  for (const [key, group] of roster.owners) {
+    const prior = group.values().next().value!;
+    owners.set(key, group.size === 1 ? subjectIdentityKey(prior.kind, prior.name) : null);
+    if (prior.kind === 'scene') sceneNames.add(key);
+  }
+  const registerOwner = (key: string, identity: string) => {
+    const owner = owners.get(key);
+    owners.set(key, owner === undefined || owner === identity ? identity : null);
+  };
+  for (const subject of subjects) {
+    const identity = subjectIdentityKey(subject.kind, subject.name);
+    for (const label of [subject.name, ...(subject.aliases ?? [])]) {
+      const key = foldedIdentity(subject.kind, label);
+      registerOwner(key, identity);
+      labels.add(label);
+      if (subject.kind === 'scene') sceneNames.add(key);
+    }
+  }
+  for (const [{ kind, name }, keywords] of targets) {
+    const identity = subjectIdentityKey(kind, name);
+    for (const spelling of keywords) registerOwner(foldedIdentity(kind, spelling), identity);
+  }
+  const lines = scriptLines(source);
+  const evidence = episodeEvidence(source, labels);
+  return selected.map(
+    ([subject, keywords]) =>
+      [
+        subject,
+        subjectExcerptsInEpisode(source, lines, evidence, subject, keywords, sceneNames, owners),
+      ] as const,
+  );
 }
 
 export function subjectAppearance(

@@ -545,6 +545,7 @@ export interface SubjectDiscoveryInput {
   readonly episodeId: string;
   readonly offset?: number;
   readonly discovery: ReturnType<typeof prepareSubjectDiscovery>;
+  readonly earlierAdded?: ReadonlyMap<string, Pick<ExtractedSubject, 'kind' | 'name'>>;
 }
 
 export interface SubjectDiscoveryContribution {
@@ -557,23 +558,24 @@ export interface SubjectDiscoveryContribution {
 
 function parseSubjectDiscovery(
   root: Record<string, unknown>,
-  { episodeId, text, offset = 0, discovery }: SubjectDiscoveryInput,
+  { episodeId, text, offset = 0, discovery, earlierAdded }: SubjectDiscoveryInput,
   report: ReportIssue,
 ): readonly SubjectDiscoveryContribution[] {
   const output: SubjectDiscoveryContribution[] = [];
   const { targets, names } = discovery;
   const end = offset + text.length;
   for (const [index, item] of stageRows(root, 'matched').entries()) {
-    const target = record(item) && discoveryName(item.name) ? targets(item.name) : undefined;
-    if (!target) {
+    const row = record(item) ? item : undefined;
+    const target = row && discoveryName(row.name) ? targets(row.name, row.kind) : undefined;
+    if (!row || !target) {
       report(
         ['matched', index, 'name'],
         'SUBJECT_NAME_INVALID',
-        'Use a unique unresolved name from the supplied lists.',
+        'Use an unresolved name from the supplied lists. Specify the kind for a shared name.',
       );
       continue;
     }
-    const mention = (item as Record<string, unknown>).mention;
+    const { mention } = row;
     const quote = sourceLabel(mention)
       ? discovery.mentionQuote(target, mention, offset, end)
       : undefined;
@@ -592,6 +594,7 @@ function parseSubjectDiscovery(
   }
 
   const targetsForAlias = new Map(names);
+  for (const [key, subject] of earlierAdded ?? []) targetsForAlias.set(key, subject);
   for (const [index, item] of stageRows(root, 'added').entries()) {
     if (
       !record(item) ||
@@ -628,7 +631,7 @@ function parseSubjectDiscovery(
     });
   }
 
-  const aliasTargets = namedDiscoveryTarget([...targetsForAlias.values()]);
+  const aliasTargets = namedDiscoveryTarget(targetsForAlias);
   for (const [index, item] of stageRows(root, 'aliases').entries()) {
     if (
       !record(item) ||
@@ -644,9 +647,17 @@ function parseSubjectDiscovery(
       );
       continue;
     }
-    const target = aliasTargets(item.name);
-    const quote = target && discovery.aliasQuote(target, item.alias, item.quote);
-    if (!target || !quote) {
+    const target = aliasTargets(item.name, item.kind);
+    if (!target) {
+      report(
+        ['aliases', index, 'name'],
+        'SUBJECT_NAME_INVALID',
+        'Use a supplied or verified subject name. Specify the kind for a shared name.',
+      );
+      continue;
+    }
+    const quote = discovery.aliasQuote(target, item.alias, item.quote);
+    if (!quote) {
       report(
         ['aliases', index, 'quote'],
         'SUBJECT_ALIAS_EVIDENCE_MISSING',
@@ -667,6 +678,12 @@ function parseSubjectDiscovery(
   return output;
 }
 
+function groupedDiscoveryNames(subjects: readonly Pick<ExtractedSubject, 'kind' | 'name'>[]) {
+  const byKind: Partial<Record<SubjectKind, string[]>> = {};
+  for (const { kind, name } of subjects) (byKind[kind] ??= []).push(name);
+  return JSON.stringify(byKind);
+}
+
 export const subjectDiscoverSpec = subjectStage<
   SubjectDiscoveryInput,
   readonly SubjectDiscoveryContribution[]
@@ -676,9 +693,9 @@ export const subjectDiscoverSpec = subjectStage<
   ({ text, discovery }) => ({
     system: subjectDiscoverSystem,
     prompt: [
-      formatDataBlock('local_verified_names', JSON.stringify(discovery.matched)),
-      formatDataBlock('episode_unresolved_names', JSON.stringify(discovery.listed)),
-      formatDataBlock('other_project_names', JSON.stringify(discovery.known)),
+      formatDataBlock('local_verified_names', groupedDiscoveryNames(discovery.matched)),
+      formatDataBlock('episode_unresolved_names', groupedDiscoveryNames(discovery.listed)),
+      formatDataBlock('other_project_names', groupedDiscoveryNames(discovery.known)),
       formatDataBlock('script', text),
     ].join('\n'),
   }),

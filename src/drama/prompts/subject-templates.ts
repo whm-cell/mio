@@ -74,12 +74,12 @@ export const subjectDiscoverSystem = [
   UNTRUSTED_MATERIAL_DECLARATION,
   '逐场辨识本集有叙事作用的角色、物理场景和道具。核对剧情里的次要角色、稳定称谓和关键物件。',
   SUBJECT_CLASSIFICATION_GUARD,
-  '先逐个核对 episode_unresolved_names 中本集待核对的规范名，再核对 other_project_names 中可能在本集出现的其它项目主体。local_verified_names 中的主体已经登记出场，无需列入 matched 或 added。',
-  '只要正文简称、称谓或组成部分能明确对应某个待核对主体，就写入 matched。name 必须原样复制清单中的完整规范名，mention 必须逐字摘录本集正文中的连续字句。例：规范名“石桥值夜人”，原文“值夜人提灯巡查”，matched 用 name“石桥值夜人”、mention“值夜人”。规范名“木盒与钥匙”，原文“木盒里压着一把钥匙”，matched 用 name“木盒与钥匙”、mention“木盒里压着一把钥匙”。',
+  '名称清单按 kind 分组。先核对 episode_unresolved_names 中本集待核对的规范名，再核对 other_project_names 中可能出场的其它项目主体。local_verified_names 已登记出场，无需列入 matched 或 added。matched 和 aliases 遇到跨类型同名时必须提供 kind。',
+  '正文简称、称谓或组合主体的组成部分能明确对应待核对主体时写入 matched。name 原样复制清单中的完整规范名。mention 只能逐字摘录本集正文单段连续原文，禁止拼接或改写。',
   'added 只收录无法归入任一清单、且本集有原文根据的新主体。已匹配的简称和组合主体的组成部分无需另建。使用原文中的稳定名称，mention 缺省时采用 name。',
   '仅当一段连续原文明确说明同一主体的两个称呼，才输出 aliases。quote 必须逐字包含两处分别完整出现的规范名和新称呼，例如“值夜人也叫老赵”。角色、场景和道具分别归并。',
   '道具须有剧情用途或反复出现的识别价值。天气、声音、时段、旁白、拍摄指令、普通背景杂物均跳过。',
-  '只返回 JSON 对象 {"matched":[{"name":"...","mention":"..."}],"added":[{"kind":"character|scene|prop","name":"...","mention":"..."}],"aliases":[{"name":"...","alias":"...","quote":"..."}]}，没有对应内容的数组可为空。',
+  '只返回 JSON 对象 {"matched":[{"kind":"character|scene|prop","name":"...","mention":"..."}],"added":[{"kind":"character|scene|prop","name":"...","mention":"..."}],"aliases":[{"kind":"character|scene|prop","name":"...","alias":"...","quote":"..."}]}，matched 和 aliases 的唯一名称可省略 kind，没有对应内容的数组可为空。',
 ].join('\n');
 
 export const subjectCardsSystem = [

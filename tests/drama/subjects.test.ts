@@ -236,7 +236,7 @@ it('merges discoveries before cards, reuses a complete known prop, and keeps eac
   const captured = f.modelRequests.slice(before).map(({ body }) => promptMessages(body).join('\n'));
   expect(captured).toHaveLength(4);
   for (const request of captured.slice(0, 3)) {
-    expect(request).toContain('matched_names">["铜戒"]');
+    expect(request).toContain('local_verified_names">["铜戒"]');
     expect(request).not.toMatch(/visual_style|既有描述|displayPrompt|关键线索/);
   }
   const cardsPrompt = captured[3]!;
@@ -744,6 +744,237 @@ it('uses raw episode offsets for folded mentions and requires both names in a co
   });
   if (!parsed.ok) throw new Error('expected valid discovery object');
   expect(parsed.value.output[0]).not.toHaveProperty('aliases');
+});
+
+it('uses a literal matched mention for one card and keeps it out of durable aliases', async () => {
+  const p = await project();
+  const guardName = '校门值夜人';
+  const propName = '木盒与钥匙';
+  const guard = await subject(p.id, { name: guardName, displayPrompt: '' });
+  const box = await subject(p.id, { kind: 'prop', name: propName, displayPrompt: '' });
+  const ep = await episode(p.id, 1, '值夜人提起木盒，拿出钥匙。');
+  const { modelRef } = await f.chat();
+  const before = f.modelRequests.length;
+  f.respond(
+    JSON.stringify({
+      matched: [
+        { name: guardName, mention: '值夜人' },
+        { name: propName, mention: '木盒，拿出钥匙' },
+      ],
+      added: [addedSubject('值夜人')],
+    }),
+  );
+  f.respond(
+    JSON.stringify({ items: [card(), card('S02', { displayPrompt: '木盒里放着旧铜钥匙' })] }),
+  );
+  const settled = await extractEpisodes(p.id, [ep.id], modelRef);
+  expect(settled).toMatchObject({
+    state: 'succeeded',
+    output: expect.arrayContaining([
+      expect.objectContaining({ name: guardName, episodeIds: [ep.id] }),
+      expect.objectContaining({ name: propName, episodeIds: [ep.id] }),
+    ]),
+  });
+  expect(settled.output).toHaveLength(2);
+  const captured = f.modelRequests.slice(before);
+  expect(captured).toHaveLength(2);
+  const discovery = promptMessages(captured[0]!.body);
+  expect(discovery).toHaveLength(2);
+  expect(discovery[1]).toContain('episode_unresolved_names">[]');
+  expect(discovery[1]).toContain('other_project_names">');
+  expect(discovery[1]).toContain(propName);
+  expect(discovery[1]).toContain(ep.text);
+  const visual = promptMessages(captured[1]!.body).at(-1)!;
+  expect(visual).not.toContain('"name":"值夜人"');
+  const { rows } = await f.pool.query(
+    'SELECT id,extraction FROM mio_drama_subjects WHERE project_id=$1 ORDER BY id',
+    [p.id],
+  );
+  expect(rows.map(({ id }) => id).sort()).toEqual([guard.id, box.id].sort());
+  expect(rows.every(({ extraction }) => extraction.aliases.length === 0)).toBe(true);
+});
+
+it.each([
+  ['小林冲进门。', false],
+  ['林又名小林。', true],
+  ['小林也叫林。', true],
+] as const)('requires disjoint name and alias occurrences in %s', (text, accepted) => {
+  const episodeId = randomUUID();
+  const discovery = prepareSubjectDiscovery({
+    text,
+    context: '',
+    styleProfile: '',
+    subject: null,
+    episodes: [{ id: episodeId, label: '第一集' }],
+    roster: { known: [{ kind: 'character', name: '林', aliases: [] }], reviewed: [], listed: [] },
+  });
+  const parsed = subjectDiscoverSpec.parseAndValidate(
+    JSON.stringify({
+      added: [addedSubject('小林')],
+      aliases: [{ name: '林', alias: '小林', quote: text }],
+    }),
+    { text, episodeId, discovery },
+  );
+  if (!parsed.ok) throw new Error('expected valid discovery');
+  if (accepted) {
+    expect(parsed.value.issues).toEqual([]);
+    expect(parsed.value.output).toMatchObject([
+      { name: '小林' },
+      { name: '林', aliases: ['小林'] },
+    ]);
+  } else {
+    expect(parsed.value.output).toMatchObject([{ name: '小林' }]);
+    expect(parsed.value.issues).toMatchObject([{ code: 'SUBJECT_ALIAS_EVIDENCE_MISSING' }]);
+  }
+});
+
+it('requires an independent literal spelling for a new name colliding with two known spellings', () => {
+  const episodeId = randomUUID();
+  const names = ['型号 A  01', '型号 A 01'];
+  const fullNewName = '型号 A01';
+  const first = '柜台有 ' + names.join(' 和 ') + '。';
+  for (const text of [first, first + '单独留档 ' + fullNewName + '。']) {
+    const discovery = prepareSubjectDiscovery({
+      text,
+      context: '',
+      styleProfile: '',
+      subject: null,
+      episodes: [{ id: episodeId, label: '第一集' }],
+      roster: {
+        known: names.map((name) => ({ kind: 'prop', name, aliases: [] })),
+        reviewed: [],
+        listed: [],
+      },
+    });
+    expect(discovery.local.size).toBe(2);
+    const parsed = subjectDiscoverSpec.parseAndValidate(
+      JSON.stringify({ added: [addedSubject(fullNewName, 'prop')] }),
+      { episodeId, text, discovery },
+    );
+    if (!parsed.ok) throw new Error('expected valid discovery');
+    if (text === first) {
+      expect(parsed.value.output).toEqual([]);
+      expect(parsed.value.issues).toMatchObject([{ code: 'SUBJECT_EVIDENCE_NAME_MISSING' }]);
+    } else {
+      expect(parsed.value.output).toMatchObject([
+        {
+          name: fullNewName,
+          appearances: [{ facts: [{ evidence: ['单独留档 ' + fullNewName + '。'] }] }],
+        },
+      ]);
+    }
+  }
+});
+
+it('gives each ambiguous known spelling its own literal evidence without blocking a distinct mention', () => {
+  const episodeId = randomUUID();
+  const firstName = '型号 A  01';
+  const secondName = '型号 A 01';
+  const firstQuote = '第一柜有' + firstName + '。';
+  const secondQuote = '第二柜有' + secondName + '。';
+  const alternateQuote = '卅号贴着封条。';
+  const prepare = (text: string) =>
+    prepareSubjectDiscovery({
+      text,
+      context: '',
+      styleProfile: '',
+      subject: null,
+      episodes: [{ id: episodeId, label: '第一集' }],
+      roster: {
+        known: [firstName, secondName].map((name) => ({ kind: 'prop', name, aliases: [] })),
+        reviewed: [],
+        listed: [],
+      },
+    });
+  const firstOnly = firstQuote + alternateQuote;
+  const discovery = prepare(firstOnly);
+  expect(discovery.matched).toEqual([firstName]);
+  expect(
+    subjectDiscoverSpec.parseAndValidate(
+      JSON.stringify({
+        matched: [
+          { name: secondName, mention: secondName },
+          { name: secondName, mention: firstQuote },
+          { name: secondName, mention: '卅号' },
+        ],
+        added: [addedSubject(secondName, 'prop')],
+      }),
+      { text: firstOnly, episodeId, discovery },
+    ),
+  ).toMatchObject({
+    ok: true,
+    value: {
+      output: [{ name: secondName, appearances: [{ facts: [{ evidence: [alternateQuote] }] }] }],
+      issues: [
+        { code: 'SUBJECT_EVIDENCE_NAME_MISSING' },
+        { code: 'SUBJECT_EVIDENCE_NAME_MISSING' },
+        { code: 'SUBJECT_EVIDENCE_NAME_MISSING' },
+      ],
+    },
+  });
+  const text = firstQuote + secondQuote;
+  expect(
+    subjectDiscoverSpec.parseAndValidate(
+      JSON.stringify({
+        added: [addedSubject(firstName, 'prop'), addedSubject(secondName, 'prop')],
+      }),
+      { text, episodeId, discovery: prepare(text) },
+    ),
+  ).toMatchObject({
+    ok: true,
+    value: {
+      output: [
+        { name: firstName, appearances: [{ facts: [{ evidence: [firstQuote] }] }] },
+        { name: secondName, appearances: [{ facts: [{ evidence: [secondQuote] }] }] },
+      ],
+      issues: [],
+    },
+  });
+});
+
+it('takes a later complete mention when the first occurrence cannot fit a 240-character quote', () => {
+  const episodeId = randomUUID();
+  const wide = '仙' + '・ '.repeat(130) + '山';
+  const short = '仙・山';
+  const later = '云'.repeat(280) + short + '在雾中。';
+  for (const text of [wide + '已经出现。', wide + '已经出现。\n' + later]) {
+    const discovery = prepareSubjectDiscovery({
+      text,
+      context: '',
+      styleProfile: '',
+      subject: null,
+      episodes: [{ id: episodeId, label: '第一集' }],
+      roster: {
+        known: [{ kind: 'scene', name: '仙山', aliases: [] }],
+        reviewed: [],
+        listed: [],
+      },
+    });
+    const output = subjectDiscoverSpec.parseAndValidate(
+      JSON.stringify({
+        added: [
+          addedSubject('极长引文', 'scene', wide + '已经出现'),
+          addedSubject('仙山', 'scene'),
+        ],
+      }),
+      { episodeId, text, discovery },
+    );
+    if (!output.ok) throw new Error('expected valid discovery shape');
+    const quote = [...discovery.local.values()][0]?.quote;
+    if (text.includes(later)) {
+      expect(quote).toContain(short);
+      expect(Array.from(quote!).length).toBe(240);
+      expect(text).toContain(quote!);
+      expect(output.value.output).toMatchObject([
+        { name: '仙山', appearances: [{ facts: [{ evidence: [quote] }] }] },
+      ]);
+      expect(output.value.issues).toHaveLength(1);
+    } else {
+      expect(quote).toBeUndefined();
+      expect(output.value.output).toEqual([]);
+      expect(output.value.issues).toHaveLength(2);
+    }
+  }
 });
 
 it('clips soft visual card fields, normalizes scene attributes, and fits the fully composed image budget', () => {
@@ -1399,8 +1630,8 @@ it('carries reviewed appearances and exact evidence across chunks and refreshes 
     settled.observations.filter(({ purpose }) => purpose === 'structured-repair'),
   ).toHaveLength(0);
   const modelInput = promptMessages(f.modelRequests[before]!.body).join('\n');
-  expect(modelInput).toContain('matched_names');
-  expect(modelInput).toContain('listed_names');
+  expect(modelInput).toContain('local_verified_names');
+  expect(modelInput).toContain('episode_unresolved_names');
   expect(modelInput).toContain('"旧剧场"');
   expect(modelInput).toContain('"缺席者"');
   expect(modelInput).not.toContain('演员与观众出入的剧场');

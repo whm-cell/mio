@@ -197,6 +197,7 @@ export function combineSubjectContributions(
 }
 
 const ignoredNameCharacters = /[·•・\s]+/gu;
+const MAX_EVIDENCE_CHARACTERS = 240;
 const sentenceBoundary = /[。！？；.!?;\r\n]/u;
 
 export function foldSubjectText(value: string): string {
@@ -210,21 +211,28 @@ function foldedIdentity(kind: SubjectKind, name: string): string {
 function containingSentence(source: string, start: number, end: number): string {
   let left = start;
   let right = end;
-  while (left > Math.max(0, start - 480) && !sentenceBoundary.test(source.charAt(left - 1))) left--;
-  while (right < Math.min(source.length, end + 480)) {
+  while (
+    left > Math.max(0, start - MAX_EVIDENCE_CHARACTERS * 2) &&
+    !sentenceBoundary.test(source.charAt(left - 1))
+  )
+    left--;
+  while (right < Math.min(source.length, end + MAX_EVIDENCE_CHARACTERS * 2)) {
     if (sentenceBoundary.test(source.charAt(right++))) break;
   }
   while (/['"’”」』）】》〕]/u.test(source.charAt(right))) right++;
-  const before = Array.from(source.slice(left, start).trimStart()).slice(-240);
-  const mention = Array.from(source.slice(start, Math.min(end, start + 480))).slice(0, 240);
-  const after = Array.from(source.slice(end, right).trimEnd()).slice(0, 240);
+  const before = Array.from(source.slice(left, start).trimStart()).slice(-MAX_EVIDENCE_CHARACTERS);
+  const mention = Array.from(source.slice(start, end));
+  const after = Array.from(source.slice(end, right).trimEnd()).slice(0, MAX_EVIDENCE_CHARACTERS);
   const sentence = [...before, ...mention, ...after];
   const offset = Math.max(
     0,
-    Math.min(before.length - Math.floor((240 - mention.length) / 2), sentence.length - 240),
+    Math.min(
+      before.length - Math.floor((MAX_EVIDENCE_CHARACTERS - mention.length) / 2),
+      sentence.length - MAX_EVIDENCE_CHARACTERS,
+    ),
   );
   return sentence
-    .slice(offset, offset + 240)
+    .slice(offset, offset + MAX_EVIDENCE_CHARACTERS)
     .join('')
     .trim();
 }
@@ -270,19 +278,28 @@ function episodeEvidence(source: string, labels: readonly string[]) {
     return false;
   }
 
-  function match(label: string, from = 0, limit = folded.length, exact = false) {
+  function match(label: string, from: number, limit: number, exact = false, anchor?: string) {
     const name = foldSubjectText(label);
-    if (!name) return -1;
+    if (!name || name.length > MAX_EVIDENCE_CHARACTERS * 2) return -1;
+    const window = folded.slice(from, limit);
     for (
-      let at = folded.indexOf(name, from);
-      at >= 0 && at + name.length <= limit;
-      at = folded.indexOf(name, at + 1)
+      let cursor = window.indexOf(name);
+      cursor >= 0;
+      cursor = window.indexOf(name, cursor + 1)
     ) {
+      const at = from + cursor;
       const end = at + name.length;
+      const startOffset = offsets[at]!;
+      const endOffset = offsets[end - 1]! + 1;
+      const width = endOffset - startOffset;
+      if (width > MAX_EVIDENCE_CHARACTERS * 2) continue;
       if (
         atWordBoundary(at, end) &&
         !embedded(name, at, end) &&
-        (!exact || source.slice(offsets[at]!, offsets[end - 1]! + 1) === label)
+        (!exact || source.slice(startOffset, endOffset) === label) &&
+        (width <= MAX_EVIDENCE_CHARACTERS ||
+          Array.from(source.slice(startOffset, endOffset)).length <= MAX_EVIDENCE_CHARACTERS) &&
+        (anchor === undefined || match(anchor, at, end, true) >= 0)
       )
         return at;
     }
@@ -306,19 +323,36 @@ function episodeEvidence(source: string, labels: readonly string[]) {
   }
 
   return {
-    find(label: string, exact = false, start = 0, end = source.length) {
+    find(label: string, exact = false, start = 0, end = source.length, anchor?: string) {
       const from = start === 0 ? 0 : foldedOffset(start);
       const limit = end === source.length ? folded.length : foldedOffset(end);
-      const at = match(label, from, limit, exact);
+      const inside = match(label, from, limit, exact, anchor);
+      const at =
+        inside < 0 && (from > 0 || limit < folded.length)
+          ? match(label, 0, folded.length, exact, anchor)
+          : inside;
       return at >= 0 ? sentence(label, at) : undefined;
     },
-    aliasQuote(quote: string, name: string, alias: string) {
+    aliasQuote(quote: string, name: string, alias: string, exactName: boolean) {
       const text = foldSubjectText(quote);
-      if (!text) return undefined;
+      const foldedName = foldSubjectText(name);
+      const foldedAlias = foldSubjectText(alias);
+      if (
+        text.length < foldedName.length + foldedAlias.length ||
+        !text.includes(foldedName) ||
+        !text.includes(foldedAlias)
+      )
+        return undefined;
+      const nameSize = foldedName.length;
+      const aliasSize = foldedAlias.length;
       for (let at = folded.indexOf(text); at >= 0; at = folded.indexOf(text, at + 1)) {
         const end = at + text.length;
-        const nameAt = match(name, at, end);
-        if (nameAt >= 0 && match(alias, at, end) >= 0) return sentence(name, nameAt);
+        const nameAt = match(name, at, end, exactName);
+        if (nameAt >= 0 && match(alias, nameAt + nameSize, end) >= 0) return sentence(name, nameAt);
+        const aliasAt = match(alias, at, end);
+        if (aliasAt < 0) continue;
+        const afterAlias = match(name, aliasAt + aliasSize, end, exactName);
+        if (afterAlias >= 0) return sentence(name, afterAlias);
       }
       return undefined;
     },
@@ -394,9 +428,28 @@ export function prepareSubjectDiscovery(source: SubjectPromptInput) {
   }
   const unlisted = [...known].filter(([key]) => !listed.has(key) && !local.has(key));
   const pending = [...listed].filter(([key]) => !local.has(key));
+  const requiresExactName = ({ kind, name }: Name) =>
+    (owners.get(foldedIdentity(kind, name))?.size ?? 0) > 1;
   return {
     local,
-    evidence,
+    mentionQuote(
+      subject: Name,
+      mention: string,
+      start: number,
+      end: number,
+      preferLiteral = false,
+    ) {
+      if (
+        requiresExactName(subject) &&
+        foldSubjectText(mention).includes(foldSubjectText(subject.name))
+      )
+        return evidence.find(mention, false, start, end, subject.name);
+      const literal = preferLiteral ? evidence.find(mention, true, start, end) : undefined;
+      return literal ?? evidence.find(mention, false, start, end);
+    },
+    aliasQuote(subject: Name, alias: string, quote: string) {
+      return evidence.aliasQuote(quote, subject.name, alias, requiresExactName(subject));
+    },
     names,
     targets: namedDiscoveryTarget([...pending, ...unlisted].map(([, entry]) => entry)),
     addedTarget(kind: SubjectKind, name: string) {
@@ -404,7 +457,8 @@ export function prepareSubjectDiscovery(source: SubjectPromptInput) {
       const exact = names.get(key) ?? indexed.aliases.get(key);
       if (exact !== undefined) return exact;
       const group = owners.get(foldedIdentity(kind, name));
-      if (group?.size !== 1) return undefined;
+      if (group === undefined) return undefined;
+      if (group.size > 1) return evidence.find(name, true) === undefined ? null : undefined;
       const owner = group.values().next().value!;
       // A literal name can name a separate subject when the episode also has the known spelling.
       return evidence.find(name, true) && evidence.find(owner.name, true) ? undefined : owner;

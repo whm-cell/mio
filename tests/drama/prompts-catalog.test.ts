@@ -1008,11 +1008,12 @@ it('uses name-only discovery and a bounded project style with closed visual card
   const discovered = subjectDiscoverSpec.buildInput({ episodeId: refs[0]!.id, text, discovery });
   expect(subjectDiscoverSpec.templateVersion).toBe('drama.subject_discover@v1');
   expect(discovered.system).toContain('分类正确性守卫');
-  expect(discovered.sharedContext).toContain('matched_names">["阿青"]');
-  expect(discovered.sharedContext).toContain('listed_names">["老白"]');
-  expect(discovered.sharedContext).toContain('known_names">["渡口"]');
-  expect(discovered.sharedContext).not.toContain('已审渡口描写');
-  expect(discovered.sharedContext).not.toContain(xianxia.coreDna);
+  expect(discovered.sharedContext).toBeUndefined();
+  expect(discovered.prompt).toContain('local_verified_names">["阿青"]');
+  expect(discovered.prompt).toContain('episode_unresolved_names">["老白"]');
+  expect(discovered.prompt).toContain('other_project_names">["渡口"]');
+  expect(discovered.prompt).not.toContain('已审渡口描写');
+  expect(discovered.prompt).not.toContain(xianxia.coreDna);
   expect(discovered.prompt).toContain(formatDataBlock('script', text));
   expect(discovered.prompt).not.toContain('<system>');
 

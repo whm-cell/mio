@@ -556,11 +556,9 @@ function parseSubjectDiscovery(
   report: ReportIssue,
 ): readonly ExtractedSubject[] {
   const output: ExtractedSubject[] = [];
-  const { evidence, targets, names } = discovery;
-  const mentionQuote = (mention: unknown) =>
-    sourceLabel(mention)
-      ? (evidence.find(mention, false, offset, offset + text.length) ?? evidence.find(mention))
-      : undefined;
+  const matchedMentions = new Set<string>();
+  const { targets, names } = discovery;
+  const end = offset + text.length;
   for (const [index, item] of stageRows(root, 'matched').entries()) {
     const target = record(item) && discoveryName(item.name) ? targets(item.name) : undefined;
     if (!target) {
@@ -572,8 +570,10 @@ function parseSubjectDiscovery(
       continue;
     }
     const mention = (item as Record<string, unknown>).mention;
-    const quote = mentionQuote(mention);
-    if (!quote) {
+    const quote = sourceLabel(mention)
+      ? discovery.mentionQuote(target, mention, offset, end)
+      : undefined;
+    if (typeof mention !== 'string' || !quote) {
       report(
         ['matched', index, 'mention'],
         'SUBJECT_EVIDENCE_NAME_MISSING',
@@ -581,6 +581,7 @@ function parseSubjectDiscovery(
       );
       continue;
     }
+    matchedMentions.add(subjectIdentityKey(target.kind, foldSubjectText(mention)));
     output.push(subjectAppearance(target, episodeId, quote));
   }
 
@@ -600,9 +601,13 @@ function parseSubjectDiscovery(
     }
     const { kind, name } = item;
     const target = discovery.addedTarget(kind, name.trim());
+    const subject = target ?? { kind, name: name.trim() };
     const mention = item.mention === undefined ? name : item.mention;
-    const quote = mentionQuote(mention);
-    if (target === null || !quote) {
+    const quote =
+      sourceLabel(mention) && target !== null
+        ? discovery.mentionQuote(subject, mention, offset, end, target === undefined)
+        : undefined;
+    if (!quote) {
       report(
         ['added', index, 'mention'],
         'SUBJECT_EVIDENCE_NAME_MISSING',
@@ -610,7 +615,18 @@ function parseSubjectDiscovery(
       );
       continue;
     }
-    const subject = target ?? { kind, name: name.trim() };
+    if (
+      target === undefined &&
+      typeof mention === 'string' &&
+      matchedMentions.has(subjectIdentityKey(kind, foldSubjectText(mention)))
+    ) {
+      report(
+        ['added', index, 'mention'],
+        'SUBJECT_DUPLICATE',
+        'Use the already matched subject for this mention.',
+      );
+      continue;
+    }
     targetsForAlias.set(subjectIdentityKey(subject.kind, subject.name), subject);
     output.push(subjectAppearance(subject, episodeId, quote));
   }
@@ -632,7 +648,7 @@ function parseSubjectDiscovery(
       continue;
     }
     const target = aliasTargets(item.name);
-    const quote = target && evidence.aliasQuote(item.quote, target.name, item.alias);
+    const quote = target && discovery.aliasQuote(target, item.alias, item.quote);
     if (!target || !quote) {
       report(
         ['aliases', index, 'quote'],
@@ -651,12 +667,12 @@ export const subjectDiscoverSpec = subjectStage<SubjectDiscoveryInput, readonly 
   STRUCTURED_OUTPUT_BUDGET,
   ({ text, discovery }) => ({
     system: subjectDiscoverSystem,
-    sharedContext: [
-      formatDataBlock('matched_names', JSON.stringify(discovery.matched)),
-      formatDataBlock('listed_names', JSON.stringify(discovery.listed)),
-      formatDataBlock('known_names', JSON.stringify(discovery.known)),
+    prompt: [
+      formatDataBlock('local_verified_names', JSON.stringify(discovery.matched)),
+      formatDataBlock('episode_unresolved_names', JSON.stringify(discovery.listed)),
+      formatDataBlock('other_project_names', JSON.stringify(discovery.known)),
+      formatDataBlock('script', text),
     ].join('\n'),
-    prompt: formatDataBlock('script', text),
   }),
   parseSubjectDiscovery,
 );

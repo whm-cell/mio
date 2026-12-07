@@ -641,7 +641,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 输入：`{requestId,sourceRevision,episodeIds,modelRef}`；sourceRevision 是 Script 工作区 revision，episodeIds 为 1–200 个不同的本项目分集。
 
-成功：202 Task，action=subject_extract。用现有项目 tasks 接口查询；v2 完成时 output 按主体给出当前名称和事实字段，并返回 `episodeIds` 和 `evidence:[{episodeId,quotes}]`，quotes 为所选分集原文摘录。
+成功：202 Task，action=subject_extract。用现有项目 tasks 接口查询。任务成功后，`output` 按主体给出当前名称和事实字段，并返回 `episodeIds` 和 `evidence:[{episodeId,quotes}]`，quotes 为所选分集原文摘录。
 
 错误：409 SCRIPT_REQUIRED/REVISION_CONFLICT/MODEL_CONTEXT_WINDOW_REQUIRED/MODEL_CONTEXT_BUDGET_INSUFFICIENT；其余见共同约定及供应商契约。
 

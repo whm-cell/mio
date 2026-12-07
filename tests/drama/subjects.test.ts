@@ -888,38 +888,49 @@ it('uses a literal matched mention for one card and keeps it out of durable alia
 });
 
 it.each([
-  ['小林冲进门。', false],
-  ['林又名小林。', true],
-  ['小林也叫林。', true],
-] as const)('requires disjoint name and alias occurrences in %s', (text, accepted) => {
-  const episodeId = randomUUID();
-  const discovery = prepareSubjectDiscovery({
-    text,
-    context: '',
-    styleProfile: '',
-    subject: null,
-    episodes: [{ id: episodeId, label: '第一集' }],
-    roster: { known: [{ kind: 'character', name: '林', aliases: [] }], reviewed: [], listed: [] },
-  });
-  const parsed = parseDiscovery(
-    JSON.stringify({
-      added: [addedSubject('小林')],
-      aliases: [{ name: '林', alias: '小林', quote: text }],
-    }),
-    { text, episodeId, discovery },
-  );
-  if (!parsed.ok) throw new Error('expected valid discovery');
-  if (accepted) {
-    expect(parsed.value.issues).toEqual([]);
-    expect(parsed.value.output).toMatchObject([
-      { name: '小林' },
-      { name: '林', aliases: ['小林'] },
-    ]);
-  } else {
-    expect(parsed.value.output).toMatchObject([{ name: '小林' }]);
-    expect(parsed.value.issues).toMatchObject([{ code: 'SUBJECT_ALIAS_EVIDENCE_MISSING' }]);
-  }
-});
+  ['小林冲进门。', '林', '小林', false],
+  ['小林告诉小林等一下。', '林', '小林', false],
+  ['小林告诉小林等一下。', '小林', '林', false],
+  ['小·林告诉小 林等一下。', '林', '小林', false],
+  ['林又名小林。', '林', '小林', true],
+  ['小林也叫林。', '林', '小林', true],
+  ['小林又名林。', '小林', '林', true],
+] as const)(
+  'requires standalone name and alias occurrences in %s (%s → %s)',
+  (text, name, alias, accepted) => {
+    const episodeId = randomUUID();
+    const roster = {
+      known: [{ kind: 'character' as const, name: '林', aliases: [] }],
+      reviewed: [],
+      listed: [],
+    };
+    const discovery = prepareSubjectDiscovery({
+      text,
+      context: '',
+      styleProfile: '',
+      subject: null,
+      episodes: [{ id: episodeId, label: '第一集' }],
+      roster,
+    });
+    const parsed = parseDiscovery(
+      JSON.stringify({
+        added: [addedSubject('小林')],
+        aliases: [{ name, alias, quote: text }],
+      }),
+      { text, episodeId, discovery },
+    );
+    if (!parsed.ok) throw new Error('expected valid discovery');
+    if (accepted) {
+      expect(parsed.value.issues).toEqual([]);
+      expect(parsed.value.output).toMatchObject([{ name: '小林' }, { name, aliases: [alias] }]);
+    } else {
+      expect(parsed.value.output).toMatchObject([{ name: '小林' }]);
+      expect(parsed.value.issues).toMatchObject([{ code: 'SUBJECT_ALIAS_EVIDENCE_MISSING' }]);
+      const combined = combineSubjectContributions([parsed.value.output], roster);
+      expect(combined.map(({ name }) => name)).toEqual(['小林']);
+    }
+  },
+);
 
 it('requires an independent literal spelling for a new name colliding with two known spellings', () => {
   const episodeId = randomUUID();

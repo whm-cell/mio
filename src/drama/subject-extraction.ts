@@ -275,23 +275,45 @@ function episodeEvidence(source: string, labels: readonly string[]) {
     );
   }
 
-  function embedded(name: string, start: number, end: number) {
+  function coveredByCompleteName(label: string, start: number, end: number) {
+    const from = Math.max(0, end - label.length);
+    const window = folded.slice(from, start + label.length);
+    for (let at = window.indexOf(label); at >= 0; at = window.indexOf(label, at + 1)) {
+      if (atWordBoundary(from + at, from + at + label.length)) return true;
+    }
+    return false;
+  }
+
+  function embedded(name: string, start: number, end: number, counterpart?: string) {
+    if (
+      counterpart !== undefined &&
+      counterpart.length > name.length &&
+      counterpart.includes(name) &&
+      coveredByCompleteName(counterpart, start, end)
+    )
+      return true;
     let longer = longerNames.get(name);
     if (longer === undefined) {
       longer = completeNames.filter((label) => label.length > name.length && label.includes(name));
       longerNames.set(name, longer);
     }
-    for (const label of longer) {
-      const from = Math.max(0, end - label.length);
-      const window = folded.slice(from, start + label.length);
-      for (let at = window.indexOf(label); at >= 0; at = window.indexOf(label, at + 1)) {
-        if (atWordBoundary(from + at, from + at + label.length)) return true;
-      }
-    }
-    return false;
+    return longer.some((label) => coveredByCompleteName(label, start, end));
   }
 
-  function match(label: string, from: number, limit: number, exact = false, anchor?: string) {
+  function match(
+    label: string,
+    from: number,
+    limit: number,
+    {
+      exact = false,
+      anchor,
+      counterpart,
+    }: {
+      readonly exact?: boolean;
+      readonly anchor?: string;
+      readonly counterpart?: string;
+    } = {},
+  ) {
     const name = foldSubjectText(label);
     if (!name || name.length > MAX_EVIDENCE_CHARACTERS * 2) return -1;
     const window = folded.slice(from, limit);
@@ -308,11 +330,11 @@ function episodeEvidence(source: string, labels: readonly string[]) {
       if (width > MAX_EVIDENCE_CHARACTERS * 2) continue;
       if (
         atWordBoundary(at, end) &&
-        !embedded(name, at, end) &&
+        !embedded(name, at, end, counterpart) &&
         (!exact || source.slice(startOffset, endOffset) === label) &&
         (width <= MAX_EVIDENCE_CHARACTERS ||
           Array.from(source.slice(startOffset, endOffset)).length <= MAX_EVIDENCE_CHARACTERS) &&
-        (anchor === undefined || match(anchor, at, end, true) >= 0)
+        (anchor === undefined || match(anchor, at, end, { exact: true }) >= 0)
       )
         return at;
     }
@@ -340,10 +362,11 @@ function episodeEvidence(source: string, labels: readonly string[]) {
     find(label: string, exact = false, start = 0, end = source.length, anchor?: string) {
       const from = start === 0 ? 0 : foldedOffset(start);
       const limit = end === source.length ? folded.length : foldedOffset(end);
-      const inside = match(label, from, limit, exact, anchor);
+      const options = anchor === undefined ? { exact } : { exact, anchor };
+      const inside = match(label, from, limit, options);
       const at =
         inside < 0 && (from > 0 || limit < folded.length)
-          ? match(label, 0, folded.length, exact, anchor)
+          ? match(label, 0, folded.length, options)
           : inside;
       return at >= 0 ? found(label, at) : undefined;
     },
@@ -361,17 +384,20 @@ function episodeEvidence(source: string, labels: readonly string[]) {
         quote: found(name, nameAt).quote,
         spelling: found(alias, aliasAt).spelling,
       });
+      // A second repeated occurrence cannot turn a substring of the counterpart into a name.
+      const nameOptions = { exact: exactName, counterpart: foldedAlias };
       for (const exactAlias of [true, false]) {
+        const aliasOptions = { exact: exactAlias, counterpart: foldedName };
         for (let at = folded.indexOf(text); at >= 0; at = folded.indexOf(text, at + 1)) {
           const end = at + text.length;
-          const nameAt = match(name, at, end, exactName);
+          const nameAt = match(name, at, end, nameOptions);
           if (nameAt >= 0) {
-            const afterName = match(alias, nameAt + foldedName.length, end, exactAlias);
+            const afterName = match(alias, nameAt + foldedName.length, end, aliasOptions);
             if (afterName >= 0) return aliasProof(nameAt, afterName);
           }
-          const aliasAt = match(alias, at, end, exactAlias);
+          const aliasAt = match(alias, at, end, aliasOptions);
           if (aliasAt < 0) continue;
-          const afterAlias = match(name, aliasAt + foldedAlias.length, end, exactName);
+          const afterAlias = match(name, aliasAt + foldedAlias.length, end, nameOptions);
           if (afterAlias >= 0) return aliasProof(afterAlias, aliasAt);
         }
       }

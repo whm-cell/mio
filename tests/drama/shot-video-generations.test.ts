@@ -132,7 +132,7 @@ async function status(v: Native, task: PublicTask) {
   return response.json() as Promise<PublicTask>;
 }
 
-it('uses only held owner voice samples in a full video and respects the selected audio limit', async () => {
+async function checkHeldOwnerVoiceSamples(manualDurationMs: number | null) {
   const v = await nativeShotVideoFixture(f, { integrated: true });
   try {
     const ownerId = v.actor.userId;
@@ -141,7 +141,9 @@ it('uses only held owner voice samples in a full video and respects the selected
     );
     const [manual, cloneSource, clonePreview, cloneAnchor, preview, overflow, foreign] =
       await Promise.all([
-        measuredSpeech(ownerId, 'manual', 3000),
+        manualDurationMs === null
+          ? existingSpeech(ownerId, 'unmeasured audio')
+          : measuredSpeech(ownerId, 'manual', manualDurationMs),
         existingSpeech(ownerId, 'clone original sample'),
         existingSpeech(ownerId, 'clone audition'),
         existingSpeech(ownerId, 'clone short anchor'),
@@ -245,17 +247,19 @@ it('uses only held owner voice samples in a full video and respects the selected
       },
       { timeout: 8000 },
     );
-    const content = v.submissions[0]!.content as {
-      type: string;
-      text?: string;
-      audio_url?: { url: string };
-    }[];
-    expect(
-      content.filter(({ type }) => type === 'audio_url').map(({ audio_url }) => audio_url!.url),
-    ).toEqual([
-      expect.stringContaining(manual),
-      expect.stringContaining(cloneAnchor),
-      expect.stringContaining(preview),
+    const content = v.submissions[0]!.content as { text?: string }[];
+    expect(content).toEqual([
+      expect.objectContaining({ type: 'text' }),
+      expect.objectContaining({
+        type: 'image_url',
+        image_url: { url: expect.stringContaining(visual) },
+      }),
+      ...[manual, cloneAnchor, preview].map((assetId) =>
+        expect.objectContaining({
+          type: 'audio_url',
+          audio_url: { url: expect.stringContaining(assetId) },
+        }),
+      ),
     ]);
     expect(content[0]?.text).toContain('阿青（参考音频2音色，语速1.3x）：我找到了。');
     expect(content[0]?.text).toContain('旁白（参考音频3音色）：房间安静下来。');
@@ -274,7 +278,12 @@ it('uses only held owner voice samples in a full video and respects the selected
   } finally {
     await v.close();
   }
-});
+}
+
+it.each([3000, 14_000, null])(
+  'uses held owner voice samples within the audio limit with manual duration %s',
+  checkHeldOwnerVoiceSamples,
+);
 
 it('freezes frame prompt unset or explicitly empty and keeps manual image and video overrides independent', async () => {
   const v = await nativeShotVideoFixture(f);
@@ -1166,83 +1175,6 @@ it.each([
       expect(content[0]!.text).toContain(
         expectedClipCount === 1 ? '甲（参考音频1音色）：最后一句' : '甲（参考音频2）：最后一句',
       );
-    } finally {
-      await v.close();
-    }
-  },
-);
-
-it.each([14_000, null])(
-  'counts manual audio with duration %s toward the input slots and still adds the 2.0 anchor',
-  async (durationMs) => {
-    const v = await nativeShotVideoFixture(f, { integrated: true });
-    try {
-      const owner = v.actor.userId;
-      const voice = await v.voice();
-      const manual =
-        durationMs === null
-          ? await existingSpeech(owner, 'unmeasured audio')
-          : await measuredSpeech(owner, 'manual', durationMs);
-      const anchor = await existingSpeech(owner, 'automatic voice reference');
-      await f.pool.query(
-        'UPDATE mio_provider_voices SET video_reference_asset_id=$2,video_reference_duration_ms=4000 WHERE id=$1',
-        [voice, anchor],
-      );
-      await new AssetStore(f.pool).applyAudioAssetEvent(randomUUID(), {
-        ownerId: owner,
-        holders: [{ holderType: 'provider_voice', holderId: voice, assetIds: [anchor] }],
-      });
-      const image = await sharp({
-        create: { width: 2, height: 2, channels: 3, background: 'yellow' },
-      })
-        .png()
-        .toBuffer();
-      const visual = await f.uploadOriginal('scene.png', 'image/png', image, v.owner);
-      const { shots } = await scene(v, async () => [
-        shotFields(1, {
-          dialogues: [{ speaker: '甲', text: '继续。', voiceRef: voice }],
-          creationForm: {
-            ...emptyCreationForm,
-            references: [
-              { assetId: visual, mediaType: 'image' },
-              { assetId: manual, mediaType: 'audio' },
-            ],
-          },
-        }),
-      ]);
-      const [shot] = shots;
-      const admitted = await f.api(
-        shotPath(shot!.id) + '/video-generations',
-        {
-          requestId: randomUUID(),
-          modelRef: v.modelRef,
-          baseRevision: shot!.revision,
-          expectedCapabilitiesVersion: v.capabilitiesVersion,
-          parameters: { mode: 'full', durationSeconds: 4, generateAudio: true },
-        },
-        v.owner.cookie,
-      );
-      expect(admitted.status, await admitted.clone().text()).toBe(202);
-      const task = (await admitted.json()) as PublicTask;
-      await vi.waitFor(
-        async () => {
-          await v.advance();
-          expect((await status(v, task)).state).toBe('succeeded');
-        },
-        { timeout: 8000 },
-      );
-      expect(v.submissions[0]!.content).toEqual([
-        expect.objectContaining({ type: 'text', text: expect.stringContaining('参考音频2音色') }),
-        expect.objectContaining({ type: 'image_url' }),
-        expect.objectContaining({
-          type: 'audio_url',
-          audio_url: { url: expect.stringContaining(manual) },
-        }),
-        expect.objectContaining({
-          type: 'audio_url',
-          audio_url: { url: expect.stringContaining(anchor) },
-        }),
-      ]);
     } finally {
       await v.close();
     }

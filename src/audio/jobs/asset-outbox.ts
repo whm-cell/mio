@@ -44,10 +44,13 @@ export async function failCloneVoice(query: CreationQuery, jobId: string, code: 
 export async function enqueueAudioVoiceAssets(
   query: CreationQuery,
   voiceId: string,
-): Promise<void> {
+  publication?: { event: AudioAssetEvent; eventId: string | undefined },
+): Promise<string | undefined> {
   const voice = (
-    await query<{ owner_id: string; asset_ids: string[]; preview_asset_id: string | null }>(
-      `SELECT p.owner_id,v.preview_asset_id,array_remove(ARRAY[v.preview_asset_id::text,j.input->>'sampleAssetId'],NULL) AS asset_ids
+    await query<{ owner_id: string; published_ids: string[]; asset_ids: string[] }>(
+      `SELECT p.owner_id,
+        array_remove(ARRAY[v.preview_asset_id,v.video_reference_asset_id],NULL) AS published_ids,
+        array_remove(ARRAY[v.preview_asset_id::text,v.video_reference_asset_id::text,j.input->>'sampleAssetId'],NULL) AS asset_ids
        FROM mio_provider_voices v JOIN mio_provider_configs p ON p.id=v.provider_id
        LEFT JOIN mio_audio_jobs j ON j.id=v.local_clone_job_id AND j.owner_id=p.owner_id
        WHERE v.id=$1 AND v.clone_status='ready' AND v.deleted_at IS NULL`,
@@ -55,11 +58,26 @@ export async function enqueueAudioVoiceAssets(
     )
   ).rows[0];
   if (!voice) return;
-  await enqueueAudioAssetEvent(query, {
-    ownerId: voice.owner_id,
-    bootstrapAssetIds: voice.preview_asset_id ? [voice.preview_asset_id] : [],
-    holders: [{ holderType: 'provider_voice', holderId: voiceId, assetIds: voice.asset_ids }],
-  });
+  const event = publication?.event;
+  return enqueueAudioAssetEvent(
+    query,
+    {
+      ...event,
+      ownerId: voice.owner_id,
+      bootstrapAssetIds: [
+        ...new Set([...(event?.bootstrapAssetIds ?? []), ...voice.published_ids]),
+      ],
+      holders: [
+        ...(event?.holders ?? []),
+        {
+          holderType: 'provider_voice',
+          holderId: voiceId,
+          assetIds: [...new Set(voice.asset_ids)],
+        },
+      ],
+    },
+    publication?.eventId,
+  );
 }
 
 /** Durable media protection has no notification TTL: transient failures remain retryable. */

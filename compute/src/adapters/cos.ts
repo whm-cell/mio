@@ -17,6 +17,7 @@ import {
   fileDigest,
   paths,
   readOutput,
+  readVoiceReference,
 } from './media.ts';
 import type { MediaFiles } from './media-files.ts';
 import type { MediaDigest } from './media-journal.ts';
@@ -312,6 +313,34 @@ export class ObjectStore {
     if (actual.size !== size || actual.sha256 !== sha256) throw new Error('OUTPUT_MISMATCH');
     if (signal.aborted) throw new Error('UPLOAD_UNKNOWN');
     await this.#put(key, readOutput(directory, attemptId), actual, 'video/mp4', signal);
+  }
+
+  async publishVoiceReference(
+    key: string,
+    directory: string,
+    executionId: string,
+    digest: MediaDigest & { md5: string },
+    signal: AbortSignal,
+  ): Promise<string> {
+    let object = await this.head(key, signal);
+    if (!object) {
+      try {
+        await this.#put(
+          key,
+          readVoiceReference(directory, executionId),
+          digest,
+          'audio/mpeg',
+          signal,
+          'private',
+        );
+      } catch (error) {
+        if ((error as { statusCode?: number })?.statusCode !== HTTP_STATUS.CONFLICT) throw error;
+      }
+      object = await this.head(key, signal);
+    }
+    if (object?.sizeBytes !== digest.size || object.sha256 !== digest.sha256)
+      throw new Error('OUTPUT_MISMATCH');
+    return object.etag;
   }
 
   async uploadMedia(

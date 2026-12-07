@@ -1,4 +1,4 @@
-/** Read-only inspection of an existing private COS object. */
+/** Inspect a private COS object, with optional synthesis of a short reference from its audio. */
 export const AUDIO_INSPECT_PROFILE = 'audio-decode-inspect-v1' as const;
 export const AUDIO_COMMAND_QUEUE = 'mio.compute.audio.commands.v1';
 export const AUDIO_COMMAND_ROUTING_KEY = 'audio.inspect.v1';
@@ -7,6 +7,16 @@ export const AUDIO_RESULT_ROUTING_KEY = 'audio.inspect.result.v1';
 export const AUDIO_MAX_MESSAGE_BYTES = 8192;
 export const AUDIO_MAX_SAMPLE_BYTES = 20 * 1024 * 1024;
 export const AUDIO_MAX_OUTPUT_BYTES = 100 * 1024 * 1024;
+export const AUDIO_VIDEO_REFERENCE = {
+  filename: 'voice-reference.mp3',
+  minDurationMs: 2000,
+  targetDurationMs: 4000,
+  maxDurationMs: 5000,
+} as const;
+
+export function audioVideoReferenceKey(assetId: string) {
+  return `mio/raw/${assetId}/${AUDIO_VIDEO_REFERENCE.filename}`;
+}
 
 export const AUDIO_MIME_TYPES = {
   mp3: 'audio/mpeg',
@@ -29,6 +39,15 @@ interface AudioObject {
   sizeBytes: number;
   etag: string;
   sha256?: string;
+  videoReferenceAssetId?: string;
+}
+
+export interface AudioVideoReference {
+  assetId: string;
+  durationMs: number;
+  sizeBytes: number;
+  sha256: string;
+  etag: string;
 }
 
 export interface AudioInspectionInput extends AudioObject {
@@ -45,6 +64,7 @@ export interface AudioInspection {
   channels: 1 | 2;
   sizeBytes: number;
   sha256: string;
+  videoReference?: AudioVideoReference;
 }
 
 export interface AudioInspectCommandV1 {
@@ -115,6 +135,15 @@ function boundedInteger(value: unknown, min: number, max: number): value is numb
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max;
 }
 
+function validEtag(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= 256 &&
+    !/[\x00-\x1f\x7f]/.test(value)
+  );
+}
+
 export function parseAudioInspectCommandV1(value: unknown): AudioInspectCommandV1 {
   const message = object(value);
   fields(message, [
@@ -130,6 +159,7 @@ export function parseAudioInspectCommandV1(value: unknown): AudioInspectCommandV
   const input = object(message.input);
   const keys = ['assetId', 'key', 'sizeBytes', 'etag'];
   if (Object.hasOwn(input, 'sha256')) keys.push('sha256');
+  if (Object.hasOwn(input, 'videoReferenceAssetId')) keys.push('videoReferenceAssetId');
   fields(input, keys);
   if (
     message.version !== 1 ||
@@ -142,11 +172,12 @@ export function parseAudioInspectCommandV1(value: unknown): AudioInspectCommandV
     !id(input.assetId) ||
     typeof input.key !== 'string' ||
     !boundedInteger(input.sizeBytes, 1, AUDIO_INSPECTION_LIMITS[message.purpose].maxBytes) ||
-    typeof input.etag !== 'string' ||
-    !input.etag ||
-    input.etag.length > 256 ||
-    /[\x00-\x1f\x7f]/.test(input.etag) ||
-    (keys.length > 4 && !isDigest(input.sha256))
+    !validEtag(input.etag) ||
+    (Object.hasOwn(input, 'sha256') && !isDigest(input.sha256)) ||
+    (Object.hasOwn(input, 'videoReferenceAssetId') &&
+      (message.purpose !== 'output' ||
+        !id(input.videoReferenceAssetId) ||
+        input.videoReferenceAssetId === input.assetId))
   )
     return invalid();
   const rawPrefix = `mio/raw/${input.assetId}/`;
@@ -165,6 +196,9 @@ export function parseAudioInspectCommandV1(value: unknown): AudioInspectCommandV
       sizeBytes: input.sizeBytes,
       etag: input.etag,
       ...(typeof input.sha256 === 'string' ? { sha256: input.sha256 } : {}),
+      ...(typeof input.videoReferenceAssetId === 'string'
+        ? { videoReferenceAssetId: input.videoReferenceAssetId }
+        : {}),
     },
   };
 }
@@ -198,6 +232,7 @@ export function parseAudioInspectResultV1(value: unknown): AudioInspectResultV1 
     return { ...base, state: 'failed', errorCode: code };
   }
   const inspection = object(message.inspection);
+  const hasReference = Object.hasOwn(inspection, 'videoReference');
   fields(inspection, [
     'durationMs',
     'format',
@@ -207,7 +242,24 @@ export function parseAudioInspectResultV1(value: unknown): AudioInspectResultV1 
     'channels',
     'sizeBytes',
     'sha256',
+    ...(hasReference ? ['videoReference'] : []),
   ]);
+  if (hasReference) {
+    const reference = object(inspection.videoReference);
+    fields(reference, ['assetId', 'durationMs', 'sizeBytes', 'sha256', 'etag']);
+    if (
+      !id(reference.assetId) ||
+      !boundedInteger(
+        reference.durationMs,
+        AUDIO_VIDEO_REFERENCE.minDurationMs,
+        AUDIO_VIDEO_REFERENCE.maxDurationMs,
+      ) ||
+      !boundedInteger(reference.sizeBytes, 1, AUDIO_MAX_OUTPUT_BYTES) ||
+      !isDigest(reference.sha256) ||
+      !validEtag(reference.etag)
+    )
+      return invalid();
+  }
   if (
     !boundedInteger(inspection.durationMs, 1, AUDIO_INSPECTION_LIMITS.output.maxDurationMs) ||
     typeof inspection.format !== 'string' ||

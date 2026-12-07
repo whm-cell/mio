@@ -1,3 +1,5 @@
+const currentVideoReferenceConstraint = `CHECK ((((video_reference_asset_id IS NULL) = (video_reference_duration_ms IS NULL)) AND ((video_reference_duration_ms >= 2000) AND (video_reference_duration_ms <= 5000))))`;
+
 /** Owned by the provider pool/migration: upstream voice identities are account resources. */
 export const voiceSchemaSQL = `
 CREATE TABLE IF NOT EXISTS mio_provider_voice_catalogs (
@@ -38,6 +40,8 @@ ALTER TABLE mio_provider_voices
   ADD COLUMN IF NOT EXISTS deleted_at timestamptz,
   ADD COLUMN IF NOT EXISTS local_clone_job_id uuid,
   ADD COLUMN IF NOT EXISTS preview_asset_id uuid,
+  ADD COLUMN IF NOT EXISTS video_reference_asset_id uuid,
+  ADD COLUMN IF NOT EXISTS video_reference_duration_ms integer,
   ADD COLUMN IF NOT EXISTS registration_model_key uuid,
   ADD COLUMN IF NOT EXISTS registration_evidence text;
 DO $$ BEGIN
@@ -45,6 +49,12 @@ DO $$ BEGIN
       AND conname='mio_provider_voices_upstream_id_ready') THEN
     ALTER TABLE mio_provider_voices ADD CONSTRAINT mio_provider_voices_upstream_id_ready
       CHECK(upstream_id IS NOT NULL OR (source='voice_cloning' AND clone_status IN ('pending','failed')));
+  END IF;
+  IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='mio_provider_voices'::regclass
+      AND conname='mio_provider_voices_video_reference') THEN
+    ALTER TABLE mio_provider_voices ADD CONSTRAINT mio_provider_voices_video_reference
+      CHECK ((video_reference_asset_id IS NULL) = (video_reference_duration_ms IS NULL)
+        AND video_reference_duration_ms BETWEEN 2000 AND 5000);
   END IF;
 END $$;
 CREATE UNIQUE INDEX IF NOT EXISTS mio_provider_voices_local_clone_job_id_key
@@ -63,10 +73,10 @@ export async function checkVoiceSchema(database: {
       [2950, 23, 25, 25, 1184, 1184, 1184, 23, 1184, 23, 23, 2950, 25, 23],
     ],
     [
-      'SELECT id,provider_id,source,upstream_id,name,descriptions,favorite,present,seen_seq,created_at,updated_at,local_clone_job_id,preview_asset_id,registration_model_key,registration_evidence,clone_status,tags,notes,error_code,deleted_at FROM mio_provider_voices LIMIT 0',
+      'SELECT id,provider_id,source,upstream_id,name,descriptions,favorite,present,seen_seq,created_at,updated_at,local_clone_job_id,preview_asset_id,registration_model_key,registration_evidence,clone_status,tags,notes,error_code,deleted_at,video_reference_asset_id,video_reference_duration_ms FROM mio_provider_voices LIMIT 0',
       [
         2950, 2950, 25, 25, 25, 3802, 16, 16, 23, 1184, 1184, 2950, 2950, 2950, 25, 25, 3802, 25,
-        25, 1184,
+        25, 1184, 2950, 23,
       ],
     ],
   ] as const) {
@@ -83,4 +93,12 @@ export async function checkVoiceSchema(database: {
   );
   if (rows[0]?.attnotnull !== false)
     throw new Error('PROVIDER_SCHEMA: clone placeholders require nullable upstream_id');
+  const constraint = await database.query(
+    `SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint
+      WHERE conrelid='mio_provider_voices'::regclass
+      AND conname='mio_provider_voices_video_reference' AND contype='c'
+      AND convalidated AND conenforced`,
+  );
+  if (constraint.rows[0]?.definition !== currentVideoReferenceConstraint)
+    throw new Error('PROVIDER_SCHEMA: incompatible voice reference constraint');
 }

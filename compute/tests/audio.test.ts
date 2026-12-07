@@ -1,18 +1,19 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import {
   AUDIO_INSPECT_PROFILE,
   AUDIO_MAX_SAMPLE_BYTES,
+  audioVideoReferenceKey,
   parseAudioInspectCommandV1,
   parseAudioInspectResultV1,
   type AudioInspectCommandV1,
   type AudioInspectResultV1,
 } from '@mio/compute-contracts';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { drainInput, prepareAudioDirectory } from '../src/adapters/media.ts';
+import { drainInput, prepareAudioDirectory, voiceReferencePath } from '../src/adapters/media.ts';
 import { AudioWorker } from '../src/audio-worker.ts';
 import { ResourceSlots } from '../src/resource-slots.ts';
 
@@ -68,11 +69,20 @@ function fixture(body: Buffer, objectDigest?: string | null, slots?: ResourceSlo
       return objectDigest === undefined ? sha256 : objectDigest;
     },
   );
+  const publishVoiceReference = vi.fn<
+    ConstructorParameters<typeof AudioWorker>[0]['publishVoiceReference']
+  >(async (_key, dir, attemptId, digest) => {
+    const bytes = await readFile(voiceReferencePath(dir, attemptId));
+    expect(bytes.length).toBe(digest.size);
+    expect(createHash('sha256').update(bytes).digest('hex')).toBe(digest.sha256);
+    expect(bytes.subarray(0, 3).toString()).toBe('ID3');
+    return '"reference-etag"';
+  });
   const publishAudio = vi.fn<(message: AudioInspectResultV1) => Promise<void>>(async () => {});
   const scratch = prepareAudioDirectory(directory);
   const stop = new AbortController();
   const worker = new AudioWorker(
-    { downloadAudio },
+    { downloadAudio, publishVoiceReference },
     { publishAudio },
     directory,
     scratch,
@@ -80,7 +90,7 @@ function fixture(body: Buffer, objectDigest?: string | null, slots?: ResourceSlo
     slots,
   );
   const req = command(body.length);
-  return { worker, req, downloadAudio, publishAudio, sha256, scratch, stop };
+  return { worker, req, downloadAudio, publishAudio, publishVoiceReference, sha256, scratch, stop };
 }
 
 it('parses exact resource identities and applies purpose-specific bounds before I/O', () => {
@@ -95,6 +105,19 @@ it('parses exact resource identities and applies purpose-specific bounds before 
   ])
     expect(() => parseAudioInspectCommandV1(invalid)).toThrow('AUDIO_MESSAGE_INVALID');
   const output = { ...request, purpose: 'output' };
+  const derivedInput = { ...request.input, videoReferenceAssetId: randomUUID() };
+  expect(parseAudioInspectCommandV1({ ...output, input: derivedInput }).input).toEqual(
+    derivedInput,
+  );
+  expect(() => parseAudioInspectCommandV1({ ...request, input: derivedInput })).toThrow(
+    'AUDIO_MESSAGE_INVALID',
+  );
+  expect(() =>
+    parseAudioInspectCommandV1({
+      ...output,
+      input: { ...derivedInput, videoReferenceAssetId: request.input.assetId },
+    }),
+  ).toThrow('AUDIO_MESSAGE_INVALID');
   expect(parseAudioInspectCommandV1(output)).toEqual(output);
   expect(() =>
     parseAudioInspectCommandV1({
@@ -154,6 +177,42 @@ it('decodes the complete object and only ACKs after a confirmed result', async (
     confirm.resolve();
     await work;
   }
+  expect(ack).toHaveBeenCalledOnce();
+});
+
+it('derives and fully decodes a four-second MP3 from the existing downloaded audition', async () => {
+  const { worker, req, downloadAudio, publishAudio, publishVoiceReference, scratch } = fixture(
+    wave(11),
+  );
+  const assetId = randomUUID();
+  const command = {
+    ...req,
+    purpose: 'output' as const,
+    input: { ...req.input, videoReferenceAssetId: assetId },
+  };
+  const ack = vi.fn();
+  await worker.handle(command, ack);
+  expect(downloadAudio).toHaveBeenCalledOnce();
+  expect(publishVoiceReference).toHaveBeenCalledExactlyOnceWith(
+    audioVideoReferenceKey(assetId),
+    scratch,
+    expect.any(String),
+    expect.objectContaining({
+      size: expect.any(Number),
+      sha256: expect.stringMatching(/^[0-9a-f]{64}$/),
+    }),
+    expect.any(AbortSignal),
+  );
+  const result = parseAudioInspectResultV1(publishAudio.mock.calls[0]![0]);
+  expect(result).toMatchObject({
+    state: 'succeeded',
+    inspection: {
+      durationMs: 11_000,
+      format: 'wav',
+      videoReference: { assetId, durationMs: 4000, etag: '"reference-etag"' },
+    },
+  });
+  expect(await readdir(scratch)).toEqual([]);
   expect(ack).toHaveBeenCalledOnce();
 });
 

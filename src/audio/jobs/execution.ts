@@ -2,7 +2,11 @@ import { sha256Bytes } from '@mio/foundation/hash';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createLogger } from '@mio/foundation/logging';
 import { isUuidV4 } from '@mio/foundation/identifiers';
-import { AUDIO_INSPECTION_LIMITS } from '@mio/compute-contracts';
+import {
+  AUDIO_INSPECTION_LIMITS,
+  AUDIO_VIDEO_REFERENCE,
+  audioVideoReferenceKey,
+} from '@mio/compute-contracts';
 import type { AudioInspection, AudioInspectionInput } from '@mio/compute-contracts';
 import type { ProviderService } from '../../providers/service.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
@@ -10,6 +14,7 @@ import type { AssetStore } from '../../assets/store.ts';
 import { downloadAudio, submitAudio } from '../../integrations/onelink/audio.ts';
 import { AudioError } from '../contracts.ts';
 import { readCloneSample } from './sample.ts';
+import { publishVoiceReference, voiceReferenceAssetId } from './video-reference.ts';
 import type { AudioJobRow, AudioStore } from './store.ts';
 
 const log = createLogger('app', 'audio-jobs');
@@ -91,27 +96,39 @@ async function materialize(
 
   signal.throwIfAborted();
   await store.stored(job, etag, sha256);
-  const inspection = await media.inspect(
-    {
-      jobId: job.id,
-      assetId: job.output_asset_id,
-      key: job.output_key,
+  const videoReferenceAssetId =
+    job.kind === 'clone' ? voiceReferenceAssetId(job.output_asset_id) : undefined;
+  const inspection =
+    job.inspection ??
+    (await inspectOutput(
+      job,
+      media,
+      assets,
+      videoReferenceAssetId,
       sizeBytes,
       etag,
-      purpose: 'output',
       sha256,
-    },
-    signal,
-  );
+      signal,
+    ));
   if (
     inspection.sha256 !== sha256 ||
     inspection.sizeBytes !== sizeBytes ||
     inspection.durationMs < limit.minDurationMs ||
     inspection.durationMs > limit.maxDurationMs ||
     (job.kind === 'tts' && inspection.format !== job.input.parameters?.format) ||
+    (job.kind === 'clone' && inspection.durationMs < AUDIO_VIDEO_REFERENCE.minDurationMs) ||
     inspection.format === 'm4a'
   )
     throw new AudioError(400, 'AUDIO_OUTPUT_INVALID');
+
+  if (
+    inspection.videoReference
+      ? inspection.videoReference.assetId !== videoReferenceAssetId
+      : videoReferenceAssetId !== undefined &&
+        (inspection.format !== 'mp3' || inspection.durationMs > AUDIO_VIDEO_REFERENCE.maxDurationMs)
+  )
+    throw new AudioError(503, 'AUDIO_PROCESSING_UNAVAILABLE');
+  if (videoReferenceAssetId && !job.inspection) await store.inspected(job, inspection);
 
   // The two databases commit separately. After an interrupted publication,
   // registering the already verified file under its fixed ID is safe to repeat.
@@ -134,12 +151,42 @@ async function materialize(
       await objects.ensureAudioPrivate(job.output_key, { sizeBytes, etag, sha256 }, signal);
     }
     await assets.publishAudio(publication);
+    if (inspection.videoReference)
+      await publishVoiceReference(assets, job.owner_id, inspection.videoReference);
   } catch (error) {
     if ((error as { statusCode?: number } | null)?.statusCode === 412)
       throw new AudioError(409, 'AUDIO_OUTPUT_MISMATCH');
     throw new AudioError(503, 'AUDIO_STORAGE_UNAVAILABLE');
   }
   await store.publish(job, inspection);
+}
+
+async function inspectOutput(
+  job: AudioJobRow,
+  media: AudioInspector,
+  assets: AudioAssets,
+  videoReferenceAssetId: string | undefined,
+  sizeBytes: number,
+  etag: string,
+  sha256: string,
+  signal: AbortSignal,
+) {
+  if (videoReferenceAssetId) {
+    await assets.rememberObject(job.owner_id, audioVideoReferenceKey(videoReferenceAssetId));
+  }
+  return media.inspect(
+    {
+      jobId: job.id,
+      assetId: job.output_asset_id,
+      key: job.output_key,
+      sizeBytes,
+      etag,
+      purpose: 'output',
+      sha256,
+      ...(videoReferenceAssetId ? { videoReferenceAssetId } : {}),
+    },
+    signal,
+  );
 }
 
 async function saveCheckpoint(

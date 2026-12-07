@@ -5,9 +5,18 @@ import type {
   AudioInspection,
   WorkerExecutionIdentity,
 } from '@mio/compute-contracts';
+import { AUDIO_VIDEO_REFERENCE, audioVideoReferenceKey } from '@mio/compute-contracts';
 import { createId } from '@mio/foundation/identifiers';
 import type { ObjectStore } from './adapters/cos.ts';
-import { inspectAudio, MediaError, removeFiles, requireSpace } from './adapters/media.ts';
+import {
+  inspectAudio,
+  makeVoiceReference,
+  MediaError,
+  paths,
+  removeAudioFiles,
+  requireSpace,
+  voiceReferencePath,
+} from './adapters/media.ts';
 import type { Broker } from './adapters/rabbitmq.ts';
 import { ResourceSlots } from './resource-slots.ts';
 
@@ -40,7 +49,7 @@ function failureCode(error: unknown, signal: AbortSignal): AudioInspectFailure {
 }
 
 export class AudioWorker {
-  private readonly store: Pick<ObjectStore, 'downloadAudio'>;
+  private readonly store: Pick<ObjectStore, 'downloadAudio' | 'publishVoiceReference'>;
   private readonly broker: Pick<Broker, 'publishAudio'>;
   private readonly directory: string;
   private readonly scratch: string;
@@ -48,7 +57,7 @@ export class AudioWorker {
   private readonly slots: ResourceSlots;
 
   constructor(
-    store: Pick<ObjectStore, 'downloadAudio'>,
+    store: Pick<ObjectStore, 'downloadAudio' | 'publishVoiceReference'>,
     broker: Pick<Broker, 'publishAudio'>,
     directory: string,
     scratch: string,
@@ -72,7 +81,7 @@ export class AudioWorker {
     const local = { ...command, inspectionId: executionId };
     const inspectionId = local.inspectionId;
     try {
-      removeFiles(this.scratch, inspectionId);
+      removeAudioFiles(this.scratch, inspectionId);
       requireSpace(this.directory, input.sizeBytes);
       this.slots.phase(executionId, 'downloading');
       const objectSha256 = await this.store.downloadAudio(
@@ -82,9 +91,42 @@ export class AudioWorker {
         signal,
       );
       this.slots.phase(executionId, 'processing');
-      return await inspectAudio(this.scratch, local, objectSha256, signal);
+      const inspection = await inspectAudio(this.scratch, local, objectSha256, signal);
+      const assetId = input.videoReferenceAssetId;
+      if (
+        !assetId ||
+        inspection.durationMs < AUDIO_VIDEO_REFERENCE.minDurationMs ||
+        (inspection.format === 'mp3' &&
+          inspection.durationMs <= AUDIO_VIDEO_REFERENCE.maxDurationMs)
+      ) {
+        return inspection;
+      }
+      const { durationMs, ...digest } = await makeVoiceReference(
+        paths(this.scratch, inspectionId).input,
+        voiceReferencePath(this.scratch, inspectionId),
+        inspection.durationMs,
+        signal,
+      );
+      this.slots.phase(executionId, 'finalizing');
+      const etag = await this.store.publishVoiceReference(
+        audioVideoReferenceKey(assetId),
+        this.scratch,
+        inspectionId,
+        digest,
+        signal,
+      );
+      return {
+        ...inspection,
+        videoReference: {
+          assetId,
+          durationMs,
+          sizeBytes: digest.size,
+          sha256: digest.sha256,
+          etag,
+        },
+      };
     } finally {
-      removeFiles(this.scratch, inspectionId);
+      removeAudioFiles(this.scratch, inspectionId);
     }
   }
 
@@ -128,7 +170,7 @@ export class AudioWorker {
     } catch (error) {
       result = { ...base, state: 'failed', errorCode: failureCode(error, signal) };
     }
-    // Interruption leaves the read-only command available for redelivery.
+    // Redelivery reconciles the same immutable output key.
     this.stop.throwIfAborted();
     this.slots.phase(executionId, 'finalizing');
     await this.broker.publishAudio(result);

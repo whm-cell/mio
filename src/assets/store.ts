@@ -46,6 +46,8 @@ interface AudioPublication {
   sizeBytes: number;
   key: string;
   etag: string;
+  assetKind?: 'derived';
+  storageClass?: 'internal';
 }
 
 interface DerivativeIntent {
@@ -183,13 +185,14 @@ export class AssetStore {
       await client.query('BEGIN');
       await lockAssetOwner(client, input.ownerId);
       const result = await client.query(
-        `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,expires_at,staging_deleted_at)
-       VALUES($1,$2,$3,$4,$5,$6,$6,'ready',$7,now(),now())
+        `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,expires_at,staging_deleted_at,asset_kind,storage_class)
+       VALUES($1,$2,$3,$4,$5,$6,$6,'ready',$7,now(),now(),$8,$9)
        ON CONFLICT(id) DO UPDATE SET id=EXCLUDED.id
        WHERE mio_assets.owner_id=EXCLUDED.owner_id AND mio_assets.state='ready'
          AND mio_assets.raw_key=EXCLUDED.raw_key AND mio_assets.source_etag=EXCLUDED.source_etag
          AND mio_assets.size_bytes=EXCLUDED.size_bytes AND mio_assets.content_type=EXCLUDED.content_type
-         AND mio_assets.filename=EXCLUDED.filename`,
+         AND mio_assets.filename=EXCLUDED.filename AND mio_assets.asset_kind=EXCLUDED.asset_kind
+         AND mio_assets.storage_class=EXCLUDED.storage_class`,
         [
           input.assetId,
           input.ownerId,
@@ -198,6 +201,8 @@ export class AssetStore {
           input.sizeBytes,
           input.key,
           input.etag,
+          input.assetKind ?? 'original',
+          input.storageClass ?? 'content',
         ],
       );
       if (!result.rowCount) throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');

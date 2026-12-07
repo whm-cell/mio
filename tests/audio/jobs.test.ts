@@ -180,10 +180,14 @@ async function fixture(modelId = 'audio-job-' + randomUUID()) {
     if (failInspection) throw new Error('B_OFFLINE');
     const bytes = objects.get(input.key)!.bytes;
     return {
-      durationMs: input.purpose === 'sample' ? 20000 : 1500,
-      format: 'wav',
-      mimeType: 'audio/wav',
-      codec: 'pcm_s16le',
+      ...(input.videoReferenceAssetId
+        ? ({ durationMs: 3200, format: 'mp3', mimeType: 'audio/mpeg', codec: 'mp3' } as const)
+        : ({
+            durationMs: input.purpose === 'sample' ? 20_000 : 1500,
+            format: 'wav',
+            mimeType: 'audio/wav',
+            codec: 'pcm_s16le',
+          } as const)),
       sampleRate: 32000,
       channels: 1,
       sizeBytes: bytes.length,
@@ -1431,6 +1435,121 @@ it('closes fresh clone admission when the exact route is disabled during asset H
       .rowCount,
   ).toBe(0);
   expect(f.submit).not.toHaveBeenCalled();
+});
+
+it('settles a confirmed but too-short clone audition without exposing a ready voice or sending again', async () => {
+  const f = await fixture();
+  const sampleId = await f.sample();
+  f.inspect.mockImplementation(async (input) => {
+    const inspected = await f.inspectObject(input);
+    return input.videoReferenceAssetId ? { ...inspected, durationMs: 1999 } : inspected;
+  });
+  const { job } = await cloneWithAudition(f, sampleId);
+  const failed = await f.settled(job.jobId, 'failed');
+  expect(failed).toMatchObject({
+    errorCode: 'AUDIO_OUTPUT_INVALID',
+    upstreamConfirmed: true,
+    recoverable: false,
+    recordId: null,
+    outputs: [],
+  });
+  expect(await f.providers.voices.get(f.actor.userId, failed.voiceRef!)).toMatchObject({
+    cloneStatus: 'failed',
+    previewAssetId: null,
+    generationAvailable: false,
+  });
+  expect(await f.jobs.recover(f.actor, job.jobId)).toEqual(failed);
+  expect(f.submit).toHaveBeenCalledOnce();
+  expect(f.publishAudio).not.toHaveBeenCalled();
+});
+
+it('preserves the full clone audition and resumes the same private reference checkpoint after publication failure', async () => {
+  const f = await fixture();
+  const sampleId = await f.sample();
+  const referenceHash = 'b'.repeat(64);
+  f.inspect.mockImplementation(async (input) => {
+    const original = await f.inspectObject(input);
+    if (!input.videoReferenceAssetId) return original;
+    return {
+      ...original,
+      durationMs: 13_000,
+      format: 'wav',
+      mimeType: 'audio/wav',
+      codec: 'pcm_s16le',
+      videoReference: {
+        assetId: input.videoReferenceAssetId,
+        durationMs: 4000,
+        sizeBytes: 7500,
+        sha256: referenceHash,
+        etag: 'voice-reference-etag',
+      },
+    };
+  });
+  f.failPublish(true);
+  const { job } = await cloneWithAudition(f, sampleId);
+  await vi.waitFor(async () =>
+    expect((await f.jobs.get(f.actor, job.jobId)).recoverable).toBe(true),
+  );
+  const privateAsset = f.publishAudio.mock.calls.find(
+    ([published]) => published.storageClass === 'internal',
+  )?.[0];
+  expect(privateAsset).toMatchObject({
+    contentType: 'audio/mpeg',
+    filename: 'voice-reference.mp3',
+    assetKind: 'derived',
+    storageClass: 'internal',
+    ownerId: f.actor.userId,
+  });
+  expect(await f.baseStore.gcAssetIds(f.actor.userId)).toContain(privateAsset!.assetId);
+  f.failPublish(false);
+  await f.jobs.recover(f.actor, job.jobId);
+  const ready = await f.settled(job.jobId, 'ready');
+  expect(f.submit).toHaveBeenCalledOnce();
+  expect(f.inspect.mock.calls.filter(([input]) => input.purpose === 'output')).toHaveLength(1);
+  const [output] = ready.outputs;
+  expect(output).toMatchObject({ durationMs: 13_000, format: 'wav' });
+  expect(output!.assetId).not.toBe(privateAsset!.assetId);
+  const voice = await f.providers.voices.get(f.actor.userId, ready.voiceRef!);
+  expect(voice).toMatchObject({ previewAssetId: output!.assetId });
+  expect(voice).not.toHaveProperty('videoReferenceAssetId');
+  expect(
+    (
+      await pool.query(
+        'SELECT video_reference_asset_id,video_reference_duration_ms FROM mio_provider_voices WHERE id=$1',
+        [ready.voiceRef],
+      )
+    ).rows,
+  ).toEqual([
+    { video_reference_asset_id: privateAsset!.assetId, video_reference_duration_ms: 4000 },
+  ]);
+  expect(
+    (
+      await assetPool.query(
+        'SELECT a.asset_kind,a.storage_class,EXISTS(SELECT 1 FROM mio_storage_objects s WHERE s.owner_id=a.owner_id AND s.object_key=a.raw_key) AS charged FROM mio_assets a WHERE a.id=$1',
+        [privateAsset!.assetId],
+      )
+    ).rows,
+  ).toEqual([{ asset_kind: 'derived', storage_class: 'internal', charged: false }]);
+  const receive = (id: string, event: Parameters<AssetStore['applyAudioAssetEvent']>[1]) =>
+    f.assets.applyAudioAssetEvent(id, event);
+  const drain = async () => {
+    for (let index = 0; index < 4; index++) await f.baseStore.assetOutbox.deliver(receive);
+  };
+  await drain();
+  const held = () =>
+    assetPool
+      .query(
+        "SELECT asset_id FROM mio_asset_holders WHERE owner_id=$1 AND holder_type='provider_voice' AND holder_id=$2",
+        [f.actor.userId, ready.voiceRef],
+      )
+      .then(({ rows }) => rows.map((row) => row.asset_id).sort());
+  expect(await held()).toEqual([sampleId, output!.assetId, privateAsset!.assetId].sort());
+  const { call } = await workbenchHttp(f);
+  expect((await call('/voices/' + ready.voiceRef, 'DELETE')).status).toBe(204);
+  await drain();
+  expect(await held()).toEqual([]);
+  expect(await f.baseStore.gcAssetIds(f.actor.userId)).not.toContain(privateAsset!.assetId);
+  expect(await f.baseStore.gcAssetIds(f.actor.userId)).toContain(output!.assetId);
 });
 
 it('keeps an accepted clone on the frozen route after the route closes', async () => {

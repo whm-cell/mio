@@ -547,7 +547,7 @@ it('queues an owned internal raw key on closure while keeping foreign keys, dot 
   const store = new AssetStore(f.pool);
   const collector = createAssetGc(domain, f.objects, true);
   const assetId = randomUUID();
-  const filename = '字幕..final.vtt';
+  const filename = '字幕\\..\tfinal.vtt';
   const prefix = `mio/raw/${assetId}/`;
   const key = prefix + filename;
   const foreign = prefix + '另一个账号.vtt';

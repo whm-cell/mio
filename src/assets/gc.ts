@@ -93,10 +93,7 @@ export async function enqueueAssetGc(
         !/^mio\/(raw|derived|media)\//.test(key) ||
         key.split('/').some((segment) => ['', '.', '..'].includes(segment)),
     ) ||
-    (ownerProof.length &&
-      (manifest ||
-        closedAttemptReplay ||
-        ownerProof.some((key) => /[\\\u0000-\u001f\u007f]/.test(key))))
+    (ownerProof.length && (manifest || closedAttemptReplay))
   )
     throw new Error('ASSET_GC_KEY_INVALID');
   // One manifest and all members become eligible atomically.

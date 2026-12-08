@@ -45,6 +45,7 @@ import {
   serializeRouteInputSnapshot,
 } from './onelink/router.ts';
 import type { ValidatedModelRoute } from './onelink/router.ts';
+import { findDynamicSceneDefinition, sceneOperationDeclarationError } from './scene-routing.ts';
 import { resolveProviderAudioRoute, selectAudioModel } from './audio-admission.ts';
 
 const log = createLogger('app', 'provider-store');
@@ -478,8 +479,8 @@ export class ProviderStore {
         else inserted += 1;
       }
       if (writes.length) {
-        const changedDefaults = await client.query<
-          PlatformRouteRecord & { usage: RoutedPlatformDefaultUsage }
+        const changedRefs = await client.query<
+          PlatformRouteRecord & { ref_kind: 'default' | 'scene'; ref_key: string }
         >(
           `WITH incoming AS MATERIALIZED (
           SELECT * FROM jsonb_to_recordset($1::jsonb) AS i(
@@ -505,18 +506,40 @@ export class ProviderStore {
           FROM incoming i WHERE NOT i."isNew" AND r.provider_type=i."providerType"
             AND r.raw_model_id=i."rawModelId" COLLATE "C" AND r.operation=i.operation
           RETURNING r.*
+        ), changed AS (
+          SELECT * FROM inserted UNION ALL SELECT * FROM updated
         )
-        SELECT d.usage,changed.* FROM mio_provider_platform_defaults d
-        JOIN (SELECT * FROM inserted UNION ALL SELECT * FROM updated) changed
+        SELECT 'default'::text AS ref_kind, d.usage AS ref_key, changed.*
+        FROM mio_provider_platform_defaults d
+        JOIN changed
           ON changed.provider_type=d.provider_type AND changed.raw_model_id=d.raw_model_id
             AND changed.operation=($2::jsonb ->> d.usage)
-        WHERE d.provider_type='onelink'`,
+        WHERE d.provider_type='onelink'
+        UNION ALL
+        SELECT 'scene'::text AS ref_kind, b.scene_key AS ref_key, changed.*
+        FROM mio_provider_scene_bindings b
+        JOIN mio_provider_scene_binding_models m
+          ON m.scene_key = b.scene_key AND m.provider_type = b.provider_type
+        JOIN changed
+          ON changed.provider_type = m.provider_type AND changed.raw_model_id = m.raw_model_id COLLATE "C"
+        WHERE b.provider_type = 'onelink' AND b.enabled = true`,
           [JSON.stringify(writes), JSON.stringify(platformDefaultOperations)],
         );
-        // This statement starts after acquiring the catalog locks and sees prior committed defaults.
-        for (const route of changedDefaults.rows) {
-          if (platformDefaultDeclarationError(route, route.usage))
-            throw new ProviderError(HTTP_STATUS.CONFLICT, 'PLATFORM_DEFAULT_IN_USE');
+        // This statement starts after acquiring the catalog locks and sees prior committed defaults/scenes.
+        for (const route of changedRefs.rows) {
+          if (route.ref_kind === 'default') {
+            if (platformDefaultDeclarationError(route, route.ref_key as RoutedPlatformDefaultUsage))
+              throw new ProviderError(HTTP_STATUS.CONFLICT, 'PLATFORM_DEFAULT_IN_USE');
+          } else {
+            const scene = findDynamicSceneDefinition(route.ref_key);
+            if (
+              scene &&
+              scene.requiredOperation === route.operation &&
+              sceneOperationDeclarationError(route, scene.requiredOperation) !== null
+            ) {
+              throw new ProviderError(HTTP_STATUS.CONFLICT, 'SCENE_BINDING_IN_USE');
+            }
+          }
         }
         await client.query(
           `INSERT INTO mio_provider_model_route_revisions (
@@ -801,6 +824,81 @@ export class ProviderStore {
       );
     });
   }
+  async readSceneBindingState(
+    ownerId: string,
+    sceneKey: string,
+    requiredOperation: ProviderOperation,
+  ): Promise<{
+    provider: Pick<
+      ProviderRow,
+      'id' | 'enabled' | 'credential_auth_state' | 'credential_version' | 'catalog_version'
+    > | null;
+    binding: { enabled: boolean; revision: number } | null;
+    candidates: readonly {
+      priority: number;
+      rawModelId: string;
+      modelKey: string;
+      route: PlatformRouteRecord | null;
+    }[];
+  }> {
+    const [providerRes, bindingRes] = await Promise.all([
+      this.pool.query<
+        Pick<
+          ProviderRow,
+          'id' | 'enabled' | 'credential_auth_state' | 'credential_version' | 'catalog_version'
+        >
+      >(
+        `SELECT id, enabled, credential_auth_state, credential_version, catalog_version
+         FROM mio_provider_configs
+         WHERE owner_id = $1 AND provider_type = 'onelink'
+         LIMIT 1`,
+        [ownerId],
+      ),
+      this.pool.query<{
+        binding_enabled: boolean;
+        binding_revision: number;
+        priority: number | null;
+        raw_model_id: string | null;
+        model_key: string | null;
+        route_json: PlatformRouteRecord | null;
+      }>(
+        `SELECT b.enabled AS binding_enabled,
+                b.revision AS binding_revision,
+                m.priority,
+                m.raw_model_id,
+                c.model_key,
+                CASE WHEN r.raw_model_id IS NOT NULL THEN to_jsonb(r) ELSE NULL END AS route_json
+         FROM mio_provider_scene_bindings b
+         LEFT JOIN mio_provider_scene_binding_models m
+           ON m.scene_key = b.scene_key AND m.provider_type = b.provider_type
+         LEFT JOIN mio_provider_catalog_models c
+           ON c.provider_type = m.provider_type AND c.raw_model_id = m.raw_model_id COLLATE "C"
+         LEFT JOIN mio_provider_model_routes r
+           ON r.provider_type = m.provider_type AND r.raw_model_id = m.raw_model_id COLLATE "C"
+          AND r.operation = $2
+         WHERE b.scene_key = $1 AND b.provider_type = 'onelink'
+         ORDER BY m.priority ASC NULLS LAST`,
+        [sceneKey, requiredOperation],
+      ),
+    ]);
+    const first = bindingRes.rows[0];
+    return {
+      provider: providerRes.rows[0] ?? null,
+      binding: first ? { enabled: first.binding_enabled, revision: first.binding_revision } : null,
+      candidates: bindingRes.rows.flatMap((row) =>
+        row.priority !== null && row.raw_model_id !== null && row.model_key !== null
+          ? [
+              {
+                priority: row.priority,
+                rawModelId: row.raw_model_id,
+                modelKey: row.model_key,
+                route: row.route_json,
+              },
+            ]
+          : [],
+      ),
+    };
+  }
   close(): Promise<void> {
     return (this.closing ??= this.pool.end());
   }
@@ -813,6 +911,27 @@ export async function readPlatformDefaultUsages(client: PoolClient, rawModelId: 
     [rawModelId],
   );
   return rows.map(({ usage }) => usage);
+}
+
+/** Mutation callers hold the model catalog lock while checking vertical scene references. */
+async function readSceneBindingsForModel(client: PoolClient, rawModelId: string) {
+  const { rows } = await client.query<{
+    scene_key: string;
+    enabled: boolean;
+    priority: number;
+  }>(
+    `SELECT b.scene_key, b.enabled, m.priority
+     FROM mio_provider_scene_binding_models m
+     JOIN mio_provider_scene_bindings b ON b.scene_key = m.scene_key
+     WHERE m.provider_type = 'onelink' AND m.raw_model_id = $1 COLLATE "C"
+     ORDER BY b.scene_key COLLATE "C"`,
+    [rawModelId],
+  );
+  return rows.map((row) => ({
+    sceneKey: row.scene_key,
+    enabled: row.enabled,
+    priority: row.priority,
+  }));
 }
 
 async function hideCatalogWithoutRoutes(client: PoolClient, rawIds: string[]) {
@@ -843,6 +962,17 @@ export async function deleteProviderRoutes(
     )
   )
     throw new ProviderError(HTTP_STATUS.CONFLICT, 'PLATFORM_DEFAULT_IN_USE');
+  const sceneRefs = await readSceneBindingsForModel(client, rawModelId);
+  if (
+    operation === undefined
+      ? sceneRefs.length > 0
+      : sceneRefs.some(
+          (ref) =>
+            ref.enabled &&
+            findDynamicSceneDefinition(ref.sceneKey)?.requiredOperation === operation,
+        )
+  )
+    throw new ProviderError(HTTP_STATUS.CONFLICT, 'SCENE_BINDING_IN_USE');
   const rows = (
     await client.query<PlatformRouteRecord>(
       `SELECT * FROM mio_provider_model_routes WHERE provider_type='onelink'

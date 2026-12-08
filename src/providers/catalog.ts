@@ -52,7 +52,9 @@ export function findModel(models: ModelRecord[], ref: string): ModelRecord | und
   );
 }
 
-export function providerReadinessError(row: ProviderRow | null): string | null {
+export function providerReadinessError(
+  row: Pick<ProviderRow, 'enabled' | 'credential_auth_state'> | null,
+): string | null {
   if (!row) return 'PROVIDER_NOT_CONFIGURED';
   if (!row.enabled) return 'PROVIDER_DISABLED';
   if (row.credential_auth_state === 'rejected') return 'PROVIDER_AUTH_REJECTED';

@@ -356,6 +356,33 @@ CREATE TABLE IF NOT EXISTS mio_provider_platform_defaults (
     FOREIGN KEY (provider_type, raw_model_id)
     REFERENCES mio_provider_catalog_models(provider_type, raw_model_id) ON DELETE RESTRICT
 );
+CREATE TABLE IF NOT EXISTS mio_provider_scene_bindings (
+  scene_key text COLLATE "C" PRIMARY KEY
+    CHECK (scene_key ~ '^[a-z0-9][a-z0-9._-]{1,63}$'),
+  provider_type text NOT NULL DEFAULT 'onelink'
+    CHECK (provider_type = 'onelink'),
+  enabled boolean NOT NULL DEFAULT false,
+  revision integer NOT NULL DEFAULT 1
+    CHECK (revision >= 1),
+  updated_by text,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS mio_provider_scene_binding_models (
+  scene_key text COLLATE "C" NOT NULL
+    REFERENCES mio_provider_scene_bindings(scene_key) ON DELETE CASCADE,
+  priority smallint NOT NULL
+    CHECK (priority BETWEEN 0 AND 5),
+  provider_type text NOT NULL DEFAULT 'onelink'
+    CHECK (provider_type = 'onelink'),
+  raw_model_id text COLLATE "C" NOT NULL,
+  PRIMARY KEY (scene_key, priority),
+  UNIQUE (scene_key, raw_model_id),
+  CONSTRAINT mio_provider_scene_binding_models_catalog_fkey
+    FOREIGN KEY (provider_type, raw_model_id)
+    REFERENCES mio_provider_catalog_models(provider_type, raw_model_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS mio_provider_scene_binding_models_model_idx
+  ON mio_provider_scene_binding_models (provider_type, raw_model_id);
 DO $$ BEGIN
   IF NOT EXISTS (${currentPlatformDefaultUsageSQL}) THEN
     ALTER TABLE mio_provider_platform_defaults
@@ -512,6 +539,14 @@ export async function checkProviderSchema(pool: Pick<Pool, 'query'>): Promise<vo
       [25, 25, 25, 25, 1184],
     ],
     [
+      'SELECT scene_key,provider_type,enabled,revision,updated_by,updated_at FROM mio_provider_scene_bindings LIMIT 0',
+      [25, 25, 16, 23, 25, 1184],
+    ],
+    [
+      'SELECT scene_key,priority,provider_type,raw_model_id FROM mio_provider_scene_binding_models LIMIT 0',
+      [25, 21, 25, 25],
+    ],
+    [
       'SELECT id,provider_type,raw_model_id,operation,declaration_version,action,actor_type,actor_id,actor_name,summary,before_route,after_route,created_at FROM mio_provider_model_route_revisions LIMIT 0',
       [2950, 25, 25, 25, 23, 25, 25, 25, 25, 25, 3802, 3802, 1184],
     ],
@@ -571,6 +606,8 @@ export async function checkProviderSchema(pool: Pick<Pool, 'query'>): Promise<vo
     ['mio_provider_model_preferences', ['provider_id', 'raw_model_id', 'usage']],
     ['mio_provider_catalog_models', ['provider_type', 'raw_model_id']],
     ['mio_provider_platform_defaults', ['provider_type', 'usage']],
+    ['mio_provider_scene_bindings', ['scene_key']],
+    ['mio_provider_scene_binding_models', ['scene_key', 'priority']],
     ['mio_provider_model_route_revisions', ['id']],
     ['mio_provider_voice_catalogs', ['provider_id']],
     ['mio_provider_voices', ['id']],
@@ -599,7 +636,11 @@ export async function checkProviderSchema(pool: Pick<Pool, 'query'>): Promise<vo
     )
       throw new Error(`PROVIDER_SCHEMA: primary key required on ${table}`);
   }
-  const defaults = await pool.query<{ catalog_fk: boolean; usage_check: boolean }>(`
+  const defaults = await pool.query<{
+    catalog_fk: boolean;
+    usage_check: boolean;
+    scene_catalog_fk: boolean;
+  }>(`
     SELECT EXISTS (SELECT 1 FROM pg_constraint c
     WHERE c.contype='f' AND c.convalidated AND c.conenforced AND c.confdeltype='r'
       AND c.conrelid='mio_provider_platform_defaults'::regclass
@@ -610,12 +651,24 @@ export async function checkProviderSchema(pool: Pick<Pool, 'query'>): Promise<vo
       AND ARRAY(SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY k(num,position)
         JOIN pg_attribute a ON a.attrelid=c.confrelid AND a.attnum=k.num ORDER BY k.position)
         = ARRAY['provider_type','raw_model_id']) AS catalog_fk,
-      EXISTS (${currentPlatformDefaultUsageSQL}) AS usage_check`);
+      EXISTS (${currentPlatformDefaultUsageSQL}) AS usage_check,
+      EXISTS (SELECT 1 FROM pg_constraint c
+      WHERE c.contype='f' AND c.convalidated AND c.conenforced AND c.confdeltype='r'
+        AND c.conrelid='mio_provider_scene_binding_models'::regclass
+        AND c.confrelid='mio_provider_catalog_models'::regclass
+        AND ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY k(num,position)
+          JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.num ORDER BY k.position)
+          = ARRAY['provider_type','raw_model_id']
+        AND ARRAY(SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY k(num,position)
+          JOIN pg_attribute a ON a.attrelid=c.confrelid AND a.attnum=k.num ORDER BY k.position)
+          = ARRAY['provider_type','raw_model_id']) AS scene_catalog_fk`);
   const defaultConstraints = defaults.rows[0]!;
   if (!defaultConstraints.catalog_fk)
     throw new Error('PROVIDER_SCHEMA: platform default catalog foreign key required');
   if (!defaultConstraints.usage_check)
     throw new Error('PROVIDER_SCHEMA: platform default usage constraint required');
+  if (!defaultConstraints.scene_catalog_fk)
+    throw new Error('PROVIDER_SCHEMA: scene binding catalog foreign key required');
   const keys = await pool.query<{ keys_valid: boolean; catalog_valid: boolean }>(
     providerModelKeysCheckSQL,
   );

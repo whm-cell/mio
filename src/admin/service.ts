@@ -1,5 +1,6 @@
 import { createCreationRetentionSnapshot } from './creation-logs.ts';
 import { createDramaSettingsSnapshot, validateDramaSettingsUpdate } from './drama-settings.ts';
+import { validateDynamicSceneUpdate } from './dynamic-models.ts';
 import {
   createSiteDisplayHandler,
   createSiteDisplaySnapshot,
@@ -43,6 +44,7 @@ import {
 import { AUDIO_ROUTES, resolveAudioRoute } from '../providers/onelink/audio.ts';
 import { videoRouteRuntimeAvailable } from '../providers/onelink/video-route.ts';
 import { VOICE_DRIVER } from '../providers/onelink/voices.ts';
+import { findDynamicSceneDefinition } from '../providers/scene-routing.ts';
 import type { ProviderService } from '../providers/service.ts';
 import { AdminError, SMS_BYPASS_CODE_PATTERN, isAuthSmsMode } from './contracts.ts';
 import type {
@@ -51,8 +53,10 @@ import type {
   AdminCatalogSummary,
   AdminAudioRouteView,
   AdminDiscoveryCandidateItem,
+  AdminDynamicSceneView,
   AdminGlobalSettingsView,
   AdminModelCatalogItem,
+  AdminModelSceneBindingRef,
   AdminOneLinkSsoConfigView,
   AdminOneLinkSsoRegisterView,
   AdminOneLinkSsoRuntimeView,
@@ -234,10 +238,27 @@ function parseOptionalVendorLabel(value: unknown): string | null | undefined {
 
 function inferHeuristicCategory(rawModelId: string): Category | null {
   const lower = rawModelId.toLowerCase();
-  if (lower.startsWith('image-') || lower.includes('seedream') || lower.includes('gpt-image')) {
+  if (
+    lower.startsWith('image-') ||
+    lower.includes('seedream') ||
+    lower.includes('gpt-image') ||
+    (lower.includes('gemini') && lower.includes('image')) ||
+    (lower.includes('kling') && lower.includes('image')) ||
+    (lower.includes('vidu') && lower.includes('image'))
+  ) {
     return 'image';
   }
-  if (lower.startsWith('video-') || lower.includes('seedance') || lower.startsWith('veo')) {
+  if (
+    lower.startsWith('video-') ||
+    lower.includes('seedance') ||
+    lower.startsWith('veo') ||
+    lower.startsWith('happyhorse') ||
+    lower.startsWith('vega-') ||
+    /^wan\d/.test(lower) ||
+    lower.startsWith('kling-v') ||
+    lower.startsWith('viduq') ||
+    lower.startsWith('vidu-q')
+  ) {
     return 'video';
   }
   if (lower.startsWith('speech-') || lower.includes('tts')) return 'voice';
@@ -272,12 +293,45 @@ function inferHeuristicVendor(
     return 'openai';
   if (lower.includes('gemini') || lower.startsWith('veo')) return 'google';
   if (lower.includes('deepseek')) return 'deepseek';
-  if (lower.includes('doubao') || lower.includes('seedream') || lower.includes('seedance'))
+  if (
+    lower.includes('doubao') ||
+    lower.includes('seedream') ||
+    lower.includes('seedance') ||
+    lower.startsWith('vega-')
+  )
     return 'volcengine';
   if (lower.includes('kling')) return 'kling';
   if (lower.includes('vidu')) return 'vidu';
-  if (lower.includes('qwen') || lower.includes('wanx')) return 'alibaba';
+  if (lower.startsWith('happyhorse')) return 'happyhorse';
+  if (lower.includes('qwen') || lower.includes('wanx') || /^wan\d/.test(lower)) return 'alibaba';
+  if (lower.startsWith('glm')) return 'zhipu';
+  if (lower.includes('kimi')) return 'moonshot';
+  if (lower.includes('mimo')) return 'xiaomi';
+  if (lower.includes('minimax') || lower.startsWith('speech-') || lower.startsWith('music-'))
+    return 'minimax';
+  if (lower.includes('hunyuan')) return 'tencent';
+  if (lower.startsWith('step-')) return 'stepfun';
   return null;
+}
+
+const ORIGIN_SOURCES = new Set(['onelink-import', 'admin-manual', 'route-import']);
+
+function parseCandidateModelIds(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 200) {
+    throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
+  }
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (!isValidRawModelId(item) || !item.isWellFormed()) {
+      throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
+    }
+    if (!seen.has(item)) {
+      seen.add(item);
+      ids.push(item);
+    }
+  }
+  return ids;
 }
 
 function buildDiscoveryCandidates(
@@ -762,6 +816,22 @@ export function createAdminService(
       };
     },
 
+    async ignoreDiscoveryModels(
+      principal: AdminPrincipal,
+      input: { rawModelIds?: unknown; reason?: unknown },
+    ) {
+      assertOpen();
+      const ids = parseCandidateModelIds(input.rawModelIds);
+      const reason = parseOptionalBoundedString(input.reason, 500) ?? null;
+      return store.ignoreDiscoveryModels(principal.admin, ids, reason);
+    },
+
+    async unignoreDiscoveryModels(principal: AdminPrincipal, input: { rawModelIds?: unknown }) {
+      assertOpen();
+      const ids = parseCandidateModelIds(input.rawModelIds);
+      return store.unignoreDiscoveryModels(principal.admin, ids);
+    },
+
     async importModels(principal: AdminPrincipal, input: { items?: unknown }) {
       assertOpen();
       if (!Array.isArray(input.items) || input.items.length < 1 || input.items.length > 500) {
@@ -923,6 +993,7 @@ export function createAdminService(
       category?: string;
       status?: string;
       visibility?: string;
+      originSource?: string;
     }): Promise<{
       summary: AdminCatalogSummary;
       items: AdminModelCatalogItem[];
@@ -941,10 +1012,26 @@ export function createAdminService(
       if (filters.visibility !== undefined && !['visible', 'hidden'].includes(filters.visibility)) {
         throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
       }
+      if (filters.originSource !== undefined && !ORIGIN_SOURCES.has(filters.originSource)) {
+        throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
+      }
 
       const raw = await store.readUnifiedModelSources();
       const benchmarkMap = new Map(raw.benchmarkRows.map((row) => [row.raw_model_id, row]));
       const statsMap = new Map(raw.userStatsRows.map((row) => [row.raw_model_id, row]));
+      const sceneBindingsByModel = new Map<string, AdminModelSceneBindingRef[]>();
+      for (const binding of raw.sceneBindingRows) {
+        const scene = findDynamicSceneDefinition(binding.scene_key);
+        const list = sceneBindingsByModel.get(binding.raw_model_id) ?? [];
+        list.push({
+          sceneKey: binding.scene_key,
+          label: scene?.label ?? binding.scene_key,
+          role: binding.priority === 0 ? 'primary' : 'fallback',
+          priority: binding.priority,
+          enabled: binding.enabled,
+        });
+        sceneBindingsByModel.set(binding.raw_model_id, list);
+      }
       const chatRoutes = new Map<string, PlatformRouteRecord & { updated_at: Date }>();
       const imageRoutes = new Map<string, PlatformRouteRecord & { updated_at: Date }>();
       const videoRoutes = new Map<string, PlatformRouteRecord & { updated_at: Date }>();
@@ -1056,6 +1143,7 @@ export function createAdminService(
                   updatedAt: video.updated_at.toISOString(),
                 }
               : null,
+            sceneBindings: sceneBindingsByModel.get(rawModelId) ?? [],
             createdAt: cat.created_at.toISOString(),
             updatedAt: cat.updated_at.toISOString(),
           };
@@ -1095,6 +1183,7 @@ export function createAdminService(
 
       const keyword = filters.q?.trim().toLowerCase() ?? '';
       const filtered = allItems.filter((item) => {
+        if (filters.originSource && item.originSource !== filters.originSource) return false;
         if (filters.category && item.category !== filters.category) return false;
         if (filters.status && routeStates.get(item.rawModelId) !== filters.status) return false;
         if (filters.visibility === 'visible' && !item.policy.userVisible) return false;
@@ -1146,6 +1235,29 @@ export function createAdminService(
         rawModelId,
       );
       return { platformDefaults };
+    },
+
+    async listDynamicModels(): Promise<{ items: AdminDynamicSceneView[] }> {
+      assertOpen();
+      return { items: await store.listDynamicScenes() };
+    },
+
+    async updateDynamicModel(
+      principal: AdminPrincipal,
+      sceneKey: string,
+      input: {
+        expectedRevision?: unknown;
+        enabled?: unknown;
+        primaryModelId?: unknown;
+        fallbackModelIds?: unknown;
+      },
+    ): Promise<{ item: AdminDynamicSceneView }> {
+      assertOpen();
+      const scene = findDynamicSceneDefinition(sceneKey);
+      if (!scene) throw new AdminError(HTTP_STATUS.NOT_FOUND, 'SCENE_NOT_FOUND');
+      const validated = validateDynamicSceneUpdate(input);
+      const item = await store.updateDynamicScene(principal.admin, scene, validated);
+      return { item };
     },
 
     async publishRoutes(

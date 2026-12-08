@@ -20,6 +20,8 @@
 
 `mio_provider_platform_defaults` 由供应商显式迁移创建。主键 `(provider_type, usage)` 为 OneLink 的 chat、image、video、voice、music 分别保留一个位置。升级扩大用途 CHECK 并保留已有平台默认和个人偏好。精确的 `(provider_type, raw_model_id)` 外键指向平台目录并限制删除。记录包含可空的 `updated_by` 和必填的 `updated_at`。供应商启动只读核对列类型、用途 CHECK 和组合主外键。管理服务关闭时，供应商仍读取同一张表。
 
+`mio_provider_scene_bindings` 与 `mio_provider_scene_binding_models` 同样由供应商显式迁移创建并纳入启动只读检查，保存闭合垂直业务注册表（`DYNAMIC_SCENE_REGISTRY`，首期包含 `image.smart_upscale` 智能超清）的启停、乐观锁版本、主模型（`priority=0`）及至多 5 个有序降级模型（`priority=1..5`）。明细表以 `(scene_key, raw_model_id)` 唯一约束防止重复绑定，并以 `ON DELETE RESTRICT` 外键指向 `mio_provider_catalog_models`。垂直业务解析通过 `ProviderService.resolveSceneRouteCandidates(actor, sceneKey)` 直读当前绑定与路由：仅校验用户凭据状态、场景已启用及对应操作路由就绪，不要求被绑定模型在 C 端普通目录公开（`user_visible` 仅控制普通 C 端目录可见性与公开选模准入）；主备均不可用或场景未启用时快速失败返回 `SCENE_NOT_ENABLED` / `SCENE_MODEL_UNAVAILABLE`，不静默回退平台默认。运行时出站失败降级严格限于上游明确 `429`/`5xx`/`404` 白名单，超时结果未知、`401`/`403` 与 `400` 严禁重发降级。删除仍被垂直业务引用的模型，或停用、删除、改坏已启用垂直业务引用的操作路由，均返回 `409 SCENE_BINDING_IN_USE` 并回滚整笔事务；将模型 `user_visible` 切换为 `false` 不受垂直业务引用阻断。
+
 升级幂等回填平台 UUID 和偏好、实测的 raw ID，删除旧补录开关及旧人工补行的合成元数据，保留这些行的历史 UUID 和用户覆盖。无启用路由的可见模型在迁移中下架。历史 `model_policies` 与匹配启用路由的 `model_adaptations` 继续先回填再退役。新写入模型默认下架；初次由路由导入登记的模型按该批是否有启用路由决定初始可见性。
 
 模型表可空保存用户名称和描述覆盖，分别最多 100、500 个 Unicode 字符；显式迁移为已有四表结构增列及长度约束，启动只读核查列与约束。旧行保持空覆盖，原身份、元数据、偏好及未知发现时间不变。刷新、凭据轮换和重启保留覆盖；显示回退及修改规则见[模型 HTTP 契约](apis/providers.md#get-apiv1providersonelinkmodels)。

@@ -35,6 +35,9 @@ const ERROR_MESSAGES: Record<string, string> = {
   MODEL_MAX_OUTPUT_TOKENS_REQUIRED:
     'A chat platform default requires an explicit maxOutputTokens value',
   PLATFORM_DEFAULT_IN_USE: 'Clear or change the platform model default before this mutation',
+  SCENE_NOT_FOUND: 'Target vertical business scene was not found',
+  SCENE_BINDING_IN_USE:
+    'Remove or replace this model in Dynamic Model Configuration before this mutation',
   TEMPLATE_KEY_TAKEN: 'Template key already exists',
   TEMPLATE_NOT_FOUND: 'Target route template was not found',
   SETTINGS_CONFLICT: 'Global settings were modified concurrently; reload and retry',
@@ -144,8 +147,10 @@ const KNOWN_ROUTES: Record<string, readonly string[]> = {
   '/onelink/probe': ['GET', 'DELETE'],
   '/onelink/discover': ['POST'],
   '/onelink/candidates': ['GET'],
+  '/onelink/ignored': ['POST', 'DELETE'],
   '/onelink/sso': ['GET', 'PATCH'],
   '/onelink/sso/register': ['POST'],
+  '/dynamic-models': ['GET'],
   '/models': ['GET', 'POST', 'PATCH', 'DELETE'],
   '/models/defaults': ['PUT'],
   '/models/import': ['POST'],
@@ -172,6 +177,13 @@ interface RouteContext {
     allowedKeys: readonly string[],
     maxBytes?: number,
   ) => Promise<{ principal: AdminPrincipal; body: Record<string, unknown> }>;
+}
+
+const DYNAMIC_SCENE_ITEM_PATH = /^\/dynamic-models\/([a-z0-9][a-z0-9._-]{1,63})$/;
+
+function matchDynamicSceneKey(subPath: string | null): string | null {
+  if (!subPath) return null;
+  return DYNAMIC_SCENE_ITEM_PATH.exec(subPath)?.[1] ?? null;
 }
 
 const MODEL_MUTATION_KEYS = [
@@ -257,6 +269,24 @@ const ROUTE_HANDLERS: Record<string, (ctx: RouteContext) => Promise<void>> = {
     sendJson(response, HTTP_STATUS.OK, await service.listDiscoveryCandidates());
   },
 
+  'POST /onelink/ignored': async ({ response, url, service, readAuthJson }) => {
+    assertAllowedQuery(url, []);
+    const { principal, body } = await readAuthJson(['rawModelIds', 'reason']);
+    sendJson(response, HTTP_STATUS.OK, await service.ignoreDiscoveryModels(principal, body));
+  },
+
+  'DELETE /onelink/ignored': async ({ response, url, service, readAuthJson }) => {
+    assertAllowedQuery(url, []);
+    const { principal, body } = await readAuthJson(['rawModelIds']);
+    sendJson(response, HTTP_STATUS.OK, await service.unignoreDiscoveryModels(principal, body));
+  },
+
+  'GET /dynamic-models': async ({ response, url, service, requireAdmin }) => {
+    assertAllowedQuery(url, []);
+    await requireAdmin();
+    sendJson(response, HTTP_STATUS.OK, await service.listDynamicModels());
+  },
+
   'GET /onelink/sso': async ({ response, url, service, requireAdmin }) => {
     assertAllowedQuery(url, []);
     await requireAdmin();
@@ -278,7 +308,7 @@ const ROUTE_HANDLERS: Record<string, (ctx: RouteContext) => Promise<void>> = {
   },
 
   'GET /models': async ({ response, url, service, requireAdmin }) => {
-    assertAllowedQuery(url, ['q', 'category', 'status', 'visibility']);
+    assertAllowedQuery(url, ['q', 'category', 'status', 'visibility', 'originSource']);
     await requireAdmin();
     const result = await service.listModels({
       ...(url.searchParams.has('q') ? { q: url.searchParams.get('q')! } : {}),
@@ -286,6 +316,9 @@ const ROUTE_HANDLERS: Record<string, (ctx: RouteContext) => Promise<void>> = {
       ...(url.searchParams.has('status') ? { status: url.searchParams.get('status')! } : {}),
       ...(url.searchParams.has('visibility')
         ? { visibility: url.searchParams.get('visibility')! }
+        : {}),
+      ...(url.searchParams.has('originSource')
+        ? { originSource: url.searchParams.get('originSource')! }
         : {}),
     });
     sendJson(response, HTTP_STATUS.OK, result);
@@ -542,7 +575,11 @@ export function createAdminHandler(
       return;
     }
     const notificationMethods = subPath ? announcementMethods(subPath) : undefined;
-    const methods = notificationMethods ?? (subPath ? KNOWN_ROUTES[subPath] : undefined);
+    const dynamicSceneKey = matchDynamicSceneKey(subPath);
+    const methods =
+      notificationMethods ??
+      (dynamicSceneKey ? (['PUT'] as const) : undefined) ??
+      (subPath ? KNOWN_ROUTES[subPath] : undefined);
     if (!methods) {
       fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
       return;
@@ -597,6 +634,21 @@ export function createAdminHandler(
             requireAdmin,
             readAuthJson,
           }),
+        );
+        return;
+      }
+      if (dynamicSceneKey) {
+        assertAllowedQuery(url, []);
+        const { principal, body } = await readAuthJson([
+          'expectedRevision',
+          'enabled',
+          'primaryModelId',
+          'fallbackModelIds',
+        ]);
+        sendJson(
+          response,
+          HTTP_STATUS.OK,
+          await service.updateDynamicModel(principal, dynamicSceneKey, body),
         );
         return;
       }

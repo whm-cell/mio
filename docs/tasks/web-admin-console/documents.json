@@ -20,6 +20,11 @@
       "identity": "docs/tasks/web-admin-console/changes/admin-site-display-banner-qr/change.md",
       "kind": "change",
       "path": "docs/tasks/web-admin-console/changes/admin-site-display-banner-qr/change.md"
+    },
+    {
+      "identity": "docs/tasks/web-admin-console/changes/admin-model-management-redesign/change.md",
+      "kind": "change",
+      "path": "docs/tasks/web-admin-console/changes/admin-model-management-redesign/change.md"
     }
   ]
 }

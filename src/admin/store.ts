@@ -1,6 +1,8 @@
 import { readCreationLogSettings, saveCreationLogSettings } from './creation-logs.ts';
 import type { CreationLogSettings } from './creation-logs.ts';
 import { defaultDramaSettings, readDramaSettings, saveDramaSettings } from './drama-settings.ts';
+import { readDynamicScenes, saveDynamicScene } from './dynamic-models.ts';
+import type { DynamicSceneUpdateInput } from './dynamic-models.ts';
 import { readStorageSettings, saveStorageSettings } from './storage-store.ts';
 import type { StorageSettings } from './storage.ts';
 import type { validateStorageSettingsUpdate } from './storage-store.ts';
@@ -26,6 +28,7 @@ import type {
   PlatformRouteRevisionRecord,
 } from '../providers/contracts.ts';
 import { checkProviderSchema } from '../providers/schema.ts';
+import type { DynamicSceneDefinition } from '../providers/scene-routing.ts';
 import { deleteProviderRoutes, readPlatformDefaultUsages } from '../providers/store.ts';
 import type { AdminConfig } from './config.ts';
 import { AdminError, SMS_BYPASS_CODE_PATTERN, isAuthSmsMode } from './contracts.ts';
@@ -33,6 +36,7 @@ import type {
   AdminAccountView,
   AdminAuditLogRecord,
   AdminComputeMonitoringSummary,
+  AdminDynamicSceneView,
   AdminOneLinkSsoConfigView,
   AdminPlatformDefault,
   AdminPrincipal,
@@ -437,6 +441,11 @@ export class AdminStore {
         pgErr.constraint === 'mio_provider_platform_defaults_catalog_fkey'
       )
         throw new AdminError(HTTP_STATUS.CONFLICT, 'PLATFORM_DEFAULT_IN_USE');
+      if (
+        pgErr?.code === '23001' &&
+        pgErr.constraint === 'mio_provider_scene_binding_models_catalog_fkey'
+      )
+        throw new AdminError(HTTP_STATUS.CONFLICT, 'SCENE_BINDING_IN_USE');
       if (pgErr?.code === '23505') {
         const constraint = pgErr.constraint ?? '';
         if (constraint.includes('template_key')) {
@@ -853,31 +862,32 @@ export class AdminStore {
   }
 
   async readUnifiedModelSources(): Promise<UnifiedModelRawSources> {
-    const [catalog, benchmark, userStats, routes, platformDefaults] = await Promise.all([
-      this.pool.query<CatalogModelDbRow>(
-        "SELECT * FROM mio_provider_catalog_models WHERE provider_type='onelink'",
-      ),
-      this.pool.query<{
-        raw_model_id: string;
-        supplier_metadata: Record<string, unknown>;
-        in_latest_probe: boolean;
-        last_seen_at: Date;
-      }>(
-        `SELECT raw_model_id, supplier_metadata, in_latest_probe, last_seen_at
+    const [catalog, benchmark, userStats, routes, platformDefaults, sceneBindings] =
+      await Promise.all([
+        this.pool.query<CatalogModelDbRow>(
+          "SELECT * FROM mio_provider_catalog_models WHERE provider_type='onelink'",
+        ),
+        this.pool.query<{
+          raw_model_id: string;
+          supplier_metadata: Record<string, unknown>;
+          in_latest_probe: boolean;
+          last_seen_at: Date;
+        }>(
+          `SELECT raw_model_id, supplier_metadata, in_latest_probe, last_seen_at
          FROM mio_admin_catalog_models WHERE provider_type='onelink'`,
-      ),
-      this.pool.query<{
-        raw_model_id: string;
-        discovered_users: number;
-        verified_chat_users: number;
-        verified_image_users: number;
-        verified_video_users: number;
-        verified_voice_users: number;
-        verified_tts_users: number;
-        verified_clone_users: number;
-        sample_metadata: Record<string, unknown> | null;
-      }>(
-        `WITH discovered AS (
+        ),
+        this.pool.query<{
+          raw_model_id: string;
+          discovered_users: number;
+          verified_chat_users: number;
+          verified_image_users: number;
+          verified_video_users: number;
+          verified_voice_users: number;
+          verified_tts_users: number;
+          verified_clone_users: number;
+          sample_metadata: Record<string, unknown> | null;
+        }>(
+          `WITH discovered AS (
            SELECT m.raw_model_id,
              COUNT(*) FILTER (WHERE m.membership_state='current'
                AND m.metadata_source='onelink-v1-models'
@@ -938,19 +948,129 @@ export class AdminStore {
                WHERE b.provider_type=cat.provider_type AND b.raw_model_id=cat.raw_model_id COLLATE "C")
            ORDER BY m.last_seen_at DESC NULLS LAST LIMIT 1
          ) sample ON true WHERE cat.provider_type='onelink'`,
-      ),
-      this.pool.query<PlatformRouteRecord & { updated_at: Date }>(
-        "SELECT * FROM mio_provider_model_routes WHERE provider_type='onelink'",
-      ),
-      platformDefaultsView(this.pool),
-    ]);
+        ),
+        this.pool.query<PlatformRouteRecord & { updated_at: Date }>(
+          "SELECT * FROM mio_provider_model_routes WHERE provider_type='onelink'",
+        ),
+        platformDefaultsView(this.pool),
+        this.pool.query<{
+          scene_key: string;
+          enabled: boolean;
+          priority: number;
+          raw_model_id: string;
+        }>(
+          `SELECT b.scene_key, b.enabled, m.priority, m.raw_model_id
+           FROM mio_provider_scene_bindings b
+           JOIN mio_provider_scene_binding_models m
+             ON m.scene_key = b.scene_key AND m.provider_type = b.provider_type
+           WHERE b.provider_type = 'onelink'
+           ORDER BY b.scene_key COLLATE "C", m.priority ASC`,
+        ),
+      ]);
     return {
       catalogRows: catalog.rows,
       benchmarkRows: benchmark.rows,
       userStatsRows: userStats.rows,
       routeRows: routes.rows,
       platformDefaults,
+      sceneBindingRows: sceneBindings.rows,
     };
+  }
+
+  async listDynamicScenes(): Promise<AdminDynamicSceneView[]> {
+    return readDynamicScenes(this.pool);
+  }
+
+  async updateDynamicScene(
+    actor: AdminAccountView,
+    scene: DynamicSceneDefinition,
+    input: DynamicSceneUpdateInput,
+  ): Promise<AdminDynamicSceneView> {
+    return this.transaction((client) => saveDynamicScene(client, actor, scene, input));
+  }
+
+  async ignoreDiscoveryModels(
+    actor: AdminAccountView,
+    rawModelIds: readonly string[],
+    reason: string | null,
+  ): Promise<{ ignored: number; skippedExisting: number; skippedExistingIds: string[] }> {
+    return this.transaction(async (client) => {
+      const sortedIds = [...rawModelIds].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      const existingRes = await client.query<{ raw_model_id: string }>(
+        `SELECT raw_model_id FROM mio_provider_catalog_models
+         WHERE provider_type = 'onelink' AND raw_model_id = ANY($1::text[])
+         ORDER BY raw_model_id COLLATE "C"`,
+        [sortedIds],
+      );
+      const existingSet = new Set(existingRes.rows.map((row) => row.raw_model_id));
+      const skippedExistingIds = sortedIds.filter((id) => existingSet.has(id));
+      const toIgnore = sortedIds.filter((id) => !existingSet.has(id));
+      if (toIgnore.length > 0) {
+        await client.query(
+          `INSERT INTO mio_admin_ignored_models (provider_type, raw_model_id, reason, ignored_by, ignored_at)
+           SELECT 'onelink', id, $2, $3, now()
+           FROM unnest($1::text[]) AS id
+           ON CONFLICT (provider_type, raw_model_id) DO UPDATE SET
+             reason = EXCLUDED.reason,
+             ignored_by = EXCLUDED.ignored_by,
+             ignored_at = now()`,
+          [toIgnore, reason, actor.username],
+        );
+      }
+      await client.query(
+        `INSERT INTO mio_admin_audit_logs (
+           id, actor_id, actor_name, action, target_id, summary, after_state
+         ) VALUES ($1, $2, $3, 'onelink.candidates.ignore', 'onelink', $4, $5::jsonb)`,
+        [
+          createId(),
+          actor.id,
+          actor.username,
+          `Ignored ${toIgnore.length} OneLink candidates (skipped ${skippedExistingIds.length} existing)`,
+          JSON.stringify({
+            ignored: toIgnore.length,
+            skippedExisting: skippedExistingIds.length,
+            modelIds: toIgnore.slice(0, 50),
+            reason,
+          }),
+        ],
+      );
+      return {
+        ignored: toIgnore.length,
+        skippedExisting: skippedExistingIds.length,
+        skippedExistingIds,
+      };
+    });
+  }
+
+  async unignoreDiscoveryModels(
+    actor: AdminAccountView,
+    rawModelIds: readonly string[],
+  ): Promise<{ removed: number }> {
+    return this.transaction(async (client) => {
+      const sortedIds = [...rawModelIds].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      const deleted = await client.query<{ raw_model_id: string }>(
+        `DELETE FROM mio_admin_ignored_models
+         WHERE provider_type = 'onelink' AND raw_model_id = ANY($1::text[])
+         RETURNING raw_model_id`,
+        [sortedIds],
+      );
+      await client.query(
+        `INSERT INTO mio_admin_audit_logs (
+           id, actor_id, actor_name, action, target_id, summary, after_state
+         ) VALUES ($1, $2, $3, 'onelink.candidates.unignore', 'onelink', $4, $5::jsonb)`,
+        [
+          createId(),
+          actor.id,
+          actor.username,
+          `Unignored ${deleted.rows.length} OneLink candidates`,
+          JSON.stringify({
+            removed: deleted.rows.length,
+            modelIds: deleted.rows.slice(0, 50).map((row) => row.raw_model_id),
+          }),
+        ],
+      );
+      return { removed: deleted.rows.length };
+    });
   }
 
   async updatePlatformDefault(

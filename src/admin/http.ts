@@ -49,6 +49,7 @@ const ERROR_MESSAGES: Record<string, string> = {
   PROVIDER_KEY_INVALID: 'OneLink API key format is invalid',
   ROUTE_INVALID: 'Model route specification is invalid',
   ROUTE_NOT_FOUND: 'Target model route was not found',
+  ROUTE_REVISION_CONFLICT: 'A model route changed or was deleted; reload routes and preview again',
   REVISION_NOT_FOUND: 'Target route revision was not found',
   REVISION_NOT_RESTORABLE: 'Delete revision has no restorable route snapshot',
   QUERY_INVALID: 'Query parameters are invalid',
@@ -146,6 +147,7 @@ const KNOWN_ROUTES: Record<string, readonly string[]> = {
   '/account': ['PATCH'],
   '/onelink/probe': ['GET', 'DELETE'],
   '/onelink/discover': ['POST'],
+  '/onelink/model-specs': ['POST'],
   '/onelink/candidates': ['GET'],
   '/onelink/ignored': ['POST', 'DELETE'],
   '/onelink/sso': ['GET', 'PATCH'],
@@ -263,6 +265,12 @@ const ROUTE_HANDLERS: Record<string, (ctx: RouteContext) => Promise<void>> = {
     sendJson(response, HTTP_STATUS.OK, await service.discoverOneLink(principal, body));
   },
 
+  'POST /onelink/model-specs': async ({ response, url, service, readAuthJson }) => {
+    assertAllowedQuery(url, []);
+    const { body } = await readAuthJson(['rawModelIds']);
+    sendJson(response, HTTP_STATUS.OK, await service.fetchOneLinkModelSpecs(body));
+  },
+
   'GET /onelink/candidates': async ({ response, url, service, requireAdmin }) => {
     assertAllowedQuery(url, []);
     await requireAdmin();
@@ -361,7 +369,7 @@ const ROUTE_HANDLERS: Record<string, (ctx: RouteContext) => Promise<void>> = {
 
   'POST /routes': async ({ response, service, readAuthJson }) => {
     const { principal, body } = await readAuthJson(
-      ['route', 'routes', 'summary'],
+      ['route', 'routes', 'summary', 'expectedDeclarationVersions'],
       ROUTE_IMPORT_BODY_LIMIT,
     );
     sendJson(response, HTTP_STATUS.OK, await service.publishRoutes(principal, body));

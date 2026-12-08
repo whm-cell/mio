@@ -23,6 +23,14 @@
 - 当前用户 Key 显式刷新得到的完整成功目录用于个人发现状态和数量，并为语音准入提供成员依据。chat、image 和 video 使用已上架平台模型及就绪路由，个人发现刷新与这些调用资格独立。路由按 `sourceKind=protocol-reference` 的协议或文档依据，或 `sourceKind=runtime-observation` 的实际运行观察维护。发现快照与历史 92 项清单只提供对应的历史或发现事实。刷新持久化见[供应商规范](../providers.md)，工具权限沿[DSH 契约](dsh.md)。
 - 素材删除使用固定 `POST /volc/openapi?Action=DeleteAssetGroup&Version=2024-01-01`，请求只带本地已绑定的 `Id`。只有已受理的显式确认操作可发出一次组删除。供应商按执行时的组成员整体删除。响应 `Result.Id` 须匹配原目标，官方空回执 `Result:{}` 以同一 `Id` 的精确 `GetAssetGroup` 返回 HTTP 404 `ResourceNotFound` 核实。精确不存在的错误信封只接受缺省或空 Result。矛盾的成功和错误字段视为协议不明，DELETE 的明确拒绝须带合法 Error.Code。恢复沿原操作仅做单组查询。业务授权和状态见[素材 API](../apis/materials.md#post-apiv1materialsgroupsiddelete)。空回执语义与删除影响见[OneLink 素材组删除](https://docs.onelinkai.cloud/451001190e0)。
 
+## 管理后台公开模型规格查询
+
+管理员经 [规格 API](../apis/admin.md#post-apiv1adminonelinkmodel-specs) 手动获取已有模型的规格建议。查询使用固定 `https://api.onelinkai.cloud`，无需供应商凭据。按精确 ID 编码为单段路径，详情调用 `GET /api/v1/models/{id}`。详情与活跃线路均缺少有效且可预填的窗口时，同一批请求至多补查一次 `GET /api/v1/models?listRequest.getAll=true`，仅使用 `data.models` 中型号 ID 精确匹配的模型级窗口。列表 ID 重复时，仅该型号的补查返回 `UPSTREAM_RESPONSE_INVALID`。有单位疑似录错的窗口交给人工核对。详情及列表分别按 512 KiB 与 4 MiB 流式限界，每次请求最多 10 秒（包括读取响应体），每批在途请求最多 4 个（含列表补查）。沿用管理服务关闭取消信号，拒绝重定向，不重试或跨请求缓存。
+
+2026-12-08 的公开接口协议观测确认了成功回执 `code=0`、详情 `data.modelId`／`data.resources`、列表 `data.models` 以及精确不存在回执（HTTP 200、`code=50301`、`data=null`）。只将线路的数字 `status=1` 视为活跃，停用态枚举仍待实际样本验证。额度以 JSON 数字和 `k`／`K`（千）或 `m`／`M`（百万）按十进制换算为正安全整数，保留能精确换算的小数额度，其中详情模型级窗口仅在活跃线路既无有效窗口也未触发单位告警时校验。缺失、`null` 或零表示未声明。已声明的正额度须有具体单位。未知单位、非数字额度、无法换算为正安全整数的已声明额度、非布尔的已声明视觉字段，都使对应型号返回 `UPSTREAM_RESPONSE_INVALID`。网络中断、拒绝跳转及非 2xx HTTP 映射为 `UPSTREAM_UNAVAILABLE`，其中 HTTP 429 映射为 `UPSTREAM_RATE_LIMITED`。请求期限耗尽映射为 `UPSTREAM_TIMEOUT`，损坏的响应体与超字节上限映射为 `UPSTREAM_RESPONSE_INVALID`。
+
+优先采用活跃线路已知额度的最小值和差异区间，缺少线路窗口时采用详情模型级窗口，其次采用列表级窗口。活跃线路的 `supportsImageRecognition` 全为 `true` 才建议启用视觉，任一活跃线路明确为 `false` 则建议关闭，其余返回 `null`。窗口为正数且不超过 `8 k` 时返回 `CONTEXT_UNIT_SUSPECT` 并清空窗口建议及区间。线路输出超过本线路窗口或补用的模型级窗口时返回 `MAX_OUTPUT_EXCEEDS_CONTEXT` 并清空输出建议及区间。线路均缺输出返回 `MAX_OUTPUT_MISSING`，有效线路的额度不同返回 `CHANNEL_LIMITS_DIVERGED`。
+
 ## 使用经验与适用条件
 
 聊天只允许固定 origin 下经路由校验的相对提交路径：`openai-chat` 要求以 `/v1/` 开头且以 `/chat/completions` 结尾（默认 `/v1/chat/completions`），`anthropic-messages` 固定为 `/v1/messages`（兼容固定 Anthropic SDK 精确的 `?beta=true` 查询），不放行 `..`、`//` 或其他路径/查询。两协议统一 Bearer，SDK x-api-key 被移除，无 ambient/native credential 回退。重定向为 error。SDK 通用重试和 Anthropic strict-tool 自动降级重发均关闭。鉴权、端点、并发快照不通过共享环境变量切换。正常响应保留公开 PiAi 编码语义。

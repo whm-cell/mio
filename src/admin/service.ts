@@ -15,6 +15,7 @@ import { epochMs, utcISOString } from '@mio/foundation/time';
 import { randomBytes } from 'node:crypto';
 import { IMAGE_DRIVERS } from '../generations/image/contracts.ts';
 import { VIDEO_DRIVERS } from '../generations/video/contracts.ts';
+import { fetchModelSpecs } from '../integrations/onelink/model-specs.ts';
 import { DiscoveryError, discoverModels } from '../integrations/onelink/models.ts';
 import type { DiscoveredModel, ModelTransport } from '../integrations/onelink/models.ts';
 import { registerOneLinkSsoClient } from '../integrations/onelink/sso.ts';
@@ -57,6 +58,7 @@ import type {
   AdminGlobalSettingsView,
   AdminModelCatalogItem,
   AdminModelSceneBindingRef,
+  AdminOneLinkModelSpecsResult,
   AdminOneLinkSsoConfigView,
   AdminOneLinkSsoRegisterView,
   AdminOneLinkSsoRuntimeView,
@@ -77,6 +79,7 @@ const VENDOR_LABEL_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const AUTH_SETTINGS_KEYS = ['emailPasswordEnabled', 'smsMode', 'smsBypassCode'] as const;
 const MAX_PG_INT32 = 2_147_483_647;
+const MAX_BATCH_IDS = 20;
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 function validateGlobalSettingsUpdate(input: { expectedRevision?: unknown; auth?: unknown }): {
@@ -334,6 +337,24 @@ function parseCandidateModelIds(value: unknown): string[] {
   return ids;
 }
 
+function parseModelSpecIds(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
+  }
+  const ids = new Set<string>();
+  for (const id of value) {
+    // These two IDs would be normalized as URL path segments by fetch.
+    if (!isValidRawModelId(id) || !id.isWellFormed() || id === '.' || id === '..') {
+      throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
+    }
+    ids.add(id);
+    if (ids.size > MAX_BATCH_IDS) {
+      throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
+    }
+  }
+  return [...ids];
+}
+
 function buildDiscoveryCandidates(
   rows: readonly {
     raw_model_id: string;
@@ -493,7 +514,7 @@ export function createAdminService(
   const dramaSettings = createDramaSettingsSnapshot(store);
   const siteDisplay = createSiteDisplaySnapshot(store);
   const cancellation = new AbortController();
-  const activeProbes = new Set<Promise<AdminProbeDiscoveryResult>>();
+  const activeModelRequests = new Set<Promise<unknown>>();
   let activeOneLinkRegister: Promise<AdminOneLinkSsoRegisterView> | null = null;
   let dummyHashPromise: Promise<string> | undefined;
   let closing: Promise<void> | undefined;
@@ -787,11 +808,25 @@ export function createAdminService(
         };
       })();
 
-      activeProbes.add(task);
+      activeModelRequests.add(task);
       try {
         return await task;
       } finally {
-        activeProbes.delete(task);
+        activeModelRequests.delete(task);
+      }
+    },
+
+    async fetchOneLinkModelSpecs(input: {
+      rawModelIds?: unknown;
+    }): Promise<AdminOneLinkModelSpecsResult> {
+      assertOpen();
+      const ids = parseModelSpecIds(input.rawModelIds);
+      const task = fetchModelSpecs(ids, cancellation.signal, transport);
+      activeModelRequests.add(task);
+      try {
+        return { items: await task, fetchedAt: utcISOString() };
+      } finally {
+        activeModelRequests.delete(task);
       }
     },
 
@@ -1262,7 +1297,12 @@ export function createAdminService(
 
     async publishRoutes(
       principal: AdminPrincipal,
-      input: { route?: unknown; routes?: unknown; summary?: unknown },
+      input: {
+        route?: unknown;
+        routes?: unknown;
+        summary?: unknown;
+        expectedDeclarationVersions?: unknown;
+      },
     ) {
       assertOpen();
       const summary = parseOptionalBoundedString(input.summary, 500) ?? null;
@@ -1275,12 +1315,33 @@ export function createAdminService(
       }
       const payload = input.routes ?? [input.route];
       try {
-        return await providers.importRouteEntries(validateRouteImportPayload(payload), {
-          actorType: 'admin',
-          actorId: principal.admin.id,
-          actorName: principal.admin.username,
-          summary,
-        });
+        const entries = validateRouteImportPayload(payload);
+        const expectedVersions = input.expectedDeclarationVersions;
+        if (
+          expectedVersions !== undefined &&
+          (input.routes === undefined ||
+            !Array.isArray(expectedVersions) ||
+            expectedVersions.length !== entries.length ||
+            expectedVersions.some(
+              (version) =>
+                typeof version !== 'number' ||
+                !Number.isInteger(version) ||
+                version < 1 ||
+                version > 2_147_483_647,
+            ))
+        ) {
+          throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ROUTE_INVALID');
+        }
+        return await providers.importRouteEntries(
+          entries,
+          {
+            actorType: 'admin',
+            actorId: principal.admin.id,
+            actorName: principal.admin.username,
+            summary,
+          },
+          expectedVersions,
+        );
       } catch (error) {
         if (error instanceof ProviderError) {
           throw new AdminError(error.status, error.code);
@@ -1678,7 +1739,7 @@ export function createAdminService(
           await Promise.allSettled([
             siteDisplay.close(),
             dramaSettings.close(),
-            ...activeProbes,
+            ...activeModelRequests,
             ...(activeOneLinkRegister ? [activeOneLinkRegister] : []),
           ]);
           await creationRetention.close();

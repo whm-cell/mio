@@ -245,9 +245,10 @@ export function createProviderService(
   const importRouteEntries = (
     entries: readonly ValidatedModelRoute[],
     actor?: RouteRevisionActor,
+    expectedDeclarationVersions?: readonly number[],
   ) => {
     assertOpen();
-    return store.importRouteEntries(entries, actor);
+    return store.importRouteEntries(entries, actor, expectedDeclarationVersions);
   };
   const audio = createProviderAudioService(store, config, assertOpen);
   return {

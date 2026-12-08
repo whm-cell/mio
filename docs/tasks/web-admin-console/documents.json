@@ -25,6 +25,11 @@
       "identity": "docs/tasks/web-admin-console/changes/admin-model-management-redesign/change.md",
       "kind": "change",
       "path": "docs/tasks/web-admin-console/changes/admin-model-management-redesign/change.md"
+    },
+    {
+      "identity": "docs/tasks/web-admin-console/changes/admin-onelink-model-specs/change.md",
+      "kind": "change",
+      "path": "docs/tasks/web-admin-console/changes/admin-onelink-model-specs/change.md"
     }
   ]
 }

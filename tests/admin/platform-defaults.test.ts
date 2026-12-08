@@ -9,6 +9,8 @@ import { providerSqlFixture } from '../providers/fixtures/provider-sql-fixture.t
 
 const inUse = { status: 409, code: 'PLATFORM_DEFAULT_IN_USE' };
 const cli = { actorType: 'cli', actorName: 'fixture' } as const;
+const openai1KSeedKey = 'openai_1k_exact_16_9_v1';
+const oldOpenai1KPixels = { '16:9': '1408x800', '9:16': '800x1408' };
 
 it.each(['openai-chat', 'anthropic-messages'])(
   'clears only old system seed budgets and records the migration once for %s',
@@ -184,6 +186,112 @@ it.each(['before-v1', 'existing-pro-after-v1', 'deleted-pro-after-v1'] as const)
     ).toEqual([{ seed_key: key }]);
   },
 );
+
+it('seeds exact OpenAI 1K wide and tall pixels and upgrades only the legacy template cells once', async () => {
+  const route = findFixtureRoute('gpt-image-2', 'image.generate');
+  const f = await providerSqlFixture([route.rawModelId]);
+  const template = async () =>
+    (
+      await f.pool.query(
+        "SELECT * FROM mio_admin_route_templates WHERE template_key='openai-images'",
+      )
+    ).rows[0]!;
+  const published = async () =>
+    (
+      await f.pool.query(
+        "SELECT * FROM mio_provider_model_routes WHERE raw_model_id=$1 AND operation='image.generate'",
+        [route.rawModelId],
+      )
+    ).rows[0]!;
+
+  const fresh = await template();
+  expect(fresh.updated_by).toBe('system-seed');
+  expect(fresh.route_template.paramSpec.resolutionSizeMap['1K']).toMatchObject({
+    '16:9': '1280x720',
+    '9:16': '720x1280',
+  });
+  const expectedRoute = structuredClone(fresh.route_template);
+  expectedRoute.paramSpec.resolutionSizeMap['1K']['1:1'] = '1152x1152';
+  const legacyRoute = structuredClone(expectedRoute);
+  Object.assign(legacyRoute.paramSpec.resolutionSizeMap['1K'], oldOpenai1KPixels);
+  const before = (
+    await f.pool.query(
+      `UPDATE mio_admin_route_templates SET route_template=$1::jsonb, label='旧 OpenAI 展示名称'
+        WHERE template_key='openai-images' RETURNING *`,
+      [legacyRoute],
+    )
+  ).rows[0]!;
+  await f.store.importRoutes([
+    {
+      ...route,
+      paramSpec: {
+        ...route.paramSpec,
+        allowedSizes: ['1K'],
+        allowedAspectRatios: ['16:9', '9:16'],
+        resolutionSizeMap: { '1K': oldOpenai1KPixels },
+      },
+    },
+  ]);
+  const publishedBefore = await published();
+  expect(publishedBefore.param_spec.resolutionSizeMap['1K']).toEqual(oldOpenai1KPixels);
+  await f.pool.query('DELETE FROM mio_admin_seed_history WHERE seed_key=$1', [openai1KSeedKey]);
+
+  await f.pool.query(adminSchemaSQL);
+  const migrated = await template();
+  expect(migrated).toEqual({
+    ...before,
+    route_template: expectedRoute,
+    updated_at: expect.any(Date),
+  });
+  expect(await published()).toEqual(publishedBefore);
+  const migration = async () =>
+    (
+      await f.pool.query('SELECT * FROM mio_admin_seed_history WHERE seed_key=$1', [
+        openai1KSeedKey,
+      ])
+    ).rows;
+  const applied = await migration();
+  expect(applied).toEqual([{ seed_key: openai1KSeedKey, applied_at: expect.any(Date) }]);
+
+  await f.pool.query(adminSchemaSQL);
+  expect(await template()).toEqual(migrated);
+  expect(await published()).toEqual(publishedBefore);
+  expect(await migration()).toEqual(applied);
+});
+
+it.each([
+  {
+    scenario: 'administrator-edited',
+    actor: 'fixture-admin',
+    pixels: oldOpenai1KPixels,
+  },
+  {
+    scenario: 'old 16:9 cell only',
+    actor: 'system-seed',
+    pixels: { ...oldOpenai1KPixels, '9:16': '720x1280' },
+  },
+  {
+    scenario: 'old 9:16 cell only',
+    actor: 'system-seed',
+    pixels: { ...oldOpenai1KPixels, '16:9': '1280x720' },
+  },
+])('preserves the OpenAI template in the $scenario case', async ({ actor, pixels }) => {
+  const f = await providerSqlFixture([]);
+  const select = "SELECT * FROM mio_admin_route_templates WHERE template_key='openai-images'";
+  const { route_template: route } = (await f.pool.query(select)).rows[0]!;
+  Object.assign(route.paramSpec.resolutionSizeMap['1K'], pixels);
+  const saved = (
+    await f.pool.query(
+      `UPDATE mio_admin_route_templates SET route_template=$1::jsonb, updated_by=$2
+        WHERE template_key='openai-images' RETURNING *`,
+      [route, actor],
+    )
+  ).rows;
+  await f.pool.query('DELETE FROM mio_admin_seed_history WHERE seed_key=$1', [openai1KSeedKey]);
+
+  await f.pool.query(adminSchemaSQL);
+  expect((await f.pool.query(select)).rows).toEqual(saved);
+});
 
 it('keeps the ordinary fallback, rejects missing explicit default budgets and protects an existing default', async () => {
   const id = 'explicit-chat-budget';

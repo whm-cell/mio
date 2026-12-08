@@ -662,6 +662,60 @@ it.each(['purges', 'empty', 'expiry'] as const)(
   15000,
 );
 
+it('defaults an OpenAI tier to square only when its map provides that ratio', async () => {
+  const f = await fixture();
+  const route = findFixtureRoute('gpt-image-2', 'image.generate');
+  await f.provider.importRoutes([
+    {
+      ...route,
+      paramSpec: {
+        ...route.paramSpec,
+        allowedSizes: ['2K', '4K'],
+        allowedAspectRatios: ['1:1', '16:9'],
+        resolutionSizeMap: {
+          '2K': { '1:1': '2048x2048' },
+          '4K': { '16:9': '3840x2160' },
+        },
+      },
+    },
+  ]);
+
+  const missingRatio = await f.call(imagePath, {
+    modelRef: f.modelRef,
+    requestId: randomUUID(),
+    parameters: { prompt: 'missing square mapping', size: '4K' },
+  });
+  expect(missingRatio.status).toBe(400);
+  expect(await missingRatio.json()).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
+  expect(f.transport).not.toHaveBeenCalled();
+
+  const parameters = { prompt: 'default square', size: '2K' };
+  const job = await f.submit(parameters);
+  expect(job.status).toBe('completed');
+  expect(f.transport).toHaveBeenCalledTimes(1);
+  const [url, request] = f.transport.mock.calls[0]!;
+  expect(url).toBe('https://api.onelinkai.cloud/v1/images/generations');
+  const upstream = JSON.parse(String(request?.body));
+  expect(upstream.size).toBe('2048x2048');
+  expect(upstream).not.toHaveProperty('aspect_ratio');
+
+  const frozen = { ...parameters, aspect_ratio: '1:1' };
+  const { rows } = await f.pool.query(
+    "SELECT command->'input' AS input FROM mio_image_jobs WHERE id=$1",
+    [job.jobId],
+  );
+  expect(rows).toEqual([{ input: expect.objectContaining(frozen) }]);
+  const history = await f.call(imageHistory);
+  expect(history.status).toBe(200);
+  const { items } = (await history.json()) as { items: unknown[] };
+  expect(items).toEqual([
+    expect.objectContaining({
+      taskId: job.jobId,
+      sourceSnapshot: { modelRef: f.modelRef, parameters: { ...frozen, n: 1 } },
+    }),
+  ]);
+}, 20000);
+
 it('resolves OpenAI resolutionSizeMap across edit/defaultSize while preserving semantic tier+ratio in sourceSnapshot', async () => {
   const f = await fixture();
   const route = findFixtureRoute('gpt-image-2', 'image.generate');
@@ -693,15 +747,6 @@ it('resolves OpenAI resolutionSizeMap across edit/defaultSize while preserving s
     maxN: 10,
     maxReferenceImages: 16,
   });
-
-  const missingRatio = await f.call(imagePath, {
-    modelRef: f.modelRef,
-    requestId: randomUUID(),
-    parameters: { prompt: 'missing ratio', size: '2K' },
-  });
-  expect(missingRatio.status).toBe(400);
-  expect(await missingRatio.json()).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
-  expect(f.transport).not.toHaveBeenCalled();
 
   const ref = await f.upload();
   const editJob = await f.submit({

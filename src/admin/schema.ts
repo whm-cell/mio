@@ -76,8 +76,8 @@ const GPT_IMAGE_2_RESOLUTION_MAP = {
     '1:1': '1024x1024',
     '4:3': '1152x864',
     '3:4': '864x1152',
-    '16:9': '1408x800',
-    '9:16': '800x1408',
+    '16:9': '1280x720',
+    '9:16': '720x1280',
     '3:2': '1248x832',
     '2:3': '832x1248',
     '21:9': '1568x672',
@@ -1326,6 +1326,19 @@ BEGIN
     ON CONFLICT (template_key) DO NOTHING;
 
     INSERT INTO mio_admin_seed_history (seed_key) VALUES ('route_templates_image_resolution_matrix_v2');
+  END IF;
+  INSERT INTO mio_admin_seed_history (seed_key) VALUES ('openai_1k_exact_16_9_v1')
+    ON CONFLICT DO NOTHING;
+  IF FOUND THEN
+    UPDATE mio_admin_route_templates
+    SET route_template=jsonb_set(
+        jsonb_set(route_template,'{paramSpec,resolutionSizeMap,1K,16:9}','"1280x720"'::jsonb,false),
+        '{paramSpec,resolutionSizeMap,1K,9:16}','"720x1280"'::jsonb,false
+      ),
+      updated_at=now()
+    WHERE template_key='openai-images' AND operation='image.generate' AND updated_by='system-seed'
+      AND route_template#>>'{paramSpec,resolutionSizeMap,1K,16:9}'='1408x800'
+      AND route_template#>>'{paramSpec,resolutionSizeMap,1K,9:16}'='800x1408';
   END IF;
   IF NOT EXISTS (SELECT 1 FROM mio_admin_seed_history WHERE seed_key = 'catalog_backfill_v1') THEN
     IF to_regclass('mio_provider_catalog_models') IS NOT NULL THEN

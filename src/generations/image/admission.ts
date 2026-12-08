@@ -417,6 +417,15 @@ export function createGenerationAdmission(
         Object.hasOwn(resolutionMap, defaultSize)
       )
         input.size = defaultSize;
+      if (
+        route.driver === 'openai-images' &&
+        resolutionMap !== null &&
+        input.size !== undefined &&
+        input.aspect_ratio === undefined &&
+        Object.hasOwn(resolutionMap, input.size) &&
+        Object.hasOwn(resolutionMap[input.size]!, '1:1')
+      )
+        input.aspect_ratio = '1:1';
       // Apply the multipart restriction to new admissions unless aspect_ratio maps to wire pixels.
       if (
         route.driver === 'openai-images' &&

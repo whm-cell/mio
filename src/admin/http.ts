@@ -146,6 +146,7 @@ const KNOWN_ROUTES: Record<string, readonly string[]> = {
   '/account': ['PATCH'],
   '/onelink/probe': ['GET', 'DELETE'],
   '/onelink/discover': ['POST'],
+  '/onelink/model-specs': ['POST'],
   '/onelink/candidates': ['GET'],
   '/onelink/ignored': ['POST', 'DELETE'],
   '/onelink/sso': ['GET', 'PATCH'],
@@ -261,6 +262,12 @@ const ROUTE_HANDLERS: Record<string, (ctx: RouteContext) => Promise<void>> = {
   'POST /onelink/discover': async ({ response, service, readAuthJson }) => {
     const { principal, body } = await readAuthJson(['apiKey', 'saveKey']);
     sendJson(response, HTTP_STATUS.OK, await service.discoverOneLink(principal, body));
+  },
+
+  'POST /onelink/model-specs': async ({ response, url, service, readAuthJson }) => {
+    assertAllowedQuery(url, []);
+    const { body } = await readAuthJson(['rawModelIds']);
+    sendJson(response, HTTP_STATUS.OK, await service.fetchOneLinkModelSpecs(body));
   },
 
   'GET /onelink/candidates': async ({ response, url, service, requireAdmin }) => {

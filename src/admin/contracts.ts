@@ -1,5 +1,6 @@
 import { HttpError } from '@mio/foundation/errors';
 import type { AuthRuntimePolicy, AuthSmsMode } from '../auth/config.ts';
+import type { OneLinkModelSpecItem } from '../integrations/onelink/model-specs.ts';
 import type {
   Category,
   PlatformCatalogModelRecord,
@@ -58,6 +59,11 @@ export interface AdminProbeDiscoveryResult {
   readonly savedKey: boolean;
   readonly error: string | null;
   readonly candidates: readonly AdminDiscoveryCandidateItem[];
+}
+
+export interface AdminOneLinkModelSpecsResult {
+  readonly fetchedAt: string;
+  readonly items: readonly OneLinkModelSpecItem[];
 }
 
 export interface AdminModelSceneBindingRef {

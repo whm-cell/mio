@@ -6,7 +6,7 @@
 
 管理员身份独立于普通用户会话，仅由 HttpOnly Cookie `mio.admin_session`（`SameSite=Lax; Path=/api/v1/admin`，HTTPS Origin 下附加 `Secure`）提供；普通用户登录 Cookie 与 Foundation 服务 Bearer 均不能替代管理员会话。
 
-所有写入请求（`POST`、`PUT`、`PATCH`、`DELETE`）必须携带允许列表内的精确 `Origin`（合并 `MIO_AUTH_ALLOWED_ORIGINS`、`MIO_AUTH_BASE_URL` 与可选 `MIO_ADMIN_ALLOWED_ORIGINS`）；携带正文的写入接口要求 `application/json`，常规接口上限 16384 字节，计算 Worker 动态调限写入上限 4096 字节，路由与模板写入上限 65536 字节，批量模型导入上限 262144 字节，读取期限均为 10 秒。`GET` 提供 `Origin` 时也须匹配。`OPTIONS` 预检无需登录但须匹配允许的 `Origin`。携带正文的修改类入口在读取正文前完成单次管理员会话鉴权。
+所有 `POST`、`PUT`、`PATCH`、`DELETE` 请求必须携带允许列表内的精确 `Origin`（合并 `MIO_AUTH_ALLOWED_ORIGINS`、`MIO_AUTH_BASE_URL` 与可选 `MIO_ADMIN_ALLOWED_ORIGINS`）；携带正文的接口要求 `application/json`，常规接口上限 16384 字节，计算 Worker 动态调限写入上限 4096 字节，路由与模板写入上限 65536 字节，批量模型导入上限 262144 字节，读取期限均为 10 秒。`GET` 提供 `Origin` 时也须匹配。`OPTIONS` 预检无需登录但须匹配允许的 `Origin`。携带正文的受保护入口在读取正文前完成单次管理员会话鉴权。
 
 计算 Worker 观测与调限接口（`/api/v1/admin/compute/*`）均为纯 JSON 管理接口，由独立管理前端 `mio-admin-web`（「计算 Worker」一级菜单）消费，本后端不托管任何静态前端页。只要配置 `MIO_COMPUTE_WORKER_INSTANCE_IDS`，A 即持续消费并落盘 Worker 遥测以防队列积压；启用 `MIO_ADMIN_ENABLED=true` 后经同一 `/api/v1/admin` 前缀开放查询与动态调限。启用管理后台但未配置计算 Worker 实例时，`/api/v1/admin/compute/*` 的 `OPTIONS` 仍返回合法 CORS 预检，其余请求先完成管理员会话鉴权（未登录严格返回 401 `ADMIN_UNAUTHORIZED`，不泄露配置状态），鉴权通过后返回 503 `COMPUTE_OPS_UNAVAILABLE`。Worker 观测跟踪最近一次观测和 A 接收时间，按 5 秒采样与轮询，超过 15 秒为过期，超过 60 秒为离线；`PUT /api/v1/admin/compute/workers/{id}/limits` 的审计操作人 `requestedBy` 记录当前管理员用户名 `admin.username`。
 
@@ -97,6 +97,24 @@
 错误：未提供 `apiKey` 且未保存探测 Key 返回 400 `PROBE_KEY_REQUIRED`，Key 格式非法返回 400 `PROVIDER_KEY_INVALID`，主密钥不匹配无法解密已存探测 Key 返回 503 `PROBE_CREDENTIAL_UNAVAILABLE`；上游失败以 200 `{status:'failed',error:'UPSTREAM_...'}` 返回脱敏原因码。
 
 副作用：单次受控请求 OneLink `GET /v1/models`，更新探测缓存与可选加密探测凭据状态，记录管理员审计。
+
+## POST /api/v1/admin/onelink/model-specs
+
+身份：当前登录管理员，携带精确允许的 `Origin`。
+
+输入：JSON 正文仅含 `{rawModelIds}`，无查询参数。每项为合法的精确型号 ID（非空、UTF-8 最多 256 字节、无控制字符，`.` 与 `..` 不可作为 URL 路径单段）。保持原始大小写，按首次出现顺序去重，去重后须有 1 至 20 项。
+
+成功：HTTP 200 `{fetchedAt,items}`，其中 `fetchedAt` 为本次查询完成时的 ISO 8601 UTC 时间，`items` 按去重后的顺序逐项返回以下三种结构。
+
+- `{rawModelId,status:'ok',contextWindow,maxOutputTokens,supportsVision,contextRange,maxOutputRange,activeChannelCount,warnings}`。额度为 token 整数或 `null`，视觉能力为布尔值或 `null`。线路声明不同额度时建议值取较小值，已知区间用 `[min,max]` 表示。没有差异或对应字段不宜采用时，区间为 `null`。
+- `{rawModelId,status:'not_found'}` 表示详情返回已观察到的 OneLink 精确不存在回执（HTTP 200、数字 `code=50301`、`data=null`）。
+- `{rawModelId,status:'failed',errorCode}`。错误码为 `UPSTREAM_TIMEOUT`、`UPSTREAM_RATE_LIMITED`、`UPSTREAM_UNAVAILABLE` 或 `UPSTREAM_RESPONSE_INVALID`。列表补查失败只归到依赖补查的型号。
+
+告警码为 `MAX_OUTPUT_MISSING`（活跃线路皆未提供正输出上限）、`CONTEXT_UNIT_SUSPECT`（采用的窗口以 `k` 为单位且大于 0、至多 8）、`MAX_OUTPUT_EXCEEDS_CONTEXT`（输出上限超过相关上下文窗口）和 `CHANNEL_LIMITS_DIVERGED`（已知线路额度有差异）。缺少或超出窗口的输出上限返回 `null`，疑似录错单位的窗口返回 `null`，对应区间也返回 `null`。规格返回 `null` 时，表单预填保留该字段原有值。
+
+错误：字段或数量非法返回 400 `ADMIN_INPUT_INVALID`。身份、Origin 和正文读取错误见共同约定。
+
+副作用：只读请求 OneLink 公共规格，探测 Key、数据库和审计均不受查询影响。管理员明确确认规格后经已有路由发布入口保存。[OneLink 模型规格查询](../integrations/onelink.md#管理后台公开模型规格查询)
 
 ## GET /api/v1/admin/onelink/candidates
 

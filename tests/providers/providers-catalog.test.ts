@@ -2,7 +2,11 @@ import { createHash } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { IMAGE_DRIVERS } from '../../src/generations/image/contracts.ts';
 import { VIDEO_DRIVERS } from '../../src/generations/video/contracts.ts';
-import { catalogView, legacyReference } from '../../src/providers/catalog.ts';
+import {
+  catalogView,
+  legacyReference,
+  runnableImageModelCandidates,
+} from '../../src/providers/catalog.ts';
 import {
   deriveImageCapabilityMetadata,
   deriveImageParameterView,
@@ -14,6 +18,7 @@ import {
 } from '../../src/providers/onelink/router.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
 import type { PlatformRouteRecord } from '../../src/providers/contracts.ts';
+import type { ProviderCatalogState } from '../../src/providers/state.ts';
 import {
   legacyPresets,
   legacySource,
@@ -533,7 +538,7 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
   };
 
   // Disabled or corrupted async route (missing query_path_template) stays ADAPTER_PENDING
-  const incompleteView = catalogView({
+  const incompleteState = {
     ...baseState,
     routes: [
       {
@@ -557,15 +562,17 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
         enabled: true,
       },
     ],
-  });
+  } satisfies ProviderCatalogState;
+  const incompleteView = catalogView(incompleteState);
   expect(incompleteView.items[0]?.image).toMatchObject({
     parameters: null,
     runnable: false,
     unavailableReason: 'ADAPTER_PENDING',
   });
   expect(incompleteView.items[0]?.image.parameters).toBeNull();
+  expect(runnableImageModelCandidates(incompleteState, false)).toEqual([]);
 
-  const completeView = catalogView({
+  const completeState = {
     ...baseState,
     routes: [
       {
@@ -610,7 +617,8 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
         },
       },
     ],
-  });
+  } satisfies ProviderCatalogState;
+  const completeView = catalogView(completeState);
   const klingRouteConfig = findFixtureImageRouteConfig('image-kling-v3');
   const expectedKlingParams = deriveImageParameterView(klingRouteConfig);
   expect(completeView.items[0]).toMatchObject({
@@ -629,6 +637,9 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
     },
   });
   expect(completeView.items[0]?.image.parameters).toEqual(expectedKlingParams);
+  expect(runnableImageModelCandidates(completeState, false)).toMatchObject([
+    { modelRef: `onelink:model:${modelKey}`, modelId: 'image-kling-v3', name: 'image-kling-v3' },
+  ]);
   // Mutating returned arrays must not affect subsequent derivations
   expectedKlingParams.allowedAspectRatios.push('99:1');
   expect(deriveImageParameterView(klingRouteConfig).allowedAspectRatios).not.toContain('99:1');
@@ -653,13 +664,14 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
   const chatEntry = validateModelRouteEntry(findFixtureRoute('deepseek-v4.1-flash', 'chat'));
   const chatModelKey = '00000000-0000-4000-8000-000000000098';
   const restrictedModelKey = '00000000-0000-4000-8000-000000000097';
-  const restrictedView = catalogView({
+  const restrictedState = {
     ...baseState,
     models: [
       {
         ...baseState.models[0]!,
         model_key: restrictedModelKey,
         raw_model_id: 'doubao-seedream-4.5',
+        display_name: 'Personal Seedream',
       },
       {
         ...baseState.models[0]!,
@@ -668,7 +680,10 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
       },
     ],
     catalog_models: [
-      platformModel(restrictedModelKey, restrictedEntry.rawModelId, 'image'),
+      {
+        ...platformModel(restrictedModelKey, restrictedEntry.rawModelId, 'image'),
+        display_label: 'Platform Seedream',
+      },
       platformModel(chatModelKey, chatEntry.rawModelId, 'chat'),
     ],
     routes: [
@@ -713,34 +728,57 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
         enabled: true,
       },
     ],
-  });
+  } satisfies ProviderCatalogState;
+  const restrictedView = catalogView(restrictedState);
   const restrictedItem = restrictedView.items.find((i) => i.modelId === 'doubao-seedream-4.5');
   const chatOnlyItem = restrictedView.items.find((i) => i.modelId === 'deepseek-v4.1-flash');
   expect(restrictedItem).not.toHaveProperty('reasoning');
   expect(chatOnlyItem?.reasoning).toEqual({ supported: false });
   expect(restrictedItem?.image.parameters).toEqual({
-    supportedOperations: ['generate'],
-    requiresAsync: false,
-    maxN: 2,
-    allowExplicitN: true,
+    allowedAspectRatios: ['16:9'],
     allowedSizes: ['2K'],
     defaultSize: '2K',
-    allowCustomDimensions: false,
-    allowedAspectRatios: ['16:9'],
+    maxN: 2,
     maxReferenceImages: 14,
-    allowGenerateReferences: true,
-    allowMaskPng: false,
-    allowOutpaintGeometry: false,
-    allowedQualities: [],
-    allowedBackgrounds: [],
-    allowedModerations: [],
-    allowedOutputFormats: [],
-    fixedOutputFormat: 'jpeg',
-    allowOutputCompression: false,
-    allowWatermarkOverride: true,
-    defaultWatermark: false,
   });
   expect(chatOnlyItem?.image.parameters).toBeNull();
+  expect(runnableImageModelCandidates(restrictedState, false)).toMatchObject([
+    {
+      modelRef: restrictedItem!.modelRef,
+      modelId: restrictedItem!.modelId,
+      name: 'Personal Seedream',
+    },
+  ]);
+  expect(restrictedItem?.name).toBe('Personal Seedream');
+  expect(runnableImageModelCandidates({ ...restrictedState, models: [] }, false)).toMatchObject([
+    { modelId: restrictedEntry.rawModelId, name: 'Platform Seedream' },
+  ]);
+  const hiddenImage = { ...restrictedState.catalog_models[0]!, user_visible: false };
+  expect(
+    runnableImageModelCandidates({ ...restrictedState, catalog_models: [hiddenImage] }, false),
+  ).toEqual([]);
+  const disabledRoute = { ...restrictedState.routes[0]!, enabled: false };
+  expect(
+    runnableImageModelCandidates({ ...restrictedState, routes: [disabledRoute] }, false),
+  ).toEqual([]);
+  const disabledImageState: ProviderCatalogState = {
+    ...restrictedState,
+    preferences: [
+      {
+        raw_model_id: restrictedEntry.rawModelId,
+        model_ref: null,
+        usage: 'image',
+        enabled: false,
+        is_default: false,
+      },
+    ],
+  };
+  expect(catalogView(disabledImageState, 'image').items[0]?.image).toMatchObject({
+    runnable: false,
+    unavailableReason: 'MODEL_DISABLED',
+    parameters: restrictedItem?.image.parameters,
+  });
+  expect(runnableImageModelCandidates(disabledImageState, false)).toEqual([]);
 
   const videoEntry = validateModelRouteEntry(
     makeVideoRoute('catalog-video-fixture', VIDEO_ROUTE_CASES[0]!),
@@ -819,4 +857,161 @@ it('accepts only integral async image route budgets between 1 and 200', () => {
   }
   for (const count of [0, 1.5, 201, Number.MAX_VALUE])
     expect(() => validateModelRouteEntry(routeWith(count))).toThrow('ROUTE_INVALID');
+});
+
+it.each([
+  ['gpt-image-2', '1024x1024'],
+  ['doubao-seedream-4.5', '2K'],
+  ['image-vidu-q2', '1080p'],
+  ['image-kling-v3', '2K'],
+])('rejects an imported default outside the declared sizes for %s', (modelId, defaultSize) => {
+  const fixture = findFixtureRoute(modelId, 'image.generate');
+  const route = {
+    ...fixture,
+    paramSpec: { ...fixture.paramSpec, allowedSizes: [defaultSize] },
+    requestDefaults: { ...fixture.requestDefaults, defaultSize },
+  };
+  expect(validateRouteImportPayload([route])[0]?.requestDefaults.defaultSize).toBe(defaultSize);
+  expect(() =>
+    validateRouteImportPayload([
+      { ...route, requestDefaults: { ...route.requestDefaults, defaultSize: 'unlisted-size' } },
+    ]),
+  ).toThrow('ROUTE_INVALID');
+});
+
+it('keeps valid custom defaults outside a non-matrix size list and preserves defaults without a list', () => {
+  const fixture = findFixtureRoute('gpt-image-2', 'image.generate');
+  const requestDefaults = { ...fixture.requestDefaults, defaultSize: '1280x1280' };
+  expect(validateModelRouteEntry({ ...fixture, requestDefaults }).requestDefaults).toEqual(
+    requestDefaults,
+  );
+  expect(
+    deriveImageParameterView({ ...findFixtureImageRouteConfig('gpt-image-2'), requestDefaults }),
+  ).toMatchObject({ defaultSize: '1280x1280' });
+  expect(() =>
+    validateModelRouteEntry({
+      ...fixture,
+      requestDefaults: { ...requestDefaults, defaultSize: '1281x1280' },
+    }),
+  ).toThrow('ROUTE_INVALID');
+  const seedream = findFixtureRoute('doubao-seedream-4.5', 'image.generate');
+  expect(
+    validateModelRouteEntry({
+      ...seedream,
+      paramSpec: { ...seedream.paramSpec, allowedSizes: null },
+    }).requestDefaults.defaultSize,
+  ).toBe('2K');
+});
+
+it('validates resolutionSizeMap single-source invariants and rejects unsupported drivers or mismatched lists', () => {
+  const gptFixture = findFixtureRoute('gpt-image-2', 'image.generate');
+  const map = {
+    '1K': { '1:1': '1024x1024', '16:9': '1408x800' },
+    '1.5K': { '1:1': '1536x1536', '16:9': '2048x1152' },
+    '4K': { '1:1': '4096x4096', '21:9': '6240x2656' },
+  };
+  const valid = validateModelRouteEntry({
+    ...gptFixture,
+    rawModelId: 'gpt-image-2-matrix',
+    paramSpec: {
+      ...gptFixture.paramSpec!,
+      allowedSizes: ['1K', '1.5K', '4K', 'auto'],
+      allowedAspectRatios: ['1:1', '16:9', '21:9'],
+      resolutionSizeMap: map,
+    },
+    requestDefaults: { defaultSize: '1.5K', responseFormat: 'b64_json' },
+  });
+  expect(valid.paramSpec.resolutionSizeMap).toEqual(map);
+  expect(() =>
+    validateModelRouteEntry({
+      ...gptFixture,
+      paramSpec: valid.paramSpec,
+      requestDefaults: { ...valid.requestDefaults, defaultSize: '1280x1280' },
+    }),
+  ).toThrow('ROUTE_INVALID');
+  expect(
+    deriveImageParameterView({
+      driver: 'openai-images',
+      vendor: 'openai',
+      submitPath: valid.submitPath,
+      editPath: valid.editPath,
+      queryPathTemplate: null,
+      requiresAsync: false,
+      paramSpec: valid.paramSpec as never,
+      requestDefaults: valid.requestDefaults as never,
+      outputSpec: valid.outputSpec as never,
+    }),
+  ).toEqual({
+    allowedAspectRatios: ['1:1', '16:9', '21:9'],
+    allowedSizes: ['1K', '1.5K', '4K', 'auto'],
+    defaultSize: '1.5K',
+    maxN: 10,
+    maxReferenceImages: 16,
+  });
+
+  const viduFixture = findFixtureRoute('image-vidu-q2', 'image.generate');
+  expect(() =>
+    validateModelRouteEntry({
+      ...viduFixture,
+      rawModelId: 'vidu-bad-matrix',
+      paramSpec: {
+        ...viduFixture.paramSpec!,
+        allowedSizes: ['2K'],
+        allowedAspectRatios: ['16:9'],
+        resolutionSizeMap: { '2K': { '16:9': '2048x1152' } },
+      },
+    }),
+  ).toThrow('ROUTE_INVALID');
+
+  for (const broken of [
+    {
+      paramSpec: {
+        ...gptFixture.paramSpec!,
+        allowedSizes: ['1K'],
+        allowedAspectRatios: ['1:1', '16:9', '21:9'],
+        resolutionSizeMap: map,
+      },
+    },
+    {
+      paramSpec: {
+        ...gptFixture.paramSpec!,
+        allowedSizes: ['1K', '1.5K', '4K'],
+        allowedAspectRatios: ['1:1', '16:9'],
+        resolutionSizeMap: map,
+      },
+    },
+    {
+      paramSpec: {
+        ...gptFixture.paramSpec!,
+        allowedSizes: ['1K', '1.5K', '4K'],
+        allowedAspectRatios: ['1:1', '16:9', '21:9'],
+        resolutionSizeMap: map,
+      },
+      requestDefaults: { defaultSize: '2K' },
+    },
+    {
+      paramSpec: {
+        ...gptFixture.paramSpec!,
+        allowedSizes: ['1K'],
+        allowedAspectRatios: ['1:1'],
+        resolutionSizeMap: { '1K': { '1:1': '32x32' } },
+      },
+    },
+    {
+      paramSpec: {
+        ...gptFixture.paramSpec!,
+        allowedSizes: ['auto'],
+        allowedAspectRatios: ['1:1'],
+        resolutionSizeMap: { auto: { '1:1': '1024x1024' } },
+      },
+    },
+  ]) {
+    expect(() =>
+      validateModelRouteEntry({
+        ...gptFixture,
+        rawModelId: 'gpt-image-2-bad-matrix',
+        ...broken,
+      }),
+    ).toThrow('ROUTE_INVALID');
+  }
 });

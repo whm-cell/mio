@@ -938,7 +938,6 @@ describe('OneLink database vendor routing acceptance scenarios (PRD §3.1)', () 
                 requestId: randomUUID(),
                 modelRef: volcItem.modelRef,
                 parameters: {
-                  operation: 'generate',
                   prompt: 'volc with reference and no default size',
                   imageAssetIds: [refAssetId],
                 },

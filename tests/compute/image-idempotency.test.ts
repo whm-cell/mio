@@ -14,12 +14,12 @@ const geometry = { left: 16, top: 0, right: 32, bottom: 8 };
 const reorderedGeometry = { bottom: 8, right: 32, top: 0, left: 16 };
 
 it.each([
-  ['image-vidu-q2', 'imageAssetId', 'generate'],
-  ['image-kling-v3-omni', 'imageAssetIds', 'generate'],
-  ['gpt-image-2', 'imageAssetId', 'edit'],
+  ['image-vidu-q2', 'generate'],
+  ['image-kling-v3-omni', 'generate'],
+  ['gpt-image-2', 'edit'],
 ] as const)(
-  'admits %s with %s and replays the omitted operation',
-  async (model, field, operation) => {
+  'admits %s with references and replays the implicit operation',
+  async (model, operation) => {
     const isAsync = model !== 'gpt-image-2';
     const f = await generationFixture(isAsync ? model : undefined);
     const origin = 'https://app.fixture';
@@ -30,8 +30,7 @@ it.each([
       const source = await f.addImageSource();
       const intent = {
         prompt: 'reference admission',
-        [field]: field === 'imageAssetId' ? source.assetId : [source.assetId],
-        ...(isAsync ? { async: true } : {}),
+        imageAssetIds: [source.assetId],
       };
       const requestId = randomUUID();
       const modelRef = isAsync ? f.asyncModelRef : f.modelRef;
@@ -63,7 +62,8 @@ it.each([
       expect(rows[0].admitted.operation).toBe('image.' + operation);
       expect(rows[0].command.input).toMatchObject({
         operation,
-        ...(isAsync ? { images: [source] } : { image: source }),
+        images: [source],
+        ...(isAsync ? { async: true } : {}),
       });
       snapshot.mockClear();
       const replay = await post(intent);
@@ -224,11 +224,15 @@ it('replays each retained geometry key order after reopening without credentials
   }
 });
 
-it('replays historically admitted null parameters over HTTP without admitting a new job', async () => {
+it('replays historically admitted protocol parameters over HTTP without admitting a new job', async () => {
   const f = await generationFixture();
   const { intent, images, retainLegacy } = await outpaintFixture(f);
   const { prompt, imageAssetIds } = intent;
   const retained = [
+    {
+      parameters: { prompt, quality: 'high', output_format: 'png' },
+      input: { prompt, quality: 'high', output_format: 'png' },
+    },
     {
       parameters: { prompt, operation: null },
       input: { prompt, operation: null },
@@ -286,7 +290,9 @@ it('replays historically admitted null parameters over HTTP without admitting a 
       });
     }
     const { requestId } = previous[0]!;
-    expect(await post(requestId, { prompt: 'changed prompt', operation: null })).toMatchObject({
+    expect(
+      await post(requestId, { ...retained[0]!.parameters, prompt: 'changed prompt' }),
+    ).toMatchObject({
       status: 409,
       body: { error: { code: 'REQUEST_CONFLICT' } },
     });

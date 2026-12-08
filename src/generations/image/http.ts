@@ -1,6 +1,7 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { IMAGE_MAX_MESSAGE_BYTES } from './contracts.ts';
+import type { ImageRequestParameters } from './contracts.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AssetPrincipal } from '../../assets/contracts.ts';
 import { ProviderError } from '../../providers/contracts.ts';
@@ -88,7 +89,7 @@ export function createGenerationHandler(
           actor,
           value.requestId,
           value.modelRef,
-          value.parameters as { prompt: string },
+          value.parameters as ImageRequestParameters,
           'workbench',
         );
         response

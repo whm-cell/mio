@@ -417,6 +417,7 @@ it('seeds dynamic DB protocol templates once, supports full template CRUD, and n
       id: string;
       templateKey: string;
       label: string;
+      sortOrder: number;
       routeTemplate: Record<string, unknown>;
       uiHints: { recommendedSizes?: string[] };
     }[];
@@ -431,7 +432,59 @@ it('seeds dynamic DB protocol templates once, supports full template CRUD, and n
     'happyhorse-videos',
   ]);
   expect(list1.drivers.audio).toEqual(['minimax-voices', 'minimax-tts', 'minimax-clone']);
-  expect(list1.items).toHaveLength(17);
+  expect(list1.items).toHaveLength(18);
+  expect(
+    list1.items.filter(({ routeTemplate }) => routeTemplate.operation === 'image.generate'),
+  ).toHaveLength(6);
+  const openaiTpl = list1.items.find((i) => i.templateKey === 'openai-images')!;
+  expect(openaiTpl.routeTemplate.paramSpec).toMatchObject({
+    allowedSizes: ['1K', '2K', '3K', '4K'],
+    allowedAspectRatios: ['1:1', '4:3', '3:4', '16:9', '9:16', '3:2', '2:3', '21:9'],
+    allowedQualities: [],
+    allowedBackgrounds: [],
+    allowedModerations: [],
+    allowedOutputFormats: [],
+    allowCustomDimensions: false,
+    allowMaskPng: false,
+    allowOutputCompression: false,
+    allowUserField: false,
+    resolutionSizeMap: { '4K': { '16:9': '3840x2160' } },
+  });
+  expect(openaiTpl.uiHints.recommendedSizes).toEqual(['1K', '2K', '3K', '4K']);
+  const seedreamProTpl = list1.items.find((i) => i.templateKey === 'seedream-5-pro')!;
+  expect(
+    (seedreamProTpl.routeTemplate.paramSpec as { allowedSizes?: string[] }).allowedSizes,
+  ).toEqual(['1K', '1.5K', '2K']);
+  // Every seeded image template must pass strict route validation on round-trip save
+  for (const tpl of list1.items.filter((i) => i.routeTemplate.operation === 'image.generate')) {
+    expect(tpl.routeTemplate.paramSpec).toMatchObject({ allowedOutputFormats: [] });
+    const res = await requestApi(
+      '/api/v1/admin/templates',
+      'PUT',
+      {
+        id: tpl.id,
+        templateKey: tpl.templateKey,
+        label: tpl.label,
+        description: 'verified round-trip',
+        sortOrder: tpl.sortOrder,
+        routeTemplate: tpl.routeTemplate,
+        uiHints: tpl.uiHints,
+      },
+      adminCookie,
+    );
+    expect(res.status, `template ${tpl.templateKey} failed round-trip validation`).toBe(200);
+    expect(await res.json()).toMatchObject({
+      template: {
+        id: tpl.id,
+        routeTemplate: {
+          paramSpec: tpl.routeTemplate.paramSpec,
+          requestDefaults: tpl.routeTemplate.requestDefaults,
+          outputSpec: tpl.routeTemplate.outputSpec,
+        },
+        uiHints: tpl.uiHints,
+      },
+    });
+  }
   expect(
     list1.items.filter(({ routeTemplate }) => routeTemplate.operation === 'video.generate'),
   ).toHaveLength(7);
@@ -1011,6 +1064,22 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
     adminCookie,
   );
   expect(pubImgV1.status).toBe(200);
+  const invalidDefaultSizeRoute = {
+    ...seedreamRouteV1,
+    paramSpec: { ...seedreamRouteV1.paramSpec, allowedSizes: ['4K'] },
+  };
+  const invalidDefaultSizeSave = await requestApi(
+    '/api/v1/admin/routes',
+    'POST',
+    { route: invalidDefaultSizeRoute },
+    adminCookie,
+  );
+  expect(invalidDefaultSizeSave.status).toBe(400);
+  expect(await invalidDefaultSizeSave.json()).toMatchObject({ error: { code: 'ROUTE_INVALID' } });
+  await expect(providerStore.importRoutes([invalidDefaultSizeRoute])).rejects.toMatchObject({
+    status: 400,
+    code: 'ROUTE_INVALID',
+  });
   expect(
     (
       await requestApi(
@@ -1033,22 +1102,32 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
   expect(
     userAfterImgV1.items.find((i) => i.modelId === 'deepseek-v4.1-flash')?.image.parameters,
   ).toBeNull();
-  expect(
-    userAfterImgV1.items.find((i) => i.modelId === 'doubao-seedream-4.5')?.image,
-  ).toMatchObject({
+  const seedreamImage = userAfterImgV1.items.find(
+    (i) => i.modelId === 'doubao-seedream-4.5',
+  )?.image;
+  expect(seedreamImage).toMatchObject({
     runnable: true,
-    parameters: {
-      supportedOperations: ['generate'],
-      requiresAsync: false,
-      maxN: 2,
-      allowExplicitN: true,
-      allowedSizes: ['2K'],
-      defaultSize: '2K',
-      allowCustomDimensions: false,
-      allowedAspectRatios: ['1:1', '16:9'],
-      fixedOutputFormat: 'jpeg',
-      defaultWatermark: false,
+    adaptation: {
+      metadata: { image: { modes: ['generate'], references: { maxImages: 14 } } },
     },
+  });
+  expect(seedreamImage?.parameters).toEqual({
+    allowedAspectRatios: ['1:1', '16:9'],
+    allowedSizes: ['2K'],
+    defaultSize: '2K',
+    maxN: 2,
+    maxReferenceImages: 14,
+  });
+  expect(
+    (
+      await pool.query(
+        `SELECT output_spec, request_defaults FROM mio_provider_model_routes
+       WHERE raw_model_id='doubao-seedream-4.5' AND operation='image.generate'`,
+      )
+    ).rows[0],
+  ).toMatchObject({
+    output_spec: { fixedOutputFormat: 'jpeg' },
+    request_defaults: { watermark: false },
   });
 
   const videoRouteV1 = {
@@ -1138,7 +1217,7 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
   );
   expect(videoDelete.status).toBe(200);
 
-  // Verify listImageModels reuses deriveImageParameterView + display_label fallback and keeps strictly 19 fields
+  // The tool catalog retains its full route projection and catalog display label.
   const ownerRow = (
     await pool.query<{ owner_id: string }>('SELECT owner_id FROM mio_provider_configs LIMIT 1')
   ).rows[0]!;
@@ -1200,12 +1279,12 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
   };
   expect(
     userAfterImgV2.items.find((i) => i.modelId === 'doubao-seedream-4.5')?.image.parameters,
-  ).toMatchObject({
+  ).toEqual({
     allowedSizes: ['2K', '4K'],
     defaultSize: '2K',
-    allowCustomDimensions: false,
     allowedAspectRatios: ['1:1', '16:9'],
     maxN: 2,
+    maxReferenceImages: 14,
   });
 
   const delModelRes = await requestApi(

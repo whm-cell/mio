@@ -36,6 +36,7 @@ import {
   resolveEffectiveImage,
   resolveEffectiveVideo,
   resolveModelDefault,
+  runnableImageModelCandidates,
   modelReference,
   modelReferenceKey,
   legacyReference,
@@ -359,35 +360,32 @@ export function createProviderService(
           reason === 'PROVIDER_NOT_CONFIGURED' ? HTTP_STATUS.NOT_FOUND : HTTP_STATUS.CONFLICT,
           reason,
         );
-      const { items } = catalogView(state, 'image', false, videoRuntime);
-      return items.flatMap(({ modelRef, modelId, name, image }) => {
-        if (!image.runnable) return [];
-        const adaptation = image.adaptation!;
-        const parameters = image.parameters!;
-        return [
-          {
+      return runnableImageModelCandidates(state, videoRuntime).map(
+        ({ modelRef, modelId, name, image }) => {
+          const { paramSpec, requestDefaults, requiresAsync } = image.route;
+          return {
             modelRef,
             modelId,
             name,
-            vendor: adaptation.vendor,
-            driver: adaptation.profile,
-            supportedOperations: parameters.supportedOperations,
-            requiresAsync: parameters.requiresAsync,
-            maxN: parameters.maxN,
-            allowExplicitN: parameters.allowExplicitN,
-            allowedSizes: parameters.allowedSizes,
-            defaultSize: parameters.defaultSize,
-            allowCustomDimensions: parameters.allowCustomDimensions,
-            allowedAspectRatios: parameters.allowedAspectRatios,
-            maxReferenceImages: parameters.maxReferenceImages,
-            allowGenerateReferences: parameters.allowGenerateReferences,
-            allowMaskPng: parameters.allowMaskPng,
-            allowedQualities: parameters.allowedQualities,
-            allowedBackgrounds: parameters.allowedBackgrounds,
-            allowedOutputFormats: parameters.allowedOutputFormats,
-          },
-        ];
-      });
+            vendor: image.vendor,
+            driver: image.profile,
+            supportedOperations: [...paramSpec.supportedOperations],
+            requiresAsync,
+            maxN: paramSpec.maxN,
+            allowExplicitN: paramSpec.allowExplicitN !== false,
+            allowedSizes: paramSpec.allowedSizes ? [...paramSpec.allowedSizes] : null,
+            defaultSize: requestDefaults.defaultSize ?? null,
+            allowCustomDimensions: paramSpec.allowCustomDimensions,
+            allowedAspectRatios: [...paramSpec.allowedAspectRatios],
+            maxReferenceImages: paramSpec.maxReferenceImages,
+            allowGenerateReferences: paramSpec.allowGenerateReferences,
+            allowMaskPng: paramSpec.allowMaskPng,
+            allowedQualities: [...paramSpec.allowedQualities],
+            allowedBackgrounds: [...paramSpec.allowedBackgrounds],
+            allowedOutputFormats: [...paramSpec.allowedOutputFormats],
+          };
+        },
+      );
     },
     async selectChat(
       actor: ProviderPrincipal,

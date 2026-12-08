@@ -167,26 +167,11 @@ export interface VideoCapabilityMetadata {
   readonly cancellation: { readonly supported: false };
 }
 export interface ImageParameterView {
-  readonly supportedOperations: ImageOperation[];
-  readonly requiresAsync: boolean;
-  readonly maxN: number;
-  readonly allowExplicitN: boolean;
+  readonly allowedAspectRatios: string[];
   readonly allowedSizes: string[] | null;
   readonly defaultSize: string | null;
-  readonly allowCustomDimensions: boolean;
-  readonly allowedAspectRatios: string[];
+  readonly maxN: number;
   readonly maxReferenceImages: number;
-  readonly allowGenerateReferences: boolean;
-  readonly allowMaskPng: boolean;
-  readonly allowOutpaintGeometry: boolean;
-  readonly allowedQualities: ('high' | 'medium' | 'low' | 'auto')[];
-  readonly allowedBackgrounds: ('transparent' | 'opaque' | 'auto')[];
-  readonly allowedModerations: ('low' | 'auto')[];
-  readonly allowedOutputFormats: ('png' | 'jpeg' | 'webp')[];
-  readonly fixedOutputFormat: 'png' | 'jpeg' | 'webp' | null;
-  readonly allowOutputCompression: boolean;
-  readonly allowWatermarkOverride: boolean;
-  readonly defaultWatermark: boolean | null;
 }
 export interface AdaptationCapabilityMetadata {
   contextWindow?: number;

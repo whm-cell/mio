@@ -5,11 +5,122 @@ import {
   upgradeProviderOperationSQL,
 } from '../providers/operation-schema.ts';
 
-const initialRouteTemplatesSeedJson = JSON.stringify([
+const SEEDREAM_5_LITE_RESOLUTION_MAP = {
+  '2K': {
+    '1:1': '2048x2048',
+    '4:3': '2304x1728',
+    '3:4': '1728x2304',
+    '16:9': '2848x1600',
+    '9:16': '1600x2848',
+    '3:2': '2496x1664',
+    '2:3': '1664x2496',
+    '21:9': '3136x1344',
+  },
+  '3K': {
+    '1:1': '3072x3072',
+    '4:3': '3456x2592',
+    '3:4': '2592x3456',
+    '16:9': '4096x2304',
+    '9:16': '2304x4096',
+    '3:2': '3744x2496',
+    '2:3': '2496x3744',
+    '21:9': '4704x2016',
+  },
+  '4K': {
+    '1:1': '4096x4096',
+    '4:3': '4704x3520',
+    '3:4': '3520x4704',
+    '16:9': '5504x3040',
+    '9:16': '3040x5504',
+    '3:2': '4992x3328',
+    '2:3': '3328x4992',
+    '21:9': '6240x2656',
+  },
+} as const;
+
+const SEEDREAM_5_PRO_RESOLUTION_MAP = {
+  '1K': {
+    '1:1': '1024x1024',
+    '4:3': '1152x864',
+    '3:4': '864x1152',
+    '16:9': '1424x800',
+    '9:16': '800x1424',
+    '3:2': '1248x832',
+    '2:3': '832x1248',
+    '21:9': '1568x672',
+  },
+  '1.5K': {
+    '1:1': '1536x1536',
+    '4:3': '1792x1344',
+    '3:4': '1344x1792',
+    '16:9': '2048x1152',
+    '9:16': '1152x2048',
+    '3:2': '1872x1248',
+    '2:3': '1248x1872',
+    '21:9': '2352x1008',
+  },
+  '2K': {
+    '1:1': '2048x2048',
+    '4:3': '2368x1776',
+    '3:4': '1776x2368',
+    '16:9': '2816x1584',
+    '9:16': '1584x2816',
+    '3:2': '2496x1664',
+    '2:3': '1664x2496',
+    '21:9': '3136x1344',
+  },
+} as const;
+
+const GPT_IMAGE_2_RESOLUTION_MAP = {
+  '1K': {
+    '1:1': '1024x1024',
+    '4:3': '1152x864',
+    '3:4': '864x1152',
+    '16:9': '1408x800',
+    '9:16': '800x1408',
+    '3:2': '1248x832',
+    '2:3': '832x1248',
+    '21:9': '1568x672',
+  },
+  '2K': {
+    '1:1': '2048x2048',
+    '4:3': '2048x1536',
+    '3:4': '1536x2048',
+    '16:9': '2560x1440',
+    '9:16': '1440x2560',
+    '3:2': '2496x1664',
+    '2:3': '1664x2496',
+    '21:9': '3136x1344',
+  },
+  '3K': {
+    '1:1': '2560x2560',
+    '4:3': '3072x2304',
+    '3:4': '2304x3072',
+    '16:9': '3072x1728',
+    '9:16': '1728x3072',
+    '3:2': '3072x2048',
+    '2:3': '2048x3072',
+    '21:9': '3072x1312',
+  },
+  '4K': {
+    '1:1': '2880x2880',
+    '4:3': '3200x2400',
+    '3:4': '2400x3200',
+    '16:9': '3840x2160',
+    '9:16': '2160x3840',
+    '3:2': '3456x2304',
+    '2:3': '2304x3456',
+    '21:9': '3840x1648',
+  },
+} as const;
+
+const COMMON_IMAGE_RATIOS = ['1:1', '4:3', '3:4', '16:9', '9:16', '3:2', '2:3', '21:9'] as const;
+
+const imageRouteTemplatesSeedEntries = [
   {
     template_key: 'seedream-5',
-    label: '火山 Seedream 同步多图模板',
-    description: '适用于火山方舟同步出图协议，支持 2K/4K 与多参考图',
+    label: '火山 Seedream 5.0 Lite 同步多图模板',
+    description: '适用于火山方舟同步出图协议，支持 2K/3K/4K 比例映射与最多 14 张参考图',
     operation: 'image.generate',
     vendor: 'volcengine',
     driver: 'volcengine-ark-images',
@@ -23,14 +134,15 @@ const initialRouteTemplatesSeedJson = JSON.stringify([
       submitPath: '/volc/api/v3/images/generations',
       sourceKind: 'protocol-reference',
       source: 'OneLink 火山方舟图像生成接入指南',
-      sourceVersion: '2026-11',
+      sourceVersion: '2026-12',
       enabled: true,
       paramSpec: {
         supportedOperations: ['generate'],
         requiresAsync: false,
         maxN: 15,
         allowExplicitN: true,
-        allowedSizes: ['1024x1024', '2K', '3K', '4K'],
+        allowedSizes: ['2K', '3K', '4K'],
+        resolutionSizeMap: SEEDREAM_5_LITE_RESOLUTION_MAP,
         allowCustomDimensions: false,
         maxReferenceImages: 14,
         allowGenerateReferences: true,
@@ -39,10 +151,10 @@ const initialRouteTemplatesSeedJson = JSON.stringify([
         allowedQualities: [],
         allowedBackgrounds: [],
         allowedModerations: [],
-        allowedOutputFormats: ['jpeg', 'png'],
+        allowedOutputFormats: [],
         allowOutputCompression: false,
         allowUserField: false,
-        allowedAspectRatios: [],
+        allowedAspectRatios: [...COMMON_IMAGE_RATIOS],
         allowWatermarkOverride: true,
         async: null,
       },
@@ -58,25 +170,15 @@ const initialRouteTemplatesSeedJson = JSON.stringify([
       },
     },
     ui_hints: {
-      recommendedSizes: [
-        '1024x1024',
-        '2K',
-        '3K',
-        '4K',
-        '2048x2048',
-        '2304x1728',
-        '1728x2304',
-        '2560x1440',
-        '1440x2560',
-      ],
-      recommendedAspectRatios: ['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3', '21:9'],
-      recommendedOutputFormats: ['jpeg', 'png'],
+      recommendedSizes: ['2K', '3K', '4K'],
+      recommendedAspectRatios: [...COMMON_IMAGE_RATIOS],
+      recommendedOutputFormats: [],
     },
   },
   {
     template_key: 'kling-standard',
     label: '可灵 Kling 标准异步生图模板',
-    description: '适用于 Kling 标准异步端点，支持比例与最多 4 张参考图',
+    description: '适用于 Kling 标准异步端点，支持 1K/2K 分辨率、比例与单参考图',
     operation: 'image.generate',
     vendor: 'kling',
     driver: 'kling-images',
@@ -91,16 +193,16 @@ const initialRouteTemplatesSeedJson = JSON.stringify([
       queryPathTemplate: '/kling/v1/images/generations/{task_id}',
       sourceKind: 'protocol-reference',
       source: 'OneLink Kling 系列模型接入指南',
-      sourceVersion: '2026-09-08',
+      sourceVersion: '2026-12',
       enabled: true,
       paramSpec: {
         supportedOperations: ['generate'],
         requiresAsync: true,
         maxN: 4,
         allowExplicitN: true,
-        allowedSizes: null,
+        allowedSizes: ['1K', '2K'],
         allowCustomDimensions: false,
-        maxReferenceImages: 4,
+        maxReferenceImages: 1,
         allowGenerateReferences: true,
         allowMaskPng: false,
         allowOutpaintGeometry: false,
@@ -119,6 +221,7 @@ const initialRouteTemplatesSeedJson = JSON.stringify([
         },
       },
       requestDefaults: {
+        defaultSize: '1K',
         referenceFormat: 'image',
       },
       outputSpec: {
@@ -134,7 +237,7 @@ const initialRouteTemplatesSeedJson = JSON.stringify([
   {
     template_key: 'kling-omni',
     label: '可灵 Kling Omni 异步模板',
-    description: '适用于 Kling Omni 专属端点，单参考图 image_list 协议',
+    description: '适用于 Kling Omni 专属端点，支持 1K/2K 分辨率与单参考图 image_list 协议',
     operation: 'image.generate',
     vendor: 'kling',
     driver: 'kling-images',
@@ -149,14 +252,14 @@ const initialRouteTemplatesSeedJson = JSON.stringify([
       queryPathTemplate: '/kling/v1/images/omni-image/{task_id}',
       sourceKind: 'protocol-reference',
       source: 'OneLink Kling Omni 模型接入指南',
-      sourceVersion: '2026-09-08',
+      sourceVersion: '2026-12',
       enabled: true,
       paramSpec: {
         supportedOperations: ['generate'],
         requiresAsync: true,
         maxN: 1,
         allowExplicitN: true,
-        allowedSizes: null,
+        allowedSizes: ['1K', '2K'],
         allowCustomDimensions: false,
         maxReferenceImages: 1,
         allowGenerateReferences: true,
@@ -177,6 +280,7 @@ const initialRouteTemplatesSeedJson = JSON.stringify([
         },
       },
       requestDefaults: {
+        defaultSize: '1K',
         referenceFormat: 'image_list',
       },
       outputSpec: {
@@ -192,7 +296,7 @@ const initialRouteTemplatesSeedJson = JSON.stringify([
   {
     template_key: 'vidu-async',
     label: '生数 Vidu 异步生图模板',
-    description: '适用于 Vidu 异步端点，支持 1080p/2K/4K 分辨率并省略显式 n',
+    description: '适用于 Vidu 异步端点，支持 1080p/2K/4K 分辨率、8 种画幅比例并省略显式 n',
     operation: 'image.generate',
     vendor: 'vidu',
     driver: 'vidu-images',
@@ -207,7 +311,7 @@ const initialRouteTemplatesSeedJson = JSON.stringify([
       queryPathTemplate: '/vidu/ent/v2/tasks/{task_id}/creations',
       sourceKind: 'protocol-reference',
       source: 'OneLink Vidu 系列模型接入指南',
-      sourceVersion: '2026-11',
+      sourceVersion: '2026-12',
       enabled: true,
       paramSpec: {
         supportedOperations: ['generate'],
@@ -226,7 +330,7 @@ const initialRouteTemplatesSeedJson = JSON.stringify([
         allowedOutputFormats: [],
         allowOutputCompression: false,
         allowUserField: false,
-        allowedAspectRatios: ['16:9', '9:16', '1:1', '4:3', '3:4'],
+        allowedAspectRatios: [...COMMON_IMAGE_RATIOS],
         allowWatermarkOverride: false,
         async: {
           operations: ['generate'],
@@ -243,14 +347,15 @@ const initialRouteTemplatesSeedJson = JSON.stringify([
     },
     ui_hints: {
       recommendedSizes: ['1080p', '2K', '4K'],
-      recommendedAspectRatios: ['16:9', '9:16', '1:1', '4:3', '3:4'],
+      recommendedAspectRatios: [...COMMON_IMAGE_RATIOS],
       recommendedOutputFormats: [],
     },
   },
   {
     template_key: 'openai-images',
-    label: 'OpenAI 兼容同步生图模板',
-    description: '适用于 /v1/images/generations 与 /v1/images/edits 同步兼容协议',
+    label: 'OpenAI GPT-Image 2 系列同步生图模板',
+    description:
+      '适用于 GPT-Image 2 / 2.5 / 2.6 的 /v1/images/generations 与 /v1/images/edits，支持 1K–4K 比例映射与多图编辑',
     operation: 'image.generate',
     vendor: 'openai',
     driver: 'openai-images',
@@ -264,43 +369,115 @@ const initialRouteTemplatesSeedJson = JSON.stringify([
       submitPath: '/v1/images/generations',
       editPath: '/v1/images/edits',
       sourceKind: 'protocol-reference',
-      source: 'OneLink OpenAI Images 兼容接口指南',
-      sourceVersion: '2026-11',
+      source: 'OneLink OpenAI GPT-Image 2 兼容接口指南',
+      sourceVersion: '2026-12',
       enabled: true,
       paramSpec: {
         supportedOperations: ['generate', 'edit'],
         requiresAsync: false,
-        maxN: 4,
+        maxN: 10,
         allowExplicitN: true,
-        allowedSizes: ['1024x1024', '1536x1024', '1024x1536', 'auto'],
+        allowedSizes: ['1K', '2K', '3K', '4K'],
+        resolutionSizeMap: GPT_IMAGE_2_RESOLUTION_MAP,
         allowCustomDimensions: false,
-        maxReferenceImages: 4,
+        maxReferenceImages: 16,
         allowGenerateReferences: false,
-        allowMaskPng: true,
+        allowMaskPng: false,
         allowOutpaintGeometry: false,
-        allowedQualities: ['auto', 'high', 'medium', 'low'],
-        allowedBackgrounds: ['auto', 'transparent', 'opaque'],
-        allowedModerations: ['auto', 'low'],
-        allowedOutputFormats: ['png', 'jpeg', 'webp'],
-        allowOutputCompression: true,
+        allowedQualities: [],
+        allowedBackgrounds: [],
+        allowedModerations: [],
+        allowedOutputFormats: [],
+        allowOutputCompression: false,
         allowUserField: false,
-        allowedAspectRatios: [],
+        allowedAspectRatios: [...COMMON_IMAGE_RATIOS],
         allowWatermarkOverride: false,
         async: null,
       },
-      requestDefaults: {},
+      requestDefaults: {
+        defaultSize: '2K',
+        responseFormat: 'b64_json',
+      },
       outputSpec: {
         fixedOutputFormat: null,
       },
     },
     ui_hints: {
-      recommendedSizes: ['1024x1024', '1536x1024', '1024x1536', 'auto'],
-      recommendedAspectRatios: [],
-      recommendedOutputFormats: ['png', 'jpeg', 'webp'],
-      recommendedQualities: ['auto', 'high', 'medium', 'low'],
-      recommendedBackgrounds: ['auto', 'transparent', 'opaque'],
+      recommendedSizes: ['1K', '2K', '3K', '4K'],
+      recommendedAspectRatios: [...COMMON_IMAGE_RATIOS],
+      recommendedOutputFormats: [],
     },
   },
+];
+
+const seedream5ProTemplateSeedEntry = {
+  template_key: 'seedream-5-pro',
+  label: '火山 Seedream 5.0 Pro 同步单图模板',
+  description: '适用于 doubao-seedream-5-0-pro，支持 1K/1.5K/2K 比例映射与最多 10 张参考图',
+  operation: 'image.generate',
+  vendor: 'volcengine',
+  driver: 'volcengine-ark-images',
+  sort_order: 15,
+  route_template: {
+    providerType: 'onelink',
+    operation: 'image.generate',
+    vendor: 'volcengine',
+    driver: 'volcengine-ark-images',
+    classification: 'image',
+    submitPath: '/volc/api/v3/images/generations',
+    sourceKind: 'protocol-reference',
+    source: 'OneLink 火山方舟 Seedream 5.0 Pro 接入指南',
+    sourceVersion: '2026-12',
+    enabled: true,
+    paramSpec: {
+      supportedOperations: ['generate'],
+      requiresAsync: false,
+      maxN: 1,
+      allowExplicitN: true,
+      allowedSizes: ['1K', '1.5K', '2K'],
+      resolutionSizeMap: SEEDREAM_5_PRO_RESOLUTION_MAP,
+      allowCustomDimensions: false,
+      maxReferenceImages: 10,
+      allowGenerateReferences: true,
+      allowMaskPng: false,
+      allowOutpaintGeometry: false,
+      allowedQualities: [],
+      allowedBackgrounds: [],
+      allowedModerations: [],
+      allowedOutputFormats: [],
+      allowOutputCompression: false,
+      allowUserField: false,
+      allowedAspectRatios: [...COMMON_IMAGE_RATIOS],
+      allowWatermarkOverride: true,
+      async: null,
+    },
+    requestDefaults: {
+      defaultSize: '2K',
+      responseFormat: 'b64_json',
+      sequentialImageGeneration: 'disabled',
+      stream: false,
+      watermark: false,
+    },
+    outputSpec: {
+      fixedOutputFormat: null,
+    },
+  },
+  ui_hints: {
+    recommendedSizes: ['1K', '1.5K', '2K'],
+    recommendedAspectRatios: [...COMMON_IMAGE_RATIOS],
+    recommendedOutputFormats: [],
+  },
+};
+
+const imageResolutionMatrixUpgradeSeedJson = JSON.stringify([
+  ...imageRouteTemplatesSeedEntries,
+  seedream5ProTemplateSeedEntry,
+]).replaceAll("'", "''");
+
+const seedream5ProSeedJson = JSON.stringify([seedream5ProTemplateSeedEntry]).replaceAll("'", "''");
+
+const initialRouteTemplatesSeedJson = JSON.stringify([
+  ...imageRouteTemplatesSeedEntries,
   {
     template_key: 'openai-chat',
     label: 'OpenAI 兼容文本/多模态对话模板',
@@ -1094,6 +1271,61 @@ BEGIN
     )
     ON CONFLICT (template_key) DO NOTHING;
     INSERT INTO mio_admin_seed_history (seed_key) VALUES ('route_templates_video_voice_v1');
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM mio_admin_seed_history WHERE seed_key = 'route_templates_image_resolution_matrix_v2') THEN
+    UPDATE mio_admin_route_templates AS target
+    SET
+      label = src.label,
+      description = src.description,
+      route_template = src.route_template,
+      ui_hints = src.ui_hints,
+      sort_order = src.sort_order,
+      updated_at = now()
+    FROM jsonb_to_recordset('${imageResolutionMatrixUpgradeSeedJson}'::jsonb) AS src(
+      template_key text,
+      label text,
+      description text,
+      operation text,
+      vendor text,
+      driver text,
+      sort_order integer,
+      route_template jsonb,
+      ui_hints jsonb
+    )
+    WHERE target.template_key = src.template_key
+      AND target.operation = 'image.generate'
+      AND target.updated_by = 'system-seed';
+
+    INSERT INTO mio_admin_route_templates (
+      id, template_key, label, description, operation, vendor, driver, route_template, ui_hints, sort_order, updated_by
+    )
+    SELECT
+      gen_random_uuid(),
+      t.template_key,
+      t.label,
+      t.description,
+      t.operation,
+      t.vendor,
+      t.driver,
+      t.route_template,
+      t.ui_hints,
+      t.sort_order,
+      'system-seed'
+    FROM jsonb_to_recordset('${seedream5ProSeedJson}'::jsonb) AS t(
+      template_key text,
+      label text,
+      description text,
+      operation text,
+      vendor text,
+      driver text,
+      sort_order integer,
+      route_template jsonb,
+      ui_hints jsonb
+    )
+    WHERE NOT EXISTS (SELECT 1 FROM mio_admin_seed_history WHERE seed_key = 'route_templates_image_resolution_matrix_v1')
+    ON CONFLICT (template_key) DO NOTHING;
+
+    INSERT INTO mio_admin_seed_history (seed_key) VALUES ('route_templates_image_resolution_matrix_v2');
   END IF;
   IF NOT EXISTS (SELECT 1 FROM mio_admin_seed_history WHERE seed_key = 'catalog_backfill_v1') THEN
     IF to_regclass('mio_provider_catalog_models') IS NOT NULL THEN

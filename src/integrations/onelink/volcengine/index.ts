@@ -1,3 +1,4 @@
+import { resolveImageWireSize } from '../../../generations/image/contracts.ts';
 import type { ImageInput, ImageRouteConfig } from '../../../generations/image/contracts.ts';
 import { withPublicHttps } from '../public-https.ts';
 import {
@@ -58,7 +59,8 @@ export async function submitVolcengineImage(
     const refs = await encodeReferenceImages(input, bounded, read);
     if (!refs) return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
     const requestedCount = input.n ?? 1;
-    const effectiveSize = input.size ?? route.requestDefaults.defaultSize ?? undefined;
+    const effectiveSize =
+      resolveImageWireSize(route, input).size ?? route.requestDefaults.defaultSize ?? undefined;
     const watermark = route.effectiveWatermark ?? route.requestDefaults.watermark;
     const requestBody: Record<string, unknown> = {
       model: input.model,

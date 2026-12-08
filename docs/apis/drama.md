@@ -759,11 +759,13 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 身份：active 项目所有者。
 
-输入：公共 `{requestId,baseRevision,candidateId,mode}`。mode=uploaded 时另传 assetId（已完成 COS 直传的本人图片）；mode=model 时传 `{modelRef,instruction,parameters?}`，instruction 非空最多 8000 字，只允许现行图片路由支持的 edit，不接受 outpaint。
+输入：公共 `{requestId,baseRevision,candidateId,mode}`。mode=uploaded 时另传 assetId（已完成 COS 直传的本人图片）；mode=model 时传 `{modelRef,instruction,parameters?}`，instruction 非空最多 8000 字。
+
+图片 model 默认使用 edit，可传 `parameters.maskAssetId` 引用本人 PNG 蒙版。扩图时另传 `operation: "outpaint"` 与 `parameters.geometry={left,top,right,bottom}`，单位为像素，各边为非负整数，至少一边大于 0。原图固定为本主体 `candidateId` 所指图片。原生图片任务按所选模型校验操作、几何和蒙版能力。
 
 成功：uploaded 为 201 `{...Candidate,revision}`；model 为 202 Task（action=subject_edit）。
 
-错误：404 CANDIDATE_NOT_FOUND/ASSET_NOT_FOUND；409 REVISION_CONFLICT/REQUEST_CONFLICT；503 IMAGE_UNAVAILABLE；模型能力错误沿原图片底座记录到任务。
+错误：400 BODY_INVALID；404 CANDIDATE_NOT_FOUND/ASSET_NOT_FOUND；409 REVISION_CONFLICT/REQUEST_CONFLICT；503 IMAGE_UNAVAILABLE；模型不支持扩图时任务项记录 `IMAGE_OPERATION_UNSUPPORTED`，其余模型能力错误沿原图片底座记录到任务。
 
 副作用：保留源候选、追加 edited 新候选；每次成功只登记一份 U1 历史，displayPrompt 固定 null，不入库私有编辑指令，不自动替换定稿。两个模式共用请求作用域，异模式同 requestId 冲突。
 

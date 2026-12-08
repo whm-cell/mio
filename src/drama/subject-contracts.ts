@@ -1,4 +1,4 @@
-import type { ImageRequestParameters } from '../generations/image/contracts.ts';
+import type { ImageGeometry, ImageRequestParameters } from '../generations/image/contracts.ts';
 import type { ImageBusinessHistory } from '../generations/image/execution.ts';
 import type { EpisodeRow } from './contracts.ts';
 import type { StructureSubject, TaskRow } from './script-contracts.ts';
@@ -159,7 +159,8 @@ export type CandidateEditInput = {
       readonly mode: 'model';
       readonly modelRef: string;
       readonly instruction: string;
-      readonly parameters: SubjectImageParameters;
+      readonly operation?: 'outpaint';
+      readonly parameters: SubjectImageParameters & { readonly geometry?: ImageGeometry };
     }
 );
 export interface SubjectImageTarget {

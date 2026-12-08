@@ -1866,7 +1866,7 @@ async function dispatch(
     case 'subject-batch':
       return service.generateSubjects(actor, id, subjectGeneration(body, true));
     case 'subject-edits':
-      return service.editCandidate(actor, id, candidateEdit(body));
+      return service.editCandidate(actor, id, candidateEdit(body, true));
     case 'subject-history':
       return service.subjectHistory(
         actor,

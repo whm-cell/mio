@@ -143,7 +143,7 @@ export class SubjectImageStore {
             parameters: {
               ...input.parameters,
               prompt: input.instruction,
-              operation: 'edit',
+              operation: input.operation ?? 'edit',
               imageAssetId: source.assetId,
             },
             history: {

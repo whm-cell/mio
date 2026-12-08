@@ -431,7 +431,15 @@ it('seeds dynamic DB protocol templates once, supports full template CRUD, and n
     'happyhorse-videos',
   ]);
   expect(list1.drivers.audio).toEqual(['minimax-voices', 'minimax-tts', 'minimax-clone']);
-  expect(list1.items).toHaveLength(7);
+  expect(list1.items).toHaveLength(17);
+  expect(
+    list1.items.filter(({ routeTemplate }) => routeTemplate.operation === 'video.generate'),
+  ).toHaveLength(7);
+  expect(
+    list1.items.filter(({ routeTemplate }) =>
+      String(routeTemplate.operation ?? '').startsWith('audio.'),
+    ),
+  ).toHaveLength(3);
   const chatTemplates = list1.items.filter(
     ({ routeTemplate }) => routeTemplate.operation === 'chat',
   );

@@ -10,7 +10,7 @@
 
 计算 Worker 观测与调限接口（`/api/v1/admin/compute/*`）均为纯 JSON 管理接口，由独立管理前端 `mio-admin-web`（「计算 Worker」一级菜单）消费，本后端不托管任何静态前端页。只要配置 `MIO_COMPUTE_WORKER_INSTANCE_IDS`，A 即持续消费并落盘 Worker 遥测以防队列积压；启用 `MIO_ADMIN_ENABLED=true` 后经同一 `/api/v1/admin` 前缀开放查询与动态调限。启用管理后台但未配置计算 Worker 实例时，`/api/v1/admin/compute/*` 的 `OPTIONS` 仍返回合法 CORS 预检，其余请求先完成管理员会话鉴权（未登录严格返回 401 `ADMIN_UNAUTHORIZED`，不泄露配置状态），鉴权通过后返回 503 `COMPUTE_OPS_UNAVAILABLE`。Worker 观测跟踪最近一次观测和 A 接收时间，按 5 秒采样与轮询，超过 15 秒为过期，超过 60 秒为离线；`PUT /api/v1/admin/compute/workers/{id}/limits` 的审计操作人 `requestedBy` 记录当前管理员用户名 `admin.username`。
 
-所有响应携带 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 与 `X-Request-Id`，错误统一为 `{error:{code,message,requestId}}`，绝不返回密码哈希、会话令牌明文、API Key 明文/密文、OneLink SSO 加密密钥、监控连接密码、数据库栈或带签名的 COS URL。通用状态：400 `BODY_INVALID`/`QUERY_INVALID`/`ADMIN_INPUT_INVALID`/`ONELINK_SSO_NOT_CONFIGURED`/`WORKER_HARD_LIMIT_EXCEEDED`、401 `ADMIN_UNAUTHORIZED`/`ADMIN_INVALID_CREDENTIALS`/`ADMIN_PASSWORD_MISMATCH`、403 `ORIGIN_DENIED`/`ORIGIN_REQUIRED`、404 `NOT_FOUND`/`WORKER_NOT_FOUND`、405 `METHOD_NOT_ALLOWED`、408 `BODY_TIMEOUT`、409 `ADMIN_USERNAME_TAKEN`/`MODEL_ALREADY_EXISTS`/`TEMPLATE_KEY_TAKEN`/`SETTINGS_CONFLICT`/`ONELINK_REGISTER_IN_PROGRESS`/`WORKER_REVISION_CONFLICT`/`WORKER_NOT_OBSERVED`、413 `BODY_TOO_LARGE`、415 `JSON_REQUIRED`、503 `ADMIN_UNAVAILABLE`/`ONELINK_SSO_UNAVAILABLE`/`COMPUTE_OPS_UNAVAILABLE`。
+所有响应携带 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 与 `X-Request-Id`，错误统一为 `{error:{code,message,requestId}}`，绝不返回密码哈希、会话令牌明文、API Key 明文/密文、OneLink SSO 加密密钥、监控连接密码、数据库栈或带签名的 COS URL。通用状态：400 `BODY_INVALID`/`QUERY_INVALID`/`ADMIN_INPUT_INVALID`/`ONELINK_SSO_NOT_CONFIGURED`/`WORKER_HARD_LIMIT_EXCEEDED`、401 `ADMIN_UNAUTHORIZED`/`ADMIN_INVALID_CREDENTIALS`/`ADMIN_PASSWORD_MISMATCH`、403 `ORIGIN_DENIED`/`ORIGIN_REQUIRED`、404 `NOT_FOUND`/`WORKER_NOT_FOUND`/`SCENE_NOT_FOUND`、405 `METHOD_NOT_ALLOWED`、408 `BODY_TIMEOUT`、409 `ADMIN_USERNAME_TAKEN`/`MODEL_ALREADY_EXISTS`/`TEMPLATE_KEY_TAKEN`/`SETTINGS_CONFLICT`/`SCENE_BINDING_IN_USE`/`ONELINK_REGISTER_IN_PROGRESS`/`WORKER_REVISION_CONFLICT`/`WORKER_NOT_OBSERVED`、413 `BODY_TOO_LARGE`、415 `JSON_REQUIRED`、503 `ADMIN_UNAVAILABLE`/`ONELINK_SSO_UNAVAILABLE`/`COMPUTE_OPS_UNAVAILABLE`。
 
 永久注销属于认证独立终态，管理员会话与 `mio.admin_session` 仍隔离。全局认证策略和普通账号解禁均不能恢复已注销的旧 userId，不新增管理端“恢复注销”入口。全局设置写体仍仅 `{expectedRevision,auth}`，不以注销实现扩展该写体；审计不保存明文 smsBypassCode。注销任务监控与备份恢复走[认证运维规则](../auth.md#独立监控与灾备恢复)，不混入现有模型／Worker 运行期热配置。
 
@@ -110,6 +110,54 @@
 
 副作用：只读查询，不联网。
 
+## POST /api/v1/admin/onelink/ignored
+
+身份：当前登录管理员，携带精确允许的 Origin。
+
+输入：`{rawModelIds,reason?}`；`rawModelIds` 为 1 至 200 项合法型号 ID 数组（自动去重），`reason` 可选最多 500 字符。
+
+成功：200 `{ignored,skippedExisting,skippedExistingIds}`。已在平台主表 `mio_provider_catalog_models` 中的型号不会被删除或忽略，如实计入 `skippedExisting` 与 `skippedExistingIds`。
+
+错误：400 `ADMIN_INPUT_INVALID`；其余见共同约定。
+
+副作用：将未入库的候选型号写入 `mio_admin_ignored_models` 并登记 `onelink.candidates.ignore` 审计日志。
+
+## DELETE /api/v1/admin/onelink/ignored
+
+身份：当前登录管理员，携带精确允许的 Origin。
+
+输入：`{rawModelIds}`；1 至 200 项合法型号 ID 数组。
+
+成功：200 `{removed}`。
+
+错误：400 `ADMIN_INPUT_INVALID`；其余见共同约定。
+
+副作用：从 `mio_admin_ignored_models` 移除指定型号，使其在候选列表恢复为待导入状态，并登记 `onelink.candidates.unignore` 审计日志。
+
+## GET /api/v1/admin/dynamic-models
+
+身份：当前登录管理员。
+
+输入：无查询参数。
+
+成功：200 `{items}`，按后端闭合垂直业务注册表 `DYNAMIC_SCENE_REGISTRY`（首期包含 `image.smart_upscale` 智能超清）返回每项 `{sceneKey,label,domain,requiredOperation,consumerStatus,description,enabled,revision,primaryModelId,fallbackModelIds,modelStates,updatedBy,updatedAt}`。尚未保存过的场景默认返回 `enabled:false`、`revision:0`、`primaryModelId:null`、`fallbackModelIds:[]`。`modelStates` 逐项反映每个已绑定模型的来源、C 端可见性、最新探测命中状态与该场景所需操作路由的实时就绪状态（`ready` 或 `{status:'unavailable',reason}`）。
+
+错误：400 `QUERY_INVALID`；其余见共同约定。
+
+副作用：只读查询，不联网。
+
+## PUT /api/v1/admin/dynamic-models/{sceneKey}
+
+身份：当前登录管理员，携带精确允许的 Origin；读取 JSON 正文前完成单次会话鉴权。
+
+输入：路径参数 `sceneKey` 须命中闭合注册表；正文严格包含 `{expectedRevision,enabled,primaryModelId,fallbackModelIds}`。`expectedRevision` 为非负整数（首次写入为 0）；`fallbackModelIds` 最多 5 项、互异且不含 `primaryModelId`；`enabled=true` 时 `primaryModelId` 必填；`primaryModelId=null` 时 `fallbackModelIds` 须为空数组。
+
+成功：200 `{item}`，结构同 `GET /api/v1/admin/dynamic-models` 单项，修订号递增。允许绑定 `userVisible=false` 的平台模型（C 端列表是否展示仍在基础模型配置与手动新增模型配置页控制）。
+
+错误：未知场景返回 404 `SCENE_NOT_FOUND`；模型不存在返回 404 `MODEL_NOT_FOUND`；修订号冲突返回 409 `SETTINGS_CONFLICT`；`enabled=true` 时任一绑定模型的目标操作路由缺失、停用或运行未就绪返回对应 409（`ADAPTER_PENDING`/`MODEL_ROUTE_DISABLED`/`MODEL_CONTEXT_WINDOW_REQUIRED`/`MODEL_MAX_OUTPUT_TOKENS_REQUIRED`）；非法输入返回 400 `ADMIN_INPUT_INVALID`。
+
+副作用：在单事务内按 `catalog_models (C 序) → model_routes → scene_bindings` 锁序核验并持久化 `mio_provider_scene_bindings` 与 `mio_provider_scene_binding_models`，同步写入 `dynamic_model.update` 审计日志。
+
 ## GET /api/v1/admin/onelink/sso
 
 身份：当前登录管理员。
@@ -162,9 +210,9 @@
 
 身份：当前登录管理员。
 
-输入：可选查询参数 `q`（关键词）、`category`（`chat|image|video|voice|music`）、`status`（`enabled|disabled|pending`）、`visibility`（`visible|hidden`）。
+输入：可选查询参数 `q`（关键词）、`category`（`chat|image|video|voice|music`）、`status`（`enabled|disabled|pending`）、`visibility`（`visible|hidden`）、`originSource`（`onelink-import|admin-manual|route-import`）。
 
-成功：200 `{summary,items,platformDefaults}`。以平台模型主表 `mio_provider_catalog_models` 为权威来源，合并探测命中标记、跨用户脱敏发现/实测统计、平台路由及可见状态，不暴露普通用户账号明细或私有凭据。每个模型的 `audioRoutes` 返回语音操作的 `operation`、`route`、`enabled`、`declarationVersion`、`verifiedUserCount` 和 `updatedAt`。`status` 筛选和路由汇总包含语音操作。实测人数按 raw ID 及操作聚合本人记录。chat、image、video 核对凭据与路由声明版本以及操作、驱动，语音还核对当前成功发现版本。
+成功：200 `{summary,items,platformDefaults}`。以平台模型主表 `mio_provider_catalog_models` 为权威来源，合并探测命中标记、跨用户脱敏发现/实测统计、平台路由、可见状态与垂直业务引用列表 `sceneBindings`（每项含 `{sceneKey,label,role,priority,enabled}`），不暴露普通用户账号明细或私有凭据。每个模型的 `audioRoutes` 返回语音操作的 `operation`、`route`、`enabled`、`declarationVersion`、`verifiedUserCount` 和 `updatedAt`。`status` 筛选和路由汇总包含语音操作。实测人数按 raw ID 及操作聚合本人记录。chat、image、video 核对凭据与路由声明版本以及操作、驱动，语音还核对当前成功发现版本。
 
 操作为 `audio.tts` 的条目还返回布尔值 `runtimeAvailable`。已启用且通过语音合成运行时路由校验时为 `true`。平台默认语音候选还须满足 `policy.userVisible` 为 `true`。
 
@@ -222,7 +270,7 @@
 
 成功：200 `{ok:true,rawModelId,deletedRoutesCount}`。
 
-错误：目标不存在返回 404 `MODEL_NOT_FOUND`；删除平台默认引用的型号返回 409 `PLATFORM_DEFAULT_IN_USE`；其余见共同约定。
+错误：目标不存在返回 404 `MODEL_NOT_FOUND`；删除平台默认引用的型号返回 409 `PLATFORM_DEFAULT_IN_USE`；删除仍被垂直业务动态模型绑定的型号返回 409 `SCENE_BINDING_IN_USE`；其余见共同约定。
 
 副作用：级联删除该模型关联的平台路由（追加 `action='delete'` 修订快照），从 `mio_provider_catalog_models` 移除该模型，用户目录立即移除该型号并阻止新调用，可选写入 `mio_admin_ignored_models` 防止后续预览默认勾选，并记录删除审计。
 
@@ -234,7 +282,7 @@
 
 成功：200 `{total,inserted,updated,unchanged,revisions}`。
 
-错误：路由规格不合法返回 400 `ROUTE_INVALID`。使平台默认引用的操作失效的变更，包括清空默认 chat 的显式输出上限，返回 409 `PLATFORM_DEFAULT_IN_USE` 并回滚整批。其余见共同约定。
+错误：路由规格不合法返回 400 `ROUTE_INVALID`。使平台默认引用的操作失效的变更，包括清空默认 chat 的显式输出上限，返回 409 `PLATFORM_DEFAULT_IN_USE` 并回滚整批；使已启用垂直业务动态模型引用的操作失效时返回 409 `SCENE_BINDING_IN_USE` 并回滚整批。其余见共同约定。
 
 副作用：在事务内登记平台模型、写入路由与修订快照。新登记模型按该批是否有启用路由决定可见状态；已有目录的可见设置保留，停用最后一条启用路由时同步下架。实质变更及删除后重建使用新声明版本，旧观察失效。
 
@@ -248,7 +296,7 @@
 
 成功：200 `{deleted:{id,rawModelId,operation,declarationVersion,action:'delete'}}`。
 
-错误：目标路由不存在返回 404 `ROUTE_NOT_FOUND`；删除平台默认引用的操作返回 409 `PLATFORM_DEFAULT_IN_USE`；其余见共同约定。
+错误：目标路由不存在返回 404 `ROUTE_NOT_FOUND`；删除平台默认引用的操作返回 409 `PLATFORM_DEFAULT_IN_USE`；删除已启用垂直业务动态模型引用的操作返回 409 `SCENE_BINDING_IN_USE`；其余见共同约定。
 
 副作用：删除指定操作的平台路由并写入 `action='delete'`、`after_route=null` 修订快照。删除最后一条启用路由时同步下架。
 
@@ -260,7 +308,7 @@
 
 成功：200 `{revisionId,rawModelId,operation,declarationVersion,unchanged}`。
 
-错误：未知修订 ID 返回 404 `REVISION_NOT_FOUND`，指向 `delete` 空快照修订返回 400 `REVISION_NOT_RESTORABLE`；回滚会使平台默认引用的操作失效时返回 409 `PLATFORM_DEFAULT_IN_USE`；其余见共同约定。
+错误：未知修订 ID 返回 404 `REVISION_NOT_FOUND`，指向 `delete` 空快照修订返回 400 `REVISION_NOT_RESTORABLE`；回滚会使平台默认引用的操作失效时返回 409 `PLATFORM_DEFAULT_IN_USE`；回滚会使已启用垂直业务动态模型引用的操作失效时返回 409 `SCENE_BINDING_IN_USE`；其余见共同约定。
 
 副作用：读取目标历史修订的 `after_route` 重新经同一校验与版本递增事务发布为新版本，并写入 `action='rollback'` 修订记录。
 
@@ -272,7 +320,7 @@
 
 成功：200 `{drivers:{chat,image,video,audio},categories,items}`，返回服务端已实现的协议驱动枚举及数据库中按 `sortOrder` 排序的全部动态快捷配置模板（含 `routeTemplate` 与 `uiHints`）。
 
-从旧版升级到包含本迁移的版本后执行 `pnpm admin:migrate --apply` 可清理系统种子聊天模板的历史默认输出预算。该迁移仅对 `openai-chat`、`anthropic-messages` 中操作为 `chat`、写入者为 `system-seed` 且值为 4096 的记录去除该字段，并在种子历史记录完成。管理员模板及业务路由使用原有声明。
+从旧版升级到包含本迁移的版本后执行 `pnpm admin:migrate --apply` 可清理系统种子聊天模板的历史默认输出预算，并以幂等种子键 `route_templates_video_voice_v1` 补充视频与语音原厂协议初始快捷模板（`ON CONFLICT DO NOTHING`，不覆盖或复活管理员已删除模板）。该聊天迁移仅对 `openai-chat`、`anthropic-messages` 中操作为 `chat`、写入者为 `system-seed` 且值为 4096 的记录去除该字段，并在种子历史记录完成。管理员模板及业务路由使用原有声明。
 
 错误：见共同约定。
 

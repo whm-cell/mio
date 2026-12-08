@@ -43,6 +43,8 @@ import {
 import { resolveChatRoute, validateRouteImportPayload } from './onelink/router.ts';
 import type { ValidatedModelRoute } from './onelink/router.ts';
 import { videoCapabilityModes } from './onelink/video-route.ts';
+import { findDynamicSceneDefinition, sceneOperationDeclarationError } from './scene-routing.ts';
+import type { ResolvedSceneCandidate, SceneRouteResolution } from './scene-routing.ts';
 import { discoverModels, DiscoveryError } from '../integrations/onelink/models.ts';
 import type { ModelTransport, DiscoveredModel } from '../integrations/onelink/models.ts';
 
@@ -527,6 +529,47 @@ export function createProviderService(
     async catalog(actor: Pick<ProviderPrincipal, 'userId'>, category?: Category) {
       assertOpen();
       return catalogView(await store.catalogState(actor.userId), category, whitelist, videoRuntime);
+    },
+    async resolveSceneRouteCandidates(
+      actor: Pick<ProviderPrincipal, 'userId'>,
+      sceneKey: string,
+    ): Promise<SceneRouteResolution> {
+      assertOpen();
+      const scene = findDynamicSceneDefinition(sceneKey);
+      if (!scene) return { ok: false, code: 'SCENE_NOT_FOUND' };
+      const state = await store.readSceneBindingState(
+        actor.userId,
+        scene.sceneKey,
+        scene.requiredOperation,
+      );
+      assertOpen();
+      const readinessError = providerReadinessError(state.provider);
+      if (readinessError) {
+        return {
+          ok: false,
+          code: readinessError as
+            'PROVIDER_NOT_CONFIGURED' | 'PROVIDER_DISABLED' | 'PROVIDER_AUTH_REJECTED',
+        };
+      }
+      if (!state.binding?.enabled) return { ok: false, code: 'SCENE_NOT_ENABLED' };
+      const ready: ResolvedSceneCandidate[] = [];
+      for (const item of state.candidates) {
+        if (!item.route) continue;
+        if (
+          sceneOperationDeclarationError(item.route, scene.requiredOperation, videoRuntime) !== null
+        )
+          continue;
+        ready.push({
+          rawModelId: item.rawModelId,
+          modelKey: item.modelKey,
+          modelRef: modelReference(item.modelKey),
+          priority: item.priority,
+          isFallback: item.priority > 0,
+          route: item.route,
+        });
+      }
+      if (!ready.length) return { ok: false, code: 'SCENE_MODEL_UNAVAILABLE' };
+      return { ok: true, scene, revision: state.binding.revision, candidates: ready };
     },
     async discover(actor: ProviderPrincipal) {
       assertOpen();

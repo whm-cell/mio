@@ -8,6 +8,7 @@ import type {
   PlatformRouteRevisionRecord,
   ProviderOperation,
 } from '../providers/contracts.ts';
+import type { DynamicSceneConsumerStatus, DynamicSceneDomain } from '../providers/scene-routing.ts';
 
 export class AdminError extends HttpError {}
 
@@ -59,6 +60,49 @@ export interface AdminProbeDiscoveryResult {
   readonly candidates: readonly AdminDiscoveryCandidateItem[];
 }
 
+export interface AdminModelSceneBindingRef {
+  readonly sceneKey: string;
+  readonly label: string;
+  readonly role: 'primary' | 'fallback';
+  readonly priority: number;
+  readonly enabled: boolean;
+}
+
+export type AdminDynamicSceneModelState =
+  | {
+      readonly rawModelId: string;
+      readonly displayLabel: string | null;
+      readonly originSource: PlatformModelOriginSource;
+      readonly userVisible: boolean;
+      readonly inLatestProbe: boolean;
+      readonly status: 'ready';
+    }
+  | {
+      readonly rawModelId: string;
+      readonly displayLabel: string | null;
+      readonly originSource: PlatformModelOriginSource | null;
+      readonly userVisible: boolean;
+      readonly inLatestProbe: boolean;
+      readonly status: 'unavailable';
+      readonly reason: string;
+    };
+
+export interface AdminDynamicSceneView {
+  readonly sceneKey: string;
+  readonly label: string;
+  readonly domain: DynamicSceneDomain;
+  readonly requiredOperation: ProviderOperation;
+  readonly consumerStatus: DynamicSceneConsumerStatus;
+  readonly description: string;
+  readonly enabled: boolean;
+  readonly revision: number;
+  readonly primaryModelId: string | null;
+  readonly fallbackModelIds: readonly string[];
+  readonly modelStates: readonly AdminDynamicSceneModelState[];
+  readonly updatedBy: string | null;
+  readonly updatedAt: string | null;
+}
+
 export interface AdminModelCatalogItem {
   readonly rawModelId: string;
   readonly displayLabel: string | null;
@@ -108,6 +152,7 @@ export interface AdminModelCatalogItem {
     readonly vendor: string;
     readonly updatedAt: string;
   } | null;
+  readonly sceneBindings: readonly AdminModelSceneBindingRef[];
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -220,6 +265,12 @@ export interface UnifiedModelRawSources {
   }[];
   readonly routeRows: readonly (PlatformRouteRecord & { updated_at: Date })[];
   readonly platformDefaults: AdminPlatformDefault[];
+  readonly sceneBindingRows: readonly {
+    scene_key: string;
+    enabled: boolean;
+    priority: number;
+    raw_model_id: string;
+  }[];
 }
 
 export interface AdminRevisionsView {

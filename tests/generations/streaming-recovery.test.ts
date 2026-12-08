@@ -69,7 +69,7 @@ it.each([1, 4])(
         f.actor,
         randomUUID(),
         requested === 1 ? 'onelink:image:image-kling-v3' : f.asyncModelRef,
-        { prompt: 'direct original', async: true, n: requested },
+        { prompt: 'direct original', n: requested },
         'workbench',
       );
       expect(job.recoverable).toBe(false);

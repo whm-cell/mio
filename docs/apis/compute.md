@@ -195,6 +195,8 @@ A 冻结 `ImageRouteConfig`、供应商凭据密文快照及版本，路由快�
 
 同步或异步生成 POST 收到 HTTP 404 时，若完整 JSON 响应不超过 16 KiB，且 `error.code` 为 `model_not_found` 或 `error.message` 明确表示模型不存在，任务进入 `rejected`，`errorCode` 为 `IMAGE_MODEL_NOT_FOUND`。其他提交 404 均进入 `unknown`，`errorCode` 为 `IMAGE_SUBMISSION_UNKNOWN`。同步提交被拒绝或结果未知时，`IMAGE_SYNC_SUBMIT_FAILED` 记录 `jobId`、`driver`、`errorCode`，以及已取得的 `httpStatus` 和已脱敏的上游 `requestId`。
 
+同步或异步图片成功物化时，若请求指定了正数 `W:H` 且解码得到的宽高比相对该目标偏差超过 15%，以 `IMAGE_OUTPUT_ASPECT_RATIO_MISMATCH` 记录 `jobId`、`model`、`requestedAspectRatio`、`requestedSize`（冻结命令省略时为 `null`）、`actualWidth`、`actualHeight`。图片按实际尺寸入库并正常结算任务。
+
 参考图或遮罩的实际字节签名与冻结 MIME 不符时，任务进入 `rejected`，`errorCode` 为 `IMAGE_INPUT_INVALID`。条件读取错误沿用执行器在提交前的现有重试。
 
 停用当前配置会阻止新图片准入。更换 Key 使旧实测失效，已上架且路由就绪的图片型号可继续按启用的新 Key 和本人偏好受理，无需再次发现。已受理任务和已登记输出按 `user_id` 保留。首次执行使用受理快照，既有上游任务按所属账号的当前可解密 Key 有界查询或恢复。

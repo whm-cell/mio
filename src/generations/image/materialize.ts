@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { monotonicMs } from '@mio/foundation/time';
 import { createId } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { createLogger } from '@mio/foundation/logging';
 import { validObjectETag, waitForObjectHead } from '../../assets/contracts.ts';
 import {
   matchesImageSignature,
@@ -26,6 +27,40 @@ import type {
   ImageQueryOutcome,
   SavedImage,
 } from './execution.ts';
+
+const log = createLogger('app', 'generation-executor');
+
+function warnAspectRatioMismatch(
+  row: GenerationExecution,
+  { width: actualWidth, height: actualHeight }: Pick<GeneratedObject, 'width' | 'height'>,
+): void {
+  const { model, aspect_ratio: requestedAspectRatio, size } = row.command.input;
+  if (
+    typeof requestedAspectRatio !== 'string' ||
+    actualWidth === undefined ||
+    actualHeight === undefined
+  )
+    return;
+  const ratio = /^(\d*)(?:\.(\d+))?:(\d*)(?:\.(\d+))?$/.exec(requestedAspectRatio);
+  if (!ratio) return;
+  const [, wholeWidth = '', fractionWidth = '', wholeHeight = '', fractionHeight = ''] = ratio;
+  const precision = Math.max(fractionWidth.length, fractionHeight.length);
+  const requestedWidth = BigInt(wholeWidth + fractionWidth.padEnd(precision, '0'));
+  const requestedHeight = BigInt(wholeHeight + fractionHeight.padEnd(precision, '0'));
+  if (requestedWidth === 0n || requestedHeight === 0n) return;
+  // Cross-multiply with exact integers to include both 15% boundaries in the tolerance.
+  const actual = BigInt(actualWidth) * requestedHeight * 100n;
+  const expected = BigInt(actualHeight) * requestedWidth;
+  if (actual < expected * 85n || actual > expected * 115n)
+    log.warn('IMAGE_OUTPUT_ASPECT_RATIO_MISMATCH', {
+      jobId: row.id,
+      model,
+      requestedAspectRatio,
+      requestedSize: size ?? null,
+      actualWidth,
+      actualHeight,
+    });
+}
 
 async function cleanConfirmedFiles(
   id: string,
@@ -235,6 +270,7 @@ export async function materializeGeneration(
     const key = plan.get(image.index);
     try {
       const output = await materializeImage(objects, files, checkpoint, image, key, decode, signal);
+      if (key) warnAspectRatioMismatch(row, output);
       if (key && output.key !== key) checkpoint.attemptedKeys[image.index]!.pop();
       checkpoint.outputs[image.index] = output;
       verifiedOutputs.push([image.index, output]);
@@ -418,6 +454,7 @@ export async function materializeAsyncGeneration(
             result.sha256,
             signal,
           );
+          warnAspectRatioMismatch(row, result.dimensions);
           return { ...output, ...result.dimensions };
         } catch {
           retry ??= 'IMAGE_STORAGE_UNAVAILABLE';

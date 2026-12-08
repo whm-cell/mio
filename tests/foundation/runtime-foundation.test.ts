@@ -82,6 +82,41 @@ it('limits upstream request IDs and sync failure labels to their diagnostic even
     ]);
 });
 
+it('limits image aspect ratio fields to their diagnostic event and safe values', () => {
+  const lines: string[] = [];
+  const sink = (line: string) => {
+    lines.push(line);
+  };
+  const log = createLogger('app', 'generation-executor', sink);
+  const event = 'IMAGE_OUTPUT_ASPECT_RATIO_MISMATCH';
+  const context = {
+    model: 'gpt-image-2.5-flare',
+    requestedAspectRatio: '16:9',
+    requestedSize: '2K',
+    actualWidth: 1024,
+    actualHeight: 1024,
+  };
+  log.warn(event, context);
+  expect(JSON.parse(lines[0]!)).toMatchObject(context);
+  log.warn('OTHER_EVENT', context);
+  createLogger('app', 'http', sink).warn(event, context);
+  log.warn(event, {
+    model: 'https://private.example/model',
+    requestedAspectRatio: 'private:1',
+    requestedSize: 'token=private',
+    actualWidth: 0,
+    actualHeight: 1.5,
+  });
+  for (const line of lines.slice(1))
+    expect(Object.keys(JSON.parse(line)).sort()).toEqual([
+      'component',
+      'event',
+      'level',
+      'service',
+      'timestamp',
+    ]);
+});
+
 it('whitelists safe integer media diagnostics and closed query outcomes', () => {
   const lines: string[] = [];
   const jobId = createId();

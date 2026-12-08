@@ -181,6 +181,11 @@ export interface LogContext {
   probeMs?: number;
   cosCopyMs?: number;
   totalBytes?: number;
+  model?: string;
+  requestedAspectRatio?: string;
+  requestedSize?: string | null;
+  actualWidth?: number;
+  actualHeight?: number;
 }
 export type LogSink = (line: string, level: LogLevel) => void | Promise<void>;
 
@@ -244,6 +249,30 @@ function safeContext(context: LogContext, event?: string, component?: string): L
       ].includes(errorCode)
     )
       safe.errorCode = errorCode;
+  }
+  if (component === 'generation-executor' && event === 'IMAGE_OUTPUT_ASPECT_RATIO_MISMATCH') {
+    const { model, requestedAspectRatio, requestedSize } = context;
+    if (
+      typeof model === 'string' &&
+      /^[A-Za-z0-9._:@/+~-]{1,256}$/.test(model) &&
+      !model.includes('://')
+    )
+      safe.model = model;
+    if (
+      typeof requestedAspectRatio === 'string' &&
+      requestedAspectRatio.length <= 32 &&
+      /^\d*\.?\d+:\d*\.?\d+$/.test(requestedAspectRatio)
+    )
+      safe.requestedAspectRatio = requestedAspectRatio;
+    if (
+      requestedSize === null ||
+      (typeof requestedSize === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(requestedSize))
+    )
+      safe.requestedSize = requestedSize;
+    for (const key of ['actualWidth', 'actualHeight'] as const) {
+      const value = context[key];
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) safe[key] = value;
+    }
   }
   for (const key of [
     'queryAttempt',

@@ -6,6 +6,7 @@ import { createGenerationAdmission } from '../../src/generations/image/admission
 import { imageOutputKey } from '../../src/generations/image/contracts.ts';
 import { GenerationStore } from '../../src/generations/image/store.ts';
 import { generationFixture } from '../generations/fixture.ts';
+import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
 
 it('migrates existing media tables incrementally and reads historical B jobs without claiming them', async () => {
   const f = await generationFixture();
@@ -369,6 +370,97 @@ it('keeps a later valid output at its original index and never labels partial re
     expect((await f.service.getImage(f.actor, job.jobId)).status).toBe('partial');
     expect(f.transport).toHaveBeenCalledTimes(1);
   } finally {
+    await f.close();
+  }
+});
+
+it('warns on sync and async image ratio mismatches and still stores each image at its decoded dimensions', async () => {
+  const f = await generationFixture('image-kling-v3');
+  const write = vi.spyOn(process.stderr, 'write');
+  try {
+    // All jobs return the fixture's 3:2 image. The two boundary ratios differ by exactly 15%.
+    const silentRatios = ['4:3', '30:23', '3:1.7', 'auto', '0:1', '1:0'];
+    const route = findFixtureRoute('gpt-image-2', 'image.generate');
+    await f.provider.importRoutes([
+      {
+        ...route,
+        paramSpec: { ...route.paramSpec, allowedAspectRatios: ['1:1', ...silentRatios] },
+      },
+    ]);
+    await f.start();
+    const jobs = await Promise.all([
+      f.service.createImage(
+        f.actor,
+        randomUUID(),
+        f.modelRef,
+        { prompt: 'sync fixture', aspect_ratio: '1:1', size: '1024x1024' },
+        'workbench',
+      ),
+      f.service.createImage(
+        f.actor,
+        randomUUID(),
+        f.asyncModelRef,
+        { prompt: 'async fixture', aspect_ratio: '16:9' },
+        'workbench',
+      ),
+      ...[undefined, ...silentRatios].map((aspect_ratio) =>
+        f.service.createImage(
+          f.actor,
+          randomUUID(),
+          f.modelRef,
+          { prompt: 'ratio fixture', ...(aspect_ratio === undefined ? {} : { aspect_ratio }) },
+          'workbench',
+        ),
+      ),
+    ]);
+    const [syncJob, asyncJob] = jobs;
+    await vi.waitFor(
+      async () => {
+        for (const { jobId } of jobs) {
+          const result = await f.service.getImage(f.actor, jobId);
+          expect(result).toMatchObject({ status: 'completed', errorCode: null });
+          expect(result.assetIds).toHaveLength(1);
+        }
+      },
+      { timeout: 6000 },
+    );
+    const { rows } = await f.pool.query('SELECT width, height FROM mio_asset_history');
+    expect(rows).toEqual(jobs.map(() => ({ width: 3, height: 2 })));
+
+    const event = 'IMAGE_OUTPUT_ASPECT_RATIO_MISMATCH';
+    const warnings = write.mock.calls.flatMap(([line]) =>
+      typeof line === 'string' && line.includes(`"event":"${event}"`) ? [JSON.parse(line)] : [],
+    );
+    const fields = {
+      component: 'generation-executor',
+      service: 'app',
+      level: 'warn',
+      event,
+      timestamp: expect.any(String),
+      actualWidth: 3,
+      actualHeight: 2,
+    };
+    expect(warnings).toHaveLength(2);
+    expect(warnings).toEqual(
+      expect.arrayContaining([
+        {
+          ...fields,
+          jobId: syncJob.jobId,
+          model: 'gpt-image-2',
+          requestedAspectRatio: '1:1',
+          requestedSize: '1024x1024',
+        },
+        {
+          ...fields,
+          jobId: asyncJob.jobId,
+          model: 'image-kling-v3',
+          requestedAspectRatio: '16:9',
+          requestedSize: null,
+        },
+      ]),
+    );
+  } finally {
+    write.mockRestore();
     await f.close();
   }
 });

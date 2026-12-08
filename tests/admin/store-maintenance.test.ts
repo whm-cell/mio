@@ -1,10 +1,12 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
+import { readDynamicScenes } from '../../src/admin/dynamic-models.ts';
 import { adminSchemaSQL } from '../../src/admin/schema.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { computeSchemaSQL } from '../../src/compute/schema.ts';
 import { conversationSchemaSQL } from '../../src/conversations/schema.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
+import { DYNAMIC_SCENE_REGISTRY } from '../../src/providers/scene-routing.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
 import { providerSqlFixture } from '../providers/fixtures/provider-sql-fixture.ts';
 
@@ -21,6 +23,96 @@ const savedEnvelope = () => ({
     auth_tag: randomBytes(16),
   },
 });
+
+it('returns a scene revision and model order from one snapshot during publication', async () => {
+  const f = await providerSqlFixture([]);
+  const scene = DYNAMIC_SCENE_REGISTRY[0]!;
+  await f.adminService.importModels(f.principal, {
+    items: [{ rawModelId: 'snapshot-first' }, { rawModelId: 'snapshot-second' }],
+  });
+  const initial = await f.admin.updateDynamicScene(f.account, scene, {
+    expectedRevision: 0,
+    enabled: false,
+    primaryModelId: 'snapshot-first',
+    fallbackModelIds: ['snapshot-second'],
+  });
+
+  let published: Promise<unknown> | undefined;
+  const snapshot = await readDynamicScenes({
+    async query<Row>(text: string, values?: unknown[]) {
+      if (published) {
+        await published;
+        return f.pool.query<Row & Record<string, unknown>>(text, values);
+      }
+      const read = f.pool.query<Row & Record<string, unknown>>(text, values);
+      published = read.then(() =>
+        f.admin.updateDynamicScene(f.account, scene, {
+          expectedRevision: initial.revision,
+          enabled: false,
+          primaryModelId: 'snapshot-second',
+          fallbackModelIds: [],
+        }),
+      );
+      await published;
+      return read;
+    },
+  });
+
+  expect(snapshot).toEqual([initial]);
+  await expect(f.admin.listDynamicScenes()).resolves.toMatchObject([
+    { revision: 2, primaryModelId: 'snapshot-second', fallbackModelIds: [] },
+  ]);
+});
+
+it.each(['candidate import', 'manual creation', 'route publication'] as const)(
+  'skips an existing model when candidate ignore overlaps %s',
+  async (operation) => {
+    const f = await providerSqlFixture([]);
+    const rawModelId = 'ignore-raced-model';
+    const inserted = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const writer = f.peer((sql) => {
+      if (sql.includes('INSERT INTO mio_provider_catalog_models')) {
+        inserted.resolve();
+        return release.promise;
+      }
+    });
+    const reader = f.peer();
+    const writes = {
+      'candidate import': () =>
+        writer.adminService.importModels(f.principal, { items: [{ rawModelId }] }),
+      'manual creation': () => writer.adminService.createModel(f.principal, { rawModelId }),
+      'route publication': () => writer.store.importRoutes([f.route(rawModelId)]),
+    };
+    const write = writes[operation]();
+    let ignore: ReturnType<typeof reader.admin.ignoreDiscoveryModels> | undefined;
+    try {
+      await Promise.race([
+        inserted.promise,
+        write.then(() => {
+          throw new Error('Catalog write returned before reaching the insert');
+        }),
+      ]);
+      ignore = reader.admin.ignoreDiscoveryModels(f.account, [rawModelId], null);
+      await f.waitBlocked(reader.name);
+    } finally {
+      release.resolve();
+      await Promise.allSettled([write, ignore]);
+    }
+
+    await expect(write).resolves.toBeDefined();
+    await expect(ignore).resolves.toEqual({
+      ignored: 0,
+      skippedExisting: 1,
+      skippedExistingIds: [rawModelId],
+    });
+    await expect(
+      f.count('SELECT count(*)::int AS n FROM mio_admin_ignored_models WHERE raw_model_id = $1', [
+        rawModelId,
+      ]),
+    ).resolves.toBe(0);
+  },
+);
 
 it('preserves connected/empty/overlapping probe snapshots, sequences, saved/unsaved keys and audit state', async () => {
   const f = await providerSqlFixture(['existing']);

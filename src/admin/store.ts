@@ -995,6 +995,8 @@ export class AdminStore {
     reason: string | null,
   ): Promise<{ ignored: number; skippedExisting: number; skippedExistingIds: string[] }> {
     return this.transaction(async (client) => {
+      // All catalog insert paths take a write lock, even when the model key does not yet exist.
+      await client.query('LOCK TABLE mio_provider_catalog_models IN SHARE MODE');
       const sortedIds = [...rawModelIds].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
       const existingRes = await client.query<{ raw_model_id: string }>(
         `SELECT raw_model_id FROM mio_provider_catalog_models
@@ -1010,6 +1012,7 @@ export class AdminStore {
           `INSERT INTO mio_admin_ignored_models (provider_type, raw_model_id, reason, ignored_by, ignored_at)
            SELECT 'onelink', id, $2, $3, now()
            FROM unnest($1::text[]) AS id
+           ORDER BY id COLLATE "C"
            ON CONFLICT (provider_type, raw_model_id) DO UPDATE SET
              reason = EXCLUDED.reason,
              ignored_by = EXCLUDED.ignored_by,

@@ -101,7 +101,6 @@ interface SceneBindingRow {
 }
 
 interface SceneModelJoinRow {
-  scene_key: string;
   priority: number;
   raw_model_id: string;
   display_label: string | null;
@@ -112,15 +111,17 @@ interface SceneModelJoinRow {
   route_json: PlatformRouteRecord | null;
 }
 
+type SceneBindingReadRow = SceneBindingRow & (SceneModelJoinRow | { raw_model_id: null });
+
 function buildSceneView(
   scene: DynamicSceneDefinition,
-  binding: SceneBindingRow | undefined,
-  rows: readonly SceneModelJoinRow[],
+  rows: readonly SceneBindingReadRow[],
 ): AdminDynamicSceneView {
-  const sorted = [...rows].sort((a, b) => a.priority - b.priority);
-  const primaryModelId = sorted[0]?.priority === 0 ? sorted[0].raw_model_id : null;
-  const fallbackModelIds = sorted.filter((row) => row.priority > 0).map((row) => row.raw_model_id);
-  const modelStates: AdminDynamicSceneModelState[] = sorted.map((row) => {
+  const binding = rows[0];
+  const models = rows.filter((row) => row.raw_model_id !== null);
+  const primaryModelId = models[0]?.priority === 0 ? models[0].raw_model_id : null;
+  const fallbackModelIds = models.filter((row) => row.priority > 0).map((row) => row.raw_model_id);
+  const modelStates: AdminDynamicSceneModelState[] = models.map((row) => {
     const inLatestProbe = row.in_latest_probe === true;
     if (row.origin_source === null) {
       return {
@@ -194,46 +195,33 @@ export async function readDynamicScenes(
   const sceneOps = Object.fromEntries(
     scenes.map((scene) => [scene.sceneKey, scene.requiredOperation]),
   );
-  const [bindingsRes, modelsRes] = await Promise.all([
-    queryable.query<SceneBindingRow>(
-      `SELECT scene_key, enabled, revision, updated_by, updated_at
-       FROM mio_provider_scene_bindings
-       WHERE provider_type = 'onelink' AND scene_key = ANY($1::text[])`,
-      [sceneKeys],
-    ),
-    queryable.query<SceneModelJoinRow>(
-      `SELECT m.scene_key,
-              m.priority,
-              m.raw_model_id,
-              c.display_label,
-              c.origin_source,
-              c.user_visible,
-              b.in_latest_probe,
-              r.operation AS route_operation,
-              CASE WHEN r.raw_model_id IS NOT NULL THEN to_jsonb(r) ELSE NULL END AS route_json
-       FROM mio_provider_scene_binding_models m
-       LEFT JOIN mio_provider_catalog_models c
-         ON c.provider_type = m.provider_type AND c.raw_model_id = m.raw_model_id COLLATE "C"
-       LEFT JOIN mio_admin_catalog_models b
-         ON b.provider_type = m.provider_type AND b.raw_model_id = m.raw_model_id COLLATE "C"
-       LEFT JOIN mio_provider_model_routes r
-         ON r.provider_type = m.provider_type AND r.raw_model_id = m.raw_model_id COLLATE "C"
-        AND r.operation = ($2::jsonb ->> m.scene_key)
-       WHERE m.provider_type = 'onelink' AND m.scene_key = ANY($1::text[])
-       ORDER BY m.scene_key COLLATE "C", m.priority ASC`,
-      [sceneKeys, JSON.stringify(sceneOps)],
-    ),
-  ]);
-  const bindingMap = new Map(bindingsRes.rows.map((row) => [row.scene_key, row]));
-  const modelsByScene = new Map<string, SceneModelJoinRow[]>();
-  for (const row of modelsRes.rows) {
-    const list = modelsByScene.get(row.scene_key) ?? [];
-    list.push(row);
-    modelsByScene.set(row.scene_key, list);
-  }
-  return scenes.map((scene) =>
-    buildSceneView(scene, bindingMap.get(scene.sceneKey), modelsByScene.get(scene.sceneKey) ?? []),
+  // The revision must describe the same snapshot as the model order shown to the editor.
+  const { rows } = await queryable.query<SceneBindingReadRow>(
+    `SELECT b.scene_key, b.enabled, b.revision, b.updated_by, b.updated_at,
+            m.priority, m.raw_model_id, c.display_label, c.origin_source, c.user_visible,
+            p.in_latest_probe, r.operation AS route_operation,
+            CASE WHEN r.raw_model_id IS NOT NULL THEN to_jsonb(r) END AS route_json
+     FROM mio_provider_scene_bindings b
+     LEFT JOIN mio_provider_scene_binding_models m
+       ON m.scene_key = b.scene_key AND m.provider_type = b.provider_type
+     LEFT JOIN mio_provider_catalog_models c
+       ON c.provider_type = m.provider_type AND c.raw_model_id = m.raw_model_id COLLATE "C"
+     LEFT JOIN mio_admin_catalog_models p
+       ON p.provider_type = m.provider_type AND p.raw_model_id = m.raw_model_id COLLATE "C"
+     LEFT JOIN mio_provider_model_routes r
+       ON r.provider_type = m.provider_type AND r.raw_model_id = m.raw_model_id COLLATE "C"
+      AND r.operation = ($2::jsonb ->> b.scene_key)
+     WHERE b.provider_type = 'onelink' AND b.scene_key = ANY($1::text[])
+     ORDER BY b.scene_key COLLATE "C", m.priority`,
+    [sceneKeys, JSON.stringify(sceneOps)],
   );
+  const rowsByScene = new Map<string, SceneBindingReadRow[]>();
+  for (const row of rows) {
+    const list = rowsByScene.get(row.scene_key) ?? [];
+    list.push(row);
+    rowsByScene.set(row.scene_key, list);
+  }
+  return scenes.map((scene) => buildSceneView(scene, rowsByScene.get(scene.sceneKey) ?? []));
 }
 
 /**

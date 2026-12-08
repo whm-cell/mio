@@ -233,6 +233,57 @@ function catalogContext(state: ProviderCatalogState, videoRuntime: boolean) {
   return { row, models, catalog, routes, preferences, verifications, videoRuntime };
 }
 
+function* routedModelCandidates(context: CatalogContext, category?: Category) {
+  for (const platform of context.catalog.values()) {
+    if (!platform.user_visible) continue;
+    const id = platform.raw_model_id;
+    const declaration = context.routes
+      .get(id)
+      ?.find(
+        (route) =>
+          route.enabled &&
+          isModelDefaultUsage(route.classification) &&
+          (!category || route.classification === category),
+      );
+    if (declaration) yield { platform, personal: context.models.get(id), declaration };
+  }
+}
+
+function modelDisplayName(
+  id: string,
+  personal: ModelRecord | undefined,
+  platform: PlatformCatalogModelRecord | undefined,
+) {
+  return personal?.display_name ?? platform?.display_label ?? id;
+}
+
+function catalogImageCandidate(context: CatalogContext, id: string) {
+  const image = resolveEffectiveImage(context.routes.get(id) ?? [], id);
+  const preference = context.preferences.get(id)?.find((item) => item.usage === 'image');
+  return {
+    image,
+    preference,
+    reason: platformRouteError(image, preference, context.videoRuntime),
+  };
+}
+
+export function runnableImageModelCandidates(state: ProviderCatalogState, videoRuntime: boolean) {
+  const context = catalogContext(state, videoRuntime);
+  const candidates = [];
+  for (const { platform, personal } of routedModelCandidates(context, 'image')) {
+    const modelId = platform.raw_model_id;
+    const { image, reason } = catalogImageCandidate(context, modelId);
+    if (image && reason === null)
+      candidates.push({
+        modelRef: modelReference(platform.model_key),
+        modelId,
+        name: modelDisplayName(modelId, personal, platform),
+        image,
+      });
+  }
+  return candidates;
+}
+
 /** The same snapshot decides the visible default and unbound chat selection. */
 export function resolveModelDefault(
   state: ProviderCatalogState,
@@ -315,15 +366,18 @@ function modelItem(
   const { row, routes, preferences, verifications, videoRuntime } = context;
   const modelRoutes = routes.get(id) ?? [];
   const chat = resolveEffectiveChat(modelRoutes, id);
-  const image = resolveEffectiveImage(modelRoutes, id);
+  const {
+    image,
+    preference: imagePreference,
+    reason: imageRouteReason,
+  } = catalogImageCandidate(context, id);
   const video = resolveEffectiveVideo(modelRoutes, id);
   const pref = preferences.get(id) ?? [];
   const chatPreference = pref.find((item) => item.usage === 'chat');
-  const imagePreference = pref.find((item) => item.usage === 'image');
   const videoPreference = pref.find((item) => item.usage === 'video');
   const providerError = providerReadinessError(row);
   const chatReason = providerError ?? platformRouteError(chat, chatPreference, videoRuntime);
-  const imageReason = providerError ?? platformRouteError(image, imagePreference, videoRuntime);
+  const imageReason = providerError ?? imageRouteReason;
   const videoReason = providerError ?? platformRouteError(video, videoPreference, videoRuntime);
   const modelRef = modelReference(key);
   const displayLabel = platform?.display_label ?? null;
@@ -337,7 +391,7 @@ function modelItem(
     modelRef,
     modelKey: key,
     modelId: id,
-    name: personal?.display_name ?? displayLabel ?? id,
+    name: modelDisplayName(id, personal, platform),
     description:
       personal?.description_override ??
       platform?.description ??
@@ -411,25 +465,16 @@ export function catalogView(
   const context = catalogContext(state, videoRuntime);
   const defaults = categories.map((usage) => resolveModelDefault(state, usage, videoRuntime).view);
   const items = new Map<string, ReturnType<typeof modelItem>>();
-  for (const platform of state.catalog_models) {
-    if (!platform.user_visible) continue;
+  for (const { platform, personal, declaration } of routedModelCandidates(context, category)) {
     const id = platform.raw_model_id;
-    const routes = context.routes.get(id) ?? [];
-    const route = routes.find(
-      (item) =>
-        item.enabled &&
-        isModelDefaultUsage(item.classification) &&
-        (!category || item.classification === category),
-    );
-    if (!route) continue;
     items.set(
       id,
       modelItem(
         context,
         platform,
-        context.models.get(id),
-        route,
-        route.classification,
+        personal,
+        declaration,
+        declaration.classification,
         platform.model_key,
         id,
         defaults,

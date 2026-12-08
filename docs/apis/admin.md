@@ -298,6 +298,8 @@
 
 输入：`{routes,summary?,expectedDeclarationVersions?}` 或单条 `{route,summary?}`；严格复用逻辑路由器 `validateRouteImportPayload` 校验（单批 1 至 500 条，上限 65536 字节），`summary` 可选最多 500 字符。批量形态可提供 `expectedDeclarationVersions`，按原始 `routes` 次序一一对应，每项为所读现有路由的正 32 位整数 `declarationVersion`。
 
+图片路由同时配置尺寸白名单和 `requestDefaults.defaultSize` 时，默认尺寸须在白名单中。未配置 `resolutionSizeMap` 且允许自定义尺寸时，也可使用符合自定义尺寸约束的像素值。
+
 成功：200 `{total,inserted,updated,unchanged,revisions}`。
 
 错误：路由规格或版本前置参数不合法时返回 400 `ROUTE_INVALID`。提供版本前置时，在发布事务内锁定后检查每条当前路由。任一路由不存在或版本不同即返回 409 `ROUTE_REVISION_CONFLICT`，整批回滚，客户端需重新读取路由后预览。使平台默认引用的操作失效的变更，包括清空默认 chat 的显式输出上限，返回 409 `PLATFORM_DEFAULT_IN_USE` 并回滚整批；使已启用垂直业务动态模型引用的操作失效时返回 409 `SCENE_BINDING_IN_USE` 并回滚整批。其余见共同约定。
@@ -338,7 +340,11 @@
 
 成功：200 `{drivers:{chat,image,video,audio},categories,items}`，返回服务端已实现的协议驱动枚举及数据库中按 `sortOrder` 排序的全部动态快捷配置模板（含 `routeTemplate` 与 `uiHints`）。
 
-从旧版升级到包含本迁移的版本后执行 `pnpm admin:migrate --apply` 可清理系统种子聊天模板的历史默认输出预算，并以幂等种子键 `route_templates_video_voice_v1` 补充视频与语音原厂协议初始快捷模板（`ON CONFLICT DO NOTHING`，不覆盖或复活管理员已删除模板）。该聊天迁移仅对 `openai-chat`、`anthropic-messages` 中操作为 `chat`、写入者为 `system-seed` 且值为 4096 的记录去除该字段，并在种子历史记录完成。管理员模板及业务路由使用原有声明。
+图片模板的可视化表单提供分辨率档位 × 比例矩阵或直传白名单、默认尺寸、输出张数上限和参考图张数上限。打开已有模板时保留已存声明。编辑时，从矩阵或直传白名单移除默认尺寸即同步清空该值。输出张数上限接受 1 到 16 的整数。设为 2 张及以上时启用 `allowExplicitN`，设为 1 张时保留原设置，原值缺省时启用。模板摘要展示声明的 `maxN`。OpenAI 路由在参考图上限大于 0 时声明生成和编辑，并填写编辑路径。其他驱动声明生成。异步配置保留查询模板、最大轮询次数和最长等待时间。固定输出格式在 `outputSpec.fixedOutputFormat` 设置，驱动默认值由路由配置保存。
+
+`pnpm admin:migrate --apply` 以 `route_templates_image_resolution_matrix_v2` 更新 `updated_by='system-seed'` 的图片模板。OpenAI 系列系统模板提供 1K、2K、3K、4K 四档与 8 种画幅。仅在旧矩阵迁移键尚未登记时补种 `seedream-5-pro`，使用 `ON CONFLICT DO NOTHING`。已修改的模板按管理员保存的内容保留。已完成相应种子迁移的模板删除后仍保持删除，已发布的业务路由由管理员单独维护。
+
+旧版升级还可清理系统种子聊天模板的历史默认输出预算，并以 `route_templates_video_voice_v1` 补充视频与语音原厂协议模板。聊天迁移仅清理 `openai-chat` 和 `anthropic-messages` 中操作为 `chat`、写入者为 `system-seed` 且值为 4096 的字段，并将结果写入种子历史。
 
 错误：见共同约定。
 

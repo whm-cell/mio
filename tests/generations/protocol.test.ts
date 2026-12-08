@@ -1113,14 +1113,16 @@ describe('Routed vendor image protocols', () => {
       paramSpec: {
         ...SEEDREAM_ROUTE.paramSpec,
         requiresAsync: true,
+        allowedSizes: ['2K'],
         async: { operations: ['generate'], maxQueries: 8, maxAgeSeconds: 600 },
       },
       requestDefaults: { ...SEEDREAM_ROUTE.requestDefaults, defaultSize: '2K' },
     };
     const request = { model: 'doubao-seedream-4.0', prompt: 'asynchronous image', async: true };
     const frozen = { ...request, size: '2K' };
+    expect(validateImageRouteConfig(route)).toBe(true);
     expect(validateImageInputByRoute(request, route)).toBe(true);
-    expect(validateImageInputByRoute(frozen, route)).toBe(false);
+    expect(validateImageInputByRoute(frozen, route)).toBe(true);
     const upstreamTaskId = 'original-task';
     const submitted = { state: 'submitted', upstreamTaskId } as const;
     const processing = { state: 'processing', upstreamTaskId } as const;
@@ -2364,4 +2366,165 @@ it('uses one vetted dispatcher for separate downloads and closes it with the dow
     await downloader.close();
   }
   expect(f.agent.closed).toBe(true);
+});
+
+it('resolves resolutionSizeMap tiers to wire pixels for OpenAI/Volcengine and lowercases Kling resolution', async () => {
+  const gptMatrixRoute: ImageRouteConfig = {
+    ...GPT_ROUTE,
+    paramSpec: {
+      ...GPT_ROUTE.paramSpec,
+      allowedSizes: ['1K', '2K', '4K', 'auto'],
+      allowedAspectRatios: ['1:1', '16:9', '9:16'],
+      resolutionSizeMap: {
+        '1K': { '1:1': '1024x1024', '16:9': '1408x800' },
+        '2K': { '1:1': '2048x2048', '16:9': '2560x1440' },
+        '4K': { '9:16': '2160x3840' },
+      },
+      allowCustomDimensions: true,
+    },
+    requestDefaults: { defaultSize: '2K', responseFormat: 'b64_json' },
+  };
+  expect(validateImageRouteConfig(gptMatrixRoute)).toBe(true);
+  expect(
+    validateImageInputByRoute(
+      { model: 'gpt-image-2', prompt: 'hi', size: '2K', aspect_ratio: '16:9' },
+      gptMatrixRoute,
+    ),
+  ).toBe(true);
+  // OpenAI fail-fast: bare tier without aspect_ratio is rejected
+  expect(
+    validateImageInputByRoute({ model: 'gpt-image-2', prompt: 'hi', size: '2K' }, gptMatrixRoute),
+  ).toBe(false);
+  // Unmapped pair (4K only has 9:16) is rejected
+  expect(
+    validateImageInputByRoute(
+      { model: 'gpt-image-2', prompt: 'hi', size: '4K', aspect_ratio: '16:9' },
+      gptMatrixRoute,
+    ),
+  ).toBe(false);
+  // Conflicting custom pixel + aspect_ratio is rejected
+  expect(
+    validateImageInputByRoute(
+      { model: 'gpt-image-2', prompt: 'hi', size: '2048x2048', aspect_ratio: '16:9' },
+      gptMatrixRoute,
+    ),
+  ).toBe(false);
+  // Direct custom pixel without aspect_ratio still allowed
+  expect(
+    validateImageInputByRoute(
+      { model: 'gpt-image-2', prompt: 'hi', size: '2048x2048' },
+      gptMatrixRoute,
+    ),
+  ).toBe(true);
+
+  const openaiBodies: { url: string; body: unknown }[] = [];
+  const openaiTransport = vi.fn<typeof fetch>().mockImplementation(async (url, init) => {
+    openaiBodies.push({
+      url: String(url),
+      body:
+        init?.body instanceof FormData
+          ? Object.fromEntries(
+              [...init.body.entries()].map(([k, v]) => [k, typeof v === 'string' ? v : '<blob>']),
+            )
+          : JSON.parse(String(init?.body)),
+    });
+    return Response.json({ data: [{ b64_json: Buffer.from('img').toString('base64') }] });
+  });
+  const genOutcome = await createRoutedImageProtocol(
+    gptMatrixRoute,
+    'generate',
+    openaiTransport,
+  ).submit({ model: 'gpt-image-2', prompt: 'poster', size: '2K', aspect_ratio: '16:9' }, key);
+  expect(genOutcome.state).toBe('returned');
+  expect(openaiBodies[0]!.body).toEqual({
+    model: 'gpt-image-2',
+    prompt: 'poster',
+    size: '2560x1440',
+  });
+
+  const ref = {
+    assetId: '00000000-0000-4000-8000-000000000001',
+    key: 'mio/raw/00000000-0000-4000-8000-000000000001/00000000-0000-4000-8000-000000000002',
+    sizeBytes: 4,
+    etag: 'etag',
+    contentType: 'image/png' as const,
+  };
+  const editOutcome = await createRoutedImageProtocol(
+    gptMatrixRoute,
+    'edit',
+    openaiTransport,
+    async () => Uint8Array.from([0x89, 0x50, 0x4e, 0x47]),
+  ).submit(
+    {
+      model: 'gpt-image-2',
+      prompt: 'edit portrait',
+      operation: 'edit',
+      images: [ref],
+      size: '4K',
+      aspect_ratio: '9:16',
+    },
+    key,
+  );
+  expect(editOutcome.state).toBe('returned');
+  expect(openaiBodies[1]!.body).toMatchObject({
+    model: 'gpt-image-2',
+    prompt: 'edit portrait',
+    size: '2160x3840',
+  });
+  expect(openaiBodies[1]!.body).not.toHaveProperty('aspect_ratio');
+
+  // Volcengine resolves 1.5K + 16:9 -> 2048x1152, and still allows bare '2K'
+  const seedreamMatrixRoute: ImageRouteConfig = {
+    ...SEEDREAM_ROUTE,
+    paramSpec: {
+      ...SEEDREAM_ROUTE.paramSpec,
+      allowedSizes: ['1.5K', '2K'],
+      allowedAspectRatios: ['16:9'],
+      resolutionSizeMap: {
+        '1.5K': { '16:9': '2048x1152' },
+        '2K': { '16:9': '2816x1584' },
+      },
+    },
+    requestDefaults: { ...SEEDREAM_ROUTE.requestDefaults, defaultSize: '2K' },
+  };
+  expect(validateImageRouteConfig(seedreamMatrixRoute)).toBe(true);
+  expect(
+    validateImageInputByRoute(
+      { model: 'doubao-seedream-5-0-pro-260628', prompt: 'bare', size: '2K' },
+      seedreamMatrixRoute,
+    ),
+  ).toBe(true);
+  const volcBodies: Record<string, unknown>[] = [];
+  const volcTransport = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+    volcBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+    return Response.json({ data: [{ b64_json: Buffer.from('img').toString('base64') }] });
+  });
+  await createRoutedImageProtocol(seedreamMatrixRoute, 'generate', volcTransport).submit(
+    { model: 'doubao-seedream-5-0-pro-260628', prompt: 'wide', size: '1.5K', aspect_ratio: '16:9' },
+    key,
+  );
+  expect(volcBodies[0]).toMatchObject({ size: '2048x1152' });
+  expect(volcBodies[0]).not.toHaveProperty('aspect_ratio');
+
+  // Kling sends lowercase resolution ('2k') on wire
+  const klingResRoute: ImageRouteConfig = {
+    ...KLING_MINIMAL_ROUTE,
+    paramSpec: {
+      ...KLING_MINIMAL_ROUTE.paramSpec,
+      allowedSizes: ['1K', '2K'],
+      allowedAspectRatios: ['16:9'],
+    },
+  };
+  let klingPayload: Record<string, unknown> | null = null;
+  const klingTransport = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+    klingPayload = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    return Response.json({ code: 0, data: { task_id: 'kling-res-1' } });
+  });
+  const klingSubmitted = await createRoutedKlingImageProtocol(klingResRoute, klingTransport).submit(
+    { model: 'image-kling-v3', prompt: 'hi', async: true, size: '2K', aspect_ratio: '16:9' },
+    key,
+    AbortSignal.timeout(1000),
+  );
+  expect(klingSubmitted.state).toBe('submitted');
+  expect(klingPayload).toMatchObject({ resolution: '2k', aspect_ratio: '16:9' });
 });

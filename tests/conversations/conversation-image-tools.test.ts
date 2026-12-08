@@ -2024,16 +2024,13 @@ export function apply(ctx: Context) {
 
   it('enforces cross-owner isolation, invalid UUID rejection, forbidden arg sanitization, and prompt-injection denial', async () => {
     const ownerAssetId = await uploadOwnerPngMask(0);
-    const geometry = { left: 16, top: 0, right: 0, bottom: 0 };
-    const upstreamBeforeOutpaint = imageUpstreamRequests.length;
+    const upstreamBeforeEdit = imageUpstreamRequests.length;
     const ownerAdmission = await call('/api/v1/compute/images', 'POST', {
       requestId: randomUUID(),
       modelRef: 'onelink:image:gpt-image-2',
       parameters: {
-        prompt: 'expand the owner fixture',
-        operation: 'outpaint',
-        imageAssetId: ownerAssetId,
-        geometry,
+        prompt: 'edit the owner fixture',
+        imageAssetIds: [ownerAssetId],
       },
     });
     expect(ownerAdmission.status, await ownerAdmission.clone().text()).toBe(202);
@@ -2041,13 +2038,12 @@ export function apply(ctx: Context) {
     const foreignJob = await waitImageJobCompleted(jobId, 0);
     expect(foreignJob.assetIds).toHaveLength(1);
     const foreignAssetId = foreignJob.assetIds[0]!;
-    const outpaintRequests = imageUpstreamRequests.slice(upstreamBeforeOutpaint);
-    expect(outpaintRequests).toHaveLength(1);
-    expect(outpaintRequests[0]).toMatchObject({
+    const editRequests = imageUpstreamRequests.slice(upstreamBeforeEdit);
+    expect(editRequests).toHaveLength(1);
+    expect(editRequests[0]).toMatchObject({
       path: '/v1/images/edits',
       multipart: { images: [{ field: 'image' }] },
     });
-    expect(JSON.parse(outpaintRequests[0]!.multipart!.fields.geometry!)).toEqual(geometry);
 
     const owner1Conv = await createConversation(1);
     const jobsBefore = Number(

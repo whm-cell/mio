@@ -65,6 +65,27 @@ export interface ImageInput {
   user?: string;
 }
 
+export const WORKBENCH_IMAGE_PARAMETER_KEYS = [
+  'prompt',
+  'aspect_ratio',
+  'size',
+  'n',
+  'imageAssetIds',
+] as const;
+
+export function projectWorkbenchImageParameters(
+  input: ImageInput,
+  imageAssetIds: readonly string[],
+): Pick<ImageRequestParameters, (typeof WORKBENCH_IMAGE_PARAMETER_KEYS)[number]> {
+  return {
+    prompt: input.prompt,
+    n: input.n ?? 1,
+    ...(input.aspect_ratio !== undefined ? { aspect_ratio: input.aspect_ratio } : {}),
+    ...(input.size !== undefined ? { size: input.size } : {}),
+    ...(imageAssetIds.length > 0 ? { imageAssetIds: [...imageAssetIds] } : {}),
+  };
+}
+
 export const IMAGE_DRIVERS = [
   'openai-images',
   'volcengine-ark-images',
@@ -94,12 +115,15 @@ export interface ImageRouteAsyncSpec {
   readonly maxAgeSeconds: number;
 }
 
+export type ImageResolutionSizeMap = Readonly<Record<string, Readonly<Record<string, string>>>>;
+
 export interface ImageRouteParamSpec {
   readonly supportedOperations: readonly ImageOperation[];
   readonly requiresAsync: boolean;
   readonly maxN: number;
   readonly allowExplicitN?: boolean;
   readonly allowedSizes: readonly string[] | null;
+  readonly resolutionSizeMap?: ImageResolutionSizeMap | null;
   readonly allowCustomDimensions: boolean;
   readonly maxReferenceImages: number;
   readonly allowGenerateReferences: boolean;
@@ -170,6 +194,7 @@ const paramSpecFields = new Set([
   'maxN',
   'allowExplicitN',
   'allowedSizes',
+  'resolutionSizeMap',
   'allowCustomDimensions',
   'maxReferenceImages',
   'allowGenerateReferences',
@@ -288,6 +313,55 @@ function validAsyncSpec(
   );
 }
 
+function validResolutionPixelDimensions(size: unknown): size is string {
+  if (typeof size !== 'string') return false;
+  const match = /^([1-9]\d{1,4})x([1-9]\d{1,4})$/.exec(size);
+  if (!match) return false;
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  return width >= 64 && width <= 16_384 && height >= 64 && height <= 16_384;
+}
+
+function validTokenKey(value: string, maxLength = 32): boolean {
+  return (
+    value.length >= 1 &&
+    value.length <= maxLength &&
+    value === value.trim() &&
+    !/[\x00-\x1f\x7f]/.test(value)
+  );
+}
+
+function validResolutionSizeMap(
+  value: unknown,
+  driver: ImageDriver,
+  allowedSizes: readonly string[] | null,
+  allowedAspectRatios: readonly string[],
+): value is ImageResolutionSizeMap {
+  if (driver !== 'openai-images' && driver !== 'volcengine-ark-images') return false;
+  if (!isRecord(value) || allowedSizes === null) return false;
+  const tiers = Object.keys(value);
+  if (tiers.length < 1 || tiers.length > 16) return false;
+  const allRatios = new Set<string>();
+  for (const tier of tiers) {
+    if (!validTokenKey(tier) || tier === 'auto') return false;
+    const ratiosObj = value[tier];
+    if (!isRecord(ratiosObj)) return false;
+    const ratios = Object.keys(ratiosObj);
+    if (ratios.length < 1 || ratios.length > 16) return false;
+    for (const ratio of ratios) {
+      if (!validTokenKey(ratio) || !validResolutionPixelDimensions(ratiosObj[ratio])) return false;
+      allRatios.add(ratio);
+    }
+  }
+  const tierSet = new Set(tiers);
+  if (!tiers.every((tier) => allowedSizes.includes(tier))) return false;
+  if (!allowedSizes.every((size) => tierSet.has(size) || size === 'auto')) return false;
+  return (
+    allowedAspectRatios.length === allRatios.size &&
+    allowedAspectRatios.every((ratio) => allRatios.has(ratio))
+  );
+}
+
 function validParamSpec(
   value: unknown,
   driver: ImageDriver,
@@ -334,6 +408,17 @@ function validParamSpec(
     !isValidImageRoutePath(editPath, driver, false)
   )
     return false;
+  if (
+    value.resolutionSizeMap !== undefined &&
+    value.resolutionSizeMap !== null &&
+    !validResolutionSizeMap(
+      value.resolutionSizeMap,
+      driver,
+      value.allowedSizes as readonly string[] | null,
+      value.allowedAspectRatios as readonly string[],
+    )
+  )
+    return false;
   if (value.async !== null && !validAsyncSpec(value.async, ops)) return false;
   if (value.requiresAsync && (value.async === null || typeof queryPathTemplate !== 'string'))
     return false;
@@ -373,6 +458,17 @@ function validDriverRequestDefaults(
   paramSpec: ImageRouteParamSpec,
   requestDefaults: ImageRouteRequestDefaults,
 ): boolean {
+  if (
+    typeof requestDefaults.defaultSize === 'string' &&
+    paramSpec.allowedSizes !== null &&
+    !paramSpec.allowedSizes.includes(requestDefaults.defaultSize) &&
+    !(
+      !paramSpec.resolutionSizeMap &&
+      paramSpec.allowCustomDimensions &&
+      validCustomImageDimensions(requestDefaults.defaultSize)
+    )
+  )
+    return false;
   const format = requestDefaults.referenceFormat ?? null;
   if (driver !== 'kling-images') return format === null;
   if (paramSpec.maxReferenceImages > 0 && format === null) return false;
@@ -549,11 +645,13 @@ export function validateImageInputByRoute(input: ImageInput, route: ImageRouteCo
       input.n > spec.maxN)
   )
     return false;
+  const resolutionMap = spec.resolutionSizeMap ?? null;
   if (input.size !== undefined) {
     if (typeof input.size !== 'string') return false;
     const inEnum = spec.allowedSizes !== null && spec.allowedSizes.includes(input.size);
     const inCustom = spec.allowCustomDimensions && validCustomImageDimensions(input.size);
     if (!inEnum && !inCustom) return false;
+    if (resolutionMap && !inEnum && inCustom && input.aspect_ratio !== undefined) return false;
   }
   if (
     input.aspect_ratio !== undefined &&
@@ -561,6 +659,17 @@ export function validateImageInputByRoute(input: ImageInput, route: ImageRouteCo
       !spec.allowedAspectRatios.includes(input.aspect_ratio))
   )
     return false;
+  if (resolutionMap) {
+    if (input.size !== undefined && Object.hasOwn(resolutionMap, input.size)) {
+      if (input.aspect_ratio !== undefined) {
+        if (!Object.hasOwn(resolutionMap[input.size]!, input.aspect_ratio)) return false;
+      } else if (route.driver !== 'volcengine-ark-images') {
+        return false;
+      }
+    } else if (input.size === undefined && input.aspect_ratio !== undefined) {
+      return false;
+    }
+  }
   if (input.quality !== undefined && !spec.allowedQualities.includes(input.quality)) return false;
   if (input.background !== undefined && !spec.allowedBackgrounds.includes(input.background))
     return false;
@@ -596,6 +705,27 @@ export function canonicalImageValue(value: unknown): unknown {
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([key, item]) => [key, canonicalImageValue(item)]),
   );
+}
+
+export interface ResolvedImageWireSize {
+  readonly size: string | undefined;
+  readonly sendAspectRatio: boolean;
+}
+
+export function resolveImageWireSize(
+  route: ImageRouteConfig,
+  input: Pick<ImageInput, 'size' | 'aspect_ratio'>,
+): ResolvedImageWireSize {
+  const map = route.paramSpec.resolutionSizeMap;
+  if (map && input.size !== undefined && input.aspect_ratio !== undefined) {
+    const tier = Object.hasOwn(map, input.size) ? map[input.size] : undefined;
+    const pixel =
+      tier && Object.hasOwn(tier, input.aspect_ratio) ? tier[input.aspect_ratio] : undefined;
+    if (pixel !== undefined) {
+      return { size: pixel, sendAspectRatio: false };
+    }
+  }
+  return { size: input.size, sendAspectRatio: input.aspect_ratio !== undefined };
 }
 
 export function canonicalImageRouteConfig(route: ImageRouteConfig): ImageRouteConfig {

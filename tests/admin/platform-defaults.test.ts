@@ -64,6 +64,127 @@ it.each(['openai-chat', 'anthropic-messages'])(
   },
 );
 
+it.each(['before-v1', 'existing-pro-after-v1', 'deleted-pro-after-v1'] as const)(
+  'upgrades only system image seed templates and preserves admin changes in %s',
+  async (scenario) => {
+    const f = await providerSqlFixture(['image-matrix-migration']);
+    const key = 'route_templates_image_resolution_matrix_v2';
+    const legacyKey = 'route_templates_image_resolution_matrix_v1';
+    const legacyOpenai = {
+      operation: 'image.generate',
+      vendor: 'openai',
+      driver: 'openai-images',
+      submitPath: '/v1/images/generations',
+      paramSpec: { allowedSizes: ['1024x1024'], allowedAspectRatios: [] },
+    };
+    const customSeedream = {
+      operation: 'image.generate',
+      vendor: 'volcengine',
+      driver: 'volcengine-ark-images',
+      submitPath: '/volc/api/v3/images/generations',
+      paramSpec: { allowedSizes: ['2K'], allowedAspectRatios: [] },
+    };
+
+    await f.pool.query(
+      `UPDATE mio_admin_route_templates
+       SET label = '旧 OpenAI 模板', route_template = $1::jsonb, updated_by = 'system-seed'
+     WHERE template_key = 'openai-images'`,
+      [JSON.stringify(legacyOpenai)],
+    );
+    await f.pool.query(
+      `UPDATE mio_admin_route_templates
+       SET label = '管理员自定义 Seedream', route_template = $1::jsonb, updated_by = 'fixture-admin'
+     WHERE template_key = 'seedream-5'`,
+      [JSON.stringify(customSeedream)],
+    );
+    await f.pool.query(`DELETE FROM mio_admin_route_templates WHERE template_key = 'kling-omni'`);
+    await f.pool.query('DELETE FROM mio_admin_seed_history WHERE seed_key IN ($1, $2)', [
+      key,
+      legacyKey,
+    ]);
+    if (scenario !== 'before-v1')
+      await f.pool.query('INSERT INTO mio_admin_seed_history(seed_key) VALUES ($1)', [legacyKey]);
+    const proBefore = (
+      await f.pool.query<{ id: string }>(
+        `UPDATE mio_admin_route_templates
+       SET route_template=jsonb_set(route_template, '{paramSpec,allowedOutputFormats}', '["jpeg","png"]')
+       WHERE template_key='seedream-5-pro' RETURNING id`,
+      )
+    ).rows[0];
+    if (scenario !== 'existing-pro-after-v1')
+      await f.pool.query(
+        "DELETE FROM mio_admin_route_templates WHERE template_key='seedream-5-pro'",
+      );
+
+    const route = findFixtureRoute('gpt-image-2', 'image.generate');
+    await f.store.importRoutes([route]);
+    const publishedRoutes = async () =>
+      (await f.pool.query('SELECT * FROM mio_provider_model_routes ORDER BY raw_model_id')).rows;
+    const previousRoutes = await publishedRoutes();
+    await f.pool.query(adminSchemaSQL);
+    expect(await publishedRoutes()).toEqual(previousRoutes);
+
+    const loadImageTemplates = async () =>
+      new Map(
+        (
+          await f.pool.query<{
+            id: string;
+            template_key: string;
+            label: string;
+            updated_by: string;
+            route_template: Record<string, unknown>;
+          }>(
+            `SELECT id, template_key, label, updated_by, route_template
+             FROM mio_admin_route_templates
+            WHERE operation = 'image.generate'`,
+          )
+        ).rows.map((row) => [row.template_key, row]),
+      );
+
+    const afterFirst = await loadImageTemplates();
+    const upgradedOpenai = afterFirst.get('openai-images');
+    expect(upgradedOpenai?.updated_by).toBe('system-seed');
+    expect(
+      (upgradedOpenai?.route_template.paramSpec as { resolutionSizeMap?: Record<string, unknown> })
+        .resolutionSizeMap,
+    ).toHaveProperty('4K');
+    expect(
+      (upgradedOpenai?.route_template.paramSpec as { allowedSizes?: string[] }).allowedSizes,
+    ).toEqual(['1K', '2K', '3K', '4K']);
+
+    const preservedSeedream = afterFirst.get('seedream-5');
+    expect(preservedSeedream?.label).toBe('管理员自定义 Seedream');
+    expect(preservedSeedream?.updated_by).toBe('fixture-admin');
+    expect(preservedSeedream?.route_template).toEqual(customSeedream);
+
+    const pro = afterFirst.get('seedream-5-pro');
+    if (scenario === 'deleted-pro-after-v1') {
+      expect(pro).toBeUndefined();
+    } else {
+      expect(pro).toMatchObject({
+        updated_by: 'system-seed',
+        route_template: {
+          paramSpec: { allowedSizes: ['1K', '1.5K', '2K'], allowedOutputFormats: [] },
+        },
+      });
+      if (scenario === 'existing-pro-after-v1') expect(pro?.id).toBe(proBefore?.id);
+    }
+    expect(afterFirst.has('kling-omni')).toBe(false);
+
+    // Deleting seedream-5-pro after migration and re-running schema SQL must NOT resurrect it
+    await f.pool.query(
+      `DELETE FROM mio_admin_route_templates WHERE template_key = 'seedream-5-pro'`,
+    );
+    await f.pool.query(adminSchemaSQL);
+    const afterSecond = await loadImageTemplates();
+    expect(afterSecond.has('seedream-5-pro')).toBe(false);
+    expect(
+      (await f.pool.query('SELECT seed_key FROM mio_admin_seed_history WHERE seed_key = $1', [key]))
+        .rows,
+    ).toEqual([{ seed_key: key }]);
+  },
+);
+
 it('keeps the ordinary fallback, rejects missing explicit default budgets and protects an existing default', async () => {
   const id = 'explicit-chat-budget';
   const f = await providerSqlFixture([id]);

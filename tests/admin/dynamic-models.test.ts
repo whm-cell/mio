@@ -180,7 +180,7 @@ it('seeds valid video and voice protocol templates once and never resurrects del
   const data = (await res.json()) as {
     items: { id: string; templateKey: string; routeTemplate: Record<string, unknown> }[];
   };
-  expect(data.items).toHaveLength(17);
+  expect(data.items).toHaveLength(18);
   const newModalityTemplates = data.items.filter(
     (item) =>
       item.routeTemplate.operation === 'video.generate' ||

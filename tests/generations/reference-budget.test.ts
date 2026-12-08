@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { expect, it, vi } from 'vitest';
 import { createGenerationAdmission } from '../../src/generations/image/admission.ts';
 import { createGenerationHandler } from '../../src/generations/image/http.ts';
+import { listenLoopback } from '../support/http-server.ts';
 import {
   IMAGE_MAX_REFERENCE_BYTES,
   IMAGE_MAX_TOTAL_REFERENCE_BYTES,
@@ -32,15 +33,10 @@ async function declaredSources(f: Fixture, sizes: number[]) {
 }
 
 it.each(['single image', 'mask', 'total references', 'repeated mask'] as const)(
-  'rejects excessive %s through HTTP and tool admission before creating a job',
+  'rejects excessive %s before creating a job',
   async (kind) => {
     const f = await generationFixture();
     const service = await f.start();
-    const handler = createGenerationHandler(service, async () => f.actor, ['https://fixture']);
-    const server = createServer((request, response) => void handler(request, response));
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const address = server.address();
-    if (!address || typeof address === 'string') throw new Error('missing address');
     const create = vi.spyOn(f.store, 'imageCreate');
     try {
       const sizes =
@@ -52,23 +48,39 @@ it.each(['single image', 'mask', 'total references', 'repeated mask'] as const)(
               ? [16 * MiB, 16 * MiB, 1]
               : [16 * MiB, 1];
       const sources = await declaredSources(f, sizes);
+      const imageAssetIds = sources.map((source) => source.assetId);
+      if (kind === 'single image' || kind === 'total references') {
+        const origin = 'https://fixture';
+        const handler = createGenerationHandler(service, async () => f.actor, [origin]);
+        const server = createServer((request, response) => void handler(request, response));
+        try {
+          const { port } = await listenLoopback(server);
+          const response = await fetch(`http://127.0.0.1:${port}/api/v1/compute/images`, {
+            method: 'POST',
+            headers: { origin, 'content-type': 'application/json' },
+            body: JSON.stringify({
+              requestId: randomUUID(),
+              modelRef: f.modelRef,
+              parameters: { prompt: 'bounded original references', imageAssetIds },
+            }),
+          });
+          expect(response.status).toBe(413);
+          expect(await response.json()).toMatchObject({ error: { code: 'IMAGE_REFERENCE_LIMIT' } });
+        } finally {
+          server.closeAllConnections();
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+      }
       const parameters: ImageRequestParameters = {
         prompt: 'bounded original references',
         operation: 'edit',
         ...(kind === 'mask'
           ? { imageAssetId: sources[0]!.assetId, maskAssetId: sources[1]!.assetId }
           : {
-              imageAssetIds: sources.map((source) => source.assetId),
+              imageAssetIds,
               ...(kind === 'repeated mask' ? { maskAssetId: sources[0]!.assetId } : {}),
             }),
       };
-      const response = await fetch(`http://127.0.0.1:${address.port}/api/v1/compute/images`, {
-        method: 'POST',
-        headers: { origin: 'https://fixture', 'content-type': 'application/json' },
-        body: JSON.stringify({ requestId: randomUUID(), modelRef: f.modelRef, parameters }),
-      });
-      expect(response.status).toBe(413);
-      expect(await response.json()).toMatchObject({ error: { code: 'IMAGE_REFERENCE_LIMIT' } });
       await expect(
         service.createImage(f.actor, randomUUID(), f.modelRef, parameters, {
           signal: new AbortController().signal,
@@ -81,8 +93,6 @@ it.each(['single image', 'mask', 'total references', 'repeated mask'] as const)(
       expect(f.asyncTransport.submit).not.toHaveBeenCalled();
     } finally {
       create.mockRestore();
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
       await f.close();
     }
   },

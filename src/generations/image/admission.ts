@@ -5,12 +5,14 @@ import { epochMs } from '@mio/foundation/time';
 import {
   IMAGE_GEOMETRY_EDGES,
   IMAGE_MAX_MESSAGE_BYTES,
+  WORKBENCH_IMAGE_PARAMETER_KEYS,
   imagePromptWithinBudget,
   canonicalImageRouteConfig,
   canonicalImageValue,
   isImageDriver,
   isValidImageAssetObjectKey,
   imageReferencesWithinBudget,
+  resolveImageWireSize,
   validImageGeometry,
   validateImageInputByRoute,
   validateImageRouteConfig,
@@ -50,11 +52,18 @@ const parameterKinds = {
   user: 'string',
 } as const satisfies Record<keyof ImageRequestParameters, string>;
 
+const workbenchParameterKeys = new Set<string>(WORKBENCH_IMAGE_PARAMETER_KEYS);
+
 function inputError(): never {
   throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'IMAGE_INPUT_INVALID');
 }
 
-function validateRequest(requestId: string, modelRef: string, parameters: ImageRequestParameters) {
+function validateRequest(
+  requestId: string,
+  modelRef: string,
+  parameters: ImageRequestParameters,
+  workbench: boolean,
+) {
   if (
     !isUuidV4(requestId) ||
     typeof modelRef !== 'string' ||
@@ -68,6 +77,7 @@ function validateRequest(requestId: string, modelRef: string, parameters: ImageR
   let replayOnly = false;
   for (const [key, value] of Object.entries(parameters)) {
     if (!Object.hasOwn(parameterKinds, key)) inputError();
+    if (workbench && !workbenchParameterKeys.has(key)) replayOnly = true;
     if (value === undefined) continue;
     // Prior releases could save these null values in the request hash.
     if (
@@ -143,13 +153,17 @@ function toolParameters(
   };
 }
 
-function references(parameters: ImageRequestParameters) {
+function references(parameters: ImageRequestParameters, workbench = false) {
   // Bare references leave the operation open until the route is known.
   let operation = parameters.operation ?? undefined;
   if (operation === undefined) {
     if (parameters.geometry !== undefined) operation = 'outpaint';
     else if (parameters.maskAssetId !== undefined) operation = 'edit';
-    else if (parameters.imageAssetId === undefined && parameters.imageAssetIds === undefined)
+    else if (
+      parameters.imageAssetId === undefined &&
+      (parameters.imageAssetIds === undefined ||
+        (workbench && parameters.imageAssetIds.length === 0))
+    )
       operation = 'generate';
   }
   if (
@@ -285,10 +299,16 @@ export function createGenerationAdmission(
     tool?: { signal: AbortSignal },
     source?: ImageBusinessHistory | 'workbench',
   ) => {
-    const history = source === 'workbench' ? undefined : source;
-    const replayOnly = validateRequest(requestId, modelRef, intent);
+    const workbench = source === 'workbench';
+    const history = workbench ? undefined : source;
+    const replayOnly = validateRequest(requestId, modelRef, intent, workbench);
     tool?.signal.throwIfAborted();
-    if (replayOnly && references(intent).ids.some((id) => !isUuidV4(id))) inputError();
+    if (
+      replayOnly &&
+      (intent.operation === null || intent.imageAssetIds === null) &&
+      references(intent).ids.some((id) => !isUuidV4(id))
+    )
+      inputError();
     const hashParameters = (parameters: ImageRequestParameters) =>
       history === undefined
         ? requestHash(modelRef, parameters)
@@ -329,17 +349,22 @@ export function createGenerationAdmission(
       const providers = provider();
       if (!providers)
         throw new GenerationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
-      const httpReferences = tool ? undefined : references(intent);
+      const httpReferences = tool ? undefined : references(intent, workbench);
       tool?.signal.throwIfAborted();
       const snapshot = await providers.snapshotImage(actor, modelRef);
       tool?.signal.throwIfAborted();
+      const { requiresAsync, paramSpec } = snapshot.route;
+      const omitSingleN = workbench && paramSpec.allowExplicitN === false;
+      if (omitSingleN && intent.n !== undefined && intent.n !== 1) inputError();
       const parameters = tool
         ? toolParameters(intent, {
-            requiresAsync: snapshot.route.requiresAsync,
-            supportsEdit: snapshot.route.paramSpec.supportedOperations.includes('edit'),
-            allowGenerateReferences: snapshot.route.paramSpec.allowGenerateReferences,
+            requiresAsync,
+            supportsEdit: paramSpec.supportedOperations.includes('edit'),
+            allowGenerateReferences: paramSpec.allowGenerateReferences,
           })
-        : intent;
+        : workbench && requiresAsync
+          ? { ...intent, async: true }
+          : intent;
       const { operation: requested, ids } = httpReferences ?? references(parameters);
       const { operation, route } = capability(
         snapshot,
@@ -347,13 +372,6 @@ export function createGenerationAdmission(
         requested ?? (tool || history ? 'edit' : undefined),
         ids.length,
       );
-      // Apply the multipart restriction to new admissions. Frozen jobs retain their wire behavior.
-      if (
-        route.driver === 'openai-images' &&
-        operation !== 'generate' &&
-        parameters.aspect_ratio !== undefined
-      )
-        inputError();
       if (ids.some((id) => !isUuidV4(id))) inputError();
       const maskId = parameters.maskAssetId;
       const assetIds = maskId === undefined || ids.includes(maskId) ? ids : [...ids, maskId];
@@ -388,10 +406,28 @@ export function createGenerationAdmission(
             ? { operation, images }
             : {}),
       };
+      if (omitSingleN) delete input.n;
+      const resolutionMap = route.paramSpec.resolutionSizeMap ?? null;
+      const defaultSize = route.requestDefaults.defaultSize;
+      if (
+        resolutionMap !== null &&
+        input.size === undefined &&
+        input.aspect_ratio !== undefined &&
+        typeof defaultSize === 'string' &&
+        Object.hasOwn(resolutionMap, defaultSize)
+      )
+        input.size = defaultSize;
+      // Apply the multipart restriction to new admissions unless aspect_ratio maps to wire pixels.
+      if (
+        route.driver === 'openai-images' &&
+        operation !== 'generate' &&
+        input.aspect_ratio !== undefined &&
+        resolveImageWireSize(route, input).sendAspectRatio
+      )
+        inputError();
       if (!validateImageInputByRoute(input, route)) inputError();
       if (!imageReferencesWithinBudget(input))
         throw new GenerationError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'IMAGE_REFERENCE_LIMIT');
-      const defaultSize = route.requestDefaults.defaultSize;
       if (
         route.driver === 'volcengine-ark-images' &&
         input.size === undefined &&
@@ -409,7 +445,7 @@ export function createGenerationAdmission(
         route,
         input,
         ...(history === undefined ? {} : { history }),
-        ...(source === 'workbench' ? { source } : {}),
+        ...(workbench ? { source } : {}),
         expiresAt:
           epochMs() +
           (parameters.async === true

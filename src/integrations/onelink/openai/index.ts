@@ -1,3 +1,4 @@
+import { resolveImageWireSize } from '../../../generations/image/contracts.ts';
 import type { ImageInput, ImageRouteConfig } from '../../../generations/image/contracts.ts';
 import {
   extractRequestId,
@@ -21,9 +22,9 @@ const OPENAI_IMAGE_OPTIONAL_FIELDS = [
   'output_compression',
   'user',
 ] as const;
-const OPENAI_IMAGE_GENERATE_FIELDS = [...OPENAI_IMAGE_OPTIONAL_FIELDS, 'aspect_ratio'] as const;
 
 async function buildOpenAiEditFormData(
+  route: ImageRouteConfig,
   input: ImageInput,
   operation: string,
   bounded: AbortSignal,
@@ -58,8 +59,9 @@ async function buildOpenAiEditFormData(
       'mask.png',
     );
   }
+  const wire = resolveImageWireSize(route, input);
   for (const key of OPENAI_IMAGE_OPTIONAL_FIELDS) {
-    const value = input[key];
+    const value = key === 'size' ? wire.size : input[key];
     if (value !== undefined) form.set(key, String(value));
   }
   return form;
@@ -83,7 +85,7 @@ export async function submitOpenAiImage(
     if (operation === 'edit' || operation === 'outpaint') {
       endpoint = route.editPath ? joinOneLinkPath(route.editPath, 'openai-images') : null;
       if (!endpoint) return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
-      const form = await buildOpenAiEditFormData(input, operation, bounded, read);
+      const form = await buildOpenAiEditFormData(route, input, operation, bounded, read);
       if (!form) return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
       body = form;
       headers = { Authorization: `Bearer ${apiKey}` };
@@ -91,10 +93,14 @@ export async function submitOpenAiImage(
       endpoint = joinOneLinkPath(route.submitPath, 'openai-images');
       if (!endpoint) return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
       headers = { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' };
+      const wire = resolveImageWireSize(route, input);
       const payload: Record<string, string | number> = { model: input.model, prompt: input.prompt };
-      for (const key of OPENAI_IMAGE_GENERATE_FIELDS) {
-        const value = input[key];
+      for (const key of OPENAI_IMAGE_OPTIONAL_FIELDS) {
+        const value = key === 'size' ? wire.size : input[key];
         if (value !== undefined) payload[key] = value;
+      }
+      if (wire.sendAspectRatio && input.aspect_ratio !== undefined) {
+        payload.aspect_ratio = input.aspect_ratio;
       }
       body = JSON.stringify(payload);
     }

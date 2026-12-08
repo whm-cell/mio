@@ -10,6 +10,7 @@ import {
   IMAGE_USER_QUOTA,
   canonicalImageRouteConfig,
   imageOutputIndex,
+  projectWorkbenchImageParameters,
 } from './contracts.ts';
 import type { ImageAdmissionSnapshot } from '../../providers/contracts.ts';
 import type {
@@ -610,15 +611,7 @@ export class GenerationStore {
        SELECT $1,id,'image_output',$3 FROM unnest($2::uuid[]) id`,
       [row.owner_id, ids, row.id],
     );
-    const {
-      model,
-      image,
-      images,
-      mask,
-      operation = 'generate',
-      n = 1,
-      ...parameters
-    } = row.command.input;
+    const { model, prompt, image, images, mask, operation = 'generate' } = row.command.input;
     const edit = operation === 'edit' || operation === 'outpaint';
     const workbench = row.command.source === 'workbench';
     const history = row.command.history;
@@ -629,13 +622,7 @@ export class GenerationStore {
     const sourceSnapshot = workbench
       ? {
           modelRef: row.admitted.modelRef,
-          parameters: {
-            ...parameters,
-            operation,
-            n,
-            ...(imageAssetIds.length ? { imageAssetIds } : {}),
-            ...(mask ? { maskAssetId: mask.assetId } : {}),
-          },
+          parameters: projectWorkbenchImageParameters(row.command.input, imageAssetIds),
         }
       : (history?.sourceSnapshot ?? { name: edit ? '图片编辑' : '图片生成', modelId: model });
     const ownerLock = { ownerLocked: true };
@@ -647,11 +634,7 @@ export class GenerationStore {
         businessTaskId: row.id,
         mediaType: 'image',
         outputKind: edit ? 'edit' : 'generation',
-        displayPrompt: edit
-          ? null
-          : history === undefined
-            ? parameters.prompt
-            : history.displayPrompt,
+        displayPrompt: edit ? null : history === undefined ? prompt : history.displayPrompt,
         transcript: null,
         sourceLabel: history?.sourceLabel ?? (edit ? '图片编辑' : '生图'),
         sourceSnapshot,

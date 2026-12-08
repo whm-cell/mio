@@ -78,6 +78,7 @@ export function createRoutedKlingImageProtocol(
           n: input.n ?? 1,
         };
         if (input.aspect_ratio !== undefined) body.aspect_ratio = input.aspect_ratio;
+        if (input.size !== undefined) body.resolution = input.size.toLowerCase();
         if (encodedRefs.length > 0) {
           if (refFormat === 'image_list') {
             body.image_list = encodedRefs.map((image) => ({ image }));

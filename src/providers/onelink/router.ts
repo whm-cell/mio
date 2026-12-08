@@ -86,28 +86,14 @@ export function deriveImageCapabilityMetadata(
 }
 
 export function deriveImageParameterView(route: ImageRouteConfig): ImageParameterView {
-  const { paramSpec, requestDefaults, outputSpec, requiresAsync } = route;
+  const { paramSpec, requestDefaults } = route;
+  const { allowedSizes } = paramSpec;
   return {
-    supportedOperations: [...paramSpec.supportedOperations],
-    requiresAsync,
-    maxN: paramSpec.maxN,
-    allowExplicitN: paramSpec.allowExplicitN !== false,
-    allowedSizes: paramSpec.allowedSizes ? [...paramSpec.allowedSizes] : null,
-    defaultSize: requestDefaults.defaultSize ?? null,
-    allowCustomDimensions: paramSpec.allowCustomDimensions,
     allowedAspectRatios: [...paramSpec.allowedAspectRatios],
+    allowedSizes: allowedSizes ? [...allowedSizes] : null,
+    defaultSize: requestDefaults.defaultSize ?? null,
+    maxN: paramSpec.allowExplicitN === false ? 1 : paramSpec.maxN,
     maxReferenceImages: paramSpec.maxReferenceImages,
-    allowGenerateReferences: paramSpec.allowGenerateReferences,
-    allowMaskPng: paramSpec.allowMaskPng,
-    allowOutpaintGeometry: paramSpec.allowOutpaintGeometry,
-    allowedQualities: [...paramSpec.allowedQualities],
-    allowedBackgrounds: [...paramSpec.allowedBackgrounds],
-    allowedModerations: [...paramSpec.allowedModerations],
-    allowedOutputFormats: [...paramSpec.allowedOutputFormats],
-    fixedOutputFormat: outputSpec.fixedOutputFormat ?? null,
-    allowOutputCompression: Boolean(paramSpec.allowOutputCompression),
-    allowWatermarkOverride: paramSpec.allowWatermarkOverride,
-    defaultWatermark: requestDefaults.watermark ?? null,
   };
 }
 

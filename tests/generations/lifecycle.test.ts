@@ -566,25 +566,54 @@ it('resumes a frozen OpenAI edit while rejecting aspect_ratio on new multipart r
     const geometry = { left: 16, top: 0, right: 0, bottom: 0 };
     for (const input of [
       legacyParameters,
-      { ...legacyParameters, operation: 'outpaint', geometry },
+      { ...legacyParameters, operation: 'outpaint' as const, geometry },
     ]) {
       const requestId = randomUUID();
-      const rejected = await submit(requestId, input);
-      const error = await rejected.json();
-      expect(rejected.status, JSON.stringify(error)).toBe(400);
-      expect(error).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
+      await expect(
+        service.createImage(f.actor, requestId, f.modelRef, input, {
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toMatchObject({ status: 400, code: 'IMAGE_INPUT_INVALID' });
       expect(
         (await f.pool.query('SELECT 1 FROM mio_image_jobs WHERE request_id=$1', [requestId]))
           .rowCount,
       ).toBe(0);
     }
 
+    const single = await service.createImage(
+      f.actor,
+      randomUUID(),
+      f.modelRef,
+      {
+        prompt: 'expand the owner fixture',
+        operation: 'outpaint',
+        imageAssetId: first.assetId,
+        geometry,
+      },
+      { signal: new AbortController().signal },
+    );
+    await vi.waitFor(async () =>
+      expect(await service.getImage(f.actor, single.jobId)).toMatchObject({
+        status: 'completed',
+        assetIds: [expect.any(String)],
+      }),
+    );
+    expect(f.transport).toHaveBeenCalledTimes(2);
+    const [outpaintUrl, outpaintRequest] = f.transport.mock.calls[1]!;
+    expect(outpaintUrl).toBe('https://api.onelinkai.cloud/v1/images/edits');
+    expect(outpaintRequest?.method).toBe('POST');
+    const outpaint = await new Response(outpaintRequest?.body).formData();
+    expect(outpaint.getAll('image[]')).toEqual([]);
+    expect(outpaint.getAll('image')).toHaveLength(1);
+    expect(Buffer.from(await (outpaint.get('image') as File).arrayBuffer())).toEqual(f.bytes);
+    expect(JSON.parse(String(outpaint.get('geometry')))).toEqual(geometry);
+
     await f.stop();
     const claim = vi.spyOn(f.store, 'claim');
     await f.start();
     await vi.waitFor(() => expect(claim).toHaveBeenCalled());
     expect(await claim.mock.results[0]!.value).toBeUndefined();
-    expect(f.transport).toHaveBeenCalledOnce();
+    expect(f.transport).toHaveBeenCalledTimes(2);
   } finally {
     if (server.listening) {
       server.closeAllConnections();

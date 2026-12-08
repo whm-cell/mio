@@ -14,6 +14,7 @@ import { createGenerationHandler } from '../../src/generations/image/http.ts';
 import type { ImageRequestParameters } from '../../src/generations/image/contracts.ts';
 import type { ImageParameterView } from '../../src/providers/contracts.ts';
 import { createProviderHandler } from '../../src/providers/http.ts';
+import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
 import { listenLoopback } from '../support/http-server.ts';
 import { generationFixture } from './fixture.ts';
 
@@ -23,7 +24,7 @@ const imageHistory = historyPath + '?source=workbench&mediaType=image';
 const imagePath = '/api/v1/compute/images';
 const modelsPath = '/api/v1/providers/onelink/models';
 
-async function fixture(extraModelId?: string) {
+async function fixture(extraModelId?: string, useAsyncProtocol = false) {
   const f = await generationFixture(extraModelId);
   onTestFinished(() => f.close());
   const objects = {
@@ -41,7 +42,15 @@ async function fixture(extraModelId?: string) {
     },
     hasPendingWrites: () => false,
   };
-  const generation = await f.start();
+  const generation = await f.start(
+    useAsyncProtocol
+      ? {
+          transport: f.transport,
+          download: async (url, signal, consume) =>
+            consume(await f.transport(url, { method: 'GET', redirect: 'error', signal })),
+        }
+      : undefined,
+  );
   const asset = createAssetService(await createAssetStore(f.database.url), objects);
   onTestFinished(() => asset.close());
   const library = createAssetLibraryService(
@@ -147,18 +156,14 @@ it('groups four public edit outputs, excludes a tool task and retains ordered di
   const second = await f.upload();
   const parameters = {
     prompt: 'Retain the display prompt for edits',
-    operation: 'edit',
     size: '1024x1024',
     n: 4,
     imageAssetIds: [second.assetId, first.assetId],
-    maskAssetId: first.assetId,
-  } as const satisfies Omit<ImageRequestParameters, 'imageAssetIds'> & {
-    imageAssetIds: readonly string[];
   };
   const query = vi.spyOn(Client.prototype, 'query');
   let job: Awaited<ReturnType<typeof f.submit>>;
   try {
-    job = await f.submit({ ...parameters, imageAssetIds: [...parameters.imageAssetIds] });
+    job = await f.submit(parameters);
     const start = query.mock.calls.findIndex(
       ([sql]) =>
         typeof sql === 'string' &&
@@ -218,7 +223,7 @@ it('groups four public edit outputs, excludes a tool task and retains ordered di
       sourceSnapshot: { modelRef: f.modelRef, parameters },
     });
     expect(all.items).toContainEqual(item);
-    expect(item.sourceSnapshot.parameters).not.toHaveProperty('providerPrompt');
+    expect(item.sourceSnapshot.parameters).toEqual(parameters);
   }
   expect([...slots.keys()].sort()).toEqual([0, 1, 2, 3]);
   const toolHistory = all.items.find((item: { taskId: string }) => item.taskId === tool.jobId);
@@ -309,73 +314,84 @@ it('groups four public edit outputs, excludes a tool task and retains ordered di
   expect(f.transport).toHaveBeenCalledTimes(3);
 }, 20000);
 
-it.each(['Ark', 'Vidu'] as const)(
-  'reads %s effective history parameters and submits a new request filtered by the live model response',
-  async (driver) => {
+it.each([
+  { driver: 'Ark', declaredMaxN: 15 },
+  { driver: 'Vidu', declaredMaxN: 1 },
+  { driver: 'Vidu', declaredMaxN: 2 },
+] as const)(
+  'replays $driver intent and resubmits history with a declared maxN of $declaredMaxN',
+  async ({ driver, declaredMaxN }) => {
     const ark = driver === 'Ark';
     const modelId = ark ? 'doubao-seedream-5.0-lite' : 'image-vidu-q2';
     const f = await fixture(modelId);
-    if (ark)
-      await f.pool.query(
-        `UPDATE mio_provider_model_routes SET param_spec=jsonb_set(param_spec,'{allowedSizes}','["3K"]')
-          WHERE raw_model_id=$1 AND operation='image.generate'`,
-        [modelId],
-      );
+    const route = findFixtureRoute(modelId, 'image.generate');
+    if (declaredMaxN === 2) {
+      await f.provider.importRoutes([
+        { ...route, paramSpec: { ...route.paramSpec, maxN: declaredMaxN } },
+      ]);
+      expect(
+        (await f.provider.listImageModels(f.actor)).find((item) => item.modelId === modelId),
+      ).toMatchObject({ maxN: 2, allowExplicitN: false });
+    }
+    const reference = await f.upload();
     const parameters = {
       prompt: driver + ' history',
-      ...(!ark ? { size: '2K', async: true } : {}),
+      imageAssetIds: [reference.assetId],
+      ...(!ark ? { size: '2K' } : {}),
     };
     const original = { requestId: randomUUID(), modelRef: f.asyncModelRef, parameters };
     const accepted = await f.call(imagePath, original);
     expect(accepted.status, await accepted.clone().text()).toBe(202);
     const { jobId } = await accepted.json();
     const job = await f.completed(jobId);
-    expect(
-      (
-        await f.pool.query(
-          "SELECT command#>>'{input,size}' AS size FROM mio_image_jobs WHERE id=$1",
-          [jobId],
-        )
-      ).rows,
-    ).toEqual([{ size: '2K' }]);
+    const { rows } = await f.pool.query(
+      `SELECT command->'input' AS input, admitted FROM mio_image_jobs WHERE id=$1`,
+      [jobId],
+    );
+    expect(rows[0].input).toMatchObject({ operation: 'generate', size: '2K' });
+    expect(rows[0].input).not.toHaveProperty('n');
+    if (ark) {
+      expect(rows[0].input).not.toHaveProperty('async');
+      expect(rows[0].admitted).not.toHaveProperty('async');
+    } else {
+      expect(rows[0].input.async).toBe(true);
+      expect(rows[0].admitted.async).toEqual({
+        operations: ['generate'],
+        maxQueries: 16,
+        maxAgeSeconds: 3600,
+      });
+    }
     const history = await f.call(imageHistory);
     expect(history.status).toBe(200);
     const { items } = (await history.json()) as {
       items: { sourceSnapshot: { modelRef: string; parameters: ImageRequestParameters } }[];
     };
+    const snapshot = items[0]!.sourceSnapshot;
     expect(items).toEqual([
       expect.objectContaining({
         taskId: jobId,
         assetId: job.assetIds[0],
         sourceSnapshot: {
           modelRef: f.asyncModelRef,
-          parameters: { ...parameters, size: '2K', operation: 'generate', n: 1 },
+          parameters: { ...parameters, size: '2K', n: 1 },
         },
       }),
     ]);
-    const snapshot = items[0]!.sourceSnapshot;
-    const models = await f.call(modelsPath);
-    expect(models.status).toBe(200);
-    const catalog = (await models.json()) as {
-      items: { modelRef: string; image?: { parameters: ImageParameterView } }[];
+    const modelParameters = async () => {
+      const models = await f.call(modelsPath);
+      expect(models.status).toBe(200);
+      const catalog = (await models.json()) as {
+        items: { modelRef: string; image?: { parameters: ImageParameterView } }[];
+      };
+      return catalog.items.find((model) => model.modelRef === snapshot.modelRef)?.image?.parameters;
     };
-    const current = catalog.items.find((model) => model.modelRef === snapshot.modelRef)!.image!
-      .parameters;
-    expect(current).toMatchObject(
-      ark
-        ? {
-            allowExplicitN: true,
-            defaultSize: '2K',
-            allowedSizes: ['3K'],
-            allowCustomDimensions: false,
-          }
-        : {
-            allowExplicitN: false,
-            requiresAsync: true,
-            allowedSizes: ['1080p', '2K', '4K'],
-            allowCustomDimensions: false,
-          },
-    );
+    expect(await modelParameters()).toEqual({
+      allowedAspectRatios: [],
+      allowedSizes: ark ? ['1024x1024', '2K', '3K', '4K'] : ['1080p', '2K', '4K'],
+      defaultSize: ark ? '2K' : null,
+      maxN: ark ? 15 : 1,
+      maxReferenceImages: ark ? 14 : 7,
+    });
 
     const replayed = await f.call(imagePath, original);
     expect(replayed.status).toBe(202);
@@ -386,31 +402,184 @@ it.each(['Ark', 'Vidu'] as const)(
     });
     expect(changed.status).toBe(409);
     expect(await changed.json()).toMatchObject({ error: { code: 'REQUEST_CONFLICT' } });
-    const requestId = randomUUID();
-    const denied = await f.call(imagePath, { requestId, ...snapshot });
-    expect(denied.status).toBe(400);
-    expect(await denied.json()).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
     const submit = ark ? f.transport : f.asyncTransport.submit;
     expect(submit).toHaveBeenCalledOnce();
 
-    const filtered = { ...snapshot.parameters };
-    if (!current.allowExplicitN) delete filtered.n;
-    if (filtered.size && !current.allowedSizes?.includes(filtered.size)) delete filtered.size;
-    expect(filtered).toEqual(
-      ark
-        ? { ...parameters, operation: 'generate', n: 1 }
-        : { ...parameters, operation: 'generate' },
-    );
-    const newRequest = await f.call(imagePath, { requestId, ...snapshot, parameters: filtered });
+    const newRequest = await f.call(imagePath, { requestId: randomUUID(), ...snapshot });
     expect(newRequest.status, await newRequest.clone().text()).toBe(202);
     const nextJob = await newRequest.json();
     expect(nextJob.jobId).not.toBe(jobId);
+    expect(nextJob.requestedCount).toBe(1);
     await f.completed(nextJob.jobId);
     expect(submit).toHaveBeenCalledTimes(2);
-    if (ark)
-      expect(JSON.parse(String(f.transport.mock.calls[1]![1]?.body))).toMatchObject({ size: '2K' });
+    if (ark) {
+      const [url, options] = f.transport.mock.calls[1]!;
+      expect(url).toBe('https://api.onelinkai.cloud/volc/api/v3/images/generations');
+      expect(JSON.parse(String(options?.body))).toMatchObject({
+        size: '2K',
+        image: 'data:image/png;base64,' + f.bytes.toString('base64'),
+      });
+      await f.provider.importRoutes([
+        {
+          ...route,
+          paramSpec: { ...route.paramSpec, allowedSizes: ['3K'] },
+          requestDefaults: { ...route.requestDefaults, defaultSize: '3K' },
+        },
+      ]);
+      expect(await modelParameters()).toMatchObject({
+        allowedSizes: ['3K'],
+        defaultSize: '3K',
+      });
+      expect(
+        (await f.provider.listImageModels(f.actor)).find((item) => item.modelId === modelId)
+          ?.defaultSize,
+      ).toBe('3K');
+      const stale = await f.call(imagePath, { requestId: randomUUID(), ...snapshot });
+      expect(stale.status).toBe(400);
+      expect(await stale.json()).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
+      expect(await f.call(imagePath, original).then((res) => res.json())).toEqual(job);
+
+      const implicitParameters = { prompt: 'use the updated default size' };
+      const implicit = await f.call(imagePath, {
+        requestId: randomUUID(),
+        modelRef: f.asyncModelRef,
+        parameters: implicitParameters,
+      });
+      expect(implicit.status, await implicit.clone().text()).toBe(202);
+      const implicitJob = await f.completed((await implicit.json()).jobId);
+      const historyItems = (await f.call(imageHistory).then((res) => res.json())) as {
+        items: { taskId: string; sourceSnapshot: { modelRef: string; parameters: unknown } }[];
+      };
+      const implicitSnapshot = historyItems.items.find(
+        (item) => item.taskId === implicitJob.jobId,
+      )!.sourceSnapshot;
+      expect(implicitSnapshot).toEqual({
+        modelRef: f.asyncModelRef,
+        parameters: { ...implicitParameters, size: '3K', n: 1 },
+      });
+      const { rows: implicitRows } = await f.pool.query(
+        `SELECT command->'input' AS input, route_snapshot FROM mio_image_jobs WHERE id=$1`,
+        [implicitJob.jobId],
+      );
+      expect(implicitRows[0]).toMatchObject({
+        input: { size: '3K' },
+        route_snapshot: { requestDefaults: { defaultSize: '3K' } },
+      });
+      expect(f.transport).toHaveBeenCalledTimes(3);
+      expect(JSON.parse(String(f.transport.mock.calls[2]![1]?.body))).toMatchObject({ size: '3K' });
+    } else {
+      expect(f.asyncTransport.submit.mock.calls[1]![0]).not.toHaveProperty('n');
+      const tooMany = await f.call(imagePath, {
+        requestId: randomUUID(),
+        modelRef: snapshot.modelRef,
+        parameters: { ...snapshot.parameters, n: 2 },
+      });
+      expect(tooMany.status).toBe(400);
+      expect(await tooMany.json()).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
+      if (declaredMaxN === 2) {
+        await expect(
+          f.generation.createImage(
+            f.actor,
+            randomUUID(),
+            f.asyncModelRef,
+            { prompt: 'explicit count remains disallowed internally', n: 1 },
+            { signal: new AbortController().signal },
+          ),
+        ).rejects.toMatchObject({ status: 400, code: 'IMAGE_INPUT_INVALID' });
+      }
+      expect(submit).toHaveBeenCalledTimes(2);
+    }
   },
+  20000,
 );
+
+it('keeps protocol fields out of new workbench requests and performs no provider or asset work', async () => {
+  const f = await fixture();
+  const provider = vi.spyOn(f.provider, 'snapshotImage');
+  const imageInputs = vi.spyOn(f.store, 'imageInputs');
+  const assetId = randomUUID();
+  for (const extra of [
+    { async: true },
+    { operation: 'edit' },
+    { quality: 'high' },
+    { background: 'auto' },
+    { moderation: 'auto' },
+    { output_format: 'png' },
+    { output_compression: 75 },
+    { maskAssetId: assetId },
+    { imageAssetId: assetId },
+    { geometry: { left: 16, top: 0, right: 0, bottom: 0 } },
+    { user: 'legacy' },
+    { unexpected: false },
+  ]) {
+    const response = await f.call(imagePath, {
+      requestId: randomUUID(),
+      modelRef: f.modelRef,
+      parameters: { prompt: 'closed request', ...extra },
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
+  }
+  expect(provider).not.toHaveBeenCalled();
+  expect(imageInputs).not.toHaveBeenCalled();
+  expect(f.objects.head).not.toHaveBeenCalled();
+  expect(f.transport).not.toHaveBeenCalled();
+  expect((await f.pool.query('SELECT 1 FROM mio_image_jobs')).rowCount).toBe(0);
+});
+
+it('automatically submits and polls Kling references with the saved query bounds', async () => {
+  const f = await fixture('image-kling-v3', true);
+  const reference = await f.upload();
+  f.transport
+    .mockResolvedValueOnce(Response.json({ code: 0, data: { task_id: 'workbench-kling' } }))
+    .mockResolvedValueOnce(
+      Response.json({
+        code: 0,
+        data: {
+          task_id: 'workbench-kling',
+          task_status: 'succeed',
+          task_result: { images: [{ url: 'https://fixture.invalid/kling.png' }] },
+        },
+      }),
+    )
+    .mockResolvedValueOnce(
+      new Response(new Uint8Array(f.bytes), { headers: { 'content-type': 'image/png' } }),
+    );
+  const issuedAt = Date.now();
+  const accepted = await f.call(imagePath, {
+    requestId: randomUUID(),
+    modelRef: f.asyncModelRef,
+    parameters: {
+      prompt: 'keep this reference',
+      aspect_ratio: '16:9',
+      imageAssetIds: [reference.assetId],
+    },
+  });
+  expect(accepted.status, await accepted.clone().text()).toBe(202);
+  const job = await f.completed((await accepted.json()).jobId);
+  const { rows } = await f.pool.query('SELECT command, admitted FROM mio_image_jobs WHERE id=$1', [
+    job.jobId,
+  ]);
+  expect(rows[0].admitted).toMatchObject({
+    operation: 'image.generate',
+    async: { operations: ['generate'], maxQueries: 16, maxAgeSeconds: 3600 },
+  });
+  expect(rows[0].command.input).toMatchObject({ operation: 'generate', async: true });
+  expect(rows[0].command.expiresAt).toBeGreaterThanOrEqual(issuedAt + 3_600_000);
+  expect(rows[0].command.expiresAt).toBeLessThanOrEqual(Date.now() + 3_600_000);
+  expect(f.transport.mock.calls.map(([url, options]) => [String(url), options?.method])).toEqual([
+    ['https://api.onelinkai.cloud/kling/v1/images/generations', 'POST'],
+    ['https://api.onelinkai.cloud/kling/v1/images/generations/workbench-kling', 'GET'],
+    ['https://fixture.invalid/kling.png', 'GET'],
+  ]);
+  expect(JSON.parse(String(f.transport.mock.calls[0]![1]?.body))).toEqual({
+    model_name: 'image-kling-v3',
+    prompt: 'keep this reference',
+    n: 1,
+    aspect_ratio: '16:9',
+    image: f.bytes.toString('base64'),
+  });
+}, 15000);
 
 it.each(['purges', 'empty', 'expiry'] as const)(
   'releases history_input in the %s transition and physically collects the unreferenced raw upload',
@@ -418,7 +587,7 @@ it.each(['purges', 'empty', 'expiry'] as const)(
     const f = await fixture();
     const input = await f.upload();
     const inputSize = f.bytes.length;
-    await f.submit({ prompt: 'reference', operation: 'edit', imageAssetId: input.assetId });
+    await f.submit({ prompt: 'reference', imageAssetIds: [input.assetId] });
     const page = await f.call(imageHistory).then((r) => r.json());
     const historyId = page.items[0].historyId as string;
     const holders = () =>
@@ -492,3 +661,91 @@ it.each(['purges', 'empty', 'expiry'] as const)(
   },
   15000,
 );
+
+it('resolves OpenAI resolutionSizeMap across edit/defaultSize while preserving semantic tier+ratio in sourceSnapshot', async () => {
+  const f = await fixture();
+  const route = findFixtureRoute('gpt-image-2', 'image.generate');
+  const matrix = {
+    '1K': { '1:1': '1024x1024', '16:9': '1408x800' },
+    '2K': { '1:1': '2048x2048', '16:9': '2560x1440' },
+  };
+  await f.provider.importRoutes([
+    {
+      ...route,
+      paramSpec: {
+        ...route.paramSpec,
+        allowedSizes: ['1K', '2K'],
+        allowedAspectRatios: ['1:1', '16:9'],
+        resolutionSizeMap: matrix,
+      },
+      requestDefaults: { ...route.requestDefaults, defaultSize: '2K' },
+    },
+  ]);
+
+  const catalog = (await f.call(modelsPath).then((r) => r.json())) as {
+    items: { modelRef: string; image?: { parameters: ImageParameterView } }[];
+  };
+  const params = catalog.items.find((item) => item.modelRef === f.modelRef)!.image!.parameters;
+  expect(params).toEqual({
+    allowedAspectRatios: ['1:1', '16:9'],
+    allowedSizes: ['1K', '2K'],
+    defaultSize: '2K',
+    maxN: 10,
+    maxReferenceImages: 16,
+  });
+
+  const missingRatio = await f.call(imagePath, {
+    modelRef: f.modelRef,
+    requestId: randomUUID(),
+    parameters: { prompt: 'missing ratio', size: '2K' },
+  });
+  expect(missingRatio.status).toBe(400);
+  expect(await missingRatio.json()).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
+  expect(f.transport).not.toHaveBeenCalled();
+
+  const ref = await f.upload();
+  const editJob = await f.submit({
+    prompt: 'mapped edit',
+    imageAssetIds: [ref.assetId],
+    size: '2K',
+    aspect_ratio: '16:9',
+  });
+  expect(editJob.status).toBe('completed');
+  const [editUrl, editCall] = f.transport.mock.calls[0]!;
+  expect(editUrl).toBe('https://api.onelinkai.cloud/v1/images/edits');
+  const editBody = editCall?.body as FormData;
+  expect(editBody.get('size')).toBe('2560x1440');
+  expect(editBody.get('aspect_ratio')).toBeNull();
+
+  const genJob = await f.submit({
+    prompt: 'default tier generate',
+    aspect_ratio: '16:9',
+    imageAssetIds: [],
+  });
+  expect(genJob.status).toBe('completed');
+  const genBody = JSON.parse(String(f.transport.mock.calls[1]![1]?.body)) as Record<
+    string,
+    unknown
+  >;
+  expect(genBody.size).toBe('2560x1440');
+  expect(genBody).not.toHaveProperty('aspect_ratio');
+
+  const { items } = (await f.call(imageHistory).then((r) => r.json())) as {
+    items: { taskId: string; sourceSnapshot: { parameters: Record<string, unknown> } }[];
+  };
+  const editSnapshot = items.find((i) => i.taskId === editJob.jobId)!.sourceSnapshot.parameters;
+  expect(editSnapshot).toEqual({
+    prompt: 'mapped edit',
+    size: '2K',
+    aspect_ratio: '16:9',
+    n: 1,
+    imageAssetIds: [ref.assetId],
+  });
+  const genSnapshot = items.find((i) => i.taskId === genJob.jobId)!.sourceSnapshot.parameters;
+  expect(genSnapshot).toEqual({
+    prompt: 'default tier generate',
+    size: '2K',
+    aspect_ratio: '16:9',
+    n: 1,
+  });
+}, 20000);

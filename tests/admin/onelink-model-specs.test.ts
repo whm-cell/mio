@@ -332,6 +332,61 @@ it('uses the active-channel minima, retains the ranges and withholds dirty field
   );
 });
 
+it('accepts uppercase K and M and flags a suspect uppercase K window', async () => {
+  const limits: Record<string, Record<string, unknown>> = {
+    uppercase: { contextWindow: 1, contextWindowUnit: 'M', maxOutputTokensUnit: 'K' },
+    'suspect-uppercase': { contextWindow: 8, contextWindowUnit: 'K', maxOutputTokens: 1 },
+    'unknown-unit': { contextWindowUnit: 'K' },
+    'non-string-unit': { maxOutputTokensUnit: 1000 },
+  };
+  respond = async (url) => {
+    const modelId = url.slice(detailBase.length);
+    return detail(modelId, [channel(limits[modelId]!)]);
+  };
+  const ids = Object.keys(limits);
+  expect((await specs(ids)).items).toMatchObject([
+    { rawModelId: 'uppercase', status: 'ok', contextWindow: 1_000_000, maxOutputTokens: 16_000 },
+    {
+      rawModelId: 'suspect-uppercase',
+      status: 'ok',
+      contextWindow: null,
+      contextRange: null,
+      maxOutputTokens: 1_000,
+      warnings: ['CONTEXT_UNIT_SUSPECT'],
+    },
+    failure('unknown-unit'),
+    failure('non-string-unit'),
+  ]);
+  expect(transport.mock.calls.map(([url]) => url)).toEqual(ids.map((id) => detailBase + id));
+});
+
+it('validates the detail model window only when active lines cannot supply one', async () => {
+  const limits: Record<string, Record<string, unknown>> = {
+    'complete-line': {},
+    'suspect-line': { contextWindow: 8, contextWindowUnit: 'K', maxOutputTokens: 1 },
+    'missing-line': { contextWindow: 0 },
+  };
+  respond = async (url) => {
+    const modelId = url.slice(detailBase.length);
+    return detail(modelId, [channel(limits[modelId]!)], {
+      contextWindow: 'broken',
+      contextWindowUnit: 'K',
+    });
+  };
+  const ids = Object.keys(limits);
+  expect((await specs(ids)).items).toMatchObject([
+    { rawModelId: 'complete-line', status: 'ok', contextWindow: 128_000, warnings: [] },
+    {
+      rawModelId: 'suspect-line',
+      status: 'ok',
+      contextWindow: null,
+      warnings: ['CONTEXT_UNIT_SUSPECT'],
+    },
+    failure('missing-line'),
+  ]);
+  expect(transport.mock.calls.map(([url]) => url)).toEqual(ids.map((id) => detailBase + id));
+});
+
 it('converts decimal limits exactly and rejects fractional or unsafe token counts', async () => {
   const limits: Record<string, Record<string, unknown>> = {
     decimal: { contextWindow: 1.001, contextWindowUnit: 'm', maxOutputTokens: 32.001 },

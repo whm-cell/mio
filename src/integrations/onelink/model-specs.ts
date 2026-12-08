@@ -114,10 +114,20 @@ async function requestJson(
 }
 
 function tokenCount(value: unknown, unit: unknown): number | null | typeof INVALID_FIELD {
-  if (unit != null && unit !== '' && unit !== 'k' && unit !== 'm') return INVALID_FIELD;
+  const normalizedUnit = unit === 'K' ? 'k' : unit === 'M' ? 'm' : unit;
+  if (
+    normalizedUnit != null &&
+    normalizedUnit !== '' &&
+    normalizedUnit !== 'k' &&
+    normalizedUnit !== 'm'
+  ) {
+    return INVALID_FIELD;
+  }
   if (value == null || value === 0) return null;
-  if (typeof value !== 'number' || (unit !== 'k' && unit !== 'm')) return INVALID_FIELD;
-  const places = unit === 'k' ? 3 : 6;
+  if (typeof value !== 'number' || (normalizedUnit !== 'k' && normalizedUnit !== 'm')) {
+    return INVALID_FIELD;
+  }
+  const places = normalizedUnit === 'k' ? 3 : 6;
   // Exponent notation here is either below one token or beyond the safe integer limit.
   const decimal = /^(\d+)(?:\.(\d+))?$/.exec(String(value));
   if (!decimal) return INVALID_FIELD;
@@ -128,9 +138,11 @@ function tokenCount(value: unknown, unit: unknown): number | null | typeof INVAL
 }
 
 function readContext(model: JsonObject): ModelWindow {
-  const value = tokenCount(model.contextWindow, model.contextWindowUnit);
+  const { contextWindow, contextWindowUnit } = model;
+  const value = tokenCount(contextWindow, contextWindowUnit);
   if (value === INVALID_FIELD) return INVALID_FIELD;
-  return { value, suspect: model.contextWindowUnit === 'k' && value !== null && value <= 8_000 };
+  const unit = typeof contextWindowUnit === 'string' ? contextWindowUnit.toLowerCase() : '';
+  return { value, suspect: unit === 'k' && value !== null && value <= 8_000 };
 }
 
 function limitRange(values: number[]): [number, number] | null {
@@ -168,8 +180,6 @@ function normalizeDetail(
   model: JsonObject,
   resources: unknown[],
 ): OneLinkModelSpecItem {
-  const modelWindow = readContext(model);
-  if (modelWindow === INVALID_FIELD) return { rawModelId, ...INVALID_RESPONSE };
   const contexts: number[] = [];
   const outputs: number[] = [];
   let activeChannelCount = 0;
@@ -230,6 +240,8 @@ function normalizeDetail(
       spec.maxOutputTokens,
     );
   }
+  const modelWindow = readContext(model);
+  if (modelWindow === INVALID_FIELD) return { rawModelId, ...INVALID_RESPONSE };
   return applyContext(spec, modelWindow);
 }
 

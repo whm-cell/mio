@@ -25,9 +25,9 @@
 
 ## 管理后台公开模型规格查询
 
-管理员经 [规格 API](../apis/admin.md#post-apiv1adminonelinkmodel-specs) 手动获取已有模型的规格建议。查询使用固定 `https://api.onelinkai.cloud`，无需供应商凭据。按精确 ID 编码为单段路径，详情调用 `GET /api/v1/models/{id}`。详情与活跃线路均缺少有效且可预填的窗口时，同一批请求至多补查一次 `GET /api/v1/models?listRequest.getAll=true`，仅使用 `data.models` 中型号 ID 精确匹配的模型级窗口。有单位疑似录错的窗口交给人工核对。详情及列表分别按 512 KiB 与 4 MiB 流式限界，每次请求最多 10 秒（包括读取响应体），每批在途请求最多 4 个（含列表补查）。沿用管理服务关闭取消信号，拒绝重定向，不重试或跨请求缓存。
+管理员经 [规格 API](../apis/admin.md#post-apiv1adminonelinkmodel-specs) 手动获取已有模型的规格建议。查询使用固定 `https://api.onelinkai.cloud`，无需供应商凭据。按精确 ID 编码为单段路径，详情调用 `GET /api/v1/models/{id}`。详情与活跃线路均缺少有效且可预填的窗口时，同一批请求至多补查一次 `GET /api/v1/models?listRequest.getAll=true`，仅使用 `data.models` 中型号 ID 精确匹配的模型级窗口。列表 ID 重复时，仅该型号的补查返回 `UPSTREAM_RESPONSE_INVALID`。有单位疑似录错的窗口交给人工核对。详情及列表分别按 512 KiB 与 4 MiB 流式限界，每次请求最多 10 秒（包括读取响应体），每批在途请求最多 4 个（含列表补查）。沿用管理服务关闭取消信号，拒绝重定向，不重试或跨请求缓存。
 
-2026-12-08 的公开接口协议观测确认了成功回执 `code=0`、详情 `data.modelId`／`data.resources`、列表 `data.models` 以及精确不存在回执（HTTP 200、`code=50301`、`data=null`）。只将线路的数字 `status=1` 视为活跃，停用态枚举仍待实际样本验证。额度以 JSON 数字和小写 `k`（千）或 `m`（百万）换算为正安全整数，缺失、`null` 或零表示未声明。已声明的正额度须有具体单位。未知单位、非数字额度、无法换算为正安全整数的已声明额度、非布尔的已声明视觉字段，都使对应型号返回 `UPSTREAM_RESPONSE_INVALID`。网络中断、拒绝跳转及非 2xx HTTP 映射为 `UPSTREAM_UNAVAILABLE`，其中 HTTP 429 映射为 `UPSTREAM_RATE_LIMITED`。请求期限耗尽映射为 `UPSTREAM_TIMEOUT`，损坏的响应体与超字节上限映射为 `UPSTREAM_RESPONSE_INVALID`。
+2026-12-08 的公开接口协议观测确认了成功回执 `code=0`、详情 `data.modelId`／`data.resources`、列表 `data.models` 以及精确不存在回执（HTTP 200、`code=50301`、`data=null`）。只将线路的数字 `status=1` 视为活跃，停用态枚举仍待实际样本验证。额度以 JSON 数字和小写 `k`（千）或 `m`（百万）按十进制换算为正安全整数，保留能精确换算的小数额度。缺失、`null` 或零表示未声明。已声明的正额度须有具体单位。未知单位、非数字额度、无法换算为正安全整数的已声明额度、非布尔的已声明视觉字段，都使对应型号返回 `UPSTREAM_RESPONSE_INVALID`。网络中断、拒绝跳转及非 2xx HTTP 映射为 `UPSTREAM_UNAVAILABLE`，其中 HTTP 429 映射为 `UPSTREAM_RATE_LIMITED`。请求期限耗尽映射为 `UPSTREAM_TIMEOUT`，损坏的响应体与超字节上限映射为 `UPSTREAM_RESPONSE_INVALID`。
 
 优先采用活跃线路已知额度的最小值和差异区间，缺少线路窗口时采用详情模型级窗口，其次采用列表级窗口。活跃线路的 `supportsImageRecognition` 全为 `true` 才建议启用视觉，任一活跃线路明确为 `false` 则建议关闭，其余返回 `null`。窗口为正数且不超过 `8 k` 时返回 `CONTEXT_UNIT_SUSPECT` 并清空窗口建议及区间。线路输出超过本线路窗口或补用的模型级窗口时返回 `MAX_OUTPUT_EXCEEDS_CONTEXT` 并清空输出建议及区间。线路均缺输出返回 `MAX_OUTPUT_MISSING`，有效线路的额度不同返回 `CHANNEL_LIMITS_DIVERGED`。
 

@@ -117,7 +117,13 @@ function tokenCount(value: unknown, unit: unknown): number | null | typeof INVAL
   if (unit != null && unit !== '' && unit !== 'k' && unit !== 'm') return INVALID_FIELD;
   if (value == null || value === 0) return null;
   if (typeof value !== 'number' || (unit !== 'k' && unit !== 'm')) return INVALID_FIELD;
-  const tokens = value * (unit === 'k' ? 1_000 : 1_000_000);
+  const places = unit === 'k' ? 3 : 6;
+  // Exponent notation here is either below one token or beyond the safe integer limit.
+  const decimal = /^(\d+)(?:\.(\d+))?$/.exec(String(value));
+  if (!decimal) return INVALID_FIELD;
+  const [, whole, fraction = ''] = decimal;
+  if (fraction.length > places) return INVALID_FIELD;
+  const tokens = Number(whole! + fraction.padEnd(places, '0'));
   return Number.isSafeInteger(tokens) && tokens > 0 ? tokens : INVALID_FIELD;
 }
 
@@ -269,10 +275,9 @@ async function fetchList(
   if (code !== 0 || !isObject(data) || !Array.isArray(data.models)) return INVALID_RESPONSE;
   const windows = new Map<string, ModelWindow>();
   for (const model of data.models) {
-    if (!isObject(model) || typeof model.modelId !== 'string' || windows.has(model.modelId)) {
-      return INVALID_RESPONSE;
-    }
-    windows.set(model.modelId, readContext(model));
+    if (!isObject(model) || typeof model.modelId !== 'string') return INVALID_RESPONSE;
+    const { modelId } = model;
+    windows.set(modelId, windows.has(modelId) ? INVALID_FIELD : readContext(model));
   }
   return { status: 'ok', windows };
 }

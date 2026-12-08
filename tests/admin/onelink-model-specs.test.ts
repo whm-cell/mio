@@ -332,6 +332,43 @@ it('uses the active-channel minima, retains the ranges and withholds dirty field
   );
 });
 
+it('converts decimal limits exactly and rejects fractional or unsafe token counts', async () => {
+  const limits: Record<string, Record<string, unknown>> = {
+    decimal: { contextWindow: 1.001, contextWindowUnit: 'm', maxOutputTokens: 32.001 },
+    'one-token': { contextWindow: 0.000_001, contextWindowUnit: 'm', maxOutputTokens: 0.001 },
+    'near-boundary': {
+      contextWindow: 9_007_199_254.740_99,
+      contextWindowUnit: 'm',
+      maxOutputTokens: 9_007_199_254_740.99,
+    },
+    'fractional-output': { maxOutputTokens: 32.001_1 },
+    'sub-token': { contextWindow: 0.000_000_1, contextWindowUnit: 'm' },
+    'rounded-fraction': { contextWindow: 4_503_599_628.000_010_5, contextWindowUnit: 'm' },
+    'unsafe-window': { contextWindow: 9_007_199_254.740_992, contextWindowUnit: 'm' },
+    'unsafe-output': { maxOutputTokens: 9_007_199_254_740.992 },
+  };
+  respond = async (url) => {
+    const modelId = url.slice(detailBase.length);
+    return detail(modelId, [channel(limits[modelId]!)]);
+  };
+  expect((await specs(Object.keys(limits))).items).toMatchObject([
+    { rawModelId: 'decimal', status: 'ok', contextWindow: 1_001_000, maxOutputTokens: 32_001 },
+    { rawModelId: 'one-token', status: 'ok', contextWindow: 1, maxOutputTokens: 1 },
+    {
+      rawModelId: 'near-boundary',
+      status: 'ok',
+      contextWindow: Number.MAX_SAFE_INTEGER - 1,
+      maxOutputTokens: Number.MAX_SAFE_INTEGER - 1,
+    },
+    ...Object.keys(limits)
+      .slice(3)
+      .map((id) => failure(id)),
+  ]);
+  expect(transport.mock.calls.map(([url]) => url)).toEqual(
+    Object.keys(limits).map((id) => detailBase + id),
+  );
+});
+
 it('shares one fallback and includes its in-flight call in the four-slot limit', async () => {
   const ids = ['first', 'second', 'third', 'fourth', 'fifth', 'sixth'];
   const detailGates = new Map(ids.slice(0, 4).map((id) => [id, Promise.withResolvers<void>()]));
@@ -443,6 +480,23 @@ it('confines fallback failures to the models that need a listing window', async 
     { rawModelId: 'complete', status: 'ok', contextWindow: 128_000 },
     failure('missing-b', 'UPSTREAM_RATE_LIMITED'),
   ]);
+  expect(transport.mock.calls.filter(([url]) => url === listURL)).toHaveLength(2);
+});
+
+it('rejects only the repeated ID when the list contains both unique and repeated IDs', async () => {
+  respond = async (url) => {
+    if (url === listURL) {
+      return listing([
+        { modelId: 'unique', contextWindow: 1.001, contextWindowUnit: 'm' },
+        { modelId: 'repeated', contextWindow: 64, contextWindowUnit: 'k' },
+        { modelId: 'repeated', contextWindow: 256, contextWindowUnit: 'k' },
+      ]);
+    }
+    return detail(url.slice(detailBase.length), []);
+  };
+  const unique = { rawModelId: 'unique', status: 'ok', contextWindow: 1_001_000 };
+  expect((await specs(['unique'])).items).toMatchObject([unique]);
+  expect((await specs(['unique', 'repeated'])).items).toMatchObject([unique, failure('repeated')]);
   expect(transport.mock.calls.filter(([url]) => url === listURL)).toHaveLength(2);
 });
 

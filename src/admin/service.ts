@@ -1297,7 +1297,12 @@ export function createAdminService(
 
     async publishRoutes(
       principal: AdminPrincipal,
-      input: { route?: unknown; routes?: unknown; summary?: unknown },
+      input: {
+        route?: unknown;
+        routes?: unknown;
+        summary?: unknown;
+        expectedDeclarationVersions?: unknown;
+      },
     ) {
       assertOpen();
       const summary = parseOptionalBoundedString(input.summary, 500) ?? null;
@@ -1310,12 +1315,33 @@ export function createAdminService(
       }
       const payload = input.routes ?? [input.route];
       try {
-        return await providers.importRouteEntries(validateRouteImportPayload(payload), {
-          actorType: 'admin',
-          actorId: principal.admin.id,
-          actorName: principal.admin.username,
-          summary,
-        });
+        const entries = validateRouteImportPayload(payload);
+        const expectedVersions = input.expectedDeclarationVersions;
+        if (
+          expectedVersions !== undefined &&
+          (input.routes === undefined ||
+            !Array.isArray(expectedVersions) ||
+            expectedVersions.length !== entries.length ||
+            expectedVersions.some(
+              (version) =>
+                typeof version !== 'number' ||
+                !Number.isInteger(version) ||
+                version < 1 ||
+                version > 2_147_483_647,
+            ))
+        ) {
+          throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ROUTE_INVALID');
+        }
+        return await providers.importRouteEntries(
+          entries,
+          {
+            actorType: 'admin',
+            actorId: principal.admin.id,
+            actorName: principal.admin.username,
+            summary,
+          },
+          expectedVersions,
+        );
       } catch (error) {
         if (error instanceof ProviderError) {
           throw new AdminError(error.status, error.code);

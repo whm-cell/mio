@@ -372,6 +372,7 @@ export class ProviderStore {
   async importRouteEntries(
     entries: readonly ValidatedModelRoute[],
     actor?: RouteRevisionActor,
+    expectedDeclarationVersions?: readonly number[],
   ): Promise<RouteImportSummary> {
     const resolvedActor: RouteRevisionActor = actor ?? {
       actorType: 'cli',
@@ -433,10 +434,16 @@ export class ProviderStore {
       const writes: Record<string, unknown>[] = [];
       const history: Record<string, unknown>[] = [];
       const disabledModels = new Set<string>();
-      for (const entry of entries) {
+      for (const [index, entry] of entries.entries()) {
         const { route: existing, last_version } = currentByKey.get(
           `${entry.rawModelId}\0${entry.operation}`,
         )!;
+        if (
+          expectedDeclarationVersions &&
+          (!existing || existing.declaration_version !== expectedDeclarationVersions[index])
+        ) {
+          throw new ProviderError(HTTP_STATUS.CONFLICT, 'ROUTE_REVISION_CONFLICT');
+        }
         if (existing && canonicalRouteComparable(existing) === canonicalRouteComparable(entry)) {
           unchanged += 1;
           continue;

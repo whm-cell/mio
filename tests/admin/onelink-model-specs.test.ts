@@ -39,14 +39,18 @@ const transport = vi.fn<ModelTransport>((url, options) => respond(url, options))
 function request(
   path: string,
   body: unknown,
-  options: { origin?: string | null; cookie?: string | null } = {},
+  options: { origin?: string | null; cookie?: string | null; method?: 'DELETE' } = {},
 ) {
   const headers = new Headers({ 'content-type': 'application/json' });
   const requestOrigin = options.origin === undefined ? origin : options.origin;
   const cookie = options.cookie === undefined ? adminCookie : options.cookie;
   if (requestOrigin) headers.set('origin', requestOrigin);
   if (cookie) headers.set('cookie', cookie);
-  return fetch(origin + adminPath + path, { method: 'POST', headers, body: JSON.stringify(body) });
+  return fetch(origin + adminPath + path, {
+    method: options.method ?? 'POST',
+    headers,
+    body: JSON.stringify(body),
+  });
 }
 
 function channel(fields: Record<string, unknown> = {}) {
@@ -262,6 +266,116 @@ it('fetches exact encoded IDs and keeps Key discovery, routes and audit separate
   }
   expect(await state()).toEqual(before);
 });
+
+it('accepts only one valid expected declaration version per route in a guarded batch', async () => {
+  const route = makeChatRouteFixture('specs-publish-input', 'openai');
+  for (const body of [
+    { route, expectedDeclarationVersions: [1] },
+    { routes: [route], expectedDeclarationVersions: null },
+    { routes: [route], expectedDeclarationVersions: [] },
+    { routes: [route], expectedDeclarationVersions: [1, 2] },
+    { routes: [route], expectedDeclarationVersions: ['1'] },
+    { routes: [route], expectedDeclarationVersions: [0] },
+    { routes: [route], expectedDeclarationVersions: [1.5] },
+    { routes: [route], expectedDeclarationVersions: [2_147_483_648] },
+  ]) {
+    const response = await request('/routes', body);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: 'ROUTE_INVALID' } });
+  }
+});
+
+it('publishes in preview order and rejects the entire batch when another admin edits a route', async () => {
+  const first = makeChatRouteFixture('specs-publish-z', 'openai');
+  const second = makeChatRouteFixture('specs-publish-a', 'openai');
+  const initial = await request('/routes', { routes: [first, second] });
+  expect(initial.status).toBe(200);
+  await initial.body?.cancel();
+
+  const newer = makeChatRouteFixture(second.rawModelId, 'anthropic', {
+    driver: 'anthropic-messages',
+    enabled: false,
+  });
+  const edit = await request('/routes', { route: newer });
+  expect(edit.status).toBe(200);
+  await edit.body?.cancel();
+
+  const routeState = async () =>
+    (
+      await pool.query(
+        `SELECT r.raw_model_id,r.declaration_version,r.enabled,r.driver,r.capability_metadata,
+           (SELECT count(*)::int FROM mio_provider_model_route_revisions h
+            WHERE h.raw_model_id=r.raw_model_id AND h.operation=r.operation) AS revisions
+         FROM mio_provider_model_routes r WHERE r.raw_model_id=ANY($1::text[]) ORDER BY r.raw_model_id`,
+        [[first.rawModelId, second.rawModelId]],
+      )
+    ).rows;
+  const before = await routeState();
+  const suggestion = { contextWindow: 128_000, maxOutputTokens: 16_000 };
+  const previewFirst = { ...first, capabilityMetadata: suggestion };
+  const stale = await request('/routes', {
+    routes: [previewFirst, { ...second, capabilityMetadata: suggestion }],
+    expectedDeclarationVersions: [1, 1],
+  });
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toMatchObject({ error: { code: 'ROUTE_REVISION_CONFLICT' } });
+  expect(await routeState()).toEqual(before);
+
+  const refreshed = await request('/routes', {
+    routes: [previewFirst, { ...newer, capabilityMetadata: suggestion }],
+    expectedDeclarationVersions: [1, 2],
+  });
+  expect(refreshed.status).toBe(200);
+  expect(await refreshed.json()).toMatchObject({
+    inserted: 0,
+    updated: 2,
+    revisions: [
+      { rawModelId: first.rawModelId, declarationVersion: 2 },
+      { rawModelId: second.rawModelId, declarationVersion: 3 },
+    ],
+  });
+  expect(await routeState()).toMatchObject([
+    { raw_model_id: second.rawModelId, enabled: false, driver: 'anthropic-messages' },
+    { raw_model_id: first.rawModelId, enabled: true, driver: 'openai-chat' },
+  ]);
+});
+
+it.each([false, true])(
+  'rejects a stale route after model deletion, recreated=%s',
+  async (recreate) => {
+    const rawModelId = `specs-publish-deleted-${recreate}`;
+    const route = makeChatRouteFixture(rawModelId, 'openai');
+    const original = await request('/routes', { route });
+    expect(original.status).toBe(200);
+    await original.body?.cancel();
+    const removed = await request('/models', { rawModelId }, { method: 'DELETE' });
+    expect(removed.status).toBe(200);
+    await removed.body?.cancel();
+    if (recreate) {
+      const restored = await request('/routes', { route });
+      expect(restored.status).toBe(200);
+      expect(await restored.json()).toMatchObject({
+        revisions: [{ rawModelId, declarationVersion: 3 }],
+      });
+    }
+
+    const response = await request('/routes', {
+      routes: [route],
+      expectedDeclarationVersions: [1],
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: { code: 'ROUTE_REVISION_CONFLICT' } });
+    const { rows } = await pool.query(
+      `SELECT (SELECT count(*)::int FROM mio_provider_catalog_models WHERE raw_model_id=$1) AS models,
+            (SELECT count(*)::int FROM mio_provider_model_routes WHERE raw_model_id=$1) AS routes,
+            (SELECT count(*)::int FROM mio_provider_model_route_revisions WHERE raw_model_id=$1) AS revisions`,
+      [rawModelId],
+    );
+    expect(rows).toEqual([
+      { models: recreate ? 1 : 0, routes: recreate ? 1 : 0, revisions: recreate ? 3 : 2 },
+    ]);
+  },
+);
 
 it('uses the active-channel minima, retains the ranges and withholds dirty fields', async () => {
   respond = async (url) => {

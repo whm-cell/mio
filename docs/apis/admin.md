@@ -296,11 +296,11 @@
 
 身份：当前登录管理员。
 
-输入：`{routes,summary?}` 或单条 `{route,summary?}`；严格复用逻辑路由器 `validateRouteImportPayload` 校验（单批 1 至 500 条，上限 65536 字节），`summary` 可选最多 500 字符。
+输入：`{routes,summary?,expectedDeclarationVersions?}` 或单条 `{route,summary?}`；严格复用逻辑路由器 `validateRouteImportPayload` 校验（单批 1 至 500 条，上限 65536 字节），`summary` 可选最多 500 字符。批量形态可提供 `expectedDeclarationVersions`，按原始 `routes` 次序一一对应，每项为所读现有路由的正 32 位整数 `declarationVersion`。
 
 成功：200 `{total,inserted,updated,unchanged,revisions}`。
 
-错误：路由规格不合法返回 400 `ROUTE_INVALID`。使平台默认引用的操作失效的变更，包括清空默认 chat 的显式输出上限，返回 409 `PLATFORM_DEFAULT_IN_USE` 并回滚整批；使已启用垂直业务动态模型引用的操作失效时返回 409 `SCENE_BINDING_IN_USE` 并回滚整批。其余见共同约定。
+错误：路由规格或版本前置参数不合法时返回 400 `ROUTE_INVALID`。提供版本前置时，在发布事务内锁定后检查每条当前路由。任一路由不存在或版本不同即返回 409 `ROUTE_REVISION_CONFLICT`，整批回滚，客户端需重新读取路由后预览。使平台默认引用的操作失效的变更，包括清空默认 chat 的显式输出上限，返回 409 `PLATFORM_DEFAULT_IN_USE` 并回滚整批；使已启用垂直业务动态模型引用的操作失效时返回 409 `SCENE_BINDING_IN_USE` 并回滚整批。其余见共同约定。
 
 副作用：在事务内登记平台模型、写入路由与修订快照。新登记模型按该批是否有启用路由决定可见状态；已有目录的可见设置保留，停用最后一条启用路由时同步下架。实质变更及删除后重建使用新声明版本，旧观察失效。
 

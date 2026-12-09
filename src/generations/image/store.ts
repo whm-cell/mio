@@ -16,6 +16,7 @@ import type {
   AccountCredentialSnapshot,
   ImageAdmissionSnapshot,
 } from '../../providers/contracts.ts';
+import { findDynamicSceneDefinition } from '../../providers/scene-routing.ts';
 import { activateSceneCandidate, imageCandidateAdmission } from './execution.ts';
 import type {
   CheckpointRef,
@@ -659,8 +660,7 @@ export class GenerationStore {
     );
     const { model, prompt, image, images, mask, operation = 'generate' } = row.command.input;
     const scene = row.command.sceneRouting;
-    const smartUpscale = scene?.sceneKey === 'image.smart_upscale';
-    const edit = operation === 'edit' || operation === 'outpaint' || smartUpscale;
+    const edit = operation === 'edit' || operation === 'outpaint' || scene !== undefined;
     const workbench = row.command.source === 'workbench';
     const history = row.command.history;
     const imageAssetIds = workbench
@@ -668,7 +668,7 @@ export class GenerationStore {
       : [];
     const inputAssetIds = workbench && mask ? [...imageAssetIds, mask.assetId] : imageAssetIds;
     const sourceSnapshot = workbench
-      ? smartUpscale
+      ? scene !== undefined
         ? {
             sceneKey: scene.sceneKey,
             parameters: {
@@ -697,7 +697,12 @@ export class GenerationStore {
         displayPrompt: edit ? null : history === undefined ? prompt : history.displayPrompt,
         transcript: null,
         sourceLabel:
-          history?.sourceLabel ?? (smartUpscale ? '智能超清' : edit ? '图片编辑' : '生图'),
+          history?.sourceLabel ??
+          (scene
+            ? (findDynamicSceneDefinition(scene.sceneKey)?.label ?? '图片编辑')
+            : edit
+              ? '图片编辑'
+              : '生图'),
         sourceSnapshot,
         ...(workbench
           ? { context: { contextType: 'workbench' } }

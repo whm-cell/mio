@@ -86,6 +86,50 @@ async function storedJob(f: Awaited<ReturnType<typeof generationFixture>>, id: s
   return rows[0]!;
 }
 
+it('writes the registered scene label and scene identity for workbench history', async () => {
+  const f = await generationFixture();
+  try {
+    await configureScene(f);
+    const source = await f.addImageSource();
+    const admit = createGenerationAdmission(f.store, f.objects.head, () => f.provider);
+    const parameters = {
+      prompt: 'fixture edit',
+      size: '1024x1024',
+      imageAssetId: source.assetId,
+      maskAssetId: source.assetId,
+    };
+    const { jobId } = await admit(f.actor, randomUUID(), target, parameters, undefined, history());
+    // Exercise the history writer independently of the workbench HTTP scene allowlist.
+    await f.pool.query(
+      `UPDATE mio_image_jobs SET command=(command - 'history') || '{"source":"workbench"}'::jsonb WHERE id=$1`,
+      [jobId],
+    );
+    const service = await f.start();
+    await vi.waitFor(async () => {
+      expect(await service.getImage(f.actor, jobId)).toMatchObject({ status: 'completed' });
+    });
+    const { rows } = await f.pool.query(
+      "SELECT display_name,source_snapshot FROM mio_asset_history WHERE business_task_id=$1 AND context_type='workbench'",
+      [jobId],
+    );
+    expect(rows).toEqual([
+      {
+        display_name: expect.stringContaining('局部涂抹重绘'),
+        source_snapshot: {
+          sceneKey: target.sceneKey,
+          parameters: {
+            prompt: parameters.prompt,
+            size: parameters.size,
+            imageAssetIds: [source.assetId],
+          },
+        },
+      },
+    ]);
+  } finally {
+    await f.close();
+  }
+});
+
 it('freezes a hidden scene, reads a shared source and mask once, and replays after binding changes', async () => {
   const f = await generationFixture(undefined, { discover: false });
   try {

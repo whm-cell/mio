@@ -144,7 +144,12 @@ export class ShotMediaRunner {
     const current = progress[index]!;
     if (target.kind === 'image' && current.kind === 'image' && images !== undefined)
       await this.advanceImage(client, task, progress, index, target, current, images);
-    if (target.kind === 'audio' && current.kind === 'audio' && audio !== undefined)
+    if (
+      task.action === 'shot_audio' &&
+      target.kind === 'audio' &&
+      current.kind === 'audio' &&
+      audio !== undefined
+    )
       await this.advanceAudio(client, task, progress, index, target, current, audio);
   }
 
@@ -172,7 +177,7 @@ export class ShotMediaRunner {
             images.createBusinessImage(
               actor,
               target.requestId,
-              task.modelRef,
+              task.sceneKey === null ? task.modelRef : { kind: 'scene', sceneKey: task.sceneKey },
               target.parameters,
               target.history,
             )
@@ -234,7 +239,7 @@ export class ShotMediaRunner {
 
   private async advanceAudio(
     client: DramaTaskClient,
-    task: ShotMediaTaskRow,
+    task: Extract<ShotMediaTaskRow, { action: 'shot_audio' }>,
     progress: readonly ShotMediaResult[],
     index: number,
     target: ShotAudioTarget,

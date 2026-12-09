@@ -71,13 +71,15 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 输入：可选单个 `category=chat|image|video|voice|music`。
 
-成功：200 `{provider,items,defaults}`。chat、image、video 条目来自可见的平台模型及该用途的启用路由。没有 Key 时 `provider=null`，仍返回平台模型，适用用途的 `runnable=false`，`unavailableReason='PROVIDER_NOT_CONFIGURED'`。保存并启用未被拒绝的 Key 后，有就绪路由且未被本人偏好禁用即具备本地资格。个人发现与此资格独立。
+成功：200 `{provider,items,defaults,scenes}`。chat、image、video 条目来自可见的平台模型及该用途的启用路由。没有 Key 时 `provider=null`，仍返回平台模型，适用用途的 `runnable=false`，`unavailableReason='PROVIDER_NOT_CONFIGURED'`。保存并启用未被拒绝的 Key 后，有就绪路由且未被本人偏好禁用即具备本地资格。个人发现与此资格独立。
 
 平台条目使用各账号共享的 `modelRef=onelink:model:<catalog.model_key>` 与 `modelKey`，`modelId` 为精确 raw ID。条目含 `name`、`description`、二者的可空用户覆盖、分类、分类来源、供应商元数据、发现成员状态与版本、历史引用及调用备注。名称优先使用本人覆盖，再取平台展示名或 raw ID。描述优先使用本人覆盖，再取平台描述、供应商字符串描述或平台展示名。空字符串是实际覆盖。`discovered` 仅表示当前 Key 最近一次成功发现命中该型号，`curated` 固定为 `false`。没有个人行时 `membership='historical'`，个人发现版本与时间为空。
 
 `adaptation` 包含当前路由的操作、厂商、驱动、实现状态、声明版本、来源、能力元数据和本人 `verification`（状态及 `at/evidence/testedTuple`）。路由就绪时使用部署声明的能力。本人偏好项包含 `usage/enabled/isDefault/effectiveDefault`。顶层 `runnable`、`enabled`、`protocol` 和 `isDefault` 表示 chat；图片和视频分别查看 `image` 和 `video`。条目和偏好的 `isDefault` 仅表示个人设置。
 
 `defaults` 按 `chat`、`image`、`video`、`voice`、`music` 返回 `{usage,modelRef,source,effective,unavailableReason,platformModelRef}`。前三类支持平台默认，`platformModelRef` 为当前平台引用或 null。个人有默认时 `source='user'`，失效时仍保留其 `modelRef` 和原有原因，`effective=false`。个人无默认且平台已设置时 `source='platform'`，`modelRef=platformModelRef`，按当前账号供应商、用途启停和路由检查有效性。该账号禁用此用途的目标型号时返回 `MODEL_DISABLED`。两者均无时 `source` 与两个引用均为 null，`effective=false`，原因是 `MODEL_DEFAULT_NOT_SET`。有效时 `unavailableReason=null`。
+
+`scenes` 按场景键返回完整注册表的可用状态，包含 `image.inpaint` 和 `image.smart_upscale`，独立于 `category` 筛选。可用值为 `{available:true}`。不可用值为 `{available:false,reason}`，依次按 `PROVIDER_NOT_CONFIGURED`、`PROVIDER_DISABLED`、`PROVIDER_AUTH_REJECTED`、`SCENE_NOT_ENABLED`、`SCENE_MODEL_UNAVAILABLE` 判定。该对象只含状态及原因，模型标识和主备顺序由平台管理。可用状态表示场景有合格路由，具体请求仍须通过图片参数及资产校验。见[局部涂抹重绘](../providers.md#局部涂抹重绘)。
 
 未显式选模且尚未绑定的聊天先检查账号。供应商未配置返回 404 `PROVIDER_NOT_CONFIGURED`，已禁用返回 409 `PROVIDER_DISABLED`，凭据被拒返回 409 `PROVIDER_AUTH_REJECTED`。账号可用后使用同一默认解析，两类默认均未设置返回 409 `MODEL_DEFAULT_NOT_SET`，所选默认失效返回 409 `MODEL_DEFAULT_INVALID`。目录仍返回各用途的具体原因。
 
@@ -93,7 +95,7 @@ chat `adaptation.metadata.inputModalities` 是部署声明的输入类型，缺�
 
 错误：400 QUERY_INVALID；其余见共同约定。
 
-副作用：一条只读 SQL 一致读取平台目录、路由、平台默认，以及当前用户的可选配置、偏好、实测、展示覆盖和发现状态。查询不解密或访问供应商。
+副作用：一条只读 SQL 一致读取平台目录、路由、平台默认、场景绑定及候选路由，以及当前用户的可选配置、偏好、实测、展示覆盖和发现状态。查询不解密或访问供应商。
 
 ## PATCH /api/v1/providers/onelink/models
 

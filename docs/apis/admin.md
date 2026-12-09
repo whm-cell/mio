@@ -158,7 +158,7 @@
 
 输入：无查询参数。
 
-成功：200 `{items}`，按后端闭合垂直业务注册表 `DYNAMIC_SCENE_REGISTRY`（首期包含 `image.smart_upscale` 智能超清）返回每项 `{sceneKey,label,domain,requiredOperation,consumerStatus,description,enabled,revision,primaryModelId,fallbackModelIds,modelStates,updatedBy,updatedAt}`。尚未保存过的场景默认返回 `enabled:false`、`revision:0`、`primaryModelId:null`、`fallbackModelIds:[]`。`modelStates` 逐项反映每个已绑定模型的来源、C 端可见性、最新探测命中状态与该场景所需操作路由的实时就绪状态（`ready` 或 `{status:'unavailable',reason}`）。
+成功：200 `{items}`。注册表包含智能超清 `image.smart_upscale` 和局部涂抹重绘 `image.inpaint`。每项为 `{sceneKey,label,domain,requiredOperation,consumerStatus,description,enabled,revision,primaryModelId,fallbackModelIds,eligibleModelIds,modelStates,updatedBy,updatedAt}`。尚未保存过的场景返回 `enabled:false`、`revision:0`、`primaryModelId:null`、`fallbackModelIds:[]`。`eligibleModelIds` 包含通过该场景路由校验的全部平台型号，含隐藏型号，按精确 raw ID 的 PostgreSQL `C` 排序。`modelStates` 反映已绑定模型的来源、可见性、探测命中和路由就绪状态。
 
 错误：400 `QUERY_INVALID`；其余见共同约定。
 
@@ -172,7 +172,7 @@
 
 成功：200 `{item}`，结构同 `GET /api/v1/admin/dynamic-models` 单项，修订号递增。允许绑定 `userVisible=false` 的平台模型（C 端列表是否展示仍在基础模型配置与手动新增模型配置页控制）。
 
-错误：未知场景返回 404 `SCENE_NOT_FOUND`；模型不存在返回 404 `MODEL_NOT_FOUND`；修订号冲突返回 409 `SETTINGS_CONFLICT`；`enabled=true` 时任一绑定模型的目标操作路由缺失、停用或运行未就绪返回对应 409（`ADAPTER_PENDING`/`MODEL_ROUTE_DISABLED`/`MODEL_CONTEXT_WINDOW_REQUIRED`/`MODEL_MAX_OUTPUT_TOKENS_REQUIRED`）；非法输入返回 400 `ADMIN_INPUT_INVALID`。
+错误：未知场景返回 404 `SCENE_NOT_FOUND`；模型不存在返回 404 `MODEL_NOT_FOUND`；修订号冲突返回 409 `SETTINGS_CONFLICT`；`enabled=true` 时任一绑定模型的目标操作路由缺失、停用或运行未就绪返回对应 409（`ADAPTER_PENDING`/`MODEL_ROUTE_DISABLED`/`MODEL_CONTEXT_WINDOW_REQUIRED`/`MODEL_MAX_OUTPUT_TOKENS_REQUIRED`）。`image.inpaint` 路由缺少[原生 PNG 蒙版编辑资格](../providers.md#局部涂抹重绘)时返回 409 `SCENE_MODEL_CAPABILITY_MISMATCH`。非法输入返回 400 `ADMIN_INPUT_INVALID`。
 
 副作用：在单事务内按 `catalog_models (C 序) → model_routes → scene_bindings` 锁序核验并持久化 `mio_provider_scene_bindings` 与 `mio_provider_scene_binding_models`，同步写入 `dynamic_model.update` 审计日志。
 

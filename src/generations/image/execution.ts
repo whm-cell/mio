@@ -1,8 +1,95 @@
 import type { LogContext } from '@mio/foundation/logging';
 import type { ImageDriver, ImageInput, ImageRouteConfig } from './contracts.ts';
-import type { ImageAdmissionSnapshot } from '../../providers/contracts.ts';
+import type {
+  AccountCredentialSnapshot,
+  ImageCapabilityMetadata,
+} from '../../providers/contracts.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
 import type { HistoryContext } from '../../asset-library/contracts.ts';
+
+export type ImageRouteTarget =
+  | { readonly kind: 'model'; readonly modelRef: string }
+  | { readonly kind: 'scene'; readonly sceneKey: string };
+
+export interface FrozenImageCandidate {
+  readonly modelKey: string;
+  readonly modelRef: string;
+  readonly modelId: string;
+  readonly vendor: string;
+  readonly profile: ImageDriver;
+  readonly adaptationVersion: number;
+  readonly route: ImageRouteConfig;
+  readonly input: ImageInput;
+  readonly expiresAt: number;
+  readonly async?: ImageCapabilityMetadata['async'];
+}
+
+type SharedSceneInput = 'prompt' | 'image' | 'images' | 'mask';
+export type FrozenSceneCandidate = Omit<FrozenImageCandidate, 'input'> & {
+  readonly input: Omit<ImageInput, SharedSceneInput>;
+};
+
+export interface FrozenImageSceneRouting {
+  readonly sceneKey: string;
+  readonly sceneRevision: number;
+  readonly candidateIndex: number;
+  readonly candidates: readonly FrozenSceneCandidate[];
+}
+
+export function freezeSceneCandidate({
+  input,
+  ...candidate
+}: FrozenImageCandidate): FrozenSceneCandidate {
+  const { prompt, image, images, mask, ...options } = input;
+  void prompt;
+  void image;
+  void images;
+  void mask;
+  return { ...candidate, input: options };
+}
+
+export function activateSceneCandidate(
+  command: GenerationRequest,
+  scene: FrozenImageSceneRouting,
+  candidateIndex: number,
+): GenerationRequest {
+  const { profile, route, expiresAt, input } = scene.candidates[candidateIndex]!;
+  const { prompt, image, images, mask } = command.input;
+  return {
+    ...command,
+    profile,
+    route,
+    expiresAt,
+    input: {
+      ...input,
+      prompt,
+      ...(image === undefined ? {} : { image }),
+      ...(images === undefined ? {} : { images }),
+      ...(mask === undefined ? {} : { mask }),
+    },
+    sceneRouting: { ...scene, candidateIndex },
+  };
+}
+
+export function imageCandidateAdmission(candidate: FrozenImageCandidate | FrozenSceneCandidate) {
+  const { modelKey, modelRef, modelId, vendor, profile, adaptationVersion, input, async } =
+    candidate;
+  return {
+    modelKey,
+    modelRef,
+    modelId,
+    vendor,
+    profile,
+    adaptationVersion,
+    ...(async === undefined ? {} : { async }),
+    operation:
+      input.operation === 'outpaint'
+        ? 'image.outpaint'
+        : input.operation === 'edit'
+          ? 'image.edit'
+          : 'image.generate',
+  };
+}
 
 /** Trusted application metadata, never part of the public compute request body. */
 export interface ImageBusinessHistory {
@@ -22,6 +109,7 @@ export interface GenerationRequest {
   profile: ImageDriver;
   route: ImageRouteConfig;
   input: ImageInput;
+  readonly sceneRouting?: FrozenImageSceneRouting;
   readonly history?: ImageBusinessHistory;
   readonly source?: 'workbench';
 }
@@ -82,7 +170,7 @@ export interface GenerationExecution {
   async_deadline: Date | null;
   phase: 'ready' | 'submitting' | 'waiting' | 'querying' | 'materializing' | 'done';
   claim_id: string;
-  snapshot: ImageAdmissionSnapshot | null;
+  snapshot: AccountCredentialSnapshot | null;
   checkpoint: CheckpointRef | null;
 }
 

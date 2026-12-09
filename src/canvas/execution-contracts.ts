@@ -1,6 +1,6 @@
 import type { MediaRequest } from '@mio/compute-contracts';
 import type { ImageRequestParameters } from '../generations/image/contracts.ts';
-import type { ImageBusinessHistory } from '../generations/image/execution.ts';
+import type { ImageBusinessHistory, ImageRouteTarget } from '../generations/image/execution.ts';
 import type { VideoBusinessCreateRequest } from '../generations/video/business.ts';
 import type { ChatSelection, ModelObservation } from '../providers/contracts.ts';
 import type { CanvasResult, NodeKind, UsedInput } from './contracts.ts';
@@ -69,7 +69,7 @@ export type ExecutionInput =
       (
         | {
             readonly operation: RemoteImageOperation;
-            readonly modelRef: string;
+            readonly routeTarget: ImageRouteTarget;
             readonly parameters: CanvasImageParameters;
           }
         | {
@@ -130,19 +130,20 @@ export type PreparedMediaExecution =
       readonly inputAssetIds: readonly string[];
     };
 
+type PreparedImage = {
+  readonly operation: RemoteImageOperation;
+  readonly history?: ImageBusinessHistory;
+  readonly providerPrompt?: string;
+  readonly displayPrompt: string | null;
+  readonly parameters: Omit<ImageRequestParameters, 'prompt'>;
+  readonly sources: readonly FrozenSource[];
+  readonly selectedSlots: readonly { positionId: string; assetId: string }[];
+  readonly inputAssetIds: readonly string[];
+};
+
 export type PreparedExecution =
   | PreparedMediaExecution
-  | {
-      readonly operation: RemoteImageOperation;
-      readonly modelRef: string;
-      readonly history?: ImageBusinessHistory;
-      readonly providerPrompt?: string;
-      readonly displayPrompt: string | null;
-      readonly parameters: Omit<ImageRequestParameters, 'prompt'>;
-      readonly sources: readonly FrozenSource[];
-      readonly selectedSlots: readonly { positionId: string; assetId: string }[];
-      readonly inputAssetIds: readonly string[];
-    }
+  | (PreparedImage & ({ readonly routeTarget: ImageRouteTarget } | { readonly modelRef: string }))
   | {
       readonly operation: 'image.transform';
       readonly sourceAssetId: string;

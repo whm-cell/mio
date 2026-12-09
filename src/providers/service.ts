@@ -60,6 +60,26 @@ function capabilityVersion(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('base64url');
 }
 
+function sceneRouteError(code: Extract<SceneRouteResolution, { ok: false }>['code']) {
+  return new ProviderError(
+    code === 'PROVIDER_NOT_CONFIGURED' || code === 'SCENE_NOT_FOUND'
+      ? HTTP_STATUS.NOT_FOUND
+      : HTTP_STATUS.CONFLICT,
+    code,
+  );
+}
+
+export type SceneRouteProvider = Pick<ProviderService, 'resolveSceneRouteCandidates'>;
+
+export async function assertSceneRouteAvailable(
+  providers: Partial<SceneRouteProvider> | undefined,
+  ownerId: string,
+  sceneKey: string,
+) {
+  const state = await providers?.resolveSceneRouteCandidates?.({ userId: ownerId }, sceneKey);
+  if (!state?.ok) throw sceneRouteError(state?.code ?? 'PROVIDER_NOT_CONFIGURED');
+}
+
 function imageAccountSnapshot(row: ProviderSceneAccountRow) {
   return {
     ...serializeCredentialSnapshot(row),
@@ -365,13 +385,7 @@ export function createProviderService(
       sceneKey: string,
     ): Promise<SceneImageAdmissionSnapshot> {
       const state = await sceneState(actor, sceneKey, 'image.generate');
-      if (!state.ok)
-        throw new ProviderError(
-          state.code === 'PROVIDER_NOT_CONFIGURED' || state.code === 'SCENE_NOT_FOUND'
-            ? HTTP_STATUS.NOT_FOUND
-            : HTTP_STATUS.CONFLICT,
-          state.code,
-        );
+      if (!state.ok) throw sceneRouteError(state.code);
       return {
         ...imageAccountSnapshot(state.provider),
         sceneKey: state.scene.sceneKey,
@@ -386,7 +400,7 @@ export function createProviderService(
         ),
       };
     },
-    openImageSnapshot(ownerId: string, snapshot: ImageAdmissionSnapshot): string {
+    openImageSnapshot(ownerId: string, snapshot: AccountCredentialSnapshot): string {
       assertOpen();
       return decryptCredentialSnapshot(ownerId, snapshot, config);
     },

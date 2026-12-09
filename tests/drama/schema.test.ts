@@ -77,6 +77,61 @@ it('requires the single director_meta column to be jsonb, non-null, and default 
   await expect(checkDramaSchema(f.pool)).resolves.toBeUndefined();
 });
 
+it('migrates legacy model tasks and requires exactly one route target on every task', async () => {
+  const f = await schemaFixture();
+  await f.pool.query(dramaSchemaSQL);
+  await f.pool
+    .query(`ALTER TABLE mio_drama_tasks DROP CONSTRAINT mio_drama_tasks_route_target_check,
+    DROP COLUMN scene_key, ALTER COLUMN model_ref SET NOT NULL`);
+  const {
+    rows: [project],
+  } = await f.pool.query<{ id: string }>(`
+    INSERT INTO mio_drama_projects(owner_id,name,aspect_ratio,creation_mode,visual_style,language)
+      VALUES('fixture','路由迁移','16:9','dialogue','水彩','zh-CN') RETURNING id`);
+  const legacy = randomUUID();
+  await f.pool.query(
+    `INSERT INTO mio_drama_tasks(id,owner_id,project_id,request_id,base_revision,action,
+    model_ref,template_version,snapshot,credential_snapshot,input)
+    VALUES($1,'fixture',$2,gen_random_uuid(),1,'subject_edit','onelink:model:legacy','fixture','{}','{}','[]')`,
+    [legacy, project!.id],
+  );
+  await f.pool.query(dramaSchemaSQL);
+  const scene = randomUUID();
+  const insert = (model: string | null, sceneKey: string | null, id = randomUUID()) =>
+    f.pool.query(
+      `INSERT INTO mio_drama_tasks(id,owner_id,project_id,request_id,base_revision,action,
+      model_ref,scene_key,template_version,snapshot,credential_snapshot,input)
+      VALUES($1,'fixture',$2,gen_random_uuid(),1,'subject_edit',$3,$4,'fixture','{}','{}','[]')`,
+      [id, project!.id, model, sceneKey],
+    );
+  await insert(null, 'image.inpaint', scene);
+  await f.pool.query(dramaSchemaSQL);
+  await expect(checkDramaSchema(f.pool)).resolves.toBeUndefined();
+  expect(
+    (
+      await f.pool.query(
+        'SELECT model_ref,scene_key,input FROM mio_drama_tasks WHERE id=ANY($1::uuid[]) ORDER BY scene_key NULLS FIRST',
+        [[legacy, scene]],
+      )
+    ).rows,
+  ).toEqual([
+    { model_ref: 'onelink:model:legacy', scene_key: null, input: [] },
+    { model_ref: null, scene_key: 'image.inpaint', input: [] },
+  ]);
+  for (const [model, sceneKey] of [
+    [null, null],
+    ['legacy-explicit', 'image.inpaint'],
+  ] as const)
+    await expect(insert(model, sceneKey)).rejects.toMatchObject({
+      code: '23514',
+      constraint: 'mio_drama_tasks_route_target_check',
+    });
+  await f.pool.query(
+    'ALTER TABLE mio_drama_tasks DROP CONSTRAINT mio_drama_tasks_route_target_check',
+  );
+  await expect(checkDramaSchema(f.pool)).rejects.toThrow('invalid mio_drama_tasks route target');
+});
+
 it('fences every owned table after closure and bounds cleanup without parent cascades bypassing the batch', async () => {
   const f = await schemaFixture();
   await f.pool.query(dramaSchemaSQL);

@@ -45,7 +45,7 @@ import {
 } from './storyboard-task-contracts.ts';
 import type { StoryboardTaskRow } from './storyboard-task-contracts.ts';
 
-const taskViewColumns = `id,owner_id AS "ownerId",project_id AS "projectId",request_id AS "requestId",base_revision AS "baseRevision",action,item_id AS "itemId",state,model_ref AS "modelRef",template_version AS "templateVersion",output,observations,error_code AS "errorCode",settled_revision AS "settledRevision"`;
+const taskViewColumns = `id,owner_id AS "ownerId",project_id AS "projectId",request_id AS "requestId",base_revision AS "baseRevision",action,item_id AS "itemId",state,model_ref AS "modelRef",scene_key AS "sceneKey",template_version AS "templateVersion",output,observations,error_code AS "errorCode",settled_revision AS "settledRevision"`;
 export const taskColumns = `${taskViewColumns},snapshot,input,script_progress AS "scriptCheckpoint"`;
 export const structuredTaskPredicate = `action IN
   ('script_confirm','script_resplit','episode_regenerate','script_blueprint_refresh','episode_script_generate','subject_extract','subject_fields','storyboard_generate','storyboard_rework')`;
@@ -109,6 +109,7 @@ export function taskView(row: TaskViewRow) {
     itemId: row.itemId,
     state: row.state,
     modelRef: row.modelRef,
+    ...('sceneKey' in row && row.sceneKey !== null ? { sceneKey: row.sceneKey } : {}),
     templateVersion: row.templateVersion,
     output:
       row.action === 'subject_extract' || row.action === 'subject_fields'

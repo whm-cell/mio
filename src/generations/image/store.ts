@@ -4,7 +4,7 @@ import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
-import { utcISOString } from '@mio/foundation/time';
+import { epochMs, utcISOString } from '@mio/foundation/time';
 import {
   IMAGE_GLOBAL_QUOTA,
   IMAGE_USER_QUOTA,
@@ -12,10 +12,15 @@ import {
   imageOutputIndex,
   projectWorkbenchImageParameters,
 } from './contracts.ts';
-import type { ImageAdmissionSnapshot } from '../../providers/contracts.ts';
+import type {
+  AccountCredentialSnapshot,
+  ImageAdmissionSnapshot,
+} from '../../providers/contracts.ts';
+import { activateSceneCandidate, imageCandidateAdmission } from './execution.ts';
 import type {
   CheckpointRef,
   GeneratedObject,
+  FrozenSceneCandidate,
   GenerationExecution,
   GenerationRequest,
   ImageQueryOutcome,
@@ -222,8 +227,12 @@ export class GenerationStore {
     requestId: string,
     hash: string,
     command: GenerationRequest,
-    admitted: Record<string, unknown>,
-    snapshot: ImageAdmissionSnapshot,
+    admitted: Pick<
+      ImageAdmissionSnapshot,
+      'providerConfigId' | 'providerRevision' | 'credentialVersion' | 'catalogVersion'
+    > &
+      ReturnType<typeof imageCandidateAdmission>,
+    snapshot: AccountCredentialSnapshot,
     existingRequest?: {
       includeToolDefaults: boolean;
       matches: (previous: ImageRequestRecord) => boolean;
@@ -246,7 +255,7 @@ export class GenerationStore {
       }
       await capacity(client, owner);
       const async = command.input.async
-        ? (command.route.paramSpec.async ?? snapshot.capabilityMetadata.image?.async)
+        ? (command.route.paramSpec.async ?? admitted.async)
         : undefined;
       await client.query(
         `INSERT INTO mio_image_jobs(id,owner_id,request_id,input_hash,command,admitted,route_snapshot,async_max_queries,async_deadline,state)
@@ -371,6 +380,43 @@ export class GenerationStore {
         )
       ).rowCount,
     );
+  }
+
+  async advanceSceneCandidate(row: GenerationExecution): Promise<FrozenSceneCandidate | undefined> {
+    const scene = row.command.sceneRouting;
+    if (!scene) return;
+    const candidateIndex = scene.candidateIndex + 1;
+    const candidate = scene.candidates[candidateIndex];
+    if (!candidate || candidate.expiresAt <= epochMs()) return;
+    const command = activateSceneCandidate(row.command, scene, candidateIndex);
+    const { route, input, expiresAt } = command;
+    const { async: oldAsync, ...previous } = row.admitted;
+    void oldAsync;
+    const admitted = { ...previous, ...imageCandidateAdmission(candidate) };
+    const async = input.async ? (route.paramSpec.async ?? candidate.async) : undefined;
+    const projection = [
+      row.id,
+      JSON.stringify(command),
+      JSON.stringify(admitted),
+      JSON.stringify(route),
+      async?.maxQueries ?? null,
+      async ? new Date(expiresAt) : null,
+    ];
+    return transaction(this.pool, async (client) => {
+      const advanced = await client.query(
+        `UPDATE mio_image_executions SET phase='ready',claim_id=NULL,updated_at=now()
+         WHERE job_id=$1 AND claim_id=$2 AND phase='submitting' RETURNING job_id`,
+        [row.id, row.claim_id],
+      );
+      if (!advanced.rowCount) return undefined;
+      await client.query(
+        `UPDATE mio_image_jobs SET command=$2,admitted=$3,route_snapshot=$4,
+         async_max_queries=$5,async_deadline=$6,state='accepted',error_code=NULL,next_query_at=NULL
+         WHERE id=$1`,
+        projection,
+      );
+      return candidate;
+    });
   }
 
   async terminal(row: GenerationExecution, state: string, code: string | null): Promise<void> {

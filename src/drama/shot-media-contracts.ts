@@ -3,7 +3,7 @@ import type { AudioJobService } from '../audio/jobs/service.ts';
 import type { AudioBusinessHistory, createAudioStore } from '../audio/jobs/store.ts';
 import type { ImageGeometry, ImageRequestParameters } from '../generations/image/contracts.ts';
 import type { ImageBusinessHistory } from '../generations/image/execution.ts';
-import type { TaskRow, RevisionInput } from './script-contracts.ts';
+import type { DramaImageTaskRoute, TaskRow, RevisionInput } from './script-contracts.ts';
 import type { MediaBusinessContext, MediaBusinessRequest } from '../compute/media/model.ts';
 import type { createMediaService } from '../compute/media/service.ts';
 import type { CandidateEditInput, SubjectImageParameters } from './subject-contracts.ts';
@@ -94,11 +94,13 @@ export interface ShotAudioResult {
 export type ShotMediaResult = ShotImageResult | ShotAudioResult;
 
 export const shotMediaActions = ['shot_image', 'shot_image_edit', 'shot_audio'] as const;
-export interface ShotMediaTaskRow extends Omit<TaskRow, 'action' | 'input' | 'output'> {
-  readonly action: (typeof shotMediaActions)[number];
+export type ShotMediaTaskRow = Omit<TaskRow, 'action' | 'input' | 'output' | 'modelRef'> & {
   readonly input: ShotMediaPlan;
   readonly output: readonly ShotMediaResult[] | null;
-}
+} & (
+    | { readonly action: 'shot_audio'; readonly modelRef: string; readonly sceneKey: null }
+    | (DramaImageTaskRoute & { readonly action: 'shot_image' | 'shot_image_edit' })
+  );
 
 export type DramaMedia = Pick<
   ReturnType<typeof createMediaService>,

@@ -5,6 +5,7 @@ import type { CopyInput } from './contracts.ts';
 import type { DramaStore } from './store.ts';
 import type { PromptRuntime } from '../prompts/runner.ts';
 import type { ProviderPrincipal } from '../providers/contracts.ts';
+import type { SceneRouteProvider } from '../providers/service.ts';
 import type { DramaProviders } from './tasks.ts';
 import type {
   AdoptionInput,
@@ -45,6 +46,7 @@ import type {
   SubjectGenerationInput,
   SubjectBatchGenerationInput,
   CandidateEditInput,
+  LegacyCandidateModelEdit,
 } from './subject-contracts.ts';
 import type { AssetLibraryService } from '../asset-library/service.ts';
 import type { DramaImportKind } from '../asset-library/project-files.ts';
@@ -60,7 +62,7 @@ import type {
 /** Tracks admitted local work so plugin retirement never closes its pool under a request. */
 export interface DramaPorts {
   readonly runtime?: PromptRuntime;
-  readonly providers?: DramaProviders;
+  readonly providers?: DramaProviders & Partial<SceneRouteProvider>;
   readonly conversations?: () => DramaConversations | undefined;
   readonly images?: () => DramaImages | undefined;
   readonly subjectImageConcurrency?: () => number;
@@ -74,6 +76,14 @@ export interface DramaPorts {
 }
 
 type DramaLane = 'dispatch' | 'llm' | 'export';
+
+function normalizeCandidateEdit(
+  input: CandidateEditInput | LegacyCandidateModelEdit,
+): CandidateEditInput {
+  if (input.mode !== 'model' || !('modelRef' in input)) return input;
+  const { modelRef, ...request } = input;
+  return { ...request, routeTarget: { kind: 'model', modelRef } };
+}
 
 export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
   const runner =
@@ -310,13 +320,18 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
         current.subjectImages.create(actor.userId, id, input),
       );
     },
-    editCandidate(actor: ProviderPrincipal, id: string, input: CandidateEditInput) {
+    editCandidate(
+      actor: ProviderPrincipal,
+      id: string,
+      request: CandidateEditInput | LegacyCandidateModelEdit,
+    ) {
+      const input = normalizeCandidateEdit(request);
       if (input.mode === 'uploaded')
         return run((current) => current.subjectMedia.uploadedEdit(actor.userId, id, input));
       if (ports.images?.() === undefined)
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
       return runAndWake('dispatch', (current) =>
-        current.subjectImages.edit(actor.userId, id, input),
+        current.subjectImages.edit(actor.userId, id, input, ports.providers),
       );
     },
     importScript(
@@ -412,10 +427,16 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
       if (result.state === 'unknown') wake('export');
       return result;
     },
-    editShotImage(ownerId: string, shotId: string, input: ShotImageEditInput) {
+    editShotImage(
+      ownerId: string,
+      shotId: string,
+      request: ShotImageEditInput | LegacyCandidateModelEdit,
+    ) {
+      const input = normalizeCandidateEdit(request);
       if (input.mode === 'model' && ports.images?.() === undefined)
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
-      const edit = (current: DramaStore) => current.shotMedia.editImage(ownerId, shotId, input);
+      const edit = (current: DramaStore) =>
+        current.shotMedia.editImage(ownerId, shotId, input, ports.providers);
       return input.mode === 'model' ? runAndWake('dispatch', edit) : run(edit);
     },
     createCopy(ownerId: string, projectId: string, input: CopyInput) {

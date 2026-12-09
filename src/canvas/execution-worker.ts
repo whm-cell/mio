@@ -70,18 +70,20 @@ async function imageExecution(
       ...request.parameters,
       prompt: request.providerPrompt ?? visibleImagePrompt(request),
     };
+    const route =
+      'routeTarget' in request
+        ? request.routeTarget.kind === 'model'
+          ? request.routeTarget.modelRef
+          : request.routeTarget
+        : request.modelRef;
     // The matching native admission checks the original hash even when its reply was lost.
-    job =
-      request.history === undefined
-        ? await image.createImage(actor, row.id, request.modelRef, parameters, { signal })
-        : await image.createBusinessImage(
-            actor,
-            row.id,
-            request.modelRef,
-            parameters,
-            request.history,
-            { signal },
-          );
+    if (request.history === undefined) {
+      if (typeof route !== 'string') throw new Error('CANVAS_IMAGE_OPERATION_INVALID');
+      job = await image.createImage(actor, row.id, route, parameters, { signal });
+    } else
+      job = await image.createBusinessImage(actor, row.id, route, parameters, request.history, {
+        signal,
+      });
   } else job = await image.getImage(actor, row.downstream_id);
   const check = (view: ImageJob) =>
     ['materialization_failed', 'failed', 'unknown'].includes(view.status)

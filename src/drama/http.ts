@@ -789,15 +789,29 @@ function candidateEdit(body: Record<string, unknown>, allowOutpaint = false): Sh
   const model = {
     ...common,
     mode,
-    modelRef: text(body.modelRef, 512, true),
     instruction: text(body.instruction, 8000, true),
   };
-  if (body.operation === undefined)
-    return { ...model, parameters: imageParameters(body.parameters) };
+  if (body.operation === undefined) {
+    const parameters = imageParameters(body.parameters);
+    if (parameters.maskAssetId !== undefined) {
+      if (Object.hasOwn(body, 'modelRef')) invalid();
+      return { ...model, routeTarget: { kind: 'scene', sceneKey: 'image.inpaint' }, parameters };
+    }
+    return {
+      ...model,
+      routeTarget: { kind: 'model', modelRef: text(body.modelRef, 512, true) },
+      parameters,
+    };
+  }
   const operation = choice(body.operation, ['outpaint']);
   const { geometry, ...parameters } = object(body.parameters);
   if (!validImageGeometry(geometry)) invalid();
-  return { ...model, operation, parameters: { ...imageParameters(parameters), geometry } };
+  return {
+    ...model,
+    routeTarget: { kind: 'model', modelRef: text(body.modelRef, 512, true) },
+    operation,
+    parameters: { ...imageParameters(parameters), geometry },
+  };
 }
 function domainHistoryQuery(
   params: URLSearchParams,

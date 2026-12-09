@@ -20,7 +20,7 @@
 
 `mio_provider_platform_defaults` 由供应商显式迁移创建。主键 `(provider_type, usage)` 为 OneLink 的 chat、image、video、voice、music 分别保留一个位置。升级扩大用途 CHECK 并保留已有平台默认和个人偏好。精确的 `(provider_type, raw_model_id)` 外键指向平台目录并限制删除。记录包含可空的 `updated_by` 和必填的 `updated_at`。供应商启动只读核对列类型、用途 CHECK 和组合主外键。管理服务关闭时，供应商仍读取同一张表。
 
-`mio_provider_scene_bindings` 与 `mio_provider_scene_binding_models` 同样由供应商显式迁移创建并纳入启动只读检查，保存闭合垂直业务注册表（`DYNAMIC_SCENE_REGISTRY`，首期包含 `image.smart_upscale` 智能超清）的启停、乐观锁版本、主模型（`priority=0`）及至多 5 个有序降级模型（`priority=1..5`）。明细表以 `(scene_key, raw_model_id)` 唯一约束防止重复绑定，并以 `ON DELETE RESTRICT` 外键指向 `mio_provider_catalog_models`。垂直业务解析通过 `ProviderService.resolveSceneRouteCandidates(actor, sceneKey)` 直读当前绑定与路由：仅校验用户凭据状态、场景已启用及对应操作路由就绪，不要求被绑定模型在 C 端普通目录公开（`user_visible` 仅控制普通 C 端目录可见性与公开选模准入）；主备均不可用或场景未启用时快速失败返回 `SCENE_NOT_ENABLED` / `SCENE_MODEL_UNAVAILABLE`，不静默回退平台默认。运行时出站失败降级严格限于上游明确 `429`/`5xx`/`404` 白名单，超时结果未知、`401`/`403` 与 `400` 严禁重发降级。删除仍被垂直业务引用的模型，或停用、删除、改坏已启用垂直业务引用的操作路由，均返回 `409 SCENE_BINDING_IN_USE` 并回滚整笔事务；将模型 `user_visible` 切换为 `false` 不受垂直业务引用阻断。
+`mio_provider_scene_bindings` 与 `mio_provider_scene_binding_models` 由供应商显式迁移创建，启动时只读核对。闭合注册表包含智能超清 `image.smart_upscale` 和局部涂抹重绘 `image.inpaint`。绑定保存启停、修订、主模型（`priority=0`）及至多 5 个按优先级排列的备选。明细以 `(scene_key, raw_model_id)` 防止重复绑定，并以 `ON DELETE RESTRICT` 外键指向平台模型。
 
 升级幂等回填平台 UUID 和偏好、实测的 raw ID，删除旧补录开关及旧人工补行的合成元数据，保留这些行的历史 UUID 和用户覆盖。无启用路由的可见模型在迁移中下架。历史 `model_policies` 与匹配启用路由的 `model_adaptations` 继续先回填再退役。新写入模型默认下架；初次由路由导入登记的模型按该批是否有启用路由决定初始可见性。
 
@@ -33,6 +33,16 @@
 旧 92 项数据原样保存在[测试参考](../tests/providers/fixtures/onelink-legacy-snapshot.ts)，不为任何用户 seed 成员或适配。生产代码和构建不依赖该文件；构建先清理生成的 dist，防止已移出模块残留在包中。
 
 供应商迁移同时创建或升级 `mio_provider_voices`、`mio_provider_voice_catalogs`、`mio_audio_jobs` 和 `mio_audio_records`，并扩展路由、验证和修订表的操作约束。同库启动检查对应类型与操作约束。按资产配置登记和读取试听、复刻样本、成品资产。启用管理后台时，使用它的显式迁移更新路由模板的操作约束。[音频 API](apis/audio.md) · [管理 API](apis/admin.md)
+
+## 局部涂抹重绘
+
+漫剧主体、镜头候选编辑及画布带 PNG 蒙版的编辑由平台独占选模。本人万联账号须启用且凭据未被拒绝，场景也须启用且至少有一条合格路由。当前合格协议为原生编码 multipart PNG 蒙版并可同步提交的 `openai-images`。路由须声明 `edit`、PNG 蒙版、至少一张参考图和有效的编辑路径。场景可使用平台隐藏或被本人普通图片偏好禁用的模型。普通图片选模仍按上架和个人偏好检查。
+
+图片任务在一条只读 SQL 中读取本人加密凭据、默认水印、场景绑定修订和有序候选，按本次输入筛选并冻结可执行候选。源图和蒙版引用本人已就绪的资产。蒙版须为 PNG，同一资产兼作两者时只核验一次。显式参数及蒙版原样参与路由校验。候选全部不兼容时返回 `409 IMAGE_OPERATION_UNSUPPORTED`。显式异步提交还须有可执行的异步适配。整份落库命令上限为 160,000 UTF-8 字节，共用一份提示词和资产引用。凭据密文只写入执行表的共享快照，发送时解密。任务重放沿用原场景身份和已冻结候选。
+
+提交遭遇明确 `429` 或供应商确认型号不存在的 `404` 时，执行器才可按冻结顺序切换下一候选。原生协议下裸 `503`、裸 `404`、超时、断网和无法确认的成功回执按原次提交结果处理，未知结果只提交一次。`400`、`401`、`403`、已返回图像、已取得异步任务 ID 和后续轮询失败都不会切换型号。切换完成后记录脱敏 `IMAGE_SCENE_FALLBACK`，成功实测归属实际产出结果的型号。
+
+删除已绑定模型，或停用、删除、改坏已启用场景所用路由，返回 `409 SCENE_BINDING_IN_USE` 并回滚事务。管理员可独立调整普通目录可见性。场景的公开就绪状态见[供应商目录接口](apis/providers.md#get-apiv1providersonelinkmodels)。
 
 ## 凭据与资源
 

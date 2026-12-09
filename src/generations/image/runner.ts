@@ -1,6 +1,7 @@
 import { epochMs, monotonicMs } from '@mio/foundation/time';
 import { createLogger } from '@mio/foundation/logging';
 import type { ProviderService } from '../../providers/service.ts';
+import { isRetryableSceneFailure } from '../../providers/scene-routing.ts';
 import { readGenerationReferences } from '../reference-reads.ts';
 import { imageReferencesWithinBudget, isImageDriver } from './contracts.ts';
 import type { ImageAssetRef } from './contracts.ts';
@@ -270,6 +271,33 @@ export function createGenerationRunner(
           ...(observed && 'requestId' in observed ? { requestId: observed.requestId } : {}),
           errorCode,
         });
+      }
+      const scene = row.command.sceneRouting;
+      const observed = result.observation;
+      const status =
+        httpStatus ?? (observed && 'statusCode' in observed ? observed.statusCode : undefined);
+      if (
+        scene &&
+        !expiredBeforeSend &&
+        !bounded.aborted &&
+        isRetryableSceneFailure({
+          ...(status === undefined ? {} : { status }),
+          code: errorCode,
+          outcomeUnknown: result.state === 'unknown',
+        })
+      ) {
+        const next = await store.advanceSceneCandidate(row);
+        if (next) {
+          log.warn('IMAGE_SCENE_FALLBACK', {
+            jobId: row.id,
+            sceneKey: scene.sceneKey,
+            fromModelId: input.model,
+            toModelId: next.modelId,
+            ...(status === undefined ? {} : { httpStatus: status }),
+            errorCode,
+          });
+          return;
+        }
       }
       await store.terminal(row, expiredBeforeSend ? 'rejected' : result.state, errorCode);
     }

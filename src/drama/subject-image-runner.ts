@@ -152,7 +152,7 @@ export class SubjectImageRunner {
               images.createBusinessImage(
                 actor,
                 target.requestId,
-                task.modelRef,
+                task.sceneKey === null ? task.modelRef : { kind: 'scene', sceneKey: task.sceneKey },
                 target.parameters,
                 target.history,
               )

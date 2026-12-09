@@ -1099,10 +1099,10 @@ describe('Routed vendor image protocols', () => {
       prompt: request.prompt,
       size: '1024x1024',
       response_format: 'b64_json',
-      sequential_image_generation: 'disabled',
-      stream: false,
       watermark: true,
     });
+    expect(JSON.parse(options?.body as string)).not.toHaveProperty('sequential_image_generation');
+    expect(JSON.parse(options?.body as string)).not.toHaveProperty('stream');
   });
 
   it('accepts the frozen Ark platform size through injected async submit and query', async () => {
@@ -2505,6 +2505,8 @@ it('resolves resolutionSizeMap tiers to wire pixels for OpenAI/Volcengine and lo
   );
   expect(volcBodies[0]).toMatchObject({ size: '2048x1152' });
   expect(volcBodies[0]).not.toHaveProperty('aspect_ratio');
+  expect(volcBodies[0]).not.toHaveProperty('sequential_image_generation');
+  expect(volcBodies[0]).not.toHaveProperty('stream');
 
   // Kling sends lowercase resolution ('2k') on wire
   const klingResRoute: ImageRouteConfig = {

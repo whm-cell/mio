@@ -39,6 +39,8 @@
 - **上游冻结与 `upstreamUpdated` 只读投影**：执行受理时在短事务内冻结直接上游节点的 `usedInputs: [{ nodeId, resultId, outputVersion }]`；`GET /canvases/{id}` 的节点摘要与 `GET /canvases/{id}/nodes/{nodeId}/results` 的批次记录直接返回 `usedInputs` 与节点当前 `outputVersion`，供前端本地精确计算“上游已更新”提示，无需额外轮询子接口。
 - **双层提示词分离与统一资产库单点委派**：画布多模态生成与编辑统一将用户可见 `displayPrompt`（二次编辑固定为 `null`，配音保留 `transcript`）传给统一资产库 U1 登记生成历史（一次四图对应四条同源历史与一个含四输出的节点批次；删单条历史仅隐藏历史，节点四输出保留），将服务端转义组装后的 `providerPrompt` 严格限制在下游模型请求内。画布项目与画布的 `DELETE` 固定只做**封存归档**（停止新执行、继续持有全部有效媒体引用）；仅删除媒体节点或清空独立输入槽并成功 `PATCH` 保存才逐位置释放对应画布引用。[删除与引用矩阵](../unified-asset-library/prd.md#6-删除与引用矩阵) · [回收站与物理清理](../unified-asset-library/prd.md#7-回收站与物理媒体清理)
 
+- **统一状态码与单一契约**：状态码复用 `@mio/foundation/http-status`（不引入 `422`）——入参格式非法、包含禁用 URL 字段或扁平数组含重复 ID 返 `400`；非本人或已入 GC 认领态资产返 `404`；`requestId` 异参、`baseRevision` 过期、`expectedOutputVersion` 不符或归档最后一张活动画布返 `409`。请求字段统一 `camelCase`，不兼容旧后端 `creation_session_id` 或 `snake_case` 别名，不为未立项能力预埋 `501` 空壳路由。
+
 ## 第 1 期 · 项目、多画布与保存
 
 **C0**　保留前端“活动画布项目至少保留一张活动画布”的不变量；画布项目表与漫剧项目表物理分离，**不包含 `visualStyle` 字段**（对齐前端画布项目无视觉风格校验）。按实测复杂节点图上限（如最多 2,400 个记录、4,800 条连线、单文档 `2 MiB`）为 `PATCH /canvases/{id}` 单独配置请求体读取上限（超限返回 `413`）。[文档序列化](https://github.com/miioo-aigc/miioo/blob/1c1b36339afb1f0db026d0809a3c688d285200c2/frontend/src/components/canvas/CanvasDocument.js#L253) · [请求读取器](../../../src/http-request.ts)
@@ -129,10 +131,3 @@
 ## 验收环境与首发决策
 
 业务联调使用正式前端入口（`VITE_CANVAS_DEV_MOCK=false`），覆盖双账号隔离与单账号双标签页并发保存；异常、冲突、部分成功与 `unknown` 恢复在常驻隔离回归环境用可控替身验证；图片、视频、音频、文本、媒体计算与私有 COS 闭环在常驻 `mio_dev` 环境执行有界最小规格实测。[常驻环境与回归边界](../../local-environments.md) · [验证与接受](../../coordination.md#验证与接受)
-
-## 开发反防御硬约束（供画布各期编码实现严格遵守）
-
-- **边界单次解析（Parse, Don't Validate）**：画布文档 Schema（节点唯一性、父组无环、连线与槽位一致性、禁用一切 URL/`blob:`/`data:` 字段、单位置 `assetId` 与 `materialId` 互斥）及请求参数仅在 `src/canvas/http.ts` 与文档解析入口完成**唯一一次**校验并转为只读强类型；图片/视频/音频路由参数上限唯一由下游各生成服务准入层校验，画布服务层严禁重复抄写模型参数校验逻辑。
-- **只读快照下传（禁 N+1 重查／禁深拷贝／禁重复去重表）**：外层按 owner 鉴权加载的画布快照、节点状态与事务句柄通过只读参数显式传递，禁止在循环内按节点逐条重查数据库，无原地修改需求时严禁使用 `structuredClone` 或 `JSON.parse(JSON.stringify(...))` 深拷贝整份 `2 MiB` 画布文档；资产引用保护与生成历史防重/墓碑唯一委托统一资产库服务层单点执行。
-- **快速失败与精确状态码（Fail Fast，复用 `@mio/foundation/http-status`）**：严禁引入未定义的 `422`；入参格式非法、包含禁用 URL 字段或扁平数组含重复 ID 统一返 `400`；非本人或已入 GC 认领态资产统一返 `404`；`requestId` 异参、`baseRevision` 过期、`expectedOutputVersion` 不符或归档最后一张活动画布统一返 `409`。严禁使用宽泛 `try/catch` 吞错，严禁用 `||` 覆盖合法的 `0`（如 `outputVersion: 0`、`index: 0`、`timestampSeconds: 0`）。
-- **零旧包袱兼容与零假桩接口**：严禁在 Mio 新画布接口中兼容旧后端 `creation_session_id`、`migrate-legacy`、`snake_case` 别名、文本节点多轮 `ConversationService` 回退分支，或为尚未立项的模型编辑预埋 `501` 空壳路由。

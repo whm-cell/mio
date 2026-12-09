@@ -203,10 +203,3 @@ flowchart LR
 | :------------------------------------------------------------------------ | :------- | :---------------------------------------------------------------------------------------------------- |
 | `estimateTokens` 的保守估算系数与 `templateVersion` 正则                  | P1       | P1 C0 对照典型中文剧本样本确认保守系数与版本命名正则，保证零外部依赖与确定性。                        |
 | `ModelObservation.purpose` 扩展枚举值、修复输出上限与在途并发硬上限默认值 | P2       | P2 C0 确认观测用途标识、修复调用可选 `maxOutputTokens` 收紧策略及单进程默认在途上限，与既有口径对齐。 |
-
-## 8. 开发反防御硬约束（供 P1/P2 编码实现严格遵守）
-
-- **边界单次解析（Parse, Don't Validate）**：外部模型原始文本仅在 `src/prompts/runner.ts` 与各业务 `Spec.parseAndValidate` 边界完成一次严格提取与类型收窄；通过校验的强类型 `TOutput` 进入业务服务与存储层后直接信任，禁止二次判空、重复 `typeof` 检查或重复 Schema 解析；多模态路由上限与操作校验唯一由 `src/generations/` 准入层执行，`src/prompts/` 严禁重复设卡。
-- **实体只读下传与非阻塞门控（禁重查／禁深拷贝／禁内存排队）**：上游已核验并冻结的 `ChatRuntimeSnapshot`、`ownerId`、`RefTable` 与业务输入快照通过只读参数显式下传，禁止在 `src/prompts/` 或 `src/dsh/prompt-caller.ts` 内重查数据库、Redis 或供应商表；禁止建立内存 FIFO 等待队列积压大请求（在途超限一律快速失败返回 `503`），禁止在 `onelink.ts` 路由级 `streamIdleTimeoutMs` 之外自建第二套流式空闲定时器；无原地修改需求时禁止使用 `structuredClone` 或 `JSON.parse(JSON.stringify(...))` 防御性深拷贝。
-- **快速失败（Fail Fast）**：除本文档明确声明的“首轮 `stop` 校验失败触发唯一 1 次修复调用”外，凡遇到 `minOutputTokens` 不足、非法 `reasoningEffort`、在途满载、JSON 提取失败（严禁使用正则贪婪扫描散文扣括号）、必填字段缺失或内部不变量违背，必须直接返回确定性错误或抛错中断；严禁使用宽泛 `try/catch` 吞错、严禁将 `unknown` 降级为可重试 `failed`、严禁在无业务定义处用 `??` 或 `||` 编造默认值（且不得误伤合法的 `0`、`false`、`""`）。
-- **零无证兼容与零线级篡改**：仅实现本文档列出的单一契约，禁止私自添加 `{{var}}` 模板引擎、通过 `onPayload` 等钩子篡改底层请求强塞 `response_format: { type: 'json_object' }`、历史字段别名、多模态编译器、漫剧专属 `@[Ref]` 散文语法、通用按字数盲切器、默认开启深度思考或失败时自动换模型降级路径。

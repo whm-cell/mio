@@ -342,7 +342,7 @@
 
 图片模板的可视化表单提供分辨率档位 × 比例矩阵或直传白名单、默认尺寸、输出张数上限和参考图张数上限。打开已有模板时保留已存声明。编辑时，从矩阵或直传白名单移除默认尺寸即同步清空该值。输出张数上限接受 1 到 16 的整数。设为 2 张及以上时启用 `allowExplicitN`，设为 1 张时保留原设置，原值缺省时启用。模板摘要展示声明的 `maxN`。OpenAI 路由在参考图上限大于 0 时声明生成和编辑，并填写编辑路径。其他驱动声明生成。异步配置保留查询模板、最大轮询次数和最长等待时间。固定输出格式在 `outputSpec.fixedOutputFormat` 设置，驱动默认值由路由配置保存。
 
-`pnpm admin:migrate --apply` 以 `route_templates_image_resolution_matrix_v2` 更新 `updated_by='system-seed'` 的图片模板。OpenAI 系列系统模板提供 1K、2K、3K、4K 四档与 8 种画幅。仅在旧矩阵迁移键尚未登记时补种 `seedream-5-pro`，使用 `ON CONFLICT DO NOTHING`。已修改的模板按管理员保存的内容保留。已完成相应种子迁移的模板删除后仍保持删除，已发布的业务路由由管理员单独维护。
+`pnpm admin:migrate --apply` 以 `route_templates_image_resolution_matrix_v2` 更新 `updated_by='system-seed'` 的图片模板，并以 `route_templates_image_protocol_cleanup_v1` 清理 `seedream-5`、`seedream-5-pro`、`openai-images` 系统种子模板中不再参与设定的 `sequentialImageGeneration`、`stream` 与 `responseFormat` 键。OpenAI 系列系统模板提供 1K、2K、3K、4K 四档与 8 种画幅。仅在旧矩阵迁移键尚未登记时补种 `seedream-5-pro`，使用 `ON CONFLICT DO NOTHING`。已修改的模板按管理员保存的内容保留。已完成相应种子迁移的模板删除后仍保持删除，已发布的业务路由由管理员单独维护。
 
 旧版升级还可清理系统种子聊天模板的历史默认输出预算，并以 `route_templates_video_voice_v1` 补充视频与语音原厂协议模板。聊天迁移仅清理 `openai-chat` 和 `anthropic-messages` 中操作为 `chat`、写入者为 `system-seed` 且值为 4096 的字段，并将结果写入种子历史。
 

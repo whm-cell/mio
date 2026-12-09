@@ -293,6 +293,101 @@ it.each([
   expect((await f.pool.query(select)).rows).toEqual(saved);
 });
 
+it('strips legacy Volcengine/OpenAI protocol defaults from system-seed templates once without touching custom templates or published routes', async () => {
+  const seedKey = 'route_templates_image_protocol_cleanup_v1';
+  const f = await providerSqlFixture(['doubao-seedream-5-5-261028']);
+  const loadTemplates = async () =>
+    new Map(
+      (
+        await f.pool.query<{
+          template_key: string;
+          updated_by: string;
+          route_template: { requestDefaults: Record<string, unknown> };
+        }>(
+          `SELECT template_key, updated_by, route_template
+             FROM mio_admin_route_templates
+            WHERE template_key IN ('seedream-5', 'seedream-5-pro', 'openai-images')`,
+        )
+      ).rows.map((row) => [row.template_key, row]),
+    );
+
+  // Fresh seed must omit the deprecated protocol keys.
+  const fresh = await loadTemplates();
+  expect(fresh.get('seedream-5')?.route_template.requestDefaults).toEqual({
+    defaultSize: '2K',
+    watermark: false,
+  });
+  expect(fresh.get('seedream-5-pro')?.route_template.requestDefaults).toEqual({
+    defaultSize: '2K',
+    watermark: false,
+  });
+  expect(fresh.get('openai-images')?.route_template.requestDefaults).toEqual({
+    defaultSize: '2K',
+  });
+
+  // Simulate legacy pre-cleanup rows: two system-seed templates + one admin-customized template.
+  await f.pool.query(
+    `UPDATE mio_admin_route_templates
+        SET route_template = jsonb_set(
+          route_template,
+          '{requestDefaults}',
+          '{"defaultSize":"2K","responseFormat":"b64_json","sequentialImageGeneration":"disabled","stream":false,"watermark":false}'::jsonb
+        )
+      WHERE template_key = 'seedream-5-pro'`,
+  );
+  await f.pool.query(
+    `UPDATE mio_admin_route_templates
+        SET route_template = jsonb_set(
+          route_template,
+          '{requestDefaults}',
+          '{"defaultSize":"2K","responseFormat":"b64_json"}'::jsonb
+        )
+      WHERE template_key = 'openai-images'`,
+  );
+  await f.pool.query(
+    `UPDATE mio_admin_route_templates
+        SET updated_by = 'fixture-admin',
+            route_template = jsonb_set(
+              route_template,
+              '{requestDefaults}',
+              '{"defaultSize":"2K","responseFormat":"url","sequentialImageGeneration":"disabled","stream":false,"watermark":false}'::jsonb
+            )
+      WHERE template_key = 'seedream-5'`,
+  );
+  await f.pool.query('DELETE FROM mio_admin_seed_history WHERE seed_key = $1', [seedKey]);
+
+  await f.pool.query(adminSchemaSQL);
+  const after = await loadTemplates();
+  expect(after.get('seedream-5-pro')?.route_template.requestDefaults).toEqual({
+    defaultSize: '2K',
+    watermark: false,
+  });
+  expect(after.get('openai-images')?.route_template.requestDefaults).toEqual({
+    defaultSize: '2K',
+  });
+  // Admin-edited template must be preserved untouched.
+  expect(after.get('seedream-5')?.route_template.requestDefaults).toEqual({
+    defaultSize: '2K',
+    responseFormat: 'url',
+    sequentialImageGeneration: 'disabled',
+    stream: false,
+    watermark: false,
+  });
+
+  // Re-running adminSchemaSQL is a no-op once seed_key is recorded.
+  await f.pool.query(
+    `UPDATE mio_admin_route_templates
+        SET route_template = jsonb_set(route_template, '{requestDefaults,responseFormat}', '"url"'::jsonb)
+      WHERE template_key = 'seedream-5-pro'`,
+  );
+  await f.pool.query(adminSchemaSQL);
+  expect((await loadTemplates()).get('seedream-5-pro')?.route_template.requestDefaults).toEqual({
+    defaultSize: '2K',
+    watermark: false,
+    responseFormat: 'url',
+  });
+});
+
 it('keeps the ordinary fallback, rejects missing explicit default budgets and protects an existing default', async () => {
   const id = 'explicit-chat-budget';
   const f = await providerSqlFixture([id]);

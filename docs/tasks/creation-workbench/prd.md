@@ -71,7 +71,13 @@
 
 ### 跨接口公共约定
 
-沿各域现行约定：登录 Cookie 身份，写请求校验精确 Origin 与 JSON 正文，字段 `camelCase`，响应 `no-store`，错误体 `{error:{code,message,requestId}}`，状态码取自 `@mio/foundation/http-status`。
+沿各域现行约定：登录 Cookie 身份，写请求校验精确 Origin 与 JSON 正文，字段 `camelCase`（不兼容旧前端下划线别名与旧版 4 字段历史游标），响应 `no-store`，错误体 `{error:{code,message,requestId}}`，状态码取自 `@mio/foundation/http-status`：
+
+- `400`：未知字段、冗余 `recordingText`/`auditionText`、不支持的参数或未开放的 `{...}` 分段情绪标记、非法脚本/标签、错误或旧版 4 字段游标；
+- `404`：生成/克隆提交中非本人或已进 GC 资产（`ASSET_NOT_FOUND`）、非本人或不存在认证素材（`MATERIAL_NOT_FOUND`）；
+- `409`：同键异参（`IDEMPOTENCY_CONFLICT` / `REQUEST_CONFLICT`）、能力版本过期（`VIDEO_CAPABILITIES_STALE`）、认证素材失效（`MATERIAL_NOT_ACTIVE`）、未就绪音色（`VOICE_UNAVAILABLE`）；
+- `503`：认证素材上游实时校验故障（`MATERIAL_VERIFICATION_UNAVAILABLE`）；
+- 唯一显式批量语义：`POST /api/v1/assets/resolve` 对缺失、他人、无权、回收态或已进 GC 资产一律按既有契约返回 HTTP `200` + `{ available: false }`。
 
 - **来源标记与类型边界**：工作台来源固定记为历史 `context_type = 'workbench'`，`project_id`、`context_id` 为空。类型层用可辨识联合类型（`{ contextType: 'workbench' } | ProjectHistoryContext`）仅放宽 `HistoryRegistration['context']`，保持 `contextHistory` / `markHistorySourceDeleted` 仍强制要求非空 `ProjectHistoryContext`（不引入多余判空）。为 `(owner_id, media_type, completed_at DESC NULLS LAST, history_seq DESC) WHERE state='active' AND context_type='workbench'` 增加部分索引；表列已可空，无需加列。
 - **输入参考持有生命周期**：
@@ -146,17 +152,3 @@
 - **验收分流**：
   - **后端仓必跑（AI 可独立完成）**：脱敏快照下满足“源成功创作媒体数 = 工作台活动历史 + 已删墓碑 + 单列残留”；老账号「我的资产」初始为空；`completedAt` 倒序且 `completedAt = null` 排后；旧多图按 `taskId` 归组；已删墓碑重跑不复活；迁移带参考图的工作台历史经 `historyId` 重签 `available: true`，彻底删除后释放 `history_input` 持有。
   - **外部前端仓联调与人工点测（交回人类 / `miioo` 仓库，不阻塞后端提交）**：`CreationPage.jsx` 移除静态字典与 Mock 后的双账号全链路走查（图片、视频含认证素材、配音含浏览器麦克风克隆、保存到我的资产、清空后回收站恢复、单选与批量下载、已下架模型重新编辑 UI 提示）。
-
-## 5. 开发反防御硬约束（供编码实现严格遵守）
-
-- **边界单次解析（Parse, Don't Validate）**：外部 HTTP 输入的字段白名单、UUID v4、URL 拒绝、槽位互斥、互斥上下文（`canvasId / dramaProjectId / historyId`）、`source=workbench`、脚本与标签格式仅在各域入口层（`src/asset-library/http.ts`、`src/generations/image/http.ts`、`src/generations/video/http.ts` + `contracts.ts`、`src/audio/http.ts`）校验并收窄一次；路由能力约束仅在各域准入层（`admission.ts`、`video-route.ts`、`audio/jobs/service.ts`）按路线配置校验一次。下游 `store.ts` / `execution-store.ts` / `gc.ts` 必须直接信任已收窄类型，禁止二次判空、二次 Schema 解析、像素宽高解码或按模型名写正则分支。
-- **实体与命令只读下传（禁重查／禁手拼副本／禁深拷贝）**：公开入口不新建 `src/workbench/`、顶层转发控制层或任务表，不经过 `ConversationService` 转发；`sourceSnapshot` 必须在登记历史时直接读取已落库的规整命令（`row.command.input` / `row.command.request` / `job.input`），禁止在 HTTP 层提前拼第二份参数副本，禁止内部函数重查数据库核验上游已鉴权主体或已加载配置，无原地修改需求时禁止 `structuredClone` / JSON 序列化深拷贝。历史筛选、批量清空、`history_input` 持有安装与 `purgeBatches` 释放均须单事务集合式 SQL 完成，禁止循环逐条查库。
-- **快速失败（Fail Fast）**：
-  - 未知字段、冗余 `recordingText`/`auditionText`、不支持的参数或标记（含未开放的 `{...}` 分段情绪）、非法脚本/标签、错误或旧版 4 字段游标 → `400`；
-  - 生成/克隆提交中非本人或已进 GC 资产 → `404 ASSET_NOT_FOUND`；非本人或不存在认证素材 → `404 MATERIAL_NOT_FOUND`；
-  - 同键异参 → `409 IDEMPOTENCY_CONFLICT` / `REQUEST_CONFLICT`；能力版本过期 → `409 VIDEO_CAPABILITIES_STALE`；认证素材失效 → `409 MATERIAL_NOT_ACTIVE`；未就绪音色 → `409 VOICE_UNAVAILABLE`；
-  - 认证素材上游实时校验故障 → `503 MATERIAL_VERIFICATION_UNAVAILABLE`；
-  - 唯一显式批量语义：`POST /api/v1/assets/resolve` 对缺失、他人、无权、回收态或已进 GC 资产一律按既有契约返回 HTTP `200` + `{ available: false }`。
-  - 严禁使用宽泛 `try/catch` 吞错，严禁用 `??` 或 `||` 编造默认值，严禁 falsy 判断覆盖合法的 `0`（`pitch: 0`、`outputIndex: 0`、`clearedCount: 0`、`durationSeconds: 0`）。
-- **零无证兼容与零暗中降级**：除正文显式声明的 `dsh/audio-tools.ts` 内部调用路径外，禁止在请求体加冗余 `source` 字段，禁止兼容 `miioo` 旧下划线字段名（如 `image_count`、`session_id`、`provider_params`、`recording_text`），禁止兼容旧版 4 字段历史游标，禁止把公开视频绕道 `createForBusiness` 制造无用的 `reserved` 补偿态，禁止把不支持的分段情绪暗中剥离折算为整段情绪，禁止在网关不支持时自建本地 ASR 兜底，禁止在 `unknown` 状态自动重发生成。
-- **验证分流与宿主机只读**：编码阶段以隔离 PG/Redis/RabbitMQ + 受控 COS/OneLink 替身自动化测试、M7 脱敏快照守恒测试及 `mio_dev` 最小规格真实生成作为完成标准；浏览器麦克风采集与权限释放、`miioo` `CreationPage.jsx` 瀑布流/动态面板交互、自定义预览域名内联播放归入人工后置点测清单（Apifox / Web UI / 外部前端仓），编码期间严禁在宿主机下载、安装或启动外部桌面软件。

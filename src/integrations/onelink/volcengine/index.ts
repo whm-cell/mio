@@ -67,13 +67,9 @@ export async function submitVolcengineImage(
       prompt: input.prompt,
       ...(effectiveSize !== undefined ? { size: effectiveSize } : {}),
       response_format: route.requestDefaults.responseFormat ?? 'b64_json',
-      sequential_image_generation:
-        requestedCount > 1
-          ? 'auto'
-          : (route.requestDefaults.sequentialImageGeneration ?? 'disabled'),
-      stream: route.requestDefaults.stream ?? false,
     };
     if (requestedCount > 1) {
+      requestBody.sequential_image_generation = 'auto';
       requestBody.sequential_image_generation_options = { max_images: requestedCount };
     }
     if (refs.length > 0) {

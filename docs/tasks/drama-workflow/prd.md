@@ -72,7 +72,7 @@ erDiagram
 
 ## 跨期接口约定
 
-下表路径均省略 `/api/v1`。私有接口使用登录 Cookie，写请求要求允许的精确 Origin 与 JSON 正文，错误格式统一为 `{error:{code,message,requestId}}`。
+下表路径均省略 `/api/v1`。私有接口使用登录 Cookie，写请求要求允许的精确 Origin 与 JSON 正文，错误格式统一为 `{error:{code,message,requestId}}`；请求统一采用 `camelCase` 与稳定资产 ID，不兼容旧后端 `snake_case` 别名或裸 URL 入参。
 
 1. **幂等与乐观锁**：所有创建、生成、编辑、发布、导入、复制请求均须携带客户端 UUIDv4 `requestId`（同作用域同输入重放原结果，异参返回 `409 REQUEST_CONFLICT`）；可编辑聚合根写入必须携带 `baseRevision`（过期返回 `409 REVISION_CONFLICT`）。
 2. **统一资产库单点委派**。资产归属与 `ready` 核验、显式业务引用增释、生成历史去重与不可复活墓碑、受控 URL 签发均由既有资产服务执行。漫剧遵循以下接入规则。[资产 API](../../apis/assets.md)
@@ -302,13 +302,3 @@ erDiagram
 | 远端 CI             | 对最终 Git 候选另取当前 `pnpm check` 结论，待证据齐备后按任务流程交回接受。                                                                                                                                             |
 
 [常驻环境](../../local-environments.md#自动化回归与人工数据) · [验证与接受](../../coordination.md#验证与接受)
-
-## 开发反防御硬约束（供 D1–D6 编码实现严格遵守）
-
-- **边界单次解析（Parse, Don't Validate）**：HTTP 请求体、路径与查询参数在 `src/drama/http.ts` 完成严格类型解析与字段白名单校验；模型原始输出在漫剧 Spec 的 `parseAndValidate` 完成结构、五字段闭集枚举与 `@[Ref]` 还原校验。业务服务与存储接收已收窄的强类型，路由上限由 `src/generations/` 统一检查。[分镜 Spec](../../../src/drama/storyboard-spec.ts)
-- **聚合根只读下传（禁自闭重查／禁深拷贝）**：外层已鉴权的 `ownerId` 及已按 owner 校验加载的 `Project / Episode / Subject / StoryboardSet` 快照通过只读参数显式下传，禁止内部辅助函数“为了保险”重复查库校验项目归属，无原地修改需求时严禁使用 `structuredClone` 或 `JSON.parse(JSON.stringify(...))` 深拷贝，严禁在统一资产库之外自建第二套历史去重表或墓碑检查。
-- **快速失败与严禁静默篡改（Fail Fast）**：
-  1. 分镜五字段枚举与 `4..15` 整数秒越界或缺失时必须判校验失败（走唯一 1 次修复后仍非法则直接报错），**严禁效仿旧后端用 `?? '中景'` / `?? '固定机位'` 静默塞默认值兜底**；
-  2. 超长文本是否切块必须在出站前由 `estimateTokens` 确定性判定，**严禁“先整集盲跑失败后再 `catch` 降级分片重跑”、严禁超过 `1+1` 的盲目重试、严禁暗中把用户选定模型偷换为 `flash` 模型**；
-  3. 严禁使用宽泛 `try/catch` 吞没数据库或下游异常返回空数组 `[]`，严禁用 `||` 覆盖合法的 `0`（如轨道静音 `volume: 0`、`offset: 0`）、`false` 或空串 `""`。
-- **零无证兼容与零隐式付费副作用**：`STORYBOARD_SET.episode_id` 等必填关联严格非空，禁止编写空分集分支或兼容旧后端 `snake_case`/裸 URL 入参；`PATCH` 更新角色 `voiceRef` 或项目 `narratorVoiceRef` 仅修改配置列，**严禁在后台隐式级联触发全项目分镜付费 TTS 重跑**；候选删除时不自动暗中篡改晋升其他候选为定稿。

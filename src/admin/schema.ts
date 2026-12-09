@@ -160,9 +160,6 @@ const imageRouteTemplatesSeedEntries = [
       },
       requestDefaults: {
         defaultSize: '2K',
-        responseFormat: 'b64_json',
-        sequentialImageGeneration: 'disabled',
-        stream: false,
         watermark: false,
       },
       outputSpec: {
@@ -396,7 +393,6 @@ const imageRouteTemplatesSeedEntries = [
       },
       requestDefaults: {
         defaultSize: '2K',
-        responseFormat: 'b64_json',
       },
       outputSpec: {
         fixedOutputFormat: null,
@@ -453,9 +449,6 @@ const seedream5ProTemplateSeedEntry = {
     },
     requestDefaults: {
       defaultSize: '2K',
-      responseFormat: 'b64_json',
-      sequentialImageGeneration: 'disabled',
-      stream: false,
       watermark: false,
     },
     outputSpec: {
@@ -1339,6 +1332,23 @@ BEGIN
     WHERE template_key='openai-images' AND operation='image.generate' AND updated_by='system-seed'
       AND route_template#>>'{paramSpec,resolutionSizeMap,1K,16:9}'='1408x800'
       AND route_template#>>'{paramSpec,resolutionSizeMap,1K,9:16}'='800x1408';
+  END IF;
+  INSERT INTO mio_admin_seed_history (seed_key) VALUES ('route_templates_image_protocol_cleanup_v1')
+    ON CONFLICT DO NOTHING;
+  IF FOUND THEN
+    UPDATE mio_admin_route_templates
+    SET route_template=jsonb_set(
+        route_template,
+        '{requestDefaults}',
+        COALESCE(route_template->'requestDefaults','{}'::jsonb)
+          - 'sequentialImageGeneration' - 'stream' - 'responseFormat',
+        false
+      ),
+      updated_at=now()
+    WHERE template_key IN ('seedream-5','seedream-5-pro','openai-images')
+      AND operation='image.generate'
+      AND updated_by='system-seed'
+      AND route_template->'requestDefaults' ?| ARRAY['sequentialImageGeneration','stream','responseFormat'];
   END IF;
   IF NOT EXISTS (SELECT 1 FROM mio_admin_seed_history WHERE seed_key = 'catalog_backfill_v1') THEN
     IF to_regclass('mio_provider_catalog_models') IS NOT NULL THEN

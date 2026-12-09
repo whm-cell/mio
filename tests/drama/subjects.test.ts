@@ -17,6 +17,7 @@ import {
 } from '../../src/drama/subject-extraction.ts';
 import { compileSubjectPrompt } from '../../src/drama/subject-compiler.ts';
 import { imagePromptWithinBudget } from '../../src/generations/image/contracts.ts';
+import { createProviderService } from '../../src/providers/service.ts';
 import { SubjectImageRunner } from '../../src/drama/subject-image-runner.ts';
 import { DramaTaskRunner } from '../../src/drama/task-runner.ts';
 import { executeSubjectTask } from '../../src/drama/subject-task-runner.ts';
@@ -36,7 +37,10 @@ import {
   promptMessages,
   scriptBlueprint,
 } from './script-plan-fixture.ts';
-import { makeChatRouteFixture } from '../providers/fixtures/onelink-routes-fixture.ts';
+import {
+  findFixtureRoute,
+  makeChatRouteFixture,
+} from '../providers/fixtures/onelink-routes-fixture.ts';
 import { protocolResponse } from '../onelink/fixture.ts';
 
 let f: Awaited<ReturnType<typeof dramaFixture>>;
@@ -3059,6 +3063,89 @@ it('sends the six-layer three_view compiler upstream while candidates, task view
     s.displayPrompt,
   ]);
 });
+
+it('outpaints the selected subject candidate through its declared native image route', async () => {
+  const p = await project();
+  const s = await subject(p.id);
+  const subjectPath = path(s.id);
+  const modelId = 'gpt-image-2';
+  const modelRef = await f.imageModel(f.owner.userId, modelId);
+  const generated = await json<Task>(
+    await call(`${subjectPath}/generations`, {
+      requestId: randomUUID(),
+      baseRevision: s.revision,
+      modelRef,
+    }),
+    202,
+  );
+  expect(await task(p.id, generated.id)).toMatchObject({ state: 'succeeded' });
+  const original = f.objects.putImage.mock.calls.at(-1)![1];
+  const candidates = async () =>
+    (await json<{ items: CandidateRow[] }>(await call(`${subjectPath}/candidates`))).items;
+  const [source] = await candidates();
+  const geometry = { left: 16, top: 0, right: 32, bottom: 0 };
+  const input = {
+    requestId: randomUUID(),
+    baseRevision: (await get(s.id)).revision,
+    candidateId: source!.id,
+    mode: 'model',
+    modelRef,
+    instruction: '延伸两侧的背景',
+    operation: 'outpaint',
+    parameters: { geometry },
+  };
+  const edit = (body: unknown) => call(`${subjectPath}/candidate-edits`, body);
+  const calls = f.imageTransport.mock.calls.length;
+  expect(
+    await json(await edit({ ...input, parameters: { geometry: { ...geometry, left: -1 } } }), 400),
+  ).toMatchObject({ error: { code: 'BODY_INVALID' } });
+  const rejected = await json<Task>(await edit(input), 202);
+  expect(await task(p.id, rejected.id)).toMatchObject({
+    state: 'failed',
+    output: [{ status: 'failed', errorCode: 'IMAGE_OPERATION_UNSUPPORTED', candidateIds: [] }],
+  });
+  expect(f.imageTransport).toHaveBeenCalledTimes(calls);
+
+  const provider = vi.mocked(createProviderService).mock.results.at(-1)!.value as ReturnType<
+    typeof createProviderService
+  >;
+  const declaration = findFixtureRoute(modelId, 'image.generate');
+  await provider.importRoutes([
+    {
+      ...declaration,
+      paramSpec: {
+        ...declaration.paramSpec,
+        supportedOperations: ['generate', 'edit', 'outpaint'],
+        allowOutpaintGeometry: true,
+      },
+    },
+  ]);
+  const catalog = await provider.catalog(f.owner, 'image');
+  const started = await json<Task>(
+    await edit({
+      ...input,
+      requestId: randomUUID(),
+      modelRef: catalog.items.find((item) => item.modelId === modelId)!.modelRef,
+    }),
+    202,
+  );
+  const finished = await task(p.id, started.id);
+  const items = await candidates();
+  const edited = items.find((item) => item.taskId === finished.id);
+  expect(items).toHaveLength(2);
+  expect(items).toContainEqual(source);
+  expect(edited).toMatchObject({ source: 'edited', displayPrompt: null });
+  expect(finished).toMatchObject({
+    state: 'succeeded',
+    output: [{ status: 'succeeded', candidateIds: [edited?.id] }],
+  });
+  expect(f.imageTransport).toHaveBeenCalledTimes(calls + 1);
+  const body = await new Response(f.imageTransport.mock.calls.at(-1)![1]?.body).formData();
+  expect(JSON.parse(String(body.get('geometry')))).toEqual(geometry);
+  expect(Buffer.from(await (body.get('image') as File).arrayBuffer())).toEqual(
+    Buffer.from(original),
+  );
+}, 15000);
 
 it('isolates four deletion kinds and preserves adopted media through history purge, subject deletion, project copy and archive', async () => {
   const p = await project(),

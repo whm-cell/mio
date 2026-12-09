@@ -243,6 +243,7 @@ export async function createExecution(
           input.nodeId,
           operation === 'video.generate',
           operation !== 'video.generate',
+          operation === 'image.smart_upscale',
         );
   let prepared: PreparedExecution;
   if (input.operation === 'image.transform') {

@@ -10,6 +10,7 @@ import {
   canonicalImageRouteConfig,
   canonicalImageValue,
   isImageDriver,
+  isSmartUpscaleSize,
   isValidImageAssetObjectKey,
   imageReferencesWithinBudget,
   resolveImageWireSize,
@@ -23,6 +24,7 @@ import type {
   ImageInput,
   ImageOperation,
   ImageRequestParameters,
+  ImageRouteConfig,
 } from './contracts.ts';
 import { ProviderError } from '../../providers/contracts.ts';
 import { modelReference } from '../../providers/catalog.ts';
@@ -74,6 +76,7 @@ function validateRequest(
   modelRef: string,
   parameters: ImageRequestParameters,
   workbench: boolean,
+  smartUpscale: boolean,
 ) {
   if (
     !isUuidV4(requestId) ||
@@ -88,7 +91,8 @@ function validateRequest(
   let replayOnly = false;
   for (const [key, value] of Object.entries(parameters)) {
     if (!Object.hasOwn(parameterKinds, key)) inputError();
-    if (workbench && !workbenchParameterKeys.has(key)) replayOnly = true;
+    if (workbench && !workbenchParameterKeys.has(key) && !(smartUpscale && key === 'imageAssetId'))
+      replayOnly = true;
     if (value === undefined) continue;
     // Prior releases could save these null values in the request hash.
     if (
@@ -109,8 +113,11 @@ function validateRequest(
   return replayOnly;
 }
 
-function requestHash(modelRef: string, parameters: ImageRequestParameters): string {
-  return sha256Utf8(JSON.stringify([modelRef, canonicalImageValue(parameters)]));
+function requestHash(
+  target: string | ImageRouteTarget,
+  parameters: ImageRequestParameters,
+): string {
+  return sha256Utf8(JSON.stringify([target, canonicalImageValue(parameters)]));
 }
 
 function geometryKeyOrders(edges: readonly ImageGeometryEdge[]): ImageGeometryEdge[][] {
@@ -124,9 +131,9 @@ const LEGACY_GEOMETRY_ORDERS = geometryKeyOrders(IMAGE_GEOMETRY_EDGES);
 
 function matchesRequestHash(
   savedHash: string,
-  modelRef: string,
+  target: string | ImageRouteTarget,
   parameters: ImageRequestParameters,
-  hash = requestHash(modelRef, parameters),
+  hash = requestHash(target, parameters),
 ): boolean {
   if (savedHash === hash) return true;
   const { geometry } = parameters;
@@ -136,14 +143,35 @@ function matchesRequestHash(
   const normalized = canonicalImageValue(parameters) as ImageRequestParameters;
   return LEGACY_GEOMETRY_ORDERS.some((order) => {
     const ordered = Object.fromEntries(order.map((edge) => [edge, geometry[edge]]));
-    return (
-      savedHash === sha256Utf8(JSON.stringify([modelRef, { ...normalized, geometry: ordered }]))
-    );
+    return savedHash === sha256Utf8(JSON.stringify([target, { ...normalized, geometry: ordered }]));
   });
 }
 
 function referenceOperation(supportsEdit: boolean | null, allowGenerateReferences: boolean | null) {
   return !supportsEdit && allowGenerateReferences ? 'generate' : 'edit';
+}
+
+function smartUpscaleParameters(
+  route: ImageRouteConfig,
+  intent: ImageRequestParameters,
+): ImageRequestParameters | undefined {
+  const { size, aspect_ratio: ratio, ...parameters } = intent;
+  const { allowedSizes, allowedAspectRatios, resolutionSizeMap } = route.paramSpec;
+  if (size === undefined || !allowedSizes?.includes(size)) return undefined;
+  const usesRatio = Boolean(resolutionSizeMap) || allowedAspectRatios.length > 0;
+  if (
+    usesRatio &&
+    (ratio === undefined ||
+      !allowedAspectRatios.includes(ratio) ||
+      (resolutionSizeMap && !Object.hasOwn(resolutionSizeMap[size] ?? {}, ratio)))
+  )
+    return undefined;
+  return {
+    ...parameters,
+    size,
+    ...(usesRatio ? { aspect_ratio: ratio } : {}),
+    ...(route.requiresAsync ? { async: true } : {}),
+  };
 }
 
 function toolParameters(
@@ -382,14 +410,33 @@ export function createGenerationAdmission(
     const target =
       typeof selection === 'string' ? { kind: 'model' as const, modelRef: selection } : selection;
     if (!target || (target.kind !== 'model' && target.kind !== 'scene')) inputError();
+    const smartUpscale = target.kind === 'scene' && target.sceneKey === 'image.smart_upscale';
     if (
       target.kind === 'scene' &&
-      (history === undefined || typeof target.sceneKey !== 'string' || target.sceneKey.length === 0)
+      ((history === undefined && !(workbench && smartUpscale)) ||
+        typeof target.sceneKey !== 'string' ||
+        target.sceneKey.length === 0)
     )
       inputError();
     const usesToolDefaults = tool !== undefined && target.kind === 'model';
     const routeIdentity = target.kind === 'scene' ? `scene:${target.sceneKey}` : target.modelRef;
-    const replayOnly = validateRequest(requestId, routeIdentity, intent, workbench);
+    // Existing model and business hashes keep their string identity. A workbench scene is a distinct target.
+    const hashTarget =
+      workbench && target.kind === 'scene'
+        ? { kind: target.kind, sceneKey: target.sceneKey }
+        : routeIdentity;
+    const replayOnly = validateRequest(requestId, routeIdentity, intent, workbench, smartUpscale);
+    const upscaleReferences = smartUpscale ? references(intent) : undefined;
+    if (
+      upscaleReferences &&
+      (!isSmartUpscaleSize(intent.size) ||
+        upscaleReferences.ids.length !== 1 ||
+        !isUuidV4(upscaleReferences.ids[0]!) ||
+        ['maskAssetId', 'geometry', 'operation', 'async', 'n'].some((key) =>
+          Object.hasOwn(intent, key),
+        ))
+    )
+      inputError();
     if (
       target.kind === 'scene' &&
       target.sceneKey === 'image.inpaint' &&
@@ -406,7 +453,7 @@ export function createGenerationAdmission(
       inputError();
     const hashParameters = (parameters: ImageRequestParameters) =>
       history === undefined
-        ? requestHash(routeIdentity, parameters)
+        ? requestHash(hashTarget, parameters)
         : sha256Utf8(
             JSON.stringify([
               routeIdentity,
@@ -421,7 +468,7 @@ export function createGenerationAdmission(
       matches(record: ImageRequestRecord) {
         const parameters = usesToolDefaults ? toolParameters(intent, record) : intent;
         return history === undefined
-          ? matchesRequestHash(record.input_hash, routeIdentity, parameters, httpHash)
+          ? matchesRequestHash(record.input_hash, hashTarget, parameters, httpHash)
           : record.input_hash === hashParameters(parameters);
       },
     };
@@ -444,7 +491,8 @@ export function createGenerationAdmission(
       const providers = provider();
       if (!providers)
         throw new GenerationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
-      const httpReferences = tool ? undefined : references(intent, workbench);
+      const httpReferences =
+        upscaleReferences ?? (tool ? undefined : references(intent, workbench));
       tool?.signal.throwIfAborted();
       const snapshot =
         target.kind === 'model'
@@ -467,20 +515,34 @@ export function createGenerationAdmission(
             ? { ...intent, async: true }
             : intent;
       const { operation: requested, ids } = httpReferences ?? references(parameters);
-      const needsDefaultAsyncTransport =
-        scene !== undefined && parameters.async === true && !hasInjectedAsyncTransport;
-      const requestedOperation = requested ?? (tool || history ? 'edit' : undefined);
+      const requestedOperation =
+        requested ?? (!smartUpscale && (tool || history) ? 'edit' : undefined);
       const routeCandidates = (scene?.candidates ?? [model!]).flatMap((candidate) => {
-        if (needsDefaultAsyncTransport && !hasDefaultRouteAsyncTransport(candidate.route.driver))
+        const route = candidate.route;
+        const options = smartUpscale ? smartUpscaleParameters(route, parameters) : parameters;
+        if (
+          !options ||
+          (scene &&
+            options.async === true &&
+            !hasInjectedAsyncTransport &&
+            !hasDefaultRouteAsyncTransport(route.driver))
+        )
           return [];
+        const operation = smartUpscale
+          ? referenceOperation(
+              Boolean(route.editPath) && route.paramSpec.supportedOperations.includes('edit'),
+              route.paramSpec.allowGenerateReferences,
+            )
+          : requestedOperation;
         try {
           return [
             {
               candidate,
+              options,
               resolved: capability(
                 candidate,
-                parameters,
-                requestedOperation,
+                options,
+                operation,
                 ids.length,
                 snapshot.defaultImageWatermark,
               ),
@@ -516,11 +578,11 @@ export function createGenerationAdmission(
       const mask = maskId === undefined ? undefined : refs.get(maskId)!;
       const admittedAt = epochMs();
       const candidates: FrozenImageCandidate[] = [];
-      for (const { candidate, resolved } of routeCandidates) {
+      for (const { candidate, resolved, options } of routeCandidates) {
         const { modelId, modelKey, vendor, profile, adaptationVersion, capabilityMetadata } =
           candidate;
         const { route } = resolved;
-        const input = compileImageInput(modelId, resolved, parameters, images, mask, omitSingleN);
+        const input = compileImageInput(modelId, resolved, options, images, mask, omitSingleN);
         if (!input) {
           if (scene) continue;
           inputError();
@@ -557,6 +619,9 @@ export function createGenerationAdmission(
               sceneRevision: scene.bindingRevision,
               candidateIndex: 0,
               candidates: candidates.map(freezeSceneCandidate),
+              ...(workbench && intent.aspect_ratio !== undefined
+                ? { requestedAspectRatio: intent.aspect_ratio }
+                : {}),
             }
           : undefined;
       const command: GenerationRequest = {
@@ -573,11 +638,12 @@ export function createGenerationAdmission(
         ...(workbench ? { source } : {}),
         ...(sceneRouting === undefined ? {} : { sceneRouting }),
       };
-      const commands = sceneRouting
-        ? sceneRouting.candidates.map((_, index) =>
-            activateSceneCandidate(command, sceneRouting, index),
-          )
-        : [command];
+      const commands = [
+        command,
+        ...(sceneRouting?.candidates
+          .slice(1)
+          .map((_, index) => activateSceneCandidate(command, sceneRouting, index + 1)) ?? []),
+      ];
       if (
         commands.some(
           (value) => Buffer.byteLength(JSON.stringify(value), 'utf8') > IMAGE_MAX_MESSAGE_BYTES,

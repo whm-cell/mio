@@ -317,12 +317,25 @@ it('manages vertical scene bindings, allows hidden models while keeping C-end bl
 
   const imageFixture = findFixtureRoute('doubao-seedream-4.5', 'image.generate');
   expect(imageFixture).toBeDefined();
+  const noReferences = {
+    ...imageFixture,
+    rawModelId: 'upscale-without-references',
+    paramSpec: { ...imageFixture.paramSpec, maxReferenceImages: 0, allowGenerateReferences: false },
+  };
+  const noTier = {
+    ...imageFixture,
+    rawModelId: 'upscale-without-tier',
+    paramSpec: { ...imageFixture.paramSpec, allowedSizes: ['1024x1024'] },
+    requestDefaults: { ...imageFixture.requestDefaults, defaultSize: '1024x1024' },
+  };
 
   // Publish routes for both hidden manual model and OneLink fallback model
   const pubRoutes = await api('/api/v1/admin/routes', 'POST', {
     routes: [
       { ...imageFixture, rawModelId: 'internal-upscale-pro', enabled: true },
       { ...imageFixture, rawModelId: 'doubao-seedream-5-0-pro-260628', enabled: true },
+      noReferences,
+      noTier,
     ],
   });
   expect(pubRoutes.status).toBe(200);
@@ -337,21 +350,29 @@ it('manages vertical scene bindings, allows hidden models while keeping C-end bl
   // Initial listDynamicModels returns closed registry with revision=0
   const list0 = await api('/api/v1/admin/dynamic-models');
   expect(list0.status).toBe(200);
-  const body0 = (await list0.json()) as {
-    items: {
-      sceneKey: string;
-      enabled: boolean;
-      revision: number;
-      primaryModelId: string | null;
-    }[];
-  };
+  const body0 = (await list0.json()) as { items: AdminDynamicSceneView[] };
   expect(body0.items).toHaveLength(DYNAMIC_SCENE_REGISTRY.length);
   expect(body0.items[0]).toMatchObject({
     sceneKey: 'image.smart_upscale',
+    consumerStatus: 'active',
     enabled: false,
     revision: 0,
     primaryModelId: null,
   });
+  expect(body0.items[0]?.eligibleModelIds).toContain('internal-upscale-pro');
+  for (const { rawModelId } of [noReferences, noTier]) {
+    expect(body0.items[0]?.eligibleModelIds).not.toContain(rawModelId);
+    const rejected = await api('/api/v1/admin/dynamic-models/image.smart_upscale', 'PUT', {
+      expectedRevision: 0,
+      enabled: true,
+      primaryModelId: rawModelId,
+      fallbackModelIds: [],
+    });
+    expect(rejected.status).toBe(409);
+    expect(await rejected.json()).toMatchObject({
+      error: { code: 'SCENE_MODEL_CAPABILITY_MISMATCH' },
+    });
+  }
 
   // Unknown sceneKey -> 404 SCENE_NOT_FOUND
   const unknownRes = await api('/api/v1/admin/dynamic-models/nonexistent.scene', 'PUT', {
@@ -478,6 +499,13 @@ it('manages vertical scene bindings, allows hidden models while keeping C-end bl
   });
   expect(disableRoute.status).toBe(409);
   expect(await disableRoute.json()).toMatchObject({ error: { code: 'SCENE_BINDING_IN_USE' } });
+  for (const incompatible of [noReferences, noTier]) {
+    const modify = await api('/api/v1/admin/routes', 'POST', {
+      route: { ...incompatible, rawModelId: 'internal-upscale-pro' },
+    });
+    expect(modify.status).toBe(409);
+    expect(await modify.json()).toMatchObject({ error: { code: 'SCENE_BINDING_IN_USE' } });
+  }
 
   // Deleting bound model route while scene enabled -> 409 SCENE_BINDING_IN_USE
   const delRoute = await api('/api/v1/admin/routes', 'DELETE', {
@@ -597,9 +625,10 @@ it('lists eligible mask-edit models by C collation and protects enabled inpaint 
     revision: 0,
     eligibleModelIds: [fallbackModelId, primaryModelId],
   });
-  expect(items.find((item) => item.sceneKey === 'image.smart_upscale')?.eligibleModelIds).toEqual(
-    expect.arrayContaining([masklessId, volcId, asyncOnlyId]),
-  );
+  const upscale = items.find((item) => item.sceneKey === 'image.smart_upscale');
+  expect(upscale?.eligibleModelIds).toContain(volcId);
+  for (const incompatible of [masklessId, asyncOnlyId])
+    expect(upscale?.eligibleModelIds).not.toContain(incompatible);
 
   for (const denied of [masklessId, volcId, asyncOnlyId]) {
     const attempt = await api(path, 'PUT', {

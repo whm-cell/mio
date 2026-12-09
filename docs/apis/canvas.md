@@ -340,6 +340,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 - `image.generate` 以已选文本及请求提示词生成图片，按路由能力接受参考图。
 - `image.edit` 使用参考图编辑。传 `maskAssetId` 引用本人 PNG 蒙版时，使用[平台局部涂抹重绘](../providers.md#局部涂抹重绘)，须省略 `modelRef`，传 null 同样返回 400 `BODY_INVALID`。
 - `image.outpaint` 使用 `geometry` 的 `left,top,right,bottom` 四个整数，模型路由须显式开放 `allowOutpaintGeometry`。
+- `image.smart_upscale` 提交 `parameters: {imageAssetId,size,prompt?,aspectRatio?}`。指定本人图片为唯一参考图，`size` 取 `2K`、`3K` 或 `4K`。提示词由 `prompt` 或已选上游文本提供，图像连线和独立槽省略。传入 `modelRef`（含 null）或其他参数返回 400 `BODY_INVALID`。[智能超清](../providers.md#智能超清)
 - `image.transform` 登记浏览器裁剪或翻转的已确认私有 PNG。输入 `parameters: {sourceAssetId,assetId}`，二者为不同的本人资产。省略 `modelRef`。
 - `video.generate` 在视频节点生成。提供 `modelRef`、`expectedCapabilitiesVersion` 及原生视频模式参数。上游正文可提供 `prompt`，详情见下文。
 - `audio.generate` 在配音节点生成。提供 `modelRef` 和 `parameters: {voiceRef,text?,parameters?}`，其中内层参数为可选 `speed,volume,pitch,format`。上游文本连线可提供台词。
@@ -352,7 +353,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 错误：非法字段、结构或同步可识别的参数错误返回 400。资源、引用或账号权限不匹配沿用本域 404。版本冲突、归档或缺少已选上游结果返回 409。所需原生服务未配置时返回 503。含认证素材的视频在受理前同步核对路由和模式，能力版本过期时返回 409 `VIDEO_CAPABILITIES_STALE`。已受理后的路由、模型能力或运行错误通过执行状态与 `errorCode` 查询。
 
-蒙版编辑在写入新执行前检查场景。本人账号未配置返回 404 `PROVIDER_NOT_CONFIGURED`。账号禁用、凭据被拒、场景未启用或无合格模型分别返回 409 `PROVIDER_DISABLED`、`PROVIDER_AUTH_REJECTED`、`SCENE_NOT_ENABLED`、`SCENE_MODEL_UNAVAILABLE`。已受理请求继续按同一 `requestId` 重放。
+蒙版编辑和智能超清在写入新执行前检查场景。本人账号未配置返回 404 `PROVIDER_NOT_CONFIGURED`。账号禁用、凭据被拒、场景未启用或无合格模型分别返回 409 `PROVIDER_DISABLED`、`PROVIDER_AUTH_REJECTED`、`SCENE_NOT_ENABLED`、`SCENE_MODEL_UNAVAILABLE`。已受理请求继续按同一 `requestId` 重放。
 
 副作用：原子保存输入快照和执行意图。图片、配音、视频和媒体计算以画布执行 ID 幂等受理原生任务。浏览器变换以 COS 条件读取核对已确认原件的 PNG 文件头、尺寸和文件头校验码，再在短事务核对同一原件及版本，写入一批结果和一条编辑历史。结果可用时持有媒体，目标输出版本未变时更新当前结果。
 

@@ -38,6 +38,7 @@ import {
   scriptBlueprint,
 } from './script-plan-fixture.ts';
 import {
+  bindImageSceneFixture,
   findFixtureRoute,
   makeChatRouteFixture,
 } from '../providers/fixtures/onelink-routes-fixture.ts';
@@ -3227,6 +3228,95 @@ it('admits masked subject edits through the platform scene and replays the accep
     expect(f.imageTransport).toHaveBeenCalledTimes(sends + 1);
   } finally {
     await f.pool.query("DELETE FROM mio_provider_scene_bindings WHERE scene_key='image.inpaint'");
+  }
+}, 15000);
+
+it('upscales a subject candidate through the hosted scene using only its source image', async () => {
+  const p = await project();
+  const s = await subject(p.id);
+  const modelRef = await f.imageModel();
+  const generated = await json<Task>(
+    await call(path(s.id) + '/generations', {
+      requestId: randomUUID(),
+      baseRevision: s.revision,
+      modelRef,
+    }),
+    202,
+  );
+  expect(await task(p.id, generated.id)).toMatchObject({ state: 'succeeded' });
+  const sourceBytes = Buffer.from(f.objects.putImage.mock.calls.at(-1)![1]);
+  const candidates = async () =>
+    (await json<{ items: CandidateRow[] }>(await call(path(s.id) + '/candidates'))).items;
+  const [source] = await candidates();
+  const request = {
+    requestId: randomUUID(),
+    baseRevision: (await get(s.id)).revision,
+    candidateId: source!.id,
+    mode: 'model',
+    operation: 'smart_upscale',
+    instruction: '提高主体清晰度',
+    parameters: { size: '3K', aspect_ratio: '16:9' },
+  };
+  const endpoint = path(s.id) + '/candidate-edits';
+  for (const invalid of [
+    { ...request, modelRef },
+    { ...request, modelRef: null },
+    { ...request, parameters: {} },
+    { ...request, parameters: { ...request.parameters, maskAssetId: source!.assetId } },
+    { ...request, parameters: { ...request.parameters, async: false } },
+  ])
+    expect(await json(await call(endpoint, invalid), 400)).toMatchObject({
+      error: { code: 'BODY_INVALID' },
+    });
+  expect(await json(await call(endpoint, request), 409)).toMatchObject({
+    error: { code: 'SCENE_NOT_ENABLED' },
+  });
+  expect(
+    (await f.pool.query('SELECT id FROM mio_drama_tasks WHERE request_id=$1', [request.requestId]))
+      .rows,
+  ).toEqual([]);
+  const provider = vi.mocked(createProviderService).mock.results.at(-1)!.value as ReturnType<
+    typeof createProviderService
+  >;
+  const sceneKey = 'image.smart_upscale';
+  const route = {
+    ...findFixtureRoute('doubao-seedream-5.0-lite', 'image.generate'),
+    rawModelId: 'subject-upscale-private',
+  };
+  await bindImageSceneFixture(f.pool, provider, sceneKey, [route]);
+  try {
+    const accepted = await json<Task>(await call(endpoint, request), 202);
+    expect(accepted).toMatchObject({ sceneKey, modelRef: null });
+    const finished = await task(p.id, accepted.id);
+    const edited = (await candidates()).find(({ taskId }) => taskId === accepted.id);
+    expect(finished).toMatchObject({
+      state: 'succeeded',
+      output: [{ status: 'succeeded', candidateIds: [edited?.id] }],
+    });
+    expect(edited).toMatchObject({ source: 'edited', displayPrompt: null });
+    const { rows } = await f.pool.query('SELECT input FROM mio_drama_tasks WHERE id=$1', [
+      accepted.id,
+    ]);
+    expect(rows[0].input[0].parameters).toEqual({
+      ...request.parameters,
+      prompt: request.instruction,
+      imageAssetId: source!.assetId,
+    });
+    const [url, options] = f.imageTransport.mock.calls.at(-1)!;
+    expect(new URL(String(url)).pathname).toBe(route.submitPath);
+    const sent = JSON.parse(String(options?.body));
+    expect(sent).toMatchObject({
+      model: route.rawModelId,
+      size: '3K',
+      image: 'data:image/png;base64,' + sourceBytes.toString('base64'),
+    });
+    expect(sent).not.toHaveProperty('aspect_ratio');
+    await f.pool.query('UPDATE mio_provider_scene_bindings SET enabled=false WHERE scene_key=$1', [
+      sceneKey,
+    ]);
+    expect(await json(await call(endpoint, request), 202)).toEqual(accepted);
+  } finally {
+    await f.pool.query('DELETE FROM mio_provider_scene_bindings WHERE scene_key=$1', [sceneKey]);
   }
 }, 15000);
 

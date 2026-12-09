@@ -76,10 +76,16 @@ export function createGenerationHandler(
             .end(JSON.stringify(result));
           return;
         }
+        const selection =
+          value.sceneKey === 'image.smart_upscale' && !Object.hasOwn(value, 'modelRef')
+            ? { kind: 'scene' as const, sceneKey: value.sceneKey }
+            : typeof value.modelRef === 'string' && !Object.hasOwn(value, 'sceneKey')
+              ? value.modelRef
+              : undefined;
         if (
           Object.keys(value).length !== 3 ||
           typeof value.requestId !== 'string' ||
-          typeof value.modelRef !== 'string' ||
+          selection === undefined ||
           !value.parameters ||
           typeof value.parameters !== 'object' ||
           Array.isArray(value.parameters)
@@ -88,7 +94,7 @@ export function createGenerationHandler(
         const result = await service.createImage(
           actor,
           value.requestId,
-          value.modelRef,
+          selection,
           value.parameters as ImageRequestParameters,
           'workbench',
         );

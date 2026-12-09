@@ -3,7 +3,10 @@ import { expect, it, vi } from 'vitest';
 import { startCanvasExecutions } from '../../src/canvas/execution-worker.ts';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { canonicalMedia } from '../../src/compute/media/model.ts';
-import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
+import {
+  bindImageSceneFixture,
+  findFixtureRoute,
+} from '../providers/fixtures/onelink-routes-fixture.ts';
 import { generationFixture } from '../generations/fixture.ts';
 import { document, node, serveCanvas } from './fixture.ts';
 
@@ -14,6 +17,131 @@ const bound = (fromId: string, toId: string, role: 'prompt' | 'reference', order
   role,
   order,
   enabled: true,
+});
+
+it('upscales only the explicit source while freezing the linked text and output version', async () => {
+  const f = await generationFixture();
+  let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
+  try {
+    const images = await f.start({ transport: f.transport });
+    const sceneKey = 'image.smart_upscale';
+    const route = {
+      ...findFixtureRoute('doubao-seedream-5.0-lite', 'image.generate'),
+      rawModelId: 'canvas-upscale-private',
+    };
+    await bindImageSceneFixture(f.pool, f.provider, sceneKey, [route]);
+    api = await serveCanvas(
+      f.database.url,
+      f.actor,
+      randomUUID(),
+      false,
+      undefined,
+      images,
+      f.objects,
+      undefined,
+      undefined,
+      f.provider,
+    );
+    const { firstCanvasId } = await api.project();
+    const path = 'canvases/' + firstCanvasId;
+    const [source, linked, slot] = await Promise.all([
+      f.addImageSource(),
+      f.addImageSource(),
+      f.addImageSource(),
+    ]);
+    await f.pool.query("UPDATE mio_assets SET staging_key='mio/staging/'||id WHERE owner_id=$1", [
+      f.actor.userId,
+    ]);
+    const updated = await api.request(path, 'PATCH', {
+      requestId: randomUUID(),
+      baseRevision: 0,
+      document: {
+        ...document([
+          node('upscale', 'image', { references: [{ assetId: slot.assetId }] }),
+          node('linked', 'image'),
+          node('text', 'text'),
+        ]),
+        businessBindings: [
+          bound('text', 'upscale', 'prompt', 0),
+          bound('linked', 'upscale', 'reference', 1),
+        ],
+      },
+    });
+    expect(updated.status, await updated.clone().text()).toBe(200);
+    const linkedResult = await api.request(path + '/nodes/linked/results', 'POST', {
+      requestId: randomUUID(),
+      expectedOutputVersion: 0,
+      assetId: linked.assetId,
+    });
+    expect(linkedResult.status, await linkedResult.clone().text()).toBe(201);
+    const textResult = await api.request(path + '/nodes/text/results', 'POST', {
+      requestId: randomUUID(),
+      expectedOutputVersion: 0,
+      text: '恢复 <原图> 细节',
+    });
+    expect(textResult.status).toBe(201);
+    const { currentResultId: textId } = await textResult.json();
+    const body = {
+      requestId: randomUUID(),
+      nodeId: 'upscale',
+      operation: sceneKey,
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      parameters: { imageAssetId: source.assetId, size: '4K', aspectRatio: '16:9' },
+    };
+    const submit = (payload: object) => api!.request(path + '/executions', 'POST', payload);
+    for (const invalid of [
+      { ...body, modelRef: null },
+      { ...body, modelRef: f.modelRef },
+      { ...body, parameters: { ...body.parameters, maskAssetId: source.assetId } },
+      { ...body, parameters: { ...body.parameters, async: true } },
+      { ...body, parameters: { ...body.parameters, size: '1K' } },
+    ]) {
+      const rejected = await submit(invalid);
+      expect(rejected.status).toBe(400);
+      expect(await rejected.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
+    }
+    const wrongVersion = await submit({ ...body, expectedOutputVersion: 1 });
+    expect(wrongVersion.status).toBe(409);
+    expect(await wrongVersion.json()).toMatchObject({ error: { code: 'OUTPUT_VERSION_CONFLICT' } });
+
+    const response = await submit(body);
+    expect(response.status, await response.clone().text()).toBe(202);
+    const accepted = await response.json();
+    expect(accepted).toMatchObject({
+      operation: sceneKey,
+      usedInputs: [{ resultId: textId, nodeId: 'text', outputVersion: 1 }],
+    });
+    const execution = async () =>
+      (await api!.request(path + '/executions/' + accepted.executionId)).json();
+    await expect.poll(execution, { timeout: 7000 }).toMatchObject({
+      status: 'succeeded',
+      outputs: [{ index: 0, assetId: expect.any(String) }],
+    });
+    const { rows } = await f.pool.query('SELECT prepared FROM mio_canvas_executions WHERE id=$1', [
+      accepted.executionId,
+    ]);
+    expect(rows[0].prepared.parameters).toEqual({
+      size: '4K',
+      aspect_ratio: '16:9',
+      imageAssetIds: [source.assetId],
+    });
+    expect(f.transport).toHaveBeenCalledOnce();
+    const [url, options] = f.transport.mock.calls[0]!;
+    expect(new URL(String(url)).pathname).toBe(route.submitPath);
+    const sent = JSON.parse(String(options?.body));
+    expect(sent).toMatchObject({
+      size: '4K',
+      model: route.rawModelId,
+      image: 'data:image/png;base64,' + f.bytes.toString('base64'),
+      prompt: '<mio_material name="text">恢复 &lt;原图&gt; 细节</mio_material>',
+    });
+    expect(sent).not.toHaveProperty('aspect_ratio');
+    expect(vi.mocked(f.objects.readImage!).mock.calls.map(([key]) => key)).toEqual([source.key]);
+  } finally {
+    await api?.stopExecutions();
+    await f.close();
+  }
 });
 
 it('freezes ordered selected sources, materializes four outputs, and preserves a manual selection on late settlement', async () => {

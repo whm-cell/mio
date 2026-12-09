@@ -6,6 +6,7 @@ import type {
   ImageGeometryEdge,
   ImageOperation,
   ImageRouteConfig,
+  SmartUpscaleSize,
 } from '../generations/image/contracts.ts';
 import type { VideoDriver, VideoMode } from '../generations/video/contracts.ts';
 
@@ -154,7 +155,7 @@ export type SceneUnavailableReason =
   ProviderReadinessFailure | 'SCENE_NOT_ENABLED' | 'SCENE_MODEL_UNAVAILABLE';
 
 export type SceneAvailabilityView =
-  | { readonly available: true }
+  | { readonly available: true; readonly supportedSizes?: readonly SmartUpscaleSize[] }
   | { readonly available: false; readonly reason: SceneUnavailableReason };
 
 export const CHAT_PROFILES = ['openai-chat', 'anthropic-messages'] as const;

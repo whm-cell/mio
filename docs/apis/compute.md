@@ -169,7 +169,11 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256（对�
 
 身份：当前登录用户；各图片切片与供应商路由的已接受范围分别以[图片能力成果](../tasks/onelink-image-generation/complete/report.md)和[供应商路由 PRD](../tasks/onelink-vendor-routing/prd.md) 所属成果入口为准，尚未记入已接受成果的真实模型闭环与上游 outpaint `geometry` 仍保持待接受或 pending。
 
-输入：工作台提交 `{requestId,modelRef,parameters}`。`requestId` 为 UUID v4。模型须已上架且生图路由已启用并就绪，当前用户须有可用 Key 并启用生图用途。新请求的 `parameters` 只接受必填 `prompt` 和可选的 `aspect_ratio`、`size`、`n`、`imageAssetIds`。额外或未知字段返回 400 `IMAGE_INPUT_INVALID`。旧协议字段如 `async`、`operation`、`imageAssetId`、`maskAssetId`、`geometry`、`quality`、`background`、`moderation`、`output_format`、`output_compression` 和 `user` 仅可按原请求回放已受理任务。以原始 `modelRef` 与参数计算幂等身份，同一用户的同一 `requestId` 输入不同时返回 409 `REQUEST_CONFLICT`。未命中历史任务的旧协议输入在解析路由或读取参考图前被拒绝。
+输入：`{requestId,modelRef,parameters}` 或 `{requestId,sceneKey,parameters}`。`requestId` 为 UUID v4。
+
+显式选模的模型须已上架且生图路由已启用并就绪，当前用户须有可用 Key 并启用生图用途。新请求的 `parameters` 只接受必填 `prompt` 和可选的 `aspect_ratio`、`size`、`n`、`imageAssetIds`。额外或未知字段返回 400 `IMAGE_INPUT_INVALID`。旧协议字段如 `async`、`operation`、`imageAssetId`、`maskAssetId`、`geometry`、`quality`、`background`、`moderation`、`output_format`、`output_compression` 和 `user` 仅可按原请求回放已受理任务。以原始 `modelRef` 与参数计算幂等身份，同一用户的同一 `requestId` 输入不同时返回 409 `REQUEST_CONFLICT`。未命中历史任务的旧协议输入在解析路由或读取参考图前被拒绝。
+
+智能超清提交 `{requestId,sceneKey:"image.smart_upscale",parameters}`，省略 `modelRef`。参数必填 `prompt`、`size` 和一张本人参考图，参考图用 `imageAssetId` 或只含一个 ID 的 `imageAssetIds`。可选 `aspect_ratio`。`size` 取 `2K`、`3K` 或 `4K`。同时提交场景与模型、传入其他场景键或显式提交 `n`、`operation`、`async`、`maskAssetId`、`geometry` 均返回 400 `IMAGE_INPUT_INVALID`。按场景键与原始参数核对同一请求 ID 的重放。平台在同档内筛选候选，缺少适配本次比例与档位的候选时返回 409 `IMAGE_OPERATION_UNSUPPORTED`。[智能超清](../providers.md#智能超清)
 
 `imageAssetIds` 是有序的本人图片 ID 数组。省略或传入空数组时执行生成。带参考图时，具备编辑能力的 OpenAI 路由走编辑端点，允许生成携带参考图的火山方舟、可灵与 Vidu 路由走生成端点。生效操作、比例、尺寸、数量与参考图上限由路由声明校验。配置为 `allowExplicitN=false` 时，工作台按单张受理。传入 `n:1` 时，服务在协议校验与执行前省略该字段。传入更大的值返回 400。同步任务有效期为 10 分钟。声明 `requiresAsync:true` 的路由由 A 自动启用异步，按该路由的 `maxQueries` 和 `maxAgeSeconds` 有界查询，任务有效期最高 24 小时。公开状态省略上游任务 ID。
 
@@ -189,9 +193,9 @@ OpenAI 档位缺少 `1:1` 又省略比例时，受理前返回 400 `IMAGE_INPUT_
 
 成功：202 返回图片任务视图；相同 owner/requestId 和输入返回同一任务，不重复生图。
 
-公开入口新受理任务的每条成功输出归入工作台历史。新快照为 `sourceSnapshot: {modelRef, parameters}`，使用平台 UUID 模型引用。快照包含 `prompt`、`n`（默认 1），以及有值的 `aspect_ratio`、`size` 和有序 `imageAssetIds`。`size` 记录冻结命令中的语义值，包括火山方舟请求省略尺寸时由准入补齐的路由默认值。编辑的历史 `displayPrompt` 为 null，重新编辑使用快照中的 `prompt`。
+公开入口新受理任务的每条成功输出归入工作台历史。显式选模快照为 `sourceSnapshot: {modelRef, parameters}`，使用平台 UUID 模型引用。快照包含 `prompt`、`n`（默认 1），以及有值的 `aspect_ratio`、`size` 和有序 `imageAssetIds`。`size` 记录冻结命令中的语义值，包括火山方舟请求省略尺寸时由准入补齐的路由默认值。智能超清快照为 `sourceSnapshot: {sceneKey, parameters}`，包含原请求的 `prompt`、`size`、可选 `aspect_ratio` 及单元素 `imageAssetIds`。超清结果按图片编辑归档。编辑的历史 `displayPrompt` 为 null，重新编辑使用快照中的 `prompt`。
 
-重新编辑时使用新的 `requestId` 提交快照参数。对照当前[模型目录](providers.md#get-apiv1providersonelinkmodels)和资产可用情况处理已变更的选项。显式提交的 `size` 须符合当前路由的白名单或自定义尺寸规则。火山方舟路由配置了默认尺寸时，也可省略 `size` 采用当前默认值。重放原任务使用原 `requestId`、`modelRef` 和原始输入。对话工具、漫剧、画布与其他内部调用使用各自的请求和历史契约。
+重新编辑时使用新的 `requestId` 提交快照参数。对照当前[模型目录](providers.md#get-apiv1providersonelinkmodels)和资产可用情况处理已变更的选项。显式提交的 `size` 须符合当前路由的白名单或自定义尺寸规则。普通火山方舟路由配置了默认尺寸时，也可省略 `size` 采用当前默认值。重放原任务使用原 `requestId`、选模引用或场景键及原始输入。对话工具、漫剧、画布与其他内部调用使用各自的请求和历史契约。
 
 错误：400 IMAGE_INPUT_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED/ORIGIN_REQUIRED、404 ASSET_NOT_FOUND、409 REQUEST_CONFLICT/IMAGE_OPERATION_UNSUPPORTED 或供应商资格错误、413 IMAGE_REFERENCE_LIMIT、429 COMPUTE_QUOTA_EXCEEDED、503 IMAGE_UNAVAILABLE/COMPUTE_UNAVAILABLE；正文读取还可能返回 408 或 413。
 

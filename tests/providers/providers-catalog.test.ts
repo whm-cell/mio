@@ -634,7 +634,10 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
         raw_model_id: 'image-kling-v3',
         model_key: modelKey,
         priority: 0,
-        routes: completeState.routes,
+        routes: completeState.routes.map((route) => ({
+          ...route,
+          param_spec: { ...route.param_spec!, allowedSizes: ['2K'] },
+        })),
       },
     ],
   };
@@ -647,7 +650,7 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
       ],
     }).scenes,
   ).toEqual({
-    'image.smart_upscale': { available: true },
+    'image.smart_upscale': { available: true, supportedSizes: ['2K'] },
     'image.inpaint': { available: false, reason: 'SCENE_MODEL_UNAVAILABLE' },
   });
   const klingRouteConfig = findFixtureImageRouteConfig('image-kling-v3');

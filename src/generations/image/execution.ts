@@ -34,6 +34,7 @@ export interface FrozenImageSceneRouting {
   readonly sceneRevision: number;
   readonly candidateIndex: number;
   readonly candidates: readonly FrozenSceneCandidate[];
+  readonly requestedAspectRatio?: string;
 }
 
 export function freezeSceneCandidate({
@@ -55,6 +56,8 @@ export function activateSceneCandidate(
 ): GenerationRequest {
   const { profile, route, expiresAt, input } = scene.candidates[candidateIndex]!;
   const { prompt, image, images, mask } = command.input;
+  const refs = images ?? (image ? [image] : undefined);
+  const edit = input.operation === 'edit' || input.operation === 'outpaint';
   return {
     ...command,
     profile,
@@ -63,9 +66,12 @@ export function activateSceneCandidate(
     input: {
       ...input,
       prompt,
-      ...(image === undefined ? {} : { image }),
-      ...(images === undefined ? {} : { images }),
-      ...(mask === undefined ? {} : { mask }),
+      ...(refs === undefined
+        ? {}
+        : edit && refs.length === 1
+          ? { image: refs[0]! }
+          : { images: refs }),
+      ...(edit && mask !== undefined ? { mask } : {}),
     },
     sceneRouting: { ...scene, candidateIndex },
   };

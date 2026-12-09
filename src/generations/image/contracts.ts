@@ -2,6 +2,13 @@ import type { ImageInput } from './routes.ts';
 
 export * from './routes.ts';
 
+export const SMART_UPSCALE_SIZES = ['2K', '3K', '4K'] as const;
+export type SmartUpscaleSize = (typeof SMART_UPSCALE_SIZES)[number];
+
+export function isSmartUpscaleSize(value: unknown): value is SmartUpscaleSize {
+  return SMART_UPSCALE_SIZES.some((size) => value === size);
+}
+
 const uuidText = '[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}';
 const uuid = new RegExp(`^${uuidText}$`);
 const imageKey = new RegExp(`^([0-9]|1[0-5])-(${uuidText})\\.(png|jpeg|webp)$`);

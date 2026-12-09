@@ -14,7 +14,10 @@ import { createGenerationHandler } from '../../src/generations/image/http.ts';
 import type { ImageRequestParameters } from '../../src/generations/image/contracts.ts';
 import type { ImageParameterView } from '../../src/providers/contracts.ts';
 import { createProviderHandler } from '../../src/providers/http.ts';
-import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
+import {
+  bindImageSceneFixture,
+  findFixtureRoute,
+} from '../providers/fixtures/onelink-routes-fixture.ts';
 import { listenLoopback } from '../support/http-server.ts';
 import { generationFixture } from './fixture.ts';
 
@@ -149,6 +152,183 @@ async function fixture(extraModelId?: string, useAsyncProtocol = false) {
   const observeGc = createMediaAssetGc(domain, objects, [], false);
   return { ...f, generation, library, call, completed, submit, upload, collector, observeGc };
 }
+
+it.each(['generate', 'edit'] as const)(
+  'sends an exact 4K fallback chain ending on %s and retains a reusable scene history',
+  async (settlesWith) => {
+    const f = await fixture();
+    const sceneKey = 'image.smart_upscale';
+    const openai = findFixtureRoute('gpt-image-2', 'image.generate');
+    const gpt = {
+      ...openai,
+      rawModelId: 'gpt-image-2.6-flare',
+      paramSpec: {
+        ...openai.paramSpec,
+        allowedSizes: ['4K'],
+        allowedAspectRatios: ['16:9', '1:1'],
+        resolutionSizeMap: { '4K': { '16:9': '3840x2160', '1:1': '2880x2880' } },
+      },
+    };
+    const seedream = findFixtureRoute('doubao-seedream-5.0-lite', 'image.generate');
+    const backupGpt = { ...gpt, rawModelId: 'gpt-image-2.6-backup' };
+    await bindImageSceneFixture(f.pool, f.provider, sceneKey, [gpt, seedream, backupGpt]);
+    const listing = await f.call(modelsPath + '?category=image');
+    expect(listing.status).toBe(200);
+    const catalog = await listing.json();
+    expect(catalog.scenes[sceneKey]).toEqual({
+      available: true,
+      supportedSizes: ['2K', '3K', '4K'],
+    });
+    expect(JSON.stringify(catalog)).not.toMatch(/gpt-image-2\.6|doubao-seedream-5\.0-lite/);
+    const source = await f.upload();
+    const parameters = {
+      prompt: '提升画面细节',
+      size: '4K',
+      aspect_ratio: '16:9',
+      imageAssetId: source.assetId,
+    };
+    const body = {
+      requestId: randomUUID(),
+      sceneKey,
+      parameters:
+        settlesWith === 'edit'
+          ? { ...parameters, imageAssetId: undefined, imageAssetIds: [source.assetId] }
+          : parameters,
+    };
+    for (const invalid of [
+      { ...body, modelRef: f.modelRef },
+      { ...body, modelRef: null },
+      { ...body, sceneKey: 'image.inpaint' },
+      ...[
+        { size: '1K' },
+        { size: undefined },
+        { imageAssetId: undefined },
+        { imageAssetIds: [source.assetId] },
+        { imageAssetId: undefined, imageAssetIds: [source.assetId, randomUUID()] },
+        { geometry: { left: 16, top: 0, right: 0, bottom: 0 } },
+        { maskAssetId: source.assetId },
+        { operation: 'edit' },
+        { async: false },
+        { n: 1 },
+      ].map((extra) => ({ ...body, parameters: { ...parameters, ...extra } })),
+    ]) {
+      const response = await f.call(imagePath, invalid);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
+    }
+    expect(f.transport).not.toHaveBeenCalled();
+
+    f.transport.mockResolvedValueOnce(Response.json({}, { status: 429 }));
+    if (settlesWith === 'edit')
+      f.transport.mockResolvedValueOnce(Response.json({}, { status: 429 }));
+    const accepted = await f.call(imagePath, body);
+    expect(accepted.status, await accepted.clone().text()).toBe(202);
+    const initial = await accepted.json();
+    const completed = await f.completed(initial.jobId);
+    expect(completed).toMatchObject({ requestedCount: 1, outputs: [{ index: 0 }] });
+    expect(JSON.stringify(completed)).not.toMatch(/gpt-image|seedream|modelRef|upstreamTaskId/);
+
+    const requests = f.transport.mock.calls;
+    expect(requests.map(([url]) => new URL(String(url)).pathname)).toEqual([
+      gpt.editPath,
+      seedream.submitPath,
+      ...(settlesWith === 'edit' ? [backupGpt.editPath] : []),
+    ]);
+    for (const [index, route] of [
+      [0, gpt],
+      ...(settlesWith === 'edit' ? [[2, backupGpt] as const] : []),
+    ] as const) {
+      const form = requests[index]![1]?.body as FormData;
+      expect(form.get('model')).toBe(route.rawModelId);
+      expect(form.get('size')).toBe('3840x2160');
+      expect(form.get('aspect_ratio')).toBeNull();
+      expect(form.getAll('image')).toHaveLength(1);
+      expect(form.getAll('image[]')).toHaveLength(0);
+      expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(f.bytes);
+    }
+    const generate = JSON.parse(String(requests[1]![1]?.body));
+    expect(generate).toMatchObject({
+      model: seedream.rawModelId,
+      size: '4K',
+      image: 'data:image/png;base64,' + f.bytes.toString('base64'),
+    });
+    expect(generate).not.toHaveProperty('aspect_ratio');
+    expect(generate).not.toHaveProperty('async');
+    const { rows } = await f.pool.query('SELECT command,admitted FROM mio_image_jobs WHERE id=$1', [
+      initial.jobId,
+    ]);
+    expect(rows[0].admitted.modelId).toBe(
+      (settlesWith === 'edit' ? backupGpt : seedream).rawModelId,
+    );
+    expect(rows[0].command.input).not.toHaveProperty('async');
+    const history = await f.call(imageHistory).then((response) => response.json());
+    expect(history.items).toHaveLength(1);
+    expect(history.items[0]).toMatchObject({ taskId: initial.jobId, displayPrompt: null });
+    expect(history.items[0].sourceSnapshot).toEqual({
+      sceneKey,
+      parameters: {
+        prompt: parameters.prompt,
+        size: parameters.size,
+        aspect_ratio: parameters.aspect_ratio,
+        imageAssetIds: [source.assetId],
+      },
+    });
+    expect(
+      await f.call(imageHistory, undefined, 'other').then((response) => response.json()),
+    ).toMatchObject({ items: [] });
+
+    await f.pool.query(
+      'DELETE FROM mio_provider_scene_binding_models WHERE scene_key=$1 AND priority>0',
+      [sceneKey],
+    );
+    for (const incompatible of [
+      { size: '3K' },
+      { aspect_ratio: undefined },
+      { aspect_ratio: '9:16' },
+    ]) {
+      const failure = await f.call(imagePath, {
+        ...body,
+        requestId: randomUUID(),
+        parameters: { ...parameters, ...incompatible },
+      });
+      expect(failure.status).toBe(409);
+      expect(await failure.json()).toMatchObject({
+        error: { code: 'IMAGE_OPERATION_UNSUPPORTED' },
+      });
+    }
+    await f.pool.query('UPDATE mio_provider_scene_bindings SET enabled=false WHERE scene_key=$1', [
+      sceneKey,
+    ]);
+    const replay = await f.call(imagePath, body);
+    expect(replay.status).toBe(202);
+    expect(await replay.json()).toEqual(completed);
+    expect(f.transport).toHaveBeenCalledTimes(settlesWith === 'edit' ? 3 : 2);
+
+    const wrongModel = await f.call(imagePath, {
+      requestId: body.requestId,
+      modelRef: 'scene:' + sceneKey,
+      parameters: body.parameters,
+    });
+    expect(wrongModel.status).toBe(409);
+    expect(await wrongModel.json()).toMatchObject({ error: { code: 'REQUEST_CONFLICT' } });
+    if (settlesWith === 'edit') {
+      await f.provider.importRoutes([{ ...gpt, rawModelId: 'gpt-image-2' }]);
+      const modelRequest = {
+        requestId: randomUUID(),
+        modelRef: f.modelRef,
+        parameters: body.parameters,
+      };
+      const modelJob = await f.call(imagePath, modelRequest);
+      expect(modelJob.status, await modelJob.clone().text()).toBe(202);
+      const conflict = await f.call(imagePath, { ...body, requestId: modelRequest.requestId });
+      expect(conflict.status).toBe(409);
+      expect(await conflict.json()).toMatchObject({ error: { code: 'REQUEST_CONFLICT' } });
+      const { jobId } = await modelJob.json();
+      await f.completed(jobId);
+      expect(f.transport).toHaveBeenCalledTimes(4);
+    }
+  },
+);
 
 it('groups four public edit outputs, excludes a tool task and retains ordered direct-upload references through restore', async () => {
   const f = await fixture();

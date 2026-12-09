@@ -169,7 +169,9 @@ export class ShotMediaStore {
                   requestId: createId(),
                   parameters: {
                     ...input.parameters,
-                    operation: 'operation' in input ? input.operation : 'edit',
+                    ...(input.operation === 'smart_upscale'
+                      ? {}
+                      : { operation: 'operation' in input ? input.operation : 'edit' }),
                     prompt: input.instruction,
                     imageAssetId: source.assetId,
                   },

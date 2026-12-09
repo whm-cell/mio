@@ -1,4 +1,5 @@
 import { videoCapabilityModes } from './onelink/video-route.ts';
+import { SMART_UPSCALE_SIZES } from '../generations/image/contracts.ts';
 import { categories, isModelDefaultUsage } from './contracts.ts';
 import type {
   Category,
@@ -432,11 +433,24 @@ function catalogSceneViews(
   for (const scene of DYNAMIC_SCENE_REGISTRY) {
     const binding = bySceneKey.get(scene.sceneKey);
     const reason = scenePreflightError(row, binding);
-    scenes[scene.sceneKey] = reason
-      ? { available: false, reason }
-      : readySceneBindingModels(binding!, scene, videoRuntime).next().done
+    if (reason) {
+      scenes[scene.sceneKey] = { available: false, reason };
+      continue;
+    }
+    const ready = readySceneBindingModels(binding!, scene, videoRuntime);
+    if (scene.sceneKey === 'image.smart_upscale') {
+      const sizes = new Set(
+        Array.from(ready, ({ route }) => route.param_spec?.allowedSizes ?? []).flat(),
+      );
+      const supportedSizes = SMART_UPSCALE_SIZES.filter((size) => sizes.has(size));
+      scenes[scene.sceneKey] = supportedSizes.length
+        ? { available: true, supportedSizes }
+        : { available: false, reason: 'SCENE_MODEL_UNAVAILABLE' };
+    } else {
+      scenes[scene.sceneKey] = ready.next().done
         ? { available: false, reason: 'SCENE_MODEL_UNAVAILABLE' }
         : { available: true };
+    }
   }
   return scenes;
 }

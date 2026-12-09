@@ -678,7 +678,9 @@ it('runs real audio tools and public TTS through the full plugin, then isolates 
       const sampleKey = `mio/raw/${sampleId}/${randomUUID()}`;
       const sampleTag = '"sample"';
       const digest = createHash('sha256').update(bytes).digest('hex');
-      const objects = new Map([[sampleKey, { bytes, etag: sampleTag, sha256: digest }]]);
+      const objects = new Map([
+        [sampleKey, { bytes, etag: sampleTag, sha256: digest, contentType: 'audio/wav' }],
+      ]);
       await pool.query(
         `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,raw_key,state,source_etag,expires_at)
          VALUES($1,$2,'sample.wav','audio/wav',$3,$4,'ready',$5,now())`,
@@ -701,10 +703,11 @@ it('runs real audio tools and public TTS through the full plugin, then isolates 
           return object.bytes;
         },
         ensureAudioPrivate: async () => {},
-        putAudio: async (key: string, value: Uint8Array, _format: string, sha256: string) => {
+        putAudio: async (key: string, value: Uint8Array, format: string, sha256: string) => {
           const etag = '"' + randomUUID() + '"';
-          objects.set(key, { bytes: Buffer.from(value), etag, sha256 });
-          return { key, sizeBytes: value.length, sha256, etag, contentType: 'audio/wav' };
+          const contentType = format === 'mp3' ? 'audio/mpeg' : `audio/${format}`;
+          objects.set(key, { bytes: Buffer.from(value), etag, sha256, contentType });
+          return { key, sizeBytes: value.length, sha256, etag, contentType };
         },
         downloadUrl: () => 'https://cos.fixture/synthetic-preview',
       } as unknown as ReturnType<typeof Cos.createCosStorage>);
@@ -713,10 +716,14 @@ it('runs real audio tools and public TTS through the full plugin, then isolates 
           const object = objects.get(key)!;
           expect(object.etag).toBe(etag);
           return {
-            durationMs: purpose === 'sample' ? 14000 : 1200,
-            format: 'wav',
-            mimeType: 'audio/wav',
-            codec: 'pcm_s16le',
+            ...(object.contentType === 'audio/mpeg'
+              ? ({ durationMs: 4000, format: 'mp3', mimeType: 'audio/mpeg', codec: 'mp3' } as const)
+              : ({
+                  durationMs: purpose === 'sample' ? 14000 : 1200,
+                  format: 'wav',
+                  mimeType: 'audio/wav',
+                  codec: 'pcm_s16le',
+                } as const)),
             sampleRate: 16000,
             channels: 1,
             sizeBytes: object.bytes.length,

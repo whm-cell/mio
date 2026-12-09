@@ -15,6 +15,14 @@ const target = { kind: 'scene', sceneKey: 'image.inpaint' } as const;
 const primary = 'scene-inpaint-primary (代理)';
 const backup = 'scene-inpaint-backup';
 const gpt = findFixtureRoute('gpt-image-2', 'image.generate');
+const asyncGpt = {
+  ...gpt,
+  queryPathTemplate: '/v1/images/tasks/{task_id}',
+  paramSpec: {
+    ...gpt.paramSpec,
+    async: { operations: ['generate', 'edit'], maxQueries: 2, maxAgeSeconds: 60 },
+  },
+};
 
 it('redacts unsafe identifiers only in the serialized scene fallback event', () => {
   const sink = vi.fn<(line: string) => void>();
@@ -45,6 +53,7 @@ async function configureScene(
     { ...gpt, rawModelId: primary },
     { ...gpt, rawModelId: backup },
   ],
+  sceneKey: string = target.sceneKey,
 ) {
   await f.provider.importRoutes(routes);
   const ids = routes.map((route) => route.rawModelId);
@@ -53,12 +62,13 @@ async function configureScene(
     [ids],
   );
   await f.pool.query(
-    "INSERT INTO mio_provider_scene_bindings(scene_key,enabled,revision) VALUES ('image.inpaint',true,4)",
+    'INSERT INTO mio_provider_scene_bindings(scene_key,enabled,revision) VALUES ($1,true,4)',
+    [sceneKey],
   );
   await f.pool.query(
     `INSERT INTO mio_provider_scene_binding_models(scene_key,priority,raw_model_id)
-     SELECT 'image.inpaint', ordinality-1, raw_model_id FROM unnest($1::text[]) WITH ORDINALITY m(raw_model_id,ordinality)`,
-    [ids],
+     SELECT $1, ordinality-1, raw_model_id FROM unnest($2::text[]) WITH ORDINALITY m(raw_model_id,ordinality)`,
+    [sceneKey, ids],
   );
 }
 
@@ -104,6 +114,18 @@ it('freezes a hidden scene, reads a shared source and mask once, and replays aft
     const jobHistory = history();
     const requestId = randomUUID();
     const input = { ...settings, imageAssetId: source.assetId, maskAssetId: source.assetId };
+    for (const invalid of [
+      { ...settings, imageAssetId: source.assetId },
+      {
+        ...input,
+        operation: 'outpaint',
+        geometry: { left: 16, top: 0, right: 0, bottom: 0 },
+      } as const,
+    ]) {
+      await expect(
+        admit(f.actor, randomUUID(), target, invalid, undefined, jobHistory),
+      ).rejects.toMatchObject({ status: 400, code: 'IMAGE_INPUT_INVALID' });
+    }
     await expect(
       admit(f.actor, randomUUID(), `onelink:model:${model!.model_key}`, input),
     ).rejects.toMatchObject({
@@ -449,20 +471,74 @@ it.each([
   }
 });
 
+it('keeps native async candidates in order for a maskless scene without an injected transport', async () => {
+  const f = await generationFixture(undefined, { discover: false });
+  try {
+    const scene = { kind: 'scene', sceneKey: 'image.smart_upscale' } as const;
+    const kling = findFixtureRoute('image-kling-v3', 'image.generate');
+    const vidu = findFixtureRoute('image-vidu-q2', 'image.generate');
+    await configureScene(f, [asyncGpt, kling, vidu], scene.sceneKey);
+    f.transport
+      .mockResolvedValueOnce(Response.json({}, { status: 429 }))
+      .mockResolvedValueOnce(Response.json({ task_id: 'fixture-vidu-task' }));
+    const service = await f.start({ transport: f.transport });
+    const parameters = {
+      prompt: 'maskless scene request',
+      operation: 'generate',
+      async: true,
+    } as const;
+    const jobHistory = history();
+    const { jobId } = await service.createBusinessImage(
+      f.actor,
+      randomUUID(),
+      scene,
+      parameters,
+      jobHistory,
+    );
+    await expect
+      .poll(() => service.getImage(f.actor, jobId))
+      .toMatchObject({ status: 'submitted' });
+    const row = await storedJob(f, jobId);
+    expect(row.command.sceneRouting).toMatchObject({
+      sceneKey: scene.sceneKey,
+      candidateIndex: 1,
+      candidates: [kling, vidu].map(({ rawModelId, driver }) => ({
+        modelId: rawModelId,
+        route: { driver },
+        input: { model: rawModelId, operation: 'generate', async: true },
+      })),
+    });
+    expect(row.command.input).not.toHaveProperty('mask');
+    const submissions = f.transport.mock.calls.filter(([, options]) => options?.method === 'POST');
+    expect(submissions.map(([url]) => new URL(String(url)).pathname)).toEqual([
+      kling.submitPath,
+      vidu.submitPath,
+    ]);
+    expect(submissions.map(([, options]) => JSON.parse(String(options?.body)))).toEqual([
+      { model_name: kling.rawModelId, prompt: parameters.prompt, n: 1 },
+      { model: vidu.rawModelId, prompt: parameters.prompt },
+    ]);
+
+    await f.pool.query(
+      'DELETE FROM mio_provider_scene_binding_models WHERE scene_key=$1 AND priority>0',
+      [scene.sceneKey],
+    );
+    const rejectedId = randomUUID();
+    await expect(
+      service.createBusinessImage(f.actor, rejectedId, scene, parameters, jobHistory),
+    ).rejects.toMatchObject({ status: 409, code: 'IMAGE_OPERATION_UNSUPPORTED' });
+    expect(await service.findImage(f.actor, rejectedId)).toBeNull();
+  } finally {
+    await f.close();
+  }
+});
+
 it('does not change a model after an async task is submitted and its query fails', async () => {
   const f = await generationFixture();
   try {
-    const route = {
-      ...gpt,
-      queryPathTemplate: '/v1/images/tasks/{task_id}',
-      paramSpec: {
-        ...gpt.paramSpec,
-        async: { operations: ['generate', 'edit'], maxQueries: 2, maxAgeSeconds: 60 },
-      },
-    };
     await configureScene(f, [
-      { ...route, rawModelId: primary },
-      { ...route, rawModelId: backup },
+      { ...asyncGpt, rawModelId: primary },
+      { ...asyncGpt, rawModelId: backup },
     ]);
     const image = await f.addImageSource();
     const requestId = randomUUID();

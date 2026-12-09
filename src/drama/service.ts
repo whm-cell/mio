@@ -46,7 +46,6 @@ import type {
   SubjectGenerationInput,
   SubjectBatchGenerationInput,
   CandidateEditInput,
-  LegacyCandidateModelEdit,
 } from './subject-contracts.ts';
 import type { AssetLibraryService } from '../asset-library/service.ts';
 import type { DramaImportKind } from '../asset-library/project-files.ts';
@@ -76,14 +75,6 @@ export interface DramaPorts {
 }
 
 type DramaLane = 'dispatch' | 'llm' | 'export';
-
-function normalizeCandidateEdit(
-  input: CandidateEditInput | LegacyCandidateModelEdit,
-): CandidateEditInput {
-  if (input.mode !== 'model' || !('modelRef' in input)) return input;
-  const { modelRef, ...request } = input;
-  return { ...request, routeTarget: { kind: 'model', modelRef } };
-}
 
 export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
   const runner =
@@ -320,12 +311,7 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
         current.subjectImages.create(actor.userId, id, input),
       );
     },
-    editCandidate(
-      actor: ProviderPrincipal,
-      id: string,
-      request: CandidateEditInput | LegacyCandidateModelEdit,
-    ) {
-      const input = normalizeCandidateEdit(request);
+    editCandidate(actor: ProviderPrincipal, id: string, input: CandidateEditInput) {
       if (input.mode === 'uploaded')
         return run((current) => current.subjectMedia.uploadedEdit(actor.userId, id, input));
       if (ports.images?.() === undefined)
@@ -427,12 +413,7 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
       if (result.state === 'unknown') wake('export');
       return result;
     },
-    editShotImage(
-      ownerId: string,
-      shotId: string,
-      request: ShotImageEditInput | LegacyCandidateModelEdit,
-    ) {
-      const input = normalizeCandidateEdit(request);
+    editShotImage(ownerId: string, shotId: string, input: ShotImageEditInput) {
       if (input.mode === 'model' && ports.images?.() === undefined)
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
       const edit = (current: DramaStore) =>

@@ -82,6 +82,34 @@ it('limits upstream request IDs and sync failure labels to their diagnostic even
     ]);
 });
 
+it('limits image fallback scene keys to their diagnostic event and safe values', () => {
+  const sink = vi.fn<(line: string) => void>();
+  const log = createLogger('app', 'generation-executor', sink);
+  const event = 'IMAGE_SCENE_FALLBACK';
+  const sceneKey = 'image.smart_upscale';
+  log.warn(event, { sceneKey });
+  expect(JSON.parse(sink.mock.lastCall![0])).toMatchObject({ sceneKey });
+  log.warn('OTHER_EVENT', { sceneKey });
+  expect(JSON.parse(sink.mock.lastCall![0])).not.toHaveProperty('sceneKey');
+  createLogger('app', 'http', sink).warn(event, { sceneKey });
+  expect(JSON.parse(sink.mock.lastCall![0])).not.toHaveProperty('sceneKey');
+
+  for (const invalid of [
+    [sceneKey],
+    123,
+    'Image.smart_upscale',
+    'x',
+    'x'.repeat(65),
+    'image.smart_upscale\n',
+    'https://fixture.invalid/?token=private',
+  ]) {
+    log.warn(event, { sceneKey: invalid } as never);
+    const line = sink.mock.lastCall![0];
+    expect(JSON.parse(line)).not.toHaveProperty('sceneKey');
+    expect(line).not.toContain('private');
+  }
+});
+
 it('limits image aspect ratio fields to their diagnostic event and safe values', () => {
   const lines: string[] = [];
   const sink = (line: string) => {

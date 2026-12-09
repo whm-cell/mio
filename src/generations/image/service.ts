@@ -66,12 +66,8 @@ export async function createGenerationService(
     ]);
     return waitForObjectHead(() => objects.head(key, bounded), bounded);
   };
-  const create = createGenerationAdmission(
-    store,
-    head,
-    provider,
-    scopedTransports.asyncTransport !== undefined,
-  );
+  const hasInjectedAsyncTransport = transports.asyncTransport !== undefined;
+  const create = createGenerationAdmission(store, head, provider, hasInjectedAsyncTransport);
   let cleanup: Promise<void> | undefined;
   let cleanupCursor: string | undefined;
   const clean = () => {

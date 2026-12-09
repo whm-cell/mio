@@ -29,6 +29,7 @@ import { modelReference } from '../../providers/catalog.ts';
 import type { ImageAdmissionSnapshot } from '../../providers/contracts.ts';
 import type { ProviderService } from '../../providers/service.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
+import { hasDefaultRouteAsyncTransport } from '../../integrations/onelink/router.ts';
 import {
   activateSceneCandidate,
   freezeSceneCandidate,
@@ -366,7 +367,7 @@ export function createGenerationAdmission(
   store: GenerationStore,
   head: AssetObjectStore['head'],
   provider: () => ProviderService | undefined,
-  asyncTransportAvailable = false,
+  hasInjectedAsyncTransport = false,
 ) {
   return async (
     actor: { readonly userId: string; readonly sessionId?: string },
@@ -381,14 +382,18 @@ export function createGenerationAdmission(
     const target =
       typeof selection === 'string' ? { kind: 'model' as const, modelRef: selection } : selection;
     if (!target || (target.kind !== 'model' && target.kind !== 'scene')) inputError();
+    if (
+      target.kind === 'scene' &&
+      (history === undefined || typeof target.sceneKey !== 'string' || target.sceneKey.length === 0)
+    )
+      inputError();
     const usesToolDefaults = tool !== undefined && target.kind === 'model';
     const routeIdentity = target.kind === 'scene' ? `scene:${target.sceneKey}` : target.modelRef;
     const replayOnly = validateRequest(requestId, routeIdentity, intent, workbench);
     if (
       target.kind === 'scene' &&
-      (history === undefined ||
-        typeof target.sceneKey !== 'string' ||
-        intent.maskAssetId === undefined ||
+      target.sceneKey === 'image.inpaint' &&
+      (intent.maskAssetId === undefined ||
         (intent.operation !== undefined && intent.operation !== 'edit'))
     )
       inputError();
@@ -462,10 +467,12 @@ export function createGenerationAdmission(
             ? { ...intent, async: true }
             : intent;
       const { operation: requested, ids } = httpReferences ?? references(parameters);
-      if (scene && parameters.async === true && !asyncTransportAvailable)
-        throw new GenerationError(HTTP_STATUS.CONFLICT, 'IMAGE_OPERATION_UNSUPPORTED');
+      const needsDefaultAsyncTransport =
+        scene !== undefined && parameters.async === true && !hasInjectedAsyncTransport;
       const requestedOperation = requested ?? (tool || history ? 'edit' : undefined);
       const routeCandidates = (scene?.candidates ?? [model!]).flatMap((candidate) => {
+        if (needsDefaultAsyncTransport && !hasDefaultRouteAsyncTransport(candidate.route.driver))
+          return [];
         try {
           return [
             {

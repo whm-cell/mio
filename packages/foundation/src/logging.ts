@@ -255,7 +255,8 @@ function safeContext(context: LogContext, event?: string, component?: string): L
   }
   if (component === 'generation-executor' && event === 'IMAGE_SCENE_FALLBACK') {
     const { sceneKey, errorCode } = context;
-    if (sceneKey === 'image.inpaint') safe.sceneKey = sceneKey;
+    if (typeof sceneKey === 'string' && /^[a-z][a-z0-9._-]{1,63}$/.test(sceneKey))
+      safe.sceneKey = sceneKey;
     for (const key of ['fromModelId', 'toModelId'] as const) {
       const value = context[key];
       if (typeof value === 'string')

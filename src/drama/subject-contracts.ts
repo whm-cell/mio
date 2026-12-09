@@ -163,13 +163,6 @@ export type CandidateEditInput = {
       readonly parameters: SubjectImageParameters & { readonly geometry?: ImageGeometry };
     }
 );
-export type LegacyCandidateModelEdit = Omit<
-  Extract<CandidateEditInput, { mode: 'model' }>,
-  'routeTarget'
-> & {
-  readonly modelRef: string;
-};
-
 /** Retain the replay identity written by the original explicit-model edit entry points. */
 export function candidateEditReplayInput(input: CandidateEditInput) {
   if (input.mode !== 'model' || input.routeTarget.kind !== 'model') return input;

@@ -29,7 +29,18 @@ import { modelReference } from '../../providers/catalog.ts';
 import type { ImageAdmissionSnapshot } from '../../providers/contracts.ts';
 import type { ProviderService } from '../../providers/service.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
-import type { GenerationRequest, ImageBusinessHistory } from './execution.ts';
+import { hasDefaultRouteAsyncTransport } from '../../integrations/onelink/router.ts';
+import {
+  activateSceneCandidate,
+  freezeSceneCandidate,
+  imageCandidateAdmission,
+} from './execution.ts';
+import type {
+  FrozenImageCandidate,
+  GenerationRequest,
+  ImageBusinessHistory,
+  ImageRouteTarget,
+} from './execution.ts';
 import type { GenerationStore, ImageInputAsset, ImageRequestRecord } from './store.ts';
 import { GenerationError } from '../errors.ts';
 
@@ -193,10 +204,11 @@ function references(parameters: ImageRequestParameters, workbench = false) {
 }
 
 function capability(
-  snapshot: ImageAdmissionSnapshot,
+  snapshot: Pick<ImageAdmissionSnapshot, 'route' | 'profile' | 'capabilityMetadata'>,
   parameters: ImageRequestParameters,
   requestedOperation: ImageOperation | undefined,
   imageCount: number,
+  defaultImageWatermark: boolean,
 ) {
   const route = snapshot.route;
   if (
@@ -231,10 +243,75 @@ function capability(
   const frozen = canonicalImageRouteConfig({
     ...route,
     effectiveWatermark: route.paramSpec.allowWatermarkOverride
-      ? (snapshot.defaultImageWatermark ?? route.requestDefaults.watermark ?? null)
+      ? (defaultImageWatermark ?? route.requestDefaults.watermark ?? null)
       : (route.effectiveWatermark ?? route.requestDefaults.watermark ?? null),
   });
   return { route: frozen, operation };
+}
+
+function compileImageInput(
+  modelId: string,
+  { route, operation }: ReturnType<typeof capability>,
+  parameters: ImageRequestParameters,
+  images: ImageAssetRef[],
+  mask: ImageAssetRef | undefined,
+  omitSingleN: boolean,
+): ImageInput | undefined {
+  const { imageAssetId, imageAssetIds, maskAssetId, geometry, ...rest } = parameters;
+  void imageAssetIds;
+  void maskAssetId;
+  const input: ImageInput = {
+    ...rest,
+    model: modelId,
+    ...(operation === 'edit' || operation === 'outpaint'
+      ? {
+          operation,
+          ...(imageAssetId !== undefined && images.length === 1
+            ? { image: images[0]! }
+            : { images }),
+          ...(mask ? { mask } : {}),
+          ...(operation === 'outpaint' ? { geometry } : {}),
+        }
+      : images.length
+        ? { operation, images }
+        : {}),
+  };
+  if (omitSingleN) delete input.n;
+  const resolutionMap = route.paramSpec.resolutionSizeMap ?? null;
+  const defaultSize = route.requestDefaults.defaultSize;
+  if (
+    resolutionMap !== null &&
+    input.size === undefined &&
+    input.aspect_ratio !== undefined &&
+    typeof defaultSize === 'string' &&
+    Object.hasOwn(resolutionMap, defaultSize)
+  )
+    input.size = defaultSize;
+  if (
+    route.driver === 'openai-images' &&
+    resolutionMap !== null &&
+    input.size !== undefined &&
+    input.aspect_ratio === undefined &&
+    Object.hasOwn(resolutionMap, input.size) &&
+    Object.hasOwn(resolutionMap[input.size]!, '1:1')
+  )
+    input.aspect_ratio = '1:1';
+  // Multipart edits accept aspect ratios that resolve to wire pixels.
+  if (
+    route.driver === 'openai-images' &&
+    operation !== 'generate' &&
+    input.aspect_ratio !== undefined &&
+    resolveImageWireSize(route, input).sendAspectRatio
+  )
+    return undefined;
+  if (!validateImageInputByRoute(input, route)) return undefined;
+  if (
+    route.driver === 'volcengine-ark-images' &&
+    input.size === undefined &&
+    typeof defaultSize === 'string'
+  )
+    input.size = defaultSize;
+  return input;
 }
 
 async function inputAsset(
@@ -290,18 +367,36 @@ export function createGenerationAdmission(
   store: GenerationStore,
   head: AssetObjectStore['head'],
   provider: () => ProviderService | undefined,
+  hasInjectedAsyncTransport = false,
 ) {
   return async (
     actor: { readonly userId: string; readonly sessionId?: string },
     requestId: string,
-    modelRef: string,
+    selection: string | ImageRouteTarget,
     intent: ImageRequestParameters,
     tool?: { signal: AbortSignal },
     source?: ImageBusinessHistory | 'workbench',
   ) => {
     const workbench = source === 'workbench';
     const history = workbench ? undefined : source;
-    const replayOnly = validateRequest(requestId, modelRef, intent, workbench);
+    const target =
+      typeof selection === 'string' ? { kind: 'model' as const, modelRef: selection } : selection;
+    if (!target || (target.kind !== 'model' && target.kind !== 'scene')) inputError();
+    if (
+      target.kind === 'scene' &&
+      (history === undefined || typeof target.sceneKey !== 'string' || target.sceneKey.length === 0)
+    )
+      inputError();
+    const usesToolDefaults = tool !== undefined && target.kind === 'model';
+    const routeIdentity = target.kind === 'scene' ? `scene:${target.sceneKey}` : target.modelRef;
+    const replayOnly = validateRequest(requestId, routeIdentity, intent, workbench);
+    if (
+      target.kind === 'scene' &&
+      target.sceneKey === 'image.inpaint' &&
+      (intent.maskAssetId === undefined ||
+        (intent.operation !== undefined && intent.operation !== 'edit'))
+    )
+      inputError();
     tool?.signal.throwIfAborted();
     if (
       replayOnly &&
@@ -311,22 +406,22 @@ export function createGenerationAdmission(
       inputError();
     const hashParameters = (parameters: ImageRequestParameters) =>
       history === undefined
-        ? requestHash(modelRef, parameters)
+        ? requestHash(routeIdentity, parameters)
         : sha256Utf8(
             JSON.stringify([
-              modelRef,
+              routeIdentity,
               canonicalImageValue(parameters),
               canonicalImageValue(history),
             ]),
           );
-    const httpHash = tool ? undefined : hashParameters(intent);
+    const httpHash = usesToolDefaults ? undefined : hashParameters(intent);
     // Tool retries use the winning job's defaults, including jobs admitted before this lookup.
     const existingRequest = {
-      includeToolDefaults: Boolean(tool),
+      includeToolDefaults: usesToolDefaults,
       matches(record: ImageRequestRecord) {
-        const parameters = tool ? toolParameters(intent, record) : intent;
+        const parameters = usesToolDefaults ? toolParameters(intent, record) : intent;
         return history === undefined
-          ? matchesRequestHash(record.input_hash, modelRef, parameters, httpHash)
+          ? matchesRequestHash(record.input_hash, routeIdentity, parameters, httpHash)
           : record.input_hash === hashParameters(parameters);
       },
     };
@@ -351,139 +446,150 @@ export function createGenerationAdmission(
         throw new GenerationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
       const httpReferences = tool ? undefined : references(intent, workbench);
       tool?.signal.throwIfAborted();
-      const snapshot = await providers.snapshotImage(actor, modelRef);
+      const snapshot =
+        target.kind === 'model'
+          ? await providers.snapshotImage(actor, target.modelRef)
+          : await providers.snapshotSceneImage(actor, target.sceneKey);
       tool?.signal.throwIfAborted();
-      const { requiresAsync, paramSpec } = snapshot.route;
-      const omitSingleN = workbench && paramSpec.allowExplicitN === false;
+      const model = 'modelKey' in snapshot ? snapshot : undefined;
+      const scene = 'candidates' in snapshot ? snapshot : undefined;
+      const paramSpec = model?.route.paramSpec;
+      const omitSingleN = workbench && paramSpec?.allowExplicitN === false;
       if (omitSingleN && intent.n !== undefined && intent.n !== 1) inputError();
-      const parameters = tool
-        ? toolParameters(intent, {
-            requiresAsync,
-            supportsEdit: paramSpec.supportedOperations.includes('edit'),
-            allowGenerateReferences: paramSpec.allowGenerateReferences,
-          })
-        : workbench && requiresAsync
-          ? { ...intent, async: true }
-          : intent;
+      const parameters =
+        usesToolDefaults && paramSpec
+          ? toolParameters(intent, {
+              requiresAsync: paramSpec.requiresAsync,
+              supportsEdit: paramSpec.supportedOperations.includes('edit'),
+              allowGenerateReferences: paramSpec.allowGenerateReferences,
+            })
+          : workbench && paramSpec?.requiresAsync
+            ? { ...intent, async: true }
+            : intent;
       const { operation: requested, ids } = httpReferences ?? references(parameters);
-      const { operation, route } = capability(
-        snapshot,
-        parameters,
-        requested ?? (tool || history ? 'edit' : undefined),
-        ids.length,
-      );
+      const needsDefaultAsyncTransport =
+        scene !== undefined && parameters.async === true && !hasInjectedAsyncTransport;
+      const requestedOperation = requested ?? (tool || history ? 'edit' : undefined);
+      const routeCandidates = (scene?.candidates ?? [model!]).flatMap((candidate) => {
+        if (needsDefaultAsyncTransport && !hasDefaultRouteAsyncTransport(candidate.route.driver))
+          return [];
+        try {
+          return [
+            {
+              candidate,
+              resolved: capability(
+                candidate,
+                parameters,
+                requestedOperation,
+                ids.length,
+                snapshot.defaultImageWatermark,
+              ),
+            },
+          ];
+        } catch (error) {
+          if (
+            scene &&
+            error instanceof GenerationError &&
+            error.code === 'IMAGE_OPERATION_UNSUPPORTED'
+          )
+            return [];
+          throw error;
+        }
+      });
+      if (routeCandidates.length === 0)
+        throw new GenerationError(HTTP_STATUS.CONFLICT, 'IMAGE_OPERATION_UNSUPPORTED');
       if (ids.some((id) => !isUuidV4(id))) inputError();
       const maskId = parameters.maskAssetId;
-      const assetIds = maskId === undefined || ids.includes(maskId) ? ids : [...ids, maskId];
+      const assetIds = [...new Set(maskId === undefined ? ids : [...ids, maskId])];
       const assets = await store.imageInputs(actor.userId, assetIds);
       const gcUnavailable = (key: string) => store.assetKeyUnavailable(actor.userId, key);
-      const read = (id: string, mask: boolean) =>
-        inputAsset(head, id, assets.get(id), gcUnavailable, mask, tool?.signal);
-      const images = await Promise.all(ids.map((id) => read(id, false)));
-      const mask = maskId === undefined ? undefined : await read(maskId, true);
-      const {
-        imageAssetId,
-        imageAssetIds: _imageAssetIds,
-        maskAssetId: _maskAssetId,
-        geometry,
-        ...rest
-      } = parameters;
-      void _imageAssetIds;
-      void _maskAssetId;
-      const input: ImageInput = {
-        ...rest,
-        model: snapshot.modelId,
-        ...(operation === 'edit' || operation === 'outpaint'
-          ? {
-              operation,
-              ...(imageAssetId !== undefined && images.length === 1
-                ? { image: images[0]! }
-                : { images }),
-              ...(mask ? { mask } : {}),
-              ...(operation === 'outpaint' ? { geometry } : {}),
-            }
-          : images.length
-            ? { operation, images }
-            : {}),
-      };
-      if (omitSingleN) delete input.n;
-      const resolutionMap = route.paramSpec.resolutionSizeMap ?? null;
-      const defaultSize = route.requestDefaults.defaultSize;
-      if (
-        resolutionMap !== null &&
-        input.size === undefined &&
-        input.aspect_ratio !== undefined &&
-        typeof defaultSize === 'string' &&
-        Object.hasOwn(resolutionMap, defaultSize)
-      )
-        input.size = defaultSize;
-      if (
-        route.driver === 'openai-images' &&
-        resolutionMap !== null &&
-        input.size !== undefined &&
-        input.aspect_ratio === undefined &&
-        Object.hasOwn(resolutionMap, input.size) &&
-        Object.hasOwn(resolutionMap[input.size]!, '1:1')
-      )
-        input.aspect_ratio = '1:1';
-      // Apply the multipart restriction to new admissions unless aspect_ratio maps to wire pixels.
-      if (
-        route.driver === 'openai-images' &&
-        operation !== 'generate' &&
-        input.aspect_ratio !== undefined &&
-        resolveImageWireSize(route, input).sendAspectRatio
-      )
-        inputError();
-      if (!validateImageInputByRoute(input, route)) inputError();
-      if (!imageReferencesWithinBudget(input))
+      const refs = new Map(
+        (
+          await Promise.all(
+            assetIds.map((id) =>
+              inputAsset(head, id, assets.get(id), gcUnavailable, id === maskId, tool?.signal),
+            ),
+          )
+        ).map((ref) => [ref.assetId, ref]),
+      );
+      const images = ids.map((id) => refs.get(id)!);
+      const mask = maskId === undefined ? undefined : refs.get(maskId)!;
+      const admittedAt = epochMs();
+      const candidates: FrozenImageCandidate[] = [];
+      for (const { candidate, resolved } of routeCandidates) {
+        const { modelId, modelKey, vendor, profile, adaptationVersion, capabilityMetadata } =
+          candidate;
+        const { route } = resolved;
+        const input = compileImageInput(modelId, resolved, parameters, images, mask, omitSingleN);
+        if (!input) {
+          if (scene) continue;
+          inputError();
+        }
+        const async = input.async ? capabilityMetadata.image?.async : undefined;
+        candidates.push({
+          modelId,
+          modelKey,
+          vendor,
+          profile,
+          adaptationVersion,
+          modelRef: modelReference(modelKey),
+          route,
+          input,
+          ...(async === undefined ? {} : { async }),
+          expiresAt:
+            admittedAt +
+            (input.async
+              ? Math.min(
+                  86_400_000,
+                  (route.paramSpec.async?.maxAgeSeconds ?? async?.maxAgeSeconds ?? 600) * 1000,
+                )
+              : 10 * 60_000),
+        });
+      }
+      const active = candidates[0];
+      if (!active) throw new GenerationError(HTTP_STATUS.CONFLICT, 'IMAGE_OPERATION_UNSUPPORTED');
+      if (!imageReferencesWithinBudget(active.input))
         throw new GenerationError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'IMAGE_REFERENCE_LIMIT');
-      if (
-        route.driver === 'volcengine-ark-images' &&
-        input.size === undefined &&
-        typeof defaultSize === 'string'
-      )
-        input.size = defaultSize;
-      const async = snapshot.capabilityMetadata.image?.async;
+      const sceneRouting =
+        scene && target.kind === 'scene'
+          ? {
+              sceneKey: target.sceneKey,
+              sceneRevision: scene.bindingRevision,
+              candidateIndex: 0,
+              candidates: candidates.map(freezeSceneCandidate),
+            }
+          : undefined;
       const command: GenerationRequest = {
         version: 1,
         type: 'image.request',
         messageId: createId(),
         jobId: createId(),
         ownerId: actor.userId,
-        profile: snapshot.profile,
-        route,
-        input,
+        profile: active.profile,
+        route: active.route,
+        input: active.input,
+        expiresAt: active.expiresAt,
         ...(history === undefined ? {} : { history }),
         ...(workbench ? { source } : {}),
-        expiresAt:
-          epochMs() +
-          (parameters.async === true
-            ? Math.min(
-                86_400_000,
-                (route.paramSpec.async?.maxAgeSeconds ?? async?.maxAgeSeconds ?? 600) * 1000,
-              )
-            : 10 * 60_000),
+        ...(sceneRouting === undefined ? {} : { sceneRouting }),
       };
-      if (Buffer.byteLength(JSON.stringify(command), 'utf8') > IMAGE_MAX_MESSAGE_BYTES)
+      const commands = sceneRouting
+        ? sceneRouting.candidates.map((_, index) =>
+            activateSceneCandidate(command, sceneRouting, index),
+          )
+        : [command];
+      if (
+        commands.some(
+          (value) => Buffer.byteLength(JSON.stringify(value), 'utf8') > IMAGE_MAX_MESSAGE_BYTES,
+        )
+      )
         inputError();
       const admitted = {
         providerConfigId: snapshot.providerConfigId,
         providerRevision: snapshot.providerRevision,
         credentialVersion: snapshot.credentialVersion,
         catalogVersion: snapshot.catalogVersion,
-        adaptationVersion: snapshot.adaptationVersion,
-        vendor: snapshot.vendor,
-        modelKey: snapshot.modelKey,
-        ...(parameters.async === true && async ? { async } : {}),
-        modelRef: modelReference(snapshot.modelKey),
-        modelId: snapshot.modelId,
-        profile: snapshot.profile,
-        operation:
-          input.operation === 'outpaint'
-            ? 'image.outpaint'
-            : input.operation === 'edit'
-              ? 'image.edit'
-              : 'image.generate',
+        ...imageCandidateAdmission(active),
       };
       tool?.signal.throwIfAborted();
       const hash = httpHash ?? hashParameters(parameters);
@@ -493,15 +599,19 @@ export function createGenerationAdmission(
         hash,
         command,
         admitted,
-        snapshot,
+        model ?? {
+          providerConfigId: snapshot.providerConfigId,
+          credentialVersion: snapshot.credentialVersion,
+          credential: snapshot.credential,
+        },
         existingRequest,
       );
       return store.imageGet(actor.userId, id);
     } catch (error) {
       // Another submit can commit between the first lookup and a failing fresh preflight.
       if (
-        tool &&
-        !tool.signal.aborted &&
+        (tool || target.kind === 'scene') &&
+        !tool?.signal.aborted &&
         (error instanceof ProviderError ||
           (error instanceof GenerationError && error.code !== 'REQUEST_CONFLICT'))
       ) {

@@ -115,6 +115,17 @@ CREATE TABLE IF NOT EXISTS mio_drama_tasks (
   FOREIGN KEY(owner_id,project_id) REFERENCES mio_drama_projects(owner_id,id) ON DELETE CASCADE
 );
 ALTER TABLE mio_drama_tasks ADD COLUMN IF NOT EXISTS script_progress jsonb;
+ALTER TABLE mio_drama_tasks ALTER COLUMN model_ref DROP NOT NULL,
+  ADD COLUMN IF NOT EXISTS scene_key text;
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conrelid='mio_drama_tasks'::regclass
+      AND conname='mio_drama_tasks_route_target_check'
+  ) THEN
+    ALTER TABLE mio_drama_tasks ADD CONSTRAINT mio_drama_tasks_route_target_check
+      CHECK ((model_ref IS NOT NULL) <> (scene_key IS NOT NULL));
+  END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS mio_drama_tasks_owner_project ON mio_drama_tasks(owner_id,project_id);
 CREATE INDEX IF NOT EXISTS mio_drama_script_revisions_owner_project ON mio_drama_script_revisions(owner_id,project_id);
 CREATE INDEX IF NOT EXISTS mio_drama_structures_owner_project ON mio_drama_structures(owner_id,project_id);
@@ -153,8 +164,16 @@ export async function checkDramaSchema(database: Pick<Pool, 'query'>): Promise<v
     'SELECT id,project_id,owner_id,revision,source,text,stage,structure,dialogue_settings,restored_from,created_at FROM mio_drama_script_revisions LIMIT 0',
   );
   await database.query(
-    'SELECT id,owner_id,project_id,request_id,base_revision,action,item_id,state,model_ref,template_version,snapshot,credential_snapshot,input,output,observations,script_progress,error_code,settled_revision,created_at FROM mio_drama_tasks LIMIT 0',
+    'SELECT id,owner_id,project_id,request_id,base_revision,action,item_id,state,model_ref,scene_key,template_version,snapshot,credential_snapshot,input,output,observations,script_progress,error_code,settled_revision,created_at FROM mio_drama_tasks LIMIT 0',
   );
+  const taskRoute = await database.query(`SELECT 1 FROM pg_constraint c
+    WHERE c.conrelid='mio_drama_tasks'::regclass AND c.conname='mio_drama_tasks_route_target_check'
+      AND c.contype='c' AND c.convalidated
+      AND pg_get_expr(c.conbin,c.conrelid)='((model_ref IS NOT NULL) <> (scene_key IS NOT NULL))'
+      AND 2=(SELECT count(*) FROM pg_attribute a WHERE a.attrelid=c.conrelid
+        AND a.attname IN ('model_ref','scene_key') AND a.atttypid='text'::regtype
+        AND NOT a.attnotnull AND NOT a.attisdropped)`);
+  if (!taskRoute.rowCount) throw new Error('DRAMA_SCHEMA: invalid mio_drama_tasks route target');
   await database.query(`SELECT id,owner_id,project_id,kind,name,description,attributes,display_prompt,
     art_style,constraint_text,generation_mode,voice_ref,material_id,primary_candidate_id,revision,extraction
     FROM mio_drama_subjects LIMIT 0`);

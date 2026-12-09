@@ -50,9 +50,10 @@ async function scheduler() {
     llm: vi.spyOn(DramaTaskRunner.prototype, 'round').mockImplementation(settled),
     export: vi.spyOn(store.jianyingExports, 'round').mockImplementation(settled),
   };
+  const providers = {} as NonNullable<DramaPorts['providers']>;
   const service = createDramaService(store, {
     runtime: {} as NonNullable<DramaPorts['runtime']>,
-    providers: {} as NonNullable<DramaPorts['providers']>,
+    providers,
     images: () => ({}) as NonNullable<ReturnType<NonNullable<DramaPorts['images']>>>,
     videos: () => ({}) as NonNullable<ReturnType<NonNullable<DramaPorts['videos']>>>,
     media: () => ({}) as NonNullable<ReturnType<NonNullable<DramaPorts['media']>>>,
@@ -70,7 +71,7 @@ async function scheduler() {
   await flush();
   expect(calls()).toEqual({ dispatch: 1, llm: 1, export: 1 });
   clear();
-  return { service, store, rounds, closePool, flush, calls, clear };
+  return { service, store, providers, rounds, closePool, flush, calls, clear };
 }
 
 it.each(['export', 'llm'] as const)(
@@ -200,9 +201,11 @@ it.each(['subject candidate', 'shot image'] as const)(
       mode: 'uploaded',
     } as const;
     const model = {
-      ...input,
+      requestId,
+      baseRevision: 1,
       candidateId: id,
       mode: 'model',
+      routeTarget: { kind: 'model', modelRef },
       instruction: 'Fixture',
       parameters: {},
     } as const;
@@ -225,10 +228,13 @@ it.each(['subject candidate', 'shot image'] as const)(
       expect(f.calls()).toEqual({ dispatch: 1, llm: 0, export: 0 });
       if (kind === 'subject candidate') {
         expect(uploadSubject).toHaveBeenCalledExactlyOnceWith(actor.userId, id, uploaded);
-        expect(editSubject).toHaveBeenCalledExactlyOnceWith(actor.userId, id, model);
+        expect(editSubject).toHaveBeenCalledExactlyOnceWith(actor.userId, id, model, f.providers);
+        expect(editSubject.mock.calls[0]![3]).toBe(f.providers);
       } else {
-        expect(editShot).toHaveBeenNthCalledWith(1, actor.userId, id, uploaded);
-        expect(editShot).toHaveBeenNthCalledWith(2, actor.userId, id, model);
+        expect(editShot).toHaveBeenCalledTimes(2);
+        expect(editShot).toHaveBeenNthCalledWith(1, actor.userId, id, uploaded, f.providers);
+        expect(editShot).toHaveBeenNthCalledWith(2, actor.userId, id, model, f.providers);
+        for (const [, , , providers] of editShot.mock.calls) expect(providers).toBe(f.providers);
       }
     } finally {
       await f.service.close();

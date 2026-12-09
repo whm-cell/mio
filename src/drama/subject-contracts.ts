@@ -1,7 +1,7 @@
 import type { ImageGeometry, ImageRequestParameters } from '../generations/image/contracts.ts';
-import type { ImageBusinessHistory } from '../generations/image/execution.ts';
+import type { ImageBusinessHistory, ImageRouteTarget } from '../generations/image/execution.ts';
 import type { EpisodeRow } from './contracts.ts';
-import type { StructureSubject, TaskRow } from './script-contracts.ts';
+import type { DramaImageTaskRoute, StructureSubject, TaskRow } from './script-contracts.ts';
 import type { VisualStyleSpec } from './visual-style-catalog.ts';
 
 export type SubjectKind = 'character' | 'scene' | 'prop';
@@ -157,12 +157,18 @@ export type CandidateEditInput = {
   | { readonly mode: 'uploaded'; readonly assetId: string }
   | {
       readonly mode: 'model';
-      readonly modelRef: string;
+      readonly routeTarget: ImageRouteTarget;
       readonly instruction: string;
       readonly operation?: 'outpaint';
       readonly parameters: SubjectImageParameters & { readonly geometry?: ImageGeometry };
     }
 );
+/** Retain the replay identity written by the original explicit-model edit entry points. */
+export function candidateEditReplayInput(input: CandidateEditInput) {
+  if (input.mode !== 'model' || input.routeTarget.kind !== 'model') return input;
+  const { routeTarget, ...request } = input;
+  return { ...request, modelRef: routeTarget.modelRef };
+}
 export interface SubjectImageTarget {
   readonly subjectId: string;
   readonly revision: number;
@@ -178,11 +184,12 @@ export interface SubjectImageResult {
   readonly candidateIds: readonly string[];
   readonly errorCode: string | null;
 }
-export interface SubjectImageTaskRow extends Omit<TaskRow, 'action' | 'input' | 'output'> {
-  readonly action: 'subject_image' | 'subject_edit';
-  readonly input: readonly SubjectImageTarget[];
-  readonly output: readonly SubjectImageResult[] | null;
-}
+export type SubjectImageTaskRow = Omit<TaskRow, 'action' | 'input' | 'output' | 'modelRef'> &
+  DramaImageTaskRoute & {
+    readonly action: 'subject_image' | 'subject_edit';
+    readonly input: readonly SubjectImageTarget[];
+    readonly output: readonly SubjectImageResult[] | null;
+  };
 export type AnyDramaTask = TaskRow | SubjectTaskRow | SubjectImageTaskRow;
 export type MaterialCheck = (ownerId: string, materialId: string) => Promise<void>;
 

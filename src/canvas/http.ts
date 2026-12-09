@@ -338,8 +338,6 @@ function executionInput(body: Body): ExecutionInput {
   if (
     typeof body.operation !== 'string' ||
     !remoteImageOperations.includes(body.operation as RemoteImageOperation) ||
-    !isStorableText(body.modelRef) ||
-    !/^onelink:model:[a-z0-9-]{1,256}$/.test(body.modelRef) ||
     Object.keys(parameters).some((key) => !imageParameterFields.includes(key))
   )
     invalidBody();
@@ -353,6 +351,16 @@ function executionInput(body: Body): ExecutionInput {
     outputCompression,
     ...options
   } = parameters;
+  let routeTarget;
+  if (body.operation === 'image.edit' && maskAssetId !== undefined) {
+    if (Object.hasOwn(body, 'modelRef')) invalidBody();
+    routeTarget = { kind: 'scene' as const, sceneKey: 'image.inpaint' };
+  } else {
+    const modelRef = body.modelRef;
+    if (!isStorableText(modelRef) || !/^onelink:model:[a-z0-9-]{1,256}$/.test(modelRef))
+      invalidBody();
+    routeTarget = { kind: 'model' as const, modelRef };
+  }
   if (prompt !== undefined && !isStorableText(prompt)) invalidBody();
   for (const name of ['background', 'moderation', 'quality', 'size', 'user']) {
     if (options[name] !== undefined && !isStorableText(options[name])) invalidBody();
@@ -386,7 +394,7 @@ function executionInput(body: Body): ExecutionInput {
   return {
     ...identity,
     operation: body.operation as RemoteImageOperation,
-    modelRef: body.modelRef,
+    routeTarget,
     parameters: {
       ...options,
       ...(prompt === undefined ? {} : { prompt }),

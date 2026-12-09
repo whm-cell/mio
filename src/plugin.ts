@@ -355,6 +355,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     let materials: MaterialService | undefined;
     let assets: ReturnType<typeof createAssetService> | undefined;
     let assetLibrary: ReturnType<typeof createAssetLibraryService> | undefined;
+    let providers: ProviderService | undefined;
     let canvasStore: Awaited<ReturnType<typeof openCanvasStore>>;
     let canvasDerivatives: ReturnType<typeof startCanvasDerivatives> | undefined;
     let canvasExecutions: ReturnType<typeof startCanvasExecutions> | undefined;
@@ -479,6 +480,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               () => canvasText,
               (id) => canvasTextExecutions?.cancelLocal(id),
               () => canvasMedia,
+              () => providers,
             ),
             auth.identity,
             authConfig.origins,
@@ -544,7 +546,6 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         throw error;
       }
     }
-    let providers: ProviderService | undefined;
     let prompts: PromptRuntime | undefined;
     let compute: ReturnType<typeof createComputeService> | undefined;
     if (computeConfig && assetConfig && assetResources) {

@@ -4,6 +4,7 @@ import {
   isImageDriver,
 } from '../../generations/image/contracts.ts';
 import type {
+  ImageDriver,
   ImageInput,
   ImageOperation,
   ImageRouteConfig,
@@ -29,6 +30,27 @@ import type {
 import { createRoutedViduImageProtocol } from './vidu/index.ts';
 import { submitVolcengineImage } from './volcengine/index.ts';
 
+function defaultRouteAsyncFactory(driver: ImageDriver) {
+  switch (driver) {
+    case 'vidu-images':
+      return createRoutedViduImageProtocol;
+    case 'kling-images':
+      return createRoutedKlingImageProtocol;
+    case 'openai-images':
+    case 'volcengine-ark-images':
+      return undefined;
+    default: {
+      const exhaustive: never = driver;
+      void exhaustive;
+      return undefined;
+    }
+  }
+}
+
+export function hasDefaultRouteAsyncTransport(driver: ImageDriver): boolean {
+  return defaultRouteAsyncFactory(driver) !== undefined;
+}
+
 export function defaultRouteAsyncTransport(
   route: ImageRouteConfig,
   transport: typeof fetch,
@@ -36,20 +58,13 @@ export function defaultRouteAsyncTransport(
   download: typeof withPublicHttps = withPublicHttps,
   resultMode: ImageResultMode = 'buffer',
 ): AsyncImageTransport | undefined {
-  switch (route.driver) {
-    case 'vidu-images':
-      return createRoutedViduImageProtocol(route, transport, readImage, download, resultMode);
-    case 'kling-images':
-      return createRoutedKlingImageProtocol(route, transport, readImage, download, resultMode);
-    case 'openai-images':
-    case 'volcengine-ark-images':
-      return undefined;
-    default: {
-      const exhaustive: never = route.driver;
-      void exhaustive;
-      return undefined;
-    }
-  }
+  return defaultRouteAsyncFactory(route.driver)?.(
+    route,
+    transport,
+    readImage,
+    download,
+    resultMode,
+  );
 }
 
 export function createRoutedImageProtocol(

@@ -6,6 +6,7 @@ import { CanvasError, invalidBody, requireProcessableCanvasMedia } from './contr
 import type { ExecutionInput, FrozenSource, PreparedExecution } from './execution-contracts.ts';
 import { authorizeCanvasMedia } from './media-bindings.ts';
 import type { CanvasRow } from './rows.ts';
+import type { ImageRouteTarget } from '../generations/image/execution.ts';
 
 export async function readExecutionSources(
   client: Pick<PoolClient, 'query'>,
@@ -92,10 +93,15 @@ export function canvasMediaPrompts(authored: string | null, sources: readonly Fr
 
 export function canvasGenerationHistory(
   canvas: CanvasRow,
-  input: Pick<ExecutionInput, 'nodeId' | 'operation'> & { readonly modelRef: string },
+  input: Pick<ExecutionInput, 'nodeId' | 'operation'> &
+    ({ readonly modelRef: string } | { readonly routeTarget: ImageRouteTarget }),
   usedInputs: readonly UsedInput[],
   sourceLabel: string,
 ) {
+  const route =
+    'routeTarget' in input
+      ? input.routeTarget
+      : { kind: 'model' as const, modelRef: input.modelRef };
   return {
     context: { projectId: canvas.project_id, contextType: 'canvas', contextId: canvas.id },
     sourceLabel,
@@ -105,7 +111,7 @@ export function canvasGenerationHistory(
       projectId: canvas.project_id,
       nodeId: input.nodeId,
       operation: input.operation,
-      modelRef: input.modelRef,
+      ...(route.kind === 'model' ? { modelRef: route.modelRef } : { sceneKey: route.sceneKey }),
       usedInputs,
     },
   };
@@ -118,7 +124,7 @@ export async function prepareImage(
   input: Extract<ExecutionInput, { operation: 'image.generate' | 'image.edit' | 'image.outpaint' }>,
   sources: readonly FrozenSource[],
   materialsInstalled: boolean,
-): Promise<Extract<PreparedExecution, { selectedSlots: readonly unknown[] }>> {
+): Promise<Extract<PreparedExecution, { routeTarget: ImageRouteTarget }>> {
   if (sources.some((source) => source.materialId !== null))
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_IMAGE_REFERENCE_UNSUPPORTED');
   const operation =
@@ -171,7 +177,7 @@ export async function prepareImage(
   const inputAssetIds = maskAssetId === undefined ? references : [...references, maskAssetId];
   return {
     operation: input.operation,
-    modelRef: input.modelRef,
+    routeTarget: input.routeTarget,
     displayPrompt: prompt ?? null,
     parameters: {
       ...options,

@@ -1,5 +1,4 @@
-import { resolveAudioRoute } from './onelink/audio.ts';
-import { videoCapabilityModes, videoRouteRuntimeAvailable } from './onelink/video-route.ts';
+import { videoCapabilityModes } from './onelink/video-route.ts';
 import { categories, isModelDefaultUsage } from './contracts.ts';
 import type {
   Category,
@@ -10,7 +9,8 @@ import type {
   PlatformCatalogModelRecord,
   PlatformRouteRecord,
   ProviderOperation,
-  RoutedPlatformDefaultUsage,
+  ProviderReadinessFailure,
+  SceneAvailabilityView,
   VerificationRecord,
 } from './contracts.ts';
 import type { ProviderCatalogState, ProviderRow, ProviderState } from './state.ts';
@@ -27,6 +27,16 @@ import type {
   ResolvedImageRoute,
   ResolvedVideoRoute,
 } from './onelink/router.ts';
+import {
+  DYNAMIC_SCENE_REGISTRY,
+  platformDefaultRouteError,
+  platformRouteError,
+  readySceneBindingModels,
+  videoReady,
+} from './scene-routing.ts';
+import type { SceneBindingRecord } from './scene-routing.ts';
+
+export { platformDefaultDeclarationError, platformRouteError } from './scene-routing.ts';
 
 type PlatformRoute = ResolvedChatRoute | ResolvedImageRoute | ResolvedVideoRoute;
 
@@ -54,11 +64,18 @@ export function findModel(models: ModelRecord[], ref: string): ModelRecord | und
 
 export function providerReadinessError(
   row: Pick<ProviderRow, 'enabled' | 'credential_auth_state'> | null,
-): string | null {
+): ProviderReadinessFailure | null {
   if (!row) return 'PROVIDER_NOT_CONFIGURED';
   if (!row.enabled) return 'PROVIDER_DISABLED';
   if (row.credential_auth_state === 'rejected') return 'PROVIDER_AUTH_REJECTED';
   return null;
+}
+
+export function scenePreflightError(
+  row: Parameters<typeof providerReadinessError>[0],
+  binding: SceneBindingRecord | undefined,
+) {
+  return providerReadinessError(row) ?? (binding?.enabled === true ? null : 'SCENE_NOT_ENABLED');
 }
 
 export function platformModelError(state: ProviderState, ref: string): string | null {
@@ -129,56 +146,6 @@ export function resolveUsageRoute(
   if (usage === 'chat') return resolveEffectiveChat(routes, id);
   if (usage === 'image') return resolveEffectiveImage(routes, id);
   return resolveEffectiveVideo(routes, id);
-}
-
-export function platformRouteError(
-  route: PlatformRoute | undefined,
-  preference: ModelPreference | undefined,
-  videoRuntime: boolean,
-): string | null {
-  if (!route) return 'ADAPTER_PENDING';
-  if (route.operation === 'video.generate' && !route.enabled) return 'MODEL_ROUTE_DISABLED';
-  if (preference?.enabled === false) return 'MODEL_DISABLED';
-  if (
-    (route.operation === 'image.generate' && !route.asyncReady) ||
-    (route.operation === 'video.generate' && !videoReady(route, videoRuntime))
-  )
-    return 'ADAPTER_PENDING';
-  return null;
-}
-
-function platformDefaultRouteError(route: PlatformRoute | undefined, videoRuntime: boolean) {
-  const routeError = platformRouteError(route, undefined, videoRuntime);
-  if (routeError !== null) return routeError;
-  if (route?.operation === 'chat') {
-    if (route.contextWindow === undefined) return 'MODEL_CONTEXT_WINDOW_REQUIRED';
-    if (route.capabilityMetadata.maxOutputTokens === undefined)
-      return 'MODEL_MAX_OUTPUT_TOKENS_REQUIRED';
-  }
-  return null;
-}
-
-/** The same route requirements apply when selecting a default and when editing its route. */
-export function platformDefaultDeclarationError(
-  route: PlatformRouteRecord | undefined,
-  usage: RoutedPlatformDefaultUsage,
-): string | null {
-  if (!route) return 'ADAPTER_PENDING';
-  if (!route.enabled) return 'MODEL_ROUTE_DISABLED';
-  if (usage === 'voice') return resolveAudioRoute(route, 'tts') ? null : 'ADAPTER_PENDING';
-
-  let resolved = resolveUsageRoute([route], route.raw_model_id, usage);
-  if (usage === 'chat' && !resolved && route.capability_metadata?.contextWindow !== undefined) {
-    // An invalid window has its own error if the rest of the route is valid.
-    const capabilityMetadata = { ...route.capability_metadata };
-    delete capabilityMetadata.contextWindow;
-    resolved = resolveChatRoute({ ...route, capability_metadata: capabilityMetadata });
-  }
-  return platformDefaultRouteError(resolved, true);
-}
-
-function videoReady(route: ResolvedVideoRoute, videoRuntime: boolean) {
-  return videoRuntime && videoRouteRuntimeAvailable(route.route);
 }
 
 function buildAdaptationView<Route extends PlatformRoute>(
@@ -455,6 +422,25 @@ function modelItem(
   };
 }
 
+function catalogSceneViews(
+  row: ProviderRow | null,
+  bindings: readonly SceneBindingRecord[],
+  videoRuntime: boolean,
+): Record<string, SceneAvailabilityView> {
+  const bySceneKey = new Map(bindings.map((binding) => [binding.scene_key, binding]));
+  const scenes: Record<string, SceneAvailabilityView> = {};
+  for (const scene of DYNAMIC_SCENE_REGISTRY) {
+    const binding = bySceneKey.get(scene.sceneKey);
+    const reason = scenePreflightError(row, binding);
+    scenes[scene.sceneKey] = reason
+      ? { available: false, reason }
+      : readySceneBindingModels(binding!, scene, videoRuntime).next().done
+        ? { available: false, reason: 'SCENE_MODEL_UNAVAILABLE' }
+        : { available: true };
+  }
+  return scenes;
+}
+
 /** Projection traverses one snapshot; per-model routes and usage preferences have bounded cardinality. */
 export function catalogView(
   state: ProviderCatalogState,
@@ -516,5 +502,6 @@ export function catalogView(
     provider: context.row ? providerView(context.row) : null,
     items: [...items.values()],
     defaults,
+    scenes: catalogSceneViews(context.row, state.scene_bindings ?? [], videoRuntime),
   };
 }

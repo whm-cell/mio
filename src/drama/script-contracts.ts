@@ -1,4 +1,5 @@
 import type { ChatRuntimeSnapshot, ModelObservation } from '../providers/contracts.ts';
+import type { ImageRouteTarget } from '../generations/image/execution.ts';
 import type { EpisodeRow, WorkspaceRow } from './contracts.ts';
 
 export const MAX_DRAMA_EPISODES = 200;
@@ -186,6 +187,19 @@ export interface ScriptProgressView {
   readonly canRecover: boolean;
 }
 export type FrozenChat = Omit<ChatRuntimeSnapshot, 'apiKey'>;
+export type DramaImageTaskRoute =
+  | { readonly modelRef: string; readonly sceneKey: null }
+  | { readonly modelRef: null; readonly sceneKey: string };
+
+export function dramaImageTaskRoute(
+  input: { readonly routeTarget: ImageRouteTarget } | { readonly modelRef: string },
+): DramaImageTaskRoute {
+  if ('modelRef' in input) return { modelRef: input.modelRef, sceneKey: null };
+  return input.routeTarget.kind === 'model'
+    ? { modelRef: input.routeTarget.modelRef, sceneKey: null }
+    : { modelRef: null, sceneKey: input.routeTarget.sceneKey };
+}
+
 interface ScriptTaskRow {
   readonly id: string;
   readonly ownerId: string;

@@ -6,6 +6,8 @@
 
 漫剧与资产同库不同表，使用 `MIO_ASSETS_DATABASE_URL`。配置认证与私有资产后，先显式执行 `pnpm assets:migrate --apply`，再 `pnpm drama:migrate --apply`（本地可用 `pnpm migrate:dev drama --apply`）。迁移以幂等建表/索引安装本域十九张表；启动不建表、不改表、不联网，只发现项目表并检查本域列与销户写入触发器。未安装项目表时不注册漫剧路由；安装不完整则启动失败。D2a 任务需配置现有 BYOK 供应商与 PromptRuntime；对话另需既有对话配置及 `pnpm conversations:migrate --apply`，以安装请求与原生输入消息的持久关联。没有额外开关、连接地址或 Canvas 依赖。
 
+局部涂抹重绘沿用漫剧显式迁移。迁移为 `mio_drama_tasks` 增加可空 `scene_key`，使 `model_ref` 可空，并用数据库约束要求两列恰有一列填写。重复执行保留存量任务及原模型引用。启动只读检查两列和约束。
+
 身份只来自登录 Cookie，资源只按本人 owner 查询，服务 Bearer 不提供用户身份。他人资源统一 404。GET 提供 Origin 时须精确允许；所有写入（含 DELETE）要求允许的 Origin、`application/json` 对象正文，并在读取正文前完成单次会话鉴权。正文上限 2 MiB、10 秒；未知字段、非法 UTF-8、NUL、缺必填字段快速失败。查询参数不允许重复；项目列表、主体列表和主体同源历史接受各自白名单查询参数。OPTIONS 无需身份、要求允许的 Origin，204 并返回准确允许方法。
 
 成功为 JSON；所有响应 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 和服务端 `X-Request-Id`。错误统一 `{error:{code,message,requestId}}`，不泄露数据库、对象键、供应商 ID 或私有提示词。共同错误：400 BODY_INVALID/QUERY_INVALID；401 UNAUTHORIZED；403 ORIGIN_DENIED/ORIGIN_REQUIRED/ACCOUNT_DELETED；404 NOT_FOUND/PROJECT_NOT_FOUND/EPISODE_NOT_FOUND/STYLE_NOT_FOUND/OPERATION_NOT_FOUND/ASSET_NOT_FOUND/VOICE_NOT_FOUND；405 METHOD_NOT_ALLOWED；408 BODY_TIMEOUT；409 REQUEST_CONFLICT/REVISION_CONFLICT/PROJECT_ARCHIVED/EPISODE_STATUS_CONFLICT/SCRIPT_REQUIRED/EPISODE_NUMBER_CONFLICT/STYLE_IN_USE/VOICE_UNAVAILABLE；413 BODY_TOO_LARGE；415 JSON_REQUIRED；503 DRAMA_UNAVAILABLE/VOICE_UNAVAILABLE。
@@ -759,15 +761,17 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 身份：active 项目所有者。
 
-输入：公共 `{requestId,baseRevision,candidateId,mode}`。mode=uploaded 时另传 assetId（已完成 COS 直传的本人图片）；mode=model 时传 `{modelRef,instruction,parameters?}`，instruction 非空最多 8000 字。
+输入：公共 `{requestId,baseRevision,candidateId,mode}`。mode=uploaded 时另传 assetId（已完成 COS 直传的本人图片）；mode=model 时传 `{instruction,parameters?}` 和普通选模所需的 `modelRef`。instruction 非空且最多 8000 字。
 
-图片 model 默认使用 edit，可传 `parameters.maskAssetId` 引用本人 PNG 蒙版。扩图时另传 `operation: "outpaint"` 与 `parameters.geometry={left,top,right,bottom}`，单位为像素，各边为非负整数，至少一边大于 0。原图固定为本主体 `candidateId` 所指图片。原生图片任务按所选模型校验操作、几何和蒙版能力。
+图片 model 默认使用 edit。省略 `operation` 且传 `parameters.maskAssetId` 时使用[平台局部涂抹重绘](../providers.md#局部涂抹重绘)，蒙版须为本人 PNG 资产，`modelRef` 须省略，传 null 同样返回 400 `BODY_INVALID`。无蒙版编辑及扩图仍须传 `modelRef`。扩图另传 `operation: "outpaint"` 与 `parameters.geometry={left,top,right,bottom}`，单位为像素，各边为非负整数，至少一边大于 0。原图固定为本主体 `candidateId` 所指图片。
 
 成功：uploaded 为 201 `{...Candidate,revision}`；model 为 202 Task（action=subject_edit）。
 
+场景任务返回 `sceneKey: "image.inpaint"` 和 `modelRef:null`。本人账号未配置返回 404 `PROVIDER_NOT_CONFIGURED`。账号禁用、凭据被拒、场景未启用或无合格模型分别返回 409 `PROVIDER_DISABLED`、`PROVIDER_AUTH_REJECTED`、`SCENE_NOT_ENABLED`、`SCENE_MODEL_UNAVAILABLE`。这些状态在写入新任务之前核对。已受理请求按同一 `requestId` 重放。
+
 错误：400 BODY_INVALID；404 CANDIDATE_NOT_FOUND/ASSET_NOT_FOUND；409 REVISION_CONFLICT/REQUEST_CONFLICT；503 IMAGE_UNAVAILABLE；模型不支持扩图时任务项记录 `IMAGE_OPERATION_UNSUPPORTED`，其余模型能力错误沿原图片底座记录到任务。
 
-副作用：保留源候选、追加 edited 新候选；每次成功只登记一份 U1 历史，displayPrompt 固定 null，不入库私有编辑指令，不自动替换定稿。两个模式共用请求作用域，异模式同 requestId 冲突。
+副作用：保留源候选和定稿，追加 edited 新候选。每次成功只登记一份 U1 历史，displayPrompt 固定 null，私有编辑指令留在执行快照。两个模式共用请求作用域，异模式同 requestId 冲突。
 
 ## GET /api/v1/drama-subjects/{subjectId}/generation-history
 
@@ -1083,9 +1087,9 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 身份：active 项目当前分镜所有者。
 
-输入：`{requestId,baseRevision,candidateId,mode,...}`。图片 uploaded 提供 `assetId`，图片 model 提供 `modelRef,instruction,parameters?`。视频 trim 提供 `startSeconds,endSeconds`。裁剪窗口须有正长度，起点可为 0，通用媒体 Worker 根据原片实际时长进一步校验。
+输入：`{requestId,baseRevision,candidateId,mode,...}`。图片 uploaded 提供 `assetId`，图片 model 提供 `instruction,parameters?` 和普通选模所需的 `modelRef`。视频 trim 提供 `startSeconds,endSeconds`。裁剪窗口须有正长度，起点可为 0，通用媒体 Worker 根据原片实际时长进一步校验。
 
-图片 model 默认使用 edit，可传 `parameters.maskAssetId` 引用本人 PNG 蒙版。扩图时另传 `operation: "outpaint"` 与 `parameters.geometry={left,top,right,bottom}`，单位为像素，各边为非负整数，至少一边大于 0。原图固定为本镜头 `candidateId` 所指图片。原生图片任务按所选模型校验操作、几何和蒙版能力。
+图片 model 默认使用 edit。省略 `operation` 且传 `parameters.maskAssetId` 时使用[平台局部涂抹重绘](../providers.md#局部涂抹重绘)，蒙版须为本人 PNG 资产，`modelRef` 须省略，传 null 同样返回 400 `BODY_INVALID`。场景的同步准入错误、Task 字段和重放沿用[主体候选编辑](#post-apiv1drama-subjectssubjectidcandidate-edits)。无蒙版编辑与扩图仍须传 `modelRef`。扩图另传 `operation: "outpaint"` 与 `parameters.geometry={left,top,right,bottom}`，单位为像素，各边为非负整数，至少一边大于 0。原图固定为本镜头 `candidateId` 所指图片。
 
 视频 `subtitle_remove` 与 `upscale` 提供 `modelRef,expectedCapabilitiesVersion`，candidateId 为本镜视频候选，baseRevision 为本镜修订。去字幕输出 1080p，可传 `region:{x,y,width,height}`。各值为 0 至 1，宽高必须为正，框须完整位于画面内，供应商优先处理框内区域。超清传 `resolution:'1080p'|'4k'`。去字幕和 1080p 使用声明该档与 `audio_setting=origin` 的 HappyHorse `video_edit`，沿原片比例及时长。4K 需所选 Seedance `video_ref` 路由明确声明该档，参考原片比例并使用能覆盖原片画面时长的最小合法档。可用档均短于原片时在源片探测阶段拒绝。源视频实际画面时长分别须为 3–15 秒和 2–15 秒。
 

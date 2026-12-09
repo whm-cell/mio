@@ -170,6 +170,9 @@ export interface LogContext {
   httpStatus?: number;
   driver?: string;
   errorCode?: string;
+  sceneKey?: string;
+  fromModelId?: string;
+  toModelId?: string;
   upstreamCode?: number;
   queryOutcome?: 'processing' | 'returned' | 'retry' | 'failed' | 'unknown';
   queryMs?: number;
@@ -248,6 +251,23 @@ function safeContext(context: LogContext, event?: string, component?: string): L
         'IMAGE_SUBMISSION_UNKNOWN',
       ].includes(errorCode)
     )
+      safe.errorCode = errorCode;
+  }
+  if (component === 'generation-executor' && event === 'IMAGE_SCENE_FALLBACK') {
+    const { sceneKey, errorCode } = context;
+    if (typeof sceneKey === 'string' && /^[a-z][a-z0-9._-]{1,63}$/.test(sceneKey))
+      safe.sceneKey = sceneKey;
+    for (const key of ['fromModelId', 'toModelId'] as const) {
+      const value = context[key];
+      if (typeof value === 'string')
+        safe[key] =
+          Buffer.byteLength(value, 'utf8') <= 256 &&
+          /^[\p{L}\p{M}\p{N} ._:@/+~()（）-]+$/u.test(value) &&
+          !value.includes('://')
+            ? value
+            : '[redacted]';
+    }
+    if (errorCode === 'IMAGE_LIMITED' || errorCode === 'IMAGE_MODEL_NOT_FOUND')
       safe.errorCode = errorCode;
   }
   if (component === 'generation-executor' && event === 'IMAGE_OUTPUT_ASPECT_RATIO_MISMATCH') {

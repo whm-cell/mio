@@ -7,6 +7,7 @@ import { startCanvasExecutions } from '../../src/canvas/execution-worker.ts';
 import type { CanvasMediaPorts } from '../../src/canvas/media-worker.ts';
 import { startCanvasMediaExecutions } from '../../src/canvas/media-worker.ts';
 import type { CanvasImages } from '../../src/canvas/execution-worker.ts';
+import type { SceneRouteProvider } from '../../src/providers/service.ts';
 import type { CanvasTextPorts } from '../../src/canvas/text-prompt.ts';
 import { startCanvasTextExecutions } from '../../src/canvas/text-worker.ts';
 import { createAssetLibraryHandler } from '../../src/asset-library/http.ts';
@@ -50,6 +51,7 @@ export async function serveCanvas(
   objects?: AssetObjectStore,
   text?: { ports: CanvasTextPorts; start?: false },
   media?: { ports: CanvasMediaPorts; start?: false },
+  providers?: SceneRouteProvider,
 ) {
   await migrateCanvasSchema(databaseURL);
   const store = (await openCanvasStore(databaseURL, derivatives))!;
@@ -81,6 +83,7 @@ export async function serveCanvas(
       () => text?.ports,
       (id) => textExecutions?.cancelLocal(id),
       () => media?.ports ?? {},
+      () => providers,
     ),
     identity,
     [origin],

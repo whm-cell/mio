@@ -107,15 +107,16 @@ interface SceneModelJoinRow {
   origin_source: PlatformModelOriginSource | null;
   user_visible: boolean | null;
   in_latest_probe: boolean | null;
-  route_operation: ProviderOperation | null;
-  route_json: PlatformRouteRecord | null;
 }
 
-type SceneBindingReadRow = SceneBindingRow & (SceneModelJoinRow | { raw_model_id: null });
+type SceneBindingReadRow = Omit<SceneBindingRow, 'updated_at'> & {
+  updated_at: string;
+} & (SceneModelJoinRow | { raw_model_id: null });
 
 function buildSceneView(
   scene: DynamicSceneDefinition,
   rows: readonly SceneBindingReadRow[],
+  modelRoutes: ReadonlyMap<string, PlatformRouteRecord> | undefined,
 ): AdminDynamicSceneView {
   const binding = rows[0];
   const models = rows.filter((row) => row.raw_model_id !== null);
@@ -134,11 +135,7 @@ function buildSceneView(
         reason: 'MODEL_NOT_FOUND',
       };
     }
-    const route =
-      row.route_operation === scene.requiredOperation && row.route_json
-        ? row.route_json
-        : undefined;
-    const reason = sceneOperationDeclarationError(route, scene.requiredOperation);
+    const reason = sceneOperationDeclarationError(modelRoutes?.get(row.raw_model_id), scene);
     if (reason !== null) {
       return {
         rawModelId: row.raw_model_id,
@@ -170,9 +167,12 @@ function buildSceneView(
     revision: binding?.revision ?? 0,
     primaryModelId,
     fallbackModelIds,
+    eligibleModelIds: Array.from(modelRoutes?.values() ?? [])
+      .filter((route) => sceneOperationDeclarationError(route, scene) === null)
+      .map((route) => route.raw_model_id),
     modelStates,
     updatedBy: binding?.updated_by ?? null,
-    updatedAt: binding ? binding.updated_at.toISOString() : null,
+    updatedAt: binding ? new Date(binding.updated_at).toISOString() : null,
   };
 }
 
@@ -192,15 +192,16 @@ export async function readDynamicScenes(
     : DYNAMIC_SCENE_REGISTRY;
   if (!scenes.length) return [];
   const sceneKeys = scenes.map((scene) => scene.sceneKey);
-  const sceneOps = Object.fromEntries(
-    scenes.map((scene) => [scene.sceneKey, scene.requiredOperation]),
-  );
-  // The revision must describe the same snapshot as the model order shown to the editor.
-  const { rows } = await queryable.query<SceneBindingReadRow>(
-    `SELECT b.scene_key, b.enabled, b.revision, b.updated_by, b.updated_at,
+  const sceneOps = [...new Set(scenes.map((scene) => scene.requiredOperation))];
+  // The binding revision, model order and eligible routes describe one snapshot.
+  const { rows } = await queryable.query<{
+    bindings: SceneBindingReadRow[];
+    routes: PlatformRouteRecord[];
+  }>(
+    `WITH bindings AS (
+     SELECT b.scene_key, b.enabled, b.revision, b.updated_by, b.updated_at,
             m.priority, m.raw_model_id, c.display_label, c.origin_source, c.user_visible,
-            p.in_latest_probe, r.operation AS route_operation,
-            CASE WHEN r.raw_model_id IS NOT NULL THEN to_jsonb(r) END AS route_json
+            p.in_latest_probe
      FROM mio_provider_scene_bindings b
      LEFT JOIN mio_provider_scene_binding_models m
        ON m.scene_key = b.scene_key AND m.provider_type = b.provider_type
@@ -208,20 +209,37 @@ export async function readDynamicScenes(
        ON c.provider_type = m.provider_type AND c.raw_model_id = m.raw_model_id COLLATE "C"
      LEFT JOIN mio_admin_catalog_models p
        ON p.provider_type = m.provider_type AND p.raw_model_id = m.raw_model_id COLLATE "C"
-     LEFT JOIN mio_provider_model_routes r
-       ON r.provider_type = m.provider_type AND r.raw_model_id = m.raw_model_id COLLATE "C"
-      AND r.operation = ($2::jsonb ->> b.scene_key)
      WHERE b.provider_type = 'onelink' AND b.scene_key = ANY($1::text[])
-     ORDER BY b.scene_key COLLATE "C", m.priority`,
-    [sceneKeys, JSON.stringify(sceneOps)],
+    )
+    SELECT
+      COALESCE((SELECT jsonb_agg(b ORDER BY b.scene_key COLLATE "C", b.priority)
+        FROM bindings b), '[]') AS bindings,
+      COALESCE((SELECT jsonb_agg(r ORDER BY r.raw_model_id COLLATE "C")
+        FROM mio_provider_catalog_models c
+        JOIN mio_provider_model_routes r USING (provider_type, raw_model_id)
+        WHERE c.provider_type = 'onelink' AND r.operation = ANY($2::text[])), '[]') AS routes`,
+    [sceneKeys, sceneOps],
   );
+  const { bindings, routes } = rows[0]!;
   const rowsByScene = new Map<string, SceneBindingReadRow[]>();
-  for (const row of rows) {
+  for (const row of bindings) {
     const list = rowsByScene.get(row.scene_key) ?? [];
     list.push(row);
     rowsByScene.set(row.scene_key, list);
   }
-  return scenes.map((scene) => buildSceneView(scene, rowsByScene.get(scene.sceneKey) ?? []));
+  const routesByOperation = new Map<ProviderOperation, Map<string, PlatformRouteRecord>>();
+  for (const route of routes) {
+    const byModel = routesByOperation.get(route.operation) ?? new Map();
+    byModel.set(route.raw_model_id, route);
+    routesByOperation.set(route.operation, byModel);
+  }
+  return scenes.map((scene) =>
+    buildSceneView(
+      scene,
+      rowsByScene.get(scene.sceneKey) ?? [],
+      routesByOperation.get(scene.requiredOperation),
+    ),
+  );
 }
 
 /**
@@ -258,10 +276,7 @@ export async function saveDynamicScene(
       );
       const routeMap = new Map(routeRes.rows.map((row) => [row.raw_model_id, row]));
       for (const rawModelId of orderedIds) {
-        const reason = sceneOperationDeclarationError(
-          routeMap.get(rawModelId),
-          scene.requiredOperation,
-        );
+        const reason = sceneOperationDeclarationError(routeMap.get(rawModelId), scene);
         if (reason !== null) {
           throw new AdminError(HTTP_STATUS.CONFLICT, reason);
         }

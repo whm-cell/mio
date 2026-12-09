@@ -1,6 +1,8 @@
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { ChatRuntimeSnapshot } from '../providers/contracts.ts';
+import { assertSceneRouteAvailable } from '../providers/service.ts';
+import type { SceneRouteProvider } from '../providers/service.ts';
 import type { AssetObjectStore, AssetPrincipal } from '../assets/contracts.ts';
 import type { AssetLibraryService } from '../asset-library/service.ts';
 import type { HistoryQuery } from '../asset-library/contracts.ts';
@@ -54,6 +56,7 @@ export function createCanvasService(
   text: () => CanvasTextPorts | undefined = () => undefined,
   cancelLocalText: (id: string) => void = () => {},
   media: () => CanvasMediaPorts = () => ({}),
+  providers: () => SceneRouteProvider | undefined = () => undefined,
 ) {
   const available = (operation: CanvasOperation) =>
     mediaOperations.some((entry) => entry === operation)
@@ -254,14 +257,23 @@ export function createCanvasService(
     },
     async startExecution(owner: string, canvasId: string, input: ExecutionInput) {
       const scope = 'POST execution:' + canvasId;
-      const hash = fingerprint(input);
+      let hash: string;
+      if ('routeTarget' in input && input.routeTarget.kind === 'model') {
+        const { routeTarget, ...request } = input;
+        hash = fingerprint({ ...request, modelRef: routeTarget.modelRef });
+      } else hash = fingerprint(input);
       let transformProof: BrowserTransformProof | undefined;
       let textSnapshot: ChatRuntimeSnapshot | undefined;
       let video: Awaited<ReturnType<typeof preflightVideoExecution>> | undefined;
+      const scene =
+        'routeTarget' in input && input.routeTarget.kind === 'scene'
+          ? input.routeTarget
+          : undefined;
       if (
         input.operation === 'image.transform' ||
         input.operation === 'text.generate' ||
-        input.operation === 'video.generate'
+        input.operation === 'video.generate' ||
+        scene !== undefined
       ) {
         const previous = () =>
           store.replay<ExecutionView>(store.pool, owner, scope, input.requestId, hash);
@@ -272,7 +284,10 @@ export function createCanvasService(
             transformProof = await verifyBrowserTransform(store, owner, canvasId, input, objects);
           } else if (input.operation === 'video.generate') {
             video = await preflightVideoExecution(store, owner, canvasId, input, media().video);
-          } else {
+          } else if (scene) {
+            requireActive(await ownedCanvas(store.pool, owner, canvasId));
+            await assertSceneRouteAvailable(providers(), owner, scene.sceneKey);
+          } else if (input.operation === 'text.generate') {
             requireActive(await ownedCanvas(store.pool, owner, canvasId));
             const ports = text();
             if (!ports)

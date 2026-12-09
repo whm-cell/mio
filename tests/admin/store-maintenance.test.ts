@@ -36,6 +36,11 @@ it('returns a scene revision and model order from one snapshot during publicatio
     primaryModelId: 'snapshot-first',
     fallbackModelIds: ['snapshot-second'],
   });
+  expect(initial).toMatchObject({
+    revision: 1,
+    primaryModelId: 'snapshot-first',
+    fallbackModelIds: ['snapshot-second'],
+  });
 
   let published: Promise<unknown> | undefined;
   const snapshot = await readDynamicScenes({
@@ -58,10 +63,26 @@ it('returns a scene revision and model order from one snapshot during publicatio
     },
   });
 
-  expect(snapshot).toEqual([initial]);
-  await expect(f.admin.listDynamicScenes()).resolves.toMatchObject([
-    { revision: 2, primaryModelId: 'snapshot-second', fallbackModelIds: [] },
-  ]);
+  const current = await f.admin.listDynamicScenes();
+  expect(snapshot).toHaveLength(DYNAMIC_SCENE_REGISTRY.length);
+  expect(current).toHaveLength(DYNAMIC_SCENE_REGISTRY.length);
+  expect(snapshot.find((item) => item.sceneKey === scene.sceneKey)).toEqual(initial);
+  expect(current.find((item) => item.sceneKey === scene.sceneKey)).toMatchObject({
+    revision: 2,
+    primaryModelId: 'snapshot-second',
+    fallbackModelIds: [],
+  });
+  for (const registered of DYNAMIC_SCENE_REGISTRY) {
+    if (registered.sceneKey === scene.sceneKey) continue;
+    for (const views of [snapshot, current]) {
+      expect(views.find((item) => item.sceneKey === registered.sceneKey)).toMatchObject({
+        enabled: false,
+        revision: 0,
+        primaryModelId: null,
+        fallbackModelIds: [],
+      });
+    }
+  }
 });
 
 it.each(['candidate import', 'manual creation', 'route publication'] as const)(

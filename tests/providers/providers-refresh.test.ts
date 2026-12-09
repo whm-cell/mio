@@ -168,7 +168,10 @@ it.each(['empty', 'current', 'stale'] as const)(
             (sql.startsWith('SELECT c.*,') || sql.startsWith('WITH config AS MATERIALIZED')),
         );
       expect(stateReads).toHaveLength(3);
-      for (const sql of stateReads) expect(sql).not.toContain('mio_provider_model_verifications');
+      for (const sql of stateReads) {
+        expect(sql).not.toContain('mio_provider_model_verifications');
+        expect(sql).not.toContain('mio_provider_scene_binding_models');
+      }
       const visible = await f.service.catalog(f.actor);
       expect(visible.items.find((item) => item.modelRef === ref)).toMatchObject({
         name: 'preferred chat',
@@ -187,7 +190,8 @@ it.each(['empty', 'current', 'stale'] as const)(
           ([sql]) =>
             typeof sql === 'string' &&
             sql.startsWith('SELECT c.*,') &&
-            sql.includes('mio_provider_model_verifications'),
+            sql.includes('mio_provider_model_verifications') &&
+            sql.includes('mio_provider_scene_binding_models'),
         ),
       ).toBe(true);
     } finally {
@@ -582,6 +586,126 @@ it('requires an explicit Volcengine route and freezes the image driver without g
     vendor: 'volcengine',
     profile: 'volcengine-ark-images',
     adaptationVersion: 1,
+  });
+});
+
+it('takes one encrypted snapshot of ordered inpaint candidates independent of personal model access', async () => {
+  const transport = vi.fn(async () => metadata([]));
+  const f = await fixture(transport);
+  const edit = findFixtureRoute('gpt-image-2', 'image.generate');
+  const primaryId = 'z-inpaint-hidden';
+  const fallbackId = 'a-inpaint-preference-disabled';
+  const legacyId = 'b-inpaint-without-mask';
+  await f.store.importRoutes([
+    { ...edit, rawModelId: primaryId },
+    { ...edit, rawModelId: fallbackId },
+    { ...edit, rawModelId: legacyId, paramSpec: { ...edit.paramSpec, allowMaskPng: false } },
+  ]);
+  const items = (await f.service.catalog(f.actor)).items;
+  const primary = items.find((item) => item.modelId === primaryId)!;
+  const fallback = items.find((item) => item.modelId === fallbackId)!;
+  const settings = await f.service.settings(f.actor, 1, { defaultImageWatermark: true });
+  const preferences = await f.service.preference(f.actor, settings.revision, fallback.modelRef, {
+    usage: 'image',
+    enabled: false,
+  });
+
+  await pool.query(
+    'UPDATE mio_provider_catalog_models SET user_visible=false WHERE raw_model_id=ANY($1::text[])',
+    [[primaryId, legacyId]],
+  );
+  await pool.query(
+    "INSERT INTO mio_provider_scene_bindings (scene_key, enabled, revision) VALUES ('image.inpaint', true, 7)",
+  );
+  await pool.query(
+    `INSERT INTO mio_provider_scene_binding_models (scene_key, priority, raw_model_id)
+      VALUES ('image.inpaint', 2, $1), ('image.inpaint', 0, $2), ('image.inpaint', 1, $3)`,
+    [fallbackId, primaryId, legacyId],
+  );
+
+  const queries = vi.spyOn(Pool.prototype, 'query');
+  try {
+    const snapshot = await f.service.snapshotSceneImage(f.actor, 'image.inpaint');
+    expect(queries).toHaveBeenCalledTimes(1);
+    expect(queries.mock.calls[0]?.[0]).toContain('mio_provider_scene_binding_models');
+    expect(snapshot).toMatchObject({
+      sceneKey: 'image.inpaint',
+      bindingRevision: 7,
+      providerConfigId: settings.id,
+      providerRevision: preferences.revision,
+      catalogVersion: null,
+      credentialVersion: 1,
+      defaultImageWatermark: true,
+      candidates: [
+        {
+          modelId: primaryId,
+          modelRef: primary.modelRef,
+          priority: 0,
+          isFallback: false,
+          route: { editPath: '/v1/images/edits', paramSpec: { allowMaskPng: true } },
+        },
+        { modelId: fallbackId, modelRef: fallback.modelRef, priority: 2, isFallback: true },
+      ],
+    });
+    for (const candidate of snapshot.candidates) expect(candidate).not.toHaveProperty('credential');
+    expect(f.service.openAccountSnapshot(f.actor.userId, snapshot)).toBe(
+      'synthetic-refresh-private-key',
+    );
+  } finally {
+    queries.mockRestore();
+  }
+  await expect(f.service.snapshotImage(f.actor, primary.modelRef)).rejects.toMatchObject({
+    status: 409,
+    code: 'MODEL_HIDDEN',
+  });
+  await expect(f.service.snapshotImage(f.actor, fallback.modelRef)).rejects.toMatchObject({
+    status: 409,
+    code: 'MODEL_DISABLED',
+  });
+
+  const catalog = await f.service.catalog(f.actor, 'image');
+  expect(catalog.scenes).toEqual({
+    'image.smart_upscale': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'image.inpaint': { available: true },
+  });
+  expect(catalog.items.map((item) => item.modelId)).toEqual([fallbackId]);
+  expect(JSON.stringify(catalog)).not.toContain(primary.modelKey);
+  expect(transport).not.toHaveBeenCalled();
+});
+
+it('checks account readiness before reporting scene availability or taking a snapshot', async () => {
+  const f = await fixture(async () => new Response('', { status: 401 }));
+  const unconfigured = { userId: randomUUID() };
+  const sceneKey = 'image.inpaint';
+  await expect(f.service.snapshotSceneImage(unconfigured, sceneKey)).rejects.toMatchObject({
+    status: 404,
+    code: 'PROVIDER_NOT_CONFIGURED',
+  });
+  expect((await f.service.catalog(unconfigured)).scenes[sceneKey]).toEqual({
+    available: false,
+    reason: 'PROVIDER_NOT_CONFIGURED',
+  });
+  await expect(f.service.snapshotSceneImage(f.actor, sceneKey)).rejects.toMatchObject({
+    status: 409,
+    code: 'SCENE_NOT_ENABLED',
+  });
+  await f.service.discover(f.actor);
+  await expect(f.service.snapshotSceneImage(f.actor, sceneKey)).rejects.toMatchObject({
+    status: 409,
+    code: 'PROVIDER_AUTH_REJECTED',
+  });
+  expect((await f.service.catalog(f.actor)).scenes[sceneKey]).toEqual({
+    available: false,
+    reason: 'PROVIDER_AUTH_REJECTED',
+  });
+  await f.service.settings(f.actor, (await f.service.get(f.actor))!.revision, { enabled: false });
+  await expect(f.service.snapshotSceneImage(f.actor, sceneKey)).rejects.toMatchObject({
+    status: 409,
+    code: 'PROVIDER_DISABLED',
+  });
+  expect((await f.service.catalog(f.actor)).scenes[sceneKey]).toEqual({
+    available: false,
+    reason: 'PROVIDER_DISABLED',
   });
 });
 

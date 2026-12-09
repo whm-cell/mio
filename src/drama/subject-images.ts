@@ -11,6 +11,10 @@ import { compileSubjectPrompt } from './subject-compiler.ts';
 import { syncDramaReferences } from './references.ts';
 import { markHistorySourceDeleted } from '../asset-library/history.ts';
 import type { GenerationService } from '../generations/image/service.ts';
+import { assertSceneRouteAvailable } from '../providers/service.ts';
+import type { SceneRouteProvider } from '../providers/service.ts';
+import { dramaImageTaskRoute } from './script-contracts.ts';
+import { candidateEditReplayInput } from './subject-contracts.ts';
 import type {
   CandidateRow,
   CandidateEditInput,
@@ -120,41 +124,51 @@ export class SubjectImageStore {
     ownerId: string,
     id: string,
     input: Extract<CandidateEditInput, { readonly mode: 'model' }>,
+    providers?: Partial<SceneRouteProvider>,
   ) {
     const { db } = this.subjects;
     return db.write(ownerId, (client) =>
-      db.replay(client, ownerId, `subject-edit:${id}`, input.requestId, input, async () => {
-        const { subject, project } = await this.subjects.snapshot(client, ownerId, id, true);
-        checkRevision(subject.revision, input.baseRevision);
-        const source = (
-          await client.query<CandidateRow>(
-            `SELECT ${candidateColumns} FROM mio_drama_subject_candidates WHERE subject_id=$1 AND id=$2`,
-            [id, input.candidateId],
-          )
-        ).rows[0];
-        if (source === undefined)
-          throw new DramaError(HTTP_STATUS.NOT_FOUND, 'CANDIDATE_NOT_FOUND');
-        return this.insert(client, ownerId, project.id, id, input, 'subject_edit', [
-          {
-            subjectId: id,
-            revision: subject.revision,
-            projectRevision: project.revision,
-            requestId: createId(),
-            parameters: {
-              ...input.parameters,
-              prompt: input.instruction,
-              operation: input.operation ?? 'edit',
-              imageAssetId: source.assetId,
+      db.replay(
+        client,
+        ownerId,
+        `subject-edit:${id}`,
+        input.requestId,
+        candidateEditReplayInput(input),
+        async () => {
+          const { subject, project } = await this.subjects.snapshot(client, ownerId, id, true);
+          checkRevision(subject.revision, input.baseRevision);
+          const source = (
+            await client.query<CandidateRow>(
+              `SELECT ${candidateColumns} FROM mio_drama_subject_candidates WHERE subject_id=$1 AND id=$2`,
+              [id, input.candidateId],
+            )
+          ).rows[0];
+          if (source === undefined)
+            throw new DramaError(HTTP_STATUS.NOT_FOUND, 'CANDIDATE_NOT_FOUND');
+          if (input.routeTarget.kind === 'scene')
+            await assertSceneRouteAvailable(providers, ownerId, input.routeTarget.sceneKey);
+          return this.insert(client, ownerId, project.id, id, input, 'subject_edit', [
+            {
+              subjectId: id,
+              revision: subject.revision,
+              projectRevision: project.revision,
+              requestId: createId(),
+              parameters: {
+                ...input.parameters,
+                prompt: input.instruction,
+                operation: input.operation ?? 'edit',
+                imageAssetId: source.assetId,
+              },
+              history: {
+                displayPrompt: null,
+                context: { projectId: project.id, contextType: 'drama_subject', contextId: id },
+                sourceLabel: '主体图片编辑',
+                sourceSnapshot: { name: subject.name, kind: subject.kind },
+              },
             },
-            history: {
-              displayPrompt: null,
-              context: { projectId: project.id, contextType: 'drama_subject', contextId: id },
-              sourceLabel: '主体图片编辑',
-              sourceSnapshot: { name: subject.name, kind: subject.kind },
-            },
-          },
-        ]);
-      }),
+          ]);
+        },
+      ),
     );
   }
 
@@ -171,6 +185,7 @@ export class SubjectImageStore {
     targets: readonly SubjectImageTarget[],
   ) {
     const id = createId();
+    const { modelRef, sceneKey } = dramaImageTaskRoute(input);
     await syncDramaReferences(
       client,
       ownerId,
@@ -189,8 +204,8 @@ export class SubjectImageStore {
     return taskView(
       (
         await client.query<SubjectImageTaskRow>(
-          `INSERT INTO mio_drama_tasks(id,owner_id,project_id,request_id,base_revision,action,item_id,model_ref,template_version,snapshot,credential_snapshot,input)
-      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'{}','{}',$10) RETURNING ${taskColumns}`,
+          `INSERT INTO mio_drama_tasks(id,owner_id,project_id,request_id,base_revision,action,item_id,model_ref,scene_key,template_version,snapshot,credential_snapshot,input)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'{}','{}',$11) RETURNING ${taskColumns}`,
           [
             id,
             ownerId,
@@ -199,7 +214,8 @@ export class SubjectImageStore {
             input.baseRevision,
             action,
             subjectId,
-            input.modelRef,
+            modelRef,
+            sceneKey,
             `drama.${action}@v1`,
             JSON.stringify(targets),
           ],

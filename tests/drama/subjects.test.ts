@@ -3147,6 +3147,89 @@ it('outpaints the selected subject candidate through its declared native image r
   );
 }, 15000);
 
+it('admits masked subject edits through the platform scene and replays the accepted task after disable', async () => {
+  const p = await project();
+  const s = await subject(p.id);
+  const endpoint = path(s.id) + '/candidate-edits';
+  const modelRef = await f.imageModel();
+  const generated = await json<Task>(
+    await call(path(s.id) + '/generations', {
+      requestId: randomUUID(),
+      baseRevision: s.revision,
+      modelRef,
+    }),
+    202,
+  );
+  expect(await task(p.id, generated.id)).toMatchObject({ state: 'succeeded' });
+  const original = Buffer.from(f.objects.putImage.mock.calls.at(-1)![1]);
+  const getCandidates = async () =>
+    (await json<{ items: CandidateRow[] }>(await call(path(s.id) + '/candidates'))).items;
+  const [source] = await getCandidates();
+  const request = {
+    requestId: randomUUID(),
+    baseRevision: (await get(s.id)).revision,
+    candidateId: source!.id,
+    mode: 'model',
+    instruction: '局部调整衣服颜色',
+    parameters: { maskAssetId: source!.assetId },
+  };
+  const sends = f.imageTransport.mock.calls.length;
+  for (const supplied of [modelRef, null])
+    expect(await json(await call(endpoint, { ...request, modelRef: supplied }), 400)).toMatchObject(
+      { error: { code: 'BODY_INVALID' } },
+    );
+  expect(await json(await call(endpoint, request), 409)).toMatchObject({
+    error: { code: 'SCENE_NOT_ENABLED' },
+  });
+  expect(
+    (await f.pool.query('SELECT id FROM mio_drama_tasks WHERE request_id=$1', [request.requestId]))
+      .rows,
+  ).toEqual([]);
+  expect(f.imageTransport).toHaveBeenCalledTimes(sends);
+
+  const provider = vi.mocked(createProviderService).mock.results.at(-1)!.value as ReturnType<
+    typeof createProviderService
+  >;
+  const rawModelId = 'subject-inpaint-private';
+  await provider.importRoutes([
+    { ...findFixtureRoute('gpt-image-2', 'image.generate'), rawModelId },
+  ]);
+  await f.pool.query(
+    'UPDATE mio_provider_catalog_models SET user_visible=false WHERE raw_model_id=$1',
+    [rawModelId],
+  );
+  await f.pool.query(
+    "INSERT INTO mio_provider_scene_bindings (scene_key,enabled) VALUES ('image.inpaint',true)",
+  );
+  try {
+    await f.pool.query(
+      "INSERT INTO mio_provider_scene_binding_models(scene_key,priority,raw_model_id) VALUES ('image.inpaint',0,$1)",
+      [rawModelId],
+    );
+    const accepted = await json<Task>(await call(endpoint, request), 202);
+    expect(accepted).toMatchObject({ sceneKey: 'image.inpaint', modelRef: null });
+    const finished = await task(p.id, accepted.id);
+    const edited = (await getCandidates()).find((item) => item.taskId === accepted.id);
+    expect(finished).toMatchObject({
+      state: 'succeeded',
+      output: [{ status: 'succeeded', candidateIds: [edited?.id] }],
+    });
+    expect(edited).toMatchObject({ source: 'edited', displayPrompt: null });
+    const form = f.imageTransport.mock.calls.at(-1)![1]?.body as FormData;
+    expect(form.get('model')).toBe(rawModelId);
+    const mask = form.get('mask') as File;
+    expect(mask.type).toBe('image/png');
+    expect(Buffer.from(await mask.arrayBuffer())).toEqual(original);
+    await f.pool.query(
+      "UPDATE mio_provider_scene_bindings SET enabled=false,revision=2 WHERE scene_key='image.inpaint'",
+    );
+    expect(await json(await call(endpoint, request), 202)).toEqual(accepted);
+    expect(f.imageTransport).toHaveBeenCalledTimes(sends + 1);
+  } finally {
+    await f.pool.query("DELETE FROM mio_provider_scene_bindings WHERE scene_key='image.inpaint'");
+  }
+}, 15000);
+
 it('isolates four deletion kinds and preserves adopted media through history purge, subject deletion, project copy and archive', async () => {
   const p = await project(),
     s = await subject(p.id);

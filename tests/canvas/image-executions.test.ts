@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { startCanvasExecutions } from '../../src/canvas/execution-worker.ts';
+import { sha256Utf8 } from '@mio/foundation/hash';
+import { canonicalMedia } from '../../src/compute/media/model.ts';
+import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
 import { generationFixture } from '../generations/fixture.ts';
 import { document, node, serveCanvas } from './fixture.ts';
 
@@ -388,22 +391,33 @@ it('uses stored slot order, delegates a PNG mask, and records a client transform
     let failPrefix = false;
     const reading = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<void>();
-    api = await serveCanvas(f.database.url, f.actor, otherId, false, undefined, images, {
-      ...f.objects,
-      async readPrefix(key, etag, size, count) {
-        prefixKeys.push(key);
-        if (failPrefix) {
-          failPrefix = false;
-          reading.resolve();
-          await resume.promise;
-          throw new Error('controlled prefix failure');
-        }
-        const object = f.stored.get(key);
-        if (!object || object.etag !== etag || object.bytes.length !== size)
-          throw new Error('fixture changed');
-        return object.bytes.subarray(0, count);
+    api = await serveCanvas(
+      f.database.url,
+      f.actor,
+      otherId,
+      false,
+      undefined,
+      images,
+      {
+        ...f.objects,
+        async readPrefix(key, etag, size, count) {
+          prefixKeys.push(key);
+          if (failPrefix) {
+            failPrefix = false;
+            reading.resolve();
+            await resume.promise;
+            throw new Error('controlled prefix failure');
+          }
+          const object = f.stored.get(key);
+          if (!object || object.etag !== etag || object.bytes.length !== size)
+            throw new Error('fixture changed');
+          return object.bytes.subarray(0, count);
+        },
       },
-    });
+      undefined,
+      undefined,
+      f.provider,
+    );
     const { projectId, firstCanvasId } = await api.project();
     const path = 'canvases/' + firstCanvasId;
     const executions = path + '/executions';
@@ -457,14 +471,41 @@ it('uses stored slot order, delegates a PNG mask, and records a client transform
       expectedOutputVersion: 0,
       nodeId: 'masked',
       operation: 'image.edit',
-      modelRef: f.modelRef,
       parameters: { prompt: '按蒙版改图', maskAssetId: mask!.assetId },
     };
+    for (const modelRef of [f.modelRef, null]) {
+      const invalid = await api.request(executions, 'POST', { ...masked, modelRef });
+      expect(invalid.status).toBe(400);
+      expect(await invalid.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
+    }
+    const disabled = await api.request(executions, 'POST', masked);
+    expect(disabled.status).toBe(409);
+    expect(await disabled.json()).toMatchObject({ error: { code: 'SCENE_NOT_ENABLED' } });
+    expect((await f.pool.query('SELECT id FROM mio_canvas_executions')).rows).toEqual([]);
+    expect(f.transport).not.toHaveBeenCalled();
+    const sceneModel = 'canvas-inpaint-private';
+    await f.provider.importRoutes([
+      { ...findFixtureRoute('gpt-image-2', 'image.generate'), rawModelId: sceneModel },
+    ]);
+    await f.pool.query(
+      'UPDATE mio_provider_catalog_models SET user_visible=false WHERE raw_model_id=$1',
+      [sceneModel],
+    );
+    await f.pool.query(
+      "INSERT INTO mio_provider_scene_bindings(scene_key,enabled) VALUES('image.inpaint',true)",
+    );
+    await f.pool.query(
+      "INSERT INTO mio_provider_scene_binding_models(scene_key,priority,raw_model_id) VALUES ('image.inpaint',0,$1)",
+      [sceneModel],
+    );
     f.transport.mockImplementationOnce(async (_url, options) => {
       expect(options?.body).toBeInstanceOf(FormData);
       const form = options!.body as FormData;
       expect(form.getAll('image[]')).toHaveLength(2);
-      expect(form.get('mask')).toBeInstanceOf(File);
+      expect(form.get('model')).toBe(sceneModel);
+      const maskFile = form.get('mask') as File;
+      expect(maskFile.type).toBe('image/png');
+      expect(Buffer.from(await maskFile.arrayBuffer())).toEqual(f.bytes);
       expect(form.get('prompt')).toBe(
         '按蒙版改图\n\n<mio_material name="edit-text">局部 &lt;标记&gt;&amp;线条</mio_material>',
       );
@@ -478,6 +519,11 @@ it('uses stored slot order, delegates a PNG mask, and records a client transform
     await expect
       .poll(async () => (await detail(edited.executionId)).status, { timeout: 7000 })
       .toBe('succeeded');
+    expect((await detail(edited.executionId)).outputs).toHaveLength(1);
+    await f.pool.query(
+      "UPDATE mio_provider_scene_bindings SET enabled=false,revision=2 WHERE scene_key='image.inpaint'",
+    );
+    expect(await (await api.request(executions, 'POST', masked)).json()).toEqual(edited);
     expect(
       (await f.pool.query("SELECT command->'input'->'images' AS images FROM mio_image_jobs"))
         .rows[0]?.images,
@@ -487,6 +533,7 @@ it('uses stored slot order, delegates a PNG mask, and records a client transform
       requestId: randomUUID(),
       expectedOutputVersion: 1,
       operation: 'image.outpaint',
+      modelRef: f.modelRef,
       parameters: { prompt: '扩图', geometry: { left: 64, top: 0, right: 0, bottom: 0 } },
     });
     const outpaint = await unsupported.json();
@@ -674,7 +721,7 @@ it('matches a lost native image receipt by hash and rejects another request with
     ).toBe(200);
     const prompt = 'Existing admission and output';
     async function enqueue(nodeId: string) {
-      const pending = await api.request(canvas + '/executions', 'POST', {
+      const body = {
         requestId: randomUUID(),
         nodeId,
         operation: 'image.generate',
@@ -682,14 +729,23 @@ it('matches a lost native image receipt by hash and rejects another request with
         baseRevision: 1,
         modelRef: f.modelRef,
         parameters: { prompt },
-      });
+      };
+      const pending = await api.request(canvas + '/executions', 'POST', body);
       expect(pending.status).toBe(202);
+      expect(
+        (
+          await f.pool.query('SELECT fingerprint FROM mio_canvas_requests WHERE request_id=$1', [
+            body.requestId,
+          ])
+        ).rows,
+      ).toEqual([{ fingerprint: sha256Utf8(canonicalMedia(body)) }]);
       return (await pending.json()).executionId as string;
     }
     const executionId = await enqueue('legacy');
     const mismatchId = await enqueue('mismatch');
     await f.pool.query(
-      "UPDATE mio_canvas_executions SET prepared=prepared-ARRAY['history','providerPrompt'] WHERE id=$1",
+      `UPDATE mio_canvas_executions SET prepared=(prepared-ARRAY['history','providerPrompt','routeTarget'])
+        || jsonb_build_object('modelRef',prepared#>>'{routeTarget,modelRef}') WHERE id=$1`,
       [executionId],
     );
     const job = await native.createImage(

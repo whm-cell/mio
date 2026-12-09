@@ -312,7 +312,7 @@ it('uses frozen subject, preceding tail and ordered draft images in a batch, and
     baseRevision: loaded.revision,
     candidateId: candidate.id,
     mode: 'model',
-    modelRef: gpt,
+    routeTarget: { kind: 'model', modelRef: gpt },
     instruction: '改用蓝色光线',
     parameters: {},
   });
@@ -623,6 +623,60 @@ it('outpaints the selected shot candidate through its declared native image rout
       expect.objectContaining({ id: finished.output[0].candidateIds[0], taskId: finished.id }),
     ]),
   });
+
+  const maskedEdit = {
+    requestId: randomUUID(),
+    baseRevision: (await s.store.findShot(f.pool, owner, shot!.id)).revision,
+    candidateId: candidate.id,
+    mode: 'model',
+    instruction: '局部重绘天空',
+    parameters: { maskAssetId },
+  };
+  for (const modelRef of [await model(), null]) {
+    const invalid = await call({ ...maskedEdit, modelRef });
+    expect(invalid.status).toBe(400);
+    expect(await invalid.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
+  }
+  const disabled = await call(maskedEdit);
+  expect(disabled.status).toBe(409);
+  expect(await disabled.json()).toMatchObject({ error: { code: 'SCENE_NOT_ENABLED' } });
+  expect(
+    (
+      await f.pool.query('SELECT id FROM mio_drama_tasks WHERE request_id=$1', [
+        maskedEdit.requestId,
+      ])
+    ).rows,
+  ).toEqual([]);
+  expect(f.imageTransport).toHaveBeenCalledTimes(calls + 1);
+  const hidden = 'shot-inpaint-private';
+  await service.importRoutes([{ ...declaration, rawModelId: hidden }]);
+  await f.pool.query(
+    'UPDATE mio_provider_catalog_models SET user_visible=false WHERE raw_model_id=$1',
+    [hidden],
+  );
+  await f.pool.query(
+    "INSERT INTO mio_provider_scene_bindings(scene_key,enabled) VALUES('image.inpaint',true)",
+  );
+  try {
+    await f.pool.query(
+      "INSERT INTO mio_provider_scene_binding_models(scene_key,priority,raw_model_id) VALUES ('image.inpaint',0,$1)",
+      [hidden],
+    );
+    const sceneResult = await polls(maskedEdit, 'succeeded');
+    expect(sceneResult).toMatchObject({
+      sceneKey: 'image.inpaint',
+      modelRef: null,
+      output: [{ status: 'succeeded', candidateIds: [expect.any(String)] }],
+    });
+    const sceneForm = f.imageTransport.mock.calls.at(-1)![1]?.body as FormData;
+    expect(sceneForm.get('model')).toBe(hidden);
+    const sentMask = sceneForm.get('mask') as File;
+    expect(sentMask.type).toBe('image/png');
+    expect(Buffer.from(await sentMask.arrayBuffer())).toEqual(mask);
+    expect(f.imageTransport).toHaveBeenCalledTimes(calls + 2);
+  } finally {
+    await f.pool.query("DELETE FROM mio_provider_scene_bindings WHERE scene_key='image.inpaint'");
+  }
 }, 15000);
 
 it('freezes TTS lines and both voices, preserves one native history per clip, and marks a deleted shot on late delivery', async () => {

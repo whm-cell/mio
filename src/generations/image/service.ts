@@ -7,7 +7,7 @@ import type { ImageRequestParameters } from './contracts.ts';
 import type { ProviderService } from '../../providers/service.ts';
 import { waitForObjectHead } from '../../assets/contracts.ts';
 import type { AssetPrincipal } from '../../assets/contracts.ts';
-import type { GenerationObjects, ImageBusinessHistory } from './execution.ts';
+import type { GenerationObjects, ImageBusinessHistory, ImageRouteTarget } from './execution.ts';
 import type { GenerationConfig } from '../config.ts';
 import type { GenerationStore } from './store.ts';
 import { GenerationFiles } from './files.ts';
@@ -66,7 +66,8 @@ export async function createGenerationService(
     ]);
     return waitForObjectHead(() => objects.head(key, bounded), bounded);
   };
-  const create = createGenerationAdmission(store, head, provider);
+  const hasInjectedAsyncTransport = transports.asyncTransport !== undefined;
+  const create = createGenerationAdmission(store, head, provider, hasInjectedAsyncTransport);
   let cleanup: Promise<void> | undefined;
   let cleanupCursor: string | undefined;
   const clean = () => {
@@ -180,13 +181,13 @@ export async function createGenerationService(
     createBusinessImage(
       actor: { readonly userId: string; readonly sessionId?: string },
       requestId: string,
-      modelRef: string,
+      target: string | ImageRouteTarget,
       parameters: ImageRequestParameters,
       history: ImageBusinessHistory,
       execution?: { signal: AbortSignal },
     ) {
       return admit(async () => {
-        const job = await create(actor, requestId, modelRef, parameters, execution, history);
+        const job = await create(actor, requestId, target, parameters, execution, history);
         setImmediate(pump);
         return job;
       });

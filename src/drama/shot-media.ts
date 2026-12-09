@@ -25,6 +25,10 @@ import type { ShotRow } from './storyboard-contracts.ts';
 import { shotHistoryContext } from './storyboard-references.ts';
 import type { StoryboardStore } from './storyboard-store.ts';
 import { taskColumns, taskView } from './tasks.ts';
+import { assertSceneRouteAvailable } from '../providers/service.ts';
+import type { SceneRouteProvider } from '../providers/service.ts';
+import { dramaImageTaskRoute } from './script-contracts.ts';
+import { candidateEditReplayInput } from './subject-contracts.ts';
 
 export async function syncShotAudio(
   client: PoolClient,
@@ -119,7 +123,12 @@ export class ShotMediaStore {
     );
   }
 
-  editImage(ownerId: string, shotId: string, input: ShotImageEditInput) {
+  editImage(
+    ownerId: string,
+    shotId: string,
+    input: ShotImageEditInput,
+    providers?: Partial<SceneRouteProvider>,
+  ) {
     const { db } = this.storyboard;
     return db.write(ownerId, (client) =>
       db.replay(
@@ -127,7 +136,7 @@ export class ShotMediaStore {
         ownerId,
         `shot_image_edit:shot:${shotId}`,
         input.requestId,
-        input,
+        candidateEditReplayInput(input),
         async () => {
           const { shot, project } = await this.storyboard.loadShot(client, ownerId, shotId);
           checkRevision(shot.revision, input.baseRevision);
@@ -147,6 +156,8 @@ export class ShotMediaStore {
             sourceSnapshot: { episodeId: shot.episodeId, shotNumber: shot.shotNumber },
           };
           if (input.mode === 'model') {
+            if (input.routeTarget.kind === 'scene')
+              await assertSceneRouteAvailable(providers, ownerId, input.routeTarget.sceneKey);
             return this.insert(client, ownerId, project.id, shotId, input, 'shot_image_edit', {
               episodeId: shot.episodeId,
               setId: shot.setId,
@@ -216,17 +227,20 @@ export class ShotMediaStore {
     ownerId: string,
     projectId: string,
     itemId: string,
-    input: Pick<ShotImageGenerationInput, 'requestId' | 'baseRevision' | 'modelRef'>,
+    input:
+      | Pick<ShotImageGenerationInput, 'requestId' | 'baseRevision' | 'modelRef'>
+      | Extract<ShotImageEditInput, { mode: 'model' }>,
     action: ShotMediaTaskRow['action'],
     plan: ShotMediaPlan,
   ) {
     const id = createId();
+    const { modelRef, sceneKey } = dramaImageTaskRoute(input);
     await syncShotImageInputs(client, { id, ownerId, projectId, input: plan });
     const empty = plan.targets.length === 0;
     const { rows } = await client.query<ShotMediaTaskRow>(
-      `INSERT INTO mio_drama_tasks(id,owner_id,project_id,request_id,base_revision,action,item_id,model_ref,
+      `INSERT INTO mio_drama_tasks(id,owner_id,project_id,request_id,base_revision,action,item_id,model_ref,scene_key,
         template_version,snapshot,credential_snapshot,input,state,output)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'{}','{}',$10,$11,$12) RETURNING ${taskColumns}`,
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'{}','{}',$11,$12,$13) RETURNING ${taskColumns}`,
       [
         id,
         ownerId,
@@ -235,7 +249,8 @@ export class ShotMediaStore {
         input.baseRevision,
         action,
         itemId,
-        input.modelRef,
+        modelRef,
+        sceneKey,
         `drama.${action}@v1`,
         JSON.stringify(plan),
         empty ? 'succeeded' : 'pending',

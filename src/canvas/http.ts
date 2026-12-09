@@ -29,7 +29,7 @@ import {
   MAX_DOCUMENT_REQUEST_BYTES,
   parseCanvasDocument,
 } from './document.ts';
-import { IMAGE_GEOMETRY_EDGES } from '../generations/image/contracts.ts';
+import { IMAGE_GEOMETRY_EDGES, isSmartUpscaleSize } from '../generations/image/contracts.ts';
 import { remoteImageOperations } from './execution-contracts.ts';
 import type {
   CanvasImageParameters,
@@ -334,6 +334,28 @@ function executionInput(body: Body): ExecutionInput {
     const assetId = uuid(parameters.assetId);
     if (sourceAssetId === assetId) invalidBody();
     return { ...identity, operation: body.operation, parameters: { sourceAssetId, assetId } };
+  }
+  if (body.operation === 'image.smart_upscale') {
+    const { imageAssetId, prompt, size, aspectRatio, ...other } = parameters;
+    if (
+      Object.hasOwn(body, 'modelRef') ||
+      Object.keys(other).length > 0 ||
+      !isSmartUpscaleSize(size) ||
+      (prompt !== undefined && !isStorableText(prompt)) ||
+      (aspectRatio !== undefined && !isStorableText(aspectRatio))
+    )
+      invalidBody();
+    return {
+      ...identity,
+      operation: body.operation,
+      routeTarget: { kind: 'scene', sceneKey: body.operation },
+      parameters: {
+        imageAssetId: uuid(imageAssetId),
+        size,
+        ...(prompt === undefined ? {} : { prompt }),
+        ...(aspectRatio === undefined ? {} : { aspect_ratio: aspectRatio }),
+      },
+    };
   }
   if (
     typeof body.operation !== 'string' ||

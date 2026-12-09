@@ -769,6 +769,8 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 场景任务返回 `sceneKey: "image.inpaint"` 和 `modelRef:null`。本人账号未配置返回 404 `PROVIDER_NOT_CONFIGURED`。账号禁用、凭据被拒、场景未启用或无合格模型分别返回 409 `PROVIDER_DISABLED`、`PROVIDER_AUTH_REJECTED`、`SCENE_NOT_ENABLED`、`SCENE_MODEL_UNAVAILABLE`。这些状态在写入新任务之前核对。已受理请求按同一 `requestId` 重放。
 
+`mode:"model"` 与 `operation:"smart_upscale"` 以本主体候选为唯一参考图，返回 `sceneKey:"image.smart_upscale"` 和 `modelRef:null`。提交 `instruction`、必填 `parameters.size`（`2K`、`3K` 或 `4K`）和可选 `parameters.aspect_ratio`。传入 `modelRef`（含 null）、蒙版、几何参数或异步选项返回 400 `BODY_INVALID`。任务写入前核对场景可用性，已受理请求沿同一场景身份重放。当前参数无兼容候选时，任务项记录 `IMAGE_OPERATION_UNSUPPORTED`。[智能超清](../providers.md#智能超清)
+
 错误：400 BODY_INVALID；404 CANDIDATE_NOT_FOUND/ASSET_NOT_FOUND；409 REVISION_CONFLICT/REQUEST_CONFLICT；503 IMAGE_UNAVAILABLE；模型不支持扩图时任务项记录 `IMAGE_OPERATION_UNSUPPORTED`，其余模型能力错误沿原图片底座记录到任务。
 
 副作用：保留源候选和定稿，追加 edited 新候选。每次成功只登记一份 U1 历史，displayPrompt 固定 null，私有编辑指令留在执行快照。两个模式共用请求作用域，异模式同 requestId 冲突。
@@ -1090,6 +1092,8 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 输入：`{requestId,baseRevision,candidateId,mode,...}`。图片 uploaded 提供 `assetId`，图片 model 提供 `instruction,parameters?` 和普通选模所需的 `modelRef`。视频 trim 提供 `startSeconds,endSeconds`。裁剪窗口须有正长度，起点可为 0，通用媒体 Worker 根据原片实际时长进一步校验。
 
 图片 model 默认使用 edit。省略 `operation` 且传 `parameters.maskAssetId` 时使用[平台局部涂抹重绘](../providers.md#局部涂抹重绘)，蒙版须为本人 PNG 资产，`modelRef` 须省略，传 null 同样返回 400 `BODY_INVALID`。场景的同步准入错误、Task 字段和重放沿用[主体候选编辑](#post-apiv1drama-subjectssubjectidcandidate-edits)。无蒙版编辑与扩图仍须传 `modelRef`。扩图另传 `operation: "outpaint"` 与 `parameters.geometry={left,top,right,bottom}`，单位为像素，各边为非负整数，至少一边大于 0。原图固定为本镜头 `candidateId` 所指图片。
+
+图片智能超清提交 `mode:"model"`、`operation:"smart_upscale"`、`instruction`、必填 `parameters.size` 和可选 `parameters.aspect_ratio`。使用本镜头候选为唯一参考图，字段限制、场景预检与重放沿用主体候选编辑。[主体候选编辑](#post-apiv1drama-subjectssubjectidcandidate-edits)
 
 视频 `subtitle_remove` 与 `upscale` 提供 `modelRef,expectedCapabilitiesVersion`，candidateId 为本镜视频候选，baseRevision 为本镜修订。去字幕输出 1080p，可传 `region:{x,y,width,height}`。各值为 0 至 1，宽高必须为正，框须完整位于画面内，供应商优先处理框内区域。超清传 `resolution:'1080p'|'4k'`。去字幕和 1080p 使用声明该档与 `audio_setting=origin` 的 HappyHorse `video_edit`，沿原片比例及时长。4K 需所选 Seedance `video_ref` 路由明确声明该档，参考原片比例并使用能覆盖原片画面时长的最小合法档。可用档均短于原片时在源片探测阶段拒绝。源视频实际画面时长分别须为 3–15 秒和 2–15 秒。
 

@@ -5,7 +5,12 @@ import type { VideoBusinessCreateRequest } from '../generations/video/business.t
 import type { ChatSelection, ModelObservation } from '../providers/contracts.ts';
 import type { CanvasResult, NodeKind, UsedInput } from './contracts.ts';
 
-export const remoteImageOperations = ['image.generate', 'image.edit', 'image.outpaint'] as const;
+export const remoteImageOperations = [
+  'image.generate',
+  'image.edit',
+  'image.outpaint',
+  'image.smart_upscale',
+] as const;
 export type RemoteImageOperation = (typeof remoteImageOperations)[number];
 export type MediaEditOperation = 'video.extract_frame' | 'video.trim';
 export type MediaOperation = 'video.generate' | 'audio.generate' | MediaEditOperation;

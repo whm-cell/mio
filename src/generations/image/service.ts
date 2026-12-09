@@ -160,7 +160,7 @@ export async function createGenerationService(
     createImage(
       actor: { readonly userId: string; readonly sessionId?: string },
       requestId: string,
-      modelRef: string,
+      target: string | ImageRouteTarget,
       parameters: ImageRequestParameters,
       invocation?: { signal: AbortSignal } | 'workbench',
     ) {
@@ -168,7 +168,7 @@ export async function createGenerationService(
         const job = await create(
           actor,
           requestId,
-          modelRef,
+          target,
           parameters,
           invocation === 'workbench' ? undefined : invocation,
           invocation === 'workbench' ? invocation : undefined,

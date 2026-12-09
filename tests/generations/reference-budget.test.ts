@@ -112,17 +112,17 @@ it('accepts inclusive limits and preserves original reference order and repeated
       operation: 'edit',
       imageAssetIds: sources.map((source) => source.assetId),
     });
+    const heads = vi.mocked(f.objects.head);
+    expect(heads.mock.calls.map(([key]) => key).sort()).toEqual(
+      [sources[0]!.key, sources[1]!.key].sort(),
+    );
+    heads.mockClear();
     const masked = await f.admit(randomUUID(), 'mask counts twice', {
       operation: 'edit',
       imageAssetId: sources[0]!.assetId,
       maskAssetId: sources[0]!.assetId,
     });
-    expect(
-      vi
-        .mocked(f.objects.head)
-        .mock.calls.map(([key]) => key)
-        .sort(),
-    ).toEqual([sources[0]!.key, sources[1]!.key, sources[0]!.key, sources[0]!.key].sort());
+    expect(heads.mock.calls.map(([key]) => key)).toEqual([sources[0]!.key]);
     const service = await f.start();
     const single = await service.createImage(
       f.actor,

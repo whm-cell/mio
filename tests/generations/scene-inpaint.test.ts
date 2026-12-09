@@ -8,7 +8,10 @@ import type {
   ImageBusinessHistory,
 } from '../../src/generations/image/execution.ts';
 import type { ModelRouteInput } from '../../src/providers/contracts.ts';
-import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
+import {
+  bindImageSceneFixture,
+  findFixtureRoute,
+} from '../providers/fixtures/onelink-routes-fixture.ts';
 import { generationFixture } from './fixture.ts';
 
 const target = { kind: 'scene', sceneKey: 'image.inpaint' } as const;
@@ -55,21 +58,7 @@ async function configureScene(
   ],
   sceneKey: string = target.sceneKey,
 ) {
-  await f.provider.importRoutes(routes);
-  const ids = routes.map((route) => route.rawModelId);
-  await f.pool.query(
-    'UPDATE mio_provider_catalog_models SET user_visible=false WHERE raw_model_id=ANY($1::text[])',
-    [ids],
-  );
-  await f.pool.query(
-    'INSERT INTO mio_provider_scene_bindings(scene_key,enabled,revision) VALUES ($1,true,4)',
-    [sceneKey],
-  );
-  await f.pool.query(
-    `INSERT INTO mio_provider_scene_binding_models(scene_key,priority,raw_model_id)
-     SELECT $1, ordinality-1, raw_model_id FROM unnest($2::text[]) WITH ORDINALITY m(raw_model_id,ordinality)`,
-    [sceneKey, ids],
-  );
+  await bindImageSceneFixture(f.pool, f.provider, sceneKey, routes, 4);
 }
 
 function history(): ImageBusinessHistory {
@@ -471,21 +460,35 @@ it.each([
   }
 });
 
-it('keeps native async candidates in order for a maskless scene without an injected transport', async () => {
+it('enables native async per upscale candidate and skips a declaration without its default transport', async () => {
   const f = await generationFixture(undefined, { discover: false });
   try {
     const scene = { kind: 'scene', sceneKey: 'image.smart_upscale' } as const;
-    const kling = findFixtureRoute('image-kling-v3', 'image.generate');
-    const vidu = findFixtureRoute('image-vidu-q2', 'image.generate');
-    await configureScene(f, [asyncGpt, kling, vidu], scene.sceneKey);
+    const klingFixture = findFixtureRoute('image-kling-v3', 'image.generate');
+    const kling = {
+      ...klingFixture,
+      paramSpec: { ...klingFixture.paramSpec, allowedSizes: ['2K'] },
+    };
+    const vidu = {
+      ...findFixtureRoute('image-vidu-q2', 'image.generate'),
+      rawModelId: 'image-vidu-upscale',
+    };
+    const unsupported = {
+      ...asyncGpt,
+      rawModelId: 'upscale-unsupported-async',
+      paramSpec: { ...asyncGpt.paramSpec, allowedSizes: ['2K'], requiresAsync: true },
+    };
+    await configureScene(f, [unsupported, kling, vidu], scene.sceneKey);
     f.transport
       .mockResolvedValueOnce(Response.json({}, { status: 429 }))
       .mockResolvedValueOnce(Response.json({ task_id: 'fixture-vidu-task' }));
     const service = await f.start({ transport: f.transport });
+    const source = await f.addImageSource();
     const parameters = {
-      prompt: 'maskless scene request',
-      operation: 'generate',
-      async: true,
+      prompt: 'upscale a source asynchronously',
+      size: '2K',
+      aspect_ratio: '16:9',
+      imageAssetId: source.assetId,
     } as const;
     const jobHistory = history();
     const { jobId } = await service.createBusinessImage(
@@ -509,14 +512,28 @@ it('keeps native async candidates in order for a maskless scene without an injec
       })),
     });
     expect(row.command.input).not.toHaveProperty('mask');
+    expect(row.command.input.images?.map(({ assetId }) => assetId)).toEqual([source.assetId]);
     const submissions = f.transport.mock.calls.filter(([, options]) => options?.method === 'POST');
     expect(submissions.map(([url]) => new URL(String(url)).pathname)).toEqual([
       kling.submitPath,
       vidu.submitPath,
     ]);
+    const encoded = f.bytes.toString('base64');
     expect(submissions.map(([, options]) => JSON.parse(String(options?.body)))).toEqual([
-      { model_name: kling.rawModelId, prompt: parameters.prompt, n: 1 },
-      { model: vidu.rawModelId, prompt: parameters.prompt },
+      {
+        model_name: kling.rawModelId,
+        prompt: parameters.prompt,
+        n: 1,
+        resolution: '2k',
+        aspect_ratio: '16:9',
+        image: encoded,
+      },
+      {
+        model: vidu.rawModelId,
+        prompt: parameters.prompt,
+        resolution: '2K',
+        images: 'data:image/png;base64,' + encoded,
+      },
     ]);
 
     await f.pool.query(
@@ -526,7 +543,7 @@ it('keeps native async candidates in order for a maskless scene without an injec
     const rejectedId = randomUUID();
     await expect(
       service.createBusinessImage(f.actor, rejectedId, scene, parameters, jobHistory),
-    ).rejects.toMatchObject({ status: 409, code: 'IMAGE_OPERATION_UNSUPPORTED' });
+    ).rejects.toMatchObject({ status: 409, code: 'SCENE_MODEL_UNAVAILABLE' });
     expect(await service.findImage(f.actor, rejectedId)).toBeNull();
   } finally {
     await f.close();

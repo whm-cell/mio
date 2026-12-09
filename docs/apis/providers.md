@@ -79,7 +79,9 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 `defaults` 按 `chat`、`image`、`video`、`voice`、`music` 返回 `{usage,modelRef,source,effective,unavailableReason,platformModelRef}`。前三类支持平台默认，`platformModelRef` 为当前平台引用或 null。个人有默认时 `source='user'`，失效时仍保留其 `modelRef` 和原有原因，`effective=false`。个人无默认且平台已设置时 `source='platform'`，`modelRef=platformModelRef`，按当前账号供应商、用途启停和路由检查有效性。该账号禁用此用途的目标型号时返回 `MODEL_DISABLED`。两者均无时 `source` 与两个引用均为 null，`effective=false`，原因是 `MODEL_DEFAULT_NOT_SET`。有效时 `unavailableReason=null`。
 
-`scenes` 按场景键返回完整注册表的可用状态，包含 `image.inpaint` 和 `image.smart_upscale`，独立于 `category` 筛选。可用值为 `{available:true}`。不可用值为 `{available:false,reason}`，依次按 `PROVIDER_NOT_CONFIGURED`、`PROVIDER_DISABLED`、`PROVIDER_AUTH_REJECTED`、`SCENE_NOT_ENABLED`、`SCENE_MODEL_UNAVAILABLE` 判定。该对象只含状态及原因，模型标识和主备顺序由平台管理。可用状态表示场景有合格路由，具体请求仍须通过图片参数及资产校验。见[局部涂抹重绘](../providers.md#局部涂抹重绘)。
+`scenes` 按场景键返回完整注册表的可用状态，独立于 `category` 筛选。局部涂抹重绘 `image.inpaint` 可用时返回 `{available:true}`。智能超清 `image.smart_upscale` 可用时额外返回 `supportedSizes`，取所有就绪绑定路由声明的超清档位并集，按 `2K`、`3K`、`4K` 的次序返回。
+
+不可用场景返回 `{available:false,reason}`，依次按 `PROVIDER_NOT_CONFIGURED`、`PROVIDER_DISABLED`、`PROVIDER_AUTH_REJECTED`、`SCENE_NOT_ENABLED`、`SCENE_MODEL_UNAVAILABLE` 判定。场景视图省略模型标识和绑定顺序。可用状态表示存在合格路由，具体请求仍须通过图片参数及资产校验。[智能超清](../providers.md#智能超清) · [局部涂抹重绘](../providers.md#局部涂抹重绘)
 
 未显式选模且尚未绑定的聊天先检查账号。供应商未配置返回 404 `PROVIDER_NOT_CONFIGURED`，已禁用返回 409 `PROVIDER_DISABLED`，凭据被拒返回 409 `PROVIDER_AUTH_REJECTED`。账号可用后使用同一默认解析，两类默认均未设置返回 409 `MODEL_DEFAULT_NOT_SET`，所选默认失效返回 409 `MODEL_DEFAULT_INVALID`。目录仍返回各用途的具体原因。
 

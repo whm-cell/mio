@@ -159,7 +159,7 @@ export type CandidateEditInput = {
       readonly mode: 'model';
       readonly routeTarget: ImageRouteTarget;
       readonly instruction: string;
-      readonly operation?: 'outpaint';
+      readonly operation?: 'outpaint' | 'smart_upscale';
       readonly parameters: SubjectImageParameters & { readonly geometry?: ImageGeometry };
     }
 );

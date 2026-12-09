@@ -1,3 +1,5 @@
+import { SMART_UPSCALE_SIZES } from '../generations/image/contracts.ts';
+import { hasDefaultRouteAsyncTransport } from '../integrations/onelink/router.ts';
 import type {
   ModelPreference,
   PlatformRouteRecord,
@@ -39,7 +41,7 @@ export const DYNAMIC_SCENE_REGISTRY: readonly DynamicSceneDefinition[] = [
     label: '智能超清',
     domain: 'image',
     requiredOperation: 'image.generate',
-    consumerStatus: 'pending_consumer',
+    consumerStatus: 'active',
     description: '图片智能超清专用模型与降级链',
   },
   {
@@ -131,8 +133,17 @@ export function sceneOperationDeclarationError(
     case 'image.generate': {
       const image = resolveImageRoute(route);
       const error = platformDefaultRouteError(image, videoRuntime);
-      if (error !== null || scene.sceneKey !== 'image.inpaint') return error;
+      if (error !== null) return error;
       const { driver, paramSpec, editPath, requiresAsync } = image!.route;
+      if (scene.sceneKey === 'image.smart_upscale')
+        return paramSpec.maxReferenceImages >= 1 &&
+          ((paramSpec.supportedOperations.includes('edit') && Boolean(editPath)) ||
+            paramSpec.allowGenerateReferences === true) &&
+          SMART_UPSCALE_SIZES.some((size) => paramSpec.allowedSizes?.includes(size)) &&
+          (!requiresAsync || hasDefaultRouteAsyncTransport(driver))
+          ? null
+          : 'SCENE_MODEL_CAPABILITY_MISMATCH';
+      if (scene.sceneKey !== 'image.inpaint') return null;
       return NATIVE_PNG_MASK_IMAGE_DRIVERS.has(driver) &&
         !requiresAsync &&
         paramSpec.supportedOperations.includes('edit') &&

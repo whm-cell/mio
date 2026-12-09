@@ -18,7 +18,10 @@ import { StoryboardEditor } from '../../src/drama/storyboard-editor.ts';
 import { resolveVisualStyleSpec } from '../../src/drama/visual-style-catalog.ts';
 import { emptyCreationForm, shotDirectorMeta } from '../../src/drama/storyboard-contracts.ts';
 import type { ShotFields } from '../../src/drama/storyboard-contracts.ts';
-import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
+import {
+  bindImageSceneFixture,
+  findFixtureRoute,
+} from '../providers/fixtures/onelink-routes-fixture.ts';
 import { makeAudioRouteFixture } from '../providers/fixtures/onelink-audio-route.ts';
 import { dramaFixture } from './fixture.ts';
 
@@ -678,6 +681,80 @@ it('outpaints the selected shot candidate through its declared native image rout
     await f.pool.query("DELETE FROM mio_provider_scene_bindings WHERE scene_key='image.inpaint'");
   }
 }, 15000);
+
+it('upscales a shot candidate through the native runner with no explicit edit operation', async () => {
+  const session = await f.register();
+  const owner = session.userId;
+  const p = await project(owner);
+  const s = await storyboard(owner, p.id, [fields(1)]);
+  const [shot] = s.shots;
+  const original = await sharp({
+    create: { width: 16, height: 9, channels: 4, background: '#3258ad' },
+  })
+    .png()
+    .toBuffer();
+  const assetId = await f.uploadOriginal('source.png', 'image/png', original, session);
+  const candidate = await s.editor.addCandidate(owner, shot!.id, {
+    requestId: randomUUID(),
+    baseRevision: shot!.revision,
+    assetId,
+    mediaType: 'image',
+    source: 'library_selected',
+  });
+  const sceneKey = 'image.smart_upscale';
+  const route = {
+    ...findFixtureRoute('doubao-seedream-5.0-lite', 'image.generate'),
+    rawModelId: 'shot-upscale-private',
+  };
+  const { service } = await providers(owner, [route.rawModelId]);
+  await bindImageSceneFixture(f.pool, service, sceneKey, [route]);
+  try {
+    const endpoint = `/api/v1/drama-shots/${shot!.id}/candidate-edits`;
+    const body = {
+      requestId: randomUUID(),
+      baseRevision: candidate.revision,
+      candidateId: candidate.id,
+      mode: 'model',
+      operation: 'smart_upscale',
+      instruction: '提高分镜清晰度',
+      parameters: { size: '4K' },
+    };
+    for (const modelRef of ['onelink:model:' + randomUUID(), null]) {
+      const response = await f.api(endpoint, { ...body, modelRef }, session.cookie);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
+    }
+    const response = await f.api(endpoint, body, session.cookie);
+    expect(response.status, await response.clone().text()).toBe(202);
+    const accepted = await response.json();
+    expect(accepted).toMatchObject({ sceneKey, modelRef: null });
+    const runner = new ShotMediaRunner(s.media, () => f.images);
+    await vi.waitFor(
+      async () => {
+        await round.call(runner);
+        expect(await task(accepted.id)).toMatchObject({
+          state: 'succeeded',
+          output: [{ status: 'succeeded', candidateIds: [expect.any(String)] }],
+        });
+      },
+      { timeout: 7000 },
+    );
+    const [target] = (await task(accepted.id)).input.targets;
+    expect(target).toMatchObject({
+      parameters: { size: '4K', prompt: body.instruction, imageAssetId: assetId },
+    });
+    expect(target?.parameters).not.toHaveProperty('operation');
+    const [url, options] = f.imageTransport.mock.calls.at(-1)!;
+    expect(new URL(String(url)).pathname).toBe(route.submitPath);
+    expect(JSON.parse(String(options?.body))).toMatchObject({
+      model: route.rawModelId,
+      size: '4K',
+      image: 'data:image/png;base64,' + original.toString('base64'),
+    });
+  } finally {
+    await f.pool.query('DELETE FROM mio_provider_scene_bindings WHERE scene_key=$1', [sceneKey]);
+  }
+});
 
 it('freezes TTS lines and both voices, preserves one native history per clip, and marks a deleted shot on late delivery', async () => {
   const { userId: owner } = f.other;

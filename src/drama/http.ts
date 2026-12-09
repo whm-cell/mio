@@ -3,7 +3,11 @@ import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { AssetPrincipal } from '../assets/contracts.ts';
-import { IMAGE_MAX_PROMPT_CHARACTERS, validImageGeometry } from '../generations/image/routes.ts';
+import {
+  IMAGE_MAX_PROMPT_CHARACTERS,
+  SMART_UPSCALE_SIZES,
+  validImageGeometry,
+} from '../generations/image/contracts.ts';
 import { VIDEO_MAX_PROMPT_CODEPOINTS } from '../generations/video/contracts.ts';
 import { readJsonBody, RequestBodyError } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
@@ -781,8 +785,7 @@ function candidateEdit(body: Record<string, unknown>, allowOutpaint = false): Sh
     'baseRevision',
     'candidateId',
     'mode',
-    ...(mode === 'uploaded' ? ['assetId'] : ['modelRef', 'instruction', 'parameters']),
-    ...(mode === 'model' && allowOutpaint ? ['operation'] : []),
+    ...(mode === 'uploaded' ? ['assetId'] : ['modelRef', 'instruction', 'parameters', 'operation']),
   ]);
   const common = { ...revisionInput(body), candidateId: uuid(body.candidateId) };
   if (mode === 'uploaded') return { ...common, mode, assetId: uuid(body.assetId) };
@@ -791,6 +794,20 @@ function candidateEdit(body: Record<string, unknown>, allowOutpaint = false): Sh
     mode,
     instruction: text(body.instruction, 8000, true),
   };
+  if (body.operation === 'smart_upscale') {
+    if (Object.hasOwn(body, 'modelRef')) invalid();
+    const { size, aspect_ratio: ratio, ...other } = object(body.parameters);
+    if (Object.keys(other).length > 0) invalid();
+    return {
+      ...model,
+      operation: body.operation,
+      routeTarget: { kind: 'scene', sceneKey: 'image.smart_upscale' },
+      parameters: {
+        size: choice(size, SMART_UPSCALE_SIZES),
+        ...(ratio === undefined ? {} : { aspect_ratio: text(ratio, 1000) }),
+      },
+    };
+  }
   if (body.operation === undefined) {
     const parameters = imageParameters(body.parameters);
     if (parameters.maskAssetId !== undefined) {
@@ -803,6 +820,7 @@ function candidateEdit(body: Record<string, unknown>, allowOutpaint = false): Sh
       parameters,
     };
   }
+  if (!allowOutpaint) invalid();
   const operation = choice(body.operation, ['outpaint']);
   const { geometry, ...parameters } = object(body.parameters);
   if (!validImageGeometry(geometry)) invalid();

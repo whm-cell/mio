@@ -3,7 +3,12 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { formatDataBlock } from '../prompts/envelope.ts';
 import type { UsedInput } from './contracts.ts';
 import { CanvasError, invalidBody, requireProcessableCanvasMedia } from './contracts.ts';
-import type { ExecutionInput, FrozenSource, PreparedExecution } from './execution-contracts.ts';
+import type {
+  ExecutionInput,
+  FrozenSource,
+  PreparedExecution,
+  RemoteImageOperation,
+} from './execution-contracts.ts';
 import { authorizeCanvasMedia } from './media-bindings.ts';
 import type { CanvasRow } from './rows.ts';
 import type { ImageRouteTarget } from '../generations/image/execution.ts';
@@ -15,6 +20,7 @@ export async function readExecutionSources(
   nodeId: string,
   videoOrder: boolean,
   includeText = true,
+  textOnly = false,
 ): Promise<readonly FrozenSource[]> {
   // Video source arrays use field-local binding orders. Preserve the editor's ordering across fields.
   const { rows } = await client.query<
@@ -53,8 +59,9 @@ export async function readExecutionSources(
         AND r.node_id=n.node_id AND r.id=n.current_result_id
       CROSS JOIN LATERAL (SELECT target.sources->n.node_id AS position) s
       WHERE c.owner_id=$1 AND c.id=$2 AND b.edge->>'toId'=$3 AND (b.edge->>'enabled')::boolean
+        AND (NOT $6 OR n.node_type='text')
       ORDER BY (s.position->>0)::integer,(s.position->>1)::bigint,(b.edge->>'order')::integer,b.ord`,
-    [owner, canvasId, nodeId, 2 * 1024 * 1024, videoOrder],
+    [owner, canvasId, nodeId, 2 * 1024 * 1024, videoOrder, textOnly],
   );
   requireProcessableCanvasMedia(rows.some((source) => source.granted));
   return rows.map(
@@ -121,7 +128,7 @@ export async function prepareImage(
   client: PoolClient,
   owner: string,
   canvasId: string,
-  input: Extract<ExecutionInput, { operation: 'image.generate' | 'image.edit' | 'image.outpaint' }>,
+  input: Extract<ExecutionInput, { operation: RemoteImageOperation }>,
   sources: readonly FrozenSource[],
   materialsInstalled: boolean,
 ): Promise<Extract<PreparedExecution, { routeTarget: ImageRouteTarget }>> {
@@ -134,18 +141,21 @@ export async function prepareImage(
         ? 'edit'
         : 'generate';
   const { imageAssetId, imageAssetIds, maskAssetId, prompt, ...options } = input.parameters;
-  const savedInputs = (
-    await client.query<{
-      position_id: string;
-      asset_id: string | null;
-      material_id: string | null;
-      granted_asset_id: string | null;
-    }>(
-      `SELECT position_id,asset_id,material_id,granted_asset_id FROM mio_canvas_inputs WHERE owner_id=$1 AND canvas_id=$2 AND node_id=$3
-        ORDER BY position_order`,
-      [owner, canvasId, input.nodeId],
-    )
-  ).rows;
+  const smartUpscale = input.operation === 'image.smart_upscale';
+  const savedInputs = smartUpscale
+    ? []
+    : (
+        await client.query<{
+          position_id: string;
+          asset_id: string | null;
+          material_id: string | null;
+          granted_asset_id: string | null;
+        }>(
+          `SELECT position_id,asset_id,material_id,granted_asset_id FROM mio_canvas_inputs WHERE owner_id=$1 AND canvas_id=$2 AND node_id=$3
+            ORDER BY position_order`,
+          [owner, canvasId, input.nodeId],
+        )
+      ).rows;
   requireProcessableCanvasMedia(savedInputs.some((slot) => slot.granted_asset_id !== null));
   if (savedInputs.some((slot) => slot.material_id !== null))
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_IMAGE_REFERENCE_UNSUPPORTED');
@@ -166,13 +176,15 @@ export async function prepareImage(
   }
 
   // The source positions stay distinct. The image admission API accepts each underlying ID once.
-  const references = [
-    ...new Set([
-      ...sources.flatMap((source) => (source.assetId === null ? [] : [source.assetId])),
-      ...savedInputs.flatMap(({ asset_id }) => (asset_id === null ? [] : [asset_id])),
-      ...explicit,
-    ]),
-  ];
+  const references = smartUpscale
+    ? explicit
+    : [
+        ...new Set([
+          ...sources.flatMap((source) => (source.assetId === null ? [] : [source.assetId])),
+          ...savedInputs.flatMap(({ asset_id }) => (asset_id === null ? [] : [asset_id])),
+          ...explicit,
+        ]),
+      ];
   if (!prompt?.trim() && !sources.some((source) => source.text?.trim())) invalidBody();
   const inputAssetIds = maskAssetId === undefined ? references : [...references, maskAssetId];
   return {
@@ -181,7 +193,7 @@ export async function prepareImage(
     displayPrompt: prompt ?? null,
     parameters: {
       ...options,
-      operation,
+      ...(smartUpscale ? {} : { operation }),
       ...(references.length === 0 ? {} : { imageAssetIds: references }),
       ...(maskAssetId === undefined ? {} : { maskAssetId }),
     },

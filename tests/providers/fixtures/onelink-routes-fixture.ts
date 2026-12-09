@@ -3,8 +3,10 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import type { Pool } from 'pg';
 import type { ImageRouteConfig } from '../../../src/generations/image/contracts.ts';
 import type { ModelRouteInput } from '../../../src/providers/contracts.ts';
+import type { ProviderService } from '../../../src/providers/service.ts';
 import {
   resolveImageRoute,
   validateModelRouteEntry,
@@ -420,6 +422,30 @@ export function findFixtureRoute(
   );
   if (!found) throw new Error(`FIXTURE_ROUTE_NOT_FOUND:${operation}:${rawModelId}`);
   return found;
+}
+
+export async function bindImageSceneFixture(
+  pool: Pool,
+  providers: Pick<ProviderService, 'importRoutes'>,
+  sceneKey: string,
+  routes: readonly ModelRouteInput[],
+  revision = 1,
+) {
+  await providers.importRoutes(routes);
+  const ids = routes.map(({ rawModelId }) => rawModelId);
+  await pool.query(
+    'UPDATE mio_provider_catalog_models SET user_visible=false WHERE raw_model_id=ANY($1::text[])',
+    [ids],
+  );
+  await pool.query(
+    'INSERT INTO mio_provider_scene_bindings(scene_key,enabled,revision) VALUES ($1,true,$2)',
+    [sceneKey, revision],
+  );
+  await pool.query(
+    `INSERT INTO mio_provider_scene_binding_models(scene_key,priority,raw_model_id)
+     SELECT $1, ordinality-1, raw_model_id FROM unnest($2::text[]) WITH ORDINALITY m(raw_model_id,ordinality)`,
+    [sceneKey, ids],
+  );
 }
 
 export function findFixtureImageRouteConfig(rawModelId: string): ImageRouteConfig {

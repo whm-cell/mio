@@ -658,7 +658,9 @@ export class GenerationStore {
       [row.owner_id, ids, row.id],
     );
     const { model, prompt, image, images, mask, operation = 'generate' } = row.command.input;
-    const edit = operation === 'edit' || operation === 'outpaint';
+    const scene = row.command.sceneRouting;
+    const smartUpscale = scene?.sceneKey === 'image.smart_upscale';
+    const edit = operation === 'edit' || operation === 'outpaint' || smartUpscale;
     const workbench = row.command.source === 'workbench';
     const history = row.command.history;
     const imageAssetIds = workbench
@@ -666,10 +668,22 @@ export class GenerationStore {
       : [];
     const inputAssetIds = workbench && mask ? [...imageAssetIds, mask.assetId] : imageAssetIds;
     const sourceSnapshot = workbench
-      ? {
-          modelRef: row.admitted.modelRef,
-          parameters: projectWorkbenchImageParameters(row.command.input, imageAssetIds),
-        }
+      ? smartUpscale
+        ? {
+            sceneKey: scene.sceneKey,
+            parameters: {
+              prompt,
+              size: row.command.input.size,
+              imageAssetIds,
+              ...(scene.requestedAspectRatio === undefined
+                ? {}
+                : { aspect_ratio: scene.requestedAspectRatio }),
+            },
+          }
+        : {
+            modelRef: row.admitted.modelRef,
+            parameters: projectWorkbenchImageParameters(row.command.input, imageAssetIds),
+          }
       : (history?.sourceSnapshot ?? { name: edit ? '图片编辑' : '图片生成', modelId: model });
     const ownerLock = { ownerLocked: true };
     const histories = await registerAssetHistories(
@@ -682,7 +696,8 @@ export class GenerationStore {
         outputKind: edit ? 'edit' : 'generation',
         displayPrompt: edit ? null : history === undefined ? prompt : history.displayPrompt,
         transcript: null,
-        sourceLabel: history?.sourceLabel ?? (edit ? '图片编辑' : '生图'),
+        sourceLabel:
+          history?.sourceLabel ?? (smartUpscale ? '智能超清' : edit ? '图片编辑' : '生图'),
         sourceSnapshot,
         ...(workbench
           ? { context: { contextType: 'workbench' } }

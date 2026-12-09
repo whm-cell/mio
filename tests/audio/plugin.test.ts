@@ -52,6 +52,10 @@ it.each([false, true])(
       await providers.save(actor, 0, 'synthetic-audio-key');
       await providers.discover(actor);
       modelRef = (await providers.listAudioModels(actor, 'tts'))[0]!.modelRef;
+      await pool.query(
+        "INSERT INTO mio_provider_platform_defaults(usage,raw_model_id) VALUES('voice',$1)",
+        [modelId],
+      );
     } finally {
       await providers.close();
     }
@@ -160,11 +164,14 @@ it.each([false, true])(
     expect(await favorite.json()).toMatchObject({ ...ready, favorite: true });
     const modelResponse = await fetch(audio + '/models?operation=tts', { headers });
     expect(modelResponse.status).toBe(200);
-    const models = (await modelResponse.json()).items;
+    const models = await modelResponse.json();
     if (jobs) {
-      expect(models).toEqual([expect.objectContaining({ modelRef })]);
+      expect(models).toEqual({
+        items: [expect.objectContaining({ modelRef })],
+        defaultModelRef: modelRef,
+      });
     } else {
-      expect(models).toEqual([]);
+      expect(models).toEqual({ items: [], defaultModelRef: null });
       const create = await fetch(audio + '/jobs', {
         method: 'POST',
         headers: { ...headers, 'content-type': 'application/json' },

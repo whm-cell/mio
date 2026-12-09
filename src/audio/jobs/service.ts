@@ -415,6 +415,9 @@ export function createAudioJobService(
     listModels(actor: { userId: string }, operation: AudioOperation) {
       return track(() => providers.listAudioModels(actor, operation));
     },
+    ttsModelCatalog(actor: { userId: string }) {
+      return track(() => providers.ttsModelCatalog(actor));
+    },
     listVoices(actor: { userId: string }, query: URLSearchParams) {
       return track(() => providers.voices.list(actor.userId, query));
     },

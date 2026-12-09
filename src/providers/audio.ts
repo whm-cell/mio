@@ -3,7 +3,7 @@ import { VoiceError } from '../audio/voices/contracts.ts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { AudioAdmission, AudioOperation } from '../audio/contracts.ts';
 import { createVoiceService } from '../audio/voices/service.ts';
-import { voiceMembershipError, modelReference } from './catalog.ts';
+import { voiceMembershipError, modelReference, resolveModelDefault } from './catalog.ts';
 import { resolveProviderAudioRouteDefinition, selectAudioModel } from './audio-admission.ts';
 import type { AudioRouteOperation } from './audio-admission.ts';
 import { ProviderError } from './contracts.ts';
@@ -58,6 +58,15 @@ function listModels(state: ProviderState, operation: AudioRouteOperation, whitel
   });
 }
 
+function audioModelItems(state: ProviderState, operation: AudioOperation, whitelist: boolean) {
+  return listModels(state, AUDIO_ROUTES[operation].operation, whitelist).flatMap(
+    ({ item, adaptation, verification }) =>
+      'capabilities' in adaptation
+        ? [{ ...item, parameters: adaptation.capabilities, verification }]
+        : [],
+  );
+}
+
 export function createProviderAudioService(
   store: ProviderStore,
   config: ProviderConfig,
@@ -108,14 +117,23 @@ export function createProviderAudioService(
     },
     async listAudioModels(actor: Pick<ProviderPrincipal, 'userId'>, operation: AudioOperation) {
       const state = await currentState(actor.userId);
-      return state
-        ? listModels(state, AUDIO_ROUTES[operation].operation, whitelist).flatMap(
-            ({ item, adaptation, verification }) =>
-              'capabilities' in adaptation
-                ? [{ ...item, parameters: adaptation.capabilities, verification }]
-                : [],
-          )
-        : [];
+      return state ? audioModelItems(state, operation, whitelist) : [];
+    },
+    async ttsModelCatalog(actor: Pick<ProviderPrincipal, 'userId'>) {
+      assertOpen();
+      const state = await store.catalogState(actor.userId);
+      assertOpen();
+      const items = state.id === null ? [] : audioModelItems(state, 'tts', whitelist);
+      const { view } = resolveModelDefault(
+        { ...state, catalogWhitelist: whitelist },
+        'voice',
+        false,
+      );
+      const defaultModelRef =
+        view.effective && items.some((item) => item.modelRef === view.modelRef)
+          ? view.modelRef
+          : null;
+      return { items, defaultModelRef };
     },
     async snapshotAudio(
       actor: Pick<ProviderPrincipal, 'userId'>,

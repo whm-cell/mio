@@ -1,4 +1,3 @@
-import { modelDefaultUsages } from './contracts.ts';
 import type { CredentialEnvelope } from './credentials.ts';
 import type { SceneBindingRecord } from './scene-routing.ts';
 import type {
@@ -45,6 +44,7 @@ export type ProviderState = ProviderRow & ProviderModelData;
 export type ProviderCatalogState = (ProviderState | ({ id: null } & ProviderModelData)) & {
   platform_defaults: PlatformDefaultTarget[];
   scene_bindings?: readonly SceneBindingRecord[];
+  catalogWhitelist?: boolean;
 };
 
 export type ProviderSceneAccountRow = CredentialEnvelope &
@@ -112,14 +112,13 @@ export const providerStateSQL = (includeCatalogDetails = true) => `SELECT c.*,
     WITH defaults AS MATERIALIZED (
       SELECT usage,raw_model_id FROM mio_provider_platform_defaults
       WHERE provider_type=platform.provider_type
-        AND usage IN (${modelDefaultUsages.map((usage) => `'${usage}'`).join(',')})
     ), catalog AS MATERIALIZED (
       SELECT cat.* FROM mio_provider_catalog_models cat
       WHERE cat.provider_type=platform.provider_type AND (
-        (cat.user_visible AND EXISTS (
+        (cat.user_visible AND (cat.category='music' OR EXISTS (
           SELECT 1 FROM mio_provider_model_routes r WHERE r.provider_type=cat.provider_type
             AND r.raw_model_id=cat.raw_model_id AND r.enabled AND r.operation NOT LIKE 'audio.%'
-        )) OR cat.raw_model_id IN (SELECT raw_model_id FROM defaults) OR EXISTS (
+        ))) OR cat.raw_model_id IN (SELECT raw_model_id FROM defaults) OR EXISTS (
           SELECT 1 FROM mio_provider_model_preferences p
           WHERE p.provider_id=c.id AND p.raw_model_id=cat.raw_model_id
         ) OR EXISTS (

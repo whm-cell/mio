@@ -388,7 +388,7 @@ it('strips legacy Volcengine/OpenAI protocol defaults from system-seed templates
   });
 });
 
-it('keeps the ordinary fallback, rejects missing explicit default budgets and protects an existing default', async () => {
+it('keeps the ordinary chat budget for a personal default and requires an explicit platform budget', async () => {
   const id = 'explicit-chat-budget';
   const f = await providerSqlFixture([id]);
   const ordinary = { ...f.route(id), capabilityMetadata: { contextWindow: 16384 } };
@@ -410,6 +410,18 @@ it('keeps the ordinary fallback, rejects missing explicit default budgets and pr
     effective: false,
     unavailableReason: 'MODEL_MAX_OUTPUT_TOKENS_REQUIRED',
   });
+  const personal = await f.service.preference(f.actor, 1, selection.modelRef, {
+    usage: 'chat',
+    isDefault: true,
+  });
+  expect((await f.service.catalog(f.actor, 'chat')).defaults[0]).toMatchObject({
+    source: 'user',
+    effective: true,
+    unavailableReason: null,
+    personalFallback: null,
+  });
+  expect(await f.service.selectChat(f.actor)).toEqual(selection);
+  await f.service.preference(f.actor, personal.revision, null, { usage: 'chat', isDefault: false });
   const explicit = {
     ...ordinary,
     capabilityMetadata: { ...ordinary.capabilityMetadata, maxOutputTokens: 4096 },
@@ -761,28 +773,106 @@ it.each([
   },
 );
 
-it('preserves the discovered audio directories and keeps hidden music private after saving presets', async () => {
+it('uses the discovered TTS reference for a voice default and exposes the platform reference before discovery', async () => {
   const voice = 'discovered-voice';
-  const music = 'discovered-hidden-music';
-  const f = await providerSqlFixture([voice, music]);
+  const listOnly = 'voice-directory-only';
+  const f = await providerSqlFixture([voice, listOnly]);
+  await f.store.deleteRoutes(voice, cli, 'chat');
+  await f.store.deleteRoutes(listOnly, cli, 'chat');
   await f.store.importRoutes([
     makeAudioRouteFixture(voice),
     makeAudioRouteFixture(voice, 'audio.voices.list'),
+    makeAudioRouteFixture(listOnly, 'audio.voices.list'),
   ]);
-  await f.store.deleteRoutes(music, cli, 'chat');
-  await f.adminService.updateModel(f.principal, { rawModelId: music, category: 'music' });
-  const read = async () => ({
-    catalog: await f.service.catalog(f.actor),
-    voices: await f.service.listVoiceModels(f.actor),
-    synthesis: await f.service.listAudioModels(f.actor, 'tts'),
+  for (const rawModelId of [voice, listOnly])
+    await f.adminService.updateModel(f.principal, { rawModelId, userVisible: true });
+  const modelRef =
+    'onelink:model:' + f.models.find(({ raw_model_id }) => raw_model_id === voice)!.model_key;
+  const listRef =
+    'onelink:model:' + f.models.find(({ raw_model_id }) => raw_model_id === listOnly)!.model_key;
+  const before = await f.service.listVoiceModels(f.actor);
+  expect(before).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        modelRef,
+        modelId: voice,
+        voice: expect.objectContaining({ generationAvailable: true }),
+      }),
+      expect.objectContaining({
+        modelRef: listRef,
+        modelId: listOnly,
+        voice: expect.objectContaining({ generationAvailable: false }),
+      }),
+    ]),
+  );
+  const { platformDefaults } = await f.adminService.updatePlatformDefault(f.principal, {
+    usage: 'voice',
+    rawModelId: voice,
   });
-  const before = await read();
-  expect(before.voices).toMatchObject([{ modelId: voice, voice: { generationAvailable: true } }]);
-  expect(before.synthesis).toMatchObject([{ modelId: voice }]);
-  expect(before.catalog.items.map(({ modelId }) => modelId)).not.toContain(music);
-  await f.adminService.updatePlatformDefault(f.principal, { usage: 'voice', rawModelId: voice });
-  await f.adminService.updatePlatformDefault(f.principal, { usage: 'music', rawModelId: music });
-  expect(await read()).toEqual(before);
+  const platformModelRef = platformDefaults.find(({ usage }) => usage === 'voice')!.modelRef;
+  expect(platformModelRef).not.toBe(modelRef);
+  expect(await f.service.listVoiceModels(f.actor)).toEqual(before);
+  expect(await f.service.listAudioModels(f.actor, 'tts')).toMatchObject([
+    { modelId: voice, modelRef },
+  ]);
+  const catalog = await f.service.catalog(f.actor, 'voice');
+  expect(catalog.items).toContainEqual(expect.objectContaining({ modelId: voice, modelRef }));
+  expect(catalog.defaults.find(({ usage }) => usage === 'voice')).toEqual({
+    usage: 'voice',
+    modelRef,
+    source: 'platform',
+    effective: true,
+    unavailableReason: null,
+    platformModelRef: modelRef,
+    personalFallback: null,
+  });
+  await expect(
+    f.service.preference(f.actor, 1, listRef, {
+      usage: 'voice',
+      isDefault: true,
+    }),
+  ).rejects.toMatchObject({ status: 409, code: 'ADAPTER_PENDING' });
+
+  const other = { userId: randomUUID(), sessionId: 'no-audio-discovery' };
+  const provider = await f.service.save(other, 0, 'synthetic-sql-key');
+  expect((await f.service.catalog(other)).defaults.find(({ usage }) => usage === 'voice')).toEqual({
+    usage: 'voice',
+    modelRef: platformModelRef,
+    source: 'platform',
+    effective: false,
+    unavailableReason: 'MODEL_CATALOG_NOT_DISCOVERED',
+    platformModelRef,
+    personalFallback: null,
+  });
+  expect(await f.service.listAudioModels(other, 'tts')).toEqual([]);
+  await expect(
+    f.service.preference(other, provider.revision, platformModelRef, {
+      usage: 'voice',
+      isDefault: true,
+    }),
+  ).rejects.toMatchObject({ status: 409, code: 'MODEL_CATALOG_NOT_DISCOVERED' });
+
+  const expectUnavailableVoice = async (membership: string, unavailableReason: string) => {
+    const { defaults, items } = await f.service.catalog(f.actor, 'voice');
+    expect(items).toContainEqual(expect.objectContaining({ modelId: voice, modelRef, membership }));
+    expect(defaults.find(({ usage }) => usage === 'voice')).toMatchObject({
+      modelRef,
+      platformModelRef: modelRef,
+      source: 'platform',
+      effective: false,
+      unavailableReason,
+      personalFallback: null,
+    });
+    expect(await f.service.listAudioModels(f.actor, 'tts')).toEqual([]);
+  };
+  const refreshed = createProviderService(f.store, f.config, async () =>
+    Response.json({ data: [{ id: listOnly }] }),
+  );
+  expect(await refreshed.discover(f.actor)).toMatchObject({ status: 'connected' });
+  await expectUnavailableVoice('removed', 'MODEL_REMOVED');
+  const current = (await f.service.get(f.actor))!;
+  await f.service.save(f.actor, current.revision, 'rotated-synthetic-voice-key');
+  await expectUnavailableVoice('historical', 'MODEL_CATALOG_NOT_DISCOVERED');
 });
 
 it('cannot delete a default route created after a catalog lock miss', async () => {
@@ -811,7 +901,7 @@ it('cannot delete a default route created after a catalog lock miss', async () =
   expect(await f.service.selectChat(f.actor)).toMatchObject({ modelId: id });
 });
 
-it('retains an unavailable historical personal choice without substituting the platform reference', async () => {
+it('falls back from an unavailable historical personal choice without modifying it', async () => {
   const id = 'platform-for-legacy';
   const f = await providerSqlFixture([id]);
   await f.store.importRoutes([
@@ -827,19 +917,122 @@ it('retains an unavailable historical personal choice without substituting the p
      VALUES($1,'deleted-before-reference-backfill','chat',true,true,NULL)`,
     [f.providerId],
   );
-  expect((await f.service.catalog(f.actor)).defaults[0]).toEqual({
+  const read = async () => (await f.service.catalog(f.actor)).defaults[0];
+  const storedPreference = async () =>
+    (
+      await f.pool.query(
+        `SELECT p.*,c.revision FROM mio_provider_model_preferences p
+       JOIN mio_provider_configs c ON c.id=p.provider_id WHERE p.provider_id=$1`,
+        [f.providerId],
+      )
+    ).rows;
+  const before = await storedPreference();
+  expect(await read()).toEqual({
+    usage: 'chat',
+    modelRef: ref,
+    source: 'platform',
+    effective: true,
+    unavailableReason: null,
+    platformModelRef: ref,
+    personalFallback: { modelRef: null, unavailableReason: 'MODEL_HIDDEN' },
+  });
+  expect(await f.service.selectChat(f.actor)).toMatchObject({ modelRef: ref, modelId: id });
+  expect(await storedPreference()).toEqual(before);
+
+  const stopped = await f.service.preference(f.actor, 1, ref, { usage: 'chat', enabled: false });
+  const invalid = {
     usage: 'chat',
     modelRef: null,
     source: 'user',
     effective: false,
     unavailableReason: 'MODEL_HIDDEN',
     platformModelRef: ref,
+    personalFallback: null,
+  };
+  expect(await read()).toEqual(invalid);
+  await expect(f.service.selectChat(f.actor)).rejects.toMatchObject({
+    status: 409,
+    code: 'MODEL_DEFAULT_INVALID',
   });
+  const enabled = await f.service.preference(f.actor, stopped.revision, ref, {
+    usage: 'chat',
+    enabled: true,
+  });
+  await f.service.settings(f.actor, enabled.revision, { enabled: false });
+  expect(await read()).toEqual({ ...invalid, unavailableReason: 'PROVIDER_DISABLED' });
+  await f.pool.query(
+    "UPDATE mio_provider_configs SET enabled=true,credential_auth_state='rejected' WHERE id=$1",
+    [f.providerId],
+  );
+  expect(await read()).toEqual({ ...invalid, unavailableReason: 'PROVIDER_AUTH_REJECTED' });
+  await f.pool.query("UPDATE mio_provider_configs SET credential_auth_state='valid' WHERE id=$1", [
+    f.providerId,
+  ]);
+  await f.adminService.updatePlatformDefault(f.principal, { usage: 'chat', rawModelId: null });
+  expect(await read()).toEqual({ ...invalid, platformModelRef: null });
   await expect(f.service.selectChat(f.actor)).rejects.toMatchObject({
     status: 409,
     code: 'MODEL_DEFAULT_INVALID',
   });
 });
+
+it.each(['image', 'video'] as const)(
+  'falls back to a platform %s target when the personal one is disabled',
+  async (usage) => {
+    const [personal, platform] = ['defaults-personal-media', 'defaults-platform-media'] as const;
+    const f = await providerSqlFixture([personal, platform]);
+    const route =
+      usage === 'image'
+        ? findFixtureRoute('gpt-image-2', 'image.generate')
+        : legacyVideoRouteEntries(['video-kling-v3'])[0]!;
+    await f.store.importRoutes(
+      [personal, platform].map((rawModelId) => ({ ...route, rawModelId })),
+    );
+    const runtime = createProviderService(f.store, f.config, undefined, true);
+    const { platformDefaults } = await f.adminService.updatePlatformDefault(f.principal, {
+      usage,
+      rawModelId: platform,
+    });
+    const platformModelRef = platformDefaults.find((entry) => entry.usage === usage)!.modelRef!;
+    const catalog = await runtime.catalog(f.actor, usage);
+    const modelRef = catalog.items.find(({ modelId }) => modelId === personal)!.modelRef;
+    const read = async () =>
+      (await runtime.catalog(f.actor, usage)).defaults.find((entry) => entry.usage === usage);
+    const chosen = await runtime.preference(f.actor, 1, modelRef, { usage, isDefault: true });
+    expect(await read()).toMatchObject({
+      modelRef,
+      source: 'user',
+      effective: true,
+      personalFallback: null,
+    });
+    const disabled = await runtime.preference(f.actor, chosen.revision, modelRef, {
+      usage,
+      enabled: false,
+    });
+    expect(await read()).toEqual({
+      usage,
+      modelRef: platformModelRef,
+      source: 'platform',
+      effective: true,
+      unavailableReason: null,
+      platformModelRef,
+      personalFallback: { modelRef, unavailableReason: 'MODEL_DISABLED' },
+    });
+    await runtime.preference(f.actor, disabled.revision, platformModelRef, {
+      usage,
+      enabled: false,
+    });
+    expect(await read()).toEqual({
+      usage,
+      modelRef,
+      source: 'user',
+      effective: false,
+      unavailableReason: 'MODEL_DISABLED',
+      platformModelRef,
+      personalFallback: null,
+    });
+  },
+);
 
 it('reads account-specific defaults without an admin service or upstream discovery', async () => {
   const id = 'video-kling-v3';
@@ -866,6 +1059,11 @@ it('reads account-specific defaults without an admin service or upstream discove
   const notConfigured = { status: 404, code: 'PROVIDER_NOT_CONFIGURED' };
   const disabled = { status: 409, code: 'PROVIDER_DISABLED' };
   const rejected = { status: 409, code: 'PROVIDER_AUTH_REJECTED' };
+  const unconfiguredView = { source: null, personalFallback: null, effective: false };
+  expect(await read(b, 'chat')).toMatchObject({
+    ...unconfiguredView,
+    unavailableReason: 'PROVIDER_NOT_CONFIGURED',
+  });
   await expect(runtime.selectChat(b)).rejects.toMatchObject(notConfigured);
   await f.pool.query(
     "INSERT INTO mio_provider_platform_defaults(usage,raw_model_id) VALUES ('chat',$1),('video',$1)",
@@ -880,6 +1078,7 @@ it('reads account-specific defaults without an admin service or upstream discove
     source: 'platform',
     effective: false,
     unavailableReason: 'PROVIDER_NOT_CONFIGURED',
+    personalFallback: null,
   });
   await expect(runtime.selectChat(b)).rejects.toMatchObject(notConfigured);
   await expect(runtime.selectChat(b, ref)).rejects.toMatchObject(notConfigured);
@@ -926,8 +1125,16 @@ it('reads account-specific defaults without an admin service or upstream discove
   });
   await expect(runtime.selectChat(b)).rejects.toMatchObject(rejected);
   await f.pool.query("DELETE FROM mio_provider_platform_defaults WHERE usage='chat'");
+  expect(await read(b, 'chat')).toMatchObject({
+    ...unconfiguredView,
+    unavailableReason: 'PROVIDER_AUTH_REJECTED',
+  });
   await expect(runtime.selectChat(b)).rejects.toMatchObject(rejected);
   await runtime.settings(b, stopped.revision, { enabled: false });
+  expect(await read(b, 'chat')).toMatchObject({
+    ...unconfiguredView,
+    unavailableReason: 'PROVIDER_DISABLED',
+  });
   await expect(runtime.selectChat(b)).rejects.toMatchObject(disabled);
   await f.pool.query(
     "UPDATE mio_provider_configs SET enabled=true,credential_auth_state='valid' WHERE id=$1",

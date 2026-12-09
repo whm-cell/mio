@@ -97,6 +97,10 @@ export function createAudioHandler(
         const operation = url.searchParams.get('operation');
         if (url.searchParams.size !== 1 || (operation !== 'tts' && operation !== 'clone'))
           return fail(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
+        if (operation === 'tts')
+          return send(
+            jobs ? await jobs.ttsModelCatalog(actor) : { items: [], defaultModelRef: null },
+          );
         return send({ items: jobs ? await jobs.listModels(actor, operation) : [] });
       }
       if (create || clone || job || records || record) {

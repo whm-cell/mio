@@ -1448,7 +1448,7 @@ it('reports image route runtime availability consistently with default eligibili
   expect((await setDefault(null)).status).toBe(200);
 });
 
-it('serves live platform defaults, preserves invalid personal defaults and clears them by usage over HTTP', async () => {
+it('falls back to the live platform chat default and can clear an invalid personal default over HTTP', async () => {
   const models = '/api/v1/providers/onelink/models';
   const adminModels = '/api/v1/admin/models';
   const defaultsPath = adminModels + '/defaults';
@@ -1626,6 +1626,7 @@ it('serves live platform defaults, preserves invalid personal defaults and clear
     effective: true,
     unavailableReason: null,
     platformModelRef: refA,
+    personalFallback: null,
   };
   const initial = await read(one!);
   const refPersonal = initial.items.find(
@@ -1668,10 +1669,7 @@ it('serves live platform defaults, preserves invalid personal defaults and clear
   await providerStore.importRoutes([{ ...ready(personal), enabled: false }]);
   expect((await read(one!)).defaults[0]).toEqual({
     ...enabled,
-    modelRef: refPersonal,
-    source: 'user',
-    effective: false,
-    unavailableReason: 'ADAPTER_PENDING',
+    personalFallback: { modelRef: refPersonal, unavailableReason: 'ADAPTER_PENDING' },
   });
   await error(await set(personal), 409, 'MODEL_ROUTE_DISABLED');
   const clear = { modelRef: refPersonal, expectedRevision: 2, usage: 'chat', isDefault: false };
@@ -1697,35 +1695,21 @@ it('serves live platform defaults, preserves invalid personal defaults and clear
       )
     ).status,
   ).toBe(200);
-  expect((await read(one!)).defaults[0]).toEqual({
+  const hiddenFallback = {
     ...enabled,
-    modelRef: refPersonal,
-    source: 'user',
-    effective: false,
-    unavailableReason: 'MODEL_HIDDEN',
-  });
+    personalFallback: { modelRef: refPersonal, unavailableReason: 'MODEL_HIDDEN' },
+  };
+  expect((await read(one!)).defaults[0]).toEqual(hiddenFallback);
   expect(
     (await requestApi(adminModels, 'DELETE', { rawModelId: personal }, adminCookie)).status,
   ).toBe(200);
-  expect((await read(one!)).defaults[0]).toEqual({
-    ...enabled,
-    modelRef: refPersonal,
-    source: 'user',
-    effective: false,
-    unavailableReason: 'MODEL_HIDDEN',
-  });
+  expect((await read(one!)).defaults[0]).toEqual(hiddenFallback);
   const recreated = await requestApi(adminModels, 'POST', { rawModelId: personal }, adminCookie);
   expect(recreated.status, await recreated.clone().text()).toBe(201);
   const { model: replacement } = await recreated.json();
   expect(replacement).toMatchObject({ raw_model_id: personal, user_visible: false });
   expect(`onelink:model:${replacement.model_key}`).not.toBe(refPersonal);
-  expect((await read(one!)).defaults[0]).toEqual({
-    ...enabled,
-    modelRef: refPersonal,
-    source: 'user',
-    effective: false,
-    unavailableReason: 'MODEL_HIDDEN',
-  });
+  expect((await read(one!)).defaults[0]).toEqual(hiddenFallback);
   const removed = await edit(one!, clear);
   expect(removed.status, await removed.clone().text()).toBe(200);
   expect(await removed.json()).toMatchObject({ revision: 3 });
@@ -1748,6 +1732,7 @@ it('serves live platform defaults, preserves invalid personal defaults and clear
     effective: false,
     unavailableReason: 'MODEL_DEFAULT_NOT_SET',
     platformModelRef: null,
+    personalFallback: null,
   });
 });
 
@@ -1923,38 +1908,46 @@ it('matches TTS availability to eligibility and keeps a saved music preset priva
       },
     ],
   });
-  const ordinary = await requestApi(userModels, 'GET', undefined, userCookie);
-  expect(ordinary.status).toBe(200);
-  const before = await ordinary.json();
   expect((await set('voice', tts.rawModelId)).status).toBe(200);
-  expect((await set('music', music)).status).toBe(200);
-  const sameCatalog = await requestApi(userModels, 'GET', undefined, userCookie);
-  expect(sameCatalog.status).toBe(200);
-  expect(await sameCatalog.json()).toEqual(before);
+  const musicDefault = await set('music', music);
+  expect(musicDefault.status).toBe(200);
+  const { platformDefaults } = await musicDefault.json();
+  const privateRef = platformDefaults.find(
+    (item: { usage: string }) => item.usage === 'music',
+  ).modelRef;
+  expect(privateRef).toMatch(/^onelink:model:/);
+  upstreamModels.push({ id: music });
+  try {
+    const discovery = await requestApi('/api/v1/providers/onelink/test', 'POST', {}, userCookie);
+    expect(discovery.status).toBe(200);
+    expect(await discovery.json()).toMatchObject({
+      status: 'connected',
+      ids: expect.arrayContaining([music]),
+    });
+  } finally {
+    upstreamModels.pop();
+  }
   await expectError(requestApi(models, 'GET', undefined, userCookie), 401, 'ADMIN_UNAUTHORIZED');
-  const publicMusic = await requestApi(
-    `${userModels}?category=music`,
-    'GET',
-    undefined,
-    userCookie,
-  );
-  expect(await publicMusic.json()).toMatchObject({
-    items: [],
-    defaults: expect.arrayContaining([
-      expect.objectContaining({
-        usage: 'voice',
-        source: null,
-        modelRef: null,
-        platformModelRef: null,
-      }),
+  for (const url of [userModels, `${userModels}?category=music`]) {
+    const publicMusic = await requestApi(url, 'GET', undefined, userCookie);
+    expect(publicMusic.status).toBe(200);
+    const response = await publicMusic.json();
+    expect(JSON.stringify(response)).not.toContain(music);
+    expect(JSON.stringify(response)).not.toContain(privateRef);
+    expect(response.provider.discovery.ids).toEqual(upstreamModels.map(({ id }) => id));
+    if (url.includes('category=')) expect(response.items).toEqual([]);
+    expect(response.defaults).toContainEqual(
       expect.objectContaining({
         usage: 'music',
-        source: null,
+        source: 'platform',
+        effective: false,
+        unavailableReason: 'MODEL_HIDDEN',
         modelRef: null,
         platformModelRef: null,
+        personalFallback: null,
       }),
-    ]),
-  });
+    );
+  }
   await expectError(hide(tts.rawModelId), 409, 'PLATFORM_DEFAULT_IN_USE');
   await expectError(
     admin(routes, 'POST', { route: { ...tts, enabled: false } }),
@@ -1989,7 +1982,173 @@ it('matches TTS availability to eligibility and keeps a saved music preset priva
   expect((await remove(music)).status).toBe(200);
 });
 
-it('clears historical personal defaults over HTTP using a null or legacy reference', async () => {
+it('edits visible music presets without discovery or routes and falls back only to a selectable preset', async () => {
+  const models = '/api/v1/admin/models';
+  const userModels = '/api/v1/providers/onelink/models';
+  const personal = 'personal-music-preset';
+  const platform = 'platform-music-preset';
+  const imported = 'music-imported-preset';
+  const create = (rawModelId: string, userVisible: boolean) =>
+    requestApi(models, 'POST', { rawModelId, category: 'music', userVisible }, adminCookie);
+  const patchPolicy = (rawModelId: string, policy: Record<string, unknown>) =>
+    requestApi(models, 'PATCH', { rawModelId, ...policy }, adminCookie);
+  const own = await create(personal, true);
+  expect(own.status, await own.clone().text()).toBe(201);
+  const { model: personalModel } = (await own.json()) as {
+    model: { model_key: string; user_visible: boolean };
+  };
+  expect(personalModel.user_visible).toBe(true);
+  expect((await create(platform, false)).status).toBe(201);
+  const shown = await patchPolicy(platform, { userVisible: true });
+  expect(shown.status, await shown.clone().text()).toBe(200);
+  const { model: platformModel } = (await shown.json()) as {
+    model: { model_key: string; user_visible: boolean };
+  };
+  expect(platformModel.user_visible).toBe(true);
+  const modelRef = 'onelink:model:' + personalModel.model_key;
+  const platformModelRef = 'onelink:model:' + platformModel.model_key;
+  const rejectedCategoryChange = await patchPolicy(personal, { category: 'image' });
+  expect(rejectedCategoryChange.status).toBe(409);
+  expect(await rejectedCategoryChange.json()).toMatchObject({
+    error: { code: 'MODEL_ROUTE_REQUIRED' },
+  });
+  const importItems = (items: readonly Record<string, unknown>[]) =>
+    requestApi(models + '/import', 'POST', { items }, adminCookie);
+  const musicImport = { rawModelId: imported, userVisible: true };
+  const rejectedImport = await importItems([
+    musicImport,
+    { rawModelId: 'chat-without-route', category: 'chat', userVisible: true },
+  ]);
+  expect(rejectedImport.status).toBe(409);
+  expect(await rejectedImport.json()).toMatchObject({ error: { code: 'MODEL_ROUTE_REQUIRED' } });
+  const importedMusic = await importItems([musicImport]);
+  expect(importedMusic.status, await importedMusic.clone().text()).toBe(200);
+  expect(await importedMusic.json()).toEqual({ imported: 1, updated: 0, skipped: 0 });
+  expect(
+    (
+      await pool.query(
+        'SELECT raw_model_id FROM mio_provider_model_routes WHERE raw_model_id=ANY($1)',
+        [[personal, platform, imported]],
+      )
+    ).rows,
+  ).toEqual([]);
+  const unfiltered = await requestApi(userModels, 'GET', undefined, userCookie);
+  expect(unfiltered.status).toBe(200);
+  expect((await unfiltered.json()).items).toContainEqual(
+    expect.objectContaining({ modelId: imported, category: 'music' }),
+  );
+  const set = (rawModelId: string | null) =>
+    requestApi(models + '/defaults', 'PUT', { usage: 'music', rawModelId }, adminCookie);
+  expect((await set(platform)).status).toBe(200);
+  const read = async () => {
+    const response = await requestApi(userModels + '?category=music', 'GET', undefined, userCookie);
+    expect(response.status).toBe(200);
+    const catalog = await response.json();
+    return {
+      ...catalog,
+      preset: catalog.defaults.find((item: { usage: string }) => item.usage === 'music'),
+    };
+  };
+  const initial = await read();
+  const eligibleMusic = {
+    enabled: true,
+    selectable: true,
+    runnable: false,
+    unavailableReason: 'ADAPTER_PENDING',
+  };
+  expect(initial.items).toEqual(
+    expect.arrayContaining(
+      [
+        [personal, modelRef],
+        [platform, platformModelRef],
+      ].map(([modelId, ref]) =>
+        expect.objectContaining({
+          modelId,
+          modelRef: ref,
+          category: 'music',
+          discovered: false,
+          music: eligibleMusic,
+        }),
+      ),
+    ),
+  );
+  const pending = {
+    usage: 'music',
+    modelRef: platformModelRef,
+    source: 'platform',
+    effective: false,
+    unavailableReason: 'ADAPTER_PENDING',
+    platformModelRef,
+    personalFallback: null,
+  };
+  expect(initial.preset).toEqual(pending);
+  let revision = initial.provider.revision;
+  const edit = async (ref: string | null, patch: Record<string, unknown>) => {
+    const response = await requestApi(
+      userModels,
+      'PATCH',
+      {
+        modelRef: ref,
+        expectedRevision: revision,
+        usage: 'music',
+        ...patch,
+      },
+      userCookie,
+    );
+    expect(response.status, await response.clone().text()).toBe(200);
+    expect(await response.json()).toMatchObject({ revision: ++revision });
+  };
+  const display = { name: '自选配乐', description: '个人音乐预设' };
+  await edit(modelRef, { ...display, isDefault: true });
+  const saved = await read();
+  expect(saved.items).toContainEqual(
+    expect.objectContaining({
+      modelRef,
+      ...display,
+      music: eligibleMusic,
+      preferences: [{ usage: 'music', enabled: true, isDefault: true, effectiveDefault: false }],
+    }),
+  );
+  expect(saved.preset).toEqual({ ...pending, modelRef, source: 'user' });
+  await edit(modelRef, { enabled: false });
+  const unavailablePersonal = { modelRef, unavailableReason: 'MODEL_DISABLED' };
+  const fallback = await read();
+  expect(fallback.preset).toEqual({ ...pending, personalFallback: unavailablePersonal });
+  expect(fallback.items).toContainEqual(
+    expect.objectContaining({
+      modelRef,
+      music: {
+        ...eligibleMusic,
+        enabled: false,
+        selectable: false,
+        unavailableReason: 'MODEL_DISABLED',
+      },
+    }),
+  );
+
+  await edit(platformModelRef, { enabled: false });
+  const invalidPersonal = { ...pending, ...unavailablePersonal, source: 'user' };
+  expect((await read()).preset).toEqual(invalidPersonal);
+  await edit(platformModelRef, { enabled: true });
+  expect((await read()).preset).toEqual({ ...pending, personalFallback: unavailablePersonal });
+
+  const hidden = await patchPolicy(platform, { userVisible: false });
+  expect(hidden.status).toBe(200);
+  const unreadable = await read();
+  expect(unreadable.preset).toEqual({ ...invalidPersonal, platformModelRef: null });
+  expect(JSON.stringify(unreadable)).not.toContain(platform);
+  expect(JSON.stringify(unreadable)).not.toContain(platformModelRef);
+  await edit(null, { isDefault: false });
+  expect((await read()).preset).toEqual({
+    ...pending,
+    modelRef: null,
+    platformModelRef: null,
+    unavailableReason: 'MODEL_HIDDEN',
+  });
+  expect((await set(null)).status).toBe(200);
+});
+
+it('clears historical personal defaults over HTTP for every usage with null and empty references', async () => {
   const signup = await requestApi('/api/auth/sign-up/email', 'POST', {
     email: 'historical-default@example.test',
     password: 'synthetic-test-password-5384',
@@ -2006,16 +2165,18 @@ it('clears historical personal defaults over HTTP using a null or legacy referen
   expect(saved.status).toBe(200);
   const provider = (await saved.json()) as { id: string; revision: number };
   const path = '/api/v1/providers/onelink/models';
-  const readDefault = async () =>
-    (await (await requestApi(path, 'GET', undefined, cookie)).json()).defaults[0];
+  const readDefault = async (usage = 'chat') =>
+    (await (await requestApi(path, 'GET', undefined, cookie)).json()).defaults.find(
+      (item: { usage: string }) => item.usage === usage,
+    );
   const edit = (body: Record<string, unknown>) => requestApi(path, 'PATCH', body, cookie);
   const legacyRef = 'onelink:chat:historical-missing';
-  const seed = (modelRef: string | null) =>
+  const seed = (modelRef: string | null, usage = 'chat') =>
     pool.query(
       `INSERT INTO mio_provider_model_preferences(provider_id,raw_model_id,usage,enabled,is_default,model_ref)
-       VALUES($1,'historical-missing','chat',true,true,$2)
+       VALUES($1,'historical-missing',$3,true,true,$2)
        ON CONFLICT(provider_id,raw_model_id,usage) DO UPDATE SET is_default=true,model_ref=EXCLUDED.model_ref`,
-      [provider.id, modelRef],
+      [provider.id, modelRef, usage],
     );
   await seed(null);
   const historical = await readDefault();
@@ -2033,7 +2194,6 @@ it('clears historical personal defaults over HTTP using a null or legacy referen
     [{ ...clear, isDefault: true }, 400, 'BODY_INVALID'],
     [{ ...clear, modelRef: undefined }, 400, 'BODY_INVALID'],
     [{ ...clear, usage: undefined }, 400, 'MODEL_USAGE_REQUIRED'],
-    [{ ...clear, usage: 'voice' }, 400, 'BODY_INVALID'],
     [{ ...clear, usage: 'unknown' }, 400, 'BODY_INVALID'],
     [{ ...clear, expectedRevision: provider.revision - 1 }, 409, 'PROVIDER_REVISION_CONFLICT'],
   ] as const) {
@@ -2042,11 +2202,25 @@ it('clears historical personal defaults over HTTP using a null or legacy referen
     expect(await response.json()).toMatchObject({ error: { code } });
   }
   expect(await readDefault()).toEqual(historical);
-  const cleared = await edit(clear);
-  expect(cleared.status).toBe(200);
-  const { revision } = (await cleared.json()) as { revision: number };
-  expect(revision).toBe(provider.revision + 1);
-  expect(await readDefault()).toMatchObject({ source: null, modelRef: null });
+  let revision = provider.revision;
+  for (const usage of ['chat', 'image', 'video', 'voice', 'music']) {
+    for (const modelRef of [null, '']) {
+      await seed(null, usage);
+      expect(await readDefault(usage)).toMatchObject({
+        source: 'user',
+        modelRef: null,
+        effective: false,
+      });
+      const cleared = await edit({ modelRef, usage, isDefault: false, expectedRevision: revision });
+      expect(cleared.status, await cleared.clone().text()).toBe(200);
+      expect(await cleared.json()).toMatchObject({ revision: ++revision });
+      expect(await readDefault(usage)).toMatchObject({
+        source: null,
+        modelRef: null,
+        personalFallback: null,
+      });
+    }
+  }
 
   await seed(legacyRef);
   expect(await readDefault()).toMatchObject({

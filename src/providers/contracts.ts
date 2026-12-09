@@ -17,9 +17,6 @@ export interface ProviderPrincipal {
 }
 export const categories = ['chat', 'image', 'video', 'voice', 'music'] as const;
 export type Category = (typeof categories)[number];
-/** Usages that currently consume defaults in the user catalog and runtime. */
-export const modelDefaultUsages = ['chat', 'image', 'video'] as const;
-export type ModelDefaultUsage = (typeof modelDefaultUsages)[number];
 export type RoutedPlatformDefaultUsage = Exclude<Category, 'music'>;
 export const platformDefaultOperations = {
   chat: 'chat',
@@ -28,10 +25,6 @@ export const platformDefaultOperations = {
   voice: 'audio.tts',
   music: null,
 } as const satisfies Record<Category, ProviderOperation | null>;
-
-export function isModelDefaultUsage(value: unknown): value is ModelDefaultUsage {
-  return modelDefaultUsages.some((usage) => usage === value);
-}
 
 export const providerOperations = [
   'chat',
@@ -135,7 +128,7 @@ export interface ModelPreference {
 }
 
 export interface PlatformDefaultTarget {
-  usage: ModelDefaultUsage;
+  usage: Category;
   raw_model_id: string;
 }
 
@@ -146,6 +139,7 @@ export interface ModelDefaultView {
   effective: boolean;
   unavailableReason: string | null;
   platformModelRef: string | null;
+  personalFallback: { modelRef: string | null; unavailableReason: string } | null;
 }
 
 export type ProviderReadinessFailure =

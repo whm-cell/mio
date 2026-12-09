@@ -2276,6 +2276,87 @@ it.each([
   },
 );
 
+it('returns the effective TTS default from the same model list and keeps clone and directory response shapes', async () => {
+  const f = await fixture();
+  const { call } = await workbenchHttp(f);
+  const read = async (query = '?operation=tts') => {
+    const response = await call('/models' + query);
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  const readTtsDefault = async (expectedRef: string) => {
+    const result = await read();
+    expect(result.defaultModelRef).toBe(expectedRef);
+    expect(result.items).toContainEqual(expect.objectContaining({ modelRef: expectedRef }));
+  };
+  const readVoiceDefault = async () =>
+    (await f.providers.catalog(f.actor, 'voice')).defaults.find(({ usage }) => usage === 'voice');
+  const clone = await read('?operation=clone');
+  const directory = await read('');
+  expect(clone).toEqual({ items: [expect.objectContaining({ modelRef: f.modelRef })] });
+  expect(directory).toEqual({ items: [expect.objectContaining({ modelRef: f.modelRef })] });
+  expect(await read()).toMatchObject({
+    defaultModelRef: null,
+    items: expect.arrayContaining([
+      expect.objectContaining({ modelRef: f.modelRef }),
+      expect.objectContaining({ modelRef: f.otherModelRef }),
+    ]),
+  });
+  await pool.query(
+    "INSERT INTO mio_provider_platform_defaults(usage,raw_model_id) VALUES('voice',$1)",
+    [f.modelId],
+  );
+  try {
+    await readTtsDefault(f.modelRef);
+    expect(await readVoiceDefault()).toMatchObject({
+      modelRef: f.modelRef,
+      platformModelRef: f.modelRef,
+      source: 'platform',
+      effective: true,
+    });
+    const account = await f.providers.get(f.actor);
+    const saved = await f.providers.preference(f.actor, account!.revision, f.otherModelRef, {
+      usage: 'voice',
+      isDefault: true,
+    });
+    await readTtsDefault(f.otherModelRef);
+    expect(await read('?operation=clone')).toEqual(clone);
+    expect(await read('')).toEqual(directory);
+
+    const disabled = await f.providers.preference(f.actor, saved.revision, f.otherModelRef, {
+      usage: 'voice',
+      enabled: false,
+    });
+    await readTtsDefault(f.modelRef);
+    expect(await readVoiceDefault()).toMatchObject({
+      modelRef: f.modelRef,
+      platformModelRef: f.modelRef,
+      source: 'platform',
+      effective: true,
+      personalFallback: { modelRef: f.otherModelRef, unavailableReason: 'MODEL_DISABLED' },
+    });
+    await f.providers.preference(f.actor, disabled.revision, f.modelRef, {
+      usage: 'voice',
+      enabled: false,
+    });
+    expect(await read()).toEqual({ items: [], defaultModelRef: null });
+    expect(await readVoiceDefault()).toMatchObject({
+      modelRef: f.otherModelRef,
+      source: 'user',
+      effective: false,
+      unavailableReason: 'MODEL_DISABLED',
+      personalFallback: null,
+    });
+    expect(await f.providers.listAudioModels(f.actor, 'tts')).toEqual([]);
+    expect(f.submit).not.toHaveBeenCalled();
+  } finally {
+    await pool.query(
+      "DELETE FROM mio_provider_platform_defaults WHERE usage='voice' AND raw_model_id=$1",
+      [f.modelId],
+    );
+  }
+});
+
 it('rejects unsupported text markers and effect combinations without altering ordinary text', async () => {
   const f = await fixture('speech-2.8-turbo');
   const { call } = await workbenchHttp(f);

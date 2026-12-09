@@ -20,6 +20,8 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 
 成功：200 {items}。目录查询的 items 为 {modelRef,modelId,name,voice}，只返回当前目录中已实现并启用 audio.voices.list 的模型。voice 包含适配来源、版本、验证状态和当前 generationAvailable。operation 查询的 items 为 {modelRef,modelId,name,parameters,verification}，只返回本人发现、当前启用、已实现且已装配依赖的执行模型。verification 表示实际验证状态，parameters 提供 speed、volume、pitch 的 min/max/default，formats/defaultFormat，textMaxCodePoints/textMaxBytes 和 sampleMaxBytes/sampleMinSeconds/sampleMaxSeconds。无有效模型返回空数组。TTS 能力还声明 `voiceModify`、`emotions` 与 `textMarkers`。当前已启用、已装配的 `speech-2.8-turbo` 路由支持本轮核对的效果和语气。音效限 MP3，`pitch`、`intensity`、`timbre` 为 -100 至 100 的整数，`soundEffects` 可选 `lofi_telephone`。整段情绪可选 `happy`，文字标记支持停顿和 `(laughs)`。其他路由的 `voiceModify` 为 null，情绪和语气词集合为空，停顿关闭。分段情绪关闭。
 
+只有 `operation=tts` 的响应还包含 `defaultModelRef: string | null`。它使用同一次本地读取计算[当前有效语音默认](providers.md#get-apiv1providersonelinkmodels)和执行模型列表。默认项有效且对应的本人发现引用出现在 `items` 时返回该引用，其余情况为 null。缺少任务执行依赖时返回 `{items:[],defaultModelRef:null}`。
+
 错误：共同错误。配置/存储不可用 503。不因没有可用项制造模型成员，缺少任务执行依赖时 operation 查询返回空数组，任务入口返回 503 AUDIO_UNAVAILABLE。
 
 副作用：只读本地，不联网，不解密 Key，不调用供应商，不设置验证成功。

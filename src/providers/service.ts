@@ -13,6 +13,7 @@ import type {
   ChatSelection,
   ChatRuntimeSnapshot,
   ImageAdmissionSnapshot,
+  SceneImageAdmissionSnapshot,
   RouteRevisionActor,
   VerificationSnapshot,
   AccountCredentialSnapshot,
@@ -37,21 +38,52 @@ import {
   resolveEffectiveVideo,
   resolveModelDefault,
   runnableImageModelCandidates,
+  scenePreflightError,
   modelReference,
   modelReferenceKey,
   legacyReference,
 } from './catalog.ts';
-import { resolveChatRoute, validateRouteImportPayload } from './onelink/router.ts';
-import type { ValidatedModelRoute } from './onelink/router.ts';
+import {
+  resolveChatRoute,
+  resolveImageRoute,
+  validateRouteImportPayload,
+} from './onelink/router.ts';
+import type { ResolvedImageRoute, ValidatedModelRoute } from './onelink/router.ts';
 import { videoCapabilityModes } from './onelink/video-route.ts';
-import { findDynamicSceneDefinition, sceneOperationDeclarationError } from './scene-routing.ts';
-import type { ResolvedSceneCandidate, SceneRouteResolution } from './scene-routing.ts';
+import { findDynamicSceneDefinition, readySceneBindingModels } from './scene-routing.ts';
+import type { SceneRouteResolution } from './scene-routing.ts';
+import type { ProviderSceneAccountRow } from './state.ts';
 import { discoverModels, DiscoveryError } from '../integrations/onelink/models.ts';
 import type { ModelTransport, DiscoveredModel } from '../integrations/onelink/models.ts';
 
 function capabilityVersion(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('base64url');
 }
+
+function imageAccountSnapshot(row: ProviderSceneAccountRow) {
+  return {
+    ...serializeCredentialSnapshot(row),
+    defaultImageWatermark: row.default_image_watermark,
+    providerRevision: row.revision,
+    catalogVersion: row.catalog_version,
+  };
+}
+
+function imageModelSnapshot(modelId: string, modelKey: string, adaptation: ResolvedImageRoute) {
+  return {
+    modelId,
+    modelKey,
+    vendor: adaptation.vendor,
+    profile: adaptation.profile,
+    route: adaptation.route,
+    capabilityMetadata: adaptation.capabilityMetadata,
+    adaptationVersion: adaptation.declarationVersion,
+  };
+}
+
+type SceneState =
+  | (Extract<SceneRouteResolution, { ok: true }> & { provider: ProviderSceneAccountRow })
+  | Extract<SceneRouteResolution, { ok: false }>;
 
 /** Discovery is explicit; reads and model admission never issue a supplier request. */
 export function createProviderService(
@@ -243,6 +275,42 @@ export function createProviderService(
     if (routeError) throw new ProviderError(HTTP_STATUS.CONFLICT, routeError);
     return { row, model, adaptation: adaptation! };
   };
+  const sceneState = async (
+    actor: Pick<ProviderPrincipal, 'userId'>,
+    sceneKey: string,
+    requiredOperation?: ProviderOperation,
+  ): Promise<SceneState> => {
+    assertOpen();
+    const scene = findDynamicSceneDefinition(sceneKey);
+    if (
+      !scene ||
+      (requiredOperation !== undefined && scene.requiredOperation !== requiredOperation)
+    )
+      return { ok: false, code: 'SCENE_NOT_FOUND' };
+    const state = await store.readSceneBindingState(
+      actor.userId,
+      sceneKey,
+      scene.requiredOperation,
+    );
+    assertOpen();
+    const provider = state.id === null ? null : state;
+    const binding = state.scene_bindings[0];
+    const preflightError = scenePreflightError(provider, binding);
+    if (preflightError) return { ok: false, code: preflightError };
+    const candidates = Array.from(
+      readySceneBindingModels(binding!, scene, videoRuntime),
+      ({ model, route }) => ({
+        rawModelId: model.raw_model_id,
+        modelKey: model.model_key,
+        modelRef: modelReference(model.model_key),
+        priority: model.priority,
+        isFallback: model.priority > 0,
+        route,
+      }),
+    );
+    if (candidates.length === 0) return { ok: false, code: 'SCENE_MODEL_UNAVAILABLE' };
+    return { ok: true, provider: provider!, scene, revision: binding!.revision, candidates };
+  };
   const importRouteEntries = (
     entries: readonly ValidatedModelRoute[],
     actor?: RouteRevisionActor,
@@ -288,17 +356,34 @@ export function createProviderService(
     ): Promise<ImageAdmissionSnapshot> {
       const { row, model, adaptation } = await imageState(actor, modelRef);
       return {
-        ...serializeCredentialSnapshot(row),
-        modelId: model.raw_model_id,
-        modelKey: model.model_key,
-        vendor: adaptation.vendor,
-        profile: adaptation.profile,
-        route: adaptation.route,
-        defaultImageWatermark: row.default_image_watermark,
-        capabilityMetadata: adaptation.capabilityMetadata,
-        providerRevision: row.revision,
-        catalogVersion: row.catalog_version,
-        adaptationVersion: adaptation.declarationVersion,
+        ...imageAccountSnapshot(row),
+        ...imageModelSnapshot(model.raw_model_id, model.model_key, adaptation),
+      };
+    },
+    async snapshotSceneImage(
+      actor: Pick<ProviderPrincipal, 'userId'>,
+      sceneKey: string,
+    ): Promise<SceneImageAdmissionSnapshot> {
+      const state = await sceneState(actor, sceneKey, 'image.generate');
+      if (!state.ok)
+        throw new ProviderError(
+          state.code === 'PROVIDER_NOT_CONFIGURED' || state.code === 'SCENE_NOT_FOUND'
+            ? HTTP_STATUS.NOT_FOUND
+            : HTTP_STATUS.CONFLICT,
+          state.code,
+        );
+      return {
+        ...imageAccountSnapshot(state.provider),
+        sceneKey: state.scene.sceneKey,
+        bindingRevision: state.revision,
+        candidates: state.candidates.map(
+          ({ rawModelId, modelKey, modelRef, priority, isFallback, route }) => ({
+            ...imageModelSnapshot(rawModelId, modelKey, resolveImageRoute(route)!),
+            modelRef,
+            priority,
+            isFallback,
+          }),
+        ),
       };
     },
     openImageSnapshot(ownerId: string, snapshot: ImageAdmissionSnapshot): string {
@@ -533,42 +618,10 @@ export function createProviderService(
       actor: Pick<ProviderPrincipal, 'userId'>,
       sceneKey: string,
     ): Promise<SceneRouteResolution> {
-      assertOpen();
-      const scene = findDynamicSceneDefinition(sceneKey);
-      if (!scene) return { ok: false, code: 'SCENE_NOT_FOUND' };
-      const state = await store.readSceneBindingState(
-        actor.userId,
-        scene.sceneKey,
-        scene.requiredOperation,
-      );
-      assertOpen();
-      const readinessError = providerReadinessError(state.provider);
-      if (readinessError) {
-        return {
-          ok: false,
-          code: readinessError as
-            'PROVIDER_NOT_CONFIGURED' | 'PROVIDER_DISABLED' | 'PROVIDER_AUTH_REJECTED',
-        };
-      }
-      if (!state.binding?.enabled) return { ok: false, code: 'SCENE_NOT_ENABLED' };
-      const ready: ResolvedSceneCandidate[] = [];
-      for (const item of state.candidates) {
-        if (!item.route) continue;
-        if (
-          sceneOperationDeclarationError(item.route, scene.requiredOperation, videoRuntime) !== null
-        )
-          continue;
-        ready.push({
-          rawModelId: item.rawModelId,
-          modelKey: item.modelKey,
-          modelRef: modelReference(item.modelKey),
-          priority: item.priority,
-          isFallback: item.priority > 0,
-          route: item.route,
-        });
-      }
-      if (!ready.length) return { ok: false, code: 'SCENE_MODEL_UNAVAILABLE' };
-      return { ok: true, scene, revision: state.binding.revision, candidates: ready };
+      const state = await sceneState(actor, sceneKey);
+      if (!state.ok) return state;
+      const { ok, scene, revision, candidates } = state;
+      return { ok, scene, revision, candidates };
     },
     async discover(actor: ProviderPrincipal) {
       assertOpen();

@@ -23,8 +23,18 @@ import type { ProviderConfig } from './config.ts';
 import type { DiscoveredModel } from '../integrations/onelink/models.ts';
 import { encryptCredential } from './credentials.ts';
 import { checkProviderSchema } from './schema.ts';
-import { providerModelStateSQL, providerStateSQL, providerView } from './state.ts';
-import type { ProviderCatalogState, ProviderRow, ProviderState } from './state.ts';
+import {
+  providerModelStateSQL,
+  providerSceneStateSQL,
+  providerStateSQL,
+  providerView,
+} from './state.ts';
+import type {
+  ProviderCatalogState,
+  ProviderRow,
+  ProviderSceneState,
+  ProviderState,
+} from './state.ts';
 import {
   findModel,
   legacyReference,
@@ -169,9 +179,9 @@ export class ProviderStore {
     return row ? providerView(row) : null;
   }
   /** One MVCC statement; a platform catalog also exists for owners without a provider. */
-  async catalogState(owner: string, includeVerifications = true): Promise<ProviderCatalogState> {
+  async catalogState(owner: string, includeCatalogDetails = true): Promise<ProviderCatalogState> {
     return (
-      await this.pool.query<ProviderCatalogState>(providerStateSQL(includeVerifications), [owner])
+      await this.pool.query<ProviderCatalogState>(providerStateSQL(includeCatalogDetails), [owner])
     ).rows[0]!;
   }
   async state(owner: string, includeVerifications = true): Promise<ProviderState | null> {
@@ -542,7 +552,7 @@ export class ProviderStore {
             if (
               scene &&
               scene.requiredOperation === route.operation &&
-              sceneOperationDeclarationError(route, scene.requiredOperation) !== null
+              sceneOperationDeclarationError(route, scene) !== null
             ) {
               throw new ProviderError(HTTP_STATUS.CONFLICT, 'SCENE_BINDING_IN_USE');
             }
@@ -835,76 +845,14 @@ export class ProviderStore {
     ownerId: string,
     sceneKey: string,
     requiredOperation: ProviderOperation,
-  ): Promise<{
-    provider: Pick<
-      ProviderRow,
-      'id' | 'enabled' | 'credential_auth_state' | 'credential_version' | 'catalog_version'
-    > | null;
-    binding: { enabled: boolean; revision: number } | null;
-    candidates: readonly {
-      priority: number;
-      rawModelId: string;
-      modelKey: string;
-      route: PlatformRouteRecord | null;
-    }[];
-  }> {
-    const [providerRes, bindingRes] = await Promise.all([
-      this.pool.query<
-        Pick<
-          ProviderRow,
-          'id' | 'enabled' | 'credential_auth_state' | 'credential_version' | 'catalog_version'
-        >
-      >(
-        `SELECT id, enabled, credential_auth_state, credential_version, catalog_version
-         FROM mio_provider_configs
-         WHERE owner_id = $1 AND provider_type = 'onelink'
-         LIMIT 1`,
-        [ownerId],
-      ),
-      this.pool.query<{
-        binding_enabled: boolean;
-        binding_revision: number;
-        priority: number | null;
-        raw_model_id: string | null;
-        model_key: string | null;
-        route_json: PlatformRouteRecord | null;
-      }>(
-        `SELECT b.enabled AS binding_enabled,
-                b.revision AS binding_revision,
-                m.priority,
-                m.raw_model_id,
-                c.model_key,
-                CASE WHEN r.raw_model_id IS NOT NULL THEN to_jsonb(r) ELSE NULL END AS route_json
-         FROM mio_provider_scene_bindings b
-         LEFT JOIN mio_provider_scene_binding_models m
-           ON m.scene_key = b.scene_key AND m.provider_type = b.provider_type
-         LEFT JOIN mio_provider_catalog_models c
-           ON c.provider_type = m.provider_type AND c.raw_model_id = m.raw_model_id COLLATE "C"
-         LEFT JOIN mio_provider_model_routes r
-           ON r.provider_type = m.provider_type AND r.raw_model_id = m.raw_model_id COLLATE "C"
-          AND r.operation = $2
-         WHERE b.scene_key = $1 AND b.provider_type = 'onelink'
-         ORDER BY m.priority ASC NULLS LAST`,
-        [sceneKey, requiredOperation],
-      ),
-    ]);
-    const first = bindingRes.rows[0];
-    return {
-      provider: providerRes.rows[0] ?? null,
-      binding: first ? { enabled: first.binding_enabled, revision: first.binding_revision } : null,
-      candidates: bindingRes.rows.flatMap((row) =>
-        row.priority !== null && row.raw_model_id !== null && row.model_key !== null
-          ? [
-              {
-                priority: row.priority,
-                rawModelId: row.raw_model_id,
-                modelKey: row.model_key,
-                route: row.route_json,
-              },
-            ]
-          : [],
-      ),
-    };
+  ): Promise<ProviderSceneState> {
+    return (
+      await this.pool.query<ProviderSceneState>(providerSceneStateSQL, [
+        ownerId,
+        sceneKey,
+        requiredOperation,
+      ])
+    ).rows[0]!;
   }
   close(): Promise<void> {
     return (this.closing ??= this.pool.end());

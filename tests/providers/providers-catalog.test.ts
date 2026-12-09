@@ -86,16 +86,19 @@ it('retains the original 92-entry snapshot only as a migration/test reference', 
   expect(
     Object.values(legacyCapabilityProfileById).every((key) => legacyCapabilityProfiles[key]),
   ).toBe(true);
-  expect(
-    catalogView({
-      id: null,
-      models: [],
-      preferences: [],
-      routes: [],
-      catalog_models: [],
-      platform_defaults: [],
-    }).items,
-  ).toEqual([]);
+  const emptyCatalog = catalogView({
+    id: null,
+    models: [],
+    preferences: [],
+    routes: [],
+    catalog_models: [],
+    platform_defaults: [],
+  });
+  expect(emptyCatalog.items).toEqual([]);
+  expect(emptyCatalog.scenes).toEqual({
+    'image.smart_upscale': { available: false, reason: 'PROVIDER_NOT_CONFIGURED' },
+    'image.inpaint': { available: false, reason: 'PROVIDER_NOT_CONFIGURED' },
+  });
 });
 
 it('parses old references without changing case, punctuation or route suffixes', () => {
@@ -619,6 +622,34 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
     ],
   } satisfies ProviderCatalogState;
   const completeView = catalogView(completeState);
+  expect(completeView.scenes).toEqual({
+    'image.smart_upscale': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'image.inpaint': { available: false, reason: 'SCENE_NOT_ENABLED' },
+  });
+  const binding = {
+    enabled: true,
+    revision: 1,
+    models: [
+      {
+        raw_model_id: 'image-kling-v3',
+        model_key: modelKey,
+        priority: 0,
+        routes: completeState.routes,
+      },
+    ],
+  };
+  expect(
+    catalogView({
+      ...completeState,
+      scene_bindings: [
+        { ...binding, scene_key: 'image.smart_upscale' },
+        { ...binding, scene_key: 'image.inpaint' },
+      ],
+    }).scenes,
+  ).toEqual({
+    'image.smart_upscale': { available: true },
+    'image.inpaint': { available: false, reason: 'SCENE_MODEL_UNAVAILABLE' },
+  });
   const klingRouteConfig = findFixtureImageRouteConfig('image-kling-v3');
   const expectedKlingParams = deriveImageParameterView(klingRouteConfig);
   expect(completeView.items[0]).toMatchObject({

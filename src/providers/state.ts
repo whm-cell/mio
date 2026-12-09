@@ -1,5 +1,6 @@
 import { modelDefaultUsages } from './contracts.ts';
 import type { CredentialEnvelope } from './credentials.ts';
+import type { SceneBindingRecord } from './scene-routing.ts';
 import type {
   Discovery,
   ProviderView,
@@ -43,20 +44,70 @@ interface ProviderModelData {
 export type ProviderState = ProviderRow & ProviderModelData;
 export type ProviderCatalogState = (ProviderState | ({ id: null } & ProviderModelData)) & {
   platform_defaults: PlatformDefaultTarget[];
+  scene_bindings?: readonly SceneBindingRecord[];
 };
 
-export const providerStateSQL = (includeVerifications = true) => `SELECT c.*,
+export type ProviderSceneAccountRow = CredentialEnvelope &
+  Pick<
+    ProviderRow,
+    | 'id'
+    | 'enabled'
+    | 'credential_auth_state'
+    | 'credential_version'
+    | 'default_image_watermark'
+    | 'revision'
+    | 'catalog_version'
+  >;
+
+export type ProviderSceneState = (ProviderSceneAccountRow | { id: null }) & {
+  scene_bindings: readonly SceneBindingRecord[];
+};
+
+const providerOwnerSQL = `FROM (VALUES ('onelink'::text)) platform(provider_type)
+  LEFT JOIN mio_provider_configs c ON c.owner_id=$1 AND c.provider_type=platform.provider_type`;
+
+function sceneBindingsSQL(targetScene = false) {
+  return `COALESCE((
+    SELECT jsonb_agg(jsonb_build_object(
+      'scene_key', b.scene_key, 'enabled', b.enabled, 'revision', b.revision,
+      'models', COALESCE((
+        SELECT jsonb_agg(jsonb_build_object(
+          'priority', m.priority, 'raw_model_id', m.raw_model_id, 'model_key', cat.model_key,
+          'routes', COALESCE((
+            SELECT jsonb_agg(r)
+            FROM mio_provider_model_routes r
+            WHERE r.provider_type=m.provider_type AND r.raw_model_id=m.raw_model_id${targetScene ? ' AND r.operation=$3' : ''}
+          ),'[]')
+        ) ORDER BY m.priority)
+        FROM mio_provider_scene_binding_models m
+        JOIN mio_provider_catalog_models cat USING (provider_type, raw_model_id)
+        WHERE m.scene_key=b.scene_key AND m.provider_type=b.provider_type
+      ),'[]')
+    ) ORDER BY b.scene_key COLLATE "C")
+    FROM mio_provider_scene_bindings b
+    WHERE b.provider_type=platform.provider_type${targetScene ? ' AND b.scene_key=$2' : ''}
+  ),'[]')`;
+}
+
+/** The same statement reads the account and one ordered binding with its required routes. */
+export const providerSceneStateSQL = `SELECT c.id,c.enabled,c.credential_auth_state,c.credential_version,
+  c.default_image_watermark,c.revision,c.catalog_version,
+  c.cipher_format,c.master_key_id,c.nonce,c.ciphertext,c.auth_tag,
+  ${sceneBindingsSQL(true)} AS scene_bindings
+  ${providerOwnerSQL}`;
+
+export const providerStateSQL = (includeCatalogDetails = true) => `SELECT c.*,
   COALESCE((SELECT jsonb_agg(m ORDER BY m.raw_model_id COLLATE "C",m.model_key)
     FROM mio_provider_models m WHERE m.provider_id=c.id),'[]') AS models,
   COALESCE((SELECT jsonb_agg(p) FROM mio_provider_model_preferences p WHERE p.provider_id=c.id),'[]') AS preferences,
   scoped.routes, scoped.catalog_models, scoped.platform_defaults${
-    includeVerifications
+    includeCatalogDetails
       ? `,
+  ${sceneBindingsSQL()} AS scene_bindings,
   COALESCE((SELECT jsonb_agg(v) FROM mio_provider_model_verifications v WHERE v.provider_id=c.id),'[]') AS verifications`
       : ''
   }
-  FROM (VALUES ('onelink'::text)) platform(provider_type)
-  LEFT JOIN mio_provider_configs c ON c.owner_id=$1 AND c.provider_type=platform.provider_type
+  ${providerOwnerSQL}
   CROSS JOIN LATERAL (
     WITH defaults AS MATERIALIZED (
       SELECT usage,raw_model_id FROM mio_provider_platform_defaults

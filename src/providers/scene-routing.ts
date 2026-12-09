@@ -1,9 +1,24 @@
-import { platformDefaultDeclarationError } from './catalog.ts';
-import type { PlatformRouteRecord, ProviderOperation } from './contracts.ts';
+import type {
+  ModelPreference,
+  PlatformRouteRecord,
+  ProviderOperation,
+  RoutedPlatformDefaultUsage,
+  SceneUnavailableReason,
+} from './contracts.ts';
 import { resolveAudioRoute } from './onelink/audio.ts';
+import { resolveChatRoute, resolveImageRoute, resolveVideoRoute } from './onelink/router.ts';
+import type {
+  ResolvedChatRoute,
+  ResolvedImageRoute,
+  ResolvedVideoRoute,
+} from './onelink/router.ts';
+import { videoRouteRuntimeAvailable } from './onelink/video-route.ts';
 import { resolveVoiceRoute } from './onelink/voices.ts';
 
 export const MAX_SCENE_FALLBACK_MODELS = 5;
+
+// These drivers encode the PNG mask as a multipart field.
+const NATIVE_PNG_MASK_IMAGE_DRIVERS: ReadonlySet<string> = new Set(['openai-images']);
 
 export type DynamicSceneDomain = 'image' | 'chat' | 'video' | 'voice';
 export type DynamicSceneConsumerStatus = 'active' | 'pending_consumer';
@@ -27,6 +42,14 @@ export const DYNAMIC_SCENE_REGISTRY: readonly DynamicSceneDefinition[] = [
     consumerStatus: 'pending_consumer',
     description: '图片智能超清专用模型与降级链',
   },
+  {
+    sceneKey: 'image.inpaint',
+    label: '局部涂抹重绘',
+    domain: 'image',
+    requiredOperation: 'image.generate',
+    consumerStatus: 'active',
+    description: '带 PNG 遮罩的局部重绘专用模型与降级链',
+  },
 ] as const;
 
 const DYNAMIC_SCENE_BY_KEY = new Map<string, DynamicSceneDefinition>(
@@ -37,19 +60,88 @@ export function findDynamicSceneDefinition(sceneKey: string): DynamicSceneDefini
   return DYNAMIC_SCENE_BY_KEY.get(sceneKey);
 }
 
+type PlatformRoute = ResolvedChatRoute | ResolvedImageRoute | ResolvedVideoRoute;
+
+export function videoReady(route: ResolvedVideoRoute, videoRuntime: boolean) {
+  return videoRuntime && videoRouteRuntimeAvailable(route.route);
+}
+
+export function platformRouteError(
+  route: PlatformRoute | undefined,
+  preference: ModelPreference | undefined,
+  videoRuntime: boolean,
+): string | null {
+  if (!route) return 'ADAPTER_PENDING';
+  if (route.operation === 'video.generate' && !route.enabled) return 'MODEL_ROUTE_DISABLED';
+  if (preference?.enabled === false) return 'MODEL_DISABLED';
+  if (
+    (route.operation === 'image.generate' && !route.asyncReady) ||
+    (route.operation === 'video.generate' && !videoReady(route, videoRuntime))
+  )
+    return 'ADAPTER_PENDING';
+  return null;
+}
+
+export function platformDefaultRouteError(route: PlatformRoute | undefined, videoRuntime: boolean) {
+  const routeError = platformRouteError(route, undefined, videoRuntime);
+  if (routeError !== null) return routeError;
+  if (route?.operation === 'chat') {
+    if (route.contextWindow === undefined) return 'MODEL_CONTEXT_WINDOW_REQUIRED';
+    if (route.capabilityMetadata.maxOutputTokens === undefined)
+      return 'MODEL_MAX_OUTPUT_TOKENS_REQUIRED';
+  }
+  return null;
+}
+
+/** The same route requirements apply when selecting a default and when editing its route. */
+export function platformDefaultDeclarationError(
+  route: PlatformRouteRecord | undefined,
+  usage: RoutedPlatformDefaultUsage,
+): string | null {
+  if (!route) return 'ADAPTER_PENDING';
+  if (!route.enabled) return 'MODEL_ROUTE_DISABLED';
+  if (usage === 'voice') return resolveAudioRoute(route, 'tts') ? null : 'ADAPTER_PENDING';
+
+  let resolved =
+    usage === 'chat'
+      ? resolveChatRoute(route)
+      : usage === 'image'
+        ? resolveImageRoute(route)
+        : resolveVideoRoute(route);
+  if (usage === 'chat' && !resolved && route.capability_metadata?.contextWindow !== undefined) {
+    // An invalid window has its own error if the rest of the route is valid.
+    const capabilityMetadata = { ...route.capability_metadata };
+    delete capabilityMetadata.contextWindow;
+    resolved = resolveChatRoute({ ...route, capability_metadata: capabilityMetadata });
+  }
+  return platformDefaultRouteError(resolved, true);
+}
+
 /** Check whether a route satisfies a vertical scene's required operation without checking user_visible. */
 export function sceneOperationDeclarationError(
   route: PlatformRouteRecord | undefined,
-  operation: ProviderOperation,
+  scene: DynamicSceneDefinition,
   videoRuntime = true,
 ): string | null {
   if (!route) return 'ADAPTER_PENDING';
   if (!route.enabled) return 'MODEL_ROUTE_DISABLED';
-  switch (operation) {
+  switch (scene.requiredOperation) {
     case 'chat':
       return platformDefaultDeclarationError(route, 'chat');
-    case 'image.generate':
-      return platformDefaultDeclarationError(route, 'image');
+    case 'image.generate': {
+      const image = resolveImageRoute(route);
+      const error = platformDefaultRouteError(image, videoRuntime);
+      if (error !== null || scene.sceneKey !== 'image.inpaint') return error;
+      const { driver, paramSpec, editPath, requiresAsync } = image!.route;
+      return NATIVE_PNG_MASK_IMAGE_DRIVERS.has(driver) &&
+        !requiresAsync &&
+        paramSpec.supportedOperations.includes('edit') &&
+        paramSpec.allowMaskPng === true &&
+        paramSpec.maxReferenceImages >= 1 &&
+        Boolean(editPath)
+        ? null
+        : 'SCENE_MODEL_CAPABILITY_MISMATCH';
+    }
     case 'video.generate':
       return videoRuntime ? platformDefaultDeclarationError(route, 'video') : 'ADAPTER_PENDING';
     case 'audio.tts':
@@ -58,6 +150,30 @@ export function sceneOperationDeclarationError(
       return resolveAudioRoute(route, 'clone') ? null : 'ADAPTER_PENDING';
     case 'audio.voices.list':
       return resolveVoiceRoute(route) ? null : 'ADAPTER_PENDING';
+  }
+}
+
+export interface SceneBindingRecord {
+  readonly scene_key: string;
+  readonly enabled: boolean;
+  readonly revision: number;
+  readonly models: readonly {
+    readonly priority: number;
+    readonly raw_model_id: string;
+    readonly model_key: string;
+    readonly routes: readonly PlatformRouteRecord[];
+  }[];
+}
+
+export function* readySceneBindingModels(
+  binding: SceneBindingRecord,
+  scene: DynamicSceneDefinition,
+  videoRuntime: boolean,
+) {
+  for (const model of binding.models) {
+    const route = model.routes.find((item) => item.operation === scene.requiredOperation);
+    if (route && sceneOperationDeclarationError(route, scene, videoRuntime) === null)
+      yield { model, route };
   }
 }
 
@@ -79,13 +195,7 @@ export type SceneRouteResolution =
     }
   | {
       readonly ok: false;
-      readonly code:
-        | 'SCENE_NOT_FOUND'
-        | 'PROVIDER_NOT_CONFIGURED'
-        | 'PROVIDER_DISABLED'
-        | 'PROVIDER_AUTH_REJECTED'
-        | 'SCENE_NOT_ENABLED'
-        | 'SCENE_MODEL_UNAVAILABLE';
+      readonly code: 'SCENE_NOT_FOUND' | SceneUnavailableReason;
     };
 
 export interface SceneExecutionFailure {

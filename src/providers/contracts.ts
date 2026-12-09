@@ -147,6 +147,16 @@ export interface ModelDefaultView {
   platformModelRef: string | null;
 }
 
+export type ProviderReadinessFailure =
+  'PROVIDER_NOT_CONFIGURED' | 'PROVIDER_DISABLED' | 'PROVIDER_AUTH_REJECTED';
+
+export type SceneUnavailableReason =
+  ProviderReadinessFailure | 'SCENE_NOT_ENABLED' | 'SCENE_MODEL_UNAVAILABLE';
+
+export type SceneAvailabilityView =
+  | { readonly available: true }
+  | { readonly available: false; readonly reason: SceneUnavailableReason };
+
 export const CHAT_PROFILES = ['openai-chat', 'anthropic-messages'] as const;
 export type ChatProfile = (typeof CHAT_PROFILES)[number];
 /** Evidence for an implemented protocol route; catalog membership is deliberately absent. */
@@ -378,18 +388,34 @@ export interface AccountCredentialSnapshot {
   };
 }
 
-/** Durable admission keeps encrypted provider bytes; only an outbound action opens them. */
-export interface ImageAdmissionSnapshot extends AccountCredentialSnapshot {
+interface ImageAccountAdmissionSnapshot extends AccountCredentialSnapshot {
+  readonly defaultImageWatermark: boolean;
+  readonly providerRevision: number;
+  readonly catalogVersion: number | null;
+}
+
+interface ImageModelAdmissionSnapshot {
   readonly modelId: string;
   readonly modelKey: string;
   readonly vendor: string;
   readonly profile: ImageDriver;
   readonly route: ImageRouteConfig;
-  readonly defaultImageWatermark: boolean;
   readonly capabilityMetadata: AdaptationCapabilityMetadata;
-  readonly providerRevision: number;
-  readonly catalogVersion: number | null;
   readonly adaptationVersion: number;
+}
+
+/** Durable admission keeps encrypted provider bytes; only an outbound action opens them. */
+export type ImageAdmissionSnapshot = ImageAccountAdmissionSnapshot & ImageModelAdmissionSnapshot;
+
+/** One account snapshot for all image candidates, in scene binding priority order. */
+export interface SceneImageAdmissionSnapshot extends ImageAccountAdmissionSnapshot {
+  readonly sceneKey: string;
+  readonly bindingRevision: number;
+  readonly candidates: readonly (ImageModelAdmissionSnapshot & {
+    readonly modelRef: string;
+    readonly priority: number;
+    readonly isFallback: boolean;
+  })[];
 }
 
 /** Durable video admission keeps encrypted provider bytes; only an outbound action opens them. */

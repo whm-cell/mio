@@ -6,6 +6,7 @@ import type { Server } from 'node:http';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { readAdminConfig } from '../../src/admin/config.ts';
+import type { AdminDynamicSceneView } from '../../src/admin/contracts.ts';
 import { createAdminHandler } from '../../src/admin/http.ts';
 import { adminSchemaSQL, checkAdminSchema } from '../../src/admin/schema.ts';
 import { createAdminService } from '../../src/admin/service.ts';
@@ -534,4 +535,150 @@ it('classifies retryable vs non-retryable scene execution failures strictly', ()
   expect(isRetryableSceneFailure({ status: 403 })).toBe(false);
   expect(isRetryableSceneFailure({ status: 400 })).toBe(false);
   expect(isRetryableSceneFailure({ code: 'MODEL_AUTH_FAILED' })).toBe(false);
+});
+
+it('lists eligible mask-edit models by C collation and protects enabled inpaint routes', async () => {
+  const path = '/api/v1/admin/dynamic-models/image.inpaint';
+  const primaryModelId = 'inpaint-\u{10000}';
+  const fallbackModelId = 'inpaint-\uE000';
+  const masklessId = 'inpaint-maskless';
+  const volcId = 'inpaint-volc';
+  const asyncOnlyId = 'inpaint-async-only';
+  const openai = findFixtureRoute('gpt-image-2', 'image.generate');
+  const volc = findFixtureRoute('doubao-seedream-4.5', 'image.generate');
+  const maskless = {
+    ...openai,
+    rawModelId: masklessId,
+    paramSpec: { ...openai.paramSpec, allowMaskPng: false },
+  };
+  const volcWithMaskDeclaration = {
+    ...volc,
+    rawModelId: volcId,
+    editPath: '/volc/api/v3/images/edits',
+    paramSpec: { ...volc.paramSpec, supportedOperations: ['generate', 'edit'], allowMaskPng: true },
+  };
+  const asyncOnly = {
+    ...openai,
+    rawModelId: asyncOnlyId,
+    queryPathTemplate: '/v1/images/tasks/{task_id}',
+    paramSpec: {
+      ...openai.paramSpec,
+      requiresAsync: true,
+      async: { operations: ['generate', 'edit'], maxQueries: 10, maxAgeSeconds: 3600 },
+    },
+  };
+  const publish = await api('/api/v1/admin/routes', 'POST', {
+    routes: [
+      { ...openai, rawModelId: primaryModelId, vendor: 'custom-vendor' },
+      {
+        ...asyncOnly,
+        rawModelId: fallbackModelId,
+        paramSpec: { ...asyncOnly.paramSpec, requiresAsync: false },
+      },
+      maskless,
+      volcWithMaskDeclaration,
+      asyncOnly,
+    ],
+  });
+  expect(publish.status).toBe(200);
+  const hide = await api('/api/v1/admin/models', 'PATCH', {
+    rawModelId: primaryModelId,
+    userVisible: false,
+  });
+  expect(hide.status).toBe(200);
+
+  const list = await api('/api/v1/admin/dynamic-models');
+  expect(list.status).toBe(200);
+  const { items } = (await list.json()) as { items: AdminDynamicSceneView[] };
+  expect(items.find((item) => item.sceneKey === 'image.inpaint')).toMatchObject({
+    label: '局部涂抹重绘',
+    consumerStatus: 'active',
+    description: '带 PNG 遮罩的局部重绘专用模型与降级链',
+    revision: 0,
+    eligibleModelIds: [fallbackModelId, primaryModelId],
+  });
+  expect(items.find((item) => item.sceneKey === 'image.smart_upscale')?.eligibleModelIds).toEqual(
+    expect.arrayContaining([masklessId, volcId, asyncOnlyId]),
+  );
+
+  for (const denied of [masklessId, volcId, asyncOnlyId]) {
+    const attempt = await api(path, 'PUT', {
+      expectedRevision: 0,
+      enabled: true,
+      primaryModelId: denied,
+      fallbackModelIds: [],
+    });
+    expect(attempt.status).toBe(409);
+    expect(await attempt.json()).toMatchObject({
+      error: { code: 'SCENE_MODEL_CAPABILITY_MISMATCH' },
+    });
+  }
+
+  const draft = await api(path, 'PUT', {
+    expectedRevision: 0,
+    enabled: false,
+    primaryModelId: volcId,
+    fallbackModelIds: [masklessId, asyncOnlyId],
+  });
+  expect(draft.status).toBe(200);
+  expect(await draft.json()).toMatchObject({
+    item: {
+      revision: 1,
+      eligibleModelIds: [fallbackModelId, primaryModelId],
+      modelStates: [volcId, masklessId, asyncOnlyId].map((rawModelId) => ({
+        rawModelId,
+        status: 'unavailable',
+        reason: 'SCENE_MODEL_CAPABILITY_MISMATCH',
+      })),
+    },
+  });
+  // Simulate an enabled binding persisted before the scene accepts only mask-capable drivers.
+  await pool.query(
+    "UPDATE mio_provider_scene_bindings SET enabled=true WHERE scene_key='image.inpaint'",
+  );
+  expect(await providerService.resolveSceneRouteCandidates({ userId }, 'image.inpaint')).toEqual({
+    ok: false,
+    code: 'SCENE_MODEL_UNAVAILABLE',
+  });
+  await expect(
+    providerService.snapshotSceneImage({ userId }, 'image.inpaint'),
+  ).rejects.toMatchObject({
+    status: 409,
+    code: 'SCENE_MODEL_UNAVAILABLE',
+  });
+
+  const save = await api(path, 'PUT', {
+    expectedRevision: 1,
+    enabled: true,
+    primaryModelId,
+    fallbackModelIds: [fallbackModelId],
+  });
+  expect(save.status).toBe(200);
+  expect(await save.json()).toMatchObject({
+    item: {
+      revision: 2,
+      primaryModelId,
+      fallbackModelIds: [fallbackModelId],
+      eligibleModelIds: [fallbackModelId, primaryModelId],
+      modelStates: [
+        { rawModelId: primaryModelId, status: 'ready', userVisible: false },
+        { rawModelId: fallbackModelId, status: 'ready', userVisible: true },
+      ],
+    },
+  });
+
+  const update = await api('/api/v1/admin/routes', 'POST', {
+    route: { ...maskless, rawModelId: primaryModelId, vendor: 'custom-vendor' },
+  });
+  expect(update.status).toBe(409);
+  expect(await update.json()).toMatchObject({ error: { code: 'SCENE_BINDING_IN_USE' } });
+  const resolved = await providerService.resolveSceneRouteCandidates({ userId }, 'image.inpaint');
+  expect(resolved).toMatchObject({
+    ok: true,
+    revision: 2,
+    candidates: [
+      { rawModelId: primaryModelId, priority: 0 },
+      { rawModelId: fallbackModelId, priority: 1 },
+    ],
+  });
 });

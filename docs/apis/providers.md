@@ -71,7 +71,7 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 输入：可选单个 `category=chat|image|video|voice|music`。
 
-成功：200 `{provider,items,defaults,scenes}`。chat、image、video 条目来自可见的平台模型及该用途的启用路由。没有 Key 时 `provider=null`，仍返回平台模型，适用用途的 `runnable=false`，`unavailableReason='PROVIDER_NOT_CONFIGURED'`。保存并启用未被拒绝的 Key 后，有就绪路由且未被本人偏好禁用即具备本地资格。个人发现与此资格独立。普通目录的 `provider.discovery.ids` 过滤已登记但平台隐藏的型号。
+成功：200 `{provider,items,defaults,scenes}`。chat、image、video 条目来自可见的平台模型及该用途的启用路由。没有 Key 时 `provider=null`，仍返回平台模型，适用用途的 `runnable=false`，`unavailableReason='PROVIDER_NOT_CONFIGURED'`。保存并启用未被拒绝的 Key 后，有就绪路由且未被本人偏好禁用即具备本地资格。个人发现与此资格独立。普通目录的 `provider.discovery.ids` 原样保留当前账号 Key 的发现结果，平台可见性约束适用于 `items` 和默认引用。
 
 平台条目使用各账号共享的 `modelRef=onelink:model:<catalog.model_key>` 与 `modelKey`，`modelId` 为精确 raw ID。条目含 `name`、`description`、二者的可空用户覆盖、分类、分类来源、供应商元数据、发现成员状态与版本、历史引用及调用备注。名称优先使用本人覆盖，再取平台展示名或 raw ID。描述优先使用本人覆盖，再取平台描述、供应商字符串描述或平台展示名。空字符串是实际覆盖。`discovered` 仅表示当前 Key 最近一次成功发现命中该型号，`curated` 固定为 `false`。没有个人行时 `membership='historical'`，个人发现版本与时间为空。
 

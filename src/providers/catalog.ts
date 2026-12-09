@@ -44,7 +44,7 @@ type PlatformRoute = ResolvedChatRoute | ResolvedImageRoute | ResolvedVideoRoute
 type CatalogAdaptation =
   | PlatformRoute
   | (NonNullable<ReturnType<typeof resolveAudioRoute>> & {
-      vendor: 'minimax';
+      vendor: string;
       capabilityMetadata: Record<string, never>;
     });
 
@@ -131,12 +131,15 @@ export function voiceTtsAvailability(
   whitelist: boolean,
   enabled = true,
 ) {
-  const resolved = definition && resolveAudioRoute(definition, 'tts');
-  const adaptation = resolved && {
-    ...resolved,
-    vendor: 'minimax' as const,
-    capabilityMetadata: {},
-  };
+  let adaptation;
+  if (definition) {
+    const resolved = resolveAudioRoute(definition, 'tts');
+    adaptation = resolved && {
+      ...resolved,
+      vendor: definition.vendor,
+      capabilityMetadata: {},
+    };
+  }
   const membership = row
     ? voiceMembershipError(row, model, platform, whitelist)
     : 'PROVIDER_NOT_CONFIGURED';
@@ -630,15 +633,8 @@ export function catalogView(
       );
     }
   }
-  const provider = context.row ? providerView(context.row) : null;
-  if (Array.isArray(provider?.discovery?.ids)) {
-    provider.discovery = {
-      ...provider.discovery,
-      ids: provider.discovery.ids.filter((id) => context.catalog.get(id)?.user_visible !== false),
-    };
-  }
   return {
-    provider,
+    provider: context.row ? providerView(context.row) : null,
     items: [...items.values()],
     defaults,
     scenes: catalogSceneViews(context.row, state.scene_bindings ?? [], videoRuntime),

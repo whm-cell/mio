@@ -1839,7 +1839,8 @@ it('persists, replaces and clears all five platform defaults over administrator 
 it('matches TTS availability to eligibility and keeps a saved music preset private over HTTP', async () => {
   const models = '/api/v1/admin/models';
   const routes = '/api/v1/admin/routes';
-  const userModels = '/api/v1/providers/onelink/models';
+  const userProvider = '/api/v1/providers/onelink';
+  const userModels = `${userProvider}/models`;
   const tts = makeAudioRouteFixture('preset-voice-target');
   const voiceList = makeAudioRouteFixture(tts.rawModelId, 'audio.voices.list');
   const broken = makeAudioRouteFixture('preset-voice-broken');
@@ -1917,24 +1918,25 @@ it('matches TTS availability to eligibility and keeps a saved music preset priva
   ).modelRef;
   expect(privateRef).toMatch(/^onelink:model:/);
   upstreamModels.push({ id: music });
-  try {
-    const discovery = await requestApi('/api/v1/providers/onelink/test', 'POST', {}, userCookie);
-    expect(discovery.status).toBe(200);
-    expect(await discovery.json()).toMatchObject({
-      status: 'connected',
-      ids: expect.arrayContaining([music]),
-    });
-  } finally {
+  const expectedIds = upstreamModels.map(({ id }) => id);
+  const discovery = await requestApi(`${userProvider}/test`, 'POST', {}, userCookie).finally(() => {
     upstreamModels.pop();
-  }
+  });
+  expect(discovery.status).toBe(200);
+  const { ids, status } = await discovery.json();
+  expect(status).toBe('connected');
+  expect(ids).toEqual(expectedIds);
+  const provider = await requestApi(userProvider, 'GET', undefined, userCookie);
+  expect(provider.status).toBe(200);
+  expect((await provider.json()).discovery.ids).toEqual(ids);
   await expectError(requestApi(models, 'GET', undefined, userCookie), 401, 'ADMIN_UNAUTHORIZED');
   for (const url of [userModels, `${userModels}?category=music`]) {
     const publicMusic = await requestApi(url, 'GET', undefined, userCookie);
     expect(publicMusic.status).toBe(200);
     const response = await publicMusic.json();
-    expect(JSON.stringify(response)).not.toContain(music);
-    expect(JSON.stringify(response)).not.toContain(privateRef);
-    expect(response.provider.discovery.ids).toEqual(upstreamModels.map(({ id }) => id));
+    expect(response.items).not.toContainEqual(expect.objectContaining({ modelId: music }));
+    expect(response.items).not.toContainEqual(expect.objectContaining({ modelRef: privateRef }));
+    expect(response.provider.discovery.ids).toEqual(ids);
     if (url.includes('category=')) expect(response.items).toEqual([]);
     expect(response.defaults).toContainEqual(
       expect.objectContaining({

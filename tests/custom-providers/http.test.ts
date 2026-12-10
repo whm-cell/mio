@@ -1,0 +1,280 @@
+import { randomBytes } from 'node:crypto';
+import { createServer } from 'node:http';
+import { Pool } from 'pg';
+import { expect, it, vi } from 'vitest';
+import { accountClosureSchemaSQL } from '../../src/account-deletion/domain-schema.ts';
+import { createCustomProviderHandler } from '../../src/custom-providers/http.ts';
+import { createCustomProviderStore } from '../../src/custom-providers/storage/index.ts';
+import { writeCustomProviderPolicy } from '../../src/custom-providers/storage/policy.ts';
+import { customProviderSchemaSQL } from '../../src/custom-providers/storage/schema.ts';
+import { authDatabase } from '../support/auth-database.ts';
+import { listenLoopback } from '../support/http-server.ts';
+
+const origin = 'https://mio.example.com';
+const path = '/api/v1/providers';
+const cardInput = {
+  displayName: 'Text relay',
+  baseUrl: 'https://relay.example.com/v1/',
+  authMode: 'bearer',
+  defaultProtocol: 'openai-chat',
+  apiKey: 'private-custom-key',
+};
+
+async function fixture(fetchPublic: typeof fetch) {
+  const db = await authDatabase();
+  const pool = new Pool({ connectionString: db.url });
+  await pool.query(accountClosureSchemaSQL([]));
+  await pool.query(customProviderSchemaSQL);
+  const store = await createCustomProviderStore({
+    databaseURL: db.url,
+    masterKey: randomBytes(32),
+    masterKeyId: 'http-fixture',
+  });
+  const handler = createCustomProviderHandler(
+    store,
+    async (headers) => {
+      const owner = headers.get('cookie');
+      return owner === 'alice' || owner === 'bob' ? { userId: owner, sessionId: 'fixture' } : null;
+    },
+    [origin],
+    {
+      providers: async (actor) => ({
+        owner: actor.userId,
+        providers: await store.listProviders(actor.userId),
+      }),
+      models: async (actor, category) => ({ owner: actor.userId, category }),
+      suggestionTargets: async () => ['deepseek-chat', 'Vendor/Claude'],
+      fetchPublic,
+    },
+  );
+  const server = createServer((request, response) => void handler(request, response));
+  const address = await listenLoopback(server);
+  const request = (
+    suffix: string,
+    method = 'GET',
+    body?: unknown,
+    cookie = 'alice',
+    from = origin,
+  ) =>
+    fetch(`http://127.0.0.1:${address.port}${path}${suffix}`, {
+      method,
+      headers: {
+        origin: from,
+        cookie,
+        ...(body !== undefined && { 'content-type': 'application/json' }),
+      },
+      ...(body !== undefined && { body: JSON.stringify(body) }),
+    });
+  return {
+    pool,
+    request,
+    async switchPolicy(enabled: boolean, expectedRevision: number) {
+      await writeCustomProviderPolicy(pool, { enabled, expectedRevision, updatedBy: 'test' });
+    },
+    async close() {
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+      await store.close();
+      await pool.end();
+      await db.close();
+    },
+  };
+}
+
+async function expectError(response: Response, status: number, code: string) {
+  expect(response.status).toBe(status);
+  expect(await response.json()).toMatchObject({ error: { code } });
+}
+
+it('applies login, origin, strict body parsing, CAS and hot-policy gates at the HTTP boundary', async () => {
+  const upstream = vi.fn<typeof fetch>();
+  const f = await fixture(upstream);
+  try {
+    await expectError(
+      await f.request('/custom', 'POST', cardInput),
+      403,
+      'CUSTOM_PROVIDER_DISABLED',
+    );
+    await expectError(await f.request('/custom', 'GET', undefined, 'invalid'), 401, 'UNAUTHORIZED');
+    await expectError(
+      await f.request('/custom', 'POST', cardInput, 'alice', 'https://other.example.com'),
+      403,
+      'ORIGIN_DENIED',
+    );
+    await f.switchPolicy(true, 0);
+    await expectError(
+      await f.request('/custom', 'POST', { ...cardInput, baseUrl: 'https://127.0.0.1/v1' }),
+      400,
+      'PROVIDER_BASE_URL_INVALID',
+    );
+    const created = await f.request('/custom', 'POST', cardInput);
+    expect(created.status).toBe(201);
+    const card = await created.json();
+    expect(card).toMatchObject({
+      baseUrl: 'https://relay.example.com/v1',
+      revision: 1,
+      hasKey: true,
+    });
+    expect(JSON.stringify(card)).not.toContain(cardInput.apiKey);
+    const address = `/custom/${card.id}`;
+    await expectError(
+      await f.request(address, 'PATCH', { expectedRevision: 1, apiKey: 'leaked' }),
+      400,
+      'BODY_INVALID',
+    );
+    await expectError(
+      await f.request(address, 'PATCH', { expectedRevision: 1, enabled: false }, 'bob'),
+      404,
+      'PROVIDER_NOT_CONFIGURED',
+    );
+    const changed = await f.request(address, 'PATCH', { expectedRevision: 1, sortOrder: -1 });
+    expect(await changed.json()).toMatchObject({ sortOrder: -1, revision: 2 });
+    await expectError(
+      await f.request(`${address}/credential`, 'PUT', { expectedRevision: 1, apiKey: 'next-key' }),
+      409,
+      'PROVIDER_REVISION_CONFLICT',
+    );
+    const added = await f.request(`${address}/models`, 'POST', {
+      rawModelId: 'chat-1',
+      usage: 'chat',
+    });
+    expect(added.status).toBe(201);
+    const { model } = await added.json();
+    expect(model).toMatchObject({ rawModelId: 'chat-1', driver: 'openai-chat' });
+    await f.switchPolicy(false, 1);
+    for (const [url, method, body] of [
+      [address, 'PATCH', { expectedRevision: 2, enabled: false }],
+      [`${address}/credential`, 'PUT', { expectedRevision: 2, apiKey: 'next-key' }],
+      [`${address}/test`, 'POST', undefined],
+      [`${address}/models`, 'POST', { rawModelId: 'chat-2', usage: 'chat' }],
+      [`${address}/models/${model.modelKey}`, 'PATCH', { vision: true }],
+    ] as const) {
+      await expectError(await f.request(url, method, body), 403, 'CUSTOM_PROVIDER_DISABLED');
+    }
+    expect(upstream).not.toHaveBeenCalled();
+    expect(await (await f.request('')).json()).toMatchObject({
+      owner: 'alice',
+      providers: [{ id: card.id, modelCount: 1 }],
+    });
+    expect(await (await f.request('/models?category=chat')).json()).toEqual({
+      owner: 'alice',
+      category: 'chat',
+    });
+    expect(await (await f.request(`${address}/models?category=chat`)).json()).toMatchObject({
+      models: [{ modelKey: model.modelKey }],
+    });
+    expect((await f.request(`${address}/models/${model.modelKey}`, 'DELETE')).status).toBe(204);
+    expect((await f.request(address, 'DELETE')).status).toBe(204);
+    expect(await (await f.request('/custom')).json()).toEqual({ providers: [] });
+  } finally {
+    await f.close();
+  }
+});
+
+it('fetches one bounded list per test, suggests case-insensitive ID matches and exposes only sanitized results', async () => {
+  const upstream = vi.fn<typeof fetch>();
+  const f = await fixture(upstream);
+  try {
+    await f.switchPolicy(true, 0);
+    const card = await (await f.request('/custom', 'POST', cardInput)).json();
+    const address = `/custom/${card.id}`;
+    upstream.mockResolvedValueOnce(
+      Response.json({
+        data: [
+          { id: 'PROXY/DeepSeek-Chat' },
+          { id: 'vEnDoR/cLaUdE' },
+          { id: 'provider-embedding' },
+          { id: 'PROXY/DeepSeek-Chat' },
+        ],
+        metadata: 'ignored',
+      }),
+    );
+    const test = await f.request(`${address}/test`, 'POST');
+    expect(test.status).toBe(200);
+    const result = await test.json();
+    expect(result).toMatchObject({
+      status: 'connected',
+      discoveryAvailable: true,
+      checkedAt: expect.any(String),
+      error: null,
+      ids: ['PROXY/DeepSeek-Chat', 'vEnDoR/cLaUdE', 'provider-embedding'],
+      suggestedIds: ['PROXY/DeepSeek-Chat', 'vEnDoR/cLaUdE'],
+    });
+    expect(JSON.stringify(result)).not.toContain(cardInput.apiKey);
+    expect(upstream).toHaveBeenCalledExactlyOnceWith(
+      'https://relay.example.com/v1/models',
+      expect.objectContaining({ method: 'GET', headers: expect.any(Headers), redirect: 'error' }),
+    );
+    expect(new Headers(upstream.mock.calls[0]?.[1]?.headers).get('authorization')).toBe(
+      `Bearer ${cardInput.apiKey}`,
+    );
+    expect(await (await f.request(`${address}/models`)).json()).toEqual({ models: [] });
+    upstream.mockRejectedValueOnce(new Error(`unexpected upstream failure: ${cardInput.apiKey}`));
+    const failure = await (await f.request(`${address}/test`, 'POST', {})).json();
+    expect(failure).toMatchObject({
+      status: 'failed',
+      error: 'PROVIDER_TEST_UPSTREAM_ERROR',
+      ids: [],
+    });
+    const {
+      rows: [row],
+    } = await f.pool.query(
+      'SELECT last_test_status,last_test_error FROM mio_custom_provider_configs WHERE id=$1',
+      [card.id],
+    );
+    expect(row).toEqual({
+      last_test_status: 'failed',
+      last_test_error: 'PROVIDER_TEST_UPSTREAM_ERROR',
+    });
+
+    upstream.mockResolvedValueOnce(Response.json({ data: [{ id: `echo-${cardInput.apiKey}` }] }));
+    const echo = await (await f.request(`${address}/test`, 'POST')).json();
+    expect(echo).toMatchObject({
+      status: 'failed',
+      error: 'PROVIDER_TEST_RESPONSE_INVALID',
+      ids: [],
+    });
+    expect(JSON.stringify(echo)).not.toContain(cardInput.apiKey);
+    upstream.mockResolvedValueOnce(Response.json({ data: [{}] }));
+    const malformed = await (await f.request(`${address}/test`, 'POST')).json();
+    expect(malformed).toMatchObject({
+      status: 'failed',
+      error: 'PROVIDER_TEST_RESPONSE_INVALID',
+      ids: [],
+    });
+
+    upstream.mockResolvedValueOnce(
+      Response.json({ data: [{ id: 'valid' }], secret: cardInput.apiKey }),
+    );
+    const leakedMetadata = await (await f.request(`${address}/test`, 'POST')).json();
+    expect(leakedMetadata).toMatchObject({
+      status: 'failed',
+      error: 'PROVIDER_TEST_RESPONSE_INVALID',
+      ids: [],
+    });
+    expect(JSON.stringify(leakedMetadata)).not.toContain(cardInput.apiKey);
+
+    const anthropic = await (
+      await f.request('/custom', 'POST', {
+        ...cardInput,
+        defaultProtocol: 'anthropic-messages',
+        authMode: 'x-api-key',
+      })
+    ).json();
+    upstream.mockResolvedValueOnce(new Response(cardInput.apiKey, { status: 404 }));
+    const missing = await (await f.request(`/custom/${anthropic.id}/test`, 'POST')).json();
+    expect(missing).toMatchObject({
+      status: 'connected',
+      discoveryAvailable: false,
+      ids: [],
+      error: null,
+    });
+    expect(JSON.stringify(missing)).not.toContain(cardInput.apiKey);
+    const headers = new Headers(upstream.mock.calls[5]?.[1]?.headers);
+    expect(headers.get('x-api-key')).toBe(cardInput.apiKey);
+    expect(headers.get('anthropic-version')).toBe('2023-06-01');
+  } finally {
+    await f.close();
+  }
+});

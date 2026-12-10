@@ -1,5 +1,7 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import type { ChatProtocol, CustomProviderAuthMode } from '../../providers/contracts.ts';
 import { ONELINK_ORIGIN } from './models.ts';
+import { publicHttpsFetch } from './public-https.ts';
 
 export interface ChatResponseFacts {
   status?: number;
@@ -77,6 +79,92 @@ async function readContextOverflow(response: Response, signal: AbortSignal): Pro
   }
 }
 
+async function inspectResponse(
+  response: Response,
+  signal: AbortSignal,
+  apiKey: string,
+  facts: ChatResponseFacts,
+  errorCode: string,
+): Promise<Response> {
+  facts.status = response.status;
+  const id = response.headers.get('x-request-id') ?? response.headers.get('request-id');
+  if (id && id.length <= 256 && !/[\u0000-\u001f\u007f]/.test(id) && !id.includes(apiKey))
+    facts.providerRequestId = id;
+  if (response.ok) return response;
+  if (
+    response.status === HTTP_STATUS.BAD_REQUEST ||
+    response.status === HTTP_STATUS.PAYLOAD_TOO_LARGE ||
+    response.status === 422
+  ) {
+    if (await readContextOverflow(response, signal)) facts.contextOverflow = true;
+  } else void response.body?.cancel().catch(() => {});
+  // SDKs flatten error bodies into strings. Keep only the status and classified context error.
+  return new Response(JSON.stringify({ error: { message: errorCode } }), {
+    status: response.status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+export function supportsCustomChatAuth(
+  protocol: ChatProtocol,
+  authMode: CustomProviderAuthMode,
+): boolean {
+  return authMode === 'bearer' || (protocol === 'anthropic-messages' && authMode === 'x-api-key');
+}
+
+export function setCustomProviderAuth(
+  headers: Headers,
+  authMode: CustomProviderAuthMode,
+  apiKey: string,
+): void {
+  headers.delete('authorization');
+  headers.delete('x-api-key');
+  try {
+    if (authMode === 'x-api-key') headers.set('x-api-key', apiKey);
+    else headers.set('authorization', `${authMode === 'token' ? 'Token' : 'Bearer'} ${apiKey}`);
+  } catch {
+    throw new Error('CUSTOM_PROVIDER_AUTH_INVALID');
+  }
+}
+
+/** Inject the key only after matching the SDK's exact request to its trusted custom endpoint. */
+export function customChatTransport(
+  apiKey: string,
+  endpoint: { sdkUrl: string; requestUrl: string; authMode: CustomProviderAuthMode },
+  facts: ChatResponseFacts,
+  onDispatch: () => void,
+): typeof fetch {
+  return async (input, init) => {
+    const request = new Request(input, init);
+    if (request.url !== endpoint.sdkUrl || request.method !== 'POST')
+      throw new Error('CUSTOM_PROVIDER_DESTINATION_DENIED');
+    const headers = new Headers(request.headers);
+    setCustomProviderAuth(headers, endpoint.authMode, apiKey);
+    const outbound = {
+      method: 'POST',
+      headers,
+      body: typeof init?.body === 'string' ? init.body : request.body,
+      duplex: 'half' as const,
+      redirect: 'error' as const,
+      signal: request.signal,
+    };
+    onDispatch();
+    const response = await publicHttpsFetch(endpoint.requestUrl, outbound);
+    // The SDK's debug logging can include successful response headers.
+    if (response.ok) {
+      for (const [name, value] of [...response.headers])
+        if (name.includes(apiKey) || value.includes(apiKey)) response.headers.delete(name);
+    }
+    return inspectResponse(
+      response,
+      request.signal,
+      apiKey,
+      facts,
+      'CUSTOM_PROVIDER_REQUEST_FAILED',
+    );
+  };
+}
+
 /** A request-owned transport. No credentials, redirects or retries escape this destination. */
 export function chatTransport(
   apiKey: string,
@@ -105,24 +193,6 @@ export function chatTransport(
     } catch {
       throw new Error('ONELINK_TRANSPORT_FAILED');
     }
-    facts.status = response.status;
-    const id = response.headers.get('x-request-id') ?? response.headers.get('request-id');
-    if (id && id.length <= 256 && !/[\u0000-\u001f\u007f]/.test(id) && !id.includes(apiKey))
-      facts.providerRequestId = id;
-    if (!response.ok) {
-      if (
-        response.status === HTTP_STATUS.BAD_REQUEST ||
-        response.status === HTTP_STATUS.PAYLOAD_TOO_LARGE ||
-        response.status === 422
-      ) {
-        if (await readContextOverflow(response, request.signal)) facts.contextOverflow = true;
-      } else void response.body?.cancel().catch(() => {});
-      // SDKs flatten error bodies into strings; do not let upstream echoes enter Session failures.
-      return new Response(JSON.stringify({ error: { message: 'ONELINK_REQUEST_FAILED' } }), {
-        status: response.status,
-        headers: { 'content-type': 'application/json' },
-      });
-    }
-    return response;
+    return inspectResponse(response, request.signal, apiKey, facts, 'ONELINK_REQUEST_FAILED');
   };
 }

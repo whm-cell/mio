@@ -17,6 +17,7 @@ import * as MaterialsUpstream from '../../src/integrations/onelink/materials.ts'
 import { materialSchemaSQL } from '../../src/materials/schema.ts';
 import * as Mio from '../../src/plugin.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
+import { customProviderSchemaSQL } from '../../src/custom-providers/storage/schema.ts';
 import * as Providers from '../../src/providers/service.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
 import { authDatabase } from '../support/auth-database.ts';
@@ -42,6 +43,7 @@ it('mounts generation paths, gates material capabilities and enforces the drama 
         computeSchemaSQL,
         generationSchemaSQL,
         providerSchemaSQL,
+        customProviderSchemaSQL,
         materialSchemaSQL,
         dramaSchemaSQL,
       ])

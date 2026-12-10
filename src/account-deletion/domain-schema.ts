@@ -67,6 +67,9 @@ export const accountClosureTables: readonly (readonly [string, string, string?])
   ['mio_provider_model_verifications', 'mio_provider_configs', 'provider_id'],
   ['mio_provider_voice_catalogs', 'mio_provider_configs', 'provider_id'],
   ['mio_provider_voices', 'mio_provider_configs', 'provider_id'],
+  ['mio_custom_provider_configs', 'owner_id'],
+  ['mio_custom_provider_models', 'owner_id'],
+  ['mio_custom_provider_active_defaults', 'owner_id'],
   ['mio_audio_jobs', 'owner_id'],
   ['mio_audio_records', 'owner_id'],
   ['mio_audio_creation_outbox', 'owner_id'],
@@ -97,9 +100,9 @@ export function accountDeletionDomainNames(
   ];
 }
 
-/** Database-local fences serialize closure with every owned final write, including async children. */
-export function accountClosureSchemaSQL(tables: readonly (readonly [string, string, string?])[]) {
-  const triggers = tables
+/** Install owner fences on tables added to a database that already has the closure infrastructure. */
+export function accountClosureTriggersSQL(tables: readonly (readonly [string, string, string?])[]) {
+  return tables
     .map(
       ([table, ownerOrParent, childColumn]) => `
     DO $closure_trigger$ BEGIN
@@ -111,6 +114,10 @@ export function accountClosureSchemaSQL(tables: readonly (readonly [string, stri
     END $closure_trigger$;`,
     )
     .join('\n');
+}
+
+/** Database-local fences serialize closure with every owned final write, including async children. */
+export function accountClosureSchemaSQL(tables: readonly (readonly [string, string, string?])[]) {
   return `
 CREATE TABLE IF NOT EXISTS mio_closed_accounts (
   user_id text PRIMARY KEY, finalized_at timestamptz NOT NULL
@@ -139,7 +146,7 @@ BEGIN
   END IF;
   RETURN NEW;
 END $$;
-${triggers}`;
+${accountClosureTriggersSQL(tables)}`;
 }
 
 /** Startup is read-only; installing a fence belongs to explicit domain migrations. */

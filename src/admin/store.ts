@@ -36,6 +36,7 @@ import type {
   AdminAccountView,
   AdminAuditLogRecord,
   AdminComputeMonitoringSummary,
+  AdminCustomProviderPolicy,
   AdminDynamicSceneView,
   AdminOneLinkSsoConfigView,
   AdminPlatformDefault,
@@ -59,6 +60,14 @@ import type { ProbeKeyEnvelope } from './credentials.ts';
 import { checkAdminSchema } from './schema.ts';
 
 const log = createLogger('app', 'admin-store');
+
+export interface CustomProviderPolicyPort {
+  read(db: Pick<Pool, 'query'>): Promise<AdminCustomProviderPolicy>;
+  write(
+    db: Pick<Pool, 'query'>,
+    change: { expectedRevision: number; enabled: boolean; updatedBy: string },
+  ): Promise<AdminCustomProviderPolicy | null>;
+}
 
 interface AdminAccountRow {
   id: string;
@@ -2108,6 +2117,38 @@ export class AdminStore {
       )
     ).rows[0];
     return row ? toStoredAuthSettings(row) : null;
+  }
+
+  readCustomProviderPolicy(policy: CustomProviderPolicyPort): Promise<AdminCustomProviderPolicy> {
+    return policy.read(this.pool);
+  }
+
+  updateCustomProviderPolicy(
+    policy: CustomProviderPolicyPort,
+    actor: AdminAccountView,
+    { expectedRevision, enabled }: { expectedRevision: number; enabled: boolean },
+  ): Promise<AdminCustomProviderPolicy> {
+    return this.transaction(async (client) => {
+      const before = await policy.read(client);
+      const saved =
+        before.revision === expectedRevision &&
+        (await policy.write(client, { expectedRevision, enabled, updatedBy: actor.username }));
+      if (!saved) throw new AdminError(HTTP_STATUS.CONFLICT, 'SETTINGS_CONFLICT');
+
+      await client.query(
+        `INSERT INTO mio_admin_audit_logs(id,actor_id,actor_name,action,target_id,summary,before_state,after_state)
+         VALUES($1,$2,$3,'custom_provider_policy.update','custom_provider_policy',$4,$5::jsonb,$6::jsonb)`,
+        [
+          createId(),
+          actor.id,
+          actor.username,
+          `Updated custom provider policy (enabled=${saved.enabled}, rev=${saved.revision})`,
+          JSON.stringify({ enabled: before.enabled, revision: before.revision }),
+          JSON.stringify({ enabled: saved.enabled, revision: saved.revision }),
+        ],
+      );
+      return saved;
+    });
   }
 
   async updateGlobalAuthSettings(

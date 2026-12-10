@@ -7,7 +7,10 @@ import type { Category, ProviderPrincipal } from './contracts.ts';
 import type { ProviderService } from './service.ts';
 const BASE = '/api/v1/providers/onelink';
 export function createProviderHandler(
-  service: ProviderService,
+  service: Pick<
+    ProviderService,
+    'get' | 'save' | 'settings' | 'catalog' | 'preference' | 'discover'
+  >,
   identity: (headers: Headers) => Promise<ProviderPrincipal | null>,
   origins: readonly string[],
 ) {

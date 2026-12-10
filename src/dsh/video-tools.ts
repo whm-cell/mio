@@ -1,3 +1,4 @@
+import { isValidModelRef } from '../providers/model-ref.ts';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { Context } from '@deepseek-ai/cordis';
 import { HarnessError } from '@deepseek-ai/dsh-llm';
@@ -339,7 +340,7 @@ export function registerConversationVideoTools(
           assertAllowedArguments(args, SUBMIT_KEYS);
           if (
             typeof args.modelRef !== 'string' ||
-            !/^onelink:model:[a-z0-9-]{1,256}$/.test(args.modelRef) ||
+            !isValidModelRef(args.modelRef) ||
             typeof args.prompt !== 'string' ||
             !args.prompt.isWellFormed() ||
             !args.prompt.trim() ||

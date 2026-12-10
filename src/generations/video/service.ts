@@ -175,7 +175,7 @@ function requireVideoMode(
 /** Exposes video capability, durable job reads, and admission through the wired executor. */
 export function createVideoGenerationService(
   store: VideoGenerationStore,
-  provider: () => ProviderService | undefined,
+  provider: () => Pick<ProviderService, 'videoAdmission' | 'videoCapabilities'> | undefined,
   executor?: { readonly signal: AbortSignal; wake(): void },
   inspectInputs?: ReturnType<typeof createVideoInputResolver>['inspect'],
   materials?: Pick<MaterialService, 'resolveVideoMaterials'>,

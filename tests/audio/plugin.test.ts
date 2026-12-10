@@ -13,6 +13,7 @@ import { ComputeBroker } from '../../src/integrations/rabbitmq.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { computeSchemaSQL } from '../../src/compute/schema.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
+import { customProviderSchemaSQL } from '../../src/custom-providers/storage/schema.ts';
 import { createProviderService } from '../../src/providers/service.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
 import { makeAudioRouteFixture } from '../providers/fixtures/onelink-audio-route.ts';
@@ -35,6 +36,7 @@ it.each([false, true])(
       await database.close();
     });
     await pool.query(providerSchemaSQL);
+    await pool.query(customProviderSchemaSQL);
     const actor = { userId: randomUUID(), sessionId: 'audio-plugin-test' };
     const config = {
       databaseURL: database.url,

@@ -15,6 +15,7 @@ import * as Cos from '../../src/integrations/cos.ts';
 import * as Providers from '../../src/providers/service.ts';
 import * as Drama from '../../src/drama/service.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
+import { customProviderSchemaSQL } from '../../src/custom-providers/storage/schema.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
 import { makeAudioRouteFixture } from '../providers/fixtures/onelink-audio-route.ts';
 import { authDatabase } from '../support/auth-database.ts';
@@ -207,6 +208,7 @@ export async function dramaFixture(
       expect(result.status, result.stdout + result.stderr).toBe(0);
     }
     await pool.query(providerSchemaSQL);
+    await pool.query(customProviderSchemaSQL);
     if (options.media) {
       await pool.query(computeSchemaSQL);
       vi.stubEnv('MIO_COMPUTE_ENABLED', 'true');

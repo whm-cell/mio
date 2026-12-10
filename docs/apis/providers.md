@@ -1,10 +1,10 @@
-# 用户万联 HTTP 契约
+# 用户服务商 HTTP 契约
 
 [API 导航](index.md)；持久化、迁移、部署适配和验证语义见[用户万联配置](../providers.md)，出站见[万联集成](../integrations/onelink.md)。仅在完整配置供应商域与认证后注册。
 
 ## 本域共同约定
 
-身份来自登录 Cookie 的 Authentication.identity，服务 Bearer 不能替代用户。正文不得自授 owner、配置 ID、URL、header 或权限。写入要求精确允许 Origin 和 application/json；GET 提供 Origin 时也须匹配。OPTIONS 无需登录，需允许 Origin。JSON 最多 8192 字节、10 秒，拒绝额外字段/非法类型；读取正文前完成单次登录鉴权。
+身份来自登录 Cookie 的 Authentication.identity，服务 Bearer 不能替代用户。身份与资源归属取自认证会话。OneLink 使用固定服务地址，自定义服务商通过卡片保存公网 HTTPS Base URL 与认证方式。写入要求精确允许 Origin，JSON 写入使用 application/json。GET 提供 Origin 时也须匹配。OPTIONS 无需登录，需允许 Origin。JSON 最多 8192 字节、10 秒，拒绝额外字段/非法类型；读取正文前完成单次登录鉴权。
 
 错误为 `{error:{code,message,requestId}}`，所有响应 no-store，带 X-Content-Type-Options 与 X-Request-Id，不透传源错误或凭据。通用状态：400 BODY_INVALID/QUERY_INVALID，401 UNAUTHORIZED，403 ORIGIN_DENIED/ORIGIN_REQUIRED，404 NOT_FOUND/PROVIDER_NOT_CONFIGURED，405 METHOD_NOT_ALLOWED，408 BODY_TIMEOUT，413 BODY_TOO_LARGE，415 JSON_REQUIRED，409 PROVIDER_REVISION_CONFLICT，503 PROVIDER_UNAVAILABLE。
 
@@ -16,6 +16,150 @@ ProviderView 保留 `id/type/enabled/hasKey/masked/credentialVersion/revision/de
 - `discovery=null|{credentialVersion,refreshSeq,checkedAt,status,scope:'models-only',ids,error}`：最近完成的本凭据尝试；失败 ids=[]，不能代替 catalog 判断成功快照，升级承接的旧成功通过 catalog 展示。
 
 revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增（平台模型路由更新独立递增路由 `declarationVersion`）；客户端修改先读取最新值。
+
+## GET /api/v1/providers
+
+身份：当前登录用户。
+
+输入：无查询参数。
+
+成功：200 `{customProvidersEnabled,onelink,customProviders}`。`onelink` 为本人 OneLink 配置或 null。各张卡片包含启用状态、`sortOrder`、`modelCount`、水印、凭据状态和 `revision`。OneLink 固定排在首位，模型数按其现有配置目录统计。自定义卡另含名称、Base URL、协议与认证方式。全局关闭后仍可查看已保存的卡片。
+
+错误：见本域共同约定。
+
+副作用：只读。
+
+## GET /api/v1/providers/models
+
+身份：当前登录用户。
+
+输入：可选单个 `category=chat|image|video|voice|music`。
+
+成功：200 `{items,defaults,scenes}`。目录条目沿用 OneLink 目录的用途资格结构，附带 `providerId`、`providerKind` 和 `providerName`。自定义模型引用为 `custom:model:<uuid>`。五类常规默认按已启用服务商重新计算，场景沿用 OneLink 的配置。解析顺序见[服务商规范](../providers.md#自定义服务商)。
+
+错误：无可选默认时，对应用途返回 `unavailableReason=MODEL_DEFAULT_NOT_SET`。请求错误见本域共同约定。
+
+副作用：读取模型、默认项与场景，不修改偏好或访问上游。
+
+## GET /api/v1/providers/custom
+
+身份：当前登录用户。
+
+输入：无查询参数。
+
+成功：200 `{providers}`，包含本人保存的自定义卡片。
+
+错误：见本域共同约定。
+
+副作用：只读。
+
+## POST /api/v1/providers/custom
+
+身份：当前登录用户。
+
+输入：`{displayName,baseUrl,defaultProtocol,authMode,apiKey}`，另可设置 `enabled`、`sortOrder`、`defaultImageWatermark`、`defaultVideoWatermark`。协议为 `openai-chat`、`anthropic-messages` 或 `openai-responses`。Base URL 应包含所需版本前缀，例如 `/v1`。文本调用的 OpenAI 兼容协议使用 `bearer`，Anthropic Messages 支持 `x-api-key` 和 `bearer`。
+
+成功：201 返回脱敏卡片。
+
+错误：403 `CUSTOM_PROVIDER_DISABLED`。单账号满 20 张时返回 409 `PROVIDER_LIMIT_REACHED`。地址不符合公网 HTTPS 要求时返回 400 `PROVIDER_BASE_URL_INVALID`。
+
+副作用：创建卡片并保存加密凭据。
+
+## PATCH /api/v1/providers/custom/{id}
+
+身份：持有该卡的登录用户。
+
+输入：`expectedRevision` 和至少一个要更新的配置字段。名称、地址、协议、认证方式、启停、顺位和水印可单独修改。
+
+成功：200 返回更新后的卡片。
+
+错误：403 `CUSTOM_PROVIDER_DISABLED` 或 409 `PROVIDER_REVISION_CONFLICT`。
+
+副作用：更新本卡并推进 revision。
+
+## PUT /api/v1/providers/custom/{id}/credential
+
+身份：持有该卡的登录用户。
+
+输入：`{expectedRevision,apiKey}`。
+
+成功：200 返回脱敏卡片。
+
+错误：403 `CUSTOM_PROVIDER_DISABLED` 或 409 `PROVIDER_REVISION_CONFLICT`。
+
+副作用：轮换卡片凭据并更新版本。
+
+## DELETE /api/v1/providers/custom/{id}
+
+身份：持有该卡的登录用户。
+
+输入：路径中的卡片 ID。
+
+成功：204。策略关闭时仍可删除。
+
+错误：见本域共同约定。
+
+副作用：在同一事务中删除该卡、卡内模型以及指向该卡的活动默认记录。已有作品及对话历史保留。
+
+## POST /api/v1/providers/custom/{id}/test
+
+身份：持有该卡的登录用户。
+
+输入：卡片 ID。
+
+成功：200 `{provider,status,checkedAt,error,discoveryAvailable,ids,suggestedIds}`。OpenAI 兼容接口读取 `<baseUrl>/models`。Anthropic 中转返回 404 或 405 时，`status=connected` 表示地址可达，`discoveryAvailable=false`，用户可手动录入模型。凭据验证和模型执行需以上游对应请求的结果为准。
+
+错误：403 `CUSTOM_PROVIDER_DISABLED`。上游检查失败时查看脱敏结果。
+
+副作用：发起有界公网探测并记录本次状态。模型由用户显式选择后导入。
+
+## GET /api/v1/providers/custom/{id}/models
+
+身份：持有该卡的登录用户。
+
+输入：卡片 ID，可按用途筛选。
+
+成功：200 `{models}`，包含卡内已保存的模型声明、启用状态和本卡个人默认。
+
+错误：见本域共同约定。
+
+副作用：只读。
+
+## POST /api/v1/providers/custom/{id}/models
+
+身份：持有该卡的登录用户。
+
+输入：`rawModelId`、`usage` 及可选的展示名称、协议声明、启停和个人默认。对话能力接受 `vision`、`contextWindow`、`maxOutputTokens`。
+
+成功：201 `{model,revision}`，revision 为卡片版本。
+
+错误：403 `CUSTOM_PROVIDER_DISABLED`，同卡同用途下重复的原始 ID 返回 409 `PROVIDER_MODEL_ALREADY_EXISTS`。
+
+副作用：保存一个模型。原始 ID 区分大小写，未填写的对话上下文与输出上限分别为 128000 和 8192 tokens。
+
+## PATCH /api/v1/providers/custom/{id}/models/{modelKey}
+
+身份：持有该卡的登录用户。
+
+输入：要修改的模型字段。可更改展示名称、模型声明、启停或 `isDefault`。
+
+成功：200 `{model,revision}`。
+
+错误：403 `CUSTOM_PROVIDER_DISABLED`。不符合用途的模型设置为默认时返回 `MODEL_USAGE_UNSUPPORTED`。
+
+副作用：设置个人默认时，在同一事务中保存卡内该用途的唯一默认和全站活动指向。
+
+## DELETE /api/v1/providers/custom/{id}/models/{modelKey}
+
+身份：持有该卡的登录用户。
+
+输入：路径中的卡片 ID 和模型 UUID。
+
+成功：204。
+
+错误：见本域共同约定。
+
+副作用：删除卡内指定的模型声明，后续请求重新解析默认项。
 
 ## GET /api/v1/providers/onelink
 
@@ -117,4 +261,4 @@ chat `adaptation.metadata.inputModalities` 是部署声明的输入类型，缺�
 
 错误：400 MODEL_USAGE_REQUIRED，404 PROVIDER_NOT_CONFIGURED，409 PROVIDER_DISABLED、PROVIDER_AUTH_REJECTED、MODEL_NOT_FOUND、MODEL_HIDDEN、LEGACY_MODEL_REF_INVALID、ADAPTER_PENDING、MODEL_ROUTE_DISABLED、MODEL_USAGE_UNSUPPORTED、MODEL_DISABLED 或 PROVIDER_REVISION_CONFLICT。语音路径仍保留发现资格错误。
 
-副作用：配置行锁内核对 owner 和 revision，在同一事务修改本人展示信息及用途偏好，组合请求失败不保存任何部分；不联网。纯偏好写入不建个人模型行；展示覆盖按配置和 raw ID 写入。平台模型、路由及验证由各自权威入口维护。部署适配入口见业务规范，无对应普通用户 HTTP 管理入口。
+副作用：配置行锁内核对 owner 和 revision，在同一 OneLink 事务修改本人展示信息及用途偏好，组合请求失败不保存任何部分。设为个人默认成功后，桥接服务同步该用途的全站活动指向。纯偏好写入不建个人模型行；展示覆盖按配置和 raw ID 写入。平台模型、路由及验证由各自权威入口维护。部署适配入口见业务规范，无对应普通用户 HTTP 管理入口。

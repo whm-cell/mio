@@ -154,6 +154,15 @@ export type SceneAvailabilityView =
 
 export const CHAT_PROFILES = ['openai-chat', 'anthropic-messages'] as const;
 export type ChatProfile = (typeof CHAT_PROFILES)[number];
+export type ChatProtocol = ChatProfile | 'openai-responses';
+
+export type CustomProviderAuthMode = 'bearer' | 'x-api-key' | 'token';
+
+interface CustomChatEndpoint {
+  readonly baseUrl: string;
+  readonly authMode: CustomProviderAuthMode;
+  readonly enforcePublicHttps: true;
+}
 /** Evidence for an implemented protocol route; catalog membership is deliberately absent. */
 export type AdaptationSourceKind = 'protocol-reference' | 'runtime-observation';
 export interface ImageCapabilityMetadata {
@@ -335,7 +344,7 @@ export interface ChatSelection {
   readonly modelRef: string;
   readonly modelId: string;
   readonly modelKey?: string;
-  readonly protocol: ChatProfile;
+  readonly protocol: ChatProtocol;
 }
 /** Request-owned memory only. Never serialize this object into logs, receipts or storage. */
 export interface ChatRuntimeSnapshot extends ChatSelection, VerificationSnapshot {
@@ -347,8 +356,9 @@ export interface ChatRuntimeSnapshot extends ChatSelection, VerificationSnapshot
   readonly adaptationVersion: number;
   readonly vendor?: string;
   readonly operation: 'chat';
-  readonly profile: ChatProfile;
+  readonly profile: ChatProtocol;
   readonly submitPath?: string;
+  readonly endpoint?: CustomChatEndpoint;
   readonly maxOutputTokens: number;
   readonly contextWindow?: number;
   readonly cacheRetention?: ChatCacheRetention;
@@ -372,6 +382,7 @@ export function snapshotMaxTokens(snapshot: Pick<ChatRuntimeSnapshot, 'maxOutput
 
 /** Account resources have no model/catalog dependency. Open only for one controlled outbound request. */
 export interface AccountCredentialSnapshot {
+  readonly providerKind?: 'custom' | 'onelink';
   readonly providerConfigId: string;
   readonly credentialVersion: number;
   readonly credential: {

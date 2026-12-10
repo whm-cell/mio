@@ -29,7 +29,11 @@ beforeAll(async () => {
     MIO_PROVIDERS_MASTER_KEY: master,
     MIO_PROVIDERS_MASTER_KEY_ID: 'profile-test-key',
   };
-  for (const file of ['scripts/service/migrate-auth.ts', 'scripts/service/migrate-providers.ts']) {
+  for (const file of [
+    'scripts/service/migrate-auth.ts',
+    'scripts/service/migrate-providers.ts',
+    'scripts/service/migrate-custom-providers.ts',
+  ]) {
     const preview = spawnSync(process.execPath, [file], { env, encoding: 'utf8', timeout: 30000 });
     expect(preview.status, preview.stderr).toBe(0);
     const result = spawnSync(process.execPath, [file, '--apply'], {

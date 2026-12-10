@@ -10,6 +10,7 @@ import * as Auth from '../../src/auth/service.ts';
 import type { Authentication } from '../../src/auth/service.ts';
 import * as Cos from '../../src/integrations/cos.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
+import { customProviderSchemaSQL } from '../../src/custom-providers/storage/schema.ts';
 import { adminSchemaSQL } from '../../src/admin/schema.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { createAdminStore } from '../../src/admin/store.ts';
@@ -25,6 +26,7 @@ it('keeps the real plugin admin PATCH successful after media projection fails, r
   let plugin: Awaited<ReturnType<typeof ctx.plugin>> | undefined;
   try {
     await admin.query(providerSchemaSQL);
+    await admin.query(customProviderSchemaSQL);
     await admin.query(adminSchemaSQL);
     await media.query(assetSchemaSQL);
     const bootstrap = await createAdminStore({ databaseURL: adminDB.url, allowedOrigins: [] });

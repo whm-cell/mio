@@ -16,6 +16,8 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { Pool } from 'pg';
+import { customProviderSchemaSQL } from '../../src/custom-providers/storage/schema.ts';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -76,6 +78,14 @@ export async function packedAuthRuntime(
     providerKeyId?: string;
   } = {},
 ) {
+  if (options.providerMasterKey) {
+    const pool = new Pool({ connectionString: databaseURL });
+    try {
+      await pool.query(customProviderSchemaSQL);
+    } finally {
+      await pool.end();
+    }
+  }
   const directory = await mkdtemp(join(tmpdir(), 'mio-redis-profile-'));
   let packed: string;
   try {

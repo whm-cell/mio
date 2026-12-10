@@ -434,6 +434,30 @@
 
 副作用：在单事务内按乐观锁写入 `mio_admin_global_settings` 并记录 `action='settings.global.update'`、`target_id='auth'` 的审计日志（`summary`、`before_state` 与 `after_state` 均绝不写入 `smsBypassCode` 明文，仅以 `smsBypassCodeMasked` 保存前两位加 `****` 或 `null`）；事务提交后立即热更新内存认证策略快照，无需重启服务即可作用于下一次认证请求（详见[认证 HTTP 契约](auth.md)）。
 
+## GET /api/v1/admin/settings/custom-providers
+
+身份：当前登录管理员。
+
+输入：无查询参数。
+
+成功：200 `{enabled,revision,updatedBy,updatedAt}`。首次设置前返回 `enabled=false`、`revision=0`，更新人和时间均为 null。
+
+错误：见本域共同约定。
+
+副作用：读取自定义服务商策略。
+
+## PATCH /api/v1/admin/settings/custom-providers
+
+身份：当前登录管理员。
+
+输入：`{expectedRevision,enabled}`。版本为读取到的非负整数，开关为布尔值。
+
+成功：200 返回更新后的策略。首次写入版本为 1，此后每次成功更新递增 1。
+
+错误：400 `ADMIN_INPUT_INVALID` 或 409 `SETTINGS_CONFLICT`。冲突后重新读取策略即可取得最新版本。
+
+副作用：在同一事务更新策略并写入操作人、前后状态以及 `action=custom_provider_policy.update`、`target_id=custom_provider_policy` 的审计记录。关闭后立即停止受理新自定义请求，保留已在途任务、用户配置和历史作品。
+
 ## GET /api/v1/admin/compute/summary
 
 身份：当前登录管理员。

@@ -26,8 +26,8 @@ import { document, node, serveCanvas } from './fixture.ts';
 
 const modelId = 'doubao-seedance-2-0';
 const editModelId = 'happyhorse-1.1-video-edit';
-const modelRef = 'onelink:model:seedance';
-const editModelRef = 'onelink:model:happyhorse-edit';
+const modelRef = 'onelink:model:00000000-0000-4000-8000-000000000011';
+const editModelRef = 'onelink:model:00000000-0000-4000-8000-000000000012';
 const capabilities = 'canvas-fixture-capabilities';
 const linkedText = '画面 <参考>&留白';
 const modelText = '<mio_material name="words">画面 &lt;参考&gt;&amp;留白</mio_material>';

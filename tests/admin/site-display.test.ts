@@ -18,6 +18,7 @@ import { createSiteDisplaySnapshot } from '../../src/admin/site-display.ts';
 import { AdminStore, createAdminStore } from '../../src/admin/store.ts';
 import * as Mio from '../../src/plugin.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
+import { customProviderSchemaSQL } from '../../src/custom-providers/storage/schema.ts';
 import { createProviderService } from '../../src/providers/service.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
 import { authDatabase } from '../support/auth-database.ts';
@@ -598,6 +599,7 @@ it('uses the real exact plugin route with the auth Origin list and no user ident
       MIO_ADMIN_ALLOWED_ORIGINS: JSON.stringify([adminOrigin]),
     };
     for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    await pool.query(customProviderSchemaSQL);
     plugin = await ctx.plugin(Mio, { tokenEnv: 'MIO_API_TOKEN', allowedOrigins: [siteOrigin] });
 
     const url = `${base}${publicPath}`;

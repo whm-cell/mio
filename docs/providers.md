@@ -14,7 +14,7 @@
 
 `pnpm providers:migrate` 展示 SQL；`pnpm providers:migrate --apply` 在一个事务内升级并检查。停止旧实例并按库责任备份后执行，启动只读检查，不自动迁移或联网。不兼容结构、约束冲突及迁移失败须核对原数据；失败事务不留下半套可运行结构，不承诺自动降级。
 
-现行表均使用 `mio_provider_` 前缀。`configs` 保存账号归属、凭据密文和刷新记录。`catalog_models` 按 `(provider_type, raw_model_id)` 持有平台模型及其全局唯一的 `model_key` UUID、展示数据、可见开关和来源。`model_routes` 按 `(provider_type, raw_model_id, operation)` 持有精确的原厂协议路由。`model_route_revisions` 记录路由新增、变更、启停、删除及回滚的版本和快照。`models` 保存本人的发现记录、展示覆盖、历史个人 UUID 对照及语音准入数据。
+OneLink 表使用 `mio_provider_` 前缀。`configs` 保存账号归属、凭据密文和刷新记录。`catalog_models` 按 `(provider_type, raw_model_id)` 持有平台模型及其全局唯一的 `model_key` UUID、展示数据、可见开关和来源。`model_routes` 按 `(provider_type, raw_model_id, operation)` 持有精确的原厂协议路由。`model_route_revisions` 记录路由新增、变更、启停、删除及回滚的版本和快照。`models` 保存本人的发现记录、展示覆盖、历史个人 UUID 对照及语音准入数据。
 
 `model_preferences` 按 `(provider_id, raw_model_id, usage)` 保存偏好，部分唯一索引保证每个账号每种用途至多一个默认。`model_verifications` 按 `(provider_id, raw_model_id, operation)` 记录实测。两者直接外键关联 `configs(id)`，即使没有个人发现行也可保存。各表按 C collation 精确匹配 raw ID。
 
@@ -33,6 +33,14 @@
 旧 92 项数据原样保存在[测试参考](../tests/providers/fixtures/onelink-legacy-snapshot.ts)，不为任何用户 seed 成员或适配。生产代码和构建不依赖该文件；构建先清理生成的 dist，防止已移出模块残留在包中。
 
 供应商迁移同时创建或升级 `mio_provider_voices`、`mio_provider_voice_catalogs`、`mio_audio_jobs` 和 `mio_audio_records`，并扩展路由、验证和修订表的操作约束。同库启动检查对应类型与操作约束。按资产配置登记和读取试听、复刻样本、成品资产。启用管理后台时，使用它的显式迁移更新路由模板的操作约束。[音频 API](apis/audio.md) · [管理 API](apis/admin.md)
+
+## 自定义服务商
+
+部署时使用同一供应商数据库和主密钥，独立执行 `pnpm custom-providers:migrate --apply`。插件持有 `mio_custom_provider_policy`、`mio_custom_provider_configs`、`mio_custom_provider_models`、`mio_custom_provider_active_defaults`。策略初始关闭，由管理后台热更新。用户可同时启用多张卡，每个账号最多 20 张。凭据以 AES-256-GCM 和独立用途 `mio:custom-provider:credential:1` 加密，并绑定用户、卡片和凭据版本。账号注销时先停用卡片并清空密文，再分批清理账号的插件业务数据。
+
+对话路由由卡内模型声明选择 Chat Completions、Messages 或 Responses。Base URL 包含版本前缀。文本请求和模型发现仅连接经 DNS 检查的公网 HTTPS 地址。通用对话、视觉对话、漫剧和画布文本沿同一模型引用选取通道。漫剧冻结该卡的密文和协议快照。新建对话模型时，默认上下文窗口为 128000 tokens，最大输出为 8192 tokens。
+
+每张卡分别保存各用途的个人默认。聚合目录优先取活动卡的有效个人默认，其次在已启用的卡中选择有效个人默认，再尝试可执行且匹配平台默认的模型。同级先取 OneLink，其次按自定义卡的 `sort_order` 和 `created_at` 升序。平台匹配只比较原始模型 ID 或最后一个斜杠后的名称，忽略大小写。没有候选时返回 `MODEL_DEFAULT_NOT_SET`。音乐默认沿用 `ADAPTER_PENDING` 预设，纯扩图模型只能用于扩图场景。接口见[服务商目录](apis/providers.md#get-apiv1providersmodels)。
 
 ## 智能超清
 

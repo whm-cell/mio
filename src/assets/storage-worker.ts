@@ -29,7 +29,11 @@ export function startStorageReconciliation(
       const owners = await store.owners(cursor);
       for (const owner of owners) {
         if (closed) return;
-        await syncOwner(owner).catch(() => log.warn('STORAGE_OWNER_RECONCILIATION_UNAVAILABLE'));
+        await syncOwner(owner).catch((error: unknown) =>
+          log.warn('STORAGE_OWNER_RECONCILIATION_UNAVAILABLE', {
+            errorName: error instanceof Error ? error.name : undefined,
+          }),
+        );
         cursor = owner;
       }
       if (owners.length < 10) {

@@ -393,7 +393,7 @@ it.each(['native-create', 'native-flush', 'metadata-ready'] as const)(
     const initial = model.requests.length;
     const createFailure =
       failure === 'native-create'
-        ? vi.spyOn(ctx.mioKernel, 'create').mockRejectedValueOnce(new Error('private-create'))
+        ? vi.spyOn(ctx.mioKernel, 'create').mockRejectedValueOnce(new TypeError('private-create'))
         : undefined;
     const detach =
       failure === 'native-flush'
@@ -405,10 +405,29 @@ it.each(['native-create', 'native-flush', 'metadata-ready'] as const)(
       await observer.query(
         `CREATE FUNCTION mio_fail_ready() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.state='ready' THEN RAISE EXCEPTION 'private-ready'; END IF; RETURN NEW; END $$; CREATE TRIGGER mio_fail_ready BEFORE UPDATE ON mio_conversations FOR EACH ROW EXECUTE FUNCTION mio_fail_ready()`,
       );
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     try {
       const response = await call('/api/v1/conversations', {});
       expect(response.status).toBe(503);
-      expect(await response.json()).toMatchObject({ error: { code: 'CONVERSATION_UNKNOWN' } });
+      expect(await response.json()).toEqual({
+        error: {
+          code: 'CONVERSATION_UNKNOWN',
+          message: 'CONVERSATION_UNKNOWN',
+          requestId: response.headers.get('x-request-id'),
+        },
+      });
+      const logs = stderr.mock.calls
+        .map(([chunk]) => String(chunk))
+        .filter((line) => line.includes('"event":"CONVERSATION_ENGINE_FAILED"'));
+      expect(logs).toHaveLength(1);
+      expect(JSON.parse(logs[0]!)).toMatchObject({
+        level: 'error',
+        component: 'conversations',
+        event: 'CONVERSATION_ENGINE_FAILED',
+      });
+      if (failure === 'native-create')
+        expect(JSON.parse(logs[0]!)).toHaveProperty('errorName', 'TypeError');
+      expect(logs[0]).not.toMatch(/private-(?:create|flush|ready)|stack/);
       const rows = (
         await observer.query<{ id: string; state: string }>(
           'SELECT id,state FROM mio_conversations',
@@ -423,6 +442,7 @@ it.each(['native-create', 'native-flush', 'metadata-ready'] as const)(
       expect((await send(rows[0]!.id, 'failed-create', 'must not execute')).status).toBe(409);
       expect(model.requests.length).toBe(initial);
     } finally {
+      stderr.mockRestore();
       createFailure?.mockRestore();
       detach?.();
       if (failure === 'metadata-ready')
@@ -433,6 +453,49 @@ it.each(['native-create', 'native-flush', 'metadata-ready'] as const)(
     expect(await create()).toBeTruthy();
   },
 );
+
+it('logs an unexpected fork engine error and preserves known fork failures', async () => {
+  const id = await create();
+  script.push(textResponse('settled turn'));
+  expect((await send(id, 'fork-log-turn', 'source turn')).status).toBe(202);
+  expect((await terminal(id, 'fork-log-turn')).status).toBe('completed');
+
+  const secret = 'fixture-private-fork';
+  const materialize = vi
+    .spyOn(ctx.mioKernel, 'createFork')
+    .mockRejectedValueOnce(new TypeError(`https://fixture.invalid/?token=${secret}`))
+    .mockRejectedValueOnce(new ConversationError(409, 'CONVERSATION_BUSY', secret));
+  const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+  try {
+    for (const [requestId, status, code] of [
+      ['fork-unexpected', 503, 'CONVERSATION_UNKNOWN'],
+      ['fork-known', 409, 'CONVERSATION_BUSY'],
+    ] as const) {
+      const response = await call(path(id, 'forks'), { requestId });
+      expect(response.status).toBe(status);
+      expect(await response.json()).toEqual({
+        error: { code, message: code, requestId: response.headers.get('x-request-id') },
+      });
+    }
+    expect(materialize).toHaveBeenCalledTimes(2);
+    const logs = stderr.mock.calls
+      .map(([chunk]) => String(chunk))
+      .filter((line) => /"event":"CONVERSATION_(ENGINE|HTTP)_FAILED"/.test(line));
+    expect(logs).toHaveLength(1);
+    expect(JSON.parse(logs[0]!)).toEqual({
+      timestamp: expect.any(String),
+      level: 'error',
+      service: 'app',
+      component: 'conversations',
+      event: 'CONVERSATION_ENGINE_FAILED',
+      errorName: 'TypeError',
+    });
+    expect(logs[0]).not.toMatch(/fixture-private|fixture\.invalid|token|stack/);
+  } finally {
+    stderr.mockRestore();
+    materialize.mockRestore();
+  }
+});
 
 it('fails closed on corrupt durable public history without exposing native diagnostics', async () => {
   const id = await create();

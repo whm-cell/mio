@@ -667,6 +667,7 @@ it('takes one encrypted snapshot of ordered inpaint candidates independent of pe
   expect(catalog.scenes).toEqual({
     'image.smart_upscale': { available: false, reason: 'SCENE_NOT_ENABLED' },
     'image.inpaint': { available: true },
+    'image.outpaint': { available: false, reason: 'SCENE_NOT_ENABLED' },
   });
   expect(catalog.items.map((item) => item.modelId)).toEqual([fallbackId]);
   expect(JSON.stringify(catalog)).not.toContain(primary.modelKey);

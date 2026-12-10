@@ -4,6 +4,7 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
 import type {
   ConversationImageJobView,
+  ConversationImageModelSummary,
   ConversationImageTools,
   ConversationRun,
 } from '../../src/conversations/contracts.ts';
@@ -66,6 +67,46 @@ it('preserves historical image request IDs for call identity and explicit operat
   expect(createImage.mock.calls.map(([actor]) => actor)).toEqual(
     Array(3).fill({ userId: run.userId }),
   );
+});
+
+it('lists routes with generate capability and keeps outpaint outside the image tools', async () => {
+  const { definitions, listModels } = fixture();
+  const expand: ConversationImageModelSummary = {
+    modelRef: 'onelink:model:expand',
+    modelId: 'expand',
+    name: 'Expand',
+    vendor: 'kling',
+    driver: 'kling-images',
+    supportedOperations: ['outpaint'],
+    requiresAsync: true,
+    maxN: 1,
+    allowExplicitN: true,
+    allowedSizes: null,
+    defaultSize: null,
+    allowCustomDimensions: false,
+    allowedAspectRatios: [],
+    maxReferenceImages: 1,
+    allowGenerateReferences: false,
+    allowMaskPng: false,
+    allowedQualities: [],
+    allowedBackgrounds: [],
+    allowedOutputFormats: [],
+  };
+  const mixed: ConversationImageModelSummary = {
+    ...expand,
+    modelRef: 'onelink:model:mixed',
+    modelId: 'mixed',
+    name: 'Mixed',
+    vendor: 'openai',
+    driver: 'openai-images',
+    supportedOperations: ['generate', 'edit', 'outpaint'],
+    requiresAsync: false,
+  };
+  listModels.mockResolvedValue([mixed, expand]);
+  const list = definitions.get('list_image_models')!;
+  await expect(list.execute({}, execution('call-1'))).resolves.toEqual({
+    models: [{ ...mixed, supportedOperations: ['generate', 'edit'] }],
+  });
 });
 
 it('keeps image errors at the established public code boundary', async () => {

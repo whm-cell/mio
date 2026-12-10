@@ -432,10 +432,27 @@ it('seeds dynamic DB protocol templates once, supports full template CRUD, and n
     'happyhorse-videos',
   ]);
   expect(list1.drivers.audio).toEqual(['minimax-voices', 'minimax-tts', 'minimax-clone']);
-  expect(list1.items).toHaveLength(18);
+  expect(list1.items).toHaveLength(19);
   expect(
     list1.items.filter(({ routeTemplate }) => routeTemplate.operation === 'image.generate'),
-  ).toHaveLength(6);
+  ).toHaveLength(7);
+  expect(list1.items.find((item) => item.templateKey === 'kling-expand')).toMatchObject({
+    label: '可灵 Kling 原生扩图异步模板',
+    routeTemplate: {
+      driver: 'kling-images',
+      submitPath: '/kling/v1/images/editing/expand',
+      queryPathTemplate: '/kling/v1/images/editing/expand/{task_id}',
+      paramSpec: {
+        supportedOperations: ['outpaint'],
+        requiresAsync: true,
+        maxReferenceImages: 1,
+        allowGenerateReferences: false,
+        allowOutpaintGeometry: true,
+        async: { operations: ['outpaint'], maxQueries: 120, maxAgeSeconds: 600 },
+      },
+      requestDefaults: { referenceFormat: 'image' },
+    },
+  });
   const openaiTpl = list1.items.find((i) => i.templateKey === 'openai-images')!;
   expect(openaiTpl.routeTemplate.paramSpec).toMatchObject({
     allowedSizes: ['1K', '2K', '3K', '4K'],

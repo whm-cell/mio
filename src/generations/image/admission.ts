@@ -411,9 +411,10 @@ export function createGenerationAdmission(
       typeof selection === 'string' ? { kind: 'model' as const, modelRef: selection } : selection;
     if (!target || (target.kind !== 'model' && target.kind !== 'scene')) inputError();
     const smartUpscale = target.kind === 'scene' && target.sceneKey === 'image.smart_upscale';
+    const outpaint = target.kind === 'scene' && target.sceneKey === 'image.outpaint';
     if (
       target.kind === 'scene' &&
-      ((history === undefined && !(workbench && smartUpscale)) ||
+      ((history === undefined && !(workbench && (smartUpscale || outpaint))) ||
         typeof target.sceneKey !== 'string' ||
         target.sceneKey.length === 0)
     )
@@ -425,15 +426,29 @@ export function createGenerationAdmission(
       workbench && target.kind === 'scene'
         ? { kind: target.kind, sceneKey: target.sceneKey }
         : routeIdentity;
-    const replayOnly = validateRequest(requestId, routeIdentity, intent, workbench, smartUpscale);
-    const upscaleReferences = smartUpscale ? references(intent) : undefined;
+    const replayOnly = validateRequest(
+      requestId,
+      routeIdentity,
+      intent,
+      workbench && !outpaint,
+      smartUpscale,
+    );
+    const sceneReferences = smartUpscale || outpaint ? references(intent) : undefined;
+    if (sceneReferences && (sceneReferences.ids.length !== 1 || !isUuidV4(sceneReferences.ids[0]!)))
+      inputError();
     if (
-      upscaleReferences &&
+      smartUpscale &&
       (!isSmartUpscaleSize(intent.size) ||
-        upscaleReferences.ids.length !== 1 ||
-        !isUuidV4(upscaleReferences.ids[0]!) ||
         ['maskAssetId', 'geometry', 'operation', 'async', 'n'].some((key) =>
           Object.hasOwn(intent, key),
+        ))
+    )
+      inputError();
+    if (
+      outpaint &&
+      (intent.geometry === undefined ||
+        Object.keys(intent).some(
+          (key) => !['prompt', 'imageAssetId', 'imageAssetIds', 'geometry'].includes(key),
         ))
     )
       inputError();
@@ -491,8 +506,7 @@ export function createGenerationAdmission(
       const providers = provider();
       if (!providers)
         throw new GenerationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
-      const httpReferences =
-        upscaleReferences ?? (tool ? undefined : references(intent, workbench));
+      const httpReferences = sceneReferences ?? (tool ? undefined : references(intent, workbench));
       tool?.signal.throwIfAborted();
       const snapshot =
         target.kind === 'model'
@@ -519,7 +533,11 @@ export function createGenerationAdmission(
         requested ?? (!smartUpscale && (tool || history) ? 'edit' : undefined);
       const routeCandidates = (scene?.candidates ?? [model!]).flatMap((candidate) => {
         const route = candidate.route;
-        const options = smartUpscale ? smartUpscaleParameters(route, parameters) : parameters;
+        const options = smartUpscale
+          ? smartUpscaleParameters(route, parameters)
+          : outpaint && route.requiresAsync
+            ? { ...parameters, async: true }
+            : parameters;
         if (
           !options ||
           (scene &&

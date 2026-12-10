@@ -77,7 +77,8 @@ export function createGenerationHandler(
           return;
         }
         const selection =
-          value.sceneKey === 'image.smart_upscale' && !Object.hasOwn(value, 'modelRef')
+          (value.sceneKey === 'image.smart_upscale' || value.sceneKey === 'image.outpaint') &&
+          !Object.hasOwn(value, 'modelRef')
             ? { kind: 'scene' as const, sceneKey: value.sceneKey }
             : typeof value.modelRef === 'string' && !Object.hasOwn(value, 'sceneKey')
               ? value.modelRef

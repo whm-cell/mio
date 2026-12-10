@@ -41,6 +41,7 @@ import {
   bindImageSceneFixture,
   findFixtureRoute,
   makeChatRouteFixture,
+  makeKlingExpandRoute,
 } from '../providers/fixtures/onelink-routes-fixture.ts';
 import { protocolResponse } from '../onelink/fixture.ts';
 
@@ -3065,12 +3066,11 @@ it('sends the six-layer three_view compiler upstream while candidates, task view
   ]);
 });
 
-it('outpaints the selected subject candidate through its declared native image route', async () => {
+it('outpaints only the selected subject candidate through the platform scene', async () => {
   const p = await project();
   const s = await subject(p.id);
   const subjectPath = path(s.id);
-  const modelId = 'gpt-image-2';
-  const modelRef = await f.imageModel(f.owner.userId, modelId);
+  const modelRef = await f.imageModel();
   const generated = await json<Task>(
     await call(`${subjectPath}/generations`, {
       requestId: randomUUID(),
@@ -3080,72 +3080,94 @@ it('outpaints the selected subject candidate through its declared native image r
     202,
   );
   expect(await task(p.id, generated.id)).toMatchObject({ state: 'succeeded' });
-  const original = f.objects.putImage.mock.calls.at(-1)![1];
+  const original = Buffer.from(f.objects.putImage.mock.calls.at(-1)![1]);
   const candidates = async () =>
     (await json<{ items: CandidateRow[] }>(await call(`${subjectPath}/candidates`))).items;
   const [source] = await candidates();
-  const geometry = { left: 16, top: 0, right: 32, bottom: 0 };
+  const geometry = { left: 3, top: 0, right: 0, bottom: 1 };
   const input = {
     requestId: randomUUID(),
     baseRevision: (await get(s.id)).revision,
     candidateId: source!.id,
     mode: 'model',
-    modelRef,
     instruction: '延伸两侧的背景',
     operation: 'outpaint',
     parameters: { geometry },
   };
   const edit = (body: unknown) => call(`${subjectPath}/candidate-edits`, body);
   const calls = f.imageTransport.mock.calls.length;
-  expect(
-    await json(await edit({ ...input, parameters: { geometry: { ...geometry, left: -1 } } }), 400),
-  ).toMatchObject({ error: { code: 'BODY_INVALID' } });
-  const rejected = await json<Task>(await edit(input), 202);
-  expect(await task(p.id, rejected.id)).toMatchObject({
-    state: 'failed',
-    output: [{ status: 'failed', errorCode: 'IMAGE_OPERATION_UNSUPPORTED', candidateIds: [] }],
+  for (const invalid of [
+    { ...input, modelRef },
+    { ...input, modelRef: null },
+    { ...input, parameters: { geometry: { ...geometry, left: -1 } } },
+    { ...input, parameters: { geometry, maskAssetId: source!.assetId } },
+    { ...input, parameters: { geometry, async: true } },
+  ]) {
+    expect(await json(await edit(invalid), 400)).toMatchObject({
+      error: { code: 'BODY_INVALID' },
+    });
+  }
+  expect(await json(await edit(input), 409)).toMatchObject({
+    error: { code: 'SCENE_NOT_ENABLED' },
   });
+  expect(
+    (await f.pool.query('SELECT id FROM mio_drama_tasks WHERE request_id=$1', [input.requestId]))
+      .rows,
+  ).toEqual([]);
   expect(f.imageTransport).toHaveBeenCalledTimes(calls);
 
   const provider = vi.mocked(createProviderService).mock.results.at(-1)!.value as ReturnType<
     typeof createProviderService
   >;
-  const declaration = findFixtureRoute(modelId, 'image.generate');
-  await provider.importRoutes([
-    {
-      ...declaration,
-      paramSpec: {
-        ...declaration.paramSpec,
-        supportedOperations: ['generate', 'edit', 'outpaint'],
-        allowOutpaintGeometry: true,
-      },
-    },
-  ]);
-  const catalog = await provider.catalog(f.owner, 'image');
-  const started = await json<Task>(
-    await edit({
-      ...input,
-      requestId: randomUUID(),
-      modelRef: catalog.items.find((item) => item.modelId === modelId)!.modelRef,
-    }),
-    202,
-  );
-  const finished = await task(p.id, started.id);
-  const items = await candidates();
-  const edited = items.find((item) => item.taskId === finished.id);
-  expect(items).toHaveLength(2);
-  expect(items).toContainEqual(source);
-  expect(edited).toMatchObject({ source: 'edited', displayPrompt: null });
-  expect(finished).toMatchObject({
-    state: 'succeeded',
-    output: [{ status: 'succeeded', candidateIds: [edited?.id] }],
-  });
-  expect(f.imageTransport).toHaveBeenCalledTimes(calls + 1);
-  const body = await new Response(f.imageTransport.mock.calls.at(-1)![1]?.body).formData();
-  expect(JSON.parse(String(body.get('geometry')))).toEqual(geometry);
-  expect(Buffer.from(await (body.get('image') as File).arrayBuffer())).toEqual(
-    Buffer.from(original),
-  );
+  const sceneKey = 'image.outpaint';
+  const route = makeKlingExpandRoute('subject-expand-private');
+  await bindImageSceneFixture(f.pool, provider, sceneKey, [route]);
+  const upstream = 'subject-expand';
+  f.imageTransport
+    .mockResolvedValueOnce(Response.json({ code: 0, data: { task_id: upstream } }))
+    .mockResolvedValueOnce(
+      Response.json({
+        code: 0,
+        data: {
+          task_id: upstream,
+          task_status: 'succeed',
+          task_result: { images: [{ url: 'https://cdn.kling.example/subject.png' }] },
+        },
+      }),
+    );
+  try {
+    const started = await json<Task>(await edit(input), 202);
+    expect(started).toMatchObject({ sceneKey, modelRef: null });
+    const finished = await task(p.id, started.id);
+    const items = await candidates();
+    const edited = items.find((item) => item.taskId === finished.id);
+    expect(items).toHaveLength(2);
+    expect(items).toContainEqual(source);
+    expect(edited).toMatchObject({ source: 'edited', displayPrompt: null });
+    expect(finished).toMatchObject({
+      state: 'succeeded',
+      output: [{ status: 'succeeded', candidateIds: [edited?.id] }],
+    });
+    const [url, options] = f.imageTransport.mock.calls[calls]!;
+    expect(new URL(String(url)).pathname).toBe(route.submitPath);
+    expect(JSON.parse(String(options?.body))).toEqual({
+      model_name: route.rawModelId,
+      prompt: input.instruction,
+      image: original.toString('base64'),
+      n: 1,
+      left_expansion_ratio: 1,
+      up_expansion_ratio: 0,
+      right_expansion_ratio: 0,
+      down_expansion_ratio: 0.5,
+    });
+    await f.pool.query('UPDATE mio_provider_scene_bindings SET enabled=false WHERE scene_key=$1', [
+      sceneKey,
+    ]);
+    expect(await json(await edit(input), 202)).toEqual(started);
+    expect(f.imageTransport).toHaveBeenCalledTimes(calls + 2);
+  } finally {
+    await f.pool.query('DELETE FROM mio_provider_scene_bindings WHERE scene_key=$1', [sceneKey]);
+  }
 }, 15000);
 
 it('admits masked subject edits through the platform scene and replays the accepted task after disable', async () => {

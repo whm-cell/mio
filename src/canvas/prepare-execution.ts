@@ -134,15 +134,11 @@ export async function prepareImage(
 ): Promise<Extract<PreparedExecution, { routeTarget: ImageRouteTarget }>> {
   if (sources.some((source) => source.materialId !== null))
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_IMAGE_REFERENCE_UNSUPPORTED');
-  const operation =
-    input.operation === 'image.outpaint'
-      ? 'outpaint'
-      : input.operation === 'image.edit'
-        ? 'edit'
-        : 'generate';
+  const operation = input.operation === 'image.edit' ? 'edit' : 'generate';
   const { imageAssetId, imageAssetIds, maskAssetId, prompt, ...options } = input.parameters;
-  const smartUpscale = input.operation === 'image.smart_upscale';
-  const savedInputs = smartUpscale
+  const explicitSourceOnly =
+    input.operation === 'image.smart_upscale' || input.operation === 'image.outpaint';
+  const savedInputs = explicitSourceOnly
     ? []
     : (
         await client.query<{
@@ -176,7 +172,7 @@ export async function prepareImage(
   }
 
   // The source positions stay distinct. The image admission API accepts each underlying ID once.
-  const references = smartUpscale
+  const references = explicitSourceOnly
     ? explicit
     : [
         ...new Set([
@@ -193,7 +189,7 @@ export async function prepareImage(
     displayPrompt: prompt ?? null,
     parameters: {
       ...options,
-      ...(smartUpscale ? {} : { operation }),
+      ...(explicitSourceOnly ? {} : { operation }),
       ...(references.length === 0 ? {} : { imageAssetIds: references }),
       ...(maskAssetId === undefined ? {} : { maskAssetId }),
     },

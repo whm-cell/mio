@@ -6,6 +6,7 @@ import { canonicalMedia } from '../../src/compute/media/model.ts';
 import {
   bindImageSceneFixture,
   findFixtureRoute,
+  makeKlingExpandRoute,
 } from '../providers/fixtures/onelink-routes-fixture.ts';
 import { generationFixture } from '../generations/fixture.ts';
 import { document, node, serveCanvas } from './fixture.ts';
@@ -143,6 +144,107 @@ it('upscales only the explicit source while freezing the linked text and output 
     await f.close();
   }
 });
+
+it('preflights outpaint and dispatches only the explicit source and frozen pixel geometry', async () => {
+  const f = await generationFixture();
+  let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
+  try {
+    const images = await f.start();
+    api = await serveCanvas(
+      f.database.url,
+      f.actor,
+      randomUUID(),
+      false,
+      undefined,
+      images,
+      f.objects,
+      undefined,
+      undefined,
+      f.provider,
+    );
+    const { firstCanvasId } = await api.project();
+    const path = 'canvases/' + firstCanvasId;
+    const [source, slot] = await Promise.all([f.addImageSource(), f.addImageSource()]);
+    await f.pool.query("UPDATE mio_assets SET staging_key='mio/staging/'||id WHERE owner_id=$1", [
+      f.actor.userId,
+    ]);
+    const updated = await api.request(path, 'PATCH', {
+      requestId: randomUUID(),
+      baseRevision: 0,
+      document: {
+        ...document([
+          node('expand', 'image', { references: [{ assetId: slot.assetId }] }),
+          node('linked', 'image'),
+        ]),
+        businessBindings: [bound('linked', 'expand', 'reference', 0)],
+      },
+    });
+    expect(updated.status, await updated.clone().text()).toBe(200);
+    const sceneKey = 'image.outpaint';
+    const route = makeKlingExpandRoute('canvas-expand-private');
+    const geometry = { left: 3, top: 0, right: 0, bottom: 1 };
+    const body = {
+      requestId: randomUUID(),
+      nodeId: 'expand',
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      operation: sceneKey,
+      parameters: { imageAssetId: source.assetId, geometry, prompt: '延伸背景' },
+    };
+    const submit = (payload: object) => api!.request(path + '/executions', 'POST', payload);
+    for (const invalid of [
+      { ...body, modelRef: null },
+      { ...body, modelRef: f.modelRef },
+      ...[
+        { prompt: undefined },
+        { prompt: '   ' },
+        { imageAssetId: undefined },
+        { imageAssetIds: [source.assetId] },
+        { geometry: { ...geometry, left: -1 } },
+        { geometry: { ...geometry, left: 0, bottom: 0 } },
+        { size: '2K' },
+        { maskAssetId: source.assetId },
+      ].map((extra) => ({ ...body, parameters: { ...body.parameters, ...extra } })),
+    ]) {
+      const rejected = await submit(invalid);
+      expect(rejected.status).toBe(400);
+      expect(await rejected.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
+    }
+    const unavailable = await submit(body);
+    expect(unavailable.status).toBe(409);
+    expect(await unavailable.json()).toMatchObject({ error: { code: 'SCENE_NOT_ENABLED' } });
+    expect((await f.pool.query('SELECT id FROM mio_canvas_executions')).rows).toEqual([]);
+    await bindImageSceneFixture(f.pool, f.provider, sceneKey, [route]);
+
+    const response = await submit(body);
+    expect(response.status, await response.clone().text()).toBe(202);
+    const accepted = await response.json();
+    expect(accepted).toMatchObject({ operation: sceneKey, usedInputs: [] });
+    const execution = async () =>
+      (await api!.request(path + '/executions/' + accepted.executionId)).json();
+    await expect.poll(execution, { timeout: 7000 }).toMatchObject({
+      status: 'succeeded',
+      outputs: [{ index: 0, assetId: expect.any(String) }],
+    });
+    expect(f.asyncTransport.submit).toHaveBeenCalledOnce();
+    expect(f.asyncTransport.submit.mock.calls[0]![0]).toEqual({
+      model: route.rawModelId,
+      operation: 'outpaint',
+      async: true,
+      geometry,
+      prompt: body.parameters.prompt,
+      images: [expect.objectContaining({ assetId: source.assetId })],
+    });
+    await f.pool.query('UPDATE mio_provider_scene_bindings SET enabled=false WHERE scene_key=$1', [
+      sceneKey,
+    ]);
+    expect(await (await submit(body)).json()).toEqual(accepted);
+    expect(f.asyncTransport.submit).toHaveBeenCalledOnce();
+  } finally {
+    await api?.stopExecutions();
+    await f.close();
+  }
+}, 15000);
 
 it('freezes ordered selected sources, materializes four outputs, and preserves a manual selection on late settlement', async () => {
   const f = await generationFixture();
@@ -664,11 +766,8 @@ it('uses stored slot order, delegates a PNG mask, and records a client transform
       modelRef: f.modelRef,
       parameters: { prompt: '扩图', geometry: { left: 64, top: 0, right: 0, bottom: 0 } },
     });
-    const outpaint = await unsupported.json();
-    await expect
-      .poll(async () => (await detail(outpaint.executionId)).status, { timeout: 6000 })
-      .toBe('failed');
-    expect((await detail(outpaint.executionId)).errorCode).toBe('IMAGE_OPERATION_UNSUPPORTED');
+    expect(unsupported.status).toBe(400);
+    expect(await unsupported.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
     expect(f.transport).toHaveBeenCalledTimes(1);
 
     const source = (await detail(edited.executionId)).outputs[0].assetId;

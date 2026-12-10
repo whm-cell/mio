@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import sharp from 'sharp';
 import { createImageDecoder } from '../../src/generations/image/decode.ts';
 import { registerVendorRoutingCases } from './protocol-fixture.ts';
 import { describe, expect, it, vi } from 'vitest';
@@ -8,16 +9,21 @@ import {
   validateImageInputByRoute,
   validateImageRouteConfig,
   type ImageDriver,
+  type ImageInput,
   type ImageRouteConfig,
 } from '../../src/generations/image/contracts.ts';
 import {
   createRoutedImageProtocol,
+  defaultRouteAsyncTransport,
   type ReadImage,
 } from '../../src/integrations/onelink/router.ts';
 import { createRoutedKlingImageProtocol } from '../../src/integrations/onelink/kling/index.ts';
 import { createRoutedViduImageProtocol } from '../../src/integrations/onelink/vidu/index.ts';
 import { validateModelRouteEntry } from '../../src/providers/onelink/router.ts';
-import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
+import {
+  findFixtureRoute,
+  makeKlingExpandRoute,
+} from '../providers/fixtures/onelink-routes-fixture.ts';
 
 type ImageDownload = typeof withPublicHttps;
 
@@ -161,6 +167,37 @@ const KLING_MINIMAL_ROUTE: ImageRouteConfig = {
   requestDefaults: {},
   outputSpec: { fixedOutputFormat: null },
 };
+
+const expandDefinition = makeKlingExpandRoute('arbitrary-kling-expand-model');
+const KLING_EXPAND_ROUTE: ImageRouteConfig = {
+  ...KLING_MINIMAL_ROUTE,
+  submitPath: expandDefinition.submitPath,
+  queryPathTemplate: expandDefinition.queryPathTemplate,
+  paramSpec: { ...expandDefinition.paramSpec, maxN: 2 },
+  requestDefaults: { referenceFormat: 'image' },
+};
+
+const expandInput: ImageInput = {
+  model: expandDefinition.rawModelId,
+  prompt: 'Extend the scene on each side.',
+  operation: 'outpaint',
+  async: true,
+  geometry: { left: 8, top: 48, right: 16, bottom: 64 },
+  images: [
+    {
+      assetId: '00000000-0000-4000-8000-000000000001',
+      key: 'mio/raw/00000000-0000-4000-8000-000000000001/00000000-0000-4000-8000-000000000002',
+      sizeBytes: 4096,
+      etag: 'etag',
+      contentType: 'image/jpeg',
+    },
+  ],
+};
+
+function testKlingExpand(transport: typeof fetch, read: ReadImage, download?: ImageDownload) {
+  const protocol = defaultRouteAsyncTransport(KLING_EXPAND_ROUTE, transport, read, download);
+  return createRoutedImageProtocol(KLING_EXPAND_ROUTE, 'outpaint', transport, read, protocol);
+}
 
 function testVidu(transport: typeof fetch, read: ReadImage, customDownload?: ImageDownload) {
   return createRoutedViduImageProtocol(
@@ -1527,6 +1564,182 @@ describe('Routed vendor image protocols', () => {
     ]) {
       expect(validateImageInputByRoute(invalid, noSizeRoute)).toBe(false);
     }
+  });
+
+  it('submits original bytes with EXIF-oriented geometry and resumes existing Kling queries', async () => {
+    const source = await sharp({
+      create: { width: 160, height: 80, channels: 3, background: 'blue' },
+    })
+      .withMetadata({ orientation: 6 })
+      .jpeg()
+      .toBuffer();
+    const paddedSource = Buffer.concat([Buffer.from('prefix'), source, Buffer.from('suffix')]);
+    const read = vi.fn<ReadImage>().mockResolvedValue(paddedSource.subarray(6, 6 + source.length));
+    const endpoint = 'https://api.onelinkai.cloud/kling/v1/images/editing/expand';
+    const resultUrl = 'https://cdn.kling.example/expanded.jpg';
+    const transport = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ code: 0, data: { task_id: 'expand-17' } }))
+      .mockResolvedValueOnce(
+        Response.json({ code: 0, data: { task_id: 'expand-17', task_status: 'processing' } }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          code: 0,
+          data: {
+            task_id: 'expand-17',
+            task_status: 'succeed',
+            task_result: { images: [{ url: resultUrl }] },
+          },
+        }),
+      );
+    const downloaded: string[] = [];
+    const download: ImageDownload = async (url, _signal, consume) => {
+      downloaded.push(url.href);
+      return consume(
+        new Response(new Uint8Array(source), { headers: { 'Content-Type': 'image/jpeg' } }),
+      );
+    };
+    expect(validateImageInputByRoute(expandInput, KLING_EXPAND_ROUTE)).toBe(true);
+    const submitted = await testKlingExpand(transport, read, download).submitAsync(
+      expandInput,
+      key,
+    );
+    expect(submitted).toMatchObject({ state: 'submitted', upstreamTaskId: 'expand-17' });
+    expect(read).toHaveBeenCalledExactlyOnceWith(expandInput.images![0], expect.any(AbortSignal));
+    expect(transport).toHaveBeenNthCalledWith(
+      1,
+      endpoint,
+      expect.objectContaining({
+        method: 'POST',
+        redirect: 'error',
+        headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+      }),
+    );
+    expect(JSON.parse(String(transport.mock.calls[0]?.[1]?.body))).toEqual({
+      model_name: expandInput.model,
+      prompt: expandInput.prompt,
+      image: source.toString('base64'),
+      n: 1,
+      up_expansion_ratio: 0.3,
+      down_expansion_ratio: 0.4,
+      left_expansion_ratio: 0.1,
+      right_expansion_ratio: 0.2,
+    });
+
+    const recovered = testKlingExpand(transport, read, download);
+    await expect(recovered.queryAsync(expandInput, key, 'expand-17', 1)).resolves.toMatchObject({
+      state: 'processing',
+      upstreamTaskId: 'expand-17',
+    });
+    await expect(recovered.queryAsync(expandInput, key, 'expand-17', 2)).resolves.toMatchObject({
+      state: 'returned',
+      upstreamTaskId: 'expand-17',
+      images: [{ base64: source.toString('base64'), format: 'jpeg' }],
+    });
+    expect(transport.mock.calls.slice(1).map(([url, init]) => [url, init?.method])).toEqual([
+      [endpoint + '/expand-17', 'GET'],
+      [endpoint + '/expand-17', 'GET'],
+    ]);
+    expect(downloaded).toEqual([resultUrl]);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects invalid Kling expansion geometry or undecodable source locally', async () => {
+    const source = await sharp({
+      create: { width: 100, height: 50, channels: 3, background: 'blue' },
+    })
+      .jpeg()
+      .toBuffer();
+    const transport = vi.fn<typeof fetch>();
+    const read = vi.fn<ReadImage>().mockResolvedValue(source);
+    const protocol = testKlingExpand(transport, read);
+    for (const geometry of [
+      { left: 0, top: 0, right: 0, bottom: 0 },
+      { left: 201, top: 0, right: 0, bottom: 0 },
+      { left: 100, top: 50, right: 0, bottom: 0 },
+      { left: -1, top: 0, right: 1, bottom: 0 },
+      { left: 0, top: 0, right: Number.NaN, bottom: 1 },
+      { left: 0, top: 1, right: 0, bottom: Infinity },
+    ]) {
+      await expect(protocol.submitAsync({ ...expandInput, geometry }, key)).resolves.toEqual({
+        state: 'rejected',
+        code: 'IMAGE_INPUT_INVALID',
+      });
+    }
+    read.mockResolvedValueOnce(Buffer.from('not an image'));
+    await expect(protocol.submitAsync(expandInput, key)).resolves.toEqual({
+      state: 'rejected',
+      code: 'IMAGE_INPUT_INVALID',
+    });
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it('preserves the inclusive Kling expansion limits and explicitly configured output count', async () => {
+    const width = 9;
+    const height = 10;
+    const source = await sharp({
+      create: { width, height, channels: 3, background: 'blue' },
+    })
+      .jpeg()
+      .toBuffer();
+    const read = vi.fn<ReadImage>().mockResolvedValue(source);
+    const transport = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () => Response.json({ code: 0, data: { task_id: 'expand-edge' } }));
+    const protocol = testKlingExpand(transport, read);
+    await expect(
+      protocol.submitAsync(
+        { ...expandInput, n: 2, geometry: { left: 2 * width, top: 0, right: 0, bottom: 0 } },
+        key,
+      ),
+    ).resolves.toMatchObject({ state: 'submitted' });
+    await expect(
+      protocol.submitAsync(
+        { ...expandInput, geometry: { left: 1, top: 17, right: 0, bottom: 0 } },
+        key,
+      ),
+    ).resolves.toMatchObject({ state: 'submitted' });
+    expect(JSON.parse(String(transport.mock.calls[0]?.[1]?.body))).toMatchObject({
+      n: 2,
+      left_expansion_ratio: 2,
+      up_expansion_ratio: 0,
+    });
+    expect(JSON.parse(String(transport.mock.calls[1]?.[1]?.body))).toMatchObject({
+      left_expansion_ratio: 1 / 9,
+      up_expansion_ratio: 1.7,
+    });
+  });
+
+  it('applies the existing Kling rejection and unknown semantics to native expansion', async () => {
+    const source = await sharp({
+      create: { width: 80, height: 160, channels: 3, background: 'blue' },
+    })
+      .jpeg()
+      .toBuffer();
+    const read = vi.fn<ReadImage>().mockResolvedValue(source);
+    const transport = vi.fn<typeof fetch>();
+    const protocol = testKlingExpand(transport, read);
+    await expect(protocol.submitAsync(expandInput, '')).resolves.toMatchObject({
+      state: 'rejected',
+      code: 'IMAGE_INPUT_INVALID',
+    });
+    expect(read).not.toHaveBeenCalled();
+    expect(transport).not.toHaveBeenCalled();
+    for (const [status, state, code] of [
+      [401, 'rejected', 'IMAGE_AUTH'],
+      [403, 'rejected', 'IMAGE_AUTH'],
+      [422, 'rejected', 'IMAGE_REJECTED'],
+      [429, 'rejected', 'IMAGE_LIMITED'],
+      [503, 'unknown', 'IMAGE_SUBMISSION_UNKNOWN'],
+      [200, 'unknown', 'IMAGE_SUBMISSION_UNKNOWN'],
+    ] as const) {
+      transport.mockResolvedValueOnce(Response.json({ code: 0, message: key }, { status }));
+      const result = await protocol.submitAsync(expandInput, key);
+      expect(result).toMatchObject({ state, code, observation: { statusCode: status } });
+      expect(JSON.stringify(result)).not.toContain(key);
+    }
+    expect(transport).toHaveBeenCalledTimes(6);
   });
 
   it('submits and queries documented Kling async image tasks with magic-byte format detection', async () => {

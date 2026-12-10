@@ -4,7 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { Pool } from 'pg';
-import type { ImageRouteConfig } from '../../../src/generations/image/contracts.ts';
+import type {
+  ImageRouteConfig,
+  ImageRouteParamSpec,
+} from '../../../src/generations/image/contracts.ts';
 import type { ModelRouteInput } from '../../../src/providers/contracts.ts';
 import type { ProviderService } from '../../../src/providers/service.ts';
 import {
@@ -422,6 +425,43 @@ export function findFixtureRoute(
   );
   if (!found) throw new Error(`FIXTURE_ROUTE_NOT_FOUND:${operation}:${rawModelId}`);
   return found;
+}
+
+export function makeKlingExpandRoute(rawModelId: string) {
+  return {
+    providerType: 'onelink',
+    rawModelId,
+    operation: 'image.generate',
+    vendor: 'kling',
+    driver: 'kling-images',
+    classification: 'image',
+    submitPath: '/kling/v1/images/editing/expand',
+    queryPathTemplate: '/kling/v1/images/editing/expand/{task_id}',
+    sourceKind: 'protocol-reference',
+    source: 'Kling native expansion fixture',
+    sourceVersion: '2026-12',
+    paramSpec: {
+      supportedOperations: ['outpaint'],
+      requiresAsync: true,
+      maxN: 1,
+      allowExplicitN: true,
+      allowedSizes: null,
+      allowCustomDimensions: false,
+      maxReferenceImages: 1,
+      allowGenerateReferences: false,
+      allowMaskPng: false,
+      allowOutpaintGeometry: true,
+      allowedQualities: [],
+      allowedBackgrounds: [],
+      allowedModerations: [],
+      allowedOutputFormats: [],
+      allowedAspectRatios: [],
+      allowWatermarkOverride: false,
+      async: { operations: ['outpaint'], maxQueries: 120, maxAgeSeconds: 600 },
+    } satisfies ImageRouteParamSpec,
+    requestDefaults: { referenceFormat: 'image' },
+    outputSpec: { fixedOutputFormat: null },
+  } satisfies ModelRouteInput;
 }
 
 export async function bindImageSceneFixture(

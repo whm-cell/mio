@@ -763,15 +763,17 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 输入：公共 `{requestId,baseRevision,candidateId,mode}`。mode=uploaded 时另传 assetId（已完成 COS 直传的本人图片）；mode=model 时传 `{instruction,parameters?}` 和普通选模所需的 `modelRef`。instruction 非空且最多 8000 字。
 
-图片 model 默认使用 edit。省略 `operation` 且传 `parameters.maskAssetId` 时使用[平台局部涂抹重绘](../providers.md#局部涂抹重绘)，蒙版须为本人 PNG 资产，`modelRef` 须省略，传 null 同样返回 400 `BODY_INVALID`。无蒙版编辑及扩图仍须传 `modelRef`。扩图另传 `operation: "outpaint"` 与 `parameters.geometry={left,top,right,bottom}`，单位为像素，各边为非负整数，至少一边大于 0。原图固定为本主体 `candidateId` 所指图片。
+图片 model 默认使用 edit。省略 `operation` 且传 `parameters.maskAssetId` 时使用[平台局部涂抹重绘](../providers.md#局部涂抹重绘)，蒙版须为本人 PNG 资产，`modelRef` 须省略，传 null 同样返回 400 `BODY_INVALID`。普通无蒙版编辑须传 `modelRef`。
 
 成功：uploaded 为 201 `{...Candidate,revision}`；model 为 202 Task（action=subject_edit）。
 
-场景任务返回 `sceneKey: "image.inpaint"` 和 `modelRef:null`。本人账号未配置返回 404 `PROVIDER_NOT_CONFIGURED`。账号禁用、凭据被拒、场景未启用或无合格模型分别返回 409 `PROVIDER_DISABLED`、`PROVIDER_AUTH_REJECTED`、`SCENE_NOT_ENABLED`、`SCENE_MODEL_UNAVAILABLE`。这些状态在写入新任务之前核对。已受理请求按同一 `requestId` 重放。
+场景任务返回对应的 `sceneKey` 和 `modelRef:null`。本人账号未配置返回 404 `PROVIDER_NOT_CONFIGURED`。账号禁用、凭据被拒、场景未启用或无合格模型分别返回 409 `PROVIDER_DISABLED`、`PROVIDER_AUTH_REJECTED`、`SCENE_NOT_ENABLED`、`SCENE_MODEL_UNAVAILABLE`。这些状态在写入新任务之前核对。已受理请求按同一 `requestId` 重放。
 
 `mode:"model"` 与 `operation:"smart_upscale"` 以本主体候选为唯一参考图，返回 `sceneKey:"image.smart_upscale"` 和 `modelRef:null`。提交 `instruction`、必填 `parameters.size`（`2K`、`3K` 或 `4K`）和可选 `parameters.aspect_ratio`。传入 `modelRef`（含 null）、蒙版、几何参数或异步选项返回 400 `BODY_INVALID`。任务写入前核对场景可用性，已受理请求沿同一场景身份重放。当前参数无兼容候选时，任务项记录 `IMAGE_OPERATION_UNSUPPORTED`。[智能超清](../providers.md#智能超清)
 
-错误：400 BODY_INVALID；404 CANDIDATE_NOT_FOUND/ASSET_NOT_FOUND；409 REVISION_CONFLICT/REQUEST_CONFLICT；503 IMAGE_UNAVAILABLE；模型不支持扩图时任务项记录 `IMAGE_OPERATION_UNSUPPORTED`，其余模型能力错误沿原图片底座记录到任务。
+`mode:"model"` 与 `operation:"outpaint"` 使用本主体 `candidateId` 所指图片作为唯一原图，返回 `sceneKey:"image.outpaint"` 和 `modelRef:null`。提交 `instruction` 和 `parameters: {geometry}`，`geometry` 中的 `left,top,right,bottom` 为非负安全整数像素，至少一边大于零。传入 `modelRef`（含 null）或其他参数返回 400 `BODY_INVALID`。[扩图](../providers.md#扩图)
+
+错误：400 `BODY_INVALID`、404 `CANDIDATE_NOT_FOUND` 或 `ASSET_NOT_FOUND`、409 `REVISION_CONFLICT` 或 `REQUEST_CONFLICT`、503 `IMAGE_UNAVAILABLE`。已受理任务的图片执行错误沿原图片底座记录到任务项。
 
 副作用：保留源候选和定稿，追加 edited 新候选。每次成功只登记一份 U1 历史，displayPrompt 固定 null，私有编辑指令留在执行快照。两个模式共用请求作用域，异模式同 requestId 冲突。
 
@@ -1091,7 +1093,9 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 输入：`{requestId,baseRevision,candidateId,mode,...}`。图片 uploaded 提供 `assetId`，图片 model 提供 `instruction,parameters?` 和普通选模所需的 `modelRef`。视频 trim 提供 `startSeconds,endSeconds`。裁剪窗口须有正长度，起点可为 0，通用媒体 Worker 根据原片实际时长进一步校验。
 
-图片 model 默认使用 edit。省略 `operation` 且传 `parameters.maskAssetId` 时使用[平台局部涂抹重绘](../providers.md#局部涂抹重绘)，蒙版须为本人 PNG 资产，`modelRef` 须省略，传 null 同样返回 400 `BODY_INVALID`。场景的同步准入错误、Task 字段和重放沿用[主体候选编辑](#post-apiv1drama-subjectssubjectidcandidate-edits)。无蒙版编辑与扩图仍须传 `modelRef`。扩图另传 `operation: "outpaint"` 与 `parameters.geometry={left,top,right,bottom}`，单位为像素，各边为非负整数，至少一边大于 0。原图固定为本镜头 `candidateId` 所指图片。
+图片 model 默认使用 edit。省略 `operation` 且传 `parameters.maskAssetId` 时使用[平台局部涂抹重绘](../providers.md#局部涂抹重绘)，蒙版须为本人 PNG 资产，`modelRef` 须省略，传 null 同样返回 400 `BODY_INVALID`。普通无蒙版编辑须传 `modelRef`。场景的同步准入错误、Task 字段和重放沿用[主体候选编辑](#post-apiv1drama-subjectssubjectidcandidate-edits)。
+
+图片扩图提交 `mode:"model"`、`operation:"outpaint"`、`instruction` 和 `parameters: {geometry}`。使用本镜头 `candidateId` 所指图片作为唯一原图，`modelRef` 须省略。参数边界、场景预检及重放沿用[主体候选编辑](#post-apiv1drama-subjectssubjectidcandidate-edits)。
 
 图片智能超清提交 `mode:"model"`、`operation:"smart_upscale"`、`instruction`、必填 `parameters.size` 和可选 `parameters.aspect_ratio`。使用本镜头候选为唯一参考图，字段限制、场景预检与重放沿用主体候选编辑。[主体候选编辑](#post-apiv1drama-subjectssubjectidcandidate-edits)
 

@@ -1,4 +1,4 @@
-import { SMART_UPSCALE_SIZES } from '../generations/image/contracts.ts';
+import { isKlingExpandRoute, SMART_UPSCALE_SIZES } from '../generations/image/contracts.ts';
 import { hasDefaultRouteAsyncTransport } from '../integrations/onelink/router.ts';
 import type {
   ModelPreference,
@@ -52,6 +52,14 @@ export const DYNAMIC_SCENE_REGISTRY: readonly DynamicSceneDefinition[] = [
     consumerStatus: 'active',
     description: '带 PNG 遮罩的局部重绘专用模型与降级链',
   },
+  {
+    sceneKey: 'image.outpaint',
+    label: '智能扩图',
+    domain: 'image',
+    requiredOperation: 'image.generate',
+    consumerStatus: 'active',
+    description: '图片智能扩图专用模型与降级链',
+  },
 ] as const;
 
 const DYNAMIC_SCENE_BY_KEY = new Map<string, DynamicSceneDefinition>(
@@ -76,6 +84,11 @@ export function platformRouteError(
   if (!route) return 'ADAPTER_PENDING';
   if (route.operation === 'video.generate' && !route.enabled) return 'MODEL_ROUTE_DISABLED';
   if (preference?.enabled === false) return 'MODEL_DISABLED';
+  if (
+    route.operation === 'image.generate' &&
+    !route.route.paramSpec.supportedOperations.includes('generate')
+  )
+    return 'MODEL_USAGE_UNSUPPORTED';
   if (
     (route.operation === 'image.generate' && !route.asyncReady) ||
     (route.operation === 'video.generate' && !videoReady(route, videoRuntime))
@@ -132,6 +145,12 @@ export function sceneOperationDeclarationError(
       return platformDefaultDeclarationError(route, 'chat');
     case 'image.generate': {
       const image = resolveImageRoute(route);
+      if (scene.sceneKey === 'image.outpaint') {
+        if (!image) return 'ADAPTER_PENDING';
+        return isKlingExpandRoute(image.route) && hasDefaultRouteAsyncTransport(image.route.driver)
+          ? null
+          : 'SCENE_MODEL_CAPABILITY_MISMATCH';
+      }
       const error = platformDefaultRouteError(image, videoRuntime);
       if (error !== null) return error;
       const { driver, paramSpec, editPath, requiresAsync } = image!.route;

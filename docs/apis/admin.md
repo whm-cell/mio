@@ -158,7 +158,7 @@
 
 输入：无查询参数。
 
-成功：200 `{items}`。注册表包含智能超清 `image.smart_upscale` 和局部涂抹重绘 `image.inpaint`。每项为 `{sceneKey,label,domain,requiredOperation,consumerStatus,description,enabled,revision,primaryModelId,fallbackModelIds,eligibleModelIds,modelStates,updatedBy,updatedAt}`。尚未保存过的场景返回 `enabled:false`、`revision:0`、`primaryModelId:null`、`fallbackModelIds:[]`。`eligibleModelIds` 包含通过该场景路由校验的全部平台型号，含隐藏型号，按精确 raw ID 的 PostgreSQL `C` 排序。`modelStates` 反映已绑定模型的来源、可见性、探测命中和路由就绪状态。
+成功：200 `{items}`。注册表包含智能超清 `image.smart_upscale`、局部涂抹重绘 `image.inpaint` 和智能扩图 `image.outpaint`。每项为 `{sceneKey,label,domain,requiredOperation,consumerStatus,description,enabled,revision,primaryModelId,fallbackModelIds,eligibleModelIds,modelStates,updatedBy,updatedAt}`。尚未保存过的场景返回 `enabled:false`、`revision:0`、`primaryModelId:null`、`fallbackModelIds:[]`。`eligibleModelIds` 包含通过该场景路由校验的全部平台型号，含隐藏型号，按精确 raw ID 的 PostgreSQL `C` 排序。`modelStates` 反映已绑定模型的来源、可见性、探测命中和路由就绪状态。
 
 错误：400 `QUERY_INVALID`；其余见共同约定。
 

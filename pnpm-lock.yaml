@@ -11,6 +11,49 @@ importers:
 
   .:
     dependencies:
+      '@mio/compute-contracts':
+        specifier: workspace:*
+        version: link:contracts/compute
+      '@mio/foundation':
+        specifier: workspace:*
+        version: link:packages/foundation
+      '@redis/client':
+        specifier: 6.2.1
+        version: 6.2.1(@opentelemetry/api@1.9.0)
+      amqplib:
+        specifier: 2.2.1
+        version: 2.2.1
+      better-auth:
+        specifier: 1.7.18
+        version: 1.7.18(@opentelemetry/api@1.9.0)(pg@8.23.1)(vitest@4.1.11(@opentelemetry/api@1.9.0)(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(yaml@2.9.1)))
+      cos-nodejs-sdk-v5:
+        specifier: 3.0.0
+        version: 3.0.0
+      ipaddr.js:
+        specifier: 2.5.0
+        version: 2.5.0
+      kysely:
+        specifier: 0.29.8
+        version: 0.29.8
+      pg:
+        specifier: 8.23.1
+        version: 8.23.1
+      sharp:
+        specifier: 0.35.5
+        version: 0.35.5(@types/node@24.19.2)
+      tencentcloud-sdk-nodejs-sms:
+        specifier: 4.1.306
+        version: 4.1.306
+      undici:
+        specifier: 8.11.2
+        version: 8.11.2
+    devDependencies:
+      '@deepseek-ai/cordis':
+        specifier: 4.1.0
+        version: 4.1.0(@deepseek-ai/cordis-plugin-include@1.1.0)(@deepseek-ai/cordis-plugin-loader@1.1.0)
+      '@deepseek-ai/dsh':
+        specifier: 0.2.2-rc.1
+        version: 0.2.2-rc.1(256b9f1eb7dc0ed194a9afdaeabc2a33)
       '@deepseek-ai/dsh-agent':
         specifier: 0.2.2-rc.1
         version: 0.2.2-rc.1(d9740b81bf2b48fd86b0c38a41e906a0)
@@ -104,49 +147,6 @@ importers:
       '@earendil-works/pi-ai':
         specifier: 1.5.0
         version: 1.5.0(@aws-sdk/credential-provider-node@3.972.92)(@smithy/signature-v4@5.7.5)(undici@8.11.2)(ws@8.22.1)(zod@4.6.7)
-      '@mio/compute-contracts':
-        specifier: workspace:*
-        version: link:contracts/compute
-      '@mio/foundation':
-        specifier: workspace:*
-        version: link:packages/foundation
-      '@redis/client':
-        specifier: 6.2.1
-        version: 6.2.1(@opentelemetry/api@1.9.0)
-      amqplib:
-        specifier: 2.2.1
-        version: 2.2.1
-      better-auth:
-        specifier: 1.7.18
-        version: 1.7.18(@opentelemetry/api@1.9.0)(pg@8.23.1)(vitest@4.1.11(@opentelemetry/api@1.9.0)(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(yaml@2.9.1)))
-      cos-nodejs-sdk-v5:
-        specifier: 3.0.0
-        version: 3.0.0
-      ipaddr.js:
-        specifier: 2.5.0
-        version: 2.5.0
-      kysely:
-        specifier: 0.29.8
-        version: 0.29.8
-      pg:
-        specifier: 8.23.1
-        version: 8.23.1
-      sharp:
-        specifier: 0.35.5
-        version: 0.35.5(@types/node@24.19.2)
-      tencentcloud-sdk-nodejs-sms:
-        specifier: 4.1.306
-        version: 4.1.306
-      undici:
-        specifier: 8.11.2
-        version: 8.11.2
-    devDependencies:
-      '@deepseek-ai/cordis':
-        specifier: 4.1.0
-        version: 4.1.0(@deepseek-ai/cordis-plugin-include@1.1.0)(@deepseek-ai/cordis-plugin-loader@1.1.0)
-      '@deepseek-ai/dsh':
-        specifier: 0.2.2-rc.1
-        version: 0.2.2-rc.1(256b9f1eb7dc0ed194a9afdaeabc2a33)
       '@types/node':
         specifier: 24.19.2
         version: 24.19.2

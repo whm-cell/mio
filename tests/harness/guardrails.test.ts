@@ -12,6 +12,128 @@ import { loadConfig } from '../../scripts/harness/inventory.ts';
 
 const project = resolve('.');
 const scratch: string[] = [];
+const piAi = '@earendil-works/pi-ai';
+
+it.each([
+  ['package.json', 'dependencies', 'DSH_PRODUCTION_DEPENDENCY'],
+  ['compute/package.json', 'dependencies', 'DSH_WORKER_DEPENDENCY'],
+  ['compute/package.json', 'peerDependencies', 'DSH_WORKER_DEPENDENCY'],
+])('rejects DSH packages in %s %s', async (file, section, diagnostic) => {
+  const harness = legacyHarness();
+  const ordinary = { '@earendil-works/pi-ai-tools': '1.0.0', '@mio/foundation': 'workspace:*' };
+  const root = await fixture({
+    'harness.config.json': JSON.stringify({
+      ...harness,
+      configurationFiles: [...new Set([...harness.configurationFiles, file])],
+    }),
+    [file]: JSON.stringify({ [section]: ordinary }),
+  });
+  const valid = await check(root);
+  expect(valid.status, valid.output).toBe(0);
+  await writeFile(
+    join(root, file),
+    JSON.stringify({
+      [section]: { ...ordinary, '@deepseek-ai/schemastery': '3.19.0', [piAi]: '1.5.0' },
+    }),
+  );
+  const invalid = await check(root);
+  expect(invalid.status, invalid.output).toBe(1);
+  for (const name of ['@deepseek-ai/schemastery', piAi])
+    expect(invalid.output).toContain(`${diagnostic} ${file}: ${section} must exclude ${name}`);
+});
+
+it('rejects malformed manifest JSON before checking dependency policies', async () => {
+  const root = await fixture({ 'package.json': '{}', 'compute/package.json': '{}' });
+  for (const [file, manifest, message] of [
+    ['package.json', [], 'expected a JSON object'],
+    ['package.json', { dependencies: null }, 'dependencies must be an object with string values'],
+    [
+      'compute/package.json',
+      { dependencies: [] },
+      'dependencies must be an object with string values',
+    ],
+    [
+      'compute/package.json',
+      { peerDependencies: { '@mio/foundation': 1 } },
+      'peerDependencies must be an object with string values',
+    ],
+  ] as const) {
+    const path = join(root, file);
+    await writeFile(path, JSON.stringify(manifest));
+    const result = await check(root);
+    expect(result.status, result.output).toBe(1);
+    expect(result.output).toContain(`DSH_MANIFEST ${file}: ${message}`);
+    await writeFile(path, '{}');
+  }
+});
+
+it.each([
+  ['1.5.0', '1.5.0', 0],
+  [undefined, '1.5.0', 1],
+  ['1.5.0', undefined, 1],
+  ['1.5.0', '1.5.1', 1],
+  ['^1.5.0', '^1.5.0', 1],
+  ['*', '*', 1],
+] as const)(
+  'checks a pi-ai subpath import against peer %s and dev %s',
+  async (peer, dev, status) => {
+    const root = await packageFixture({
+      'package.json': JSON.stringify({
+        peerDependencies: { [piAi]: peer },
+        devDependencies: { [piAi]: dev },
+      }),
+      'src/dsh/pi.ts': `export const load = () => import('${piAi}/models');`,
+    });
+    const result = await check(root);
+    expect(result.status, result.output).toBe(status);
+    if (status)
+      expect(result.output).toContain(
+        `DSH_PEER_PIN package.json: ${piAi} imported by src/dsh/pi.ts`,
+      );
+  },
+);
+
+it('requires exactly the Service A assembly dependencies when its manifest is registered', async () => {
+  const path = 'deploy/service-a/package.json';
+  const harness = legacyHarness();
+  const dependencies = { '@deepseek-ai/dsh': '0.2.2-rc.1', '@mio/plugin': 'workspace:*' };
+  const root = await fixture({
+    'harness.config.json': JSON.stringify({
+      ...harness,
+      configurationFiles: [...harness.configurationFiles, path],
+    }),
+    'package.json': JSON.stringify({ engines: { dsh: dependencies['@deepseek-ai/dsh'] } }),
+    [path]: JSON.stringify({ name: '@mio/service-a', dependencies }),
+  });
+  const valid = await check(root);
+  expect(valid.status, valid.output).toBe(0);
+  const diagnostic = `DSH_SERVICE_DEPENDENCIES ${path}`;
+  for (const [manifest, detail] of [
+    [{ dependencies: { ...dependencies, extra: '1.0.0' } }, 'dependencies must be'],
+    [
+      { dependencies: { ...dependencies, '@deepseek-ai/dsh': '0.2.2-rc.2' } },
+      'dependencies must be',
+    ],
+    [{ dependencies: { ...dependencies, '@mio/plugin': 'workspace:^' } }, 'dependencies must be'],
+    [{ dependencies: { '@mio/plugin': 'workspace:*' } }, 'dependencies must be'],
+    [{ dependencies, devDependencies: {} }, 'do not declare devDependencies'],
+    [{ dependencies, peerDependencies: { extra: '1.0.0' } }, 'do not declare peerDependencies'],
+    [
+      { dependencies, optionalDependencies: { extra: '1.0.0' } },
+      'do not declare optionalDependencies',
+    ],
+  ] as const) {
+    await writeFile(join(root, path), JSON.stringify(manifest));
+    const result = await check(root);
+    expect(result.status, result.output).toBe(1);
+    expect(result.output).toContain(`${diagnostic}: ${detail}`);
+  }
+  await rm(join(root, path));
+  const missing = await check(root);
+  expect(missing.status, missing.output).toBe(1);
+  expect(missing.output).toContain(`${diagnostic}: registered manifest is missing`);
+});
+
 it.each([
   ['src/profile.ts', 0],
   ['src/other.ts', 1],
@@ -53,7 +175,11 @@ it.each([
     ['src/dsh-extra/pi.ts', 1],
     ['src/providers/pi.ts', 1],
   ] as const) {
-    const root = await packageFixture({ [file]: `export type * from '${entry}';` });
+    const pins = { [piAi]: '1.5.0' };
+    const root = await packageFixture({
+      'package.json': JSON.stringify({ peerDependencies: pins, devDependencies: pins }),
+      [file]: `export type * from '${entry}';`,
+    });
     const result = await check(root);
     expect(result.status, result.output).toBe(status);
     if (status) expect(result.output).toContain('DSH_BOUNDARY');
@@ -723,8 +849,13 @@ it.each([
 it.each(['src/other.ts', 'src/plugin.ts', 'src/dsh/kernel.ts', 'src/dsh-other/kernel.ts'])(
   'checks a valid framework paths alias in %s and preserves local aliases and import-like text',
   async (file) => {
+    const pins = { '@deepseek-ai/cordis': '4.1.0' };
     const root = await packageFixture({
-      'package.json': JSON.stringify({ type: 'module' }),
+      'package.json': JSON.stringify({
+        type: 'module',
+        peerDependencies: pins,
+        devDependencies: pins,
+      }),
       [file]: "export type { Context } from 'runtime-alias';",
       'src/local.ts': `export { value } from 'local-alias';
 // import '@deepseek-ai/not-a-package';
@@ -751,6 +882,17 @@ export const documentation = "import '@deepseek-ai/not-a-package'";`,
     const allowed = file === 'src/plugin.ts' || file === 'src/dsh/kernel.ts';
     expect(result.status, result.output).toBe(allowed ? 0 : 1);
     if (!allowed) expect(result.output).toContain(`DSH_BOUNDARY ${file}`);
+    if (allowed) {
+      await writeFile(
+        join(root, 'package.json'),
+        JSON.stringify({ type: 'module', devDependencies: pins }),
+      );
+      const missing = await check(root);
+      expect(missing.status, missing.output).toBe(1);
+      expect(missing.output).toContain(
+        `DSH_PEER_PIN package.json: @deepseek-ai/cordis imported by ${file}`,
+      );
+    }
   },
 );
 

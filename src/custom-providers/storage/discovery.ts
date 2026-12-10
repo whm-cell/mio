@@ -10,6 +10,14 @@ type DiscoveryResult =
   | { discoveryAvailable: true; ids: string[]; error: null }
   | { discoveryAvailable: false; ids: []; error: CustomProviderTestError | null };
 
+const jsonControlEscapes = new Map([
+  ['b', '\b'],
+  ['f', '\f'],
+  ['n', '\n'],
+  ['r', '\r'],
+  ['t', '\t'],
+]);
+
 function failed(error: CustomProviderTestError): DiscoveryResult {
   return { discoveryAvailable: false, ids: [], error };
 }
@@ -29,8 +37,17 @@ async function readIds(response: Response, apiKey: string): Promise<DiscoveryRes
   } catch (error) {
     return failed(transportError(error));
   }
-  if (raw.includes(apiKey) || raw.includes(JSON.stringify(apiKey).slice(1, -1)))
-    return failed('PROVIDER_TEST_RESPONSE_INVALID');
+  // Inspect escapes before JSON.parse discards duplicate fields. Bare quotes separate strings.
+  const echoesKey =
+    raw.includes(apiKey) ||
+    raw
+      .replace(/\\(u[0-9a-fA-F]{4}|["\\/bfnrt])|"/g, (_match, escape?: string) => {
+        if (escape === undefined) return '\0';
+        if (escape[0] === 'u') return String.fromCharCode(Number.parseInt(escape.slice(1), 16));
+        return jsonControlEscapes.get(escape) ?? escape;
+      })
+      .includes(apiKey);
+  if (echoesKey) return failed('PROVIDER_TEST_RESPONSE_INVALID');
   let body: unknown;
   try {
     body = JSON.parse(raw);
@@ -43,8 +60,7 @@ async function readIds(response: Response, apiKey: string): Promise<DiscoveryRes
   const ids = new Set<string>();
   for (const entry of body.data) {
     const id: unknown = entry && typeof entry === 'object' ? entry.id : undefined;
-    if (!isRawModelId(id) || id.includes(apiKey)) return failed('PROVIDER_TEST_RESPONSE_INVALID');
-    ids.add(id);
+    if (isRawModelId(id)) ids.add(id);
   }
   return { discoveryAvailable: true, ids: [...ids], error: null };
 }

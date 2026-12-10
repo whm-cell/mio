@@ -77,17 +77,8 @@ export function createProviderBridge(
       const saved = await onelink.preference(actor, expected, modelRef, patch);
       const usage =
         patch.usage ?? (modelRef === null ? undefined : legacyReference(modelRef)?.usage);
-      if (usage !== undefined && patch.isDefault !== undefined) {
-        if (
-          patch.isDefault === false &&
-          ('enabled' in patch || 'name' in patch || 'description' in patch)
-        ) {
-          const state = await oneLinkStore.catalogState(actor.userId, false);
-          if (state.preferences.some((item) => item.usage === usage && item.is_default))
-            return saved;
-        }
+      if (usage !== undefined && patch.isDefault !== undefined)
         await custom.writeOneLinkDefault(actor.userId, usage, saved.id, patch.isDefault);
-      }
       return saved;
     },
     async providers(actor: ProviderPrincipal) {

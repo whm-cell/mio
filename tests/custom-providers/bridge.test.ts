@@ -182,6 +182,47 @@ it('chooses active and personal defaults before exact platform matches and resto
   expect(await bridge.selectChat(actor)).toMatchObject({ modelRef: personalRef });
 });
 
+it('clears the active OneLink pointer on a mixed preference write without rereading the catalog or clearing a custom pointer', async () => {
+  const f = await fixture();
+  const { actor, bridge, custom, store } = f;
+  await f.setEnabled(true);
+  const original = await bridge.save(actor, 0, 'synthetic-bridge-onelink-key');
+  await store.importRoutes(
+    ['kept', 'edited'].map((id) =>
+      makeChatRouteFixture(id, 'openai', { contextWindow: 128_000, maxOutputTokens: 8192 }),
+    ),
+  );
+  const selected = await bridge.preference(actor, original.revision, 'onelink:chat:kept', {
+    isDefault: true,
+  });
+  expect(await custom.activeDefaults(actor.userId)).toEqual([
+    { usage: 'chat', providerKind: 'onelink', providerId: original.id },
+  ]);
+
+  const catalogState = vi.spyOn(store, 'catalogState');
+  const changed = await bridge.preference(actor, selected.revision, 'onelink:chat:edited', {
+    enabled: true,
+    name: 'Edited name',
+    description: 'Edited description',
+    isDefault: false,
+  });
+  expect(await custom.activeDefaults(actor.userId)).toEqual([]);
+  expect(catalogState).not.toHaveBeenCalled();
+  expect(await bridge.selectChat(actor)).toMatchObject({ modelId: 'kept' });
+  catalogState.mockClear();
+
+  const card = await f.card('Custom');
+  await f.chat(card.id, 'custom-active', true);
+  await bridge.preference(actor, changed.revision, 'onelink:chat:edited', {
+    name: 'Updated name',
+    isDefault: false,
+  });
+  expect(catalogState).not.toHaveBeenCalled();
+  expect(await custom.activeDefaults(actor.userId)).toEqual([
+    { usage: 'chat', providerKind: 'custom', providerId: card.id },
+  ]);
+});
+
 it('freezes the selected custom credential and endpoint, isolates owners and gates each later dispatch', async () => {
   const f = await fixture();
   const { actor, bridge } = f;

@@ -183,7 +183,13 @@ it('fetches one bounded list per test, suggests case-insensitive ID matches and 
       Response.json({
         data: [
           { id: 'PROXY/DeepSeek-Chat' },
+          null,
           { id: 'vEnDoR/cLaUdE' },
+          { id: 7 },
+          { id: ' ' },
+          { name: 'missing ID' },
+          { id: 'invalid\u0000id' },
+          { id: 'x'.repeat(257) },
           { id: 'provider-embedding' },
           { id: 'PROXY/DeepSeek-Chat' },
         ],
@@ -237,11 +243,13 @@ it('fetches one bounded list per test, suggests case-insensitive ID matches and 
     });
     expect(JSON.stringify(echo)).not.toContain(cardInput.apiKey);
     upstream.mockResolvedValueOnce(Response.json({ data: [{}] }));
-    const malformed = await (await f.request(`${address}/test`, 'POST')).json();
-    expect(malformed).toMatchObject({
-      status: 'failed',
-      error: 'PROVIDER_TEST_RESPONSE_INVALID',
+    const empty = await (await f.request(`${address}/test`, 'POST')).json();
+    expect(empty).toMatchObject({
+      status: 'connected',
+      discoveryAvailable: true,
+      error: null,
       ids: [],
+      suggestedIds: [],
     });
 
     upstream.mockResolvedValueOnce(
@@ -274,6 +282,99 @@ it('fetches one bounded list per test, suggests case-insensitive ID matches and 
     const headers = new Headers(upstream.mock.calls[5]?.[1]?.headers);
     expect(headers.get('x-api-key')).toBe(cardInput.apiKey);
     expect(headers.get('anthropic-version')).toBe('2023-06-01');
+  } finally {
+    await f.close();
+  }
+});
+
+it('rejects escaped credential echoes even in ignored entries and keeps validating the catalog envelope', async () => {
+  const upstream = vi.fn<typeof fetch>();
+  const f = await fixture(upstream);
+  try {
+    await f.switchPolicy(true, 0);
+    const card = await (await f.request('/custom', 'POST', cardInput)).json();
+    const address = `/custom/${card.id}`;
+    const escapedKey = Array.from(
+      cardInput.apiKey,
+      (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`,
+    ).join('');
+    const corruptBodies = [
+      `{"data":[{"id":"kept"}],"metadata":{"nested":["${escapedKey}"]}}`,
+      `{"data":[{"id":"kept"},{"id":"${escapedKey}\\u0000"}]}`,
+      `{"data":[{"id":"${escapedKey}","id":null},{"id":"kept"}]}`,
+      `{"data":[{"id":"kept"}],"${escapedKey}":"ignored"}`,
+      '{"data":{"id":"kept"}}',
+      '{"data":',
+    ];
+    for (const body of corruptBodies) {
+      upstream.mockResolvedValueOnce(new Response(body));
+      const result = await f.request(`${address}/test`, 'POST');
+      expect(result.status).toBe(200);
+      const view = await result.json();
+      expect(view).toMatchObject({
+        status: 'failed',
+        discoveryAvailable: false,
+        error: 'PROVIDER_TEST_RESPONSE_INVALID',
+        ids: [],
+        suggestedIds: [],
+      });
+      expect(JSON.stringify(view)).not.toContain(cardInput.apiKey);
+    }
+
+    const punctuationKey = 'left","right';
+    const punctuationCard = await (
+      await f.request('/custom', 'POST', { ...cardInput, apiKey: punctuationKey })
+    ).json();
+    const punctuationTest = '/custom/' + punctuationCard.id + '/test';
+    const separateFields =
+      '{"data":[{"id":"kept"}],"metadata":{"a":"\\u006ceft","right":"separate"}}';
+    upstream.mockResolvedValueOnce(new Response(separateFields));
+    expect(await (await f.request(punctuationTest, 'POST')).json()).toMatchObject({
+      status: 'connected',
+      discoveryAvailable: true,
+      error: null,
+      ids: ['kept'],
+    });
+
+    upstream.mockResolvedValueOnce(
+      Response.json({ data: [{ id: 'kept' }], metadata: punctuationKey }),
+    );
+    const echo = await (await f.request(punctuationTest, 'POST')).json();
+    expect(echo).toMatchObject({
+      status: 'failed',
+      discoveryAvailable: false,
+      error: 'PROVIDER_TEST_RESPONSE_INVALID',
+      ids: [],
+    });
+    expect(JSON.stringify(echo)).not.toContain(punctuationKey);
+    expect(upstream).toHaveBeenCalledTimes(corruptBodies.length + 2);
+    expect(await (await f.request(`${address}/models`)).json()).toEqual({ models: [] });
+  } finally {
+    await f.close();
+  }
+});
+
+it('keeps later valid IDs when short and unicode escapes in an invalid ID do not spell the key', async () => {
+  const upstream = vi.fn<typeof fetch>();
+  const f = await fixture(upstream);
+  try {
+    await f.switchPolicy(true, 0);
+    for (const control of ['b', 'f', 'n', 'r', 't']) {
+      const card = await (
+        await f.request('/custom', 'POST', { ...cardInput, apiKey: control + 'fixture-key' })
+      ).json();
+      upstream.mockResolvedValueOnce(
+        new Response('{"data":[{"id":"\\' + control + '\\u0066ixture-key"},{"id":"kept"}]}'),
+      );
+      const result = await f.request('/custom/' + card.id + '/test', 'POST');
+      expect(result.status).toBe(200);
+      expect(await result.json()).toMatchObject({
+        status: 'connected',
+        discoveryAvailable: true,
+        error: null,
+        ids: ['kept'],
+      });
+    }
   } finally {
     await f.close();
   }

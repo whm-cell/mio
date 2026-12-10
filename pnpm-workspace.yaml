@@ -3,6 +3,7 @@ packages:
   - contracts/compute
   - packages/foundation
   - compute
+  - deploy/service-a
 verifyDepsBeforeRun: error
 overrides:
   '@opentelemetry/api': 1.9.0

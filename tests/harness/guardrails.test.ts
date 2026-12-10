@@ -95,18 +95,39 @@ it.each([
 
 it('requires exactly the Service A assembly dependencies when its manifest is registered', async () => {
   const path = 'deploy/service-a/package.json';
+  const modules = 'deploy/service-a/node_modules';
   const harness = legacyHarness();
+  const assemblyHarness = {
+    ...harness,
+    configurationFiles: [...harness.configurationFiles, path],
+    generatedRoots: [...harness.generatedRoots, modules],
+  };
   const dependencies = { '@deepseek-ai/dsh': '0.2.2-rc.1', '@mio/plugin': 'workspace:*' };
   const root = await fixture({
-    'harness.config.json': JSON.stringify({
-      ...harness,
-      configurationFiles: [...harness.configurationFiles, path],
-    }),
+    'harness.config.json': JSON.stringify(assemblyHarness),
     'package.json': JSON.stringify({ engines: { dsh: dependencies['@deepseek-ai/dsh'] } }),
     [path]: JSON.stringify({ name: '@mio/service-a', dependencies }),
   });
   const valid = await check(root);
   expect(valid.status, valid.output).toBe(0);
+  const configuration = join(root, 'harness.config.json');
+  for (const [generatedRoot, configurationFiles] of [
+    [modules, harness.configurationFiles],
+    ['deploy/unregistered/node_modules', assemblyHarness.configurationFiles],
+  ] as const) {
+    await writeFile(
+      configuration,
+      JSON.stringify({
+        ...assemblyHarness,
+        configurationFiles,
+        generatedRoots: [...harness.generatedRoots, generatedRoot],
+      }),
+    );
+    const result = await check(root);
+    expect(result.status, result.output).toBe(1);
+    expect(result.output).toContain(`EXCLUSION_GENERATED ${generatedRoot}`);
+  }
+  await writeFile(configuration, JSON.stringify(assemblyHarness));
   const diagnostic = `DSH_SERVICE_DEPENDENCIES ${path}`;
   for (const [manifest, detail] of [
     [{ dependencies: { ...dependencies, extra: '1.0.0' } }, 'dependencies must be'],

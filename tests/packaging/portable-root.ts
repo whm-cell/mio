@@ -49,7 +49,7 @@ function resolvePortablePath(root: string, path: string): string {
   return resolved;
 }
 
-export function portableComponent(root: string, name: 'a' | 'b' | 'host'): string {
+export function portableComponent(root: string, name: 'a' | 'b'): string {
   const component = resolvePortablePath(root, join(root, name));
   if (component === root) throw new Error(`ARTIFACT_EXTERNAL_LINK: ${name}`);
 

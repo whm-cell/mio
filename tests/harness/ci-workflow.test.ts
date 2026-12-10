@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 
 interface WorkflowStep {
+  name?: string;
   id?: string;
   if?: string;
   uses?: string;
@@ -163,6 +164,17 @@ describe('Foundation checks CI workflow contract', () => {
     expect(smokeIndex).toBeGreaterThan(testIndex);
     expect(service.steps[prepackIndex]!.run).toContain('pnpm build');
     expect(service.steps[prepackIndex]!.run).toContain('npm pack --ignore-scripts');
+
+    const portable = service.steps[smokeIndex + 1];
+    expect(portable?.name).toBe('Verify portable A and B production artifacts');
+    expect(portable?.run?.trim().split('\n')).toEqual([
+      'set -euo pipefail',
+      'PORTABLE_DIR="$RUNNER_TEMP/mio-portable"',
+      'PNPM_CONFIG_INJECT_WORKSPACE_PACKAGES=true pnpm --filter @mio/service-a --prod deploy --ignore-scripts "$PORTABLE_DIR/a"',
+      'PNPM_CONFIG_INJECT_WORKSPACE_PACKAGES=true pnpm --filter @mio/compute-worker --prod deploy --ignore-scripts "$PORTABLE_DIR/b"',
+      'node tests/packaging/portable-artifact-probe.ts "$PORTABLE_DIR" --with-conversations',
+      'node tests/packaging/portable-migrations-probe.ts "$PORTABLE_DIR"',
+    ]);
   });
 
   it('reads block-sequence dependencies equivalently to flow-sequence dependencies', () => {

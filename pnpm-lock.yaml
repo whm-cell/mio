@@ -204,6 +204,15 @@ importers:
 
   contracts/compute: {}
 
+  deploy/service-a:
+    dependencies:
+      '@deepseek-ai/dsh':
+        specifier: 0.2.2-rc.1
+        version: 0.2.2-rc.1(256b9f1eb7dc0ed194a9afdaeabc2a33)
+      '@mio/plugin':
+        specifier: workspace:*
+        version: link:../..
+
   packages/foundation: {}
 
 packages:

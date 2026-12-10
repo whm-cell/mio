@@ -29,25 +29,30 @@ function run(
   probe: 'artifact' | 'migrations' | 'media',
   directory: string,
   root: string,
-  preload?: string,
+  { preload, args = [], env }: { preload?: string; args?: string[]; env?: NodeJS.ProcessEnv } = {},
 ) {
   const entry = fileURLToPath(new URL(`./portable-${probe}-probe.ts`, import.meta.url));
-  return spawnSync(process.execPath, [...(preload ? ['--import', preload] : []), entry, root], {
-    cwd: directory,
-    env: {
-      PATH: process.env.PATH ?? '/usr/bin:/bin',
-      MIO_TEST_DATABASE_URL: 'never-reach-the-database',
+  return spawnSync(
+    process.execPath,
+    [...(preload ? ['--import', preload] : []), entry, root, ...args],
+    {
+      cwd: directory,
+      env: {
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        MIO_TEST_DATABASE_URL: 'never-reach-the-database',
+        ...env,
+      },
+      encoding: 'utf8',
+      timeout: 6000,
     },
-    encoding: 'utf8',
-    timeout: 6000,
-  });
+  );
 }
 
 it.each([
   { probe: 'artifact', component: 'b', topLevel: true },
   { probe: 'media', component: 'b', topLevel: true },
   { probe: 'media', component: 'b', topLevel: false },
-  { probe: 'artifact', component: 'host', topLevel: false },
+  { probe: 'artifact', component: 'a', topLevel: false },
   { probe: 'migrations', component: 'a', topLevel: true },
   { probe: 'migrations', component: 'a', topLevel: false },
 ] as const)(
@@ -58,7 +63,7 @@ it.each([
     const outside = join(temporary, 'outside');
     await mkdir(root);
     await mkdir(outside);
-    for (const name of ['a', 'b', 'host']) {
+    for (const name of ['a', 'b']) {
       if (name === component && topLevel) await symlink(outside, join(root, name), 'dir');
       else await mkdir(join(root, name));
     }
@@ -82,6 +87,47 @@ it('the probes reject the source workspace when invoked from outside it', async 
     expect(result.stderr).toContain('PORTABLE_ROOT_MUST_BE_OUTSIDE_WORKSPACE');
   }
 });
+
+it.each([
+  { args: ['--unknown'], diagnostic: 'Usage: portable-artifact-probe' },
+  {
+    args: ['--with-conversations', '--with-conversations'],
+    diagnostic: 'Usage: portable-artifact-probe',
+  },
+  { args: ['--with-conversations'], diagnostic: 'PORTABLE_CONVERSATIONS_DATABASE_REQUIRED' },
+])('rejects an invalid conversation probe invocation: $args', async ({ args, diagnostic }) => {
+  const temporary = await temporaryDirectory();
+  const result = run('artifact', temporary, temporary, {
+    args,
+    env: { MIO_TEST_DATABASE_URL: undefined },
+  });
+  expect(result.status, result.stderr).toBe(1);
+  expect(result.stderr).toContain(diagnostic);
+});
+
+it('rejects a dangling A plugin link before executing production code', async () => {
+  const root = await temporaryDirectory();
+  const packages = join(root, 'a/node_modules/@mio');
+  await mkdir(packages, { recursive: true });
+  await mkdir(join(root, 'b'));
+  await symlink('missing', join(packages, 'plugin'), 'dir');
+  const result = run('artifact', root, root);
+  expect(result.status, result.stderr).toBe(1);
+  expect(result.stderr).toContain('ENOENT');
+  expect(result.stdout).not.toContain('PORTABLE_FOUNDATION_ENTRIES_OK');
+});
+
+it.each(['vitest', 'typescript', 'eslint'])(
+  'rejects a top-level %s package in production A',
+  async (name) => {
+    const root = await temporaryDirectory();
+    await mkdir(join(root, 'a/node_modules', name), { recursive: true });
+    await mkdir(join(root, 'b'));
+    const result = run('artifact', root, root);
+    expect(result.status, result.stderr).toBe(1);
+    expect(result.stderr).toContain(`PORTABLE_SERVICE_A_DEV_DEPENDENCY: ${name}`);
+  },
+);
 
 const immovableLinks = [
   {
@@ -123,13 +169,7 @@ const immovableLinks = [
 it.each(immovableLinks)('both probes reject $name before side effects', async ({ links }) => {
   const temporary = await temporaryDirectory();
   const root = join(temporary, 'delivery');
-  for (const path of [
-    'delivery/package/library',
-    'delivery/aliases',
-    'delivery/b',
-    'delivery/host',
-    'outside',
-  ])
+  for (const path of ['delivery/package/library', 'delivery/aliases', 'delivery/b', 'outside'])
     await mkdir(join(temporary, path), { recursive: true });
   for (const { path, target, absolute } of links)
     await symlink(absolute ? join(temporary, target) : target, join(temporary, path), 'dir');
@@ -187,19 +227,28 @@ it.each(['graceful', 'stuck', 'stuck-after-error', 'authenticated', 'unauthentic
     const temporary = await temporaryDirectory();
     const staged = join(temporary, 'staged');
     const moved = join(temporary, 'moved');
+    const plugin = 'inside-a/node_modules/@mio/plugin';
     const foundation = JSON.stringify({ type: 'module', exports: { './*': './index.js' } });
     const files = {
-      'inside-a/shared-package/package.json': foundation,
-      'inside-a/shared-package/index.js': 'export const present = true;',
-      'inside-a/dist/tools/scripts/service/prepare-profile.js': '',
+      [`${plugin}/shared-package/package.json`]: foundation,
+      [`${plugin}/shared-package/index.js`]: 'export const present = true;',
+      [`${plugin}/dist/tools/scripts/service/prepare-profile.js`]: `
+        import assert from 'node:assert/strict';
+        import { fileURLToPath } from 'node:url';
+        import { join, resolve } from 'node:path';
+        assert.deepEqual(process.argv.slice(2), [
+          join(process.cwd(), 'smoke-state/home'),
+          resolve(fileURLToPath(new URL('../../../../', import.meta.url))),
+        ]);
+      `,
       'b/node_modules/@mio/foundation/package.json': foundation,
       'b/node_modules/@mio/foundation/index.js': 'export const present = true;',
       'b/dist/main.js': '',
-      'host/node_modules/@deepseek-ai/dsh/package.json': JSON.stringify({
+      'inside-a/node_modules/@deepseek-ai/dsh/package.json': JSON.stringify({
         type: 'module',
         version: '0.2.2-rc.1',
       }),
-      'host/node_modules/@deepseek-ai/dsh/lib/bin.js': `
+      'inside-a/node_modules/@deepseek-ai/dsh/lib/bin.js': `
         import { createServer } from 'node:http';
         import { appendFileSync, writeFileSync } from 'node:fs';
         import { join } from 'node:path';
@@ -225,10 +274,10 @@ it.each(['graceful', 'stuck', 'stuck-after-error', 'authenticated', 'unauthentic
       await mkdir(dirname(path), { recursive: true });
       await writeFile(path, content);
     }
-    await mkdir(join(staged, 'inside-a/node_modules/@mio'), { recursive: true });
+    await mkdir(join(staged, plugin, 'node_modules/@mio'), { recursive: true });
     await symlink(
       '../../shared-package',
-      join(staged, 'inside-a/node_modules/@mio/foundation'),
+      join(staged, plugin, 'node_modules/@mio/foundation'),
       'dir',
     );
     await symlink('inside-a', join(staged, 'active-a'), 'dir');
@@ -239,7 +288,7 @@ it.each(['graceful', 'stuck', 'stuck-after-error', 'authenticated', 'unauthentic
       'artifact',
       temporary,
       moved,
-      shutdown === 'graceful' ? undefined : quickDeadline,
+      shutdown === 'graceful' ? {} : { preload: quickDeadline },
     );
     expect(result.error).toBeUndefined();
     expect(result.stdout).toContain('PORTABLE_FOUNDATION_ENTRIES_OK');

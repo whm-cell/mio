@@ -8,7 +8,9 @@ Mio 固定采用 `0.2.2-rc.1` 的官方公开 Agent、Agent Loop、LLM、Session
 
 正式 Profile 使用 `@mio/plugin/profile` 薄入口以模块级依赖等待 `mioKernel`；独立 `@mio/plugin` 不新增该依赖。活动对话与冷读排空之前保留官方 `@deepseek-ai/dsh-compaction-image-offload` 投影及其恢复监听器，显式串行释放，不依赖同级 fiber 的卸载顺序。
 
-`mio-conversations` 保留作用域内装配 `@deepseek-ai/dsh-session-checkpoint-policy`、`@deepseek-ai/dsh-repeat-tool-reminder` 和 `@deepseek-ai/dsh-tool-call-timeout-policy`。这三项策略随图片卸载、官方 TokenMeter 和 ToolResultPruner 保留到活动对话和读取排空。三项策略、计量、裁剪及 Mio 摘要策略所用的公开 CompactionEngine 都是正式产物的显式生产依赖，固定为 `0.2.2-rc.1`。根 Profile 的工具授权仍由单调拒绝守卫和活动轮次的白名单决定。
+`mio-conversations` 保留作用域内装配 `@deepseek-ai/dsh-session-checkpoint-policy`、`@deepseek-ai/dsh-repeat-tool-reminder` 和 `@deepseek-ai/dsh-tool-call-timeout-policy`。这三项策略随图片卸载、官方 TokenMeter 和 ToolResultPruner 保留到活动对话和读取排空。三项策略、计量、裁剪及 Mio 摘要策略所用的公开 CompactionEngine 固定为 `0.2.2-rc.1`。根 Profile 的工具授权仍由单调拒绝守卫和活动轮次的白名单决定。
+
+`@mio/plugin` 将需要与宿主共享的 `@deepseek-ai/*` 和 `@earendil-works/pi-ai` 在 `peerDependencies` 中精确锁定，供本地开发的 `devDependencies` 使用相同版本。官方 DSH 宿主为插件提供共享模块。`@mio/service-a` 把官方宿主入口 `@deepseek-ai/dsh` 和插件装配到同一个生产产物，插件与宿主运行时使用同一模块实例。
 
 正式 Profile 将两套官方 JSONL 后端装配到隔离的 Cordis scope，并通过公开 SessionPersistence 接口逐个 ID 路由。既有会话继续在 `DSH_HOME/sessions` 冷读和写入原始 JSONL，新建会话在同一 `DSH_HOME` 下的兄弟目录 `sessions-zstd` 写入带校验和的 Zstandard 帧。Mio 保留两套原件各自的编码、写锁、写入顺序和关闭语义。两处均存在同一 ID，或任一根针对该 ID 返回损坏、格式不支持或 I/O 错误时，精确操作停止。只有官方的会话不存在错误允许检查结果落到单一根。内部持久化列表合并官方可发现的元数据并拒绝两处均可见的同 ID。用户会话列表仍经 PG 按归属和游标查询。
 

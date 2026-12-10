@@ -26,35 +26,52 @@ quorum 队列单节点仍是单点；其默认 delivery-limit 与业务执行次
 
 ## 本机独立产物与启动
 
-A 和 B 分别是可复制的目录，各自包含本项目生产依赖和共享合同构建产物；A 是官方 DSH 的插件，启动还需要固定的官方 DSH `0.2.2-rc.1` 宿主，B 需要 Node 24、FFmpeg 与 ffprobe。不要把指向源码 checkout 的链接当作交付。以下命令要求先完成受控安装，在仓库根运行；输出父目录应为绝对路径、各目标尚不存在：
+A 和 B 各交付一个完整目录。A 由 `@mio/service-a` 装配官方 DSH `0.2.2-rc.1` 宿主和 Mio 插件，B 包含 Worker、共享合同和生产依赖。两端运行 Node 24，B 另需 FFmpeg 和 ffprobe。完成依赖安装后，从仓库根构建和打包。`MIO_OUTPUT_DIR` 指向绝对输出父目录，`a` 和 `b` 应为尚未创建的目标目录。
 
 ```sh
 pnpm build
-PNPM_CONFIG_INJECT_WORKSPACE_PACKAGES=true pnpm --filter @mio/plugin --prod deploy --ignore-scripts "$MIO_OUTPUT_DIR/a"
+PNPM_CONFIG_INJECT_WORKSPACE_PACKAGES=true pnpm --filter @mio/service-a --prod deploy --ignore-scripts "$MIO_OUTPUT_DIR/a"
 PNPM_CONFIG_INJECT_WORKSPACE_PACKAGES=true pnpm --filter @mio/compute-worker --prod deploy --ignore-scripts "$MIO_OUTPUT_DIR/b"
 ```
 
-已在离线缓存中准备依赖时可加 `--offline`。pnpm 11 的 `--legacy` 预览出现指向工作树的 B 自引用，不能用于认定独立产物；应检查每个链接解析目标均在对应产物中，并从仓库外实际启动。为复现本机测试宿主，可另执行下列完整依赖导出；它包含开发依赖，只是本机测试宿主，不是生产精简部署。`--dev` 单独导出曾遗漏当前 macOS 的可选 native 包，不能代替实启验证。
+依赖缓存齐备时可加 `--offline`。pnpm 11 的 `--legacy` 预览曾使 B 的自引用指回工作树。分发时完整复制各产物及其 `node_modules`，确认符号链接的目标都在各自产物内，并从仓库外启动验证。`pnpm deploy` 的依赖元数据可能含构建源路径，安装与重建均在源仓库进行。
 
-交付时复制包含 `node_modules` 的完整目录并直接运行；依赖安装和重新构建在源仓库进行。`pnpm deploy` 生成的依赖元数据可能含构建源路径，不是可移植的重新安装清单。
+同机时，A 和 B 在各自产物目录中启动，使用独立的 `.env`、状态目录和 RabbitMQ 账户，连接回环地址上的 RabbitMQ。跨机时，A 主机只接收 `a/`，B 主机只接收 `b/`，跨机 RabbitMQ 连接使用内网 `amqps://` 地址和 TLS。产物含 `sharp` 等原生依赖，应在与目标操作系统及架构匹配的环境构建。PostgreSQL、DSH 和启用时的 Redis 配置归 A，B 的基础设施配置仅需 RabbitMQ、COS 和自身持久目录。
 
-```sh
-PNPM_CONFIG_INJECT_WORKSPACE_PACKAGES=true pnpm --filter @mio/plugin deploy --ignore-scripts "$MIO_OUTPUT_DIR/dsh-host"
-```
+先准备隔离 PostgreSQL、独立私有桶和 A/B 各自的 RabbitMQ 身份。在干净的进程环境中，分别通过 `MIO_A_ENV` 和 `MIO_B_ENV` 指定仅运行身份可读的环境文件绝对路径。A 额外设置 `MIO_COMPUTE_ENABLED=true`、`RABBITMQ_URL`、`MIO_COMPUTE_BROKER_USER` 和 `MIO_COMPUTE_EXPECTED_RESULT_USER`。参见[认证底座](../../auth.md)、[COS 契约](../../integrations/cos.md)、[RabbitMQ 拓扑及独立身份](../../../deploy/rabbitmq/README.md)和 [Worker 说明](../../../compute/README.md)。
 
-先准备隔离 PostgreSQL、独立私有桶、[RabbitMQ 拓扑及独立身份](../../../deploy/rabbitmq/README.md)，分别在受保护的 A/B 环境文件中提供各自配置。A 的认证配置见[认证底座](../../auth.md)，资产配置见 [COS 契约](../../integrations/cos.md)；A 额外设置 `MIO_COMPUTE_ENABLED=true`、`RABBITMQ_URL`、`MIO_COMPUTE_BROKER_USER`、`MIO_COMPUTE_EXPECTED_RESULT_USER`。B 的配置和 journal 操作见 [Worker 说明](../../../compute/README.md)。分别使用干净的进程环境和各自环境文件，避免 A/B 继承对方秘密。
-
-在实际数据库及身份已核对后，按顺序运行 A 产物内的显式迁移，然后准备独占 DSH home 并启动官方宿主。每次 `--apply` 是真实数据库写入；迁移只做增量变化，不自动执行破坏性降级。
+部署时，`MIO_OUTPUT_DIR` 指向接收端的产物父目录。核对 A 的目标数据库及运行身份后，在 `a/` 目录调用插件的 `dist/tools/scripts/service/migrate-*.js` 执行所需增量迁移。每次 `--apply` 都会写入目标数据库。
 
 ```sh
-node --env-file="$MIO_A_ENV" "$MIO_OUTPUT_DIR/a/dist/tools/scripts/service/migrate-auth.js" --apply
-node --env-file="$MIO_A_ENV" "$MIO_OUTPUT_DIR/a/dist/tools/scripts/service/migrate-assets.js" --apply
-node --env-file="$MIO_A_ENV" "$MIO_OUTPUT_DIR/a/dist/tools/scripts/service/migrate-compute.js" --apply
-node "$MIO_OUTPUT_DIR/a/dist/tools/scripts/service/prepare-profile.js" "$MIO_DSH_HOME" "$MIO_OUTPUT_DIR/a"
-DSH_HOME="$MIO_DSH_HOME" DSH_AGENTS_HOME="$MIO_DSH_HOME/agents" node --env-file="$MIO_A_ENV" "$MIO_OUTPUT_DIR/dsh-host/node_modules/@deepseek-ai/dsh/lib/bin.js" --profile mio
+cd "$MIO_OUTPUT_DIR/a"
+MIO_A_PLUGIN="$PWD/node_modules/@mio/plugin"
+node --env-file="$MIO_A_ENV" "$MIO_A_PLUGIN/dist/tools/scripts/service/migrate-auth.js" --apply
+node --env-file="$MIO_A_ENV" "$MIO_A_PLUGIN/dist/tools/scripts/service/migrate-assets.js" --apply
+node --env-file="$MIO_A_ENV" "$MIO_A_PLUGIN/dist/tools/scripts/service/migrate-compute.js" --apply
 ```
 
-首次新建 B 的独占持久目录时运行一次 `node --env-file="$MIO_B_ENV" "$MIO_OUTPUT_DIR/b/dist/main.js" init`，之后用同一实例身份运行 `start`。已有 journal 不重新初始化；停止或回滚应保留 PG、MQ、journal 和 COS 数据。本节描述本机路径和前提，具体候选仍须分别通过迁移、独立实启、完整链路和人类审阅。
+A 的环境文件配置了 `MIO_CONVERSATIONS_DATABASE_URL` 时，在同一终端追加对话迁移。
+
+```sh
+node --env-file="$MIO_A_ENV" "$MIO_A_PLUGIN/dist/tools/scripts/service/migrate-conversations.js" --apply
+```
+
+迁移成功后，用 `MIO_DSH_HOME` 指定 A 独占的 DSH home 绝对路径，在同一终端准备 Profile 并启动 A。
+
+```sh
+node "$MIO_A_PLUGIN/dist/tools/scripts/service/prepare-profile.js" "$MIO_DSH_HOME" "$MIO_A_PLUGIN"
+DSH_HOME="$MIO_DSH_HOME" DSH_AGENTS_HOME="$MIO_DSH_HOME/agents" \
+  node --env-file="$MIO_A_ENV" ./node_modules/@deepseek-ai/dsh/lib/bin.js --profile mio
+```
+
+B 的每个实例使用独立且稳定的 `MIO_COMPUTE_INSTANCE_ID`，其 `MIO_COMPUTE_DIRECTORY` 由该实例独占，保存 SQLite journal 和待恢复文件。首次建立目录时，在 `b/` 下运行一次 `node --env-file="$MIO_B_ENV" ./dist/main.js init`，随后用同一实例身份和原目录启动 B。
+
+```sh
+cd "$MIO_OUTPUT_DIR/b"
+node --env-file="$MIO_B_ENV" ./dist/main.js start
+```
+
+协议变更先升级 B 并确认能力，再升级 A。停止或回滚时保留 PostgreSQL、RabbitMQ、DSH home、journal 和 COS 数据。具体候选仍须分别通过迁移、独立实启、完整链路和人类审阅。
 
 ## 可观察结果
 

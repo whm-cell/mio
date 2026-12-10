@@ -63,12 +63,37 @@ async function existingCanonicalPath(path: string): Promise<string | null> {
   }
 }
 
+const ciRoots = {
+  harness: ['tests/harness', 'tests/environment'],
+  creation: ['tests/canvas', 'tests/generations', 'tests/drama', 'tests/prompts'],
+  media: [
+    'compute/tests',
+    'tests/compute',
+    'tests/integrations',
+    'tests/assets',
+    'tests/materials',
+    'tests/audio',
+    'tests/migration',
+    'tests/personal-library',
+    'tests/asset-library',
+  ],
+  accounts: [],
+  artifacts: ['tests/foundation', 'tests/packaging'],
+};
+
 async function runCiGroup(groupArgs: string[]) {
   if (process.env.GITHUB_ACTIONS !== 'true')
     throw new Error('CHECK_CI_ONLY: ci-group runs in GitHub Actions');
-  const [group, ...extra] = groupArgs;
-  if (extra.length > 0 || (group !== 'harness' && group !== 'service'))
-    throw new Error('CI_GROUP: expected exactly one group: harness or service');
+  const [group, shard, ...extra] = groupArgs;
+  const harness = group === 'harness' && shard === undefined;
+  const service =
+    group === 'service' &&
+    shard !== undefined &&
+    shard !== 'harness' &&
+    Object.hasOwn(ciRoots, shard);
+  if (extra.length > 0 || (!harness && !service))
+    throw new Error('CI_GROUP: expected harness or service <creation|media|accounts|artifacts>');
+  const selectedPartition = harness ? 'harness' : shard;
   if (!process.env.MIO_TEST_DATABASE_URL) delete process.env.MIO_TEST_DATABASE_URL;
   if (!process.env.MIO_TEST_REDIS_URL) delete process.env.MIO_TEST_REDIS_URL;
   process.env.TEST = 'true';
@@ -78,11 +103,14 @@ async function runCiGroup(groupArgs: string[]) {
   const vitest = await createVitest('test', { watch: false });
   try {
     const specifications = await vitest.globTestSpecifications();
-    const harnessRoots = (
-      await Promise.all(
-        ['tests/harness', 'tests/environment'].map((dir) => existingCanonicalPath(resolve(dir))),
-      )
-    ).filter((dir): dir is string => dir !== null);
+    const canonicalRoots = await Promise.all(
+      Object.entries(ciRoots).flatMap(([partition, directories]) =>
+        directories.map(async (directory) => ({
+          partition,
+          path: await existingCanonicalPath(resolve(directory)),
+        })),
+      ),
+    );
     const entries = await Promise.all(
       specifications.map(async (specification) => ({
         specification,
@@ -91,25 +119,22 @@ async function runCiGroup(groupArgs: string[]) {
     );
     entries.sort((left, right) => left.canonical.localeCompare(right.canonical));
     const seen = new Set<string>();
-    const harness: typeof specifications = [];
-    const service: typeof specifications = [];
+    const selected: typeof specifications = [];
     for (const { specification, canonical } of entries) {
-      const key = `${specification.project.name}:${canonical}`;
+      const key = JSON.stringify([specification.project.name, canonical]);
       if (seen.has(key)) throw new Error(`CI_GROUP: duplicate test specification: ${canonical}`);
       seen.add(key);
-      if (harnessRoots.some((root) => within(canonical, root))) harness.push(specification);
-      else service.push(specification);
+      const root = canonicalRoots.find(({ path }) => path !== null && within(canonical, path));
+      if ((root?.partition ?? 'accounts') === selectedPartition) selected.push(specification);
     }
-    if (harness.length + service.length !== specifications.length)
-      throw new Error('CI_GROUP: partition size mismatch');
-    const selected = group === 'harness' ? harness : service;
-    const complement = group === 'harness' ? service : harness;
-    if (!selected.length) throw new Error(`CI_GROUP: no tests found for group ${group}`);
+    if (!selected.length)
+      throw new Error(`CI_GROUP: no tests found for group ${group}${service ? ` ${shard}` : ''}`);
     console.log(
       JSON.stringify({
         group,
+        ...(service ? { shard } : {}),
         selected: selected.length,
-        complement: complement.length,
+        complement: specifications.length - selected.length,
         total: specifications.length,
       }),
     );

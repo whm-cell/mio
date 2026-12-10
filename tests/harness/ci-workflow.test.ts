@@ -21,6 +21,7 @@ interface WorkflowJob {
   if?: string;
   env?: Record<string, string | number>;
   services?: Record<string, { image: string; options?: string }>;
+  strategy?: { 'fail-fast': boolean; matrix: { shard: string[] } };
   steps: WorkflowStep[];
 }
 
@@ -112,7 +113,7 @@ describe('Foundation checks CI workflow contract', () => {
     expect(redisVerify?.run).toContain('$GITHUB_ENV');
   });
 
-  it('splits harness static/test checks and service pre-pack/test/smoke cleanly across parallel jobs', () => {
+  it('runs each service shard with its own pre-pack and reserves final artifact checks for its artifacts shard', () => {
     const scope = jobs.scope!;
     const checkoutStep = scope.steps.find((step) => step.uses === 'actions/checkout@v4');
     expect(String(checkoutStep?.with?.['fetch-depth'])).toBe('0');
@@ -123,6 +124,7 @@ describe('Foundation checks CI workflow contract', () => {
     const harness = jobs.harness!;
     expect(needs(harness)).toEqual(['scope']);
     expect(harness.if).toBe('${{ !cancelled() }}');
+    expect(harness.strategy).toBeUndefined();
     expect(String(harness.env?.VITEST_MAX_WORKERS)).toBe('4');
     expect(Object.keys(harness.services ?? {})).toEqual(['postgres']);
     expect(JSON.stringify(harness)).not.toMatch(/ffmpeg|redis/);
@@ -139,6 +141,11 @@ describe('Foundation checks CI workflow contract', () => {
     expect(service.if).toBe(
       "${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.mode != 'harness') }}",
     );
+    expect(service.strategy).toEqual({
+      'fail-fast': false,
+      matrix: { shard: ['creation', 'media', 'accounts', 'artifacts'] },
+    });
+    expect(service).not.toHaveProperty('continue-on-error');
     expect(String(service.env?.VITEST_MAX_WORKERS)).toBe('3');
     expect(Object.keys(service.services ?? {})).toEqual(['postgres', 'rabbitmq']);
     expect(service.services?.rabbitmq?.image).toMatch(/^rabbitmq:4\.4\.0-management@sha256:/);
@@ -151,22 +158,34 @@ describe('Foundation checks CI workflow contract', () => {
       step.run?.includes('MIO_TEST_PACKED_ARCHIVE='),
     );
     const testIndex = service.steps.findIndex((step) =>
-      step.run?.includes('node scripts/harness/validation-entry.ts ci-group service'),
+      step.run?.includes(
+        'node scripts/harness/validation-entry.ts ci-group service "${{ matrix.shard }}"',
+      ),
     );
     const smokeIndex = service.steps.findIndex(
       (step) => step.run?.includes('pnpm build') && step.run?.includes('pnpm test:smoke'),
     );
     expect(prepackIndex).toBeGreaterThan(-1);
     expect(testIndex).toBeGreaterThan(prepackIndex);
+    expect(service.steps[testIndex]?.if).toBeUndefined();
+    expect(service.steps[testIndex]).not.toHaveProperty('continue-on-error');
     expect(service.steps[testIndex]?.env?.MIO_TEST_RABBITMQ_CONTAINER_ID).toBe(
       '${{ job.services.rabbitmq.id }}',
     );
     expect(smokeIndex).toBeGreaterThan(testIndex);
+    expect(service.steps[prepackIndex]!.if).toBeUndefined();
     expect(service.steps[prepackIndex]!.run).toContain('pnpm build');
     expect(service.steps[prepackIndex]!.run).toContain('npm pack --ignore-scripts');
 
+    const artifactsOnly = "${{ success() && matrix.shard == 'artifacts' }}";
+    expect(service.steps[smokeIndex]?.if).toBe(artifactsOnly);
+    expect(service.steps[smokeIndex]?.run?.trim().split('\n')).toEqual([
+      'pnpm build',
+      'pnpm test:smoke',
+    ]);
     const portable = service.steps[smokeIndex + 1];
     expect(portable?.name).toBe('Verify portable A and B production artifacts');
+    expect(portable?.if).toBe(artifactsOnly);
     expect(portable?.run?.trim().split('\n')).toEqual([
       'set -euo pipefail',
       'PORTABLE_DIR="$RUNNER_TEMP/mio-portable"',

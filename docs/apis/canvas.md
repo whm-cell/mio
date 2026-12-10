@@ -339,7 +339,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 - `text.generate` 在文本节点执行单轮无会话文本请求。省略 `modelRef` 时按[聊天默认规则](providers.md#get-apiv1providersonelinkmodels)选择模型。参数只接受可选 `prompt`。
 - `image.generate` 以已选文本及请求提示词生成图片，按路由能力接受参考图。
 - `image.edit` 使用参考图编辑。传 `maskAssetId` 引用本人 PNG 蒙版时，使用[平台局部涂抹重绘](../providers.md#局部涂抹重绘)，须省略 `modelRef`，传 null 同样返回 400 `BODY_INVALID`。
-- `image.outpaint` 使用 `geometry` 的 `left,top,right,bottom` 四个整数，模型路由须显式开放 `allowOutpaintGeometry`。
+- `image.outpaint` 提交 `parameters: {imageAssetId,geometry,prompt}`。`imageAssetId` 指定唯一的本人原图，图像连线与独立槽省略。`geometry` 含 `left,top,right,bottom` 四个非负安全整数，单位为像素，至少一边大于零。`prompt` 必须非空并符合图片提示词长度限制。传入 `modelRef`（含 null）或其他参数返回 400 `BODY_INVALID`。[扩图](../providers.md#扩图)
 - `image.smart_upscale` 提交 `parameters: {imageAssetId,size,prompt?,aspectRatio?}`。指定本人图片为唯一参考图，`size` 取 `2K`、`3K` 或 `4K`。提示词由 `prompt` 或已选上游文本提供，图像连线和独立槽省略。传入 `modelRef`（含 null）或其他参数返回 400 `BODY_INVALID`。[智能超清](../providers.md#智能超清)
 - `image.transform` 登记浏览器裁剪或翻转的已确认私有 PNG。输入 `parameters: {sourceAssetId,assetId}`，二者为不同的本人资产。省略 `modelRef`。
 - `video.generate` 在视频节点生成。提供 `modelRef`、`expectedCapabilitiesVersion` 及原生视频模式参数。上游正文可提供 `prompt`，详情见下文。
@@ -347,13 +347,13 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 - `video.extract_frame` 从已选的源视频提取一帧。顶层 `nodeId` 和 `expectedOutputVersion` 指源，`parameters: {timestampSeconds,targetNodeId,expectedTargetOutputVersion?}` 指时间和图片目标，0 秒有效。
 - `video.trim` 从已选的源视频裁剪时段。顶层字段同抽帧，`parameters: {startSeconds,endSeconds,targetNodeId,expectedTargetOutputVersion?}` 指时间段和视频目标，0 秒可为起点。
 
-普通生成、无蒙版编辑与扩图传 `modelRef`。文本以已选正文或请求提示词提供。参考输入可使用 `imageAssetId` 或 `imageAssetIds`。路由参数采用 `async,n,background,moderation,quality,size,aspectRatio,outputFormat,outputCompression,user`，取值和能力由图片服务准入决定。新图片执行在现有快照中保存模型或场景目标，历史仅保存 `modelRef` 的在途执行仍沿原模型运行。
+普通生成和无蒙版编辑传 `modelRef`。文本以已选正文或请求提示词提供。参考输入可使用 `imageAssetId` 或 `imageAssetIds`。路由参数采用 `async,n,background,moderation,quality,size,aspectRatio,outputFormat,outputCompression,user`，取值和能力由图片服务准入决定。新图片执行在现有快照中保存模型或场景目标，历史仅保存 `modelRef` 的在途执行仍沿原模型运行。
 
 成功：202 执行视图。远端操作初始阶段为 `queued`，浏览器变换在媒体验证和事务提交后返回 `succeeded`。执行视图包含 `executionId,canvasId,nodeId,operation,status,usedInputs,displayPrompt,outputs,errorCode,canCancel,canRecover,createdAt,updatedAt`。输出中 `index` 保留底层序号，成功结果含 `resultId` 及 `assetId` 或 `text`。配音输出同时含 `assetId` 与 `transcript`。视频编辑同时返回 `targetNodeId`。
 
 错误：非法字段、结构或同步可识别的参数错误返回 400。资源、引用或账号权限不匹配沿用本域 404。版本冲突、归档或缺少已选上游结果返回 409。所需原生服务未配置时返回 503。含认证素材的视频在受理前同步核对路由和模式，能力版本过期时返回 409 `VIDEO_CAPABILITIES_STALE`。已受理后的路由、模型能力或运行错误通过执行状态与 `errorCode` 查询。
 
-蒙版编辑和智能超清在写入新执行前检查场景。本人账号未配置返回 404 `PROVIDER_NOT_CONFIGURED`。账号禁用、凭据被拒、场景未启用或无合格模型分别返回 409 `PROVIDER_DISABLED`、`PROVIDER_AUTH_REJECTED`、`SCENE_NOT_ENABLED`、`SCENE_MODEL_UNAVAILABLE`。已受理请求继续按同一 `requestId` 重放。
+蒙版编辑、智能超清和扩图在写入新执行前检查场景。本人账号未配置返回 404 `PROVIDER_NOT_CONFIGURED`。账号禁用、凭据被拒、场景未启用或无合格模型分别返回 409 `PROVIDER_DISABLED`、`PROVIDER_AUTH_REJECTED`、`SCENE_NOT_ENABLED`、`SCENE_MODEL_UNAVAILABLE`。已受理请求继续按同一 `requestId` 重放。
 
 副作用：原子保存输入快照和执行意图。图片、配音、视频和媒体计算以画布执行 ID 幂等受理原生任务。浏览器变换以 COS 条件读取核对已确认原件的 PNG 文件头、尺寸和文件头校验码，再在短事务核对同一原件及版本，写入一批结果和一条编辑历史。结果可用时持有媒体，目标输出版本未变时更新当前结果。
 

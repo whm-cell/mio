@@ -87,7 +87,7 @@ import type {
   ReworkStoryboardInput,
 } from './storyboard-task-contracts.ts';
 import type { ShotImageGenerationInput, ShotAudioGenerationInput } from './shot-media-contracts.ts';
-import type { ShotFrameInput, ShotImageEditInput, ShotTrimInput } from './shot-media-contracts.ts';
+import type { ShotFrameInput, ShotTrimInput } from './shot-media-contracts.ts';
 import { SHOT_VIDEO_MODES } from './shot-video-contracts.ts';
 import { COMPOSITION_ASPECT_RATIOS, COMPOSITION_RESOLUTIONS } from './composition-contracts.ts';
 import type {
@@ -776,9 +776,7 @@ function subjectGeneration(
     onlyWithoutPrimary: body.onlyWithoutPrimary === true,
   };
 }
-function candidateEdit(body: Record<string, unknown>): CandidateEditInput;
-function candidateEdit(body: Record<string, unknown>, allowOutpaint: true): ShotImageEditInput;
-function candidateEdit(body: Record<string, unknown>, allowOutpaint = false): ShotImageEditInput {
+function candidateEdit(body: Record<string, unknown>): CandidateEditInput {
   const mode = choice(body.mode, ['uploaded', 'model']);
   keys(body, [
     'requestId',
@@ -820,15 +818,15 @@ function candidateEdit(body: Record<string, unknown>, allowOutpaint = false): Sh
       parameters,
     };
   }
-  if (!allowOutpaint) invalid();
   const operation = choice(body.operation, ['outpaint']);
-  const { geometry, ...parameters } = object(body.parameters);
-  if (!validImageGeometry(geometry)) invalid();
+  const { geometry, ...other } = object(body.parameters);
+  if (Object.hasOwn(body, 'modelRef') || Object.keys(other).length || !validImageGeometry(geometry))
+    invalid();
   return {
     ...model,
-    routeTarget: { kind: 'model', modelRef: text(body.modelRef, 512, true) },
+    routeTarget: { kind: 'scene', sceneKey: 'image.outpaint' },
     operation,
-    parameters: { ...imageParameters(parameters), geometry },
+    parameters: { geometry },
   };
 }
 function domainHistoryQuery(
@@ -1898,7 +1896,7 @@ async function dispatch(
     case 'subject-batch':
       return service.generateSubjects(actor, id, subjectGeneration(body, true));
     case 'subject-edits':
-      return service.editCandidate(actor, id, candidateEdit(body, true));
+      return service.editCandidate(actor, id, candidateEdit(body));
     case 'subject-history':
       return service.subjectHistory(
         actor,
@@ -1985,7 +1983,7 @@ async function dispatch(
       if (body.mode === 'trim') return service.trimShotVideo(ownerId, id, shotTrimInput(body));
       if (body.mode === 'upscale' || body.mode === 'subtitle_remove')
         return service.createShotVideoEdit(ownerId, id, shotVideoEditInput(body));
-      return service.editShotImage(ownerId, id, candidateEdit(body, true));
+      return service.editShotImage(ownerId, id, candidateEdit(body));
     case 'shot-history':
       return service.shotHistory(actor, id, domainHistoryQuery(url.searchParams, ownerId, null));
     case 'workspace':

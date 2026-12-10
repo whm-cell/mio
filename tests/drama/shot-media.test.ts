@@ -21,6 +21,7 @@ import type { ShotFields } from '../../src/drama/storyboard-contracts.ts';
 import {
   bindImageSceneFixture,
   findFixtureRoute,
+  makeKlingExpandRoute,
 } from '../providers/fixtures/onelink-routes-fixture.ts';
 import { makeAudioRouteFixture } from '../providers/fixtures/onelink-audio-route.ts';
 import { dramaFixture } from './fixture.ts';
@@ -515,7 +516,7 @@ it('sends the one-time image prompt, then the saved manual image prompt, then th
   expect(dedicated).not.toContain('手写图像总词');
 });
 
-it('outpaints the selected shot candidate through its declared native image route', async () => {
+it('outpaints and repaints the selected shot candidate through the respective platform scenes', async () => {
   const session = await f.register();
   const owner = session.userId;
   const p = await project(owner);
@@ -547,22 +548,29 @@ it('outpaints the selected shot candidate through its declared native image rout
     expect(item).toBeDefined();
     return item!.modelRef;
   };
-  const geometry = { left: 16, top: 0, right: 32, bottom: 0 };
+  const geometry = { left: 8, top: 0, right: 8, bottom: 0 };
   const input = {
     requestId: randomUUID(),
     baseRevision: candidate.revision,
     candidateId: candidate.id,
     mode: 'model',
-    modelRef: await model(),
     instruction: '延伸两侧的天空',
     operation: 'outpaint',
-    parameters: { geometry, maskAssetId },
+    parameters: { geometry },
   };
   const path = `/api/v1/drama-shots/${shot!.id}`;
   const call = (body: unknown) => f.api(path + '/candidate-edits', body, session.cookie);
-  expect(
-    (await call({ ...input, parameters: { geometry: { ...geometry, left: -1 } } })).status,
-  ).toBe(400);
+  for (const invalid of [
+    { ...input, modelRef: await model() },
+    { ...input, modelRef: null },
+    { ...input, parameters: { geometry: { ...geometry, left: -1 } } },
+    { ...input, parameters: { geometry, maskAssetId } },
+    { ...input, parameters: { geometry, size: '2K' } },
+  ]) {
+    const rejected = await call(invalid);
+    expect(rejected.status).toBe(400);
+    expect(await rejected.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
+  }
   const wrongShot = await f.api(
     `/api/v1/drama-shots/${next!.id}/candidate-edits`,
     {
@@ -575,7 +583,7 @@ it('outpaints the selected shot candidate through its declared native image rout
   expect(await wrongShot.json()).toMatchObject({ error: { code: 'CANDIDATE_NOT_FOUND' } });
 
   const runner = new ShotMediaRunner(s.media, () => f.images);
-  const polls = async (payload: unknown, result: 'succeeded' | 'failed') => {
+  const complete = async (payload: unknown) => {
     const response = await call(payload);
     expect(response.status, await response.clone().text()).toBe(202);
     const { id } = (await response.json()) as { id: string };
@@ -589,43 +597,65 @@ it('outpaints the selected shot candidate through its declared native image rout
         );
         expect(state.status).toBe(200);
         const record = await state.json();
-        expect(record, JSON.stringify(record.output)).toMatchObject({ id, state: result });
+        expect(record, JSON.stringify(record.output)).toMatchObject({ id, state: 'succeeded' });
         return record;
       },
       { timeout: 7000 },
     );
   };
   const calls = f.imageTransport.mock.calls.length;
-  expect(await polls(input, 'failed')).toMatchObject({
-    output: [{ status: 'failed', errorCode: 'IMAGE_OPERATION_UNSUPPORTED' }],
+  const unavailable = await call(input);
+  expect(unavailable.status).toBe(409);
+  expect(await unavailable.json()).toMatchObject({
+    error: { code: 'SCENE_NOT_ENABLED' },
   });
+  expect(
+    (await f.pool.query('SELECT id FROM mio_drama_tasks WHERE request_id=$1', [input.requestId]))
+      .rows,
+  ).toEqual([]);
   expect(f.imageTransport).toHaveBeenCalledTimes(calls);
-  await service.importRoutes([
-    {
-      ...declaration,
-      paramSpec: {
-        ...declaration.paramSpec,
-        supportedOperations: ['generate', 'edit', 'outpaint'],
-        allowOutpaintGeometry: true,
-      },
-    },
-  ]);
-  const finished = await polls(
-    { ...input, requestId: randomUUID(), modelRef: await model() },
-    'succeeded',
-  );
-  const body = await new Response(f.imageTransport.mock.calls.at(-1)![1]?.body).formData();
-  expect(JSON.parse(String(body.get('geometry')))).toEqual(geometry);
-  expect(Buffer.from(await (body.get('image') as File).arrayBuffer())).toEqual(original);
-  expect(Buffer.from(await (body.get('mask') as File).arrayBuffer())).toEqual(mask);
-  const response = await f.api(path + '/candidates', undefined, session.cookie);
-  expect(response.status).toBe(200);
-  expect(await response.json()).toMatchObject({
-    items: expect.arrayContaining([
-      expect.objectContaining({ id: candidate.id, assetId }),
-      expect.objectContaining({ id: finished.output[0].candidateIds[0], taskId: finished.id }),
-    ]),
-  });
+  const sceneKey = 'image.outpaint';
+  const route = makeKlingExpandRoute('shot-expand-private');
+  await bindImageSceneFixture(f.pool, service, sceneKey, [route]);
+  const upstream = 'shot-expand';
+  f.imageTransport
+    .mockResolvedValueOnce(Response.json({ code: 0, data: { task_id: upstream } }))
+    .mockResolvedValueOnce(
+      Response.json({
+        code: 0,
+        data: {
+          task_id: upstream,
+          task_status: 'succeed',
+          task_result: { images: [{ url: 'https://cdn.kling.example/shot.png' }] },
+        },
+      }),
+    );
+  try {
+    const finished = await complete(input);
+    expect(finished).toMatchObject({ sceneKey, modelRef: null });
+    const [url, options] = f.imageTransport.mock.calls[calls]!;
+    expect(new URL(String(url)).pathname).toBe(route.submitPath);
+    expect(JSON.parse(String(options?.body))).toEqual({
+      model_name: route.rawModelId,
+      prompt: input.instruction,
+      image: original.toString('base64'),
+      n: 1,
+      left_expansion_ratio: 0.5,
+      up_expansion_ratio: 0,
+      right_expansion_ratio: 0.5,
+      down_expansion_ratio: 0,
+    });
+    const response = await f.api(path + '/candidates', undefined, session.cookie);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      items: expect.arrayContaining([
+        expect.objectContaining({ id: candidate.id, assetId }),
+        expect.objectContaining({ id: finished.output[0].candidateIds[0], taskId: finished.id }),
+      ]),
+    });
+  } finally {
+    await f.pool.query('DELETE FROM mio_provider_scene_bindings WHERE scene_key=$1', [sceneKey]);
+  }
 
   const maskedEdit = {
     requestId: randomUUID(),
@@ -650,7 +680,7 @@ it('outpaints the selected shot candidate through its declared native image rout
       ])
     ).rows,
   ).toEqual([]);
-  expect(f.imageTransport).toHaveBeenCalledTimes(calls + 1);
+  expect(f.imageTransport).toHaveBeenCalledTimes(calls + 2);
   const hidden = 'shot-inpaint-private';
   await service.importRoutes([{ ...declaration, rawModelId: hidden }]);
   await f.pool.query(
@@ -665,7 +695,7 @@ it('outpaints the selected shot candidate through its declared native image rout
       "INSERT INTO mio_provider_scene_binding_models(scene_key,priority,raw_model_id) VALUES ('image.inpaint',0,$1)",
       [hidden],
     );
-    const sceneResult = await polls(maskedEdit, 'succeeded');
+    const sceneResult = await complete(maskedEdit);
     expect(sceneResult).toMatchObject({
       sceneKey: 'image.inpaint',
       modelRef: null,
@@ -676,7 +706,7 @@ it('outpaints the selected shot candidate through its declared native image rout
     const sentMask = sceneForm.get('mask') as File;
     expect(sentMask.type).toBe('image/png');
     expect(Buffer.from(await sentMask.arrayBuffer())).toEqual(mask);
-    expect(f.imageTransport).toHaveBeenCalledTimes(calls + 2);
+    expect(f.imageTransport).toHaveBeenCalledTimes(calls + 3);
   } finally {
     await f.pool.query("DELETE FROM mio_provider_scene_bindings WHERE scene_key='image.inpaint'");
   }

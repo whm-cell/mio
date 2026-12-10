@@ -283,13 +283,15 @@ export function registerConversationImageTools(
           try {
             const models = await bridge.listModels(actor);
             return {
-              models: models.map((model) => ({
-                ...model,
-                supportedOperations: model.supportedOperations.filter(
-                  (operation): operation is ToolImageOperation =>
-                    TOOL_IMAGE_OPERATIONS.some((allowed) => allowed === operation),
-                ),
-              })),
+              models: models
+                .filter((model) => model.supportedOperations.includes('generate'))
+                .map((model) => ({
+                  ...model,
+                  supportedOperations: model.supportedOperations.filter(
+                    (operation): operation is ToolImageOperation =>
+                      TOOL_IMAGE_OPERATIONS.some((allowed) => allowed === operation),
+                  ),
+                })),
             };
           } catch (error) {
             return sanitizedMediaToolError(error, 'image');

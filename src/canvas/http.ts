@@ -29,7 +29,12 @@ import {
   MAX_DOCUMENT_REQUEST_BYTES,
   parseCanvasDocument,
 } from './document.ts';
-import { IMAGE_GEOMETRY_EDGES, isSmartUpscaleSize } from '../generations/image/contracts.ts';
+import {
+  IMAGE_GEOMETRY_EDGES,
+  imagePromptWithinBudget,
+  isSmartUpscaleSize,
+  validImageGeometry,
+} from '../generations/image/contracts.ts';
 import { remoteImageOperations } from './execution-contracts.ts';
 import type {
   CanvasImageParameters,
@@ -355,6 +360,23 @@ function executionInput(body: Body): ExecutionInput {
         ...(prompt === undefined ? {} : { prompt }),
         ...(aspectRatio === undefined ? {} : { aspect_ratio: aspectRatio }),
       },
+    };
+  }
+  if (body.operation === 'image.outpaint') {
+    const { imageAssetId, geometry, prompt, ...other } = parameters;
+    if (
+      Object.hasOwn(body, 'modelRef') ||
+      Object.keys(other).length > 0 ||
+      !validImageGeometry(geometry) ||
+      !isStorableText(prompt) ||
+      !imagePromptWithinBudget(prompt)
+    )
+      invalidBody();
+    return {
+      ...identity,
+      operation: body.operation,
+      routeTarget: { kind: 'scene', sceneKey: body.operation },
+      parameters: { imageAssetId: uuid(imageAssetId), geometry, prompt },
     };
   }
   if (

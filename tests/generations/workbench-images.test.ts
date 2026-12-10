@@ -17,6 +17,7 @@ import { createProviderHandler } from '../../src/providers/http.ts';
 import {
   bindImageSceneFixture,
   findFixtureRoute,
+  makeKlingExpandRoute,
 } from '../providers/fixtures/onelink-routes-fixture.ts';
 import { listenLoopback } from '../support/http-server.ts';
 import { generationFixture } from './fixture.ts';
@@ -759,6 +760,120 @@ it('automatically submits and polls Kling references with the saved query bounds
     aspect_ratio: '16:9',
     image: f.bytes.toString('base64'),
   });
+}, 15000);
+
+it('admits one outpaint source, falls back on a definite rejection, and replays the frozen request', async () => {
+  const f = await fixture(undefined, true);
+  const sceneKey = 'image.outpaint';
+  const source = await f.upload();
+  const geometry = { left: 3, top: 0, right: 0, bottom: 1 };
+  const parameters = { prompt: '延伸背景', imageAssetIds: [source.assetId], geometry };
+  const body = { requestId: randomUUID(), sceneKey, parameters };
+  for (const invalid of [
+    { ...body, modelRef: f.modelRef },
+    { ...body, modelRef: null },
+    ...[
+      { prompt: '' },
+      { prompt: 'x'.repeat(32_001) },
+      { imageAssetIds: [] },
+      { imageAssetIds: ['invalid'] },
+      { imageAssetIds: [source.assetId, randomUUID()] },
+      { imageAssetId: source.assetId },
+      { geometry: undefined },
+      { geometry: { ...geometry, left: -1 } },
+      { maskAssetId: source.assetId },
+      { size: '2K' },
+      { aspect_ratio: '16:9' },
+      { async: true },
+      { n: 1 },
+      { operation: 'generate' },
+      { extra: 1 },
+    ].map((extra) => ({ ...body, parameters: { ...parameters, ...extra } })),
+  ]) {
+    const rejected = await f.call(imagePath, invalid);
+    expect(rejected.status).toBe(400);
+    expect(await rejected.json()).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
+  }
+  const unavailable = await f.call(imagePath, body);
+  expect(unavailable.status).toBe(409);
+  expect(await unavailable.json()).toMatchObject({ error: { code: 'SCENE_NOT_ENABLED' } });
+  expect((await f.pool.query('SELECT id FROM mio_image_jobs')).rows).toEqual([]);
+  expect(f.transport).not.toHaveBeenCalled();
+
+  const primary = makeKlingExpandRoute('workbench-expand-primary');
+  const backup = makeKlingExpandRoute('workbench-expand-backup');
+  await bindImageSceneFixture(f.pool, f.provider, sceneKey, [primary, backup]);
+  const taskId = 'fixture-expand';
+  const resultUrl = 'https://fixture.invalid/expand.png';
+  f.transport
+    .mockResolvedValueOnce(new Response(null, { status: 429 }))
+    .mockResolvedValueOnce(Response.json({ code: 0, data: { task_id: taskId } }))
+    .mockResolvedValueOnce(
+      Response.json({
+        code: 0,
+        data: {
+          task_id: taskId,
+          task_status: 'succeed',
+          task_result: { images: [{ url: resultUrl }] },
+        },
+      }),
+    )
+    .mockResolvedValueOnce(new Response(new Uint8Array(f.bytes)));
+  const accepted = await f.call(imagePath, body);
+  expect(accepted.status, await accepted.clone().text()).toBe(202);
+  const completed = await f.completed((await accepted.json()).jobId);
+  expect(completed).toMatchObject({ requestedCount: 1, outputs: [{ index: 0 }] });
+  const endpoint = 'https://api.onelinkai.cloud' + primary.submitPath;
+  expect(f.transport.mock.calls.map(([url, options]) => [String(url), options?.method])).toEqual([
+    [endpoint, 'POST'],
+    [endpoint, 'POST'],
+    [endpoint + '/' + taskId, 'GET'],
+    [resultUrl, 'GET'],
+  ]);
+  for (const [index, route] of [primary, backup].entries()) {
+    expect(JSON.parse(String(f.transport.mock.calls[index]![1]?.body))).toEqual({
+      model_name: route.rawModelId,
+      prompt: parameters.prompt,
+      n: 1,
+      image: f.bytes.toString('base64'),
+      left_expansion_ratio: 1,
+      right_expansion_ratio: 0,
+      up_expansion_ratio: 0,
+      down_expansion_ratio: 0.5,
+    });
+  }
+  const { rows } = await f.pool.query('SELECT command,admitted FROM mio_image_jobs WHERE id=$1', [
+    completed.jobId,
+  ]);
+  expect(rows[0]).toMatchObject({
+    command: {
+      input: { operation: 'outpaint', async: true, geometry },
+      sceneRouting: { sceneKey, candidateIndex: 1 },
+    },
+    admitted: { modelId: backup.rawModelId, operation: 'image.outpaint' },
+  });
+
+  f.transport.mockResolvedValueOnce(new Response(null, { status: 503 }));
+  const uncertain = await f.call(imagePath, {
+    ...body,
+    requestId: randomUUID(),
+    parameters: { prompt: parameters.prompt, imageAssetId: source.assetId, geometry },
+  });
+  expect(uncertain.status, await uncertain.clone().text()).toBe(202);
+  const unknownJob = await uncertain.json();
+  await expect
+    .poll(() => f.generation.getImage(f.actor, unknownJob.jobId))
+    .toMatchObject({
+      status: 'unknown',
+      errorCode: 'IMAGE_SUBMISSION_UNKNOWN',
+    });
+  await f.pool.query('UPDATE mio_provider_scene_bindings SET enabled=false WHERE scene_key=$1', [
+    sceneKey,
+  ]);
+  const replay = await f.call(imagePath, body);
+  expect(replay.status).toBe(202);
+  expect(await replay.json()).toEqual(completed);
+  expect(f.transport).toHaveBeenCalledTimes(5);
 }, 15000);
 
 it.each(['purges', 'empty', 'expiry'] as const)(

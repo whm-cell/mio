@@ -1,5 +1,9 @@
 import type { Pool } from 'pg';
 import {
+  KLING_EXPAND_QUERY_PATH,
+  KLING_EXPAND_SUBMIT_PATH,
+} from '../generations/image/contracts.ts';
+import {
   checkProviderOperations,
   providerOperationCheck,
   upgradeProviderOperationSQL,
@@ -471,6 +475,54 @@ const seedream5ProSeedJson = JSON.stringify([seedream5ProTemplateSeedEntry]).rep
 
 const initialRouteTemplatesSeedJson = JSON.stringify([
   ...imageRouteTemplatesSeedEntries,
+  {
+    template_key: 'kling-expand',
+    label: '可灵 Kling 原生扩图异步模板',
+    description: '适用于可灵原生扩图端点，使用单张参考图和四边扩展像素',
+    operation: 'image.generate',
+    vendor: 'kling',
+    driver: 'kling-images',
+    sort_order: 35,
+    route_template: {
+      providerType: 'onelink',
+      operation: 'image.generate',
+      vendor: 'kling',
+      driver: 'kling-images',
+      classification: 'image',
+      submitPath: KLING_EXPAND_SUBMIT_PATH,
+      queryPathTemplate: KLING_EXPAND_QUERY_PATH,
+      sourceKind: 'protocol-reference',
+      source: 'OneLink Kling 原生扩图协议',
+      sourceVersion: '2026-12',
+      enabled: true,
+      paramSpec: {
+        supportedOperations: ['outpaint'],
+        requiresAsync: true,
+        maxN: 1,
+        allowExplicitN: true,
+        allowedSizes: null,
+        allowCustomDimensions: false,
+        maxReferenceImages: 1,
+        allowGenerateReferences: false,
+        allowMaskPng: false,
+        allowOutpaintGeometry: true,
+        allowedQualities: [],
+        allowedBackgrounds: [],
+        allowedModerations: [],
+        allowedOutputFormats: [],
+        allowedAspectRatios: [],
+        allowWatermarkOverride: false,
+        async: {
+          operations: ['outpaint'],
+          maxQueries: 120,
+          maxAgeSeconds: 600,
+        },
+      },
+      requestDefaults: { referenceFormat: 'image' },
+      outputSpec: { fixedOutputFormat: null },
+    },
+    ui_hints: {},
+  },
   {
     template_key: 'openai-chat',
     label: 'OpenAI 兼容文本/多模态对话模板',

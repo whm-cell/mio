@@ -1,4 +1,6 @@
-import type { ImageRouteConfig } from '../../../generations/image/contracts.ts';
+import sharp from 'sharp';
+import { KLING_EXPAND_SUBMIT_PATH } from '../../../generations/image/contracts.ts';
+import type { ImageGeometry, ImageRouteConfig } from '../../../generations/image/contracts.ts';
 import { withPublicHttps } from '../public-https.ts';
 import {
   ASYNC_QUERY_FAILED,
@@ -41,6 +43,38 @@ function normalizeKlingTaskStatus(raw: unknown): string {
   return raw.toLowerCase();
 }
 
+async function klingExpansionRatios(bytes: Buffer, geometry: ImageGeometry) {
+  let dimensions;
+  try {
+    const metadata = await sharp(bytes).metadata();
+    dimensions = metadata.autoOrient ?? metadata;
+  } catch {
+    return null;
+  }
+  const { width, height } = dimensions;
+  if (!Number.isSafeInteger(width) || width <= 0 || !Number.isSafeInteger(height) || height <= 0)
+    return null;
+  const ratios = {
+    up_expansion_ratio: geometry.top / height,
+    down_expansion_ratio: geometry.bottom / height,
+    left_expansion_ratio: geometry.left / width,
+    right_expansion_ratio: geometry.right / width,
+  };
+  const edges = Object.values(ratios);
+  if (
+    !edges.some((ratio) => ratio > 0) ||
+    edges.some((ratio) => !Number.isFinite(ratio) || ratio < 0 || ratio > 2)
+  )
+    return null;
+  // Compare pixel areas so fractional ratios do not round an exact boundary above the limit.
+  if (
+    (width + geometry.left + geometry.right) * (height + geometry.top + geometry.bottom) >
+    3 * width * height
+  )
+    return null;
+  return ratios;
+}
+
 export function createRoutedKlingImageProtocol(
   route: ImageRouteConfig,
   transport: typeof fetch = fetch,
@@ -53,11 +87,13 @@ export function createRoutedKlingImageProtocol(
       const endpoint = joinOneLinkPath(route.submitPath, 'kling-images');
       const refs = input.images ?? (input.image ? [input.image] : []);
       const refFormat = route.requestDefaults.referenceFormat ?? null;
+      const expands = route.submitPath === KLING_EXPAND_SUBMIT_PATH;
       if (
         !endpoint ||
         input.async !== true ||
         !apiKey ||
         /[\r\n]/.test(apiKey) ||
+        (expands && (input.operation !== 'outpaint' || refs.length !== 1 || !input.geometry)) ||
         (refs.length > 0 &&
           (!readImage ||
             (refFormat !== 'image' && refFormat !== 'image_list') ||
@@ -65,25 +101,33 @@ export function createRoutedKlingImageProtocol(
       )
         return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
       try {
-        const encodedRefs: string[] = [];
-        for (const ref of refs) {
-          const bytes = await readImage!(ref, signal);
-          encodedRefs.push(
-            Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
-          );
-        }
         const body: Record<string, unknown> = {
           model_name: input.model,
           prompt: input.prompt,
           n: input.n ?? 1,
         };
-        if (input.aspect_ratio !== undefined) body.aspect_ratio = input.aspect_ratio;
-        if (input.size !== undefined) body.resolution = input.size.toLowerCase();
-        if (encodedRefs.length > 0) {
-          if (refFormat === 'image_list') {
-            body.image_list = encodedRefs.map((image) => ({ image }));
-          } else {
-            body.image = encodedRefs[0];
+        if (expands) {
+          const bytes = await readImage!(refs[0]!, signal);
+          const image = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+          const ratios = await klingExpansionRatios(image, input.geometry!);
+          if (!ratios) return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
+          Object.assign(body, { image: image.toString('base64') }, ratios);
+        } else {
+          const encodedRefs: string[] = [];
+          for (const ref of refs) {
+            const bytes = await readImage!(ref, signal);
+            encodedRefs.push(
+              Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
+            );
+          }
+          if (input.aspect_ratio !== undefined) body.aspect_ratio = input.aspect_ratio;
+          if (input.size !== undefined) body.resolution = input.size.toLowerCase();
+          if (encodedRefs.length > 0) {
+            if (refFormat === 'image_list') {
+              body.image_list = encodedRefs.map((image) => ({ image }));
+            } else {
+              body.image = encodedRefs[0];
+            }
           }
         }
         const response = await transport(endpoint, {

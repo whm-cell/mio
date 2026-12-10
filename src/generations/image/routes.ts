@@ -105,6 +105,9 @@ export const IMAGE_DRIVER_PATH_PREFIX = {
   'kling-images': '/kling/',
 } as const satisfies Record<ImageDriver, string>;
 
+export const KLING_EXPAND_SUBMIT_PATH = '/kling/v1/images/editing/expand';
+export const KLING_EXPAND_QUERY_PATH = KLING_EXPAND_SUBMIT_PATH + '/{task_id}';
+
 export function isSafeRouteIdentifier(value: unknown): value is string {
   return typeof value === 'string' && /^[a-z0-9-]{1,64}$/.test(value);
 }
@@ -371,7 +374,6 @@ function validParamSpec(
   if (!isRecord(value) || !hasOnlyFields(value, paramSpecFields)) return false;
   if (
     !validEnumList(value.supportedOperations, IMAGE_OPERATIONS) ||
-    !(value.supportedOperations as string[]).includes('generate') ||
     typeof value.requiresAsync !== 'boolean' ||
     !Number.isInteger(value.maxN) ||
     Number(value.maxN) < 1 ||
@@ -487,6 +489,37 @@ function validOutputSpec(value: unknown): value is ImageRouteOutputSpec {
   );
 }
 
+export function isKlingExpandRoute(
+  route: Pick<
+    ImageRouteConfig,
+    | 'driver'
+    | 'submitPath'
+    | 'editPath'
+    | 'queryPathTemplate'
+    | 'requiresAsync'
+    | 'paramSpec'
+    | 'requestDefaults'
+  >,
+): boolean {
+  const { paramSpec, requestDefaults } = route;
+  return (
+    route.driver === 'kling-images' &&
+    route.submitPath === KLING_EXPAND_SUBMIT_PATH &&
+    route.queryPathTemplate === KLING_EXPAND_QUERY_PATH &&
+    route.editPath == null &&
+    route.requiresAsync &&
+    paramSpec.requiresAsync &&
+    paramSpec.supportedOperations.length === 1 &&
+    paramSpec.supportedOperations[0] === 'outpaint' &&
+    paramSpec.maxReferenceImages === 1 &&
+    !paramSpec.allowGenerateReferences &&
+    !paramSpec.allowMaskPng &&
+    paramSpec.allowOutpaintGeometry &&
+    validAsyncSpec(paramSpec.async, paramSpec.supportedOperations) &&
+    requestDefaults.referenceFormat === 'image'
+  );
+}
+
 export function validateImageRouteConfig(value: unknown): value is ImageRouteConfig {
   if (!isRecord(value) || !hasOnlyFields(value, routeFields)) return false;
   if (!isImageDriver(value.driver) || !isSafeRouteIdentifier(value.vendor)) return false;
@@ -510,13 +543,39 @@ export function validateImageRouteConfig(value: unknown): value is ImageRouteCon
     typeof value.effectiveWatermark !== 'boolean'
   )
     return false;
-  return (
-    validParamSpec(value.paramSpec, value.driver, value.editPath, value.queryPathTemplate) &&
-    value.paramSpec.requiresAsync === value.requiresAsync &&
-    validRequestDefaults(value.requestDefaults) &&
-    validDriverRequestDefaults(value.driver, value.paramSpec, value.requestDefaults) &&
-    validOutputSpec(value.outputSpec)
-  );
+  if (
+    !validParamSpec(value.paramSpec, value.driver, value.editPath, value.queryPathTemplate) ||
+    value.paramSpec.requiresAsync !== value.requiresAsync ||
+    !validRequestDefaults(value.requestDefaults) ||
+    !validDriverRequestDefaults(value.driver, value.paramSpec, value.requestDefaults) ||
+    !validOutputSpec(value.outputSpec)
+  )
+    return false;
+  const {
+    driver,
+    submitPath,
+    editPath,
+    queryPathTemplate,
+    requiresAsync,
+    paramSpec,
+    requestDefaults,
+  } = value;
+  if (
+    driver === 'kling-images' &&
+    (submitPath === KLING_EXPAND_SUBMIT_PATH ||
+      queryPathTemplate === KLING_EXPAND_QUERY_PATH ||
+      editPath === KLING_EXPAND_SUBMIT_PATH)
+  )
+    return isKlingExpandRoute({
+      driver,
+      submitPath,
+      editPath: editPath ?? null,
+      queryPathTemplate: queryPathTemplate ?? null,
+      requiresAsync,
+      paramSpec,
+      requestDefaults,
+    });
+  return paramSpec.supportedOperations.includes('generate');
 }
 
 export function isValidImageAssetObjectKey(

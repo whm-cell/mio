@@ -156,9 +156,9 @@ export class SubjectImageStore {
               parameters: {
                 ...input.parameters,
                 prompt: input.instruction,
-                ...(input.operation === 'smart_upscale'
+                ...(input.operation === 'smart_upscale' || input.operation === 'outpaint'
                   ? {}
-                  : { operation: input.operation ?? 'edit' }),
+                  : { operation: 'edit' }),
                 imageAssetId: source.assetId,
               },
               history: {

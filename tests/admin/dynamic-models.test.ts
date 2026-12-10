@@ -25,7 +25,10 @@ import {
 import { checkProviderSchema, providerSchemaSQL } from '../../src/providers/schema.ts';
 import { createProviderService } from '../../src/providers/service.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
-import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
+import {
+  findFixtureRoute,
+  makeKlingExpandRoute,
+} from '../providers/fixtures/onelink-routes-fixture.ts';
 import { authDatabase } from '../support/auth-database.ts';
 
 let database: Awaited<ReturnType<typeof authDatabase>>;
@@ -181,7 +184,7 @@ it('seeds valid video and voice protocol templates once and never resurrects del
   const data = (await res.json()) as {
     items: { id: string; templateKey: string; routeTemplate: Record<string, unknown> }[];
   };
-  expect(data.items).toHaveLength(18);
+  expect(data.items).toHaveLength(19);
   const newModalityTemplates = data.items.filter(
     (item) =>
       item.routeTemplate.operation === 'video.generate' ||
@@ -710,4 +713,116 @@ it('lists eligible mask-edit models by C collation and protects enabled inpaint 
       { rawModelId: fallbackModelId, priority: 1 },
     ],
   });
+});
+
+it('offers only native Kling routes to the active outpaint scene and excludes them from ordinary generation', async () => {
+  const sceneKey = 'image.outpaint';
+  const path = '/api/v1/admin/dynamic-models/image.outpaint';
+  const primary = makeKlingExpandRoute('expand-scene-1');
+  const fallback = makeKlingExpandRoute('expand-scene-2');
+  const standard = {
+    ...findFixtureRoute('image-kling-v3', 'image.generate'),
+    rawModelId: 'expand-scene-standard',
+  };
+  const gpt = findFixtureRoute('gpt-image-2', 'image.generate');
+  const genericOutpaint = {
+    ...gpt,
+    rawModelId: 'expand-scene-generic',
+    paramSpec: {
+      ...gpt.paramSpec,
+      supportedOperations: ['generate', 'edit', 'outpaint'],
+      allowOutpaintGeometry: true,
+    },
+  };
+  const publish = await api('/api/v1/admin/routes', 'POST', {
+    routes: [primary, fallback, standard, genericOutpaint],
+  });
+  expect(publish.status).toBe(200);
+  const hide = await api('/api/v1/admin/models', 'PATCH', {
+    rawModelId: fallback.rawModelId,
+    userVisible: false,
+  });
+  expect(hide.status).toBe(200);
+
+  const list = await api('/api/v1/admin/dynamic-models');
+  expect(list.status).toBe(200);
+  const { items } = (await list.json()) as { items: AdminDynamicSceneView[] };
+  expect(items.find((item) => item.sceneKey === sceneKey)).toMatchObject({
+    label: '智能扩图',
+    consumerStatus: 'active',
+    description: '图片智能扩图专用模型与降级链',
+    revision: 0,
+    eligibleModelIds: [primary.rawModelId, fallback.rawModelId],
+  });
+  for (const key of ['image.inpaint', 'image.smart_upscale']) {
+    expect(items.find((item) => item.sceneKey === key)?.eligibleModelIds).not.toContain(
+      primary.rawModelId,
+    );
+  }
+  for (const { rawModelId } of [standard, genericOutpaint]) {
+    const rejected = await api(path, 'PUT', {
+      expectedRevision: 0,
+      enabled: true,
+      primaryModelId: rawModelId,
+      fallbackModelIds: [],
+    });
+    expect(rejected.status).toBe(409);
+    expect(await rejected.json()).toMatchObject({
+      error: { code: 'SCENE_MODEL_CAPABILITY_MISMATCH' },
+    });
+  }
+
+  const actor = { userId, sessionId: 'sess-1' };
+  const catalog = await providerService.catalog(actor, 'image');
+  const model = catalog.items.find(({ modelId }) => modelId === primary.rawModelId)!;
+  expect(model.image).toMatchObject({
+    runnable: false,
+    unavailableReason: 'MODEL_USAGE_UNSUPPORTED',
+    adaptation: { metadata: { image: { modes: ['outpaint'] } } },
+  });
+  expect(catalog.items.find(({ modelId }) => modelId === standard.rawModelId)?.image.runnable).toBe(
+    true,
+  );
+  expect((await providerService.listImageModels(actor)).map((item) => item.modelId)).not.toContain(
+    primary.rawModelId,
+  );
+  const account = (await providerService.get(actor))!;
+  await expect(
+    providerService.preference(actor, account.revision, model.modelRef, {
+      usage: 'image',
+      isDefault: true,
+    }),
+  ).rejects.toMatchObject({ status: 409, code: 'MODEL_USAGE_UNSUPPORTED' });
+  const platform = await api('/api/v1/admin/models/defaults', 'PUT', {
+    usage: 'image',
+    rawModelId: primary.rawModelId,
+  });
+  expect(platform.status).toBe(409);
+  expect(await platform.json()).toMatchObject({
+    error: { code: 'MODEL_USAGE_UNSUPPORTED' },
+  });
+
+  const bound = await api(path, 'PUT', {
+    expectedRevision: 0,
+    enabled: true,
+    primaryModelId: primary.rawModelId,
+    fallbackModelIds: [fallback.rawModelId],
+  });
+  expect(bound.status).toBe(200);
+  expect((await providerService.catalog(actor, 'image')).scenes[sceneKey]).toEqual({
+    available: true,
+  });
+  expect(await providerService.snapshotSceneImage(actor, sceneKey)).toMatchObject({
+    sceneKey,
+    bindingRevision: 1,
+    candidates: [
+      { modelId: primary.rawModelId, priority: 0, route: { submitPath: primary.submitPath } },
+      { modelId: fallback.rawModelId, priority: 1, route: { submitPath: fallback.submitPath } },
+    ],
+  });
+  const replace = await api('/api/v1/admin/routes', 'POST', {
+    route: { ...standard, rawModelId: primary.rawModelId },
+  });
+  expect(replace.status).toBe(409);
+  expect(await replace.json()).toMatchObject({ error: { code: 'SCENE_BINDING_IN_USE' } });
 });

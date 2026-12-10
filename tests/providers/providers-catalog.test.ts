@@ -28,6 +28,7 @@ import {
 import {
   findFixtureImageRouteConfig,
   findFixtureRoute,
+  makeKlingExpandRoute,
 } from './fixtures/onelink-routes-fixture.ts';
 
 const VIDEO_ROUTE_CASES = [
@@ -109,6 +110,7 @@ it('retains the original 92-entry snapshot only as a migration/test reference', 
   expect(emptyCatalog.scenes).toEqual({
     'image.smart_upscale': { available: false, reason: 'PROVIDER_NOT_CONFIGURED' },
     'image.inpaint': { available: false, reason: 'PROVIDER_NOT_CONFIGURED' },
+    'image.outpaint': { available: false, reason: 'PROVIDER_NOT_CONFIGURED' },
   });
 });
 
@@ -345,6 +347,67 @@ it('accepts only the five fixed video drivers and their fixed route shapes', () 
     { classification: 'image' },
   ])
     expect(() => validateModelRouteEntry({ ...kling, ...patch })).toThrow('ROUTE_INVALID');
+});
+
+it('accepts only the dedicated Kling expand declaration without a generate mode', () => {
+  const route = makeKlingExpandRoute('expand-protocol-fixture');
+  const { paramSpec } = route;
+  expect(validateModelRouteEntry(route).capabilityMetadata.image).toEqual({
+    modes: ['outpaint'],
+    references: { maxImages: 1 },
+    geometry: { unit: 'pixels', edges: ['left', 'top', 'right', 'bottom'] },
+    async: paramSpec.async,
+  });
+  const standardPath = '/kling/v1/images/generations';
+  const standardQuery = standardPath + '/{task_id}';
+  for (const patch of [
+    { submitPath: standardPath },
+    { queryPathTemplate: standardQuery },
+    { submitPath: standardPath, queryPathTemplate: standardQuery },
+    { queryPathTemplate: null },
+    { editPath: route.submitPath },
+    { requestDefaults: { referenceFormat: 'image_list' } },
+    { paramSpec: { ...paramSpec, supportedOperations: ['generate', 'outpaint'] } },
+    { paramSpec: { ...paramSpec, maxReferenceImages: 0 } },
+    { paramSpec: { ...paramSpec, maxReferenceImages: 2 } },
+    { paramSpec: { ...paramSpec, allowGenerateReferences: true } },
+    { paramSpec: { ...paramSpec, allowOutpaintGeometry: false } },
+    { paramSpec: { ...paramSpec, allowMaskPng: true } },
+    { paramSpec: { ...paramSpec, requiresAsync: false } },
+    { paramSpec: { ...paramSpec, async: null } },
+    { paramSpec: { ...paramSpec, async: { ...paramSpec.async, operations: ['generate'] } } },
+    { paramSpec: { ...paramSpec, async: { ...paramSpec.async, maxQueries: 0 } } },
+    { paramSpec: { ...paramSpec, async: { ...paramSpec.async, maxQueries: 201 } } },
+    { paramSpec: { ...paramSpec, async: { ...paramSpec.async, maxAgeSeconds: 0 } } },
+    { paramSpec: { ...paramSpec, async: { ...paramSpec.async, maxAgeSeconds: 86_401 } } },
+    {
+      driver: 'vidu-images',
+      submitPath: '/vidu/expand',
+      queryPathTemplate: '/vidu/expand/{task_id}',
+    },
+  ]) {
+    expect(() => validateModelRouteEntry({ ...route, ...patch }), JSON.stringify(patch)).toThrow(
+      'ROUTE_INVALID',
+    );
+  }
+  for (const [maxQueries, maxAgeSeconds] of [
+    [1, 1],
+    [200, 86_400],
+  ]) {
+    expect(() =>
+      validateModelRouteEntry({
+        ...route,
+        paramSpec: { ...paramSpec, async: { ...paramSpec.async, maxQueries, maxAgeSeconds } },
+      }),
+    ).not.toThrow();
+  }
+  expect(() =>
+    validateModelRouteEntry({
+      ...findFixtureRoute('image-kling-v3', 'image.generate'),
+      submitPath: route.submitPath,
+      queryPathTemplate: route.queryPathTemplate,
+    }),
+  ).toThrow('ROUTE_INVALID');
 });
 
 it('validates explicit image route paramSpec, edit/mask/outpaint gates, and derives capability metadata', () => {
@@ -636,6 +699,7 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
   expect(completeView.scenes).toEqual({
     'image.smart_upscale': { available: false, reason: 'SCENE_NOT_ENABLED' },
     'image.inpaint': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'image.outpaint': { available: false, reason: 'SCENE_NOT_ENABLED' },
   });
   const binding = {
     enabled: true,
@@ -663,6 +727,7 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
   ).toEqual({
     'image.smart_upscale': { available: true, supportedSizes: ['2K'] },
     'image.inpaint': { available: false, reason: 'SCENE_MODEL_UNAVAILABLE' },
+    'image.outpaint': { available: false, reason: 'SCENE_NOT_ENABLED' },
   });
   const klingRouteConfig = findFixtureImageRouteConfig('image-kling-v3');
   const expectedKlingParams = deriveImageParameterView(klingRouteConfig);

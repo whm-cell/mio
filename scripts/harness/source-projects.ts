@@ -235,6 +235,8 @@ export async function inspectProjects(
       path === '.git' ||
       path === 'coverage' ||
       path === 'node_modules' ||
+      (path === 'deploy/service-a/node_modules' &&
+        harness.configurationFiles.includes('deploy/service-a/package.json')) ||
       projects.some(
         (project) =>
           path === `${project.declaration.packageRoot}/node_modules` ||

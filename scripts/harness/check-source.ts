@@ -44,6 +44,81 @@ const httpPrimitiveDependencies: Record<
   },
 };
 
+const manifestMaps = [
+  'dependencies',
+  'devDependencies',
+  'peerDependencies',
+  'optionalDependencies',
+  'engines',
+] as const;
+type DependencyManifest = Partial<Record<(typeof manifestMaps)[number], Record<string, string>>>;
+
+function isJsonRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isDshPackage(name: string | undefined): name is string {
+  return name?.startsWith('@deepseek-ai/') === true || name === '@earendil-works/pi-ai';
+}
+
+const exactVersion =
+  /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9a-z-]+(?:\.[0-9a-z-]+)*)?(?:\+[0-9a-z-]+(?:\.[0-9a-z-]+)*)?$/i;
+
+async function checkDshManifests(root: string, files: readonly string[], harness: HarnessConfig) {
+  const readManifest = async (path: string): Promise<DependencyManifest> => {
+    const manifest: unknown = JSON.parse(await readFile(join(root, path), 'utf8'));
+    if (!isJsonRecord(manifest)) throw new Error(`DSH_MANIFEST ${path}: expected a JSON object`);
+    for (const key of manifestMaps) {
+      if (!Object.hasOwn(manifest, key)) continue;
+      const map = manifest[key];
+      if (!isJsonRecord(map) || Object.values(map).some((value) => typeof value !== 'string'))
+        throw new Error(`DSH_MANIFEST ${path}: ${key} must be an object with string values`);
+    }
+    return manifest as DependencyManifest;
+  };
+  const errors: string[] = [];
+  const plugin = files.includes('package.json') ? await readManifest('package.json') : {};
+  for (const name of Object.keys(plugin.dependencies ?? {}).filter(isDshPackage)) {
+    errors.push(
+      `DSH_PRODUCTION_DEPENDENCY package.json: dependencies must exclude ${name}, which the DSH host supplies`,
+    );
+  }
+  const workerPath = 'compute/package.json';
+  if (files.includes(workerPath)) {
+    const worker = await readManifest(workerPath);
+    for (const section of ['dependencies', 'peerDependencies'] as const) {
+      for (const name of Object.keys(worker[section] ?? {}).filter(isDshPackage)) {
+        errors.push(`DSH_WORKER_DEPENDENCY ${workerPath}: ${section} must exclude ${name}`);
+      }
+    }
+  }
+
+  const servicePath = 'deploy/service-a/package.json';
+  if (files.includes(servicePath)) {
+    const service = await readManifest(servicePath);
+    if (
+      plugin.engines?.dsh === undefined ||
+      Object.keys(service.dependencies ?? {}).length !== 2 ||
+      service.dependencies?.['@deepseek-ai/dsh'] !== plugin.engines.dsh ||
+      service.dependencies?.['@mio/plugin'] !== 'workspace:*'
+    )
+      errors.push(
+        `DSH_SERVICE_DEPENDENCIES ${servicePath}: dependencies must be @deepseek-ai/dsh at the root engines.dsh version and @mio/plugin at workspace:*`,
+      );
+    for (const section of [
+      'devDependencies',
+      'peerDependencies',
+      'optionalDependencies',
+    ] as const) {
+      if (Object.hasOwn(service, section))
+        errors.push(`DSH_SERVICE_DEPENDENCIES ${servicePath}: do not declare ${section}`);
+    }
+  } else if (harness.configurationFiles.includes(servicePath)) {
+    errors.push(`DSH_SERVICE_DEPENDENCIES ${servicePath}: registered manifest is missing`);
+  }
+  return { plugin, errors };
+}
+
 function builtinLoaderName(node: ts.Node): boolean {
   return (
     (ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && node.text === 'getBuiltinModule'
@@ -99,9 +174,10 @@ async function owningPackageName(file: string): Promise<string | undefined> {
 
 /** TypeScript syntax and module resolution, including type-only exports and literal dynamic imports. */
 export async function checkSource(root: string, files: readonly string[], harness: HarnessConfig) {
-  const errors: string[] = [];
+  const { plugin, errors } = await checkDshManifests(root, files, harness);
   const metrics: string[] = [];
   const graph = new Map<string, string[]>();
+  const dshImports = new Map<string, string>();
   const actualRoot = await realpath(root);
   const checked = await inspectProjects(root, files, harness);
   errors.push(...checked.errors);
@@ -602,17 +678,18 @@ export async function checkSource(root: string, files: readonly string[], harnes
         errors.push(
           `AUTH_ADAPTER ${file}: authentication belongs in src/auth; PostgreSQL also permits reviewed business store/schema adapters`,
         );
-      if (file !== 'src/plugin.ts' && !beneath(file, 'src/dsh')) {
-        if (
-          specifier.startsWith('@deepseek-ai/') ||
-          specifier === '@earendil-works/pi-ai' ||
-          specifier.startsWith('@earendil-works/pi-ai/') ||
-          resolved?.packageId?.name.startsWith('@deepseek-ai/') ||
-          packageName?.startsWith('@deepseek-ai/') ||
-          resolved?.packageId?.name === '@earendil-works/pi-ai' ||
-          packageName === '@earendil-works/pi-ai'
-        )
+      const dshPackages = [
+        specifier.split('/', 2).join('/'),
+        resolved?.packageId?.name,
+        packageName,
+      ].filter(isDshPackage);
+      if (dshPackages.length > 0) {
+        if (file !== 'src/plugin.ts' && !beneath(file, 'src/dsh'))
           errors.push(`DSH_BOUNDARY ${file}: framework access belongs in src/plugin.ts or src/dsh`);
+        if (beneath(file, 'src'))
+          for (const name of dshPackages) {
+            if (!dshImports.has(name)) dshImports.set(name, file);
+          }
       }
       const capability = restrictedCapability(specifier);
       if (capability && !allowsCapability(project, file, capability)) {
@@ -681,5 +758,16 @@ export async function checkSource(root: string, files: readonly string[], harnes
     seen.add(file);
   };
   for (const file of graph.keys()) visit(file);
+  for (const [name, file] of dshImports) {
+    const peerVersion = plugin.peerDependencies?.[name];
+    if (
+      peerVersion === undefined ||
+      !exactVersion.test(peerVersion) ||
+      plugin.devDependencies?.[name] !== peerVersion
+    )
+      errors.push(
+        `DSH_PEER_PIN package.json: ${name} imported by ${file} requires matching exact peerDependencies and devDependencies versions`,
+      );
+  }
   return { errors, metrics };
 }

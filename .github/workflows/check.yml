@@ -169,6 +169,14 @@ jobs:
         run: |
           pnpm build
           pnpm test:smoke
+      - name: Verify portable A and B production artifacts
+        run: |
+          set -euo pipefail
+          PORTABLE_DIR="$RUNNER_TEMP/mio-portable"
+          PNPM_CONFIG_INJECT_WORKSPACE_PACKAGES=true pnpm --filter @mio/service-a --prod deploy --ignore-scripts "$PORTABLE_DIR/a"
+          PNPM_CONFIG_INJECT_WORKSPACE_PACKAGES=true pnpm --filter @mio/compute-worker --prod deploy --ignore-scripts "$PORTABLE_DIR/b"
+          node tests/packaging/portable-artifact-probe.ts "$PORTABLE_DIR" --with-conversations
+          node tests/packaging/portable-migrations-probe.ts "$PORTABLE_DIR"
   check:
     needs: [scope, harness, service]
     if: ${{ always() }}

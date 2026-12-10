@@ -352,8 +352,11 @@ export function createConversationService(
         try {
           await engine.create(row.dsh_session_id, selection);
           await store.setReady(row.id, true);
-        } catch {
+        } catch (error) {
           await store.setReady(row.id, false).catch(() => {});
+          log.error('CONVERSATION_ENGINE_FAILED', {
+            errorName: error instanceof Error ? error.name : undefined,
+          });
           throw new ConversationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'CONVERSATION_UNKNOWN');
         }
         return projectConversation({ ...row, state: 'ready' });
@@ -400,6 +403,9 @@ export function createConversationService(
           );
         } catch (error) {
           if (error instanceof ConversationError) throw error;
+          log.error('CONVERSATION_ENGINE_FAILED', {
+            errorName: error instanceof Error ? error.name : undefined,
+          });
           throw new ConversationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'CONVERSATION_UNKNOWN');
         }
       });

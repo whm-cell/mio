@@ -8,6 +8,7 @@ import { portableComponent, portableRoot } from './portable-root.ts';
 
 const root = portableRoot(process.argv[2]);
 const a = portableComponent(root, 'a');
+const tools = join(a, 'node_modules/@mio/plugin/dist/tools/scripts/service');
 const database = await authDatabase();
 const pool = new Pool({ connectionString: database.observerURL });
 const env: NodeJS.ProcessEnv = {
@@ -21,15 +22,18 @@ const env: NodeJS.ProcessEnv = {
   MIO_CONVERSATIONS_DATABASE_URL: database.url,
 };
 const migrate = (name: string) => {
-  const result = spawnSync(
-    process.execPath,
-    [join(a, 'dist/tools/scripts/service', `migrate-${name}.js`), '--apply'],
-    { cwd: root, env, encoding: 'utf8', timeout: 30000 },
-  );
+  const result = spawnSync(process.execPath, [join(tools, `migrate-${name}.js`), '--apply'], {
+    cwd: root,
+    env,
+    encoding: 'utf8',
+    timeout: 30000,
+  });
   if (result.status !== 0) throw new Error(`PORTABLE_MIGRATION_FAILED:${name}`);
 };
 try {
   for (const name of ['auth', 'assets', 'conversations']) migrate(name);
+  // The asset migration now creates asset_kind. Model the pre-compute table in this test schema.
+  await pool.query('ALTER TABLE mio_assets DROP COLUMN asset_kind');
   const id = randomUUID();
   await pool.query(
     `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,expires_at)
@@ -78,6 +82,9 @@ try {
   await pool.query('SELECT id FROM mio_material_operations LIMIT 0');
   console.log('PORTABLE_MATERIALS_MIGRATION_EXISTING_ASSET_OK');
 } finally {
-  await pool.end();
-  await database.close();
+  try {
+    await pool.end();
+  } finally {
+    await database.close();
+  }
 }

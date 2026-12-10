@@ -58,6 +58,71 @@ it('emits only allowed UUID correlations and contains sink failures', () => {
   ).not.toThrow();
 });
 
+it.each([
+  ['conversations', 'CONVERSATION_ENGINE_FAILED', 'NativeFailure_1'],
+  ['conversations', 'CONVERSATION_HTTP_FAILED', 'E'],
+  ['storage-reconciliation', 'STORAGE_OWNER_RECONCILIATION_UNAVAILABLE', 'E'.repeat(64)],
+] as const)('allows a safe exception name for %s %s', (component, event, errorName) => {
+  const sink = vi.fn<(line: string) => void>();
+  const requestId = createId();
+  createLogger('app', component, sink).error(event, {
+    requestId,
+    errorName,
+    message: 'fixture-private-message',
+    stack: 'fixture-private-stack',
+    url: 'https://fixture.invalid/?token=private',
+    password: 'fixture-private-password',
+  } as never);
+  expect(sink).toHaveBeenCalledOnce();
+  expect(JSON.parse(sink.mock.lastCall![0])).toEqual({
+    timestamp: expect.any(String),
+    service: 'app',
+    component,
+    event,
+    level: 'error',
+    requestId,
+    errorName,
+  });
+});
+
+it('drops unsafe exception names and names supplied to unrelated diagnostics', () => {
+  const sink = vi.fn<(line: string) => void>();
+  const log = createLogger('app', 'conversations', sink);
+  const event = 'CONVERSATION_HTTP_FAILED';
+  const invalid = [
+    undefined,
+    '',
+    '0Error',
+    'Error.Name',
+    'Error\n',
+    'A'.repeat(65),
+    'https://fixture.invalid/?token=private',
+    'password=private',
+    12,
+    ['SafeError'],
+    Symbol('private'),
+  ];
+  for (const errorName of invalid) log.error(event, { errorName } as never);
+  log.error('CONVERSATION_ACTIVITY_UNAVAILABLE', { errorName: 'SafeError' });
+  log.error('STORAGE_OWNER_RECONCILIATION_UNAVAILABLE', { errorName: 'SafeError' });
+  createLogger('app', 'storage-reconciliation', sink).warn('CONVERSATION_ENGINE_FAILED', {
+    errorName: 'SafeError',
+  });
+  createLogger('app', 'storage-reconciliation', sink).warn(
+    'STORAGE_POLICY_PROJECTION_UNAVAILABLE',
+    {
+      errorName: 'SafeError',
+    },
+  );
+  log.child({ errorName: 'SafeError' }).error(event, { requestId: 'fixture-private-id' });
+  expect(sink).toHaveBeenCalledTimes(invalid.length + 5);
+  for (const [line] of sink.mock.calls) {
+    expect(JSON.parse(line)).not.toHaveProperty('errorName');
+    expect(JSON.parse(line)).not.toHaveProperty('requestId');
+    expect(line).not.toContain('private');
+  }
+});
+
 it('limits upstream request IDs and sync failure labels to their diagnostic event', () => {
   const lines: string[] = [];
   const log = createLogger('app', 'generation-executor', (line) => {

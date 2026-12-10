@@ -12,6 +12,7 @@ import { createMediaHandler } from '../../src/compute/media/http.ts';
 import { createComputeOpsHandler } from '../../src/compute/observability/http.ts';
 import { createComputeHandler } from '../../src/compute/transcode/http.ts';
 import { createConversationHandler } from '../../src/conversations/http.ts';
+import { ConversationError } from '../../src/conversations/contracts.ts';
 import { createDramaHandler } from '../../src/drama/http.ts';
 import { createGenerationHandler } from '../../src/generations/image/http.ts';
 import { createVideoGenerationHandler } from '../../src/generations/video/http.ts';
@@ -294,6 +295,65 @@ it('correlates an HTTP failure with the response ID without logging request data
       requestId: response.headers.get('x-request-id'),
     });
     expect(output).not.toMatch(/password|secret|cookie|Bearer/);
+  } finally {
+    sink.mockRestore();
+  }
+});
+
+it('correlates only unexpected conversation HTTP failures and excludes their private diagnostics', async () => {
+  const secret = 'fixture-private-diagnostic';
+  const create = vi
+    .fn<Mutation>()
+    .mockRejectedValueOnce(new TypeError(`https://fixture.invalid/?token=${secret}`))
+    .mockRejectedValueOnce(new ConversationError(409, 'CONVERSATION_BUSY', secret));
+  server = createServer(
+    createConversationHandler({ create } as never, async () => actor, origins).handler,
+  );
+  await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('missing address');
+  const post = (body: string) =>
+    fetch(`http://127.0.0.1:${address.port}/api/v1/conversations`, {
+      method: 'POST',
+      headers: {
+        origin,
+        'content-type': 'application/json',
+        'x-request-id': secret,
+        cookie: `session=${secret}`,
+      },
+      body,
+    });
+  let output = '';
+  const sink = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+    output += String(chunk);
+    return true;
+  });
+  try {
+    for (const [body, status, code] of [
+      ['{}', 503, 'CONVERSATION_UNAVAILABLE'],
+      ['{}', 409, 'CONVERSATION_BUSY'],
+      [`{${secret}`, 400, 'BODY_INVALID'],
+    ] as const) {
+      const response = await post(body);
+      const responseId = response.headers.get('x-request-id');
+      expect(response.status).toBe(status);
+      expect(await response.json()).toEqual({
+        error: { code, message: code, requestId: responseId },
+      });
+      if (status === 503)
+        expect(JSON.parse(output)).toEqual({
+          timestamp: expect.any(String),
+          level: 'error',
+          service: 'app',
+          component: 'conversations',
+          event: 'CONVERSATION_HTTP_FAILED',
+          requestId: responseId,
+          errorName: 'TypeError',
+        });
+    }
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(output.trim().split('\n')).toHaveLength(1);
+    expect(output).not.toMatch(/fixture-private|fixture\.invalid|cookie|token|stack/);
   } finally {
     sink.mockRestore();
   }

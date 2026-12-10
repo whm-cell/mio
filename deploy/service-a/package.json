@@ -1,0 +1,10 @@
+{
+  "name": "@mio/service-a",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@deepseek-ai/dsh": "0.2.2-rc.1",
+    "@mio/plugin": "workspace:*"
+  }
+}

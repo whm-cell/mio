@@ -170,6 +170,7 @@ export interface LogContext {
   httpStatus?: number;
   driver?: string;
   errorCode?: string;
+  errorName?: string | undefined;
   sceneKey?: string;
   fromModelId?: string;
   toModelId?: string;
@@ -212,6 +213,15 @@ function safeContext(context: LogContext, event?: string, component?: string): L
   for (const key of ['requestId', 'jobId', 'attemptId', 'messageId'] as const) {
     const value = context[key];
     if (typeof value === 'string' && isUuidV4(value)) safe[key] = value;
+  }
+  if (
+    (component === 'conversations' &&
+      (event === 'CONVERSATION_ENGINE_FAILED' || event === 'CONVERSATION_HTTP_FAILED')) ||
+    (component === 'storage-reconciliation' && event === 'STORAGE_OWNER_RECONCILIATION_UNAVAILABLE')
+  ) {
+    const { errorName } = context;
+    if (typeof errorName === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(errorName))
+      safe.errorName = errorName;
   }
   if (component === 'drama' && event === 'MODEL_OUTPUT_INVALID') {
     const { taskId, action, stage, validationIssues } = context;

@@ -1,5 +1,6 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
+import { createLogger } from '@mio/foundation/logging';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { parseJsonBody, readBody, readJsonBody, RequestBodyError } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
@@ -10,6 +11,7 @@ import { parseConversationCursor } from './cursor.ts';
 import type { ConversationService } from './service.ts';
 import { createSseRegistry } from './sse-registry.ts';
 
+const log = createLogger('app', 'conversations');
 const MAX_CONTROL_BODY = 16 * 1024;
 const MAX_MESSAGE_BODY = 256 * 1024;
 const MAX_STREAM_BUFFER = 64 * 1024;
@@ -453,6 +455,11 @@ export function createConversationHandler(
         return;
       }
       const known = error instanceof ConversationError || error instanceof RequestBodyError;
+      if (!known)
+        log.error('CONVERSATION_HTTP_FAILED', {
+          requestId: transportRequestId,
+          errorName: error instanceof Error ? error.name : undefined,
+        });
       fail(
         known ? error.status : HTTP_STATUS.SERVICE_UNAVAILABLE,
         known ? error.code : 'CONVERSATION_UNAVAILABLE',

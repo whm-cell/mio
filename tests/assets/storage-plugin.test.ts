@@ -27,6 +27,8 @@ it('keeps the real plugin admin PATCH successful after media projection fails, r
     await admin.query(providerSchemaSQL);
     await admin.query(adminSchemaSQL);
     await media.query(assetSchemaSQL);
+    const unavailableOwner = 'fixture-private-storage-owner';
+    await media.query('INSERT INTO mio_storage_usage(owner_id) VALUES($1)', [unavailableOwner]);
     const bootstrap = await createAdminStore({ databaseURL: adminDB.url, allowedOrigins: [] });
     try {
       await bootstrap.bootstrapSuperAdmin(
@@ -76,13 +78,37 @@ it('keeps the real plugin admin PATCH successful after media projection fails, r
         headers.get('cookie') === 'session=user'
           ? { userId: 'storage-user', sessionId: 'fixture' }
           : null,
-      avatarAssetId: async () => null,
+      avatarAssetId: async (owner: string) => {
+        if (owner === unavailableOwner)
+          throw new TypeError('https://fixture.invalid/avatar?token=fixture-private-storage-token');
+        return null;
+      },
       close: async () => {},
     } as unknown as Authentication);
     vi.spyOn(Cos, 'createCosStorage').mockReturnValue({
       head: vi.fn().mockRejectedValue(new Error('unexpected COS')),
     } as unknown as ReturnType<typeof Cos.createCosStorage>);
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     plugin = await ctx.plugin(Mio, { tokenEnv: 'MIO_API_TOKEN', allowedOrigins: [] });
+    await vi.waitFor(
+      () => {
+        const logs = stderr.mock.calls
+          .map(([chunk]) => String(chunk))
+          .filter((line) => line.includes('"event":"STORAGE_OWNER_RECONCILIATION_UNAVAILABLE"'));
+        expect(logs).toHaveLength(1);
+        expect(JSON.parse(logs[0]!)).toEqual({
+          timestamp: expect.any(String),
+          level: 'warn',
+          service: 'app',
+          component: 'storage-reconciliation',
+          event: 'STORAGE_OWNER_RECONCILIATION_UNAVAILABLE',
+          errorName: 'TypeError',
+        });
+        expect(logs[0]).not.toMatch(/fixture-private|fixture\.invalid|token|stack/);
+      },
+      { timeout: 5000, interval: 50 },
+    );
+    stderr.mockRestore();
     const request = (
       path: string,
       body?: unknown,

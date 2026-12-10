@@ -25,7 +25,20 @@ MIO_TEST_PACKED_ARCHIVE="$PWD/.work/packed-test/mio-plugin-0.1.0.tgz" pnpm test 
 
 现有 [CI 工作流](../../.github/workflows/check.yml)在 `main` 分支 `push` 与 `pull_request` 时自动触发，并保留 `workflow_dispatch` 手动全量运行；同一 PR 的并发组仅取消被新提交取代的在途 `pull_request` 运行。所有 Job 均固定在 `ubuntu-24.04`（不使用 `ubuntu-latest`，不运行 `apt-get`），按 `scope` → 并行 `harness`／`service`（`VITEST_MAX_WORKERS` 分别为 `4` 和 `3`）→ `check` 聚合门禁执行，并保持对外必需状态名 `check` 不变。选择器 `ci-scope.ts` 在 `scope`（5 分钟超时）中保留通用的 `push`／`pull_request` 判定逻辑，比较本次 push 的 before→SHA，或本次 PR 合并候选的第一父节点→合并结果，保留重命名两端；缺失或不匹配的比较信息退回全量。工作流仅在全部差异属于 `scripts/harness/**/*.ts`、`tests/harness/**/*.ts` 或 `docs/coordination.md`、`docs/work-records.md`、本页时输出 `mode=harness` 并跳过 `service`；测试入口 `validation-entry.ts`、CI 选择脚本自身、业务／共享代码、依赖、配置、混合或未知改动以及 `main`／默认分支和手动运行始终全量运行 `harness` 与 `service`。
 
-`harness`（15 分钟超时）与 `service`（20 分钟超时）各自使用同一 digest 固定的 `postgres:18.6` 服务容器：`harness` 不准备 FFmpeg 或 Redis，运行 `pnpm check:static:base` 与 `node scripts/harness/validation-entry.ts ci-group harness`（覆盖 `tests/harness/` 与 `tests/environment/`）；`service` 另提供固定摘要的 RabbitMQ 4.4.0 容器，在随机回环端口运行真实协议回归，仅向测试步骤传入该容器 ID。`service` 通过 `actions/cache@v4` 缓存 digest 固定的静态 FFmpeg 8.0.1（`mwader/static-ffmpeg:8.0.1@sha256:...`，并核验 `libx264`／`aac` 编码器）与按 SHA-256 校验编译的 Redis 8.2.11 测试二进制（导出 `MIO_TEST_REDIS_SERVER` 并核验 `v=8.2.11`），先执行一次 `pnpm build` 与 `npm pack --ignore-scripts` 并通过只读 `MIO_TEST_PACKED_ARCHIVE` 供 Profile 测试夹具在各自临时目录解包复用（本地未设置该环境变量时仍沿用隔离暂存 `tsc` + `npm pack`，路径缺失或不可读时 fail-closed），再执行 `node scripts/harness/validation-entry.ts ci-group service`（Vitest 发现集合相对 `harness` 的精确补集，确保新增测试目录自动纳入且不重复、不遗漏），最后执行测试后的干净 `pnpm build && pnpm test:smoke`。`check` Job（`needs: [scope, harness, service]`、`if: ${{ always() }}`）严格要求 `scope` 与 `harness` 成功，且仅当 `mode=harness` 时允许 `service` 为 `skipped`，否则必须为 `success`，任意失败、取消或异常跳过均阻断。定向成功只证明所列检查，不能清除先前全量的失败或待定；完整覆盖仍须结合有效全量基线和实际差异沿既有证据协议核对，不自动继承其他提交的通过结论。
+`harness`（15 分钟超时）运行 `pnpm check:static:base` 和 `node scripts/harness/validation-entry.ts ci-group harness`，覆盖 `tests/harness/` 与 `tests/environment/`。`service` 通过 matrix 在四个独立 runner 上运行，每片限时 20 分钟，`fail-fast: false` 让其余分片在单片失败后继续提供结果。每片运行 `node scripts/harness/validation-entry.ts ci-group service <分片>`。
+
+| 服务分片    | Vitest 已发现的测试目录                                                                                           |
+| ----------- | ----------------------------------------------------------------------------------------------------------------- |
+| `creation`  | `tests/{canvas,generations,drama,prompts}`                                                                        |
+| `media`     | `compute/tests` 和 `tests/{compute,integrations,assets,materials,audio,migration,personal-library,asset-library}` |
+| `accounts`  | 其余服务测试，包含未来新增目录                                                                                    |
+| `artifacts` | `tests/{foundation,packaging}`                                                                                    |
+
+测试入口按 Vitest 项目与规范化文件路径识别套件，按完整目录边界分配。四片是 `harness` 之外实际发现集合的精确拆分。缺少分片、参数非法、选中空片或发现重复套件均以非零退出。
+
+`harness` 与每个服务分片各用独立的 digest 固定 `postgres:18.6` 容器。每个服务分片另提供固定摘要的 RabbitMQ 4.4.0 容器，在随机回环端口运行真实协议回归，仅向该分片的测试步骤传入容器 ID。服务分片通过 `actions/cache@v4` 缓存 digest 固定的静态 FFmpeg 8.0.1（核验 `libx264`／`aac`）和按 SHA-256 校验编译的 Redis 8.2.11（核验 `v=8.2.11` 并导出 `MIO_TEST_REDIS_SERVER`）。每片测试前各执行一次 `pnpm build` 与 `npm pack --ignore-scripts`，Profile 夹具复用本片的只读 `MIO_TEST_PACKED_ARCHIVE`。本地夹具仍沿用前文的隔离打包和显式 archive 校验。
+
+仅当 `artifacts` 本片测试成功时，才依次执行干净的 `pnpm build`、`pnpm test:smoke`、A/B 两份生产产物部署、真实会话探针和迁移探针。`check` Job（`needs: [scope, harness, service]`、`if: ${{ always() }}`）要求 `scope` 与 `harness` 成功。仅当 `mode=harness` 时，`service` 必须为 `skipped`，其余运行要求四个服务分片全部成功。失败、取消或异常跳过均阻断。定向成功只证明所列检查，完整覆盖仍须结合有效全量基线与实际差异按既有证据协议核对。
 
 - **任务资料、变更卡片与交付**：`tests/harness/changes.test.ts`、`tests/harness/documents.test.ts`、`tests/harness/*read.test.ts`、`tests/harness/work*.test.ts`、`tests/harness/delivery.test.ts`。从[变更 CLI 测试](../../tests/harness/changes.test.ts)追查读取、登记、候选或交付中实际受影响的路径。
 - **源码与工程护栏**：`tests/harness/guardrail*.test.ts`、`tests/harness/quality-review.test.ts`、`tests/harness/ci-workflow.test.ts`、`tests/harness/ci-scope.test.ts`、`tests/harness/validation-entry.test.ts`；AST、别名、源码发现、跨包变化与 CI 工作流契约保留合法／违规对照，见[源码护栏](source-guardrails.md)。

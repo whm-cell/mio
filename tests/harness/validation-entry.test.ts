@@ -15,6 +15,10 @@ afterEach(async () => {
   );
 });
 
+function markerTest(name: string) {
+  return `import { appendFileSync } from 'node:fs';\nimport { test } from 'vitest';\ntest(${JSON.stringify(name)}, () => appendFileSync(process.env.MARKER, ${JSON.stringify(name + '\n')}));\n`;
+}
+
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'mio-validation-entry-'));
   directories.push(root);
@@ -30,14 +34,12 @@ async function fixture() {
     join(root, 'vitest.config.ts'),
     "export default { test: { include: ['tests/**/*.test.ts', 'compute/tests/**/*.test.ts'] } };\n",
   );
-  const body = (name: string) =>
-    `import { appendFileSync } from 'node:fs';\nimport { test } from 'vitest';\ntest('${name}', () => appendFileSync(process.env.MARKER, '${name}\\n'));\n`;
   await Promise.all(
     [
-      ['tests/auth/main.test.ts', body('main')],
-      ['tests/auth/prefix-main.test.ts', body('prefix')],
-      ['tests/auth-extra/extra.test.ts', body('extra')],
-      ['compute/tests/worker.test.ts', body('worker')],
+      ['tests/auth/main.test.ts', markerTest('main')],
+      ['tests/auth/prefix-main.test.ts', markerTest('prefix')],
+      ['tests/auth-extra/extra.test.ts', markerTest('extra')],
+      ['compute/tests/worker.test.ts', markerTest('worker')],
       ['tests/auth/not-test.ts', 'export {};\n'],
     ].map(([path, content]) => writeFile(join(root, path!), content!)),
   );
@@ -374,6 +376,11 @@ it('rejects ci-group outside Actions and on missing, unknown or extra arguments'
     [],
     ['unknown'],
     ['harness', 'extra'],
+    ['service'],
+    ['service', 'unknown'],
+    ['service', 'harness'],
+    ['service', 'toString'],
+    ['service', 'media', 'extra'],
     ['service', '--include', 'tests/**'],
     ['--config', 'vitest.config.ts'],
   ]) {
@@ -384,55 +391,127 @@ it('rejects ci-group outside Actions and on missing, unknown or extra arguments'
   }
 }, 20000);
 
-it('partitions all discovered tests disjointly and completely across ci-group harness and service', async () => {
+it('partitions discovered tests exactly once across harness and the four service shards', async () => {
   const root = await fixture();
-  const body = (name: string) =>
-    `import { appendFileSync } from 'node:fs';\nimport { test } from 'vitest';\ntest('${name}', () => appendFileSync(process.env.MARKER, '${name}\\n'));\n`;
-  await Promise.all(
-    ['tests/harness', 'tests/environment', 'tests/new-domain'].map((dir) =>
-      mkdir(join(root, dir), { recursive: true }),
-    ),
+  const directories = {
+    harness: ['tests/harness', 'tests/environment'],
+    creation: ['tests/canvas/nested', 'tests/generations', 'tests/drama', 'tests/prompts'],
+    media: [
+      'tests/compute',
+      'tests/integrations',
+      'tests/assets',
+      'tests/materials',
+      'tests/audio',
+      'tests/migration',
+      'tests/personal-library',
+      'tests/asset-library',
+    ],
+    accounts: [
+      'tests/new-domain',
+      'tests/canvas-extra',
+      'tests/environment-extra',
+      'tests/compute-extra',
+      'tests/foundation-extra',
+      'compute/tests-extra',
+    ],
+    artifacts: ['tests/foundation', 'tests/packaging'],
+  };
+  await writeFile(
+    join(root, 'vitest.config.ts'),
+    "export default { test: { include: ['tests/**/*.test.ts', 'compute/**/*.test.ts'] } };\n",
   );
   await Promise.all(
-    [
-      ['tests/harness/guard.test.ts', body('harness-guard')],
-      ['tests/environment/env.test.ts', body('env-check')],
-      ['tests/new-domain/future.test.ts', body('new-domain')],
-    ].map(([path, content]) => writeFile(join(root, path!), content!)),
+    Object.values(directories)
+      .flat()
+      .map(async (directory) => {
+        await mkdir(join(root, directory), { recursive: true });
+        await writeFile(join(root, directory, 'suite.test.ts'), markerTest(directory));
+      }),
   );
+  const expected = {
+    ...directories,
+    accounts: [...directories.accounts, 'main', 'prefix', 'extra'],
+    media: [...directories.media, 'worker'],
+  };
+  const allExpected = Object.values(expected).flat().sort();
+  const covered: string[] = [];
+  for (const [partition, markers] of Object.entries(expected)) {
+    const harness = partition === 'harness';
+    const args = harness ? ['ci-group', 'harness'] : ['ci-group', 'service', partition];
+    const run = await finish(start(root, args, { GITHUB_ACTIONS: 'true' }));
+    expect(run.code, run.output).toBe(0);
+    const observed = await marker(root);
+    expect(observed).toEqual([...markers].sort());
+    expect(run.output).toContain(
+      JSON.stringify({
+        group: harness ? 'harness' : 'service',
+        ...(harness ? {} : { shard: partition }),
+        selected: markers.length,
+        complement: allExpected.length - markers.length,
+        total: allExpected.length,
+      }),
+    );
+    covered.push(...observed);
+    await rm(join(root, 'marker'));
+  }
+  expect(covered.sort()).toEqual(allExpected);
+}, 30000);
 
-  const harnessRun = await finish(start(root, ['ci-group', 'harness'], { GITHUB_ACTIONS: 'true' }));
-  expect(harnessRun.code, harnessRun.output).toBe(0);
-  const harnessMarkers = await marker(root);
-  expect(harnessMarkers).toEqual(['env-check', 'harness-guard']);
-  expect(harnessRun.output).toContain('{"group":"harness","selected":2,"complement":5,"total":7}');
-  await rm(join(root, 'marker'));
+it('rejects an empty service shard even when its directory exists', async () => {
+  const root = await fixture();
+  await mkdir(join(root, 'tests/canvas'));
+  await writeFile(join(root, 'tests/canvas/helper.ts'), markerTest('not discovered'));
+  const empty = await finish(
+    start(root, ['ci-group', 'service', 'creation'], { GITHUB_ACTIONS: 'true' }),
+  );
+  expect(empty.code, empty.output).not.toBe(0);
+  expect(empty.output).toContain('CI_GROUP: no tests found for group service creation');
+  expect(await marker(root)).toEqual([]);
+});
 
-  const serviceRun = await finish(start(root, ['ci-group', 'service'], { GITHUB_ACTIONS: 'true' }));
-  expect(serviceRun.code, serviceRun.output).toBe(0);
-  const serviceMarkers = await marker(root);
-  expect(serviceMarkers).toEqual(['extra', 'main', 'new-domain', 'prefix', 'worker']);
-  expect(serviceRun.output).toContain('{"group":"service","selected":5,"complement":2,"total":7}');
+it('retains distinct Vitest projects that discover the same canonical test file', async () => {
+  const root = await fixture();
+  await writeFile(
+    join(root, 'vitest.config.ts'),
+    `export default { test: { projects: [
+  { test: { name: 'first', include: ['tests/auth/main.test.ts'] } },
+  { test: { name: 'second', include: ['tests/auth/main.test.ts'] } },
+] } };\n`,
+  );
+  const result = await finish(
+    start(root, ['ci-group', 'service', 'accounts'], { GITHUB_ACTIONS: 'true' }),
+  );
+  expect(result.code, result.output).toBe(0);
+  expect(await marker(root)).toEqual(['main', 'main']);
+});
 
-  // Disjoint union equals exact complete cover of every discovered test across tests/ and compute/tests/.
-  const overlap = harnessMarkers.filter((name) => serviceMarkers.includes(name));
-  expect(overlap).toEqual([]);
-  expect([...harnessMarkers, ...serviceMarkers].sort()).toEqual([
-    'env-check',
-    'extra',
-    'harness-guard',
-    'main',
-    'new-domain',
-    'prefix',
-    'worker',
-  ]);
-  await rm(join(root, 'marker'));
+it('rejects canonical aliases duplicated within a Vitest project', async () => {
+  const root = await fixture();
+  await symlink('main.test.ts', join(root, 'tests/auth/alias.test.ts'));
+  const result = await finish(
+    start(root, ['ci-group', 'service', 'accounts'], { GITHUB_ACTIONS: 'true' }),
+  );
+  expect(result.code, result.output).not.toBe(0);
+  expect(result.output).toContain('CI_GROUP: duplicate test specification:');
+  expect(await marker(root)).toEqual([]);
+});
 
-  // A failing test in the selected group propagates a non-zero exit code.
+it('propagates a business test failure from the selected shard', async () => {
+  const root = await fixture();
+  await mkdir(join(root, 'tests/new-domain'));
   await writeFile(
     join(root, 'tests/new-domain/failing.test.ts'),
-    "import { expect, test } from 'vitest'; test('fails', () => expect(1).toBe(2));\n",
+    "import { expect, test } from 'vitest'; test('fails in the accounts shard', () => expect(1).toBe(2));\n",
   );
-  const failed = await finish(start(root, ['ci-group', 'service'], { GITHUB_ACTIONS: 'true' }));
+  const otherShard = await finish(
+    start(root, ['ci-group', 'service', 'media'], { GITHUB_ACTIONS: 'true' }),
+  );
+  expect(otherShard.code, otherShard.output).toBe(0);
+  expect(await marker(root)).toEqual(['worker']);
+  await rm(join(root, 'marker'));
+  const failed = await finish(
+    start(root, ['ci-group', 'service', 'accounts'], { GITHUB_ACTIONS: 'true' }),
+  );
   expect(failed.code, failed.output).not.toBe(0);
-}, 30000);
+  expect(failed.output).toContain('fails in the accounts shard');
+});

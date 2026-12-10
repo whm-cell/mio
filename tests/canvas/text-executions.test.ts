@@ -53,7 +53,7 @@ function setupText(
   };
 }
 
-it('keeps each admitted platform model and sends a bounded text request for both large windows', async () => {
+it('keeps each admitted platform fallback and sends a bounded text request for both large windows', async () => {
   const [a, b] = ['canvas-default-a', 'canvas-default-b'] as const;
   const f = await providerSqlFixture([a, b]);
   await f.pool.query(assetSchemaSQL);
@@ -108,6 +108,11 @@ it('keeps each admitted platform model and sends a bounded text request for both
   const unset = await start(a);
   expect(unset.status).toBe(409);
   expect(await unset.json()).toMatchObject({ error: { code: 'MODEL_DEFAULT_NOT_SET' } });
+  await f.pool.query(
+    `INSERT INTO mio_provider_model_preferences(provider_id,raw_model_id,usage,enabled,is_default)
+     VALUES($1,'retired-canvas-chat','chat',true,true)`,
+    [f.providerId],
+  );
   const select = (rawModelId: string) =>
     f.adminService.updatePlatformDefault(f.principal, { usage: 'chat', rawModelId });
   const selected = [];

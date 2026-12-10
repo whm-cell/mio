@@ -71,13 +71,17 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 输入：可选单个 `category=chat|image|video|voice|music`。
 
-成功：200 `{provider,items,defaults,scenes}`。chat、image、video 条目来自可见的平台模型及该用途的启用路由。没有 Key 时 `provider=null`，仍返回平台模型，适用用途的 `runnable=false`，`unavailableReason='PROVIDER_NOT_CONFIGURED'`。保存并启用未被拒绝的 Key 后，有就绪路由且未被本人偏好禁用即具备本地资格。个人发现与此资格独立。
+成功：200 `{provider,items,defaults,scenes}`。chat、image、video 条目来自可见的平台模型及该用途的启用路由。没有 Key 时 `provider=null`，仍返回平台模型，适用用途的 `runnable=false`，`unavailableReason='PROVIDER_NOT_CONFIGURED'`。保存并启用未被拒绝的 Key 后，有就绪路由且未被本人偏好禁用即具备本地资格。个人发现与此资格独立。普通目录的 `provider.discovery.ids` 原样保留当前账号 Key 的发现结果，平台可见性约束适用于 `items` 和默认引用。
 
 平台条目使用各账号共享的 `modelRef=onelink:model:<catalog.model_key>` 与 `modelKey`，`modelId` 为精确 raw ID。条目含 `name`、`description`、二者的可空用户覆盖、分类、分类来源、供应商元数据、发现成员状态与版本、历史引用及调用备注。名称优先使用本人覆盖，再取平台展示名或 raw ID。描述优先使用本人覆盖，再取平台描述、供应商字符串描述或平台展示名。空字符串是实际覆盖。`discovered` 仅表示当前 Key 最近一次成功发现命中该型号，`curated` 固定为 `false`。没有个人行时 `membership='historical'`，个人发现版本与时间为空。
 
 `adaptation` 包含当前路由的操作、厂商、驱动、实现状态、声明版本、来源、能力元数据和本人 `verification`（状态及 `at/evidence/testedTuple`）。路由就绪时使用部署声明的能力。本人偏好项包含 `usage/enabled/isDefault/effectiveDefault`。顶层 `runnable`、`enabled`、`protocol` 和 `isDefault` 表示 chat；图片和视频分别查看 `image` 和 `video`。条目和偏好的 `isDefault` 仅表示个人设置。
 
-`defaults` 按 `chat`、`image`、`video`、`voice`、`music` 返回 `{usage,modelRef,source,effective,unavailableReason,platformModelRef}`。前三类支持平台默认，`platformModelRef` 为当前平台引用或 null。个人有默认时 `source='user'`，失效时仍保留其 `modelRef` 和原有原因，`effective=false`。个人无默认且平台已设置时 `source='platform'`，`modelRef=platformModelRef`，按当前账号供应商、用途启停和路由检查有效性。该账号禁用此用途的目标型号时返回 `MODEL_DISABLED`。两者均无时 `source` 与两个引用均为 null，`effective=false`，原因是 `MODEL_DEFAULT_NOT_SET`。有效时 `unavailableReason=null`。
+`defaults` 按 `chat`、`image`、`video`、`voice`、`music` 返回 `{usage,modelRef,source,effective,unavailableReason,platformModelRef,personalFallback}`。五类均支持个人默认和平台默认。供应商未配置、已禁用或凭据被拒绝时，原因分别为 `PROVIDER_NOT_CONFIGURED`、`PROVIDER_DISABLED` 或 `PROVIDER_AUTH_REJECTED`，即使该用途尚未配置默认也返回对应原因。这些状态下 `effective=false`、`personalFallback=null`。
+
+账号就绪时优先使用可选的个人默认，`source='user'`。个人目标失效且平台目标满足当前账号的用途资格时，`source='platform'`、`modelRef=platformModelRef`，`personalFallback={modelRef,unavailableReason}` 记录失效个人目标的引用和原有原因。个人引用可能为 null。平台目标也失效或未配置时，保留个人来源、引用和原因，`effective=false`。只有平台目标时按其资格计算，使用 `source='platform'`。两者均未设置时 `source` 和两个引用均为 null，`effective=false`，原因是 `MODEL_DEFAULT_NOT_SET`。可直接执行的默认项为 `effective=true`、`unavailableReason=null`。只有实际采用平台目标替代失效个人目标时 `personalFallback` 才有值。读取和回退均不修改个人偏好或 revision。
+
+平台对话默认额外要求路由声明有效的 `contextWindow` 和 `maxOutputTokens`。对话、图片、视频和可见音乐的 `platformModelRef` 使用平台模型的稳定引用。账号从未发现可见的语音平台目标时，使用平台引用，`effective=false`，原因是 `MODEL_CATALOG_NOT_DISCOVERED`。发现记录存在时，语音默认和 `platformModelRef` 使用本人发现条目的引用，与语音目录条目和对应 TTS 执行模型的 `modelRef` 一致。轮换 Key 或上游移除目标后，仍保留该发现引用，按当前资格返回失效原因。
 
 `scenes` 按场景键返回完整注册表的可用状态，独立于 `category` 筛选。局部涂抹重绘 `image.inpaint` 可用时返回 `{available:true}`。智能超清 `image.smart_upscale` 可用时额外返回 `supportedSizes`，取所有就绪绑定路由声明的超清档位并集，按 `2K`、`3K`、`4K` 的次序返回。
 
@@ -93,7 +97,9 @@ chat `adaptation.metadata.inputModalities` 是部署声明的输入类型，缺�
 
 `image.adaptation.metadata.image` 仍返回已声明的协议能力。其 `modes` 包含 `generate`，可声明 `edit`，以及需配合几何能力的 `outpaint`。其他可选字段为 `mask:{format:"png"}`、`references:{maxImages}`、`geometry:{unit:"pixels",edges:["left","top","right","bottom"]}` 和 `async:{operations,maxQueries,maxAgeSeconds}`。异步驱动（`vidu-images`、`kling-images`）须有生成查询规格和合法查询模板才可运行。工作台的提交与自动异步规则见[生图接口](compute.md#post-apiv1computeimages)。对话生图工具从同一类路由独立派生工具模型清单，并使用工具现有的准入和输出字段。图片路由和本地资格只反映适配与就绪状态，供应商可用性按实测记录。
 
-语音的标准配音、复刻与目录模型由[音频 API](audio.md)按操作读取。普通模型目录中的 `category=voice` 可用于分类浏览。语音准入要求本人当前凭据实际发现且有精确语音声明。
+语音的标准配音、复刻与目录模型由[音频 API](audio.md)按操作读取。普通模型目录中的 `category=voice` 可用于分类浏览。语音默认要求本人当前凭据实际发现、`audio.tts` 路由启用且声明有效，并且本人未禁用该用途。
+
+普通目录中的可见 `category=music` 条目使用平台稳定引用。没有发现记录或路由时仍可列出。`music` 包含 `enabled`、`selectable`、`runnable` 和 `unavailableReason`。账号就绪且本人启用该用途时 `selectable=true`。当前音乐仅可保存预设，`runnable=false`。有效预设可作为回退目标，显示 `effective=false` 和 `ADAPTER_PENDING`，可选的个人预设继续优先。普通目录省略平台隐藏的音乐条目和平台默认引用。本人已保存的音乐引用可随失效的个人默认或回退原因回显，以便清除。
 
 错误：400 QUERY_INVALID；其余见共同约定。
 
@@ -103,11 +109,11 @@ chat `adaptation.metadata.inputModalities` 是部署声明的输入类型，缺�
 
 身份：当前登录用户。
 
-输入：`{modelRef,expectedRevision,name?,description?,usage?,enabled?,isDefault?}`，至少一个展示字段或布尔偏好。展示字段接受字符串或 null，分别最多 100、500 个 Unicode 字符；null 清除覆盖，省略不变，空字符串保留为覆盖。JSON 解码后的字符串拒绝 NUL 和未配对的 UTF-16 代理项；原始正文沿共同 JSON 读取流程解码，不额外严格校验 UTF-8 字节。仅编辑展示字段无需 usage 或运行资格，可为可见的平台型号首次保存个人覆盖。修改偏好时新稳定引用须指定 usage；旧 `onelink:<category>:<rawId>` 可用其 category 表达旧用途，raw ID 无损解析。usage 接受五类业务用途，平台偏好可修改 chat、image 和 video；没有偏好字段时不得单独提供 usage。
+输入：`{modelRef,expectedRevision,name?,description?,usage?,enabled?,isDefault?}`，至少一个展示字段或布尔偏好。展示字段接受字符串或 null，分别最多 100、500 个 Unicode 字符；null 清除覆盖，省略不变，空字符串保留为覆盖。JSON 解码后的字符串拒绝 NUL 和未配对的 UTF-16 代理项；原始正文沿共同 JSON 读取流程解码，不额外严格校验 UTF-8 字节。仅编辑展示字段无需 usage 或运行资格，可为可见的平台型号首次保存个人覆盖。修改偏好时新稳定引用须指定 usage；旧 `onelink:<category>:<rawId>` 可用其 category 表达旧用途，raw ID 无损解析。usage 接受五类业务用途。语音使用本人发现条目的引用，音乐使用平台稳定引用。没有偏好字段时不得单独提供 usage。
 
-只提交 `{modelRef,expectedRevision,isDefault:false,usage?}` 时按用途清除个人默认。使用旧引用可省略 `usage`，沿用引用中的用途。历史默认的 `modelRef` 为 null 时可原样提交，但必须显式提供 `chat`、`image` 或 `video`。其它修改须提供字符串 `modelRef`。
+只提交 `{modelRef,expectedRevision,isDefault:false,usage?}` 时按用途清除个人默认。五类用途均接受 null 或空字符串作为 `modelRef`，此时必须显式提供 `usage`。使用旧引用可省略 `usage`，沿用引用中的用途。其它修改须提供目标的字符串引用。
 
-成功：200 ProviderView。同用途至多一个个人默认。设默认须平台型号已上架、路由就绪并且该用途启用，原子清除同用途旧个人默认。禁用保留默认目标并标为 `effective=false`。纯清除在配置行锁和修订检查通过后执行，即使原目标已下架、停用或删除仍可清除并递增 revision。携带 `enabled`、`name`、`description` 或 `isDefault:true` 时继续核验相应模型资格。
+成功：200 ProviderView。同用途至多一个个人默认。设默认须目标符合对应用途的可选资格，原子清除同用途旧个人默认。音乐可用可见平台条目设置默认、启停及编辑名称和描述。禁用保留个人默认目标，下次读取重新计算有效默认。纯清除在配置行锁和修订检查通过后执行，即使原目标已下架、停用或删除仍可清除并递增 revision。携带 `enabled`、`name`、`description` 或 `isDefault:true` 时继续核验相应模型资格。
 
 错误：400 MODEL_USAGE_REQUIRED，404 PROVIDER_NOT_CONFIGURED，409 PROVIDER_DISABLED、PROVIDER_AUTH_REJECTED、MODEL_NOT_FOUND、MODEL_HIDDEN、LEGACY_MODEL_REF_INVALID、ADAPTER_PENDING、MODEL_ROUTE_DISABLED、MODEL_USAGE_UNSUPPORTED、MODEL_DISABLED 或 PROVIDER_REVISION_CONFLICT。语音路径仍保留发现资格错误。
 

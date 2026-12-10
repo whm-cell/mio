@@ -2,7 +2,7 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { readJsonBody, RequestBodyError } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
-import { ProviderError, categories, isModelDefaultUsage } from './contracts.ts';
+import { ProviderError, categories } from './contracts.ts';
 import type { Category, ProviderPrincipal } from './contracts.ts';
 import type { ProviderService } from './service.ts';
 const BASE = '/api/v1/providers/onelink';
@@ -113,13 +113,12 @@ export function createProviderHandler(
       if (!Object.keys(patch).length) return fail(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
       if (models) {
         if (
-          typeof modelRef !== 'string' &&
-          (modelRef !== null ||
+          (typeof modelRef !== 'string' || modelRef === '') &&
+          ((modelRef !== null && modelRef !== '') ||
             patch.isDefault !== false ||
             'enabled' in patch ||
             'name' in patch ||
-            'description' in patch ||
-            ('usage' in patch && !isModelDefaultUsage(patch.usage)))
+            'description' in patch)
         )
           return fail(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
         if ('usage' in patch && !categories.includes(patch.usage as never))

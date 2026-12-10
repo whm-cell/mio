@@ -1171,12 +1171,12 @@ export class AdminStore {
           )
         ).rows.map((row) => row.raw_model_id),
       );
-      const visible = items.filter((item) => inserted.has(item.rawModelId) && item.userVisible);
-      if (visible.length)
-        await requireEnabledRoutes(
-          client,
-          visible.map((item) => item.rawModelId),
-        );
+      const routedIds = items
+        .filter(
+          (item) => inserted.has(item.rawModelId) && item.userVisible && item.category !== 'music',
+        )
+        .map((item) => item.rawModelId);
+      if (routedIds.length) await requireEnabledRoutes(client, routedIds);
       await client.query(
         `WITH locked AS MATERIALIZED (
         SELECT raw_model_id FROM mio_admin_ignored_models WHERE provider_type='onelink' AND raw_model_id=ANY($1::text[])
@@ -1242,7 +1242,8 @@ export class AdminStore {
         )
       ).rows[0];
       if (!inserted) throw new AdminError(HTTP_STATUS.CONFLICT, 'MODEL_ALREADY_EXISTS');
-      if (input.userVisible) await requireEnabledRoutes(client, [input.rawModelId]);
+      if (input.userVisible && input.category !== 'music')
+        await requireEnabledRoutes(client, [input.rawModelId]);
       await client.query(
         'DELETE FROM mio_admin_ignored_models WHERE provider_type=\'onelink\' AND raw_model_id=$1 COLLATE "C"',
         [input.rawModelId],
@@ -1294,7 +1295,12 @@ export class AdminStore {
         input.description !== undefined ? input.description : before.description;
       const nextUserVisible =
         input.userVisible !== undefined ? input.userVisible : before.user_visible;
-      if (input.userVisible === true) await requireEnabledRoutes(client, [input.rawModelId]);
+      if (
+        nextUserVisible &&
+        nextCategory !== 'music' &&
+        (input.userVisible === true || changesMusicCategory)
+      )
+        await requireEnabledRoutes(client, [input.rawModelId]);
       const nextCallNotes = input.callNotes !== undefined ? input.callNotes : before.call_notes;
       const updated = (
         await client.query<CatalogModelDbRow>(

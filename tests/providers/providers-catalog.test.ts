@@ -95,6 +95,17 @@ it('retains the original 92-entry snapshot only as a migration/test reference', 
     platform_defaults: [],
   });
   expect(emptyCatalog.items).toEqual([]);
+  expect(emptyCatalog.defaults).toEqual(
+    ['chat', 'image', 'video', 'voice', 'music'].map((usage) => ({
+      usage,
+      modelRef: null,
+      source: null,
+      effective: false,
+      unavailableReason: 'PROVIDER_NOT_CONFIGURED',
+      platformModelRef: null,
+      personalFallback: null,
+    })),
+  );
   expect(emptyCatalog.scenes).toEqual({
     'image.smart_upscale': { available: false, reason: 'PROVIDER_NOT_CONFIGURED' },
     'image.inpaint': { available: false, reason: 'PROVIDER_NOT_CONFIGURED' },

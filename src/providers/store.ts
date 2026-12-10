@@ -7,7 +7,7 @@ import { createLogger } from '@mio/foundation/logging';
 import { createId } from '@mio/foundation/identifiers';
 import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
-import { isModelDefaultUsage, platformDefaultOperations, ProviderError } from './contracts.ts';
+import { platformDefaultOperations, ProviderError } from './contracts.ts';
 import type {
   Discovery,
   ProviderView,
@@ -42,7 +42,7 @@ import {
   platformModelError,
   platformDefaultDeclarationError,
   platformRouteError,
-  voiceMembershipError,
+  voiceTtsAvailability,
   modelReference,
   resolveEffectiveChat,
   resolveEffectiveImage,
@@ -283,7 +283,7 @@ export class ProviderStore {
       const row = await this.locked(client, owner, expected);
       if (
         patch.isDefault === false &&
-        isModelDefaultUsage(usage) &&
+        usage !== undefined &&
         !('enabled' in patch || 'name' in patch || 'description' in patch)
       ) {
         await client.query(
@@ -301,22 +301,28 @@ export class ProviderStore {
       ).rows[0]!;
       const platform = state.catalog_models[0];
       const personal = state.models[0];
-      if ('enabled' in patch || 'isDefault' in patch) {
-        if (!isModelDefaultUsage(usage)) {
-          const reason = voiceMembershipError(
-            state,
-            personal,
-            platform,
-            Boolean(this.config.catalogWhitelist),
-          );
-          throw new ProviderError(HTTP_STATUS.CONFLICT, reason ?? 'MODEL_USAGE_UNSUPPORTED');
-        }
-        const modelError = platformModelError(state, modelRef);
-        if (modelError) throw new ProviderError(HTTP_STATUS.CONFLICT, modelError);
-        const id = platform!.raw_model_id;
-        const route = resolveUsageRoute(state.routes, id, usage);
-        const routeError = platformRouteError(route, undefined, true);
-        if (routeError) throw new ProviderError(HTTP_STATUS.CONFLICT, routeError);
+      if (usage && ('enabled' in patch || 'isDefault' in patch)) {
+        const reason =
+          usage === 'voice'
+            ? voiceTtsAvailability(
+                state,
+                personal,
+                platform,
+                state.routes.find((route) => route.operation === 'audio.tts'),
+                Boolean(this.config.catalogWhitelist),
+              ).reason
+            : (platformModelError(state, modelRef) ??
+              (usage === 'music'
+                ? platform!.category === 'music'
+                  ? null
+                  : 'MODEL_USAGE_UNSUPPORTED'
+                : platformRouteError(
+                    resolveUsageRoute(state.routes, platform!.raw_model_id, usage),
+                    undefined,
+                    true,
+                  )));
+        if (reason) throw new ProviderError(HTTP_STATUS.CONFLICT, reason);
+        const target = usage === 'voice' ? personal! : platform!;
         const old = state.preferences.find((p) => p.usage === usage);
         const enabled = patch.enabled ?? old?.enabled ?? true;
         if (patch.isDefault && !enabled)
@@ -332,18 +338,26 @@ export class ProviderStore {
           `INSERT INTO mio_provider_model_preferences(provider_id,raw_model_id,usage,enabled,is_default,model_ref)
             VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(provider_id,raw_model_id,usage)
             DO UPDATE SET enabled=$4,is_default=$5,model_ref=$6,updated_at=now()`,
-          [row.id, id, usage, enabled, isDefault, modelReference(platform!.model_key)],
+          [
+            row.id,
+            target.raw_model_id,
+            usage,
+            enabled,
+            isDefault,
+            modelReference(target.model_key),
+          ],
         );
       }
       if ('name' in patch || 'description' in patch) {
-        const platformRouted =
+        const platformEditable =
           platform?.user_visible &&
-          state.routes.some((route) => route.enabled && !route.operation.startsWith('audio.'));
+          (platform.category === 'music' ||
+            state.routes.some((route) => route.enabled && !route.operation.startsWith('audio.')));
         const personalVoice =
           personal?.raw_model_id &&
           (platform ? platform.user_visible : !this.config.catalogWhitelist) &&
           state.routes.some((route) => route.operation.startsWith('audio.'));
-        const rawModelId = platformRouted
+        const rawModelId = platformEditable
           ? platform.raw_model_id
           : personalVoice
             ? personal.raw_model_id

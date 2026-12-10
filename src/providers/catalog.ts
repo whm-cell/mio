@@ -1,13 +1,13 @@
 import { videoCapabilityModes } from './onelink/video-route.ts';
 import { SMART_UPSCALE_SIZES } from '../generations/image/contracts.ts';
-import { categories, isModelDefaultUsage } from './contracts.ts';
+import { categories } from './contracts.ts';
 import type {
   Category,
-  ModelDefaultUsage,
   ModelDefaultView,
   ModelRecord,
   ModelPreference,
   PlatformCatalogModelRecord,
+  PlatformDefaultTarget,
   PlatformRouteRecord,
   ProviderOperation,
   ProviderReadinessFailure,
@@ -16,6 +16,7 @@ import type {
 } from './contracts.ts';
 import type { ProviderCatalogState, ProviderRow, ProviderState } from './state.ts';
 import { providerView } from './state.ts';
+import { resolveAudioRoute } from './onelink/audio.ts';
 import {
   deriveImageParameterView,
   resolveChatRoute,
@@ -40,6 +41,12 @@ import type { SceneBindingRecord } from './scene-routing.ts';
 export { platformDefaultDeclarationError, platformRouteError } from './scene-routing.ts';
 
 type PlatformRoute = ResolvedChatRoute | ResolvedImageRoute | ResolvedVideoRoute;
+type CatalogAdaptation =
+  | PlatformRoute
+  | (NonNullable<ReturnType<typeof resolveAudioRoute>> & {
+      vendor: string;
+      capabilityMetadata: Record<string, never>;
+    });
 
 export const modelReference = (key: string) => `onelink:model:${key}`;
 
@@ -116,6 +123,42 @@ export function voiceMembershipError(
   return discoveredCurrent(row, model) ? null : 'MODEL_REMOVED';
 }
 
+export function voiceTtsAvailability(
+  row: ProviderRow | null,
+  model: ModelRecord | undefined,
+  platform: PlatformCatalogModelRecord | undefined,
+  definition: PlatformRouteRecord | undefined,
+  whitelist: boolean,
+  enabled = true,
+) {
+  let adaptation;
+  if (definition) {
+    const resolved = resolveAudioRoute(definition, 'tts');
+    adaptation = resolved && {
+      ...resolved,
+      vendor: definition.vendor,
+      capabilityMetadata: {},
+    };
+  }
+  const membership = row
+    ? voiceMembershipError(row, model, platform, whitelist)
+    : 'PROVIDER_NOT_CONFIGURED';
+  const reason =
+    platform?.user_visible &&
+    (membership === 'MODEL_NOT_FOUND' ||
+      (membership === 'MODEL_REMOVED' && model?.first_seen_at === null))
+      ? 'MODEL_CATALOG_NOT_DISCOVERED'
+      : (membership ??
+        (!enabled
+          ? 'MODEL_DISABLED'
+          : definition?.enabled === false
+            ? 'MODEL_ROUTE_DISABLED'
+            : adaptation
+              ? null
+              : 'ADAPTER_PENDING'));
+  return { adaptation, reason };
+}
+
 function operationRoute(
   routes: readonly PlatformRouteRecord[],
   id: string,
@@ -142,14 +185,14 @@ export function resolveEffectiveVideo(routes: readonly PlatformRouteRecord[], id
 export function resolveUsageRoute(
   routes: readonly PlatformRouteRecord[],
   id: string,
-  usage: ModelDefaultUsage,
+  usage: Exclude<Category, 'voice' | 'music'>,
 ) {
   if (usage === 'chat') return resolveEffectiveChat(routes, id);
   if (usage === 'image') return resolveEffectiveImage(routes, id);
   return resolveEffectiveVideo(routes, id);
 }
 
-function buildAdaptationView<Route extends PlatformRoute>(
+function buildAdaptationView<Route extends CatalogAdaptation>(
   row: ProviderRow | null,
   verification: VerificationRecord | undefined,
   route: Route | undefined,
@@ -198,7 +241,16 @@ function catalogContext(state: ProviderCatalogState, videoRuntime: boolean) {
   const verifications = new Map(
     state.verifications?.map((item) => [`${item.raw_model_id}\0${item.operation}`, item]),
   );
-  return { row, models, catalog, routes, preferences, verifications, videoRuntime };
+  return {
+    row,
+    models,
+    catalog,
+    routes,
+    preferences,
+    verifications,
+    videoRuntime,
+    whitelist: Boolean(state.catalogWhitelist),
+  };
 }
 
 function* routedModelCandidates(context: CatalogContext, category?: Category) {
@@ -210,7 +262,8 @@ function* routedModelCandidates(context: CatalogContext, category?: Category) {
       ?.find(
         (route) =>
           route.enabled &&
-          isModelDefaultUsage(route.classification) &&
+          route.classification !== 'voice' &&
+          route.classification !== 'music' &&
           (!category || route.classification === category),
       );
     if (declaration) yield { platform, personal: context.models.get(id), declaration };
@@ -252,73 +305,92 @@ export function runnableImageModelCandidates(state: ProviderCatalogState, videoR
   return candidates;
 }
 
-/** The same snapshot decides the visible default and unbound chat selection. */
+/** The same projection serves the catalog, unbound chat and the TTS model list. */
 export function resolveModelDefault(
   state: ProviderCatalogState,
   usage: Category,
   videoRuntime: boolean,
 ) {
+  const row = state.id === null ? null : state;
+  const accountError = providerReadinessError(row);
   const personalDefault = state.preferences.find((item) => item.usage === usage && item.is_default);
   const platformTarget = state.platform_defaults.find((item) => item.usage === usage);
-  const target = personalDefault ?? platformTarget;
-  if (!target) {
-    const view: ModelDefaultView = {
-      usage,
-      modelRef: null,
-      source: null,
-      effective: false,
-      unavailableReason: 'MODEL_DEFAULT_NOT_SET',
-      platformModelRef: null,
-    };
-    return { view, model: undefined, route: undefined };
-  }
-  const platformModel =
-    platformTarget &&
-    state.catalog_models.find((item) => item.raw_model_id === platformTarget.raw_model_id);
-  const platformModelRef = platformModel ? modelReference(platformModel.model_key) : null;
-  const source = personalDefault ? 'user' : 'platform';
-  const id = target.raw_model_id;
-  const model =
-    id === platformTarget?.raw_model_id
-      ? platformModel
-      : state.catalog_models.find((item) => item.raw_model_id === id);
-  const supported = isModelDefaultUsage(usage);
-  const key = supported
-    ? model?.model_key
-    : state.models.find((item) => item.raw_model_id === id)?.model_key;
-  const preference =
-    personalDefault ??
-    state.preferences.find((item) => item.usage === usage && item.raw_model_id === id);
-  const route = supported ? resolveUsageRoute(state.routes, id, usage) : undefined;
-  const reason =
-    providerReadinessError(state.id === null ? null : state) ??
-    (!supported
-      ? 'MODEL_USAGE_UNSUPPORTED'
-      : !model?.user_visible
+  const qualifies = (reason: string | null) =>
+    reason === null || (usage === 'music' && reason === 'ADAPTER_PENDING');
+  const candidate = (target: ModelPreference | PlatformDefaultTarget | undefined) => {
+    if (!target) return;
+    const id = target.raw_model_id;
+    const saved = 'is_default' in target ? target : undefined;
+    const model = state.catalog_models.find((item) => item.raw_model_id === id);
+    const preference =
+      saved ?? state.preferences.find((item) => item.usage === usage && item.raw_model_id === id);
+    const personal =
+      usage === 'voice' ? state.models.find((item) => item.raw_model_id === id) : undefined;
+    const route =
+      usage === 'voice' || usage === 'music'
+        ? undefined
+        : resolveUsageRoute(state.routes, id, usage);
+    const whitelist = Boolean(state.catalogWhitelist);
+    let key = model?.model_key;
+    let reason: string | null = accountError;
+    if (usage === 'voice') {
+      const visible = model ? model.user_visible : !whitelist;
+      if (!visible) key = undefined;
+      else if (personal && (saved || personal.first_seen_at !== null)) key = personal.model_key;
+      reason ??= voiceTtsAvailability(
+        row,
+        personal,
+        model,
+        operationRoute(state.routes, id, 'audio.tts'),
+        whitelist,
+        preference?.enabled,
+      ).reason;
+    } else {
+      if (usage === 'music' && !model?.user_visible) key = undefined;
+      reason ??= !model?.user_visible
         ? 'MODEL_HIDDEN'
-        : preference?.enabled === false
-          ? 'MODEL_DISABLED'
-          : source === 'platform'
-            ? platformDefaultRouteError(route, videoRuntime)
-            : platformRouteError(route, preference, videoRuntime));
-  let modelRef = platformModelRef;
-  if (personalDefault) {
+        : usage === 'music' && model.category !== 'music'
+          ? 'MODEL_USAGE_UNSUPPORTED'
+          : preference?.enabled === false
+            ? 'MODEL_DISABLED'
+            : usage === 'music'
+              ? 'ADAPTER_PENDING'
+              : saved
+                ? platformRouteError(route, preference, videoRuntime)
+                : platformDefaultRouteError(route, videoRuntime);
+    }
     const currentRef = key ? modelReference(key) : null;
-    // A catalog row recreated under the same raw ID can have a new public reference.
-    modelRef =
-      reason === null
-        ? (currentRef ?? personalDefault.model_ref)
-        : (personalDefault.model_ref ?? currentRef);
-  }
+    // A recreated catalog row can have a new reference while the old selection is unavailable.
+    const modelRef = saved
+      ? qualifies(reason)
+        ? (currentRef ?? saved.model_ref)
+        : (saved.model_ref ?? currentRef)
+      : currentRef;
+    return {
+      model,
+      route,
+      reason,
+      modelRef,
+      source: saved ? ('user' as const) : ('platform' as const),
+    };
+  };
+  const platform = candidate(platformTarget);
+  const personal = candidate(personalDefault);
+  const personalFallback =
+    personal?.reason && !qualifies(personal.reason) && platform && qualifies(platform.reason)
+      ? { modelRef: personal.modelRef, unavailableReason: personal.reason }
+      : null;
+  const selected = personalFallback ? platform : (personal ?? platform);
   const view: ModelDefaultView = {
     usage,
-    modelRef,
-    source,
-    effective: reason === null,
-    unavailableReason: reason,
-    platformModelRef,
+    modelRef: selected?.modelRef ?? null,
+    source: selected?.source ?? null,
+    effective: selected?.reason === null,
+    unavailableReason: selected ? selected.reason : (accountError ?? 'MODEL_DEFAULT_NOT_SET'),
+    platformModelRef: platform?.modelRef ?? null,
+    personalFallback,
   };
-  return { view, model, route };
+  return { view, model: selected?.model, route: selected?.route };
 }
 
 function modelItem(
@@ -331,7 +403,7 @@ function modelItem(
   id: string,
   defaults: ModelDefaultView[],
 ) {
-  const { row, routes, preferences, verifications, videoRuntime } = context;
+  const { row, routes, preferences, verifications, videoRuntime, whitelist } = context;
   const modelRoutes = routes.get(id) ?? [];
   const chat = resolveEffectiveChat(modelRoutes, id);
   const {
@@ -343,10 +415,24 @@ function modelItem(
   const pref = preferences.get(id) ?? [];
   const chatPreference = pref.find((item) => item.usage === 'chat');
   const videoPreference = pref.find((item) => item.usage === 'video');
+  const voiceEnabled = pref.find((item) => item.usage === 'voice')?.enabled ?? true;
+  const musicEnabled = pref.find((item) => item.usage === 'music')?.enabled ?? true;
   const providerError = providerReadinessError(row);
   const chatReason = providerError ?? platformRouteError(chat, chatPreference, videoRuntime);
   const imageReason = providerError ?? imageRouteReason;
   const videoReason = providerError ?? platformRouteError(video, videoPreference, videoRuntime);
+  const voice =
+    classification === 'voice'
+      ? voiceTtsAvailability(
+          row,
+          personal,
+          platform,
+          operationRoute(modelRoutes, id, 'audio.tts'),
+          whitelist,
+          voiceEnabled,
+        )
+      : undefined;
+  const musicReason = providerError ?? (musicEnabled ? 'ADAPTER_PENDING' : 'MODEL_DISABLED');
   const modelRef = modelReference(key);
   const displayLabel = platform?.display_label ?? null;
   const supplierMetadata =
@@ -404,6 +490,26 @@ function modelItem(
       runnable: videoReason === null,
       unavailableReason: videoReason,
     },
+    ...(voice && {
+      voice: {
+        adaptation: buildAdaptationView(
+          row,
+          verifications.get(`${id}\0audio.tts`),
+          voice.adaptation,
+        ),
+        enabled: voiceEnabled,
+        runnable: voice.reason === null,
+        unavailableReason: voice.reason,
+      },
+    }),
+    ...(classification === 'music' && {
+      music: {
+        enabled: musicEnabled,
+        selectable: musicReason === 'ADAPTER_PENDING',
+        runnable: false as const,
+        unavailableReason: musicReason,
+      },
+    }),
     preferences: pref.map((item) => ({
       usage: item.usage,
       enabled: item.enabled,
@@ -462,13 +568,16 @@ export function catalogView(
   whitelist = false,
   videoRuntime = false,
 ) {
-  const context = catalogContext(state, videoRuntime);
-  const defaults = categories.map((usage) => resolveModelDefault(state, usage, videoRuntime).view);
+  const snapshot = { ...state, catalogWhitelist: whitelist };
+  const context = catalogContext(snapshot, videoRuntime);
+  const defaults = categories.map(
+    (usage) => resolveModelDefault(snapshot, usage, videoRuntime).view,
+  );
   const items = new Map<string, ReturnType<typeof modelItem>>();
   for (const { platform, personal, declaration } of routedModelCandidates(context, category)) {
     const id = platform.raw_model_id;
     items.set(
-      id,
+      platform.model_key,
       modelItem(
         context,
         platform,
@@ -481,24 +590,17 @@ export function catalogView(
       ),
     );
   }
-  if (!category || !isModelDefaultUsage(category)) {
+  if (!category || category === 'voice') {
     for (const model of state.models) {
       const id = model.raw_model_id;
-      if (id === null || items.has(id)) continue;
+      if (id === null) continue;
       const platform = context.catalog.get(id);
-      if (platform ? !platform.user_visible : whitelist) continue;
-      const declaration = context.routes
-        .get(id)
-        ?.find((route) => !isModelDefaultUsage(route.classification));
+      if (platform ? !platform.user_visible : context.whitelist) continue;
+      const declaration = context.routes.get(id)?.find((route) => route.classification === 'voice');
       const classification = declaration?.classification ?? platform?.category;
-      if (
-        !classification ||
-        isModelDefaultUsage(classification) ||
-        (category && category !== classification)
-      )
-        continue;
+      if (classification !== 'voice') continue;
       items.set(
-        id,
+        model.model_key,
         modelItem(
           context,
           platform,
@@ -506,6 +608,25 @@ export function catalogView(
           declaration,
           classification,
           model.model_key,
+          id,
+          defaults,
+        ),
+      );
+    }
+  }
+  if (!category || category === 'music') {
+    for (const platform of context.catalog.values()) {
+      if (!platform.user_visible || platform.category !== 'music') continue;
+      const id = platform.raw_model_id;
+      items.set(
+        platform.model_key,
+        modelItem(
+          context,
+          platform,
+          context.models.get(id),
+          undefined,
+          'music',
+          platform.model_key,
           id,
           defaults,
         ),

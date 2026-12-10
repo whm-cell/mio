@@ -220,7 +220,7 @@
 
 成功：200 `{imported,updated,skipped}`，其中 `updated=0`。已存在的 ID 计入 skipped 并保留平台配置。
 
-错误：400 `ADMIN_INPUT_INVALID`；新模型请求上架且没有启用路由时返回 409 `MODEL_ROUTE_REQUIRED`。
+错误：400 `ADMIN_INPUT_INVALID`。新模型请求上架且没有启用路由时，归类为 `music` 的型号可作为音乐预设上架，其他型号返回 409 `MODEL_ROUTE_REQUIRED`。分类按实际导入值确定，省略时使用推断结果。
 
 副作用：新项以 `origin_source='onelink-import'` 写入平台目录，默认 `user_visible=false`。同时移除同 ID 的忽略标记并登记审计。
 
@@ -250,7 +250,7 @@
 
 输入：仅 `{usage,rawModelId}`。用途为 `chat`、`image`、`video`、`voice` 或 `music`。字符串为精确的目录型号，null 清除该用途。
 
-成功：200 `{platformDefaults}`，与模型通览的五项结构相同。chat、image、video、voice 要求型号上架及用途路由可运行，voice 对应 `audio.tts`。chat 路由须显式声明 `contextWindow` 和 `maxOutputTokens`，两项均为正安全整数，最大输出须在窗口内。music 要求型号的目录分类为 `music`，允许保持隐藏且无路由。两个新增用途供后台查看和维护。
+成功：200 `{platformDefaults}`，与模型通览的五项结构相同。chat、image、video、voice 要求型号上架及用途路由可运行，voice 对应 `audio.tts`。chat 路由须显式声明 `contextWindow` 和 `maxOutputTokens`，两项均为正安全整数，最大输出须在窗口内。music 要求型号的目录分类为 `music`，允许保持隐藏且无路由。可见音乐默认作为预设出现在用户目录，执行仍为待适配。
 
 错误：输入非法返回 400 `ADMIN_INPUT_INVALID`；型号不存在返回 404 `MODEL_NOT_FOUND`；需要上架的型号未上架返回 409 `MODEL_HIDDEN`；路由缺失、适配未就绪或不受运行支持返回 409 `ADAPTER_PENDING`；路由停用返回 409 `MODEL_ROUTE_DISABLED`；chat 路由先核对 `contextWindow`，缺失或不合规返回 409 `MODEL_CONTEXT_WINDOW_REQUIRED`，通过后缺显式 `maxOutputTokens` 返回 409 `MODEL_MAX_OUTPUT_TOKENS_REQUIRED`；music 选择其他分类或未分类型号返回 409 `MODEL_USAGE_UNSUPPORTED`。其余见共同约定。
 
@@ -264,7 +264,7 @@
 
 成功：201 `{model}`。
 
-错误：ID 已存在返回 409 `MODEL_ALREADY_EXISTS`，请求上架但无启用路由返回 409 `MODEL_ROUTE_REQUIRED`，输入非法返回 400 `ADMIN_INPUT_INVALID`。
+错误：ID 已存在返回 409 `MODEL_ALREADY_EXISTS`，输入非法返回 400 `ADMIN_INPUT_INVALID`。请求上架但无启用路由时，归类为 `music` 的型号可作为音乐预设上架，其他型号返回 409 `MODEL_ROUTE_REQUIRED`。
 
 副作用：在平台模型主表新建模型，`origin_source='admin-manual'`，省略可见性时默认下架。同事务写入审计。
 
@@ -276,7 +276,7 @@
 
 成功：200 `{model}`。
 
-错误：目标不存在返回 404 `MODEL_NOT_FOUND`，请求上架但无启用路由返回 409 `MODEL_ROUTE_REQUIRED`。隐藏需要上架的平台默认型号，或修改已设为音乐默认的型号的 `music` 分类，返回 409 `PLATFORM_DEFAULT_IN_USE`。输入非法返回 400 `ADMIN_INPUT_INVALID`。
+错误：目标不存在返回 404 `MODEL_NOT_FOUND`。请求上架时，修改后的分类为 `music` 可作为音乐预设直接上架，其他分类要求有启用路由。保持可见并从 `music` 改为其他分类时也要求有启用路由。未满足路由要求返回 409 `MODEL_ROUTE_REQUIRED`。隐藏需要上架的平台默认型号，或修改已设为音乐默认的型号的 `music` 分类，返回 409 `PLATFORM_DEFAULT_IN_USE`。输入非法返回 400 `ADMIN_INPUT_INVALID`。
 
 副作用：在目录行锁内校验上架资格，更新平台模型和可见状态，登记变更前后快照。
 

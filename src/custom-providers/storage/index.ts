@@ -146,10 +146,11 @@ export class CustomProviderStore {
     return this.mutate(async (client, policy) => {
       const current = await this.lockProvider(client, ownerId, id);
       requireRevision(current, expected);
-      const { baseUrl } = requireCustomProviderTarget(
-        patch.baseUrl ?? current.base_url,
-        policy.allowLoopback,
-      );
+      const baseUrl =
+        patch.baseUrl !== undefined || patch.enabled === true
+          ? requireCustomProviderTarget(patch.baseUrl ?? current.base_url, policy.allowLoopback)
+              .baseUrl
+          : current.base_url;
       const auth = patch.authMode ?? current.auth_mode;
       const protocol = patch.defaultProtocol ?? current.default_protocol;
       const clearTest =

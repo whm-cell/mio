@@ -40,7 +40,7 @@ OneLink 表使用 `mio_provider_` 前缀。`configs` 保存账号归属、凭据
 
 自定义卡的 Base URL 接受公网 HTTP/HTTPS，须包含所需版本前缀，保存时移除末尾斜杠。回环开关仅开放 Mio 插件进程所在网络环境的 `localhost`、`127.0.0.0/8`、`::1` 及映射到 `127.0.0.0/8` 的 IPv6 地址。私网、链路本地及云元数据地址始终禁止。文本请求和模型测活使用筛选后的地址建立连接，并禁用重定向。公网域名只能连接公网地址。
 
-创建和修改卡片在同一事务锁读策略并校验最终地址。关闭回环开关后，回环卡的新测活和新文本准入立即返回 `403 CUSTOM_PROVIDER_LOOPBACK_DISABLED`。文本发出前根据当前策略和本次冻结的地址再次检查。因回环权限撤销在派发前被拒时，对话回执的 `status` 和漫剧任务的 `state` 均为 `failed`，分别在 `error` 和 `errorCode` 返回 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。已经通过发送门禁的在途请求可完成。用户仍可查看、删除回环卡或将地址改为公网地址。
+创建和修改卡片均在事务内锁读策略，创建卡片、提交 `baseUrl` 或提交 `enabled: true` 时校验最终地址。关闭回环开关后，回环卡的新测活和新文本准入立即返回 `403 CUSTOM_PROVIDER_LOOPBACK_DISABLED`。文本发出前根据当前策略和本次冻结的地址再次检查。因回环权限撤销在派发前被拒时，对话回执的 `status` 和漫剧任务的 `state` 均为 `failed`，分别在 `error` 和 `errorCode` 返回 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。已经通过发送门禁的在途请求可完成。用户仍可查看、删除回环卡或将地址改为公网地址。
 
 对话路由由卡内模型声明选择 Chat Completions、Messages 或 Responses。通用对话、视觉对话、漫剧和画布文本沿同一模型引用选取通道。漫剧冻结该卡的密文和协议快照。新建对话模型时，默认上下文窗口为 128000 tokens，最大输出为 8192 tokens。
 

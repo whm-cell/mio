@@ -118,7 +118,7 @@ it('applies an independent idempotent migration, leaves hot policy off without a
   }
 });
 
-it('admits only the final address under the policy row lock and rechecks new credential snapshots', async () => {
+it('checks enables under the policy row lock and allows editing cards after loopback is disabled', async () => {
   const f = await fixture();
   const owner = 'address-owner';
   let store: Awaited<ReturnType<typeof createCustomProviderStore>> | undefined;
@@ -156,8 +156,8 @@ it('admits only the final address under the policy row lock and rechecks new cre
       const {
         rows: [backend],
       } = await admin.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
-      const rename = store
-        .patchProvider(owner, card.id, card.revision, { displayName: 'Renamed' })
+      const enable = store
+        .patchProvider(owner, card.id, card.revision, { enabled: true })
         .catch((error: unknown) => error);
       await vi.waitFor(async () => {
         const { rows } = await f.pool.query<{ waiting: boolean }>(
@@ -168,7 +168,7 @@ it('admits only the final address under the policy row lock and rechecks new cre
       });
       await admin.query('COMMIT');
       committed = true;
-      expect(await rename).toMatchObject(blocked);
+      expect(await enable).toMatchObject(blocked);
     } finally {
       if (!committed) await admin.query('ROLLBACK');
       admin.release();
@@ -178,10 +178,46 @@ it('admits only the final address under the policy row lock and rechecks new cre
     expect(store.openAccountSnapshot(owner, admitted)).toBe(input.apiKey);
     const [preserved] = await store.listProviders(owner);
     expect(preserved).toMatchObject({ id: card.id, displayName: input.displayName, revision: 1 });
-    const moved = await store.patchProvider(owner, card.id, card.revision, {
-      baseUrl: 'http://relay.example.com:8080/v2/',
+
+    const reordered = await store.patchProvider(owner, card.id, card.revision, {
+      sortOrder: -1,
+      defaultImageWatermark: true,
+      defaultVideoWatermark: true,
     });
-    expect(moved).toMatchObject({ baseUrl: 'http://relay.example.com:8080/v2', revision: 2 });
+    expect(reordered).toMatchObject({
+      baseUrl: card.baseUrl,
+      sortOrder: -1,
+      enabled: true,
+      defaultImageWatermark: true,
+      defaultVideoWatermark: true,
+      revision: 2,
+    });
+    const disabled = await store.patchProvider(owner, card.id, reordered.revision, {
+      displayName: 'Renamed',
+      enabled: false,
+    });
+    expect(disabled).toMatchObject({
+      displayName: 'Renamed',
+      baseUrl: card.baseUrl,
+      enabled: false,
+      revision: 3,
+    });
+    await expect(
+      store.patchProvider(owner, card.id, disabled.revision, { enabled: true }),
+    ).rejects.toMatchObject(blocked);
+    await expect(
+      store.patchProvider(owner, card.id, disabled.revision, { baseUrl: card.baseUrl }),
+    ).rejects.toMatchObject(blocked);
+
+    const moved = await store.patchProvider(owner, card.id, disabled.revision, {
+      baseUrl: 'http://relay.example.com:8080/v2/',
+      enabled: true,
+    });
+    expect(moved).toMatchObject({
+      baseUrl: 'http://relay.example.com:8080/v2',
+      enabled: true,
+      revision: 4,
+    });
     expect(await store.snapshotAccount(owner, card.id)).toEqual(admitted);
   } finally {
     await store?.close();

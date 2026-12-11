@@ -219,7 +219,7 @@ it('tests an explicitly allowed loopback relay and lets an admitted test finish 
       'CUSTOM_PROVIDER_LOOPBACK_DISABLED',
     );
     await expectError(
-      await f.request(address, 'PATCH', { expectedRevision: 1, displayName: 'Local relay' }),
+      await f.request(address, 'PATCH', { expectedRevision: 1, baseUrl }),
       403,
       'CUSTOM_PROVIDER_LOOPBACK_DISABLED',
     );

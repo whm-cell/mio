@@ -66,29 +66,14 @@ function publicDomain(hostname: string, allowSingleRootLabel = false): boolean {
   );
 }
 
-function parsePublicHttpsDestination(value: string): URL | null {
+/** Validate a saved HTTPS URL without resolving DNS or dereferencing it. */
+export function parsePublicHttpsUrl(value: string): URL | null {
+  if (value.length > urlLimit) return null;
   const url = parseHttpUrl(value);
   if (url?.protocol !== 'https:') return null;
   const hostname = addressHostname(url);
   const allowed = isIP(hostname) ? publicAddress(hostname) : publicDomain(hostname, true);
   return allowed ? url : null;
-}
-
-/** Validate a saved HTTPS URL without resolving DNS or dereferencing it. */
-export function parsePublicHttpsUrl(value: string): URL | null {
-  return value.length <= urlLimit ? parsePublicHttpsDestination(value) : null;
-}
-
-function normalizeBaseUrl(url: URL): string | null {
-  const baseUrl = url.href.replace(/\/+$/, '');
-  return baseUrl.length <= urlLimit ? baseUrl : null;
-}
-
-/** Normalize a public HTTPS base, retaining its entire path prefix. */
-export function parsePublicHttpsBaseUrl(value: string): string | null {
-  if (queryOrFragment.test(value)) return null;
-  const url = parsePublicHttpsUrl(value);
-  return url ? normalizeBaseUrl(url) : null;
 }
 
 function loopbackAddress(value: string): boolean {
@@ -113,8 +98,8 @@ export function parseCustomProviderBaseUrl(
 ): { kind: 'invalid' } | { kind: 'public' | 'loopback'; baseUrl: string } {
   const destination = value.length <= urlLimit && parseCustomProviderDestination(value);
   if (!destination) return { kind: 'invalid' };
-  const baseUrl = normalizeBaseUrl(destination.url);
-  return baseUrl ? { kind: destination.kind, baseUrl } : { kind: 'invalid' };
+  const baseUrl = destination.url.href.replace(/\/+$/, '');
+  return baseUrl.length <= urlLimit ? { kind: destination.kind, baseUrl } : { kind: 'invalid' };
 }
 
 type PublicHttpsDependencies = {
@@ -174,11 +159,6 @@ function publicFetch(
 ) {
   return transport(url, { method: 'GET', redirect: 'error', signal, dispatcher });
 }
-
-type PublicHttpsFetchDependencies = PublicHttpsDependencies & {
-  timeoutMs?: number;
-  maxResponseBytes?: number;
-};
 
 function boundedResponse(
   response: Awaited<ReturnType<typeof undiciFetch>>,
@@ -241,16 +221,23 @@ function boundedResponse(
   return new Response(stream, { status: response.status, headers });
 }
 
-function createBoundedFetch(
-  resolveDestination: (request: Request, input: Parameters<typeof fetch>[0]) => URL | null,
-  lookup: LookupFunction,
-  {
-    createAgent,
-    fetch: transport = undiciFetch,
-    timeoutMs = 120_000,
-    maxResponseBytes = 16 * 1024 * 1024,
-  }: PublicHttpsFetchDependencies,
-): typeof fetch {
+/** The caller must authorize loopback before constructing a custom provider transport. */
+export function createCustomProviderFetch({
+  allowLoopback,
+  resolveAll,
+  createAgent,
+  fetch: transport = undiciFetch,
+  timeoutMs = 120_000,
+  maxResponseBytes = 16 * 1024 * 1024,
+}: PublicHttpsDependencies & {
+  allowLoopback: boolean;
+  timeoutMs?: number;
+  maxResponseBytes?: number;
+}): typeof fetch {
+  const lookup = vettedLookup(
+    resolveAll,
+    (ip) => publicAddress(ip) || (allowLoopback && loopbackAddress(ip)),
+  );
   return async (input, init) => {
     let request: Request;
     try {
@@ -258,8 +245,11 @@ function createBoundedFetch(
     } catch {
       throw new Error('PUBLIC_HTTPS_REQUEST_FAILED');
     }
-    const url = resolveDestination(request, input);
-    if (!url) throw new Error('PUBLIC_HTTPS_REQUEST_FAILED');
+    const destination = parseCustomProviderDestination(
+      typeof input === 'string' ? input : request.url,
+    );
+    if (!destination || (destination.kind === 'loopback' && !allowLoopback))
+      throw new Error('PUBLIC_HTTPS_REQUEST_FAILED');
 
     const timeout = AbortSignal.timeout(timeoutMs);
     const signal = AbortSignal.any([request.signal, timeout]);
@@ -275,7 +265,7 @@ function createBoundedFetch(
     const dispatcher = createAgent?.(lookup) ?? new Agent({ connect: { lookup } });
     try {
       const body = typeof init?.body === 'string' ? init.body : request.body;
-      const response = await transport(url, {
+      const response = await transport(destination.url, {
         method: request.method,
         headers: [...request.headers],
         ...(body === null ? {} : { body, duplex: 'half' }),
@@ -290,40 +280,6 @@ function createBoundedFetch(
       throw requestError();
     }
   };
-}
-
-/** A public HTTPS request with a vetted connection, deadline and streaming byte limit. */
-export function createPublicHttpsFetch(
-  dependencies: PublicHttpsFetchDependencies = {},
-): typeof fetch {
-  return createBoundedFetch(
-    ({ url }) => (queryOrFragment.test(url) ? null : parsePublicHttpsDestination(url)),
-    vettedLookup(dependencies.resolveAll),
-    dependencies,
-  );
-}
-
-export const publicHttpsFetch = createPublicHttpsFetch();
-
-/** The caller must authorize loopback before constructing a custom provider transport. */
-export function createCustomProviderFetch({
-  allowLoopback,
-  ...dependencies
-}: PublicHttpsFetchDependencies & { allowLoopback: boolean }): typeof fetch {
-  return createBoundedFetch(
-    (request, input) => {
-      const destination = parseCustomProviderDestination(
-        typeof input === 'string' ? input : request.url,
-      );
-      if (!destination || (destination.kind === 'loopback' && !allowLoopback)) return null;
-      return destination.url;
-    },
-    vettedLookup(
-      dependencies.resolveAll,
-      (ip) => publicAddress(ip) || (allowLoopback && loopbackAddress(ip)),
-    ),
-    dependencies,
-  );
 }
 
 /** Reuse vetted connections until the image service has drained its downloads. */

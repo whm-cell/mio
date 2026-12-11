@@ -37,6 +37,7 @@ import { authDatabase } from '../support/auth-database.ts';
 import { createProviderService } from '../../src/providers/service.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
+import { customProviderSchemaSQL } from '../../src/custom-providers/storage/schema.ts';
 import { ONELINK_ORIGIN } from '../../src/integrations/onelink/models.ts';
 import { protocolResponse } from '../onelink/fixture.ts';
 import { makeChatRouteFixture } from '../providers/fixtures/onelink-routes-fixture.ts';
@@ -637,6 +638,7 @@ it('runs real audio tools and public TTS through the full plugin, then isolates 
         assetSchemaSQL,
         computeSchemaSQL,
         providerSchemaSQL,
+        customProviderSchemaSQL,
         conversationSchemaSQL,
       ])
         await pool.query(sql);

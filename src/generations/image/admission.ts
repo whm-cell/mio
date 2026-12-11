@@ -394,7 +394,7 @@ async function inputAsset(
 export function createGenerationAdmission(
   store: GenerationStore,
   head: AssetObjectStore['head'],
-  provider: () => ProviderService | undefined,
+  provider: () => Pick<ProviderService, 'snapshotImage' | 'snapshotSceneImage'> | undefined,
   hasInjectedAsyncTransport = false,
 ) {
   return async (

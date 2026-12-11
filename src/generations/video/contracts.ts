@@ -1,4 +1,5 @@
 import { sha256Utf8 } from '@mio/foundation/hash';
+import { isValidModelRef } from '../../providers/model-ref.ts';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { GenerationError } from '../errors.ts';
@@ -459,7 +460,7 @@ export function decodeVideoCreateRequest(
 export function isVideoModelRef(ref: string) {
   return (
     ref.length <= 300 &&
-    (/^onelink:model:[a-z0-9-]{1,256}$/.test(ref) ||
+    (isValidModelRef(ref) ||
       (ref.startsWith('onelink:video:') &&
         ref.length > 'onelink:video:'.length &&
         ref.isWellFormed() &&

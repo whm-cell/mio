@@ -358,11 +358,19 @@ export function createProviderService(
       assertOpen();
       return decryptMaterialAuth(envelope, ownerId, sessionId, config);
     },
-    async snapshotAccount(ownerId: string): Promise<AccountCredentialSnapshot> {
+    async snapshotAccount(
+      ownerId: string,
+      providerConfigId?: string,
+    ): Promise<AccountCredentialSnapshot> {
       assertOpen();
       const row = await store.current(ownerId);
       assertOpen();
-      if (!row || !row.enabled || row.credential_auth_state === 'rejected')
+      if (
+        !row ||
+        (providerConfigId !== undefined && row.id !== providerConfigId) ||
+        !row.enabled ||
+        row.credential_auth_state === 'rejected'
+      )
         throw new ProviderError(HTTP_STATUS.CONFLICT, 'PROVIDER_UNAVAILABLE');
       return serializeCredentialSnapshot(row);
     },

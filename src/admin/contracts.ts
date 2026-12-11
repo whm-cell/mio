@@ -321,6 +321,14 @@ export type SiteDisplayUpdate = Pick<SiteDisplaySettings, 'banner' | 'communityQ
   readonly expectedRevision: number;
 };
 
+export interface AdminCustomProviderPolicy {
+  readonly enabled: boolean;
+  readonly allowLoopback: boolean;
+  readonly revision: number;
+  readonly updatedBy: string | null;
+  readonly updatedAt: string | null;
+}
+
 export interface AdminStoredAuthSettings {
   readonly auth: AuthRuntimePolicy;
   readonly revision: number;

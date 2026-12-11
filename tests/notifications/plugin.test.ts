@@ -10,6 +10,7 @@ import * as Mio from '../../src/plugin.ts';
 import * as Notifications from '../../src/notifications/store.ts';
 import { notificationSchemaSQL } from '../../src/notifications/schema.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
+import { customProviderSchemaSQL } from '../../src/custom-providers/storage/schema.ts';
 import { adminSchemaSQL } from '../../src/admin/schema.ts';
 import { AdminStore } from '../../src/admin/store.ts';
 import { hashAdminPassword } from '../../src/auth/admin-password.ts';
@@ -63,6 +64,7 @@ async function setup() {
 it('mounts user/admin routes without granting service tokens and removes routes and its pool on unload', async () => {
   await pool.query(notificationSchemaSQL);
   await pool.query(providerSchemaSQL);
+  await pool.query(customProviderSchemaSQL);
   await pool.query(adminSchemaSQL);
   const { ctx, origin } = await setup();
   const acquired = vi.spyOn(Notifications, 'createNotificationStore');

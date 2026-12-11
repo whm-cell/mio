@@ -28,7 +28,11 @@ export interface Principal {
 export type RequestStatus =
   'accepted' | 'input-persisted' | 'completed' | 'cancelled' | 'failed' | 'unknown';
 export type TerminalRequestStatus = Exclude<RequestStatus, 'accepted' | 'input-persisted'>;
-export type ModelFailure = ProviderModelFailure | 'TURN_STEP_BUDGET_EXCEEDED';
+export type ModelFailure =
+  | ProviderModelFailure
+  | 'TURN_STEP_BUDGET_EXCEEDED'
+  | 'CUSTOM_PROVIDER_DISABLED'
+  | 'CUSTOM_PROVIDER_LOOPBACK_DISABLED';
 export type ConversationRunResult =
   | TerminalRequestStatus
   | typeof outputTruncation.reason
@@ -96,6 +100,7 @@ export interface ConversationRun {
   readonly requestId: string;
   readonly snapshot: ChatRuntimeSnapshot;
   readonly reasoningEffort?: ChatReasoningEffort;
+  beforeModelDispatch?(): Promise<void>;
   offloadableImages?(): number;
   assertStorageWriter?(): Promise<void>;
   readonly assetProtection?: {

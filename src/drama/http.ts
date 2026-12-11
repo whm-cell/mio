@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { isValidModelRef } from '../providers/model-ref.ts';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { AssetPrincipal } from '../assets/contracts.ts';
 import {
@@ -1210,7 +1211,7 @@ function shotVideoInput(body: Record<string, unknown>, batch: boolean): ShotVide
   const onlyWithoutFinalVideo = body.onlyWithoutFinalVideo;
   if (onlyWithoutFinalVideo !== undefined && typeof onlyWithoutFinalVideo !== 'boolean') invalid();
   const modelRef = text(body.modelRef, 300, true);
-  if (!modelRef.startsWith('onelink:model:')) invalid();
+  if (!isValidModelRef(modelRef)) invalid();
   return {
     ...revisionInput(body),
     modelRef,

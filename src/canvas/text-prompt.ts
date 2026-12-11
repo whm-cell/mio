@@ -41,6 +41,7 @@ export function textBindingFingerprint(snapshot: ChatRuntimeSnapshot): string {
       snapshot.vendor,
       snapshot.cacheRetention,
       snapshot.streamIdleTimeoutMs,
+      ...(snapshot.endpoint ? [snapshot.endpoint.baseUrl, snapshot.endpoint.authMode] : []),
     ]),
   );
 }

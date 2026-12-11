@@ -67,6 +67,15 @@ import type { PromptRuntime } from './prompts/runner.ts';
 import { callPromptModel } from './dsh/prompt-caller.ts';
 import type { ProviderService } from './providers/service.ts';
 import { createProviderHandler } from './providers/http.ts';
+import { createProviderBridge } from './custom-providers/bridge/index.ts';
+import type { ProviderBridge } from './custom-providers/bridge/index.ts';
+import { createCustomProviderHandler } from './custom-providers/http.ts';
+import { createCustomProviderStore } from './custom-providers/storage/index.ts';
+import type { CustomProviderStore } from './custom-providers/storage/index.ts';
+import {
+  readCustomProviderPolicy,
+  writeCustomProviderPolicy,
+} from './custom-providers/storage/policy.ts';
 import { readAssetConfig, readMediaGcConfig } from './assets/config.ts';
 import { createAssetStore } from './assets/store.ts';
 import type { AssetStore } from './assets/store.ts';
@@ -355,7 +364,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     let materials: MaterialService | undefined;
     let assets: ReturnType<typeof createAssetService> | undefined;
     let assetLibrary: ReturnType<typeof createAssetLibraryService> | undefined;
-    let providers: ProviderService | undefined;
+    let onelinkProviders: ProviderService | undefined;
+    let providers: ProviderBridge | undefined;
     let canvasStore: Awaited<ReturnType<typeof openCanvasStore>>;
     let canvasDerivatives: ReturnType<typeof startCanvasDerivatives> | undefined;
     let canvasExecutions: ReturnType<typeof startCanvasExecutions> | undefined;
@@ -684,6 +694,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     if (providerConfig) {
       const store = await createProviderStore(providerConfig, wakeCanvasMedia);
       let ownedProviders: ProviderService | undefined;
+      let customProviders: CustomProviderStore | undefined;
       let providerClosing: Promise<void> | undefined;
       // Both normal teardown and startup failure join the same drain before touching the pool.
       const closeProviders = () =>
@@ -692,20 +703,30 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           closeAudioAssetDelivery,
           () => canvasTextExecutions?.close(),
           () => prompts?.close(),
+          () => customProviders?.close(),
           () => (ownedProviders ? ownedProviders.close() : store.close()),
         ));
       try {
-        const acquired =
-          (providers =
+        const videoRuntime = Boolean(
+          generationConfig?.videoEnabled && assetConfig && computeConfig,
+        );
+        const onelink =
+          (onelinkProviders =
           ownedProviders =
-            createProviderService(
-              store,
-              providerConfig,
-              undefined,
-              Boolean(generationConfig?.videoEnabled && assetConfig && computeConfig),
-            ));
+            createProviderService(store, providerConfig, undefined, videoRuntime));
+        const custom = (customProviders = await createCustomProviderStore(providerConfig));
+        const acquired = (providers = createProviderBridge(
+          onelink,
+          store,
+          custom,
+          Boolean(providerConfig.catalogWhitelist),
+          videoRuntime,
+        ));
         prompts = createPromptRuntime({
-          callModel: callPromptModel,
+          async callModel(request) {
+            await acquired.assertNewDispatch(request.snapshot);
+            return callPromptModel(request);
+          },
           recordVerification: (ownerId, snapshot, evidence) =>
             acquired.recordVerification({ userId: ownerId }, snapshot, evidence),
         });
@@ -715,8 +736,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         }
         if (computeConfig && assetResources) {
           audio = createAudioJobService(
-            acquired.audioStore,
-            acquired,
+            onelink.audioStore,
+            onelink,
             assetResources.objects,
             createAudioMediaClient(computeConfig),
             assetResources.store,
@@ -725,7 +746,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         if (assetResources) {
           const mediaAssets = assetResources.store;
           audioAssetDelivery = startAudioAssetDelivery(
-            acquired.audioStore.assetOutbox,
+            onelink.audioStore.assetOutbox,
             (eventId, event) => mediaAssets.applyAudioAssetEvent(eventId, event),
           );
         }
@@ -763,11 +784,26 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             handler: createProviderHandler(acquired, auth.identity, authConfig.origins),
           }),
         );
+        const customHandler = createCustomProviderHandler(
+          custom,
+          auth.identity,
+          authConfig.origins,
+          acquired,
+        );
+        for (const path of ['/api/v1/providers', '/api/v1/providers/models'])
+          ctx.effect(() => ctx.webServer.register({ kind: 'exact', path, handler: customHandler }));
+        ctx.effect(() =>
+          ctx.webServer.register({
+            kind: 'prefix',
+            path: '/api/v1/providers/custom',
+            handler: customHandler,
+          }),
+        );
         ctx.effect(() =>
           ctx.webServer.register({
             kind: 'prefix',
             path: '/api/v1/audio',
-            handler: createAudioHandler(acquired, auth.identity, authConfig.origins, ownedAudio),
+            handler: createAudioHandler(onelink, auth.identity, authConfig.origins, ownedAudio),
           }),
         );
       } catch (error) {
@@ -784,7 +820,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         throw error;
       }
     }
-    if (adminConfig && providers && providerConfig) {
+    if (adminConfig && onelinkProviders && providerConfig) {
       const store = await createAdminStore(adminConfig, oneLinkSsoConfig?.environment);
       let ownedAdmin: AdminService | undefined;
       try {
@@ -793,7 +829,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           ownedAdmin =
             createAdminService(
               store,
-              providers,
+              onelinkProviders,
               providerConfig,
               undefined,
               {
@@ -808,6 +844,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
                 ...(oneLinkSsoConfig ? { config: oneLinkSsoConfig } : {}),
                 authBaseURL: authConfig.baseURL,
               },
+              { read: readCustomProviderPolicy, write: writeCustomProviderPolicy },
             ));
         ctx.effect(
           () => () =>
@@ -874,7 +911,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         throw error;
       }
     }
-    if (materialConfig && providers) {
+    if (materialConfig && onelinkProviders) {
       const store = await createMaterialStore(
         materialConfig.databaseURL,
         Boolean(materialAuthConfig),
@@ -885,13 +922,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         if (materialAuthConfig)
           authentication = createMaterialAuthService(
             store.authentication,
-            providers,
+            onelinkProviders,
             createMaterialAuthUpstream(),
             materialAuthConfig.publicOrigin,
           );
         materials = acquired = createMaterialService(
           store,
-          providers,
+          onelinkProviders,
           createMaterialUpstream(),
           assets,
           () => authentication?.close() ?? Promise.resolve(),
@@ -962,6 +999,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               store,
               assetResources.objects,
               generationConfig,
+              () => onelinkProviders,
+              undefined,
               () => providers,
             ));
         if (canvasStore) canvasExecutions = startCanvasExecutions(canvasStore, acquired);
@@ -1069,7 +1108,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     // Publish a single creation feed only when all three production paths and retention policy exist.
     if (
       admin &&
-      providers &&
+      onelinkProviders &&
       audio &&
       assetConfig &&
       generationConfig?.videoEnabled &&
@@ -1082,7 +1121,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       creationLogs = store;
       try {
         creationDelivery = startAudioCreationDelivery(
-          providers.audioStore.creationOutbox,
+          onelinkProviders.audioStore.creationOutbox,
           store.receiveAudio,
         );
         ctx.effect(() => closeCreationLogs);
@@ -1260,9 +1299,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       const store = await createDramaStore(
         assetConfig.databaseURL,
         async (ownerId, voiceRef) => {
-          if (!providers)
+          if (!onelinkProviders)
             throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VOICE_UNAVAILABLE');
-          const voice = await providers.voices.get(ownerId, voiceRef);
+          const voice = await onelinkProviders.voices.get(ownerId, voiceRef);
           if (!voice.available || !voice.generationAvailable)
             throw new DramaError(HTTP_STATUS.CONFLICT, 'VOICE_UNAVAILABLE');
         },
@@ -1286,7 +1325,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           images: () => generations,
           ...(admin ? { subjectImageConcurrency: admin.getSubjectImageConcurrency } : {}),
           audio: () => audio,
-          voiceReferenceAssets: () => providers?.audioStore.voiceReferenceAssets,
+          voiceReferenceAssets: () => onelinkProviders?.audioStore.voiceReferenceAssets,
           videos: () =>
             videoGenerations && providers && generationConfig?.videoEnabled && computeConfig
               ? videoGenerations
@@ -1338,7 +1377,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
                 ...createCosStorage(mediaGcConfig),
                 hasPendingWrites: (key: string) => primary.hasPendingWrites?.(key) ?? false,
               };
-        const providerAudio = providers?.audioStore;
+        const providerAudio = onelinkProviders?.audioStore;
         const gcSources: StorageHolderSource[] = providerAudio
           ? [
               ...sources,
@@ -1366,6 +1405,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         ? {
             providers: {
               databaseURL: providerConfig.databaseURL,
+              customProviders: true,
               drain: (owner: string) => audio?.drainAccount(owner) ?? Promise.resolve(),
             },
           }

@@ -390,7 +390,7 @@ export function resolveModelDefault(
     platformModelRef: platform?.modelRef ?? null,
     personalFallback,
   };
-  return { view, model: selected?.model, route: selected?.route };
+  return { view, model: selected?.model, route: selected?.route, personal, platform };
 }
 
 function modelItem(

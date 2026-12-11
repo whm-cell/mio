@@ -29,6 +29,7 @@ export async function createGenerationService(
   config: GenerationConfig,
   provider: () => ProviderService | undefined,
   transports: GenerationTransports = {},
+  admissionProvider: Parameters<typeof createGenerationAdmission>[2] = provider,
 ) {
   if (!objects.putImage) throw new Error('GENERATION_CONFIG: image object writes required');
   const files = new GenerationFiles(config.dataDirectory);
@@ -67,7 +68,12 @@ export async function createGenerationService(
     return waitForObjectHead(() => objects.head(key, bounded), bounded);
   };
   const hasInjectedAsyncTransport = transports.asyncTransport !== undefined;
-  const create = createGenerationAdmission(store, head, provider, hasInjectedAsyncTransport);
+  const create = createGenerationAdmission(
+    store,
+    head,
+    admissionProvider,
+    hasInjectedAsyncTransport,
+  );
   let cleanup: Promise<void> | undefined;
   let cleanupCursor: string | undefined;
   const clean = () => {

@@ -13,6 +13,7 @@ import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai';
 import type { ResolvedPiAiProviderProfile } from '@deepseek-ai/dsh-llm-pi-ai';
 import { createProvider } from '@earendil-works/pi-ai/models';
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
+import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy';
 import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messages.lazy';
 import type { CredentialStore, SimpleStreamOptions, Model, Api } from '@earendil-works/pi-ai';
 import type {
@@ -20,7 +21,8 @@ import type {
   ConversationVision,
   ModelObservation,
 } from '../conversations/contracts.ts';
-import type { ChatProfile, ChatSelection, ChatRuntimeSnapshot } from '../providers/contracts.ts';
+import type { ChatProtocol, ChatSelection, ChatRuntimeSnapshot } from '../providers/contracts.ts';
+import { CUSTOM_MODEL_PREFIX } from '../providers/model-ref.ts';
 import {
   DEFAULT_CHAT_IMAGE_BUDGET,
   DEFAULT_CHAT_STREAM_IDLE_TIMEOUT_MS,
@@ -29,8 +31,14 @@ import {
   snapshotMaxTokens as providerSnapshotMaxTokens,
 } from '../providers/contracts.ts';
 import { ONELINK_ORIGIN } from '../integrations/onelink/models.ts';
-import { chatTransport, isChatContextOverflow } from '../integrations/onelink/chat.ts';
+import {
+  chatTransport,
+  customChatTransport,
+  isChatContextOverflow,
+  supportsCustomChatAuth,
+} from '../integrations/onelink/chat.ts';
 import type { ChatResponseFacts } from '../integrations/onelink/chat.ts';
+import { parseCustomProviderBaseUrl } from '../integrations/onelink/public-https.ts';
 import { prepareVisionRequest, visionAttachmentStore } from './vision-request.ts';
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -57,6 +65,7 @@ const chatProfiles = {
     api: openAICompletionsApi,
     apiId: 'openai-completions',
     path: '/v1/chat/completions',
+    customPath: '/chat/completions',
     defaultCacheRetention: 'none',
     // OneLink's Chat Completions endpoint manages prefix caching on the server.
     compat: {
@@ -71,13 +80,22 @@ const chatProfiles = {
     api: anthropicMessagesApi,
     apiId: 'anthropic-messages',
     path: '/v1/messages',
+    customPath: '/messages',
     defaultCacheRetention: 'short',
     // Disable SDK strict-tool downgrade/repost; Mio owns every visible attempt.
     compat: { supportsStrictTools: false },
   },
-} as const satisfies Record<ChatProfile, unknown>;
+  'openai-responses': {
+    provider: 'custom-openai-responses',
+    api: openAIResponsesApi,
+    apiId: 'openai-responses',
+    customPath: '/responses',
+    defaultCacheRetention: 'none',
+    compat: {},
+  },
+} as const satisfies Record<ChatProtocol, unknown>;
 
-function protocolProfile(profile: ChatProfile) {
+function protocolProfile(profile: ChatProtocol) {
   if (!Object.hasOwn(chatProfiles, profile))
     throw new LlmError('OneLink profile is not implemented', 'MODEL_PROFILE_UNSUPPORTED');
   return chatProfiles[profile];
@@ -96,6 +114,44 @@ export function snapshotMaxTokens(snapshot: ChatRuntimeSnapshot): number {
 
 function resolveChatEndpoint(snapshot: ChatRuntimeSnapshot) {
   const protocol = protocolProfile(snapshot.protocol);
+  if (snapshot.modelRef.startsWith(CUSTOM_MODEL_PREFIX) !== Boolean(snapshot.endpoint))
+    throw new LlmError('Provider endpoint does not match the model', 'BINDING_REQUIRED');
+  if (snapshot.endpoint) {
+    // Previously queued drama snapshots have no loopback permission field.
+    const { authMode, allowLoopback = false } = snapshot.endpoint;
+    const destination = parseCustomProviderBaseUrl(snapshot.endpoint.baseUrl);
+    const submitPath = protocol.customPath;
+    if (
+      destination.kind === 'invalid' ||
+      typeof allowLoopback !== 'boolean' ||
+      !supportsCustomChatAuth(snapshot.protocol, authMode) ||
+      (snapshot.submitPath !== undefined && snapshot.submitPath !== submitPath)
+    )
+      throw new LlmError('Custom provider endpoint is invalid', 'BINDING_REQUIRED');
+    if (destination.kind === 'loopback' && !allowLoopback)
+      throw new LlmError(
+        'Custom provider loopback is disabled',
+        'CUSTOM_PROVIDER_LOOPBACK_DISABLED',
+      );
+    const { baseUrl } = destination;
+    const anthropic = snapshot.protocol === 'anthropic-messages';
+    const sdkBaseUrl = anthropic && baseUrl.endsWith('/v1') ? baseUrl.slice(0, -3) : baseUrl;
+    // The SDK inserts /v1 and a beta selector. The configured base already owns the version path.
+    const sdkPath = anthropic ? '/v1/messages?beta=true' : submitPath;
+    return {
+      protocol,
+      submitPath,
+      baseUrl: sdkBaseUrl,
+      custom: {
+        sdkUrl: sdkBaseUrl + sdkPath,
+        requestUrl: baseUrl + submitPath,
+        authMode,
+        allowLoopback: destination.kind === 'loopback' && allowLoopback,
+      },
+    };
+  }
+  if (!('path' in protocol))
+    throw new LlmError('OneLink profile is not implemented', 'MODEL_PROFILE_UNSUPPORTED');
   const submitPath = snapshot.submitPath ?? protocol.path;
   if (
     !/^\/[A-Za-z0-9._/-]+$/.test(submitPath) ||
@@ -167,27 +223,30 @@ function metadata(
 
 export type OneLinkResponseFacts = ChatResponseFacts & { reasoningTokens?: number };
 
-/** Both fixed codecs expose the parsed event before usage normalization erases field presence. */
-function providerReasoningTokens(profile: ChatProfile, event: unknown): number | undefined {
+/** Read the parsed event before SDK usage normalization erases field presence. */
+function providerReasoningTokens(profile: ChatProtocol, event: unknown): number | undefined {
   type Usage = {
     completion_tokens_details?: { reasoning_tokens?: unknown };
-    output_tokens_details?: { thinking_tokens?: unknown };
+    output_tokens_details?: { thinking_tokens?: unknown; reasoning_tokens?: unknown };
   };
   const data = event as {
     type?: string;
     usage?: Usage;
     message?: { usage?: Usage };
+    response?: { usage?: Usage };
     choices?: { usage?: Usage }[];
   } | null;
   const tokens =
     profile === 'openai-chat'
       ? (data?.usage ?? data?.choices?.[0]?.usage)?.completion_tokens_details?.reasoning_tokens
-      : (data?.type === 'message_delta'
-          ? data.usage
-          : data?.type === 'message_start'
-            ? data.message?.usage
-            : undefined
-        )?.output_tokens_details?.thinking_tokens;
+      : profile === 'openai-responses'
+        ? data?.response?.usage?.output_tokens_details?.reasoning_tokens
+        : (data?.type === 'message_delta'
+            ? data.usage
+            : data?.type === 'message_start'
+              ? data.message?.usage
+              : undefined
+          )?.output_tokens_details?.thinking_tokens;
   return typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens >= 0
     ? tokens
     : undefined;
@@ -229,14 +288,20 @@ export function requestAdapter(
   execution: { started: boolean },
   resolveAttachments?: () => ReturnType<typeof visionAttachmentStore>,
 ): PiAiAdapter {
-  const { protocol, submitPath, baseUrl } = resolveChatEndpoint(snapshot);
+  const { protocol, submitPath, baseUrl, custom } = resolveChatEndpoint(snapshot);
   const maxTokens = snapshotMaxTokens(snapshot);
   const provider = protocol.provider;
   const api = protocol.api();
-  const transport = chatTransport(snapshot.apiKey, submitPath, facts, (input, init) => {
+  const sdkKey = custom ? 'mio-request-auth' : snapshot.apiKey;
+  const markStarted = () => {
     execution.started = true;
-    return fetch(input, init);
-  });
+  };
+  const transport = custom
+    ? customChatTransport(snapshot.apiKey, custom, facts, markStarted)
+    : chatTransport(snapshot.apiKey, submitPath, facts, (input, init) => {
+        markStarted();
+        return fetch(input, init);
+      });
   const requestOptions = (options: SimpleStreamOptions | undefined): SimpleStreamOptions => {
     const rest = { ...options };
     delete rest.apiKey;
@@ -248,11 +313,9 @@ export function requestAdapter(
         const count = providerReasoningTokens(snapshot.protocol, event);
         if (count !== undefined) facts.reasoningTokens = count;
       },
-      headers: {
-        ...rest.headers,
-        authorization: `Bearer ${snapshot.apiKey}`,
-        'x-api-key': null,
-      },
+      ...(custom
+        ? { apiKey: sdkKey }
+        : { headers: { ...rest.headers, authorization: `Bearer ${sdkKey}`, 'x-api-key': null } }),
     };
   };
   const model: Model<Api> = {
@@ -267,7 +330,10 @@ export function requestAdapter(
     contextWindow: snapshot.contextWindow ?? 0,
     maxTokens,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    compat: protocol.compat,
+    compat:
+      custom && snapshot.protocol === 'openai-chat'
+        ? { ...protocol.compat, supportsDeveloperRole: false }
+        : protocol.compat,
   };
   const piProvider = createProvider({
     id: provider,
@@ -298,7 +364,7 @@ export function requestAdapter(
     DEFAULT_CHAT_STREAM_IDLE_TIMEOUT_MS;
   const profile: ResolvedPiAiProviderProfile = {
     provider,
-    displayName: 'OneLinkAI',
+    displayName: custom ? 'Custom provider' : 'OneLinkAI',
     piProvider,
     modelErrors: new Map(),
     configuredMaxTokens: new Map([[snapshot.modelId, maxTokens]]),
@@ -316,7 +382,7 @@ export function requestAdapter(
   const profiles = new Map([[provider, profile]]);
   return new PiAiAdapter({
     profiles: () => profiles,
-    resolveApiKey: async () => snapshot.apiKey,
+    resolveApiKey: async () => sdkKey,
     auth: {
       credentials: noCredentials,
       authContext: { env: async () => undefined, fileExists: async () => false },
@@ -513,6 +579,7 @@ export class OneLinkAdapter extends LlmAdapter {
             expected,
           )
         : options;
+      if (run.beforeModelDispatch) await run.beforeModelDispatch();
       for await (const chunk of stream(projected)) {
         if (chunk.type === 'usage') usage = chunk.usage;
         if (chunk.type === 'finish') {
@@ -550,7 +617,9 @@ export class OneLinkAdapter extends LlmAdapter {
       failureCode = chatFailureCode(
         signal.aborted,
         facts,
-        error instanceof LlmError ? error : { code: 'ONELINK_FAILED' },
+        error instanceof LlmError || error instanceof ProviderError
+          ? error
+          : { code: 'ONELINK_FAILED' },
       );
       throw new LlmError('OneLink model request failed', failureCode);
     } finally {

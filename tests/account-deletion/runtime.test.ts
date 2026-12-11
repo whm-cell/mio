@@ -10,6 +10,9 @@ import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
 import { computeSchemaSQL } from '../../src/compute/schema.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
+import { customProviderSchemaSQL } from '../../src/custom-providers/storage/schema.ts';
+import { createCustomProviderStore } from '../../src/custom-providers/storage/index.ts';
+import { writeCustomProviderPolicy } from '../../src/custom-providers/storage/policy.ts';
 import { notificationSchemaSQL } from '../../src/notifications/schema.ts';
 import { conversationSchemaSQL } from '../../src/conversations/schema.ts';
 import { materialSchemaSQL } from '../../src/materials/schema.ts';
@@ -32,6 +35,8 @@ it('cleans actual independently pooled online domains and A files, keeps public/
   const pools = others.map((db) => new Pool({ connectionString: db.url })),
     [media, providers, notices, conversation] = pools as [Pool, Pool, Pool, Pool];
   const directory = await mkdtemp(join(tmpdir(), 'mio-u3-'));
+  const providerDrain = Promise.withResolvers<void>();
+  let customProviders: Awaited<ReturnType<typeof createCustomProviderStore>> | undefined;
   let runtime: Awaited<ReturnType<typeof createAccountDeletionRuntime>> | undefined;
   let assets: ReturnType<typeof createAssetService> | undefined,
     conversations: ReturnType<typeof createConversationService> | undefined;
@@ -44,10 +49,52 @@ it('cleans actual independently pooled online domains and A files, keeps public/
         materialAuthSchemaSQL,
     );
     await providers.query(providerSchemaSQL);
+    await providers.query(customProviderSchemaSQL);
+    customProviders = await createCustomProviderStore({
+      databaseURL: providerDb!.url,
+      masterKey: Buffer.alloc(32, 173),
+      masterKeyId: 'deletion-fixture',
+    });
     await notices.query(notificationSchemaSQL);
     await conversation.query(conversationSchemaSQL);
     const actor = await f.register(),
       fresh = await f.register();
+    await writeCustomProviderPolicy(providers, {
+      enabled: true,
+      expectedRevision: 0,
+      updatedBy: 'deletion-fixture',
+    });
+    const customInput = {
+      displayName: 'Relay',
+      baseUrl: 'https://relay.example.com/v1',
+      apiKey: 'private-relay-key',
+      authMode: 'bearer',
+      defaultProtocol: 'openai-chat',
+    } as const;
+    const deletedCustom = await customProviders.createProvider(actor.userId, customInput);
+    const keptCustom = await customProviders.createProvider(fresh.userId, customInput);
+    for (const [owner, card] of [
+      [actor.userId, deletedCustom],
+      [fresh.userId, keptCustom],
+    ] as const) {
+      await customProviders.createModel(owner, card.id, {
+        rawModelId: 'mio-chat',
+        usage: 'chat',
+        isDefault: true,
+      });
+    }
+    await providers.query(
+      `INSERT INTO mio_custom_provider_models(model_key,provider_id,owner_id,raw_model_id,display_name,
+        usage,operation,driver)
+      SELECT gen_random_uuid(),$1,$2,'batch-chat-'||i,'Batch chat','chat','chat','openai-chat'
+      FROM generate_series(1,101) i`,
+      [deletedCustom.id, actor.userId],
+    );
+    await writeCustomProviderPolicy(providers, {
+      enabled: false,
+      expectedRevision: 1,
+      updatedBy: 'deletion-fixture',
+    });
     const id = randomUUID(),
       raw = `mio/raw/${id}/${randomUUID()}`,
       newId = randomUUID(),
@@ -221,6 +268,7 @@ it('cleans actual independently pooled online domains and A files, keeps public/
       'archive',
       'assets',
       'providers',
+      'custom-providers',
       'notifications',
       'conversations',
       'materials',
@@ -231,7 +279,11 @@ it('cleans actual independently pooled online domains and A files, keeps public/
     runtime = await createAccountDeletionRuntime({
       auth: f.auth,
       authDatabaseURL: f.database.url,
-      providers: { databaseURL: providerDb!.url, drain: async () => {} },
+      providers: {
+        databaseURL: providerDb!.url,
+        customProviders: true,
+        drain: () => providerDrain.promise,
+      },
       notificationsDatabaseURL: noticeDb!.url,
       materialsDatabaseURL: mediaDb!.url,
       conversations: () => conversations,
@@ -247,6 +299,20 @@ it('cleans actual independently pooled online domains and A files, keeps public/
     });
     runtime.wake(actor.userId, at);
     await expect
+      .poll(
+        async () =>
+          (
+            await providers.query(
+              `SELECT enabled,octet_length(ciphertext) AS bytes,credential_version
+        FROM mio_custom_provider_configs WHERE id=$1`,
+              [deletedCustom.id],
+            )
+          ).rows[0],
+      )
+      .toEqual({ enabled: false, bytes: 0, credential_version: 2 });
+    expect(await customProviders.listModels(actor.userId, deletedCustom.id)).toHaveLength(102);
+    providerDrain.resolve();
+    await expect
       .poll(async () => {
         await runtime!.round();
         return (
@@ -257,6 +323,16 @@ it('cleans actual independently pooled online domains and A files, keeps public/
       })
       .toBe('archive');
     expect((await providers.query('SELECT owner_id FROM mio_provider_configs')).rowCount).toBe(0);
+    expect(await customProviders.listProviders(actor.userId)).toEqual([]);
+    expect(await customProviders.listAllModels(actor.userId)).toEqual([]);
+    expect(await customProviders.activeDefaults(actor.userId)).toEqual([]);
+    expect(await customProviders.listProviders(fresh.userId)).toMatchObject([
+      { id: keptCustom.id, enabled: true, hasKey: true, modelCount: 1 },
+    ]);
+    expect(await customProviders.activeDefaults(fresh.userId)).toEqual([
+      { usage: 'chat', providerKind: 'custom', providerId: keptCustom.id },
+    ]);
+    expect(await customProviders.policy()).toMatchObject({ enabled: false, revision: 2 });
     expect((await providers.query('SELECT 1 FROM mio_provider_model_preferences')).rowCount).toBe(
       0,
     );
@@ -318,7 +394,9 @@ it('cleans actual independently pooled online domains and A files, keeps public/
       ),
     ).rejects.toThrow('ACCOUNT_DELETED');
   } finally {
+    providerDrain.resolve();
     await runtime?.close();
+    await customProviders?.close();
     await conversations?.close();
     await assets?.close();
     await Promise.all(pools.map((pool) => pool.end()));

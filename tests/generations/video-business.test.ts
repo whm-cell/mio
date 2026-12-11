@@ -24,7 +24,7 @@ const other = { userId: 'other-video-owner', sessionId: 'other-video-session' };
 const upstreamAsset = 'asset-20261130000000-Cert1';
 const upstreamGroup = 'group-20261130000000-Cert1';
 const modelId = 'doubao-seedance-2-0';
-const modelRef = 'onelink:model:seedance';
+const modelRef = 'onelink:model:00000000-0000-4000-8000-000000000014';
 const version = 'fixture-capabilities';
 
 async function withFixture<T>(

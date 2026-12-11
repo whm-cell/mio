@@ -14,6 +14,7 @@
     "scripts/service/migrate-conversations.ts",
     "scripts/service/migrate-generations.ts",
     "scripts/service/migrate-providers.ts",
+    "scripts/service/migrate-custom-providers.ts",
     "scripts/service/import-provider-route.ts",
     "scripts/service/prepare-profile.ts"
   ]

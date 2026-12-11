@@ -11,6 +11,7 @@ import * as MaterialServices from '../../src/materials/service.ts';
 import * as ProviderServices from '../../src/providers/service.ts';
 import * as Upstream from '../../src/integrations/onelink/materials.ts';
 import { materialFixture } from './fixture.ts';
+import { customProviderSchemaSQL } from '../../src/custom-providers/storage/schema.ts';
 
 it('registers material routes before Bearer fallback and closes providers even if the material consumer fails to close', async () => {
   const f = await materialFixture();
@@ -69,6 +70,7 @@ it('registers material routes before Bearer fallback and closes providers even i
       timeout: 30_000,
     });
     expect(migrated.status, migrated.stderr).toBe(0);
+    await f.pool.query(customProviderSchemaSQL);
     await ctx.plugin(Mio, { tokenEnv: 'MIO_API_TOKEN', allowedOrigins: [] });
     const anon = await fetch(`${origin}/api/v1/materials/groups`, {
       headers: { authorization: `Bearer ${secret}` },

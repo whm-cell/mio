@@ -116,10 +116,13 @@ it('keeps system/shared prefixes byte-stable while only the task prompt changes'
   expect(spec.repair!({ task: '' }, 'bad', []).parse('0')).toEqual({ ok: true, value: 0 });
 });
 
-it('preserves the old observation shape and all conversation failure members', () => {
+it('preserves the observation shape and exposes the pre-dispatch policy failure', () => {
   expectTypeOf<ConversationObservation>().toEqualTypeOf<ModelObservation>();
   expectTypeOf<ConversationFailure>().toEqualTypeOf<
-    ProviderFailure | 'TURN_STEP_BUDGET_EXCEEDED'
+    | ProviderFailure
+    | 'TURN_STEP_BUDGET_EXCEEDED'
+    | 'CUSTOM_PROVIDER_DISABLED'
+    | 'CUSTOM_PROVIDER_LOOPBACK_DISABLED'
   >();
   expectTypeOf<ProviderFailure>().toEqualTypeOf<
     | 'MODEL_AUTH_FAILED'

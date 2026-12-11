@@ -25,6 +25,7 @@ import { VideoGenerationStore } from '../../src/generations/video/store.ts';
 import * as Cos from '../../src/integrations/cos.ts';
 import { ComputeBroker } from '../../src/integrations/rabbitmq.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
+import { customProviderSchemaSQL } from '../../src/custom-providers/storage/schema.ts';
 import { ProviderStore } from '../../src/providers/store.ts';
 import { authDatabase } from '../support/auth-database.ts';
 import { kernelRuntime, ScriptedModel } from '../support/kernel-runtime.ts';
@@ -87,6 +88,7 @@ it('stops video admission and executor together and drains both before disposing
       computeSchemaSQL,
       generationSchemaSQL,
       providerSchemaSQL,
+      customProviderSchemaSQL,
       conversationSchemaSQL,
     ])
       await observer.query(sql);

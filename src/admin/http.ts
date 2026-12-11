@@ -166,6 +166,7 @@ const KNOWN_ROUTES: Record<string, readonly string[]> = {
   '/settings/storage': ['GET', 'PATCH'],
   '/settings/site-display': ['GET', 'PATCH'],
   '/settings/drama': ['GET', 'PATCH'],
+  '/settings/custom-providers': ['GET', 'PATCH'],
 };
 
 interface RouteContext {
@@ -475,6 +476,22 @@ const ROUTE_HANDLERS: Record<string, (ctx: RouteContext) => Promise<void>> = {
     assertAllowedQuery(url, []);
     const { principal, body } = await readAuthJson(['expectedRevision', 'banner', 'communityQr']);
     sendJson(response, HTTP_STATUS.OK, await service.updateSiteDisplaySettings(principal, body));
+  },
+
+  'GET /settings/custom-providers': async ({ response, url, service, requireAdmin }) => {
+    assertAllowedQuery(url, []);
+    await requireAdmin();
+    sendJson(response, HTTP_STATUS.OK, await service.getCustomProviderPolicy());
+  },
+
+  'PATCH /settings/custom-providers': async ({ response, url, service, readAuthJson }) => {
+    assertAllowedQuery(url, []);
+    const { principal, body } = await readAuthJson([
+      'expectedRevision',
+      'enabled',
+      'allowLoopback',
+    ]);
+    sendJson(response, HTTP_STATUS.OK, await service.updateCustomProviderPolicy(principal, body));
   },
 
   'GET /settings/global': async ({ response, url, service, requireAdmin }) => {

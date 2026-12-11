@@ -1,10 +1,9 @@
-import { isIP } from 'node:net';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createLogger } from '@mio/foundation/logging';
 import { epochMs } from '@mio/foundation/time';
-import ipaddr from 'ipaddr.js';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
+import { parsePublicHttpsUrl } from '../integrations/onelink/public-https.ts';
 import { AdminError } from './contracts.ts';
 import type { SiteDisplaySettings, SiteDisplayUpdate, SiteMediaItem } from './contracts.ts';
 
@@ -22,56 +21,13 @@ export const defaultSiteDisplaySettings: SiteDisplaySettings = Object.freeze({
 const log = createLogger('app', 'site-display');
 const refreshIntervalMs = 1000;
 const maximumSnapshotAgeMs = 5000;
-const localDomainSuffixes = ['localhost', 'local', 'localdomain', 'internal', 'home.arpa'];
-const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-const globalIPv6 = ipaddr.IPv6.parse('2000::');
-const nat64 = ipaddr.IPv6.parse('64:ff9b::');
-
-function isPublicIPv4(address: ipaddr.IPv4): boolean {
-  return (
-    ['unicast', 'as112', 'amt'].includes(address.range()) ||
-    ['192.0.0.9', '192.0.0.10'].includes(address.toString())
-  );
-}
-
-function isPublicAddress(hostname: string): boolean {
-  const address = ipaddr.process(hostname);
-  if (address instanceof ipaddr.IPv4) return isPublicIPv4(address);
-  if (address.match(nat64, 96))
-    return isPublicIPv4(new ipaddr.IPv4(address.toByteArray().slice(-4)));
-  return (
-    address.match(globalIPv6, 3) &&
-    (['unicast', 'amt', 'as112v6', 'orchid2', 'droneRemoteIdProtocolEntityTags'].includes(
-      address.range(),
-    ) ||
-      ['2001:1::1', '2001:1::2', '2001:1::3'].includes(address.toRFC5952String()))
-  );
-}
-
-function isPublicImageUrl(value: string): boolean {
-  if (value.length > 2048 || /[\s\p{Cc}\\]/u.test(value)) return false;
-  const authority = /^https:\/\/([^/?#]+)/i.exec(value)?.[1];
-  if (!authority || authority.includes('@')) return false;
-  const url = URL.parse(value);
-  if (!url) return false;
-  const hasRootDot = url.hostname.endsWith('.');
-  const hostname = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
-  if (isIP(hostname)) return isPublicAddress(hostname);
-  const labels = hostname.split('.');
-  return (
-    hostname.length <= 253 &&
-    (labels.length > 1 || hasRootDot) &&
-    labels.every((label) => dnsLabel.test(label)) &&
-    !localDomainSuffixes.some((suffix) => hostname === suffix || hostname.endsWith(`.${suffix}`))
-  );
-}
 
 function siteMediaItem(input: unknown): SiteMediaItem | null {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
   const { imageUrl, isEnabled } = input as Record<string, unknown>;
   if (Object.keys(input).length !== 2 || typeof isEnabled !== 'boolean') return null;
   if (imageUrl === null) return isEnabled ? null : hiddenItem;
-  if (typeof imageUrl !== 'string' || !isPublicImageUrl(imageUrl)) return null;
+  if (typeof imageUrl !== 'string' || !parsePublicHttpsUrl(imageUrl)) return null;
   return { imageUrl, isEnabled };
 }
 

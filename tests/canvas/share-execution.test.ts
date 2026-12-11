@@ -127,7 +127,7 @@ it('rejects granted media consumption before admission and keeps recipient-owned
       })
     ).status,
   ).toBe(200);
-  const modelRef = 'onelink:model:fixture';
+  const modelRef = 'onelink:model:00000000-0000-4000-8000-000000000013';
   const prompt = '用户输入文本';
   const video = {
     operation: 'video.generate',

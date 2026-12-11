@@ -1,0 +1,498 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { Pool } from 'pg';
+import { expect, it, onTestFinished, vi } from 'vitest';
+import { textBindingFingerprint } from '../../src/canvas/text-prompt.ts';
+import { createProviderBridge } from '../../src/custom-providers/bridge/index.ts';
+import { createCustomProviderStore } from '../../src/custom-providers/storage/index.ts';
+import { writeCustomProviderPolicy } from '../../src/custom-providers/storage/policy.ts';
+import { customProviderSchemaSQL } from '../../src/custom-providers/storage/schema.ts';
+import { dramaPromptFailure } from '../../src/drama/prompt-execution.ts';
+import { freezeDramaChat } from '../../src/drama/tasks.ts';
+import { isValidModelRef } from '../../src/providers/model-ref.ts';
+import { providerSchemaSQL } from '../../src/providers/schema.ts';
+import { createProviderService } from '../../src/providers/service.ts';
+import { createProviderStore } from '../../src/providers/store.ts';
+import { makeChatRouteFixture } from '../providers/fixtures/onelink-routes-fixture.ts';
+import { authDatabase } from '../support/auth-database.ts';
+
+async function fixture() {
+  const database = await authDatabase();
+  const pool = new Pool({ connectionString: database.url });
+  const config = {
+    databaseURL: database.url,
+    masterKey: randomBytes(32),
+    masterKeyId: 'bridge-key',
+    catalogWhitelist: true,
+  };
+  let custom: Awaited<ReturnType<typeof createCustomProviderStore>> | undefined;
+  let store: Awaited<ReturnType<typeof createProviderStore>> | undefined;
+  onTestFinished(async () => {
+    await Promise.allSettled([custom?.close(), store?.close(), pool.end()]);
+    await database.close();
+  });
+  await pool.query(providerSchemaSQL);
+  await pool.query(customProviderSchemaSQL);
+  const onelinkStore = (store = await createProviderStore(config));
+  const discoverTransport = vi.fn(async (): Promise<Response> => {
+    throw new Error('unexpected discovery during resolution');
+  });
+  const onelink = createProviderService(onelinkStore, config, discoverTransport);
+  const customStore = (custom = await createCustomProviderStore(config));
+  const bridge = createProviderBridge(onelink, onelinkStore, customStore, true, false);
+  const actor = { userId: randomUUID(), sessionId: 'bridge' };
+  const setEnabled = async (enabled: boolean, allowLoopback?: boolean) => {
+    const policy = await customStore.policy();
+    await writeCustomProviderPolicy(pool, {
+      expectedRevision: policy.revision,
+      enabled,
+      updatedBy: 'bridge-test-admin',
+      ...(allowLoopback === undefined ? {} : { allowLoopback }),
+    });
+  };
+  const card = (displayName: string, sortOrder = 0, baseUrl = 'https://custom.example/v1') =>
+    customStore.createProvider(actor.userId, {
+      displayName,
+      sortOrder,
+      baseUrl,
+      authMode: 'bearer',
+      defaultProtocol: 'openai-chat',
+      apiKey: 'synthetic-bridge-custom-key',
+    });
+  const chat = async (providerId: string, rawModelId: string, isDefault = false) =>
+    (
+      await customStore.createModel(actor.userId, providerId, {
+        rawModelId,
+        usage: 'chat',
+        isDefault,
+      })
+    ).model;
+  return {
+    pool,
+    custom: customStore,
+    actor,
+    onelink,
+    discoverTransport,
+    store: onelinkStore,
+    bridge,
+    setEnabled,
+    card,
+    chat,
+  };
+}
+
+it('chooses active and personal defaults before exact platform matches and restores OneLink after a hot disable', async () => {
+  const f = await fixture();
+  const { actor, bridge, custom } = f;
+  expect(await bridge.providers(actor)).toEqual({
+    customProvidersEnabled: false,
+    customProvidersAllowLoopback: false,
+    onelink: null,
+    customProviders: [],
+  });
+  await f.setEnabled(true);
+  const original = await bridge.save(actor, 0, 'synthetic-bridge-onelink-key');
+  await f.store.importRoutes(
+    ['team/Target', 'one-personal'].map((rawId) =>
+      makeChatRouteFixture(rawId, 'openai', { contextWindow: 128_000, maxOutputTokens: 8192 }),
+    ),
+  );
+  await f.pool.query(
+    "INSERT INTO mio_provider_platform_defaults(usage,raw_model_id) VALUES('chat','team/Target')",
+  );
+  const legacy = await bridge.catalog(actor, 'chat');
+  const platformRef = legacy.items.find((item) => item.modelId === 'team/Target')!.modelRef;
+  const personalRef = legacy.items.find((item) => item.modelId === 'one-personal')!.modelRef;
+  const later = await f.card('Later', 40);
+  const earlier = await f.card('Earlier', 5);
+  await f.chat(earlier.id, 'target-plus');
+  const shortMatch = await f.chat(earlier.id, 'OTHER/target');
+  await f.chat(later.id, 'TEAM/TARGET');
+  const fullMatch = await f.chat(earlier.id, 'TEAM/TARGET');
+
+  expect(await bridge.selectChat(actor)).toMatchObject({ modelRef: platformRef });
+  const off = await bridge.settings(actor, original.revision, { enabled: false });
+  expect(await bridge.selectChat(actor)).toMatchObject({ modelRef: fullMatch.modelRef });
+  await custom.patchModel(actor.userId, earlier.id, fullMatch.modelKey, { enabled: false });
+  expect(await bridge.selectChat(actor)).toMatchObject({ modelRef: shortMatch.modelRef });
+
+  const first = await f.chat(earlier.id, 'earlier-personal', true);
+  const active = await f.chat(later.id, 'later-personal', true);
+  expect(await bridge.selectChat(actor)).toMatchObject({ modelRef: active.modelRef });
+  const disabled = await custom.patchProvider(actor.userId, later.id, later.revision, {
+    enabled: false,
+  });
+  expect(await bridge.selectChat(actor)).toMatchObject({ modelRef: first.modelRef });
+  await custom.patchProvider(actor.userId, later.id, disabled.revision, { enabled: true });
+  const resumed = await bridge.settings(actor, off.revision, { enabled: true });
+  expect(await bridge.selectChat(actor)).toMatchObject({ modelRef: active.modelRef });
+  const saved = await bridge.preference(actor, resumed.revision, personalRef, {
+    usage: 'chat',
+    isDefault: true,
+  });
+  expect(await custom.activeDefaults(actor.userId)).toEqual([
+    { usage: 'chat', providerKind: 'onelink', providerId: saved.id },
+  ]);
+  expect(await bridge.selectChat(actor)).toMatchObject({ modelRef: personalRef });
+
+  await custom.patchModel(actor.userId, later.id, active.modelKey, { isDefault: true });
+  const cleared = await bridge.preference(actor, saved.revision, null, {
+    usage: 'chat',
+    isDefault: false,
+  });
+  expect(await custom.activeDefaults(actor.userId)).toEqual([
+    { usage: 'chat', providerKind: 'custom', providerId: later.id },
+  ]);
+  const catalog = await bridge.models(actor, 'chat');
+  expect(Object.keys(catalog).sort()).toEqual(['defaults', 'items', 'scenes']);
+  expect(catalog.defaults.find((item) => item.usage === 'chat')).toMatchObject({
+    source: 'user',
+    modelRef: active.modelRef,
+    effective: true,
+    platformModelRef: platformRef,
+  });
+  expect(catalog.items).toContainEqual(
+    expect.objectContaining({
+      providerKind: 'custom',
+      providerId: later.id,
+      providerName: 'Later',
+      modelRef: active.modelRef,
+    }),
+  );
+  expect(catalog.items).toContainEqual(
+    expect.objectContaining({
+      providerKind: 'onelink',
+      providerId: original.id,
+      providerName: 'OneLinkAI',
+      modelRef: platformRef,
+    }),
+  );
+  expect(catalog.scenes).toEqual(legacy.scenes);
+  const cards = await bridge.providers(actor);
+  expect(cards.customProviders.map(({ id, modelCount }) => ({ id, modelCount }))).toEqual([
+    { id: earlier.id, modelCount: 4 },
+    { id: later.id, modelCount: 2 },
+  ]);
+  expect(JSON.stringify(cards)).not.toMatch(/synthetic-bridge|ciphertext/);
+
+  await f.setEnabled(false);
+  expect(await bridge.selectChat(actor)).toMatchObject({ modelRef: platformRef });
+  expect(
+    (await bridge.models(actor, 'chat')).items.every((item) => item.providerKind === 'onelink'),
+  ).toBe(true);
+  await bridge.preference(actor, cleared.revision, personalRef, { usage: 'chat', isDefault: true });
+  await f.setEnabled(true);
+  expect(await bridge.selectChat(actor)).toMatchObject({ modelRef: personalRef });
+});
+
+it('clears the active OneLink pointer on a mixed preference write without rereading the catalog or clearing a custom pointer', async () => {
+  const f = await fixture();
+  const { actor, bridge, custom, store } = f;
+  await f.setEnabled(true);
+  const original = await bridge.save(actor, 0, 'synthetic-bridge-onelink-key');
+  await store.importRoutes(
+    ['kept', 'edited'].map((id) =>
+      makeChatRouteFixture(id, 'openai', { contextWindow: 128_000, maxOutputTokens: 8192 }),
+    ),
+  );
+  const selected = await bridge.preference(actor, original.revision, 'onelink:chat:kept', {
+    isDefault: true,
+  });
+  expect(await custom.activeDefaults(actor.userId)).toEqual([
+    { usage: 'chat', providerKind: 'onelink', providerId: original.id },
+  ]);
+
+  const catalogState = vi.spyOn(store, 'catalogState');
+  const changed = await bridge.preference(actor, selected.revision, 'onelink:chat:edited', {
+    enabled: true,
+    name: 'Edited name',
+    description: 'Edited description',
+    isDefault: false,
+  });
+  expect(await custom.activeDefaults(actor.userId)).toEqual([]);
+  expect(catalogState).not.toHaveBeenCalled();
+  expect(await bridge.selectChat(actor)).toMatchObject({ modelId: 'kept' });
+  catalogState.mockClear();
+
+  const card = await f.card('Custom');
+  await f.chat(card.id, 'custom-active', true);
+  await bridge.preference(actor, changed.revision, 'onelink:chat:edited', {
+    name: 'Updated name',
+    isDefault: false,
+  });
+  expect(catalogState).not.toHaveBeenCalled();
+  expect(await custom.activeDefaults(actor.userId)).toEqual([
+    { usage: 'chat', providerKind: 'custom', providerId: card.id },
+  ]);
+});
+
+it('freezes the selected custom credential and endpoint, isolates owners and gates each later dispatch', async () => {
+  const f = await fixture();
+  const { actor, bridge } = f;
+  await f.setEnabled(true);
+  const card = await f.card('Visual');
+  const { model } = await f.custom.createModel(actor.userId, card.id, {
+    rawModelId: 'vendor/visual',
+    usage: 'chat',
+    vision: true,
+    driver: 'openai-responses',
+    isDefault: true,
+  });
+  const selected = await bridge.selectChatRoute(actor);
+  expect(selected.selection).toEqual({
+    providerConfigId: card.id,
+    modelId: model.rawModelId,
+    modelRef: model.modelRef,
+    modelKey: model.modelKey,
+    protocol: 'openai-responses',
+  });
+  expect(selected.inputModalities).toEqual(['text', 'image']);
+  const frozen = await freezeDramaChat(bridge, actor, model.modelRef);
+  expect(frozen.snapshot).toMatchObject({
+    modelRef: model.modelRef,
+    submitPath: '/responses',
+    maxOutputTokens: 8192,
+    endpoint: {
+      baseUrl: 'https://custom.example/v1',
+      authMode: 'bearer',
+      allowLoopback: false,
+    },
+  });
+  expect(frozen.credential).toMatchObject({ providerKind: 'custom', providerConfigId: card.id });
+  expect(JSON.stringify(frozen)).not.toContain('synthetic-bridge-custom-key');
+  expect(bridge.openAccountSnapshot(actor.userId, frozen.credential)).toBe(
+    'synthetic-bridge-custom-key',
+  );
+  const other = { ...actor, userId: randomUUID() };
+  await expect(bridge.selectChat(other, model.modelRef)).rejects.toMatchObject({
+    code: 'MODEL_NOT_FOUND',
+  });
+  expect(() => bridge.openAccountSnapshot(other.userId, frozen.credential)).toThrow();
+
+  const onelink = await bridge.save(actor, 0, 'synthetic-bridge-onelink-key');
+  const legacy = await bridge.snapshotAccount(actor.userId, onelink.id);
+  expect(bridge.openAccountSnapshot(actor.userId, legacy)).toBe('synthetic-bridge-onelink-key');
+  const verify = vi.spyOn(f.onelink, 'recordVerification');
+  await bridge.recordVerification(actor, frozen.snapshot, 'custom-observation');
+  expect(verify).not.toHaveBeenCalled();
+
+  const runtime = await bridge.resolveChat(actor, selected.selection);
+  const moved = await f.custom.patchProvider(actor.userId, card.id, card.revision, {
+    baseUrl: 'https://custom.example/v2',
+  });
+  const changed = await bridge.resolveChat(actor, selected.selection);
+  expect(changed.credentialVersion).toBe(runtime.credentialVersion);
+  expect(textBindingFingerprint(changed)).not.toBe(textBindingFingerprint(runtime));
+  await f.custom.putCredential(
+    actor.userId,
+    card.id,
+    moved.revision,
+    'synthetic-rotated-custom-key',
+  );
+  expect(bridge.openAccountSnapshot(actor.userId, frozen.credential)).toBe(
+    'synthetic-bridge-custom-key',
+  );
+  expect((await bridge.resolveChat(actor, selected.selection)).apiKey).toBe(
+    'synthetic-rotated-custom-key',
+  );
+
+  await f.setEnabled(false);
+  await expect(bridge.selectChat(actor, model.modelRef)).rejects.toMatchObject({
+    status: 403,
+    code: 'CUSTOM_PROVIDER_DISABLED',
+  });
+  await expect(bridge.assertNewDispatch(runtime)).rejects.toMatchObject({
+    code: 'CUSTOM_PROVIDER_DISABLED',
+  });
+  await expect(bridge.snapshotAccount(actor.userId, card.id)).rejects.toMatchObject({
+    status: 403,
+    code: 'CUSTOM_PROVIDER_DISABLED',
+  });
+  expect(
+    await bridge.assertChatRouteAvailable(actor, frozen.snapshot).catch(dramaPromptFailure),
+  ).toEqual({ state: 'failed', error: 'CUSTOM_PROVIDER_DISABLED' });
+  await expect(bridge.snapshotVideo(actor, model.modelRef)).rejects.toMatchObject({
+    code: 'CUSTOM_PROVIDER_DISABLED',
+  });
+  expect(bridge.openAccountSnapshot(actor.userId, frozen.credential)).toBe(
+    'synthetic-bridge-custom-key',
+  );
+  expect(bridge.openAccountSnapshot(actor.userId, legacy)).toBe('synthetic-bridge-onelink-key');
+});
+
+it('hot-gates saved and frozen loopback endpoints while keeping public and OneLink text admitted', async () => {
+  const f = await fixture();
+  const { actor, bridge, custom } = f;
+  await f.setEnabled(true, true);
+  const loopback = await f.card('Local', 0, 'http://localhost:8000/v1/');
+  const publicCard = await f.card('Public HTTP', 1, 'http://custom.example/v1/');
+  const localModel = await f.chat(loopback.id, 'local-text');
+  const publicModel = await f.chat(publicCard.id, 'public-text');
+  const localRoute = await bridge.selectChat(actor, localModel.modelRef);
+  const publicRoute = await bridge.selectChat(actor, publicModel.modelRef);
+  const localSnapshot = await bridge.resolveChat(actor, localRoute);
+  const publicSnapshot = await bridge.resolveChat(actor, publicRoute);
+  expect(localSnapshot.endpoint).toMatchObject({
+    baseUrl: 'http://localhost:8000/v1',
+    allowLoopback: true,
+  });
+  expect(publicSnapshot.endpoint).toMatchObject({
+    baseUrl: 'http://custom.example/v1',
+    allowLoopback: false,
+  });
+  const frozenCredential = await bridge.snapshotAccount(actor.userId, loopback.id);
+  await expect(bridge.assertNewDispatch(localSnapshot)).resolves.toBeUndefined();
+  expect(await bridge.providers(actor)).toMatchObject({
+    customProvidersEnabled: true,
+    customProvidersAllowLoopback: true,
+  });
+  const oneLink = await bridge.save(actor, 0, 'synthetic-fallback-key');
+  await f.store.importRoutes([makeChatRouteFixture('legacy-text', 'openai')]);
+  const oneLinkRoute = await bridge.selectChat(actor, 'onelink:chat:legacy-text');
+
+  await f.setEnabled(true, false);
+  const open = vi.spyOn(custom, 'openAccountSnapshot');
+  const blocked = { status: 403, code: 'CUSTOM_PROVIDER_LOOPBACK_DISABLED' };
+  await expect(bridge.resolveChat(actor, localRoute)).rejects.toMatchObject(blocked);
+  await expect(bridge.snapshotAccount(actor.userId, loopback.id)).rejects.toMatchObject(blocked);
+  await expect(bridge.assertNewDispatch(localSnapshot)).rejects.toMatchObject(blocked);
+  expect(open).not.toHaveBeenCalled();
+  expect(bridge.openAccountSnapshot(actor.userId, frozenCredential)).toBe(localSnapshot.apiKey);
+  expect(await bridge.providers(actor)).toMatchObject({
+    customProvidersEnabled: true,
+    customProvidersAllowLoopback: false,
+    customProviders: [
+      expect.objectContaining({ id: loopback.id, enabled: true }),
+      expect.objectContaining({ id: publicCard.id }),
+    ],
+  });
+
+  const repaired = await custom.patchProvider(actor.userId, loopback.id, loopback.revision, {
+    baseUrl: 'https://custom.example/relocated/v1/',
+  });
+  expect((await bridge.resolveChat(actor, localRoute)).endpoint).toMatchObject({
+    baseUrl: repaired.baseUrl,
+    allowLoopback: false,
+  });
+  await expect(bridge.assertNewDispatch(localSnapshot)).rejects.toMatchObject(blocked);
+  await expect(bridge.assertNewDispatch(publicSnapshot)).resolves.toBeUndefined();
+  await expect(bridge.resolveChat(actor, oneLinkRoute)).resolves.toMatchObject({
+    apiKey: 'synthetic-fallback-key',
+    providerConfigId: oneLink.id,
+  });
+  await f.setEnabled(true, true);
+  await expect(bridge.assertNewDispatch(localSnapshot)).resolves.toBeUndefined();
+  await f.setEnabled(false);
+  expect(await bridge.providers(actor)).toMatchObject({
+    customProvidersEnabled: false,
+    customProvidersAllowLoopback: false,
+  });
+  await custom.deleteProvider(actor.userId, loopback.id);
+  expect((await bridge.providers(actor)).customProviders.map(({ id }) => id)).toEqual([
+    publicCard.id,
+  ]);
+});
+
+it('keeps music preset-only, rejects a pure expand image default and validates both model namespaces', async () => {
+  const f = await fixture();
+  const { actor, bridge, custom } = f;
+  await f.setEnabled(true);
+  const original = await bridge.save(actor, 0, 'synthetic-onelink-key');
+  await f.pool.query(
+    "INSERT INTO mio_provider_catalog_models(raw_model_id,category,user_visible) VALUES('Song','music',true)",
+  );
+  await f.pool.query(
+    "INSERT INTO mio_provider_platform_defaults(usage,raw_model_id) VALUES('music','Song')",
+  );
+  const card = await f.card('Music');
+  const { model } = await custom.createModel(actor.userId, card.id, {
+    rawModelId: 'vendor/SONG',
+    usage: 'music',
+  });
+  const { items, defaults } = await bridge.models(actor, 'music');
+  expect(defaults.find((item) => item.usage === 'music')).toMatchObject({
+    modelRef: items.find((item) => item.providerKind === 'onelink')?.modelRef,
+    source: 'platform',
+    effective: false,
+    unavailableReason: 'ADAPTER_PENDING',
+  });
+  await bridge.settings(actor, original.revision, { enabled: false });
+  const catalog = await bridge.models(actor, 'music');
+  expect(catalog.items).toEqual([
+    expect.objectContaining({
+      modelRef: model.modelRef,
+      music: {
+        runnable: false,
+        selectable: true,
+        enabled: true,
+        unavailableReason: 'ADAPTER_PENDING',
+      },
+    }),
+  ]);
+  expect(catalog.defaults.find((item) => item.usage === 'music')).toMatchObject({
+    modelRef: model.modelRef,
+    source: 'platform',
+    effective: false,
+    unavailableReason: 'ADAPTER_PENDING',
+  });
+  await expect(bridge.selectChat(actor)).rejects.toMatchObject({ code: 'MODEL_DEFAULT_NOT_SET' });
+  await expect(
+    custom.createModel(actor.userId, card.id, {
+      rawModelId: 'expand',
+      usage: 'image',
+      operation: 'image.outpaint',
+      driver: 'kling-images',
+      isDefault: true,
+    }),
+  ).rejects.toMatchObject({ code: 'MODEL_USAGE_UNSUPPORTED' });
+  expect(isValidModelRef(model.modelRef)).toBe(true);
+  expect(isValidModelRef('onelink:model:' + model.modelKey)).toBe(true);
+  expect(isValidModelRef('onelink:model:legacy')).toBe(false);
+  expect(isValidModelRef('custom:model:' + model.modelKey + '/x')).toBe(false);
+});
+
+it('counts the saved OneLink directory for the card after a failed discovery and while disabled', async () => {
+  const f = await fixture();
+  const { actor, bridge, discoverTransport } = f;
+  const catalogState = vi.spyOn(f.store, 'catalogState');
+  expect((await bridge.providers(actor)).onelink).toBeNull();
+  expect(catalogState).not.toHaveBeenCalled();
+
+  await f.setEnabled(true);
+  const custom = await f.card('Pinned custom', -2_147_483_648);
+  const original = await bridge.save(actor, 0, 'synthetic-card-key');
+  await f.store.importRoutes(
+    ['visible-first', 'visible-second'].map((rawId) => makeChatRouteFixture(rawId, 'openai')),
+  );
+  discoverTransport
+    .mockResolvedValueOnce(
+      Response.json({ data: [{ id: 'visible-first' }, { id: 'visible-second' }] }),
+    )
+    .mockResolvedValueOnce(Response.json({ error: 'upstream failed' }, { status: 503 }));
+  expect(await bridge.discover(actor)).toMatchObject({ status: 'connected' });
+  expect(await bridge.discover(actor)).toMatchObject({ status: 'failed' });
+  const configured = (await bridge.get(actor))!;
+  expect(configured.catalog).toMatchObject({ current: true, stale: true });
+  const disabled = await bridge.settings(actor, configured.revision, {
+    enabled: false,
+    defaultImageWatermark: true,
+    defaultVideoWatermark: true,
+  });
+  const cards = await bridge.providers(actor);
+  expect(cards.onelink).toMatchObject({
+    id: original.id,
+    enabled: false,
+    revision: disabled.revision,
+    modelCount: 2,
+    defaultImageWatermark: true,
+    defaultVideoWatermark: true,
+  });
+  expect(cards.customProviders).toEqual([
+    expect.objectContaining({ id: custom.id, enabled: true, modelCount: 0 }),
+  ]);
+  expect(cards.onelink!.sortOrder).toBeLessThan(cards.customProviders[0]!.sortOrder);
+  expect((await bridge.models(actor)).items).toEqual([]);
+  expect((await bridge.catalog(actor)).items).toHaveLength(2);
+  expect(await bridge.get(actor)).not.toHaveProperty('modelCount');
+  expect(await bridge.get(actor)).not.toHaveProperty('sortOrder');
+  expect(discoverTransport).toHaveBeenCalledTimes(2);
+});

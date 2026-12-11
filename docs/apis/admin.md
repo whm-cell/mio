@@ -434,6 +434,34 @@
 
 副作用：在单事务内按乐观锁写入 `mio_admin_global_settings` 并记录 `action='settings.global.update'`、`target_id='auth'` 的审计日志（`summary`、`before_state` 与 `after_state` 均绝不写入 `smsBypassCode` 明文，仅以 `smsBypassCodeMasked` 保存前两位加 `****` 或 `null`）；事务提交后立即热更新内存认证策略快照，无需重启服务即可作用于下一次认证请求（详见[认证 HTTP 契约](auth.md)）。
 
+## GET /api/v1/admin/settings/custom-providers
+
+身份：当前登录管理员。
+
+输入：无查询参数。
+
+成功：200 `{enabled,allowLoopback,revision,updatedBy,updatedAt}`。首次设置前两个开关均为 `false`，`revision=0`，更新人和时间均为 null。
+
+错误：见本域共同约定。
+
+副作用：读取自定义服务商策略。
+
+## PATCH /api/v1/admin/settings/custom-providers
+
+身份：当前登录管理员。
+
+输入：`{expectedRevision,enabled,allowLoopback?}`。版本为读取到的非负整数，`enabled` 必填，`allowLoopback` 可选，两个开关均为布尔值。`enabled=true` 时省略 `allowLoopback` 会保留原值，首次写入默认为 `false`。`enabled=false` 时自动将 `allowLoopback` 设为 `false`。同时提交 `enabled=false` 和 `allowLoopback=true` 会被拒绝。
+
+成功：200 返回更新后的策略。首次写入版本为 1，此后每次成功更新递增 1。
+
+错误：400 `ADMIN_INPUT_INVALID` 或 409 `SETTINGS_CONFLICT`。冲突后重新读取策略即可取得最新版本。
+
+副作用：在同一事务更新策略并写入 `action=custom_provider_policy.update`、`target_id=custom_provider_policy` 的审计记录，前后状态均包含 `enabled`、`allowLoopback` 和 `revision`。关闭 `enabled` 后立即停止受理新自定义请求，保留已在途任务、用户配置和历史作品。
+
+`allowLoopback` 只开放 Mio 插件进程所在网络环境的回环地址。关闭后立即拒绝发往回环的新请求。私网、链路本地及云元数据地址始终禁止。[自定义服务商](../providers.md#自定义服务商)
+
+已有环境用 `pnpm custom-providers:migrate --apply` 升级策略表。已有行的 `allowLoopback` 默认为 `false`，原有修订和更新信息保留。
+
 ## GET /api/v1/admin/compute/summary
 
 身份：当前登录管理员。

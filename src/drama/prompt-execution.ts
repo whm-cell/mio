@@ -4,7 +4,7 @@ import { createLogger, summarizeModelValidationIssues } from '@mio/foundation/lo
 import type { ModelValidationIssue } from '@mio/foundation/logging';
 import type { PromptResult, PromptRuntime } from '../prompts/runner.ts';
 import type { StructuredPromptSpec } from '../prompts/contracts.ts';
-import { ProviderError } from '../providers/contracts.ts';
+import { isProviderDispatchPolicyError, ProviderError } from '../providers/contracts.ts';
 import type { ChatRuntimeSnapshot, ModelObservation } from '../providers/contracts.ts';
 import type { ClaimedTask } from './tasks.ts';
 
@@ -22,18 +22,17 @@ interface DramaPromptPorts {
 
 export function isChatRouteAvailabilityFailure(error: unknown): error is ProviderError {
   return (
-    error instanceof ProviderError &&
-    (error.code === 'CUSTOM_PROVIDER_DISABLED' ||
-      error.code === 'CUSTOM_PROVIDER_LOOPBACK_DISABLED' ||
-      (error.status === HTTP_STATUS.CONFLICT &&
-        [
-          'MODEL_HIDDEN',
-          'MODEL_NOT_FOUND',
-          'MODEL_ROUTE_DISABLED',
-          'ADAPTER_PENDING',
-          'MODEL_DISABLED',
-          'PROVIDER_DISABLED',
-        ].includes(error.code)))
+    isProviderDispatchPolicyError(error) ||
+    (error instanceof ProviderError &&
+      error.status === HTTP_STATUS.CONFLICT &&
+      [
+        'MODEL_HIDDEN',
+        'MODEL_NOT_FOUND',
+        'MODEL_ROUTE_DISABLED',
+        'ADAPTER_PENDING',
+        'MODEL_DISABLED',
+        'PROVIDER_DISABLED',
+      ].includes(error.code))
   );
 }
 

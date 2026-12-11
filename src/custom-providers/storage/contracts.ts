@@ -1,4 +1,4 @@
-import { supportsCustomChatAuth } from '../../integrations/onelink/chat.ts';
+import { supportsCustomChatAuth } from '../../integrations/outbound/auth.ts';
 import type {
   AdaptationCapabilityMetadata,
   Category,

@@ -9,13 +9,15 @@ import type {
   ImageOperation,
   ImageRouteConfig,
 } from '../../generations/image/contracts.ts';
+import type { CustomProviderEndpoint } from '../../providers/contracts.ts';
+import { ASYNC_TASK_ID, createImageRequestTarget } from '../outbound/image.ts';
 import { withPublicHttps } from './public-https.ts';
 import { createRoutedKlingImageProtocol } from './kling/index.ts';
+import { ONELINK_ORIGIN } from './models.ts';
 import { submitOpenAiImage } from './openai/index.ts';
 import {
   ASYNC_QUERY_FAILED,
   ASYNC_QUERY_RETRY,
-  ASYNC_TASK_ID,
   sanitizeAsyncObservation,
   validBase64,
 } from './shared/index.ts';
@@ -57,6 +59,7 @@ export function defaultRouteAsyncTransport(
   readImage?: ReadImage,
   download: typeof withPublicHttps = withPublicHttps,
   resultMode: ImageResultMode = 'buffer',
+  endpoint?: CustomProviderEndpoint,
 ): AsyncImageTransport | undefined {
   return defaultRouteAsyncFactory(route.driver)?.(
     route,
@@ -64,6 +67,7 @@ export function defaultRouteAsyncTransport(
     readImage,
     download,
     resultMode,
+    createImageRequestTarget(route.driver, ONELINK_ORIGIN, endpoint),
   );
 }
 
@@ -75,9 +79,11 @@ export function createRoutedImageProtocol(
   asyncTransport?: AsyncImageTransport,
   download: typeof withPublicHttps = withPublicHttps,
   resultMode: ImageResultMode = 'buffer',
+  endpoint?: CustomProviderEndpoint,
 ) {
   if (!isImageDriver(route?.driver) || !IMAGE_OPERATIONS.includes(operation as ImageOperation))
     throw new Error('IMAGE_PROTOCOL_UNSUPPORTED');
+  const target = createImageRequestTarget(route.driver, ONELINK_ORIGIN, endpoint);
   return {
     async submitAsync(
       input: ImageInput,
@@ -191,6 +197,7 @@ export function createRoutedImageProtocol(
             bounded,
             transport,
             read ?? readImage,
+            target,
           );
         case 'volcengine-ark-images':
           return submitVolcengineImage(
@@ -203,6 +210,7 @@ export function createRoutedImageProtocol(
             read ?? readImage,
             download,
             resultMode,
+            target,
           );
         case 'vidu-images':
         case 'kling-images':

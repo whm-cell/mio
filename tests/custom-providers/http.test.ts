@@ -463,3 +463,136 @@ it('keeps later valid IDs when short and unicode escapes in an invalid ID do not
     await f.close();
   }
 });
+
+it('publishes five fixed image templates and only persists server-owned route declarations', async () => {
+  const f = await fixture();
+  try {
+    const endpoint = '/custom/image-templates';
+    await expectError(await f.request(endpoint, 'GET', undefined, 'unknown'), 401, 'UNAUTHORIZED');
+    await expectError(await f.request(endpoint, 'POST', {}), 405, 'METHOD_NOT_ALLOWED');
+    await expectError(await f.request(`${endpoint}?category=image`), 400, 'QUERY_INVALID');
+    const response = await f.request(endpoint);
+    expect(response.status).toBe(200);
+    const { templates } = await response.json();
+    expect(templates).toMatchObject([
+      {
+        name: 'OpenAI Images',
+        driver: 'openai-images',
+        operation: 'image.generate',
+        submitPath: '/images/generations',
+        editPath: '/images/edits',
+        queryPathTemplate: null,
+        paramSpec: { supportedOperations: ['generate', 'edit'], allowMaskPng: true },
+      },
+      {
+        driver: 'volcengine-ark-images',
+        operation: 'image.generate',
+        submitPath: '/images/generations',
+        queryPathTemplate: null,
+      },
+      {
+        driver: 'vidu-images',
+        operation: 'image.generate',
+        submitPath: '/reference2image',
+        queryPathTemplate: '/tasks/{task_id}/creations',
+      },
+      {
+        driver: 'kling-images',
+        operation: 'image.generate',
+        submitPath: '/images/generations',
+        queryPathTemplate: '/images/generations/{task_id}',
+      },
+      {
+        driver: 'kling-images',
+        operation: 'image.outpaint',
+        submitPath: '/images/editing/expand',
+        queryPathTemplate: '/images/editing/expand/{task_id}',
+        paramSpec: { supportedOperations: ['outpaint'], allowOutpaintGeometry: true },
+      },
+    ]);
+    await f.switchPolicy(true, 0);
+    const cardResponse = await f.request('/custom', 'POST', cardInput);
+    expect(cardResponse.status).toBe(201);
+    const card = await cardResponse.json();
+    const path = `/custom/${card.id}/models`;
+    const input = {
+      rawModelId: 'relay/images',
+      usage: 'image',
+      driver: 'openai-images',
+      operation: 'image.generate',
+    };
+    for (const patch of [
+      { operation: undefined },
+      { driver: 'unsupported' },
+      { operation: 'image.edit' },
+    ]) {
+      await expectError(
+        await f.request(path, 'POST', { ...input, ...patch }),
+        400,
+        'MODEL_USAGE_UNSUPPORTED',
+      );
+    }
+    await expectError(
+      await f.request(path, 'POST', { ...input, submitPath: '/own/endpoint' }),
+      400,
+      'BODY_INVALID',
+    );
+    const created = await f.request(path, 'POST', { ...input, isDefault: true });
+    expect(created.status).toBe(201);
+    const { model } = await created.json();
+    expect(model).toMatchObject({
+      usage: 'image',
+      driver: input.driver,
+      operation: input.operation,
+      submitPath: templates[0].submitPath,
+      editPath: templates[0].editPath,
+      queryPathTemplate: null,
+      paramSpec: templates[0].paramSpec,
+      requestDefaults: templates[0].requestDefaults,
+      outputSpec: templates[0].outputSpec,
+      declarationVersion: 1,
+      isDefault: true,
+      capabilityMetadata: { image: { modes: ['generate', 'edit'], mask: { format: 'png' } } },
+    });
+    const modelPath = `${path}/${model.modelKey}`;
+    const expand = { driver: 'kling-images', operation: 'image.outpaint' };
+    await expectError(
+      await f.request(modelPath, 'PATCH', { ...expand, isDefault: true }),
+      409,
+      'MODEL_USAGE_UNSUPPORTED',
+    );
+    await expectError(
+      await f.request(modelPath, 'PATCH', { ...expand, queryPathTemplate: '/override/{task_id}' }),
+      400,
+      'BODY_INVALID',
+    );
+    const updated = await f.request(modelPath, 'PATCH', expand);
+    expect(updated.status).toBe(200);
+    expect(await updated.json()).toMatchObject({
+      model: {
+        modelRef: model.modelRef,
+        driver: expand.driver,
+        operation: expand.operation,
+        submitPath: templates[4].submitPath,
+        queryPathTemplate: templates[4].queryPathTemplate,
+        editPath: null,
+        paramSpec: templates[4].paramSpec,
+        requestDefaults: templates[4].requestDefaults,
+        outputSpec: templates[4].outputSpec,
+        capabilityMetadata: {
+          image: {
+            modes: ['outpaint'],
+            geometry: { unit: 'pixels' },
+            async: { operations: ['outpaint'] },
+          },
+        },
+        declarationVersion: 2,
+        isDefault: false,
+      },
+    });
+    const active = await f.pool.query('SELECT usage FROM mio_custom_provider_active_defaults');
+    expect(active.rows).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});

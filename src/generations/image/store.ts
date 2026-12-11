@@ -230,7 +230,12 @@ export class GenerationStore {
     command: GenerationRequest,
     admitted: Pick<
       ImageAdmissionSnapshot,
-      'providerConfigId' | 'providerRevision' | 'credentialVersion' | 'catalogVersion'
+      | 'providerKind'
+      | 'providerConfigId'
+      | 'providerRevision'
+      | 'credentialVersion'
+      | 'catalogVersion'
+      | 'endpoint'
     > &
       ReturnType<typeof imageCandidateAdmission>,
     snapshot: AccountCredentialSnapshot,

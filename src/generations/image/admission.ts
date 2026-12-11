@@ -237,11 +237,12 @@ function capability(
   requestedOperation: ImageOperation | undefined,
   imageCount: number,
   defaultImageWatermark: boolean,
+  providerKind: ImageAdmissionSnapshot['providerKind'],
 ) {
   const route = snapshot.route;
   if (
     !isImageDriver(snapshot.profile) ||
-    !validateImageRouteConfig(route) ||
+    !validateImageRouteConfig(route, providerKind) ||
     route.driver !== snapshot.profile
   )
     throw new ProviderError(HTTP_STATUS.CONFLICT, 'ADAPTER_PENDING');
@@ -563,6 +564,7 @@ export function createGenerationAdmission(
                 operation,
                 ids.length,
                 snapshot.defaultImageWatermark,
+                snapshot.providerKind,
               ),
             },
           ];
@@ -606,13 +608,19 @@ export function createGenerationAdmission(
           inputError();
         }
         const async = input.async ? capabilityMetadata.image?.async : undefined;
+        const modelRef =
+          'modelRef' in candidate
+            ? candidate.modelRef
+            : snapshot.providerKind === 'custom'
+              ? routeIdentity
+              : modelReference(modelKey);
         candidates.push({
           modelId,
           modelKey,
           vendor,
           profile,
           adaptationVersion,
-          modelRef: modelReference(modelKey),
+          modelRef,
           route,
           input,
           ...(async === undefined ? {} : { async }),
@@ -668,11 +676,17 @@ export function createGenerationAdmission(
         )
       )
         inputError();
+      const { providerKind, providerConfigId, credentialVersion, credential, endpoint } = snapshot;
+      const account = {
+        providerConfigId,
+        credentialVersion,
+        ...(providerKind === undefined ? {} : { providerKind }),
+      };
       const admitted = {
-        providerConfigId: snapshot.providerConfigId,
+        ...account,
         providerRevision: snapshot.providerRevision,
-        credentialVersion: snapshot.credentialVersion,
         catalogVersion: snapshot.catalogVersion,
+        ...(endpoint === undefined ? {} : { endpoint }),
         ...imageCandidateAdmission(active),
       };
       tool?.signal.throwIfAborted();
@@ -683,11 +697,7 @@ export function createGenerationAdmission(
         hash,
         command,
         admitted,
-        model ?? {
-          providerConfigId: snapshot.providerConfigId,
-          credentialVersion: snapshot.credentialVersion,
-          credential: snapshot.credential,
-        },
+        { ...account, credential },
         existingRequest,
       );
       return store.imageGet(actor.userId, id);

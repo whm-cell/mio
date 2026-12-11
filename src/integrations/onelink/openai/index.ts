@@ -1,10 +1,11 @@
 import { resolveImageWireSize } from '../../../generations/image/contracts.ts';
 import type { ImageInput, ImageRouteConfig } from '../../../generations/image/contracts.ts';
+import { createImageRequestTarget } from '../../outbound/image.ts';
+import { ONELINK_ORIGIN } from '../models.ts';
 import {
   extractRequestId,
   extractUsage,
   imageExtension,
-  joinOneLinkPath,
   jsonObject,
   readSyncJsonPayload,
   rejectSyncHttp,
@@ -75,24 +76,23 @@ export async function submitOpenAiImage(
   bounded: AbortSignal,
   transport: typeof fetch,
   read?: ReadImage,
+  target = createImageRequestTarget('openai-images', ONELINK_ORIGIN),
 ): Promise<ImageSubmission> {
   const observation: ImageObservation = {};
   const observed = () => (Object.keys(observation).length ? { observation } : {});
-  let endpoint: string | null;
-  let headers: Record<string, string>;
+  const edit = operation === 'edit' || operation === 'outpaint';
+  const endpoint = target.submitUrl(edit ? route.editPath : route.submitPath);
+  if (!endpoint) return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
+  let headers: HeadersInit;
   let body: BodyInit;
   try {
-    if (operation === 'edit' || operation === 'outpaint') {
-      endpoint = route.editPath ? joinOneLinkPath(route.editPath, 'openai-images') : null;
-      if (!endpoint) return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
+    if (edit) {
       const form = await buildOpenAiEditFormData(route, input, operation, bounded, read);
       if (!form) return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
       body = form;
-      headers = { Authorization: `Bearer ${apiKey}` };
+      headers = target.headers(apiKey);
     } else {
-      endpoint = joinOneLinkPath(route.submitPath, 'openai-images');
-      if (!endpoint) return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
-      headers = { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' };
+      headers = target.headers(apiKey, 'application/json');
       const wire = resolveImageWireSize(route, input);
       const payload: Record<string, string | number> = { model: input.model, prompt: input.prompt };
       for (const key of OPENAI_IMAGE_OPTIONAL_FIELDS) {

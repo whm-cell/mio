@@ -31,14 +31,11 @@ import {
   snapshotMaxTokens as providerSnapshotMaxTokens,
 } from '../providers/contracts.ts';
 import { ONELINK_ORIGIN } from '../integrations/onelink/models.ts';
-import {
-  chatTransport,
-  customChatTransport,
-  isChatContextOverflow,
-  supportsCustomChatAuth,
-} from '../integrations/onelink/chat.ts';
-import type { ChatResponseFacts } from '../integrations/onelink/chat.ts';
-import { parseCustomProviderBaseUrl } from '../integrations/onelink/public-https.ts';
+import { chatTransport } from '../integrations/onelink/chat.ts';
+import { supportsCustomChatAuth } from '../integrations/outbound/auth.ts';
+import { customChatTransport, isChatContextOverflow } from '../integrations/outbound/chat.ts';
+import type { ChatResponseFacts } from '../integrations/outbound/chat.ts';
+import { parseCustomProviderBaseUrl } from '../integrations/outbound/http.ts';
 import { prepareVisionRequest, visionAttachmentStore } from './vision-request.ts';
 
 declare module '@deepseek-ai/dsh-llm' {

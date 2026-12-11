@@ -1,5 +1,6 @@
 import { videoCapabilityModes } from './onelink/video-route.ts';
 import { SMART_UPSCALE_SIZES } from '../generations/image/contracts.ts';
+import type { ImageRouteConfig } from '../generations/image/contracts.ts';
 import { categories } from './contracts.ts';
 import type {
   Category,
@@ -285,6 +286,33 @@ function catalogImageCandidate(context: CatalogContext, id: string) {
     image,
     preference,
     reason: platformRouteError(image, preference, context.videoRuntime),
+  };
+}
+
+/** The DSH model list exposes wire capabilities shared by every image provider. */
+export function imageModelListItem(
+  model: { modelRef: string; modelId: string; name: string },
+  route: ImageRouteConfig,
+) {
+  const { paramSpec, requestDefaults, requiresAsync } = route;
+  return {
+    ...model,
+    vendor: route.vendor,
+    driver: route.driver,
+    supportedOperations: [...paramSpec.supportedOperations],
+    requiresAsync,
+    maxN: paramSpec.maxN,
+    allowExplicitN: paramSpec.allowExplicitN !== false,
+    allowedSizes: paramSpec.allowedSizes ? [...paramSpec.allowedSizes] : null,
+    defaultSize: requestDefaults.defaultSize ?? null,
+    allowCustomDimensions: paramSpec.allowCustomDimensions,
+    allowedAspectRatios: [...paramSpec.allowedAspectRatios],
+    maxReferenceImages: paramSpec.maxReferenceImages,
+    allowGenerateReferences: paramSpec.allowGenerateReferences,
+    allowMaskPng: paramSpec.allowMaskPng,
+    allowedQualities: [...paramSpec.allowedQualities],
+    allowedBackgrounds: [...paramSpec.allowedBackgrounds],
+    allowedOutputFormats: [...paramSpec.allowedOutputFormats],
   };
 }
 

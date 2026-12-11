@@ -17,7 +17,7 @@ import { GenerationError } from '../errors.ts';
 import { createGenerationAdmission } from './admission.ts';
 import { createGenerationRunner } from './runner.ts';
 import { cleanCompletedGeneration } from './materialize.ts';
-import type { GenerationTransports } from './runner.ts';
+import type { GenerationTransports, ImageExecutionProvider } from './runner.ts';
 
 const log = createLogger('app', 'generations');
 const NETWORK_CONCURRENCY = 4;
@@ -27,9 +27,10 @@ export async function createGenerationService(
   store: GenerationStore,
   objects: GenerationObjects,
   config: GenerationConfig,
-  provider: () => ProviderService | undefined,
+  provider: () =>
+    | (Pick<ProviderService, 'snapshotImage' | 'snapshotSceneImage'> & ImageExecutionProvider)
+    | undefined,
   transports: GenerationTransports = {},
-  admissionProvider: Parameters<typeof createGenerationAdmission>[2] = provider,
 ) {
   if (!objects.putImage) throw new Error('GENERATION_CONFIG: image object writes required');
   const files = new GenerationFiles(config.dataDirectory);
@@ -67,12 +68,11 @@ export async function createGenerationService(
     ]);
     return waitForObjectHead(() => objects.head(key, bounded), bounded);
   };
-  const hasInjectedAsyncTransport = transports.asyncTransport !== undefined;
   const create = createGenerationAdmission(
     store,
     head,
-    admissionProvider,
-    hasInjectedAsyncTransport,
+    provider,
+    transports.asyncTransport !== undefined,
   );
   let cleanup: Promise<void> | undefined;
   let cleanupCursor: string | undefined;

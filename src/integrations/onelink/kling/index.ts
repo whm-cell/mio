@@ -1,21 +1,20 @@
 import sharp from 'sharp';
-import { KLING_EXPAND_SUBMIT_PATH } from '../../../generations/image/contracts.ts';
+import { KLING_EXPAND_PATHS } from '../../../generations/image/contracts.ts';
 import type { ImageGeometry, ImageRouteConfig } from '../../../generations/image/contracts.ts';
+import { ASYNC_TASK_ID, createImageRequestTarget } from '../../outbound/image.ts';
+import { ONELINK_ORIGIN } from '../models.ts';
 import { withPublicHttps } from '../public-https.ts';
 import {
   ASYNC_QUERY_FAILED,
   ASYNC_QUERY_RETRY,
   ASYNC_QUERY_UNKNOWN,
-  ASYNC_TASK_ID,
   asyncResponseObservation,
-  joinOneLinkPath,
   jsonObject,
   observeAsyncImageQuery,
   readAsyncJson,
   readAsyncQueryImages,
   readAsyncQueryResponse,
   rejectAsyncSubmissionHttp,
-  substituteTaskId,
 } from '../shared/index.ts';
 import type {
   AsyncImageErrorCategory,
@@ -81,13 +80,14 @@ export function createRoutedKlingImageProtocol(
   readImage?: ReadImage,
   download: typeof withPublicHttps = withPublicHttps,
   resultMode: ImageResultMode = 'buffer',
+  target = createImageRequestTarget('kling-images', ONELINK_ORIGIN),
 ): AsyncImageTransport {
   return {
     async submit(input, apiKey, signal) {
-      const endpoint = joinOneLinkPath(route.submitPath, 'kling-images');
+      const endpoint = target.submitUrl(route.submitPath);
       const refs = input.images ?? (input.image ? [input.image] : []);
       const refFormat = route.requestDefaults.referenceFormat ?? null;
-      const expands = route.submitPath === KLING_EXPAND_SUBMIT_PATH;
+      const expands = route.submitPath === KLING_EXPAND_PATHS[target.providerKind].submitPath;
       if (
         !endpoint ||
         input.async !== true ||
@@ -134,7 +134,7 @@ export function createRoutedKlingImageProtocol(
           method: 'POST',
           redirect: 'error',
           signal,
-          headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+          headers: target.headers(apiKey, 'application/json'),
           body: JSON.stringify(body),
         });
         const parsed = await readAsyncJson(response);
@@ -166,14 +166,14 @@ export function createRoutedKlingImageProtocol(
       }
     },
     async query(input, apiKey, upstreamTaskId, _queryAttempt, signal) {
-      const endpoint = substituteTaskId(route.queryPathTemplate, upstreamTaskId, 'kling-images');
+      const endpoint = target.queryUrl(route.queryPathTemplate, upstreamTaskId);
       if (!endpoint) return observeAsyncImageQuery(ASYNC_QUERY_UNKNOWN);
       try {
         const response = await transport(endpoint, {
           method: 'GET',
           redirect: 'error',
           signal,
-          headers: { Authorization: `Bearer ${apiKey}` },
+          headers: target.headers(apiKey),
         });
         const result = await readAsyncQueryResponse(response);
         if ('state' in result) return result;

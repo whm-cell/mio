@@ -6,7 +6,12 @@ import type { PoolClient } from 'pg';
 import { withAuthTransaction } from '../../auth/transaction.ts';
 import type { ProviderConfig } from '../../providers/config.ts';
 import { ProviderError } from '../../providers/contracts.ts';
-import type { AccountCredentialSnapshot, Category } from '../../providers/contracts.ts';
+import type {
+  AccountCredentialSnapshot,
+  Category,
+  ImageTaskCredentialTarget,
+} from '../../providers/contracts.ts';
+import type { CredentialEnvelope } from '../../providers/credentials.ts';
 import {
   CUSTOM_PROVIDER_LIMIT,
   type CreateCustomModel,
@@ -40,6 +45,9 @@ interface ActiveDefaultRow {
 }
 type CredentialPolicy = { policy_enabled: boolean; policy_allow_loopback: boolean };
 type CredentialLookup = CredentialPolicy & (ProviderCredentialRow | { id: null });
+type ImageAdmissionRow = CredentialPolicy &
+  ((ModelRow & CredentialEnvelope & { provider: ProviderPublicRow }) | { model_key: null });
+const credentialColumns = 'p.cipher_format,p.master_key_id,p.nonce,p.ciphertext,p.auth_tag';
 
 function requireRevision(row: ProviderPublicRow, expected: number): void {
   if (row.revision !== expected)
@@ -256,18 +264,60 @@ export class CustomProviderStore {
     return row ? { provider: providerView(row.provider), model: modelView(row) } : null;
   }
 
+  async findImageAdmission(ownerId: string, modelKey: string) {
+    // Route, endpoint and encrypted credential are frozen from one MVCC snapshot.
+    const { rows } = await this.pool.query<ImageAdmissionRow>(
+      `SELECT coalesce(policy.enabled,false) AS policy_enabled,
+        coalesce(policy.allow_loopback,false) AS policy_allow_loopback,m.*,
+        (SELECT to_jsonb(card) FROM (SELECT ${publicProviderColumns}) card) AS provider,
+        ${credentialColumns}
+      FROM (VALUES (1)) AS singleton(id)
+      LEFT JOIN mio_custom_provider_policy policy ON policy.id=singleton.id
+      LEFT JOIN mio_custom_provider_models m ON policy.enabled AND m.owner_id=$1 AND m.model_key=$2
+        AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts WHERE user_id=$1)
+      LEFT JOIN mio_custom_provider_configs p ON p.id=m.provider_id AND p.owner_id=m.owner_id`,
+      [ownerId, modelKey],
+    );
+    const row = rows[0]!;
+    if (!row.policy_enabled)
+      throw new ProviderError(HTTP_STATUS.FORBIDDEN, 'CUSTOM_PROVIDER_DISABLED');
+    if (row.model_key === null) return null;
+    const provider = row.provider;
+    if (!provider.enabled) throw new ProviderError(HTTP_STATUS.CONFLICT, 'PROVIDER_DISABLED');
+    if (!provider.has_key)
+      throw new ProviderError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'PROVIDER_CREDENTIAL_UNAVAILABLE');
+    const target = requireCustomProviderTarget(provider.base_url, row.policy_allow_loopback);
+    return {
+      model: modelView(row),
+      account: {
+        ...snapshotCustomCredential({ ...row, ...provider }),
+        endpoint: { ...target, authMode: provider.auth_mode },
+        defaultImageWatermark: provider.default_image_watermark,
+        providerRevision: provider.revision,
+        catalogVersion: null,
+      },
+    };
+  }
+
   async createModel(ownerId: string, providerId: string, input: CreateCustomModel) {
-    return this.mutate(async (client) => {
+    return this.mutate(async (client, policy) => {
       const provider = await this.lockProvider(client, ownerId, providerId);
-      const model = await insertModel(client, ownerId, provider, input);
+      const model = await insertModel(client, ownerId, provider, input, policy.allowLoopback);
       return { model: modelView(model), revision: provider.revision };
     });
   }
 
   async patchModel(ownerId: string, providerId: string, modelKey: string, patch: CustomModelPatch) {
-    return this.mutate(async (client) => {
+    return this.mutate(async (client, policy) => {
       const provider = await this.lockProvider(client, ownerId, providerId);
-      const model = await updateModel(client, ownerId, provider, modelKey, patch);
+      const model = await updateModel(
+        client,
+        ownerId,
+        provider,
+        modelKey,
+        patch,
+        policy.allowLoopback,
+      );
       return { model: modelView(model), revision: provider.revision };
     });
   }
@@ -310,16 +360,20 @@ export class CustomProviderStore {
     await update(this.pool, ownerId, usage, 'onelink', providerId);
   }
 
-  private async findCredential(ownerId: string, id: string): Promise<CredentialLookup> {
+  private async findCredential(
+    ownerId: string,
+    id: string,
+    admittedTask = false,
+  ): Promise<CredentialLookup> {
     const { rows } = await this.pool.query<CredentialLookup>(
       `SELECT coalesce(policy.enabled,false) AS policy_enabled,
         coalesce(policy.allow_loopback,false) AS policy_allow_loopback,${publicProviderColumns},
-        p.cipher_format,p.master_key_id,p.nonce,p.ciphertext,p.auth_tag
+        ${credentialColumns}
       FROM (VALUES (1)) AS singleton(id)
       LEFT JOIN mio_custom_provider_policy policy ON policy.id=singleton.id
-      LEFT JOIN mio_custom_provider_configs p ON policy.enabled AND p.owner_id=$1 AND p.id=$2
+      LEFT JOIN mio_custom_provider_configs p ON (policy.enabled OR $3) AND p.owner_id=$1 AND p.id=$2
         AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts WHERE user_id=$1)`,
-      [ownerId, id],
+      [ownerId, id, admittedTask],
     );
     return rows[0]!;
   }
@@ -352,6 +406,20 @@ export class CustomProviderStore {
     const row = this.requireCredential(await this.findCredential(ownerId, id), credentialVersion);
     if (!row.enabled) throw new ProviderError(HTTP_STATUS.CONFLICT, 'PROVIDER_DISABLED');
     return this.openCredentialTarget(ownerId, row);
+  }
+
+  /** Admitted polling uses the current key for this card and the task's frozen endpoint. */
+  async getImageTaskCredential(
+    ownerId: string,
+    id: string,
+  ): Promise<ImageTaskCredentialTarget | null> {
+    const row = await this.findCredential(ownerId, id, true);
+    if (row.id === null) return null;
+    return {
+      apiKey: this.openAccountSnapshot(ownerId, snapshotCustomCredential(row)),
+      baseUrl: row.base_url,
+      authMode: row.auth_mode,
+    };
   }
 
   async snapshotAccount(

@@ -1,3 +1,4 @@
+import type { ImageRouteConfig } from '../../generations/image/contracts.ts';
 import { resolveModelDefault } from '../../providers/catalog.ts';
 import type { Category, ModelDefaultView } from '../../providers/contracts.ts';
 import type { ProviderCatalogState } from '../../providers/state.ts';
@@ -12,6 +13,7 @@ import { customModelIdMatchKeys } from '../storage/model-ids.ts';
 export type CustomModelGroup = {
   provider: CustomProviderView;
   models: CustomProviderModel[];
+  imageRoutes: ReadonlyMap<string, ImageRouteConfig> | undefined;
 };
 type DefaultCandidate = {
   providerKind: 'onelink' | 'custom';
@@ -24,16 +26,23 @@ export function customMusicSelectable(provider: CustomProviderView, model: Custo
   return provider.enabled && provider.hasKey && model.usage === 'music' && model.enabled;
 }
 
+function isSelectableCustomDefault(group: CustomModelGroup, model: CustomProviderModel) {
+  return (
+    (model.operation === 'image.generate' && group.imageRoutes?.has(model.modelKey) === true) ||
+    isCustomModelRunnable(group.provider, model) ||
+    customMusicSelectable(group.provider, model)
+  );
+}
+
 function customPlatformDefault(
-  provider: CustomProviderView,
+  group: CustomModelGroup,
   models: readonly CustomProviderModel[],
   target: string,
 ) {
   const [fullName, name] = customModelIdMatchKeys(target);
   let match: CustomProviderModel | undefined;
   for (const model of models) {
-    if (!isCustomModelRunnable(provider, model) && !customMusicSelectable(provider, model))
-      continue;
+    if (!isSelectableCustomDefault(group, model)) continue;
     const [fullModel, modelName] = customModelIdMatchKeys(model.rawModelId);
     if (fullModel === fullName) return model;
     if (name && name === modelName) match ??= model;
@@ -74,12 +83,11 @@ export function chooseProviderDefault(
         }
       : undefined;
   const target = state.platform_defaults.find((item) => item.usage === usage)?.raw_model_id;
-  for (const { provider, models } of groups) {
+  for (const group of groups) {
+    const { provider, models } = group;
     const matchingUsage = models.filter((model) => model.usage === usage);
     const personalModel = matchingUsage.find(
-      (model) =>
-        model.isDefault &&
-        (isCustomModelRunnable(provider, model) || customMusicSelectable(provider, model)),
+      (model) => model.isDefault && isSelectableCustomDefault(group, model),
     );
     if (personalModel) {
       candidates.push({
@@ -90,7 +98,7 @@ export function chooseProviderDefault(
       });
     }
     if (platformDefault === undefined && target !== undefined) {
-      const platformModel = customPlatformDefault(provider, matchingUsage, target);
+      const platformModel = customPlatformDefault(group, matchingUsage, target);
       if (platformModel)
         platformDefault = {
           providerKind: 'custom',

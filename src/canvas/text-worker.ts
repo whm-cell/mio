@@ -2,7 +2,7 @@ import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createLogger } from '@mio/foundation/logging';
 import { effectiveOutputBudget } from '../prompts/budget.ts';
-import { ProviderError, snapshotMaxTokens } from '../providers/contracts.ts';
+import { isProviderDispatchPolicyError, snapshotMaxTokens } from '../providers/contracts.ts';
 import type {
   CanvasExecutionStatus,
   ExecutionOutput,
@@ -112,8 +112,7 @@ async function runText(
   } catch (error) {
     if (task.userCancelled) return finish('cancelled', null);
     if (stop.aborted && !began) return deferExecution(store, row, 0);
-    if (error instanceof ProviderError && error.code === 'CUSTOM_PROVIDER_DISABLED')
-      return finish('failed', error.code);
+    if (isProviderDispatchPolicyError(error)) return finish('failed', error.code);
     if (!began && error instanceof HttpError && error.status < HTTP_STATUS.SERVICE_UNAVAILABLE)
       return finish('failed', error.code);
     if (began) return finish('unknown', 'CANVAS_TEXT_INTERRUPTED');

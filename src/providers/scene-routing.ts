@@ -1,6 +1,8 @@
 import { isKlingExpandRoute, SMART_UPSCALE_SIZES } from '../generations/image/contracts.ts';
+import type { ImageRouteConfig } from '../generations/image/contracts.ts';
 import { hasDefaultRouteAsyncTransport } from '../integrations/onelink/router.ts';
 import type {
+  AdaptationCapabilityMetadata,
   ModelPreference,
   PlatformRouteRecord,
   ProviderOperation,
@@ -132,6 +134,50 @@ export function platformDefaultDeclarationError(
   return platformDefaultRouteError(resolved, true);
 }
 
+/** Requirements shared by the platform declaration and a custom card's resolved route. */
+export function imageRouteSupportsScene(
+  route: ImageRouteConfig,
+  scene: DynamicSceneDefinition,
+  providerKind: 'onelink' | 'custom',
+): boolean {
+  const { driver, paramSpec, editPath, requiresAsync } = route;
+  if (scene.sceneKey === 'image.outpaint')
+    return isKlingExpandRoute(route, providerKind) && hasDefaultRouteAsyncTransport(driver);
+  if (scene.sceneKey === 'image.smart_upscale')
+    return (
+      paramSpec.maxReferenceImages >= 1 &&
+      ((paramSpec.supportedOperations.includes('edit') && Boolean(editPath)) ||
+        paramSpec.allowGenerateReferences === true) &&
+      SMART_UPSCALE_SIZES.some((size) => paramSpec.allowedSizes?.includes(size)) &&
+      (!requiresAsync || hasDefaultRouteAsyncTransport(driver))
+    );
+  if (scene.sceneKey === 'image.inpaint')
+    return (
+      NATIVE_PNG_MASK_IMAGE_DRIVERS.has(driver) &&
+      !requiresAsync &&
+      paramSpec.supportedOperations.includes('edit') &&
+      paramSpec.allowMaskPng === true &&
+      paramSpec.maxReferenceImages >= 1 &&
+      Boolean(editPath)
+    );
+  return true;
+}
+
+function imageSceneDeclarationError(
+  image: ResolvedImageRoute | undefined,
+  scene: DynamicSceneDefinition,
+  videoRuntime: boolean,
+) {
+  if (!image) return 'ADAPTER_PENDING';
+  if (scene.sceneKey !== 'image.outpaint') {
+    const reason = platformDefaultRouteError(image, videoRuntime);
+    if (reason !== null) return reason;
+  }
+  return imageRouteSupportsScene(image.route, scene, 'onelink')
+    ? null
+    : 'SCENE_MODEL_CAPABILITY_MISMATCH';
+}
+
 /** Check whether a route satisfies a vertical scene's required operation without checking user_visible. */
 export function sceneOperationDeclarationError(
   route: PlatformRouteRecord | undefined,
@@ -143,35 +189,8 @@ export function sceneOperationDeclarationError(
   switch (scene.requiredOperation) {
     case 'chat':
       return platformDefaultDeclarationError(route, 'chat');
-    case 'image.generate': {
-      const image = resolveImageRoute(route);
-      if (scene.sceneKey === 'image.outpaint') {
-        if (!image) return 'ADAPTER_PENDING';
-        return isKlingExpandRoute(image.route) && hasDefaultRouteAsyncTransport(image.route.driver)
-          ? null
-          : 'SCENE_MODEL_CAPABILITY_MISMATCH';
-      }
-      const error = platformDefaultRouteError(image, videoRuntime);
-      if (error !== null) return error;
-      const { driver, paramSpec, editPath, requiresAsync } = image!.route;
-      if (scene.sceneKey === 'image.smart_upscale')
-        return paramSpec.maxReferenceImages >= 1 &&
-          ((paramSpec.supportedOperations.includes('edit') && Boolean(editPath)) ||
-            paramSpec.allowGenerateReferences === true) &&
-          SMART_UPSCALE_SIZES.some((size) => paramSpec.allowedSizes?.includes(size)) &&
-          (!requiresAsync || hasDefaultRouteAsyncTransport(driver))
-          ? null
-          : 'SCENE_MODEL_CAPABILITY_MISMATCH';
-      if (scene.sceneKey !== 'image.inpaint') return null;
-      return NATIVE_PNG_MASK_IMAGE_DRIVERS.has(driver) &&
-        !requiresAsync &&
-        paramSpec.supportedOperations.includes('edit') &&
-        paramSpec.allowMaskPng === true &&
-        paramSpec.maxReferenceImages >= 1 &&
-        Boolean(editPath)
-        ? null
-        : 'SCENE_MODEL_CAPABILITY_MISMATCH';
-    }
+    case 'image.generate':
+      return imageSceneDeclarationError(resolveImageRoute(route), scene, videoRuntime);
     case 'video.generate':
       return videoRuntime ? platformDefaultDeclarationError(route, 'video') : 'ADAPTER_PENDING';
     case 'audio.tts':
@@ -202,8 +221,14 @@ export function* readySceneBindingModels(
 ) {
   for (const model of binding.models) {
     const route = model.routes.find((item) => item.operation === scene.requiredOperation);
-    if (route && sceneOperationDeclarationError(route, scene, videoRuntime) === null)
-      yield { model, route };
+    if (!route) continue;
+    if (scene.requiredOperation === 'image.generate') {
+      const image = resolveImageRoute(route);
+      if (image && imageSceneDeclarationError(image, scene, videoRuntime) === null)
+        yield { model, route, image };
+    } else if (sceneOperationDeclarationError(route, scene, videoRuntime) === null) {
+      yield { model, route, image: undefined };
+    }
   }
 }
 
@@ -216,17 +241,34 @@ export interface ResolvedSceneCandidate {
   readonly route: PlatformRouteRecord;
 }
 
-export type SceneRouteResolution =
-  | {
-      readonly ok: true;
-      readonly scene: DynamicSceneDefinition;
-      readonly revision: number;
-      readonly candidates: readonly ResolvedSceneCandidate[];
-    }
-  | {
-      readonly ok: false;
-      readonly code: 'SCENE_NOT_FOUND' | SceneUnavailableReason;
-    };
+interface ReadySceneRoute<Candidate> {
+  readonly ok: true;
+  readonly scene: DynamicSceneDefinition;
+  readonly revision: number;
+  readonly candidates: readonly Candidate[];
+}
+
+interface UnavailableSceneRoute {
+  readonly ok: false;
+  readonly code: 'SCENE_NOT_FOUND' | SceneUnavailableReason;
+}
+
+export interface ResolvedCustomSceneCandidate extends Omit<ResolvedSceneCandidate, 'route'> {
+  readonly modelName: string;
+  readonly route: ImageRouteConfig;
+  readonly capabilityMetadata: AdaptationCapabilityMetadata;
+  readonly adaptationVersion: number;
+}
+
+export type PlatformSceneRouteResolution =
+  ReadySceneRoute<ResolvedSceneCandidate> | UnavailableSceneRoute;
+
+export interface CustomSceneRouteResolution extends ReadySceneRoute<ResolvedCustomSceneCandidate> {
+  readonly providerKind: 'custom';
+  readonly providerName: string;
+}
+
+export type SceneRouteResolution = PlatformSceneRouteResolution | CustomSceneRouteResolution;
 
 export interface SceneExecutionFailure {
   readonly status?: number;

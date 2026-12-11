@@ -35,7 +35,7 @@ export function createProviderBridge(
   videoRuntime: boolean,
 ) {
   const text = createCustomTextRoutes(custom);
-  const scenes = createSceneRoutes(onelink, custom);
+  const scenes = createSceneRoutes(onelink, oneLinkStore, custom, whitelist, videoRuntime);
   const selectChatRoute: ProviderService['selectChatRoute'] = async (
     actor,
     modelRef,
@@ -146,7 +146,12 @@ export function createProviderBridge(
       );
       return {
         ...catalog,
-        scenes: projectSceneSources(catalog.scenes, state.scene_bindings!, groups),
+        scenes: projectSceneSources(
+          catalog.scenes,
+          state.scene_bindings!,
+          groups,
+          catalog.defaults.find(({ usage }) => usage === 'image')!,
+        ),
       };
     },
     async suggestionTargets(actor: ProviderPrincipal) {

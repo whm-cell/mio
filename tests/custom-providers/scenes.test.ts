@@ -34,7 +34,7 @@ const expand = 'image.outpaint';
 const resultUrl = 'https://scene-result.invalid/fixture.png';
 const onelinkSource = { providerKind: 'onelink', providerName: 'OneLinkAI' };
 
-async function fixture() {
+async function fixture(whitelist = true) {
   const f = await generationFixture();
   let customStore: Awaited<ReturnType<typeof createCustomProviderStore>> | undefined;
   let adminStore: Awaited<ReturnType<typeof createAdminStore>> | undefined;
@@ -69,7 +69,7 @@ async function fixture() {
     createdAt: now,
     updatedAt: now,
   };
-  const bridge = createProviderBridge(f.provider, f.providerStore, custom, true, false);
+  const bridge = createProviderBridge(f.provider, f.providerStore, custom, whitelist, false);
   const owner = f.actor.userId;
   const setPolicy = async (enabled: boolean, allowLoopback = false) => {
     const { revision } = await custom.policy();
@@ -247,15 +247,30 @@ it('uses the live six-slot OneLink binding first and keeps custom fallback behin
     ids.map((rawModelId) => ({ ...template, rawModelId })),
   );
   const custom = await f.card('Gateway Display', 0);
-  const last = await f.model(custom.id, 'other/supplier/LAST', {
+  const last = await f.model(custom.id, 'user/arbitrary-upscale', {
     driver: 'vidu-images',
-    displayName: 'Last slot display',
+    displayName: 'Default upscale display',
+    isDefault: true,
   });
-  const main = await f.model(custom.id, 'PLATFORM/MAIN', {
+  await f.model(custom.id, 'PLATFORM/MAIN', {
     driver: 'volcengine-ark-images',
     displayName: 'Main slot display',
   });
+  const queries = [
+    vi.spyOn(f.custom, 'policy'),
+    vi.spyOn(f.custom, 'listProviders'),
+    vi.spyOn(f.custom, 'listAllModels'),
+    vi.spyOn(f.custom, 'activeDefaults'),
+    vi.spyOn(f.providerStore, 'catalogState'),
+  ];
+  const bindingRead = vi.spyOn(f.providerStore, 'readSceneBindingState');
   const initialSnapshot = await resolved(f, upscale);
+  expect(bindingRead).toHaveBeenCalledTimes(2);
+  bindingRead.mockRestore();
+  for (const query of queries) {
+    expect(query).not.toHaveBeenCalled();
+    query.mockRestore();
+  }
   expect(initialSnapshot.candidates.map(({ modelId, priority }) => [modelId, priority])).toEqual(
     ids.map((id, priority) => [id, priority]),
   );
@@ -313,17 +328,14 @@ it('uses the live six-slot OneLink binding first and keeps custom fallback behin
       priority,
       isFallback,
     ]),
-  ).toEqual([
-    [last.modelRef, 0, false],
-    [main.modelRef, 5, true],
-  ]);
+  ).toEqual([[last.modelRef, 0, false]]);
   expect((await sceneCatalog(f))[upscale]).toEqual({
     available: true,
-    supportedSizes: ['2K', '3K', '4K'],
+    supportedSizes: ['2K', '4K'],
     resolvedSource: {
       providerKind: 'custom',
       providerName: 'Gateway Display',
-      modelName: 'Last slot display',
+      modelName: 'Default upscale display',
     },
   });
 
@@ -346,6 +358,7 @@ it.each([upscale, inpaint, expand])(
             ? 'vidu-images'
             : 'openai-images',
       operation: sceneKey === expand ? 'image.outpaint' : 'image.generate',
+      isDefault: sceneKey !== expand,
     });
     await unavailable(f, sceneKey, 'SCENE_NOT_ENABLED');
     expect((await sceneCatalog(f))[sceneKey]).toEqual({
@@ -378,78 +391,94 @@ it.each([upscale, inpaint, expand])(
   },
 );
 
-it('chooses the first eligible card by sort order and creation time, preferring exact ID to a final-segment match', async () => {
-  const f = await fixture();
-  await f.setPolicy(true);
-  const maskRoute = findFixtureRoute('gpt-image-2', 'image.generate');
-  await f.bind(inpaint, [
-    { ...maskRoute, rawModelId: 'Platform/Mask.+Primary' },
-    { ...maskRoute, rawModelId: 'Platform/team/Alternate' },
-  ]);
-  const higherSort = await f.card('Earlier creation but higher order', 50);
-  await f.model(higherSort.id, 'Platform/Mask.+Primary');
-  const disabled = await f.card('Disabled card', -30, { enabled: false });
-  await f.model(disabled.id, 'Platform/Mask.+Primary');
-  const near = await f.card('No exact literal match', -20);
-  await f.model(near.id, 'Mirror/MaskZZPrimary');
-  const disabledModel = await f.card('Card with disabled model', -10);
-  await f.model(disabledModel.id, 'Platform/Mask.+Primary', { enabled: false });
-  const older = await f.card('Older qualifying card', 0, { apiKey: 'older-scene-key' });
-  await f.model(older.id, 'Mirror/Mask.+Primary');
-  const exact = await f.model(older.id, 'pLATFORM/mASK.+pRIMARY', { displayName: 'Exact display' });
-  const alternate = await f.model(older.id, 'Mirror/region/aLTERNATE');
-  const newer = await f.card('Newer qualifying card', 0);
-  const newerModel = await f.model(newer.id, 'Platform/Mask.+Primary');
+it.each([true, false])(
+  'uses the effective image default independently of platform slots with whitelist %s',
+  async (whitelist) => {
+    const f = await fixture(whitelist);
+    await f.setPolicy(true);
+    for (const scene of [inpaint, upscale])
+      await f.bind(scene, [
+        {
+          ...findFixtureRoute(
+            scene === inpaint ? 'gpt-image-2' : 'doubao-seedream-4.5',
+            'image.generate',
+          ),
+          rawModelId: scene + '/backend-primary',
+        },
+        {
+          ...findFixtureRoute(
+            scene === inpaint ? 'gpt-image-2' : 'doubao-seedream-4.5',
+            'image.generate',
+          ),
+          rawModelId: scene + '/backend-backup',
+        },
+      ]);
+    const matching = await f.card('Matching non-default', -20);
+    await f.model(matching.id, inpaint + '/backend-primary');
+    const older = await f.card('Default card', 0, { apiKey: 'default-scene-key' });
+    const current = await f.model(older.id, 'user/unrelated-image-name', {
+      displayName: 'Image default display',
+      isDefault: true,
+    });
+    await f.model(older.id, inpaint + '/backend-backup');
+    const later = await f.card('Later default card', 50);
+    const replacement = await f.model(later.id, 'user/another-name');
 
-  const selected = async () => {
-    const snapshot = await resolved(f, inpaint);
-    expect(snapshot.providerConfigId).toBe(older.id);
-    expect(snapshot.candidates.map(({ modelRef, priority }) => [modelRef, priority])).toEqual([
-      [exact.modelRef, 0],
-      [alternate.modelRef, 1],
-    ]);
-    expect(f.bridge.openImageSnapshot(f.owner, snapshot)).toBe('older-scene-key');
-  };
-
-  await f.setOneLinkEnabled(false);
-  await selected();
-  expect((await f.bridge.models(f.actor, 'image')).scenes[inpaint]).toEqual({
-    available: true,
-    resolvedSource: {
-      providerKind: 'custom',
-      providerName: 'Older qualifying card',
-      modelName: 'Exact display',
-    },
-  });
-
-  await f.setOneLinkEnabled(true);
-  const refresh = await f.providerStore.beginRefresh(f.owner);
-  await f.providerStore.finishRefresh(
-    f.owner,
-    refresh,
-    {
-      credentialVersion: refresh.credential_version,
-      refreshSeq: refresh.latest_refresh_seq,
-      checkedAt: new Date().toISOString(),
-      scope: 'models-only',
-      status: 'failed',
-      ids: [],
-      error: 'UPSTREAM_AUTH_REJECTED',
-    },
-    [],
-  );
-  await selected();
-
-  await f.custom.patchProvider(f.owner, older.id, older.revision, { enabled: false });
-  const next = await resolved(f, inpaint);
-  expect(next.providerConfigId).toBe(newer.id);
-  expect(next.candidates.map(({ modelRef }) => modelRef)).toEqual([newerModel.modelRef]);
-
-  await f.setPolicy(false);
-  await unavailable(f, inpaint, 'PROVIDER_AUTH_REJECTED');
-  await f.setOneLinkEnabled(false);
-  await unavailable(f, inpaint, 'PROVIDER_DISABLED');
-});
+    const selected = async () => {
+      for (const scene of [inpaint, upscale]) {
+        const snapshot = await resolved(f, scene);
+        expect(snapshot.providerConfigId).toBe(older.id);
+        expect(
+          snapshot.candidates.map(({ modelRef, priority, isFallback }) => [
+            modelRef,
+            priority,
+            isFallback,
+          ]),
+        ).toEqual([[current.modelRef, 0, false]]);
+        expect(f.bridge.openImageSnapshot(f.owner, snapshot)).toBe('default-scene-key');
+        expect((await sceneCatalog(f))[scene]).toMatchObject({
+          available: true,
+          resolvedSource: {
+            providerKind: 'custom',
+            providerName: older.displayName,
+            modelName: current.displayName,
+          },
+        });
+      }
+    };
+    await f.setOneLinkEnabled(false);
+    await selected();
+    await f.setOneLinkEnabled(true);
+    const refresh = await f.providerStore.beginRefresh(f.owner);
+    await f.providerStore.finishRefresh(
+      f.owner,
+      refresh,
+      {
+        credentialVersion: refresh.credential_version,
+        refreshSeq: refresh.latest_refresh_seq,
+        checkedAt: new Date().toISOString(),
+        scope: 'models-only',
+        status: 'failed',
+        ids: [],
+        error: 'UPSTREAM_AUTH_REJECTED',
+      },
+      [],
+    );
+    await selected();
+    await f.custom.patchModel(f.owner, later.id, replacement.modelKey, { isDefault: true });
+    for (const scene of [inpaint, upscale]) {
+      const next = await resolved(f, scene);
+      expect(next.providerConfigId).toBe(later.id);
+      expect(next.candidates.map(({ modelRef }) => modelRef)).toEqual([replacement.modelRef]);
+    }
+    await f.custom.patchProvider(f.owner, later.id, later.revision, { enabled: false });
+    await selected();
+    await f.setPolicy(false);
+    await unavailable(f, inpaint, 'PROVIDER_AUTH_REJECTED');
+    await f.setOneLinkEnabled(false);
+    await unavailable(f, inpaint, 'PROVIDER_DISABLED');
+  },
+);
 
 it('filters each scene by its native image capabilities and executes the native upscale and expansion paths', async () => {
   const f = await fixture();
@@ -489,10 +518,7 @@ it('filters each scene by its native image capabilities and executes the native 
   const wrong = await f.card('Wrong protocol for each scene', 0, {
     baseUrl: baseUrl + '/wrong',
   });
-  await f.model(wrong.id, 'catalog/upscale', {
-    driver: 'kling-images',
-    operation: 'image.outpaint',
-  });
+  await f.model(wrong.id, 'catalog/upscale', { driver: 'kling-images' });
   await f.model(wrong.id, 'catalog/inpaint', { driver: 'volcengine-ark-images' });
   await f.model(wrong.id, 'catalog/expand', { driver: 'kling-images' });
   for (const scene of [upscale, inpaint, expand])
@@ -503,15 +529,20 @@ it('filters each scene by its native image capabilities and executes the native 
     apiKey: 'native-scene-key',
     authMode: 'x-api-key',
   });
-  const scale = await f.model(right.id, 'api/upscale', { driver: 'vidu-images' });
+  const scale = await f.model(right.id, 'api/upscale', { driver: 'vidu-images', isDefault: true });
   const mask = await f.model(right.id, 'api/inpaint', { driver: 'openai-images' });
-  const outpaint = await f.model(right.id, 'api/expand', {
+  const outpaint = await f.model(right.id, 'user/omni-expander', {
     driver: 'kling-images',
     operation: 'image.outpaint',
   });
-  const [scaleSnapshot, maskSnapshot, expansionSnapshot] = await Promise.all(
-    [upscale, inpaint, expand].map((scene) => resolved(f, scene)),
-  );
+  const scaleSnapshot = await resolved(f, upscale);
+  await unavailable(f, inpaint, 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED');
+  await f.custom.patchModel(f.owner, right.id, mask.modelKey, { isDefault: true });
+  const maskSnapshot = await resolved(f, inpaint);
+  const expansionSnapshot = await resolved(f, expand);
+  expect(expansionSnapshot.candidates).toHaveLength(1);
+  expect(expansionSnapshot.candidates[0]).toMatchObject({ priority: 0, isFallback: false });
+  await f.custom.patchModel(f.owner, right.id, scale.modelKey, { isDefault: true });
   expect(scaleSnapshot?.candidates).toMatchObject([
     {
       modelRef: scale.modelRef,
@@ -625,7 +656,7 @@ it('filters each scene by its native image capabilities and executes the native 
   expect(requests).toHaveLength(4);
   const expansionPost = requests.find(({ path }) => path === '/native/images/editing/expand')!;
   expect(JSON.parse(expansionPost.body.toString())).toMatchObject({
-    model_name: 'api/expand',
+    model_name: 'user/omni-expander',
     left_expansion_ratio: 1 / 3,
   });
   await f.setPolicy(true, false);
@@ -636,7 +667,7 @@ it('filters each scene by its native image capabilities and executes the native 
   expect(f.oneLinkWire).not.toHaveBeenCalled();
 });
 
-it('retries a definite inpaint rejection on the same card only and stops after its frozen candidates are exhausted', async () => {
+it('keeps a custom inpaint rejection on its single default without trying other models or cards', async () => {
   const f = await fixture();
   const maskBytes = await sharp({
     create: { width: 3, height: 2, channels: 4, background: '#00000000' },
@@ -661,7 +692,7 @@ it('retries a definite inpaint rejection on the same card only and stops after i
           ? { type: mask.type, bytes: Buffer.from(await mask.arrayBuffer()) }
           : null,
     });
-    if (model === 'card-a/main' || prompt === 'exhaust card')
+    if (prompt === 'single rejected')
       return { status: 429, json: { error: { message: 'fixture rate limit' } } };
     return { json: { data: [{ b64_json: f.bytes.toString('base64') }] } };
   });
@@ -675,15 +706,14 @@ it('retries a definite inpaint rejection on the same card only and stops after i
   );
 
   const cardA = await f.card('Card A', 0, { baseUrl: baseUrl + '/a/v1', apiKey: 'card-a-key' });
-  const main = await f.model(cardA.id, 'card-a/main');
-  const backup = await f.model(cardA.id, 'card-a/backup');
+  const main = await f.model(cardA.id, 'card-a/main', { isDefault: true });
+  await f.model(cardA.id, 'card-a/backup');
   const cardB = await f.card('Card B', 1, { baseUrl: baseUrl + '/b/v1', apiKey: 'card-b-key' });
   await f.model(cardB.id, 'platform/third');
   const selected = await resolved(f, inpaint);
   expect(selected.providerConfigId).toBe(cardA.id);
   expect(selected.candidates.map(({ modelRef, priority }) => [modelRef, priority])).toEqual([
     [main.modelRef, 0],
-    [backup.modelRef, 1],
   ]);
 
   const service = await f.start();
@@ -709,7 +739,7 @@ it('retries a definite inpaint rejection on the same card only and stops after i
       },
       history,
     );
-  const first = await submit('finish with backup');
+  const first = await submit('successful default');
   await vi.waitFor(async () => {
     expect(await service.getImage(f.actor, first.jobId)).toMatchObject({
       status: 'completed',
@@ -723,30 +753,29 @@ it('retries a definite inpaint rejection on the same card only and stops after i
   expect(rows[0]?.admitted).toMatchObject({
     providerKind: 'custom',
     providerConfigId: cardA.id,
-    modelRef: backup.modelRef,
+    modelRef: main.modelRef,
     endpoint: { baseUrl: cardA.baseUrl, authMode: 'bearer', allowLoopback: true },
   });
   expect(rows[0]?.command.sceneRouting?.candidates.map(({ modelRef }) => modelRef)).toEqual([
     main.modelRef,
-    backup.modelRef,
   ]);
-  expect(rows[0]?.command.sceneRouting?.candidateIndex).toBe(1);
+  expect(rows[0]?.command.sceneRouting?.candidateIndex).toBe(0);
   expect(JSON.stringify(first)).not.toMatch(/ciphertext|endpoint|card-a-key/);
 
   const requestId = randomUUID();
-  const exhausted = await submit('exhaust card', requestId);
+  const exhausted = await submit('single rejected', requestId);
   await vi.waitFor(async () => {
     expect(await service.getImage(f.actor, exhausted.jobId)).toMatchObject({
       status: 'rejected',
       errorCode: 'IMAGE_LIMITED',
     });
   });
-  expect(await submit('exhaust card', requestId)).toMatchObject({
+  expect(await submit('single rejected', requestId)).toMatchObject({
     jobId: exhausted.jobId,
     status: 'rejected',
   });
   expect(observed).toEqual(
-    ['card-a/main', 'card-a/backup', 'card-a/main', 'card-a/backup'].map((model) => ({
+    ['card-a/main', 'card-a/main'].map((model) => ({
       method: 'POST',
       path: '/a/v1/images/edits',
       auth: 'Bearer card-a-key',
@@ -755,4 +784,182 @@ it('retries a definite inpaint rejection on the same card only and stops after i
     })),
   );
   expect(f.oneLinkWire).not.toHaveBeenCalled();
+});
+
+it('checks only the effective default when non-default OpenAI models could serve other scenes', async () => {
+  const f = await fixture();
+  await f.setPolicy(true);
+  await f.setOneLinkEnabled(false);
+  for (const scene of [upscale, inpaint])
+    await f.bind(scene, [
+      {
+        ...findFixtureRoute(
+          scene === inpaint ? 'gpt-image-2' : 'doubao-seedream-4.5',
+          'image.generate',
+        ),
+        rawModelId: scene + '/bound-image',
+      },
+    ]);
+  await f.bind(expand, [makeKlingExpandRoute('platform/kling-v3')]);
+  const card = await f.card('Default gateway', 0);
+  const defaultModel = await f.model(card.id, 'user/seedream', {
+    driver: 'volcengine-ark-images',
+    isDefault: true,
+  });
+  await f.model(card.id, inpaint + '/bound-image');
+  const other = await f.card('Other capable gateway', 1);
+  await f.model(other.id, 'platform/kling-v3');
+  const snapshot = await resolved(f, upscale);
+  expect(snapshot.candidates).toHaveLength(1);
+  expect(snapshot.candidates[0]?.modelRef).toBe(defaultModel.modelRef);
+  expect((await sceneCatalog(f))[upscale]).toMatchObject({
+    available: true,
+    resolvedSource: { modelName: defaultModel.displayName },
+  });
+  for (const scene of [inpaint, expand]) {
+    await unavailable(f, scene, 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED');
+    expect((await sceneCatalog(f))[scene]).toEqual({
+      available: false,
+      reason: 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED',
+    });
+  }
+  await f.custom.patchModel(f.owner, card.id, defaultModel.modelKey, { isDefault: false });
+  for (const scene of [upscale, inpaint, expand])
+    await unavailable(f, scene, 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED');
+});
+
+it('uses the default OpenAI model for synchronous outpaint and sends the pixel geometry in multipart', async () => {
+  const f = await fixture();
+  const captured: unknown[] = [];
+  const { baseUrl, requests } = await imageSupplier(async (request) => {
+    const form = await new Response(request.body, {
+      headers: { 'Content-Type': request.headers['content-type'] ?? '' },
+    }).formData();
+    const image = form.get('image');
+    captured.push({
+      model: form.get('model'),
+      geometry: JSON.parse(String(form.get('geometry'))),
+      image: image instanceof File ? Buffer.from(await image.arrayBuffer()) : null,
+    });
+    return { json: { data: [{ b64_json: f.bytes.toString('base64') }] } };
+  });
+  await f.setPolicy(true, true);
+  await f.setOneLinkEnabled(false);
+  await f.bind(expand, [makeKlingExpandRoute('platform/kling-v3')]);
+  const card = await f.card('OpenAI gateway', 0, { baseUrl: baseUrl + '/v1' });
+  const model = await f.model(card.id, 'user/omni', { isDefault: true });
+  const snapshot = await resolved(f, expand);
+  expect(snapshot.candidates).toHaveLength(1);
+  expect(snapshot.candidates[0]).toMatchObject({
+    modelRef: model.modelRef,
+    priority: 0,
+    isFallback: false,
+    route: {
+      requiresAsync: false,
+      paramSpec: {
+        supportedOperations: ['generate', 'edit', 'outpaint'],
+        allowOutpaintGeometry: true,
+      },
+    },
+  });
+  expect((await sceneCatalog(f))[expand]).toEqual({
+    available: true,
+    resolvedSource: {
+      providerKind: 'custom',
+      providerName: card.displayName,
+      modelName: model.displayName,
+    },
+  });
+  const service = await f.start();
+  const source = await f.addImageSource();
+  const geometry = { left: 1, top: 0, right: 2, bottom: 0 };
+  const job = await service.createImage(
+    f.actor,
+    randomUUID(),
+    { kind: 'scene', sceneKey: expand },
+    {
+      prompt: 'expand default image',
+      imageAssetIds: [source.assetId],
+      geometry,
+    },
+    'workbench',
+  );
+  await vi.waitFor(async () => {
+    expect(await service.getImage(f.actor, job.jobId)).toMatchObject({
+      status: 'completed',
+      assetIds: [expect.any(String)],
+    });
+  });
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).toMatchObject({ method: 'POST', path: '/v1/images/edits' });
+  expect(captured).toEqual([{ model: 'user/omni', geometry, image: f.bytes }]);
+  const { rows } = await f.pool.query<Pick<GenerationExecution, 'command'>>(
+    'SELECT command FROM mio_image_jobs WHERE id=$1',
+    [job.jobId],
+  );
+  expect(rows[0]?.command.input).toMatchObject({ operation: 'outpaint', geometry });
+  expect(rows[0]?.command.input.async).not.toBe(true);
+  expect(f.oneLinkWire).not.toHaveBeenCalled();
+});
+
+it('takes the first valid dedicated expansion by card and model creation order before the image default', async () => {
+  const f = await fixture();
+  await f.setPolicy(true);
+  await f.setOneLinkEnabled(false);
+  await f.bind(expand, [makeKlingExpandRoute('platform/kling-v3')]);
+  const defaultCard = await f.card('Image default card', -20);
+  const imageDefault = await f.model(defaultCard.id, 'user/image-default', { isDefault: true });
+  const disabled = await f.card('Disabled expansion card', -10, { enabled: false });
+  await f.model(disabled.id, 'disabled/expansion', {
+    driver: 'kling-images',
+    operation: 'image.outpaint',
+  });
+  const earlier = await f.card('Earlier expansion card', 0);
+  const stopped = await f.model(earlier.id, 'stopped/expansion', {
+    driver: 'kling-images',
+    operation: 'image.outpaint',
+    enabled: false,
+  });
+  const invalid = await f.model(earlier.id, 'invalid/expansion', {
+    driver: 'kling-images',
+    operation: 'image.outpaint',
+  });
+  // A persisted declaration without its async query path cannot serve the scene.
+  await f.pool.query(
+    'UPDATE mio_custom_provider_models SET query_path_template=NULL WHERE model_key=$1',
+    [invalid.modelKey],
+  );
+  const first = await f.model(earlier.id, 'user/omni-first', {
+    driver: 'kling-images',
+    operation: 'image.outpaint',
+  });
+  const second = await f.model(earlier.id, 'platform/kling-v3', {
+    driver: 'kling-images',
+    operation: 'image.outpaint',
+  });
+  const later = await f.card('Later expansion card', 0);
+  const third = await f.model(later.id, 'user/omni-later', {
+    driver: 'kling-images',
+    operation: 'image.outpaint',
+  });
+  for (const expected of [first, second, third]) {
+    const snapshot = await resolved(f, expand);
+    expect(snapshot.candidates).toHaveLength(1);
+    expect(snapshot.candidates[0]).toMatchObject({
+      modelRef: expected.modelRef,
+      priority: 0,
+      isFallback: false,
+    });
+    expect((await sceneCatalog(f))[expand]).toMatchObject({
+      available: true,
+      resolvedSource: { modelName: expected.displayName },
+    });
+    await f.custom.patchModel(f.owner, expected.providerId, expected.modelKey, { enabled: false });
+  }
+  const fallback = await resolved(f, expand);
+  expect(fallback.candidates.map(({ modelRef }) => modelRef)).toEqual([imageDefault.modelRef]);
+  await f.custom.patchModel(f.owner, earlier.id, stopped.modelKey, { enabled: true });
+  expect((await resolved(f, expand)).candidates.map(({ modelRef }) => modelRef)).toEqual([
+    stopped.modelRef,
+  ]);
 });

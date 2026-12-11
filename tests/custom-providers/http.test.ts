@@ -482,7 +482,11 @@ it('publishes five fixed image templates and only persists server-owned route de
         submitPath: '/images/generations',
         editPath: '/images/edits',
         queryPathTemplate: null,
-        paramSpec: { supportedOperations: ['generate', 'edit'], allowMaskPng: true },
+        paramSpec: {
+          supportedOperations: ['generate', 'edit', 'outpaint'],
+          allowMaskPng: true,
+          allowOutpaintGeometry: true,
+        },
       },
       {
         driver: 'volcengine-ark-images',
@@ -552,7 +556,13 @@ it('publishes five fixed image templates and only persists server-owned route de
       outputSpec: templates[0].outputSpec,
       declarationVersion: 1,
       isDefault: true,
-      capabilityMetadata: { image: { modes: ['generate', 'edit'], mask: { format: 'png' } } },
+      capabilityMetadata: {
+        image: {
+          modes: ['generate', 'edit', 'outpaint'],
+          mask: { format: 'png' },
+          geometry: { unit: 'pixels', edges: ['left', 'top', 'right', 'bottom'] },
+        },
+      },
     });
     const modelPath = `${path}/${model.modelKey}`;
     const expand = { driver: 'kling-images', operation: 'image.outpaint' };

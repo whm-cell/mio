@@ -142,7 +142,15 @@ export function imageRouteSupportsScene(
 ): boolean {
   const { driver, paramSpec, editPath, requiresAsync } = route;
   if (scene.sceneKey === 'image.outpaint')
-    return isKlingExpandRoute(route, providerKind) && hasDefaultRouteAsyncTransport(driver);
+    return (
+      (isKlingExpandRoute(route, providerKind) && hasDefaultRouteAsyncTransport(driver)) ||
+      (driver === 'openai-images' &&
+        !requiresAsync &&
+        paramSpec.supportedOperations.includes('outpaint') &&
+        paramSpec.allowOutpaintGeometry === true &&
+        paramSpec.maxReferenceImages >= 1 &&
+        Boolean(editPath))
+    );
   if (scene.sceneKey === 'image.smart_upscale')
     return (
       paramSpec.maxReferenceImages >= 1 &&

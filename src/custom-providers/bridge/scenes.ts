@@ -1,7 +1,9 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import type { ImageRouteConfig } from '../../generations/image/contracts.ts';
 import { SMART_UPSCALE_SIZES } from '../../generations/image/contracts.ts';
 import { ProviderError } from '../../providers/contracts.ts';
 import type {
+  ModelDefaultView,
   ProviderOperation,
   ProviderPrincipal,
   SceneAvailabilityView,
@@ -12,68 +14,24 @@ import { DYNAMIC_SCENE_REGISTRY, imageRouteSupportsScene } from '../../providers
 import type {
   CustomSceneRouteResolution,
   DynamicSceneDefinition,
-  ResolvedCustomSceneCandidate,
   SceneBindingRecord,
   SceneRouteResolution,
 } from '../../providers/scene-routing.ts';
 import { sceneRouteError } from '../../providers/service.ts';
 import type { ProviderService } from '../../providers/service.ts';
-import type { CustomProviderView } from '../storage/contracts.ts';
+import { CUSTOM_MODEL_PREFIX } from '../../providers/model-ref.ts';
+import type { ProviderStore } from '../../providers/store.ts';
+import type { CustomProviderModel, CustomProviderView } from '../storage/contracts.ts';
 import type { CustomProviderStore } from '../storage/index.ts';
-import { customModelIdMatchKeys } from '../storage/model-ids.ts';
-import { readCustomModelGroups } from './aggregate.ts';
+import { readCustomCatalog } from './aggregate.ts';
+import { chooseProviderDefault } from './defaults.ts';
 import type { CustomModelGroup } from './defaults.ts';
-
-function customSceneCandidates(
-  group: CustomModelGroup,
-  scene: DynamicSceneDefinition,
-  slots: readonly { priority: number; keys: readonly [string, string] }[],
-): ResolvedCustomSceneCandidate[] {
-  const { models, imageRoutes } = group;
-  if (!imageRoutes?.size) return [];
-  const eligible = models.flatMap((model) => {
-    const route = imageRoutes.get(model.modelKey);
-    return route && imageRouteSupportsScene(route, scene, 'custom')
-      ? [{ model, route, keys: customModelIdMatchKeys(model.rawModelId) }]
-      : [];
-  });
-  const used = new Set<string>();
-  const candidates: ResolvedCustomSceneCandidate[] = [];
-  for (const {
-    priority,
-    keys: [fullName, lastSegment],
-  } of slots) {
-    let match: (typeof eligible)[number] | undefined;
-    for (const candidate of eligible) {
-      if (used.has(candidate.model.modelKey)) continue;
-      if (candidate.keys[0] === fullName) {
-        match = candidate;
-        break;
-      }
-      if (lastSegment && candidate.keys[1] === lastSegment) match ??= candidate;
-    }
-    if (!match) continue;
-    const { model, route } = match;
-    used.add(model.modelKey);
-    candidates.push({
-      rawModelId: model.rawModelId,
-      modelName: model.displayName,
-      modelKey: model.modelKey,
-      modelRef: model.modelRef,
-      priority,
-      isFallback: priority > 0,
-      route,
-      capabilityMetadata: model.capabilityMetadata,
-      adaptationVersion: model.declarationVersion,
-    });
-  }
-  return candidates;
-}
 
 function resolveCustomScene(
   scene: DynamicSceneDefinition,
   binding: SceneBindingRecord | undefined,
   groups: readonly CustomModelGroup[],
+  imageDefault: ModelDefaultView,
   oneLinkReason: SceneUnavailableReason,
 ):
   | { provider: CustomProviderView; resolution: CustomSceneRouteResolution }
@@ -86,27 +44,60 @@ function resolveCustomScene(
         code: hasEnabledCustomProvider ? 'SCENE_NOT_ENABLED' : oneLinkReason,
       },
     };
-  if (binding?.models.length) {
-    const slots = binding.models.map(({ priority, raw_model_id }) => ({
-      priority,
-      keys: customModelIdMatchKeys(raw_model_id),
-    }));
+  let selected:
+    { group: CustomModelGroup; model: CustomProviderModel; route: ImageRouteConfig } | undefined;
+  if (scene.sceneKey === 'image.outpaint') {
     for (const group of groups) {
-      const candidates = customSceneCandidates(group, scene, slots);
-      if (candidates.length) {
-        return {
-          provider: group.provider,
-          resolution: {
-            ok: true,
-            scene,
-            revision: binding.revision,
-            providerKind: 'custom',
-            providerName: group.provider.displayName,
-            candidates,
-          },
-        };
+      const model = group.models.find((model) => {
+        if (model.operation !== 'image.outpaint') return false;
+        const route = group.imageRoutes?.get(model.modelKey);
+        return route !== undefined && imageRouteSupportsScene(route, scene, 'custom');
+      });
+      if (model) {
+        selected = { group, model, route: group.imageRoutes!.get(model.modelKey)! };
+        break;
       }
     }
+  }
+  if (
+    !selected &&
+    imageDefault.effective &&
+    imageDefault.modelRef?.startsWith(CUSTOM_MODEL_PREFIX)
+  ) {
+    for (const group of groups) {
+      const model = group.models.find((model) => model.modelRef === imageDefault.modelRef);
+      const route = model && group.imageRoutes?.get(model.modelKey);
+      if (model && route && imageRouteSupportsScene(route, scene, 'custom')) {
+        selected = { group, model, route };
+        break;
+      }
+    }
+  }
+  if (selected) {
+    const { group, model, route } = selected;
+    return {
+      provider: group.provider,
+      resolution: {
+        ok: true,
+        scene,
+        revision: binding.revision,
+        providerKind: 'custom',
+        providerName: group.provider.displayName,
+        candidates: [
+          {
+            rawModelId: model.rawModelId,
+            modelName: model.displayName,
+            modelKey: model.modelKey,
+            modelRef: model.modelRef,
+            priority: 0,
+            isFallback: false,
+            route,
+            capabilityMetadata: model.capabilityMetadata,
+            adaptationVersion: model.declarationVersion,
+          },
+        ],
+      },
+    };
   }
   const code = hasEnabledCustomProvider ? 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED' : oneLinkReason;
   return { resolution: { ok: false, code } };
@@ -116,6 +107,7 @@ export function projectSceneSources(
   platformViews: Readonly<Record<string, SceneAvailabilityView>>,
   bindings: readonly SceneBindingRecord[],
   groups: readonly CustomModelGroup[],
+  imageDefault: ModelDefaultView,
 ): Record<string, SceneAvailabilityView> {
   const byKey = new Map(bindings.map((binding) => [binding.scene_key, binding]));
   const scenes: Record<string, SceneAvailabilityView> = {};
@@ -129,7 +121,13 @@ export function projectSceneSources(
       };
       continue;
     }
-    const { resolution } = resolveCustomScene(scene, byKey.get(key), groups, platform.reason);
+    const { resolution } = resolveCustomScene(
+      scene,
+      byKey.get(key),
+      groups,
+      imageDefault,
+      platform.reason,
+    );
     if (!resolution.ok) {
       scenes[key] = { available: false, reason: resolution.code };
       continue;
@@ -150,7 +148,13 @@ export function projectSceneSources(
   return scenes;
 }
 
-export function createSceneRoutes(onelink: ProviderService, custom: CustomProviderStore) {
+export function createSceneRoutes(
+  onelink: ProviderService,
+  oneLinkStore: Pick<ProviderStore, 'catalogState'>,
+  custom: CustomProviderStore,
+  whitelist: boolean,
+  videoRuntime: boolean,
+) {
   const read = async (
     actor: Pick<ProviderPrincipal, 'userId'>,
     sceneKey: string,
@@ -160,8 +164,24 @@ export function createSceneRoutes(onelink: ProviderService, custom: CustomProvid
     if (!('scene' in platform)) return platform;
     const policy = await custom.policy();
     if (!policy.enabled) return platform;
-    const groups = await readCustomModelGroups(custom, actor.userId, policy.allowLoopback);
-    return resolveCustomScene(platform.scene, platform.binding, groups, platform.resolution.code);
+    const [{ groups, activeDefaults }, state] = await Promise.all([
+      readCustomCatalog(custom, actor.userId, policy.allowLoopback),
+      oneLinkStore.catalogState(actor.userId),
+    ]);
+    const imageDefault = chooseProviderDefault(
+      { ...state, catalogWhitelist: whitelist },
+      groups,
+      activeDefaults,
+      'image',
+      videoRuntime,
+    );
+    return resolveCustomScene(
+      platform.scene,
+      platform.binding,
+      groups,
+      imageDefault,
+      platform.resolution.code,
+    );
   };
   return {
     async resolveSceneRouteCandidates(

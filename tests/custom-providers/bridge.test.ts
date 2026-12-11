@@ -588,8 +588,11 @@ it('lists four image protocols with the existing DSH and aggregate contracts', a
   expect(listed.map((item) => item.driver)).toEqual(drivers);
   for (const item of listed) expect(Object.keys(item)).toHaveLength(19);
   expect(listed[0]).toMatchObject({
-    supportedOperations: ['generate', 'edit'],
+    supportedOperations: ['generate', 'edit', 'outpaint'],
     allowMaskPng: true,
+  });
+  expect(await bridge.snapshotImage(actor, models[0]!.modelRef)).toMatchObject({
+    route: { paramSpec: { allowOutpaintGeometry: true } },
   });
   expect(listed[2]).toMatchObject({ requiresAsync: true, allowExplicitN: false, maxN: 1 });
   expect(listed[3]).toMatchObject({ requiresAsync: true, allowedSizes: ['1K', '2K'] });

@@ -52,13 +52,13 @@ CREATE TRIGGER mio_auth_verification_guard BEFORE INSERT OR UPDATE ON "verificat
 CREATE OR REPLACE FUNCTION mio_auth_pending_owner() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE target record;
 BEGIN
-  IF NEW."initiatorUserId" IS NULL THEN RETURN NEW; END IF;
-  SELECT disabled,"deletedAt" INTO target FROM "user" WHERE id=NEW."initiatorUserId" FOR UPDATE;
+  IF NEW."userId" IS NULL THEN RETURN NEW; END IF;
+  SELECT disabled,"deletedAt" INTO target FROM "user" WHERE id=NEW."userId" FOR UPDATE;
   IF NOT FOUND OR target."deletedAt" IS NOT NULL OR target.disabled THEN RAISE EXCEPTION 'ACCOUNT_DELETED'; END IF;
   RETURN NEW;
 END $$;
-DROP TRIGGER IF EXISTS mio_auth_pending_owner ON "mioOneLinkPending";
-CREATE TRIGGER mio_auth_pending_owner BEFORE INSERT ON "mioOneLinkPending"
+DROP TRIGGER IF EXISTS mio_auth_pending_owner ON "mioOnelinkSsoFlow";
+CREATE TRIGGER mio_auth_pending_owner BEFORE INSERT ON "mioOnelinkSsoFlow"
   FOR EACH ROW EXECUTE FUNCTION mio_auth_pending_owner();`;
 
 export async function checkAuthDeletionGuards(pool: Pick<Pool, 'query'>) {
@@ -68,7 +68,7 @@ export async function checkAuthDeletionGuards(pool: Pick<Pool, 'query'>) {
     AND ((tgrelid='"user"'::regclass AND tgname='mio_auth_terminal_user')
       OR (tgrelid='"session"'::regclass AND tgname='mio_auth_session_owner')
       OR (tgrelid='"verification"'::regclass AND tgname='mio_auth_verification_guard')
-      OR (tgrelid='"mioOneLinkPending"'::regclass AND tgname='mio_auth_pending_owner'))`);
+      OR (tgrelid='"mioOnelinkSsoFlow"'::regclass AND tgname='mio_auth_pending_owner'))`);
   if (result.rows[0]!.count !== '4')
     throw new Error('AUTH_SCHEMA: run account-deletion:migrate --apply');
 }

@@ -230,7 +230,6 @@ export function authOptions(
         oneLink?.getPolicy ?? DISABLED_ONELINK_POLICY,
         sms,
         AUTH_PLACEHOLDER_EMAIL_DOMAIN,
-        getPolicy,
       ),
     ],
     user: {
@@ -297,9 +296,6 @@ export function authOptions(
         '/wechat/pending/send-otp': { window: 60, max: 100 },
         '/wechat/pending/confirm': { window: 60, max: 10 },
         '/onelink/start': { window: 60, max: 20 },
-        '/onelink/pending': { window: 60, max: 60 },
-        '/onelink/cancel': { window: 60, max: 30 },
-        '/onelink/existing/send-otp': { window: 60, max: 100 },
         '/onelink/complete': { window: 60, max: 10 },
       },
     },

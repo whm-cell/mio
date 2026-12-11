@@ -23,6 +23,7 @@ import { hashAdminPassword } from '../../src/auth/admin-password.ts';
 import { AUTH_BASE_PATH, readAuthConfig } from '../../src/auth/config.ts';
 import { createAuthHandler } from '../../src/auth/http.ts';
 import { createAuthentication } from '../../src/auth/service.ts';
+import { oneLinkTestConfig } from '../support/onelink-config.ts';
 import { readOneLinkSsoConfig } from '../../src/integrations/onelink/sso.ts';
 import type { OneLinkSsoRegisterTransport } from '../../src/integrations/onelink/sso.ts';
 import * as Mio from '../../src/plugin.ts';
@@ -108,14 +109,13 @@ function ssoProviderConfig(masterKeyId: string) {
 
 function ssoRuntime(environment: string) {
   return {
-    config: {
+    config: oneLinkTestConfig({
       environment,
-      encryptionKey: SYNTHETIC_ENC_KEY,
       authorizeUrl: 'https://scenic.wanlian.cloud/authorize',
       registerUrl: 'https://api-test.wanlian.cloud/sso/client/register',
       clientName: 'miioo',
       appName: 'Miioo',
-    },
+    }),
     authBaseURL: origin,
   };
 }
@@ -155,6 +155,8 @@ beforeAll(async () => {
     MIO_ONELINK_SSO_ENC_KEY: SYNTHETIC_ENC_KEY,
     MIO_ONELINK_SSO_AUTHORIZE_URL: 'https://scenic.wanlian.cloud/authorize',
     MIO_ONELINK_SSO_REGISTER_URL: 'https://api-test.wanlian.cloud/sso/client/register',
+    MIO_ONELINK_SSO_CALLBACK_URL: `${origin}/api/auth/callback/onelink`,
+    MIO_ONELINK_SSO_FRONTEND_ORIGIN: origin,
   };
   const migrated = spawnSync(process.execPath, ['scripts/service/migrate-auth.ts', '--apply'], {
     env,
@@ -353,7 +355,7 @@ it('reports unconfigured runtime cleanly, blocks enabling and rejects register w
       authorizeOrigin: null,
       registerOrigin: null,
       callbackUrl: `${unconfiguredOrigin}/api/auth/callback/onelink`,
-      tokenVerificationMode: 'payload_sub_unverified',
+      tokenVerificationMode: 'strict',
     },
   });
 
@@ -405,7 +407,7 @@ it('supports default GET, optimistic lock PATCH, input rejection, hot policy ref
       authorizeOrigin: 'https://scenic.wanlian.cloud',
       registerOrigin: 'https://api-test.wanlian.cloud',
       callbackUrl: `${origin}/api/auth/callback/onelink`,
-      tokenVerificationMode: 'payload_sub_unverified',
+      tokenVerificationMode: 'strict',
     },
   });
   expect(adminService.getOneLinkSsoPolicy()).toEqual({
@@ -947,6 +949,8 @@ it('fails plugin startup when OneLink SSO is configured without authentication',
   vi.stubEnv('MIO_ONELINK_SSO_ENC_KEY', SYNTHETIC_ENC_KEY);
   vi.stubEnv('MIO_ONELINK_SSO_AUTHORIZE_URL', 'https://scenic.wanlian.cloud/authorize');
   vi.stubEnv('MIO_ONELINK_SSO_REGISTER_URL', 'https://api-test.wanlian.cloud/sso/client/register');
+  vi.stubEnv('MIO_ONELINK_SSO_CALLBACK_URL', 'https://mio.example.test/api/auth/callback/onelink');
+  vi.stubEnv('MIO_ONELINK_SSO_FRONTEND_ORIGIN', 'https://mio.example.test');
   try {
     await expect(ctx.plugin(Mio, { tokenEnv, allowedOrigins: [] }).await()).rejects.toThrow(
       'ONELINK_SSO_CONFIG: authentication required',

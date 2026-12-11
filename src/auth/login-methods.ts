@@ -180,15 +180,30 @@ export function unlinkLoginMethod(
         [identity.userId, provider],
       )
     ).rows[0];
-    if (!account) return 'ok';
-    await lockLoginIdentity(client, provider, account.accountId);
+    const oneLinkIdentity =
+      provider === 'onelink'
+        ? (
+            await client.query<{ identityKey: string; subject: string }>(
+              'SELECT "identityKey", subject FROM "mioOnelinkIdentity" WHERE "userId"=$1 FOR UPDATE',
+              [identity.userId],
+            )
+          ).rows[0]
+        : undefined;
+    if (!account && !oneLinkIdentity) return 'ok';
+    if (oneLinkIdentity) {
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+        `mio-auth:onelink:${oneLinkIdentity.identityKey}`,
+      ]);
+    } else if (account) {
+      await lockLoginIdentity(client, provider, account.accountId);
+    }
     const usable = await client.query(
       `SELECT 1 FROM "user" u WHERE u.id=$1 AND (
         ($2::boolean AND u."phoneNumber" IS NOT NULL AND u."phoneNumberVerified"=true) OR
         ($3::boolean AND u.email NOT LIKE '%@auth.mio.invalid' AND u.email LIKE '%_@_%._%' AND EXISTS (SELECT 1 FROM "account" a WHERE a."userId"=u.id
           AND a."providerId"='credential' AND a.password IS NOT NULL AND a.password<>'')) OR
         ($4::boolean AND $6<>'wechat' AND EXISTS (SELECT 1 FROM "account" a WHERE a."userId"=u.id AND a."providerId"='wechat')) OR
-        ($5::boolean AND $6<>'onelink' AND EXISTS (SELECT 1 FROM "account" a WHERE a."userId"=u.id AND a."providerId"='onelink'))
+        ($5::boolean AND $6<>'onelink' AND EXISTS (SELECT 1 FROM "mioOnelinkIdentity" i WHERE i."userId"=u.id))
       )`,
       [
         identity.userId,
@@ -200,6 +215,12 @@ export function unlinkLoginMethod(
       ],
     );
     if (!usable.rowCount) return 'last_login_method';
+    if (oneLinkIdentity) {
+      await client.query('DELETE FROM "mioOnelinkIdentity" WHERE "userId"=$1', [identity.userId]);
+      await invalidateLoginCallbacks(client, 'onelink', oneLinkIdentity.subject);
+      return 'ok';
+    }
+    if (!account) return 'ok';
     await client.query('DELETE FROM "account" WHERE "userId"=$1 AND "providerId"=$2', [
       identity.userId,
       provider,

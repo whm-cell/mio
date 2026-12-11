@@ -215,7 +215,7 @@ const PROFILE_SELECT = `
          (SELECT a."wechatNickname" FROM "account" a
           WHERE a."userId"=u.id AND a."providerId"='wechat') AS "wechatNickname",
          EXISTS (
-           SELECT 1 FROM "account" a WHERE a."userId" = u.id AND a."providerId" = 'onelink'
+           SELECT 1 FROM "mioOnelinkIdentity" i WHERE i."userId" = u.id
          ) AS "onelinkBound"
   FROM "user" u
   WHERE u.id = $1 AND COALESCE(u.disabled, false) = false

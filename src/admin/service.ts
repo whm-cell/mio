@@ -544,7 +544,7 @@ export function createAdminService(
     callbackUrl: normalizedAuthBaseURL
       ? `${normalizedAuthBaseURL}/api/auth/callback/onelink`
       : null,
-    tokenVerificationMode: 'payload_sub_unverified',
+    tokenVerificationMode: oneLinkSso?.config?.verifierMode ?? 'strict',
   };
   const defaultOneLinkSsoConfig = (): AdminOneLinkSsoConfigView => ({
     environment: oneLinkSsoEnv,

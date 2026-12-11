@@ -12,6 +12,7 @@ import type { Authentication } from '../../src/auth/service.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
 import { ProviderStore } from '../../src/providers/store.ts';
 import { authDatabase } from '../support/auth-database.ts';
+import { oneLinkTestConfig } from '../support/onelink-config.ts';
 
 const secret = randomBytes(40).toString('hex');
 const password = 'login-methods-synthetic-password-23';
@@ -160,35 +161,29 @@ function token(sub: string) {
   return `${encode({ alg: 'RS256', typ: 'JWT' })}.${encode({ sub, client_id: 'fixture', exp: Math.floor(Date.now() / 1000) + 3600 })}.synthetic`;
 }
 async function startOneLink(intent: 'bind' | 'login', owner = '') {
-  return cookie(
-    await checked(await call('/api/auth/onelink/start', { body: { intent }, cookie: owner })),
-  );
-}
-async function olCallback(pendingCookie: string, sub: string, owner = '') {
-  return call(`/api/auth/callback/onelink?access_token=${encodeURIComponent(token(sub))}`, {
-    cookie: join(pendingCookie, owner),
-    origin: false,
-  });
-}
-async function olPending(sub: string) {
-  const pendingCookie = await startOneLink('login');
-  await checked(await olCallback(pendingCookie, sub), 303);
   const response = await checked(
-    await call('/api/auth/onelink/pending', { cookie: pendingCookie }),
+    await call('/api/auth/onelink/start', { body: { intent }, cookie: owner }),
   );
-  const body = (await response.json()) as { candidateToken: string };
-  return { pendingCookie, candidateToken: body.candidateToken };
+  const body = (await response.json()) as { payload: { state: string } };
+  return { state: body.payload.state, cookie: cookie(response) };
+}
+async function olCallback(flow: { state: string; cookie: string }, sub: string, owner = '') {
+  return call(
+    `/api/auth/callback/onelink?state=${encodeURIComponent(flow.state)}&access_token=${encodeURIComponent(token(sub))}`,
+    { cookie: join(flow.cookie, owner), origin: false },
+  );
 }
 async function bindOneLink(owner: string, sub: string) {
-  const pendingCookie = await startOneLink('bind', owner);
-  await checked(await olCallback(pendingCookie, sub, owner), 303);
-  const pending = (await (
-    await checked(await call('/api/auth/onelink/pending', { cookie: join(pendingCookie, owner) }))
-  ).json()) as { candidateToken: string };
+  const flow = await startOneLink('bind', owner);
+  const callback = await checked(await olCallback(flow, sub, owner), 303);
+  const completion = callback.headers
+    .getSetCookie()
+    .find((entry) => entry.startsWith('mio.onelink_completion='))!
+    .split(';')[0]!;
   await checked(
     await call('/api/auth/onelink/complete', {
-      body: { action: 'bind_current', candidateToken: pending.candidateToken },
-      cookie: join(pendingCookie, owner),
+      body: {},
+      cookie: join(completion, owner),
     }),
   );
 }
@@ -236,14 +231,13 @@ beforeAll(async () => {
     },
     () => policy,
     {
-      config: {
+      config: oneLinkTestConfig({
         environment: 'test',
-        encryptionKey: 'synthetic-test-only-enc-key-32ch',
         authorizeUrl: 'https://scenic.wanlian.cloud/authorize',
         registerUrl: 'https://api-test.wanlian.cloud/sso/client/register',
         clientName: 'fixture',
         appName: 'Mio',
-      },
+      }),
       getPolicy: () => oneLinkPolicy,
     },
   );
@@ -274,7 +268,7 @@ beforeEach(async () => {
   delivered = new Map();
   fixtures = new Map();
   await pool.query(
-    'TRUNCATE "user","account","session","verification","rateLimit","mioPhoneChallenge","mioSmsBudget","mioWechatQR","mioWechatPending","mioOneLinkPending" CASCADE',
+    'TRUNCATE "user","account","session","verification","rateLimit","mioPhoneChallenge","mioSmsBudget","mioWechatQR","mioWechatPending","mioOnelinkSsoFlow","mioOnelinkIdentity" CASCADE',
   );
 });
 afterAll(async () => {
@@ -471,41 +465,32 @@ it('requires a stored send-otp challenge in bypass mode for rebind and both prov
       cookie: owner.cookie,
     }),
   );
-  for (const provider of ['wechat', 'onelink'] as const) {
-    const pending =
-      provider === 'wechat'
-        ? await wxPending(`bypass-${provider}`)
-        : await olPending(`bypass-${provider}`);
-    const root = provider === 'wechat' ? '/api/auth/wechat/pending' : '/api/auth/onelink';
-    const complete = provider === 'wechat' ? `${root}/confirm` : `${root}/complete`;
-    const body = {
-      action: 'link_existing',
-      candidateToken: pending.candidateToken,
-      phoneNumber: next,
-      code: '654321',
-    };
-    await checked(await call(complete, { body, cookie: pending.pendingCookie }), 400);
-    await checked(
-      await call(provider === 'wechat' ? `${root}/send-otp` : `${root}/existing/send-otp`, {
-        body: { phoneNumber: next },
-        cookie: pending.pendingCookie,
-      }),
-    );
-    const other =
-      provider === 'wechat'
-        ? await wxPending(`other-${provider}`)
-        : await olPending(`other-${provider}`);
-    await checked(
-      await call(complete, {
-        body: { ...body, candidateToken: other.candidateToken },
-        cookie: other.pendingCookie,
-      }),
-      400,
-    );
-    const response = await checked(await call(complete, { body, cookie: pending.pendingCookie }));
-    expect((await me(cookie(response))).userId).toBe(owner.userId);
-    await checked(await call(complete, { body, cookie: pending.pendingCookie }), 409);
-  }
+  const pending = await wxPending('bypass-wechat');
+  const complete = '/api/auth/wechat/pending/confirm';
+  const body = {
+    action: 'link_existing',
+    candidateToken: pending.candidateToken,
+    phoneNumber: next,
+    code: '654321',
+  };
+  await checked(await call(complete, { body, cookie: pending.pendingCookie }), 400);
+  await checked(
+    await call('/api/auth/wechat/pending/send-otp', {
+      body: { phoneNumber: next },
+      cookie: pending.pendingCookie,
+    }),
+  );
+  const other = await wxPending('other-wechat');
+  await checked(
+    await call(complete, {
+      body: { ...body, candidateToken: other.candidateToken },
+      cookie: other.pendingCookie,
+    }),
+    400,
+  );
+  const response = await checked(await call(complete, { body, cookie: pending.pendingCookie }));
+  expect((await me(cookie(response))).userId).toBe(owner.userId);
+  await checked(await call(complete, { body, cookie: pending.pendingCookie }), 409);
 });
 
 it('stages social and QR WeChat logins without provisioning; original browser ownership gates pending_confirm and explicit create', async () => {
@@ -542,30 +527,28 @@ it('stages social and QR WeChat logins without provisioning; original browser ow
   ).toEqual({ status: 'confirmed' });
 });
 
-it.each(['wechat', 'onelink'] as const)(
-  'links a no-phone target from the same login flow with SMS disabled for %s; rejects an earlier session',
-  async (provider) => {
-    const owner = await emailUser();
-    const pending =
-      provider === 'wechat'
-        ? await wxPending(`no-phone-${provider}`)
-        : await olPending(`no-phone-${provider}`);
-    policy = { ...policy, smsMode: 'disabled' };
-    const path =
-      provider === 'wechat' ? '/api/auth/wechat/pending/confirm' : '/api/auth/onelink/complete';
-    const body = { action: 'link_existing', candidateToken: pending.candidateToken };
-    await checked(
-      await call(path, { body, cookie: join(pending.pendingCookie, owner.cookie) }),
-      401,
-    );
-    const recent = await emailLogin(owner.email);
-    const response = await checked(
-      await call(path, { body, cookie: join(pending.pendingCookie, recent) }),
-    );
-    expect((await me(cookie(response))).userId).toBe(owner.userId);
-    expect((await me(owner.cookie)).sessionId).toBe(owner.sessionId);
-  },
-);
+it('links a no-phone WeChat target from the same login flow with SMS disabled; rejects an earlier session', async () => {
+  const owner = await emailUser();
+  const pending = await wxPending('no-phone-wechat');
+  policy = { ...policy, smsMode: 'disabled' };
+  const body = { action: 'link_existing', candidateToken: pending.candidateToken };
+  await checked(
+    await call('/api/auth/wechat/pending/confirm', {
+      body,
+      cookie: join(pending.pendingCookie, owner.cookie),
+    }),
+    401,
+  );
+  const recent = await emailLogin(owner.email);
+  const response = await checked(
+    await call('/api/auth/wechat/pending/confirm', {
+      body,
+      cookie: join(pending.pendingCookie, recent),
+    }),
+  );
+  expect((await me(cookie(response))).userId).toBe(owner.userId);
+  expect((await me(owner.cookie)).sessionId).toBe(owner.sessionId);
+});
 
 it('counts only actually usable remaining methods and serializes simultaneous provider unbinds while retaining devices and credentials', async () => {
   const owner = await emailUser(),
@@ -595,7 +578,10 @@ it('counts only actually usable remaining methods and serializes simultaneous pr
   expect(await store.get(owner.userId)).not.toBeNull();
   const remaining = (
     await pool.query<{ providerId: string }>(
-      'SELECT "providerId" FROM "account" WHERE "userId"=$1 AND "providerId" IN (\'wechat\',\'onelink\')',
+      `SELECT COALESCE(
+         (SELECT 'wechat' FROM "account" WHERE "userId"=$1 AND "providerId"='wechat'),
+         (SELECT 'onelink' FROM "mioOnelinkIdentity" WHERE "userId"=$1)
+       ) AS "providerId"`,
       [owner.userId],
     )
   ).rows[0]!.providerId;
@@ -616,45 +602,27 @@ it('counts only actually usable remaining methods and serializes simultaneous pr
   expect(profile.wechatNickname).toBeNull();
 });
 
-it.each(['wechat', 'onelink'] as const)(
-  'rejects a pre-unbind callback for %s but permits explicit create on a fresh unbound flow',
-  async (provider) => {
-    const owner = await emailUser();
-    const subject = `unlink-recreate-${provider}`;
-    if (provider === 'wechat') await bindWechat(owner.cookie, subject);
-    else await bindOneLink(owner.cookie, subject);
-    const old = provider === 'wechat' ? await startWechat() : await startOneLink('login');
-    await checked(await call(`/api/v1/me/${provider}`, { method: 'DELETE', cookie: owner.cookie }));
-    const response =
-      provider === 'wechat'
-        ? await wxCallback(old as Awaited<ReturnType<typeof startWechat>>, subject)
-        : await olCallback(old as string, subject);
-    expect(response.headers.get('location')).toContain(
-      provider === 'wechat' ? 'STATE_REPLAY' : 'invalid_state',
-    );
-    expect(cookie(response)).not.toContain('session_token=');
-    const fresh = provider === 'wechat' ? await wxPending(subject) : await olPending(subject);
-    const created = await checked(
-      await call(
-        provider === 'wechat' ? '/api/auth/wechat/pending/confirm' : '/api/auth/onelink/complete',
-        {
-          body: { action: 'create', candidateToken: fresh.candidateToken },
-          cookie: fresh.pendingCookie,
-        },
-      ),
-    );
-    expect((await me(cookie(created))).userId).not.toBe(owner.userId);
-    expect((await me(owner.cookie)).sessionId).toBe(owner.sessionId);
-  },
-);
+it('rejects a pre-unbind WeChat callback but permits explicit create on a fresh unbound flow', async () => {
+  const owner = await emailUser();
+  const subject = 'unlink-recreate-wechat';
+  await bindWechat(owner.cookie, subject);
+  const old = await startWechat();
+  await checked(await call('/api/v1/me/wechat', { method: 'DELETE', cookie: owner.cookie }));
+  const response = await wxCallback(old, subject);
+  expect(response.headers.get('location')).toContain('STATE_REPLAY');
+  expect(cookie(response)).not.toContain('session_token=');
+  const fresh = await wxPending(subject);
+  const created = await checked(
+    await call('/api/auth/wechat/pending/confirm', {
+      body: { action: 'create', candidateToken: fresh.candidateToken },
+      cookie: fresh.pendingCookie,
+    }),
+  );
+  expect((await me(cookie(created))).userId).not.toBe(owner.userId);
+  expect((await me(owner.cookie)).sessionId).toBe(owner.sessionId);
+});
 
-it.each([
-  'wechat_callback',
-  'onelink_callback',
-  'wechat_confirm',
-  'onelink_confirm',
-  'wechat_confirm_expiry',
-] as const)(
+it.each(['wechat_callback', 'wechat_confirm', 'wechat_confirm_expiry'] as const)(
   'rejects a new session when authorization changes after the final account transaction and before session insert: %s',
   async (variant) => {
     const owner = await emailUser(),
@@ -673,7 +641,7 @@ it.each([
         startRequest = () => olCallback(pending, subject);
       }
     } else {
-      const pending = provider === 'wechat' ? await wxPending(subject) : await olPending(subject);
+      const pending = await wxPending(subject);
       const recent = await emailLogin(owner.email);
       if (variant.endsWith('expiry')) {
         expiresAt = (
@@ -683,13 +651,10 @@ it.each([
         ).rows[0]!.expiresAt;
       }
       startRequest = () =>
-        call(
-          provider === 'wechat' ? '/api/auth/wechat/pending/confirm' : '/api/auth/onelink/complete',
-          {
-            body: { action: 'link_existing', candidateToken: pending.candidateToken },
-            cookie: join(pending.pendingCookie, recent),
-          },
-        );
+        call('/api/auth/wechat/pending/confirm', {
+          body: { action: 'link_existing', candidateToken: pending.candidateToken },
+          cookie: join(pending.pendingCookie, recent),
+        });
     }
     // Pause before the auth user-lock guard: this models the same pre-session race without holding its user lock.
     const lockId = 948372,
@@ -707,10 +672,12 @@ it.each([
       await waitForBlockedSession(blockerPid);
       expect(
         (
-          await pool.query('SELECT 1 FROM "account" WHERE "userId"=$1 AND "providerId"=$2', [
-            owner.userId,
-            provider,
-          ])
+          await pool.query(
+            provider === 'wechat'
+              ? 'SELECT 1 FROM "account" WHERE "userId"=$1 AND "providerId"=$2'
+              : 'SELECT 1 FROM "mioOnelinkIdentity" WHERE "userId"=$1',
+            provider === 'wechat' ? [owner.userId, provider] : [owner.userId],
+          )
         ).rowCount,
       ).toBe(1);
       if (expiresAt) {
@@ -877,6 +844,7 @@ it('adds U2 schema only by explicit idempotent migration, preserves populated ba
         await oldPool.query(`SELECT (SELECT row_to_json(u) FROM "user" u WHERE id='legacy-owner') AS "user",
       (SELECT row_to_json(s) FROM "session" s WHERE id='legacy-session') AS "session",
       (SELECT row_to_json(a) FROM "account" a WHERE id='legacy-account') AS "account",
+      (SELECT row_to_json(i) FROM "mioOnelinkIdentity" i WHERE subject='legacy-sub') AS identity,
       (SELECT json_agg(b) FROM "mioSmsBudget" b) AS budget,(SELECT json_agg(e) FROM "mioSmsBudgetEvent" e) AS events`)
       ).rows[0];
     const before = await snapshot(),
@@ -890,7 +858,13 @@ it('adds U2 schema only by explicit idempotent migration, preserves populated ba
     expect(await snapshot()).toEqual(before);
     const applied = migrate(true);
     expect(applied.status, applied.stderr).toBe(0);
-    expect(await snapshot()).toEqual(before);
+    const afterApplied = await snapshot();
+    expect(afterApplied.user).toEqual(before.user);
+    expect(afterApplied.session).toEqual(before.session);
+    expect(afterApplied.budget).toEqual(before.budget);
+    expect(afterApplied.events).toEqual(before.events);
+    expect(afterApplied.account).toBeNull();
+    expect(afterApplied.identity).toMatchObject({ subject: 'legacy-sub', userId: 'legacy-owner' });
     expect(
       (
         await oldPool.query(
@@ -908,7 +882,7 @@ it('adds U2 schema only by explicit idempotent migration, preserves populated ba
     ).toBe(true);
     const repeated = migrate(true);
     expect(repeated.status, repeated.stderr).toBe(0);
-    expect(await snapshot()).toEqual(before);
+    expect(await snapshot()).toEqual(afterApplied);
     expect(migrate().stdout).toContain('Authentication schema is current.');
     const started = await createAuthentication(readAuthConfig(env)!);
     await started.close();

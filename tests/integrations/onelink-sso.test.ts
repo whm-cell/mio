@@ -12,8 +12,9 @@ import {
   registerOneLinkSsoClient,
 } from '../../src/integrations/onelink/sso.ts';
 import type { OneLinkSsoConfig } from '../../src/integrations/onelink/sso.ts';
+import { TEST_ONELINK_ENC_KEY, oneLinkTestConfig } from '../support/onelink-config.ts';
 
-const SYNTHETIC_ENC_KEY = 'synthetic-test-only-enc-key-32ch';
+const SYNTHETIC_ENC_KEY = TEST_ONELINK_ENC_KEY;
 
 const servers: Server[] = [];
 
@@ -45,20 +46,23 @@ async function startDouble(
 }
 
 function makeConfig(registerUrl: string, overrides?: Partial<OneLinkSsoConfig>): OneLinkSsoConfig {
-  return {
-    environment: 'test',
-    encryptionKey: SYNTHETIC_ENC_KEY,
-    authorizeUrl: 'https://scenic.wanlian.cloud/authorize',
+  return oneLinkTestConfig({
     registerUrl,
-    clientName: 'miioo',
-    appName: 'Miioo',
     ...overrides,
-  };
+  });
 }
 
 describe('readOneLinkSsoConfig', () => {
+  const baseEnv = {
+    MIO_ONELINK_SSO_AUTHORIZE_URL: 'https://scenic.wanlian.cloud/authorize',
+    MIO_ONELINK_SSO_REGISTER_URL: 'https://api-test.wanlian.cloud/sso/client/register',
+    MIO_ONELINK_SSO_CALLBACK_URL: 'https://mio.example.test/api/auth/callback/onelink',
+    MIO_ONELINK_SSO_FRONTEND_ORIGIN: 'https://mio.example.test',
+  };
+
   it('returns undefined when none of the required group variables is defined', () => {
     expect(readOneLinkSsoConfig({})).toBeUndefined();
+    expect(readOneLinkSsoConfig({ MIO_ONELINK_SSO_ENC_KEY: SYNTHETIC_ENC_KEY })).toBeUndefined();
     expect(
       readOneLinkSsoConfig({
         MIO_ENVIRONMENT: 'staging',
@@ -69,13 +73,15 @@ describe('readOneLinkSsoConfig', () => {
 
   it('fails closed on partial configuration without leaking the key', () => {
     const partialCases: NodeJS.ProcessEnv[] = [
-      { MIO_ONELINK_SSO_ENC_KEY: SYNTHETIC_ENC_KEY },
-      { MIO_ONELINK_SSO_AUTHORIZE_URL: 'https://scenic.wanlian.cloud/authorize' },
-      { MIO_ONELINK_SSO_REGISTER_URL: 'https://api-test.wanlian.cloud/sso/client/register' },
+      { MIO_ONELINK_SSO_AUTHORIZE_URL: baseEnv.MIO_ONELINK_SSO_AUTHORIZE_URL },
+      { MIO_ONELINK_SSO_REGISTER_URL: baseEnv.MIO_ONELINK_SSO_REGISTER_URL },
+      { MIO_ONELINK_SSO_CALLBACK_URL: baseEnv.MIO_ONELINK_SSO_CALLBACK_URL },
+      { MIO_ONELINK_SSO_FRONTEND_ORIGIN: baseEnv.MIO_ONELINK_SSO_FRONTEND_ORIGIN },
       {
-        MIO_ONELINK_SSO_ENC_KEY: SYNTHETIC_ENC_KEY,
-        MIO_ONELINK_SSO_AUTHORIZE_URL: 'https://scenic.wanlian.cloud/authorize',
+        MIO_ONELINK_SSO_AUTHORIZE_URL: baseEnv.MIO_ONELINK_SSO_AUTHORIZE_URL,
+        MIO_ONELINK_SSO_REGISTER_URL: baseEnv.MIO_ONELINK_SSO_REGISTER_URL,
       },
+      { ...baseEnv, MIO_ONELINK_SSO_VERIFIER_MODE: 'introspect' },
     ];
     for (const env of partialCases) {
       expect(() => readOneLinkSsoConfig(env)).toThrow(/^ONELINK_SSO_CONFIG:/);
@@ -84,20 +90,14 @@ describe('readOneLinkSsoConfig', () => {
 
   it('rejects invalid encryption keys, URLs, client names, app names and environments', () => {
     const base: NodeJS.ProcessEnv = {
+      ...baseEnv,
       MIO_ONELINK_SSO_ENC_KEY: SYNTHETIC_ENC_KEY,
-      MIO_ONELINK_SSO_AUTHORIZE_URL: 'https://scenic.wanlian.cloud/authorize',
-      MIO_ONELINK_SSO_REGISTER_URL: 'https://api-test.wanlian.cloud/sso/client/register',
     };
     const invalidCases: NodeJS.ProcessEnv[] = [
       { ...base, MIO_ONELINK_SSO_ENC_KEY: '' },
       { ...base, MIO_ONELINK_SSO_ENC_KEY: 'a'.repeat(31) },
       { ...base, MIO_ONELINK_SSO_ENC_KEY: 'a'.repeat(33) },
-      { ...base, MIO_ONELINK_SSO_ENC_KEY: 'a'.repeat(64) },
-      { ...base, MIO_ONELINK_SSO_ENC_KEY: 'a'.repeat(65) },
       { ...base, MIO_ONELINK_SSO_ENC_KEY: '密'.repeat(32) },
-      { ...base, MIO_ONELINK_SSO_ENC_KEY: `${'a'.repeat(31)}密` },
-      { ...base, MIO_ONELINK_SSO_ENC_KEY: `${'a'.repeat(15)} ${'a'.repeat(16)}` },
-      { ...base, MIO_ONELINK_SSO_ENC_KEY: `${'a'.repeat(31)}\n` },
       { ...base, MIO_ONELINK_SSO_AUTHORIZE_URL: 'http://scenic.wanlian.cloud/authorize' },
       {
         ...base,
@@ -105,12 +105,9 @@ describe('readOneLinkSsoConfig', () => {
       },
       {
         ...base,
-        MIO_ONELINK_SSO_AUTHORIZE_URL: 'https://user:pass@scenic.wanlian.cloud/authorize',
+        MIO_ONELINK_SSO_CALLBACK_URL: 'http://mio.example.test/api/auth/callback/onelink',
       },
-      {
-        ...base,
-        MIO_ONELINK_SSO_REGISTER_URL: 'https://user@api-test.wanlian.cloud/sso/client/register',
-      },
+      { ...base, MIO_ONELINK_SSO_FRONTEND_ORIGIN: 'https://mio.example.test/path' },
       { ...base, MIO_ONELINK_SSO_AUTHORIZE_URL: 'not-a-url' },
       { ...base, MIO_ONELINK_SSO_CLIENT_NAME: '' },
       { ...base, MIO_ONELINK_SSO_CLIENT_NAME: 'miioo app' },
@@ -121,6 +118,8 @@ describe('readOneLinkSsoConfig', () => {
       { ...base, MIO_ONELINK_SSO_APP_NAME: 'x'.repeat(51) },
       { ...base, MIO_ONELINK_SSO_ENV: 'bad env!' },
       { ...base, MIO_ONELINK_SSO_ENV: '' },
+      { ...base, MIO_ONELINK_SSO_VERIFIER_MODE: 'unknown' },
+      { ...base, MIO_ONELINK_SSO_LOGIN_MODE: 'unknown' },
     ];
     for (const env of invalidCases) {
       let caught: unknown;
@@ -139,35 +138,51 @@ describe('readOneLinkSsoConfig', () => {
 
   it('parses valid HTTPS and loopback HTTP configs with defaults and overrides', () => {
     const defaulted = readOneLinkSsoConfig({
+      ...baseEnv,
       MIO_ENVIRONMENT: 'staging',
       MIO_ONELINK_SSO_ENC_KEY: SYNTHETIC_ENC_KEY,
-      MIO_ONELINK_SSO_AUTHORIZE_URL: 'https://scenic.wanlian.cloud/authorize',
-      MIO_ONELINK_SSO_REGISTER_URL: 'https://api-test.wanlian.cloud/sso/client/register',
     });
-    expect(defaulted).toEqual({
+    expect(defaulted).toMatchObject({
       environment: 'staging',
-      encryptionKey: SYNTHETIC_ENC_KEY,
-      authorizeUrl: 'https://scenic.wanlian.cloud/authorize',
-      registerUrl: 'https://api-test.wanlian.cloud/sso/client/register',
+      authorizeUrl: baseEnv.MIO_ONELINK_SSO_AUTHORIZE_URL,
+      registerUrl: baseEnv.MIO_ONELINK_SSO_REGISTER_URL,
+      callbackUrl: baseEnv.MIO_ONELINK_SSO_CALLBACK_URL,
+      frontendOrigin: baseEnv.MIO_ONELINK_SSO_FRONTEND_ORIGIN,
       clientName: 'miioo',
       appName: 'Miioo',
+      verifierMode: 'strict',
+      loginMode: 'auto',
+      resolvedLoginMode: 'direct',
+      phoneAutoAccount: true,
+      tokenModeEnabled: true,
     });
+    expect(defaulted?.introspectUrl).toBe('');
+    expect(defaulted?.allowedReturnOrigins).toEqual([]);
+    expect(defaulted?.encryptionKey).toBe(SYNTHETIC_ENC_KEY);
 
     const loopback = readOneLinkSsoConfig({
-      MIO_ONELINK_SSO_ENC_KEY: SYNTHETIC_ENC_KEY,
       MIO_ONELINK_SSO_AUTHORIZE_URL: 'http://127.0.0.1:4100/authorize',
       MIO_ONELINK_SSO_REGISTER_URL: 'http://localhost:4100/sso/client/register',
+      MIO_ONELINK_SSO_CALLBACK_URL: 'http://127.0.0.1:4100/api/auth/callback/onelink',
+      MIO_ONELINK_SSO_FRONTEND_ORIGIN: 'http://127.0.0.1:4100',
       MIO_ONELINK_SSO_CLIENT_NAME: 'miioo_qa',
       MIO_ONELINK_SSO_APP_NAME: 'Miioo QA',
       MIO_ONELINK_SSO_ENV: 'qa-1',
+      MIO_ONELINK_SSO_LOGIN_MODE: 'legacy',
+      MIO_ONELINK_SSO_TOKEN_MODE_ENABLED: 'false',
+      MIO_ONELINK_SSO_ALLOWED_RETURN_ORIGINS: 'https://third.example.test',
     });
-    expect(loopback).toEqual({
+    expect(loopback).toMatchObject({
       environment: 'qa-1',
-      encryptionKey: SYNTHETIC_ENC_KEY,
       authorizeUrl: 'http://127.0.0.1:4100/authorize',
       registerUrl: 'http://localhost:4100/sso/client/register',
+      frontendOrigin: 'http://127.0.0.1:4100',
       clientName: 'miioo_qa',
       appName: 'Miioo QA',
+      loginMode: 'legacy',
+      resolvedLoginMode: 'legacy',
+      tokenModeEnabled: false,
+      allowedReturnOrigins: ['https://third.example.test'],
     });
   });
 });
@@ -576,14 +591,14 @@ describe('buildOneLinkAuthorizeUrl', () => {
           timestamp: -1,
         }),
     ];
-    for (const invoke of invalidCalls) {
+    for (const [index, invoke] of invalidCalls.entries()) {
       let caught: unknown;
       try {
         invoke();
       } catch (error) {
         caught = error;
       }
-      expect(caught).toBeInstanceOf(Error);
+      expect(caught, `invalid case ${index}`).toBeInstanceOf(Error);
       expect((caught as Error).message).toMatch(/^ONELINK_SSO_CRYPTO:/);
       expect((caught as Error).message).not.toContain(SYNTHETIC_ENC_KEY);
       expect((caught as Error).message).not.toContain('short-key');

@@ -102,9 +102,6 @@ const routes = new Map([
   ['/wechat/pending/confirm', 'POST'],
   ['/onelink/start', 'POST'],
   ['/callback/onelink', 'GET'],
-  ['/onelink/pending', 'GET'],
-  ['/onelink/cancel', 'POST'],
-  ['/onelink/existing/send-otp', 'POST'],
   ['/onelink/complete', 'POST'],
   ['/sign-out', 'POST'],
   ['/get-session', 'GET'],
@@ -321,9 +318,16 @@ export function createAuthHandler(
         }
       }
       const headers = new Headers();
-      for (const name of ['cookie', 'origin', 'content-type', 'user-agent'] as const) {
+      for (const name of [
+        'cookie',
+        'origin',
+        'content-type',
+        'user-agent',
+        'authorization',
+        'x-onlink-request-token',
+      ] as const) {
         const value = request.headers[name];
-        if (value !== undefined) headers.set(name, value);
+        if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(', ') : value);
       }
       headers.set('x-mio-client-ip', request.socket.remoteAddress ?? '127.0.0.1');
       if (pathname === '/api/v1/me/wechat' || pathname === '/api/v1/me/onelink') {

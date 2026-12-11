@@ -181,7 +181,8 @@ export function chatTransport(
   return async (input, init) => {
     if (!SAFE_CHAT_PATH.test(path) || path.includes('..') || path.includes('//'))
       throw new Error('ONELINK_DESTINATION_DENIED');
-    const request = new Request(input, init);
+    // Retain the dispatched Request and its abort controller through response inspection.
+    const request = new Request(input, { ...init, redirect: 'error' });
     const endpoint = `${ONELINK_ORIGIN}${path}`;
     // The fixed Anthropic SDK uses its beta Messages entry point. No other query is allowed.
     if (
@@ -190,12 +191,11 @@ export function chatTransport(
       request.method !== 'POST'
     )
       throw new Error('ONELINK_DESTINATION_DENIED');
-    const headers = new Headers(request.headers);
-    headers.delete('x-api-key');
-    headers.set('authorization', `Bearer ${apiKey}`);
+    request.headers.delete('x-api-key');
+    request.headers.set('authorization', `Bearer ${apiKey}`);
     let response: Response;
     try {
-      response = await transport(new Request(request, { headers, redirect: 'error' }));
+      response = await transport(request);
     } catch {
       throw new Error('ONELINK_TRANSPORT_FAILED');
     }

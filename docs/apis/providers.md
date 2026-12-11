@@ -1,6 +1,6 @@
 # 用户服务商 HTTP 契约
 
-[API 导航](index.md)；持久化、迁移、部署适配和验证语义见[用户万联配置](../providers.md)，出站见[万联集成](../integrations/onelink.md)。仅在完整配置供应商域与认证后注册。
+仅在完整配置供应商域与认证后注册。[API 导航](index.md) · [服务商配置、迁移与验证](../providers.md) · [万联出站集成](../integrations/onelink.md)
 
 ## 本域共同约定
 
@@ -35,7 +35,11 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 输入：可选单个 `category=chat|image|video|voice|music`。
 
-成功：200 `{items,defaults,scenes}`。目录条目沿用 OneLink 目录的用途资格结构，附带 `providerId`、`providerKind` 和 `providerName`。自定义模型引用为 `custom:model:<uuid>`。五类常规默认按已启用服务商重新计算，场景沿用 OneLink 的配置。解析顺序见[服务商规范](../providers.md#自定义服务商)。
+成功：200 `{items,defaults,scenes}`。目录条目沿用 OneLink 目录的用途资格结构，附带 `providerId`、`providerKind` 和 `providerName`。自定义模型引用为 `custom:model:<uuid>`。常规默认按当前可用卡片和个人偏好解析。普通图片使用各条目的 `image` 能力及参数，其中可执行的生成模型可设为个人图片默认。自定义图片的 `verification.status` 为 `unverified`，运行结果以原任务为准。纯扩图模型在卡内目录可见，只用于 `image.outpaint` 场景。解析顺序见[服务商规范](../providers.md#自定义服务商)。
+
+`scenes` 独立于 `category` 筛选。智能超清、局部涂抹重绘和扩图须先启用场景，再按 OneLink 配置判断资格，OneLink 无法承担且自定义总开关开启时，扩图先选首个启用且能力合格的专用扩图模型，无专用模型才检查当前生效的图片默认；局部涂抹重绘和智能超清仅检查该默认。自定义候选不匹配后台槽位名称，每次只有一个模型，不跨模型降级。可用时返回 `{available:true,resolvedSource}`。OneLink 的 `resolvedSource` 为 `{providerKind:'onelink',providerName:'OneLinkAI'}`，自定义卡为 `{providerKind:'custom',providerName,modelName}`，其中 `modelName` 为选中模型的展示名。智能超清另返回按 `2K`、`3K`、`4K` 排序的 `supportedSizes`，OneLink 取合格绑定候选的档位并集，自定义取唯一选中模型的档位。
+
+场景不可用时返回 `{available:false,reason}`。自定义总开关已开且本人有启用的自定义卡时，未启用或未配置的场景统一使用 `SCENE_NOT_ENABLED`，同名合格模型也不能绕过；场景已启用、OneLink 无法承担且按上述规则未选出合格模型时，`reason` 为 `SCENE_CUSTOM_PROVIDER_UNSUPPORTED`。新建场景请求返回同码的 409。无启用自定义卡或总开关关闭时按原 OneLink 原因及优先顺序判定。场景档位与来源为本地资格投影，具体请求仍须通过图片参数和资产校验。[图片场景选模](../providers.md#图片场景选模)
 
 错误：无可选默认时，对应用途返回 `unavailableReason=MODEL_DEFAULT_NOT_SET`。请求错误见本域共同约定。
 
@@ -57,7 +61,7 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 身份：当前登录用户。
 
-输入：`{displayName,baseUrl,defaultProtocol,authMode,apiKey}`，另可设置 `enabled`、`sortOrder`、`defaultImageWatermark`、`defaultVideoWatermark`。协议为 `openai-chat`、`anthropic-messages` 或 `openai-responses`。Base URL 应包含所需版本前缀，例如 `/v1`，保存时移除末尾斜杠。回环地址限 `localhost`、`127.0.0.0/8`、`::1` 和映射到 `127.0.0.0/8` 的 IPv6 地址。私网、链路本地及云元数据地址始终禁止。文本调用的 OpenAI 兼容协议使用 `bearer`，Anthropic Messages 支持 `x-api-key` 和 `bearer`。
+输入：`{displayName,baseUrl,defaultProtocol,authMode,apiKey}`，另可设置 `enabled`、`sortOrder`、`defaultImageWatermark`、`defaultVideoWatermark`。`defaultProtocol` 为 `openai-chat`、`anthropic-messages` 或 `openai-responses`。Base URL 应包含所需版本前缀，例如 `/v1`、`/api/v3` 或 `/ent/v2`，保存时移除末尾斜杠。回环地址限 `localhost`、`127.0.0.0/8`、`::1` 和映射到 `127.0.0.0/8` 的 IPv6 地址。私网、链路本地及云元数据地址始终禁止。图片调用使用卡片的 `authMode`，支持 `bearer`、`x-api-key`、`token`。文本调用的 OpenAI 兼容协议使用 `bearer`，Anthropic Messages 支持 `x-api-key` 和 `bearer`。
 
 成功：201 返回脱敏卡片。
 
@@ -75,7 +79,7 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 错误：总开关关闭时返回 403 `CUSTOM_PROVIDER_DISABLED`，最终地址为回环且回环开关关闭时返回 403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。非法地址返回 400 `PROVIDER_BASE_URL_INVALID`，修订冲突返回 409 `PROVIDER_REVISION_CONFLICT`。
 
-副作用：更新本卡并推进 revision。
+副作用：更新本卡并推进 revision。当前地址或认证方式与受理时冻结的值不一致，原异步图片任务续查时返回 `IMAGE_CREDENTIAL_UNAVAILABLE`。
 
 ## PUT /api/v1/providers/custom/{id}/credential
 
@@ -113,6 +117,28 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 副作用：在策略允许后发起一次有界探测并记录本次状态。模型由用户显式选择后导入。
 
+## GET /api/v1/providers/custom/image-templates
+
+身份：当前登录用户。尚未创建卡片或总开关关闭时也可读取。
+
+输入：无查询参数。
+
+成功：200 `{templates}`。每个模板含 `name`、`driver`、`operation`、`vendor`、`submitPath`、`editPath`、`queryPathTemplate`、`requiresAsync`、`paramSpec`、`requestDefaults` 和 `outputSpec`。`vendor` 为 `custom`。将下表路径追加到卡片保存的 Base URL，其中空白路径在返回中为 null。
+
+| `driver`                | `operation`      | 提交路径                 | 编辑路径        | 查询模板                           |
+| ----------------------- | ---------------- | ------------------------ | --------------- | ---------------------------------- |
+| `openai-images`         | `image.generate` | `/images/generations`    | `/images/edits` |                                    |
+| `volcengine-ark-images` | `image.generate` | `/images/generations`    |                 |                                    |
+| `vidu-images`           | `image.generate` | `/reference2image`       |                 | `/tasks/{task_id}/creations`       |
+| `kling-images`          | `image.generate` | `/images/generations`    |                 | `/images/generations/{task_id}`    |
+| `kling-images`          | `image.outpaint` | `/images/editing/expand` |                 | `/images/editing/expand/{task_id}` |
+
+OpenAI Images 模板默认 `1K`，声明 `generate`、`edit` 和同步 `outpaint`，编辑请求以 multipart 传入像素 `geometry`。模板用于新建或重新保存模型声明，已保存模型沿用其落库规格。
+
+错误：见本域共同约定。
+
+副作用：只读本地模板。
+
 ## GET /api/v1/providers/custom/{id}/models
 
 身份：持有该卡的登录用户。
@@ -129,11 +155,11 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 身份：持有该卡的登录用户。
 
-输入：`rawModelId`、`usage` 及可选的展示名称、协议声明、启停和个人默认。对话能力接受 `vision`、`contextWindow`、`maxOutputTokens`。
+输入：`rawModelId`、`usage` 及可选的 `displayName`、`enabled` 和 `isDefault`。图片模型须提供 `driver` 和 `operation` 以选取预置模板。模板路径、能力规格及请求默认值由服务端保存。对话声明接受 `driver`、`operation`、`vision`、`contextWindow` 和 `maxOutputTokens`。
 
 成功：201 `{model,revision}`，revision 为卡片版本。
 
-错误：403 `CUSTOM_PROVIDER_DISABLED`，同卡同用途下重复的原始 ID 返回 409 `PROVIDER_MODEL_ALREADY_EXISTS`。
+错误：图片模板缺失或组合不支持时返回 400 `MODEL_USAGE_UNSUPPORTED`，提交 `submitPath`、`paramSpec` 等服务端模板字段返回 400 `BODY_INVALID`。纯扩图模型设置普通图片默认时返回 409 `MODEL_USAGE_UNSUPPORTED`。总开关关闭时返回 403 `CUSTOM_PROVIDER_DISABLED`，回环卡设置图片默认且回环权限关闭时返回 403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。同卡同用途下重复的原始 ID 返回 409 `PROVIDER_MODEL_ALREADY_EXISTS`。
 
 副作用：保存一个模型。原始 ID 区分大小写，未填写的对话上下文与输出上限分别为 128000 和 8192 tokens。
 
@@ -141,13 +167,13 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 身份：持有该卡的登录用户。
 
-输入：要修改的模型字段。可更改展示名称、模型声明、启停或 `isDefault`。
+输入：要修改的模型字段。可更改展示名称、模型声明、启停或 `isDefault`。修改图片模板时使用 `driver`、`operation`，省略项取已保存值。OpenAI 编辑使用 `image.generate` 模板内的编辑能力。
 
 成功：200 `{model,revision}`。
 
-错误：403 `CUSTOM_PROVIDER_DISABLED`。不符合用途的模型设置为默认时返回 `MODEL_USAGE_UNSUPPORTED`。
+错误：图片模板和策略错误同创建模型接口。模型不符合用途资格时，设默认返回 409 `MODEL_USAGE_UNSUPPORTED`。
 
-副作用：设置个人默认时，在同一事务中保存卡内该用途的唯一默认和全站活动指向。
+副作用：设置个人默认时，在同一事务中保存卡内该用途的唯一默认和本账号该用途的活动指向。普通图片默认改为纯扩图模板或停用时，清除该默认和对应活动指向。
 
 ## DELETE /api/v1/providers/custom/{id}/models/{modelKey}
 

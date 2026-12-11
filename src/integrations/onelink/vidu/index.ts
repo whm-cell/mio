@@ -1,19 +1,18 @@
 import type { ImageRouteConfig } from '../../../generations/image/contracts.ts';
+import { ASYNC_TASK_ID, createImageRequestTarget } from '../../outbound/image.ts';
+import { ONELINK_ORIGIN } from '../models.ts';
 import { withPublicHttps } from '../public-https.ts';
 import {
   ASYNC_QUERY_FAILED,
   ASYNC_QUERY_RETRY,
   ASYNC_QUERY_UNKNOWN,
-  ASYNC_TASK_ID,
   asyncResponseObservation,
   dataUrlFromBytes,
-  joinOneLinkPath,
   observeAsyncImageQuery,
   readAsyncJson,
   readAsyncQueryImages,
   readAsyncQueryResponse,
   rejectAsyncSubmissionHttp,
-  substituteTaskId,
 } from '../shared/index.ts';
 import type {
   AsyncImageErrorCategory,
@@ -31,11 +30,12 @@ export function createRoutedViduImageProtocol(
   readImage?: ReadImage,
   download: typeof withPublicHttps = withPublicHttps,
   resultMode: ImageResultMode = 'buffer',
+  target = createImageRequestTarget('vidu-images', ONELINK_ORIGIN),
 ): AsyncImageTransport {
   return {
     async submit(input, apiKey, signal) {
       const refs = input.images ?? (input.image ? [input.image] : []);
-      const endpoint = joinOneLinkPath(route.submitPath, 'vidu-images');
+      const endpoint = target.submitUrl(route.submitPath);
       if (!endpoint || input.async !== true || (refs.length > 0 && !readImage))
         return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
       try {
@@ -52,7 +52,7 @@ export function createRoutedViduImageProtocol(
           method: 'POST',
           redirect: 'error',
           signal,
-          headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+          headers: target.headers(apiKey, 'application/json'),
           body: JSON.stringify(body),
         });
         const parsed = await readAsyncJson(response);
@@ -85,14 +85,14 @@ export function createRoutedViduImageProtocol(
       }
     },
     async query(input, apiKey, upstreamTaskId, _queryAttempt, signal) {
-      const endpoint = substituteTaskId(route.queryPathTemplate, upstreamTaskId, 'vidu-images');
+      const endpoint = target.queryUrl(route.queryPathTemplate, upstreamTaskId);
       if (!endpoint) return observeAsyncImageQuery(ASYNC_QUERY_UNKNOWN);
       try {
         const response = await transport(endpoint, {
           method: 'GET',
           redirect: 'error',
           signal,
-          headers: { Authorization: `Bearer ${apiKey}` },
+          headers: target.headers(apiKey),
         });
         const result = await readAsyncQueryResponse(response);
         if ('state' in result) return result;

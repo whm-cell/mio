@@ -715,7 +715,7 @@ it('lists eligible mask-edit models by C collation and protects enabled inpaint 
   });
 });
 
-it('offers only native Kling routes to the active outpaint scene and excludes them from ordinary generation', async () => {
+it('binds native Kling and declared synchronous OpenAI outpaint while rejecting other drivers', async () => {
   const sceneKey = 'image.outpaint';
   const path = '/api/v1/admin/dynamic-models/image.outpaint';
   const primary = makeKlingExpandRoute('expand-scene-1');
@@ -734,8 +734,32 @@ it('offers only native Kling routes to the active outpaint scene and excludes th
       allowOutpaintGeometry: true,
     },
   };
+  const missing = { ...gpt, rawModelId: 'expand-scene-missing-declaration' };
+  const incompatible = [
+    missing,
+    ...['doubao-seedream-4.5', 'image-vidu-q2'].map((id) => {
+      const route = findFixtureRoute(id, 'image.generate');
+      return {
+        ...route,
+        rawModelId: 'expand-scene-' + id,
+        paramSpec: {
+          ...route.paramSpec,
+          supportedOperations: ['generate', 'outpaint'],
+          allowOutpaintGeometry: true,
+          ...(route.paramSpec!.async
+            ? {
+                async: {
+                  ...route.paramSpec!.async,
+                  operations: ['generate', 'outpaint'],
+                },
+              }
+            : {}),
+        },
+      };
+    }),
+  ];
   const publish = await api('/api/v1/admin/routes', 'POST', {
-    routes: [primary, fallback, standard, genericOutpaint],
+    routes: [primary, fallback, standard, genericOutpaint, ...incompatible],
   });
   expect(publish.status).toBe(200);
   const hide = await api('/api/v1/admin/models', 'PATCH', {
@@ -752,14 +776,14 @@ it('offers only native Kling routes to the active outpaint scene and excludes th
     consumerStatus: 'active',
     description: '图片智能扩图专用模型与降级链',
     revision: 0,
-    eligibleModelIds: [primary.rawModelId, fallback.rawModelId],
+    eligibleModelIds: [primary.rawModelId, fallback.rawModelId, genericOutpaint.rawModelId],
   });
   for (const key of ['image.inpaint', 'image.smart_upscale']) {
     expect(items.find((item) => item.sceneKey === key)?.eligibleModelIds).not.toContain(
       primary.rawModelId,
     );
   }
-  for (const { rawModelId } of [standard, genericOutpaint]) {
+  for (const { rawModelId } of [standard, ...incompatible]) {
     const rejected = await api(path, 'PUT', {
       expectedRevision: 0,
       enabled: true,
@@ -802,8 +826,29 @@ it('offers only native Kling routes to the active outpaint scene and excludes th
     error: { code: 'MODEL_USAGE_UNSUPPORTED' },
   });
 
-  const bound = await api(path, 'PUT', {
+  const openAiBound = await api(path, 'PUT', {
     expectedRevision: 0,
+    enabled: true,
+    primaryModelId: genericOutpaint.rawModelId,
+    fallbackModelIds: [],
+  });
+  expect(openAiBound.status).toBe(200);
+  expect(await providerService.snapshotSceneImage(actor, sceneKey)).toMatchObject({
+    candidates: [
+      {
+        modelId: genericOutpaint.rawModelId,
+        profile: 'openai-images',
+        route: {
+          paramSpec: {
+            supportedOperations: ['generate', 'edit', 'outpaint'],
+            allowOutpaintGeometry: true,
+          },
+        },
+      },
+    ],
+  });
+  const bound = await api(path, 'PUT', {
+    expectedRevision: 1,
     enabled: true,
     primaryModelId: primary.rawModelId,
     fallbackModelIds: [fallback.rawModelId],
@@ -814,7 +859,7 @@ it('offers only native Kling routes to the active outpaint scene and excludes th
   });
   expect(await providerService.snapshotSceneImage(actor, sceneKey)).toMatchObject({
     sceneKey,
-    bindingRevision: 1,
+    bindingRevision: 2,
     candidates: [
       { modelId: primary.rawModelId, priority: 0, route: { submitPath: primary.submitPath } },
       { modelId: fallback.rawModelId, priority: 1, route: { submitPath: fallback.submitPath } },

@@ -1,15 +1,24 @@
 import { epochMs, monotonicMs } from '@mio/foundation/time';
 import { createLogger } from '@mio/foundation/logging';
+import { isProviderDispatchPolicyError } from '../../providers/contracts.ts';
+import type {
+  CustomProviderEndpoint,
+  ImageTaskCredentialTarget,
+} from '../../providers/contracts.ts';
 import type { ProviderService } from '../../providers/service.ts';
 import { isRetryableSceneFailure } from '../../providers/scene-routing.ts';
 import { readGenerationReferences } from '../reference-reads.ts';
 import { imageReferencesWithinBudget, isImageDriver } from './contracts.ts';
-import type { ImageAssetRef } from './contracts.ts';
+import type { ImageAssetRef, ImageProviderKind } from './contracts.ts';
 import {
   createRoutedImageProtocol,
   defaultRouteAsyncTransport,
 } from '../../integrations/onelink/router.ts';
-import { matchesImageSignature } from '../../integrations/onelink/shared/index.ts';
+import { createCustomProviderFetch } from '../../integrations/outbound/http.ts';
+import {
+  matchesImageSignature,
+  SYNC_JSON_BODY_LIMIT,
+} from '../../integrations/onelink/shared/index.ts';
 import type {
   AsyncImageTransport,
   ImageResult,
@@ -36,11 +45,23 @@ export interface GenerationTransports {
   download?: typeof withPublicHttps;
 }
 
+export type ImageExecutionProvider = Pick<
+  ProviderService,
+  'openImageSnapshot' | 'recordVerification'
+> & {
+  resolveImageTaskCredential(
+    ownerId: string,
+    providerConfigId: string | undefined,
+    providerKind?: ImageProviderKind,
+  ): Promise<string | ImageTaskCredentialTarget>;
+  assertImageDispatch?(endpoint: CustomProviderEndpoint): Promise<void>;
+};
+
 export function createGenerationRunner(
   store: GenerationStore,
   files: GenerationFiles,
   objects: GenerationObjects,
-  provider: () => ProviderService | undefined,
+  provider: () => ImageExecutionProvider | undefined,
   stop: AbortSignal,
   decode: ReturnType<typeof createImageDecoder>,
   transports: GenerationTransports,
@@ -151,6 +172,7 @@ export function createGenerationRunner(
     transport: typeof fetch,
   ) => {
     const route = row.command.route;
+    const endpoint = row.admitted.endpoint;
     const download = transports.download ?? withPublicHttps;
     return createRoutedImageProtocol(
       route,
@@ -158,9 +180,10 @@ export function createGenerationRunner(
       transport,
       read,
       transports.asyncTransport ??
-        defaultRouteAsyncTransport(route, transport, read, download, 'deferred'),
+        defaultRouteAsyncTransport(route, transport, read, download, 'deferred', endpoint),
       download,
       'deferred',
+      endpoint,
     );
   };
   const read = (): ReadImage => {
@@ -175,7 +198,7 @@ export function createGenerationRunner(
       return value;
     };
   };
-  const submit = async (row: GenerationExecution) => {
+  const submit = async (row: GenerationExecution, outbound: typeof fetch) => {
     const input = row.command.input;
     // A pre-upgrade frozen command still needs the actual COS read budget.
     if (!imageReferencesWithinBudget(input)) {
@@ -213,6 +236,20 @@ export function createGenerationRunner(
       await store.terminal(row, 'rejected', 'IMAGE_CREDENTIAL_UNAVAILABLE');
       return;
     }
+    const endpoint = row.admitted.endpoint;
+    if (endpoint) {
+      if (!providers.assertImageDispatch) {
+        await store.terminal(row, 'rejected', 'IMAGE_CREDENTIAL_UNAVAILABLE');
+        return;
+      }
+      try {
+        await providers.assertImageDispatch(endpoint);
+      } catch (error) {
+        if (!isProviderDispatchPolicyError(error)) throw error;
+        await store.terminal(row, 'rejected', error.code);
+        return;
+      }
+    }
     let key: string;
     try {
       key = providers.openImageSnapshot(row.owner_id, row.snapshot);
@@ -222,7 +259,7 @@ export function createGenerationRunner(
     }
     if (!(await store.submitting(row))) return;
     const transport: typeof fetch = async (url, options) => {
-      if (transports.transport) return transports.transport(url, options);
+      if (transports.transport) return outbound(url, options);
       // Fetch may replay reusable bodies on HTTP 421. A single-use stream blocks that POST replay.
       if (typeof options?.body === 'string') {
         const bytes = Buffer.from(options.body);
@@ -235,15 +272,15 @@ export function createGenerationRunner(
           },
         });
         const once = { ...options, headers, body, duplex: 'half' };
-        return fetch(url, once);
+        return outbound(url, once);
       }
       if (options?.body instanceof FormData) {
         const request = new Request(url, options);
         // Retain the boundary that the Request chose for this encoded body.
         const once = { ...options, headers: request.headers, body: request.body, duplex: 'half' };
-        return fetch(url, once);
+        return outbound(url, once);
       }
-      return fetch(url, options);
+      return outbound(url, options);
     };
     let sent = false;
     let httpStatus: number | undefined;
@@ -312,7 +349,7 @@ export function createGenerationRunner(
         : { state: 'failed', code: 'IMAGE_QUERY_LIMIT' };
     return store.acceptQueryOutputs(row, [], outcome);
   };
-  const query = async (claimed: GenerationExecution) => {
+  const query = async (claimed: GenerationExecution, outbound: typeof fetch) => {
     const row = await store.beginQuery(claimed);
     if (!row) {
       await expired(claimed);
@@ -322,7 +359,21 @@ export function createGenerationRunner(
     try {
       const providers = provider();
       if (!providers) throw new Error('IMAGE_CREDENTIAL_UNAVAILABLE');
-      key = await providers.resolveImageTaskCredential(row.owner_id);
+      const credential = await providers.resolveImageTaskCredential(
+        row.owner_id,
+        row.admitted.providerConfigId,
+        row.admitted.endpoint ? 'custom' : 'onelink',
+      );
+      const endpoint = row.admitted.endpoint;
+      // A key for a moved card must not reach the old task's frozen endpoint.
+      if (typeof credential === 'string') {
+        if (endpoint) throw new Error('IMAGE_CREDENTIAL_UNAVAILABLE');
+        key = credential;
+      } else {
+        if (credential.baseUrl !== endpoint?.baseUrl || credential.authMode !== endpoint.authMode)
+          throw new Error('IMAGE_CREDENTIAL_UNAVAILABLE');
+        key = credential.apiKey;
+      }
     } catch {
       await store.terminal(row, 'failed', 'IMAGE_CREDENTIAL_UNAVAILABLE');
       return;
@@ -349,7 +400,7 @@ export function createGenerationRunner(
         dispatchExpired = true;
         throw new Error('IMAGE_QUERY_LIMIT');
       }
-      return (transports.transport ?? fetch)(url, options);
+      return outbound(url, options);
     };
     const queryAt = monotonicMs();
     const result = await protocol(row, undefined, transport).queryAsync(
@@ -432,7 +483,17 @@ export function createGenerationRunner(
       else await store.terminal(row, 'failed', 'IMAGE_QUERY_FAILED');
       return;
     }
-    if (row.phase === 'ready') await submit(row);
-    else if (row.phase === 'waiting') await query(row);
+    const endpoint = row.admitted.endpoint;
+    const outbound =
+      transports.transport ??
+      (endpoint
+        ? createCustomProviderFetch({
+            allowLoopback: endpoint.allowLoopback,
+            timeoutMs: 180_000,
+            ...(row.command.input.async ? {} : { maxResponseBytes: SYNC_JSON_BODY_LIMIT }),
+          })
+        : fetch);
+    if (row.phase === 'ready') await submit(row, outbound);
+    else if (row.phase === 'waiting') await query(row, outbound);
   };
 }

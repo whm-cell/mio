@@ -999,8 +999,6 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               store,
               assetResources.objects,
               generationConfig,
-              () => onelinkProviders,
-              undefined,
               () => providers,
             ));
         if (canvasStore) canvasExecutions = startCanvasExecutions(canvasStore, acquired);

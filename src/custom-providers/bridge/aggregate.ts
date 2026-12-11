@@ -1,6 +1,8 @@
+import type { ImageRouteConfig } from '../../generations/image/contracts.ts';
 import { catalogView } from '../../providers/catalog.ts';
 import { categories } from '../../providers/contracts.ts';
 import type { Category, ModelDefaultView } from '../../providers/contracts.ts';
+import { deriveImageParameterView } from '../../providers/onelink/router.ts';
 import type { ProviderCatalogState } from '../../providers/state.ts';
 import type {
   CustomProviderActiveDefault,
@@ -11,12 +13,16 @@ import { isCustomModelRunnable } from '../storage/contracts.ts';
 import type { CustomProviderStore } from '../storage/index.ts';
 import { chooseProviderDefault, customMusicSelectable } from './defaults.ts';
 import type { CustomModelGroup } from './defaults.ts';
+import { catalogCustomImageRoutes } from './image.ts';
 
-export async function readCustomCatalog(store: CustomProviderStore, ownerId: string) {
-  const [providers, models, activeDefaults] = await Promise.all([
+export async function readCustomModelGroups(
+  store: CustomProviderStore,
+  ownerId: string,
+  allowImageLoopback?: boolean,
+) {
+  const [providers, models] = await Promise.all([
     store.listProviders(ownerId),
     store.listAllModels(ownerId),
-    store.activeDefaults(ownerId),
   ]);
   const byProvider = new Map<string, CustomProviderModel[]>();
   for (const model of models) {
@@ -24,20 +30,49 @@ export async function readCustomCatalog(store: CustomProviderStore, ownerId: str
     if (group) group.push(model);
     else byProvider.set(model.providerId, [model]);
   }
-  return {
-    groups: providers.map((provider) => ({ provider, models: byProvider.get(provider.id) ?? [] })),
-    activeDefaults,
-  };
+  return providers.map((provider) => {
+    const models = byProvider.get(provider.id) ?? [];
+    return {
+      provider,
+      models,
+      imageRoutes: catalogCustomImageRoutes(provider, models, allowImageLoopback),
+    };
+  });
+}
+
+export async function readCustomCatalog(
+  store: CustomProviderStore,
+  ownerId: string,
+  allowImageLoopback?: boolean,
+) {
+  const [groups, activeDefaults] = await Promise.all([
+    readCustomModelGroups(store, ownerId, allowImageLoopback),
+    store.activeDefaults(ownerId),
+  ]);
+  return { groups, activeDefaults };
 }
 
 function customItem(
   provider: CustomProviderView,
   model: CustomProviderModel,
-  runnable: boolean,
+  chatRunnable: boolean,
+  imageRoute: ImageRouteConfig | undefined,
   defaults: readonly ModelDefaultView[],
 ) {
-  const unavailableReason = runnable ? null : 'ADAPTER_PENDING';
+  const unavailableReason = chatRunnable ? null : 'ADAPTER_PENDING';
   const metadata = model.capabilityMetadata;
+  const adaptation = {
+    operation: model.operation,
+    vendor: provider.displayName,
+    profile: model.driver,
+    implementation: 'implemented',
+    declarationVersion: model.declarationVersion,
+    source: 'custom',
+    sourceKind: 'protocol-reference',
+    sourceVersion: String(model.declarationVersion),
+    metadata,
+    verification: { status: 'unverified', at: null, evidence: null, testedTuple: null },
+  };
   return {
     providerId: provider.id,
     providerKind: 'custom' as const,
@@ -49,31 +84,18 @@ function customItem(
     description: null,
     category: model.usage,
     classificationSource: 'custom',
-    protocol: runnable ? model.driver : null,
-    runnable,
+    protocol: chatRunnable ? model.driver : null,
+    runnable: chatRunnable,
     unavailableReason,
     enabled: model.enabled,
     isDefault: model.isDefault,
-    adaptation: runnable
-      ? {
-          operation: 'chat',
-          vendor: provider.displayName,
-          profile: model.driver,
-          implementation: 'implemented',
-          declarationVersion: model.declarationVersion,
-          source: 'custom',
-          sourceKind: 'protocol-reference',
-          sourceVersion: String(model.declarationVersion),
-          metadata,
-          verification: { status: 'unverified', at: null, evidence: null, testedTuple: null },
-        }
-      : null,
+    adaptation: chatRunnable ? adaptation : null,
     image: {
-      adaptation: null,
-      parameters: null,
-      enabled: false,
-      runnable: false,
-      unavailableReason: 'ADAPTER_PENDING',
+      adaptation: imageRoute ? adaptation : null,
+      parameters: imageRoute ? deriveImageParameterView(imageRoute) : null,
+      enabled: imageRoute !== undefined,
+      runnable: imageRoute !== undefined,
+      unavailableReason: imageRoute ? null : 'ADAPTER_PENDING',
     },
     video: {
       adaptation: null,
@@ -83,7 +105,7 @@ function customItem(
       runnable: false,
       unavailableReason: 'ADAPTER_PENDING',
     },
-    ...(runnable && { reasoning: metadata.reasoning ?? { supported: false } }),
+    ...(chatRunnable && { reasoning: metadata.reasoning ?? { supported: false } }),
     ...(model.usage === 'music' && {
       music: { enabled: model.enabled, selectable: true, runnable: false, unavailableReason },
     }),
@@ -137,13 +159,15 @@ export function aggregateCatalog(
       providerKind: 'onelink' as const,
       providerName: 'OneLinkAI',
     }));
-  const custom = groups.flatMap(({ provider, models }) =>
+  const custom = groups.flatMap(({ provider, models, imageRoutes }) =>
     models
       .filter((model) => category === undefined || model.usage === category)
       .flatMap((model) => {
-        const runnable = isCustomModelRunnable(provider, model);
-        return runnable || customMusicSelectable(provider, model)
-          ? [customItem(provider, model, runnable, defaults)]
+        const chatRunnable = isCustomModelRunnable(provider, model);
+        const imageRoute =
+          model.operation === 'image.generate' ? imageRoutes?.get(model.modelKey) : undefined;
+        return chatRunnable || imageRoute || customMusicSelectable(provider, model)
+          ? [customItem(provider, model, chatRunnable, imageRoute, defaults)]
           : [];
       }),
   );

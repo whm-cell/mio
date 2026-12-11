@@ -2,6 +2,7 @@ import type { LogContext } from '@mio/foundation/logging';
 import type { ImageDriver, ImageInput, ImageRouteConfig } from './contracts.ts';
 import type {
   AccountCredentialSnapshot,
+  ImageAdmissionSnapshot,
   ImageCapabilityMetadata,
 } from '../../providers/contracts.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
@@ -168,7 +169,8 @@ export interface GenerationExecution {
   state: string;
   error_code: string | null;
   command: GenerationRequest;
-  admitted: Record<string, unknown>;
+  admitted: Record<string, unknown> &
+    Partial<Pick<ImageAdmissionSnapshot, 'providerConfigId' | 'endpoint'>>;
   active_recovery_seq: number;
   upstream_task_id: string | null;
   query_attempt: number;

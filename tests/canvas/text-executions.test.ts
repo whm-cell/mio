@@ -2,6 +2,10 @@ import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { afterEach, expect, it, vi } from 'vitest';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
+import { createProviderBridge } from '../../src/custom-providers/bridge/index.ts';
+import { CustomProviderStore } from '../../src/custom-providers/storage/index.ts';
+import { writeCustomProviderPolicy } from '../../src/custom-providers/storage/policy.ts';
+import { customProviderSchemaSQL } from '../../src/custom-providers/storage/schema.ts';
 import { callPromptModel } from '../../src/dsh/prompt-caller.ts';
 import type { PromptRuntime } from '../../src/prompts/runner.ts';
 import { createPromptRuntime } from '../../src/prompts/runner.ts';
@@ -449,6 +453,95 @@ it('reports zero observations before dispatch, aborts after dispatch and on comm
     await text.runtime.close();
   }
 }, 18000);
+
+it('fails a running custom text execution if loopback is revoked before model dispatch', async () => {
+  const f = await providerSqlFixture([]);
+  await f.pool.query(assetSchemaSQL);
+  await f.pool.query(customProviderSchemaSQL);
+  const custom = new CustomProviderStore(f.pool, f.config);
+  const provider = createProviderBridge(f.service, f.store, custom, true, false);
+  const setLoopback = (expectedRevision: number, allowLoopback: boolean) =>
+    writeCustomProviderPolicy(f.pool, {
+      expectedRevision,
+      enabled: true,
+      allowLoopback,
+      updatedBy: 'canvas-policy-fixture',
+    });
+  await setLoopback(0, true);
+  const card = await custom.createProvider(f.actor.userId, {
+    displayName: 'Local text fixture',
+    baseUrl: 'http://localhost:11434/v1',
+    authMode: 'bearer',
+    defaultProtocol: 'openai-chat',
+    apiKey: 'synthetic-canvas-custom-key',
+  });
+  const { model } = await custom.createModel(f.actor.userId, card.id, {
+    rawModelId: 'fixture-chat',
+    usage: 'chat',
+  });
+  const beforeDispatch = Promise.withResolvers<void>();
+  const send = vi.fn(async () => {
+    throw new Error('Unexpected model dispatch after loopback revocation');
+  });
+  const runtime = createPromptRuntime({
+    async callModel(request) {
+      await beforeDispatch.promise;
+      await provider.assertNewDispatch(request.snapshot);
+      return send();
+    },
+    recordVerification: async () => {},
+  });
+  const api = await serveCanvas(
+    f.database.url,
+    f.actor,
+    randomUUID(),
+    false,
+    undefined,
+    undefined,
+    undefined,
+    { ports: { provider, runtime } },
+  );
+  try {
+    const { firstCanvasId } = await api.project();
+    const canvas = 'canvases/' + firstCanvasId;
+    expect(
+      (
+        await api.request(canvas, 'PATCH', {
+          requestId: randomUUID(),
+          baseRevision: 0,
+          document: document([node('local-text', 'text')]),
+        })
+      ).status,
+    ).toBe(200);
+    const path = canvas + '/executions';
+    const accepted = await api.request(path, 'POST', {
+      operation: 'text.generate',
+      nodeId: 'local-text',
+      modelRef: model.modelRef,
+      requestId: randomUUID(),
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      parameters: { prompt: 'Local fixture prompt' },
+    });
+    expect(accepted.status, await accepted.clone().text()).toBe(202);
+    const { executionId } = await accepted.json();
+    const get = async () => (await api.request(path + '/' + executionId)).json();
+    await expect.poll(async () => (await get()).status).toBe('running');
+    await expect(setLoopback(1, false)).resolves.toMatchObject({ allowLoopback: false });
+    beforeDispatch.resolve();
+    await expect.poll(get).toMatchObject({
+      status: 'failed',
+      errorCode: 'CUSTOM_PROVIDER_LOOPBACK_DISABLED',
+      modelObservation: null,
+      outputs: [],
+    });
+    expect(send).not.toHaveBeenCalled();
+  } finally {
+    beforeDispatch.resolve();
+    await api.stopTextExecutions();
+    await runtime.close();
+  }
+});
 
 it('applies the admitted context budget and will not rebind a queued text execution after key rotation', async () => {
   const f = await canvasFixture();

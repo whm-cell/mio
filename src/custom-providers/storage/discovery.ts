@@ -1,6 +1,6 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { setCustomProviderAuth } from '../../integrations/onelink/chat.ts';
-import { createCustomProviderFetch } from '../../integrations/onelink/public-https.ts';
+import { setCustomProviderAuth } from '../../integrations/outbound/auth.ts';
+import { createCustomProviderFetch } from '../../integrations/outbound/http.ts';
 import type { ProviderPrincipal } from '../../providers/contracts.ts';
 import type { CustomProviderStore } from './index.ts';
 import type { CustomProviderTestError } from './contracts.ts';

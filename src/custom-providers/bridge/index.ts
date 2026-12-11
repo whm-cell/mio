@@ -1,5 +1,6 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { catalogView, legacyReference } from '../../providers/catalog.ts';
+import type { ImageProviderKind } from '../../generations/image/contracts.ts';
+import { catalogView, imageModelListItem, legacyReference } from '../../providers/catalog.ts';
 import { ProviderError, supportsChatReasoning } from '../../providers/contracts.ts';
 import type {
   AccountCredentialSnapshot,
@@ -7,6 +8,8 @@ import type {
   ChatReasoningEffort,
   ChatRuntimeSnapshot,
   ChatSelection,
+  CustomProviderEndpoint,
+  ImageTaskCredentialTarget,
   ProviderPrincipal,
   VerificationSnapshot,
 } from '../../providers/contracts.ts';
@@ -15,8 +18,10 @@ import type { ProviderService } from '../../providers/service.ts';
 import type { ProviderStore, ModelPatch } from '../../providers/store.ts';
 import type { CustomProviderStore } from '../storage/index.ts';
 import { requireCustomProviderTarget } from '../storage/input.ts';
-import { aggregateCatalog, readCustomCatalog } from './aggregate.ts';
+import { aggregateCatalog, readCustomCatalog, readCustomModelGroups } from './aggregate.ts';
 import { chooseProviderDefault } from './defaults.ts';
+import { snapshotCustomImage } from './image.ts';
+import { createSceneRoutes, projectSceneSources } from './scenes.ts';
 import { createCustomTextRoutes } from './text.ts';
 
 // OneLink precedes every custom sort order, including the minimum PostgreSQL integer.
@@ -30,6 +35,7 @@ export function createProviderBridge(
   videoRuntime: boolean,
 ) {
   const text = createCustomTextRoutes(custom);
+  const scenes = createSceneRoutes(onelink, oneLinkStore, custom, whitelist, videoRuntime);
   const selectChatRoute: ProviderService['selectChatRoute'] = async (
     actor,
     modelRef,
@@ -64,6 +70,25 @@ export function createProviderBridge(
           throw new ProviderError(HTTP_STATUS.CONFLICT, 'ADAPTER_PENDING');
         })
       : null;
+  function resolveImageTaskCredential(ownerId: string): Promise<string>;
+  function resolveImageTaskCredential(
+    ownerId: string,
+    providerConfigId: string | undefined,
+    providerKind?: ImageProviderKind,
+  ): Promise<string | ImageTaskCredentialTarget>;
+  async function resolveImageTaskCredential(
+    ownerId: string,
+    providerConfigId?: string,
+    providerKind?: ImageProviderKind,
+  ) {
+    if (providerKind === 'onelink' || providerConfigId === undefined)
+      return onelink.resolveImageTaskCredential(ownerId, providerConfigId);
+    const credential = await custom.getImageTaskCredential(ownerId, providerConfigId);
+    if (credential) return credential;
+    if (providerKind === 'custom')
+      throw new ProviderError(HTTP_STATUS.NOT_FOUND, 'PROVIDER_NOT_CONFIGURED');
+    return onelink.resolveImageTaskCredential(ownerId, providerConfigId);
+  }
   return {
     get: onelink.get,
     save: onelink.save,
@@ -109,9 +134,25 @@ export function createProviderBridge(
         custom.policy(),
       ]);
       const { groups, activeDefaults } = policy.enabled
-        ? await readCustomCatalog(custom, actor.userId)
+        ? await readCustomCatalog(custom, actor.userId, policy.allowLoopback)
         : { groups: [], activeDefaults: [] };
-      return aggregateCatalog(state, groups, activeDefaults, category, whitelist, videoRuntime);
+      const catalog = aggregateCatalog(
+        state,
+        groups,
+        activeDefaults,
+        category,
+        whitelist,
+        videoRuntime,
+      );
+      return {
+        ...catalog,
+        scenes: projectSceneSources(
+          catalog.scenes,
+          state.scene_bindings!,
+          groups,
+          catalog.defaults.find(({ usage }) => usage === 'image')!,
+        ),
+      };
     },
     async suggestionTargets(actor: ProviderPrincipal) {
       const state = await oneLinkStore.catalogState(actor.userId, false);
@@ -184,13 +225,38 @@ export function createProviderBridge(
       if ((await oneLinkStore.get(actor.userId))?.id === snapshot.providerConfigId)
         await onelink.recordVerification(actor, snapshot, evidence);
     },
-    listImageModels: onelink.listImageModels,
-    snapshotSceneImage: onelink.snapshotSceneImage,
-    resolveSceneRouteCandidates: onelink.resolveSceneRouteCandidates,
-    resolveImageTaskCredential: onelink.resolveImageTaskCredential,
-    openImageSnapshot: onelink.openImageSnapshot,
+    async listImageModels(actor: Pick<ProviderPrincipal, 'userId'>) {
+      const policy = await custom.policy();
+      if (!policy.enabled) return onelink.listImageModels(actor);
+      const groups = await readCustomModelGroups(custom, actor.userId, policy.allowLoopback);
+      const items = groups.flatMap(({ models, imageRoutes }) =>
+        models.flatMap((model) => {
+          const route = imageRoutes?.get(model.modelKey);
+          if (!route || model.operation !== 'image.generate') return [];
+          const { modelRef, rawModelId: modelId, displayName: name } = model;
+          return [imageModelListItem({ modelRef, modelId, name }, route)];
+        }),
+      );
+      const oneLinkItems = await onelink.listImageModels(actor, {
+        allowUnavailable: items.length > 0,
+      });
+      return [...oneLinkItems, ...items];
+    },
+    ...scenes,
+    resolveImageTaskCredential,
+    openImageSnapshot(ownerId: string, snapshot: AccountCredentialSnapshot) {
+      return snapshot.providerKind === 'custom'
+        ? custom.openAccountSnapshot(ownerId, snapshot)
+        : onelink.openImageSnapshot(ownerId, snapshot);
+    },
+    async assertImageDispatch(endpoint: CustomProviderEndpoint) {
+      const policy = await text.assertEnabled();
+      requireCustomProviderTarget(endpoint.baseUrl, policy.allowLoopback);
+    },
     snapshotImage: (actor: Pick<ProviderPrincipal, 'userId'>, modelRef: string) =>
-      rejectCustomMedia(modelRef) ?? onelink.snapshotImage(actor, modelRef),
+      modelRef.startsWith(CUSTOM_MODEL_PREFIX)
+        ? snapshotCustomImage(custom, actor.userId, modelRef)
+        : onelink.snapshotImage(actor, modelRef),
     videoCapabilities: (actor: Pick<ProviderPrincipal, 'userId'>, modelRef: string) =>
       rejectCustomMedia(modelRef) ?? onelink.videoCapabilities(actor, modelRef),
     videoAdmission: (actor: Pick<ProviderPrincipal, 'userId'>, modelRef: string) =>

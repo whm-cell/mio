@@ -1,5 +1,5 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { parseCustomProviderBaseUrl } from '../../integrations/onelink/public-https.ts';
+import { parseCustomProviderBaseUrl } from '../../integrations/outbound/http.ts';
 import { categories, ProviderError } from '../../providers/contracts.ts';
 import type { Category } from '../../providers/contracts.ts';
 import { customChatProtocols, customProviderAuthModes } from './contracts.ts';

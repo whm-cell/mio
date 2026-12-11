@@ -166,7 +166,11 @@ it('chooses active and personal defaults before exact platform matches and resto
       modelRef: platformRef,
     }),
   );
-  expect(catalog.scenes).toEqual(legacy.scenes);
+  expect(catalog.scenes).toEqual({
+    'image.smart_upscale': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'image.inpaint': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'image.outpaint': { available: false, reason: 'SCENE_NOT_ENABLED' },
+  });
   const cards = await bridge.providers(actor);
   expect(cards.customProviders.map(({ id, modelCount }) => ({ id, modelCount }))).toEqual([
     { id: earlier.id, modelCount: 4 },
@@ -495,4 +499,289 @@ it('counts the saved OneLink directory for the card after a failed discovery and
   expect(await bridge.get(actor)).not.toHaveProperty('modelCount');
   expect(await bridge.get(actor)).not.toHaveProperty('sortOrder');
   expect(discoverTransport).toHaveBeenCalledTimes(2);
+});
+
+it('lists four image protocols with the existing DSH and aggregate contracts', async () => {
+  const f = await fixture();
+  const { actor, bridge, custom } = f;
+  await f.setEnabled(true);
+  const card = await f.card('Image relay');
+  const drivers = ['openai-images', 'volcengine-ark-images', 'vidu-images', 'kling-images'];
+  const models = [];
+  for (const driver of drivers) {
+    const { model } = await custom.createModel(actor.userId, card.id, {
+      rawModelId: `${driver}-model`,
+      usage: 'image',
+      driver,
+      operation: 'image.generate',
+      isDefault: driver === 'openai-images',
+    });
+    models.push(model);
+  }
+  const { model: expand } = await custom.createModel(actor.userId, card.id, {
+    rawModelId: 'platform-target',
+    usage: 'image',
+    driver: 'kling-images',
+    operation: 'image.outpaint',
+  });
+  const pendingModelKey = randomUUID();
+  await f.pool.query(
+    `INSERT INTO mio_custom_provider_models(model_key,provider_id,owner_id,raw_model_id,display_name,
+      usage,operation,driver) VALUES($1,$2,$3,'legacy','legacy','image','image.generate','openai-images')`,
+    [pendingModelKey, card.id, actor.userId],
+  );
+  const pending = await custom.patchModel(actor.userId, card.id, pendingModelKey, {
+    displayName: 'Legacy',
+  });
+  expect(pending.model.submitPath).toBeNull();
+  const platform = await f.pool.query<{ model_key: string }>(
+    `INSERT INTO mio_provider_catalog_models(raw_model_id,category,user_visible)
+     VALUES('platform-target','image',true) RETURNING model_key`,
+  );
+  await f.pool.query(
+    "INSERT INTO mio_provider_platform_defaults(usage,raw_model_id) VALUES('image','platform-target')",
+  );
+
+  const catalog = await bridge.models(actor, 'image');
+  expect(catalog.items.map((item) => item.modelRef)).toEqual(models.map((model) => model.modelRef));
+  expect(catalog.items[0]).toMatchObject({
+    providerKind: 'custom',
+    providerId: card.id,
+    category: 'image',
+    protocol: null,
+    runnable: false,
+    adaptation: null,
+    image: {
+      enabled: true,
+      runnable: true,
+      unavailableReason: null,
+      adaptation: {
+        operation: 'image.generate',
+        profile: 'openai-images',
+        declarationVersion: 1,
+        metadata: { image: { mask: { format: 'png' } } },
+      },
+      parameters: {
+        allowedSizes: ['1K', '2K', '3K', '4K'],
+        defaultSize: '1K',
+        maxN: 10,
+        maxReferenceImages: 16,
+      },
+    },
+    preferences: [{ usage: 'image', isDefault: true, effectiveDefault: true }],
+  });
+  expect(Object.keys(catalog.items[0]!.image.parameters!).sort()).toEqual([
+    'allowedAspectRatios',
+    'allowedSizes',
+    'defaultSize',
+    'maxN',
+    'maxReferenceImages',
+  ]);
+  expect(catalog.defaults.find(({ usage }) => usage === 'image')).toMatchObject({
+    modelRef: models[0]!.modelRef,
+    source: 'user',
+    effective: true,
+    platformModelRef: `onelink:model:${platform.rows[0]!.model_key}`,
+  });
+  expect((await bridge.models(actor, 'chat')).items).toEqual([]);
+  const listed = await bridge.listImageModels(actor);
+  expect(listed.map((item) => item.driver)).toEqual(drivers);
+  for (const item of listed) expect(Object.keys(item)).toHaveLength(19);
+  expect(listed[0]).toMatchObject({
+    supportedOperations: ['generate', 'edit', 'outpaint'],
+    allowMaskPng: true,
+  });
+  expect(await bridge.snapshotImage(actor, models[0]!.modelRef)).toMatchObject({
+    route: { paramSpec: { allowOutpaintGeometry: true } },
+  });
+  expect(listed[2]).toMatchObject({ requiresAsync: true, allowExplicitN: false, maxN: 1 });
+  expect(listed[3]).toMatchObject({ requiresAsync: true, allowedSizes: ['1K', '2K'] });
+  await expect(bridge.snapshotImage(actor, expand.modelRef)).rejects.toMatchObject({
+    code: 'MODEL_USAGE_UNSUPPORTED',
+  });
+  await expect(bridge.snapshotImage(actor, pending.model.modelRef)).rejects.toMatchObject({
+    code: 'ADAPTER_PENDING',
+  });
+  await expect(bridge.selectChat(actor, models[0]!.modelRef)).rejects.toMatchObject({
+    code: 'ADAPTER_PENDING',
+  });
+  await custom.patchModel(actor.userId, card.id, models[0]!.modelKey, { enabled: false });
+  expect(await custom.activeDefaults(actor.userId)).toEqual([]);
+  expect(
+    (await bridge.models(actor)).defaults.find(({ usage }) => usage === 'image'),
+  ).toMatchObject({
+    modelRef: null,
+    effective: false,
+  });
+  await f.pool.query(
+    "INSERT INTO mio_provider_catalog_models(raw_model_id,category,user_visible) VALUES('vidu-images-model','image',true)",
+  );
+  await f.pool.query(
+    "UPDATE mio_provider_platform_defaults SET raw_model_id='vidu-images-model' WHERE usage='image'",
+  );
+  expect(
+    (await bridge.models(actor, 'image')).defaults.find(({ usage }) => usage === 'image'),
+  ).toMatchObject({
+    modelRef: models[2]!.modelRef,
+    source: 'platform',
+    effective: true,
+  });
+  expect(f.discoverTransport).not.toHaveBeenCalled();
+});
+
+it('binds image admission and resumed credentials to their exact account cards', async () => {
+  const f = await fixture();
+  const { actor, bridge, custom } = f;
+  await f.setEnabled(true);
+  const oneLink = await bridge.save(actor, 0, 'synthetic-image-onelink-key');
+  const card = await f.card('Image relay', 0, 'https://images.example/ent/v2');
+  const foreignOwner = randomUUID();
+  const foreignCard = await custom.createProvider(foreignOwner, {
+    displayName: 'Foreign card',
+    baseUrl: 'https://other.example/v1',
+    authMode: 'token',
+    defaultProtocol: 'openai-chat',
+    apiKey: 'synthetic-foreign-key',
+  });
+  const { model } = await custom.createModel(actor.userId, card.id, {
+    rawModelId: 'vidu-image',
+    usage: 'image',
+    driver: 'vidu-images',
+    operation: 'image.generate',
+  });
+  const snapshot = await bridge.snapshotImage(actor, model.modelRef);
+  expect(snapshot).toMatchObject({
+    providerKind: 'custom',
+    providerConfigId: card.id,
+    providerRevision: 1,
+    credentialVersion: 1,
+    catalogVersion: null,
+    modelKey: model.modelKey,
+    profile: 'vidu-images',
+    adaptationVersion: 1,
+    endpoint: { baseUrl: card.baseUrl, authMode: 'bearer', allowLoopback: false },
+    route: { submitPath: '/reference2image', queryPathTemplate: '/tasks/{task_id}/creations' },
+  });
+  expect(JSON.stringify(snapshot)).not.toContain('synthetic-bridge-custom-key');
+  expect(bridge.openImageSnapshot(actor.userId, snapshot)).toBe('synthetic-bridge-custom-key');
+  expect(() => bridge.openImageSnapshot(foreignOwner, snapshot)).toThrow(
+    'PROVIDER_CREDENTIAL_UNAVAILABLE',
+  );
+  await expect(
+    bridge.snapshotImage({ userId: foreignOwner }, model.modelRef),
+  ).rejects.toMatchObject({ code: 'MODEL_NOT_FOUND' });
+  await expect(bridge.resolveImageTaskCredential(actor.userId)).resolves.toBe(
+    'synthetic-image-onelink-key',
+  );
+  await expect(bridge.resolveImageTaskCredential(actor.userId, oneLink.id)).resolves.toBe(
+    'synthetic-image-onelink-key',
+  );
+  await expect(
+    bridge.resolveImageTaskCredential(actor.userId, foreignCard.id),
+  ).rejects.toMatchObject({ code: 'PROVIDER_NOT_CONFIGURED' });
+
+  const rotated = await custom.putCredential(
+    actor.userId,
+    card.id,
+    card.revision,
+    'synthetic-image-new-key',
+  );
+  await expect(bridge.resolveImageTaskCredential(actor.userId, card.id)).resolves.toEqual({
+    apiKey: 'synthetic-image-new-key',
+    baseUrl: card.baseUrl,
+    authMode: 'bearer',
+  });
+  const moved = await custom.patchProvider(actor.userId, card.id, rotated.revision, {
+    baseUrl: 'https://different.example/v2',
+    authMode: 'x-api-key',
+    enabled: false,
+  });
+  await custom.putCredential(actor.userId, card.id, moved.revision, 'synthetic-image-moved-key');
+  await f.setEnabled(false);
+  await expect(bridge.resolveImageTaskCredential(actor.userId, card.id)).resolves.toEqual({
+    apiKey: 'synthetic-image-moved-key',
+    baseUrl: moved.baseUrl,
+    authMode: 'x-api-key',
+  });
+  await expect(bridge.assertImageDispatch(snapshot.endpoint!)).rejects.toMatchObject({
+    code: 'CUSTOM_PROVIDER_DISABLED',
+  });
+  await expect(bridge.snapshotImage(actor, model.modelRef)).rejects.toMatchObject({
+    code: 'CUSTOM_PROVIDER_DISABLED',
+  });
+  await custom.deleteProvider(actor.userId, card.id);
+  await expect(bridge.resolveImageTaskCredential(actor.userId, card.id)).rejects.toMatchObject({
+    code: 'PROVIDER_NOT_CONFIGURED',
+  });
+  expect(f.discoverTransport).not.toHaveBeenCalled();
+});
+
+it('uses the known image provider kind to avoid custom probes and forbids custom credential fallback', async () => {
+  const f = await fixture();
+  const oneLink = await f.bridge.save(f.actor, 0, 'synthetic-oneLink-key');
+  const customCredential = vi.spyOn(f.custom, 'getImageTaskCredential');
+  const oneLinkCredential = vi.spyOn(f.onelink, 'resolveImageTaskCredential');
+  await expect(
+    f.bridge.resolveImageTaskCredential(f.actor.userId, oneLink.id, 'onelink'),
+  ).resolves.toBe('synthetic-oneLink-key');
+  await expect(f.bridge.resolveImageTaskCredential(f.actor.userId, undefined)).resolves.toBe(
+    'synthetic-oneLink-key',
+  );
+  expect(customCredential).not.toHaveBeenCalled();
+  expect(oneLinkCredential.mock.calls).toEqual([
+    [f.actor.userId, oneLink.id],
+    [f.actor.userId, undefined],
+  ]);
+  oneLinkCredential.mockClear();
+  await expect(
+    f.bridge.resolveImageTaskCredential(f.actor.userId, oneLink.id, 'custom'),
+  ).rejects.toMatchObject({ status: 404, code: 'PROVIDER_NOT_CONFIGURED' });
+  expect(customCredential).toHaveBeenCalledExactlyOnceWith(f.actor.userId, oneLink.id);
+  expect(oneLinkCredential).not.toHaveBeenCalled();
+  await expect(f.bridge.resolveImageTaskCredential(f.actor.userId, oneLink.id)).resolves.toBe(
+    'synthetic-oneLink-key',
+  );
+  expect(customCredential).toHaveBeenCalledTimes(2);
+  expect(oneLinkCredential).toHaveBeenCalledExactlyOnceWith(f.actor.userId, oneLink.id);
+});
+
+it('removes revoked loopback cards from image defaults and blocks new admissions and dispatch', async () => {
+  const f = await fixture();
+  const { actor, bridge, custom } = f;
+  await f.setEnabled(true, true);
+  const card = await f.card('Loopback', 0, 'http://127.0.0.1:4030/v1');
+  const { model } = await custom.createModel(actor.userId, card.id, {
+    rawModelId: 'loopback-image',
+    usage: 'image',
+    driver: 'openai-images',
+    operation: 'image.generate',
+    isDefault: true,
+  });
+  const snapshot = await bridge.snapshotImage(actor, model.modelRef);
+  expect(snapshot.endpoint?.allowLoopback).toBe(true);
+  await expect(bridge.assertImageDispatch(snapshot.endpoint!)).resolves.toBeUndefined();
+  await f.setEnabled(true, false);
+  const catalog = await bridge.models(actor, 'image');
+  expect(catalog.items).toEqual([]);
+  expect(catalog.defaults.find(({ usage }) => usage === 'image')).toMatchObject({
+    modelRef: null,
+    effective: false,
+  });
+  await expect(bridge.listImageModels(actor)).rejects.toMatchObject({
+    code: 'PROVIDER_NOT_CONFIGURED',
+  });
+  for (const action of [
+    () => bridge.snapshotImage(actor, model.modelRef),
+    () => bridge.assertImageDispatch(snapshot.endpoint!),
+    () => custom.patchModel(actor.userId, card.id, model.modelKey, { isDefault: true }),
+  ]) {
+    await expect(action()).rejects.toMatchObject({
+      status: 403,
+      code: 'CUSTOM_PROVIDER_LOOPBACK_DISABLED',
+    });
+  }
+  await expect(bridge.resolveImageTaskCredential(actor.userId, card.id)).resolves.toMatchObject({
+    baseUrl: card.baseUrl,
+    authMode: 'bearer',
+  });
 });

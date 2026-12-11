@@ -1,14 +1,6 @@
-import { isValidImageRoutePath } from '../../../generations/image/contracts.ts';
-import type {
-  ImageAssetRef,
-  ImageDriver,
-  ImageInput,
-} from '../../../generations/image/contracts.ts';
+import type { ImageAssetRef, ImageInput } from '../../../generations/image/contracts.ts';
 import type { ImageQueryDiagnostics } from '../../../generations/image/execution.ts';
 import type { withPublicHttps } from '../public-https.ts';
-
-const ONELINK_ORIGIN = 'https://api.onelinkai.cloud';
-export const ASYNC_TASK_ID = /^[A-Za-z0-9._:-]{1,256}$/;
 
 export interface ImageObservation {
   requestId?: string;
@@ -127,7 +119,7 @@ export type ReadImage = (ref: ImageAssetRef, signal: AbortSignal) => Promise<Uin
 
 const ASYNC_JSON_BODY_LIMIT = 1024 * 1024;
 const MODEL_ERROR_BODY_LIMIT = 16 * 1024;
-const SYNC_JSON_BODY_LIMIT = 128 * 1024 * 1024;
+export const SYNC_JSON_BODY_LIMIT = 128 * 1024 * 1024;
 
 const ASYNC_OBSERVATION_PATHS = [
   'task_id',
@@ -151,29 +143,6 @@ const ASYNC_ERROR_CATEGORIES = [
   'transport',
   'aborted',
 ] as const satisfies readonly AsyncImageErrorCategory[];
-
-export function joinOneLinkPath(path: string, driver: ImageDriver): string | null {
-  if (!isValidImageRoutePath(path, driver, false)) return null;
-  return `${ONELINK_ORIGIN}${path}`;
-}
-
-export function substituteTaskId(
-  template: string | null | undefined,
-  taskId: string,
-  driver: ImageDriver,
-): string | null {
-  if (!template || !ASYNC_TASK_ID.test(taskId) || !isValidImageRoutePath(template, driver, true))
-    return null;
-  const resolved = template.replace('{task_id}', encodeURIComponent(taskId));
-  if (
-    resolved.includes('..') ||
-    resolved.includes('//') ||
-    resolved.includes('{') ||
-    resolved.includes('}')
-  )
-    return null;
-  return `${ONELINK_ORIGIN}${resolved}`;
-}
 
 export function jsonObject(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)

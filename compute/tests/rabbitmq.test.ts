@@ -575,13 +575,11 @@ it('runs a real worker maintenance window before starting the next delivery ACK 
   const old = parseComputeCommandV1(JSON.parse(delivery().content.toString('utf8')) as unknown);
   const oldContent = Buffer.from('x');
   const digest = createHash('sha256').update(oldContent).digest('hex');
-  let verifyStarted: () => void = () => {};
-  const started = new Promise<void>((resolve) => {
-    verifyStarted = resolve;
-  });
+  const verifying = Promise.withResolvers<void>();
   const events: ComputeResultV1[] = [];
   const wait = (ms: number, signal: AbortSignal) =>
     new Promise<void>((resolve, reject) => {
+      signal.throwIfAborted();
       const abort = () => {
         clearTimeout(timer);
         reject(new Error('aborted'));
@@ -601,7 +599,7 @@ it('runs a real worker maintenance window before starting the next delivery ACK 
       return { sizeBytes: 1, sha256: digest, etag: '"object"' };
     },
     async verify(_key: string, _size: number, _digest: string, signal: AbortSignal) {
-      verifyStarted();
+      verifying.resolve();
       await wait(600, signal);
       return true;
     },
@@ -619,68 +617,100 @@ it('runs a real worker maintenance window before starting the next delivery ACK 
   );
   const failed = vi.fn();
   const maintenance = new Maintenance(broker, worker, failed);
-  await maintenance.tick();
-  journal.accept(old);
-  journal.transition(old.attemptId, 'launching');
-  journal.recordPid(old.attemptId, process.pid, processIdentity() as string);
-  journal.recordOutput(old.attemptId, 1, digest);
-  const unknown: ComputeResultV1 = {
-    version: 1,
-    type: 'transcode.result',
-    messageId: randomUUID(),
-    commandId: old.messageId,
-    jobId: old.jobId,
-    attemptId: old.attemptId,
-    attempt: old.attempt,
-    state: 'unknown',
-    errorCode: 'UPLOAD_UNKNOWN',
-  };
-  journal.transition(old.attemptId, 'unknown_upload', unknown);
-  journal.confirm(unknown.messageId);
-  writeFileSync(paths(root, old.attemptId).output, oldContent);
-  let closeChannel: () => void = () => {};
-  const closing = new Promise<void>((resolve) => {
-    closeChannel = resolve;
-  });
-  const originalClose = nextConsumer.close.getMockImplementation();
-  nextConsumer.close.mockImplementationOnce(async () => {
-    await closing;
-    await originalClose?.();
-  });
-  const first = maintenance.tick();
-  expect(maintenance.tick()).toBe(first);
-  expect(broker.consuming).toBe(false);
-  const late = delivery();
-  const incoming = parseComputeCommandV1(JSON.parse(late.content.toString('utf8')) as unknown);
-  nextConsumer.deliver(late);
-  expect(journal.get(incoming.attemptId)).toBeNull();
-  closeChannel();
-  await started;
-  expect(nextConsumer.requeued).toEqual([late]);
-  expect(journal.get(incoming.attemptId)).toBeNull();
-  await first;
-  expect(broker.consuming).toBe(true);
-  let cancelled = false;
-  const timeout = setTimeout(() => {
-    cancelled = true;
+  const closing = Promise.withResolvers<void>();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    await maintenance.tick();
+    journal.accept(old);
+    journal.transition(old.attemptId, 'launching');
+    journal.recordPid(old.attemptId, process.pid, processIdentity() as string);
+    journal.recordOutput(old.attemptId, 1, digest);
+    const unknown: ComputeResultV1 = {
+      version: 1,
+      type: 'transcode.result',
+      messageId: randomUUID(),
+      commandId: old.messageId,
+      jobId: old.jobId,
+      attemptId: old.attemptId,
+      attempt: old.attempt,
+      state: 'unknown',
+      errorCode: 'UPLOAD_UNKNOWN',
+    };
+    journal.transition(old.attemptId, 'unknown_upload', unknown);
+    journal.confirm(unknown.messageId);
+    writeFileSync(paths(root, old.attemptId).output, oldContent);
+
+    const originalClose = nextConsumer.close.getMockImplementation();
+    nextConsumer.close.mockImplementationOnce(async () => {
+      await closing.promise;
+      await originalClose?.();
+    });
+    const first = maintenance.tick();
+    expect(maintenance.tick()).toBe(first);
+    expect(broker.consuming).toBe(false);
+    const late = delivery();
+    const incoming = parseComputeCommandV1(JSON.parse(late.content.toString('utf8')) as unknown);
+    nextConsumer.deliver(late);
+    expect(journal.get(incoming.attemptId)).toBeNull();
+    closing.resolve();
+    await Promise.race([verifying.promise, first]);
+    await vi.advanceTimersByTimeAsync(599);
+    expect(broker.consuming).toBe(false);
+    expect(thirdConsumer.consume).not.toHaveBeenCalled();
+    expect(nextConsumer.ack).not.toHaveBeenCalled();
+    expect(nextConsumer.requeued).toEqual([late]);
+    expect(journal.get(incoming.attemptId)).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+    await first;
+    expect(journal.get(old.attemptId)?.phase).toBe('succeeded');
+    expect(broker.consuming).toBe(true);
+
+    let cancelled = false;
+    const timeout = setTimeout(() => {
+      cancelled = true;
+      worker.stop();
+    }, 750);
+    const originalAck = thirdConsumer.ack.getMockImplementation();
+    thirdConsumer.ack.mockImplementationOnce((message) => {
+      clearTimeout(timeout);
+      originalAck?.(message);
+    });
+    thirdConsumer.deliver(late);
+    await vi.advanceTimersByTimeAsync(599);
+    expect(thirdConsumer.ack).not.toHaveBeenCalled();
+    expect(journal.get(incoming.attemptId)).toMatchObject({
+      phase: 'received',
+      ackDispatched: false,
+    });
+    // Cross the deadline so the delivery ACK must have disarmed the cancellation.
+    await vi.advanceTimersByTimeAsync(151);
+    expect(cancelled).toBe(false);
+    expect(thirdConsumer.ack).toHaveBeenCalledExactlyOnceWith(late);
+    expect(journal.get(incoming.attemptId)).toMatchObject({ phase: 'failed', ackDispatched: true });
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        attemptId: incoming.attemptId,
+        state: 'failed',
+        errorCode: 'INPUT_CHANGED',
+      }),
+    );
+    expect(
+      events.some((event) => event.state === 'failed' && event.errorCode === 'WORKER_INTERRUPTED'),
+    ).toBe(false);
+    expect(failed).not.toHaveBeenCalled();
+  } finally {
+    maintenance.stop();
     worker.stop();
-  }, 750);
-  thirdConsumer.deliver(late);
-  await vi.waitFor(() => expect(thirdConsumer.ack).toHaveBeenCalledWith(late), {
-    timeout: 1800,
-    interval: 20,
-  });
-  clearTimeout(timeout);
-  expect(cancelled).toBe(false);
-  expect(journal.get(incoming.attemptId)).toMatchObject({ phase: 'failed', ackDispatched: true });
-  expect(
-    events.some((event) => event.state === 'failed' && event.errorCode === 'WORKER_INTERRUPTED'),
-  ).toBe(false);
-  expect(failed).not.toHaveBeenCalled();
-  maintenance.stop();
-  worker.stop();
-  await broker.close();
-  journal.close();
+    closing.resolve();
+    try {
+      await maintenance.wait();
+    } finally {
+      await broker.close().finally(() => {
+        vi.useRealTimers();
+        journal.close();
+      });
+    }
+  }
 }, 5000);
 
 it('does not resume a stopped maintenance window after its in-flight recovery returns', async () => {

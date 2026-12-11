@@ -92,6 +92,7 @@ function publicModelFailure(code: string): ModelFailure | undefined {
     case 'TRANSPORT':
       return 'MODEL_UPSTREAM_ERROR';
     case 'CUSTOM_PROVIDER_DISABLED':
+    case 'CUSTOM_PROVIDER_LOOPBACK_DISABLED':
     case 'TURN_STEP_BUDGET_EXCEEDED':
       return code;
   }

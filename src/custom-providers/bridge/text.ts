@@ -7,8 +7,9 @@ import type { CustomProviderStore } from '../storage/index.ts';
 
 export function createCustomTextRoutes(store: CustomProviderStore) {
   const assertEnabled = async () => {
-    if (!(await store.policy()).enabled)
-      throw new ProviderError(HTTP_STATUS.FORBIDDEN, 'CUSTOM_PROVIDER_DISABLED');
+    const policy = await store.policy();
+    if (!policy.enabled) throw new ProviderError(HTTP_STATUS.FORBIDDEN, 'CUSTOM_PROVIDER_DISABLED');
+    return policy;
   };
   const route = async (ownerId: string, modelRef: string, bound?: ChatSelection) => {
     await assertEnabled();
@@ -48,7 +49,7 @@ export function createCustomTextRoutes(store: CustomProviderStore) {
         model,
         selection,
       } = await route(ownerId, bound.modelRef, bound);
-      const { apiKey, provider } = await store.getChatCredential(
+      const { apiKey, provider, endpoint } = await store.getChatCredential(
         ownerId,
         selectedProvider.id,
         selectedProvider.credentialVersion,
@@ -79,9 +80,8 @@ export function createCustomTextRoutes(store: CustomProviderStore) {
         imageBudget: DEFAULT_CHAT_IMAGE_BUDGET,
         ...(contextWindow === undefined ? {} : { contextWindow }),
         endpoint: Object.freeze({
-          baseUrl: provider.baseUrl,
+          ...endpoint,
           authMode: provider.authMode,
-          enforcePublicHttps: true,
         }),
         apiKey,
       });

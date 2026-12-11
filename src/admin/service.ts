@@ -1631,18 +1631,21 @@ export function createAdminService(
       assertOpen();
       if (!customProviderPolicy)
         throw new AdminError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ADMIN_UNAVAILABLE');
-      const { expectedRevision, enabled } = input;
+      const { expectedRevision, enabled, allowLoopback } = input;
       if (
         typeof expectedRevision !== 'number' ||
         !Number.isSafeInteger(expectedRevision) ||
         expectedRevision < 0 ||
         expectedRevision > MAX_PG_INT32 ||
-        typeof enabled !== 'boolean'
+        typeof enabled !== 'boolean' ||
+        (allowLoopback !== undefined && typeof allowLoopback !== 'boolean') ||
+        (!enabled && allowLoopback === true)
       )
         throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
       return store.updateCustomProviderPolicy(customProviderPolicy, principal.admin, {
         expectedRevision,
         enabled,
+        ...(allowLoopback === undefined ? {} : { allowLoopback }),
       });
     },
 

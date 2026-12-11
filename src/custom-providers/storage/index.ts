@@ -24,6 +24,7 @@ import {
 } from './credentials.ts';
 import type { CustomCredentialKey } from './credentials.ts';
 import { clearActiveProviderDefault, setActiveProviderDefault } from './defaults.ts';
+import { requireCustomProviderTarget } from './input.ts';
 import { insertModel, updateModel } from './models.ts';
 import { lockEnabledCustomProviderPolicy, readCustomProviderPolicy } from './policy.ts';
 import { modelView, providerView, publicProviderColumns } from './rows.ts';
@@ -37,7 +38,8 @@ interface ActiveDefaultRow {
   provider_kind: CustomProviderActiveDefault['providerKind'];
   provider_id: string;
 }
-type CredentialLookup = { policy_enabled: boolean } & (ProviderCredentialRow | { id: null });
+type CredentialPolicy = { policy_enabled: boolean; policy_allow_loopback: boolean };
+type CredentialLookup = CredentialPolicy & (ProviderCredentialRow | { id: null });
 
 function requireRevision(row: ProviderPublicRow, expected: number): void {
   if (row.revision !== expected)
@@ -86,15 +88,18 @@ export class CustomProviderStore {
     return rows[0];
   }
 
-  private async mutate<T>(run: (client: PoolClient) => Promise<T>): Promise<T> {
+  private async mutate<T>(
+    run: (client: PoolClient, policy: { allowLoopback: boolean }) => Promise<T>,
+  ): Promise<T> {
     return withAuthTransaction(this.pool, async (client) => {
-      await lockEnabledCustomProviderPolicy(client);
-      return run(client);
+      const policy = await lockEnabledCustomProviderPolicy(client);
+      return run(client, policy);
     });
   }
 
   async createProvider(ownerId: string, input: CreateCustomProvider): Promise<CustomProviderView> {
-    return this.mutate(async (client) => {
+    return this.mutate(async (client, policy) => {
+      const { baseUrl } = requireCustomProviderTarget(input.baseUrl, policy.allowLoopback);
       // A stable owner lock also serializes the first two creations when there are no rows to lock.
       await client.query(
         "SELECT pg_advisory_xact_lock(hashtextextended('mio:custom-provider:limit:'||$1,0))",
@@ -119,7 +124,7 @@ export class CustomProviderStore {
           id,
           ownerId,
           input.displayName,
-          input.baseUrl,
+          baseUrl,
           input.authMode,
           input.defaultProtocol,
           input.sortOrder ?? 0,
@@ -138,14 +143,17 @@ export class CustomProviderStore {
   }
 
   async patchProvider(ownerId: string, id: string, expected: number, patch: CustomProviderPatch) {
-    return this.mutate(async (client) => {
+    return this.mutate(async (client, policy) => {
       const current = await this.lockProvider(client, ownerId, id);
       requireRevision(current, expected);
-      const base = patch.baseUrl ?? current.base_url;
+      const { baseUrl } = requireCustomProviderTarget(
+        patch.baseUrl ?? current.base_url,
+        policy.allowLoopback,
+      );
       const auth = patch.authMode ?? current.auth_mode;
       const protocol = patch.defaultProtocol ?? current.default_protocol;
       const clearTest =
-        base !== current.base_url ||
+        baseUrl !== current.base_url ||
         auth !== current.auth_mode ||
         protocol !== current.default_protocol;
       const { rows } = await client.query<ProviderPublicRow>(
@@ -160,7 +168,7 @@ export class CustomProviderStore {
         [
           id,
           patch.displayName ?? current.display_name,
-          base,
+          baseUrl,
           auth,
           protocol,
           patch.sortOrder ?? current.sort_order,
@@ -303,9 +311,11 @@ export class CustomProviderStore {
 
   private async findCredential(ownerId: string, id: string): Promise<CredentialLookup> {
     const { rows } = await this.pool.query<CredentialLookup>(
-      `SELECT policy.enabled AS policy_enabled,${publicProviderColumns},
+      `SELECT coalesce(policy.enabled,false) AS policy_enabled,
+        coalesce(policy.allow_loopback,false) AS policy_allow_loopback,${publicProviderColumns},
         p.cipher_format,p.master_key_id,p.nonce,p.ciphertext,p.auth_tag
-      FROM (SELECT coalesce((SELECT enabled FROM mio_custom_provider_policy WHERE id=1),false) AS enabled) policy
+      FROM (VALUES (1)) AS singleton(id)
+      LEFT JOIN mio_custom_provider_policy policy ON policy.id=singleton.id
       LEFT JOIN mio_custom_provider_configs p ON policy.enabled AND p.owner_id=$1 AND p.id=$2
         AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts WHERE user_id=$1)`,
       [ownerId, id],
@@ -316,7 +326,7 @@ export class CustomProviderStore {
   private requireCredential(
     row: CredentialLookup,
     credentialVersion?: number,
-  ): ProviderCredentialRow {
+  ): CredentialPolicy & ProviderCredentialRow {
     if (!row.policy_enabled)
       throw new ProviderError(HTTP_STATUS.FORBIDDEN, 'CUSTOM_PROVIDER_DISABLED');
     if (row.id === null) throw new ProviderError(HTTP_STATUS.NOT_FOUND, 'PROVIDER_NOT_CONFIGURED');
@@ -328,18 +338,32 @@ export class CustomProviderStore {
     return row;
   }
 
-  async getChatCredential(ownerId: string, id: string, credentialVersion?: number) {
-    const row = this.requireCredential(await this.findCredential(ownerId, id), credentialVersion);
-    if (!row.enabled) throw new ProviderError(HTTP_STATUS.CONFLICT, 'PROVIDER_DISABLED');
+  private openCredentialTarget(ownerId: string, row: CredentialPolicy & ProviderCredentialRow) {
+    const endpoint = requireCustomProviderTarget(row.base_url, row.policy_allow_loopback);
     return {
       apiKey: this.openAccountSnapshot(ownerId, snapshotCustomCredential(row)),
       provider: providerView(row),
+      endpoint,
     };
   }
 
-  async snapshotAccount(ownerId: string, id: string): Promise<AccountCredentialSnapshot | null> {
+  async getChatCredential(ownerId: string, id: string, credentialVersion?: number) {
+    const row = this.requireCredential(await this.findCredential(ownerId, id), credentialVersion);
+    if (!row.enabled) throw new ProviderError(HTTP_STATUS.CONFLICT, 'PROVIDER_DISABLED');
+    return this.openCredentialTarget(ownerId, row);
+  }
+
+  async snapshotAccount(
+    ownerId: string,
+    id: string,
+    { requirePolicyEnabled = false }: { requirePolicyEnabled?: boolean } = {},
+  ): Promise<AccountCredentialSnapshot | null> {
     const row = await this.findCredential(ownerId, id);
-    return row.id !== null && row.enabled && row.has_key ? snapshotCustomCredential(row) : null;
+    if (requirePolicyEnabled && !row.policy_enabled)
+      throw new ProviderError(HTTP_STATUS.FORBIDDEN, 'CUSTOM_PROVIDER_DISABLED');
+    if (row.id === null || !row.enabled || !row.has_key) return null;
+    requireCustomProviderTarget(row.base_url, row.policy_allow_loopback);
+    return snapshotCustomCredential(row);
   }
 
   openAccountSnapshot(ownerId: string, snapshot: AccountCredentialSnapshot): string {
@@ -348,10 +372,7 @@ export class CustomProviderStore {
 
   async testTarget(ownerId: string, id: string) {
     const row = this.requireCredential(await this.findCredential(ownerId, id));
-    return {
-      apiKey: this.openAccountSnapshot(ownerId, snapshotCustomCredential(row)),
-      provider: providerView(row),
-    };
+    return this.openCredentialTarget(ownerId, row);
   }
 
   async recordTest(

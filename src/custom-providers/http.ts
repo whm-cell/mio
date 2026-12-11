@@ -3,7 +3,6 @@ import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { readJsonBody, RequestBodyError } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
-import { createPublicHttpsFetch } from '../integrations/onelink/public-https.ts';
 import { ProviderError } from '../providers/contracts.ts';
 import type { Category, ProviderPrincipal } from '../providers/contracts.ts';
 import { testCustomProvider } from './storage/discovery.ts';
@@ -19,10 +18,6 @@ import {
 
 const base = '/api/v1/providers';
 const custom = `${base}/custom`;
-const fetchModels = createPublicHttpsFetch({
-  timeoutMs: 10_000,
-  maxResponseBytes: 2 * 1024 * 1024,
-});
 const methods = {
   providers: ['GET'],
   catalog: ['GET'],
@@ -113,8 +108,8 @@ async function dispatch(
         store,
         actor,
         route.id,
-        options.fetchPublic ?? fetchModels,
         options.suggestionTargets,
+        options.fetchPublic,
       );
     case 'models':
       return method === 'GET'

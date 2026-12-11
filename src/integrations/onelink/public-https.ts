@@ -15,7 +15,8 @@ const localDomainSuffixes = ['localhost', 'local', 'localdomain', 'internal', 'h
 const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const globalIPv6 = ipaddr.IPv6.parse('2000::');
 const nat64 = ipaddr.IPv6.parse('64:ff9b::');
-const publicUrlLimit = 2048;
+const queryOrFragment = /[?#]/;
+const urlLimit = 2048;
 
 // ipaddr.js recognizes the IANA special-purpose ranges; mapped IPv4 must be classified as IPv4.
 function publicAddress(value: string): boolean {
@@ -43,34 +44,77 @@ function publicAddress(value: string): boolean {
   );
 }
 
-function parsePublicHttpsDestination(value: string): URL | null {
+function parseHttpUrl(value: string): URL | null {
   if (/[\s\p{Cc}\\]/u.test(value)) return null;
-  const authority = /^https:\/\/([^/?#]+)/i.exec(value)?.[1];
+  const authority = /^https?:\/\/([^/?#]+)/i.exec(value)?.[1];
   if (!authority || authority.includes('@')) return null;
-  const url = URL.parse(value);
-  if (!url) return null;
-  const hasRootDot = url.hostname.endsWith('.');
-  const hostname = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
-  if (isIP(hostname)) return publicAddress(hostname) ? url : null;
-  const labels = hostname.split('.');
-  return hostname.length <= 253 &&
-    (labels.length > 1 || hasRootDot) &&
+  return URL.parse(value);
+}
+
+function addressHostname(url: URL): string {
+  return url.hostname.replace(/^\[|\]$/g, '');
+}
+
+function publicDomain(hostname: string, allowSingleRootLabel = false): boolean {
+  const domain = hostname.replace(/\.$/, '');
+  const labels = domain.split('.');
+  return (
+    domain.length <= 253 &&
+    (labels.length > 1 || (allowSingleRootLabel && hostname.endsWith('.'))) &&
     labels.every((label) => dnsLabel.test(label)) &&
-    !localDomainSuffixes.some((suffix) => hostname === suffix || hostname.endsWith(`.${suffix}`))
-    ? url
-    : null;
+    !localDomainSuffixes.some((suffix) => domain === suffix || domain.endsWith(`.${suffix}`))
+  );
+}
+
+function parsePublicHttpsDestination(value: string): URL | null {
+  const url = parseHttpUrl(value);
+  if (url?.protocol !== 'https:') return null;
+  const hostname = addressHostname(url);
+  const allowed = isIP(hostname) ? publicAddress(hostname) : publicDomain(hostname, true);
+  return allowed ? url : null;
 }
 
 /** Validate a saved HTTPS URL without resolving DNS or dereferencing it. */
 export function parsePublicHttpsUrl(value: string): URL | null {
-  return value.length <= publicUrlLimit ? parsePublicHttpsDestination(value) : null;
+  return value.length <= urlLimit ? parsePublicHttpsDestination(value) : null;
 }
 
-/** Custom providers store the complete version prefix, without a trailing slash. */
+function normalizeBaseUrl(url: URL): string | null {
+  const baseUrl = url.href.replace(/\/+$/, '');
+  return baseUrl.length <= urlLimit ? baseUrl : null;
+}
+
+/** Normalize a public HTTPS base, retaining its entire path prefix. */
 export function parsePublicHttpsBaseUrl(value: string): string | null {
-  if (/[?#]/.test(value)) return null;
-  const normalized = parsePublicHttpsUrl(value)?.href.replace(/\/+$/, '');
-  return normalized && normalized.length <= publicUrlLimit ? normalized : null;
+  if (queryOrFragment.test(value)) return null;
+  const url = parsePublicHttpsUrl(value);
+  return url ? normalizeBaseUrl(url) : null;
+}
+
+function loopbackAddress(value: string): boolean {
+  return Boolean(isIP(value)) && ipaddr.process(value).range() === 'loopback';
+}
+
+function parseCustomProviderDestination(
+  value: string,
+): { kind: 'public' | 'loopback'; url: URL } | null {
+  if (queryOrFragment.test(value)) return null;
+  const url = parseHttpUrl(value);
+  if (!url) return null;
+  const hostname = addressHostname(url);
+  if (hostname === 'localhost' || loopbackAddress(hostname)) return { kind: 'loopback', url };
+  const allowed = isIP(hostname) ? publicAddress(hostname) : publicDomain(hostname);
+  return allowed ? { kind: 'public', url } : null;
+}
+
+/** Normalize a custom provider's complete base and classify it without resolving DNS. */
+export function parseCustomProviderBaseUrl(
+  value: string,
+): { kind: 'invalid' } | { kind: 'public' | 'loopback'; baseUrl: string } {
+  const destination = value.length <= urlLimit && parseCustomProviderDestination(value);
+  if (!destination) return { kind: 'invalid' };
+  const baseUrl = normalizeBaseUrl(destination.url);
+  return baseUrl ? { kind: destination.kind, baseUrl } : { kind: 'invalid' };
 }
 
 type PublicHttpsDependencies = {
@@ -83,12 +127,13 @@ function requirePublicHttps(url: URL, signal: AbortSignal): void {
   signal.throwIfAborted();
   if (url.protocol !== 'https:' || url.username || url.password || url.port)
     throw new Error('IMAGE_RESULT_UNSAFE');
-  const hostname = url.hostname.replace(/^\[|\]$/g, '');
+  const hostname = addressHostname(url);
   if (isIP(hostname) && !publicAddress(hostname)) throw new Error('IMAGE_RESULT_UNSAFE');
 }
 
-function publicLookup(
+function vettedLookup(
   resolveAll: ResolveAll = (name, done) => dns.lookup(name, { all: true, verbatim: true }, done),
+  allowAddress = publicAddress,
 ): LookupFunction {
   return (name, options, done) => {
     let completed = false;
@@ -96,22 +141,22 @@ function publicLookup(
       resolveAll(name, (error, addresses) => {
         completed = true;
         if (error) return done(error, '', 0);
-        const publicAddresses = addresses
+        const allowedAddresses = addresses
           .filter(
             (item) =>
               isIP(item.address) === item.family &&
               (!options.family || options.family === item.family) &&
-              publicAddress(item.address),
+              allowAddress(item.address),
           )
           .sort((a, b) => a.family - b.family);
-        const first = publicAddresses[0];
+        const first = allowedAddresses[0];
         if (!first)
           return done(
             Object.assign(new Error('IMAGE_RESULT_UNSAFE'), { code: 'ENOTFOUND' }),
             '',
             0,
           );
-        if (options.all) return done(null, publicAddresses);
+        if (options.all) return done(null, allowedAddresses);
         return done(null, first.address, first.family);
       });
     } catch (error) {
@@ -196,15 +241,16 @@ function boundedResponse(
   return new Response(stream, { status: response.status, headers });
 }
 
-/** A custom-provider request gets its own vetted connection, deadline and streaming byte limit. */
-export function createPublicHttpsFetch({
-  resolveAll,
-  createAgent,
-  fetch: transport = undiciFetch,
-  timeoutMs = 120_000,
-  maxResponseBytes = 16 * 1024 * 1024,
-}: PublicHttpsFetchDependencies = {}): typeof fetch {
-  const lookup = publicLookup(resolveAll);
+function createBoundedFetch(
+  resolveDestination: (request: Request, input: Parameters<typeof fetch>[0]) => URL | null,
+  lookup: LookupFunction,
+  {
+    createAgent,
+    fetch: transport = undiciFetch,
+    timeoutMs = 120_000,
+    maxResponseBytes = 16 * 1024 * 1024,
+  }: PublicHttpsFetchDependencies,
+): typeof fetch {
   return async (input, init) => {
     let request: Request;
     try {
@@ -212,8 +258,8 @@ export function createPublicHttpsFetch({
     } catch {
       throw new Error('PUBLIC_HTTPS_REQUEST_FAILED');
     }
-    const url = parsePublicHttpsDestination(request.url);
-    if (!url || /[?#]/.test(request.url)) throw new Error('PUBLIC_HTTPS_REQUEST_FAILED');
+    const url = resolveDestination(request, input);
+    if (!url) throw new Error('PUBLIC_HTTPS_REQUEST_FAILED');
 
     const timeout = AbortSignal.timeout(timeoutMs);
     const signal = AbortSignal.any([request.signal, timeout]);
@@ -246,11 +292,43 @@ export function createPublicHttpsFetch({
   };
 }
 
+/** A public HTTPS request with a vetted connection, deadline and streaming byte limit. */
+export function createPublicHttpsFetch(
+  dependencies: PublicHttpsFetchDependencies = {},
+): typeof fetch {
+  return createBoundedFetch(
+    ({ url }) => (queryOrFragment.test(url) ? null : parsePublicHttpsDestination(url)),
+    vettedLookup(dependencies.resolveAll),
+    dependencies,
+  );
+}
+
 export const publicHttpsFetch = createPublicHttpsFetch();
+
+/** The caller must authorize loopback before constructing a custom provider transport. */
+export function createCustomProviderFetch({
+  allowLoopback,
+  ...dependencies
+}: PublicHttpsFetchDependencies & { allowLoopback: boolean }): typeof fetch {
+  return createBoundedFetch(
+    (request, input) => {
+      const destination = parseCustomProviderDestination(
+        typeof input === 'string' ? input : request.url,
+      );
+      if (!destination || (destination.kind === 'loopback' && !allowLoopback)) return null;
+      return destination.url;
+    },
+    vettedLookup(
+      dependencies.resolveAll,
+      (ip) => publicAddress(ip) || (allowLoopback && loopbackAddress(ip)),
+    ),
+    dependencies,
+  );
+}
 
 /** Reuse vetted connections until the image service has drained its downloads. */
 export function createPublicHttpsDownloader(dependencies: PublicHttpsDependencies = {}) {
-  const lookup = publicLookup(dependencies.resolveAll);
+  const lookup = vettedLookup(dependencies.resolveAll);
   const agent =
     dependencies.createAgent?.(lookup) ??
     new Agent({ connect: { lookup }, keepAliveTimeout: 15_000, keepAliveMaxTimeout: 30_000 });
@@ -288,7 +366,7 @@ export async function withPublicHttps<T>(
   dependencies: PublicHttpsDependencies = {},
 ): Promise<T> {
   requirePublicHttps(url, signal);
-  const lookup = publicLookup(dependencies.resolveAll);
+  const lookup = vettedLookup(dependencies.resolveAll);
   const agent = dependencies.createAgent?.(lookup) ?? new Agent({ connect: { lookup } });
   let response: Awaited<ReturnType<typeof undiciFetch>> | undefined;
   let completed = false;

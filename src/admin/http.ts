@@ -486,7 +486,11 @@ const ROUTE_HANDLERS: Record<string, (ctx: RouteContext) => Promise<void>> = {
 
   'PATCH /settings/custom-providers': async ({ response, url, service, readAuthJson }) => {
     assertAllowedQuery(url, []);
-    const { principal, body } = await readAuthJson(['expectedRevision', 'enabled']);
+    const { principal, body } = await readAuthJson([
+      'expectedRevision',
+      'enabled',
+      'allowLoopback',
+    ]);
     sendJson(response, HTTP_STATUS.OK, await service.updateCustomProviderPolicy(principal, body));
   },
 

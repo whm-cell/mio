@@ -61,11 +61,17 @@ import { checkAdminSchema } from './schema.ts';
 
 const log = createLogger('app', 'admin-store');
 
+type CustomProviderPolicyUpdate = {
+  expectedRevision: number;
+  enabled: boolean;
+  allowLoopback?: boolean;
+};
+
 export interface CustomProviderPolicyPort {
   read(db: Pick<Pool, 'query'>): Promise<AdminCustomProviderPolicy>;
   write(
     db: Pick<Pool, 'query'>,
-    change: { expectedRevision: number; enabled: boolean; updatedBy: string },
+    change: CustomProviderPolicyUpdate & { updatedBy: string },
   ): Promise<AdminCustomProviderPolicy | null>;
 }
 
@@ -2126,13 +2132,13 @@ export class AdminStore {
   updateCustomProviderPolicy(
     policy: CustomProviderPolicyPort,
     actor: AdminAccountView,
-    { expectedRevision, enabled }: { expectedRevision: number; enabled: boolean },
+    change: CustomProviderPolicyUpdate,
   ): Promise<AdminCustomProviderPolicy> {
     return this.transaction(async (client) => {
       const before = await policy.read(client);
       const saved =
-        before.revision === expectedRevision &&
-        (await policy.write(client, { expectedRevision, enabled, updatedBy: actor.username }));
+        before.revision === change.expectedRevision &&
+        (await policy.write(client, { ...change, updatedBy: actor.username }));
       if (!saved) throw new AdminError(HTTP_STATUS.CONFLICT, 'SETTINGS_CONFLICT');
 
       await client.query(
@@ -2143,8 +2149,16 @@ export class AdminStore {
           actor.id,
           actor.username,
           `Updated custom provider policy (enabled=${saved.enabled}, rev=${saved.revision})`,
-          JSON.stringify({ enabled: before.enabled, revision: before.revision }),
-          JSON.stringify({ enabled: saved.enabled, revision: saved.revision }),
+          JSON.stringify({
+            enabled: before.enabled,
+            allowLoopback: before.allowLoopback,
+            revision: before.revision,
+          }),
+          JSON.stringify({
+            enabled: saved.enabled,
+            allowLoopback: saved.allowLoopback,
+            revision: saved.revision,
+          }),
         ],
       );
       return saved;

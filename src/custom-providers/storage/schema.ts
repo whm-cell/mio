@@ -15,10 +15,12 @@ export const customProviderSchemaSQL = `
 CREATE TABLE IF NOT EXISTS mio_custom_provider_policy (
   id smallint PRIMARY KEY CHECK(id=1),
   enabled boolean NOT NULL DEFAULT false,
+  allow_loopback boolean NOT NULL DEFAULT false,
   revision integer NOT NULL DEFAULT 1 CHECK(revision>0),
   updated_by text,
   updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+ALTER TABLE mio_custom_provider_policy ADD COLUMN IF NOT EXISTS allow_loopback boolean NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS mio_custom_provider_configs (
   id uuid PRIMARY KEY,
   owner_id text NOT NULL,
@@ -92,13 +94,17 @@ ${accountClosureTriggersSQL(businessTables.map((table) => [table, 'owner_id']))}
 
 /** All four plugin tables are installed together. A partial install requires migration. */
 export async function checkCustomProviderSchema(db: Pick<Pool, 'query'>): Promise<void> {
-  const { rows } = await db.query<{ count: number }>(
-    `SELECT count(*)::int AS count FROM pg_tables
+  const { rows } = await db.query<{ count: number; has_loopback_column: boolean }>(
+    `SELECT count(*)::int AS count, EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema=current_schema() AND table_name='mio_custom_provider_policy'
+        AND column_name='allow_loopback'
+    ) AS has_loopback_column FROM pg_tables
     WHERE schemaname=current_schema() AND tablename=ANY($1::text[])`,
     [schemaTables],
   );
-  const count = rows[0]!.count;
-  if (count !== schemaTables.length)
+  const { count, has_loopback_column } = rows[0]!;
+  if (count !== schemaTables.length || !has_loopback_column)
     throw new Error('CUSTOM_PROVIDER_SCHEMA: run custom-providers:migrate --apply');
   await checkAccountClosureSchema(db);
 }

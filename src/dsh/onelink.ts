@@ -38,7 +38,7 @@ import {
   supportsCustomChatAuth,
 } from '../integrations/onelink/chat.ts';
 import type { ChatResponseFacts } from '../integrations/onelink/chat.ts';
-import { parsePublicHttpsBaseUrl } from '../integrations/onelink/public-https.ts';
+import { parseCustomProviderBaseUrl } from '../integrations/onelink/public-https.ts';
 import { prepareVisionRequest, visionAttachmentStore } from './vision-request.ts';
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -117,16 +117,23 @@ function resolveChatEndpoint(snapshot: ChatRuntimeSnapshot) {
   if (snapshot.modelRef.startsWith(CUSTOM_MODEL_PREFIX) !== Boolean(snapshot.endpoint))
     throw new LlmError('Provider endpoint does not match the model', 'BINDING_REQUIRED');
   if (snapshot.endpoint) {
-    const { authMode, enforcePublicHttps } = snapshot.endpoint;
-    const baseUrl = parsePublicHttpsBaseUrl(snapshot.endpoint.baseUrl);
+    // Previously queued drama snapshots have no loopback permission field.
+    const { authMode, allowLoopback = false } = snapshot.endpoint;
+    const destination = parseCustomProviderBaseUrl(snapshot.endpoint.baseUrl);
     const submitPath = protocol.customPath;
     if (
-      !baseUrl ||
-      enforcePublicHttps !== true ||
+      destination.kind === 'invalid' ||
+      typeof allowLoopback !== 'boolean' ||
       !supportsCustomChatAuth(snapshot.protocol, authMode) ||
       (snapshot.submitPath !== undefined && snapshot.submitPath !== submitPath)
     )
       throw new LlmError('Custom provider endpoint is invalid', 'BINDING_REQUIRED');
+    if (destination.kind === 'loopback' && !allowLoopback)
+      throw new LlmError(
+        'Custom provider loopback is disabled',
+        'CUSTOM_PROVIDER_LOOPBACK_DISABLED',
+      );
+    const { baseUrl } = destination;
     const anthropic = snapshot.protocol === 'anthropic-messages';
     const sdkBaseUrl = anthropic && baseUrl.endsWith('/v1') ? baseUrl.slice(0, -3) : baseUrl;
     // The SDK inserts /v1 and a beta selector. The configured base already owns the version path.
@@ -135,7 +142,12 @@ function resolveChatEndpoint(snapshot: ChatRuntimeSnapshot) {
       protocol,
       submitPath,
       baseUrl: sdkBaseUrl,
-      custom: { sdkUrl: sdkBaseUrl + sdkPath, requestUrl: baseUrl + submitPath, authMode },
+      custom: {
+        sdkUrl: sdkBaseUrl + sdkPath,
+        requestUrl: baseUrl + submitPath,
+        authMode,
+        allowLoopback: destination.kind === 'loopback' && allowLoopback,
+      },
     };
   }
   if (!('path' in protocol))

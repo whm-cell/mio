@@ -605,6 +605,23 @@ it('uses the real exact plugin route with the auth Origin list and no user ident
     const url = `${base}${publicPath}`;
     expect(await (await fetch(url)).json()).toEqual(hiddenDisplay);
     const cookie = await login(base);
+    const customPolicy = await fetch(`${base}/api/v1/admin/settings/custom-providers`, {
+      method: 'PATCH',
+      headers: { Origin: adminOrigin, cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedRevision: 0, enabled: true, allowLoopback: true }),
+    });
+    expect(customPolicy.status).toBe(200);
+    expect(await customPolicy.json()).toMatchObject({ enabled: true, allowLoopback: true });
+    for (const imageUrl of ['http://cdn.example.com/header.png', 'https://127.0.0.1/header.png'])
+      await expectError(
+        await patch(base, cookie, {
+          expectedRevision: 0,
+          banner: { imageUrl, isEnabled: true },
+          communityQr: draftQr,
+        }),
+        400,
+        'ADMIN_INPUT_INVALID',
+      );
     expect(
       (await patch(base, cookie, { expectedRevision: 0, banner, communityQr: draftQr })).status,
     ).toBe(200);

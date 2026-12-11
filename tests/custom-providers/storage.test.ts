@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import { Pool } from 'pg';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { accountClosureSchemaSQL } from '../../src/account-deletion/domain-schema.ts';
 import { createCustomProviderStore } from '../../src/custom-providers/storage/index.ts';
 import {
@@ -74,6 +74,7 @@ it('applies an independent idempotent migration, leaves hot policy off without a
     try {
       expect(await store.policy()).toEqual({
         enabled: false,
+        allowLoopback: false,
         revision: 0,
         updatedAt: null,
         updatedBy: null,
@@ -113,6 +114,77 @@ it('applies an independent idempotent migration, leaves hot policy off without a
       await store.close();
     }
   } finally {
+    await f.close();
+  }
+});
+
+it('admits only the final address under the policy row lock and rechecks new credential snapshots', async () => {
+  const f = await fixture();
+  const owner = 'address-owner';
+  let store: Awaited<ReturnType<typeof createCustomProviderStore>> | undefined;
+  try {
+    await f.pool.query(customProviderSchemaSQL);
+    await writeCustomProviderPolicy(f.pool, {
+      expectedRevision: 0,
+      enabled: true,
+      allowLoopback: true,
+      updatedBy: 'operator',
+    });
+    store = await createCustomProviderStore(f.config);
+    await expect(
+      store.createProvider(owner, { ...input, baseUrl: 'http://169.254.169.254/v1' }),
+    ).rejects.toMatchObject({ status: 400, code: 'PROVIDER_BASE_URL_INVALID' });
+    const card = await store.createProvider(owner, {
+      ...input,
+      baseUrl: 'http://[::ffff:127.0.0.7]:3021/v1/',
+    });
+    expect(card.baseUrl).toBe('http://[::ffff:7f00:7]:3021/v1');
+    const admitted = (await store.snapshotAccount(owner, card.id))!;
+    expect(admitted).toMatchObject({ providerKind: 'custom', providerConfigId: card.id });
+    const blocked = { status: 403, code: 'CUSTOM_PROVIDER_LOOPBACK_DISABLED' };
+
+    const admin = await f.pool.connect();
+    let committed = false;
+    try {
+      await admin.query('BEGIN');
+      await writeCustomProviderPolicy(admin, {
+        expectedRevision: 1,
+        enabled: true,
+        allowLoopback: false,
+        updatedBy: 'operator',
+      });
+      const {
+        rows: [backend],
+      } = await admin.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      const rename = store
+        .patchProvider(owner, card.id, card.revision, { displayName: 'Renamed' })
+        .catch((error: unknown) => error);
+      await vi.waitFor(async () => {
+        const { rows } = await f.pool.query<{ waiting: boolean }>(
+          'SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1::int=ANY(pg_blocking_pids(pid))) AS waiting',
+          [backend!.pid],
+        );
+        expect(rows[0]?.waiting).toBe(true);
+      });
+      await admin.query('COMMIT');
+      committed = true;
+      expect(await rename).toMatchObject(blocked);
+    } finally {
+      if (!committed) await admin.query('ROLLBACK');
+      admin.release();
+    }
+
+    await expect(store.snapshotAccount(owner, card.id)).rejects.toMatchObject(blocked);
+    expect(store.openAccountSnapshot(owner, admitted)).toBe(input.apiKey);
+    const [preserved] = await store.listProviders(owner);
+    expect(preserved).toMatchObject({ id: card.id, displayName: input.displayName, revision: 1 });
+    const moved = await store.patchProvider(owner, card.id, card.revision, {
+      baseUrl: 'http://relay.example.com:8080/v2/',
+    });
+    expect(moved).toMatchObject({ baseUrl: 'http://relay.example.com:8080/v2', revision: 2 });
+    expect(await store.snapshotAccount(owner, card.id)).toEqual(admitted);
+  } finally {
+    await store?.close();
     await f.close();
   }
 });

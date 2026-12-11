@@ -119,7 +119,10 @@ it('keeps system/shared prefixes byte-stable while only the task prompt changes'
 it('preserves the observation shape and exposes the pre-dispatch policy failure', () => {
   expectTypeOf<ConversationObservation>().toEqualTypeOf<ModelObservation>();
   expectTypeOf<ConversationFailure>().toEqualTypeOf<
-    ProviderFailure | 'TURN_STEP_BUDGET_EXCEEDED' | 'CUSTOM_PROVIDER_DISABLED'
+    | ProviderFailure
+    | 'TURN_STEP_BUDGET_EXCEEDED'
+    | 'CUSTOM_PROVIDER_DISABLED'
+    | 'CUSTOM_PROVIDER_LOOPBACK_DISABLED'
   >();
   expectTypeOf<ProviderFailure>().toEqualTypeOf<
     | 'MODEL_AUTH_FAILED'

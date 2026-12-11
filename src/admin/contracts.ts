@@ -323,6 +323,7 @@ export type SiteDisplayUpdate = Pick<SiteDisplaySettings, 'banner' | 'communityQ
 
 export interface AdminCustomProviderPolicy {
   readonly enabled: boolean;
+  readonly allowLoopback: boolean;
   readonly revision: number;
   readonly updatedBy: string | null;
   readonly updatedAt: string | null;

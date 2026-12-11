@@ -40,19 +40,20 @@ async function fixture() {
   const customStore = (custom = await createCustomProviderStore(config));
   const bridge = createProviderBridge(onelink, onelinkStore, customStore, true, false);
   const actor = { userId: randomUUID(), sessionId: 'bridge' };
-  const setEnabled = async (enabled: boolean) => {
+  const setEnabled = async (enabled: boolean, allowLoopback?: boolean) => {
     const policy = await customStore.policy();
     await writeCustomProviderPolicy(pool, {
       expectedRevision: policy.revision,
       enabled,
       updatedBy: 'bridge-test-admin',
+      ...(allowLoopback === undefined ? {} : { allowLoopback }),
     });
   };
-  const card = (displayName: string, sortOrder = 0) =>
+  const card = (displayName: string, sortOrder = 0, baseUrl = 'https://custom.example/v1') =>
     customStore.createProvider(actor.userId, {
       displayName,
       sortOrder,
-      baseUrl: 'https://custom.example/v1',
+      baseUrl,
       authMode: 'bearer',
       defaultProtocol: 'openai-chat',
       apiKey: 'synthetic-bridge-custom-key',
@@ -84,6 +85,7 @@ it('chooses active and personal defaults before exact platform matches and resto
   const { actor, bridge, custom } = f;
   expect(await bridge.providers(actor)).toEqual({
     customProvidersEnabled: false,
+    customProvidersAllowLoopback: false,
     onelink: null,
     customProviders: [],
   });
@@ -252,7 +254,7 @@ it('freezes the selected custom credential and endpoint, isolates owners and gat
     endpoint: {
       baseUrl: 'https://custom.example/v1',
       authMode: 'bearer',
-      enforcePublicHttps: true,
+      allowLoopback: false,
     },
   });
   expect(frozen.credential).toMatchObject({ providerKind: 'custom', providerConfigId: card.id });
@@ -301,6 +303,10 @@ it('freezes the selected custom credential and endpoint, isolates owners and gat
   await expect(bridge.assertNewDispatch(runtime)).rejects.toMatchObject({
     code: 'CUSTOM_PROVIDER_DISABLED',
   });
+  await expect(bridge.snapshotAccount(actor.userId, card.id)).rejects.toMatchObject({
+    status: 403,
+    code: 'CUSTOM_PROVIDER_DISABLED',
+  });
   expect(
     await bridge.assertChatRouteAvailable(actor, frozen.snapshot).catch(dramaPromptFailure),
   ).toEqual({ state: 'failed', error: 'CUSTOM_PROVIDER_DISABLED' });
@@ -311,6 +317,79 @@ it('freezes the selected custom credential and endpoint, isolates owners and gat
     'synthetic-bridge-custom-key',
   );
   expect(bridge.openAccountSnapshot(actor.userId, legacy)).toBe('synthetic-bridge-onelink-key');
+});
+
+it('hot-gates saved and frozen loopback endpoints while keeping public and OneLink text admitted', async () => {
+  const f = await fixture();
+  const { actor, bridge, custom } = f;
+  await f.setEnabled(true, true);
+  const loopback = await f.card('Local', 0, 'http://localhost:8000/v1/');
+  const publicCard = await f.card('Public HTTP', 1, 'http://custom.example/v1/');
+  const localModel = await f.chat(loopback.id, 'local-text');
+  const publicModel = await f.chat(publicCard.id, 'public-text');
+  const localRoute = await bridge.selectChat(actor, localModel.modelRef);
+  const publicRoute = await bridge.selectChat(actor, publicModel.modelRef);
+  const localSnapshot = await bridge.resolveChat(actor, localRoute);
+  const publicSnapshot = await bridge.resolveChat(actor, publicRoute);
+  expect(localSnapshot.endpoint).toMatchObject({
+    baseUrl: 'http://localhost:8000/v1',
+    allowLoopback: true,
+  });
+  expect(publicSnapshot.endpoint).toMatchObject({
+    baseUrl: 'http://custom.example/v1',
+    allowLoopback: false,
+  });
+  const frozenCredential = await bridge.snapshotAccount(actor.userId, loopback.id);
+  await expect(bridge.assertNewDispatch(localSnapshot)).resolves.toBeUndefined();
+  expect(await bridge.providers(actor)).toMatchObject({
+    customProvidersEnabled: true,
+    customProvidersAllowLoopback: true,
+  });
+  const oneLink = await bridge.save(actor, 0, 'synthetic-fallback-key');
+  await f.store.importRoutes([makeChatRouteFixture('legacy-text', 'openai')]);
+  const oneLinkRoute = await bridge.selectChat(actor, 'onelink:chat:legacy-text');
+
+  await f.setEnabled(true, false);
+  const open = vi.spyOn(custom, 'openAccountSnapshot');
+  const blocked = { status: 403, code: 'CUSTOM_PROVIDER_LOOPBACK_DISABLED' };
+  await expect(bridge.resolveChat(actor, localRoute)).rejects.toMatchObject(blocked);
+  await expect(bridge.snapshotAccount(actor.userId, loopback.id)).rejects.toMatchObject(blocked);
+  await expect(bridge.assertNewDispatch(localSnapshot)).rejects.toMatchObject(blocked);
+  expect(open).not.toHaveBeenCalled();
+  expect(bridge.openAccountSnapshot(actor.userId, frozenCredential)).toBe(localSnapshot.apiKey);
+  expect(await bridge.providers(actor)).toMatchObject({
+    customProvidersEnabled: true,
+    customProvidersAllowLoopback: false,
+    customProviders: [
+      expect.objectContaining({ id: loopback.id, enabled: true }),
+      expect.objectContaining({ id: publicCard.id }),
+    ],
+  });
+
+  const repaired = await custom.patchProvider(actor.userId, loopback.id, loopback.revision, {
+    baseUrl: 'https://custom.example/relocated/v1/',
+  });
+  expect((await bridge.resolveChat(actor, localRoute)).endpoint).toMatchObject({
+    baseUrl: repaired.baseUrl,
+    allowLoopback: false,
+  });
+  await expect(bridge.assertNewDispatch(localSnapshot)).rejects.toMatchObject(blocked);
+  await expect(bridge.assertNewDispatch(publicSnapshot)).resolves.toBeUndefined();
+  await expect(bridge.resolveChat(actor, oneLinkRoute)).resolves.toMatchObject({
+    apiKey: 'synthetic-fallback-key',
+    providerConfigId: oneLink.id,
+  });
+  await f.setEnabled(true, true);
+  await expect(bridge.assertNewDispatch(localSnapshot)).resolves.toBeUndefined();
+  await f.setEnabled(false);
+  expect(await bridge.providers(actor)).toMatchObject({
+    customProvidersEnabled: false,
+    customProvidersAllowLoopback: false,
+  });
+  await custom.deleteProvider(actor.userId, loopback.id);
+  expect((await bridge.providers(actor)).customProviders.map(({ id }) => id)).toEqual([
+    publicCard.id,
+  ]);
 });
 
 it('keeps music preset-only, rejects a pure expand image default and validates both model namespaces', async () => {

@@ -49,6 +49,7 @@ function snapshot(
   protocol: ChatProtocol,
   baseUrl: string,
   authMode: CustomProviderAuthMode,
+  allowLoopback = false,
 ): ChatRuntimeSnapshot {
   return {
     providerConfigId: 'custom-provider-fixture',
@@ -63,7 +64,7 @@ function snapshot(
     operation: 'chat',
     profile: protocol,
     protocol,
-    endpoint: { baseUrl, authMode, enforcePublicHttps: true },
+    endpoint: { baseUrl, authMode, allowLoopback },
     maxOutputTokens: 1024,
     contextWindow: 128000,
     reasoning: { supported: true, efforts: ['low'] },
@@ -132,16 +133,16 @@ function prompt(selected: ChatRuntimeSnapshot) {
 }
 
 it.each([
-  ['openai-chat', 'bearer', '/v1', '/chat/completions'],
-  ['openai-chat', 'bearer', '/api/v3', '/chat/completions'],
-  ['openai-chat', 'bearer', '/v1beta/openai', '/chat/completions'],
-  ['anthropic-messages', 'x-api-key', '/proxy/v1', '/messages'],
-  ['anthropic-messages', 'bearer', '/api/paas/v4', '/messages'],
-  ['openai-responses', 'bearer', '/api/v3', '/responses'],
+  ['openai-chat', 'bearer', 'https://gateway.example/v1', '/chat/completions', false],
+  ['openai-chat', 'bearer', 'http://gateway.example:11434/api/v3', '/chat/completions', false],
+  ['openai-chat', 'bearer', 'http://127.0.0.8:11434/v1beta/openai', '/chat/completions', true],
+  ['anthropic-messages', 'x-api-key', 'https://gateway.example/proxy/v1', '/messages', false],
+  ['anthropic-messages', 'bearer', 'http://localhost:11434/api/paas/v4', '/messages', true],
+  ['openai-responses', 'bearer', 'https://gateway.example/api/v3', '/responses', false],
+  ['openai-responses', 'bearer', 'http://[::1]:11434/api/v3', '/responses', true],
 ] as const)(
   'dispatches %s with %s from DSH and structured prompts at %s',
-  async (protocol, authMode, base, path) => {
-    const baseUrl = `https://gateway.example${base}`;
+  async (protocol, authMode, baseUrl, path, allowLoopback) => {
     const assetId = '15c47ed5-af5b-4d14-8fc5-5be46f85d602';
     const image =
       protocol === 'openai-responses'
@@ -164,7 +165,7 @@ it.each([
         };
       });
     const selected: ChatRuntimeSnapshot = {
-      ...snapshot(protocol, baseUrl, authMode),
+      ...snapshot(protocol, baseUrl, authMode, allowLoopback),
       submitPath: path,
       ...(vision ? { inputModalities: ['text', 'image'] } : {}),
     };
@@ -246,6 +247,72 @@ it.each([
   },
 );
 
+it.each([
+  ['https://gateway.example/v1', null],
+  ['http://127.0.0.1:11434/v1', 'CUSTOM_PROVIDER_LOOPBACK_DISABLED'],
+] as const)(
+  'loads queued snapshots without a loopback permission at %s',
+  async (baseUrl, error) => {
+    const { apiKey, ...selected } = snapshot('openai-chat', baseUrl, 'bearer');
+    const saved = JSON.parse(
+      JSON.stringify({
+        ...selected,
+        endpoint: { baseUrl, authMode: 'bearer', enforcePublicHttps: true },
+      }),
+    ) as Omit<ChatRuntimeSnapshot, 'apiKey'>;
+    serveProtocol('openai-chat');
+    const result = prompt({ ...saved, apiKey });
+    if (error) {
+      await expect(result).rejects.toMatchObject({ code: error });
+      expect(transport).not.toHaveBeenCalled();
+    } else {
+      await expect(result).resolves.toMatchObject({ status: 'succeeded', text });
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(requests[0]?.request.url).toBe(`${baseUrl}/chat/completions`);
+    }
+  },
+);
+
+it('surfaces revoked loopback permission as a failed conversation before dispatch', async () => {
+  const selected = snapshot('openai-chat', 'http://localhost:11434/v1', 'bearer', true);
+  const root = await mkdtemp(join(tmpdir(), 'mio-custom-chat-'));
+  const ctx = await kernelRuntime(root, new ScriptedModel([]));
+  const engine = createDshConversationEngine(ctx, { databaseURL: 'unused', byok: true });
+  const run: ConversationRun = {
+    userId: 'fixture-owner',
+    conversationId: 'conversation',
+    dshSessionId: 'chat',
+    requestId: 'request',
+    snapshot: selected,
+    async beforeModelDispatch() {
+      throw new ProviderError(403, 'CUSTOM_PROVIDER_LOOPBACK_DISABLED');
+    },
+    observe: vi.fn(async () => {}),
+  };
+  try {
+    await engine.create('chat', selected);
+    expect(
+      await engine.run(
+        'chat',
+        'request',
+        'Choose C01.',
+        async () => {},
+        () => {},
+        run,
+      ),
+    ).toEqual({
+      status: 'failed',
+      error: 'CUSTOM_PROVIDER_LOOPBACK_DISABLED',
+    });
+    expect(run.observe).not.toHaveBeenCalled();
+    expect(transport).not.toHaveBeenCalled();
+  } finally {
+    await engine.close();
+    await ctx.fiber.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it('keeps upstream errors and retry hints from exposing credentials or sending another request', async () => {
   const selected = snapshot('openai-responses', 'https://gateway.example/v1', 'bearer');
   transport.mockResolvedValueOnce(
@@ -310,51 +377,57 @@ it('rejects any mismatch between model identity and its credential destination b
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it('checks the policy before every model dispatch and lets an admitted stream finish', async () => {
-  let enabled = true;
-  serveProtocol('openai-chat', () => {
-    enabled = false;
-  });
-  const selected = snapshot('openai-chat', 'https://gateway.example/v1', 'bearer');
-  const signal = new AbortController().signal;
-  const adapter = new OneLinkAdapter();
-  const beforeModelDispatch = vi.fn(async () => {
-    if (!enabled) throw new ProviderError(403, 'CUSTOM_PROVIDER_DISABLED');
-  });
-  const run: ConversationRun = {
-    userId: 'fixture-owner',
-    conversationId: 'conversation',
-    dshSessionId: 'chat',
-    requestId: 'request',
-    snapshot: selected,
-    beforeModelDispatch,
-    observe: vi.fn(async () => {}),
-  };
-  const provider = onelinkRoute(selected);
-  adapter.bind(signal, run);
-  const dispatch = async () => {
-    const call = await adapter.prepareCall(provider, selected.modelId, signal);
-    const chunks: StreamChunk[] = [];
-    for await (const chunk of call.stream({
-      provider,
-      model: selected.modelId,
-      sessionId: run.dshSessionId as never,
-      signal,
-      maxTokens: 1024,
-      messages: [
-        createSystemMessage('Return JSON.'),
-        createUserMessage({
-          content: [{ type: 'text', text: 'Choose C01.' }],
-          source: { kind: 'user' },
-        }),
-      ],
-    }))
-      chunks.push(chunk);
-    return chunks;
-  };
-  expect((await dispatch()).at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } });
-  await expect(dispatch()).rejects.toMatchObject({ code: 'CUSTOM_PROVIDER_DISABLED' });
-  expect(beforeModelDispatch).toHaveBeenCalledTimes(2);
-  expect(run.observe).toHaveBeenCalledTimes(1);
-  expect(transport).toHaveBeenCalledTimes(1);
-});
+it.each(['CUSTOM_PROVIDER_DISABLED', 'CUSTOM_PROVIDER_LOOPBACK_DISABLED'] as const)(
+  'checks for %s before every model dispatch and lets an admitted stream finish',
+  async (failureCode) => {
+    let enabled = true;
+    serveProtocol('openai-chat', () => {
+      enabled = false;
+    });
+    const selected =
+      failureCode === 'CUSTOM_PROVIDER_LOOPBACK_DISABLED'
+        ? snapshot('openai-chat', 'http://localhost:11434/v1', 'bearer', true)
+        : snapshot('openai-chat', 'https://gateway.example/v1', 'bearer');
+    const signal = new AbortController().signal;
+    const adapter = new OneLinkAdapter();
+    const beforeModelDispatch = vi.fn(async () => {
+      if (!enabled) throw new ProviderError(403, failureCode);
+    });
+    const run: ConversationRun = {
+      userId: 'fixture-owner',
+      conversationId: 'conversation',
+      dshSessionId: 'chat',
+      requestId: 'request',
+      snapshot: selected,
+      beforeModelDispatch,
+      observe: vi.fn(async () => {}),
+    };
+    const provider = onelinkRoute(selected);
+    adapter.bind(signal, run);
+    const dispatch = async () => {
+      const call = await adapter.prepareCall(provider, selected.modelId, signal);
+      const chunks: StreamChunk[] = [];
+      for await (const chunk of call.stream({
+        provider,
+        model: selected.modelId,
+        sessionId: run.dshSessionId as never,
+        signal,
+        maxTokens: 1024,
+        messages: [
+          createSystemMessage('Return JSON.'),
+          createUserMessage({
+            content: [{ type: 'text', text: 'Choose C01.' }],
+            source: { kind: 'user' },
+          }),
+        ],
+      }))
+        chunks.push(chunk);
+      return chunks;
+    };
+    expect((await dispatch()).at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } });
+    await expect(dispatch()).rejects.toMatchObject({ code: failureCode });
+    expect(beforeModelDispatch).toHaveBeenCalledTimes(2);
+    expect(run.observe).toHaveBeenCalledTimes(1);
+    expect(transport).toHaveBeenCalledTimes(1);
+  },
+);

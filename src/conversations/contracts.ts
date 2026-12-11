@@ -29,7 +29,10 @@ export type RequestStatus =
   'accepted' | 'input-persisted' | 'completed' | 'cancelled' | 'failed' | 'unknown';
 export type TerminalRequestStatus = Exclude<RequestStatus, 'accepted' | 'input-persisted'>;
 export type ModelFailure =
-  ProviderModelFailure | 'TURN_STEP_BUDGET_EXCEEDED' | 'CUSTOM_PROVIDER_DISABLED';
+  | ProviderModelFailure
+  | 'TURN_STEP_BUDGET_EXCEEDED'
+  | 'CUSTOM_PROVIDER_DISABLED'
+  | 'CUSTOM_PROVIDER_LOOPBACK_DISABLED';
 export type ConversationRunResult =
   | TerminalRequestStatus
   | typeof outputTruncation.reason

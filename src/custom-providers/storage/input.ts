@@ -1,5 +1,5 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { parsePublicHttpsBaseUrl } from '../../integrations/onelink/public-https.ts';
+import { parseCustomProviderBaseUrl } from '../../integrations/onelink/public-https.ts';
 import { categories, ProviderError } from '../../providers/contracts.ts';
 import type { Category } from '../../providers/contracts.ts';
 import { customChatProtocols, customProviderAuthModes } from './contracts.ts';
@@ -84,14 +84,21 @@ function token(value: unknown): string {
   return value;
 }
 
+export function requireCustomProviderTarget(baseUrl: string, allowLoopback: boolean) {
+  const target = parseCustomProviderBaseUrl(baseUrl);
+  if (target.kind === 'invalid')
+    throw new ProviderError(HTTP_STATUS.BAD_REQUEST, 'PROVIDER_BASE_URL_INVALID');
+  if (target.kind === 'loopback' && !allowLoopback)
+    throw new ProviderError(HTTP_STATUS.FORBIDDEN, 'CUSTOM_PROVIDER_LOOPBACK_DISABLED');
+  return { baseUrl: target.baseUrl, allowLoopback: target.kind === 'loopback' };
+}
+
 function cardPatch(body: Body): CustomProviderPatch {
   const patch: CustomProviderPatch = {};
   if ('displayName' in body) patch.displayName = displayName(body.displayName);
   if ('baseUrl' in body) {
-    if (typeof body.baseUrl !== 'string' || body.baseUrl.length > 2048) invalidBody();
-    const url = parsePublicHttpsBaseUrl(body.baseUrl);
-    if (!url) throw new ProviderError(HTTP_STATUS.BAD_REQUEST, 'PROVIDER_BASE_URL_INVALID');
-    patch.baseUrl = url;
+    if (typeof body.baseUrl !== 'string') invalidBody();
+    patch.baseUrl = body.baseUrl;
   }
   if ('authMode' in body) patch.authMode = member(body.authMode, customProviderAuthModes);
   if ('defaultProtocol' in body)
@@ -109,7 +116,7 @@ export function parseProviderCreate(body: Body): CreateCustomProvider {
   requireKeys(body, [...cardFields, 'apiKey']);
   const patch = cardPatch(body);
   const { displayName, baseUrl, authMode, defaultProtocol } = patch;
-  if (!displayName || !baseUrl || !authMode || !defaultProtocol) invalidBody();
+  if (!displayName || baseUrl === undefined || !authMode || !defaultProtocol) invalidBody();
   return { ...patch, displayName, baseUrl, authMode, defaultProtocol, apiKey: apiKey(body.apiKey) };
 }
 

@@ -1,7 +1,7 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { ChatProtocol, CustomProviderAuthMode } from '../../providers/contracts.ts';
 import { ONELINK_ORIGIN } from './models.ts';
-import { publicHttpsFetch } from './public-https.ts';
+import { createCustomProviderFetch } from './public-https.ts';
 
 export interface ChatResponseFacts {
   status?: number;
@@ -130,10 +130,16 @@ export function setCustomProviderAuth(
 /** Inject the key only after matching the SDK's exact request to its trusted custom endpoint. */
 export function customChatTransport(
   apiKey: string,
-  endpoint: { sdkUrl: string; requestUrl: string; authMode: CustomProviderAuthMode },
+  endpoint: {
+    sdkUrl: string;
+    requestUrl: string;
+    authMode: CustomProviderAuthMode;
+    allowLoopback: boolean;
+  },
   facts: ChatResponseFacts,
   onDispatch: () => void,
 ): typeof fetch {
+  const transport = createCustomProviderFetch({ allowLoopback: endpoint.allowLoopback });
   return async (input, init) => {
     const request = new Request(input, init);
     if (request.url !== endpoint.sdkUrl || request.method !== 'POST')
@@ -149,7 +155,7 @@ export function customChatTransport(
       signal: request.signal,
     };
     onDispatch();
-    const response = await publicHttpsFetch(endpoint.requestUrl, outbound);
+    const response = await transport(endpoint.requestUrl, outbound);
     // The SDK's debug logging can include successful response headers.
     if (response.ok) {
       for (const [name, value] of [...response.headers])

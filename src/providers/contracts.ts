@@ -161,7 +161,7 @@ export type CustomProviderAuthMode = 'bearer' | 'x-api-key' | 'token';
 interface CustomChatEndpoint {
   readonly baseUrl: string;
   readonly authMode: CustomProviderAuthMode;
-  readonly enforcePublicHttps: true;
+  readonly allowLoopback: boolean;
 }
 /** Evidence for an implemented protocol route; catalog membership is deliberately absent. */
 export type AdaptationSourceKind = 'protocol-reference' | 'runtime-observation';

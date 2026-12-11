@@ -5,6 +5,7 @@ import type {
   AccountCredentialSnapshot,
   Category,
   ChatReasoningEffort,
+  ChatRuntimeSnapshot,
   ChatSelection,
   ProviderPrincipal,
   VerificationSnapshot,
@@ -13,6 +14,7 @@ import { CUSTOM_MODEL_PREFIX } from '../../providers/model-ref.ts';
 import type { ProviderService } from '../../providers/service.ts';
 import type { ProviderStore, ModelPatch } from '../../providers/store.ts';
 import type { CustomProviderStore } from '../storage/index.ts';
+import { requireCustomProviderTarget } from '../storage/input.ts';
 import { aggregateCatalog, readCustomCatalog } from './aggregate.ts';
 import { chooseProviderDefault } from './defaults.ts';
 import { createCustomTextRoutes } from './text.ts';
@@ -94,7 +96,12 @@ export function createProviderBridge(
         }),
         custom.listProviders(actor.userId),
       ]);
-      return { customProvidersEnabled: policy.enabled, onelink: onelinkView, customProviders };
+      return {
+        customProvidersEnabled: policy.enabled,
+        customProvidersAllowLoopback: policy.enabled && policy.allowLoopback,
+        onelink: onelinkView,
+        customProviders,
+      };
     },
     async models(actor: ProviderPrincipal, category?: Category) {
       const [state, policy] = await Promise.all([
@@ -142,8 +149,12 @@ export function createProviderBridge(
         await text.route(actor.userId, selection.modelRef, selection);
       else await onelink.assertChatRouteAvailable(actor, selection);
     },
-    async assertNewDispatch(snapshot: ChatSelection) {
-      if (snapshot.modelRef.startsWith(CUSTOM_MODEL_PREFIX)) await text.assertEnabled();
+    async assertNewDispatch(snapshot: ChatRuntimeSnapshot) {
+      if (!snapshot.modelRef.startsWith(CUSTOM_MODEL_PREFIX)) return;
+      const policy = await text.assertEnabled();
+      // A saved card may have moved since this request froze its endpoint.
+      if (snapshot.endpoint)
+        requireCustomProviderTarget(snapshot.endpoint.baseUrl, policy.allowLoopback);
     },
     async snapshotAccount(
       ownerId: string,
@@ -154,8 +165,9 @@ export function createProviderBridge(
         (await oneLinkStore.get(ownerId))?.id === providerConfigId
       )
         return onelink.snapshotAccount(ownerId, providerConfigId);
-      await text.assertEnabled();
-      const snapshot = await custom.snapshotAccount(ownerId, providerConfigId);
+      const snapshot = await custom.snapshotAccount(ownerId, providerConfigId, {
+        requirePolicyEnabled: true,
+      });
       if (!snapshot) throw new ProviderError(HTTP_STATUS.CONFLICT, 'PROVIDER_UNAVAILABLE');
       return snapshot;
     },

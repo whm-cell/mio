@@ -4,7 +4,7 @@
 
 ## 本域共同约定
 
-身份来自登录 Cookie 的 Authentication.identity，服务 Bearer 不能替代用户。身份与资源归属取自认证会话。OneLink 使用固定服务地址，自定义服务商通过卡片保存公网 HTTPS Base URL 与认证方式。写入要求精确允许 Origin，JSON 写入使用 application/json。GET 提供 Origin 时也须匹配。OPTIONS 无需登录，需允许 Origin。JSON 最多 8192 字节、10 秒，拒绝额外字段/非法类型；读取正文前完成单次登录鉴权。
+身份来自登录 Cookie 的 Authentication.identity，服务 Bearer 不能替代用户。身份与资源归属取自认证会话。OneLink 使用固定服务地址。自定义卡接受公网 HTTP/HTTPS Base URL 与认证方式，管理员可另外开放 Mio 插件进程所在环境的回环地址。写入要求精确允许 Origin，JSON 写入使用 application/json。GET 提供 Origin 时也须匹配。OPTIONS 无需登录，需允许 Origin。JSON 最多 8192 字节、10 秒，拒绝额外字段/非法类型；读取正文前完成单次登录鉴权。
 
 错误为 `{error:{code,message,requestId}}`，所有响应 no-store，带 X-Content-Type-Options 与 X-Request-Id，不透传源错误或凭据。通用状态：400 BODY_INVALID/QUERY_INVALID，401 UNAUTHORIZED，403 ORIGIN_DENIED/ORIGIN_REQUIRED，404 NOT_FOUND/PROVIDER_NOT_CONFIGURED，405 METHOD_NOT_ALLOWED，408 BODY_TIMEOUT，413 BODY_TOO_LARGE，415 JSON_REQUIRED，409 PROVIDER_REVISION_CONFLICT，503 PROVIDER_UNAVAILABLE。
 
@@ -23,7 +23,7 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 输入：无查询参数。
 
-成功：200 `{customProvidersEnabled,onelink,customProviders}`。`onelink` 为本人 OneLink 配置或 null。各张卡片包含启用状态、`sortOrder`、`modelCount`、水印、凭据状态和 `revision`。OneLink 固定排在首位，模型数按其现有配置目录统计。自定义卡另含名称、Base URL、协议与认证方式。全局关闭后仍可查看已保存的卡片。
+成功：200 `{customProvidersEnabled,customProvidersAllowLoopback,onelink,customProviders}`。总开关与回环开关均启用时，`customProvidersAllowLoopback` 为 `true`。`onelink` 为本人 OneLink 配置或 null。各张卡片包含启用状态、`sortOrder`、`modelCount`、水印、凭据状态和 `revision`。OneLink 固定排在首位，模型数按其现有配置目录统计。自定义卡另含名称、Base URL、协议与认证方式。关闭总开关或回环开关后，仍可查看已保存的卡片。
 
 错误：见本域共同约定。
 
@@ -57,11 +57,11 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 身份：当前登录用户。
 
-输入：`{displayName,baseUrl,defaultProtocol,authMode,apiKey}`，另可设置 `enabled`、`sortOrder`、`defaultImageWatermark`、`defaultVideoWatermark`。协议为 `openai-chat`、`anthropic-messages` 或 `openai-responses`。Base URL 应包含所需版本前缀，例如 `/v1`。文本调用的 OpenAI 兼容协议使用 `bearer`，Anthropic Messages 支持 `x-api-key` 和 `bearer`。
+输入：`{displayName,baseUrl,defaultProtocol,authMode,apiKey}`，另可设置 `enabled`、`sortOrder`、`defaultImageWatermark`、`defaultVideoWatermark`。协议为 `openai-chat`、`anthropic-messages` 或 `openai-responses`。Base URL 应包含所需版本前缀，例如 `/v1`，保存时移除末尾斜杠。回环地址限 `localhost`、`127.0.0.0/8`、`::1` 和映射到 `127.0.0.0/8` 的 IPv6 地址。私网、链路本地及云元数据地址始终禁止。文本调用的 OpenAI 兼容协议使用 `bearer`，Anthropic Messages 支持 `x-api-key` 和 `bearer`。
 
 成功：201 返回脱敏卡片。
 
-错误：403 `CUSTOM_PROVIDER_DISABLED`。单账号满 20 张时返回 409 `PROVIDER_LIMIT_REACHED`。地址不符合公网 HTTPS 要求时返回 400 `PROVIDER_BASE_URL_INVALID`。
+错误：总开关关闭时返回 403 `CUSTOM_PROVIDER_DISABLED`，提交回环地址且回环开关关闭时返回 403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。非法地址返回 400 `PROVIDER_BASE_URL_INVALID`。单账号满 20 张时返回 409 `PROVIDER_LIMIT_REACHED`。
 
 副作用：创建卡片并保存加密凭据。
 
@@ -69,11 +69,11 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 身份：持有该卡的登录用户。
 
-输入：`expectedRevision` 和至少一个要更新的配置字段。名称、地址、协议、认证方式、启停、顺位和水印可单独修改。
+输入：`expectedRevision` 和至少一个要更新的配置字段。名称、地址、协议、认证方式、启停、顺位和水印可单独修改。保存校验修改后的 Base URL，省略地址时校验原值。回环开关关闭后，仍可将已有回环卡改为公网地址。
 
 成功：200 返回更新后的卡片。
 
-错误：403 `CUSTOM_PROVIDER_DISABLED` 或 409 `PROVIDER_REVISION_CONFLICT`。
+错误：总开关关闭时返回 403 `CUSTOM_PROVIDER_DISABLED`，最终地址为回环且回环开关关闭时返回 403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。非法地址返回 400 `PROVIDER_BASE_URL_INVALID`，修订冲突返回 409 `PROVIDER_REVISION_CONFLICT`。
 
 副作用：更新本卡并推进 revision。
 
@@ -109,9 +109,9 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 成功：200 `{provider,status,checkedAt,error,discoveryAvailable,ids,suggestedIds}`。OpenAI 兼容接口读取 `<baseUrl>/models`。Anthropic 中转返回 404 或 405 时，`status=connected` 表示地址可达，`discoveryAvailable=false`，用户可手动录入模型。凭据验证和模型执行需以上游对应请求的结果为准。
 
-错误：403 `CUSTOM_PROVIDER_DISABLED`。上游检查失败时查看脱敏结果。
+错误：总开关关闭时返回 403 `CUSTOM_PROVIDER_DISABLED`，回环卡在回环开关关闭时返回 403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。上游检查失败时查看脱敏结果。
 
-副作用：发起有界公网探测并记录本次状态。模型由用户显式选择后导入。
+副作用：在策略允许后发起一次有界探测并记录本次状态。模型由用户显式选择后导入。
 
 ## GET /api/v1/providers/custom/{id}/models
 

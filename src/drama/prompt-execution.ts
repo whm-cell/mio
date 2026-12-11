@@ -24,6 +24,7 @@ export function isChatRouteAvailabilityFailure(error: unknown): error is Provide
   return (
     error instanceof ProviderError &&
     (error.code === 'CUSTOM_PROVIDER_DISABLED' ||
+      error.code === 'CUSTOM_PROVIDER_LOOPBACK_DISABLED' ||
       (error.status === HTTP_STATUS.CONFLICT &&
         [
           'MODEL_HIDDEN',

@@ -20,7 +20,7 @@ const cardInput = {
   apiKey: 'private-custom-key',
 };
 
-async function fixture(fetchPublic: typeof fetch) {
+async function fixture(fetchPublic?: typeof fetch) {
   const db = await authDatabase();
   const pool = new Pool({ connectionString: db.url });
   await pool.query(accountClosureSchemaSQL([]));
@@ -44,7 +44,7 @@ async function fixture(fetchPublic: typeof fetch) {
       }),
       models: async (actor, category) => ({ owner: actor.userId, category }),
       suggestionTargets: async () => ['deepseek-chat', 'Vendor/Claude'],
-      fetchPublic,
+      ...(fetchPublic && { fetchPublic }),
     },
   );
   const server = createServer((request, response) => void handler(request, response));
@@ -68,8 +68,13 @@ async function fixture(fetchPublic: typeof fetch) {
   return {
     pool,
     request,
-    async switchPolicy(enabled: boolean, expectedRevision: number) {
-      await writeCustomProviderPolicy(pool, { enabled, expectedRevision, updatedBy: 'test' });
+    async switchPolicy(enabled: boolean, expectedRevision: number, allowLoopback?: boolean) {
+      await writeCustomProviderPolicy(pool, {
+        enabled,
+        expectedRevision,
+        updatedBy: 'test',
+        ...(allowLoopback === undefined ? {} : { allowLoopback }),
+      });
     },
     async close() {
       await new Promise<void>((resolve, reject) =>
@@ -104,9 +109,14 @@ it('applies login, origin, strict body parsing, CAS and hot-policy gates at the 
     );
     await f.switchPolicy(true, 0);
     await expectError(
-      await f.request('/custom', 'POST', { ...cardInput, baseUrl: 'https://127.0.0.1/v1' }),
+      await f.request('/custom', 'POST', { ...cardInput, baseUrl: 'https://10.0.0.1/v1' }),
       400,
       'PROVIDER_BASE_URL_INVALID',
+    );
+    await expectError(
+      await f.request('/custom', 'POST', { ...cardInput, baseUrl: 'https://127.0.0.1/v1' }),
+      403,
+      'CUSTOM_PROVIDER_LOOPBACK_DISABLED',
     );
     const created = await f.request('/custom', 'POST', cardInput);
     expect(created.status).toBe(201);
@@ -169,6 +179,80 @@ it('applies login, origin, strict body parsing, CAS and hot-policy gates at the 
     expect(await (await f.request('/custom')).json()).toEqual({ providers: [] });
   } finally {
     await f.close();
+  }
+});
+
+it('tests an explicitly allowed loopback relay and lets an admitted test finish across a hot disable', async () => {
+  const f = await fixture();
+  const received = vi.fn();
+  const reply = Promise.withResolvers<void>();
+  const relay = createServer((request, response) => {
+    received(request.method, request.url, request.headers.authorization);
+    void reply.promise.then(() => {
+      response
+        .writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ data: [{ id: 'loopback-model' }] }));
+    });
+  });
+  try {
+    const { port } = await listenLoopback(relay);
+    const baseUrl = `http://127.0.0.1:${port}/v1`;
+    await f.switchPolicy(true, 0, true);
+    const created = await f.request('/custom', 'POST', { ...cardInput, baseUrl: `${baseUrl}///` });
+    expect(created.status).toBe(201);
+    const card = await created.json();
+    expect(card).toMatchObject({ baseUrl, revision: 1, lastTestStatus: null });
+    const address = `/custom/${card.id}`;
+    const admitted = f.request(`${address}/test`, 'POST');
+    await vi.waitFor(() =>
+      expect(received).toHaveBeenCalledExactlyOnceWith(
+        'GET',
+        '/v1/models',
+        `Bearer ${cardInput.apiKey}`,
+      ),
+    );
+
+    await f.switchPolicy(true, 1, false);
+    await expectError(
+      await f.request(`${address}/test`, 'POST'),
+      403,
+      'CUSTOM_PROVIDER_LOOPBACK_DISABLED',
+    );
+    await expectError(
+      await f.request(address, 'PATCH', { expectedRevision: 1, displayName: 'Local relay' }),
+      403,
+      'CUSTOM_PROVIDER_LOOPBACK_DISABLED',
+    );
+    expect(await (await f.request('/custom')).json()).toMatchObject({
+      providers: [{ id: card.id, baseUrl, revision: 1, lastTestStatus: null }],
+    });
+    reply.resolve();
+    const tested = await admitted;
+    expect(tested.status).toBe(200);
+    expect(await tested.json()).toMatchObject({
+      status: 'connected',
+      ids: ['loopback-model'],
+      provider: { id: card.id, lastTestStatus: 'connected' },
+    });
+    expect(received).toHaveBeenCalledTimes(1);
+
+    const moved = await f.request(address, 'PATCH', {
+      expectedRevision: 1,
+      baseUrl: 'http://relay.example.com:8080/new/v1///',
+    });
+    expect(moved.status).toBe(200);
+    expect(await moved.json()).toMatchObject({
+      baseUrl: 'http://relay.example.com:8080/new/v1',
+      revision: 2,
+      lastTestStatus: null,
+    });
+  } finally {
+    reply.resolve();
+    await f.close();
+    if (relay.listening)
+      await new Promise<void>((resolve, reject) =>
+        relay.close((error) => (error ? reject(error) : resolve())),
+      );
   }
 });
 

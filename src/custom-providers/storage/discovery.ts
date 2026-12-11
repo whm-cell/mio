@@ -1,8 +1,9 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { setCustomProviderAuth } from '../../integrations/onelink/chat.ts';
+import { createCustomProviderFetch } from '../../integrations/onelink/public-https.ts';
 import type { ProviderPrincipal } from '../../providers/contracts.ts';
 import type { CustomProviderStore } from './index.ts';
-import type { CustomProviderTestError, CustomProviderView } from './contracts.ts';
+import type { CustomProviderTestError } from './contracts.ts';
 import { isRawModelId } from './input.ts';
 import { customModelIdMatchKeys } from './model-ids.ts';
 
@@ -66,9 +67,8 @@ async function readIds(response: Response, apiKey: string): Promise<DiscoveryRes
 }
 
 async function discover(
-  provider: CustomProviderView,
-  apiKey: string,
-  fetchPublic: typeof fetch,
+  { provider, apiKey, endpoint }: Awaited<ReturnType<CustomProviderStore['testTarget']>>,
+  fetchModels: typeof fetch,
 ): Promise<DiscoveryResult> {
   const headers = new Headers({ accept: 'application/json' });
   setCustomProviderAuth(headers, provider.authMode, apiKey);
@@ -76,7 +76,7 @@ async function discover(
   if (anthropic) headers.set('anthropic-version', '2023-06-01');
   let response: Response;
   try {
-    response = await fetchPublic(`${provider.baseUrl}/models`, {
+    response = await fetchModels(`${endpoint.baseUrl}/models`, {
       method: 'GET',
       headers,
       redirect: 'error',
@@ -103,11 +103,19 @@ export async function testCustomProvider(
   store: CustomProviderStore,
   actor: ProviderPrincipal,
   id: string,
-  fetchPublic: typeof fetch,
   suggestionTargets: (actor: ProviderPrincipal) => Promise<readonly string[]>,
+  fetchModels?: typeof fetch,
 ) {
   const target = await store.testTarget(actor.userId, id);
-  const result = await discover(target.provider, target.apiKey, fetchPublic);
+  const result = await discover(
+    target,
+    fetchModels ??
+      createCustomProviderFetch({
+        allowLoopback: target.endpoint.allowLoopback,
+        timeoutMs: 10_000,
+        maxResponseBytes: 2 * 1024 * 1024,
+      }),
+  );
   const provider = await store.recordTest(actor.userId, id, target.provider.revision, result.error);
 
   // Reuse normalized keys without comparing every pair of provider and platform IDs.

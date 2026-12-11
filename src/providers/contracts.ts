@@ -491,6 +491,7 @@ export interface VideoParameterSpec {
 }
 
 export interface VideoAdmissionSnapshot extends AccountCredentialSnapshot {
+  readonly endpoint?: CustomProviderEndpoint;
   readonly modelRef: string;
   readonly modelId: string;
   readonly modelKey: string;

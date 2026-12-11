@@ -38,15 +38,21 @@ OneLink 表使用 `mio_provider_` 前缀。`configs` 保存账号归属、凭据
 
 部署时使用同一供应商数据库和主密钥，独立执行 `pnpm custom-providers:migrate --apply`。插件持有 `mio_custom_provider_policy`、`mio_custom_provider_configs`、`mio_custom_provider_models`、`mio_custom_provider_active_defaults`。自定义服务商总开关和回环子开关初始均关闭，由管理后台热更新。用户可同时启用多张卡，每个账号最多 20 张。凭据以 AES-256-GCM 和独立用途 `mio:custom-provider:credential:1` 加密，并绑定用户、卡片和凭据版本。账号注销时先停用卡片并清空密文，再分批清理账号的插件业务数据。
 
-自定义卡的 Base URL 接受公网 HTTP/HTTPS，须包含所需版本前缀，保存时移除末尾斜杠。回环开关仅开放 Mio 插件进程所在网络环境的 `localhost`、`127.0.0.0/8`、`::1` 及映射到 `127.0.0.0/8` 的 IPv6 地址。私网、链路本地及云元数据地址始终禁止。文本、图片和模型测活请求使用筛选后的地址建立连接，并禁用重定向。公网域名只能连接公网地址。图片结果下载使用公网 HTTPS，独立于卡片的地址与认证方式。
+自定义卡的 Base URL 接受公网 HTTP/HTTPS，须包含所需版本前缀，保存时移除末尾斜杠。回环开关仅开放 Mio 插件进程所在网络环境的 `localhost`、`127.0.0.0/8`、`::1` 及映射到 `127.0.0.0/8` 的 IPv6 地址。私网、链路本地及云元数据地址始终禁止。文本、图片、视频和模型测活请求使用筛选后的地址建立连接，并禁用重定向。公网域名只能连接公网地址。图片结果下载使用公网 HTTPS，独立于卡片的地址与认证方式。
 
-创建和修改卡片均在事务内锁读策略，创建卡片、提交 `baseUrl` 或提交 `enabled: true` 时校验最终地址。总开关关闭后，显式使用自定义卡的新测活、文本或图片请求返回 `403 CUSTOM_PROVIDER_DISABLED`。回环权限关闭后，显式使用回环卡的新请求返回 `403 CUSTOM_PROVIDER_LOOPBACK_DISABLED`。新默认选择和场景选模按当前策略计算。
+创建和修改卡片均在事务内锁读策略，创建卡片、提交 `baseUrl` 或提交 `enabled: true` 时校验最终地址。总开关关闭后，显式使用自定义卡的新测活、文本、图片或视频请求返回 `403 CUSTOM_PROVIDER_DISABLED`。回环权限关闭后，显式使用回环卡的新请求返回 `403 CUSTOM_PROVIDER_LOOPBACK_DISABLED`。新默认选择和场景选模按当前策略计算。
 
-文本调用和图片 POST 发出前按当前开关与冻结地址再次检查。策略在派发前撤销时，对话、漫剧和画布文本以 `failed` 保留相应策略错误码，图片任务以 `rejected` 保留相应错误码。已通过发送门禁的在途请求可完成，已受理请求的重放沿用原回执。用户仍可查看、删除回环卡或将地址改为公网地址。
+文本调用及图片、视频 POST 发出前按当前开关与冻结地址再次检查。策略在派发前撤销时，对话、漫剧和画布文本以 `failed` 保留相应策略错误码，图片和视频任务以 `rejected` 保留相应错误码。已通过发送门禁的在途请求可完成，已受理请求的重放沿用原回执。用户仍可查看、删除回环卡或将地址改为公网地址。
 
 对话路由由卡内模型声明选择 Chat Completions、Messages 或 Responses。通用对话、视觉对话、漫剧和画布文本沿同一模型引用选取通道。漫剧冻结该卡的密文和协议快照。新建对话模型时，默认上下文窗口为 128000 tokens，最大输出为 8192 tokens。
 
 图片模型从五个服务端模板选取。OpenAI 支持生成、编辑和 PNG 蒙版，火山方舟支持参考图生成，Vidu 和 Kling 生成模板提供异步提交和查询。Kling 另有专用原生扩图模板。创建和修改图片声明以 `driver` 和 `operation` 选模板，路径、能力、参数默认值和输出规格由模板决定。图片请求支持卡片的 `bearer`、`x-api-key` 和 `token`。卡片及凭据可用、模型启用且满足策略时，生成模板可进入聚合目录和普通图片选模，也可用作个人图片默认。纯扩图模型只参加扩图场景选模。[图片模板接口](apis/providers.md#get-apiv1providerscustomimage-templates)
+
+视频模型从五个服务端模板选择：火山方舟、Kling 标准、Kling Omni、Vidu 和 Veo。新建视频模型明确传入 `driver`、`operation=video.generate` 和模板 `submitPath`，以完整三元组精确匹配；修改普通属性保留模板，修改选择键重新匹配。路径、查询、参数和输出规格由服务器模板决定，旧占位声明保持不可运行。Kling 标准与 Omni 由模板路径区分，不按 OneLink 模型名猜测。卡片 Base URL 包含版本前缀，Veo 不重复拼接 `/v1beta`；认证沿卡片 `bearer`、`token` 或 `x-api-key`，Vidu 可用 `Token`。[视频模板接口](apis/providers.md#get-apiv1providerscustomvideo-templates)
+
+视频受理时冻结卡片 ID、endpoint 和加密凭据，提交前再次检查当前策略。已经派发的任务续查和原任务显式恢复中的过期结果 URL 刷新按冻结卡片 ID 单表读取当前凭据，不受总开关关闭中断；回环出站沿原任务已受理快照。卡片 Base URL 或认证方式改变后，新凭据不会发往旧 endpoint；旧任务保留原身份与错误，不重发生成 POST。存量无卡片 ID 的 OneLink 任务沿原账号回退。Veo 同源需鉴权结果返回 `VIDEO_AUTHENTICATED_RESULT_UNSUPPORTED`，公网 HTTPS 结果沿独立下载和私有 COS 落库。
+
+自定义视频仅接收本人的普通资产引用，不提供火山 `materials` 认证素材能力；携带认证素材时在 OneLink 绑定或上游查验前以 `VIDEO_MATERIAL_MODE_UNSUPPORTED` 拒绝。OneLink 模型白名单、网关前缀和认证素材链保持独立。
 
 每张卡分别保存各用途的个人默认。聚合目录优先取活动卡的有效个人默认，其次在可用的卡中选择有效个人默认，再尝试可执行且匹配平台默认的模型。同级先取 OneLink，其次按自定义卡的 `sort_order`、`created_at` 升序。同卡优先比较完整原始模型 ID，再比较最后一个斜杠后的名称，两者均忽略大小写。没有候选时返回 `MODEL_DEFAULT_NOT_SET`。音乐默认沿用 `ADAPTER_PENDING` 预设。[服务商目录](apis/providers.md#get-apiv1providersmodels)
 

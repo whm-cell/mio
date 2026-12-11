@@ -14,8 +14,10 @@ import { createProviderService } from '../../src/providers/service.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
 import { makeChatRouteFixture } from '../providers/fixtures/onelink-routes-fixture.ts';
 import { authDatabase } from '../support/auth-database.ts';
+import { customVideoTemplates } from '../../src/custom-providers/templates/video.ts';
+import { defaultVideoGenerateAudio } from '../../src/generations/video/driver-capabilities.ts';
 
-async function fixture() {
+async function fixture(videoRuntime = false) {
   const database = await authDatabase();
   const pool = new Pool({ connectionString: database.url });
   const config = {
@@ -36,9 +38,9 @@ async function fixture() {
   const discoverTransport = vi.fn(async (): Promise<Response> => {
     throw new Error('unexpected discovery during resolution');
   });
-  const onelink = createProviderService(onelinkStore, config, discoverTransport);
+  const onelink = createProviderService(onelinkStore, config, discoverTransport, videoRuntime);
   const customStore = (custom = await createCustomProviderStore(config));
-  const bridge = createProviderBridge(onelink, onelinkStore, customStore, true, false);
+  const bridge = createProviderBridge(onelink, onelinkStore, customStore, true, videoRuntime);
   const actor = { userId: randomUUID(), sessionId: 'bridge' };
   const setEnabled = async (enabled: boolean, allowLoopback?: boolean) => {
     const policy = await customStore.policy();
@@ -784,4 +786,224 @@ it('removes revoked loopback cards from image defaults and blocks new admissions
     baseUrl: card.baseUrl,
     authMode: 'bearer',
   });
+});
+
+it('projects five custom video templates, admits Veo, and freezes exact card credentials and endpoint', async () => {
+  const f = await fixture(true);
+  const { actor, custom, bridge } = f;
+  await f.setEnabled(true);
+  const card = await custom.createProvider(actor.userId, {
+    displayName: 'Video relay',
+    baseUrl: 'https://video.example/v1beta',
+    authMode: 'token',
+    defaultProtocol: 'openai-chat',
+    apiKey: 'synthetic-video-key',
+    defaultVideoWatermark: true,
+  });
+  const models = [];
+  for (const [index, template] of customVideoTemplates.entries()) {
+    const { model } = await custom.createModel(actor.userId, card.id, {
+      rawModelId: index === 1 ? 'kling-v2-5-turbo' : `vendor/native-${index}`,
+      usage: 'video',
+      driver: template.driver,
+      operation: template.operation,
+      submitPath: template.submitPath,
+      isDefault: true,
+    });
+    models.push(model);
+  }
+  await f.pool.query(
+    `INSERT INTO mio_custom_provider_models(model_key,provider_id,owner_id,raw_model_id,display_name,usage,operation,driver) VALUES($1,$2,$3,'legacy-video','Legacy video','video','video.generate','adapter-pending')`,
+    [randomUUID(), card.id, actor.userId],
+  );
+  const catalog = await bridge.models(actor, 'video');
+  expect(catalog.items).toHaveLength(5);
+  expect(catalog.items.every((item) => item.video.runnable)).toBe(true);
+  const veo = models[4]!;
+  expect(catalog.defaults.find(({ usage }) => usage === 'video')).toMatchObject({
+    modelRef: veo.modelRef,
+    effective: true,
+    source: 'user',
+  });
+  for (const model of models) {
+    const capabilities = await bridge.videoCapabilities(actor, model.modelRef);
+    const admission = await bridge.videoAdmission(actor, model.modelRef);
+    const snapshot = admission.snapshot();
+    expect(capabilities).toMatchObject({
+      available: true,
+      unavailableReason: null,
+      capabilitiesVersion: snapshot.capabilitiesVersion,
+      modes: model.capabilityMetadata.video!.modes.map((mode) => ({
+        mode,
+        supported: true,
+        parameters: { certifiedImages: false, certifiedVideos: false },
+      })),
+    });
+    expect(snapshot).toMatchObject({
+      providerKind: 'custom',
+      providerConfigId: card.id,
+      credentialVersion: 1,
+      providerRevision: card.revision,
+      defaultVideoWatermark: true,
+      catalogVersion: null,
+      endpoint: { baseUrl: card.baseUrl, authMode: 'token', allowLoopback: false },
+      route: { submitPath: model.submitPath },
+      adaptationVersion: 1,
+    });
+    expect(await bridge.snapshotVideo(actor, model.modelRef)).toEqual(snapshot);
+    if (model.rawModelId === 'kling-v2-5-turbo') {
+      expect(capabilities.modes.every((mode) => mode.parameters?.generateAudio === true)).toBe(
+        true,
+      );
+      const catalogModes = catalog.items.find((item) => item.modelRef === model.modelRef)!.video
+        .modes;
+      expect(catalogModes).toHaveLength(3);
+      for (const mode of catalogModes)
+        expect(mode.parameters).toMatchObject({ generateAudio: true });
+      expect(defaultVideoGenerateAudio(snapshot.profile, snapshot.modelId, 'custom')).toBe(true);
+      expect(defaultVideoGenerateAudio(snapshot.profile, snapshot.modelId)).toBeUndefined();
+    }
+    expect(bridge.openImageSnapshot(actor.userId, snapshot)).toBe('synthetic-video-key');
+    expect(JSON.stringify(snapshot)).not.toContain('synthetic-video-key');
+    await expect(
+      bridge.snapshotVideo({ userId: randomUUID() }, model.modelRef),
+    ).rejects.toMatchObject({ code: 'MODEL_NOT_FOUND' });
+  }
+  const frozen = await bridge.snapshotVideo(actor, veo.modelRef);
+  await custom.patchProvider(actor.userId, card.id, card.revision, {
+    baseUrl: 'https://moved.example/v1beta',
+    authMode: 'bearer',
+  });
+  const moved = await bridge.snapshotVideo(actor, veo.modelRef);
+  expect(moved.capabilitiesVersion).not.toBe(frozen.capabilitiesVersion);
+  expect(frozen.endpoint).toEqual({
+    baseUrl: card.baseUrl,
+    authMode: 'token',
+    allowLoopback: false,
+  });
+  expect(moved.endpoint).toEqual({
+    baseUrl: 'https://moved.example/v1beta',
+    authMode: 'bearer',
+    allowLoopback: false,
+  });
+  await f.setEnabled(false);
+  expect((await bridge.models(actor, 'video')).items).toEqual([]);
+  await expect(bridge.snapshotVideo(actor, veo.modelRef)).rejects.toMatchObject({
+    code: 'CUSTOM_PROVIDER_DISABLED',
+  });
+  await expect(bridge.videoCapabilities(actor, veo.modelRef)).rejects.toMatchObject({
+    status: 403,
+    code: 'CUSTOM_PROVIDER_DISABLED',
+  });
+  await expect(bridge.videoAdmission(actor, veo.modelRef)).rejects.toMatchObject({
+    status: 403,
+    code: 'CUSTOM_PROVIDER_DISABLED',
+  });
+  expect(f.discoverTransport).not.toHaveBeenCalled();
+});
+
+it('selects valid video defaults and platform matches while excluding legacy and revoked cards', async () => {
+  const f = await fixture(true);
+  const { actor, custom, bridge } = f;
+  await f.setEnabled(true, true);
+  const template = customVideoTemplates[3]!;
+  const first = await f.card('Earlier video', 1);
+  const active = await f.card('Active video', 2, 'http://127.0.0.1:39999/v1');
+  const add = async (providerId: string, rawModelId: string, isDefault = false) =>
+    (
+      await custom.createModel(actor.userId, providerId, {
+        rawModelId,
+        usage: 'video',
+        driver: template.driver,
+        operation: template.operation,
+        submitPath: template.submitPath,
+        isDefault,
+      })
+    ).model;
+  const early = await add(first.id, 'vendor/target', true);
+  const latest = await add(active.id, 'active-video', true);
+  const selected = async () =>
+    (await bridge.models(actor, 'video')).defaults.find(({ usage }) => usage === 'video');
+  expect(await selected()).toMatchObject({
+    modelRef: latest.modelRef,
+    effective: true,
+    source: 'user',
+  });
+  await f.setEnabled(true, false);
+  expect(await selected()).toMatchObject({ modelRef: early.modelRef, effective: true });
+  await expect(bridge.snapshotVideo(actor, latest.modelRef)).rejects.toMatchObject({
+    code: 'CUSTOM_PROVIDER_LOOPBACK_DISABLED',
+  });
+  await expect(bridge.videoCapabilities(actor, latest.modelRef)).rejects.toMatchObject({
+    status: 403,
+    code: 'CUSTOM_PROVIDER_LOOPBACK_DISABLED',
+  });
+  await expect(bridge.videoAdmission(actor, latest.modelRef)).rejects.toMatchObject({
+    status: 403,
+    code: 'CUSTOM_PROVIDER_LOOPBACK_DISABLED',
+  });
+  await custom.patchModel(actor.userId, first.id, early.modelKey, { isDefault: false });
+  await f.pool.query(
+    "INSERT INTO mio_provider_catalog_models(raw_model_id,category,user_visible) VALUES('team/TARGET','video',true)",
+  );
+  await f.pool.query(
+    "INSERT INTO mio_provider_platform_defaults(usage,raw_model_id) VALUES('video','team/TARGET')",
+  );
+  expect(await selected()).toMatchObject({
+    modelRef: early.modelRef,
+    effective: true,
+    source: 'platform',
+  });
+  await custom.patchModel(actor.userId, first.id, early.modelKey, { enabled: false });
+  expect(await selected()).toMatchObject({
+    modelRef: null,
+    unavailableReason: 'MODEL_DEFAULT_NOT_SET',
+  });
+  await expect(bridge.snapshotVideo(actor, early.modelRef)).rejects.toMatchObject({
+    code: 'MODEL_DISABLED',
+  });
+  const legacyKey = randomUUID();
+  await f.pool.query(
+    `INSERT INTO mio_custom_provider_models(model_key,provider_id,owner_id,raw_model_id,display_name,usage,operation,driver) VALUES($1,$2,$3,'legacy-unbound','Legacy','video','video.generate','adapter-pending')`,
+    [legacyKey, first.id, actor.userId],
+  );
+  await custom.patchModel(actor.userId, first.id, legacyKey, { displayName: 'Renamed legacy' });
+  await expect(
+    custom.patchModel(actor.userId, first.id, legacyKey, { isDefault: true }),
+  ).rejects.toMatchObject({ code: 'MODEL_USAGE_UNSUPPORTED' });
+  expect((await bridge.models(actor, 'video')).items).toEqual([]);
+  expect(await bridge.videoCapabilities(actor, `custom:model:${legacyKey}`)).toMatchObject({
+    available: false,
+    unavailableReason: 'ADAPTER_PENDING',
+  });
+});
+
+it('takes query paths and parameter bounds from the matched server template despite stored JSON drift', async () => {
+  const f = await fixture(true);
+  await f.setEnabled(true);
+  const card = await f.card('Template authority');
+  const template = customVideoTemplates[0]!;
+  const { model } = await f.custom.createModel(f.actor.userId, card.id, {
+    rawModelId: 'vendor/ark',
+    usage: 'video',
+    driver: template.driver,
+    operation: template.operation,
+    submitPath: template.submitPath,
+    isDefault: true,
+  });
+  await f.pool.query(
+    `UPDATE mio_custom_provider_models SET query_path_template='/drift/{task_id}',param_spec=$2 WHERE model_key=$1`,
+    [model.modelKey, { supportedModes: ['multiframe'], parameters: {} }],
+  );
+  const snapshot = await f.bridge.snapshotVideo(f.actor, model.modelRef);
+  expect(snapshot.route).toMatchObject({
+    queryPathTemplate: template.queryPathTemplate,
+    paramSpec: template.paramSpec,
+  });
+  const capabilities = await f.bridge.videoCapabilities(f.actor, model.modelRef);
+  expect(capabilities.modes.map(({ mode }) => mode)).toEqual(template.paramSpec.supportedModes);
+  expect((await f.custom.findModel(f.actor.userId, model.modelKey))?.model.queryPathTemplate).toBe(
+    '/drift/{task_id}',
+  );
+  expect(f.discoverTransport).not.toHaveBeenCalled();
 });

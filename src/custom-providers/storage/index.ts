@@ -289,6 +289,7 @@ export class CustomProviderStore {
     const target = requireCustomProviderTarget(provider.base_url, row.policy_allow_loopback);
     return {
       model: modelView(row),
+      defaultVideoWatermark: provider.default_video_watermark,
       account: {
         ...snapshotCustomCredential({ ...row, ...provider }),
         endpoint: { ...target, authMode: provider.auth_mode },

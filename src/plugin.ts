@@ -1212,7 +1212,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               videoGenerations && providers && generationConfig?.videoEnabled && computeConfig
                 ? {
                     listModels: async (actor) => {
-                      const catalog = await providers.catalog(actor, 'video');
+                      const catalog = await providers.models(actor, 'video');
                       return catalog.items.map((item) => ({
                         modelRef: item.modelRef,
                         modelId: item.modelId ?? item.modelKey,

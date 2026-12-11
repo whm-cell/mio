@@ -42,22 +42,6 @@ export async function readJson(response: Response): Promise<Record<string, unkno
   }
 }
 
-export function endpoint(path: string): URL {
-  const url = new URL(path, ONELINK_ORIGIN);
-  if (
-    url.origin !== ONELINK_ORIGIN ||
-    url.username ||
-    url.password ||
-    url.search ||
-    url.hash ||
-    !path.startsWith('/') ||
-    path.includes('..') ||
-    path.includes('//')
-  )
-    throw new Error('VIDEO_ROUTE_INVALID');
-  return url;
-}
-
 export function parseVideoMediaUrl(value: unknown): URL | undefined {
   if (typeof value !== 'string' || value.length > 8192) return;
   try {
@@ -70,7 +54,10 @@ export function parseVideoMediaUrl(value: unknown): URL | undefined {
 }
 
 /** A Veo operation remains a scoped path; arbitrary URLs never become authenticated requests. */
-export function operationPath(name: unknown): string | undefined {
+export function operationPath(
+  name: unknown,
+  providerKind: 'onelink' | 'custom' = 'onelink',
+): string | undefined {
   if (typeof name !== 'string' || name.length > 768) return;
   const value = name.replace(/^\//, '').replace(/^v1beta\//, '');
   if (
@@ -79,5 +66,5 @@ export function operationPath(name: unknown): string | undefined {
     )
   )
     return;
-  return '/v1beta/' + value;
+  return (providerKind === 'custom' ? '/' : '/v1beta/') + value;
 }

@@ -1,7 +1,8 @@
-import type { VideoRouteConfig } from '../../../providers/contracts.ts';
+import type { CustomProviderEndpoint, VideoRouteConfig } from '../../../providers/contracts.ts';
 import { requireVideoParameters } from '../../../generations/video/business.ts';
 import {
   defaultVideoGenerateAudio,
+  isCustomVideoProtocolModelId,
   isVideoProtocolModelId,
 } from '../../../generations/video/driver-capabilities.ts';
 import { validateVideoRouteConfig } from '../../../providers/onelink/video-route.ts';
@@ -12,7 +13,8 @@ import type {
 } from '../../../generations/video/execution.ts';
 import { VideoProtocolRouteInvalid } from '../../../generations/video/execution.ts';
 import { isOnelinkMaterialAssetId } from '../materials.ts';
-import { endpoint, operationPath, readJson, TASK_ID } from './shared.ts';
+import { createVideoRequestTarget } from '../../outbound/video.ts';
+import { ONELINK_ORIGIN, operationPath, readJson, TASK_ID } from './shared.ts';
 import { videoSubmission } from './payload.ts';
 import { submissionTask, videoQueryResult } from './response.ts';
 
@@ -25,9 +27,10 @@ const KLING_QUERY_PATHS = new Set([
 function queryTarget(
   route: VideoRouteConfig,
   taskId: string,
+  providerKind: 'onelink' | 'custom',
 ): { path: string; expectedId: string } | undefined {
   if (route.driver === 'veo-videos') {
-    const path = operationPath(taskId);
+    const path = operationPath(taskId, providerKind);
     return path ? { path, expectedId: path } : undefined;
   }
   if (route.driver === 'kling-videos') {
@@ -35,10 +38,16 @@ function queryTarget(
       const token: unknown = JSON.parse(taskId);
       if (!token || typeof token !== 'object' || Array.isArray(token)) return;
       const value = token as Record<string, unknown>;
+      const allowedPaths =
+        providerKind === 'custom'
+          ? route.submitPath === '/videos/omni-video'
+            ? ['/videos/omni-video']
+            : ['/videos/text2video', '/videos/image2video']
+          : [...KLING_QUERY_PATHS];
       if (
         Object.keys(value).length !== 2 ||
         typeof value.path !== 'string' ||
-        !KLING_QUERY_PATHS.has(value.path) ||
+        !allowedPaths.includes(value.path) ||
         typeof value.id !== 'string' ||
         !TASK_ID.test(value.id)
       )
@@ -66,15 +75,24 @@ export function createVideoProtocol(
   route: VideoRouteConfig,
   modelId: string,
   transport: typeof fetch = fetch,
+  endpoint?: CustomProviderEndpoint,
 ): VideoProtocol {
-  const validated = validateVideoRouteConfig({ ...route, editPath: null });
-  if (!validated || !isVideoProtocolModelId(modelId)) throw new VideoProtocolRouteInvalid();
-  const audioDefault = defaultVideoGenerateAudio(validated.driver, modelId);
+  const validated = endpoint ? route : validateVideoRouteConfig({ ...route, editPath: null });
+  const validModel = endpoint
+    ? isCustomVideoProtocolModelId(modelId)
+    : isVideoProtocolModelId(modelId);
+  if (!validated || !validModel) throw new VideoProtocolRouteInvalid();
+  const requestTarget = createVideoRequestTarget(validated.driver, ONELINK_ORIGIN, endpoint);
+  const providerKind = requestTarget.providerKind;
+  const audioDefault = defaultVideoGenerateAudio(validated.driver, modelId, providerKind);
   return {
     async submit(parameters, refs, key, signal, materials = []): Promise<VideoSubmitResult> {
       let submission;
       try {
-        if (materials.some(({ upstreamAssetId }) => !isOnelinkMaterialAssetId(upstreamAssetId)))
+        if (
+          (endpoint && materials.length > 0) ||
+          materials.some(({ upstreamAssetId }) => !isOnelinkMaterialAssetId(upstreamAssetId))
+        )
           return { state: 'rejected', code: 'VIDEO_INPUT_INVALID' };
         const input = requireVideoParameters(
           parameters,
@@ -83,21 +101,17 @@ export function createVideoProtocol(
           materials,
           audioDefault,
         );
-        submission = videoSubmission(validated, modelId, input, refs, materials);
+        submission = videoSubmission(validated, modelId, input, refs, materials, providerKind);
       } catch {
         return { state: 'rejected', code: 'VIDEO_INPUT_INVALID' };
       }
       try {
         signal.throwIfAborted();
-        const response = await transport(endpoint(submission.path), {
+        const response = await transport(requestTarget.url(submission.path), {
           method: 'POST',
           redirect: 'error',
           signal,
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: 'Bearer ' + key,
-            ...submission.headers,
-          },
+          headers: requestTarget.headers(key, 'application/json', submission.headers),
           body: JSON.stringify(submission.body),
         });
         if (!response.ok) {
@@ -107,7 +121,7 @@ export function createVideoProtocol(
             : { state: 'unknown', code: 'VIDEO_SUBMISSION_UNKNOWN' };
         }
         const data = await readJson(response);
-        const id = data && submissionTask(validated.driver, data);
+        const id = data && submissionTask(validated.driver, data, providerKind);
         if (!id) return { state: 'unknown', code: 'VIDEO_SUBMISSION_UNKNOWN' };
         const upstreamTaskId =
           validated.driver === 'kling-videos' ? JSON.stringify({ path: submission.path, id }) : id;
@@ -117,15 +131,15 @@ export function createVideoProtocol(
       }
     },
     async query(taskId, key, signal): Promise<VideoQueryResult> {
-      const target = queryTarget(validated, taskId);
+      const target = queryTarget(validated, taskId, providerKind);
       if (!target) return { state: 'failed', code: 'VIDEO_TASK_INVALID' };
       try {
         signal.throwIfAborted();
-        const response = await transport(endpoint(target.path), {
+        const response = await transport(requestTarget.url(target.path), {
           method: 'GET',
           redirect: 'error',
           signal,
-          headers: { Authorization: 'Bearer ' + key },
+          headers: requestTarget.headers(key),
         });
         if (!response.ok) {
           void response.body?.cancel().catch(() => {});
@@ -138,7 +152,7 @@ export function createVideoProtocol(
         }
         const data = await readJson(response);
         return data
-          ? videoQueryResult(validated.driver, data, target.expectedId)
+          ? videoQueryResult(validated.driver, data, target.expectedId, requestTarget.origin)
           : { state: 'retry', code: 'VIDEO_QUERY_RESPONSE_INVALID' };
       } catch {
         const reason: unknown = signal.reason;

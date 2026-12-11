@@ -23,6 +23,7 @@ import { chooseProviderDefault } from './defaults.ts';
 import { snapshotCustomImage } from './image.ts';
 import { createSceneRoutes, projectSceneSources } from './scenes.ts';
 import { createCustomTextRoutes } from './text.ts';
+import { customVideoCapabilities, customVideoAdmission, snapshotCustomVideo } from './video.ts';
 
 // OneLink precedes every custom sort order, including the minimum PostgreSQL integer.
 const ONELINK_SORT_ORDER = -2_147_483_649;
@@ -64,12 +65,6 @@ export function createProviderBridge(
       throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_REASONING_UNSUPPORTED');
     return { selection, inputModalities: model.capabilityMetadata.inputModalities ?? ['text'] };
   };
-  const rejectCustomMedia = (modelRef: string) =>
-    modelRef.startsWith(CUSTOM_MODEL_PREFIX)
-      ? text.assertEnabled().then(() => {
-          throw new ProviderError(HTTP_STATUS.CONFLICT, 'ADAPTER_PENDING');
-        })
-      : null;
   function resolveImageTaskCredential(ownerId: string): Promise<string>;
   function resolveImageTaskCredential(
     ownerId: string,
@@ -128,7 +123,7 @@ export function createProviderBridge(
         customProviders,
       };
     },
-    async models(actor: ProviderPrincipal, category?: Category) {
+    async models(actor: Pick<ProviderPrincipal, 'userId'>, category?: Category) {
       const [state, policy] = await Promise.all([
         oneLinkStore.catalogState(actor.userId),
         custom.policy(),
@@ -258,11 +253,17 @@ export function createProviderBridge(
         ? snapshotCustomImage(custom, actor.userId, modelRef)
         : onelink.snapshotImage(actor, modelRef),
     videoCapabilities: (actor: Pick<ProviderPrincipal, 'userId'>, modelRef: string) =>
-      rejectCustomMedia(modelRef) ?? onelink.videoCapabilities(actor, modelRef),
+      modelRef.startsWith(CUSTOM_MODEL_PREFIX)
+        ? customVideoCapabilities(custom, actor.userId, modelRef)
+        : onelink.videoCapabilities(actor, modelRef),
     videoAdmission: (actor: Pick<ProviderPrincipal, 'userId'>, modelRef: string) =>
-      rejectCustomMedia(modelRef) ?? onelink.videoAdmission(actor, modelRef),
+      modelRef.startsWith(CUSTOM_MODEL_PREFIX)
+        ? customVideoAdmission(custom, actor.userId, modelRef)
+        : onelink.videoAdmission(actor, modelRef),
     snapshotVideo: (actor: Pick<ProviderPrincipal, 'userId'>, modelRef: string) =>
-      rejectCustomMedia(modelRef) ?? onelink.snapshotVideo(actor, modelRef),
+      modelRef.startsWith(CUSTOM_MODEL_PREFIX)
+        ? snapshotCustomVideo(custom, actor.userId, modelRef)
+        : onelink.snapshotVideo(actor, modelRef),
   };
 }
 

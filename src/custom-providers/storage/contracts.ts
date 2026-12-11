@@ -107,6 +107,7 @@ export interface CustomModelPatch {
   displayName?: string;
   operation?: string;
   driver?: string;
+  submitPath?: string;
   vision?: boolean;
   contextWindow?: number;
   maxOutputTokens?: number;

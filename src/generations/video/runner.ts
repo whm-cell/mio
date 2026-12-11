@@ -2,7 +2,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createLogger } from '@mio/foundation/logging';
 import { epochMs, monotonicMs } from '@mio/foundation/time';
 import { MaterialError } from '../../materials/contracts.ts';
-import type { AccountCredentialSnapshot } from '../../providers/contracts.ts';
+import { isProviderDispatchPolicyError } from '../../providers/contracts.ts';
+import type {
+  AccountCredentialSnapshot,
+  CustomProviderEndpoint,
+  ImageTaskCredentialTarget,
+} from '../../providers/contracts.ts';
+import { createCustomProviderFetch } from '../../integrations/outbound/http.ts';
 import type { ProviderService } from '../../providers/service.ts';
 import type { VideoExecutionStore } from './execution-store.ts';
 import type {
@@ -52,9 +58,15 @@ const MATERIALIZATION_ERRORS = new Set([
 
 export type VideoExecutorProvider = Pick<
   ProviderService,
-  'resolveImageTaskCredential' | 'recordVerification' | 'snapshotVideo'
+  'recordVerification' | 'snapshotVideo'
 > & {
   openImageSnapshot(ownerId: string, snapshot: AccountCredentialSnapshot): string;
+  resolveImageTaskCredential(
+    ownerId: string,
+    providerConfigId?: string,
+    providerKind?: 'custom' | 'onelink',
+  ): Promise<string | ImageTaskCredentialTarget>;
+  assertImageDispatch?(endpoint: CustomProviderEndpoint): Promise<void>;
 };
 
 export interface VideoTransports {
@@ -78,6 +90,25 @@ export function createVideoRunner(
 ) {
   const receive = (receipt: VideoSubmissionReceipt, canReplay: boolean) =>
     store.receive(receipt, canReplay);
+  const queryKey = async (row: VideoExecution) => {
+    const endpoint = row.admitted.endpoint;
+    const credential = await provider()
+      ?.resolveImageTaskCredential(
+        row.owner_id,
+        row.admitted.providerConfigId,
+        endpoint ? 'custom' : 'onelink',
+      )
+      .catch(() => undefined);
+    if (typeof credential === 'string') return endpoint ? undefined : credential;
+    if (
+      !credential ||
+      !endpoint ||
+      credential.baseUrl !== endpoint.baseUrl ||
+      credential.authMode !== endpoint.authMode
+    )
+      return;
+    return credential.apiKey;
+  };
   const verify = async (row: VideoExecution) => {
     const admitted = row.admitted;
     if (
@@ -135,18 +166,29 @@ export function createVideoRunner(
   ) => {
     const bounded = AbortSignal.any([stop, AbortSignal.timeout(60_000)]);
     const { route, modelId } = row.route_snapshot;
+    const endpoint = row.admitted.endpoint;
+    const outbound =
+      transports.transport ??
+      (endpoint
+        ? createCustomProviderFetch({ allowLoopback: endpoint.allowLoopback, timeoutMs: 180_000 })
+        : fetch);
     let sent = false;
     let dispatchExpired = false;
     try {
-      const protocol = transports.protocol(route, modelId, async (url, options) => {
-        if (sent || options?.method !== 'GET' || epochMs() >= dispatchBefore.getTime()) {
-          dispatchExpired = true;
-          throw new Error('VIDEO_RECOVERY_QUERY_DISPATCH_EXPIRED');
-        }
-        bounded.throwIfAborted();
-        sent = true;
-        return (transports.transport ?? fetch)(url, options);
-      });
+      const protocol = transports.protocol(
+        route,
+        modelId,
+        async (url, options) => {
+          if (sent || options?.method !== 'GET' || epochMs() >= dispatchBefore.getTime()) {
+            dispatchExpired = true;
+            throw new Error('VIDEO_RECOVERY_QUERY_DISPATCH_EXPIRED');
+          }
+          bounded.throwIfAborted();
+          sent = true;
+          return outbound(url, options);
+        },
+        endpoint,
+      );
       const result = await protocol.query(taskId, key, bounded);
       stop.throwIfAborted();
       if (bounded.aborted) return { state: 'retry', code: 'VIDEO_QUERY_TIMEOUT' } as const;
@@ -176,9 +218,7 @@ export function createVideoRunner(
     const wait = refreshAt ? Date.parse(refreshAt) - epochMs() + 1 : 0;
     if (wait > 0) await delay(wait, undefined, { signal: stop });
     stop.throwIfAborted();
-    const key = await provider()
-      ?.resolveImageTaskCredential(row.owner_id)
-      .catch(() => undefined);
+    const key = await queryKey(row);
     stop.throwIfAborted();
     if (!key) return false;
     const dispatchBefore = await store.reserveRecoveryQuery(row, taskId);
@@ -305,10 +345,21 @@ export function createVideoRunner(
     }
     const bounded = AbortSignal.any([stop, AbortSignal.timeout(180_000)]);
     const route = row.route_snapshot;
-    const protocol = transports.protocol(route.route, route.modelId, async (url, options) => {
-      bounded.throwIfAborted();
-      return (transports.transport ?? fetch)(url, options);
-    });
+    const endpoint = row.admitted.endpoint;
+    const outbound =
+      transports.transport ??
+      (endpoint
+        ? createCustomProviderFetch({ allowLoopback: endpoint.allowLoopback, timeoutMs: 180_000 })
+        : fetch);
+    const protocol = transports.protocol(
+      route.route,
+      route.modelId,
+      async (url, options) => {
+        bounded.throwIfAborted();
+        return outbound(url, options);
+      },
+      endpoint,
+    );
     let refs: Record<string, string>;
     let key: string;
     try {
@@ -329,10 +380,21 @@ export function createVideoRunner(
         current.credentialVersion !== row.snapshot.credentialVersion
       )
         throw new Error('VIDEO_ADMISSION_CHANGED');
+      if (endpoint) {
+        if (!providers.assertImageDispatch) throw new Error('VIDEO_CREDENTIAL_UNAVAILABLE');
+        await providers.assertImageDispatch(endpoint);
+      }
       key = providers.openImageSnapshot(row.owner_id, row.snapshot);
-    } catch {
+    } catch (error) {
       if (stop.aborted) await store.release(row);
-      else await store.terminal(row, 'rejected', 'VIDEO_INPUT_OR_CREDENTIAL_UNAVAILABLE');
+      else
+        await store.terminal(
+          row,
+          'rejected',
+          isProviderDispatchPolicyError(error)
+            ? error.code
+            : 'VIDEO_INPUT_OR_CREDENTIAL_UNAVAILABLE',
+        );
       return;
     }
     if (stop.aborted) {
@@ -386,9 +448,7 @@ export function createVideoRunner(
       await store.queryLimit(claimed);
       return;
     }
-    const key = await provider()
-      ?.resolveImageTaskCredential(claimed.owner_id)
-      .catch(() => undefined);
+    const key = await queryKey(claimed);
     if (stop.aborted) {
       await store.release(claimed);
       return;
@@ -414,22 +474,33 @@ export function createVideoRunner(
     }
     const bounded = AbortSignal.any([stop, AbortSignal.timeout(Math.min(60_000, remaining))]);
     const route = row.route_snapshot;
+    const endpoint = row.admitted.endpoint;
+    const outbound =
+      transports.transport ??
+      (endpoint
+        ? createCustomProviderFetch({ allowLoopback: endpoint.allowLoopback, timeoutMs: 180_000 })
+        : fetch);
     const dispatchBefore = row.next_query_at.getTime();
     const dispatch: { state: 'pending' | 'sent' | 'deadline' | 'reservation' } = {
       state: 'pending',
     };
-    const protocol = transports.protocol(route.route, route.modelId, async (url, options) => {
-      // Timers and lease loss notifications can be delayed. Guard the actual send
-      // with both the absolute budget and the durable reservation's dispatch window.
-      const now = epochMs();
-      if (now >= deadline || now >= dispatchBefore) {
-        dispatch.state = now >= deadline ? 'deadline' : 'reservation';
-        throw new Error('VIDEO_QUERY_DISPATCH_EXPIRED');
-      }
-      bounded.throwIfAborted();
-      dispatch.state = 'sent';
-      return (transports.transport ?? fetch)(url, options);
-    });
+    const protocol = transports.protocol(
+      route.route,
+      route.modelId,
+      async (url, options) => {
+        // Timers and lease loss notifications can be delayed. Guard the actual send
+        // with both the absolute budget and the durable reservation's dispatch window.
+        const now = epochMs();
+        if (now >= deadline || now >= dispatchBefore) {
+          dispatch.state = now >= deadline ? 'deadline' : 'reservation';
+          throw new Error('VIDEO_QUERY_DISPATCH_EXPIRED');
+        }
+        bounded.throwIfAborted();
+        dispatch.state = 'sent';
+        return outbound(url, options);
+      },
+      endpoint,
+    );
     const queryStarted = monotonicMs();
     const result = await protocol.query(taskId, key, bounded).catch((error: unknown) => {
       if (!stop.aborted && dispatch.state !== 'deadline' && dispatch.state !== 'reservation')

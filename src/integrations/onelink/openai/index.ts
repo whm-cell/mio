@@ -2,7 +2,9 @@ import { resolveImageWireSize } from '../../../generations/image/contracts.ts';
 import type { ImageInput, ImageRouteConfig } from '../../../generations/image/contracts.ts';
 import { createImageRequestTarget } from '../../outbound/image.ts';
 import { ONELINK_ORIGIN } from '../models.ts';
+import { withPublicHttps } from '../public-https.ts';
 import {
+  downloadResultImage,
   extractRequestId,
   extractUsage,
   imageExtension,
@@ -11,7 +13,13 @@ import {
   rejectSyncHttp,
   validBase64,
 } from '../shared/index.ts';
-import type { ImageObservation, ImageSubmission, ReadImage } from '../shared/index.ts';
+import type {
+  ImageObservation,
+  ImageResult,
+  ImageResultMode,
+  ImageSubmission,
+  ReadImage,
+} from '../shared/index.ts';
 
 const OPENAI_IMAGE_OPTIONAL_FIELDS = [
   'n',
@@ -76,6 +84,8 @@ export async function submitOpenAiImage(
   bounded: AbortSignal,
   transport: typeof fetch,
   read?: ReadImage,
+  download: typeof withPublicHttps = withPublicHttps,
+  resultMode: ImageResultMode = 'buffer',
   target = createImageRequestTarget('openai-images', ONELINK_ORIGIN),
 ): Promise<ImageSubmission> {
   const observation: ImageObservation = {};
@@ -120,11 +130,14 @@ export async function submitOpenAiImage(
     const payload = await readSyncJsonPayload(response);
     if (!Array.isArray(payload.data) || payload.data.length > (input.n ?? 1))
       throw new Error('IMAGE_DATA_INVALID');
-    const images: ({ base64: string } | null)[] = [];
+    const images: (ImageResult | null)[] = [];
     for (const raw of payload.data) {
       const item = jsonObject(raw);
-      if (!item || !validBase64(item.b64_json) || item.b64_json.includes(apiKey)) images.push(null);
-      else images.push({ base64: item.b64_json });
+      if (item && validBase64(item.b64_json) && !item.b64_json.includes(apiKey))
+        images.push({ base64: item.b64_json });
+      else if (typeof item?.url === 'string')
+        images.push(await downloadResultImage(item.url, download, bounded, resultMode));
+      else images.push(null);
     }
     extractUsage(payload, ['input_tokens', 'inputTokens'], observation);
     return { state: 'returned', images, ...observed() };

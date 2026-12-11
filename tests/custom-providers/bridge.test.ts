@@ -167,9 +167,9 @@ it('chooses active and personal defaults before exact platform matches and resto
     }),
   );
   expect(catalog.scenes).toEqual({
-    'image.smart_upscale': { available: false, reason: 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED' },
-    'image.inpaint': { available: false, reason: 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED' },
-    'image.outpaint': { available: false, reason: 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED' },
+    'image.smart_upscale': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'image.inpaint': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'image.outpaint': { available: false, reason: 'SCENE_NOT_ENABLED' },
   });
   const cards = await bridge.providers(actor);
   expect(cards.customProviders.map(({ id, modelCount }) => ({ id, modelCount }))).toEqual([
@@ -563,7 +563,7 @@ it('lists four image protocols with the existing DSH and aggregate contracts', a
       },
       parameters: {
         allowedSizes: ['1K', '2K', '3K', '4K'],
-        defaultSize: '2K',
+        defaultSize: '1K',
         maxN: 10,
         maxReferenceImages: 16,
       },
@@ -711,6 +711,35 @@ it('binds image admission and resumed credentials to their exact account cards',
     code: 'PROVIDER_NOT_CONFIGURED',
   });
   expect(f.discoverTransport).not.toHaveBeenCalled();
+});
+
+it('uses the known image provider kind to avoid custom probes and forbids custom credential fallback', async () => {
+  const f = await fixture();
+  const oneLink = await f.bridge.save(f.actor, 0, 'synthetic-oneLink-key');
+  const customCredential = vi.spyOn(f.custom, 'getImageTaskCredential');
+  const oneLinkCredential = vi.spyOn(f.onelink, 'resolveImageTaskCredential');
+  await expect(
+    f.bridge.resolveImageTaskCredential(f.actor.userId, oneLink.id, 'onelink'),
+  ).resolves.toBe('synthetic-oneLink-key');
+  await expect(f.bridge.resolveImageTaskCredential(f.actor.userId, undefined)).resolves.toBe(
+    'synthetic-oneLink-key',
+  );
+  expect(customCredential).not.toHaveBeenCalled();
+  expect(oneLinkCredential.mock.calls).toEqual([
+    [f.actor.userId, oneLink.id],
+    [f.actor.userId, undefined],
+  ]);
+  oneLinkCredential.mockClear();
+  await expect(
+    f.bridge.resolveImageTaskCredential(f.actor.userId, oneLink.id, 'custom'),
+  ).rejects.toMatchObject({ status: 404, code: 'PROVIDER_NOT_CONFIGURED' });
+  expect(customCredential).toHaveBeenCalledExactlyOnceWith(f.actor.userId, oneLink.id);
+  expect(oneLinkCredential).not.toHaveBeenCalled();
+  await expect(f.bridge.resolveImageTaskCredential(f.actor.userId, oneLink.id)).resolves.toBe(
+    'synthetic-oneLink-key',
+  );
+  expect(customCredential).toHaveBeenCalledTimes(2);
+  expect(oneLinkCredential).toHaveBeenCalledExactlyOnceWith(f.actor.userId, oneLink.id);
 });
 
 it('removes revoked loopback cards from image defaults and blocks new admissions and dispatch', async () => {

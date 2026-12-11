@@ -135,7 +135,7 @@ export const customImageTemplates: readonly CustomImageTemplate[] = [
       maxReferenceImages: 16,
       allowMaskPng: true,
     },
-    requestDefaults: { defaultSize: '2K' },
+    requestDefaults: { defaultSize: '1K' },
   },
   {
     ...endpointDefaults,

@@ -206,6 +206,34 @@ it('persistently freezes the custom model, card, multipart endpoint and encrypte
   expect(f.oneLinkWire).not.toHaveBeenCalled();
 });
 
+it('materializes an OpenAI URL result with the default 1K request in a single generation POST', async () => {
+  const f = await fixture();
+  const wire = await imageSupplier(() => ({ json: { data: [{ url: outputUrl }] } }));
+  await f.policy(true, true);
+  const { model } = await f.addModel('openai-images', wire.baseUrl + '/v1', 'fixture-url-key');
+  const service = await f.start();
+  const accepted = await service.createImage(f.actor, randomUUID(), model.modelRef, {
+    prompt: 'default image size',
+    aspect_ratio: '1:1',
+  });
+  await vi.waitFor(async () => {
+    expect(await service.getImage(f.actor, accepted.jobId)).toMatchObject({
+      status: 'completed',
+      errorCode: null,
+      assetIds: [expect.any(String)],
+    });
+  });
+  expect(wire.requests).toHaveLength(1);
+  expect(wire.requests[0]).toMatchObject({ method: 'POST', path: '/v1/images/generations' });
+  expect(JSON.parse(wire.requests[0]!.body.toString())).toEqual({
+    model: 'shared-image-id',
+    prompt: 'default image size',
+    size: '1024x1024',
+  });
+  expect(f.downloaded.mock.calls).toEqual([[outputUrl]]);
+  expect(f.oneLinkWire).not.toHaveBeenCalled();
+});
+
 it('sends a native Volcengine JSON request once and never replays an unknown POST', async () => {
   const f = await fixture();
   const wire = await imageSupplier(({ body }) =>
@@ -300,6 +328,8 @@ it.each([
 
 it('queries native Vidu and Kling with the current key for the exact card after shutdown', async () => {
   const f = await fixture();
+  const oneLinkCredential = vi.spyOn(f.provider, 'resolveImageTaskCredential');
+  const resolvedCredential = vi.spyOn(f.bridge, 'resolveImageTaskCredential');
   const sendReceipts = Promise.withResolvers<void>();
   const wire = await imageSupplier(async ({ method, path }) => {
     const card = path!.split('/')[1];
@@ -395,49 +425,67 @@ it('queries native Vidu and Kling with the current key for the exact card after 
     ]),
   );
   expect(f.downloaded.mock.calls).toEqual([[outputUrl], [outputUrl]]);
+  expect(resolvedCredential.mock.calls).toHaveLength(4);
+  expect(resolvedCredential.mock.calls).toEqual(
+    expect.arrayContaining(cards.map(({ card }) => [owner, card.id, 'custom'])),
+  );
+  expect(oneLinkCredential).not.toHaveBeenCalled();
   expect(f.oneLinkWire).not.toHaveBeenCalled();
 });
 
-it('uses the current OneLink key for a historical job with no recorded provider card', async () => {
-  const f = await fixture();
-  const { jobId } = await f.admit(randomUUID(), 'historical', { async: true }, true);
-  await f.pool.query("UPDATE mio_image_jobs SET admitted=admitted-'providerConfigId' WHERE id=$1", [
-    jobId,
-  ]);
-  const saved = await f.bridge.get(f.actor);
-  await f.bridge.save(f.actor, saved!.revision, 'fixture-rotated-onelink');
-  f.oneLinkWire.mockImplementation(async (_url, options) =>
-    options?.method === 'POST'
-      ? Response.json({ task_id: 'historical-task' })
-      : Response.json({
-          task_id: 'historical-task',
-          state: 'success',
-          creations: [{ url: outputUrl }],
-        }),
-  );
-  const service = await f.start();
-  await vi.waitFor(
-    async () => {
-      expect(await service.getImage(f.actor, jobId)).toMatchObject({
-        status: 'completed',
-        errorCode: null,
-        assetIds: [expect.any(String)],
-      });
-    },
-    { timeout: 8000 },
-  );
-  expect(
-    f.oneLinkWire.mock.calls.map(([url, options]) => [
-      url,
-      options?.method,
-      new Headers(options?.headers).get('authorization'),
-    ]),
-  ).toEqual([
-    [ONELINK_ORIGIN + '/vidu/ent/v2/reference2image', 'POST', 'Bearer initial-image-key'],
-    [
-      ONELINK_ORIGIN + '/vidu/ent/v2/tasks/historical-task/creations',
-      'GET',
-      'Bearer fixture-rotated-onelink',
-    ],
-  ]);
-});
+it.each([false, true])(
+  'queries OneLink without a custom lookup when historical card omission is %s',
+  async (historical) => {
+    const f = await fixture();
+    const customCredential = vi.spyOn(f.custom, 'getImageTaskCredential');
+    const resolvedCredential = vi.spyOn(f.bridge, 'resolveImageTaskCredential');
+    const { jobId } = await f.admit(randomUUID(), 'historical', { async: true }, true);
+    if (historical)
+      await f.pool.query(
+        "UPDATE mio_image_jobs SET admitted=admitted-'providerConfigId' WHERE id=$1",
+        [jobId],
+      );
+    const saved = await f.bridge.get(f.actor);
+    await f.bridge.save(f.actor, saved!.revision, 'fixture-rotated-onelink');
+    f.oneLinkWire.mockImplementation(async (_url, options) =>
+      options?.method === 'POST'
+        ? Response.json({ task_id: 'historical-task' })
+        : Response.json({
+            task_id: 'historical-task',
+            state: 'success',
+            creations: [{ url: outputUrl }],
+          }),
+    );
+    const service = await f.start();
+    await vi.waitFor(
+      async () => {
+        expect(await service.getImage(f.actor, jobId)).toMatchObject({
+          status: 'completed',
+          errorCode: null,
+          assetIds: [expect.any(String)],
+        });
+      },
+      { timeout: 8000 },
+    );
+    expect(
+      f.oneLinkWire.mock.calls.map(([url, options]) => [
+        url,
+        options?.method,
+        new Headers(options?.headers).get('authorization'),
+      ]),
+    ).toEqual([
+      [ONELINK_ORIGIN + '/vidu/ent/v2/reference2image', 'POST', 'Bearer initial-image-key'],
+      [
+        ONELINK_ORIGIN + '/vidu/ent/v2/tasks/historical-task/creations',
+        'GET',
+        'Bearer fixture-rotated-onelink',
+      ],
+    ]);
+    expect(customCredential).not.toHaveBeenCalled();
+    expect(resolvedCredential).toHaveBeenCalledExactlyOnceWith(
+      f.owner,
+      historical ? undefined : saved!.id,
+      'onelink',
+    );
+  },
+);

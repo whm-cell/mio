@@ -1,4 +1,5 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import type { ImageProviderKind } from '../../generations/image/contracts.ts';
 import { catalogView, imageModelListItem, legacyReference } from '../../providers/catalog.ts';
 import { ProviderError, supportsChatReasoning } from '../../providers/contracts.ts';
 import type {
@@ -73,11 +74,19 @@ export function createProviderBridge(
   function resolveImageTaskCredential(
     ownerId: string,
     providerConfigId: string | undefined,
+    providerKind?: ImageProviderKind,
   ): Promise<string | ImageTaskCredentialTarget>;
-  async function resolveImageTaskCredential(ownerId: string, providerConfigId?: string) {
-    if (providerConfigId === undefined) return onelink.resolveImageTaskCredential(ownerId);
+  async function resolveImageTaskCredential(
+    ownerId: string,
+    providerConfigId?: string,
+    providerKind?: ImageProviderKind,
+  ) {
+    if (providerKind === 'onelink' || providerConfigId === undefined)
+      return onelink.resolveImageTaskCredential(ownerId, providerConfigId);
     const credential = await custom.getImageTaskCredential(ownerId, providerConfigId);
     if (credential) return credential;
+    if (providerKind === 'custom')
+      throw new ProviderError(HTTP_STATUS.NOT_FOUND, 'PROVIDER_NOT_CONFIGURED');
     return onelink.resolveImageTaskCredential(ownerId, providerConfigId);
   }
   return {

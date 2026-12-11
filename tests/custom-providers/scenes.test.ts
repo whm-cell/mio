@@ -225,7 +225,7 @@ async function sceneCatalog(f: Fixture) {
   }
 }
 
-it('uses the live six-slot OneLink binding first and resolves custom scenes from the current disabled binding', async () => {
+it('uses the live six-slot OneLink binding first and keeps custom fallback behind the scene switch', async () => {
   const f = await fixture();
   await unavailable(f, upscale, 'SCENE_NOT_ENABLED');
   await unavailable(
@@ -286,11 +286,25 @@ it('uses the live six-slot OneLink binding first and resolves custom scenes from
     updated.revision,
     false,
   );
+  await unavailable(f, upscale, 'SCENE_NOT_ENABLED');
+  expect((await sceneCatalog(f))[upscale]).toEqual({
+    available: false,
+    reason: 'SCENE_NOT_ENABLED',
+  });
+  await f.setOneLinkEnabled(false);
+  await unavailable(f, upscale, 'SCENE_NOT_ENABLED');
+  const reopened = await f.setBinding(
+    upscale,
+    reversed[0]!,
+    reversed.slice(1),
+    closed.revision,
+    true,
+  );
   const fallback = await resolved(f, upscale);
   expect(fallback).toMatchObject({
     providerKind: 'custom',
     providerConfigId: custom.id,
-    bindingRevision: closed.revision,
+    bindingRevision: reopened.revision,
     endpoint: { baseUrl: custom.baseUrl, authMode: 'bearer', allowLoopback: false },
   });
   expect(
@@ -313,9 +327,56 @@ it('uses the live six-slot OneLink binding first and resolves custom scenes from
     },
   });
 
-  await f.setBinding(upscale, null, [], closed.revision, false);
-  await unavailable(f, upscale, 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED');
+  await f.setBinding(upscale, null, [], reopened.revision, false);
+  await unavailable(f, upscale, 'SCENE_NOT_ENABLED');
 });
+
+it.each([upscale, inpaint, expand])(
+  'blocks missing and disabled %s bindings even with an eligible same-name custom model',
+  async (sceneKey) => {
+    const f = await fixture();
+    await f.setPolicy(true);
+    await f.setOneLinkEnabled(false);
+    const card = await f.card('Eligible scene card', 0);
+    await f.model(card.id, 'catalog/eligible', {
+      driver:
+        sceneKey === expand
+          ? 'kling-images'
+          : sceneKey === upscale
+            ? 'vidu-images'
+            : 'openai-images',
+      operation: sceneKey === expand ? 'image.outpaint' : 'image.generate',
+    });
+    await unavailable(f, sceneKey, 'SCENE_NOT_ENABLED');
+    expect((await sceneCatalog(f))[sceneKey]).toEqual({
+      available: false,
+      reason: 'SCENE_NOT_ENABLED',
+    });
+    const route =
+      sceneKey === expand
+        ? makeKlingExpandRoute('catalog/eligible')
+        : {
+            ...findFixtureRoute(
+              sceneKey === upscale ? 'doubao-seedream-4.5' : 'gpt-image-2',
+              'image.generate',
+            ),
+            rawModelId: 'catalog/eligible',
+          };
+    const binding = await f.bind(sceneKey, [route]);
+    expect((await resolved(f, sceneKey)).providerConfigId).toBe(card.id);
+    await f.setBinding(sceneKey, 'catalog/eligible', [], binding.revision, false);
+    await unavailable(f, sceneKey, 'SCENE_NOT_ENABLED');
+    expect((await sceneCatalog(f))[sceneKey]).toEqual({
+      available: false,
+      reason: 'SCENE_NOT_ENABLED',
+    });
+    await f.setPolicy(false);
+    await unavailable(f, sceneKey, 'PROVIDER_DISABLED');
+    await f.setPolicy(true);
+    await f.custom.patchProvider(f.owner, card.id, card.revision, { enabled: false });
+    await unavailable(f, sceneKey, 'PROVIDER_DISABLED');
+  },
+);
 
 it('chooses the first eligible card by sort order and creation time, preferring exact ID to a final-segment match', async () => {
   const f = await fixture();

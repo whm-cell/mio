@@ -78,6 +78,14 @@ function resolveCustomScene(
 ):
   | { provider: CustomProviderView; resolution: CustomSceneRouteResolution }
   | { resolution: { ok: false; code: SceneUnavailableReason } } {
+  const hasEnabledCustomProvider = groups.some(({ provider }) => provider.enabled);
+  if (binding?.enabled !== true)
+    return {
+      resolution: {
+        ok: false,
+        code: hasEnabledCustomProvider ? 'SCENE_NOT_ENABLED' : oneLinkReason,
+      },
+    };
   if (binding?.models.length) {
     const slots = binding.models.map(({ priority, raw_model_id }) => ({
       priority,
@@ -100,9 +108,7 @@ function resolveCustomScene(
       }
     }
   }
-  const code = groups.some(({ provider }) => provider.enabled)
-    ? 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED'
-    : oneLinkReason;
+  const code = hasEnabledCustomProvider ? 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED' : oneLinkReason;
   return { resolution: { ok: false, code } };
 }
 

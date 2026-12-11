@@ -9,7 +9,7 @@ import type { ProviderService } from '../../providers/service.ts';
 import { isRetryableSceneFailure } from '../../providers/scene-routing.ts';
 import { readGenerationReferences } from '../reference-reads.ts';
 import { imageReferencesWithinBudget, isImageDriver } from './contracts.ts';
-import type { ImageAssetRef } from './contracts.ts';
+import type { ImageAssetRef, ImageProviderKind } from './contracts.ts';
 import {
   createRoutedImageProtocol,
   defaultRouteAsyncTransport,
@@ -52,6 +52,7 @@ export type ImageExecutionProvider = Pick<
   resolveImageTaskCredential(
     ownerId: string,
     providerConfigId: string | undefined,
+    providerKind?: ImageProviderKind,
   ): Promise<string | ImageTaskCredentialTarget>;
   assertImageDispatch?(endpoint: CustomProviderEndpoint): Promise<void>;
 };
@@ -361,6 +362,7 @@ export function createGenerationRunner(
       const credential = await providers.resolveImageTaskCredential(
         row.owner_id,
         row.admitted.providerConfigId,
+        row.admitted.endpoint ? 'custom' : 'onelink',
       );
       const endpoint = row.admitted.endpoint;
       // A key for a moved card must not reach the old task's frozen endpoint.

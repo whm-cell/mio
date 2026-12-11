@@ -197,6 +197,8 @@ export function createRoutedImageProtocol(
             bounded,
             transport,
             read ?? readImage,
+            download,
+            resultMode,
             target,
           );
         case 'volcengine-ark-images':

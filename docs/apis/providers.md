@@ -37,9 +37,9 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 成功：200 `{items,defaults,scenes}`。目录条目沿用 OneLink 目录的用途资格结构，附带 `providerId`、`providerKind` 和 `providerName`。自定义模型引用为 `custom:model:<uuid>`。常规默认按当前可用卡片和个人偏好解析。普通图片使用各条目的 `image` 能力及参数，其中可执行的生成模型可设为个人图片默认。自定义图片的 `verification.status` 为 `unverified`，运行结果以原任务为准。纯扩图模型在卡内目录可见，只用于 `image.outpaint` 场景。解析顺序见[服务商规范](../providers.md#自定义服务商)。
 
-`scenes` 独立于 `category` 筛选。智能超清、局部涂抹重绘和扩图先按 OneLink 配置判断资格，OneLink 无法承担时使用首张有合格同卡候选的自定义卡。可用时返回 `{available:true,resolvedSource}`。OneLink 的 `resolvedSource` 为 `{providerKind:'onelink',providerName:'OneLinkAI'}`，自定义卡为 `{providerKind:'custom',providerName,modelName}`，其中 `modelName` 为该卡最高优先级场景候选的展示名。智能超清另返回按 `2K`、`3K`、`4K` 排序的 `supportedSizes`，取选中供应商内合格候选的档位并集。
+`scenes` 独立于 `category` 筛选。智能超清、局部涂抹重绘和扩图须先启用场景，再按 OneLink 配置判断资格，OneLink 无法承担时使用首张有合格同卡候选的自定义卡。可用时返回 `{available:true,resolvedSource}`。OneLink 的 `resolvedSource` 为 `{providerKind:'onelink',providerName:'OneLinkAI'}`，自定义卡为 `{providerKind:'custom',providerName,modelName}`，其中 `modelName` 为该卡最高优先级场景候选的展示名。智能超清另返回按 `2K`、`3K`、`4K` 排序的 `supportedSizes`，取选中供应商内合格候选的档位并集。
 
-场景不可用时返回 `{available:false,reason}`。OneLink 无法承担、自定义总开关已开且本人有启用的自定义卡时，若各卡均无合格候选，`reason` 为 `SCENE_CUSTOM_PROVIDER_UNSUPPORTED`，新建场景请求返回同码的 409。其余不可用情形使用原 OneLink 原因。场景档位与来源为本地资格投影，具体请求仍须通过图片参数和资产校验。[图片场景选模](../providers.md#图片场景选模)
+场景不可用时返回 `{available:false,reason}`。自定义总开关已开且本人有启用的自定义卡时，未启用或未配置的场景统一使用 `SCENE_NOT_ENABLED`，同名合格模型也不能绕过；场景已启用、OneLink 无法承担且各卡均无合格候选时，`reason` 为 `SCENE_CUSTOM_PROVIDER_UNSUPPORTED`。新建场景请求返回同码的 409。无启用自定义卡或总开关关闭时按原 OneLink 原因及优先顺序判定。场景档位与来源为本地资格投影，具体请求仍须通过图片参数和资产校验。[图片场景选模](../providers.md#图片场景选模)
 
 错误：无可选默认时，对应用途返回 `unavailableReason=MODEL_DEFAULT_NOT_SET`。请求错误见本域共同约定。
 

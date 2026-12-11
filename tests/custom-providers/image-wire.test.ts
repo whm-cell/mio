@@ -15,7 +15,11 @@ import {
   defaultRouteAsyncTransport,
 } from '../../src/integrations/onelink/router.ts';
 import type { ReadImage } from '../../src/integrations/onelink/router.ts';
-import { createCustomProviderFetch } from '../../src/integrations/outbound/http.ts';
+import type { withPublicHttps } from '../../src/integrations/onelink/public-https.ts';
+import {
+  createCustomProviderFetch,
+  createPublicHttpsDownloader,
+} from '../../src/integrations/outbound/http.ts';
 import type { CustomProviderEndpoint } from '../../src/providers/contracts.ts';
 import {
   findFixtureImageRouteConfig,
@@ -299,6 +303,128 @@ const publicEndpoint = {
   authMode: 'bearer',
   allowLoopback: false,
 } as const;
+
+it.each(['onelink', 'custom'] as const)(
+  'prefers safe OpenAI base64 and downloads URL-only or unusable-base64 results for %s',
+  async (kind) => {
+    const { bytes } = await referenceImage();
+    const base64 = bytes.toString('base64');
+    const urls = [0, 1, 2, 3].map((index) => `https://results.example/${index}.png`);
+    const transport = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      Response.json({
+        data: [
+          { b64_json: base64, url: urls[0] },
+          { b64_json: 'bad!', url: urls[1] },
+          { b64_json: 'YWJj', url: urls[2] },
+          { url: urls[3] },
+          { b64_json: 'bad!' },
+          null,
+        ],
+      }),
+    );
+    const downloaded = vi.fn<(url: string, signal: AbortSignal) => void>();
+    const download: typeof withPublicHttps = async (url, signal, consume) => {
+      downloaded(url.href, signal);
+      return consume(new Response(bytes));
+    };
+    const imageProtocol = createRoutedImageProtocol(
+      kind === 'custom' ? openAi : oneLinkOpenAi,
+      'generate',
+      transport,
+      undefined,
+      undefined,
+      download,
+      'buffer',
+      kind === 'custom' ? publicEndpoint : undefined,
+    );
+    await expect(imageProtocol.submit({ ...input, n: 6 }, 'YWJj')).resolves.toEqual({
+      state: 'returned',
+      images: [
+        { base64 },
+        { base64, format: 'png' },
+        { base64, format: 'png' },
+        { base64, format: 'png' },
+        null,
+        null,
+      ],
+    });
+    expect(downloaded.mock.calls).toEqual(
+      urls.slice(1).map((url) => [url, transport.mock.calls[0]![1]!.signal]),
+    );
+    expect(transport).toHaveBeenCalledOnce();
+    expect(JSON.parse(String(transport.mock.calls[0]![1]!.body))).toEqual({ ...input, n: 6 });
+  },
+);
+
+it.each(['onelink', 'custom'] as const)(
+  'defers OpenAI URL download for %s until the result is consumed',
+  async (kind) => {
+    const { bytes } = await referenceImage();
+    const url = 'https://results.example/deferred.png';
+    const transport = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ data: [{ url }] }));
+    const downloaded = vi.fn<(href: string) => void>();
+    const download: typeof withPublicHttps = async (target, _signal, consume) => {
+      downloaded(target.href);
+      return consume(new Response(bytes));
+    };
+    const result = await createRoutedImageProtocol(
+      kind === 'custom' ? openAi : oneLinkOpenAi,
+      'generate',
+      transport,
+      undefined,
+      undefined,
+      download,
+      'deferred',
+      kind === 'custom' ? publicEndpoint : undefined,
+    ).submit(input, key);
+    expect(result.state).toBe('returned');
+    expect(downloaded).not.toHaveBeenCalled();
+    if (result.state !== 'returned') throw new Error('expected returned image');
+    const image = result.images[0];
+    if (!image || !('download' in image)) throw new Error('expected deferred image');
+    let consumed: Buffer | undefined;
+    await image.download(async (response) => {
+      consumed = Buffer.from(await response.arrayBuffer());
+    });
+    expect(consumed).toEqual(bytes);
+    expect(downloaded).toHaveBeenCalledExactlyOnceWith(url);
+    expect(transport).toHaveBeenCalledOnce();
+  },
+);
+
+it.each([
+  { url: 'http://127.0.0.1/result.png', state: 'returned' },
+  { url: 'https://user:pass@results.example/result.png', state: 'returned' },
+  { url: 'https://results.example:8443/result.png', state: 'returned' },
+  { url: 'https://127.0.0.1/result.png', state: 'unknown' },
+  { url: 'https://10.0.0.1/result.png', state: 'unknown' },
+  { url: 'https://169.254.169.254/result.png', state: 'unknown' },
+  { url: 'https://[::1]/result.png', state: 'unknown' },
+])('keeps the public HTTPS result guard for OpenAI URL $url', async ({ url, state }) => {
+  const transport = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ data: [{ url }] }));
+  const resultTransport = vi.fn();
+  const downloader = createPublicHttpsDownloader({ fetch: resultTransport });
+  onTestFinished(() => downloader.close());
+  const result = await createRoutedImageProtocol(
+    openAi,
+    'generate',
+    transport,
+    undefined,
+    undefined,
+    downloader.download,
+    'buffer',
+    { baseUrl: 'http://127.0.0.1:4030/v1', authMode: 'bearer', allowLoopback: true },
+  ).submit(input, key);
+  expect(result).toEqual(
+    state === 'returned'
+      ? { state: 'returned', images: [null] }
+      : { state: 'unknown', code: 'IMAGE_SUBMISSION_UNKNOWN' },
+  );
+  expect(resultTransport).not.toHaveBeenCalled();
+  expect(transport).toHaveBeenCalledOnce();
+});
 
 it('keeps OneLink on its fixed origin and rejects the custom route without an endpoint', async () => {
   const transport = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(syncReply));

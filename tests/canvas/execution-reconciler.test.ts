@@ -570,11 +570,13 @@ it('settles a native completion that races the first downstream binding commit w
   const id = await f.enqueue('image', 'image.generate', { downstreamId: null });
   await f.pool.query(generationSchemaSQL);
   let worker: ReturnType<typeof startCanvasExecutions> | undefined;
-  let notified = false;
+  const notified = Promise.withResolvers<void>();
   const generations = new GenerationStore(f.pool, undefined, {
     image: async (jobId) => {
-      await worker?.wakeDownstream(jobId);
-      notified = true;
+      if (!worker) throw new Error('canvas worker is not running');
+      const waking = worker.wakeDownstream(jobId);
+      notified.resolve(waking);
+      return waking;
     },
     video: async () => {},
   });
@@ -625,9 +627,24 @@ it('settles a native completion that races the first downstream binding commit w
     });
     const started = performance.now();
     await generations.terminal(claim, 'failed', 'IMAGE_QUERY_FAILED');
-    await expect.poll(() => notified, { interval: 5, timeout: 250 }).toBe(true);
-    expect((await f.execution(id)).downstream_id).toBeNull();
-    await blocker.query(`SELECT pg_advisory_unlock(${bindingLock})`, [advisoryKey]);
+    const wakeDeadline = new AbortController();
+    try {
+      expect(
+        await Promise.race([
+          notified.promise,
+          delay(250, 'canvas wake still pending', { signal: wakeDeadline.signal }),
+        ]),
+      ).toBeUndefined();
+    } finally {
+      wakeDeadline.abort();
+    }
+    // Read the committed view in the same statement that releases the blocked writer.
+    const { rows } = await blocker.query(
+      `SELECT downstream_id, pg_advisory_unlock(${bindingLock}) AS unlocked
+       FROM mio_canvas_executions WHERE id=$2`,
+      [advisoryKey, id],
+    );
+    expect(rows).toEqual([{ downstream_id: null, unlocked: true }]);
     await expect
       .poll(() => f.execution(id), { interval: 5, timeout: 250 })
       .toMatchObject({

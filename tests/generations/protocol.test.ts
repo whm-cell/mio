@@ -1285,16 +1285,32 @@ describe('Routed vendor image protocols', () => {
   });
 
   it.each([
-    [{ data: [{ url: 'https://untrusted.example/result' }] }, [null]],
-    [{ data: [{ b64_json: 'bad!' }] }, [null]],
-    [{ data: [] }, []],
+    [
+      { data: [{ url: 'https://untrusted.example/result' }] },
+      [null],
+      ['https://untrusted.example/result'],
+    ],
+    [{ data: [{ b64_json: 'bad!' }] }, [null], []],
+    [{ data: [] }, [], []],
   ])(
-    'preserves known missing outputs without resubmitting or fetching URLs',
-    async (payload, images) => {
+    'preserves known missing or unavailable outputs without resubmitting',
+    async (payload, images, urls) => {
       const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json(payload));
+      const downloaded = vi.fn<(url: string) => void>();
       expect(
-        await createRoutedImageProtocol(GPT_ROUTE, 'generate', transport).submit(input, key),
+        await createRoutedImageProtocol(
+          GPT_ROUTE,
+          'generate',
+          transport,
+          undefined,
+          undefined,
+          async (url, _signal, consume) => {
+            downloaded(url.href);
+            return consume(new Response(null, { status: 404 }));
+          },
+        ).submit(input, key),
       ).toEqual({ state: 'returned', images });
+      expect(downloaded.mock.calls.map(([url]) => url)).toEqual(urls);
       expect(transport).toHaveBeenCalledOnce();
     },
   );

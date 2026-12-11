@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { callPromptModel } from '../../src/dsh/prompt-caller.ts';
 import type { PromptRuntime } from '../../src/prompts/runner.ts';
@@ -11,6 +11,8 @@ import { protocolResponse } from '../onelink/fixture.ts';
 import { snapshot, thinkingResponse } from '../prompts/fixture.ts';
 import { providerSqlFixture } from '../providers/fixtures/provider-sql-fixture.ts';
 import { canvasFixture, document, node, serveCanvas } from './fixture.ts';
+
+afterEach(() => vi.unstubAllGlobals());
 
 const link = (fromId: string, toId: string, order = 0) => ({
   id: fromId + ':' + toId,
@@ -26,10 +28,10 @@ function setupText(
   contextWindow = 4096,
 ) {
   let binding = snapshot('openai-chat', { contextWindow, maxOutputTokens: 256 });
-  const transport = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const request = new Request(input, init);
-    return respond(request, (await request.clone().json()) as Record<string, unknown>);
-  });
+  // The spy retains the outbound Request and its abort controller while the response is pending.
+  const transport = vi.fn(async (request: Request) =>
+    respond(request, (await request.json()) as Record<string, unknown>),
+  );
   const runtime = createPromptRuntime({
     callModel: callPromptModel,
     recordVerification: async () => {},
@@ -170,7 +172,6 @@ it('keeps each admitted platform fallback and sends a bounded text request for b
   } finally {
     await worker.close();
     await runtime.close();
-    vi.unstubAllGlobals();
   }
 });
 
@@ -333,26 +334,21 @@ it('runs concurrent pure-text nodes, isolates upstream material, and preserves s
     await api?.stopTextExecutions();
     await api?.stopExecutions();
     await text.runtime.close();
-    vi.unstubAllGlobals();
     await f.close();
   }
 }, 18000);
 
 it('reports zero observations before dispatch, aborts after dispatch and on committed node removal, and keeps interruptions unknown', async () => {
   const f = await canvasFixture();
-  const text = setupText(async (request, body) => {
+  const text = setupText((request, body) => {
     const wire = JSON.stringify(body);
     if (wire.includes('interruption')) throw new Error('fixture non-user interruption');
-    if (wire.includes('hold')) {
-      await new Promise<never>((_, reject) =>
-        request.signal.addEventListener(
-          'abort',
-          () => reject(new DOMException('cancelled', 'AbortError')),
-          { once: true },
-        ),
-      );
-    }
-    return protocolResponse(request, 'ok');
+    if (!wire.includes('hold')) return protocolResponse(request, 'ok');
+    const { signal } = request;
+    signal.throwIfAborted();
+    return new Promise<Response>((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
   });
   const api = await serveCanvas(
     f.database.url,
@@ -451,7 +447,6 @@ it('reports zero observations before dispatch, aborts after dispatch and on comm
   } finally {
     await worker.close();
     await text.runtime.close();
-    vi.unstubAllGlobals();
   }
 }, 18000);
 
@@ -513,7 +508,6 @@ it('applies the admitted context budget and will not rebind a queued text execut
       await worker.close();
     }
   } finally {
-    vi.unstubAllGlobals();
     await text.runtime.close();
   }
 });
@@ -599,7 +593,6 @@ it('reconciles another instance cancelling while the durable running acknowledge
     await worker.close();
     interception.mockRestore();
     await text.runtime.close();
-    vi.unstubAllGlobals();
   }
 });
 
@@ -695,7 +688,6 @@ it.each(['user', 'shutdown'] as const)(
       resume.resolve();
       await worker.close();
       await text.runtime.close();
-      vi.unstubAllGlobals();
     }
   },
 );

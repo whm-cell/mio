@@ -1,6 +1,6 @@
 import type { ImageRouteConfig } from '../../generations/image/contracts.ts';
 import { resolveModelDefault } from '../../providers/catalog.ts';
-import type { Category, ModelDefaultView } from '../../providers/contracts.ts';
+import type { Category, ModelDefaultView, VideoRouteConfig } from '../../providers/contracts.ts';
 import type { ProviderCatalogState } from '../../providers/state.ts';
 import type {
   CustomProviderActiveDefault,
@@ -14,6 +14,7 @@ export type CustomModelGroup = {
   provider: CustomProviderView;
   models: CustomProviderModel[];
   imageRoutes: ReadonlyMap<string, ImageRouteConfig> | undefined;
+  videoRoutes?: ReadonlyMap<string, VideoRouteConfig> | undefined;
 };
 type DefaultCandidate = {
   providerKind: 'onelink' | 'custom';
@@ -29,6 +30,7 @@ export function customMusicSelectable(provider: CustomProviderView, model: Custo
 function isSelectableCustomDefault(group: CustomModelGroup, model: CustomProviderModel) {
   return (
     (model.operation === 'image.generate' && group.imageRoutes?.has(model.modelKey) === true) ||
+    group.videoRoutes?.has(model.modelKey) === true ||
     isCustomModelRunnable(group.provider, model) ||
     customMusicSelectable(group.provider, model)
   );

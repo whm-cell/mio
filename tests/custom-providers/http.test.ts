@@ -606,3 +606,159 @@ it('publishes five fixed image templates and only persists server-owned route de
     await f.close();
   }
 });
+
+it('serves five authenticated video templates and accepts only their exact binding keys', async () => {
+  const f = await fixture();
+  try {
+    const endpoint = '/custom/video-templates';
+    await expectError(await f.request(endpoint, 'GET', undefined, 'unknown'), 401, 'UNAUTHORIZED');
+    await expectError(await f.request(endpoint, 'POST', {}), 405, 'METHOD_NOT_ALLOWED');
+    await expectError(await f.request(endpoint + '?category=video'), 400, 'QUERY_INVALID');
+    expect((await f.request(endpoint, 'OPTIONS')).status).toBe(204);
+    const listed = await f.request(endpoint);
+    expect(listed.status).toBe(200);
+    const { templates } = await listed.json();
+    expect(
+      templates.map(
+        ({
+          driver,
+          operation,
+          submitPath,
+        }: {
+          driver: string;
+          operation: string;
+          submitPath: string;
+        }) => [driver, operation, submitPath],
+      ),
+    ).toEqual([
+      ['volcengine-ark-videos', 'video.generate', '/contents/generations/tasks'],
+      ['kling-videos', 'video.generate', '/videos/text2video'],
+      ['kling-videos', 'video.generate', '/videos/omni-video'],
+      ['vidu-videos', 'video.generate', '/text2video'],
+      ['veo-videos', 'video.generate', '/models/{model}:predictLongRunning'],
+    ]);
+    expect(templates[1].paramSpec.supportedModes).toEqual([
+      'text_to_video',
+      'first_frame',
+      'start_end',
+    ]);
+    expect(templates[2].paramSpec.supportedModes).toEqual([
+      'text_to_video',
+      'first_frame',
+      'start_end',
+      'video_ref',
+    ]);
+    await f.switchPolicy(true, 0);
+    const card = await (
+      await f.request('/custom', 'POST', { ...cardInput, authMode: 'token' })
+    ).json();
+    const modelsPath = `/custom/${card.id}/models`;
+    const standard = {
+      rawModelId: 'vendor/kling-standard',
+      usage: 'video',
+      driver: 'kling-videos',
+      operation: 'video.generate',
+      submitPath: '/videos/text2video',
+    };
+    for (const patch of [
+      { driver: undefined },
+      { operation: undefined },
+      { submitPath: undefined },
+      { driver: 'happyhorse-videos' },
+      { submitPath: '/arbitrary' },
+      { operation: 'video.edit' },
+    ])
+      await expectError(
+        await f.request(modelsPath, 'POST', { ...standard, ...patch }),
+        400,
+        'MODEL_USAGE_UNSUPPORTED',
+      );
+    for (const patch of [
+      { paramSpec: {} },
+      { queryPathTemplate: '/evil/{task_id}' },
+      { outputSpec: {} },
+      { rawModelId: 'vendor/../bad' },
+    ])
+      await expectError(
+        await f.request(modelsPath, 'POST', { ...standard, ...patch }),
+        400,
+        'BODY_INVALID',
+      );
+    let standardKey = '';
+    for (const [index, template] of templates.entries()) {
+      const response = await f.request(modelsPath, 'POST', {
+        rawModelId: `vendor/native-${index}`,
+        usage: 'video',
+        driver: template.driver,
+        operation: template.operation,
+        submitPath: template.submitPath,
+        isDefault: true,
+      });
+      expect(response.status).toBe(201);
+      const { model } = await response.json();
+      expect(model).toMatchObject({
+        submitPath: template.submitPath,
+        queryPathTemplate: template.queryPathTemplate,
+        paramSpec: template.paramSpec,
+        requestDefaults: {},
+        outputSpec: {},
+        isDefault: true,
+        capabilityMetadata: {
+          video: { modes: template.paramSpec.supportedModes, cancellation: { supported: false } },
+        },
+      });
+      const changed = await f.request(`${modelsPath}/${model.modelKey}`, 'PATCH', {
+        displayName: 'Renamed video',
+      });
+      expect(changed.status).toBe(200);
+      expect(await changed.json()).toMatchObject({
+        model: {
+          submitPath: template.submitPath,
+          paramSpec: template.paramSpec,
+          declarationVersion: 2,
+        },
+      });
+      if (index === 1) standardKey = model.modelKey;
+    }
+    const omni = await f.request(`${modelsPath}/${standardKey}`, 'PATCH', {
+      submitPath: '/videos/omni-video',
+    });
+    expect(omni.status).toBe(200);
+    expect(await omni.json()).toMatchObject({
+      model: {
+        driver: 'kling-videos',
+        submitPath: '/videos/omni-video',
+        paramSpec: templates[2].paramSpec,
+        declarationVersion: 3,
+      },
+    });
+    const image = await (
+      await f.request(modelsPath, 'POST', {
+        rawModelId: 'image-native',
+        usage: 'image',
+        driver: 'openai-images',
+        operation: 'image.generate',
+      })
+    ).json();
+    await expectError(
+      await f.request(`${modelsPath}/${image.model.modelKey}`, 'PATCH', {
+        submitPath: '/videos/text2video',
+      }),
+      400,
+      'BODY_INVALID',
+    );
+    await expectError(
+      await f.request(modelsPath, 'POST', {
+        rawModelId: 'image-other',
+        usage: 'image',
+        driver: 'openai-images',
+        operation: 'image.generate',
+        submitPath: '/images/generations',
+      }),
+      400,
+      'BODY_INVALID',
+    );
+  } finally {
+    await f.close();
+  }
+});

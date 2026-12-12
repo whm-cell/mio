@@ -9,7 +9,23 @@ export function isVideoProtocolModelId(modelId: unknown): modelId is string {
   return typeof modelId === 'string' && /^[A-Za-z0-9._:-]{1,256}$/.test(modelId);
 }
 
+export function isCustomVideoProtocolModelId(modelId: unknown): modelId is string {
+  return (
+    typeof modelId === 'string' &&
+    modelId.trim().length > 0 &&
+    !modelId.includes('..') &&
+    !/[\x00-\x1f\x7f-\x9f]/.test(modelId) &&
+    !modelId.startsWith('/') &&
+    !modelId.endsWith('/')
+  );
+}
+
 /** The audio boolean the local encoder supplies when the request omits it. */
-export function defaultVideoGenerateAudio(driver: VideoDriver, model: string): boolean | undefined {
+export function defaultVideoGenerateAudio(
+  driver: VideoDriver,
+  model: string,
+  providerKind: 'onelink' | 'custom' = 'onelink',
+): boolean | undefined {
+  if (providerKind === 'custom') return;
   return driver === 'kling-videos' && model !== KLING_TURBO_MODEL ? true : undefined;
 }

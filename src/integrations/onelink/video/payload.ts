@@ -65,14 +65,22 @@ function ark(
 }
 
 function kling(
+  route: VideoRouteConfig,
   model: string,
   input: VideoRequestParameters,
   refs: Record<string, string>,
+  providerKind: 'onelink' | 'custom',
 ): Submission {
-  const audioDefault = defaultVideoGenerateAudio('kling-videos', model);
+  const audioDefault = defaultVideoGenerateAudio('kling-videos', model, providerKind);
   const nativeAudio = input.generateAudio ?? audioDefault;
   const audio = nativeAudio ? 'native' : 'off';
-  if (model === KLING_OMNI_MODEL) {
+  const includeAudio =
+    providerKind === 'custom' ? input.generateAudio !== undefined : audioDefault !== undefined;
+  if (
+    providerKind === 'custom'
+      ? route.submitPath === '/videos/omni-video'
+      : model === KLING_OMNI_MODEL
+  ) {
     const contents: Record<string, unknown>[] = [{ type: 'prompt', text: input.prompt }];
     if (input.firstFrame)
       contents.push({ type: 'first_frame', url: reference(refs, input.firstFrame.assetId) });
@@ -90,7 +98,7 @@ function kling(
         });
     }
     return {
-      path: KLING_OMNI_SUBMIT_PATH,
+      path: providerKind === 'custom' ? route.submitPath : KLING_OMNI_SUBMIT_PATH,
       body: {
         model_name: model,
         contents,
@@ -98,13 +106,14 @@ function kling(
           ...(input.durationSeconds !== undefined ? { duration: input.durationSeconds } : {}),
           ...(input.ratio !== undefined ? { aspect_ratio: input.ratio } : {}),
           ...(input.resolution !== undefined ? { resolution: input.resolution.toLowerCase() } : {}),
-          audio,
+          ...(includeAudio ? { audio } : {}),
         },
       },
     };
   }
   const path =
-    '/kling/v1/videos/' + (input.mode === 'text_to_video' ? 'text2video' : 'image2video');
+    (providerKind === 'custom' ? '/videos/' : '/kling/v1/videos/') +
+    (input.mode === 'text_to_video' ? 'text2video' : 'image2video');
   return {
     path,
     body: {
@@ -116,7 +125,7 @@ function kling(
       ...(input.resolution !== undefined ? { resolution: input.resolution.toLowerCase() } : {}),
       ...(input.firstFrame ? { image: reference(refs, input.firstFrame.assetId) } : {}),
       ...(input.lastFrame ? { image_tail: reference(refs, input.lastFrame.assetId) } : {}),
-      ...(audioDefault === undefined
+      ...(!includeAudio
         ? {}
         : {
             sound: nativeAudio ? 'on' : 'off',
@@ -130,6 +139,7 @@ function vidu(
   model: string,
   input: VideoRequestParameters,
   refs: Record<string, string>,
+  providerKind: 'onelink' | 'custom',
 ): Submission {
   const kind =
     input.mode === 'text_to_video'
@@ -142,9 +152,9 @@ function vidu(
   const images = [input.firstFrame, input.lastFrame].flatMap((frame) =>
     frame ? [reference(refs, frame.assetId)] : [],
   );
-  const isQ2 = model === VIDU_Q2_MODEL;
+  const isQ2 = providerKind === 'onelink' && model === VIDU_Q2_MODEL;
   return {
-    path: '/vidu/ent/v2/' + kind,
+    path: (providerKind === 'custom' ? '/' : '/vidu/ent/v2/') + kind,
     body: {
       model,
       prompt: input.prompt,
@@ -175,6 +185,7 @@ function veo(
   model: string,
   input: VideoRequestParameters,
   refs: Record<string, string>,
+  providerKind: 'onelink' | 'custom',
 ): Submission {
   const referenceImages = input.subjects?.flatMap((subject) =>
     subject.images.map((image) => ({
@@ -183,7 +194,10 @@ function veo(
     })),
   );
   return {
-    path: '/v1beta/models/' + encodeURIComponent(model) + ':predictLongRunning',
+    path:
+      (providerKind === 'custom' ? '/models/' : '/v1beta/models/') +
+      encodeURIComponent(model) +
+      ':predictLongRunning',
     body: {
       instances: [
         {
@@ -257,11 +271,12 @@ export function videoSubmission(
   input: VideoRequestParameters,
   refs: Record<string, string>,
   materials: readonly CertifiedVideoMaterial[],
+  providerKind: 'onelink' | 'custom' = 'onelink',
 ): Submission {
   if (route.driver === 'volcengine-ark-videos')
     return { path: route.submitPath, body: ark(model, input, refs, materials) };
-  if (route.driver === 'kling-videos') return kling(model, input, refs);
-  if (route.driver === 'vidu-videos') return vidu(model, input, refs);
-  if (route.driver === 'veo-videos') return veo(model, input, refs);
+  if (route.driver === 'kling-videos') return kling(route, model, input, refs, providerKind);
+  if (route.driver === 'vidu-videos') return vidu(model, input, refs, providerKind);
+  if (route.driver === 'veo-videos') return veo(model, input, refs, providerKind);
   return happyhorse(model, input, refs);
 }

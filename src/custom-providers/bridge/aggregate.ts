@@ -1,7 +1,8 @@
 import type { ImageRouteConfig } from '../../generations/image/contracts.ts';
 import { catalogView } from '../../providers/catalog.ts';
 import { categories } from '../../providers/contracts.ts';
-import type { Category, ModelDefaultView } from '../../providers/contracts.ts';
+import type { Category, ModelDefaultView, VideoRouteConfig } from '../../providers/contracts.ts';
+import { videoCapabilityModes } from '../../providers/onelink/video-route.ts';
 import { deriveImageParameterView } from '../../providers/onelink/router.ts';
 import type { ProviderCatalogState } from '../../providers/state.ts';
 import type {
@@ -14,6 +15,7 @@ import type { CustomProviderStore } from '../storage/index.ts';
 import { chooseProviderDefault, customMusicSelectable } from './defaults.ts';
 import type { CustomModelGroup } from './defaults.ts';
 import { catalogCustomImageRoutes } from './image.ts';
+import { catalogCustomVideoRoutes } from './video.ts';
 
 export async function readCustomModelGroups(
   store: CustomProviderStore,
@@ -36,6 +38,7 @@ export async function readCustomModelGroups(
       provider,
       models,
       imageRoutes: catalogCustomImageRoutes(provider, models, allowImageLoopback),
+      videoRoutes: catalogCustomVideoRoutes(provider, models, allowImageLoopback),
     };
   });
 }
@@ -57,6 +60,7 @@ function customItem(
   model: CustomProviderModel,
   chatRunnable: boolean,
   imageRoute: ImageRouteConfig | undefined,
+  videoRoute: VideoRouteConfig | undefined,
   defaults: readonly ModelDefaultView[],
 ) {
   const unavailableReason = chatRunnable ? null : 'ADAPTER_PENDING';
@@ -98,12 +102,12 @@ function customItem(
       unavailableReason: imageRoute ? null : 'ADAPTER_PENDING',
     },
     video: {
-      adaptation: null,
-      modes: [],
+      adaptation: videoRoute ? adaptation : null,
+      modes: videoRoute ? videoCapabilityModes(videoRoute, true) : [],
       cancellation: { supported: false },
-      enabled: false,
-      runnable: false,
-      unavailableReason: 'ADAPTER_PENDING',
+      enabled: videoRoute !== undefined,
+      runnable: videoRoute !== undefined,
+      unavailableReason: videoRoute ? null : 'ADAPTER_PENDING',
     },
     ...(chatRunnable && { reasoning: metadata.reasoning ?? { supported: false } }),
     ...(model.usage === 'music' && {
@@ -159,15 +163,16 @@ export function aggregateCatalog(
       providerKind: 'onelink' as const,
       providerName: 'OneLinkAI',
     }));
-  const custom = groups.flatMap(({ provider, models, imageRoutes }) =>
+  const custom = groups.flatMap(({ provider, models, imageRoutes, videoRoutes }) =>
     models
       .filter((model) => category === undefined || model.usage === category)
       .flatMap((model) => {
         const chatRunnable = isCustomModelRunnable(provider, model);
         const imageRoute =
           model.operation === 'image.generate' ? imageRoutes?.get(model.modelKey) : undefined;
-        return chatRunnable || imageRoute || customMusicSelectable(provider, model)
-          ? [customItem(provider, model, chatRunnable, imageRoute, defaults)]
+        const videoRoute = videoRoutes?.get(model.modelKey);
+        return chatRunnable || imageRoute || videoRoute || customMusicSelectable(provider, model)
+          ? [customItem(provider, model, chatRunnable, imageRoute, videoRoute, defaults)]
           : [];
       }),
   );

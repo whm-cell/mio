@@ -25,8 +25,9 @@ const KLING_TASK_FIELDS = [
 export function submissionTask(
   driver: VideoDriver,
   data: Record<string, unknown>,
+  providerKind: 'onelink' | 'custom' = 'onelink',
 ): string | undefined {
-  if (driver === 'veo-videos') return operationPath(data.name);
+  if (driver === 'veo-videos') return operationPath(data.name, providerKind);
   const inner = object(data.data);
   const output = object(data.output);
   const id =
@@ -129,8 +130,12 @@ function happyhorse(data: Record<string, unknown>, expectedId: string): VideoQue
   return returned([task.video_url]);
 }
 
-function veo(data: Record<string, unknown>): VideoQueryResult {
-  if (data.done === false || (data.done === undefined && operationPath(data.name)))
+function veo(
+  data: Record<string, unknown>,
+  origin: string,
+  providerKind: 'onelink' | 'custom',
+): VideoQueryResult {
+  if (data.done === false || (data.done === undefined && operationPath(data.name, providerKind)))
     return { state: 'processing' };
   if (data.done !== true) return invalid;
   if (data.error !== undefined) return failed;
@@ -149,7 +154,7 @@ function veo(data: Record<string, unknown>): VideoQueryResult {
   if (
     urls.some((url) => {
       try {
-        return new URL(String(url)).origin === ONELINK_ORIGIN;
+        return new URL(String(url)).origin === origin;
       } catch {
         return false;
       }
@@ -163,10 +168,12 @@ export function videoQueryResult(
   driver: VideoDriver,
   data: Record<string, unknown>,
   expectedId: string,
+  origin: string = ONELINK_ORIGIN,
+  providerKind: 'onelink' | 'custom' = 'onelink',
 ): VideoQueryResult {
   if (driver === 'volcengine-ark-videos') return ark(data, expectedId);
   if (driver === 'kling-videos') return kling(data, expectedId);
   if (driver === 'vidu-videos') return vidu(data, expectedId);
-  if (driver === 'veo-videos') return veo(data);
+  if (driver === 'veo-videos') return veo(data, origin, providerKind);
   return happyhorse(data, expectedId);
 }

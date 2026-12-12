@@ -1,3 +1,5 @@
+import { isCustomVideoProtocolModelId } from '../../../generations/video/driver-capabilities.ts';
+
 export const ONELINK_ORIGIN = 'https://api.onelinkai.cloud';
 const MAX_VIDEO_RESPONSE_BYTES = 1024 * 1024;
 export const TASK_ID = /^(?!\.{1,2}$)(?!.*\.\.)[A-Za-z0-9._:-]{1,256}$/;
@@ -42,22 +44,6 @@ export async function readJson(response: Response): Promise<Record<string, unkno
   }
 }
 
-export function endpoint(path: string): URL {
-  const url = new URL(path, ONELINK_ORIGIN);
-  if (
-    url.origin !== ONELINK_ORIGIN ||
-    url.username ||
-    url.password ||
-    url.search ||
-    url.hash ||
-    !path.startsWith('/') ||
-    path.includes('..') ||
-    path.includes('//')
-  )
-    throw new Error('VIDEO_ROUTE_INVALID');
-  return url;
-}
-
 export function parseVideoMediaUrl(value: unknown): URL | undefined {
   if (typeof value !== 'string' || value.length > 8192) return;
   try {
@@ -70,9 +56,29 @@ export function parseVideoMediaUrl(value: unknown): URL | undefined {
 }
 
 /** A Veo operation remains a scoped path; arbitrary URLs never become authenticated requests. */
-export function operationPath(name: unknown): string | undefined {
+export function operationPath(
+  name: unknown,
+  providerKind: 'onelink' | 'custom' = 'onelink',
+): string | undefined {
   if (typeof name !== 'string' || name.length > 768) return;
   const value = name.replace(/^\//, '').replace(/^v1beta\//, '');
+  if (providerKind === 'custom') {
+    const match = /^(?:models\/(.+)\/)?operations\/([^/]+)$/.exec(value);
+    if (!match) return;
+    const [, encodedModel, operation] = match;
+    if (!operation || !TASK_ID.test(operation)) return;
+    if (encodedModel !== undefined) {
+      let model: string;
+      try {
+        model = decodeURIComponent(encodedModel);
+      } catch {
+        return;
+      }
+      if (!isCustomVideoProtocolModelId(model) || model.includes('//') || /[\\?#]/.test(model))
+        return;
+    }
+    return '/' + value;
+  }
   if (
     !/^(?:operations\/[A-Za-z0-9._:-]+|models\/[A-Za-z0-9._:-]+\/operations\/[A-Za-z0-9._:-]+)$/.test(
       value,

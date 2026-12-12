@@ -110,6 +110,8 @@ function requireCertifiedSlotCapacity(
   slots: readonly CertifiedVideoSlot[],
 ): void {
   if (!slots.length) return;
+  if (snapshot.endpoint)
+    throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_MATERIAL_MODE_UNSUPPORTED');
   const { route, modelId } = snapshot;
   const { certifiedImages, certifiedVideos } = videoBusinessCapabilities(
     route,
@@ -367,7 +369,11 @@ export function createVideoGenerationService(
     const effective = { ...request.parameters };
     if (effective.watermark === undefined && snapshot.route.paramSpec.parameters?.watermark)
       effective.watermark = snapshot.defaultVideoWatermark;
-    const audioDefault = defaultVideoGenerateAudio(snapshot.route.driver, snapshot.modelId);
+    const audioDefault = defaultVideoGenerateAudio(
+      snapshot.route.driver,
+      snapshot.modelId,
+      snapshot.providerKind ?? 'onelink',
+    );
     if (effective.generateAudio === undefined && audioDefault !== undefined)
       effective.generateAudio = audioDefault;
     const command: VideoJobCommand = {
@@ -384,6 +390,8 @@ export function createVideoGenerationService(
       (
         [
           'providerConfigId',
+          'providerKind',
+          'endpoint',
           'providerRevision',
           'credentialVersion',
           'catalogVersion',
@@ -402,6 +410,7 @@ export function createVideoGenerationService(
     admitted.driver = admitted.profile;
     delete admitted.profile;
     const executionSnapshot = {
+      ...(snapshot.providerKind ? { providerKind: snapshot.providerKind } : {}),
       providerConfigId: snapshot.providerConfigId,
       credentialVersion: snapshot.credentialVersion,
       credential: snapshot.credential,

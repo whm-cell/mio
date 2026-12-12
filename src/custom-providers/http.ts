@@ -7,6 +7,7 @@ import { ProviderError } from '../providers/contracts.ts';
 import type { Category, ProviderPrincipal } from '../providers/contracts.ts';
 import { testCustomProvider } from './storage/discovery.ts';
 import { customImageTemplates } from './templates/image.ts';
+import { customVideoTemplates } from './templates/video.ts';
 import type { CustomProviderStore } from './storage/index.ts';
 import {
   parseModelCategory,
@@ -23,6 +24,7 @@ const methods = {
   providers: ['GET'],
   catalog: ['GET'],
   imageTemplates: ['GET'],
+  videoTemplates: ['GET'],
   cards: ['GET', 'POST'],
   card: ['PATCH', 'DELETE'],
   credential: ['PUT'],
@@ -32,7 +34,7 @@ const methods = {
 } as const;
 
 type Route =
-  | { kind: 'providers' | 'catalog' | 'cards' | 'imageTemplates' }
+  | { kind: 'providers' | 'catalog' | 'cards' | 'imageTemplates' | 'videoTemplates' }
   | { kind: 'card' | 'credential' | 'test' | 'models'; id: string }
   | { kind: 'model'; id: string; modelKey: string };
 
@@ -48,6 +50,7 @@ function matchedRoute(path: string): Route | undefined {
   if (path === `${base}/models`) return { kind: 'catalog' };
   if (path === custom) return { kind: 'cards' };
   if (path === `${custom}/image-templates`) return { kind: 'imageTemplates' };
+  if (path === `${custom}/video-templates`) return { kind: 'videoTemplates' };
   const match = path.match(
     /^\/api\/v1\/providers\/custom\/([^/]+)(?:\/(credential|models|test)(?:\/([^/]+))?)?$/,
   );
@@ -93,6 +96,8 @@ async function dispatch(
       return options.models(actor, category);
     case 'imageTemplates':
       return { templates: customImageTemplates };
+    case 'videoTemplates':
+      return { templates: customVideoTemplates };
     case 'cards':
       return method === 'GET'
         ? { providers: await store.listProviders(owner) }

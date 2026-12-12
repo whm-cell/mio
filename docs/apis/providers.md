@@ -288,3 +288,31 @@ chat `adaptation.metadata.inputModalities` 是部署声明的输入类型，缺�
 错误：400 MODEL_USAGE_REQUIRED，404 PROVIDER_NOT_CONFIGURED，409 PROVIDER_DISABLED、PROVIDER_AUTH_REJECTED、MODEL_NOT_FOUND、MODEL_HIDDEN、LEGACY_MODEL_REF_INVALID、ADAPTER_PENDING、MODEL_ROUTE_DISABLED、MODEL_USAGE_UNSUPPORTED、MODEL_DISABLED 或 PROVIDER_REVISION_CONFLICT。语音路径仍保留发现资格错误。
 
 副作用：配置行锁内核对 owner 和 revision，在同一 OneLink 事务修改本人展示信息及用途偏好，组合请求失败不保存任何部分。设为个人默认成功后，桥接服务同步该用途的全站活动指向。纯偏好写入不建个人模型行；展示覆盖按配置和 raw ID 写入。平台模型、路由及验证由各自权威入口维护。部署适配入口见业务规范，无对应普通用户 HTTP 管理入口。
+
+## GET /api/v1/providers/custom/video-templates
+
+身份：登录用户。
+
+输入：无查询参数。
+
+成功：200 `{templates}`。
+
+错误：401 `UNAUTHORIZED`、405 `METHOD_NOT_ALLOWED`、400 `QUERY_INVALID`。
+
+副作用：只读服务器协议模板。
+
+登录用户读取五个只读视频协议模板，响应 200 `{templates}`。不接受查询参数；鉴权、方法和 OPTIONS 与图片模板接口一致。每项包含 `name`、`driver`、`operation`、`vendor`、`submitPath`、`editPath:null`、`queryPathTemplate`、`paramSpec`、`requestDefaults` 和 `outputSpec`。模板属于协议声明，真实型号兼容性与生成结果仍需分别验证。
+
+| 模板              | driver                  | submitPath                           |
+| ----------------- | ----------------------- | ------------------------------------ |
+| 火山方舟 Videos   | `volcengine-ark-videos` | `/contents/generations/tasks`        |
+| Kling Videos      | `kling-videos`          | `/videos/text2video`                 |
+| Kling Omni Videos | `kling-videos`          | `/videos/omni-video`                 |
+| Vidu Videos       | `vidu-videos`           | `/text2video`                        |
+| Veo Videos        | `veo-videos`            | `/models/{model}:predictLongRunning` |
+
+新增自定义视频模型在原模型 POST 请求中传入 `rawModelId`、`usage:video`、`driver`、`operation:video.generate` 和所选模板 `submitPath`。三元组精确匹配，不接受任意路径、`paramSpec`、查询路径、默认参数或输出规格注入。未知模板返回 400 `MODEL_USAGE_UNSUPPORTED`，未知字段返回 400 `BODY_INVALID`。视频模型 ID 可含厂商前缀 `/`，但禁止空值、`..`、控制字符和首尾斜杠。
+
+模型 PATCH 仅修改展示、启用或默认等普通属性时保留已有模板；选择键变化时，与既有或本次传入的其余值组合重新匹配。Kling 可仅修改 `submitPath` 在标准与 Omni 间切换。图片模型 POST/PATCH 仍拒绝 `submitPath`。有效视频模板可设个人视频默认，未绑定的旧占位模型不可运行或设为视频默认。
+
+认证方式沿卡片既有 `authMode`，支持 `bearer`、`token` 和 `x-api-key`。视频新受理及实际 POST 前执行总开关、回环策略检查，保留 403 `CUSTOM_PROVIDER_DISABLED` 或 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。已派发的查询与过期结果刷新按冻结卡片 ID 读取当前凭据，并要求 Base URL/authMode 与冻结 endpoint 一致；总开关关闭不终止在途任务。自定义视频不接受 `materials` 认证素材；详细路径、结果下载与凭据边界见[服务商规范](../providers.md#自定义服务商)。

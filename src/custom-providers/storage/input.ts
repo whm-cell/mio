@@ -147,6 +147,10 @@ function modelPatch(body: Body): CustomModelPatch {
   if ('displayName' in body) patch.displayName = displayName(body.displayName);
   if ('operation' in body) patch.operation = token(body.operation);
   if ('driver' in body) patch.driver = token(body.driver);
+  if ('submitPath' in body) {
+    if (typeof body.submitPath !== 'string') invalidBody();
+    patch.submitPath = body.submitPath;
+  }
   if ('vision' in body) patch.vision = boolean(body.vision);
   if ('contextWindow' in body) patch.contextWindow = integer(body.contextWindow, 1);
   if ('maxOutputTokens' in body) patch.maxOutputTokens = integer(body.maxOutputTokens, 1);
@@ -156,17 +160,23 @@ function modelPatch(body: Body): CustomModelPatch {
 }
 
 export function parseModelCreate(body: Body): CreateCustomModel {
-  requireKeys(body, [...modelFields, 'rawModelId', 'usage']);
+  const usage = member(body.usage, categories);
+  requireKeys(body, [
+    ...modelFields,
+    'rawModelId',
+    'usage',
+    ...(usage === 'video' ? ['submitPath'] : []),
+  ]);
   if (!isRawModelId(body.rawModelId)) invalidBody();
   return {
     ...modelPatch(body),
     rawModelId: body.rawModelId,
-    usage: member(body.usage, categories),
+    usage,
   };
 }
 
 export function parseModelPatch(body: Body): CustomModelPatch {
-  requireKeys(body, modelFields);
+  requireKeys(body, [...modelFields, 'submitPath']);
   const patch = modelPatch(body);
   if (!Object.keys(patch).length) invalidBody();
   return patch;

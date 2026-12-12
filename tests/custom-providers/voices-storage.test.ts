@@ -159,7 +159,11 @@ it('isolates owner/card reads and mutations and pages equal microsecond timestam
   );
   const all = await store.voices.list('owner', filters, [first.id, second.id]);
   expect(all.total).toBe(4);
-  expect(await store.voices.list('owner', filters, [])).toEqual({ items: [], total: 0 });
+  expect(await store.voices.list('owner', filters, [])).toEqual({
+    items: [],
+    total: 0,
+    catalogTotal: 0,
+  });
   expect((await store.voices.list('owner', filters, [foreign.id])).items).toEqual([]);
   const selected = await store.voices.list('owner', { ...filters, limit: 2 }, [first.id]);
   expect(selected.total).toBe(3);

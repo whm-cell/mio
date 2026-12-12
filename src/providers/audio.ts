@@ -168,7 +168,7 @@ export function createProviderAudioService(
     },
     async recordAudioVerification(ownerId: string, snapshot: AudioAdmission, evidence: string) {
       assertOpen();
-      if (!snapshot.modelKey || !snapshot.profile) return;
+      if (!snapshot.modelKey || !snapshot.profile || snapshot.catalogVersion === null) return;
       await store.recordVerification(
         ownerId,
         {

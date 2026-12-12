@@ -4,15 +4,19 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { readJsonBody, RequestBodyError } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
 import { ProviderError } from '../providers/contracts.ts';
+import { VoiceError } from '../audio/voices/contracts.ts';
 import type { Category, ProviderPrincipal } from '../providers/contracts.ts';
 import { testCustomProvider } from './storage/discovery.ts';
 import { customImageTemplates } from './templates/image.ts';
 import { customVideoTemplates } from './templates/video.ts';
+import { customVoiceTemplates } from './templates/voice.ts';
+import { customVoiceView, readCustomAudioSelection } from './bridge/audio.ts';
 import type { CustomProviderStore } from './storage/index.ts';
 import {
   parseModelCategory,
   parseModelCreate,
   parseModelPatch,
+  parseCustomVoiceCreate,
   parseProviderCreate,
   parseProviderCredential,
   parseProviderPatch,
@@ -25,6 +29,8 @@ const methods = {
   catalog: ['GET'],
   imageTemplates: ['GET'],
   videoTemplates: ['GET'],
+  voiceTemplates: ['GET'],
+  voices: ['POST'],
   cards: ['GET', 'POST'],
   card: ['PATCH', 'DELETE'],
   credential: ['PUT'],
@@ -34,7 +40,16 @@ const methods = {
 } as const;
 
 type Route =
-  | { kind: 'providers' | 'catalog' | 'cards' | 'imageTemplates' | 'videoTemplates' }
+  | {
+      kind:
+        | 'providers'
+        | 'catalog'
+        | 'cards'
+        | 'imageTemplates'
+        | 'videoTemplates'
+        | 'voiceTemplates'
+        | 'voices';
+    }
   | { kind: 'card' | 'credential' | 'test' | 'models'; id: string }
   | { kind: 'model'; id: string; modelKey: string };
 
@@ -51,6 +66,8 @@ function matchedRoute(path: string): Route | undefined {
   if (path === custom) return { kind: 'cards' };
   if (path === `${custom}/image-templates`) return { kind: 'imageTemplates' };
   if (path === `${custom}/video-templates`) return { kind: 'videoTemplates' };
+  if (path === `${custom}/voice-templates`) return { kind: 'voiceTemplates' };
+  if (path === `${custom}/voices`) return { kind: 'voices' };
   const match = path.match(
     /^\/api\/v1\/providers\/custom\/([^/]+)(?:\/(credential|models|test)(?:\/([^/]+))?)?$/,
   );
@@ -98,6 +115,18 @@ async function dispatch(
       return { templates: customImageTemplates };
     case 'videoTemplates':
       return { templates: customVideoTemplates };
+    case 'voiceTemplates':
+      return { templates: customVoiceTemplates };
+    case 'voices': {
+      const input = parseCustomVoiceCreate(body);
+      const { account } = await readCustomAudioSelection(store, owner, input.modelRef);
+      const id = await store.voices.upsertManual(owner, account.providerConfigId, input);
+      return customVoiceView(
+        await store.voices.owned(owner, id, account.providerConfigId),
+        true,
+        true,
+      );
+    }
     case 'cards':
       return method === 'GET'
         ? { providers: await store.listProviders(owner) }
@@ -193,7 +222,11 @@ export function createCustomProviderHandler(
         .writeHead(status, { 'content-type': 'application/json' })
         .end(JSON.stringify(result));
     } catch (error) {
-      if (error instanceof ProviderError || error instanceof RequestBodyError)
+      if (
+        error instanceof ProviderError ||
+        error instanceof VoiceError ||
+        error instanceof RequestBodyError
+      )
         return fail(error.status, error.code);
       if (
         error instanceof Error &&

@@ -1,4 +1,7 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { isUuidV4 } from '@mio/foundation/identifiers';
+import type { AudioAdmission, AudioOperation } from '../../audio/contracts.ts';
+import { VoiceError } from '../../audio/voices/contracts.ts';
 import type { ImageProviderKind } from '../../generations/image/contracts.ts';
 import { catalogView, imageModelListItem, legacyReference } from '../../providers/catalog.ts';
 import { ProviderError, supportsChatReasoning } from '../../providers/contracts.ts';
@@ -20,6 +23,14 @@ import type { CustomProviderStore } from '../storage/index.ts';
 import { requireCustomProviderTarget } from '../storage/input.ts';
 import { aggregateCatalog, readCustomCatalog, readCustomModelGroups } from './aggregate.ts';
 import { chooseProviderDefault } from './defaults.ts';
+import type { CustomModelGroup } from './defaults.ts';
+import {
+  customAudioModelItem,
+  customAudioVoiceRow,
+  readCustomAudioSelection,
+  snapshotCustomAudio,
+} from './audio.ts';
+import { createCustomVoiceFacade } from './voices.ts';
 import { snapshotCustomImage } from './image.ts';
 import { createSceneRoutes, projectSceneSources } from './scenes.ts';
 import { createCustomTextRoutes } from './text.ts';
@@ -37,6 +48,19 @@ export function createProviderBridge(
 ) {
   const text = createCustomTextRoutes(custom);
   const scenes = createSceneRoutes(onelink, oneLinkStore, custom, whitelist, videoRuntime);
+  const voices = createCustomVoiceFacade(onelink, custom);
+  async function audioGroups(owner: string) {
+    const policy = await custom.policy();
+    return policy.enabled ? readCustomModelGroups(custom, owner, policy.allowLoopback) : [];
+  }
+  function audioItems(groups: readonly CustomModelGroup[]) {
+    return groups.flatMap((group) =>
+      group.models.flatMap((model) => {
+        const template = group.voiceRoutes?.get(model.modelKey);
+        return template ? [customAudioModelItem(model, template)] : [];
+      }),
+    );
+  }
   const selectChatRoute: ProviderService['selectChatRoute'] = async (
     actor,
     modelRef,
@@ -85,6 +109,119 @@ export function createProviderBridge(
     return onelink.resolveImageTaskCredential(ownerId, providerConfigId);
   }
   return {
+    voices,
+    async listVoiceModels(actor: Pick<ProviderPrincipal, 'userId'>) {
+      const [local, groups] = await Promise.all([
+        onelink.listVoiceModels(actor),
+        audioGroups(actor.userId),
+      ]);
+      return [
+        ...local,
+        ...groups.flatMap((group) =>
+          group.models.flatMap((model) => {
+            const template = group.voiceRoutes?.get(model.modelKey);
+            if (!template) return [];
+            return [
+              {
+                modelRef: model.modelRef,
+                modelId: model.rawModelId,
+                name: model.displayName,
+                voice: {
+                  enabled: true,
+                  runnable: true,
+                  unavailableReason: null,
+                  generationAvailable: true,
+                  adaptation: {
+                    operation: template.operation,
+                    profile: template.driver,
+                    vendor: 'custom',
+                    implementation: 'implemented' as const,
+                    declarationVersion: model.declarationVersion,
+                    source: 'custom',
+                    sourceKind: 'protocol-reference',
+                    sourceVersion: String(model.declarationVersion),
+                    metadata: {},
+                    verification: {
+                      status: 'unverified' as const,
+                      at: null,
+                      evidence: null,
+                      testedTuple: null,
+                    },
+                  },
+                },
+              },
+            ];
+          }),
+        ),
+      ];
+    },
+    async listAudioModels(actor: Pick<ProviderPrincipal, 'userId'>, operation: AudioOperation) {
+      const local = await onelink.listAudioModels(actor, operation);
+      return operation === 'clone'
+        ? local
+        : [...local, ...audioItems(await audioGroups(actor.userId))];
+    },
+    async ttsModelCatalog(actor: Pick<ProviderPrincipal, 'userId'>) {
+      const [local, state, policy] = await Promise.all([
+        onelink.ttsModelCatalog(actor),
+        oneLinkStore.catalogState(actor.userId),
+        custom.policy(),
+      ]);
+      if (!policy.enabled) return local;
+      const { groups, activeDefaults } = await readCustomCatalog(
+        custom,
+        actor.userId,
+        policy.allowLoopback,
+      );
+      const items = [...local.items, ...audioItems(groups)];
+      const selected = chooseProviderDefault(
+        { ...state, catalogWhitelist: whitelist },
+        groups,
+        activeDefaults,
+        'voice',
+        videoRuntime,
+      );
+      return {
+        items,
+        defaultModelRef:
+          selected.effective && items.some((item) => item.modelRef === selected.modelRef)
+            ? selected.modelRef
+            : null,
+      };
+    },
+    snapshotAudio: (
+      actor: Pick<ProviderPrincipal, 'userId'>,
+      modelRef: string,
+      operation: AudioOperation,
+    ) =>
+      modelRef.startsWith(CUSTOM_MODEL_PREFIX)
+        ? snapshotCustomAudio(custom, actor.userId, modelRef, operation)
+        : onelink.snapshotAudio(actor, modelRef, operation),
+    async resolveAudioVoice(owner: string, voiceRef: string, admission: AudioAdmission) {
+      if (admission.providerKind !== 'custom')
+        return onelink.resolveAudioVoice(owner, voiceRef, admission);
+      if (admission.operation !== 'tts' || !isUuidV4(voiceRef))
+        throw new VoiceError(HTTP_STATUS.NOT_FOUND, 'VOICE_NOT_FOUND');
+      const row = await custom.voices.owned(owner, voiceRef, admission.providerConfigId);
+      if (!row.present) throw new VoiceError(HTTP_STATUS.NOT_FOUND, 'VOICE_NOT_FOUND');
+      const selected = await readCustomAudioSelection(custom, owner, admission.modelRef);
+      if (selected.account.providerConfigId !== admission.providerConfigId)
+        throw new VoiceError(HTTP_STATUS.NOT_FOUND, 'VOICE_NOT_FOUND');
+      return customAudioVoiceRow(row, true);
+    },
+    openAudioSnapshot(owner: string, snapshot: AudioAdmission) {
+      return snapshot.providerKind === 'custom'
+        ? custom.openAccountSnapshot(owner, snapshot)
+        : onelink.openAudioSnapshot(owner, snapshot);
+    },
+    async recordAudioVerification(owner: string, snapshot: AudioAdmission, evidence: string) {
+      if (snapshot.providerKind !== 'custom')
+        await onelink.recordAudioVerification(owner, snapshot, evidence);
+    },
+    async close() {
+      await voices.close();
+      await onelink.close();
+    },
     get: onelink.get,
     save: onelink.save,
     settings: onelink.settings,

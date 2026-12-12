@@ -47,7 +47,7 @@ export interface AudioAdmission extends AccountCredentialSnapshot {
   /** Older persisted admissions have the same canonical modelRef without these fields. */
   modelKey?: string;
   profile?: 'minimax-tts' | 'minimax-clone';
-  catalogVersion: number;
+  catalogVersion: number | null;
   adaptationVersion: number;
   operation: AudioOperation;
   submitPath: string;

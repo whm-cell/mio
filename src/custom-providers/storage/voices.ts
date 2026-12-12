@@ -35,17 +35,23 @@ type VoiceMutation = <T>(
 export function createCustomVoiceStore(query: VoiceQuery, mutate: VoiceMutation) {
   return {
     async list(owner: string, filters: VoiceFilters, providerIds: readonly string[]) {
-      if (!providerIds.length) return { items: [], total: 0 };
+      if (!providerIds.length) return { items: [], total: 0, catalogTotal: 0 };
       const { search, source, favorite, before, limit } = filters;
       const escaped = search.replace(/[\\%_]/g, '\\$&');
-      const { rows } = await query<{ items: CustomVoiceRow[]; total: number }>(
-        `WITH matching AS MATERIALIZED (
+      const { rows } = await query<{
+        items: CustomVoiceRow[];
+        total: number;
+        catalogTotal: number;
+      }>(
+        `WITH catalog AS MATERIALIZED (
           SELECT ${columns} FROM mio_custom_provider_voices v
           WHERE v.owner_id=$1 AND v.provider_id=ANY($2::uuid[]) AND v.present
-            AND ($3::text='' OR v.name ILIKE '%'||$3||'%' OR v.upstream_id ILIKE '%'||$3||'%'
+        ), matching AS (
+          SELECT * FROM catalog v WHERE ($3::text='' OR v.name ILIKE '%'||$3||'%' OR v.upstream_id ILIKE '%'||$3||'%'
               OR EXISTS(SELECT 1 FROM jsonb_array_elements_text(v.descriptions) d WHERE d ILIKE '%'||$3||'%'))
             AND ($4::text IS NULL OR v.source=$4) AND ($5::boolean IS NULL OR v.favorite=$5)
-        ) SELECT (SELECT count(*)::integer FROM matching) AS total,
+        ) SELECT (SELECT count(*)::integer FROM catalog) AS "catalogTotal",
+          (SELECT count(*)::integer FROM matching) AS total,
           COALESCE((SELECT jsonb_agg(item ORDER BY item.created_at DESC,item.id DESC)
             FROM (SELECT * FROM matching
               WHERE $6::timestamptz IS NULL OR (created_at::timestamptz,id)<($6::timestamptz,$7::uuid)

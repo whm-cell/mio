@@ -2,6 +2,7 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { parseCustomProviderBaseUrl } from '../../integrations/outbound/http.ts';
 import { categories, ProviderError } from '../../providers/contracts.ts';
 import type { Category } from '../../providers/contracts.ts';
+import { isValidModelRef } from '../../providers/model-ref.ts';
 import { customChatProtocols, customProviderAuthModes } from './contracts.ts';
 import type {
   CreateCustomModel,
@@ -188,4 +189,15 @@ export function parseModelCategory(params: URLSearchParams): Category | undefine
   if (params.size && (params.size !== 1 || parsed === undefined))
     throw new ProviderError(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
   return parsed;
+}
+
+export function parseCustomVoiceCreate(body: Body) {
+  requireKeys(body, ['modelRef', 'upstreamId', 'name']);
+  if (
+    typeof body.modelRef !== 'string' ||
+    !isValidModelRef(body.modelRef) ||
+    !isRawModelId(body.upstreamId)
+  )
+    invalidBody();
+  return { modelRef: body.modelRef, upstreamId: body.upstreamId, name: displayName(body.name) };
 }

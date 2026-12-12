@@ -5,7 +5,7 @@ import { VoiceError, VOICE_SOURCES } from './contracts.ts';
 import type { VoiceFilters, VoiceRow } from './contracts.ts';
 import type { VoiceStore } from './store.ts';
 
-function view(row: VoiceRow, generationEnabled: boolean) {
+export function voiceView(row: VoiceRow, generationEnabled: boolean) {
   return {
     voiceRef: row.id,
     source: row.source,
@@ -34,7 +34,7 @@ function view(row: VoiceRow, generationEnabled: boolean) {
     createdAt: row.created_at,
   };
 }
-function filters(input: URLSearchParams): VoiceFilters {
+export function parseVoiceFilters(input: URLSearchParams): VoiceFilters {
   const keys = ['search', 'source', 'favorite', 'limit', 'cursor'];
   if ([...input.keys()].some((key) => !keys.includes(key) || input.getAll(key).length > 1))
     throw new VoiceError(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
@@ -83,6 +83,10 @@ function filters(input: URLSearchParams): VoiceFilters {
   };
 }
 
+export function voiceCursor(time: string, id: string) {
+  return Buffer.from(JSON.stringify([time, id])).toString('base64url');
+}
+
 /** Local reads and explicit refresh share the provider's identity and lifetime. */
 export function createVoiceService(
   store: VoiceStore,
@@ -104,22 +108,22 @@ export function createVoiceService(
   };
   const get = async (owner: string, id: string, generationEnabled: boolean) => {
     if (!isUuidV4(id)) throw new VoiceError(HTTP_STATUS.NOT_FOUND, 'VOICE_NOT_FOUND');
-    return view(await store.owned(owner, id), generationEnabled);
+    return voiceView(await store.owned(owner, id), generationEnabled);
   };
   return {
-    list(owner: string, input: URLSearchParams, generationEnabled = true) {
+    list(owner: string, input: URLSearchParams | VoiceFilters, generationEnabled = true) {
       return admit(async () => {
-        const selected = filters(input);
+        const selected = input instanceof URLSearchParams ? parseVoiceFilters(input) : input;
         const result = await store.list(owner, selected);
         const rows = result.items.slice(0, selected.limit);
         const last = rows.at(-1);
         return {
           catalog: result.catalog,
           total: result.total,
-          items: rows.map((row) => view(row, generationEnabled)),
+          items: rows.map((row) => voiceView(row, generationEnabled)),
           nextCursor:
             result.items.length > selected.limit && last
-              ? Buffer.from(JSON.stringify([last.cursor_time, last.id])).toString('base64url')
+              ? voiceCursor(last.cursor_time, last.id)
               : null,
         };
       });

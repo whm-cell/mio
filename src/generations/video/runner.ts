@@ -90,6 +90,11 @@ export function createVideoRunner(
 ) {
   const receive = (receipt: VideoSubmissionReceipt, canReplay: boolean) =>
     store.receive(receipt, canReplay);
+  const outboundFor = (endpoint: CustomProviderEndpoint | undefined) =>
+    transports.transport ??
+    (endpoint
+      ? createCustomProviderFetch({ allowLoopback: endpoint.allowLoopback, timeoutMs: 180_000 })
+      : fetch);
   const queryKey = async (row: VideoExecution) => {
     const endpoint = row.admitted.endpoint;
     const credential = await provider()
@@ -167,11 +172,7 @@ export function createVideoRunner(
     const bounded = AbortSignal.any([stop, AbortSignal.timeout(60_000)]);
     const { route, modelId } = row.route_snapshot;
     const endpoint = row.admitted.endpoint;
-    const outbound =
-      transports.transport ??
-      (endpoint
-        ? createCustomProviderFetch({ allowLoopback: endpoint.allowLoopback, timeoutMs: 180_000 })
-        : fetch);
+    const outbound = outboundFor(endpoint);
     let sent = false;
     let dispatchExpired = false;
     try {
@@ -346,11 +347,7 @@ export function createVideoRunner(
     const bounded = AbortSignal.any([stop, AbortSignal.timeout(180_000)]);
     const route = row.route_snapshot;
     const endpoint = row.admitted.endpoint;
-    const outbound =
-      transports.transport ??
-      (endpoint
-        ? createCustomProviderFetch({ allowLoopback: endpoint.allowLoopback, timeoutMs: 180_000 })
-        : fetch);
+    const outbound = outboundFor(endpoint);
     const protocol = transports.protocol(
       route.route,
       route.modelId,
@@ -475,11 +472,7 @@ export function createVideoRunner(
     const bounded = AbortSignal.any([stop, AbortSignal.timeout(Math.min(60_000, remaining))]);
     const route = row.route_snapshot;
     const endpoint = row.admitted.endpoint;
-    const outbound =
-      transports.transport ??
-      (endpoint
-        ? createCustomProviderFetch({ allowLoopback: endpoint.allowLoopback, timeoutMs: 180_000 })
-        : fetch);
+    const outbound = outboundFor(endpoint);
     const dispatchBefore = row.next_query_at.getTime();
     const dispatch: { state: 'pending' | 'sent' | 'deadline' | 'reservation' } = {
       state: 'pending',

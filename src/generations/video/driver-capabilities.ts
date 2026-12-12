@@ -26,7 +26,6 @@ export function defaultVideoGenerateAudio(
   model: string,
   providerKind: 'onelink' | 'custom' = 'onelink',
 ): boolean | undefined {
-  return driver === 'kling-videos' && (providerKind === 'custom' || model !== KLING_TURBO_MODEL)
-    ? true
-    : undefined;
+  if (providerKind === 'custom') return;
+  return driver === 'kling-videos' && model !== KLING_TURBO_MODEL ? true : undefined;
 }

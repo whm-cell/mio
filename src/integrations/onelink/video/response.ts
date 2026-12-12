@@ -130,8 +130,12 @@ function happyhorse(data: Record<string, unknown>, expectedId: string): VideoQue
   return returned([task.video_url]);
 }
 
-function veo(data: Record<string, unknown>, origin: string): VideoQueryResult {
-  if (data.done === false || (data.done === undefined && operationPath(data.name)))
+function veo(
+  data: Record<string, unknown>,
+  origin: string,
+  providerKind: 'onelink' | 'custom',
+): VideoQueryResult {
+  if (data.done === false || (data.done === undefined && operationPath(data.name, providerKind)))
     return { state: 'processing' };
   if (data.done !== true) return invalid;
   if (data.error !== undefined) return failed;
@@ -165,10 +169,11 @@ export function videoQueryResult(
   data: Record<string, unknown>,
   expectedId: string,
   origin: string = ONELINK_ORIGIN,
+  providerKind: 'onelink' | 'custom' = 'onelink',
 ): VideoQueryResult {
   if (driver === 'volcengine-ark-videos') return ark(data, expectedId);
   if (driver === 'kling-videos') return kling(data, expectedId);
   if (driver === 'vidu-videos') return vidu(data, expectedId);
-  if (driver === 'veo-videos') return veo(data, origin);
+  if (driver === 'veo-videos') return veo(data, origin, providerKind);
   return happyhorse(data, expectedId);
 }

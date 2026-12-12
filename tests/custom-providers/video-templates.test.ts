@@ -56,3 +56,52 @@ it.each(
     expect(template.paramSpec.supportedModes).not.toContain('multiframe');
   },
 );
+
+it.each([4, 5, 6, 7, 8])(
+  'admits and encodes custom Veo duration %s from the exact server template',
+  async (durationSeconds) => {
+    const template = customVideoTemplates.find(({ driver }) => driver === 'veo-videos')!;
+    expect(template.paramSpec.parameters?.durations).toEqual([4, 5, 6, 7, 8]);
+    const transport = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(Response.json({ name: 'operations/duration-task' }));
+    const protocol = createVideoProtocol(template, 'google/veo-3.1', transport, {
+      baseUrl: 'https://veo.fixture/v1beta',
+      authMode: 'bearer',
+      allowLoopback: false,
+    });
+    expect(
+      await protocol.submit(
+        { mode: 'text_to_video', prompt: 'A bounded clip', durationSeconds },
+        {},
+        'fixture-key',
+        new AbortController().signal,
+      ),
+    ).toEqual({ state: 'submitted', upstreamTaskId: '/operations/duration-task' });
+    expect(JSON.parse(String(transport.mock.calls[0]![1]?.body))).toMatchObject({
+      parameters: { durationSeconds },
+    });
+  },
+);
+
+it.each([3, 9])(
+  'rejects custom Veo duration %s outside the server template before POST',
+  async (durationSeconds) => {
+    const template = customVideoTemplates.find(({ driver }) => driver === 'veo-videos')!;
+    const transport = vi.fn<typeof fetch>();
+    const protocol = createVideoProtocol(template, 'google/veo-3.1', transport, {
+      baseUrl: 'https://veo.fixture/v1beta',
+      authMode: 'bearer',
+      allowLoopback: false,
+    });
+    expect(
+      await protocol.submit(
+        { mode: 'text_to_video', prompt: 'A bounded clip', durationSeconds },
+        {},
+        'fixture-key',
+        new AbortController().signal,
+      ),
+    ).toEqual({ state: 'rejected', code: 'VIDEO_INPUT_INVALID' });
+    expect(transport).not.toHaveBeenCalled();
+  },
+);

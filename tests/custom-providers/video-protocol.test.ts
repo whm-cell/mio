@@ -11,6 +11,7 @@ import {
 } from '../../src/generations/video/driver-capabilities.ts';
 import type { CustomProviderEndpoint, VideoRouteConfig } from '../../src/providers/contracts.ts';
 import { createVideoProtocol } from '../../src/integrations/onelink/video/index.ts';
+import { operationPath } from '../../src/integrations/onelink/video/shared.ts';
 
 const first = randomUUID();
 const last = randomUUID();
@@ -267,7 +268,9 @@ describe('custom video protocol over a frozen endpoint', () => {
       key,
       signal,
     );
-    expect(body(kling)).toMatchObject({ sound: 'on', settings: { audio: 'native' } });
+    expect(body(kling)).toMatchObject({ model_name: 'kling-v2-5-turbo' });
+    expect(body(kling)).not.toHaveProperty('sound');
+    expect(body(kling)).not.toHaveProperty('settings');
   });
 
   it.each(['bearer', 'token', 'x-api-key'] as const)(
@@ -399,4 +402,141 @@ describe('custom video protocol over a frozen endpoint', () => {
       'VIDEO_ROUTE_INVALID',
     );
   });
+});
+
+it.each([
+  'models/google/veo-3.1/operations/op-1',
+  'models/google%2Fveo-3.1/operations/op-1',
+  '/v1beta/models/google/veo-3.1/operations/op-1',
+  '/v1beta/models/google%2Fveo-3.1/operations/op-1',
+])(
+  'keeps custom Veo operation %s across submit, omitted-done processing, and completion',
+  async (name) => {
+    const fetcher = transport({ name }, { name }).mockResolvedValueOnce(
+      Response.json({
+        name,
+        done: true,
+        response: { generatedVideos: [{ video: { uri: 'https://media.fixture/veo.mp4' } }] },
+      }),
+    );
+    const target = { ...endpoint, baseUrl: 'https://video.fixture/v1beta' };
+    const protocol = createVideoProtocol(route('veo-videos'), 'google/veo-3.1', fetcher, target);
+    const submitted = await protocol.submit(parameters('text_to_video'), refs, key, signal);
+    const path = '/' + name.replace(/^\//, '').replace(/^v1beta\//, '');
+    expect(submitted).toEqual({ state: 'submitted', upstreamTaskId: path });
+    expect(await protocol.query(path, key, signal)).toEqual({ state: 'processing' });
+    expect(await protocol.query(path, key, signal)).toEqual({
+      state: 'returned',
+      videos: [{ url: 'https://media.fixture/veo.mp4' }],
+    });
+    expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual([
+      target.baseUrl + '/models/google%2Fveo-3.1:predictLongRunning',
+      target.baseUrl + path,
+      target.baseUrl + path,
+    ]);
+  },
+);
+
+it.each([
+  'models/google//veo/operations/op-1',
+  'models//google/operations/op-1',
+  'models/google//operations/op-1',
+  'models/google/../veo/operations/op-1',
+  'models/google%2F..%2Fveo/operations/op-1',
+  'models/google%2F%2Fveo/operations/op-1',
+  'models/google%2F/operations/op-1',
+  'models/%2Fgoogle/operations/op-1',
+  'models/google/veo/operations/..',
+  'operations/..',
+  'models/google/veo/operations/op..1',
+  'models/google/veo/operations/op-1/',
+  'models/google%ZZveo/operations/op-1',
+  'models/google%2/operations/op-1',
+  'models/google%C0%AFveo/operations/op-1',
+  'models/google%0Aveo/operations/op-1',
+  'models/google%C2%85veo/operations/op-1',
+  'models/google/veo?query/operations/op-1',
+  'models/google/veo#hash/operations/op-1',
+  'models/google%3Fquery/operations/op-1',
+  'models/google%23hash/operations/op-1',
+  'models/google%5Cveo/operations/op-1',
+  '//operations/op-1',
+])('rejects unsafe custom operation %j before any query request', async (name) => {
+  expect(operationPath(name, 'custom')).toBeUndefined();
+  const fetcher = vi.fn<typeof fetch>();
+  const protocol = createVideoProtocol(route('veo-videos'), 'google/veo-3.1', fetcher, endpoint);
+  expect(await protocol.query(name, key, signal)).toEqual({
+    state: 'failed',
+    code: 'VIDEO_TASK_INVALID',
+  });
+  expect(fetcher).not.toHaveBeenCalled();
+});
+
+it('retains the original OneLink operation grammar', () => {
+  expect(operationPath('operations/op-1')).toBe('/v1beta/operations/op-1');
+  expect(operationPath('models/veo-3.1/operations/op-1')).toBe(
+    '/v1beta/models/veo-3.1/operations/op-1',
+  );
+  expect(operationPath('models/google/veo-3.1/operations/op-1', 'onelink')).toBeUndefined();
+  expect(operationPath('models/google%2Fveo-3.1/operations/op-1', 'onelink')).toBeUndefined();
+});
+
+it.each(
+  [false, true].flatMap((omni) =>
+    [undefined, true, false].map((generateAudio) => ({ omni, generateAudio })),
+  ),
+)(
+  'serializes only explicit custom Kling audio: omni=$omni generateAudio=$generateAudio',
+  async ({ omni, generateAudio }) => {
+    const fetcher = transport({ code: 0, data: { task_id: 'audio-task' } }, {});
+    const protocol = createVideoProtocol(
+      route('kling-videos', omni),
+      'vendor/kling',
+      fetcher,
+      endpoint,
+    );
+    expect(
+      (
+        await protocol.submit(
+          {
+            ...parameters('text_to_video'),
+            ...(generateAudio === undefined ? {} : { generateAudio }),
+          },
+          refs,
+          key,
+          signal,
+        )
+      ).state,
+    ).toBe('submitted');
+    const submitted = body(fetcher);
+    if (generateAudio === undefined) {
+      expect(submitted).not.toHaveProperty('sound');
+      expect(submitted).not.toHaveProperty('settings.audio');
+    } else {
+      expect(submitted).toMatchObject({ settings: { audio: generateAudio ? 'native' : 'off' } });
+      if (!omni) expect(submitted).toHaveProperty('sound', generateAudio ? 'on' : 'off');
+    }
+    if (omni) expect(submitted).not.toHaveProperty('sound');
+  },
+);
+
+it.each([false, true])('keeps OneLink default native audio for omni=%s', async (omni) => {
+  const path = omni ? '/kling/v1/videos/omni-video' : '/kling/v1/videos/text2video';
+  const selected = {
+    ...route('kling-videos', omni),
+    submitPath: path,
+    queryPathTemplate: path + '/{task_id}',
+  };
+  const fetcher = transport({ code: 0, data: { task_id: 'onelink-audio-task' } }, {});
+  const protocol = createVideoProtocol(
+    selected,
+    omni ? 'video-kling-v3-omni' : 'kling-v3',
+    fetcher,
+  );
+  expect((await protocol.submit(parameters('text_to_video'), refs, key, signal)).state).toBe(
+    'submitted',
+  );
+  expect(body(fetcher)).toMatchObject({ settings: { audio: 'native' } });
+  if (!omni) expect(body(fetcher)).toHaveProperty('sound', 'on');
+  expect(String(fetcher.mock.calls[0]![0])).toBe('https://api.onelinkai.cloud' + path);
 });

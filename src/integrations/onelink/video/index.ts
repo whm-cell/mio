@@ -82,7 +82,7 @@ export function createVideoProtocol(
     ? isCustomVideoProtocolModelId(modelId)
     : isVideoProtocolModelId(modelId);
   if (!validated || !validModel) throw new VideoProtocolRouteInvalid();
-  const requestTarget = createVideoRequestTarget(validated.driver, ONELINK_ORIGIN, endpoint);
+  const requestTarget = createVideoRequestTarget(ONELINK_ORIGIN, endpoint);
   const providerKind = requestTarget.providerKind;
   const audioDefault = defaultVideoGenerateAudio(validated.driver, modelId, providerKind);
   return {
@@ -152,7 +152,13 @@ export function createVideoProtocol(
         }
         const data = await readJson(response);
         return data
-          ? videoQueryResult(validated.driver, data, target.expectedId, requestTarget.origin)
+          ? videoQueryResult(
+              validated.driver,
+              data,
+              target.expectedId,
+              requestTarget.origin,
+              providerKind,
+            )
           : { state: 'retry', code: 'VIDEO_QUERY_RESPONSE_INVALID' };
       } catch {
         const reason: unknown = signal.reason;

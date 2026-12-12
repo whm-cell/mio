@@ -860,7 +860,9 @@ it('projects five custom video templates, admits Veo, and freezes exact card cre
       expect(catalogModes).toHaveLength(3);
       for (const mode of catalogModes)
         expect(mode.parameters).toMatchObject({ generateAudio: true });
-      expect(defaultVideoGenerateAudio(snapshot.profile, snapshot.modelId, 'custom')).toBe(true);
+      expect(
+        defaultVideoGenerateAudio(snapshot.profile, snapshot.modelId, 'custom'),
+      ).toBeUndefined();
       expect(defaultVideoGenerateAudio(snapshot.profile, snapshot.modelId)).toBeUndefined();
     }
     expect(bridge.openImageSnapshot(actor.userId, snapshot)).toBe('synthetic-video-key');

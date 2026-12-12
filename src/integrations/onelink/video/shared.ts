@@ -1,3 +1,5 @@
+import { isCustomVideoProtocolModelId } from '../../../generations/video/driver-capabilities.ts';
+
 export const ONELINK_ORIGIN = 'https://api.onelinkai.cloud';
 const MAX_VIDEO_RESPONSE_BYTES = 1024 * 1024;
 export const TASK_ID = /^(?!\.{1,2}$)(?!.*\.\.)[A-Za-z0-9._:-]{1,256}$/;
@@ -60,11 +62,28 @@ export function operationPath(
 ): string | undefined {
   if (typeof name !== 'string' || name.length > 768) return;
   const value = name.replace(/^\//, '').replace(/^v1beta\//, '');
+  if (providerKind === 'custom') {
+    const match = /^(?:models\/(.+)\/)?operations\/([^/]+)$/.exec(value);
+    if (!match) return;
+    const [, encodedModel, operation] = match;
+    if (!operation || !TASK_ID.test(operation)) return;
+    if (encodedModel !== undefined) {
+      let model: string;
+      try {
+        model = decodeURIComponent(encodedModel);
+      } catch {
+        return;
+      }
+      if (!isCustomVideoProtocolModelId(model) || model.includes('//') || /[\\?#]/.test(model))
+        return;
+    }
+    return '/' + value;
+  }
   if (
     !/^(?:operations\/[A-Za-z0-9._:-]+|models\/[A-Za-z0-9._:-]+\/operations\/[A-Za-z0-9._:-]+)$/.test(
       value,
     )
   )
     return;
-  return (providerKind === 'custom' ? '/' : '/v1beta/') + value;
+  return '/v1beta/' + value;
 }

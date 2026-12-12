@@ -141,7 +141,7 @@ export const customVideoTemplates: readonly CustomVideoTemplate[] = [
         ...parameters,
         ratios: ['16:9', '9:16'],
         resolutions: ['720p', '1080p', '4k'],
-        durations: [8],
+        durations: [4, 5, 6, 7, 8],
         maxImages: 3,
         maxInputs: 3,
         maxSubjects: 3,

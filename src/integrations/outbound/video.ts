@@ -1,12 +1,7 @@
-import type { VideoDriver } from '../../generations/video/contracts.ts';
 import type { CustomProviderEndpoint } from '../../providers/contracts.ts';
 import { setCustomProviderAuth } from './auth.ts';
 
-export function createVideoRequestTarget(
-  _driver: VideoDriver,
-  fixedOrigin: string,
-  endpoint?: CustomProviderEndpoint,
-) {
+export function createVideoRequestTarget(fixedOrigin: string, endpoint?: CustomProviderEndpoint) {
   const baseUrl = endpoint?.baseUrl ?? fixedOrigin;
   const origin = new URL(baseUrl).origin;
   const providerKind: 'custom' | 'onelink' = endpoint ? 'custom' : 'onelink';

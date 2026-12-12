@@ -323,7 +323,7 @@ it.each(customVideoTemplates)(
     expect(job.state).toBe('completed');
     expect(job.outputs).toHaveLength(1);
     if (model.rawModelId === 'kling-v2-5-turbo')
-      expect(job.effectiveParameters.generateAudio).toBe(true);
+      expect(job.effectiveParameters).not.toHaveProperty('generateAudio');
     expect(f.probe).toHaveBeenCalledOnce();
     expect(f.objects.putVideo).toHaveBeenCalledOnce();
     expect(f.objects.copy).toHaveBeenCalledOnce();
@@ -346,6 +346,11 @@ it.each(customVideoTemplates)(
     );
     expect(wire.requests[0]!.path).toBe('/v1beta' + submitPath);
     expect(wire.requests[1]!.path).not.toContain('/v1beta/v1beta/');
+    if (template.driver === 'kling-videos') {
+      const submitted = JSON.parse(wire.requests[0]!.body.toString());
+      expect(submitted).not.toHaveProperty('sound');
+      expect(submitted).not.toHaveProperty('settings.audio');
+    }
     if (template.submitPath === '/videos/omni-video')
       expect(JSON.parse(wire.requests[0]!.body.toString())).toHaveProperty('contents');
     expect(f.unexpected).not.toHaveBeenCalled();

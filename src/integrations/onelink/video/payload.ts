@@ -74,6 +74,8 @@ function kling(
   const audioDefault = defaultVideoGenerateAudio('kling-videos', model, providerKind);
   const nativeAudio = input.generateAudio ?? audioDefault;
   const audio = nativeAudio ? 'native' : 'off';
+  const includeAudio =
+    providerKind === 'custom' ? input.generateAudio !== undefined : audioDefault !== undefined;
   if (
     providerKind === 'custom'
       ? route.submitPath === '/videos/omni-video'
@@ -104,7 +106,7 @@ function kling(
           ...(input.durationSeconds !== undefined ? { duration: input.durationSeconds } : {}),
           ...(input.ratio !== undefined ? { aspect_ratio: input.ratio } : {}),
           ...(input.resolution !== undefined ? { resolution: input.resolution.toLowerCase() } : {}),
-          audio,
+          ...(includeAudio ? { audio } : {}),
         },
       },
     };
@@ -123,7 +125,7 @@ function kling(
       ...(input.resolution !== undefined ? { resolution: input.resolution.toLowerCase() } : {}),
       ...(input.firstFrame ? { image: reference(refs, input.firstFrame.assetId) } : {}),
       ...(input.lastFrame ? { image_tail: reference(refs, input.lastFrame.assetId) } : {}),
-      ...(audioDefault === undefined
+      ...(!includeAudio
         ? {}
         : {
             sound: nativeAudio ? 'on' : 'off',

@@ -35,6 +35,7 @@ import { lockEnabledCustomProviderPolicy, readCustomProviderPolicy } from './pol
 import { modelView, providerView, publicProviderColumns } from './rows.ts';
 import type { ModelRow, ProviderCredentialRow, ProviderPublicRow } from './rows.ts';
 import { checkCustomProviderSchema } from './schema.ts';
+import { createCustomVoiceStore } from './voices.ts';
 
 const log = createLogger('app', 'custom-providers');
 
@@ -55,12 +56,21 @@ function requireRevision(row: ProviderPublicRow, expected: number): void {
 }
 
 export class CustomProviderStore {
+  readonly voices: ReturnType<typeof createCustomVoiceStore>;
   private readonly pool: Pool;
   private readonly config: CustomCredentialKey;
 
   constructor(pool: Pool, config: CustomCredentialKey) {
     this.pool = pool;
     this.config = config;
+    this.voices = createCustomVoiceStore(
+      (sql, values) => pool.query(sql, values),
+      (owner, providerId, action) =>
+        this.mutate(async (client) => {
+          await this.lockProvider(client, owner, providerId);
+          return action((sql, values) => client.query(sql, values));
+        }),
+    );
   }
 
   close(): Promise<void> {

@@ -1,6 +1,6 @@
 import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import type { AccountCredentialSnapshot } from '../providers/contracts.ts';
+import type { AccountCredentialSnapshot, CustomProviderEndpoint } from '../providers/contracts.ts';
 
 export class AudioError extends HttpError {}
 export type AudioOperation = 'tts' | 'clone';
@@ -41,6 +41,7 @@ export interface AudioCapabilities {
   textMarkers?: { pause: boolean; interjections: string[]; segmentedEmotion: false };
 }
 export interface AudioAdmission extends AccountCredentialSnapshot {
+  endpoint?: CustomProviderEndpoint;
   modelRef: string;
   modelId: string;
   /** Older persisted admissions have the same canonical modelRef without these fields. */

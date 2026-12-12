@@ -1036,7 +1036,7 @@ it('takes query paths and parameter bounds from the matched server template desp
   const card = await f.card('Template authority');
   const template = customVideoTemplates[0]!;
   const { model } = await f.custom.createModel(f.actor.userId, card.id, {
-    rawModelId: 'vendor/ark',
+    rawModelId: 'doubao-seedance-2.0',
     usage: 'video',
     driver: template.driver,
     operation: template.operation,
@@ -1054,6 +1054,14 @@ it('takes query paths and parameter bounds from the matched server template desp
   });
   const capabilities = await f.bridge.videoCapabilities(f.actor, model.modelRef);
   expect(capabilities.modes.map(({ mode }) => mode)).toEqual(template.paramSpec.supportedModes);
+  const full = capabilities.modes.find(({ mode }) => mode === 'full');
+  expect(full?.parameters).toMatchObject({
+    maxAudios: 3,
+    referenceAudioRequiresVisual: true,
+    certifiedImages: false,
+    certifiedVideos: false,
+  });
+  expect(full?.parameters).not.toHaveProperty('referenceAudioLimits');
   expect((await f.custom.findModel(f.actor.userId, model.modelKey))?.model.queryPathTemplate).toBe(
     '/drift/{task_id}',
   );

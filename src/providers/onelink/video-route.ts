@@ -338,7 +338,10 @@ export function videoCapabilityModes(
 ): {
   mode: VideoMode;
   supported: boolean;
-  parameters: { certifiedImages: boolean; certifiedVideos: boolean };
+  parameters: Pick<
+    ReturnType<typeof videoBusinessCapabilities>,
+    'certifiedImages' | 'certifiedVideos' | 'referenceAudioLimits'
+  >;
 }[];
 export function videoCapabilityModes(
   route: VideoRouteConfig,
@@ -348,17 +351,16 @@ export function videoCapabilityModes(
   const modes = catalogVideoModes(route, supported);
   if (modelId === undefined) return modes;
   return modes.map((mode) => {
-    const { certifiedImages, certifiedVideos } = videoBusinessCapabilities(
-      route,
-      modelId,
-      mode.mode,
-    );
+    const business = videoBusinessCapabilities(route, modelId, mode.mode);
     return {
       ...mode,
       parameters: {
         ...mode.parameters,
-        certifiedImages,
-        certifiedVideos: mode.supported && certifiedVideos,
+        certifiedImages: business.certifiedImages,
+        certifiedVideos: mode.supported && business.certifiedVideos,
+        ...(mode.supported && business.referenceAudio
+          ? { referenceAudioLimits: business.referenceAudioLimits }
+          : {}),
       },
     };
   });

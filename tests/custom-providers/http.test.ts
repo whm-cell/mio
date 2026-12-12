@@ -9,6 +9,7 @@ import { writeCustomProviderPolicy } from '../../src/custom-providers/storage/po
 import { customProviderSchemaSQL } from '../../src/custom-providers/storage/schema.ts';
 import { authDatabase } from '../support/auth-database.ts';
 import { listenLoopback } from '../support/http-server.ts';
+import { customVoiceTemplates } from '../../src/custom-providers/templates/voice.ts';
 
 const origin = 'https://mio.example.com';
 const path = '/api/v1/providers';
@@ -66,6 +67,7 @@ async function fixture(fetchPublic?: typeof fetch) {
       ...(body !== undefined && { body: JSON.stringify(body) }),
     });
   return {
+    store,
     pool,
     request,
     async switchPolicy(enabled: boolean, expectedRevision: number, allowLoopback?: boolean) {
@@ -758,6 +760,220 @@ it('serves five authenticated video templates and accepts only their exact bindi
       400,
       'BODY_INVALID',
     );
+  } finally {
+    await f.close();
+  }
+});
+
+it('serves the single voice template without network and binds only its closed TTS declaration/default', async () => {
+  const upstream = vi.fn<typeof fetch>();
+  const f = await fixture(upstream);
+  try {
+    const templates = await f.request('/custom/voice-templates');
+    expect(templates.status).toBe(200);
+    expect(await templates.json()).toEqual({ templates: customVoiceTemplates });
+    expect(customVoiceTemplates).toHaveLength(1);
+    expect(customVoiceTemplates[0]!.paramSpec).toEqual({
+      speed: { min: 0.5, max: 2, default: 1 },
+      volume: { min: 0.01, max: 10, default: 1 },
+      pitch: { min: -12, max: 12, default: 0 },
+      formats: ['mp3', 'wav', 'flac'],
+      defaultFormat: 'mp3',
+      textMaxCodePoints: 10000,
+      textMaxBytes: 81920,
+      sampleMaxBytes: 20971520,
+      sampleMinSeconds: 10,
+      sampleMaxSeconds: 300,
+      voiceModify: null,
+      emotions: [],
+      textMarkers: { pause: false, interjections: [], segmentedEmotion: false },
+    });
+    await f.switchPolicy(true, 0);
+    const card = await (await f.request('/custom', 'POST', cardInput)).json();
+    const models = '/custom/' + card.id + '/models';
+    const valid = {
+      usage: 'voice',
+      rawModelId: 'speech-any',
+      operation: 'audio.tts',
+      driver: 'minimax-tts',
+      isDefault: true,
+    };
+    const response = await f.request(models, 'POST', valid);
+    expect(response.status).toBe(201);
+    const { model } = await response.json();
+    expect(model).toMatchObject({
+      submitPath: '/t2a_v2',
+      editPath: null,
+      queryPathTemplate: null,
+      paramSpec: customVoiceTemplates[0]!.paramSpec,
+      isDefault: true,
+    });
+    const changed = await f.request(models + '/' + model.modelKey, 'PATCH', {
+      displayName: 'Renamed voice',
+    });
+    expect(await changed.json()).toMatchObject({
+      model: {
+        driver: 'minimax-tts',
+        operation: 'audio.tts',
+        submitPath: '/t2a_v2',
+        paramSpec: model.paramSpec,
+        isDefault: true,
+      },
+    });
+    for (const [index, declaration] of [
+      { operation: 'audio.clone', driver: 'minimax-clone' },
+      { operation: 'audio.voices.list', driver: 'minimax-voices' },
+      { operation: 'audio.tts', driver: 'unknown' },
+      { driver: 'minimax-tts' },
+    ].entries())
+      await expectError(
+        await f.request(models, 'POST', {
+          usage: 'voice',
+          rawModelId: 'invalid-' + index,
+          ...declaration,
+        }),
+        400,
+        'MODEL_USAGE_UNSUPPORTED',
+      );
+    await expectError(
+      await f.request(models, 'POST', {
+        ...valid,
+        rawModelId: 'path-override',
+        submitPath: '/t2a_v2',
+      }),
+      400,
+      'BODY_INVALID',
+    );
+    await expectError(
+      await f.request(models + '/' + model.modelKey, 'PATCH', { submitPath: '/t2a_v2' }),
+      400,
+      'BODY_INVALID',
+    );
+    await f.request('/custom/' + card.id, 'PATCH', { expectedRevision: 1, enabled: false });
+    await expectError(
+      await f.request(models + '/' + model.modelKey, 'PATCH', { isDefault: true }),
+      409,
+      'MODEL_USAGE_UNSUPPORTED',
+    );
+    expect(upstream).not.toHaveBeenCalled();
+  } finally {
+    await f.close();
+  }
+});
+
+it('creates manual voices through the strict HTTP boundary and checks ownership, current model/card and policy', async () => {
+  const upstream = vi.fn<typeof fetch>();
+  const f = await fixture(upstream);
+  try {
+    await f.switchPolicy(true, 0);
+    const card = await (await f.request('/custom', 'POST', cardInput)).json();
+    const models = '/custom/' + card.id + '/models';
+    const { model } = await (
+      await f.request(models, 'POST', {
+        usage: 'voice',
+        rawModelId: 'speech',
+        operation: 'audio.tts',
+        driver: 'minimax-tts',
+      })
+    ).json();
+    const input = { modelRef: model.modelRef, upstreamId: 'voice-id', name: 'Voice' };
+    for (const change of [
+      { extra: true },
+      { modelRef: 'invalid' },
+      { upstreamId: '' },
+      { upstreamId: 'x'.repeat(257) },
+      { upstreamId: '😀'.repeat(65) },
+      { upstreamId: 'line\nbreak' },
+      { upstreamId: '\ud800' },
+      { name: '' },
+      { name: '😀'.repeat(101) },
+      { name: 'bad\tname' },
+      { name: '\ud800' },
+      { name: 4 },
+    ])
+      await expectError(
+        await f.request('/custom/voices', 'POST', { ...input, ...change }),
+        400,
+        'BODY_INVALID',
+      );
+    expect(
+      (await f.pool.query('SELECT count(*)::integer AS count FROM mio_custom_provider_voices'))
+        .rows[0].count,
+    ).toBe(0);
+    const response = await f.request('/custom/voices', 'POST', {
+      ...input,
+      upstreamId: '😀'.repeat(64),
+      name: '😀'.repeat(100),
+    });
+    expect(response.status).toBe(201);
+    const created = await response.json();
+    expect(created).toMatchObject({
+      source: 'system',
+      manual: true,
+      favorite: false,
+      available: true,
+      generationAvailable: true,
+      name: '😀'.repeat(100),
+    });
+    expect(JSON.stringify(created)).not.toContain(cardInput.apiKey);
+    await f.store.voices.favorite('alice', created.voiceRef, true);
+    const renamed = await f.request('/custom/voices', 'POST', {
+      ...input,
+      upstreamId: '😀'.repeat(64),
+      name: 'Renamed',
+    });
+    expect(renamed.status).toBe(201);
+    expect(await renamed.json()).toMatchObject({
+      voiceRef: created.voiceRef,
+      createdAt: created.createdAt,
+      name: 'Renamed',
+      favorite: true,
+      manual: true,
+    });
+    await expectError(
+      await f.request('/custom/voices', 'POST', input, 'bob'),
+      409,
+      'MODEL_NOT_FOUND',
+    );
+    await expectError(
+      await f.request('/custom/voices', 'POST', {
+        ...input,
+        modelRef: input.modelRef.replace('custom:', 'onelink:'),
+      }),
+      409,
+      'MODEL_NOT_FOUND',
+    );
+    await f.request(models + '/' + model.modelKey, 'PATCH', { enabled: false });
+    await expectError(await f.request('/custom/voices', 'POST', input), 409, 'MODEL_DISABLED');
+    await f.request(models + '/' + model.modelKey, 'PATCH', { enabled: true });
+    const off = await (
+      await f.request('/custom/' + card.id, 'PATCH', { expectedRevision: 1, enabled: false })
+    ).json();
+    await expectError(await f.request('/custom/voices', 'POST', input), 409, 'PROVIDER_DISABLED');
+    const on = await (
+      await f.request('/custom/' + card.id, 'PATCH', {
+        expectedRevision: off.revision,
+        enabled: true,
+      })
+    ).json();
+    await f.switchPolicy(true, 1, true);
+    await f.request('/custom/' + card.id, 'PATCH', {
+      expectedRevision: on.revision,
+      baseUrl: 'http://127.0.0.1:9/v1',
+    });
+    await f.switchPolicy(true, 2, false);
+    await expectError(
+      await f.request('/custom/voices', 'POST', input),
+      403,
+      'CUSTOM_PROVIDER_LOOPBACK_DISABLED',
+    );
+    await f.switchPolicy(false, 3);
+    await expectError(
+      await f.request('/custom/voices', 'POST', input),
+      403,
+      'CUSTOM_PROVIDER_DISABLED',
+    );
+    expect(upstream).not.toHaveBeenCalled();
   } finally {
     await f.close();
   }

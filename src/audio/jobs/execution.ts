@@ -9,16 +9,25 @@ import {
   audioVideoReferenceKey,
 } from '@mio/compute-contracts';
 import type { AudioInspection, AudioInspectionInput } from '@mio/compute-contracts';
-import type { ProviderService } from '../../providers/service.ts';
+import { isProviderDispatchPolicyError } from '../../providers/contracts.ts';
+import type { CustomProviderEndpoint } from '../../providers/contracts.ts';
+import { createCustomProviderFetch } from '../../integrations/outbound/http.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
 import type { AssetStore } from '../../assets/store.ts';
 import { downloadAudio, submitAudio } from '../../integrations/onelink/audio.ts';
 import { AudioError } from '../contracts.ts';
+import type { AudioAdmission } from '../contracts.ts';
 import { readCloneSample } from './sample.ts';
 import { publishVoiceReference, voiceReferenceAssetId } from './video-reference.ts';
 import type { AudioJobRow, AudioStore } from './store.ts';
 
 const log = createLogger('app', 'audio-jobs');
+
+export interface AudioExecutionProvider {
+  openAudioSnapshot(owner: string, snapshot: AudioAdmission): string;
+  recordAudioVerification(owner: string, snapshot: AudioAdmission, evidence: string): Promise<void>;
+  assertImageDispatch?(endpoint: CustomProviderEndpoint): Promise<void>;
+}
 
 export interface AudioInspector {
   inspect(input: AudioInspectionInput, signal?: AbortSignal): Promise<AudioInspection>;
@@ -215,7 +224,7 @@ async function saveCheckpoint(
 
 export function createAudioExecution(
   store: AudioStore,
-  providers: ProviderService,
+  providers: AudioExecutionProvider,
   objects: AssetObjectStore,
   media: AudioInspector,
   assets: AudioAssets,
@@ -230,6 +239,7 @@ export function createAudioExecution(
     try {
       signal.throwIfAborted();
       if (freshSubmission) {
+        if (job.admission.endpoint) await providers.assertImageDispatch?.(job.admission.endpoint);
         const sample =
           job.kind === 'clone'
             ? await readCloneSample(job, assets, objects, media, signal)
@@ -250,6 +260,12 @@ export function createAudioExecution(
             ...(sample ? { sample, voiceId: 'mio_' + job.id.replaceAll('-', '') } : {}),
           },
           AbortSignal.any([signal, AbortSignal.timeout(180_000)]),
+          job.admission.endpoint
+            ? createCustomProviderFetch({
+                allowLoopback: job.admission.endpoint.allowLoopback,
+                timeoutMs: 180_000,
+              })
+            : undefined,
         );
         await saveCheckpoint(store, job, result);
         job = {
@@ -275,7 +291,12 @@ export function createAudioExecution(
       }
       await materialize(job, store, objects, media, assets, download, signal, freshSubmission);
     } catch (error) {
-      const code = error instanceof AudioError ? error.code : 'AUDIO_PROCESSING_UNAVAILABLE';
+      const policyError = isProviderDispatchPolicyError(error);
+      const code = policyError
+        ? error.code
+        : error instanceof AudioError
+          ? error.code
+          : 'AUDIO_PROCESSING_UNAVAILABLE';
       const missingOutput = job.status === 'materializing' && !job.output_bytes && !job.output_url;
       const unknown = job.status === 'submitted' && code !== 'AUDIO_UPSTREAM_REJECTED';
       const invalidOutput =
@@ -285,6 +306,7 @@ export function createAudioExecution(
           (error.status === 409 &&
             (code === 'AUDIO_OUTPUT_MISMATCH' || code === 'AUDIO_VOICE_CONFLICT')));
       const resume =
+        !policyError &&
         stop.aborted &&
         !unknown &&
         !missingOutput &&

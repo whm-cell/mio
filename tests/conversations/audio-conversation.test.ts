@@ -13,6 +13,15 @@ import type { Authentication } from '../../src/auth/service.ts';
 import * as AudioMedia from '../../src/audio/media.ts';
 import * as Cos from '../../src/integrations/cos.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
+import { AssetStore } from '../../src/assets/store.ts';
+import { createAudioJobService } from '../../src/audio/jobs/service.ts';
+import { submitAudio } from '../../src/integrations/onelink/audio.ts';
+import { createProviderBridge } from '../../src/custom-providers/bridge/index.ts';
+import { createCustomProviderStore } from '../../src/custom-providers/storage/index.ts';
+import {
+  readCustomProviderPolicy,
+  writeCustomProviderPolicy,
+} from '../../src/custom-providers/storage/policy.ts';
 import { computeSchemaSQL } from '../../src/compute/schema.ts';
 import { makeAudioRouteFixture } from '../providers/fixtures/onelink-audio-route.ts';
 import { withLocalTestBroker } from '../support/local-broker-fixture.ts';
@@ -252,7 +261,7 @@ it('runs the audio conversation through HTTP, PostgreSQL, native DSH tools, dura
   await expect(checkConversationSchema(pool)).rejects.toThrow('conversation purpose constraint');
   await pool.query(conversationSchemaSQL);
   await pool.query(conversationSchemaSQL);
-  await pool.query(providerSchemaSQL);
+  await pool.query(providerSchemaSQL + customProviderSchemaSQL + assetSchemaSQL);
   const providerConfig = {
     databaseURL: database.url,
     masterKey: randomBytes(32),
@@ -266,6 +275,72 @@ it('runs the audio conversation through HTTP, PostgreSQL, native DSH tools, dura
   await providers.discover(actor);
   await providerStore.importRoutes(makeChatRouteFixture(chatModelId, 'openai'));
   const chatModelRef = (await providers.catalog(actor, 'chat')).items[0]!.modelRef;
+  const custom = await createCustomProviderStore(providerConfig);
+  const bridge = createProviderBridge(providers, providerStore, custom, false, false);
+  const policy = await custom.policy();
+  await writeCustomProviderPolicy(pool, {
+    expectedRevision: policy.revision,
+    enabled: true,
+    allowLoopback: true,
+    updatedBy: 'native-tool-fixture',
+  });
+  const card = await custom.createProvider(actor.userId, {
+    displayName: 'Native tool TTS only',
+    baseUrl: 'http://127.0.0.1:1/v1',
+    authMode: 'bearer',
+    defaultProtocol: 'openai-chat',
+    apiKey: 'native-tool-synthetic',
+  });
+  const customModel = (
+    await custom.createModel(actor.userId, card.id, {
+      rawModelId: 'custom-tool-speech',
+      usage: 'voice',
+      operation: 'audio.tts',
+      driver: 'minimax-tts',
+      isDefault: true,
+    })
+  ).model;
+  const nativeAssets = new AssetStore(pool);
+  const nativeOwned = vi.spyOn(nativeAssets, 'owned');
+  const nativeHead = vi.fn(async () => {
+    throw new Error('unexpected custom clone sample HEAD');
+  });
+  const nativeInspect = vi.fn(async () => {
+    throw new Error('unexpected custom clone inspection');
+  });
+  const nativeSubmit = vi.fn(submitAudio);
+  const nativeJobs = createAudioJobService(
+    providers.audioStore,
+    bridge,
+    {
+      head: nativeHead,
+      readMedia: async () => {
+        throw new Error('unexpected sample read');
+      },
+      uploadUrl: () => {
+        throw new Error('unexpected upload URL');
+      },
+      downloadUrl: () => {
+        throw new Error('unexpected download URL');
+      },
+      copy: async () => {
+        throw new Error('unexpected object copy');
+      },
+      delete: async () => {
+        throw new Error('unexpected object deletion');
+      },
+    },
+    { inspect: nativeInspect, close: async () => {} },
+    nativeAssets,
+    { submit: nativeSubmit, pollMs: 5 },
+  );
+  const nativeClone = vi.fn(nativeJobs.cloneFromTool);
+  const legacyClone = audio.clone.getMockImplementation()!;
+  audio.clone.mockImplementation((owner, input, expectedFingerprint) =>
+    (input as { modelRef?: string }).modelRef === customModel.modelRef
+      ? nativeClone(owner, input, expectedFingerprint)
+      : legacyClone(owner, input, expectedFingerprint),
+  );
   const config = { databaseURL: database.url, byok: true };
   const engine = createDshConversationEngine(ctx, config, undefined, undefined, audio);
   const legacyEngine = createDshConversationEngine(
@@ -549,6 +624,60 @@ it('runs the audio conversation through HTTP, PostgreSQL, native DSH tools, dura
       expect.objectContaining({ voiceRef: voiceB, text: '分叉后重配' }),
     );
 
+    // This native-tool layer intentionally uses the existing authorized frozen-context
+    // fixture. The separate full-plugin test below checks real ingress preflight.
+    script.push(
+      tool('clone_audio_voice', {}),
+      (request) => protocolResponse(request, 'Custom cloning is unavailable'),
+      tool('clone_audio_voice', {}),
+      (request) => protocolResponse(request, 'Custom providers are disabled'),
+    );
+    for (const [enabled, code, status] of [
+      [true, 'MODEL_USAGE_UNSUPPORTED', 409],
+      [false, 'CUSTOM_PROVIDER_DISABLED', 403],
+    ] as const) {
+      if (!enabled) {
+        const current = await custom.policy();
+        await writeCustomProviderPolicy(pool, {
+          expectedRevision: current.revision,
+          enabled: false,
+          allowLoopback: true,
+          updatedBy: 'native-tool-fixture',
+        });
+      }
+      const requestId = enabled ? 'custom-clone-native' : 'custom-clone-disabled-native';
+      expect(
+        (
+          await call(`/${id}/messages`, 'POST', {
+            requestId,
+            text: 'Use this authorized sample',
+            audioContext: { modelRef: customModel.modelRef, sample },
+          })
+        ).status,
+      ).toBe(202);
+      await terminal(id, requestId);
+      const observed = nativeClone.mock.results.at(-1)!;
+      expect(observed.type).toBe('return');
+      await expect(observed.value).rejects.toMatchObject({ code, status });
+      expect(nativeClone).toHaveBeenLastCalledWith(
+        { userId: actor.userId },
+        expect.objectContaining({
+          modelRef: customModel.modelRef,
+          sampleAssetId: sourceAsset,
+          sampleAuthorization: true,
+        }),
+        fingerprint,
+      );
+    }
+    expect(nativeClone).toHaveBeenCalledTimes(2);
+    expect(nativeOwned).not.toHaveBeenCalled();
+    expect(nativeHead).not.toHaveBeenCalled();
+    expect(nativeInspect).not.toHaveBeenCalled();
+    expect(nativeSubmit).not.toHaveBeenCalled();
+    expect(
+      (await pool.query('SELECT id FROM mio_audio_jobs WHERE owner_id=$1', [actor.userId])).rows,
+    ).toEqual([]);
+
     expect(script).toHaveLength(0);
     expect(
       advertised.every(
@@ -564,6 +693,9 @@ it('runs the audio conversation through HTTP, PostgreSQL, native DSH tools, dura
     await Promise.all([stopped, ...streams.map((stream) => stream.close())]);
     await service.close();
     await legacyEngine.close();
+    await nativeJobs.close();
+    await bridge.voices.close();
+    await custom.close();
     await providers.close();
     vi.unstubAllGlobals();
     await ctx.fiber.dispose();
@@ -688,6 +820,11 @@ it('runs real audio tools and public TTS through the full plugin, then isolates 
          VALUES($1,$2,'sample.wav','audio/wav',$3,$4,'ready',$5,now())`,
         [sampleId, actor.userId, bytes.length, sampleKey, sampleTag],
       );
+      const sampleRead = vi.fn(async (key: string, etag: string) => {
+        const object = objects.get(key)!;
+        expect(object.etag).toBe(etag);
+        return object.bytes;
+      });
       vi.spyOn(Cos, 'createCosStorage').mockReturnValue({
         head: async (key: string) => {
           const object = objects.get(key);
@@ -699,11 +836,7 @@ it('runs real audio tools and public TTS through the full plugin, then isolates 
           throw new Error('unexpected general media read');
         },
         originalUrl: () => 'https://cos.fixture/synthetic-original',
-        readAudio: async (key: string, etag: string) => {
-          const object = objects.get(key)!;
-          expect(object.etag).toBe(etag);
-          return object.bytes;
-        },
+        readAudio: sampleRead,
         ensureAudioPrivate: async () => {},
         putAudio: async (key: string, value: Uint8Array, format: string, sha256: string) => {
           const etag = '"' + randomUUID() + '"';
@@ -906,6 +1039,82 @@ it('runs real audio tools and public TTS through the full plugin, then isolates 
         { path: 'clone', text: '工具的原始试听文案' },
         { path: 'tts', text },
       ]);
+      // Real Mio conversation ingress calls AudioJobService.freezeContext. A custom
+      // TTS model cannot freeze clone authorization, so no native tool runs here.
+      const disabledPolicy = await readCustomProviderPolicy(pool);
+      await writeCustomProviderPolicy(pool, {
+        expectedRevision: disabledPolicy.revision,
+        enabled: true,
+        allowLoopback: true,
+        updatedBy: 'conversation-plugin-fixture',
+      });
+      const customCard = await call('/api/v1/providers/custom', 'POST', {
+        displayName: 'Conversation custom TTS',
+        baseUrl: origin + '/supplier/v1',
+        authMode: 'bearer',
+        defaultProtocol: 'openai-chat',
+        apiKey: 'custom-conversation-synthetic',
+      });
+      expect(customCard.status, await customCard.clone().text()).toBe(201);
+      const customCardId = (await customCard.json()).id;
+      const customCreated = await call(
+        '/api/v1/providers/custom/' + customCardId + '/models',
+        'POST',
+        {
+          rawModelId: 'custom-conversation-speech',
+          usage: 'voice',
+          operation: 'audio.tts',
+          driver: 'minimax-tts',
+          isDefault: true,
+        },
+      );
+      expect(customCreated.status, await customCreated.clone().text()).toBe(201);
+      const customRef = (await customCreated.json()).model.modelRef;
+      const readCount = sampleRead.mock.calls.length;
+      const jobCount = (
+        await pool.query('SELECT count(*)::int AS total FROM mio_audio_jobs WHERE owner_id=$1', [
+          actor.userId,
+        ])
+      ).rows[0]!.total;
+      for (const [enabled, code, status] of [
+        [true, 'MODEL_USAGE_UNSUPPORTED', 409],
+        [false, 'CUSTOM_PROVIDER_DISABLED', 403],
+      ] as const) {
+        if (!enabled) {
+          const current = await readCustomProviderPolicy(pool);
+          await writeCustomProviderPolicy(pool, {
+            expectedRevision: current.revision,
+            enabled: false,
+            allowLoopback: true,
+            updatedBy: 'conversation-plugin-fixture',
+          });
+        }
+        const response = await call(conversation + '/messages', 'POST', {
+          requestId: enabled ? 'custom-clone-preflight' : 'custom-clone-disabled-preflight',
+          text: 'Use this authorized sample',
+          audioContext: {
+            modelRef: customRef,
+            sample: {
+              assetId: sampleId,
+              authorized: true,
+              name: 'Custom clone refused',
+              auditionText: 'No generation should occur',
+            },
+          },
+        });
+        expect(response.status, await response.clone().text()).toBe(status);
+        expect(await response.json()).toMatchObject({ error: { code } });
+      }
+      expect(script).toHaveLength(0);
+      expect(wire).toHaveLength(3);
+      expect(sampleRead).toHaveBeenCalledTimes(readCount);
+      expect(
+        (
+          await pool.query('SELECT count(*)::int AS total FROM mio_audio_jobs WHERE owner_id=$1', [
+            actor.userId,
+          ])
+        ).rows[0]!.total,
+      ).toBe(jobCount);
       const deletion = await call('/api/v1/audio/voices/' + clone.voiceRef, 'DELETE');
       expect(deletion.status).toBe(204);
       expect((await call('/api/v1/audio/voices/' + clone.voiceRef)).status).toBe(404);

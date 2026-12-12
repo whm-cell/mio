@@ -9,12 +9,14 @@ import type {
 } from '../storage/contracts.ts';
 import { isCustomModelRunnable } from '../storage/contracts.ts';
 import { customModelIdMatchKeys } from '../storage/model-ids.ts';
+import type { CustomVoiceTemplate } from '../templates/voice.ts';
 
 export type CustomModelGroup = {
   provider: CustomProviderView;
   models: CustomProviderModel[];
   imageRoutes: ReadonlyMap<string, ImageRouteConfig> | undefined;
   videoRoutes?: ReadonlyMap<string, VideoRouteConfig> | undefined;
+  voiceRoutes?: ReadonlyMap<string, CustomVoiceTemplate> | undefined;
 };
 type DefaultCandidate = {
   providerKind: 'onelink' | 'custom';
@@ -31,6 +33,7 @@ function isSelectableCustomDefault(group: CustomModelGroup, model: CustomProvide
   return (
     (model.operation === 'image.generate' && group.imageRoutes?.has(model.modelKey) === true) ||
     group.videoRoutes?.has(model.modelKey) === true ||
+    group.voiceRoutes?.has(model.modelKey) === true ||
     isCustomModelRunnable(group.provider, model) ||
     customMusicSelectable(group.provider, model)
   );

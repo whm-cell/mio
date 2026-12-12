@@ -1,5 +1,6 @@
 import { AudioError, AUDIO_OUTPUT_BYTES } from '../../audio/contracts.ts';
 import type { AudioAdmission, AudioParameters } from '../../audio/contracts.ts';
+import { createAudioRequestTarget } from '../outbound/audio.ts';
 import { ONELINK_ORIGIN } from './models.ts';
 import { withPublicHttps } from './public-https.ts';
 
@@ -74,15 +75,13 @@ export async function submitAudio(
   signal: AbortSignal,
   transport: typeof fetch = fetch,
 ): Promise<AudioSupplierResult> {
+  const target = createAudioRequestTarget(ONELINK_ORIGIN, admission.endpoint);
   let body: BodyInit,
-    headers: Record<string, string> = {
-      authorization: `Bearer ${apiKey}`,
-      accept: 'application/json',
-    };
+    headers = target.headers(apiKey);
   if (admission.operation === 'tts') {
     const p = input.parameters!;
     const { soundEffects, ...modification } = p.voiceModify ?? {};
-    headers = { ...headers, 'content-type': 'application/json' };
+    headers = target.headers(apiKey, 'application/json');
     body = JSON.stringify({
       model: admission.modelId,
       text: input.text,
@@ -117,7 +116,7 @@ export async function submitAudio(
     );
     body = form;
   }
-  const response = await transport(ONELINK_ORIGIN + admission.submitPath, {
+  const response = await transport(target.url(admission.submitPath).href, {
     method: 'POST',
     redirect: 'error',
     headers,

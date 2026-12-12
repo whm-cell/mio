@@ -703,6 +703,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           closeAudioAssetDelivery,
           () => canvasTextExecutions?.close(),
           () => prompts?.close(),
+          () => providers?.voices.close(),
           () => customProviders?.close(),
           () => (ownedProviders ? ownedProviders.close() : store.close()),
         ));
@@ -737,7 +738,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         if (computeConfig && assetResources) {
           audio = createAudioJobService(
             onelink.audioStore,
-            onelink,
+            acquired,
             assetResources.objects,
             createAudioMediaClient(computeConfig),
             assetResources.store,
@@ -803,7 +804,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           ctx.webServer.register({
             kind: 'prefix',
             path: '/api/v1/audio',
-            handler: createAudioHandler(onelink, auth.identity, authConfig.origins, ownedAudio),
+            handler: createAudioHandler(acquired, auth.identity, authConfig.origins, ownedAudio),
           }),
         );
       } catch (error) {
@@ -1297,9 +1298,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       const store = await createDramaStore(
         assetConfig.databaseURL,
         async (ownerId, voiceRef) => {
-          if (!onelinkProviders)
+          if (!providers)
             throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VOICE_UNAVAILABLE');
-          const voice = await onelinkProviders.voices.get(ownerId, voiceRef);
+          const voice = await providers.voices.get(ownerId, voiceRef);
           if (!voice.available || !voice.generationAvailable)
             throw new DramaError(HTTP_STATUS.CONFLICT, 'VOICE_UNAVAILABLE');
         },

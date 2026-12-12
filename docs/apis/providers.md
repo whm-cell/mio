@@ -155,11 +155,11 @@ OpenAI Images 模板默认 `1K`，声明 `generate`、`edit` 和同步 `outpaint
 
 身份：持有该卡的登录用户。
 
-输入：`rawModelId`、`usage` 及可选的 `displayName`、`enabled` 和 `isDefault`。图片模型须提供 `driver` 和 `operation` 以选取预置模板。模板路径、能力规格及请求默认值由服务端保存。对话声明接受 `driver`、`operation`、`vision`、`contextWindow` 和 `maxOutputTokens`。
+输入：`rawModelId`、`usage` 及可选的 `displayName`、`enabled` 和 `isDefault`。图片和语音模型须提供 `driver` 和 `operation` 以选取预置模板。语音仅接受 `minimax-tts` / `audio.tts`，路径与能力由唯一 MiniMax Voice 模板保存。模板路径、能力规格及请求默认值由服务端保存。对话声明接受 `driver`、`operation`、`vision`、`contextWindow` 和 `maxOutputTokens`。
 
 成功：201 `{model,revision}`，revision 为卡片版本。
 
-错误：图片模板缺失或组合不支持时返回 400 `MODEL_USAGE_UNSUPPORTED`，提交 `submitPath`、`paramSpec` 等服务端模板字段返回 400 `BODY_INVALID`。纯扩图模型设置普通图片默认时返回 409 `MODEL_USAGE_UNSUPPORTED`。总开关关闭时返回 403 `CUSTOM_PROVIDER_DISABLED`，回环卡设置图片默认且回环权限关闭时返回 403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。同卡同用途下重复的原始 ID 返回 409 `PROVIDER_MODEL_ALREADY_EXISTS`。
+错误：图片或语音模板缺失或组合不支持时返回 400 `MODEL_USAGE_UNSUPPORTED`，提交 `submitPath`、`paramSpec` 等服务端模板字段返回 400 `BODY_INVALID`。纯扩图模型设置普通图片默认时返回 409 `MODEL_USAGE_UNSUPPORTED`。总开关关闭时返回 403 `CUSTOM_PROVIDER_DISABLED`，回环卡设置图片默认且回环权限关闭时返回 403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。同卡同用途下重复的原始 ID 返回 409 `PROVIDER_MODEL_ALREADY_EXISTS`。
 
 副作用：保存一个模型。原始 ID 区分大小写，未填写的对话上下文与输出上限分别为 128000 和 8192 tokens。
 
@@ -167,7 +167,7 @@ OpenAI Images 模板默认 `1K`，声明 `generate`、`edit` 和同步 `outpaint
 
 身份：持有该卡的登录用户。
 
-输入：要修改的模型字段。可更改展示名称、模型声明、启停或 `isDefault`。修改图片模板时使用 `driver`、`operation`，省略项取已保存值。OpenAI 编辑使用 `image.generate` 模板内的编辑能力。
+输入：要修改的模型字段。可更改展示名称、模型声明、启停或 `isDefault`。修改图片或语音模板时使用 `driver`、`operation`，省略项取已保存值。语音普通属性编辑保留已绑定模板；已存的三种 pending 语音声明仍可改名和停用，但不可运行或设为默认。OpenAI 编辑使用 `image.generate` 模板内的编辑能力。
 
 成功：200 `{model,revision}`。
 
@@ -316,3 +316,29 @@ chat `adaptation.metadata.inputModalities` 是部署声明的输入类型，缺�
 模型 PATCH 仅修改展示、启用或默认等普通属性时保留已有模板；选择键变化时，与既有或本次传入的其余值组合重新匹配。Kling 可仅修改 `submitPath` 在标准与 Omni 间切换。图片模型 POST/PATCH 仍拒绝 `submitPath`。有效视频模板可设个人视频默认，未绑定的旧占位模型不可运行或设为视频默认。
 
 认证方式沿卡片既有 `authMode`，支持 `bearer`、`token` 和 `x-api-key`。视频新受理及实际 POST 前执行总开关、回环策略检查，保留 403 `CUSTOM_PROVIDER_DISABLED` 或 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。已派发的查询与过期结果刷新按冻结卡片 ID 读取当前凭据，并要求 Base URL/authMode 与冻结 endpoint 一致；总开关关闭不终止在途任务。自定义视频不接受 `materials` 认证素材；详细路径、结果下载与凭据边界见[服务商规范](../providers.md#自定义服务商)。
+
+## GET /api/v1/providers/custom/voice-templates
+
+身份：登录用户。
+
+输入：无查询参数。
+
+成功：200 `{templates}`，仅返回 `MiniMax Voice`。模板含 `name`、`driver:minimax-tts`、`operation:audio.tts`、`vendor:custom`、`submitPath:/t2a_v2`、`editPath:null`、`queryPathTemplate:null`、`voicesPath:/get_voice`、`paramSpec`、空 `requestDefaults` 和空 `outputSpec`。两条路径均追加到卡片保存的 Base URL。
+
+通用能力：speed 为 0.5..2、默认 1；volume 为 0.01..10、默认 1；pitch 为 -12..12 的整数、默认 0；格式为 mp3、wav、flac，默认 mp3。文本上限 10000 码点及 81920 字节。统一参数结构的样本预算为 20971520 字节、10..300 秒，不开放自定义克隆。`voiceModify=null`、`emotions=[]`，`textMarkers` 的 pause=false、interjections=[]、segmentedEmotion=false。
+
+错误：401 `UNAUTHORIZED`、405 `METHOD_NOT_ALLOWED`、400 `QUERY_INVALID`。
+
+副作用：只读服务端模板，不解密凭据或联系供应商。新建/显式改选语音模板仅匹配 driver/operation，不接受调用方 submitPath、paramSpec 或其他模板字段。有效默认要求卡片与模型启用、存在 Key 且符合当前回环策略。
+
+## POST /api/v1/providers/custom/voices
+
+身份：持有所选模型所属卡片的登录用户及允许 Origin。
+
+输入：仅 `{modelRef,upstreamId,name}`。modelRef 使用规范引用；所选模型必须绑定唯一自定义 TTS 模板并当前可用。upstreamId 为良构字符串，1..256 UTF-8 字节且无控制字符；名称为非空、无控制字符且最多 100 Unicode 码点的显示名称。
+
+成功：201 统一音色对象，`source=system`、`manual=true`、`present=true`。同卡同来源同 ID 更新名称并保留 voiceRef、收藏及创建时间。
+
+错误：400 `BODY_INVALID`；本人无该模型为 409 `MODEL_NOT_FOUND`；不支持用途、模型停用、卡片停用分别为 409 `MODEL_USAGE_UNSUPPORTED`、`MODEL_DISABLED`、`PROVIDER_DISABLED`；策略封禁保留 403 `CUSTOM_PROVIDER_DISABLED` 或 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。
+
+副作用：仅保存本人插件音色，不验证上游 ID、不调用供应商、不创建克隆、试听或 GC 记录。刷新不覆盖或下架手动音色。删除沿 `DELETE /api/v1/audio/voices/{voiceRef}`，仅本人 manual=true 的自定义行可删，其他自定义引用为 404 `VOICE_NOT_FOUND`；OneLink 删除规则保持原样。

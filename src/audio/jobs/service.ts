@@ -5,9 +5,16 @@ import { isUuidV4 } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { AudioError, audioText, audioParameters, AUDIO_SAMPLE_BYTES } from '../contracts.ts';
-import type { AudioContext, AudioJobView, AudioOperation, AudioParameters } from '../contracts.ts';
+import type {
+  AudioAdmission,
+  AudioContext,
+  AudioJobView,
+  AudioOperation,
+  AudioParameters,
+} from '../contracts.ts';
 import { ProviderError } from '../../providers/contracts.ts';
 import { VoiceError } from '../voices/contracts.ts';
+import type { VoiceRow } from '../voices/contracts.ts';
 import type { ProviderService } from '../../providers/service.ts';
 import { checkWorkbenchAudioMarkers, cloneMetadata, VOICE_PREVIEW_TEXT } from '../workbench.ts';
 import { AssetError } from '../../assets/contracts.ts';
@@ -15,10 +22,37 @@ import type { AssetObjectStore } from '../../assets/contracts.ts';
 import type { AudioBusinessHistory, AudioStore, AudioJobViewRow } from './store.ts';
 import type { submitAudio, downloadAudio } from '../../integrations/onelink/audio.ts';
 import { createAudioExecution } from './execution.ts';
-import type { AudioAssets, AudioInspector } from './execution.ts';
+import type { AudioAssets, AudioInspector, AudioExecutionProvider } from './execution.ts';
 import { audioSampleFingerprint, freezeAudioSample, inspectCloneSample } from './sample.ts';
 
 const log = createLogger('app', 'audio-jobs');
+
+export interface AudioJobProvider extends AudioExecutionProvider {
+  snapshotAudio(
+    actor: { userId: string },
+    modelRef: string,
+    operation: AudioOperation,
+  ): Promise<AudioAdmission>;
+  resolveAudioVoice(
+    owner: string,
+    voiceRef: string,
+    admission: AudioAdmission,
+  ): Promise<Pick<VoiceRow, 'upstream_id' | 'name' | 'source'>>;
+  listAudioModels: ProviderService['listAudioModels'];
+  ttsModelCatalog: ProviderService['ttsModelCatalog'];
+  voices: {
+    list(owner: string, query: URLSearchParams): ReturnType<ProviderService['voices']['list']>;
+    get(
+      owner: string,
+      id: string,
+    ): Promise<
+      Pick<
+        Awaited<ReturnType<ProviderService['voices']['get']>>,
+        'voiceRef' | 'name' | 'available' | 'generationAvailable'
+      >
+    >;
+  };
+}
 
 export type FrozenAudioContext = Omit<AudioContext, 'sample'> & {
   sample?: NonNullable<AudioContext['sample']> & { fingerprint: string };
@@ -135,7 +169,7 @@ function view(job: AudioJobViewRow): AudioJobView {
 /** Tracks HTTP admissions and drains claimed jobs before closing the media client. */
 export function createAudioJobService(
   store: AudioStore,
-  providers: ProviderService,
+  providers: AudioJobProvider,
   objects: AssetObjectStore,
   media: AudioInspector,
   assets: AudioAssets,

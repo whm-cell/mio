@@ -10,8 +10,28 @@ import type { ProviderPrincipal } from '../providers/contracts.ts';
 import type { ProviderService } from '../providers/service.ts';
 
 const BASE = '/api/v1/audio';
+type AudioHttpProvider = Pick<ProviderService, 'listVoiceModels'> & {
+  voices: {
+    list(
+      owner: string,
+      query: URLSearchParams,
+      generationEnabled?: boolean,
+    ): ReturnType<ProviderService['voices']['list']>;
+    get: ProviderService['voices']['get'];
+    favorite: ProviderService['voices']['favorite'];
+    delete: ProviderService['voices']['delete'];
+    refresh(
+      owner: string,
+      modelRef?: string,
+    ): Promise<
+      Omit<Awaited<ReturnType<ProviderService['voices']['refresh']>>, 'source'> & {
+        source: 'local' | 'upstream';
+      }
+    >;
+  };
+};
 export function createAudioHandler(
-  service: ProviderService,
+  service: AudioHttpProvider,
   identity: (headers: Headers) => Promise<ProviderPrincipal | null>,
   origins: readonly string[],
   jobs?: AudioJobService,
@@ -136,7 +156,7 @@ export function createAudioHandler(
           (body.modelRef !== undefined && typeof body.modelRef !== 'string')
         )
           return fail(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
-        return send(await service.voices.refresh(actor.userId));
+        return send(await service.voices.refresh(actor.userId, body.modelRef));
       }
       if (request.method === 'GET')
         return send(await service.voices.get(actor.userId, match![1]!, generationEnabled));

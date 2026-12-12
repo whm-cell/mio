@@ -7,6 +7,7 @@ import {
 const businessTables = [
   'mio_custom_provider_configs',
   'mio_custom_provider_models',
+  'mio_custom_provider_voices',
   'mio_custom_provider_active_defaults',
 ] as const;
 const schemaTables = ['mio_custom_provider_policy', ...businessTables];
@@ -82,6 +83,24 @@ CREATE UNIQUE INDEX IF NOT EXISTS mio_custom_provider_models_default
 CREATE INDEX IF NOT EXISTS mio_custom_provider_models_owner_batch
   ON mio_custom_provider_models(owner_id,model_key);
 
+CREATE TABLE IF NOT EXISTS mio_custom_provider_voices (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  provider_id uuid NOT NULL REFERENCES mio_custom_provider_configs(id) ON DELETE CASCADE,
+  owner_id text NOT NULL,
+  source text NOT NULL CHECK(source IN ('system','voice_cloning','voice_generation')),
+  upstream_id text COLLATE "C" NOT NULL CHECK(octet_length(upstream_id) BETWEEN 1 AND 256 AND upstream_id !~ '[[:cntrl:]]'),
+  name text NOT NULL CHECK(char_length(name) BETWEEN 1 AND 100),
+  descriptions jsonb NOT NULL DEFAULT '[]'::jsonb CHECK(jsonb_typeof(descriptions)='array'),
+  favorite boolean NOT NULL DEFAULT false,
+  present boolean NOT NULL DEFAULT true,
+  manual boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  UNIQUE(provider_id,source,upstream_id)
+);
+CREATE INDEX IF NOT EXISTS mio_custom_provider_voices_owner_page
+  ON mio_custom_provider_voices(owner_id,created_at DESC,id DESC);
+
 CREATE TABLE IF NOT EXISTS mio_custom_provider_active_defaults (
   owner_id text NOT NULL,
   usage text NOT NULL CHECK(usage IN ('chat','image','video','voice','music')),
@@ -92,7 +111,7 @@ CREATE TABLE IF NOT EXISTS mio_custom_provider_active_defaults (
 );
 ${accountClosureTriggersSQL(businessTables.map((table) => [table, 'owner_id']))}`;
 
-/** All four plugin tables are installed together. A partial install requires migration. */
+/** All plugin tables are installed together. A partial install requires migration. */
 export async function checkCustomProviderSchema(db: Pick<Pool, 'query'>): Promise<void> {
   const { rows } = await db.query<{ count: number; has_loopback_column: boolean }>(
     `SELECT count(*)::int AS count, EXISTS (

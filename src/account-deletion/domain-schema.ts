@@ -69,6 +69,7 @@ export const accountClosureTables: readonly (readonly [string, string, string?])
   ['mio_provider_voices', 'mio_provider_configs', 'provider_id'],
   ['mio_custom_provider_configs', 'owner_id'],
   ['mio_custom_provider_models', 'owner_id'],
+  ['mio_custom_provider_voices', 'owner_id'],
   ['mio_custom_provider_active_defaults', 'owner_id'],
   ['mio_audio_jobs', 'owner_id'],
   ['mio_audio_records', 'owner_id'],

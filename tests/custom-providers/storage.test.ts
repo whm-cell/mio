@@ -69,7 +69,7 @@ it('applies an independent idempotent migration, leaves hot policy off without a
           AND tablename LIKE 'mio_custom_provider_%') AS custom_tables,
         (SELECT count(*)::int FROM mio_custom_provider_policy) AS policy_rows`,
     );
-    expect(existing).toEqual({ onelink: null, admin: null, custom_tables: 4, policy_rows: 0 });
+    expect(existing).toEqual({ onelink: null, admin: null, custom_tables: 5, policy_rows: 0 });
     const store = await createCustomProviderStore(f.config);
     try {
       expect(await store.policy()).toEqual({

@@ -17,6 +17,7 @@ import type {
 import { requireCustomProviderTarget } from '../storage/input.ts';
 import { findCustomImageTemplate } from './image.ts';
 import { findCustomVideoTemplate } from './video.ts';
+import { findCustomVoiceTemplate } from './voice.ts';
 import { isCustomVideoProtocolModelId } from '../../generations/video/driver-capabilities.ts';
 
 const operations: Record<Exclude<Category, 'image'>, readonly string[]> = {
@@ -89,9 +90,16 @@ export function declareCustomModel(
         (input.driver === undefined ||
           input.operation === undefined ||
           input.submitPath === undefined)));
+  const voice = usage === 'voice' ? findCustomVoiceTemplate(driver, operation) : undefined;
+  const selectsVoiceTemplate =
+    usage === 'voice' && (!previous || input.driver !== undefined || input.operation !== undefined);
+  const invalidVoiceTemplate =
+    selectsVoiceTemplate &&
+    (!voice || (!previous && (input.driver === undefined || input.operation === undefined)));
   if (
     invalidImageTemplate ||
     invalidVideoTemplate ||
+    invalidVoiceTemplate ||
     (usage !== 'image' && !operations[usage].includes(operation)) ||
     isChat !== isCustomChatProtocol(driver) ||
     (!isChat &&
@@ -100,7 +108,9 @@ export function declareCustomModel(
         input.maxOutputTokens !== undefined))
   ) {
     throw new ProviderError(
-      usage === 'image' || usage === 'video' ? HTTP_STATUS.BAD_REQUEST : HTTP_STATUS.CONFLICT,
+      usage === 'image' || usage === 'video' || usage === 'voice'
+        ? HTTP_STATUS.BAD_REQUEST
+        : HTTP_STATUS.CONFLICT,
       'MODEL_USAGE_UNSUPPORTED',
     );
   }
@@ -108,25 +118,27 @@ export function declareCustomModel(
   const submitPath = isCustomChatProtocol(driver)
     ? chatPaths[driver]
     : (image?.submitPath ??
+      voice?.submitPath ??
       (selectsVideoTemplate ? video?.submitPath : undefined) ??
       previous?.submitPath ??
       null);
   const ordinaryImage = usage === 'image' && operation === 'image.generate' && submitPath !== null;
   const ordinaryVideo = video !== undefined;
+  const ordinaryVoice = voice !== undefined;
   if (input.isDefault === true) {
     if (!(
       isCustomModelRunnable(provider, { usage, operation, driver, enabled }) ||
-      ((ordinaryImage || ordinaryVideo || usage === 'music') &&
+      ((ordinaryImage || ordinaryVideo || ordinaryVoice || usage === 'music') &&
         provider.enabled &&
         provider.hasKey &&
         enabled)
     )) {
       throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_USAGE_UNSUPPORTED');
     }
-    if (ordinaryImage || ordinaryVideo)
+    if (ordinaryImage || ordinaryVideo || ordinaryVoice)
       requireCustomProviderTarget(provider.baseUrl, allowLoopback);
   }
-  const media = image ?? (selectsVideoTemplate ? video : undefined);
+  const media = image ?? voice ?? (selectsVideoTemplate ? video : undefined);
   return {
     operation,
     driver,
@@ -138,7 +150,9 @@ export function declareCustomModel(
           ? ordinaryImage && enabled
           : usage === 'video'
             ? ordinaryVideo && enabled
-            : true)),
+            : usage === 'voice'
+              ? ordinaryVoice && enabled
+              : true)),
     submitPath,
     editPath: media ? media.editPath : (previous?.editPath ?? null),
     queryPathTemplate: media ? media.queryPathTemplate : (previous?.queryPathTemplate ?? null),

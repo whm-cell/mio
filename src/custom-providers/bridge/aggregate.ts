@@ -16,6 +16,8 @@ import { chooseProviderDefault, customMusicSelectable } from './defaults.ts';
 import type { CustomModelGroup } from './defaults.ts';
 import { catalogCustomImageRoutes } from './image.ts';
 import { catalogCustomVideoRoutes } from './video.ts';
+import { catalogCustomAudioRoutes } from './audio.ts';
+import type { CustomVoiceTemplate } from '../templates/voice.ts';
 
 export async function readCustomModelGroups(
   store: CustomProviderStore,
@@ -39,6 +41,7 @@ export async function readCustomModelGroups(
       models,
       imageRoutes: catalogCustomImageRoutes(provider, models, allowImageLoopback),
       videoRoutes: catalogCustomVideoRoutes(provider, models, allowImageLoopback),
+      voiceRoutes: catalogCustomAudioRoutes(provider, models, allowImageLoopback),
     };
   });
 }
@@ -61,6 +64,7 @@ function customItem(
   chatRunnable: boolean,
   imageRoute: ImageRouteConfig | undefined,
   videoRoute: VideoRouteConfig | undefined,
+  voiceRoute: CustomVoiceTemplate | undefined,
   defaults: readonly ModelDefaultView[],
 ) {
   const unavailableReason = chatRunnable ? null : 'ADAPTER_PENDING';
@@ -108,6 +112,13 @@ function customItem(
       enabled: videoRoute !== undefined,
       runnable: videoRoute !== undefined,
       unavailableReason: videoRoute ? null : 'ADAPTER_PENDING',
+    },
+    voice: {
+      enabled: voiceRoute !== undefined,
+      runnable: voiceRoute !== undefined,
+      generationAvailable: voiceRoute !== undefined,
+      unavailableReason: voiceRoute ? null : 'ADAPTER_PENDING',
+      adaptation: voiceRoute ? adaptation : null,
     },
     ...(chatRunnable && { reasoning: metadata.reasoning ?? { supported: false } }),
     ...(model.usage === 'music' && {
@@ -163,7 +174,7 @@ export function aggregateCatalog(
       providerKind: 'onelink' as const,
       providerName: 'OneLinkAI',
     }));
-  const custom = groups.flatMap(({ provider, models, imageRoutes, videoRoutes }) =>
+  const custom = groups.flatMap(({ provider, models, imageRoutes, videoRoutes, voiceRoutes }) =>
     models
       .filter((model) => category === undefined || model.usage === category)
       .flatMap((model) => {
@@ -171,8 +182,23 @@ export function aggregateCatalog(
         const imageRoute =
           model.operation === 'image.generate' ? imageRoutes?.get(model.modelKey) : undefined;
         const videoRoute = videoRoutes?.get(model.modelKey);
-        return chatRunnable || imageRoute || videoRoute || customMusicSelectable(provider, model)
-          ? [customItem(provider, model, chatRunnable, imageRoute, videoRoute, defaults)]
+        const voiceRoute = voiceRoutes?.get(model.modelKey);
+        return chatRunnable ||
+          imageRoute ||
+          videoRoute ||
+          voiceRoute ||
+          customMusicSelectable(provider, model)
+          ? [
+              customItem(
+                provider,
+                model,
+                chatRunnable,
+                imageRoute,
+                videoRoute,
+                voiceRoute,
+                defaults,
+              ),
+            ]
           : [];
       }),
   );

@@ -18,7 +18,7 @@ export async function revokeCustomProviderAccount(
   return { done: true, remaining: 0 };
 }
 
-/** Drain model rows first so the provider FK never cascades an unbounded cleanup batch. */
+/** Drain child rows first so provider FKs never cascade an unbounded cleanup batch. */
 export async function deleteCustomProviderAccount(store: AccountDomainStore, owner: string) {
   return store.batch(owner, 'custom-providers', async (client) => {
     await client.query('DELETE FROM mio_custom_provider_active_defaults WHERE owner_id=$1', [
@@ -31,15 +31,22 @@ export async function deleteCustomProviderAccount(store: AccountDomainStore, own
       [owner],
     );
     await client.query(
+      `DELETE FROM mio_custom_provider_voices WHERE id IN (
+        SELECT id FROM mio_custom_provider_voices WHERE owner_id=$1 ORDER BY id LIMIT 100
+      )`,
+      [owner],
+    );
+    await client.query(
       `DELETE FROM mio_custom_provider_configs p WHERE owner_id=$1 AND NOT EXISTS (
         SELECT 1 FROM mio_custom_provider_models m WHERE m.provider_id=p.id
-      )`,
+      ) AND NOT EXISTS (SELECT 1 FROM mio_custom_provider_voices v WHERE v.provider_id=p.id)`,
       [owner],
     );
     const { rows } = await client.query<{ remaining: number }>(
       `SELECT (
         (SELECT count(*) FROM mio_custom_provider_configs WHERE owner_id=$1) +
         (SELECT count(*) FROM mio_custom_provider_models WHERE owner_id=$1) +
+        (SELECT count(*) FROM mio_custom_provider_voices WHERE owner_id=$1) +
         (SELECT count(*) FROM mio_custom_provider_active_defaults WHERE owner_id=$1)
       )::int AS remaining`,
       [owner],

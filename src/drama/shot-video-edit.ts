@@ -61,7 +61,9 @@ export async function planShotVideoEdit(
     spec.maxInputs < 1 ||
     (mode === 'video_edit'
       ? route.driver !== 'happyhorse-videos' || !spec.audioSettings.includes('origin')
-      : route.driver !== 'volcengine-ark-videos' ||
+      : route.providerKind !== 'onelink' ||
+        route.vendor !== 'volcengine' ||
+        route.driver !== 'volcengine-ark-videos' ||
         !seedanceEditModels.has(route.modelId) ||
         !spec.generateAudio ||
         !durations.length ||

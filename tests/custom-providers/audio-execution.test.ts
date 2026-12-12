@@ -47,7 +47,7 @@ async function fixture(legacy = false) {
     foreign = { userId: randomUUID(), sessionId: 'foreign' };
   const bytes = Buffer.from('controlled custom audio output');
   const reply = {
-    mode: 'hex' as 'hex' | 'url' | 'unknown',
+    mode: 'hex' as 'hex' | 'url' | 'unknown' | '421',
     voices: ['voice-a', 'voice-b'],
     generationGate: undefined as Promise<void> | undefined,
   };
@@ -82,11 +82,13 @@ async function fixture(legacy = false) {
       } else if (url.pathname.endsWith('/t2a_v2')) {
         generations.push({
           path: url.pathname,
-          body: JSON.parse(content.toString()),
+          body: content.length ? JSON.parse(content.toString()) : null,
           auth: request.headers.authorization,
         });
         await reply.generationGate;
-        if (reply.mode === 'unknown') response.writeHead(200).end('{unreadable acknowledgement');
+        if (reply.mode === '421') response.writeHead(421).end();
+        else if (reply.mode === 'unknown')
+          response.writeHead(200).end('{unreadable acknowledgement');
         else
           response.writeHead(200, { 'content-type': 'application/json' }).end(
             JSON.stringify({
@@ -437,21 +439,32 @@ it.each(['global', 'loopback'] as const)(
   },
 );
 
-it('keeps an unreadable submission unknown under the original request identity without repeating its POST', async () => {
-  const f = await fixture();
-  f.reply.mode = 'unknown';
-  const response = await f.request('/api/v1/audio/jobs', 'POST', f.body);
-  expect(response.status, await response.clone().text()).toBe(202);
-  const id = (await response.json()).jobId;
-  expect(await f.wait(id, 'unknown')).toMatchObject({ errorCode: 'AUDIO_SUBMIT_UNKNOWN' });
-  expect(f.generations).toHaveLength(1);
-  expect(await (await f.request('/api/v1/audio/jobs', 'POST', f.body)).json()).toMatchObject({
-    jobId: id,
-    status: 'unknown',
-  });
-  expect(f.generations).toHaveLength(1);
-  expect(f.uploads).toEqual([]);
-});
+it.each(['unknown', '421'] as const)(
+  'keeps a %s submission unknown under the original request identity without repeating its POST',
+  async (mode) => {
+    const f = await fixture();
+    f.reply.mode = mode;
+    const response = await f.request('/api/v1/audio/jobs', 'POST', f.body);
+    expect(response.status, await response.clone().text()).toBe(202);
+    const id = (await response.json()).jobId;
+    expect(await f.wait(id, 'unknown')).toMatchObject({
+      errorCode: 'AUDIO_SUBMIT_UNKNOWN',
+      recoverable: false,
+      assetIds: [],
+    });
+    expect(f.generations).toHaveLength(1);
+    await expect(f.jobs.recover(f.actor, id)).rejects.toMatchObject({
+      code: 'AUDIO_SUBMIT_UNKNOWN',
+    });
+    expect(await (await f.request('/api/v1/audio/jobs', 'POST', f.body)).json()).toMatchObject({
+      jobId: id,
+      status: 'unknown',
+    });
+    expect(f.generations).toHaveLength(1);
+    expect(f.generations[0]!.body).toMatchObject({ text: f.body.text });
+    expect(f.uploads).toEqual([]);
+  },
+);
 
 it('uses actual audio HTTP modelRef/list/refresh/favorite/delete boundaries and rejects custom cloning before samples', async () => {
   const f = await fixture();

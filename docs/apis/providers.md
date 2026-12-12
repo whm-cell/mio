@@ -73,25 +73,25 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 身份：持有该卡的登录用户。
 
-输入：`expectedRevision` 和至少一个要更新的配置字段。名称、地址、协议、认证方式、启停、顺位和水印可单独修改。提交 `baseUrl` 或 `enabled: true` 时校验最终 Base URL，省略地址时使用已保存值。回环开关关闭后，仍可停用已有回环卡，修改名称、协议、认证方式、顺位和水印，也可将地址改为公网地址。
+输入：`expectedRevision` 和至少一个要更新的配置字段。可修改名称、同源地址、协议、认证方式、启停、顺位和水印。提交 `baseUrl` 或 `enabled: true` 时校验最终地址。回环权限关闭后，省略地址仍可停用回环卡、修改名称、协议、认证方式、顺位和水印。跨源迁移须在下方换密接口同时提交目标地址和新 Key。
 
 成功：200 返回更新后的卡片。
 
-错误：总开关关闭时返回 403 `CUSTOM_PROVIDER_DISABLED`，最终地址为回环且回环开关关闭时返回 403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。非法地址返回 400 `PROVIDER_BASE_URL_INVALID`，修订冲突返回 409 `PROVIDER_REVISION_CONFLICT`。
+错误：携带 `apiKey` 返回 400 `BODY_INVALID`。总开关关闭返回 403 `CUSTOM_PROVIDER_DISABLED`，修订冲突返回 409 `PROVIDER_REVISION_CONFLICT`。地址校验先拒绝非法地址（400 `PROVIDER_BASE_URL_INVALID`）和未获许可的回环地址（403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`），再比较规范化后的 `URL.origin`。协议、主机或有效端口改变返回 400 `PROVIDER_CREDENTIAL_REQUIRED`。
 
-副作用：更新本卡并推进 revision。当前地址或认证方式与受理时冻结的值不一致，原异步图片任务续查时返回 `IMAGE_CREDENTIAL_UNAVAILABLE`。
+副作用：更新本卡并推进 `revision`，保留原凭据及 `credentialVersion`。地址、协议或认证方式改变时清空连接测试结果。当前地址或认证方式与受理时冻结的值不一致，原异步图片任务续查时返回 `IMAGE_CREDENTIAL_UNAVAILABLE`。
 
 ## PUT /api/v1/providers/custom/{id}/credential
 
 身份：持有该卡的登录用户。
 
-输入：`{expectedRevision,apiKey}`。
+输入：必填 `expectedRevision` 和 `apiKey`。同层可选字段仅限 `displayName`、`baseUrl`、`defaultProtocol`、`authMode`，字段规则与创建卡片相同。省略的字段保留原值。支持仅换密，也可同时更改地址（含跨源）、名称、协议和认证方式。
 
 成功：200 返回脱敏卡片。
 
-错误：403 `CUSTOM_PROVIDER_DISABLED` 或 409 `PROVIDER_REVISION_CONFLICT`。
+错误：额外字段、缺少必填字段、空 Key 或掩码 `********` 返回 400 `BODY_INVALID`。总开关关闭返回 403 `CUSTOM_PROVIDER_DISABLED`，修订冲突返回 409 `PROVIDER_REVISION_CONFLICT`。校验最终地址时，非法地址返回 400 `PROVIDER_BASE_URL_INVALID`，未获许可的回环地址返回 403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。
 
-副作用：轮换卡片凭据并更新版本。
+副作用：在同一事务中一次写入配置和加密凭据，`revision`、`credentialVersion` 各加一，清空连接测试结果。失败时两者均不写入。保存不触发上游请求。
 
 ## DELETE /api/v1/providers/custom/{id}
 
@@ -113,7 +113,7 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 成功：200 `{provider,status,checkedAt,error,discoveryAvailable,ids,suggestedIds}`。OpenAI 兼容接口读取 `<baseUrl>/models`。Anthropic 中转返回 404 或 405 时，`status=connected` 表示地址可达，`discoveryAvailable=false`，用户可手动录入模型。凭据验证和模型执行需以上游对应请求的结果为准。
 
-错误：总开关关闭时返回 403 `CUSTOM_PROVIDER_DISABLED`，回环卡在回环开关关闭时返回 403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。上游检查失败时查看脱敏结果。
+错误：总开关关闭时返回 403 `CUSTOM_PROVIDER_DISABLED`，回环卡在回环开关关闭时返回 403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。测试期间卡片修订变化时返回 409 `PROVIDER_REVISION_CONFLICT`，旧结果不会覆盖新配置。上游检查失败时查看脱敏结果。
 
 副作用：在策略允许后发起一次有界探测并记录本次状态。模型由用户显式选择后导入。
 

@@ -137,8 +137,8 @@ async function dispatch(
       return store.patchProvider(owner, route.id, revision, patch);
     }
     case 'credential': {
-      const { revision, apiKey } = parseProviderCredential(body);
-      return store.putCredential(owner, route.id, revision, apiKey);
+      const { revision, apiKey, patch } = parseProviderCredential(body);
+      return store.putCredential(owner, route.id, revision, apiKey, patch);
     }
     case 'test':
       if (Object.keys(body).length)

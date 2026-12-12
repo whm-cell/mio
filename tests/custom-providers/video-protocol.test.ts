@@ -316,6 +316,33 @@ describe('custom video protocol over a frozen endpoint', () => {
   );
 
   it.each([
+    { name: 'models/other/operations/op-1', done: true },
+    { name: 'models/google%2Fveo/operations/other', done: true },
+    { name: 'operations/op-1', done: false },
+    { name: '/v1beta/operations/other' },
+    { name: null, done: true, error: {} },
+    { name: {}, done: false },
+    { name: '', done: true },
+    { name: 'https://other.fixture/operations/op-1', done: true },
+    { name: 'models/google%ZZveo/operations/op-1', done: true },
+  ])('checks Veo identity before status, errors and media for %j', async (query) => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
+      Response.json({
+        ...query,
+        response: { generatedVideos: [{ video: { uri: 'https://media.fixture/veo.mp4' } }] },
+      }),
+    );
+    const protocol = createVideoProtocol(route('veo-videos'), 'google/veo', fetcher, endpoint);
+    const task = '/models/google%2Fveo/operations/op-1';
+    expect(await protocol.query(task, key, signal)).toEqual({
+      state: 'unknown',
+      code: 'VIDEO_QUERY_IDENTITY_INVALID',
+    });
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(String(fetcher.mock.calls[0]![0])).toBe(endpoint.baseUrl + task);
+  });
+
+  it.each([
     [
       'https://video.fixture/files/output.mp4',
       { state: 'failed', code: 'VIDEO_AUTHENTICATED_RESULT_UNSUPPORTED' },

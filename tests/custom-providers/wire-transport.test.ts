@@ -3,6 +3,11 @@ import { createServer } from 'node:http';
 import type { LookupFunction } from 'node:net';
 import { Agent, MockAgent, Response as UndiciResponse } from 'undici';
 import { expect, it, vi } from 'vitest';
+import { customVideoTemplates } from '../../src/custom-providers/templates/video.ts';
+import { customVoiceTemplates } from '../../src/custom-providers/templates/voice.ts';
+import { submitAudio } from '../../src/integrations/onelink/audio.ts';
+import { createVideoProtocol } from '../../src/integrations/onelink/video/index.ts';
+import { singleUseSubmissionFetch } from '../../src/integrations/outbound/http.ts';
 import {
   createCustomProviderFetch,
   parseCustomProviderBaseUrl,
@@ -135,6 +140,122 @@ it('permits a real loopback connection only through an authorized custom fetch',
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+it.each(['ok', '421', 'timeout', 'disconnect'] as const)(
+  'sends one physical custom video and TTS POST each on %s',
+  async (mode) => {
+    const posts: unknown[] = [];
+    const server = createServer((request, response) => {
+      // Count headers immediately. A second empty or aborted request is still a dispatch.
+      const post = {
+        method: request.method,
+        path: request.url,
+        type: request.headers['content-type'],
+        length: request.headers['content-length'],
+        bytes: 0,
+        aborted: false,
+      };
+      posts.push(post);
+      request.on('data', (chunk: Buffer) => {
+        post.bytes += chunk.byteLength;
+      });
+      request.on('aborted', () => {
+        post.aborted = true;
+      });
+      request.on('end', () => {
+        if (mode === 'timeout') return;
+        if (mode === 'disconnect') return response.destroy();
+        const reply =
+          request.url === '/v1/t2a_v2'
+            ? { base_resp: { status_code: 0 }, data: { audio: '494433' } }
+            : { id: 'video-task' };
+        response.writeHead(mode === '421' ? 421 : 200).end(JSON.stringify(reply));
+      });
+    });
+    const { port } = await listenLoopback(server);
+    const endpoint = {
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      allowLoopback: true,
+      authMode: 'bearer',
+    } as const;
+    const outbound = createCustomProviderFetch({
+      allowLoopback: true,
+      timeoutMs: mode === 'timeout' ? 500 : 5000,
+    });
+    const transport = vi.fn(singleUseSubmissionFetch(outbound));
+    const signal = new AbortController().signal;
+    const key = 'fixture-key';
+    try {
+      const video = createVideoProtocol(
+        customVideoTemplates[0]!,
+        'vendor/ark',
+        transport,
+        endpoint,
+      );
+      const result = await video.submit({ mode: 'text_to_video', prompt: '风景' }, {}, key, signal);
+      expect(result).toEqual(
+        mode === 'ok'
+          ? { state: 'submitted', upstreamTaskId: 'video-task' }
+          : { state: 'unknown', code: 'VIDEO_SUBMISSION_UNKNOWN' },
+      );
+
+      const tts = customVoiceTemplates[0]!;
+      const speech = submitAudio(
+        {
+          providerKind: 'custom',
+          providerConfigId: 'fixture',
+          credentialVersion: 1,
+          credential: {
+            cipherFormat: 1,
+            masterKeyId: 'fixture',
+            nonce: '',
+            ciphertext: '',
+            authTag: '',
+          },
+          endpoint,
+          modelRef: 'custom:model:fixture',
+          modelId: 'speech-custom',
+          catalogVersion: null,
+          adaptationVersion: 1,
+          operation: 'tts',
+          submitPath: tts.submitPath,
+          capabilities: tts.paramSpec,
+        },
+        key,
+        {
+          text: '声音',
+          upstreamVoiceId: 'voice-a',
+          parameters: { format: 'wav', speed: 1, volume: 1, pitch: 0 },
+        },
+        signal,
+        transport,
+      );
+      if (mode === 'ok') await expect(speech).resolves.toEqual({ bytes: Buffer.from('ID3') });
+      else if (mode === '421')
+        await expect(speech).rejects.toMatchObject({ code: 'AUDIO_SUBMIT_UNKNOWN' });
+      else
+        await expect(speech).rejects.toThrow(
+          mode === 'timeout' ? 'PUBLIC_HTTPS_TIMEOUT' : 'PUBLIC_HTTPS_REQUEST_FAILED',
+        );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    expect(transport).toHaveBeenCalledTimes(2);
+    expect(posts).toEqual(
+      transport.mock.calls.map(([url, options]) => {
+        const bytes = Buffer.byteLength(String(options?.body));
+        return {
+          method: 'POST',
+          path: new URL(String(url)).pathname,
+          type: 'application/json',
+          length: String(bytes),
+          bytes,
+          aborted: false,
+        };
+      }),
+    );
+  },
+);
 
 it('keeps the public HTTPS URL checks used by site images', () => {
   const suffix = '/logo.png?version=2#brand';

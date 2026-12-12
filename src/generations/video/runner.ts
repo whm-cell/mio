@@ -8,7 +8,10 @@ import type {
   CustomProviderEndpoint,
   ImageTaskCredentialTarget,
 } from '../../providers/contracts.ts';
-import { createCustomProviderFetch } from '../../integrations/outbound/http.ts';
+import {
+  createCustomProviderFetch,
+  singleUseSubmissionFetch,
+} from '../../integrations/outbound/http.ts';
 import type { ProviderService } from '../../providers/service.ts';
 import type { VideoExecutionStore } from './execution-store.ts';
 import type {
@@ -348,12 +351,13 @@ export function createVideoRunner(
     const route = row.route_snapshot;
     const endpoint = row.admitted.endpoint;
     const outbound = outboundFor(endpoint);
+    const post = endpoint ? singleUseSubmissionFetch(outbound) : outbound;
     const protocol = transports.protocol(
       route.route,
       route.modelId,
       async (url, options) => {
         bounded.throwIfAborted();
-        return outbound(url, options);
+        return post(url, options);
       },
       endpoint,
     );

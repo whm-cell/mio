@@ -221,6 +221,32 @@ function boundedResponse(
   return new Response(stream, { status: response.status, headers });
 }
 
+/** Fetch can re-dispatch a reusable body on HTTP 421. Stream the submission exactly once. */
+export function singleUseSubmissionFetch(outbound: typeof fetch): typeof fetch {
+  return async (url, options) => {
+    if (typeof options?.body === 'string') {
+      const bytes = Buffer.from(options.body);
+      const headers = new Headers(options.headers);
+      headers.set('Content-Length', String(bytes.length));
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(bytes);
+          controller.close();
+        },
+      });
+      const once = { ...options, headers, body, duplex: 'half' };
+      return outbound(url, once);
+    }
+    if (options?.body instanceof FormData) {
+      const request = new Request(url, options);
+      // Retain the boundary that the Request chose for this encoded body.
+      const once = { ...options, headers: request.headers, body: request.body, duplex: 'half' };
+      return outbound(url, once);
+    }
+    return outbound(url, options);
+  };
+}
+
 /** The caller must authorize loopback before constructing a custom provider transport. */
 export function createCustomProviderFetch({
   allowLoopback,

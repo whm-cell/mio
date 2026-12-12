@@ -184,6 +184,140 @@ it('applies login, origin, strict body parsing, CAS and hot-policy gates at the 
   }
 });
 
+it('requires a credential on origin changes and restricts the rotation body to connection fields', async () => {
+  const upstream = vi.fn<typeof fetch>();
+  const f = await fixture(upstream);
+  try {
+    await f.switchPolicy(true, 0);
+    const card = await (await f.request('/custom', 'POST', cardInput)).json();
+    const address = `/custom/${card.id}`;
+    const credential = `${address}/credential`;
+    for (const baseUrl of [
+      'http://relay.example.com/v1',
+      'https://other.example.com/v1',
+      'https://relay.example.com:8443/v1',
+    ])
+      await expectError(
+        await f.request(address, 'PATCH', { expectedRevision: 1, baseUrl, displayName: 'Changed' }),
+        400,
+        'PROVIDER_CREDENTIAL_REQUIRED',
+      );
+    const rotation = { expectedRevision: 1, apiKey: 'replacement-key' };
+    for (const [baseUrl, status, code] of [
+      ['https://169.254.169.254/v1', 400, 'PROVIDER_BASE_URL_INVALID'],
+      ['http://localhost:8080/v1', 403, 'CUSTOM_PROVIDER_LOOPBACK_DISABLED'],
+    ] as const) {
+      await expectError(
+        await f.request(address, 'PATCH', { expectedRevision: 1, baseUrl }),
+        status,
+        code,
+      );
+      await expectError(await f.request(credential, 'PUT', { ...rotation, baseUrl }), status, code);
+    }
+    for (const extra of [
+      { enabled: false },
+      { sortOrder: 1 },
+      { defaultImageWatermark: true },
+      { defaultVideoWatermark: false },
+      { patch: { displayName: 'nested' } },
+      { displayName: ' ' },
+      { defaultProtocol: 'unknown' },
+      { authMode: 'unknown' },
+      { baseUrl: null },
+      { apiKey: undefined },
+      { apiKey: '' },
+      { apiKey: '********' },
+      { expectedRevision: undefined },
+    ])
+      await expectError(
+        await f.request(credential, 'PUT', { ...rotation, ...extra }),
+        400,
+        'BODY_INVALID',
+      );
+    await expectError(
+      await f.request(credential, 'PUT', rotation, 'bob'),
+      404,
+      'PROVIDER_NOT_CONFIGURED',
+    );
+    expect(await f.store.listProviders('alice')).toEqual([{ ...card, modelCount: 0 }]);
+    const changed = await f.request(address, 'PATCH', {
+      expectedRevision: 1,
+      baseUrl: 'HTTPS://RELAY.EXAMPLE.COM:443/v2///',
+    });
+    expect(changed.status).toBe(200);
+    const baseUrl = 'https://relay.example.com/v2';
+    expect(await changed.json()).toMatchObject({ baseUrl, revision: 2, credentialVersion: 1 });
+    expect(await f.store.testTarget('alice', card.id)).toMatchObject({
+      apiKey: cardInput.apiKey,
+      endpoint: { baseUrl },
+    });
+    const rotated = await f.request(credential, 'PUT', { ...rotation, expectedRevision: 2 });
+    expect(rotated.status).toBe(200);
+    expect(await rotated.json()).toMatchObject({ baseUrl, revision: 3, credentialVersion: 2 });
+    expect(upstream).not.toHaveBeenCalled();
+  } finally {
+    await f.close();
+  }
+});
+
+it('pairs each connection test with its saved endpoint and key and discards a stale result', async () => {
+  const reply = Promise.withResolvers<Response>();
+  const upstream = vi.fn<typeof fetch>().mockReturnValueOnce(reply.promise);
+  const f = await fixture(upstream);
+  try {
+    await f.switchPolicy(true, 0);
+    const card = await (await f.request('/custom', 'POST', cardInput)).json();
+    const address = `/custom/${card.id}`;
+    const pending = f.request(`${address}/test`, 'POST');
+    await vi.waitFor(() => expect(upstream).toHaveBeenCalledTimes(1));
+    expect(upstream.mock.calls[0]?.[0]).toBe('https://relay.example.com/v1/models');
+    expect(new Headers(upstream.mock.calls[0]?.[1]?.headers).get('authorization')).toBe(
+      `Bearer ${cardInput.apiKey}`,
+    );
+    const fields = {
+      displayName: 'New relay',
+      baseUrl: 'https://next.example.com/v2',
+      authMode: 'x-api-key',
+      defaultProtocol: 'anthropic-messages',
+    };
+    const apiKey = 'next-private-key';
+    const saved = await f.request(`${address}/credential`, 'PUT', {
+      ...fields,
+      baseUrl: fields.baseUrl + '/',
+      apiKey,
+      expectedRevision: 1,
+    });
+    expect(saved.status).toBe(200);
+    const view = await saved.json();
+    expect(view).toMatchObject({
+      ...fields,
+      id: card.id,
+      revision: 2,
+      credentialVersion: 2,
+      masked: '********',
+      lastTestStatus: null,
+    });
+    expect(JSON.stringify(view)).not.toContain(apiKey);
+    expect(JSON.stringify(view)).not.toContain(cardInput.apiKey);
+    upstream.mockResolvedValueOnce(Response.json({ data: [] }));
+    expect((await f.request(`${address}/test`, 'POST')).status).toBe(200);
+    expect(upstream.mock.calls[1]?.[0]).toBe(fields.baseUrl + '/models');
+    const headers = new Headers(upstream.mock.calls[1]?.[1]?.headers);
+    expect(headers.get('x-api-key')).toBe(apiKey);
+    expect(headers.has('authorization')).toBe(false);
+    expect(headers.get('anthropic-version')).toBe('2023-06-01');
+    reply.resolve(new Response(null, { status: 401 }));
+    await expectError(await pending, 409, 'PROVIDER_REVISION_CONFLICT');
+    expect(await f.store.listProviders('alice')).toMatchObject([
+      { ...fields, revision: 2, credentialVersion: 2, lastTestStatus: 'connected' },
+    ]);
+    expect(upstream).toHaveBeenCalledTimes(2);
+  } finally {
+    reply.resolve(new Response(null, { status: 401 }));
+    await f.close();
+  }
+});
+
 it('tests an explicitly allowed loopback relay and lets an admitted test finish across a hot disable', async () => {
   const f = await fixture();
   const received = vi.fn();
@@ -238,14 +372,16 @@ it('tests an explicitly allowed loopback relay and lets an admitted test finish 
     });
     expect(received).toHaveBeenCalledTimes(1);
 
-    const moved = await f.request(address, 'PATCH', {
+    const moved = await f.request(`${address}/credential`, 'PUT', {
       expectedRevision: 1,
+      apiKey: 'public-relay-key',
       baseUrl: 'http://relay.example.com:8080/new/v1///',
     });
     expect(moved.status).toBe(200);
     expect(await moved.json()).toMatchObject({
       baseUrl: 'http://relay.example.com:8080/new/v1',
       revision: 2,
+      credentialVersion: 2,
       lastTestStatus: null,
     });
   } finally {
@@ -957,10 +1093,12 @@ it('creates manual voices through the strict HTTP boundary and checks ownership,
       })
     ).json();
     await f.switchPolicy(true, 1, true);
-    await f.request('/custom/' + card.id, 'PATCH', {
+    const relocated = await f.request('/custom/' + card.id + '/credential', 'PUT', {
       expectedRevision: on.revision,
+      apiKey: 'loopback-voice-key',
       baseUrl: 'http://127.0.0.1:9/v1',
     });
+    expect(relocated.status).toBe(200);
     await f.switchPolicy(true, 2, false);
     await expectError(
       await f.request('/custom/voices', 'POST', input),

@@ -325,6 +325,30 @@ it('freezes the selected custom credential and endpoint, isolates owners and gat
   expect(bridge.openAccountSnapshot(actor.userId, legacy)).toBe('synthetic-bridge-onelink-key');
 });
 
+it('rejects a text admission if the endpoint and key rotate between route and credential reads', async () => {
+  const f = await fixture();
+  const { actor, bridge, custom } = f;
+  await f.setEnabled(true);
+  const card = await f.card('Chat');
+  const model = await f.chat(card.id, 'model');
+  const selected = await bridge.selectChat(actor, model.modelRef);
+  const read = custom.getChatCredential.bind(custom);
+  const baseUrl = 'https://replacement.example/v1';
+  const apiKey = 'replacement-chat-key';
+  vi.spyOn(custom, 'getChatCredential').mockImplementationOnce(async (...args) => {
+    await custom.putCredential(actor.userId, card.id, card.revision, apiKey, { baseUrl });
+    return read(...args);
+  });
+  await expect(bridge.resolveChat(actor, selected)).rejects.toMatchObject({
+    code: 'PROVIDER_CREDENTIAL_UNAVAILABLE',
+  });
+  expect(await bridge.resolveChat(actor, selected)).toMatchObject({
+    apiKey,
+    credentialVersion: 2,
+    endpoint: { baseUrl },
+  });
+});
+
 it('hot-gates saved and frozen loopback endpoints while keeping public and OneLink text admitted', async () => {
   const f = await fixture();
   const { actor, bridge, custom } = f;
@@ -372,12 +396,16 @@ it('hot-gates saved and frozen loopback endpoints while keeping public and OneLi
     ],
   });
 
-  const repaired = await custom.patchProvider(actor.userId, loopback.id, loopback.revision, {
-    baseUrl: 'https://custom.example/relocated/v1/',
-  });
-  expect((await bridge.resolveChat(actor, localRoute)).endpoint).toMatchObject({
-    baseUrl: repaired.baseUrl,
-    allowLoopback: false,
+  const repaired = await custom.putCredential(
+    actor.userId,
+    loopback.id,
+    loopback.revision,
+    'public-chat-key',
+    { baseUrl: 'https://custom.example/relocated/v1/' },
+  );
+  expect(await bridge.resolveChat(actor, localRoute)).toMatchObject({
+    apiKey: 'public-chat-key',
+    endpoint: { baseUrl: repaired.baseUrl, allowLoopback: false },
   });
   await expect(bridge.assertNewDispatch(localSnapshot)).rejects.toMatchObject(blocked);
   await expect(bridge.assertNewDispatch(publicSnapshot)).resolves.toBeUndefined();
@@ -693,12 +721,22 @@ it('binds image admission and resumed credentials to their exact account cards',
     baseUrl: card.baseUrl,
     authMode: 'bearer',
   });
-  const moved = await custom.patchProvider(actor.userId, card.id, rotated.revision, {
-    baseUrl: 'https://different.example/v2',
-    authMode: 'x-api-key',
-    enabled: false,
+  const moved = await custom.putCredential(
+    actor.userId,
+    card.id,
+    rotated.revision,
+    'synthetic-image-moved-key',
+    { baseUrl: 'https://different.example/v2', authMode: 'x-api-key' },
+  );
+  const current = await bridge.snapshotImage(actor, model.modelRef);
+  expect(current).toMatchObject({
+    providerRevision: 3,
+    credentialVersion: 3,
+    endpoint: { baseUrl: moved.baseUrl, authMode: 'x-api-key' },
   });
-  await custom.putCredential(actor.userId, card.id, moved.revision, 'synthetic-image-moved-key');
+  expect(bridge.openImageSnapshot(actor.userId, current)).toBe('synthetic-image-moved-key');
+  expect(bridge.openImageSnapshot(actor.userId, snapshot)).toBe('synthetic-bridge-custom-key');
+  await custom.patchProvider(actor.userId, card.id, moved.revision, { enabled: false });
   await f.setEnabled(false);
   await expect(bridge.resolveImageTaskCredential(actor.userId, card.id)).resolves.toEqual({
     apiKey: 'synthetic-image-moved-key',
@@ -872,11 +910,13 @@ it('projects five custom video templates, admits Veo, and freezes exact card cre
     ).rejects.toMatchObject({ code: 'MODEL_NOT_FOUND' });
   }
   const frozen = await bridge.snapshotVideo(actor, veo.modelRef);
-  await custom.patchProvider(actor.userId, card.id, card.revision, {
+  await custom.putCredential(actor.userId, card.id, card.revision, 'moved-video-key', {
     baseUrl: 'https://moved.example/v1beta',
     authMode: 'bearer',
   });
   const moved = await bridge.snapshotVideo(actor, veo.modelRef);
+  expect(bridge.openImageSnapshot(actor.userId, moved)).toBe('moved-video-key');
+  expect(bridge.openImageSnapshot(actor.userId, frozen)).toBe('synthetic-video-key');
   expect(moved.capabilitiesVersion).not.toBe(frozen.capabilitiesVersion);
   expect(frozen.endpoint).toEqual({
     baseUrl: card.baseUrl,

@@ -207,9 +207,9 @@ async function fixture() {
     });
     return { card, model };
   };
-  const create = (modelRef: string) =>
+  const create = (modelRef: string, requestId = randomUUID()) =>
     service.createFromTool(actor, {
-      requestId: randomUUID(),
+      requestId,
       modelRef,
       parameters: { mode: 'text_to_video', prompt: 'A small offline movie', durationSeconds: 8 },
     });
@@ -461,21 +461,33 @@ it('rejects certified materials through the real workbench HTTP entry before bin
   expect(f.unexpected).not.toHaveBeenCalled();
 });
 
-it('keeps an unknown submission as one durable POST without issuing a replacement task', async () => {
-  const f = await fixture();
-  const template = customVideoTemplates[0]!;
-  const wire = await supplier(template, undefined, 503);
-  const { model } = await f.add(template, wire.baseUrl + '/v1');
-  const accepted = await f.create(model.modelRef);
-  await f.run(await f.next());
-  expect(await f.service.get(f.actor, accepted.job.id)).toMatchObject({
-    state: 'unknown',
-    error: { code: 'VIDEO_SUBMISSION_UNKNOWN' },
-  });
-  expect(await f.execution.claim()).toBeUndefined();
-  expect(wire.requests).toHaveLength(1);
-  expect(wire.requests[0]!.method).toBe('POST');
-});
+it.each([421, 503])(
+  'keeps an unknown HTTP %i submission as one durable POST without issuing a replacement task',
+  async (status) => {
+    const f = await fixture();
+    const template = customVideoTemplates[0]!;
+    const wire = await supplier(template, undefined, status);
+    const { model } = await f.add(template, wire.baseUrl + '/v1');
+    const requestId = randomUUID();
+    const { job } = await f.create(model.modelRef, requestId);
+    await f.run(await f.next());
+    expect(await f.service.get(f.actor, job.id)).toMatchObject({
+      state: 'unknown',
+      stage: 'done',
+      error: { code: 'VIDEO_SUBMISSION_UNKNOWN' },
+      recovery: { available: false },
+      outputs: [],
+    });
+    await expect(f.service.recover(f.actor, job.id)).rejects.toMatchObject({
+      code: 'RESULT_CONFLICT',
+    });
+    expect((await f.create(model.modelRef, requestId)).job.id).toBe(job.id);
+    expect(await f.execution.claim()).toBeUndefined();
+    expect(wire.requests).toHaveLength(1);
+    expect(wire.requests[0]!.method).toBe('POST');
+    expect(wire.requests[0]!.body.length).toBeGreaterThan(0);
+  },
+);
 
 it.each([
   [false, true],
@@ -572,6 +584,43 @@ it.each(['baseUrl', 'authMode'] as const)(
   },
   30000,
 );
+
+it('keeps a mismatched Veo result unknown without checkpoint, download or registration', async () => {
+  const f = await fixture();
+  const template = customVideoTemplates[4]!;
+  const wire = await imageSupplier(({ method }) => ({
+    json:
+      method === 'POST'
+        ? { name: 'operations/original' }
+        : {
+            name: '/v1beta/operations/another',
+            done: true,
+            response: { generatedVideos: [{ video: { uri: 'https://media.fixture/other.mp4' } }] },
+          },
+  }));
+  const { model } = await f.add(template, wire.baseUrl + '/v1beta');
+  const { job } = await f.create(model.modelRef);
+  await f.run(await f.next());
+  await f.run(await f.next());
+  expect(await f.service.get(f.actor, job.id)).toMatchObject({
+    state: 'unknown',
+    stage: 'done',
+    error: { code: 'VIDEO_QUERY_IDENTITY_INVALID' },
+    outputs: [],
+    recovery: { available: false },
+  });
+  expect((await f.read(job.id)).checkpoint).toBeNull();
+  expect(f.downloaded).not.toHaveBeenCalled();
+  expect(f.objects.putVideo).not.toHaveBeenCalled();
+  expect(f.probe).not.toHaveBeenCalled();
+  expect(f.objects.copy).not.toHaveBeenCalled();
+  expect(
+    (await f.pool.query('SELECT id FROM mio_assets WHERE owner_id=$1', [f.actor.userId])).rows,
+  ).toEqual([]);
+  expect(wire.requests.map(({ method }) => method)).toEqual(['POST', 'GET']);
+  expect(wire.requests[1]!.path).toBe('/v1beta/operations/original');
+  expect(f.unexpected).not.toHaveBeenCalled();
+});
 
 it('rejects an authenticated Veo result from the frozen origin without trying to download it', async () => {
   const f = await fixture();

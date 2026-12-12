@@ -18,6 +18,7 @@ import {
   type CreateCustomProvider,
   type CustomModelPatch,
   type CustomProviderActiveDefault,
+  type CustomProviderCredentialPatch,
   type CustomProviderPatch,
   type CustomProviderTestError,
   type CustomProviderView,
@@ -169,6 +170,11 @@ export class CustomProviderStore {
           ? requireCustomProviderTarget(patch.baseUrl ?? current.base_url, policy.allowLoopback)
               .baseUrl
           : current.base_url;
+      if (
+        baseUrl !== current.base_url &&
+        new URL(baseUrl).origin !== new URL(current.base_url).origin
+      )
+        throw new ProviderError(HTTP_STATUS.BAD_REQUEST, 'PROVIDER_CREDENTIAL_REQUIRED');
       const auth = patch.authMode ?? current.auth_mode;
       const protocol = patch.defaultProtocol ?? current.default_protocol;
       const clearTest =
@@ -201,15 +207,26 @@ export class CustomProviderStore {
     });
   }
 
-  async putCredential(ownerId: string, id: string, expected: number, apiKey: string) {
-    return this.mutate(async (client) => {
+  async putCredential(
+    ownerId: string,
+    id: string,
+    expected: number,
+    apiKey: string,
+    patch: CustomProviderCredentialPatch = {},
+  ) {
+    return this.mutate(async (client, policy) => {
       const current = await this.lockProvider(client, ownerId, id);
       requireRevision(current, expected);
+      const { baseUrl } = requireCustomProviderTarget(
+        patch.baseUrl ?? current.base_url,
+        policy.allowLoopback,
+      );
       const version = current.credential_version + 1;
       const key = encryptCustomCredential(apiKey, ownerId, id, version, this.config);
       const { rows } = await client.query<ProviderPublicRow>(
         `UPDATE mio_custom_provider_configs p SET
           credential_version=$2,cipher_format=$3,master_key_id=$4,nonce=$5,ciphertext=$6,auth_tag=$7,
+          display_name=$8,base_url=$9,auth_mode=$10,default_protocol=$11,
           last_test_status=NULL,last_test_at=NULL,last_test_error=NULL,
           revision=revision+1,updated_at=clock_timestamp()
         WHERE id=$1 RETURNING ${publicProviderColumns}`,
@@ -221,6 +238,10 @@ export class CustomProviderStore {
           key.nonce,
           key.ciphertext,
           key.auth_tag,
+          patch.displayName ?? current.display_name,
+          baseUrl,
+          patch.authMode ?? current.auth_mode,
+          patch.defaultProtocol ?? current.default_protocol,
         ],
       );
       return providerView(rows[0]!);

@@ -14,7 +14,10 @@ import {
   createRoutedImageProtocol,
   defaultRouteAsyncTransport,
 } from '../../integrations/onelink/router.ts';
-import { createCustomProviderFetch } from '../../integrations/outbound/http.ts';
+import {
+  createCustomProviderFetch,
+  singleUseSubmissionFetch,
+} from '../../integrations/outbound/http.ts';
 import {
   matchesImageSignature,
   SYNC_JSON_BODY_LIMIT,
@@ -258,30 +261,7 @@ export function createGenerationRunner(
       return;
     }
     if (!(await store.submitting(row))) return;
-    const transport: typeof fetch = async (url, options) => {
-      if (transports.transport) return outbound(url, options);
-      // Fetch may replay reusable bodies on HTTP 421. A single-use stream blocks that POST replay.
-      if (typeof options?.body === 'string') {
-        const bytes = Buffer.from(options.body);
-        const headers = new Headers(options.headers);
-        headers.set('Content-Length', String(bytes.length));
-        const body = new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(bytes);
-            controller.close();
-          },
-        });
-        const once = { ...options, headers, body, duplex: 'half' };
-        return outbound(url, once);
-      }
-      if (options?.body instanceof FormData) {
-        const request = new Request(url, options);
-        // Retain the boundary that the Request chose for this encoded body.
-        const once = { ...options, headers: request.headers, body: request.body, duplex: 'half' };
-        return outbound(url, once);
-      }
-      return outbound(url, options);
-    };
+    const transport = transports.transport ? outbound : singleUseSubmissionFetch(outbound);
     let sent = false;
     let httpStatus: number | undefined;
     const driver = protocol(row, reader, async (url, options) => {

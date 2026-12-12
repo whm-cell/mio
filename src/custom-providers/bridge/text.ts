@@ -4,6 +4,7 @@ import type { ChatRuntimeSnapshot, ChatSelection } from '../../providers/contrac
 import { CUSTOM_MODEL_PREFIX, isValidModelRef } from '../../providers/model-ref.ts';
 import { isCustomChatProtocol, isCustomModelRunnable } from '../storage/contracts.ts';
 import type { CustomProviderStore } from '../storage/index.ts';
+import { requireCustomProviderTarget } from '../storage/input.ts';
 
 export function createCustomTextRoutes(store: CustomProviderStore) {
   const assertEnabled = async () => {
@@ -12,7 +13,7 @@ export function createCustomTextRoutes(store: CustomProviderStore) {
     return policy;
   };
   const route = async (ownerId: string, modelRef: string, bound?: ChatSelection) => {
-    await assertEnabled();
+    const policy = await assertEnabled();
     if (!isValidModelRef(modelRef))
       throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_NOT_FOUND');
     const state = await store.findModel(ownerId, modelRef.slice(CUSTOM_MODEL_PREFIX.length));
@@ -31,6 +32,7 @@ export function createCustomTextRoutes(store: CustomProviderStore) {
       throw new ProviderError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'PROVIDER_CREDENTIAL_UNAVAILABLE');
     if (!isCustomModelRunnable(provider, model) || !isCustomChatProtocol(model.driver))
       throw new ProviderError(HTTP_STATUS.CONFLICT, 'ADAPTER_PENDING');
+    requireCustomProviderTarget(provider.baseUrl, policy.allowLoopback);
     const selection: ChatSelection = Object.freeze({
       providerConfigId: provider.id,
       modelRef: model.modelRef,

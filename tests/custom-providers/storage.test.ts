@@ -209,16 +209,94 @@ it('checks enables under the policy row lock and allows editing cards after loop
       store.patchProvider(owner, card.id, disabled.revision, { baseUrl: card.baseUrl }),
     ).rejects.toMatchObject(blocked);
 
-    const moved = await store.patchProvider(owner, card.id, disabled.revision, {
-      baseUrl: 'http://relay.example.com:8080/v2/',
-      enabled: true,
+    await expect(
+      store.putCredential(owner, card.id, disabled.revision, 'next-key'),
+    ).rejects.toMatchObject(blocked);
+    const baseUrl = 'http://relay.example.com:8080/v2/';
+    await expect(
+      store.patchProvider(owner, card.id, disabled.revision, { baseUrl, enabled: true }),
+    ).rejects.toMatchObject({ status: 400, code: 'PROVIDER_CREDENTIAL_REQUIRED' });
+    const moved = await store.putCredential(owner, card.id, disabled.revision, 'next-key', {
+      baseUrl,
     });
     expect(moved).toMatchObject({
       baseUrl: 'http://relay.example.com:8080/v2',
-      enabled: true,
+      enabled: false,
       revision: 4,
+      credentialVersion: 2,
     });
-    expect(await store.snapshotAccount(owner, card.id)).toEqual(admitted);
+    expect(
+      await store.patchProvider(owner, card.id, moved.revision, { enabled: true }),
+    ).toMatchObject({
+      enabled: true,
+      revision: 5,
+    });
+    const current = await store.snapshotAccount(owner, card.id);
+    expect(store.openAccountSnapshot(owner, current!)).toBe('next-key');
+    expect(store.openAccountSnapshot(owner, admitted)).toBe(input.apiKey);
+  } finally {
+    await store?.close();
+    await f.close();
+  }
+});
+
+it('commits one complete endpoint and credential pair across encryption failure and competing writes', async () => {
+  const f = await fixture();
+  const owner = 'rotation-owner';
+  let store: Awaited<ReturnType<typeof createCustomProviderStore>> | undefined;
+  try {
+    await f.pool.query(customProviderSchemaSQL);
+    await writeCustomProviderPolicy(f.pool, {
+      expectedRevision: 0,
+      enabled: true,
+      updatedBy: 'operator',
+    });
+    store = await createCustomProviderStore(f.config);
+    const { id, revision } = await store.createProvider(owner, input);
+    const before = await store.recordTest(owner, id, revision, 'PROVIDER_TEST_AUTH_FAILED');
+    const snapshot = await store.snapshotAccount(owner, id);
+    const broken = await createCustomProviderStore({ ...f.config, masterKey: Buffer.alloc(1) });
+    try {
+      await expect(
+        broken.putCredential(owner, id, revision, 'uncommitted-key', {
+          displayName: 'Uncommitted',
+          baseUrl: 'https://uncommitted.example/v1',
+        }),
+      ).rejects.toMatchObject({ code: 'ERR_CRYPTO_INVALID_KEYLEN' });
+    } finally {
+      await broken.close();
+    }
+    expect(await store.listProviders(owner)).toEqual([{ ...before, modelCount: 0 }]);
+    expect(await store.snapshotAccount(owner, id)).toEqual(snapshot);
+
+    const choices = [
+      { displayName: 'A', baseUrl: 'https://a.example/v1', authMode: 'token', apiKey: 'key-a' },
+      { displayName: 'B', baseUrl: 'https://b.example/v1', authMode: 'bearer', apiKey: 'key-b' },
+    ] as const;
+    const writer = store;
+    const updates = await Promise.allSettled(
+      choices.map(({ apiKey, ...patch }) =>
+        writer.putCredential(owner, id, revision, apiKey, patch),
+      ),
+    );
+    expect(updates.filter(({ status }) => status === 'rejected')).toMatchObject([
+      { reason: { status: 409, code: 'PROVIDER_REVISION_CONFLICT' } },
+    ]);
+    const { apiKey, ...winner } =
+      choices[updates.findIndex(({ status }) => status === 'fulfilled')]!;
+    expect(await store.testTarget(owner, id)).toMatchObject({
+      apiKey,
+      endpoint: { baseUrl: winner.baseUrl },
+      provider: {
+        ...winner,
+        revision: 2,
+        credentialVersion: 2,
+        lastTestStatus: null,
+        lastTestAt: null,
+        lastTestError: null,
+      },
+    });
+    expect(store.openAccountSnapshot(owner, snapshot!)).toBe(input.apiKey);
   } finally {
     await store?.close();
     await f.close();

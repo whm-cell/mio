@@ -1,4 +1,5 @@
 import type { ImageRouteConfig } from '../../generations/image/contracts.ts';
+import { parseCustomProviderBaseUrl } from '../../integrations/outbound/http.ts';
 import { catalogView } from '../../providers/catalog.ts';
 import { categories } from '../../providers/contracts.ts';
 import type { Category, ModelDefaultView, VideoRouteConfig } from '../../providers/contracts.ts';
@@ -19,10 +20,13 @@ import { catalogCustomVideoRoutes } from './video.ts';
 import { catalogCustomAudioRoutes } from './audio.ts';
 import type { CustomVoiceTemplate } from '../templates/voice.ts';
 
+type CatalogOptions = { usage?: Category; videoRuntime?: boolean };
+
 export async function readCustomModelGroups(
   store: CustomProviderStore,
   ownerId: string,
-  allowImageLoopback?: boolean,
+  allowLoopback: boolean,
+  options: CatalogOptions = {},
 ) {
   const [providers, models] = await Promise.all([
     store.listProviders(ownerId),
@@ -30,18 +34,26 @@ export async function readCustomModelGroups(
   ]);
   const byProvider = new Map<string, CustomProviderModel[]>();
   for (const model of models) {
+    if (options.usage && options.usage !== model.usage) continue;
     const group = byProvider.get(model.providerId);
     if (group) group.push(model);
     else byProvider.set(model.providerId, [model]);
   }
   return providers.map((provider) => {
     const models = byProvider.get(provider.id) ?? [];
+    const target = parseCustomProviderBaseUrl(provider.baseUrl);
+    const available =
+      provider.enabled &&
+      provider.hasKey &&
+      target.kind !== 'invalid' &&
+      (target.kind !== 'loopback' || allowLoopback);
     return {
       provider,
-      models,
-      imageRoutes: catalogCustomImageRoutes(provider, models, allowImageLoopback),
-      videoRoutes: catalogCustomVideoRoutes(provider, models, allowImageLoopback),
-      voiceRoutes: catalogCustomAudioRoutes(provider, models, allowImageLoopback),
+      // Music is a saved preference without an outbound route.
+      models: available ? models : models.filter((model) => model.usage === 'music'),
+      imageRoutes: available ? catalogCustomImageRoutes(models) : undefined,
+      videoRoutes: available && options.videoRuntime ? catalogCustomVideoRoutes(models) : undefined,
+      voiceRoutes: available ? catalogCustomAudioRoutes(models) : undefined,
     };
   });
 }
@@ -49,10 +61,11 @@ export async function readCustomModelGroups(
 export async function readCustomCatalog(
   store: CustomProviderStore,
   ownerId: string,
-  allowImageLoopback?: boolean,
+  allowLoopback: boolean,
+  options?: CatalogOptions,
 ) {
   const [groups, activeDefaults] = await Promise.all([
-    readCustomModelGroups(store, ownerId, allowImageLoopback),
+    readCustomModelGroups(store, ownerId, allowLoopback, options),
     store.activeDefaults(ownerId),
   ]);
   return { groups, activeDefaults };

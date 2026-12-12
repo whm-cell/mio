@@ -12,6 +12,7 @@ import {
 import { VIDEO_MAX_PROMPT_CODEPOINTS } from '../generations/video/contracts.ts';
 import { readJsonBody, RequestBodyError } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
+import { DramaError } from './contracts.ts';
 import type {
   CopyInput,
   EpisodeCreate,
@@ -2183,6 +2184,8 @@ export function createDramaHandler(
         .end(JSON.stringify(result));
     } catch (error) {
       if (error instanceof AssetLibraryError && error.code === 'IMPORT_INVALID')
+        return fail(error.status, error.code, error.message);
+      if (error instanceof DramaError && error.code === 'SHOT_VOICE_MODEL_MISMATCH')
         return fail(error.status, error.code, error.message);
       if (error instanceof HttpError) return fail(error.status, error.code);
       const pg = error as { code?: string; constraint?: string; message?: string };

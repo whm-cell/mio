@@ -658,7 +658,13 @@ describe('bounded OneLink video protocol', () => {
   it('treats a named Veo operation with omitted done=false as still processing', async () => {
     const fetcher = transport({}, { name: 'operations/veo-1' });
     const protocol = createVideoProtocol(route('veo-videos'), 'veo-3.1', fetcher);
-    expect(await protocol.query('operations/veo-1', key, signal)).toEqual({ state: 'processing' });
+    expect(await protocol.query('/v1beta/operations/veo-1', key, signal)).toEqual({
+      state: 'processing',
+    });
+    expect(await protocol.query('operations/other', key, signal)).toEqual({
+      state: 'unknown',
+      code: 'VIDEO_QUERY_IDENTITY_INVALID',
+    });
   });
 
   it('refuses mode-specific fields that an upstream would silently ignore', async () => {
@@ -1081,6 +1087,7 @@ describe('bounded OneLink video protocol', () => {
   it('distinguishes 4xx rejection from unknown submission', async () => {
     for (const [status, state] of [
       [401, 'rejected'],
+      [421, 'rejected'],
       [429, 'rejected'],
       [500, 'unknown'],
       [408, 'unknown'],

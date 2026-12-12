@@ -67,7 +67,11 @@ export function createCustomVoiceFacade(onelink: ProviderService, custom: Custom
       stop.signal,
       createCustomProviderFetch({ allowLoopback: endpoint.allowLoopback }),
     );
-    await custom.voices.sync(owner, account.providerConfigId, voices);
+    await custom.voices.sync(
+      owner,
+      { id: account.providerConfigId, ...endpoint, credentialVersion: account.credentialVersion },
+      voices,
+    );
     return (
       await custom.voices.list(
         owner,

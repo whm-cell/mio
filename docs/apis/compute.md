@@ -171,13 +171,13 @@ A 对主、子清单按登记 ETag 条件读取并核对长度及 SHA-256（对�
 
 输入：`{requestId,modelRef,parameters}` 或 `{requestId,sceneKey,parameters}`。`requestId` 为 UUID v4。
 
-显式选模的模型须已上架且生图路由已启用并就绪，当前用户须有可用 Key 并启用生图用途。新请求的 `parameters` 只接受必填 `prompt` 和可选的 `aspect_ratio`、`size`、`n`、`imageAssetIds`。额外或未知字段返回 400 `IMAGE_INPUT_INVALID`。旧协议字段如 `async`、`operation`、`imageAssetId`、`maskAssetId`、`geometry`、`quality`、`background`、`moderation`、`output_format`、`output_compression` 和 `user` 仅可按原请求回放已受理任务。以原始 `modelRef` 与参数计算幂等身份，同一用户的同一 `requestId` 输入不同时返回 409 `REQUEST_CONFLICT`。未命中历史任务的旧协议输入在解析路由或读取参考图前被拒绝。
+显式选择 OneLink 模型时，模型须已上架且生图路由已启用并就绪，当前用户须有可用 Key 并启用生图用途。选择[自定义服务商](../providers.md#自定义服务商)时，须使用本人启用且符合当前策略的卡片、可用凭据和已启用的普通生图模型。新请求的 `parameters` 只接受必填 `prompt` 和可选的 `aspect_ratio`、`size`、`n`、`imageAssetIds`。额外或未知字段返回 400 `IMAGE_INPUT_INVALID`。旧协议字段如 `async`、`operation`、`imageAssetId`、`maskAssetId`、`geometry`、`quality`、`background`、`moderation`、`output_format`、`output_compression` 和 `user` 仅可按原请求回放已受理任务。以原始 `modelRef` 与参数计算幂等身份，同一用户的同一 `requestId` 输入不同时返回 409 `REQUEST_CONFLICT`。未命中历史任务的旧协议输入在解析路由或读取参考图前被拒绝。
 
 智能超清提交 `{requestId,sceneKey:"image.smart_upscale",parameters}`，省略 `modelRef`。参数必填 `prompt`、`size` 和一张本人参考图，参考图用 `imageAssetId` 或只含一个 ID 的 `imageAssetIds`。可选 `aspect_ratio`。`size` 取 `2K`、`3K` 或 `4K`。同时提交场景与模型、传入未开放的场景键或显式提交 `n`、`operation`、`async`、`maskAssetId`、`geometry` 均返回 400 `IMAGE_INPUT_INVALID`。按场景键与原始参数核对同一请求 ID 的重放。平台在同档内筛选候选，缺少适配本次比例与档位的候选时返回 409 `IMAGE_OPERATION_UNSUPPORTED`。[智能超清](../providers.md#智能超清)
 
 扩图提交 `{requestId,sceneKey:"image.outpaint",parameters}`。参数只接受非空 `prompt`、`geometry` 和一个本人图片 UUID，图片字段为 `imageAssetId` 或单元素 `imageAssetIds`。`geometry` 的 `left,top,right,bottom` 均为非负安全整数像素，至少一边大于零。传入 `modelRef`（含 null）或其他参数返回 400 `IMAGE_INPUT_INVALID`。平台为已冻结的可灵扩图候选启用异步，按原始场景与参数重放。源图的实际宽高用于提交前核对扩边上限。输出按图片编辑登记工作台历史。[扩图](../providers.md#扩图)
 
-`imageAssetIds` 是有序的本人图片 ID 数组。省略或传入空数组时执行生成。带参考图时，具备编辑能力的 OpenAI 路由走编辑端点，允许生成携带参考图的火山方舟、可灵与 Vidu 路由走生成端点。生效操作、比例、尺寸、数量与参考图上限由路由声明校验。配置为 `allowExplicitN=false` 时，工作台按单张受理。传入 `n:1` 时，服务在协议校验与执行前省略该字段。传入更大的值返回 400。同步任务有效期为 10 分钟。声明 `requiresAsync:true` 的路由由 A 自动启用异步，按该路由的 `maxQueries` 和 `maxAgeSeconds` 有界查询，任务有效期最高 24 小时。公开状态省略上游任务 ID。
+`imageAssetIds` 是有序的本人图片 ID 数组。省略或传入空数组时执行生成。工作台、画布、漫剧主体和镜头的普通生图使用同一选路规则。有参考图时优先选择当前可执行的 `edit`，编辑不可用时选择允许携带参考图的 `generate`。可执行操作须在路由支持范围和模型 `image.modes` 内，异步请求还须满足 `async.operations`。两项均不可用时，图片准入返回 409 `IMAGE_OPERATION_UNSUPPORTED`，画布和漫剧在执行结果中保留错误码。生效操作、比例、尺寸、数量与参考图上限由路由声明校验。配置为 `allowExplicitN=false` 时，普通生图按单张受理。传入 `n:1` 时，服务在协议校验与执行前省略该字段。传入更大的值返回 400。同步任务有效期为 10 分钟。声明 `requiresAsync:true` 的路由由 A 自动启用异步，按该路由的 `maxQueries` 和 `maxAgeSeconds` 有界查询，任务有效期最高 24 小时。公开状态省略上游任务 ID。
 
 A 冻结 `ImageRouteConfig`、供应商凭据密文快照及版本，路由快照保存到 `mio_image_jobs.route_snapshot`。图片执行由 A 承担。A 按当前用户读取 ready 图片资产并冻结对象键、ETag 与长度。提交前用 `If-Match` 从私有 COS 读取并核对真实文件签名，再按原厂驱动编码。发送给供应商的参考数据仅含协议所需的图片内容。HTTP 正文和规范化内部命令的上限均为 160000 字节。
 
@@ -187,7 +187,9 @@ A 冻结 `ImageRouteConfig`、供应商凭据密文快照及版本，路由快�
 
 OpenAI 档位缺少 `1:1` 又省略比例时，受理前返回 400 `IMAGE_INPUT_INVALID`。未配置的档位与比例组合，或自定义像素与比例同时提交，也返回该错误。映射模式下，火山方舟允许单传档位，驱动向上游发送档位原值。路由允许的自定义像素可单独提交，驱动直接发送对应像素值。已受理任务沿用冻结的输入和路由。
 
-未配置 `resolutionSizeMap` 时，`openai-images` 兼容网关使用的 `aspect_ratio` 仅允许在 JSON `generate` 中按 `allowedAspectRatios` 发送，Multipart 编辑（含获路由授权的 `outpaint`）以 `size` 指定尺寸，携带未映射 `aspect_ratio` 的新编辑请求在受理前返回 `IMAGE_INPUT_INVALID`。已受理且冻结该字段的历史任务按原路由校验和执行，multipart 继续省略该字段。编辑单图用 `image`，多图逐份使用 `image[]` 并保留提交顺序。可选 PNG 遮罩使用独立的 `mask` 字段。新导入的 OpenAI 路由不得为 `generate` 声明参考图能力。已保存的路由仍可用于纯文本生成和编辑。内部入口的新 OpenAI 参考图 `generate` 请求返回 `IMAGE_OPERATION_UNSUPPORTED`，已冻结的同类任务在写提交意图与调用上游之前以 `IMAGE_INPUT_INVALID` 终止。其他驱动按各自声明支持参考图生成。
+未配置 `resolutionSizeMap` 时，`openai-images` 兼容网关使用的 `aspect_ratio` 仅允许在 JSON `generate` 中按 `allowedAspectRatios` 发送，Multipart 编辑（含获路由授权的 `outpaint`）以 `size` 指定尺寸，携带未映射 `aspect_ratio` 的新编辑请求在受理前返回 `IMAGE_INPUT_INVALID`。已受理且冻结该字段的历史任务按原路由校验和执行，multipart 继续省略该字段。编辑单图用 `image`，多图逐份使用 `image[]` 并保留提交顺序。可选 PNG 遮罩使用独立的 `mask` 字段。新导入的 OpenAI 路由不得为 `generate` 声明参考图能力。已保存的路由仍可用于纯文本生成和编辑。内部调用显式指定 OpenAI 上游操作为 `generate` 并携带参考图时，新请求返回 `IMAGE_OPERATION_UNSUPPORTED`，已冻结的同类任务在写提交意图与调用上游之前以 `IMAGE_INPUT_INVALID` 终止。其他驱动按各自声明支持参考图生成。
+
+自定义 OpenAI 图片路由的 multipart 编辑请求省略 `response_format`，OneLink 编辑继续发送 `response_format=b64_json`。自定义 OpenAI 生成和编辑返回 `data[].b64_json` 时，若请求与路由均未指定输出格式，按文件签名识别 PNG、JPEG 或 WebP，再按该格式校验和保存。
 
 提交成功后，首次异步查询排在 3 秒后。供应商仍在处理，或遇到 HTTP 404、408、429、5xx、超时、网络中断及响应体读取失败时，在原上游任务 ID、查询次数和绝对期限内继续轮询。以任务创建时间计，前 60 秒每 3 秒安排一次查询，之后每 5 秒一次。产物下载或上传瞬时中断使用 3 秒短退避。查询在路由异步时限与冻结命令有效期中较早处停止。可灵的 `running` 属于在途状态。只有响应与原任务身份一致、业务码成功（如上游定义该字段）且状态明确为 `failed`、`cancelled` 或 `canceled`，才按上游失败以 `failed` 和 `IMAGE_QUERY_FAILED` 结算。可灵必须返回原任务 ID，Vidu 兼容省略任务 ID。遇到 401/403 等非瞬时 HTTP 错误、非零业务码、上游身份冲突、未知状态或畸形的响应体和结果图列表，立即以 `unknown` 和 `IMAGE_QUERY_UNKNOWN` 结算。仍在处理时耗尽查询预算以 `failed` 和 `IMAGE_QUERY_LIMIT` 结算，最后一次查询异常为瞬时故障时以 `unknown` 和 `IMAGE_QUERY_UNKNOWN` 结算。查询结果未知时保留原上游身份，且不产生确定失败的创作日志。
 
@@ -197,7 +199,7 @@ OpenAI 档位缺少 `1:1` 又省略比例时，受理前返回 400 `IMAGE_INPUT_
 
 成功：202 返回图片任务视图；相同 owner/requestId 和输入返回同一任务，不重复生图。
 
-公开入口新受理任务的每条成功输出归入工作台历史。显式选模快照为 `sourceSnapshot: {modelRef, parameters}`，使用平台 UUID 模型引用。快照包含 `prompt`、`n`（默认 1），以及有值的 `aspect_ratio`、`size` 和有序 `imageAssetIds`。`size` 记录冻结命令中的语义值，包括火山方舟请求省略尺寸时由准入补齐的路由默认值。智能超清快照为 `sourceSnapshot: {sceneKey, parameters}`，包含原请求的 `prompt`、`size`、可选 `aspect_ratio` 及单元素 `imageAssetIds`。超清结果按图片编辑归档。编辑的历史 `displayPrompt` 为 null，重新编辑使用快照中的 `prompt`。
+公开入口新受理任务的每条成功输出归入工作台历史。显式选模快照为 `sourceSnapshot: {modelRef, parameters}`，保留平台模型引用或自定义模型引用 `custom:model:<UUID>`。快照包含 `prompt`、`n`（默认 1），以及有值的 `aspect_ratio`、`size` 和有序 `imageAssetIds`。`size` 记录冻结命令中的语义值，包括火山方舟请求省略尺寸时由准入补齐的路由默认值。智能超清快照为 `sourceSnapshot: {sceneKey, parameters}`，包含原请求的 `prompt`、`size`、可选 `aspect_ratio` 及单元素 `imageAssetIds`。超清结果按图片编辑归档。编辑的历史 `displayPrompt` 为 null，重新编辑使用快照中的 `prompt`。
 
 显式选模和智能超清重新编辑时使用新的 `requestId` 提交快照参数。对照当前[模型目录](providers.md#get-apiv1providersonelinkmodels)和资产可用情况处理已变更的选项。显式提交的 `size` 须符合当前路由的白名单或自定义尺寸规则。普通火山方舟路由配置了默认尺寸时，也可省略 `size` 采用当前默认值。扩图几何保存在原任务的冻结命令中。重放原任务使用原 `requestId`、选模引用或场景键及原始输入。对话工具、漫剧、画布与其他内部调用使用各自的请求和历史契约。
 
@@ -237,17 +239,17 @@ OpenAI 档位缺少 `1:1` 又省略比例时，受理前返回 400 `IMAGE_INPUT_
 
 副作用：重新核验独立的图片活动任务名额（每用户 32／全局 1000 个 `accepted` 或 `materializing` 任务，不与视频共享），立即唤醒 A 的持久执行器恢复已保存结果，不再次提交生图；未知提交不能通过此入口重发。
 
-视频任务与图片任务分表持久化。视频提交和执行须显式设置 `MIO_VIDEO_GENERATIONS_ENABLED=true`，并具备生成、供应商、资产以及 B/RabbitMQ 计算配置；未装配的协议仍返回不可用。Veo 的受保护下载和内联结果尚未接入，因此保持 ADAPTER_PENDING。取消尚无公开 HTTP 写入口。
+视频任务与图片任务分表持久化。视频提交和执行须显式设置 `MIO_VIDEO_GENERATIONS_ENABLED=true`，并具备生成、供应商、资产以及 B/RabbitMQ 计算配置。未装配的协议仍返回不可用。OneLink Veo 的受保护下载和内联结果尚未接入，因此保持 ADAPTER_PENDING。[自定义视频模板](providers.md#get-apiv1providerscustomvideo-templates)使用卡片端点。取消尚无公开 HTTP 写入口。
 
 ## GET /api/v1/compute/video-capabilities/{modelRef}
 
 身份：当前登录用户。
 
-输入：平台 `modelRef`，也接受本人历史个人 UUID 或旧 `onelink:video:<rawId>`；不接受查询参数。
+输入：平台 `modelRef` 或本人自定义模型引用 `custom:model:<uuid>`，也接受本人历史个人 UUID 或旧 `onelink:video:<rawId>`。不接受查询参数。
 
 成功：200 `{modelRef,capabilitiesVersion,available,unavailableReason,modes,cancellation}`。已上架型号返回规范的平台 UUID 引用。模式按平台目录、精确路由和已装配驱动投影，包含分型号、分模式参数限制。每个模式投影布尔 `mode.parameters.certifiedImages` 和 `mode.parameters.certifiedVideos`。图片能力沿用 Seedance `full` 模式的 `maxImages > 0` 声明，并要求已装配素材服务。视频能力要求已装配素材服务、当前 Seedance `full` 模式受支持且 `maxVideos > 0`。两种声明都要求正的总输入预算。该声明读取装配状态，提交时仍实时核验素材。例如 Vidu 比例仅在文生视频模式提供。路由声明的模式和对应媒体引用上限须与驱动实际载荷编码一致。缺少参数边界或声明尚无实际编码的路由保持不可用。目录或路由存在不代表已真实验证。已提交的旧任务沿用冻结协议查询和恢复。
 
-错误：400 VIDEO_INPUT_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED、503 VIDEO_UNAVAILABLE。不可用成员正常返回 available=false，不暴露他人配置。
+错误：400 VIDEO_INPUT_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED、503 VIDEO_UNAVAILABLE。不可用成员正常返回 available=false，不暴露他人配置。已挂载查询入口但未装配视频执行器时，本人有效的自定义视频模型返回 `available=false`、`unavailableReason=ADAPTER_PENDING`、`modes=[]`。自定义服务商总开关或回环策略禁用时保留对应的 403 错误。
 
 副作用：只读能力，不访问供应商。
 
@@ -255,7 +257,7 @@ OpenAI 档位缺少 `1:1` 又省略比例时，受理前返回 400 `IMAGE_INPUT_
 
 身份：当前登录用户。
 
-输入：唯一必填查询参数 `modelRef`，取平台目录的型号引用。
+输入：唯一必填查询参数 `modelRef`，取平台目录或本人自定义模型引用。
 
 成功：200，返回与[按型号获取视频能力](#get-apiv1computevideo-capabilitiesmodelref)相同的单型号响应，包括各模式的认证图片和视频能力。
 
@@ -267,7 +269,9 @@ OpenAI 档位缺少 `1:1` 又省略比例时，受理前返回 400 `IMAGE_INPUT_
 
 身份：当前登录用户；要求允许的 Origin 和 JSON。
 
-输入：`{requestId,modelRef,expectedCapabilitiesVersion,parameters}`。requestId 为 UUID v4；modelRef 须解析到已上架平台模型和启用且就绪的视频路由，当前用户须有可用 Key 且该用途启用。Key 尚未完成发现时仍可受理，快照 `catalogVersion` 可为 null。parameters 接受封闭模式、本人 ready Asset 引用、有效认证素材及分型号参数。任意 URL、对象键、上游任务 ID 或请求来源字段均不接收。提示词最多 5000 码点，正文 256 KiB，总媒体引用最多 16；路由可施加更小限制。
+输入：`{requestId,modelRef,expectedCapabilitiesVersion,parameters}`。requestId 为 UUID v4。modelRef 须解析到已上架平台模型或本人策略允许的自定义视频模型，视频路由须启用且就绪，当前用户须有可用 Key 且该用途启用。Key 尚未完成发现时仍可受理，快照 `catalogVersion` 可为 null。parameters 接受封闭模式、本人 ready Asset 引用、受支持的有效认证素材及分型号参数。任意 URL、对象键、上游任务 ID 或请求来源字段均不接收。提示词最多 5000 码点，正文 256 KiB，总媒体引用最多 16。路由可施加更小限制。
+
+Vidu `reference_subjects` 要求提示词包含每个主体的 `[@名称]`。画布沿用分镜的标记格式，按主体顺序在私有提示词末尾逐行补齐缺少的标记，已有标记不重复追加。路由按补齐后的完整提示词核对码点上限。用户可见的提示词、任务回读及历史保留原文。直接调用视频接口仍须自行传入标记。
 
 HappyHorse `reference_subjects` 提交时先按 `subjects` 及每个主体的 `images` 顺序生成图片槽位和角色名的对应关系，再换行接上调用方提示词。同一角色可对应多张图，例如 `[Image 1]、[Image 2] 为 "领队"`。角色名采用带转义的 JSON 字符串表示，名字中的方括号也会转义以免被识别为槽位。准入和提交都按完整提示词的 Unicode 码点数核对路由 `maxPromptCodepoints`，上限包含角色名、槽位、转义、标点和换行。恰好达到上限可提交，首次受理时超出返回 400 `VIDEO_INPUT_INVALID`。 [HappyHorse 参考生视频 API](https://help.aliyun.com/zh/model-studio/happyhorse-reference-to-video-api-reference)
 

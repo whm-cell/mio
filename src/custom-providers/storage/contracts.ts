@@ -95,6 +95,17 @@ export type CustomProviderPatch = Partial<
   >
 >;
 
+export const customProviderCredentialFields = [
+  'displayName',
+  'baseUrl',
+  'authMode',
+  'defaultProtocol',
+] as const;
+export type CustomProviderCredentialPatch = Pick<
+  CustomProviderPatch,
+  (typeof customProviderCredentialFields)[number]
+>;
+
 export interface CreateCustomProvider extends CustomProviderPatch {
   displayName: string;
   baseUrl: string;

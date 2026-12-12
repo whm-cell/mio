@@ -51,13 +51,15 @@ export function createProviderBridge(
   const voices = createCustomVoiceFacade(onelink, custom);
   async function audioGroups(owner: string) {
     const policy = await custom.policy();
-    return policy.enabled ? readCustomModelGroups(custom, owner, policy.allowLoopback) : [];
+    return policy.enabled
+      ? readCustomModelGroups(custom, owner, policy.allowLoopback, { usage: 'voice' })
+      : [];
   }
   function audioItems(groups: readonly CustomModelGroup[]) {
     return groups.flatMap((group) =>
       group.models.flatMap((model) => {
         const template = group.voiceRoutes?.get(model.modelKey);
-        return template ? [customAudioModelItem(model, template)] : [];
+        return template ? [customAudioModelItem(model, template, group.provider.displayName)] : [];
       }),
     );
   }
@@ -67,11 +69,11 @@ export function createProviderBridge(
     reasoningEffort,
   ) => {
     if (modelRef === undefined) {
-      if (!(await custom.policy()).enabled)
-        return onelink.selectChatRoute(actor, undefined, reasoningEffort);
+      const policy = await custom.policy();
+      if (!policy.enabled) return onelink.selectChatRoute(actor, undefined, reasoningEffort);
       const [state, catalog] = await Promise.all([
         oneLinkStore.catalogState(actor.userId, false),
-        readCustomCatalog(custom, actor.userId),
+        readCustomCatalog(custom, actor.userId, policy.allowLoopback, { usage: 'chat' }),
       ]);
       modelRef =
         chooseProviderDefault(state, catalog.groups, catalog.activeDefaults, 'chat', videoRuntime)
@@ -167,13 +169,15 @@ export function createProviderBridge(
         oneLinkStore.catalogState(actor.userId),
         custom.policy(),
       ]);
-      if (!policy.enabled) return local;
+      const oneLinkItems = local.items.map((item) => ({ ...item, providerName: 'OneLinkAI' }));
+      if (!policy.enabled) return { ...local, items: oneLinkItems };
       const { groups, activeDefaults } = await readCustomCatalog(
         custom,
         actor.userId,
         policy.allowLoopback,
+        { usage: 'voice' },
       );
-      const items = [...local.items, ...audioItems(groups)];
+      const items = [...oneLinkItems, ...audioItems(groups)];
       const selected = chooseProviderDefault(
         { ...state, catalogWhitelist: whitelist },
         groups,
@@ -266,7 +270,7 @@ export function createProviderBridge(
         custom.policy(),
       ]);
       const { groups, activeDefaults } = policy.enabled
-        ? await readCustomCatalog(custom, actor.userId, policy.allowLoopback)
+        ? await readCustomCatalog(custom, actor.userId, policy.allowLoopback, { videoRuntime })
         : { groups: [], activeDefaults: [] };
       const catalog = aggregateCatalog(
         state,
@@ -360,7 +364,9 @@ export function createProviderBridge(
     async listImageModels(actor: Pick<ProviderPrincipal, 'userId'>) {
       const policy = await custom.policy();
       if (!policy.enabled) return onelink.listImageModels(actor);
-      const groups = await readCustomModelGroups(custom, actor.userId, policy.allowLoopback);
+      const groups = await readCustomModelGroups(custom, actor.userId, policy.allowLoopback, {
+        usage: 'image',
+      });
       const items = groups.flatMap(({ models, imageRoutes }) =>
         models.flatMap((model) => {
           const route = imageRoutes?.get(model.modelKey);
@@ -391,15 +397,15 @@ export function createProviderBridge(
         : onelink.snapshotImage(actor, modelRef),
     videoCapabilities: (actor: Pick<ProviderPrincipal, 'userId'>, modelRef: string) =>
       modelRef.startsWith(CUSTOM_MODEL_PREFIX)
-        ? customVideoCapabilities(custom, actor.userId, modelRef)
+        ? customVideoCapabilities(custom, actor.userId, modelRef, videoRuntime)
         : onelink.videoCapabilities(actor, modelRef),
     videoAdmission: (actor: Pick<ProviderPrincipal, 'userId'>, modelRef: string) =>
       modelRef.startsWith(CUSTOM_MODEL_PREFIX)
-        ? customVideoAdmission(custom, actor.userId, modelRef)
+        ? customVideoAdmission(custom, actor.userId, modelRef, videoRuntime)
         : onelink.videoAdmission(actor, modelRef),
     snapshotVideo: (actor: Pick<ProviderPrincipal, 'userId'>, modelRef: string) =>
       modelRef.startsWith(CUSTOM_MODEL_PREFIX)
-        ? snapshotCustomVideo(custom, actor.userId, modelRef)
+        ? snapshotCustomVideo(custom, actor.userId, modelRef, videoRuntime)
         : onelink.snapshotVideo(actor, modelRef),
   };
 }

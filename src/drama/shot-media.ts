@@ -14,6 +14,7 @@ import {
   syncShotImageInputs,
 } from './shot-media-plan.ts';
 import type {
+  DramaAudio,
   ShotAudioGenerationInput,
   ShotImageEditInput,
   ShotImageGenerationInput,
@@ -79,10 +80,16 @@ export class ShotMediaStore {
     });
   }
 
-  createAudios(ownerId: string, scope: ShotMediaScope, input: ShotAudioGenerationInput) {
-    return this.createGeneration(ownerId, scope, input, 'shot_audio', (client, scene) =>
-      planShotAudio(client, scene.project, scene.shots, input),
-    );
+  createAudios(
+    ownerId: string,
+    scope: ShotMediaScope,
+    input: ShotAudioGenerationInput,
+    audio: DramaAudio | undefined,
+  ) {
+    return this.createGeneration(ownerId, scope, input, 'shot_audio', (client, scene) => {
+      if (!audio) throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'AUDIO_UNAVAILABLE');
+      return planShotAudio(client, scene.project, scene.shots, input, audio);
+    });
   }
 
   private createGeneration(

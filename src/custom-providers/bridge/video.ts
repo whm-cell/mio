@@ -2,12 +2,11 @@ import { sha256Utf8 } from '@mio/foundation/hash';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { VideoCapabilitiesView } from '../../generations/video/contracts.ts';
 import { isCustomVideoProtocolModelId } from '../../generations/video/driver-capabilities.ts';
-import { parseCustomProviderBaseUrl } from '../../integrations/outbound/http.ts';
 import { isProviderDispatchPolicyError, ProviderError } from '../../providers/contracts.ts';
 import type { VideoAdmissionSnapshot, VideoRouteConfig } from '../../providers/contracts.ts';
 import { CUSTOM_MODEL_PREFIX, isValidModelRef } from '../../providers/model-ref.ts';
 import { videoCapabilityModes } from '../../providers/onelink/video-route.ts';
-import type { CustomProviderModel, CustomProviderView } from '../storage/contracts.ts';
+import type { CustomProviderModel } from '../storage/contracts.ts';
 import type { CustomProviderStore } from '../storage/index.ts';
 import { findCustomVideoTemplate } from '../templates/video.ts';
 
@@ -27,14 +26,9 @@ function resolveCustomVideoRoute(model: CustomProviderModel): VideoRouteConfig |
 }
 
 export function catalogCustomVideoRoutes(
-  provider: CustomProviderView,
   models: readonly CustomProviderModel[],
-  allowLoopback: boolean | undefined,
 ): ReadonlyMap<string, VideoRouteConfig> | undefined {
-  if (allowLoopback === undefined || !provider.enabled || !provider.hasKey) return;
   if (!models.some((model) => model.usage === 'video' && model.enabled)) return;
-  const target = parseCustomProviderBaseUrl(provider.baseUrl);
-  if (target.kind === 'invalid' || (target.kind === 'loopback' && !allowLoopback)) return;
   const routes = new Map<string, VideoRouteConfig>();
   for (const model of models) {
     const route = model.enabled ? resolveCustomVideoRoute(model) : undefined;
@@ -47,6 +41,7 @@ export async function snapshotCustomVideo(
   store: CustomProviderStore,
   ownerId: string,
   modelRef: string,
+  videoRuntime: boolean,
 ): Promise<VideoAdmissionSnapshot> {
   if (!isValidModelRef(modelRef)) throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_NOT_FOUND');
   // Reuse the existing atomic media admission read; no second credential or policy query.
@@ -60,7 +55,7 @@ export async function snapshotCustomVideo(
     throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_USAGE_UNSUPPORTED');
   if (!model.enabled) throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_DISABLED');
   const route = resolveCustomVideoRoute(model);
-  if (!route) throw new ProviderError(HTTP_STATUS.CONFLICT, 'ADAPTER_PENDING');
+  if (!videoRuntime || !route) throw new ProviderError(HTTP_STATUS.CONFLICT, 'ADAPTER_PENDING');
   const capabilitiesVersion = sha256Utf8(
     JSON.stringify([
       'custom-video-capabilities-v1',
@@ -97,9 +92,10 @@ export async function customVideoAdmission(
   store: CustomProviderStore,
   ownerId: string,
   modelRef: string,
+  videoRuntime: boolean,
 ) {
   try {
-    const snapshot = await snapshotCustomVideo(store, ownerId, modelRef);
+    const snapshot = await snapshotCustomVideo(store, ownerId, modelRef, videoRuntime);
     return {
       available: true,
       unavailableReason: null,
@@ -128,8 +124,9 @@ export async function customVideoCapabilities(
   store: CustomProviderStore,
   ownerId: string,
   modelRef: string,
+  videoRuntime: boolean,
 ): Promise<VideoCapabilitiesView> {
-  const admission = await customVideoAdmission(store, ownerId, modelRef);
+  const admission = await customVideoAdmission(store, ownerId, modelRef, videoRuntime);
   const snapshot = admission.available ? admission.snapshot() : undefined;
   return {
     modelRef,

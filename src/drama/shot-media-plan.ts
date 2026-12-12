@@ -9,6 +9,7 @@ import { shotHistoryContext } from './storyboard-references.ts';
 import { syncDramaReferences } from './references.ts';
 import type { DramaReference } from './references.ts';
 import type {
+  DramaAudio,
   ShotAudioGenerationInput,
   ShotAudioTarget,
   ShotImageGenerationInput,
@@ -287,11 +288,13 @@ export async function planShotAudio(
   project: ProjectRow,
   shots: readonly ShotRow[],
   input: ShotAudioGenerationInput,
+  audio: Pick<DramaAudio, 'findIncompatibleVoice'>,
 ): Promise<ShotAudioTarget[]> {
   const speakerFor = resolveMediaSpeaker(await projectMediaSubjects(client, project));
-  return shots
+  const firstUse = new Map<string, { shotNumber: number; speaker: string }>();
+  const targets = shots
     .filter((shot) => shot.dialogues.length !== 0)
-    .map((shot) => ({
+    .map<ShotAudioTarget>((shot) => ({
       kind: 'audio',
       shotId: shot.id,
       revision: shot.revision,
@@ -299,11 +302,13 @@ export async function planShotAudio(
       lines: shot.dialogues.map((dialogue, dialogueIndex) => {
         const { speaker, text } = dialogue;
         const narration = speaker === '旁白';
-        const role = speakerFor(dialogue);
+        const role = narration ? undefined : speakerFor(dialogue);
         const voiceRef =
           dialogue.voiceRef ?? (narration ? project.narratorVoiceRef : role?.voiceRef);
         if (voiceRef === null || voiceRef === undefined)
           throw new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VOICE_REQUIRED');
+        if (!firstUse.has(voiceRef))
+          firstUse.set(voiceRef, { shotNumber: shot.shotNumber, speaker: role?.name ?? speaker });
         return {
           requestId: createId(),
           dialogueIndex,
@@ -324,4 +329,19 @@ export async function planShotAudio(
         };
       }),
     }));
+  if (!firstUse.size) return targets;
+  const mismatch = await audio.findIncompatibleVoice(
+    { userId: project.ownerId },
+    input.modelRef,
+    firstUse.keys(),
+  );
+  if (mismatch !== null) {
+    const { shotNumber, speaker } = firstUse.get(mismatch)!;
+    throw new DramaError(
+      HTTP_STATUS.CONFLICT,
+      'SHOT_VOICE_MODEL_MISMATCH',
+      `镜头 ${shotNumber} 中「${speaker}」的音色无法用于所选配音模型，请更换音色或模型。`,
+    );
+  }
+  return targets;
 }

@@ -118,6 +118,8 @@ export interface GenerationRequest {
   input: ImageInput;
   readonly sceneRouting?: FrozenImageSceneRouting;
   readonly history?: ImageBusinessHistory;
+  /** Only when the provider operation differs from the business action. */
+  readonly businessOperation?: 'generate';
   readonly source?: 'workbench';
 }
 

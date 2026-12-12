@@ -4,12 +4,12 @@ import { createImageRequestTarget } from '../../outbound/image.ts';
 import { ONELINK_ORIGIN } from '../models.ts';
 import { withPublicHttps } from '../public-https.ts';
 import {
+  base64ImageResult,
   dataUrlFromBytes,
   downloadResultImage,
   extractRequestId,
   extractUsage,
   jsonObject,
-  matchesImageSignature,
   readSyncJsonPayload,
   rejectSyncHttp,
   validBase64,
@@ -109,14 +109,7 @@ export async function submitVolcengineImage(
         continue;
       }
       if (validBase64(item.b64_json) && !item.b64_json.includes(apiKey)) {
-        let format: 'png' | 'jpeg' | 'webp' | undefined;
-        if (!input.output_format && !route.outputSpec.fixedOutputFormat) {
-          const prefix = Buffer.from(item.b64_json.slice(0, 16), 'base64');
-          format = (['png', 'jpeg', 'webp'] as const).find((candidate) =>
-            matchesImageSignature(prefix, `image/${candidate}`),
-          );
-        }
-        images.push({ base64: item.b64_json, ...(format ? { format } : {}) });
+        images.push(base64ImageResult(item.b64_json, input, route));
         continue;
       }
       if (typeof item.url === 'string') {

@@ -3,20 +3,22 @@ import { parseCustomProviderBaseUrl } from '../../integrations/outbound/http.ts'
 import { categories, ProviderError } from '../../providers/contracts.ts';
 import type { Category } from '../../providers/contracts.ts';
 import { isValidModelRef } from '../../providers/model-ref.ts';
-import { customChatProtocols, customProviderAuthModes } from './contracts.ts';
+import {
+  customChatProtocols,
+  customProviderAuthModes,
+  customProviderCredentialFields,
+} from './contracts.ts';
 import type {
   CreateCustomModel,
   CreateCustomProvider,
   CustomModelPatch,
+  CustomProviderCredentialPatch,
   CustomProviderPatch,
 } from './contracts.ts';
 
 type Body = Record<string, unknown>;
 const cardFields = [
-  'displayName',
-  'baseUrl',
-  'authMode',
-  'defaultProtocol',
+  ...customProviderCredentialFields,
   'sortOrder',
   'enabled',
   'defaultImageWatermark',
@@ -128,9 +130,17 @@ export function parseProviderPatch(body: Body): { revision: number; patch: Custo
   return { revision: integer(body.expectedRevision, 1), patch };
 }
 
-export function parseProviderCredential(body: Body): { revision: number; apiKey: string } {
-  requireKeys(body, ['expectedRevision', 'apiKey']);
-  return { revision: integer(body.expectedRevision, 1), apiKey: apiKey(body.apiKey) };
+export function parseProviderCredential(body: Body): {
+  revision: number;
+  apiKey: string;
+  patch: CustomProviderCredentialPatch;
+} {
+  requireKeys(body, ['expectedRevision', 'apiKey', ...customProviderCredentialFields]);
+  return {
+    revision: integer(body.expectedRevision, 1),
+    apiKey: apiKey(body.apiKey),
+    patch: cardPatch(body),
+  };
 }
 
 export function isRawModelId(value: unknown): value is string {

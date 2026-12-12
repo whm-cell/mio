@@ -350,10 +350,8 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
       );
     },
     createShotAudios(ownerId: string, scope: ShotMediaScope, input: ShotAudioGenerationInput) {
-      if (ports.audio?.() === undefined)
-        throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'AUDIO_UNAVAILABLE');
       return runAndWake('dispatch', (current) =>
-        current.shotMedia.createAudios(ownerId, scope, input),
+        current.shotMedia.createAudios(ownerId, scope, input, ports.audio?.()),
       );
     },
     createShotVideos(ownerId: string, scope: ShotMediaScope, input: ShotVideoGenerationInput) {

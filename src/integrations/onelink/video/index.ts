@@ -116,8 +116,11 @@ export function createVideoProtocol(
         });
         if (!response.ok) {
           await response.body?.cancel();
-          return response.status >= 400 && response.status < 500 && response.status !== 408
-            ? { state: 'rejected', code: rejection(response.status) }
+          const { status } = response;
+          // A custom gateway's 421 does not confirm rejection of the generation.
+          const uncertain = status === 408 || (providerKind === 'custom' && status === 421);
+          return status >= 400 && status < 500 && !uncertain
+            ? { state: 'rejected', code: rejection(status) }
             : { state: 'unknown', code: 'VIDEO_SUBMISSION_UNKNOWN' };
         }
         const data = await readJson(response);

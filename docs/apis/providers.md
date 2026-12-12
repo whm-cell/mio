@@ -37,6 +37,8 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 成功：200 `{items,defaults,scenes}`。目录条目沿用 OneLink 目录的用途资格结构，附带 `providerId`、`providerKind` 和 `providerName`。自定义模型引用为 `custom:model:<uuid>`。常规默认按当前可用卡片和个人偏好解析。普通图片使用各条目的 `image` 能力及参数，其中可执行的生成模型可设为个人图片默认。自定义图片的 `verification.status` 为 `unverified`，运行结果以原任务为准。纯扩图模型在卡内目录可见，只用于 `image.outpaint` 场景。解析顺序见[服务商规范](../providers.md#自定义服务商)。
 
+撤销回环权限后，回环卡的对话、图片、视频和语音模型退出 `items` 与有效默认。未装配视频执行器时，自定义视频模型也不参与目录和默认选择。卡内已保存的声明和偏好继续可读。
+
 `scenes` 独立于 `category` 筛选。智能超清、局部涂抹重绘和扩图须先启用场景，再按 OneLink 配置判断资格，OneLink 无法承担且自定义总开关开启时，扩图先选首个启用且能力合格的专用扩图模型，无专用模型才检查当前生效的图片默认；局部涂抹重绘和智能超清仅检查该默认。自定义候选不匹配后台槽位名称，每次只有一个模型，不跨模型降级。可用时返回 `{available:true,resolvedSource}`。OneLink 的 `resolvedSource` 为 `{providerKind:'onelink',providerName:'OneLinkAI'}`，自定义卡为 `{providerKind:'custom',providerName,modelName}`，其中 `modelName` 为选中模型的展示名。智能超清另返回按 `2K`、`3K`、`4K` 排序的 `supportedSizes`，OneLink 取合格绑定候选的档位并集，自定义取唯一选中模型的档位。
 
 场景不可用时返回 `{available:false,reason}`。自定义总开关已开且本人有启用的自定义卡时，未启用或未配置的场景统一使用 `SCENE_NOT_ENABLED`，同名合格模型也不能绕过；场景已启用、OneLink 无法承担且按上述规则未选出合格模型时，`reason` 为 `SCENE_CUSTOM_PROVIDER_UNSUPPORTED`。新建场景请求返回同码的 409。无启用自定义卡或总开关关闭时按原 OneLink 原因及优先顺序判定。场景档位与来源为本地资格投影，具体请求仍须通过图片参数和资产校验。[图片场景选模](../providers.md#图片场景选模)
@@ -73,25 +75,25 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 身份：持有该卡的登录用户。
 
-输入：`expectedRevision` 和至少一个要更新的配置字段。名称、地址、协议、认证方式、启停、顺位和水印可单独修改。提交 `baseUrl` 或 `enabled: true` 时校验最终 Base URL，省略地址时使用已保存值。回环开关关闭后，仍可停用已有回环卡，修改名称、协议、认证方式、顺位和水印，也可将地址改为公网地址。
+输入：`expectedRevision` 和至少一个要更新的配置字段。可修改名称、同源地址、协议、认证方式、启停、顺位和水印。提交 `baseUrl` 或 `enabled: true` 时校验最终地址。回环权限关闭后，省略地址仍可停用回环卡、修改名称、协议、认证方式、顺位和水印。跨源迁移须在下方换密接口同时提交目标地址和新 Key。
 
 成功：200 返回更新后的卡片。
 
-错误：总开关关闭时返回 403 `CUSTOM_PROVIDER_DISABLED`，最终地址为回环且回环开关关闭时返回 403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。非法地址返回 400 `PROVIDER_BASE_URL_INVALID`，修订冲突返回 409 `PROVIDER_REVISION_CONFLICT`。
+错误：携带 `apiKey` 返回 400 `BODY_INVALID`。总开关关闭返回 403 `CUSTOM_PROVIDER_DISABLED`，修订冲突返回 409 `PROVIDER_REVISION_CONFLICT`。地址校验先拒绝非法地址（400 `PROVIDER_BASE_URL_INVALID`）和未获许可的回环地址（403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`），再比较规范化后的 `URL.origin`。协议、主机或有效端口改变返回 400 `PROVIDER_CREDENTIAL_REQUIRED`。
 
-副作用：更新本卡并推进 revision。当前地址或认证方式与受理时冻结的值不一致，原异步图片任务续查时返回 `IMAGE_CREDENTIAL_UNAVAILABLE`。
+副作用：更新本卡并推进 `revision`，保留原凭据及 `credentialVersion`。地址、协议或认证方式改变时清空连接测试结果。当前地址或认证方式与受理时冻结的值不一致，原异步图片任务续查时返回 `IMAGE_CREDENTIAL_UNAVAILABLE`。
 
 ## PUT /api/v1/providers/custom/{id}/credential
 
 身份：持有该卡的登录用户。
 
-输入：`{expectedRevision,apiKey}`。
+输入：必填 `expectedRevision` 和 `apiKey`。同层可选字段仅限 `displayName`、`baseUrl`、`defaultProtocol`、`authMode`，字段规则与创建卡片相同。省略的字段保留原值。支持仅换密，也可同时更改地址（含跨源）、名称、协议和认证方式。
 
 成功：200 返回脱敏卡片。
 
-错误：403 `CUSTOM_PROVIDER_DISABLED` 或 409 `PROVIDER_REVISION_CONFLICT`。
+错误：额外字段、缺少必填字段、空 Key 或掩码 `********` 返回 400 `BODY_INVALID`。总开关关闭返回 403 `CUSTOM_PROVIDER_DISABLED`，修订冲突返回 409 `PROVIDER_REVISION_CONFLICT`。校验最终地址时，非法地址返回 400 `PROVIDER_BASE_URL_INVALID`，未获许可的回环地址返回 403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。
 
-副作用：轮换卡片凭据并更新版本。
+副作用：在同一事务中一次写入配置和加密凭据，`revision`、`credentialVersion` 各加一，清空连接测试结果。失败时两者均不写入。保存不触发上游请求。
 
 ## DELETE /api/v1/providers/custom/{id}
 
@@ -113,7 +115,7 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 成功：200 `{provider,status,checkedAt,error,discoveryAvailable,ids,suggestedIds}`。OpenAI 兼容接口读取 `<baseUrl>/models`。Anthropic 中转返回 404 或 405 时，`status=connected` 表示地址可达，`discoveryAvailable=false`，用户可手动录入模型。凭据验证和模型执行需以上游对应请求的结果为准。
 
-错误：总开关关闭时返回 403 `CUSTOM_PROVIDER_DISABLED`，回环卡在回环开关关闭时返回 403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。上游检查失败时查看脱敏结果。
+错误：总开关关闭时返回 403 `CUSTOM_PROVIDER_DISABLED`，回环卡在回环开关关闭时返回 403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。测试期间卡片修订变化时返回 409 `PROVIDER_REVISION_CONFLICT`，旧结果不会覆盖新配置。上游检查失败时查看脱敏结果。
 
 副作用：在策略允许后发起一次有界探测并记录本次状态。模型由用户显式选择后导入。
 
@@ -159,7 +161,7 @@ OpenAI Images 模板默认 `1K`，声明 `generate`、`edit` 和同步 `outpaint
 
 成功：201 `{model,revision}`，revision 为卡片版本。
 
-错误：图片或语音模板缺失或组合不支持时返回 400 `MODEL_USAGE_UNSUPPORTED`，提交 `submitPath`、`paramSpec` 等服务端模板字段返回 400 `BODY_INVALID`。纯扩图模型设置普通图片默认时返回 409 `MODEL_USAGE_UNSUPPORTED`。总开关关闭时返回 403 `CUSTOM_PROVIDER_DISABLED`，回环卡设置图片默认且回环权限关闭时返回 403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。同卡同用途下重复的原始 ID 返回 409 `PROVIDER_MODEL_ALREADY_EXISTS`。
+错误：图片或语音模板缺失或组合不支持时返回 400 `MODEL_USAGE_UNSUPPORTED`，提交 `submitPath`、`paramSpec` 等服务端模板字段返回 400 `BODY_INVALID`。纯扩图模型设置普通图片默认时返回 409 `MODEL_USAGE_UNSUPPORTED`。总开关关闭时返回 403 `CUSTOM_PROVIDER_DISABLED`。回环权限关闭时，将回环卡的对话、图片、视频或语音模型设为默认返回 403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。同卡同用途下重复的原始 ID 返回 409 `PROVIDER_MODEL_ALREADY_EXISTS`。
 
 副作用：保存一个模型。原始 ID 区分大小写，未填写的对话上下文与输出上限分别为 128000 和 8192 tokens。
 
@@ -337,7 +339,7 @@ chat `adaptation.metadata.inputModalities` 是部署声明的输入类型，缺�
 
 输入：仅 `{modelRef,upstreamId,name}`。modelRef 使用规范引用；所选模型必须绑定唯一自定义 TTS 模板并当前可用。upstreamId 为良构字符串，1..256 UTF-8 字节且无控制字符；名称为非空、无控制字符且最多 100 Unicode 码点的显示名称。
 
-成功：201 统一音色对象，`source=system`、`manual=true`、`present=true`。同卡同来源同 ID 更新名称并保留 voiceRef、收藏及创建时间。
+成功：201 统一音色对象，含 `source=system`、`manual=true` 和所选模型所属的本人卡片 UUID `providerId`。该字段只在响应中提供。`generationAvailable` 与[音色详情](audio.md#本域共同约定)一致，未装配配音任务时为 `false`。同卡同来源同 ID 更新名称并保留 voiceRef、收藏及创建时间。存储行保持 `present=true`。
 
 错误：400 `BODY_INVALID`；本人无该模型为 409 `MODEL_NOT_FOUND`；不支持用途、模型停用、卡片停用分别为 409 `MODEL_USAGE_UNSUPPORTED`、`MODEL_DISABLED`、`PROVIDER_DISABLED`；策略封禁保留 403 `CUSTOM_PROVIDER_DISABLED` 或 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。
 

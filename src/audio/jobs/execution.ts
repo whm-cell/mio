@@ -11,11 +11,14 @@ import {
 import type { AudioInspection, AudioInspectionInput } from '@mio/compute-contracts';
 import { isProviderDispatchPolicyError } from '../../providers/contracts.ts';
 import type { CustomProviderEndpoint } from '../../providers/contracts.ts';
-import { createCustomProviderFetch } from '../../integrations/outbound/http.ts';
+import {
+  createCustomProviderFetch,
+  singleUseSubmissionFetch,
+} from '../../integrations/outbound/http.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
 import type { AssetStore } from '../../assets/store.ts';
 import { downloadAudio, submitAudio } from '../../integrations/onelink/audio.ts';
-import { AudioError } from '../contracts.ts';
+import { AudioError, AUDIO_SUBMIT_RESPONSE_BYTES } from '../contracts.ts';
 import type { AudioAdmission } from '../contracts.ts';
 import { readCloneSample } from './sample.ts';
 import { publishVoiceReference, voiceReferenceAssetId } from './video-reference.ts';
@@ -239,7 +242,8 @@ export function createAudioExecution(
     try {
       signal.throwIfAborted();
       if (freshSubmission) {
-        if (job.admission.endpoint) await providers.assertImageDispatch?.(job.admission.endpoint);
+        const endpoint = job.admission.endpoint;
+        if (endpoint) await providers.assertImageDispatch?.(endpoint);
         const sample =
           job.kind === 'clone'
             ? await readCloneSample(job, assets, objects, media, signal)
@@ -250,6 +254,13 @@ export function createAudioExecution(
         // A reclaimed submitted row can never authorize another supplier POST.
         await store.beginSubmission(job);
         job = { ...job, status: 'submitted' };
+        const outbound =
+          endpoint &&
+          createCustomProviderFetch({
+            allowLoopback: endpoint.allowLoopback,
+            timeoutMs: 180_000,
+            ...(job.kind === 'tts' ? { maxResponseBytes: AUDIO_SUBMIT_RESPONSE_BYTES } : {}),
+          });
         const result = await submit(
           job.admission,
           apiKey,
@@ -260,12 +271,7 @@ export function createAudioExecution(
             ...(sample ? { sample, voiceId: 'mio_' + job.id.replaceAll('-', '') } : {}),
           },
           AbortSignal.any([signal, AbortSignal.timeout(180_000)]),
-          job.admission.endpoint
-            ? createCustomProviderFetch({
-                allowLoopback: job.admission.endpoint.allowLoopback,
-                timeoutMs: 180_000,
-              })
-            : undefined,
+          outbound && job.kind === 'tts' ? singleUseSubmissionFetch(outbound) : outbound,
         );
         await saveCheckpoint(store, job, result);
         job = {

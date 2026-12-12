@@ -1035,6 +1035,7 @@ describe('Routed vendor image protocols', () => {
     const [, options] = transport.mock.calls[0]!;
     const wire = new Response(options?.body);
     const form = await wire.clone().formData();
+    expect(form.get('response_format')).toBe('b64_json');
     expect(form.getAll('image')).toEqual([]);
     const files = form.getAll('image[]') as File[];
     expect(files.map((file) => [file.name, file.type])).toEqual([

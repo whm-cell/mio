@@ -24,7 +24,7 @@ import type { AudioInspection, AudioInspectionInput } from '@mio/compute-contrac
 import { authDatabase } from '../support/auth-database.ts';
 import { listenLoopback } from '../support/http-server.ts';
 
-async function fixture(legacy = false) {
+async function fixture(legacy = false, bytes = Buffer.from('controlled custom audio output')) {
   const database = await authDatabase(),
     assetDatabase = await authDatabase();
   const pool = new Pool({ connectionString: database.url }),
@@ -45,9 +45,8 @@ async function fixture(legacy = false) {
   const bridge = createProviderBridge(onelink, store, custom, false, false);
   const actor = { userId: randomUUID(), sessionId: 'custom-audio' },
     foreign = { userId: randomUUID(), sessionId: 'foreign' };
-  const bytes = Buffer.from('controlled custom audio output');
   const reply = {
-    mode: 'hex' as 'hex' | 'url' | 'unknown',
+    mode: 'hex' as 'hex' | 'url' | 'unknown' | '421',
     voices: ['voice-a', 'voice-b'],
     generationGate: undefined as Promise<void> | undefined,
   };
@@ -82,11 +81,13 @@ async function fixture(legacy = false) {
       } else if (url.pathname.endsWith('/t2a_v2')) {
         generations.push({
           path: url.pathname,
-          body: JSON.parse(content.toString()),
+          body: content.length ? JSON.parse(content.toString()) : null,
           auth: request.headers.authorization,
         });
         await reply.generationGate;
-        if (reply.mode === 'unknown') response.writeHead(200).end('{unreadable acknowledgement');
+        if (reply.mode === '421') response.writeHead(421).end();
+        else if (reply.mode === 'unknown')
+          response.writeHead(200).end('{unreadable acknowledgement');
         else
           response.writeHead(200, { 'content-type': 'application/json' }).end(
             JSON.stringify({
@@ -188,7 +189,10 @@ async function fixture(legacy = false) {
   const identity = async (headers: Headers) =>
     headers.get('cookie') === 'owner' ? actor : foreign;
   const audio = createAudioHandler(bridge, identity, [origin], jobs);
-  const customHttp = createCustomProviderHandler(custom, identity, [origin], bridge);
+  const customHttp = createCustomProviderHandler(custom, identity, [origin], {
+    ...bridge,
+    audioGenerationEnabled: true,
+  });
   const api = createServer(
     (request, response) =>
       void (request.url?.startsWith('/api/v1/providers') ? customHttp : audio)(request, response),
@@ -266,7 +270,11 @@ async function fixture(legacy = false) {
         const current = await jobs.get(actor, id);
         expect(
           current.status,
-          JSON.stringify({ current, uploads, inspections: inspect.mock.calls.length }),
+          JSON.stringify({
+            current,
+            uploads: uploads.length,
+            inspections: inspect.mock.calls.length,
+          }),
         ).toBe(status);
       },
       { timeout: 5000, interval: 10 },
@@ -397,6 +405,25 @@ it.each(['hex', 'url'] as const)(
   },
 );
 
+it.each([7, 9])(
+  'publishes a %i MiB custom TTS output once across the default 16 MiB transport boundary',
+  async (mib) => {
+    const bytes = Buffer.alloc(mib * 1024 * 1024, 0xab);
+    const f = await fixture(false, bytes);
+    const response = await f.request('/api/v1/audio/jobs', 'POST', f.body);
+    expect(response.status).toBe(202);
+    const { jobId } = await response.json();
+    const ready = await f.wait(jobId, 'ready');
+    expect(ready.assetIds).toHaveLength(1);
+    expect(f.uploads).toHaveLength(1);
+    expect(f.uploads[0]!.bytes.equals(bytes)).toBe(true);
+    expect(f.uploads[0]!.sha256).toBe(createHash('sha256').update(bytes).digest('hex'));
+    const replay = await f.request('/api/v1/audio/jobs', 'POST', f.body);
+    expect(await replay.json()).toMatchObject({ jobId, status: 'ready' });
+    expect(f.generations).toHaveLength(1);
+  },
+);
+
 it.each(['global', 'loopback'] as const)(
   'fails exact %s policy at an explicit pre-dispatch barrier with zero generation POST',
   async (kind) => {
@@ -437,30 +464,57 @@ it.each(['global', 'loopback'] as const)(
   },
 );
 
-it('keeps an unreadable submission unknown under the original request identity without repeating its POST', async () => {
-  const f = await fixture();
-  f.reply.mode = 'unknown';
-  const response = await f.request('/api/v1/audio/jobs', 'POST', f.body);
-  expect(response.status, await response.clone().text()).toBe(202);
-  const id = (await response.json()).jobId;
-  expect(await f.wait(id, 'unknown')).toMatchObject({ errorCode: 'AUDIO_SUBMIT_UNKNOWN' });
-  expect(f.generations).toHaveLength(1);
-  expect(await (await f.request('/api/v1/audio/jobs', 'POST', f.body)).json()).toMatchObject({
-    jobId: id,
-    status: 'unknown',
-  });
-  expect(f.generations).toHaveLength(1);
-  expect(f.uploads).toEqual([]);
-});
+it.each(['unknown', '421'] as const)(
+  'keeps a %s submission unknown under the original request identity without repeating its POST',
+  async (mode) => {
+    const f = await fixture();
+    f.reply.mode = mode;
+    const response = await f.request('/api/v1/audio/jobs', 'POST', f.body);
+    expect(response.status, await response.clone().text()).toBe(202);
+    const id = (await response.json()).jobId;
+    expect(await f.wait(id, 'unknown')).toMatchObject({
+      errorCode: 'AUDIO_SUBMIT_UNKNOWN',
+      recoverable: false,
+      assetIds: [],
+    });
+    expect(f.generations).toHaveLength(1);
+    await expect(f.jobs.recover(f.actor, id)).rejects.toMatchObject({
+      code: 'AUDIO_SUBMIT_UNKNOWN',
+    });
+    expect(await (await f.request('/api/v1/audio/jobs', 'POST', f.body)).json()).toMatchObject({
+      jobId: id,
+      status: 'unknown',
+    });
+    expect(f.generations).toHaveLength(1);
+    expect(f.generations[0]!.body).toMatchObject({ text: f.body.text });
+    expect(f.uploads).toEqual([]);
+  },
+);
 
 it('uses actual audio HTTP modelRef/list/refresh/favorite/delete boundaries and rejects custom cloning before samples', async () => {
   const f = await fixture();
+  const models = '/api/v1/audio/models?operation=tts';
+  const catalog = await (await f.request(models)).json();
+  expect(catalog).toMatchObject({
+    items: [
+      { providerId: f.card.id, providerName: f.card.displayName, modelRef: f.model.modelRef },
+    ],
+    defaultModelRef: f.model.modelRef,
+  });
+  expect(await (await f.request(models, 'GET', undefined, false)).json()).toEqual({
+    items: [],
+    defaultModelRef: null,
+  });
   const list = await f.request('/api/v1/audio/voices?modelRef=' + f.model.modelRef);
   expect(list.status).toBe(200);
-  expect(await list.json()).toMatchObject({
+  const voices = await list.json();
+  const manual = { voiceRef: f.voiceRef, providerId: f.card.id, manual: true };
+  expect(voices).toMatchObject({
     total: 1,
-    items: [expect.objectContaining({ voiceRef: f.voiceRef, manual: true })],
+    items: [manual],
   });
+  const detail = await (await f.request('/api/v1/audio/voices/' + f.voiceRef)).json();
+  expect(detail).toMatchObject(manual);
   expect(
     (
       await f.request(
@@ -473,11 +527,25 @@ it('uses actual audio HTTP modelRef/list/refresh/favorite/delete boundaries and 
   });
   expect(refresh.status).toBe(200);
   expect(f.voiceReads).toEqual(['/custom/v1/get_voice']);
+  const all = await (await f.request('/api/v1/audio/voices')).json();
+  expect(all.items).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining(manual),
+      expect.objectContaining({ name: 'voice-b', providerId: f.card.id, manual: false }),
+    ]),
+  );
+  expect(
+    await (await f.request('/api/v1/audio/voices', 'GET', undefined, false)).json(),
+  ).toMatchObject({ total: 0, items: [] });
   const favorite = await f.request('/api/v1/audio/voices/' + f.voiceRef, 'PATCH', {
     favorite: true,
   });
   expect(favorite.status).toBe(200);
-  expect(await favorite.json()).toMatchObject({ favorite: true, manual: true });
+  const updated = await favorite.json();
+  expect(updated).toMatchObject({ ...manual, favorite: true });
+  expect(JSON.stringify({ catalog, voices, detail, all, updated })).not.toMatch(
+    /custom-tts-secret|credential|ciphertext|apiKey|baseUrl|authMode/i,
+  );
   expect(
     (await f.request('/api/v1/audio/voices/' + f.voiceRef, 'GET', undefined, false)).status,
   ).toBe(404);
@@ -504,6 +572,54 @@ it('uses actual audio HTTP modelRef/list/refresh/favorite/delete boundaries and 
   ).toBe(0);
   expect((await f.request('/api/v1/audio/voices/' + f.voiceRef, 'DELETE')).status).toBe(204);
   expect((await f.request('/api/v1/audio/voices/' + f.voiceRef)).status).toBe(404);
+});
+
+it('distinguishes identical TTS model names by card and keeps the OneLink name when custom use is disabled', async () => {
+  const f = await fixture(true);
+  await f.store.importRoutes([makeAudioRouteFixture('legacy-audio')]);
+  await f.onelink.save(f.actor, 0, 'legacy-audio-secret');
+  await f.onelink.discover(f.actor);
+  const [legacy] = await f.onelink.listAudioModels(f.actor, 'tts');
+  const card = await f.custom.createProvider(f.actor.userId, {
+    displayName: 'Second relay',
+    baseUrl: f.supplierOrigin + '/second',
+    authMode: 'bearer',
+    defaultProtocol: 'openai-chat',
+    apiKey: 'second-fixture-key',
+  });
+  const { model } = await f.custom.createModel(f.actor.userId, card.id, {
+    usage: 'voice',
+    rawModelId: f.model.rawModelId,
+    operation: 'audio.tts',
+    driver: 'minimax-tts',
+  });
+  const catalog = async () => (await f.request('/api/v1/audio/models?operation=tts')).json();
+  const local = { modelRef: legacy!.modelRef, providerName: 'OneLinkAI' };
+  const combined = await catalog();
+  expect(combined).toMatchObject({
+    defaultModelRef: f.model.modelRef,
+    items: [
+      local,
+      {
+        modelRef: f.model.modelRef,
+        name: f.model.displayName,
+        providerName: f.card.displayName,
+        providerId: f.card.id,
+      },
+      {
+        modelRef: model.modelRef,
+        name: f.model.displayName,
+        providerName: card.displayName,
+        providerId: card.id,
+      },
+    ],
+  });
+  expect(combined.items[0]).not.toHaveProperty('providerId');
+  expect(JSON.stringify(combined)).not.toMatch(/apiKey|baseUrl|authMode|secret|fixture-key/);
+  await f.setPolicy(false);
+  expect(await catalog()).toMatchObject({ items: [local] });
+  expect(f.generations).toHaveLength(0);
+  expect(f.voiceReads).toHaveLength(0);
 });
 
 it('shares owner capacity across OneLink/custom and serializes simultaneous identical custom intake', async () => {

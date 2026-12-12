@@ -18,6 +18,7 @@ import {
   type CreateCustomProvider,
   type CustomModelPatch,
   type CustomProviderActiveDefault,
+  type CustomProviderCredentialPatch,
   type CustomProviderPatch,
   type CustomProviderTestError,
   type CustomProviderView,
@@ -55,6 +56,14 @@ function requireRevision(row: ProviderPublicRow, expected: number): void {
     throw new ProviderError(HTTP_STATUS.CONFLICT, 'PROVIDER_REVISION_CONFLICT');
 }
 
+function requireEnabledEndpoint(provider: ProviderPublicRow, allowLoopback: boolean) {
+  if (!provider.enabled) throw new ProviderError(HTTP_STATUS.CONFLICT, 'PROVIDER_DISABLED');
+  if (!provider.has_key)
+    throw new ProviderError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'PROVIDER_CREDENTIAL_UNAVAILABLE');
+  const target = requireCustomProviderTarget(provider.base_url, allowLoopback);
+  return { ...target, authMode: provider.auth_mode };
+}
+
 export class CustomProviderStore {
   readonly voices: ReturnType<typeof createCustomVoiceStore>;
   private readonly pool: Pool;
@@ -65,9 +74,19 @@ export class CustomProviderStore {
     this.config = config;
     this.voices = createCustomVoiceStore(
       (sql, values) => pool.query(sql, values),
-      (owner, providerId, action) =>
-        this.mutate(async (client) => {
-          await this.lockProvider(client, owner, providerId);
+      (owner, providerId, expected, action) =>
+        this.mutate(async (client, policy) => {
+          const provider = await this.lockProvider(client, owner, providerId);
+          if (expected) {
+            // A late /get_voice response belongs to its original target, independent of renames.
+            const endpoint = requireEnabledEndpoint(provider, policy.allowLoopback);
+            if (
+              endpoint.baseUrl !== expected.baseUrl ||
+              endpoint.authMode !== expected.authMode ||
+              provider.credential_version !== expected.credentialVersion
+            )
+              throw new ProviderError(HTTP_STATUS.CONFLICT, 'PROVIDER_REVISION_CONFLICT');
+          }
           return action((sql, values) => client.query(sql, values));
         }),
     );
@@ -169,6 +188,11 @@ export class CustomProviderStore {
           ? requireCustomProviderTarget(patch.baseUrl ?? current.base_url, policy.allowLoopback)
               .baseUrl
           : current.base_url;
+      if (
+        baseUrl !== current.base_url &&
+        new URL(baseUrl).origin !== new URL(current.base_url).origin
+      )
+        throw new ProviderError(HTTP_STATUS.BAD_REQUEST, 'PROVIDER_CREDENTIAL_REQUIRED');
       const auth = patch.authMode ?? current.auth_mode;
       const protocol = patch.defaultProtocol ?? current.default_protocol;
       const clearTest =
@@ -201,15 +225,26 @@ export class CustomProviderStore {
     });
   }
 
-  async putCredential(ownerId: string, id: string, expected: number, apiKey: string) {
-    return this.mutate(async (client) => {
+  async putCredential(
+    ownerId: string,
+    id: string,
+    expected: number,
+    apiKey: string,
+    patch: CustomProviderCredentialPatch = {},
+  ) {
+    return this.mutate(async (client, policy) => {
       const current = await this.lockProvider(client, ownerId, id);
       requireRevision(current, expected);
+      const { baseUrl } = requireCustomProviderTarget(
+        patch.baseUrl ?? current.base_url,
+        policy.allowLoopback,
+      );
       const version = current.credential_version + 1;
       const key = encryptCustomCredential(apiKey, ownerId, id, version, this.config);
       const { rows } = await client.query<ProviderPublicRow>(
         `UPDATE mio_custom_provider_configs p SET
           credential_version=$2,cipher_format=$3,master_key_id=$4,nonce=$5,ciphertext=$6,auth_tag=$7,
+          display_name=$8,base_url=$9,auth_mode=$10,default_protocol=$11,
           last_test_status=NULL,last_test_at=NULL,last_test_error=NULL,
           revision=revision+1,updated_at=clock_timestamp()
         WHERE id=$1 RETURNING ${publicProviderColumns}`,
@@ -221,6 +256,10 @@ export class CustomProviderStore {
           key.nonce,
           key.ciphertext,
           key.auth_tag,
+          patch.displayName ?? current.display_name,
+          baseUrl,
+          patch.authMode ?? current.auth_mode,
+          patch.defaultProtocol ?? current.default_protocol,
         ],
       );
       return providerView(rows[0]!);
@@ -293,16 +332,13 @@ export class CustomProviderStore {
       throw new ProviderError(HTTP_STATUS.FORBIDDEN, 'CUSTOM_PROVIDER_DISABLED');
     if (row.model_key === null) return null;
     const provider = row.provider;
-    if (!provider.enabled) throw new ProviderError(HTTP_STATUS.CONFLICT, 'PROVIDER_DISABLED');
-    if (!provider.has_key)
-      throw new ProviderError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'PROVIDER_CREDENTIAL_UNAVAILABLE');
-    const target = requireCustomProviderTarget(provider.base_url, row.policy_allow_loopback);
+    const endpoint = requireEnabledEndpoint(provider, row.policy_allow_loopback);
     return {
       model: modelView(row),
       defaultVideoWatermark: provider.default_video_watermark,
       account: {
         ...snapshotCustomCredential({ ...row, ...provider }),
-        endpoint: { ...target, authMode: provider.auth_mode },
+        endpoint,
         defaultImageWatermark: provider.default_image_watermark,
         providerRevision: provider.revision,
         catalogVersion: null,

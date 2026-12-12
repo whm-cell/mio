@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import sharp from 'sharp';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { createProviderBridge } from '../../src/custom-providers/bridge/index.ts';
 import { createCustomProviderStore } from '../../src/custom-providers/storage/index.ts';
@@ -10,6 +11,11 @@ import { ONELINK_ORIGIN } from '../../src/integrations/onelink/models.ts';
 import type { withPublicHttps } from '../../src/integrations/onelink/public-https.ts';
 import type { CustomProviderAuthMode } from '../../src/providers/contracts.ts';
 import { generationFixture } from '../generations/fixture.ts';
+import {
+  bindImageSceneFixture,
+  findFixtureRoute,
+  makeKlingExpandRoute,
+} from '../providers/fixtures/onelink-routes-fixture.ts';
 import { imageSupplier } from './image-supplier.ts';
 
 const outputUrl = 'https://results.invalid/fixture.png';
@@ -188,8 +194,14 @@ it('persistently freezes the custom model, card, multipart endpoint and encrypte
     },
   });
   expect(request!.headers.authorization).toBeUndefined();
-  expect(request!.body.toString()).toContain('filename="image.png"');
-  expect(request!.body.toString()).toContain('fixture reference edit');
+  const form = await new Response(request!.body, {
+    headers: { 'Content-Type': request!.headers['content-type']! },
+  }).formData();
+  expect(form.has('response_format')).toBe(false);
+  expect(form.get('prompt')).toBe('fixture reference edit');
+  expect(form.get('size')).toBe('2048x2048');
+  expect(form.get('image')).toMatchObject({ name: 'image.png', type: 'image/png' });
+  expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(f.bytes);
   const { rows } = await f.pool.query(
     'SELECT source_snapshot FROM mio_asset_history WHERE business_task_id=$1',
     [accepted.jobId],
@@ -205,6 +217,162 @@ it('persistently freezes the custom model, card, multipart endpoint and encrypte
   );
   expect(f.oneLinkWire).not.toHaveBeenCalled();
 });
+
+it.each([
+  ['image.inpaint', 'jpeg', '2496x1664'],
+  ['image.smart_upscale', 'webp', '3456x2304'],
+  ['image.outpaint', 'png', null],
+] as const)(
+  'submits %s once to custom OpenAI and stores the actual %s result',
+  async (sceneKey, format, size) => {
+    const f = await fixture();
+    const result = await sharp(f.bytes).resize(12, 8).toFormat(format).toBuffer();
+    const wire = await imageSupplier(() => ({
+      json: { data: [{ b64_json: result.toString('base64'), url: outputUrl }] },
+    }));
+    await f.policy(true, true);
+    await f.bridge.settings(f.actor, (await f.bridge.get(f.actor))!.revision, { enabled: false });
+    const platform =
+      sceneKey === 'image.outpaint'
+        ? makeKlingExpandRoute('platform/expand')
+        : findFixtureRoute(
+            sceneKey === 'image.inpaint' ? 'gpt-image-2' : 'doubao-seedream-4.5',
+            'image.generate',
+          );
+    await bindImageSceneFixture(f.pool, f.provider, sceneKey, [platform]);
+    const { card, model } = await f.addModel('openai-images', wire.baseUrl + '/v1', 'fixture-edit');
+    await f.custom.patchModel(f.owner, card.id, model.modelKey, { isDefault: true });
+    const service = await f.start();
+    const { assetId: imageAssetId } = await f.addImageSource();
+    const mask =
+      sceneKey === 'image.inpaint' ? await sharp(f.bytes).negate().png().toBuffer() : undefined;
+    const target = { kind: 'scene', sceneKey } as const;
+    const geometry = { left: 1, top: 0, right: 2, bottom: 0 };
+    const parameters = { prompt: sceneKey, imageAssetId };
+    const { jobId } = mask
+      ? await service.createBusinessImage(
+          f.actor,
+          randomUUID(),
+          target,
+          {
+            ...parameters,
+            maskAssetId: (await f.addImageSource(mask)).assetId,
+            size: '2K',
+            aspect_ratio: '3:2',
+          },
+          {
+            displayPrompt: null,
+            context: {
+              contextType: 'drama_subject',
+              projectId: randomUUID(),
+              contextId: randomUUID(),
+            },
+            sourceLabel: '局部重绘',
+            sourceSnapshot: { name: 'fixture' },
+          },
+        )
+      : await service.createImage(
+          f.actor,
+          randomUUID(),
+          target,
+          {
+            ...parameters,
+            ...(sceneKey === 'image.outpaint' ? { geometry } : { size: '4K', aspect_ratio: '3:2' }),
+          },
+          'workbench',
+        );
+    const job = await vi.waitFor(async () => {
+      const current = await service.getImage(f.actor, jobId);
+      expect(current).toMatchObject({ status: 'completed', assetIds: [expect.any(String)] });
+      return current;
+    });
+    expect(wire.requests).toHaveLength(1);
+    const request = wire.requests[0]!;
+    expect(request).toMatchObject({
+      method: 'POST',
+      path: '/v1/images/edits',
+      headers: { authorization: 'Bearer fixture-edit' },
+    });
+    const form = await new Response(request.body, {
+      headers: { 'Content-Type': request.headers['content-type']! },
+    }).formData();
+    expect(form.has('response_format')).toBe(false);
+    expect(form.get('model')).toBe('shared-image-id');
+    expect(form.get('prompt')).toBe(sceneKey);
+    expect(form.get('size')).toBe(size);
+    expect(form.has('aspect_ratio')).toBe(false);
+    expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(f.bytes);
+    if (sceneKey === 'image.inpaint') {
+      expect(form.get('mask')).toMatchObject({ type: 'image/png', name: 'mask.png' });
+      expect(Buffer.from(await (form.get('mask') as File).arrayBuffer())).toEqual(mask);
+    } else expect(form.has('mask')).toBe(false);
+    if (sceneKey === 'image.outpaint')
+      expect(JSON.parse(String(form.get('geometry')))).toEqual(geometry);
+    else expect(form.has('geometry')).toBe(false);
+    const { rows } = await f.pool.query<{ raw_key: string }>(
+      `SELECT a.raw_key, a.content_type, h.width, h.height FROM mio_assets a
+       JOIN mio_asset_history h ON h.asset_id=a.id WHERE a.id=$1 AND h.business_task_id=$2`,
+      [job.assetIds[0], jobId],
+    );
+    expect(rows).toEqual([
+      {
+        raw_key: expect.stringMatching(new RegExp('[.]' + format + '$')),
+        content_type: 'image/' + format,
+        width: 12,
+        height: 8,
+      },
+    ]);
+    const stored = f.stored.get(rows[0]!.raw_key)!.bytes;
+    expect(stored).toEqual(result);
+    await expect(sharp(stored).raw().toBuffer({ resolveWithObject: true })).resolves.toMatchObject({
+      info: { width: 12, height: 8 },
+    });
+    expect(f.downloaded).not.toHaveBeenCalled();
+    expect(f.oneLinkWire).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  [200, 'partial'],
+  [400, 'rejected'],
+  [421, 'unknown'],
+] as const)(
+  'never retries a malformed or rejected OpenAI edit after HTTP %s',
+  async (status, expected) => {
+    const f = await fixture();
+    const wire = await imageSupplier(() => ({
+      status,
+      json:
+        status === 200
+          ? {
+              data: [
+                { b64_json: Buffer.from([0xff, 0xd8, 0xff]).toString('base64'), url: outputUrl },
+              ],
+            }
+          : { error: { message: 'fixture refusal' } },
+    }));
+    await f.policy(true, true);
+    const { model } = await f.addModel('openai-images', wire.baseUrl + '/v1', 'fixture-edit');
+    const service = await f.start();
+    const requestId = randomUUID();
+    const parameters = { prompt: 'edit', imageAssetIds: [(await f.addImageSource()).assetId] };
+    const submit = () =>
+      service.createImage(f.actor, requestId, model.modelRef, parameters, 'workbench');
+    const { jobId } = await submit();
+    await vi.waitFor(async () => {
+      expect(await service.getImage(f.actor, jobId)).toMatchObject({
+        status: expected,
+        assetIds: [],
+      });
+    });
+    expect(await submit()).toMatchObject({ jobId, status: expected });
+    expect(wire.requests).toHaveLength(1);
+    expect(wire.requests[0]).toMatchObject({ method: 'POST', path: '/v1/images/edits' });
+    expect(f.objects.putImage).not.toHaveBeenCalled();
+    expect(f.downloaded).not.toHaveBeenCalled();
+    expect(f.oneLinkWire).not.toHaveBeenCalled();
+  },
+);
 
 it('materializes an OpenAI URL result with the default 1K request in a single generation POST', async () => {
   const f = await fixture();

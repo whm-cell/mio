@@ -2,10 +2,9 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { AudioAdmission, AudioOperation } from '../../audio/contracts.ts';
 import type { VoiceRow } from '../../audio/voices/contracts.ts';
 import { voiceView } from '../../audio/voices/service.ts';
-import { parseCustomProviderBaseUrl } from '../../integrations/outbound/http.ts';
 import { ProviderError } from '../../providers/contracts.ts';
 import { CUSTOM_MODEL_PREFIX, isValidModelRef } from '../../providers/model-ref.ts';
-import type { CustomProviderModel, CustomProviderView } from '../storage/contracts.ts';
+import type { CustomProviderModel } from '../storage/contracts.ts';
 import type { CustomProviderStore } from '../storage/index.ts';
 import type { CustomVoiceRow } from '../storage/voices.ts';
 import { findCustomVoiceTemplate } from '../templates/voice.ts';
@@ -22,14 +21,8 @@ function resolveCustomAudioTemplate(model: CustomProviderModel) {
     : undefined;
 }
 
-export function catalogCustomAudioRoutes(
-  provider: CustomProviderView,
-  models: readonly CustomProviderModel[],
-  allowLoopback: boolean | undefined,
-) {
-  if (allowLoopback === undefined || !provider.enabled || !provider.hasKey) return;
-  const target = parseCustomProviderBaseUrl(provider.baseUrl);
-  if (target.kind === 'invalid' || (target.kind === 'loopback' && !allowLoopback)) return;
+export function catalogCustomAudioRoutes(models: readonly CustomProviderModel[]) {
+  if (!models.some((model) => model.usage === 'voice' && model.enabled)) return;
   const routes = new Map<string, NonNullable<ReturnType<typeof findCustomVoiceTemplate>>>();
   for (const model of models) {
     const template = model.enabled ? resolveCustomAudioTemplate(model) : undefined;
@@ -102,13 +95,20 @@ export function customVoiceView(
 ) {
   return {
     ...voiceView(customAudioVoiceRow(row, available), generationEnabled),
+    providerId: row.provider_id,
     manual: row.manual,
   };
 }
 
-export function customAudioModelItem(model: CustomProviderModel, template: CustomVoiceTemplate) {
+export function customAudioModelItem(
+  model: CustomProviderModel,
+  template: CustomVoiceTemplate,
+  providerName: string,
+) {
   return {
     modelRef: model.modelRef,
+    providerId: model.providerId,
+    providerName,
     modelId: model.rawModelId,
     name: model.displayName,
     parameters: template.paramSpec,

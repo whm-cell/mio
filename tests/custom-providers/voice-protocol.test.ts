@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import type { AudioAdmission } from '../../src/audio/contracts.ts';
 import type { CustomProviderEndpoint } from '../../src/providers/contracts.ts';
-import { submitAudio } from '../../src/integrations/onelink/audio.ts';
+import { downloadAudio, submitAudio } from '../../src/integrations/onelink/audio.ts';
 import {
   createAudioRequestTarget,
   fetchMiniMaxVoices,
@@ -209,6 +209,68 @@ it('bounds the response, checks UTF-8 and JSON, and rejects raw or JSON-escaped 
   expect(cancel).toHaveBeenCalledTimes(1);
 });
 
+const admission: AudioAdmission = {
+  providerKind: 'custom',
+  providerConfigId: 'd7b2055d-97a0-4442-8c16-573acb33b335',
+  credentialVersion: 1,
+  credential: { cipherFormat: 1, masterKeyId: 'fixture', nonce: '', ciphertext: '', authTag: '' },
+  endpoint: { ...endpoint, authMode: 'x-api-key' },
+  modelRef: 'custom:model:fixture',
+  modelId: 'speech-model',
+  catalogVersion: 1,
+  adaptationVersion: 1,
+  operation: 'tts',
+  submitPath: '/t2a_v2',
+  capabilities: {
+    speed: { min: 0.5, max: 2, default: 1 },
+    volume: { min: 0, max: 10, default: 1 },
+    pitch: { min: -12, max: 12, default: 0 },
+    formats: ['mp3'],
+    defaultFormat: 'mp3',
+    textMaxCodePoints: 10000,
+    textMaxBytes: 80000,
+    sampleMaxBytes: 1,
+    sampleMinSeconds: 1,
+    sampleMaxSeconds: 2,
+  },
+};
+const input = {
+  text: 'Hello',
+  upstreamVoiceId: entry.voice_id,
+  parameters: { speed: 1, volume: 2, pitch: 0, format: 'mp3' as const },
+};
+
+it.each([
+  ['submit', 200 * 1024 * 1024 + 64 * 1024],
+  ['download', 100 * 1024 * 1024],
+] as const)('stops %s on the first byte above its own body limit', async (path, limit) => {
+  // Both limits end on a chunk boundary. Reuse that buffer, then send one extra byte.
+  const chunk = new Uint8Array(64 * 1024);
+  const cancel = vi.fn();
+  let remaining = limit + 1;
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        const part = chunk.subarray(0, remaining);
+        if (!part.length) throw new Error('read past the limit');
+        remaining -= part.length;
+        controller.enqueue(part);
+      },
+      cancel,
+    },
+    { highWaterMark: 0 },
+  );
+  const result =
+    path === 'submit'
+      ? submitAudio(admission, key, input, signal, async () => new Response(stream))
+      : downloadAudio('https://audio.fixture/output.mp3', signal, async (_url, _signal, consume) =>
+          consume(new Response(stream)),
+        );
+  await expect(result).rejects.toMatchObject({ code: 'AUDIO_RESPONSE_TOO_LARGE' });
+  expect(remaining).toBe(0);
+  expect(cancel).toHaveBeenCalledOnce();
+});
+
 it('preserves OneLink paths/query parameters and the TTS payload while accepting a custom target', async () => {
   const fixed = createAudioRequestTarget('https://onelink.fixture');
   expect(fixed.url('/minimax/v1/t2a_v2?GroupId=one').href).toBe(
@@ -217,47 +279,12 @@ it('preserves OneLink paths/query parameters and the TTS payload while accepting
   const custom = createAudioRequestTarget('https://onelink.fixture', endpoint);
   for (const path of ['//escape', '/../escape', '/t2a_v2?x=1', '/t2a_v2#fragment'])
     expect(() => custom.url(path)).toThrow('AUDIO_ROUTE_INVALID');
-  const admission: AudioAdmission = {
-    providerKind: 'custom',
-    providerConfigId: 'd7b2055d-97a0-4442-8c16-573acb33b335',
-    credentialVersion: 1,
-    credential: { cipherFormat: 1, masterKeyId: 'fixture', nonce: '', ciphertext: '', authTag: '' },
-    endpoint: { ...endpoint, authMode: 'x-api-key' },
-    modelRef: 'custom:model:fixture',
-    modelId: 'speech-model',
-    catalogVersion: 1,
-    adaptationVersion: 1,
-    operation: 'tts',
-    submitPath: '/t2a_v2',
-    capabilities: {
-      speed: { min: 0.5, max: 2, default: 1 },
-      volume: { min: 0, max: 10, default: 1 },
-      pitch: { min: -12, max: 12, default: 0 },
-      formats: ['mp3'],
-      defaultFormat: 'mp3',
-      textMaxCodePoints: 10000,
-      textMaxBytes: 80000,
-      sampleMaxBytes: 1,
-      sampleMinSeconds: 1,
-      sampleMaxSeconds: 2,
-    },
-  };
   const fetcher = vi.fn<typeof fetch>(async () =>
     Response.json({ base_resp: { status_code: 0 }, data: { audio: '494433' } }),
   );
-  expect(
-    await submitAudio(
-      admission,
-      key,
-      {
-        text: 'Hello',
-        upstreamVoiceId: entry.voice_id,
-        parameters: { speed: 1, volume: 2, pitch: 0, format: 'mp3' },
-      },
-      signal,
-      fetcher,
-    ),
-  ).toEqual({ bytes: Buffer.from('494433', 'hex') });
+  expect(await submitAudio(admission, key, input, signal, fetcher)).toEqual({
+    bytes: Buffer.from('494433', 'hex'),
+  });
   const [url, options] = fetcher.mock.calls[0]!;
   expect(String(url)).toBe(endpoint.baseUrl + '/t2a_v2');
   expect(new Headers(options?.headers).get('x-api-key')).toBe(key);

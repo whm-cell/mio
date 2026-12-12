@@ -46,6 +46,7 @@ async function fixture() {
     method: string | undefined;
     body: unknown;
   }[] = [];
+  const held: (() => void)[] = [];
   const server = createServer((request, response) => {
     void (async () => {
       const chunks: Buffer[] = [];
@@ -56,10 +57,13 @@ async function fixture() {
         auth: request.headers.authorization,
         body: JSON.parse(Buffer.concat(chunks).toString()),
       });
-      if (!reply.hold)
+      const { status, value } = reply;
+      const send = () =>
         response
-          .writeHead(reply.status, { 'content-type': 'application/json' })
-          .end(JSON.stringify(reply.value));
+          .writeHead(status, { 'content-type': 'application/json' })
+          .end(JSON.stringify(value));
+      if (reply.hold) held.push(send);
+      else send();
     })();
   });
   const address = await listenLoopback(server);
@@ -135,6 +139,7 @@ async function fixture() {
     a2,
     b1,
     requests,
+    held,
     reply,
     policy,
     card,
@@ -160,7 +165,13 @@ it('projects runnable custom TTS, keeps clone OneLink-only, and resolves the uni
   expect((await bridge.listAudioModels(actor, 'clone')).map((item) => item.modelRef)).toEqual([
     f.oneRef,
   ]);
-  expect((await bridge.ttsModelCatalog(actor)).defaultModelRef).toBe(b1.modelRef);
+  const tts = await bridge.ttsModelCatalog(actor);
+  expect(tts.defaultModelRef).toBe(b1.modelRef);
+  expect(tts.items.find((item) => item.modelRef === f.oneRef)).not.toHaveProperty('providerId');
+  for (const model of [a1, f.a2, b1])
+    expect(tts.items.find((item) => item.modelRef === model.modelRef)).toMatchObject({
+      providerId: model.providerId,
+    });
   const saved = await bridge.preference(actor, (await f.onelink.get(actor))!.revision, f.oneRef, {
     usage: 'voice',
     isDefault: true,
@@ -208,7 +219,7 @@ it('uses the global microsecond cursor across both tables and filters explicit c
   for (const card of [f.a, f.b])
     await f.custom.voices.sync(
       f.actor.userId,
-      card.id,
+      card,
       [0, 1, 2].map((i) => ({
         upstreamId: 'voice-' + i,
         name: 'Voice ' + i,
@@ -240,7 +251,9 @@ it('uses the global microsecond cursor across both tables and filters explicit c
   const customId = (
     await f.pool.query<{ id: string }>('SELECT id FROM mio_custom_provider_voices LIMIT 1')
   ).rows[0]!.id;
-  await f.bridge.voices.favorite(f.actor.userId, localId, true);
+  expect(await f.bridge.voices.favorite(f.actor.userId, localId, true)).not.toHaveProperty(
+    'providerId',
+  );
   await f.bridge.voices.favorite(f.actor.userId, customId, true);
   const favorites = await f.bridge.voices.list(
     f.actor.userId,
@@ -282,7 +295,7 @@ it('uses the global microsecond cursor across both tables and filters explicit c
 
 it('isolates voice resolution, favorite and manual deletion across owner/card identities', async () => {
   const f = await fixture();
-  await f.custom.voices.sync(f.actor.userId, f.a.id, [
+  await f.custom.voices.sync(f.actor.userId, f.a, [
     { upstreamId: 'shared', name: 'Shared', source: 'system', descriptions: [] },
   ]);
   const synced = (
@@ -343,7 +356,7 @@ it('refreshes each card once, preserves UUID/favorite/manual, and leaves exact s
   const owner = f.actor.userId;
   await f.custom.voices.sync(
     owner,
-    f.a.id,
+    f.a,
     ['shared', 'gone'].map((upstreamId) => ({
       upstreamId,
       source: 'system',
@@ -424,6 +437,103 @@ it('refreshes each card once, preserves UUID/favorite/manual, and leaves exact s
     code: 'CUSTOM_PROVIDER_LOOPBACK_DISABLED',
   });
   expect(f.requests).toHaveLength(calls);
+});
+
+async function holdRefresh(empty = false) {
+  const f = await fixture();
+  const owner = f.actor.userId;
+  const refresh = () => f.bridge.voices.refresh(owner, f.a1.modelRef);
+  await f.custom.voices.sync(owner, f.a, [
+    { upstreamId: 'shared', name: 'Before', source: 'system', descriptions: [] },
+  ]);
+  const query = new URLSearchParams({ modelRef: f.a1.modelRef });
+  const { voiceRef } = (await f.bridge.voices.list(owner, query)).items[0]!;
+  f.reply.hold = true;
+  if (empty) f.reply.value = { ...upstream(), system_voice: [] };
+  const pending = refresh().catch((error: unknown) => error);
+  await vi.waitFor(() => expect(f.held).toHaveLength(1));
+  f.reply.hold = false;
+  expect(f.requests[0]).toMatchObject({ path: '/a/v1/get_voice', auth: 'Bearer custom-secret-a' });
+  await f.custom.voices.favorite(owner, voiceRef, true);
+  const manual = await f.custom.voices.upsertManual(owner, f.a.id, {
+    upstreamId: 'manual',
+    name: 'Manual',
+  });
+  return {
+    ...f,
+    owner,
+    refresh,
+    voiceRef,
+    manual,
+    rows: async () =>
+      (await f.pool.query('SELECT * FROM mio_custom_provider_voices ORDER BY id')).rows,
+    release() {
+      f.held[0]!();
+      return pending;
+    },
+  };
+}
+
+it.each([
+  ['baseUrl', '/a/v1/next/get_voice', 'Bearer custom-secret-a'],
+  ['authMode', '/a/v1/get_voice', 'Token custom-secret-a'],
+  ['credential', '/a/v1/get_voice', 'Bearer replacement-key'],
+] as const)('keeps the newer refresh after %s changes', async (change, path, auth) => {
+  const f = await holdRefresh(change === 'credential');
+  const { owner, custom, a } = f;
+  if (change === 'credential')
+    await custom.putCredential(owner, a.id, a.revision, 'replacement-key');
+  else
+    await custom.patchProvider(
+      owner,
+      a.id,
+      a.revision,
+      change === 'baseUrl' ? { baseUrl: a.baseUrl + '/next' } : { authMode: 'token' },
+    );
+  f.reply.value = {
+    ...upstream(),
+    system_voice: [
+      { voice_id: 'shared', voice_name: 'Fresh' },
+      { voice_id: 'new', voice_name: 'New' },
+    ],
+  };
+  expect(await f.refresh()).toMatchObject({ count: 3 });
+  expect(f.requests[1]).toMatchObject({ path, auth });
+  const before = await f.rows();
+  expect(await f.release()).toMatchObject({ status: 409, code: 'PROVIDER_REVISION_CONFLICT' });
+  expect(await f.rows()).toEqual(before);
+  expect(f.requests).toHaveLength(2);
+});
+
+it.each([
+  ['card', 409, 'PROVIDER_DISABLED'],
+  ['policy', 403, 'CUSTOM_PROVIDER_DISABLED'],
+  ['loopback', 403, 'CUSTOM_PROVIDER_LOOPBACK_DISABLED'],
+] as const)('rejects a late /get_voice after disabling %s', async (change, status, code) => {
+  const f = await holdRefresh();
+  if (change === 'card')
+    await f.custom.patchProvider(f.owner, f.a.id, f.a.revision, { enabled: false });
+  else await f.policy(change !== 'policy', false);
+  const before = await f.rows();
+  expect(await f.release()).toMatchObject({ status, code });
+  expect(await f.rows()).toEqual(before);
+  expect(f.requests).toHaveLength(1);
+});
+
+it('accepts an in-flight refresh across a rename and keeps concurrent favorites and manual voices', async () => {
+  const f = await holdRefresh();
+  await f.custom.patchProvider(f.owner, f.a.id, f.a.revision, { displayName: 'Renamed' });
+  expect(await f.release()).toEqual({ status: 'connected', source: 'upstream', count: 2 });
+  expect(await f.custom.voices.owned(f.owner, f.voiceRef)).toMatchObject({
+    name: 'Shared',
+    favorite: true,
+    present: true,
+  });
+  expect(await f.custom.voices.owned(f.owner, f.manual)).toMatchObject({
+    manual: true,
+    present: true,
+  });
+  expect(f.requests).toHaveLength(1);
 });
 
 it('aborts and drains every in-flight card refresh before closing, without changing the stored catalog', async () => {

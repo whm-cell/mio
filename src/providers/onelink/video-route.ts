@@ -364,6 +364,24 @@ export function videoCapabilityModes(
   });
 }
 
+function missingViduMarkers(input: VideoRequestParameters) {
+  return (input.subjects ?? [])
+    .map(({ name }) => `[@${name}]`)
+    .filter((marker) => !input.prompt.includes(marker));
+}
+
+/** Canvas and shot requests carry a private prompt separate from the display text. */
+export function videoBusinessParameters(
+  route: VideoRouteConfig,
+  parameters: VideoRequestParameters,
+  providerPrompt: string,
+): VideoRequestParameters {
+  const input = { ...parameters, prompt: providerPrompt };
+  if (route.driver === 'vidu-videos' && input.mode === 'reference_subjects')
+    input.prompt = [providerPrompt, ...missingViduMarkers(input)].join('\n');
+  return input;
+}
+
 /** Only validation of a frozen submit command supplies the encoder default. */
 export function validateVideoParameters(
   input: VideoRequestParameters,
@@ -422,11 +440,7 @@ export function validateVideoParameters(
     subjects.some((subject) => subject.images.length > spec.maxSubjectImages)
   )
     return false;
-  if (
-    route.driver === 'vidu-videos' &&
-    subjects.some((subject) => !input.prompt.includes(`[@${subject.name}]`))
-  )
-    return false;
+  if (route.driver === 'vidu-videos' && missingViduMarkers(input).length) return false;
   images += subjects.reduce((count, subject) => count + subject.images.length, 0);
   if (
     images > spec.maxImages ||

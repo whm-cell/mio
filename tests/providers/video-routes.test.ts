@@ -9,6 +9,7 @@ import {
   validateVideoParameters,
   videoCapabilityModes,
   videoBusinessCapabilities,
+  videoBusinessParameters,
   validateVideoRouteConfig,
   videoRouteRuntimeAvailable,
 } from '../../src/providers/onelink/video-route.ts';
@@ -327,6 +328,30 @@ it('keeps Vidu Q2 text and named subjects distinct from Q3 frame modes', () => {
   ).toBe(true);
   expect(validateVideoParameters(input({ offPeak: true, generateAudio: false }), q3)).toBe(false);
   expect(validateVideoParameters(input({ mode: 'reference_subjects', subjects }), q3)).toBe(false);
+});
+
+it('counts missing Vidu markers against the private prompt limit and leaves other drivers unchanged', () => {
+  const routeQ2 = route('video-vidu-q2');
+  const parameters = input({
+    mode: 'reference_subjects',
+    subjects: [
+      { name: '船', images: [{ assetId: 'image-a' }] },
+      { name: '领队🐎', images: [{ assetId: 'image-b' }] },
+    ],
+  });
+  const suffix = '\n[@船]\n[@领队🐎]';
+  const prompt = '海'.repeat(
+    routeQ2.paramSpec.parameters!.maxPromptCodepoints - [...suffix].length,
+  );
+  const compiled = videoBusinessParameters(routeQ2, parameters, prompt);
+  expect(compiled.prompt).toBe(prompt + suffix);
+  expect(videoBusinessParameters(routeQ2, parameters, compiled.prompt)).toEqual(compiled);
+  expect(validateVideoParameters(compiled, routeQ2)).toBe(true);
+  expect(
+    validateVideoParameters(videoBusinessParameters(routeQ2, parameters, prompt + '🌊'), routeQ2),
+  ).toBe(false);
+  for (const model of ['veo-3.1', 'happyhorse-1.0-r2v'])
+    expect(videoBusinessParameters(route(model), parameters, prompt).prompt).toBe(prompt);
 });
 
 it('does not advertise Vidu ratios for modes where validation rejects them', () => {

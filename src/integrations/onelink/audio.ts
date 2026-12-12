@@ -1,4 +1,8 @@
-import { AudioError, AUDIO_OUTPUT_BYTES } from '../../audio/contracts.ts';
+import {
+  AudioError,
+  AUDIO_OUTPUT_BYTES,
+  AUDIO_SUBMIT_RESPONSE_BYTES,
+} from '../../audio/contracts.ts';
 import type { AudioAdmission, AudioParameters } from '../../audio/contracts.ts';
 import { createAudioRequestTarget } from '../outbound/audio.ts';
 import { ONELINK_ORIGIN } from './models.ts';
@@ -132,7 +136,7 @@ export async function submitAudio(
         : 'AUDIO_SUBMIT_UNKNOWN',
     );
   }
-  const bytes = await bounded(response, AUDIO_OUTPUT_BYTES * 2 + 65536, signal);
+  const bytes = await bounded(response, AUDIO_SUBMIT_RESPONSE_BYTES, signal);
   const raw = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   if (raw.includes(apiKey)) throw new AudioError(503, 'AUDIO_RESPONSE_INVALID');
   const value: unknown = JSON.parse(raw);

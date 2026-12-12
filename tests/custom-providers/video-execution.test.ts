@@ -305,12 +305,9 @@ it.each(customVideoTemplates)(
     const f = await fixture();
     const wire = await supplier(template);
     const authMode = template.driver === 'vidu-videos' ? 'token' : 'bearer';
-    const { card, model } = await f.add(
-      template,
-      wire.baseUrl + '/v1beta',
-      authMode,
-      template.submitPath === '/videos/text2video' ? 'kling-v2-5-turbo' : 'vendor/native-model',
-    );
+    const rawModelId =
+      template.submitPath === '/videos/text2video' ? 'kling-v2-5-turbo' : 'vendor/qa-model-001';
+    const { card, model } = await f.add(template, wire.baseUrl + '/v1beta', authMode, rawModelId);
     const accepted = await f.create(model.modelRef);
     const row = await f.read(accepted.job.id);
     expect(row.admitted).toMatchObject({
@@ -325,7 +322,7 @@ it.each(customVideoTemplates)(
     const job = await f.service.get(f.actor, accepted.job.id);
     expect(job.state).toBe('completed');
     expect(job.outputs).toHaveLength(1);
-    if (model.rawModelId === 'kling-v2-5-turbo')
+    if (rawModelId === 'kling-v2-5-turbo')
       expect(job.effectiveParameters).not.toHaveProperty('generateAudio');
     expect(f.probe).toHaveBeenCalledOnce();
     expect(f.objects.putVideo).toHaveBeenCalledOnce();
@@ -343,19 +340,19 @@ it.each(customVideoTemplates)(
       expect(request.headers.authorization).toBe(
         (authMode === 'token' ? 'Token ' : 'Bearer ') + 'fixture-video-key',
       );
-    const submitPath = template.submitPath.replace(
-      '{model}',
-      encodeURIComponent('vendor/native-model'),
-    );
+    const submitPath = template.submitPath.replace('{model}', encodeURIComponent(rawModelId));
     expect(wire.requests[0]!.path).toBe('/v1beta' + submitPath);
     expect(wire.requests[1]!.path).not.toContain('/v1beta/v1beta/');
+    const submitted = JSON.parse(wire.requests[0]!.body.toString());
     if (template.driver === 'kling-videos') {
-      const submitted = JSON.parse(wire.requests[0]!.body.toString());
+      expect(submitted.model_name).toBe(rawModelId);
       expect(submitted).not.toHaveProperty('sound');
       expect(submitted).not.toHaveProperty('settings.audio');
+      if (template.submitPath === '/videos/omni-video')
+        expect(submitted).toHaveProperty('contents');
+    } else if (template.driver !== 'veo-videos') {
+      expect(submitted.model).toBe(rawModelId);
     }
-    if (template.submitPath === '/videos/omni-video')
-      expect(JSON.parse(wire.requests[0]!.body.toString())).toHaveProperty('contents');
     expect(f.unexpected).not.toHaveBeenCalled();
   },
   30000,
@@ -516,7 +513,7 @@ it('rejects certified materials through the real workbench HTTP entry before bin
   const f = await fixture();
   const template = customVideoTemplates[0]!;
   const wire = await supplier(template);
-  const { model } = await f.add(template, wire.baseUrl + '/v1');
+  const { model } = await f.add(template, wire.baseUrl + '/v1', 'bearer', 'doubao-seedance-2.0');
   const handler = createVideoGenerationHandler(f.service, async () => f.actor, [
     'https://client.fixture',
   ]);

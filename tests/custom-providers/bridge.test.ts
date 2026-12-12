@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import { expect, it, onTestFinished, vi } from 'vitest';
+import { audioParameters } from '../../src/audio/contracts.ts';
 import { textBindingFingerprint } from '../../src/canvas/text-prompt.ts';
 import { createProviderBridge } from '../../src/custom-providers/bridge/index.ts';
 import { createCustomProviderStore } from '../../src/custom-providers/storage/index.ts';
@@ -12,6 +13,7 @@ import { isValidModelRef } from '../../src/providers/model-ref.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
 import { createProviderService } from '../../src/providers/service.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
+import { makeAudioRouteFixture } from '../providers/fixtures/onelink-audio-route.ts';
 import { makeChatRouteFixture } from '../providers/fixtures/onelink-routes-fixture.ts';
 import { authDatabase } from '../support/auth-database.ts';
 import { customVideoTemplates } from '../../src/custom-providers/templates/video.ts';
@@ -834,6 +836,46 @@ it('removes revoked loopback cards from image defaults and blocks new admissions
     baseUrl: card.baseUrl,
     authMode: 'bearer',
   });
+});
+
+it('keeps OneLink voice effects exclusive to its own speech-2.8-turbo catalog and admission', async () => {
+  const f = await fixture();
+  const { actor, bridge } = f;
+  const rawModelId = 'speech-2.8-turbo';
+  await f.setEnabled(true);
+  await bridge.save(actor, 0, 'synthetic-card-key');
+  await f.store.importRoutes([makeAudioRouteFixture(rawModelId)]);
+  f.discoverTransport.mockResolvedValueOnce(Response.json({ data: [{ id: rawModelId }] }));
+  await bridge.discover(actor);
+  const card = await f.card('Voice relay');
+  const { model } = await f.custom.createModel(actor.userId, card.id, {
+    rawModelId,
+    usage: 'voice',
+    operation: 'audio.tts',
+    driver: 'minimax-tts',
+  });
+  const { items } = await bridge.ttsModelCatalog(actor);
+  const [oneLink, custom] = items;
+  expect(items).toMatchObject([
+    { modelId: rawModelId, providerName: 'OneLinkAI' },
+    { modelId: rawModelId, modelRef: model.modelRef, providerName: card.displayName },
+  ]);
+  const legacy = await bridge.snapshotAudio(actor, oneLink!.modelRef, 'tts');
+  const relay = await bridge.snapshotAudio(actor, model.modelRef, 'tts');
+  expect(legacy.capabilities).toEqual(oneLink!.parameters);
+  expect(relay.capabilities).toEqual(custom!.parameters);
+  expect(relay).toMatchObject({
+    providerKind: 'custom',
+    capabilities: {
+      formats: expect.arrayContaining(['mp3']),
+      voiceModify: null,
+      emotions: [],
+      textMarkers: { pause: false, interjections: [], segmentedEmotion: false },
+    },
+  });
+  const effect = { format: 'mp3', voiceModify: { soundEffects: 'lofi_telephone' } };
+  expect(audioParameters(effect, legacy.capabilities)).toMatchObject(effect);
+  expect(() => audioParameters(effect, relay.capabilities)).toThrow('AUDIO_PARAMETERS_INVALID');
 });
 
 it('projects five custom video templates, admits Veo, and freezes exact card credentials and endpoint', async () => {

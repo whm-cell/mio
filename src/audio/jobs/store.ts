@@ -254,35 +254,42 @@ export function createAudioStore(
       admission: AudioAdmission,
     ) {
       return transaction(async (q) => {
-        const config = (
-          await q<{
-            id: string;
-            credential_version: number;
-            catalog_version: number;
-            catalog_credential_version: number;
-            enabled: boolean;
-            credential_auth_state: string;
-          }>(
-            `SELECT id,credential_version,catalog_version,catalog_credential_version,enabled,credential_auth_state
+        await q("SELECT pg_advisory_xact_lock(hashtextextended('mio:audio:intake:'||$1,0))", [
+          owner,
+        ]);
+        const config =
+          admission.providerKind === 'custom'
+            ? undefined
+            : (
+                await q<{
+                  id: string;
+                  credential_version: number;
+                  catalog_version: number;
+                  catalog_credential_version: number;
+                  enabled: boolean;
+                  credential_auth_state: string;
+                }>(
+                  `SELECT id,credential_version,catalog_version,catalog_credential_version,enabled,credential_auth_state
              FROM mio_provider_configs WHERE owner_id=$1 FOR UPDATE`,
-            [owner],
-          )
-        ).rows[0];
+                  [owner],
+                )
+              ).rows[0];
         const prior = await request(owner, requestId, q);
         if (prior) return { created: false, job: prior };
-        if (
-          !config?.enabled ||
-          config.credential_auth_state === 'rejected' ||
-          config.id !== admission.providerConfigId ||
-          config.credential_version !== admission.credentialVersion ||
-          config.catalog_credential_version !== admission.credentialVersion ||
-          config.catalog_version !== admission.catalogVersion
-        )
-          throw new AudioError(409, 'AUDIO_PROVIDER_CHANGED');
-        // Serialize new intake against updates to the selected route. Existing
-        // receipts do not depend on a route that was changed after acceptance.
-        const route = await q(
-          `SELECT r.raw_model_id FROM mio_provider_models m
+        if (admission.providerKind !== 'custom') {
+          if (
+            !config?.enabled ||
+            config.credential_auth_state === 'rejected' ||
+            config.id !== admission.providerConfigId ||
+            config.credential_version !== admission.credentialVersion ||
+            config.catalog_credential_version !== admission.credentialVersion ||
+            config.catalog_version !== admission.catalogVersion
+          )
+            throw new AudioError(409, 'AUDIO_PROVIDER_CHANGED');
+          // Serialize new intake against updates to the selected route. Existing
+          // receipts do not depend on a route that was changed after acceptance.
+          const route = await q(
+            `SELECT r.raw_model_id FROM mio_provider_models m
            JOIN mio_provider_model_routes r ON r.provider_type='onelink' AND r.raw_model_id=m.raw_model_id
            WHERE m.provider_id=$1 AND m.model_key=$2 AND m.raw_model_id=$3
              AND m.membership_state='current' AND m.unavailable_reason IS NULL
@@ -298,19 +305,20 @@ export function createAudioStore(
                  AND p.usage='voice' AND NOT p.enabled
              )
            FOR SHARE OF m,r`,
-          [
-            admission.providerConfigId,
-            admission.modelKey,
-            admission.modelId,
-            admission.credentialVersion,
-            admission.catalogVersion,
-            kind === 'tts' ? 'audio.tts' : 'audio.clone',
-            admission.adaptationVersion,
-            admission.submitPath,
-            whitelist,
-          ],
-        );
-        if (!route.rows.length) throw new AudioError(409, 'AUDIO_OPERATION_UNAVAILABLE');
+            [
+              admission.providerConfigId,
+              admission.modelKey,
+              admission.modelId,
+              admission.credentialVersion,
+              admission.catalogVersion,
+              kind === 'tts' ? 'audio.tts' : 'audio.clone',
+              admission.adaptationVersion,
+              admission.submitPath,
+              whitelist,
+            ],
+          );
+          if (!route.rows.length) throw new AudioError(409, 'AUDIO_OPERATION_UNAVAILABLE');
+        }
         if (await atCapacity(owner, q)) throw new AudioError(429, 'AUDIO_CONCURRENCY_LIMIT');
         const id = createId();
         const voiceRef = kind === 'clone' ? createId() : null;

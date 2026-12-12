@@ -1,6 +1,6 @@
 # 语音 HTTP 契约
 
-[API 导航](index.md)。本轮范围见[音频 PRD](../tasks/onelink-audio-generation/prd.md)，凭据、模型和迁移见[供应商规范](../providers.md)。标准配音与声音复刻需要 providers、Asset 和计算服务。缺少执行依赖时 operation 模型列表为空、任务入口返回 AUDIO_UNAVAILABLE。
+[API 导航](index.md)。OneLink 能力见[音频 PRD](../tasks/onelink-audio-generation/prd.md)，凭据、模型和迁移见[供应商规范](../providers.md)。标准配音与声音复刻需要 providers、Asset 和计算服务。自定义服务商只支持 MiniMax 通用 TTS 与音色列表/收藏/手动补充，不支持克隆。缺少执行依赖时 operation 模型列表为空、任务入口返回 AUDIO_UNAVAILABLE。
 
 音频任务与作品记录使用 providers 数据库，样本读取与成品登记使用 Asset 数据库，两者可以分库。完整解码验证后先按固定 Asset ID 幂等登记成品，再在任务事务中发布作品记录和 ready 状态。暂时性检测、存储或发布失败保留供应商输出检查点，仅恢复检测与保存；确定性输出失败按[执行和恢复](#执行和恢复)结束任务并清除 PG 内输出。恢复不再次提交生成，也不在 providers 数据库创建或查询素材表。Asset 登记失败返回 AUDIO_STORAGE_UNAVAILABLE。检测失败保留具体检测错误码。
 
@@ -18,9 +18,9 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 
 输入：无正文。省略查询参数时返回音色目录模型。也可仅传 operation=tts 或 operation=clone 获取对应执行模型及参数约束。operation 为其他值、重复键或与其他查询参数混用时返回 400 QUERY_INVALID。
 
-成功：200 {items}。目录查询的 items 为 {modelRef,modelId,name,voice}，只返回当前目录中已实现并启用 audio.voices.list 的模型。voice 包含适配来源、版本、验证状态和当前 generationAvailable。operation 查询的 items 为 {modelRef,modelId,name,parameters,verification}，只返回本人发现、当前启用、已实现且已装配依赖的执行模型。verification 表示实际验证状态，parameters 提供 speed、volume、pitch 的 min/max/default，formats/defaultFormat，textMaxCodePoints/textMaxBytes 和 sampleMaxBytes/sampleMinSeconds/sampleMaxSeconds。无有效模型返回空数组。TTS 能力还声明 `voiceModify`、`emotions` 与 `textMarkers`。当前已启用、已装配的 `speech-2.8-turbo` 路由支持本轮核对的效果和语气。音效限 MP3，`pitch`、`intensity`、`timbre` 为 -100 至 100 的整数，`soundEffects` 可选 `lofi_telephone`。整段情绪可选 `happy`，文字标记支持停顿和 `(laughs)`。其他路由的 `voiceModify` 为 null，情绪和语气词集合为空，停顿关闭。分段情绪关闭。
+成功：200 {items}。目录查询的 items 为 {modelRef,modelId,name,voice}，返回 OneLink 当前有效音色目录模型与有效的自定义 MiniMax TTS 模型。voice 包含适配来源、版本、验证状态和当前 generationAvailable。operation 查询的 items 为 {modelRef,modelId,name,parameters,verification}，只返回本人当前启用、已实现且已装配依赖的执行模型；tts 合并 OneLink 与自定义模型，clone 仅返回 OneLink。verification 表示实际验证状态，parameters 提供 speed、volume、pitch 的 min/max/default，formats/defaultFormat，textMaxCodePoints/textMaxBytes 和 sampleMaxBytes/sampleMinSeconds/sampleMaxSeconds。无有效模型返回空数组。TTS 能力还声明 `voiceModify`、`emotions` 与 `textMarkers`。当前已启用、已装配的 `speech-2.8-turbo` 路由支持本轮核对的效果和语气。音效限 MP3，`pitch`、`intensity`、`timbre` 为 -100 至 100 的整数，`soundEffects` 可选 `lofi_telephone`。整段情绪可选 `happy`，文字标记支持停顿和 `(laughs)`。其他路由的 `voiceModify` 为 null，情绪和语气词集合为空，停顿关闭。分段情绪关闭。
 
-只有 `operation=tts` 的响应还包含 `defaultModelRef: string | null`。它使用同一次本地读取计算[当前有效语音默认](providers.md#get-apiv1providersonelinkmodels)和执行模型列表。默认项有效且对应的本人发现引用出现在 `items` 时返回该引用，其余情况为 null。缺少任务执行依赖时返回 `{items:[],defaultModelRef:null}`。
+只有 `operation=tts` 的响应还包含 `defaultModelRef: string | null`。它按[统一服务商默认顺序](../providers.md#自定义服务商)解析当前有效语音默认与聚合 TTS 列表。默认项有效且对应引用出现在 `items` 时返回该引用，其余情况为 null。缺少任务执行依赖时返回 `{items:[],defaultModelRef:null}`。
 
 错误：共同错误。配置/存储不可用 503。不因没有可用项制造模型成员，缺少任务执行依赖时 operation 查询返回空数组，任务入口返回 503 AUDIO_UNAVAILABLE。
 
@@ -30,23 +30,23 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 
 身份：本人登录会话及允许 Origin。
 
-输入：空对象 `{}`。旧客户端可携带字符串 `modelRef`，本地重读会忽略该字段。
+输入：仅可选 `{modelRef}`，也可传空对象。modelRef 必须是规范模型引用。自定义引用校验本人卡片、有效模板、启用状态及当前策略；OneLink 引用只选择 OneLink 本地目录。
 
-成功：200 `{status:"connected"|"empty",source:"local",count:number}`。count 是本人本地数据库中 present 音色的数量。操作不依赖音色查询模型或供应商目录快照。
+成功：200 `{status:"connected"|"empty",source:"local"|"upstream",count:number}`。自定义引用仅刷新该卡；省略引用时每张当前允许且有有效语音模型的卡片发送一次 POST，不因卡内多个型号重复发送。没有这类卡片时保留 OneLink 原有本地计数行为。
 
-错误：共同错误。关闭或本地不可用为 503 VOICE_UNAVAILABLE。无配置或无本地音色返回 empty 和 count=0。
+错误：共同错误。上游明确 4xx 或非零业务码为 503 `VOICE_UPSTREAM_REJECTED`，畸形响应、读取失败或不可用为 503 `VOICE_UPSTREAM_UNAVAILABLE`。显式选择被封禁的自定义卡保留 403 `CUSTOM_PROVIDER_DISABLED` / `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。不将上游失败当作空目录。
 
-副作用：只读本机数据库，不解密 Key，不调用 OneLink `/minimax/v1/get_voice`，不修改目录快照或生成试听。前端随后重新读取当前筛选列表。
+副作用：自定义卡调用模板 `/get_voice`，请求仅 `{voice_type:"all"}`，成功后事务同步本卡音色。UUID、收藏、创建时间与 manual=true 行保持；上游缺失的非手动行 present=false。失败不清空旧数据，不重试。OneLink 仍只读本地数据库，不调用其 `/minimax/v1/get_voice`。前端随后重读筛选列表。
 
 ## GET /api/v1/audio/voices
 
 身份：本人登录会话。
 
-输入：可选 search（最多 100 Unicode 码点）、source（三种封闭来源）、favorite（true/false）、limit（1..100，默认 30）和 cursor。拒绝未知、重复查询键和非法游标。搜索将百分号、下划线、反斜线视为字面字符。
+输入：可选 search（最多 100 Unicode 码点）、source（三种封闭来源）、favorite（true/false）、limit（1..100，默认 30）、cursor 及可选 modelRef。拒绝未知、重复查询键、非法引用和游标。搜索将百分号、下划线、反斜线视为字面字符。
 
-成功：200 `{catalog,total,items,nextCursor}`。total 为当前筛选条件下的完整匹配数，不受分页和 cursor 影响。catalog 为 {status,errorCode,succeededAt,current,stale}，按未筛选的本地 present 音色计算：有记录则 connected/current=true，否则 empty/current=false。errorCode=null、stale=false，succeededAt 为本地最新更新时间。items 提供共同音色字段及 favorite、available、createdAt。克隆音色还返回 `cloneStatus`（`pending`、`ready`、`failed`）、`tags`、可空的 `notes` 与脱敏 `errorCode`。处理中和失败音色保留在列表内，`generationAvailable=false`。墓碑在筛选、计数和分页前排除。按不可变 created_at DESC/id DESC 分页，游标保留微秒。改变过滤条件须丢弃游标。分页表达当前集合，不是并发收藏变化的历史快照。无配置/无音色为 empty 和空列表。
+成功：200 `{catalog,total,items,nextCursor}`。传自定义 modelRef 时只读对应卡，传 OneLink modelRef 时只读 OneLink；省略时聚合 OneLink 与当前允许且有有效语音模型的自定义卡。total 为当前筛选条件下的完整匹配数，不受分页和 cursor 影响。catalog 为 {status,errorCode,succeededAt,current,stale}，按未筛选的本地 present 音色计算：有记录则 connected/current=true，否则 empty/current=false。errorCode=null、stale=false，OneLink 的 succeededAt 为本地最新更新时间，自定义聚合不伪造刷新时间。items 提供共同音色字段及 favorite、available、createdAt，自定义行另含 manual。克隆音色还返回 `cloneStatus`（`pending`、`ready`、`failed`）、`tags`、可空的 `notes` 与脱敏 `errorCode`。处理中和失败音色保留在列表内，`generationAvailable=false`。墓碑在筛选、计数和分页前排除。按不可变 created_at DESC/id DESC 分页，游标保留微秒。改变过滤条件须丢弃游标。分页表达当前集合，不是并发收藏变化的历史快照。无配置/无音色为 empty 和空列表。
 
-错误：共同错误。503 VOICE_UNAVAILABLE。
+错误：共同错误。503 VOICE_UNAVAILABLE。显式 modelRef 的模型不存在、用途不支持、模型或卡片停用分别保留对应的 409 错误；策略封禁为 403 CUSTOM_PROVIDER_DISABLED / CUSTOM_PROVIDER_LOOPBACK_DISABLED。
 
 副作用：只读本地。旧供应商查询错误或刷新租期不影响本地目录状态。系统音色 available 由 present、本人配置、音色对应型号和当前 MiniMax TTS 路由资格判断。凭据轮换后，重新发现有效 TTS 模型即可恢复系统音色使用资格。账户私有音色仍保留凭据版本及归属校验。
 
@@ -76,15 +76,17 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 
 ## DELETE /api/v1/audio/voices/{voiceRef}
 
-身份：本人登录会话及允许 Origin，限本人自定义音色。
+身份：本人登录会话及允许 Origin，限本人可删除音色。
 
 输入：路径 UUID v4 voiceRef。请求无正文，无需 Content-Type。OPTIONS 返回含 DELETE 的允许方法。
 
 成功：204。
 
-错误：共同错误。系统音色、他人音色、不存在或已删除的引用返回 404 VOICE_NOT_FOUND。意外正文返回 400 BODY_INVALID。
+自定义服务商仅删除本人 manual=true 的行；同步音色、他人或不存在的自定义引用统一 404 VOICE_NOT_FOUND，不删除上游资源。OneLink 克隆音色的删除、引用和资产清理规则保持独立。
 
-副作用：删除与克隆结算在同一音色行上排序，后续本地刷新继续排除该音色。音色的克隆原样本、试听和短音色样本持有由 outbox 释放，已经生成的配音、试听作品及其独立历史继续可见。
+错误：共同错误。OneLink 系统音色、自定义非手动音色、他人音色、不存在或已删除的引用返回 404 VOICE_NOT_FOUND。意外正文返回 400 BODY_INVALID。
+
+副作用：自定义删除仅移除本人手动行。OneLink 删除与克隆结算在同一音色行上排序，后续本地刷新继续排除该音色。音色的克隆原样本、试听和短音色样本持有由 outbox 释放，已经生成的配音、试听作品及其独立历史继续可见。
 
 ## POST /api/v1/audio/jobs
 
@@ -195,3 +197,7 @@ materializing 中明确的 400 AUDIO_OUTPUT_INVALID、409 AUDIO_OUTPUT_MISMATCH 
 插件在三类媒体及管理策略均可用时，将 outbox 注入媒体域 `receiveAudio(eventId,event)`；providers 与媒体使用独立池，跨域回调期间不持有 providers 事务或连接。每秒领取最多 20 条，以租约和 `SKIP LOCKED` 避免并发重复领取；失败至少间隔一分钟重试，保持原事件身份和时间。自原 occurredAt 满 7 天即停止投递并落 dead_lettered_at／脱敏告警；成功投递不重放。接收端在一个媒体库事务内登记回执和消息，超保留窗口或超硬性重试窗口仅记回执。回执固定保留 8 天，防止缩短后调长策略令已清理消息复活，无反向回收握手。
 
 `pnpm providers:migrate --apply` 包含 outbox 的幂等增量迁移，保留原任务与作品。启动只读检查所需表和字段；部署先迁移再启动。关闭插件先等待 outbox 当前回调，再关闭媒体消费者、策略快照及 providers 连接池。列表与已读接口见[创作日志 HTTP](notifications.md#get-apiv1notifications)。
+
+自定义配音受理冻结 `providerKind=custom`、endpoint、卡片加密凭据、模型和音色引用，`catalogVersion=null`。音色必须属于同一张本人卡片且 present=true。实际生成 POST 之前再次核对当前总开关和回环权限；受理后撤销权限时，原排队任务以 failed 保留 `CUSTOM_PROVIDER_DISABLED` 或 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`，上游 POST 为零，不归类为 unknown。
+
+自定义输出沿相同的十六进制或公网 HTTPS 下载、私有 COS 上传、检测、资产发布、作品和历史链。结果下载不携带供应商 Key；未知回执或保存失败保留原 requestId/jobId 和检查点，恢复不重新生成。自定义克隆的 HTTP 与对话工具入口均返回 `MODEL_USAGE_UNSUPPORTED`，总开关关闭时先保留 `CUSTOM_PROVIDER_DISABLED`，不读取样本或创建克隆任务。OneLink 原 TTS、克隆与本地刷新保持原行为。

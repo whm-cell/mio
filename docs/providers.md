@@ -36,13 +36,13 @@ OneLink 表使用 `mio_provider_` 前缀。`configs` 保存账号归属、凭据
 
 ## 自定义服务商
 
-部署时使用同一供应商数据库和主密钥，独立执行 `pnpm custom-providers:migrate --apply`。插件持有 `mio_custom_provider_policy`、`mio_custom_provider_configs`、`mio_custom_provider_models`、`mio_custom_provider_active_defaults`。自定义服务商总开关和回环子开关初始均关闭，由管理后台热更新。用户可同时启用多张卡，每个账号最多 20 张。凭据以 AES-256-GCM 和独立用途 `mio:custom-provider:credential:1` 加密，并绑定用户、卡片和凭据版本。账号注销时先停用卡片并清空密文，再分批清理账号的插件业务数据。
+部署时使用同一供应商数据库和主密钥，独立执行 `pnpm custom-providers:migrate --apply`。插件持有 `mio_custom_provider_policy`、`mio_custom_provider_configs`、`mio_custom_provider_models`、`mio_custom_provider_active_defaults` 和 `mio_custom_provider_voices` 五张独立表。新增音色表由同一显式迁移安装；启动只读检查其存在及账号关闭屏障。音色按卡片、来源和区分大小写的上游 ID 唯一，拥有稳定 UUID、收藏和手动标记。注销时每批最多删除 100 条音色，子行清完后才删除卡片，避免外键级联无界清理。自定义服务商总开关和回环子开关初始均关闭，由管理后台热更新。用户可同时启用多张卡，每个账号最多 20 张。凭据以 AES-256-GCM 和独立用途 `mio:custom-provider:credential:1` 加密，并绑定用户、卡片和凭据版本。账号注销时先停用卡片并清空密文，再分批清理账号的插件业务数据。
 
-自定义卡的 Base URL 接受公网 HTTP/HTTPS，须包含所需版本前缀，保存时移除末尾斜杠。回环开关仅开放 Mio 插件进程所在网络环境的 `localhost`、`127.0.0.0/8`、`::1` 及映射到 `127.0.0.0/8` 的 IPv6 地址。私网、链路本地及云元数据地址始终禁止。文本、图片、视频和模型测活请求使用筛选后的地址建立连接，并禁用重定向。公网域名只能连接公网地址。图片结果下载使用公网 HTTPS，独立于卡片的地址与认证方式。
+自定义卡的 Base URL 接受公网 HTTP/HTTPS，须包含所需版本前缀，保存时移除末尾斜杠。回环开关仅开放 Mio 插件进程所在网络环境的 `localhost`、`127.0.0.0/8`、`::1` 及映射到 `127.0.0.0/8` 的 IPv6 地址。私网、链路本地及云元数据地址始终禁止。文本、图片、视频、语音和模型测活请求使用筛选后的地址建立连接，并禁用重定向。公网域名只能连接公网地址。图片结果下载使用公网 HTTPS，独立于卡片的地址与认证方式。
 
-创建和修改卡片均在事务内锁读策略，创建卡片、提交 `baseUrl` 或提交 `enabled: true` 时校验最终地址。总开关关闭后，显式使用自定义卡的新测活、文本、图片或视频请求返回 `403 CUSTOM_PROVIDER_DISABLED`。回环权限关闭后，显式使用回环卡的新请求返回 `403 CUSTOM_PROVIDER_LOOPBACK_DISABLED`。新默认选择和场景选模按当前策略计算。
+创建和修改卡片均在事务内锁读策略，创建卡片、提交 `baseUrl` 或提交 `enabled: true` 时校验最终地址。总开关关闭后，显式使用自定义卡的新测活、文本、图片、视频或语音请求返回 `403 CUSTOM_PROVIDER_DISABLED`。回环权限关闭后，显式使用回环卡的新请求返回 `403 CUSTOM_PROVIDER_LOOPBACK_DISABLED`。新默认选择和场景选模按当前策略计算。
 
-文本调用及图片、视频 POST 发出前按当前开关与冻结地址再次检查。策略在派发前撤销时，对话、漫剧和画布文本以 `failed` 保留相应策略错误码，图片和视频任务以 `rejected` 保留相应错误码。已通过发送门禁的在途请求可完成，已受理请求的重放沿用原回执。用户仍可查看、删除回环卡或将地址改为公网地址。
+文本调用及图片、视频、语音 POST 发出前按当前开关与冻结地址再次检查。策略在派发前撤销时，对话、漫剧和画布文本以 `failed` 保留相应策略错误码，图片和视频任务以 `rejected` 保留相应错误码，语音任务在尚未发送时以 `failed` 保留该码，不计作未知提交。已通过发送门禁的在途请求可完成，已受理请求的重放沿用原回执。用户仍可查看、删除回环卡或将地址改为公网地址。
 
 对话路由由卡内模型声明选择 Chat Completions、Messages 或 Responses。通用对话、视觉对话、漫剧和画布文本沿同一模型引用选取通道。漫剧冻结该卡的密文和协议快照。新建对话模型时，默认上下文窗口为 128000 tokens，最大输出为 8192 tokens。
 
@@ -53,6 +53,12 @@ OneLink 表使用 `mio_provider_` 前缀。`configs` 保存账号归属、凭据
 视频受理时冻结卡片 ID、endpoint 和加密凭据，提交前再次检查当前策略。已经派发的任务续查和原任务显式恢复中的过期结果 URL 刷新按冻结卡片 ID 单表读取当前凭据，不受总开关关闭中断；回环出站沿原任务已受理快照。卡片 Base URL 或认证方式改变后，新凭据不会发往旧 endpoint；旧任务保留原身份与错误，不重发生成 POST。存量无卡片 ID 的 OneLink 任务沿原账号回退。Veo 同源需鉴权结果返回 `VIDEO_AUTHENTICATED_RESULT_UNSUPPORTED`，公网 HTTPS 结果沿独立下载和私有 COS 落库。
 
 自定义视频仅接收本人的普通资产引用，不提供火山 `materials` 认证素材能力；携带认证素材时在 OneLink 绑定或上游查验前以 `VIDEO_MATERIAL_MODE_UNSUPPORTED` 拒绝。OneLink 模型白名单、网关前缀和认证素材链保持独立。
+
+语音仅提供唯一的 `MiniMax Voice` 只读协议模板：`driver=minimax-tts`、`operation=audio.tts`，向卡片 Base URL 追加 `/t2a_v2`。模板使用通用 speed、volume、pitch 和 MP3/WAV/FLAC 能力，不按型号名称启用 OneLink 专属特效。有效且启用的 TTS 模型可进入语音目录并设置个人语音默认；旧占位声明可以改名、停用，但不因此获得运行或默认资格。[语音模板与手动音色](apis/providers.md#get-apiv1providerscustomvoice-templates)
+
+自定义音色存入插件音色表，不复用 OneLink 音色目录、克隆占位或资产 GC 表。列表与刷新可按所选 `modelRef` 隔离卡片；省略时聚合 OneLink 本地音色及当前策略允许、存在有效语音模型的卡片，统一按创建时间和 UUID 分页。显式刷新每张卡仅发送一次 `POST /get_voice`，保留 UUID、收藏及手动音色，只有缺失的非手动音色下架；上游失败保留旧数据。手动补充只保存上游音色 ID 和名称，本人手动音色可以删除。三种来源描述上游资源来源，不表示支持自定义通道克隆。
+
+自定义配音冻结 endpoint、卡片密文和模型能力，实际提交前保留总开关与回环策略错误。上游十六进制音频或公网 HTTPS 结果沿既有私有 COS、检测、资产发布、作品和历史链处理，恢复只复用检查点，不重发生成。自定义克隆入口和对话克隆工具均拒绝 `409 MODEL_USAGE_UNSUPPORTED`；总开关关闭时先保留 `403 CUSTOM_PROVIDER_DISABLED`。OneLink TTS、克隆、本地刷新和引用资产链独立保留。[语音 API](apis/audio.md)
 
 每张卡分别保存各用途的个人默认。聚合目录优先取活动卡的有效个人默认，其次在可用的卡中选择有效个人默认，再尝试可执行且匹配平台默认的模型。同级先取 OneLink，其次按自定义卡的 `sort_order`、`created_at` 升序。同卡优先比较完整原始模型 ID，再比较最后一个斜杠后的名称，两者均忽略大小写。没有候选时返回 `MODEL_DEFAULT_NOT_SET`。音乐默认沿用 `ADAPTER_PENDING` 预设。[服务商目录](apis/providers.md#get-apiv1providersmodels)
 

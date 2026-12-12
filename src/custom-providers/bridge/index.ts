@@ -138,7 +138,7 @@ export function createProviderBridge(
                     implementation: 'implemented' as const,
                     declarationVersion: model.declarationVersion,
                     source: 'custom',
-                    sourceKind: 'protocol-reference',
+                    sourceKind: 'protocol-reference' as const,
                     sourceVersion: String(model.declarationVersion),
                     metadata: {},
                     verification: {

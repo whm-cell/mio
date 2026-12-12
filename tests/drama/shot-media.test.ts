@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
 import sharp from 'sharp';
-import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, expect, it, onTestFinished, vi } from 'vitest';
 import type { AudioInspectionInput } from '@mio/compute-contracts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
-import { AssetStore } from '../../src/assets/store.ts';
 import * as AudioOutbox from '../../src/audio/jobs/asset-outbox.ts';
-import { createAudioJobService } from '../../src/audio/jobs/service.ts';
-import type { submitAudio } from '../../src/integrations/onelink/audio.ts';
+import * as AudioJobs from '../../src/audio/jobs/service.ts';
+import { VoiceError } from '../../src/audio/voices/contracts.ts';
+import { submitAudio } from '../../src/integrations/onelink/audio.ts';
 import type { ModelTransport } from '../../src/integrations/onelink/models.ts';
 import * as Providers from '../../src/providers/service.ts';
 import { ShotMediaRunner } from '../../src/drama/shot-media-runner.ts';
@@ -27,15 +28,25 @@ import { makeAudioRouteFixture } from '../providers/fixtures/onelink-audio-route
 import { dramaFixture } from './fixture.ts';
 import { migrateCanvasSchema } from '../../src/canvas/schema.ts';
 import { document, node } from '../canvas/fixture.ts';
-import { writeCustomProviderPolicy } from '../../src/custom-providers/storage/policy.ts';
+import {
+  readCustomProviderPolicy,
+  writeCustomProviderPolicy,
+} from '../../src/custom-providers/storage/policy.ts';
+import { listenLoopback } from '../support/http-server.ts';
 
 let f: Awaited<ReturnType<typeof dramaFixture>>;
 const round = ShotMediaRunner.prototype.round;
+const createAudioJobService = AudioJobs.createAudioJobService;
+let audio: ReturnType<typeof audioFixture>;
 beforeAll(async () => {
   // Step the durable runner explicitly to control mutations between acceptance, outbox delivery and settlement.
   vi.spyOn(ShotMediaRunner.prototype, 'round').mockResolvedValue();
   vi.spyOn(AudioOutbox, 'startAudioAssetDelivery').mockReturnValue({ close: async () => {} });
-  f = await dramaFixture({ images: true, imports: true });
+  vi.spyOn(AudioJobs, 'createAudioJobService').mockImplementation((...args) => {
+    audio = audioFixture(...args);
+    return audio.jobs;
+  });
+  f = await dramaFixture({ images: true, imports: true, media: true });
 }, 45000);
 afterAll(async () => f?.close());
 
@@ -401,10 +412,11 @@ it('uses frozen subject, preceding tail and ordered draft images in a batch, and
   sync.mockRestore();
 });
 
-function audioFixture(service: ReturnType<typeof Providers.createProviderService>) {
+function audioFixture(...args: Parameters<typeof createAudioJobService>) {
+  const [store, service, objects, media, assets] = args;
   const bytes = Buffer.from('verified audio fixture');
   const storage: AssetObjectStore = {
-    ...f.objects,
+    ...objects,
     head: async (key) => {
       const item = f.stored.get(key);
       if (item === undefined) throw Object.assign(new Error('missing object'), { statusCode: 404 });
@@ -416,8 +428,9 @@ function audioFixture(service: ReturnType<typeof Providers.createProviderService
       return { key, sizeBytes: input.length, sha256, etag, contentType: `audio/${format}` };
     },
   };
-  const media = new AssetStore(f.pool);
-  const submit = vi.fn<typeof submitAudio>(async () => ({ bytes }));
+  const submit = vi.fn<typeof submitAudio>(async (...args) =>
+    args[0].providerKind === 'custom' ? submitAudio(...args) : { bytes },
+  );
   const inspect = async (input: AudioInspectionInput) => ({
     durationMs: 1500,
     format: 'wav' as const,
@@ -429,16 +442,15 @@ function audioFixture(service: ReturnType<typeof Providers.createProviderService
     sha256: createHash('sha256').update(f.stored.get(input.key)!.bytes).digest('hex'),
   });
   const jobs = createAudioJobService(
-    service.audioStore,
+    store,
     service,
     storage,
-    { inspect, close: async () => {} },
-    media,
+    { inspect, close: media.close },
+    assets,
     { submit, pollMs: 5 },
   );
-  const deliver = () =>
-    service.audioStore.assetOutbox.deliver(media.applyAudioAssetEvent.bind(media));
-  return { jobs, submit, deliver };
+  const deliver = () => store.assetOutbox.deliver(assets.applyAudioAssetEvent.bind(assets));
+  return { jobs, service, submit, deliver };
 }
 
 it('sends the one-time image prompt, then the saved manual image prompt, then the dedicated prompt after clearing', async () => {
@@ -833,7 +845,8 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
     modelRef,
     parameters: { pitch: 0 },
   };
-  const job = await s.media.createAudios(owner, { episodeId: s.episode.id }, input);
+  const { jobs, deliver, submit } = audio;
+  const job = await s.media.createAudios(owner, { episodeId: s.episode.id }, input, jobs);
   await f.dramaStore.subjects.patch(owner, subject.id, {
     baseRevision: subject.revision,
     voiceRef: null,
@@ -842,10 +855,17 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
     baseRevision: p.revision,
     narratorVoiceRef: null,
   });
-  expect(await s.media.createAudios(owner, { episodeId: s.episode.id }, input)).toMatchObject({
-    id: job.id,
-  });
-  const { jobs, deliver, submit } = audioFixture(service);
+  expect(
+    await s.media.createAudios(owner, { episodeId: s.episode.id }, input, undefined),
+  ).toMatchObject({ id: job.id });
+  await expect(
+    s.media.createAudios(
+      owner,
+      { episodeId: s.episode.id },
+      { ...input, requestId: randomUUID() },
+      undefined,
+    ),
+  ).rejects.toMatchObject({ status: 503, code: 'AUDIO_UNAVAILABLE' });
   try {
     const runner = new ShotMediaRunner(s.media, undefined, () => jobs);
     const firstInput = (await task(job.id)).input.targets[0]!;
@@ -963,6 +983,7 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
         modelRef,
         parameters: { speed: 1.6 },
       },
+      jobs,
     );
     await vi.waitFor(
       async () => {
@@ -985,6 +1006,7 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
         modelRef,
         parameters: { speed: 1.8 },
       },
+      jobs,
     );
     await vi.waitFor(
       async () => {
@@ -1046,7 +1068,7 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
       })),
     });
   } finally {
-    await jobs.close();
+    submit.mockClear();
   }
 });
 
@@ -1218,4 +1240,233 @@ it('submits one custom OpenAI model with references from workbench, canvas, subj
     expect(replay).toMatchObject({ jobId: id, status: 'completed' });
   }
   expect(f.imageTransport.mock.calls).toHaveLength(before + 4);
+}, 20000);
+
+async function customSpeech(actor: typeof f.owner) {
+  const owner = actor.userId;
+  const requests: { method: string | undefined; path: string | undefined; body: unknown }[] = [];
+  const supplier = createServer((request, response) => {
+    void (async () => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.from(chunk));
+      const body = JSON.parse(Buffer.concat(chunks).toString());
+      requests.push({ method: request.method, path: request.url, body });
+      const result =
+        body.text === '这一句失败。'
+          ? { base_resp: { status_code: 1001, status_msg: 'private supplier error' } }
+          : { base_resp: { status_code: 0 }, data: { audio: '494433' } };
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(result));
+    })();
+  });
+  const address = await listenLoopback(supplier);
+  onTestFinished(async () => {
+    supplier.closeAllConnections();
+    await new Promise<void>((resolve) => supplier.close(() => resolve()));
+  });
+  const policy = async (enabled: boolean) => {
+    const { revision } = await readCustomProviderPolicy(f.pool);
+    expect(
+      await writeCustomProviderPolicy(f.pool, {
+        enabled,
+        allowLoopback: enabled,
+        expectedRevision: revision,
+        updatedBy: 'drama-tts-fixture',
+      }),
+    ).not.toBeNull();
+  };
+  await policy(true);
+  const post = async (path: string, body: object, status: number) => {
+    const response = await f.api('/api/v1/' + path, body, actor.cookie);
+    expect(response.status, await response.clone().text()).toBe(status);
+    return response.json();
+  };
+  async function card(name: string) {
+    const provider = await post(
+      'providers/custom',
+      {
+        displayName: name,
+        baseUrl: `http://127.0.0.1:${address.port}/${name}/v1`,
+        authMode: 'bearer',
+        apiKey: 'fixture-tts-key',
+        defaultProtocol: 'openai-chat',
+      },
+      201,
+    );
+    const { model } = await post(
+      `providers/custom/${provider.id}/models`,
+      { rawModelId: 'speech', usage: 'voice', driver: 'minimax-tts', operation: 'audio.tts' },
+      201,
+    );
+    const { voiceRef } = await post(
+      'providers/custom/voices',
+      { modelRef: model.modelRef, upstreamId: 'shared', name: '相同上游音色' },
+      201,
+    );
+    return {
+      modelRef: model.modelRef as string,
+      voiceRef: voiceRef as string,
+      path: `/api/v1/providers/custom/${provider.id}/models/${model.modelKey}`,
+    };
+  }
+  const a = await card('a');
+  const b = await card('b');
+  const snapshot = vi.spyOn(audio.service, 'snapshotAudio');
+  const resolve = vi.spyOn(audio.service, 'resolveAudioVoice');
+  onTestFinished(() => {
+    snapshot.mockRestore();
+    resolve.mockRestore();
+  });
+  return { owner, post, a, b, requests, policy, snapshot, resolve };
+}
+
+it('rejects the final line of a shot and the last shot of an episode before accepting any work', async () => {
+  const { owner, post, a, b, requests, snapshot, resolve } = await customSpeech(f.owner);
+  const p = await project(owner, a.voiceRef);
+  const role = await character(owner, p.id, b.voiceRef);
+  await character(owner, (await project(owner)).id, a.voiceRef);
+  const s = await storyboard(owner, p.id, [
+    fields(5, { dialogues: [{ speaker: '旁白', text: '开场。' }] }),
+    fields(27, {
+      dialogues: [
+        { speaker: '阿青', text: '显式覆盖。', voiceRef: a.voiceRef },
+        { speaker: '旁白', text: '过了一会儿。' },
+        { speaker: '旧称', subjectId: role.id, text: '最后一句。' },
+      ],
+    }),
+  ]);
+  const shot = s.shots[1]!;
+  const single = `drama-shots/${shot.id}/audio-generations`;
+  const episode = `drama-episodes/${s.episode.id}/audio-generations`;
+  for (const [path, baseRevision] of [
+    [single, shot.revision],
+    [episode, s.set.revision],
+  ] as const) {
+    const result = await post(
+      path,
+      { requestId: randomUUID(), baseRevision, modelRef: a.modelRef },
+      409,
+    );
+    expect(result.error).toEqual({
+      code: 'SHOT_VOICE_MODEL_MISMATCH',
+      message: '镜头 27 中「阿青」的音色无法用于所选配音模型，请更换音色或模型。',
+      requestId: expect.any(String),
+    });
+    expect(snapshot).toHaveBeenCalledExactlyOnceWith({ userId: owner }, a.modelRef, 'tts');
+    expect(resolve.mock.calls.map(([, ref]) => ref)).toEqual([a.voiceRef, b.voiceRef]);
+    snapshot.mockClear();
+    resolve.mockClear();
+  }
+  const input = { requestId: randomUUID(), baseRevision: shot.revision, modelRef: b.modelRef };
+  expect((await post(single, input, 409)).error.message).toContain('镜头 27 中「阿青」');
+  expect(
+    (await post(episode, { ...input, baseRevision: s.set.revision }, 409)).error.message,
+  ).toContain('镜头 5 中「旁白」');
+  resolve.mockRejectedValueOnce(new VoiceError(503, 'VOICE_UNAVAILABLE', 'private failure'));
+  expect((await post(single, input, 503)).error).toMatchObject({
+    code: 'VOICE_UNAVAILABLE',
+    message: 'VOICE_UNAVAILABLE',
+  });
+  const disabled = await f.api(b.path, { enabled: false }, f.owner.cookie, 'PATCH');
+  expect(disabled.status).toBe(200);
+  expect((await post(single, input, 409)).error.code).toBe('MODEL_DISABLED');
+  expect((await post(single, { ...input, modelRef: a.modelRef }, 409)).error).toMatchObject({
+    code: 'SHOT_VOICE_MODEL_MISMATCH',
+    message: expect.stringContaining('镜头 27 中「阿青」'),
+  });
+  await f.dramaStore.subjects.patch(owner, role.id, {
+    baseRevision: role.revision,
+    voiceRef: null,
+  });
+  snapshot.mockClear();
+  expect((await post(single, input, 409)).error.code).toBe('SHOT_VOICE_REQUIRED');
+  expect(snapshot).not.toHaveBeenCalled();
+  await round.call(new ShotMediaRunner(s.media, undefined, () => audio.jobs));
+  const counts = await f.pool.query(
+    `SELECT (SELECT count(*)::int FROM mio_drama_requests WHERE owner_id=$1 AND scope LIKE 'shot_audio:%') AS receipts,
+      (SELECT count(*)::int FROM mio_drama_tasks WHERE owner_id=$1 AND project_id=$2 AND action='shot_audio') AS tasks,
+      (SELECT count(*)::int FROM mio_audio_jobs WHERE owner_id=$1) AS jobs`,
+    [owner, p.id],
+  );
+  expect(counts.rows).toEqual([{ receipts: 0, tasks: 0, jobs: 0 }]);
+  expect(requests).toEqual([]);
+});
+
+it('preflights one shared voice once, keeps runtime partial receipts and replays before policy checks', async () => {
+  const { owner, post, a, requests, policy, snapshot, resolve } = await customSpeech(f.other);
+  const p = await project(owner, a.voiceRef);
+  await character(owner, p.id, a.voiceRef);
+  const s = await storyboard(owner, p.id, [
+    fields(1, {
+      dialogues: [
+        { speaker: '旁白', text: '第一句。' },
+        { speaker: '阿青', text: '第二句。' },
+      ],
+    }),
+    fields(9, {
+      dialogues: [
+        { speaker: '阿青', text: '这一句成功。' },
+        { speaker: '阿青', text: '这一句失败。', voiceRef: a.voiceRef },
+      ],
+    }),
+  ]);
+  const runner = new ShotMediaRunner(s.media, undefined, () => audio.jobs);
+  const accept = async (shot: (typeof s.shots)[number], state: 'succeeded' | 'failed') => {
+    snapshot.mockClear();
+    resolve.mockClear();
+    const path = `drama-shots/${shot.id}/audio-generations`;
+    const body = {
+      requestId: randomUUID(),
+      baseRevision: shot.revision,
+      modelRef: a.modelRef,
+      parameters: { format: 'wav' },
+    };
+    const accepted = await post(path, body, 202);
+    expect(snapshot).toHaveBeenCalledExactlyOnceWith({ userId: owner }, a.modelRef, 'tts');
+    expect(resolve).toHaveBeenCalledExactlyOnceWith(owner, a.voiceRef, expect.any(Object));
+    await vi.waitFor(
+      async () => {
+        await audio.deliver();
+        await round.call(runner);
+        expect((await task(accepted.id)).state).toBe(state);
+      },
+      { timeout: 7000 },
+    );
+    return { path, body, accepted };
+  };
+  const ok = await accept(s.shots[0]!, 'succeeded');
+  const partial = await accept(s.shots[1]!, 'failed');
+  expect((await task(partial.accepted.id)).output).toMatchObject([
+    {
+      status: 'failed',
+      lines: [
+        {
+          dialogueIndex: 0,
+          status: 'succeeded',
+          clipId: expect.any(String),
+          assetId: expect.any(String),
+        },
+        { dialogueIndex: 1, status: 'failed', clipId: null, errorCode: 'AUDIO_UPSTREAM_REJECTED' },
+      ],
+    },
+  ]);
+  const saved = (await s.store.get(owner, s.episode.id)).shots;
+  expect(saved[0]!.audioClips).toHaveLength(2);
+  expect(saved[1]!.audioClips).toMatchObject([{ transcript: '这一句成功。', dialogueIndex: 0 }]);
+  await policy(false);
+  snapshot.mockClear();
+  expect(await post(ok.path, ok.body, 202)).toEqual(ok.accepted);
+  expect((await post(ok.path, { ...ok.body, modelRef: 'changed' }, 409)).error.code).toBe(
+    'REQUEST_CONFLICT',
+  );
+  expect(snapshot).not.toHaveBeenCalled();
+  const next = { ...ok.body, requestId: randomUUID(), baseRevision: saved[0]!.revision };
+  expect((await post(ok.path, next, 403)).error.code).toBe('CUSTOM_PROVIDER_DISABLED');
+  await round.call(runner);
+  expect(requests).toMatchObject(
+    ['第一句。', '第二句。', '这一句成功。', '这一句失败。'].map((text) => ({
+      method: 'POST',
+      path: '/a/v1/t2a_v2',
+      body: { text, model: 'speech', voice_setting: { voice_id: 'shared' } },
+    })),
+  );
 }, 20000);

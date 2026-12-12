@@ -1059,9 +1059,9 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 成功：202 Task，成功生成按对白顺序的音频片段。
 
-错误：404 SHOT_NOT_FOUND、409 REVISION_CONFLICT、503 AUDIO_UNAVAILABLE；有效音色与参数按已有音频服务契约。
+错误：404 SHOT_NOT_FOUND、409 REVISION_CONFLICT、409 SHOT_VOICE_REQUIRED（未绑定音色）、409 SHOT_VOICE_MODEL_MISMATCH（本人已绑定的音色无法用于所选模型）、503 AUDIO_UNAVAILABLE。错配时 `error.message` 提示镜头号和角色名或旁白。音色不存在或不属于本人仍返回 404 VOICE_NOT_FOUND。模型、策略和服务不可用等错误沿用音频服务契约。
 
-副作用：按对白顺序冻结本句显式 `voiceRef`，其次为项目旁白或对应角色音色。显式音色须通过本人可用音色核对，可用 null 清除覆盖。提交语速采用本次显式 `parameters.speed`、本句 `speed`、所选模型默认值的优先顺序。音频片段保存实际语速 `speed` 和计划时的句级语速 `dialogueSpeed`，旧片段缺值返回 null。各句通过现有音频生产者提交与登记历史。
+副作用：已受理的相同请求优先回放。新请求按对白顺序冻结本句显式 `voiceRef`，其次为项目旁白或对应角色音色。显式音色须通过本人可用音色核对，可用 null 清除覆盖。整镜共用一个 `modelRef`，受理前按不同音色核验与该模型的兼容性。任一句错配则整镜拒绝，不创建任务或提交生成。提交语速采用本次显式 `parameters.speed`、本句 `speed`、所选模型默认值的优先顺序。音频片段保存实际语速 `speed` 和计划时的句级语速 `dialogueSpeed`，旧片段缺值返回 null。各句通过现有音频生产者提交与登记历史。受理后供应商执行失败仍保留成功片段和逐句回执。
 
 ## POST /api/v1/drama-episodes/{episodeId}/audio-generations
 
@@ -1071,9 +1071,9 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 成功：202 Task，结果按镜头和对白位置出具。
 
-错误：404 EPISODE_NOT_FOUND、409 REVISION_CONFLICT、503 AUDIO_UNAVAILABLE。
+错误：404 EPISODE_NOT_FOUND、409 REVISION_CONFLICT、409 SHOT_VOICE_REQUIRED、409 SHOT_VOICE_MODEL_MISMATCH、503 AUDIO_UNAVAILABLE。音色错误提示和其他音频服务错误同单镜配音。
 
-副作用：按镜头顺序冻结本批次对白及音色，复用单镜执行和同源历史。
+副作用：整集共用一个 `modelRef`。按镜头顺序冻结本批次全部对白及音色，跨镜去重核验。任一镜头的音色错配则整集拒绝，不创建任务或提交生成。受理后复用单镜执行、逐句回执和同源历史。
 
 ## DELETE /api/v1/drama-shots/{shotId}/audios/{clipId}
 

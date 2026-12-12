@@ -2,6 +2,7 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import { VoiceError } from '../../audio/voices/contracts.ts';
 import type { CatalogVoice, VoiceFilters } from '../../audio/voices/contracts.ts';
+import type { CustomProviderView } from './contracts.ts';
 
 export interface CustomVoiceRow extends Omit<CatalogVoice, 'upstreamId'> {
   id: string;
@@ -26,9 +27,11 @@ type VoiceQuery = <Row extends object>(
   rows: Row[];
   rowCount: number | null;
 }>;
+type RefreshTarget = Pick<CustomProviderView, 'baseUrl' | 'authMode' | 'credentialVersion'>;
 type VoiceMutation = <T>(
   owner: string,
   providerId: string,
+  expected: RefreshTarget | null,
   action: (query: VoiceQuery) => Promise<T>,
 ) => Promise<T>;
 
@@ -86,8 +89,9 @@ export function createCustomVoiceStore(query: VoiceQuery, mutate: VoiceMutation)
       );
       if (!rowCount) throw new VoiceError(HTTP_STATUS.NOT_FOUND, 'VOICE_NOT_FOUND');
     },
-    async sync(owner: string, providerId: string, voices: CatalogVoice[]) {
-      return mutate(owner, providerId, async (write) => {
+    async sync(owner: string, target: RefreshTarget & { id: string }, voices: CatalogVoice[]) {
+      const providerId = target.id;
+      return mutate(owner, providerId, target, async (write) => {
         await write(
           `UPDATE mio_custom_provider_voices SET present=false,updated_at=clock_timestamp()
             WHERE owner_id=$1 AND provider_id=$2 AND NOT manual`,
@@ -115,7 +119,7 @@ export function createCustomVoiceStore(query: VoiceQuery, mutate: VoiceMutation)
       providerId: string,
       input: Pick<CatalogVoice, 'upstreamId' | 'name'>,
     ) {
-      return mutate(owner, providerId, async (write) => {
+      return mutate(owner, providerId, null, async (write) => {
         const { rows } = await write<{ id: string }>(
           `INSERT INTO mio_custom_provider_voices AS v
             (id,provider_id,owner_id,source,upstream_id,name,manual)

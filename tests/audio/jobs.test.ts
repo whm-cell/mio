@@ -387,6 +387,30 @@ it('replays identical request before mutable lookups; changed input conflicts wi
   expect(f.submit).toHaveBeenCalledTimes(1);
 });
 
+it('distinguishes a different OneLink registration model from absent or unavailable voices without admission', async () => {
+  const f = await fixture();
+  const check = (model: string, voice = f.voiceRef) =>
+    f.jobs.findIncompatibleVoice(f.actor, model, [voice]);
+  const lookup = vi.spyOn(f.providers.voices, 'get');
+  expect(await check(f.modelRef)).toBeNull();
+  expect(lookup).not.toHaveBeenCalled();
+  expect(await check(f.otherModelRef)).toBe(f.voiceRef);
+  expect(lookup).toHaveBeenCalledExactlyOnceWith(f.actor.userId, f.voiceRef);
+  await expect(check(f.modelRef, randomUUID())).rejects.toMatchObject({
+    status: 404,
+    code: 'VOICE_NOT_FOUND',
+  });
+  vi.spyOn(f.providers, 'resolveAudioVoice').mockRejectedValueOnce(
+    new VoiceError(409, 'VOICE_UNAVAILABLE'),
+  );
+  await expect(check(f.modelRef)).rejects.toMatchObject({ status: 409, code: 'VOICE_UNAVAILABLE' });
+  expect(lookup).toHaveBeenCalledTimes(2);
+  expect(f.submit).not.toHaveBeenCalled();
+  expect(
+    (await pool.query('SELECT id FROM mio_audio_jobs WHERE owner_id=$1', [f.actor.userId])).rows,
+  ).toEqual([]);
+});
+
 it('publishes one native TTS history with the frozen shot context and waits for its delivery', async () => {
   const f = await fixture();
   const history = {

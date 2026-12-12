@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { Pool } from 'pg';
-import { expect, it, onTestFinished } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
 import { accountClosureSchemaSQL } from '../../src/account-deletion/domain-schema.ts';
 import {
@@ -90,7 +90,7 @@ it('generates voice UUIDs and enforces the declared upstream byte and name codep
 
 it('sync preserves UUID/favorite/manual, hides missing nonmanual voices, and rolls back the entire failed refresh', async () => {
   const { pool, store, first } = await fixture();
-  await store.voices.sync('owner', first.id, [
+  await store.voices.sync('owner', first, [
     catalog('Original'),
     catalog('original'),
     catalog('gone'),
@@ -109,7 +109,7 @@ it('sync preserves UUID/favorite/manual, hides missing nonmanual voices, and rol
     name: 'My name',
   });
   await store.voices.favorite('owner', manual, true);
-  await store.voices.sync('owner', first.id, [
+  await store.voices.sync('owner', first, [
     { ...catalog('Original'), name: 'Updated' },
     { ...catalog('Manual'), name: 'Upstream name', descriptions: ['upstream replacement'] },
   ]);
@@ -128,32 +128,64 @@ it('sync preserves UUID/favorite/manual, hides missing nonmanual voices, and rol
   expect(await store.voices.owned('owner', missing.id)).toMatchObject({ present: false });
   const beforeFailure = await pool.query('SELECT * FROM mio_custom_provider_voices ORDER BY id');
   await expect(
-    store.voices.sync('owner', first.id, [catalog('duplicate'), catalog('duplicate')]),
+    store.voices.sync('owner', first, [catalog('duplicate'), catalog('duplicate')]),
   ).rejects.toMatchObject({ code: '21000' });
   expect((await pool.query('SELECT * FROM mio_custom_provider_voices ORDER BY id')).rows).toEqual(
     beforeFailure.rows,
   );
-  await store.voices.sync('owner', first.id, []);
+  await store.voices.sync('owner', first, []);
   expect(
     (await store.voices.list('owner', filters, [first.id])).items.map((row) => row.id),
   ).toEqual([manual]);
   expect(await store.voices.owned('owner', manual)).toMatchObject({ present: true, manual: true });
-  await store.voices.sync('owner', first.id, [catalog('Original')]);
+  await store.voices.sync('owner', first, [catalog('Original')]);
   expect(await store.voices.owned('owner', retained.id)).toMatchObject({
     favorite: true,
     present: true,
   });
 });
 
+it('waits for the card lock and checks its committed target before applying an empty response', async () => {
+  const { pool, store, first } = await fixture();
+  await store.voices.sync('owner', first, [catalog('kept')]);
+  const editor = await pool.connect();
+  let committed = false;
+  try {
+    await editor.query('BEGIN');
+    const { rows } = await editor.query<{ pid: number }>(
+      `UPDATE mio_custom_provider_configs SET auth_mode='token',revision=revision+1
+       WHERE id=$1 RETURNING pg_backend_pid() AS pid`,
+      [first.id],
+    );
+    const pending = store.voices.sync('owner', first, []).catch((error: unknown) => error);
+    await vi.waitFor(async () => {
+      const blocked = await pool.query(
+        'SELECT 1 FROM pg_stat_activity WHERE $1::int=ANY(pg_blocking_pids(pid))',
+        [rows[0]!.pid],
+      );
+      expect(blocked.rowCount).toBe(1);
+    });
+    await editor.query('COMMIT');
+    committed = true;
+    expect(await pending).toMatchObject({ status: 409, code: 'PROVIDER_REVISION_CONFLICT' });
+    expect(await store.voices.list('owner', filters, [first.id])).toMatchObject({
+      items: [{ name: 'kept', present: true }],
+    });
+  } finally {
+    if (!committed) await editor.query('ROLLBACK');
+    editor.release();
+  }
+});
+
 it('isolates owner/card reads and mutations and pages equal microsecond timestamps without loss', async () => {
   const { pool, store, first, second, foreign } = await fixture();
-  await store.voices.sync('owner', first.id, [
+  await store.voices.sync('owner', first, [
     catalog('alpha'),
     { ...catalog('literal%_'), name: '中😀 voice' },
     catalog('beta'),
   ]);
-  await store.voices.sync('owner', second.id, [catalog('sibling')]);
-  await store.voices.sync('other', foreign.id, [catalog('foreign')]);
+  await store.voices.sync('owner', second, [catalog('sibling')]);
+  await store.voices.sync('other', foreign, [catalog('foreign')]);
   await pool.query(
     "UPDATE mio_custom_provider_voices SET created_at='2026-12-12T01:02:03.123456Z'",
   );
@@ -234,10 +266,10 @@ it('requires the new table and closure fence at startup and cleans voices in bat
   }
   await store.voices.sync(
     'owner',
-    first.id,
+    first,
     Array.from({ length: 205 }, (_, i) => catalog('batch-' + i)),
   );
-  await store.voices.sync('other', foreign.id, [catalog('kept')]);
+  await store.voices.sync('other', foreign, [catalog('kept')]);
   const domainPool = new Pool({ connectionString: database.url });
   const domain = new AccountDomainStore(domainPool);
   onTestFinished(() => domainPool.end());

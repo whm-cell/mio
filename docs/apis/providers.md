@@ -337,7 +337,7 @@ chat `adaptation.metadata.inputModalities` 是部署声明的输入类型，缺�
 
 输入：仅 `{modelRef,upstreamId,name}`。modelRef 使用规范引用；所选模型必须绑定唯一自定义 TTS 模板并当前可用。upstreamId 为良构字符串，1..256 UTF-8 字节且无控制字符；名称为非空、无控制字符且最多 100 Unicode 码点的显示名称。
 
-成功：201 统一音色对象，`source=system`、`manual=true`、`present=true`。同卡同来源同 ID 更新名称并保留 voiceRef、收藏及创建时间。
+成功：201 统一音色对象，含 `source=system`、`manual=true` 和所选模型所属的本人卡片 UUID `providerId`。该字段只在响应中提供。同卡同来源同 ID 更新名称并保留 voiceRef、收藏及创建时间。存储行保持 `present=true`。
 
 错误：400 `BODY_INVALID`；本人无该模型为 409 `MODEL_NOT_FOUND`；不支持用途、模型停用、卡片停用分别为 409 `MODEL_USAGE_UNSUPPORTED`、`MODEL_DISABLED`、`PROVIDER_DISABLED`；策略封禁保留 403 `CUSTOM_PROVIDER_DISABLED` 或 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。
 

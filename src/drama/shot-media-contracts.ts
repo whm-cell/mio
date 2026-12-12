@@ -10,7 +10,7 @@ import type { CandidateEditInput, SubjectImageParameters } from './subject-contr
 
 export type DramaAudio = Pick<
   AudioJobService,
-  'createBusinessAudio' | 'findBusinessAudio' | 'getBusinessAudio'
+  'findIncompatibleVoice' | 'createBusinessAudio' | 'findBusinessAudio' | 'getBusinessAudio'
 >;
 export type VoiceReferenceAssetLookup = ReturnType<typeof createAudioStore>['voiceReferenceAssets'];
 export type ShotMediaScope = { readonly shotId: string } | { readonly episodeId: string };

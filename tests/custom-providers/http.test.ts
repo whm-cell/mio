@@ -1015,6 +1015,7 @@ it('creates manual voices through the strict HTTP boundary and checks ownership,
     const input = { modelRef: model.modelRef, upstreamId: 'voice-id', name: 'Voice' };
     for (const change of [
       { extra: true },
+      { providerId: card.id },
       { modelRef: 'invalid' },
       { upstreamId: '' },
       { upstreamId: 'x'.repeat(257) },
@@ -1044,6 +1045,7 @@ it('creates manual voices through the strict HTTP boundary and checks ownership,
     expect(response.status).toBe(201);
     const created = await response.json();
     expect(created).toMatchObject({
+      providerId: card.id,
       source: 'system',
       manual: true,
       favorite: false,
@@ -1052,6 +1054,7 @@ it('creates manual voices through the strict HTTP boundary and checks ownership,
       name: '😀'.repeat(100),
     });
     expect(JSON.stringify(created)).not.toContain(cardInput.apiKey);
+    expect(JSON.stringify(created)).not.toMatch(/credential|ciphertext|apiKey|baseUrl|authMode/i);
     await f.store.voices.favorite('alice', created.voiceRef, true);
     const renamed = await f.request('/custom/voices', 'POST', {
       ...input,
@@ -1061,6 +1064,7 @@ it('creates manual voices through the strict HTTP boundary and checks ownership,
     expect(renamed.status).toBe(201);
     expect(await renamed.json()).toMatchObject({
       voiceRef: created.voiceRef,
+      providerId: card.id,
       createdAt: created.createdAt,
       name: 'Renamed',
       favorite: true,

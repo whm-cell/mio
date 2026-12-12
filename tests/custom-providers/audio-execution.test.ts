@@ -490,12 +490,26 @@ it.each(['unknown', '421'] as const)(
 
 it('uses actual audio HTTP modelRef/list/refresh/favorite/delete boundaries and rejects custom cloning before samples', async () => {
   const f = await fixture();
+  const models = '/api/v1/audio/models?operation=tts';
+  const catalog = await (await f.request(models)).json();
+  expect(catalog).toMatchObject({
+    items: [{ providerId: f.card.id, modelRef: f.model.modelRef }],
+    defaultModelRef: f.model.modelRef,
+  });
+  expect(await (await f.request(models, 'GET', undefined, false)).json()).toEqual({
+    items: [],
+    defaultModelRef: null,
+  });
   const list = await f.request('/api/v1/audio/voices?modelRef=' + f.model.modelRef);
   expect(list.status).toBe(200);
-  expect(await list.json()).toMatchObject({
+  const voices = await list.json();
+  const manual = { voiceRef: f.voiceRef, providerId: f.card.id, manual: true };
+  expect(voices).toMatchObject({
     total: 1,
-    items: [expect.objectContaining({ voiceRef: f.voiceRef, manual: true })],
+    items: [manual],
   });
+  const detail = await (await f.request('/api/v1/audio/voices/' + f.voiceRef)).json();
+  expect(detail).toMatchObject(manual);
   expect(
     (
       await f.request(
@@ -508,11 +522,25 @@ it('uses actual audio HTTP modelRef/list/refresh/favorite/delete boundaries and 
   });
   expect(refresh.status).toBe(200);
   expect(f.voiceReads).toEqual(['/custom/v1/get_voice']);
+  const all = await (await f.request('/api/v1/audio/voices')).json();
+  expect(all.items).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining(manual),
+      expect.objectContaining({ name: 'voice-b', providerId: f.card.id, manual: false }),
+    ]),
+  );
+  expect(
+    await (await f.request('/api/v1/audio/voices', 'GET', undefined, false)).json(),
+  ).toMatchObject({ total: 0, items: [] });
   const favorite = await f.request('/api/v1/audio/voices/' + f.voiceRef, 'PATCH', {
     favorite: true,
   });
   expect(favorite.status).toBe(200);
-  expect(await favorite.json()).toMatchObject({ favorite: true, manual: true });
+  const updated = await favorite.json();
+  expect(updated).toMatchObject({ ...manual, favorite: true });
+  expect(JSON.stringify({ catalog, voices, detail, all, updated })).not.toMatch(
+    /custom-tts-secret|credential|ciphertext|apiKey|baseUrl|authMode/i,
+  );
   expect(
     (await f.request('/api/v1/audio/voices/' + f.voiceRef, 'GET', undefined, false)).status,
   ).toBe(404);

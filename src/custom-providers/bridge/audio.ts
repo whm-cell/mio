@@ -102,6 +102,7 @@ export function customVoiceView(
 ) {
   return {
     ...voiceView(customAudioVoiceRow(row, available), generationEnabled),
+    providerId: row.provider_id,
     manual: row.manual,
   };
 }
@@ -109,6 +110,7 @@ export function customVoiceView(
 export function customAudioModelItem(model: CustomProviderModel, template: CustomVoiceTemplate) {
   return {
     modelRef: model.modelRef,
+    providerId: model.providerId,
     modelId: model.rawModelId,
     name: model.displayName,
     parameters: template.paramSpec,

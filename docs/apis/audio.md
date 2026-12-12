@@ -12,6 +12,8 @@
 
 voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是不同引用。来源是 system、voice_cloning、voice_generation。 声音列表和详情提供可空的 registrationModelRef。受控登记绑定某一型号时，客户端可用它与所选 TTS modelRef 筛选。资源归属不绑定 Key 指纹。轮换保留引用、收藏和历史元数据，当前可用性另行判断。列表、详情及收藏响应的 generationAvailable 同时要求音色当前可用、具有 TTS 路由资格且当前服务已装配配音任务。仅启用 providers 时，音色仍可查，generationAvailable 为 false。previewAssetId 仅引用已验证试听。 供漫剧视频使用的 2–5 秒短音色样本由服务端持有，独立样本按内部衍生资产登记且不计入个人存储配额。未知语言、口音、性别、年龄为 null，标签取自本地元数据。
 
+自定义音色的列表项、详情、收藏和[手动补充](providers.md#post-apiv1providerscustomvoices)响应均含 `providerId`，值为本人卡片的 UUID。切换模型或恢复草稿时，可用它核对音色与自定义 TTS 模型是否属于同一张卡。服务端仍按登录身份、`modelRef` 和 `voiceRef` 校验归属。OneLink 音色不返回该字段。
+
 ## GET /api/v1/audio/models
 
 身份：本人登录会话。
@@ -19,6 +21,8 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 输入：无正文。省略查询参数时返回音色目录模型。也可仅传 operation=tts 或 operation=clone 获取对应执行模型及参数约束。operation 为其他值、重复键或与其他查询参数混用时返回 400 QUERY_INVALID。
 
 成功：200 {items}。目录查询的 items 为 {modelRef,modelId,name,voice}，返回 OneLink 当前有效音色目录模型与有效的自定义 MiniMax TTS 模型。voice 包含适配来源、版本、验证状态和当前 generationAvailable。operation 查询的 items 为 {modelRef,modelId,name,parameters,verification}，只返回本人当前启用、已实现且已装配依赖的执行模型；tts 合并 OneLink 与自定义模型，clone 仅返回 OneLink。verification 表示实际验证状态，parameters 提供 speed、volume、pitch 的 min/max/default，formats/defaultFormat，textMaxCodePoints/textMaxBytes 和 sampleMaxBytes/sampleMinSeconds/sampleMaxSeconds。无有效模型返回空数组。TTS 能力还声明 `voiceModify`、`emotions` 与 `textMarkers`。当前已启用、已装配的 `speech-2.8-turbo` 路由支持本轮核对的效果和语气。音效限 MP3，`pitch`、`intensity`、`timbre` 为 -100 至 100 的整数，`soundEffects` 可选 `lofi_telephone`。整段情绪可选 `happy`，文字标记支持停顿和 `(laughs)`。其他路由的 `voiceModify` 为 null，情绪和语气词集合为空，停顿关闭。分段情绪关闭。
+
+`operation=tts` 的自定义模型项另含 `providerId`，值为模型所属的本人卡片 UUID。OneLink 模型项不返回该字段。
 
 只有 `operation=tts` 的响应还包含 `defaultModelRef: string | null`。它按[统一服务商默认顺序](../providers.md#自定义服务商)解析当前有效语音默认与聚合 TTS 列表。默认项有效且对应引用出现在 `items` 时返回该引用，其余情况为 null。缺少任务执行依赖时返回 `{items:[],defaultModelRef:null}`。
 
@@ -36,7 +40,9 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 
 错误：共同错误。上游明确 4xx 或非零业务码为 503 `VOICE_UPSTREAM_REJECTED`，畸形响应、读取失败或不可用为 503 `VOICE_UPSTREAM_UNAVAILABLE`。显式选择被封禁的自定义卡保留 403 `CUSTOM_PROVIDER_DISABLED` / `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。不将上游失败当作空目录。
 
-副作用：自定义卡调用模板 `/get_voice`，请求仅 `{voice_type:"all"}`，成功后事务同步本卡音色。UUID、收藏、创建时间与 manual=true 行保持；上游缺失的非手动行 present=false。失败不清空旧数据，不重试。OneLink 仍只读本地数据库，不调用其 `/minimax/v1/get_voice`。前端随后重读筛选列表。
+写入前再次检查卡片和策略。卡片已删除返回 404 `PROVIDER_NOT_CONFIGURED`，已停用返回 409 `PROVIDER_DISABLED`，缺少密钥返回 503 `PROVIDER_CREDENTIAL_UNAVAILABLE`。关闭总开关或撤销本卡所需的回环权限仍返回上述 403。当前 Base URL、认证方式或凭据版本与请求时不一致时返回 409 `PROVIDER_REVISION_CONFLICT`。仅改名不影响刷新。
+
+副作用：自定义卡调用模板 `/get_voice`，请求仅 `{voice_type:"all"}`。上游响应和写入检查均通过后，事务同步本卡音色。UUID、收藏、创建时间与 manual=true 行保持。上游缺失的非手动行 present=false。失败或过期的响应不改动本卡目录，不重试。OneLink 仍只读本地数据库，不调用其 `/minimax/v1/get_voice`。前端随后重读筛选列表。
 
 ## GET /api/v1/audio/voices
 

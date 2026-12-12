@@ -463,6 +463,32 @@ export function createAudioJobService(
         return { voiceRef: voice.voiceRef, name: voice.name };
       });
     },
+    /** Check distinct business bindings without admitting jobs or exposing a provider snapshot. */
+    findIncompatibleVoice(
+      actor: { userId: string },
+      modelRef: string,
+      voiceRefs: Iterable<string>,
+    ) {
+      return track(async () => {
+        const admission = await providers.snapshotAudio(actor, modelRef, 'tts');
+        for (const voiceRef of voiceRefs) {
+          try {
+            await providers.resolveAudioVoice(actor.userId, voiceRef, admission);
+          } catch (error) {
+            if (
+              !(error instanceof VoiceError) ||
+              error.status !== HTTP_STATUS.NOT_FOUND ||
+              error.code !== 'VOICE_NOT_FOUND'
+            )
+              throw error;
+            // The model-scoped lookup also hides foreign or deleted voices. Keep their 404.
+            await providers.voices.get(actor.userId, voiceRef);
+            return voiceRef;
+          }
+        }
+        return null;
+      });
+    },
     create(actor: { userId: string }, value: unknown, origin?: { source: 'workbench' }) {
       return track(async () => {
         const body = closed(value, [

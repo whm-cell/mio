@@ -58,7 +58,9 @@ OneLink 表使用 `mio_provider_` 前缀。`configs` 保存账号归属、凭据
 
 语音仅提供唯一的 `MiniMax Voice` 只读协议模板：`driver=minimax-tts`、`operation=audio.tts`，向卡片 Base URL 追加 `/t2a_v2`。模板使用通用 speed、volume、pitch 和 MP3/WAV/FLAC 能力，不按型号名称启用 OneLink 专属特效。有效且启用的 TTS 模型可进入语音目录并设置个人语音默认；旧占位声明可以改名、停用，但不因此获得运行或默认资格。[语音模板与手动音色](apis/providers.md#get-apiv1providerscustomvoice-templates)
 
-自定义音色存入插件音色表，不复用 OneLink 音色目录、克隆占位或资产 GC 表。列表与刷新可按所选 `modelRef` 隔离卡片；省略时聚合 OneLink 本地音色及当前策略允许、存在有效语音模型的卡片，统一按创建时间和 UUID 分页。显式刷新每张卡仅发送一次 `POST /get_voice`，保留 UUID、收藏及手动音色，只有缺失的非手动音色下架；上游失败保留旧数据。手动补充只保存上游音色 ID 和名称，本人手动音色可以删除。三种来源描述上游资源来源，不表示支持自定义通道克隆。
+自定义音色存入插件音色表，不复用 OneLink 音色目录、克隆占位或资产 GC 表。列表与刷新可按所选 `modelRef` 隔离卡片。省略时聚合 OneLink 本地音色及当前策略允许、存在有效语音模型的卡片，统一按创建时间和 UUID 分页。自定义 TTS 执行模型与音色向本人返回所属卡片的 `providerId`，供客户端核对归属。手动补充只保存上游音色 ID 和名称，本人手动音色可以删除。三种来源描述上游资源来源，不表示支持自定义通道克隆。
+
+显式刷新每张卡仅发送一次 `POST /get_voice`。请求期间不持有数据库锁。写入事务先锁定当前策略和本人卡片，复查总开关、回环权限、卡片启用状态和密钥。只有 Base URL、认证方式和凭据版本与请求快照一致时才同步，改名不影响同步。上游失败或写入检查失败均保留本卡现有目录。同步保留 UUID、收藏及手动音色，只有缺失的非手动音色下架。
 
 自定义配音冻结 endpoint、卡片密文和模型能力，实际提交前保留总开关与回环策略错误。上游十六进制音频或公网 HTTPS 结果沿既有私有 COS、检测、资产发布、作品和历史链处理，恢复只复用检查点，不重发生成。自定义克隆入口和对话克隆工具均拒绝 `409 MODEL_USAGE_UNSUPPORTED`；总开关关闭时先保留 `403 CUSTOM_PROVIDER_DISABLED`。OneLink TTS、克隆、本地刷新和引用资产链独立保留。[语音 API](apis/audio.md)
 

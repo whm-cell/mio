@@ -22,7 +22,7 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 
 成功：200 {items}。目录查询的 items 为 {modelRef,modelId,name,voice}，返回 OneLink 当前有效音色目录模型与有效的自定义 MiniMax TTS 模型。voice 包含适配来源、版本、验证状态和当前 generationAvailable。operation 查询的 items 为 {modelRef,modelId,name,parameters,verification}，只返回本人当前启用、已实现且已装配依赖的执行模型；tts 合并 OneLink 与自定义模型，clone 仅返回 OneLink。verification 表示实际验证状态，parameters 提供 speed、volume、pitch 的 min/max/default，formats/defaultFormat，textMaxCodePoints/textMaxBytes 和 sampleMaxBytes/sampleMinSeconds/sampleMaxSeconds。无有效模型返回空数组。TTS 能力还声明 `voiceModify`、`emotions` 与 `textMarkers`。当前已启用、已装配的 `speech-2.8-turbo` 路由支持本轮核对的效果和语气。音效限 MP3，`pitch`、`intensity`、`timbre` 为 -100 至 100 的整数，`soundEffects` 可选 `lofi_telephone`。整段情绪可选 `happy`，文字标记支持停顿和 `(laughs)`。其他路由的 `voiceModify` 为 null，情绪和语气词集合为空，停顿关闭。分段情绪关闭。
 
-`operation=tts` 的自定义模型项另含 `providerId`，值为模型所属的本人卡片 UUID。OneLink 模型项不返回该字段。
+`operation=tts` 的每项另含 `providerName`。OneLink 固定为 `OneLinkAI`，自定义模型使用所属卡片的显示名称。跨卡同名模型按 `modelRef` 区分。自定义模型项另含 `providerId`，值为模型所属的本人卡片 UUID。OneLink 模型项不返回该字段。
 
 只有 `operation=tts` 的响应还包含 `defaultModelRef: string | null`。它按[统一服务商默认顺序](../providers.md#自定义服务商)解析当前有效语音默认与聚合 TTS 列表。默认项有效且对应引用出现在 `items` 时返回该引用，其余情况为 null。缺少任务执行依赖时返回 `{items:[],defaultModelRef:null}`。
 

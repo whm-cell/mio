@@ -18,11 +18,120 @@ import { materialSchemaSQL } from '../../src/materials/schema.ts';
 import * as Mio from '../../src/plugin.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
 import { customProviderSchemaSQL } from '../../src/custom-providers/storage/schema.ts';
+import { writeCustomProviderPolicy } from '../../src/custom-providers/storage/policy.ts';
 import * as Providers from '../../src/providers/service.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
 import { authDatabase } from '../support/auth-database.ts';
 import { kernelRuntime, ScriptedModel } from '../support/kernel-runtime.ts';
 import { withLocalTestBroker } from '../support/local-broker-fixture.ts';
+
+async function checkCustomRuntime(
+  ctx: Awaited<ReturnType<typeof kernelRuntime>>,
+  pool: Pool,
+  origin: string,
+) {
+  const policy = (expectedRevision: number, allowLoopback: boolean) =>
+    writeCustomProviderPolicy(pool, {
+      expectedRevision,
+      enabled: true,
+      allowLoopback,
+      updatedBy: 'fixture',
+    });
+  await policy(0, true);
+  const request = async (path: string, body?: unknown) => {
+    const response = await fetch(origin + '/api/v1/' + path, {
+      headers: { origin, cookie: 'session=fixture', 'content-type': 'application/json' },
+      ...(body !== undefined && { method: 'POST', body: JSON.stringify(body) }),
+    });
+    expect(response.status, await response.clone().text()).toBe(body ? 201 : 200);
+    return response.json();
+  };
+  vi.stubEnv('MIO_COMPUTE_ENABLED', undefined);
+  const plugin = await ctx.plugin(Mio, { tokenEnv: 'MIO_API_TOKEN', allowedOrigins: [] });
+  try {
+    const card = await request('providers/custom', {
+      displayName: 'Local relay',
+      baseUrl: 'http://127.0.0.1:9/v1',
+      authMode: 'bearer',
+      defaultProtocol: 'openai-chat',
+      apiKey: 'fixture-key',
+    });
+    const models = 'providers/custom/' + card.id + '/models';
+    const { model: chat } = await request(models, {
+      usage: 'chat',
+      rawModelId: 'text',
+      isDefault: true,
+    });
+    const { model: video } = await request(models, {
+      usage: 'video',
+      rawModelId: 'movie',
+      operation: 'video.generate',
+      driver: 'vidu-videos',
+      submitPath: '/text2video',
+      isDefault: true,
+    });
+    const { model: voice } = await request(models, {
+      usage: 'voice',
+      rawModelId: 'speech',
+      operation: 'audio.tts',
+      driver: 'minimax-tts',
+      isDefault: true,
+    });
+    for (const [revision, allowed] of [
+      [1, false],
+      [2, true],
+    ] as const) {
+      await policy(revision, allowed);
+      const catalog = await request('providers/models?category=chat');
+      expect(catalog.items).toMatchObject(allowed ? [{ modelRef: chat.modelRef }] : []);
+      expect(catalog.defaults).toContainEqual(
+        expect.objectContaining({
+          usage: 'chat',
+          effective: allowed,
+          modelRef: allowed ? chat.modelRef : null,
+        }),
+      );
+    }
+    const check = async (enabled: boolean) => {
+      const catalog = await request('providers/models?category=video');
+      if (enabled)
+        expect(catalog.items).toContainEqual(
+          expect.objectContaining({
+            modelRef: video.modelRef,
+            video: expect.objectContaining({ runnable: true }),
+          }),
+        );
+      else expect(catalog.items).toEqual([]);
+      expect(catalog.defaults).toContainEqual(
+        expect.objectContaining({
+          usage: 'video',
+          effective: enabled,
+          modelRef: enabled ? video.modelRef : null,
+        }),
+      );
+      const capabilities = await request(
+        'generations/videos/capabilities?modelRef=' + encodeURIComponent(video.modelRef),
+      );
+      expect(capabilities).toMatchObject({
+        available: enabled,
+        unavailableReason: enabled ? null : 'ADAPTER_PENDING',
+      });
+      if (!enabled) expect(capabilities.modes).toEqual([]);
+      const manual = await request('providers/custom/voices', {
+        modelRef: voice.modelRef,
+        upstreamId: 'voice',
+        name: 'Voice',
+      });
+      expect(manual).toMatchObject({ available: true, generationAvailable: enabled });
+      expect(await request('audio/voices/' + manual.voiceRef)).toEqual(manual);
+    };
+    await check(false);
+    return check;
+  } finally {
+    await plugin.dispose();
+    vi.stubEnv('MIO_COMPUTE_ENABLED', 'true');
+  }
+}
 
 it('mounts generation paths, gates material capabilities and enforces the drama portrait type through the plugin', async () => {
   await withLocalTestBroker(async (broker) => {
@@ -130,10 +239,12 @@ it('mounts generation paths, gates material capabilities and enforces the drama 
       }))
         vi.stubEnv(key, value);
 
+      const checkCustom = await checkCustomRuntime(ctx, pool, origin);
       const modes = async (materials: boolean) => {
         vi.stubEnv('MIO_MATERIALS_ENABLED', materials ? 'true' : undefined);
         const plugin = await ctx.plugin(Mio, { tokenEnv: 'MIO_API_TOKEN', allowedOrigins: [] });
         try {
+          if (!materials) await checkCustom(true);
           const response = await fetch(
             `${origin}/api/v1/compute/video-capabilities/${encodeURIComponent(modelRef)}`,
             {

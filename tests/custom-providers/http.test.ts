@@ -39,6 +39,7 @@ async function fixture(fetchPublic?: typeof fetch) {
     },
     [origin],
     {
+      audioGenerationEnabled: true,
       providers: async (actor) => ({
         owner: actor.userId,
         providers: await store.listProviders(actor.userId),

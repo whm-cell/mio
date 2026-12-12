@@ -789,7 +789,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           custom,
           auth.identity,
           authConfig.origins,
-          acquired,
+          { ...acquired, audioGenerationEnabled: Boolean(ownedAudio) },
         );
         for (const path of ['/api/v1/providers', '/api/v1/providers/models'])
           ctx.effect(() => ctx.webServer.register({ kind: 'exact', path, handler: customHandler }));

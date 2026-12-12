@@ -14,7 +14,10 @@ import type { VideoGenerationStore } from './store.ts';
 import { GenerationError } from '../errors.ts';
 import { isVideoModelRef, videoRequestHash } from './contracts.ts';
 import { defaultVideoGenerateAudio } from './driver-capabilities.ts';
-import { videoBusinessCapabilities } from '../../providers/onelink/video-route.ts';
+import {
+  videoBusinessCapabilities,
+  videoBusinessParameters,
+} from '../../providers/onelink/video-route.ts';
 import {
   businessVideoReservations,
   decodeBusinessVideo,
@@ -357,14 +360,10 @@ export function createVideoGenerationService(
         'MATERIAL_VERIFICATION_UNAVAILABLE',
       );
     const frozenMaterials = videoMaterialSlots(references);
-    requireVideoParameters(
-      business
-        ? { ...request.parameters, prompt: business.input.providerPrompt }
-        : request.parameters,
-      snapshot.route,
-      snapshot.modelId,
-      frozenMaterials,
-    );
+    const submission = business
+      ? videoBusinessParameters(snapshot.route, request.parameters, business.input.providerPrompt)
+      : request.parameters;
+    requireVideoParameters(submission, snapshot.route, snapshot.modelId, frozenMaterials);
 
     const effective = { ...request.parameters };
     if (effective.watermark === undefined && snapshot.route.paramSpec.parameters?.watermark)
@@ -382,7 +381,7 @@ export function createVideoGenerationService(
       ...(workbench === undefined ? {} : { source: workbench.source }),
     };
     if (business) {
-      command.providerPrompt = business.input.providerPrompt;
+      command.providerPrompt = submission.prompt;
       command.history = business.input.history;
     }
     if (frozenMaterials.length) command.certifiedImages = frozenMaterials;
@@ -540,7 +539,7 @@ export function createVideoGenerationService(
         const byId = new Map(observed.map((material) => [material.materialId, material]));
         for (const { request, providerPrompt, certified } of inputs) {
           requireVideoParameters(
-            { ...request.parameters, prompt: providerPrompt },
+            videoBusinessParameters(snapshot.route, request.parameters, providerPrompt),
             snapshot.route,
             snapshot.modelId,
             videoMaterialSlots(matchVideoMaterialSlots(certified, byId)),

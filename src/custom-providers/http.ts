@@ -54,6 +54,7 @@ type Route =
   | { kind: 'model'; id: string; modelKey: string };
 
 interface CustomProviderHttpOptions {
+  audioGenerationEnabled: boolean;
   providers(actor: ProviderPrincipal): Promise<unknown>;
   models(actor: ProviderPrincipal, category?: Category): Promise<unknown>;
   suggestionTargets(actor: ProviderPrincipal): Promise<readonly string[]>;
@@ -124,7 +125,7 @@ async function dispatch(
       return customVoiceView(
         await store.voices.owned(owner, id, account.providerConfigId),
         true,
-        true,
+        options.audioGenerationEnabled,
       );
     }
     case 'cards':

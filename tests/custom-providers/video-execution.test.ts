@@ -32,6 +32,7 @@ import { providerSchemaSQL } from '../../src/providers/schema.ts';
 import { createProviderService } from '../../src/providers/service.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
 import { authDatabase } from '../support/auth-database.ts';
+import { document, node, serveCanvas } from '../canvas/fixture.ts';
 import { listenLoopback } from '../support/http-server.ts';
 import { writeVideoProbeFixture } from '../support/video-probe-fixtures.ts';
 import { imageSupplier } from './image-supplier.ts';
@@ -96,7 +97,8 @@ async function fixture() {
   const objects = {
     uploadUrl: vi.fn(),
     downloadUrl: vi.fn(),
-    materialUrl: vi.fn(),
+    materialUrl: vi.fn<NonNullable<AssetObjectStore['materialUrl']>>(),
+    readPrefix: vi.fn<NonNullable<AssetObjectStore['readPrefix']>>(),
     delete: vi.fn(async (key: string) => {
       objectsData.delete(key);
     }),
@@ -223,6 +225,7 @@ async function fixture() {
       { timeout: 10000, interval: 50 },
     );
   return {
+    databaseURL: db.url,
     bytes,
     pool,
     actor,
@@ -357,6 +360,93 @@ it.each(customVideoTemplates)(
   },
   30000,
 );
+
+it('sends each missing Vidu subject marker once in the private canvas prompt and preserves the authored history', async () => {
+  const f = await fixture();
+  const template = customVideoTemplates[3]!;
+  const wire = await supplier(template);
+  const { model } = await f.add(template, wire.baseUrl + '/ent/v2', 'token');
+  const { capabilitiesVersion } = await f.service.capabilities(f.actor, model.modelRef);
+  vi.stubGlobal('fetch', (url: string, init: RequestInit) =>
+    url.startsWith('http://127.0.0.1:') ? clientFetch(url, init) : f.unexpected(url, init),
+  );
+  const api = await serveCanvas(
+    f.databaseURL,
+    f.actor,
+    randomUUID(),
+    false,
+    undefined,
+    undefined,
+    f.objects,
+    undefined,
+    {
+      ports: { video: f.service },
+    },
+  );
+  const { firstCanvasId } = await api.project();
+  const path = 'canvases/' + firstCanvasId;
+  const saved = await api.request(path, 'PATCH', {
+    requestId: randomUUID(),
+    baseRevision: 0,
+    document: document([node('movie', 'video')]),
+  });
+  expect(saved.status).toBe(200);
+  const subjects = [];
+  const png = Buffer.from('89504e470d0a1a0a', 'hex');
+  f.objects.readPrefix.mockResolvedValue(png);
+  f.objects.materialUrl.mockImplementation((key) => 'https://cos.invalid/' + key);
+  for (const name of ['白鸽', '小船']) {
+    const assetId = randomUUID();
+    await f.pool.query(
+      `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at,source_etag)
+       VALUES ($1,$2,'source.png','image/png',$3,$4,$4,'ready',now()+interval '1 hour','image-etag')`,
+      [assetId, f.actor.userId, png.length, 'mio/raw/' + assetId + '/source.png'],
+    );
+    subjects.push({ name, images: [{ assetId }] });
+  }
+  const prompt = '  [@白鸽] 掠过小船  ';
+  const providerPrompt = '[@白鸽] 掠过小船\n[@小船]';
+  const body = {
+    requestId: randomUUID(),
+    nodeId: 'movie',
+    operation: 'video.generate',
+    baseRevision: 1,
+    expectedOutputVersion: 0,
+    modelRef: model.modelRef,
+    expectedCapabilitiesVersion: capabilitiesVersion,
+    parameters: { mode: 'reference_subjects', subjects, prompt },
+  };
+  const response = await api.request(path + '/executions', 'POST', body);
+  expect(response.status, await response.clone().text()).toBe(202);
+  const receipt = await response.json();
+  expect(receipt.displayPrompt).toBe(prompt);
+  const job = await f.next();
+  expect(job.command.request.parameters.prompt).toBe(prompt);
+  expect(job.command.providerPrompt).toBe(providerPrompt);
+  await f.run(job);
+  await f.policy(true, false);
+  await f.run(await f.next());
+  expect(wire.requests.map(({ method }) => method)).toEqual(['POST', 'GET']);
+  expect(wire.requests[0]!.path).toBe('/ent/v2/reference2video');
+  expect(JSON.parse(wire.requests[0]!.body.toString())).toMatchObject({
+    prompt: providerPrompt,
+    subjects: subjects.map(({ name, images }) => ({
+      name,
+      images: images.map(({ assetId }) => 'https://cos.invalid/mio/raw/' + assetId + '/source.png'),
+    })),
+  });
+  const view = await f.service.get(f.actor, job.id);
+  expect(view).toMatchObject({ state: 'completed', effectiveParameters: { prompt } });
+  const history = (
+    await f.pool.query(
+      'SELECT display_prompt,source_snapshot FROM mio_asset_history WHERE context_id=$1',
+      [firstCanvasId],
+    )
+  ).rows;
+  expect(history).toMatchObject([{ display_prompt: prompt }]);
+  expect(JSON.stringify([receipt, view, history])).not.toContain('[@小船]');
+  expect(f.unexpected).not.toHaveBeenCalled();
+}, 30_000);
 
 it.each(['baseUrl', 'authMode'] as const)(
   'refuses a moved card at query (%s) and resumes the original task only after the endpoint matches',

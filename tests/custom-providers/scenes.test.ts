@@ -211,7 +211,10 @@ async function unavailable(
 }
 
 async function sceneCatalog(f: Fixture) {
-  const handler = createCustomProviderHandler(f.custom, async () => f.actor, [], f.bridge);
+  const handler = createCustomProviderHandler(f.custom, async () => f.actor, [], {
+    ...f.bridge,
+    audioGenerationEnabled: false,
+  });
   const server = createServer((request, response) => void handler(request, response));
   const { port } = await listenLoopback(server);
   try {

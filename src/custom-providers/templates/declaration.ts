@@ -135,7 +135,7 @@ export function declareCustomModel(
     )) {
       throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_USAGE_UNSUPPORTED');
     }
-    if (ordinaryImage || ordinaryVideo || ordinaryVoice)
+    if (isChat || ordinaryImage || ordinaryVideo || ordinaryVoice)
       requireCustomProviderTarget(provider.baseUrl, allowLoopback);
   }
   const media = image ?? voice ?? (selectsVideoTemplate ? video : undefined);

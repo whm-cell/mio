@@ -1,11 +1,10 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { validateImageRouteConfig } from '../../generations/image/contracts.ts';
 import type { ImageRouteConfig } from '../../generations/image/contracts.ts';
-import { parseCustomProviderBaseUrl } from '../../integrations/outbound/http.ts';
 import { ProviderError } from '../../providers/contracts.ts';
 import type { ImageAdmissionSnapshot } from '../../providers/contracts.ts';
 import { CUSTOM_MODEL_PREFIX, isValidModelRef } from '../../providers/model-ref.ts';
-import type { CustomProviderModel, CustomProviderView } from '../storage/contracts.ts';
+import type { CustomProviderModel } from '../storage/contracts.ts';
 import type { CustomProviderStore } from '../storage/index.ts';
 
 function resolveCustomImageRoute(model: CustomProviderModel): ImageRouteConfig | undefined {
@@ -38,14 +37,9 @@ function resolveCustomImageRoute(model: CustomProviderModel): ImageRouteConfig |
 }
 
 export function catalogCustomImageRoutes(
-  provider: CustomProviderView,
   models: readonly CustomProviderModel[],
-  allowLoopback: boolean | undefined,
 ): ReadonlyMap<string, ImageRouteConfig> | undefined {
-  if (allowLoopback === undefined || !provider.enabled || !provider.hasKey) return;
   if (!models.some((model) => model.usage === 'image' && model.enabled)) return;
-  const target = parseCustomProviderBaseUrl(provider.baseUrl);
-  if (target.kind === 'invalid' || (target.kind === 'loopback' && !allowLoopback)) return;
   const routes = new Map<string, ImageRouteConfig>();
   for (const model of models) {
     const route = model.enabled ? resolveCustomImageRoute(model) : undefined;

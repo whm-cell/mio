@@ -189,7 +189,10 @@ async function fixture(legacy = false, bytes = Buffer.from('controlled custom au
   const identity = async (headers: Headers) =>
     headers.get('cookie') === 'owner' ? actor : foreign;
   const audio = createAudioHandler(bridge, identity, [origin], jobs);
-  const customHttp = createCustomProviderHandler(custom, identity, [origin], bridge);
+  const customHttp = createCustomProviderHandler(custom, identity, [origin], {
+    ...bridge,
+    audioGenerationEnabled: true,
+  });
   const api = createServer(
     (request, response) =>
       void (request.url?.startsWith('/api/v1/providers') ? customHttp : audio)(request, response),
@@ -493,7 +496,9 @@ it('uses actual audio HTTP modelRef/list/refresh/favorite/delete boundaries and 
   const models = '/api/v1/audio/models?operation=tts';
   const catalog = await (await f.request(models)).json();
   expect(catalog).toMatchObject({
-    items: [{ providerId: f.card.id, modelRef: f.model.modelRef }],
+    items: [
+      { providerId: f.card.id, providerName: f.card.displayName, modelRef: f.model.modelRef },
+    ],
     defaultModelRef: f.model.modelRef,
   });
   expect(await (await f.request(models, 'GET', undefined, false)).json()).toEqual({
@@ -567,6 +572,54 @@ it('uses actual audio HTTP modelRef/list/refresh/favorite/delete boundaries and 
   ).toBe(0);
   expect((await f.request('/api/v1/audio/voices/' + f.voiceRef, 'DELETE')).status).toBe(204);
   expect((await f.request('/api/v1/audio/voices/' + f.voiceRef)).status).toBe(404);
+});
+
+it('distinguishes identical TTS model names by card and keeps the OneLink name when custom use is disabled', async () => {
+  const f = await fixture(true);
+  await f.store.importRoutes([makeAudioRouteFixture('legacy-audio')]);
+  await f.onelink.save(f.actor, 0, 'legacy-audio-secret');
+  await f.onelink.discover(f.actor);
+  const [legacy] = await f.onelink.listAudioModels(f.actor, 'tts');
+  const card = await f.custom.createProvider(f.actor.userId, {
+    displayName: 'Second relay',
+    baseUrl: f.supplierOrigin + '/second',
+    authMode: 'bearer',
+    defaultProtocol: 'openai-chat',
+    apiKey: 'second-fixture-key',
+  });
+  const { model } = await f.custom.createModel(f.actor.userId, card.id, {
+    usage: 'voice',
+    rawModelId: f.model.rawModelId,
+    operation: 'audio.tts',
+    driver: 'minimax-tts',
+  });
+  const catalog = async () => (await f.request('/api/v1/audio/models?operation=tts')).json();
+  const local = { modelRef: legacy!.modelRef, providerName: 'OneLinkAI' };
+  const combined = await catalog();
+  expect(combined).toMatchObject({
+    defaultModelRef: f.model.modelRef,
+    items: [
+      local,
+      {
+        modelRef: f.model.modelRef,
+        name: f.model.displayName,
+        providerName: f.card.displayName,
+        providerId: f.card.id,
+      },
+      {
+        modelRef: model.modelRef,
+        name: f.model.displayName,
+        providerName: card.displayName,
+        providerId: card.id,
+      },
+    ],
+  });
+  expect(combined.items[0]).not.toHaveProperty('providerId');
+  expect(JSON.stringify(combined)).not.toMatch(/apiKey|baseUrl|authMode|secret|fixture-key/);
+  await f.setPolicy(false);
+  expect(await catalog()).toMatchObject({ items: [local] });
+  expect(f.generations).toHaveLength(0);
+  expect(f.voiceReads).toHaveLength(0);
 });
 
 it('shares owner capacity across OneLink/custom and serializes simultaneous identical custom intake', async () => {

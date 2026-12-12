@@ -355,10 +355,11 @@ it('hot-gates saved and frozen loopback endpoints while keeping public and OneLi
   await f.setEnabled(true, true);
   const loopback = await f.card('Local', 0, 'http://localhost:8000/v1/');
   const publicCard = await f.card('Public HTTP', 1, 'http://custom.example/v1/');
-  const localModel = await f.chat(loopback.id, 'local-text');
-  const publicModel = await f.chat(publicCard.id, 'public-text');
+  const publicModel = await f.chat(publicCard.id, 'public-text', true);
+  const localModel = await f.chat(loopback.id, 'local-text', true);
   const localRoute = await bridge.selectChat(actor, localModel.modelRef);
   const publicRoute = await bridge.selectChat(actor, publicModel.modelRef);
+  expect(await bridge.selectChat(actor)).toEqual(localRoute);
   const localSnapshot = await bridge.resolveChat(actor, localRoute);
   const publicSnapshot = await bridge.resolveChat(actor, publicRoute);
   expect(localSnapshot.endpoint).toMatchObject({
@@ -382,6 +383,15 @@ it('hot-gates saved and frozen loopback endpoints while keeping public and OneLi
   await f.setEnabled(true, false);
   const open = vi.spyOn(custom, 'openAccountSnapshot');
   const blocked = { status: 403, code: 'CUSTOM_PROVIDER_LOOPBACK_DISABLED' };
+  expect(await bridge.selectChat(actor)).toEqual(publicRoute);
+  await expect(bridge.selectChat(actor, localModel.modelRef)).rejects.toMatchObject(blocked);
+  await expect(bridge.assertChatRouteAvailable(actor, localRoute)).rejects.toMatchObject(blocked);
+  await expect(
+    custom.patchModel(actor.userId, loopback.id, localModel.modelKey, { isDefault: true }),
+  ).rejects.toMatchObject(blocked);
+  await f.setEnabled(true, true);
+  expect(await bridge.selectChat(actor)).toEqual(localRoute);
+  await f.setEnabled(true, false);
   await expect(bridge.resolveChat(actor, localRoute)).rejects.toMatchObject(blocked);
   await expect(bridge.snapshotAccount(actor.userId, loopback.id)).rejects.toMatchObject(blocked);
   await expect(bridge.assertNewDispatch(localSnapshot)).rejects.toMatchObject(blocked);

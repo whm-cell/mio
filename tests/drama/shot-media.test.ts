@@ -25,6 +25,9 @@ import {
 } from '../providers/fixtures/onelink-routes-fixture.ts';
 import { makeAudioRouteFixture } from '../providers/fixtures/onelink-audio-route.ts';
 import { dramaFixture } from './fixture.ts';
+import { migrateCanvasSchema } from '../../src/canvas/schema.ts';
+import { document, node } from '../canvas/fixture.ts';
+import { writeCustomProviderPolicy } from '../../src/custom-providers/storage/policy.ts';
 
 let f: Awaited<ReturnType<typeof dramaFixture>>;
 const round = ShotMediaRunner.prototype.round;
@@ -269,10 +272,13 @@ it('uses frozen subject, preceding tail and ordered draft images in a batch, and
   expect(providerBody.prompt).toContain('PRIVATE_FROZEN_STYLE');
   expect(providerBody.prompt).toContain('阿青 走进房间');
   expect(providerBody.prompt).not.toContain('负向规避：');
-  expect(providerBody.image).toHaveLength(3);
+  expect(providerBody.image).toEqual(
+    Array(3).fill('data:image/png;base64,' + png.toString('base64')),
+  );
   const frozenJob = (
     await f.pool.query('SELECT command FROM mio_image_jobs WHERE owner_id=$1', [owner])
   ).rows[0]!.command;
+  expect(frozenJob.input.operation).toBe('generate');
   expect(frozenJob.input.images.map((item: { assetId: string }) => item.assetId)).toEqual([
     role,
     tail,
@@ -1043,3 +1049,173 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
     await jobs.close();
   }
 });
+
+it('submits one custom OpenAI model with references from workbench, canvas, subject and shot', async () => {
+  await migrateCanvasSchema(f.database.url);
+  await f.reload();
+  const actor = f.owner;
+  const owner = actor.userId;
+  const call = async (path: string, body: object, status = 202, method = 'POST') => {
+    const response = await f.api('/api/v1/' + path, body, actor.cookie, method);
+    expect(response.status, await response.clone().text()).toBe(status);
+    return response.json();
+  };
+  await writeCustomProviderPolicy(f.pool, {
+    enabled: true,
+    expectedRevision: 0,
+    updatedBy: 'shot-media-test',
+  });
+  const baseUrl = 'https://relay.example.com/v1';
+  const card = await call(
+    'providers/custom',
+    {
+      displayName: 'Image relay',
+      baseUrl,
+      authMode: 'bearer',
+      apiKey: 'fixture-image-key',
+      defaultProtocol: 'openai-chat',
+    },
+    201,
+  );
+  const rawModelId = 'reference-model';
+  const { model } = await call(
+    `providers/custom/${card.id}/models`,
+    { rawModelId, usage: 'image', driver: 'openai-images', operation: 'image.generate' },
+    201,
+  );
+  const { modelRef } = model;
+  const reference = await sharp({
+    create: { width: 4, height: 3, channels: 3, background: '#ff4050' },
+  })
+    .png()
+    .toBuffer();
+  const assetId = await f.uploadOriginal('reference.png', 'image/png', reference, actor);
+  const parameters = { size: '1K', aspect_ratio: '3:2' };
+  const workbench = {
+    requestId: randomUUID(),
+    modelRef,
+    parameters: { ...parameters, prompt: '工作台', imageAssetIds: [assetId] },
+  };
+  const { firstCanvasId } = await call(
+    'canvas-projects',
+    { requestId: randomUUID(), name: '图' },
+    201,
+  );
+  const canvas = 'canvases/' + firstCanvasId;
+  await call(
+    canvas,
+    {
+      requestId: randomUUID(),
+      baseRevision: 0,
+      document: document([node('draw', 'image', { references: [{ assetId }] })]),
+    },
+    200,
+    'PATCH',
+  );
+  const draw = {
+    requestId: randomUUID(),
+    modelRef,
+    nodeId: 'draw',
+    operation: 'image.generate',
+    baseRevision: 1,
+    expectedOutputVersion: 0,
+    parameters: { prompt: '画布', size: parameters.size, aspectRatio: parameters.aspect_ratio },
+  };
+  const p = await project(owner);
+  const subject = await character(owner, p.id);
+  const subjectPath = 'drama-subjects/' + subject.id;
+  const { revision } = await call(
+    subjectPath + '/references',
+    { baseRevision: subject.revision, assetIds: [assetId] },
+    200,
+    'PUT',
+  );
+  const portrait = { requestId: randomUUID(), baseRevision: revision, modelRef, parameters };
+  const board = await storyboard(owner, p.id, [
+    fields(1, {
+      imagePrompt: '镜头',
+      creationForm: { ...emptyCreationForm, firstFrameAssetId: assetId },
+    }),
+  ]);
+  const shot = board.shots[0]!;
+  const frame = { requestId: randomUUID(), baseRevision: shot.revision, modelRef, parameters };
+  const shotPath = `drama-shots/${shot.id}/image-generations`;
+  const before = f.imageTransport.mock.calls.length;
+  const job = await call('compute/images', workbench);
+  const execution = await call(canvas + '/executions', draw);
+  const subjectTask = await call(subjectPath + '/generations', portrait);
+  const shotTask = await call(shotPath, frame);
+  const runner = new ShotMediaRunner(board.media, () => f.images);
+  await vi.waitFor(
+    async () => {
+      await round.call(runner);
+      expect(await task(shotTask.id)).toMatchObject({ state: 'succeeded' });
+      expect(await task(subjectTask.id)).toMatchObject({ state: 'succeeded' });
+      expect(await f.images.getImage(actor, job.jobId)).toMatchObject({ status: 'completed' });
+      const result = await f.api(
+        `/api/v1/${canvas}/executions/${execution.executionId}`,
+        undefined,
+        actor.cookie,
+      );
+      expect(await result.json()).toMatchObject({
+        status: 'succeeded',
+        operation: 'image.generate',
+      });
+    },
+    { timeout: 8000 },
+  );
+
+  expect((await call('compute/images', workbench)).jobId).toBe(job.jobId);
+  expect(await call(canvas + '/executions', draw)).toEqual(execution);
+  expect(await call(subjectPath + '/generations', portrait)).toEqual(subjectTask);
+  expect(await call(shotPath, frame)).toEqual(shotTask);
+  const calls = f.imageTransport.mock.calls.slice(before);
+  expect(calls).toHaveLength(4);
+  for (const [url, options] of calls) {
+    expect(String(url)).toBe(baseUrl + '/images/edits');
+    expect(options?.method).toBe('POST');
+    const form = options?.body as FormData;
+    expect(form).toBeInstanceOf(FormData);
+    expect(form.get('model')).toBe(rawModelId);
+    expect(form.get('size')).toBe('1248x832');
+    expect(form.has('mask')).toBe(false);
+    expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(reference);
+  }
+  const { rows } = await f.pool.query(
+    `SELECT j.id,j.request_id,j.command,j.admitted,h.context_type,h.display_prompt FROM mio_image_jobs j
+     JOIN mio_asset_history h ON h.business_task_id=j.id::text
+     WHERE j.owner_id=$1 AND j.admitted->>'providerConfigId'=$2 ORDER BY h.context_type`,
+    [owner, card.id],
+  );
+  expect(rows.map(({ context_type, display_prompt }) => [context_type, display_prompt])).toEqual([
+    ['canvas', '画布'],
+    ['drama_shot', '镜头'],
+    ['drama_subject', '蓝衣'],
+    ['workbench', null],
+  ]);
+  for (const { id, request_id, command, admitted, context_type } of rows) {
+    expect(command.input).toMatchObject({ operation: 'edit', images: [{ assetId }] });
+    expect(admitted).toMatchObject({
+      operation: 'image.edit',
+      providerKind: 'custom',
+      providerConfigId: card.id,
+      modelRef,
+    });
+    if (context_type === 'workbench') continue;
+    const replay = await f.images.createBusinessImage(
+      actor,
+      request_id,
+      modelRef,
+      {
+        ...parameters,
+        operation: 'generate',
+        prompt: command.input.prompt,
+        imageAssetIds: [assetId],
+      },
+      command.history,
+      context_type === 'canvas' ? { signal: new AbortController().signal } : undefined,
+    );
+    expect(replay).toMatchObject({ jobId: id, status: 'completed' });
+  }
+  expect(f.imageTransport.mock.calls).toHaveLength(before + 4);
+}, 20000);

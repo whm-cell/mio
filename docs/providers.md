@@ -48,7 +48,7 @@ OneLink 表使用 `mio_provider_` 前缀。`configs` 保存账号归属、凭据
 
 对话路由由卡内模型声明选择 Chat Completions、Messages 或 Responses。通用对话、视觉对话、漫剧和画布文本沿同一模型引用选取通道。漫剧冻结该卡的密文和协议快照。新建对话模型时，默认上下文窗口为 128000 tokens，最大输出为 8192 tokens。
 
-图片模型从五个服务端模板选取。OpenAI 支持生成、编辑和 PNG 蒙版，火山方舟支持参考图生成，Vidu 和 Kling 生成模板提供异步提交和查询。Kling 另有专用原生扩图模板。创建和修改图片声明以 `driver` 和 `operation` 选模板，路径、能力、参数默认值和输出规格由模板决定。图片请求支持卡片的 `bearer`、`x-api-key` 和 `token`。卡片及凭据可用、模型启用且满足策略时，生成模板可进入聚合目录和普通图片选模，也可用作个人图片默认。纯扩图模型只参加扩图场景选模。[图片模板接口](apis/providers.md#get-apiv1providerscustomimage-templates)
+图片模型从五个服务端模板选取。OpenAI 支持生成、编辑和 PNG 蒙版。工作台、画布、漫剧主体和镜头的[普通生图](apis/compute.md#post-apiv1computeimages)使用 OpenAI 模板时，无参考图走 `/images/generations`，有参考图走 `/images/edits`。火山方舟、Vidu 和 Kling 生成模板通过各自的生成端点接收参考图，Vidu 和 Kling 支持异步提交和查询。Kling 另有专用原生扩图模板。创建和修改图片声明以 `driver` 和 `operation` 选模板，路径、能力、参数默认值和输出规格由模板决定。图片请求支持卡片的 `bearer`、`x-api-key` 和 `token`。卡片及凭据可用、模型启用且满足策略时，生成模板可进入聚合目录和普通图片选模，也可用作个人图片默认。纯扩图模型只参加扩图场景选模。[图片模板接口](apis/providers.md#get-apiv1providerscustomimage-templates)
 
 视频模型从五个服务端模板选择：火山方舟、Kling 标准、Kling Omni、Vidu 和 Veo。新建视频模型明确传入 `driver`、`operation=video.generate` 和模板 `submitPath`，以完整三元组精确匹配；修改普通属性保留模板，修改选择键重新匹配。路径、查询、参数和输出规格由服务器模板决定，旧占位声明保持不可运行。Kling 标准与 Omni 由模板路径区分，不按 OneLink 模型名猜测。卡片 Base URL 包含版本前缀，Veo 不重复拼接 `/v1beta`；认证沿卡片 `bearer`、`token` 或 `x-api-key`，Vidu 可用 `Token`。[视频模板接口](apis/providers.md#get-apiv1providerscustomvideo-templates)
 

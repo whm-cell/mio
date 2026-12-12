@@ -18,7 +18,7 @@ import {
 import type { AssetObjectStore } from '../../assets/contracts.ts';
 import type { AssetStore } from '../../assets/store.ts';
 import { downloadAudio, submitAudio } from '../../integrations/onelink/audio.ts';
-import { AudioError } from '../contracts.ts';
+import { AudioError, AUDIO_SUBMIT_RESPONSE_BYTES } from '../contracts.ts';
 import type { AudioAdmission } from '../contracts.ts';
 import { readCloneSample } from './sample.ts';
 import { publishVoiceReference, voiceReferenceAssetId } from './video-reference.ts';
@@ -256,7 +256,11 @@ export function createAudioExecution(
         job = { ...job, status: 'submitted' };
         const outbound =
           endpoint &&
-          createCustomProviderFetch({ allowLoopback: endpoint.allowLoopback, timeoutMs: 180_000 });
+          createCustomProviderFetch({
+            allowLoopback: endpoint.allowLoopback,
+            timeoutMs: 180_000,
+            ...(job.kind === 'tts' ? { maxResponseBytes: AUDIO_SUBMIT_RESPONSE_BYTES } : {}),
+          });
         const result = await submit(
           job.admission,
           apiKey,

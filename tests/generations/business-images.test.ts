@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { generationFixture } from './fixture.ts';
+import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
+import { sha256Utf8 } from '@mio/foundation/hash';
+import { canonicalImageValue } from '../../src/generations/image/contracts.ts';
 import { createGenerationAdmission } from '../../src/generations/image/admission.ts';
 import type { ImageBusinessHistory } from '../../src/generations/image/execution.ts';
 
@@ -115,3 +118,213 @@ it('keeps trusted business prompts private, hashes metadata into replay, and pre
     await f.close();
   }
 });
+
+it.each([
+  ['image-vidu-q2', 'drama_subject'],
+  ['image-kling-v3', 'drama_shot'],
+  ['image-vidu-q2', 'canvas'],
+] as const)(
+  'keeps native reference generation and the original %s hash for %s',
+  async (model, contextType) => {
+    const f = await generationFixture(model);
+    try {
+      const kling = model === 'image-kling-v3';
+      const task = { task_id: 'reference-job' };
+      const outputs = [{ url: 'https://cdn.example/result.png' }];
+      f.transport
+        .mockResolvedValueOnce(Response.json(kling ? { code: 0, data: task } : task))
+        .mockResolvedValueOnce(
+          Response.json(
+            kling
+              ? {
+                  code: 0,
+                  data: { ...task, task_status: 'success', task_result: { images: outputs } },
+                }
+              : { ...task, state: 'success', creations: outputs },
+          ),
+        );
+      const service = await f.start({
+        transport: f.transport,
+        download: async (_url, _signal, consume) => consume(new Response(f.bytes)),
+      });
+      const source = await f.addImageSource();
+      const requestId = randomUUID();
+      const intent = {
+        prompt: 'private reference prompt',
+        operation: 'generate' as const,
+        imageAssetIds: [source.assetId],
+        n: 1,
+      };
+      const history = {
+        displayPrompt: '参考图生图',
+        context: { projectId: randomUUID(), contextType, contextId: randomUUID() },
+        sourceLabel: '生图',
+        sourceSnapshot: { name: '角色' },
+      };
+      const execution =
+        contextType === 'canvas' ? { signal: new AbortController().signal } : undefined;
+      const job = await service.createBusinessImage(
+        f.actor,
+        requestId,
+        f.asyncModelRef,
+        intent,
+        history,
+        execution,
+      );
+      await vi.waitFor(
+        async () => expect((await service.getImage(f.actor, job.jobId)).status).toBe('completed'),
+        { timeout: 7000 },
+      );
+      const [url, options] = f.transport.mock.calls[0]!;
+      expect(new URL(String(url)).pathname).toBe(
+        kling ? '/kling/v1/images/generations' : '/vidu/ent/v2/reference2image',
+      );
+      const bytes = f.bytes.toString('base64');
+      expect(JSON.parse(String(options?.body))).toEqual(
+        kling
+          ? { model_name: model, prompt: intent.prompt, n: 1, image: bytes }
+          : { model, prompt: intent.prompt, images: 'data:image/png;base64,' + bytes },
+      );
+      // Canvas historically hashes tool defaults. Drama hashes the original intent.
+      const parameters = execution ? { ...intent, async: true } : intent;
+      const { rows } = await f.pool.query(
+        'SELECT input_hash,command,admitted FROM mio_image_jobs WHERE id=$1',
+        [job.jobId],
+      );
+      expect(rows[0].input_hash).toBe(
+        sha256Utf8(
+          JSON.stringify([
+            f.asyncModelRef,
+            canonicalImageValue(parameters),
+            canonicalImageValue(history),
+          ]),
+        ),
+      );
+      expect(rows[0].command.input).toEqual({
+        model,
+        operation: 'generate',
+        async: true,
+        prompt: intent.prompt,
+        images: [source],
+        ...(kling ? { n: 1 } : {}),
+      });
+      expect(rows[0].admitted.operation).toBe('image.generate');
+
+      const replay = createGenerationAdmission(f.store, f.objects.head, () => undefined);
+      await expect(
+        replay(f.actor, requestId, f.asyncModelRef, intent, execution, history),
+      ).resolves.toMatchObject({ jobId: job.jobId, status: 'completed' });
+      await expect(
+        replay(
+          f.actor,
+          requestId,
+          f.asyncModelRef,
+          { ...intent, operation: 'edit' },
+          execution,
+          history,
+        ),
+      ).rejects.toMatchObject({ code: 'REQUEST_CONFLICT' });
+      expect(f.transport.mock.calls.map(([, options]) => options?.method)).toEqual(['POST', 'GET']);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+it('rejects unsupported references before asset reads and preserves explicit protocol operations', async () => {
+  const f = await generationFixture('doubao-seedream-4.0');
+  try {
+    const admit = createGenerationAdmission(f.store, f.objects.head, () => f.provider);
+    const history: ImageBusinessHistory = {
+      displayPrompt: '原图',
+      context: { projectId: randomUUID(), contextType: 'drama_shot', contextId: randomUUID() },
+      sourceLabel: '镜头生图',
+      sourceSnapshot: { shotNumber: 1 },
+    };
+    const intent = {
+      prompt: 'reference',
+      imageAssetIds: [randomUUID()],
+      operation: 'generate' as const,
+    };
+    const unsupported = { code: 'IMAGE_OPERATION_UNSUPPORTED', status: 409 };
+    await expect(
+      admit(f.actor, randomUUID(), f.asyncModelRef, intent, undefined, history),
+    ).rejects.toMatchObject(unsupported);
+    await expect(
+      admit(f.actor, randomUUID(), f.modelRef, intent, { signal: new AbortController().signal }),
+    ).rejects.toMatchObject(unsupported);
+    expect(f.objects.head).not.toHaveBeenCalled();
+    expect((await f.pool.query('SELECT id FROM mio_image_jobs')).rows).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
+
+it.each([
+  ['image-vidu-q2', 'canvas'],
+  ['image-kling-v3', 'drama_subject'],
+] as const)(
+  'uses %s reference generation for %s when edit cannot run asynchronously',
+  async (model, contextType) => {
+    const f = await generationFixture(model);
+    try {
+      const route = findFixtureRoute(model, 'image.generate');
+      await f.provider.importRoutes([
+        {
+          ...route,
+          paramSpec: { ...route.paramSpec, supportedOperations: ['generate', 'edit'] },
+        },
+      ]);
+      const admit = createGenerationAdmission(f.store, f.objects.head, () => f.provider);
+      const source = await f.addImageSource();
+      const history = {
+        displayPrompt: '参考图生图',
+        context: { projectId: randomUUID(), contextType, contextId: randomUUID() },
+        sourceLabel: '生图',
+        sourceSnapshot: {},
+      };
+      const execution =
+        contextType === 'canvas' ? { signal: new AbortController().signal } : undefined;
+      const parameters = {
+        prompt: 'reference',
+        imageAssetIds: [source.assetId],
+        ...(contextType === 'drama_subject' ? { async: true } : {}),
+      };
+      await expect(
+        admit(
+          f.actor,
+          randomUUID(),
+          f.asyncModelRef,
+          { ...parameters, operation: 'edit' },
+          execution,
+          history,
+        ),
+      ).rejects.toMatchObject({
+        code: 'IMAGE_OPERATION_UNSUPPORTED',
+        status: 409,
+      });
+      const job = await admit(
+        f.actor,
+        randomUUID(),
+        f.asyncModelRef,
+        { ...parameters, operation: 'generate' },
+        execution,
+        history,
+      );
+      const { rows } = await f.pool.query('SELECT command FROM mio_image_jobs WHERE id=$1', [
+        job.jobId,
+      ]);
+      expect(rows[0].command).toMatchObject({
+        route: {
+          paramSpec: {
+            supportedOperations: ['generate', 'edit'],
+            async: { operations: ['generate'] },
+          },
+        },
+        input: { operation: 'generate', async: true, images: [source] },
+      });
+    } finally {
+      await f.close();
+    }
+  },
+);

@@ -10,6 +10,7 @@ import type {
   ImageOperation,
   ImageRouteConfig,
 } from '../../src/generations/image/contracts.ts';
+import { createImageDecoder } from '../../src/generations/image/decode.ts';
 import {
   createRoutedImageProtocol,
   defaultRouteAsyncTransport,
@@ -167,6 +168,7 @@ it('dispatches native OpenAI generate and multipart edit under the configured ve
   expect(await generate!.json()).toEqual(input);
   expect(edit!.headers.get('content-type')).toMatch(/^multipart\/form-data; boundary=/);
   const form = await edit!.formData();
+  expect(form.has('response_format')).toBe(false);
   expect(form.get('model')).toBe(input.model);
   expect(form.get('prompt')).toBe(input.prompt);
   const image = form.get('image');
@@ -340,7 +342,7 @@ it.each(['onelink', 'custom'] as const)(
     await expect(imageProtocol.submit({ ...input, n: 6 }, 'YWJj')).resolves.toEqual({
       state: 'returned',
       images: [
-        { base64 },
+        kind === 'custom' ? { base64, format: 'png' } : { base64 },
         { base64, format: 'png' },
         { base64, format: 'png' },
         { base64, format: 'png' },
@@ -353,6 +355,35 @@ it.each(['onelink', 'custom'] as const)(
     );
     expect(transport).toHaveBeenCalledOnce();
     expect(JSON.parse(String(transport.mock.calls[0]![1]!.body))).toEqual({ ...input, n: 6 });
+  },
+);
+
+it.each([
+  { requested: 'png', fixed: null },
+  { requested: undefined, fixed: 'webp' },
+] as const)(
+  'never overrides a declared OpenAI output format with the Base64 signature ($requested, $fixed)',
+  async ({ requested, fixed }) => {
+    const { bytes, image, read } = await referenceImage();
+    const base64 = (await sharp(bytes).jpeg().toBuffer()).toString('base64');
+    const relay = await serveRelay([{ data: [{ b64_json: base64 }] }]);
+    const route = { ...openAi, outputSpec: { fixedOutputFormat: fixed } };
+    const endpoint = { ...publicEndpoint, baseUrl: relay.origin, allowLoopback: true };
+    const result = await protocol(route, 'edit', endpoint, undefined, read).submit(
+      { ...input, operation: 'edit', image, ...(requested && { output_format: requested }) },
+      key,
+    );
+    expect(relay.requests).toHaveLength(1);
+    const form = await relay.requests[0]!.formData();
+    expect(form.get('output_format')).toBe(requested ?? null);
+    expect(form.has('response_format')).toBe(false);
+    expect(result).toEqual({ state: 'returned', images: [{ base64 }] });
+    const output = result.state === 'returned' && result.images[0];
+    if (!output || !('base64' in output)) throw new Error('expected Base64 image');
+    const format = output.format ?? fixed ?? requested ?? 'png';
+    await expect(
+      createImageDecoder()(Buffer.from(output.base64, 'base64'), format),
+    ).rejects.toThrow('IMAGE_OUTPUT_INVALID');
   },
 );
 

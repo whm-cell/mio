@@ -1,9 +1,14 @@
 import { resolveImageWireSize } from '../../../generations/image/contracts.ts';
-import type { ImageInput, ImageRouteConfig } from '../../../generations/image/contracts.ts';
+import type {
+  ImageInput,
+  ImageProviderKind,
+  ImageRouteConfig,
+} from '../../../generations/image/contracts.ts';
 import { createImageRequestTarget } from '../../outbound/image.ts';
 import { ONELINK_ORIGIN } from '../models.ts';
 import { withPublicHttps } from '../public-https.ts';
 import {
+  base64ImageResult,
   downloadResultImage,
   extractRequestId,
   extractUsage,
@@ -36,6 +41,7 @@ async function buildOpenAiEditFormData(
   route: ImageRouteConfig,
   input: ImageInput,
   operation: string,
+  providerKind: ImageProviderKind,
   bounded: AbortSignal,
   read?: ReadImage,
 ): Promise<FormData | null> {
@@ -44,7 +50,7 @@ async function buildOpenAiEditFormData(
   const form = new FormData();
   form.set('model', input.model);
   form.set('prompt', input.prompt);
-  form.set('response_format', 'b64_json');
+  if (providerKind === 'onelink') form.set('response_format', 'b64_json');
   const imageField = refs.length === 1 ? 'image' : 'image[]';
   for (const ref of refs) {
     const source = await read?.(ref, bounded);
@@ -97,7 +103,14 @@ export async function submitOpenAiImage(
   let body: BodyInit;
   try {
     if (edit) {
-      const form = await buildOpenAiEditFormData(route, input, operation, bounded, read);
+      const form = await buildOpenAiEditFormData(
+        route,
+        input,
+        operation,
+        target.providerKind,
+        bounded,
+        read,
+      );
       if (!form) return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
       body = form;
       headers = target.headers(apiKey);
@@ -134,7 +147,11 @@ export async function submitOpenAiImage(
     for (const raw of payload.data) {
       const item = jsonObject(raw);
       if (item && validBase64(item.b64_json) && !item.b64_json.includes(apiKey))
-        images.push({ base64: item.b64_json });
+        images.push(
+          target.providerKind === 'custom'
+            ? base64ImageResult(item.b64_json, input, route)
+            : { base64: item.b64_json },
+        );
       else if (typeof item?.url === 'string')
         images.push(await downloadResultImage(item.url, download, bounded, resultMode));
       else images.push(null);

@@ -1,4 +1,8 @@
-import type { ImageAssetRef, ImageInput } from '../../../generations/image/contracts.ts';
+import type {
+  ImageAssetRef,
+  ImageInput,
+  ImageRouteConfig,
+} from '../../../generations/image/contracts.ts';
 import type { ImageQueryDiagnostics } from '../../../generations/image/execution.ts';
 import type { withPublicHttps } from '../public-https.ts';
 
@@ -173,6 +177,20 @@ export function matchesImageSignature(
     Buffer.from(bytes.subarray(0, 4)).toString('ascii') === 'RIFF' &&
     Buffer.from(bytes.subarray(8, 12)).toString('ascii') === 'WEBP'
   );
+}
+
+export function base64ImageResult(
+  base64: string,
+  input: ImageInput,
+  route: ImageRouteConfig,
+): ImageResult {
+  // An explicit format stays authoritative for the container check during materialization.
+  if (input.output_format || route.outputSpec.fixedOutputFormat) return { base64 };
+  const prefix = Buffer.from(base64.slice(0, 16), 'base64');
+  const format = (['png', 'jpeg', 'webp'] as const).find((candidate) =>
+    matchesImageSignature(prefix, `image/${candidate}`),
+  );
+  return format ? { base64, format } : { base64 };
 }
 
 // Validate without a repeated-group regexp: large image bodies can overflow its stack.

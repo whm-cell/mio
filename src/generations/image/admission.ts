@@ -246,13 +246,15 @@ function capability(
     route.driver !== snapshot.profile
   )
     throw new ProviderError(HTTP_STATUS.CONFLICT, 'ADAPTER_PENDING');
+  const image = snapshot.capabilityMetadata?.image;
   const operation =
     requestedOperation ??
     referenceOperation(
-      route.paramSpec.supportedOperations.includes('edit'),
-      route.paramSpec.allowGenerateReferences,
+      route.paramSpec.supportedOperations.includes('edit') &&
+        image?.modes.includes('edit') === true &&
+        (parameters.async !== true || image.async?.operations.includes('edit') === true),
+      route.paramSpec.allowGenerateReferences && image?.modes.includes('generate') === true,
     );
-  const image = snapshot.capabilityMetadata?.image;
   if (
     (operation === 'generate' &&
       imageCount > 0 &&
@@ -517,7 +519,12 @@ export function createGenerationAdmission(
       const model = 'modelKey' in snapshot ? snapshot : undefined;
       const scene = 'candidates' in snapshot ? snapshot : undefined;
       const paramSpec = model?.route.paramSpec;
-      const omitSingleN = workbench && paramSpec?.allowExplicitN === false;
+      // Canvas and drama freeze "generate" as the business action. Keep that intent
+      // in the request hash even when a reference needs the provider's edit endpoint.
+      const businessGeneration =
+        history !== undefined && model !== undefined && intent.operation === 'generate';
+      const useRouteDefaults = workbench || businessGeneration;
+      const omitSingleN = useRouteDefaults && paramSpec?.allowExplicitN === false;
       if (omitSingleN && intent.n !== undefined && intent.n !== 1) inputError();
       const parameters =
         usesToolDefaults && paramSpec
@@ -526,12 +533,14 @@ export function createGenerationAdmission(
               supportsEdit: paramSpec.supportedOperations.includes('edit'),
               allowGenerateReferences: paramSpec.allowGenerateReferences,
             })
-          : workbench && paramSpec?.requiresAsync
+          : useRouteDefaults && paramSpec?.requiresAsync && intent.async === undefined
             ? { ...intent, async: true }
             : intent;
       const { operation: requested, ids } = httpReferences ?? references(parameters);
       const requestedOperation =
-        requested ?? (!smartUpscale && (tool || history) ? 'edit' : undefined);
+        businessGeneration && ids.length > 0
+          ? undefined
+          : (requested ?? (!smartUpscale && (tool || history) ? 'edit' : undefined));
       const routeCandidates = (scene?.candidates ?? [model!]).flatMap((candidate) => {
         const route = candidate.route;
         const options = smartUpscale
@@ -661,6 +670,9 @@ export function createGenerationAdmission(
         input: active.input,
         expiresAt: active.expiresAt,
         ...(history === undefined ? {} : { history }),
+        ...(businessGeneration && active.input.operation === 'edit'
+          ? { businessOperation: 'generate' }
+          : {}),
         ...(workbench ? { source } : {}),
         ...(sceneRouting === undefined ? {} : { sceneRouting }),
       };

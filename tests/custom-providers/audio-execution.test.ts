@@ -24,7 +24,7 @@ import type { AudioInspection, AudioInspectionInput } from '@mio/compute-contrac
 import { authDatabase } from '../support/auth-database.ts';
 import { listenLoopback } from '../support/http-server.ts';
 
-async function fixture(legacy = false) {
+async function fixture(legacy = false, bytes = Buffer.from('controlled custom audio output')) {
   const database = await authDatabase(),
     assetDatabase = await authDatabase();
   const pool = new Pool({ connectionString: database.url }),
@@ -45,7 +45,6 @@ async function fixture(legacy = false) {
   const bridge = createProviderBridge(onelink, store, custom, false, false);
   const actor = { userId: randomUUID(), sessionId: 'custom-audio' },
     foreign = { userId: randomUUID(), sessionId: 'foreign' };
-  const bytes = Buffer.from('controlled custom audio output');
   const reply = {
     mode: 'hex' as 'hex' | 'url' | 'unknown' | '421',
     voices: ['voice-a', 'voice-b'],
@@ -268,7 +267,11 @@ async function fixture(legacy = false) {
         const current = await jobs.get(actor, id);
         expect(
           current.status,
-          JSON.stringify({ current, uploads, inspections: inspect.mock.calls.length }),
+          JSON.stringify({
+            current,
+            uploads: uploads.length,
+            inspections: inspect.mock.calls.length,
+          }),
         ).toBe(status);
       },
       { timeout: 5000, interval: 10 },
@@ -395,6 +398,25 @@ it.each(['hex', 'url'] as const)(
     );
     const replay = await (await f.request('/api/v1/audio/jobs', 'POST', f.body)).json();
     expect(replay.jobId).toBe(ready.jobId);
+    expect(f.generations).toHaveLength(1);
+  },
+);
+
+it.each([7, 9])(
+  'publishes a %i MiB custom TTS output once across the default 16 MiB transport boundary',
+  async (mib) => {
+    const bytes = Buffer.alloc(mib * 1024 * 1024, 0xab);
+    const f = await fixture(false, bytes);
+    const response = await f.request('/api/v1/audio/jobs', 'POST', f.body);
+    expect(response.status).toBe(202);
+    const { jobId } = await response.json();
+    const ready = await f.wait(jobId, 'ready');
+    expect(ready.assetIds).toHaveLength(1);
+    expect(f.uploads).toHaveLength(1);
+    expect(f.uploads[0]!.bytes.equals(bytes)).toBe(true);
+    expect(f.uploads[0]!.sha256).toBe(createHash('sha256').update(bytes).digest('hex'));
+    const replay = await f.request('/api/v1/audio/jobs', 'POST', f.body);
+    expect(await replay.json()).toMatchObject({ jobId, status: 'ready' });
     expect(f.generations).toHaveLength(1);
   },
 );

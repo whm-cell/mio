@@ -200,4 +200,6 @@ materializing 中明确的 400 AUDIO_OUTPUT_INVALID、409 AUDIO_OUTPUT_MISMATCH 
 
 自定义配音受理冻结 `providerKind=custom`、endpoint、卡片加密凭据、模型和音色引用，`catalogVersion=null`。音色必须属于同一张本人卡片且 present=true。实际生成 POST 之前再次核对当前总开关和回环权限；受理后撤销权限时，原排队任务以 failed 保留 `CUSTOM_PROVIDER_DISABLED` 或 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`，上游 POST 为零，不归类为 unknown。
 
+自定义 TTS 生成响应的传输与协议解析共用 200 MiB + 64 KiB 的 JSON 正文上限，按实际读取的字节累计。每个音频字节用两个十六进制字符表示，解码后的音频仍限 100 MiB。若供应商返回公网 HTTPS 地址，下载的音频单独受 100 MiB 上限约束。
+
 自定义输出沿相同的十六进制或公网 HTTPS 下载、私有 COS 上传、检测、资产发布、作品和历史链。结果下载不携带供应商 Key；未知回执或保存失败保留原 requestId/jobId 和检查点，恢复不重新生成。自定义克隆的 HTTP 与对话工具入口均返回 `MODEL_USAGE_UNSUPPORTED`，总开关关闭时先保留 `CUSTOM_PROVIDER_DISABLED`，不读取样本或创建克隆任务。OneLink 原 TTS、克隆与本地刷新保持原行为。

@@ -663,7 +663,8 @@ export class GenerationStore {
        SELECT $1,id,'image_output',$3 FROM unnest($2::uuid[]) id`,
       [row.owner_id, ids, row.id],
     );
-    const { model, prompt, image, images, mask, operation = 'generate' } = row.command.input;
+    const { model, prompt, image, images, mask } = row.command.input;
+    const operation = row.command.businessOperation ?? row.command.input.operation;
     const scene = row.command.sceneRouting;
     const edit = operation === 'edit' || operation === 'outpaint' || scene !== undefined;
     const workbench = row.command.source === 'workbench';

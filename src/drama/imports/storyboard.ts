@@ -141,6 +141,36 @@ function findHeader(
   return best;
 }
 
+function isPlaceholderText(value: string) {
+  return value === '请输入' || value.startsWith('请从括号中选择填入');
+}
+
+function isTemplateCell(header: Header, value: string | number) {
+  if (header === '分镜号') return value === 1 || value === '1';
+  if (typeof value !== 'string') return false;
+  if (header === '分镜时长') return /^[35]s$/iu.test(value);
+  if (header === '台词分配') return value.includes('角色A：内容');
+  return isPlaceholderText(value);
+}
+
+function isTemplateRow(
+  cells: ReadonlyMap<number, string | number>,
+  columns: ReadonlyMap<Header, number>,
+) {
+  let matched = 0;
+  let hasPlaceholder = false;
+  for (const [header, column] of columns) {
+    const value = cells.get(column);
+    if (value === undefined) continue;
+    if (!isTemplateCell(header, value)) return false;
+    // Only the shot number and duration can match without explicit placeholder text.
+    if (header !== '分镜号' && header !== '分镜时长') hasPlaceholder = true;
+    matched++;
+  }
+  // The reader omits blank cells. Any unmatched cell belongs to an extra column.
+  return hasPlaceholder && matched === cells.size;
+}
+
 function rowError(sheet: number, row: number, message: string): never {
   return invalidImport(`第 ${sheet} 张工作表第 ${row} 行${message}`);
 }
@@ -185,10 +215,7 @@ function parseShot(
   const cell = (header: Header) => String(raw(header) ?? '');
   for (const [header, column] of columns) {
     const value = cells.get(column);
-    if (
-      typeof value === 'string' &&
-      (value === '请输入' || value.startsWith('请从括号中选择填入'))
-    ) {
+    if (typeof value === 'string' && isPlaceholderText(value)) {
       return rowError(sheet, row, `的${header}仍是模板占位内容`);
     }
   }
@@ -287,7 +314,7 @@ export function readStoryboardWorkbook(
     if (headerMatch === undefined) continue;
     const { index, columns } = headerMatch;
     const header = sheet.rows[index]!;
-    const data = sheet.rows.slice(index + 1);
+    const data = sheet.rows.filter((row, i) => i > index && !isTemplateRow(row.cells, columns));
     if (!data.length) continue;
     if (episodes.length === maxSheets) return invalidImport(sheetCountMessage);
     const identity = sheetIdentity(sheet.name, sheet.position, episodes.length + 1);

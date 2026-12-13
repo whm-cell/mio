@@ -2183,7 +2183,10 @@ export function createDramaHandler(
         .writeHead(status, { 'content-type': 'application/json' })
         .end(JSON.stringify(result));
     } catch (error) {
-      if (error instanceof AssetLibraryError && error.code === 'IMPORT_INVALID')
+      if (
+        (error instanceof AssetLibraryError || error instanceof DramaError) &&
+        error.code === 'IMPORT_INVALID'
+      )
         return fail(error.status, error.code, error.message);
       if (error instanceof DramaError && error.code === 'SHOT_VOICE_MODEL_MISMATCH')
         return fail(error.status, error.code, error.message);

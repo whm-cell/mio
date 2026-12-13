@@ -154,9 +154,20 @@ it('enforces Cookie/Origin/JSON/strict fields, owner filtering, pagination and f
   f.override(async (action) =>
     action === 'GetAsset' ? envelope(action, {}, 403, 'Forbidden') : undefined,
   );
-  expect((await call(`/items/${row.id}/refresh`, 'POST', {})).status).toBe(403);
+  const forbidden = await call(`/items/${row.id}/refresh`, 'POST', {});
+  expect(forbidden.status).toBe(403);
+  expect(await forbidden.json()).toEqual({
+    error: {
+      code: 'PROVIDER_RESOURCE_FORBIDDEN',
+      message: 'PROVIDER_RESOURCE_FORBIDDEN',
+      requestId: forbidden.headers.get('x-request-id'),
+    },
+  });
   const limited = await call(`/items/${row.id}/refresh`, 'POST', {});
   expect(limited.status).toBe(429);
+  expect(await limited.json()).toMatchObject({
+    error: { code: 'MATERIAL_QUERY_LIMITED', message: 'MATERIAL_QUERY_LIMITED' },
+  });
   expect(limited.headers.get('retry-after')).toBe('4');
   const denied = await call(`/items/${row.id}/refresh`, 'POST', {
     url: 'https://untrusted.example',
@@ -165,6 +176,22 @@ it('enforces Cookie/Origin/JSON/strict fields, owner filtering, pagination and f
   expect(await denied.json()).toMatchObject({
     error: { code: 'BODY_INVALID', message: 'BODY_INVALID', requestId: expect.any(String) },
   });
+  await f.pool.query('UPDATE mio_materials SET next_query_at=NULL WHERE id=$1', [row.id]);
+  f.override(async (action) =>
+    action === 'GetAsset'
+      ? Response.json({ error: { message: '供应商线路不存在' } }, { status: 404 })
+      : undefined,
+  );
+  const gateway = await call(`/items/${row.id}/refresh`, 'POST', {});
+  expect(gateway.status).toBe(503);
+  expect(await gateway.json()).toEqual({
+    error: {
+      code: 'UPSTREAM_REJECTED',
+      message: '供应商线路不存在',
+      requestId: gateway.headers.get('x-request-id'),
+    },
+  });
+  expect((await f.store.ownedMaterial(f.actor.userId, row.id)).state).toBe(row.state);
   expect(
     (
       await call(`/items/${row.id}/delete`, 'POST', {

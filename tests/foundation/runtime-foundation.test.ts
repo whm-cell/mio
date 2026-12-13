@@ -328,6 +328,19 @@ it('keeps wall and monotonic clocks separate, and preserves basic primitive sema
   const error = new HttpError(409, 'CONFLICT');
   expect(error).toBeInstanceOf(ApplicationError);
   expect(error).toMatchObject({ status: 409, code: 'CONFLICT', message: 'CONFLICT' });
+  expect(error.toPublicError()).toEqual({ code: 'CONFLICT', message: 'CONFLICT' });
+});
+
+it('only exposes an explicitly public message, never the private exception text', () => {
+  const internal = new ApplicationError('REJECTED', 'private details');
+  expect(internal.message).toBe('private details');
+  expect(internal.publicMessage).toBeUndefined();
+  expect(internal.toPublicError()).toEqual({ code: 'REJECTED', message: 'REJECTED' });
+  const exposed = new HttpError(403, 'FORBIDDEN', 'private details', {
+    publicMessage: '无权访问此资源',
+  });
+  expect(exposed.message).toBe('private details');
+  expect(exposed.toPublicError()).toEqual({ code: 'FORBIDDEN', message: '无权访问此资源' });
 });
 
 function request(): PassThrough & IncomingMessage {

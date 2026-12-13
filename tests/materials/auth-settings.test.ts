@@ -308,7 +308,8 @@ it('uses compare-and-swap on first write and update, rolling back on audit failu
 it('upgrades existing settings and sessions twice without reassigning legacy callbacks', async () => {
   const app = await serve(first);
   const original = await (await app.create()).json();
-  await f.pool.query(`ALTER TABLE mio_material_auth_sessions DROP COLUMN public_origin;
+  await f.pool
+    .query(`ALTER TABLE mio_material_auth_sessions DROP COLUMN public_origin, DROP COLUMN error_message;
     ALTER TABLE mio_admin_global_settings DROP CONSTRAINT mio_admin_global_settings_setting_key_check;
     ALTER TABLE mio_admin_global_settings ADD CONSTRAINT mio_admin_global_settings_setting_key_check
       CHECK (setting_key IN ('auth','creation_logs','storage','site_display','drama'))`);
@@ -321,7 +322,7 @@ it('upgrades existing settings and sessions twice without reassigning legacy cal
   expect((await app.patch(enable(0, next))).status).toBe(200);
   const swapped = await serve(next);
   const legacy = await (await swapped.read(original.sessionId)).json();
-  expect(legacy).toMatchObject({ originChanged: true, state: 'pending' });
+  expect(legacy).toMatchObject({ originChanged: true, state: 'pending', errorMessage: null });
   expect(legacy).not.toHaveProperty('launchUrl');
   const originalPath = new URL(original.launchUrl).pathname;
   expect((await fetch(app.base + originalPath, { redirect: 'manual' })).status).toBe(302);

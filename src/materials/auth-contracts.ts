@@ -25,6 +25,7 @@ export interface MaterialAuthRow {
   next_query_at: Date | null;
   query_count: number;
   error_code: string | null;
+  error_message: string | null;
   upstream_create_request_id: string | null;
   upstream_result_request_id: string | null;
   upstream_group_request_id: string | null;
@@ -34,7 +35,7 @@ export interface MaterialAuthRow {
 }
 export type MaterialAuthStatusRow = Pick<
   MaterialAuthRow,
-  'id' | 'state' | 'expires_at' | 'group_id' | 'error_code' | 'public_origin'
+  'id' | 'state' | 'expires_at' | 'group_id' | 'error_code' | 'error_message' | 'public_origin'
 > & { has_ciphertext: boolean };
 export interface MaterialAuthView {
   sessionId: string;
@@ -45,6 +46,7 @@ export interface MaterialAuthView {
   groupId?: string;
   pollAfterMs: number;
   errorCode: string | null;
+  errorMessage: string | null;
 }
 export interface MaterialAuthUpstream {
   create(
@@ -79,6 +81,7 @@ export function materialAuthView(
     ...(row.group_id ? { groupId: row.group_id } : {}),
     pollAfterMs: ['creating', 'pending', 'verifying', 'unknown'].includes(row.state) ? 3000 : 0,
     errorCode: row.error_code,
+    errorMessage: row.error_message,
   };
 }
 export function materialAuthEnvelope(row: MaterialAuthRow): CredentialEnvelope {

@@ -22,6 +22,10 @@ const code = (error: unknown) =>
   error instanceof MaterialError || error instanceof ProviderError
     ? error.code
     : 'UPSTREAM_RESULT_UNKNOWN';
+const publicMessage = (error: unknown) =>
+  error instanceof MaterialError || error instanceof ProviderError
+    ? (error.publicMessage ?? null)
+    : null;
 function auditRequestId(id: string | null, token?: string): string | null {
   return id && /^[A-Za-z0-9._-]{1,256}$/.test(id) && (token === undefined || !id.includes(token))
     ? id
@@ -97,7 +101,13 @@ export function createMaterialAuthService(
         if (error.request.action === 'GetAssetGroup') groupRequestId = id;
       }
       await store
-        .verificationFailed(claimed, code(error), resultRequestId, groupRequestId)
+        .verificationFailed(
+          claimed,
+          code(error),
+          publicMessage(error),
+          resultRequestId,
+          groupRequestId,
+        )
         .catch(() => {});
       throw error;
     }
@@ -127,7 +137,7 @@ export function createMaterialAuthService(
         let attempted = false,
           returned = false;
         let createAuditId: string | null = null;
-        let known: Parameters<MaterialAuthStore['createFailed']>[4];
+        let known: Parameters<MaterialAuthStore['createFailed']>[5];
         try {
           stop.signal.throwIfAborted();
           const key = credentials.openAccountSnapshot(actor.userId, snapshot);
@@ -161,6 +171,7 @@ export function createMaterialAuthService(
               returned ||
                 (attempted && (!(error instanceof MaterialUpstreamError) || error.uncertain)),
               code(error),
+              publicMessage(error),
               createAuditId,
               known,
             )

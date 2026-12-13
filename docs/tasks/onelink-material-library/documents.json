@@ -5,6 +5,11 @@
       "identity": "docs/tasks/onelink-material-library/prd.md",
       "kind": "prd",
       "path": "docs/tasks/onelink-material-library/prd.md"
+    },
+    {
+      "identity": "docs/tasks/onelink-material-library/changes/material-auth-settings/change.md",
+      "kind": "change",
+      "path": "docs/tasks/onelink-material-library/changes/material-auth-settings/change.md"
     }
   ]
 }

@@ -1,6 +1,8 @@
 import { readCreationLogSettings, saveCreationLogSettings } from './creation-logs.ts';
 import type { CreationLogSettings } from './creation-logs.ts';
 import { defaultDramaSettings, readDramaSettings, saveDramaSettings } from './drama-settings.ts';
+import { readMaterialAuthSettings, saveMaterialAuthSettings } from './material-auth-settings.ts';
+import type { MaterialAuthRuntime, validateMaterialAuthUpdate } from './material-auth-settings.ts';
 import { readDynamicScenes, saveDynamicScene } from './dynamic-models.ts';
 import type { DynamicSceneUpdateInput } from './dynamic-models.ts';
 import { readStorageSettings, saveStorageSettings } from './storage-store.ts';
@@ -2049,6 +2051,18 @@ export class AdminStore {
     input: ReturnType<typeof validateStorageSettingsUpdate>,
   ) {
     return this.transaction((client) => saveStorageSettings(client, actor, input));
+  }
+
+  readMaterialAuthSettings(runtime: MaterialAuthRuntime) {
+    return readMaterialAuthSettings(this.pool, runtime);
+  }
+
+  updateMaterialAuthSettings(
+    actor: AdminAccountView,
+    runtime: MaterialAuthRuntime,
+    input: ReturnType<typeof validateMaterialAuthUpdate>,
+  ) {
+    return this.transaction((client) => saveMaterialAuthSettings(client, actor, runtime, input));
   }
 
   readDramaSettings() {

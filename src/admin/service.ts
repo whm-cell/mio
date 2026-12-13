@@ -1,5 +1,7 @@
 import { createCreationRetentionSnapshot } from './creation-logs.ts';
 import { createDramaSettingsSnapshot, validateDramaSettingsUpdate } from './drama-settings.ts';
+import { validateMaterialAuthUpdate } from './material-auth-settings.ts';
+import type { MaterialAuthRuntime } from './material-auth-settings.ts';
 import { validateDynamicSceneUpdate } from './dynamic-models.ts';
 import {
   createSiteDisplayHandler,
@@ -509,6 +511,7 @@ export function createAdminService(
   authRuntimeDefaults?: AdminAuthRuntimeDefaults,
   oneLinkSso?: AdminOneLinkSsoRuntimeOptions,
   customProviderPolicy?: CustomProviderPolicyPort,
+  materialAuth: MaterialAuthRuntime = { available: false, environmentOrigin: null },
 ) {
   const creationRetention = createCreationRetentionSnapshot(store);
   const storagePolicy = createStoragePolicySnapshot(store);
@@ -1584,6 +1587,20 @@ export function createAdminService(
 
     getSubjectImageConcurrency(): number {
       return dramaSettings.get();
+    },
+
+    getMaterialAuthSettings() {
+      assertOpen();
+      return store.readMaterialAuthSettings(materialAuth);
+    },
+
+    updateMaterialAuthSettings(principal: AdminPrincipal, input: Record<string, unknown>) {
+      assertOpen();
+      return store.updateMaterialAuthSettings(
+        principal.admin,
+        materialAuth,
+        validateMaterialAuthUpdate(input),
+      );
     },
 
     getDramaSettings() {

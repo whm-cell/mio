@@ -12,6 +12,7 @@ export interface MaterialAuthRow {
   state: MaterialAuthState;
   protocol_snapshot: { version: 1 };
   return_target: 'materials';
+  public_origin: string | null;
   token_digest: string | null;
   cipher_format: number | null;
   master_key_id: string | null;
@@ -33,12 +34,13 @@ export interface MaterialAuthRow {
 }
 export type MaterialAuthStatusRow = Pick<
   MaterialAuthRow,
-  'id' | 'state' | 'expires_at' | 'group_id' | 'error_code'
+  'id' | 'state' | 'expires_at' | 'group_id' | 'error_code' | 'public_origin'
 > & { has_ciphertext: boolean };
 export interface MaterialAuthView {
   sessionId: string;
   state: MaterialAuthState;
   launchUrl?: string;
+  originChanged?: true;
   expiresAt: string;
   groupId?: string;
   pollAfterMs: number;
@@ -59,14 +61,19 @@ export interface MaterialAuthUpstream {
 }
 export function materialAuthView(
   row: MaterialAuthStatusRow | MaterialAuthRow,
-  origin: string,
+  currentOrigin?: string | null,
 ): MaterialAuthView {
+  // A legacy callback cannot be reconstructed from today's environment or settings.
+  const origin = row.public_origin;
   const hasCiphertext = 'has_ciphertext' in row ? row.has_ciphertext : row.ciphertext !== null;
   return {
     sessionId: row.id,
     state: row.state,
-    ...(['pending', 'unknown'].includes(row.state) && hasCiphertext
+    ...(origin && ['pending', 'unknown'].includes(row.state) && hasCiphertext
       ? { launchUrl: `${origin}/api/v1/materials/auth-sessions/${row.id}/launch` }
+      : {}),
+    ...(row.state === 'pending' && currentOrigin && currentOrigin !== origin
+      ? { originChanged: true as const }
       : {}),
     expiresAt: row.expires_at.toISOString(),
     ...(row.group_id ? { groupId: row.group_id } : {}),

@@ -162,7 +162,9 @@ POST /api/v1/assets/{assetId}/complete
 
 ### 7.1 回调地址
 
-部署配置候选 `MIO_MATERIALS_PUBLIC_BASE_URL`，必须为运维配置的 HTTPS origin，可选路径规则在 Unit 3 C0 固定；不从请求 Host、客户端 `returnUrl` 或任意 URL 推导。具体变量命名在实现时与项目配置风格统一，非当前已实现变量。
+[变更索引](changes/index.md) · [真人认证公网入口在线配置与开发代理](changes/material-auth-settings/change.md)
+
+管理员在全局配置设置受控的 HTTPS origin，保存后用于新建认证会话。无管理记录时才采用部署值 `MIO_MATERIALS_PUBLIC_BASE_URL`，不从请求 Host 或客户端 `returnUrl` 推导。旧会话沿用创建时的域名。
 
 Pre-C1 实测每次创建会话调用 `CreateVisualValidateSession({ CallbackURL })` 传完整回调地址（实测占位 HTTPS 域名无上游域名白名单阻断），创建阶段直接返回 `{ BytedToken, CallbackURL, H5Link }`，但**不返回会话到期时间字段**（由 Mio 本地自管保守 TTL，已确认 20 分钟）；OneLink 会将传入回调包装为 `/volc/callback?redirect_url=...&supplier=...` 并通过浏览器 **GET** 重定向回跳。新项目可使用自己的回调域名，不要求照抄旧域名。回调必须落到能读取本次会话的同一服务/共享 PG 的实例。`launchUrl` 和回调的会话 ID 不进入普通访问日志；使用高熵随机标识，禁止可枚举自增编号。在 [src/plugin.ts](../../../src/plugin.ts) 中，`/api/v1/materials` 注册在 `/api/v1` 探针 Bearer 兜底之前，精确放行无 Cookie / 无 Origin 的 `GET /api/v1/materials/auth-sessions/{id}/launch` 与 `GET /api/v1/materials/auth-sessions/{id}/complete` 公开入口（若未来上游出现 POST 通知再独立扩展），不放宽其他接口校验。
 

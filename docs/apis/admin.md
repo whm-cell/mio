@@ -734,6 +734,30 @@
 
 配额只用于计量和提醒，实际用量可超过配额；此配置不拦截上传、生成、查看、下载或清理，不新增空间预留、限写或降级字段。
 
+## GET /api/v1/admin/settings/material-auth
+
+身份：独立管理员 Cookie 会话，沿用本域 Origin 与响应头规则。
+
+输入：无查询参数或正文。
+
+成功：200 `{enabled,publicBaseUrl,revision,source,available,updatedBy,updatedAt}`。`available` 表示该实例具备素材认证服务条件，不表示外部网络连通。管理库有记录时 `source=admin`，返回布尔开关、HTTPS origin 或 null、正整数修订号、操作者及 ISO 8601 UTC 更新时间。未保存过时修订号为 0、操作者和时间为 null。有合法部署值 `MIO_MATERIALS_PUBLIC_BASE_URL` 时 `source=environment` 且启用，否则 `source=unset`、关闭且地址为 null。
+
+错误：多余查询参数 400 QUERY_INVALID，未登录 401 ADMIN_UNAUTHORIZED，持久配置损坏或读取失败 503 ADMIN_UNAVAILABLE。
+
+副作用：读取当前配置，不请求填写的地址，不创建认证会话。
+
+## PATCH /api/v1/admin/settings/material-auth
+
+身份：独立管理员 Cookie 会话，写入要求精确匹配允许的 Origin。读取正文前鉴权。
+
+输入：仅 JSON `{expectedRevision,enabled,publicBaseUrl}`。三项必填。修订号为非负整数，开关为布尔值。地址为由操作者控制的规范 HTTPS origin，可带非默认端口，须为多段域名，不接受 IP、本地域名、零端口、尾点、用户信息、路径（含末尾斜线）、查询或片段。关闭时可保留合法地址或设为 null。无查询参数。
+
+成功：200，返回结构同读取接口，保存后修订号加一。保存成功表示配置已提交，需另行验证手机端的公网可达性。
+
+错误：非法正文或地址 400 ADMIN_INPUT_INVALID，多余查询参数 400 QUERY_INVALID，未登录 401 ADMIN_UNAUTHORIZED，旧修订号或首次写竞争 409 SETTINGS_CONFLICT，素材服务未就绪时开启返回 409 MATERIAL_AUTH_UNAVAILABLE，存储或审计失败 503 ADMIN_UNAVAILABLE。
+
+副作用：管理库同一事务写入 `mio_admin_global_settings` 的 `material_auth` 记录和 `settings.material_auth.update` 审计，含操作者与前后状态。共享管理库的实例在新建[真人认证会话](materials.md#post-apiv1materialsauth-sessions)时直接读取已提交值，显式关闭覆盖环境值，已有会话的回跳与核验不受影响。地址不授予登录 Origin 权限。升级时先执行管理域与素材域增量迁移。
+
 ## GET /api/v1/admin/settings/drama
 
 身份：独立管理员 Cookie 会话，沿用管理域的 Origin 与响应头规则。

@@ -15,7 +15,7 @@ const clearExpired = envelopeFields
 const needsSettlement = `((state NOT IN ('completed','expired') AND ${pastDeadline})
   OR (state IN ('creating','verifying') AND lease_until<=statement_timestamp()))`;
 const statusFields =
-  'id,state,expires_at,group_id,error_code,ciphertext IS NOT NULL AS has_ciphertext';
+  'id,state,expires_at,group_id,error_code,public_origin,ciphertext IS NOT NULL AS has_ciphertext';
 const sessionMatch = 'id=$1 AND ($2::text IS NULL OR owner_id=$2)';
 const creationFields = 'id,owner_id,input_hash,lease_id';
 type CreationClaim = Pick<MaterialAuthRow, 'id' | 'owner_id' | 'input_hash' | 'lease_id'>;
@@ -157,12 +157,13 @@ export class MaterialAuthStore {
     request: string,
     inputHash: string,
     credential: AccountCredentialSnapshot,
+    publicOrigin: string,
   ): Promise<{ session: CreationClaim; fresh: boolean }> {
     return withMaterialTransaction(this.pool, async (client) => {
       const session = (
         await client.query<CreationClaim>(
-          `INSERT INTO mio_material_auth_sessions(id,owner_id,provider_type,provider_config_id,credential_version,request_id,input_hash,state,protocol_snapshot,return_target,lease_id,lease_until,expires_at)
-        VALUES($1,$2,'onelink',$3,$4,$5,$6,'creating','{"version":1}','materials',$7,clock_timestamp()+interval '60 seconds',now()+interval '20 minutes')
+          `INSERT INTO mio_material_auth_sessions(id,owner_id,provider_type,provider_config_id,credential_version,request_id,input_hash,state,protocol_snapshot,return_target,lease_id,lease_until,expires_at,public_origin)
+        VALUES($1,$2,'onelink',$3,$4,$5,$6,'creating','{"version":1}','materials',$7,clock_timestamp()+interval '60 seconds',now()+interval '20 minutes',$8)
         ON CONFLICT(owner_id,request_id) DO NOTHING RETURNING ${creationFields}`,
           [
             createId(),
@@ -172,6 +173,7 @@ export class MaterialAuthStore {
             request,
             inputHash,
             createId(),
+            publicOrigin,
           ],
         )
       ).rows[0];

@@ -158,14 +158,17 @@ function isTemplateRow(
   columns: ReadonlyMap<Header, number>,
 ) {
   let matched = 0;
+  let hasPlaceholder = false;
   for (const [header, column] of columns) {
     const value = cells.get(column);
     if (value === undefined) continue;
     if (!isTemplateCell(header, value)) return false;
+    // Only the shot number and duration can match without explicit placeholder text.
+    if (header !== '分镜号' && header !== '分镜时长') hasPlaceholder = true;
     matched++;
   }
   // The reader omits blank cells. Any unmatched cell belongs to an extra column.
-  return matched === cells.size;
+  return hasPlaceholder && matched === cells.size;
 }
 
 function rowError(sheet: number, row: number, message: string): never {

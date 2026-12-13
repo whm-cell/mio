@@ -195,6 +195,45 @@ function row(number: number, description: string, duration: string = '4s') {
   return [number, description, ...storyboardShotRow.slice(2, 9), duration];
 }
 
+it.each([
+  { description: '请输入', message: '项目级导入须有 1 至 200 张有效工作表' },
+  { description: '小雨回头', message: '第 1 张工作表第 2 行的景别仍是模板占位内容' },
+])('项目级分镜导入返回“$message”且不改变工作区和分集', async ({ description, message }) => {
+  const p = await project('分镜模板');
+  const templateRow = [
+    1,
+    '请输入',
+    '请从括号中选择填入（全景、中景、近景、特写）',
+    '请从括号中选择填入（固定镜头、跟拍镜头、环绕镜头、缓推镜头、缓拉镜头、左摇镜头、右摇镜头、左移镜头、右移镜头、上升镜头、下降镜头）',
+    '请从括号中选择填入（平视拍摄、仰视拍摄、俯视拍摄、左侧45度拍摄、右侧45度拍摄、正面视角拍摄、背面视角拍摄、侧面视角拍摄、过肩镜头拍摄、主观镜头拍摄）',
+    '请从括号中选择填入（三分法构图、中心构图、前景构图、对角线构图、对称构图、框架构图、三角形构图、留白构图、引导线构图）',
+    '请输入',
+    '请输入',
+    '旁白：\u00a0内容\n角色A：内容\n角色B：内容',
+    '5s',
+  ];
+  const firstRow = [...templateRow];
+  firstRow[1] = description;
+  const workbook = storyboardWorkbook(
+    [
+      { name: '01.单集名称', rows: [storyboardHeaders, firstRow] },
+      { name: '02.单集名称', rows: [storyboardHeaders, templateRow] },
+    ],
+    'shared',
+  );
+  const assetId = await f.uploadOriginal('分镜模板.xlsx', xlsx, workbook);
+  const workspace = await json(await call(p.path + '/script'));
+  const episodes = await json(await call(p.path + '/episodes'));
+  const response = await call(p.path + '/storyboard-imports', {
+    requestId: randomUUID(),
+    baseRevision: 1,
+    assetId,
+  });
+  expect(await json(response, 400)).toMatchObject({ error: { code: 'IMPORT_INVALID', message } });
+  expect(await json(await call(p.path + '/script'))).toEqual(workspace);
+  expect(await json(await call(p.path + '/episodes'))).toEqual(episodes);
+});
+
 it('writes published structure, matched episodes and ordered versioned shots atomically, then copies current versions and source ownership', async () => {
   const p = await project('多集导入');
   const route = p.path + '/storyboard-imports';
@@ -550,7 +589,7 @@ it('does not read pending, mislabeled or oversized originals', async () => {
   for (const [assetId, status, code] of checks)
     expect(
       await json(await call(route, { requestId: randomUUID(), baseRevision: 1, assetId }), status),
-    ).toMatchObject({ error: { code } });
+    ).toMatchObject({ error: { code, message: code } });
   expect(f.objects.head).toHaveBeenCalledTimes(heads);
   expect(f.objects.readMedia).toHaveBeenCalledTimes(reads);
   expect(await json(await call(p.path + '/script'))).toMatchObject({

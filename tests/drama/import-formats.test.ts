@@ -143,6 +143,18 @@ describe('Excel 分镜模板', () => {
     ]);
   });
 
+  it.each([{ row: [1, '5s'] }, { row: [1] }, { row: [null, '5s'] }, { row: [null, '3s'] }])(
+    '仅有镜号或时长的行 $row 缺少画面描述，不能作为占位行跳过',
+    ({ row }) => {
+      const bytes = storyboardWorkbook([
+        { name: '初遇', rows: [['分镜号', '分镜时长', '画面描述'], [2, '4s', '街口'], row] },
+      ]);
+      expect(() => parseStoryboardWorkbook(bytes, 'project')).toThrow(
+        expect.objectContaining({ ...invalid, message: '第 1 张工作表第 3 行缺少画面描述' }),
+      );
+    },
+  );
+
   it.each([
     { row: [null, '小雨：到了'], error: '缺少画面描述' },
     { row: ['小雨回头', null, templateRow[2]], error: '景别仍是模板占位内容' },

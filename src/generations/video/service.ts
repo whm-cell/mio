@@ -485,14 +485,18 @@ export function createVideoGenerationService(
       mode: 'video_edit' | 'video_ref',
     ) {
       return admit(async () => {
-        const { route, modelId } = await currentSnapshot(
-          actor,
-          modelRef,
-          expectedCapabilitiesVersion,
-          mode,
-          writable,
-        );
-        return { driver: route.driver, modelId, parameters: route.paramSpec.parameters! };
+        const {
+          route,
+          modelId,
+          providerKind = 'onelink',
+        } = await currentSnapshot(actor, modelRef, expectedCapabilitiesVersion, mode, writable);
+        return {
+          providerKind,
+          vendor: route.vendor,
+          driver: route.driver,
+          modelId,
+          parameters: route.paramSpec.parameters!,
+        };
       });
     },
     preflightForBusiness(

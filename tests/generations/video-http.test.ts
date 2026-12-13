@@ -42,7 +42,7 @@ import { createMaterialService } from '../../src/materials/service.ts';
 import { MaterialStore } from '../../src/materials/store.ts';
 import { createCosStorage } from '../../src/integrations/cos.ts';
 import { createVideoProtocol } from '../../src/integrations/onelink/video/index.ts';
-import type { withPublicHttps } from '../../src/integrations/onelink/public-https.ts';
+import type { withPublicHttps } from '../../src/integrations/outbound/http.ts';
 import { ProviderError } from '../../src/providers/contracts.ts';
 import type { VideoAdmissionSnapshot, VideoRouteConfig } from '../../src/providers/contracts.ts';
 import {

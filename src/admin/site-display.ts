@@ -3,7 +3,7 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createLogger } from '@mio/foundation/logging';
 import { epochMs } from '@mio/foundation/time';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
-import { parsePublicHttpsUrl } from '../integrations/onelink/public-https.ts';
+import { parsePublicHttpsUrl } from '../integrations/outbound/http.ts';
 import { AdminError } from './contracts.ts';
 import type { SiteDisplaySettings, SiteDisplayUpdate, SiteMediaItem } from './contracts.ts';
 

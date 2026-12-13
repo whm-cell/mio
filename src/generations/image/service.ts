@@ -12,7 +12,7 @@ import type { GenerationConfig } from '../config.ts';
 import type { GenerationStore } from './store.ts';
 import { GenerationFiles } from './files.ts';
 import { createImageDecoder } from './decode.ts';
-import { createPublicHttpsDownloader } from '../../integrations/onelink/public-https.ts';
+import { createPublicHttpsDownloader } from '../../integrations/outbound/http.ts';
 import { GenerationError } from '../errors.ts';
 import { createGenerationAdmission } from './admission.ts';
 import { createGenerationRunner } from './runner.ts';

@@ -2037,7 +2037,7 @@ import { Agent, MockAgent, Response as UndiciResponse } from 'undici';
 import {
   createPublicHttpsDownloader,
   withPublicHttps,
-} from '../../src/integrations/onelink/public-https.ts';
+} from '../../src/integrations/outbound/http.ts';
 
 type Dependencies = NonNullable<Parameters<typeof withPublicHttps>[3]>;
 

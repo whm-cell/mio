@@ -469,6 +469,40 @@ it('restricts Veo to eight seconds and HappyHorse editing to its own parameters'
   expect(validateVideoParameters({ ...request, audioSetting: 'invented' }, edit)).toBe(false);
 });
 
+it.each([
+  [
+    'doubao-seedance-2.0',
+    { maxAudios: 3, maxInputs: 15, requiresVisual: true, maxTotalDurationMs: 15_000 },
+  ],
+  ['doubao-seedance-2-5-260628', { maxAudios: 10, maxInputs: 16, requiresVisual: false }],
+] as const)(
+  'projects reference audio limits only for supported %s full mode, outside the catalog',
+  (modelId, limits) => {
+    const ark = route(modelId);
+    const modes = videoCapabilityModes(ark, true, modelId);
+    expect(
+      modes.find(({ mode }) => mode === 'full')?.parameters.referenceAudioLimits,
+    ).toStrictEqual({
+      ...limits,
+      minDurationMs: 2000,
+      maxDurationMs: 15_000,
+      contentTypes: ['audio/mpeg', 'audio/wav'],
+    });
+    for (const entry of [
+      ...modes.filter(({ mode }) => mode !== 'full'),
+      ...videoCapabilityModes(ark, false, modelId),
+    ])
+      expect(entry.parameters).not.toHaveProperty('referenceAudioLimits');
+    expect(videoCapabilityModes(ark, true)).toStrictEqual(
+      ark.paramSpec.supportedModes.map((mode) => ({
+        mode,
+        supported: true,
+        parameters: ark.paramSpec.parameters,
+      })),
+    );
+  },
+);
+
 it('projects certified video only for Seedance full with a positive video and total input budget', () => {
   const seed = 'doubao-seedance-2-0';
   const resolved = resolveVideoRoute(storedRoute(legacyVideoRouteEntries([seed])[0]!));

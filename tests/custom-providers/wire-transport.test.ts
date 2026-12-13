@@ -7,12 +7,12 @@ import { customVideoTemplates } from '../../src/custom-providers/templates/video
 import { customVoiceTemplates } from '../../src/custom-providers/templates/voice.ts';
 import { submitAudio } from '../../src/integrations/onelink/audio.ts';
 import { createVideoProtocol } from '../../src/integrations/onelink/video/index.ts';
-import { singleUseSubmissionFetch } from '../../src/integrations/outbound/http.ts';
 import {
   createCustomProviderFetch,
   parseCustomProviderBaseUrl,
   parsePublicHttpsUrl,
-} from '../../src/integrations/onelink/public-https.ts';
+  singleUseSubmissionFetch,
+} from '../../src/integrations/outbound/http.ts';
 import { listenLoopback } from '../support/http-server.ts';
 
 const modelsUrl = 'https://gateway.example/v1/models';

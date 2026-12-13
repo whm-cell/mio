@@ -2,7 +2,7 @@ import { resolveImageWireSize } from '../../../generations/image/contracts.ts';
 import type { ImageInput, ImageRouteConfig } from '../../../generations/image/contracts.ts';
 import { createImageRequestTarget } from '../../outbound/image.ts';
 import { ONELINK_ORIGIN } from '../models.ts';
-import { withPublicHttps } from '../public-https.ts';
+import { withPublicHttps } from '../../outbound/http.ts';
 import {
   base64ImageResult,
   dataUrlFromBytes,

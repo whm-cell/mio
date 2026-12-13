@@ -17,7 +17,7 @@ import type {
   GenerationExecution,
   ImageBusinessHistory,
 } from '../../src/generations/image/execution.ts';
-import type { withPublicHttps } from '../../src/integrations/onelink/public-https.ts';
+import type { withPublicHttps } from '../../src/integrations/outbound/http.ts';
 import type { ModelRouteInput, ProviderPrincipal } from '../../src/providers/contracts.ts';
 import { findDynamicSceneDefinition } from '../../src/providers/scene-routing.ts';
 import { generationFixture } from '../generations/fixture.ts';

@@ -130,7 +130,7 @@ import {
 import { readOneLinkSsoConfig } from './integrations/onelink/sso.ts';
 import { readGenerationConfig } from './generations/config.ts';
 import { createGenerationStore } from './generations/image/store.ts';
-import { createPublicHttpsDownloader } from './integrations/onelink/public-https.ts';
+import { createPublicHttpsDownloader } from './integrations/outbound/http.ts';
 import { createGenerationService } from './generations/image/service.ts';
 import type { GenerationService } from './generations/image/service.ts';
 import { createGenerationHandler } from './generations/image/http.ts';

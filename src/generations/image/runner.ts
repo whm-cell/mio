@@ -17,6 +17,7 @@ import {
 import {
   createCustomProviderFetch,
   singleUseSubmissionFetch,
+  withPublicHttps,
 } from '../../integrations/outbound/http.ts';
 import {
   matchesImageSignature,
@@ -27,7 +28,6 @@ import type {
   ImageResult,
   ReadImage,
 } from '../../integrations/onelink/shared/index.ts';
-import { withPublicHttps } from '../../integrations/onelink/public-https.ts';
 import type { createImageDecoder } from './decode.ts';
 import type {
   GenerationExecution,

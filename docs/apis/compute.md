@@ -249,6 +249,8 @@ OpenAI 档位缺少 `1:1` 又省略比例时，受理前返回 400 `IMAGE_INPUT_
 
 成功：200 `{modelRef,capabilitiesVersion,available,unavailableReason,modes,cancellation}`。已上架型号返回规范的平台 UUID 引用。模式按平台目录、精确路由和已装配驱动投影，包含分型号、分模式参数限制。每个模式投影布尔 `mode.parameters.certifiedImages` 和 `mode.parameters.certifiedVideos`。图片能力沿用 Seedance `full` 模式的 `maxImages > 0` 声明，并要求已装配素材服务。视频能力要求已装配素材服务、当前 Seedance `full` 模式受支持且 `maxVideos > 0`。两种声明都要求正的总输入预算。该声明读取装配状态，提交时仍实时核验素材。例如 Vidu 比例仅在文生视频模式提供。路由声明的模式和对应媒体引用上限须与驱动实际载荷编码一致。缺少参数边界或声明尚无实际编码的路由保持不可用。目录或路由存在不代表已真实验证。已提交的旧任务沿用冻结协议查询和恢复。
 
+仅当 OneLink 火山方舟 Seedance 2.0 或 2.5 的 `full` 模式可用且支持参考音频时，`mode.parameters.referenceAudioLimits` 返回 `{maxAudios,maxInputs,requiresVisual,minDurationMs,maxDurationMs,contentTypes,maxTotalDurationMs?}`。音频数、总输入数和是否需要视觉素材随路由声明。单段时长为 2000–15000 毫秒，类型为 `audio/mpeg` 或 `audio/wav`。仅 2.0 有总时长上限 15000 毫秒。自定义模型、其他模式和模型目录均省略该字段。通用参考音频数量与视觉伴随要求仍取各模式的 `maxAudios` 和 `referenceAudioRequiresVisual`。
+
 错误：400 VIDEO_INPUT_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED、503 VIDEO_UNAVAILABLE。不可用成员正常返回 available=false，不暴露他人配置。已挂载查询入口但未装配视频执行器时，本人有效的自定义视频模型返回 `available=false`、`unavailableReason=ADAPTER_PENDING`、`modes=[]`。自定义服务商总开关或回环策略禁用时保留对应的 403 错误。
 
 副作用：只读能力，不访问供应商。

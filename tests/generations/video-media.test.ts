@@ -37,7 +37,7 @@ import type {
   VideoMaterializer,
   VideoProtocol,
 } from '../../src/generations/video/execution.ts';
-import type { withPublicHttps } from '../../src/integrations/onelink/public-https.ts';
+import type { withPublicHttps } from '../../src/integrations/outbound/http.ts';
 import { createCosStorage } from '../../src/integrations/cos.ts';
 import { authDatabase } from '../support/auth-database.ts';
 import { observeDirectorySync } from '../support/directory-sync.ts';

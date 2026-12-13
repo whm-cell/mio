@@ -26,7 +26,7 @@ import { createVideoGenerationService } from '../../src/generations/video/servic
 import { VideoGenerationStore } from '../../src/generations/video/store.ts';
 import { VideoSubmissionReceipts } from '../../src/generations/video/submission-receipts.ts';
 import { createVideoProtocol } from '../../src/integrations/onelink/video/index.ts';
-import type { withPublicHttps } from '../../src/integrations/onelink/public-https.ts';
+import type { withPublicHttps } from '../../src/integrations/outbound/http.ts';
 import type { CustomProviderAuthMode } from '../../src/providers/contracts.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
 import { createProviderService } from '../../src/providers/service.ts';

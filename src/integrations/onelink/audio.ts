@@ -6,7 +6,7 @@ import {
 import type { AudioAdmission, AudioParameters } from '../../audio/contracts.ts';
 import { createAudioRequestTarget } from '../outbound/audio.ts';
 import { ONELINK_ORIGIN } from './models.ts';
-import { withPublicHttps } from './public-https.ts';
+import { withPublicHttps } from '../outbound/http.ts';
 
 export interface AudioSupplierResult {
   bytes?: Uint8Array;

@@ -2,10 +2,6 @@ import { inspectChatResponse } from '../outbound/chat.ts';
 import type { ChatResponseFacts } from '../outbound/chat.ts';
 import { ONELINK_ORIGIN } from './models.ts';
 
-export { setCustomProviderAuth, supportsCustomChatAuth } from '../outbound/auth.ts';
-export { customChatTransport, isChatContextOverflow } from '../outbound/chat.ts';
-export type { ChatResponseFacts } from '../outbound/chat.ts';
-
 const SAFE_CHAT_PATH = /^\/[A-Za-z0-9._/-]+$/;
 
 /** A request-owned transport. No credentials, redirects or retries escape this destination. */

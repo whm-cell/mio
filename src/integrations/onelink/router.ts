@@ -11,7 +11,7 @@ import type {
 } from '../../generations/image/contracts.ts';
 import type { CustomProviderEndpoint } from '../../providers/contracts.ts';
 import { ASYNC_TASK_ID, createImageRequestTarget } from '../outbound/image.ts';
-import { withPublicHttps } from './public-https.ts';
+import { withPublicHttps } from '../outbound/http.ts';
 import { createRoutedKlingImageProtocol } from './kling/index.ts';
 import { ONELINK_ORIGIN } from './models.ts';
 import { submitOpenAiImage } from './openai/index.ts';

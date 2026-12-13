@@ -16,10 +16,10 @@ import {
   defaultRouteAsyncTransport,
 } from '../../src/integrations/onelink/router.ts';
 import type { ReadImage } from '../../src/integrations/onelink/router.ts';
-import type { withPublicHttps } from '../../src/integrations/onelink/public-https.ts';
 import {
   createCustomProviderFetch,
   createPublicHttpsDownloader,
+  type withPublicHttps,
 } from '../../src/integrations/outbound/http.ts';
 import type { CustomProviderEndpoint } from '../../src/providers/contracts.ts';
 import {

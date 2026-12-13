@@ -8,7 +8,7 @@ import { customProviderSchemaSQL } from '../../src/custom-providers/storage/sche
 import type { ImageDriver } from '../../src/generations/image/contracts.ts';
 import type { GenerationExecution } from '../../src/generations/image/execution.ts';
 import { ONELINK_ORIGIN } from '../../src/integrations/onelink/models.ts';
-import type { withPublicHttps } from '../../src/integrations/onelink/public-https.ts';
+import type { withPublicHttps } from '../../src/integrations/outbound/http.ts';
 import type { CustomProviderAuthMode } from '../../src/providers/contracts.ts';
 import { generationFixture } from '../generations/fixture.ts';
 import {

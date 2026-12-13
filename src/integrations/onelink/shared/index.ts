@@ -4,7 +4,7 @@ import type {
   ImageRouteConfig,
 } from '../../../generations/image/contracts.ts';
 import type { ImageQueryDiagnostics } from '../../../generations/image/execution.ts';
-import type { withPublicHttps } from '../public-https.ts';
+import type { withPublicHttps } from '../../outbound/http.ts';
 
 export interface ImageObservation {
   requestId?: string;

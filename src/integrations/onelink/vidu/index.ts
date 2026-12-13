@@ -1,7 +1,7 @@
 import type { ImageRouteConfig } from '../../../generations/image/contracts.ts';
 import { ASYNC_TASK_ID, createImageRequestTarget } from '../../outbound/image.ts';
 import { ONELINK_ORIGIN } from '../models.ts';
-import { withPublicHttps } from '../public-https.ts';
+import { withPublicHttps } from '../../outbound/http.ts';
 import {
   ASYNC_QUERY_FAILED,
   ASYNC_QUERY_RETRY,

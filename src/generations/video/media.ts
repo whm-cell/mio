@@ -10,7 +10,7 @@ import { dirname, join } from 'node:path';
 import type { VideoProbeCommandV1, VideoProbeMetadataV1 } from '@mio/compute-contracts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
 import { waitForObjectHead } from '../../assets/contracts.ts';
-import { withPublicHttps } from '../../integrations/onelink/public-https.ts';
+import { withPublicHttps } from '../../integrations/outbound/http.ts';
 import { VideoResultUrlExpired } from './execution.ts';
 import type { VideoExecution, VideoMaterializer } from './execution.ts';
 

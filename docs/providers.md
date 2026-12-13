@@ -120,7 +120,7 @@ Key 仅由凭据写入口接收。AES-256-GCM 使用随机 12 字节 nonce、16 
 
 个人隐藏按本人配置、原始模型 ID 和用途记录于 `mio_provider_model_preferences.hidden_credential_version`（可空 integer）。显式迁移幂等增列并验证 CHECK：隐藏版本为空，或大于零且 `enabled=false AND is_default=false`；历史行保持 NULL，启动只读核验列类型和约束，不自动迁移。
 
-隐藏前必须先停用；启用或无偏好行返回 `MODEL_MUST_BE_DISABLED`，已隐藏重复修改返回 `MODEL_HIDDEN`。隐藏事务保存当前 `credential_version`、清除该用途个人默认并递增配置修订。桥接仅在同用途无其它 OneLink 个人默认时清活动指向。个人目录按用途剔除隐藏项；多用途型号隐藏一个用途不影响其它用途，全部目录继续匹配未隐藏路由。发现原始快照不变，DTO 不暴露隐藏版本。对话、图片、视频、语音和音色准入仍由停用偏好阻断为 `MODEL_DISABLED`；平台托管 smart_upscale/inpaint/outpaint 和漫剧已受理任务复核不受个人隐藏影响。
+隐藏前必须先停用；启用或无偏好行返回 `MODEL_MUST_BE_DISABLED`，已隐藏重复修改返回 `MODEL_HIDDEN`。隐藏事务保存当前 `credential_version`、清除该用途个人默认并递增配置修订。桥接仅在同用途无其它 OneLink 个人默认时清活动指向。个人目录按用途剔除隐藏项；五类用途的默认解析在平台默认被本人隐藏时返回 `unavailableReason=MODEL_USER_HIDDEN`，区别于普通停用的 `MODEL_DISABLED` 和平台下架的 `MODEL_HIDDEN`。多服务商没有有效个人默认或其它卡平台匹配接管时，聚合默认返回 `modelRef=null, source=null, effective=false, unavailableReason=MODEL_USER_HIDDEN`；有其它有效默认覆盖时沿用该默认，无默认且非个人隐藏时仍为 `MODEL_DEFAULT_NOT_SET`。运行准入继续返回 `MODEL_DISABLED`，不把目录原因用作新增准入判断。多用途型号隐藏一个用途不影响其它用途，全部目录继续匹配未隐藏路由。发现原始快照不变，DTO 不暴露隐藏版本。对话、图片、视频、语音和音色准入仍由停用偏好阻断为 `MODEL_DISABLED`；平台托管 smart_upscale/inpaint/outpaint 和漫剧已受理任务复核不受个人隐藏影响。
 
 换 Key 后只有成功发现事务恢复 `hidden_credential_version < credential_version` 的偏好，清标记并启用；同版本重测（包括未测活先隐藏后的首次成功）、换 Key 测试失败均不恢复。未隐藏条目的停用、个人默认及自定义名称/描述保留；不解密比较新旧 Key。HTTP 仅接受 `hidden:true`，不提供反向开关或独立恢复接口，详见[模型 PATCH](apis/providers.md#patch-apiv1providersonelinkmodels)。
 

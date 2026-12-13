@@ -36,7 +36,7 @@ import type {
   ProviderState,
 } from './state.ts';
 import {
-  catalogView,
+  hasVisibleModelUsage,
   findModel,
   legacyReference,
   modelReferenceKey,
@@ -274,6 +274,15 @@ export class ProviderStore {
       return providerView(updated);
     });
   }
+  async hasPersonalDefault(owner: string, usage: Category): Promise<boolean> {
+    const { rows } = await this.pool.query<{ present: boolean }>(
+      `SELECT EXISTS(SELECT 1 FROM mio_provider_configs c
+        JOIN mio_provider_model_preferences p ON p.provider_id=c.id
+        WHERE c.owner_id=$1 AND p.usage=$2 AND p.is_default) AS present`,
+      [owner, usage],
+    );
+    return rows[0]!.present;
+  }
   async preference(
     owner: string,
     expected: number,
@@ -364,29 +373,17 @@ export class ProviderStore {
         );
       }
       if ('name' in patch || 'description' in patch) {
-        const platformEditable =
-          platform?.user_visible &&
-          (platform.category === 'music' ||
-            state.routes.some((route) => route.enabled && !route.operation.startsWith('audio.')));
-        const personalVoice =
-          personal?.raw_model_id &&
-          (platform ? platform.user_visible : !this.config.catalogWhitelist) &&
-          state.routes.some((route) => route.operation.startsWith('audio.'));
-        const rawModelId = platformEditable
-          ? platform.raw_model_id
-          : personalVoice
-            ? personal.raw_model_id
-            : null;
         if (
-          !rawModelId ||
-          !catalogView(
-            { ...state, platform_defaults: [] },
-            undefined,
+          !hasVisibleModelUsage(
+            platform,
+            personal,
+            state.routes,
+            state.preferences,
             Boolean(this.config.catalogWhitelist),
-            true,
-          ).items.some((item) => item.modelId === rawModelId)
+          )
         )
           throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_HIDDEN');
+        const rawModelId = platform?.raw_model_id ?? personal!.raw_model_id;
         await client.query(
           `INSERT INTO mio_provider_models(provider_id,raw_model_id,display_name,description_override)
            VALUES($1,$2,$4,$6)

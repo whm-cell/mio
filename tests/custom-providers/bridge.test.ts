@@ -233,6 +233,73 @@ it('clears the active OneLink pointer on a mixed preference write without reread
   ]);
 });
 
+it.each(['chat', 'voice', 'music'] as const)(
+  'preserves personally hidden platform default reason in aggregate %s unless custom takes over',
+  async (usage) => {
+    const f = await fixture();
+    const { actor, bridge, store } = f;
+    await f.setEnabled(true);
+    await bridge.save(actor, 0, 'synthetic-hidden-default');
+    if (usage === 'chat')
+      await store.importRoutes([makeChatRouteFixture('hidden-default', 'openai')]);
+    else if (usage === 'voice') {
+      await store.importRoutes([makeAudioRouteFixture('hidden-default')]);
+      f.discoverTransport.mockResolvedValueOnce(
+        Response.json({ data: [{ id: 'hidden-default' }] }),
+      );
+      await bridge.discover(actor);
+    } else
+      await f.pool.query(
+        "INSERT INTO mio_provider_catalog_models(raw_model_id,category,user_visible) VALUES('hidden-default','music',true)",
+      );
+    await f.pool.query(
+      'INSERT INTO mio_provider_platform_defaults(usage,raw_model_id) VALUES($1,$2)',
+      [usage, 'hidden-default'],
+    );
+    const ref = (await bridge.catalog(actor, usage)).items[0]!.modelRef;
+    const patch = async (value: Parameters<typeof bridge.preference>[3]) =>
+      bridge.preference(actor, (await store.current(actor.userId))!.revision, ref, {
+        usage,
+        ...value,
+      });
+    await patch({ enabled: false });
+    expect(
+      (await bridge.models(actor, usage)).defaults.find((d) => d.usage === usage),
+    ).toMatchObject({ unavailableReason: 'MODEL_DEFAULT_NOT_SET' });
+    const catalogRead = vi.spyOn(store, 'catalogState');
+    const defaultRead = vi.spyOn(store, 'hasPersonalDefault');
+    await patch({ hidden: true });
+    expect(catalogRead).not.toHaveBeenCalled();
+    expect(defaultRead).toHaveBeenCalledWith(actor.userId, usage);
+    expect(
+      (await bridge.models(actor, usage)).defaults.find((d) => d.usage === usage),
+    ).toMatchObject({
+      modelRef: null,
+      source: null,
+      effective: false,
+      unavailableReason: 'MODEL_USER_HIDDEN',
+    });
+    if (usage === 'chat')
+      await expect(bridge.selectChat(actor)).rejects.toMatchObject({
+        code: 'MODEL_DEFAULT_NOT_SET',
+      });
+    const card = await f.card('Override');
+    const { model } = await f.custom.createModel(actor.userId, card.id, {
+      rawModelId: 'other-default',
+      usage,
+      isDefault: true,
+      ...(usage === 'voice' ? { driver: 'minimax-tts', operation: 'audio.tts' } : {}),
+    });
+    expect(
+      (await bridge.models(actor, usage)).defaults.find((d) => d.usage === usage),
+    ).toMatchObject({
+      modelRef: model.modelRef,
+      source: 'user',
+      unavailableReason: usage === 'music' ? 'ADAPTER_PENDING' : null,
+    });
+  },
+);
+
 it('hiding clears only the removed OneLink default and projects model counts', async () => {
   const f = await fixture();
   const { actor, bridge, custom, store } = f;
@@ -247,6 +314,9 @@ it('hiding clears only the removed OneLink default and projects model counts', a
     );
   await patch('keep', { isDefault: true });
   const active = await custom.activeDefaults(actor.userId);
+  expect(await store.hasPersonalDefault(actor.userId, 'chat')).toBe(true);
+  expect(await store.hasPersonalDefault(actor.userId, 'voice')).toBe(false);
+  expect(await store.hasPersonalDefault(randomUUID(), 'chat')).toBe(false);
   await patch('hide', { enabled: false });
   await patch('hide', { hidden: true });
   expect(await custom.activeDefaults(actor.userId)).toEqual(active);
@@ -256,6 +326,7 @@ it('hiding clears only the removed OneLink default and projects model counts', a
   await patch('keep', { hidden: true });
   expect(await custom.activeDefaults(actor.userId)).toEqual([]);
   expect((await bridge.providers(actor)).onelink!.modelCount).toBe(0);
+  expect(await store.hasPersonalDefault(actor.userId, 'chat')).toBe(false);
 });
 
 it('freezes the selected custom credential and endpoint, isolates owners and gates each later dispatch', async () => {

@@ -254,24 +254,62 @@ function catalogContext(state: ProviderCatalogState, videoRuntime: boolean) {
   };
 }
 
+export function isUsageHidden(preferences: readonly ModelPreference[], usage: Category) {
+  return preferences.some((pref) => pref.usage === usage && pref.hidden_credential_version != null);
+}
+
+/** Per-model visibility only: no account readiness, defaults or response projection. */
+export function hasVisibleModelUsage(
+  platform: PlatformCatalogModelRecord | undefined,
+  personal: ModelRecord | undefined,
+  routes: readonly PlatformRouteRecord[],
+  preferences: readonly ModelPreference[],
+  whitelist: boolean,
+  usage?: Category,
+): boolean {
+  if (platform ? !platform.user_visible : whitelist) return false;
+  const visible = (category: Category) => !isUsageHidden(preferences, category);
+  if ((!usage || usage === 'music') && platform?.category === 'music' && visible('music'))
+    return true;
+  if (
+    (!usage || usage === 'voice') &&
+    personal?.raw_model_id &&
+    visible('voice') &&
+    (routes.find((route) => route.classification === 'voice')?.classification ??
+      platform?.category) === 'voice'
+  )
+    return true;
+  return Boolean(
+    platform &&
+    routes.some(
+      (route) =>
+        route.enabled &&
+        route.classification !== 'voice' &&
+        route.classification !== 'music' &&
+        (!usage || route.classification === usage) &&
+        visible(route.classification),
+    ),
+  );
+}
+
 function* routedModelCandidates(context: CatalogContext, category?: Category) {
   for (const platform of context.catalog.values()) {
-    if (!platform.user_visible) continue;
     const id = platform.raw_model_id;
     const declaration = context.routes
       .get(id)
       ?.find(
         (route) =>
-          route.enabled &&
           route.classification !== 'voice' &&
           route.classification !== 'music' &&
           (!category || route.classification === category) &&
-          !context.preferences
-            .get(id)
-            ?.some(
-              (pref) =>
-                pref.usage === route.classification && pref.hidden_credential_version != null,
-            ),
+          hasVisibleModelUsage(
+            platform,
+            context.models.get(id),
+            [route],
+            context.preferences.get(id) ?? [],
+            context.whitelist,
+            route.classification,
+          ),
       );
     if (declaration) yield { platform, personal: context.models.get(id), declaration };
   }
@@ -371,27 +409,32 @@ export function resolveModelDefault(
       const visible = model ? model.user_visible : !whitelist;
       if (!visible) key = undefined;
       else if (personal && (saved || personal.first_seen_at !== null)) key = personal.model_key;
-      reason ??= voiceTtsAvailability(
-        row,
-        personal,
-        model,
-        operationRoute(state.routes, id, 'audio.tts'),
-        whitelist,
-        preference?.enabled,
-      ).reason;
+      reason ??=
+        preference?.hidden_credential_version != null
+          ? 'MODEL_USER_HIDDEN'
+          : voiceTtsAvailability(
+              row,
+              personal,
+              model,
+              operationRoute(state.routes, id, 'audio.tts'),
+              whitelist,
+              preference?.enabled,
+            ).reason;
     } else {
       if (usage === 'music' && !model?.user_visible) key = undefined;
       reason ??= !model?.user_visible
         ? 'MODEL_HIDDEN'
         : usage === 'music' && model.category !== 'music'
           ? 'MODEL_USAGE_UNSUPPORTED'
-          : preference?.enabled === false
-            ? 'MODEL_DISABLED'
-            : usage === 'music'
-              ? 'ADAPTER_PENDING'
-              : saved
-                ? platformRouteError(route, preference, videoRuntime)
-                : platformDefaultRouteError(route, videoRuntime);
+          : preference?.hidden_credential_version != null
+            ? 'MODEL_USER_HIDDEN'
+            : preference?.enabled === false
+              ? 'MODEL_DISABLED'
+              : usage === 'music'
+                ? 'ADAPTER_PENDING'
+                : saved
+                  ? platformRouteError(route, preference, videoRuntime)
+                  : platformDefaultRouteError(route, videoRuntime);
     }
     const currentRef = key ? modelReference(key) : null;
     // A recreated catalog row can have a new reference while the old selection is unavailable.
@@ -627,41 +670,38 @@ export function catalogView(
   if (!category || category === 'voice') {
     for (const model of state.models) {
       const id = model.raw_model_id;
-      if (
-        id === null ||
-        context.preferences
-          .get(id)
-          ?.some((pref) => pref.usage === 'voice' && pref.hidden_credential_version != null)
-      )
-        continue;
+      if (id === null) continue;
       const platform = context.catalog.get(id);
-      if (platform ? !platform.user_visible : context.whitelist) continue;
-      const declaration = context.routes.get(id)?.find((route) => route.classification === 'voice');
-      const classification = declaration?.classification ?? platform?.category;
-      if (classification !== 'voice') continue;
-      items.set(
-        model.model_key,
-        modelItem(
-          context,
+      if (
+        !hasVisibleModelUsage(
           platform,
           model,
-          declaration,
-          classification,
-          model.model_key,
-          id,
-          defaults,
-        ),
+          context.routes.get(id) ?? [],
+          context.preferences.get(id) ?? [],
+          context.whitelist,
+          'voice',
+        )
+      )
+        continue;
+      const declaration = context.routes.get(id)?.find((route) => route.classification === 'voice');
+      items.set(
+        model.model_key,
+        modelItem(context, platform, model, declaration, 'voice', model.model_key, id, defaults),
       );
     }
   }
   if (!category || category === 'music') {
     for (const platform of context.catalog.values()) {
-      if (!platform.user_visible || platform.category !== 'music') continue;
       const id = platform.raw_model_id;
       if (
-        context.preferences
-          .get(id)
-          ?.some((pref) => pref.usage === 'music' && pref.hidden_credential_version != null)
+        !hasVisibleModelUsage(
+          platform,
+          context.models.get(id),
+          context.routes.get(id) ?? [],
+          context.preferences.get(id) ?? [],
+          context.whitelist,
+          'music',
+        )
       )
         continue;
       items.set(

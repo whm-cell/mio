@@ -1,3 +1,4 @@
+import { legacyVideoRouteEntries } from '../../scripts/service/legacy-video-routes.ts';
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { catalogView, modelReference } from '../../src/providers/catalog.ts';
@@ -37,6 +38,57 @@ async function fixture() {
   };
   return { ...f, ref, other, patch, refresh };
 }
+
+it('rejects direct preference writes without usage before advancing revision', async () => {
+  const f = await fixture();
+  const before = (await f.store.current(f.actor.userId))!;
+  for (const patch of [{ hidden: true }, { enabled: false }, { isDefault: true }] as const) {
+    expect(() => f.service.preference(f.actor, before.revision, f.ref, patch)).toThrow(
+      'MODEL_USAGE_REQUIRED',
+    );
+  }
+  expect((await f.store.current(f.actor.userId))!.revision).toBe(before.revision);
+});
+
+it.each(['chat', 'image', 'video', 'voice', 'music'] as const)(
+  'reports a personally hidden platform default explicitly for %s',
+  async (usage) => {
+    const f = await fixture();
+    const id = 'batch-a';
+    if (usage === 'image' || usage === 'video')
+      await f.store.importRoutes([
+        {
+          ...(usage === 'image'
+            ? findFixtureRoute('gpt-image-2', 'image.generate')
+            : legacyVideoRouteEntries(['video-kling-v3'])[0]!),
+          rawModelId: id,
+        },
+      ]);
+    if (usage === 'voice') await f.store.importRoutes([makeAudioRouteFixture(id)]);
+    if (usage === 'music')
+      await f.pool.query(
+        "UPDATE mio_provider_catalog_models SET category='music' WHERE raw_model_id=$1",
+        [id],
+      );
+    await f.pool.query(
+      'INSERT INTO mio_provider_platform_defaults(usage,raw_model_id) VALUES($1,$2)',
+      [usage, id],
+    );
+    const ref = (await f.service.catalog(f.actor, usage)).items[0]!.modelRef;
+    await f.patch(ref, { usage, enabled: false });
+    expect(
+      (await f.service.catalog(f.actor, usage)).defaults.find((d) => d.usage === usage),
+    ).toMatchObject({ source: 'platform', unavailableReason: 'MODEL_DISABLED' });
+    await f.patch(ref, { usage, hidden: true });
+    expect(
+      (await f.service.catalog(f.actor, usage)).defaults.find((d) => d.usage === usage),
+    ).toMatchObject({
+      source: 'platform',
+      effective: false,
+      unavailableReason: 'MODEL_USER_HIDDEN',
+    });
+  },
+);
 
 it('migrates idempotently, validates the exact constraint and rejects illegal hidden rows', async () => {
   const f = await fixture();

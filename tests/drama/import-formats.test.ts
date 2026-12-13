@@ -76,6 +76,152 @@ describe('剧本原件', () => {
   });
 });
 
+describe('Excel 分镜模板', () => {
+  const templateRow = [
+    1,
+    '请输入',
+    '请从括号中选择填入（全景、中景、近景、特写）',
+    '请从括号中选择填入（固定镜头、跟拍镜头、环绕镜头、缓推镜头、缓拉镜头、左摇镜头、右摇镜头、左移镜头、右移镜头、上升镜头、下降镜头）',
+    '请从括号中选择填入（平视拍摄、仰视拍摄、俯视拍摄、左侧45度拍摄、右侧45度拍摄、正面视角拍摄、背面视角拍摄、侧面视角拍摄、过肩镜头拍摄、主观镜头拍摄）',
+    '请从括号中选择填入（三分法构图、）中心构图、前景构图、对角线构图、对称构图、框架构图、三角形构图、留白构图、引导线构图）',
+    '请输入',
+    '请输入',
+    '旁白：\u00a0内容\n角色A：内容\n角色B：内容',
+    '3s',
+  ] as const;
+  const secondSheet = { name: '02.单集名称', rows: [storyboardHeaders, templateRow] };
+
+  it('原样双表模板跳过所有示例后没有有效工作表', () => {
+    const bytes = storyboardWorkbook(
+      [{ ...secondSheet, name: '01.单集名称' }, secondSheet],
+      'shared',
+    );
+    expect(() => parseStoryboardWorkbook(bytes, 'project')).toThrow(
+      expect.objectContaining({ ...invalid, message: expect.stringContaining('有效工作表') }),
+    );
+  });
+
+  it.each(['project', 'episode'] as const)(
+    '%s 跳过占位行和占位表，按原行号保留真实镜头',
+    (scope) => {
+      const bytes = storyboardWorkbook(
+        [
+          {
+            name: '01.单集名称',
+            rows: [storyboardHeaders, templateRow, [null, '推门'], [2, '进屋'], [null, '落座']],
+          },
+          secondSheet,
+        ],
+        'shared',
+      );
+      expect(parseStoryboardWorkbook(bytes, scope)).toMatchObject([
+        {
+          episodeNumber: 1,
+          shots: [
+            { shotNumber: 1, description: '推门', sourceRow: { sheetNumber: 1, rowNumber: 3 } },
+            { shotNumber: 2, description: '进屋', sourceRow: { rowNumber: 4 } },
+            { shotNumber: 3, description: '落座', sourceRow: { rowNumber: 5 } },
+          ],
+        },
+      ]);
+    },
+  );
+
+  it('按别名表头识别稀疏占位行，示例中的文本镜号不与真实镜号冲突', () => {
+    const bytes = storyboardWorkbook([
+      {
+        name: '初遇',
+        rows: [
+          ['时长', '镜号', '画面', '对白'],
+          [' 5S ', '1', null, '角色A：内容'],
+          ['5s', 1, '小雨回头'],
+        ],
+      },
+    ]);
+    expect(parseStoryboardWorkbook(bytes, 'episode')).toMatchObject([
+      { shots: [{ shotNumber: 1, description: '小雨回头', sourceRow: { rowNumber: 3 } }] },
+    ]);
+  });
+
+  it.each([
+    { row: [null, '小雨：到了'], error: '缺少画面描述' },
+    { row: ['小雨回头', null, templateRow[2]], error: '景别仍是模板占位内容' },
+    { row: [null, null, null, '原表备注'], error: '缺少画面描述' },
+    { row: ['请输入', null, null, '原表备注'], error: '画面描述仍是模板占位内容' },
+  ])('已有有效镜头时仍拒绝半填行或带备注的行 $row', ({ row, error }) => {
+    const bytes = storyboardWorkbook([
+      { name: '初遇', rows: [['画面描述', '台词分配', '景别', '备注'], ['街口'], row] },
+    ]);
+    expect(() => parseStoryboardWorkbook(bytes, 'project')).toThrow(
+      expect.objectContaining({ ...invalid, message: expect.stringContaining(error) }),
+    );
+  });
+
+  it.each([
+    [1, 2],
+    [9, '小雨：到了'],
+    [10, 5],
+    [10, '5秒'],
+  ])('仅将模板第 %i 列改成 %s 也不能跳过整行', (column, value) => {
+    const row: (string | number)[] = [...templateRow];
+    row[column - 1] = value;
+    const bytes = storyboardWorkbook([
+      { name: '初遇', rows: [storyboardHeaders, row, [null, '街口']] },
+    ]);
+    expect(() => parseStoryboardWorkbook(bytes, 'project')).toThrow(
+      expect.objectContaining({
+        ...invalid,
+        message: expect.stringContaining('画面描述仍是模板占位内容'),
+      }),
+    );
+  });
+
+  it('读取 ml_template 双集的固定镜头、旁白、嵌套冒号与 4s–7s 时长', () => {
+    const fixed = ['全景', '固定镜头', '平视拍摄', '中心构图', '日光', '风声'];
+    const push = ['近景', '缓推镜头', '平视拍摄', '三分法构图', '暖光', null];
+    const bytes = storyboardWorkbook([
+      {
+        name: '01.重阳糕奇遇(上)',
+        rows: [
+          storyboardHeaders,
+          [1, '众人停下筷子', ...fixed, '（全场寂静）', '4s'],
+          [2, '小李子端起重阳糕', ...push, '小李子：（内心：这糕有古怪）', '5s'],
+        ],
+      },
+      {
+        name: '02.重阳糕奇遇(下)',
+        rows: [
+          storyboardHeaders,
+          [1, '众人围上来', ...fixed, null, '6s'],
+          [2, '盘底露出字迹', ...push, '小李子：快看！', '7s'],
+        ],
+      },
+    ]);
+    expect(parseStoryboardWorkbook(bytes, 'project')).toMatchObject([
+      {
+        episodeNumber: 1,
+        title: '重阳糕奇遇(上)',
+        shots: [
+          {
+            cameraMotion: '固定机位',
+            dialogues: [{ speaker: '旁白', text: '（全场寂静）' }],
+            durationSeconds: 4,
+          },
+          { dialogues: [{ speaker: '小李子', text: '（内心：这糕有古怪）' }], durationSeconds: 5 },
+        ],
+      },
+      {
+        episodeNumber: 2,
+        title: '重阳糕奇遇(下)',
+        shots: [
+          { cameraMotion: '固定机位', durationSeconds: 6 },
+          { dialogues: [{ speaker: '小李子', text: '快看！' }], durationSeconds: 7 },
+        ],
+      },
+    ]);
+  });
+});
+
 describe('Excel 分镜原件', () => {
   it('按工作簿顺序解析共享字符串、显式集号、稀疏行和台词', () => {
     const workbook = storyboardWorkbook(

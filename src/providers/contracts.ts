@@ -133,6 +133,7 @@ export interface ProviderView {
 export interface ModelPreference {
   raw_model_id: string;
   model_ref: string | null;
+  hidden_credential_version?: number | null;
   usage: Category;
   enabled: boolean;
   is_default: boolean;

@@ -233,6 +233,31 @@ it('clears the active OneLink pointer on a mixed preference write without reread
   ]);
 });
 
+it('hiding clears only the removed OneLink default and projects model counts', async () => {
+  const f = await fixture();
+  const { actor, bridge, custom, store } = f;
+  await bridge.save(actor, 0, 'synthetic-hide-key');
+  await store.importRoutes(['keep', 'hide'].map((id) => makeChatRouteFixture(id, 'openai')));
+  const patch = async (id: string, value: Parameters<typeof bridge.preference>[3]) =>
+    bridge.preference(
+      actor,
+      (await store.current(actor.userId))!.revision,
+      'onelink:chat:' + id,
+      value,
+    );
+  await patch('keep', { isDefault: true });
+  const active = await custom.activeDefaults(actor.userId);
+  await patch('hide', { enabled: false });
+  await patch('hide', { hidden: true });
+  expect(await custom.activeDefaults(actor.userId)).toEqual(active);
+  expect((await bridge.providers(actor)).onelink!.modelCount).toBe(1);
+  expect((await bridge.models(actor, 'chat')).items.map((m) => m.modelId)).toEqual(['keep']);
+  await patch('keep', { enabled: false });
+  await patch('keep', { hidden: true });
+  expect(await custom.activeDefaults(actor.userId)).toEqual([]);
+  expect((await bridge.providers(actor)).onelink!.modelCount).toBe(0);
+});
+
 it('freezes the selected custom credential and endpoint, isolates owners and gates each later dispatch', async () => {
   const f = await fixture();
   const { actor, bridge } = f;

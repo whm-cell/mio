@@ -265,7 +265,13 @@ function* routedModelCandidates(context: CatalogContext, category?: Category) {
           route.enabled &&
           route.classification !== 'voice' &&
           route.classification !== 'music' &&
-          (!category || route.classification === category),
+          (!category || route.classification === category) &&
+          !context.preferences
+            .get(id)
+            ?.some(
+              (pref) =>
+                pref.usage === route.classification && pref.hidden_credential_version != null,
+            ),
       );
     if (declaration) yield { platform, personal: context.models.get(id), declaration };
   }
@@ -621,7 +627,13 @@ export function catalogView(
   if (!category || category === 'voice') {
     for (const model of state.models) {
       const id = model.raw_model_id;
-      if (id === null) continue;
+      if (
+        id === null ||
+        context.preferences
+          .get(id)
+          ?.some((pref) => pref.usage === 'voice' && pref.hidden_credential_version != null)
+      )
+        continue;
       const platform = context.catalog.get(id);
       if (platform ? !platform.user_visible : context.whitelist) continue;
       const declaration = context.routes.get(id)?.find((route) => route.classification === 'voice');
@@ -646,6 +658,12 @@ export function catalogView(
     for (const platform of context.catalog.values()) {
       if (!platform.user_visible || platform.category !== 'music') continue;
       const id = platform.raw_model_id;
+      if (
+        context.preferences
+          .get(id)
+          ?.some((pref) => pref.usage === 'music' && pref.hidden_credential_version != null)
+      )
+        continue;
       items.set(
         platform.model_key,
         modelItem(

@@ -36,6 +36,7 @@ import type {
   ProviderState,
 } from './state.ts';
 import {
+  catalogView,
   findModel,
   legacyReference,
   modelReferenceKey,
@@ -71,6 +72,7 @@ export interface SettingsPatch {
   defaultVideoWatermark?: boolean;
 }
 export interface ModelPatch {
+  hidden?: true;
   enabled?: boolean;
   isDefault?: boolean;
   usage?: Category;
@@ -284,7 +286,7 @@ export class ProviderStore {
       if (
         patch.isDefault === false &&
         usage !== undefined &&
-        !('enabled' in patch || 'name' in patch || 'description' in patch)
+        !('enabled' in patch || 'name' in patch || 'description' in patch || 'hidden' in patch)
       ) {
         await client.query(
           'UPDATE mio_provider_model_preferences SET is_default=false,updated_at=now() WHERE provider_id=$1 AND usage=$2 AND is_default',
@@ -301,7 +303,10 @@ export class ProviderStore {
       ).rows[0]!;
       const platform = state.catalog_models[0];
       const personal = state.models[0];
-      if (usage && ('enabled' in patch || 'isDefault' in patch)) {
+      if (usage && ('enabled' in patch || 'isDefault' in patch || patch.hidden)) {
+        const old = state.preferences.find((p) => p.usage === usage);
+        if (old?.hidden_credential_version != null)
+          throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_HIDDEN');
         const reason =
           usage === 'voice'
             ? voiceTtsAvailability(
@@ -323,7 +328,17 @@ export class ProviderStore {
                   )));
         if (reason) throw new ProviderError(HTTP_STATUS.CONFLICT, reason);
         const target = usage === 'voice' ? personal! : platform!;
-        const old = state.preferences.find((p) => p.usage === usage);
+        if (patch.hidden) {
+          if (old?.enabled !== false)
+            throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_MUST_BE_DISABLED');
+          await client.query(
+            `UPDATE mio_provider_model_preferences SET hidden_credential_version=$4,
+              enabled=false,is_default=false,updated_at=now()
+              WHERE provider_id=$1 AND raw_model_id=$2 AND usage=$3`,
+            [row.id, target.raw_model_id, usage, row.credential_version],
+          );
+          return this.advancePreferenceRevision(client, row.id);
+        }
         const enabled = patch.enabled ?? old?.enabled ?? true;
         if (patch.isDefault && !enabled)
           throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_DISABLED');
@@ -362,7 +377,16 @@ export class ProviderStore {
           : personalVoice
             ? personal.raw_model_id
             : null;
-        if (!rawModelId) throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_HIDDEN');
+        if (
+          !rawModelId ||
+          !catalogView(
+            { ...state, platform_defaults: [] },
+            undefined,
+            Boolean(this.config.catalogWhitelist),
+            true,
+          ).items.some((item) => item.modelId === rawModelId)
+        )
+          throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_HIDDEN');
         await client.query(
           `INSERT INTO mio_provider_models(provider_id,raw_model_id,display_name,description_override)
            VALUES($1,$2,$4,$6)
@@ -634,6 +658,12 @@ export class ProviderStore {
       if (row.latest_refresh_seq !== start.latest_refresh_seq)
         throw new ProviderError(HTTP_STATUS.CONFLICT, 'PROVIDER_REFRESH_SUPERSEDED');
       if (discovery.status === 'connected') {
+        await client.query(
+          `UPDATE mio_provider_model_preferences SET hidden_credential_version=NULL,
+            enabled=true,updated_at=now() WHERE provider_id=$1
+            AND hidden_credential_version IS NOT NULL AND hidden_credential_version < $2`,
+          [row.id, row.credential_version],
+        );
         const version = (row.catalog_version ?? 0) + 1;
         await client.query(
           `UPDATE mio_provider_models SET membership_state='removed'

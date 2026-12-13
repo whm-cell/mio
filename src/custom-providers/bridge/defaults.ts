@@ -126,7 +126,11 @@ export function chooseProviderDefault(
     modelRef: selected?.modelRef ?? null,
     source: personalDefault ? 'user' : platformDefault ? 'platform' : null,
     effective: selected?.reason === null,
-    unavailableReason: selected ? selected.reason : 'MODEL_DEFAULT_NOT_SET',
+    unavailableReason: selected
+      ? selected.reason
+      : oneLinkView.source === 'platform' && oneLinkView.unavailableReason === 'MODEL_USER_HIDDEN'
+        ? 'MODEL_USER_HIDDEN'
+        : 'MODEL_DEFAULT_NOT_SET',
     platformModelRef: platformDefault?.modelRef ?? oneLinkView.platformModelRef,
     personalFallback:
       !personalDefault && platformDefault?.providerKind === 'onelink'

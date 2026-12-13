@@ -281,13 +281,17 @@ chat `adaptation.metadata.inputModalities` 是部署声明的输入类型，缺�
 
 身份：当前登录用户。
 
-输入：`{modelRef,expectedRevision,name?,description?,usage?,enabled?,isDefault?}`，至少一个展示字段或布尔偏好。展示字段接受字符串或 null，分别最多 100、500 个 Unicode 字符；null 清除覆盖，省略不变，空字符串保留为覆盖。JSON 解码后的字符串拒绝 NUL 和未配对的 UTF-16 代理项；原始正文沿共同 JSON 读取流程解码，不额外严格校验 UTF-8 字节。仅编辑展示字段无需 usage 或运行资格，可为可见的平台型号首次保存个人覆盖。修改偏好时新稳定引用须指定 usage；旧 `onelink:<category>:<rawId>` 可用其 category 表达旧用途，raw ID 无损解析。usage 接受五类业务用途。语音使用本人发现条目的引用，音乐使用平台稳定引用。没有偏好字段时不得单独提供 usage。
+输入：`{modelRef,expectedRevision,name?,description?,usage?,enabled?,isDefault?,hidden?}`，至少一个展示字段或布尔偏好。展示字段接受字符串或 null，分别最多 100、500 个 Unicode 字符；null 清除覆盖，省略不变，空字符串保留为覆盖。JSON 解码后的字符串拒绝 NUL 和未配对的 UTF-16 代理项；原始正文沿共同 JSON 读取流程解码，不额外严格校验 UTF-8 字节。仅编辑展示字段无需 usage 或运行资格，可为可见的平台型号首次保存个人覆盖。修改偏好时新稳定引用须指定 usage；旧 `onelink:<category>:<rawId>` 可用其 category 表达旧用途，raw ID 无损解析。usage 接受五类业务用途。语音使用本人发现条目的引用，音乐使用平台稳定引用。没有偏好字段时不得单独提供 usage。
 
 只提交 `{modelRef,expectedRevision,isDefault:false,usage?}` 时按用途清除个人默认。五类用途均接受 null 或空字符串作为 `modelRef`，此时必须显式提供 `usage`。使用旧引用可省略 `usage`，沿用引用中的用途。其它修改须提供目标的字符串引用。
 
 成功：200 ProviderView。同用途至多一个个人默认。设默认须目标符合对应用途的可选资格，原子清除同用途旧个人默认。音乐可用可见平台条目设置默认、启停及编辑名称和描述。禁用保留个人默认目标，下次读取重新计算有效默认。纯清除在配置行锁和修订检查通过后执行，即使原目标已下架、停用或删除仍可清除并递增 revision。携带 `enabled`、`name`、`description` 或 `isDefault:true` 时继续核验相应模型资格。
 
-错误：400 MODEL_USAGE_REQUIRED，404 PROVIDER_NOT_CONFIGURED，409 PROVIDER_DISABLED、PROVIDER_AUTH_REJECTED、MODEL_NOT_FOUND、MODEL_HIDDEN、LEGACY_MODEL_REF_INVALID、ADAPTER_PENDING、MODEL_ROUTE_DISABLED、MODEL_USAGE_UNSUPPORTED、MODEL_DISABLED 或 PROVIDER_REVISION_CONFLICT。语音路径仍保留发现资格错误。
+个人隐藏提交 `{modelRef,usage,hidden:true,expectedRevision}`。`modelRef` 必须是非空字符串，`expectedRevision` 沿用整数修订规则；新引用必须提供合法 `usage`，旧用途引用可省略。`hidden` 仅接受布尔 true；false、非布尔值、与 `enabled/isDefault/name/description` 混传均返回 400 BODY_INVALID。已隐藏返回 409 MODEL_HIDDEN。新隐藏目标须先通过对应用途资格核验；资格通过后若无偏好行或并非 `enabled=false`，返回 409 MODEL_MUST_BE_DISABLED。隐藏在同一事务写入当前凭据版本、保持停用、清除该条目的个人默认并递增配置 revision，返回 200 ProviderView。同用途另有 OneLink 个人默认时不清其活动指向；否则同步清除 OneLink 活动默认。隐藏后该用途不进入个人目录或聚合 modelCount；五类用途的平台默认若被本人隐藏，默认条目的 `unavailableReason` 为 `MODEL_USER_HIDDEN`（普通停用仍为 `MODEL_DISABLED`，平台下架仍为 `MODEL_HIDDEN`）。多服务商未选出有效个人默认或其它卡的平台匹配默认时，返回 `modelRef:null, source:null, effective:false, unavailableReason:"MODEL_USER_HIDDEN"`；有其它有效默认接管时不返回该原因，其余无默认场景仍为 `MODEL_DEFAULT_NOT_SET`。运行准入仍按停用返回 `MODEL_DISABLED`，但不改变 `discovery.ids`，响应不暴露隐藏凭据版本。已隐藏用途不能修改启停或设为默认；模型所有可见用途均已隐藏时不能改名或改描述。纯清除默认仍幂等放行。
+
+只有保存 Key 后凭据版本增加，且随后测试成功，才恢复早于当前凭据版本隐藏的偏好：清除隐藏标记并启用，不重设个人默认。相同 Key 版本重测（包括隐藏后首次测活）或换 Key 测试失败不恢复；未隐藏条目的个人停用、默认与所有展示覆盖保留。不提供 `hidden:false`、DELETE 模型路由或独立恢复接口。
+
+错误：400 BODY_INVALID、MODEL_USAGE_REQUIRED，404 PROVIDER_NOT_CONFIGURED，409 MODEL_MUST_BE_DISABLED、PROVIDER_DISABLED、PROVIDER_AUTH_REJECTED、MODEL_NOT_FOUND、MODEL_HIDDEN、LEGACY_MODEL_REF_INVALID、ADAPTER_PENDING、MODEL_ROUTE_DISABLED、MODEL_USAGE_UNSUPPORTED、MODEL_DISABLED 或 PROVIDER_REVISION_CONFLICT。语音路径仍保留发现资格错误。
 
 副作用：配置行锁内核对 owner 和 revision，在同一 OneLink 事务修改本人展示信息及用途偏好，组合请求失败不保存任何部分。设为个人默认成功后，桥接服务同步该用途的全站活动指向。纯偏好写入不建个人模型行；展示覆盖按配置和 raw ID 写入。平台模型、路由及验证由各自权威入口维护。部署适配入口见业务规范，无对应普通用户 HTTP 管理入口。
 

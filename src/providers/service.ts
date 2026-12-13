@@ -630,7 +630,7 @@ export function createProviderService(
       assertOpen();
       const usage =
         patch.usage ?? (modelRef === null ? undefined : legacyReference(modelRef)?.usage);
-      if (('enabled' in patch || 'isDefault' in patch) && !usage)
+      if (('enabled' in patch || 'isDefault' in patch || patch.hidden) && !usage)
         throw new ProviderError(HTTP_STATUS.BAD_REQUEST, 'MODEL_USAGE_REQUIRED');
       return store.preference(actor.userId, expected, modelRef, usage, patch);
     },

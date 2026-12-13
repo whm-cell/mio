@@ -41,7 +41,7 @@ const ONELINK_SORT_ORDER = -2_147_483_649;
 
 export function createProviderBridge(
   onelink: ProviderService,
-  oneLinkStore: Pick<ProviderStore, 'get' | 'catalogState'>,
+  oneLinkStore: Pick<ProviderStore, 'get' | 'catalogState' | 'hasPersonalDefault'>,
   custom: CustomProviderStore,
   whitelist: boolean,
   videoRuntime: boolean,
@@ -240,6 +240,10 @@ export function createProviderBridge(
       const saved = await onelink.preference(actor, expected, modelRef, patch);
       const usage =
         patch.usage ?? (modelRef === null ? undefined : legacyReference(modelRef)?.usage);
+      if (usage !== undefined && patch.hidden) {
+        if (!(await oneLinkStore.hasPersonalDefault(actor.userId, usage)))
+          await custom.writeOneLinkDefault(actor.userId, usage, saved.id, false);
+      }
       if (usage !== undefined && patch.isDefault !== undefined)
         await custom.writeOneLinkDefault(actor.userId, usage, saved.id, patch.isDefault);
       return saved;

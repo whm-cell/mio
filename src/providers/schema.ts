@@ -316,6 +316,19 @@ CREATE TABLE IF NOT EXISTS mio_provider_model_preferences (
   updated_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY(provider_id,raw_model_id,usage)
 );
+ALTER TABLE mio_provider_model_preferences
+  ADD COLUMN IF NOT EXISTS hidden_credential_version integer;
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint
+    WHERE conrelid='mio_provider_model_preferences'::regclass
+      AND conname='mio_provider_model_preferences_hidden_check') THEN
+    ALTER TABLE mio_provider_model_preferences ADD CONSTRAINT mio_provider_model_preferences_hidden_check
+      CHECK (hidden_credential_version IS NULL OR
+        (hidden_credential_version > 0 AND NOT enabled AND NOT is_default)) NOT VALID;
+  END IF;
+END $$;
+ALTER TABLE mio_provider_model_preferences
+  VALIDATE CONSTRAINT mio_provider_model_preferences_hidden_check;
 ${providerModelKeysUpgradeSQL}
 CREATE UNIQUE INDEX IF NOT EXISTS mio_provider_usage_default
   ON mio_provider_model_preferences(provider_id,usage) WHERE is_default;
@@ -527,8 +540,8 @@ export async function checkProviderSchema(pool: Pick<Pool, 'query'>): Promise<vo
       [2950, 25, 25, 23, 25, 25, 1184, 25, 3802],
     ],
     [
-      'SELECT provider_id,raw_model_id,usage,enabled,is_default,updated_at,model_ref FROM mio_provider_model_preferences LIMIT 0',
-      [2950, 25, 25, 16, 16, 1184, 25],
+      'SELECT provider_id,raw_model_id,usage,enabled,is_default,updated_at,model_ref,hidden_credential_version FROM mio_provider_model_preferences LIMIT 0',
+      [2950, 25, 25, 16, 16, 1184, 25, 23],
     ],
     [
       'SELECT model_key,provider_type,raw_model_id,display_label,vendor_label,category,description,supplier_metadata,user_visible,call_notes,origin_source,updated_by,created_at,updated_at FROM mio_provider_catalog_models LIMIT 0',
@@ -555,6 +568,16 @@ export async function checkProviderSchema(pool: Pick<Pool, 'query'>): Promise<vo
     if (result.fields.some((field, index) => field.dataTypeID !== types[index]))
       throw new Error('PROVIDER_SCHEMA: incompatible columns');
   }
+  const hiddenConstraint = await pool.query<{ definition: string; valid: boolean }>(`
+    SELECT pg_get_constraintdef(oid) AS definition,convalidated AND conenforced AS valid
+    FROM pg_constraint WHERE conrelid='mio_provider_model_preferences'::regclass
+      AND conname='mio_provider_model_preferences_hidden_check' AND contype='c'`);
+  if (
+    !hiddenConstraint.rows[0]?.valid ||
+    hiddenConstraint.rows[0].definition !==
+      'CHECK (((hidden_credential_version IS NULL) OR ((hidden_credential_version > 0) AND (NOT enabled) AND (NOT is_default))))'
+  )
+    throw new Error('PROVIDER_SCHEMA: hidden preference constraint required');
   const constraints = await pool.query<{ name: string; definition: string; valid: boolean }>(`
     SELECT conname AS name,pg_get_constraintdef(oid) AS definition,convalidated AND conenforced AS valid
     FROM pg_constraint WHERE conrelid='mio_provider_models'::regclass AND contype='c'

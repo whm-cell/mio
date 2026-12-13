@@ -87,6 +87,22 @@ it.each(['chat', 'image', 'video', 'voice', 'music'] as const)(
       effective: false,
       unavailableReason: 'MODEL_USER_HIDDEN',
     });
+    if (usage === 'voice') {
+      await f.pool.query(
+        "UPDATE mio_provider_models SET membership_state='removed' WHERE provider_id=$1 AND raw_model_id=$2",
+        [f.providerId, id],
+      );
+      expect(
+        (await f.service.catalog(f.actor, usage)).defaults.find((d) => d.usage === usage),
+      ).toMatchObject({ source: 'platform', effective: false, unavailableReason: 'MODEL_REMOVED' });
+      await f.pool.query(
+        'UPDATE mio_provider_catalog_models SET user_visible=false WHERE raw_model_id=$1',
+        [id],
+      );
+      expect(
+        (await f.service.catalog(f.actor, usage)).defaults.find((d) => d.usage === usage),
+      ).toMatchObject({ source: 'platform', effective: false, unavailableReason: 'MODEL_HIDDEN' });
+    }
   },
 );
 

@@ -409,17 +409,18 @@ export function resolveModelDefault(
       const visible = model ? model.user_visible : !whitelist;
       if (!visible) key = undefined;
       else if (personal && (saved || personal.first_seen_at !== null)) key = personal.model_key;
+      const voiceReason = voiceTtsAvailability(
+        row,
+        personal,
+        model,
+        operationRoute(state.routes, id, 'audio.tts'),
+        whitelist,
+        preference?.enabled,
+      ).reason;
       reason ??=
-        preference?.hidden_credential_version != null
+        voiceReason === 'MODEL_DISABLED' && preference?.hidden_credential_version != null
           ? 'MODEL_USER_HIDDEN'
-          : voiceTtsAvailability(
-              row,
-              personal,
-              model,
-              operationRoute(state.routes, id, 'audio.tts'),
-              whitelist,
-              preference?.enabled,
-            ).reason;
+          : voiceReason;
     } else {
       if (usage === 'music' && !model?.user_visible) key = undefined;
       reason ??= !model?.user_visible

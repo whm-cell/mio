@@ -100,6 +100,7 @@ it('persists creation intent before one remote call, stores only encrypted launc
   const view = await f.authentication.create(f.actor, request, 'materials', 'materials');
   expect(view).toMatchObject({
     state: 'pending',
+    errorMessage: null,
     launchUrl: `${f.origin}/api/v1/materials/auth-sessions/${view.sessionId}/launch`,
     pollAfterMs: 3000,
   });
@@ -239,7 +240,7 @@ it('settles a lost verification lease from an idempotent view without dropping i
   const request = randomUUID();
   const p = await f.authentication.create(f.actor, request, 'materials', 'materials');
   await f.pool.query(
-    `UPDATE mio_material_auth_sessions SET state='verifying',lease_id=$2,
+    `UPDATE mio_material_auth_sessions SET state='verifying',lease_id=$2,error_message='old reason',
       lease_until=now()-interval '1 minute' WHERE id=$1`,
     [p.sessionId, randomUUID()],
   );
@@ -249,11 +250,13 @@ it('settles a lost verification lease from an idempotent view without dropping i
   expect(await f.authentication.create(f.actor, request, 'materials', 'materials')).toMatchObject({
     state: 'unknown',
     errorCode: 'UPSTREAM_RESULT_UNKNOWN',
+    errorMessage: null,
     launchUrl: p.launchUrl,
   });
   expect(await f.store.authentication.get(p.sessionId, f.actor.userId)).toMatchObject({
     lease_id: null,
     lease_until: null,
+    error_message: null,
     ciphertext: expect.any(Buffer),
     token_digest: expect.any(String),
   });
@@ -331,7 +334,7 @@ it('retains known creation proof after PG failure for original-session launch/ca
   const f = await fixture();
   vi.spyOn(f.store.authentication, 'created').mockRejectedValueOnce(new Error('PG_COMMIT_LOST'));
   const p = await pending(f);
-  expect(p.result.state).toBe('unknown');
+  expect(p.result).toMatchObject({ state: 'unknown', errorMessage: null });
   expect(p.result.launchUrl).toBe(`${f.origin}/api/v1/materials/auth-sessions/${p.row.id}/launch`);
   expect((await f.authentication.get(f.actor, p.row.id)).launchUrl).toBe(p.result.launchUrl);
   expect(p.row.ciphertext).not.toBeNull();
@@ -414,15 +417,59 @@ it('retains the upstream creation request ID from a known rejection without savi
   f.authOverride(async (action) => envelope(action, {}, 403, 'Forbidden'));
   const requestId = randomUUID();
   const view = await f.authentication.create(f.actor, requestId, 'materials', 'materials');
-  expect(view).toMatchObject({ state: 'failed', errorCode: 'PROVIDER_RESOURCE_FORBIDDEN' });
+  expect(view).toMatchObject({
+    state: 'failed',
+    errorCode: 'PROVIDER_RESOURCE_FORBIDDEN',
+    errorMessage: null,
+  });
   const stored = await f.store.authentication.get(view.sessionId, f.actor.userId);
   expect(stored).toMatchObject({
     upstream_create_request_id: expect.any(String),
+    error_message: null,
     token_digest: null,
   });
   expect(stored.upstream_create_request_id).not.toBe(requestId);
   expect(JSON.stringify(view)).not.toContain(stored.upstream_create_request_id);
 });
+it.each(['token', 'key'])(
+  'never persists a verification error containing the %s',
+  async (secret) => {
+    const f = await fixture();
+    const p = await pending(f);
+    const errorCode = secret === 'key' ? 'UPSTREAM_RESPONSE_INVALID' : 'UPSTREAM_REJECTED';
+    f.authOverride(async (action) =>
+      Response.json(
+        {
+          ResponseMetadata: {
+            Action: action,
+            Service: 'ark',
+            Version: '2024-01-01',
+            Error: {
+              Code: 'Rejected',
+              Message:
+                'rejected ' + (secret === 'key' ? 'synthetic-material-private-key' : p.token),
+            },
+          },
+        },
+        { status: 400 },
+      ),
+    );
+    await expect(f.authentication.refresh(f.actor, p.row.id)).rejects.toMatchObject({
+      code: errorCode,
+      message: errorCode,
+    });
+    expect(await f.authentication.get(f.actor, p.row.id)).toMatchObject({
+      state: 'unknown',
+      errorCode,
+      errorMessage: null,
+    });
+    expect(await f.store.authentication.get(p.row.id)).toMatchObject({
+      error_code: errorCode,
+      error_message: null,
+    });
+  },
+);
+
 it.each([403, 404, 'invalid', 'wrongtype', 'group-rejected', 'missing-request-id'])(
   'fails closed on result/group issue %s and keeps session recoverable',
   async (kind) => {

@@ -213,6 +213,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const providerConfig = readProviderConfig();
   const materialConfig = readMaterialConfig();
   const materialAuthConfig = readMaterialAuthConfig();
+  const environmentOrigin = materialAuthConfig?.publicOrigin ?? null;
   // A materials-only installation shares the media URL but does not opt into COS/assets.
   // Any partial COS configuration still reaches the existing strict asset validation.
   const materialDatabaseOnly =
@@ -362,6 +363,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       );
     };
     let materials: MaterialService | undefined;
+    let readMaterialSettings: AdminService['getMaterialAuthSettings'] | undefined;
     let assets: ReturnType<typeof createAssetService> | undefined;
     let assetLibrary: ReturnType<typeof createAssetLibraryService> | undefined;
     let onelinkProviders: ProviderService | undefined;
@@ -708,6 +710,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           () => (ownedProviders ? ownedProviders.close() : store.close()),
         ));
       try {
+        if (materialConfig && !adminConfig)
+          readMaterialSettings = await store.materialAuthSettingsReader(environmentOrigin);
         const videoRuntime = Boolean(
           generationConfig?.videoEnabled && assetConfig && computeConfig,
         );
@@ -846,6 +850,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
                 authBaseURL: authConfig.baseURL,
               },
               { read: readCustomProviderPolicy, write: writeCustomProviderPolicy },
+              { available: Boolean(materialConfig), environmentOrigin },
             ));
         ctx.effect(
           () => () =>
@@ -913,19 +918,21 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       }
     }
     if (materialConfig && onelinkProviders) {
+      const readSettings = admin?.getMaterialAuthSettings ?? readMaterialSettings;
       const store = await createMaterialStore(
         materialConfig.databaseURL,
-        Boolean(materialAuthConfig),
+        Boolean(materialAuthConfig || readSettings),
       );
       let acquired: MaterialService | undefined;
       let authentication: ReturnType<typeof createMaterialAuthService> | undefined;
       try {
-        if (materialAuthConfig)
+        if (materialAuthConfig || readSettings)
           authentication = createMaterialAuthService(
             store.authentication,
             onelinkProviders,
             createMaterialAuthUpstream(),
-            materialAuthConfig.publicOrigin,
+            environmentOrigin,
+            readSettings,
           );
         materials = acquired = createMaterialService(
           store,

@@ -22,6 +22,10 @@ const code = (error: unknown) =>
   error instanceof MaterialError || error instanceof ProviderError
     ? error.code
     : 'UPSTREAM_RESULT_UNKNOWN';
+const publicMessage = (error: unknown) =>
+  error instanceof MaterialError || error instanceof ProviderError
+    ? (error.publicMessage ?? null)
+    : null;
 function auditRequestId(id: string | null, token?: string): string | null {
   return id && /^[A-Za-z0-9._-]{1,256}$/.test(id) && (token === undefined || !id.includes(token))
     ? id
@@ -32,7 +36,8 @@ export function createMaterialAuthService(
   store: MaterialAuthStore,
   credentials: Credentials,
   upstream: MaterialAuthUpstream,
-  origin: string,
+  environmentOrigin: string | null,
+  readSettings?: () => Promise<{ enabled: boolean; publicBaseUrl: string | null }>,
 ) {
   let stopping = false,
     closing: Promise<void> | undefined;
@@ -48,15 +53,21 @@ export function createMaterialAuthService(
     );
     return action;
   };
-  const view = (row: MaterialAuthStatusRow | MaterialAuthRow) => materialAuthView(row, origin);
+  const activeOrigin = async () => {
+    if (!readSettings) return environmentOrigin;
+    const settings = await readSettings();
+    return settings.enabled ? settings.publicBaseUrl : null;
+  };
+  const resume = async (row: MaterialAuthStatusRow) =>
+    materialAuthView(row, row.state === 'pending' ? await activeOrigin() : null);
   const verify = async (row: MaterialAuthRow) => {
-    if (row.state === 'completed') return view(row);
+    if (row.state === 'completed') return materialAuthView(row);
     if (row.state === 'expired') throw new MaterialError(410, 'AUTH_EXPIRED');
     if (!row.ciphertext) throw new MaterialError(409, 'AUTH_RECOVERY_UNAVAILABLE');
     const claimed = await store.claim(row);
     if (!claimed) {
       const current = await store.get(row.id);
-      if (current.state === 'completed') return view(current);
+      if (current.state === 'completed') return materialAuthView(current);
       if (current.state === 'expired') throw new MaterialError(410, 'AUTH_EXPIRED');
       throw new MaterialError(429, 'AUTH_QUERY_LIMITED');
     }
@@ -80,7 +91,9 @@ export function createMaterialAuthService(
       const groupAuditId = await upstream.verifiedGroup(key, result.groupId, stop.signal);
       groupRequestId = auditRequestId(groupAuditId, token);
       stop.signal.throwIfAborted();
-      return view(await store.complete(claimed, result.groupId, resultRequestId, groupRequestId));
+      return materialAuthView(
+        await store.complete(claimed, result.groupId, resultRequestId, groupRequestId),
+      );
     } catch (error) {
       if (error instanceof MaterialUpstreamError && error.request) {
         const id = auditRequestId(error.request.id, token);
@@ -88,7 +101,13 @@ export function createMaterialAuthService(
         if (error.request.action === 'GetAssetGroup') groupRequestId = id;
       }
       await store
-        .verificationFailed(claimed, code(error), resultRequestId, groupRequestId)
+        .verificationFailed(
+          claimed,
+          code(error),
+          publicMessage(error),
+          resultRequestId,
+          groupRequestId,
+        )
         .catch(() => {});
       throw error;
     }
@@ -103,14 +122,22 @@ export function createMaterialAuthService(
       return admit(async () => {
         const inputHash = sha256Utf8(JSON.stringify({ source, returnTarget }));
         const old = await store.previous(actor.userId, requestId, inputHash);
-        if (old) return view(old);
+        if (old) return resume(old);
+        const origin = await activeOrigin();
+        if (!origin) throw new MaterialError(409, 'MATERIAL_AUTH_DISABLED');
         const snapshot = await credentials.snapshotAccount(actor.userId);
-        const { session, fresh } = await store.begin(actor.userId, requestId, inputHash, snapshot);
-        if (!fresh) return view(await store.status(actor.userId, session.id));
+        const { session, fresh } = await store.begin(
+          actor.userId,
+          requestId,
+          inputHash,
+          snapshot,
+          origin,
+        );
+        if (!fresh) return resume(await store.status(actor.userId, session.id));
         let attempted = false,
           returned = false;
         let createAuditId: string | null = null;
-        let known: Parameters<MaterialAuthStore['createFailed']>[4];
+        let known: Parameters<MaterialAuthStore['createFailed']>[5];
         try {
           stop.signal.throwIfAborted();
           const key = credentials.openAccountSnapshot(actor.userId, snapshot);
@@ -144,16 +171,17 @@ export function createMaterialAuthService(
               returned ||
                 (attempted && (!(error instanceof MaterialUpstreamError) || error.uncertain)),
               code(error),
+              publicMessage(error),
               createAuditId,
               known,
             )
             .catch(() => {});
         }
-        return view(await store.status(actor.userId, session.id));
+        return materialAuthView(await store.status(actor.userId, session.id));
       });
     },
     get(actor: MaterialPrincipal, id: string) {
-      return admit(async () => view(await store.status(actor.userId, id)));
+      return admit(async () => resume(await store.status(actor.userId, id)));
     },
     launch(id: string) {
       return admit(async () => {

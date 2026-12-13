@@ -69,7 +69,7 @@ W1/W2 的供应商和文本服务不需要资产/COS 配置。转码使用媒体
 
 素材管理显式设置 `MIO_MATERIALS_ENABLED=true` 后启用，沿现有认证、供应商与媒体数据库配置；先 `pnpm migrate:dev assets --apply`，再 `pnpm migrate:dev materials --apply`（test 对应 test）。迁移保留既有资产并建立素材管理、认证会话及在途视频引用结构。启动只读检查，素材的远端查询使用已有确切 ID。管理本人素材不需要模型、默认模型或目录。视频中的认证图片引用由所选路由的能力及当次素材状态共同决定。配置和 HTTP 见[素材契约](apis/materials.md)。
 
-真人认证额外配置 `MIO_MATERIALS_PUBLIC_BASE_URL=https://实际可达的本候选入口`，不能因 `.env` 的 `MIO_AUTH_BASE_URL` 指向既有域名就复用该生产回调。先显式 `pnpm migrate:dev materials --apply` 增加 auth_sessions 及审计列，启动只读检查结构；缺省此变量保持 Unit 1/2 功能且不暴露认证入口。手机必须访问该公开 HTTPS origin 下的精确 launch/complete，隧道/代理选择及真实权限由具体现场核对，不改其他人的 DNS/代理；本机先用协议替身完成隔离回归，真人验收需使用可达的 HTTPS 路线并由本人同意和扫码。20 分钟逻辑到期，访问即时清密文。已有会话表时，即使撤下公开配置，素材服务启动及健康运行期间每 30 秒仍分批清理，每批最多 100 条。整个素材服务停机期间的后台清理顺延至恢复运行。
+真人认证升级先执行 `pnpm migrate:dev admin --apply`（启用管理端时）和 `pnpm migrate:dev materials --apply`，再构建并启动新版 A。管理员在「全局配置 → 真人认证配置」保存受控公网 HTTPS origin 和开关，无需重启即可作用于新会话。仅无管理记录时使用原 `MIO_MATERIALS_PUBLIC_BASE_URL`，不推导登录回调。已有二维码固定原入口，旧隧道失效后由本人确认重新录入，未知结果先复核。手机必须访问该公开 HTTPS origin 下的精确 launch/complete，隧道/代理选择及真实权限由具体现场核对，不改其他人的 DNS/代理；本机先用协议替身完成隔离回归，真人验收需使用可达的 HTTPS 路线并由本人同意和扫码。20 分钟逻辑到期，访问即时清密文。已有会话表时，即使撤下公开配置，素材服务启动及健康运行期间每 30 秒仍分批清理，每批最多 100 条。整个素材服务停机期间的后台清理顺延至恢复运行。
 
 漫剧 D5–D6 部署沿上述资产、素材、生成与计算配置。升级现有环境时显式运行对应环境的 `compute`、`materials`、`drama` 迁移，分别补通用媒体的业务上下文、认证图片在途引用及漫剧任务动作。抽帧与裁剪沿通用媒体 Worker 的既有命令。视频生成按[所选模型的现有能力](apis/compute.md#get-apiv1computevideo-capabilitiesmodelref)和原生执行器配置受理。
 
@@ -185,7 +185,9 @@ MQ 显式探针 `node tests/environment/local-brokers-live.ts --restart-local-br
 
 新的 `live-image-loop.ts dev` 只启动 A，并在进程中安装单次生成 POST 审计；入口不配置 RabbitMQ 或启动 B，继续走正式登录、目录刷新、图片 HTTP、资产下载、重启和幂等读取。用户指示推进开发或验收时，默认允许复用常驻 `mio_dev` 既有账号／凭据与私有测试 COS 执行单次有界、最小规格的真实供应商验收（脚本的 `MIO_RUN_LIVE_IMAGE=yes` 环境变量保留为防普通测试误触发的脚本安全阀，不再要求为此二次索要口令），正式验收取证仍须基于干净候选且未执行不算通过；若传入新 `apiKey` 覆盖既有凭据或改写影响他人的全局路由，仍须最小必要触发或由用户明确指定。该入口保留测试用户、业务任务、COS 产物及私有审计证据。
 
-临时手机验收可使用 Cloudflare Quick Tunnel，但 tunnel 只能指向本任务回环过滤代理 `scripts/service/material-auth-proxy.ts`。代理在转发前只允许精确 `GET /api/v1/materials/auth-sessions/{UUID}/launch` 与 `/complete`，其余登录、metadata、health、恢复 POST、管理端及其他方法一律拒绝；不转发 Cookie/Authorization/Origin，不记录 query/token，单代理最多 4 个在途。隧道的 HTTPS origin 明确注入当前候选，不改 DNS 或既有生产路由；Cloudflare 转发属于用户已选择的本次临时暴露边界，验收后关闭任务隧道/代理。公开 origin 不能通过这段说明获得任意生产部署授权。
+本地 `pnpm start:dev` 在 `MIO_MATERIALS_ENABLED=true` 时自动运行[认证过滤代理](../scripts/service/material-auth-proxy.ts)，仅监听 `127.0.0.1:8080`，向本机 IPv4 回环地址的 `MIO_PORT` 转发，随 A 退出。代理端口占用、与 API 同端口或 API 未绑定 IPv4 回环时启动失败。测试、Worker 和生产启动不自动打开此端口。代理只转发 `GET /api/v1/materials/auth-sessions/{UUID}/launch` 和 `/complete`，不转发 Cookie、Authorization、Origin，不记录 query 或 token，最多 4 个在途请求。
+
+手机验收时由操作者自行将一条 HTTPS 隧道（如 cpolar 的 HTTP 隧道）指向上述代理，关闭流量检查、请求日志和重放。只转发该端口，不公开应用或管理端，不启动其他隧道。把分配的 HTTPS 域名填入后台，不带路径；无须给本地 HTTP 服务另配证书。公网地址需指回创建会话的实例或共享会话库的服务。保存不探测公网连通性，需本人在手机端完成扫码回跳验证。临时域名失效或归还前关闭新建并停用隧道，避免把新会话导向失控地址。
 
 ### Worker 观测与调限
 

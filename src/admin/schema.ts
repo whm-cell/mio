@@ -1189,7 +1189,7 @@ CREATE INDEX IF NOT EXISTS mio_admin_audit_logs_created_idx
   ON mio_admin_audit_logs (created_at DESC);
 CREATE TABLE IF NOT EXISTS mio_admin_global_settings (
   setting_key text PRIMARY KEY
-    CHECK (setting_key IN ('auth','creation_logs','storage','site_display','drama')),
+    CHECK (setting_key IN ('auth','creation_logs','storage','site_display','drama','material_auth')),
   value jsonb NOT NULL
     CHECK (jsonb_typeof(value) = 'object'),
   revision integer NOT NULL DEFAULT 1
@@ -1200,7 +1200,7 @@ CREATE TABLE IF NOT EXISTS mio_admin_global_settings (
 );
 ALTER TABLE mio_admin_global_settings DROP CONSTRAINT IF EXISTS mio_admin_global_settings_setting_key_check;
 ALTER TABLE mio_admin_global_settings ADD CONSTRAINT mio_admin_global_settings_setting_key_check
-  CHECK (setting_key IN ('auth','creation_logs','storage','site_display','drama'));
+  CHECK (setting_key IN ('auth','creation_logs','storage','site_display','drama','material_auth'));
 CREATE TABLE IF NOT EXISTS mio_admin_onelink_sso_config (
   environment text PRIMARY KEY
     CHECK (environment ~ '^[A-Za-z0-9_.-]{1,32}$'),
@@ -1426,7 +1426,7 @@ export async function checkAdminSchema(pool: Pick<Pool, 'query'>): Promise<void>
   );
   if (
     settingCheck.rows[0]?.definition !==
-    "CHECK ((setting_key = ANY (ARRAY['auth'::text, 'creation_logs'::text, 'storage'::text, 'site_display'::text, 'drama'::text])))"
+    "CHECK ((setting_key = ANY (ARRAY['auth'::text, 'creation_logs'::text, 'storage'::text, 'site_display'::text, 'drama'::text, 'material_auth'::text])))"
   )
     throw new Error('ADMIN_SCHEMA: global settings migration required');
   for (const [sql, types] of [

@@ -153,6 +153,7 @@ export async function materialFixture(
   return {
     database,
     pool,
+    config,
     provider,
     providerStore,
     actor,

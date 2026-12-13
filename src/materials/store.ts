@@ -253,7 +253,13 @@ export class MaterialStore {
         throw conflict('MATERIAL_GROUP_NOT_READY');
       await this.assertIdle(client, owner, current);
       await lockAssetBinding(client, owner, [assetId]).catch((error: unknown) => {
-        if (error instanceof HttpError) throw new MaterialError(error.status, error.code);
+        if (error instanceof HttpError)
+          throw new MaterialError(
+            error.status,
+            error.code,
+            error.message,
+            error.publicMessage ? { publicMessage: error.publicMessage } : undefined,
+          );
         throw error;
       });
       const asset = await client.query(

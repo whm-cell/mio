@@ -41,6 +41,110 @@ async function fixture() {
     });
   return { ...f, base, desktopOrigin: origin, request };
 }
+
+it.each([
+  [400, 'failed'],
+  [500, 'unknown'],
+] as const)(
+  'persists a gateway %i reason in the owner 202 view and reads without a second Create',
+  async (status, state) => {
+    const f = await fixture();
+    const message =
+      '请前往请求接口所使用的 API Key 编辑页面，设置只用供应商，素材库使用请看文档 https://docs.onelinkai.cloud/8655248m0';
+    f.authOverride(async () =>
+      Response.json({ error: { message, type: 'Bad Request' } }, { status }),
+    );
+    const path = '/api/v1/materials/auth-sessions';
+    const input = { requestId: randomUUID(), source: 'materials', returnTarget: 'materials' };
+    const created = await f.request(path, input);
+    expect(created.status).toBe(202);
+    const view = (await created.json()) as { sessionId: string };
+    expect(view).toMatchObject({ state, errorCode: 'UPSTREAM_REJECTED', errorMessage: message });
+    expect(view).not.toHaveProperty('launchUrl');
+    expect(await f.store.authentication.get(view.sessionId)).toMatchObject({
+      state,
+      error_code: 'UPSTREAM_REJECTED',
+      error_message: message,
+      upstream_create_request_id: null,
+    });
+    const session = path + '/' + view.sessionId;
+    expect(await (await f.request(session)).json()).toEqual(view);
+    expect(await (await f.request(path, input)).json()).toEqual(view);
+    const denied = await f.request(session, undefined, { cookie: '' });
+    expect(denied.status).toBe(401);
+    expect(await denied.text()).not.toContain(message);
+    const launch = await fetch(f.base + session + '/launch', { redirect: 'manual' });
+    expect(launch.status).toBe(409);
+    expect(await launch.text()).not.toContain(message);
+    expect(f.authTransport).toHaveBeenCalledTimes(1);
+  },
+);
+
+it('keeps Ark verification details on the desktop and clears them on successful recovery', async () => {
+  const f = await fixture();
+  const { sessionId } = await f.authentication.create(
+    f.actor,
+    randomUUID(),
+    'materials',
+    'materials',
+  );
+  const path = '/api/v1/materials/auth-sessions/' + sessionId;
+  const message = '认证结果 暂不可用';
+  f.authOverride(async (action) =>
+    Response.json(
+      {
+        ResponseMetadata: {
+          Action: action,
+          Version: '2024-01-01',
+          Service: 'ark',
+          RequestId: 'private-upstream-id',
+          Error: { Code: 'Rejected', Message: ' 认证结果\r\n 暂不可用 ' },
+        },
+      },
+      { status: 400 },
+    ),
+  );
+  const proof = new URLSearchParams({ bytedToken: [...f.tokens.keys()][0]! });
+  const callback = await fetch(f.base + path + '/complete?' + proof);
+  expect(callback.status).toBe(503);
+  const html = await callback.text();
+  expect(html).toContain('请返回电脑查看当前认证会话的状态。');
+  expect(html).not.toMatch(/暂不可用|private-upstream-id|ResponseMetadata|synthetic-byted-token/);
+  expect(await (await f.request(path)).json()).toMatchObject({
+    state: 'unknown',
+    errorCode: 'UPSTREAM_REJECTED',
+    errorMessage: message,
+  });
+  const clearCooldown = () =>
+    f.pool.query('UPDATE mio_material_auth_sessions SET next_query_at=NULL WHERE id=$1', [
+      sessionId,
+    ]);
+  await clearCooldown();
+  const refresh = await f.request(path + '/refresh', {});
+  expect(refresh.status).toBe(503);
+  expect(await refresh.json()).toEqual({
+    error: { code: 'UPSTREAM_REJECTED', message, requestId: refresh.headers.get('x-request-id') },
+  });
+  expect(await f.store.authentication.get(sessionId)).toMatchObject({
+    state: 'unknown',
+    error_message: message,
+    upstream_result_request_id: 'private-upstream-id',
+  });
+  f.authOverride(undefined);
+  await clearCooldown();
+  const completed = await f.request(path + '/refresh', {});
+  expect(completed.status).toBe(200);
+  expect(await completed.json()).toMatchObject({
+    state: 'completed',
+    errorCode: null,
+    errorMessage: null,
+  });
+  expect(await f.store.authentication.get(sessionId)).toMatchObject({
+    error_code: null,
+    error_message: null,
+  });
+});
+
 it('exposes the exact launch publicly while authenticated routes preserve Cookie/Origin/strict input', async () => {
   const f = await fixture();
   const input = { requestId: randomUUID(), source: 'materials', returnTarget: 'materials' };
@@ -272,7 +376,7 @@ it('cleans existing auth sessions at startup and on the timer without public rou
   await expect(createMaterialStore(f.database.url, true)).rejects.toThrow('MATERIAL_SCHEMA');
   const expireFixture = (id: string) =>
     f.pool.query(
-      "UPDATE mio_material_auth_sessions SET created_at=created_at-interval '21 minutes',expires_at=expires_at-interval '21 minutes' WHERE id=$1",
+      "UPDATE mio_material_auth_sessions SET created_at=created_at-interval '21 minutes',expires_at=expires_at-interval '21 minutes',error_message='previous failure' WHERE id=$1",
       [id],
     );
   const storedRow = async (id: string) =>
@@ -284,6 +388,7 @@ it('cleans existing auth sessions at startup and on the timer without public rou
     try {
       expect(await storedRow(first.sessionId)).toMatchObject({
         state: 'expired',
+        error_message: null,
         ciphertext: null,
       });
       expect(await storedRow(second.sessionId)).toMatchObject({
@@ -297,6 +402,7 @@ it('cleans existing auth sessions at startup and on the timer without public rou
       await expire.mock.results[0]!.value;
       expect(await storedRow(second.sessionId)).toMatchObject({
         state: 'expired',
+        error_message: null,
         ciphertext: null,
         token_digest: expect.any(String),
       });

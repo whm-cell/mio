@@ -1,3 +1,4 @@
+import { readMaterialAuthSettings } from '../admin/material-auth-settings.ts';
 import { AudioError } from '../audio/contracts.ts';
 import { createAudioStore } from '../audio/jobs/store.ts';
 import { VoiceError } from '../audio/voices/contracts.ts';
@@ -122,6 +123,15 @@ export class ProviderStore {
       Boolean(config.catalogWhitelist),
       wakeCanvasAudio,
     );
+  }
+
+  /** An API replica without the admin HTTP surface can share the same provider database. */
+  async materialAuthSettingsReader(environmentOrigin: string | null) {
+    const { rows } = await this.pool.query<{ installed: boolean }>(
+      "SELECT to_regclass('mio_admin_global_settings') IS NOT NULL AS installed",
+    );
+    if (!rows[0]!.installed) return;
+    return () => readMaterialAuthSettings(this.pool, { available: true, environmentOrigin });
   }
 
   private async transaction<T>(action: (client: PoolClient) => Promise<T>): Promise<T> {

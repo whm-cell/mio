@@ -4,6 +4,7 @@ import { Pool } from 'pg';
 import { expect, it, onTestFinished } from 'vitest';
 import { authDatabase } from '../support/auth-database.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
+import { checkMaterialAuthSchema } from '../../src/materials/auth-schema.ts';
 import { materialSchemaSQL, checkMaterialSchema } from '../../src/materials/schema.ts';
 import { createMaterialStore } from '../../src/materials/store.ts';
 import { readMaterialConfig } from '../../src/materials/config.ts';
@@ -51,6 +52,7 @@ it('previews without writes, migrates explicitly and idempotently without modify
   const preview = migrate(db.url, false);
   expect(preview.status, preview.stderr).toBe(0);
   expect(preview.stdout).toContain('CREATE TABLE IF NOT EXISTS mio_material_groups');
+  expect(preview.stdout).toContain('ADD COLUMN IF NOT EXISTS error_message text');
   expect(
     (await pool.query("SELECT to_regclass('mio_material_groups') AS value")).rows[0].value,
   ).toBeNull();
@@ -65,6 +67,7 @@ it('previews without writes, migrates explicitly and idempotently without modify
   for (let i = 0; i < 2; i++) {
     const result = migrate(db.url, true);
     expect(result.status, result.stderr).toBe(0);
+    await checkMaterialAuthSchema(pool);
   }
   await checkMaterialSchema(pool);
   expect((await pool.query('SELECT * FROM mio_assets WHERE id=$1', [id])).rows).toEqual(before);
@@ -80,6 +83,11 @@ it('previews without writes, migrates explicitly and idempotently without modify
     'mio_material_references',
     'mio_materials',
   ]);
+  await pool.query('ALTER TABLE mio_material_auth_sessions DROP COLUMN error_message');
+  await expect(checkMaterialAuthSchema(pool)).rejects.toMatchObject({ code: '42703' });
+  const upgraded = migrate(db.url, true);
+  expect(upgraded.status, upgraded.stderr).toBe(0);
+  await checkMaterialAuthSchema(pool);
 });
 it.each(['owner-column', 'extra-column', 'wrong-predicate', 'not-unique'])(
   'rejects weakened same-name global uniqueness without repairing or writing startup schema: %s',

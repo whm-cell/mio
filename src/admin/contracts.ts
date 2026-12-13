@@ -13,6 +13,17 @@ import type { DynamicSceneConsumerStatus, DynamicSceneDomain } from '../provider
 
 export class AdminError extends HttpError {}
 
+export interface AdminSettingsQuery {
+  query<Row extends object>(sql: string, values?: unknown[]): Promise<{ rows: Row[] }>;
+}
+
+export interface AdminSettingsRow {
+  revision: number;
+  value: Record<string, unknown>;
+  updated_by: string | null;
+  updated_at: Date;
+}
+
 export interface AdminAccountView {
   readonly id: string;
   readonly username: string;

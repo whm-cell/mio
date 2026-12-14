@@ -16,6 +16,7 @@ import { createLogger } from '@mio/foundation/logging';
 import { epochMs, utcISOString } from '@mio/foundation/time';
 import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
+import type { UserAudit } from '../auth/account.ts';
 import type { AuthRuntimePolicy, AuthSmsMode } from '../auth/config.ts';
 import type { DiscoveredModel } from '../integrations/onelink/models.ts';
 import type { OneLinkSsoRegisterResult } from '../integrations/onelink/sso.ts';
@@ -408,6 +409,32 @@ export class AdminStore {
     this.initialSiteDisplay = initialSiteDisplay;
     this.initialOneLinkSsoConfig = initialOneLinkSsoConfig;
     this.oneLinkSsoEnv = oneLinkSsoEnv;
+  }
+
+  async recordUserOperation(
+    actor: AdminAccountView,
+    userId: string,
+    entry: UserAudit,
+  ): Promise<void> {
+    const summary = {
+      'user.rename': 'Renamed user',
+      'user.disable': 'Disabled user',
+      'user.enable': 'Enabled user',
+    }[entry.action];
+    await this.pool.query(
+      `INSERT INTO mio_admin_audit_logs(id,actor_id,actor_name,action,target_id,summary,before_state,after_state)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [
+        createId(),
+        actor.id,
+        actor.username,
+        entry.action,
+        userId,
+        summary,
+        entry.before,
+        entry.after,
+      ],
+    );
   }
 
   async recordAnnouncementOperation(

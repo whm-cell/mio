@@ -74,6 +74,7 @@ import type {
 } from './contracts.ts';
 import { decryptProbeKey, encryptProbeKey, maskProbeKeyHint } from './credentials.ts';
 import type { AdminStore, CustomProviderPolicyPort } from './store.ts';
+import type { UserAudit } from '../auth/account.ts';
 
 const USERNAME_PATTERN = /^[A-Za-z0-9_.-]{3,64}$/;
 const TEMPLATE_KEY_PATTERN = /^[a-z0-9][a-z0-9_-]{1,63}$/;
@@ -664,6 +665,11 @@ export function createAdminService(
       assertOpen();
       if (!sessionToken || sessionToken.length > 256) return null;
       return store.resolveSession(sha256Utf8(sessionToken));
+    },
+
+    recordUserOperation(principal: AdminPrincipal, userId: string, entry: UserAudit) {
+      assertOpen();
+      return store.recordUserOperation(principal.admin, userId, entry);
     },
 
     recordAnnouncementOperation(

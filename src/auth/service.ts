@@ -4,8 +4,16 @@ import { getMigrations } from 'better-auth/db/migration';
 import { Pool } from 'pg';
 import { authOptions } from './config.ts';
 import type { AuthConfig, AuthPolicyReader, OneLinkAuthRuntime } from './config.ts';
-import { isUserDisabled, readUserProfile, setUserDisabled, updateUserProfile } from './account.ts';
-import type { UserProfilePatch } from './account.ts';
+import {
+  changeAdminUser,
+  isUserDisabled,
+  listAdminUsers,
+  readAdminUser,
+  readUserProfile,
+  setUserDisabled,
+  updateUserProfile,
+} from './account.ts';
+import type { AdminUserMutation, AdminUserQuery, UserAudit, UserProfilePatch } from './account.ts';
 import { readSmsBudgetSchema } from './phone-budget-schema.ts';
 import type { AuthRateLimitStorage } from './rate-limit.ts';
 import { createTencentSmsSender } from '../integrations/tencent-sms.ts';
@@ -113,6 +121,13 @@ export async function createAuthentication(
       claimTrialBenefit: (input: Parameters<typeof claimTrialBenefit>[1]) =>
         claimTrialBenefit(pool, input),
       setTrialFlag: (input: Parameters<typeof setTrialFlag>[1]) => setTrialFlag(pool, input),
+      listAdminUsers: (query: AdminUserQuery) => listAdminUsers(pool, query),
+      readAdminUser: (userId: string) => readAdminUser(pool, userId),
+      changeAdminUser: (
+        userId: string,
+        change: AdminUserMutation,
+        audit: (entry: UserAudit) => Promise<void>,
+      ) => changeAdminUser(pool, userId, change, audit),
       unlinkLoginMethod: (identity: BindingIdentity, provider: LoginProvider) => {
         const policy = getPolicy?.() ?? {
           emailPasswordEnabled: config.emailPasswordEnabled,

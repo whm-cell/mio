@@ -6,9 +6,11 @@ import { scriptSourcesQuery } from './script-sources.ts';
 import type { ScriptSource } from './script-sources.ts';
 import { MAX_DRAMA_EPISODES } from './script-contracts.ts';
 import type {
+  BlueprintOperation,
   RevisionInput,
   RestoreInput,
   ScriptWorkspaceRow,
+  StructureOperation,
   StructurePatch,
   StructureRow,
 } from './script-contracts.ts';
@@ -18,6 +20,15 @@ import { publishStructure } from './script-publish.ts';
 import type { PublishInput } from './script-contracts.ts';
 import { structureFitsBudget } from './structure-limits.ts';
 import { editScriptBlueprint } from './script-blueprint-edit.ts';
+
+function isBlueprintOperation(operation: StructureOperation): operation is BlueprintOperation {
+  return (
+    operation.op === 'updateDesign' ||
+    operation.op === 'addSubject' ||
+    operation.op === 'updateSubject' ||
+    operation.op === 'removeSubject'
+  );
+}
 
 export class ScriptStore {
   readonly workspace: ScriptWorkspace;
@@ -91,7 +102,9 @@ export class ScriptStore {
     return db.write(ownerId, (client) =>
       db.replay(client, ownerId, `structure:${projectId}`, input.requestId, input, async () => {
         const workspace = await this.workspace.lock(client, ownerId, projectId, input.baseRevision);
-        editable(workspace);
+        const publish =
+          workspace.stage === 'published' && input.operations.every(isBlueprintOperation);
+        if (!publish) editable(workspace);
         const current = await this.workspace.requireStructure(client, projectId);
         let items = [...current.data.items];
         let blueprint = {
@@ -99,12 +112,7 @@ export class ScriptStore {
           subjects: current.data.subjects,
         };
         for (const operation of input.operations) {
-          if (
-            operation.op === 'updateDesign' ||
-            operation.op === 'addSubject' ||
-            operation.op === 'updateSubject' ||
-            operation.op === 'removeSubject'
-          ) {
+          if (isBlueprintOperation(operation)) {
             blueprint = editScriptBlueprint(blueprint, items, operation);
           } else if (operation.op === 'add') {
             if (
@@ -148,7 +156,8 @@ export class ScriptStore {
           throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'STRUCTURE_TOO_LARGE');
         const saved = await this.workspace.save(client, ownerId, projectId, {
           text: workspace.text,
-          stage: 'structured',
+          stage: publish ? 'published' : 'structured',
+          publish,
           source: 'manual',
           structure,
         });

@@ -2621,6 +2621,83 @@ it('edits blueprint fields and propagates roster changes, then refreshes only th
   expect(removed.structure.subjects.map(({ name }) => name)).toEqual(['山上的教室', '青禾']);
 });
 
+it('checks the structure, budget and revision before a published refresh and protects a concurrent edit', async () => {
+  const p = await project('');
+  const path = base(p.id) + '/script';
+  const refresh = (baseRevision: number, modelRef = chat.modelRef) =>
+    call(path + '/structure/blueprint/extractions', {
+      requestId: randomUUID(),
+      baseRevision,
+      modelRef,
+    });
+  await error(await refresh(2), 409, 'STRUCTURE_REQUIRED');
+  await json(
+    await call(
+      path + '/text',
+      {
+        requestId: randomUUID(),
+        baseRevision: 2,
+        text: '阿青追查山城失踪案。',
+      },
+      'PUT',
+    ),
+  );
+  await confirm(p.id, 3);
+  await json(
+    await call(path + '/structure/publish', {
+      requestId: randomUUID(),
+      baseRevision: 4,
+      impactPolicy: 'preserve_downstream',
+    }),
+    201,
+  );
+  const before = f.modelRequests.length;
+  await error(await refresh(4), 409, 'REVISION_CONFLICT');
+  await error(
+    await call(path + '/structure/resplit', {
+      requestId: randomUUID(),
+      baseRevision: 5,
+      modelRef: chat.modelRef,
+    }),
+    409,
+    'SCRIPT_PUBLISHED',
+  );
+  const small = await f.chat(f.owner.userId, 4096);
+  await error(await refresh(5, small.modelRef), 409, 'MODEL_CONTEXT_BUDGET_INSUFFICIENT');
+  expect(f.modelRequests).toHaveLength(before);
+
+  const release = Promise.withResolvers<void>();
+  f.modelResponses.push(async (request) => {
+    await release.promise;
+    return protocolResponse(request, JSON.stringify(scriptBlueprint));
+  });
+  const accepted = await json<TaskRow>(await refresh(5), 202);
+  const coreConflict = '并发保存的新冲突';
+  try {
+    await json(
+      await call(
+        path + '/structure',
+        {
+          requestId: randomUUID(),
+          baseRevision: 5,
+          operations: [{ op: 'updateDesign', changes: { coreConflict } }],
+        },
+        'PATCH',
+      ),
+    );
+  } finally {
+    release.resolve();
+  }
+  expect(await task(p.id, accepted.id)).toMatchObject({
+    state: 'conflicted',
+    settledRevision: null,
+  });
+  const saved = await json<ActiveStructure>(await call(path + '/structure'));
+  expect(saved.publishedRevision).toBe(6);
+  expect(saved.publishedData).toEqual(saved.data);
+  expect(saved.data.scriptDesign.coreConflict).toBe(coreConflict);
+});
+
 it('checks missed named characters against the whole original before closing downstream references', async () => {
   const evidence = '老魏接过空药罐，从抽屉里掏出那张有油污的地址。';
   const p = await project('阿青离开山城调查钥匙。\n\n她绕过车站，来到最后一间药铺。' + evidence);
@@ -2685,6 +2762,7 @@ it.each([true, false])(
         '\n最后事实：老魏交还了铜钥匙。',
     ];
     const titles = ['门前拾物', '故事终点'];
+    const instruction = '在第二集揭晓钥匙的来历';
     const prologue = '场前序幕：推开山门的人埋下铜钥匙。\n\n';
     const source = titled
       ? prologue +
@@ -2706,6 +2784,7 @@ it.each([true, false])(
           baseRevision: 2,
           modelRef: small.modelRef,
           episodeCount: 2,
+          ...(titled ? {} : { instruction }),
         }),
         202,
       );
@@ -2796,6 +2875,10 @@ it.each([true, false])(
     expect(calls[partEnds.length + 1]![1]).toContain('第一片段阿青拿到铜钥匙');
     expect(calls[partEnds.length + 1]![1]).toContain('最后片段老魏交还铜钥匙');
     expect(calls[partEnds.length + 2]!.at(-1)).toContain('请仅提供 scriptDesign');
+    if (!titled) {
+      expect(calls[partEnds.length + 1]!.join('\n')).not.toContain(instruction);
+      expect(calls[partEnds.length + 3]!.at(-1)).toContain(instruction);
+    }
     const firstOutlineContext = calls[partEnds.length + 3]![1];
     expect(firstOutlineContext).toContain('老魏');
     expect(firstOutlineContext).not.toContain(invented.name);

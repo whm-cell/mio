@@ -356,35 +356,28 @@ export class StoryboardEditor {
   final(ownerId: string, shotId: string, input: ShotFinalInput) {
     const { db } = this.store;
     return db.write(ownerId, (client) =>
-      db.replay(
-        client,
-        ownerId,
-        `shot-final:${shotId}:${input.mediaType}`,
-        input.requestId,
-        input,
-        async () => {
-          const { shot } = await this.store.loadShot(client, ownerId, shotId);
-          checkRevision(shot.revision, input.baseRevision);
-          if (
-            input.candidateId !== null &&
-            !(
-              await client.query(
-                'SELECT id FROM mio_drama_shot_candidates WHERE shot_id=$1 AND id=$2 AND media_type=$3',
-                [shot.id, input.candidateId, input.mediaType],
-              )
-            ).rowCount
-          )
+      db.replay(client, ownerId, `shot-final:${shotId}`, input.requestId, input, async () => {
+        const { shot } = await this.store.loadShot(client, ownerId, shotId);
+        checkRevision(shot.revision, input.baseRevision);
+        const isImage = input.mediaType === 'image';
+        if (input.candidateId === null) {
+          const column = isImage ? 'final_image_candidate_id' : 'final_video_candidate_id';
+          await client.query(`UPDATE mio_drama_shots SET ${column}=NULL WHERE id=$1`, [shot.id]);
+        } else {
+          const candidate = await client.query(
+            'SELECT id FROM mio_drama_shot_candidates WHERE shot_id=$1 AND id=$2 AND media_type=$3',
+            [shot.id, input.candidateId, input.mediaType],
+          );
+          if (!candidate.rowCount)
             throw new DramaError(HTTP_STATUS.NOT_FOUND, 'CANDIDATE_NOT_FOUND');
-          const column =
-            input.mediaType === 'image' ? 'final_image_candidate_id' : 'final_video_candidate_id';
-          await client.query(`UPDATE mio_drama_shots SET ${column}=$2 WHERE id=$1`, [
-            shot.id,
-            input.candidateId,
-          ]);
-          const revision = await this.store.touchShot(client, shot);
-          return { shotId, mediaType: input.mediaType, candidateId: input.candidateId, revision };
-        },
-      ),
+          await client.query(
+            'UPDATE mio_drama_shots SET final_image_candidate_id=$2,final_video_candidate_id=$3 WHERE id=$1',
+            [shot.id, isImage ? input.candidateId : null, isImage ? null : input.candidateId],
+          );
+        }
+        const revision = await this.store.touchShot(client, shot);
+        return { shotId, mediaType: input.mediaType, candidateId: input.candidateId, revision };
+      }),
     );
   }
 }

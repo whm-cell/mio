@@ -18,7 +18,7 @@ import { StoryboardStore } from '../../src/drama/storyboard-store.ts';
 import { StoryboardEditor } from '../../src/drama/storyboard-editor.ts';
 import { resolveVisualStyleSpec } from '../../src/drama/visual-style-catalog.ts';
 import { emptyCreationForm, shotDirectorMeta } from '../../src/drama/storyboard-contracts.ts';
-import type { ShotFields } from '../../src/drama/storyboard-contracts.ts';
+import type { ShotFields, ShotRow } from '../../src/drama/storyboard-contracts.ts';
 import {
   bindImageSceneFixture,
   findFixtureRoute,
@@ -193,7 +193,7 @@ it('freezes distinct catalog negatives at the end of character and empty shot pr
   for (const prompt of prompts) expect(prompt).not.toContain('<mio_material');
 });
 
-it('uses frozen subject, preceding tail and ordered draft images in a batch, and only exposes the saved display prompt', async () => {
+it('skips image and video finals in a batch, freezes subject, preceding tail and ordered drafts, and exposes only the saved prompt', async () => {
   const owner = f.owner.userId;
   const p = await project(owner);
   const subject = await character(owner, p.id);
@@ -220,30 +220,49 @@ it('uses frozen subject, preceding tail and ordered draft images in a batch, and
       subjectIds: [subject.id],
       creationForm: { ...emptyCreationForm, references: [{ assetId: draft, mediaType: 'image' }] },
     }),
+    fields(3),
   ]);
-  const [first, second] = s.shots;
-  const finishedCandidate = await s.editor.addCandidate(owner, first!.id, {
-    requestId: randomUUID(),
-    baseRevision: first!.revision,
-    assetId: role,
-    mediaType: 'image',
-    source: 'library_selected',
-  });
-  const final = await s.editor.final(owner, first!.id, {
-    requestId: randomUUID(),
-    baseRevision: finishedCandidate.revision,
-    mediaType: 'image',
-    candidateId: finishedCandidate.id,
-  });
+  const [first, second, third] = s.shots;
+  const select = async (shot: ShotRow, mediaType: 'image' | 'video', assetId: string) => {
+    const path = '/api/v1/drama-shots/' + shot.id;
+    const added = await f.api(
+      path + '/candidates',
+      {
+        requestId: randomUUID(),
+        baseRevision: shot.revision,
+        assetId,
+        mediaType,
+        source: 'library_selected',
+      },
+      f.owner.cookie,
+    );
+    expect(added.status, await added.clone().text()).toBe(201);
+    const candidate = (await added.json()) as { id: string; revision: number };
+    const selected = await f.api(
+      path + '/final',
+      {
+        requestId: randomUUID(),
+        baseRevision: candidate.revision,
+        mediaType,
+        candidateId: candidate.id,
+      },
+      f.owner.cookie,
+      'PUT',
+    );
+    expect(selected.status, await selected.clone().text()).toBe(200);
+    return selected.json() as Promise<{ revision: number }>;
+  };
+  const final = await select(first!, 'image', role);
+  const video = await f.uploadOriginal('已定稿.mp4', 'video/mp4', Buffer.from('video fixture'));
+  await select(third!, 'video', video);
   const models = ['doubao-seedream-4.5', 'gpt-image-2'];
   const { service, actor } = await providers(owner, models);
   await service.importRoutes(models.map((id) => findFixtureRoute(id, 'image.generate')));
   const available = (await service.catalog(actor, 'image')).items;
   const modelRef = available.find((item) => item.modelId === models[0])!.modelRef;
   const gpt = available.find((item) => item.modelId === models[1])!.modelRef;
-  const admitted = await s.media.createImages(
-    owner,
-    { episodeId: s.episode.id },
+  const response = await f.api(
+    `/api/v1/drama-episodes/${s.episode.id}/image-generations`,
     {
       requestId: randomUUID(),
       baseRevision: (await s.store.current(f.pool, s.episode.id))!.revision,
@@ -251,7 +270,10 @@ it('uses frozen subject, preceding tail and ordered draft images in a batch, and
       parameters: { n: 1 },
       onlyWithoutFinalImage: true,
     },
+    f.owner.cookie,
   );
+  expect(response.status, await response.clone().text()).toBe(202);
+  const admitted = (await response.json()) as { id: string };
   expect((await task(admitted.id)).input.targets).toMatchObject([
     { shotId: second!.id, parameters: { imageAssetIds: [role, tail, draft] } },
   ]);

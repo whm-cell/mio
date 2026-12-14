@@ -276,7 +276,10 @@ export async function planShotImages(
   const targets: ShotImageTarget[] = [];
   let previousTail = precedingTail;
   for (const shot of shots) {
-    if (!input.onlyWithoutFinalImage || shot.finalImageCandidateId === null)
+    if (
+      !input.onlyWithoutFinalImage ||
+      (shot.finalImageCandidateId === null && shot.finalVideoCandidateId === null)
+    )
       targets.push(imageTarget(shot, previousTail, subjects, style, input));
     previousTail = shot.creationForm.lastFrameAssetId;
   }

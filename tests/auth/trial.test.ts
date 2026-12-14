@@ -31,7 +31,7 @@ const cookies = (response: Response) =>
     .map((part) => part.split(';')[0])
     .join('; ');
 
-function migrate(url: string, apply: boolean) {
+function migrate(url: string, apply: boolean, expectedStatus = 0) {
   const result = spawnSync(
     process.execPath,
     ['scripts/service/migrate-auth.ts', ...(apply ? ['--apply'] : [])],
@@ -41,8 +41,8 @@ function migrate(url: string, apply: boolean) {
       timeout: 30000,
     },
   );
-  expect(result.status, result.stderr).toBe(0);
-  return result.stdout;
+  expect(result.status, result.stderr).toBe(expectedStatus);
+  return expectedStatus === 0 ? result.stdout : result.stderr;
 }
 
 function call(path: string, cookie = '', body?: unknown) {
@@ -336,6 +336,28 @@ it.each(['wechat', 'onelink'] as const)(
   },
 );
 
+it('does not accept a claim table from a later schema in the search path', async () => {
+  const fallback = db.applicationName + '_fallback';
+  const combined = new URL(db.url);
+  combined.searchParams.set('options', `-csearch_path=${db.applicationName},${fallback}`);
+  const config = readAuthConfig({
+    MIO_AUTH_BASE_URL: origin,
+    MIO_AUTH_SECRET: secret,
+    MIO_AUTH_DATABASE_URL: combined.href,
+  })!;
+  await pool.query(`CREATE SCHEMA "${fallback}";
+    ALTER TABLE "mioNewUserTrialClaim" SET SCHEMA "${fallback}"`);
+  try {
+    await expect(createAuthentication(config).then((service) => service.close())).rejects.toThrow(
+      'AUTH_SCHEMA',
+    );
+    expect(migrate(combined.href, false)).not.toContain('Authentication schema is current');
+  } finally {
+    await pool.query(`ALTER TABLE "${fallback}"."mioNewUserTrialClaim" SET SCHEMA "${db.applicationName}";
+      DROP SCHEMA "${fallback}"`);
+  }
+});
+
 it('mounts both exact routes in the Mio plugin and upgrades a populated schema only on explicit apply', async () => {
   const legacy = await authDatabase();
   const observer = new Pool({ connectionString: legacy.observerURL });
@@ -373,6 +395,8 @@ it('mounts both exact routes in the Mio plugin and upgrades a populated schema o
       'ALTER TABLE "mioNewUserTrialClaim" DROP CONSTRAINT "mioNewUserTrialClaim_pkey"',
     );
     await expect(createAuthentication(config)).rejects.toThrow('AUTH_SCHEMA');
+    for (const apply of [false, true])
+      expect(migrate(legacy.url, apply, 1)).toContain('AUTH_SCHEMA: manual schema repair required');
     await observer.query('ALTER TABLE "mioNewUserTrialClaim" ADD PRIMARY KEY ("userId")');
     await observer.query('ALTER TABLE "user" ALTER COLUMN "isNewUser" DROP DEFAULT');
     await expect(createAuthentication(config)).rejects.toThrow('AUTH_SCHEMA');

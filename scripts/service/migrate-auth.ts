@@ -30,6 +30,7 @@ try {
   const baseChanges = Boolean(
     plan.toBeCreated.length || plan.toBeAdded.length || plan.toBeAddedIndexes.length,
   );
+  const trialCurrent = !rollback && (await trialSchemaCurrent(pool));
   if (rollback) {
     const smsPlan = await previewSmsBudgetMigration(pool, true);
     if (smsPlan) {
@@ -55,8 +56,7 @@ try {
     if (smsPlan) console.log(smsPlan);
     console.log(accountDeletionSchemaSQL);
     console.log(authDeletionGuardsSQL);
-    if (!baseChanges && !smsPlan && (await trialSchemaCurrent(pool)))
-      console.log('Authentication schema is current.');
+    if (!baseChanges && !smsPlan && trialCurrent) console.log('Authentication schema is current.');
   }
 } finally {
   await pool.end();

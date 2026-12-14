@@ -144,7 +144,9 @@ GET 不写入 `user` 或 `account`。已绑定活跃用户无需补号时直接�
 
 `pnpm auth:migrate --apply` 在认证库的 `user` 表新增 `isNewUser` 和 `trialReminderDismissed`，两列均为 `boolean NOT NULL DEFAULT false`。Better Auth 插件禁止客户端输入这两项。只有邮箱、手机注册钩子和微信、万联共享建号路径会在实际创建时设置 `true/false`。存量用户与旧库导入均为 `false/false`。重复导入沿用原映射，重新登录、关联已有账号及换绑手机号均保留两项值和领取记录。
 
-同一迁移显式安装 `mioNewUserTrialClaim`。唯一主键为 `userId text`，其余四列均非空，分别为 `claimedPhoneNumber text`、`claimedByAdminId text`、`claimedByAdminName text` 和 `claimedAt timestamptz`。启动时只读检查插件迁移计划、两列类型与非空默认值、领取表结构及主键。管理员登记和本人关闭提醒都先锁定目标用户行，取得锁后再查首次记录。状态与核号规则见[本人试用状态](apis/auth.md#get-apiv1metrial)和[管理端登记](apis/admin.md#post-apiv1adminusersuseridtrial-claim)。
+同一迁移显式安装 `mioNewUserTrialClaim`。唯一主键为 `userId text`，其余四列均非空，分别为 `claimedPhoneNumber text`、`claimedByAdminId text`、`claimedByAdminName text` 和 `claimedAt timestamptz`。启动时只读检查插件迁移计划、两列类型与非空默认值、领取表结构及主键。用户列与领取表必须同属迁移目标 schema，后续搜索路径中的同名表不能替代。已有领取表结构不符时，预览和执行迁移均报错，须人工修复。
+
+管理员登记和本人关闭提醒都先锁定目标用户行，取得锁后再查首次记录。状态与核号规则见[本人试用状态](apis/auth.md#get-apiv1metrial)和[管理端登记](apis/admin.md#post-apiv1adminusersuseridtrial-claim)。
 
 ## 永久注销与清理
 

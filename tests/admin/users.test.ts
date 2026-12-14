@@ -835,7 +835,7 @@ it('does not report a missing claim store as an unclaimed account', async () => 
 });
 
 it('rejects an unverified matching phone and rolls back both trial writes when auditing fails', async () => {
-  const { path, userId } = await signUp();
+  const { path, userId, session } = await signUp();
   const phoneNumber = '13800138107';
   const submit = () => request(path + '/trial-claim', 'POST', { phoneNumber });
   await authPool.query(
@@ -860,4 +860,12 @@ it('rejects an unverified matching phone and rolls back both trial writes when a
   }
   expect(await ok(path)).toEqual(before);
   expect(await auditLogs(userId)).toEqual([]);
+  const accepted = await ok(path + '/trial-claim', 'POST', { phoneNumber });
+  expect(accepted).toMatchObject({
+    user: { trial: { status: 'claimed', reminderDismissed: false } },
+  });
+  const result = await request('/api/v1/me/trial/dismiss-reminder', 'POST', {}, session);
+  expect(result.status).toBe(200);
+  expect(await result.json()).toEqual({ status: 'claimed' });
+  expect(await ok(path)).toEqual(accepted);
 });

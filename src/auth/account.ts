@@ -405,7 +405,7 @@ export async function listAdminUsers(pool: Pool, { q, status, page, pageSize }: 
   return { items, total, page, pageSize, hasMore: page * pageSize < total };
 }
 
-interface TrialClaim {
+export interface TrialClaim {
   claimedAt: string;
   claimedByAdminId: string;
   claimedByAdminName: string;

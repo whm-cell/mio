@@ -259,7 +259,7 @@ ScriptStructure 使用 `mio.drama.structure.v1`，包含 `schema`、`scriptDesig
 
 首轮及修复轮的结果均未通过校验时，在各自已有的 `structured` 和 `structured-repair` 观测附加 `validationIssues`，每轮最多 10 条 `{path,code,message}`。诊断采用固定字段和消息，未知路径分量及额外字段名以 `*` 显示。两轮观测照常保留 HTTP 状态、用量和终止原因。服务日志记录任务 ID、action、阶段和同样脱敏的摘要。附加摘要写入失败时，任务仍按已确定的校验结果结算，保留原出站观测。主体校验可一次向修复模型指出多个主体的字段错误，包含主体序号、名称及具体修改要求。引文先匹配连续原文，未命中时才折叠换行与连续空白，保持标点和完整名称边界。
 
-分集生成的诊断码按具体错误记录。
+分镜生成与返工的字段诊断见[智能分镜](#post-apiv1drama-episodesepisodeidstoryboardgenerations)。分集生成的诊断码按具体错误记录。
 
 - `STRUCTURE_OBJECT_INVALID` 表示根值或分集条目不是对象，`STRUCTURE_EPISODES_INVALID` 表示集数或分集数组无效。
 - `STRUCTURE_FIELD_REQUIRED` 或 `STRUCTURE_FIELD_UNEXPECTED` 表示字段缺失或多余，`STRUCTURE_EPISODE_NUMBER_INVALID` 表示集号与条目位置不符。
@@ -943,7 +943,16 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 错误：409 SCRIPT_REQUIRED/REVISION_CONFLICT、503 DRAMA_TASK_UNAVAILABLE。
 
-副作用：受理冻结分集、当前 set、主体、风格核心 DNA、所选模型及 `drama.storyboard_generate@v1`。生成温度为 0.3，按预算分块，严格校验封闭字段和主体引用。模型生成的画面描述至少 36 个有效文字，光影至少 30 个，排除泛泛描述，图像和视频生成词各至少 50 个字符。模型输出不符合时，每个分块沿用至多一次修复，温度为 0.1。单块按输出顺序的实际镜号验收逐镜要求。多块先在块内校验单镜时长和可直接判断的全局参数，再合并连续编号并按整集镜号校验逐镜要求。指定镜头的同字段要求覆盖全局参数，有此类覆盖的字段在合并后裁决。镜数和总时长按整集验收。硬要求未满足时任务 failed，errorCode 为 STORYBOARD_REQUIREMENTS_UNMET。全部通过才创建新分镜版本，原版本保留。
+副作用：受理冻结分集、当前 set、主体、风格核心 DNA、所选模型及 `drama.storyboard_generate@v1`。生成温度为 0.3，按预算分块，严格校验封闭字段和主体引用。每镜必须且只能包含 `description`、`lighting`、`ambientSound`、`imagePrompt`、`videoPrompt`、`shotGoal`、`emotionalTone`、`bgmMood`、`framing`、`cameraMotion`、`angle`、`composition`、`durationSeconds`、`dialogues`、`soundEffects`。旧镜号仅供参考，模型不得输出 `shotNumber`、`id`、`subjectIds` 或 `subjectRefs`。
+
+每项文本上限为 256 KiB（UTF-8），主体代号还原为 ID 后同样受限。去掉主体引用后，画面描述与光影各须含至少一个 Unicode 文字或数字，图像词和视频词再去掉空白后各须至少 15 个字符。画面、光源与运镜的细节由导演提示引导。`shotGoal` 去掉首尾空白后须非空。`ambientSound` 为单个中文字符串，多种声音用逗号或顿号串联。无环境声或配乐时对应字段填 `""`，无对白或动作声时对应数组填 `[]`。`soundEffects` 为有序字符串数组。每条对白仅 `subjectRef` 允许 `null`，无明确要求时省略 `emotion` 和 `speed`。
+
+每个生成分块跨镜收集最多 20 条诊断，按 `path`、`code`、`message` 指出具体错误。原输出与诊断均封装为素材，温度 0.1 至多修复一次。修复后结构仍不合法时任务以 `MODEL_OUTPUT_INVALID` 失败，两轮观测各保留至多 10 条脱敏摘要。返工只提交需要修改的字段，优先校验已确认的范围，允许在该范围内显式清空，仍须满足主体保留与镜头参数要求。
+
+- `STORYBOARD_FIELD_REQUIRED` 指出生成镜头缺失的必填键及填值要求，`STORYBOARD_FIELD_UNEXPECTED` 要求删除多余键，其路径末段在日志与观测中显示为 `*`。
+- `STORYBOARD_FIELD_TYPE_INVALID` 在修复材料中标明期望与实际 JSON 类型，含对白数组下标和出错字段。枚举、取值范围或文本内容不合法沿用 `STORYBOARD_OUTPUT_INVALID`，未知主体提及沿用 `UNKNOWN_REF_CODE`。
+
+单块按输出顺序的实际镜号验收逐镜要求。多块先在块内校验单镜时长和可直接判断的全局参数，再合并连续编号并按整集镜号校验逐镜要求。指定镜头的同字段要求覆盖全局参数，有此类覆盖的字段在合并后裁决。镜数和总时长按整集验收。硬要求未满足时任务 failed，errorCode 为 STORYBOARD_REQUIREMENTS_UNMET。全部通过才创建新分镜版本，原版本保留。
 
 导演上下文包括项目名、集号和随主体代号冻结的描述、属性及设定。正文生成沿用已校对的主体名称与别名，以本集提取事实补充上下文，并保留人工编辑的主体字段。镜头引用存回规范主体 ID，下游素材沿该 ID 查找定稿。项目风格和主体连续性事实分别传入。当前 set 存在时，整集重做还读取该版本各镜的镜号、画面、景别、运镜、角度、构图和时长，沿同一预算规划。
 

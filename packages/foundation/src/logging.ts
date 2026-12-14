@@ -27,6 +27,9 @@ const validationMessages = new Map<string, string>([
   ['STRUCTURE_SUBJECT_DUPLICATE', 'Duplicate episode subject name.'],
   ['STRUCTURE_END_PART_INVALID', 'Invalid episode ending part.'],
   ['STORYBOARD_OUTPUT_INVALID', 'Invalid storyboard field.'],
+  ['STORYBOARD_FIELD_REQUIRED', 'Required storyboard field is missing.'],
+  ['STORYBOARD_FIELD_UNEXPECTED', 'Unexpected storyboard field.'],
+  ['STORYBOARD_FIELD_TYPE_INVALID', 'Invalid storyboard field type.'],
   ['STORYBOARD_REQUIREMENTS_UNMET', 'Storyboard requirements were not met.'],
   ['STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST', 'Required subject reference is missing.'],
   ['STORYBOARD_REWORK_FIELD_SCOPE_VIOLATION', 'Change falls outside the approved fields.'],
@@ -138,7 +141,9 @@ export function summarizeModelValidationIssues(
     return {
       path: path.slice(0, 8).map((segment, index) => {
         if (
-          ((code === 'SUBJECT_FIELD_UNEXPECTED' || code === 'STRUCTURE_FIELD_UNEXPECTED') &&
+          ((code === 'SUBJECT_FIELD_UNEXPECTED' ||
+            code === 'STRUCTURE_FIELD_UNEXPECTED' ||
+            code === 'STORYBOARD_FIELD_UNEXPECTED') &&
             index === path.length - 1) ||
           path[index - 1] === 'attributes'
         )

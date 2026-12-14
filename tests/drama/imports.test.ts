@@ -1,7 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { DramaTaskRunner } from '../../src/drama/task-runner.ts';
 import { dramaFixture } from './fixture.ts';
-import { episodeDraft, episodeOutlines, queueEpisodeBodies } from './script-plan-fixture.ts';
+import {
+  episodeDraft,
+  episodeOutlines,
+  promptMessages,
+  queueEpisodeBodies,
+  scriptBlueprint,
+} from './script-plan-fixture.ts';
 import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
 import { accountClosureTables } from '../../src/account-deletion/domain-schema.ts';
 import { releaseDeletedAccountHolds } from '../../src/assets/account-deletion.ts';
@@ -734,6 +741,178 @@ it('uses imported formal numbers in dialogue context until the draft reorders th
     ),
   );
   await seeNumbers('imported-reordered', ['第1集：返程', '第2集：路口']);
+});
+
+it('keeps imported shots and episode numbers while publishing blueprint changes for subject extraction', async () => {
+  const p = await project('分镜蓝图');
+  const { modelRef } = await f.chat();
+  const assetId = await f.uploadOriginal(
+    '山城.xlsx',
+    xlsx,
+    storyboardWorkbook([
+      { name: '07.雨夜', rows: [storyboardHeaders, row(3, '阿青在山城追查失踪者。')] },
+      { name: '02.归家', rows: [storyboardHeaders, row(5, '阿青护送证人回家。')] },
+    ]),
+  );
+  const imported = await json<ImportedWorkbook>(
+    await call(p.path + '/storyboard-imports', {
+      requestId: randomUUID(),
+      baseRevision: 1,
+      assetId,
+    }),
+    201,
+  );
+  expect(imported.episodes.map(({ episodeNumber }) => episodeNumber)).toEqual([7, 2]);
+  const path = p.path + '/script';
+  const { data } = await json<StructureRow>(await call(path + '/structure'));
+  const downstream = async () =>
+    (
+      await f.pool.query(
+        `SELECT
+          (SELECT jsonb_agg(e ORDER BY e.id) FROM mio_drama_episodes e WHERE project_id=$1) AS episodes,
+          (SELECT jsonb_agg(v ORDER BY v.id) FROM mio_drama_storyboard_sets v WHERE project_id=$1) AS versions,
+          (SELECT jsonb_agg(s ORDER BY s.id) FROM mio_drama_shots s WHERE project_id=$1) AS shots`,
+        [p.id],
+      )
+    ).rows;
+  const original = await downstream();
+  async function published(revision: number, blueprint: typeof scriptBlueprint) {
+    const expected = { ...data, ...blueprint };
+    expect(await json(await call(path))).toMatchObject({
+      stage: 'published',
+      revision,
+      structure: { revision, data: expected, publishedRevision: revision, publishedData: expected },
+    });
+    expect(await downstream()).toEqual(original);
+  }
+  async function submit(route: string, action: string, input: object) {
+    const job = await json<{ id: string }>(
+      await call(path + route, { requestId: randomUUID(), modelRef, ...input }),
+      202,
+    );
+    await expect
+      .poll(async () => json(await call(p.path + '/tasks/' + job.id)), { timeout: 10_000 })
+      .toMatchObject({ action, state: 'succeeded' });
+  }
+
+  const before = f.modelRequests.length;
+  f.respond(JSON.stringify(scriptBlueprint));
+  await submit('/structure/blueprint/extractions', 'script_blueprint_refresh', {
+    baseRevision: imported.revision,
+  });
+  expect(f.modelRequests).toHaveLength(before + 1);
+  await published(3, scriptBlueprint);
+
+  const patch = (operations: object[]) =>
+    call(path + '/structure', { requestId: randomUUID(), baseRevision: 3, operations }, 'PATCH');
+  const coreConflict = '守城人试图封锁关键证据，阿青必须赶在宵禁前带走证人。';
+  const design = { op: 'updateDesign', changes: { coreConflict } };
+  expect(
+    await json(await patch([design, { op: 'remove', itemId: data!.items[0]!.itemId }]), 409),
+  ).toMatchObject({ error: { code: 'SCRIPT_PUBLISHED' } });
+  const description = '守护证人的山城侦探';
+  const character = scriptBlueprint.subjects[0]!;
+  const { kind, name } = character;
+  const edit = { op: 'updateSubject', kind, name, changes: { description } };
+  const scene = { kind: 'scene', name: '山城', displayRole: '', description: '宵禁中的城市' };
+  const saved = await json(
+    await patch([
+      design,
+      edit,
+      { op: 'addSubject', subject: scene },
+      { op: 'removeSubject', kind: scene.kind, name: scene.name },
+    ]),
+  );
+  expect(saved).toMatchObject({ stage: 'published', revision: 4 });
+  await published(4, {
+    scriptDesign: { ...scriptBlueprint.scriptDesign, coreConflict },
+    subjects: [{ ...character, description }],
+  });
+
+  f.respond(JSON.stringify({ matched: [{ name, mention: name }] }));
+  f.respond(JSON.stringify({ items: [{ ref: 'S01', displayPrompt: '蓝色长衫，手戴护腕' }] }));
+  await submit('/extract-subjects', 'subject_extract', {
+    sourceRevision: 4,
+    episodeIds: [imported.episodes[0]!.episodeId],
+  });
+  const visualPrompt = promptMessages(f.modelRequests.at(-1)!.body).at(-1)!;
+  expect(visualPrompt).toContain('"existingDescription":"' + description + '"');
+});
+
+it('extracts a long workbook through frozen source parts without rewriting its episodes', async () => {
+  const p = await project('长分镜表');
+  const { modelRef } = await f.chat(f.owner.userId, 8192);
+  const assetId = await f.uploadOriginal(
+    '长表.xlsx',
+    xlsx,
+    storyboardWorkbook(
+      ['07.雨夜', '02.破晓'].map((name, index) => ({
+        name,
+        rows: [
+          storyboardHeaders,
+          ...Array.from({ length: 14 }, (_, n) =>
+            row(n + 1, '阿青循着线索追查。' + (index ? '山路' : '夜雨').repeat(160)),
+          ),
+        ],
+      })),
+    ),
+  );
+  const path = p.path + '/script';
+  const imported = await json<ImportedWorkbook>(
+    await call(p.path + '/storyboard-imports', {
+      requestId: randomUUID(),
+      baseRevision: 1,
+      assetId,
+    }),
+    201,
+  );
+  const { data } = await json<StructureRow>(await call(path + '/structure'));
+  const instruction = '突出侦探最后的发现';
+  const before = f.modelRequests.length;
+  const paused = vi.spyOn(DramaTaskRunner.prototype, 'round').mockResolvedValue();
+  let job: TaskRow;
+  let ends: number[];
+  try {
+    job = await json<TaskRow>(
+      await call(path + '/structure/blueprint/extractions', {
+        requestId: randomUUID(),
+        baseRevision: imported.revision,
+        modelRef,
+        instruction,
+      }),
+      202,
+    );
+    const { rows } = await f.pool.query('SELECT input FROM mio_drama_tasks WHERE id=$1', [job.id]);
+    ends = rows[0]!.input.sourcePartEnds;
+    expect(ends.length).toBeGreaterThan(1);
+    expect(ends.at(-1)).toBe(rows[0]!.input.text.length);
+    expect(f.modelRequests).toHaveLength(before);
+  } finally {
+    paused.mockRestore();
+  }
+  for (const [index] of ends.entries()) {
+    f.respond(
+      JSON.stringify({
+        facts: '阿青循线调查的第' + (index + 1) + '个发现',
+        subjects: [{ ...scriptBlueprint.subjects[0], evidence: '阿青循着线索追查。' }],
+      }),
+    );
+  }
+  f.respond(JSON.stringify({ scriptDesign: scriptBlueprint.scriptDesign }));
+  f.drama.wake();
+  await expect
+    .poll(async () => json(await call(p.path + '/tasks/' + job.id)), { timeout: 10_000 })
+    .toMatchObject({ state: 'succeeded', settledRevision: 3 });
+  const calls = f.modelRequests.slice(before).map(({ body }) => promptMessages(body).join('\n'));
+  expect(calls).toHaveLength(ends.length + 1);
+  expect(calls[0]).toContain('夜雨');
+  expect(calls[ends.length - 1]).toContain('山路');
+  expect(calls.at(-1)).toContain(instruction);
+  expect(calls.at(-1)).toContain('第' + ends.length + '个发现');
+  const saved = await json<StructureRow>(await call(path + '/structure'));
+  expect(saved.data).toEqual({ ...data, ...scriptBlueprint });
+  expect(saved.publishedData).toEqual(saved.data);
+  expect(saved.publishedRevision).toBe(3);
 });
 
 it('reopens an imported workbook and plans through the recorded episode texts', async () => {

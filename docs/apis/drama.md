@@ -239,7 +239,7 @@
 
 本期实现 `mio_drama_tasks`、`mio_drama_script_revisions`、`mio_drama_structures`。对话设定为 {episodeCount,episodeDurationSeconds}，数值可空，null 表示自动。随工作区正文及不可变修订保存，恢复历史稿时一并恢复。现有数据库用 drama 显式增量迁移增加字段，原有记录默认自动。所有 D2a 写操作除创建/复用对话外均携带 `requestId` 和工作区 `baseRevision`，不使用 Project 或 Episode 的 revision。同作用域同输入重放首次响应，任务的最新状态另由 GET 查询。
 
-`Script={stage,text,revision,conversationId,dialogueSettings,structure,sources,activeTasks}`，stage 为 `draft | dialogue | structured | published`；sources 为最新一次导入的 `[ScriptSource]`（无导入时为空数组），activeTasks 仅含 pending/running 的 `{id,state}`。`structure` 为 null 或 `{revision,data,publishedRevision,publishedData}`；data 是当前结构草稿（可空），publishedData 是最后发布快照（可空），两者分别保留 revision。手改整稿、采纳新的整稿及恢复纯文本修订会清空当前结构并保留发布快照和正式分集。正文 UTF-8 最多 256 KiB，超限 413 BODY_TOO_LARGE；published 阶段修改整稿、结构、生成或采纳前须先 reopen，否则 409 SCRIPT_PUBLISHED。
+`Script={stage,text,revision,conversationId,dialogueSettings,structure,sources,activeTasks}`，stage 为 `draft | dialogue | structured | published`；sources 为最新一次导入的 `[ScriptSource]`（无导入时为空数组），activeTasks 仅含 pending/running 的 `{id,state}`。`structure` 为 null 或 `{revision,data,publishedRevision,publishedData}`；data 是当前结构草稿（可空），publishedData 是最后发布快照（可空），两者分别保留 revision。手改整稿、采纳新的整稿及恢复纯文本修订会清空当前结构并保留发布快照和正式分集。正文 UTF-8 最多 256 KiB，超限 413 BODY_TOO_LARGE；published 阶段允许直接编辑或重新提取蓝图。修改整稿、编辑分集、确认、重新分集、单集重写或采纳前仍须先 reopen，否则 409 SCRIPT_PUBLISHED。
 
 ScriptStructure 使用 `mio.drama.structure.v1`，包含 `schema`、`scriptDesign`、`subjects` 和 `items`。草稿、已发布快照、修订和结构化任务输出使用该结构。整包最多 8 MiB。
 
@@ -361,11 +361,11 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 输入：`{requestId,baseRevision,operations}`，operations 为 1–100 个按顺序执行的闭集操作：`{op:'add',item,index}`（0 起始位置）、`{op:'update',itemId,changes}`（至少一项）、`{op:'remove',itemId}`、`{op:'reorder',itemIds}`（当前完整互异 ID 排列）。add 省略的 keyPlotPoints、characters、scenes、props 使用空数组，cliffhanger 使用空字符串。幂等请求比对使用完成缺省值后的输入。update 可选修改 title、summary、text、keyPlotPoints、characters、scenes、props、cliffhanger。手工编辑允许 `keyPlotPoints` 为 0–3 条，每条非空且最多 30 个 Unicode 码点，`cliffhanger` 最多 80 个 Unicode 码点并允许空字符串。条目引用的主体名称沿用 300 UTF-8 字节上限。其余字段上限同 ScriptStructure。
 
-成功：200 `{stage,text,revision,conversationId,structure}`，structure 为更新后的 Structure，进入 structured 并追加 manual 修订。
+成功：200 `{stage,text,revision,conversationId,structure}`，structure 为更新后的 Structure，追加 manual 修订。已发布的纯蓝图编辑保持 published，其他成功编辑进入 structured。
 
 错误：404 STRUCTURE_ITEM_NOT_FOUND；409 STRUCTURE_REQUIRED/STRUCTURE_ITEM_CONFLICT/STRUCTURE_ORDER_CONFLICT/STRUCTURE_EPISODE_LIMIT/SCRIPT_PUBLISHED；编辑后的完整结构超出大小限额为 413 STRUCTURE_TOO_LARGE，不写入工作区或修订；其余见共同约定。
 
-副作用：事务性修改草稿，不修改已发布分集或资产持有，不调用模型。
+副作用：在 published 阶段，所有操作均为 `updateDesign`、`addSubject`、`updateSubject` 或 `removeSubject` 时，当前结构和发布快照在同一事务内更新，`publishedData` 与 `data` 一致，`publishedRevision` 与新修订号一致。只要包含 `add`、`update`、`remove` 或 `reorder`，整批返回 409 SCRIPT_PUBLISHED。其他阶段只修改当前草稿。均不改正式分集、集号、分镜版本、镜头或资产持有，不调用模型。
 
 蓝图可在同一 operations 列表里编辑。updateDesign 的 changes 接受四项剧本设计中的一个或多个字段。addSubject 的 subject 包含 kind、name、displayRole、description。updateSubject 用 kind 和旧 name 定位，changes 可改名称、角色定位或描述。removeSubject 接收 kind 和 name。改名与删除同步当前分集的同类主体引用；分集的 ID、正文和顺序保留。重名返回 409 STRUCTURE_SUBJECT_CONFLICT，找不到条目返回 404 STRUCTURE_SUBJECT_NOT_FOUND。
 
@@ -377,9 +377,11 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 成功：202 Task，action 为 script_blueprint_refresh。
 
-错误：409 STRUCTURE_REQUIRED，模型与预算错误同 confirm。
+错误：无当前结构返回 409 STRUCTURE_REQUIRED，工作区版本不匹配返回 409 REVISION_CONFLICT，模型与预算错误同 confirm。
 
-副作用：成功结算后更新四项设计与名单，保留每集正文、ID、顺序和当前阶段。仍被当前分集引用的名册条目继续保留。
+受理时按现行分集正文和当前蓝图核算单次请求预算。能容纳时单轮提取，不追加角色查漏。超出窗口则在出站前冻结覆盖全文的片段边界，逐段提取事实与有原文证据的主体，按首次出现顺序合并同类同名主体，再按预算压缩片段事实并结合本轮指令汇总设计。该路径不生成大纲和分集正文，沿用既有主体数量、设计长度和占位词校验。
+
+副作用：允许在 published 阶段直接提交。成功结算时只更新四项设计与名册，保留仍被引用的主体、分集条目及当前阶段。已发布时在同一事务内同步 `data`、`publishedData` 及两者的修订号，不改正式分集、集号、分镜版本和镜头。任务失败或版本冲突不覆盖工作区，已导入的分镜表仍可使用。
 
 ## POST /api/v1/drama-projects/{id}/script/structure/resplit
 

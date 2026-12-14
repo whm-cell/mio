@@ -43,12 +43,29 @@ const wechatSettings = {
   MIO_AUTH_WECHAT_APP_SECRET: 'fixture-secret',
 };
 const oneLinkSsoSettings = {
-  MIO_ONELINK_SSO_ENC_KEY: 'fixture-onelink-enc-key-32-chars',
   MIO_ONELINK_SSO_AUTHORIZE_URL: 'https://scenic.wanlian.cloud/authorize',
   MIO_ONELINK_SSO_REGISTER_URL: 'https://api-test.wanlian.cloud/sso/client/register',
+  MIO_ONELINK_SSO_INTROSPECT_URL: 'https://api-test.wanlian.cloud/sso/client/getUserInfo',
+  MIO_ONELINK_SSO_CALLBACK_URL: 'https://mio.example.com/api/auth/callback/onelink',
+  MIO_ONELINK_SSO_FRONTEND_ORIGIN: 'https://mio.example.com',
   MIO_ONELINK_SSO_CLIENT_NAME: 'miioo',
   MIO_ONELINK_SSO_APP_NAME: 'Miioo',
   MIO_ONELINK_SSO_ENV: 'dev',
+  MIO_ONELINK_SSO_ISSUER: 'https://api-test.wanlian.cloud',
+  MIO_ONELINK_SSO_VERIFIER_MODE: 'introspect',
+  MIO_ONELINK_SSO_BOOTSTRAP_MODE: 'false',
+  MIO_ONELINK_SSO_LOGIN_MODE: 'auto',
+  MIO_ONELINK_SSO_AUTH_SCOPES: 'profile,phone',
+  MIO_ONELINK_SSO_PHONE_AUTO_ACCOUNT: 'true',
+  MIO_ONELINK_SSO_ALLOW_UNVERIFIED_PHONE_AUTO_ACCOUNT: 'false',
+  MIO_ONELINK_SSO_PHONE_PROFILE_LOOKUP: 'false',
+  MIO_ONELINK_SSO_ALLOW_UNVERIFIED_PROVIDER_LOGIN: 'false',
+  MIO_ONELINK_SSO_STATE_TTL_SECONDS: '600',
+  MIO_ONELINK_SSO_COMPLETION_TTL_SECONDS: '600',
+  MIO_ONELINK_SSO_COMPLETION_COOKIE_DOMAIN: '',
+  MIO_ONELINK_SSO_REQUEST_TIMEOUT_SECONDS: '8',
+  MIO_ONELINK_SSO_TOKEN_MODE_ENABLED: 'true',
+  MIO_ONELINK_SSO_ALLOWED_RETURN_ORIGINS: 'https://third.example.com',
 };
 const providerSettings = {
   MIO_PROVIDERS_DATABASE_URL: 'postgresql://fixture.invalid/providers',
@@ -224,10 +241,14 @@ it('lists exactly the documented opt-ins and accepts their complete configuratio
   expect(readRedisMonitorConfig(configured) !== undefined, 'MIO_ADMIN_REDIS_MONITOR_URL').toBe(
     true,
   );
-  expect(readOneLinkSsoConfig(configured), 'MIO_ONELINK_SSO_ENC_KEY').toMatchObject({
+  expect(readOneLinkSsoConfig(configured), 'MIO_ONELINK_SSO_AUTHORIZE_URL').toMatchObject({
     clientName: 'miioo',
     appName: 'Miioo',
     environment: 'dev',
+    verifierMode: 'introspect',
+    loginMode: 'auto',
+    resolvedLoginMode: 'direct',
+    tokenModeEnabled: true,
   });
 });
 
@@ -235,7 +256,7 @@ it('keeps optional domains off after initialization and preserves switch semanti
   const { runtime } = await initialize('test');
   expect(runtime.NODE_ENV === 'production', 'NODE_ENV').toBe(true);
   expect(readAuthConfig(runtime) !== undefined, 'MIO_AUTH_DATABASE_URL').toBe(true);
-  expect(readOneLinkSsoConfig(runtime) === undefined, 'MIO_ONELINK_SSO_ENC_KEY').toBe(true);
+  expect(readOneLinkSsoConfig(runtime) === undefined, 'MIO_ONELINK_SSO_AUTHORIZE_URL').toBe(true);
   expect(readProviderConfig(runtime) === undefined, 'MIO_PROVIDERS_DATABASE_URL').toBe(true);
   expect(readConversationConfig(runtime) === undefined, 'MIO_CONVERSATIONS_DATABASE_URL').toBe(
     true,

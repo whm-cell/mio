@@ -7,9 +7,9 @@ const objectLayout =
 const layouts: Readonly<Record<SubjectKind, Readonly<Record<GenerationMode, string>>>> = {
   character: {
     single:
-      '单角色全身设定图，保持人物、服装、面部五官、发型和体型比例一致。纯白背景，无环境、无其他人物、无额外道具、无标签、无文字、无水印。',
+      '单主体完整入画，保持角色主体的外观、材质、色彩和比例一致。纯白背景，无环境、无文字、无标签、无水印。',
     three_view:
-      '参考拼版：左侧主视图为特写或中近景，占画幅约45%至50%，右侧等宽等高的正面、左侧和背面全身辅视图横向排列。四格顶部底部对齐，带细分隔线，三张全身图从头到脚完整。四格保持同一角色、服饰、五官、发型、道具和体型比例。纯白背景，无环境、无其他人物、无额外道具、无标签、无文字、无水印。',
+      '参考拼版：左侧主视图占画幅约45%至50%，右侧等宽等高的正面、左侧和背面完整辅视图横向排列。四格顶部底部对齐，带细分隔线，三张辅视图完整入画不裁切。四格保持同一角色主体的外观、轮廓、材质、配色、细节和比例一致。纯白背景，无环境、无文字、无标签、无水印。',
   },
   scene: {
     single:
@@ -21,15 +21,13 @@ const layouts: Readonly<Record<SubjectKind, Readonly<Record<GenerationMode, stri
 };
 
 const referencePreserve = {
-  character:
-    '遵循参考图中人物的五官、形体、面部、发型、服装和道具，保留全部主体视觉特征，仅优化光影和画质。',
+  character: '保留参考图中主体的外观、轮廓、形态、材质和配色特征，仅优化光影和画质。',
   scene: '遵循参考图的空间格局、门窗和家具陈设位置，保持同一布局结构，按项目风格渲染光影和材质。',
   prop: '遵循参考图道具的外形、结构、部件、材质和磨损细节，保留本体，只优化光影和画质。',
 } satisfies Record<SubjectKind, string>;
 
 const typeGuards = {
-  character:
-    '面部扭曲、五官错乱、畸形手指、肢体变形、肌肉崩坏、体型漂移、服饰配件变形、武器造型错乱、服饰颜色漂移、多余饰品、动态姿势、运动模糊、生成伪影、细节模糊',
+  character: '结构错乱、形态崩坏、比例失调、色彩漂移、多余无关物件、生成伪影',
   scene:
     '人物、人形剪影和人群、空间布局错乱、门窗或陈设位置漂移、家具漂浮、物体穿模、畸形结构、比例失调、材质崩坏和色彩漂移、动态、生成伪影、细节模糊',
   prop: '背景、场景、手、人物、额外物体、裁切、道具结构崩坏、部件错乱、变形扭曲、穿模、材质错乱、色彩漂移、动态、生成伪影、细节模糊',
@@ -63,7 +61,9 @@ export function compileSubjectPrompt(
   const style = styleSections(
     typeof styleProfile === 'string'
       ? [compact(styleProfile) || subject.artStyle]
-      : [styleProfile.coreDna, styleProfile[`${kind}Cue`]],
+      : kind === 'character'
+        ? [styleProfile.coreDna]
+        : [styleProfile.coreDna, styleProfile[`${kind}Cue`]],
     facts,
   );
   const lock = compact(subject.constraint);

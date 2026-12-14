@@ -828,6 +828,29 @@ it.each([0, 1])(
   },
 );
 
+it('accepts established character names even when the same words can describe transient effects', () => {
+  const episodeId = randomUUID();
+  const text = '守山的两位小妖名叫残影和黑影。残影问黑影：“今天谁来值守？”';
+  const discovery = prepareSubjectDiscovery({
+    text,
+    context: '',
+    styleProfile: '',
+    subject: null,
+    episodes: [{ id: episodeId, label: '第一集' }],
+    roster: { known: [], listed: [], reviewed: [] },
+  });
+  expect(
+    parseDiscovery(JSON.stringify({ added: [addedSubject('残影'), addedSubject('黑影')] }), {
+      episodeId,
+      text,
+      discovery,
+    }),
+  ).toMatchObject({
+    ok: true,
+    value: { output: [{ name: '残影' }, { name: '黑影' }], issues: [] },
+  });
+});
+
 it('uses raw episode offsets for folded mentions and requires both names in a continuous alias quote', () => {
   const text =
     '张 · 三丰来过。Anna 和 Ann2 没开门。A·12 报到。Ann 转身。\n伊 ・ 娃说：「我是小·伊。」\n最后一名守夜人抬灯。';
@@ -2997,8 +3020,13 @@ it('sends the six-layer three_view compiler upstream while candidates, task view
     }),
     201,
   );
-  const p = await project(`custom:${style.id}`),
-    s = await subject(p.id, { generationMode: 'three_view' });
+  const p = await project(`custom:${style.id}`);
+  const s = await subject(p.id, {
+    name: '圆滚滚土属性小妖',
+    description: '土属性小妖',
+    displayPrompt: '圆球状的黄褐色岩壳，表面有细密裂纹。',
+    generationMode: 'three_view',
+  });
   const modelRef = await f.imageModel();
   const input = {
     requestId: randomUUID(),
@@ -3013,7 +3041,9 @@ it('sends the six-layer three_view compiler upstream while candidates, task view
   });
   const request = JSON.parse(String(f.imageTransport.mock.calls.at(-1)![1]?.body));
   expect(request.prompt).toContain('PRIVATE_PROFILE_DNA');
-  expect(request.prompt).toContain('右侧等宽等高的正面、左侧和背面全身辅视图横向排列');
+  expect(request.prompt).toContain('右侧等宽等高的正面、左侧和背面完整辅视图横向排列');
+  expect(request.prompt).toContain('约束：角色主体外观、形态、轮廓、细节与色彩固定不变。');
+  expect(request.prompt).not.toMatch(/人物|服装|五官|服饰|发型|道具|运动模糊|细节模糊/u);
   expect(request.prompt).toContain('纯白背景');
   expect(request.prompt).toContain(s.displayPrompt);
   const candidates = await json<{ items: CandidateRow[] }>(await call(`${path(s.id)}/candidates`));
@@ -3027,8 +3057,10 @@ it('sends the six-layer three_view compiler upstream while candidates, task view
   );
   expect(history.items).toHaveLength(1);
   expect(history.items[0]!.displayPrompt).toBe(s.displayPrompt);
-  for (const publicValue of [candidates, history, await task(p.id, started.id)])
+  for (const publicValue of [candidates, history, await task(p.id, started.id)]) {
     expect(JSON.stringify(publicValue)).not.toContain('PRIVATE_');
+    expect(JSON.stringify(publicValue)).not.toContain('约束：角色主体');
+  }
   const edited = await json<CandidateRow>(
     await call(`${path(s.id)}/candidate-edits`, {
       requestId: randomUUID(),
@@ -3047,7 +3079,7 @@ it('sends the six-layer three_view compiler upstream while candidates, task view
       candidateId: candidates.items[0]!.id,
       mode: 'model',
       modelRef,
-      instruction: '把长衫改成绿色',
+      instruction: '把岩壳改成绿色',
       parameters: {},
     }),
     202,

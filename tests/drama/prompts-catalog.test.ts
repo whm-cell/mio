@@ -1008,6 +1008,10 @@ it('groups discovery names by kind and uses a bounded project style with closed 
   const discovered = subjectDiscoverSpec.buildInput({ episodeId: refs[0]!.id, text, discovery });
   expect(subjectDiscoverSpec.templateVersion).toBe('drama.subject_discover@v1');
   expect(discovered.system).toContain('分类正确性守卫');
+  expect(discovered.system).toContain(
+    '纯瞬时动态特效、光影、烟雾以及无稳定具体形态的残影、黑影（如“一道土黄色残影”）不得单独作为角色提取',
+  );
+  expect(discovered.system).toContain('已具名或后续现身的稳定主体，归并到原角色或省略');
   expect(discovered.system).toContain('跨类型同名时必须提供 kind');
   expect(discovered.system).toContain('单段连续原文，禁止拼接或改写');
   expect(discovered.system).not.toMatch(/石桥值夜人|木盒里压着一把钥匙/u);
@@ -1035,6 +1039,7 @@ it('groups discovery names by kind and uses a bounded project style with closed 
   expect(subjectCardsSpec.templateVersion).toBe('drama.subject_cards@v1');
   expect(built.system).toContain('80～250 字');
   expect(built.sharedContext).toContain(xianxia.coreDna);
+  expect(built.sharedContext).toContain(xianxia.characterCue);
   expect(built.sharedContext).toContain('S01');
   expect(built.sharedContext).not.toContain(xianxia.negativePrompt);
   expect(built.prompt).toContain('已审渡口描写');
@@ -1044,7 +1049,12 @@ it('groups discovery names by kind and uses a bounded project style with closed 
 });
 
 it.each([
-  ['character', '影视角色设定整理助手', '角色模板', '五官、形体、服饰、武器'],
+  [
+    'character',
+    '影视角色设定整理助手',
+    '角色模板',
+    '约束：角色主体外观、形态、轮廓、细节与色彩固定不变。',
+  ],
   ['scene', '影视场景设定整理助手', '场景模板', '空间布局、陈设位置、材质色彩'],
   ['prop', '影视道具设定整理助手', '道具模板', '外形结构、材质、色彩'],
 ] as const)(
@@ -1064,6 +1074,7 @@ it.each([
     };
     const built = spec.buildInput(input);
     expectEnvelope(built, 'script');
+    expect(built.sharedContext).toContain(xianxia.characterCue);
     expect(built.system).toContain('严格保留其 kind 和 name');
     expect(built.system).toContain(title);
     expect(built.system).toContain(fields);
@@ -1168,10 +1179,9 @@ it('compiles the six ordered Chinese layers with catalog style priority and no X
   const prompt = compileSubjectPrompt(subject, xianxia, 'three_view', true);
   const ordered = [
     xianxia.coreDna,
-    xianxia.characterCue,
     subject.displayPrompt,
     subject.constraint,
-    '遵循参考图中人物',
+    '保留参考图中主体的外观、轮廓、形态、材质和配色特征',
     '参考拼版',
     '负向规避',
     xianxia.negativePrompt.replace(/。+$/u, ''),
@@ -1180,10 +1190,13 @@ it('compiles the six ordered Chinese layers with catalog style priority and no X
   expect(ordered).toEqual([...ordered].sort((a, b) => a - b));
   expect(prompt).not.toMatch(/<\/?mio_material|STYLE DNA|VISIBLE FACTS|LAYOUT/u);
   expect(prompt).not.toContain(subject.artStyle);
+  expect(prompt).not.toContain(xianxia.characterCue);
   expect(prompt).not.toContain(xianxia.sceneNegativePrompt.replace(/。+$/u, ''));
-  for (const part of ['45%至50%', '等宽等高', '正面、左侧和背面全身', '畸形手指'])
-    expect(prompt).toContain(part);
+  expect(prompt).toContain(
+    '负向规避：结构错乱、形态崩坏、比例失调、色彩漂移、多余无关物件、生成伪影',
+  );
   const scene = compileSubjectPrompt({ ...subject, kind: 'scene' }, xianxia, 'three_view', false);
+  expect(scene).toContain(xianxia.coreDna);
   expect(scene).toContain(xianxia.sceneCue);
   expect(scene).toContain(xianxia.sceneNegativePrompt.replace(/。+$/u, ''));
   expect(scene).toContain('三张不同机位');
@@ -1195,11 +1208,43 @@ it('compiles the six ordered Chinese layers with catalog style priority and no X
     'three_view',
     false,
   );
+  expect(prop).toContain(xianxia.coreDna);
   expect(prop).toContain(xianxia.propCue);
   expect(prop).toContain('纯白背景，孤立物体');
   expect(prop).toContain('道具结构崩坏');
   expect(prop).toContain('约束：道具外形结构、材质、色彩细节固定不变');
   expect(subject.displayPrompt).toBe('银发，苎麻衣');
+});
+
+it.each([
+  ['single', '土黄色残影，边缘渐淡，中心为一团明亮的土黄色光斑。'],
+  ['three_view', '圆滚滚土属性小妖，球形岩壳上覆有黄褐色碎石与细密裂纹。'],
+] as const)('keeps nonhuman character features in the %s image prompt', (mode, displayPrompt) => {
+  const prompt = compileSubjectPrompt(
+    { ...subject, displayPrompt, constraint: '' },
+    xianxia,
+    mode,
+    mode === 'three_view',
+  );
+  expect(prompt).toContain(xianxia.coreDna);
+  expect(prompt).toContain(displayPrompt);
+  expect(prompt).toContain('约束：角色主体外观、形态、轮廓、细节与色彩固定不变。');
+  expect(prompt).toContain('纯白背景，无环境、无文字、无标签、无水印');
+  expect(prompt).not.toContain(xianxia.characterCue);
+  expect(prompt).not.toMatch(
+    /五官|人体比例|服饰|发型|运动模糊|细节模糊|动态姿势|从头到脚|其他人物/u,
+  );
+  expect(prompt).toContain(xianxia.negativePrompt.replace(/。+$/u, ''));
+  if (mode === 'single') {
+    expect(prompt).toContain('单主体完整入画，保持角色主体的外观、材质、色彩和比例一致');
+    expect(prompt).not.toContain('参考图');
+  } else {
+    expect(prompt).toContain('保留参考图中主体的外观、轮廓、形态、材质和配色特征');
+    expect(prompt).toContain(
+      '参考拼版：左侧主视图占画幅约45%至50%，右侧等宽等高的正面、左侧和背面完整辅视图横向排列。四格顶部底部对齐，带细分隔线，三张辅视图完整入画不裁切',
+    );
+    expect(prompt).toContain('同一角色主体的外观、轮廓、材质、配色、细节和比例一致');
+  }
 });
 
 it('deduplicates catalog style from facts by the first 16 Unicode characters', () => {
@@ -1209,6 +1254,7 @@ it('deduplicates catalog style from facts by the first 16 Unicode characters', (
     ...xianxia,
     coreDna: prefix + '和阴影',
     characterCue: prefix + '覆盖同一风格的简称',
+    sceneCue: feature + '场景简称',
   };
   const prompt = compileSubjectPrompt(
     { ...subject, displayPrompt: feature + '，银发，苎麻衣' },
@@ -1220,6 +1266,14 @@ it('deduplicates catalog style from facts by the first 16 Unicode characters', (
   expect(prompt).not.toContain(subject.artStyle);
   expect(prompt).not.toContain(style.coreDna);
   expect(prompt).not.toContain(style.characterCue);
+  const scene = compileSubjectPrompt(
+    { ...subject, kind: 'scene', displayPrompt: Array.from(prefix).slice(0, 15).join('') },
+    style,
+    'single',
+    false,
+  );
+  expect(scene).toContain(style.coreDna);
+  expect(scene).not.toContain(style.sceneCue);
 });
 
 it('keeps a long custom style intact in the model input and compiled layer while accepting concise private artStyle', () => {
@@ -1614,6 +1668,13 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
       `/drama-projects/${p.id}/subjects`,
     );
     const current = items[0]!;
+    expect(
+      (
+        await f.pool.query('SELECT constraint_text FROM mio_drama_subjects WHERE id=$1', [
+          current.id,
+        ])
+      ).rows,
+    ).toEqual([{ constraint_text: '约束：角色主体外观、形态、轮廓、细节与色彩固定不变。' }]);
     const path = `/drama-subjects/${current.id}`;
     const started = await api<TaskRow>(
       path + '/generations',
@@ -1629,16 +1690,25 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
     );
     const finished = await settled(p.id, started.id);
     const providerPrompt = JSON.parse(String(f.imageTransport.mock.calls.at(-1)![1]?.body)).prompt;
-    expect(providerPrompt).toContain(xianxia.characterCue);
+    expect(providerPrompt).toContain(xianxia.coreDna);
+    expect(providerPrompt).not.toContain(xianxia.characterCue);
     expect(providerPrompt).toContain(xianxia.negativePrompt.replace(/。+$/u, ''));
     expect(providerPrompt).toContain(SEEDREAM5_LITE_CONSTRAINTS.character.replace(/。$/u, ''));
     expect(providerPrompt).not.toMatch(/<\/?mio_material|STYLE DNA|PRIVATE_ART/u);
     const history = await api(path + '/generation-history');
     expect(history).toMatchObject({ items: [{ displayPrompt: visible.displayPrompt }] });
-    const publicView = JSON.stringify([done, finished, await api(path), history]);
+    const publicView = JSON.stringify([
+      done,
+      finished,
+      await api(path),
+      await api(path + '/candidates'),
+      history,
+    ]);
     for (const privateValue of [
       xianxia.coreDna,
+      xianxia.characterCue,
       xianxia.negativePrompt.replace(/。+$/u, ''),
+      SEEDREAM5_LITE_CONSTRAINTS.character.replace(/。$/u, ''),
       subject.artStyle,
       subject.constraint,
       'synthetic-drama-key',

@@ -1,7 +1,15 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { MEDIA_PROFILE, MEDIA_VERSION, mediaObjectPrefix } from '@mio/compute-contracts';
 import type { MediaCommand, MediaProbe } from '@mio/compute-contracts';
 import { afterAll, beforeAll, expect, it, onTestFinished, vi } from 'vitest';
+import {
+  customVideoAdmission,
+  customVideoCapabilities,
+} from '../../src/custom-providers/bridge/video.ts';
+import { CustomProviderStore } from '../../src/custom-providers/storage/index.ts';
+import { writeCustomProviderPolicy } from '../../src/custom-providers/storage/policy.ts';
+import { createVideoGenerationService } from '../../src/generations/video/service.ts';
+import { VideoGenerationStore } from '../../src/generations/video/store.ts';
 import { SEEDANCE_ARK_V25_MODEL_ID } from '../../src/generations/video/contracts.ts';
 import type { ShotRow } from '../../src/drama/storyboard-contracts.ts';
 import { dramaFixture } from './fixture.ts';
@@ -297,8 +305,69 @@ it('submits native 1080p edits for a held candidate, isolates the region and pre
   expect((await s.current()).finalVideoCandidateId).toBe(s.candidate.id);
 }, 28_000);
 
-it('anchors a declared Seedance 4K edit to the source aspect and restores audio before publishing the candidate', async () => {
+async function rejectCustomSeedanceEdit(s: Awaited<ReturnType<typeof stage>>) {
+  const custom = new CustomProviderStore(f.pool, {
+    masterKeyId: 'shot-video-edit',
+    masterKey: randomBytes(32),
+  });
+  await writeCustomProviderPolicy(f.pool, {
+    enabled: true,
+    expectedRevision: 0,
+    updatedBy: 'shot-video-edit',
+  });
+  const card = await custom.createProvider(s.ownerId, {
+    displayName: 'Ark relay',
+    baseUrl: 'https://relay.example.com/v1',
+    authMode: 'bearer',
+    defaultProtocol: 'openai-chat',
+    apiKey: 'synthetic-video-key',
+  });
+  const { model } = await custom.createModel(s.ownerId, card.id, {
+    rawModelId: 'doubao-seedance-2.0',
+    usage: 'video',
+    driver: 'volcengine-ark-videos',
+    operation: 'video.generate',
+    submitPath: '/contents/generations/tasks',
+  });
+  const videos = createVideoGenerationService(
+    new VideoGenerationStore(f.pool),
+    () => ({
+      videoAdmission: (actor, ref) => customVideoAdmission(custom, actor.userId, ref, true),
+      videoCapabilities: (actor, ref) => customVideoCapabilities(custom, actor.userId, ref, true),
+    }),
+    { signal: new AbortController().signal, wake: vi.fn() },
+  );
+  onTestFinished(videos.close);
+  onTestFinished(f.installDramaVideoPort(videos));
+  const { modelRef } = model;
+  const caps = await videos.capabilities(s.native.actor, modelRef);
+  expect(caps.modes.find(({ mode }) => mode === 'video_ref')).toMatchObject({
+    supported: true,
+    parameters: { resolutions: expect.arrayContaining(['4k']), generateAudio: true },
+  });
+  const input = {
+    ...s.edit,
+    mode: 'upscale',
+    resolution: '4k',
+    modelRef,
+    expectedCapabilitiesVersion: caps.capabilitiesVersion,
+  };
+  expect(await json(await s.submit(input), 409)).toMatchObject({
+    error: { code: 'SHOT_VIDEO_EDIT_ROUTE_UNSUPPORTED' },
+  });
+  const tasks = await f.pool.query(
+    'SELECT id FROM mio_drama_tasks WHERE owner_id=$1 AND request_id=$2',
+    [s.ownerId, input.requestId],
+  );
+  expect(tasks.rowCount).toBe(0);
+  await s.native.advance();
+  expect(s.native.submissions).toHaveLength(0);
+}
+
+it('rejects a custom Ark namesake and restores the source aspect and audio for a OneLink Seedance 4K edit', async () => {
   const s = await stage({ durationOptions: [7, 8, 10] });
+  await rejectCustomSeedanceEdit(s);
+  f.installDramaVideoPort(s.native.native);
   const task = await json<EditTask>(
     await s.submit({ ...s.edit, mode: 'upscale', resolution: '4k' }),
     202,

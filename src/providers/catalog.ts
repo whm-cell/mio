@@ -1,5 +1,6 @@
 import { videoCapabilityModes } from './onelink/video-route.ts';
 import { SMART_UPSCALE_SIZES } from '../generations/image/contracts.ts';
+import type { ImageRouteConfig } from '../generations/image/contracts.ts';
 import { categories } from './contracts.ts';
 import type {
   Category,
@@ -253,18 +254,62 @@ function catalogContext(state: ProviderCatalogState, videoRuntime: boolean) {
   };
 }
 
+export function isUsageHidden(preferences: readonly ModelPreference[], usage: Category) {
+  return preferences.some((pref) => pref.usage === usage && pref.hidden_credential_version != null);
+}
+
+/** Per-model visibility only: no account readiness, defaults or response projection. */
+export function hasVisibleModelUsage(
+  platform: PlatformCatalogModelRecord | undefined,
+  personal: ModelRecord | undefined,
+  routes: readonly PlatformRouteRecord[],
+  preferences: readonly ModelPreference[],
+  whitelist: boolean,
+  usage?: Category,
+): boolean {
+  if (platform ? !platform.user_visible : whitelist) return false;
+  const visible = (category: Category) => !isUsageHidden(preferences, category);
+  if ((!usage || usage === 'music') && platform?.category === 'music' && visible('music'))
+    return true;
+  if (
+    (!usage || usage === 'voice') &&
+    personal?.raw_model_id &&
+    visible('voice') &&
+    (routes.find((route) => route.classification === 'voice')?.classification ??
+      platform?.category) === 'voice'
+  )
+    return true;
+  return Boolean(
+    platform &&
+    routes.some(
+      (route) =>
+        route.enabled &&
+        route.classification !== 'voice' &&
+        route.classification !== 'music' &&
+        (!usage || route.classification === usage) &&
+        visible(route.classification),
+    ),
+  );
+}
+
 function* routedModelCandidates(context: CatalogContext, category?: Category) {
   for (const platform of context.catalog.values()) {
-    if (!platform.user_visible) continue;
     const id = platform.raw_model_id;
     const declaration = context.routes
       .get(id)
       ?.find(
         (route) =>
-          route.enabled &&
           route.classification !== 'voice' &&
           route.classification !== 'music' &&
-          (!category || route.classification === category),
+          (!category || route.classification === category) &&
+          hasVisibleModelUsage(
+            platform,
+            context.models.get(id),
+            [route],
+            context.preferences.get(id) ?? [],
+            context.whitelist,
+            route.classification,
+          ),
       );
     if (declaration) yield { platform, personal: context.models.get(id), declaration };
   }
@@ -285,6 +330,33 @@ function catalogImageCandidate(context: CatalogContext, id: string) {
     image,
     preference,
     reason: platformRouteError(image, preference, context.videoRuntime),
+  };
+}
+
+/** The DSH model list exposes wire capabilities shared by every image provider. */
+export function imageModelListItem(
+  model: { modelRef: string; modelId: string; name: string },
+  route: ImageRouteConfig,
+) {
+  const { paramSpec, requestDefaults, requiresAsync } = route;
+  return {
+    ...model,
+    vendor: route.vendor,
+    driver: route.driver,
+    supportedOperations: [...paramSpec.supportedOperations],
+    requiresAsync,
+    maxN: paramSpec.maxN,
+    allowExplicitN: paramSpec.allowExplicitN !== false,
+    allowedSizes: paramSpec.allowedSizes ? [...paramSpec.allowedSizes] : null,
+    defaultSize: requestDefaults.defaultSize ?? null,
+    allowCustomDimensions: paramSpec.allowCustomDimensions,
+    allowedAspectRatios: [...paramSpec.allowedAspectRatios],
+    maxReferenceImages: paramSpec.maxReferenceImages,
+    allowGenerateReferences: paramSpec.allowGenerateReferences,
+    allowMaskPng: paramSpec.allowMaskPng,
+    allowedQualities: [...paramSpec.allowedQualities],
+    allowedBackgrounds: [...paramSpec.allowedBackgrounds],
+    allowedOutputFormats: [...paramSpec.allowedOutputFormats],
   };
 }
 
@@ -337,7 +409,7 @@ export function resolveModelDefault(
       const visible = model ? model.user_visible : !whitelist;
       if (!visible) key = undefined;
       else if (personal && (saved || personal.first_seen_at !== null)) key = personal.model_key;
-      reason ??= voiceTtsAvailability(
+      const voiceReason = voiceTtsAvailability(
         row,
         personal,
         model,
@@ -345,19 +417,25 @@ export function resolveModelDefault(
         whitelist,
         preference?.enabled,
       ).reason;
+      reason ??=
+        voiceReason === 'MODEL_DISABLED' && preference?.hidden_credential_version != null
+          ? 'MODEL_USER_HIDDEN'
+          : voiceReason;
     } else {
       if (usage === 'music' && !model?.user_visible) key = undefined;
       reason ??= !model?.user_visible
         ? 'MODEL_HIDDEN'
         : usage === 'music' && model.category !== 'music'
           ? 'MODEL_USAGE_UNSUPPORTED'
-          : preference?.enabled === false
-            ? 'MODEL_DISABLED'
-            : usage === 'music'
-              ? 'ADAPTER_PENDING'
-              : saved
-                ? platformRouteError(route, preference, videoRuntime)
-                : platformDefaultRouteError(route, videoRuntime);
+          : preference?.hidden_credential_version != null
+            ? 'MODEL_USER_HIDDEN'
+            : preference?.enabled === false
+              ? 'MODEL_DISABLED'
+              : usage === 'music'
+                ? 'ADAPTER_PENDING'
+                : saved
+                  ? platformRouteError(route, preference, videoRuntime)
+                  : platformDefaultRouteError(route, videoRuntime);
     }
     const currentRef = key ? modelReference(key) : null;
     // A recreated catalog row can have a new reference while the old selection is unavailable.
@@ -390,7 +468,7 @@ export function resolveModelDefault(
     platformModelRef: platform?.modelRef ?? null,
     personalFallback,
   };
-  return { view, model: selected?.model, route: selected?.route };
+  return { view, model: selected?.model, route: selected?.route, personal, platform };
 }
 
 function modelItem(
@@ -595,29 +673,38 @@ export function catalogView(
       const id = model.raw_model_id;
       if (id === null) continue;
       const platform = context.catalog.get(id);
-      if (platform ? !platform.user_visible : context.whitelist) continue;
-      const declaration = context.routes.get(id)?.find((route) => route.classification === 'voice');
-      const classification = declaration?.classification ?? platform?.category;
-      if (classification !== 'voice') continue;
-      items.set(
-        model.model_key,
-        modelItem(
-          context,
+      if (
+        !hasVisibleModelUsage(
           platform,
           model,
-          declaration,
-          classification,
-          model.model_key,
-          id,
-          defaults,
-        ),
+          context.routes.get(id) ?? [],
+          context.preferences.get(id) ?? [],
+          context.whitelist,
+          'voice',
+        )
+      )
+        continue;
+      const declaration = context.routes.get(id)?.find((route) => route.classification === 'voice');
+      items.set(
+        model.model_key,
+        modelItem(context, platform, model, declaration, 'voice', model.model_key, id, defaults),
       );
     }
   }
   if (!category || category === 'music') {
     for (const platform of context.catalog.values()) {
-      if (!platform.user_visible || platform.category !== 'music') continue;
       const id = platform.raw_model_id;
+      if (
+        !hasVisibleModelUsage(
+          platform,
+          context.models.get(id),
+          context.routes.get(id) ?? [],
+          context.preferences.get(id) ?? [],
+          context.whitelist,
+          'music',
+        )
+      )
+        continue;
       items.set(
         platform.model_key,
         modelItem(

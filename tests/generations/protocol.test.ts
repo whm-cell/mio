@@ -1035,6 +1035,7 @@ describe('Routed vendor image protocols', () => {
     const [, options] = transport.mock.calls[0]!;
     const wire = new Response(options?.body);
     const form = await wire.clone().formData();
+    expect(form.get('response_format')).toBe('b64_json');
     expect(form.getAll('image')).toEqual([]);
     const files = form.getAll('image[]') as File[];
     expect(files.map((file) => [file.name, file.type])).toEqual([
@@ -1285,16 +1286,32 @@ describe('Routed vendor image protocols', () => {
   });
 
   it.each([
-    [{ data: [{ url: 'https://untrusted.example/result' }] }, [null]],
-    [{ data: [{ b64_json: 'bad!' }] }, [null]],
-    [{ data: [] }, []],
+    [
+      { data: [{ url: 'https://untrusted.example/result' }] },
+      [null],
+      ['https://untrusted.example/result'],
+    ],
+    [{ data: [{ b64_json: 'bad!' }] }, [null], []],
+    [{ data: [] }, [], []],
   ])(
-    'preserves known missing outputs without resubmitting or fetching URLs',
-    async (payload, images) => {
+    'preserves known missing or unavailable outputs without resubmitting',
+    async (payload, images, urls) => {
       const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json(payload));
+      const downloaded = vi.fn<(url: string) => void>();
       expect(
-        await createRoutedImageProtocol(GPT_ROUTE, 'generate', transport).submit(input, key),
+        await createRoutedImageProtocol(
+          GPT_ROUTE,
+          'generate',
+          transport,
+          undefined,
+          undefined,
+          async (url, _signal, consume) => {
+            downloaded(url.href);
+            return consume(new Response(null, { status: 404 }));
+          },
+        ).submit(input, key),
       ).toEqual({ state: 'returned', images });
+      expect(downloaded.mock.calls.map(([url]) => url)).toEqual(urls);
       expect(transport).toHaveBeenCalledOnce();
     },
   );
@@ -2020,7 +2037,7 @@ import { Agent, MockAgent, Response as UndiciResponse } from 'undici';
 import {
   createPublicHttpsDownloader,
   withPublicHttps,
-} from '../../src/integrations/onelink/public-https.ts';
+} from '../../src/integrations/outbound/http.ts';
 
 type Dependencies = NonNullable<Parameters<typeof withPublicHttps>[3]>;
 

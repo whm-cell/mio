@@ -162,7 +162,7 @@ const routes: WriteRoute[] = [
     status: 202,
     body: {
       requestId,
-      modelRef: 'onelink:model:vega',
+      modelRef: 'onelink:model:00000000-0000-4000-8000-000000000011',
       expectedCapabilitiesVersion: 'known',
       parameters: { mode: 'text_to_video', prompt: 'Fixture' },
     },

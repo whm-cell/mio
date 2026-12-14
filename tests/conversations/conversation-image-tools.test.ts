@@ -1286,7 +1286,14 @@ describe('conversation controlled intent-level image tools end-to-end', () => {
       MIO_CONVERSATIONS_DATABASE_URL: database.url,
     };
 
-    for (const domain of ['auth', 'assets', 'providers', 'conversations', 'generations']) {
+    for (const domain of [
+      'auth',
+      'assets',
+      'providers',
+      'custom-providers',
+      'conversations',
+      'generations',
+    ]) {
       const args = [`scripts/service/migrate-${domain}.ts`, '--apply'];
       const result = spawnSync(process.execPath, args, {
         env: migrateEnv,

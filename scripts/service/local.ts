@@ -7,6 +7,7 @@ import {
 } from './local-environment.ts';
 import { prepareProfile } from './profile.ts';
 import { localWorkerEnvironment } from './local-compute-environment.ts';
+import { startMaterialAuthProxy } from './material-auth-proxy.ts';
 
 const [name, action, ...args] = process.argv.slice(2);
 
@@ -121,8 +122,18 @@ async function main(name: 'dev' | 'test') {
   }
   if (action === 'start' && args.length === 0) {
     await prepareProfile(runtime.DSH_HOME, resolve('.'));
-    console.log(`Starting ${name} at ${values.MIO_AUTH_BASE_URL}`);
-    await run(process.execPath, ['scripts/service/start.ts'], runtime);
+    const withProxy = name === 'dev' && values.MIO_MATERIALS_ENABLED === 'true';
+    if (withProxy && !['127.0.0.1', '0.0.0.0'].includes(values.MIO_HOST ?? '127.0.0.1'))
+      throw new Error('MATERIAL_AUTH_PROXY_TARGET: 本地 API 必须监听 IPv4 回环地址');
+    const stopProxy = withProxy
+      ? await startMaterialAuthProxy(`http://127.0.0.1:${Number(values.MIO_PORT)}`, 8080)
+      : undefined;
+    try {
+      console.log(`Starting ${name} at ${values.MIO_AUTH_BASE_URL}`);
+      await run(process.execPath, ['scripts/service/start.ts'], runtime);
+    } finally {
+      stopProxy?.();
+    }
     return;
   }
   if (action === 'generations-preflight') {
@@ -139,6 +150,7 @@ async function main(name: 'dev' | 'test') {
         'auth',
         'conversations',
         'providers',
+        'custom-providers',
         'assets',
         'drama',
         'storage',
@@ -156,7 +168,7 @@ async function main(name: 'dev' | 'test') {
       (domain !== 'auth' && args.includes('--rollback-sms-budget'))
     )
       throw new Error(
-        'Usage: local <dev|test> migrate [auth|conversations|providers|assets|drama|storage|compute|generations|materials|admin|notifications|creation-logs] [--apply] [--rollback-sms-budget for auth]',
+        'Usage: local <dev|test> migrate [auth|conversations|providers|custom-providers|assets|drama|storage|compute|generations|materials|admin|notifications|creation-logs] [--apply] [--rollback-sms-budget for auth]',
       );
     console.log(`${name}: ${domain} migration ${args.includes('--apply') ? 'apply' : 'preview'}`);
     await run(process.execPath, [`scripts/service/migrate-${domain}.ts`, ...args], runtime);

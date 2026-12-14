@@ -18,6 +18,7 @@ import { createSiteDisplaySnapshot } from '../../src/admin/site-display.ts';
 import { AdminStore, createAdminStore } from '../../src/admin/store.ts';
 import * as Mio from '../../src/plugin.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
+import { customProviderSchemaSQL } from '../../src/custom-providers/storage/schema.ts';
 import { createProviderService } from '../../src/providers/service.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
 import { authDatabase } from '../support/auth-database.ts';
@@ -598,11 +599,29 @@ it('uses the real exact plugin route with the auth Origin list and no user ident
       MIO_ADMIN_ALLOWED_ORIGINS: JSON.stringify([adminOrigin]),
     };
     for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    await pool.query(customProviderSchemaSQL);
     plugin = await ctx.plugin(Mio, { tokenEnv: 'MIO_API_TOKEN', allowedOrigins: [siteOrigin] });
 
     const url = `${base}${publicPath}`;
     expect(await (await fetch(url)).json()).toEqual(hiddenDisplay);
     const cookie = await login(base);
+    const customPolicy = await fetch(`${base}/api/v1/admin/settings/custom-providers`, {
+      method: 'PATCH',
+      headers: { Origin: adminOrigin, cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedRevision: 0, enabled: true, allowLoopback: true }),
+    });
+    expect(customPolicy.status).toBe(200);
+    expect(await customPolicy.json()).toMatchObject({ enabled: true, allowLoopback: true });
+    for (const imageUrl of ['http://cdn.example.com/header.png', 'https://127.0.0.1/header.png'])
+      await expectError(
+        await patch(base, cookie, {
+          expectedRevision: 0,
+          banner: { imageUrl, isEnabled: true },
+          communityQr: draftQr,
+        }),
+        400,
+        'ADMIN_INPUT_INVALID',
+      );
     expect(
       (await patch(base, cookie, { expectedRevision: 0, banner, communityQr: draftQr })).status,
     ).toBe(200);

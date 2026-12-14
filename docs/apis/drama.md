@@ -325,7 +325,7 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 成功：201 `{stage:'published',text,revision,conversationId,source,episodes}`。`episodes` 依工作表顺序返回 `{episodeId,episodeNumber,title,storyboardSetId,version,shotCount}`。
 
-错误：无效表头、占位内容、重复集号、未知枚举、公式缺结果或无效内容返回 `400 IMPORT_INVALID`。合并超过 200 个发布条目返回 `409 STRUCTURE_EPISODE_LIMIT`，结构超过既有字节预算返回 `413 IMPORT_TOO_LARGE`。其余见导入原件与本域共同约定。
+错误：未改动的模板占位行整行跳过，工作簿无有效表、无效表头、半填行残留占位词、重复集号、未知枚举、公式缺结果或无效内容返回 `400 IMPORT_INVALID`。合并超过 200 个发布条目返回 `409 STRUCTURE_EPISODE_LIMIT`，结构超过既有字节预算返回 `413 IMPORT_TOO_LARGE`。其余见导入原件与本域共同约定。
 
 副作用：按集号沿用匹配分集 ID 及其既有有效结构 `itemId`，更新标题及由镜头描述和对白组成的分集正文。未导入分集继续保留，未被替换且仍有正式分集的已发布条目按原顺序附在导入条目之后。同事务发布结构、追加 `xlsx_import` 修订并为每个导入分集写入与该集关联的当前分镜。首个版本为 1，再导入创建新的当前版本并保留旧版。分集推进到 `storyboarded`，后续阶段与项目整稿原样保留。
 
@@ -549,7 +549,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 全局模型字段按集序取最早有值的事实，以后续事实补空。重新提取所选分集时，新增、保留或撤下的出场都会触发全局模型字段重算。已失去全部依据的模型字段会清除。人工改名、手工设值、清空、删除属性键，以及缺少来源记录的非空设定均继续保留。其它集的关系及证据保留。
 
-图片 action 为 subject_image/subject_edit，使用既有图片应用服务。私有生图提示按美术风格、主体事实、一致性约束、图生图保留句、版式及负向规避的顺序，用中文句号拼接。有风格库条目时，采用 coreDna 和该主体类型的风格说明，以每段前 16 字匹配去重。角色三视图为横向四栏，左侧主视图及右侧正、侧、背全身辅视图均为白底。场景多角度为四栏无人空镜，道具为白底孤立物。用户可编辑提示及生成历史仍使用独立的 displayPrompt，图片编辑历史固定为 null。普通 `/compute/images` 不接受内部可信历史元数据，模型、路由和参考图准入沿用图片底座。
+图片 action 为 subject_image/subject_edit，使用既有图片应用服务。私有生图提示按美术风格、主体事实、一致性约束、图生图保留句、版式及负向规避的顺序，用中文句号拼接。有风格库条目时，采用 coreDna 和该主体类型的风格说明，以每段前 16 字匹配去重。角色三视图为横向四栏，左侧主视图及右侧正、侧、背全身辅视图均为白底。场景多角度为四栏无人空镜，道具为白底孤立物。用户可编辑提示及生成历史仍使用独立的 displayPrompt，图片编辑历史固定为 null。普通 `/compute/images` 不接受内部可信历史元数据。主体和镜头生图沿用[图片准入规则](compute.md#post-apiv1computeimages)，根据模型能力选择参考图操作，并在路由要求异步且调用方省略 `async` 时补齐。即使供应商通过编辑端点接收参考图，结果仍登记为生成候选，历史保留用户展示词。
 
 图片受理冻结主体版本、参考图、参数和每主体内部请求 ID，DRAMA_TASK 保存逐主体进度。出站标记先持久化，重启继续观察已受理的图片请求。缺少原受理回执时标为 unknown。对已知 jobId 使用现有 compute 恢复后，原任务按输出索引挂接新完成的图片；这同样适用于原生异步查询曾失败的子项。恢复只观察原生任务，无自动恢复或第二次生成。批量结算保留其他已成功的候选。版本过期或主体删除时保持 conflicted，已删除主体的迟到历史标记 sourceDeleted。项目复制只复制主体当前定稿候选和参考图，主体单独复制复制现有候选/参考集合，均不新增历史。
 
@@ -1059,9 +1059,9 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 成功：202 Task，成功生成按对白顺序的音频片段。
 
-错误：404 SHOT_NOT_FOUND、409 REVISION_CONFLICT、503 AUDIO_UNAVAILABLE；有效音色与参数按已有音频服务契约。
+错误：404 SHOT_NOT_FOUND、409 REVISION_CONFLICT、409 SHOT_VOICE_REQUIRED（未绑定音色）、409 SHOT_VOICE_MODEL_MISMATCH（本人已绑定的音色无法用于所选模型）、503 AUDIO_UNAVAILABLE。错配时 `error.message` 提示镜头号和角色名或旁白。音色不存在或不属于本人仍返回 404 VOICE_NOT_FOUND。模型、策略和服务不可用等错误沿用音频服务契约。
 
-副作用：按对白顺序冻结本句显式 `voiceRef`，其次为项目旁白或对应角色音色。显式音色须通过本人可用音色核对，可用 null 清除覆盖。提交语速采用本次显式 `parameters.speed`、本句 `speed`、所选模型默认值的优先顺序。音频片段保存实际语速 `speed` 和计划时的句级语速 `dialogueSpeed`，旧片段缺值返回 null。各句通过现有音频生产者提交与登记历史。
+副作用：已受理的相同请求优先回放。新请求按对白顺序冻结本句显式 `voiceRef`，其次为项目旁白或对应角色音色。显式音色须通过本人可用音色核对，可用 null 清除覆盖。整镜共用一个 `modelRef`，受理前按不同音色核验与该模型的兼容性。任一句错配则整镜拒绝，不创建任务或提交生成。提交语速采用本次显式 `parameters.speed`、本句 `speed`、所选模型默认值的优先顺序。音频片段保存实际语速 `speed` 和计划时的句级语速 `dialogueSpeed`，旧片段缺值返回 null。各句通过现有音频生产者提交与登记历史。受理后供应商执行失败仍保留成功片段和逐句回执。
 
 ## POST /api/v1/drama-episodes/{episodeId}/audio-generations
 
@@ -1071,9 +1071,9 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 成功：202 Task，结果按镜头和对白位置出具。
 
-错误：404 EPISODE_NOT_FOUND、409 REVISION_CONFLICT、503 AUDIO_UNAVAILABLE。
+错误：404 EPISODE_NOT_FOUND、409 REVISION_CONFLICT、409 SHOT_VOICE_REQUIRED、409 SHOT_VOICE_MODEL_MISMATCH、503 AUDIO_UNAVAILABLE。音色错误提示和其他音频服务错误同单镜配音。
 
-副作用：按镜头顺序冻结本批次对白及音色，复用单镜执行和同源历史。
+副作用：整集共用一个 `modelRef`。按镜头顺序冻结本批次全部对白及音色，跨镜去重核验。任一镜头的音色错配则整集拒绝，不创建任务或提交生成。受理后复用单镜执行、逐句回执和同源历史。
 
 ## DELETE /api/v1/drama-shots/{shotId}/audios/{clipId}
 
@@ -1099,7 +1099,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 图片智能超清提交 `mode:"model"`、`operation:"smart_upscale"`、`instruction`、必填 `parameters.size` 和可选 `parameters.aspect_ratio`。使用本镜头候选为唯一参考图，字段限制、场景预检与重放沿用主体候选编辑。[主体候选编辑](#post-apiv1drama-subjectssubjectidcandidate-edits)
 
-视频 `subtitle_remove` 与 `upscale` 提供 `modelRef,expectedCapabilitiesVersion`，candidateId 为本镜视频候选，baseRevision 为本镜修订。去字幕输出 1080p，可传 `region:{x,y,width,height}`。各值为 0 至 1，宽高必须为正，框须完整位于画面内，供应商优先处理框内区域。超清传 `resolution:'1080p'|'4k'`。去字幕和 1080p 使用声明该档与 `audio_setting=origin` 的 HappyHorse `video_edit`，沿原片比例及时长。4K 需所选 Seedance `video_ref` 路由明确声明该档，参考原片比例并使用能覆盖原片画面时长的最小合法档。可用档均短于原片时在源片探测阶段拒绝。源视频实际画面时长分别须为 3–15 秒和 2–15 秒。
+视频 `subtitle_remove` 与 `upscale` 提供 `modelRef,expectedCapabilitiesVersion`，candidateId 为本镜视频候选，baseRevision 为本镜修订。去字幕输出 1080p，可传 `region:{x,y,width,height}`。各值为 0 至 1，宽高必须为正，框须完整位于画面内，供应商优先处理框内区域。超清传 `resolution:'1080p'|'4k'`。去字幕和 1080p 使用声明该档与 `audio_setting=origin` 的 HappyHorse `video_edit`，沿原片比例及时长。4K 仅允许 OneLink 火山方舟的 Seedance `video_ref` 路由，须明确声明该档。自定义服务商即使使用同名型号也会在受理前返回 409 `SHOT_VIDEO_EDIT_ROUTE_UNSUPPORTED`。4K 参考原片比例并使用能覆盖原片画面时长的最小合法档。可用档均短于原片时在源片探测阶段拒绝。源视频实际画面时长分别须为 3–15 秒和 2–15 秒。
 
 成功：uploaded 返回 201 候选，model、trim、去字幕与超清返回 202 Task。裁剪 action 为 `shot_video_trim`，成功 output 为 `{assetId,candidateId}`。去字幕与超清 action 为 `shot_video`，同既有分镜视频任务从项目任务 GET 读取，成功的 `output[0].candidateIds` 为本镜新候选。
 

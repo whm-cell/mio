@@ -1,6 +1,6 @@
 import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import type { AccountCredentialSnapshot } from '../providers/contracts.ts';
+import type { AccountCredentialSnapshot, CustomProviderEndpoint } from '../providers/contracts.ts';
 
 export class AudioError extends HttpError {}
 export type AudioOperation = 'tts' | 'clone';
@@ -41,12 +41,13 @@ export interface AudioCapabilities {
   textMarkers?: { pause: boolean; interjections: string[]; segmentedEmotion: false };
 }
 export interface AudioAdmission extends AccountCredentialSnapshot {
+  endpoint?: CustomProviderEndpoint;
   modelRef: string;
   modelId: string;
   /** Older persisted admissions have the same canonical modelRef without these fields. */
   modelKey?: string;
   profile?: 'minimax-tts' | 'minimax-clone';
-  catalogVersion: number;
+  catalogVersion: number | null;
   adaptationVersion: number;
   operation: AudioOperation;
   submitPath: string;
@@ -78,6 +79,8 @@ export interface AudioJobView {
 export const AUDIO_TEXT_POINTS = 10000;
 export const AUDIO_TEXT_BYTES = 80 * 1024;
 export const AUDIO_OUTPUT_BYTES = 100 * 1024 * 1024;
+// Hex encodes each audio byte as two ASCII bytes. Reserve 64 KiB for the JSON envelope.
+export const AUDIO_SUBMIT_RESPONSE_BYTES = AUDIO_OUTPUT_BYTES * 2 + 65536;
 export const AUDIO_SAMPLE_BYTES = 20 * 1024 * 1024;
 export function audioText(
   value: unknown,

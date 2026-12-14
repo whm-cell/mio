@@ -257,6 +257,8 @@ it('binds each exact admission dimension independently and rejects a changed rou
   const f = await fixture();
   const voice = (await f.list()).items[0]!;
   const admission = await f.service.snapshotAudio(f.actor, f.modelRef, 'tts');
+  if (admission.catalogVersion === null)
+    throw new Error('OneLink admission requires a numeric catalog version');
   await expect(
     f.store.voices.owned(f.actor.userId, voice.voiceRef, admission),
   ).resolves.toMatchObject({

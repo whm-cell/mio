@@ -110,15 +110,10 @@ export function createMaterialHandler(
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     if (publicHandler && (await publicHandler(request, response))) return;
     const requestId = startHttpResponse(response);
-    const fail = (status: number, code: string) => {
+    const fail = (status: number, code: string, message = code) => {
       if (status === 429)
         response.setHeader('retry-after', code === 'AUTH_QUERY_LIMITED' ? '3' : '4');
-      return writeApiError(
-        response,
-        status,
-        { code, message: code, requestId },
-        'application/json',
-      );
+      return writeApiError(response, status, { code, message, requestId }, 'application/json');
     };
     try {
       const origin = request.headers.origin;
@@ -296,8 +291,10 @@ export function createMaterialHandler(
         error instanceof MaterialError ||
         error instanceof ProviderError ||
         error instanceof RequestBodyError
-      )
-        return fail(error.status, error.code);
+      ) {
+        const { code, message } = error.toPublicError();
+        return fail(error.status, code, message);
+      }
       return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'MATERIAL_UNAVAILABLE');
     }
   };

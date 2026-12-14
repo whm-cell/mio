@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { HttpError } from '@mio/foundation/errors';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { isValidModelRef } from '../providers/model-ref.ts';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { AssetPrincipal } from '../assets/contracts.ts';
 import type { AssetLibraryService } from '../asset-library/service.ts';
@@ -317,10 +318,7 @@ function executionInput(body: Body): ExecutionInput {
     )
       invalidBody();
     const modelRef = body.modelRef;
-    if (
-      modelRef !== undefined &&
-      (!isStorableText(modelRef) || !/^onelink:model:[a-z0-9-]{1,256}$/.test(modelRef))
-    )
+    if (modelRef !== undefined && (!isStorableText(modelRef) || !isValidModelRef(modelRef)))
       invalidBody();
     return {
       ...identity,
@@ -401,8 +399,7 @@ function executionInput(body: Body): ExecutionInput {
     routeTarget = { kind: 'scene' as const, sceneKey: 'image.inpaint' };
   } else {
     const modelRef = body.modelRef;
-    if (!isStorableText(modelRef) || !/^onelink:model:[a-z0-9-]{1,256}$/.test(modelRef))
-      invalidBody();
+    if (!isStorableText(modelRef) || !isValidModelRef(modelRef)) invalidBody();
     routeTarget = { kind: 'model' as const, modelRef };
   }
   if (prompt !== undefined && !isStorableText(prompt)) invalidBody();

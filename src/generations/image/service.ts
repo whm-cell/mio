@@ -12,12 +12,12 @@ import type { GenerationConfig } from '../config.ts';
 import type { GenerationStore } from './store.ts';
 import { GenerationFiles } from './files.ts';
 import { createImageDecoder } from './decode.ts';
-import { createPublicHttpsDownloader } from '../../integrations/onelink/public-https.ts';
+import { createPublicHttpsDownloader } from '../../integrations/outbound/http.ts';
 import { GenerationError } from '../errors.ts';
 import { createGenerationAdmission } from './admission.ts';
 import { createGenerationRunner } from './runner.ts';
 import { cleanCompletedGeneration } from './materialize.ts';
-import type { GenerationTransports } from './runner.ts';
+import type { GenerationTransports, ImageExecutionProvider } from './runner.ts';
 
 const log = createLogger('app', 'generations');
 const NETWORK_CONCURRENCY = 4;
@@ -27,7 +27,9 @@ export async function createGenerationService(
   store: GenerationStore,
   objects: GenerationObjects,
   config: GenerationConfig,
-  provider: () => ProviderService | undefined,
+  provider: () =>
+    | (Pick<ProviderService, 'snapshotImage' | 'snapshotSceneImage'> & ImageExecutionProvider)
+    | undefined,
   transports: GenerationTransports = {},
 ) {
   if (!objects.putImage) throw new Error('GENERATION_CONFIG: image object writes required');
@@ -66,8 +68,12 @@ export async function createGenerationService(
     ]);
     return waitForObjectHead(() => objects.head(key, bounded), bounded);
   };
-  const hasInjectedAsyncTransport = transports.asyncTransport !== undefined;
-  const create = createGenerationAdmission(store, head, provider, hasInjectedAsyncTransport);
+  const create = createGenerationAdmission(
+    store,
+    head,
+    provider,
+    transports.asyncTransport !== undefined,
+  );
   let cleanup: Promise<void> | undefined;
   let cleanupCursor: string | undefined;
   const clean = () => {

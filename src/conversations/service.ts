@@ -61,7 +61,9 @@ export function createConversationService(
   store: ConversationStore,
   engine: ConversationEngine,
   providers?: Pick<ProviderService, 'selectChat' | 'resolveChat' | 'recordVerification'> &
-    Partial<Pick<ProviderService, 'chatContextWindow' | 'selectChatRoute'>>,
+    Partial<Pick<ProviderService, 'chatContextWindow' | 'selectChatRoute'>> & {
+      assertNewDispatch?(snapshot: ChatRuntimeSnapshot): Promise<void>;
+    },
   vision?: ConversationVision,
   resolveProjectContext?: ConversationProjectContextResolver,
   audio?: ConversationAudioTools,
@@ -205,6 +207,10 @@ export function createConversationService(
     requestId,
     snapshot,
     ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+    ...(snapshot.endpoint &&
+      providers?.assertNewDispatch && {
+        beforeModelDispatch: () => providers.assertNewDispatch!(snapshot),
+      }),
     ...(protectStorageHolders && {
       assertStorageWriter: () => store.assertRequestWriter(actor, id, requestId),
       assetProtection: {

@@ -1,5 +1,7 @@
 import { createCreationRetentionSnapshot } from './creation-logs.ts';
 import { createDramaSettingsSnapshot, validateDramaSettingsUpdate } from './drama-settings.ts';
+import { validateMaterialAuthUpdate } from './material-auth-settings.ts';
+import type { MaterialAuthRuntime } from './material-auth-settings.ts';
 import { validateDynamicSceneUpdate } from './dynamic-models.ts';
 import {
   createSiteDisplayHandler,
@@ -71,7 +73,7 @@ import type {
   MonitoringWindow,
 } from './contracts.ts';
 import { decryptProbeKey, encryptProbeKey, maskProbeKeyHint } from './credentials.ts';
-import type { AdminStore } from './store.ts';
+import type { AdminStore, CustomProviderPolicyPort } from './store.ts';
 
 const USERNAME_PATTERN = /^[A-Za-z0-9_.-]{3,64}$/;
 const TEMPLATE_KEY_PATTERN = /^[a-z0-9][a-z0-9_-]{1,63}$/;
@@ -508,6 +510,8 @@ export function createAdminService(
   monitors?: AdminMonitorProbes,
   authRuntimeDefaults?: AdminAuthRuntimeDefaults,
   oneLinkSso?: AdminOneLinkSsoRuntimeOptions,
+  customProviderPolicy?: CustomProviderPolicyPort,
+  materialAuth: MaterialAuthRuntime = { available: false, environmentOrigin: null },
 ) {
   const creationRetention = createCreationRetentionSnapshot(store);
   const storagePolicy = createStoragePolicySnapshot(store);
@@ -1585,6 +1589,20 @@ export function createAdminService(
       return dramaSettings.get();
     },
 
+    getMaterialAuthSettings() {
+      assertOpen();
+      return store.readMaterialAuthSettings(materialAuth);
+    },
+
+    updateMaterialAuthSettings(principal: AdminPrincipal, input: Record<string, unknown>) {
+      assertOpen();
+      return store.updateMaterialAuthSettings(
+        principal.admin,
+        materialAuth,
+        validateMaterialAuthUpdate(input),
+      );
+    },
+
     getDramaSettings() {
       assertOpen();
       return store.readDramaSettings();
@@ -1617,6 +1635,35 @@ export function createAdminService(
 
     getAuthPolicy(): AuthRuntimePolicy {
       return currentAuthPolicy;
+    },
+
+    getCustomProviderPolicy() {
+      assertOpen();
+      if (!customProviderPolicy)
+        throw new AdminError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ADMIN_UNAVAILABLE');
+      return store.readCustomProviderPolicy(customProviderPolicy);
+    },
+
+    updateCustomProviderPolicy(principal: AdminPrincipal, input: Record<string, unknown>) {
+      assertOpen();
+      if (!customProviderPolicy)
+        throw new AdminError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ADMIN_UNAVAILABLE');
+      const { expectedRevision, enabled, allowLoopback } = input;
+      if (
+        typeof expectedRevision !== 'number' ||
+        !Number.isSafeInteger(expectedRevision) ||
+        expectedRevision < 0 ||
+        expectedRevision > MAX_PG_INT32 ||
+        typeof enabled !== 'boolean' ||
+        (allowLoopback !== undefined && typeof allowLoopback !== 'boolean') ||
+        (!enabled && allowLoopback === true)
+      )
+        throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
+      return store.updateCustomProviderPolicy(customProviderPolicy, principal.admin, {
+        expectedRevision,
+        enabled,
+        ...(allowLoopback === undefined ? {} : { allowLoopback }),
+      });
     },
 
     async getGlobalSettings(): Promise<AdminGlobalSettingsView> {

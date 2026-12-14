@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { isValidModelRef } from '../providers/model-ref.ts';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { AssetPrincipal } from '../assets/contracts.ts';
 import {
@@ -11,6 +12,7 @@ import {
 import { VIDEO_MAX_PROMPT_CODEPOINTS } from '../generations/video/contracts.ts';
 import { readJsonBody, RequestBodyError } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
+import { DramaError } from './contracts.ts';
 import type {
   CopyInput,
   EpisodeCreate,
@@ -1210,7 +1212,7 @@ function shotVideoInput(body: Record<string, unknown>, batch: boolean): ShotVide
   const onlyWithoutFinalVideo = body.onlyWithoutFinalVideo;
   if (onlyWithoutFinalVideo !== undefined && typeof onlyWithoutFinalVideo !== 'boolean') invalid();
   const modelRef = text(body.modelRef, 300, true);
-  if (!modelRef.startsWith('onelink:model:')) invalid();
+  if (!isValidModelRef(modelRef)) invalid();
   return {
     ...revisionInput(body),
     modelRef,
@@ -2181,7 +2183,12 @@ export function createDramaHandler(
         .writeHead(status, { 'content-type': 'application/json' })
         .end(JSON.stringify(result));
     } catch (error) {
-      if (error instanceof AssetLibraryError && error.code === 'IMPORT_INVALID')
+      if (
+        (error instanceof AssetLibraryError || error instanceof DramaError) &&
+        error.code === 'IMPORT_INVALID'
+      )
+        return fail(error.status, error.code, error.message);
+      if (error instanceof DramaError && error.code === 'SHOT_VOICE_MODEL_MISMATCH')
         return fail(error.status, error.code, error.message);
       if (error instanceof HttpError) return fail(error.status, error.code);
       const pg = error as { code?: string; constraint?: string; message?: string };

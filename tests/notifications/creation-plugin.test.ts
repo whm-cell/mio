@@ -17,6 +17,7 @@ import * as Admin from '../../src/admin/service.ts';
 import type { AdminPrincipal } from '../../src/admin/contracts.ts';
 import { ComputeBroker } from '../../src/integrations/rabbitmq.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
+import { customProviderSchemaSQL } from '../../src/custom-providers/storage/schema.ts';
 import { adminSchemaSQL } from '../../src/admin/schema.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
@@ -41,6 +42,7 @@ it.each(['full', 'no-admin', 'no-video'] as const)(
     let plugin: Awaited<ReturnType<typeof ctx.plugin>> | undefined;
     try {
       await providers.query(providerSchemaSQL);
+      await providers.query(customProviderSchemaSQL);
       await providers.query(adminSchemaSQL);
       await media.query(assetSchemaSQL);
       await media.query(generationSchemaSQL);

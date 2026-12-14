@@ -122,6 +122,7 @@ beforeAll(async () => {
     'scripts/service/migrate-compute.ts',
     'scripts/service/migrate-generations.ts',
     'scripts/service/migrate-providers.ts',
+    'scripts/service/migrate-custom-providers.ts',
   ]) {
     const result = spawnSync(process.execPath, [file, '--apply'], {
       encoding: 'utf8',

@@ -1,16 +1,30 @@
 import { resolveImageWireSize } from '../../../generations/image/contracts.ts';
-import type { ImageInput, ImageRouteConfig } from '../../../generations/image/contracts.ts';
+import type {
+  ImageInput,
+  ImageProviderKind,
+  ImageRouteConfig,
+} from '../../../generations/image/contracts.ts';
+import { createImageRequestTarget } from '../../outbound/image.ts';
+import { ONELINK_ORIGIN } from '../models.ts';
+import { withPublicHttps } from '../../outbound/http.ts';
 import {
+  base64ImageResult,
+  downloadResultImage,
   extractRequestId,
   extractUsage,
   imageExtension,
-  joinOneLinkPath,
   jsonObject,
   readSyncJsonPayload,
   rejectSyncHttp,
   validBase64,
 } from '../shared/index.ts';
-import type { ImageObservation, ImageSubmission, ReadImage } from '../shared/index.ts';
+import type {
+  ImageObservation,
+  ImageResult,
+  ImageResultMode,
+  ImageSubmission,
+  ReadImage,
+} from '../shared/index.ts';
 
 const OPENAI_IMAGE_OPTIONAL_FIELDS = [
   'n',
@@ -27,6 +41,7 @@ async function buildOpenAiEditFormData(
   route: ImageRouteConfig,
   input: ImageInput,
   operation: string,
+  providerKind: ImageProviderKind,
   bounded: AbortSignal,
   read?: ReadImage,
 ): Promise<FormData | null> {
@@ -35,7 +50,7 @@ async function buildOpenAiEditFormData(
   const form = new FormData();
   form.set('model', input.model);
   form.set('prompt', input.prompt);
-  form.set('response_format', 'b64_json');
+  if (providerKind === 'onelink') form.set('response_format', 'b64_json');
   const imageField = refs.length === 1 ? 'image' : 'image[]';
   for (const ref of refs) {
     const source = await read?.(ref, bounded);
@@ -75,24 +90,32 @@ export async function submitOpenAiImage(
   bounded: AbortSignal,
   transport: typeof fetch,
   read?: ReadImage,
+  download: typeof withPublicHttps = withPublicHttps,
+  resultMode: ImageResultMode = 'buffer',
+  target = createImageRequestTarget('openai-images', ONELINK_ORIGIN),
 ): Promise<ImageSubmission> {
   const observation: ImageObservation = {};
   const observed = () => (Object.keys(observation).length ? { observation } : {});
-  let endpoint: string | null;
-  let headers: Record<string, string>;
+  const edit = operation === 'edit' || operation === 'outpaint';
+  const endpoint = target.submitUrl(edit ? route.editPath : route.submitPath);
+  if (!endpoint) return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
+  let headers: HeadersInit;
   let body: BodyInit;
   try {
-    if (operation === 'edit' || operation === 'outpaint') {
-      endpoint = route.editPath ? joinOneLinkPath(route.editPath, 'openai-images') : null;
-      if (!endpoint) return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
-      const form = await buildOpenAiEditFormData(route, input, operation, bounded, read);
+    if (edit) {
+      const form = await buildOpenAiEditFormData(
+        route,
+        input,
+        operation,
+        target.providerKind,
+        bounded,
+        read,
+      );
       if (!form) return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
       body = form;
-      headers = { Authorization: `Bearer ${apiKey}` };
+      headers = target.headers(apiKey);
     } else {
-      endpoint = joinOneLinkPath(route.submitPath, 'openai-images');
-      if (!endpoint) return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
-      headers = { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' };
+      headers = target.headers(apiKey, 'application/json');
       const wire = resolveImageWireSize(route, input);
       const payload: Record<string, string | number> = { model: input.model, prompt: input.prompt };
       for (const key of OPENAI_IMAGE_OPTIONAL_FIELDS) {
@@ -120,11 +143,18 @@ export async function submitOpenAiImage(
     const payload = await readSyncJsonPayload(response);
     if (!Array.isArray(payload.data) || payload.data.length > (input.n ?? 1))
       throw new Error('IMAGE_DATA_INVALID');
-    const images: ({ base64: string } | null)[] = [];
+    const images: (ImageResult | null)[] = [];
     for (const raw of payload.data) {
       const item = jsonObject(raw);
-      if (!item || !validBase64(item.b64_json) || item.b64_json.includes(apiKey)) images.push(null);
-      else images.push({ base64: item.b64_json });
+      if (item && validBase64(item.b64_json) && !item.b64_json.includes(apiKey))
+        images.push(
+          target.providerKind === 'custom'
+            ? base64ImageResult(item.b64_json, input, route)
+            : { base64: item.b64_json },
+        );
+      else if (typeof item?.url === 'string')
+        images.push(await downloadResultImage(item.url, download, bounded, resultMode));
+      else images.push(null);
     }
     extractUsage(payload, ['input_tokens', 'inputTokens'], observation);
     return { state: 'returned', images, ...observed() };

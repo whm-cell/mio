@@ -82,6 +82,17 @@ export function isProviderOperation(value: unknown): value is ProviderOperation 
   return providerOperations.some((operation) => operation === value);
 }
 export class ProviderError extends HttpError {}
+
+export function isProviderDispatchPolicyError(error: unknown): error is ProviderError & {
+  readonly code: 'CUSTOM_PROVIDER_DISABLED' | 'CUSTOM_PROVIDER_LOOPBACK_DISABLED';
+} {
+  return (
+    error instanceof ProviderError &&
+    (error.code === 'CUSTOM_PROVIDER_DISABLED' ||
+      error.code === 'CUSTOM_PROVIDER_LOOPBACK_DISABLED')
+  );
+}
+
 export interface Discovery {
   credentialVersion: number;
   checkedAt: string;
@@ -122,6 +133,7 @@ export interface ProviderView {
 export interface ModelPreference {
   raw_model_id: string;
   model_ref: string | null;
+  hidden_credential_version?: number | null;
   usage: Category;
   enabled: boolean;
   is_default: boolean;
@@ -146,14 +158,42 @@ export type ProviderReadinessFailure =
   'PROVIDER_NOT_CONFIGURED' | 'PROVIDER_DISABLED' | 'PROVIDER_AUTH_REJECTED';
 
 export type SceneUnavailableReason =
-  ProviderReadinessFailure | 'SCENE_NOT_ENABLED' | 'SCENE_MODEL_UNAVAILABLE';
+  | ProviderReadinessFailure
+  | 'SCENE_NOT_ENABLED'
+  | 'SCENE_MODEL_UNAVAILABLE'
+  | 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED';
+
+export type SceneResolvedSource =
+  | { readonly providerKind: 'onelink'; readonly providerName: 'OneLinkAI' }
+  | { readonly providerKind: 'custom'; readonly providerName: string; readonly modelName: string };
 
 export type SceneAvailabilityView =
-  | { readonly available: true; readonly supportedSizes?: readonly SmartUpscaleSize[] }
+  | {
+      readonly available: true;
+      readonly supportedSizes?: readonly SmartUpscaleSize[];
+      readonly resolvedSource?: SceneResolvedSource;
+    }
   | { readonly available: false; readonly reason: SceneUnavailableReason };
 
 export const CHAT_PROFILES = ['openai-chat', 'anthropic-messages'] as const;
 export type ChatProfile = (typeof CHAT_PROFILES)[number];
+export type ChatProtocol = ChatProfile | 'openai-responses';
+
+export type CustomProviderAuthMode = 'bearer' | 'x-api-key' | 'token';
+
+export interface CustomProviderEndpoint {
+  readonly baseUrl: string;
+  readonly authMode: CustomProviderAuthMode;
+  readonly allowLoopback: boolean;
+}
+
+/** Request-owned credential and its current card target, read in one database snapshot. */
+export interface ImageTaskCredentialTarget extends Pick<
+  CustomProviderEndpoint,
+  'baseUrl' | 'authMode'
+> {
+  readonly apiKey: string;
+}
 /** Evidence for an implemented protocol route; catalog membership is deliberately absent. */
 export type AdaptationSourceKind = 'protocol-reference' | 'runtime-observation';
 export interface ImageCapabilityMetadata {
@@ -335,7 +375,7 @@ export interface ChatSelection {
   readonly modelRef: string;
   readonly modelId: string;
   readonly modelKey?: string;
-  readonly protocol: ChatProfile;
+  readonly protocol: ChatProtocol;
 }
 /** Request-owned memory only. Never serialize this object into logs, receipts or storage. */
 export interface ChatRuntimeSnapshot extends ChatSelection, VerificationSnapshot {
@@ -347,8 +387,9 @@ export interface ChatRuntimeSnapshot extends ChatSelection, VerificationSnapshot
   readonly adaptationVersion: number;
   readonly vendor?: string;
   readonly operation: 'chat';
-  readonly profile: ChatProfile;
+  readonly profile: ChatProtocol;
   readonly submitPath?: string;
+  readonly endpoint?: CustomProviderEndpoint;
   readonly maxOutputTokens: number;
   readonly contextWindow?: number;
   readonly cacheRetention?: ChatCacheRetention;
@@ -372,6 +413,7 @@ export function snapshotMaxTokens(snapshot: Pick<ChatRuntimeSnapshot, 'maxOutput
 
 /** Account resources have no model/catalog dependency. Open only for one controlled outbound request. */
 export interface AccountCredentialSnapshot {
+  readonly providerKind?: 'custom' | 'onelink';
   readonly providerConfigId: string;
   readonly credentialVersion: number;
   readonly credential: {
@@ -384,6 +426,7 @@ export interface AccountCredentialSnapshot {
 }
 
 interface ImageAccountAdmissionSnapshot extends AccountCredentialSnapshot {
+  readonly endpoint?: CustomProviderEndpoint;
   readonly defaultImageWatermark: boolean;
   readonly providerRevision: number;
   readonly catalogVersion: number | null;
@@ -449,6 +492,7 @@ export interface VideoParameterSpec {
 }
 
 export interface VideoAdmissionSnapshot extends AccountCredentialSnapshot {
+  readonly endpoint?: CustomProviderEndpoint;
   readonly modelRef: string;
   readonly modelId: string;
   readonly modelKey: string;

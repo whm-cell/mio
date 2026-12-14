@@ -975,3 +975,44 @@ it('rejects keys that cannot form Node Headers before replacing the working cred
   expect(await tested.json()).toMatchObject({ status: 'connected' });
   expect(outbound.at(-1)?.authorization).toBe('Bearer ' + newKey);
 });
+
+it('parses hide once at HTTP, rejects mixed/invalid input and preserves the pure-clear escape', async () => {
+  await call(base, 'PATCH', { expectedRevision: (await current()).revision, enabled: true });
+  const id = 'http-hide-model';
+  await declareModel(id);
+  const modelRef = (await (await call(base + '/models')).json()).items.find(
+    (m: { modelId: string }) => m.modelId === id,
+  ).modelRef;
+  const patch = async (value: Record<string, unknown>) =>
+    call(base + '/models', 'PATCH', {
+      modelRef,
+      expectedRevision: (await current()).revision,
+      ...value,
+    });
+  for (const value of [
+    { hidden: false },
+    { hidden: 'true' },
+    { hidden: true, modelRef: null },
+    { hidden: true, modelRef: ' ' },
+    ...['enabled', 'isDefault', 'name', 'description'].map((key) => ({
+      hidden: true,
+      [key]: key === 'name' || key === 'description' ? 'x' : false,
+    })),
+  ]) {
+    const response = await patch({ usage: 'chat', ...value });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
+  }
+  const missing = await patch({ hidden: true });
+  expect(missing.status).toBe(400);
+  expect(await missing.json()).toMatchObject({ error: { code: 'MODEL_USAGE_REQUIRED' } });
+  const enabled = await patch({ usage: 'chat', hidden: true });
+  expect(enabled.status).toBe(409);
+  expect(await enabled.json()).toMatchObject({ error: { code: 'MODEL_MUST_BE_DISABLED' } });
+  expect((await patch({ usage: 'chat', enabled: false })).status).toBe(200);
+  expect((await patch({ usage: 'chat', hidden: true })).status).toBe(200);
+  const again = await patch({ usage: 'chat', enabled: true });
+  expect(again.status).toBe(409);
+  expect(await again.json()).toMatchObject({ error: { code: 'MODEL_HIDDEN' } });
+  expect((await patch({ usage: 'chat', isDefault: false })).status).toBe(200);
+});

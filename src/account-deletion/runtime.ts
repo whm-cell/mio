@@ -15,6 +15,10 @@ import { deleteComputeAccount } from '../compute/account-deletion.ts';
 import { deleteProviderAccount, revokeDeletedAccount } from '../providers/account-deletion.ts';
 import { deleteMaterialAccount } from '../materials/account-deletion.ts';
 import {
+  deleteCustomProviderAccount,
+  revokeCustomProviderAccount,
+} from '../custom-providers/storage/account-deletion.ts';
+import {
   deleteCreationLogAccount,
   deleteNotificationAccount,
 } from '../notifications/account-deletion.ts';
@@ -30,7 +34,11 @@ const log = createLogger('app', 'account-deletion');
 interface RuntimeOptions {
   auth: Authentication;
   authDatabaseURL: string;
-  providers?: { databaseURL: string; drain(owner: string): Promise<void> };
+  providers?: {
+    databaseURL: string;
+    customProviders?: true;
+    drain(owner: string): Promise<void>;
+  };
   notificationsDatabaseURL?: string;
   materialsDatabaseURL?: string;
   conversations?: () => ConversationService | undefined;
@@ -88,9 +96,11 @@ export async function createAccountDeletionRuntime(options: RuntimeOptions) {
       materials = await createAccountDomainStore(options.media!.databaseURL, 'materials');
       stores.push(materials);
     }
+    const customProviders = options.providers?.customProviders ? providers : undefined;
     const domains = accountDeletionDomainNames(
       [
         ...(providers ? ['providers'] : []),
+        ...(customProviders ? ['custom-providers'] : []),
         ...(notifications ? ['notifications'] : []),
         ...(materials ? ['materials'] : []),
         ...(options.conversations ? ['conversations'] : []),
@@ -104,6 +114,11 @@ export async function createAccountDeletionRuntime(options: RuntimeOptions) {
         phases.push({
           name: 'providers',
           run: () => revokeDeletedAccount(providers!, owner, finalizedAt),
+        });
+      if (customProviders)
+        phases.push({
+          name: 'custom-providers',
+          run: () => revokeCustomProviderAccount(customProviders, owner, finalizedAt),
         });
       if (options.conversations)
         phases.push({
@@ -184,6 +199,11 @@ export async function createAccountDeletionRuntime(options: RuntimeOptions) {
           deleteProviderAccount(providers!, job.user_id, gc, () =>
             options.providers!.drain(job.user_id),
           ),
+      });
+    if (customProviders)
+      steps.push({
+        name: 'custom-providers',
+        run: (job) => deleteCustomProviderAccount(customProviders, job.user_id),
       });
     if (options.conversations)
       steps.push({

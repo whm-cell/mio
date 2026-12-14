@@ -7,7 +7,10 @@ import type { Category, ProviderPrincipal } from './contracts.ts';
 import type { ProviderService } from './service.ts';
 const BASE = '/api/v1/providers/onelink';
 export function createProviderHandler(
-  service: ProviderService,
+  service: Pick<
+    ProviderService,
+    'get' | 'save' | 'settings' | 'catalog' | 'preference' | 'discover'
+  >,
   identity: (headers: Headers) => Promise<ProviderPrincipal | null>,
   origins: readonly string[],
 ) {
@@ -69,6 +72,7 @@ export function createProviderHandler(
                 'usage',
                 'enabled',
                 'isDefault',
+                'hidden',
                 'name',
                 'description',
                 'expectedRevision',
@@ -113,6 +117,14 @@ export function createProviderHandler(
       if (!Object.keys(patch).length) return fail(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
       if (models) {
         if (
+          'hidden' in patch &&
+          (patch.hidden !== true ||
+            typeof modelRef !== 'string' ||
+            !modelRef.trim() ||
+            ['enabled', 'isDefault', 'name', 'description'].some((key) => key in patch))
+        )
+          return fail(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
+        if (
           (typeof modelRef !== 'string' || modelRef === '') &&
           ((modelRef !== null && modelRef !== '') ||
             patch.isDefault !== false ||
@@ -138,7 +150,7 @@ export function createProviderHandler(
           )
             return fail(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
         }
-        const preference = 'enabled' in patch || 'isDefault' in patch;
+        const preference = 'enabled' in patch || 'isDefault' in patch || 'hidden' in patch;
         if (
           (!preference && 'usage' in patch) ||
           (!preference && !('name' in patch) && !('description' in patch))

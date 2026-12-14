@@ -434,6 +434,34 @@
 
 副作用：在单事务内按乐观锁写入 `mio_admin_global_settings` 并记录 `action='settings.global.update'`、`target_id='auth'` 的审计日志（`summary`、`before_state` 与 `after_state` 均绝不写入 `smsBypassCode` 明文，仅以 `smsBypassCodeMasked` 保存前两位加 `****` 或 `null`）；事务提交后立即热更新内存认证策略快照，无需重启服务即可作用于下一次认证请求（详见[认证 HTTP 契约](auth.md)）。
 
+## GET /api/v1/admin/settings/custom-providers
+
+身份：当前登录管理员。
+
+输入：无查询参数。
+
+成功：200 `{enabled,allowLoopback,revision,updatedBy,updatedAt}`。首次设置前两个开关均为 `false`，`revision=0`，更新人和时间均为 null。
+
+错误：见本域共同约定。
+
+副作用：读取自定义服务商策略。
+
+## PATCH /api/v1/admin/settings/custom-providers
+
+身份：当前登录管理员。
+
+输入：`{expectedRevision,enabled,allowLoopback?}`。版本为读取到的非负整数，`enabled` 必填，`allowLoopback` 可选，两个开关均为布尔值。`enabled=true` 时省略 `allowLoopback` 会保留原值，首次写入默认为 `false`。`enabled=false` 时自动将 `allowLoopback` 设为 `false`。同时提交 `enabled=false` 和 `allowLoopback=true` 会被拒绝。
+
+成功：200 返回更新后的策略。首次写入版本为 1，此后每次成功更新递增 1。
+
+错误：400 `ADMIN_INPUT_INVALID` 或 409 `SETTINGS_CONFLICT`。冲突后重新读取策略即可取得最新版本。
+
+副作用：在同一事务更新策略并写入 `action=custom_provider_policy.update`、`target_id=custom_provider_policy` 的审计记录，前后状态均包含 `enabled`、`allowLoopback` 和 `revision`。关闭 `enabled` 后立即停止受理新自定义请求，保留已在途任务、用户配置和历史作品。
+
+`allowLoopback` 只开放 Mio 插件进程所在网络环境的回环地址。关闭后立即拒绝发往回环的新请求。私网、链路本地及云元数据地址始终禁止。[自定义服务商](../providers.md#自定义服务商)
+
+已有环境用 `pnpm custom-providers:migrate --apply` 升级策略表。已有行的 `allowLoopback` 默认为 `false`，原有修订和更新信息保留。
+
 ## GET /api/v1/admin/compute/summary
 
 身份：当前登录管理员。
@@ -705,6 +733,30 @@
 服务内同步 `getStoragePolicy(): StorageSettings` 返回不可变快照，供用户用量热路径直接读取，单次读取不查询管理库。保存实例在事务成功完成后立即刷新，并从完成时刻重新计算最长 5 秒有效期，避免锁等待消耗刚保存配置的有效期。其他实例每秒后台刷新，查询取得的快照仍从查询开始时计时；慢查询和失败均不延长旧快照寿命，过期返回 503 `STORAGE_POLICY_UNAVAILABLE`。旧在途查询不能覆盖本机刚保存的新版本，卸载时停止轮询并等待在途刷新结束。此处短快照用于满足[个人中心 U6](../tasks/personal-center/prd.md#u6-存储用量与提醒)的同步读和跨实例收敛要求，不新增 Redis 缓存或通用配置框架。
 
 配额只用于计量和提醒，实际用量可超过配额；此配置不拦截上传、生成、查看、下载或清理，不新增空间预留、限写或降级字段。
+
+## GET /api/v1/admin/settings/material-auth
+
+身份：独立管理员 Cookie 会话，沿用本域 Origin 与响应头规则。
+
+输入：无查询参数或正文。
+
+成功：200 `{enabled,publicBaseUrl,revision,source,available,updatedBy,updatedAt}`。`available` 表示该实例具备素材认证服务条件，不表示外部网络连通。管理库有记录时 `source=admin`，返回布尔开关、HTTPS origin 或 null、正整数修订号、操作者及 ISO 8601 UTC 更新时间。未保存过时修订号为 0、操作者和时间为 null。有合法部署值 `MIO_MATERIALS_PUBLIC_BASE_URL` 时 `source=environment` 且启用，否则 `source=unset`、关闭且地址为 null。
+
+错误：多余查询参数 400 QUERY_INVALID，未登录 401 ADMIN_UNAUTHORIZED，持久配置损坏或读取失败 503 ADMIN_UNAVAILABLE。
+
+副作用：读取当前配置，不请求填写的地址，不创建认证会话。
+
+## PATCH /api/v1/admin/settings/material-auth
+
+身份：独立管理员 Cookie 会话，写入要求精确匹配允许的 Origin。读取正文前鉴权。
+
+输入：仅 JSON `{expectedRevision,enabled,publicBaseUrl}`。三项必填。修订号为非负整数，开关为布尔值。地址为由操作者控制的规范 HTTPS origin，可带非默认端口，须为多段域名，不接受 IP、本地域名、零端口、尾点、用户信息、路径（含末尾斜线）、查询或片段。关闭时可保留合法地址或设为 null。无查询参数。
+
+成功：200，返回结构同读取接口，保存后修订号加一。保存成功表示配置已提交，需另行验证手机端的公网可达性。
+
+错误：非法正文或地址 400 ADMIN_INPUT_INVALID，多余查询参数 400 QUERY_INVALID，未登录 401 ADMIN_UNAUTHORIZED，旧修订号或首次写竞争 409 SETTINGS_CONFLICT，素材服务未就绪时开启返回 409 MATERIAL_AUTH_UNAVAILABLE，存储或审计失败 503 ADMIN_UNAVAILABLE。
+
+副作用：管理库同一事务写入 `mio_admin_global_settings` 的 `material_auth` 记录和 `settings.material_auth.update` 审计，含操作者与前后状态。共享管理库的实例在新建[真人认证会话](materials.md#post-apiv1materialsauth-sessions)时直接读取已提交值，显式关闭覆盖环境值，已有会话的回跳与核验不受影响。地址不授予登录 Origin 权限。升级时先执行管理域与素材域增量迁移。
 
 ## GET /api/v1/admin/settings/drama
 

@@ -1,6 +1,6 @@
-# 用户万联配置与动态模型目录
+# 用户服务商配置与动态模型目录
 
-每个登录用户持有一个逻辑 `onelink` 配置；身份沿[认证底座](auth.md)，接口正文见[供应商 HTTP](apis/providers.md)，出站见[万联集成](integrations/onelink.md)。[万联 PRD](tasks/onelink-integration/prd.md)与[万联原厂协议路由 PRD](tasks/onelink-vendor-routing/prd.md)维护需求与安排，实际接受范围和限制见各自成果入口（如[万联成果](tasks/onelink-integration/complete/report.md)）。目录、协议实现、真实观察和业务接受分别判定。
+每个登录用户可保存一个逻辑 `onelink` 配置和多张自定义服务商卡片。身份沿[认证底座](auth.md)，接口正文见[供应商 HTTP](apis/providers.md)，出站见[万联集成](integrations/onelink.md)。[万联 PRD](tasks/onelink-integration/prd.md)与[万联原厂协议路由 PRD](tasks/onelink-vendor-routing/prd.md)维护需求与安排，实际接受范围和限制见各自成果入口（如[万联成果](tasks/onelink-integration/complete/report.md)）。目录、协议实现、真实观察和业务接受分别判定。
 
 ## 配置与迁移
 
@@ -14,7 +14,7 @@
 
 `pnpm providers:migrate` 展示 SQL；`pnpm providers:migrate --apply` 在一个事务内升级并检查。停止旧实例并按库责任备份后执行，启动只读检查，不自动迁移或联网。不兼容结构、约束冲突及迁移失败须核对原数据；失败事务不留下半套可运行结构，不承诺自动降级。
 
-现行表均使用 `mio_provider_` 前缀。`configs` 保存账号归属、凭据密文和刷新记录。`catalog_models` 按 `(provider_type, raw_model_id)` 持有平台模型及其全局唯一的 `model_key` UUID、展示数据、可见开关和来源。`model_routes` 按 `(provider_type, raw_model_id, operation)` 持有精确的原厂协议路由。`model_route_revisions` 记录路由新增、变更、启停、删除及回滚的版本和快照。`models` 保存本人的发现记录、展示覆盖、历史个人 UUID 对照及语音准入数据。
+OneLink 表使用 `mio_provider_` 前缀。`configs` 保存账号归属、凭据密文和刷新记录。`catalog_models` 按 `(provider_type, raw_model_id)` 持有平台模型及其全局唯一的 `model_key` UUID、展示数据、可见开关和来源。`model_routes` 按 `(provider_type, raw_model_id, operation)` 持有精确的原厂协议路由。`model_route_revisions` 记录路由新增、变更、启停、删除及回滚的版本和快照。`models` 保存本人的发现记录、展示覆盖、历史个人 UUID 对照及语音准入数据。
 
 `model_preferences` 按 `(provider_id, raw_model_id, usage)` 保存偏好，部分唯一索引保证每个账号每种用途至多一个默认。`model_verifications` 按 `(provider_id, raw_model_id, operation)` 记录实测。两者直接外键关联 `configs(id)`，即使没有个人发现行也可保存。各表按 C collation 精确匹配 raw ID。
 
@@ -34,29 +34,69 @@
 
 供应商迁移同时创建或升级 `mio_provider_voices`、`mio_provider_voice_catalogs`、`mio_audio_jobs` 和 `mio_audio_records`，并扩展路由、验证和修订表的操作约束。同库启动检查对应类型与操作约束。按资产配置登记和读取试听、复刻样本、成品资产。启用管理后台时，使用它的显式迁移更新路由模板的操作约束。[音频 API](apis/audio.md) · [管理 API](apis/admin.md)
 
+## 自定义服务商
+
+部署时使用同一供应商数据库和主密钥，独立执行 `pnpm custom-providers:migrate --apply`。插件持有 `mio_custom_provider_policy`、`mio_custom_provider_configs`、`mio_custom_provider_models`、`mio_custom_provider_active_defaults` 和 `mio_custom_provider_voices` 五张独立表。新增音色表由同一显式迁移安装；启动只读检查其存在及账号关闭屏障。音色按卡片、来源和区分大小写的上游 ID 唯一，拥有稳定 UUID、收藏和手动标记。注销时每批最多删除 100 条音色，子行清完后才删除卡片，避免外键级联无界清理。自定义服务商总开关和回环子开关初始均关闭，由管理后台热更新。用户可同时启用多张卡，每个账号最多 20 张。凭据以 AES-256-GCM 和独立用途 `mio:custom-provider:credential:1` 加密，并绑定用户、卡片和凭据版本。账号注销时先停用卡片并清空密文，再分批清理账号的插件业务数据。
+
+自定义卡的 Base URL 接受公网 HTTP/HTTPS，须包含所需版本前缀，保存时移除末尾斜杠。回环开关仅开放 Mio 插件进程所在网络环境的 `localhost`、`127.0.0.0/8`、`::1` 及映射到 `127.0.0.0/8` 的 IPv6 地址。私网、链路本地及云元数据地址始终禁止。文本、图片、视频、语音和模型测活请求使用筛选后的地址建立连接，并禁用重定向。公网域名只能连接公网地址。图片结果下载使用公网 HTTPS，独立于卡片的地址与认证方式。
+
+创建和修改卡片均在事务内锁读策略，创建卡片、换密、提交 `baseUrl` 或提交 `enabled: true` 时校验最终地址。总开关关闭后，显式使用自定义卡的新测活、文本、图片、视频或语音请求返回 `403 CUSTOM_PROVIDER_DISABLED`。回环权限关闭后，显式使用回环卡的新请求返回 `403 CUSTOM_PROVIDER_LOOPBACK_DISABLED`。聚合目录、个人默认与平台默认匹配、场景选模均按当前策略排除不可用的对话、图片、视频和语音模型。已保存的偏好保留，恢复权限后重新参与选择。
+
+普通编辑按规范化后的 `URL.origin` 比较协议、主机和有效端口。同源改路径可保留原 Key。跨源编辑返回 `400 PROVIDER_CREDENTIAL_REQUIRED`，须通过[换密接口](apis/providers.md#put-apiv1providerscustomidcredential)同时提交目标地址和新 Key。换密在锁定本人卡片后核对修订和目标地址，一次写入配置与密文，`revision` 和 `credentialVersion` 各加一并清空测活结果。测活和任务准入使用成对的地址与凭据，旧修订的测活结果不能覆盖新配置。
+
+文本调用及图片、视频、语音 POST 发出前按当前开关与冻结地址再次检查。策略在派发前撤销时，对话、漫剧和画布文本以 `failed` 保留相应策略错误码，图片和视频任务以 `rejected` 保留相应错误码，语音任务在尚未发送时以 `failed` 保留该码，不计作未知提交。已通过发送门禁的在途请求可完成，已受理请求的重放沿用原回执。回环权限关闭后仍可查看、删除回环卡。总开关开启时还可停用、改名，或随新 Key 一起迁至公网地址。
+
+对话路由由卡内模型声明选择 Chat Completions、Messages 或 Responses。通用对话、视觉对话、漫剧和画布文本沿同一模型引用选取通道。漫剧冻结该卡的密文和协议快照。新建对话模型时，默认上下文窗口为 128000 tokens，最大输出为 8192 tokens。
+
+图片模型从五个服务端模板选取。OpenAI 支持生成、编辑和 PNG 蒙版。工作台、画布、漫剧主体和镜头的[普通生图](apis/compute.md#post-apiv1computeimages)使用 OpenAI 模板时，无参考图走 `/images/generations`，有参考图走 `/images/edits`。火山方舟、Vidu 和 Kling 生成模板通过各自的生成端点接收参考图，Vidu 和 Kling 支持异步提交和查询。Kling 另有专用原生扩图模板。创建和修改图片声明以 `driver` 和 `operation` 选模板，路径、能力、参数默认值和输出规格由模板决定。图片请求支持卡片的 `bearer`、`x-api-key` 和 `token`。卡片及凭据可用、模型启用且满足策略时，生成模板可进入聚合目录和普通图片选模，也可用作个人图片默认。纯扩图模型只参加扩图场景选模。[图片模板接口](apis/providers.md#get-apiv1providerscustomimage-templates)
+
+视频模型从五个服务端模板选择：火山方舟、Kling 标准、Kling Omni、Vidu 和 Veo。新建视频模型明确传入 `driver`、`operation=video.generate` 和模板 `submitPath`，以完整三元组精确匹配；修改普通属性保留模板，修改选择键重新匹配。路径、查询、参数和输出规格由服务器模板决定，旧占位声明保持不可运行。Kling 标准与 Omni 由模板路径区分，不按 OneLink 模型名猜测。卡片 Base URL 包含版本前缀，Veo 不重复拼接 `/v1beta`；认证沿卡片 `bearer`、`token` 或 `x-api-key`，Vidu 可用 `Token`。[视频模板接口](apis/providers.md#get-apiv1providerscustomvideo-templates)
+
+视频执行器未装配时，已保存的自定义视频模型不进入可运行目录或有效默认，[单型号能力](apis/compute.md#get-apiv1computevideo-capabilitiesmodelref)返回不可用。视频受理时冻结卡片 ID、endpoint 和加密凭据，提交前再次检查当前策略。已经派发的任务续查和原任务显式恢复中的过期结果 URL 刷新按冻结卡片 ID 单表读取当前凭据，不受总开关关闭中断；回环出站沿原任务已受理快照。卡片 Base URL 或认证方式改变后，新凭据不会发往旧 endpoint；旧任务保留原身份与错误，不重发生成 POST。存量无卡片 ID 的 OneLink 任务沿原账号回退。Veo 同源需鉴权结果返回 `VIDEO_AUTHENTICATED_RESULT_UNSUPPORTED`，公网 HTTPS 结果沿独立下载和私有 COS 落库。
+
+自定义视频仅接收本人的普通资产引用，不提供火山 `materials` 认证素材能力；携带认证素材时在 OneLink 绑定或上游查验前以 `VIDEO_MATERIAL_MODE_UNSUPPORTED` 拒绝。OneLink 模型白名单、网关前缀和认证素材链保持独立。
+
+语音仅提供唯一的 `MiniMax Voice` 只读协议模板：`driver=minimax-tts`、`operation=audio.tts`，向卡片 Base URL 追加 `/t2a_v2`。模板使用通用 speed、volume、pitch 和 MP3/WAV/FLAC 能力，不按型号名称启用 OneLink 专属特效。有效且启用的 TTS 模型可进入语音目录并设置个人语音默认；旧占位声明可以改名、停用，但不因此获得运行或默认资格。[语音模板与手动音色](apis/providers.md#get-apiv1providerscustomvoice-templates)
+
+自定义音色存入插件音色表，不复用 OneLink 音色目录、克隆占位或资产 GC 表。列表与刷新可按所选 `modelRef` 隔离卡片。省略时聚合 OneLink 本地音色及当前策略允许、存在有效语音模型的卡片，统一按创建时间和 UUID 分页。自定义 TTS 执行模型与音色向本人返回所属卡片的 `providerId`，供客户端核对归属。手动补充只保存上游音色 ID 和名称，本人手动音色可以删除。三种来源描述上游资源来源，不表示支持自定义通道克隆。
+
+显式刷新每张卡仅发送一次 `POST /get_voice`。请求期间不持有数据库锁。写入事务先锁定当前策略和本人卡片，复查总开关、回环权限、卡片启用状态和密钥。只有 Base URL、认证方式和凭据版本与请求快照一致时才同步，改名不影响同步。上游失败或写入检查失败均保留本卡现有目录。同步保留 UUID、收藏及手动音色，只有缺失的非手动音色下架。
+
+自定义配音冻结 endpoint、卡片密文和模型能力，实际提交前保留总开关与回环策略错误。上游十六进制音频或公网 HTTPS 结果沿既有私有 COS、检测、资产发布、作品和历史链处理，恢复只复用检查点，不重发生成。自定义克隆入口和对话克隆工具均拒绝 `409 MODEL_USAGE_UNSUPPORTED`；总开关关闭时先保留 `403 CUSTOM_PROVIDER_DISABLED`。OneLink TTS、克隆、本地刷新和引用资产链独立保留。[语音 API](apis/audio.md)
+
+每张卡分别保存各用途的个人默认。聚合目录优先取活动卡的有效个人默认，其次在可用的卡中选择有效个人默认，再尝试可执行且匹配平台默认的模型。同级先取 OneLink，其次按自定义卡的 `sort_order`、`created_at` 升序。同卡优先比较完整原始模型 ID，再比较最后一个斜杠后的名称，两者均忽略大小写。没有候选时返回 `MODEL_DEFAULT_NOT_SET`。音乐默认沿用 `ADAPTER_PENDING` 预设。[服务商目录](apis/providers.md#get-apiv1providersmodels)
+
+## 图片场景选模
+
+智能超清、局部涂抹重绘和扩图须先启用平台场景。本人的 OneLink 已启用、凭据未被拒绝且有合格候选时，沿管理员配置的主备槽位执行，优先级从 0 到 5。OneLink 无法承担且自定义总开关开启时，使用下列自定义选模规则。
+
+自定义扩图先按卡片顺位、卡片创建顺序和卡内模型创建顺序选取首个启用且能力合格的专用扩图模型（`operation=image.outpaint`）；没有合格专用模型时只检查当前生效的图片默认。局部涂抹重绘和智能超清只检查当前生效的图片默认。默认项复用常规图片默认解析，须生效且来自自定义卡，并满足当前场景能力。自定义选模不比较后台槽位中的模型名称，也不继续尝试其他非默认图片模型。每次仅冻结一个候选，`priority=0`、`isFallback=false`，失败不跨模型降级。
+
+场景可用性、来源展示与受理快照共用同一选择结果，智能超清仅返回该模型支持的档位。当自定义总开关开启且有启用卡时，未启用或未配置的场景统一返回 `SCENE_NOT_ENABLED`；场景已启用但未选出合格模型时，聚合目录与新建请求使用 `SCENE_CUSTOM_PROVIDER_UNSUPPORTED`。无启用自定义卡或总开关关闭时按 OneLink 场景资格及原优先顺序返回原因。[聚合场景契约](apis/providers.md#get-apiv1providersmodels)
+
 ## 智能超清
 
 工作台、漫剧主体、镜头和画布以 `image.smart_upscale` 使用平台托管选模。路由须已启用并就绪，声明至少一张参考图，并支持带有效编辑路径的 `edit` 或携带参考图的 `generate`。`allowedSizes` 须包含 `2K`、`3K`、`4K` 中至少一档。异步必需的路由须有已实现的默认提交和查询驱动。管理员候选、绑定保护、公开可用性和受理快照共用这套资格检查。场景可使用普通目录隐藏的路由。
 
 每次受理一张本人图片及一个目标档位。图片服务逐个校验并冻结主备候选，按候选协议选择编辑或参考图生成，只为必需异步的候选启用异步。有比例白名单或像素矩阵时，请求须给出匹配比例并命中矩阵中所选档位。无比例白名单及矩阵的路由省略比例。缺少兼容候选返回 `409 IMAGE_OPERATION_UNSUPPORTED`，降级仅使用原档位。冻结快照共用一次提示词和资产引用，整条命令按 160,000 字节检查。
 
-场景沿用下文的提交失败分类和冻结顺序。已有受理回执沿同一任务身份重放，产出实测归属实际执行型号。公开目录返回可用档位，工作台历史保留场景键与原始意图。[工作台提交](apis/compute.md#post-apiv1computeimages) · [供应商目录](apis/providers.md#get-apiv1providersonelinkmodels)
+场景沿用下文的提交失败分类和冻结顺序。已有受理回执沿同一任务身份重放。聚合目录返回选中供应商的可用档位，工作台历史保留场景键与原始意图。[工作台提交](apis/compute.md#post-apiv1computeimages) · [供应商目录](apis/providers.md#get-apiv1providersmodels)
 
 ## 扩图
 
-工作台、漫剧主体、镜头和画布以 `image.outpaint` 使用平台选模。当前场景资格为已启用的可灵原生 `kling-images` 扩图路由，路由声明 `outpaint`、单图参考、像素几何和异步 `outpaint`，并使用固定的扩图提交及查询端点。纯扩图路由可绑定场景，普通生图目录按各自的生成能力筛选。公开场景状态只提供可用性和不可用原因。新请求使用本人可用的万联账号与启用的场景绑定。
+工作台、漫剧主体、镜头和画布以 `image.outpaint` 使用场景选模。合格路由为可灵原生 `kling-images` 扩图，或声明 `outpaint`、像素几何、至少一张参考图和有效编辑路径的同步 `openai-images`。可灵须声明单图参考和异步 `outpaint`，并使用原生扩图提交及查询端点。OneLink 使用平台场景绑定，自定义卡按上述专用模型及图片默认规则选择。
 
-一次扩图冻结一张本人原图、非空提示词和四边像素量。图片服务按场景修订与主备顺序冻结候选，为各候选启用原生异步。可灵驱动在提交前从已校验的原图字节读取宽高，将左右像素除以宽、上下像素除以高得到扩边比例。每边比例须在 `[0,2]`，请求的扩图面积最多为原图的三倍。资产按实际返回的宽高登记。提交降级、续查与重放沿用下文的场景安全边界与冻结顺序。账号及场景不可用时直接返回对应资格错误。[工作台提交](apis/compute.md#post-apiv1computeimages) · [可灵原厂协议](integrations/onelink.md#必须遵守的约束)
+一次扩图冻结一张本人原图、非空提示词和四边像素量。图片服务按场景修订冻结选中候选，仅为声明必需异步的候选启用异步。同步 OpenAI 使用 multipart 编辑请求并发送 `geometry` 四边像素量。可灵驱动在提交前从已校验的原图字节读取宽高，将左右像素除以宽、上下像素除以高得到扩边比例。每边比例须在 `[0,2]`，请求的扩图面积最多为原图的三倍。资产按实际返回的宽高登记。提交降级、续查与重放沿用下文的场景安全边界与冻结顺序。账号及场景不可用时直接返回对应资格错误。[工作台提交](apis/compute.md#post-apiv1computeimages) · [可灵原厂协议](integrations/onelink.md#必须遵守的约束)
 
 ## 局部涂抹重绘
 
-漫剧主体、镜头候选编辑及画布带 PNG 蒙版的编辑由平台独占选模。本人万联账号须启用且凭据未被拒绝，场景也须启用且至少有一条合格路由。当前合格协议为原生编码 multipart PNG 蒙版并可同步提交的 `openai-images`。路由须声明 `edit`、PNG 蒙版、至少一张参考图和有效的编辑路径。场景可使用平台隐藏或被本人普通图片偏好禁用的模型。普通图片选模仍按上架和个人偏好检查。
+漫剧主体、镜头候选编辑及画布带 PNG 蒙版的编辑使用场景选模。合格协议为原生编码 multipart PNG 蒙版并可同步提交的 `openai-images`。路由须声明 `edit`、PNG 蒙版、至少一张参考图和有效的编辑路径。OneLink 场景可使用平台隐藏或被本人普通图片偏好禁用的模型。自定义候选为当前生效且能力合格的图片默认模型。
 
-图片任务在一条只读 SQL 中读取本人加密凭据、默认水印、场景绑定修订和有序候选，按本次输入筛选并冻结可执行候选。源图和蒙版引用本人已就绪的资产。蒙版须为 PNG，同一资产兼作两者时只核验一次。显式参数及蒙版原样参与路由校验。候选全部不兼容时返回 `409 IMAGE_OPERATION_UNSUPPORTED`。显式异步提交还须有可执行的异步适配。整份落库命令上限为 160,000 UTF-8 字节，共用一份提示词和资产引用。凭据密文只写入执行表的共享快照，发送时解密。任务重放沿用原场景身份和已冻结候选。
+图片任务冻结选中卡片的加密凭据、默认水印、场景绑定修订和有序候选，并按本次输入筛选可执行候选。源图和蒙版引用本人已就绪的资产。蒙版须为 PNG，同一资产兼作两者时只核验一次。显式参数及蒙版原样参与路由校验。选中供应商的候选全部不兼容时返回 `409 IMAGE_OPERATION_UNSUPPORTED`。显式异步提交还须有可执行的异步适配。整份落库命令上限为 160,000 UTF-8 字节，共用一份提示词和资产引用。凭据密文只写入执行表的共享快照，发送时解密。任务重放沿用原场景身份和已冻结候选。
 
-提交遭遇明确 `429` 或供应商确认型号不存在的 `404` 时，执行器才可按冻结顺序切换下一候选。原生协议下裸 `503`、裸 `404`、超时、断网和无法确认的成功回执按原次提交结果处理，未知结果只提交一次。`400`、`401`、`403`、已返回图像、已取得异步任务 ID 和后续轮询失败都不会切换型号。切换完成后记录脱敏 `IMAGE_SCENE_FALLBACK`。符合普通生图资格的路由按实际产出结果的型号记录目录实测。
+OneLink 提交遭遇明确 `429` 或供应商确认型号不存在的 `404` 时，执行器才可按冻结顺序切换下一候选。自定义场景仅有一个候选，沿原任务返回本次错误。原生协议下裸 `503`、裸 `404`、超时、断网和无法确认的成功回执按原次提交结果处理，未知结果只提交一次。`400`、`401`、`403`、已返回图像、已取得异步任务 ID 和后续轮询失败都不会切换型号。切换完成后记录脱敏 `IMAGE_SCENE_FALLBACK`。符合普通生图资格的 OneLink 路由按实际产出结果的型号记录目录实测。
 
-删除已绑定模型，或停用、删除、改坏已启用场景所用路由，返回 `409 SCENE_BINDING_IN_USE` 并回滚事务。管理员可独立调整普通目录可见性。场景的公开就绪状态见[供应商目录接口](apis/providers.md#get-apiv1providersonelinkmodels)。
+删除已绑定的平台模型，或停用、删除、改坏已启用场景所用的平台路由，返回 `409 SCENE_BINDING_IN_USE` 并回滚事务。管理员可独立调整普通目录可见性。场景的公开就绪状态见[供应商目录接口](apis/providers.md#get-apiv1providersmodels)。
 
 ## 凭据与资源
 
@@ -78,6 +118,12 @@ Key 仅由凭据写入口接收。AES-256-GCM 使用随机 12 字节 nonce、16 
 
 ## 目录、刷新与资格
 
+个人隐藏按本人配置、原始模型 ID 和用途记录于 `mio_provider_model_preferences.hidden_credential_version`（可空 integer）。显式迁移幂等增列并验证 CHECK：隐藏版本为空，或大于零且 `enabled=false AND is_default=false`；历史行保持 NULL，启动只读核验列类型和约束，不自动迁移。
+
+隐藏前必须先停用；启用或无偏好行返回 `MODEL_MUST_BE_DISABLED`，已隐藏重复修改返回 `MODEL_HIDDEN`。隐藏事务保存当前 `credential_version`、清除该用途个人默认并递增配置修订。桥接仅在同用途无其它 OneLink 个人默认时清活动指向。个人目录按用途剔除隐藏项；五类用途的默认解析在平台默认被本人隐藏时返回 `unavailableReason=MODEL_USER_HIDDEN`，区别于普通停用的 `MODEL_DISABLED` 和平台下架的 `MODEL_HIDDEN`。多服务商没有有效个人默认或其它卡平台匹配接管时，聚合默认返回 `modelRef=null, source=null, effective=false, unavailableReason=MODEL_USER_HIDDEN`；有其它有效默认覆盖时沿用该默认，无默认且非个人隐藏时仍为 `MODEL_DEFAULT_NOT_SET`。运行准入继续返回 `MODEL_DISABLED`，不把目录原因用作新增准入判断。多用途型号隐藏一个用途不影响其它用途，全部目录继续匹配未隐藏路由。发现原始快照不变，DTO 不暴露隐藏版本。对话、图片、视频、语音和音色准入仍由停用偏好阻断为 `MODEL_DISABLED`；平台托管 smart_upscale/inpaint/outpaint 和漫剧已受理任务复核不受个人隐藏影响。
+
+换 Key 后只有成功发现事务恢复 `hidden_credential_version < credential_version` 的偏好，清标记并启用；同版本重测（包括未测活先隐藏后的首次成功）、换 Key 测试失败均不恢复。未隐藏条目的停用、个人默认及自定义名称/描述保留；不解密比较新旧 Key。HTTP 仅接受 `hidden:true`，不提供反向开关或独立恢复接口，详见[模型 PATCH](apis/providers.md#patch-apiv1providersonelinkmodels)。
+
 chat、image 和 video 以平台模型表和对应启用路由驱动显示与准入。平台模型须已上架，路由还须就绪，用户须保存启用且未被拒绝的 Key，并且该用途未被禁用。未配置 Key 的登录用户仍能浏览平台目录。所有账号使用同一 `onelink:model:<catalog.model_key>`。准入可解析本人历史个人 UUID、`legacy_ref` 或旧 `onelink:<category>:<rawId>`，原绑定和回执保留原文。
 
 `discovered` 反映当前 Key 最近一次成功 GET `/v1/models` 的成员状态，raw ID 的大小写、标点及线路后缀原样比较。仅显式 POST `/test` 查询发现信息。刷新先递增序号，完整合法响应在同一事务发布新版本及成员状态。非最新序号或轮换前的响应被拒绝。
@@ -96,7 +142,7 @@ chat、image、video、voice 的平台默认须使用已上架且用途路由就
 
 目录、路由与平台默认写入在事务内按目录键、操作路由、默认项顺序取得所需锁。删除所引用的模型、下架需要上架的平台默认型号、改变已设为音乐默认的型号的 `music` 分类，以及停用、删除或改坏所引用的用途路由（含清空默认 chat 的上下文或输出预算），均返回 `PLATFORM_DEFAULT_IN_USE` 并回滚整笔写入。路由启用后，已存在模型的可见性由管理员控制。停用或删除最后一条启用路由会在同一事务下架。[管理 API](apis/admin.md#put-apiv1adminmodelsdefaults)
 
-已受理异步图片的已知上游任务沿任务所属 `user_id` 查询当前保存的 Key，不因禁用新准入、目录刷新或 Key 版本变化而改变归属；Key 无法解密时保留任务，供应商拒绝或不同账户无权查询时不能承诺上游结果可取回。发送时取得的 Key 是一次出站快照，与并发轮换并非原子操作。
+已知上游任务 ID 的异步图片按任务 owner 和原服务商卡片，使用该卡当前保存的 Key 继续查询。自定义卡停用、总开关或回环开关关闭后，已受理的异步任务仍可在原期限和次数内续查。续查使用冻结的 Base URL 与认证方式，当前卡片的地址或认证方式变化、卡片删除或 Key 无法解密时，任务返回 `IMAGE_CREDENTIAL_UNAVAILABLE` 并保留原任务身份。历史任务缺少卡片 ID 时沿用该 owner 的 OneLink 凭据。没有上游任务 ID 的未知提交保留原状态，避免重发 POST。供应商是否允许使用轮换后的 Key 查询，以上游针对原任务的结果为准。
 
 已经受理的漫剧结构化任务逐次出站复核冻结型号的上架状态及 chat 路由的存在、启用和适配状态。路由预算调整后的已受理任务仍按其冻结参数执行。失效时尚未开始的调用直接失败，已经出站的调用继续收敛。[漫剧 API](apis/drama.md)
 
@@ -130,7 +176,7 @@ pnpm providers:route <--stdin | routes.json>
 
 `sourceKind` 必填且只能是 `protocol-reference`（协议/文档依据）或 `runtime-observation`（对应模型和操作的实际运行观察）。它只说明适配依据，不建立模型成员；`catalog-membership`、目录快照或旧模型清单不是适配来源，`onelink-v1-models` 等目录事实不能填入 `source`。来源类型按显式字段判断，不从 URL、名称或描述猜测。刷新继续由 `metadata_source='onelink-v1-models'` 表达目录成员事实，不能写入路由表。
 
-图片路由统一使用纯原厂协议驱动（`openai-images`、`volcengine-ark-images`、`vidu-images`、`kling-images`），所有操作、尺寸、输出张数、参考图与异步边界均由路由 `paramSpec`、`requestDefaults` 与 `outputSpec` 显式声明，不按名称或前缀自动推断，也不保留按型号写死的旧图片 profile 表。`openai-images` 与 `volcengine-ark-images` 可选声明 `paramSpec.resolutionSizeMap`（`{ [tier]: { [ratio]: "WxH" } }`，宽和高均为 `64..16384` 的正整数像素），将统一的「分辨率档位 × 画幅比例」映射为上游像素 `size`；声明该映射表时，`allowedSizes` 必须与档位键（及可选 `'auto'`）一致，`allowedAspectRatios` 必须与所有比例并集一致，且已声明的 `requestDefaults.defaultSize` 须属于 `allowedSizes`。新版图片模板与管理后台可视化矩阵从行列直接推导尺寸和比例。`vidu-images` 与 `kling-images` 采用直传模式。目录返回的图片 `metadata.image` 由生效路由 `paramSpec` 派生。`modes` 来自 `supportedOperations`。普通生图选模及个人和平台的普通图片默认均要求路由支持 `generate`。可灵纯扩图路由的 `modes` 为 `["outpaint"]`，通过 `image.outpaint` 场景受理。参考图能力可声明 `references.maxImages`（整数 `1..16`，支持单参考与多参考），`edit` 须声明合法 `editPath`（或驱动同端点承载）与正数参考图上限，PNG 遮罩须显式开启 `allowMaskPng:true`，`outpaint` 必须在 `supportedOperations` 中列出并同时开启 `allowOutpaintGeometry:true`（派生像素 `geometry` 边界）；异步能力必须显式声明 `async:{operations,maxQueries,maxAgeSeconds}` 与恰好包含一个 `{task_id}` 的 `queryPathTemplate`，且 operations 必须是支持操作的子集。不得从模型名称、旧 92 项或目录数量推断 edit、mask、outpaint、async 或其他媒体协议。`references.maxImages` 只约束供应商明确声明的参考图能力，不是固定模型或图片容量策略；async 边界只约束有界查询（`maxQueries` 合法范围为 `1..200`，`maxAgeSeconds` 最长 86400 秒）。图片目录使用已上架的平台模型和相应路由。当前 Key 的成功刷新只更新发现状态。启用图片前执行供应商迁移，启动只读检查路由与验证表约束；声明和目录发现均不证明真实生成可用。运行与未接受边界见[计算 HTTP](apis/compute.md#post-apiv1computeimages)。
+图片路由统一使用纯原厂协议驱动（`openai-images`、`volcengine-ark-images`、`vidu-images`、`kling-images`），所有操作、尺寸、输出张数、参考图与异步边界均由路由 `paramSpec`、`requestDefaults` 与 `outputSpec` 显式声明，不按名称或前缀自动推断，也不保留按型号写死的旧图片 profile 表。`openai-images` 与 `volcengine-ark-images` 可选声明 `paramSpec.resolutionSizeMap`（`{ [tier]: { [ratio]: "WxH" } }`，宽和高均为 `64..16384` 的正整数像素），将统一的「分辨率档位 × 画幅比例」映射为上游像素 `size`；声明该映射表时，`allowedSizes` 必须与档位键（及可选 `'auto'`）一致，`allowedAspectRatios` 必须与所有比例并集一致，且已声明的 `requestDefaults.defaultSize` 须属于 `allowedSizes`。新版图片模板与管理后台可视化矩阵从行列直接推导尺寸和比例。`vidu-images` 与 `kling-images` 采用直传模式。目录返回的图片 `metadata.image` 由生效路由 `paramSpec` 派生。`modes` 来自 `supportedOperations`。普通生图选模及个人和平台的普通图片默认均要求路由支持 `generate`。可灵纯扩图路由的 `modes` 为 `["outpaint"]`，通过 `image.outpaint` 场景受理。参考图能力可声明 `references.maxImages`（整数 `1..16`，支持单参考与多参考），`edit` 须声明合法 `editPath`（或驱动同端点承载）与正数参考图上限，PNG 遮罩须显式开启 `allowMaskPng:true`，`outpaint` 必须在 `supportedOperations` 中列出并同时开启 `allowOutpaintGeometry:true`（派生像素 `geometry` 边界）；异步能力必须显式声明 `async:{operations,maxQueries,maxAgeSeconds}` 与恰好包含一个 `{task_id}` 的 `queryPathTemplate`，且 operations 必须是支持操作的子集。不得从模型名称、旧 92 项或目录数量推断 edit、mask、outpaint、async 或其他媒体协议。`references.maxImages` 只约束供应商明确声明的参考图能力，不是固定模型或图片容量策略；async 边界只约束有界查询（`maxQueries` 合法范围为 `1..200`，`maxAgeSeconds` 最长 86400 秒）。OneLink 图片目录使用已上架的平台模型和相应路由。当前 Key 的成功刷新只更新发现状态。启用图片前执行供应商迁移，启动只读检查路由与验证表约束；声明和目录发现均不证明真实生成可用。运行与未接受边界见[计算 HTTP](apis/compute.md#post-apiv1computeimages)。
 
 工作台从模型目录取得比例、尺寸、默认尺寸、出图张数上限和参考图张数上限。协议适配详情继续由 `image.adaptation` 表达，像素映射保存在路由 `paramSpec`。对话工具的模型清单从生效路由独立派生其协议参数。详见[目录 HTTP 契约](apis/providers.md#get-apiv1providersonelinkmodels)。
 
@@ -148,7 +194,7 @@ pnpm providers:route <--stdin | routes.json>
 
 chat 路由可显式声明 `capabilityMetadata.inputModalities`；必须包含 `text`，仅接受互异的 `text`、`image`，缺省按纯文本处理。只有声明二者的路由可使用对话图片，并可声明四项正整数预算：`maxRequestImages` 默认 4、上限 16；`maxRequestImageBytes` 默认 10 MiB、上限 20 MiB，是每次请求全部图片的 Base64 硬上限；`requestImagePixelBudget` 默认 4,194,304、上限 16,777,216；`requestImageMaxBytes` 默认 5 MiB、上限 10 MiB，是单张预览的软目标。纯文本或未声明视觉的路由不能携带视觉预算。能力声明和预算不证明真实视觉调用成功。
 
-验证来自当前用户本人的成功运行观察。chat 采用成功正文调用，符合普通生图资格的 image 路由和符合运行资格的 video 路由采用成功物化的产物。纯扩图以原任务的结果和已登记资产确认。观察按本人配置、raw ID 和操作写入 `mio_provider_model_verifications`。chat、image 和 video 根据 `credentialVersion`、`adaptationVersion`、`operation`、`profile` 判定。快照 `catalogVersion` 可为 null，同 Key 的发现刷新保留这些实测。凭据轮换或平台路由声明版本变化使旧观察变为 `unverified`，旧运行晚完成仍可在原请求中观察。语音实测还要求当前成功发现版本，刷新后重新验证。chat 验证合并文本和视觉观察，视觉使用情况以相应请求证据为准。
+OneLink 目录验证来自当前用户本人的成功运行观察。chat 采用成功正文调用，符合普通生图资格的 image 路由和符合运行资格的 video 路由采用成功物化的产物。纯扩图以原任务的结果和已登记资产确认。OneLink 观察按本人配置、raw ID 和操作写入 `mio_provider_model_verifications`。chat、image 和 video 根据 `credentialVersion`、`adaptationVersion`、`operation`、`profile` 判定。快照 `catalogVersion` 可为 null，同 Key 的发现刷新保留这些实测。凭据轮换或平台路由声明版本变化使旧观察变为 `unverified`，旧运行晚完成仍可在原请求中观察。语音实测还要求当前成功发现版本，刷新后重新验证。chat 验证合并文本和视觉观察，视觉使用情况以相应请求证据为准。自定义图片的运行结果以原任务记录为准，聚合目录展示该模型的声明能力与 `unverified` 状态。
 
 ### 音频操作和音色登记
 

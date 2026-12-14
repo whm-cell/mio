@@ -65,6 +65,7 @@
       "packages/foundation/dist/hash.d.ts",
       "src/providers/config.ts",
       "src/providers/schema.ts",
+      "src/custom-providers/storage/schema.ts",
       "src/providers/store.ts",
       "src/providers/contracts.ts",
       "src/providers/state.ts",

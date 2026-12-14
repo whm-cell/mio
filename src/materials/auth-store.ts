@@ -15,7 +15,7 @@ const clearExpired = envelopeFields
 const needsSettlement = `((state NOT IN ('completed','expired') AND ${pastDeadline})
   OR (state IN ('creating','verifying') AND lease_until<=statement_timestamp()))`;
 const statusFields =
-  'id,state,expires_at,group_id,error_code,ciphertext IS NOT NULL AS has_ciphertext';
+  'id,state,expires_at,group_id,error_code,error_message,public_origin,ciphertext IS NOT NULL AS has_ciphertext';
 const sessionMatch = 'id=$1 AND ($2::text IS NULL OR owner_id=$2)';
 const creationFields = 'id,owner_id,input_hash,lease_id';
 type CreationClaim = Pick<MaterialAuthRow, 'id' | 'owner_id' | 'input_hash' | 'lease_id'>;
@@ -69,7 +69,7 @@ export class MaterialAuthStore {
             ORDER BY expires_at,id LIMIT 100 FOR UPDATE SKIP LOCKED)`
         : 'id=$1';
     await this.pool.query(
-      `UPDATE mio_material_auth_sessions SET state='expired',${clear},lease_id=NULL,lease_until=NULL,error_code='AUTH_EXPIRED',updated_at=now()
+      `UPDATE mio_material_auth_sessions SET state='expired',${clear},lease_id=NULL,lease_until=NULL,error_code='AUTH_EXPIRED',error_message=NULL,updated_at=now()
       WHERE ${match} AND state NOT IN ('completed','expired') AND ${pastDeadline}`,
       id === undefined ? [] : [id],
     );
@@ -103,7 +103,7 @@ export class MaterialAuthStore {
         `UPDATE mio_material_auth_sessions SET
           state=CASE WHEN ${pastDeadline} THEN 'expired' ELSE 'unknown' END,
           error_code=CASE WHEN ${pastDeadline} THEN 'AUTH_EXPIRED' ELSE 'UPSTREAM_RESULT_UNKNOWN' END,
-          ${clearExpired},lease_id=NULL,lease_until=NULL,updated_at=statement_timestamp()
+          error_message=NULL,${clearExpired},lease_id=NULL,lease_until=NULL,updated_at=statement_timestamp()
          WHERE ${sessionMatch} AND ${needsSettlement} RETURNING ${fields}`,
         values,
       );
@@ -157,12 +157,13 @@ export class MaterialAuthStore {
     request: string,
     inputHash: string,
     credential: AccountCredentialSnapshot,
+    publicOrigin: string,
   ): Promise<{ session: CreationClaim; fresh: boolean }> {
     return withMaterialTransaction(this.pool, async (client) => {
       const session = (
         await client.query<CreationClaim>(
-          `INSERT INTO mio_material_auth_sessions(id,owner_id,provider_type,provider_config_id,credential_version,request_id,input_hash,state,protocol_snapshot,return_target,lease_id,lease_until,expires_at)
-        VALUES($1,$2,'onelink',$3,$4,$5,$6,'creating','{"version":1}','materials',$7,clock_timestamp()+interval '60 seconds',now()+interval '20 minutes')
+          `INSERT INTO mio_material_auth_sessions(id,owner_id,provider_type,provider_config_id,credential_version,request_id,input_hash,state,protocol_snapshot,return_target,lease_id,lease_until,expires_at,public_origin)
+        VALUES($1,$2,'onelink',$3,$4,$5,$6,'creating','{"version":1}','materials',$7,clock_timestamp()+interval '60 seconds',now()+interval '20 minutes',$8)
         ON CONFLICT(owner_id,request_id) DO NOTHING RETURNING ${creationFields}`,
           [
             createId(),
@@ -172,6 +173,7 @@ export class MaterialAuthStore {
             request,
             inputHash,
             createId(),
+            publicOrigin,
           ],
         )
       ).rows[0];
@@ -193,7 +195,7 @@ export class MaterialAuthStore {
     requestId: string | null,
   ): Promise<void> {
     const result = await this.pool.query(
-      `UPDATE mio_material_auth_sessions SET state='pending',cipher_format=$4,master_key_id=$5,nonce=$6,ciphertext=$7,auth_tag=$8,token_digest=$9,upstream_create_request_id=$11,lease_id=NULL,lease_until=NULL,error_code=NULL,updated_at=now()
+      `UPDATE mio_material_auth_sessions SET state='pending',cipher_format=$4,master_key_id=$5,nonce=$6,ciphertext=$7,auth_tag=$8,token_digest=$9,upstream_create_request_id=$11,lease_id=NULL,lease_until=NULL,error_code=NULL,error_message=NULL,updated_at=now()
       WHERE owner_id=$1 AND id=$2 AND lease_id=$3 AND state='creating' AND lease_until>clock_timestamp() AND expires_at>clock_timestamp() AND input_hash=$10`,
       [
         row.owner_id,
@@ -215,11 +217,12 @@ export class MaterialAuthStore {
     row: CreationClaim,
     uncertain: boolean,
     code: string,
+    errorMessage: string | null,
     requestId: string | null,
     known?: { envelope: CredentialEnvelope; digest: string },
   ): Promise<void> {
     await this.pool.query(
-      `UPDATE mio_material_auth_sessions SET state=$4,error_code=$5,
+      `UPDATE mio_material_auth_sessions SET state=$4,error_code=$5,error_message=$14,
       cipher_format=COALESCE($6,cipher_format),master_key_id=COALESCE($7,master_key_id),nonce=COALESCE($8,nonce),ciphertext=COALESCE($9,ciphertext),auth_tag=COALESCE($10,auth_tag),token_digest=COALESCE($11,token_digest),upstream_create_request_id=COALESCE($13,upstream_create_request_id),lease_id=NULL,lease_until=NULL,updated_at=now()
       WHERE owner_id=$1 AND id=$2 AND input_hash=$12 AND expires_at>clock_timestamp() AND ((state='creating' AND lease_id=$3) OR (state='unknown' AND lease_id IS NULL AND ciphertext IS NULL AND $9::bytea IS NOT NULL))`,
       [
@@ -236,6 +239,7 @@ export class MaterialAuthStore {
         known?.digest ?? null,
         row.input_hash,
         requestId,
+        errorMessage,
       ],
     );
   }
@@ -252,14 +256,15 @@ export class MaterialAuthStore {
   async verificationFailed(
     row: MaterialAuthRow,
     code: string,
+    errorMessage: string | null,
     resultRequestId: string | null,
     groupRequestId: string | null,
   ): Promise<void> {
     await this.pool.query(
-      `UPDATE mio_material_auth_sessions SET state='unknown',error_code=$4,lease_id=NULL,lease_until=NULL,updated_at=now(),
+      `UPDATE mio_material_auth_sessions SET state='unknown',error_code=$4,error_message=$7,lease_id=NULL,lease_until=NULL,updated_at=now(),
         upstream_result_request_id=COALESCE($5,upstream_result_request_id),upstream_group_request_id=COALESCE($6,upstream_group_request_id)
       WHERE owner_id=$1 AND id=$2 AND state='verifying' AND lease_id=$3 AND expires_at>clock_timestamp()`,
-      [row.owner_id, row.id, row.lease_id, code, resultRequestId, groupRequestId],
+      [row.owner_id, row.id, row.lease_id, code, resultRequestId, groupRequestId, errorMessage],
     );
     await this.expire(row.id);
   }
@@ -285,7 +290,7 @@ export class MaterialAuthStore {
       );
       const result = (
         await client.query<MaterialAuthRow>(
-          `UPDATE mio_material_auth_sessions SET state='completed',group_id=$4,${clear},lease_id=NULL,lease_until=NULL,error_code=NULL,updated_at=now(),
+          `UPDATE mio_material_auth_sessions SET state='completed',group_id=$4,${clear},lease_id=NULL,lease_until=NULL,error_code=NULL,error_message=NULL,updated_at=now(),
             upstream_result_request_id=COALESCE($5,upstream_result_request_id),upstream_group_request_id=COALESCE($6,upstream_group_request_id)
         WHERE owner_id=$1 AND id=$2 AND state='verifying' AND lease_id=$3 AND lease_until>clock_timestamp() AND expires_at>clock_timestamp() RETURNING *`,
           [row.owner_id, row.id, row.lease_id, groupId, resultRequestId, groupRequestId],

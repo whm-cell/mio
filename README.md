@@ -19,7 +19,7 @@
 - [开发入口](AGENTS.md)
 - [团队任务协调](docs/coordination.md)
 
-素材库管理通过[素材 HTTP](docs/apis/materials.md)消费：配置 `MIO_MATERIALS_ENABLED=true`，先 assets 迁移，再 `pnpm migrate:dev materials --apply`，启动只读检查；已提供本地组/素材查询、AIGC 建组、同步远端改名、组内单页同步、状态复核与显式本地/远端删除。图片登记、真人认证及视频消费仍按[素材 PRD](docs/tasks/onelink-material-library/prd.md)分期，候选实现与真实业务接受分别报告。
+素材库管理通过[素材 HTTP](docs/apis/materials.md)消费：配置 `MIO_MATERIALS_ENABLED=true`，先 assets 迁移，再 `pnpm migrate:dev materials --apply`，启动只读检查；已提供本地组/素材查询、AIGC 建组、同步远端改名、组内单页同步、状态复核与显式本地/远端删除。本地真人认证可在管理端全局配置中启用，开发服务自带[认证专用代理](docs/local-environments.md)。图片登记、真人认证及视频消费仍按[素材 PRD](docs/tasks/onelink-material-library/prd.md)分期，候选实现与真实业务接受分别报告。
 
 漫剧与资产共用 `MIO_ASSETS_DATABASE_URL`，先运行 assets 迁移，再运行 `pnpm migrate:dev drama --apply`。启动只读检查已安装表。带媒体的本地验证还需要对应的 providers、materials、generations 和 compute 迁移以及 Worker。项目归档保留业务持有，媒体和剪映 ZIP 可按项目通过资产 resolve 重签。普通回归使用 `pnpm test tests/drama --maxWorkers=2`，采用隔离资源与供应商协议替身。剪映专业版 11.4.0 客户端导入留待前端联调人工验收。[漫剧接口](docs/apis/drama.md) · [本地环境](docs/local-environments.md)
 

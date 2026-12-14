@@ -14,8 +14,9 @@ export class MaterialUpstreamError extends MaterialError {
     code: string,
     uncertain = false,
     request?: { action: string; id: string },
+    publicMessage?: string,
   ) {
-    super(status, code);
+    super(status, code, publicMessage ?? code, publicMessage ? { publicMessage } : undefined);
     this.uncertain = uncertain;
     this.request = request;
   }
@@ -27,6 +28,23 @@ export function isOnelinkMaterialAssetId(value: unknown): value is string {
 }
 const record = (value: unknown): value is Record<string, unknown> =>
   Boolean(value && typeof value === 'object' && !Array.isArray(value));
+function sanitizePublicMessage(raw: unknown, secrets: readonly string[]): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const text = raw.replace(/[\x00-\x08\x0e-\x1f\x7f-\x9f]/g, '').replace(/\s+/g, ' ');
+  if (
+    secrets.some((secret) => secret && (raw.includes(secret) || text.includes(secret))) ||
+    /bearer\s+|<!doctype|<html\b/i.test(text) ||
+    /(?:asset|group)-\d{14}-[a-z0-9]{5}/i.test(text) ||
+    /[?&](?:[\w-]+-)?(?:sign(?:ature)?|token)=/i.test(text)
+  )
+    return undefined;
+  const message = text.trim();
+  if (!message) return undefined;
+  const limit = 300;
+  // At most two UTF-16 units per code point, plus one to detect truncation.
+  const characters = Array.from(message.slice(0, limit * 2 + 1));
+  return characters.length > limit ? characters.slice(0, limit).join('') + '…' : message;
+}
 function invalid(): never {
   throw new MaterialUpstreamError(
     HTTP_STATUS.SERVICE_UNAVAILABLE,
@@ -81,6 +99,7 @@ function materialCall(transport: ModelTransport) {
     input: Record<string, unknown>,
     cancellation: AbortSignal,
     timeout = 20_000,
+    secrets: readonly string[] = [],
   ) => {
     const signal = AbortSignal.any([cancellation, AbortSignal.timeout(timeout)]);
     try {
@@ -119,32 +138,49 @@ function materialCall(transport: ModelTransport) {
       signal.throwIfAborted();
       const raw = Buffer.concat(parts).toString('utf8');
       if (raw.includes(key)) return invalid();
-      const body: unknown = JSON.parse(raw);
-      if (JSON.stringify(body).includes(key)) return invalid();
-      if (!record(body) || !record(body.ResponseMetadata)) return invalid();
-      const metadata = body.ResponseMetadata;
-      if (
-        metadata.Action !== action ||
-        metadata.Version !== '2024-01-01' ||
-        metadata.Service !== 'ark'
-      )
+      let body: unknown;
+      try {
+        body = JSON.parse(raw);
+      } catch {
         return invalid();
-      const requestId =
-        typeof metadata.RequestId === 'string' &&
-        metadata.RequestId.length <= 256 &&
-        !/[\x00-\x1f\x7f]/.test(metadata.RequestId)
-          ? metadata.RequestId
-          : null;
+      }
+      if (!record(body) || JSON.stringify(body).includes(key)) return invalid();
+      const allSecrets = [key, ...secrets];
+      const gateway = !('ResponseMetadata' in body);
       const groupDelete = action === 'DeleteAssetGroup';
-      const resourceLookup = action === 'GetAssetGroup' || action === 'GetAsset';
-      if ((groupDelete || resourceLookup) && response.ok && 'Error' in metadata) return invalid();
-      if (!response.ok || metadata.Error) {
+      let request: MaterialUpstreamError['request'];
+      let publicMessage: string | undefined;
+      let exactAbsence = false;
+      if (gateway) {
+        if (response.status < 400 || !record(body.error)) return invalid();
+        publicMessage = sanitizePublicMessage(body.error.message, allSecrets);
+      } else {
+        const metadata = body.ResponseMetadata;
+        if (
+          !record(metadata) ||
+          metadata.Action !== action ||
+          metadata.Version !== '2024-01-01' ||
+          metadata.Service !== 'ark'
+        )
+          return invalid();
+        const requestId =
+          typeof metadata.RequestId === 'string' &&
+          metadata.RequestId.length <= 256 &&
+          !/[\x00-\x1f\x7f]/.test(metadata.RequestId)
+            ? metadata.RequestId
+            : null;
+        const resourceLookup = action === 'GetAssetGroup' || action === 'GetAsset';
+        if ((groupDelete || resourceLookup) && response.ok && 'Error' in metadata) return invalid();
+        if (response.ok && !metadata.Error) {
+          if (!record(body.Result)) return invalid();
+          return { result: body.Result, requestId };
+        }
         const error = record(metadata.Error) ? metadata.Error : undefined;
         const code =
           typeof error?.Code === 'string' && /^[A-Za-z0-9._-]{1,100}$/.test(error.Code)
             ? error.Code
             : undefined;
-        const exactAbsence = response.status === 404 && code === 'ResourceNotFound';
+        exactAbsence = response.status === 404 && code === 'ResourceNotFound';
         if (
           (groupDelete || (resourceLookup && exactAbsence)) &&
           'Result' in body &&
@@ -152,41 +188,44 @@ function materialCall(transport: ModelTransport) {
         )
           return invalid();
         if (groupDelete && !code) return invalid();
-        const request = requestId && code ? { action, id: requestId } : undefined;
-        if (response.status === 403)
-          throw new MaterialUpstreamError(
-            HTTP_STATUS.FORBIDDEN,
-            'PROVIDER_RESOURCE_FORBIDDEN',
-            false,
-            request,
-          );
-        if (exactAbsence)
-          throw new MaterialUpstreamError(
-            HTTP_STATUS.NOT_FOUND,
-            'UPSTREAM_RESOURCE_NOT_FOUND',
-            false,
-            request,
-          );
-        if (groupDelete && response.status === 408)
-          throw new MaterialUpstreamError(
-            HTTP_STATUS.SERVICE_UNAVAILABLE,
-            'UPSTREAM_RESULT_UNKNOWN',
-            true,
-            request,
-          );
+        request = requestId && code ? { action, id: requestId } : undefined;
+        publicMessage = sanitizePublicMessage(error?.Message, allSecrets);
+      }
+      if (response.status === 403)
+        throw new MaterialUpstreamError(
+          HTTP_STATUS.FORBIDDEN,
+          'PROVIDER_RESOURCE_FORBIDDEN',
+          false,
+          request,
+          publicMessage,
+        );
+      if (exactAbsence)
+        throw new MaterialUpstreamError(
+          HTTP_STATUS.NOT_FOUND,
+          'UPSTREAM_RESOURCE_NOT_FOUND',
+          false,
+          request,
+          publicMessage,
+        );
+      if ((gateway || groupDelete) && response.status === 408)
         throw new MaterialUpstreamError(
           HTTP_STATUS.SERVICE_UNAVAILABLE,
-          response.status === 429
-            ? 'UPSTREAM_RATE_LIMITED'
-            : response.status === 401
-              ? 'PROVIDER_UNAVAILABLE'
-              : 'UPSTREAM_REJECTED',
-          response.status >= 500,
+          'UPSTREAM_RESULT_UNKNOWN',
+          true,
           request,
+          publicMessage,
         );
-      }
-      if (!record(body.Result)) return invalid();
-      return { result: body.Result, requestId };
+      throw new MaterialUpstreamError(
+        HTTP_STATUS.SERVICE_UNAVAILABLE,
+        response.status === 429
+          ? 'UPSTREAM_RATE_LIMITED'
+          : response.status === 401
+            ? 'PROVIDER_UNAVAILABLE'
+            : 'UPSTREAM_REJECTED',
+        response.status >= 500,
+        request,
+        publicMessage,
+      );
     } catch (error) {
       if (error instanceof MaterialUpstreamError) throw error;
       throw new MaterialUpstreamError(
@@ -321,7 +360,14 @@ export function createMaterialAuthUpstream(
       return { launchUrl: H5Link, token: BytedToken, requestId: value.requestId };
     },
     async result(key, token, signal) {
-      const value = await call('GetVisualValidateResult', key, { BytedToken: token }, signal);
+      const value = await call(
+        'GetVisualValidateResult',
+        key,
+        { BytedToken: token },
+        signal,
+        undefined,
+        [token],
+      );
       if (typeof value.result.GroupId !== 'string' || !groupId.test(value.result.GroupId))
         return invalid();
       return { groupId: value.result.GroupId, requestId: value.requestId };

@@ -88,7 +88,7 @@ export async function freezeDramaChat(
         throw new DramaError(HTTP_STATUS.CONFLICT, error.code);
       throw error;
     });
-  const credential = await providers.snapshotAccount(actor.userId);
+  const credential = await providers.snapshotAccount(actor.userId, runtime.providerConfigId);
   if (
     credential.providerConfigId !== runtime.providerConfigId ||
     credential.credentialVersion !== runtime.credentialVersion

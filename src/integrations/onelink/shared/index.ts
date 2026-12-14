@@ -1,14 +1,10 @@
-import { isValidImageRoutePath } from '../../../generations/image/contracts.ts';
 import type {
   ImageAssetRef,
-  ImageDriver,
   ImageInput,
+  ImageRouteConfig,
 } from '../../../generations/image/contracts.ts';
 import type { ImageQueryDiagnostics } from '../../../generations/image/execution.ts';
-import type { withPublicHttps } from '../public-https.ts';
-
-const ONELINK_ORIGIN = 'https://api.onelinkai.cloud';
-export const ASYNC_TASK_ID = /^[A-Za-z0-9._:-]{1,256}$/;
+import type { withPublicHttps } from '../../outbound/http.ts';
 
 export interface ImageObservation {
   requestId?: string;
@@ -127,7 +123,7 @@ export type ReadImage = (ref: ImageAssetRef, signal: AbortSignal) => Promise<Uin
 
 const ASYNC_JSON_BODY_LIMIT = 1024 * 1024;
 const MODEL_ERROR_BODY_LIMIT = 16 * 1024;
-const SYNC_JSON_BODY_LIMIT = 128 * 1024 * 1024;
+export const SYNC_JSON_BODY_LIMIT = 128 * 1024 * 1024;
 
 const ASYNC_OBSERVATION_PATHS = [
   'task_id',
@@ -151,29 +147,6 @@ const ASYNC_ERROR_CATEGORIES = [
   'transport',
   'aborted',
 ] as const satisfies readonly AsyncImageErrorCategory[];
-
-export function joinOneLinkPath(path: string, driver: ImageDriver): string | null {
-  if (!isValidImageRoutePath(path, driver, false)) return null;
-  return `${ONELINK_ORIGIN}${path}`;
-}
-
-export function substituteTaskId(
-  template: string | null | undefined,
-  taskId: string,
-  driver: ImageDriver,
-): string | null {
-  if (!template || !ASYNC_TASK_ID.test(taskId) || !isValidImageRoutePath(template, driver, true))
-    return null;
-  const resolved = template.replace('{task_id}', encodeURIComponent(taskId));
-  if (
-    resolved.includes('..') ||
-    resolved.includes('//') ||
-    resolved.includes('{') ||
-    resolved.includes('}')
-  )
-    return null;
-  return `${ONELINK_ORIGIN}${resolved}`;
-}
 
 export function jsonObject(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -204,6 +177,20 @@ export function matchesImageSignature(
     Buffer.from(bytes.subarray(0, 4)).toString('ascii') === 'RIFF' &&
     Buffer.from(bytes.subarray(8, 12)).toString('ascii') === 'WEBP'
   );
+}
+
+export function base64ImageResult(
+  base64: string,
+  input: ImageInput,
+  route: ImageRouteConfig,
+): ImageResult {
+  // An explicit format stays authoritative for the container check during materialization.
+  if (input.output_format || route.outputSpec.fixedOutputFormat) return { base64 };
+  const prefix = Buffer.from(base64.slice(0, 16), 'base64');
+  const format = (['png', 'jpeg', 'webp'] as const).find((candidate) =>
+    matchesImageSignature(prefix, `image/${candidate}`),
+  );
+  return format ? { base64, format } : { base64 };
 }
 
 // Validate without a repeated-group regexp: large image bodies can overflow its stack.

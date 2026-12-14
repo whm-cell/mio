@@ -845,7 +845,10 @@ describe('durable video execution', () => {
       },
     });
     expect(f.provider.snapshotVideo).toHaveBeenCalledTimes(1);
-    expect(f.provider.resolveImageTaskCredential.mock.calls).toEqual([[ownerId], [ownerId]]);
+    expect(f.provider.resolveImageTaskCredential.mock.calls).toEqual([
+      [ownerId, current.admitted.providerConfigId, 'onelink'],
+      [ownerId, current.admitted.providerConfigId, 'onelink'],
+    ]);
     expect(transport.mock.calls.map(([, options]) => options?.method)).toEqual([
       'POST',
       'GET',
@@ -1740,7 +1743,8 @@ describe('durable video query outcomes', () => {
         .mockResolvedValueOnce('old-owner-key')
         .mockResolvedValue('rotated-owner-key');
       const run = f.runner({ protocol: createVideoProtocol, transport });
-      await run(await f.next());
+      const initial = await f.next();
+      await run(initial);
       const submitted = await f.durableState();
       const polling = await f.databaseNow();
       await run(await f.next());
@@ -1782,9 +1786,9 @@ describe('durable video query outcomes', () => {
         upstream_task_id: 'safe-task',
       });
       expect(f.provider.resolveImageTaskCredential.mock.calls).toEqual([
-        [f.actor.userId],
-        [f.actor.userId],
-        [f.actor.userId],
+        [f.actor.userId, initial.admitted.providerConfigId, 'onelink'],
+        [f.actor.userId, initial.admitted.providerConfigId, 'onelink'],
+        [f.actor.userId, initial.admitted.providerConfigId, 'onelink'],
       ]);
       expect(f.provider.openImageSnapshot).toHaveBeenCalledTimes(1);
       expect(

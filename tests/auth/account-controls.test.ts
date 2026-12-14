@@ -18,6 +18,7 @@ import { createAuthHandler } from '../../src/auth/http.ts';
 import { createAuthentication } from '../../src/auth/service.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
+import { customProviderSchemaSQL } from '../../src/custom-providers/storage/schema.ts';
 import * as Mio from '../../src/plugin.ts';
 import { authDatabase } from '../support/auth-database.ts';
 
@@ -1088,6 +1089,7 @@ it('hot-reloads admin global settings in full Mio plugin, hydrates on restart, a
   let ctx: Context | undefined;
   try {
     await pluginPool.query(providerSchemaSQL);
+    await pluginPool.query(customProviderSchemaSQL);
     await pluginPool.query(adminSchemaSQL);
 
     ctx = new Context();

@@ -1,5 +1,9 @@
 import { epochMs } from '@mio/foundation/time';
-import type { AccountCredentialSnapshot, VideoRouteConfig } from '../../providers/contracts.ts';
+import type {
+  AccountCredentialSnapshot,
+  CustomProviderEndpoint,
+  VideoRouteConfig,
+} from '../../providers/contracts.ts';
 import type { CertifiedVideoMaterial, VideoBusinessHistory } from './business.ts';
 import type {
   VideoAssetReference,
@@ -77,7 +81,10 @@ export interface VideoExecution {
   owner_id: string;
   error_code: string | null;
   command: VideoJobCommand;
-  admitted: Record<string, unknown>;
+  admitted: Record<string, unknown> & {
+    providerConfigId?: string;
+    endpoint?: CustomProviderEndpoint;
+  };
   route_snapshot: { route: VideoRouteConfig; modelId: string };
   phase: VideoJobView['stage'];
   claim_id: string;
@@ -157,4 +164,5 @@ export type VideoProtocolFactory = (
   route: VideoRouteConfig,
   modelId: string,
   transport?: typeof fetch,
+  endpoint?: CustomProviderEndpoint,
 ) => VideoProtocol;

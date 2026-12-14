@@ -1,5 +1,8 @@
 import { expect, it, vi } from 'vitest';
-import { createMaterialUpstream } from '../../src/integrations/onelink/materials.ts';
+import {
+  createMaterialAuthUpstream,
+  createMaterialUpstream,
+} from '../../src/integrations/onelink/materials.ts';
 import { envelope } from './fixture.ts';
 const key = 'synthetic-protocol-private-key';
 const group = 'group-20261120000000-abcde';
@@ -47,6 +50,146 @@ it.each([
     code: expected,
   });
 });
+
+it.each([
+  [400, 503, 'UPSTREAM_REJECTED', false],
+  [401, 503, 'PROVIDER_UNAVAILABLE', false],
+  [403, 403, 'PROVIDER_RESOURCE_FORBIDDEN', false],
+  [404, 503, 'UPSTREAM_REJECTED', false],
+  [408, 503, 'UPSTREAM_RESULT_UNKNOWN', true],
+  [422, 503, 'UPSTREAM_REJECTED', false],
+  [429, 503, 'UPSTREAM_RATE_LIMITED', false],
+  [500, 503, 'UPSTREAM_REJECTED', true],
+] as const)(
+  'classifies gateway HTTP %i without accepting proof of absence',
+  async (http, status, code, uncertain) => {
+    const message = '请前往请求接口所使用的 API Key 编辑页面，设置只用供应商';
+    const upstream = createMaterialUpstream(async () =>
+      Response.json({ error: { message, type: 'ResourceNotFound' } }, { status: http }),
+    );
+    await expect(upstream.getMaterial(key, asset, group, signal())).rejects.toMatchObject({
+      status,
+      code,
+      uncertain,
+      message,
+      publicMessage: message,
+      request: undefined,
+    });
+  },
+);
+
+it('uses only the matching Ark error and keeps its audit and exact absence classification', async () => {
+  const upstream = createMaterialUpstream(async () =>
+    Response.json(
+      {
+        ResponseMetadata: {
+          Action: 'GetAsset',
+          Version: '2024-01-01',
+          Service: 'ark',
+          RequestId: 'ark-request',
+          Error: { Code: 'ResourceNotFound', Message: '  素材\u0000不存在\r\n\t 请核对  ' },
+        },
+        error: { message: 'wrong envelope' },
+      },
+      { status: 404 },
+    ),
+  );
+  await expect(upstream.getMaterial(key, asset, group, signal())).rejects.toMatchObject({
+    status: 404,
+    code: 'UPSTREAM_RESOURCE_NOT_FOUND',
+    uncertain: false,
+    request: { action: 'GetAsset', id: 'ark-request' },
+    publicMessage: '素材不存在 请核对',
+  });
+});
+
+it('preserves the Ark request id suffix in a public error on a matching HTTP 200 envelope', async () => {
+  const message =
+    '认证请求未通过。参见 https://docs.example/ark?lang=zh Request id: ark-request-123';
+  const upstream = createMaterialAuthUpstream(async () =>
+    Response.json({
+      ResponseMetadata: {
+        Action: 'CreateVisualValidateSession',
+        Version: '2024-01-01',
+        Service: 'ark',
+        RequestId: 'ark-request-123',
+        Error: { Code: 'InvalidParameter', Message: message },
+      },
+    }),
+  );
+  await expect(
+    upstream.create(key, 'https://materials.example/complete', signal()),
+  ).rejects.toMatchObject({
+    code: 'UPSTREAM_REJECTED',
+    publicMessage: message,
+    request: { action: 'CreateVisualValidateSession', id: 'ark-request-123' },
+  });
+});
+
+it.each([
+  [200, JSON.stringify({ error: { message: 'not a rejection' } })],
+  [400, JSON.stringify({ ResponseMetadata: null, error: { message: 'not a gateway' } })],
+  [
+    400,
+    JSON.stringify({
+      ResponseMetadata: { Action: 'GetAsset' },
+      error: { message: 'bad metadata' },
+    }),
+  ],
+  [400, JSON.stringify({ error: ['not an object'] })],
+  [400, JSON.stringify({ error: { message: key } })],
+  [
+    400,
+    JSON.stringify({ error: { message: 'unsafe' }, extra: key }).replace(
+      'synthetic',
+      '\\u0073ynthetic',
+    ),
+  ],
+  [502, '<html>bad response</html>'],
+] as const)('rejects untrusted response #%# with HTTP %i', async (status, raw) => {
+  const upstream = createMaterialUpstream(async () => new Response(raw, { status }));
+  await expect(upstream.getGroup(key, group, signal())).rejects.toMatchObject({
+    code: 'UPSTREAM_RESPONSE_INVALID',
+    uncertain: true,
+    message: 'UPSTREAM_RESPONSE_INVALID',
+  });
+});
+
+const token = 'synthetic-private-byted-token';
+it.each([
+  null,
+  42,
+  { Message: 'wrong field' },
+  '\u0000 \t\r\n',
+  'forbidden ' + token,
+  'bEaReR\tprivate',
+  '<!DOCTYPE html>',
+  '<HTML lang="zh">',
+  'invalid ' + group,
+  'https://private.invalid/raw?signature=secret',
+  'https://private.invalid/raw?q-sign-algorithm=sha1&q-signature=secret',
+  'https://private.invalid/raw?x-cos-security-token=secret',
+])('omits unsafe gateway text #%# without losing the HTTP rejection', async (message) => {
+  const upstream = createMaterialAuthUpstream(async () =>
+    Response.json({ error: { message } }, { status: 400 }),
+  );
+  await expect(upstream.result(key, token, signal())).rejects.toMatchObject({
+    code: 'UPSTREAM_REJECTED',
+    uncertain: false,
+    message: 'UPSTREAM_REJECTED',
+    publicMessage: undefined,
+  });
+});
+
+it.each([300, 301])('bounds a %i-code-point reason without splitting a pair', async (size) => {
+  const upstream = createMaterialAuthUpstream(async () =>
+    Response.json({ error: { message: '😀'.repeat(size) } }, { status: 400 }),
+  );
+  await expect(upstream.result(key, token, signal())).rejects.toMatchObject({
+    publicMessage: '😀'.repeat(300) + (size > 300 ? '…' : ''),
+  });
+});
+
 it.each([
   'wrong-group',
   'audio-type',
@@ -161,8 +304,6 @@ it('encodes fixed image registration and returns only the validated remote ident
 it.each(['h5-host', 'h5-path', 'callback-target', 'missing-token', 'result-shape', 'group-type'])(
   'keeps auth protocol failclosed on %s',
   async (kind) => {
-    const { createMaterialAuthUpstream } =
-      await import('../../src/integrations/onelink/materials.ts');
     const callback =
       'https://materials.example.test/api/v1/materials/auth-sessions/11111111-1111-4111-8111-111111111111/complete';
     const transport = async (input: Parameters<typeof fetch>[0]) => {

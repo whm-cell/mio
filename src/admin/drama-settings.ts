@@ -2,7 +2,12 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
 import { AdminError } from './contracts.ts';
-import type { DramaSettings, DramaSettingsUpdate } from './contracts.ts';
+import type {
+  AdminSettingsQuery,
+  AdminSettingsRow,
+  DramaSettings,
+  DramaSettingsUpdate,
+} from './contracts.ts';
 
 const DRAMA_SUBJECT_IMAGE_CONCURRENCY_MIN = 1;
 const DRAMA_SUBJECT_IMAGE_CONCURRENCY_MAX = 16;
@@ -23,17 +28,6 @@ export const defaultDramaSettings: DramaSettings = Object.freeze({
   updatedAt: null,
 });
 
-interface DramaSettingsQuery {
-  query<Row extends object>(sql: string, values?: unknown[]): Promise<{ rows: Row[] }>;
-}
-
-interface DramaSettingsRow {
-  revision: number;
-  value: Record<string, unknown>;
-  updated_by: string | null;
-  updated_at: Date;
-}
-
 function isSubjectImageConcurrency(value: unknown): value is number {
   return (
     typeof value === 'number' &&
@@ -43,7 +37,7 @@ function isSubjectImageConcurrency(value: unknown): value is number {
   );
 }
 
-function settings(row?: DramaSettingsRow): DramaSettings {
+function settings(row?: AdminSettingsRow): DramaSettings {
   if (!row) return defaultDramaSettings;
   const concurrency = row.value?.subjectImageConcurrency;
   if (!isSubjectImageConcurrency(concurrency) || Object.keys(row.value).length !== 1)
@@ -69,15 +63,15 @@ export function validateDramaSettingsUpdate(input: Record<string, unknown>): Dra
   return { expectedRevision, subjectImageConcurrency };
 }
 
-export async function readDramaSettings(pool: DramaSettingsQuery): Promise<DramaSettings> {
-  const { rows } = await pool.query<DramaSettingsRow>(
+export async function readDramaSettings(pool: AdminSettingsQuery): Promise<DramaSettings> {
+  const { rows } = await pool.query<AdminSettingsRow>(
     "SELECT revision,value,updated_by,updated_at FROM mio_admin_global_settings WHERE setting_key='drama'",
   );
   return settings(rows[0]);
 }
 
 export async function saveDramaSettings(
-  client: DramaSettingsQuery,
+  client: AdminSettingsQuery,
   actor: { id: string; username: string },
   { expectedRevision, subjectImageConcurrency }: DramaSettingsUpdate,
 ): Promise<DramaSettings> {
@@ -85,7 +79,7 @@ export async function saveDramaSettings(
     expectedRevision === 0
       ? undefined
       : (
-          await client.query<DramaSettingsRow>(
+          await client.query<AdminSettingsRow>(
             "SELECT revision,value,updated_by,updated_at FROM mio_admin_global_settings WHERE setting_key='drama' FOR UPDATE",
           )
         ).rows[0],
@@ -96,13 +90,13 @@ export async function saveDramaSettings(
   const value = JSON.stringify({ subjectImageConcurrency });
   const { rows } =
     expectedRevision === 0
-      ? await client.query<DramaSettingsRow>(
+      ? await client.query<AdminSettingsRow>(
           `INSERT INTO mio_admin_global_settings(setting_key,value,revision,updated_by,updated_at)
            VALUES('drama',$1::jsonb,1,$2,statement_timestamp()) ON CONFLICT(setting_key) DO NOTHING
            RETURNING revision,value,updated_by,updated_at`,
           [value, actor.username],
         )
-      : await client.query<DramaSettingsRow>(
+      : await client.query<AdminSettingsRow>(
           `UPDATE mio_admin_global_settings
            SET value=$1::jsonb,revision=revision+1,updated_by=$2,updated_at=statement_timestamp()
            WHERE setting_key='drama' AND revision=$3 RETURNING revision,value,updated_by,updated_at`,

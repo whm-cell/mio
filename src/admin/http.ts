@@ -40,6 +40,7 @@ const ERROR_MESSAGES: Record<string, string> = {
     'Remove or replace this model in Dynamic Model Configuration before this mutation',
   TEMPLATE_KEY_TAKEN: 'Template key already exists',
   TEMPLATE_NOT_FOUND: 'Target route template was not found',
+  MATERIAL_AUTH_UNAVAILABLE: 'Material authentication requires the materials service',
   SETTINGS_CONFLICT: 'Global settings were modified concurrently; reload and retry',
   ONELINK_SSO_NOT_CONFIGURED: 'OneLink SSO environment configuration is incomplete',
   ONELINK_REGISTER_IN_PROGRESS: 'A OneLink SSO client registration is already in progress',
@@ -166,6 +167,8 @@ const KNOWN_ROUTES: Record<string, readonly string[]> = {
   '/settings/storage': ['GET', 'PATCH'],
   '/settings/site-display': ['GET', 'PATCH'],
   '/settings/drama': ['GET', 'PATCH'],
+  '/settings/material-auth': ['GET', 'PATCH'],
+  '/settings/custom-providers': ['GET', 'PATCH'],
 };
 
 interface RouteContext {
@@ -454,6 +457,22 @@ const ROUTE_HANDLERS: Record<string, (ctx: RouteContext) => Promise<void>> = {
     sendJson(response, HTTP_STATUS.OK, await service.updateStorageSettings(principal, body));
   },
 
+  'GET /settings/material-auth': async ({ response, url, service, requireAdmin }) => {
+    assertAllowedQuery(url, []);
+    await requireAdmin();
+    sendJson(response, HTTP_STATUS.OK, await service.getMaterialAuthSettings());
+  },
+
+  'PATCH /settings/material-auth': async ({ response, url, service, readAuthJson }) => {
+    assertAllowedQuery(url, []);
+    const { principal, body } = await readAuthJson([
+      'expectedRevision',
+      'enabled',
+      'publicBaseUrl',
+    ]);
+    sendJson(response, HTTP_STATUS.OK, await service.updateMaterialAuthSettings(principal, body));
+  },
+
   'GET /settings/drama': async ({ response, url, service, requireAdmin }) => {
     assertAllowedQuery(url, []);
     await requireAdmin();
@@ -475,6 +494,22 @@ const ROUTE_HANDLERS: Record<string, (ctx: RouteContext) => Promise<void>> = {
     assertAllowedQuery(url, []);
     const { principal, body } = await readAuthJson(['expectedRevision', 'banner', 'communityQr']);
     sendJson(response, HTTP_STATUS.OK, await service.updateSiteDisplaySettings(principal, body));
+  },
+
+  'GET /settings/custom-providers': async ({ response, url, service, requireAdmin }) => {
+    assertAllowedQuery(url, []);
+    await requireAdmin();
+    sendJson(response, HTTP_STATUS.OK, await service.getCustomProviderPolicy());
+  },
+
+  'PATCH /settings/custom-providers': async ({ response, url, service, readAuthJson }) => {
+    assertAllowedQuery(url, []);
+    const { principal, body } = await readAuthJson([
+      'expectedRevision',
+      'enabled',
+      'allowLoopback',
+    ]);
+    sendJson(response, HTTP_STATUS.OK, await service.updateCustomProviderPolicy(principal, body));
   },
 
   'GET /settings/global': async ({ response, url, service, requireAdmin }) => {

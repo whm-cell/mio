@@ -1,5 +1,6 @@
 import { parseMediaRequest } from '@mio/compute-contracts';
 import type { MediaRequest } from '@mio/compute-contracts';
+import { isValidModelRef } from '../providers/model-ref.ts';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { invalidBody } from './contracts.ts';
 import { isNodeId, isStorableText } from './document.ts';
@@ -26,7 +27,7 @@ export function parseMediaExecution(
   if (operation === 'video.generate') {
     if (
       typeof modelRef !== 'string' ||
-      !/^onelink:model:[a-z0-9-]{1,256}$/.test(modelRef) ||
+      !isValidModelRef(modelRef) ||
       typeof expectedCapabilitiesVersion !== 'string' ||
       !expectedCapabilitiesVersion ||
       (parameters.prompt !== undefined && !isStorableText(parameters.prompt))
@@ -38,7 +39,7 @@ export function parseMediaExecution(
     const { voiceRef, text, parameters: options } = parameters;
     if (
       typeof modelRef !== 'string' ||
-      !/^onelink:model:[a-z0-9-]{1,256}$/.test(modelRef) ||
+      !isValidModelRef(modelRef) ||
       expectedCapabilitiesVersion !== undefined ||
       Object.keys(parameters).some((key) => !['voiceRef', 'text', 'parameters'].includes(key)) ||
       typeof voiceRef !== 'string' ||

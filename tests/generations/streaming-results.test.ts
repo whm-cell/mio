@@ -6,7 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { GenerationFiles } from '../../src/generations/image/files.ts';
 import { downloadResultImage } from '../../src/integrations/onelink/shared/index.ts';
 import type { ImageResult } from '../../src/integrations/onelink/shared/index.ts';
-import type { withPublicHttps } from '../../src/integrations/onelink/public-https.ts';
+import type { withPublicHttps } from '../../src/integrations/outbound/http.ts';
 
 const roots: string[] = [];
 afterEach(async () =>

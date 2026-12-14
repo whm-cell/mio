@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { downloadResultImage } from '../../src/integrations/onelink/shared/index.ts';
 import type { ImageResult, ImageResultMode } from '../../src/integrations/onelink/shared/index.ts';
-import type { withPublicHttps } from '../../src/integrations/onelink/public-https.ts';
+import type { withPublicHttps } from '../../src/integrations/outbound/http.ts';
 import { GenerationFiles } from '../../src/generations/image/files.ts';
 
 // Explicit synthetic transport/receipt probe; full pixel validation has separate regression coverage.

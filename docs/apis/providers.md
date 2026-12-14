@@ -1,10 +1,10 @@
-# 用户万联 HTTP 契约
+# 用户服务商 HTTP 契约
 
-[API 导航](index.md)；持久化、迁移、部署适配和验证语义见[用户万联配置](../providers.md)，出站见[万联集成](../integrations/onelink.md)。仅在完整配置供应商域与认证后注册。
+仅在完整配置供应商域与认证后注册。[API 导航](index.md) · [服务商配置、迁移与验证](../providers.md) · [万联出站集成](../integrations/onelink.md)
 
 ## 本域共同约定
 
-身份来自登录 Cookie 的 Authentication.identity，服务 Bearer 不能替代用户。正文不得自授 owner、配置 ID、URL、header 或权限。写入要求精确允许 Origin 和 application/json；GET 提供 Origin 时也须匹配。OPTIONS 无需登录，需允许 Origin。JSON 最多 8192 字节、10 秒，拒绝额外字段/非法类型；读取正文前完成单次登录鉴权。
+身份来自登录 Cookie 的 Authentication.identity，服务 Bearer 不能替代用户。身份与资源归属取自认证会话。OneLink 使用固定服务地址。自定义卡接受公网 HTTP/HTTPS Base URL 与认证方式，管理员可另外开放 Mio 插件进程所在环境的回环地址。写入要求精确允许 Origin，JSON 写入使用 application/json。GET 提供 Origin 时也须匹配。OPTIONS 无需登录，需允许 Origin。JSON 最多 8192 字节、10 秒，拒绝额外字段/非法类型；读取正文前完成单次登录鉴权。
 
 错误为 `{error:{code,message,requestId}}`，所有响应 no-store，带 X-Content-Type-Options 与 X-Request-Id，不透传源错误或凭据。通用状态：400 BODY_INVALID/QUERY_INVALID，401 UNAUTHORIZED，403 ORIGIN_DENIED/ORIGIN_REQUIRED，404 NOT_FOUND/PROVIDER_NOT_CONFIGURED，405 METHOD_NOT_ALLOWED，408 BODY_TIMEOUT，413 BODY_TOO_LARGE，415 JSON_REQUIRED，409 PROVIDER_REVISION_CONFLICT，503 PROVIDER_UNAVAILABLE。
 
@@ -16,6 +16,178 @@ ProviderView 保留 `id/type/enabled/hasKey/masked/credentialVersion/revision/de
 - `discovery=null|{credentialVersion,refreshSeq,checkedAt,status,scope:'models-only',ids,error}`：最近完成的本凭据尝试；失败 ids=[]，不能代替 catalog 判断成功快照，升级承接的旧成功通过 catalog 展示。
 
 revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增（平台模型路由更新独立递增路由 `declarationVersion`）；客户端修改先读取最新值。
+
+## GET /api/v1/providers
+
+身份：当前登录用户。
+
+输入：无查询参数。
+
+成功：200 `{customProvidersEnabled,customProvidersAllowLoopback,onelink,customProviders}`。总开关与回环开关均启用时，`customProvidersAllowLoopback` 为 `true`。`onelink` 为本人 OneLink 配置或 null。各张卡片包含启用状态、`sortOrder`、`modelCount`、水印、凭据状态和 `revision`。OneLink 固定排在首位，模型数按其现有配置目录统计。自定义卡另含名称、Base URL、协议与认证方式。关闭总开关或回环开关后，仍可查看已保存的卡片。
+
+错误：见本域共同约定。
+
+副作用：只读。
+
+## GET /api/v1/providers/models
+
+身份：当前登录用户。
+
+输入：可选单个 `category=chat|image|video|voice|music`。
+
+成功：200 `{items,defaults,scenes}`。目录条目沿用 OneLink 目录的用途资格结构，附带 `providerId`、`providerKind` 和 `providerName`。自定义模型引用为 `custom:model:<uuid>`。常规默认按当前可用卡片和个人偏好解析。普通图片使用各条目的 `image` 能力及参数，其中可执行的生成模型可设为个人图片默认。自定义图片的 `verification.status` 为 `unverified`，运行结果以原任务为准。纯扩图模型在卡内目录可见，只用于 `image.outpaint` 场景。解析顺序见[服务商规范](../providers.md#自定义服务商)。
+
+撤销回环权限后，回环卡的对话、图片、视频和语音模型退出 `items` 与有效默认。未装配视频执行器时，自定义视频模型也不参与目录和默认选择。卡内已保存的声明和偏好继续可读。
+
+`scenes` 独立于 `category` 筛选。智能超清、局部涂抹重绘和扩图须先启用场景，再按 OneLink 配置判断资格，OneLink 无法承担且自定义总开关开启时，扩图先选首个启用且能力合格的专用扩图模型，无专用模型才检查当前生效的图片默认；局部涂抹重绘和智能超清仅检查该默认。自定义候选不匹配后台槽位名称，每次只有一个模型，不跨模型降级。可用时返回 `{available:true,resolvedSource}`。OneLink 的 `resolvedSource` 为 `{providerKind:'onelink',providerName:'OneLinkAI'}`，自定义卡为 `{providerKind:'custom',providerName,modelName}`，其中 `modelName` 为选中模型的展示名。智能超清另返回按 `2K`、`3K`、`4K` 排序的 `supportedSizes`，OneLink 取合格绑定候选的档位并集，自定义取唯一选中模型的档位。
+
+场景不可用时返回 `{available:false,reason}`。自定义总开关已开且本人有启用的自定义卡时，未启用或未配置的场景统一使用 `SCENE_NOT_ENABLED`，同名合格模型也不能绕过；场景已启用、OneLink 无法承担且按上述规则未选出合格模型时，`reason` 为 `SCENE_CUSTOM_PROVIDER_UNSUPPORTED`。新建场景请求返回同码的 409。无启用自定义卡或总开关关闭时按原 OneLink 原因及优先顺序判定。场景档位与来源为本地资格投影，具体请求仍须通过图片参数和资产校验。[图片场景选模](../providers.md#图片场景选模)
+
+错误：无可选默认时，对应用途返回 `unavailableReason=MODEL_DEFAULT_NOT_SET`。请求错误见本域共同约定。
+
+副作用：读取模型、默认项与场景，不修改偏好或访问上游。
+
+## GET /api/v1/providers/custom
+
+身份：当前登录用户。
+
+输入：无查询参数。
+
+成功：200 `{providers}`，包含本人保存的自定义卡片。
+
+错误：见本域共同约定。
+
+副作用：只读。
+
+## POST /api/v1/providers/custom
+
+身份：当前登录用户。
+
+输入：`{displayName,baseUrl,defaultProtocol,authMode,apiKey}`，另可设置 `enabled`、`sortOrder`、`defaultImageWatermark`、`defaultVideoWatermark`。`defaultProtocol` 为 `openai-chat`、`anthropic-messages` 或 `openai-responses`。Base URL 应包含所需版本前缀，例如 `/v1`、`/api/v3` 或 `/ent/v2`，保存时移除末尾斜杠。回环地址限 `localhost`、`127.0.0.0/8`、`::1` 和映射到 `127.0.0.0/8` 的 IPv6 地址。私网、链路本地及云元数据地址始终禁止。图片调用使用卡片的 `authMode`，支持 `bearer`、`x-api-key`、`token`。文本调用的 OpenAI 兼容协议使用 `bearer`，Anthropic Messages 支持 `x-api-key` 和 `bearer`。
+
+成功：201 返回脱敏卡片。
+
+错误：总开关关闭时返回 403 `CUSTOM_PROVIDER_DISABLED`，提交回环地址且回环开关关闭时返回 403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。非法地址返回 400 `PROVIDER_BASE_URL_INVALID`。单账号满 20 张时返回 409 `PROVIDER_LIMIT_REACHED`。
+
+副作用：创建卡片并保存加密凭据。
+
+## PATCH /api/v1/providers/custom/{id}
+
+身份：持有该卡的登录用户。
+
+输入：`expectedRevision` 和至少一个要更新的配置字段。可修改名称、同源地址、协议、认证方式、启停、顺位和水印。提交 `baseUrl` 或 `enabled: true` 时校验最终地址。回环权限关闭后，省略地址仍可停用回环卡、修改名称、协议、认证方式、顺位和水印。跨源迁移须在下方换密接口同时提交目标地址和新 Key。
+
+成功：200 返回更新后的卡片。
+
+错误：携带 `apiKey` 返回 400 `BODY_INVALID`。总开关关闭返回 403 `CUSTOM_PROVIDER_DISABLED`，修订冲突返回 409 `PROVIDER_REVISION_CONFLICT`。地址校验先拒绝非法地址（400 `PROVIDER_BASE_URL_INVALID`）和未获许可的回环地址（403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`），再比较规范化后的 `URL.origin`。协议、主机或有效端口改变返回 400 `PROVIDER_CREDENTIAL_REQUIRED`。
+
+副作用：更新本卡并推进 `revision`，保留原凭据及 `credentialVersion`。地址、协议或认证方式改变时清空连接测试结果。当前地址或认证方式与受理时冻结的值不一致，原异步图片任务续查时返回 `IMAGE_CREDENTIAL_UNAVAILABLE`。
+
+## PUT /api/v1/providers/custom/{id}/credential
+
+身份：持有该卡的登录用户。
+
+输入：必填 `expectedRevision` 和 `apiKey`。同层可选字段仅限 `displayName`、`baseUrl`、`defaultProtocol`、`authMode`，字段规则与创建卡片相同。省略的字段保留原值。支持仅换密，也可同时更改地址（含跨源）、名称、协议和认证方式。
+
+成功：200 返回脱敏卡片。
+
+错误：额外字段、缺少必填字段、空 Key 或掩码 `********` 返回 400 `BODY_INVALID`。总开关关闭返回 403 `CUSTOM_PROVIDER_DISABLED`，修订冲突返回 409 `PROVIDER_REVISION_CONFLICT`。校验最终地址时，非法地址返回 400 `PROVIDER_BASE_URL_INVALID`，未获许可的回环地址返回 403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。
+
+副作用：在同一事务中一次写入配置和加密凭据，`revision`、`credentialVersion` 各加一，清空连接测试结果。失败时两者均不写入。保存不触发上游请求。
+
+## DELETE /api/v1/providers/custom/{id}
+
+身份：持有该卡的登录用户。
+
+输入：路径中的卡片 ID。
+
+成功：204。策略关闭时仍可删除。
+
+错误：见本域共同约定。
+
+副作用：在同一事务中删除该卡、卡内模型以及指向该卡的活动默认记录。已有作品及对话历史保留。
+
+## POST /api/v1/providers/custom/{id}/test
+
+身份：持有该卡的登录用户。
+
+输入：卡片 ID。
+
+成功：200 `{provider,status,checkedAt,error,discoveryAvailable,ids,suggestedIds}`。OpenAI 兼容接口读取 `<baseUrl>/models`。Anthropic 中转返回 404 或 405 时，`status=connected` 表示地址可达，`discoveryAvailable=false`，用户可手动录入模型。凭据验证和模型执行需以上游对应请求的结果为准。
+
+错误：总开关关闭时返回 403 `CUSTOM_PROVIDER_DISABLED`，回环卡在回环开关关闭时返回 403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。测试期间卡片修订变化时返回 409 `PROVIDER_REVISION_CONFLICT`，旧结果不会覆盖新配置。上游检查失败时查看脱敏结果。
+
+副作用：在策略允许后发起一次有界探测并记录本次状态。模型由用户显式选择后导入。
+
+## GET /api/v1/providers/custom/image-templates
+
+身份：当前登录用户。尚未创建卡片或总开关关闭时也可读取。
+
+输入：无查询参数。
+
+成功：200 `{templates}`。每个模板含 `name`、`driver`、`operation`、`vendor`、`submitPath`、`editPath`、`queryPathTemplate`、`requiresAsync`、`paramSpec`、`requestDefaults` 和 `outputSpec`。`vendor` 为 `custom`。将下表路径追加到卡片保存的 Base URL，其中空白路径在返回中为 null。
+
+| `driver`                | `operation`      | 提交路径                 | 编辑路径        | 查询模板                           |
+| ----------------------- | ---------------- | ------------------------ | --------------- | ---------------------------------- |
+| `openai-images`         | `image.generate` | `/images/generations`    | `/images/edits` |                                    |
+| `volcengine-ark-images` | `image.generate` | `/images/generations`    |                 |                                    |
+| `vidu-images`           | `image.generate` | `/reference2image`       |                 | `/tasks/{task_id}/creations`       |
+| `kling-images`          | `image.generate` | `/images/generations`    |                 | `/images/generations/{task_id}`    |
+| `kling-images`          | `image.outpaint` | `/images/editing/expand` |                 | `/images/editing/expand/{task_id}` |
+
+OpenAI Images 模板默认 `1K`，声明 `generate`、`edit` 和同步 `outpaint`，编辑请求以 multipart 传入像素 `geometry`。模板用于新建或重新保存模型声明，已保存模型沿用其落库规格。
+
+错误：见本域共同约定。
+
+副作用：只读本地模板。
+
+## GET /api/v1/providers/custom/{id}/models
+
+身份：持有该卡的登录用户。
+
+输入：卡片 ID，可按用途筛选。
+
+成功：200 `{models}`，包含卡内已保存的模型声明、启用状态和本卡个人默认。
+
+错误：见本域共同约定。
+
+副作用：只读。
+
+## POST /api/v1/providers/custom/{id}/models
+
+身份：持有该卡的登录用户。
+
+输入：`rawModelId`、`usage` 及可选的 `displayName`、`enabled` 和 `isDefault`。图片和语音模型须提供 `driver` 和 `operation` 以选取预置模板。语音仅接受 `minimax-tts` / `audio.tts`，路径与能力由唯一 MiniMax Voice 模板保存。模板路径、能力规格及请求默认值由服务端保存。对话声明接受 `driver`、`operation`、`vision`、`contextWindow` 和 `maxOutputTokens`。
+
+成功：201 `{model,revision}`，revision 为卡片版本。
+
+错误：图片或语音模板缺失或组合不支持时返回 400 `MODEL_USAGE_UNSUPPORTED`，提交 `submitPath`、`paramSpec` 等服务端模板字段返回 400 `BODY_INVALID`。纯扩图模型设置普通图片默认时返回 409 `MODEL_USAGE_UNSUPPORTED`。总开关关闭时返回 403 `CUSTOM_PROVIDER_DISABLED`。回环权限关闭时，将回环卡的对话、图片、视频或语音模型设为默认返回 403 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。同卡同用途下重复的原始 ID 返回 409 `PROVIDER_MODEL_ALREADY_EXISTS`。
+
+副作用：保存一个模型。原始 ID 区分大小写，未填写的对话上下文与输出上限分别为 128000 和 8192 tokens。
+
+## PATCH /api/v1/providers/custom/{id}/models/{modelKey}
+
+身份：持有该卡的登录用户。
+
+输入：要修改的模型字段。可更改展示名称、模型声明、启停或 `isDefault`。修改图片或语音模板时使用 `driver`、`operation`，省略项取已保存值。语音普通属性编辑保留已绑定模板；已存的三种 pending 语音声明仍可改名和停用，但不可运行或设为默认。OpenAI 编辑使用 `image.generate` 模板内的编辑能力。
+
+成功：200 `{model,revision}`。
+
+错误：图片模板和策略错误同创建模型接口。模型不符合用途资格时，设默认返回 409 `MODEL_USAGE_UNSUPPORTED`。
+
+副作用：设置个人默认时，在同一事务中保存卡内该用途的唯一默认和本账号该用途的活动指向。普通图片默认改为纯扩图模板或停用时，清除该默认和对应活动指向。
+
+## DELETE /api/v1/providers/custom/{id}/models/{modelKey}
+
+身份：持有该卡的登录用户。
+
+输入：路径中的卡片 ID 和模型 UUID。
+
+成功：204。
+
+错误：见本域共同约定。
+
+副作用：删除卡内指定的模型声明，后续请求重新解析默认项。
 
 ## GET /api/v1/providers/onelink
 
@@ -109,12 +281,70 @@ chat `adaptation.metadata.inputModalities` 是部署声明的输入类型，缺�
 
 身份：当前登录用户。
 
-输入：`{modelRef,expectedRevision,name?,description?,usage?,enabled?,isDefault?}`，至少一个展示字段或布尔偏好。展示字段接受字符串或 null，分别最多 100、500 个 Unicode 字符；null 清除覆盖，省略不变，空字符串保留为覆盖。JSON 解码后的字符串拒绝 NUL 和未配对的 UTF-16 代理项；原始正文沿共同 JSON 读取流程解码，不额外严格校验 UTF-8 字节。仅编辑展示字段无需 usage 或运行资格，可为可见的平台型号首次保存个人覆盖。修改偏好时新稳定引用须指定 usage；旧 `onelink:<category>:<rawId>` 可用其 category 表达旧用途，raw ID 无损解析。usage 接受五类业务用途。语音使用本人发现条目的引用，音乐使用平台稳定引用。没有偏好字段时不得单独提供 usage。
+输入：`{modelRef,expectedRevision,name?,description?,usage?,enabled?,isDefault?,hidden?}`，至少一个展示字段或布尔偏好。展示字段接受字符串或 null，分别最多 100、500 个 Unicode 字符；null 清除覆盖，省略不变，空字符串保留为覆盖。JSON 解码后的字符串拒绝 NUL 和未配对的 UTF-16 代理项；原始正文沿共同 JSON 读取流程解码，不额外严格校验 UTF-8 字节。仅编辑展示字段无需 usage 或运行资格，可为可见的平台型号首次保存个人覆盖。修改偏好时新稳定引用须指定 usage；旧 `onelink:<category>:<rawId>` 可用其 category 表达旧用途，raw ID 无损解析。usage 接受五类业务用途。语音使用本人发现条目的引用，音乐使用平台稳定引用。没有偏好字段时不得单独提供 usage。
 
 只提交 `{modelRef,expectedRevision,isDefault:false,usage?}` 时按用途清除个人默认。五类用途均接受 null 或空字符串作为 `modelRef`，此时必须显式提供 `usage`。使用旧引用可省略 `usage`，沿用引用中的用途。其它修改须提供目标的字符串引用。
 
 成功：200 ProviderView。同用途至多一个个人默认。设默认须目标符合对应用途的可选资格，原子清除同用途旧个人默认。音乐可用可见平台条目设置默认、启停及编辑名称和描述。禁用保留个人默认目标，下次读取重新计算有效默认。纯清除在配置行锁和修订检查通过后执行，即使原目标已下架、停用或删除仍可清除并递增 revision。携带 `enabled`、`name`、`description` 或 `isDefault:true` 时继续核验相应模型资格。
 
-错误：400 MODEL_USAGE_REQUIRED，404 PROVIDER_NOT_CONFIGURED，409 PROVIDER_DISABLED、PROVIDER_AUTH_REJECTED、MODEL_NOT_FOUND、MODEL_HIDDEN、LEGACY_MODEL_REF_INVALID、ADAPTER_PENDING、MODEL_ROUTE_DISABLED、MODEL_USAGE_UNSUPPORTED、MODEL_DISABLED 或 PROVIDER_REVISION_CONFLICT。语音路径仍保留发现资格错误。
+个人隐藏提交 `{modelRef,usage,hidden:true,expectedRevision}`。`modelRef` 必须是非空字符串，`expectedRevision` 沿用整数修订规则；新引用必须提供合法 `usage`，旧用途引用可省略。`hidden` 仅接受布尔 true；false、非布尔值、与 `enabled/isDefault/name/description` 混传均返回 400 BODY_INVALID。已隐藏返回 409 MODEL_HIDDEN。新隐藏目标须先通过对应用途资格核验；资格通过后若无偏好行或并非 `enabled=false`，返回 409 MODEL_MUST_BE_DISABLED。隐藏在同一事务写入当前凭据版本、保持停用、清除该条目的个人默认并递增配置 revision，返回 200 ProviderView。同用途另有 OneLink 个人默认时不清其活动指向；否则同步清除 OneLink 活动默认。隐藏后该用途不进入个人目录或聚合 modelCount；五类用途的平台默认若被本人隐藏，默认条目的 `unavailableReason` 为 `MODEL_USER_HIDDEN`（普通停用仍为 `MODEL_DISABLED`，平台下架仍为 `MODEL_HIDDEN`）。多服务商未选出有效个人默认或其它卡的平台匹配默认时，返回 `modelRef:null, source:null, effective:false, unavailableReason:"MODEL_USER_HIDDEN"`；有其它有效默认接管时不返回该原因，其余无默认场景仍为 `MODEL_DEFAULT_NOT_SET`。运行准入仍按停用返回 `MODEL_DISABLED`，但不改变 `discovery.ids`，响应不暴露隐藏凭据版本。已隐藏用途不能修改启停或设为默认；模型所有可见用途均已隐藏时不能改名或改描述。纯清除默认仍幂等放行。
 
-副作用：配置行锁内核对 owner 和 revision，在同一事务修改本人展示信息及用途偏好，组合请求失败不保存任何部分；不联网。纯偏好写入不建个人模型行；展示覆盖按配置和 raw ID 写入。平台模型、路由及验证由各自权威入口维护。部署适配入口见业务规范，无对应普通用户 HTTP 管理入口。
+只有保存 Key 后凭据版本增加，且随后测试成功，才恢复早于当前凭据版本隐藏的偏好：清除隐藏标记并启用，不重设个人默认。相同 Key 版本重测（包括隐藏后首次测活）或换 Key 测试失败不恢复；未隐藏条目的个人停用、默认与所有展示覆盖保留。不提供 `hidden:false`、DELETE 模型路由或独立恢复接口。
+
+错误：400 BODY_INVALID、MODEL_USAGE_REQUIRED，404 PROVIDER_NOT_CONFIGURED，409 MODEL_MUST_BE_DISABLED、PROVIDER_DISABLED、PROVIDER_AUTH_REJECTED、MODEL_NOT_FOUND、MODEL_HIDDEN、LEGACY_MODEL_REF_INVALID、ADAPTER_PENDING、MODEL_ROUTE_DISABLED、MODEL_USAGE_UNSUPPORTED、MODEL_DISABLED 或 PROVIDER_REVISION_CONFLICT。语音路径仍保留发现资格错误。
+
+副作用：配置行锁内核对 owner 和 revision，在同一 OneLink 事务修改本人展示信息及用途偏好，组合请求失败不保存任何部分。设为个人默认成功后，桥接服务同步该用途的全站活动指向。纯偏好写入不建个人模型行；展示覆盖按配置和 raw ID 写入。平台模型、路由及验证由各自权威入口维护。部署适配入口见业务规范，无对应普通用户 HTTP 管理入口。
+
+## GET /api/v1/providers/custom/video-templates
+
+身份：登录用户。
+
+输入：无查询参数。
+
+成功：200 `{templates}`。
+
+错误：401 `UNAUTHORIZED`、405 `METHOD_NOT_ALLOWED`、400 `QUERY_INVALID`。
+
+副作用：只读服务器协议模板。
+
+登录用户读取五个只读视频协议模板，响应 200 `{templates}`。不接受查询参数；鉴权、方法和 OPTIONS 与图片模板接口一致。每项包含 `name`、`driver`、`operation`、`vendor`、`submitPath`、`editPath:null`、`queryPathTemplate`、`paramSpec`、`requestDefaults` 和 `outputSpec`。模板属于协议声明，真实型号兼容性与生成结果仍需分别验证。
+
+| 模板              | driver                  | submitPath                           |
+| ----------------- | ----------------------- | ------------------------------------ |
+| 火山方舟 Videos   | `volcengine-ark-videos` | `/contents/generations/tasks`        |
+| Kling Videos      | `kling-videos`          | `/videos/text2video`                 |
+| Kling Omni Videos | `kling-videos`          | `/videos/omni-video`                 |
+| Vidu Videos       | `vidu-videos`           | `/text2video`                        |
+| Veo Videos        | `veo-videos`            | `/models/{model}:predictLongRunning` |
+
+新增自定义视频模型在原模型 POST 请求中传入 `rawModelId`、`usage:video`、`driver`、`operation:video.generate` 和所选模板 `submitPath`。三元组精确匹配，不接受任意路径、`paramSpec`、查询路径、默认参数或输出规格注入。未知模板返回 400 `MODEL_USAGE_UNSUPPORTED`，未知字段返回 400 `BODY_INVALID`。视频模型 ID 可含厂商前缀 `/`，但禁止空值、`..`、控制字符和首尾斜杠。
+
+模型 PATCH 仅修改展示、启用或默认等普通属性时保留已有模板；选择键变化时，与既有或本次传入的其余值组合重新匹配。Kling 可仅修改 `submitPath` 在标准与 Omni 间切换。图片模型 POST/PATCH 仍拒绝 `submitPath`。有效视频模板可设个人视频默认，未绑定的旧占位模型不可运行或设为视频默认。
+
+认证方式沿卡片既有 `authMode`，支持 `bearer`、`token` 和 `x-api-key`。视频新受理及实际 POST 前执行总开关、回环策略检查，保留 403 `CUSTOM_PROVIDER_DISABLED` 或 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。已派发的查询与过期结果刷新按冻结卡片 ID 读取当前凭据，并要求 Base URL/authMode 与冻结 endpoint 一致；总开关关闭不终止在途任务。自定义视频不接受 `materials` 认证素材；详细路径、结果下载与凭据边界见[服务商规范](../providers.md#自定义服务商)。
+
+## GET /api/v1/providers/custom/voice-templates
+
+身份：登录用户。
+
+输入：无查询参数。
+
+成功：200 `{templates}`，仅返回 `MiniMax Voice`。模板含 `name`、`driver:minimax-tts`、`operation:audio.tts`、`vendor:custom`、`submitPath:/t2a_v2`、`editPath:null`、`queryPathTemplate:null`、`voicesPath:/get_voice`、`paramSpec`、空 `requestDefaults` 和空 `outputSpec`。两条路径均追加到卡片保存的 Base URL。
+
+通用能力：speed 为 0.5..2、默认 1；volume 为 0.01..10、默认 1；pitch 为 -12..12 的整数、默认 0；格式为 mp3、wav、flac，默认 mp3。文本上限 10000 码点及 81920 字节。统一参数结构的样本预算为 20971520 字节、10..300 秒，不开放自定义克隆。`voiceModify=null`、`emotions=[]`，`textMarkers` 的 pause=false、interjections=[]、segmentedEmotion=false。
+
+错误：401 `UNAUTHORIZED`、405 `METHOD_NOT_ALLOWED`、400 `QUERY_INVALID`。
+
+副作用：只读服务端模板，不解密凭据或联系供应商。新建/显式改选语音模板仅匹配 driver/operation，不接受调用方 submitPath、paramSpec 或其他模板字段。有效默认要求卡片与模型启用、存在 Key 且符合当前回环策略。
+
+## POST /api/v1/providers/custom/voices
+
+身份：持有所选模型所属卡片的登录用户及允许 Origin。
+
+输入：仅 `{modelRef,upstreamId,name}`。modelRef 使用规范引用；所选模型必须绑定唯一自定义 TTS 模板并当前可用。upstreamId 为良构字符串，1..256 UTF-8 字节且无控制字符；名称为非空、无控制字符且最多 100 Unicode 码点的显示名称。
+
+成功：201 统一音色对象，含 `source=system`、`manual=true` 和所选模型所属的本人卡片 UUID `providerId`。该字段只在响应中提供。`generationAvailable` 与[音色详情](audio.md#本域共同约定)一致，未装配配音任务时为 `false`。同卡同来源同 ID 更新名称并保留 voiceRef、收藏及创建时间。存储行保持 `present=true`。
+
+错误：400 `BODY_INVALID`；本人无该模型为 409 `MODEL_NOT_FOUND`；不支持用途、模型停用、卡片停用分别为 409 `MODEL_USAGE_UNSUPPORTED`、`MODEL_DISABLED`、`PROVIDER_DISABLED`；策略封禁保留 403 `CUSTOM_PROVIDER_DISABLED` 或 `CUSTOM_PROVIDER_LOOPBACK_DISABLED`。
+
+副作用：仅保存本人插件音色，不验证上游 ID、不调用供应商、不创建克隆、试听或 GC 记录。刷新不覆盖或下架手动音色。删除沿 `DELETE /api/v1/audio/voices/{voiceRef}`，仅本人 manual=true 的自定义行可删，其他自定义引用为 404 `VOICE_NOT_FOUND`；OneLink 删除规则保持原样。

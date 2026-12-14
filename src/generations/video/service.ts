@@ -14,7 +14,10 @@ import type { VideoGenerationStore } from './store.ts';
 import { GenerationError } from '../errors.ts';
 import { isVideoModelRef, videoRequestHash } from './contracts.ts';
 import { defaultVideoGenerateAudio } from './driver-capabilities.ts';
-import { videoBusinessCapabilities } from '../../providers/onelink/video-route.ts';
+import {
+  videoBusinessCapabilities,
+  videoBusinessParameters,
+} from '../../providers/onelink/video-route.ts';
 import {
   businessVideoReservations,
   decodeBusinessVideo,
@@ -110,6 +113,8 @@ function requireCertifiedSlotCapacity(
   slots: readonly CertifiedVideoSlot[],
 ): void {
   if (!slots.length) return;
+  if (snapshot.endpoint)
+    throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_MATERIAL_MODE_UNSUPPORTED');
   const { route, modelId } = snapshot;
   const { certifiedImages, certifiedVideos } = videoBusinessCapabilities(
     route,
@@ -175,7 +180,7 @@ function requireVideoMode(
 /** Exposes video capability, durable job reads, and admission through the wired executor. */
 export function createVideoGenerationService(
   store: VideoGenerationStore,
-  provider: () => ProviderService | undefined,
+  provider: () => Pick<ProviderService, 'videoAdmission' | 'videoCapabilities'> | undefined,
   executor?: { readonly signal: AbortSignal; wake(): void },
   inspectInputs?: ReturnType<typeof createVideoInputResolver>['inspect'],
   materials?: Pick<MaterialService, 'resolveVideoMaterials'>,
@@ -355,19 +360,19 @@ export function createVideoGenerationService(
         'MATERIAL_VERIFICATION_UNAVAILABLE',
       );
     const frozenMaterials = videoMaterialSlots(references);
-    requireVideoParameters(
-      business
-        ? { ...request.parameters, prompt: business.input.providerPrompt }
-        : request.parameters,
-      snapshot.route,
-      snapshot.modelId,
-      frozenMaterials,
-    );
+    const submission = business
+      ? videoBusinessParameters(snapshot.route, request.parameters, business.input.providerPrompt)
+      : request.parameters;
+    requireVideoParameters(submission, snapshot.route, snapshot.modelId, frozenMaterials);
 
     const effective = { ...request.parameters };
     if (effective.watermark === undefined && snapshot.route.paramSpec.parameters?.watermark)
       effective.watermark = snapshot.defaultVideoWatermark;
-    const audioDefault = defaultVideoGenerateAudio(snapshot.route.driver, snapshot.modelId);
+    const audioDefault = defaultVideoGenerateAudio(
+      snapshot.route.driver,
+      snapshot.modelId,
+      snapshot.providerKind ?? 'onelink',
+    );
     if (effective.generateAudio === undefined && audioDefault !== undefined)
       effective.generateAudio = audioDefault;
     const command: VideoJobCommand = {
@@ -376,7 +381,7 @@ export function createVideoGenerationService(
       ...(workbench === undefined ? {} : { source: workbench.source }),
     };
     if (business) {
-      command.providerPrompt = business.input.providerPrompt;
+      command.providerPrompt = submission.prompt;
       command.history = business.input.history;
     }
     if (frozenMaterials.length) command.certifiedImages = frozenMaterials;
@@ -384,6 +389,8 @@ export function createVideoGenerationService(
       (
         [
           'providerConfigId',
+          'providerKind',
+          'endpoint',
           'providerRevision',
           'credentialVersion',
           'catalogVersion',
@@ -402,6 +409,7 @@ export function createVideoGenerationService(
     admitted.driver = admitted.profile;
     delete admitted.profile;
     const executionSnapshot = {
+      ...(snapshot.providerKind ? { providerKind: snapshot.providerKind } : {}),
       providerConfigId: snapshot.providerConfigId,
       credentialVersion: snapshot.credentialVersion,
       credential: snapshot.credential,
@@ -477,14 +485,18 @@ export function createVideoGenerationService(
       mode: 'video_edit' | 'video_ref',
     ) {
       return admit(async () => {
-        const { route, modelId } = await currentSnapshot(
-          actor,
-          modelRef,
-          expectedCapabilitiesVersion,
-          mode,
-          writable,
-        );
-        return { driver: route.driver, modelId, parameters: route.paramSpec.parameters! };
+        const {
+          route,
+          modelId,
+          providerKind = 'onelink',
+        } = await currentSnapshot(actor, modelRef, expectedCapabilitiesVersion, mode, writable);
+        return {
+          providerKind,
+          vendor: route.vendor,
+          driver: route.driver,
+          modelId,
+          parameters: route.paramSpec.parameters!,
+        };
       });
     },
     preflightForBusiness(
@@ -531,7 +543,7 @@ export function createVideoGenerationService(
         const byId = new Map(observed.map((material) => [material.materialId, material]));
         for (const { request, providerPrompt, certified } of inputs) {
           requireVideoParameters(
-            { ...request.parameters, prompt: providerPrompt },
+            videoBusinessParameters(snapshot.route, request.parameters, providerPrompt),
             snapshot.route,
             snapshot.modelId,
             videoMaterialSlots(matchVideoMaterialSlots(certified, byId)),

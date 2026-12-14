@@ -1,14 +1,15 @@
 import { resolveImageWireSize } from '../../../generations/image/contracts.ts';
 import type { ImageInput, ImageRouteConfig } from '../../../generations/image/contracts.ts';
-import { withPublicHttps } from '../public-https.ts';
+import { createImageRequestTarget } from '../../outbound/image.ts';
+import { ONELINK_ORIGIN } from '../models.ts';
+import { withPublicHttps } from '../../outbound/http.ts';
 import {
+  base64ImageResult,
   dataUrlFromBytes,
   downloadResultImage,
   extractRequestId,
   extractUsage,
-  joinOneLinkPath,
   jsonObject,
-  matchesImageSignature,
   readSyncJsonPayload,
   rejectSyncHttp,
   validBase64,
@@ -47,10 +48,11 @@ export async function submitVolcengineImage(
   read?: ReadImage,
   download: typeof withPublicHttps = withPublicHttps,
   resultMode: ImageResultMode = 'buffer',
+  target = createImageRequestTarget('volcengine-ark-images', ONELINK_ORIGIN),
 ): Promise<ImageSubmission> {
   if (!route.paramSpec.supportedOperations.includes(operation as 'generate' | 'edit' | 'outpaint'))
     return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
-  const endpoint = joinOneLinkPath(route.submitPath, 'volcengine-ark-images');
+  const endpoint = target.submitUrl(route.submitPath);
   if (!endpoint) return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
   const observation: ImageObservation = {};
   const observed = () => (Object.keys(observation).length ? { observation } : {});
@@ -90,7 +92,7 @@ export async function submitVolcengineImage(
       method: 'POST',
       redirect: 'error',
       signal: bounded,
-      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      headers: target.headers(apiKey, 'application/json'),
       body,
     });
     extractRequestId(response, apiKey, observation);
@@ -107,14 +109,7 @@ export async function submitVolcengineImage(
         continue;
       }
       if (validBase64(item.b64_json) && !item.b64_json.includes(apiKey)) {
-        let format: 'png' | 'jpeg' | 'webp' | undefined;
-        if (!input.output_format && !route.outputSpec.fixedOutputFormat) {
-          const prefix = Buffer.from(item.b64_json.slice(0, 16), 'base64');
-          format = (['png', 'jpeg', 'webp'] as const).find((candidate) =>
-            matchesImageSignature(prefix, `image/${candidate}`),
-          );
-        }
-        images.push({ base64: item.b64_json, ...(format ? { format } : {}) });
+        images.push(base64ImageResult(item.b64_json, input, route));
         continue;
       }
       if (typeof item.url === 'string') {

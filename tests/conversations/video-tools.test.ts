@@ -37,7 +37,7 @@ import { observeOwnerStateReads } from '../support/provider-state-queries.ts';
 
 const USER_ID = '00000000-0000-4000-8000-000000000001';
 const CONVERSATION_ID = '00000000-0000-4000-8000-000000000002';
-const MODEL_REF = 'onelink:model:vega-1-5-pro';
+const MODEL_REF = 'onelink:model:00000000-0000-4000-8000-000000000015';
 const JOB_ID = '00000000-0000-4000-8000-000000000003';
 const ASSET_ID = '00000000-0000-4000-8000-000000000004';
 
@@ -135,7 +135,7 @@ function bridge(): ConversationVideoTools {
         supportedModes: [{ mode: 'first_frame' as const, supported: true }],
       },
       {
-        modelRef: 'onelink:model:pending-model',
+        modelRef: 'onelink:model:00000000-0000-4000-8000-000000000016',
         modelId: 'pending-model',
         name: 'Pending model',
         vendor: 'Other',
@@ -182,7 +182,7 @@ it('registers the current-user video tools and exposes unavailable models withou
   ).toEqual([
     { modelRef: MODEL_REF, available: true, unavailableReason: null },
     {
-      modelRef: 'onelink:model:pending-model',
+      modelRef: 'onelink:model:00000000-0000-4000-8000-000000000016',
       available: false,
       unavailableReason: 'ADAPTER_PENDING',
     },
@@ -283,7 +283,7 @@ it('publishes distinct seeded submit options through DSH and admits the selected
   const klingRoute = routes.get(klingId)!;
   const klingModel = {
     ...model,
-    modelRef: `onelink:model:${klingId}`,
+    modelRef: 'onelink:model:00000000-0000-4000-8000-000000000018',
     modelId: klingId,
     name: 'Kling 2.5 Turbo',
     vendor: klingRoute.vendor,
@@ -291,7 +291,7 @@ it('publishes distinct seeded submit options through DSH and admits the selected
   };
   const disabled = {
     ...model,
-    modelRef: 'onelink:model:disabled-model',
+    modelRef: 'onelink:model:00000000-0000-4000-8000-000000000017',
     modelId: 'disabled-model',
     name: 'Disabled model',
     available: false,

@@ -12,6 +12,7 @@ import * as Deletion from '../../src/account-deletion/runtime.ts';
 import * as Providers from '../../src/providers/service.ts';
 import { ProviderStore } from '../../src/providers/store.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
+import { customProviderSchemaSQL } from '../../src/custom-providers/storage/schema.ts';
 import * as Prompts from '../../src/prompts/runner.ts';
 import { authDatabase } from '../support/auth-database.ts';
 import { execution, system, validOutput } from './fixture.ts';
@@ -23,8 +24,14 @@ async function pluginFixture() {
   const database = await authDatabase();
   onTestFinished(() => database.close());
   const pool = new Pool({ connectionString: database.url });
+  const masterKey = randomBytes(32);
+  const masterKeyId = 'prompt-lifecycle';
+  let providerId: string;
   try {
     await pool.query(providerSchemaSQL);
+    await pool.query(customProviderSchemaSQL);
+    const store = new ProviderStore(pool, { databaseURL: database.url, masterKey, masterKeyId });
+    providerId = (await store.save(execution('openai-chat').ownerId, 0, 'synthetic-prompt-key')).id;
   } finally {
     await pool.end();
   }
@@ -42,8 +49,8 @@ async function pluginFixture() {
     MIO_AUTH_RATE_LIMIT_BACKEND: 'database',
     MIO_AUTH_ALLOWED_ORIGINS: '[]',
     MIO_PROVIDERS_DATABASE_URL: database.url,
-    MIO_PROVIDERS_MASTER_KEY: randomBytes(32).toString('base64'),
-    MIO_PROVIDERS_MASTER_KEY_ID: 'prompt-lifecycle',
+    MIO_PROVIDERS_MASTER_KEY: masterKey.toString('base64'),
+    MIO_PROVIDERS_MASTER_KEY_ID: masterKeyId,
   }))
     vi.stubEnv(key, value);
   for (const key of [
@@ -95,6 +102,10 @@ async function pluginFixture() {
     ctx,
     token,
     provider: () => provider!,
+    execution(profile: Parameters<typeof execution>[0]) {
+      const request = execution(profile);
+      return { ...request, snapshot: { ...request.snapshot, providerConfigId: providerId } };
+    },
     poolClose,
     transport,
     verificationEntered,
@@ -122,7 +133,7 @@ it('provides the internal runtime and drains observation and verification before
     const runtime = f.ctx.mioPromptRuntime;
     expect(runtime).toBeDefined();
     const request = {
-      ...execution('openai-chat'),
+      ...f.execution('openai-chat'),
       input: { system, prompt: 'text' },
       observe: async () => {
         observationEntered.resolve();
@@ -187,7 +198,7 @@ it('joins an admitted startup call before cleaning the provider pool when regist
     vi.spyOn(Prompts, 'createPromptRuntime').mockImplementation((...args) => {
       runtime = factory(...args);
       pending = runtime.executeTextPrompt({
-        ...execution('anthropic-messages'),
+        ...f.execution('anthropic-messages'),
         input: { system, prompt: 'text' },
         observe: async () => {
           observationEntered.resolve();
@@ -214,7 +225,7 @@ it('joins an admitted startup call before cleaning the provider pool when regist
     ]);
     expect(() =>
       runtime!.executeTextPrompt({
-        ...execution('anthropic-messages'),
+        ...f.execution('anthropic-messages'),
         input: { system, prompt: 'new' },
       }),
     ).toThrow(expect.objectContaining({ status: 503 }));

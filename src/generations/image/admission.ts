@@ -237,21 +237,24 @@ function capability(
   requestedOperation: ImageOperation | undefined,
   imageCount: number,
   defaultImageWatermark: boolean,
+  providerKind: ImageAdmissionSnapshot['providerKind'],
 ) {
   const route = snapshot.route;
   if (
     !isImageDriver(snapshot.profile) ||
-    !validateImageRouteConfig(route) ||
+    !validateImageRouteConfig(route, providerKind) ||
     route.driver !== snapshot.profile
   )
     throw new ProviderError(HTTP_STATUS.CONFLICT, 'ADAPTER_PENDING');
+  const image = snapshot.capabilityMetadata?.image;
   const operation =
     requestedOperation ??
     referenceOperation(
-      route.paramSpec.supportedOperations.includes('edit'),
-      route.paramSpec.allowGenerateReferences,
+      route.paramSpec.supportedOperations.includes('edit') &&
+        image?.modes.includes('edit') === true &&
+        (parameters.async !== true || image.async?.operations.includes('edit') === true),
+      route.paramSpec.allowGenerateReferences && image?.modes.includes('generate') === true,
     );
-  const image = snapshot.capabilityMetadata?.image;
   if (
     (operation === 'generate' &&
       imageCount > 0 &&
@@ -394,7 +397,7 @@ async function inputAsset(
 export function createGenerationAdmission(
   store: GenerationStore,
   head: AssetObjectStore['head'],
-  provider: () => ProviderService | undefined,
+  provider: () => Pick<ProviderService, 'snapshotImage' | 'snapshotSceneImage'> | undefined,
   hasInjectedAsyncTransport = false,
 ) {
   return async (
@@ -516,7 +519,12 @@ export function createGenerationAdmission(
       const model = 'modelKey' in snapshot ? snapshot : undefined;
       const scene = 'candidates' in snapshot ? snapshot : undefined;
       const paramSpec = model?.route.paramSpec;
-      const omitSingleN = workbench && paramSpec?.allowExplicitN === false;
+      // Canvas and drama freeze "generate" as the business action. Keep that intent
+      // in the request hash even when a reference needs the provider's edit endpoint.
+      const businessGeneration =
+        history !== undefined && model !== undefined && intent.operation === 'generate';
+      const useRouteDefaults = workbench || businessGeneration;
+      const omitSingleN = useRouteDefaults && paramSpec?.allowExplicitN === false;
       if (omitSingleN && intent.n !== undefined && intent.n !== 1) inputError();
       const parameters =
         usesToolDefaults && paramSpec
@@ -525,12 +533,14 @@ export function createGenerationAdmission(
               supportsEdit: paramSpec.supportedOperations.includes('edit'),
               allowGenerateReferences: paramSpec.allowGenerateReferences,
             })
-          : workbench && paramSpec?.requiresAsync
+          : useRouteDefaults && paramSpec?.requiresAsync && intent.async === undefined
             ? { ...intent, async: true }
             : intent;
       const { operation: requested, ids } = httpReferences ?? references(parameters);
       const requestedOperation =
-        requested ?? (!smartUpscale && (tool || history) ? 'edit' : undefined);
+        businessGeneration && ids.length > 0
+          ? undefined
+          : (requested ?? (!smartUpscale && (tool || history) ? 'edit' : undefined));
       const routeCandidates = (scene?.candidates ?? [model!]).flatMap((candidate) => {
         const route = candidate.route;
         const options = smartUpscale
@@ -563,6 +573,7 @@ export function createGenerationAdmission(
                 operation,
                 ids.length,
                 snapshot.defaultImageWatermark,
+                snapshot.providerKind,
               ),
             },
           ];
@@ -606,13 +617,19 @@ export function createGenerationAdmission(
           inputError();
         }
         const async = input.async ? capabilityMetadata.image?.async : undefined;
+        const modelRef =
+          'modelRef' in candidate
+            ? candidate.modelRef
+            : snapshot.providerKind === 'custom'
+              ? routeIdentity
+              : modelReference(modelKey);
         candidates.push({
           modelId,
           modelKey,
           vendor,
           profile,
           adaptationVersion,
-          modelRef: modelReference(modelKey),
+          modelRef,
           route,
           input,
           ...(async === undefined ? {} : { async }),
@@ -653,6 +670,9 @@ export function createGenerationAdmission(
         input: active.input,
         expiresAt: active.expiresAt,
         ...(history === undefined ? {} : { history }),
+        ...(businessGeneration && active.input.operation === 'edit'
+          ? { businessOperation: 'generate' }
+          : {}),
         ...(workbench ? { source } : {}),
         ...(sceneRouting === undefined ? {} : { sceneRouting }),
       };
@@ -668,11 +688,17 @@ export function createGenerationAdmission(
         )
       )
         inputError();
+      const { providerKind, providerConfigId, credentialVersion, credential, endpoint } = snapshot;
+      const account = {
+        providerConfigId,
+        credentialVersion,
+        ...(providerKind === undefined ? {} : { providerKind }),
+      };
       const admitted = {
-        providerConfigId: snapshot.providerConfigId,
+        ...account,
         providerRevision: snapshot.providerRevision,
-        credentialVersion: snapshot.credentialVersion,
         catalogVersion: snapshot.catalogVersion,
+        ...(endpoint === undefined ? {} : { endpoint }),
         ...imageCandidateAdmission(active),
       };
       tool?.signal.throwIfAborted();
@@ -683,11 +709,7 @@ export function createGenerationAdmission(
         hash,
         command,
         admitted,
-        model ?? {
-          providerConfigId: snapshot.providerConfigId,
-          credentialVersion: snapshot.credentialVersion,
-          credential: snapshot.credential,
-        },
+        { ...account, credential },
         existingRequest,
       );
       return store.imageGet(actor.userId, id);

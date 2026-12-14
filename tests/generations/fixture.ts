@@ -123,12 +123,15 @@ export async function generationFixture(
   };
   let store = new GenerationStore(new Pool({ connectionString: database.url }));
   let service: GenerationService | undefined;
-  const start = async (transports: GenerationTransports = { transport, asyncTransport }) => {
+  const start = async (
+    transports: GenerationTransports = { transport, asyncTransport },
+    getProvider: Parameters<typeof createGenerationService>[3] = () => provider,
+  ) => {
     service = await createGenerationService(
       store,
       objects,
       { dataDirectory: directory },
-      () => provider,
+      getProvider,
       transports,
     );
     return service;
@@ -144,6 +147,7 @@ export async function generationFixture(
     database,
     pool,
     provider,
+    providerStore,
     actor,
     modelRef,
     asyncModelRef,

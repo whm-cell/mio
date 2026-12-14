@@ -9,6 +9,7 @@ import {
   validateVideoParameters,
   videoCapabilityModes,
   videoBusinessCapabilities,
+  videoBusinessParameters,
   validateVideoRouteConfig,
   videoRouteRuntimeAvailable,
 } from '../../src/providers/onelink/video-route.ts';
@@ -329,6 +330,30 @@ it('keeps Vidu Q2 text and named subjects distinct from Q3 frame modes', () => {
   expect(validateVideoParameters(input({ mode: 'reference_subjects', subjects }), q3)).toBe(false);
 });
 
+it('counts missing Vidu markers against the private prompt limit and leaves other drivers unchanged', () => {
+  const routeQ2 = route('video-vidu-q2');
+  const parameters = input({
+    mode: 'reference_subjects',
+    subjects: [
+      { name: '船', images: [{ assetId: 'image-a' }] },
+      { name: '领队🐎', images: [{ assetId: 'image-b' }] },
+    ],
+  });
+  const suffix = '\n[@船]\n[@领队🐎]';
+  const prompt = '海'.repeat(
+    routeQ2.paramSpec.parameters!.maxPromptCodepoints - [...suffix].length,
+  );
+  const compiled = videoBusinessParameters(routeQ2, parameters, prompt);
+  expect(compiled.prompt).toBe(prompt + suffix);
+  expect(videoBusinessParameters(routeQ2, parameters, compiled.prompt)).toEqual(compiled);
+  expect(validateVideoParameters(compiled, routeQ2)).toBe(true);
+  expect(
+    validateVideoParameters(videoBusinessParameters(routeQ2, parameters, prompt + '🌊'), routeQ2),
+  ).toBe(false);
+  for (const model of ['veo-3.1', 'happyhorse-1.0-r2v'])
+    expect(videoBusinessParameters(route(model), parameters, prompt).prompt).toBe(prompt);
+});
+
 it('does not advertise Vidu ratios for modes where validation rejects them', () => {
   const q3 = route('video-viduq3-pro');
   const modes = videoCapabilityModes(q3, true);
@@ -443,6 +468,40 @@ it('restricts Veo to eight seconds and HappyHorse editing to its own parameters'
   expect(validateVideoParameters({ ...request, ratio: '16:9' }, edit)).toBe(false);
   expect(validateVideoParameters({ ...request, audioSetting: 'invented' }, edit)).toBe(false);
 });
+
+it.each([
+  [
+    'doubao-seedance-2.0',
+    { maxAudios: 3, maxInputs: 15, requiresVisual: true, maxTotalDurationMs: 15_000 },
+  ],
+  ['doubao-seedance-2-5-260628', { maxAudios: 10, maxInputs: 16, requiresVisual: false }],
+] as const)(
+  'projects reference audio limits only for supported %s full mode, outside the catalog',
+  (modelId, limits) => {
+    const ark = route(modelId);
+    const modes = videoCapabilityModes(ark, true, modelId);
+    expect(
+      modes.find(({ mode }) => mode === 'full')?.parameters.referenceAudioLimits,
+    ).toStrictEqual({
+      ...limits,
+      minDurationMs: 2000,
+      maxDurationMs: 15_000,
+      contentTypes: ['audio/mpeg', 'audio/wav'],
+    });
+    for (const entry of [
+      ...modes.filter(({ mode }) => mode !== 'full'),
+      ...videoCapabilityModes(ark, false, modelId),
+    ])
+      expect(entry.parameters).not.toHaveProperty('referenceAudioLimits');
+    expect(videoCapabilityModes(ark, true)).toStrictEqual(
+      ark.paramSpec.supportedModes.map((mode) => ({
+        mode,
+        supported: true,
+        parameters: ark.paramSpec.parameters,
+      })),
+    );
+  },
+);
 
 it('projects certified video only for Seedance full with a positive video and total input budget', () => {
   const seed = 'doubao-seedance-2-0';

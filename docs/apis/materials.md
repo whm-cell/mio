@@ -6,13 +6,15 @@
 
 ## 本域共同约定
 
-显式设置 `MIO_MATERIALS_ENABLED=true`，配置认证、供应商和 `MIO_ASSETS_DATABASE_URL`，先迁移 assets，再执行 `pnpm materials:migrate --apply`（本地 `pnpm migrate:dev materials --apply`）。素材域独立持池；仅素材管理且所有 COS 字段缺省时不注册资产 HTTP；任一 COS 字段出现则沿既有资产完整配置校验，部分配置失败。同一素材迁移建立 `mio_material_references` 并升级既有图片库，保留存量图片和在途引用。启动只读核查各表、确切全局上游唯一索引和 `image`／`video` 类型约束。缺结构或约束时启动报告错误。未启用时不注册本域。真人认证额外显式设置 `MIO_MATERIALS_PUBLIC_BASE_URL` 为可达 HTTPS origin（可含非默认 HTTPS 端口，不能有用户信息、路径、query 或 fragment）；缺省时素材管理和登记照常使用，不注册认证端点。不得从请求 Host 或既有生产认证域推导。执行当前 `materials:migrate` 显式增量建立 auth_sessions 表及审计列；启用公开认证时启动只读核验该表的列、owner/requestId 唯一约束、owner/group 复合 FK 及到期清理索引。已有会话表时，素材服务的到期清理也覆盖关闭认证入口的运行环境。
+显式设置 `MIO_MATERIALS_ENABLED=true`，配置认证、供应商和 `MIO_ASSETS_DATABASE_URL`，先迁移 assets，再执行 `pnpm materials:migrate --apply`（本地 `pnpm migrate:dev materials --apply`）。素材域独立持池；仅素材管理且所有 COS 字段缺省时不注册资产 HTTP；任一 COS 字段出现则沿既有资产完整配置校验，部分配置失败。同一素材迁移建立 `mio_material_references` 并升级既有图片库，保留存量图片和在途引用。启动只读核查各表、确切全局上游唯一索引和 `image`／`video` 类型约束。缺结构或约束时启动报告错误。未启用时不注册本域。真人认证使用[管理配置](admin.md#get-apiv1adminsettingsmaterial-auth)，无管理记录时才使用部署值 `MIO_MATERIALS_PUBLIC_BASE_URL`（可达 HTTPS origin，可含非默认端口，无用户信息、路径、query 或 fragment）。未开放管理路由的实例在启动时检查供应商库是否已有管理配置表，有表时同样读取管理配置。无管理配置表且无部署入口时不注册认证端点。不得从请求 Host 或既有生产认证域推导。执行当前 `materials:migrate` 显式增量建立会话表、审计列、公网入口列和可空的 `error_message` 列。已有会话的错误说明默认为空。已有管理配置表或指定部署入口时，启动只读核验该表的列、owner/requestId 唯一约束、owner/group 复合 FK 及到期清理索引。已有会话表时，素材服务的到期清理也覆盖关闭认证入口的运行环境。
 
-身份仅来自登录 Cookie，资源按 owner 查询；服务 Bearer 不授予用户身份。写入要求允许的精确 Origin 和 `application/json`，GET 提供 Origin 时也须匹配；OPTIONS 无需登录但须允许 Origin。JSON 为对象、8192 字节、10 秒，拒绝额外字段，读取正文前完成单次会话鉴权。响应均 `no-store`、`X-Request-Id`；错误 `{error:{code,message,requestId}}`。常见错误为 400 BODY_INVALID/QUERY_INVALID/CURSOR_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED/ORIGIN_REQUIRED/PROVIDER_RESOURCE_FORBIDDEN、404 NOT_FOUND/MATERIAL_NOT_FOUND、405 METHOD_NOT_ALLOWED、408 BODY_TIMEOUT、413 BODY_TOO_LARGE、415 JSON_REQUIRED、409 REVISION_CONFLICT/IDEMPOTENCY_CONFLICT/MATERIAL_BUSY/MATERIAL_GROUP_NOT_READY/RESOURCE_IN_USE/PROVIDER_UNAVAILABLE/UPSTREAM_RESOURCE_COLLISION、429 MATERIAL_QUERY_LIMITED（`Retry-After: 4`）、503 MATERIAL_UNAVAILABLE/UPSTREAM_RESULT_UNKNOWN/UPSTREAM_RESPONSE_INVALID/UPSTREAM_REJECTED/UPSTREAM_RATE_LIMITED。不返回密钥、密文、上游 ID、签名 URL 或供应商原始响应。
+身份仅来自登录 Cookie，资源按 owner 查询；服务 Bearer 不授予用户身份。写入要求允许的精确 Origin 和 `application/json`，GET 提供 Origin 时也须匹配；OPTIONS 无需登录但须允许 Origin。JSON 为对象、8192 字节、10 秒，拒绝额外字段，读取正文前完成单次会话鉴权。响应均 `no-store`、`X-Request-Id`；错误 `{error:{code,message,requestId}}`。常见错误为 400 BODY_INVALID/QUERY_INVALID/CURSOR_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED/ORIGIN_REQUIRED/PROVIDER_RESOURCE_FORBIDDEN、404 NOT_FOUND/MATERIAL_NOT_FOUND、405 METHOD_NOT_ALLOWED、408 BODY_TIMEOUT、413 BODY_TOO_LARGE、415 JSON_REQUIRED、409 REVISION_CONFLICT/IDEMPOTENCY_CONFLICT/MATERIAL_BUSY/MATERIAL_GROUP_NOT_READY/RESOURCE_IN_USE/PROVIDER_UNAVAILABLE/UPSTREAM_RESOURCE_COLLISION、429 MATERIAL_QUERY_LIMITED（`Retry-After: 4`）、503 MATERIAL_UNAVAILABLE/PROVIDER_UNAVAILABLE/UPSTREAM_RESULT_UNKNOWN/UPSTREAM_RESPONSE_INVALID/UPSTREAM_REJECTED/UPSTREAM_RATE_LIMITED。
+
+已登录接口的 `error.message` 和本人认证会话的 `errorMessage` 可返回经脱敏清洗的上游错误说明。仅提取匹配的火山方舟 OpenAPI 信封中的 `ResponseMetadata.Error.Message` 或 OneLink 网关直接拒绝时的 `error.message`。说明按纯文本展示，超过 300 个 Unicode 码点时保留前 300 个并追加省略号“…”。没有可公开的说明时，同步错误的 `message` 回退到 `code`，会话的 `errorMessage` 为 `null`。错误说明可保留供应商附带的请求编号。不得返回完整上游原始响应、密钥、Token、密文、上游资源 ID（`group-*`、`asset-*`）或签名 URL。公开手机回调页仅返回固定脱敏 HTML，不展示上游错误说明。
 
 `GroupView={groupId,type,name,authStatus,state,revision,materialCount,lastSyncedAt,lastSyncStatus,lastSyncErrorCode}`；type 为 real/aigc，authStatus 为 verified/not_applicable，state 为 creating/ready/unknown/deleting/deleted/failed，lastSyncStatus 为 running/succeeded/failed/null。`MaterialView={materialId,groupId,sourceAssetId,assetType,name,state,revision,lastSyncedAt,errorCode,pollAfterMs}`，assetType 为 image 或 video，state 为 registering/processing/active/rejected/unknown/deleting/deleted/failed；remote-only 来源 sourceAssetId 为 null，当前无预览 URL，processing 的 pollAfterMs 为 4000，其他为 0。`OperationView={operationId,kind,state,resultLocalId,errorCode,pollAfterMs}`，kind 只允许 create_group/register_material/delete_material_upstream/delete_group_upstream，state 为 creating/deleting/succeeded/failed/unknown，creating/deleting 的 pollAfterMs 为 3000，其他为 0。unknown 建组或素材登记已保存确切上游 ID 时可通过原 operation 精确复核恢复；无 ID 须人工核对，不能换 requestId 自动重发。
 
-本地 PG 是组归属唯一权威，严禁枚举上游共享组池或按名称认领。非空 `(provider_type,upstream_group_id)` 与 `(provider_type,upstream_asset_id)` 全局唯一，墓碑保留唯一身份。只对本人已知组执行组内同步；凭据轮换保留归属和历史，新出站使用 owner 当前启用且非 rejected 的账号级凭据，不依赖目录或模型。资源 403 不拒绝整个 provider，也不删除资源；精确 HTTP 404/ResourceNotFound 与 403 分开处理。
+本地 PG 是组归属唯一权威，严禁枚举上游共享组池或按名称认领。非空 `(provider_type,upstream_group_id)` 与 `(provider_type,upstream_asset_id)` 全局唯一，墓碑保留唯一身份。只对本人已知组执行组内同步；凭据轮换保留归属和历史，新出站使用 owner 当前启用且非 rejected 的账号级凭据，不依赖目录或模型。资源 403 不拒绝整个 provider，也不删除资源；仅匹配的 OpenAPI 信封中 HTTP 404 与 `ResourceNotFound` 同时成立才表示上游资源不存在。网关直接返回的 404 按 503 UPSTREAM_REJECTED 处理，不能据此删除本地资源。
 
 ### 视频生成中的认证素材引用
 
@@ -170,15 +172,17 @@ Seedance `full` 模式可以按[视频生成 HTTP 契约](compute.md#post-apiv1g
 
 ## POST /api/v1/materials/auth-sessions
 
-身份：当前登录 Cookie 用户，要求精确允许 Origin 与 JSON；未配置公开认证 origin 时返回 404。
+身份：当前登录 Cookie 用户，要求精确允许 Origin 与 JSON。
 
 输入：`{requestId,source:"materials",returnTarget:"materials"}`；小写 UUID v4，拒绝额外字段、任意 URL/owner/上游身份。相同本人 requestId/输入读回原会话，异输入 409 IDEMPOTENCY_CONFLICT。
 
-成功：201 AuthSessionView（pending/completed），未取得确定就绪为 202 原视图；`AuthSessionView={sessionId,state,expiresAt,pollAfterMs,errorCode,launchUrl?,groupId?}`，state 为 creating/pending/verifying/completed/failed/expired/unknown，非终态 pollAfterMs 3000。pending 或 unknown 且仍有已验证上游创建证明密文时返回本系统 HTTPS launchUrl；无 token 的 unknown 不提供重建/launch 权限。
+成功：201 AuthSessionView（pending/completed），未取得确定就绪为 202 原视图；`AuthSessionView={sessionId,state,expiresAt,pollAfterMs,errorCode,errorMessage,launchUrl?,groupId?,originChanged?}`，state 为 creating/pending/verifying/completed/failed/expired/unknown，非终态 pollAfterMs 3000。pending 或 unknown 有创建证明密文且能确定原入口时返回原 HTTPS launchUrl；无 token 的 unknown 不提供重建/launch 权限。仅 pending 且当前已启用的域名不同于原入口时，读取或恢复返回 `originChanged:true`，允许本人确认后另开新请求。迁移前无入口快照的旧会话不重新拼接二维码，已有链接仍可继续回跳和核验；当前可新建时，旧 pending 提供相同的手动重录提示。
 
-错误：配置未启用 404；供应商拒绝 409 PROVIDER_UNAVAILABLE；其余见共同约定。创建已发后超时/PG 失败保留 unknown，无自动第二次 Create；若有效返回证明已获得，fallback 保存原会话可恢复密文，fallback 同样失败或未得 token 则人工核对，不伪造恢复。
+会话保留 `errorCode: string | null`，新增 `errorMessage: string | null`。创建时网关明确拒绝（例如 HTTP 400）返回 202 和 `failed`，网关超时（408）或 5xx 返回 202 和 `unknown`。本人可用原请求或会话编号读回错误说明。会话创建成功、认证完成、过期或租约失效收敛时清空旧说明。
 
-副作用：先持久 creating 意图与 owner/凭据版本/固定协议/20 分钟期限，再单次 CreateVisualValidateSession。会话独立于 operations 表；H5Link 与 BytedToken 用 provider 同部署主密钥 AES-256-GCM 五元组加密，AAD 固定材料会话用途+owner/session/keyId，与旧凭据用途隔离；另保留 SHA-256 token_digest。经校验的上游 RequestId 仅在会话表用于单次动作审计，会话仍以本地 id 和原 token 摘要关联。返回/日志不含远端 URL、token、密文或 PII，不创建真人组直到服务端复核通过。
+错误：管理域启用但未配置或明确关闭时，新建返回 409 MATERIAL_AUTH_DISABLED，不发起上游调用。读取配置失败返回 503 MATERIAL_UNAVAILABLE，不回退至环境值；出站前账号凭据不可用时返回 409 PROVIDER_UNAVAILABLE。OneLink 网关返回 401 时，已创建的会话记录 PROVIDER_UNAVAILABLE，同步调用返回 503 PROVIDER_UNAVAILABLE。其余见共同约定。创建已发后超时/PG 失败保留 unknown，无自动第二次 Create；若有效返回证明已获得，fallback 保存原会话可恢复密文，fallback 同样失败或未得 token 则人工核对，不伪造恢复。
+
+副作用：按本人 requestId 恢复已有会话；新建时读取一次公网入口，与 creating 意图、owner、凭据版本、固定协议和 20 分钟期限一并持久化，再单次 CreateVisualValidateSession。二维码与回跳使用同一快照。会话独立于 operations 表；H5Link 与 BytedToken 用 provider 同部署主密钥 AES-256-GCM 五元组加密，AAD 固定材料会话用途+owner/session/keyId，与旧凭据用途隔离；另保留 SHA-256 token_digest。经校验的上游 RequestId 在会话表中单独记录，用于单次动作审计，会话仍以本地 id 和原 token 摘要关联。返回/日志不含上游 H5 链接、token、密文或 PII，不创建真人组直到服务端复核通过。
 
 ## GET /api/v1/materials/auth-sessions/{id}
 
@@ -190,7 +194,7 @@ Seedance `full` 模式可以按[视频生成 HTTP 契约](compute.md#post-apiv1g
 
 错误：他人会话统一 404 MATERIAL_NOT_FOUND；其余见共同约定。
 
-副作用：未到期且无失效租约时，本人状态和创建幂等读只查询一次，列限于状态视图、密文是否存在以及重放所需摘要。需要收敛时锁住原会话，再以数据库时刻核对会话期限与 creating/verifying 租约。会话到期转 expired 并清五元组，在会话有效期内失去租约转 unknown 并保留已有恢复证明。查询不解密、不联网。有效期固定为创建后 20 分钟，服务启动及健康运行时每 30 秒最多清理 100 条到期记录。停机期间的后台清理顺延至服务恢复。completed 保留脱敏结果、映射和重放所需 digest，完成事务立即清密文。
+副作用：未到期且无失效租约时，本人状态和创建幂等读只查一次会话表，列限于状态视图、原入口、密文是否存在以及重放所需摘要。仅 pending 需再读取当前管理配置判断入口是否变更。需要收敛时锁住原会话，再以数据库时刻核对会话期限与 creating/verifying 租约。会话到期转 expired 并清五元组，在会话有效期内失去租约转 unknown 并保留已有恢复证明。查询不解密、不联网。有效期固定为创建后 20 分钟，服务启动及健康运行时每 30 秒最多清理 100 条到期记录。停机期间的后台清理顺延至服务恢复。completed 保留脱敏结果、映射和重放所需 digest，完成事务立即清密文。
 
 ## POST /api/v1/materials/auth-sessions/{id}/refresh
 

@@ -3,6 +3,42 @@ import { once } from 'node:events';
 import { expect, it, vi } from 'vitest';
 import { chatTransport } from '../../src/integrations/onelink/chat.ts';
 
+it('forwards cancellation while waiting for OneLink response headers', async () => {
+  const controller = new AbortController();
+  const input = new Request('https://api.onelinkai.cloud/v1/chat/completions', {
+    method: 'POST',
+    body: '{}',
+    headers: { authorization: 'Bearer caller-key', 'x-api-key': 'caller-key' },
+    signal: controller.signal,
+    redirect: 'follow',
+  });
+  const dispatched = Promise.withResolvers<Request>();
+  const transport = vi.fn<typeof fetch>((outbound) => {
+    if (!(outbound instanceof Request)) throw new Error('fixture expects a Request');
+    const { signal } = outbound;
+    return new Promise<Response>((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      dispatched.resolve(outbound);
+    });
+  });
+  const facts = {};
+  const guarded = chatTransport('synthetic-key', '/v1/chat/completions', facts, transport);
+  const pending = guarded(input);
+  const outbound = await dispatched.promise;
+  controller.abort();
+  await expect(pending).rejects.toThrow('ONELINK_TRANSPORT_FAILED');
+  expect(outbound.signal.aborted).toBe(true);
+  expect(transport).toHaveBeenCalledOnce();
+  expect(outbound.redirect).toBe('error');
+  expect(outbound.headers.get('authorization')).toBe('Bearer synthetic-key');
+  expect(outbound.headers.has('x-api-key')).toBe(false);
+  expect(await outbound.text()).toBe('{}');
+  expect(input.redirect).toBe('follow');
+  expect(input.headers.get('authorization')).toBe('Bearer caller-key');
+  expect(input.headers.get('x-api-key')).toBe('caller-key');
+  expect(facts).toEqual({});
+});
+
 it('uses the actual fetch redirect refusal and never forwards authentication to the redirect target', async () => {
   let targetCalls = 0;
   let sourceCalls = 0;

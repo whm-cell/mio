@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { createServer, request as requestHttp } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { pathToFileURL } from 'node:url';
@@ -91,28 +92,42 @@ export function createMaterialAuthProxy(upstreamOrigin: string) {
   };
 }
 
+export async function startMaterialAuthProxy(target: string, port: number) {
+  if (target === `http://127.0.0.1:${port}`)
+    throw new Error('MATERIAL_AUTH_PROXY_TARGET: proxy and API ports must differ');
+  const server = createServer(createMaterialAuthProxy(target));
+  server.maxConnections = 16;
+  server.listen(port, '127.0.0.1');
+  try {
+    await once(server, 'listening');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw error;
+    throw new Error(
+      `MATERIAL_AUTH_PROXY_BUSY: 127.0.0.1:${port} 已被占用，请先检查真人认证代理端口`,
+      { cause: error },
+    );
+  }
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('MATERIAL_AUTH_PROXY_LISTENER');
+  console.log(
+    JSON.stringify({
+      event: 'MATERIAL_AUTH_PROXY_READY',
+      origin: `http://127.0.0.1:${address.port}`,
+      publicPaths: 'GET /api/v1/materials/auth-sessions/{UUID}/launch|complete',
+    }),
+  );
+  return () => {
+    server.close();
+    server.closeAllConnections();
+  };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const target = process.argv[2],
     port = Number(process.argv[3] ?? '0');
   if (!target || !Number.isInteger(port) || port < 0 || port > 65535)
     throw new Error('Usage: material-auth-proxy <http://127.0.0.1:port> [local-port]');
-  const server = createServer(createMaterialAuthProxy(target));
-  server.maxConnections = 16;
-  server.listen(port, '127.0.0.1', () => {
-    const address = server.address();
-    if (!address || typeof address === 'string') throw new Error('MATERIAL_AUTH_PROXY_LISTENER');
-    console.log(
-      JSON.stringify({
-        event: 'MATERIAL_AUTH_PROXY_READY',
-        origin: `http://127.0.0.1:${address.port}`,
-        publicPaths: 'GET /api/v1/materials/auth-sessions/{UUID}/launch|complete',
-      }),
-    );
-  });
-  const stop = () => {
-    server.close();
-    server.closeAllConnections();
-  };
+  const stop = await startMaterialAuthProxy(target, port);
   process.once('SIGTERM', stop);
   process.once('SIGINT', stop);
 }

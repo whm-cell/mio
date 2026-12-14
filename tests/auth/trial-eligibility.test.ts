@@ -86,7 +86,7 @@ beforeAll(async () => {
     },
   } as AdminService;
   const userHandler = createAuthHandler(config, auth);
-  const adminHandler = createAdminHandler(admin, [origin], undefined, undefined, auth);
+  const adminHandler = createAdminHandler(admin, [origin], undefined, undefined, auth, auth);
   server.on('request', (request, response) => {
     const path = request.url?.split('?')[0] ?? '';
     if (path.startsWith('/api/v1/admin/')) void adminHandler(request, response);

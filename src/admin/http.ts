@@ -585,8 +585,8 @@ export function createAdminHandler(
   allowedOrigins: readonly string[],
   computeHandler?: (request: IncomingMessage, response: ServerResponse) => Promise<void>,
   notifications?: NotificationService,
-  trial?: TrialBenefits,
   auth?: Authentication,
+  trial?: TrialBenefits,
 ) {
   const origins = new Set(allowedOrigins);
 

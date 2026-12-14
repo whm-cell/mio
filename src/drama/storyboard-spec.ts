@@ -1,6 +1,11 @@
 import { extractStrictJson } from '../prompts/contracts.ts';
 import { LONG_STRUCTURED_OUTPUT_BUDGET, STRUCTURED_OUTPUT_BUDGET } from '../prompts/budget.ts';
-import type { ParseResult, PromptInput, StructuredPromptSpec } from '../prompts/contracts.ts';
+import type {
+  ParseResult,
+  PromptInput,
+  StructuredPromptSpec,
+  ValidationIssue,
+} from '../prompts/contracts.ts';
 import { formatDataBlock } from '../prompts/envelope.ts';
 import {
   storyboardGenerationSystem,
@@ -11,12 +16,14 @@ import { createRefTable } from '../prompts/refs.ts';
 import {
   encodeShotText,
   exactModelFields,
+  generationShotInstructions,
   invalidShot,
   isShotField,
+  MAX_STORYBOARD_ISSUES,
   modelRecord,
   parseShotContent,
   promptShot,
-  shotFieldInstructions,
+  reworkShotInstructions,
   shotSubjectMentions,
   subjectTable,
   validModelString,
@@ -87,7 +94,9 @@ function withRepair<TInput, TOutput>(
       return {
         prompt:
           spec.buildInput(input).prompt +
-          '\n修复 JSON，按可验收要求修正画面细节和参数，保留原有主体、目标和剧本对白。\n' +
+          '\n对照 validation_issues 中每条诊断的 path、code 和 message，逐条修正 invalid_output。' +
+          '检查全部镜头，补齐缺键、删除多余键、纠正类型和字段值错误，满足镜头参数要求。' +
+          '保留原有剧情、主体引用和剧本对白，仅返回修正后的完整 JSON。\n' +
           formatDataBlock('invalid_output', raw) +
           '\n' +
           formatDataBlock('validation_issues', JSON.stringify(issues)),
@@ -101,7 +110,7 @@ function withRepair<TInput, TOutput>(
 export function storyboardGenerateSpec(
   requirements?: StoryboardRequirements,
 ): StructuredPromptSpec<StoryboardGeneratePromptInput, readonly GenerationContent[]> {
-  const system = storyboardGenerationSystem(GENERATION_SCHEMA, shotFieldInstructions);
+  const system = storyboardGenerationSystem(GENERATION_SCHEMA, generationShotInstructions);
   return withRepair({
     templateVersion: 'drama.storyboard_generate@v1',
     minOutputTokens: 512,
@@ -128,13 +137,14 @@ export function storyboardGenerateSpec(
             : '') +
           (input.existingShots === undefined
             ? ''
-            : '这是整集重做。按旧镜号逐镜参照既有画面与参数，优先落实本轮要求。区分整集镜数或总时长、各镜默认参数、指定镜号的覆盖；指定镜号的参数不套给其他镜头。分块时仅编排本段剧本。\n' +
+            : '这是整集重做。按旧镜号逐镜参照既有画面与参数，禁止复制 existing_storyboard_parameters 中的 shotNumber。优先落实本轮要求。区分整集镜数或总时长、各镜默认参数、指定镜号的覆盖；指定镜号的参数不套给其他镜头。分块时仅编排本段剧本。\n' +
               formatDataBlock(
                 'existing_storyboard_parameters',
                 encodeShotText(JSON.stringify(input.existingShots), refs),
               ) +
               '\n') +
-          formatDataBlock('episode_text', encodeShotText(input.text, refs)),
+          formatDataBlock('episode_text', encodeShotText(input.text, refs)) +
+          '\n每镜严格按系统模板的 15 键 JSON 骨架输出，禁止 shotNumber，ambientSound 须为字符串。',
       };
     },
     parseAndValidate: (raw, input) =>
@@ -174,9 +184,14 @@ function parseGeneration(
       }
     : requirements;
   const shots: GenerationContent[] = [];
+  const issues: ValidationIssue[] = [];
   for (const [index, shot] of value.shots.entries()) {
+    if (issues.length >= MAX_STORYBOARD_ISSUES) break;
     const parsed = parseShotContent(shot, refs, characters, ['shots', index], true);
-    if (!parsed.ok) return parsed;
+    if (!parsed.ok) {
+      issues.push(...parsed.issues.slice(0, MAX_STORYBOARD_ISSUES - issues.length));
+      continue;
+    }
     // Complete mode requires exactly the whitelist and parses every supplied field.
     const content = parsed.value as StoryboardTaskContent;
     const issue = shotRequirementIssue(
@@ -185,9 +200,10 @@ function parseGeneration(
       ['shots', index],
       input.partial ? undefined : index + 1,
     );
-    if (issue !== undefined) return { ok: false, issues: [issue] };
-    shots.push({ ...content, subjectIds: subjectIds(content) });
+    if (issue !== undefined) issues.push(issue);
+    if (!issues.length) shots.push({ ...content, subjectIds: subjectIds(content) });
   }
+  if (issues.length) return { ok: false, issues };
   const issue = input.partial ? undefined : generationTotalsIssue(requirements, shots);
   if (issue !== undefined) return { ok: false, issues: [issue] };
   return { ok: true, value: shots };
@@ -235,7 +251,7 @@ function reworkInput(input: StoryboardReworkPromptInput): PromptInput {
   const shots = shotTable(input);
   return {
     system:
-      storyboardReworkSystem(REWORK_SCHEMA, shotFieldInstructions, input.mode) +
+      storyboardReworkSystem(REWORK_SCHEMA, reworkShotInstructions, input.mode) +
       (input.allowedFields === undefined
         ? ''
         : '\n每镜的 allowedChanges 是已确认的字段，仅可写入或清空其中的字段，保留其余字段原文。'),

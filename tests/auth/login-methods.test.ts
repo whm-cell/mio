@@ -238,6 +238,11 @@ beforeAll(async () => {
     {
       config: {
         environment: 'test',
+        verifierMode: 'local_unverified',
+        issuer: null,
+        introspectUrl: null,
+        loginMode: 'legacy',
+        phoneAutoAccount: true,
         encryptionKey: 'synthetic-test-only-enc-key-32ch',
         authorizeUrl: 'https://scenic.wanlian.cloud/authorize',
         registerUrl: 'https://api-test.wanlian.cloud/sso/client/register',

@@ -6,13 +6,14 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { getMigrations } from 'better-auth/db/migration';
 import { Pool } from 'pg';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   authOptions,
   readAuthConfig,
   resolveAllowedOneLinkClientIds,
 } from '../../src/auth/config.ts';
 import type { AuthRuntimePolicy, OneLinkSsoRuntimePolicy } from '../../src/auth/config.ts';
+import { oneLinkPendingSchema } from '../../src/auth/onelink-store.ts';
 import { createAuthHandler } from '../../src/auth/http.ts';
 import { createAuthentication } from '../../src/auth/service.ts';
 import type { Authentication } from '../../src/auth/service.ts';
@@ -42,6 +43,11 @@ const smsSender = async (phone: string, code: string) => {
 
 const oneLinkConfig: OneLinkSsoConfig = {
   environment: 'test',
+  verifierMode: 'local_unverified',
+  issuer: null,
+  introspectUrl: null,
+  loginMode: 'legacy',
+  phoneAutoAccount: true,
   encryptionKey: SYNTHETIC_ENC_KEY,
   authorizeUrl: 'https://scenic.wanlian.cloud/authorize',
   registerUrl: 'https://api-test.wanlian.cloud/sso/client/register',
@@ -2596,3 +2602,518 @@ describe('Unit 3: POST /api/auth/onelink/existing/send-otp & POST /api/auth/onel
     }
   });
 });
+
+describe('online OneLink login and verified phone ownership', () => {
+  const upstream = createServer();
+  const oldConfig = { ...oneLinkConfig };
+  let phone: string;
+  let nextPhone = 13955000000;
+  let requests: number;
+  let hold: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+  let endpoint: string;
+  beforeAll(async () => {
+    upstream.on('request', (req, res) => {
+      requests++;
+      req.resume();
+      const done = () =>
+        res.end(
+          JSON.stringify({
+            data: {
+              active: true,
+              userDetails: {
+                phone,
+                nickname: '  万联昵称  ',
+                avatarUrl: 'https://cdn.example.test/avatar.png',
+              },
+            },
+          }),
+        );
+      if (hold) void hold.promise.then(done);
+      else done();
+    });
+    upstream.listen(0, '127.0.0.1');
+    await once(upstream, 'listening');
+    const addr = upstream.address();
+    if (!addr || typeof addr === 'string') throw new Error('missing test address');
+    endpoint = 'http://127.0.0.1:' + addr.port + '/getUserInfo';
+  });
+  beforeEach(() => {
+    requests = 0;
+    phone = String(++nextPhone);
+    Object.assign(oneLinkConfig, {
+      verifierMode: 'introspect',
+      introspectUrl: endpoint,
+      loginMode: 'direct',
+    });
+  });
+  afterEach(() => {
+    hold?.resolve();
+    hold = undefined;
+    Object.assign(oneLinkConfig, oldConfig);
+  });
+  afterAll(async () => {
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  });
+
+  async function bindSubject(userId: string, subject: string) {
+    await pool.query(
+      `INSERT INTO "account" (id,"accountId","providerId","userId","createdAt","updatedAt")
+      VALUES ($1,$2,'onelink',$3,now(),now())`,
+      [randomUUID(), subject, userId],
+    );
+  }
+
+  function auto(candidate: { pendingCookie: string; candidateToken: string }) {
+    return call('/api/auth/onelink/complete', {
+      cookie: candidate.pendingCookie,
+      body: {
+        action: 'auto_phone',
+        candidateToken: candidate.candidateToken,
+      },
+    });
+  }
+
+  async function expectCleared(candidateToken: string, status: string) {
+    const result = await pool.query(
+      `SELECT status,"candidatePhone","candidateNickname","candidateAvatarUrl"
+      FROM "mioOneLinkPending" WHERE "candidateToken"=$1`,
+      [candidateToken],
+    );
+    expect(result.rows).toEqual([
+      { status, candidatePhone: null, candidateNickname: null, candidateAvatarUrl: null },
+    ]);
+  }
+
+  it('claims before network I/O and preserves the winner cookie during a duplicate callback', async () => {
+    const cookie = cookieHeader(
+      await call('/api/auth/onelink/start', { body: { intent: 'login' } }),
+    );
+    const path = '/api/auth/callback/onelink?access_token=' + makeJwt({ sub: randomUUID() });
+    hold = Promise.withResolvers<void>();
+    const first = call(path, { cookie, origin: false });
+    await vi.waitFor(() => expect(requests).toBe(1));
+    expect((await pool.query('SELECT status FROM "mioOneLinkPending"')).rows).toEqual([
+      { status: 'verifying' },
+    ]);
+    const duplicate = await call(path, { cookie, origin: false });
+    expect(duplicate.headers.get('location')).toBe('/?onelink_result=invalid_state');
+    expect(duplicate.headers.get('set-cookie')).toBeNull();
+    hold.resolve();
+    expect((await first).headers.get('location')).toBe('/?onelink_result=choose_account');
+    expect(requests).toBe(1);
+    expect((await call('/api/auth/onelink/pending', { cookie })).status).toBe(200);
+  });
+
+  it('rejects absent tokens, strict mode and production local verification before any upstream call', async () => {
+    for (const [mode, query] of [
+      ['introspect', 'openId=x&secret=y'],
+      ['strict', 'access_token=opaque'],
+      ['local_unverified', 'access_token=' + makeJwt({ sub: 'forged' })],
+    ]) {
+      Object.assign(oneLinkConfig, { verifierMode: mode, environment: 'production' });
+      const cookie = cookieHeader(
+        await call('/api/auth/onelink/start', { body: { intent: 'login' } }),
+      );
+      const cb = await call('/api/auth/callback/onelink?' + query, { cookie, origin: false });
+      expect(cb.headers.get('location')).toBe('/?onelink_result=invalid_token');
+    }
+    expect(requests).toBe(0);
+    expect(
+      (await pool.query(`SELECT id FROM "mioOneLinkPending" WHERE status='rejected'`)).rowCount,
+    ).toBe(3);
+  });
+
+  it('merges into a verified phone account only on POST without replacing name or avatar', async () => {
+    const owner = await createPhoneUser(phone);
+    const prior = await pool.query('SELECT name,image FROM "user" WHERE id=$1', [owner.userId]);
+    const before = await countUsersAndAccounts();
+    const candidate = await stageLoginCandidate(randomUUID());
+    expect(await countUsersAndAccounts()).toEqual(before);
+    const pending = await (
+      await call('/api/auth/onelink/pending', { cookie: candidate.pendingCookie })
+    ).json();
+    expect(pending).toMatchObject({
+      autoPhoneEligible: true,
+      phoneMasked: phone.slice(0, 3) + '****' + phone.slice(-4),
+    });
+    expect(JSON.stringify(pending)).not.toContain(phone);
+    const extra = await call('/api/auth/onelink/complete', {
+      cookie: candidate.pendingCookie,
+      body: {
+        action: 'auto_phone',
+        candidateToken: candidate.candidateToken,
+        phoneNumber: phone,
+      },
+    });
+    expect(extra.status).toBe(400);
+    expect((await auto({ ...candidate, candidateToken: 'wrong' })).status).toBe(400);
+    const res = await auto(candidate);
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect(await res.json()).toEqual({
+      status: true,
+      action: 'auto_phone',
+      userId: owner.userId,
+      accountAction: 'merged',
+      phoneBound: true,
+    });
+    expect(await (await call('/api/v1/me', { cookie: cookieHeader(res) })).json()).toMatchObject({
+      userId: owner.userId,
+    });
+    expect(
+      (await pool.query('SELECT name,image FROM "user" WHERE id=$1', [owner.userId])).rows,
+    ).toEqual(prior.rows);
+    expect(await countUsersAndAccounts()).toEqual({
+      users: before.users,
+      accounts: before.accounts + 1,
+    });
+    await expectCleared(candidate.candidateToken, 'completed');
+    expect((await auto(candidate)).status).toBe(409);
+  });
+
+  it('creates a verified phone user with a profile and retries a real concurrent displayId collision', async () => {
+    const candidate = await stageLoginCandidate(randomUUID());
+    const existing = await createEmailUser();
+    const locker = await pool.connect();
+    // Force only the first INSERT to contend with an uncommitted displayId. nextval survives savepoint rollback.
+    await pool.query(`CREATE SEQUENCE ol_collision;
+      CREATE FUNCTION ol_first_collision() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF nextval('ol_collision')=1 THEN NEW."displayId"='mio_collision'; END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER ol_first_collision BEFORE INSERT ON "user" FOR EACH ROW EXECUTE FUNCTION ol_first_collision()`);
+    try {
+      await locker.query('BEGIN');
+      await locker.query(`UPDATE "user" SET "displayId"='mio_collision' WHERE id=$1`, [
+        existing.userId,
+      ]);
+      const xid = (await locker.query('SELECT pg_current_xact_id()::text AS xid')).rows[0].xid;
+      const operation = auto(candidate);
+      await waitForTransactionLock(xid);
+      await locker.query('COMMIT');
+      const res = await operation;
+      expect(res.status, await res.clone().text()).toBe(200);
+      const result = (await res.json()) as { userId: string };
+      expect(result).toMatchObject({
+        action: 'auto_phone',
+        accountAction: 'created',
+        phoneBound: true,
+      });
+      expect(
+        (
+          await pool.query(
+            `SELECT "displayId", "phoneNumber","phoneNumberVerified",name,image
+        FROM "user" WHERE id=$1`,
+            [result.userId],
+          )
+        ).rows,
+      ).toEqual([
+        {
+          displayId: expect.stringMatching(/^miioo_\d{6}$/),
+          phoneNumber: '+86' + phone,
+          phoneNumberVerified: true,
+          name: '万联昵称',
+          image: 'https://cdn.example.test/avatar.png',
+        },
+      ]);
+      expect((await pool.query('SELECT last_value FROM ol_collision')).rows[0].last_value).toBe(
+        '2',
+      );
+      await expectCleared(candidate.candidateToken, 'completed');
+    } finally {
+      await locker.query('ROLLBACK');
+      locker.release();
+      await pool.query(
+        'DROP TRIGGER ol_first_collision ON "user"; DROP FUNCTION ol_first_collision(); DROP SEQUENCE ol_collision',
+      );
+    }
+  });
+
+  it.each([true, false])(
+    'supplements an existing binding on POST only, occupied phone = %s',
+    async (occupied) => {
+      const owner = await createEmailUser();
+      const sub = randomUUID();
+      await bindSubject(owner.userId, sub);
+      if (occupied) await createPhoneUser(phone);
+      const candidate = await stageLoginCandidate(sub);
+      const read = async () =>
+        (await pool.query('SELECT "phoneNumber" FROM "user" WHERE id=$1', [owner.userId])).rows[0]
+          .phoneNumber;
+      expect(await read()).toBeNull();
+      const res = await auto(candidate);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        userId: owner.userId,
+        accountAction: occupied ? 'merge_blocked' : 'bound_phone',
+        phoneBound: !occupied,
+      });
+      expect(await read()).toBe(occupied ? null : '+86' + phone);
+      await expectCleared(candidate.candidateToken, 'completed');
+      if (!occupied) {
+        const cookie = cookieHeader(
+          await call('/api/auth/onelink/start', { body: { intent: 'login' } }),
+        );
+        const cb = await call('/api/auth/callback/onelink?access_token=' + makeJwt({ sub }), {
+          cookie,
+          origin: false,
+        });
+        expect(cb.headers.get('location')).toBe('/?onelink_result=logged_in');
+        expect(findSetCookie(cb, 'mio.session_token')).toBeDefined();
+      }
+    },
+  );
+
+  it.each(['unverified', 'other_binding', 'disabled', 'bound_disabled'])(
+    'protects a %s account and retains a usable manual candidate on conflict',
+    async (reason) => {
+      const owner = await createPhoneUser(phone);
+      const sub = randomUUID();
+      if (reason === 'unverified')
+        await pool.query('UPDATE "user" SET "phoneNumberVerified"=false WHERE id=$1', [
+          owner.userId,
+        ]);
+      if (reason === 'other_binding') await bindSubject(owner.userId, randomUUID());
+      if (reason === 'bound_disabled') {
+        await bindSubject(owner.userId, sub);
+        await pool.query('UPDATE "user" SET "phoneNumber"=NULL WHERE id=$1', [owner.userId]);
+      }
+      const candidate = await stageLoginCandidate(sub);
+      const disabled = reason.endsWith('disabled');
+      if (disabled) await auth.setUserDisabled(owner.userId, true);
+      const before = await countUsersAndAccounts();
+      const res = await auto(candidate);
+      expect(res.status).toBe(disabled ? 403 : 409);
+      expect(await res.json()).toMatchObject({
+        code: disabled ? 'ACCOUNT_DISABLED' : 'ONELINK_ACCOUNT_MERGE_BLOCKED',
+      });
+      expect(findSetCookie(res, 'mio.session_token')).toBeUndefined();
+      expect(await countUsersAndAccounts()).toEqual(before);
+      expect(
+        await (await call('/api/auth/onelink/pending', { cookie: candidate.pendingCookie })).json(),
+      ).toMatchObject({ candidateToken: candidate.candidateToken });
+      if (!disabled) {
+        const manual = await call('/api/auth/onelink/complete', {
+          cookie: candidate.pendingCookie,
+          body: { action: 'create', candidateToken: candidate.candidateToken },
+        });
+        expect(manual.status).toBe(200);
+        await expectCleared(candidate.candidateToken, 'completed');
+      }
+    },
+  );
+
+  it('refuses a candidate staged before unlink and cannot recreate the binding', async () => {
+    const owner = await createEmailUser();
+    const sub = randomUUID();
+    await bindSubject(owner.userId, sub);
+    const candidate = await stageLoginCandidate(sub);
+    const unlink = await call('/api/v1/me/onelink', { method: 'DELETE', cookie: owner.cookie });
+    expect(unlink.status, await unlink.clone().text()).toBe(200);
+    const before = await countUsersAndAccounts();
+    const res = await auto(candidate);
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ code: 'ONELINK_PENDING_INVALID' });
+    expect(await countUsersAndAccounts()).toEqual(before);
+  });
+
+  it('does not accept auto_phone for bind, disabled automation or an unverified identity', async () => {
+    const owner = await createEmailUser();
+    const bind = await stageBindCandidate(owner.cookie, randomUUID());
+    const cookie = joinCookies(bind.pendingCookie, owner.cookie);
+    expect(await (await call('/api/auth/onelink/pending', { cookie })).json()).toMatchObject({
+      autoPhoneEligible: false,
+      phoneMasked: null,
+    });
+    expect((await auto({ ...bind, pendingCookie: cookie })).status).toBe(400);
+    await expectCleared(bind.candidateToken, 'candidate_ready');
+    Object.assign(oneLinkConfig, { phoneAutoAccount: false });
+    const off = await stageLoginCandidate(randomUUID());
+    expect(
+      await (await call('/api/auth/onelink/pending', { cookie: off.pendingCookie })).json(),
+    ).toMatchObject({ autoPhoneEligible: false });
+    expect((await auto(off)).status).toBe(400);
+    await call('/api/auth/onelink/cancel', { cookie: off.pendingCookie, body: {} });
+    await expectCleared(off.candidateToken, 'cancelled');
+    Object.assign(oneLinkConfig, oldConfig);
+    const local = await stageLoginCandidate(randomUUID());
+    expect((await auto(local)).status).toBe(400);
+    await expectCleared(local.candidateToken, 'candidate_ready');
+  });
+
+  it('clears at most 100 expired profiles per callback, preserving live candidates', async () => {
+    const expired = await stageLoginCandidate(randomUUID());
+    const live = await stageLoginCandidate(randomUUID());
+    await pool.query(
+      `UPDATE "mioOneLinkPending" SET "expiresAt"=now()-interval '1 minute' WHERE "candidateToken"=$1`,
+      [expired.candidateToken],
+    );
+    await pool.query(
+      `INSERT INTO "mioOneLinkPending"(id,"tokenDigest",intent,status,"returnPath","candidatePhone","createdAt","updatedAt","expiresAt")
+      SELECT i::text, i::text,'login','candidate_ready','/', $1, now(),now(),now()-interval '1 second' FROM generate_series(1,100) i`,
+      ['+86' + phone],
+    );
+    const late = await call('/api/auth/callback/onelink?unauthorized=true', {
+      cookie: expired.pendingCookie,
+      origin: false,
+    });
+    expect(late.headers.get('location')).toContain('invalid_state');
+    await expectCleared(expired.candidateToken, 'candidate_ready');
+    expect(
+      (await pool.query('SELECT id FROM "mioOneLinkPending" WHERE "candidatePhone" IS NOT NULL'))
+        .rowCount,
+    ).toBe(2);
+    expect((await auto(live)).status).toBe(200);
+  });
+
+  it.each([false, true])(
+    'handles a concurrent phone uniqueness conflict without an orphan, existing binding = %s',
+    async (bound) => {
+      const owner = await createEmailUser();
+      const sub = randomUUID();
+      const existing = bound ? await createEmailUser() : null;
+      if (existing) await bindSubject(existing.userId, sub);
+      const candidate = await stageLoginCandidate(sub);
+      const locker = await pool.connect();
+      const before = await countUsersAndAccounts();
+      try {
+        await locker.query('BEGIN');
+        await locker.query(
+          'UPDATE "user" SET "phoneNumber"=$2,"phoneNumberVerified"=true WHERE id=$1',
+          [owner.userId, '+86' + phone],
+        );
+        const xid = (await locker.query('SELECT pg_current_xact_id()::text AS xid')).rows[0].xid;
+        const operation = auto(candidate);
+        await waitForTransactionLock(xid);
+        await locker.query('COMMIT');
+        const res = await operation;
+        if (existing) {
+          expect(res.status, await res.clone().text()).toBe(200);
+          expect(await res.json()).toMatchObject({
+            userId: existing.userId,
+            accountAction: 'merge_blocked',
+            phoneBound: false,
+          });
+          expect(
+            await (await call('/api/v1/me', { cookie: cookieHeader(res) })).json(),
+          ).toMatchObject({ userId: existing.userId });
+          await expectCleared(candidate.candidateToken, 'completed');
+          expect(await countUsersAndAccounts()).toEqual(before);
+          return;
+        }
+        expect(res.status, await res.clone().text()).toBe(409);
+        expect(await res.json()).toMatchObject({ code: 'ONELINK_ACCOUNT_MERGE_BLOCKED' });
+        expect(await countUsersAndAccounts()).toEqual(before);
+        expect(
+          (await call('/api/auth/onelink/pending', { cookie: candidate.pendingCookie })).status,
+        ).toBe(200);
+      } finally {
+        await locker.query('ROLLBACK');
+        locker.release();
+      }
+    },
+  );
+
+  it('rolls back the losing user when two verified candidates race for one subject', async () => {
+    const sub = randomUUID();
+    const first = await stageLoginCandidate(sub);
+    phone = '136' + phone.slice(3);
+    const second = await stageLoginCandidate(sub);
+    const before = await countUsersAndAccounts();
+    const locker = await pool.connect();
+    try {
+      await locker.query('BEGIN');
+      await locker.query('SELECT id FROM "mioOneLinkPending" FOR UPDATE');
+      const pid = (await locker.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+      const both = Promise.all([auto(first), auto(second)]);
+      await vi.waitFor(async () => {
+        expect(
+          (
+            await pool.query(
+              'SELECT pid FROM pg_stat_activity WHERE $1::int=ANY(pg_blocking_pids(pid))',
+              [pid],
+            )
+          ).rowCount,
+        ).toBe(2);
+      });
+      await locker.query('COMMIT');
+      const responses = await both;
+      expect(responses.map((r) => r.status).sort()).toEqual([200, 409]);
+      expect(await responses.find((r) => r.status === 409)!.json()).toMatchObject({
+        code: 'ONELINK_ALREADY_BOUND',
+      });
+      expect(await countUsersAndAccounts()).toEqual({
+        users: before.users + 1,
+        accounts: before.accounts + 1,
+      });
+    } finally {
+      await locker.query('ROLLBACK');
+      locker.release();
+    }
+  });
+});
+
+it('migrates the previous pending table by exactly four nullable columns, retaining existing rows', async () => {
+  const fixture = await authDatabase();
+  const db = new Pool({ connectionString: fixture.url });
+  try {
+    const env = {
+      MIO_AUTH_BASE_URL: origin,
+      MIO_AUTH_SECRET: AUTH_SECRET,
+      MIO_AUTH_DATABASE_URL: fixture.url,
+    };
+    const config = readAuthConfig(env)!;
+    const old = authOptions(config, db);
+    const extra = [
+      'candidatePhone',
+      'candidateNickname',
+      'candidateAvatarUrl',
+      'candidateIdentityTrust',
+    ];
+    const fields = Object.fromEntries(
+      Object.entries(oneLinkPendingSchema.mioOneLinkPending.fields).filter(
+        ([key]) => !extra.includes(key),
+      ),
+    );
+    old.plugins = old.plugins?.map((plugin) =>
+      plugin.id === 'mio-onelink'
+        ? { ...plugin, schema: { mioOneLinkPending: { fields } } }
+        : plugin,
+    );
+    await (await getMigrations(old)).runMigrations();
+    await db.query(`INSERT INTO "mioOneLinkPending" (id,"tokenDigest",intent,status,"returnPath","createdAt","updatedAt","expiresAt")
+      VALUES ('old','digest','login','started','/',now(),now(),now()+interval '10 minutes')`);
+    const migration = await getMigrations(authOptions(config, db));
+    expect((await migration.compileMigrations()).trim().split(/;\s*/).filter(Boolean)).toEqual(
+      extra.map((column) => 'alter table "mioOneLinkPending" add column "' + column + '" text'),
+    );
+    for (let round = 0; round < 2; round++) {
+      const migrate = spawnSync(process.execPath, ['scripts/service/migrate-auth.ts', '--apply'], {
+        env,
+        encoding: 'utf8',
+        timeout: 30000,
+      });
+      expect(migrate.status, migrate.stderr).toBe(0);
+    }
+    expect(
+      (
+        await db.query(`SELECT id,status,"candidatePhone","candidateNickname","candidateAvatarUrl","candidateIdentityTrust"
+      FROM "mioOneLinkPending"`)
+      ).rows,
+    ).toEqual([
+      {
+        id: 'old',
+        status: 'started',
+        candidatePhone: null,
+        candidateNickname: null,
+        candidateAvatarUrl: null,
+        candidateIdentityTrust: null,
+      },
+    ]);
+    expect((await getMigrations(authOptions(config, db))).toBeAdded).toHaveLength(0);
+  } finally {
+    await db.end();
+    await fixture.close();
+  }
+}, 30000);

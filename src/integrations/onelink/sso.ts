@@ -10,6 +10,8 @@ const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 const ROUTER_CLIENT_ID = 'routerClientId';
 const DEFAULT_REGISTER_TIMEOUT_MS = 10_000;
 const MAX_REGISTER_RESPONSE_BYTES = 32 * 1024;
+const DEFAULT_INTROSPECT_TIMEOUT_MS = 8_000;
+const MAX_VERIFY_RESPONSE_BYTES = 64 * 1024;
 const MAX_JWT_LENGTH = 16 * 1024;
 const MAX_JWT_SUB_LENGTH = 256;
 const AES_GCM_IV_BYTES = 12;
@@ -26,6 +28,11 @@ export interface OneLinkSsoConfig {
   readonly registerUrl: string;
   readonly clientName: string;
   readonly appName: string;
+  readonly verifierMode: 'strict' | 'introspect' | 'local_unverified';
+  readonly introspectUrl: string | null;
+  readonly issuer: string | null;
+  readonly loginMode: 'direct' | 'legacy';
+  readonly phoneAutoAccount: boolean;
 }
 
 export type OneLinkSsoRegisterTransport = (url: string, options: RequestInit) => Promise<Response>;
@@ -136,7 +143,38 @@ export function readOneLinkSsoConfig(
     throw new Error('ONELINK_SSO_CONFIG: invalid MIO_ONELINK_SSO_ENV');
   }
 
+  const verifierMode = env.MIO_ONELINK_SSO_VERIFIER_MODE ?? 'strict';
+  if (
+    verifierMode !== 'strict' &&
+    verifierMode !== 'introspect' &&
+    verifierMode !== 'local_unverified'
+  ) {
+    throw new Error('ONELINK_SSO_CONFIG: invalid MIO_ONELINK_SSO_VERIFIER_MODE');
+  }
+  const endpoint = env.MIO_ONELINK_SSO_INTROSPECT_URL;
+  const introspectUrl =
+    verifierMode === 'introspect' || endpoint !== undefined
+      ? parseOneLinkEndpointUrl(endpoint, 'MIO_ONELINK_SSO_INTROSPECT_URL')
+      : null;
+  const issuer = env.MIO_ONELINK_SSO_ISSUER;
+  if (issuer !== undefined && (!issuer.trim() || CONTROL_CHARS.test(issuer))) {
+    throw new Error('ONELINK_SSO_CONFIG: invalid MIO_ONELINK_SSO_ISSUER');
+  }
+  const loginMode = env.MIO_ONELINK_SSO_LOGIN_MODE ?? 'direct';
+  if (loginMode !== 'direct' && loginMode !== 'legacy') {
+    throw new Error('ONELINK_SSO_CONFIG: invalid MIO_ONELINK_SSO_LOGIN_MODE');
+  }
+  const phoneAutoAccount = env.MIO_ONELINK_SSO_PHONE_AUTO_ACCOUNT ?? 'true';
+  if (phoneAutoAccount !== 'true' && phoneAutoAccount !== 'false') {
+    throw new Error('ONELINK_SSO_CONFIG: invalid MIO_ONELINK_SSO_PHONE_AUTO_ACCOUNT');
+  }
+
   return {
+    verifierMode,
+    introspectUrl,
+    issuer: issuer?.trim() ?? null,
+    loginMode,
+    phoneAutoAccount: phoneAutoAccount === 'true',
     environment,
     encryptionKey,
     authorizeUrl,
@@ -183,7 +221,7 @@ function isValidClientId(value: unknown, encryptionKey: string): value is string
   );
 }
 
-async function readBoundedText(response: Response): Promise<string | null> {
+async function readBoundedText(response: Response, limit: number): Promise<string | null> {
   const reader = response.body?.getReader();
   if (!reader) return null;
   const chunks: Uint8Array[] = [];
@@ -193,13 +231,13 @@ async function readBoundedText(response: Response): Promise<string | null> {
       const part = await reader.read();
       if (part.done) break;
       size += part.value.byteLength;
-      if (size > MAX_REGISTER_RESPONSE_BYTES) return null;
+      if (size > limit) return null;
       chunks.push(part.value);
     }
   } finally {
     await reader.cancel().catch(() => {});
   }
-  return Buffer.concat(chunks).toString('utf8');
+  return UTF8_DECODER.decode(Buffer.concat(chunks));
 }
 
 export async function registerOneLinkSsoClient(
@@ -241,7 +279,7 @@ export async function registerOneLinkSsoClient(
 
   let raw: string | null;
   try {
-    raw = await readBoundedText(response);
+    raw = await readBoundedText(response, MAX_REGISTER_RESPONSE_BYTES);
   } catch {
     return failed();
   }
@@ -322,10 +360,15 @@ export type OneLinkAccessTokenParseFailureReason =
   | 'client_id_mismatch';
 
 export type OneLinkAccessTokenParseResult =
-  | { readonly ok: true; readonly sub: string; readonly clientId: string | null }
+  | {
+      readonly ok: true;
+      readonly sub: string;
+      readonly clientId: string | null;
+      readonly issuer?: string;
+    }
   | { readonly ok: false; readonly reason: OneLinkAccessTokenParseFailureReason };
 
-/** Encrypt the exact 6-field Wanlian web authorize payload with AES-256-GCM. */
+/** Encrypt the Wanlian web authorize payload with AES-256-GCM. */
 export function buildOneLinkAuthorizeUrl(
   config: OneLinkSsoConfig,
   options: OneLinkAuthorizeUrlOptions,
@@ -366,6 +409,10 @@ export function buildOneLinkAuthorizeUrl(
     url: base.origin,
     callback: `${base.origin}/api/auth/callback/onelink`,
     timestamp,
+    ...(config.loginMode === 'direct' && {
+      loginMode: 'direct',
+      authScopes: { profile: true, phone: true, realName: false },
+    }),
   });
   const cipher = createCipheriv('aes-256-gcm', key, iv, {
     authTagLength: AES_GCM_AUTH_TAG_BYTES,
@@ -378,16 +425,11 @@ export function buildOneLinkAuthorizeUrl(
   return target.toString();
 }
 
-/**
- * v1 payload_sub_unverified parser: strictly validates JWT structure, Base64URL payload,
- * sub, optional numeric exp and optional client_id (always rejecting routerClientId).
- * Does NOT perform cryptographic signature verification or upstream token introspection.
- */
-export function parseOneLinkAccessToken(
+type Claims = Record<string, unknown>;
+
+function decodeJwt(
   token: unknown,
-  allowedClientIds: readonly string[],
-  nowMs?: number,
-): OneLinkAccessTokenParseResult {
+): { ok: true; payload: Claims } | { ok: false; reason: 'malformed_jwt' | 'invalid_payload' } {
   if (typeof token !== 'string' || token.length < 1 || token.length > MAX_JWT_LENGTH) {
     return { ok: false, reason: 'malformed_jwt' };
   }
@@ -409,17 +451,34 @@ export function parseOneLinkAccessToken(
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     return { ok: false, reason: 'invalid_payload' };
   }
-  const payload = parsed as Record<string, unknown>;
+  return { ok: true, payload: parsed as Claims };
+}
+
+function validSubject(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length >= 1 &&
+    value.length <= MAX_JWT_SUB_LENGTH &&
+    !CONTROL_CHARS.test(value) &&
+    value.trim() === value
+  );
+}
+
+function jwtClientId(payload: Claims): unknown {
+  return payload.client_id ?? payload.clientId ?? payload.azp;
+}
+
+/** Structural checks only. A local payload never proves a phone number. */
+export function parseOneLinkAccessToken(
+  token: unknown,
+  allowedClientIds: readonly string[],
+  nowMs?: number,
+): OneLinkAccessTokenParseResult {
+  const decoded = decodeJwt(token);
+  if (!decoded.ok) return decoded;
+  const { payload } = decoded;
   const sub = payload.sub;
-  if (
-    typeof sub !== 'string' ||
-    sub.length < 1 ||
-    sub.length > MAX_JWT_SUB_LENGTH ||
-    CONTROL_CHARS.test(sub) ||
-    sub.trim() !== sub
-  ) {
-    return { ok: false, reason: 'invalid_sub' };
-  }
+  if (!validSubject(sub)) return { ok: false, reason: 'invalid_sub' };
   if ('exp' in payload && payload.exp !== undefined) {
     if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) {
       return { ok: false, reason: 'invalid_payload' };
@@ -428,20 +487,217 @@ export function parseOneLinkAccessToken(
       return { ok: false, reason: 'expired' };
     }
   }
-  let clientId: string | null = null;
-  if ('client_id' in payload && payload.client_id !== undefined && payload.client_id !== null) {
-    if (typeof payload.client_id !== 'string' || payload.client_id.length === 0) {
-      return { ok: false, reason: 'invalid_payload' };
-    }
-    if (payload.client_id === ROUTER_CLIENT_ID) {
-      return { ok: false, reason: 'router_client_rejected' };
-    }
-    if (!allowedClientIds.includes(payload.client_id)) {
-      return { ok: false, reason: 'client_id_mismatch' };
-    }
-    clientId = payload.client_id;
+  const clientId = jwtClientId(payload) ?? null;
+  if (clientId !== null) {
+    if (typeof clientId !== 'string' || !clientId) return { ok: false, reason: 'invalid_payload' };
+    if (clientId === ROUTER_CLIENT_ID) return { ok: false, reason: 'router_client_rejected' };
+    if (!allowedClientIds.includes(clientId)) return { ok: false, reason: 'client_id_mismatch' };
   }
-  return { ok: true, sub, clientId };
+  const issuer = payload.iss ?? payload.issuer;
+  if (issuer !== undefined && typeof issuer !== 'string')
+    return { ok: false, reason: 'invalid_payload' };
+  return { ok: true, sub, clientId, ...(issuer !== undefined && { issuer }) };
+}
+
+export interface OneLinkVerifiedIdentity {
+  readonly issuer: string;
+  readonly clientId: string | null;
+  readonly subject: string;
+  readonly phone: string | null;
+  readonly nickname: string | null;
+  readonly avatarUrl: string | null;
+  readonly identityTrust: 'verified' | 'unverified';
+}
+
+type VerificationResult =
+  | { readonly ok: true; readonly identity: OneLinkVerifiedIdentity }
+  | { readonly ok: false; readonly reason: 'unavailable' | 'rejected' | 'identity_mismatch' };
+
+function asClaims(value: unknown): Claims {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Claims) : {};
+}
+
+function pickClaim<T>(
+  sources: readonly Claims[],
+  keys: readonly string[],
+  parse: (value: unknown) => T | null,
+): T | null {
+  for (const source of sources) {
+    for (const key of keys) {
+      const value = parse(source[key]);
+      if (value !== null) return value;
+    }
+  }
+  return null;
+}
+
+const present = (v: unknown) => (v === undefined || v === null || v === '' ? null : v);
+
+function profileFields(sources: readonly Claims[]) {
+  const phone = pickClaim(
+    sources,
+    [
+      'phone',
+      'phoneNumber',
+      'phone_number',
+      'mobile',
+      'mobilePhone',
+      'mobile_phone',
+      'tel',
+      'telephone',
+    ],
+    (value) => {
+      if (typeof value !== 'string' && typeof value !== 'number') return null;
+      const match = /^(?:(?:\+86|0086|86)[ -]?)?(1[3-9]\d[ -]?\d{4}[ -]?\d{4})$/.exec(
+        String(value).trim(),
+      );
+      return match ? '+86' + match[1]!.replace(/[ -]/g, '') : null;
+    },
+  );
+  const nickname = pickClaim(
+    sources,
+    ['nickname', 'nickName', 'userName', 'username', 'name', 'displayName'],
+    (value) => {
+      if (typeof value !== 'string' || CONTROL_CHARS.test(value)) return null;
+      return value.trim().slice(0, 50) || null;
+    },
+  );
+  const avatarUrl = pickClaim(
+    sources,
+    ['avatar', 'avatarUrl', 'avatar_url', 'headImg', 'headImgUrl', 'headImgURL', 'portrait'],
+    (value) =>
+      typeof value === 'string' &&
+      value.length <= 500 &&
+      !CONTROL_CHARS.test(value) &&
+      value.startsWith('https://') &&
+      URL.canParse(value)
+        ? value
+        : null,
+  );
+  return { phone, nickname, avatarUrl };
+}
+
+function introspectedIdentity(
+  config: OneLinkSsoConfig,
+  accessToken: string,
+  allowedClientIds: readonly string[],
+  data: Claims,
+): VerificationResult {
+  const user = asClaims(data.userDetails);
+  const token = asClaims(data.tokenDetails);
+  const decoded = decodeJwt(accessToken);
+  const claims = decoded.ok ? decoded.payload : {};
+  const raw =
+    pickClaim([user], ['userId', 'user_id', 'id', 'openId', 'open_id'], present) ??
+    pickClaim([token], ['subject', 'sub', 'userId', 'user_id'], present) ??
+    pickClaim([claims], ['sub', 'subject', 'userId', 'user_id'], present);
+  const subject = typeof raw === 'number' && Number.isSafeInteger(raw) ? String(raw) : raw;
+  if (!validSubject(subject)) return { ok: false, reason: 'rejected' };
+
+  let clientId =
+    pickClaim([token], ['clientId', 'client_id'], present) ??
+    pickClaim([claims], ['client_id', 'clientId', 'azp'], present) ??
+    allowedClientIds[0] ??
+    null;
+  if (
+    typeof clientId === 'string' &&
+    clientId !== ROUTER_CLIENT_ID &&
+    clientId.toLowerCase() === config.clientName.toLowerCase() &&
+    allowedClientIds[0]
+  ) {
+    clientId = allowedClientIds[0];
+  }
+  const issuer =
+    pickClaim([token], ['issuer', 'iss'], present) ??
+    pickClaim([claims], ['iss', 'issuer'], present) ??
+    config.issuer ??
+    new URL(config.introspectUrl!).origin;
+  if (
+    (clientId !== null &&
+      (typeof clientId !== 'string' ||
+        clientId === ROUTER_CLIENT_ID ||
+        !allowedClientIds.includes(clientId))) ||
+    typeof issuer !== 'string' ||
+    !issuer ||
+    (config.issuer !== null && issuer !== config.issuer)
+  ) {
+    return { ok: false, reason: 'identity_mismatch' };
+  }
+  const profile = profileFields([user, data, token]);
+  if (
+    [subject, profile.nickname, profile.avatarUrl].some((value) => value?.includes(accessToken))
+  ) {
+    return { ok: false, reason: 'rejected' };
+  }
+  return {
+    ok: true,
+    identity: { issuer, clientId, subject, ...profile, identityTrust: 'verified' },
+  };
+}
+
+export async function verifyOneLinkAccessToken(
+  config: OneLinkSsoConfig,
+  accessToken: string,
+  allowedClientIds: readonly string[],
+  options?: { transport?: OneLinkSsoRegisterTransport; timeoutMs?: number; nowMs?: number },
+): Promise<VerificationResult> {
+  if (config.verifierMode === 'strict') return { ok: false, reason: 'unavailable' };
+  if (config.verifierMode === 'local_unverified') {
+    if (config.environment.toLowerCase() === 'production')
+      return { ok: false, reason: 'unavailable' };
+    const parsed = parseOneLinkAccessToken(accessToken, allowedClientIds, options?.nowMs);
+    if (!parsed.ok)
+      return {
+        ok: false,
+        reason: parsed.reason === 'client_id_mismatch' ? 'identity_mismatch' : 'rejected',
+      };
+    if (config.issuer !== null && parsed.issuer !== config.issuer)
+      return { ok: false, reason: 'identity_mismatch' };
+    return {
+      ok: true,
+      identity: {
+        issuer: parsed.issuer ?? '',
+        clientId: parsed.clientId,
+        subject: parsed.sub,
+        phone: null,
+        nickname: null,
+        avatarUrl: null,
+        identityTrust: 'unverified',
+      },
+    };
+  }
+
+  const signal = AbortSignal.timeout(options?.timeoutMs ?? DEFAULT_INTROSPECT_TIMEOUT_MS);
+  const transport = options?.transport ?? fetch;
+  for (const clientType of new Set([config.clientName, 'router', 'web'])) {
+    let body: unknown;
+    try {
+      const response = await transport(config.introspectUrl!, {
+        method: 'POST',
+        redirect: 'error',
+        signal,
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ token: accessToken, clientType }),
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        return { ok: false, reason: 'unavailable' };
+      }
+      const text = await readBoundedText(response, MAX_VERIFY_RESPONSE_BYTES);
+      if (text === null) return { ok: false, reason: 'unavailable' };
+      body = JSON.parse(text);
+    } catch {
+      return { ok: false, reason: 'unavailable' };
+    }
+    const data = asClaims(asClaims(body).data);
+    if (data.active === true)
+      return introspectedIdentity(config, accessToken, allowedClientIds, data);
+  }
+  return { ok: false, reason: 'rejected' };
+}
+
+export function maskOneLinkPhone(phone: string | null): string | null {
+  return phone ? phone.slice(-11, -8) + '****' + phone.slice(-4) : null;
 }
 
 export function maskOneLinkSub(sub: string): string {

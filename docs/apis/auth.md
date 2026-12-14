@@ -176,7 +176,7 @@ QR 创建按直接连接 IP 共享额度，不额外消费内部复用的普通 
 
 输入：JSON 对象，必填 `intent`（仅 `"login"` 或 `"bind"`），可选 `returnPath`（省略时默认 `"/"`；须为 `1..256` 字符、以单个 `/` 开头、不含 `//`、`\` 或控制字符且解析后 origin 与 `MIO_AUTH_BASE_URL` 严格一致的本站相对路径，允许附带查询串如 `"/?nav=onelink-sandbox"`；显式 `null` 或未知字段拒绝）。Origin、JSON 正文类型、16 KiB 与读取期限沿共同约定。
 
-成功：200 与 `{url}`，其中 `url` 为经服务端 `.env` 32 字节密钥 AES-256-GCM 加密 6 字段明文（`clientType="web"`、`clientName`、`name`、`url`、`callback`、`timestamp`）构造的万联授权地址；同时下发待处理 Cookie（HTTPS 名称 `__Secure-mio.onelink_pending` 且带 `Secure`，回环 HTTP 名称 `mio.onelink_pending`；属性为 `HttpOnly`、`SameSite=Lax`、`Path=/api/auth`、`Max-Age=900`）。响应保持 `Cache-Control: no-store`。
+成功：200 与 `{url}`，`url` 是服务端生成的万联授权地址。服务端用 32 字节密钥以 AES-256-GCM 加密授权参数，明文含 6 个基础字段（`clientType="web"`、`clientName`、`name`、`url`、`callback`、`timestamp`）。默认 `direct` 还包含 `loginMode:"direct"` 与 `authScopes:{profile:true,phone:true,realName:false}`，`legacy` 只含基础字段。同时下发待处理 Cookie（HTTPS 名称 `__Secure-mio.onelink_pending` 且带 `Secure`，回环 HTTP 名称 `mio.onelink_pending`；属性为 `HttpOnly`、`SameSite=Lax`、`Path=/api/auth`、`Max-Age=900`）。响应保持 `Cache-Control: no-store`。
 
 错误：输入或 `returnPath` 非法返回 400 `INVALID_INPUT`；`intent="bind"` 缺失/过期/失效/禁用会话返回 401 `SESSION_REQUIRED`；当前用户已绑定万联账号返回 409 `ONELINK_ALREADY_BOUND`；未配置服务端 `.env` 或运行期热开关关闭返回 503 `ONELINK_UNAVAILABLE`；数据库或加密构造失败返回脱敏 503 `AUTH_UNAVAILABLE`；来源、方法、正文与 429 沿共同约定。
 
@@ -186,13 +186,13 @@ QR 创建按直接连接 IP 共享额度，不额外消费内部复用的普通 
 
 身份：发起浏览器的待处理 Cookie（`mio.onelink_pending` / `__Secure-mio.onelink_pending`）以及万联回调查询参数（`unauthorized=true` 或 `access_token`）；当待处理记录为 `intent="bind"` 时，还要求当前浏览器仍持有与发起时一致的 `userId`、`sessionId` 且创建时间不足 10 分钟、未撤销、未禁用的 C 端会话。
 
-输入：只开放 GET，不要求普通 POST 的 `Origin`（如提供 `Origin` 仍须在允许列表内）。读取查询参数 `unauthorized` 与 `access_token`（忽略且绝不持久保存 `refresh_token`）；v1 阶段按 `payload_sub_unverified` 规则对 `access_token` 执行 3 段 Base64URL JWT 结构检查、payload UTF-8 JSON 解码及 `sub`、`exp`、`client_id`（显式拒绝 `routerClientId` 并校验命中当前环境 `allowedClientIds`）语义校验，**不执行密码学验签或万联在线自省**，公网生产放量前须补充正式验签/自省或严格受控热开关评估。
+输入：只开放 GET，不要求普通 POST 的 `Origin`（如提供 `Origin` 仍须在允许列表内）。读取查询参数 `unauthorized` 与 `access_token`（忽略且绝不持久保存 `refresh_token`）。`unauthorized=true` 返回 `unauthorized`，缺少 `access_token` 或验真失败返回 `invalid_token`。验真按[万联 SSO 契约](../integrations/onelink-sso.md)执行，默认 `strict` 拒绝令牌，`introspect` 以服务端在线结果为准，`local_unverified` 仅限受控环境。
 
-成功：统一返回 `303 See Other` 并附带 `Cache-Control: no-store` 与 `Referrer-Policy: no-referrer`，`Location` 固定为干净的本站相对路径 `${returnPath}` 并设置唯一结果参数 `onelink_result`（绝不携带 `access_token`、`refresh_token`、`sub` 或 `candidateToken`）：已绑定活跃用户登录签发 Mio 会话 Cookie、清除待处理 Cookie 并跳转 `onelink_result=logged_in`；未绑定登录暂存待绑候选、保留待处理 Cookie 并跳转 `onelink_result=choose_account`；已登录绑定暂存待绑候选、保留待处理 Cookie 并跳转 `onelink_result=confirm_bind`；用户拒绝、无效/过期/错配令牌、禁用账号、缺失/失效待处理状态或失效绑定会话分别以 `303` 收敛至 `unauthorized`、`invalid_token`、`account_disabled`、`invalid_state` 或 `session_required`。
+成功：统一返回 `303 See Other` 并附带 `Cache-Control: no-store` 与 `Referrer-Policy: no-referrer`，`Location` 固定为干净的本站相对路径 `${returnPath}` 并设置唯一结果参数 `onelink_result`（绝不携带 `access_token`、`refresh_token`、`sub` 或 `candidateToken`）：无需补号的已绑定活跃用户登录签发 Mio 会话 Cookie、清除待处理 Cookie 并跳转 `onelink_result=logged_in`；未绑定登录及允许自动补号的已绑定登录暂存候选、保留待处理 Cookie 并跳转 `onelink_result=choose_account`；已登录绑定暂存待绑候选、保留待处理 Cookie 并跳转 `onelink_result=confirm_bind`；用户拒绝、无效/过期/错配令牌、禁用账号、缺失/失效待处理状态或失效绑定会话分别以 `303` 收敛至 `unauthorized`、`invalid_token`、`account_disabled`、`invalid_state` 或 `session_required`。
 
 错误：未配置服务端 `.env` 或运行期热开关关闭返回 503 `ONELINK_UNAVAILABLE`（同样携带 `Cache-Control: no-store` 与 `Referrer-Policy: no-referrer`）；数据库或会话基础设施异常返回脱敏 503 `AUTH_UNAVAILABLE`；非法 `Origin`、非 GET 方法与限流沿共同约定（响应仍保持 `Cache-Control: no-store` 与 `Referrer-Policy: no-referrer`）。
 
-副作用：本 GET 回调**绝不写入新的永久 `user` 或 `account` 记录**。已绑定活跃用户登录在条件更新 `status="started" -> "completed"` 成功后签发会话并清除待处理 Cookie；其余失败分支按条件更新 `started -> rejected` 并清除待处理 Cookie。未绑定登录与绑定路径原子更新 `started -> candidate_ready` 并写入 `candidateSub`、`candidateClientId`、`candidateToken`；若待处理记录已处于未过期的 `candidate_ready`，迟到或并发回调绝不覆盖既有候选记录且不清除待处理 Cookie，直接 `303` 跳转 `onelink_result=invalid_state`。上游令牌与 AES 密钥绝不落库或写入日志。
+副作用：本 GET 回调不写入 `user` 和 `account`。有效令牌请求须先原子占用 `started → verifying`。验真通过后按路径转为 `completed` 并签发会话，或转为 `candidate_ready` 并保留待处理 Cookie。拒绝授权、缺少令牌时从 `started` 转为 `rejected`，验真失败时从 `verifying` 转为 `rejected`。迟到或并发回调遇到有效的 `verifying` 或 `candidate_ready` 时返回 `invalid_state`，保留待处理 Cookie。回调每次最多清空 100 条过期记录的候选手机号、昵称和头像。上游令牌与 AES 密钥不落库、不写入日志。
 
 ## GET /api/auth/onelink/pending
 
@@ -200,7 +200,7 @@ QR 创建按直接连接 IP 共享额度，不额外消费内部复用的普通 
 
 输入：无正文；`Origin` 可省略，提供时须在允许列表内。
 
-成功：200 与 `{status:"candidate_ready",intent,candidateToken,onelinkSub,onelinkSubMasked,clientId,expiresAt}`（`clientId` 可为 `null`，`expiresAt` 为 ISO 8601 时间戳），不返回上游 `access_token`、`refresh_token`、Cookie 原文、内部 `tokenDigest` 或 AES 密钥。
+成功：200 与 `{status:"candidate_ready",intent,candidateToken,onelinkSub,onelinkSubMasked,clientId,expiresAt,autoPhoneEligible,phoneMasked}`（`clientId` 可为 `null`，`expiresAt` 为 ISO 8601 时间戳），不返回上游 `access_token`、`refresh_token`、Cookie 原文、内部 `tokenDigest` 或 AES 密钥。 `autoPhoneEligible` 仅在登录意图、开启手机号自动归属且候选有经在线验真的手机号时为 `true`。`phoneMasked` 为 `138****8000` 形式或 `null`，不返回候选手机号明文。
 
 错误：缺失 Cookie、待处理记录不存在/已过期/非 `candidate_ready` 返回 404 `ONELINK_PENDING_NOT_FOUND`；`intent="bind"` 下缺失、过期、切换或已禁用会话返回 401 `SESSION_REQUIRED`；未配置服务端 `.env` 或运行期热开关关闭返回 503 `ONELINK_UNAVAILABLE`；数据库异常返回脱敏 503 `AUTH_UNAVAILABLE`；来源、方法与 429 沿共同约定。
 
@@ -216,7 +216,7 @@ QR 创建按直接连接 IP 共享额度，不额外消费内部复用的普通 
 
 错误：非空对象或非法 JSON 返回 400 `INVALID_INPUT`；数据库异常返回脱敏 503 `AUTH_UNAVAILABLE`；来源、方法、正文与 429 沿共同约定。本入口不受万联运行期热开关关闭阻断，确保随时可清理遗留待处理状态。
 
-副作用：若携带有效待处理 Cookie，则将对应处于 `started` 或 `candidate_ready` 状态的 `mioOneLinkPending` 记录原子更新为 `cancelled`，随后清除待处理 Cookie；不影响当前 C 端登录会话或既有永久绑定。
+副作用：若携带有效待处理 Cookie，则将对应处于 `started`、`verifying` 或 `candidate_ready` 状态的 `mioOneLinkPending` 记录原子更新为 `cancelled`，同步清空候选手机号、昵称与头像，随后清除待处理 Cookie；不影响当前 C 端登录会话或既有永久绑定。
 
 ## POST /api/auth/onelink/existing/send-otp
 
@@ -236,20 +236,23 @@ QR 创建按直接连接 IP 共享额度，不额外消费内部复用的普通 
 
 输入：严格 JSON 对象，按 `action` 仅允许精确字段集合，拒绝任何额外字段（包括客户端传入的目标 `userId` 或万联 `sub`）；Origin、JSON 正文类型、16 KiB 与读取期限沿共同约定：
 
+- `action="auto_phone"` 仅提交 `{action:"auto_phone", candidateToken}`。
 - `action="create"`：`{action:"create", candidateToken}`
 - `action="link_existing"`：手机路径为 `{action:"link_existing", candidateToken, phoneNumber, code}`（规范化大陆手机号与 6 位数字码）；近期目标会话路径为 `{action:"link_existing", candidateToken}`，不混入手机字段。
 - `action="bind_current"`：`{action:"bind_current", candidateToken}`
 
 成功：按 `action` 返回 200 与 `{status:true, action, userId}`（`bind_current` 幂等命中时附带 `alreadyBound:true`），并始终清除待处理 Cookie：
 
+- `action="auto_phone"` 返回 `{status:true, action:"auto_phone", userId, accountAction, phoneBound}` 并签发会话。`accountAction` 为 `merged`（关联同号账号）、`created`（新建）、`bound_phone`（补号）、`merge_blocked`（已绑定主体的号码被他人占用，仍登录原账号）或 `null`（已绑定用户已有号码）。`phoneBound` 表示登录账号是否已绑定已验证手机号。
 - `action="create"`：200 与 `{status:true, action:"create", userId}`，签发新用户 C 端会话 Cookie 并清除待处理 Cookie。
 - `action="link_existing"`：200 与 `{status:true, action:"link_existing", userId}`，进入已核验的原目标账号并清除待处理 Cookie。
 - `action="bind_current"`：200 与 `{status:true, action:"bind_current", userId}`（若当前用户已绑定同一万联 `sub`，额外返回 `alreadyBound:true`），仅清除待处理 Cookie，**不修改或重建现有 C 端会话 Cookie**。
 
-错误：输入非法或额外字段为 400 `INVALID_INPUT`；缺失待处理记录为 404 `ONELINK_PENDING_NOT_FOUND`；已完成或重放为 409 `ONELINK_PENDING_ALREADY_COMPLETED`；候选过期、状态／用途或令牌不符为 400 `ONELINK_PENDING_INVALID`。手机路径的错误、过期、跨用途／跨候选、未发起挑战或已锁定验证码为 400 `INVALID_OTP`，未注册或未验证号码为 404 `EXISTING_PHONE_NOT_FOUND`（不自动建号，保留候选），短信策略不可用为 503 `SMS_UNAVAILABLE`。近期目标会话路径或 `bind_current` 缺失、过期、撤销、切换及账号失效时为 401 `SESSION_REQUIRED`；禁用目标账号为 403 `ACCOUNT_DISABLED`；身份或目标用户绑定冲突为 409 `ONELINK_ALREADY_BOUND`，保留原归属。万联关闭为 503 `ONELINK_UNAVAILABLE`，数据库／会话故障为 503 `AUTH_UNAVAILABLE`；近期目标会话路径不受短信停用阻断。
+错误：输入非法或额外字段为 400 `INVALID_INPUT`；缺失待处理记录为 404 `ONELINK_PENDING_NOT_FOUND`；已完成或重放为 409 `ONELINK_PENDING_ALREADY_COMPLETED`；候选过期、状态／用途或令牌不符为 400 `ONELINK_PENDING_INVALID`。自动归属关闭或缺少可信手机号同样返回 400 `ONELINK_PENDING_INVALID`。万联主体尚未绑定，且同号账号未验证手机号、已关联其他万联身份或新建账号遇到手机号唯一冲突时返回 409 `ONELINK_ACCOUNT_MERGE_BLOCKED`，保留候选供手动创建或关联。手机路径的错误、过期、跨用途／跨候选、未发起挑战或已锁定验证码为 400 `INVALID_OTP`，未注册或未验证号码为 404 `EXISTING_PHONE_NOT_FOUND`（不自动建号，保留候选），短信策略不可用为 503 `SMS_UNAVAILABLE`。近期目标会话路径或 `bind_current` 缺失、过期、撤销、切换及账号失效时为 401 `SESSION_REQUIRED`；禁用目标账号为 403 `ACCOUNT_DISABLED`；身份或目标用户绑定冲突为 409 `ONELINK_ALREADY_BOUND`，保留原归属。万联关闭为 503 `ONELINK_UNAVAILABLE`，数据库／会话故障为 503 `AUTH_UNAVAILABLE`；近期目标会话路径不受短信停用阻断。
 
 副作用：最终账号归属写入在单 PostgreSQL 事务内锁定 `mioOneLinkPending` 并执行原子提交，唯一约束冲突完整回滚且保留原归属：
 
+- `auto_phone` 只处理登录候选。已有万联归属优先，不改已有号码。无归属时可关联同号、已验证且未绑定其他万联身份的活跃账号，不覆盖其资料。号码空闲则以候选资料建号。成功消费候选时清空手机号、昵称和头像。
 - `create`：在同一 PostgreSQL 事务内锁定待处理记录、分配唯一 `displayId` 并创建 `name="万联用户"`、保留域占位邮箱 `onelink-…@auth.mio.invalid`（`emailVerified=false`）、`phoneNumber=null` 的新用户、插入 `(providerId='onelink', accountId=sub)` 关联并更新待处理为 `completed`；若遭遇 `account` 唯一冲突则整个事务回滚（零孤儿用户）。成功后签发会话并清除待处理 Cookie；新用户后续可经 `/api/auth/phone-binding/*` 补绑空闲手机号。
 - `link_existing`：先复核登录意图、候选状态与 `candidateToken`。手机路径在 live 与 bypass 下均须先调用 `existing/send-otp` 建立本候选专用挑战，再验证并单次消费；bypass 只替换发送与码值，不绕过候选或挑战归属。近期目标会话路径不依赖短信，在最终事务内复核目标用户、同一近期有效会话及候选，适用于无手机号或短信停用的目标账号。两条路径均不创建用户，绑定成功后完成待处理状态并进入目标账号。
 - `bind_current`：非续期校验近期会话后，在同一事务内依次锁定用户、原近期会话与 `intent="bind"` 待处理记录并复核发起身份与 `candidateToken`；若当前用户已绑定同一 `sub` 则幂等完成待处理，否则写入万联关联并标记 `completed`，成功后仅清除待处理 Cookie。

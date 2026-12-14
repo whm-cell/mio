@@ -388,7 +388,7 @@ export interface AdminOneLinkSsoRuntimeView {
   readonly authorizeOrigin: string | null;
   readonly registerOrigin: string | null;
   readonly callbackUrl: string | null;
-  readonly tokenVerificationMode: 'payload_sub_unverified';
+  readonly tokenVerificationMode: 'strict' | 'introspect' | 'local_unverified';
 }
 
 export interface AdminOneLinkSsoView {

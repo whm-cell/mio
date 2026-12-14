@@ -25,6 +25,11 @@ export function candidateTokenMatches(expected: string, supplied: string) {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
+export function isPhoneNumberConflict(error: unknown) {
+  const conflict = error as { code?: string; constraint?: string };
+  return conflict.code === '23505' && conflict.constraint === 'user_phoneNumber_key';
+}
+
 /** Both explicit provider signup paths share display-ID collision handling and atomic user creation. */
 export async function createLoginUser(
   client: PoolClient,
@@ -32,6 +37,7 @@ export async function createLoginUser(
   domain: string,
   name: string,
   image: string | null = null,
+  verifiedPhone: string | null = null,
 ): Promise<LoginUser> {
   const id = createId();
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -46,15 +52,16 @@ export async function createLoginUser(
       const user = (
         await client.query<LoginUser>(
           `INSERT INTO "user" (id,name,email,"emailVerified",image,"phoneNumber","phoneNumberVerified","displayId",disabled,"disabledAt","createdAt","updatedAt")
-         VALUES ($1,$2,$3,false,$4,NULL,false,$5,false,NULL,clock_timestamp(),clock_timestamp())
+         VALUES ($1,$2,$3,false,$4,$6,$6::text IS NOT NULL,$5,false,NULL,clock_timestamp(),clock_timestamp())
          RETURNING id,email,"emailVerified",name,image,"createdAt","updatedAt",COALESCE(disabled,false) AS disabled`,
-          [id, name, `${provider}-${createId()}@${domain}`, image, displayId],
+          [id, name, `${provider}-${createId()}@${domain}`, image, displayId, verifiedPhone],
         )
       ).rows[0]!;
       await client.query('RELEASE SAVEPOINT provider_create_user');
       return user;
     } catch (error) {
-      if ((error as { code?: string }).code !== '23505') throw error;
+      if ((error as { code?: string }).code !== '23505' || isPhoneNumberConflict(error))
+        throw error;
       await client.query('ROLLBACK TO SAVEPOINT provider_create_user');
     }
   }

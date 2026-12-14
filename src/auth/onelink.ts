@@ -8,13 +8,17 @@ import type { Pool } from 'pg';
 import {
   buildOneLinkAuthorizeUrl,
   maskOneLinkSub,
-  parseOneLinkAccessToken,
+  maskOneLinkPhone,
+  verifyOneLinkAccessToken,
 } from '../integrations/onelink/sso.ts';
-import type { OneLinkSsoConfig } from '../integrations/onelink/sso.ts';
+import type { OneLinkSsoConfig, OneLinkVerifiedIdentity } from '../integrations/onelink/sso.ts';
 import { validateNewProviderSession } from './login-methods.ts';
 import { isUserDisabled } from './account.ts';
 import {
   cancelActiveOneLinkPending,
+  claimStartedPendingForVerification,
+  clearExpiredOneLinkProfiles,
+  completeOneLinkAutoPhone,
   completeOneLinkBindCurrent,
   completeOneLinkCreate,
   completeOneLinkLinkExisting,
@@ -211,6 +215,7 @@ function isExposedApiError(error: unknown): error is APIError {
 }
 
 type OneLinkCompleteInput =
+  | { readonly action: 'auto_phone'; readonly candidateToken: string }
   | { readonly action: 'create'; readonly candidateToken: string }
   | {
       readonly action: 'link_existing';
@@ -224,7 +229,13 @@ function parseCompleteBody(body: unknown): OneLinkCompleteInput | null {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
   const input = body as Record<string, unknown>;
   const action = input.action;
-  if (action !== 'create' && action !== 'link_existing' && action !== 'bind_current') return null;
+  if (
+    action !== 'auto_phone' &&
+    action !== 'create' &&
+    action !== 'link_existing' &&
+    action !== 'bind_current'
+  )
+    return null;
   const expectedKeys =
     action === 'link_existing' && ('phoneNumber' in input || 'code' in input)
       ? ['action', 'candidateToken', 'phoneNumber', 'code']
@@ -283,6 +294,7 @@ type OneLinkCompleteFailureStatus =
   | 'already_completed'
   | 'invalid'
   | 'already_bound'
+  | 'merge_blocked'
   | 'existing_not_found'
   | 'account_disabled'
   | 'session_required';
@@ -303,6 +315,12 @@ function failCompleteStatus(status: OneLinkCompleteFailureStatus | 'invalid_otp'
     throw new APIError('CONFLICT', {
       code: 'ONELINK_PENDING_ALREADY_COMPLETED',
       message: 'OneLink pending session is already completed',
+    });
+  }
+  if (status === 'merge_blocked') {
+    throw new APIError('CONFLICT', {
+      code: 'ONELINK_ACCOUNT_MERGE_BLOCKED',
+      message: 'Phone account cannot be linked automatically',
     });
   }
   if (status === 'already_bound') {
@@ -408,7 +426,11 @@ async function handleLostTransition(
   row: OneLinkPendingRecord,
 ): Promise<Response> {
   const latest = await readOneLinkPendingByDigest(pool, row.tokenDigest);
-  if (!latest || latest.status !== 'candidate_ready' || latest.expired) {
+  if (
+    !latest ||
+    (latest.status !== 'candidate_ready' && latest.status !== 'verifying') ||
+    latest.expired
+  ) {
     clearPendingCookie(ctx);
   }
   return redirect303(ctx, buildCleanRedirectLocation(row.returnPath, baseURL, 'invalid_state'));
@@ -420,8 +442,9 @@ async function rejectStartedOrHandleRace(
   baseURL: string,
   row: OneLinkPendingRecord,
   result: Exclude<OneLinkCallbackResult, 'logged_in' | 'choose_account' | 'confirm_bind'>,
+  from: 'started' | 'verifying' = 'verifying',
 ): Promise<Response> {
-  const rejected = await rejectStartedPending(pool, row.id);
+  const rejected = await rejectStartedPending(pool, row.id, from);
   if (!rejected) {
     return handleLostTransition(ctx, pool, baseURL, row);
   }
@@ -434,27 +457,33 @@ async function finishLoginCallback(
   pool: Pool,
   baseURL: string,
   row: OneLinkPendingRecord,
-  parsed: { readonly sub: string; readonly clientId: string | null },
+  identity: OneLinkVerifiedIdentity,
+  phoneAutoAccount: boolean,
 ): Promise<Response> {
-  const boundUser = await findBoundOneLinkUser(pool, parsed.sub);
-  if (!boundUser) {
+  const boundUser = await findBoundOneLinkUser(pool, identity.subject);
+  if (boundUser && isUserDisabled(boundUser)) {
+    return rejectStartedOrHandleRace(ctx, pool, baseURL, row, 'account_disabled');
+  }
+  const verified = identity.identityTrust === 'verified';
+  if (
+    !boundUser ||
+    (!boundUser.phoneNumber && phoneAutoAccount && verified && identity.phone !== null)
+  ) {
     const candidateToken = randomBytes(24).toString('hex');
     const staged = await transitionStartedPendingToCandidate(pool, row.id, {
-      candidateSub: parsed.sub,
-      candidateClientId: parsed.clientId,
+      candidateSub: identity.subject,
+      candidateClientId: identity.clientId,
       candidateToken,
+      ...(verified && { profile: identity }),
     });
     if (!staged) {
-      return handleLostTransition(ctx, pool, baseURL, row);
+      return rejectStartedOrHandleRace(ctx, pool, baseURL, row, 'invalid_state');
     }
     return redirect303(ctx, buildCleanRedirectLocation(row.returnPath, baseURL, 'choose_account'));
   }
-  if (isUserDisabled(boundUser)) {
-    return rejectStartedOrHandleRace(ctx, pool, baseURL, row, 'account_disabled');
-  }
-  const completed = await completeStartedPendingLogin(pool, row.id, parsed.sub, boundUser.id);
+  const completed = await completeStartedPendingLogin(pool, row.id, identity.subject, boundUser.id);
   if (!completed) {
-    return handleLostTransition(ctx, pool, baseURL, row);
+    return rejectStartedOrHandleRace(ctx, pool, baseURL, row, 'invalid_state');
   }
   let session;
   try {
@@ -478,7 +507,7 @@ async function finishLoginCallback(
       userId: boundUser.id,
       sessionId: session.id,
       provider: 'onelink',
-      subject: parsed.sub,
+      subject: identity.subject,
       startedAt: row.createdAt,
       expiresAt: row.expiresAt,
     }))
@@ -494,7 +523,7 @@ async function finishBindCallback(
   pool: Pool,
   baseURL: string,
   row: OneLinkPendingRecord,
-  parsed: { readonly sub: string; readonly clientId: string | null },
+  identity: OneLinkVerifiedIdentity,
 ): Promise<Response> {
   const session = await readValidRecentSession(ctx, {
     userId: row.initiatorUserId,
@@ -505,12 +534,12 @@ async function finishBindCallback(
   }
   const candidateToken = randomBytes(24).toString('hex');
   const staged = await transitionStartedPendingToCandidate(pool, row.id, {
-    candidateSub: parsed.sub,
-    candidateClientId: parsed.clientId,
+    candidateSub: identity.subject,
+    candidateClientId: identity.clientId,
     candidateToken,
   });
   if (!staged) {
-    return handleLostTransition(ctx, pool, baseURL, row);
+    return rejectStartedOrHandleRace(ctx, pool, baseURL, row, 'invalid_state');
   }
   return redirect303(ctx, buildCleanRedirectLocation(row.returnPath, baseURL, 'confirm_bind'));
 }
@@ -581,19 +610,24 @@ export function oneLinkPlugin(
       callbackOneLink: createAuthEndpoint('/callback/onelink', { method: 'GET' }, async (ctx) => {
         ctx.setHeader('cache-control', 'no-store');
         ctx.setHeader('referrer-policy', 'no-referrer');
-        const { policy } = requireOneLinkReady(oneLinkConfig, getPolicy, CALLBACK_HEADERS);
+        const { config: ssoConfig, policy } = requireOneLinkReady(
+          oneLinkConfig,
+          getPolicy,
+          CALLBACK_HEADERS,
+        );
         try {
           const cookieValue = readPendingCookie(ctx);
           if (!cookieValue) {
             clearPendingCookie(ctx);
             return redirect303(ctx, buildCleanRedirectLocation('/', baseURL, 'invalid_state'));
           }
+          await clearExpiredOneLinkProfiles(pool);
           const row = await readOneLinkPendingByDigest(pool, sha256Utf8(cookieValue));
           if (!row) {
             clearPendingCookie(ctx);
             return redirect303(ctx, buildCleanRedirectLocation('/', baseURL, 'invalid_state'));
           }
-          if (row.status === 'candidate_ready' && !row.expired) {
+          if ((row.status === 'candidate_ready' || row.status === 'verifying') && !row.expired) {
             return redirect303(
               ctx,
               buildCleanRedirectLocation(row.returnPath, baseURL, 'invalid_state'),
@@ -607,23 +641,55 @@ export function oneLinkPlugin(
             );
           }
           if (ctx.query?.unauthorized === 'true') {
-            return await rejectStartedOrHandleRace(ctx, pool, baseURL, row, 'unauthorized');
+            return await rejectStartedOrHandleRace(
+              ctx,
+              pool,
+              baseURL,
+              row,
+              'unauthorized',
+              'started',
+            );
           }
-          const parsed = parseOneLinkAccessToken(ctx.query?.access_token, policy.allowedClientIds);
-          if (!parsed.ok) {
+          const accessToken = ctx.query?.access_token;
+          if (typeof accessToken !== 'string' || !accessToken) {
+            return await rejectStartedOrHandleRace(
+              ctx,
+              pool,
+              baseURL,
+              row,
+              'invalid_token',
+              'started',
+            );
+          }
+          if (!(await claimStartedPendingForVerification(pool, row.id))) {
+            return await handleLostTransition(ctx, pool, baseURL, row);
+          }
+          const verified = await verifyOneLinkAccessToken(
+            ssoConfig,
+            accessToken,
+            policy.allowedClientIds,
+          );
+          if (!verified.ok) {
             return await rejectStartedOrHandleRace(ctx, pool, baseURL, row, 'invalid_token');
           }
           if (row.intent === 'login') {
-            return await finishLoginCallback(ctx, pool, baseURL, row, parsed);
+            return await finishLoginCallback(
+              ctx,
+              pool,
+              baseURL,
+              row,
+              verified.identity,
+              ssoConfig.phoneAutoAccount,
+            );
           }
-          return await finishBindCallback(ctx, pool, baseURL, row, parsed);
+          return await finishBindCallback(ctx, pool, baseURL, row, verified.identity);
         } catch (error) {
           if (isExposedApiError(error)) throw error;
           return authUnavailable(CALLBACK_HEADERS);
         }
       }),
       pendingOneLink: createAuthEndpoint('/onelink/pending', { method: 'GET' }, async (ctx) => {
-        requireOneLinkReady(oneLinkConfig, getPolicy);
+        const { config: ssoConfig } = requireOneLinkReady(oneLinkConfig, getPolicy);
         try {
           const cookieValue = requirePendingCookie(ctx);
           const row = await readOneLinkPendingByDigest(pool, sha256Utf8(cookieValue));
@@ -659,6 +725,12 @@ export function oneLinkPlugin(
             onelinkSub: row.candidateSub,
             onelinkSubMasked: maskOneLinkSub(row.candidateSub),
             clientId: row.candidateClientId,
+            autoPhoneEligible:
+              row.intent === 'login' &&
+              ssoConfig.phoneAutoAccount &&
+              row.candidateIdentityTrust === 'verified' &&
+              Boolean(row.candidatePhone),
+            phoneMasked: maskOneLinkPhone(row.candidatePhone),
             expiresAt: row.expiresAt.toISOString(),
           });
         } catch (error) {
@@ -737,13 +809,30 @@ export function oneLinkPlugin(
         },
       ),
       completeOneLink: createAuthEndpoint('/onelink/complete', { method: 'POST' }, async (ctx) => {
-        requireOneLinkReady(oneLinkConfig, getPolicy);
+        const { config: ssoConfig } = requireOneLinkReady(oneLinkConfig, getPolicy);
         const input = parseCompleteBody(ctx.body);
         if (!input) {
           throw new APIError('BAD_REQUEST', { code: 'INVALID_INPUT', message: 'Invalid input' });
         }
         const tokenDigest = sha256Utf8(requirePendingCookie(ctx));
         try {
+          if (input.action === 'auto_phone') {
+            if (!ssoConfig.phoneAutoAccount) return failCompleteStatus('invalid');
+            const result = await completeOneLinkAutoPhone(pool, {
+              tokenDigest,
+              candidateToken: input.candidateToken,
+              placeholderDomain,
+            });
+            if (result.status !== 'ok') return failCompleteStatus(result.status);
+            await issueOneLinkLoginSession(ctx, result.user, pool, result);
+            return ctx.json({
+              status: true,
+              action: 'auto_phone',
+              userId: result.user.id,
+              accountAction: result.accountAction,
+              phoneBound: result.phoneBound,
+            });
+          }
           if (input.action === 'create') {
             const result = await completeOneLinkCreate(pool, {
               tokenDigest,

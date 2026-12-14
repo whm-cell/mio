@@ -7,3 +7,4 @@
 | admin-model-management-redesign        | feature    | 模型管理模块重构与垂直业务动态模型配置 | 3.1 Unit 1：web-admin-console（后台管理 API、模型策略与独立 Web 控制台） | [详情](./admin-model-management-redesign/change.md)        |
 | admin-onelink-model-specs              | feature    | OneLink 模型规格手动按需拉取           | 3.1 Unit 1：web-admin-console（后台管理 API、模型策略与独立 Web 控制台） | [详情](./admin-onelink-model-specs/change.md)              |
 | admin-site-display-banner-qr           | feature    | 首页横幅与社群二维码站点展示           | 3.2 Unit 2：admin-global-settings（全局配置热生效与手机验证码策略）      | [详情](./admin-site-display-banner-qr/change.md)           |
+| admin-user-management                  | feature    | 管理后台人员管理                       | 3.1 Unit 1：web-admin-console（后台管理 API、模型策略与独立 Web 控制台） | [详情](./admin-user-management/change.md)                  |

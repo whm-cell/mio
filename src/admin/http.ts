@@ -6,6 +6,8 @@ import { AdminError } from './contracts.ts';
 import type { AdminPrincipal } from './contracts.ts';
 import type { AdminService } from './service.ts';
 import { announcementMethods, handleAnnouncementRequest } from './announcements.ts';
+import { handleUserRequest, userRoute } from './users.ts';
+import type { Authentication } from '../auth/service.ts';
 import { NotificationError } from '../notifications/contracts.ts';
 import type { NotificationService } from '../notifications/service.ts';
 
@@ -23,6 +25,8 @@ const ERROR_MESSAGES: Record<string, string> = {
   ADMIN_USERNAME_TAKEN: 'Username is already taken',
   ADMIN_INPUT_INVALID: 'Administrator request input is invalid',
   ADMIN_UNAVAILABLE: 'Administrator service is unavailable',
+  USER_NOT_FOUND: 'User was not found',
+  ACCOUNT_DELETED: 'The account has been permanently deleted',
   COMPUTE_OPS_UNAVAILABLE: 'Compute worker observability service is unavailable',
   MODEL_ALREADY_EXISTS: 'Model ID already exists in platform catalog',
   MODEL_NOT_FOUND: 'Target model was not found in platform catalog',
@@ -529,6 +533,7 @@ export function createAdminHandler(
   allowedOrigins: readonly string[],
   computeHandler?: (request: IncomingMessage, response: ServerResponse) => Promise<void>,
   notifications?: NotificationService,
+  auth?: Authentication,
 ) {
   const origins = new Set(allowedOrigins);
 
@@ -617,56 +622,74 @@ export function createAdminHandler(
       fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_OPS_UNAVAILABLE');
       return;
     }
-    const notificationMethods = subPath ? announcementMethods(subPath) : undefined;
-    const dynamicSceneKey = matchDynamicSceneKey(subPath);
-    const methods =
-      notificationMethods ??
-      (dynamicSceneKey ? (['PUT'] as const) : undefined) ??
-      (subPath ? KNOWN_ROUTES[subPath] : undefined);
-    if (!methods) {
-      fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
-      return;
-    }
-
     const method = request.method ?? 'GET';
-    if (method === 'OPTIONS') {
-      if (!rawOrigin) {
+    const usersPath = subPath === '/users' || subPath?.startsWith('/users/') ? subPath : null;
+    if (usersPath) setCorsHeaders(response, rawOrigin);
+    try {
+      const userPrincipal = usersPath && method !== 'OPTIONS' ? await requireAdmin() : undefined;
+      const users = usersPath ? userRoute(usersPath) : undefined;
+      const notificationMethods = subPath ? announcementMethods(subPath) : undefined;
+      const dynamicSceneKey = matchDynamicSceneKey(subPath);
+      const methods =
+        users?.methods ??
+        notificationMethods ??
+        (dynamicSceneKey ? (['PUT'] as const) : undefined) ??
+        (subPath ? KNOWN_ROUTES[subPath] : undefined);
+      if (!methods) {
+        fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
+        return;
+      }
+
+      if (method === 'OPTIONS') {
+        if (!rawOrigin) {
+          fail(HTTP_STATUS.FORBIDDEN, 'ORIGIN_REQUIRED');
+          return;
+        }
+        if (!usersPath) setCorsHeaders(response, rawOrigin);
+        response.setHeader('Access-Control-Allow-Methods', [...methods, 'OPTIONS'].join(', '));
+        response.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+        response.statusCode = HTTP_STATUS.NO_CONTENT;
+        response.end();
+        return;
+      }
+
+      if (!methods.includes(method)) {
+        fail(HTTP_STATUS.METHOD_NOT_ALLOWED, 'METHOD_NOT_ALLOWED');
+        return;
+      }
+
+      if (method !== 'GET' && !rawOrigin) {
         fail(HTTP_STATUS.FORBIDDEN, 'ORIGIN_REQUIRED');
         return;
       }
-      setCorsHeaders(response, rawOrigin);
-      response.setHeader('Access-Control-Allow-Methods', [...methods, 'OPTIONS'].join(', '));
-      response.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-      response.statusCode = HTTP_STATUS.NO_CONTENT;
-      response.end();
-      return;
-    }
+      if (!usersPath) setCorsHeaders(response, rawOrigin);
 
-    if (!methods.includes(method)) {
-      fail(HTTP_STATUS.METHOD_NOT_ALLOWED, 'METHOD_NOT_ALLOWED');
-      return;
-    }
+      const readAuthJson = async (
+        allowedKeys: readonly string[],
+        maxBytes = DEFAULT_BODY_LIMIT,
+      ): Promise<{ principal: AdminPrincipal; body: Record<string, unknown> }> => {
+        if (!isJsonContentType(request.headers['content-type'])) {
+          throw new AdminError(HTTP_STATUS.UNSUPPORTED_MEDIA_TYPE, 'JSON_REQUIRED');
+        }
+        const principal = await requireAdmin();
+        const body = await readJsonBody(request, maxBytes);
+        assertExactKeys(body, allowedKeys);
+        return { principal, body };
+      };
 
-    if (method !== 'GET' && !rawOrigin) {
-      fail(HTTP_STATUS.FORBIDDEN, 'ORIGIN_REQUIRED');
-      return;
-    }
-    setCorsHeaders(response, rawOrigin);
-
-    const readAuthJson = async (
-      allowedKeys: readonly string[],
-      maxBytes = DEFAULT_BODY_LIMIT,
-    ): Promise<{ principal: AdminPrincipal; body: Record<string, unknown> }> => {
-      if (!isJsonContentType(request.headers['content-type'])) {
-        throw new AdminError(HTTP_STATUS.UNSUPPORTED_MEDIA_TYPE, 'JSON_REQUIRED');
+      if (users && userPrincipal) {
+        const result = await handleUserRequest(auth, users, {
+          request,
+          url,
+          method,
+          isJson: isJsonContentType(request.headers['content-type']),
+          bodyLimit: DEFAULT_BODY_LIMIT,
+          principal: userPrincipal,
+          service,
+        });
+        sendJson(response, HTTP_STATUS.OK, result);
+        return;
       }
-      const principal = await requireAdmin();
-      const body = await readJsonBody(request, maxBytes);
-      assertExactKeys(body, allowedKeys);
-      return { principal, body };
-    };
-
-    try {
       if (notificationMethods) {
         sendJson(
           response,

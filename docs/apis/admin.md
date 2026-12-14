@@ -62,6 +62,86 @@
 
 副作用：在同一事务内更新用户名或密码哈希、写入管理员操作审计；修改密码成功后撤销该管理员除当前会话外的全部其他会话。
 
+## GET /api/v1/admin/users
+
+身份：当前登录管理员。下列五个[人员管理](../tasks/web-admin-console/changes/admin-user-management/change.md)接口共用 `mio.admin_session`。除预检外，先校验会话，再解析路径参数、查询和正文。写入要求允许列表内的精确 `Origin` 和 `application/json`。
+
+输入：仅接受以下可选查询参数，各键最多出现一次。
+
+| 参数       | 规则                                                                                                                                                   |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `q`        | 去除首尾空白后 1 至 100 个 Unicode 字符。对 `name`、`phoneNumber`、`displayId` 和非占位 `email` 做不区分大小写的子串匹配。`\`、`%` 和 `_` 按字面匹配。 |
+| `status`   | `active`、`disabled` 或 `deleted`。省略时返回全部状态。                                                                                                |
+| `page`     | 正整数，默认 1，最大 1000000。                                                                                                                         |
+| `pageSize` | 正整数，默认 20，最大 100。                                                                                                                            |
+
+成功：200 `{items,total,page,pageSize,hasMore}`。按 `"createdAt" DESC, id DESC` 排序。`total` 为筛选后的总数，超出末页返回空数组并保留总数。`hasMore` 为是否还有下一页。
+
+每项仅含 `{userId,displayId,name,phoneNumber,email,loginMethods,status,createdAt}`。`userId` 为 Better Auth 字符串主键，`name` 为名称，`createdAt` 为 ISO 8601 UTC 字符串。`displayId`、`phoneNumber`、`email` 均为字符串或 `null`。内部 `*@auth.mio.invalid` 邮箱统一返回 `null`，不参与搜索。
+
+- `status` 在 `deletedAt` 非空时为 `deleted`，其余账号按 `disabled` 真假分别为 `disabled` 和 `active`。
+- `loginMethods` 按 `phone`、`email`、`wechat`、`onelink` 的顺序列出并去重。手机号非空时列出 `phone`，有非占位邮箱且绑定 `credential` 时列出 `email`。微信与万联各按相应 `account.providerId` 是否存在列出。没有匹配项时返回 `[]`。
+
+错误：未知、重复或非法查询参数返回 400 `QUERY_INVALID`。五个接口均沿用共同约定，包括 401 `ADMIN_UNAUTHORIZED`、403 `ORIGIN_REQUIRED` 或 `ORIGIN_DENIED`、405 `METHOD_NOT_ALLOWED` 和 503 `ADMIN_UNAVAILABLE`。写请求非 JSON 返回 415 `JSON_REQUIRED`，非法 JSON 或非对象正文返回 400 `BODY_INVALID`。
+
+副作用：只读。列表和下列单用户接口均不返回会话令牌、密码哈希或第三方凭据。
+
+## GET /api/v1/admin/users/{userId}
+
+身份：当前登录管理员。
+
+输入：无查询参数。所有单用户接口的 `userId` 仅匹配 `^[A-Za-z0-9_-]{1,128}$`，不要求 UUID。
+
+成功：200 `{user}`。在[列表项](#get-apiv1adminusers)上仅增加以下字段。已注销用户也可查看。
+
+| 字段                      | 含义                                                                           |
+| ------------------------- | ------------------------------------------------------------------------------ |
+| `wechatNickname`          | 微信昵称字符串或 `null`。                                                      |
+| `disabledAt`、`deletedAt` | 禁用、注销时间，分别为 ISO 8601 UTC 字符串或 `null`。                          |
+| `updatedAt`               | 用户行最近更新时间，ISO 8601 UTC 字符串。                                      |
+| `activeSessionCount`      | 仅统计 `"expiresAt" > clock_timestamp()` 的会话数。                            |
+| `lastSessionAt`           | 上述会话中最大的 `updatedAt`，ISO 8601 UTC 字符串。没有未过期会话时为 `null`。 |
+
+错误：有查询参数返回 400 `QUERY_INVALID`。未找到用户返回 404 `USER_NOT_FOUND`。其余见共同约定。
+
+副作用：只读，不刷新或撤销会话。
+
+## PATCH /api/v1/admin/users/{userId}
+
+身份：当前登录管理员。
+
+输入：无查询参数。JSON 正文仅允许 `{name}`。沿用个人资料名称规则，拒绝原字符串中的控制字符 `[\u0000-\u001f\u007f]`，去除首尾空白后须为 1 至 50 个 Unicode 字符，允许重名。
+
+成功：200 `{user}`，`user` 为更新后的[列表项](#get-apiv1adminusers)。正常、禁用账号均可改名。名称未变化时直接返回，不写审计。
+
+错误：查询非法返回 400 `QUERY_INVALID`，名称或字段不符合要求返回 400 `ADMIN_INPUT_INVALID`。三种写操作均在锁定用户行后区分 404 `USER_NOT_FOUND` 与 409 `ACCOUNT_DELETED`。其余见共同约定。
+
+副作用：名称变化时写入 `user.rename`，`before_state` 和 `after_state` 各仅含 `{name}`。三种写操作均在认证库事务内完成变更并持有用户行锁，提交前向管理库 `mio_admin_audit_logs` 写入管理员身份、动作、`target_id=userId`、简短摘要与指定前后状态。审计写入失败则回滚认证事务并返回 503 `ADMIN_UNAVAILABLE`。审计不包含会话令牌、密码哈希或第三方凭据。
+
+## POST /api/v1/admin/users/{userId}/disable
+
+身份：当前登录管理员。
+
+输入：无查询参数。JSON 正文必须为 `{}`。
+
+成功：200 `{user,revokedSessions}`。`user` 为状态变为 `disabled` 的[列表项](#get-apiv1adminusers)，`revokedSessions` 为本次实际删除的全部会话数，含已过期会话。
+
+错误：400 `QUERY_INVALID` 或 `ADMIN_INPUT_INVALID`、404 `USER_NOT_FOUND`、409 `ACCOUNT_DELETED`。其余见共同约定。
+
+副作用：设 `disabled=true`，以 `COALESCE("disabledAt", now())` 保留首次禁用时间，同一事务内删除该用户所有会话。状态改变或仍有会话被删除时写入 `user.disable`，前态为 `{status}`，后态为 `{status:'disabled',revokedSessions}`。已禁用且无会话时不重复审计。
+
+## POST /api/v1/admin/users/{userId}/enable
+
+身份：当前登录管理员。
+
+输入：无查询参数。JSON 正文必须为 `{}`。
+
+成功：200 `{user,revokedSessions:0}`。`user` 为状态为 `active` 的[列表项](#get-apiv1adminusers)。
+
+错误：400 `QUERY_INVALID` 或 `ADMIN_INPUT_INVALID`、404 `USER_NOT_FOUND`、409 `ACCOUNT_DELETED`。其余见共同约定。
+
+副作用：设 `disabled=false` 并清空 `disabledAt`，允许重新登录，不恢复旧会话。仅状态改变时写入 `user.enable`，前态为 `{status:'disabled'}`，后态为 `{status:'active'}`。已正常时不重复审计。
+
 ## GET /api/v1/admin/onelink/probe
 
 身份：当前登录管理员。
@@ -393,6 +473,8 @@
 输入：可选查询参数 `rawModelId`、`limit`（1 至 100，默认 50）。
 
 成功：200 `{routeRevisions,auditLogs}`，按时间倒序返回路由版本快照与模型/模板/账号/全局配置管理审计。认证配置使用脱敏 `smsBypassCodeMasked`，站点展示使用 `imageUrlSha256` 比较前后图像。
+
+人员管理可用 `GET /api/v1/admin/revisions?rawModelId=<userId>` 按 `target_id` 回查 `auditLogs`，通过 `action` 识别 `user.rename`、`user.disable` 和 `user.enable`。`beforeState` 与 `afterState` 分别对应操作前后的审计状态。
 
 错误：400 `QUERY_INVALID`；其余见共同约定。
 

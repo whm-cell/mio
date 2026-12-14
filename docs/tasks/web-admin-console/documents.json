@@ -35,6 +35,11 @@
       "identity": "docs/tasks/web-admin-console/changes/admin-image-route-protocol-convergence/change.md",
       "kind": "change",
       "path": "docs/tasks/web-admin-console/changes/admin-image-route-protocol-convergence/change.md"
+    },
+    {
+      "identity": "docs/tasks/web-admin-console/changes/admin-user-management/change.md",
+      "kind": "change",
+      "path": "docs/tasks/web-admin-console/changes/admin-user-management/change.md"
     }
   ]
 }

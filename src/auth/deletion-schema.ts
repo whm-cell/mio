@@ -2,6 +2,16 @@ import type { Pool } from 'pg';
 
 /** Installed explicitly after Better Auth's additive columns/indexes, never during startup. */
 export const authDeletionGuardsSQL = `
+-- Better Auth adds static defaults on ALTER but omits them on fresh CREATE TABLE.
+ALTER TABLE "user" ALTER COLUMN "isNewUser" SET DEFAULT false,
+  ALTER COLUMN "trialReminderDismissed" SET DEFAULT false;
+CREATE TABLE IF NOT EXISTS "mioNewUserTrialClaim" (
+  "userId" text PRIMARY KEY,
+  "claimedPhoneNumber" text NOT NULL,
+  "claimedByAdminId" text NOT NULL,
+  "claimedByAdminName" text NOT NULL,
+  "claimedAt" timestamptz NOT NULL
+);
 CREATE OR REPLACE FUNCTION mio_auth_verification_owner(value text) RETURNS text LANGUAGE plpgsql AS $$
 DECLARE data jsonb;
 BEGIN
@@ -60,6 +70,26 @@ END $$;
 DROP TRIGGER IF EXISTS mio_auth_pending_owner ON "mioOneLinkPending";
 CREATE TRIGGER mio_auth_pending_owner BEFORE INSERT ON "mioOneLinkPending"
   FOR EACH ROW EXECUTE FUNCTION mio_auth_pending_owner();`;
+
+/** getMigrations only warns on nullability drift and cannot express a userId primary key. */
+export async function trialSchemaCurrent(pool: Pick<Pool, 'query'>) {
+  const { rows } = await pool.query<{ valid: boolean }>(`
+    WITH claim AS (
+      SELECT attnum, attname, atttypid, attnotnull, attrelid FROM pg_attribute
+      WHERE attrelid=to_regclass('"mioNewUserTrialClaim"') AND attnum>0 AND NOT attisdropped
+    )
+    SELECT (SELECT count(*) FROM pg_attribute a
+      JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+      WHERE a.attrelid=to_regclass('"user"') AND a.attname IN ('isNewUser','trialReminderDismissed')
+        AND a.atttypid='boolean'::regtype AND a.attnotnull AND pg_get_expr(d.adbin,d.adrelid)='false')=2
+      AND (SELECT count(*)=5 AND bool_and(attnotnull AND (
+        (attname='claimedAt' AND atttypid='timestamptz'::regtype) OR
+        (attname IN ('userId','claimedPhoneNumber','claimedByAdminId','claimedByAdminName')
+          AND atttypid='text'::regtype))) FROM claim)
+      AND EXISTS (SELECT 1 FROM claim c JOIN pg_constraint p ON p.conrelid=c.attrelid
+        WHERE c.attname='userId' AND p.contype='p' AND p.conkey=ARRAY[c.attnum]) AS valid`);
+  return rows[0]!.valid;
+}
 
 export async function checkAuthDeletionGuards(pool: Pick<Pool, 'query'>) {
   const result = await pool.query<{

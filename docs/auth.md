@@ -140,7 +140,15 @@ GET 不写入 `user` 或 `account`。已绑定活跃用户无需补号时直接�
 
 成功删除登录关联，微信同时删除 `account.wechatNickname`，不撤销当前或其他设备的有效会话，不修改万联独立供应商凭据。只保存当前归属，不建立永久解绑墓碑；解绑前发起的旧授权回调失效，之后的新授权仍可正常显式创建或绑定。自然过期、已退出、已撤销和禁用账号的会话继续无效。
 
+## 新用户试用
+
+`pnpm auth:migrate --apply` 在认证库的 `user` 表新增 `isNewUser` 和 `trialReminderDismissed`，两列均为 `boolean NOT NULL DEFAULT false`。Better Auth 插件禁止客户端输入这两项。只有邮箱、手机注册钩子和微信、万联共享建号路径会在实际创建时设置 `true/false`。存量用户与旧库导入均为 `false/false`。重复导入沿用原映射，重新登录、关联已有账号及换绑手机号均保留两项值和领取记录。
+
+同一迁移显式安装 `mioNewUserTrialClaim`。唯一主键为 `userId text`，其余四列均非空，分别为 `claimedPhoneNumber text`、`claimedByAdminId text`、`claimedByAdminName text` 和 `claimedAt timestamptz`。启动时只读检查插件迁移计划、两列类型与非空默认值、领取表结构及主键。管理员登记和本人关闭提醒都先锁定目标用户行，取得锁后再查首次记录。状态与核号规则见[本人试用状态](apis/auth.md#get-apiv1metrial)和[管理端登记](apis/admin.md#post-apiv1adminusersuseridtrial-claim)。
+
 ## 永久注销与清理
+
+注销提交及墓碑回放均将 `isNewUser` 与 `trialReminderDismissed` 置为 `false`。认证域清理按原 `userId` 删除 `mioNewUserTrialClaim` 中的整条记录，包括登记时的核验手机号。
 
 U3 HTTP 行为见[专用验证码](apis/auth.md#post-apiauthaccount-deletionsend-otp)和[注销提交](apis/auth.md#delete-apiv1me)。`deletedAt` 是独立于管理员暂时停用的永久终态，注销事务始终锁定原 user 行。会话插入、U2 最终绑定及 OAuth 最终关联遵循同一行锁并复核有效状态；数据库拒绝永久用户重新解禁或插入新会话。微信旧占位邮箱释放为随机、不可登录的技术值，不复用原外部身份。Cookie 继续 HttpOnly/SameSite=Lax、DB 权威且不设缓存，普通解绑仍保留多设备会话。
 

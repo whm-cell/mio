@@ -1486,7 +1486,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         handler: authHandler,
       }),
     );
-    for (const path of ['/api/v1/me/wechat', '/api/v1/me/onelink']) {
+    for (const path of [
+      '/api/v1/me/wechat',
+      '/api/v1/me/onelink',
+      '/api/v1/me/trial',
+      '/api/v1/me/trial/dismiss-reminder',
+    ]) {
       ctx.effect(() => ctx.webServer.register({ kind: 'exact', path, handler: authHandler }));
     }
   }

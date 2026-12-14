@@ -58,8 +58,8 @@ export async function importUser(media: PoolClient, auth: Pool, source: LegacyUs
     const targetId = occupied.rowCount ? randomUUID() : source.id;
     await client.query(
       `INSERT INTO "user"(id,name,email,"emailVerified","phoneNumber","phoneNumberVerified",
-        "displayId",disabled,"disabledAt","createdAt","updatedAt")
-      VALUES($1,$2,$3,false,$4,$5,$6,$7,$8,COALESCE($9,now()),COALESCE($10,now()))`,
+        "displayId",disabled,"disabledAt","createdAt","updatedAt","isNewUser","trialReminderDismissed")
+      VALUES($1,$2,$3,false,$4,$5,$6,$7,$8,COALESCE($9,now()),COALESCE($10,now()),false,false)`,
       [
         targetId,
         source.name,

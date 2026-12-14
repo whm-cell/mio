@@ -449,6 +449,37 @@ QR 创建按直接连接 IP 共享额度，不额外消费内部复用的普通 
 
 副作用：只校验身份，不刷新会话或 cookie，也不授予项目/资产访问权。
 
+## GET /api/v1/me/trial
+
+身份：本人 Cookie 会话。
+
+输入：无正文。
+
+成功：200 `{status}`，仅返回[新用户试用](../tasks/new-user-trial/prd.md)状态。服务端按下表从上到下取首个匹配项，只有 `eligible` 展示试用提醒。
+
+| 条件               | status       | 可联系客服领取 |
+| ------------------ | ------------ | -------------- |
+| 已有首次领取记录   | `claimed`    | 否             |
+| 新用户标记关闭     | `ineligible` | 否             |
+| 本人已选择不再提醒 | `dismissed`  | 是             |
+| 其余新用户         | `eligible`   | 是             |
+
+错误：无有效会话、禁用或注销返回 401 `UNAUTHORIZED`，数据库故障返回 503 `AUTH_UNAVAILABLE`。
+
+副作用：只读。手机号仅在[管理员登记](admin.md#post-apiv1adminusersuseridtrial-claim)时核验。响应不含标记、核验号码或经办人。两个试用接口都使用 `Cache-Control: no-store`。
+
+## POST /api/v1/me/trial/dismiss-reminder
+
+身份：本人 Cookie 会话及允许的精确 Origin。
+
+输入：严格 JSON `{}`。
+
+成功：200 `{status}`，有资格时为 `dismissed`，标记暂时关闭时为 `ineligible`，已领时为 `claimed`。
+
+错误：非 JSON 返回 415 `JSON_REQUIRED`，非法 JSON、非对象或多余字段返回 400 `INVALID_INPUT`。无有效会话、禁用或注销返回 401 `UNAUTHORIZED`，保存失败返回 503 `AUTH_UNAVAILABLE`。
+
+副作用：在认证库事务中锁定用户行并复核禁用和注销状态。未领账号保存本人偏好，即使标记暂时关闭，重新开启后仍不提醒。重复提交幂等，已领账号只读。操作不改变领取资格，不创建领取记录。
+
 ## POST /api/auth/account-deletion/send-otp
 
 身份：数据库权威的本人 Cookie 会话，原会话创建距今不足 10 分钟；不通过刷新会话更新时间绕过原创建时间。

@@ -64,7 +64,7 @@
 
 ## GET /api/v1/admin/users
 
-身份：当前登录管理员。下列五个[人员管理](../tasks/web-admin-console/changes/admin-user-management/change.md)接口共用 `mio.admin_session`。除预检外，先校验会话，再解析路径参数、查询和正文。写入要求允许列表内的精确 `Origin` 和 `application/json`。
+身份：当前登录管理员。下列[人员管理](../tasks/web-admin-console/changes/admin-user-management/change.md)接口共用 `mio.admin_session`。除预检外，先校验会话，再解析路径参数、查询和正文。写入要求允许列表内的精确 `Origin` 和 `application/json`。
 
 输入：仅接受以下可选查询参数，各键最多出现一次。
 
@@ -82,7 +82,7 @@
 - `status` 在 `deletedAt` 非空时为 `deleted`，其余账号按 `disabled` 真假分别为 `disabled` 和 `active`。
 - `loginMethods` 按 `phone`、`email`、`wechat`、`onelink` 的顺序列出并去重。手机号非空时列出 `phone`，有非占位邮箱且绑定 `credential` 时列出 `email`。微信与万联各按相应 `account.providerId` 是否存在列出。没有匹配项时返回 `[]`。
 
-错误：未知、重复或非法查询参数返回 400 `QUERY_INVALID`。五个接口均沿用共同约定，包括 401 `ADMIN_UNAUTHORIZED`、403 `ORIGIN_REQUIRED` 或 `ORIGIN_DENIED`、405 `METHOD_NOT_ALLOWED` 和 503 `ADMIN_UNAVAILABLE`。写请求非 JSON 返回 415 `JSON_REQUIRED`，非法 JSON 或非对象正文返回 400 `BODY_INVALID`。
+错误：未知、重复或非法查询参数返回 400 `QUERY_INVALID`。人员管理接口均沿用共同约定，包括 401 `ADMIN_UNAUTHORIZED`、403 `ORIGIN_REQUIRED` 或 `ORIGIN_DENIED`、405 `METHOD_NOT_ALLOWED` 和 503 `ADMIN_UNAVAILABLE`。写请求非 JSON 返回 415 `JSON_REQUIRED`，非法 JSON 或非对象正文返回 400 `BODY_INVALID`。
 
 副作用：只读。列表和下列单用户接口均不返回会话令牌、密码哈希或第三方凭据。
 
@@ -101,6 +101,10 @@
 | `updatedAt`               | 用户行最近更新时间，ISO 8601 UTC 字符串。                                      |
 | `activeSessionCount`      | 仅统计 `"expiresAt" > clock_timestamp()` 的会话数。                            |
 | `lastSessionAt`           | 上述会话中最大的 `updatedAt`，ISO 8601 UTC 字符串。没有未过期会话时为 `null`。 |
+| `phoneNumberVerified`     | 当前手机号已验证时为 `true`，其余为 `false`。                                  |
+| `trial`                   | 试用资格、本人提醒偏好与首次登记信息，结构如下。                               |
+
+`trial` 始终含布尔值 `isNewUser` 和 `reminderDismissed`。本人关闭提醒不影响资格。未领时 `claim: null`，标记开启为 `status: "eligible"`，关闭为 `status: "ineligible"`。有记录时一律为 `status: "claimed"`，`claim` 含 `claimedAt`（ISO 8601 UTC）、`claimedByAdminId`、`claimedByAdminName` 和 `claimedPhoneNumber`（登记时的 `+86` 规范号码）。四项均为字符串，后续换绑不改写首次记录。
 
 错误：有查询参数返回 400 `QUERY_INVALID`。未找到用户返回 404 `USER_NOT_FOUND`。其余见共同约定。
 
@@ -141,6 +145,33 @@
 错误：400 `QUERY_INVALID` 或 `ADMIN_INPUT_INVALID`、404 `USER_NOT_FOUND`、409 `ACCOUNT_DELETED`。其余见共同约定。
 
 副作用：设 `disabled=false` 并清空 `disabledAt`，允许重新登录，不恢复旧会话。仅状态改变时写入 `user.enable`，前态为 `{status:'disabled'}`，后态为 `{status:'active'}`。已正常时不重复审计。
+
+## PATCH /api/v1/admin/users/{userId}/trial-flag
+
+身份：当前登录管理员。
+
+输入：无查询参数，严格 JSON `{isNewUser: boolean}`。未领账号无需先绑号。
+
+成功：200 `{user}`，结构同[用户详情](#get-apiv1adminusersuserid)。同值直接返回详情，不重复审计。
+
+错误：两项试用写入均拒绝查询参数（400 `QUERY_INVALID`）。字段缺失、多余、类型或格式错误返回 400 `ADMIN_INPUT_INVALID`。认证库事务先锁定用户行，依次拒绝不存在（404 `USER_NOT_FOUND`）、已注销（409 `ACCOUNT_DELETED`）或已禁用（409 `ACCOUNT_DISABLED`）的账号，再核对最新登记。已领账号即使同值也返回 409 `TRIAL_ALREADY_CLAIMED`。
+
+副作用：只更改标记，保留[本人提醒偏好](auth.md#post-apiv1metrialdismiss-reminder)。变更时写入 `user.trial.set_flag`，前后状态各仅含 `{isNewUser}`。两项试用写入的有效变更均在提交前写入管理库 `mio_admin_audit_logs`，审计写入失败回滚认证事务并返回 503 `ADMIN_UNAVAILABLE`。两库独立提交。
+
+## POST /api/v1/admin/users/{userId}/trial-claim
+
+身份：当前登录管理员。
+
+输入：无查询参数，严格 JSON `{phoneNumber: string}`。手输 11 位大陆手机号，沿用 `normalizeMainlandPhone` 接受可选的 `+86` 前缀。
+
+成功：200 `{user}`，结构同[用户详情](#get-apiv1adminusersuserid)，含本次首次登记记录。
+
+错误：入参、账号状态、用户行锁和审计失败处理见[改标接口](#patch-apiv1adminusersuseridtrial-flag)。账号正常时按以下顺序核验。
+
+1. 已领优先返回 409 `{error:{code:"TRIAL_ALREADY_CLAIMED",message,requestId},claim}`，顶层 `claim` 与详情中的首次记录相同。并发登记仅一次成功。
+2. 标记关闭返回 409 `TRIAL_NOT_ELIGIBLE`。未绑号、未验证或当前号码与规范化输入不一致返回 409 `TRIAL_PHONE_MISMATCH`。
+
+副作用：每个账号只登记一次，保留原标记和提醒偏好。审计动作 `user.trial.claim` 的前态为 `null`，后态仅含 `{claimedAt,phoneLast4}`，其中 `phoneLast4` 为号码末四位。试用由客服人工办理。
 
 ## GET /api/v1/admin/onelink/probe
 
@@ -474,7 +505,7 @@
 
 成功：200 `{routeRevisions,auditLogs}`，按时间倒序返回路由版本快照与模型/模板/账号/全局配置管理审计。认证配置使用脱敏 `smsBypassCodeMasked`，站点展示使用 `imageUrlSha256` 比较前后图像。
 
-人员管理可用 `GET /api/v1/admin/revisions?rawModelId=<userId>` 按 `target_id` 回查 `auditLogs`，通过 `action` 识别 `user.rename`、`user.disable` 和 `user.enable`。`beforeState` 与 `afterState` 分别对应操作前后的审计状态。
+人员管理可用 `GET /api/v1/admin/revisions?rawModelId=<userId>` 按 `target_id` 回查 `auditLogs`，通过 `action` 识别 `user.rename`、`user.disable`、`user.enable`、`user.trial.set_flag` 和 `user.trial.claim`。`beforeState` 与 `afterState` 分别对应操作前后的审计状态。
 
 错误：400 `QUERY_INVALID`；其余见共同约定。
 

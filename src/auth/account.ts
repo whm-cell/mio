@@ -279,6 +279,28 @@ export function updateUserProfile(
   });
 }
 
+async function writeDisabled(client: PoolClient, userId: string, disabled: boolean) {
+  if (disabled) {
+    const updated = await client.query<{ disabledAt: Date }>(
+      `UPDATE "user"
+       SET disabled = true, "disabledAt" = COALESCE("disabledAt", now()), "updatedAt" = now()
+       WHERE id = $1 RETURNING "disabledAt"`,
+      [userId],
+    );
+    return updated.rows[0]!.disabledAt.toISOString();
+  }
+  await client.query(
+    `UPDATE "user" SET disabled = false, "disabledAt" = NULL, "updatedAt" = now() WHERE id = $1`,
+    [userId],
+  );
+  return null;
+}
+
+async function revokeUserSessions(client: PoolClient, userId: string) {
+  const revoked = await client.query('DELETE FROM "session" WHERE "userId" = $1', [userId]);
+  return revoked.rowCount!;
+}
+
 /** Atomically toggle account disabled state and revoke all active sessions when disabling. */
 export function setUserDisabled(
   pool: Pool,
@@ -291,25 +313,186 @@ export function setUserDisabled(
       [userId],
     );
     if (!locked.rowCount || locked.rows[0]!.deletedAt) return null;
-    if (disabled) {
-      const updated = await client.query<{ disabledAt: Date }>(
-        `UPDATE "user"
-         SET disabled = true, "disabledAt" = COALESCE("disabledAt", now()), "updatedAt" = now()
-         WHERE id = $1 RETURNING "disabledAt"`,
-        [userId],
-      );
-      const revoked = await client.query('DELETE FROM "session" WHERE "userId" = $1', [userId]);
-      return {
-        userId,
-        disabled: true,
-        disabledAt: updated.rows[0]!.disabledAt.toISOString(),
-        revokedSessions: revoked.rowCount ?? 0,
-      };
+    const disabledAt = await writeDisabled(client, userId, disabled);
+    const revokedSessions = disabled ? await revokeUserSessions(client, userId) : 0;
+    return { userId, disabled, disabledAt, revokedSessions };
+  });
+}
+
+type UserStatus = 'active' | 'disabled' | 'deleted';
+
+export interface AdminUserQuery {
+  readonly q: string | null;
+  readonly status: UserStatus | null;
+  readonly page: number;
+  readonly pageSize: number;
+}
+
+interface AdminUserRow {
+  id: string;
+  displayId: string | null;
+  name: string;
+  phoneNumber: string | null;
+  email: string | null;
+  providers: string[];
+  status: UserStatus;
+  createdAt: Date;
+}
+
+// Match authOptions' reserved email suffix before either searching or projecting login methods.
+const ADMIN_USER_FIELDS = `
+  u.id, u."displayId", u.name, u."phoneNumber",
+  CASE WHEN u.email ILIKE '%@auth.mio.invalid' THEN NULL ELSE u.email END AS email,
+  CASE WHEN u."deletedAt" IS NOT NULL THEN 'deleted'
+       WHEN u.disabled THEN 'disabled' ELSE 'active' END AS status,
+  u."createdAt"`;
+const USER_PROVIDERS = `ARRAY(
+  SELECT a."providerId" FROM "account" a WHERE a."userId" = u.id
+) AS providers`;
+
+function adminUser(row: AdminUserRow) {
+  const loginMethods: ('phone' | 'email' | 'wechat' | 'onelink')[] = [];
+  if (row.phoneNumber) loginMethods.push('phone');
+  if (row.email && row.providers.includes('credential')) loginMethods.push('email');
+  if (row.providers.includes('wechat')) loginMethods.push('wechat');
+  if (row.providers.includes('onelink')) loginMethods.push('onelink');
+  return {
+    userId: row.id,
+    displayId: row.displayId,
+    name: row.name,
+    phoneNumber: row.phoneNumber,
+    email: row.email,
+    loginMethods,
+    status: row.status,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+export async function listAdminUsers(pool: Pool, { q, status, page, pageSize }: AdminUserQuery) {
+  const pattern = q === null ? null : `%${q.replace(/[\\%_]/g, '\\$&')}%`;
+  // One snapshot, including the total for an empty page. Read providers only for the page.
+  const { rows } = await pool.query<(AdminUserRow | { id: null }) & { total: number }>(
+    `WITH users AS (SELECT ${ADMIN_USER_FIELDS} FROM "user" u),
+          matches AS (
+            SELECT * FROM users WHERE ($1::text IS NULL OR status = $1)
+              AND ($2::text IS NULL OR name ILIKE $2 OR "phoneNumber" ILIKE $2
+                   OR "displayId" ILIKE $2 OR email ILIKE $2)
+          )
+     SELECT totals.total, u.*, ${USER_PROVIDERS}
+     FROM (SELECT count(*)::int AS total FROM matches) totals
+     LEFT JOIN (SELECT * FROM matches ORDER BY "createdAt" DESC, id DESC LIMIT $3 OFFSET $4) u ON true
+     ORDER BY u."createdAt" DESC, u.id DESC`,
+    [status, pattern, pageSize, (page - 1) * pageSize],
+  );
+  const total = rows[0]!.total;
+  const items = rows.flatMap((row) => (row.id === null ? [] : [adminUser(row)]));
+  return { items, total, page, pageSize, hasMore: page * pageSize < total };
+}
+
+export async function readAdminUser(pool: Pool, userId: string) {
+  const { rows } = await pool.query<
+    AdminUserRow & {
+      wechatNickname: string | null;
+      disabledAt: Date | null;
+      deletedAt: Date | null;
+      updatedAt: Date;
+      activeSessionCount: number;
+      lastSessionAt: Date | null;
     }
-    await client.query(
-      `UPDATE "user" SET disabled = false, "disabledAt" = NULL, "updatedAt" = now() WHERE id = $1`,
+  >(
+    `SELECT ${ADMIN_USER_FIELDS}, ${USER_PROVIDERS},
+            u."disabledAt", u."deletedAt", u."updatedAt",
+            (SELECT a."wechatNickname" FROM "account" a
+             WHERE a."userId" = u.id AND a."providerId" = 'wechat') AS "wechatNickname",
+            sessions.*
+     FROM "user" u CROSS JOIN LATERAL (
+       SELECT count(*)::int AS "activeSessionCount", max(s."updatedAt") AS "lastSessionAt"
+       FROM "session" s WHERE s."userId" = u.id AND s."expiresAt" > clock_timestamp()
+     ) sessions WHERE u.id = $1`,
+    [userId],
+  );
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    ...adminUser(row),
+    wechatNickname: row.wechatNickname,
+    disabledAt: row.disabledAt?.toISOString() ?? null,
+    deletedAt: row.deletedAt?.toISOString() ?? null,
+    updatedAt: row.updatedAt.toISOString(),
+    activeSessionCount: row.activeSessionCount,
+    lastSessionAt: row.lastSessionAt?.toISOString() ?? null,
+  };
+}
+
+export type AdminUserMutation =
+  { readonly action: 'rename'; readonly name: string } | { readonly action: 'disable' | 'enable' };
+
+export type UserAudit =
+  | { action: 'user.rename'; before: { name: string }; after: { name: string } }
+  | {
+      action: 'user.disable';
+      before: { status: 'active' | 'disabled' };
+      after: { status: 'disabled'; revokedSessions: number };
+    }
+  | { action: 'user.enable'; before: { status: 'disabled' }; after: { status: 'active' } };
+
+export function changeAdminUser(
+  pool: Pool,
+  userId: string,
+  change: AdminUserMutation,
+  audit: (entry: UserAudit) => Promise<void>,
+) {
+  return withAuthTransaction(pool, async (client) => {
+    const { rows } = await client.query<AdminUserRow & { disabledAt: Date | null }>(
+      `SELECT ${ADMIN_USER_FIELDS}, ${USER_PROVIDERS}, u."disabledAt"
+       FROM "user" u WHERE u.id = $1 FOR UPDATE`,
       [userId],
     );
-    return { userId, disabled: false, disabledAt: null, revokedSessions: 0 };
+    const row = rows[0];
+    if (!row) return 'USER_NOT_FOUND' as const;
+    if (row.status === 'deleted') return 'ACCOUNT_DELETED' as const;
+    const user = adminUser(row);
+
+    if (change.action === 'rename') {
+      if (row.name === change.name) return { user };
+      const updated = await client.query<{ name: string }>(
+        'UPDATE "user" SET name = $2, "updatedAt" = now() WHERE id = $1 RETURNING name',
+        [userId, change.name],
+      );
+      user.name = updated.rows[0]!.name;
+      await audit({
+        action: 'user.rename',
+        before: { name: row.name },
+        after: { name: user.name },
+      });
+      return { user };
+    }
+
+    if (change.action === 'disable') {
+      if (row.status === 'active' || row.disabledAt === null)
+        await writeDisabled(client, userId, true);
+      const revokedSessions = await revokeUserSessions(client, userId);
+      user.status = 'disabled';
+      if (row.status === 'active' || revokedSessions > 0) {
+        await audit({
+          action: 'user.disable',
+          before: { status: row.status },
+          after: { status: user.status, revokedSessions },
+        });
+      }
+      return { user, revokedSessions };
+    }
+
+    if (row.status === 'disabled' || row.disabledAt !== null)
+      await writeDisabled(client, userId, false);
+    user.status = 'active';
+    if (row.status === 'disabled') {
+      await audit({
+        action: 'user.enable',
+        before: { status: row.status },
+        after: { status: user.status },
+      });
+    }
+    return { user, revokedSessions: 0 };
   });
 }

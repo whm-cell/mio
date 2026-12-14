@@ -108,14 +108,12 @@ function ssoProviderConfig(masterKeyId: string) {
 
 function ssoRuntime(environment: string) {
   return {
-    config: {
-      environment,
-      encryptionKey: SYNTHETIC_ENC_KEY,
-      authorizeUrl: 'https://scenic.wanlian.cloud/authorize',
-      registerUrl: 'https://api-test.wanlian.cloud/sso/client/register',
-      clientName: 'miioo',
-      appName: 'Miioo',
-    },
+    config: readOneLinkSsoConfig({
+      MIO_ONELINK_SSO_ENV: environment,
+      MIO_ONELINK_SSO_ENC_KEY: SYNTHETIC_ENC_KEY,
+      MIO_ONELINK_SSO_AUTHORIZE_URL: 'https://scenic.wanlian.cloud/authorize',
+      MIO_ONELINK_SSO_REGISTER_URL: 'https://api-test.wanlian.cloud/sso/client/register',
+    })!,
     authBaseURL: origin,
   };
 }
@@ -145,6 +143,8 @@ beforeAll(async () => {
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH ?? '',
     MIO_ENVIRONMENT: 'staging',
+    MIO_ONELINK_SSO_VERIFIER_MODE: 'introspect',
+    MIO_ONELINK_SSO_INTROSPECT_URL: 'http://127.0.0.1/getUserInfo',
     MIO_AUTH_BASE_URL: origin,
     MIO_AUTH_SECRET: randomBytes(32).toString('hex'),
     MIO_AUTH_DATABASE_URL: database.url,
@@ -353,7 +353,7 @@ it('reports unconfigured runtime cleanly, blocks enabling and rejects register w
       authorizeOrigin: null,
       registerOrigin: null,
       callbackUrl: `${unconfiguredOrigin}/api/auth/callback/onelink`,
-      tokenVerificationMode: 'payload_sub_unverified',
+      tokenVerificationMode: 'strict',
     },
   });
 
@@ -405,7 +405,7 @@ it('supports default GET, optimistic lock PATCH, input rejection, hot policy ref
       authorizeOrigin: 'https://scenic.wanlian.cloud',
       registerOrigin: 'https://api-test.wanlian.cloud',
       callbackUrl: `${origin}/api/auth/callback/onelink`,
-      tokenVerificationMode: 'payload_sub_unverified',
+      tokenVerificationMode: 'introspect',
     },
   });
   expect(adminService.getOneLinkSsoPolicy()).toEqual({

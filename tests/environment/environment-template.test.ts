@@ -49,6 +49,11 @@ const oneLinkSsoSettings = {
   MIO_ONELINK_SSO_CLIENT_NAME: 'miioo',
   MIO_ONELINK_SSO_APP_NAME: 'Miioo',
   MIO_ONELINK_SSO_ENV: 'dev',
+  MIO_ONELINK_SSO_VERIFIER_MODE: 'introspect',
+  MIO_ONELINK_SSO_INTROSPECT_URL: 'https://sso.example.com/getUserInfo',
+  MIO_ONELINK_SSO_ISSUER: 'https://sso.example.com',
+  MIO_ONELINK_SSO_LOGIN_MODE: 'legacy',
+  MIO_ONELINK_SSO_PHONE_AUTO_ACCOUNT: 'false',
 };
 const providerSettings = {
   MIO_PROVIDERS_DATABASE_URL: 'postgresql://fixture.invalid/providers',
@@ -227,6 +232,11 @@ it('lists exactly the documented opt-ins and accepts their complete configuratio
   expect(readOneLinkSsoConfig(configured), 'MIO_ONELINK_SSO_ENC_KEY').toMatchObject({
     clientName: 'miioo',
     appName: 'Miioo',
+    verifierMode: 'introspect',
+    introspectUrl: 'https://sso.example.com/getUserInfo',
+    issuer: 'https://sso.example.com',
+    loginMode: 'legacy',
+    phoneAutoAccount: false,
     environment: 'dev',
   });
 });

@@ -1,4 +1,5 @@
 import { createId } from '@mio/foundation/identifiers';
+import type { OneLinkVerifiedIdentity } from '../integrations/onelink/sso.ts';
 import type { Pool, PoolClient } from 'pg';
 import { bindingSessionIsActive, consumePendingPhoneChallenge } from './phone-store.ts';
 import type { BindingIdentity } from './phone-store.ts';
@@ -6,6 +7,7 @@ import { withAuthTransaction } from './transaction.ts';
 import {
   candidateTokenMatches as oneLinkCandidateTokensMatch,
   createLoginUser,
+  isPhoneNumberConflict,
   lockLoginIdentity,
   loginCallbackIsCurrent,
 } from './login-methods.ts';
@@ -22,6 +24,10 @@ export const oneLinkPendingSchema = {
       candidateSub: { type: 'string', required: false },
       candidateClientId: { type: 'string', required: false },
       candidateToken: { type: 'string', required: false },
+      candidatePhone: { type: 'string', required: false },
+      candidateNickname: { type: 'string', required: false },
+      candidateAvatarUrl: { type: 'string', required: false },
+      candidateIdentityTrust: { type: 'string', required: false },
       returnPath: { type: 'string' },
       expiresAt: { type: 'date', index: true },
       createdAt: { type: 'date' },
@@ -31,7 +37,8 @@ export const oneLinkPendingSchema = {
 } as const;
 
 export type OneLinkPendingIntent = 'login' | 'bind';
-type OneLinkPendingStatus = 'started' | 'candidate_ready' | 'completed' | 'rejected' | 'cancelled';
+type OneLinkPendingStatus =
+  'started' | 'verifying' | 'candidate_ready' | 'completed' | 'rejected' | 'cancelled';
 
 interface CreateOneLinkPendingInput {
   readonly tokenDigest: string;
@@ -45,6 +52,7 @@ interface OneLinkPendingCandidateInput {
   readonly candidateSub: string;
   readonly candidateClientId: string | null;
   readonly candidateToken: string;
+  readonly profile?: OneLinkVerifiedIdentity;
 }
 
 export interface OneLinkPendingRecord {
@@ -57,6 +65,10 @@ export interface OneLinkPendingRecord {
   readonly candidateSub: string | null;
   readonly candidateClientId: string | null;
   readonly candidateToken: string | null;
+  readonly candidatePhone: string | null;
+  readonly candidateNickname: string | null;
+  readonly candidateAvatarUrl: string | null;
+  readonly candidateIdentityTrust: OneLinkVerifiedIdentity['identityTrust'] | null;
   readonly returnPath: string;
   readonly expiresAt: Date;
   readonly createdAt: Date;
@@ -65,6 +77,23 @@ export interface OneLinkPendingRecord {
 }
 
 export type BoundOneLinkUser = Readonly<LoginUser>;
+const clearProfile = `"candidatePhone" = NULL, "candidateNickname" = NULL, "candidateAvatarUrl" = NULL`;
+
+export async function clearExpiredOneLinkProfiles(pool: Pool) {
+  await pool.query(`UPDATE "mioOneLinkPending" SET ${clearProfile}, "updatedAt"=clock_timestamp()
+    WHERE id IN (SELECT id FROM "mioOneLinkPending" WHERE "expiresAt" <= clock_timestamp()
+      AND ("candidatePhone" IS NOT NULL OR "candidateNickname" IS NOT NULL OR "candidateAvatarUrl" IS NOT NULL)
+      ORDER BY "expiresAt" LIMIT 100 FOR UPDATE SKIP LOCKED)`);
+}
+
+export async function claimStartedPendingForVerification(pool: Pool, id: string) {
+  const result = await pool.query(
+    `UPDATE "mioOneLinkPending" SET status='verifying', "updatedAt"=clock_timestamp()
+     WHERE id=$1 AND status='started' AND "expiresAt">clock_timestamp()`,
+    [id],
+  );
+  return result.rowCount === 1;
+}
 
 /** Retain expired rows for ten minutes before bounded cleanup so expiry remains observable. */
 export function createOneLinkPending(
@@ -126,6 +155,7 @@ export async function readOneLinkPendingByDigest(
     text: `SELECT id, "tokenDigest", intent, status,
                   "initiatorUserId", "initiatorSessionId",
                   "candidateSub", "candidateClientId", "candidateToken",
+                  "candidatePhone", "candidateNickname", "candidateAvatarUrl", "candidateIdentityTrust",
                   "returnPath", "expiresAt", "createdAt", "updatedAt",
                   ("expiresAt" <= clock_timestamp()) AS expired
            FROM "mioOneLinkPending"
@@ -137,7 +167,7 @@ export async function readOneLinkPendingByDigest(
   return result.rows[0] ?? null;
 }
 
-/** Atomically stage a candidate only from started; late/concurrent callbacks never overwrite it. */
+/** Atomically stage a candidate only from verifying; late/concurrent callbacks never overwrite it. */
 export function transitionStartedPendingToCandidate(
   pool: Pool,
   id: string,
@@ -162,11 +192,22 @@ export function transitionStartedPendingToCandidate(
            "candidateSub" = $2,
            "candidateClientId" = $3,
            "candidateToken" = $4,
+           "candidatePhone" = $5, "candidateNickname" = $6,
+           "candidateAvatarUrl" = $7, "candidateIdentityTrust" = $8,
            "updatedAt" = clock_timestamp()
        WHERE id = $1
-         AND status = 'started'
+         AND status = 'verifying'
          AND "expiresAt" > clock_timestamp()`,
-      [id, candidate.candidateSub, candidate.candidateClientId, candidate.candidateToken],
+      [
+        id,
+        candidate.candidateSub,
+        candidate.candidateClientId,
+        candidate.candidateToken,
+        candidate.profile?.phone,
+        candidate.profile?.nickname,
+        candidate.profile?.avatarUrl,
+        candidate.profile?.identityTrust,
+      ],
     );
     return result.rowCount === 1;
   });
@@ -200,10 +241,10 @@ export function completeStartedPendingLogin(
     if (!bound.rowCount) return false;
     const result = await client.query(
       `UPDATE "mioOneLinkPending"
-       SET status = 'completed',
+       SET status = 'completed', ${clearProfile},
            "updatedAt" = clock_timestamp()
        WHERE id = $1
-         AND status = 'started'
+         AND status = 'verifying'
          AND intent = 'login'
          AND "expiresAt" > clock_timestamp()`,
       [id],
@@ -212,15 +253,19 @@ export function completeStartedPendingLogin(
   });
 }
 
-export function rejectStartedPending(pool: Pool, id: string): Promise<boolean> {
+export function rejectStartedPending(
+  pool: Pool,
+  id: string,
+  from: 'started' | 'verifying',
+): Promise<boolean> {
   return withAuthTransaction(pool, async (client) => {
     const result = await client.query(
       `UPDATE "mioOneLinkPending"
-       SET status = 'rejected',
+       SET status = 'rejected', ${clearProfile},
            "updatedAt" = clock_timestamp()
        WHERE id = $1
-         AND status = 'started'`,
-      [id],
+         AND status = $2`,
+      [id, from],
     );
     return result.rowCount === 1;
   });
@@ -230,10 +275,10 @@ export function cancelActiveOneLinkPending(pool: Pool, tokenDigest: string): Pro
   return withAuthTransaction(pool, async (client) => {
     await client.query(
       `UPDATE "mioOneLinkPending"
-       SET status = 'cancelled',
+       SET status = 'cancelled', ${clearProfile},
            "updatedAt" = clock_timestamp()
        WHERE "tokenDigest" = $1
-         AND status IN ('started', 'candidate_ready')`,
+         AND status IN ('started', 'verifying', 'candidate_ready')`,
       [tokenDigest],
     );
   });
@@ -242,9 +287,9 @@ export function cancelActiveOneLinkPending(pool: Pool, tokenDigest: string): Pro
 export async function findBoundOneLinkUser(
   pool: Pool,
   sub: string,
-): Promise<BoundOneLinkUser | null> {
+): Promise<(BoundOneLinkUser & { phoneNumber: string | null }) | null> {
   const query = {
-    text: `SELECT u.id, u.email, u."emailVerified", u.name, u.image,
+    text: `SELECT u.id, u.email, u."emailVerified", u.name, u.image, u."phoneNumber", u."deletedAt",
                   u."createdAt", u."updatedAt", COALESCE(u.disabled, false) AS disabled
            FROM "account" a
            JOIN "user" u ON u.id = a."userId"
@@ -254,7 +299,7 @@ export async function findBoundOneLinkUser(
     values: [sub],
     query_timeout: 8000,
   };
-  const result = await pool.query<BoundOneLinkUser>(query);
+  const result = await pool.query<BoundOneLinkUser & { phoneNumber: string | null }>(query);
   return result.rows[0] ?? null;
 }
 
@@ -283,6 +328,7 @@ async function lockOneLinkPendingByDigest(
     `SELECT id, "tokenDigest", intent, status,
             "initiatorUserId", "initiatorSessionId",
             "candidateSub", "candidateClientId", "candidateToken",
+            "candidatePhone", "candidateNickname", "candidateAvatarUrl", "candidateIdentityTrust",
             "returnPath", "expiresAt", "createdAt", "updatedAt"
      FROM "mioOneLinkPending"
      WHERE "tokenDigest" = $1
@@ -320,6 +366,28 @@ function validateLoginCandidatePending(
   return { status: 'ok', id: row.id, candidateSub: row.candidateSub };
 }
 
+async function consumePending(client: PoolClient, id: string) {
+  const completed = await client.query(
+    `UPDATE "mioOneLinkPending" SET status='completed', ${clearProfile}, "updatedAt"=clock_timestamp()
+     WHERE id=$1 AND status='candidate_ready' AND "expiresAt">clock_timestamp()`,
+    [id],
+  );
+  if (!completed.rowCount) throw new OneLinkPendingExpiredError();
+}
+
+async function insertOneLinkAccount(client: PoolClient, subject: string, userId: string) {
+  try {
+    await client.query(
+      `INSERT INTO "account" (id, "accountId", "providerId", "userId", "createdAt", "updatedAt")
+           VALUES ($1, $2, 'onelink', $3, clock_timestamp(), clock_timestamp())`,
+      [createId(), subject, userId],
+    );
+  } catch (error) {
+    if ((error as { code?: string }).code === '23505') throw new OneLinkAlreadyBoundError();
+    throw error;
+  }
+}
+
 type CompleteOneLinkCreateResult =
   | {
       readonly status: 'ok';
@@ -353,24 +421,9 @@ export async function completeOneLinkCreate(
 
       const user = await createLoginUser(client, 'onelink', input.placeholderDomain, '万联用户');
 
-      try {
-        await client.query(
-          `INSERT INTO "account" (id, "accountId", "providerId", "userId", "createdAt", "updatedAt")
-           VALUES ($1, $2, 'onelink', $3, clock_timestamp(), clock_timestamp())`,
-          [createId(), pending.candidateSub, user.id],
-        );
-      } catch (error) {
-        if ((error as { code?: string }).code === '23505') throw new OneLinkAlreadyBoundError();
-        throw error;
-      }
+      await insertOneLinkAccount(client, pending.candidateSub, user.id);
 
-      const completed = await client.query(
-        `UPDATE "mioOneLinkPending"
-         SET status = 'completed', "updatedAt" = clock_timestamp()
-         WHERE id = $1 AND "expiresAt">clock_timestamp()`,
-        [pending.id],
-      );
-      if (!completed.rowCount) throw new OneLinkPendingExpiredError();
+      await consumePending(client, pending.id);
       return {
         status: 'ok',
         user,
@@ -382,6 +435,147 @@ export async function completeOneLinkCreate(
   } catch (error) {
     if (error instanceof OneLinkAlreadyBoundError) return { status: 'already_bound' };
     if (error instanceof OneLinkPendingExpiredError) return { status: 'invalid' };
+    throw error;
+  }
+}
+
+type AutoPhoneAction = 'merged' | 'created' | 'bound_phone' | 'merge_blocked' | null;
+type AutoPhoneResult =
+  | (Extract<CompleteOneLinkCreateResult, { status: 'ok' }> & {
+      readonly accountAction: AutoPhoneAction;
+      readonly phoneBound: boolean;
+    })
+  | Exclude<CompleteOneLinkCreateResult, { status: 'ok' }>
+  | { status: 'account_disabled' | 'merge_blocked' };
+
+class OneLinkMergeBlockedError extends Error {}
+
+/** Observe the lock set before the transaction. Only the locked snapshot can authorize a write. */
+export async function completeOneLinkAutoPhone(
+  pool: Pool,
+  input: {
+    readonly tokenDigest: string;
+    readonly candidateToken: string;
+    readonly placeholderDomain: string;
+  },
+): Promise<AutoPhoneResult> {
+  const observed = await readOneLinkPendingByDigest(pool, input.tokenDigest);
+  const initial = validateLoginCandidatePending(observed, input.candidateToken);
+  if (initial.status !== 'ok') return initial;
+  if (observed?.candidateIdentityTrust !== 'verified' || !observed.candidatePhone)
+    return { status: 'invalid' };
+  const phone = observed.candidatePhone;
+  const subject = initial.candidateSub;
+  const boundId = (
+    await pool.query<{ userId: string }>(
+      `SELECT "userId" FROM "account" WHERE "providerId"='onelink' AND "accountId"=$1`,
+      [subject],
+    )
+  ).rows[0]?.userId;
+
+  try {
+    return await withAuthTransaction<AutoPhoneResult>(pool, async (client) => {
+      const { rows: users } = await client.query<
+        LoginUser & {
+          phoneNumber: string | null;
+          phoneNumberVerified: boolean;
+          deletedAt: Date | null;
+        }
+      >(
+        `SELECT id, email, "emailVerified", name, image, "createdAt", "updatedAt", COALESCE(disabled, false) AS disabled, "deletedAt",
+                "phoneNumber", "phoneNumberVerified" FROM "user"
+         WHERE "phoneNumber"=$1 OR id=$2 ORDER BY id FOR UPDATE`,
+        [phone, boundId],
+      );
+      const holder = users.find((user) => user.phoneNumber === phone);
+      const row = await lockOneLinkPendingByDigest(client, input.tokenDigest);
+      const pending = validateLoginCandidatePending(row, input.candidateToken);
+      if (pending.status !== 'ok') return pending;
+      if (
+        row?.candidateIdentityTrust !== 'verified' ||
+        row.candidatePhone !== phone ||
+        pending.candidateSub !== subject ||
+        pending.id !== initial.id
+      )
+        return { status: 'invalid' };
+
+      const { rows: accounts } = await client.query<{ userId: string; accountId: string }>(
+        `SELECT "userId","accountId" FROM "account" WHERE "providerId"='onelink'
+         AND "userId" IN ($1,$2) ORDER BY id FOR UPDATE`,
+        [boundId, holder?.id],
+      );
+      await lockLoginIdentity(client, 'onelink', subject);
+      if (!(await loginCallbackIsCurrent(client, 'onelink', subject, row.createdAt)))
+        return { status: 'invalid' };
+      const owner = accounts.find((account) => account.accountId === subject);
+      if (owner?.userId !== boundId) return { status: 'already_bound' };
+
+      let user: LoginUser;
+      let accountAction: AutoPhoneAction;
+      let phoneBound = true;
+      if (owner) {
+        const bound = users.find((user) => user.id === owner.userId);
+        if (!bound || bound.disabled || bound.deletedAt) return { status: 'account_disabled' };
+        user = bound;
+        if (bound.phoneNumber) {
+          accountAction = null;
+          phoneBound = Boolean(bound.phoneNumberVerified);
+        } else if (holder) {
+          accountAction = 'merge_blocked';
+          phoneBound = false;
+        } else {
+          // A concurrent holder may commit after the user scan. Only the phone update is optional.
+          await client.query('SAVEPOINT onelink_phone');
+          try {
+            await client.query(
+              `UPDATE "user" SET "phoneNumber"=$2, "phoneNumberVerified"=true, "updatedAt"=clock_timestamp() WHERE id=$1`,
+              [bound.id, phone],
+            );
+            accountAction = 'bound_phone';
+          } catch (error) {
+            if (!isPhoneNumberConflict(error)) throw error;
+            await client.query('ROLLBACK TO SAVEPOINT onelink_phone');
+            accountAction = 'merge_blocked';
+            phoneBound = false;
+          }
+          await client.query('RELEASE SAVEPOINT onelink_phone');
+        }
+      } else {
+        if (holder) {
+          if (holder.disabled || holder.deletedAt) return { status: 'account_disabled' };
+          if (!holder.phoneNumberVerified || accounts.length) throw new OneLinkMergeBlockedError();
+          user = holder;
+          accountAction = 'merged';
+        } else {
+          user = await createLoginUser(
+            client,
+            'onelink',
+            input.placeholderDomain,
+            (row.candidateNickname ?? '万联用户').slice(0, 50),
+            row.candidateAvatarUrl,
+            phone,
+          );
+          accountAction = 'created';
+        }
+        await insertOneLinkAccount(client, subject, user.id);
+      }
+      await consumePending(client, row.id);
+      return {
+        status: 'ok',
+        user,
+        subject,
+        accountAction,
+        phoneBound,
+        startedAt: row.createdAt,
+        expiresAt: row.expiresAt,
+      };
+    });
+  } catch (error) {
+    if (error instanceof OneLinkAlreadyBoundError) return { status: 'already_bound' };
+    if (error instanceof OneLinkPendingExpiredError) return { status: 'invalid' };
+    if (error instanceof OneLinkMergeBlockedError || isPhoneNumberConflict(error)) {
+      return { status: 'merge_blocked' };
+    }
     throw error;
   }
 }
@@ -472,24 +666,9 @@ export async function completeOneLinkLinkExisting(
       if (!(await loginCallbackIsCurrent(client, 'onelink', pending.candidateSub, row!.createdAt)))
         return { status: 'invalid' };
 
-      try {
-        await client.query(
-          `INSERT INTO "account" (id, "accountId", "providerId", "userId", "createdAt", "updatedAt")
-           VALUES ($1, $2, 'onelink', $3, clock_timestamp(), clock_timestamp())`,
-          [createId(), pending.candidateSub, userRow.id],
-        );
-      } catch (error) {
-        if ((error as { code?: string }).code === '23505') throw new OneLinkAlreadyBoundError();
-        throw error;
-      }
+      await insertOneLinkAccount(client, pending.candidateSub, userRow.id);
 
-      const completed = await client.query(
-        `UPDATE "mioOneLinkPending"
-         SET status = 'completed', "updatedAt" = clock_timestamp()
-         WHERE id = $1 AND "expiresAt">clock_timestamp()`,
-        [pending.id],
-      );
-      if (!completed.rowCount) throw new OneLinkPendingExpiredError();
+      await consumePending(client, pending.id);
       const user: BoundOneLinkUser = {
         id: userRow.id,
         email: userRow.email,
@@ -595,13 +774,7 @@ export async function completeOneLinkBindCurrent(
         }
       }
 
-      const completed = await client.query(
-        `UPDATE "mioOneLinkPending"
-         SET status = 'completed', "updatedAt" = clock_timestamp()
-         WHERE id = $1 AND "expiresAt">clock_timestamp()`,
-        [row.id],
-      );
-      if (!completed.rowCount) throw new OneLinkPendingExpiredError();
+      await consumePending(client, row.id);
       return { status: 'ok', userId: input.session.userId, alreadyBound };
     });
   } catch (error) {

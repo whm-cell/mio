@@ -7,6 +7,8 @@ import { resolveAllowedOneLinkClientIds } from '../../src/auth/config.ts';
 import {
   buildOneLinkAuthorizeUrl,
   maskOneLinkSub,
+  maskOneLinkPhone,
+  verifyOneLinkAccessToken,
   parseOneLinkAccessToken,
   readOneLinkSsoConfig,
   registerOneLinkSsoClient,
@@ -52,6 +54,11 @@ function makeConfig(registerUrl: string, overrides?: Partial<OneLinkSsoConfig>):
     registerUrl,
     clientName: 'miioo',
     appName: 'Miioo',
+    verifierMode: 'strict',
+    introspectUrl: null,
+    issuer: null,
+    loginMode: 'direct',
+    phoneAutoAccount: true,
     ...overrides,
   };
 }
@@ -121,6 +128,14 @@ describe('readOneLinkSsoConfig', () => {
       { ...base, MIO_ONELINK_SSO_APP_NAME: 'x'.repeat(51) },
       { ...base, MIO_ONELINK_SSO_ENV: 'bad env!' },
       { ...base, MIO_ONELINK_SSO_ENV: '' },
+      { ...base, MIO_ONELINK_SSO_VERIFIER_MODE: 'offline' },
+      { ...base, MIO_ONELINK_SSO_VERIFIER_MODE: 'introspect' },
+      { ...base, MIO_ONELINK_SSO_INTROSPECT_URL: 'https://user@auth.example.org' },
+      { ...base, MIO_ONELINK_SSO_INTROSPECT_URL: 'http://untrusted.example.org' },
+      { ...base, MIO_ONELINK_SSO_ISSUER: 'issuer\n' },
+      { ...base, MIO_ONELINK_SSO_ISSUER: '  ' },
+      { ...base, MIO_ONELINK_SSO_LOGIN_MODE: 'DIRECT' },
+      { ...base, MIO_ONELINK_SSO_PHONE_AUTO_ACCOUNT: '1' },
     ];
     for (const env of invalidCases) {
       let caught: unknown;
@@ -145,6 +160,11 @@ describe('readOneLinkSsoConfig', () => {
       MIO_ONELINK_SSO_REGISTER_URL: 'https://api-test.wanlian.cloud/sso/client/register',
     });
     expect(defaulted).toEqual({
+      verifierMode: 'strict',
+      introspectUrl: null,
+      issuer: null,
+      loginMode: 'direct',
+      phoneAutoAccount: true,
       environment: 'staging',
       encryptionKey: SYNTHETIC_ENC_KEY,
       authorizeUrl: 'https://scenic.wanlian.cloud/authorize',
@@ -160,9 +180,19 @@ describe('readOneLinkSsoConfig', () => {
       MIO_ONELINK_SSO_CLIENT_NAME: 'miioo_qa',
       MIO_ONELINK_SSO_APP_NAME: 'Miioo QA',
       MIO_ONELINK_SSO_ENV: 'qa-1',
+      MIO_ONELINK_SSO_VERIFIER_MODE: 'introspect',
+      MIO_ONELINK_SSO_INTROSPECT_URL: 'http://127.0.0.1/getUserInfo',
+      MIO_ONELINK_SSO_ISSUER: ' issuer ',
+      MIO_ONELINK_SSO_LOGIN_MODE: 'legacy',
+      MIO_ONELINK_SSO_PHONE_AUTO_ACCOUNT: 'false',
     });
     expect(loopback).toEqual({
       environment: 'qa-1',
+      verifierMode: 'introspect',
+      introspectUrl: 'http://127.0.0.1/getUserInfo',
+      issuer: 'issuer',
+      loginMode: 'legacy',
+      phoneAutoAccount: false,
       encryptionKey: SYNTHETIC_ENC_KEY,
       authorizeUrl: 'http://127.0.0.1:4100/authorize',
       registerUrl: 'http://localhost:4100/sso/client/register',
@@ -488,8 +518,26 @@ function makeJwt(payload: unknown, header: Record<string, unknown> = { alg: 'RS2
 }
 
 describe('buildOneLinkAuthorizeUrl', () => {
+  it('adds only the direct login mode and phone/profile scopes inside enc', () => {
+    const config = makeConfig('https://sso.example.org/register');
+    const baseURL = 'https://mio.example.test';
+    const url = new URL(buildOneLinkAuthorizeUrl(config, { baseURL, timestamp: 123 }));
+    expect([...url.searchParams.keys()]).toEqual(['enc']);
+    expect(decryptEncParam(url.searchParams.get('enc')!, SYNTHETIC_ENC_KEY)).toEqual({
+      clientType: 'web',
+      clientName: 'miioo',
+      name: 'Miioo',
+      url: baseURL,
+      callback: baseURL + '/api/auth/callback/onelink',
+      timestamp: 123,
+      loginMode: 'direct',
+      authScopes: { profile: true, phone: true, realName: false },
+    });
+  });
   it('encrypts the exact 6-field Wanlian payload in iv:authTag:ciphertext AES-256-GCM format', () => {
-    const config = makeConfig('https://api-test.wanlian.cloud/sso/client/register');
+    const config = makeConfig('https://api-test.wanlian.cloud/sso/client/register', {
+      loginMode: 'legacy',
+    });
     const fixedIv = Buffer.from('0102030405060708090a0b0c', 'hex');
     const fixedTimestamp = 1_764_000_000_123;
     const baseURL = 'https://mio-tunnel.example.test';
@@ -754,5 +802,264 @@ describe('maskOneLinkSub', () => {
     expect(maskOneLinkSub('abc')).toBe('***bc');
     expect(maskOneLinkSub('ab')).toBe('***');
     expect(maskOneLinkSub('x')).toBe('***');
+  });
+});
+
+describe('verifyOneLinkAccessToken', () => {
+  const allowed = ['tenant-42'];
+  const verify = verifyOneLinkAccessToken;
+  function online(origin: string, clientName = 'tenant') {
+    return makeConfig(origin, {
+      verifierMode: 'introspect',
+      introspectUrl: origin + '/getUserInfo',
+      clientName,
+    });
+  }
+
+  it('rejects strict and production local mode, enforces local expiry, issuer and client without trusting phone', async () => {
+    const strict = makeConfig('https://unused.invalid');
+    const local = makeConfig(strict.registerUrl, {
+      verifierMode: 'local_unverified',
+      issuer: 'exact',
+    });
+    const claims = { sub: 's', client_id: allowed[0], iss: 'exact', phone: '13800138000', exp: 10 };
+    const token = makeJwt(claims);
+    const opts = { nowMs: 9999 };
+    expect(await verify(strict, token, allowed, opts)).toEqual({
+      ok: false,
+      reason: 'unavailable',
+    });
+    expect(await verify({ ...local, environment: 'Production' }, token, allowed, opts)).toEqual({
+      ok: false,
+      reason: 'unavailable',
+    });
+    expect(await verify(local, token, allowed, { nowMs: 10000 })).toEqual({
+      ok: false,
+      reason: 'rejected',
+    });
+    expect(await verify(local, makeJwt({ ...claims, iss: 'other' }), allowed, opts)).toEqual({
+      ok: false,
+      reason: 'identity_mismatch',
+    });
+    expect(
+      await verify(
+        local,
+        makeJwt({ ...claims, client_id: 'routerClientId' }),
+        ['routerClientId'],
+        opts,
+      ),
+    ).toEqual({ ok: false, reason: 'rejected' });
+    expect(await verify(local, token, allowed, opts)).toEqual({
+      ok: true,
+      identity: {
+        subject: 's',
+        clientId: allowed[0],
+        issuer: 'exact',
+        phone: null,
+        avatarUrl: null,
+        nickname: null,
+        identityTrust: 'unverified',
+      },
+    });
+  });
+
+  it('posts ordered client types under one deadline and maps active user details to Mio fields', async () => {
+    const requests: unknown[] = [];
+    const { origin } = await startDouble((request, response, body) => {
+      requests.push([
+        request.method,
+        request.url,
+        request.headers['content-type'],
+        JSON.parse(body),
+      ]);
+      response.end(
+        JSON.stringify({
+          data: {
+            active: requests.length === 3,
+            userDetails: {
+              open_id: 'upstream',
+              mobile: '0086 138-0013-8000',
+              nickName: '  ' + 'n'.repeat(60),
+              avatar: 'https://cdn.example.org/a',
+            },
+            tokenDetails: { subject: 'second', client_id: 'TENANT', issuer: 'issuer' },
+          },
+        }),
+      );
+    });
+    const signals = new Set<AbortSignal | null | undefined>();
+    const result = await verify({ ...online(origin), issuer: 'issuer' }, 'opaque-access', allowed, {
+      transport: (url, init) => {
+        signals.add(init.signal);
+        return fetch(url, init);
+      },
+    });
+    expect(signals.size).toBe(1);
+    expect(requests).toEqual(
+      ['tenant', 'router', 'web'].map((clientType) => [
+        'POST',
+        '/getUserInfo',
+        'application/json',
+        { token: 'opaque-access', clientType },
+      ]),
+    );
+    expect(result).toEqual({
+      ok: true,
+      identity: {
+        subject: 'upstream',
+        clientId: 'tenant-42',
+        issuer: 'issuer',
+        phone: '+8613800138000',
+        nickname: 'n'.repeat(50),
+        avatarUrl: 'https://cdn.example.org/a',
+        identityTrust: 'verified',
+      },
+    });
+    expect(maskOneLinkPhone('+8613800138000')).toBe('138****8000');
+    expect(maskOneLinkPhone(null)).toBeNull();
+  });
+
+  it('uses token details then JWT claims and finally the configured client and endpoint origin', async () => {
+    let data: Record<string, unknown> = {
+      tokenDetails: { user_id: 123, phone_number: '13800138000' },
+      avatar: 'http://cdn.example.org/a',
+      name: 'bad\nname',
+    };
+    const { origin } = await startDouble((_req, res) =>
+      res.end(JSON.stringify({ data: { active: true, ...data } })),
+    );
+    expect(await verify(online(origin), 'opaque-access', allowed)).toEqual({
+      ok: true,
+      identity: {
+        subject: '123',
+        issuer: origin,
+        clientId: allowed[0],
+        phone: '+8613800138000',
+        nickname: null,
+        avatarUrl: null,
+        identityTrust: 'verified',
+      },
+    });
+    data = {};
+    expect(
+      await verify(
+        online(origin),
+        makeJwt({
+          sub: 'subject',
+          azp: allowed[0],
+          iss: 'issuer',
+          tel: '+8613800138000',
+          avatar: 'https://cdn.example.org/' + 'a'.repeat(500),
+        }),
+        allowed,
+      ),
+    ).toMatchObject({
+      ok: true,
+      identity: {
+        subject: 'subject',
+        issuer: 'issuer',
+        clientId: allowed[0],
+        phone: '+8613800138000',
+        avatarUrl: null,
+      },
+    });
+  });
+
+  it('prefers valid user aliases over lower-priority phones and never strips signs from invalid numbers', async () => {
+    const user: Record<string, unknown> = { id: 'owner', phone: '', mobile: '13800138000' };
+    const data: Record<string, unknown> = { active: true, userDetails: user, phone: '13900139000' };
+    const { origin } = await startDouble((_req, res) => res.end(JSON.stringify({ data })));
+    expect(await verify(online(origin), 'opaque-access', allowed)).toMatchObject({
+      identity: { phone: '+8613800138000' },
+    });
+    user.mobile = -13800138000;
+    delete data.phone;
+    expect(await verify(online(origin), 'opaque-access', allowed)).toMatchObject({
+      identity: { phone: null },
+    });
+  });
+
+  it('rejects malformed or reflected identities, router, wrong issuer and client without fallback', async () => {
+    let data: Record<string, unknown> = {};
+    let calls = 0;
+    const { origin } = await startDouble((_req, res) => {
+      calls++;
+      res.end(JSON.stringify({ data: { active: true, ...data } }));
+    });
+    const config = { ...online(origin), issuer: 'pinned' };
+    for (const subject of [
+      ' leading',
+      'bad\nid',
+      'a'.repeat(257),
+      'opaque-token',
+      SYNTHETIC_ENC_KEY,
+    ]) {
+      data = { userDetails: { userId: subject } };
+      expect(await verify(config, 'opaque-token', allowed)).toEqual({
+        ok: false,
+        reason: 'rejected',
+      });
+    }
+    for (const tokenDetails of [
+      { iss: 'wrong' },
+      { clientId: 'other' },
+      { client_id: 'routerClientId' },
+    ]) {
+      data = { userDetails: { userId: 'user' }, tokenDetails };
+      expect((await verify(config, 'opaque-token', [...allowed, 'routerClientId'])).ok).toBe(false);
+    }
+    expect(calls).toBe(8);
+  });
+
+  it('deduplicates client types, requires boolean active and stops immediately on bad HTTP, redirect, oversized or malformed JSON', async () => {
+    const attempts: string[] = [];
+    let status = 200;
+    let body = JSON.stringify({ data: { active: false } });
+    const { origin } = await startDouble((_req, res, requestBody) => {
+      attempts.push((JSON.parse(requestBody) as { clientType: string }).clientType);
+      res.writeHead(status, { location: '/redirect' });
+      res.end(body);
+    });
+    for (const active of [false, 'true']) {
+      body = JSON.stringify({ data: { active } });
+      expect(await verify(online(origin, 'router'), 'opaque-access', allowed)).toEqual({
+        ok: false,
+        reason: 'rejected',
+      });
+      expect(attempts.splice(0)).toEqual(['router', 'web']);
+    }
+    for ([status, body] of [
+      [503, '{}'],
+      [302, '{}'],
+      [200, '{'],
+      [200, JSON.stringify({ pad: 'x'.repeat(65536) })],
+    ] as const) {
+      expect(await verify(online(origin), 'opaque-access', allowed)).toEqual({
+        ok: false,
+        reason: 'unavailable',
+      });
+      expect(attempts.splice(0)).toEqual(['tenant']);
+    }
+  });
+
+  it('aborts the second response body using the first attempt’s timeout signal', async () => {
+    let calls = 0;
+    const { origin } = await startDouble((_req, res) => {
+      calls++;
+      if (calls === 1) res.end(JSON.stringify({ data: { active: false } }));
+      else res.write('{"data":');
+    });
+    const signals: (AbortSignal | null | undefined)[] = [];
+    const result = await verify(online(origin), 'opaque-access', allowed, {
+      timeoutMs: 350,
+      transport: (url, init) => {
+        signals.push(init.signal);
+        return fetch(url, init);
+      },
+    });
+    expect(result).toEqual({ ok: false, reason: 'unavailable' });
+    expect(calls).toBe(2);
+    expect(signals[1]).toBe(signals[0]);
+    expect(signals[0]?.aborted).toBe(true);
   });
 });

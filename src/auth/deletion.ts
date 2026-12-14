@@ -23,21 +23,13 @@ async function finalizeIdentity(client: PoolClient, userId: string, user: Deleti
     'SELECT "providerId","accountId" FROM "account" WHERE "userId"=$1 AND "providerId" IN (\'wechat\',\'onelink\') ORDER BY "providerId","accountId"',
     [userId],
   );
-  const oneLinkIdentities = await client.query<{ subject: string }>(
-    'SELECT subject FROM "mioOnelinkIdentity" WHERE "userId"=$1',
-    [userId],
-  );
-  await client.query('DELETE FROM "mioOnelinkSsoFlow" WHERE "userId"=$1', [userId]);
-  await client.query('DELETE FROM "mioOnelinkIdentity" WHERE "userId"=$1', [userId]);
+  await client.query('DELETE FROM "mioOneLinkPending" WHERE "initiatorUserId"=$1', [userId]);
   await client.query('DELETE FROM "mioWechatPending" WHERE "accountId"=ANY($1::text[])', [
     accounts.rows.filter((a) => a.providerId === 'wechat').map((a) => a.accountId),
   ]);
   for (const account of accounts.rows) {
     await lockLoginIdentity(client, account.providerId, account.accountId);
     await invalidateLoginCallbacks(client, account.providerId, account.accountId);
-  }
-  for (const identity of oneLinkIdentities.rows) {
-    await invalidateLoginCallbacks(client, 'onelink', identity.subject);
   }
   const finalizedAt =
     at ??

@@ -1,45 +1,10 @@
 import { Pool } from 'pg';
 import { getMigrations } from 'better-auth/db/migration';
-import { createId } from '@mio/foundation/identifiers';
-import { sha256Utf8 } from '@mio/foundation/hash';
 import { authOptions, readAuthConfig } from '../../src/auth/config.ts';
-import { readOneLinkSsoConfig } from '../../src/integrations/onelink/sso.ts';
 import { migrateSmsBudget, previewSmsBudgetMigration } from './migrate-auth-sms-budget.ts';
 import { accountDeletionSchemaSQL } from '../../src/account-deletion/schema.ts';
 import { authDeletionGuardsSQL } from '../../src/auth/deletion-schema.ts';
 import { trialSchemaSQL } from '../../src/auth/trial-schema.ts';
-
-async function migrateOneLinkLegacy(pool: Pool) {
-  const config = (() => {
-    try {
-      return readOneLinkSsoConfig();
-    } catch {
-      return undefined;
-    }
-  })();
-  const issuer = config?.issuer || 'legacy';
-  const clientId = config?.clientName || 'miioo';
-  const rows = await pool.query<{ accountId: string; userId: string }>(
-    `SELECT "accountId","userId" FROM "account" WHERE "providerId"='onelink' ORDER BY "createdAt"`,
-  );
-  for (const row of rows.rows) {
-    await pool.query(
-      `INSERT INTO "mioOnelinkIdentity" (id, "identityKey", issuer, "clientId", subject, "userId", "createdAt")
-       VALUES ($1,$2,$3,$4,$5,$6,clock_timestamp())
-       ON CONFLICT DO NOTHING`,
-      [
-        createId(),
-        sha256Utf8(`${issuer}\n${clientId}\n${row.accountId}`),
-        issuer,
-        clientId,
-        row.accountId,
-        row.userId,
-      ],
-    );
-  }
-  await pool.query(`DELETE FROM "account" WHERE "providerId"='onelink'`);
-  await pool.query('DROP TABLE IF EXISTS "mioOneLinkPending"');
-}
 
 const args = process.argv.slice(2);
 if (args.some((arg) => !['--apply', '--rollback-sms-budget'].includes(arg)))
@@ -83,7 +48,6 @@ try {
     await pool.query(accountDeletionSchemaSQL);
     await pool.query(authDeletionGuardsSQL);
     await pool.query(trialSchemaSQL);
-    await migrateOneLinkLegacy(pool);
     console.log('Authentication schema migration completed.');
   } else {
     const smsPlan = await previewSmsBudgetMigration(pool, false);

@@ -863,6 +863,30 @@ describe('verifyOneLinkAccessToken', () => {
     });
   });
 
+  it.each([{ aud: 'http://121.199.35.35' }, { aud: ['http://121.199.35.35'] }])(
+    'ignores OIDC audience $aud when no client identifier is present',
+    async ({ aud }) => {
+      const token = makeJwt({ sub: 'owner', aud });
+      expect(parseOneLinkAccessToken(token, allowed)).toEqual({
+        ok: true,
+        sub: 'owner',
+        clientId: null,
+      });
+      const { origin } = await startDouble((_req, res) =>
+        res.end(JSON.stringify({ data: { active: true } })),
+      );
+      const local = makeConfig(origin, { verifierMode: 'local_unverified' });
+      expect(await verify(local, token, allowed)).toMatchObject({
+        ok: true,
+        identity: { subject: 'owner', clientId: null, identityTrust: 'unverified' },
+      });
+      expect(await verify(online(origin), token, allowed)).toMatchObject({
+        ok: true,
+        identity: { subject: 'owner', clientId: allowed[0], identityTrust: 'verified' },
+      });
+    },
+  );
+
   it('posts ordered client types under one deadline and maps active user details to Mio fields', async () => {
     const requests: unknown[] = [];
     const { origin } = await startDouble((request, response, body) => {
@@ -919,7 +943,63 @@ describe('verifyOneLinkAccessToken', () => {
     expect(maskOneLinkPhone(null)).toBeNull();
   });
 
-  it('uses token details then JWT claims and finally the configured client and endpoint origin', async () => {
+  it('skips empty identity and profile aliases in source order', async () => {
+    const data = {
+      active: true,
+      userDetails: {
+        userId: '',
+        openId: 'owner',
+        nickname: '',
+        name: '张三',
+        avatar: '',
+        avatarUrl: 'https://cdn.example.org/a',
+      },
+      tokenDetails: { clientId: '', client_id: 'tenant-42', issuer: '', iss: 'pinned' },
+    };
+    const { origin } = await startDouble((_req, res) => res.end(JSON.stringify({ data })));
+    const token = makeJwt({ sub: 'other', client_id: 'other', iss: 'other' });
+    expect(await verify({ ...online(origin), issuer: 'pinned' }, token, allowed)).toMatchObject({
+      ok: true,
+      identity: {
+        subject: 'owner',
+        clientId: 'tenant-42',
+        issuer: 'pinned',
+        nickname: '张三',
+        avatarUrl: 'https://cdn.example.org/a',
+      },
+    });
+  });
+
+  it('skips blank or invalid profile values before moving to a lower-priority source', async () => {
+    const data = {
+      active: true,
+      userDetails: {
+        id: 'owner',
+        phone: -13800138000,
+        mobile: '13800138000',
+        nickname: '  ',
+        nickName: 'bad\nname',
+        displayName: '  张三  ',
+        avatar: 'https://cdn.example.org/' + 'a'.repeat(500),
+        avatarUrl: 'https://cdn.example.org/bad\nurl',
+        portrait: 'https://cdn.example.org/a',
+      },
+      name: 'other',
+      phone: '13900139000',
+      avatar: 'https://cdn.example.org/b',
+    };
+    const { origin } = await startDouble((_req, res) => res.end(JSON.stringify({ data })));
+    expect(await verify(online(origin), 'opaque-access', allowed)).toMatchObject({
+      ok: true,
+      identity: {
+        phone: '+8613800138000',
+        nickname: '张三',
+        avatarUrl: 'https://cdn.example.org/a',
+      },
+    });
+  });
+
+  it('uses token details then JWT identity metadata without trusting JWT profile claims', async () => {
     let data: Record<string, unknown> = {
       tokenDetails: { user_id: 123, phone_number: '13800138000' },
       avatar: 'http://cdn.example.org/a',
@@ -946,21 +1026,24 @@ describe('verifyOneLinkAccessToken', () => {
         online(origin),
         makeJwt({
           sub: 'subject',
-          azp: allowed[0],
+          azp: 'jwt-client',
           iss: 'issuer',
           tel: '+8613800138000',
-          avatar: 'https://cdn.example.org/' + 'a'.repeat(500),
+          nickname: '张三',
+          avatar: 'https://cdn.example.org/a',
         }),
-        allowed,
+        [...allowed, 'jwt-client'],
       ),
-    ).toMatchObject({
+    ).toEqual({
       ok: true,
       identity: {
         subject: 'subject',
         issuer: 'issuer',
-        clientId: allowed[0],
-        phone: '+8613800138000',
+        clientId: 'jwt-client',
+        phone: null,
+        nickname: null,
         avatarUrl: null,
+        identityTrust: 'verified',
       },
     });
   });
@@ -987,14 +1070,15 @@ describe('verifyOneLinkAccessToken', () => {
       res.end(JSON.stringify({ data: { active: true, ...data } }));
     });
     const config = { ...online(origin), issuer: 'pinned' };
-    for (const subject of [
-      ' leading',
-      'bad\nid',
-      'a'.repeat(257),
-      'opaque-token',
-      SYNTHETIC_ENC_KEY,
+    for (const userDetails of [
+      { userId: ' leading', openId: 'valid-owner' },
+      { userId: 'bad\nid', openId: 'valid-owner' },
+      { userId: 'a'.repeat(257) },
+      { userId: 'opaque-token' },
+      { userId: 'owner', nickname: 'echo opaque-token' },
+      { userId: 'owner', avatar: 'https://cdn.example.org/opaque-token' },
     ]) {
-      data = { userDetails: { userId: subject } };
+      data = { userDetails };
       expect(await verify(config, 'opaque-token', allowed)).toEqual({
         ok: false,
         reason: 'rejected',
@@ -1002,13 +1086,18 @@ describe('verifyOneLinkAccessToken', () => {
     }
     for (const tokenDetails of [
       { iss: 'wrong' },
-      { clientId: 'other' },
+      { issuer: 'wrong', iss: 'pinned' },
+      { clientId: 'other', client_id: 'tenant-42' },
+      { clientId: 123, client_id: 'tenant-42' },
       { client_id: 'routerClientId' },
     ]) {
       data = { userDetails: { userId: 'user' }, tokenDetails };
-      expect((await verify(config, 'opaque-token', [...allowed, 'routerClientId'])).ok).toBe(false);
+      expect(await verify(config, 'opaque-token', [...allowed, 'routerClientId'])).toEqual({
+        ok: false,
+        reason: 'identity_mismatch',
+      });
     }
-    expect(calls).toBe(8);
+    expect(calls).toBe(11);
   });
 
   it('deduplicates client types, requires boolean active and stops immediately on bad HTTP, redirect, oversized or malformed JSON', async () => {

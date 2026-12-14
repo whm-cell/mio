@@ -465,13 +465,7 @@ function validSubject(value: unknown): value is string {
 }
 
 function jwtClientId(payload: Claims): unknown {
-  const audience = payload.aud;
-  return (
-    payload.client_id ??
-    payload.clientId ??
-    payload.azp ??
-    (Array.isArray(audience) ? audience[0] : audience)
-  );
+  return payload.client_id ?? payload.clientId ?? payload.azp;
 }
 
 /** Structural checks only. A local payload never proves a phone number. */
@@ -523,62 +517,63 @@ function asClaims(value: unknown): Claims {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Claims) : {};
 }
 
-function profileFields(sources: Claims[]) {
-  let phone: string | null = null;
-  let nickname: string | null = null;
-  let avatarUrl: string | null = null;
+function pickClaim<T>(
+  sources: readonly Claims[],
+  keys: readonly string[],
+  parse: (value: unknown) => T | null,
+): T | null {
   for (const source of sources) {
-    if (!phone) {
-      for (const key of [
-        'phone',
-        'phoneNumber',
-        'phone_number',
-        'mobile',
-        'mobilePhone',
-        'mobile_phone',
-        'tel',
-        'telephone',
-      ]) {
-        const mobile = source[key];
-        if (typeof mobile !== 'string' && typeof mobile !== 'number') continue;
-        const match = /^(?:(?:\+86|0086|86)[ -]?)?(1[3-9]\d[ -]?\d{4}[ -]?\d{4})$/.exec(
-          String(mobile).trim(),
-        );
-        if (match) {
-          phone = '+86' + match[1]!.replace(/[ -]/g, '');
-          break;
-        }
-      }
-    }
-    const name =
-      source.nickname ??
-      source.nickName ??
-      source.userName ??
-      source.username ??
-      source.name ??
-      source.displayName;
-    if (!nickname && typeof name === 'string' && name.trim() && !CONTROL_CHARS.test(name)) {
-      nickname = name.trim().slice(0, 50);
-    }
-    const avatar =
-      source.avatar ??
-      source.avatarUrl ??
-      source.avatar_url ??
-      source.headImg ??
-      source.headImgUrl ??
-      source.headImgURL ??
-      source.portrait;
-    if (
-      !avatarUrl &&
-      typeof avatar === 'string' &&
-      avatar.length <= 500 &&
-      !CONTROL_CHARS.test(avatar) &&
-      avatar.startsWith('https://') &&
-      URL.canParse(avatar)
-    ) {
-      avatarUrl = avatar;
+    for (const key of keys) {
+      const value = parse(source[key]);
+      if (value !== null) return value;
     }
   }
+  return null;
+}
+
+const present = (v: unknown) => (v === undefined || v === null || v === '' ? null : v);
+
+function profileFields(sources: readonly Claims[]) {
+  const phone = pickClaim(
+    sources,
+    [
+      'phone',
+      'phoneNumber',
+      'phone_number',
+      'mobile',
+      'mobilePhone',
+      'mobile_phone',
+      'tel',
+      'telephone',
+    ],
+    (value) => {
+      if (typeof value !== 'string' && typeof value !== 'number') return null;
+      const match = /^(?:(?:\+86|0086|86)[ -]?)?(1[3-9]\d[ -]?\d{4}[ -]?\d{4})$/.exec(
+        String(value).trim(),
+      );
+      return match ? '+86' + match[1]!.replace(/[ -]/g, '') : null;
+    },
+  );
+  const nickname = pickClaim(
+    sources,
+    ['nickname', 'nickName', 'userName', 'username', 'name', 'displayName'],
+    (value) => {
+      if (typeof value !== 'string' || CONTROL_CHARS.test(value)) return null;
+      return value.trim().slice(0, 50) || null;
+    },
+  );
+  const avatarUrl = pickClaim(
+    sources,
+    ['avatar', 'avatarUrl', 'avatar_url', 'headImg', 'headImgUrl', 'headImgURL', 'portrait'],
+    (value) =>
+      typeof value === 'string' &&
+      value.length <= 500 &&
+      !CONTROL_CHARS.test(value) &&
+      value.startsWith('https://') &&
+      URL.canParse(value)
+        ? value
+        : null,
+  );
   return { phone, nickname, avatarUrl };
 }
 
@@ -593,24 +588,17 @@ function introspectedIdentity(
   const decoded = decodeJwt(accessToken);
   const claims = decoded.ok ? decoded.payload : {};
   const raw =
-    user.userId ??
-    user.user_id ??
-    user.id ??
-    user.openId ??
-    user.open_id ??
-    token.subject ??
-    token.sub ??
-    token.userId ??
-    token.user_id ??
-    claims.sub ??
-    claims.subject ??
-    claims.userId ??
-    claims.user_id;
+    pickClaim([user], ['userId', 'user_id', 'id', 'openId', 'open_id'], present) ??
+    pickClaim([token], ['subject', 'sub', 'userId', 'user_id'], present) ??
+    pickClaim([claims], ['sub', 'subject', 'userId', 'user_id'], present);
   const subject = typeof raw === 'number' && Number.isSafeInteger(raw) ? String(raw) : raw;
   if (!validSubject(subject)) return { ok: false, reason: 'rejected' };
 
   let clientId =
-    token.clientId ?? token.client_id ?? jwtClientId(claims) ?? allowedClientIds[0] ?? null;
+    pickClaim([token], ['clientId', 'client_id'], present) ??
+    pickClaim([claims], ['client_id', 'clientId', 'azp'], present) ??
+    allowedClientIds[0] ??
+    null;
   if (
     typeof clientId === 'string' &&
     clientId !== ROUTER_CLIENT_ID &&
@@ -620,10 +608,8 @@ function introspectedIdentity(
     clientId = allowedClientIds[0];
   }
   const issuer =
-    token.issuer ??
-    token.iss ??
-    claims.iss ??
-    claims.issuer ??
+    pickClaim([token], ['issuer', 'iss'], present) ??
+    pickClaim([claims], ['iss', 'issuer'], present) ??
     config.issuer ??
     new URL(config.introspectUrl!).origin;
   if (
@@ -637,11 +623,9 @@ function introspectedIdentity(
   ) {
     return { ok: false, reason: 'identity_mismatch' };
   }
-  const profile = profileFields([user, data, token, claims]);
+  const profile = profileFields([user, data, token]);
   if (
-    [subject, clientId, profile.nickname, profile.avatarUrl, profile.phone].some(
-      (value) => value?.includes(accessToken) || value?.includes(config.encryptionKey),
-    )
+    [subject, profile.nickname, profile.avatarUrl].some((value) => value?.includes(accessToken))
   ) {
     return { ok: false, reason: 'rejected' };
   }
@@ -669,7 +653,6 @@ export async function verifyOneLinkAccessToken(
       };
     if (config.issuer !== null && parsed.issuer !== config.issuer)
       return { ok: false, reason: 'identity_mismatch' };
-    if (parsed.sub.includes(config.encryptionKey)) return { ok: false, reason: 'rejected' };
     return {
       ok: true,
       identity: {

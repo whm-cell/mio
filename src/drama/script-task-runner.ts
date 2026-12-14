@@ -2,7 +2,7 @@ import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import { estimateTokens } from '../prompts/budget.ts';
-import type { PromptInput, StructuredPromptSpec } from '../prompts/contracts.ts';
+import { formatDataBlock } from '../prompts/envelope.ts';
 import type { ChatRuntimeSnapshot } from '../providers/contracts.ts';
 import { isChatRouteAvailabilityFailure } from './prompt-execution.ts';
 import type { DramaPromptResult, DramaPromptRunner } from './prompt-execution.ts';
@@ -14,6 +14,7 @@ import type {
   EpisodeScriptTaskRow,
   ScriptBlueprint,
   ScriptEpisodeProgress,
+  ScriptPromptSource,
   ScriptSplitPlan,
   ScriptStructure,
   StructureSubject,
@@ -39,6 +40,7 @@ import {
   regeneratePromptInput,
   remainingScriptPromptTokens,
   scriptBlueprint,
+  scriptPromptFits,
   titledLongEpisodes,
 } from './task-plan.ts';
 
@@ -167,14 +169,14 @@ function episodeWithSource(
   return { ...outline, ...source };
 }
 
-async function compileLongScript(
+async function extractLongBlueprint(
   run: RunStage,
-  plan: ScriptSplitPlan,
+  plan: ScriptPromptSource & { readonly instruction?: string },
   ends: readonly number[],
   snapshot: ChatRuntimeSnapshot,
+  headingGuide = '',
   existingBlueprint?: ScriptBlueprint,
-): Promise<TaskFailure | { readonly state: 'succeeded'; readonly output: ScriptStructure }> {
-  const budgetError = { state: 'failed', error: 'MODEL_CONTEXT_BUDGET_INSUFFICIENT' } as const;
+): Promise<TaskFailure | { state: 'succeeded'; facts: string[]; blueprint: ScriptBlueprint }> {
   const facts: string[] = [];
   const subjects = new Map<string, StructureSubject>();
   const addSubject = (subject: StructureSubject) => {
@@ -200,45 +202,63 @@ async function compileLongScript(
     offset = end;
   }
 
+  if (existingBlueprint) return { state: 'succeeded', facts, blueprint: existingBlueprint };
+  const verifiedSubjects = [...subjects.values()];
+  const knownNames =
+    '\n已识别主体：' + JSON.stringify(verifiedSubjects.map(({ kind, name }) => ({ kind, name })));
+  const instruction = plan.instruction
+    ? '\n' + formatDataBlock('instruction', plan.instruction)
+    : '';
+  const finalizeBlueprint = (text: string) => ({
+    sharedContext:
+      structureSharedContext({
+        project: plan.project,
+        text: text + headingGuide + knownNames,
+      }) + instruction,
+    verifiedSubjects,
+  });
+  const blueprintText = compactPartFacts(facts, (text) =>
+    scriptPromptFits(snapshot, structureBlueprintSpec, finalizeBlueprint(text)),
+  );
+  if (blueprintText === null)
+    return { state: 'failed', error: 'MODEL_CONTEXT_BUDGET_INSUFFICIENT' };
+  const finalized = await run(
+    structureBlueprintSpec,
+    finalizeBlueprint(blueprintText),
+    'blueprint-summary',
+  );
+  if (finalized.status !== 'succeeded') return taskFailure(finalized);
+  return { state: 'succeeded', facts, blueprint: finalized.value };
+}
+
+async function compileLongScript(
+  run: RunStage,
+  plan: ScriptSplitPlan,
+  ends: readonly number[],
+  snapshot: ChatRuntimeSnapshot,
+  existingBlueprint?: ScriptBlueprint,
+): Promise<TaskFailure | { readonly state: 'succeeded'; readonly output: ScriptStructure }> {
   const titled = existingBlueprint ? [] : titledLongEpisodes(plan);
   const headingGuide = titled.length
     ? '\n既有分集标题：' + JSON.stringify(titled.map(({ title }) => title))
     : '';
-  const fits = <TInput, TOutput>(
-    built: PromptInput,
-    spec: Pick<StructuredPromptSpec<TInput, TOutput>, 'maxOutputTokens' | 'repair'>,
-  ) => estimateTokens(built.prompt) <= remainingScriptPromptTokens(snapshot, built, spec);
-  let blueprint = existingBlueprint;
-  if (!blueprint) {
-    const verifiedSubjects = [...subjects.values()];
-    const knownNames =
-      '\n已识别主体：' + JSON.stringify(verifiedSubjects.map(({ kind, name }) => ({ kind, name })));
-    const finalizeBlueprint = (text: string) => ({
-      sharedContext: structureSharedContext({
-        project: plan.project,
-        text: text + headingGuide + knownNames,
-      }),
-      verifiedSubjects,
-    });
-    const blueprintText = compactPartFacts(facts, (text) =>
-      fits(structureBlueprintSpec.buildInput(finalizeBlueprint(text)), structureBlueprintSpec),
-    );
-    if (blueprintText === null) return budgetError;
-    const finalized = await run(
-      structureBlueprintSpec,
-      finalizeBlueprint(blueprintText),
-      'blueprint-summary',
-    );
-    if (finalized.status !== 'succeeded') return taskFailure(finalized);
-    blueprint = finalized.value;
-  }
-  const frozenBlueprint = blueprint;
+  // Confirmation and resplitting apply their instruction at the outline stage.
+  const result = await extractLongBlueprint(
+    run,
+    { project: plan.project, text: plan.text },
+    ends,
+    snapshot,
+    headingGuide,
+    existingBlueprint,
+  );
+  if (result.state !== 'succeeded') return result;
+  const { facts, blueprint } = result;
   const input = (text: string) => ({
     sharedContext: structureSharedContext(
       { project: plan.project, text: text + headingGuide },
       blueprint,
     ),
-    subjectNames: episodeSubjectNames(frozenBlueprint.subjects),
+    subjectNames: episodeSubjectNames(blueprint.subjects),
     action: existingBlueprint ? ('script_resplit' as const) : ('script_confirm' as const),
     episodeCount: titled.length || plan.episodeCount,
     episodeDurationSeconds: plan.episodeDurationSeconds,
@@ -247,10 +267,10 @@ async function compileLongScript(
   });
   const text = compactPartFacts(facts, (summary) =>
     titled.length
-      ? fits(structureOutlinesSpec.buildInput(input(summary)), structureOutlinesSpec)
-      : fits(scriptLongOutlinesSpec.buildInput(input(summary)), scriptLongOutlinesSpec),
+      ? scriptPromptFits(snapshot, structureOutlinesSpec, input(summary))
+      : scriptPromptFits(snapshot, scriptLongOutlinesSpec, input(summary)),
   );
-  if (text === null) return budgetError;
+  if (text === null) return { state: 'failed', error: 'MODEL_CONTEXT_BUDGET_INSUFFICIENT' };
 
   let drafts: EpisodeDraft[];
   if (titled.length) {
@@ -313,22 +333,30 @@ export async function executeScriptTask(
 
   if (task.action === 'script_blueprint_refresh') {
     const plan = task.input;
-    const result = await run(
-      structureBlueprintRefreshSpec,
-      {
-        sharedContext: structureSharedContext(plan, scriptBlueprint(plan.structure)),
-        instruction: plan.instruction,
-      },
-      'blueprint-refresh',
-      true,
-    );
-    if (result.status !== 'succeeded') return taskFailure(result);
+    let blueprint: ScriptBlueprint;
+    if (plan.sourcePartEnds) {
+      const result = await extractLongBlueprint(run, plan, plan.sourcePartEnds, snapshot);
+      if (result.state !== 'succeeded') return result;
+      blueprint = result.blueprint;
+    } else {
+      const result = await run(
+        structureBlueprintRefreshSpec,
+        {
+          sharedContext: structureSharedContext(plan, scriptBlueprint(plan.structure)),
+          instruction: plan.instruction,
+        },
+        'blueprint-refresh',
+        true,
+      );
+      if (result.status !== 'succeeded') return taskFailure(result);
+      blueprint = result.value;
+    }
     return {
       state: 'succeeded',
       output: {
         ...plan.structure,
-        scriptDesign: result.value.scriptDesign,
-        subjects: retainReferencedSubjects(plan.structure, result.value.subjects),
+        scriptDesign: blueprint.scriptDesign,
+        subjects: retainReferencedSubjects(plan.structure, blueprint.subjects),
       },
     };
   }
@@ -389,14 +417,11 @@ export async function executeScriptTask(
   };
   let frozenOutlines = checkpoint?.outlines;
   if (frozenOutlines === undefined) {
-    if (task.action === 'script_confirm') {
-      const built = structureOutlinesSpec.buildInput(outlinesInput);
-      if (
-        estimateTokens(built.prompt) >
-        remainingScriptPromptTokens(snapshot, built, structureOutlinesSpec)
-      )
-        return { state: 'failed', error: 'MODEL_CONTEXT_BUDGET_INSUFFICIENT' };
-    }
+    if (
+      task.action === 'script_confirm' &&
+      !scriptPromptFits(snapshot, structureOutlinesSpec, outlinesInput)
+    )
+      return { state: 'failed', error: 'MODEL_CONTEXT_BUDGET_INSUFFICIENT' };
     const outlines = await run(
       structureOutlinesSpec,
       outlinesInput,

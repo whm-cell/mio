@@ -162,6 +162,7 @@ export interface ScriptResplitPlan extends ScriptSplitPlan {
 interface ScriptBlueprintRefreshPlan extends ScriptPromptSource {
   readonly structure: ScriptStructure;
   readonly instruction: string;
+  readonly sourcePartEnds?: readonly number[];
 }
 export interface EpisodeRegeneratePlan {
   readonly project: string;

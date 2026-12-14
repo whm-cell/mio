@@ -11,6 +11,7 @@ import type {
   ScriptStructure,
   ScriptBlueprint,
   StructureRow,
+  TaskAction,
 } from './script-contracts.ts';
 
 export type DialogueEpisode = Pick<EpisodeRow, 'itemId' | 'episodeNumber' | 'title' | 'summary'> & {
@@ -40,11 +41,12 @@ export class ScriptWorkspace {
     projectId: string,
     baseRevision: number,
     writing = false,
+    action?: TaskAction,
   ) {
     const project = await this.db.project(client, ownerId, projectId, writing ? true : 'active');
     const workspace = await this.db.workspaceState(client, projectId);
     checkRevision(workspace.revision, baseRevision);
-    editable(workspace);
+    editable(workspace, action);
     return { ...workspace, projectRevision: project.revision };
   }
 
@@ -247,7 +249,7 @@ export class ScriptWorkspace {
   }
 }
 
-export function editable(workspace: Pick<WorkspaceRow, 'stage'>): void {
-  if (workspace.stage === 'published')
+export function editable(workspace: Pick<WorkspaceRow, 'stage'>, action?: TaskAction): void {
+  if (workspace.stage === 'published' && action !== 'script_blueprint_refresh')
     throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_PUBLISHED');
 }

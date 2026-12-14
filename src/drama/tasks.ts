@@ -168,7 +168,7 @@ export class DramaTaskStore {
       const project = await db.project(client, actor.userId, projectId, 'active');
       const workspace = await this.workspace.taskSource(client, projectId);
       checkRevision(workspace.revision, input.baseRevision);
-      editable(workspace);
+      editable(workspace, action);
       const style = await db.styleSnapshot(client, actor.userId, project.visualStyle);
       if (style === undefined) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STYLE_NOT_FOUND');
       const current =
@@ -220,6 +220,7 @@ export class DramaTaskStore {
           projectId,
           input.baseRevision,
           true,
+          action,
         );
         checkRevision(locked.projectRevision, project.revision);
         const { rows } = await client.query<PublicColumns<TaskRow>>(
@@ -448,10 +449,13 @@ export class DramaTaskStore {
             finalState = 'failed';
             finalError = 'STRUCTURE_OUTPUT_TOO_LARGE';
           } else {
+            const stage =
+              task.action === 'script_blueprint_refresh' ? workspace.stage : 'structured';
             revision = (
               await this.workspace.save(client, task.ownerId, task.projectId, {
                 text: workspace.text,
-                stage: task.action === 'script_blueprint_refresh' ? workspace.stage : 'structured',
+                stage,
+                publish: stage === 'published',
                 source: 'confirm',
                 structure,
                 ...(task.action === 'script_confirm'

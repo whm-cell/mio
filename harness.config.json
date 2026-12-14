@@ -91,6 +91,7 @@
       "src/assets/gc-schema.ts",
       "src/auth/deletion.ts",
       "src/auth/deletion-schema.ts",
+      "src/auth/trial-schema.ts",
       "src/account-deletion/store.ts"
     ]
   },

@@ -902,6 +902,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               adminConfig.allowedOrigins,
               computeHandler,
               notifications,
+              auth,
             ),
           }),
         );

@@ -6,11 +6,11 @@
 
 管理员身份独立于普通用户会话，仅由 HttpOnly Cookie `mio.admin_session`（`SameSite=Lax; Path=/api/v1/admin`，HTTPS Origin 下附加 `Secure`）提供；普通用户登录 Cookie 与 Foundation 服务 Bearer 均不能替代管理员会话。
 
-所有 `POST`、`PUT`、`PATCH`、`DELETE` 请求必须携带允许列表内的精确 `Origin`（合并 `MIO_AUTH_ALLOWED_ORIGINS`、`MIO_AUTH_BASE_URL` 与可选 `MIO_ADMIN_ALLOWED_ORIGINS`）；携带正文的接口要求 `application/json`，常规接口上限 16384 字节，计算 Worker 动态调限写入上限 4096 字节，路由与模板写入上限 65536 字节，批量模型导入上限 262144 字节，读取期限均为 10 秒。`GET` 提供 `Origin` 时也须匹配。`OPTIONS` 预检无需登录但须匹配允许的 `Origin`。携带正文的受保护入口在读取正文前完成单次管理员会话鉴权。
+所有 `POST`、`PUT`、`PATCH`、`DELETE` 请求必须携带允许列表内的精确 `Origin`（合并 `MIO_AUTH_ALLOWED_ORIGINS`、`MIO_AUTH_BASE_URL` 与可选 `MIO_ADMIN_ALLOWED_ORIGINS`）；携带正文的接口要求 `application/json`，常规接口上限 16384 字节，计算 Worker 动态调限写入上限 4096 字节，路由与模板写入上限 65536 字节，批量模型导入上限 262144 字节，读取期限均为 10 秒。`GET` 提供 `Origin` 时也须匹配。`OPTIONS` 预检无需登录但须匹配允许的 `Origin`。预检允许 `Content-Type`；新用户福利路径同时允许 `Idempotency-Key`。携带正文的受保护入口在读取正文前完成单次管理员会话鉴权。
 
 计算 Worker 观测与调限接口（`/api/v1/admin/compute/*`）均为纯 JSON 管理接口，由独立管理前端 `mio-admin-web`（「计算 Worker」一级菜单）消费，本后端不托管任何静态前端页。只要配置 `MIO_COMPUTE_WORKER_INSTANCE_IDS`，A 即持续消费并落盘 Worker 遥测以防队列积压；启用 `MIO_ADMIN_ENABLED=true` 后经同一 `/api/v1/admin` 前缀开放查询与动态调限。启用管理后台但未配置计算 Worker 实例时，`/api/v1/admin/compute/*` 的 `OPTIONS` 仍返回合法 CORS 预检，其余请求先完成管理员会话鉴权（未登录严格返回 401 `ADMIN_UNAUTHORIZED`，不泄露配置状态），鉴权通过后返回 503 `COMPUTE_OPS_UNAVAILABLE`。Worker 观测跟踪最近一次观测和 A 接收时间，按 5 秒采样与轮询，超过 15 秒为过期，超过 60 秒为离线；`PUT /api/v1/admin/compute/workers/{id}/limits` 的审计操作人 `requestedBy` 记录当前管理员用户名 `admin.username`。
 
-所有响应携带 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 与 `X-Request-Id`，错误统一为 `{error:{code,message,requestId}}`，绝不返回密码哈希、会话令牌明文、API Key 明文/密文、OneLink SSO 加密密钥、监控连接密码、数据库栈或带签名的 COS URL。通用状态：400 `BODY_INVALID`/`QUERY_INVALID`/`ADMIN_INPUT_INVALID`/`ONELINK_SSO_NOT_CONFIGURED`/`WORKER_HARD_LIMIT_EXCEEDED`、401 `ADMIN_UNAUTHORIZED`/`ADMIN_INVALID_CREDENTIALS`/`ADMIN_PASSWORD_MISMATCH`、403 `ORIGIN_DENIED`/`ORIGIN_REQUIRED`、404 `NOT_FOUND`/`WORKER_NOT_FOUND`/`SCENE_NOT_FOUND`、405 `METHOD_NOT_ALLOWED`、408 `BODY_TIMEOUT`、409 `ADMIN_USERNAME_TAKEN`/`MODEL_ALREADY_EXISTS`/`TEMPLATE_KEY_TAKEN`/`SETTINGS_CONFLICT`/`SCENE_BINDING_IN_USE`/`ONELINK_REGISTER_IN_PROGRESS`/`WORKER_REVISION_CONFLICT`/`WORKER_NOT_OBSERVED`、413 `BODY_TOO_LARGE`、415 `JSON_REQUIRED`、503 `ADMIN_UNAVAILABLE`/`ONELINK_SSO_UNAVAILABLE`/`COMPUTE_OPS_UNAVAILABLE`。
+所有响应携带 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 与 `X-Request-Id`，错误统一为 `{error:{code,message,requestId}}`，绝不返回密码哈希、会话令牌明文、API Key 明文/密文、OneLink SSO 加密密钥、监控连接密码、数据库栈或带签名的 COS URL。通用状态：400 `BODY_INVALID`/`QUERY_INVALID`/`ADMIN_INPUT_INVALID`/`ONELINK_SSO_NOT_CONFIGURED`/`WORKER_HARD_LIMIT_EXCEEDED`、401 `ADMIN_UNAUTHORIZED`/`ADMIN_INVALID_CREDENTIALS`/`ADMIN_PASSWORD_MISMATCH`、403 `ORIGIN_DENIED`/`ORIGIN_REQUIRED`、404 `NOT_FOUND`/`WORKER_NOT_FOUND`/`SCENE_NOT_FOUND`、405 `METHOD_NOT_ALLOWED`、408 `BODY_TIMEOUT`、409 `ADMIN_USERNAME_TAKEN`/`MODEL_ALREADY_EXISTS`/`TEMPLATE_KEY_TAKEN`/`SETTINGS_CONFLICT`/`SCENE_BINDING_IN_USE`/`ONELINK_REGISTER_IN_PROGRESS`/`WORKER_REVISION_CONFLICT`/`WORKER_NOT_OBSERVED`/`TRIAL_PHONE_MISMATCH`/`TRIAL_PHONE_UNBOUND`/`TRIAL_NOT_CLAIMABLE`/`IDEMPOTENCY_CONFLICT`、413 `BODY_TOO_LARGE`、415 `JSON_REQUIRED`、503 `ADMIN_UNAVAILABLE`/`ONELINK_SSO_UNAVAILABLE`/`COMPUTE_OPS_UNAVAILABLE`。
 
 永久注销属于认证独立终态，管理员会话与 `mio.admin_session` 仍隔离。全局认证策略和普通账号解禁均不能恢复已注销的旧 userId，不新增管理端“恢复注销”入口。全局设置写体仍仅 `{expectedRevision,auth}`，不以注销实现扩展该写体；审计不保存明文 smsBypassCode。注销任务监控与备份恢复走[认证运维规则](../auth.md#独立监控与灾备恢复)，不混入现有模型／Worker 运行期热配置。
 
@@ -785,3 +785,39 @@
 A 启动时读取一次配置。本实例保存事务提交后立即更新调度内存值，其他实例及外部数据库变更通过约 10 秒一次的异步读取收敛。刷新失败时继续使用最近有效值，正在读取的旧快照不能覆盖本实例刚保存的新值。主体生图和模型编辑在单用户派发准入前同步读取内存，已派发任务继续观察和结算。
 
 合并 main 后执行非破坏的 `pnpm admin:migrate --apply` 并重启 A，再通过 Wave 2B 管理后台实测保存与回读。
+
+## GET /api/v1/admin/new-user-benefits/lookup
+
+身份：当前管理员会话。任何能进入管理后台的管理员都可查询，不区分超级管理员。普通用户 Cookie 不能代替管理员会话。
+
+输入：查询参数仅 `phone`，值为当前绑定的 11 位中国大陆手机号，例如 `13800000000`。不接受 `+86`、空格、模糊片段或其他查询参数。无正文。
+
+成功：200 `{userId,nickname,phone,isNewUser,claimedAt,claimedBy}`。`userId` 为账号 ID 字符串，`nickname` 为账号昵称，`phone` 为查询使用的 11 位号码，`isNewUser` 为布尔值。尚未领取时 `claimedAt` 与 `claimedBy` 为 `null`。已领取时 `claimedAt` 为服务端 UTC 时间，`claimedBy` 为 `{userId,nickname}`，分别是确认时的管理员 ID 和用户名。标记为假且 `claimedAt` 为 `null` 表示非新用户，不是已领取。
+
+错误：号码缺失、格式不符或有多余查询参数返回 400 `QUERY_INVALID`。未登录返回 401 `ADMIN_UNAUTHORIZED`。没有未注销账号返回 404 `NOT_FOUND`。手机号未验证或不唯一返回 409 `TRIAL_PHONE_UNBOUND`。数据库不可用返回 503 `ADMIN_UNAVAILABLE`。
+
+副作用：只读认证库中的当前账号、标记和领取记录。不创建账号，不修改标记，不记录完整手机号。响应沿用 `Cache-Control: no-store`。
+
+## POST /api/v1/admin/new-user-benefits/{userId}/claim
+
+身份：当前管理员会话，读取正文前鉴权。`userId` 是路径中的稳定账号 ID，不从正文接受操作者或目标用户。
+
+输入：精确 Origin、`application/json`，正文严格为 `{expectedPhone}`，值为 11 位大陆手机号。请求头 `Idempotency-Key` 为 1 至 128 位 `[A-Za-z0-9_-]`。无查询参数。预检允许 `Content-Type, Idempotency-Key`。
+
+成功：200，结构同查询接口。首次确认只允许标记为真且没有领取记录。服务端锁定该账号，核对当前已验证手机号等于 `expectedPhone`，然后在同一事务写入唯一领取记录、把标记改为假，并记下管理员、服务端时间和标记从真到假的事件。已有领取记录时返回第一次的记录，不改领取时间、管理员或标记。因此管理员重新打开标记后，再次领取仍返回原记录，标记保持真。
+
+错误：幂等键或手机号非法返回 400 `ADMIN_INPUT_INVALID`，多余查询参数返回 400 `QUERY_INVALID`。未登录返回 401 `ADMIN_UNAUTHORIZED`。账号不存在或已注销返回 404 `NOT_FOUND`。当前没有已验证大陆手机号返回 409 `TRIAL_PHONE_UNBOUND`。已验证号码与 `expectedPhone` 不一致返回 409 `TRIAL_PHONE_MISMATCH`。标记为假且没有领取记录返回 409 `TRIAL_NOT_CLAIMABLE`，不补写领取记录。相同幂等键对应不同账号或不同手机号返回 409 `IDEMPOTENCY_CONFLICT`。来源错误沿共同约定。数据库故障返回 503 `ADMIN_UNAVAILABLE`，已提交的事务不回滚。
+
+副作用：成功的首次确认只改认证库中的该账号标记、领取行、幂等行和一条标记事件。不写管理库审计，不发送微信，不保存 Key 或完整手机号。并发确认由账号行锁和领取主键保证只有一条记录。响应沿用 `Cache-Control: no-store`。
+
+## PATCH /api/v1/admin/new-user-benefits/{userId}
+
+身份：当前管理员会话。用于单独打开或关闭标记，不能代替领取确认。
+
+输入：精确 Origin、`application/json`，正文严格为 `{isNewUser}` 且值必须是布尔值。无查询参数，无幂等键。
+
+成功：200，结构同查询接口。值有变化时在同一事务更新标记并写入管理员、前后值和时间；值不变时不新增事件。两种情况都不插入、删除或改写领取记录。没有已验证大陆手机号时 `phone` 为 `null`，其余字段仍返回。
+
+错误：正文不是恰好一个布尔字段返回 400 `ADMIN_INPUT_INVALID`。未登录返回 401 `ADMIN_UNAUTHORIZED`。账号不存在或已注销返回 404 `NOT_FOUND`。数据库故障返回 503 `ADMIN_UNAVAILABLE`。
+
+副作用：只更新认证库标记和必要时的一条变更事件。不发放 Key，不把非新用户补记为已领取。响应沿用 `Cache-Control: no-store`。

@@ -497,3 +497,27 @@ Cookie 模式下发 `mio.onelink_state`（HTTPS `__Secure-` 前缀）：`Path=/a
 副作用：向私有桶写入不可覆盖的静态 WebP 并幂等登记 ready 资产；不改用户资料，资料 PATCH 由调用方另行完成。
 
 错误：400 `INVALID_INPUT`/`ASSET_INPUT_INVALID`（包含格式、像素、尺寸或解码失败）；401 `UNAUTHORIZED`；403 `ORIGIN_DENIED`/`ORIGIN_REQUIRED`；404 `ASSET_NOT_FOUND`；409 `ASSET_NOT_READY`/`ASSET_SIZE_MISMATCH`/`ASSET_SOURCE_CHANGED`；503 `ASSET_BUSY`/`ASSET_UNAVAILABLE`/`ASSET_STORAGE_UNAVAILABLE`。正文和方法错误沿认证共同约定。无 RabbitMQ、计算 Worker、自动重试或外部供应商调用。
+
+## GET /api/v1/me/trial-eligibility
+
+身份：Cookie 经数据库校验后的未禁用可信身份；服务 token 和管理员 Cookie 不能替代。
+
+输入：无正文、无查询参数。不接受用户 ID。
+
+成功：200 `{isNewUser}`。`isNewUser` 只能是布尔值。新注册账号为 `true`。迁移时没有标记的存量账号为 `false`。供应商 Key 是否配置不参与结果。
+
+错误：未登录、会话失效或账号已禁用返回 401 `UNAUTHORIZED`；附带查询参数返回 400 `INVALID_INPUT`；标记缺失、类型不可读或数据库故障返回 503 `AUTH_UNAVAILABLE`，不得返回 `true`。来源和方法错误沿共同约定。
+
+副作用：只读取当前用户标记。不刷新会话，不修改标记，不写领取记录，不读取供应商 Key。响应沿用 `Cache-Control: no-store`。
+
+## POST /api/v1/me/trial-reminder/dismiss
+
+身份：当前有效 Cookie 会话。只能关闭本人的营销提醒，不能提交用户 ID 修改他人。
+
+输入：精确 Origin、`application/json`，正文上限 16 KiB、10 秒。严格对象 `{}`，拒绝任何字段。
+
+成功：200 `{isNewUser:false}`。标记从真改为假时，在同一认证库事务写入一条本人变更事件。已经为假时仍返回 200 和 `false`，不新增事件。两种情况都不插入领取记录，不填写领取时间或管理员，也不改已有领取记录。
+
+错误：未登录或账号已禁用返回 401 `UNAUTHORIZED`；多余字段返回 400 `INVALID_INPUT`；正文、来源和数据库故障沿共同约定，读取失败返回 503 `AUTH_UNAVAILABLE`。
+
+副作用：只把本人标记设为假。不发放 Key、不扣额度、不发送微信。其他设备在下次读取时看到假。响应沿用 `Cache-Control: no-store`。

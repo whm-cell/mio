@@ -1,4 +1,5 @@
 import { authDeletionGuardsSQL } from '../../src/auth/deletion-schema.ts';
+import { trialSchemaSQL } from '../../src/auth/trial-schema.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { betterAuth } from 'better-auth';
 import { getMigrations } from 'better-auth/db/migration';
@@ -22,6 +23,7 @@ async function authFixture(migrate = true) {
     if (migrate) {
       await (await getMigrations(authOptions(config, pool))).runMigrations();
       await pool.query(authDeletionGuardsSQL);
+      await pool.query(trialSchemaSQL);
     }
     return {
       database,

@@ -8,6 +8,8 @@ import type { AdminService } from './service.ts';
 import { announcementMethods, handleAnnouncementRequest } from './announcements.ts';
 import { NotificationError } from '../notifications/contracts.ts';
 import type { NotificationService } from '../notifications/service.ts';
+import type { TrialBenefits, TrialResult } from '../auth/trial.ts';
+import { nationalPhone } from '../auth/trial.ts';
 
 const ADMIN_BASE = '/api/v1/admin';
 const COOKIE_NAME = 'mio.admin_session';
@@ -62,6 +64,10 @@ const ERROR_MESSAGES: Record<string, string> = {
   ORIGIN_REQUIRED: 'Origin header is required',
   METHOD_NOT_ALLOWED: 'HTTP method is not allowed for this endpoint',
   NOT_FOUND: 'Endpoint not found',
+  TRIAL_PHONE_MISMATCH: 'The account phone number changed; look it up again',
+  TRIAL_PHONE_UNBOUND: 'The phone number is not a unique verified binding',
+  TRIAL_NOT_CLAIMABLE: 'The account is not a new user and has no claim record',
+  IDEMPOTENCY_CONFLICT: 'This idempotency key was already used for a different request',
 };
 
 function parseCookie(header: string | undefined, targetName: string): string | null {
@@ -189,6 +195,52 @@ const DYNAMIC_SCENE_ITEM_PATH = /^\/dynamic-models\/([a-z0-9][a-z0-9._-]{1,63})$
 function matchDynamicSceneKey(subPath: string | null): string | null {
   if (!subPath) return null;
   return DYNAMIC_SCENE_ITEM_PATH.exec(subPath)?.[1] ?? null;
+}
+
+const TRIAL_CLAIM_PATH = /^\/new-user-benefits\/([^/]+)\/claim$/;
+const TRIAL_FLAG_PATH = /^\/new-user-benefits\/([^/]+)$/;
+
+function trialUserId(raw: string): string | null {
+  let value: string;
+  try {
+    value = decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+  if (value.length < 1 || value.length > 128 || /[\s\u0000-\u001f\u007f]/.test(value)) return null;
+  return value;
+}
+
+function matchTrialRoute(
+  subPath: string | null,
+): { kind: 'lookup' } | { kind: 'claim' | 'flag'; userId: string } | null {
+  if (subPath === '/new-user-benefits/lookup') return { kind: 'lookup' };
+  const claim = subPath ? TRIAL_CLAIM_PATH.exec(subPath) : null;
+  if (claim?.[1]) {
+    const userId = trialUserId(claim[1]);
+    return userId ? { kind: 'claim', userId } : null;
+  }
+  const flag = subPath ? TRIAL_FLAG_PATH.exec(subPath) : null;
+  if (!flag?.[1] || flag[1] === 'lookup') return null;
+  const userId = trialUserId(flag[1]);
+  return userId ? { kind: 'flag', userId } : null;
+}
+
+function trialMethods(kind: 'lookup' | 'claim' | 'flag'): readonly string[] {
+  if (kind === 'lookup') return ['GET'];
+  if (kind === 'claim') return ['POST'];
+  return ['PATCH'];
+}
+
+function trialFailure(result: Exclude<TrialResult, { status: 'ok' }>): AdminError {
+  if (result.status === 'not_found') return new AdminError(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
+  if (result.status === 'phone_mismatch')
+    return new AdminError(HTTP_STATUS.CONFLICT, 'TRIAL_PHONE_MISMATCH');
+  if (result.status === 'not_claimable')
+    return new AdminError(HTTP_STATUS.CONFLICT, 'TRIAL_NOT_CLAIMABLE');
+  if (result.status === 'idempotency_conflict')
+    return new AdminError(HTTP_STATUS.CONFLICT, 'IDEMPOTENCY_CONFLICT');
+  return new AdminError(HTTP_STATUS.CONFLICT, 'TRIAL_PHONE_UNBOUND');
 }
 
 const MODEL_MUTATION_KEYS = [
@@ -529,6 +581,7 @@ export function createAdminHandler(
   allowedOrigins: readonly string[],
   computeHandler?: (request: IncomingMessage, response: ServerResponse) => Promise<void>,
   notifications?: NotificationService,
+  trial?: TrialBenefits,
 ) {
   const origins = new Set(allowedOrigins);
 
@@ -619,9 +672,11 @@ export function createAdminHandler(
     }
     const notificationMethods = subPath ? announcementMethods(subPath) : undefined;
     const dynamicSceneKey = matchDynamicSceneKey(subPath);
+    const trialRoute = matchTrialRoute(subPath);
     const methods =
       notificationMethods ??
       (dynamicSceneKey ? (['PUT'] as const) : undefined) ??
+      (trialRoute ? trialMethods(trialRoute.kind) : undefined) ??
       (subPath ? KNOWN_ROUTES[subPath] : undefined);
     if (!methods) {
       fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
@@ -636,7 +691,10 @@ export function createAdminHandler(
       }
       setCorsHeaders(response, rawOrigin);
       response.setHeader('Access-Control-Allow-Methods', [...methods, 'OPTIONS'].join(', '));
-      response.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      response.setHeader(
+        'Access-Control-Allow-Headers',
+        trialRoute ? 'Content-Type, Idempotency-Key' : 'Content-Type',
+      );
       response.statusCode = HTTP_STATUS.NO_CONTENT;
       response.end();
       return;
@@ -678,6 +736,53 @@ export function createAdminHandler(
             readAuthJson,
           }),
         );
+        return;
+      }
+      if (trialRoute) {
+        if (!trial) throw new AdminError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ADMIN_UNAVAILABLE');
+        if (trialRoute.kind === 'lookup') {
+          assertAllowedQuery(url, ['phone']);
+          await requireAdmin();
+          const phone = nationalPhone(url.searchParams.get('phone'));
+          if (!phone) throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
+          const result = await trial.lookupTrialAccount(phone);
+          if (result.status !== 'ok') throw trialFailure(result);
+          sendJson(response, HTTP_STATUS.OK, result.account);
+          return;
+        }
+        assertAllowedQuery(url, []);
+        const { principal, body } = await readAuthJson(
+          trialRoute.kind === 'claim' ? ['expectedPhone'] : ['isNewUser'],
+        );
+        if (trialRoute.kind === 'flag') {
+          if (typeof body.isNewUser !== 'boolean')
+            throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
+          const result = await trial.setTrialFlag({
+            userId: trialRoute.userId,
+            isNewUser: body.isNewUser,
+            adminId: principal.admin.id,
+          });
+          if (result.status !== 'ok') throw trialFailure(result);
+          sendJson(response, HTTP_STATUS.OK, result.account);
+          return;
+        }
+        const idempotencyKey = request.headers['idempotency-key'];
+        const expectedPhone = nationalPhone(body.expectedPhone);
+        if (
+          typeof idempotencyKey !== 'string' ||
+          !/^[A-Za-z0-9_-]{1,128}$/.test(idempotencyKey) ||
+          !expectedPhone
+        )
+          throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
+        const result = await trial.claimTrialBenefit({
+          userId: trialRoute.userId,
+          expectedPhone,
+          idempotencyKey,
+          adminId: principal.admin.id,
+          adminName: principal.admin.username,
+        });
+        if (result.status !== 'ok') throw trialFailure(result);
+        sendJson(response, HTTP_STATUS.OK, result.account);
         return;
       }
       if (dynamicSceneKey) {

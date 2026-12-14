@@ -9,6 +9,7 @@ import { authDatabase } from '../support/auth-database.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { authOptions, readAuthConfig } from '../../src/auth/config.ts';
 import { authDeletionGuardsSQL } from '../../src/auth/deletion-schema.ts';
+import { trialSchemaSQL } from '../../src/auth/trial-schema.ts';
 import { migrateCanvasSchema } from '../../src/canvas/schema.ts';
 import { dramaSchemaSQL } from '../../src/drama/schema.ts';
 import { materialSchemaSQL } from '../../src/materials/schema.ts';
@@ -212,6 +213,7 @@ export async function migrationFixture() {
     (async () => {
       await (await getMigrations(authOptions(config, auth.pool))).runMigrations();
       await auth.pool.query(authDeletionGuardsSQL);
+      await auth.pool.query(trialSchemaSQL);
     })(),
   ]);
   await media.pool.query(dramaSchemaSQL);

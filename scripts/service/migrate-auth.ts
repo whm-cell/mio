@@ -7,6 +7,7 @@ import { readOneLinkSsoConfig } from '../../src/integrations/onelink/sso.ts';
 import { migrateSmsBudget, previewSmsBudgetMigration } from './migrate-auth-sms-budget.ts';
 import { accountDeletionSchemaSQL } from '../../src/account-deletion/schema.ts';
 import { authDeletionGuardsSQL } from '../../src/auth/deletion-schema.ts';
+import { trialSchemaSQL } from '../../src/auth/trial-schema.ts';
 
 async function migrateOneLinkLegacy(pool: Pool) {
   const config = (() => {
@@ -81,6 +82,7 @@ try {
     await migrateSmsBudget(pool, false);
     await pool.query(accountDeletionSchemaSQL);
     await pool.query(authDeletionGuardsSQL);
+    await pool.query(trialSchemaSQL);
     await migrateOneLinkLegacy(pool);
     console.log('Authentication schema migration completed.');
   } else {
@@ -89,6 +91,7 @@ try {
     if (smsPlan) console.log(smsPlan);
     console.log(accountDeletionSchemaSQL);
     console.log(authDeletionGuardsSQL);
+    console.log(trialSchemaSQL);
     if (!baseChanges && !smsPlan) console.log('Authentication schema is current.');
   }
 } finally {

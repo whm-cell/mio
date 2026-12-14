@@ -75,6 +75,7 @@ const accountSchema = {
       deletedAt: { type: 'date', required: false, input: false },
       displayId: { type: 'string', required: false, unique: true, input: false },
       avatarAssetId: { type: 'string', required: false, input: false },
+      isNewUser: { type: 'boolean', required: false, input: false },
     },
   },
 } as const;
@@ -124,12 +125,15 @@ export function accountPlugin(): BetterAuthPlugin {
                       ),
                     ));
                   const disabled = isUserDisabled(user);
+                  const requestedFlag = (user as { isNewUser?: unknown }).isNewUser;
                   return {
                     data: {
                       ...user,
                       displayId,
                       disabled,
                       disabledAt: disabled ? (user.disabledAt ?? new Date(epochMs())) : null,
+                      // Create-only. Login uses the session hook and must not rewrite this flag.
+                      isNewUser: typeof requestedFlag === 'boolean' ? requestedFlag : true,
                     },
                   };
                 },

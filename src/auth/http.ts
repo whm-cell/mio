@@ -208,6 +208,8 @@ function allowedMethodsFor(pathname: string, qrPoll: boolean): readonly string[]
   if (pathname === '/api/v1/me/profile') return ['GET', 'PATCH'];
   if (pathname === '/api/v1/me/profile/avatar/normalize') return ['POST'];
   if (pathname === '/api/v1/me/wechat' || pathname === '/api/v1/me/onelink') return ['DELETE'];
+  if (pathname === '/api/v1/me/trial-eligibility') return ['GET'];
+  if (pathname === '/api/v1/me/trial-reminder/dismiss') return ['POST'];
   if (!pathname.startsWith(`${AUTH_BASE_PATH}/`)) return undefined;
   const method = routes.get(pathname.slice(AUTH_BASE_PATH.length));
   return method ? [method] : undefined;
@@ -380,6 +382,28 @@ export function createAuthHandler(
           verifyAvatarAsset,
           avatarCallbacks,
         );
+        return;
+      }
+      if (pathname === '/api/v1/me/trial-eligibility') {
+        const identity = await auth.identity(headers);
+        if (!identity) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
+        const query = new URL(request.url ?? '/', config.baseURL).searchParams;
+        if ([...query.keys()].length > 0) return fail(HTTP_STATUS.BAD_REQUEST, 'INVALID_INPUT');
+        const isNewUser = await auth.readTrialEligibility(identity.userId);
+        if (isNewUser === null) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
+        response.writeHead(HTTP_STATUS.OK, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ isNewUser }));
+        return;
+      }
+      if (pathname === '/api/v1/me/trial-reminder/dismiss') {
+        const body = await readJsonBody(request, AUTH_BODY_LIMIT_BYTES);
+        const identity = await auth.identity(headers);
+        if (!identity) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
+        if (Object.keys(body).length !== 0) return fail(HTTP_STATUS.BAD_REQUEST, 'INVALID_INPUT');
+        const isNewUser = await auth.dismissTrialReminder(identity.userId);
+        if (isNewUser === null) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
+        response.writeHead(HTTP_STATUS.OK, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ isNewUser }));
         return;
       }
       if (pathname === '/api/v1/me/profile/avatar/normalize') {

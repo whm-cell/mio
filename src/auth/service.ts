@@ -17,6 +17,14 @@ import { isSixDigitCode } from './phone.ts';
 import { cleanupAuthAccount, deleteAccount } from './deletion.ts';
 import { checkAccountDeletionSchema } from '../account-deletion/schema.ts';
 import { checkAuthDeletionGuards } from './deletion-schema.ts';
+import { checkTrialSchema } from './trial-schema.ts';
+import {
+  claimTrialBenefit,
+  dismissTrialReminder,
+  lookupTrialAccount,
+  readTrialEligibility,
+  setTrialFlag,
+} from './trial.ts';
 
 const log = createLogger('app', 'auth');
 
@@ -67,6 +75,7 @@ export async function createAuthentication(
     await auth.$context;
     await checkAccountDeletionSchema(pool);
     await checkAuthDeletionGuards(pool);
+    await checkTrialSchema(pool);
     let deletionDomains: readonly string[] = ['auth', 'archive'];
     return {
       handler: auth.handler,
@@ -98,6 +107,12 @@ export async function createAuthentication(
       ) => updateUserProfile(pool, userId, patch, protectAvatar),
       setUserDisabled: (userId: string, disabled: boolean) =>
         setUserDisabled(pool, userId, disabled),
+      readTrialEligibility: (userId: string) => readTrialEligibility(pool, userId),
+      dismissTrialReminder: (userId: string) => dismissTrialReminder(pool, userId),
+      lookupTrialAccount: (phone: string) => lookupTrialAccount(pool, phone),
+      claimTrialBenefit: (input: Parameters<typeof claimTrialBenefit>[1]) =>
+        claimTrialBenefit(pool, input),
+      setTrialFlag: (input: Parameters<typeof setTrialFlag>[1]) => setTrialFlag(pool, input),
       unlinkLoginMethod: (identity: BindingIdentity, provider: LoginProvider) => {
         const policy = getPolicy?.() ?? {
           emailPasswordEnabled: config.emailPasswordEnabled,

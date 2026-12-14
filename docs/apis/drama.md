@@ -809,7 +809,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 `dialogues` 为有序 `{speaker,text,subjectId?,voiceRef?,emotion?,speed?}[]`。emotion 为最多 100 字符的情感文本，speed 为 0.5–2.0 的数字，两项可以独立省略。主体提及以 `@[<subjectId>]` 存储，分镜文本、导演卡及对白中的显式提及与项目主体列表一起维护。`creationForm={videoFramePrompt,imagePromptOverride?,videoPromptOverride?,firstFrameAssetId,lastFrameAssetId,references}`，首尾帧分别为图片 ID 或 null，references 是有序 `{assetId,mediaType:'image'|'audio'|'video',role?}[]`。两类手工总词可独立编辑，传 null 清除。首尾帧专用词用 null 表示未设置，允许保存空字符串。U1 同事务校验并同步首尾帧和非主体参考资产的持有。所有可恢复版本各自持有保存的媒体。
 
-`ShotCandidate={id,shotId,assetId,mediaType,source,displayPrompt,taskId,outputIndex}`。来源为 `generated|edited|project_upload|library_selected`，独立定稿位以 assetId 查阅，不保存签名 URL。`ShotAudioClip={id,shotId,assetId,taskId,outputIndex,dialogueIndex,voiceRef,transcript,durationMs,speed,dialogueSpeed}`。生成与编辑/采纳由 U1 单点登记和签发，历史回收、删除候选与删除镜头的副作用各按本域约定生效。
+`ShotCandidate={id,shotId,assetId,mediaType,source,displayPrompt,taskId,outputIndex}`。来源为 `generated|edited|project_upload|library_selected`，镜头定稿按 assetId 查阅，不保存签名 URL。图片和视频候选可同时保留，定稿时二选一。存量或迁移产生的双定稿仍可读，下一次成功设置定稿时只保留所选类型。`ShotAudioClip={id,shotId,assetId,taskId,outputIndex,dialogueIndex,voiceRef,transcript,durationMs,speed,dialogueSpeed}`。生成与编辑/采纳由 U1 单点登记和签发，历史回收、删除候选与删除镜头的副作用各按本域约定生效。
 
 ## GET /api/v1/drama-episodes/{episodeId}/storyboard
 
@@ -1011,9 +1011,11 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 成功：200 `{shotId,mediaType,candidateId,revision}`。
 
-错误：404 CANDIDATE_NOT_FOUND、409 REVISION_CONFLICT/STORYBOARD_NOT_CURRENT。
+错误：404 SHOT_NOT_FOUND/CANDIDATE_NOT_FOUND、409 REVISION_CONFLICT/STORYBOARD_NOT_CURRENT/REQUEST_CONFLICT。
 
-副作用：设置此类型的当前定稿，另一个类型保持。
+副作用：候选必须属于本镜头且类型与 `mediaType` 一致，否则返回 `404 CANDIDATE_NOT_FOUND`，原定稿不变。设置定稿时同时清空另一类型的定稿，保留所有候选。跨类型切换可直接 PUT，镜头和当前分镜的 revision 各加 1。
+
+同一用户对同一镜头的 PUT 和 DELETE 共用 `requestId` 作用域。相同请求重放原响应，不再次写入。复用该 ID 改变方法或参数（包括 `mediaType`、`candidateId` 或 `baseRevision`）返回 `409 REQUEST_CONFLICT`。
 
 ## DELETE /api/v1/drama-shots/{shotId}/final
 
@@ -1023,9 +1025,9 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 成功：200 `{shotId,mediaType,candidateId:null,revision}`。
 
-错误：404 SHOT_NOT_FOUND、409 REVISION_CONFLICT/STORYBOARD_NOT_CURRENT。
+错误：404 SHOT_NOT_FOUND、409 REVISION_CONFLICT/STORYBOARD_NOT_CURRENT/REQUEST_CONFLICT。
 
-副作用：取消此类型的定稿，候选继续保留。
+副作用：只取消 `mediaType` 指定的定稿，另一类型的定稿及所有候选保持不变。与 PUT 共用上述幂等规则。
 
 ## POST /api/v1/drama-shots/{shotId}/image-generations
 
@@ -1051,7 +1053,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 错误：404 EPISODE_NOT_FOUND、409 REVISION_CONFLICT、503 IMAGE_UNAVAILABLE。
 
-副作用：按当前镜头顺序批量冻结，可只选择无图片定稿的镜头。使用单镜相同的生产者、历史和恢复规则。恢复一个子项时，其他已结算镜头的候选和结果保持原样。
+副作用：按当前镜头顺序批量冻结。`onlyWithoutFinalImage: true` 只选择图片和视频均未定稿的镜头。使用单镜相同的生产者、历史和恢复规则。恢复一个子项时，其他已结算镜头的候选和结果保持原样。
 
 ## POST /api/v1/drama-shots/{shotId}/audio-generations
 
@@ -1123,7 +1125,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 ### D5 视频与媒体编辑
 
-普通视频任务使用现有 [视频能力与任务](./compute.md#get-apiv1computevideo-capabilitiesmodelref)，客户端读取能力版本后才能提交。每个目标冻结当前镜头、草稿槽、主体/场景定稿、口播输入和所选能力版本。任务生成自有的视频候选，用户可通过同一 final 接口设定视频定稿，图片定稿独立。总览中的 videoAssetId 随当前版本与选用位置更新。
+普通视频任务使用现有 [视频能力与任务](./compute.md#get-apiv1computevideo-capabilitiesmodelref)，客户端读取能力版本后才能提交。每个目标冻结当前镜头、草稿槽、主体/场景定稿、口播输入和所选能力版本。生成结果只追加视频候选。通过 `PUT /final` 选定视频时清空图片定稿，改选图片时清空视频定稿。总览随当前版本和定稿更新，未选类型的资产 ID 为 null。
 
 ## POST /api/v1/drama-shots/{shotId}/video-generations
 
@@ -1145,7 +1147,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 输入：单镜字段加可选 `onlyWithoutFinalVideo`，baseRevision 对应当前分镜版本。
 
-成功：202 Task，按当前镜头顺序返回结果。仅选无定稿时，已经有视频定稿的镜头跳过。某镜缺帧或参考时，该目标返回 failed，其余目标继续受理。
+成功：202 Task，按当前镜头顺序返回结果。`onlyWithoutFinalVideo: true` 仅跳过已有视频定稿的镜头，只有图片定稿的镜头仍参与生成。某镜缺帧或参考时，该目标返回 failed，其余目标继续受理。
 
 错误：404 EPISODE_NOT_FOUND、409 REVISION_CONFLICT/STORYBOARD_REQUIRED，其余沿单镜生成。
 

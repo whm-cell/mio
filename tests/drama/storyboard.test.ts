@@ -230,7 +230,7 @@ it('admits one concurrent manual first shot and requires the current revision fo
   });
 });
 
-it('restores a workbook version with independent finals, retains draft slots after history purge, and copies only adopted media', async () => {
+it('converges a legacy double final, restores the workbook after history purge and copies only adopted media and draft slots', async () => {
   const { board, episode, episodePath, project, projectPath } = await projectEpisode();
   const source = await f.uploadOriginal(
     '单集.xlsx',
@@ -348,13 +348,34 @@ it('restores a workbook version with independent finals, retains draft slots aft
       },
       candidateId === null ? 'DELETE' : 'PUT',
     );
-  await json(await selected('image', imageCandidate.id, 5));
-  await json(await selected('video', videoCandidate.id, 6));
-  await json(await selected('image', null, 7));
+  // Reproduce an existing row that predates exclusive selection in the isolated schema.
+  await f.pool.query(
+    'UPDATE mio_drama_shots SET final_image_candidate_id=$2,final_video_candidate_id=$3 WHERE id=$1',
+    [shot.id, imageCandidate.id, videoCandidate.id],
+  );
   expect((await json<CurrentBoard>(await call(board))).shots[0]).toMatchObject({
-    finalImageAssetId: null,
+    finalImageAssetId: assetId,
     finalVideoAssetId: video,
     creationForm: form,
+  });
+  await json(await selected('image', imageCandidate.id, 5));
+  const imageFinal = { finalImageCandidateId: imageCandidate.id, finalVideoCandidateId: null };
+  expect(await json(await call(path + '/candidates'))).toMatchObject(imageFinal);
+  await json(await selected('video', null, 6));
+  expect(await json(await call(path + '/candidates'))).toMatchObject(imageFinal);
+  expect(await json(await selected('image', null, 7))).toEqual({
+    shotId: shot.id,
+    mediaType: 'image',
+    candidateId: null,
+    revision: 8,
+  });
+  expect(await json(await call(path + '/candidates'))).toMatchObject({
+    finalImageCandidateId: null,
+    finalVideoCandidateId: null,
+    items: expect.arrayContaining([
+      expect.objectContaining({ id: imageCandidate.id }),
+      expect.objectContaining({ id: videoCandidate.id }),
+    ]),
   });
   await json(await selected('image', imageCandidate.id, 8));
 
@@ -399,7 +420,7 @@ it('restores a workbook version with independent finals, retains draft slots aft
   expect(await json(await call(path + '/generation-history'))).toMatchObject({ items: [] });
   const before = await json<CurrentBoard>(await call(board));
   expect(await json(await call(projectPath + '/overview'))).toMatchObject({
-    media: { shots: [{ shotId: shot.id, imageAssetId: assetId, videoAssetId: video }] },
+    media: { shots: [{ shotId: shot.id, imageAssetId: assetId, videoAssetId: null }] },
   });
   const sourceForDownload = (id: string) => ({
     kind: 'business_reference',
@@ -407,9 +428,10 @@ it('restores a workbook version with independent finals, retains draft slots aft
     context: { type: 'drama_project', id: project.id },
     positionId: `episode/${episode.id}/shot-candidate/${shot.id}`,
   });
-  const items = [before.shots[0]!.finalImageAssetId!, before.shots[0]!.finalVideoAssetId!].map(
-    sourceForDownload,
-  );
+  const items = [assetId, video].map(sourceForDownload);
+  expect(
+    await json(await call('/api/v1/downloads/manifest', { dramaProjectId: project.id })),
+  ).toMatchObject({ files: [{ assetId, source: items[0] }] });
   const manifest = await json<{ files: unknown[] }>(
     await call('/api/v1/downloads/manifest', { items }),
   );
@@ -446,6 +468,9 @@ it('restores a workbook version with independent finals, retains draft slots aft
   expect(reimported.set).toMatchObject({ version: 2, revision: before.set.revision + 1 });
   const newest = await json<CurrentBoard>(await call(board));
   expect(newest.shots[0]).toMatchObject({ finalImageAssetId: null, finalVideoAssetId: null });
+  expect(
+    await json(await selected('video', videoCandidate.id, before.shots[0]!.revision), 409),
+  ).toMatchObject({ error: { code: 'STORYBOARD_NOT_CURRENT' } });
   const versionPath = board + '/versions/' + imported.set.id;
   const observedRequests = f.modelRequests.length;
   expect(await json(await call(versionPath))).toEqual({
@@ -501,8 +526,9 @@ it('restores a workbook version with independent finals, retains draft slots aft
     dialogues: [dialogue],
     id: shot.id,
     creationForm: form,
+    ...imageFinal,
     finalImageAssetId: assetId,
-    finalVideoAssetId: video,
+    finalVideoAssetId: null,
   });
   expect(
     await json(
@@ -538,8 +564,19 @@ it('restores a workbook version with independent finals, retains draft slots aft
   const copyBoard = await json<CurrentBoard>(
     await call('/api/v1/drama-episodes/' + copyEpisodes.items[0]!.id + '/storyboard'),
   );
-  expect(copyBoard.shots[0]).toMatchObject({ ...director, dialogues: [dialogue] });
+  expect(copyBoard.shots[0]).toMatchObject({
+    ...director,
+    dialogues: [dialogue],
+    creationForm: form,
+    finalImageAssetId: assetId,
+    finalVideoAssetId: null,
+  });
   expect(copyBoard.shots[0]!.id).not.toBe(shot.id);
+  expect(await json(await call(shotPath(copyBoard.shots[0]!.id) + '/candidates'))).toMatchObject({
+    finalImageCandidateId: copyBoard.shots[0]!.finalImageCandidateId,
+    finalVideoCandidateId: null,
+    items: [{ id: copyBoard.shots[0]!.finalImageCandidateId, assetId }],
+  });
   expect(
     await resolve(copy.projectId, [assetId, video, firstFrame, pendingCandidate, source]),
   ).toMatchObject({
@@ -581,7 +618,8 @@ it('restores a workbook version with independent finals, retains draft slots aft
   });
   expect(await json(await call(path + '/candidates'))).toMatchObject({
     finalImageCandidateId: null,
-    finalVideoCandidateId: videoCandidate.id,
+    finalVideoCandidateId: null,
+    items: expect.arrayContaining([expect.objectContaining({ id: videoCandidate.id })]),
   });
   const episodeList = await json<{ items: EpisodeRow[] }>(await call(projectPath + '/episodes'));
   await json(await call(episodePath, { baseRevision: episodeList.items[0]!.revision }, 'DELETE'));

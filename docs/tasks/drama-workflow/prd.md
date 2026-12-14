@@ -192,7 +192,7 @@ erDiagram
 - 镜头使用五字段闭集。`framing` 4 项、`cameraMotion` 11 项（包括 `固定机位`）、`angle` 10 项、`composition` 9 项，`durationSeconds` 为 4–15 的整数。模型越界由 `Spec.parseAndValidate` 报错，沿提示词底座完成唯一一次修复。多块生成先验收可确定的全局参数和单镜时长，合并后按整集镜号验收逐镜参数、镜数和总时长。[镜头字段和完整枚举](../../apis/drama.md#d4-分镜版本和镜头约定)
 - 每集至多一个当前分镜。重拆和有效导入创建新版本，旧版本保留可恢复。恢复旧版沿用其版本号，并推进当前版本及被恢复镜头的 revision。首次创建省略对应版本修订号，已有当前版本时按最新 revision 核对，缺失或陈旧返回 `409 REVISION_CONFLICT`。[分镜版本与恢复](../../apis/drama.md#d4-分镜版本和镜头约定)
 - 跨镜 `rework` 的 `analyze` 返回目标镜头、字段与是否需澄清。`execute` 按 `baseSetRevision` 校验并更新目标镜头，必留 `@[Ref]` 继续出现在相应镜头的可编辑内容中。结算确定丢失时，POST、同请求重放或任务 GET 返回 `409 STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST`。[跨镜改写](../../apis/drama.md#post-apiv1drama-episodesepisodeidstoryboardrework)
-- 镜头 `creationForm` 单独保存 `videoFramePrompt`、首尾帧及非主体参考槽，各可恢复版本分别同步显式持有。图片定稿、视频定稿和配音均按各自业务位置关联媒体。[分镜和镜头约定](../../apis/drama.md#d4-分镜版本和镜头约定)
+- 镜头 `creationForm` 单独保存 `videoFramePrompt`、首尾帧及非主体参考槽，各可恢复版本分别同步显式持有。每镜可保留多个图片和视频候选，定稿时图片与视频二选一，配音独立保留。历史或迁移产生的双定稿仍可读，下次设置定稿时只保留所选类型。[分镜和镜头约定](../../apis/drama.md#d4-分镜版本和镜头约定)
 - 镜头图片扩图使用同镜头的原图片候选及声明 `outpaint` 和 `geometry` 的模型。扩图四边以像素为单位，均为非负整数，至少一边大于 0。新图保存为候选，用户决定是否定稿。[候选编辑](../../apis/drama.md#post-apiv1drama-shotsshotidcandidate-edits)
 
 | 接口                                                                                                      | 输入、返回与副作用                                                                                                                                      |
@@ -205,16 +205,16 @@ erDiagram
 | 新增 `PUT /drama-episodes/{episodeId}/storyboard/order`                                                   | `baseRevision, shotIds`；提交当前版本完整镜头顺序                                                                                                       |
 | 新增 `POST /drama-episodes/{episodeId}/storyboard/rework`                                                 | `requestId, baseSetRevision, modelRef, mode: 'analyze' \| 'execute', instruction, targetShotIds?`；分集跨镜自然语言预检或执行改写，强校验 `@[Ref]` 不丢 |
 | 新增 `GET/POST /drama-shots/{shotId}/candidates`、`DELETE .../candidates/{candidateId}`                   | 登记本人图片或视频资产为镜头候选并维护显式引用；`DELETE` 解绑该候选（若为当前图片/视频定稿则清空对应定稿位）                                            |
-| 新增 `PUT/DELETE /drama-shots/{shotId}/final`                                                             | 按 `mediaType: 'image' \| 'video'` 独立设置或取消该镜头的图片定稿或视频定稿（图片定稿与视频定稿互不清空）                                               |
-| 新增 `POST /drama-shots/{shotId}/image-generations`、`POST /drama-episodes/{episodeId}/image-generations` | 单镜或整集（支持 `onlyWithoutFinalImage`）生图；受理时冻结定稿主体图与草稿槽参考图，分离 `displayPrompt` 与 `providerPrompt`，成功输出写候选与 U1 历史  |
+| 新增 `PUT/DELETE /drama-shots/{shotId}/final`                                                             | `PUT` 选定图片或视频并清空另一类型定稿，`DELETE` 仅取消 `mediaType` 指定的定稿，均保留候选                                                              |
+| 新增 `POST /drama-shots/{shotId}/image-generations`、`POST /drama-episodes/{episodeId}/image-generations` | `onlyWithoutFinalImage: true` 跳过图片或视频已定稿的镜头。冻结定稿主体图与草稿槽参考图，分离 `displayPrompt` 与 `providerPrompt`，成功写候选与 U1 历史  |
 | 新增 `POST /drama-shots/{shotId}/audio-generations`、`POST /drama-episodes/{episodeId}/audio-generations` | 按镜头 `dialogues`（解析说话角色 `voiceRef` 或项目 `narratorVoiceRef`）调用音频服务生成配音片段，落盘写入 `SHOT_AUDIO_CLIP`、显式引用与 U1 历史         |
 | 新增 `DELETE /drama-shots/{shotId}/audios/{clipId}`                                                       | 移除指定镜头配音片段并释放其当前业务引用（不进入资产回收站，已登记生成历史保留）                                                                        |
 | 新增 `POST /drama-shots/{shotId}/candidate-edits`                                                         | 对镜头图片候选执行裁剪/翻转保存或路由已支持的模型编辑，或对视频候选执行 `video.trim` 时间裁剪，追加为新候选并记一条 `displayPrompt = null` 历史         |
 | 新增 `GET /drama-shots/{shotId}/generation-history`                                                       | 直连统一资产库 U1 镜头上下文同源历史视图                                                                                                                |
 
-**C1 要点**：先落分镜集、多版本引用、镜头 `creationForm` 草稿槽引用保护与图片/视频独立定稿位，再实现智能分镜与跨镜 `rework` Spec，最后接入镜头生图、对白配音合成、二次编辑与总览分镜/音频概况。
+**C1 要点**：先落分镜集、多版本引用、镜头 `creationForm` 草稿槽引用保护与图片/视频互斥定稿，再实现智能分镜与跨镜 `rework` Spec，最后接入镜头生图、对白配音合成、二次编辑与总览分镜/音频概况。
 
-**验收**：跑通首个业务验收点；验证重拆指令生效且新旧版本切换恢复一致；跨镜 `rework` 在模型丢掉 `@主体` 时准确拦截 `409`；`creationForm` 挂入参考图后删光历史并清空回收站，重开分镜草稿槽仍可读回；镜头配音合成与图片二次编辑正常入候选与历史；核对图片定稿与视频定稿互不覆盖及 `P01` 未选为空规则。
+**验收**：跑通首个业务验收点；验证重拆指令生效且新旧版本切换恢复一致；跨镜 `rework` 在模型丢掉 `@主体` 时准确拦截 `409`；`creationForm` 挂入参考图后删光历史并清空回收站，重开分镜草稿槽仍可读回；镜头配音合成与图片二次编辑正常入候选与历史；核对图片与视频直接互切时镜头和分镜的 revision 各加 1，取消定稿保留候选，`P01` 未选位置为空，剪映直出随定稿切换。
 
 ## D5 · 分镜视频
 
@@ -231,11 +231,11 @@ erDiagram
 | --------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
 | 新增 `POST /drama-shots/{shotId}/video-generations`、`POST /drama-episodes/{episodeId}/video-generations` | `requestId, baseRevision, modelRef, expectedCapabilitiesVersion, parameters`；批量可带 `onlyWithoutFinalVideo`，逐镜结算候选与 U1 历史 |
 | 新增 `POST /drama-shots/{shotId}/frames`、`GET .../frames/{jobId}`                                        | `requestId, baseRevision, candidateId, target`，target 为位置或时间戳；衍生图片建立持有，历史 `displayPrompt=null`                     |
-| 复用 D4 候选、视频定稿、`candidate-edits`（`video.trim`）与同源历史接口                                   | 视频候选管理、视频定稿（与图片定稿独立并存）及基于 `video.trim` 的时间段裁剪保存新视频候选                                             |
+| 复用 D4 候选、视频定稿、`candidate-edits`（`video.trim`）与同源历史接口                                   | 视频定稿取代图片定稿。`video.trim` 按时间段裁剪并另存候选，保留当前定稿                                                                |
 
 **C1 要点**：复用已实现的视频生成服务与通用媒体计算 `frames.extract / video.trim` 应用服务，打通单镜/批量生视频、认证素材服务端解析、任意秒抽帧转下镜首帧及总览当前视频挂接。
 
-**验收**：隔离回归核对首尾帧或主体参考生视频的入模、候选和历史，覆盖批量部分成功、任意秒及尾帧抽取、下一镜参考、裁剪另存与认证素材的私密边界。常驻开发环境所选视频模型具备启用路由后，另取一次最小规格真实生成、资产落盘及历史证据。[验收环境](#验收环境)
+**验收**：隔离回归核对首尾帧或主体参考生视频的入模、候选和历史，验证 `onlyWithoutFinalVideo: true` 仅跳过视频已定稿的镜头，只有图片定稿的镜头仍参与生成。覆盖批量部分成功、任意秒及尾帧抽取、下一镜参考、裁剪另存与认证素材的私密边界。常驻开发环境所选视频模型具备启用路由后，另取一次最小规格真实生成、资产落盘及历史证据。[验收环境](#验收环境)
 
 ## D6 · 剪辑与成片
 
@@ -278,7 +278,7 @@ erDiagram
 | 剧本工作区：对话（流式与中断）、文档上传、项目级多集 Excel 导入与原文件下载、确认、结构编辑、重拆/重写、发布等 | D2（对话沿用对话 API + 3 键 JSON 快照；纯文本与源文件不入媒体生成历史）                                       |
 | 旧版 `split-preview / apply-split / finalize` 历史接口                                                         | 不承接，统一由 D2 `confirm / structure / publish` 与 D1 `PUT /drama-episodes/{id}/script` 覆盖                |
 | 主体：提取、CRUD、复制、字段/场景梗概梳理、`single \| three_view` 生图、批量生图、音色与认证素材绑定、二次编辑 | D3（严守 `displayPrompt / providerPrompt` 分离，更新 `voiceRef` 零隐式配音级联）                              |
-| 分镜：列表、CRUD、排序、智能分镜（含指令）、单集 Excel 导入、分集跨镜 `rework`、对白配音、生图、二次编辑、定稿 | D4（`creationForm` 草稿槽纳入显式引用保护，图片与视频定稿独立并存）                                           |
+| 分镜：列表、CRUD、排序、智能分镜（含指令）、单集 Excel 导入、分集跨镜 `rework`、对白配音、生图、二次编辑、定稿 | D4（`creationForm` 草稿槽纳入显式引用保护，图片与视频定稿互斥）                                               |
 | 分镜生视频（含首尾帧、`@主体` 多参、Seedance 认证素材与口播同步）、首尾帧及任意秒选帧、视频时间裁剪            | D5                                                                                                            |
 | 在线剪辑工程（含 `libraryAssetIds` 素材箱）、音频波形、视频原声分离、多轨渲染、分镜/工程双入口剪映包导出       | D6                                                                                                            |
 | 项目与分镜已采用媒体单文件/多选批量下载                                                                        | 单文件使用项目上下文的资产解析。多选批量下载留待 U4。[资产解析](../../apis/assets.md#post-apiv1assetsresolve) |

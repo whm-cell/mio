@@ -67,7 +67,7 @@ erDiagram
 - **分集（`EPISODE`）**：集号、标题、摘要、单集正文、可选结构条目 `itemId`、状态（`draft → scripted → extracted → storyboarded → editing → edited`，单向推进；仅专用接口可进入 `editing`）与 `revision`。
 - **主体（`SUBJECT`）**：项目级，类型为 `character | scene | prop`。包含名称、描述、结构化属性、用户可编辑外观事实 `displayPrompt`、服务端保留的隐藏 `artStyle` 与 `constraint`、生成配置（含 `generationMode: 'single' | 'three_view'`）；角色专属可空 `voiceRef` 与 Seedance 认证 `materialId`。分集出现关系唯一由 `EPISODE_SUBJECT` 表达。
 - **分镜集与镜头（`STORYBOARD_SET` / `SHOT`）**：`STORYBOARD_SET.episode_id` 严格非空，每集唯一当前版本，重拆或导入生成新版本并保留旧版本可恢复。`SHOT` 包含镜号、排序、画面描述、五字段闭集参数（景别 `全景|中景|近景|特写`、运镜 11 项、视角 10 项、构图 9 项、整数时长 `4..15` 秒）、光影、声场描述（环境音/音效/配乐情绪）、结构化对白段落 `dialogues`、图文提示词与 `@[Ref]` 主体提及列表，以及创作面板草稿快照 `creationForm`（独立的 `videoFramePrompt` 与首尾帧/参考槽非主体 `assetId`）。
-- **候选与配音片段（`SUBJECT_CANDIDATE` / `SHOT_CANDIDATE` / `SHOT_AUDIO_CLIP`）**：仅持久化 `assetId`、来源枚举（`generated | edited | project_upload | library_selected`）、关联任务/输出序号及定稿标记（主体单一定稿主图；镜头图片定稿与视频定稿各自唯一互斥），绝不持久化任何 URL。
+- **候选与配音片段（`SUBJECT_CANDIDATE` / `SHOT_CANDIDATE` / `SHOT_AUDIO_CLIP`）**：仅持久化 `assetId`、来源枚举（`generated | edited | project_upload | library_selected`）、关联任务/输出序号及定稿标记（主体只设一张定稿主图，每个镜头只能从图片和视频候选中选一个定稿），绝不持久化任何 URL。
 - **成片工程与导出（`COMPOSITION` / `COMPOSITION_RENDER` / `DRAMA_EXPORT`）**：`COMPOSITION` 归属单集，含多轨 `timeline`（V1–V6、A1–A6、S1–S6）、**工程素材箱 `libraryAssetIds`**、轨道设置、字幕样式、分辨率、目标 `aspectRatio` 与 `revision`；每次成功渲染写入独立 `COMPOSITION_RENDER`（新版本绝不覆盖旧版本）；剪映工程包导出记录在 `DRAMA_EXPORT`（持有 `.zip` `assetId`）。
 
 ## 跨期接口约定

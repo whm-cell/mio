@@ -59,6 +59,54 @@ it('discovers uninstalled drama without DDL and checks migrated columns/fences i
   }
 });
 
+it('migrates only the exact legacy character constraint of active owners without changing revisions', async () => {
+  const { pool } = await schemaFixture();
+  await pool.query(dramaSchemaSQL);
+  const legacy = '约束：人物五官、形体、服饰、武器造型色彩固定不变。';
+  const custom = legacy + '保留蓝色纹样。';
+  await pool.query(
+    `WITH projects AS (
+       INSERT INTO mio_drama_projects(owner_id,name,aspect_ratio,creation_mode,visual_style,language)
+       VALUES ('active','现有项目','16:9','dialogue','xianxia-3d','zh-CN'),
+              ('closed','销户项目','16:9','dialogue','xianxia-3d','zh-CN')
+       RETURNING owner_id,id
+     )
+     INSERT INTO mio_drama_subjects(owner_id,project_id,kind,name,constraint_text,revision,display_prompt,art_style)
+     SELECT p.owner_id,p.id,s.kind,s.name,s.constraint_text,7,'黄褐色岩壳','私有风格'
+     FROM projects p JOIN (VALUES
+       ('active','character','土黄色残影',$1),
+       ('active','character','自定义角色',$2),
+       ('active','scene','山谷',$1),
+       ('active','prop','岩石',$1),
+       ('closed','character','销户角色',$1)
+     ) AS s(owner_id,kind,name,constraint_text) ON s.owner_id=p.owner_id`,
+    [legacy, custom],
+  );
+  await pool.query("INSERT INTO mio_closed_accounts(user_id,finalized_at) VALUES ('closed',now())");
+  // Include the row version to catch writes that leave all business fields unchanged.
+  const subjects = () =>
+    pool.query('SELECT *,xmin::text AS version FROM mio_drama_subjects ORDER BY id');
+  const { rows: before } = await subjects();
+  expect(before).toHaveLength(5);
+  const expected = before.map((row) =>
+    row.name === '土黄色残影'
+      ? {
+          ...row,
+          constraint_text: '约束：角色主体外观、形态、轮廓、细节与色彩固定不变。',
+          version: expect.any(String),
+        }
+      : row,
+  );
+  await pool.query(dramaSchemaSQL);
+  const { rows: migrated } = await subjects();
+  expect(migrated).toEqual(expected);
+  await pool.query(dramaSchemaSQL);
+  expect((await subjects()).rows).toEqual(migrated);
+  await expect(
+    pool.query("UPDATE mio_drama_subjects SET constraint_text='' WHERE owner_id='closed'"),
+  ).rejects.toMatchObject({ code: 'P0001', message: 'ACCOUNT_DELETED' });
+});
+
 it('requires the single director_meta column to be jsonb, non-null, and default to an empty object', async () => {
   const f = await schemaFixture();
   await f.pool.query(dramaSchemaSQL);

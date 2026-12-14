@@ -138,7 +138,12 @@ ${subjectSchemaSQL}
 ${importSchemaSQL}
 ${storyboardSchemaSQL}
 ${compositionSchemaSQL}
-${accountClosureSchemaSQL(dramaTables)}`;
+${accountClosureSchemaSQL(dramaTables)}
+UPDATE mio_drama_subjects
+SET constraint_text = '约束：角色主体外观、形态、轮廓、细节与色彩固定不变。'
+WHERE kind = 'character'
+  AND constraint_text = '约束：人物五官、形体、服饰、武器造型色彩固定不变。'
+  AND NOT EXISTS (SELECT 1 FROM mio_closed_accounts c WHERE c.user_id = mio_drama_subjects.owner_id);`;
 
 /** Read-only startup check: no DDL or implicit migration. */
 export async function checkDramaSchema(database: Pick<Pool, 'query'>): Promise<void> {

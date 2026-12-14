@@ -27,6 +27,10 @@ const ERROR_MESSAGES: Record<string, string> = {
   ADMIN_UNAVAILABLE: 'Administrator service is unavailable',
   USER_NOT_FOUND: 'User was not found',
   ACCOUNT_DELETED: 'The account has been permanently deleted',
+  ACCOUNT_DISABLED: 'The account is disabled',
+  TRIAL_ALREADY_CLAIMED: 'The trial has already been claimed',
+  TRIAL_NOT_ELIGIBLE: 'The account is not eligible for the trial',
+  TRIAL_PHONE_MISMATCH: 'The number does not match the current verified phone',
   COMPUTE_OPS_UNAVAILABLE: 'Compute worker observability service is unavailable',
   MODEL_ALREADY_EXISTS: 'Model ID already exists in platform catalog',
   MODEL_NOT_FOUND: 'Target model was not found in platform catalog',
@@ -687,6 +691,14 @@ export function createAdminHandler(
           principal: userPrincipal,
           service,
         });
+        if ('claim' in result) {
+          const code = 'TRIAL_ALREADY_CLAIMED';
+          sendJson(response, HTTP_STATUS.CONFLICT, {
+            error: { code, message: ERROR_MESSAGES[code], requestId },
+            claim: result.claim,
+          });
+          return;
+        }
         sendJson(response, HTTP_STATUS.OK, result);
         return;
       }

@@ -30,6 +30,7 @@ const cookie = (response: Response) =>
     .join('; ');
 let origin: string;
 let adminCookie: string;
+let secondAdminCookie: string;
 let authDb: Awaited<ReturnType<typeof authDatabase>>;
 let adminDb: Awaited<ReturnType<typeof authDatabase>>;
 let authPool: Pool;
@@ -119,7 +120,11 @@ beforeAll(async () => {
   const authConfig = readAuthConfig(env)!;
   const providerConfig = readProviderConfig(env)!;
   const adminConfig = readAdminConfig(env, authConfig.origins)!;
-  auth = await createAuthentication(authConfig);
+  auth = await createAuthentication(authConfig, undefined, undefined, () => ({
+    emailPasswordEnabled: true,
+    smsMode: 'bypass',
+    smsBypassCode: '123456',
+  }));
   providers = createProviderService(await createProviderStore(providerConfig), providerConfig);
   const store = await createAdminStore(adminConfig);
   admin = createAdminService(store, providers, providerConfig);
@@ -143,10 +148,15 @@ beforeAll(async () => {
   const login = await request('/api/v1/admin/auth/login', 'POST', credentials, '');
   expect(login.status).toBe(200);
   adminCookie = cookie(login);
+  const other = { username: 'second_admin', password: 'second-admin-test-password' };
+  await store.bootstrapSuperAdmin(other.username, await hashAdminPassword(other.password));
+  const otherLogin = await request('/api/v1/admin/auth/login', 'POST', other, '');
+  expect(otherLogin.status).toBe(200);
+  secondAdminCookie = cookie(otherLogin);
 }, 30_000);
 
 beforeEach(async () => {
-  await authPool.query('TRUNCATE "user", "rateLimit" CASCADE');
+  await authPool.query('TRUNCATE "user", "rateLimit", "mioNewUserTrialClaim" CASCADE');
   await adminPool.query('TRUNCATE mio_admin_audit_logs');
 });
 
@@ -360,6 +370,8 @@ it('pages by createdAt then id and searches only visible fields with literal LIK
   expect(await ok(users + '/BA-x_2')).toEqual({
     user: {
       ...legacy,
+      phoneNumberVerified: false,
+      trial: { status: 'ineligible', isNewUser: false, reminderDismissed: false, claim: null },
       wechatNickname: null,
       disabledAt: expect.any(String),
       deletedAt: null,
@@ -402,6 +414,8 @@ it('returns only live session statistics and revokes every session, even expired
   expect(await ok(path)).toEqual({
     user: {
       ...item,
+      phoneNumberVerified: false,
+      trial: { status: 'eligible', isNewUser: true, reminderDismissed: false, claim: null },
       wechatNickname: null,
       updatedAt: expect.any(String),
       disabledAt: null,
@@ -540,6 +554,12 @@ it('keeps deleted identities readable but rejects every mutation even on a no-op
   await error(request(path, 'PATCH', { name: '已注销' }), 409, 'ACCOUNT_DELETED');
   for (const action of ['disable', 'enable'])
     await error(request(`${path}/${action}`, 'POST', {}), 409, 'ACCOUNT_DELETED');
+  await error(request(path + '/trial-flag', 'PATCH', { isNewUser: false }), 409, 'ACCOUNT_DELETED');
+  await error(
+    request(path + '/trial-claim', 'POST', { phoneNumber: '13800138111' }),
+    409,
+    'ACCOUNT_DELETED',
+  );
   expect(await ok(path)).toEqual(before);
   expect(await auditLogs(userId)).toEqual([]);
 });
@@ -565,4 +585,287 @@ it('rolls back both name and session changes when the separate audit insert time
   expect((await request('/api/v1/me', 'GET', undefined, second.session)).status).toBe(200);
   expect(await auditLogs(first.userId)).toEqual([]);
   expect(await auditLogs(second.userId)).toEqual([]);
+});
+
+async function verifyPhone(session: string, phoneNumber: string, kind: 'binding' | 'rebind') {
+  const root = '/api/auth/phone-' + kind;
+  const sent = await request(root + '/send-otp', 'POST', { phoneNumber }, session);
+  expect(sent.status, await sent.text()).toBe(200);
+  const confirmed = await request(
+    root + '/confirm',
+    'POST',
+    { phoneNumber, code: '123456' },
+    session,
+  );
+  expect(confirmed.status, await confirmed.text()).toBe(200);
+}
+
+it('requires admin cookies, exact Origin, JSON, the correct method and a single typed trial field', async () => {
+  const { session, path } = await signUp();
+  const phoneNumber = '13800138101';
+  for (const [action, method, body, invalid] of [
+    [
+      'trial-flag',
+      'PATCH',
+      { isNewUser: true },
+      [{ isNewUser: 1 }, { isNewUser: 'false' }, { isNewUser: null }],
+    ],
+    [
+      'trial-claim',
+      'POST',
+      { phoneNumber },
+      [{ phoneNumber: 13800138101 }, { phoneNumber: '123' }, { phoneNumber: '12800138101' }],
+    ],
+  ] as const) {
+    const url = path + '/' + action;
+    await error(request(url, method, body, session), 401, 'ADMIN_UNAUTHORIZED');
+    await error(request(url, method, body, ''), 401, 'ADMIN_UNAUTHORIZED');
+    await error(
+      request(url, method === 'PATCH' ? 'POST' : 'PATCH', body),
+      405,
+      'METHOD_NOT_ALLOWED',
+    );
+    await error(request(url + '?userId=other', method, body), 400, 'QUERY_INVALID');
+    await error(request(url, method), 415, 'JSON_REQUIRED');
+    await error(
+      fetch(origin + url, {
+        method,
+        headers: { cookie: adminCookie, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }),
+      403,
+      'ORIGIN_REQUIRED',
+    );
+    await error(
+      fetch(origin + url, {
+        method,
+        headers: {
+          cookie: adminCookie,
+          'content-type': 'application/json',
+          origin: adminOrigin + '.evil',
+        },
+        body: JSON.stringify(body),
+      }),
+      403,
+      'ORIGIN_DENIED',
+    );
+    for (const input of [{}, { ...body, userId: 'other' }, ...invalid])
+      await error(request(url, method, input), 400, 'ADMIN_INPUT_INVALID');
+    await error(request(users + '/missing/' + action, method, body), 404, 'USER_NOT_FOUND');
+  }
+  await ok(path + '/disable', 'POST', {});
+  await error(request(path + '/trial-flag', 'PATCH', { isNewUser: true }), 409, 'ACCOUNT_DISABLED');
+  await error(request(path + '/trial-claim', 'POST', { phoneNumber }), 409, 'ACCOUNT_DISABLED');
+  expect(await ok(path)).toMatchObject({ user: { status: 'disabled', trial: { claim: null } } });
+});
+
+it('preserves the owner preference across marking, including a dismissal while the flag is off', async () => {
+  const { path, userId, session } = await signUp();
+  const mark = (isNewUser: boolean) => ok(path + '/trial-flag', 'PATCH', { isNewUser });
+  const claim = () => request(path + '/trial-claim', 'POST', { phoneNumber: '13800138101' });
+  const dismissed = () => request('/api/v1/me/trial/dismiss-reminder', 'POST', {}, session);
+  expect(await mark(true)).toEqual(await ok(path));
+  expect(await auditLogs(userId)).toEqual([]);
+  await error(claim(), 409, 'TRIAL_PHONE_MISMATCH');
+  expect(await mark(false)).toMatchObject({
+    user: {
+      trial: { status: 'ineligible', isNewUser: false, reminderDismissed: false, claim: null },
+    },
+  });
+  await error(claim(), 409, 'TRIAL_NOT_ELIGIBLE');
+  expect(await (await dismissed()).json()).toEqual({ status: 'ineligible' });
+  expect(await mark(false)).toEqual(await ok(path));
+  const enabled = await mark(true);
+  expect(enabled).toEqual(await ok(path));
+  expect(enabled).toMatchObject({
+    user: {
+      phoneNumberVerified: false,
+      trial: { status: 'eligible', isNewUser: true, reminderDismissed: true, claim: null },
+    },
+  });
+  expect(await (await request('/api/v1/me/trial', 'GET', undefined, session)).json()).toEqual({
+    status: 'dismissed',
+  });
+  expect(await auditLogs(userId)).toEqual([
+    expect.objectContaining({
+      action: 'user.trial.set_flag',
+      beforeState: { isNewUser: false },
+      afterState: { isNewUser: true },
+    }),
+    expect.objectContaining({
+      action: 'user.trial.set_flag',
+      beforeState: { isNewUser: true },
+      afterState: { isNewUser: false },
+    }),
+  ]);
+});
+
+it('locks a single first claim across two admins, retains the verified number through rebinds and audits only its suffix', async () => {
+  const { path, userId, session } = await signUp();
+  const first = '13800138102',
+    current = '13800138103',
+    later = '13800138104';
+  const claim = (phoneNumber: string, who = adminCookie) =>
+    request(path + '/trial-claim', 'POST', { phoneNumber }, who);
+  expect((await request('/api/v1/me/trial/dismiss-reminder', 'POST', {}, session)).status).toBe(
+    200,
+  );
+  await ok(path + '/trial-flag', 'PATCH', { isNewUser: false });
+  await ok(path + '/trial-flag', 'PATCH', { isNewUser: true });
+  await verifyPhone(session, first, 'binding');
+  expect(await ok(path)).toMatchObject({
+    user: { phoneNumber: '+86' + first, phoneNumberVerified: true },
+  });
+  await verifyPhone(session, current, 'rebind');
+  await error(claim(first), 409, 'TRIAL_PHONE_MISMATCH');
+  expect(await ok(path)).toMatchObject({
+    user: { phoneNumber: '+86' + current, trial: { status: 'eligible', reminderDismissed: true } },
+  });
+
+  const blocker = await authPool.connect();
+  let attempts: Promise<Response[]>;
+  try {
+    await blocker.query('BEGIN');
+    const { rows } = await blocker.query(
+      'SELECT pg_backend_pid() AS pid FROM "user" WHERE id=$1 FOR UPDATE',
+      [userId],
+    );
+    attempts = Promise.all([claim(current), claim(current, secondAdminCookie)]);
+    // Both HTTP requests must be inside the user-lock statement before either can claim.
+    await expect
+      .poll(
+        async () =>
+          (
+            await authPool.query(
+              `SELECT 1 FROM pg_locks WHERE relation='"user"'::regclass AND mode='RowShareLock'
+               AND granted AND pid <> $1`,
+              [rows[0].pid],
+            )
+          ).rowCount,
+      )
+      .toBe(2);
+  } finally {
+    await blocker.query('ROLLBACK');
+    blocker.release();
+  }
+  const responses = await attempts;
+  expect(responses.map((r) => r.status).sort()).toEqual([200, 409]);
+  const winner = responses.findIndex((r) => r.status === 200);
+  const accepted = await responses[winner]!.json();
+  expect(accepted).toEqual(await ok(path));
+  const record = accepted.user.trial.claim;
+  const admin = (
+    await adminPool.query('SELECT id, username FROM mio_admin_accounts WHERE username=$1', [
+      winner === 0 ? 'users_admin' : 'second_admin',
+    ])
+  ).rows[0];
+  expect(accepted.user.trial).toEqual({
+    status: 'claimed',
+    isNewUser: true,
+    reminderDismissed: true,
+    claim: {
+      claimedAt: expect.any(String),
+      claimedByAdminId: admin.id,
+      claimedByAdminName: admin.username,
+      claimedPhoneNumber: '+86' + current,
+    },
+  });
+  expect(new Date(record.claimedAt).toISOString()).toBe(record.claimedAt);
+  await verifyPhone(session, later, 'rebind');
+  for (const conflict of [responses[1 - winner]!, await claim(current), await claim(later)]) {
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toEqual({
+      error: {
+        code: 'TRIAL_ALREADY_CLAIMED',
+        message: expect.any(String),
+        requestId: conflict.headers.get('x-request-id'),
+      },
+      claim: record,
+    });
+  }
+  for (const isNewUser of [false, true])
+    await error(
+      request(path + '/trial-flag', 'PATCH', { isNewUser }),
+      409,
+      'TRIAL_ALREADY_CLAIMED',
+    );
+  expect(await ok(path)).toMatchObject({
+    user: { phoneNumber: '+86' + later, trial: accepted.user.trial },
+  });
+  expect(
+    (await authPool.query('SELECT * FROM "mioNewUserTrialClaim" WHERE "userId"=$1', [userId])).rows,
+  ).toEqual([{ userId, ...record, claimedAt: new Date(record.claimedAt) }]);
+  expect(await (await request('/api/v1/me/trial', 'GET', undefined, session)).json()).toEqual({
+    status: 'claimed',
+  });
+  expect(
+    await (await request('/api/v1/me/trial/dismiss-reminder', 'POST', {}, session)).json(),
+  ).toEqual({ status: 'claimed' });
+  const logs = await auditLogs(userId);
+  expect(logs).toHaveLength(3);
+  expect(logs[0]).toEqual({
+    id: expect.any(String),
+    createdAt: expect.any(String),
+    summary: 'Registered trial claim',
+    actorId: admin.id,
+    actorName: admin.username,
+    targetId: userId,
+    action: 'user.trial.claim',
+    beforeState: null,
+    afterState: { claimedAt: record.claimedAt, phoneLast4: '8103' },
+  });
+  expect(JSON.stringify(logs)).not.toContain(current);
+});
+
+it('does not report a missing claim store as an unclaimed account', async () => {
+  const { path, userId } = await signUp();
+  await authPool.query('ALTER TABLE "mioNewUserTrialClaim" RENAME TO unavailable_claim');
+  try {
+    await error(request(path), 503, 'ADMIN_UNAVAILABLE');
+    await error(
+      request(path + '/trial-flag', 'PATCH', { isNewUser: false }),
+      503,
+      'ADMIN_UNAVAILABLE',
+    );
+  } finally {
+    await authPool.query('ALTER TABLE unavailable_claim RENAME TO "mioNewUserTrialClaim"');
+  }
+  expect(await ok(path)).toMatchObject({ user: { trial: { status: 'eligible' } } });
+  expect(await auditLogs(userId)).toEqual([]);
+});
+
+it('rejects an unverified matching phone and rolls back both trial writes when auditing fails', async () => {
+  const { path, userId, session } = await signUp();
+  const phoneNumber = '13800138107';
+  const submit = () => request(path + '/trial-claim', 'POST', { phoneNumber });
+  await authPool.query(
+    'UPDATE "user" SET "phoneNumber"=$2,"phoneNumberVerified"=false WHERE id=$1',
+    [userId, '+86' + phoneNumber],
+  );
+  await error(submit(), 409, 'TRIAL_PHONE_MISMATCH');
+  await authPool.query('UPDATE "user" SET "phoneNumberVerified"=true WHERE id=$1', [userId]);
+  const before = await ok(path);
+  await adminPool.query(
+    `ALTER TABLE mio_admin_audit_logs ADD CONSTRAINT refuse_trial CHECK (action NOT LIKE 'user.trial.%')`,
+  );
+  try {
+    await error(
+      request(path + '/trial-flag', 'PATCH', { isNewUser: false }),
+      503,
+      'ADMIN_UNAVAILABLE',
+    );
+    await error(submit(), 503, 'ADMIN_UNAVAILABLE');
+  } finally {
+    await adminPool.query('ALTER TABLE mio_admin_audit_logs DROP CONSTRAINT refuse_trial');
+  }
+  expect(await ok(path)).toEqual(before);
+  expect(await auditLogs(userId)).toEqual([]);
+  const accepted = await ok(path + '/trial-claim', 'POST', { phoneNumber });
+  expect(accepted).toMatchObject({
+    user: { trial: { status: 'claimed', reminderDismissed: false } },
+  });
+  const result = await request('/api/v1/me/trial/dismiss-reminder', 'POST', {}, session);
+  expect(result.status).toBe(200);
+  expect(await result.json()).toEqual({ status: 'claimed' });
+  expect(await ok(path)).toEqual(accepted);
 });

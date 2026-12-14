@@ -420,6 +420,8 @@ export class AdminStore {
       'user.rename': 'Renamed user',
       'user.disable': 'Disabled user',
       'user.enable': 'Enabled user',
+      'user.trial.set_flag': 'Changed new user trial flag',
+      'user.trial.claim': 'Registered trial claim',
     }[entry.action];
     await this.pool.query(
       `INSERT INTO mio_admin_audit_logs(id,actor_id,actor_name,action,target_id,summary,before_state,after_state)

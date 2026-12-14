@@ -51,8 +51,9 @@ export async function createLoginUser(
     try {
       const user = (
         await client.query<LoginUser>(
-          `INSERT INTO "user" (id,name,email,"emailVerified",image,"phoneNumber","phoneNumberVerified","displayId",disabled,"disabledAt","createdAt","updatedAt")
-         VALUES ($1,$2,$3,false,$4,$6,$6::text IS NOT NULL,$5,false,NULL,clock_timestamp(),clock_timestamp())
+          `INSERT INTO "user" (id,name,email,"emailVerified",image,"phoneNumber","phoneNumberVerified","displayId",
+          "isNewUser","trialReminderDismissed",disabled,"disabledAt","createdAt","updatedAt")
+         VALUES ($1,$2,$3,false,$4,$6,$6::text IS NOT NULL,$5,true,false,false,NULL,clock_timestamp(),clock_timestamp())
          RETURNING id,email,"emailVerified",name,image,"createdAt","updatedAt",COALESCE(disabled,false) AS disabled`,
           [id, name, `${provider}-${createId()}@${domain}`, image, displayId, verifiedPhone],
         )

@@ -207,6 +207,8 @@ async function handleProfileRequest(
 
 function allowedMethodsFor(pathname: string, qrPoll: boolean): readonly string[] | undefined {
   if (pathname === '/api/v1/me') return ['GET', 'DELETE'];
+  if (pathname === '/api/v1/me/trial') return ['GET'];
+  if (pathname === '/api/v1/me/trial/dismiss-reminder') return ['POST'];
   if (qrPoll) return ['GET'];
   if (pathname === '/api/v1/me/profile') return ['GET', 'PATCH'];
   if (pathname === '/api/v1/me/profile/avatar/normalize') return ['POST'];
@@ -326,6 +328,22 @@ export function createAuthHandler(
         if (value !== undefined) headers.set(name, value);
       }
       headers.set('x-mio-client-ip', request.socket.remoteAddress ?? '127.0.0.1');
+      if (pathname === '/api/v1/me/trial' || pathname === '/api/v1/me/trial/dismiss-reminder') {
+        const identity = await auth.identity(headers);
+        if (!identity) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
+        if (method === 'POST') {
+          const body = await readJsonBody(request, AUTH_BODY_LIMIT_BYTES, true);
+          if (Object.keys(body).length) return fail(HTTP_STATUS.BAD_REQUEST, 'INVALID_INPUT');
+        }
+        const status =
+          method === 'POST'
+            ? await auth.dismissTrialReminder(identity.userId)
+            : await auth.trialStatus(identity.userId);
+        if (!status) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
+        response.writeHead(HTTP_STATUS.OK, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ status }));
+        return;
+      }
       if (pathname === '/api/v1/me/wechat' || pathname === '/api/v1/me/onelink') {
         const identity = await auth.identity(headers);
         if (!identity) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
@@ -428,6 +446,8 @@ export function createAuthHandler(
     } catch (error) {
       if (response.writableEnded) return;
       const code = error instanceof Error ? error.message : '';
+      if (code === 'BODY_INVALID' && pathname === '/api/v1/me/trial/dismiss-reminder')
+        return fail(HTTP_STATUS.BAD_REQUEST, 'INVALID_INPUT');
       fail(
         code === 'BODY_TOO_LARGE'
           ? HTTP_STATUS.PAYLOAD_TOO_LARGE

@@ -14,6 +14,8 @@ import {
   updateUserProfile,
 } from './account.ts';
 import type { AdminUserMutation, AdminUserQuery, UserAudit, UserProfilePatch } from './account.ts';
+import { changeTrial, dismissTrialReminder, readTrialStatus } from './trial.ts';
+import type { TrialMutation } from './trial.ts';
 import { readSmsBudgetSchema } from './phone-budget-schema.ts';
 import type { AuthRateLimitStorage } from './rate-limit.ts';
 import { createTencentSmsSender } from '../integrations/tencent-sms.ts';
@@ -24,7 +26,7 @@ import type { BindingIdentity } from './phone-store.ts';
 import { isSixDigitCode } from './phone.ts';
 import { cleanupAuthAccount, deleteAccount } from './deletion.ts';
 import { checkAccountDeletionSchema } from '../account-deletion/schema.ts';
-import { checkAuthDeletionGuards } from './deletion-schema.ts';
+import { checkAuthDeletionGuards, trialSchemaCurrent } from './deletion-schema.ts';
 
 const log = createLogger('app', 'auth');
 
@@ -59,7 +61,8 @@ export async function createAuthentication(
       migration.toBeCreated.length ||
       migration.toBeAdded.length ||
       migration.toBeAddedIndexes.length ||
-      migration.schemaProblems.length
+      migration.schemaProblems.length ||
+      !(await trialSchemaCurrent(pool))
     )
       throw new Error('AUTH_SCHEMA: run auth:migrate before enabling authentication');
     if (config.wechat) {
@@ -91,6 +94,8 @@ export async function createAuthentication(
         return { userId: session.user.id, sessionId: session.session.id };
       },
       profile: (userId: string) => readUserProfile(pool, userId),
+      trialStatus: (userId: string) => readTrialStatus(pool, userId),
+      dismissTrialReminder: (userId: string) => dismissTrialReminder(pool, userId),
       /** Skip reconciliation while a profile transaction may still commit its protected avatar. */
       async avatarAssetId(userId: string): Promise<string | null> {
         const result = await pool.query<{ avatarAssetId: string | null }>(
@@ -110,9 +115,12 @@ export async function createAuthentication(
       readAdminUser: (userId: string) => readAdminUser(pool, userId),
       changeAdminUser: (
         userId: string,
-        change: AdminUserMutation,
+        change: AdminUserMutation | TrialMutation,
         audit: (entry: UserAudit) => Promise<void>,
-      ) => changeAdminUser(pool, userId, change, audit),
+      ) =>
+        change.action === 'trial-flag' || change.action === 'trial-claim'
+          ? changeTrial(pool, userId, change, audit)
+          : changeAdminUser(pool, userId, change, audit),
       unlinkLoginMethod: (identity: BindingIdentity, provider: LoginProvider) => {
         const policy = getPolicy?.() ?? {
           emailPasswordEnabled: config.emailPasswordEnabled,

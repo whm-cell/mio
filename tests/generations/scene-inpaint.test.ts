@@ -1,5 +1,6 @@
 import { createLogger } from '@mio/foundation/logging';
 import { randomUUID } from 'node:crypto';
+import sharp from 'sharp';
 import { expect, it, vi } from 'vitest';
 import { createGenerationAdmission } from '../../src/generations/image/admission.ts';
 import { IMAGE_MAX_MESSAGE_BYTES } from '../../src/generations/image/contracts.ts';
@@ -17,6 +18,30 @@ import { generationFixture } from './fixture.ts';
 const target = { kind: 'scene', sceneKey: 'image.inpaint' } as const;
 const primary = 'scene-inpaint-primary (代理)';
 const backup = 'scene-inpaint-backup';
+const scope =
+  '\n\n严格仅在蒙版透明区域内执行上述修改，使修改内容在尺寸、透视、光影与材质上和原图自然协调；蒙版外的所有区域（包括画面的其他人物、视角与背景）必须与原图保持完全一致，不得改动。';
+const sourcePixels = Buffer.from([10, 20, 30, 0, 40, 50, 60, 255]);
+const maskPixels = Buffer.from([255, 255, 255, 0, 0, 0, 0, 255]);
+
+async function addMaskedSource(f: Awaited<ReturnType<typeof generationFixture>>) {
+  const png = await sharp(sourcePixels, { raw: { width: 2, height: 1, channels: 4 } })
+    .png()
+    .toBuffer();
+  return f.addImageSource(png);
+}
+
+async function expectMaskedForm(form: FormData, prompt: string) {
+  expect(form.get('input_fidelity')).toBe('high');
+  expect(form.get('prompt')).toBe(prompt + scope);
+  for (const [field, pixels] of [
+    ['image', sourcePixels],
+    ['mask', maskPixels],
+  ] as const) {
+    const bytes = Buffer.from(await (form.get(field) as File).arrayBuffer());
+    expect(await sharp(bytes).raw().toBuffer()).toEqual(pixels);
+  }
+}
+
 const gpt = findFixtureRoute('gpt-image-2', 'image.generate');
 const generateOnly = {
   ...gpt,
@@ -100,7 +125,7 @@ it('writes the registered scene label and scene identity for workbench history',
   const f = await generationFixture();
   try {
     await configureScene(f);
-    const source = await f.addImageSource();
+    const source = await addMaskedSource(f);
     const admit = createGenerationAdmission(f.store, f.objects.head, () => f.provider);
     const parameters = {
       prompt: 'fixture edit',
@@ -150,7 +175,7 @@ it('freezes a hidden scene, reads a shared source and mask once, and replays aft
       'SELECT model_key FROM mio_provider_catalog_models WHERE raw_model_id=$1',
       [primary],
     );
-    const source = await f.addImageSource();
+    const source = await addMaskedSource(f);
     const badMask = await f.addImageSource(f.bytes, 'image/jpeg');
     const admit = createGenerationAdmission(f.store, f.objects.head, () => f.provider);
     const settings = { prompt: 'fixture scene prompt', size: '1024x1024', n: 1 };
@@ -258,8 +283,15 @@ it('freezes a hidden scene, reads a shared source and mask once, and replays aft
     const form = f.transport.mock.calls[0]![1]?.body as FormData;
     expect(form.get('model')).toBe(primary);
     expect(form.get('size')).toBe(input.size);
-    for (const key of ['image', 'mask'])
-      expect(Buffer.from(await (form.get(key) as File).arrayBuffer())).toEqual(f.bytes);
+    await expectMaskedForm(form, settings.prompt);
+    expect(f.objects.readImage).toHaveBeenCalledOnce();
+    expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(
+      f.stored.get(source.key)!.bytes,
+    );
+    const output = vi.mocked(f.objects.putImage!).mock.calls[0]![1];
+    expect(await sharp(output).raw().toBuffer()).toEqual(
+      Buffer.from([119, 153, 187, 255, 40, 50, 60, 255]),
+    );
   } finally {
     await f.close();
   }
@@ -284,7 +316,7 @@ it('rejects maskless protocols before reading assets or submitting a job, even w
       { ...asyncGpt, paramSpec: { ...asyncGpt.paramSpec, requiresAsync: true } },
     ]);
     const service = await f.start();
-    const image = await f.addImageSource();
+    const image = await addMaskedSource(f);
     const requestId = randomUUID();
     await expect(
       service.createBusinessImage(
@@ -319,7 +351,7 @@ it('drops only incompatible declarations and preserves the requested edit parame
       },
       { ...gpt, rawModelId: backup },
     ]);
-    const [image, mask] = await Promise.all([f.addImageSource(), f.addImageSource()]);
+    const [image, mask] = await Promise.all([f.addImageSource(), addMaskedSource(f)]);
     const input = {
       prompt: 'keep wire size',
       imageAssetId: image.assetId,
@@ -394,7 +426,7 @@ it('stores a long prompt once across six candidates and restores each fallback�
         requestDefaults: { ...gpt.requestDefaults, defaultSize: tiers[index]! },
       })),
     );
-    const asset = await f.addImageSource();
+    const asset = await addMaskedSource(f);
     const prompt = '涂'.repeat(8000);
     const admit = createGenerationAdmission(f.store, f.objects.head, () => f.provider);
     const { jobId } = await admit(
@@ -426,12 +458,9 @@ it('stores a long prompt once across six candidates and restores each fallback�
     const sent = f.transport.mock.calls.map(([, options]) => options?.body as FormData);
     expect(sent.map((form) => form.get('model'))).toEqual(ids.slice(0, 3));
     expect(sent.map((form) => form.get('size'))).toEqual(sizes.slice(0, 3));
-    for (const form of sent) {
-      expect(form.get('prompt')).toBe(prompt);
-      for (const field of ['image', 'mask'])
-        expect(Buffer.from(await (form.get(field) as File).arrayBuffer())).toEqual(f.bytes);
-    }
+    for (const form of sent) await expectMaskedForm(form, prompt);
     const after = (await storedJob(f, jobId)).command;
+    expect(after.input).not.toHaveProperty('input_fidelity');
     expect(after).toMatchObject({
       sceneRouting: { candidateIndex: 2 },
       input: {
@@ -464,7 +493,7 @@ it.each([
     const logs = vi.spyOn(process.stderr, 'write');
     try {
       await configureScene(f);
-      const image = await f.addImageSource();
+      const image = await addMaskedSource(f);
       f.transport.mockResolvedValueOnce(
         Response.json(body, {
           status,
@@ -557,7 +586,7 @@ it.each([
   const f = await generationFixture();
   try {
     await configureScene(f);
-    const image = await f.addImageSource();
+    const image = await addMaskedSource(f);
     f.transport.mockImplementationOnce(async () => response());
     const service = await f.start();
     const { jobId } = await service.createBusinessImage(
@@ -704,7 +733,7 @@ it('does not change a model after an async task is submitted and its query fails
       { ...asyncGpt, rawModelId: primary },
       { ...asyncGpt, rawModelId: backup },
     ]);
-    const image = await f.addImageSource();
+    const image = await addMaskedSource(f);
     const requestId = randomUUID();
     const parameters = {
       prompt: 'async edit',

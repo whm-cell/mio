@@ -979,7 +979,11 @@ it('outpaints and repaints the selected shot candidate through the respective pl
   })
     .png()
     .toBuffer();
-  const mask = await sharp(original).negate().png().toBuffer();
+  const mask = await sharp(Buffer.from([10, 20, 30, 0, 40, 50, 60, 255]), {
+    raw: { width: 2, height: 1, channels: 4 },
+  })
+    .png()
+    .toBuffer();
   const assetId = await f.uploadOriginal('original.png', 'image/png', original, session);
   const maskAssetId = await f.uploadOriginal('mask.png', 'image/png', mask, session);
   const candidate = await s.editor.addCandidate(owner, shot!.id, {
@@ -1155,9 +1159,24 @@ it('outpaints and repaints the selected shot candidate through the respective pl
     });
     const sceneForm = f.imageTransport.mock.calls.at(-1)![1]?.body as FormData;
     expect(sceneForm.get('model')).toBe(hidden);
+    expect(sceneForm.get('input_fidelity')).toBe('high');
+    expect(sceneForm.get('prompt')).toBe(
+      maskedEdit.instruction +
+        '\n\n严格仅在蒙版透明区域内执行上述修改，使修改内容在尺寸、透视、光影与材质上和原图自然协调；蒙版外的所有区域（包括画面的其他人物、视角与背景）必须与原图保持完全一致，不得改动。',
+    );
     const sentMask = sceneForm.get('mask') as File;
     expect(sentMask.type).toBe('image/png');
-    expect(Buffer.from(await sentMask.arrayBuffer())).toEqual(mask);
+    const normalized = await sharp(Buffer.from(await sentMask.arrayBuffer()))
+      .raw()
+      .toBuffer();
+    const output = await sharp(f.objects.putImage.mock.calls.at(-1)![1]).raw().toBuffer();
+    const source = await sharp(original).raw().toBuffer();
+    for (let i = 0; i < 16 * 16; i++) {
+      const x = i % 16;
+      expect(normalized.readUInt32BE(i * 4)).toBe(x < 8 ? 0xffffff00 : 0x000000ff);
+      if (x >= 8) expect(output.readUInt32BE(i * 4)).toBe(source.readUInt32BE(i * 4));
+      if (x < 6) expect(output.readUInt32BE(i * 4)).toBe(0x7799bbff);
+    }
     expect(f.imageTransport).toHaveBeenCalledTimes(calls + 3);
   } finally {
     await f.pool.query("DELETE FROM mio_provider_scene_bindings WHERE scene_key='image.inpaint'");

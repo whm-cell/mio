@@ -46,6 +46,8 @@ export interface GrantedAsset {
   readonly raw_key: string;
   readonly content_type: string;
   readonly size_bytes: string;
+  readonly thumbnail_key: string | null;
+  readonly thumbnail_content_type: string | null;
 }
 
 export async function readGrantedAssets(
@@ -56,8 +58,12 @@ export async function readGrantedAssets(
 ) {
   if (ids.length === 0) return [];
   const { rows } = await database.query<GrantedAsset>(
-    `SELECT a.id,a.raw_key,a.content_type,a.size_bytes FROM mio_canvas_granted_assets g
+    `SELECT a.id,a.raw_key,a.content_type,a.size_bytes,t.thumbnail_key,t.content_type AS thumbnail_content_type
+      FROM mio_canvas_granted_assets g
       JOIN mio_assets a ON a.id=g.asset_id AND a.owner_id=g.source_owner_id
+      LEFT JOIN mio_asset_thumbnails t ON t.asset_id=a.id AND t.owner_id=a.owner_id
+        AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=t.thumbnail_key
+          AND gc.state IN ('pending','deleting','deleted'))
       WHERE g.owner_id=$1 AND g.canvas_id=$2 AND g.asset_id=ANY($3::uuid[])
         AND a.state='ready' AND a.raw_key IS NOT NULL AND a.content_type~*'^(image|video|audio)/'
         AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=g.owner_id)

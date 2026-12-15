@@ -38,8 +38,8 @@ import {
   replaceAssetHolders,
 } from '../../asset-library/references.ts';
 import { transaction } from '../transaction.ts';
-import { registerThumbnails, uploadThumbnail } from '../../assets/store.ts';
-import type { ImageThumbnail } from '../../assets/store.ts';
+import { registerThumbnails, uploadThumbnail } from '../../assets/media-ready.ts';
+import type { ImageThumbnail } from '../../assets/media-ready.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
 
 export type MaterializedImage = GeneratedObject & { assetId?: string; thumbnail?: ImageThumbnail };

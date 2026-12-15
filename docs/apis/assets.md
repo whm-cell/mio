@@ -74,7 +74,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 错误：404 ASSET_NOT_FOUND；409 ASSET_UPLOAD_NOT_FOUND/ASSET_SIZE_MISMATCH/ASSET_SOURCE_CHANGED/ASSET_BUSY/ASSET_EXPIRED/ASSET_FINALIZE_SUPERSEDED；个人库尚未完成的绑定返回 409 ASSET_INPUT_INVALID，必须使用个人库 complete；其余见共同约定。冲突可在明确原因后重试，源内容改变后应新建资产。
 
-副作用：在数据库事务外对直传对象键执行单次 `HEAD` 核验对象存在、实际长度等于声明长度且 ETag 合法（不执行桶内复制、整读、前缀读或额外 ACL 往返），再通过抢占租约在短 PG 事务内冻结 `source_etag`、登记 `state='ready'`、`raw_key=staging_key` 与 `staging_deleted_at=now()`。计算已启用时，视频原件的 ready 登记与按 `(assetId, profile)` 唯一的 `poster` 和 `ordinary` 两条派生意图同事务提交，并在提交后立即唤醒后台派生调度器（仍保留 5 秒周期兜底）。后台使用持久的同一请求 ID 受理派生，经计算 outbox 投递。配额不足或暂时故障时保持 `pending`，容量恢复后继续；重复完成或重启不会重复创建派生任务。排队、失败及取消均保留已登记的原件和下载。计算产物直接登记 ready，无第二次自动派生。
+副作用：在数据库事务外对直传对象键执行单次 `HEAD` 核验对象存在、实际长度等于声明长度且 ETag 合法（不执行桶内复制、整读、前缀读或额外 ACL 往返），再通过抢占租约在短 PG 事务内冻结 `source_etag`、登记 `state='ready'`、`raw_key=staging_key` 与 `staging_deleted_at=now()`。计算已启用时，视频原件的 ready 登记与按 `(assetId, profile)` 唯一的 `poster` 和 `ordinary` 两条派生意图同事务提交，并在提交后立即唤醒后台派生调度器（仍保留 5 秒周期兜底）。后台使用持久的同一请求 ID 受理派生，经计算 outbox 投递。配额不足或暂时故障时保持 `pending`，容量恢复后继续；重复完成或重启不会重复创建派生任务。排队、失败及取消均保留已登记的原件和下载。计算启用时，个人库上传、生成视频、媒体处理及转码首次登记的内容视频（`storage_class=content`）同样在事务内写入双档意图，新增意图才唤醒调度。内部预览、封面、HLS 清单和播放分片（`storage_class=internal`）不触发再次派生。
 
 ## GET /api/v1/assets/{id}
 
@@ -104,7 +104,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 预览结构为 `{originalUrl,downloadUrl,thumbnailUrl,posterUrl,previewVideoUrl,hlsUrl,width,height,durationSeconds,transcript,expiresIn:600}`。`expiresIn` 表示内联媒体签名的最短剩余秒数。内联地址每 600 秒对齐一次，签名窗为 1200 秒。使用逻辑名称的 attachment 下载地址仍单独签发 300 秒。派生预览各自独立，不存在时为 null，不以原件冒充缩略图。`hlsUrl` 仅在当前计算配置启用、私有 HLS 播放入口已注册时返回并重新鉴权；计算关闭时为 null，已登记封面和预览视频的直接 COS 签名仍可用；其余为私有 COS 短期签名。缺失元数据为 null，合法 `durationSeconds=0` 保留。派生未完成或失败不影响原件可用和下载。
 
-新生成的静态 PNG、JPEG、WebP 复用内存字节。通用直传和个人库直传的同类图片在原件首次提交 ready 后按 ETag 条件读取一次，上限 32 MiB。缩略图限制输入 6400 万像素，按方向转正、等比缩至最长边 480 像素、不放大，编码为质量 80 的私有 WebP。仅已登记且未回收的副本签发 `thumbnailUrl`。生成、上传失败和历史无记录时为 null，无历史回填。缩略图不用于编辑、下载或模型输入。视频两档分别可用，优先展示独立 `poster` 的封面，普通档补齐预览视频和播放包。
+新生成的静态 PNG、JPEG、WebP 复用内存字节。通用直传、个人库直传及抽帧等媒体处理产生的同类内容图片在首次提交 ready 后按 ETag 条件读取一次，上限 32 MiB。媒体任务无需等待缩略图生成，结果重放不会重复处理。内部派生图片不生成缩略图。缩略图限制输入 6400 万像素，按方向转正、等比缩至最长边 480 像素、不放大，编码为质量 80 的私有 WebP。仅已登记且未回收的副本签发 `thumbnailUrl`。生成、上传失败和历史无记录时为 null，无历史回填。缩略图不用于编辑、下载或模型输入。视频两档分别可用，优先展示独立 `poster` 的封面，普通档补齐预览视频和播放包。
 
 历史只读，不提供改名。未沿用业务命名时，名称为 `<displayPrompt前4个有效字符>_<YYYYMMDD>_<序号>.<ext>`：有效字符取 Unicode 字母/数字（含汉字），忽略空白、控制符、路径分隔符和纯符号；空提示词或无有效字符用生产域来源简称。日期取实际完成时间的 UTC+8 自然日，序号按本人当日从 1 原子递增。二次编辑/导出固定 `displayPrompt=null`，配音另保留 transcript；不登记私有入模词 providerPrompt。
 

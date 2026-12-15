@@ -3,12 +3,20 @@ import { expect, it } from 'vitest';
 import { createAuthentication } from '../../src/auth/service.ts';
 import { deleteAccount, replayAccountDeletion } from '../../src/auth/deletion.ts';
 import { parseAccountDeletionTombstone } from '../../src/account-deletion/tombstone.ts';
+import {
+  accountClosureTables,
+  checkAccountClosureSchema,
+} from '../../src/account-deletion/domain-schema.ts';
+import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { deletionAuthFixture } from './fixture.ts';
 
 it('previews without writing, applies idempotently with populated users/sessions, and never repairs schema on startup', async () => {
   const f = await deletionAuthFixture();
   try {
     const actor = await f.register();
+    expect(accountClosureTables).toContainEqual(['mio_asset_thumbnails', 'owner_id']);
+    await f.pool.query(assetSchemaSQL);
+    await f.pool.query('DROP TRIGGER mio_closed_account_write ON mio_asset_thumbnails');
     await f.pool.query('DROP TRIGGER mio_auth_session_owner ON "session"');
     const run = (args: string[]) =>
       spawnSync(process.execPath, ['scripts/service/migrate-account-deletion.ts', ...args], {
@@ -19,6 +27,7 @@ it('previews without writing, applies idempotently with populated users/sessions
           MIO_AUTH_BASE_URL: f.config.baseURL,
           MIO_AUTH_SECRET: f.secret,
           MIO_AUTH_DATABASE_URL: f.database.url,
+          MIO_ASSETS_DATABASE_URL: f.database.url,
         },
       });
     const preview = run([]);
@@ -32,10 +41,12 @@ it('previews without writing, applies idempotently with populated users/sessions
       ).rowCount,
     ).toBe(0);
     await expect(createAuthentication(f.config)).rejects.toThrow('AUTH_SCHEMA');
+    await expect(checkAccountClosureSchema(f.pool)).rejects.toThrow('ACCOUNT_CLOSURE_SCHEMA');
     for (let attempt = 0; attempt < 2; attempt++) {
       const result = run(['--apply']);
       expect(result.status, result.stderr).toBe(0);
     }
+    await checkAccountClosureSchema(f.pool);
     const current = await createAuthentication(f.config);
     try {
       expect(await current.identity(new Headers({ cookie: actor.cookie }))).toMatchObject({

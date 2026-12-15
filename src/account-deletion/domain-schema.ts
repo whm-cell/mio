@@ -25,6 +25,7 @@ export const accountClosureTables: readonly (readonly [string, string, string?])
   ['mio_drama_subject_references', 'owner_id'],
   ['mio_visual_styles', 'owner_id'],
   ['mio_assets', 'owner_id'],
+  ['mio_asset_thumbnails', 'owner_id'],
   ['mio_asset_derivative_intents', 'owner_id'],
   ['mio_asset_holders', 'owner_id'],
   ['mio_asset_history', 'owner_id'],

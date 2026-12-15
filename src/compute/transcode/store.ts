@@ -14,6 +14,7 @@ import { checkComputeSchema } from '../schema.ts';
 import { ComputeError } from '../errors.ts';
 import { checkComputeCapacity, lockComputeCapacity } from '../capacity.ts';
 import { computeTransaction } from '../database.ts';
+import { enqueueVideoDerivativeIntents } from '../../assets/media-ready.ts';
 import { isAssetGcUnavailable } from '../../assets/gc.ts';
 import { registerAssetHistory } from '../../asset-library/history.ts';
 import {
@@ -69,8 +70,12 @@ const retryable = new Set([
 
 export class ComputeStore {
   private readonly pool: Pool;
-  constructor(pool: Pool) {
+  private readonly derivativesEnabled: boolean;
+  private readonly onVideoReady: (() => void) | undefined;
+  constructor(pool: Pool, derivativesEnabled = false, onVideoReady?: () => void) {
     this.pool = pool;
+    this.derivativesEnabled = derivativesEnabled;
+    this.onVideoReady = onVideoReady;
   }
 
   async owned(id: string, owner: string): Promise<JobRow | undefined> {
@@ -219,7 +224,7 @@ export class ComputeStore {
   }
 
   async accept(result: ComputeResultV1): Promise<void> {
-    return computeTransaction(this.pool, async (client) => {
+    const intentCreated = await computeTransaction(this.pool, async (client) => {
       if (await guardDeletedResult(client, 'transcode', result.jobId))
         throw new AccountResultClosed();
       const recorded = await client.query(
@@ -286,6 +291,12 @@ export class ComputeStore {
           durationSeconds: null,
         });
         await handoffAssetBootstrap(client, job.owner_id, [asset]);
+        return enqueueVideoDerivativeIntents(
+          client,
+          job.owner_id,
+          [asset],
+          this.derivativesEnabled,
+        );
       } else if (result.state === 'failed' && retryable.has(result.errorCode) && job.attempt < 3) {
         const next = (
           await client.query<JobRow>(
@@ -310,13 +321,18 @@ export class ComputeStore {
         );
       }
     });
+    if (intentCreated) this.onVideoReady?.();
   }
   close(): Promise<void> {
     return this.pool.end();
   }
 }
 
-export async function createComputeStore(databaseURL: string) {
+export async function createComputeStore(
+  databaseURL: string,
+  derivativesEnabled = false,
+  onVideoReady?: () => void,
+) {
   const pool = new Pool({
     connectionString: databaseURL,
     max: 5,
@@ -328,7 +344,7 @@ export async function createComputeStore(databaseURL: string) {
   pool.on('error', () => log.error('COMPUTE_DATABASE_CONNECTION_ERROR'));
   try {
     await checkComputeSchema(pool);
-    return new ComputeStore(pool);
+    return new ComputeStore(pool, derivativesEnabled, onVideoReady);
   } catch {
     await pool.end();
     throw new Error('COMPUTE_SCHEMA: run compute:migrate and check database access');

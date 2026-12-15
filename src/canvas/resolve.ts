@@ -51,7 +51,10 @@ export function withCanvasAssetResolution(
             source.raw_key,
             format === undefined ? 'media' : 'media.' + format,
           ),
-          thumbnailUrl: null,
+          thumbnailUrl:
+            source.thumbnail_key && source.thumbnail_content_type
+              ? objects.originalUrl(source.thumbnail_key, source.thumbnail_content_type)
+              : null,
           posterUrl: null,
           previewVideoUrl: null,
           hlsUrl: null,
@@ -59,7 +62,7 @@ export function withCanvasAssetResolution(
           height: null,
           durationSeconds: null,
           transcript: null,
-          expiresIn: 300 as const,
+          expiresIn: 600 as const,
         };
       });
       const materialsById = new Map(resolved.materials.map((item) => [item.materialId, item]));

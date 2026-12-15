@@ -266,7 +266,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 输入：分享令牌和快照中可见的普通资产 UUIDv4。
 
-成功：200 `{assetId,url,expiresIn:300}`，地址可在 300 秒内读取私有 COS 原件。
+成功：200 `{assetId,url,expiresIn:600}`，`url` 用于内联读取私有 COS 原件，`expiresIn` 表示签名的最短剩余秒数。
 
 错误：链接失效或媒体当前未出现在该链接的允许投影时，返回 404 `SHARE_NOT_FOUND`。
 
@@ -283,6 +283,8 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 错误：新请求使用失效链接返回 404 `SHARE_NOT_FOUND`。受理后在执行事务中重新核验原令牌，已关闭或轮换的操作以该错误收敛为 `failed`。原请求重放继续返回同一操作 ID。
 
 副作用：以执行时公开的已保存版本为准，为接收者新建项目和画布，复用分享的布局和可见节点输出。接收者通过 [资产批量解析](assets.md#post-apiv1assetsresolve)传入本人接收画布的 `canvasId` 重新签发媒体，完成后源分享撤销不影响该画布或本人复制所得画布的可读性。位置清除后释放相应持有，底层媒体和存储计量沿用原对象。接收者可再次分享自己的普通媒体。授权原件只在接收者的私有画布中使用，匿名快照、匿名签名及再次克隆均隐藏授权原件。跨账号授权媒体作为生成或媒体处理的显式、直存或连线输入时，执行入口返回 409 `CANVAS_GRANTED_MEDIA_READ_ONLY`，在持久入队和上游提交前结束。
+
+跨账号授权图片在接收画布中解析时，原件和同一归属的有效 WebP 缩略图使用内联签名，返回 `expiresIn:600`。缩略图缺失或已进入回收流程时，`thumbnailUrl` 为 null，原件仍可读取。
 
 分享者永久注销后，接收者及其本人复制的画布继续按已保存的授权位置重签对应原件。归档画布保留媒体。删除节点、清空媒体位置或接收者永久注销后，最后一个活动授权释放的原件由共享 GC 按精确键回收。[永久注销与清理](../auth.md#永久注销与清理) · [共享精确键 GC](../integrations/cos.md#账号注销与共享精确键-gc)
 

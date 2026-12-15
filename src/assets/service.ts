@@ -462,10 +462,9 @@ export function createAssetService(
             await store.release(id, lease).catch(() => {});
             throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
           }
-          const saved = await store.commit(id, actor.userId, lease, objectKey);
+          const saved = await store.commit(id, actor.userId, lease, objectKey, onVideoReady);
           if (saved) {
-            if (saved.content_type.toLowerCase().startsWith('video/')) onVideoReady?.();
-            else if (saved.content_type.toLowerCase().startsWith('image/'))
+            if (saved.content_type.toLowerCase().startsWith('image/'))
               await store.thumbnailForUpload(objects, saved, head, stop.signal);
             return present(saved);
           }

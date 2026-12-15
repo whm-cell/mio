@@ -2,21 +2,17 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
 import { Pool } from 'pg';
-import type { PoolClient } from 'pg';
 import { AccountDomainStore } from '../account-deletion/domain-store.ts';
-import {
-  accountWriteWindowMs,
-  createMediaAssetGc,
-  rememberAssetObjects,
-  startMediaAssetGc,
-} from './gc.ts';
+import { createMediaAssetGc, rememberAssetObjects, startMediaAssetGc } from './gc.ts';
 import type { AssetObjectStore } from './contracts.ts';
 import type { StorageHolderSource } from './storage-worker.ts';
 import { checkAssetSchema } from './schema.ts';
-import { AssetError, validObjectETag } from './contracts.ts';
-import { utcISOString } from '@mio/foundation/time';
-import { sha256Bytes } from '@mio/foundation/hash';
-import { createThumbnail, THUMBNAIL_MAX_SOURCE_BYTES } from './thumbnail.ts';
+import { AssetError } from './contracts.ts';
+import {
+  enqueueVideoDerivativeIntents,
+  retireUnpublishedObjects,
+  thumbnailForReadyAsset,
+} from './media-ready.ts';
 import { transaction } from '../generations/transaction.ts';
 import { mediaHlsPath } from '../compute/media/hls.ts';
 import type { AudioAssetEvent } from '../asset-library/contracts.ts';
@@ -78,141 +74,6 @@ const cleanableStaging = `((state<>'ready' AND raw_key IS NULL) OR (raw_key IS N
 // Both the immutable request and its payload must belong to this intent.
 const intentJob = `j.owner_id=i.owner_id AND j.request_id=i.request_id AND j.operation='video.derivatives'
   AND j.parameters->>'profile'=i.profile AND j.inputs->0->>'assetId'=i.asset_id::text`;
-
-async function retireUnpublishedObjects(
-  client: PoolClient,
-  ownerId: string,
-  keys: readonly string[],
-) {
-  // Caller holds the exact-key locks (also acquired by rememberAssetObjects).
-  await client.query(
-    `UPDATE mio_asset_gc_objects g SET state='pending',
-      next_attempt_at=clock_timestamp()+$3::integer*interval '1 millisecond'
-      WHERE g.object_key=ANY($1::text[]) AND g.owner_id=$2 AND g.state='held'
-        AND NOT EXISTS(SELECT 1 FROM mio_assets a WHERE a.raw_key=g.object_key)`,
-    [keys, ownerId, accountWriteWindowMs],
-  );
-}
-
-function thumbnailSkipped(assetId: string) {
-  process.stderr.write(
-    JSON.stringify({
-      timestamp: utcISOString(),
-      level: 'warn',
-      service: 'app',
-      component: 'asset-store',
-      event: 'ASSET_THUMBNAIL_SKIPPED',
-      assetId,
-    }) + '\n',
-    () => {},
-  );
-}
-
-export interface ImageThumbnail {
-  assetId: string;
-  key: string;
-  size: number;
-  width: number;
-  height: number;
-}
-
-/** Reserve the exact key before PUT. A lost reply or rolled-back publication leaves a GC candidate. */
-export async function uploadThumbnail(
-  pool: Pool,
-  objects: AssetObjectStore,
-  owner: string,
-  assetId: string,
-  contentType: string,
-  source: Uint8Array | (() => Promise<Uint8Array>),
-  signal: AbortSignal,
-): Promise<ImageThumbnail | undefined> {
-  try {
-    const bytes = typeof source === 'function' ? await source() : source;
-    const { data, info } = await createThumbnail(bytes, contentType);
-    const key = `mio/thumbnails/${assetId}.webp`;
-    await transaction(
-      pool,
-      async (client) => {
-        await rememberAssetObjects(client, owner, [key]);
-        await retireUnpublishedObjects(client, owner, [key]);
-      },
-      signal,
-    );
-    const sha256 = sha256Bytes(data);
-    const receipt = await objects.putImage!(key, data, 'webp', sha256, signal, 'private');
-    if (
-      receipt.key !== key ||
-      receipt.sizeBytes !== data.length ||
-      receipt.contentType !== 'image/webp' ||
-      receipt.sha256 !== sha256 ||
-      !validObjectETag(receipt.etag)
-    )
-      throw new Error('THUMBNAIL_RECEIPT_INVALID');
-    return { assetId, key, size: data.length, width: info.width, height: info.height };
-  } catch {
-    thumbnailSkipped(assetId);
-  }
-}
-
-export async function registerThumbnails(
-  db: Pool | PoolClient,
-  owner: string,
-  thumbnails: ImageThumbnail[],
-) {
-  if (!thumbnails.length) return;
-  // Adopt only unclaimed reservations. Lock the source first, just as media GC does.
-  const saved = await db.query<{ asset_id: string }>(
-    `WITH ready AS MATERIALIZED (
-       SELECT a.id,t.* FROM jsonb_to_recordset($2::jsonb) t("assetId" uuid,key text,size bigint,width integer,height integer)
-       JOIN mio_assets a ON a.id=t."assetId" AND a.owner_id=$1 AND a.state='ready' ORDER BY a.id FOR UPDATE OF a
-     ), adopted AS (
-       UPDATE mio_asset_gc_objects g SET state='held' FROM ready r
-       WHERE g.object_key=r.key AND g.owner_id=$1 AND g.state='pending' AND g.attempts=0 AND g.media_asset_id IS NULL
-         AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_requests q WHERE q.object_key=g.object_key)
-       RETURNING r.id,r.key,r.size,r.width,r.height
-     )
-     INSERT INTO mio_asset_thumbnails(asset_id,owner_id,thumbnail_key,content_type,size_bytes,width,height)
-       SELECT id,$1,key,'image/webp',size,width,height FROM adopted RETURNING asset_id`,
-    [owner, JSON.stringify(thumbnails)],
-  );
-  if (saved.rowCount !== thumbnails.length)
-    for (const { assetId } of thumbnails)
-      if (!saved.rows.some((row) => row.asset_id === assetId)) thumbnailSkipped(assetId);
-}
-
-export async function thumbnailForUpload(
-  pool: Pool,
-  objects: AssetObjectStore,
-  owner: string,
-  assetId: string,
-  contentType: string,
-  key: string,
-  head: { size: number; etag: string },
-  signal: AbortSignal,
-) {
-  const mime = contentType.toLowerCase();
-  if (
-    !['image/jpeg', 'image/png', 'image/webp'].includes(mime) ||
-    head.size > THUMBNAIL_MAX_SOURCE_BYTES
-  )
-    return;
-  const thumbnail = await uploadThumbnail(
-    pool,
-    objects,
-    owner,
-    assetId,
-    mime,
-    () => objects.readImage!(key, head.etag, head.size, signal),
-    signal,
-  );
-  if (!thumbnail) return;
-  try {
-    await registerThumbnails(pool, owner, [thumbnail]);
-  } catch {
-    // The original is already ready. The unadopted reservation remains eligible for GC.
-    thumbnailSkipped(assetId);
-  }
-}
 
 export class AssetStore {
   private readonly pool: Pool;
@@ -491,28 +352,32 @@ export class AssetStore {
     );
   }
 
-  async commit(id: string, owner: string, lease: string, rawKey: string): Promise<AssetRow | null> {
-    return (
-      (
-        await this.pool.query<AssetRow>(
-          `WITH ready AS (
-             UPDATE mio_assets SET state='ready', raw_key=$4,
-               staging_deleted_at=CASE WHEN staging_key=$4 THEN now() ELSE staging_deleted_at END,
-               lease_id=NULL, lease_until=NULL
-             WHERE id=$1 AND owner_id=$2 AND state='finalizing' AND lease_id=$3
-             AND lease_until>now() AND expires_at>now() RETURNING *
-           ), intent AS (
-             INSERT INTO mio_asset_derivative_intents(asset_id,owner_id,profile)
-             SELECT id,owner_id,profile FROM ready CROSS JOIN (VALUES ('poster'),('ordinary')) AS p(profile)
-             WHERE $5 AND lower(content_type) LIKE 'video/%'
-               AND (staging_key='mio/staging/'||id OR staging_key=raw_key)
-             ON CONFLICT(asset_id,profile) DO NOTHING
-           )
-           SELECT * FROM ready`,
-          [id, owner, lease, rawKey, this.derivativesEnabled],
+  async commit(
+    id: string,
+    owner: string,
+    lease: string,
+    rawKey: string,
+    onVideoReady?: () => void,
+  ): Promise<AssetRow | null> {
+    const { ready, intentCreated } = await transaction(this.pool, async (client) => {
+      const ready = (
+        await client.query<AssetRow>(
+          `UPDATE mio_assets SET state='ready', raw_key=$4,
+             staging_deleted_at=CASE WHEN staging_key=$4 THEN now() ELSE staging_deleted_at END,
+             lease_id=NULL, lease_until=NULL
+           WHERE id=$1 AND owner_id=$2 AND state='finalizing' AND lease_id=$3
+             AND lease_until>now() AND expires_at>now() RETURNING *`,
+          [id, owner, lease, rawKey],
         )
-      ).rows[0] ?? null
-    );
+      ).rows[0];
+      const intentCreated =
+        ready?.content_type.toLowerCase().startsWith('video/') &&
+        (ready.staging_key === 'mio/staging/' + id || ready.staging_key === rawKey) &&
+        (await enqueueVideoDerivativeIntents(client, owner, [id], this.derivativesEnabled));
+      return { ready, intentCreated };
+    });
+    if (intentCreated) onVideoReady?.();
+    return ready ?? null;
   }
 
   async thumbnailForUpload(
@@ -521,7 +386,7 @@ export class AssetStore {
     head: { size: number; etag: string },
     signal: AbortSignal,
   ) {
-    await thumbnailForUpload(
+    await thumbnailForReadyAsset(
       this.pool,
       objects,
       row.owner_id,

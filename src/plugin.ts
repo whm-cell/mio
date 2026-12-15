@@ -405,6 +405,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         assetIds: await read(),
       })) ?? Promise.resolve();
     let derivatives: ReturnType<typeof startAssetDerivatives> | undefined;
+    const derivativesEnabled = Boolean(computeConfig);
     const wakeDerivatives = () => derivatives?.wake();
     let audio: AudioJobService | undefined;
     let audioAssetDelivery: ReturnType<typeof startAudioAssetDelivery> | undefined;
@@ -436,7 +437,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       },
     );
     if (assetConfig) {
-      const store = await createAssetStore(assetConfig.databaseURL, Boolean(computeConfig));
+      const store = await createAssetStore(assetConfig.databaseURL, derivativesEnabled);
       try {
         storage = await createStorageAccounting(assetConfig.databaseURL, getStoragePolicy);
         const objects = createCosStorage(assetConfig);
@@ -444,12 +445,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         const acquired = (assets = createAssetService(store, objects, wakeDerivatives));
         const libraryStore = await createAssetLibraryStore(
           assetConfig.databaseURL,
-          Boolean(computeConfig),
+          derivativesEnabled,
         );
         const library = (assetLibrary = createAssetLibraryService(
           libraryStore,
           objects,
-          Boolean(computeConfig),
+          derivativesEnabled,
           true,
           wakeDerivatives,
         ));
@@ -561,7 +562,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     let prompts: PromptRuntime | undefined;
     let compute: ReturnType<typeof createComputeService> | undefined;
     if (computeConfig && assetConfig && assetResources) {
-      const store = await createComputeStore(assetConfig.databaseURL);
+      const store = await createComputeStore(
+        assetConfig.databaseURL,
+        derivativesEnabled,
+        wakeDerivatives,
+      );
       let ownedCompute: ReturnType<typeof createComputeService> | undefined;
       try {
         const acquired =
@@ -595,7 +600,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     }
     let media: ReturnType<typeof createMediaService> | undefined;
     if (computeConfig && assetConfig && assetResources) {
-      const store = await createMediaStore(assetConfig.databaseURL, wakeCanvasMedia);
+      const store = await createMediaStore(
+        assetConfig.databaseURL,
+        wakeCanvasMedia,
+        derivativesEnabled,
+        wakeDerivatives,
+      );
       try {
         const acquired = (media = createMediaService(
           store,
@@ -988,7 +998,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           image: async (id) => canvasExecutions?.wakeDownstream(id),
           video: wakeCanvasMedia,
         },
-        Boolean(computeConfig),
+        derivativesEnabled,
         wakeDerivatives,
       );
       let ownedGenerations: GenerationService | undefined;

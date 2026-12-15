@@ -148,7 +148,7 @@ async function providers(owner: string, modelIds: string[]) {
   return { service, actor };
 }
 
-it('freezes distinct catalog negatives at the end of character and empty shot prompts', async () => {
+it('uses general negatives on every shot and deduplicates legacy style prefixes', async () => {
   const owner = f.owner.userId;
   const style = resolveVisualStyleSpec('xianxia-3d')!;
   const p = await project(owner, null, style.id);
@@ -165,15 +165,22 @@ it('freezes distinct catalog negatives at the end of character and empty shot pr
     materialId: null,
   });
   const s = await storyboard(owner, p.id, [
-    fields(1, { subjectIds: [landscape.id, person.id] }),
-    fields(2, { subjectIds: [landscape.id] }),
+    fields(1, { subjectIds: [landscape.id, person.id], description: '  ' }),
+    fields(2, {
+      subjectIds: [landscape.id],
+      imagePrompt: '  ',
+      description: '@[' + landscape.id + ']走来一位旅人',
+      lighting: '清晨',
+      emotionalTone: '警惕',
+    }),
+    fields(3, { imagePrompt: style.coreDna.slice(0, 16).toLowerCase() + '，一位旅人' }),
+    fields(4, { creationForm: { ...emptyCreationForm, imagePromptOverride: '纸伞下的行人' } }),
   ]);
   const targets = await s.store.db.read(async (client) =>
     planShotImages(
       client,
       p,
       s.shots,
-      null,
       {
         requestId: randomUUID(),
         baseRevision: s.set.revision,
@@ -185,16 +192,22 @@ it('freezes distinct catalog negatives at the end of character and empty shot pr
     ),
   );
   const prompts = targets.map(({ parameters }) => parameters.prompt);
-  expect(prompts).toHaveLength(2);
-  const [characterPrompt, scenePrompt] = prompts;
-  expect(characterPrompt?.endsWith(`负向规避：${style.negativePrompt}`)).toBe(true);
-  expect(characterPrompt).not.toContain(style.sceneNegativePrompt);
-  expect(scenePrompt?.endsWith(`负向规避：${style.sceneNegativePrompt}`)).toBe(true);
-  expect(scenePrompt).not.toContain(style.negativePrompt);
-  for (const prompt of prompts) expect(prompt).not.toContain('<mio_material');
+  expect(prompts).toHaveLength(4);
+  expect(prompts[0]).not.toContain('分镜画面：');
+  expect(prompts[1]).toContain(
+    '分镜画面：山门走来一位旅人\n用中景，固定机位，平视拍摄，中心构图。\n光影：清晨\n情绪：警惕',
+  );
+  expect(prompts[1]).toContain(style.coreDna);
+  expect(prompts[2]).not.toContain('画面风格：');
+  expect(prompts[3]).not.toContain('固定机位');
+  for (const prompt of prompts) {
+    expect(prompt.endsWith('负向规避：' + style.negativePrompt)).toBe(true);
+    expect(prompt).not.toContain(style.sceneNegativePrompt);
+    expect(prompt).not.toContain('<mio_material');
+  }
 });
 
-it('skips image and video finals in a batch, freezes subject, preceding tail and ordered drafts, and exposes only the saved prompt', async () => {
+it('skips image and video finals in a batch, freezes subject and explicit references without frame slots, and exposes only the saved prompt', async () => {
   const owner = f.owner.userId;
   const p = await project(owner);
   const subject = await character(owner, p.id);
@@ -219,7 +232,12 @@ it('skips image and video finals in a batch, freezes subject, preceding tail and
     fields(2, {
       description: `@[${subject.id}] 走进房间`,
       subjectIds: [subject.id],
-      creationForm: { ...emptyCreationForm, references: [{ assetId: draft, mediaType: 'image' }] },
+      creationForm: {
+        ...emptyCreationForm,
+        firstFrameAssetId: replacement,
+        lastFrameAssetId: tail,
+        references: [{ assetId: draft, mediaType: 'image' }],
+      },
     }),
     fields(3),
   ]);
@@ -276,7 +294,7 @@ it('skips image and video finals in a batch, freezes subject, preceding tail and
   expect(response.status, await response.clone().text()).toBe(202);
   const admitted = (await response.json()) as { id: string };
   expect((await task(admitted.id)).input.targets).toMatchObject([
-    { shotId: second!.id, parameters: { imageAssetIds: [role, tail, draft] } },
+    { shotId: second!.id, parameters: { imageAssetIds: [role, draft] } },
   ]);
   const next = await f.dramaStore.subjectMedia.add(owner, subject.id, {
     requestId: randomUUID(),
@@ -311,10 +329,10 @@ it('skips image and video finals in a batch, freezes subject, preceding tail and
   );
   const providerBody = JSON.parse(String(f.imageTransport.mock.calls.at(-1)![1]?.body));
   expect(providerBody.prompt).toContain('PRIVATE_FROZEN_STYLE');
-  expect(providerBody.prompt).toContain('阿青 走进房间');
+  expect(providerBody.prompt).toContain('阿青（参考图1） 走进房间');
   expect(providerBody.prompt).not.toContain('负向规避：');
   expect(providerBody.image).toEqual(
-    Array(3).fill('data:image/png;base64,' + png.toString('base64')),
+    Array(2).fill('data:image/png;base64,' + png.toString('base64')),
   );
   const frozenJob = (
     await f.pool.query('SELECT command FROM mio_image_jobs WHERE owner_id=$1', [owner])
@@ -322,7 +340,6 @@ it('skips image and video finals in a batch, freezes subject, preceding tail and
   expect(frozenJob.input.operation).toBe('generate');
   expect(frozenJob.input.images.map((item: { assetId: string }) => item.assetId)).toEqual([
     role,
-    tail,
     draft,
   ]);
   expect(
@@ -487,18 +504,67 @@ function audioFixture(...args: Parameters<typeof createAudioJobService>) {
 it('sends the one-time image prompt, then the saved manual image prompt, then the dedicated prompt after clearing', async () => {
   const ownerSession = await f.register();
   const owner = ownerSession.userId;
-  const p = await project(owner);
+  const p = await project(owner, null, 'Quiet   Garden style');
+  const prop = (name: string) =>
+    f.dramaStore.subjects.create(owner, p.id, {
+      requestId: randomUUID(),
+      name,
+      kind: 'prop',
+      description: '',
+      attributes: {},
+      displayPrompt: name,
+      generationMode: 'single',
+      voiceRef: null,
+      materialId: null,
+    });
+  const person = await character(owner, p.id);
+  const lamp = await prop('宫灯'),
+    pin = await prop('发簪'),
+    fan = await prop('折扇'),
+    letter = await prop('信笺');
+  async function upload(color: string, subject?: { id: string; revision: number }) {
+    const bytes = await sharp({ create: { width: 3, height: 3, channels: 3, background: color } })
+      .png()
+      .toBuffer();
+    const assetId = await f.uploadOriginal(color + '.png', 'image/png', bytes, ownerSession);
+    if (subject) {
+      const added = await f.dramaStore.subjectMedia.add(owner, subject.id, {
+        requestId: randomUUID(),
+        baseRevision: subject.revision,
+        source: 'project_upload',
+        assetId,
+      });
+      await f.dramaStore.subjectMedia.primary(owner, subject.id, added.id, added.revision);
+    }
+    return { assetId, data: 'data:image/png;base64,' + bytes.toString('base64') };
+  }
+  const portrait = await upload('red', person);
+  const lantern = await upload('green', lamp);
+  const hairpin = await upload('blue', pin);
+  const paper = await upload('yellow', fan);
+  const draft = await upload('black');
+  const previous = await f.asset(owner);
   const s = await storyboard(owner, p.id, [
-    fields(1, {
-      imagePrompt: '专属静帧提示',
+    fields(1, { creationForm: { ...emptyCreationForm, lastFrameAssetId: previous } }),
+    fields(2, {
+      imagePrompt: '专属静帧提示 @[' + lamp.id + ']',
+      subjectIds: [person.id, pin.id, lamp.id],
+      lighting: '旧光影',
+      emotionalTone: '旧情绪',
       creationForm: {
         ...emptyCreationForm,
-        imagePromptOverride: '手写图像总词',
+        firstFrameAssetId: portrait.assetId,
+        lastFrameAssetId: hairpin.assetId,
+        references: [
+          { assetId: draft.assetId, mediaType: 'image', role: '色调' },
+          { assetId: lantern.assetId, mediaType: 'image', role: '光源' },
+        ],
+        imagePromptOverride: '手写图像总词，阿青摇扇',
         videoPromptOverride: '手写视频总词',
       },
     }),
   ]);
-  const shotId = s.shots[0]!.id;
+  const shotId = s.shots[1]!.id;
   const rawModel = 'doubao-seedream-4.5';
   const { service, actor } = await providers(owner, [rawModel]);
   await service.importRoutes([findFixtureRoute(rawModel, 'image.generate')]);
@@ -536,22 +602,38 @@ it('sends the one-time image prompt, then the saved manual image prompt, then th
       },
       { timeout: 7000 },
     );
-    return JSON.parse(String(f.imageTransport.mock.calls.at(-1)![1]?.body)).prompt as string;
+    const body = JSON.parse(String(f.imageTransport.mock.calls.at(-1)![1]?.body)) as {
+      prompt: string;
+      image: string[];
+    };
+    expect(body).not.toHaveProperty('seed');
+    expect(body).not.toHaveProperty('sequential_image_generation');
+    return body;
   }
-  const immediate = await submit('本次图像总词');
-  expect(immediate).toContain('本次图像总词');
-  expect(immediate).not.toContain('手写图像总词');
-  expect(immediate).not.toContain('专属静帧提示');
-  const stored = await submit();
-  expect(stored).toContain('手写图像总词');
-  expect(stored).not.toContain('手写视频总词');
+  const immediate = await submit(
+    '本次图像总词 @[' + fan.id + ']与@[' + lamp.id + ']，@[' + letter.id + ']在@[' + fan.id + ']旁',
+  );
+  expect(immediate.image).toEqual([paper.data, lantern.data, draft.data]);
+  expect(immediate.prompt).toContain(
+    '本次图像总词 折扇（参考图1）与宫灯（参考图2），信笺在折扇（参考图1）旁',
+  );
+  expect(immediate.prompt).toContain('参考图3用于色调。');
+  expect(immediate.prompt).not.toMatch(
+    /手写图像总词|专属静帧提示|阿青|参考图[12]用于|@\[|固定机位|旧光影|旧情绪/u,
+  );
+  const stored = await submit('   ');
+  expect(stored.image).toEqual([draft.data, lantern.data]);
+  expect(stored.prompt).toContain('手写图像总词，阿青摇扇');
+  expect(stored.prompt).toContain('画面风格：Quiet Garden style');
+  expect(stored.prompt).toContain('参考图1用于色调。\n参考图2用于光源。');
+  expect(stored.prompt).not.toMatch(/手写视频总词|宫灯|折扇|固定机位|旧光影|旧情绪/u);
   const current = await s.store.findShot(f.pool, owner, shotId);
   const cleared = await f.api(
     path,
     {
       requestId: randomUUID(),
       baseRevision: current.revision,
-      creationForm: { ...emptyCreationForm, imagePromptOverride: null },
+      creationForm: { ...current.creationForm, imagePromptOverride: null },
     },
     ownerSession.cookie,
     'PATCH',
@@ -561,8 +643,329 @@ it('sends the one-time image prompt, then the saved manual image prompt, then th
     creationForm: { imagePromptOverride: null, videoPromptOverride: '手写视频总词' },
   });
   const dedicated = await submit();
-  expect(dedicated).toContain('专属静帧提示');
-  expect(dedicated).not.toContain('手写图像总词');
+  expect(dedicated.image).toEqual([lantern.data, portrait.data, hairpin.data, draft.data]);
+  expect(dedicated.prompt).toContain(
+    '专属静帧提示 宫灯（参考图1）\n用中景，固定机位，平视拍摄，中心构图。\n光影：旧光影\n情绪：旧情绪',
+  );
+  expect(dedicated.prompt).toContain(
+    '参考图2用于已定稿角色阿青。\n参考图3用于已定稿道具发簪。\n参考图4用于色调。',
+  );
+  expect(dedicated.prompt).not.toMatch(/手写图像总词|画面 2|参考图1用于|@\[/u);
+  const edited = await f.api(
+    path,
+    {
+      requestId: randomUUID(),
+      baseRevision: (await s.store.findShot(f.pool, owner, shotId)).revision,
+      framing: '近景',
+      lighting: '@[' + pin.id + ']反光',
+      emotionalTone: '@[' + fan.id + ']落下，迟疑',
+    },
+    ownerSession.cookie,
+    'PATCH',
+  );
+  expect(edited.status, await edited.clone().text()).toBe(200);
+  const updated = await submit();
+  expect(updated.image).toEqual([
+    lantern.data,
+    hairpin.data,
+    paper.data,
+    portrait.data,
+    draft.data,
+  ]);
+  expect(updated.prompt).toContain(
+    '专属静帧提示 宫灯（参考图1）\n用近景，固定机位，平视拍摄，中心构图。\n光影：发簪（参考图2）反光\n情绪：折扇（参考图3）落下，迟疑',
+  );
+  expect(updated.prompt).toContain('参考图4用于已定稿角色阿青。\n参考图5用于色调。');
+  expect(updated.prompt).not.toMatch(/中景|旧光影|旧情绪|参考图[123]用于|@\[/u);
+  const legacy = await submit('quiet  garden STYLE，路人在门外');
+  expect(legacy.prompt).not.toContain('画面风格：');
+});
+
+it('preflights shot and episode scalars once, replays before lookup and settles batch reference limits per shot', async () => {
+  const { userId, cookie } = f.owner;
+  const p = await project(userId);
+  const assetIds = [await f.asset(), await f.asset()];
+  const s = await storyboard(userId, p.id, [
+    fields(1, {
+      creationForm: {
+        ...emptyCreationForm,
+        references: assetIds.map((assetId) => ({ assetId, mediaType: 'image' })),
+      },
+    }),
+    fields(2),
+  ]);
+  const [withRefs, plain] = s.shots;
+  const provider = vi.mocked(Providers.createProviderService).mock.results.at(-1)!
+    .value as ReturnType<typeof Providers.createProviderService>;
+  const snapshot = vi.spyOn(provider, 'snapshotImage');
+  onTestFinished(() => {
+    snapshot.mockRestore();
+  });
+  const single = (shot: ShotRow) => '/api/v1/drama-shots/' + shot.id + '/image-generations';
+  const episode = '/api/v1/drama-episodes/' + s.episode.id + '/image-generations';
+  const reject = async (
+    shot: ShotRow | null,
+    modelRef: string,
+    parameters: object,
+    status: number,
+  ) => {
+    const response = await f.api(
+      shot ? single(shot) : episode,
+      {
+        requestId: randomUUID(),
+        baseRevision: shot?.revision ?? s.set.revision,
+        modelRef,
+        parameters,
+      },
+      cookie,
+    );
+    expect(response.status, await response.clone().text()).toBe(status);
+    expect(await response.json()).toMatchObject({
+      error: { code: status === 400 ? 'IMAGE_INPUT_INVALID' : 'IMAGE_OPERATION_UNSUPPORTED' },
+    });
+  };
+  const foreign = await character(userId, (await project(userId)).id);
+  for (const promptOverride of [
+    '@[]',
+    '@[bad]',
+    '@[00000000-0000-1000-8000-000000000000]',
+    '@[' + foreign.id + ']',
+  ]) {
+    const response = await f.api(
+      single(plain!),
+      {
+        requestId: randomUUID(),
+        baseRevision: plain!.revision,
+        modelRef: 'unresolved',
+        promptOverride,
+      },
+      cookie,
+    );
+    const missing = promptOverride.includes(foreign.id);
+    expect(response.status).toBe(missing ? 404 : 400);
+    expect(await response.json()).toMatchObject({
+      error: { code: missing ? 'SUBJECT_NOT_FOUND' : 'SHOT_REFERENCE_INVALID' },
+    });
+  }
+  expect(snapshot).not.toHaveBeenCalled();
+  const ark = await f.imageModel(userId, 'doubao-seedream-4.5');
+  for (const scope of [plain!, null]) {
+    await reject(scope, ark, { n: 2 }, 409);
+    await reject(scope, ark, { n: 16 }, 400);
+    await reject(scope, ark, { size: '3K' }, 400);
+  }
+  const kling = await f.imageModel(userId, 'image-kling-v3');
+  await reject(withRefs!, kling, {}, 409);
+  await reject(plain!, kling, { async: false }, 400);
+  const gpt = await f.imageModel();
+  for (const parameters of [
+    { n: 0 },
+    { n: 1.5 },
+    { n: 11 },
+    { aspect_ratio: '4:3' },
+    { background: 'transparent', output_format: 'jpeg' },
+    { output_compression: 50 },
+    { user: 'x'.repeat(257) },
+  ])
+    await reject(plain!, gpt, parameters, 400);
+  expect(
+    (await f.pool.query('SELECT id FROM mio_drama_tasks WHERE project_id=$1', [p.id])).rows,
+  ).toEqual([]);
+
+  const runner = new ShotMediaRunner(s.media, () => f.images);
+  async function submit(endpoint: string, input: object) {
+    snapshot.mockClear();
+    const accepted = await f.api(endpoint, input, cookie);
+    expect(accepted.status, await accepted.clone().text()).toBe(202);
+    const job = await accepted.json();
+    expect(await (await f.api(endpoint, input, cookie)).json()).toEqual(job);
+    expect(snapshot).toHaveBeenCalledExactlyOnceWith({ userId }, gpt);
+    return job.id as string;
+  }
+  const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'red' } })
+    .png()
+    .toBuffer();
+  const job = await submit(single(plain!), {
+    requestId: randomUUID(),
+    baseRevision: plain!.revision,
+    modelRef: gpt,
+    parameters: { n: 2 },
+  });
+  f.imageTransport.mockResolvedValueOnce(
+    Response.json({
+      data: [png, png].map((bytes) => ({ b64_json: bytes.toString('base64') })),
+    }),
+  );
+  await vi.waitFor(
+    async () => {
+      await round.call(runner);
+      expect((await task(job)).state).toBe('succeeded');
+    },
+    { timeout: 7000 },
+  );
+  expect(JSON.parse(String(f.imageTransport.mock.calls.at(-1)![1]?.body))).toMatchObject({ n: 2 });
+
+  const route = findFixtureRoute('gpt-image-2', 'image.generate');
+  await provider.importRoutes([
+    {
+      ...route,
+      paramSpec: {
+        ...route.paramSpec,
+        allowExplicitN: false,
+        maxReferenceImages: 1,
+        allowedSizes: ['1K', '2K'],
+        allowedAspectRatios: ['1:1', '16:9'],
+        resolutionSizeMap: { '1K': { '1:1': '1024x1024' }, '2K': { '16:9': '2048x1152' } },
+      },
+      requestDefaults: { ...route.requestDefaults, defaultSize: '1K' },
+    },
+  ]);
+  await reject(withRefs!, gpt, {}, 409);
+  await reject(withRefs!, gpt, { n: 2 }, 400);
+  const baseRevision = (await s.store.current(f.pool, s.episode.id))!.revision;
+  const invalid = await f.api(
+    episode,
+    {
+      requestId: randomUUID(),
+      baseRevision,
+      modelRef: gpt,
+      parameters: { size: '1K', aspect_ratio: '16:9' },
+    },
+    cookie,
+  );
+  expect(invalid.status).toBe(400);
+  expect(await invalid.json()).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
+  const batch = await submit(episode, {
+    requestId: randomUUID(),
+    baseRevision,
+    modelRef: gpt,
+    parameters: { n: 1, size: '1K' },
+  });
+  f.imageTransport.mockResolvedValueOnce(
+    Response.json({ data: [{ b64_json: png.toString('base64') }] }),
+  );
+  await vi.waitFor(
+    async () => {
+      await round.call(runner);
+      expect((await task(batch)).output).toMatchObject([
+        { shotId: withRefs!.id, status: 'failed', errorCode: 'IMAGE_OPERATION_UNSUPPORTED' },
+        { shotId: plain!.id, status: 'succeeded' },
+      ]);
+    },
+    { timeout: 7000 },
+  );
+  expect(JSON.parse(String(f.imageTransport.mock.calls.at(-1)![1]?.body))).toMatchObject({
+    size: '1024x1024',
+  });
+  const next = await s.store.findShot(f.pool, userId, plain!.id);
+  const byRatio = await submit(single(next), {
+    requestId: randomUUID(),
+    baseRevision: next.revision,
+    modelRef: gpt,
+    parameters: { aspect_ratio: '1:1' },
+  });
+  f.imageTransport.mockResolvedValueOnce(
+    Response.json({ data: [{ b64_json: png.toString('base64') }] }),
+  );
+  await vi.waitFor(
+    async () => {
+      await round.call(runner);
+      expect((await task(byRatio)).state).toBe('succeeded');
+    },
+    { timeout: 7000 },
+  );
+  const body = JSON.parse(String(f.imageTransport.mock.calls.at(-1)![1]?.body));
+  expect(body.size).toBe('1024x1024');
+  expect(body).not.toHaveProperty('n');
+});
+
+it('keeps Omni slots aligned with the actual ordered images without changing the frozen shot prompt', async () => {
+  const { userId, cookie } = f.owner;
+  const p = await project(userId);
+  const person = await character(userId, p.id);
+  const images = await Promise.all(
+    ['red', 'blue', 'green', 'yellow'].map(async (color) => {
+      const bytes = await sharp({ create: { width: 3, height: 3, channels: 3, background: color } })
+        .png()
+        .toBuffer();
+      const assetId = await f.uploadOriginal(color + '.png', 'image/png', bytes);
+      return { assetId, image: bytes.toString('base64') };
+    }),
+  );
+  const primary = await f.dramaStore.subjectMedia.add(userId, person.id, {
+    requestId: randomUUID(),
+    baseRevision: person.revision,
+    assetId: images[0]!.assetId,
+    source: 'project_upload',
+  });
+  await f.dramaStore.subjectMedia.primary(userId, person.id, primary.id, primary.revision);
+  const s = await storyboard(userId, p.id, [
+    fields(1, {
+      imagePrompt: '@[' + person.id + ']站在门边',
+      subjectIds: [person.id],
+      creationForm: {
+        ...emptyCreationForm,
+        references: images.slice(1).map(({ assetId }) => ({ assetId, mediaType: 'image' })),
+      },
+    }),
+  ]);
+  const shot = s.shots[0]!;
+  const route = findFixtureRoute('image-kling-v3-omni', 'image.generate');
+  const modelRef = await f.imageModel(userId, route.rawModelId);
+  const provider = vi.mocked(Providers.createProviderService).mock.results.at(-1)!
+    .value as ReturnType<typeof Providers.createProviderService>;
+  const request = { requestId: randomUUID(), baseRevision: shot.revision, modelRef };
+  const send = () =>
+    f.api('/api/v1/drama-shots/' + shot.id + '/image-generations', request, cookie);
+  const limited = await send();
+  expect(limited.status).toBe(409);
+  expect(await limited.json()).toMatchObject({ error: { code: 'IMAGE_OPERATION_UNSUPPORTED' } });
+  await provider.importRoutes([
+    { ...route, paramSpec: { ...route.paramSpec, maxReferenceImages: 10 } },
+  ]);
+  const admitted = await send();
+  expect(admitted.status, await admitted.clone().text()).toBe(202);
+  const { id } = await admitted.json();
+  const before = f.imageTransport.mock.calls.length;
+  f.imageTransport
+    .mockResolvedValueOnce(Response.json({ code: 0, data: { task_id: 'omni_shot' } }))
+    .mockResolvedValueOnce(
+      Response.json({
+        code: 0,
+        data: {
+          task_id: 'omni_shot',
+          task_status: 'success',
+          task_result: { images: [{ url: 'https://cdn.kling.example/omni.png' }] },
+        },
+      }),
+    );
+  const runner = new ShotMediaRunner(s.media, () => f.images);
+  await vi.waitFor(
+    async () => {
+      await round.call(runner);
+      expect((await task(id)).state).toBe('succeeded');
+    },
+    { timeout: 7000 },
+  );
+  const [url, options] = f.imageTransport.mock.calls[before]!;
+  expect(new URL(String(url)).pathname).toBe(route.submitPath);
+  const body = JSON.parse(String(options?.body));
+  expect(body.image_list).toEqual(images.map(({ image }) => ({ image })));
+  expect(body.prompt).toContain('阿青（<<<image_1>>>）站在门边');
+  expect(body.prompt.match(/<<<image_\d+>>>/gu)).toEqual([
+    '<<<image_1>>>',
+    '<<<image_2>>>',
+    '<<<image_3>>>',
+    '<<<image_4>>>',
+  ]);
+  expect((await task(id)).input.targets).toMatchObject([
+    {
+      parameters: {
+        prompt: expect.stringContaining('阿青（参考图1）站在门边'),
+        imageAssetIds: images.map(({ assetId }) => assetId),
+      },
+    },
+  ]);
 });
 
 it('outpaints and repaints the selected shot candidate through the respective platform scenes', async () => {
@@ -1316,7 +1719,7 @@ it('submits one custom OpenAI model with references from workbench, canvas, subj
   const board = await storyboard(owner, p.id, [
     fields(1, {
       imagePrompt: '镜头',
-      creationForm: { ...emptyCreationForm, firstFrameAssetId: assetId },
+      creationForm: { ...emptyCreationForm, references: [{ assetId, mediaType: 'image' }] },
     }),
   ]);
   const shot = board.shots[0]!;

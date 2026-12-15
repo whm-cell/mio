@@ -19,7 +19,7 @@ import type {
   ShotVideoTarget,
 } from './shot-video-contracts.ts';
 import type { ShotRow } from './storyboard-contracts.ts';
-import { shotHistoryContext } from './storyboard-references.ts';
+import { replaceSubjectMentions, shotHistoryContext } from './storyboard-references.ts';
 
 type Route = Awaited<ReturnType<DramaVideos['admissionForBusiness']>>;
 type AudioLimits = NonNullable<Route['referenceAudioLimits']>;
@@ -265,7 +265,7 @@ function requestForShot(
     (frameMode ? (shot.creationForm.videoFramePrompt ?? shot.videoPrompt) : shot.videoPrompt);
   const named = new Set(inputs.subjects?.map(({ name }) => name));
   const mentions = (text: string) =>
-    text.replace(/@\[([^\]]+)\]/g, (original, id: string) => {
+    replaceSubjectMentions(text, (id, original) => {
       const subject = subjects.get(id.toLowerCase());
       if (subject === undefined) return original;
       return named.has(subject.name) ? `[@${subject.name}]` : subject.name;

@@ -125,6 +125,9 @@ export function createRoutedKlingImageProtocol(
           if (encodedRefs.length > 0) {
             if (refFormat === 'image_list') {
               body.image_list = encodedRefs.map((image) => ({ image }));
+              body.prompt = input.prompt.replace(/参考图([1-9]\d*)/gu, (match, index: string) =>
+                Number(index) <= encodedRefs.length ? `<<<image_${index}>>>` : match,
+              );
             } else {
               body.image = encodedRefs[0];
             }

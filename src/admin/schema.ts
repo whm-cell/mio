@@ -120,6 +120,9 @@ const GPT_IMAGE_2_RESOLUTION_MAP = {
 
 const COMMON_IMAGE_RATIOS = ['1:1', '4:3', '3:4', '16:9', '9:16', '3:2', '2:3', '21:9'] as const;
 
+const klingOmniReferenceLimit = 10;
+const klingOmniDescription = `适用于 Kling Omni 专属端点，支持 1K/2K 分辨率和最多 ${klingOmniReferenceLimit} 张有序参考图（image_list）`;
+
 const imageRouteTemplatesSeedEntries = [
   {
     template_key: 'seedream-5',
@@ -238,7 +241,7 @@ const imageRouteTemplatesSeedEntries = [
   {
     template_key: 'kling-omni',
     label: '可灵 Kling Omni 异步模板',
-    description: '适用于 Kling Omni 专属端点，支持 1K/2K 分辨率与单参考图 image_list 协议',
+    description: klingOmniDescription,
     operation: 'image.generate',
     vendor: 'kling',
     driver: 'kling-images',
@@ -262,7 +265,7 @@ const imageRouteTemplatesSeedEntries = [
         allowExplicitN: true,
         allowedSizes: ['1K', '2K'],
         allowCustomDimensions: false,
-        maxReferenceImages: 1,
+        maxReferenceImages: klingOmniReferenceLimit,
         allowGenerateReferences: true,
         allowMaskPng: false,
         allowOutpaintGeometry: false,
@@ -1401,6 +1404,17 @@ BEGIN
       AND operation='image.generate'
       AND updated_by='system-seed'
       AND route_template->'requestDefaults' ?| ARRAY['sequentialImageGeneration','stream','responseFormat'];
+  END IF;
+  INSERT INTO mio_admin_seed_history (seed_key) VALUES ('kling_omni_multi_reference_v1')
+    ON CONFLICT DO NOTHING;
+  IF FOUND THEN
+    UPDATE mio_admin_route_templates
+    SET route_template=jsonb_set(route_template,'{paramSpec,maxReferenceImages}','${klingOmniReferenceLimit}'::jsonb,false),
+      description='${klingOmniDescription}',
+      updated_at=now()
+    WHERE template_key='kling-omni' AND operation='image.generate' AND updated_by='system-seed'
+      AND route_template#>>'{requestDefaults,referenceFormat}'='image_list'
+      AND route_template#>>'{paramSpec,maxReferenceImages}'='1';
   END IF;
   IF NOT EXISTS (SELECT 1 FROM mio_admin_seed_history WHERE seed_key = 'catalog_backfill_v1') THEN
     IF to_regclass('mio_provider_catalog_models') IS NOT NULL THEN

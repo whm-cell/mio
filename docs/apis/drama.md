@@ -553,6 +553,13 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 图片 action 为 subject_image/subject_edit，使用既有图片应用服务。私有生图提示按美术风格、主体事实、一致性约束、图生图保留句、版式及负向规避的顺序，用中文句号拼接。有风格库条目时，采用 coreDna 和该主体类型的风格说明，以每段前 16 字匹配去重。角色三视图为横向四栏，左侧主视图及右侧正、侧、背全身辅视图均为白底。场景多角度为四栏无人空镜，道具为白底孤立物。用户可编辑提示及生成历史仍使用独立的 displayPrompt，图片编辑历史固定为 null。普通 `/compute/images` 不接受内部可信历史元数据。主体和镜头生图沿用[图片准入规则](compute.md#post-apiv1computeimages)，根据模型能力选择参考图操作，并在路由要求异步且调用方省略 `async` 时补齐。即使供应商通过编辑端点接收参考图，结果仍登记为生成候选，历史保留用户展示词。
 
+**主体和分镜生图受理规则**
+
+- 先按 `requestId` 检查重放。同一请求直接返回原受理结果。新请求完成目标选择后，只有非空目标集才读取一次当前模型快照。执行时仍按图片服务的实际准入和资产检查结算。
+- 单主体、单镜按实际参考图数检查生成或编辑能力及张数上限。批量主体和整集按零张参考图预检公共参数，某个目标的图片超限在该项结算，不阻断其他目标。
+- 预检与执行共用路由的异步、尺寸、比例、质量、背景、审核、输出格式、压缩和用户参数规则。省略尺寸时可按比例补入路由的默认分辨率档位，OpenAI 分辨率矩阵支持 `1:1` 时可补齐省略的比例。显式 `n` 必须是 1 到 `maxN` 的整数，`allowExplicitN=false` 时仅允许显式传 1 并在出站时省略。非法参数返回 400 `IMAGE_INPUT_INVALID`，参考图能力不足或超限返回 409 `IMAGE_OPERATION_UNSUPPORTED`。模型或供应商不可用时透出原错误码。
+- 在这四个入口，方舟图片模型的 `n > 1` 通过数量校验后仍返回 409 `IMAGE_OPERATION_UNSUPPORTED`。独立抽取候选时每次传新的 `requestId` 和当前修订号，设 `n=1` 或省略数量。OpenAI 图片模型按路由能力支持多张。通用 `/api/v1/compute/images` 保留方舟关联组图行为。
+
 图片受理冻结主体版本、参考图、参数和每主体内部请求 ID，DRAMA_TASK 保存逐主体进度。出站标记先持久化，重启继续观察已受理的图片请求。缺少原受理回执时标为 unknown。对已知 jobId 使用现有 compute 恢复后，原任务按输出索引挂接新完成的图片；这同样适用于原生异步查询曾失败的子项。恢复只观察原生任务，无自动恢复或第二次生成。批量结算保留其他已成功的候选。版本过期或主体删除时保持 conflicted，已删除主体的迟到历史标记 sourceDeleted。项目复制只复制主体当前定稿候选和参考图，主体单独复制复制现有候选/参考集合，均不新增历史。
 
 ## GET /api/v1/drama-projects/{id}/subjects
@@ -743,7 +750,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 成功：202 Task，action=subject_image；output 为 null 或逐主体 `{subjectId,jobId,status,candidateIds,errorCode}[]`。
 
-错误：503 IMAGE_UNAVAILABLE；409 REVISION_CONFLICT/REQUEST_CONFLICT；路由/大小/参数失败在逐项任务中保留底座错误码；其余见共同约定。
+错误：400 IMAGE_INPUT_INVALID、409 IMAGE_OPERATION_UNSUPPORTED/REVISION_CONFLICT/REQUEST_CONFLICT、503 IMAGE_UNAVAILABLE。受理前执行主体和分镜生图的公共预检。执行失败在子项保留底座错误码，其余见共同约定。
 
 副作用：编译六层私有提示词并提交原模型，输出追加候选和 U1 同源历史，不自动定稿。风格层使用目录风格或非空项目自定义风格；只有项目自定义风格为空白时才回退主体私有风格。生成 displayPrompt 保留受理快照；过期不覆盖主体。参数、参考图、模型和私有词不从 Task 返回。
 
@@ -755,7 +762,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 成功：202 Task，按冻结的 kind/name/id 顺序逐项受理/结算；空选择成功且零出站。
 
-错误：404 SUBJECT_NOT_FOUND；其余同单主体生成。
+错误：404 SUBJECT_NOT_FOUND。非空批次的模型参数和组图限制同单主体生成，目标自身的参考图能力在执行时逐项检查。
 
 副作用：onlyWithoutPrimary 在受理时过滤有定稿主体；单项失败/冲突/未知不抹掉其他成功项，不重发未知生成，不自动定稿。
 
@@ -945,6 +952,8 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 副作用：受理冻结分集、当前 set、主体、风格核心 DNA、所选模型及 `drama.storyboard_generate@v1`。生成温度为 0.3，按预算分块，严格校验封闭字段和主体引用。每镜必须且只能包含 `description`、`lighting`、`ambientSound`、`imagePrompt`、`videoPrompt`、`shotGoal`、`emotionalTone`、`bgmMood`、`framing`、`cameraMotion`、`angle`、`composition`、`durationSeconds`、`dialogues`、`soundEffects`。旧镜号仅供参考，模型不得输出 `shotNumber`、`id`、`subjectIds` 或 `subjectRefs`。
 
+基于分集正文的分镜生成和选镜返工要求 `imagePrompt` 聚焦中文画面定格事实，包括动作、主体引用、空间布局、人物外观表情及前中后景的物件位置。景别、运镜、机位角度、构图、光影和情绪各写入导演卡对应字段，项目核心画风由生图时统一注入。
+
 每项文本上限为 256 KiB（UTF-8），主体代号还原为 ID 后同样受限。去掉主体引用后，画面描述与光影各须含至少一个 Unicode 文字或数字，图像词和视频词再去掉空白后各须至少 15 个字符。画面、光源与运镜的细节由导演提示引导。`shotGoal` 去掉首尾空白后须非空。`ambientSound` 为单个中文字符串，多种声音用逗号或顿号串联。无环境声或配乐时对应字段填 `""`，无对白或动作声时对应数组填 `[]`。`soundEffects` 为有序字符串数组。每条对白仅 `subjectRef` 允许 `null`，无明确要求时省略 `emotion` 和 `speed`。
 
 每个生成分块跨镜收集最多 20 条诊断，按 `path`、`code`、`message` 指出具体错误。原输出与诊断均封装为素材，温度 0.1 至多修复一次。修复后结构仍不合法时任务以 `MODEL_OUTPUT_INVALID` 失败，两轮观测各保留至多 10 条脱敏摘要。返工只提交需要修改的字段，优先校验已确认的范围，允许在该范围内显式清空，仍须满足主体保留与镜头参数要求。
@@ -1044,13 +1053,19 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 输入：`{requestId,baseRevision,modelRef,parameters?,promptOverride?}`，受理时严格校验镜头 revision，图片参数沿现有路由校验。
 
-成功：202 Task，成功写入镜头图像候选。
+成功：202 Task。生成成功后追加镜头图像候选。
 
-错误：404 SHOT_NOT_FOUND、409 REVISION_CONFLICT、503 IMAGE_UNAVAILABLE。
+错误：400 SHOT_REFERENCE_INVALID/IMAGE_INPUT_INVALID、404 SHOT_NOT_FOUND/SUBJECT_NOT_FOUND、409 REVISION_CONFLICT/IMAGE_OPERATION_UNSUPPORTED、503 IMAGE_UNAVAILABLE。模型参数和组图限制见主体和分镜生图受理规则。
 
-副作用：冻结定稿主体图、当前草稿图槽及上镜尾帧。入模提示词以中文自然句拼接画面、拍摄参数和引用，主风格使用冻结的核心 DNA 或自定义项目风格。目录风格按镜头是否绑定角色选择角色或空镜的负向词，非空时在末尾以「负向规避：」写入。历史只接收用户显示词。对已知 jobId 使用现有 compute 恢复后，原任务可挂接异步查询失败子项的新输出。生图和图片编辑受理后只追加候选，修改草稿、切换定稿或并发新增候选均不阻止追加。仅项目归档、镜头删除或原分镜集不再是当前版本时发生版本冲突（`conflicted / REVISION_CONFLICT`）。新增候选推进镜头和分镜的 revision，保留当前草稿及定稿。已删除镜头的迟到历史标记 sourceDeleted。恢复期间仅观察原生任务。
+**画面正文和引用**
 
-非空的本次 `promptOverride` 优先于已保存 `creationForm.imagePromptOverride`。手工总词用作正文，项目风格和实际参考图编号继续提供。无手工总词时以镜头的图像专词与导演卡合成，仍能仅按镜头描述生成。
+- 本次 `promptOverride` 去除首尾空白后优先，其次使用已保存的非空 `creationForm.imagePromptOverride`。手工总词完整决定正文，不追加导演卡。只按正文实际提及的本项目主体取定稿图，可提及本镜未绑定的主体。纯文本总词仅保留显式图片。
+- 无手工总词时，优先取非空 `imagePrompt`，否则取非空 `description`。随后统一拼接受理时的景别、运镜、角度、构图及非空的光影和情绪。先按主正文、光影、情绪的提及顺序取定稿图，再按 `subjectIds` 补齐。
+- 分镜写入、图片和视频共用 `@[主体 ID]` 的识别规则，括号内不跨行、不含方括号。生图时，非小写 UUIDv4 返回 400 `SHOT_REFERENCE_INVALID`，主体不属于本项目返回 404 `SUBJECT_NOT_FOUND`。
+- 主体图之后依次取 `creationForm.references` 中 `mediaType=image` 的图片。按 `assetId` 保留首次出现的位置，超限不截断。上一镜尾帧和本镜草稿首尾帧都不会自动带入。正文有定稿图的提及展开为“主体名（参考图1）”等，无图时只写主体名。仅对未在正文标注的剩余图片追加用途说明，例如“参考图2用于色调。”
+- 画风使用目录 `coreDna` 或项目自定义风格。合并空白、忽略大小写后，正文包含画风开头 16 个字符时跳过追加。分镜统一使用目录的 `negativePrompt`，有内容时在末尾写入负向规避。无人场景的 `sceneNegativePrompt` 仅用于主体库场景设定图。
+
+副作用：受理时冻结实际提示词和参考图。历史只接收用户显示词。对已知 jobId 使用现有 compute 恢复后，原任务可挂接异步查询失败子项的新输出。生图和图片编辑受理后只追加候选，修改草稿、切换定稿或并发新增候选均不阻止追加。仅项目归档、镜头删除或原分镜集不再是当前版本时发生版本冲突（`conflicted / REVISION_CONFLICT`）。新增候选推进镜头和分镜的 revision，保留当前草稿及定稿。已删除镜头的迟到历史标记 sourceDeleted。恢复期间仅观察原生任务。
 
 ## POST /api/v1/drama-episodes/{episodeId}/image-generations
 
@@ -1060,9 +1075,9 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 成功：202 Task，结果按镜头出具。
 
-错误：404 EPISODE_NOT_FOUND、409 REVISION_CONFLICT、503 IMAGE_UNAVAILABLE。
+错误：400 SHOT_REFERENCE_INVALID/IMAGE_INPUT_INVALID、404 EPISODE_NOT_FOUND/SUBJECT_NOT_FOUND、409 REVISION_CONFLICT/IMAGE_OPERATION_UNSUPPORTED、503 IMAGE_UNAVAILABLE。非空整集请求执行公共参数和组图预检。
 
-副作用：按当前镜头顺序批量冻结。`onlyWithoutFinalImage: true` 只选择图片和视频均未定稿的镜头。使用单镜相同的生产者、历史和恢复规则。恢复一个子项时，其他已结算镜头的候选和结果保持原样。
+副作用：按当前镜头顺序批量冻结。`onlyWithoutFinalImage: true` 只选择图片和视频均未定稿的镜头。正文、引用、生产者、历史和恢复规则同单镜。参考图超限仅影响对应镜头，其他镜头继续执行。恢复一个子项时，其他已结算镜头的候选和结果保持原样。
 
 ## POST /api/v1/drama-shots/{shotId}/audio-generations
 

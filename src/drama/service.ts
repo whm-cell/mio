@@ -5,7 +5,7 @@ import type { CopyInput } from './contracts.ts';
 import type { DramaStore } from './store.ts';
 import type { PromptRuntime } from '../prompts/runner.ts';
 import type { ProviderPrincipal } from '../providers/contracts.ts';
-import type { SceneRouteProvider } from '../providers/service.ts';
+import type { ProviderService, SceneRouteProvider } from '../providers/service.ts';
 import type { DramaProviders } from './tasks.ts';
 import type {
   AdoptionInput,
@@ -61,7 +61,8 @@ import type {
 /** Tracks admitted local work so plugin retirement never closes its pool under a request. */
 export interface DramaPorts {
   readonly runtime?: PromptRuntime;
-  readonly providers?: DramaProviders & Partial<SceneRouteProvider>;
+  readonly providers?: DramaProviders &
+    Partial<SceneRouteProvider & Pick<ProviderService, 'snapshotImage'>>;
   readonly conversations?: () => DramaConversations | undefined;
   readonly images?: () => DramaImages | undefined;
   readonly subjectImageConcurrency?: () => number;
@@ -307,8 +308,9 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
     ) {
       if (ports.images?.() === undefined)
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
+      const snapshotImage = ports.providers?.snapshotImage;
       return runAndWake('dispatch', (current) =>
-        current.subjectImages.create(actor.userId, id, input),
+        current.subjectImages.create(actor.userId, id, input, snapshotImage && { snapshotImage }),
       );
     },
     editCandidate(actor: ProviderPrincipal, id: string, input: CandidateEditInput) {
@@ -345,8 +347,9 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
     createShotImages(ownerId: string, scope: ShotMediaScope, input: ShotImageGenerationInput) {
       if (ports.images?.() === undefined)
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
+      const snapshotImage = ports.providers?.snapshotImage;
       return runAndWake('dispatch', (current) =>
-        current.shotMedia.createImages(ownerId, scope, input),
+        current.shotMedia.createImages(ownerId, scope, input, snapshotImage && { snapshotImage }),
       );
     },
     createShotAudios(ownerId: string, scope: ShotMediaScope, input: ShotAudioGenerationInput) {

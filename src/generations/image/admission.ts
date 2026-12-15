@@ -15,7 +15,9 @@ import {
   imageReferencesWithinBudget,
   resolveImageWireSize,
   validImageGeometry,
+  usesSequentialGroupSeries,
   validateImageInputByRoute,
+  validateImageScalarParameters,
   validateImageRouteConfig,
 } from './contracts.ts';
 import type {
@@ -233,7 +235,7 @@ function references(parameters: ImageRequestParameters, workbench = false) {
 
 function capability(
   snapshot: Pick<ImageAdmissionSnapshot, 'route' | 'profile' | 'capabilityMetadata'>,
-  parameters: ImageRequestParameters,
+  parameters: Pick<ImageRequestParameters, 'async' | 'maskAssetId'>,
   requestedOperation: ImageOperation | undefined,
   imageCount: number,
   defaultImageWatermark: boolean,
@@ -280,34 +282,29 @@ function capability(
   return { route: frozen, operation };
 }
 
-function compileImageInput(
-  modelId: string,
-  { route, operation }: ReturnType<typeof capability>,
-  parameters: ImageRequestParameters,
-  images: ImageAssetRef[],
-  mask: ImageAssetRef | undefined,
-  omitSingleN: boolean,
-): ImageInput | undefined {
-  const { imageAssetId, imageAssetIds, maskAssetId, geometry, ...rest } = parameters;
-  void imageAssetIds;
-  void maskAssetId;
-  const input: ImageInput = {
-    ...rest,
-    model: modelId,
-    ...(operation === 'edit' || operation === 'outpaint'
-      ? {
-          operation,
-          ...(imageAssetId !== undefined && images.length === 1
-            ? { image: images[0]! }
-            : { images }),
-          ...(mask ? { mask } : {}),
-          ...(operation === 'outpaint' ? { geometry } : {}),
-        }
-      : images.length
-        ? { operation, images }
-        : {}),
-  };
-  if (omitSingleN) delete input.n;
+function withRouteDefaults<T extends Pick<ImageRequestParameters, 'async' | 'n'>>(
+  intent: T,
+  route: ImageRouteConfig,
+): T {
+  const parameters = { ...intent };
+  if (route.paramSpec.allowExplicitN === false && parameters.n !== undefined) {
+    if (parameters.n !== 1) inputError();
+    delete parameters.n;
+  }
+  if (route.requiresAsync && parameters.async === undefined) parameters.async = true;
+  return parameters;
+}
+
+// References may require edit on the wire even though the business action is generation.
+function businessImageOperation(referenceCount: number): ImageOperation | undefined {
+  return referenceCount > 0 ? undefined : 'generate';
+}
+
+function normalizeImageSize(
+  input: Pick<ImageInput, 'size' | 'aspect_ratio'>,
+  route: ImageRouteConfig,
+  operation: ImageOperation,
+): boolean {
   const resolutionMap = route.paramSpec.resolutionSizeMap ?? null;
   const defaultSize = route.requestDefaults.defaultSize;
   if (
@@ -334,7 +331,66 @@ function compileImageInput(
     input.aspect_ratio !== undefined &&
     resolveImageWireSize(route, input).sendAspectRatio
   )
-    return undefined;
+    return false;
+  return true;
+}
+
+export function preflightBusinessImageRoute(
+  snapshot: ImageAdmissionSnapshot,
+  parameters: Omit<ImageRequestParameters, 'prompt'>,
+  referenceCount: number,
+  options?: { readonly allowGroupSeries?: boolean },
+): void {
+  const normalized = withRouteDefaults(parameters, snapshot.route);
+  const { route, operation } = capability(
+    snapshot,
+    normalized,
+    businessImageOperation(referenceCount),
+    referenceCount,
+    snapshot.defaultImageWatermark,
+    snapshot.providerKind,
+  );
+  if (
+    !normalizeImageSize(normalized, route, operation) ||
+    !validateImageScalarParameters({ ...normalized, operation }, route)
+  )
+    inputError();
+  if (
+    options?.allowGroupSeries === false &&
+    usesSequentialGroupSeries(route) &&
+    (parameters.n ?? 1) > 1
+  )
+    throw new GenerationError(HTTP_STATUS.CONFLICT, 'IMAGE_OPERATION_UNSUPPORTED');
+}
+
+function compileImageInput(
+  modelId: string,
+  { route, operation }: ReturnType<typeof capability>,
+  parameters: ImageRequestParameters,
+  images: ImageAssetRef[],
+  mask: ImageAssetRef | undefined,
+): ImageInput | undefined {
+  const { imageAssetId, imageAssetIds, maskAssetId, geometry, ...rest } = parameters;
+  void imageAssetIds;
+  void maskAssetId;
+  const input: ImageInput = {
+    ...rest,
+    model: modelId,
+    ...(operation === 'edit' || operation === 'outpaint'
+      ? {
+          operation,
+          ...(imageAssetId !== undefined && images.length === 1
+            ? { image: images[0]! }
+            : { images }),
+          ...(mask ? { mask } : {}),
+          ...(operation === 'outpaint' ? { geometry } : {}),
+        }
+      : images.length
+        ? { operation, images }
+        : {}),
+  };
+  if (!normalizeImageSize(input, route, operation)) return undefined;
+  const defaultSize = route.requestDefaults.defaultSize;
   if (!validateImageInputByRoute(input, route)) return undefined;
   if (
     route.driver === 'volcengine-ark-images' &&
@@ -524,8 +580,6 @@ export function createGenerationAdmission(
       const businessGeneration =
         history !== undefined && model !== undefined && intent.operation === 'generate';
       const useRouteDefaults = workbench || businessGeneration;
-      const omitSingleN = useRouteDefaults && paramSpec?.allowExplicitN === false;
-      if (omitSingleN && intent.n !== undefined && intent.n !== 1) inputError();
       const parameters =
         usesToolDefaults && paramSpec
           ? toolParameters(intent, {
@@ -533,14 +587,13 @@ export function createGenerationAdmission(
               supportsEdit: paramSpec.supportedOperations.includes('edit'),
               allowGenerateReferences: paramSpec.allowGenerateReferences,
             })
-          : useRouteDefaults && paramSpec?.requiresAsync && intent.async === undefined
-            ? { ...intent, async: true }
+          : useRouteDefaults && model
+            ? withRouteDefaults(intent, model.route)
             : intent;
       const { operation: requested, ids } = httpReferences ?? references(parameters);
-      const requestedOperation =
-        businessGeneration && ids.length > 0
-          ? undefined
-          : (requested ?? (!smartUpscale && (tool || history) ? 'edit' : undefined));
+      const requestedOperation = businessGeneration
+        ? businessImageOperation(ids.length)
+        : (requested ?? (!smartUpscale && (tool || history) ? 'edit' : undefined));
       const routeCandidates = (scene?.candidates ?? [model!]).flatMap((candidate) => {
         const route = candidate.route;
         const options = smartUpscale
@@ -611,7 +664,7 @@ export function createGenerationAdmission(
         const { modelId, modelKey, vendor, profile, adaptationVersion, capabilityMetadata } =
           candidate;
         const { route } = resolved;
-        const input = compileImageInput(modelId, resolved, options, images, mask, omitSingleN);
+        const input = compileImageInput(modelId, resolved, options, images, mask);
         if (!input) {
           if (scene) continue;
           inputError();

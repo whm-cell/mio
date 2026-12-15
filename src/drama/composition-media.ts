@@ -100,7 +100,7 @@ export class CompositionMediaStore {
 
   async waveform(ownerId: string, projectId: string, input: MediaWaveformInput, media: DramaMedia) {
     const { db } = this.compositions;
-    const { nativeRequestId, active } = await db.write(ownerId, async (client) => {
+    const { nativeRequestId, active, key } = await db.write(ownerId, async (client) => {
       const project = await db.project(client, ownerId, projectId);
       const saved = await db.replay(
         client,
@@ -117,11 +117,13 @@ export class CompositionMediaStore {
       const [asset] = await loadDramaProjectMedia(client, ownerId, projectId, [input.assetId]);
       if (!/^(audio|video)\//i.test(asset!.contentType))
         throw new DramaError(HTTP_STATUS.BAD_REQUEST, 'MEDIA_INPUT_INVALID');
-      return { ...saved, active: project.status === 'active' };
+      return { ...saved, active: project.status === 'active', key: asset!.key };
     });
     const actor = { userId: ownerId };
     const previous = await media.findForBusiness(actor, nativeRequestId);
     if (previous !== null) return waveformView(input.assetId, previous);
+    const reused = await media.findSucceededWaveform(ownerId, input.assetId, key);
+    if (reused !== null) return waveformView(input.assetId, reused);
     if (!active) throw new DramaError(HTTP_STATUS.CONFLICT, 'PROJECT_ARCHIVED');
     const { job } = await media.createForBusiness(
       actor,

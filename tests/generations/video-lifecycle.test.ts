@@ -12,6 +12,7 @@ import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
+import { createGenerationStore } from '../../src/generations/image/store.ts';
 import { createVideoExecutor } from '../../src/generations/video/executor.ts';
 import { createVideoInputResolver } from '../../src/generations/video/inputs.ts';
 import { VideoSubmissionReceipts } from '../../src/generations/video/submission-receipts.ts';
@@ -519,10 +520,60 @@ describe('durable video execution', () => {
       content_type: 'video/mp4',
       asset_kind: 'derived',
     });
+    expect((await f.pool.query('SELECT 1 FROM mio_asset_derivative_intents')).rowCount).toBe(0);
     await expect(f.store.get(randomUUID(), f.job.jobId)).rejects.toMatchObject({
       code: 'JOB_NOT_FOUND',
     });
     expect(await f.execution.claim()).toBeUndefined();
+  });
+
+  it('wakes ordinary derivatives only after the first committed video registration', async () => {
+    const f = await fixture();
+    await f.run(await f.next());
+    const claim = await f.next();
+    expect(await f.execution.returned(claim, [{ url: 'https://media.fixture/video.mp4' }])).toBe(
+      true,
+    );
+    await f.execution.close();
+
+    const onVideoReady = vi.fn();
+    const generations = await createGenerationStore(
+      f.databaseURL,
+      undefined,
+      undefined,
+      true,
+      onVideoReady,
+    );
+    cleanups.push(() => generations.close());
+    const execution = generations.videoStore().executorStore();
+    cleanups.push(() => execution.close());
+    await execution.startExecutor(() => {});
+    const row = await f.next(execution);
+    const signal = new AbortController().signal;
+    await f.pool.query(`
+      CREATE FUNCTION reject_intent() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'reject intent at commit'; END $$;
+      CREATE CONSTRAINT TRIGGER reject_intent AFTER INSERT ON mio_asset_derivative_intents
+      DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_intent()`);
+    await expect(execution.writeOutput(row, 0, f.output, signal)).rejects.toThrow(
+      'reject intent at commit',
+    );
+    expect(onVideoReady).not.toHaveBeenCalled();
+    expect(
+      (await f.pool.query('SELECT 1 FROM mio_assets WHERE id=$1', [f.output.assetId])).rowCount,
+    ).toBe(0);
+    await f.pool.query('DROP TRIGGER reject_intent ON mio_asset_derivative_intents');
+
+    expect(await execution.writeOutput(row, 0, f.output, signal)).toBe('registered');
+    expect(onVideoReady).toHaveBeenCalledOnce();
+    expect(await execution.writeOutput(row, 0, f.output, signal)).toBe('registered');
+    expect(onVideoReady).toHaveBeenCalledOnce();
+    const intents = await f.pool.query(
+      'SELECT asset_id,owner_id,profile FROM mio_asset_derivative_intents',
+    );
+    expect(intents.rows).toEqual([
+      { asset_id: f.output.assetId, owner_id: f.actor.userId, profile: 'ordinary' },
+    ]);
   });
 
   it('preserves the original slots and later outputs when one asset transaction rolls back', async () => {

@@ -104,7 +104,11 @@ export type ShotMediaTaskRow = Omit<TaskRow, 'action' | 'input' | 'output' | 'mo
 
 export type DramaMedia = Pick<
   ReturnType<typeof createMediaService>,
-  'createForBusiness' | 'findForBusiness' | 'getForBusiness' | 'sourceProbes'
+  | 'createForBusiness'
+  | 'findForBusiness'
+  | 'getForBusiness'
+  | 'sourceProbes'
+  | 'findSucceededWaveform'
 >;
 export type FrameTarget =
   { readonly position: 'first' | 'last' } | { readonly timestampSeconds: number };

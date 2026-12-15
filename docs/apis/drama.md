@@ -1296,13 +1296,15 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 ## POST /api/v1/drama-projects/{id}/media-waveforms
 
-身份：有实际有效媒体持有的项目所有者。归档只允许读取已经受理的原生任务。
+身份：有实际有效媒体持有的项目所有者。归档后仅允许重放已受理的请求。
 
 输入：`{requestId,assetId}`，资产为 ready 音频或带声音的视频。
 
-成功：`{jobId,assetId,state,errorCode,peaks,durationSeconds}`。同一请求重放读取原任务的最新状态，处理中为 202，成功、失败或取消为 200。仅成功时返回峰值及时长。
+成功：`{jobId,assetId,state,errorCode,peaks,durationSeconds}`。同一请求优先读取原任务的最新状态，处理中为 202，成功、失败或取消为 200。仅成功时返回峰值及时长。
 
-错误：持有或资产不可用为 404 `ASSET_NOT_FOUND`，媒体计算不可用为 503 `COMPUTE_UNAVAILABLE`。
+请求尚无对应原生任务时，按同一所有者、资产 ID 和当前原件键 `raw_key` 查找已成功的业务波形任务。命中时直接以 200 返回最早一条的 `jobId`、峰值和时长（按 `created_at`、`id` 升序），不再派发计算。进行中、失败或取消的任务不供新请求复用。
+
+错误：持有或资产不可用为 404 `ASSET_NOT_FOUND`，归档项目新请求为 409 `PROJECT_ARCHIVED`，同一请求改用其他资产为 409 `REQUEST_CONFLICT`，媒体计算不可用为 503 `COMPUTE_UNAVAILABLE`。
 
 副作用：复用既有 `audio.waveform` 原生命令和同次探测数据，只生成数据。音视频预览走带 `dramaProjectId` 的资产 resolve。
 

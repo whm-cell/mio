@@ -30,6 +30,9 @@ CREATE INDEX IF NOT EXISTS mio_media_source_probe_lookup ON mio_media_jobs
   (owner_id,(inputs->0->>'assetId'),(inputs->0->>'key'),(state='succeeded') DESC,created_at DESC,id DESC)
   WHERE operation='media.probe' AND business_context IS NOT NULL AND parameters->>'sourceRanges'='true'
     AND state IN ('accepted','queued','running','succeeded');
+CREATE INDEX IF NOT EXISTS mio_media_waveform_lookup ON mio_media_jobs
+  (owner_id,(inputs->0->>'assetId'),(inputs->0->>'key'),created_at ASC,id ASC)
+  WHERE operation='audio.waveform' AND business_context IS NOT NULL AND state='succeeded';
 CREATE TABLE IF NOT EXISTS mio_media_outbox (
   id uuid PRIMARY KEY, job_id uuid NOT NULL REFERENCES mio_media_jobs(id),
   command jsonb NOT NULL, lease_id uuid, lease_until timestamptz, sent_at timestamptz,

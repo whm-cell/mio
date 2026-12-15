@@ -153,11 +153,18 @@ export class GenerationStore {
     pool: Pool,
     notifySettled?: NotifyImageSettled,
     wakeCanvas?: { image: WakeCanvas; video: WakeCanvas },
+    derivativesEnabled = false,
+    onVideoReady?: () => void,
   ) {
     this.pool = pool;
     this.notifySettled = notifySettled;
     this.wakeCanvas = wakeCanvas?.image;
-    this.videos = new VideoGenerationStore(pool, wakeCanvas?.video);
+    this.videos = new VideoGenerationStore(
+      pool,
+      wakeCanvas?.video,
+      derivativesEnabled,
+      onVideoReady,
+    );
   }
 
   videoStore() {
@@ -836,12 +843,14 @@ export async function createGenerationStore(
   databaseURL: string,
   notifySettled?: NotifyImageSettled,
   wakeCanvas?: { image: WakeCanvas; video: WakeCanvas },
+  derivativesEnabled = false,
+  onVideoReady?: () => void,
 ): Promise<GenerationStore> {
   const pool = new Pool({ connectionString: databaseURL, max: 10, connectionTimeoutMillis: 5000 });
   pool.on('error', () => log.error('GENERATION_DATABASE_CONNECTION_ERROR'));
   try {
     await checkGenerationSchema(pool);
-    return new GenerationStore(pool, notifySettled, wakeCanvas);
+    return new GenerationStore(pool, notifySettled, wakeCanvas, derivativesEnabled, onVideoReady);
   } catch (error) {
     await pool.end();
     throw error;

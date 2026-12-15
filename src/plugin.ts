@@ -405,6 +405,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         assetIds: await read(),
       })) ?? Promise.resolve();
     let derivatives: ReturnType<typeof startAssetDerivatives> | undefined;
+    const wakeDerivatives = () => derivatives?.wake();
     let audio: AudioJobService | undefined;
     let audioAssetDelivery: ReturnType<typeof startAudioAssetDelivery> | undefined;
     const closeAudioAssetDelivery = () => audioAssetDelivery?.close();
@@ -440,7 +441,6 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         storage = await createStorageAccounting(assetConfig.databaseURL, getStoragePolicy);
         const objects = createCosStorage(assetConfig);
         assetResources = { store, objects };
-        const wakeDerivatives = () => derivatives?.wake();
         const acquired = (assets = createAssetService(store, objects, wakeDerivatives));
         const libraryStore = await createAssetLibraryStore(
           assetConfig.databaseURL,
@@ -988,6 +988,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           image: async (id) => canvasExecutions?.wakeDownstream(id),
           video: wakeCanvasMedia,
         },
+        Boolean(computeConfig),
+        wakeDerivatives,
       );
       let ownedGenerations: GenerationService | undefined;
       let videoAdmission: ReturnType<typeof createVideoGenerationService> | undefined;

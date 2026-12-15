@@ -112,6 +112,43 @@ function manifest(job: MediaJobRow): MediaManifest {
     data: { trimmed: true },
   };
 }
+it('selects the earliest successful business waveform for the exact owner, asset and raw key', async () => {
+  const waveform = (business?: { output: null }) =>
+    store.create(
+      owner,
+      {
+        requestId: randomUUID(),
+        operation: 'audio.waveform',
+        inputs: [{ assetId }],
+        parameters: {},
+      },
+      [{ assetId, key, sizeBytes: 3, etag: 'input-etag' }],
+      business,
+    );
+  const finish = (job: MediaJobRow) =>
+    store.accept(succeeded(job), { ...manifest(job), files: [], data: { waveform: [0, 0.5] } });
+  await finish((await waveform()).job);
+  const cancelled = (await waveform({ output: null })).job;
+  expect(await store.findSucceededWaveform(owner, assetId, key)).toBeUndefined();
+  await store.accept({ ...event(cancelled), state: 'cancelled' });
+  expect(await store.findSucceededWaveform(owner, assetId, key)).toBeUndefined();
+
+  const first = (await waveform({ output: null })).job;
+  const second = (await waveform({ output: null })).job;
+  await finish(second);
+  await finish(first);
+  expect(await store.findSucceededWaveform('someone-else', assetId, key)).toBeUndefined();
+  expect(await store.findSucceededWaveform(owner, randomUUID(), key)).toBeUndefined();
+  expect(await store.findSucceededWaveform(owner, assetId, key + '-changed')).toBeUndefined();
+  expect((await store.findSucceededWaveform(owner, assetId, key))?.id).toBe(first.id);
+  await pool.query('UPDATE mio_media_jobs SET created_at=now() WHERE id=ANY($1)', [
+    [first.id, second.id],
+  ]);
+  expect((await store.findSucceededWaveform(owner, assetId, key))?.id).toBe(
+    [first.id, second.id].sort()[0],
+  );
+});
+
 it('serializes admission, normalizes object keys and freezes snapshots and one outbox', async () => {
   const value = request();
   const rows = await Promise.all(Array.from({ length: 8 }, () => create(value)));

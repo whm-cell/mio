@@ -68,15 +68,21 @@ export class VideoExecutionStore {
   private readonly pool: Pool;
   private readonly capacity: (client: PoolClient, ownerId: string) => Promise<void>;
   private readonly wakeCanvas: ((downstreamId: string) => Promise<void>) | undefined;
+  private readonly derivativesEnabled: boolean;
+  private readonly onVideoReady: (() => void) | undefined;
 
   constructor(
     pool: Pool,
     capacity: (client: PoolClient, ownerId: string) => Promise<void>,
     wakeCanvas?: (downstreamId: string) => Promise<void>,
+    derivativesEnabled = false,
+    onVideoReady?: () => void,
   ) {
     this.pool = pool;
     this.capacity = capacity;
     this.wakeCanvas = wakeCanvas;
+    this.derivativesEnabled = derivativesEnabled;
+    this.onVideoReady = onVideoReady;
   }
 
   async accountClosed(owner: string): Promise<boolean> {
@@ -544,7 +550,8 @@ export class VideoExecutionStore {
         : errorCode !== null && VIDEO_INVALID_OUTPUT_ERRORS.has(errorCode)
           ? 'invalidOutputs'
           : undefined;
-    return transaction(
+    let intentCreated = false;
+    const saved = await transaction<typeof phase | undefined>(
       this.pool,
       async (client) => {
         // Take the execution lock before an output FK can acquire a job row lock.
@@ -607,6 +614,14 @@ export class VideoExecutionStore {
              VALUES($1,$2,'video_output',$3)`,
             [row.owner_id, output.assetId, row.id],
           );
+          if (this.derivativesEnabled && output.contentType.toLowerCase().startsWith('video/')) {
+            const intent = await client.query(
+              `INSERT INTO mio_asset_derivative_intents(asset_id,owner_id,profile)
+               VALUES($1,$2,'ordinary') ON CONFLICT(asset_id,profile) DO NOTHING`,
+              [output.assetId, row.owner_id],
+            );
+            intentCreated = intent.rowCount === 1;
+          }
           const { request, history, certifiedImages } = row.command;
           const edit = request.parameters.mode === 'video_edit' || history?.outputKind === 'edit';
           const workbench = row.command.source === 'workbench';
@@ -672,5 +687,7 @@ export class VideoExecutionStore {
       },
       signal,
     );
+    if (intentCreated) this.onVideoReady?.();
+    return saved;
   }
 }

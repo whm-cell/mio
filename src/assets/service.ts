@@ -465,6 +465,8 @@ export function createAssetService(
           const saved = await store.commit(id, actor.userId, lease, objectKey);
           if (saved) {
             if (saved.content_type.toLowerCase().startsWith('video/')) onVideoReady?.();
+            else if (saved.content_type.toLowerCase().startsWith('image/'))
+              await store.thumbnailForUpload(objects, saved, head, stop.signal);
             return present(saved);
           }
           row = await store.owned(id, actor.userId);

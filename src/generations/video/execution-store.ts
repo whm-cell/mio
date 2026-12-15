@@ -617,10 +617,10 @@ export class VideoExecutionStore {
           if (this.derivativesEnabled && output.contentType.toLowerCase().startsWith('video/')) {
             const intent = await client.query(
               `INSERT INTO mio_asset_derivative_intents(asset_id,owner_id,profile)
-               VALUES($1,$2,'ordinary') ON CONFLICT(asset_id,profile) DO NOTHING`,
+               VALUES($1,$2,'poster'),($1,$2,'ordinary') ON CONFLICT(asset_id,profile) DO NOTHING`,
               [output.assetId, row.owner_id],
             );
-            intentCreated = intent.rowCount === 1;
+            intentCreated = Boolean(intent.rowCount);
           }
           const { request, history, certifiedImages } = row.command;
           const edit = request.parameters.mode === 'video_edit' || history?.outputKind === 'edit';

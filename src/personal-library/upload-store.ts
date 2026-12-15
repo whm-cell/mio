@@ -2,6 +2,7 @@ import type { Pool, PoolClient } from 'pg';
 import { createId } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { AssetError, isUploadRawKey, waitForObjectHead } from '../assets/contracts.ts';
+import { thumbnailForUpload } from '../assets/store.ts';
 import type { AssetObjectStore } from '../assets/contracts.ts';
 import { handoffAssetBootstrap, lockAssetOwner } from '../asset-library/references.ts';
 import { PERSONAL_UPLOAD_MAX_BYTES } from './contracts.ts';
@@ -167,7 +168,7 @@ export class PersonalUploadStore {
       await handoffAssetBootstrap(client, ownerId, [id]);
       if (this.derivativesEnabled && mediaType === 'video')
         await client.query(
-          `INSERT INTO mio_asset_derivative_intents(asset_id,owner_id,profile) VALUES($1,$2,'ordinary')
+          `INSERT INTO mio_asset_derivative_intents(asset_id,owner_id,profile) VALUES($1,$2,'poster'),($1,$2,'ordinary')
           ON CONFLICT(asset_id,profile) DO NOTHING`,
           [id, ownerId],
         );
@@ -179,6 +180,17 @@ export class PersonalUploadStore {
     });
     if (result.newlyCompleted && result.item.mediaType === 'video' && this.derivativesEnabled)
       onVideoReady?.();
+    if (result.newlyCompleted && result.item.mediaType === 'image')
+      await thumbnailForUpload(
+        this.pool,
+        objects,
+        ownerId,
+        id,
+        row.content_type,
+        row.staging_key,
+        head,
+        signal,
+      );
     return { status: result.status, item: result.item };
   }
 

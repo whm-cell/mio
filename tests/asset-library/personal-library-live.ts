@@ -198,7 +198,7 @@ async function samples(): Promise<Sample[]> {
   ];
 }
 
-/** The observer records single-HEAD confirmations and forbids any content read or bucket copy during upload completion. */
+/** The observer records single-HEAD confirmations and the post-commit image read. No other content reads or copies. */
 function observeReads(objects: AssetObjectStore): AssetObjectStore {
   const assetIdFromKey = (key: string) => key.split('/')[2] ?? key.split('/').at(-1)!;
   const forbiddenRead =
@@ -223,7 +223,11 @@ function observeReads(objects: AssetObjectStore): AssetObjectStore {
       void signal;
       throw new Error('PERSONAL_LIBRARY_LIVE_COPY_FORBIDDEN');
     },
-    readImage: forbiddenRead('readImage'),
+    async readImage(key, etag, size, signal) {
+      report.reads.push({ method: 'readImage', assetId: assetIdFromKey(key), size });
+      await save();
+      return objects.readImage!(key, etag, size, signal);
+    },
     readMedia: forbiddenRead('readMedia'),
     readAudio: forbiddenRead('readAudio'),
     async readPrefix(key, _etag, size, maxBytes) {
@@ -339,7 +343,12 @@ async function positiveUploads(
     assert.equal(result.item.mediaType, file.contentType.split('/')[0]);
     assert.equal(result.item.revision, 1);
     const reads = report.reads.filter((read) => read.assetId === upload.assetId);
-    assert.equal(reads.length, 0, 'PERSONAL_LIBRARY_LIVE_ZERO_CONTENT_READ_OR_COPY');
+    assert.deepEqual(
+      reads,
+      file.contentType.startsWith('image/')
+        ? [{ method: 'readImage', assetId: upload.assetId, size: file.bytes.length }]
+        : [],
+    );
     const heads = report.heads.filter((entry) => entry.assetId === upload.assetId);
     assert.equal(heads.length, 1, 'PERSONAL_LIBRARY_LIVE_SINGLE_HEAD_CHECK');
     assert.equal(heads[0]!.key, uploadKey);
@@ -404,7 +413,7 @@ async function positiveUploads(
     assert.equal(item.available, true);
     assert.equal(item.size, file.bytes.length);
     assert.equal(item.contentType, file.contentType);
-    assert.equal(item.expiresIn, 300);
+    assert.equal(item.expiresIn, 600);
     assert.notEqual(item.originalUrl, item.downloadUrl);
     await download(
       item.downloadUrl,
@@ -438,8 +447,14 @@ async function positiveUploads(
     'SELECT asset_id,profile FROM mio_asset_derivative_intents WHERE owner_id=$1 AND asset_id=ANY($2::uuid[])',
     [ownerId, videoIds],
   );
-  assert.equal(intents.rowCount, 2);
-  assert(intents.rows.every((intent) => intent.profile === 'ordinary'));
+  for (const id of videoIds)
+    assert.deepEqual(
+      intents.rows
+        .filter((row) => row.asset_id === id)
+        .map((row) => row.profile)
+        .sort(),
+      ['ordinary', 'poster'],
+    );
   const listed = await call<{ items: LibraryItem[]; nextCursor: string | null }>(
     `/personal-library/nodes?folderId=${folder.folderId}&limit=100`,
   );
@@ -986,7 +1001,10 @@ try {
     assert.equal(row.item_count, 0);
     assert.equal(row.recycle_count, 0);
   }
-  assert.equal(report.reads.length, 0, 'PERSONAL_LIBRARY_LIVE_ZERO_CONTENT_READ_OR_COPY');
+  assert.equal(
+    report.reads.length,
+    files.filter((file) => file.contentType.startsWith('image/')).length,
+  );
   report.phase = 'single-real-compute-history';
   await computeClosure(
     call,

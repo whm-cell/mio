@@ -5,7 +5,12 @@ import { Client } from 'pg';
 import { MediaStore } from '../../src/compute/media/store.ts';
 import { expect, test, vi } from 'vitest';
 import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
-import { createMediaAssetGc, createAssetGc, enqueueAssetGc } from '../../src/assets/gc.ts';
+import {
+  createMediaAssetGc,
+  createAssetGc,
+  enqueueAssetGc,
+  rememberAssetObjects,
+} from '../../src/assets/gc.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { readMediaGcConfig } from '../../src/assets/config.ts';
 import {
@@ -279,15 +284,42 @@ test.each(['lost COS delete response', 'database interruption after deletion'])(
   },
 );
 
-test('freezes a private HLS package using the exact registered files and the persisted current attempt receipt', async () => {
+test.each(['registered', 'held'] as const)(
+  'freezes the exact %s WebP thumbnail together with its source and preserves other assets',
+  async (state) => {
+    const f = await gcFixture();
+    const assetId = await f.asset();
+    const raw = await f.key(assetId);
+    const thumbnail = `mio/thumbnails/${assetId}.webp`;
+    const neighbor = `mio/thumbnails/${await f.asset()}.webp`;
+    f.cloud.add(thumbnail);
+    f.cloud.add(neighbor);
+    await f.transaction((client) => rememberAssetObjects(client, f.ownerId, [thumbnail, neighbor]));
+    if (state === 'registered')
+      await f.pool.query(
+        `INSERT INTO mio_asset_thumbnails(asset_id,owner_id,thumbnail_key,content_type,size_bytes,width,height)
+        VALUES ($1,$2,$3,'image/webp',42,480,320)`,
+        [assetId, f.ownerId, thumbnail],
+      );
+    const keys = [raw, thumbnail].sort();
+    expect(await f.dry.inspect(f.ownerId, assetId)).toMatchObject({ exactObjectKeys: keys });
+    expect((await f.journal(thumbnail))?.state).toBe('held');
+    expect((await f.pool.query('SELECT * FROM mio_asset_thumbnails')).rowCount).toBe(
+      state === 'registered' ? 1 : 0,
+    );
+    expect(await f.gc.inspect(f.ownerId, assetId)).toMatchObject({ exactObjectKeys: keys });
+    expect(await f.journal(thumbnail)).toMatchObject({ state: 'pending', media_asset_id: assetId });
+    expect((await f.pool.query('SELECT * FROM mio_asset_thumbnails')).rowCount).toBe(0);
+    expect(await f.gc.collect(f.ownerId, signal())).toEqual({ done: true, remaining: 0 });
+    expect(f.cloud).toEqual(new Set([neighbor]));
+    expect((await f.journal(thumbnail))?.state).toBe('deleted');
+  },
+);
+
+test('freezes both poster and ordinary HLS packages using registered files and their current attempt receipts', async () => {
   const f = await gcFixture(true);
   const assetId = await f.asset(f.ownerId, 'video/mp4');
   const raw = await f.key(assetId);
-  const jobId = randomUUID(),
-    attemptId = randomUUID(),
-    commandId = randomUUID();
-  const prefix = `mio/media/${jobId}/${attemptId}/`;
-  const receipt = prefix + 'manifest.json';
   const outputs = [
     ['preview.mp4', 'preview', 'video/mp4'],
     ['poster.jpg', 'poster', 'image/jpeg'],
@@ -295,43 +327,68 @@ test('freezes a private HLS package using the exact registered files and the per
     ['part/chunk.m3u8', 'hls', 'application/vnd.apple.mpegurl'],
     ['part/chunk0.ts', 'segment', 'video/mp2t'],
   ] as const;
-  await f.pool.query(
-    `INSERT INTO mio_media_jobs(id,owner_id,request_id,request_hash,operation,
-      parameters,inputs,profile,state,attempt,attempt_id,command_id)
-    VALUES($1,$2,$3,'test','video.derivatives','{"profile":"ordinary"}',$4,'standard-media','succeeded',1,$5,$6)`,
-    [jobId, f.ownerId, randomUUID(), JSON.stringify([{ assetId, key: raw }]), attemptId, commandId],
-  );
   const transferred = [{ assetId, key: raw }];
-  for (const [index, [name, role, mime]] of outputs.entries()) {
-    const id = randomUUID(),
-      key = prefix + name;
+  const receipts = [];
+  const unrelated = [];
+  for (const profile of ['ordinary', 'poster'] as const) {
+    const jobId = randomUUID(),
+      attemptId = randomUUID(),
+      commandId = randomUUID(),
+      requestId = randomUUID();
+    const prefix = mediaObjectPrefix(jobId, attemptId);
+    const receipt = prefix + 'manifest.json';
+    receipts.push(receipt);
     await f.pool.query(
-      `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,raw_key,state,asset_kind,storage_class,expires_at,staging_deleted_at)
+      `INSERT INTO mio_media_jobs(id,owner_id,request_id,request_hash,operation,
+      parameters,inputs,profile,state,attempt,attempt_id,command_id)
+    VALUES($1,$2,$3,'test','video.derivatives',$7,$4,'standard-media','succeeded',1,$5,$6)`,
+      [
+        jobId,
+        f.ownerId,
+        requestId,
+        JSON.stringify([{ assetId, key: raw }]),
+        attemptId,
+        commandId,
+        { profile },
+      ],
+    );
+    await f.pool.query(
+      `INSERT INTO mio_asset_derivative_intents(asset_id,owner_id,profile,request_id,job_id)
+      VALUES($1,$2,$3,$4,$5)`,
+      [assetId, f.ownerId, profile, requestId, jobId],
+    );
+    const files = profile === 'poster' ? [outputs[1]] : outputs;
+    for (const [index, [name, role, mime]] of files.entries()) {
+      const id = randomUUID(),
+        key = prefix + name;
+      await f.pool.query(
+        `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,raw_key,state,asset_kind,storage_class,expires_at,staging_deleted_at)
       VALUES($1,$2,$3,$4,42,$5,'ready','derived','internal',now(),now())`,
-      [id, f.ownerId, name, mime, key],
-    );
-    await f.pool.query(
-      `INSERT INTO mio_media_files(asset_id,job_id,name,role,object_key,size_bytes,etag,sha256,content_type,ordinal)
+        [id, f.ownerId, name, mime, key],
+      );
+      await f.pool.query(
+        `INSERT INTO mio_media_files(asset_id,job_id,name,role,object_key,size_bytes,etag,sha256,content_type,ordinal)
       VALUES($1,$2,$3,$4,$5,42,'etag',$6,$7,$8)`,
-      [id, jobId, name, role, key, 'a'.repeat(64), mime, index],
-    );
-    f.cloud.add(key);
-    transferred.push({ assetId: id, key });
+        [id, jobId, name, role, key, 'a'.repeat(64), mime, index],
+      );
+      f.cloud.add(key);
+      transferred.push({ assetId: id, key });
+    }
+    f.cloud.add(receipt);
+    unrelated.push(prefix + 'unregistered.ts');
+    f.cloud.add(prefix + 'unregistered.ts');
+    await f.pool.query('INSERT INTO mio_media_inbox(id,payload) VALUES($1,$2)', [
+      randomUUID(),
+      JSON.stringify({
+        jobId,
+        attemptId,
+        commandId,
+        state: 'succeeded',
+        manifest: { key: receipt },
+        _verificationErrors: ['earlier lost receipt before confirmed replay'],
+      }),
+    ]);
   }
-  f.cloud.add(receipt);
-  const unrelated = prefix + 'unregistered.ts';
-  f.cloud.add(unrelated);
-  await f.pool.query('INSERT INTO mio_media_inbox(id,payload) VALUES($1,$2)', [
-    randomUUID(),
-    JSON.stringify({
-      jobId,
-      attemptId,
-      commandId,
-      state: 'succeeded',
-      manifest: { key: receipt },
-      _verificationErrors: ['earlier lost receipt before confirmed replay'],
-    }),
-  ]);
   const clip = transferred[1]!;
   expect(await f.gc.inspect(f.ownerId, clip.assetId)).toBeNull();
   const held = { type: 'canvas:' + randomUUID(), id: 'result:retained', assetIds: [clip.assetId] };
@@ -346,9 +403,12 @@ test('freezes a private HLS package using the exact registered files and the per
     replaceAssetHolders(client, f.ownerId, [{ ...held, assetIds: [] }]),
   );
   const frozen = (await f.gc.inspect(f.ownerId, assetId))!;
-  expect(frozen.exactObjectKeys).toEqual([...transferred.map(({ key }) => key), receipt].sort());
+  expect(frozen.exactObjectKeys).toEqual(
+    [...transferred.map(({ key }) => key), ...receipts].sort(),
+  );
+  expect((await f.pool.query('SELECT * FROM mio_asset_derivative_intents')).rowCount).toBe(0);
   await f.gc.collect(f.ownerId, signal());
-  expect(f.cloud).toEqual(new Set([unrelated]));
+  expect(f.cloud).toEqual(new Set(unrelated));
   expect(
     (await f.pool.query('SELECT DISTINCT media_asset_id,state FROM mio_asset_gc_objects')).rows,
   ).toEqual([{ media_asset_id: assetId, state: 'deleted' }]);

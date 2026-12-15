@@ -156,7 +156,7 @@ export function parseMediaParameters<O extends MediaOperation>(
   } else if (operation === 'video.reference_prepare') fields(p, []);
   else if (operation === 'video.derivatives') {
     fields(p, ['profile']);
-    choice(p.profile, ['ordinary', 'canvas']);
+    choice(p.profile, ['ordinary', 'canvas', 'poster']);
   } else if (operation === 'video.trim') {
     fields(p, ['startSeconds', 'endSeconds']);
     const start = number(p.startSeconds, 0, 3600),

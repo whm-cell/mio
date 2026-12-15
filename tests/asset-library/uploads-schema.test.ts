@@ -493,14 +493,21 @@ it('completes ten independent owners concurrently through a five-connection pool
         )
       ).rows[0]!.n,
     ).toBe(10);
-    expect(
-      (
-        await f.pool.query(
-          `SELECT count(*)::int AS n FROM mio_asset_gc_objects WHERE owner_id=ANY($1::text[])`,
-          [owners],
-        )
-      ).rows[0]!.n,
-    ).toBe(0);
+    const reservations = await f.pool.query(
+      `SELECT g.owner_id, g.object_key, g.state, t.asset_id FROM mio_asset_gc_objects g
+       LEFT JOIN mio_asset_thumbnails t ON t.thumbnail_key=g.object_key AND t.owner_id=g.owner_id
+       WHERE g.owner_id=ANY($1::text[])`,
+      [owners],
+    );
+    // The only reservations are the ten adopted thumbnails. No original is queued for GC.
+    expect(reservations.rows).toHaveLength(10);
+    for (const { ownerId, assetId } of staged)
+      expect(reservations.rows).toContainEqual({
+        owner_id: ownerId,
+        asset_id: assetId,
+        object_key: `mio/thumbnails/${assetId}.webp`,
+        state: 'held',
+      });
   } finally {
     resume.resolve();
     await completions;

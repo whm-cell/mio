@@ -337,6 +337,40 @@ export async function dramaFixture(
     };
     const owner = await register(),
       other = await register();
+    // The fixture has no Worker. Settle both automatic jobs through the actual result consumer
+    // so they don't occupy the owner's quota throughout unrelated waveform/export tests.
+    async function settleAutoDerivatives(assetId: string) {
+      const commands = await vi.waitFor(
+        () => {
+          const matches = mediaCommands.filter(
+            (command) =>
+              command.operation === 'video.derivatives' && command.inputs[0]?.assetId === assetId,
+          );
+          expect(
+            matches
+              .map(
+                (command) =>
+                  command.operation === 'video.derivatives' && command.parameters.profile,
+              )
+              .sort(),
+          ).toEqual(['ordinary', 'poster']);
+          return matches;
+        },
+        { timeout: 5000 },
+      );
+      for (const command of commands)
+        await receiveMedia!({
+          version: command.version,
+          type: 'media.result',
+          messageId: randomUUID(),
+          commandId: command.messageId,
+          jobId: command.jobId,
+          attemptId: command.attemptId,
+          attempt: command.attempt,
+          state: 'cancelled',
+        });
+    }
+
     async function uploadOriginal(
       filename: string,
       contentType: string,
@@ -364,6 +398,7 @@ export async function dramaFixture(
         const response = await api('/api/v1/assets/' + assetId + '/complete', {}, actor.cookie);
         expect(response.status, await response.clone().text()).toBe(200);
         expect(await response.json()).toMatchObject({ assetId, status: 'ready' });
+        if (options.media && contentType.startsWith('video/')) await settleAutoDerivatives(assetId);
       }
       return assetId;
     }

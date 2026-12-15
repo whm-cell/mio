@@ -68,7 +68,7 @@ export interface TimelineItem {
 export interface MediaParameters {
   'media.probe': { sourceRanges?: true };
   'video.reference_prepare': Record<string, never>;
-  'video.derivatives': { profile: 'ordinary' | 'canvas' };
+  'video.derivatives': { profile: 'ordinary' | 'canvas' | 'poster' };
   'video.trim': { startSeconds: number; endSeconds: number };
   'frames.extract': {
     mode: 'first_last' | 'timestamps' | 'interval' | 'scene';

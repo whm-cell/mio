@@ -527,7 +527,7 @@ describe('durable video execution', () => {
     expect(await f.execution.claim()).toBeUndefined();
   });
 
-  it('wakes ordinary derivatives only after the first committed video registration', async () => {
+  it('wakes poster and ordinary derivatives only after the first committed video registration', async () => {
     const f = await fixture();
     await f.run(await f.next());
     const claim = await f.next();
@@ -569,10 +569,11 @@ describe('durable video execution', () => {
     expect(await execution.writeOutput(row, 0, f.output, signal)).toBe('registered');
     expect(onVideoReady).toHaveBeenCalledOnce();
     const intents = await f.pool.query(
-      'SELECT asset_id,owner_id,profile FROM mio_asset_derivative_intents',
+      'SELECT asset_id,owner_id,profile FROM mio_asset_derivative_intents ORDER BY profile',
     );
     expect(intents.rows).toEqual([
       { asset_id: f.output.assetId, owner_id: f.actor.userId, profile: 'ordinary' },
+      { asset_id: f.output.assetId, owner_id: f.actor.userId, profile: 'poster' },
     ]);
   });
 

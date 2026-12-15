@@ -86,11 +86,15 @@ export async function enqueueAssetGc(
     throw new Error('ASSET_GC_KEY_INVALID');
   const unique = [...new Set(keys)].sort();
   if (!unique.length) return;
-  const ownerProof = unique.filter((key) => !/^[A-Za-z0-9/_ .-]+$/.test(key) || key.includes('..'));
+  const ownerProof = unique.filter(
+    (key) =>
+      key.startsWith('mio/thumbnails/') || !/^[A-Za-z0-9/_ .-]+$/.test(key) || key.includes('..'),
+  );
   if (
     unique.some(
       (key) =>
-        !/^mio\/(raw|derived|media)\//.test(key) ||
+        (!/^mio\/(raw|derived|media)\//.test(key) &&
+          !isUuidV4(key.match(/^mio\/thumbnails\/(.+)\.webp$/)?.[1] ?? '')) ||
         key.split('/').some((segment) => ['', '.', '..'].includes(segment)),
     ) ||
     (ownerProof.length && (manifest || closedAttemptReplay))
@@ -112,9 +116,14 @@ export async function enqueueAssetGc(
        FROM unnest($1::text[]) k
        LEFT JOIN mio_assets a ON a.raw_key=k
        LEFT JOIN mio_asset_gc_objects g ON g.object_key=k
-       WHERE (a.owner_id=$2 AND a.asset_kind='derived' AND a.storage_class='internal'
+       LEFT JOIN mio_asset_thumbnails t ON t.thumbnail_key=k
+       WHERE CASE WHEN k LIKE 'mio/thumbnails/%' THEN
+         a.id IS NULL AND EXISTS(SELECT 1 FROM mio_closed_accounts WHERE user_id=$2)
+         AND ((t.owner_id=$2 AND k='mio/thumbnails/'||t.asset_id::text||'.webp')
+           OR (t.asset_id IS NULL AND g.owner_id=$2 AND g.state='held'))
+       ELSE (a.owner_id=$2 AND a.asset_kind='derived' AND a.storage_class='internal'
           AND a.raw_key LIKE 'mio/raw/%')
-         OR (a.id IS NULL AND g.owner_id=$2)`,
+         OR (a.id IS NULL AND g.owner_id=$2) END`,
       [ownerProof, owner],
     );
     if (
@@ -750,10 +759,17 @@ async function freezeMediaAsset(
       ),
     ]),
   ];
+  // A lost thumbnail PUT acknowledgement leaves just its exact write-ahead locator.
   const assets = (
-    await client.query<RegisteredObject>(
-      `SELECT id,raw_key,asset_kind,storage_class,filename FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND state='ready'
-      AND raw_key IS NOT NULL ORDER BY id FOR UPDATE`,
+    await client.query<RegisteredObject & { thumbnail_key: string | null }>(
+      `SELECT a.id,a.raw_key,a.asset_kind,a.storage_class,a.filename,
+        COALESCE(t.thumbnail_key,g.object_key) AS thumbnail_key
+      FROM mio_assets a
+      LEFT JOIN mio_asset_thumbnails t ON t.asset_id=a.id AND t.owner_id=a.owner_id
+      LEFT JOIN mio_asset_gc_objects g ON g.object_key='mio/thumbnails/'||a.id::text||'.webp'
+        AND g.owner_id=a.owner_id AND g.state='held'
+      WHERE a.owner_id=$1 AND a.id=ANY($2::uuid[]) AND a.state='ready'
+      AND a.raw_key IS NOT NULL ORDER BY a.id FOR UPDATE OF a`,
       [ownerId, ids],
     )
   ).rows;
@@ -766,12 +782,18 @@ async function freezeMediaAsset(
   const manifests = freezePacks(files, new Set(ids));
   if (
     manifests === null ||
-    assets.some((asset) => !mediaKeys.has(asset.raw_key) && !originalKey(asset))
+    assets.some(
+      (asset) =>
+        (!mediaKeys.has(asset.raw_key) && !originalKey(asset)) ||
+        (asset.thumbnail_key !== null &&
+          asset.thumbnail_key !== 'mio/thumbnails/' + asset.id + '.webp'),
+    )
   )
     return { outcome: 'unverified' };
-  const exactObjectKeys = [
-    ...new Set([...assets.map((asset) => asset.raw_key), ...manifests]),
-  ].sort();
+  const keys = assets.flatMap(({ raw_key, thumbnail_key }) =>
+    thumbnail_key ? [raw_key, thumbnail_key] : [raw_key],
+  );
+  const exactObjectKeys = [...new Set([...keys, ...manifests])].sort();
   // Share the exact-key protocol with account erasure before examining or changing its journal rows.
   if (deleteEnabled)
     await client.query(
@@ -798,7 +820,12 @@ async function freezeMediaAsset(
       [ownerId, ids],
     );
     await client.query(
-      `DELETE FROM mio_asset_holders WHERE owner_id=$1 AND asset_id=ANY($2::uuid[])`,
+      `WITH thumbnails AS (
+         DELETE FROM mio_asset_thumbnails WHERE owner_id=$1 AND asset_id=ANY($2::uuid[])
+       ), intents AS (
+         DELETE FROM mio_asset_derivative_intents WHERE owner_id=$1 AND asset_id=ANY($2::uuid[])
+       )
+       DELETE FROM mio_asset_holders WHERE owner_id=$1 AND asset_id=ANY($2::uuid[])`,
       [ownerId, ids],
     );
   }

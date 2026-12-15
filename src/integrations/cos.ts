@@ -1,3 +1,4 @@
+import { epochMs } from '@mio/foundation/time';
 import { parseAccountDeletionTombstone } from '../account-deletion/tombstone.ts';
 import { createHash } from 'node:crypto';
 import type { IncomingHttpHeaders, IncomingMessage } from 'node:http';
@@ -13,6 +14,9 @@ import {
 } from '../assets/contracts.ts';
 import type { AssetConfig } from '../assets/config.ts';
 import type { AssetObjectStore } from '../assets/contracts.ts';
+
+const INLINE_SIGN_BUCKET_SECONDS = 600;
+const INLINE_SIGN_WINDOW_SECONDS = 1200;
 
 function prefixResponseError(
   headers: IncomingHttpHeaders,
@@ -248,21 +252,33 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
       ...(typeof contentType === 'string' ? { contentType } : {}),
     };
   };
-  const inlinePlaybackUrl = (Key: string, contentType: string, expiresIn = 300) =>
-    encodeUrlToken(
-      cos.getObjectUrl({
-        Bucket,
-        Region,
-        Key,
-        Method: 'GET',
-        Expires: expiresIn,
-        Query: {
-          'response-cache-control': 'private, max-age=300',
-          'response-content-disposition': 'inline',
-          'response-content-type': contentType,
-        },
-      }),
+  const inlinePlaybackUrl = (Key: string, contentType: string) => {
+    const bucketStart =
+      Math.floor(epochMs() / 1000 / INLINE_SIGN_BUCKET_SECONDS) * INLINE_SIGN_BUCKET_SECONDS;
+    const Query = {
+      'response-cache-control': 'private, max-age=600',
+      'response-content-disposition': 'inline',
+      'response-content-type': contentType,
+    };
+    // getObjectUrl handles COS path/query escaping but does not forward KeyTime.
+    const url = cos.getObjectUrl({ Bucket, Region, Key, Query, Sign: false });
+    const auth = COS.getAuthorization({
+      SecretId: config.secretId,
+      SecretKey: config.secretKey,
+      Method: 'get',
+      Key,
+      Query,
+      Headers: { Host: new URL(url).host },
+      KeyTime: `${bucketStart};${bucketStart + INLINE_SIGN_WINDOW_SECONDS}`,
+    }).replace(
+      /q-url-param-list=([^&]*)/,
+      (_, list: string) => 'q-url-param-list=' + encodeURIComponent(list).toLowerCase(),
     );
+    const token = config.sessionToken
+      ? '&x-cos-security-token=' + encodeURIComponent(config.sessionToken)
+      : '';
+    return `${url}&${auth}${token}`;
+  };
   return {
     hasPendingWrites: (key) => Boolean(writes.get(key)?.size),
     async archiveAccountDeletion(value, signal) {
@@ -358,8 +374,8 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
       return inlinePlaybackUrl(Key, contentType);
     },
     audioPlaybackUrl: inlinePlaybackUrl,
-    hlsSegmentUrl(Key, expiresIn) {
-      return inlinePlaybackUrl(Key, 'video/mp2t', expiresIn);
+    hlsSegmentUrl(Key) {
+      return inlinePlaybackUrl(Key, 'video/mp2t');
     },
     materialUrl(Key) {
       return encodeUrlToken(cos.getObjectUrl({ Bucket, Region, Key, Method: 'GET', Expires: 600 }));

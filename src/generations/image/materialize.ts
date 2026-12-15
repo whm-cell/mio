@@ -11,7 +11,7 @@ import {
 import type { ImageResult } from '../../integrations/onelink/shared/index.ts';
 import { imageOutputIndex, imageOutputKey } from './contracts.ts';
 import type { GenerationFiles } from './files.ts';
-import type { GenerationStore } from './store.ts';
+import type { GenerationStore, MaterializedImage } from './store.ts';
 import type { createImageDecoder } from './decode.ts';
 
 type DecodeImage = ReturnType<typeof createImageDecoder>;
@@ -190,6 +190,8 @@ async function putImage(
 }
 
 async function materializeImage(
+  store: GenerationStore,
+  owner: string,
   objects: GenerationObjects,
   files: GenerationFiles,
   checkpoint: ImageCheckpoint,
@@ -197,7 +199,7 @@ async function materializeImage(
   key: string | undefined,
   decode: DecodeImage,
   signal: AbortSignal,
-): Promise<GeneratedObject> {
+): Promise<MaterializedImage> {
   const saved = checkpoint.outputs[image.index];
   if (saved) {
     if (
@@ -225,11 +227,9 @@ async function materializeImage(
   // The plan's last key is fresh for this pass. Only older attempts need a HEAD.
   const attempted = (checkpoint.attemptedKeys[image.index] ?? []).slice(0, -1);
   const previous = await findAttempt(objects, attempted, image, signal);
-  if (previous) return { ...previous, ...dimensions };
-  return {
-    ...(await putImage(objects, key!, bytes, image.format, image.sha256, signal)),
-    ...dimensions,
-  };
+  const uploaded =
+    previous ?? (await putImage(objects, key!, bytes, image.format, image.sha256, signal));
+  return store.prepareImageOutput(owner, objects, { ...uploaded, ...dimensions }, bytes, signal);
 }
 
 export async function materializeGeneration(
@@ -259,7 +259,7 @@ export async function materializeGeneration(
     }
   }
   let ref = await files.save(checkpoint);
-  const verifiedOutputs: [index: number, output: GeneratedObject][] = [];
+  const verifiedOutputs: [index: number, output: MaterializedImage][] = [];
   let failed = !checkpoint.receivedAll;
   for (const image of checkpoint.images) {
     if (checkpoint.invalidIndices.includes(image.index)) continue;
@@ -269,10 +269,29 @@ export async function materializeGeneration(
     }
     const key = plan.get(image.index);
     try {
-      const output = await materializeImage(objects, files, checkpoint, image, key, decode, signal);
+      const output = await materializeImage(
+        store,
+        row.owner_id,
+        objects,
+        files,
+        checkpoint,
+        image,
+        key,
+        decode,
+        signal,
+      );
       if (key) warnAspectRatioMismatch(row, output);
       if (key && output.key !== key) checkpoint.attemptedKeys[image.index]!.pop();
-      checkpoint.outputs[image.index] = output;
+      // Only the durable original receipt belongs in the recovery checkpoint.
+      const { key: rawKey, sizeBytes, sha256, etag, contentType, width, height } = output;
+      checkpoint.outputs[image.index] = {
+        key: rawKey,
+        sizeBytes,
+        sha256,
+        etag,
+        contentType,
+        ...(width === undefined || height === undefined ? {} : { width, height }),
+      };
       verifiedOutputs.push([image.index, output]);
     } catch (error) {
       if (error instanceof Error && error.message === 'IMAGE_OUTPUT_INVALID') {
@@ -390,14 +409,14 @@ export async function materializeAsyncGeneration(
   decode: DecodeImage,
   signal: AbortSignal,
   metrics: AsyncImageMetrics,
-): Promise<{ outputs: GeneratedObject[]; outcome: ImageQueryOutcome }> {
+): Promise<{ outputs: MaterializedImage[]; outcome: ImageQueryOutcome }> {
   const existing = await store.outputIndices(row.id);
   const pending = images.flatMap((image, index) =>
     image && !existing.has(index) ? [{ image, index }] : [],
   );
   const format =
     row.command.route.outputSpec.fixedOutputFormat ?? row.command.input.output_format ?? 'png';
-  const outputs: GeneratedObject[] = [];
+  const outputs: MaterializedImage[] = [];
   let retry: Extract<ImageQueryOutcome, { state: 'retry' }>['code'] | undefined;
   for (let offset = 0; offset < pending.length; offset += 2) {
     signal.throwIfAborted();
@@ -455,7 +474,13 @@ export async function materializeAsyncGeneration(
             signal,
           );
           warnAspectRatioMismatch(row, result.dimensions);
-          return { ...output, ...result.dimensions };
+          return store.prepareImageOutput(
+            row.owner_id,
+            objects,
+            { ...output, ...result.dimensions },
+            result.bytes,
+            signal,
+          );
         } catch {
           retry ??= 'IMAGE_STORAGE_UNAVAILABLE';
         }

@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest';
 import { createCosStorage } from '../../src/integrations/cos.ts';
 import { generationFixture } from './fixture.ts';
 
-it.each(['valid', 'length', 'digest', 'etag', 'key', 'status'])(
+it.each(['valid', 'thumbnail', 'length', 'digest', 'etag', 'key', 'status'])(
   'adopts only matching successful COS PUT receipts without HEAD: %s',
   async (mutation) => {
     const f = await generationFixture();
@@ -27,6 +27,8 @@ it.each(['valid', 'length', 'digest', 'etag', 'key', 'status'])(
         bytes: Buffer.concat(chunks),
         sha256: parameters['x-cos-meta-sha256']!,
       });
+      if (mutation === 'thumbnail' && parameters.Key.startsWith('mio/thumbnails/'))
+        throw new Error('thumbnail PUT acknowledgement lost');
       return {
         statusCode: mutation === 'status' ? 201 : 200,
         ETag: mutation === 'etag' ? '"invalid etag"' : '"actual-put-etag"',
@@ -68,11 +70,22 @@ it.each(['valid', 'length', 'digest', 'etag', 'key', 'status'])(
       });
       await vi.waitFor(() => expect(checkpoint).toHaveBeenCalledOnce(), { timeout: 6000 });
       const [, outputs, state] = await first.promise;
-      expect(state).toBe(mutation === 'valid' ? 'completed' : 'materializing');
+      const published = mutation === 'valid' || mutation === 'thumbnail';
+      expect(state).toBe(published ? 'completed' : 'materializing');
       expect(f.transport).toHaveBeenCalledTimes(1);
-      if (mutation === 'valid') {
+      if (published) {
         expect(outputs).toHaveLength(2);
-        expect(put).toHaveBeenCalledTimes(2);
+        expect(put).toHaveBeenCalledTimes(4);
+        expect(put.mock.calls.filter(([p]) => p.Key.startsWith('mio/derived/'))).toHaveLength(2);
+        expect(
+          put.mock.calls.filter(
+            ([p]) =>
+              p.Key.startsWith('mio/thumbnails/') &&
+              p.ACL === 'private' &&
+              p.ContentType === 'image/webp',
+          ),
+        ).toHaveLength(2);
+        expect(f.objects.readImage).not.toHaveBeenCalled();
         expect(outputs.map(({ width, height, etag }) => ({ width, height, etag }))).toEqual([
           { width: 3, height: 2, etag: '"actual-put-etag"' },
           { width: 3, height: 2, etag: '"actual-put-etag"' },
@@ -96,7 +109,10 @@ it.each(['valid', 'length', 'digest', 'etag', 'key', 'status'])(
       expect(
         (await f.pool.query('SELECT count(*) FROM mio_image_outputs WHERE job_id=$1', [job.jobId]))
           .rows[0].count,
-      ).toBe(mutation === 'valid' ? '2' : '0');
+      ).toBe(published ? '2' : '0');
+      expect((await f.pool.query('SELECT * FROM mio_asset_thumbnails')).rowCount).toBe(
+        mutation === 'valid' ? 2 : 0,
+      );
     } finally {
       release.resolve();
       await f.close();

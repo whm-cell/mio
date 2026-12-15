@@ -94,6 +94,27 @@ describe('media contract', () => {
     }
     expect(parseMediaCommand(command()).inputs[0]?.etag).toBe('frozen-etag');
   });
+  it('accepts only the three derivative profiles in both requests and worker commands', () => {
+    const operation = 'video.derivatives';
+    for (const profile of ['poster', 'ordinary', 'canvas']) {
+      const parameters = { profile };
+      expect(parseMediaRequest({ ...request(operation), parameters }).parameters).toEqual(
+        parameters,
+      );
+      expect(parseMediaCommand({ ...command(), operation, parameters }).parameters).toEqual(
+        parameters,
+      );
+    }
+    for (const parameters of [{ profile: 'fast' }, { profile: 'poster', width: 1080 }, {}]) {
+      expect(() => parseMediaRequest({ ...request(operation), parameters })).toThrow(
+        'MEDIA_INPUT_INVALID',
+      );
+      expect(() => parseMediaCommand({ ...command(), operation, parameters })).toThrow(
+        'MEDIA_INPUT_INVALID',
+      );
+    }
+  });
+
   it('rejects caller paths, URLs, commands, duplicate inputs and oversized envelopes', () => {
     for (const parameters of [
       { path: '/tmp/a' },

@@ -5,8 +5,9 @@ import type {
   MediaExecutionResult,
   MediaFileExecutionContext,
 } from '../media-execution.ts';
-import { mediaError, primaryVideoEnd, probeInput } from './probe.ts';
+import { mediaError, primaryVideoEnd, probeFile, probeInput } from './probe.ts';
 
+const POSTER_MAX_EDGE = 720;
 const SEGMENT_SECONDS = 6;
 const CANVAS_SECONDS = 720;
 const CANVAS_SEGMENTS = 120;
@@ -231,6 +232,12 @@ async function preview(
     ],
   });
   await inspect(ctx, video, size, source.duration, source.hasAudio);
+  return [video, await extractPoster(ctx)];
+}
+
+// The ordinary and canvas plans use their verified preview. The standalone plan
+// decodes one frame from the original at its rotation- and SAR-adjusted size.
+async function extractPoster(ctx: MediaFileExecutionContext, size?: Size): Promise<LocalMediaFile> {
   const poster: LocalMediaFile = { name: 'poster.jpg', role: 'poster', contentType: 'image/jpeg' };
   await ctx.run({
     id: 'derivatives-poster',
@@ -241,9 +248,10 @@ async function preview(
       'error',
       '-xerror',
       '-i',
-      '@file:preview.mp4',
+      size ? '@file:input-0' : '@file:preview.mp4',
       '-map',
       '0:V:0',
+      ...(size ? ['-vf', `scale=${size.width}:${size.height},setsar=1`] : []),
       '-frames:v',
       '1',
       '-q:v',
@@ -253,7 +261,7 @@ async function preview(
       '@file:poster.jpg',
     ],
   });
-  return [video, poster];
+  return poster;
 }
 
 function entry(peak: number, size: Size, sub: LocalMediaFile): string {
@@ -546,6 +554,18 @@ export async function executeDerivatives(
   const probe: MediaProbe = await probeInput(0, ctx);
   if (!probe.hasVideo || !probe.width || !probe.height || probe.durationSeconds <= 0)
     throw mediaError('INPUT_INVALID');
+  if (command.parameters.profile === 'poster') {
+    const scale = Math.min(1, POSTER_MAX_EDGE / Math.max(probe.width, probe.height));
+    const size = {
+      width: Math.max(1, Math.round(probe.width * scale)),
+      height: Math.max(1, Math.round(probe.height * scale)),
+    };
+    const poster = await extractPoster(ctx, size);
+    const image = await probeFile(poster.name, 'verify-poster', ctx);
+    if (image.videoCodec !== 'mjpeg' || image.width !== size.width || image.height !== size.height)
+      invalid();
+    return { files: [poster], data: { probe } };
+  }
   const canvas = command.parameters.profile === 'canvas';
   if (canvas && probe.durationSeconds > CANVAS_SECONDS) throw mediaError('INPUT_TOO_LONG');
   const duration = await primaryVideoEnd(probe, ctx);

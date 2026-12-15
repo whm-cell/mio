@@ -11,8 +11,9 @@ import { compileSubjectPrompt } from './subject-compiler.ts';
 import { syncDramaReferences } from './references.ts';
 import { markHistorySourceDeleted } from '../asset-library/history.ts';
 import type { GenerationService } from '../generations/image/service.ts';
+import { preflightBusinessImageRoute } from '../generations/image/admission.ts';
 import { assertSceneRouteAvailable } from '../providers/service.ts';
-import type { SceneRouteProvider } from '../providers/service.ts';
+import type { ProviderService, SceneRouteProvider } from '../providers/service.ts';
 import { dramaImageTaskRoute } from './script-contracts.ts';
 import { candidateEditReplayInput } from './subject-contracts.ts';
 import type {
@@ -35,7 +36,12 @@ export class SubjectImageStore {
     this.subjects = subjects;
   }
 
-  create(ownerId: string, id: string, input: SubjectGenerationInput | SubjectBatchGenerationInput) {
+  create(
+    ownerId: string,
+    id: string,
+    input: SubjectGenerationInput | SubjectBatchGenerationInput,
+    providers?: Pick<ProviderService, 'snapshotImage'>,
+  ) {
     const { db } = this.subjects;
     return db.write(ownerId, (client) =>
       db.replay(client, ownerId, `subject-images:${id}`, input.requestId, input, async () => {
@@ -107,6 +113,13 @@ export class SubjectImageStore {
             },
           };
         });
+        if (providers && targets.length > 0) {
+          const snapshot = await providers.snapshotImage({ userId: ownerId }, input.modelRef);
+          const count = batch ? 0 : (targets[0]!.parameters.imageAssetIds?.length ?? 0);
+          preflightBusinessImageRoute(snapshot, input.parameters, count, {
+            allowGroupSeries: false,
+          });
+        }
         return this.insert(
           client,
           ownerId,

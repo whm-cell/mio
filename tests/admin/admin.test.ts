@@ -436,6 +436,14 @@ it('seeds dynamic DB protocol templates once, supports full template CRUD, and n
   expect(
     list1.items.filter(({ routeTemplate }) => routeTemplate.operation === 'image.generate'),
   ).toHaveLength(7);
+  expect(list1.items.find((item) => item.templateKey === 'kling-omni')).toMatchObject({
+    description: expect.stringContaining('10 张'),
+    routeTemplate: {
+      submitPath: '/kling/v1/images/omni-image',
+      paramSpec: { maxReferenceImages: 10, allowGenerateReferences: true, maxN: 1 },
+      requestDefaults: { referenceFormat: 'image_list' },
+    },
+  });
   expect(list1.items.find((item) => item.templateKey === 'kling-expand')).toMatchObject({
     label: '可灵 Kling 原生扩图异步模板',
     routeTemplate: {

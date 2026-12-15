@@ -293,6 +293,66 @@ it.each([
   expect((await f.pool.query(select)).rows).toEqual(saved);
 });
 
+it.each(['system-seed', 'fixture-admin', 'deleted'])(
+  'upgrades only the default Kling Omni template once and preserves published routes (%s)',
+  async (owner) => {
+    const key = 'kling_omni_multi_reference_v1';
+    const route = findFixtureRoute('image-kling-v3-omni', 'image.generate');
+    const f = await providerSqlFixture([route.rawModelId]);
+    await f.store.importRoutes([route]);
+    const published = async () =>
+      (
+        await f.pool.query(
+          "SELECT * FROM mio_provider_model_routes WHERE raw_model_id=$1 AND operation='image.generate'",
+          [route.rawModelId],
+        )
+      ).rows[0]!;
+    const original = await published();
+    expect(original.param_spec.maxReferenceImages).toBe(1);
+    const template = async () =>
+      (
+        await f.pool.query(
+          "SELECT * FROM mio_admin_route_templates WHERE template_key='kling-omni'",
+        )
+      ).rows[0];
+    const fresh = await template();
+    expect(fresh.route_template.paramSpec.maxReferenceImages).toBe(10);
+    if (owner === 'deleted') {
+      await f.pool.query("DELETE FROM mio_admin_route_templates WHERE template_key='kling-omni'");
+    } else {
+      await f.pool.query(
+        `UPDATE mio_admin_route_templates
+          SET updated_by=$1,description='旧说明',sort_order=73,
+              route_template=jsonb_set(route_template,'{paramSpec,maxReferenceImages}','1')
+          WHERE template_key='kling-omni'`,
+        [owner],
+      );
+    }
+    const before = await template();
+    await f.pool.query('DELETE FROM mio_admin_seed_history WHERE seed_key=$1', [key]);
+    await f.pool.query(adminSchemaSQL);
+    const migrated = await template();
+    expect(migrated).toEqual(
+      owner === 'system-seed'
+        ? {
+            ...before,
+            route_template: fresh.route_template,
+            description: fresh.description,
+            updated_at: expect.any(Date),
+          }
+        : before,
+    );
+    const migration = async () =>
+      (await f.pool.query('SELECT * FROM mio_admin_seed_history WHERE seed_key=$1', [key])).rows;
+    const applied = await migration();
+    expect(applied).toEqual([{ seed_key: key, applied_at: expect.any(Date) }]);
+    await f.pool.query(adminSchemaSQL);
+    expect(await template()).toEqual(migrated);
+    expect(await migration()).toEqual(applied);
+    expect(await published()).toEqual(original);
+  },
+);
+
 it('strips legacy Volcengine/OpenAI protocol defaults from system-seed templates once without touching custom templates or published routes', async () => {
   const seedKey = 'route_templates_image_protocol_cleanup_v1';
   const f = await providerSqlFixture(['doubao-seedream-5-5-261028']);

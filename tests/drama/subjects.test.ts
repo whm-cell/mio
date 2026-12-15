@@ -3711,6 +3711,98 @@ it('repairs subject fields only once and never resends an unknown structured req
   expect(f.modelRequests.length - before).toBe(1);
 });
 
+it('checks subject and batch image routes before admitting new work, leaving reference failures to individual batch items', async () => {
+  const p = await project();
+  const good = await subject(p.id);
+  const bad = await subject(p.id, { name: '带参考图的角色' });
+  const assetIds = [await f.asset(), await f.asset()];
+  await json(
+    await call(
+      path(bad.id) + '/references',
+      {
+        baseRevision: bad.revision,
+        assetIds,
+        primaryAssetId: assetIds[0],
+      },
+      'PUT',
+    ),
+  );
+  const provider = vi.mocked(createProviderService).mock.results.at(-1)!.value as ReturnType<
+    typeof createProviderService
+  >;
+  const single = path(good.id) + '/generations';
+  const batch = '/api/v1/drama-projects/' + p.id + '/subject-generations';
+  const ark = await f.imageModel(f.owner.userId, 'doubao-seedream-4.5');
+  const snapshot = vi.spyOn(provider, 'snapshotImage');
+  const before = f.imageTransport.mock.calls.length;
+  try {
+    for (const endpoint of [single, batch]) {
+      const base = { baseRevision: endpoint === batch ? p.revision : good.revision, modelRef: ark };
+      for (const parameters of [{ quality: 'high' }, { n: -1 }, { aspect_ratio: '1:1' }]) {
+        expect(
+          await json(await call(endpoint, { ...base, requestId: randomUUID(), parameters }), 400),
+        ).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
+      }
+      expect(
+        await json(
+          await call(endpoint, { ...base, requestId: randomUUID(), parameters: { n: 2 } }),
+          409,
+        ),
+      ).toMatchObject({ error: { code: 'IMAGE_OPERATION_UNSUPPORTED' } });
+    }
+    const modelRef = await f.imageModel();
+    const route = findFixtureRoute('gpt-image-2', 'image.generate');
+    await provider.importRoutes([
+      { ...route, paramSpec: { ...route.paramSpec, maxReferenceImages: 1 } },
+    ]);
+    expect(
+      await json(
+        await call(path(bad.id) + '/generations', {
+          requestId: randomUUID(),
+          baseRevision: (await get(bad.id)).revision,
+          modelRef,
+        }),
+        409,
+      ),
+    ).toMatchObject({ error: { code: 'IMAGE_OPERATION_UNSUPPORTED' } });
+    expect(snapshot).toHaveBeenCalledTimes(9);
+    expect(f.imageTransport).toHaveBeenCalledTimes(before);
+    expect(
+      (await f.pool.query('SELECT id FROM mio_drama_tasks WHERE project_id=$1', [p.id])).rows,
+    ).toEqual([]);
+
+    const input = { requestId: randomUUID(), baseRevision: p.revision, modelRef };
+    const admitted = await json<Task>(await call(batch, input), 202);
+    const settled = await task(p.id, admitted.id);
+    expect(settled.output).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          subjectId: bad.id,
+          status: 'failed',
+          errorCode: 'IMAGE_OPERATION_UNSUPPORTED',
+        }),
+        expect.objectContaining({ subjectId: good.id, status: 'succeeded' }),
+      ]),
+    );
+    expect(f.imageTransport).toHaveBeenCalledTimes(before + 1);
+    snapshot.mockClear();
+    expect(await json(await call(batch, input), 202)).toMatchObject({ id: admitted.id });
+    const empty = await json<Task>(
+      await call(batch, {
+        ...input,
+        requestId: randomUUID(),
+        subjectIds: [],
+        parameters: { n: 0 },
+      }),
+      202,
+    );
+    expect((await task(p.id, empty.id)).state).toBe('succeeded');
+    expect(snapshot).not.toHaveBeenCalled();
+  } finally {
+    snapshot.mockRestore();
+  }
+});
+
 it('filters finalized subjects at batch admission and keeps other successes when one image admission fails', async () => {
   const p = await project();
   const finalized = await subject(p.id, { name: '已定稿' });

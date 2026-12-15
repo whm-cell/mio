@@ -183,7 +183,7 @@ export function registerVendorRoutingCases() {
         {
           supportedOperations: ['generate', 'edit'],
           requiresAsync: true,
-          maxReferenceImages: 1,
+          maxReferenceImages: 10,
           allowGenerateReferences: true,
           async: { operations: ['generate', 'edit'], maxQueries: 12, maxAgeSeconds: 300 },
         },
@@ -635,7 +635,7 @@ export function registerVendorRoutingCases() {
           requiresAsync: true,
           allowedAspectRatios: ['16:9', 'auto'],
           maxN: 9,
-          maxReferenceImages: 2,
+          maxReferenceImages: 10,
           allowGenerateReferences: true,
           async: { operations: ['generate', 'edit'], maxQueries: 12, maxAgeSeconds: 600 },
         },
@@ -698,7 +698,7 @@ export function registerVendorRoutingCases() {
       const singleRefSubmitted = await singleRefDriver.submit(
         {
           model: 'image-kling-v3',
-          prompt: 'reference mountain',
+          prompt: '参考图1 mountain',
           async: true,
           images: [assetRef('image/png')],
         },
@@ -710,7 +710,7 @@ export function registerVendorRoutingCases() {
         url: 'https://api.onelinkai.cloud/kling/v1/images/generations',
         body: {
           model_name: 'image-kling-v3',
-          prompt: 'reference mountain',
+          prompt: '参考图1 mountain',
           n: 1,
           image: Buffer.from(PNG_BYTES).toString('base64'),
         },
@@ -735,9 +735,9 @@ export function registerVendorRoutingCases() {
       const omniDriver = defaultRouteAsyncTransport(
         omniRoute,
         transport,
-        async () => PNG_BYTES,
+        async (ref) => (ref.contentType === 'image/png' ? PNG_BYTES : JPEG_BYTES),
         mockDownload(PNG_BYTES),
-      );
+      )!;
       const omniProto = createRoutedImageProtocol(
         omniRoute,
         'edit',
@@ -748,10 +748,10 @@ export function registerVendorRoutingCases() {
       const editInput: ImageInput = {
         model: 'image-kling-v3-omni',
         operation: 'edit',
-        prompt: 'make winter',
+        prompt: '参考图2和参考图1，参考图2。参考图0、参考图3、参考图10、<<<image_1>>>',
         async: true,
         aspect_ratio: '16:9',
-        images: [assetRef('image/png'), assetRef('image/png')],
+        images: [assetRef('image/png'), assetRef('image/jpeg')],
       };
       const submitted = await omniProto.submitAsync(editInput, 'sk-kling');
       expect(submitted.state).toBe('submitted');
@@ -762,7 +762,25 @@ export function registerVendorRoutingCases() {
       expect(imageList).toHaveLength(2);
       expect(imageList[0]?.image.startsWith('data:')).toBe(false);
       expect(imageList[0]?.image).toBe(Buffer.from(PNG_BYTES).toString('base64'));
-      expect(imageList[1]?.image).toBe(Buffer.from(PNG_BYTES).toString('base64'));
+      expect(imageList[1]?.image).toBe(Buffer.from(JPEG_BYTES).toString('base64'));
+      expect(posts[2]?.body.prompt).toBe(
+        '<<<image_2>>>和<<<image_1>>>，<<<image_2>>>。参考图0、参考图3、参考图10、<<<image_1>>>',
+      );
+      expect(editInput.prompt).toContain('参考图2和参考图1');
+      const ten = {
+        ...editInput,
+        images: Array.from({ length: 10 }, () => assetRef()),
+        prompt: '参考图10 参考图11',
+      };
+      expect((await omniProto.submitAsync(ten, 'sk-kling')).state).toBe('submitted');
+      expect(posts[3]?.body.prompt).toBe('<<<image_10>>> 参考图11');
+      await omniDriver.submit(
+        { model: editInput.model, async: true, prompt: '参考图1' },
+        'sk-kling',
+        new AbortController().signal,
+      );
+      expect(posts[4]?.body.prompt).toBe('参考图1');
+      expect(posts[4]?.body).not.toHaveProperty('image_list');
 
       const queried = await omniProto.queryAsync(editInput, 'sk-kling', 'kling_omni_1', 1);
       expect(queried.state).toBe('returned');

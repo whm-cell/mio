@@ -455,6 +455,8 @@
 
 `pnpm admin:migrate --apply` 以 `route_templates_image_resolution_matrix_v2` 更新 `updated_by='system-seed'` 的图片模板，并以 `route_templates_image_protocol_cleanup_v1` 清理 `seedream-5`、`seedream-5-pro`、`openai-images` 系统种子模板中不再参与设定的 `sequentialImageGeneration`、`stream` 与 `responseFormat` 键。OpenAI 系列系统模板提供 1K、2K、3K、4K 四档与 8 种画幅。仅在旧矩阵迁移键尚未登记时补种 `seedream-5-pro`，使用 `ON CONFLICT DO NOTHING`。已修改的模板按管理员保存的内容保留。已完成相应种子迁移的模板删除后仍保持删除，已发布的业务路由由管理员单独维护。
 
+`kling-omni` 系统模板以 `image_list` 接收最多 10 张参考图，输出上限仍为 1 张。迁移键 `kling_omni_multi_reference_v1` 仅对已有的 `system-seed` 生图模板执行一次更新。原参考格式为 `image_list` 且上限仍为 1 时，将 `paramSpec.maxReferenceImages` 调整为 10 并同步说明。保留管理员修改，不补建已删除模板。已发布的 `image-kling-v3-omni` 路由需在管理台单独确认和调整参考图上限。
+
 旧版升级还可清理系统种子聊天模板的历史默认输出预算，并以 `route_templates_video_voice_v1` 补充视频与语音原厂协议模板。聊天迁移仅清理 `openai-chat` 和 `anthropic-messages` 中操作为 `chat`、写入者为 `system-seed` 且值为 4096 的字段，并将结果写入种子历史。
 
 错误：见共同约定。

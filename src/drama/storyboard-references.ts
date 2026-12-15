@@ -83,14 +83,19 @@ export function syncCreationForm(
   );
 }
 
-const mentionedSubject = /@\[([^\[\]\r\n]*)\]/gu;
+export function replaceSubjectMentions(
+  text: string,
+  replace: (id: string, match: string) => string,
+): string {
+  return text.replace(/@\[([^\[\]\r\n]*)\]/gu, (match, id: string) => replace(id, match));
+}
 
 export function mapShotReferences(
   fields: ShotFields,
   map: (id: string) => string | undefined,
 ): ShotFields {
   const text = (value: string) =>
-    value.replace(mentionedSubject, (match, id: string) => {
+    replaceSubjectMentions(value, (id, match) => {
       const mapped = map(id);
       return mapped === undefined ? match : '@[' + mapped + ']';
     });

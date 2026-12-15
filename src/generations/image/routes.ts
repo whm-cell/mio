@@ -680,15 +680,8 @@ export function validateImageInputByRoute(input: ImageInput, route: ImageRouteCo
     !imagePromptWithinBudget(input.prompt)
   )
     return false;
-  if (input.async !== undefined && typeof input.async !== 'boolean') return false;
   const operation = input.operation ?? 'generate';
   const spec = route.paramSpec;
-  if (!spec.supportedOperations.includes(operation)) return false;
-  if (route.requiresAsync && input.async !== true) return false;
-  if (!route.requiresAsync && input.async !== undefined) {
-    if (spec.async === null) return false;
-    if (input.async === true && !spec.async.operations.includes(operation)) return false;
-  }
   if (input.image !== undefined && input.images !== undefined) return false;
   if (input.image !== undefined && !validImageAssetRef(input.image)) return false;
   if (
@@ -723,6 +716,26 @@ export function validateImageInputByRoute(input: ImageInput, route: ImageRouteCo
   )
     return false;
   if (operation !== 'outpaint' && input.geometry !== undefined) return false;
+  return validateImageScalarParameters(input, route);
+}
+
+export function usesSequentialGroupSeries(route: Pick<ImageRouteConfig, 'driver'>): boolean {
+  return route.driver === 'volcengine-ark-images';
+}
+
+export function validateImageScalarParameters(
+  input: Omit<ImageInput, 'model' | 'prompt'>,
+  route: ImageRouteConfig,
+): boolean {
+  if (input.async !== undefined && typeof input.async !== 'boolean') return false;
+  const operation = input.operation ?? 'generate';
+  const spec = route.paramSpec;
+  if (!spec.supportedOperations.includes(operation)) return false;
+  if (route.requiresAsync && input.async !== true) return false;
+  if (!route.requiresAsync && input.async !== undefined) {
+    if (spec.async === null) return false;
+    if (input.async === true && !spec.async.operations.includes(operation)) return false;
+  }
   if (
     input.n !== undefined &&
     (spec.allowExplicitN === false ||

@@ -50,6 +50,7 @@ async function buildOpenAiEditFormData(
   const form = new FormData();
   form.set('model', input.model);
   form.set('prompt', input.prompt);
+  if (input.input_fidelity !== undefined) form.set('input_fidelity', input.input_fidelity);
   if (providerKind === 'onelink') form.set('response_format', 'b64_json');
   const imageField = refs.length === 1 ? 'image' : 'image[]';
   for (const ref of refs) {

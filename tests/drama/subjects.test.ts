@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import sharp from 'sharp';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { dramaFixture } from './fixture.ts';
 import type { ProjectRow, EpisodeRow, WorkspaceRow } from '../../src/drama/contracts.ts';
@@ -3207,6 +3208,15 @@ it('admits masked subject edits through the platform scene and replays the accep
   const s = await subject(p.id);
   const endpoint = path(s.id) + '/candidate-edits';
   const modelRef = await f.imageModel();
+  // The source doubles as the mask. Only the first pixel is editable.
+  const shared = await sharp(Buffer.from([1, 2, 3, 0, 4, 5, 6, 255]), {
+    raw: { width: 2, height: 1, channels: 4 },
+  })
+    .png()
+    .toBuffer();
+  f.imageTransport.mockResolvedValueOnce(
+    Response.json({ data: [{ b64_json: shared.toString('base64') }] }),
+  );
   const generated = await json<Task>(
     await call(path(s.id) + '/generations', {
       requestId: randomUUID(),
@@ -3272,9 +3282,20 @@ it('admits masked subject edits through the platform scene and replays the accep
     expect(edited).toMatchObject({ source: 'edited', displayPrompt: null });
     const form = f.imageTransport.mock.calls.at(-1)![1]?.body as FormData;
     expect(form.get('model')).toBe(rawModelId);
+    expect(form.get('prompt')).toBe(
+      request.instruction +
+        '\n\n严格仅在蒙版透明区域内执行上述修改，使修改内容在尺寸、透视、光影与材质上和原图自然协调；蒙版外的所有区域（包括画面的其他人物、视角与背景）必须与原图保持完全一致，不得改动。',
+    );
+    expect(form.get('input_fidelity')).toBe('high');
+    expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(original);
     const mask = form.get('mask') as File;
     expect(mask.type).toBe('image/png');
-    expect(Buffer.from(await mask.arrayBuffer())).toEqual(original);
+    const sent = await sharp(Buffer.from(await mask.arrayBuffer()))
+      .raw()
+      .toBuffer();
+    expect([...sent]).toEqual([255, 255, 255, 0, 0, 0, 0, 255]);
+    const output = await sharp(f.objects.putImage.mock.calls.at(-1)![1]).raw().toBuffer();
+    expect([...output]).toEqual([119, 153, 187, 255, 4, 5, 6, 255]);
     await f.pool.query(
       "UPDATE mio_provider_scene_bindings SET enabled=false,revision=2 WHERE scene_key='image.inpaint'",
     );

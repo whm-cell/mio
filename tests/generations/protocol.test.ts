@@ -959,7 +959,7 @@ describe('Routed vendor image protocols', () => {
     expect(read).not.toHaveBeenCalled();
     expect(transport).not.toHaveBeenCalled();
     const result = await protocol.submit(
-      { ...parameters, aspect_ratio: '3:2', size: '1536x1024' },
+      { ...parameters, aspect_ratio: '3:2', size: '1536x1024', input_fidelity: 'high' },
       key,
     );
     expect(result).toEqual({ state: 'returned', images: [{ base64: 'YWJj' }] });
@@ -974,6 +974,7 @@ describe('Routed vendor image protocols', () => {
     expect(form.get('prompt')).toBe(input.prompt);
     expect(form.get('response_format')).toBe('b64_json');
     expect(form.get('quality')).toBe('high');
+    expect(form.get('input_fidelity')).toBe('high');
     expect(form.get('size')).toBe('1536x1024');
     expect(form.get('aspect_ratio')).toBeNull();
     expect(form.getAll('image')).toHaveLength(1);
@@ -1046,6 +1047,7 @@ describe('Routed vendor image protocols', () => {
       await Promise.all(files.map(async (file) => Buffer.from(await file.arrayBuffer()))),
     ).toEqual([firstBytes, secondBytes]);
     expect(form.get('mask')).toBeNull();
+    expect(form.has('input_fidelity')).toBe(false);
     expect(form.get('geometry')).toBe(JSON.stringify({ left: 16, top: 0, right: 32, bottom: 0 }));
     const payload = await wire.text();
     for (const ref of [first, second]) {
@@ -1080,7 +1082,10 @@ describe('Routed vendor image protocols', () => {
     };
     const protocol = createRoutedImageProtocol(route, 'generate', transport);
     expect(
-      await protocol.submit({ ...input, ...options, operation: 'generate', async: false }, key),
+      await protocol.submit(
+        { ...input, ...options, operation: 'generate', async: false, input_fidelity: 'low' },
+        key,
+      ),
     ).toEqual({ state: 'returned', images: [{ base64: 'YWJj' }] });
     expect(validateImageInputByRoute({ ...input, aspect_ratio: '9:16' }, route)).toBe(false);
     expect(transport).toHaveBeenCalledOnce();
@@ -1088,6 +1093,7 @@ describe('Routed vendor image protocols', () => {
     expect(url).toBe('https://api.onelinkai.cloud/v1/images/generations');
     expect(request?.redirect).toBe('error');
     expect(JSON.parse(request?.body as string)).toEqual({ ...input, ...options });
+    expect(JSON.parse(request?.body as string)).not.toHaveProperty('input_fidelity');
     expect(request?.headers).toEqual({
       Authorization: `Bearer ${key}`,
       'Content-Type': 'application/json',

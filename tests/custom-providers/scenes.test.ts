@@ -677,6 +677,8 @@ it('keeps a custom inpaint rejection on its single default without trying other 
   })
     .png()
     .toBuffer();
+  const scope =
+    '\r\n\r\n严格仅在蒙版透明区域内执行上述修改，使修改内容在尺寸、透视、光影与材质上和原图自然协调；蒙版外的所有区域（包括画面的其他人物、视角与背景）必须与原图保持完全一致，不得改动。';
   const observed: unknown[] = [];
   const { baseUrl } = await imageSupplier(async (request) => {
     const multipart = await new Response(request.body, {
@@ -690,12 +692,19 @@ it('keeps a custom inpaint rejection on its single default without trying other 
       path: request.path,
       auth: request.headers.authorization,
       model,
+      prompt,
+      fidelity: multipart.get('input_fidelity'),
       mask:
         mask instanceof File
-          ? { type: mask.type, bytes: Buffer.from(await mask.arrayBuffer()) }
+          ? {
+              type: mask.type,
+              pixels: await sharp(Buffer.from(await mask.arrayBuffer()))
+                .raw()
+                .toBuffer(),
+            }
           : null,
     });
-    if (prompt === 'single rejected')
+    if (prompt === 'single rejected' + scope)
       return { status: 429, json: { error: { message: 'fixture rate limit' } } };
     return { json: { data: [{ b64_json: f.bytes.toString('base64') }] } };
   });
@@ -778,12 +787,14 @@ it('keeps a custom inpaint rejection on its single default without trying other 
     status: 'rejected',
   });
   expect(observed).toEqual(
-    ['card-a/main', 'card-a/main'].map((model) => ({
+    ['successful default', 'single rejected'].map((prompt) => ({
       method: 'POST',
       path: '/a/v1/images/edits',
       auth: 'Bearer card-a-key',
-      mask: { type: 'image/png', bytes: maskBytes },
-      model,
+      mask: { type: 'image/png', pixels: Buffer.alloc(3 * 2 * 4, Buffer.from([255, 255, 255, 0])) },
+      model: 'card-a/main',
+      prompt: prompt + scope,
+      fidelity: 'high',
     })),
   );
   expect(f.oneLinkWire).not.toHaveBeenCalled();

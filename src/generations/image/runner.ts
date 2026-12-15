@@ -37,10 +37,41 @@ import type {
 } from './execution.ts';
 import type { GenerationStore } from './store.ts';
 import type { GenerationFiles } from './files.ts';
+import { compositeInpaint, inpaintWeights, prepareInpaint } from './mask.ts';
+import type { InpaintContext } from './mask.ts';
 import { materializeAsyncGeneration, materializeGeneration } from './materialize.ts';
 import type { AsyncImageMetrics } from './materialize.ts';
 
 const log = createLogger('app', 'generation-executor');
+const MAX_IMAGE_BYTES = 128 * 1024 * 1024;
+
+async function readInpaintResult(image: ImageResult): Promise<Buffer | null> {
+  if ('base64' in image) {
+    if (image.base64.length > 4 * Math.ceil(MAX_IMAGE_BYTES / 3)) return null;
+    const bytes = Buffer.from(image.base64, 'base64');
+    return bytes.length <= MAX_IMAGE_BYTES ? bytes : null;
+  }
+  let complete: Buffer | null = null;
+  try {
+    await image.download(async (response) => {
+      if (!response.ok || !response.body) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error('IMAGE_DOWNLOAD_FAILED');
+      }
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      for await (const chunk of response.body) {
+        size += chunk.byteLength;
+        if (size > MAX_IMAGE_BYTES) return;
+        chunks.push(chunk);
+      }
+      complete = Buffer.concat(chunks, size);
+    });
+  } catch {
+    if (!complete) throw new Error('IMAGE_DOWNLOAD_FAILED');
+  }
+  return complete;
+}
 
 export interface GenerationTransports {
   transport?: typeof fetch;
@@ -120,9 +151,41 @@ export function createGenerationRunner(
       await store.terminal(row, 'materialization_failed', 'IMAGE_STORAGE_UNAVAILABLE');
     }
   };
-  const returned = async (row: GenerationExecution, images: (ImageResult | null)[]) => {
+  const returned = async (
+    row: GenerationExecution,
+    images: (ImageResult | null)[],
+    inpaint?: InpaintContext,
+  ) => {
     let stored;
     try {
+      if (inpaint) {
+        const weight = await inpaintWeights(inpaint);
+        for (const [index, image] of images.entries()) {
+          if (!image) continue;
+          let bytes;
+          try {
+            bytes = await readInpaintResult(image);
+          } catch (error) {
+            if (
+              index === 0 ||
+              !(error instanceof Error) ||
+              error.message !== 'IMAGE_DOWNLOAD_FAILED'
+            )
+              throw error;
+            // Let receive persist the composite prefix and stop at the same failure without another GET.
+            images.splice(index, images.length - index, { download: () => Promise.reject(error) });
+            break;
+          }
+          // Re-encoding must not turn an unsupported upstream container into a valid PNG.
+          const png =
+            bytes &&
+            (['image/png', 'image/jpeg', 'image/webp'] as const).some((type) =>
+              matchesImageSignature(bytes, type),
+            ) &&
+            (await compositeInpaint(inpaint, weight, bytes).catch(() => null));
+          images[index] = png ? { base64: png.toString('base64'), format: 'png' } : null;
+        }
+      }
       stored = await files.receive(
         row.id,
         row.command.messageId,
@@ -235,6 +298,26 @@ export function createGenerationRunner(
       await store.terminal(row, 'rejected', 'IMAGE_INPUT_INVALID');
       return;
     }
+    let upstreamInput = input;
+    let upstreamReader = reader;
+    let inpaint: InpaintContext | undefined;
+    if (row.command.sceneRouting?.sceneKey === 'image.inpaint' && refs.length === 1 && input.mask) {
+      const prepared = await prepareInpaint(
+        await reader(refs[0]!, bounded),
+        await reader(input.mask, bounded),
+        input.prompt,
+      ).catch(() => null);
+      if (!prepared) {
+        await store.terminal(row, 'rejected', 'IMAGE_INPUT_INVALID');
+        return;
+      }
+      inpaint = prepared.context;
+      // A shared asset can play both roles. Only the mask reference gets the normalized bytes.
+      const mask = { ...input.mask };
+      upstreamInput = { ...input, mask, prompt: prepared.prompt, input_fidelity: 'high' };
+      upstreamReader = async (ref, signal) =>
+        ref === mask ? prepared.maskPng : reader(ref, signal);
+    }
     if (row.command.expiresAt <= epochMs() || stop.aborted) {
       await store.terminal(row, 'rejected', 'IMAGE_CREDENTIAL_UNAVAILABLE');
       return;
@@ -264,7 +347,7 @@ export function createGenerationRunner(
     const transport = transports.transport ? outbound : singleUseSubmissionFetch(outbound);
     let sent = false;
     let httpStatus: number | undefined;
-    const driver = protocol(row, reader, async (url, options) => {
+    const driver = protocol(row, upstreamReader, async (url, options) => {
       if (row.command.expiresAt <= epochMs() || stop.aborted) throw new Error('IMAGE_DEADLINE');
       sent = true;
       const response = await transport(url, options);
@@ -272,9 +355,9 @@ export function createGenerationRunner(
       return response;
     });
     const result = input.async
-      ? await driver.submitAsync(input, key, bounded)
-      : await driver.submit(input, key, bounded, reader);
-    if (result.state === 'returned') await returned(row, result.images);
+      ? await driver.submitAsync(upstreamInput, key, bounded)
+      : await driver.submit(upstreamInput, key, bounded, upstreamReader);
+    if (result.state === 'returned') await returned(row, result.images, inpaint);
     else if (result.state === 'submitted') await store.submitted(row, result.upstreamTaskId);
     else {
       const expiredBeforeSend = !sent && (row.command.expiresAt <= epochMs() || stop.aborted);

@@ -223,10 +223,14 @@ it.each([
   ['image.smart_upscale', 'webp', '3456x2304'],
   ['image.outpaint', 'png', null],
 ] as const)(
-  'submits %s once to custom OpenAI and stores the actual %s result',
+  'submits %s once to custom OpenAI and materializes the %s response',
   async (sceneKey, format, size) => {
     const f = await fixture();
-    const result = await sharp(f.bytes).resize(12, 8).toFormat(format).toBuffer();
+    const inpaint = sceneKey === 'image.inpaint';
+    const result = await (inpaint ? sharp(f.bytes).removeAlpha().negate() : sharp(f.bytes))
+      .resize(12, 8)
+      .toFormat(format)
+      .toBuffer();
     const wire = await imageSupplier(() => ({
       json: { data: [{ b64_json: result.toString('base64'), url: outputUrl }] },
     }));
@@ -244,8 +248,13 @@ it.each([
     await f.custom.patchModel(f.owner, card.id, model.modelKey, { isDefault: true });
     const service = await f.start();
     const { assetId: imageAssetId } = await f.addImageSource();
-    const mask =
-      sceneKey === 'image.inpaint' ? await sharp(f.bytes).negate().png().toBuffer() : undefined;
+    const mask = inpaint
+      ? await sharp(Buffer.from([1, 2, 3, 255, 4, 5, 6, 0, 7, 8, 9, 255]), {
+          raw: { width: 3, height: 1, channels: 4 },
+        })
+          .png()
+          .toBuffer()
+      : undefined;
     const target = { kind: 'scene', sceneKey } as const;
     const geometry = { left: 1, top: 0, right: 2, bottom: 0 };
     const parameters = { prompt: sceneKey, imageAssetId };
@@ -298,13 +307,21 @@ it.each([
     }).formData();
     expect(form.has('response_format')).toBe(false);
     expect(form.get('model')).toBe('shared-image-id');
-    expect(form.get('prompt')).toBe(sceneKey);
+    expect(form.get('prompt')).toBe(
+      inpaint
+        ? sceneKey +
+            '\r\n\r\n严格仅在蒙版透明区域内执行上述修改，使修改内容在尺寸、透视、光影与材质上和原图自然协调；蒙版外的所有区域（包括画面的其他人物、视角与背景）必须与原图保持完全一致，不得改动。'
+        : sceneKey,
+    );
+    expect(form.get('input_fidelity')).toBe(inpaint ? 'high' : null);
     expect(form.get('size')).toBe(size);
     expect(form.has('aspect_ratio')).toBe(false);
     expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(f.bytes);
-    if (sceneKey === 'image.inpaint') {
+    if (inpaint) {
       expect(form.get('mask')).toMatchObject({ type: 'image/png', name: 'mask.png' });
-      expect(Buffer.from(await (form.get('mask') as File).arrayBuffer())).toEqual(mask);
+      const sent = Buffer.from(await (form.get('mask') as File).arrayBuffer());
+      const row = Buffer.from([0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255]);
+      expect(await sharp(sent).raw().toBuffer()).toEqual(Buffer.concat([row, row]));
     } else expect(form.has('mask')).toBe(false);
     if (sceneKey === 'image.outpaint')
       expect(JSON.parse(String(form.get('geometry')))).toEqual(geometry);
@@ -314,19 +331,25 @@ it.each([
        JOIN mio_asset_history h ON h.asset_id=a.id WHERE a.id=$1 AND h.business_task_id=$2`,
       [job.assetIds[0], jobId],
     );
+    const outputFormat = inpaint ? 'png' : format;
+    const dimensions = inpaint ? { width: 3, height: 2 } : { width: 12, height: 8 };
     expect(rows).toEqual([
       {
-        raw_key: expect.stringMatching(new RegExp('[.]' + format + '$')),
-        content_type: 'image/' + format,
-        width: 12,
-        height: 8,
+        raw_key: expect.stringMatching(new RegExp('[.]' + outputFormat + '$')),
+        content_type: 'image/' + outputFormat,
+        ...dimensions,
       },
     ]);
     const stored = f.stored.get(rows[0]!.raw_key)!.bytes;
-    expect(stored).toEqual(result);
-    await expect(sharp(stored).raw().toBuffer({ resolveWithObject: true })).resolves.toMatchObject({
-      info: { width: 12, height: 8 },
-    });
+    const { data, info } = await sharp(stored).raw().toBuffer({ resolveWithObject: true });
+    expect(info).toMatchObject(dimensions);
+    if (inpaint) {
+      expect((await sharp(stored).metadata()).format).toBe('png');
+      const expected = await sharp(f.bytes).raw().toBuffer();
+      const edit = await sharp(result).resize(3, 2).ensureAlpha().raw().toBuffer();
+      for (const offset of [4, 16]) edit.copy(expected, offset, offset, offset + 4);
+      expect(data).toEqual(expected);
+    } else expect(stored).toEqual(result);
     expect(f.downloaded).not.toHaveBeenCalled();
     expect(f.oneLinkWire).not.toHaveBeenCalled();
   },

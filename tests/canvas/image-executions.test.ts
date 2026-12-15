@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import sharp from 'sharp';
 import { expect, it, vi } from 'vitest';
 import { startCanvasExecutions } from '../../src/canvas/execution-worker.ts';
 import { sha256Utf8 } from '@mio/foundation/hash';
@@ -618,6 +619,87 @@ it('keeps sparse output indexes, uses the checkpoint recovery path, and does not
   }
 }, 35000);
 
+async function canvasMask() {
+  return sharp(Buffer.from([1, 2, 3, 255, 4, 5, 6, 0, 7, 8, 9, 255]), {
+    raw: { width: 3, height: 1, channels: 4 },
+  })
+    .png()
+    .toBuffer();
+}
+
+it('repaints only the selected pixels of a single canvas image', async () => {
+  const f = await generationFixture();
+  let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
+  try {
+    const images = await f.start();
+    await bindImageSceneFixture(f.pool, f.provider, 'image.inpaint', [
+      { ...findFixtureRoute('gpt-image-2', 'image.generate'), rawModelId: 'canvas-repaint' },
+    ]);
+    api = await serveCanvas(
+      f.database.url,
+      f.actor,
+      randomUUID(),
+      false,
+      undefined,
+      images,
+      f.objects,
+      undefined,
+      undefined,
+      f.provider,
+    );
+    const { firstCanvasId } = await api.project();
+    const path = 'canvases/' + firstCanvasId;
+    const source = await f.addImageSource();
+    const mask = await f.addImageSource(await canvasMask());
+    await f.pool.query("UPDATE mio_assets SET staging_key='mio/staging/'||id WHERE owner_id=$1", [
+      f.actor.userId,
+    ]);
+    const updated = await api.request(path, 'PATCH', {
+      requestId: randomUUID(),
+      baseRevision: 0,
+      document: document([node('paint', 'image', { references: [{ assetId: source.assetId }] })]),
+    });
+    expect(updated.status, await updated.clone().text()).toBe(200);
+    const red = await sharp({ create: { width: 3, height: 2, channels: 4, background: '#ff0000' } })
+      .png()
+      .toBuffer();
+    f.transport.mockResolvedValueOnce(
+      Response.json({ data: [{ b64_json: red.toString('base64') }] }),
+    );
+    const response = await api.request(path + '/executions', 'POST', {
+      requestId: randomUUID(),
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      nodeId: 'paint',
+      operation: 'image.edit',
+      parameters: { prompt: '消除笔', maskAssetId: mask.assetId },
+    });
+    expect(response.status, await response.clone().text()).toBe(202);
+    const { executionId } = await response.json();
+    await expect
+      .poll(async () => (await api!.request(path + '/executions/' + executionId)).json(), {
+        timeout: 7000,
+      })
+      .toMatchObject({ status: 'succeeded' });
+    expect(f.transport).toHaveBeenCalledOnce();
+    const form = f.transport.mock.calls[0]![1]!.body as FormData;
+    expect(form.get('prompt')).toBe(
+      '消除笔\n\n严格仅在蒙版透明区域内执行上述修改，使修改内容在尺寸、透视、光影与材质上和原图自然协调；蒙版外的所有区域（包括画面的其他人物、视角与背景）必须与原图保持完全一致，不得改动。',
+    );
+    expect(form.get('input_fidelity')).toBe('high');
+    expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(f.bytes);
+    const sent = Buffer.from(await (form.get('mask') as File).arrayBuffer());
+    const maskRow = Buffer.from([0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255]);
+    expect(await sharp(sent).raw().toBuffer()).toEqual(Buffer.concat([maskRow, maskRow]));
+    const output = vi.mocked(f.objects.putImage!).mock.calls[0]![1];
+    const row = Buffer.from([119, 153, 187, 255, 255, 0, 0, 255, 119, 153, 187, 255]);
+    expect(await sharp(output).raw().toBuffer()).toEqual(Buffer.concat([row, row]));
+  } finally {
+    await api?.stopExecutions();
+    await f.close();
+  }
+});
+
 it('uses stored slot order, delegates a PNG mask, and records a client transform atomically', async () => {
   const f = await generationFixture();
   let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
@@ -658,8 +740,12 @@ it('uses stored slot order, delegates a PNG mask, and records a client transform
     const { projectId, firstCanvasId } = await api.project();
     const path = 'canvases/' + firstCanvasId;
     const executions = path + '/executions';
+    const maskBytes = await canvasMask();
     const [left, right, mask, transformed, mislabeled, foreign, wrongType] = await Promise.all([
-      ...Array.from({ length: 4 }, () => f.addImageSource()),
+      f.addImageSource(),
+      f.addImageSource(),
+      f.addImageSource(maskBytes),
+      f.addImageSource(),
       f.addImageSource(Buffer.alloc(128, 1)),
       f.addImageSource(),
       f.addImageSource(f.bytes, 'image/jpeg'),
@@ -742,7 +828,8 @@ it('uses stored slot order, delegates a PNG mask, and records a client transform
       expect(form.get('model')).toBe(sceneModel);
       const maskFile = form.get('mask') as File;
       expect(maskFile.type).toBe('image/png');
-      expect(Buffer.from(await maskFile.arrayBuffer())).toEqual(f.bytes);
+      expect(Buffer.from(await maskFile.arrayBuffer())).toEqual(maskBytes);
+      expect(form.has('input_fidelity')).toBe(false);
       expect(form.get('prompt')).toBe(
         '按蒙版改图\n\n<mio_material name="edit-text">局部 &lt;标记&gt;&amp;线条</mio_material>',
       );

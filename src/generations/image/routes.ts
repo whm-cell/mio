@@ -53,6 +53,7 @@ export interface ImageInput {
   image?: ImageAssetRef;
   images?: ImageAssetRef[];
   mask?: ImageAssetRef;
+  input_fidelity?: 'high' | 'low';
   geometry?: ImageGeometry;
   n?: number;
   background?: 'transparent' | 'opaque' | 'auto';

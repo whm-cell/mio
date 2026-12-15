@@ -5,11 +5,13 @@ import { epochMs } from '@mio/foundation/time';
 import {
   IMAGE_GEOMETRY_EDGES,
   IMAGE_MAX_MESSAGE_BYTES,
+  KLING_EXPAND_PATHS,
   WORKBENCH_IMAGE_PARAMETER_KEYS,
   imagePromptWithinBudget,
   canonicalImageRouteConfig,
   canonicalImageValue,
   isImageDriver,
+  isKlingExpandRoute,
   isSmartUpscaleSize,
   isValidImageAssetObjectKey,
   imageReferencesWithinBudget,
@@ -30,6 +32,7 @@ import type {
 } from './contracts.ts';
 import { ProviderError } from '../../providers/contracts.ts';
 import { modelReference } from '../../providers/catalog.ts';
+import { deriveImageCapabilityMetadata } from '../../providers/onelink/router.ts';
 import type { ImageAdmissionSnapshot } from '../../providers/contracts.ts';
 import type { ProviderService } from '../../providers/service.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
@@ -153,7 +156,99 @@ function referenceOperation(supportsEdit: boolean | null, allowGenerateReference
   return !supportsEdit && allowGenerateReferences ? 'generate' : 'edit';
 }
 
-function smartUpscaleParameters(
+function adaptOneLinkScene(
+  sceneKey: string,
+  route: ImageRouteConfig,
+  intent: ImageRequestParameters,
+):
+  | { route: ImageRouteConfig; options: ImageRequestParameters; operation: ImageOperation }
+  | undefined {
+  const { driver, paramSpec: spec } = route;
+  if (sceneKey === 'image.outpaint' && driver === 'kling-images') {
+    return {
+      operation: 'outpaint',
+      options: { ...intent, async: true },
+      route: {
+        ...route,
+        ...KLING_EXPAND_PATHS.onelink,
+        editPath: null,
+        requiresAsync: true,
+        requestDefaults: { referenceFormat: 'image' },
+        paramSpec: {
+          ...spec,
+          requiresAsync: true,
+          supportedOperations: ['outpaint'],
+          maxReferenceImages: 1,
+          allowGenerateReferences: false,
+          allowMaskPng: false,
+          allowOutpaintGeometry: true,
+          allowedSizes: null,
+          resolutionSizeMap: null,
+          allowedAspectRatios: [],
+          async: {
+            operations: ['outpaint'],
+            maxQueries: spec.async?.maxQueries ?? 120,
+            maxAgeSeconds: spec.async?.maxAgeSeconds ?? 600,
+          },
+        },
+      },
+    };
+  }
+
+  const upscale = sceneKey === 'image.smart_upscale';
+  const openai = driver === 'openai-images';
+  // Only synchronous OpenAI edits can carry a mask or non-Kling pixel geometry.
+  if (!upscale && (!openai || route.requiresAsync)) return undefined;
+  if (sceneKey === 'image.inpaint' && intent.geometry !== undefined) return undefined;
+  if (upscale && isKlingExpandRoute(route, 'onelink')) return undefined;
+
+  const operation = sceneKey === 'image.outpaint' ? 'outpaint' : openai ? 'edit' : 'generate';
+  const paramSpec = { ...spec, maxReferenceImages: Math.max(1, spec.maxReferenceImages) };
+  const requestDefaults = { ...route.requestDefaults };
+  if (openai) {
+    if (!spec.supportedOperations.includes(operation))
+      paramSpec.supportedOperations = [...spec.supportedOperations, operation];
+    if (sceneKey === 'image.inpaint') paramSpec.allowMaskPng = true;
+    if (operation === 'outpaint') paramSpec.allowOutpaintGeometry = true;
+  } else {
+    paramSpec.allowGenerateReferences = true;
+    if (driver === 'kling-images')
+      requestDefaults.referenceFormat ??= route.submitPath.includes('omni')
+        ? 'image_list'
+        : 'image';
+  }
+
+  const options = { ...intent };
+  if (upscale) {
+    const size = intent.size!;
+    const ratio = intent.aspect_ratio;
+    if (!spec.allowedSizes?.includes(size)) {
+      // Freeze just this tier even when the declaration already has 32 sizes.
+      paramSpec.allowedSizes = [size];
+      if (requestDefaults.defaultSize) requestDefaults.defaultSize = size;
+    }
+    if (ratio === undefined || !Object.hasOwn(spec.resolutionSizeMap?.[size] ?? {}, ratio)) {
+      paramSpec.resolutionSizeMap = null;
+      if (openai || ratio === undefined || !spec.allowedAspectRatios.includes(ratio))
+        delete options.aspect_ratio;
+    }
+    // Kling and Vidu only implement async submission, even on optional-async routes.
+    if (route.requiresAsync || driver === 'kling-images' || driver === 'vidu-images')
+      options.async = true;
+  }
+  return {
+    operation,
+    options,
+    route: {
+      ...route,
+      ...(openai ? { editPath: route.editPath || '/v1/images/edits' } : {}),
+      paramSpec,
+      requestDefaults,
+    },
+  };
+}
+
+function customSmartUpscaleParameters(
   route: ImageRouteConfig,
   intent: ImageRequestParameters,
 ): ImageRequestParameters | undefined {
@@ -594,27 +689,43 @@ export function createGenerationAdmission(
       const requestedOperation = businessGeneration
         ? businessImageOperation(ids.length)
         : (requested ?? (!smartUpscale && (tool || history) ? 'edit' : undefined));
-      const routeCandidates = (scene?.candidates ?? [model!]).flatMap((candidate) => {
-        const route = candidate.route;
-        const options = smartUpscale
-          ? smartUpscaleParameters(route, parameters)
-          : outpaint && route.requiresAsync
-            ? { ...parameters, async: true }
-            : parameters;
+      const routeCandidates = (scene?.candidates ?? [model!]).flatMap((original) => {
+        let candidate = original;
+        let options = parameters;
+        let operation = requestedOperation;
+        if (target.kind === 'scene' && snapshot.providerKind === 'onelink') {
+          const adapted = adaptOneLinkScene(target.sceneKey, original.route, parameters);
+          if (!adapted) return [];
+          const { route } = adapted;
+          candidate = {
+            ...original,
+            route,
+            capabilityMetadata: {
+              ...original.capabilityMetadata,
+              image: deriveImageCapabilityMetadata(route.paramSpec),
+            },
+          };
+          options = adapted.options;
+          operation = adapted.operation;
+        } else if (smartUpscale) {
+          const { route } = original;
+          const custom = customSmartUpscaleParameters(route, parameters);
+          if (!custom) return [];
+          options = custom;
+          operation = referenceOperation(
+            Boolean(route.editPath) && route.paramSpec.supportedOperations.includes('edit'),
+            route.paramSpec.allowGenerateReferences,
+          );
+        } else if (outpaint && original.route.requiresAsync) {
+          options = { ...parameters, async: true };
+        }
         if (
-          !options ||
-          (scene &&
-            options.async === true &&
-            !hasInjectedAsyncTransport &&
-            !hasDefaultRouteAsyncTransport(route.driver))
+          scene &&
+          options.async === true &&
+          !hasInjectedAsyncTransport &&
+          !hasDefaultRouteAsyncTransport(candidate.route.driver)
         )
           return [];
-        const operation = smartUpscale
-          ? referenceOperation(
-              Boolean(route.editPath) && route.paramSpec.supportedOperations.includes('edit'),
-              route.paramSpec.allowGenerateReferences,
-            )
-          : requestedOperation;
         try {
           return [
             {

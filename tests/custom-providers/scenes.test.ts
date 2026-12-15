@@ -283,7 +283,7 @@ it('uses the live six-slot OneLink binding first and keeps custom fallback behin
   ).toBe(true);
   expect((await sceneCatalog(f))[upscale]).toEqual({
     available: true,
-    supportedSizes: ['2K', '4K'],
+    supportedSizes: ['2K', '3K', '4K'],
     resolvedSource: onelinkSource,
   });
 

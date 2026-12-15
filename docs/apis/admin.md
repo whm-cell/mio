@@ -269,7 +269,7 @@
 
 输入：无查询参数。
 
-成功：200 `{items}`。注册表包含智能超清 `image.smart_upscale`、局部涂抹重绘 `image.inpaint` 和智能扩图 `image.outpaint`。每项为 `{sceneKey,label,domain,requiredOperation,consumerStatus,description,enabled,revision,primaryModelId,fallbackModelIds,eligibleModelIds,modelStates,updatedBy,updatedAt}`。尚未保存过的场景返回 `enabled:false`、`revision:0`、`primaryModelId:null`、`fallbackModelIds:[]`。`eligibleModelIds` 包含通过该场景路由校验的全部平台型号，含隐藏型号，按精确 raw ID 的 PostgreSQL `C` 排序。`modelStates` 反映已绑定模型的来源、可见性、探测命中和路由就绪状态。
+成功：200 `{items}`。注册表包含智能超清 `image.smart_upscale`、局部涂抹重绘 `image.inpaint` 和智能扩图 `image.outpaint`。每项为 `{sceneKey,label,domain,requiredOperation,consumerStatus,description,enabled,revision,primaryModelId,fallbackModelIds,modelStates,updatedBy,updatedAt}`。尚未保存过的场景返回 `enabled:false`、`revision:0`、`primaryModelId:null`、`fallbackModelIds:[]`。选模列表复用 `GET /api/v1/admin/models`。`modelStates` 仅按主备顺序返回已绑定模型的来源、可见性、探测命中和路由状态。已启用且能解析的 `image.generate` 路由为 `ready`，其余为 `unavailable` 并附 `reason`。具体请求的协议兼容性由[图片准入](../providers.md#图片场景选模)判断。
 
 错误：400 `QUERY_INVALID`；其余见共同约定。
 
@@ -283,7 +283,7 @@
 
 成功：200 `{item}`，结构同 `GET /api/v1/admin/dynamic-models` 单项，修订号递增。允许绑定 `userVisible=false` 的平台模型（C 端列表是否展示仍在基础模型配置与手动新增模型配置页控制）。
 
-错误：未知场景返回 404 `SCENE_NOT_FOUND`；模型不存在返回 404 `MODEL_NOT_FOUND`；修订号冲突返回 409 `SETTINGS_CONFLICT`；`enabled=true` 时任一绑定模型的目标操作路由缺失、停用或运行未就绪返回对应 409（`ADAPTER_PENDING`/`MODEL_ROUTE_DISABLED`/`MODEL_CONTEXT_WINDOW_REQUIRED`/`MODEL_MAX_OUTPUT_TOKENS_REQUIRED`）。`image.inpaint` 路由缺少[原生 PNG 蒙版编辑资格](../providers.md#局部涂抹重绘)时返回 409 `SCENE_MODEL_CAPABILITY_MISMATCH`。非法输入返回 400 `ADMIN_INPUT_INVALID`。
+错误：未知场景返回 404 `SCENE_NOT_FOUND`；模型不存在返回 404 `MODEL_NOT_FOUND`；修订号冲突返回 409 `SETTINGS_CONFLICT`；`enabled=true` 时，主备模型均须有已启用且合法的 `image.generate` 路由，缺失或无法解析返回 409 `ADAPTER_PENDING`，停用返回 409 `MODEL_ROUTE_DISABLED`。绑定时不按尺寸、参考图、蒙版、扩图路径或异步能力筛选。非法输入返回 400 `ADMIN_INPUT_INVALID`。
 
 副作用：在单事务内按 `catalog_models (C 序) → model_routes → scene_bindings` 锁序核验并持久化 `mio_provider_scene_bindings` 与 `mio_provider_scene_binding_models`，同步写入 `dynamic_model.update` 审计日志。
 
@@ -408,6 +408,8 @@
 身份：当前登录管理员。
 
 输入：`{routes,summary?,expectedDeclarationVersions?}` 或单条 `{route,summary?}`；严格复用逻辑路由器 `validateRouteImportPayload` 校验（单批 1 至 500 条，上限 65536 字节），`summary` 可选最多 500 字符。批量形态可提供 `expectedDeclarationVersions`，按原始 `routes` 次序一一对应，每项为所读现有路由的正 32 位整数 `declarationVersion`。
+
+已绑定场景的图片路由只要保持启用且合法，即可修改尺寸、参考图、驱动、路径或蒙版等声明。平台默认模型的资格单独校验。
 
 图片路由同时配置尺寸白名单和 `requestDefaults.defaultSize` 时，默认尺寸须在白名单中。未配置 `resolutionSizeMap` 且允许自定义尺寸时，也可使用符合自定义尺寸约束的像素值。
 

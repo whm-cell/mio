@@ -167,9 +167,6 @@ function buildSceneView(
     revision: binding?.revision ?? 0,
     primaryModelId,
     fallbackModelIds,
-    eligibleModelIds: Array.from(modelRoutes?.values() ?? [])
-      .filter((route) => sceneOperationDeclarationError(route, scene) === null)
-      .map((route) => route.raw_model_id),
     modelStates,
     updatedBy: binding?.updated_by ?? null,
     updatedAt: binding ? new Date(binding.updated_at).toISOString() : null,
@@ -193,7 +190,7 @@ export async function readDynamicScenes(
   if (!scenes.length) return [];
   const sceneKeys = scenes.map((scene) => scene.sceneKey);
   const sceneOps = [...new Set(scenes.map((scene) => scene.requiredOperation))];
-  // The binding revision, model order and eligible routes describe one snapshot.
+  // Read only bound routes in the same snapshot as the revision and model order.
   const { rows } = await queryable.query<{
     bindings: SceneBindingReadRow[];
     routes: PlatformRouteRecord[];
@@ -214,10 +211,10 @@ export async function readDynamicScenes(
     SELECT
       COALESCE((SELECT jsonb_agg(b ORDER BY b.scene_key COLLATE "C", b.priority)
         FROM bindings b), '[]') AS bindings,
-      COALESCE((SELECT jsonb_agg(r ORDER BY r.raw_model_id COLLATE "C")
-        FROM mio_provider_catalog_models c
-        JOIN mio_provider_model_routes r USING (provider_type, raw_model_id)
-        WHERE c.provider_type = 'onelink' AND r.operation = ANY($2::text[])), '[]') AS routes`,
+      COALESCE((SELECT jsonb_agg(r)
+        FROM mio_provider_model_routes r
+        WHERE r.provider_type = 'onelink' AND r.operation = ANY($2::text[])
+          AND r.raw_model_id COLLATE "C" IN (SELECT raw_model_id FROM bindings)), '[]') AS routes`,
     [sceneKeys, sceneOps],
   );
   const { bindings, routes } = rows[0]!;

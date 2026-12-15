@@ -115,7 +115,6 @@ export interface AdminDynamicSceneView {
   readonly revision: number;
   readonly primaryModelId: string | null;
   readonly fallbackModelIds: readonly string[];
-  readonly eligibleModelIds: readonly string[];
   readonly modelStates: readonly AdminDynamicSceneModelState[];
   readonly updatedBy: string | null;
   readonly updatedAt: string | null;

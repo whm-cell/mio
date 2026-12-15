@@ -282,21 +282,6 @@ it.each(['generate', 'edit'] as const)(
       'DELETE FROM mio_provider_scene_binding_models WHERE scene_key=$1 AND priority>0',
       [sceneKey],
     );
-    for (const incompatible of [
-      { size: '3K' },
-      { aspect_ratio: undefined },
-      { aspect_ratio: '9:16' },
-    ]) {
-      const failure = await f.call(imagePath, {
-        ...body,
-        requestId: randomUUID(),
-        parameters: { ...parameters, ...incompatible },
-      });
-      expect(failure.status).toBe(409);
-      expect(await failure.json()).toMatchObject({
-        error: { code: 'IMAGE_OPERATION_UNSUPPORTED' },
-      });
-    }
     await f.pool.query('UPDATE mio_provider_scene_bindings SET enabled=false WHERE scene_key=$1', [
       sceneKey,
     ]);
@@ -330,6 +315,64 @@ it.each(['generate', 'edit'] as const)(
     }
   },
 );
+
+it('passes the requested upscale tier through an ordinary OpenAI edit when the matrix misses', async () => {
+  const f = await fixture();
+  const sceneKey = 'image.smart_upscale';
+  const gpt = findFixtureRoute('gpt-image-2', 'image.generate');
+  const route = {
+    ...gpt,
+    rawModelId: 'ordinary-upscale',
+    editPath: null,
+    requestDefaults: { defaultSize: '4K' },
+    paramSpec: {
+      ...gpt.paramSpec,
+      supportedOperations: ['generate'],
+      maxReferenceImages: 0,
+      allowMaskPng: false,
+      allowedSizes: ['4K'],
+      allowedAspectRatios: ['1:1', '16:9'],
+      resolutionSizeMap: { '4K': { '1:1': '2880x2880', '16:9': '3840x2160' } },
+    },
+  };
+  await bindImageSceneFixture(f.pool, f.provider, sceneKey, [route]);
+  const source = await f.upload();
+  const cases = [
+    { size: '2K', aspect_ratio: '16:9' },
+    { size: '3K', aspect_ratio: '1:1' },
+    { size: '4K' },
+    { size: '4K', aspect_ratio: '9:16' },
+  ];
+  for (const parameters of cases) {
+    const response = await f.call(imagePath, {
+      sceneKey,
+      requestId: randomUUID(),
+      parameters: { prompt: '保持构图', imageAssetId: source.assetId, ...parameters },
+    });
+    expect(response.status, await response.clone().text()).toBe(202);
+    const job = await f.completed((await response.json()).jobId);
+    const [url, options] = f.transport.mock.calls.at(-1)!;
+    expect(new URL(String(url)).pathname).toBe('/v1/images/edits');
+    const form = options?.body as FormData;
+    expect(form.get('size')).toBe(parameters.size);
+    expect(form.get('aspect_ratio')).toBeNull();
+    expect(form.getAll('image')).toHaveLength(1);
+    const { rows } = await f.pool.query('SELECT command FROM mio_image_jobs WHERE id=$1', [
+      job.jobId,
+    ]);
+    expect(rows[0].command.input).not.toHaveProperty('aspect_ratio');
+    expect(rows[0].command.route.paramSpec.resolutionSizeMap).toBeNull();
+    expect(rows[0].command.route.paramSpec.allowedSizes).toContain(parameters.size);
+    expect(rows[0].command.sceneRouting.requestedAspectRatio).toBe(parameters.aspect_ratio);
+  }
+  expect(f.transport).toHaveBeenCalledTimes(cases.length);
+  const snapshot = await f.provider.snapshotSceneImage(f.actor, sceneKey);
+  expect(snapshot.candidates[0]?.route).toMatchObject({
+    editPath: null,
+    paramSpec: route.paramSpec,
+    requestDefaults: route.requestDefaults,
+  });
+});
 
 it('groups four public edit outputs, excludes a tool task and retains ordered direct-upload references through restore', async () => {
   const f = await fixture();
@@ -762,6 +805,74 @@ it('automatically submits and polls Kling references with the saved query bounds
   });
 }, 15000);
 
+it('rejects unencodable scenes without a job and sends geometry after switching to ordinary OpenAI', async () => {
+  const f = await fixture(undefined, true);
+  const sceneKey = 'image.outpaint';
+  const upscale = 'image.smart_upscale';
+  const { assetId } = await f.upload();
+  const geometry = { left: 1, top: 0, right: 0, bottom: 1 };
+  const parameters = { prompt: '延伸背景', imageAssetId: assetId, geometry };
+  const body = { requestId: randomUUID(), sceneKey, parameters };
+  const routes = ['doubao-seedream-4.5', 'image-vidu-q2'].map((id) => {
+    const route = findFixtureRoute(id, 'image.generate');
+    return {
+      ...route,
+      paramSpec: {
+        ...route.paramSpec,
+        supportedOperations: ['generate', 'outpaint'],
+        allowOutpaintGeometry: true,
+      },
+    };
+  });
+  await bindImageSceneFixture(f.pool, f.provider, sceneKey, routes);
+  await bindImageSceneFixture(f.pool, f.provider, upscale, [makeKlingExpandRoute('expand-only')]);
+  const listing = await f.call(modelsPath);
+  expect((await listing.json()).scenes).toMatchObject({
+    [sceneKey]: { available: true },
+    [upscale]: { available: true, supportedSizes: ['2K', '3K', '4K'] },
+  });
+  for (const request of [
+    body,
+    {
+      requestId: randomUUID(),
+      sceneKey: upscale,
+      parameters: { prompt: '放大', imageAssetId: assetId, size: '2K' },
+    },
+  ]) {
+    const rejected = await f.call(imagePath, request);
+    expect(rejected.status).toBe(409);
+    expect(await rejected.json()).toMatchObject({ error: { code: 'IMAGE_OPERATION_UNSUPPORTED' } });
+  }
+  expect((await f.pool.query('SELECT id FROM mio_image_jobs')).rows).toEqual([]);
+  expect(f.transport).not.toHaveBeenCalled();
+
+  const gpt = findFixtureRoute('gpt-image-2', 'image.generate');
+  const rawModelId = routes[1]!.rawModelId;
+  await f.provider.importRoutes([
+    {
+      ...gpt,
+      rawModelId,
+      editPath: null,
+      paramSpec: {
+        ...gpt.paramSpec,
+        supportedOperations: ['generate'],
+        maxReferenceImages: 0,
+        allowMaskPng: false,
+      },
+    },
+  ]);
+  const accepted = await f.call(imagePath, body);
+  expect(accepted.status, await accepted.clone().text()).toBe(202);
+  await f.completed((await accepted.json()).jobId);
+  expect(f.transport).toHaveBeenCalledOnce();
+  const [url, options] = f.transport.mock.calls[0]!;
+  expect(new URL(String(url)).pathname).toBe('/v1/images/edits');
+  const form = options?.body as FormData;
+  expect(form.get('model')).toBe(rawModelId);
+  expect(JSON.parse(String(form.get('geometry')))).toEqual(geometry);
+  expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(f.bytes);
+});
+
 it('admits one outpaint source, falls back on a definite rejection, and replays the frozen request', async () => {
   const f = await fixture(undefined, true);
   const sceneKey = 'image.outpaint';
@@ -801,7 +912,10 @@ it('admits one outpaint source, falls back on a definite rejection, and replays 
   expect(f.transport).not.toHaveBeenCalled();
 
   const primary = makeKlingExpandRoute('workbench-expand-primary');
-  const backup = makeKlingExpandRoute('workbench-expand-backup');
+  const backup = {
+    ...findFixtureRoute('image-kling-v3-omni', 'image.generate'),
+    rawModelId: 'workbench-expand-backup',
+  };
   await bindImageSceneFixture(f.pool, f.provider, sceneKey, [primary, backup]);
   const taskId = 'fixture-expand';
   const resultUrl = 'https://fixture.invalid/expand.png';
@@ -849,8 +963,28 @@ it('admits one outpaint source, falls back on a definite rejection, and replays 
     command: {
       input: { operation: 'outpaint', async: true, geometry },
       sceneRouting: { sceneKey, candidateIndex: 1 },
+      route: {
+        submitPath: primary.submitPath,
+        queryPathTemplate: primary.queryPathTemplate,
+        editPath: null,
+        requestDefaults: { referenceFormat: 'image' },
+        paramSpec: {
+          supportedOperations: ['outpaint'],
+          maxReferenceImages: 1,
+          allowGenerateReferences: false,
+          allowMaskPng: false,
+          allowOutpaintGeometry: true,
+          allowedSizes: null,
+          resolutionSizeMap: null,
+          allowedAspectRatios: [],
+        },
+      },
     },
-    admitted: { modelId: backup.rawModelId, operation: 'image.outpaint' },
+    admitted: {
+      modelId: backup.rawModelId,
+      operation: 'image.outpaint',
+      async: { operations: ['outpaint'], maxQueries: 16, maxAgeSeconds: 3600 },
+    },
   });
 
   f.transport.mockResolvedValueOnce(new Response(null, { status: 503 }));

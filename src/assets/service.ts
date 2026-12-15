@@ -80,7 +80,13 @@ export function createAssetService(
       !row.content_type.toLowerCase().startsWith('video/')
     )
       return base;
-    return { ...base, derivatives: await store.derivativeView(row.id, row.owner_id) };
+    return {
+      ...base,
+      ...(row.asset_kind === 'original' && objects.originalUrl
+        ? { playbackUrl: objects.originalUrl(row.raw_key, row.content_type) }
+        : {}),
+      derivatives: await store.derivativeView(row.id, row.owner_id),
+    };
   };
   const active = new Set<Promise<unknown>>();
   const ownerWork = createOwnerWork((owner) => store.accountClosed(owner));

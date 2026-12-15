@@ -34,8 +34,9 @@ vi.mock('../../src/integrations/cos.ts', () => ({
       cloud.sizes.set(key, size);
       return `${cloud.origin}/${key}`;
     },
-    downloadUrl: (key: string) => `${cloud.origin}/${key}`,
+    downloadUrl: (key: string) => `${cloud.origin}/${key}?response-content-disposition=attachment`,
     originalUrl: (key: string) => `${cloud.origin}/${key}`,
+    audioPlaybackUrl: (key: string) => `${cloud.origin}/${key}?audio`,
     async head(key: string, signal?: AbortSignal) {
       if (cloud.failNextHead) {
         cloud.failNextHead = false;
@@ -100,10 +101,10 @@ const cookies = (response: Response) =>
     .getSetCookie()
     .map((item) => item.split(';')[0])
     .join('; ');
-async function create(bytes = Buffer.from('example video')) {
+async function create(bytes = Buffer.from('example video'), contentType = 'video/mp4') {
   const response = await call('/api/v1/assets/uploads', {
-    filename: 'video.mp4',
-    contentType: 'video/mp4',
+    filename: contentType.replace('/', '.'),
+    contentType,
     size: bytes.length,
   });
   expect(response.status, await response.clone().text()).toBe(201);
@@ -132,7 +133,7 @@ async function create(bytes = Buffer.from('example video')) {
 
 beforeAll(async () => {
   server = createServer(async (request, response) => {
-    const key = decodeURIComponent((request.url ?? '').slice(1));
+    const key = decodeURIComponent(new URL(request.url!, cloud.origin).pathname.slice(1));
     if (request.method === 'PUT') {
       const chunks: Buffer[] = [];
       for await (const chunk of request) chunks.push(Buffer.from(chunk));
@@ -245,14 +246,75 @@ it('enforces cookie, Origin, ownership and input boundaries through the register
   expect((await call(`/api/v1/assets/${asset.assetId}/complete`, {}, otherCookie)).status).toBe(
     404,
   );
+});
+
+it('signs direct video playback separately on complete, replay and read until GC claims it', async () => {
+  const asset = await create();
+  const pending = await call(`/api/v1/assets/${asset.assetId}`);
+  expect(pending.status).toBe(200);
+  expect(await pending.json()).not.toHaveProperty('playbackUrl');
   const done = await call(`/api/v1/assets/${asset.assetId}/complete`, {});
   expect(done.status, await done.clone().text()).toBe(200);
-  const result = (await done.json()) as { status: string; downloadUrl: string };
-  expect(result.status).toBe('ready');
+  const result = (await done.json()) as { downloadUrl: string; playbackUrl: string };
+  expect(result).toMatchObject({
+    status: 'ready',
+    playbackUrl: `${cloud.origin}/${asset.key}`,
+    downloadUrl: `${cloud.origin}/${asset.key}?response-content-disposition=attachment`,
+  });
   expect(await (await fetch(result.downloadUrl)).text()).toBe('example video');
+  expect(await (await fetch(result.playbackUrl)).text()).toBe('example video');
   const repeated = await call(`/api/v1/assets/${asset.assetId}/complete`, {});
-  expect((await repeated.json()) as object).toEqual(result);
-  expect((await call(`/api/v1/assets/${asset.assetId}`)).status).toBe(200);
+  expect(repeated.status).toBe(200);
+  expect(await repeated.json()).toEqual(result);
+  const read = await call(`/api/v1/assets/${asset.assetId}`);
+  expect(read.status).toBe(200);
+  expect(await read.json()).toEqual(result);
+  expect((await call(`/api/v1/assets/${asset.assetId}`, undefined, otherCookie)).status).toBe(404);
+  await observer.query(
+    `INSERT INTO mio_asset_gc_objects(object_key,owner_id,state)
+     SELECT raw_key,owner_id,'pending' FROM mio_assets WHERE id=$1`,
+    [asset.assetId],
+  );
+  expect((await call(`/api/v1/assets/${asset.assetId}`)).status).toBe(404);
+  expect((await call(`/api/v1/assets/${asset.assetId}/complete`, {})).status).toBe(404);
+});
+
+it('keeps audio playback separate and images download-only', async () => {
+  const audio = await create(Buffer.from('audio'), 'audio/mpeg');
+  const sound = await call(`/api/v1/assets/${audio.assetId}/complete`, {});
+  expect(await sound.json()).toMatchObject({
+    status: 'ready',
+    playbackUrl: `${cloud.origin}/${audio.key}?audio`,
+  });
+  const image = await create(Buffer.from('image'), 'image/png');
+  const picture = await call(`/api/v1/assets/${image.assetId}/complete`, {});
+  expect(picture.status).toBe(200);
+  expect(await picture.json()).not.toHaveProperty('playbackUrl');
+});
+
+it('does not sign generated raw videos or private HLS files for original playback', async () => {
+  await observer.query(computeSchemaSQL);
+  const source = await create();
+  for (const [name, contentType] of [
+    ['generated.mp4', 'video/mp4'],
+    ['master.m3u8', 'application/vnd.apple.mpegurl'],
+    ['segment.ts', 'video/mp2t'],
+  ] as const) {
+    const id = randomUUID();
+    const generated = name === 'generated.mp4';
+    const key = generated ? `mio/raw/${id}/${randomUUID()}` : `mio/media/${id}/${name}`;
+    await observer.query(
+      `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,raw_key,state,expires_at,asset_kind)
+       SELECT $1,owner_id,$2,$3,1,$4,'ready',now(),'derived' FROM mio_assets WHERE id=$5`,
+      [id, name, contentType, key, source.assetId],
+    );
+    const response = await call(`/api/v1/assets/${id}`);
+    expect(response.status).toBe(200);
+    const asset = await response.json();
+    expect(asset).not.toHaveProperty('playbackUrl');
+    if (generated) expect(asset.downloadUrl).toContain(key);
+    else expect(asset).not.toHaveProperty('downloadUrl');
+  }
 });
 
 it('registers U1 history, deletion and resolve before the generic assets/API fallback', async () => {

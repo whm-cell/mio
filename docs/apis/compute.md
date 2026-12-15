@@ -77,7 +77,9 @@ MediaJobView 含 `jobId`、`requestId`、`operation`、`profile`、`inputs`、`p
 
 `positionX` 和 `positionY` 可分别指定字幕盒中心在画布上的 0–100 百分比，原点为左上，向右和向下为正。显式 `positionY` 优先于竖直预设和边距。缺省 X 居中，缺省 Y 按 `alignment` 和 `margin` 计算。`textAlign` 可取 `left`、`center` 或 `right`，控制各行在盒内的对齐，缺省为 `center`。
 
-启用新增操作的 A 前，应将全部媒体编码消费者 B 更新至支持该操作的版本，完成字体和 libass 能力自检后再切换 A。B 缺少必需能力时按 `CAPABILITY_UNAVAILABLE` 报告通用媒体任务。
+启用新增操作的 A 前，先更新所有 Worker B。媒体基线为 FFmpeg 8.x，预检覆盖编码、滤镜、封装与解封装、位流滤镜、内置字体、ffprobe 的 `stream_side_data` 和 `packet_side_data` 以及单帧 `-fps_mode passthrough`。独立包运行 `node dist/main.js check` 即可无业务配置预检。仓库根可用 `docker build -f deploy/compute-worker/Dockerfile .` 构建带预检的 [Worker B 镜像](../../compute/README.md#媒体预检与启动)。
+
+`start` 在打开 journal 和连接 RabbitMQ 前强制预检。能力缺失时 B 记录本地 `missing` 清单，以退出码 1 结束，不接收任务。已启动的 B 收到未知或不支持的媒体操作时仍按任务报告 `CAPABILITY_UNAVAILABLE`。
 
 A 与 B 对同一 attempt 仲裁取消和成功。A 已提交成功时，取消返回原成功结果。取消先持久化时，后续已完成的结果结束为 `cancelled`，输出保留在内部对账中。B 收到取消后跳过未开始作业，运行中先终止并回收实际进程，再报告取消。已知回收中断、执行超时及瞬时存储失败可自动开启下一 attempt。人工重试需要 `failed` 状态，自动与人工合计最多三次。已取消及待对账的任务禁止新 attempt。
 
@@ -308,6 +310,8 @@ A 在每个索引的独立数据库事务中登记任务所有者的 derived Ass
 每次 A/B 探测最多等待 640 秒，包含 120 秒命令准入、300 秒 Worker 下载和探测、220 秒结果回传余量。准入的绝对期限经可选 AMQP header `x-mio-video-probe-admit-by` 传递，沿用已有 v1 正文和队列路由。新 Worker 拒绝超过准入期限的命令，无此头的旧命令按 Worker 本地时限处理。命令发布后若确认结果不明，A 在有界窗口内等待同一探测的结果。A 在探测前和探测后分别给予媒体 I/O 最多 180 秒。
 
 切换 A 前先替换所有处理视频探测的旧 B 消费者。旧 A 可消费同一 v1 协议中的 `mp4` 回执，新 A 拒绝旧 B 返回的容器别名。
+
+视频探测子进程的退出码或输出异常导致 `SOURCE_INVALID` 时，B 仅在本地记录脱敏的单行诊断，stderr 预览限前 512 字节。`video.probe.result` 沿用原错误码和字段，不含本机路径、stderr、COS 响应体或调用栈。
 
 B 启动时在取得 SQLite Journal 排他锁后、启动消费者前扫描一次工作目录顶层，仅清理名称严格匹配 `.video-probe-<UUID v4>.media` 的普通探测文件。其他文件、目录和符号链接保留。竞争启动与消息队列重连不执行扫描。
 

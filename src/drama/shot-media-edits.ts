@@ -198,7 +198,7 @@ export class ShotMediaEdits {
       projectId: task.projectId,
       setId: task.input.setId,
       shotId: task.itemId,
-      revision: task.baseRevision,
+      expectedRevision: 'any',
     });
   }
 

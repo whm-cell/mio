@@ -230,6 +230,80 @@ it('admits one concurrent manual first shot and requires the current revision fo
   });
 });
 
+it('replays a normalized no-op PATCH without advancing either revision and still checks voices', async () => {
+  const { projectPath, episodePath, board } = await projectEpisode();
+  const subject = await json<{ id: string }>(
+    await call(projectPath + '/subjects', { ...requestId(), kind: 'character', name: '阿青' }),
+    201,
+  );
+  const voiceRef = await f.voice();
+  const creationForm = {
+    references: [],
+    lastFrameAssetId: null,
+    firstFrameAssetId: null,
+    videoFramePrompt: '',
+  };
+  const fields = {
+    ...defaults,
+    description: '@[' + subject.id + '] 入场。',
+    lighting: '晨光',
+    ambientSound: '虫鸣',
+    dialogues: [{ text: '早上好。', voiceRef, speaker: '阿青' }],
+    imagePrompt: '日出',
+    videoPrompt: '走近',
+    subjectIds: [],
+    creationForm,
+    shotGoal: '登场',
+    emotionalTone: '轻松',
+    soundEffects: ['脚步', '敲门'],
+    bgmMood: '明快',
+  };
+  const shot = await json<ShotRow>(
+    await call(episodePath + '/shots', { ...requestId(), ...fields }),
+    201,
+  );
+  expect(shot.subjectIds).toEqual([subject.id]);
+  await json(
+    await call(episodePath + '/shots', {
+      ...requestId(),
+      ...defaults,
+      shotNumber: 2,
+      baseRevision: 1,
+    }),
+    201,
+  );
+  const patch = (input: object) => call(shotPath(shot.id), input, 'PATCH');
+  const noChange = { ...requestId(), ...fields, baseRevision: shot.revision };
+  const original = { ...shot, setRevision: 2 };
+  expect(await json(await patch(noChange))).toEqual(original);
+  expect(await json(await patch({ ...noChange, ...requestId() }))).toEqual(original);
+  expect(await json(await call(board))).toMatchObject({ set: { revision: 2 } });
+  await f.pool.query('UPDATE mio_provider_voices SET present=false WHERE id=$1', [voiceRef]);
+  expect(await json(await patch({ ...noChange, ...requestId() }), 409)).toMatchObject({
+    error: { code: 'VOICE_UNAVAILABLE' },
+  });
+  const change = {
+    ...requestId(),
+    baseRevision: shot.revision,
+    creationForm: { ...creationForm, imagePromptOverride: null },
+  };
+  expect(await json(await patch(change))).toMatchObject({
+    creationForm: change.creationForm,
+    revision: 2,
+    setRevision: 3,
+  });
+  expect(await json(await patch({ ...change, ...requestId() }), 409)).toMatchObject({
+    error: { code: 'REVISION_CONFLICT' },
+  });
+  expect(await json(await patch(noChange))).toEqual(original);
+  expect(
+    await json(await patch({ ...requestId(), baseRevision: 2, soundEffects: ['敲门', '脚步'] })),
+  ).toMatchObject({
+    revision: 3,
+    setRevision: 4,
+  });
+});
+
 it('converges a legacy double final, restores the workbook after history purge and copies only adopted media and draft slots', async () => {
   const { board, episode, episodePath, project, projectPath } = await projectEpisode();
   const source = await f.uploadOriginal(

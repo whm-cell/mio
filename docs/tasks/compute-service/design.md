@@ -26,13 +26,17 @@ quorum 队列单节点仍是单点；其默认 delivery-limit 与业务执行次
 
 ## 本机独立产物与启动
 
-A 和 B 各交付一个完整目录。A 由 `@mio/service-a` 装配官方 DSH `0.2.2-rc.1` 宿主和 Mio 插件，B 包含 Worker、共享合同和生产依赖。两端运行 Node 24，B 另需 FFmpeg 和 ffprobe。完成依赖安装后，从仓库根构建和打包。`MIO_OUTPUT_DIR` 指向绝对输出父目录，`a` 和 `b` 应为尚未创建的目标目录。
+A 和 B 各交付一个完整目录。A 由 `@mio/service-a` 装配官方 DSH `0.2.2-rc.1` 宿主和 Mio 插件，B 包含 Worker、共享合同和生产依赖。两端运行 Node 24，B 的媒体基线为 FFmpeg 8.x（含 ffprobe）。完成依赖安装后，从仓库根构建和打包。`MIO_OUTPUT_DIR` 指向绝对输出父目录，`a` 和 `b` 应为尚未创建的目标目录。
 
 ```sh
 pnpm build
 PNPM_CONFIG_INJECT_WORKSPACE_PACKAGES=true pnpm --filter @mio/service-a --prod deploy --ignore-scripts "$MIO_OUTPUT_DIR/a"
 PNPM_CONFIG_INJECT_WORKSPACE_PACKAGES=true pnpm --filter @mio/compute-worker --prod deploy --ignore-scripts "$MIO_OUTPUT_DIR/b"
 ```
+
+B 在独立目录执行 `node dist/main.js check`，仓库内执行 `node compute/dist/main.js check`。该命令不依赖业务配置，直接验证编码器、滤镜、封装器、解封装器、位流滤镜、随包字体、ffprobe 的 `stream_side_data` 与 `packet_side_data`，并用 `-fps_mode passthrough` 处理一帧黑画面。`start` 在打开 SQLite journal 或连接 RabbitMQ 之前也须通过这项 30 秒预检。缺失项写入本地 `missing` 清单，失败退出码为 1，所有队列均不会接入。
+
+外服 B 可在仓库根执行 `docker build -f deploy/compute-worker/Dockerfile .`。该 [Linux x86_64 镜像](../../../deploy/compute-worker/Dockerfile) 用 Node 24.22.2 构建并按上面的 B 命令导出独立产物。运行阶段按固定发布标签和 SHA-256 校验 FFmpeg 8.x GPL 静态包，安装 `ffmpeg` 与 `ffprobe`，以非 root 身份执行 `node dist/main.js check` 后交付。默认命令为 `start`，持久卷应由容器内的 `node` 用户独占。
 
 依赖缓存齐备时可加 `--offline`。pnpm 11 的 `--legacy` 预览曾使 B 的自引用指回工作树。分发时完整复制各产物及其 `node_modules`，确认符号链接的目标都在各自产物内，并从仓库外启动验证。`pnpm deploy` 的依赖元数据可能含构建源路径，安装与重建均在源仓库进行。
 

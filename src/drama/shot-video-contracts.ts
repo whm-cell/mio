@@ -92,7 +92,7 @@ export interface ShotVideoResult extends MediaDispatch {
   readonly shotId: string;
   readonly candidateIds: readonly string[];
   readonly recovery?: {
-    readonly shotRevision: number;
+    readonly shotRevision?: number;
     readonly nativeState: VideoJobState;
     readonly observedIndexes: readonly number[];
     readonly candidates: readonly { readonly outputIndex: number; readonly id: string }[];

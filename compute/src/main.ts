@@ -35,6 +35,10 @@ function deploymentMaximum(name: string, fallback: number): number {
 }
 
 async function start(): Promise<void> {
+  if (process.argv[2] === 'check') {
+    await checkMediaCapabilities(AbortSignal.timeout(30_000));
+    return;
+  }
   const directory = required('MIO_COMPUTE_DIRECTORY');
   const instance = required('MIO_COMPUTE_INSTANCE_ID');
   if (process.argv[2] === 'init') {
@@ -80,6 +84,7 @@ async function start(): Promise<void> {
     (!process.env.MIO_COS_SESSION_TOKEN || /\s/.test(process.env.MIO_COS_SESSION_TOKEN))
   )
     throw new Error('CONFIG_INVALID:MIO_COS_SESSION_TOKEN');
+  await checkMediaCapabilities(AbortSignal.timeout(30_000));
   const store = new ObjectStore({
     bucket: required('MIO_COS_BUCKET'),
     region: required('MIO_COS_REGION'),
@@ -118,23 +123,11 @@ async function start(): Promise<void> {
         stopping.signal,
       )
     : undefined;
-  const mediaCapabilities = checkMediaCapabilities(
-    AbortSignal.any([stopping.signal, AbortSignal.timeout(30_000)]),
-  ).then(
-    () => true,
-    () => {
-      if (!stopping.signal.aborted) log.error('CAPABILITY_UNAVAILABLE');
-      return false;
-    },
-  );
   const media = runMediaRuntime(
     { url, userId: username, expectedUserId: expectedUser, directory },
     store,
     journal,
-    async (command, context) => {
-      if (!(await mediaCapabilities)) throw new Error('CAPABILITY_UNAVAILABLE');
-      return executeMedia(command, context);
-    },
+    executeMedia,
     stopping.signal,
     slots,
   ).catch(() => {
@@ -215,7 +208,8 @@ async function start(): Promise<void> {
   }
 }
 
-void start().catch(() => {
-  log.error('WORKER_STARTUP_FAILED');
+void start().catch((error: unknown) => {
+  if (!(error instanceof Error && error.message === 'CAPABILITY_UNAVAILABLE'))
+    log.error('WORKER_STARTUP_FAILED');
   process.exitCode = 1;
 });

@@ -120,6 +120,17 @@ export class MediaStore {
     return rows;
   }
 
+  async findSucceededWaveform(ownerId: string, assetId: string, key: string) {
+    const { rows } = await this.pool.query<MediaJobRow>(
+      `SELECT * FROM mio_media_jobs
+       WHERE owner_id=$1 AND operation='audio.waveform' AND business_context IS NOT NULL
+         AND state='succeeded' AND inputs->0->>'assetId'=$2 AND inputs->0->>'key'=$3
+       ORDER BY created_at ASC,id ASC LIMIT 1`,
+      [ownerId, assetId, key],
+    );
+    return rows[0];
+  }
+
   async ownerView(id: string, owner: string): Promise<MediaJobViewRow | undefined> {
     return (await this.pool.query<MediaJobViewRow>(ownerViewSQL, [id, owner])).rows[0];
   }

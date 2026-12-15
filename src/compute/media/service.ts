@@ -230,6 +230,12 @@ export function createMediaService(
           : view({ ...job, outputs: [] });
       });
     },
+    findSucceededWaveform(ownerId: string, assetId: string, key: string) {
+      return admit(async () => {
+        const job = await store.findSucceededWaveform(ownerId, assetId, key);
+        return job ? view({ ...job, outputs: [] }) : null;
+      });
+    },
     sourceProbes(ownerId: string, targets: Parameters<MediaStore['sourceProbes']>[1]) {
       return admit(() => store.sourceProbes(ownerId, targets));
     },

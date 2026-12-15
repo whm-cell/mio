@@ -8,7 +8,7 @@
 
 身份只来自登录 Cookie；服务 Bearer 和请求体不能指定 owner、桶、对象键或目标 URL。POST/PATCH 及带正文的写操作要求允许的精确 Origin 和 `application/json`；个人上传 DELETE 要求允许 Origin 且无正文；GET 提供 Origin 时也须匹配；OPTIONS 无需登录但须允许 Origin。JSON 默认上限 8192 字节、10 秒，个人库写入口上限为 512 KiB，拒绝额外字段，读取正文前完成单次会话鉴权。所有响应 no-store，错误为 `{error:{code,message,requestId}}`，不返回 COS 或数据库错误详情。常见错误为 400 BODY_INVALID/QUERY_INVALID/ASSET_INPUT_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED/ORIGIN_REQUIRED、404 NOT_FOUND/ASSET_NOT_FOUND、405 METHOD_NOT_ALLOWED、408 BODY_TIMEOUT、413 BODY_TOO_LARGE、415 JSON_REQUIRED 和 503 ASSET_UNAVAILABLE/ASSET_STORAGE_UNAVAILABLE。
 
-AssetView 是 `{assetId,status,filename,contentType,size,createdAt,downloadUrl?,playbackUrl?,derivatives?}`。`status` 为 pending、finalizing、ready 或 expired。已登记的原件与可下载产物在 ready 时含短期下载地址，支持的音频 MIME 同时包含短期 inline 播放地址。计算任务的内部 HLS 清单与分片可按本人资产 ID 查询元数据，播放地址由[私有 HLS 接口](compute.md#私有-hls)签发。文件名和 MIME 是用户描述，不证明文件类型或内容安全。地址是临时 bearer 凭证，必须避免日志、公开缓存和转交；COS 浏览器直传需配置指定 Origin 的 CORS。若选定的 W3/P5 环境使用临时 COS 凭据，签名 URL 的实际有效期还受该凭据有效期限制；长期受限 Key 不需要额外会话配置。
+AssetView 是 `{assetId,status,filename,contentType,size,createdAt,downloadUrl?,playbackUrl?,derivatives?}`。`status` 为 pending、finalizing、ready 或 expired。已登记的原件与可下载产物在 ready 时含短期 attachment 下载地址 `downloadUrl`。支持的音频 MIME 和直传视频原件（`asset_kind=original`、`video/*`、已登记的 `mio/raw/<assetId>/` 对象）同时返回顶层 `playbackUrl`。该地址直接播放原件，COS 以 inline 和 `Cache-Control: private, max-age=300` 响应。视频原件播放不依赖派生进度，派生档位内的 `playbackUrl` 仍指向 HLS 主清单。计算任务的内部 HLS 清单与分片可按本人资产 ID 查询元数据，播放地址由[私有 HLS 接口](compute.md#私有-hls)签发。文件名和 MIME 是用户描述，不证明文件类型或内容安全。地址是临时 bearer 凭证，必须避免日志、公开缓存和转交；COS 浏览器直传需配置指定 Origin 的 CORS。若选定的 W3/P5 环境使用临时 COS 凭据，签名 URL 的实际有效期还受该凭据有效期限制；长期受限 Key 不需要额外会话配置。
 
 原件视频在 ready 后返回 `derivatives={enabled,status,profiles}`。计算关闭时为 `{enabled:false,status:"disabled",profiles:[]}`。启用后有派生意图时为 `enabled`，早于此能力或关闭期间上传的原件为 `not_applicable`，其 `profiles` 为空且启动时不回填。
 
@@ -70,7 +70,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 输入：路径为服务端生成的 UUID，正文必须为 `{}`。
 
-成功：200 AssetView；已登记时重复调用返回同一原件，下载 URL 可重新签发。
+成功：200 AssetView；已登记时重复调用返回同一原件，下载和播放 URL 可重新签发。
 
 错误：404 ASSET_NOT_FOUND；409 ASSET_UPLOAD_NOT_FOUND/ASSET_SIZE_MISMATCH/ASSET_SOURCE_CHANGED/ASSET_BUSY/ASSET_EXPIRED/ASSET_FINALIZE_SUPERSEDED；个人库尚未完成的绑定返回 409 ASSET_INPUT_INVALID，必须使用个人库 complete；其余见共同约定。冲突可在明确原因后重试，源内容改变后应新建资产。
 
@@ -82,7 +82,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 输入：路径为服务端生成的 UUID，无查询参数。
 
-成功：200 AssetView；上传未完成且已过 24 小时显示 expired。可下载的 ready 资源返回 5 分钟下载 URL，支持的音频 MIME 定向签发同一资产的 5 分钟播放 URL。原件视频返回当前派生状态。
+成功：200 AssetView；上传未完成且已过 24 小时显示 expired。可下载的 ready 资源返回 5 分钟下载 URL，支持的音频和直传视频原件同时返回 5 分钟原件播放 URL。原件视频返回当前派生状态。
 
 错误：404 ASSET_NOT_FOUND；其余见共同约定。
 

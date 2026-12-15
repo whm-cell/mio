@@ -89,9 +89,20 @@ export class VideoGenerationStore {
   private readonly pool: Pool;
   private readonly execution: VideoExecutionStore;
 
-  constructor(pool: Pool, wakeCanvas?: (downstreamId: string) => Promise<void>) {
+  constructor(
+    pool: Pool,
+    wakeCanvas?: (downstreamId: string) => Promise<void>,
+    derivativesEnabled = false,
+    onVideoReady?: () => void,
+  ) {
     this.pool = pool;
-    this.execution = new VideoExecutionStore(pool, capacity, wakeCanvas);
+    this.execution = new VideoExecutionStore(
+      pool,
+      capacity,
+      wakeCanvas,
+      derivativesEnabled,
+      onVideoReady,
+    );
   }
 
   executorStore() {

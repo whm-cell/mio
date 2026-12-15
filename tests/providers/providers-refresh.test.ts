@@ -644,6 +644,12 @@ it('takes one encrypted snapshot of ordered inpaint candidates independent of pe
           isFallback: false,
           route: { editPath: '/v1/images/edits', paramSpec: { allowMaskPng: true } },
         },
+        {
+          modelId: legacyId,
+          priority: 1,
+          isFallback: true,
+          route: { paramSpec: { allowMaskPng: false } },
+        },
         { modelId: fallbackId, modelRef: fallback.modelRef, priority: 2, isFallback: true },
       ],
     });

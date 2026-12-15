@@ -349,6 +349,7 @@ export function createProviderService(
       resolution: { ok: true, scene, revision, candidates },
       snapshot: () => ({
         ...imageAccountSnapshot(provider!),
+        providerKind: 'onelink',
         sceneKey,
         bindingRevision: revision,
         candidates: candidates.map(

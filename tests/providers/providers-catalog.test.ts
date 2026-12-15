@@ -711,7 +711,7 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
         priority: 0,
         routes: completeState.routes.map((route) => ({
           ...route,
-          param_spec: { ...route.param_spec!, allowedSizes: ['2K'] },
+          param_spec: { ...route.param_spec!, allowedSizes: ['1K'] },
         })),
       },
     ],
@@ -722,13 +722,31 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
       scene_bindings: [
         { ...binding, scene_key: 'image.smart_upscale' },
         { ...binding, scene_key: 'image.inpaint' },
+        { ...binding, scene_key: 'image.outpaint' },
       ],
     }).scenes,
   ).toEqual({
-    'image.smart_upscale': { available: true, supportedSizes: ['2K'] },
-    'image.inpaint': { available: false, reason: 'SCENE_MODEL_UNAVAILABLE' },
-    'image.outpaint': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'image.smart_upscale': { available: true, supportedSizes: ['2K', '3K', '4K'] },
+    'image.inpaint': { available: true },
+    'image.outpaint': { available: true },
   });
+  const primary = binding.models[0]!;
+  for (const routes of [
+    [],
+    primary.routes.map((route) => ({ ...route, enabled: false })),
+    primary.routes.map((route) => ({ ...route, submit_path: '/invalid' })),
+  ]) {
+    const unavailable = catalogView({
+      ...completeState,
+      scene_bindings: [
+        { ...binding, scene_key: 'image.smart_upscale', models: [{ ...primary, routes }] },
+      ],
+    });
+    expect(unavailable.scenes['image.smart_upscale']).toEqual({
+      available: false,
+      reason: 'SCENE_MODEL_UNAVAILABLE',
+    });
+  }
   const klingRouteConfig = findFixtureImageRouteConfig('image-kling-v3');
   const expectedKlingParams = deriveImageParameterView(klingRouteConfig);
   expect(completeView.items[0]).toMatchObject({

@@ -26,9 +26,16 @@ it('upscales only the explicit source while freezing the linked text and output 
   try {
     const images = await f.start({ transport: f.transport });
     const sceneKey = 'image.smart_upscale';
+    const base = findFixtureRoute('doubao-seedream-5.0-lite', 'image.generate');
     const route = {
-      ...findFixtureRoute('doubao-seedream-5.0-lite', 'image.generate'),
+      ...base,
       rawModelId: 'canvas-upscale-private',
+      paramSpec: {
+        ...base.paramSpec,
+        allowedSizes: null,
+        maxReferenceImages: 0,
+        allowGenerateReferences: false,
+      },
     };
     await bindImageSceneFixture(f.pool, f.provider, sceneKey, [route]);
     api = await serveCanvas(

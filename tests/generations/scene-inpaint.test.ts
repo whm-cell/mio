@@ -18,6 +18,16 @@ const target = { kind: 'scene', sceneKey: 'image.inpaint' } as const;
 const primary = 'scene-inpaint-primary (代理)';
 const backup = 'scene-inpaint-backup';
 const gpt = findFixtureRoute('gpt-image-2', 'image.generate');
+const generateOnly = {
+  ...gpt,
+  editPath: null,
+  paramSpec: {
+    ...gpt.paramSpec,
+    supportedOperations: ['generate'],
+    maxReferenceImages: 0,
+    allowMaskPng: false,
+  },
+};
 const asyncGpt = {
   ...gpt,
   queryPathTemplate: '/v1/images/tasks/{task_id}',
@@ -53,7 +63,7 @@ it('redacts unsafe identifiers only in the serialized scene fallback event', () 
 async function configureScene(
   f: Awaited<ReturnType<typeof generationFixture>>,
   routes: readonly ModelRouteInput[] = [
-    { ...gpt, rawModelId: primary },
+    { ...generateOnly, rawModelId: primary },
     { ...gpt, rawModelId: backup },
   ],
   sceneKey: string = target.sceneKey,
@@ -207,7 +217,16 @@ it('freezes a hidden scene, reads a shared source and mask once, and replays aft
       mask: { assetId: source.assetId, etag: source.etag, contentType: 'image/png' },
     });
     expect(row.command.route).toEqual(row.route_snapshot);
+    expect(row.route_snapshot).toMatchObject({
+      editPath: '/v1/images/edits',
+      paramSpec: {
+        supportedOperations: ['generate', 'edit'],
+        maxReferenceImages: 1,
+        allowMaskPng: true,
+      },
+    });
     expect(row.admitted).toMatchObject({
+      providerKind: 'onelink',
       modelId: primary,
       modelKey: model!.model_key,
       operation: 'image.edit',
@@ -219,6 +238,7 @@ it('freezes a hidden scene, reads a shared source and mask once, and replays aft
       'credential',
       'credentialVersion',
       'providerConfigId',
+      'providerKind',
     ]);
 
     await f.pool.query(
@@ -234,11 +254,55 @@ it('freezes a hidden scene, reads a shared source and mask once, and replays aft
       .poll(async () => (await service.getImage(f.actor, accepted.jobId)).status)
       .toBe('completed');
     expect(f.transport).toHaveBeenCalledOnce();
+    expect(new URL(String(f.transport.mock.calls[0]![0])).pathname).toBe('/v1/images/edits');
     const form = f.transport.mock.calls[0]![1]?.body as FormData;
     expect(form.get('model')).toBe(primary);
     expect(form.get('size')).toBe(input.size);
     for (const key of ['image', 'mask'])
       expect(Buffer.from(await (form.get(key) as File).arrayBuffer())).toEqual(f.bytes);
+  } finally {
+    await f.close();
+  }
+});
+
+it('rejects maskless protocols before reading assets or submitting a job, even with edit flags', async () => {
+  const f = await generationFixture();
+  try {
+    const routes = ['doubao-seedream-4.5', 'image-kling-v3', 'image-vidu-q2'].map((id) => {
+      const route = findFixtureRoute(id, 'image.generate');
+      return {
+        ...route,
+        paramSpec: {
+          ...route.paramSpec,
+          supportedOperations: ['generate', 'edit'],
+          allowMaskPng: true,
+        },
+      };
+    });
+    await configureScene(f, [
+      ...routes,
+      { ...asyncGpt, paramSpec: { ...asyncGpt.paramSpec, requiresAsync: true } },
+    ]);
+    const service = await f.start();
+    const image = await f.addImageSource();
+    const requestId = randomUUID();
+    await expect(
+      service.createBusinessImage(
+        f.actor,
+        requestId,
+        target,
+        {
+          prompt: 'preserve the mask',
+          imageAssetId: image.assetId,
+          maskAssetId: image.assetId,
+        },
+        history(),
+      ),
+    ).rejects.toMatchObject({ status: 409, code: 'IMAGE_OPERATION_UNSUPPORTED' });
+    expect(await service.findImage(f.actor, requestId)).toBeNull();
+    expect(f.objects.head).not.toHaveBeenCalled();
+    expect(f.transport).not.toHaveBeenCalled();
+    expect(f.asyncTransport.submit).not.toHaveBeenCalled();
   } finally {
     await f.close();
   }
@@ -262,6 +326,16 @@ it('drops only incompatible declarations and preserves the requested edit parame
       maskAssetId: mask.assetId,
     };
     const admit = createGenerationAdmission(f.store, f.objects.head, () => f.provider);
+    await expect(
+      admit(
+        f.actor,
+        randomUUID(),
+        target,
+        { ...input, geometry: { left: 1, top: 0, right: 0, bottom: 0 } },
+        undefined,
+        history(),
+      ),
+    ).rejects.toMatchObject({ status: 409, code: 'IMAGE_OPERATION_UNSUPPORTED' });
     await expect(
       admit(
         f.actor,
@@ -459,6 +533,7 @@ it.each([
   ['bare 503', () => new Response(null, { status: 503 }), 'unknown', 'IMAGE_SUBMISSION_UNKNOWN'],
   ['bare 404', () => new Response(null, { status: 404 }), 'unknown', 'IMAGE_SUBMISSION_UNKNOWN'],
   ['bad input', () => new Response(null, { status: 400 }), 'rejected', 'IMAGE_REJECTED'],
+  ['unprocessable input', () => new Response(null, { status: 422 }), 'rejected', 'IMAGE_REJECTED'],
   ['bad credential', () => new Response(null, { status: 401 }), 'rejected', 'IMAGE_AUTH'],
   ['denied credential', () => new Response(null, { status: 403 }), 'rejected', 'IMAGE_AUTH'],
   ['incomplete success receipt', () => Response.json({}), 'unknown', 'IMAGE_SUBMISSION_UNKNOWN'],
@@ -498,6 +573,7 @@ it.each([
     );
     await expect.poll(() => service.getImage(f.actor, jobId)).toMatchObject({ status, errorCode });
     expect(f.transport).toHaveBeenCalledOnce();
+    expect((f.transport.mock.calls[0]![1]?.body as FormData).get('mask')).toBeInstanceOf(File);
     expect((await storedJob(f, jobId)).command.sceneRouting?.candidateIndex).toBe(0);
   } finally {
     await f.close();
@@ -511,19 +587,38 @@ it('enables native async per upscale candidate and skips a declaration without i
     const klingFixture = findFixtureRoute('image-kling-v3', 'image.generate');
     const kling = {
       ...klingFixture,
-      paramSpec: { ...klingFixture.paramSpec, allowedSizes: ['2K'] },
+      paramSpec: {
+        ...klingFixture.paramSpec,
+        maxReferenceImages: 0,
+        allowGenerateReferences: false,
+      },
+      requestDefaults: {},
     };
+    const omni = {
+      ...findFixtureRoute('image-kling-v3-omni', 'image.generate'),
+      paramSpec: { ...kling.paramSpec, requiresAsync: false, allowedAspectRatios: ['1:1'] },
+      requestDefaults: {},
+    };
+    const viduFixture = findFixtureRoute('image-vidu-q2', 'image.generate');
     const vidu = {
-      ...findFixtureRoute('image-vidu-q2', 'image.generate'),
+      ...viduFixture,
       rawModelId: 'image-vidu-upscale',
+      paramSpec: {
+        ...viduFixture.paramSpec,
+        requiresAsync: false,
+        allowedSizes: ['1080p'],
+        maxReferenceImages: 0,
+        allowGenerateReferences: false,
+      },
     };
     const unsupported = {
       ...asyncGpt,
       rawModelId: 'upscale-unsupported-async',
       paramSpec: { ...asyncGpt.paramSpec, allowedSizes: ['2K'], requiresAsync: true },
     };
-    await configureScene(f, [unsupported, kling, vidu], scene.sceneKey);
+    await configureScene(f, [unsupported, kling, omni, vidu], scene.sceneKey);
     f.transport
+      .mockResolvedValueOnce(Response.json({}, { status: 429 }))
       .mockResolvedValueOnce(Response.json({}, { status: 429 }))
       .mockResolvedValueOnce(Response.json({ task_id: 'fixture-vidu-task' }));
     const service = await f.start({ transport: f.transport });
@@ -548,8 +643,8 @@ it('enables native async per upscale candidate and skips a declaration without i
     const row = await storedJob(f, jobId);
     expect(row.command.sceneRouting).toMatchObject({
       sceneKey: scene.sceneKey,
-      candidateIndex: 1,
-      candidates: [kling, vidu].map(({ rawModelId, driver }) => ({
+      candidateIndex: 2,
+      candidates: [kling, omni, vidu].map(({ rawModelId, driver }) => ({
         modelId: rawModelId,
         route: { driver },
         input: { model: rawModelId, operation: 'generate', async: true },
@@ -560,6 +655,7 @@ it('enables native async per upscale candidate and skips a declaration without i
     const submissions = f.transport.mock.calls.filter(([, options]) => options?.method === 'POST');
     expect(submissions.map(([url]) => new URL(String(url)).pathname)).toEqual([
       kling.submitPath,
+      omni.submitPath,
       vidu.submitPath,
     ]);
     const encoded = f.bytes.toString('base64');
@@ -571,6 +667,13 @@ it('enables native async per upscale candidate and skips a declaration without i
         resolution: '2k',
         aspect_ratio: '16:9',
         image: encoded,
+      },
+      {
+        model_name: omni.rawModelId,
+        prompt: parameters.prompt,
+        n: 1,
+        resolution: '2k',
+        image_list: [{ image: encoded }],
       },
       {
         model: vidu.rawModelId,
@@ -587,7 +690,7 @@ it('enables native async per upscale candidate and skips a declaration without i
     const rejectedId = randomUUID();
     await expect(
       service.createBusinessImage(f.actor, rejectedId, scene, parameters, jobHistory),
-    ).rejects.toMatchObject({ status: 409, code: 'SCENE_MODEL_UNAVAILABLE' });
+    ).rejects.toMatchObject({ status: 409, code: 'IMAGE_OPERATION_UNSUPPORTED' });
     expect(await service.findImage(f.actor, rejectedId)).toBeNull();
   } finally {
     await f.close();

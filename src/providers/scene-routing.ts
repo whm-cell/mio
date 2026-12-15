@@ -134,7 +134,7 @@ export function platformDefaultDeclarationError(
   return platformDefaultRouteError(resolved, true);
 }
 
-/** Requirements shared by the platform declaration and a custom card's resolved route. */
+/** Custom cards must declare scene support before selection. */
 export function imageRouteSupportsScene(
   route: ImageRouteConfig,
   scene: DynamicSceneDefinition,
@@ -171,21 +171,6 @@ export function imageRouteSupportsScene(
   return true;
 }
 
-function imageSceneDeclarationError(
-  image: ResolvedImageRoute | undefined,
-  scene: DynamicSceneDefinition,
-  videoRuntime: boolean,
-) {
-  if (!image) return 'ADAPTER_PENDING';
-  if (scene.sceneKey !== 'image.outpaint') {
-    const reason = platformDefaultRouteError(image, videoRuntime);
-    if (reason !== null) return reason;
-  }
-  return imageRouteSupportsScene(image.route, scene, 'onelink')
-    ? null
-    : 'SCENE_MODEL_CAPABILITY_MISMATCH';
-}
-
 /** Check whether a route satisfies a vertical scene's required operation without checking user_visible. */
 export function sceneOperationDeclarationError(
   route: PlatformRouteRecord | undefined,
@@ -198,7 +183,7 @@ export function sceneOperationDeclarationError(
     case 'chat':
       return platformDefaultDeclarationError(route, 'chat');
     case 'image.generate':
-      return imageSceneDeclarationError(resolveImageRoute(route), scene, videoRuntime);
+      return resolveImageRoute(route) ? null : 'ADAPTER_PENDING';
     case 'video.generate':
       return videoRuntime ? platformDefaultDeclarationError(route, 'video') : 'ADAPTER_PENDING';
     case 'audio.tts':
@@ -232,8 +217,7 @@ export function* readySceneBindingModels(
     if (!route) continue;
     if (scene.requiredOperation === 'image.generate') {
       const image = resolveImageRoute(route);
-      if (image && imageSceneDeclarationError(image, scene, videoRuntime) === null)
-        yield { model, route, image };
+      if (image) yield { model, route, image };
     } else if (sceneOperationDeclarationError(route, scene, videoRuntime) === null) {
       yield { model, route, image: undefined };
     }

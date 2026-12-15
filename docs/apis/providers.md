@@ -39,7 +39,9 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 撤销回环权限后，回环卡的对话、图片、视频和语音模型退出 `items` 与有效默认。未装配视频执行器时，自定义视频模型也不参与目录和默认选择。卡内已保存的声明和偏好继续可读。
 
-`scenes` 独立于 `category` 筛选。智能超清、局部涂抹重绘和扩图须先启用场景，再按 OneLink 配置判断资格，OneLink 无法承担且自定义总开关开启时，扩图先选首个启用且能力合格的专用扩图模型，无专用模型才检查当前生效的图片默认；局部涂抹重绘和智能超清仅检查该默认。自定义候选不匹配后台槽位名称，每次只有一个模型，不跨模型降级。可用时返回 `{available:true,resolvedSource}`。OneLink 的 `resolvedSource` 为 `{providerKind:'onelink',providerName:'OneLinkAI'}`，自定义卡为 `{providerKind:'custom',providerName,modelName}`，其中 `modelName` 为选中模型的展示名。智能超清另返回按 `2K`、`3K`、`4K` 排序的 `supportedSizes`，OneLink 取合格绑定候选的档位并集，自定义取唯一选中模型的档位。
+`scenes` 独立于 `category` 筛选。智能超清、局部涂抹重绘和扩图须先启用场景。本人 OneLink 账号就绪，且至少一个主备模型有已启用且合法的 `image.generate` 路由时，场景可用，优先选择 OneLink。OneLink 未满足上述条件且自定义总开关开启时，扩图先选首个启用且能力合格的专用扩图模型，无专用模型才检查当前生效的图片默认；局部涂抹重绘和智能超清仅检查该默认。自定义候选不匹配后台槽位名称，每次只有一个模型，不跨模型降级。可用时返回 `{available:true,resolvedSource}`。OneLink 的 `resolvedSource` 为 `{providerKind:'onelink',providerName:'OneLinkAI'}`，自定义卡为 `{providerKind:'custom',providerName,modelName}`，其中 `modelName` 为选中模型的展示名。智能超清另返回 `supportedSizes`。OneLink 固定返回 `["2K","3K","4K"]`，自定义卡仅返回所选模型支持的档位。
+
+`available:true` 表示已选出来源。提交时逐个判断候选能否传递本次场景参数，全部不支持则返回 409 `IMAGE_OPERATION_UNSUPPORTED`，不发起生成，也不切换供应商。上游 400 或 422 以任务错误 `IMAGE_REJECTED` 返回，不切换模型。
 
 场景不可用时返回 `{available:false,reason}`。自定义总开关已开且本人有启用的自定义卡时，未启用或未配置的场景统一使用 `SCENE_NOT_ENABLED`，同名合格模型也不能绕过；场景已启用、OneLink 无法承担且按上述规则未选出合格模型时，`reason` 为 `SCENE_CUSTOM_PROVIDER_UNSUPPORTED`。新建场景请求返回同码的 409。无启用自定义卡或总开关关闭时按原 OneLink 原因及优先顺序判定。场景档位与来源为本地资格投影，具体请求仍须通过图片参数和资产校验。[图片场景选模](../providers.md#图片场景选模)
 
@@ -255,9 +257,9 @@ OpenAI Images 模板默认 `1K`，声明 `generate`、`edit` 和同步 `outpaint
 
 平台对话默认额外要求路由声明有效的 `contextWindow` 和 `maxOutputTokens`。对话、图片、视频和可见音乐的 `platformModelRef` 使用平台模型的稳定引用。账号从未发现可见的语音平台目标时，使用平台引用，`effective=false`，原因是 `MODEL_CATALOG_NOT_DISCOVERED`。发现记录存在时，语音默认和 `platformModelRef` 使用本人发现条目的引用，与语音目录条目和对应 TTS 执行模型的 `modelRef` 一致。轮换 Key 或上游移除目标后，仍保留该发现引用，按当前资格返回失效原因。
 
-`scenes` 按场景键返回完整注册表的可用状态，独立于 `category` 筛选。局部涂抹重绘 `image.inpaint` 可用时返回 `{available:true}`。智能超清 `image.smart_upscale` 可用时额外返回 `supportedSizes`，取所有就绪绑定路由声明的超清档位并集，按 `2K`、`3K`、`4K` 的次序返回。
+`scenes` 按场景键返回完整注册表的可用状态，独立于 `category` 筛选。本人账号就绪、场景启用且至少一个绑定模型有已启用且合法的 `image.generate` 路由时，局部涂抹重绘 `image.inpaint` 和智能扩图 `image.outpaint` 返回 `{available:true}`。智能超清 `image.smart_upscale` 可用时固定返回 `{available:true,supportedSizes:["2K","3K","4K"]}`，不按路由的 `allowedSizes` 过滤。
 
-不可用场景返回 `{available:false,reason}`，依次按 `PROVIDER_NOT_CONFIGURED`、`PROVIDER_DISABLED`、`PROVIDER_AUTH_REJECTED`、`SCENE_NOT_ENABLED`、`SCENE_MODEL_UNAVAILABLE` 判定。场景视图省略模型标识和绑定顺序。可用状态表示存在合格路由，具体请求仍须通过图片参数及资产校验。[智能超清](../providers.md#智能超清) · [局部涂抹重绘](../providers.md#局部涂抹重绘)
+不可用场景返回 `{available:false,reason}`，依次按 `PROVIDER_NOT_CONFIGURED`、`PROVIDER_DISABLED`、`PROVIDER_AUTH_REJECTED`、`SCENE_NOT_ENABLED`、`SCENE_MODEL_UNAVAILABLE` 判定。场景视图省略模型标识和绑定顺序。场景已启用但主备均无有效图片路由时为 `SCENE_MODEL_UNAVAILABLE`。可用场景在提交时仍须通过协议、参数及资产校验。[智能超清](../providers.md#智能超清) · [局部涂抹重绘](../providers.md#局部涂抹重绘)
 
 未显式选模且尚未绑定的聊天先检查账号。供应商未配置返回 404 `PROVIDER_NOT_CONFIGURED`，已禁用返回 409 `PROVIDER_DISABLED`，凭据被拒返回 409 `PROVIDER_AUTH_REJECTED`。账号可用后使用同一默认解析，两类默认均未设置返回 409 `MODEL_DEFAULT_NOT_SET`，所选默认失效返回 409 `MODEL_DEFAULT_INVALID`。目录仍返回各用途的具体原因。
 

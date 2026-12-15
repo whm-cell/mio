@@ -84,7 +84,6 @@ async function start(): Promise<void> {
     (!process.env.MIO_COS_SESSION_TOKEN || /\s/.test(process.env.MIO_COS_SESSION_TOKEN))
   )
     throw new Error('CONFIG_INVALID:MIO_COS_SESSION_TOKEN');
-  await checkMediaCapabilities(AbortSignal.timeout(30_000));
   const store = new ObjectStore({
     bucket: required('MIO_COS_BUCKET'),
     region: required('MIO_COS_REGION'),
@@ -94,6 +93,7 @@ async function start(): Promise<void> {
       ? { sessionToken: process.env.MIO_COS_SESSION_TOKEN }
       : {}),
   });
+  await checkMediaCapabilities(AbortSignal.timeout(30_000));
   const journal = new Journal(directory, instance);
   const stopping = new AbortController();
   let worker: Worker | null = null;

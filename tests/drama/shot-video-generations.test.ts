@@ -848,6 +848,96 @@ it.each([5, 6])(
   },
 );
 
+it('checks the shot again after video preflight but appends across later draft and final changes', async () => {
+  const v = await nativeShotVideoFixture(f);
+  try {
+    const { shots, episode } = await scene(v, async () => [shotFields(1)]);
+    const shot = shots[0]!;
+    const path = shotPath(shot.id);
+    const own = (url: string, body?: object, method?: string) =>
+      f.api(url, body, v.owner.cookie, method);
+    const generate = (baseRevision: number) =>
+      own(path + '/video-generations', {
+        requestId: randomUUID(),
+        baseRevision,
+        modelRef: v.modelRef,
+        expectedCapabilitiesVersion: v.capabilitiesVersion,
+        parameters: { mode: 'text_to_video' },
+      });
+    const edit = (baseRevision: number, videoPrompt: string) =>
+      own(
+        path,
+        {
+          requestId: randomUUID(),
+          baseRevision,
+          videoPrompt,
+        },
+        'PATCH',
+      );
+    const preflight = v.native.preflightForBusiness;
+    vi.spyOn(v.native, 'preflightForBusiness').mockImplementationOnce(async (...args) => {
+      const checked = await preflight(...args);
+      expect((await edit(shot.revision, '受理时的稿件')).status).toBe(200);
+      return checked;
+    });
+    const stale = await generate(shot.revision);
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({ error: { code: 'REVISION_CONFLICT' } });
+
+    const admitted = await generate(shot.revision + 1);
+    expect(admitted.status, await admitted.clone().text()).toBe(202);
+    const task = (await admitted.json()) as PublicTask;
+    expect((await edit(shot.revision + 1, '排队时的新稿件')).status).toBe(200);
+    await v.advance();
+    expect((await status(v, task)).state).toBe('running');
+    const added = await own(path + '/candidates', {
+      requestId: randomUUID(),
+      baseRevision: shot.revision + 2,
+      mediaType: 'image',
+      source: 'project_upload',
+      assetId: await f.asset(v.actor.userId),
+    });
+    expect(added.status, await added.clone().text()).toBe(201);
+    const image = (await added.json()) as { id: string; revision: number };
+    const selected = await own(
+      path + '/final',
+      {
+        requestId: randomUUID(),
+        baseRevision: image.revision,
+        mediaType: 'image',
+        candidateId: image.id,
+      },
+      'PUT',
+    );
+    expect(selected.status, await selected.clone().text()).toBe(200);
+    await vi.waitFor(
+      async () => {
+        await v.advance();
+        expect((await status(v, task)).state).toBe('succeeded');
+      },
+      { timeout: 7000 },
+    );
+    expect(v.submissions).toHaveLength(1);
+    const { candidateIds } = (await status(v, task)).output[0]!;
+    expect(candidateIds).toHaveLength(1);
+    expect(await (await own(path + '/candidates')).json()).toMatchObject({
+      revision: image.revision + 2,
+      finalImageCandidateId: image.id,
+      finalVideoCandidateId: null,
+      items: [
+        { id: image.id },
+        { id: candidateIds[0], mediaType: 'video', displayPrompt: '受理时的稿件' },
+      ],
+    });
+    expect(await (await own(episodePath(episode.id) + '/storyboard')).json()).toMatchObject({
+      shots: [{ videoPrompt: '排队时的新稿件', revision: image.revision + 2 }],
+      set: { revision: image.revision + 2 },
+    });
+  } finally {
+    await v.close();
+  }
+});
+
 it('bounds attempts on an archived episode and settles the remaining conflicts next round', async () => {
   const v = await nativeShotVideoFixture(f);
   try {
@@ -1116,7 +1206,9 @@ it.each([
         async () => {
           await v.advance();
           expect((await status(v, task)).state).toBe(
-            mutation === 'unchanged' ? 'succeeded' : 'conflicted',
+            mutation === 'unchanged' || mutation === 'candidate-removed'
+              ? 'succeeded'
+              : 'conflicted',
           );
         },
         { timeout: 7000 },
@@ -1146,6 +1238,13 @@ it.each([
         expect(await (await own(path + '/candidates')).json()).toMatchObject({
           revision: before + 1,
         });
+      } else if (mutation === 'candidate-removed') {
+        expect(retained).toEqual([{ id: expect.any(String), output_index: 0 }]);
+        expect(await (await own(path + '/candidates')).json()).toMatchObject({
+          revision: before + 2,
+          items: [{ id: retained[0]!.id, outputIndex: 0 }],
+        });
+        expect(final.output[0]?.candidateIds).toEqual([retained[0]!.id, candidateIds[0]]);
       } else {
         expect(final.output[0]?.candidateIds).toEqual(candidateIds);
         expect(retained).toEqual(

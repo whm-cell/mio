@@ -10,13 +10,13 @@ import type { StoryboardStore } from './storyboard-store.ts';
 export type ShotVideoTaskProgress = ShotVideoTaskRow & { readonly output: ShotVideoResult[] };
 
 function currentShot(client: PoolClient, task: ShotVideoTaskRow, index: number) {
-  const { shotId, revision } = task.input.targets[index]!;
+  const { shotId } = task.input.targets[index]!;
   return currentMediaShot(client, {
     ownerId: task.ownerId,
     projectId: task.projectId,
     setId: task.input.setId,
     shotId,
-    revision: task.output[index]!.recovery?.shotRevision ?? revision,
+    expectedRevision: 'any',
   });
 }
 
@@ -127,10 +127,7 @@ export class ShotVideoResults {
           { ownerLocked: true },
         );
       }
-      const currentRevision =
-        shot !== null && candidates.length > 0
-          ? await this.storyboard.touchShot(client, shot)
-          : (previous?.shotRevision ?? task.input.targets[index]!.revision);
+      if (shot !== null && candidates.length > 0) await this.storyboard.touchShot(client, shot);
       const attached = [
         ...(previous?.candidates ?? []),
         ...candidates.map(({ id }, position) => ({
@@ -150,7 +147,6 @@ export class ShotVideoResults {
           ...(job.state === 'partial' && job.recovery.available
             ? {
                 recovery: {
-                  shotRevision: currentRevision,
                   nativeState: job.state,
                   observedIndexes: outputs.map(({ outputIndex }) => outputIndex),
                   candidates: attached,

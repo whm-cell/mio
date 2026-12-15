@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import sharp from 'sharp';
 import { afterAll, beforeAll, expect, it, onTestFinished, vi } from 'vitest';
-import type { AudioInspectionInput } from '@mio/compute-contracts';
+import { MEDIA_PROFILE, MEDIA_VERSION, mediaObjectPrefix } from '@mio/compute-contracts';
+import type { AudioInspectionInput, MediaManifest } from '@mio/compute-contracts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import * as AudioOutbox from '../../src/audio/jobs/asset-outbox.ts';
 import * as AudioJobs from '../../src/audio/jobs/service.ts';
@@ -289,6 +290,13 @@ it('skips image and video finals in a batch, freezes subject, preceding tail and
     baseRevision: final.revision,
     fields: { creationForm: emptyCreationForm },
   });
+  const editedDraft = await f.api(
+    '/api/v1/drama-shots/' + second!.id,
+    { requestId: randomUUID(), baseRevision: second!.revision, description: '修改后的画面' },
+    f.owner.cookie,
+    'PATCH',
+  );
+  expect(editedDraft.status, await editedDraft.clone().text()).toBe(200);
   const jpeg = await sharp(png).jpeg().toBuffer();
   f.imageTransport.mockResolvedValueOnce(
     Response.json({ data: [{ b64_json: jpeg.toString('base64') }] }),
@@ -341,6 +349,7 @@ it('skips image and video finals in a batch, freezes subject, preceding tail and
   expect(JSON.stringify(publicHistory)).not.toContain('PRIVATE_FROZEN_STYLE');
 
   const loaded = await s.store.findShot(f.pool, owner, second!.id);
+  expect(loaded).toMatchObject({ revision: second!.revision + 2, description: '修改后的画面' });
   await expect(
     s.media.editImage(owner, loaded.id, {
       requestId: randomUUID(),
@@ -797,6 +806,18 @@ it('upscales a shot candidate through the native runner with no explicit edit op
     const response = await f.api(endpoint, body, session.cookie);
     expect(response.status, await response.clone().text()).toBe(202);
     const accepted = await response.json();
+    const picked = await f.api(
+      '/api/v1/drama-shots/' + shot!.id + '/final',
+      {
+        requestId: randomUUID(),
+        baseRevision: candidate.revision,
+        mediaType: 'image',
+        candidateId: candidate.id,
+      },
+      session.cookie,
+      'PUT',
+    );
+    expect(picked.status, await picked.clone().text()).toBe(200);
     expect(accepted).toMatchObject({ sceneKey, modelRef: null });
     const runner = new ShotMediaRunner(s.media, () => f.images);
     await vi.waitFor(
@@ -809,6 +830,10 @@ it('upscales a shot candidate through the native runner with no explicit edit op
       },
       { timeout: 7000 },
     );
+    expect(await s.store.findShot(f.pool, owner, shot!.id)).toMatchObject({
+      revision: candidate.revision + 2,
+      finalImageCandidateId: candidate.id,
+    });
     const [target] = (await task(accepted.id)).input.targets;
     expect(target).toMatchObject({
       parameters: { size: '4K', prompt: body.instruction, imageAssetId: assetId },
@@ -825,6 +850,119 @@ it('upscales a shot candidate through the native runner with no explicit edit op
     await f.pool.query('DELETE FROM mio_provider_scene_bindings WHERE scene_key=$1', [sceneKey]);
   }
 });
+
+it('appends a frame and a queued trim accepted on the same revision across a draft edit', async () => {
+  const session = f.owner;
+  const p = await project(session.userId);
+  const s = await storyboard(session.userId, p.id, [fields(1)]);
+  const shot = s.shots[0]!;
+  const path = '/api/v1/drama-shots/' + shot.id;
+  const call = async (suffix: string, body?: object, method?: string) => {
+    const response = await f.api(path + suffix, body, session.cookie, method);
+    expect(response.ok, await response.clone().text()).toBe(true);
+    return response.json();
+  };
+  const assetId = await f.uploadOriginal(
+    '原片.mp4',
+    'video/mp4',
+    Buffer.from('fixture video'),
+    session,
+  );
+  const candidate = await call('/candidates', {
+    requestId: randomUUID(),
+    baseRevision: shot.revision,
+    assetId,
+    mediaType: 'video',
+    source: 'project_upload',
+  });
+  const input = { baseRevision: candidate.revision, candidateId: candidate.id };
+  const frame = await call('/frames', {
+    ...input,
+    requestId: randomUUID(),
+    target: { position: 'first' },
+  });
+  const trim = await call('/candidate-edits', {
+    ...input,
+    requestId: randomUUID(),
+    mode: 'trim',
+    startSeconds: 0,
+    endSeconds: 1,
+  });
+  await call(
+    '',
+    { requestId: randomUUID(), baseRevision: candidate.revision, description: '新稿' },
+    'PATCH',
+  );
+
+  for (const operation of ['frames.extract', 'video.trim'] as const) {
+    const command = await vi.waitFor(
+      () => {
+        const found = f.mediaCommands.find(
+          (c) => c.operation === operation && c.inputs[0]?.assetId === assetId,
+        );
+        expect(found).toBeDefined();
+        return found!;
+      },
+      { timeout: 8000 },
+    );
+    const { jobId, attemptId, attempt, messageId } = command;
+    const prefix = mediaObjectPrefix(jobId, attemptId);
+    const store = (name: string, bytes: Buffer) => {
+      const sha256 = createHash('sha256').update(bytes).digest('hex');
+      const key = prefix + name;
+      const etag = 'fixture-' + sha256;
+      f.stored.set(key, { bytes, etag, sha256 });
+      return { key, sha256, etag, sizeBytes: bytes.length };
+    };
+    const isFrame = operation === 'frames.extract';
+    const name = isFrame ? 'frame-0.jpg' : 'result.mp4';
+    const bytes = isFrame
+      ? await sharp({ create: { width: 16, height: 16, channels: 3, background: 'blue' } })
+          .jpeg()
+          .toBuffer()
+      : Buffer.from('trim result');
+    const manifest: MediaManifest = {
+      version: MEDIA_VERSION,
+      profile: MEDIA_PROFILE,
+      jobId,
+      attemptId,
+      operation,
+      data: {},
+      files: [
+        {
+          ...store(name, bytes),
+          name,
+          role: isFrame ? 'frame' : 'primary',
+          contentType: isFrame ? 'image/jpeg' : 'video/mp4',
+        },
+      ],
+    };
+    await f.receiveMedia({
+      version: MEDIA_VERSION,
+      type: 'media.result',
+      messageId: randomUUID(),
+      commandId: messageId,
+      jobId,
+      attemptId,
+      attempt,
+      state: 'succeeded',
+      manifest: store('manifest.json', Buffer.from(JSON.stringify(manifest))),
+    });
+  }
+  await vi.waitFor(
+    async () => {
+      expect(await call('/candidates')).toMatchObject({
+        revision: candidate.revision + 3,
+        items: [
+          { id: candidate.id },
+          { taskId: frame.jobId, mediaType: 'image' },
+          { taskId: trim.id, mediaType: 'video' },
+        ],
+      });
+    },
+    { timeout: 8000 },
+  );
+}, 30_000);
 
 it('freezes TTS lines and both voices, preserves one native history per clip, and marks a deleted shot on late delivery', async () => {
   const { userId: owner } = f.other;
@@ -1412,6 +1550,68 @@ it('rejects the final line of a shot and the last shot of an episode before acce
   expect(counts.rows).toEqual([{ receipts: 0, tasks: 0, jobs: 0 }]);
   expect(requests).toEqual([]);
 });
+
+it.each(['before dispatch', 'before settlement'] as const)(
+  'rejects stale audio after the dialogue changes %s',
+  async (timing) => {
+    const session = f.owner;
+    const { owner, a, post, requests } = await customSpeech(session);
+    const p = await project(owner, a.voiceRef);
+    const s = await storyboard(owner, p.id, [
+      fields(1, { dialogues: [{ speaker: '旁白', text: '原来的对白。' }] }),
+    ]);
+    const shot = s.shots[0]!;
+    const path = 'drama-shots/' + shot.id;
+    const accepted = await post(
+      path + '/audio-generations',
+      {
+        requestId: randomUUID(),
+        baseRevision: shot.revision,
+        modelRef: a.modelRef,
+        parameters: { format: 'wav' },
+      },
+      202,
+    );
+    const runner = new ShotMediaRunner(s.media, undefined, () => audio.jobs);
+    if (timing === 'before settlement') {
+      await round.call(runner);
+      await vi.waitFor(() => expect(requests).toHaveLength(1), { timeout: 7000 });
+    }
+    const edit = await f.api(
+      '/api/v1/' + path,
+      {
+        requestId: randomUUID(),
+        baseRevision: shot.revision,
+        dialogues: [{ speaker: '旁白', text: '新的对白。' }],
+      },
+      session.cookie,
+      'PATCH',
+    );
+    expect(edit.status, await edit.clone().text()).toBe(200);
+    await vi.waitFor(
+      async () => {
+        await audio.deliver();
+        await round.call(runner);
+        const receipt = await f.api(
+          '/api/v1/drama-projects/' + p.id + '/tasks/' + accepted.id,
+          undefined,
+          session.cookie,
+        );
+        expect(await receipt.json()).toMatchObject({
+          state: 'conflicted',
+          errorCode: 'REVISION_CONFLICT',
+          output: [{ status: 'conflicted', errorCode: 'REVISION_CONFLICT' }],
+        });
+      },
+      { timeout: 7000 },
+    );
+    expect(requests).toHaveLength(timing === 'before dispatch' ? 0 : 1);
+    expect((await s.store.get(owner, s.episode.id)).shots[0]).toMatchObject({
+      revision: shot.revision + 1,
+      audioClips: [],
+    });
+  },
+);
 
 it('preflights one shared voice once, keeps runtime partial receipts and replays before policy checks', async () => {
   const { owner, post, a, requests, policy, snapshot, resolve } = await customSpeech(f.other);

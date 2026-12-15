@@ -1,5 +1,6 @@
 import { ApplicationError } from '@mio/foundation/errors';
 import { isUuidV4 } from '@mio/foundation/identifiers';
+import { createLogger } from '@mio/foundation/logging';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -46,6 +47,7 @@ const VIDEO_PROBE_PREFIX = '.video-probe-';
 const VIDEO_PROBE_SUFFIX = '.media';
 const PROCESS_STDOUT_LIMIT = 64 * 1024;
 const PROCESS_STDERR_LIMIT = 256 * 1024;
+const STDERR_PREVIEW_BYTES = 512;
 const MP4_PROBE_INPUT = [
   '-protocol_whitelist',
   'file',
@@ -369,14 +371,30 @@ export async function drainProbeInput(
 }
 
 type ProcessResult = {
+  binary: 'ffmpeg' | 'ffprobe';
   stdout: string;
   stderrBytes: number;
+  stderrPreview: string;
   exitCode: number | null;
   aborted: boolean;
 };
 
+// Keep these two diagnostics local. The shared LogContext excludes subprocess output.
+export function logMediaDiagnostic(
+  fields:
+    | { missing: string[] }
+    | Pick<ProcessResult, 'binary' | 'exitCode' | 'stderrBytes' | 'stderrPreview'>,
+): void {
+  const log = createLogger('worker', 'media', (line) => {
+    if (!process.stderr.listenerCount('error')) process.stderr.once('error', () => {});
+    process.stderr.write(JSON.stringify({ ...JSON.parse(line), ...fields }) + '\n');
+  });
+  if ('missing' in fields) log.error('CAPABILITY_UNAVAILABLE');
+  else log.warn('VIDEO_PROBE_SOURCE_INVALID');
+}
+
 async function runProcess(
-  binary: string,
+  binary: ProcessResult['binary'],
   args: string[],
   signal: AbortSignal,
   onSpawn?: (pid: number) => void,
@@ -387,6 +405,7 @@ async function runProcess(
   let stdout = '';
   let captureError: unknown;
   let stderrBytes = 0;
+  const stderrHead = Buffer.alloc(STDERR_PREVIEW_BYTES);
   child.stdout.on('data', (data: Buffer) => {
     if (captureStdout) {
       if (captureError !== undefined) return;
@@ -402,6 +421,7 @@ async function runProcess(
     if (stdout.length > PROCESS_STDOUT_LIMIT) child.kill('SIGKILL');
   });
   child.stderr.on('data', (data: Buffer) => {
+    if (stderrBytes < stderrHead.length) data.copy(stderrHead, stderrBytes);
     stderrBytes += data.length;
     if (stderrBytes > PROCESS_STDERR_LIMIT) child.kill('SIGKILL');
   });
@@ -416,7 +436,12 @@ async function runProcess(
     if (child.pid && onSpawn) onSpawn(child.pid);
     const result = await new Promise<ProcessResult>((resolvePromise, reject) => {
       child.once('error', reject);
-      child.once('close', (exitCode) => resolvePromise({ stdout, stderrBytes, exitCode, aborted }));
+      child.once('close', (exitCode) => {
+        const stderrPreview = new TextDecoder().decode(stderrHead.subarray(0, stderrBytes), {
+          stream: true,
+        });
+        resolvePromise({ binary, stdout, stderrBytes, stderrPreview, exitCode, aborted });
+      });
     });
     if (captureError !== undefined) throw captureError;
     return result;
@@ -680,13 +705,34 @@ async function readFragmentSampleCounts(
   }
 }
 
-function requireCleanProbe(result: ProcessResult): void {
+function requireCleanProbe(result: ProcessResult, path: string): void {
   if (result.aborted) throw new MediaError('EXECUTION_TIMEOUT');
-  if (result.stderrBytes > PROCESS_STDERR_LIMIT || result.stdout.length > PROCESS_STDOUT_LIMIT)
-    throw new MediaError('SOURCE_INVALID');
+  const { binary, exitCode, stderrBytes } = result;
+  const overLimit =
+    stderrBytes > PROCESS_STDERR_LIMIT || result.stdout.length > PROCESS_STDOUT_LIMIT;
   // A process killed outside the local time and output limits did not finish validating the source.
-  if (result.exitCode === null) throw new MediaError('PROBE_FAILED');
-  if (result.exitCode !== 0 || result.stderrBytes !== 0) throw new MediaError('SOURCE_INVALID');
+  if (!overLimit && exitCode === null) throw new MediaError('PROBE_FAILED');
+  if (!overLimit && exitCode === 0 && stderrBytes === 0) return;
+
+  let preview = result.stderrPreview.replaceAll(path, '<input>');
+  if (stderrBytes > STDERR_PREVIEW_BYTES) {
+    // The bounded head may end in the middle of the input path.
+    for (let i = Math.max(0, preview.length - path.length); i < preview.length; i++) {
+      if (path.startsWith(preview.slice(i))) {
+        preview = preview.slice(0, i) + '<input>';
+        break;
+      }
+    }
+  }
+  const sanitized = Buffer.alloc(STDERR_PREVIEW_BYTES);
+  const length = sanitized.write(preview.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ').trim());
+  logMediaDiagnostic({
+    binary,
+    exitCode,
+    stderrBytes,
+    stderrPreview: sanitized.toString('utf8', 0, length),
+  });
+  throw new MediaError('SOURCE_INVALID');
 }
 
 interface VideoPacketTime {
@@ -726,7 +772,7 @@ async function scanMp4Packets(
       for (const line of lines) readRecord(line);
     },
   );
-  requireCleanProbe(result);
+  requireCleanProbe(result, path);
   if (remainder) throw new MediaError('SOURCE_INVALID');
 }
 
@@ -866,7 +912,7 @@ async function decodeVideoProbe(
     ],
     signal,
   );
-  requireCleanProbe(result);
+  requireCleanProbe(result, path);
 }
 
 /** Inspect the staged MP4 using one signal for box reads, demux and frame checks. */
@@ -891,7 +937,7 @@ export async function probeVideoFile(
       ],
       signal,
     );
-    requireCleanProbe(metadata);
+    requireCleanProbe(metadata, path);
     const media = JSON.parse(metadata.stdout) as {
       streams?: (ProbeStream & { index?: number; id?: string; time_base?: string })[];
       format?: { duration?: string };

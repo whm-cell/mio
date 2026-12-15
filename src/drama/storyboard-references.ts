@@ -25,7 +25,7 @@ export async function currentMediaShot(
     readonly projectId: string;
     readonly setId: string;
     readonly shotId: string;
-    readonly revision: number;
+    readonly expectedRevision: number | 'any';
   },
 ): Promise<ShotIdentity | null> {
   const shot = (
@@ -49,7 +49,7 @@ export async function currentMediaShot(
   return shot.active &&
     shot.isCurrent &&
     shot.setId === frozen.setId &&
-    shot.revision === frozen.revision
+    (frozen.expectedRevision === 'any' || shot.revision === frozen.expectedRevision)
     ? shot
     : null;
 }

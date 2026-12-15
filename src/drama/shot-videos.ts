@@ -254,7 +254,7 @@ export class ShotVideoStore {
         projectId,
         setId: plan.setId,
         shotId: scope.shotId,
-        revision,
+        expectedRevision: revision,
       });
       if (current === null) throw new DramaError(HTTP_STATUS.CONFLICT, 'REVISION_CONFLICT');
       return;

@@ -210,6 +210,7 @@
     "deploy/rabbitmq/compose.yaml",
     "deploy/rabbitmq/rabbitmq.conf",
     "deploy/service-a/package.json",
+    "deploy/compute-worker/Dockerfile",
     "compute/package.json",
     "compute/fonts/NotoSansCJKsc-Regular.otf",
     "compute/fonts/NotoSerifCJKsc-Regular.otf",

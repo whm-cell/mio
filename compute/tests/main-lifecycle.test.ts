@@ -1,6 +1,9 @@
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import type * as Timers from 'node:timers/promises';
 import { getEventListeners } from 'node:events';
 import { afterEach, expect, it, vi } from 'vitest';
+import type * as Media from '../src/adapters/media.ts';
 import type { ResourceSlots } from '../src/resource-slots.ts';
 
 const fixture = vi.hoisted(() => ({
@@ -26,7 +29,8 @@ vi.mock('../src/adapters/journal.ts', () => ({
   isJournalFailure: () => false,
 }));
 vi.mock('../src/adapters/cos.ts', () => ({ ObjectStore: class {} }));
-vi.mock('../src/adapters/media.ts', () => ({
+vi.mock('../src/adapters/media.ts', async (original) => ({
+  ...(await original<typeof Media>()),
   processIdentity: () => 'test-process',
   removeOrphanProbeFiles: fixture.sweep,
 }));
@@ -48,7 +52,6 @@ vi.mock('../src/worker.ts', () => ({
 }));
 vi.mock('../src/audio-runtime.ts', () => ({ runAudioRuntime: fixture.runAudio }));
 vi.mock('../src/media-runtime.ts', () => ({ runMediaRuntime: fixture.runMedia }));
-vi.mock('../src/adapters/media-process.ts', () => ({ checkMediaCapabilities: async () => {} }));
 vi.mock('../src/maintenance.ts', () => ({
   Maintenance: class {
     async tick() {}
@@ -93,6 +96,50 @@ function stubWorkerEnvironment(overrides: Record<string, string> = {}) {
   vi.stubEnv('MIO_COS_SESSION_TOKEN', undefined);
   vi.stubEnv('MIO_COMPUTE_WORKER_INSTANCE_IDS', undefined);
 }
+
+it('checks installed media tools without service configuration and reports a missing binary once', () => {
+  const args = [fileURLToPath(new URL('../src/main.ts', import.meta.url)), 'check'];
+  const checked = spawnSync(process.execPath, args, {
+    env: { PATH: process.env.PATH },
+    encoding: 'utf8',
+  });
+  expect(checked.status, checked.stderr).toBe(0);
+
+  const failed = spawnSync(process.execPath, args, { env: { PATH: '' }, encoding: 'utf8' });
+  expect(failed.status, failed.stderr).toBe(1);
+  expect(JSON.parse(failed.stderr)).toMatchObject({
+    level: 'error',
+    event: 'CAPABILITY_UNAVAILABLE',
+    missing: ['ffmpeg'],
+  });
+});
+
+it('refuses to open the journal or start any consumers when the media check fails', async () => {
+  const originalArgv = process.argv;
+  const originalExitCode = process.exitCode;
+  process.argv = [originalArgv[0]!, 'worker', 'start'];
+  process.exitCode = undefined;
+  stubWorkerEnvironment({ PATH: '' });
+  const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+  try {
+    await import('../src/main.ts');
+    await vi.waitFor(() => expect(process.exitCode).toBe(1));
+    expect(stderr).toHaveBeenCalledOnce();
+    expect(JSON.parse(String(stderr.mock.calls[0]![0]))).toMatchObject({
+      level: 'error',
+      event: 'CAPABILITY_UNAVAILABLE',
+      missing: ['ffmpeg'],
+    });
+    expect(fixture.openJournal).not.toHaveBeenCalled();
+    expect(fixture.sweep).not.toHaveBeenCalled();
+    expect(fixture.runMedia).not.toHaveBeenCalled();
+    expect(fixture.runAudio).not.toHaveBeenCalled();
+    expect(fixture.connect).not.toHaveBeenCalled();
+  } finally {
+    process.exitCode = originalExitCode;
+    process.argv = originalArgv;
+  }
+});
 
 it('unsubscribes each reconnect lifetime before backoff and still stops the active round', async () => {
   const previous = new Set(process.listeners('SIGTERM'));

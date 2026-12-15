@@ -793,7 +793,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 ### D4 分镜版本和镜头约定
 
-每集至多一个当前版本。版本编号按本集生成顺序递增，恢复旧版保留其版本编号。当前版本 revision 在编辑、重拆、导入和切换时递增，切换也会推进被恢复镜头的 revision。首次人工添加、导入和生成时省略相应的 baseRevision 或 baseSetRevision。已有当前版本时必须提交其 revision，漏带或过期为 409 REVISION_CONFLICT。重放已提交请求仍返回原回执。
+每集至多一个当前版本。版本编号按本集生成顺序递增，恢复旧版保留其版本编号。当前版本 revision 在镜头内容实际改变、重拆、导入和切换时递增，切换也会推进被恢复镜头的 revision。首次人工添加、导入和生成时省略相应的 baseRevision 或 baseSetRevision。已有当前版本时必须提交其 revision，漏带或过期为 409 REVISION_CONFLICT。重放已提交请求仍返回原回执。
 
 `StoryboardSet={id,projectId,episodeId,sourceId,version,revision,isCurrent,createdAt}`。新版本保存来源与有序数据，`episodeId` 始终为本集。`Shot` 包含 `id,projectId,episodeId,setId,shotNumber,sortOrder,revision,description,framing,cameraMotion,angle,composition,lighting,ambientSound,dialogues,durationSeconds,imagePrompt,videoPrompt,subjectIds,creationForm,finalImageCandidateId,finalVideoCandidateId`，以及导演卡 `shotGoal,emotionalTone,soundEffects,bgmMood`。读取视图额外给出 `finalImageAssetId,finalVideoAssetId,audioClips`。无定稿时相应 ID 为 null。`sortOrder` 从 0 开始，排序与正整数镜号独立。
 
@@ -889,13 +889,13 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 身份：active 项目当前分镜所有者。
 
-输入：`{requestId,baseRevision,...至少一个 ShotFields}`，baseRevision 属于镜头，creationForm 整体替换。
+输入：`{requestId,baseRevision,...至少一个 ShotFields}`，baseRevision 须匹配当前镜头 revision。提交 creationForm 时，未提供的可选总词沿用原值，显式传 null 清除。
 
-成功：200 更新后的 Shot 与 `setRevision`。
+成功：200 返回 Shot 与当前分镜的 `setRevision`。归一化后 18 个持久字段均相同时，两项 revision 均保持原值。对象键序不影响判等，数组顺序、显式 null 与未设置的差异会影响判等。
 
-错误：400 BODY_INVALID/SHOT_REFERENCE_INVALID、404 SHOT_NOT_FOUND/SUBJECT_NOT_FOUND/ASSET_NOT_FOUND、409 REVISION_CONFLICT/STORYBOARD_NOT_CURRENT/SHOT_NUMBER_CONFLICT。
+错误：400 BODY_INVALID/SHOT_REFERENCE_INVALID、404 SHOT_NOT_FOUND/SUBJECT_NOT_FOUND/ASSET_NOT_FOUND/VOICE_NOT_FOUND、409 REVISION_CONFLICT/STORYBOARD_NOT_CURRENT/SHOT_NUMBER_CONFLICT/VOICE_UNAVAILABLE。
 
-副作用：同事务更新字段、主体引用和草稿槽业务持有。候选和历史保留。
+副作用：新请求先校验镜头版本、主体引用和本次提交的对白音色。内容未变时只登记请求回执，重放仍返回原结果。内容有变时在同一事务更新字段、主体引用和相关草稿槽持有，镜头与当前分镜的 revision 各加 1。候选和历史保留。
 
 ## DELETE /api/v1/drama-shots/{shotId}
 
@@ -1042,13 +1042,13 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 身份：active 项目当前分镜所有者。
 
-输入：`{requestId,baseRevision,modelRef,parameters?,promptOverride?}`，镜头 revision，图片参数沿现有路由校验。
+输入：`{requestId,baseRevision,modelRef,parameters?,promptOverride?}`，受理时严格校验镜头 revision，图片参数沿现有路由校验。
 
 成功：202 Task，成功写入镜头图像候选。
 
 错误：404 SHOT_NOT_FOUND、409 REVISION_CONFLICT、503 IMAGE_UNAVAILABLE。
 
-副作用：冻结定稿主体图、当前草稿图槽及上镜尾帧。入模提示词以中文自然句拼接画面、拍摄参数和引用，主风格使用冻结的核心 DNA 或自定义项目风格。目录风格按镜头是否绑定角色选择角色或空镜的负向词，非空时在末尾以「负向规避：」写入。历史只接收用户显示词。对已知 jobId 使用现有 compute 恢复后，原任务可挂接异步查询失败子项的新输出。镜头已编辑、换版、删除或项目已归档时，原任务标为 conflicted。已删除镜头的迟到历史标记 sourceDeleted。恢复期间仅观察原生任务。
+副作用：冻结定稿主体图、当前草稿图槽及上镜尾帧。入模提示词以中文自然句拼接画面、拍摄参数和引用，主风格使用冻结的核心 DNA 或自定义项目风格。目录风格按镜头是否绑定角色选择角色或空镜的负向词，非空时在末尾以「负向规避：」写入。历史只接收用户显示词。对已知 jobId 使用现有 compute 恢复后，原任务可挂接异步查询失败子项的新输出。生图和图片编辑受理后只追加候选，修改草稿、切换定稿或并发新增候选均不阻止追加。仅项目归档、镜头删除或原分镜集不再是当前版本时发生版本冲突（`conflicted / REVISION_CONFLICT`）。新增候选推进镜头和分镜的 revision，保留当前草稿及定稿。已删除镜头的迟到历史标记 sourceDeleted。恢复期间仅观察原生任务。
 
 非空的本次 `promptOverride` 优先于已保存 `creationForm.imagePromptOverride`。手工总词用作正文，项目风格和实际参考图编号继续提供。无手工总词时以镜头的图像专词与导演卡合成，仍能仅按镜头描述生成。
 
@@ -1070,7 +1070,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 输入：`{requestId,baseRevision,modelRef,parameters?}`，镜头 revision，parameters 可含 speed、volume、pitch、format。
 
-成功：202 Task，成功生成按对白顺序的音频片段。
+成功：202 Task，成功生成按对白顺序的音频片段。`shot_audio` 按对白下标挂接，受理、提交配音前和挂接时都严格校验镜头 revision。在途修改对白等导致镜头 revision 改变时，任务以 `conflicted / REVISION_CONFLICT` 结算，不挂接过期片段。
 
 错误：404 SHOT_NOT_FOUND、409 REVISION_CONFLICT、409 SHOT_VOICE_REQUIRED（未绑定音色）、409 SHOT_VOICE_MODEL_MISMATCH（本人已绑定的音色无法用于所选模型）、503 AUDIO_UNAVAILABLE。错配时 `error.message` 提示镜头号和角色名或旁白。音色不存在或不属于本人仍返回 404 VOICE_NOT_FOUND。模型、策略和服务不可用等错误沿用音频服务契约。
 
@@ -1140,13 +1140,13 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 身份：active 项目当前分镜所有者。
 
-输入：`{requestId,baseRevision,modelRef,expectedCapabilitiesVersion,parameters,promptOverride?}`。baseRevision 对应镜头。parameters 至少含 mode，支持 `text_to_video | first_frame | last_frame | start_end | reference_subjects | full`，以及 `ratio,resolution,durationSeconds,generateAudio,audioType,audioSetting,watermark,offPeak` 的可选标量。durationSeconds 若传入须为 4–15 整数秒，可选参数另依所选能力版本校验。非空的本次 `promptOverride` 优先，总词用作正文并继续携带实际引用及台词要求。首帧、尾帧或首尾帧模式使用独立的 `creationForm.videoFramePrompt`，为 null 时沿用 `videoPrompt`，显式空串和原先已存空串保持空帧词。其它模式优先已保存的 `creationForm.videoPromptOverride`，未设置时使用 `videoPrompt`。
+输入：`{requestId,baseRevision,modelRef,expectedCapabilitiesVersion,parameters,promptOverride?}`。受理时严格校验 baseRevision 与镜头 revision，包括上游素材核验后写入任务前的复核。parameters 至少含 mode，支持 `text_to_video | first_frame | last_frame | start_end | reference_subjects | full`，以及 `ratio,resolution,durationSeconds,generateAudio,audioType,audioSetting,watermark,offPeak` 的可选标量。durationSeconds 若传入须为 4–15 整数秒，可选参数另依所选能力版本校验。非空的本次 `promptOverride` 优先，总词用作正文并继续携带实际引用及台词要求。首帧、尾帧或首尾帧模式使用独立的 `creationForm.videoFramePrompt`，为 null 时沿用 `videoPrompt`，显式空串和原先已存空串保持空帧词。其它模式优先已保存的 `creationForm.videoPromptOverride`，未设置时使用 `videoPrompt`。
 
-成功：202 Task，action 为 shot_video。output 按目标镜头给出 `{shotId,jobId,status,candidateIds,errorCode}`，原生生成成功且业务版本未变时写入视频候选。
+成功：202 Task，action 为 shot_video。output 按目标镜头给出 `{shotId,jobId,status,candidateIds,errorCode}`，成功输出追加为视频候选并推进镜头与分镜的 revision，保留当前草稿和定稿。
 
 错误：400 BODY_INVALID/VIDEO_MODE_UNSUPPORTED/VIDEO_INPUT_INVALID、404 SHOT_NOT_FOUND/MATERIAL_NOT_FOUND、409 REVISION_CONFLICT/SHOT_VIDEO_FRAME_REQUIRED/SHOT_VIDEO_REFERENCES_REQUIRED/VIDEO_CAPABILITIES_STALE/MATERIAL_NOT_ACTIVE。认证核验暂不可用时返回对应上游错误，503 VIDEO_UNAVAILABLE 表示视频服务未挂载。
 
-副作用：首帧、尾帧、首尾帧模式冻结相应草稿槽。全能多参在支持认证素材的所选路由验证本地 materialId 和上游状态，受理时保护在途素材。私有入模提示以中文自然句和「台词与旁白」「配音要求」拼接。全能多参且路由支持参考音频时，使用与当前台词和音色匹配的音频片段，按实际提交的音频引用顺序编号，相同资产复用编号。无匹配引用、语速或情感时分别省略该项。接口及原生历史保留用户可见显示词和已登记业务 ID。历史由原生视频生产者登记。原生任务部分成功时保持已登记候选；同一原生任务显式恢复后，仅按原始索引追加新登记的输出。镜头已变更、移除或项目归档时保留业务冲突，已移除镜头的迟到历史标为 sourceDeleted。
+副作用：首帧、尾帧、首尾帧模式冻结相应草稿槽。全能多参在支持认证素材的所选路由验证本地 materialId 和上游状态，受理时保护在途素材。私有入模提示以中文自然句和「台词与旁白」「配音要求」拼接。全能多参且路由支持参考音频时，使用与当前台词和音色匹配的音频片段，按实际提交的音频引用顺序编号，相同资产复用编号。无匹配引用、语速或情感时分别省略该项。接口及原生历史保留用户可见显示词和已登记业务 ID。历史由原生视频生产者登记。原生任务部分成功后显式恢复时，按原始索引只追加新登记的输出，已删除的候选不会恢复。受理后修改镜头或并发新增候选不影响追加。仅项目归档、镜头删除或原分镜集不再是当前版本时发生版本冲突（`conflicted / REVISION_CONFLICT`）。已删除镜头的迟到历史标为 sourceDeleted。
 
 全能多参先按用户选取顺序接入手工素材，再补同镜匹配音色、文本及语速的逐句配音。漏句可复用已接入的同音色配音，或使用本人活跃音色已就绪且由该音色持有的短样本。复用与短样本标为「参考音频N音色」，台词沿本镜对白。每个资产只提交一次。手工音频占用音频和素材名额。Seedance 2.0 和 2.5 的自动参考均接收实测 2–15 秒的 MP3 或 WAV，音频数、总素材数和视觉要求取自路由。Seedance 2.0 的自动配音与短样本合计至多 15 秒。当前 Seedance 2.5 路由允许 10 条音频、16 条素材。开启声音且仍有自动音频容量时，若本人活跃音色缺少合规样本，单镜返回 409 `SHOT_VIDEO_VOICE_SAMPLE_REQUIRED`，整集只标记该镜头失败。关闭声音时跳过自动音频查找和台词提示。其他模式沿自身能力。
 
@@ -1166,13 +1166,13 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 身份：active 项目当前分镜所有者。
 
-输入：`{requestId,baseRevision,candidateId,target}`。candidateId 指向该镜的视频候选。target 只接受 `{position:'first'|'last'}` 或 `{timestampSeconds}`，时间戳为非负有限秒数，0 合法。
+输入：`{requestId,baseRevision,candidateId,target}`。受理时严格校验镜头 revision。candidateId 指向该镜的视频候选。target 只接受 `{position:'first'|'last'}` 或 `{timestampSeconds}`，时间戳为非负有限秒数，0 合法。
 
 成功：202 `{jobId,state,target,assetId,candidateId,revision,errorCode}`。初始 assetId、candidateId、revision 为空，最新状态通过帧 GET 查询。
 
 错误：400 BODY_INVALID、404 CANDIDATE_NOT_FOUND/SHOT_NOT_FOUND、409 REVISION_CONFLICT、503 COMPUTE_UNAVAILABLE。源时长以媒体 Worker 探测为准，超出源窗口的任务返回 failed 和 INPUT_INVALID。
 
-副作用：原生媒体服务复用 frames.extract 首尾或指定时间模式。成功时只将选定图片登记为该镜的候选并在同一镜头上下文登记一条 displayPrompt 为 null 的历史。返回的 assetId 可显式 PATCH 到下一镜 creationForm 的首尾帧或参考槽，已有镜头草稿和定稿位照常由各自写入口管理。
+副作用：抽帧与视频裁剪受理后，修改镜头或并发新增候选不阻止出站和追加。仅项目归档、镜头删除或原分镜集不再是当前版本时发生版本冲突（`conflicted / REVISION_CONFLICT`）。新增候选推进镜头与分镜的 revision。原生媒体服务复用 frames.extract 首尾或指定时间模式。成功时只将选定图片登记为该镜的候选并在同一镜头上下文登记一条 displayPrompt 为 null 的历史。返回的 assetId 可显式 PATCH 到下一镜 creationForm 的首尾帧或参考槽，已有镜头草稿和定稿位照常由各自写入口管理。
 
 ## GET /api/v1/drama-shots/{shotId}/frames/{jobId}
 
@@ -1180,7 +1180,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 输入：镜头 ID、帧任务 ID，无查询参数。
 
-成功：200，同帧 POST 视图。成功的 assetId 可用 `POST /api/v1/assets/resolve` 携带 dramaProjectId 重新签发。源镜头已变更或移除导致冲突时，任务保留状态供原所有者查看，已发布历史按 U1 处理。
+成功：200，同帧 POST 视图。成功的 assetId 可用 `POST /api/v1/assets/resolve` 携带 dramaProjectId 重新签发。发生上述版本冲突时，任务保留状态供原所有者查看，已发布历史按 U1 处理。
 
 错误：404 FRAME_JOB_NOT_FOUND。
 

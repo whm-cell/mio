@@ -37,7 +37,7 @@ function currentShot(
     projectId: task.projectId,
     setId: task.input.setId,
     shotId: target.shotId,
-    revision: target.revision,
+    expectedRevision: target.kind === 'audio' ? target.revision : 'any',
   });
 }
 

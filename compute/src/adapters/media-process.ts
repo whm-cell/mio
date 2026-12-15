@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { processIdentity } from './media.ts';
+import { logMediaDiagnostic, processIdentity } from './media.ts';
 import type { DiscoverMediaOutputs, MediaProcessResult, MediaStep } from '../media-execution.ts';
 import type { MediaAttempt, MediaJournal, MediaStepCheckpoint } from './media-journal.ts';
 import { mediaIdentity } from './media-journal.ts';
@@ -301,6 +301,7 @@ export async function managedProcess(
       '-muxers',
       '-demuxers',
       '-bsfs',
+      '-sections',
       '-h',
     ].includes(arg),
   );
@@ -436,82 +437,111 @@ export async function managedProcess(
   }
 }
 
-/** Checks installed FFmpeg/ffprobe, required encoders and filters before queue admission. */
+const requiredMediaFeatures = {
+  encoders: [
+    'libx264',
+    'aac',
+    'libvpx-vp9',
+    'libmp3lame',
+    'libopus',
+    'pcm_s16le',
+    'mjpeg',
+    'png',
+    'gif',
+  ],
+  filters: [
+    'scale',
+    'fps',
+    'setsar',
+    'select',
+    'metadata',
+    'asetpts',
+    'atrim',
+    'apad',
+    'aresample',
+    'concat',
+    'asetnsamples',
+    'astats',
+    'ametadata',
+    'palettegen',
+    'paletteuse',
+    'ass',
+    'color',
+    'anullsrc',
+    'setpts',
+    'trim',
+    'format',
+    'pad',
+    'tpad',
+    'overlay',
+    'rotate',
+    'drawbox',
+    'atempo',
+    'aformat',
+    'adelay',
+    'volume',
+    'amix',
+    'afade',
+    'loudnorm',
+  ],
+  muxers: ['hls', 'mpegts', 'segment'],
+  demuxers: ['concat'],
+  bsfs: ['noise'],
+};
+
+/** Checks installed FFmpeg/ffprobe and the bundled fonts before queue admission. */
 export async function checkMediaCapabilities(
   signal: AbortSignal = AbortSignal.timeout(30_000),
 ): Promise<void> {
-  const encoders = await managedProcess('ffmpeg', ['-encoders'], signal, undefined, {
-    capture: true,
-  });
-  const filters = await managedProcess('ffmpeg', ['-filters'], signal, undefined, {
-    capture: true,
-  });
-  const muxers = await managedProcess('ffmpeg', ['-muxers'], signal, undefined, {
-    capture: true,
-  });
-  const demuxers = await managedProcess('ffmpeg', ['-demuxers'], signal, undefined, {
-    capture: true,
-  });
-  const bitstreamFilters = await managedProcess('ffmpeg', ['-bsfs'], signal, undefined, {
-    capture: true,
-  });
-  const probe = await managedProcess('ffprobe', ['-version'], signal);
-  const has = (text: string, name: string) =>
-    text.split('\n').some((line) => line.trim().split(/\s+/)[1] === name);
-  if (
-    [encoders, filters, muxers, demuxers, bitstreamFilters, probe].some(
-      (result) => result.aborted || result.exitCode !== 0,
-    ) ||
-    ['hls', 'mpegts', 'segment'].some((name) => !has(muxers.stdout, name)) ||
-    !has(demuxers.stdout, 'concat') ||
-    !bitstreamFilters.stdout.split(/\r?\n/).includes('noise') ||
-    [
-      'libx264',
-      'aac',
-      'libvpx-vp9',
-      'libmp3lame',
-      'libopus',
-      'pcm_s16le',
-      'mjpeg',
-      'png',
-      'gif',
-    ].some((name) => !has(encoders.stdout, name)) ||
-    [
-      'scale',
-      'fps',
-      'setsar',
-      'select',
-      'metadata',
-      'asetpts',
-      'atrim',
-      'apad',
-      'aresample',
-      'concat',
-      'asetnsamples',
-      'astats',
-      'ametadata',
-      'palettegen',
-      'paletteuse',
-      'ass',
-      'color',
-      'anullsrc',
-      'setpts',
-      'trim',
-      'format',
-      'pad',
-      'tpad',
-      'overlay',
-      'rotate',
-      'drawbox',
-      'atempo',
-      'aformat',
-      'adelay',
-      'volume',
-      'amix',
-      'afade',
-      'loudnorm',
-    ].some((name) => !has(filters.stdout, name))
-  )
+  const missing: string[] = [];
+  function unavailable(feature?: string): never {
+    if (feature) missing.push(feature);
+    logMediaDiagnostic({ missing });
     throw new Error('CAPABILITY_UNAVAILABLE');
-  await checkBundledFonts();
+  }
+  const inspect = async (binary: string, args: string[]) => {
+    const result = await managedProcess(binary, args, signal, undefined, { capture: true }).catch(
+      (error: unknown) => {
+        if (error instanceof Error && error.message === 'CAPABILITY_UNAVAILABLE')
+          unavailable(binary);
+        throw error;
+      },
+    );
+    if (result.aborted || result.exitCode !== 0) unavailable(`${binary} ${args.join(' ')}`);
+    return result.stdout;
+  };
+
+  for (const [kind, required] of Object.entries(requiredMediaFeatures)) {
+    const table = await inspect('ffmpeg', ['-' + kind]);
+    const column = kind === 'bsfs' ? 0 : 1;
+    const names = new Set(table.split('\n').map((line) => line.trim().split(/\s+/, 2)[column]));
+    for (const name of required) {
+      if (!names.has(name)) missing.push(`${kind}:${name}`);
+    }
+  }
+  await inspect('ffprobe', ['-version']);
+  const sections = await inspect('ffprobe', ['-v', 'error', '-sections']);
+  const names = new Set(sections.split(/[\s/]+/));
+  for (const section of ['stream_side_data', 'packet_side_data']) {
+    if (!names.has(section)) missing.push(`sections:${section}`);
+  }
+  await inspect('ffmpeg', [
+    '-v',
+    'error',
+    '-f',
+    'lavfi',
+    '-i',
+    'color=c=black:s=16x16:d=0.04',
+    '-frames:v',
+    '1',
+    '-fps_mode',
+    'passthrough',
+    '-c:v',
+    'wrapped_avframe',
+    '-f',
+    'null',
+    '-',
+  ]);
+  await checkBundledFonts().catch(() => unavailable('bundled fonts'));
+  if (missing.length) unavailable();
 }

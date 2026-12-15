@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
@@ -95,7 +96,7 @@ export class StoryboardEditor {
     const { db } = this.store;
     return db.write(ownerId, (client) =>
       db.replay(client, ownerId, `shot-patch:${shotId}`, input.requestId, input, async () => {
-        const { shot } = await this.store.loadShot(client, ownerId, shotId);
+        const { set, shot } = await this.store.loadShot(client, ownerId, shotId);
         checkRevision(shot.revision, input.baseRevision);
         const fields = await resolveShotSubjects(client, ownerId, shot.projectId, {
           ...shot,
@@ -108,14 +109,14 @@ export class StoryboardEditor {
         });
         if (input.fields.dialogues !== undefined)
           await this.checkDialogueVoices(ownerId, input.fields.dialogues);
-        const saved = await writeShotFields(client, ownerId, shot.projectId, [
-          { ...fields, id: shot.id },
-        ]);
+        const updated = { ...shot, ...fields };
+        if (isDeepStrictEqual(updated, shot)) return { ...shot, setRevision: set.revision };
+        const saved = await writeShotFields(client, ownerId, shot.projectId, [updated]);
         const revision = saved[0]!.revision;
         if (input.fields.creationForm !== undefined)
           await syncCreationForm(client, ownerId, shot, fields.creationForm);
-        const set = await touchStoryboardSet(client, shot.setId);
-        return { ...shot, ...fields, revision, setRevision: set.revision };
+        const updatedSet = await touchStoryboardSet(client, shot.setId);
+        return { ...updated, revision, setRevision: updatedSet.revision };
       }),
     );
   }

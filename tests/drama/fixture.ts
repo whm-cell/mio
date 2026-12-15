@@ -472,6 +472,7 @@ export async function dramaFixture(
       archiveTransport,
       stored,
       mediaCommands,
+      settleAutoDerivatives,
       async receiveMedia(event: MediaResult) {
         if (!receiveMedia) throw new Error('media result consumer not connected');
         await receiveMedia(event);

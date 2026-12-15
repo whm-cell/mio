@@ -289,6 +289,7 @@ async function renderDraft(draft: Composition) {
     },
     { timeout: 8000 },
   );
+  await f.settleAutoDerivatives(ready.assetId);
   return { ...render, ...ready, command };
 }
 

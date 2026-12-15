@@ -238,5 +238,5 @@ export async function signShareAsset(
   const row = rows[0] ?? shareNotFound();
   if (!objects?.originalUrl)
     throw new CanvasError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'CANVAS_STORAGE_UNAVAILABLE');
-  return { assetId, url: objects.originalUrl(row.raw_key, row.content_type), expiresIn: 300 };
+  return { assetId, url: objects.originalUrl(row.raw_key, row.content_type), expiresIn: 600 };
 }

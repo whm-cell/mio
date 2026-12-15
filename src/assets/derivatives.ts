@@ -14,7 +14,7 @@ interface DerivativeAdmission {
       requestId: string;
       operation: 'video.derivatives';
       inputs: [{ assetId: string }];
-      parameters: { profile: 'ordinary' };
+      parameters: { profile: 'ordinary' | 'poster' };
     },
   ): Promise<{ job: { jobId: string } }>;
 }

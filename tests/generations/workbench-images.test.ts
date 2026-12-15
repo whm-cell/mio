@@ -1048,7 +1048,11 @@ it.each(['purges', 'empty', 'expiry'] as const)(
       END $$;
       CREATE TRIGGER check_purged_reference AFTER UPDATE ON mio_asset_history
       REFERENCING NEW TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION check_purged_reference()`);
-    const exact = { assetId: input.assetId, ownerId: f.actor.userId, exactObjectKeys: [input.key] };
+    const exact = {
+      assetId: input.assetId,
+      ownerId: f.actor.userId,
+      exactObjectKeys: [input.key, `mio/thumbnails/${input.assetId}.webp`],
+    };
     if (purge === 'expiry') {
       await f.pool.query(
         `UPDATE mio_recycle_batches SET deleted_at=statement_timestamp()-interval '31 days',
@@ -1074,6 +1078,7 @@ it.each(['purges', 'empty', 'expiry'] as const)(
     expect(f.stored.has(input.key)).toBe(true);
     await f.collector.collect(f.actor.userId, new AbortController().signal);
     expect(f.stored.has(input.key)).toBe(false);
+    expect(f.stored.has(`mio/thumbnails/${input.assetId}.webp`)).toBe(false);
     expect(
       (await f.pool.query('SELECT state FROM mio_assets WHERE id=$1', [input.assetId])).rows,
     ).toEqual([{ state: 'expired' }]);

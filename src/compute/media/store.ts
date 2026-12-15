@@ -23,6 +23,7 @@ import type {
 } from '@mio/compute-contracts';
 import { checkComputeCapacity, lockComputeCapacity } from '../capacity.ts';
 import { computeTransaction } from '../database.ts';
+import { enqueueVideoDerivativeIntents } from '../../assets/media-ready.ts';
 import { isAssetGcUnavailable } from '../../assets/gc.ts';
 import { AssetLibraryError } from '../../asset-library/contracts.ts';
 import { registerAssetHistory } from '../../asset-library/history.ts';
@@ -81,11 +82,26 @@ const ownerViewSQL = `
   FROM selected j LEFT JOIN output_groups g ON g.job_id=j.id
   ORDER BY j.created_at DESC,j.id DESC`;
 
+interface ReadyImage {
+  ownerId: string;
+  assetId: string;
+  file: MediaManifest['files'][number];
+}
+
 export class MediaStore {
   private readonly pool: Pool;
+  private readonly derivativesEnabled: boolean;
+  private readonly onVideoReady: (() => void) | undefined;
   private readonly wakeCanvas: ((downstreamId: string) => Promise<void>) | undefined;
-  constructor(pool: Pool, wakeCanvas?: (downstreamId: string) => Promise<void>) {
+  constructor(
+    pool: Pool,
+    wakeCanvas?: (downstreamId: string) => Promise<void>,
+    derivativesEnabled = false,
+    onVideoReady?: () => void,
+  ) {
     this.pool = pool;
+    this.derivativesEnabled = derivativesEnabled;
+    this.onVideoReady = onVideoReady;
     this.wakeCanvas = wakeCanvas;
   }
   async sourceProbes(
@@ -340,11 +356,16 @@ export class MediaStore {
     result: MediaResult,
     manifest?: MediaManifest,
     verificationError?: string,
+    onImagesReady?: (pool: Pool, images: ReadyImage[]) => void,
   ): Promise<void> {
     const settled = await computeTransaction(this.pool, (client) =>
-      acceptMedia(client, result, manifest, verificationError),
+      acceptMedia(client, result, this.derivativesEnabled, manifest, verificationError),
     );
     if (settled) void this.wakeCanvas?.(result.jobId).catch(() => {});
+    if (typeof settled === 'object') {
+      if (settled.intentCreated) this.onVideoReady?.();
+      if (settled.images.length) onImagesReady?.(this.pool, settled.images);
+    }
   }
   async claim(
     lane: MediaCommandLane,
@@ -395,6 +416,8 @@ export class MediaStore {
 export async function createMediaStore(
   databaseURL: string,
   wakeCanvas?: (downstreamId: string) => Promise<void>,
+  derivativesEnabled = false,
+  onVideoReady?: () => void,
 ): Promise<MediaStore> {
   const pool = new Pool({
     connectionString: databaseURL,
@@ -407,7 +430,7 @@ export async function createMediaStore(
   pool.on('error', () => log.error('MEDIA_DATABASE_CONNECTION_ERROR'));
   try {
     await checkMediaSchema(pool);
-    return new MediaStore(pool, wakeCanvas);
+    return new MediaStore(pool, wakeCanvas, derivativesEnabled, onVideoReady);
   } catch {
     await pool.end();
     throw new Error('MEDIA_SCHEMA: run compute:migrate and check database access');
@@ -555,34 +578,36 @@ async function registerFiles(
   client: PoolClient,
   job: MediaJobRow,
   manifest: MediaManifest,
-): Promise<void> {
+  derivativesEnabled: boolean,
+) {
   await lockAssetOwner(client, job.owner_id);
   const ids = manifest.files.map(() => createId());
+  const videoIds: string[] = [];
+  const images: ReadyImage[] = [];
   if (manifest.files.length) {
     const names = manifest.files.map((f) => f.name),
       keys = manifest.files.map((f) => f.key);
     const sizes = manifest.files.map((f) => f.sizeBytes),
       etags = manifest.files.map((f) => f.etag);
     const types = manifest.files.map((f) => f.contentType);
+    const storageClasses = manifest.files.map((f) =>
+      ['preview', 'poster', 'hls'].includes(f.role) ||
+      (f.role === 'segment' && job.operation !== 'video.split')
+        ? 'internal'
+        : 'content',
+    );
+    for (const [index, file] of manifest.files.entries()) {
+      if (storageClasses[index] !== 'content') continue;
+      const assetId = ids[index]!;
+      if (file.contentType.startsWith('video/')) videoIds.push(assetId);
+      if (file.contentType.startsWith('image/'))
+        images.push({ ownerId: job.owner_id, assetId, file });
+    }
     await client.query(
       `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,expires_at,staging_deleted_at,asset_kind,storage_class)
        SELECT id,$1,name,type,size,NULL,key,'ready',etag,now(),now(),'derived',storage_class
        FROM unnest($2::uuid[],$3::text[],$4::text[],$5::bigint[],$6::text[],$7::text[],$8::text[]) AS f(id,name,type,size,key,etag,storage_class)`,
-      [
-        job.owner_id,
-        ids,
-        names,
-        types,
-        sizes,
-        keys,
-        etags,
-        manifest.files.map((f) =>
-          ['preview', 'poster', 'hls'].includes(f.role) ||
-          (f.role === 'segment' && job.operation !== 'video.split')
-            ? 'internal'
-            : 'content',
-        ),
-      ],
+      [job.owner_id, ids, names, types, sizes, keys, etags, storageClasses],
     );
     await client.query(
       `INSERT INTO mio_media_files(asset_id,job_id,name,role,object_key,size_bytes,etag,sha256,content_type,ordinal)
@@ -655,13 +680,21 @@ async function registerFiles(
     }
   }
   await handoffAssetBootstrap(client, job.owner_id, ids);
+  const intentCreated = await enqueueVideoDerivativeIntents(
+    client,
+    job.owner_id,
+    videoIds,
+    derivativesEnabled,
+  );
+  return { intentCreated, images };
 }
 async function acceptMedia(
   client: PoolClient,
   result: MediaResult,
+  derivativesEnabled: boolean,
   manifest?: MediaManifest,
   verificationError?: string,
-): Promise<boolean | undefined> {
+) {
   if (await guardDeletedResult(client, 'media', result.jobId)) throw new AccountResultClosed();
   const inserted = await client.query(
     'INSERT INTO mio_media_inbox(id,payload) VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING id',
@@ -726,7 +759,7 @@ async function acceptMedia(
       manifest.profile !== job.profile
     )
       throw new MediaError(HTTP_STATUS.CONFLICT, 'MEDIA_MANIFEST_MISMATCH');
-    await registerFiles(client, job, manifest);
+    return registerFiles(client, job, manifest, derivativesEnabled);
   } else if (result.state === 'failed') {
     if (job.attempt < 3 && retryable.has(result.errorCode)) {
       await nextMediaAttempt(client, job);

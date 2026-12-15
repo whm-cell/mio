@@ -117,12 +117,12 @@ it('uses the official SDK to bind PUT length and host and signs a private attach
   expect(download.searchParams.get('q-signature')).toBeTruthy();
   const playback = new URL(storage.audioPlaybackUrl!('mio/raw/example/attempt', 'audio/mpeg'));
   expect(playback.pathname).toBe(download.pathname);
-  expect(playback.searchParams.get('response-cache-control')).toBe('private, max-age=300');
+  expect(playback.searchParams.get('response-cache-control')).toBe('private, max-age=600');
   expect(playback.searchParams.get('response-content-disposition')).toBe('inline');
   expect(playback.searchParams.get('response-content-type')).toBe('audio/mpeg');
   expect(playback.searchParams.get('q-signature')).toBeTruthy();
   const original = new URL(storage.originalUrl!('mio/raw/example/attempt', 'video/mp4'));
-  expect(original.searchParams.get('response-cache-control')).toBe('private, max-age=300');
+  expect(original.searchParams.get('response-cache-control')).toBe('private, max-age=600');
   expect(original.searchParams.get('response-content-disposition')).toBe('inline');
   expect(original.searchParams.get('response-content-type')).toBe('video/mp4');
   const named = new URL(storage.downloadUrl('mio/raw/example/attempt', '星空猫咪_20261128_1.png'));
@@ -134,6 +134,43 @@ it('uses the official SDK to bind PUT length and host and signs a private attach
   const disposition = punctuated.searchParams.get('response-content-disposition');
   expect(disposition).toBe("attachment; filename*=UTF-8''%E7%94%B2%27s%20%282%29%2A.png");
   expect(punctuated.searchParams.get('q-url-param-list')).toBe('response-content-disposition');
+});
+
+it('reuses exactly the same host-bound inline signature until the next ten-minute bucket', () => {
+  const storage = createCosStorage(copyFixture);
+  const key = 'mio/raw/图 1/a+b.png';
+  const start = 1800000000;
+  const now = vi.spyOn(Date, 'now').mockReturnValue(start * 1000);
+  const sign = () => [
+    storage.originalUrl!(key, 'image/png'),
+    storage.avatarInlineUrl!(key, 'image/png'),
+    storage.audioPlaybackUrl!(key, 'audio/mpeg'),
+    storage.hlsSegmentUrl!(key, 1014),
+  ];
+  try {
+    const first = sign();
+    const original = new URL(first[0]!);
+    expect(decodeURIComponent(original.pathname)).toBe('/' + key);
+    expect(original.searchParams.get('q-header-list')).toBe('host');
+    expect(original.searchParams.get('q-key-time')).toBe(`${start};${start + 1200}`);
+    expect(original.searchParams.get('q-sign-time')).toBe(`${start};${start + 1200}`);
+    expect(original.search).toContain(
+      'q-url-param-list=response-cache-control%3bresponse-content-disposition%3bresponse-content-type',
+    );
+    const attachment = storage.downloadUrl(key);
+    const upload = storage.uploadUrl(key, 42);
+    now.mockReturnValue(start * 1000 + 599999);
+    expect(sign()).toEqual(first);
+    expect(storage.downloadUrl(key)).not.toBe(attachment);
+    expect(storage.uploadUrl(key, 42)).not.toBe(upload);
+    now.mockReturnValue((start + 600) * 1000);
+    sign().forEach((url, i) => {
+      expect(url).not.toBe(first[i]);
+      expect(new URL(url).searchParams.get('q-sign-time')).toBe(`${start + 600};${start + 1800}`);
+    });
+  } finally {
+    now.mockRestore();
+  }
 });
 
 it('signs a private HLS segment GET for inline MPEG-TS using the official SDK', () => {
@@ -149,13 +186,13 @@ it('signs a private HLS segment GET for inline MPEG-TS using the official SDK', 
   const playback = new URL(storage.hlsSegmentUrl!(key, 1014));
   expect(playback.protocol).toBe('https:');
   expect(playback.pathname).toBe('/' + key);
-  expect(playback.searchParams.get('response-cache-control')).toBe('private, max-age=300');
+  expect(playback.searchParams.get('response-cache-control')).toBe('private, max-age=600');
   expect(playback.searchParams.get('response-content-disposition')).toBe('inline');
   expect(playback.searchParams.get('response-content-type')).toBe('video/mp2t');
   expect(playback.searchParams.get('x-cos-security-token')).toBe('synthetic+token=/&%#?');
   expect(playback.searchParams.get('q-signature')).toBeTruthy();
   const [start, end] = playback.searchParams.get('q-sign-time')!.split(';').map(Number);
-  expect(end! - start!).toBe(1014);
+  expect(end! - start!).toBe(1200);
 });
 
 it('stops waiting for a hung SDK HEAD and detaches the abort listener', async () => {
@@ -1172,18 +1209,18 @@ it('returns private write-once upload headers for all types and completes with a
   }
 });
 
-it('signs only static avatar types inline for 300 seconds with the supplied private-bucket token', () => {
+it('signs only static avatar types inline in a 1200-second window with the supplied private-bucket token', () => {
   const storage = createCosStorage({ ...copyFixture, sessionToken: 'synthetic+avatar=/&%#?' });
   for (const contentType of ['image/jpeg', 'image/png', 'image/webp']) {
     const url = new URL(storage.avatarInlineUrl!('mio/raw/example/avatar', contentType));
     expect(url.protocol).toBe('https:');
-    expect(url.searchParams.get('response-cache-control')).toBe('private, max-age=300');
+    expect(url.searchParams.get('response-cache-control')).toBe('private, max-age=600');
     expect(url.searchParams.get('response-content-disposition')).toBe('inline');
     expect(url.searchParams.get('response-content-type')).toBe(contentType);
     expect(url.searchParams.get('x-cos-security-token')).toBe('synthetic+avatar=/&%#?');
     expect(url.searchParams.get('q-signature')).toBeTruthy();
     const [start, end] = url.searchParams.get('q-sign-time')!.split(';').map(Number);
-    expect(end! - start!).toBe(300);
+    expect(end! - start!).toBe(1200);
   }
   for (const type of ['image/gif', 'image/svg+xml', 'text/html'])
     expect(() => storage.avatarInlineUrl!('key', type)).toThrow('AVATAR_CONTENT_TYPE_INVALID');

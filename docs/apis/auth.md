@@ -542,7 +542,7 @@ QR 创建按直接连接 IP 共享额度，不额外消费内部复用的普通 
 
 副作用：只读取当前用户资料与微信、万联绑定状态，不刷新会话或写入数据。
 
-指定 `?view=display` 时，成功回执仅为 `{userId,displayId,name,avatarAssetId,avatarUrl,maskedPhoneNumber,phoneNumberVerified,wechatBound,wechatNickname,onelinkBound}`。`displayId` 为旧账号缺失时回落到 `userId`；未绑手机时 `maskedPhoneNumber=null`，大陆号形如 `+86138****8000`，不含原始手机号；微信未绑时 `wechatNickname=null`，已绑但缺已核实展示名时为“已绑定”。微信展示名只取服务端已核验的微信授权资料，旧数据不自动回填。`avatarUrl` 为本人 ready 静态头像的 300 秒 HTTPS inline 地址；头像缺失、资产库或签名暂不可用时仍返回 200，保留 `avatarAssetId` 并返回 `avatarUrl=null`。URL 不写入认证数据库，过期后重新 GET。
+指定 `?view=display` 时，成功回执仅为 `{userId,displayId,name,avatarAssetId,avatarUrl,maskedPhoneNumber,phoneNumberVerified,wechatBound,wechatNickname,onelinkBound}`。`displayId` 为旧账号缺失时回落到 `userId`；未绑手机时 `maskedPhoneNumber=null`，大陆号形如 `+86138****8000`，不含原始手机号；微信未绑时 `wechatNickname=null`，已绑但缺已核实展示名时为“已绑定”。微信展示名只取服务端已核验的微信授权资料，旧数据不自动回填。`avatarUrl` 为本人 ready 静态头像的 HTTPS inline 地址（600 秒时间桶、1200 秒签名窗）；头像缺失、资产库或签名暂不可用时仍返回 200，保留 `avatarAssetId` 并返回 `avatarUrl=null`。URL 不写入认证数据库，过期后重新 GET。
 
 ## PATCH /api/v1/me/profile
 

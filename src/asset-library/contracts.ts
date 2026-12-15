@@ -84,7 +84,7 @@ export interface AssetPreview {
   readonly height: number | null;
   readonly durationSeconds: number | null;
   readonly transcript: string | null;
-  readonly expiresIn: 300;
+  readonly expiresIn: 600;
 }
 export type AssetLibraryErrorCode =
   | 'DOWNLOAD_EXPANSION_LIMIT'

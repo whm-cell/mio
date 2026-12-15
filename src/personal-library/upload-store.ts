@@ -2,6 +2,7 @@ import type { Pool, PoolClient } from 'pg';
 import { createId } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { AssetError, isUploadRawKey, waitForObjectHead } from '../assets/contracts.ts';
+import { enqueueVideoDerivativeIntents, thumbnailForReadyAsset } from '../assets/media-ready.ts';
 import type { AssetObjectStore } from '../assets/contracts.ts';
 import { handoffAssetBootstrap, lockAssetOwner } from '../asset-library/references.ts';
 import { PERSONAL_UPLOAD_MAX_BYTES } from './contracts.ts';
@@ -126,6 +127,7 @@ export class PersonalUploadStore {
       if (locked.state === 'completed')
         return {
           newlyCompleted: false,
+          intentCreated: false,
           ...(await this.completed(client, ownerId, locked.library_item_id!)),
         };
       if (locked.state === 'cancelled')
@@ -165,20 +167,32 @@ export class PersonalUploadStore {
         [ownerId, id, item.id],
       );
       await handoffAssetBootstrap(client, ownerId, [id]);
-      if (this.derivativesEnabled && mediaType === 'video')
-        await client.query(
-          `INSERT INTO mio_asset_derivative_intents(asset_id,owner_id,profile) VALUES($1,$2,'ordinary')
-          ON CONFLICT(asset_id,profile) DO NOTHING`,
-          [id, ownerId],
-        );
+      const intentCreated =
+        mediaType === 'video' &&
+        (await enqueueVideoDerivativeIntents(client, ownerId, [id], this.derivativesEnabled));
       await client.query(
         "UPDATE mio_personal_uploads SET state='completed',library_item_id=$3 WHERE owner_id=$1 AND asset_id=$2",
         [ownerId, id, item.id],
       );
-      return { newlyCompleted: true, status: 'completed' as const, item: itemView(item) };
+      return {
+        newlyCompleted: true,
+        intentCreated,
+        status: 'completed' as const,
+        item: itemView(item),
+      };
     });
-    if (result.newlyCompleted && result.item.mediaType === 'video' && this.derivativesEnabled)
-      onVideoReady?.();
+    if (result.intentCreated) onVideoReady?.();
+    if (result.newlyCompleted && result.item.mediaType === 'image')
+      await thumbnailForReadyAsset(
+        this.pool,
+        objects,
+        ownerId,
+        id,
+        row.content_type,
+        row.staging_key,
+        head,
+        signal,
+      );
     return { status: result.status, item: result.item };
   }
 

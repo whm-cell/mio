@@ -30,7 +30,7 @@ export function createAssetLibraryService(
     asset: ResolvableAsset,
     derived: readonly AssetDerivative[],
     filename: string,
-  ): AssetPreview {
+  ): AssetPreview | (Omit<AssetPreview, 'expiresIn'> & { expiresIn: 300 }) {
     const mime = asset.content_type.toLowerCase();
     const attachment = mime === dramaExportMimeType || dramaSourceMimeTypes.includes(mime);
     if (!attachment && !objects.originalUrl)
@@ -48,12 +48,12 @@ export function createAssetLibraryService(
       thumbnailUrl: signRole('thumbnail'),
       posterUrl: signRole('poster'),
       previewVideoUrl: signRole('preview'),
-      hlsUrl: hlsEnabled && hls ? mediaHlsPath(hls.job_id) : null,
+      hlsUrl: hlsEnabled && hls?.job_id ? mediaHlsPath(hls.job_id) : null,
       width: asset.width,
       height: asset.height,
       durationSeconds: asset.duration_seconds,
       transcript: asset.transcript,
-      expiresIn: 300,
+      expiresIn: attachment ? 300 : 600,
     };
   }
 
@@ -85,13 +85,7 @@ export function createAssetLibraryService(
         sourceSnapshot: row.source_snapshot,
         sourceDeleted: row.source_deleted,
         available: asset !== undefined,
-        preview: asset
-          ? preview(
-              asset,
-              derivatives.filter((item) => item.source_id === asset.id),
-              row.display_name,
-            )
-          : null,
+        preview: asset ? preview(asset, derivatives.get(asset.id) ?? [], row.display_name) : null,
       };
     });
     const last = page.at(-1);
@@ -162,11 +156,7 @@ export function createAssetLibraryService(
         assetId: asset.id,
         contentType: asset.content_type,
         size: Number(asset.size_bytes),
-        ...preview(
-          asset,
-          derivatives.filter((item) => item.source_id === asset.id),
-          asset.display_name ?? asset.filename,
-        ),
+        ...preview(asset, derivatives.get(asset.id) ?? [], asset.display_name ?? asset.filename),
       });
       return {
         assets: input.assetIds.map((id) =>

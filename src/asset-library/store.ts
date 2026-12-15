@@ -51,7 +51,7 @@ export interface AssetDerivative {
   readonly role: string;
   readonly raw_key: string;
   readonly content_type: string;
-  readonly job_id: string;
+  readonly job_id: string | null;
 }
 
 /** Optional installed consumers are discovered once, never created by startup or read requests. */
@@ -154,11 +154,10 @@ export class AssetLibraryStore {
     ).rows;
   }
 
-  async derivativePreviews(ownerId: string, ids: readonly string[]): Promise<AssetDerivative[]> {
-    if (!this.derivatives || ids.length === 0) return [];
-    return (
-      await this.pool.query<AssetDerivative>(
-        `SELECT DISTINCT ON (i.asset_id,f.role) i.asset_id AS source_id,f.role,a.raw_key,a.content_type,j.id AS job_id
+  async derivativePreviews(ownerId: string, ids: readonly string[]) {
+    if (!ids.length) return new Map<string, AssetDerivative[]>();
+    const videos = this.derivatives
+      ? `UNION ALL (SELECT DISTINCT ON (i.asset_id,f.role) i.asset_id AS source_id,f.role,a.raw_key,a.content_type,j.id AS job_id
         FROM mio_asset_derivative_intents i JOIN mio_media_jobs j ON j.id=i.job_id AND j.owner_id=i.owner_id
           AND j.state='succeeded' AND j.operation='video.derivatives'
           AND j.inputs->0->>'assetId'=i.asset_id::text AND j.parameters->>'profile'=i.profile
@@ -168,10 +167,17 @@ export class AssetLibraryStore {
           AND f.role IN ('thumbnail','poster','preview','hls')
           AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
             AND gc.state IN ('pending','deleting','deleted'))
-        ORDER BY i.asset_id,f.role,f.ordinal,f.name`,
-        [ownerId, ids],
-      )
-    ).rows;
+        ORDER BY i.asset_id,f.role,CASE WHEN i.profile='poster' THEN 0 ELSE 1 END,f.ordinal,f.name)`
+      : '';
+    const { rows } = await this.pool.query<AssetDerivative>(
+      `SELECT t.asset_id AS source_id,'thumbnail' AS role,t.thumbnail_key AS raw_key,t.content_type,NULL::uuid AS job_id
+       FROM mio_asset_thumbnails t WHERE t.owner_id=$1 AND t.asset_id=ANY($2::uuid[])
+       AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects g WHERE g.object_key=t.thumbnail_key
+         AND g.state IN ('pending','deleting','deleted'))
+       ${videos}`,
+      [ownerId, ids],
+    );
+    return Map.groupBy(rows, (row) => row.source_id);
   }
 
   /** Keep authorization and the directory snapshot together. COS metadata is fetched after release. */

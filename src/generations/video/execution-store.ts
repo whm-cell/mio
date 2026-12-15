@@ -4,6 +4,7 @@ import { createId } from '@mio/foundation/identifiers';
 import { utcISOString } from '@mio/foundation/time';
 import { GenerationError } from '../errors.ts';
 import { transaction } from '../transaction.ts';
+import { enqueueVideoDerivativeIntents } from '../../assets/media-ready.ts';
 import { isAssetGcDeleted } from '../../assets/gc.ts';
 import { registerAssetHistory } from '../../asset-library/history.ts';
 import {
@@ -614,14 +615,12 @@ export class VideoExecutionStore {
              VALUES($1,$2,'video_output',$3)`,
             [row.owner_id, output.assetId, row.id],
           );
-          if (this.derivativesEnabled && output.contentType.toLowerCase().startsWith('video/')) {
-            const intent = await client.query(
-              `INSERT INTO mio_asset_derivative_intents(asset_id,owner_id,profile)
-               VALUES($1,$2,'ordinary') ON CONFLICT(asset_id,profile) DO NOTHING`,
-              [output.assetId, row.owner_id],
-            );
-            intentCreated = intent.rowCount === 1;
-          }
+          intentCreated = await enqueueVideoDerivativeIntents(
+            client,
+            row.owner_id,
+            [output.assetId],
+            this.derivativesEnabled,
+          );
           const { request, history, certifiedImages } = row.command;
           const edit = request.parameters.mode === 'video_edit' || history?.outputKind === 'edit';
           const workbench = row.command.source === 'workbench';

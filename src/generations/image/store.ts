@@ -38,6 +38,11 @@ import {
   replaceAssetHolders,
 } from '../../asset-library/references.ts';
 import { transaction } from '../transaction.ts';
+import { registerThumbnails, uploadThumbnail } from '../../assets/media-ready.ts';
+import type { ImageThumbnail } from '../../assets/media-ready.ts';
+import type { AssetObjectStore } from '../../assets/contracts.ts';
+
+export type MaterializedImage = GeneratedObject & { assetId?: string; thumbnail?: ImageThumbnail };
 
 const log = createLogger('app', 'generation-store');
 const QUOTA_LOCK = 672049924;
@@ -536,9 +541,29 @@ export class GenerationStore {
     });
   }
 
+  async prepareImageOutput(
+    owner: string,
+    objects: AssetObjectStore,
+    output: GeneratedObject,
+    bytes: Buffer,
+    signal: AbortSignal,
+  ): Promise<MaterializedImage> {
+    const assetId = createId();
+    const thumbnail = await uploadThumbnail(
+      this.pool,
+      objects,
+      owner,
+      assetId,
+      output.contentType,
+      bytes,
+      signal,
+    );
+    return { ...output, assetId, ...(thumbnail ? { thumbnail } : {}) };
+  }
+
   async acceptOutputs(
     row: GenerationExecution,
-    outputs: GeneratedObject[],
+    outputs: MaterializedImage[],
     state: MaterializationState,
     ref: CheckpointRef,
   ): Promise<boolean> {
@@ -547,7 +572,7 @@ export class GenerationStore {
 
   acceptQueryOutputs(
     row: GenerationExecution,
-    outputs: GeneratedObject[],
+    outputs: MaterializedImage[],
     outcome: ImageQueryOutcome,
   ) {
     return this.settleOutputs(row, outputs, outcome);
@@ -555,7 +580,7 @@ export class GenerationStore {
 
   private async settleOutputs(
     row: GenerationExecution,
-    outputs: GeneratedObject[],
+    outputs: MaterializedImage[],
     outcome: ImageQueryOutcome | { state: MaterializationState; ref: CheckpointRef },
   ): Promise<string | undefined> {
     const settled = await transaction(this.pool, async (client) => {
@@ -615,7 +640,7 @@ export class GenerationStore {
   private async acceptOutputBatch(
     client: PoolClient,
     row: GenerationExecution,
-    outputs: { index: number; output: GeneratedObject }[],
+    outputs: { index: number; output: MaterializedImage }[],
   ) {
     if (!outputs.length) return false;
     const { rows } = await client.query<{
@@ -642,7 +667,7 @@ export class GenerationStore {
       return false;
     });
     if (!pending.length) return false;
-    const ids = pending.map(() => createId());
+    const ids = pending.map(({ output }) => output.assetId ?? createId());
     const indexes = pending.map(({ index }) => index);
     await lockAssetOwner(client, row.owner_id);
     await client.query(
@@ -659,6 +684,11 @@ export class GenerationStore {
         pending.map(({ output }) => output.key),
         pending.map(({ output }) => output.etag),
       ],
+    );
+    await registerThumbnails(
+      client,
+      row.owner_id,
+      pending.flatMap(({ output }) => output.thumbnail ?? []),
     );
     await client.query(
       `INSERT INTO mio_image_outputs(job_id,output_index,asset_id)

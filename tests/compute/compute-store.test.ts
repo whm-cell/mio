@@ -211,11 +211,37 @@ it('commits a derived asset and terminal state in the same transaction without s
     staging_key: null,
   });
   expect(derived.staging_deleted_at).toBeInstanceOf(Date);
+  expect((await pool.query('SELECT asset_id FROM mio_asset_derivative_intents')).rows).toEqual([]);
   expect(await store.input(owner, completed.result_asset_id!)).toBeUndefined();
   const rows = await pool.query<{ count: string }>(
     "SELECT count(*) FROM mio_assets WHERE asset_kind='derived'",
   );
   expect(Number(rows.rows[0]!.count)).toBe(1);
+});
+
+it('schedules both profiles exactly once on first successful transcode when enabled', async () => {
+  const wake = vi.fn();
+  const enabled = new ComputeStore(pool, true, wake);
+  const { job } = await create();
+  const success = event(job, 'succeeded');
+  await enabled.accept(success);
+  await enabled.accept(success);
+  expect(wake).toHaveBeenCalledTimes(1);
+  const completed = await enabled.owned(job.id, owner);
+  expect(completed?.state).toBe('succeeded');
+  const { rows } = await pool.query(
+    `SELECT i.asset_id,i.profile,a.storage_class FROM mio_asset_derivative_intents i
+       JOIN mio_assets a ON i.asset_id=a.id AND i.owner_id=a.owner_id
+       WHERE a.owner_id=$1 ORDER BY i.profile`,
+    [owner],
+  );
+  expect(rows).toEqual(
+    ['ordinary', 'poster'].map((profile) => ({
+      asset_id: completed!.result_asset_id,
+      profile,
+      storage_class: 'content',
+    })),
+  );
 });
 
 async function seedMediaJobs(count: number, ownerId: string, state: string) {

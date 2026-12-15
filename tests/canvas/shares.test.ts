@@ -199,7 +199,7 @@ it('shares an explicit current projection and signs exactly the media it exposes
     expect(await signed.json()).toEqual({
       assetId,
       url: expect.stringContaining('/mio/raw/' + assetId),
-      expiresIn: 300,
+      expiresIn: 600,
     });
   }
   for (const id of [
@@ -251,6 +251,57 @@ it('shares an explicit current projection and signs exactly the media it exposes
   expect((await anonymous(url)).status).toBe(404);
   expect((await anonymous(url + '/assets/' + old)).status).toBe(404);
   expect((await anonymous('canvas-shares/' + next.token)).status).toBe(200);
+});
+
+it('signs only matching, live thumbnails without hiding the granted original', async () => {
+  const f = await canvasFixture();
+  const { firstCanvasId: canvasId } = await f.project('接收方', 'bob');
+  const assetId = await f.asset();
+  const key = `mio/thumbnails/${assetId}.webp`;
+  await f.pool.query(
+    `INSERT INTO mio_canvas_granted_assets(owner_id,canvas_id,asset_id,source_owner_id)
+      VALUES($1,$2,$3,$4)`,
+    [f.otherId, canvasId, assetId, f.ownerId],
+  );
+  const resolve = async () => {
+    const response = await f.request(
+      'assets/resolve',
+      'POST',
+      { canvasId, assetIds: [assetId] },
+      'bob',
+    );
+    expect(response.status).toBe(200);
+    const { assets } = await response.json();
+    expect(assets).toMatchObject([
+      {
+        assetId,
+        available: true,
+        originalUrl: expect.stringContaining('/mio/raw/' + assetId),
+        expiresIn: 600,
+      },
+    ]);
+    return assets[0].thumbnailUrl;
+  };
+  expect(await resolve()).toBeNull();
+  await f.pool.query(
+    `INSERT INTO mio_asset_thumbnails(asset_id,owner_id,thumbnail_key,content_type,size_bytes,width,height)
+      VALUES($1,$2,$3,'image/webp',42,480,240)`,
+    [assetId, f.otherId, key],
+  );
+  expect(await resolve()).toBeNull();
+  await f.pool.query('UPDATE mio_asset_thumbnails SET owner_id=$1 WHERE asset_id=$2', [
+    f.ownerId,
+    assetId,
+  ]);
+  expect(await resolve()).toBe(`https://cos.invalid/${key}?inline=image%2Fwebp`);
+  for (const state of ['pending', 'deleting', 'deleted']) {
+    await f.pool.query(
+      `INSERT INTO mio_asset_gc_objects(object_key,owner_id,state) VALUES($1,$2,$3)
+        ON CONFLICT(object_key) DO UPDATE SET state=EXCLUDED.state`,
+      [key, f.ownerId, state],
+    );
+    expect(await resolve()).toBeNull();
+  }
 });
 
 it('clones to a new recipient project and manages independent holds after share revocation', async () => {

@@ -21,7 +21,7 @@ afterEach(() => {
   }
 });
 
-function identity(profile: 'ordinary' | 'canvas'): DerivativesCommand {
+function identity(profile: DerivativesCommand['parameters']['profile']): DerivativesCommand {
   const assetId = randomUUID();
   return {
     version: MEDIA_VERSION,
@@ -38,7 +38,7 @@ function identity(profile: 'ordinary' | 'canvas'): DerivativesCommand {
 }
 
 function setup(
-  profile: 'ordinary' | 'canvas',
+  profile: DerivativesCommand['parameters']['profile'],
   size: string,
   seconds: number,
   {
@@ -46,7 +46,14 @@ function setup(
     fps = 24,
     sampleRate = 48000,
     audioSignal,
-  }: { audio?: number; fps?: number; sampleRate?: number; audioSignal?: string } = {},
+    rotation,
+  }: {
+    audio?: number;
+    fps?: number;
+    sampleRate?: number;
+    audioSignal?: string;
+    rotation?: number;
+  } = {},
 ) {
   const command = identity(profile);
   const root = mkdtempSync(join(tmpdir(), 'mio-derivatives-test-'));
@@ -81,10 +88,25 @@ function setup(
       ...(audio ? ['-c:a', audioSignal === undefined ? 'aac' : 'pcm_s16le'] : []),
       '-f',
       audioSignal === undefined ? 'mp4' : 'mov',
-      files.path('input-0'),
+      files.path(rotation ? 'source.mp4' : 'input-0'),
     ],
     { timeout: 30000 },
   );
+  if (rotation) {
+    execFileSync('ffmpeg', [
+      '-v',
+      'error',
+      '-display_rotation',
+      String(rotation),
+      '-i',
+      files.path('source.mp4'),
+      '-c',
+      'copy',
+      '-f',
+      'mp4',
+      files.path('input-0'),
+    ]);
+  }
   command.inputs[0]!.sizeBytes = statSync(files.path('input-0')).size;
   journal.media.accept(command);
   const executed: string[] = [];
@@ -211,6 +233,46 @@ function rms(bytes: Buffer, start: number, end: number): number {
 const boundarySignal = 'if(between(t\\,6.004\\,6.012)\\,0.7*sin(2*PI*1000*t)\\,0)';
 
 describe('video.derivatives through the safe FFmpeg process adapter', () => {
+  it.each([
+    ['160x90', 0, 160, 90],
+    ['960x540', 90, 405, 720],
+    ['1280x720', 0, 720, 405],
+  ] as const)(
+    'extracts an independent first frame from %s rotated %d degrees',
+    async (size, rotation, width, height) => {
+      const { command, context, files, executed, journal } = setup('poster', size, 0.5, {
+        audio: 0.5,
+        rotation,
+      });
+      const result = await executeDerivatives(command, context());
+      expect(result.files).toEqual([
+        { name: 'poster.jpg', role: 'poster', contentType: 'image/jpeg' },
+      ]);
+      expect(result.data.probe).toMatchObject({ videoCodec: 'h264', hasAudio: true, rotation });
+      expect(rawProbe(files.path('poster.jpg')).streams).toMatchObject([
+        { codec_name: 'mjpeg', width, height },
+      ]);
+      expect(executed).toEqual(['probe-input-0', 'derivatives-poster', 'verify-poster']);
+      const step = journal.media.get(command.attemptId)!.steps['derivatives-poster']!.step;
+      expect(step.args).toContain('@file:input-0');
+      expect(step.args[step.args.indexOf('-frames:v') + 1]).toBe('1');
+      expect(step.args).not.toContain('-ss');
+    },
+  );
+
+  it('rejects a JPEG whose measured dimensions do not match the poster plan', async () => {
+    const { command, context } = setup('poster', '160x90', 0.5);
+    const ctx = context();
+    const run = ctx.run;
+    ctx.run = (step) => {
+      if (step.id === 'derivatives-poster')
+        step.args[step.args.indexOf('-vf') + 1] = 'scale=80:46,setsar=1';
+      return run(step);
+    };
+    await expect(executeDerivatives(command, ctx)).rejects.toMatchObject({
+      code: 'OUTPUT_INVALID',
+    });
+  });
   it.each([false, true])(
     'packages a small ordinary source at its actual size (audio = %s)',
     async (audio) => {

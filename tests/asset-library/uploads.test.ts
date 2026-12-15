@@ -154,13 +154,23 @@ it('U01: preserves all five suffixes and batch order, signs private write-once d
   }
   expect(new Set(completed.map((item) => item.libraryItemId)).size).toBe(5);
   expect(f.objects.head).toHaveBeenCalledTimes(5);
-  expect(f.objects.readImage).not.toHaveBeenCalled();
+  expect(f.objects.readImage.mock.calls.map(([key]) => key)).toEqual(
+    receipts.slice(0, 3).map(keyOf),
+  );
+  expect(f.objects.putImage).toHaveBeenCalledTimes(3);
   expect(f.objects.readPrefix).not.toHaveBeenCalled();
   expect(f.objects.readMedia).not.toHaveBeenCalled();
   expect(f.objects.readAudio).not.toHaveBeenCalled();
   expect(f.objects.ensureAudioPrivate).not.toHaveBeenCalled();
   expect(f.objects.copy).not.toHaveBeenCalled();
-  expect((await f.pool.query('SELECT * FROM mio_asset_gc_objects')).rows).toEqual([]);
+  const thumbnailKeys = receipts
+    .slice(0, 3)
+    .map(({ assetId }) => `mio/thumbnails/${assetId}.webp`)
+    .sort();
+  expect(
+    (await f.pool.query('SELECT object_key,state FROM mio_asset_gc_objects ORDER BY object_key'))
+      .rows,
+  ).toEqual(thumbnailKeys.map((object_key) => ({ object_key, state: 'held' })));
   expect(
     (
       await f.pool.query(
@@ -172,8 +182,11 @@ it('U01: preserves all five suffixes and batch order, signs private write-once d
       .map((item) => ({ asset_id: item.assetId, holder_id: item.libraryItemId }))
       .sort((a, b) => a.holder_id.localeCompare(b.holder_id)),
   );
-  expect((await f.pool.query('SELECT * FROM mio_asset_derivative_intents')).rows).toMatchObject([
+  expect(
+    (await f.pool.query('SELECT * FROM mio_asset_derivative_intents ORDER BY profile')).rows,
+  ).toMatchObject([
     { asset_id: receipts[3]!.assetId, profile: 'ordinary' },
+    { asset_id: receipts[3]!.assetId, profile: 'poster' },
   ]);
   expect((await f.pool.query('SELECT * FROM mio_asset_history')).rows).toEqual([]);
   const columns = await f.pool.query<{ column_name: string }>(
@@ -431,7 +444,8 @@ it('U04: repeated complete and later cancel preserve the same completed item wit
   expect(await success<Completed>(complete(f, receipt.assetId))).toEqual(first);
   expect(await success<Completed>(cancel(f, receipt.assetId))).toEqual(first);
   expect(f.objects.head).toHaveBeenCalledTimes(1);
-  expect(f.objects.readImage).not.toHaveBeenCalled();
+  expect(f.objects.readImage).toHaveBeenCalledOnce();
+  expect(f.objects.putImage).toHaveBeenCalledOnce();
   expect(f.objects.copy).not.toHaveBeenCalled();
   expect(f.objects.delete).not.toHaveBeenCalled();
   expect((await f.pool.query('SELECT id FROM mio_personal_items')).rows).toEqual([
@@ -589,20 +603,31 @@ it('U06: asynchronous derivative failure preserves ready, the downloadable origi
   const receipt = await stage(f, (await uploadSamples())[3]!);
   const first = await success<Completed>(complete(f, receipt.assetId));
   expect(
-    (await f.pool.query('SELECT asset_id,profile FROM mio_asset_derivative_intents')).rows,
-  ).toEqual([{ asset_id: receipt.assetId, profile: 'ordinary' }]);
+    (
+      await f.pool.query(
+        'SELECT asset_id,profile FROM mio_asset_derivative_intents ORDER BY profile',
+      )
+    ).rows,
+  ).toEqual([
+    { asset_id: receipt.assetId, profile: 'ordinary' },
+    { asset_id: receipt.assetId, profile: 'poster' },
+  ]);
   const admission = vi.fn(async () => {
     throw new MediaError(400, 'INPUT_INVALID');
   });
   const scheduler = startAssetDerivatives(f.assetStore, { create: admission });
   onTestFinished(() => scheduler.close());
-  await vi.waitFor(() => expect(admission).toHaveBeenCalledTimes(1));
+  await vi.waitFor(() => expect(admission).toHaveBeenCalledTimes(2));
   await scheduler.close();
   expect(await success(f.genericCall('/' + receipt.assetId))).toMatchObject({
     status: 'ready',
     downloadUrl: expect.stringContaining(`/mio/raw/${receipt.assetId}/`),
     derivatives: {
-      profiles: [{ profile: 'ordinary', status: 'failed', errorCode: 'INPUT_INVALID' }],
+      profiles: ['ordinary', 'poster'].map((profile) => ({
+        profile,
+        status: 'failed',
+        errorCode: 'INPUT_INVALID',
+      })),
     },
   });
   expect(await success<Completed>(complete(f, receipt.assetId))).toEqual(first);
@@ -722,12 +747,17 @@ it.each([false, true])(
     ).toEqual([{ state: 'ready' }]);
     const intents = (
       await f.pool.query(
-        'SELECT asset_id,profile FROM mio_asset_derivative_intents WHERE asset_id=$1',
+        'SELECT asset_id,profile FROM mio_asset_derivative_intents WHERE asset_id=$1 ORDER BY profile',
         [receipt.assetId],
       )
     ).rows;
     expect(intents).toEqual(
-      automaticDerivatives ? [{ asset_id: receipt.assetId, profile: 'ordinary' }] : [],
+      automaticDerivatives
+        ? [
+            { asset_id: receipt.assetId, profile: 'ordinary' },
+            { asset_id: receipt.assetId, profile: 'poster' },
+          ]
+        : [],
     );
     expect(onVideoReady).toHaveBeenCalledTimes(automaticDerivatives ? 1 : 0);
   },

@@ -8,15 +8,15 @@
 
 身份只来自登录 Cookie；服务 Bearer 和请求体不能指定 owner、桶、对象键或目标 URL。POST/PATCH 及带正文的写操作要求允许的精确 Origin 和 `application/json`；个人上传 DELETE 要求允许 Origin 且无正文；GET 提供 Origin 时也须匹配；OPTIONS 无需登录但须允许 Origin。JSON 默认上限 8192 字节、10 秒，个人库写入口上限为 512 KiB，拒绝额外字段，读取正文前完成单次会话鉴权。所有响应 no-store，错误为 `{error:{code,message,requestId}}`，不返回 COS 或数据库错误详情。常见错误为 400 BODY_INVALID/QUERY_INVALID/ASSET_INPUT_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED/ORIGIN_REQUIRED、404 NOT_FOUND/ASSET_NOT_FOUND、405 METHOD_NOT_ALLOWED、408 BODY_TIMEOUT、413 BODY_TOO_LARGE、415 JSON_REQUIRED 和 503 ASSET_UNAVAILABLE/ASSET_STORAGE_UNAVAILABLE。
 
-AssetView 是 `{assetId,status,filename,contentType,size,createdAt,downloadUrl?,playbackUrl?,derivatives?}`。`status` 为 pending、finalizing、ready 或 expired。已登记的原件与可下载产物在 ready 时含短期 attachment 下载地址 `downloadUrl`。支持的音频 MIME 和直传视频原件（`asset_kind=original`、`video/*`、已登记的 `mio/raw/<assetId>/` 对象）同时返回顶层 `playbackUrl`。该地址直接播放原件，COS 以 inline 和 `Cache-Control: private, max-age=300` 响应。视频原件播放不依赖派生进度，派生档位内的 `playbackUrl` 仍指向 HLS 主清单。计算任务的内部 HLS 清单与分片可按本人资产 ID 查询元数据，播放地址由[私有 HLS 接口](compute.md#私有-hls)签发。文件名和 MIME 是用户描述，不证明文件类型或内容安全。地址是临时 bearer 凭证，必须避免日志、公开缓存和转交；COS 浏览器直传需配置指定 Origin 的 CORS。若选定的 W3/P5 环境使用临时 COS 凭据，签名 URL 的实际有效期还受该凭据有效期限制；长期受限 Key 不需要额外会话配置。
+AssetView 是 `{assetId,status,filename,contentType,size,createdAt,downloadUrl?,playbackUrl?,derivatives?}`。`status` 为 pending、finalizing、ready 或 expired。已登记的原件与可下载产物在 ready 时含短期 attachment 下载地址 `downloadUrl`。支持的音频 MIME 和直传视频原件（`asset_kind=original`、`video/*`、已登记的 `mio/raw/<assetId>/` 对象）同时返回顶层 `playbackUrl`。该地址直接播放原件，COS 以 inline 和 `Cache-Control: private, max-age=600` 响应。视频原件播放不依赖派生进度，派生档位内的 `playbackUrl` 仍指向 HLS 主清单。计算任务的内部 HLS 清单与分片可按本人资产 ID 查询元数据，播放地址由[私有 HLS 接口](compute.md#私有-hls)签发。文件名和 MIME 是用户描述，不证明文件类型或内容安全。地址是临时 bearer 凭证，必须避免日志、公开缓存和转交；COS 浏览器直传需配置指定 Origin 的 CORS。若选定的 W3/P5 环境使用临时 COS 凭据，签名 URL 的实际有效期还受该凭据有效期限制；长期受限 Key 不需要额外会话配置。
 
 原件视频在 ready 后返回 `derivatives={enabled,status,profiles}`。计算关闭时为 `{enabled:false,status:"disabled",profiles:[]}`。启用后有派生意图时为 `enabled`，早于此能力或关闭期间上传的原件为 `not_applicable`，其 `profiles` 为空且启动时不回填。
 
-自动派生档位 `ordinary` 的每项含 `{profile,jobId,status,errorCode,outputs,playbackUrl?}`。`jobId`、`errorCode` 可为 null。`status` 为 `pending`、`scheduled`、`succeeded` 或 `failed`。调度成功前任务 ID 为空，处理成功后 `outputs` 含 `{assetId,name,role}`，并返回本人可访问的 HLS 主清单路径。画布档位通过[通用计算接口](compute.md#通用媒体处理)显式提交。封面、预览及 HLS 使用稳定的底层资产 ID，仅作为媒体展示的附属产物，均无独立生成历史或自动加入我的资产的记录。
+自动派生档位 `poster` 与 `ordinary` 各含 `{profile,jobId,status,errorCode,outputs,playbackUrl?}`。`jobId`、`errorCode` 可为 null。`status` 为 `pending`、`scheduled`、`succeeded` 或 `failed`。调度成功前任务 ID 为空，处理成功后 `outputs` 含 `{assetId,name,role}`。`poster` 优先调度，只交付 JPEG 首帧。`ordinary` 成功后同时返回本人可访问的 HLS 主清单路径。画布档位通过[通用计算接口](compute.md#通用媒体处理)显式提交。封面、预览及 HLS 使用稳定的底层资产 ID，仅作为媒体展示的附属产物，均无独立生成历史或自动加入我的资产的记录。
 
 [素材登记](materials.md#post-apiv1materialsgroupsidmaterials)复用本域的 ready 原件和已登记 derived 图片；不要求客户端重传已知 assetId。内部 `readMaterialSource` 使用独立 20 MiB 上限（视觉 `readVisionSource` 仍为 10 MiB，通用资产仍为 1 GiB），按 raw ETag 的 If-Match 读取并冻结 SHA-256/大小/键；`materialUrl` 重新核对归属、ready 与 raw HEAD 后签发 600 秒无 attachment 的供应商 GET。该 URL 不进入公开 AssetView、日志或永久文件身份；原上传 URL 不得覆盖 ready raw。
 
-头像读取独立于通用下载签名：认证装配仅调用 `verifyAvatar`、`avatarUrl` 和 `normalizeAvatar`。静态头像核验本人 ready 元数据及实际 HEAD 大小、类型；签名只允许 JPEG/PNG/WebP，采用私有桶 300 秒 HTTPS inline URL，不落库。GIF 转换直接在主服务 A 执行，复用 `mio_assets` 保存不可变的静态 WebP，设置 private ACL；版本化确定性资产 ID 和对象键支持重试、并发恢复与重启复用，不新增表、队列或计算任务。完成登记再次核对原件快照仍为本人 ready。转换细节及前端接口见[头像转换](auth.md#post-apiv1meprofileavatarnormalize)，不改变通用 AssetView 的 attachment 下载语义。
+头像读取独立于通用下载签名：认证装配仅调用 `verifyAvatar`、`avatarUrl` 和 `normalizeAvatar`。静态头像核验本人 ready 元数据及实际 HEAD 大小、类型；签名只允许 JPEG/PNG/WebP，采用私有桶剩余有效期 600–1200 秒的 HTTPS inline URL，不落库。GIF 转换直接在主服务 A 执行，复用 `mio_assets` 保存不可变的静态 WebP，设置 private ACL；版本化确定性资产 ID 和对象键支持重试、并发恢复与重启复用，不新增表、队列或计算任务。完成登记再次核对原件快照仍为本人 ready。转换细节及前端接口见[头像转换](auth.md#post-apiv1meprofileavatarnormalize)，不改变通用 AssetView 的 attachment 下载语义。
 
 ## GET /api/v1/me/storage-usage
 
@@ -74,7 +74,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 错误：404 ASSET_NOT_FOUND；409 ASSET_UPLOAD_NOT_FOUND/ASSET_SIZE_MISMATCH/ASSET_SOURCE_CHANGED/ASSET_BUSY/ASSET_EXPIRED/ASSET_FINALIZE_SUPERSEDED；个人库尚未完成的绑定返回 409 ASSET_INPUT_INVALID，必须使用个人库 complete；其余见共同约定。冲突可在明确原因后重试，源内容改变后应新建资产。
 
-副作用：在数据库事务外对直传对象键执行单次 `HEAD` 核验对象存在、实际长度等于声明长度且 ETag 合法（不执行桶内复制、整读、前缀读或额外 ACL 往返），再通过抢占租约在短 PG 事务内冻结 `source_etag`、登记 `state='ready'`、`raw_key=staging_key` 与 `staging_deleted_at=now()`。计算已启用时，视频原件的 ready 登记与唯一 `(assetId, ordinary)` 派生意图同事务提交，并在提交后立即唤醒后台派生调度器（仍保留 5 秒周期兜底）。后台使用持久的同一请求 ID 受理派生，经计算 outbox 投递。配额不足或暂时故障时保持 `pending`，容量恢复后继续；重复完成或重启不会重复创建派生任务。排队、失败及取消均保留已登记的原件和下载。计算产物直接登记 ready，无第二次自动派生。
+副作用：在数据库事务外对直传对象键执行单次 `HEAD` 核验对象存在、实际长度等于声明长度且 ETag 合法（不执行桶内复制、整读、前缀读或额外 ACL 往返），再通过抢占租约在短 PG 事务内冻结 `source_etag`、登记 `state='ready'`、`raw_key=staging_key` 与 `staging_deleted_at=now()`。计算已启用时，视频原件的 ready 登记与按 `(assetId, profile)` 唯一的 `poster` 和 `ordinary` 两条派生意图同事务提交，并在提交后立即唤醒后台派生调度器（仍保留 5 秒周期兜底）。后台使用持久的同一请求 ID 受理派生，经计算 outbox 投递。配额不足或暂时故障时保持 `pending`，容量恢复后继续；重复完成或重启不会重复创建派生任务。排队、失败及取消均保留已登记的原件和下载。计算启用时，个人库上传、生成视频、媒体处理及转码首次登记的内容视频（`storage_class=content`）同样在事务内写入双档意图，新增意图才唤醒调度。内部预览、封面、HLS 清单和播放分片（`storage_class=internal`）不触发再次派生。
 
 ## GET /api/v1/assets/{id}
 
@@ -82,7 +82,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 输入：路径为服务端生成的 UUID，无查询参数。
 
-成功：200 AssetView；上传未完成且已过 24 小时显示 expired。可下载的 ready 资源返回 5 分钟下载 URL，支持的音频和直传视频原件同时返回 5 分钟原件播放 URL。原件视频返回当前派生状态。
+成功：200 AssetView；上传未完成且已过 24 小时显示 expired。可下载的 ready 资源返回 5 分钟下载 URL，支持的音频和直传视频原件同时返回剩余有效期 600–1200 秒的原件播放 URL。原件视频返回当前派生状态。
 
 错误：404 ASSET_NOT_FOUND；其余见共同约定。
 
@@ -102,7 +102,9 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 副作用：只读，不创建生成历史或任何持久引用，不调 COS HEAD 或读取文件字节。项目/画布内部按已核实的 `projectId/contextType/contextId` 复用同源查询服务，返回同一 `historyId` 与删除状态，不另建历史副本。
 
-预览结构为 `{originalUrl,downloadUrl,thumbnailUrl,posterUrl,previewVideoUrl,hlsUrl,width,height,durationSeconds,transcript,expiresIn:300}`。原件地址为 inline，下载地址为 attachment 并使用逻辑名称；派生预览各自独立，不存在时为 null，不以原件冒充缩略图。`hlsUrl` 仅在当前计算配置启用、私有 HLS 播放入口已注册时返回并重新鉴权；计算关闭时为 null，已登记封面和预览视频的直接 COS 签名仍可用；其余为私有 COS 短期签名。缺失元数据为 null，合法 `durationSeconds=0` 保留。派生未完成或失败不影响原件可用和下载。
+预览结构为 `{originalUrl,downloadUrl,thumbnailUrl,posterUrl,previewVideoUrl,hlsUrl,width,height,durationSeconds,transcript,expiresIn:600}`。`expiresIn` 表示内联媒体签名的最短剩余秒数。内联地址每 600 秒对齐一次，签名窗为 1200 秒。使用逻辑名称的 attachment 下载地址仍单独签发 300 秒。派生预览各自独立，不存在时为 null，不以原件冒充缩略图。`hlsUrl` 仅在当前计算配置启用、私有 HLS 播放入口已注册时返回并重新鉴权；计算关闭时为 null，已登记封面和预览视频的直接 COS 签名仍可用；其余为私有 COS 短期签名。缺失元数据为 null，合法 `durationSeconds=0` 保留。派生未完成或失败不影响原件可用和下载。
+
+新生成的静态 PNG、JPEG、WebP 复用内存字节。通用直传、个人库直传及抽帧等媒体处理产生的同类内容图片在首次提交 ready 后按 ETag 条件读取一次，上限 32 MiB。媒体任务无需等待缩略图生成，结果重放不会重复处理。内部派生图片不生成缩略图。缩略图限制输入 6400 万像素，按方向转正、等比缩至最长边 480 像素、不放大，编码为质量 80 的私有 WebP。仅已登记且未回收的副本签发 `thumbnailUrl`。生成、上传失败和历史无记录时为 null，无历史回填。缩略图不用于编辑、下载或模型输入。视频两档分别可用，优先展示独立 `poster` 的封面，普通档补齐预览视频和播放包。
 
 历史只读，不提供改名。未沿用业务命名时，名称为 `<displayPrompt前4个有效字符>_<YYYYMMDD>_<序号>.<ext>`：有效字符取 Unicode 字母/数字（含汉字），忽略空白、控制符、路径分隔符和纯符号；空提示词或无有效字符用生产域来源简称。日期取实际完成时间的 UTC+8 自然日，序号按本人当日从 1 原子递增。二次编辑/导出固定 `displayPrompt=null`，配音另保留 transcript；不登记私有入模词 providerPrompt。
 
@@ -144,7 +146,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 工作台重新编辑以 `historyId` 重签本人活动工作台历史实际采用的输入资产，要求该历史与该资产之间存在 `history_input` 持有。其他来源、回收中、已清除、他人或不存在的历史均按输入逐项返回 `{assetId,available:false}`。恢复后可再重签，返回的原 `assetId` 可以重新提交生成。认证素材项仍核对当前归属和有效状态。
 
-导入原件及项目导出包通过 `dramaProjectId` 重签。项目中保存的 TXT、Markdown、DOCX、PDF 和 XLSX 源文件须匹配源文件持有位置，ZIP 导出包须匹配导出持有位置。两者均使用短期 attachment 地址，`originalUrl` 与 `downloadUrl` 返回同一地址。ZIP 由对应 `DRAMA_EXPORT` 的稳定业务位提供签发权。通用资产 GET 与确认上传入口对已登记的漫剧 ZIP 返回 404。无上下文选材、Canvas 上下文和其它项目无法取得 ZIP 签名。分集删除释放该集的业务位，归档项目仍可为保留的 ZIP 重签。
+导入原件及项目导出包通过 `dramaProjectId` 重签。项目中保存的 TXT、Markdown、DOCX、PDF 和 XLSX 源文件须匹配源文件持有位置，ZIP 导出包须匹配导出持有位置。两者均使用 300 秒 attachment 地址，`originalUrl` 与 `downloadUrl` 返回同一地址。ZIP 由对应 `DRAMA_EXPORT` 的稳定业务位提供签发权。通用资产 GET 与确认上传入口对已登记的漫剧 ZIP 返回 404。无上下文选材、Canvas 上下文和其它项目无法取得 ZIP 签名。分集删除释放该集的业务位，归档项目仍可为保留的 ZIP 重签。
 
 错误：400 BODY_INVALID（含数组重复 ID、总数超限、空请求、无效或冲突上下文）、400 QUERY_INVALID；鉴权及基础设施错误沿共同约定。单项不可用通过上述 available 返回，不泄露不存在与他人的区别。
 
@@ -309,7 +311,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 错误：404 ASSET_NOT_FOUND；409 ASSET_CANCELLED / ASSET_EXPIRED / ASSET_UPLOAD_NOT_FOUND / ASSET_SIZE_MISMATCH / ASSET_SOURCE_CHANGED；目标目录已回收为 409 FOLDER_NOT_ACTIVE，绝不暗改根目录；其余沿共同约定。
 
-副作用：采用两段式无长锁确认：先做短只读预检，再在数据库事务和账号锁之外执行单次 COS `HEAD` 核验对象存在、真实长度与声明长度一致（`1..20,971,520`）且 ETag 合法——不执行 `readImage`/`sharp` 解码、`readPrefix` 文件头读取、`ensureAudioPrivate` 或 `copy` 桶内复制，也不预写 `mio_asset_gc_objects` 孤儿定位；随后进入短 PG 事务，在账号计量锁与上传绑定行锁下与取消互斥并复核目标活动目录，原子提交 `state='ready'`、`raw_key=staging_key`、`source_etag`、`staging_deleted_at=now()`、首次个人库文件（`width/height` 为 null）、`personal_item` 持有及视频 `ordinary` 派生意图（计算启用时，提交后立即唤醒后台派生调度器），交接引导持有且不新增生成历史。衍生排队/失败均不撤销原件 ready 或下载。
+副作用：采用两段式无长锁确认：先做短只读预检，再在数据库事务和账号锁之外执行单次 COS `HEAD` 核验对象存在、真实长度与声明长度一致（`1..20,971,520`）且 ETag 合法——不执行 `readImage`/`sharp` 解码、`readPrefix` 文件头读取、`ensureAudioPrivate` 或 `copy` 桶内复制，也不预写 `mio_asset_gc_objects` 孤儿定位；随后进入短 PG 事务，在账号计量锁与上传绑定行锁下与取消互斥并复核目标活动目录，原子提交 `state='ready'`、`raw_key=staging_key`、`source_etag`、`staging_deleted_at=now()`、首次个人库文件（`width/height` 为 null）、`personal_item` 持有及视频 `poster` 与 `ordinary` 派生意图（计算启用时，提交后立即唤醒后台派生调度器），交接引导持有且不新增生成历史。原件提交后，图片按上述预览规则读取和写入缩略图。衍生排队或失败均不撤销原件 ready 或下载。
 
 ## DELETE /api/v1/personal-library/uploads/{id}
 

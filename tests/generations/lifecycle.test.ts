@@ -180,7 +180,10 @@ it.each([
         expect(result.assetIds).toHaveLength(1);
         expect(result.outputs).toHaveLength(1);
         expect(downloadSpy).toHaveBeenCalledOnce();
-        expect(f.objects.putImage).toHaveBeenCalledOnce();
+        expect(f.objects.putImage).toHaveBeenCalledTimes(2);
+        expect(vi.mocked(f.objects.putImage!).mock.calls.map(([key]) => key.split('/')[1])).toEqual(
+          ['derived', 'thumbnails'],
+        );
       } else {
         expect(result).toMatchObject({
           errorCode: expectedStatus === 'unknown' ? 'IMAGE_QUERY_UNKNOWN' : 'IMAGE_QUERY_FAILED',
@@ -295,7 +298,11 @@ it('continues Kling running and a transient query error against the original tas
     const queryUrls = transport.mock.calls.slice(1).map(([url]) => String(url));
     expect(new Set(queryUrls)).toEqual(new Set([queryUrls[0]]));
     expect(queryUrls[0]).toContain('/' + taskId);
-    expect(f.objects.putImage).toHaveBeenCalledOnce();
+    expect(f.objects.putImage).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(f.objects.putImage!).mock.calls.map(([key]) => key.split('/')[1])).toEqual([
+      'derived',
+      'thumbnails',
+    ]);
     const { rows } = await f.pool.query(
       'SELECT event_kind FROM mio_creation_logs WHERE job_id=$1',
       [job.jobId],
@@ -352,7 +359,13 @@ it('keeps image HTTP ownership, idempotency, output order and derived-image edit
     expect((await fetch(base + '/' + job.jobId, { headers: { cookie: 'other' } })).status).toBe(
       404,
     );
-    expect([...f.stored.values()].every((object) => object.bytes.equals(f.bytes))).toBe(true);
+    expect(
+      [...f.stored]
+        .filter(([key]) => key.startsWith('mio/derived/'))
+        .map(([, object]) => object.bytes),
+    ).toEqual([f.bytes, f.bytes]);
+    for (const id of complete.assetIds)
+      expect(f.stored.has(`mio/thumbnails/${id}.webp`)).toBe(true);
     const edited = await service.createImage(f.actor, randomUUID(), f.modelRef, {
       prompt: 'edit prior result',
       operation: 'edit',
@@ -981,7 +994,11 @@ it.each(['404', 'sha256', 'etag'] as const)(
       const recovered = await restarted.getImage(f.actor, job.jobId);
       expect(recovered.outputs.map((item) => item.index)).toEqual([0]);
       expect((await ready()).rows).toEqual([{ id: recovered.assetIds[0], raw_key: output.key }]);
-      expect(f.objects.putImage).toHaveBeenCalledTimes(1);
+      expect(f.objects.putImage).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(f.objects.putImage!).mock.calls.map(([key]) => key.split('/')[1])).toEqual([
+        'derived',
+        'thumbnails',
+      ]);
       expect(f.transport).toHaveBeenCalledTimes(1);
     } finally {
       release.resolve();
@@ -1266,7 +1283,8 @@ it('retains a committed output while a recovered second output fails HEAD', asyn
     expect(result.assetIds[0]).toBe(partial.assetIds[0]);
     expect(f.objects.putImage).toHaveBeenCalledTimes(putCount);
     expect(f.transport).toHaveBeenCalledTimes(1);
-    expect(f.stored.size).toBe(2);
+    expect(f.stored.size).toBe(4);
+    expect([...f.stored.keys()].filter((key) => key.startsWith('mio/derived/'))).toHaveLength(2);
     expect(
       (await f.pool.query('SELECT count(*) FROM mio_image_outputs WHERE job_id=$1', [job.jobId]))
         .rows[0].count,
@@ -1294,10 +1312,15 @@ it('reconciles an ambiguous successful COS write by its saved physical identity'
       async () => expect((await f.service.getImage(f.actor, job.jobId)).status).toBe('completed'),
       { timeout: 6000 },
     );
-    expect(f.objects.putImage).toHaveBeenCalledTimes(1);
+    expect(f.objects.putImage).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(f.objects.putImage!).mock.calls.map(([key]) => key.split('/')[1])).toEqual([
+      'derived',
+      'thumbnails',
+    ]);
     expect(f.transport).toHaveBeenCalledTimes(1);
     expect((await f.service.getImage(f.actor, job.jobId)).assetIds).toHaveLength(1);
-    expect(f.stored.size).toBe(1);
+    expect(f.stored.size).toBe(2);
+    expect((await f.pool.query('SELECT 1 FROM mio_asset_thumbnails')).rowCount).toBe(0);
     expect([...f.stored.values()][0]!.bytes).toEqual(f.bytes);
   } finally {
     await f.close();

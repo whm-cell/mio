@@ -3,6 +3,7 @@ import { readVerifiedMediaManifest } from './manifest.ts';
 import type { DeletedAttempt } from '../deleted-results.ts';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { thumbnailForReadyAsset } from '../../assets/media-ready.ts';
 import { MAX_ASSET_BYTES, waitForObjectHead } from '../../assets/contracts.ts';
 import type { AssetObjectStore, AssetPrincipal } from '../../assets/contracts.ts';
 import {
@@ -115,7 +116,25 @@ export function createMediaService(
       }
       signal.throwIfAborted();
       try {
-        await store.accept(result, manifest, verificationError);
+        await store.accept(result, manifest, verificationError, (pool, images) => {
+          if (stopping) return;
+          // Do not hold the broker ACK for COS. Drain with the service and decode one frame at a time.
+          void admit(async (thumbnailSignal) => {
+            for (const { ownerId, assetId, file } of images) {
+              if (thumbnailSignal.aborted) break;
+              await thumbnailForReadyAsset(
+                pool,
+                objects,
+                ownerId,
+                assetId,
+                file.contentType,
+                file.key,
+                { size: file.sizeBytes, etag: file.etag },
+                thumbnailSignal,
+              );
+            }
+          });
+        });
       } catch (error) {
         if (error instanceof AccountResultClosed) {
           const attempt = await store.deletedAttempt(result);

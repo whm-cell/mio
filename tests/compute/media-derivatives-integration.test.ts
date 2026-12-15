@@ -279,7 +279,7 @@ async function checkPlayback(http: ReturnType<typeof serve>, jobId: string, shor
   expect(await otherAssetRoute.json()).not.toHaveProperty('downloadUrl');
 }
 
-it('runs automatic ordinary and retried canvas jobs through real media queues and both private playlist routes', async () => {
+it('runs automatic poster, ordinary and retried canvas jobs through real media queues and both private playlist routes', async () => {
   await withLocalTestBroker(async (broker) => {
     const root = await mkdtemp(join(tmpdir(), 'mio-derivatives-integration-'));
     const database = await authDatabase();
@@ -363,23 +363,60 @@ it('runs automatic ordinary and retried canvas jobs through real media queues an
         expect(complete.status, await complete.clone().text()).toBe(200);
         expect(await complete.json()).toMatchObject({
           status: 'ready',
-          derivatives: { profiles: [{ status: 'pending' }] },
+          derivatives: {
+            profiles: [
+              { profile: 'ordinary', status: 'pending' },
+              { profile: 'poster', status: 'pending' },
+            ],
+          },
         });
       }
       scheduler = startAssetDerivatives(assetStore, media);
-      const ordinary = await vi.waitFor(
+      const { ordinary, poster } = await vi.waitFor(
         async () => {
           const res = await http!.call(`${assetsPath}/${assetId}`);
           const { derivatives } = (await res.json()) as {
-            derivatives: { profiles: { jobId: string; playbackUrl?: string; status: string }[] };
+            derivatives: {
+              profiles: {
+                profile: string;
+                jobId: string;
+                playbackUrl?: string;
+                status: string;
+                outputs: Job['outputs'];
+              }[];
+            };
           };
           const output = derivatives.profiles[0]!;
-          expect(output.status).toBe('succeeded');
-          expect(output.playbackUrl).toBe(`${mediaPath}/${output.jobId}/hls`);
-          return output.jobId;
+          expect(output).toMatchObject({
+            profile: 'ordinary',
+            status: 'succeeded',
+            playbackUrl: `${mediaPath}/${output.jobId}/hls`,
+          });
+          const poster = derivatives.profiles[1]!;
+          expect(poster).toMatchObject({
+            profile: 'poster',
+            status: 'succeeded',
+            outputs: [{ name: 'poster.jpg', role: 'poster' }],
+          });
+          expect(poster).not.toHaveProperty('playbackUrl');
+          return { ordinary: output.jobId, poster: poster.jobId };
         },
         { timeout: 20000, interval: 25 },
       );
+      const writes = objects.writes.filter((key) => key.startsWith(`mio/media/${poster}/`));
+      expect(writes).toHaveLength(2);
+      expect(writes[1]).toMatch(/\/manifest\.json$/);
+      const manifest = parseMediaManifest(objects.read(writes[1]!).bytes);
+      expect(manifest.files).toMatchObject([
+        {
+          name: 'poster.jpg',
+          role: 'poster',
+          contentType: 'image/jpeg',
+          key: writes[0],
+          sha256: objects.read(writes[0]!).sha256,
+        },
+      ]);
+      expect((await http.call(`${mediaPath}/${poster}/hls`)).status).toBe(404);
       await checkPlayback(http, ordinary);
       const submitted = await http.call(mediaPath, {
         requestId: randomUUID(),
@@ -457,8 +494,15 @@ it('runs automatic ordinary and retried canvas jobs through real media queues an
         status: 'ready',
         downloadUrl: expect.any(String),
       });
-      expect((await pool.query('SELECT asset_id FROM mio_asset_derivative_intents')).rows).toEqual([
-        { asset_id: assetId },
+      expect(
+        (
+          await pool.query(
+            'SELECT asset_id,profile,job_id FROM mio_asset_derivative_intents ORDER BY profile',
+          )
+        ).rows,
+      ).toEqual([
+        { asset_id: assetId, profile: 'ordinary', job_id: ordinary },
+        { asset_id: assetId, profile: 'poster', job_id: poster },
       ]);
     } finally {
       if (http) await http.close();

@@ -331,5 +331,9 @@ it('retains the earlier composite when a later download fails without re-fetchin
   expect(await sharp(saved).raw().toBuffer()).toEqual(Buffer.concat([row, row]));
   expect(downloads).toEqual(['/failing']);
   expect(f.transport).toHaveBeenCalledOnce();
-  expect(f.objects.putImage).toHaveBeenCalledOnce();
+  expect(f.objects.putImage).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(f.objects.putImage!).mock.calls.map(([key]) => key.split('/')[1])).toEqual([
+    'derived',
+    'thumbnails',
+  ]);
 });

@@ -739,6 +739,49 @@ it('sends the one-time image prompt, then the saved manual image prompt, then th
   expect(legacy.prompt).not.toContain('画面风格：');
 });
 
+it.each(['shot', 'episode'])(
+  'appends two independent Ark candidates per %s request',
+  async (scope) => {
+    const { userId, cookie } = f.owner;
+    const p = await project(userId);
+    const s = await storyboard(userId, p.id, [fields(1)]);
+    const shot = s.shots[0]!;
+    const modelRef = await f.imageModel(userId, 'doubao-seedream-5.0-lite');
+    const endpoint =
+      scope === 'shot'
+        ? '/api/v1/drama-shots/' + shot.id + '/image-generations'
+        : '/api/v1/drama-episodes/' + s.episode.id + '/image-generations';
+    const input = {
+      requestId: randomUUID(),
+      baseRevision: scope === 'shot' ? shot.revision : s.set.revision,
+      modelRef,
+      parameters: { n: 2 },
+    };
+    const before = f.imageTransport.mock.calls.length;
+    const response = await f.api(endpoint, input, cookie);
+    expect(response.status, await response.clone().text()).toBe(202);
+    const { id } = await response.json();
+    const runner = new ShotMediaRunner(s.media, () => f.images);
+    await vi.waitFor(
+      async () => {
+        await round.call(runner);
+        expect(await task(id)).toMatchObject({
+          state: 'succeeded',
+          output: [{ shotId: shot.id, candidateIds: [expect.any(String), expect.any(String)] }],
+        });
+      },
+      { timeout: 7000 },
+    );
+    expect((await (await f.api(endpoint, input, cookie)).json()).id).toBe(id);
+    expect(f.imageTransport).toHaveBeenCalledTimes(before + 2);
+    const { rows } = await f.pool.query(
+      'SELECT output_index FROM mio_drama_shot_candidates WHERE task_id=$1 ORDER BY output_index',
+      [id],
+    );
+    expect(rows).toEqual([{ output_index: 0 }, { output_index: 1 }]);
+  },
+);
+
 it('preflights shot and episode scalars once, replays before lookup and settles batch reference limits per shot', async () => {
   const { userId, cookie } = f.owner;
   const p = await project(userId);
@@ -808,7 +851,7 @@ it('preflights shot and episode scalars once, replays before lookup and settles 
   expect(snapshot).not.toHaveBeenCalled();
   const ark = await f.imageModel(userId, 'doubao-seedream-4.5');
   for (const scope of [plain!, null]) {
-    await reject(scope, ark, { n: 2 }, 409);
+    await reject(scope, ark, { n: 5 }, 400);
     await reject(scope, ark, { n: 16 }, 400);
     await reject(scope, ark, { size: '3K' }, 400);
   }

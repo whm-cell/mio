@@ -177,24 +177,32 @@ it('dispatches native OpenAI generate and multipart edit under the configured ve
 });
 
 it('uses the native Ark generation path and sends only the configured API key header', async () => {
-  const relay = await serveRelay([syncReply]);
+  const relay = await serveRelay([syncReply, syncReply]);
   const endpoint = {
     baseUrl: relay.origin + '/api/v3',
     authMode: 'x-api-key',
     allowLoopback: true,
   } as const;
   expect(validateImageRouteConfig(ark, 'custom')).toBe(true);
-  await expect(protocol(ark, 'generate', endpoint).submit(input, key)).resolves.toMatchObject({
+  await expect(
+    protocol(ark, 'generate', endpoint).submit({ ...input, n: 2 }, key),
+  ).resolves.toMatchObject({
     state: 'returned',
-    images: [{ base64: 'YWJj' }],
+    images: [{ base64: 'YWJj' }, { base64: 'YWJj' }],
   });
-  expect(relay.requests).toHaveLength(1);
-  const [request] = relay.requests;
-  expect(request!.url).toBe(endpoint.baseUrl + '/images/generations');
-  expect(request!.method).toBe('POST');
-  expect(request!.headers.get('x-api-key')).toBe(key);
-  expect(request!.headers.has('authorization')).toBe(false);
-  expect(await request!.json()).toMatchObject(input);
+  expect(relay.requests).toHaveLength(2);
+  for (const request of relay.requests) {
+    expect(request.url).toBe(endpoint.baseUrl + '/images/generations');
+    expect(request.method).toBe('POST');
+    expect(request.headers.get('x-api-key')).toBe(key);
+    expect(request.headers.has('authorization')).toBe(false);
+    expect(await request.json()).toEqual({
+      ...input,
+      size: '2K',
+      response_format: 'b64_json',
+      watermark: false,
+    });
+  }
 });
 
 it.each([

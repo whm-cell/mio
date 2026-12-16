@@ -732,6 +732,8 @@ it('lists four image protocols with the existing DSH and aggregate contracts', a
   expect(await bridge.snapshotImage(actor, models[0]!.modelRef)).toMatchObject({
     route: { paramSpec: { allowOutpaintGeometry: true } },
   });
+  expect(catalog.items[1]!.image.parameters).toMatchObject({ maxN: 4, maxReferenceImages: 14 });
+  expect(listed[1]).toMatchObject({ driver: 'volcengine-ark-images', maxN: 4 });
   expect(listed[2]).toMatchObject({ requiresAsync: true, allowExplicitN: false, maxN: 1 });
   expect(listed[3]).toMatchObject({ requiresAsync: true, allowedSizes: ['1K', '2K'] });
   await expect(bridge.snapshotImage(actor, expand.modelRef)).rejects.toMatchObject({

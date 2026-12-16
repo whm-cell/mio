@@ -3752,6 +3752,38 @@ it('repairs subject fields only once and never resends an unknown structured req
   expect(f.modelRequests.length - before).toBe(1);
 });
 
+it.each(['single', 'batch'])(
+  'appends two Ark candidates for a %s subject request',
+  async (scope) => {
+    const p = await project();
+    const target = await subject(p.id);
+    const modelRef = await f.imageModel(f.owner.userId, 'doubao-seedream-5.0-lite');
+    const endpoint =
+      scope === 'single'
+        ? path(target.id) + '/generations'
+        : '/api/v1/drama-projects/' + p.id + '/subject-generations';
+    const input = {
+      requestId: randomUUID(),
+      baseRevision: scope === 'single' ? target.revision : p.revision,
+      modelRef,
+      parameters: { n: 2 },
+    };
+    const before = f.imageTransport.mock.calls.length;
+    const accepted = await json<Task>(await call(endpoint, input), 202);
+    expect(await task(p.id, accepted.id)).toMatchObject({
+      state: 'succeeded',
+      output: [{ subjectId: target.id, candidateIds: [expect.any(String), expect.any(String)] }],
+    });
+    expect(await json(await call(endpoint, input), 202)).toMatchObject({ id: accepted.id });
+    expect(f.imageTransport).toHaveBeenCalledTimes(before + 2);
+    const { items } = await json<{ items: CandidateRow[] }>(
+      await call(path(target.id) + '/candidates'),
+    );
+    expect(items).toHaveLength(2);
+    expect(new Set(items.map((item) => item.assetId)).size).toBe(2);
+  },
+);
+
 it('checks subject and batch image routes before admitting new work, leaving reference failures to individual batch items', async () => {
   const p = await project();
   const good = await subject(p.id);
@@ -3779,17 +3811,16 @@ it('checks subject and batch image routes before admitting new work, leaving ref
   try {
     for (const endpoint of [single, batch]) {
       const base = { baseRevision: endpoint === batch ? p.revision : good.revision, modelRef: ark };
-      for (const parameters of [{ quality: 'high' }, { n: -1 }, { aspect_ratio: '1:1' }]) {
+      for (const parameters of [
+        { quality: 'high' },
+        { n: -1 },
+        { n: 5 },
+        { aspect_ratio: '1:1' },
+      ]) {
         expect(
           await json(await call(endpoint, { ...base, requestId: randomUUID(), parameters }), 400),
         ).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
       }
-      expect(
-        await json(
-          await call(endpoint, { ...base, requestId: randomUUID(), parameters: { n: 2 } }),
-          409,
-        ),
-      ).toMatchObject({ error: { code: 'IMAGE_OPERATION_UNSUPPORTED' } });
     }
     const modelRef = await f.imageModel();
     const route = findFixtureRoute('gpt-image-2', 'image.generate');

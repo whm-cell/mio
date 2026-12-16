@@ -147,7 +147,7 @@ export function registerVendorRoutingCases() {
       expect(imageOutputIndex(jobId, overKey, 'image/png')).toBeNull();
     });
 
-    it('enforces driver path prefixes, traversal bans, {task_id} templates, maxN=15 and maxReferenceImages=1', () => {
+    it('enforces driver path prefixes, traversal bans, {task_id} templates, legacy maxN=15 and reference formats', () => {
       const validSeedream5 = makeRoute(
         'volcengine-ark-images',
         'volcengine',
@@ -304,7 +304,7 @@ export function registerVendorRoutingCases() {
       expect(serialized).not.toContain(ref.etag);
     });
 
-    it('runs volcengine-ark-images sequential n=15, reference data URI, effectiveWatermark=false and URL download', async () => {
+    it('dispatches a frozen Ark n=15 as independent single images with one reference read and at most four concurrent POSTs', async () => {
       const route = makeRoute(
         'volcengine-ark-images',
         'volcengine',
@@ -320,22 +320,33 @@ export function registerVendorRoutingCases() {
         { effectiveWatermark: false, watermarkDefault: true, fixedOutputFormat: 'jpeg' },
       );
       const ref = assetRef('image/png');
-      const outboundBodies: Record<string, unknown>[] = [];
-      const transport = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
-        outboundBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
-        return Response.json({
-          data: Array.from({ length: 15 }, (_, index) =>
-            index % 2 === 0
-              ? { b64_json: Buffer.from(JPEG_BYTES).toString('base64') }
-              : { url: 'https://cdn.example.com/out-' + index + '.jpg' },
-          ),
-        });
+      const read = vi.fn(async () => PNG_BYTES);
+      let active = 0;
+      let peak = 0;
+      let calls = 0;
+      const transport = vi.fn<typeof fetch>().mockImplementation(async () => {
+        const index = calls++;
+        peak = Math.max(peak, ++active);
+        await Promise.resolve();
+        active--;
+        const image =
+          index % 2 === 0
+            ? { b64_json: Buffer.from(JPEG_BYTES).toString('base64') }
+            : { url: 'https://cdn.example.com/out-' + index + '.jpg' };
+        return Response.json({ data: [image] });
       });
       const protocol = createRoutedImageProtocol(
-        route,
+        {
+          ...route,
+          requestDefaults: {
+            ...route.requestDefaults,
+            sequentialImageGeneration: 'auto',
+            stream: true,
+          },
+        },
         'edit',
         transport,
-        async () => PNG_BYTES,
+        read,
         undefined,
         mockDownload(JPEG_BYTES),
       );
@@ -343,7 +354,7 @@ export function registerVendorRoutingCases() {
         {
           model: 'doubao-seedream-5.0-lite',
           operation: 'edit',
-          prompt: '15 storyboard frames',
+          prompt: 'independent portraits',
           n: 15,
           size: '2K',
           image: ref,
@@ -363,15 +374,23 @@ export function registerVendorRoutingCases() {
           height: 16,
         });
       }
-      expect(outboundBodies[0]).toMatchObject({
+      expect(peak).toBe(4);
+      expect(read).toHaveBeenCalledExactlyOnceWith(ref, expect.any(AbortSignal));
+      expect(transport).toHaveBeenCalledTimes(15);
+      const first = transport.mock.calls[0]![1]!;
+      expect(JSON.parse(String(first.body))).toEqual({
         model: 'doubao-seedream-5.0-lite',
+        prompt: 'independent portraits',
         size: '2K',
+        response_format: 'b64_json',
+        image: 'data:image/png;base64,' + Buffer.from(PNG_BYTES).toString('base64'),
         watermark: false,
-        sequential_image_generation: 'auto',
-        sequential_image_generation_options: { max_images: 15 },
       });
-      expect(String(outboundBodies[0]?.image)).toMatch(/^data:image\/png;base64,/);
-      expect(transport).toHaveBeenCalledOnce();
+      for (const [, options] of transport.mock.calls) {
+        expect(options?.method).toBe('POST');
+        expect(options?.body).toBe(first.body);
+        expect(options?.signal).toBe(first.signal);
+      }
     });
 
     it('preserves an unspecified-format Seedream Base64 JPEG for container metadata validation', async () => {

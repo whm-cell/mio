@@ -738,10 +738,6 @@ export function validateImageInputByRoute(input: ImageInput, route: ImageRouteCo
   return validateImageScalarParameters(input, route);
 }
 
-export function usesSequentialGroupSeries(route: Pick<ImageRouteConfig, 'driver'>): boolean {
-  return route.driver === 'volcengine-ark-images';
-}
-
 export function validateImageScalarParameters(
   input: Omit<ImageInput, 'model' | 'prompt'>,
   route: ImageRouteConfig,

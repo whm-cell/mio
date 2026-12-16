@@ -353,6 +353,83 @@ it.each(['system-seed', 'fixture-admin', 'deleted'])(
   },
 );
 
+it.each([
+  ['system-seed', 15, 4],
+  ['fixture-admin', 15, 15],
+  ['system-seed', 3, 3],
+] as const)(
+  'migrates only the old Ark default once for %s maxN=%i',
+  async (owner, previous, expected) => {
+    const seed = 'volcengine_ark_independent_draw_max_n_v1';
+    const ark = findFixtureRoute('doubao-seedream-5.0-lite', 'image.generate');
+    const f = await providerSqlFixture([ark.rawModelId]);
+    const templates = async () =>
+      (
+        await f.pool.query(
+          `SELECT template_key, route_template#>'{paramSpec,maxN}' AS count
+       FROM mio_admin_route_templates WHERE template_key IN ('seedream-5','seedream-5-pro')
+       ORDER BY template_key`,
+        )
+      ).rows;
+    expect(await templates()).toEqual([
+      { template_key: 'seedream-5', count: 4 },
+      { template_key: 'seedream-5-pro', count: 1 },
+    ]);
+    await f.pool.query(
+      `UPDATE mio_admin_route_templates
+     SET updated_by=$1, route_template=jsonb_set(route_template,'{paramSpec,maxN}',to_jsonb($2::int))
+     WHERE template_key='seedream-5'`,
+      [owner, previous],
+    );
+    const openai = findFixtureRoute('gpt-image-2', 'image.generate');
+    await f.store.importRoutes([
+      { ...ark, paramSpec: { ...ark.paramSpec, maxN: 15 } },
+      { ...ark, rawModelId: 'ark-no-metadata-limit', paramSpec: { ...ark.paramSpec, maxN: 15 } },
+      { ...ark, rawModelId: 'ark-custom-limit', paramSpec: { ...ark.paramSpec, maxN: 3 } },
+      { ...openai, paramSpec: { ...openai.paramSpec, maxN: 15 } },
+    ]);
+    await f.pool.query(
+      `UPDATE mio_provider_model_routes SET capability_metadata=jsonb_set(capability_metadata,'{image,maxN}','15')
+      WHERE raw_model_id=$1`,
+      [ark.rawModelId],
+    );
+    const routes = async () =>
+      (
+        await f.pool.query(
+          `SELECT raw_model_id, param_spec->'maxN' AS count, capability_metadata#>'{image,maxN}' AS metadata
+       FROM mio_provider_model_routes WHERE operation='image.generate' ORDER BY raw_model_id`,
+        )
+      ).rows;
+    await f.pool.query('DELETE FROM mio_admin_seed_history WHERE seed_key=$1', [seed]);
+    await f.pool.query(adminSchemaSQL);
+    expect(await templates()).toEqual([
+      { template_key: 'seedream-5', count: expected },
+      { template_key: 'seedream-5-pro', count: 1 },
+    ]);
+    expect(await routes()).toEqual([
+      { raw_model_id: 'ark-custom-limit', count: 3, metadata: null },
+      { raw_model_id: 'ark-no-metadata-limit', count: 4, metadata: null },
+      { raw_model_id: ark.rawModelId, count: 4, metadata: 4 },
+      { raw_model_id: openai.rawModelId, count: 15, metadata: null },
+    ]);
+    expect(
+      (await f.pool.query('SELECT 1 FROM mio_admin_seed_history WHERE seed_key=$1', [seed]))
+        .rowCount,
+    ).toBe(1);
+
+    await f.pool.query(
+      `UPDATE mio_admin_route_templates SET route_template=jsonb_set(route_template,'{paramSpec,maxN}','15')
+       WHERE template_key='seedream-5';
+     UPDATE mio_provider_model_routes SET param_spec=jsonb_set(param_spec,'{maxN}','15')
+       WHERE driver='volcengine-ark-images'`,
+    );
+    const saved = await routes();
+    await f.pool.query(adminSchemaSQL);
+    expect((await templates())[0].count).toBe(15);
+    expect(await routes()).toEqual(saved);
+  },
+);
+
 it('strips legacy Volcengine/OpenAI protocol defaults from system-seed templates once without touching custom templates or published routes', async () => {
   const seedKey = 'route_templates_image_protocol_cleanup_v1';
   const f = await providerSqlFixture(['doubao-seedream-5-5-261028']);

@@ -333,11 +333,11 @@ describe('offline live scenario preparation', () => {
       etag: 'synthetic-etag',
       contentType: 'image/png' as const,
     };
-    const transport = vi.fn<typeof fetch>().mockResolvedValue(
-      Response.json({
-        data: [{ b64_json: bytes.toString('base64') }, { b64_json: bytes.toString('base64') }],
-      }),
-    );
+    const transport = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () =>
+        Response.json({ data: [{ b64_json: bytes.toString('base64') }] }),
+      );
     const route = findFixtureImageRouteConfig('doubao-seedream-5.0-lite');
     const parameters = liveImageParameters('seedream-50-lite-sync');
     const result = await createRoutedImageProtocol(
@@ -350,18 +350,23 @@ describe('offline live scenario preparation', () => {
       >[0],
       'synthetic-key',
     );
-    expect(result.state).toBe('returned');
-    expect(String(transport.mock.calls[0]?.[0])).toBe(
-      'https://api.onelinkai.cloud/volc/api/v3/images/generations',
-    );
-    const body = JSON.parse(String(transport.mock.calls[0]?.[1]?.body)) as Record<string, unknown>;
-    expect(body).toMatchObject({
-      prompt: parameters.prompt,
-      size: '2K',
-      output_format: 'png',
-      sequential_image_generation: 'auto',
-      sequential_image_generation_options: { max_images: 2 },
+    expect(result).toMatchObject({
+      state: 'returned',
+      images: [{ base64: bytes.toString('base64') }, { base64: bytes.toString('base64') }],
     });
+    expect(transport).toHaveBeenCalledTimes(2);
+    for (const [url, options] of transport.mock.calls) {
+      expect(url).toBe('https://api.onelinkai.cloud/volc/api/v3/images/generations');
+      expect(options?.method).toBe('POST');
+      expect(JSON.parse(String(options?.body))).toEqual({
+        model: 'doubao-seedream-5.0-lite',
+        prompt: parameters.prompt,
+        size: '2K',
+        output_format: 'png',
+        response_format: 'b64_json',
+        watermark: false,
+      });
+    }
     const refTransport = vi
       .fn<typeof fetch>()
       .mockResolvedValue(Response.json({ data: [{ b64_json: bytes.toString('base64') }] }));
@@ -386,7 +391,6 @@ describe('offline live scenario preparation', () => {
     >;
     expect(refBody.size).toBe('2K');
     expect(refBody.image).toBe(`data:image/png;base64,${bytes.toString('base64')}`);
-    expect(transport).toHaveBeenCalledOnce();
     expect(refTransport).toHaveBeenCalledOnce();
   });
 

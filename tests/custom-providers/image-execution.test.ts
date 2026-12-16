@@ -427,7 +427,45 @@ it('materializes an OpenAI URL result with the default 1K request in a single ge
   expect(f.oneLinkWire).not.toHaveBeenCalled();
 });
 
-it('sends a native Volcengine JSON request once and never replays an unknown POST', async () => {
+it.each([
+  [[429, 429], 'rejected', 'IMAGE_LIMITED'],
+  [[429, 503], 'unknown', 'IMAGE_SUBMISSION_UNKNOWN'],
+] as const)(
+  'settles Ark responses %j as %s without replay',
+  async (statuses, status, errorCode) => {
+    const f = await fixture();
+    let index = 0;
+    const wire = await imageSupplier(() => ({ status: statuses[index++]!, json: {} }));
+    await f.policy(true, true);
+    const { model } = await f.addModel(
+      'volcengine-ark-images',
+      wire.baseUrl + '/api/v3',
+      'fixture-ark',
+    );
+    const service = await f.start();
+    const requestId = randomUUID();
+    const parameters = { prompt: 'two draws', n: 2 };
+    const job = await service.createImage(f.actor, requestId, model.modelRef, parameters);
+    await vi.waitFor(async () => {
+      expect(await service.getImage(f.actor, job.jobId)).toMatchObject({
+        status,
+        errorCode,
+        outputs: [],
+        recoverable: false,
+      });
+    });
+    expect(await service.createImage(f.actor, requestId, model.modelRef, parameters)).toMatchObject(
+      {
+        jobId: job.jobId,
+        status,
+      },
+    );
+    expect(wire.requests).toHaveLength(2);
+    expect(f.oneLinkWire).not.toHaveBeenCalled();
+  },
+);
+
+it('sends two independent native Volcengine requests and never replays an unknown POST', async () => {
   const f = await fixture();
   const wire = await imageSupplier(({ body }) =>
     JSON.parse(body.toString()).prompt === 'unknown'
@@ -444,6 +482,7 @@ it('sends a native Volcengine JSON request once and never replays an unknown POS
   const service = await f.start();
   const accepted = await service.createImage(f.actor, randomUUID(), model.modelRef, {
     prompt: 'success',
+    n: 2,
     size: '2K',
     aspect_ratio: '1:1',
   });
@@ -467,7 +506,10 @@ it('sends a native Volcengine JSON request once and never replays an unknown POS
   expect(wire.requests.map((r) => [r.method, r.path, r.headers.authorization])).toEqual([
     ['POST', '/api/v3/images/generations', 'Token fixture-ark'],
     ['POST', '/api/v3/images/generations', 'Token fixture-ark'],
+    ['POST', '/api/v3/images/generations', 'Token fixture-ark'],
   ]);
+  expect(wire.requests[1]!.body).toEqual(wire.requests[0]!.body);
+  expect(JSON.parse(wire.requests[2]!.body.toString()).prompt).toBe('unknown');
   expect(JSON.parse(wire.requests[0]!.body.toString())).toMatchObject({
     model: 'shared-image-id',
     prompt: 'success',

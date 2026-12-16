@@ -146,7 +146,7 @@ export const customImageTemplates: readonly CustomImageTemplate[] = [
     submitPath: '/images/generations',
     paramSpec: {
       ...standardParameters,
-      maxN: 15,
+      maxN: 4,
       allowedSizes: Object.keys(arkResolutions),
       resolutionSizeMap: arkResolutions,
       maxReferenceImages: 14,

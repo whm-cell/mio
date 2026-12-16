@@ -19,7 +19,6 @@ import {
   imageReferencesWithinBudget,
   resolveImageWireSize,
   validImageGeometry,
-  usesSequentialGroupSeries,
   validateImageInputByRoute,
   validateImageScalarParameters,
   validateImageRouteConfig,
@@ -483,7 +482,6 @@ export function preflightBusinessImageRoute(
   snapshot: ImageAdmissionSnapshot,
   parameters: Omit<ImageRequestParameters, 'prompt'>,
   referenceCount: number,
-  options?: { readonly allowGroupSeries?: boolean },
 ): void {
   const normalized = withRouteDefaults(parameters, snapshot.route);
   const { route, operation } = capability(
@@ -499,12 +497,6 @@ export function preflightBusinessImageRoute(
     !validateImageScalarParameters({ ...normalized, operation }, route)
   )
     inputError();
-  if (
-    options?.allowGroupSeries === false &&
-    usesSequentialGroupSeries(route) &&
-    (parameters.n ?? 1) > 1
-  )
-    throw new GenerationError(HTTP_STATUS.CONFLICT, 'IMAGE_OPERATION_UNSUPPORTED');
 }
 
 function compileImageInput(

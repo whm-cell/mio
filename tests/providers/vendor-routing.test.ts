@@ -35,10 +35,43 @@ import {
   findFixtureImageRouteConfig,
   findFixtureRoute,
   importRoutesViaCli,
+  makeKlingExpandRoute,
   ONELINK_FIXTURE_ROUTES,
 } from './fixtures/onelink-routes-fixture.ts';
 
 afterEach(() => vi.unstubAllGlobals());
+
+it('imports only matching canonical input formats for text, reference, edit and expansion routes', async () => {
+  const { service, pool } = await providerSqlFixture([]);
+  const text = findFixtureRoute('doubao-seedream-4.0', 'image.generate');
+  const references = findFixtureRoute('doubao-seedream-4.5', 'image.generate');
+  const edit = findFixtureRoute('gpt-image-2', 'image.generate');
+  const expand = makeKlingExpandRoute('expand-only');
+  const withTypes = (route: ModelRouteInput, types: unknown) => ({
+    ...route,
+    paramSpec: { ...route.paramSpec, allowedInputImageTypes: types },
+  });
+  for (const route of [
+    withTypes(text, undefined),
+    withTypes(text, ['image/png']),
+    withTypes(edit, []),
+    withTypes(expand, []),
+    withTypes(references, []),
+    withTypes(references, ['image/gif']),
+    withTypes(edit, ['image/png', 'image/png']),
+    withTypes(edit, ['image/jpg']),
+    withTypes(edit, ['image/webp', 'audio/wav']),
+  ])
+    await expect(service.importRoutes([route])).rejects.toMatchObject({ code: 'ROUTE_INVALID' });
+  await expect(
+    service.importRoutes([text, references, withTypes(edit, ['image/webp']), expand]),
+  ).resolves.toMatchObject({ inserted: 4 });
+  const { rows } = await pool.query(
+    "SELECT param_spec->'allowedInputImageTypes' AS types FROM mio_provider_model_routes WHERE raw_model_id=$1",
+    [edit.rawModelId],
+  );
+  expect(rows).toEqual([{ types: ['image/webp'] }]);
+});
 
 it('loads large declared chat capabilities while isolating one corrupt route from the catalog', async () => {
   const [valid, damaged] = ['wide-chat', 'damaged-chat'] as const;
@@ -438,6 +471,7 @@ describe('OneLink database vendor routing acceptance scenarios (PRD §3.1)', () 
               allowedSizes: ['2K'],
               allowCustomDimensions: false,
               maxReferenceImages: 0,
+              allowedInputImageTypes: [],
               allowGenerateReferences: false,
               allowMaskPng: false,
               allowOutpaintGeometry: false,
@@ -874,6 +908,7 @@ describe('OneLink database vendor routing acceptance scenarios (PRD §3.1)', () 
                 ...gptFixture.paramSpec!,
                 supportedOperations: ['generate'],
                 maxReferenceImages: 0,
+                allowedInputImageTypes: [],
                 allowMaskPng: false,
               },
             },

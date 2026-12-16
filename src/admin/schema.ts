@@ -1,3 +1,8 @@
+import {
+  IMAGE_INPUT_TYPES,
+  SAMPLE_INPUT_TYPES,
+  legacyVideoInputs,
+} from '../assets/media-formats.ts';
 import type { Pool } from 'pg';
 import {
   KLING_EXPAND_QUERY_PATH,
@@ -1067,6 +1072,8 @@ const videoAndVoiceRouteTemplatesSeedJson = JSON.stringify([
   },
 ]).replaceAll("'", "''");
 
+const legacyInputs = legacyVideoInputs({ maxImages: 1, maxVideos: 1, maxAudios: 1 });
+
 /** Explicit migration only. Startup runs checkAdminSchema when MIO_ADMIN_ENABLED=true. */
 export const adminSchemaSQL = `
 CREATE TABLE IF NOT EXISTS mio_admin_accounts (
@@ -1415,6 +1422,31 @@ BEGIN
     WHERE template_key='kling-omni' AND operation='image.generate' AND updated_by='system-seed'
       AND route_template#>>'{requestDefaults,referenceFormat}'='image_list'
       AND route_template#>>'{paramSpec,maxReferenceImages}'='1';
+  END IF;
+  INSERT INTO mio_admin_seed_history (seed_key) VALUES ('route_template_input_formats_v1')
+    ON CONFLICT DO NOTHING;
+  IF FOUND THEN
+    UPDATE mio_admin_route_templates
+    SET route_template=jsonb_set(route_template,'{capabilityMetadata,allowedInputImageTypes}','${JSON.stringify(IMAGE_INPUT_TYPES)}'),updated_at=now()
+    WHERE operation='chat' AND route_template#>'{capabilityMetadata,inputModalities}' ? 'image'
+      AND route_template#>'{capabilityMetadata,allowedInputImageTypes}' IS NULL;
+    UPDATE mio_admin_route_templates
+    SET route_template=jsonb_set(route_template,'{paramSpec,allowedInputImageTypes}',
+      CASE WHEN (route_template#>>'{paramSpec,allowGenerateReferences}')::boolean
+        OR route_template#>'{paramSpec,supportedOperations}' ?| ARRAY['edit','outpaint']
+        THEN '${JSON.stringify(IMAGE_INPUT_TYPES)}'::jsonb ELSE '[]'::jsonb END),updated_at=now()
+    WHERE operation='image.generate' AND route_template#>'{paramSpec,allowedInputImageTypes}' IS NULL;
+    UPDATE mio_admin_route_templates
+    SET route_template=jsonb_set(route_template,'{paramSpec,parameters,allowedInputMedia}', jsonb_build_object(
+      'image', CASE WHEN (route_template#>>'{paramSpec,parameters,maxImages}')::int > 0 THEN '${JSON.stringify(legacyInputs.image)}'::jsonb ELSE '[]'::jsonb END,
+      'video', CASE WHEN (route_template#>>'{paramSpec,parameters,maxVideos}')::int > 0 THEN '${JSON.stringify(legacyInputs.video)}'::jsonb ELSE '[]'::jsonb END,
+      'audio', CASE WHEN (route_template#>>'{paramSpec,parameters,maxAudios}')::int > 0 THEN '${JSON.stringify(legacyInputs.audio)}'::jsonb ELSE '[]'::jsonb END
+    )),updated_at=now()
+    WHERE operation='video.generate' AND route_template#>'{paramSpec,parameters}' IS NOT NULL
+      AND route_template#>'{paramSpec,parameters,allowedInputMedia}' IS NULL;
+    UPDATE mio_admin_route_templates
+    SET route_template=jsonb_set(route_template,'{paramSpec,allowedSampleTypes}','${JSON.stringify(SAMPLE_INPUT_TYPES)}'),updated_at=now()
+    WHERE operation='audio.clone' AND route_template#>'{paramSpec,allowedSampleTypes}' IS NULL;
   END IF;
   IF NOT EXISTS (SELECT 1 FROM mio_admin_seed_history WHERE seed_key = 'catalog_backfill_v1') THEN
     IF to_regclass('mio_provider_catalog_models') IS NOT NULL THEN

@@ -907,6 +907,14 @@ export class AdminStore {
     });
   }
 
+  async modelRoutes() {
+    return (
+      await this.pool.query<PlatformRouteRecord & { updated_at: Date }>(
+        'SELECT * FROM mio_provider_model_routes WHERE provider_type=\'onelink\' ORDER BY raw_model_id COLLATE "C",operation',
+      )
+    ).rows;
+  }
+
   async readUnifiedModelSources(): Promise<UnifiedModelRawSources> {
     const [catalog, benchmark, userStats, routes, platformDefaults, sceneBindings] =
       await Promise.all([
@@ -995,9 +1003,7 @@ export class AdminStore {
            ORDER BY m.last_seen_at DESC NULLS LAST LIMIT 1
          ) sample ON true WHERE cat.provider_type='onelink'`,
         ),
-        this.pool.query<PlatformRouteRecord & { updated_at: Date }>(
-          "SELECT * FROM mio_provider_model_routes WHERE provider_type='onelink'",
-        ),
+        this.modelRoutes(),
         platformDefaultsView(this.pool),
         this.pool.query<{
           scene_key: string;
@@ -1017,7 +1023,7 @@ export class AdminStore {
       catalogRows: catalog.rows,
       benchmarkRows: benchmark.rows,
       userStatsRows: userStats.rows,
-      routeRows: routes.rows,
+      routeRows: routes,
       platformDefaults,
       sceneBindingRows: sceneBindings.rows,
     };

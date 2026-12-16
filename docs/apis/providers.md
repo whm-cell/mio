@@ -263,13 +263,15 @@ OpenAI Images 模板默认 `1K`，声明 `generate`、`edit` 和同步 `outpaint
 
 未显式选模且尚未绑定的聊天先检查账号。供应商未配置返回 404 `PROVIDER_NOT_CONFIGURED`，已禁用返回 409 `PROVIDER_DISABLED`，凭据被拒返回 409 `PROVIDER_AUTH_REJECTED`。账号可用后使用同一默认解析，两类默认均未设置返回 409 `MODEL_DEFAULT_NOT_SET`，所选默认失效返回 409 `MODEL_DEFAULT_INVALID`。目录仍返回各用途的具体原因。
 
-chat `adaptation.metadata.inputModalities` 是部署声明的输入类型，缺省为纯文本；只有明确包含 `text` 和 `image` 才允许对话图片。可选图片预算及缺省值见[供应商规范](../providers.md)。现有 chat `verification.status` 不区分文本和视觉，文本成功不能作为视觉调用证据。
+chat `adaptation.metadata.inputModalities` 是部署声明的输入类型，缺省为纯文本；只有明确包含 `text` 和 `image` 才允许对话图片。平台视觉模型通过 `adaptation.metadata.allowedInputImageTypes` 下发允许的原图 MIME，纯文本模型省略该字段。可选图片预算及缺省值见[供应商规范](../providers.md)。现有 chat `verification.status` 不区分文本和视觉，文本成功不能作为视觉调用证据。
 
 分类为 `chat` 的条目返回 `reasoning`。平台未开放推理时值为 `{supported: false}`，已开放时为 `{supported: true, efforts?}`，`efforts` 由管理员路由声明从 `low`、`medium`、`high` 中选择。省略 `efforts` 表示可展示上游产生的实时思考，客户端没有可选档位。有效路由可能在 `adaptation.metadata` 同时提供显式能力和 `streamIdleTimeoutMs`。[供应商规范](../providers.md#受控适配声明与实际验证)
 
-图片候选以 `image: {adaptation,parameters,enabled,runnable,unavailableReason}` 返回，生效驱动由 `image.adaptation.profile` 标识。原有顶层 `adaptation`、`protocol` 和 `runnable` 描述对话能力。已适配且就绪的图片路由在同一次只读查询内派生 `image.parameters`，其字段为 `allowedAspectRatios: string[]`、`allowedSizes: string[] | null`、`defaultSize: string | null`、`maxN: number` 和 `maxReferenceImages: number`。缺少就绪生图路由时，`image.parameters` 为 null。配置为 `allowExplicitN=false` 的路由，工作台目录的 `maxN` 为 1。`defaultSize` 取生效路由中的 `requestDefaults.defaultSize`，未配置时为 null。路由的像素矩阵用于服务端把档位和画幅组合转换为供应商尺寸。
+图片候选以 `image: {adaptation,parameters,enabled,runnable,unavailableReason}` 返回，生效驱动由 `image.adaptation.profile` 标识。原有顶层 `adaptation`、`protocol` 和 `runnable` 描述对话能力。已适配且就绪的图片路由在同一次只读查询内派生 `image.parameters`，其字段为 `allowedAspectRatios: string[]`、`allowedSizes: string[] | null`、`defaultSize: string | null`、`maxN: number` 和 `maxReferenceImages: number`。平台模型还返回 `image.parameters.allowedInputImageTypes`，仅文生图时为空数组。缺少就绪生图路由时，`image.parameters` 为 null。配置为 `allowExplicitN=false` 的路由，工作台目录的 `maxN` 为 1。`defaultSize` 取生效路由中的 `requestDefaults.defaultSize`，未配置时为 null。路由的像素矩阵用于服务端把档位和画幅组合转换为供应商尺寸。
 
 `image.adaptation.metadata.image.modes` 来自生效路由的 `supportedOperations`。普通生图和普通图片默认要求 `generate`。可灵纯扩图路由的 `modes` 为 `["outpaint"]`，通过 `image.outpaint` 场景使用。已上架的纯扩图路由可展示在普通目录，`image.runnable` 为 false，账号和用途可用时的原因是 `MODEL_USAGE_UNSUPPORTED`。其他可选字段为 `mask:{format:"png"}`、`references:{maxImages}`、`geometry:{unit:"pixels",edges:["left","top","right","bottom"]}` 和 `async:{operations,maxQueries,maxAgeSeconds}`。异步路由须声明对应操作的查询规格与合法查询模板。对话生图工具独立派生其模型清单。字段反映本地声明和准入状态。[图片提交与实测](compute.md#post-apiv1computeimages)
+
+视频模型在有完整参数的 `video.modes[].parameters.allowedInputMedia` 下发 `{image,video,audio}` 三组规范 MIME。没有对应输入名额时该组为空数组。详见[视频能力](compute.md#post-apiv1computevideos)。
 
 语音的标准配音、复刻与目录模型由[音频 API](audio.md)按操作读取。普通模型目录中的 `category=voice` 可用于分类浏览。语音默认要求本人当前凭据实际发现、`audio.tts` 路由启用且声明有效，并且本人未禁用该用途。
 

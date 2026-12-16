@@ -190,6 +190,22 @@ export class ProviderStore {
     const row = await this.current(owner);
     return row ? providerView(row) : null;
   }
+  async enabledInputTypes() {
+    const { rows } = await this.pool.query<{ mime: string }>(`
+      SELECT DISTINCT mime FROM mio_provider_model_routes r
+      CROSS JOIN LATERAL jsonb_array_elements_text(CASE operation
+        WHEN 'chat' THEN capability_metadata->'allowedInputImageTypes'
+        WHEN 'image.generate' THEN param_spec->'allowedInputImageTypes'
+        WHEN 'audio.clone' THEN param_spec->'allowedSampleTypes'
+        WHEN 'video.generate' THEN
+          (param_spec#>'{parameters,allowedInputMedia,image}') ||
+          (param_spec#>'{parameters,allowedInputMedia,video}') ||
+          (param_spec#>'{parameters,allowedInputMedia,audio}')
+      END) AS inputs(mime)
+      WHERE r.provider_type='onelink' AND r.enabled`);
+    return rows.map((row) => row.mime);
+  }
+
   /** One MVCC statement; a platform catalog also exists for owners without a provider. */
   async catalogState(owner: string, includeCatalogDetails = true): Promise<ProviderCatalogState> {
     return (

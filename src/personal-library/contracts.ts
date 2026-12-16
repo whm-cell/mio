@@ -1,3 +1,4 @@
+import type { MediaFormat } from '../assets/media-formats.ts';
 import { HttpError } from '@mio/foundation/errors';
 import type { MediaType, ResolveContext } from '../asset-library/contracts.ts';
 
@@ -8,7 +9,7 @@ export const PERSONAL_UPLOAD_LIMIT = 20;
 export const PERSONAL_UPLOAD_MAX_BYTES = 20 * 1024 * 1024;
 export interface PersonalUploadFile {
   readonly filename: string;
-  readonly contentType: 'image/jpeg' | 'image/png' | 'video/mp4' | 'audio/mpeg';
+  readonly contentType: MediaFormat['canonicalMime'];
   readonly size: number;
 }
 export interface PersonalUploadInput {

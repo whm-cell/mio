@@ -352,6 +352,9 @@ export function imageModelListItem(
     allowCustomDimensions: paramSpec.allowCustomDimensions,
     allowedAspectRatios: [...paramSpec.allowedAspectRatios],
     maxReferenceImages: paramSpec.maxReferenceImages,
+    ...(paramSpec.allowedInputImageTypes && {
+      allowedInputImageTypes: [...paramSpec.allowedInputImageTypes],
+    }),
     allowGenerateReferences: paramSpec.allowGenerateReferences,
     allowMaskPng: paramSpec.allowMaskPng,
     allowedQualities: [...paramSpec.allowedQualities],

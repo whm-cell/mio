@@ -1,3 +1,4 @@
+import { IMAGE_INPUT_TYPES } from '../../assets/media-formats.ts';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { createId, isUuidV4 } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
@@ -164,6 +165,10 @@ function adaptOneLinkScene(
   | { route: ImageRouteConfig; options: ImageRequestParameters; operation: ImageOperation }
   | undefined {
   const { driver, paramSpec: spec } = route;
+  // A text-only base route has no reference declaration. These scene-specific
+  // protocols introduce their own source image, independently of text generation.
+  const allowedInputImageTypes =
+    spec.allowedInputImageTypes!.length === 0 ? IMAGE_INPUT_TYPES : spec.allowedInputImageTypes!;
   if (sceneKey === 'image.outpaint' && driver === 'kling-images') {
     return {
       operation: 'outpaint',
@@ -176,6 +181,7 @@ function adaptOneLinkScene(
         requestDefaults: { referenceFormat: 'image' },
         paramSpec: {
           ...spec,
+          allowedInputImageTypes,
           requiresAsync: true,
           supportedOperations: ['outpaint'],
           maxReferenceImages: 1,
@@ -203,7 +209,11 @@ function adaptOneLinkScene(
   if (upscale && isKlingExpandRoute(route, 'onelink')) return undefined;
 
   const operation = sceneKey === 'image.outpaint' ? 'outpaint' : openai ? 'edit' : 'generate';
-  const paramSpec = { ...spec, maxReferenceImages: Math.max(1, spec.maxReferenceImages) };
+  const paramSpec = {
+    ...spec,
+    allowedInputImageTypes,
+    maxReferenceImages: Math.max(1, spec.maxReferenceImages),
+  };
   const requestDefaults = { ...route.requestDefaults };
   if (openai) {
     if (!spec.supportedOperations.includes(operation))
@@ -499,13 +509,12 @@ function compileImageInput(
 async function inputAsset(
   head: AssetObjectStore['head'],
   id: string,
-  asset: ImageInputAsset | undefined,
+  asset: ImageInputAsset,
   gcUnavailable: (key: string) => Promise<boolean>,
   mask: boolean,
   signal?: AbortSignal,
 ): Promise<ImageAssetRef> {
   if (
-    !asset ||
     !asset.raw_key.startsWith(
       asset.asset_kind === 'derived' ? 'mio/derived/' : 'mio/raw/' + id + '/',
     ) ||
@@ -761,12 +770,23 @@ export function createGenerationAdmission(
       const maskId = parameters.maskAssetId;
       const assetIds = [...new Set(maskId === undefined ? ids : [...ids, maskId])];
       const assets = await store.imageInputs(actor.userId, assetIds);
+      if (assets.size !== assetIds.length)
+        throw new GenerationError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+      // A scene may retain only candidates that can take every reference. Masks have a separate PNG contract.
+      const compatible =
+        snapshot.providerKind === 'custom'
+          ? routeCandidates
+          : routeCandidates.filter(({ resolved }) => {
+              const allowed: readonly string[] = resolved.route.paramSpec.allowedInputImageTypes!;
+              return ids.every((id) => allowed.includes(assets.get(id)!.content_type));
+            });
+      if (!compatible.length) inputError();
       const gcUnavailable = (key: string) => store.assetKeyUnavailable(actor.userId, key);
       const refs = new Map(
         (
           await Promise.all(
             assetIds.map((id) =>
-              inputAsset(head, id, assets.get(id), gcUnavailable, id === maskId, tool?.signal),
+              inputAsset(head, id, assets.get(id)!, gcUnavailable, id === maskId, tool?.signal),
             ),
           )
         ).map((ref) => [ref.assetId, ref]),
@@ -775,7 +795,7 @@ export function createGenerationAdmission(
       const mask = maskId === undefined ? undefined : refs.get(maskId)!;
       const admittedAt = epochMs();
       const candidates: FrozenImageCandidate[] = [];
-      for (const { candidate, resolved, options } of routeCandidates) {
+      for (const { candidate, resolved, options } of compatible) {
         const { modelId, modelKey, vendor, profile, adaptationVersion, capabilityMetadata } =
           candidate;
         const { route } = resolved;

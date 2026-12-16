@@ -387,7 +387,7 @@ export class GenerationStore {
     const { rows } = await this.pool.query<ImageInputAsset>(
       `SELECT id,raw_key,content_type,size_bytes,asset_kind FROM mio_assets
        WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND state='ready'
-       AND content_type IN ('image/png','image/jpeg','image/webp')`,
+       AND raw_key IS NOT NULL`,
       [owner, assetIds],
     );
     return new Map(rows.map((asset) => [asset.id, asset]));

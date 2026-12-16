@@ -280,12 +280,14 @@ it('signs direct video playback separately on complete, replay and read until GC
 });
 
 it('keeps audio playback separate and images download-only', async () => {
-  const audio = await create(Buffer.from('audio'), 'audio/mpeg');
-  const sound = await call(`/api/v1/assets/${audio.assetId}/complete`, {});
-  expect(await sound.json()).toMatchObject({
-    status: 'ready',
-    playbackUrl: `${cloud.origin}/${audio.key}?audio`,
-  });
+  for (const type of ['audio/mpeg', 'audio/aac', 'audio/ogg', 'audio/x-wav']) {
+    const audio = await create(Buffer.from('audio'), type);
+    const sound = await call(`/api/v1/assets/${audio.assetId}/complete`, {});
+    expect(await sound.json()).toMatchObject({
+      status: 'ready',
+      playbackUrl: `${cloud.origin}/${audio.key}?audio`,
+    });
+  }
   const image = await create(Buffer.from('image'), 'image/png');
   const picture = await call(`/api/v1/assets/${image.assetId}/complete`, {});
   expect(picture.status).toBe(200);

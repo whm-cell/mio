@@ -424,6 +424,9 @@ export function createVideoGenerationService(
             actor.userId,
             command.inputSnapshot,
             AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+            snapshot.providerKind === 'custom'
+              ? null
+              : snapshot.route.paramSpec.parameters!.allowedInputMedia!,
             probed === undefined
               ? undefined
               : { [probed.assetId]: { key: probed.key, etag: probed.etag } },

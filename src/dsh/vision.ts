@@ -5,6 +5,7 @@ import { prepareImageFile } from '@deepseek-ai/dsh-attachment-local';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { VisionSource } from '../assets/contracts.ts';
+import { IMAGE_INPUT_TYPES } from '../assets/media-formats.ts';
 import { ConversationError } from '../conversations/contracts.ts';
 import type {
   ConversationImagePreview,
@@ -19,7 +20,7 @@ const LIMITS = {
   maxMessageImageBytes: 40 * 1024 * 1024,
   maxImagePixels: 16_777_216,
   maxImageDimension: 8192,
-  mediaTypes: ['image/png', 'image/jpeg', 'image/webp'] as const,
+  mediaTypes: IMAGE_INPUT_TYPES,
 };
 const NORMALIZATION = { maxPixels: 16_777_216, maxDimension: 8192, maxBytes: 10 * 1024 * 1024 };
 const ID = /^mio-v1:([a-f0-9-]{36}):([a-f0-9]{64}):([a-f0-9]{64}):([a-f0-9]{64})$/;
@@ -29,6 +30,7 @@ type SourceReader = (
   assetId: string,
   expected: { etagDigest: string; sourceDigest: string } | undefined,
   signal: AbortSignal,
+  allowedInputImageTypes?: readonly string[],
 ) => Promise<VisionSource>;
 
 /** Bound full raster decodes across conversations without holding a permit while waiting on a turn. */
@@ -180,8 +182,13 @@ async function previewPrepared(
 export function createConversationVision(readSource: SourceReader): ConversationVision {
   const gate = new ImagePreparationGate();
   const requests = new ImagePreparationGate();
-  const prepare = async (ownerId: string, assetId: string, signal: AbortSignal) => {
-    const source = await readSource(ownerId, assetId, undefined, signal);
+  const prepare = async (
+    ownerId: string,
+    assetId: string,
+    signal: AbortSignal,
+    allowedInputImageTypes?: readonly string[],
+  ) => {
+    const source = await readSource(ownerId, assetId, undefined, signal, allowedInputImageTypes);
     const prepared = await normalized(source, signal);
     const ref: ConversationImageReference = {
       attachmentId: `mio-v1:${assetId}:${source.etagDigest}:${source.sourceDigest}:${sha256Bytes(prepared.data)}`,
@@ -202,7 +209,12 @@ export function createConversationVision(readSource: SourceReader): Conversation
       return gate.run(
         signal,
         async () => {
-          const { prepared, ref } = await prepare(ownerId, assetId, signal);
+          const { prepared, ref } = await prepare(
+            ownerId,
+            assetId,
+            signal,
+            budget.allowedInputImageTypes,
+          );
           const preview = await previewPrepared(prepared, ref, requestTarget(ref, budget), signal);
           return { reference: ref, previewBytes: preview.bytes };
         },

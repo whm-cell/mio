@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { registerAssetHistory } from '../../src/asset-library/history.ts';
 import { defaultAssetName, assetNameDay } from '../../src/asset-library/naming.ts';
 import {
@@ -97,6 +97,32 @@ it('H09-H10: completion ordering, microsecond ties and legacy null pagination ar
   ).toEqual([null, null]);
 });
 
+it('projects metadata from the same three history queries and hides it when an original is unavailable', async () => {
+  const f = await libraryFixture();
+  const ready = await f.history({ assetId: await f.asset(f.ownerId, 'image/tiff') });
+  const claimed = await f.history();
+  await f.pool.query(
+    `INSERT INTO mio_asset_gc_objects(object_key,owner_id,state)
+     SELECT raw_key,owner_id,'deleting' FROM mio_assets WHERE id=$1`,
+    [claimed.input.assetId],
+  );
+  const query = vi.spyOn(f.pool, 'query');
+  const response = await f.call('/api/v1/asset-history');
+  expect(response.status).toBe(200);
+  expect((await response.json()).items).toMatchObject([
+    {
+      historyId: claimed.historyId,
+      available: false,
+      contentType: null,
+      size: null,
+      preview: null,
+    },
+    { historyId: ready.historyId, available: true, contentType: 'image/tiff', size: 42 },
+  ]);
+  expect(query).toHaveBeenCalledTimes(3);
+  query.mockRestore();
+});
+
 it('H07/H11: upload and source removal do not create extra histories or hide snapshots', async () => {
   const f = await libraryFixture();
   await f.asset();
@@ -186,6 +212,8 @@ it.each([
       expect.objectContaining({
         historyId: history.historyId,
         assetId,
+        contentType,
+        size: 42,
         available: true,
         displayName: `一只可爱_20261128_1.${extension}`,
         preview: expect.objectContaining({

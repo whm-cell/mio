@@ -1,3 +1,4 @@
+import { IMAGE_INPUT_TYPES } from '../../src/assets/media-formats.ts';
 import { spawnSync } from 'node:child_process';
 import sharp from 'sharp';
 import { createImageDecoder } from '../../src/generations/image/decode.ts';
@@ -46,6 +47,7 @@ const GPT_ROUTE: ImageRouteConfig = {
     allowedSizes: ['auto', '1024x1024', '1536x1024', '1024x1536'],
     allowCustomDimensions: true,
     maxReferenceImages: 16,
+    allowedInputImageTypes: IMAGE_INPUT_TYPES,
     allowGenerateReferences: false,
     allowMaskPng: true,
     allowOutpaintGeometry: true,
@@ -79,6 +81,7 @@ const SEEDREAM_ROUTE: ImageRouteConfig = {
     allowedSizes: ['1024x1024'],
     allowCustomDimensions: false,
     maxReferenceImages: 0,
+    allowedInputImageTypes: [],
     allowGenerateReferences: false,
     allowMaskPng: false,
     allowOutpaintGeometry: false,
@@ -118,6 +121,7 @@ const VIDU_ROUTE: ImageRouteConfig = {
     allowedSizes: ['1080p', '2K', '4K'],
     allowCustomDimensions: false,
     maxReferenceImages: 7,
+    allowedInputImageTypes: IMAGE_INPUT_TYPES,
     allowGenerateReferences: true,
     allowMaskPng: false,
     allowOutpaintGeometry: false,
@@ -151,6 +155,7 @@ const KLING_MINIMAL_ROUTE: ImageRouteConfig = {
     allowedSizes: null,
     allowCustomDimensions: false,
     maxReferenceImages: 0,
+    allowedInputImageTypes: [],
     allowGenerateReferences: false,
     allowMaskPng: false,
     allowOutpaintGeometry: false,

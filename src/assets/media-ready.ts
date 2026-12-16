@@ -4,6 +4,7 @@ import { transaction } from '../generations/transaction.ts';
 import { validObjectETag } from './contracts.ts';
 import type { AssetObjectStore } from './contracts.ts';
 import { accountWriteWindowMs, rememberAssetObjects } from './gc.ts';
+import { mediaFormat } from './media-formats.ts';
 import { createThumbnail, THUMBNAIL_MAX_SOURCE_BYTES } from './thumbnail.ts';
 
 type MediaPool = Parameters<typeof transaction>[0];
@@ -79,11 +80,7 @@ export async function uploadThumbnail(
 ): Promise<ImageThumbnail | undefined> {
   const mime = contentType.toLowerCase();
   const size = source instanceof Uint8Array ? source.byteLength : source.size;
-  if (
-    !['image/jpeg', 'image/png', 'image/webp'].includes(mime) ||
-    size > THUMBNAIL_MAX_SOURCE_BYTES
-  )
-    return;
+  if (mediaFormat(mime)?.previewMode !== 'thumbnail' || size > THUMBNAIL_MAX_SOURCE_BYTES) return;
   try {
     const bytes =
       source instanceof Uint8Array

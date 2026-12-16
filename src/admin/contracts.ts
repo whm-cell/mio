@@ -401,3 +401,12 @@ export interface AdminOneLinkSsoRegisterView extends AdminOneLinkSsoView {
   readonly errorCode: string | null;
   readonly traceId: string | null;
 }
+
+export function isValidRawModelId(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    Buffer.byteLength(value, 'utf8') <= 256 &&
+    !/[\u0000-\u001f\u007f]/.test(value)
+  );
+}

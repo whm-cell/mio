@@ -1,4 +1,5 @@
 import { sha256Utf8 } from '@mio/foundation/hash';
+import type { InputMediaFormats } from '../../assets/media-formats.ts';
 import { isValidModelRef } from '../../providers/model-ref.ts';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
@@ -112,7 +113,7 @@ export interface VideoCreateRequest {
 export interface VideoCapabilityMode {
   mode: VideoMode;
   supported: boolean;
-  parameters?: Record<string, unknown>;
+  parameters?: Record<string, unknown> & { allowedInputMedia?: InputMediaFormats };
 }
 
 export interface VideoCapabilitiesView {

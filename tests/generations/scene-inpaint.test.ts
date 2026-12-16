@@ -50,6 +50,7 @@ const generateOnly = {
     ...gpt.paramSpec,
     supportedOperations: ['generate'],
     maxReferenceImages: 0,
+    allowedInputImageTypes: [],
     allowMaskPng: false,
   },
 };
@@ -406,6 +407,52 @@ it('drops only incompatible declarations and preserves the requested edit parame
   }
 });
 
+it('filters scene candidates by reference format while keeping the PNG mask independent', async () => {
+  const f = await generationFixture();
+  try {
+    await configureScene(f, [
+      {
+        ...gpt,
+        rawModelId: primary,
+        paramSpec: { ...gpt.paramSpec, allowedInputImageTypes: ['image/webp'] },
+      },
+      {
+        ...gpt,
+        rawModelId: backup,
+        paramSpec: { ...gpt.paramSpec, allowedInputImageTypes: ['image/jpeg'] },
+      },
+    ]);
+    const mask = await addMaskedSource(f);
+    const jpeg = await f.addImageSource(await sharp(f.bytes).jpeg().toBuffer(), 'image/jpeg');
+    const admit = createGenerationAdmission(f.store, f.objects.head, () => f.provider);
+    const select = (imageAssetId: string) =>
+      admit(
+        f.actor,
+        randomUUID(),
+        target,
+        { prompt: 'change masked area', imageAssetId, maskAssetId: mask.assetId },
+        undefined,
+        history(),
+      );
+    await expect(select(mask.assetId)).rejects.toMatchObject({
+      status: 400,
+      code: 'IMAGE_INPUT_INVALID',
+    });
+    expect(f.objects.head).not.toHaveBeenCalled();
+    const job = await select(jpeg.assetId);
+    expect((await storedJob(f, job.jobId)).command).toMatchObject({
+      sceneRouting: { candidates: [{ modelId: backup }] },
+      input: {
+        model: backup,
+        image: { assetId: jpeg.assetId, contentType: 'image/jpeg' },
+        mask: { assetId: mask.assetId, contentType: 'image/png' },
+      },
+    });
+  } finally {
+    await f.close();
+  }
+});
+
 it('stores a long prompt once across six candidates and restores each fallback’s own options', async () => {
   const f = await generationFixture();
   try {
@@ -619,6 +666,7 @@ it('enables native async per upscale candidate and skips a declaration without i
       paramSpec: {
         ...klingFixture.paramSpec,
         maxReferenceImages: 0,
+        allowedInputImageTypes: [],
         allowGenerateReferences: false,
       },
       requestDefaults: {},
@@ -637,6 +685,7 @@ it('enables native async per upscale candidate and skips a declaration without i
         requiresAsync: false,
         allowedSizes: ['1080p'],
         maxReferenceImages: 0,
+        allowedInputImageTypes: [],
         allowGenerateReferences: false,
       },
     };

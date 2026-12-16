@@ -1,3 +1,4 @@
+import { MEDIA_TYPES, isFormatList } from '../../assets/media-formats.ts';
 import {
   SEEDANCE_ARK_V2_MODEL_IDS,
   SEEDANCE_ARK_V25_MODEL_ID,
@@ -72,6 +73,7 @@ const PARAMETER_FIELDS = new Set([
   'maxImages',
   'maxVideos',
   'maxAudios',
+  'allowedInputMedia',
   'maxInputs',
   'maxSubjects',
   'maxSubjectImages',
@@ -107,12 +109,7 @@ function durations(value: unknown): value is number[] {
 }
 
 function parameterSpec(value: unknown): VideoParameterSpec | undefined {
-  if (
-    !object(value) ||
-    Object.keys(value).length !== PARAMETER_FIELDS.size ||
-    Object.keys(value).some((key) => !PARAMETER_FIELDS.has(key))
-  )
-    return;
+  if (!object(value) || Object.keys(value).some((key) => !PARAMETER_FIELDS.has(key))) return;
   if (
     !strings(value.ratios) ||
     !strings(value.resolutions) ||
@@ -149,6 +146,17 @@ function parameterSpec(value: unknown): VideoParameterSpec | undefined {
     Number(value.maxAudios) > Number(value.maxInputs) ||
     (value.requiresResolution && value.resolutions.length === 0) ||
     (value.offPeak && !value.generateAudio)
+  )
+    return;
+  // Pre-migration frozen commands omit this field. Live declarations require it below.
+  const formats = value.allowedInputMedia;
+  if (
+    Object.hasOwn(value, 'allowedInputMedia') &&
+    (!object(formats) ||
+      Object.keys(formats).length !== 3 ||
+      !isFormatList(formats.image, MEDIA_TYPES.image, value.maxImages !== 0) ||
+      !isFormatList(formats.video, MEDIA_TYPES.video, value.maxVideos !== 0) ||
+      !isFormatList(formats.audio, MEDIA_TYPES.audio, value.maxAudios !== 0))
   )
     return;
   return structuredClone(value) as unknown as VideoParameterSpec;
@@ -255,6 +263,7 @@ export function validateLiveVideoRoute(route: VideoRouteConfig, model?: string):
   const { supportedModes, parameters } = route.paramSpec;
   if (!supportedModes.every((mode) => supported.includes(mode))) return false;
   if (!parameters) return true;
+  if (!parameters.allowedInputMedia) return false;
   if (route.driver === 'vidu-videos' && model === VIDU_Q2_MODEL)
     return (
       parameters.resolutions.length === 0 &&
@@ -292,7 +301,12 @@ export function videoBusinessCapabilities(route: VideoRouteConfig, model: string
     supportedModes.includes(mode) &&
     parameters !== undefined &&
     parameters.maxInputs > 0;
-  const referenceAudio = fullSeedance && parameters.maxAudios > 0 && parameters.generateAudio;
+  const audioTypes = parameters?.allowedInputMedia?.audio;
+  const referenceAudio =
+    fullSeedance &&
+    parameters.maxAudios > 0 &&
+    parameters.generateAudio &&
+    audioTypes !== undefined;
   return {
     certifiedImages: fullSeedance && parameters.maxImages > 0,
     certifiedVideos: fullSeedance && parameters.maxVideos > 0,
@@ -305,7 +319,7 @@ export function videoBusinessCapabilities(route: VideoRouteConfig, model: string
             requiresVisual: parameters.referenceAudioRequiresVisual,
             minDurationMs: 2000,
             maxDurationMs: 15_000,
-            contentTypes: ['audio/mpeg', 'audio/wav'] as readonly string[],
+            contentTypes: audioTypes,
             ...(seedanceV2 ? { maxTotalDurationMs: 15_000 } : {}),
           },
         }
@@ -341,7 +355,8 @@ export function videoCapabilityModes(
   parameters: Pick<
     ReturnType<typeof videoBusinessCapabilities>,
     'certifiedImages' | 'certifiedVideos' | 'referenceAudioLimits'
-  >;
+  > &
+    Pick<VideoParameterSpec, 'allowedInputMedia'>;
 }[];
 export function videoCapabilityModes(
   route: VideoRouteConfig,

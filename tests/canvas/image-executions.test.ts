@@ -35,6 +35,7 @@ it('upscales only the explicit source while freezing the linked text and output 
         ...base.paramSpec,
         allowedSizes: null,
         maxReferenceImages: 0,
+        allowedInputImageTypes: [],
         allowGenerateReferences: false,
       },
     };

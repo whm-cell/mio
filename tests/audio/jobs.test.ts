@@ -64,7 +64,10 @@ afterAll(async () => {
   await database?.close();
   await assetDatabase?.close();
 });
-async function fixture(modelId = 'audio-job-' + randomUUID()) {
+async function fixture(
+  modelId = 'audio-job-' + randomUUID(),
+  allowedSampleTypes = ['audio/mpeg', 'audio/wav', 'audio/mp4'],
+) {
   const otherModelId = 'audio-other-' + randomUUID(),
     config = { databaseURL: database.url, masterKey: randomBytes(32), masterKeyId: 'audio-test' };
   const store = await createProviderStore(config),
@@ -109,7 +112,7 @@ async function fixture(modelId = 'audio-job-' + randomUUID()) {
       operation: 'audio.clone',
       driver: 'minimax-clone',
       submitPath: '/minimax/v1/t2a_pro/voice_clone',
-      paramSpec: capabilities,
+      paramSpec: { ...capabilities, allowedSampleTypes },
     },
   ]);
   const models = await providers.listAudioModels(actor, 'tts');
@@ -955,6 +958,25 @@ it('keeps committed output on lost checkpoint acknowledgement and rejects a stal
     before,
   );
   expect(f.submit).toHaveBeenCalledOnce();
+});
+it('uses the advertised clone formats for conversation samples and direct jobs before storage I/O', async () => {
+  const f = await fixture(undefined, ['audio/mp4']);
+  const [clone] = await f.jobs.listModels(f.actor, 'clone');
+  expect(clone?.parameters.allowedSampleTypes).toEqual(['audio/mp4']);
+  for (const tts of await f.jobs.listModels(f.actor, 'tts'))
+    expect(tts.parameters).not.toHaveProperty('allowedSampleTypes');
+  const sampleAssetId = await f.sample();
+  const sample = { assetId: sampleAssetId, authorized: true, name: '声音', auditionText: '试听' };
+  const invalid = { status: 400, code: 'AUDIO_SAMPLE_FORMAT_INVALID' };
+  await expect(
+    f.jobs.freezeContext(f.actor, { modelRef: f.modelRef, sample }),
+  ).rejects.toMatchObject(invalid);
+  const body = f.cloneBody(sampleAssetId);
+  await expect(f.jobs.cloneFromTool(f.actor, body)).rejects.toMatchObject(invalid);
+  expect(await f.baseStore.request(f.actor.userId, body.requestId)).toBeFalsy();
+  expect(f.head).not.toHaveBeenCalled();
+  expect(f.inspect).not.toHaveBeenCalled();
+  expect(f.submit).not.toHaveBeenCalled();
 });
 it("rejects another owner's sample in the separate asset database before supplier submission", async () => {
   const f = await fixture(),

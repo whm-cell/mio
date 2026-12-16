@@ -1,3 +1,4 @@
+import type { InputMediaFormats } from '../assets/media-formats.ts';
 import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { ModelValidationIssue } from '@mio/foundation/logging';
@@ -212,6 +213,7 @@ export interface VideoCapabilityMetadata {
   readonly cancellation: { readonly supported: false };
 }
 export interface ImageParameterView {
+  readonly allowedInputImageTypes?: readonly string[];
   readonly allowedAspectRatios: string[];
   readonly allowedSizes: string[] | null;
   readonly defaultSize: string | null;
@@ -224,6 +226,7 @@ export interface AdaptationCapabilityMetadata {
   cacheRetention?: ChatCacheRetention;
   reasoning?: ChatReasoningCapability;
   streamIdleTimeoutMs?: number;
+  allowedInputImageTypes?: string[];
   inputModalities?: ('text' | 'image')[];
   maxRequestImages?: number;
   maxRequestImageBytes?: number;
@@ -396,6 +399,7 @@ export interface ChatRuntimeSnapshot extends ChatSelection, VerificationSnapshot
   readonly reasoning?: ChatReasoningCapability;
   readonly streamIdleTimeoutMs?: number;
   readonly inputModalities?: readonly ('text' | 'image')[];
+  readonly allowedInputImageTypes?: readonly string[];
   readonly imageBudget?: ChatImageBudget;
   readonly apiKey: string;
 }
@@ -473,6 +477,7 @@ export interface VideoRouteConfig {
 
 /** Exact model declaration. Missing constraints keep legacy V1 routes unavailable. */
 export interface VideoParameterSpec {
+  readonly allowedInputMedia?: InputMediaFormats;
   readonly ratios: readonly string[];
   readonly resolutions: readonly string[];
   readonly durations: readonly number[];

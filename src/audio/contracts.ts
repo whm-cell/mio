@@ -28,6 +28,7 @@ export interface AudioCapabilities {
   defaultFormat: AudioFormat;
   textMaxCodePoints: number;
   textMaxBytes: number;
+  allowedSampleTypes?: readonly string[];
   sampleMaxBytes: number;
   sampleMinSeconds: number;
   sampleMaxSeconds: number;

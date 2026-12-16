@@ -1,3 +1,5 @@
+import { IMAGE_INPUT_TYPES, isFormatList } from '../../assets/media-formats.ts';
+
 export const IMAGE_OPERATIONS = ['generate', 'edit', 'outpaint'] as const;
 export const IMAGE_MAX_PROMPT_CHARACTERS = 32_000;
 export const IMAGE_MAX_QUERIES = 200;
@@ -23,7 +25,7 @@ export interface ImageAssetRef {
   key: string;
   sizeBytes: number;
   etag: string;
-  contentType: 'image/png' | 'image/jpeg' | 'image/webp';
+  contentType: (typeof IMAGE_INPUT_TYPES)[number];
 }
 
 export interface ImageRequestParameters {
@@ -142,6 +144,8 @@ export interface ImageRouteParamSpec {
   readonly resolutionSizeMap?: ImageResolutionSizeMap | null;
   readonly allowCustomDimensions: boolean;
   readonly maxReferenceImages: number;
+  /** Required on platform declarations. Custom templates have their own fixed protocol. */
+  readonly allowedInputImageTypes?: readonly ImageAssetRef['contentType'][];
   readonly allowGenerateReferences: boolean;
   readonly allowMaskPng: boolean;
   readonly allowOutpaintGeometry: boolean;
@@ -213,6 +217,7 @@ const paramSpecFields = new Set([
   'resolutionSizeMap',
   'allowCustomDimensions',
   'maxReferenceImages',
+  'allowedInputImageTypes',
   'allowGenerateReferences',
   'allowMaskPng',
   'allowOutpaintGeometry',
@@ -389,6 +394,7 @@ function validParamSpec(
   driver: ImageDriver,
   editPath: unknown,
   queryPathTemplate: unknown,
+  providerKind: ImageProviderKind,
 ): value is ImageRouteParamSpec {
   if (!isRecord(value) || !hasOnlyFields(value, paramSpecFields)) return false;
   if (
@@ -420,8 +426,14 @@ function validParamSpec(
 
   const ops = value.supportedOperations as readonly ImageOperation[];
   const maxRef = Number(value.maxReferenceImages);
-  if (value.allowGenerateReferences && maxRef < 1) return false;
-  if ((ops.includes('edit') || ops.includes('outpaint')) && maxRef < 1) return false;
+  const usesReferences =
+    value.allowGenerateReferences || ops.includes('edit') || ops.includes('outpaint');
+  if (usesReferences && maxRef < 1) return false;
+  if (
+    (providerKind === 'onelink' || value.allowedInputImageTypes !== undefined) &&
+    !isFormatList(value.allowedInputImageTypes, IMAGE_INPUT_TYPES, usesReferences)
+  )
+    return false;
   if (ops.includes('outpaint') && !value.allowOutpaintGeometry) return false;
   if (
     driver === 'openai-images' &&
@@ -568,7 +580,13 @@ export function validateImageRouteConfig(
   )
     return false;
   if (
-    !validParamSpec(value.paramSpec, value.driver, value.editPath, value.queryPathTemplate) ||
+    !validParamSpec(
+      value.paramSpec,
+      value.driver,
+      value.editPath,
+      value.queryPathTemplate,
+      providerKind,
+    ) ||
     value.paramSpec.requiresAsync !== value.requiresAsync ||
     !validRequestDefaults(value.requestDefaults) ||
     !validDriverRequestDefaults(value.driver, value.paramSpec, value.requestDefaults) ||
@@ -612,7 +630,7 @@ export function isValidImageAssetObjectKey(
   contentType: string,
 ): boolean {
   if (!uuidPattern.test(assetId)) return false;
-  if (!['image/png', 'image/jpeg', 'image/webp'].includes(contentType)) return false;
+  if (!IMAGE_INPUT_TYPES.some((mime) => mime === contentType)) return false;
   const rawPrefix = `mio/raw/${assetId}/`;
   if (key.startsWith(rawPrefix)) {
     return uuidPattern.test(key.slice(rawPrefix.length));

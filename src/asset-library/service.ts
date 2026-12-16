@@ -23,8 +23,9 @@ export function createAssetLibraryService(
   hlsEnabled: boolean,
   expireRecycleBatches = false,
   onVideoReady?: () => void,
+  readInputTypes?: () => Promise<readonly string[]>,
 ) {
-  const uploads = createPersonalUploads(store.uploads, objects, onVideoReady);
+  const uploads = createPersonalUploads(store.uploads, objects, onVideoReady, readInputTypes);
   const expiry = expireRecycleBatches ? startRecycleExpiry(store.recycle) : undefined;
   function preview(
     asset: ResolvableAsset,
@@ -78,6 +79,8 @@ export function createAssetLibraryService(
         outputIndex: row.output_index,
         assetId: row.asset_id,
         mediaType: row.media_type,
+        contentType: asset?.content_type ?? null,
+        size: asset ? Number(asset.size_bytes) : null,
         displayName: row.display_name,
         displayPrompt: row.display_prompt,
         transcript: row.transcript,

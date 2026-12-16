@@ -22,9 +22,13 @@ async function upload(
   f: Awaited<ReturnType<typeof uploadsFixture>>,
   bytes: Buffer,
   size = bytes.length,
+  contentType = 'image/jpeg',
 ) {
-  const contentType = 'image/jpeg';
-  const response = await f.genericCall('/uploads', { filename: 'original.jpg', contentType, size });
+  const response = await f.genericCall('/uploads', {
+    filename: 'original.' + contentType.slice(6),
+    contentType,
+    size,
+  });
   expect(response.status).toBe(201);
   const receipt = await response.json();
   f.stage(receipt, bytes, contentType, { size });
@@ -38,6 +42,39 @@ async function upload(
   await f.history({ assetId: receipt.assetId });
   return receipt.assetId as string;
 }
+
+it('publishes WebP for TIFF and still GIF while skipping animated GIF and unsupported decoders', async () => {
+  const f = await uploadsFixture();
+  const still = sharp({ create: { width: 8, height: 6, channels: 3, background: '#48a' } });
+  for (const format of ['tiff', 'gif'] as const) {
+    const bytes = await still.clone().toFormat(format).toBuffer();
+    const id = await upload(f, bytes, bytes.length, 'image/' + format);
+    const key = `mio/thumbnails/${id}.webp`;
+    expect(await sharp(f.stored.get(key)!.bytes).metadata()).toMatchObject({
+      width: 8,
+      height: 6,
+      format: 'webp',
+    });
+    const { assets } = await (await f.call('/api/v1/assets/resolve', { assetIds: [id] })).json();
+    expect(assets[0].thumbnailUrl).toContain(key);
+  }
+  const animated = await sharp(Buffer.concat([Buffer.alloc(12), Buffer.alloc(12, 255)]), {
+    raw: { width: 2, height: 4, channels: 3, pageHeight: 2 },
+  })
+    .gif()
+    .toBuffer();
+  expect((await sharp(animated).metadata()).pages).toBe(2);
+  const skipped = [await upload(f, animated, animated.length, 'image/gif')];
+  expect(f.objects.readImage).toHaveBeenCalledTimes(3);
+  for (const mime of ['image/heic', 'image/heif', 'image/bmp'])
+    skipped.push(await upload(f, Buffer.from('unused'), 6, mime));
+  expect(f.objects.readImage).toHaveBeenCalledTimes(3);
+  expect(f.objects.putImage).toHaveBeenCalledTimes(2);
+  const { assets } = await (await f.call('/api/v1/assets/resolve', { assetIds: skipped })).json();
+  expect(assets).toMatchObject(
+    skipped.map((assetId) => ({ assetId, available: true, thumbnailUrl: null })),
+  );
+});
 
 it('publishes one oriented 480px WebP per direct upload and signs only the live owner thumbnail', async () => {
   const f = await uploadsFixture();

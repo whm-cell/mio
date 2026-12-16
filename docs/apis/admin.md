@@ -323,6 +323,86 @@
 
 副作用：单次受控向配置的万联注册地址发送 `POST {"clientName":"<clientName>"}`（10 秒超时、32 KiB 响应上限、拒绝重定向、零重试），按结果更新配置表、刷新内存策略快照并写入 `onelink.sso.register` 或脱敏的 `onelink.sso.register_failed`（仅含 `code` 与 `traceId`）审计日志。
 
+## POST /api/v1/admin/models/fetch-input-formats
+
+身份：当前登录管理员。
+
+输入：`{targets:[{rawModelId,operation}]}`。请求不带查询参数，正文最多 65536 字节，1 到 100 个目标，同一 ID 与操作不能重复。厂商和驱动取自已有平台路由，不接收 URL、凭据或请求头覆盖。每批并发上限 4，每个目标共用 10 秒超时（含跳转和读取正文），单页最多 2 MiB，不重试。
+
+按厂商和驱动选择固定官方页面，可灵按提交接口区分普通和全能模型。火山方舟视频共用创建任务文档，基础格式适用于全部同协议模型，扩展格式按文档标明的版本门槛匹配。火山方舟和可灵读取 Markdown 正文，OpenAI 读取视觉指南和图片编辑参考。最多跟随 3 次重定向，逐跳检查 HTTPS 来源，不接受带用户名或密码的地址。各厂商独立允许以下来源。
+
+- 火山引擎允许 `https://docs.volcengine.com`、`https://www.volcengine.com`。
+- 可灵允许 `https://kling.ai`、`https://klingai.com`。
+- OpenAI 允许 `https://developers.openai.com`、`https://platform.openai.com`。
+
+成功：200 返回 `{items}`，按输入顺序逐项携带 `rawModelId`、`operation` 和以下状态。
+
+- `ok` 携带 `suggestedFormats:{image,video,audio}`、`source`（厂商）、`sourceVersion`（`sha256-` 加页面摘要）、`sourceUrl`、`ignoredUpstreamFormats`、`warnings`。三组数组仅含[路由支持的规范 MIME](../providers.md#受控适配声明与实际验证)。仅从输入说明中识别图片、视频、音频 MIME 和已知媒体格式名称。识别到的格式超出该模态执行能力时才列入忽略清单，并给出 `UPSTREAM_FORMATS_FILTERED`。
+- `unsupported_vendor` 表示未匹配到路由、无媒体输入或缺少已核实的文档映射。当前支持火山引擎、可灵和 OpenAI 的已映射接口。MiniMax 声音复刻暂未核实稳定机器可读来源，返回该状态。
+- `upstream_unreachable` 表示网络、限流、超时、重定向越界或非成功响应。可在可访问环境确认后以离线补丁导入。
+- `parse_failed` 表示正文超限、无法解析或任一必需模态未提取到可用格式。失败条目携带 `reason`，如 `INPUT_FORMATS_MISSING: video, audio`，不会把缺失的必需模态当作空列表成功返回。
+
+错误：400 `ADMIN_INPUT_INVALID` 表示目标或请求结构非法。
+
+副作用：只访问固定官方页面，不自动发布或修改路由。
+
+## GET /api/v1/admin/models/input-formats/export
+
+身份：当前登录管理员。
+
+输入：无查询参数。
+
+成功：200 返回启用及停用的可配置媒体输入声明。
+
+```json
+{
+  "schemaVersion": 1,
+  "items": [
+    {
+      "rawModelId": "openai/gpt-4o",
+      "operation": "chat",
+      "vendor": "openai",
+      "driver": "openai-chat",
+      "inputFormats": { "image": ["image/png", "image/jpeg"], "video": [], "audio": [] },
+      "source": "admin-console",
+      "sourceVersion": "2026-12-16"
+    }
+  ]
+}
+```
+
+每项仅导出四个匹配键 `rawModelId`、`operation`、`vendor`、`driver` 和 `inputFormats`，以及可选的 `source`、`sourceVersion`。不导出凭据、路由路径、上架或启停状态、默认模型与数据库 UUID。支持 `openai/gpt-4o` 等带命名空间的原始模型 ID。可用的来源和版本各自原样导出，来源可以是 `admin-console` 或 `volcengine-ark-docs`，版本可使用日期、发布标签或摘要。URL、内部成员发现来源和指向本地目录的来源不进入补丁。
+
+错误：携带查询参数时返回 400 `QUERY_INVALID`。
+
+副作用：无。
+
+## POST /api/v1/admin/models/input-formats/preview
+
+身份：当前登录管理员。
+
+输入：上面的 v1 补丁，无查询参数。预览和发布请求各限 1 MiB、1 到 500 条，拒绝重复 `(rawModelId,operation)` 和未知字段。按四个键精确匹配，`rawModelId` 沿用文档查询的原始 ID 规则（允许 `/`），`vendor` 和 `driver` 沿用路由安全标识规则。
+
+可选来源和版本去除首尾空白后须非空，分别最多 500 和 200 个字符，禁止控制字符、换行、URL 及内部发现标识 `onelink-v1-models`、`legacy-complete-discovery`。来源以 `/` 开头或结尾时按路径处理。
+
+成功：200 返回 `{items:[{rawModelId,operation,status,declarationVersion,currentFormats,nextFormats}]}`，顺序与请求相同。状态为 `ready_to_update`、`unchanged`、`skipped_not_found`、`skipped_driver_mismatch` 或 `invalid_formats`。版本为当前声明版本，未匹配到 ID 和操作时为 null。`currentFormats` 为已有声明的格式，无则为 null。`nextFormats` 为补丁输入的格式，结构损坏时为 null。
+
+错误：400 `ADMIN_INPUT_INVALID` 表示版本、标识或外层结构非法。
+
+副作用：无。
+
+## POST /api/v1/admin/models/input-formats/publish
+
+身份：当前登录管理员。
+
+输入：沿用预览的匹配键、格式与来源规则，保留原始模型 ID 中的 `/`。逐项增加来自预览的正整数 `expectedDeclarationVersion`。不带查询参数。
+
+成功：200 返回 `{total,inserted,updated,unchanged,revisions}`，不创建新路由。
+
+错误：条目缺失、厂商或驱动不匹配、版本冲突整批返回 409 `ROUTE_REVISION_CONFLICT`，非法格式返回 400 `ROUTE_INVALID`。版本和补丁结构非法返回 400 `ADMIN_INPUT_INVALID`。
+
+副作用：仅合并格式和显式提交的来源字段，省略的来源、版本及其余声明保持原值。单事务内复核版本并将有变化的声明写入 `mio_provider_model_route_revisions`，无变化不产生新版本。
+
 ## POST /api/v1/admin/models/import
 
 身份：当前登录管理员。

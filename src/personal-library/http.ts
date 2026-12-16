@@ -10,7 +10,6 @@ import { startHttpResponse, writeApiError } from '../http-response.ts';
 import {
   PERSONAL_SELECTION_LIMIT,
   PERSONAL_UPLOAD_LIMIT,
-  PERSONAL_UPLOAD_MAX_BYTES,
   PersonalLibraryError,
 } from './contracts.ts';
 import type {
@@ -30,7 +29,7 @@ import type { PersonalLibraryStore } from './store.ts';
 const BASE = '/api/v1/personal-library';
 class QueryError extends Error {}
 type Action =
-  | { readonly kind: 'nodes' | 'search'; readonly method: 'GET' }
+  | { readonly kind: 'nodes' | 'search' | 'uploadPolicy'; readonly method: 'GET' }
   | { readonly kind: 'folder'; readonly method: 'GET'; readonly id: string }
   | { readonly kind: 'createFolder'; readonly method: 'POST' }
   | { readonly kind: 'renameFolder' | 'renameItem'; readonly method: 'PATCH'; readonly id: string }
@@ -45,6 +44,7 @@ function routes(path: string): readonly Action[] | undefined {
   if (path === `${BASE}/nodes`) return [{ kind: 'nodes', method: 'GET' }];
   if (path === `${BASE}/search`) return [{ kind: 'search', method: 'GET' }];
   if (path === `${BASE}/folders`) return [{ kind: 'createFolder', method: 'POST' }];
+  if (path === `${BASE}/upload-policy`) return [{ kind: 'uploadPolicy', method: 'GET' }];
   if (path === `${BASE}/uploads`) return [{ kind: 'uploads', method: 'POST' }];
   const upload = path.match(/^\/api\/v1\/personal-library\/uploads\/([^/]+)(\/complete)?$/);
   if (upload?.[1] && isUuidV4(upload[1]))
@@ -228,33 +228,28 @@ function parseSave(value: Record<string, unknown>): SaveInput {
   return { requestId, targetFolderId: target(value.targetFolderId), sources };
 }
 
-function parseUploadFile(input: unknown): PersonalUploadFile {
+type UploadPolicy = Awaited<ReturnType<PersonalUploads['policy']>>;
+function parseUploadFile(input: unknown, policy: UploadPolicy): PersonalUploadFile {
   const value = object(input);
   keys(value, ['filename', 'contentType', 'size']);
   const filename = name(value.filename);
   if (Buffer.byteLength(filename) > 255) bodyInvalid();
-  const extension = filename.slice(filename.lastIndexOf('.') + 1).toLowerCase();
-  const types: Readonly<Record<string, PersonalUploadFile['contentType']>> = {
-    jpg: 'image/jpeg',
-    jpeg: 'image/jpeg',
-    png: 'image/png',
-    mp4: 'video/mp4',
-    mp3: 'audio/mpeg',
-  };
-  const contentType = types[extension];
+  const dot = filename.lastIndexOf('.');
+  const extension = filename.slice(dot).toLowerCase();
+  const rule = policy.items.find((item) => item.contentType === value.contentType);
   if (
-    filename.lastIndexOf('.') < 1 ||
-    contentType === undefined ||
-    value.contentType !== contentType ||
+    dot < 1 ||
+    !rule ||
+    !rule.extensions.some((ext) => ext === extension) ||
     typeof value.size !== 'number' ||
     !Number.isSafeInteger(value.size) ||
     value.size < 1 ||
-    value.size > PERSONAL_UPLOAD_MAX_BYTES
+    value.size > policy.maxBytes
   )
     bodyInvalid();
-  return { filename, contentType, size: value.size };
+  return { filename, contentType: rule.contentType, size: value.size };
 }
-function parseUploads(value: Record<string, unknown>): PersonalUploadInput {
+function parseUploads(value: Record<string, unknown>, policy: UploadPolicy): PersonalUploadInput {
   keys(value, ['targetFolderId', 'files']);
   if (
     !Array.isArray(value.files) ||
@@ -262,7 +257,10 @@ function parseUploads(value: Record<string, unknown>): PersonalUploadInput {
     value.files.length > PERSONAL_UPLOAD_LIMIT
   )
     bodyInvalid();
-  return { targetFolderId: target(value.targetFolderId), files: value.files.map(parseUploadFile) };
+  return {
+    targetFolderId: target(value.targetFolderId),
+    files: value.files.map((file) => parseUploadFile(file, policy)),
+  };
 }
 
 export function createPersonalLibraryHandler(
@@ -325,7 +323,10 @@ export function createPersonalLibraryHandler(
           parseQuery(url.searchParams, actor.userId, action.kind === 'search'),
         );
       else if (action.kind === 'folder') result = await personal.folder(actor.userId, action.id);
-      else if (action.kind === 'cancelUpload') {
+      else if (action.kind === 'uploadPolicy') {
+        if (!uploads) return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
+        result = await uploads.policy();
+      } else if (action.kind === 'cancelUpload') {
         if (!uploads) return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
         if (
           (request.headers['content-length'] !== undefined &&
@@ -340,7 +341,7 @@ export function createPersonalLibraryHandler(
         switch (action.kind) {
           case 'uploads':
             if (!uploads) return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
-            result = await uploads.create(actor.userId, parseUploads(body));
+            result = await uploads.create(actor.userId, parseUploads(body, await uploads.policy()));
             break;
           case 'completeUpload':
             keys(body, []);

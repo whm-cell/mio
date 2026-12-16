@@ -94,7 +94,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 输入：仅接受 `mediaType`（可选 `image`、`video`、`audio`）、`source`（唯一允许值 `workbench`）、`cursor`、`limit`（1..100，默认 20）。省略来源列出全站历史，`source=workbench` 仅列出工作台历史。未知参数、重复参数和无效值均返回 `400 QUERY_INVALID`。不透明游标绑定当前用户、媒体类型和来源，客户端原样回传。跨账号、切换筛选或使用缺少来源的旧游标均返回 `400 QUERY_INVALID`。
 
-成功：200 `{items,nextCursor}`。条目为 `{historyId,taskId,outputIndex,assetId,mediaType,displayName,displayPrompt,transcript,completedAt,sourceSnapshot,sourceDeleted,available,preview}`；同任务的多输出共享 `taskId`，`outputIndex` 保留原始序号（含 0）。`preview` 不可用时为 null，否则为下述预览结构。仅列出 `state=active`，按真实单输出 `completedAt DESC NULLS LAST, historySeq DESC` 排序，游标保留 PG 微秒精度。只有旧库迁移可有 `completedAt=null`，统一排在已知时间之后，不用创建或恢复时间替代；`nextCursor=null` 表示无下一页。来源已删除仍保留历史及只读来源快照，以 `sourceDeleted=true` 表示不可跳转，不内连接活跃项目过滤历史。
+成功：200 `{items,nextCursor}`。条目为 `{historyId,taskId,outputIndex,assetId,mediaType,contentType,size,displayName,displayPrompt,transcript,completedAt,sourceSnapshot,sourceDeleted,available,preview}`；同任务的多输出共享 `taskId`，`outputIndex` 保留原始序号（含 0）。`contentType` 和 `size` 为原件 MIME 和字节数。原件不可用时二者和 `preview` 均为 null。仅列出 `state=active`，按真实单输出 `completedAt DESC NULLS LAST, historySeq DESC` 排序，游标保留 PG 微秒精度。只有旧库迁移可有 `completedAt=null`，统一排在已知时间之后，不用创建或恢复时间替代；`nextCursor=null` 表示无下一页。来源已删除仍保留历史及只读来源快照，以 `sourceDeleted=true` 表示不可跳转，不内连接活跃项目过滤历史。
 
 图片历史的 `sourceSnapshot.parameters` 显示当次生效值。重新编辑时，以 [OneLink 模型目录](providers.md#get-apiv1providersonelinkmodels) 的 `items[].image.parameters` 筛选可以传给新请求的字段和值，并按[图片提交契约](compute.md#post-apiv1computeimages)使用新的 `requestId`。
 
@@ -104,7 +104,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 预览结构为 `{originalUrl,downloadUrl,thumbnailUrl,posterUrl,previewVideoUrl,hlsUrl,width,height,durationSeconds,transcript,expiresIn:600}`。`expiresIn` 表示内联媒体签名的最短剩余秒数。内联地址每 600 秒对齐一次，签名窗为 1200 秒。使用逻辑名称的 attachment 下载地址仍单独签发 300 秒。派生预览各自独立，不存在时为 null，不以原件冒充缩略图。`hlsUrl` 仅在当前计算配置启用、私有 HLS 播放入口已注册时返回并重新鉴权；计算关闭时为 null，已登记封面和预览视频的直接 COS 签名仍可用；其余为私有 COS 短期签名。缺失元数据为 null，合法 `durationSeconds=0` 保留。派生未完成或失败不影响原件可用和下载。
 
-新生成的静态 PNG、JPEG、WebP 复用内存字节。通用直传、个人库直传及抽帧等媒体处理产生的同类内容图片在首次提交 ready 后按 ETag 条件读取一次，上限 32 MiB。媒体任务无需等待缩略图生成，结果重放不会重复处理。内部派生图片不生成缩略图。缩略图限制输入 6400 万像素，按方向转正、等比缩至最长边 480 像素、不放大，编码为质量 80 的私有 WebP。仅已登记且未回收的副本签发 `thumbnailUrl`。生成、上传失败和历史无记录时为 null，无历史回填。缩略图不用于编辑、下载或模型输入。视频两档分别可用，优先展示独立 `poster` 的封面，普通档补齐预览视频和播放包。
+新生成的静态 PNG、JPEG、WebP 复用内存字节。通用直传、个人库直传及抽帧等媒体处理产生的同类内容图片以及 TIFF 和静态 GIF 在首次提交 ready 后按 ETag 条件读取一次，上限 32 MiB。媒体任务无需等待缩略图生成，结果重放不会重复处理。内部派生图片不生成缩略图。动画不截取首帧，BMP 直接显示原件，HEIC/HEIF 仅展示占位并保留下载。缩略图限制输入 6400 万像素，按方向转正、等比缩至最长边 480 像素、不放大，编码为质量 80 的私有 WebP。仅已登记且未回收的副本签发 `thumbnailUrl`。生成、上传失败和历史无记录时为 null，无历史回填。缩略图不用于编辑、下载或模型输入。视频两档分别可用，优先展示独立 `poster` 的封面，普通档补齐预览视频和播放包。
 
 历史只读，不提供改名。未沿用业务命名时，名称为 `<displayPrompt前4个有效字符>_<YYYYMMDD>_<序号>.<ext>`：有效字符取 Unicode 字母/数字（含汉字），忽略空白、控制符、路径分隔符和纯符号；空提示词或无有效字符用生产域来源简称。日期取实际完成时间的 UTC+8 自然日，序号按本人当日从 1 原子递增。二次编辑/导出固定 `displayPrompt=null`，配音另保留 transcript；不登记私有入模词 providerPrompt。
 
@@ -289,11 +289,25 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 从本人活动个人库或历史获得的合法 `assetId` 可直接复用[认证素材登记](materials.md#post-apiv1materialsgroupsidmaterials)建立独立素材关联；认证流程仍执行本域格式、大小和归属核验，不新增生成历史。删除来源逻辑对象与删除认证素材互不连带。
 
+## GET /api/v1/personal-library/upload-policy
+
+身份：当前登录用户，沿用个人库 Origin 规则。
+
+输入：无查询参数。
+
+成功：200 `{maxBytes:20971520,items:[{contentType,extensions,mediaType,previewMode}]}`。扩展名含点，例如 `[".jpg",".jpeg"]`。预览方式为 `thumbnail`、`direct-image`、`placeholder`、`video-derivative` 或 `audio-inline`，详见[格式注册表](../../src/assets/media-formats.ts)。
+
+有效集合由 JPEG、PNG、WebP、MP4、MOV、MP3、WAV 和当前启用的平台路由声明的输入格式取并集。每次创建上传时重新读取，策略缩小不影响已签发上传的完成、已保存原件的预览、下载或删除。未配置供应商时仅返回基础七种格式。
+
+错误：供应商读取故障返回 503 `ASSET_UNAVAILABLE`，其他沿用共同约定。
+
+副作用：无。
+
 ## POST /api/v1/personal-library/uploads
 
 身份：当前登录用户；允许的精确 Origin、JSON 正文，无查询参数。
 
-输入：仅 `{targetFolderId?,files}`；目录省略/null 为虚拟根。`files` 为 1..20 项，每项仅 `{filename,contentType,size}`，不接受客户端临时键、对象键或 URL。名称遵守个人库命名规则并限制 UTF-8 不超过 255 字节；扩展名忽略大小写，仅 `.jpg/.jpeg` → `image/jpeg`、`.png` → `image/png`、`.mp4` → `video/mp4`、`.mp3` → `audio/mpeg`。标准 `contentType` 必填且严格匹配，不接受大小写变体、参数或别名。`size` 为 `1..20,971,520` 整数字节，恰好 20 MiB 允许，0 或超出 1 字节拒绝。本限制仅用于个人库本地上传，不改变通用 1 GiB、对话视觉 10 MiB、认证素材或主动保存既有大媒体的限制。
+输入：仅 `{targetFolderId?,files}`；目录省略/null 为虚拟根。`files` 为 1..20 项，每项仅 `{filename,contentType,size}`，不接受客户端临时键、对象键或 URL。名称遵守个人库命名规则并限制 UTF-8 不超过 255 字节；扩展名忽略大小写，须与当前[上传策略](#get-apiv1personal-libraryupload-policy)中的格式配对。标准 `contentType` 必填且严格匹配，不接受大小写变体、参数或别名。`size` 为 `1..20,971,520` 整数字节，恰好 20 MiB 允许，0 或超出 1 字节拒绝。本限制仅用于个人库本地上传，不改变通用 1 GiB、对话视觉 10 MiB、认证素材或主动保存既有大媒体的限制。
 
 成功：201 `{items:[{assetId,uploadUrl,expiresIn:300,uploadHeaders}]}`，与输入数组逐项同序。客户端直接 PUT 到私有 COS 不可覆盖最终键 `mio/raw/<assetId>/<attemptId>`，所有文件类型均必须原样发送签名响应的 `uploadHeaders:{"x-cos-acl":"private","x-cos-forbid-overwrite":"true"}`。应用后端不接收或转发文件字节。签名过期需新建上传，不支持断点续传或客户端自定对象键。
 

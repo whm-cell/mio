@@ -157,17 +157,31 @@ export class AssetLibraryStore {
   async derivativePreviews(ownerId: string, ids: readonly string[]) {
     if (!ids.length) return new Map<string, AssetDerivative[]>();
     const videos = this.derivatives
-      ? `UNION ALL (SELECT DISTINCT ON (i.asset_id,f.role) i.asset_id AS source_id,f.role,a.raw_key,a.content_type,j.id AS job_id
-        FROM mio_asset_derivative_intents i JOIN mio_media_jobs j ON j.id=i.job_id AND j.owner_id=i.owner_id
-          AND j.state='succeeded' AND j.operation='video.derivatives'
-          AND j.inputs->0->>'assetId'=i.asset_id::text AND j.parameters->>'profile'=i.profile
-        JOIN mio_media_files f ON f.job_id=j.id
-        JOIN mio_assets a ON a.id=f.asset_id AND a.owner_id=i.owner_id AND a.state='ready'
-        WHERE i.owner_id=$1 AND i.asset_id=ANY($2::uuid[]) AND a.raw_key IS NOT NULL
-          AND f.role IN ('thumbnail','poster','preview','hls')
-          AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
-            AND gc.state IN ('pending','deleting','deleted'))
-        ORDER BY i.asset_id,f.role,CASE WHEN i.profile='poster' THEN 0 ELSE 1 END,f.ordinal,f.name)`
+      ? `UNION ALL (SELECT DISTINCT ON (source_id,role) source_id,role,raw_key,content_type,job_id
+        FROM (
+          SELECT src.asset_id AS source_id,p.role,pa.raw_key,pa.content_type,j.id AS job_id,
+            0 AS priority,p.ordinal,p.name
+          FROM mio_media_files src JOIN mio_media_jobs j ON j.id=src.job_id AND j.owner_id=$1
+            AND j.state='succeeded' AND j.operation<>'video.derivatives'
+          JOIN mio_media_files p ON p.job_id=j.id AND p.role='poster'
+          JOIN mio_assets pa ON pa.id=p.asset_id AND pa.owner_id=j.owner_id AND pa.state='ready'
+            AND pa.raw_key=p.object_key
+          WHERE src.asset_id=ANY($2::uuid[]) AND src.role='primary'
+            AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=pa.raw_key
+              AND gc.state IN ('pending','deleting','deleted'))
+          UNION ALL
+          SELECT i.asset_id,f.role,a.raw_key,a.content_type,j.id,
+            CASE WHEN i.profile='poster' THEN 1 ELSE 2 END,f.ordinal,f.name
+          FROM mio_asset_derivative_intents i JOIN mio_media_jobs j ON j.id=i.job_id AND j.owner_id=i.owner_id
+            AND j.state='succeeded' AND j.operation='video.derivatives'
+            AND j.inputs->0->>'assetId'=i.asset_id::text AND j.parameters->>'profile'=i.profile
+          JOIN mio_media_files f ON f.job_id=j.id
+          JOIN mio_assets a ON a.id=f.asset_id AND a.owner_id=i.owner_id AND a.state='ready'
+          WHERE i.owner_id=$1 AND i.asset_id=ANY($2::uuid[]) AND a.raw_key IS NOT NULL
+            AND f.role IN ('thumbnail','poster','preview','hls')
+            AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
+              AND gc.state IN ('pending','deleting','deleted'))
+        ) candidates ORDER BY source_id,role,priority,ordinal,name)`
       : '';
     const { rows } = await this.pool.query<AssetDerivative>(
       `SELECT t.asset_id AS source_id,'thumbnail' AS role,t.thumbnail_key AS raw_key,t.content_type,NULL::uuid AS job_id

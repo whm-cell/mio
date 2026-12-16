@@ -571,11 +571,18 @@ function boundedFixture(duration: number, mutate?: (stream: Record<string, unkno
       let body: object | undefined;
       if (step.id === 'probe-input-0')
         body = {
-          format: { duration, format_name: 'mov' },
-          streams: [{ codec_type: 'video', codec_name: 'h264', width: 1280, height: 720 }],
+          format: { duration, format_name: 'mov', start_time: 0 },
+          streams: [
+            {
+              codec_type: 'video',
+              codec_name: 'h264',
+              width: 1280,
+              height: 720,
+              start_time: 0,
+              duration,
+            },
+          ],
         };
-      else if (step.id === 'probe-video-timing')
-        body = { format: { start_time: 0 }, streams: [{ start_time: 0, duration }] };
       else if (step.id.startsWith('verify-')) {
         const segment = /^verify-seg-(720|480)-([0-9]+)\.ts$/.exec(step.id);
         const small = segment?.[1] === '480';

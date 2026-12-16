@@ -187,6 +187,9 @@ export interface LogContext {
   downloadBodyMs?: number;
   outputIndex?: number;
   cosPutMs?: number;
+  putMs?: number;
+  headMs?: number;
+  verifyGetMs?: number;
   probeMs?: number;
   cosCopyMs?: number;
   totalBytes?: number;
@@ -319,6 +322,9 @@ function safeContext(context: LogContext, event?: string, component?: string): L
     'downloadBodyMs',
     'outputIndex',
     'cosPutMs',
+    'putMs',
+    'headMs',
+    'verifyGetMs',
     'probeMs',
     'cosCopyMs',
     'totalBytes',

@@ -12,7 +12,7 @@ import { open, rename, rm } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { Readable } from 'node:stream';
 import { isUuidV4 } from '@mio/foundation/identifiers';
-import type { MediaDigest } from './media-journal.ts';
+import type { MediaDigest, MediaOutputDigest } from './media-journal.ts';
 
 export const MEDIA_FILE_LIMIT = 1024 ** 3;
 export const MEDIA_TEXT_LIMIT = 2 * 1024 ** 2;
@@ -125,10 +125,11 @@ export class MediaFiles {
       }
     }
   }
-  async digest(name: string, signal: AbortSignal): Promise<MediaDigest> {
+  async digest(name: string, signal: AbortSignal): Promise<MediaOutputDigest> {
     signal.throwIfAborted();
     const file = await open(this.path(name), constants.O_RDONLY | constants.O_NOFOLLOW);
     const sha256 = createHash('sha256');
+    const md5 = createHash('md5');
     let size = 0;
     try {
       const info = await file.stat();
@@ -138,12 +139,13 @@ export class MediaFiles {
         size += (chunk as Buffer).length;
         if (size > MEDIA_FILE_LIMIT) throw new Error('OUTPUT_INVALID');
         sha256.update(chunk as Buffer);
+        md5.update(chunk as Buffer);
       }
       await file.sync();
     } finally {
       await file.close();
     }
-    return { size, sha256: sha256.digest('hex') };
+    return { size, sha256: sha256.digest('hex'), md5: md5.digest('base64') };
   }
   async read(name: string, maxBytes: number): Promise<Uint8Array> {
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MEDIA_TEXT_LIMIT)
@@ -211,8 +213,7 @@ export class MediaFiles {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
-    await this.receive(name, source.stream(name), expected.size, signal);
-    const copied = await this.digest(name, signal);
+    const copied = await this.receive(name, source.stream(name), expected.size, signal);
     if (copied.size !== expected.size || copied.sha256 !== expected.sha256)
       throw new Error('OUTPUT_MISMATCH');
   }
@@ -221,10 +222,11 @@ export class MediaFiles {
     source: Readable,
     expectedSize: number,
     signal: AbortSignal,
-  ): Promise<void> {
+  ): Promise<MediaDigest> {
     // The source may already be connected when local admission or open fails.
     source.on('error', () => {});
     let file: Awaited<ReturnType<typeof open>> | undefined;
+    const sha256 = createHash('sha256');
     let received = 0;
     let checkedAt = 0;
     const abort = () => source.destroy(new Error('EXECUTION_TIMEOUT'));
@@ -253,12 +255,14 @@ export class MediaFiles {
           this.checkSpace(expectedSize - received + data.length);
           checkedAt = received;
         }
+        sha256.update(data);
         await file.writeFile(data);
       }
       if (received !== expectedSize) throw new Error('INPUT_CHANGED');
       this.checkSpace();
       await file.sync();
       await this.#syncDirectory(dirname(path));
+      return { size: received, sha256: sha256.digest('hex') };
     } finally {
       signal.removeEventListener('abort', abort);
       source.destroy();

@@ -1169,7 +1169,11 @@ it('outpaints and repaints the selected shot candidate through the respective pl
     const normalized = await sharp(Buffer.from(await sentMask.arrayBuffer()))
       .raw()
       .toBuffer();
-    const output = await sharp(f.objects.putImage.mock.calls.at(-1)![1]).raw().toBuffer();
+    const output = await sharp(
+      f.objects.putImage.mock.calls.findLast(([key]) => !key.startsWith('mio/thumbnails/'))![1],
+    )
+      .raw()
+      .toBuffer();
     const source = await sharp(original).raw().toBuffer();
     for (let i = 0; i < 16 * 16; i++) {
       const x = i % 16;

@@ -691,7 +691,11 @@ export function createGenerationAdmission(
         : (requested ?? (!smartUpscale && (tool || history) ? 'edit' : undefined));
       const routeCandidates = (scene?.candidates ?? [model!]).flatMap((original) => {
         let candidate = original;
-        let options = parameters;
+        // Canvas hashes the original count with tool defaults. Only normalize its generation options.
+        let options =
+          usesToolDefaults && businessGeneration
+            ? withRouteDefaults(parameters, model.route)
+            : parameters;
         let operation = requestedOperation;
         if (target.kind === 'scene' && snapshot.providerKind === 'onelink') {
           const adapted = adaptOneLinkScene(target.sceneKey, original.route, parameters);

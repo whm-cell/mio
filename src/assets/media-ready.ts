@@ -15,16 +15,17 @@ export async function enqueueVideoDerivativeIntents(
   ownerId: string,
   assetIds: readonly string[],
   enabled: boolean,
+  profiles: readonly ('poster' | 'ordinary')[] = ['poster', 'ordinary'],
 ): Promise<boolean> {
   if (!enabled || !assetIds.length) return false;
   const inserted = await client.query(
     `INSERT INTO mio_asset_derivative_intents(asset_id,owner_id,profile)
      SELECT a.id,a.owner_id,p.profile FROM mio_assets a
-     CROSS JOIN (VALUES ('poster'),('ordinary')) AS p(profile)
+     CROSS JOIN unnest($3::text[]) AS p(profile)
      WHERE a.owner_id=$1 AND a.id=ANY($2::uuid[]) AND a.state='ready'
        AND a.storage_class='content' AND lower(a.content_type) LIKE 'video/%'
      ON CONFLICT(asset_id,profile) DO NOTHING`,
-    [ownerId, assetIds],
+    [ownerId, assetIds, profiles],
   );
   return Boolean(inserted.rowCount);
 }

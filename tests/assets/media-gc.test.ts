@@ -316,6 +316,72 @@ test.each(['registered', 'held'] as const)(
   },
 );
 
+test.each([
+  ['composition.render', 'composition.mp4'],
+  ['video.mix', 'mix.mp4'],
+] as const)(
+  'keeps the %s poster related until the primary, poster and manifest can be collected',
+  async (operation, name) => {
+    const f = await gcFixture(true);
+    const jobId = randomUUID(),
+      attemptId = randomUUID(),
+      commandId = randomUUID();
+    const primary = randomUUID(),
+      poster = randomUUID();
+    const prefix = mediaObjectPrefix(jobId, attemptId);
+    const manifest = prefix + 'manifest.json';
+    await f.pool.query(
+      `INSERT INTO mio_media_jobs(id,owner_id,request_id,request_hash,operation,parameters,inputs,profile,state,attempt,attempt_id,command_id)
+    VALUES($1,$2,$3,'test',$6,'{}','[]','standard-media','succeeded',1,$4,$5)`,
+      [jobId, f.ownerId, randomUUID(), attemptId, commandId, operation],
+    );
+    for (const [index, id, filename, role, type, storage] of [
+      [0, primary, name, 'primary', 'video/mp4', 'content'],
+      [1, poster, 'poster.jpg', 'poster', 'image/jpeg', 'internal'],
+    ] as const) {
+      const key = prefix + filename;
+      await f.pool.query(
+        `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,raw_key,state,asset_kind,storage_class,expires_at)
+      VALUES($1,$2,$3,$4,42,$5,'ready','derived',$6,now())`,
+        [id, f.ownerId, filename, type, key, storage],
+      );
+      await f.pool.query(
+        `INSERT INTO mio_media_files(asset_id,job_id,name,role,object_key,size_bytes,etag,sha256,content_type,ordinal)
+      VALUES($1,$2,$3,$4,$5,42,'etag',$6,$7,$8)`,
+        [id, jobId, filename, role, key, 'a'.repeat(64), type, index],
+      );
+      f.cloud.add(key);
+    }
+    f.cloud.add(manifest);
+    await f.pool.query('INSERT INTO mio_media_inbox(id,payload) VALUES($1,$2)', [
+      randomUUID(),
+      { jobId, attemptId, commandId, state: 'succeeded', manifest: { key: manifest } },
+    ]);
+    const h = await f.history({ assetId: primary, mediaType: 'video' });
+    const related = { assetId: poster, ownerId: f.ownerId, outcome: 'related' };
+    expect((await f.dry.scan()).observations).toContainEqual(related);
+    expect(await f.gc.inspect(f.ownerId, poster)).toBeNull();
+    expect(await f.gc.inspect(f.ownerId, primary)).toBeNull();
+    const hold = { type: 'canvas:' + randomUUID(), id: 'result:retained', assetIds: [poster] };
+    await f.transaction((client) => replaceAssetHolders(client, f.ownerId, [hold]));
+    expect((await f.dry.scan()).observations).toContainEqual(related);
+    await f.store.history.delete(f.ownerId, { requestId: randomUUID(), historyIds: [h.historyId] });
+    await f.store.recycle.empty(f.ownerId, randomUUID());
+    expect(await f.gc.inspect(f.ownerId, primary)).toBeNull();
+    await f.transaction((client) =>
+      replaceAssetHolders(client, f.ownerId, [{ ...hold, assetIds: [] }]),
+    );
+    const frozen = await f.gc.inspect(f.ownerId, primary);
+    expect(frozen?.exactObjectKeys).toEqual(
+      [prefix + name, manifest, prefix + 'poster.jpg'].sort(),
+    );
+    await f.gc.collect(f.ownerId, signal());
+    expect(f.cloud.size).toBe(0);
+    for (const key of frozen!.exactObjectKeys)
+      expect(await f.journal(key)).toMatchObject({ state: 'deleted', media_asset_id: primary });
+  },
+);
+
 test('freezes both poster and ordinary HLS packages using registered files and their current attempt receipts', async () => {
   const f = await gcFixture(true);
   const assetId = await f.asset(f.ownerId, 'video/mp4');

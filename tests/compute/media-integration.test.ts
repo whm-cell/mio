@@ -80,15 +80,20 @@ function storage() {
       const object = get(input.key);
       if (object.etag !== input.etag || object.size !== input.sizeBytes)
         throw new Error('INPUT_CHANGED');
-      await files.receive(name, Readable.from(object.bytes), input.sizeBytes, signal);
+      return files.receive(name, Readable.from(object.bytes), input.sizeBytes, signal);
     },
     async uploadMedia(key, files, name, expected, _contentType, signal) {
       signal.throwIfAborted();
       const bytes = await readFile(files.path(name));
       expect(blobs.has(key)).toBe(false);
-      expect({ size: bytes.length, sha256: digest(bytes) }).toEqual(expected);
+      expect({
+        size: bytes.length,
+        sha256: digest(bytes),
+        md5: createHash('md5').update(bytes).digest('base64'),
+      }).toEqual(expected);
       blobs.set(key, bytes);
       puts.push(key);
+      return { etag: get(key).etag };
     },
     async headMedia(key, signal) {
       signal.throwIfAborted();
@@ -378,7 +383,7 @@ it('publishes core and render operations through real HTTP, PostgreSQL, RabbitMQ
               { kind: 'subtitle', track: 0, startSeconds: 0, durationSeconds: 0.4, text: '时间线' },
             ],
           },
-          1,
+          2,
         ],
         [
           'video.mix',
@@ -455,6 +460,10 @@ it('publishes core and render operations through real HTTP, PostgreSQL, RabbitMQ
             )
           ).rows[0];
           expect(persisted).toEqual({ raw_key: file.key, state: 'ready', asset_kind: 'derived' });
+        }
+        if (operation === 'composition.render') {
+          expect(manifest.files.map((file) => file.role)).toEqual(['primary', 'poster']);
+          expect(attempt.planRevision).toBe('composition-v2');
         }
         if (operation === 'media.probe')
           expect(job.data.probe).toMatchObject({

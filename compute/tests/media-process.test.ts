@@ -10,6 +10,7 @@ import { Journal } from '../src/adapters/journal.ts';
 import { MediaFiles, MEDIA_TEXT_LIMIT } from '../src/adapters/media-files.ts';
 import {
   MediaProcessAdapter,
+  managedProcess,
   mediaProcessGone,
   resolveMediaArgs,
   checkMediaCapabilities,
@@ -333,6 +334,24 @@ process.exitCode = result.status ?? 1;
       }),
     ).rejects.toThrow('EXECUTION_FAILED');
   });
+
+  it.each(['-threads', '-filter_threads', '-filter_complex_threads'])(
+    'enforces the configured %s on real FFmpeg launches',
+    async (option) => {
+      const signal = AbortSignal.timeout(5000);
+      const args = [option, '6', '-version'];
+      await expect(managedProcess('ffmpeg', args, signal)).rejects.toThrow('MEDIA_THREADS_INVALID');
+      await expect(
+        managedProcess('ffmpeg', args, signal, undefined, { threads: 6 }),
+      ).resolves.toMatchObject({ exitCode: 0 });
+      await expect(
+        managedProcess('ffmpeg', [option, '4', '-version'], signal, undefined, { threads: 6 }),
+      ).rejects.toThrow('MEDIA_THREADS_INVALID');
+      await expect(
+        managedProcess('ffmpeg', [option, '4', '-version'], signal),
+      ).resolves.toMatchObject({ exitCode: 0 });
+    },
+  );
 
   it('does not rerun a durable launch intent and rejects changing thread limits', async () => {
     const { adapter, attempt } = fixture();

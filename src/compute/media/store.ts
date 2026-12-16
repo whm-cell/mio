@@ -680,11 +680,19 @@ async function registerFiles(
     }
   }
   await handoffAssetBootstrap(client, job.owner_id, ids);
+  const hasCompanionPoster =
+    job.operation !== 'video.derivatives' &&
+    videoIds.length === 1 &&
+    manifest.files.some(
+      (file) => file.role === 'primary' && file.contentType.startsWith('video/'),
+    ) &&
+    manifest.files.some((file) => file.role === 'poster');
   const intentCreated = await enqueueVideoDerivativeIntents(
     client,
     job.owner_id,
     videoIds,
     derivativesEnabled,
+    hasCompanionPoster ? ['ordinary'] : undefined,
   );
   return { intentCreated, images };
 }

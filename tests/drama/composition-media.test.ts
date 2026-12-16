@@ -221,6 +221,12 @@ async function workerSuccess(command: MediaCommand) {
               role: 'primary',
               contentType: 'video/mp4',
             },
+            {
+              ...object(prefix + 'poster.jpg', `accepted JPEG receipt for ${command.jobId}`),
+              name: 'poster.jpg',
+              role: 'poster',
+              contentType: 'image/jpeg',
+            },
           ],
           data: {},
         }),

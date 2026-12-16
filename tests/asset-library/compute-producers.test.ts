@@ -10,6 +10,7 @@ import type {
   MediaResult,
 } from '@mio/compute-contracts';
 import { mediaObjectPrefix } from '@mio/compute-contracts';
+import { AssetStore } from '../../src/assets/store.ts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import { ComputeBroker } from '../../src/integrations/rabbitmq.ts';
 import { ComputeStore } from '../../src/compute/transcode/store.ts';
@@ -33,7 +34,7 @@ const config = {
 afterEach(() => vi.restoreAllMocks());
 
 /** Real services, stores and triggers; only the worker transport and COS are substituted. */
-async function producers() {
+async function producers(derivatives = false) {
   const f = await libraryFixture(true);
   const transcodeReceiver = Promise.withResolvers<(result: ComputeResultV1) => Promise<void>>();
   const mediaReceiver = Promise.withResolvers<(result: MediaResult) => Promise<void>>();
@@ -81,7 +82,7 @@ async function producers() {
   const computePool = new Pool({ connectionString: f.database.url, max: 1 });
   const mediaPool = new Pool({ connectionString: f.database.url, max: 1 });
   const compute = new ComputeStore(computePool);
-  const media = new MediaStore(mediaPool);
+  const media = new MediaStore(mediaPool, undefined, derivatives);
   const transcodeService = createComputeService(compute, objects, config);
   const mediaService = createMediaService(media, objects, config);
   onTestFinished(async () => {
@@ -576,6 +577,133 @@ it('registers exported, composed, split and audio results but not subsidiary dat
       ).toEqual([{ storage_class: 'content' }, { storage_class: 'content' }]);
   }
 });
+
+it.each([
+  ['composition.render', true],
+  ['composition.render', false],
+  ['video.mix', true],
+  ['video.mix', false],
+] as const)(
+  'publishes only the primary history and schedules missing previews for %s with poster=%s',
+  async (operation, companion) => {
+    const f = await producers(true);
+    const request = { requestId: randomUUID(), inputs: [{ assetId: f.assetId }] };
+    const job = await f.createMedia(
+      operation === 'video.mix'
+        ? {
+            ...request,
+            operation,
+            parameters: {
+              seed: 1,
+              clips: [{ inputIndex: 0, startSeconds: 0, durationSeconds: 1 }],
+            },
+          }
+        : {
+            ...request,
+            operation,
+            parameters: {
+              resolution: '720p',
+              durationSeconds: 1,
+              tracks: [{ kind: 'video', index: 0 }],
+              items: [
+                { kind: 'video', track: 0, inputIndex: 0, startSeconds: 0, durationSeconds: 1 },
+              ],
+            },
+          },
+    );
+    const poster = { name: 'poster.jpg', role: 'poster', contentType: 'image/jpeg' } as const;
+    const output = f.success(job, [
+      { ...primary, name: operation === 'video.mix' ? 'mix.mp4' : 'composition.mp4' },
+      ...(companion ? [poster] : []),
+    ]);
+    await f.receiveMedia(output.result);
+    const history = await f.histories(job.id);
+    expect(history).toHaveLength(1);
+    const assetId = history[0]!.asset_id as string;
+    const intents = await f.pool.query(
+      'SELECT profile FROM mio_asset_derivative_intents WHERE asset_id=$1 ORDER BY profile',
+      [assetId],
+    );
+    expect(intents.rows).toEqual(
+      companion ? [{ profile: 'ordinary' }] : [{ profile: 'ordinary' }, { profile: 'poster' }],
+    );
+    const resolve = async () =>
+      (await (await f.call('/api/v1/assets/resolve', { assetIds: [assetId] })).json()).assets[0];
+    if (!companion) {
+      expect((await resolve()).posterUrl).toBeNull();
+      return;
+    }
+    const key = output.manifest.files[1]!.key;
+    expect(
+      (await f.pool.query('SELECT storage_class FROM mio_assets WHERE raw_key=$1', [key])).rows,
+    ).toEqual([{ storage_class: 'internal' }]);
+    expect(await resolve()).toMatchObject({
+      posterUrl: expect.stringContaining(key),
+      previewVideoUrl: null,
+    });
+    expect(
+      (await f.service.history(f.actor, { limit: 10, mediaType: null, cursor: null })).items[0]
+        ?.preview?.posterUrl,
+    ).toContain(key);
+    expect((await f.store.derivativePreviews(f.otherId, [assetId])).size).toBe(0);
+
+    const assets = new AssetStore(f.pool, true);
+    const intent = (await assets.claimDerivative())!;
+    expect(intent).toMatchObject({ asset_id: assetId, profile: 'ordinary' });
+    const ordinary = await f.createMedia({
+      requestId: intent.request_id,
+      operation: 'video.derivatives',
+      inputs: [{ assetId }],
+      parameters: { profile: 'ordinary' },
+    });
+    const derived = f.success(ordinary, [
+      poster,
+      { name: 'preview.mp4', role: 'preview', contentType: 'video/mp4' },
+    ]);
+    await assets.linkDerivative(intent, ordinary.id);
+    await f.receiveMedia(derived.result);
+    const previews = (await f.store.derivativePreviews(f.ownerId, [assetId])).get(assetId)!;
+    expect(previews.filter((item) => item.role === 'poster')).toHaveLength(1);
+    expect(await resolve()).toMatchObject({
+      posterUrl: expect.stringContaining(key),
+      previewVideoUrl: expect.stringContaining('preview.mp4'),
+    });
+    for (const state of ['pending', 'deleting', 'deleted']) {
+      await f.pool.query(
+        'INSERT INTO mio_asset_gc_objects(object_key,owner_id,state) VALUES($1,$2,$3) ON CONFLICT(object_key) DO UPDATE SET state=excluded.state',
+        [key, f.ownerId, state],
+      );
+      expect((await resolve()).posterUrl).toContain(derived.manifest.files[0]!.key);
+    }
+  },
+);
+
+it.each([false, true])(
+  'keeps both intents for a segment and poster with extra primary=%s',
+  async (extraPrimary) => {
+    const f = await producers(true);
+    const job = await f.createMedia({
+      requestId: randomUUID(),
+      operation: 'video.split',
+      inputs: [{ assetId: f.assetId }],
+      parameters: { boundaries: [1] },
+    });
+    const output = f.success(job, [
+      { name: 'segment-0.mp4', role: 'segment', contentType: 'video/mp4' },
+      ...(extraPrimary ? [primary] : []),
+      { name: 'poster.jpg', role: 'poster', contentType: 'image/jpeg' },
+    ]);
+    await f.receiveMedia(output.result);
+    const intents = await f.pool.query(
+      `SELECT f.name, array_agg(i.profile ORDER BY i.profile) AS profiles
+       FROM mio_media_files f JOIN mio_asset_derivative_intents i ON i.asset_id=f.asset_id
+       WHERE f.job_id=$1 GROUP BY f.name ORDER BY f.name`,
+      [job.id],
+    );
+    const names = extraPrimary ? [primary.name, 'segment-0.mp4'] : ['segment-0.mp4'];
+    expect(intents.rows).toEqual(names.map((name) => ({ name, profiles: ['ordinary', 'poster'] })));
+  },
+);
 
 it('never adds history for ordinary/canvas derivatives, probes, scene detection, waveform or unchanged reference inputs', async () => {
   const f = await producers();

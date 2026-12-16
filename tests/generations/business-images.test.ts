@@ -163,6 +163,19 @@ it.each([
       };
       const execution =
         contextType === 'canvas' ? { signal: new AbortController().signal } : undefined;
+      if (execution && model === 'image-vidu-q2') {
+        await expect(
+          service.createBusinessImage(
+            f.actor,
+            requestId,
+            f.asyncModelRef,
+            { ...intent, n: 2 },
+            history,
+            execution,
+          ),
+        ).rejects.toMatchObject({ status: 400, code: 'IMAGE_INPUT_INVALID' });
+        expect(f.objects.head).not.toHaveBeenCalled();
+      }
       const job = await service.createBusinessImage(
         f.actor,
         requestId,

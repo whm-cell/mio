@@ -83,15 +83,20 @@ function storage() {
     async downloadMedia(input, files, name, signal) {
       const object = read(input.key);
       if (object.etag !== input.etag) throw new Error('INPUT_CHANGED');
-      await files.receive(name, Readable.from(object.bytes), input.sizeBytes, signal);
+      return files.receive(name, Readable.from(object.bytes), input.sizeBytes, signal);
     },
     async uploadMedia(key, files, name, expected, _contentType, signal) {
       signal.throwIfAborted();
       const data = await readFile(files.path(name));
       expect(blobs.has(key)).toBe(false);
-      expect({ size: data.length, sha256: hash(data) }).toEqual(expected);
+      expect({
+        size: data.length,
+        sha256: hash(data),
+        md5: createHash('md5').update(data).digest('base64'),
+      }).toEqual(expected);
       blobs.set(key, data);
       writes.push(key);
+      return { etag: read(key).etag };
     },
     async headMedia(key, signal) {
       signal.throwIfAborted();
@@ -484,7 +489,7 @@ it('runs automatic poster, ordinary and retried canvas jobs through real media q
           'hls',
           'hls',
         ]);
-        expect(manifest.files.map((file) => file.key)).toEqual(writes.slice(0, -1));
+        expect(manifest.files.map((file) => file.key).sort()).toEqual(writes.slice(0, -1).sort());
         for (const file of manifest.files) expect(objects.read(file.key).sha256).toBe(file.sha256);
       }
       const { outputs } = (await (await http.call(`${mediaPath}/${ordinary}`)).json()) as Job;

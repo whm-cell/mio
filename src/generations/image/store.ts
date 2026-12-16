@@ -44,6 +44,7 @@ import type { ImageThumbnail } from '../../assets/media-ready.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
 
 export type MaterializedImage = GeneratedObject & { assetId?: string; thumbnail?: ImageThumbnail };
+export type ImageAdmissionResult = { id: string; created: boolean };
 
 const log = createLogger('app', 'generation-store');
 const QUOTA_LOCK = 672049924;
@@ -261,8 +262,8 @@ export class GenerationStore {
       includeToolDefaults: boolean;
       matches: (previous: ImageRequestRecord) => boolean;
     },
-    persist: AdmissionTransaction<string> = (write) => transaction(this.pool, write),
-  ): Promise<string> {
+    persist: AdmissionTransaction<ImageAdmissionResult> = (write) => transaction(this.pool, write),
+  ): Promise<ImageAdmissionResult> {
     if (command.ownerId !== owner || command.profile !== command.route?.driver)
       throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'IMAGE_INPUT_INVALID');
     return persist(async (client) => {
@@ -276,7 +277,7 @@ export class GenerationStore {
       if (existing) {
         const matches = existingRequest?.matches(existing) ?? existing.input_hash === hash;
         if (!matches) throw new GenerationError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
-        return existing.id;
+        return { id: existing.id, created: false };
       }
       await capacity(client, owner);
       const async = command.input.async
@@ -311,7 +312,7 @@ export class GenerationStore {
           { type: 'image_input', id: command.jobId, assetIds: inputIds },
         ]);
       }
-      return command.jobId;
+      return { id: command.jobId, created: true };
     });
   }
 

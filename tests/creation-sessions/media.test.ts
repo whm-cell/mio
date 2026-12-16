@@ -10,6 +10,54 @@ import { creationFixture } from './fixture.ts';
 const history = '/api/v1/asset-history';
 const bin = '/api/v1/recycle-bin';
 
+it('reads the image state and sparse histories on the same side of completion', async () => {
+  const f = await creationFixture();
+  const release = Promise.withResolvers<void>();
+  f.transport.mockImplementationOnce(async () => {
+    await release.promise;
+    return Response.json({ data: [f.result, {}, f.result] });
+  });
+  const query = f.pool.query.bind(f.pool);
+  const read = vi.spyOn(f.pool, 'query');
+  try {
+    const response = await f.call('/turns', {
+      requestId: randomUUID(),
+      kind: 'image.generate',
+      input: { ...f.imageInput, parameters: { prompt: '三个槽位', n: 3 } },
+    });
+    expect(response.status).toBe(202);
+    const { turn } = await response.json();
+    // Hold the job read until commit. An independent history read can still see the old snapshot.
+    read.mockImplementation(async (sql, values) => {
+      if (typeof sql === 'string' && sql.includes('mio_image_jobs')) {
+        release.resolve();
+        await vi.waitFor(
+          async () =>
+            expect(await f.images.getImage(f.actor, turn.taskId)).toMatchObject({
+              status: 'partial',
+            }),
+          { timeout: 6000 },
+        );
+      }
+      return query(sql, values);
+    });
+    const current = await f.call('/turns/' + turn.id);
+    expect(current.status).toBe(200);
+    expect(await current.json()).toMatchObject({
+      state: 'partial',
+      cards: [
+        { index: 0, status: 'ready', historyId: expect.any(String) },
+        { index: 1, status: 'failed' },
+        { index: 2, status: 'ready', historyId: expect.any(String) },
+      ],
+    });
+    expect(f.transport).toHaveBeenCalledTimes(1);
+  } finally {
+    release.resolve();
+    read.mockRestore();
+  }
+});
+
 it('replays concurrent requests once and projects partial output indices, watch, recycle, restore and purge from history', async () => {
   const f = await creationFixture();
   f.transport.mockResolvedValueOnce(Response.json({ data: [f.result, {}, f.result, f.result] }));
@@ -52,6 +100,7 @@ it('replays concurrent requests once and projects partial output indices, watch,
   expect(f.submitAudio).not.toHaveBeenCalled();
   const partial = await f.settled(turn.id, 'partial');
   expect(partial).toMatchObject({
+    state: 'partial',
     sequence: 1,
     mediaType: 'image',
     sessionId: session.id,
@@ -66,7 +115,7 @@ it('replays concurrent requests once and projects partial output indices, watch,
         historyId: expect.any(String),
         previewUrl: expect.any(String),
       },
-      { index: 1, status: 'partial', recoverable: false },
+      { index: 1, status: 'failed', recoverable: false },
       { index: 2, status: 'ready' },
       { index: 3, status: 'ready' },
     ],
@@ -429,6 +478,7 @@ it('keeps the admitted slot count when a video provider returns additional resul
   });
   expect(await (await f.call('/turns/' + turn.id)).json()).toMatchObject({
     expectedCount: 1,
-    cards: [{ index: 0, status: 'partial', errorCode: 'VIDEO_RESULT_INVALID' }],
+    state: 'partial',
+    cards: [{ index: 0, status: 'failed', errorCode: 'VIDEO_RESULT_INVALID' }],
   });
 });

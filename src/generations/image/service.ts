@@ -10,7 +10,7 @@ import { waitForObjectHead } from '../../assets/contracts.ts';
 import type { AssetPrincipal } from '../../assets/contracts.ts';
 import type { GenerationObjects, ImageBusinessHistory, ImageRouteTarget } from './execution.ts';
 import type { GenerationConfig } from '../config.ts';
-import type { GenerationStore } from './store.ts';
+import type { GenerationStore, ImageAdmissionResult } from './store.ts';
 import { GenerationFiles } from './files.ts';
 import { createImageDecoder } from './decode.ts';
 import { createPublicHttpsDownloader } from '../../integrations/outbound/http.ts';
@@ -170,7 +170,7 @@ export async function createGenerationService(
       target: string | ImageRouteTarget,
       parameters: ImageRequestParameters,
       invocation?: { signal: AbortSignal } | 'workbench',
-      persist?: AdmissionTransaction<string>,
+      persist?: AdmissionTransaction<ImageAdmissionResult>,
     ) {
       return admit(async () => {
         const job = await create(

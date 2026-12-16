@@ -57,12 +57,13 @@ it('reconciles interrupted provider admission by request, then shows media only 
   const lost = await f.call('/turns', body);
   expect(lost.status).toBeGreaterThanOrEqual(500);
   const { rows } = await f.pool.query(
-    'SELECT id,task_id,session_id FROM mio_creation_turns WHERE request_id=$1',
+    'SELECT id,task_id,session_id,input_snapshot FROM mio_creation_turns WHERE request_id=$1',
     [requestId],
   );
   expect(rows).toHaveLength(1);
   const pending = rows[0];
   expect(pending.task_id).toBeNull();
+  expect(pending.input_snapshot).toEqual({ ...f.audioInput, parameters: {} });
   const jobs = await f.providerPool.query(
     `SELECT id,input->>'source' AS source FROM mio_audio_jobs WHERE request_id=$1`,
     [requestId],
@@ -84,12 +85,23 @@ it('reconciles interrupted provider admission by request, then shows media only 
     sequence: 1,
     mediaType: 'audio',
     taskId: jobId,
-    state: 'ready',
+    state: 'materializing',
     input: { ...f.audioInput, parameters: { speed: 1, volume: 1, pitch: 0, format: 'wav' } },
-    cards: [{ status: 'ready', type: 'audio', index: 0 }],
+    cards: [{ status: 'materializing', type: 'audio', index: 0, recoverable: false }],
   });
   expect(turn.cards[0]).not.toHaveProperty('assetId');
   expect(turn.cards[0]).not.toHaveProperty('audioUrl');
+  expect(turn.cards[0]).not.toHaveProperty('historyId');
+  const delivery = () =>
+    f.providerPool.query(
+      'SELECT delivered_at FROM mio_audio_asset_outbox WHERE owner_id=$1 AND event_id=$2',
+      [f.ownerId, jobId],
+    );
+  expect((await delivery()).rows).toEqual([{ delivered_at: null }]);
+  expect(await (await f.call('/turns/active')).json()).toEqual({ items: [turn], nextCursor: null });
+  const blocked = await f.call('/sessions/' + session.id, {}, 'DELETE');
+  expect(blocked.status).toBe(409);
+  expect(await blocked.json()).toMatchObject({ error: { code: 'SESSION_HAS_ACTIVE_TASKS' } });
   const linked = await f.pool.query(
     'SELECT task_id,input_snapshot FROM mio_creation_turns WHERE request_id=$1',
     [requestId],
@@ -99,6 +111,8 @@ it('reconciles interrupted provider admission by request, then shows media only 
   ]);
   expect(JSON.stringify(linked.rows)).not.toMatch(/fixture-upstream|upstreamVoiceId|https?:/);
   await f.deliver();
+  expect((await delivery()).rows).toEqual([{ delivered_at: expect.any(Date) }]);
+  expect(await (await f.call('/turns/active')).json()).toEqual({ items: [], nextCursor: null });
   const watched = await (await f.call('/turns/active?watchTurnIds=' + turn.id)).json();
   expect(watched).toMatchObject({
     items: [
@@ -108,6 +122,7 @@ it('reconciles interrupted provider admission by request, then shows media only 
         cards: [
           {
             index: 0,
+            status: 'ready',
             historyId: expect.any(String),
             assetId: expect.any(String),
             audioUrl: expect.any(String),
@@ -130,6 +145,46 @@ it('reconciles interrupted provider admission by request, then shows media only 
   expect(f.submitAudio).toHaveBeenCalledTimes(1);
 });
 
+it('reconciles a delivered audio job on delete without a preceding turn read or another submission', async () => {
+  const f = await creationFixture();
+  const create = f.audio.createJob;
+  const admission = vi.spyOn(f.audio, 'createJob').mockImplementationOnce(async (...args) => {
+    await create(...args);
+    throw new Error('interrupted before linking the provider receipt');
+  });
+  const input = { ...f.audioInput, parameters: { speed: 1.2, pitch: 2 } };
+  const requestId = randomUUID();
+  const response = await f.call('/turns', { kind: 'audio.generate', requestId, input });
+  expect(response.status).toBe(503);
+  const read = async () =>
+    (
+      await f.pool.query(
+        'SELECT session_id,task_id,input_snapshot FROM mio_creation_turns WHERE request_id=$1',
+        [requestId],
+      )
+    ).rows[0];
+  const pending = await read();
+  expect(pending.task_id).toBeNull();
+  expect(pending.input_snapshot).toEqual(input);
+  const jobId = (
+    await f.providerPool.query('SELECT id FROM mio_audio_jobs WHERE request_id=$1', [requestId])
+  ).rows[0].id;
+  await vi.waitFor(
+    async () => expect(await f.audio.get(f.actor, jobId)).toMatchObject({ status: 'ready' }),
+    { timeout: 6000 },
+  );
+  await f.deliver();
+  const removed = await f.call('/sessions/' + pending.session_id, {}, 'DELETE');
+  expect(removed.status).toBe(200);
+  expect(await read()).toEqual({
+    session_id: pending.session_id,
+    task_id: jobId,
+    input_snapshot: { ...input, parameters: { ...input.parameters, volume: 1, format: 'wav' } },
+  });
+  expect(admission).toHaveBeenCalledTimes(1);
+  expect(f.submitAudio).toHaveBeenCalledTimes(1);
+});
+
 it('locks a pending audio turn against deletion and resolves it through the session read path', async () => {
   const f = await creationFixture();
   const create = f.audio.createJob;
@@ -149,7 +204,13 @@ it('locks a pending audio turn against deletion and resolves it through the sess
     expect(pending.rows).toEqual([
       { id: expect.any(String), session_id: expect.any(String), task_id: null },
     ]);
-    const unresolved = { id: pending.rows[0].id, taskId: null, state: 'unknown' };
+    const unresolved = {
+      id: pending.rows[0].id,
+      taskId: null,
+      state: 'unknown',
+      input: { ...f.audioInput, parameters: {} },
+      cards: [{ status: 'unknown', recoverable: false }],
+    };
     const duplicate = await f.call('/turns', body);
     expect(duplicate.status).toBe(202);
     expect(await duplicate.json()).toMatchObject({ turn: unresolved });
@@ -201,7 +262,11 @@ it('cannot reconcile a pending turn against a direct workbench TTS request with 
     const response = await f.call('/turns/by-request/' + requestId);
     expect(response.status).toBe(200);
     const receipt = await response.json();
-    expect(receipt.turn).toMatchObject({ taskId: null, state: 'unknown', input: {} });
+    expect(receipt.turn).toMatchObject({
+      taskId: null,
+      state: 'unknown',
+      input: { ...input, parameters: {} },
+    });
     expect(JSON.stringify(receipt)).not.toContain(direct.job.jobId);
   } finally {
     release.resolve();

@@ -170,10 +170,14 @@ export function createAudioStore(
     atCapacity,
     async workbenchJobs(owner: string, requestIds: readonly string[] | 'active') {
       const active = requestIds === 'active';
+      const pending = `(j.status IN ('queued','submitted','materializing','unknown')
+        OR (j.status='ready' AND EXISTS (
+          SELECT 1 FROM mio_audio_asset_outbox o
+          WHERE o.event_id=j.id AND o.owner_id=j.owner_id AND o.delivered_at IS NULL)))`;
       const result = await query<AudioJobViewRow & { request_id: string }>(
-        `SELECT request_id,${viewColumns} FROM mio_audio_jobs
+        `SELECT request_id,${viewColumns} FROM mio_audio_jobs j
          WHERE owner_id=$1 AND kind='tts' AND input->>'source'='workbench' AND input ? 'creationTurnId'
-           AND ${active ? "status IN ('queued','submitted','materializing','unknown')" : 'request_id=ANY($2::uuid[])'}`,
+           AND ${active ? pending : 'request_id=ANY($2::uuid[])'}`,
         active ? [owner] : [owner, requestIds],
       );
       return result.rows;
@@ -807,7 +811,7 @@ async function publish(q: AudioQuery, job: AudioJobRow, inspection: AudioInspect
         : []),
     ],
   };
-  const eventId = history === undefined ? undefined : job.id;
+  const eventId = workbench || history !== undefined ? job.id : undefined;
   if (cloneUsable && voiceRef !== null)
     await enqueueAudioVoiceAssets(q, voiceRef, { event, eventId });
   else await enqueueAudioAssetEvent(q, event, eventId);

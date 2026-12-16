@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import { parseSubmission } from '../../src/creation-sessions/input.ts';
 import { creationFixture } from './fixture.ts';
 
 async function rejected(response: Response, status: number, code?: string) {
@@ -245,6 +246,114 @@ it('serializes a competing append and deletion, leaving no active job in a delet
     expect(jobs.rows).toEqual([]);
     await rejected(await f.call(path + '/turns'), 404, 'SESSION_NOT_FOUND');
   }
+});
+
+it.each(['image.generate', 'video.generate'] as const)(
+  'rejects a direct %s winner both inside the admission transaction and on early replay',
+  async (kind) => {
+    const f = await creationFixture();
+    const requestId = randomUUID();
+    const body = {
+      kind,
+      requestId,
+      input: kind === 'image.generate' ? f.imageInput : f.videoInput,
+    };
+    const direct = parseSubmission(body);
+    // The first lookup has missed. Admit the direct request before the session takes its write lock.
+    if (direct.kind === 'image.generate') {
+      const snapshot = f.provider.snapshotImage;
+      vi.spyOn(f.provider, 'snapshotImage').mockImplementationOnce(async (...args) => {
+        await f.images.createImage(f.actor, requestId, direct.target, direct.input, 'workbench');
+        return snapshot(...args);
+      });
+    } else if (direct.kind === 'video.generate') {
+      const snapshot = f.provider.videoAdmission;
+      vi.spyOn(f.provider, 'videoAdmission').mockImplementationOnce(async (...args) => {
+        await f.videos.create(f.actor, direct.input, undefined, {
+          source: 'workbench',
+          certifiedSlots: direct.certifiedSlots,
+        });
+        return snapshot(...args);
+      });
+    }
+    await rejected(await f.call('/turns', body), 409, 'IDEMPOTENCY_CONFLICT');
+    await rejected(await f.call('/turns', body), 409, 'IDEMPOTENCY_CONFLICT');
+    await rejected(await f.call('/turns/by-request/' + requestId), 404, 'TURN_NOT_FOUND');
+    expect(
+      (
+        await f.pool.query(
+          `SELECT request_id FROM mio_image_jobs UNION ALL SELECT request_id FROM mio_video_jobs`,
+        )
+      ).rows,
+    ).toEqual([{ request_id: requestId }]);
+    expect(
+      (
+        await f.pool.query(
+          'SELECT id FROM mio_creation_sessions UNION ALL SELECT id FROM mio_creation_turns',
+        )
+      ).rows,
+    ).toEqual([]);
+  },
+);
+
+it('distinguishes deletion between commit and submit lookup from a missing or conflicting request', async () => {
+  const f = await creationFixture();
+  const body = { kind: 'image.generate', requestId: randomUUID(), input: f.imageInput };
+  const create = f.images.createImage;
+  vi.spyOn(f.images, 'createImage').mockImplementationOnce(async (...args) => {
+    const job = await create(...args);
+    const { rows } = await f.pool.query(
+      'SELECT id,session_id FROM mio_creation_turns WHERE request_id=$1',
+      [body.requestId],
+    );
+    await f.settled(rows[0].id, 'completed');
+    const removed = await f.call('/sessions/' + rows[0].session_id, {}, 'DELETE');
+    expect(removed.status).toBe(200);
+    return job;
+  });
+  await rejected(await f.call('/turns', body), 409, 'SESSION_DELETED');
+  await rejected(
+    await f.call('/turns', {
+      ...body,
+      input: { ...f.imageInput, parameters: { prompt: '另一张图' } },
+    }),
+    409,
+    'SESSION_DELETED',
+  );
+  await rejected(await f.call('/turns/by-request/' + body.requestId), 404, 'TURN_NOT_FOUND');
+  expect(f.transport).toHaveBeenCalledTimes(1);
+});
+
+it.each(['before', 'after'] as const)(
+  'reports deletion %s asset resolution during a committed turn replay',
+  async (timing) => {
+    const f = await creationFixture();
+    const body = { kind: 'image.generate', requestId: randomUUID(), input: f.imageInput };
+    const { turn, session } = await (await f.call('/turns', body)).json();
+    await f.settled(turn.id, 'completed');
+    const remove = () => f.call('/sessions/' + session.id, {}, 'DELETE');
+    const resolve = f.service.resolve;
+    vi.spyOn(f.service, 'resolve').mockImplementationOnce(async (...args) => {
+      if (timing === 'before') expect((await remove()).status).toBe(200);
+      const assets = await resolve(...args);
+      if (timing === 'after') expect((await remove()).status).toBe(200);
+      return assets;
+    });
+    await rejected(await f.call('/turns', body), 409, 'SESSION_DELETED');
+    await rejected(await f.call('/turns/' + turn.id), 404, 'TURN_NOT_FOUND');
+    expect(f.transport).toHaveBeenCalledTimes(1);
+  },
+);
+
+it('preserves a real asset failure on replay while the session is still visible', async () => {
+  const f = await creationFixture();
+  const body = { kind: 'image.generate', requestId: randomUUID(), input: f.imageInput };
+  const { turn } = await (await f.call('/turns', body)).json();
+  await f.settled(turn.id, 'completed');
+  vi.spyOn(f.store, 'resolve').mockResolvedValueOnce([]);
+  await rejected(await f.call('/turns', body), 503, 'ASSET_UNAVAILABLE');
+  expect((await f.call('/turns', body)).status).toBe(202);
+  expect(f.transport).toHaveBeenCalledTimes(1);
 });
 
 it('rolls back image or video admission if the turn write fails after inserting its job', async () => {

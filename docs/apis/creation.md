@@ -13,7 +13,7 @@
 - `input` 为准入时生效的公开参数。输入参考按原顺序放入 `input.references`，每项携带 `assetId` 或 `materialId`，按实际媒体保留 `mediaType` 和 `role`。主体参考保留主体名称 `name`。首尾帧的角色分别为 `first_frame` 和 `last_frame`。读取时同批签出可用的 `thumbnailUrl`，图片缺少缩略图时使用原图，视频使用封面。重新编辑时可按 [turnId 重签](assets.md#post-apiv1assetsresolve)。
 - `cards` 按 `index` 从 0 排到 `expectedCount - 1`。槽位数以轮次受理时的记录为准，图片使用准入张数，配音与视频各为 1。卡片基础字段为 `{id,index,type,status}`，`id` 由轮次 ID 和索引组成，`type` 与 `mediaType` 同为 `image`、`video` 或 `audio`。
 - 同一账号、生产方、任务和输出索引的活动历史返回 `status="ready"`、`historyId`、`assetId`、`previewUrl`、`originalUrl`，按媒体和已有元数据补充 `posterUrl`、`thumbnailUrl`、`videoUrl`、`audioUrl`、`width`、`height`、`durationSeconds`。回收或彻底删除时只保留基础字段，`status="deleted"`。恢复后原槽位重新可见。
-- 没有历史的槽位沿用实际任务状态，按底层结果返回 `errorCode` 和 `recoverable`。配音进入 `ready` 后，须等资产事件写入历史才会获得播放地址。查询、重放和刷新均不派发生成。任务为 `unknown` 时保留原请求号对账。
+- 没有历史的槽位按底层结果返回 `errorCode` 和 `recoverable`。轮次为 `partial` 时，未产出历史的槽位标为 `failed`。配音任务已就绪但历史尚未写入时，轮次和卡片均为 `materializing`，资产事件投递前仍计入在途。其余空槽沿用任务状态。查询、重放和刷新均不派发生成。
 
 ## GET /api/v1/creation/sessions
 
@@ -49,7 +49,7 @@
 
 错误：会话不存在、无权或已删除返回 `404 SESSION_NOT_FOUND`。有在途、待确认的任务或尚未关联任务的配音轮次时，返回 `409 SESSION_HAS_ACTIVE_TASKS`。
 
-副作用：与追加轮次共用会话行锁。标记删除并在同一事务中释放所有轮次的输入持有。生成历史、回收站记录和个人库副本保留。
+副作用：删除前按原请求号核对本会话中尚未关联任务的配音轮次，回填已受理的任务。再与追加轮次共用会话行锁，复查在途和未关联任务。允许删除时，在同一事务中标记删除并释放所有轮次的输入持有。生成历史、回收站记录和个人库副本保留。
 
 ## GET /api/v1/creation/sessions/{id}/turns
 
@@ -93,7 +93,7 @@
 
 输入：路径中的客户端提交请求号，无查询参数。
 
-成功：200 `{requestId,session,turn}`，可用于找回提交回执。还没有供应商库受理记录的配音占位返回 `taskId:null`、`state:"unknown"` 和空的 `input`。
+成功：200 `{requestId,session,turn}`。还没有供应商库受理记录的配音占位返回 `taskId:null`、`state:"unknown"`，卡片为 `recoverable:false`。`input` 保留已解析的模型、音色、文本、标准模式和参数。找到同一轮次的受理记录后，按任务回填标识与生效参数。
 
 错误：找不到本人可见轮次返回 `404 TURN_NOT_FOUND`。
 
@@ -113,6 +113,6 @@
 
 成功：202 `{requestId,session,turn}`。同一账号及请求号、相同提交内容回放原会话和轮次，状态和媒体按读取时更新。默认标题折叠提示词或配音文本中的空白并取前 30 个码点，无文字时使用媒体类型与 UTC 时间。
 
-错误：非法正文返回 400。异参复用请求号返回 `409 IDEMPOTENCY_CONFLICT`。显式指定不可见或已删除的会话返回 `409 SESSION_DELETED`。本人未删除会话已满 100 个时新建返回 `409 SESSION_LIMIT_REACHED`。模型、资产、音色、认证素材和并发限额沿用各生成服务的业务错误。
+错误：非法正文返回 400。异参复用请求号，或同号直连图像、视频任务已受理且没有对应会话轮次时，返回 `409 IDEMPOTENCY_CONFLICT`。显式指定不可见的会话或提交查回时会话已删除，返回 `409 SESSION_DELETED`。本人未删除会话已满 100 个时新建返回 `409 SESSION_LIMIT_REACHED`。模型、资产、音色、认证素材和并发限额沿用各生成服务的业务错误。
 
 副作用：图像和视频在资产库同一事务内锁定会话、分配序号、写入任务与轮次，接管直接引用的本人输入资产。配音先在资产库占位，再以原请求号在供应商库受理，最后关联轮次。前置 4xx 拒绝时清除占位及因此产生的空会话。中断后以原请求号查回，不重复派发。三类任务均按工作台来源登记已有生成历史。

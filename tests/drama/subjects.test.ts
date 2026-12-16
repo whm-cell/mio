@@ -3054,6 +3054,14 @@ it('sends the six-layer three_view compiler upstream while candidates, task view
   expect(candidates.items[0]).toMatchObject({
     displayPrompt: s.displayPrompt,
     source: 'generated',
+    generation: {
+      modelRef,
+      modelName: 'gpt-image-2',
+      ratio: null,
+      resolution: null,
+      generationMode: 'three_view',
+      references: [],
+    },
   });
   const history = await json<{ items: { id: string; displayPrompt: string | null }[] }>(
     await call(`${path(s.id)}/generation-history`),
@@ -3088,9 +3096,12 @@ it('sends the six-layer three_view compiler upstream while candidates, task view
     202,
   );
   expect((await task(p.id, modelEdit.id)).state).toBe('succeeded');
-  expect(
-    (await json<{ items: CandidateRow[] }>(await call(`${path(s.id)}/candidates`))).items,
-  ).toHaveLength(3);
+  const afterEdits = await json<{ items: CandidateRow[] }>(await call(path(s.id) + '/candidates'));
+  expect(afterEdits.items).toHaveLength(3);
+  for (const item of afterEdits.items.slice(1)) {
+    expect(item).toMatchObject({ source: 'edited', generation: null });
+    expect(new Date(item.createdAt).toISOString()).toBe(item.createdAt);
+  }
   const editedHistory = await json<{ items: { displayPrompt: string | null }[] }>(
     await call(`${path(s.id)}/generation-history`),
   );
@@ -3404,6 +3415,13 @@ it('isolates four deletion kinds and preserves adopted media through history pur
   const history = await f.history(original);
   const selected = await candidate(s.id, original, 'library_selected');
   const upload = await candidate(s.id, await f.asset());
+  const initial = await json<{ items: CandidateRow[] }>(await call(path(s.id) + '/candidates'));
+  expect(initial.items).toMatchObject([
+    { source: 'library_selected', generation: null },
+    { source: 'project_upload', generation: null },
+  ]);
+  for (const item of initial.items)
+    expect(new Date(item.createdAt).toISOString()).toBe(item.createdAt);
   await json(
     await call(
       `${path(s.id)}/primary`,
@@ -3882,6 +3900,9 @@ it('filters finalized subjects at batch admission and keeps other successes when
     );
     expect(f.imageTransport.mock.calls.length - before).toBe(1);
     expect((await get(good.id)).primaryCandidateId).toBeNull();
+    expect(await json(await call(path(good.id) + '/candidates'))).toMatchObject({
+      items: [{ generation: { modelRef, generationMode: good.generationMode, references: [] } }],
+    });
     expect(
       await json(await call(`/api/v1/drama-projects/${p.id}/subject-generations`, input), 202),
     ).toMatchObject({ id: admitted.id });

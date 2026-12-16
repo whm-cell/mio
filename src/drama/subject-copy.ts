@@ -93,9 +93,9 @@ export async function restoreSubjects(
     [ownerId, projectId, JSON.stringify(snapshot.subjects)],
   );
   await client.query(
-    `INSERT INTO mio_drama_subject_candidates(id,owner_id,project_id,subject_id,asset_id,source,display_prompt)
-    SELECT c.id,$1,$2,c."subjectId",c."assetId",c.source,c."displayPrompt"
-    FROM jsonb_to_recordset($3::jsonb) c(id uuid,"subjectId" uuid,"assetId" uuid,source text,"displayPrompt" text)`,
+    `INSERT INTO mio_drama_subject_candidates(id,owner_id,project_id,subject_id,asset_id,source,display_prompt,generation_snapshot)
+    SELECT c.id,$1,$2,c."subjectId",c."assetId",c.source,c."displayPrompt",c.generation
+    FROM jsonb_to_recordset($3::jsonb) c(id uuid,"subjectId" uuid,"assetId" uuid,source text,"displayPrompt" text,generation jsonb)`,
     [ownerId, projectId, JSON.stringify(snapshot.candidates)],
   );
   await client.query(

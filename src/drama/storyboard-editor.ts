@@ -28,7 +28,7 @@ import { copiedShotMedia, insertCopiedShotMedia, syncCopiedShotMedia } from './s
 import { shotDirectorMeta } from './storyboard-contracts.ts';
 import type {
   ShotCandidateInput,
-  ShotCandidateRow,
+  ShotCandidate,
   ShotCreateInput,
   ShotFields,
   ShotFinalInput,
@@ -308,7 +308,7 @@ export class StoryboardEditor {
         finalImageCandidateId: shot.finalImageCandidateId,
         finalVideoCandidateId: shot.finalVideoCandidateId,
         items: (
-          await client.query<ShotCandidateRow>(
+          await client.query<ShotCandidate>(
             `SELECT ${shotCandidateColumns} FROM mio_drama_shot_candidates
             WHERE shot_id=$1 ORDER BY created_at,id`,
             [shot.id],

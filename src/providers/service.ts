@@ -418,6 +418,8 @@ export function createProviderService(
       return {
         ...imageAccountSnapshot(row),
         ...imageModelSnapshot(model.raw_model_id, model.model_key, adaptation),
+        // Same precedence as the catalog, including an explicit empty personal override.
+        modelName: row.models[0]?.display_name ?? model.display_label ?? model.raw_model_id,
       };
     },
     async snapshotSceneImage(

@@ -15,7 +15,7 @@ import type {
 import type { StoryboardStore } from './storyboard-store.ts';
 import type { DramaImages } from './subject-images.ts';
 
-type ImageReceipt = Awaited<ReturnType<DramaImages['getImage']>>;
+type ImageReceipt = Awaited<ReturnType<DramaImages['getBusinessImage']>>;
 type Outcome = Pick<MediaDispatch, 'status' | 'errorCode'>;
 
 function aggregate(items: readonly Outcome[]): Outcome {
@@ -109,6 +109,14 @@ export class ShotMediaResults {
                 displayPrompt: target.history.displayPrompt,
                 taskId: task.id,
                 outputIndex: output.index,
+                generation:
+                  target.references === undefined
+                    ? null
+                    : {
+                        ...job.execution,
+                        completedAt: output.completedAt,
+                        references: target.references,
+                      },
               })),
             );
       if (shot !== null && candidates.length !== 0) await this.storyboards.touchShot(client, shot);

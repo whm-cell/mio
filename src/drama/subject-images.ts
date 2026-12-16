@@ -5,7 +5,7 @@ import { DramaError } from './contracts.ts';
 import { checkRevision } from './database.ts';
 import type { SubjectStore } from './subjects.ts';
 import { subjectColumns, syncSubjectReferences } from './subjects.ts';
-import { appendCandidate, candidateColumns } from './subject-media.ts';
+import { appendCandidate } from './subject-media.ts';
 import { taskColumns, taskView } from './tasks.ts';
 import { compileSubjectPrompt } from './subject-compiler.ts';
 import { syncDramaReferences } from './references.ts';
@@ -27,7 +27,13 @@ import type {
   SubjectRow,
 } from './subject-contracts.ts';
 
-export type DramaImages = Pick<GenerationService, 'createBusinessImage' | 'getImage' | 'findImage'>;
+export type DramaImages = Pick<
+  GenerationService,
+  'createBusinessImage' | 'getBusinessImage' | 'findImage'
+>;
+export type DramaImageReceipt = Awaited<
+  ReturnType<DramaImages['createBusinessImage' | 'getBusinessImage']>
+>;
 
 /** Durable domain admission freezes business prompts/references; the existing image service owns all provider work. */
 export class SubjectImageStore {
@@ -85,8 +91,10 @@ export class SubjectImageStore {
         const style = await db.style(client, ownerId, project.visualStyle);
         const targets = selected.map((subject): SubjectImageTarget => {
           const imageAssetIds = bySubject.get(subject.id) ?? [];
+          const generationMode = input.generationMode ?? subject.generationMode;
           return {
             subjectId: subject.id,
+            generationMode,
             revision: subject.revision,
             projectRevision: project.revision,
             requestId: createId(),
@@ -96,7 +104,7 @@ export class SubjectImageStore {
               prompt: compileSubjectPrompt(
                 subject,
                 style.spec ?? style.profile,
-                input.generationMode ?? subject.generationMode,
+                generationMode,
                 imageAssetIds.length > 0,
               ),
               ...(imageAssetIds.length === 0 ? {} : { imageAssetIds }),
@@ -151,8 +159,8 @@ export class SubjectImageStore {
           const { subject, project } = await this.subjects.snapshot(client, ownerId, id, true);
           checkRevision(subject.revision, input.baseRevision);
           const source = (
-            await client.query<CandidateRow>(
-              `SELECT ${candidateColumns} FROM mio_drama_subject_candidates WHERE subject_id=$1 AND id=$2`,
+            await client.query<Pick<CandidateRow, 'assetId'>>(
+              `SELECT asset_id AS "assetId" FROM mio_drama_subject_candidates WHERE subject_id=$1 AND id=$2`,
               [id, input.candidateId],
             )
           ).rows[0];
@@ -287,7 +295,7 @@ export class SubjectImageStore {
     session: PoolClient,
     task: SubjectImageTaskRow,
     target: SubjectImageTarget,
-    job: Awaited<ReturnType<DramaImages['getImage']>>,
+    job: Awaited<ReturnType<DramaImages['getBusinessImage']>>,
     progress: readonly SubjectImageResult[],
   ) {
     const { db } = this.subjects;
@@ -308,6 +316,10 @@ export class SubjectImageStore {
       if (subject === undefined)
         await markHistorySourceDeleted(client, task.ownerId, target.history.context);
       if (!conflict) {
+        const references = (target.parameters.imageAssetIds ?? []).map((assetId) => ({
+          assetId,
+          role: 'reference_image' as const,
+        }));
         for (const output of job.outputs)
           candidateIds.push(
             (
@@ -317,6 +329,15 @@ export class SubjectImageStore {
                 displayPrompt: task.action === 'subject_edit' ? null : target.history.displayPrompt,
                 taskId: task.id,
                 outputIndex: output.index,
+                generation:
+                  target.generationMode === undefined
+                    ? null
+                    : {
+                        ...job.execution,
+                        generationMode: target.generationMode,
+                        completedAt: output.completedAt,
+                        references,
+                      },
               })
             ).id,
           );

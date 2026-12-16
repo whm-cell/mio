@@ -20,7 +20,7 @@ import type {
 import type { ShotAudioClipRow, ShotDialogue, ShotRow } from './storyboard-contracts.ts';
 import type { StoryboardStore } from './storyboard-store.ts';
 import { styleSections } from './subject-compiler.ts';
-import type { SubjectKind } from './subject-contracts.ts';
+import type { CandidateGenerationSnapshot, SubjectKind } from './subject-contracts.ts';
 
 export interface MediaSubject {
   readonly id: string;
@@ -200,13 +200,14 @@ function imageTarget(
 ): ShotImageTarget {
   const { creationForm } = shot;
   const override = input.promptOverride?.trim() || creationForm.imagePromptOverride?.trim();
-  const references = new Map<string, number>();
+  const indexes = new Map<string, number>();
+  const references: CandidateGenerationSnapshot['references'][number][] = [];
   const captions: string[] = [];
-  function add(assetId: string, label?: string) {
-    const existing = references.get(assetId);
+  function add(reference: CandidateGenerationSnapshot['references'][number], label?: string) {
+    const existing = indexes.get(reference.assetId);
     if (existing !== undefined) return existing;
-    const index = references.size + 1;
-    references.set(assetId, index);
+    const index = references.push(reference);
+    indexes.set(reference.assetId, index);
     if (label !== undefined) captions.push(`参考图${index}用于${label}。`);
     return index;
   }
@@ -217,7 +218,7 @@ function imageTarget(
       if (!subject) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'SUBJECT_NOT_FOUND');
       return subject.assetId === null
         ? subject.name
-        : `${subject.name}（参考图${add(subject.assetId)}）`;
+        : `${subject.name}（参考图${add({ assetId: subject.assetId, role: subject.kind, name: subject.name })}）`;
     });
 
   let body: string;
@@ -240,11 +241,19 @@ function imageTarget(
     for (const id of shot.subjectIds) {
       const subject = subjects.get(id);
       if (subject && subject.assetId !== null)
-        add(subject.assetId, `已定稿${subjectLabels[subject.kind]}${subject.name}`);
+        add(
+          { assetId: subject.assetId, role: subject.kind, name: subject.name },
+          `已定稿${subjectLabels[subject.kind]}${subject.name}`,
+        );
     }
   }
   for (const reference of creationForm.references) {
-    if (reference.mediaType === 'image') add(reference.assetId, reference.role ?? '草稿参考图');
+    if (reference.mediaType !== 'image') continue;
+    const name = reference.role?.trim();
+    add(
+      { assetId: reference.assetId, role: 'reference_image', ...(name ? { name } : {}) },
+      reference.role ?? '草稿参考图',
+    );
   }
   const [stylePrompt] = styleSections([style.spec?.coreDna ?? style.profile], body);
   const prompt = [
@@ -260,14 +269,18 @@ function imageTarget(
     shotId: shot.id,
     revision: shot.revision,
     requestId: createId(),
+    references,
     parameters: {
       ...input.parameters,
       prompt,
       operation: 'generate',
-      ...(references.size === 0 ? {} : { imageAssetIds: [...references.keys()] }),
+      ...(indexes.size === 0 ? {} : { imageAssetIds: [...indexes.keys()] }),
     },
     history: {
-      displayPrompt: override || shot.imagePrompt,
+      displayPrompt: replaceSubjectMentions(
+        override || shot.imagePrompt,
+        (id) => '@' + subjects.get(id)!.name,
+      ),
       context: shotHistoryContext(shot.projectId, shot.id),
       sourceLabel: '镜头生图',
       sourceSnapshot: { episodeId: shot.episodeId, shotNumber: shot.shotNumber },

@@ -543,7 +543,11 @@ it('lets the three service lanes claim and settle while every connection holds a
     runtime: { executeStructuredPrompt } as unknown as NonNullable<DramaPorts['runtime']>,
     images: () => ({
       createBusinessImage,
-      getImage: async () => receipt,
+      getBusinessImage: async () => ({
+        ...receipt,
+        outputs: [],
+        execution: { modelRef: 'fixture', modelName: 'fixture', ratio: null, resolution: null },
+      }),
       findImage: async () => receipt,
     }),
     objects: () =>

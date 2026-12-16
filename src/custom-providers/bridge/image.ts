@@ -68,6 +68,7 @@ export async function snapshotCustomImage(
   return {
     ...account,
     modelId: model.rawModelId,
+    modelName: model.displayName || model.rawModelId,
     modelKey: model.modelKey,
     vendor: route.vendor,
     profile: route.driver,

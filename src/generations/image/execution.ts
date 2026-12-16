@@ -13,6 +13,7 @@ export type ImageRouteTarget =
   | { readonly kind: 'scene'; readonly sceneKey: string };
 
 export interface FrozenImageCandidate {
+  readonly modelName: string;
   readonly modelKey: string;
   readonly modelRef: string;
   readonly modelId: string;
@@ -79,12 +80,22 @@ export function activateSceneCandidate(
 }
 
 export function imageCandidateAdmission(candidate: FrozenImageCandidate | FrozenSceneCandidate) {
-  const { modelKey, modelRef, modelId, vendor, profile, adaptationVersion, input, async } =
-    candidate;
+  const {
+    modelKey,
+    modelRef,
+    modelId,
+    modelName,
+    vendor,
+    profile,
+    adaptationVersion,
+    input,
+    async,
+  } = candidate;
   return {
     modelKey,
     modelRef,
     modelId,
+    modelName,
     vendor,
     profile,
     adaptationVersion,

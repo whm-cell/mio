@@ -4,7 +4,7 @@ import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
-import { epochMs, utcISOString } from '@mio/foundation/time';
+import { epochMs } from '@mio/foundation/time';
 import {
   IMAGE_GLOBAL_QUOTA,
   IMAGE_USER_QUOTA,
@@ -347,6 +347,37 @@ export class GenerationStore {
     };
   }
 
+  /** Project only the active admission and the matching per-output receipt. */
+  async getBusinessImage(owner: string, id: string) {
+    const { rows } = await this.pool.query<{
+      jobId: string;
+      status: string;
+      errorCode: string | null;
+      execution: {
+        modelRef: string;
+        modelName: string;
+        ratio: string | null;
+        resolution: string | null;
+      };
+      outputs: { index: number; assetId: string; completedAt: string }[];
+    }>(
+      `SELECT j.id AS "jobId", j.state AS status,
+        CASE WHEN j.state<>'processing' THEN j.error_code END AS "errorCode",
+        jsonb_build_object('modelRef',j.admitted->>'modelRef','modelName',j.admitted->>'modelName',
+          'ratio',j.command#>>'{input,aspect_ratio}','resolution',j.command#>>'{input,size}') AS execution,
+        COALESCE((
+          SELECT jsonb_agg(jsonb_build_object('index',o.output_index,'assetId',o.asset_id,
+            'completedAt',to_char(a.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
+            ORDER BY o.output_index)
+          FROM mio_image_outputs o JOIN mio_assets a ON a.id=o.asset_id WHERE o.job_id=j.id
+        ),'[]'::jsonb) AS outputs
+       FROM mio_image_jobs j WHERE j.owner_id=$1 AND j.id=$2`,
+      [owner, id],
+    );
+    if (!rows[0]) throw new GenerationError(HTTP_STATUS.NOT_FOUND, 'JOB_NOT_FOUND');
+    return rows[0];
+  }
+
   assetKeyUnavailable(owner: string, key: string): Promise<boolean> {
     return isAssetGcUnavailable(this.pool, owner, key);
   }
@@ -670,11 +701,12 @@ export class GenerationStore {
     const ids = pending.map(({ output }) => output.assetId ?? createId());
     const indexes = pending.map(({ index }) => index);
     await lockAssetOwner(client, row.owner_id);
-    await client.query(
+    const { rows: assets } = await client.query<{ completedAt: string }>(
       `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,source_etag,state,expires_at,staging_deleted_at,asset_kind)
        SELECT a.id,$1,'image-'||a.output_index,a.content_type,a.size_bytes,NULL,a.raw_key,a.etag,'ready',now(),now(),'derived'
        FROM unnest($2::uuid[],$3::integer[],$4::text[],$5::bigint[],$6::text[],$7::text[])
-       AS a(id,output_index,content_type,size_bytes,raw_key,etag)`,
+       AS a(id,output_index,content_type,size_bytes,raw_key,etag)
+       RETURNING to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "completedAt"`,
       [
         row.owner_id,
         ids,
@@ -759,7 +791,8 @@ export class GenerationStore {
       pending.map(({ index, output }, position) => ({
         outputIndex: index,
         assetId: ids[position]!,
-        completedAt: utcISOString(),
+        // All assets in this batch share the transaction's now().
+        completedAt: assets[0]!.completedAt,
         width: output.width ?? null,
         height: output.height ?? null,
       })),

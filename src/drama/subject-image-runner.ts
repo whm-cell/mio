@@ -8,7 +8,7 @@ import {
 import { observeMediaDispatch, outputUnavailable } from './media-dispatch.ts';
 import { withDramaTaskLock } from './media-task-lock.ts';
 import type { DramaTaskClient } from './media-task-lock.ts';
-import type { SubjectImageStore, DramaImages } from './subject-images.ts';
+import type { SubjectImageStore, DramaImages, DramaImageReceipt } from './subject-images.ts';
 import type { SubjectImageResult, SubjectImageTaskRow } from './subject-contracts.ts';
 import { taskColumns } from './tasks.ts';
 
@@ -146,7 +146,7 @@ export class SubjectImageRunner {
       }
 
       const wasProcessing = start || current.status === 'processing';
-      const result = await observeMediaDispatch(
+      const result = await observeMediaDispatch<DramaImageReceipt>(
         start
           ? () =>
               images.createBusinessImage(
@@ -160,7 +160,7 @@ export class SubjectImageRunner {
         () =>
           current.jobId === null
             ? images.findImage(actor, target.requestId)
-            : images.getImage(actor, current.jobId),
+            : images.getBusinessImage(actor, current.jobId),
         'IMAGE_ADMISSION_UNKNOWN',
       );
       const { job } = result;
@@ -171,7 +171,9 @@ export class SubjectImageRunner {
         ({ status, errorCode } = result);
       } else if (finished.has(job.status)) {
         try {
-          progress = await this.store.finishTarget(client, task, target, job, progress);
+          const receipt =
+            'execution' in job ? job : await images.getBusinessImage(actor, job.jobId);
+          progress = await this.store.finishTarget(client, task, target, receipt, progress);
           if (wasProcessing) processing--;
           continue;
         } catch (error) {

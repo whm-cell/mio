@@ -71,6 +71,7 @@ async function fixture() {
     });
     const { model } = await custom.createModel(owner, card.id, {
       rawModelId: 'shared-image-id',
+      displayName: '自定义图片模型',
       usage: 'image',
       driver,
       operation: 'image.generate',
@@ -158,6 +159,7 @@ it('persistently freezes the custom model, card, multipart endpoint and encrypte
       providerKind: 'custom',
       providerConfigId: card.id,
       modelRef: model.modelRef,
+      modelName: '自定义图片模型',
       endpoint: { baseUrl, authMode: 'x-api-key', allowLoopback: true },
       operation: 'image.edit',
     });

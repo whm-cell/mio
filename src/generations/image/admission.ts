@@ -792,6 +792,8 @@ export function createGenerationAdmission(
               ? routeIdentity
               : modelReference(modelKey);
         candidates.push({
+          // Scene bindings carry only the raw model ID. Drama generation selects a model directly.
+          modelName: 'modelRef' in candidate ? modelId : candidate.modelName,
           modelId,
           modelKey,
           vendor,

@@ -17,7 +17,7 @@ import type {
 } from './shot-media-contracts.ts';
 import { ShotMediaResults } from './shot-media-results.ts';
 import type { ShotMediaStore } from './shot-media.ts';
-import type { DramaImages } from './subject-images.ts';
+import type { DramaImages, DramaImageReceipt } from './subject-images.ts';
 import { taskColumns } from './tasks.ts';
 
 const log = createLogger('app', 'drama');
@@ -171,7 +171,7 @@ export class ShotMediaRunner {
       });
       if (progress[index]!.status === 'conflicted') return true;
     }
-    const found = await observeMediaDispatch(
+    const found = await observeMediaDispatch<DramaImageReceipt>(
       dispatch
         ? () =>
             images.createBusinessImage(
@@ -185,7 +185,7 @@ export class ShotMediaRunner {
       () =>
         result.jobId === null
           ? images.findImage(actor, target.requestId)
-          : images.getImage(actor, result.jobId),
+          : images.getBusinessImage(actor, result.jobId),
       'IMAGE_ADMISSION_UNKNOWN',
     );
     if (found.job === null) {
@@ -225,7 +225,8 @@ export class ShotMediaRunner {
       return true;
     }
     try {
-      await this.results.finishImage(client, task, progress, index, target, next, job);
+      const receipt = 'execution' in job ? job : await images.getBusinessImage(actor, job.jobId);
+      await this.results.finishImage(client, task, progress, index, target, next, receipt);
     } catch (error) {
       if (!outputUnavailable(error)) throw error;
       await this.results.save(client, task, progress, index, {

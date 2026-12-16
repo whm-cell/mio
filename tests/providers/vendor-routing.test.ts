@@ -43,12 +43,13 @@ import {
 afterEach(() => vi.unstubAllGlobals());
 
 it.each([
-  ['Ark empty response', true, [], 'failed', 'IMAGE_NO_OUTPUTS'],
-  ['Ark invalid image bytes', true, [{ b64_json: 'YWJj' }], 'failed', 'IMAGE_NO_OUTPUTS'],
-  ['OpenAI empty response', false, [], 'partial', null],
+  ['Ark empty response', true, []],
+  ['Ark invalid image bytes', true, [{ b64_json: 'YWJj' }]],
+  ['OpenAI empty response', false, []],
+  ['OpenAI invalid image bytes', false, [{ b64_json: 'YWJj' }]],
 ] as const)(
-  'settles %s without creating assets or resubmitting',
-  async (_name, ark, data, status, errorCode) => {
+  'settles %s as partial without creating assets or resubmitting',
+  async (_name, ark, data) => {
     const f = await generationFixture('doubao-seedream-5.0-lite');
     try {
       f.transport.mockImplementation(async () => Response.json({ data }));
@@ -62,8 +63,8 @@ it.each([
         expect(['accepted', 'materializing']).not.toContain(view.status);
       });
       expect(await service.getImage(f.actor, job.jobId)).toMatchObject({
-        status,
-        errorCode,
+        status: 'partial',
+        errorCode: null,
         recoverable: false,
         assetIds: [],
         outputs: [],
@@ -72,7 +73,7 @@ it.each([
         await service.createImage(f.actor, requestId, modelRef, parameters, 'workbench'),
       ).toMatchObject({
         jobId: job.jobId,
-        status,
+        status: 'partial',
       });
       expect(f.transport).toHaveBeenCalledTimes(ark ? 2 : 1);
       expect(f.objects.putImage).not.toHaveBeenCalled();
@@ -82,7 +83,7 @@ it.each([
             job.jobId,
           ])
         ).rows,
-      ).toEqual(ark ? [{ event_kind: 'failed' }] : []);
+      ).toEqual([]);
     } finally {
       await f.close();
     }

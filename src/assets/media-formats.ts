@@ -162,6 +162,12 @@ export const SAMPLE_INPUT_TYPES = [
   'audio/mp4',
 ] as const satisfies readonly MediaFormat['canonicalMime'][];
 
+export const BASE_UPLOAD_TYPES: ReadonlySet<string> = new Set([
+  ...IMAGE_INPUT_TYPES,
+  ...videoInputs,
+  ...audioInputs,
+]);
+
 /** For explicit migration and template seeds only. Live routes must declare each list. */
 export function legacyVideoInputs(spec: {
   maxImages: number;

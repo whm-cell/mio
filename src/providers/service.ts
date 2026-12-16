@@ -597,6 +597,10 @@ export function createProviderService(
       assertOpen();
       await store.recordVerification(actor.userId, snapshot, evidence);
     },
+    enabledInputTypes() {
+      assertOpen();
+      return store.enabledInputTypes();
+    },
     importRouteEntries,
     async importRoutes(input: unknown, actor?: RouteRevisionActor) {
       return importRouteEntries(validateRouteImportPayload(input), actor);

@@ -1,4 +1,4 @@
-import { mediaExtension } from '../assets/contracts.ts';
+import { mediaFormat, canonicalStoredMime } from '../assets/media-formats.ts';
 import type { DownloadFile, DownloadFolder } from './download-contracts.ts';
 
 const pathBytes = 240;
@@ -18,17 +18,15 @@ const extensions = new Map([
   ['image/x-icon', 'ico'],
   ['audio/x-ms-wma', 'wma'],
   ['video/x-ms-wmv', 'wmv'],
-  ['video/x-matroska', 'mkv'],
-  ['video/x-msvideo', 'avi'],
   ['audio/x-aiff', 'aiff'],
-  ['image/tiff', 'tiff'],
   ['audio/x-flac', 'flac'],
 ]);
 
 export function downloadName(name: string, contentType: string): string {
-  const mime = contentType.toLowerCase();
+  const mime = canonicalStoredMime(contentType);
+  const format = mediaFormat(mime);
   const extension =
-    mediaExtension(mime) ??
+    format?.extensions[0].slice(1) ??
     extensions.get(mime) ??
     /^(?:image|video|audio)\/([a-z0-9]{1,12})$/.exec(mime)?.[1];
   if (extension === undefined) return /^[.\s]*$/u.test(name) ? '_' : name;
@@ -37,7 +35,7 @@ export function downloadName(name: string, contentType: string): string {
   const stem = dot > 0 ? name.slice(0, dot) : name;
   const existing = inputSuffix.toLowerCase();
   const suffix =
-    existing === extension || (extension === 'jpg' && existing === 'jpeg')
+    existing === extension || format?.extensions.some((ext) => ext === '.' + existing)
       ? inputSuffix
       : extension;
   return `${/^[.\s]*$/u.test(stem) ? '_' : stem}.${suffix}`;

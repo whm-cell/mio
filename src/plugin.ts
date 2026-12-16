@@ -453,6 +453,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           derivativesEnabled,
           true,
           wakeDerivatives,
+          providerConfig ? () => onelinkProviders!.enabledInputTypes() : undefined,
         ));
         canvasStore = await openCanvasStore(assetConfig.databaseURL, Boolean(computeConfig));
         const canvas = canvasStore;

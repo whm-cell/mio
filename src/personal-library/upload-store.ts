@@ -2,6 +2,7 @@ import type { Pool, PoolClient } from 'pg';
 import { createId } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { AssetError, isUploadRawKey, waitForObjectHead } from '../assets/contracts.ts';
+import { mediaFormat } from '../assets/media-formats.ts';
 import { enqueueVideoDerivativeIntents, thumbnailForReadyAsset } from '../assets/media-ready.ts';
 import type { AssetObjectStore } from '../assets/contracts.ts';
 import { handoffAssetBootstrap, lockAssetOwner } from '../asset-library/references.ts';
@@ -148,12 +149,7 @@ export class PersonalUploadStore {
         WHERE owner_id=$1 AND id=$2`,
         [ownerId, id, head.etag],
       );
-      const mediaType =
-        locked.content_type === 'video/mp4'
-          ? 'video'
-          : locked.content_type === 'audio/mpeg'
-            ? 'audio'
-            : 'image';
+      const { mediaType } = mediaFormat(locked.content_type)!;
       const item = (
         await client.query<ItemRow>(
           `INSERT INTO mio_personal_items(owner_id,folder_id,name,asset_id,media_type,source,width,height)

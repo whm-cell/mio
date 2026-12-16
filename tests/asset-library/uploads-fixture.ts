@@ -110,11 +110,11 @@ function controlledObjects() {
 }
 
 /** Every request uses isolated PostgreSQL and in-memory COS; no signed URL is fetched. */
-export async function uploadsFixture() {
+export async function uploadsFixture(readInputTypes?: () => Promise<readonly string[]>) {
   const f = await libraryFixture(true);
   const { stored, objects } = controlledObjects();
   const uploadStore = new PersonalUploadStore(f.pool, true);
-  const uploads = createPersonalUploads(uploadStore, objects);
+  const uploads = createPersonalUploads(uploadStore, objects, undefined, readInputTypes);
   // The generic service owns a separate pool; uploads.close() must not end f.pool.
   const assetStore = new AssetStore(new Pool({ connectionString: f.database.url }), true);
   const assets = createAssetService(assetStore, objects);

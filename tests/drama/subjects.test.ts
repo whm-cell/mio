@@ -53,6 +53,8 @@ beforeAll(async () => {
 afterAll(async () => {
   await f?.close();
 });
+const lastOriginalImage = () =>
+  f.objects.putImage.mock.calls.findLast(([key]) => !key.startsWith('mio/thumbnails/'))![1];
 const call = (
   path: string,
   body?: unknown,
@@ -3113,7 +3115,7 @@ it('outpaints only the selected subject candidate through the platform scene', a
     202,
   );
   expect(await task(p.id, generated.id)).toMatchObject({ state: 'succeeded' });
-  const original = Buffer.from(f.objects.putImage.mock.calls.at(-1)![1]);
+  const original = Buffer.from(lastOriginalImage());
   const candidates = async () =>
     (await json<{ items: CandidateRow[] }>(await call(`${subjectPath}/candidates`))).items;
   const [source] = await candidates();
@@ -3226,7 +3228,7 @@ it('admits masked subject edits through the platform scene and replays the accep
     202,
   );
   expect(await task(p.id, generated.id)).toMatchObject({ state: 'succeeded' });
-  const original = Buffer.from(f.objects.putImage.mock.calls.at(-1)![1]);
+  const original = Buffer.from(lastOriginalImage());
   const getCandidates = async () =>
     (await json<{ items: CandidateRow[] }>(await call(path(s.id) + '/candidates'))).items;
   const [source] = await getCandidates();
@@ -3294,7 +3296,7 @@ it('admits masked subject edits through the platform scene and replays the accep
       .raw()
       .toBuffer();
     expect([...sent]).toEqual([255, 255, 255, 0, 0, 0, 0, 255]);
-    const output = await sharp(f.objects.putImage.mock.calls.at(-1)![1]).raw().toBuffer();
+    const output = await sharp(lastOriginalImage()).raw().toBuffer();
     expect([...output]).toEqual([119, 153, 187, 255, 4, 5, 6, 255]);
     await f.pool.query(
       "UPDATE mio_provider_scene_bindings SET enabled=false,revision=2 WHERE scene_key='image.inpaint'",
@@ -3319,7 +3321,7 @@ it('upscales a subject candidate through the hosted scene using only its source 
     202,
   );
   expect(await task(p.id, generated.id)).toMatchObject({ state: 'succeeded' });
-  const sourceBytes = Buffer.from(f.objects.putImage.mock.calls.at(-1)![1]);
+  const sourceBytes = Buffer.from(lastOriginalImage());
   const candidates = async () =>
     (await json<{ items: CandidateRow[] }>(await call(path(s.id) + '/candidates'))).items;
   const [source] = await candidates();

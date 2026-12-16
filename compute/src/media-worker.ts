@@ -411,7 +411,6 @@ export class MediaWorker {
       release = await this.#slots.waitForOutputRecovery(execution.resource, signal, execution);
       this.#executionIds.set(attempt.command.attemptId, execution.executionId);
       const uploads = Object.entries(attempt.uploads);
-      const confirmed = uploads.filter(([, upload]) => upload.state === 'confirmed');
       for (const [name, upload] of uploads) {
         if (upload.state === 'intent') await this.#confirmUpload(attempt, name, signal);
       }
@@ -421,7 +420,6 @@ export class MediaWorker {
       }
       if (uploads.some(([, upload]) => upload.state === 'rejected'))
         throw new Error('EXECUTION_FAILED');
-      for (const [name] of confirmed) await this.#confirmUpload(attempt, name, signal);
       await this.#finish(attempt, signal, true);
     } catch (error) {
       if (this.#stop.aborted) throw error;
@@ -701,7 +699,7 @@ export class MediaWorker {
     const actual = digest ?? (await files.digest(file.name, signal));
     const prior = attempt.uploads[file.name];
     if (prior) {
-      // Recovery has already verified every recorded upload against COS.
+      // Recovery reconciles pending writes and retains durable receipts for confirmed ones.
       if (
         !prior.object ||
         prior.key !== key ||

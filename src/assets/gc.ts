@@ -584,6 +584,9 @@ async function hasLiveHolders(
   return Boolean(rowCount);
 }
 
+const companionSourceJoin = `LEFT JOIN mio_media_files src ON j.operation<>'video.derivatives'
+  AND f.role='poster' AND src.job_id=j.id AND src.role='primary'`;
+
 /** Look up exact persisted media members, including worker-owned playlists, segments and receipt key. */
 async function packFiles(
   client: PoolClient,
@@ -623,8 +626,7 @@ async function packFiles(
         ON input.owner_id=$1 AND input.id::text=source->>'assetId' AND input.raw_key=source->>'key'
         WHERE f.asset_id IS NULL AND input.state='ready') AS ready_inputs
       FROM manifests j LEFT JOIN mio_media_files f ON f.job_id=j.id
-      LEFT JOIN mio_media_files src ON j.operation='composition.render' AND f.role='poster'
-        AND src.job_id=j.id AND src.role='primary'
+      ${companionSourceJoin}
       LEFT JOIN mio_assets a ON a.owner_id=$1 AND a.id=f.asset_id AND a.raw_key=f.object_key
       ORDER BY j.id,f.ordinal,f.asset_id`,
       [ownerId, id],
@@ -728,15 +730,17 @@ async function freezeMediaAsset(
     crossDatabaseHolds.has(id) ||
     (await hasLiveHolders(client, ownerId, [id], tables, audioSource))
   ) {
-    // A registered derivative still belongs to its ready source. Look up only that attachment.
+    // A held derivative or companion poster still belongs to its ready source.
     const related =
       tables.has('mio_media_files') &&
       (
         await client.query(
           `SELECT 1 FROM mio_media_files f JOIN mio_media_jobs j ON j.id=f.job_id
-          JOIN mio_assets source ON source.id=NULLIF(j.inputs->0->>'assetId','')::uuid
+          ${companionSourceJoin}
+          JOIN mio_assets source ON source.id=CASE WHEN j.operation='video.derivatives'
+            THEN NULLIF(j.inputs->0->>'assetId','')::uuid ELSE src.asset_id END
           WHERE f.asset_id=$2 AND j.owner_id=$1 AND j.state='succeeded'
-            AND j.operation='video.derivatives' AND source.owner_id=$1 AND source.state='ready'`,
+            AND source.owner_id=$1 AND source.state='ready'`,
           [ownerId, id],
         )
       ).rowCount;

@@ -578,24 +578,42 @@ it('registers exported, composed, split and audio results but not subsidiary dat
   }
 });
 
-it.each([true, false])(
-  'publishes only the primary history and schedules missing previews for a composition with poster=%s',
-  async (companion) => {
+it.each([
+  ['composition.render', true],
+  ['composition.render', false],
+  ['video.mix', true],
+  ['video.mix', false],
+] as const)(
+  'publishes only the primary history and schedules missing previews for %s with poster=%s',
+  async (operation, companion) => {
     const f = await producers(true);
-    const job = await f.createMedia({
-      requestId: randomUUID(),
-      operation: 'composition.render',
-      inputs: [{ assetId: f.assetId }],
-      parameters: {
-        resolution: '720p',
-        durationSeconds: 1,
-        tracks: [{ kind: 'video', index: 0 }],
-        items: [{ kind: 'video', track: 0, inputIndex: 0, startSeconds: 0, durationSeconds: 1 }],
-      },
-    });
+    const request = { requestId: randomUUID(), inputs: [{ assetId: f.assetId }] };
+    const job = await f.createMedia(
+      operation === 'video.mix'
+        ? {
+            ...request,
+            operation,
+            parameters: {
+              seed: 1,
+              clips: [{ inputIndex: 0, startSeconds: 0, durationSeconds: 1 }],
+            },
+          }
+        : {
+            ...request,
+            operation,
+            parameters: {
+              resolution: '720p',
+              durationSeconds: 1,
+              tracks: [{ kind: 'video', index: 0 }],
+              items: [
+                { kind: 'video', track: 0, inputIndex: 0, startSeconds: 0, durationSeconds: 1 },
+              ],
+            },
+          },
+    );
     const poster = { name: 'poster.jpg', role: 'poster', contentType: 'image/jpeg' } as const;
     const output = f.success(job, [
-      { ...primary, name: 'composition.mp4' },
+      { ...primary, name: operation === 'video.mix' ? 'mix.mp4' : 'composition.mp4' },
       ...(companion ? [poster] : []),
     ]);
     await f.receiveMedia(output.result);
@@ -657,6 +675,33 @@ it.each([true, false])(
       );
       expect((await resolve()).posterUrl).toContain(derived.manifest.files[0]!.key);
     }
+  },
+);
+
+it.each([false, true])(
+  'keeps both intents for a segment and poster with extra primary=%s',
+  async (extraPrimary) => {
+    const f = await producers(true);
+    const job = await f.createMedia({
+      requestId: randomUUID(),
+      operation: 'video.split',
+      inputs: [{ assetId: f.assetId }],
+      parameters: { boundaries: [1] },
+    });
+    const output = f.success(job, [
+      { name: 'segment-0.mp4', role: 'segment', contentType: 'video/mp4' },
+      ...(extraPrimary ? [primary] : []),
+      { name: 'poster.jpg', role: 'poster', contentType: 'image/jpeg' },
+    ]);
+    await f.receiveMedia(output.result);
+    const intents = await f.pool.query(
+      `SELECT f.name, array_agg(i.profile ORDER BY i.profile) AS profiles
+       FROM mio_media_files f JOIN mio_asset_derivative_intents i ON i.asset_id=f.asset_id
+       WHERE f.job_id=$1 GROUP BY f.name ORDER BY f.name`,
+      [job.id],
+    );
+    const names = extraPrimary ? [primary.name, 'segment-0.mp4'] : ['segment-0.mp4'];
+    expect(intents.rows).toEqual(names.map((name) => ({ name, profiles: ['ordinary', 'poster'] })));
   },
 );
 

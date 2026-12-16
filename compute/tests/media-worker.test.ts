@@ -494,6 +494,58 @@ describe('durable media execution', () => {
     expect(store.puts.map((key) => key.split('/').at(-1))).toEqual(['audio.wav', 'manifest.json']);
     expect(journal.media.get(command.attemptId)!.phase).toBe('succeeded');
   });
+  it('recovers only the unknown upload and reuses two confirmed receipts before publishing the manifest', async () => {
+    const files = batchFiles.slice(0, 3);
+    const { worker, command, store, journal, events } = fixture(async (_command, ctx) => {
+      await ctx.run({
+        id: 'encode',
+        tool: 'ffmpeg',
+        outputs: files,
+        args: [
+          '-v',
+          'error',
+          '-i',
+          '@file:input-0',
+          ...files.flatMap(({ name }) => ['-map', '0:a:0', '-c:a', 'pcm_s16le', '@file:' + name]),
+        ],
+      });
+      return { files, data: {} };
+    });
+    const put = store.uploadMedia.bind(store);
+    const uploads = () => journal.media.get(command.attemptId)!.uploads;
+    const pending = files[2]!.name;
+    vi.spyOn(store, 'uploadMedia').mockImplementation(async (...args) => {
+      const receipt = await put(...args);
+      if (args[2] === pending) {
+        await vi.waitFor(() =>
+          expect(Object.values(uploads()).filter((u) => u.state === 'confirmed')).toHaveLength(2),
+        );
+        throw new Error('UPLOAD_UNKNOWN');
+      }
+      return receipt;
+    });
+    await worker.handle(command, () => {});
+    expect(events.at(-1)).toMatchObject({ state: 'reconciling', errorCode: 'UPLOAD_UNKNOWN' });
+    const before = uploads();
+    expect(files.map((f) => before[f.name]!.state)).toEqual(['confirmed', 'confirmed', 'intent']);
+    const head = vi.spyOn(store, 'headMedia');
+    const verify = vi.spyOn(store, 'verifyMedia');
+    const digest = vi.spyOn(MediaFiles.prototype, 'digest');
+    await worker.recover();
+    const manifestKey = mediaObjectPrefix(command.jobId, command.attemptId) + 'manifest.json';
+    expect(head.mock.calls.map(([key]) => key)).toEqual([before[pending]!.key, manifestKey]);
+    expect(verify.mock.calls.map(([key]) => key)).toEqual([before[pending]!.key]);
+    expect(digest.mock.calls.map(([name]) => name)).toEqual([
+      ...files.map((f) => f.name),
+      'manifest.json',
+    ]);
+    expect(store.puts).toHaveLength(4);
+    expect(store.puts.at(-1)).toBe(manifestKey);
+    const manifest = parseMediaManifest(store.objects.get(manifestKey)!);
+    expect(manifest.files).toEqual(files.map((f) => uploads()[f.name]!.object));
+    expect(events.at(-1)).toMatchObject({ state: 'succeeded', manifest: { key: manifestKey } });
+  });
+
   it('does not repeat an unknown PUT after a negative HEAD, including command redelivery', async () => {
     const { worker, command, store, events, control } = fixture();
     store.unknown = true;

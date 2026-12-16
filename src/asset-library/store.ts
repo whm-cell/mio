@@ -162,7 +162,7 @@ export class AssetLibraryStore {
           SELECT src.asset_id AS source_id,p.role,pa.raw_key,pa.content_type,j.id AS job_id,
             0 AS priority,p.ordinal,p.name
           FROM mio_media_files src JOIN mio_media_jobs j ON j.id=src.job_id AND j.owner_id=$1
-            AND j.state='succeeded' AND j.operation='composition.render'
+            AND j.state='succeeded' AND j.operation<>'video.derivatives'
           JOIN mio_media_files p ON p.job_id=j.id AND p.role='poster'
           JOIN mio_assets pa ON pa.id=p.asset_id AND pa.owner_id=j.owner_id AND pa.state='ready'
             AND pa.raw_key=p.object_key

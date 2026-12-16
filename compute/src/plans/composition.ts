@@ -151,18 +151,26 @@ function layerFilter(
   args.push('-i', `@file:input-${item.inputIndex!}`);
   const rect = rectangle(picture, canvas);
   const angle = ((item.transform?.rotation ?? 0) * Math.PI) / 180;
+  const inside =
+    rect.x >= 0 &&
+    rect.y >= 0 &&
+    rect.x + rect.width <= canvas.width &&
+    rect.y + rect.height <= canvas.height;
+  const covers =
+    rect.x <= 0 &&
+    rect.y <= 0 &&
+    rect.x + rect.width >= canvas.width &&
+    rect.y + rect.height >= canvas.height;
   const direct =
-    single &&
-    item.kind === 'video' &&
-    (item.transform?.rotation ?? 0) === 0 &&
-    gap === 0 &&
-    rect.width === canvas.width &&
-    rect.height === canvas.height &&
-    rect.x === 0 &&
-    rect.y === 0;
+    single && item.kind === 'video' && (item.transform?.rotation ?? 0) === 0 && (inside || covers);
   filter = `[${direct ? 0 : input}:V:0]${filter},scale=${rect.width}:${rect.height},setsar=1`;
   if (!direct) filter += ',format=rgba';
+  else if (!covers)
+    filter += `,pad=${canvas.width}:${canvas.height}:${rect.x}:${rect.y}:color=black`;
+  else if (!inside) filter += `,crop=${canvas.width}:${canvas.height}:${-rect.x}:${-rect.y}`;
   filter += `,tpad=stop_mode=clone:stop=-1,fps=${canvas.fps}:start_time=0:round=up`;
+  if (direct && gap > 0)
+    filter += `,drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill:enable='lt(t,${gap.toFixed(6)})'`;
   if (angle) filter += `,rotate=${angle}:ow=rotw(${angle}):oh=roth(${angle}):c=black@0`;
   return { filter, rect, gap, direct };
 }

@@ -1143,6 +1143,7 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
     defaultSize: '2K',
     maxN: 2,
     maxReferenceImages: 14,
+    allowedInputImageTypes: ['image/jpeg', 'image/png', 'image/webp'],
   });
   expect(
     (
@@ -1265,6 +1266,7 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
     'allowMaskPng',
     'allowedAspectRatios',
     'allowedBackgrounds',
+    'allowedInputImageTypes',
     'allowedOutputFormats',
     'allowedQualities',
     'allowedSizes',
@@ -1311,6 +1313,7 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
     allowedAspectRatios: ['1:1', '16:9'],
     maxN: 2,
     maxReferenceImages: 14,
+    allowedInputImageTypes: ['image/jpeg', 'image/png', 'image/webp'],
   });
 
   const delModelRes = await requestApi(

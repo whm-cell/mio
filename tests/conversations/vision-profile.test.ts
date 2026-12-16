@@ -109,7 +109,7 @@ beforeAll(async () => {
       capabilityMetadata: {
         ...route.capabilityMetadata,
         inputModalities: ['text', 'image'],
-        allowedInputImageTypes: ['image/jpeg', 'image/png', 'image/webp'],
+        allowedInputImageTypes: ['image/png'],
         maxRequestImages: 1,
       },
     },
@@ -188,6 +188,7 @@ it('accepts owned original and derived sources and rejects unauthorized, unready
     forged?: boolean;
     wrongKey?: boolean;
     mismatch?: boolean;
+    jpeg?: boolean;
     oversized?: boolean;
   }) {
     const id = randomUUID();
@@ -197,11 +198,11 @@ it('accepts owned original and derived sources and rejects unauthorized, unready
     const raster = sharp({ create: { width: 3, height: 2, channels: 3, background: '#4488ff' } });
     const data = options.forged
       ? Buffer.from('not a png')
-      : await (options.mismatch ? raster.jpeg() : raster.png()).toBuffer();
+      : await (options.mismatch || options.jpeg ? raster.jpeg() : raster.png()).toBuffer();
     objects.set(key, { data, etag: `"raw-${id}"` });
     await observer.query(
       `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,expires_at)
-       VALUES($1,$2,'fixture.png','image/png',$3,$4,$5,$6,'"different-staging-etag"',now()+interval '1 day')`,
+       VALUES($1,$2,$7,$8,$3,$4,$5,$6,'"different-staging-etag"',now()+interval '1 day')`,
       [
         id,
         options.owner ?? ownerId,
@@ -209,6 +210,8 @@ it('accepts owned original and derived sources and rejects unauthorized, unready
         `mio/staging/${id}`,
         key,
         options.state ?? 'ready',
+        options.jpeg ? 'fixture.jpg' : 'fixture.png',
+        options.jpeg ? 'image/jpeg' : 'image/png',
       ],
     );
     return { id, key };
@@ -240,6 +243,21 @@ it('accepts owned original and derived sources and rejects unauthorized, unready
     expect(gets.get(source.key)).toBeGreaterThan(1);
   }
   const baseline = (await runtime.onelinkRequests()).length;
+  const catalog = await call('/api/v1/providers/onelink/models', 'GET');
+  expect(catalog.status).toBe(200);
+  expect((await catalog.json()).items).toContainEqual(
+    expect.objectContaining({
+      modelId: 'deepseek-v4.1-flash',
+      adaptation: expect.objectContaining({
+        metadata: expect.objectContaining({ allowedInputImageTypes: ['image/png'] }),
+      }),
+    }),
+  );
+  const excluded = await asset({ jpeg: true });
+  const refused = await send(excluded.id);
+  expect(refused.response.status).toBe(400);
+  expect(await refused.response.json()).toMatchObject({ error: { code: 'ASSET_INPUT_INVALID' } });
+  expect(gets.has(excluded.key)).toBe(false);
   for (const [source, status, code] of [
     [await asset({ owner: 'other-owner' }), 404, 'ASSET_NOT_FOUND'],
     [await asset({ state: 'pending' }), 404, 'ASSET_NOT_FOUND'],

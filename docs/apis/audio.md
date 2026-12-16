@@ -20,7 +20,7 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 
 输入：无正文。省略查询参数时返回音色目录模型。也可仅传 operation=tts 或 operation=clone 获取对应执行模型及参数约束。operation 为其他值、重复键或与其他查询参数混用时返回 400 QUERY_INVALID。
 
-成功：200 {items}。目录查询的 items 为 {modelRef,modelId,name,voice}，返回 OneLink 当前有效音色目录模型与有效的自定义 MiniMax TTS 模型。voice 包含适配来源、版本、验证状态和当前 generationAvailable。operation 查询的 items 为 {modelRef,modelId,name,parameters,verification}，只返回本人当前启用、已实现且已装配依赖的执行模型；tts 合并 OneLink 与自定义模型，clone 仅返回 OneLink。verification 表示实际验证状态，parameters 提供 speed、volume、pitch 的 min/max/default，formats/defaultFormat，textMaxCodePoints/textMaxBytes 和 sampleMaxBytes/sampleMinSeconds/sampleMaxSeconds。无有效模型返回空数组。TTS 能力还声明 `voiceModify`、`emotions` 与 `textMarkers`。当前已启用、已装配的 `speech-2.8-turbo` 路由支持本轮核对的效果和语气。音效限 MP3，`pitch`、`intensity`、`timbre` 为 -100 至 100 的整数，`soundEffects` 可选 `lofi_telephone`。整段情绪可选 `happy`，文字标记支持停顿和 `(laughs)`。其他路由的 `voiceModify` 为 null，情绪和语气词集合为空，停顿关闭。分段情绪关闭。
+成功：200 {items}。目录查询的 items 为 {modelRef,modelId,name,voice}，返回 OneLink 当前有效音色目录模型与有效的自定义 MiniMax TTS 模型。voice 包含适配来源、版本、验证状态和当前 generationAvailable。operation 查询的 items 为 {modelRef,modelId,name,parameters,verification}，只返回本人当前启用、已实现且已装配依赖的执行模型；tts 合并 OneLink 与自定义模型，clone 仅返回 OneLink。verification 表示实际验证状态，parameters 提供 speed、volume、pitch 的 min/max/default，formats/defaultFormat，textMaxCodePoints/textMaxBytes 和 sampleMaxBytes/sampleMinSeconds/sampleMaxSeconds。仅 clone 通过 `parameters.allowedSampleTypes` 下发接受的样本 MIME。无有效模型返回空数组。TTS 能力还声明 `voiceModify`、`emotions` 与 `textMarkers`。当前已启用、已装配的 `speech-2.8-turbo` 路由支持本轮核对的效果和语气。音效限 MP3，`pitch`、`intensity`、`timbre` 为 -100 至 100 的整数，`soundEffects` 可选 `lofi_telephone`。整段情绪可选 `happy`，文字标记支持停顿和 `(laughs)`。其他路由的 `voiceModify` 为 null，情绪和语气词集合为空，停顿关闭。分段情绪关闭。
 
 `operation=tts` 的每项另含 `providerName`。OneLink 固定为 `OneLinkAI`，自定义模型使用所属卡片的显示名称。跨卡同名模型按 `modelRef` 区分。自定义模型项另含 `providerId`，值为模型所属的本人卡片 UUID。OneLink 模型项不返回该字段。
 
@@ -112,7 +112,7 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 
 输入：仅 `{requestId, modelRef, sampleAssetId, name, sampleAuthorization:true, previewTextVersion, scriptId, scriptVersion, tags, notes?}`。requestId、sampleAssetId 为 UUID v4，`scriptId` 为 S01 至 S10，`scriptVersion` 为 `recording_zh_v1`，`previewTextVersion` 为 `voice_preview_zh_v1`。试听使用该版本服务端固定文案。额外的 `recordingText` 和 `auditionText` 返回 400。
 
-样本使用既有 Asset 上传，必须本人 ready。准入验证完整 MP3、WAV 或 M4A，最多 20 MiB，实测 10–300 秒，取模型更严边界。后缀、MIME 与实际格式须一致。name 最多 100 码点。tags 为去重后的非空标签字符串数组，每项最多 12 码点，最多 8 个自定义标签。预置标签为影视配音、电台播音、广告营销、沉稳独白、智能客服，合计最多 13 个标签。notes 可选，最多 200 码点。授权声明来自本轮用户。
+样本使用既有 Asset 上传，必须本人 ready。准入验证完整 MP3、WAV 或 M4A，最多 20 MiB，实测 10–300 秒，取模型更严边界。后缀、MIME 与实际格式须一致。直接复刻和对话选样均按模型 `allowedSampleTypes` 核对原件，超出范围返回 400 `AUDIO_SAMPLE_FORMAT_INVALID`。name 最多 100 码点。tags 为去重后的非空标签字符串数组，每项最多 12 码点，最多 8 个自定义标签。预置标签为影视配音、电台播音、广告营销、沉稳独白、智能客服，合计最多 13 个标签。notes 可选，最多 200 码点。授权声明来自本轮用户。
 
 脚本标识及试听版本随任务落库供审计。当前 OneLink 复刻网关的 ASR 文本校验尚无实证，复刻提交使用音频样本和服务端固定试听文案。
 

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { Client } from 'pg';
+import sharp from 'sharp';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
 import { createAssetLibraryHandler } from '../../src/asset-library/http.ts';
@@ -616,6 +617,7 @@ it.each([
       defaultSize: ark ? '2K' : null,
       maxN: ark ? 15 : 1,
       maxReferenceImages: ark ? 14 : 7,
+      allowedInputImageTypes: ['image/jpeg', 'image/png', 'image/webp'],
     });
 
     const replayed = await f.call(imagePath, original);
@@ -717,6 +719,63 @@ it.each([
   },
   20000,
 );
+
+it('rejects incompatible owned references before HEAD but conceals missing and foreign assets', async () => {
+  const f = await fixture();
+  const route = findFixtureRoute('gpt-image-2', 'image.generate');
+  const restrictTo = async (contentType: string) => {
+    await f.provider.importRoutes([
+      { ...route, paramSpec: { ...route.paramSpec, allowedInputImageTypes: [contentType] } },
+    ]);
+    const catalog = (await (await f.call(modelsPath)).json()) as {
+      items: { modelRef: string; image?: { parameters: ImageParameterView } }[];
+    };
+    const model = catalog.items.find((item) => item.modelRef === f.modelRef);
+    expect(model?.image?.parameters.allowedInputImageTypes).toEqual([contentType]);
+  };
+  await restrictTo('image/png');
+  const png = await f.addImageSource();
+  const webp = await f.addImageSource(await sharp(f.bytes).webp().toBuffer(), 'image/webp');
+  const gif = randomUUID(),
+    foreign = randomUUID();
+  for (const [id, owner] of [
+    [gif, f.actor.userId],
+    [foreign, 'other'],
+  ] as const)
+    await f.pool.query(
+      `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at)
+       VALUES($1,$2,'source.gif','image/gif',64,$3,$4,'ready',now())`,
+      [id, owner, 'mio/staging/' + id, `mio/raw/${id}/${randomUUID()}`],
+    );
+  const body = (imageAssetIds: string[]) => ({
+    requestId: randomUUID(),
+    modelRef: f.modelRef,
+    parameters: { prompt: 'keep the source', imageAssetIds },
+  });
+  for (const [ids, status, code] of [
+    [[png.assetId, webp.assetId], 400, 'IMAGE_INPUT_INVALID'],
+    [[gif], 400, 'IMAGE_INPUT_INVALID'],
+    [[foreign], 404, 'ASSET_NOT_FOUND'],
+    [[randomUUID()], 404, 'ASSET_NOT_FOUND'],
+  ] as const) {
+    const response = await f.call(imagePath, body([...ids]));
+    expect(response.status).toBe(status);
+    expect(await response.json()).toMatchObject({ error: { code } });
+  }
+  expect(f.objects.head).not.toHaveBeenCalled();
+  expect(f.transport).not.toHaveBeenCalled();
+  expect((await f.pool.query('SELECT 1 FROM mio_image_jobs')).rowCount).toBe(0);
+
+  const request = body([png.assetId]);
+  const accepted = await f.call(imagePath, request);
+  expect(accepted.status).toBe(202);
+  const job = await f.completed((await accepted.json()).jobId);
+  await restrictTo('image/webp');
+  expect(await (await f.call(imagePath, request)).json()).toEqual(job);
+  expect((await f.call(imagePath, body([png.assetId]))).status).toBe(400);
+  expect(f.transport).toHaveBeenCalledOnce();
+  expect(await f.submit(body([webp.assetId]).parameters)).toMatchObject({ status: 'completed' });
+});
 
 it('keeps protocol fields out of new workbench requests and performs no provider or asset work', async () => {
   const f = await fixture();
@@ -1182,6 +1241,7 @@ it('resolves OpenAI resolutionSizeMap across edit/defaultSize while preserving s
     defaultSize: '2K',
     maxN: 10,
     maxReferenceImages: 16,
+    allowedInputImageTypes: ['image/jpeg', 'image/png', 'image/webp'],
   });
 
   const ref = await f.upload();

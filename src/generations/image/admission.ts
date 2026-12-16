@@ -509,13 +509,12 @@ function compileImageInput(
 async function inputAsset(
   head: AssetObjectStore['head'],
   id: string,
-  asset: ImageInputAsset | undefined,
+  asset: ImageInputAsset,
   gcUnavailable: (key: string) => Promise<boolean>,
   mask: boolean,
   signal?: AbortSignal,
 ): Promise<ImageAssetRef> {
   if (
-    !asset ||
     !asset.raw_key.startsWith(
       asset.asset_kind === 'derived' ? 'mio/derived/' : 'mio/raw/' + id + '/',
     ) ||
@@ -771,12 +770,23 @@ export function createGenerationAdmission(
       const maskId = parameters.maskAssetId;
       const assetIds = [...new Set(maskId === undefined ? ids : [...ids, maskId])];
       const assets = await store.imageInputs(actor.userId, assetIds);
+      if (assets.size !== assetIds.length)
+        throw new GenerationError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+      // A scene may retain only candidates that can take every reference. Masks have a separate PNG contract.
+      const compatible =
+        snapshot.providerKind === 'custom'
+          ? routeCandidates
+          : routeCandidates.filter(({ resolved }) => {
+              const allowed: readonly string[] = resolved.route.paramSpec.allowedInputImageTypes!;
+              return ids.every((id) => allowed.includes(assets.get(id)!.content_type));
+            });
+      if (!compatible.length) inputError();
       const gcUnavailable = (key: string) => store.assetKeyUnavailable(actor.userId, key);
       const refs = new Map(
         (
           await Promise.all(
             assetIds.map((id) =>
-              inputAsset(head, id, assets.get(id), gcUnavailable, id === maskId, tool?.signal),
+              inputAsset(head, id, assets.get(id)!, gcUnavailable, id === maskId, tool?.signal),
             ),
           )
         ).map((ref) => [ref.assetId, ref]),
@@ -785,7 +795,7 @@ export function createGenerationAdmission(
       const mask = maskId === undefined ? undefined : refs.get(maskId)!;
       const admittedAt = epochMs();
       const candidates: FrozenImageCandidate[] = [];
-      for (const { candidate, resolved, options } of routeCandidates) {
+      for (const { candidate, resolved, options } of compatible) {
         const { modelId, modelKey, vendor, profile, adaptationVersion, capabilityMetadata } =
           candidate;
         const { route } = resolved;

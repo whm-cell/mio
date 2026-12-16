@@ -100,7 +100,7 @@ BYOK 选模和 fresh 输入另可返回 404 PROVIDER_NOT_CONFIGURED；409 PROVID
 
 成功：202 原接收回执 `{conversationId,requestId,status,error?,truncation?}`。accepted/input-persisted/最终结算各表示不同屏障；同 ID 同内容返回原状态，不能据 HTTP 202 判断已输出或已持久完成。
 
-错误：409 包括 CONVERSATION_BUSY、CONVERSATION_ARCHIVED、REQUEST_ID_CONFLICT、CONVERSATION_UNKNOWN、CONVERSATION_MODEL_REQUIRED、MODEL_MODALITY_UNSUPPORTED 和 MODEL_VISION_CHANGED。BYOK 资格与解密错误见本域共同约定。无权、未 ready、非图片或登记键不合法的资产为 404 ASSET_NOT_FOUND，登记大小无效或超过源上限为 400 ASSET_INPUT_INVALID，图片解码、格式或本次预算无效为 400 IMAGE_INPUT_INVALID，实际资产长度或源版本变化为 409 ASSET_SIZE_MISMATCH/ASSET_SOURCE_CHANGED，资产或图片处理不可用为脱敏 503。每服务同时最多准备两个新的带图请求，满载立即返回 503 IMAGE_UNAVAILABLE。已有同 ID 先比较摘要，匹配时返回原回执，不匹配时即使已归档也返回 REQUEST_ID_CONFLICT。fresh 输入看到已归档会在查询供应商或资产前被拒绝，行锁内的最终检查仍能拒绝预检过程中发生的归档。拒绝不新增 fresh 接收。摘要不含可变凭据、目录或适配版本。接收 ACK 或存储未知时按原 ID 查询。
+错误：409 包括 CONVERSATION_BUSY、CONVERSATION_ARCHIVED、REQUEST_ID_CONFLICT、CONVERSATION_UNKNOWN、CONVERSATION_MODEL_REQUIRED、MODEL_MODALITY_UNSUPPORTED 和 MODEL_VISION_CHANGED。BYOK 资格与解密错误见本域共同约定。无权或未 ready 的资产为 404 ASSET_NOT_FOUND。平台视觉模型在读取对象前核对本人 ready 原件，MIME 超出 `adaptation.metadata.allowedInputImageTypes` 返回 400 ASSET_INPUT_INVALID。通过格式核验后，登记键不合法返回 404 ASSET_NOT_FOUND，登记大小无效或超过源上限为 400 ASSET_INPUT_INVALID，图片解码、格式或本次预算无效为 400 IMAGE_INPUT_INVALID，实际资产长度或源版本变化为 409 ASSET_SIZE_MISMATCH/ASSET_SOURCE_CHANGED，资产或图片处理不可用为脱敏 503。每服务同时最多准备两个新的带图请求，满载立即返回 503 IMAGE_UNAVAILABLE。已有同 ID 先比较摘要，匹配时返回原回执，不匹配时即使已归档也返回 REQUEST_ID_CONFLICT。fresh 输入看到已归档会在查询供应商或资产前被拒绝，行锁内的最终检查仍能拒绝预检过程中发生的归档。拒绝不新增 fresh 接收。摘要不含可变凭据、目录或适配版本。接收 ACK 或存储未知时按原 ID 查询。
 
 副作用：PG 保存请求身份和输入摘要，DSH 保存内容并执行一个受控轮次；不同对话独立，同对话一个活动请求。根级与非授权会话工具仍全部拒绝；通用和剧本会话的 BYOK 与图片计算桥接均就绪时，该活动轮次可在单轮预算（最多 12 次工具调用、4 次图片提交、8 步模型调用）内通过 `list_image_models`、`submit_image_job`、`get_image_job` 访问当前用户本人的目录摘要与图片任务，轮次结束立即撤销授权。
 

@@ -95,6 +95,9 @@ export function deriveImageParameterView(route: ImageRouteConfig): ImageParamete
     defaultSize: requestDefaults.defaultSize ?? null,
     maxN: paramSpec.allowExplicitN === false ? 1 : paramSpec.maxN,
     maxReferenceImages: paramSpec.maxReferenceImages,
+    ...(paramSpec.allowedInputImageTypes && {
+      allowedInputImageTypes: [...paramSpec.allowedInputImageTypes],
+    }),
   };
 }
 

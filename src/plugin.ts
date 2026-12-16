@@ -457,9 +457,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         ));
         canvasStore = await openCanvasStore(assetConfig.databaseURL, Boolean(computeConfig));
         const canvas = canvasStore;
-        vision = createConversationVision((owner, id, expected, signal) =>
-          acquired.readVisionSource(owner, id, expected, signal),
-        );
+        vision = createConversationVision(acquired.readVisionSource);
         ctx.effect(
           () => () =>
             closeWithVideo(

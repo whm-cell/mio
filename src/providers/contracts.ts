@@ -213,6 +213,7 @@ export interface VideoCapabilityMetadata {
   readonly cancellation: { readonly supported: false };
 }
 export interface ImageParameterView {
+  readonly allowedInputImageTypes?: readonly string[];
   readonly allowedAspectRatios: string[];
   readonly allowedSizes: string[] | null;
   readonly defaultSize: string | null;
@@ -398,6 +399,7 @@ export interface ChatRuntimeSnapshot extends ChatSelection, VerificationSnapshot
   readonly reasoning?: ChatReasoningCapability;
   readonly streamIdleTimeoutMs?: number;
   readonly inputModalities?: readonly ('text' | 'image')[];
+  readonly allowedInputImageTypes?: readonly string[];
   readonly imageBudget?: ChatImageBudget;
   readonly apiKey: string;
 }

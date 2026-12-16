@@ -652,6 +652,9 @@ export function createConversationService(
                 actor.userId,
                 assetId,
                 {
+                  ...(preflight.allowedInputImageTypes && {
+                    allowedInputImageTypes: preflight.allowedInputImageTypes,
+                  }),
                   maxPixels: preflight.imageBudget.requestImagePixelBudget,
                   maxBytes: preflight.imageBudget.requestImageMaxBytes,
                 },
@@ -697,6 +700,8 @@ export function createConversationService(
                 (snapshot.providerConfigId !== preflight.providerConfigId ||
                   snapshot.modelId !== preflight.modelId ||
                   snapshot.adaptationVersion !== preflight.adaptationVersion ||
+                  JSON.stringify(snapshot.allowedInputImageTypes) !==
+                    JSON.stringify(preflight.allowedInputImageTypes) ||
                   JSON.stringify(snapshot.imageBudget) !== JSON.stringify(preflight.imageBudget))
               )
                 throw new ConversationError(HTTP_STATUS.CONFLICT, 'MODEL_VISION_CHANGED');

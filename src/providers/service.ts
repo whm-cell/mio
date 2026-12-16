@@ -562,7 +562,8 @@ export function createProviderService(
         { ownerId: actor.userId, providerId: row.id, credentialVersion: row.credential_version },
         config,
       );
-      const { cacheRetention, reasoning, streamIdleTimeoutMs } = adaptation.capabilityMetadata;
+      const { cacheRetention, reasoning, streamIdleTimeoutMs, allowedInputImageTypes } =
+        adaptation.capabilityMetadata;
       const frozenReasoning =
         reasoning?.supported && reasoning.efforts
           ? Object.freeze({ ...reasoning, efforts: Object.freeze([...reasoning.efforts]) })
@@ -581,6 +582,9 @@ export function createProviderService(
         maxOutputTokens: adaptation.maxOutputTokens,
         capabilityVersion: `onelink-text:${adaptation.declarationVersion}`,
         inputModalities: Object.freeze([...adaptation.inputModalities]),
+        ...(allowedInputImageTypes && {
+          allowedInputImageTypes: Object.freeze([...allowedInputImageTypes]),
+        }),
         imageBudget: Object.freeze({ ...adaptation.imageBudget }),
         ...(adaptation.contextWindow ? { contextWindow: adaptation.contextWindow } : {}),
         ...(cacheRetention !== undefined ? { cacheRetention } : {}),

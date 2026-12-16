@@ -3,23 +3,14 @@ import { isDeepStrictEqual } from 'node:util';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { AUDIO_INSPECTION_LIMITS } from '@mio/compute-contracts';
-import { AssetError } from '../../assets/contracts.ts';
+import { AssetError, mediaExtension } from '../../assets/contracts.ts';
+import { canonicalStoredMime } from '../../assets/media-formats.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
 import type { AssetStore } from '../../assets/store.ts';
 import { AudioError } from '../contracts.ts';
 import type { AudioCapabilities } from '../contracts.ts';
 import type { createAudioMediaClient } from '../media.ts';
 import type { AudioJobRow, AudioSample } from './store.ts';
-
-const sampleFormats: Readonly<Record<string, string>> = {
-  'audio/mpeg': 'mp3',
-  'audio/mp3': 'mp3',
-  'audio/wav': 'wav',
-  'audio/x-wav': 'wav',
-  'audio/mp4': 'm4a',
-  'audio/x-m4a': 'm4a',
-  'audio/m4a': 'm4a',
-};
 
 async function sampleMetadata(
   assets: Pick<AssetStore, 'owned'>,
@@ -34,7 +25,7 @@ async function sampleMetadata(
   });
   const sizeBytes = Number(asset.size_bytes);
   const prefix = `mio/raw/${id}/`;
-  const contentType = asset.content_type.toLowerCase();
+  const contentType = canonicalStoredMime(asset.content_type);
   if (
     asset.state !== 'ready' ||
     !asset.raw_key?.startsWith(prefix) ||
@@ -44,8 +35,8 @@ async function sampleMetadata(
     sizeBytes > Math.min(maxBytes, AUDIO_INSPECTION_LIMITS.sample.maxBytes)
   )
     throw new AudioError(400, 'AUDIO_SAMPLE_INVALID');
-  const extension = asset.filename.split('.').at(-1)?.toLowerCase();
-  if (!sampleFormats[contentType] || sampleFormats[contentType] !== extension)
+  const extension = mediaExtension(contentType);
+  if (!extension || !asset.filename.toLowerCase().endsWith('.' + extension))
     throw new AudioError(400, 'AUDIO_SAMPLE_FORMAT_INVALID');
   return { key: asset.raw_key, sizeBytes, filename: asset.filename, contentType };
 }
@@ -55,9 +46,11 @@ export async function freezeAudioSample(
   objects: AssetObjectStore,
   owner: string,
   id: string,
-  maxBytes: number,
+  capabilities: AudioCapabilities,
 ): Promise<AudioSample> {
-  const sample = await sampleMetadata(assets, owner, id, maxBytes);
+  const sample = await sampleMetadata(assets, owner, id, capabilities.sampleMaxBytes);
+  if (!capabilities.allowedSampleTypes!.includes(sample.contentType))
+    throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_FORMAT_INVALID');
   const head = await objects.head(sample.key).catch((error: unknown) => {
     const status = (error as { statusCode?: number } | null)?.statusCode;
     throw status === 404 || status === 412
@@ -116,7 +109,7 @@ export async function inspectCloneSample(
         throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_FORMAT_INVALID');
       throw error;
     });
-  if (info.format !== sampleFormats[sample.contentType])
+  if (info.format !== mediaExtension(sample.contentType))
     throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_FORMAT_INVALID');
   if (
     info.durationMs < Math.max(10, caps.sampleMinSeconds) * 1000 ||
@@ -141,6 +134,8 @@ export async function readCloneSample(
     throw new AudioError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'AUDIO_STORAGE_UNAVAILABLE');
   const caps = job.admission.capabilities;
   const { sha256: confirmed, ...identity } = sample;
+  // Previously accepted samples may preserve a historical MIME spelling.
+  identity.contentType = canonicalStoredMime(identity.contentType);
   const sha256 = confirmed ?? (await inspectCloneSample(job.id, id, sample, caps, media, signal));
 
   // Ownership can change while a slow inspection is in progress. Recheck the
@@ -167,5 +162,5 @@ export async function readCloneSample(
         throw new AudioError(409, 'AUDIO_SAMPLE_CHANGED');
       throw new AudioError(503, 'AUDIO_STORAGE_UNAVAILABLE');
     });
-  return { bytes, filename: sample.filename, contentType: sample.contentType };
+  return { bytes, filename: sample.filename, contentType: current.contentType };
 }

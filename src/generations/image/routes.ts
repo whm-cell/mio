@@ -145,7 +145,7 @@ export interface ImageRouteParamSpec {
   readonly allowCustomDimensions: boolean;
   readonly maxReferenceImages: number;
   /** Required on platform declarations. Custom templates have their own fixed protocol. */
-  readonly allowedInputImageTypes?: readonly string[];
+  readonly allowedInputImageTypes?: readonly ImageAssetRef['contentType'][];
   readonly allowGenerateReferences: boolean;
   readonly allowMaskPng: boolean;
   readonly allowOutpaintGeometry: boolean;

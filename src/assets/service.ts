@@ -328,11 +328,19 @@ export function createAssetService(
       id: string,
       expected: { etagDigest: string; sourceDigest: string } | undefined,
       signal: AbortSignal,
+      allowedInputImageTypes?: readonly string[],
     ): Promise<VisionSource> {
       return admit(async () => {
         const combined = sourceSignal(signal);
         combined.throwIfAborted();
         const row = await store.owned(id, ownerId);
+        // Check the original MIME before object I/O and preview normalization.
+        if (
+          row.state === 'ready' &&
+          allowedInputImageTypes &&
+          !allowedInputImageTypes.includes(row.content_type)
+        )
+          throw new AssetError(HTTP_STATUS.BAD_REQUEST, 'ASSET_INPUT_INVALID');
         const {
           rawKey: _key,
           rawEtag: _etag,

@@ -187,7 +187,7 @@ COS 按 600 秒时间桶为分片签发 1200 秒窗口的内联地址，剩余�
 
 `imageAssetIds` 是有序的本人图片 ID 数组。省略或传入空数组时执行生成。工作台、画布、漫剧主体和镜头的普通生图使用同一选路规则。有参考图时优先选择当前可执行的 `edit`，编辑不可用时选择允许携带参考图的 `generate`。可执行操作须在路由支持范围和模型 `image.modes` 内，异步请求还须满足 `async.operations`。两项均不可用时，图片准入返回 409 `IMAGE_OPERATION_UNSUPPORTED`，画布和漫剧在执行结果中保留错误码。生效操作、比例、尺寸、数量与参考图上限由路由声明校验。配置为 `allowExplicitN=false` 时，普通生图按单张受理。传入 `n:1` 时，服务在协议校验与执行前省略该字段。传入更大的值返回 400。同步任务有效期为 10 分钟。声明 `requiresAsync:true` 的路由由 A 自动启用异步，按该路由的 `maxQueries` 和 `maxAgeSeconds` 有界查询，任务有效期最高 24 小时。公开状态省略上游任务 ID。
 
-A 冻结 `ImageRouteConfig`、供应商凭据密文快照及版本，路由快照保存到 `mio_image_jobs.route_snapshot`。图片执行由 A 承担。A 按当前用户读取 ready 图片资产并冻结对象键、ETag 与长度。提交前用 `If-Match` 从私有 COS 读取并核对真实文件签名，再按原厂驱动编码。发送给供应商的参考数据仅含协议所需的图片内容。HTTP 正文和规范化内部命令的上限均为 160000 字节。
+A 冻结 `ImageRouteConfig`、供应商凭据密文快照及版本，路由快照保存到 `mio_image_jobs.route_snapshot`。图片执行由 A 承担。A 按当前用户读取 ready 图片资产并冻结对象键、ETag 与长度。平台模型的参考图须符合 `allowedInputImageTypes`，场景仅保留能接收全部参考图的候选。普通文生图声明为 `[]` 时，已有垂直场景的独立源图接口仍按 JPEG、PNG、WebP 限制，非空声明继续收窄该范围。没有兼容候选时返回 400 `IMAGE_INPUT_INVALID`，未就绪或非本人资产仍返回 404 `ASSET_NOT_FOUND`。蒙版独立限定 PNG。提交前用 `If-Match` 从私有 COS 读取并核对真实文件签名，再按原厂驱动编码。发送给供应商的参考数据仅含协议所需的图片内容。HTTP 正文和规范化内部命令的上限均为 160000 字节。
 
 参考图及内部调用使用的 PNG 蒙版，其每次出现的冻结长度各不得超过 16 MiB（16 × 1024² 字节），单任务合计不得超过 32 MiB，均含边界。同一资产同时作为参考图和蒙版时计两次。新 HTTP／工具准入在归属、对象快照与路由结构核对后、创建任务前以 413 `IMAGE_REFERENCE_LIMIT` 拒绝超限输入；已受理的同 requestId 请求仍先重放原任务。历史 `ready` 执行若超限，在读取任何参考对象、写提交意图或调用上游前进入 `rejected`，`errorCode=IMAGE_REFERENCE_LIMIT`，内部执行终结且不再重试。该预算只约束新准入和未提交任务，已提交查询、unknown 判定及已保存结果的恢复沿原身份继续。原始资产上传上限和原图字节、顺序不变；这些固定限制是单 A 的保守资源边界，不代表已测得生产容量。
 
@@ -255,9 +255,9 @@ OpenAI 档位缺少 `1:1` 又省略比例时，受理前返回 400 `IMAGE_INPUT_
 
 输入：平台 `modelRef` 或本人自定义模型引用 `custom:model:<uuid>`，也接受本人历史个人 UUID 或旧 `onelink:video:<rawId>`。不接受查询参数。
 
-成功：200 `{modelRef,capabilitiesVersion,available,unavailableReason,modes,cancellation}`。已上架型号返回规范的平台 UUID 引用。模式按平台目录、精确路由和已装配驱动投影，包含分型号、分模式参数限制。每个模式投影布尔 `mode.parameters.certifiedImages` 和 `mode.parameters.certifiedVideos`。图片能力沿用 Seedance `full` 模式的 `maxImages > 0` 声明，并要求已装配素材服务。视频能力要求已装配素材服务、当前 Seedance `full` 模式受支持且 `maxVideos > 0`。两种声明都要求正的总输入预算。该声明读取装配状态，提交时仍实时核验素材。例如 Vidu 比例仅在文生视频模式提供。路由声明的模式和对应媒体引用上限须与驱动实际载荷编码一致。缺少参数边界或声明尚无实际编码的路由保持不可用。目录或路由存在不代表已真实验证。已提交的旧任务沿用冻结协议查询和恢复。
+成功：200 `{modelRef,capabilitiesVersion,available,unavailableReason,modes,cancellation}`。已上架型号返回规范的平台 UUID 引用。模式按平台目录、精确路由和已装配驱动投影，包含分型号、分模式参数限制。平台视频模型以 `mode.parameters.allowedInputMedia` 下发图片、视频和音频输入格式。每个模式投影布尔 `mode.parameters.certifiedImages` 和 `mode.parameters.certifiedVideos`。图片能力沿用 Seedance `full` 模式的 `maxImages > 0` 声明，并要求已装配素材服务。视频能力要求已装配素材服务、当前 Seedance `full` 模式受支持且 `maxVideos > 0`。两种声明都要求正的总输入预算。该声明读取装配状态，提交时仍实时核验素材。例如 Vidu 比例仅在文生视频模式提供。路由声明的模式和对应媒体引用上限须与驱动实际载荷编码一致。缺少参数边界或声明尚无实际编码的路由保持不可用。目录或路由存在不代表已真实验证。已提交的旧任务沿用冻结协议查询和恢复。
 
-仅当 OneLink 火山方舟 Seedance 2.0 或 2.5 的 `full` 模式可用且支持参考音频时，`mode.parameters.referenceAudioLimits` 返回 `{maxAudios,maxInputs,requiresVisual,minDurationMs,maxDurationMs,contentTypes,maxTotalDurationMs?}`。音频数、总输入数和是否需要视觉素材随路由声明。单段时长为 2000–15000 毫秒，类型为 `audio/mpeg` 或 `audio/wav`。仅 2.0 有总时长上限 15000 毫秒。自定义模型、其他模式和模型目录均省略该字段。通用参考音频数量与视觉伴随要求仍取各模式的 `maxAudios` 和 `referenceAudioRequiresVisual`。
+仅当 OneLink 火山方舟 Seedance 2.0 或 2.5 的 `full` 模式可用且支持参考音频时，`mode.parameters.referenceAudioLimits` 返回 `{maxAudios,maxInputs,requiresVisual,minDurationMs,maxDurationMs,contentTypes,maxTotalDurationMs?}`。音频数、总输入数和是否需要视觉素材随路由声明。单段时长为 2000–15000 毫秒，`contentTypes` 由本路由的 `allowedInputMedia.audio` 给出。仅 2.0 有总时长上限 15000 毫秒。自定义模型、其他模式和模型目录均省略该字段。通用参考音频数量与视觉伴随要求仍取各模式的 `maxAudios` 和 `referenceAudioRequiresVisual`。
 
 错误：400 VIDEO_INPUT_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED、503 VIDEO_UNAVAILABLE。不可用成员正常返回 available=false，不暴露他人配置。已挂载查询入口但未装配视频执行器时，本人有效的自定义视频模型返回 `available=false`、`unavailableReason=ADAPTER_PENDING`、`modes=[]`。自定义服务商总开关或回环策略禁用时保留对应的 403 错误。
 
@@ -287,7 +287,7 @@ HappyHorse `reference_subjects` 提交时先按 `subjects` 及每个主体的 `i
 
 `parameters.references` 允许按原顺序混用资产引用（`{assetId,mediaType?,role?}`）与仅含单字段的认证引用 `{materialId}`。两类标识均为 UUID v4，同一槽位只能选一种。服务端先解析本人 active 素材的真实类型并核验当前上游状态。图片要求 `certifiedImages`，视频要求 `certifiedVideos`。各类型与普通引用共用 `maxImages`、`maxVideos` 和 `maxInputs`。模式未开放认证引用时先返回 400 VIDEO_MATERIAL_MODE_UNSUPPORTED。已开放至少一种认证引用的模式下，总槽数超出 `maxInputs` 的认证引用请求在上游查询前返回 400 VIDEO_INPUT_INVALID。直接入口在视频任务事务内冻结并附着素材引用。画布业务从类型匹配的绑定节点投影认证槽位，受理时冻结引用，原生视频任务接管。Seedance 载荷的认证视频槽为 `{type:"video_url",video_url:{url:"asset://<upstreamAssetId>"},role:"reference_video"}`。历史命令 `certifiedImages` 的槽位缺少 `mediaType` 时按图片编码。素材不存在或非本人为 `404 MATERIAL_NOT_FOUND`，模式不支持为 `400 VIDEO_MATERIAL_MODE_UNSUPPORTED`，素材失效为 `409 MATERIAL_NOT_ACTIVE`，无法确认上游状态为 `503 MATERIAL_VERIFICATION_UNAVAILABLE`。同一请求键和参数已被并发请求受理时，返回原任务。有效参数保留本地 `materialId` 与原槽位，`inputSnapshot` 保留普通资产参考（含 `reference_audio`）；两处均无上游素材标识。
 
-首次准入核对归属、ready 状态、MIME 和实际长度。MIME 不区分大小写。对有原件 ETag 且登记长度至少为 2 字节的资产，服务直接用登记的 ETag 发出一次带 `If-Match` 的范围 GET，流式读取至多 1 KiB 的开头字节。没有原件 ETag 的旧资产先通过 HEAD 核对长度及取得 ETag。登记长度为 1 字节的对象通过 HEAD 核对身份后返回 `VIDEO_INPUT_INVALID`。范围读取须返回 206，总长度须与资产登记相同，范围和实际收到的字节数须与请求相符，响应携带 ETag 时须与条件值相同。服务按声明 MIME 比对文件签名或容器标识。声明为 PNG 的资产须含 PNG 签名，MP4 和 MOV 分别核对文件品牌。确认共享容器的具体音轨、视频轨及可播放性仍需完整媒体探测。
+首次准入核对归属、ready 状态、MIME 和实际长度。普通文件引用按用途匹配平台路由 `allowedInputMedia` 的 `image`、`video` 或 `audio` 列表，格式不符在访问 COS 前返回 400 `VIDEO_INPUT_INVALID`。MIME 不区分大小写。对有原件 ETag 且登记长度至少为 2 字节的资产，服务直接用登记的 ETag 发出一次带 `If-Match` 的范围 GET，流式读取至多 1 KiB 的开头字节。没有原件 ETag 的旧资产先通过 HEAD 核对长度及取得 ETag。登记长度为 1 字节的对象通过 HEAD 核对身份后返回 `VIDEO_INPUT_INVALID`。范围读取须返回 206，总长度须与资产登记相同，范围和实际收到的字节数须与请求相符，响应携带 ETag 时须与条件值相同。服务按声明 MIME 比对文件签名或容器标识。声明为 PNG 的资产须含 PNG 签名，MP4 和 MOV 分别核对文件品牌。确认共享容器的具体音轨、视频轨及可播放性仍需完整媒体探测。
 
 准入后内部冻结实际原件键和 ETag。准入和出站复核均按引用顺序完成整批可由登记记录核对的检查，通过后才访问 COS。生成 POST 前用冻结 ETag 按上述方式复核对象及字节签名。全部验证通过才签发私有地址。多个不同原件同时核验，最多并发 4 个。重复引用复用同一次核验，签发及报错保留原引用顺序。缺少对象快照的旧任务同样核验本人当前 ready 资产的实际对象字节。准入阶段，对象身份或长度变化返回 `VIDEO_INPUT_CHANGED`，包括范围响应表明对象已缩容。忽略范围、范围响应格式不符或 COS 读取失败返回 `VIDEO_UNAVAILABLE`。MIME 或字节签名不匹配返回 `VIDEO_INPUT_INVALID`。
 

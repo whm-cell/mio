@@ -964,7 +964,10 @@ it('returns ASSET_NOT_FOUND when a clone sample is claimed between metadata read
     },
     {
       async snapshotAudio() {
-        return { modelRef: 'fixture-model', capabilities: { sampleMaxBytes: 4096 } };
+        return {
+          modelRef: 'fixture-model',
+          capabilities: { sampleMaxBytes: 4096, allowedSampleTypes: ['audio/wav'] },
+        };
       },
     } as unknown as ProviderService,
     {

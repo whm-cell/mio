@@ -158,7 +158,7 @@ export interface ConversationVision {
   prepareRequest(
     ownerId: string,
     assetId: string,
-    budget: { maxPixels: number; maxBytes: number },
+    budget: { maxPixels: number; maxBytes: number; allowedInputImageTypes?: readonly string[] },
     signal: AbortSignal,
   ): Promise<{ reference: ConversationImageReference; previewBytes: number }>;
   prepare(
@@ -219,6 +219,7 @@ export interface ConversationImageModelSummary {
   readonly allowCustomDimensions: boolean;
   readonly allowedAspectRatios: string[];
   readonly maxReferenceImages: number;
+  readonly allowedInputImageTypes?: ConversationImageReference['mediaType'][];
   readonly allowGenerateReferences: boolean;
   readonly allowMaskPng: boolean;
   readonly allowedQualities: ('high' | 'medium' | 'low' | 'auto')[];

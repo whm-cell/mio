@@ -4,9 +4,10 @@ import { isDeepStrictEqual } from 'node:util';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { AudioError, audioText, audioParameters, AUDIO_SAMPLE_BYTES } from '../contracts.ts';
+import { AudioError, audioText, audioParameters } from '../contracts.ts';
 import type {
   AudioAdmission,
+  AudioCapabilities,
   AudioContext,
   AudioJobView,
   AudioOperation,
@@ -186,9 +187,9 @@ export function createAudioJobService(
   let polling: Promise<void> | undefined;
   let closing: Promise<void> | undefined;
   const ownerWork = createOwnerWork((owner) => store.accountClosed(owner));
-  async function freezeSample(ownerId: string, assetId: string, maxBytes: number) {
+  async function freezeSample(ownerId: string, assetId: string, capabilities: AudioCapabilities) {
     try {
-      return await freezeAudioSample(assets, objects, ownerId, assetId, maxBytes);
+      return await freezeAudioSample(assets, objects, ownerId, assetId, capabilities);
     } catch (error) {
       if (error instanceof AudioError && error.code === 'AUDIO_SAMPLE_CHANGED') {
         // A claim can win during HEAD after the original metadata was read.
@@ -379,7 +380,7 @@ export function createAudioJobService(
         admission = await providers.snapshotAudio(actor, modelRef, 'clone');
         const capabilities = admission.capabilities;
         audioText(text, Math.min(1000, capabilities.textMaxCodePoints), capabilities.textMaxBytes);
-        sample = await freezeSample(actor.userId, sampleAssetId, capabilities.sampleMaxBytes);
+        sample = await freezeSample(actor.userId, sampleAssetId, capabilities);
         if (
           expectedSampleFingerprint !== undefined &&
           expectedSampleFingerprint !== audioSampleFingerprint(sample)
@@ -602,40 +603,39 @@ export function createAudioJobService(
       return track(async () => {
         const raw = closed(value ?? {}, ['modelRef', 'voiceRef', 'parameters', 'sample']);
         const result: FrozenAudioContext = {};
-        let sampleMaxBytes = AUDIO_SAMPLE_BYTES;
-        if (raw.modelRef !== undefined) {
-          if (typeof raw.modelRef !== 'string') throw new AudioError(400, 'BODY_INVALID');
-          const admission = await providers.snapshotAudio(
-            actor,
-            raw.modelRef,
-            raw.sample ? 'clone' : 'tts',
+        if (raw.modelRef === undefined) {
+          if (
+            raw.voiceRef !== undefined ||
+            raw.parameters !== undefined ||
+            raw.sample !== undefined
+          )
+            throw new AudioError(400, 'AUDIO_MODEL_REQUIRED');
+          return result;
+        }
+        if (typeof raw.modelRef !== 'string') throw new AudioError(400, 'BODY_INVALID');
+        const admission = await providers.snapshotAudio(
+          actor,
+          raw.modelRef,
+          raw.sample ? 'clone' : 'tts',
+        );
+        result.modelRef = admission.modelRef;
+        if (raw.parameters !== undefined)
+          result.parameters = audioParameters(
+            parameterInput(raw.parameters),
+            admission.capabilities,
           );
-          result.modelRef = admission.modelRef;
-          if (raw.parameters !== undefined)
-            result.parameters = audioParameters(
-              parameterInput(raw.parameters),
-              admission.capabilities,
-            );
-          if (raw.voiceRef !== undefined) {
-            const voiceRef = uuid(raw.voiceRef);
-            if (!raw.sample) await providers.resolveAudioVoice(actor.userId, voiceRef, admission);
-            else await providers.voices.get(actor.userId, voiceRef);
-            result.voiceRef = voiceRef;
-          }
-          sampleMaxBytes = admission.capabilities.sampleMaxBytes;
-        } else if (
-          raw.voiceRef !== undefined ||
-          raw.parameters !== undefined ||
-          raw.sample !== undefined
-        ) {
-          throw new AudioError(400, 'AUDIO_MODEL_REQUIRED');
+        if (raw.voiceRef !== undefined) {
+          const voiceRef = uuid(raw.voiceRef);
+          if (!raw.sample) await providers.resolveAudioVoice(actor.userId, voiceRef, admission);
+          else await providers.voices.get(actor.userId, voiceRef);
+          result.voiceRef = voiceRef;
         }
         if (raw.sample !== undefined) {
           const sample = closed(raw.sample, ['assetId', 'authorized', 'name', 'auditionText']);
           if (sample.authorized !== true)
             throw new AudioError(400, 'AUDIO_SAMPLE_AUTHORIZATION_REQUIRED');
           const assetId = uuid(sample.assetId);
-          const frozen = await freezeSample(actor.userId, assetId, sampleMaxBytes);
+          const frozen = await freezeSample(actor.userId, assetId, admission.capabilities);
           result.sample = {
             assetId,
             authorized: true,

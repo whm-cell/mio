@@ -1808,6 +1808,7 @@ export function apply(ctx: Context) {
         'allowMaskPng',
         'allowedQualities',
         'allowedBackgrounds',
+        'allowedInputImageTypes',
         'allowedOutputFormats',
       ].sort(),
     );

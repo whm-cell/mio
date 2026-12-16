@@ -301,7 +301,12 @@ export function videoBusinessCapabilities(route: VideoRouteConfig, model: string
     supportedModes.includes(mode) &&
     parameters !== undefined &&
     parameters.maxInputs > 0;
-  const referenceAudio = fullSeedance && parameters.maxAudios > 0 && parameters.generateAudio;
+  const audioTypes = parameters?.allowedInputMedia?.audio;
+  const referenceAudio =
+    fullSeedance &&
+    parameters.maxAudios > 0 &&
+    parameters.generateAudio &&
+    audioTypes !== undefined;
   return {
     certifiedImages: fullSeedance && parameters.maxImages > 0,
     certifiedVideos: fullSeedance && parameters.maxVideos > 0,
@@ -314,7 +319,7 @@ export function videoBusinessCapabilities(route: VideoRouteConfig, model: string
             requiresVisual: parameters.referenceAudioRequiresVisual,
             minDurationMs: 2000,
             maxDurationMs: 15_000,
-            contentTypes: ['audio/mpeg', 'audio/wav'] as readonly string[],
+            contentTypes: audioTypes,
             ...(seedanceV2 ? { maxTotalDurationMs: 15_000 } : {}),
           },
         }
@@ -350,7 +355,8 @@ export function videoCapabilityModes(
   parameters: Pick<
     ReturnType<typeof videoBusinessCapabilities>,
     'certifiedImages' | 'certifiedVideos' | 'referenceAudioLimits'
-  >;
+  > &
+    Pick<VideoParameterSpec, 'allowedInputMedia'>;
 }[];
 export function videoCapabilityModes(
   route: VideoRouteConfig,

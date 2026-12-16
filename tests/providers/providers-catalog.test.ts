@@ -791,6 +791,7 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
     ...seedreamBase,
     paramSpec: {
       ...seedreamBase.paramSpec!,
+      allowedInputImageTypes: ['image/webp'],
       allowedSizes: ['2K'],
       allowCustomDimensions: false,
       allowedAspectRatios: ['16:9'],
@@ -875,6 +876,7 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
   expect(restrictedItem).not.toHaveProperty('reasoning');
   expect(chatOnlyItem?.reasoning).toEqual({ supported: false });
   expect(restrictedItem?.image.parameters).toEqual({
+    allowedInputImageTypes: ['image/webp'],
     allowedAspectRatios: ['16:9'],
     allowedSizes: ['2K'],
     defaultSize: '2K',
@@ -1082,6 +1084,7 @@ it('validates resolutionSizeMap single-source invariants and rejects unsupported
       outputSpec: valid.outputSpec as never,
     }),
   ).toEqual({
+    allowedInputImageTypes: ['image/jpeg', 'image/png', 'image/webp'],
     allowedAspectRatios: ['1:1', '16:9', '21:9'],
     allowedSizes: ['1K', '1.5K', '4K', 'auto'],
     defaultSize: '1.5K',

@@ -2363,6 +2363,71 @@ it('rejects an over-budget HappyHorse prompt before admission and submits the ex
 });
 
 describe('video asset admission over HTTP', () => {
+  it('enforces the same live image, video and audio lists sent to the catalog and capability view before any COS reads', async () => {
+    const modelId = 'doubao-seedance-2-0';
+    const f = await assetHttpFixture({ providerModelIds: [modelId] });
+    try {
+      const route = legacyVideoRouteEntries([modelId])[0]!;
+      const allowedInputMedia = {
+        image: ['image/png'],
+        video: ['video/quicktime'],
+        audio: ['audio/wav'],
+      };
+      await f.provider.importRoutes([
+        {
+          ...route,
+          paramSpec: {
+            ...route.paramSpec,
+            parameters: { ...route.paramSpec.parameters!, allowedInputMedia },
+          },
+        },
+      ]);
+      const view: VideoCapabilitiesView = await (await f.capabilities()).json();
+      const catalog = (await f.provider.catalog(actor, 'video')).items[0]!;
+      expect(
+        catalog.video.modes.find((entry) => entry.mode === 'full')?.parameters?.allowedInputMedia,
+      ).toEqual(allowedInputMedia);
+      expect(view.modes.find((entry) => entry.mode === 'full')?.parameters).toMatchObject({
+        allowedInputMedia,
+        referenceAudioLimits: { contentTypes: ['audio/wav'] },
+      });
+      const image = await f.addAsset();
+      const post = (references: VideoAssetReference[]) =>
+        f.postRequest({
+          ...f.request([{ assetId: image.assetId }, ...references]),
+          expectedCapabilitiesVersion: view.capabilitiesVersion,
+        });
+      for (const [mediaType, contentType] of [
+        ['image', 'image/webp'],
+        ['video', 'video/mp4'],
+        ['audio', 'audio/mpeg'],
+      ] as const) {
+        const blocked = await f.addAsset(actor.userId, 'ready', contentType);
+        const response = await post([{ assetId: blocked.assetId, mediaType }]);
+        expect(response.status).toBe(400);
+        expect(await response.json()).toMatchObject({ error: { code: 'VIDEO_INPUT_INVALID' } });
+      }
+      const other = await f.addAsset(randomUUID(), 'ready', 'image/webp');
+      expect((await post([{ assetId: other.assetId }])).status).toBe(404);
+      expect(f.objects.head).not.toHaveBeenCalled();
+      expect(f.objects.readPrefix).not.toHaveBeenCalled();
+      expect(f.wake).not.toHaveBeenCalled();
+      expect((await f.pool.query('SELECT id FROM mio_video_jobs')).rowCount).toBe(0);
+      const mov = await readFile(writeVideoProbeFixture(f.directory, 'mov'));
+      const video = await f.addAsset(actor.userId, 'ready', 'video/quicktime', true, mov);
+      const audio = await f.addAsset(actor.userId, 'ready', 'audio/x-wav', true, wave);
+      const accepted = await post([
+        { assetId: video.assetId, mediaType: 'video' },
+        { assetId: audio.assetId, mediaType: 'audio' },
+      ]);
+      expect(accepted.status).toBe(202);
+      expect(f.objects.readPrefix).toHaveBeenCalledTimes(3);
+      expect(f.upstream).not.toHaveBeenCalled();
+    } finally {
+      await f.close();
+    }
+  });
+
   it('disposes the pool and random schema when later setup DDL fails', async () => {
     let setup:
       | {

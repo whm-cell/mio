@@ -72,6 +72,9 @@ export interface ResolveInput {
   readonly materialIds: readonly string[];
   readonly context: ResolveContext | null;
   readonly historyId?: string;
+  readonly turnId?: string;
+  /** Internal page projection only. The public turnId grants access to inputs alone. */
+  readonly turnIds?: readonly string[];
 }
 export interface AssetPreview {
   readonly originalUrl: string;

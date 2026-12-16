@@ -61,6 +61,7 @@ export interface AudioInput {
   sample?: AudioSample;
   cloneMetadata?: CloneMetadata;
   source?: 'workbench' | 'tool';
+  creationTurnId?: string;
   history?: AudioBusinessHistory;
 }
 
@@ -167,6 +168,16 @@ export function createAudioStore(
 
   return {
     atCapacity,
+    async workbenchJobs(owner: string, requestIds: readonly string[] | 'active') {
+      const active = requestIds === 'active';
+      const result = await query<AudioJobViewRow & { request_id: string }>(
+        `SELECT request_id,${viewColumns} FROM mio_audio_jobs
+         WHERE owner_id=$1 AND kind='tts' AND input->>'source'='workbench' AND input ? 'creationTurnId'
+           AND ${active ? "status IN ('queued','submitted','materializing','unknown')" : 'request_id=ANY($2::uuid[])'}`,
+        active ? [owner] : [owner, requestIds],
+      );
+      return result.rows;
+    },
     async accountClosed(owner: string) {
       return Boolean(
         (await query('SELECT 1 FROM mio_closed_accounts WHERE user_id=$1', [owner])).rowCount,

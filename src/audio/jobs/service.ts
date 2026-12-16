@@ -99,6 +99,20 @@ function parameterInput(value: unknown, workbench = false): Record<string, unkno
   if (workbench) fields.push('emotion', 'voiceModify');
   return closed(value, fields);
 }
+export function decodeAudioCreate(value: unknown, source: 'workbench' | 'tool') {
+  const body = closed(value, ['requestId', 'modelRef', 'voiceRef', 'text', 'mode', 'parameters']);
+  const requestId = uuid(body.requestId);
+  const voiceRef = uuid(body.voiceRef);
+  const modelRef = body.modelRef;
+  if (typeof modelRef !== 'string' || body.mode !== 'standard')
+    throw new AudioError(400, 'BODY_INVALID');
+  const text = audioText(body.text);
+  if (source === 'workbench' && /\{[^{}]*\}/u.test(text))
+    throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_TEXT_MARKER_INVALID');
+  const params = parameterInput(body.parameters, source === 'workbench');
+  return { requestId, modelRef, voiceRef, text, params, hash: digest('tts', body, params) };
+}
+
 function sorted(input: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(
     Object.keys(input)
@@ -165,6 +179,28 @@ function view(job: AudioJobViewRow): AudioJobView {
         ]
       : [],
   };
+}
+
+/** Reading a provider receipt is also available when the audio executor is disabled. */
+export async function readWorkbenchJobs(
+  store: AudioStore,
+  owner: string,
+  requestIds: readonly string[] | 'active',
+) {
+  const rows = await store.workbenchJobs(owner, requestIds);
+  return rows.map((row) => {
+    const { modelRef, voiceRef, text, mode, parameters, creationTurnId } = row.input;
+    const { jobId, status, errorCode, recoverable } = view(row);
+    return {
+      requestId: row.request_id,
+      turnId: creationTurnId!,
+      jobId,
+      status,
+      errorCode,
+      recoverable,
+      input: { modelRef, voiceRef, text, mode, parameters },
+    };
+  });
 }
 
 /** Tracks HTTP admissions and drains claimed jobs before closing the media client. */
@@ -253,7 +289,7 @@ export function createAudioJobService(
 
   async function createTts(
     actor: { userId: string },
-    input: Omit<BusinessAudioInput, 'parameters'>,
+    input: Omit<BusinessAudioInput, 'parameters'> & { creationTurnId?: string },
     params: Record<string, unknown>,
     hash: string,
     history?: AudioBusinessHistory,
@@ -262,6 +298,7 @@ export function createAudioJobService(
     const { requestId, modelRef, voiceRef, text } = input;
     const replay = (row: RequestRow) => {
       if (
+        (input.creationTurnId !== undefined && input.creationTurnId !== row.input.creationTurnId) ||
         !isDeepStrictEqual(row.input.history, history) ||
         (row.input.source !== undefined && row.input.source !== source) ||
         (row.digest !== hash && !sameTts(row, modelRef, voiceRef, text, params))
@@ -311,6 +348,7 @@ export function createAudioJobService(
         text,
         mode: 'standard',
         parameters,
+        ...(input.creationTurnId === undefined ? {} : { creationTurnId: input.creationTurnId }),
         ...(history === undefined ? {} : { history }),
         ...(source === undefined ? {} : { source }),
       },
@@ -319,6 +357,15 @@ export function createAudioJobService(
     if (!result.created) return replay(result.job);
     void poll();
     return { created: true, row: result.job };
+  }
+
+  async function submitTts(
+    actor: { userId: string },
+    input: ReturnType<typeof decodeAudioCreate> & { creationTurnId?: string },
+    source: 'workbench' | 'tool',
+  ) {
+    const result = await createTts(actor, input, input.params, input.hash, undefined, source);
+    return { created: result.created, job: view(result.row) };
   }
 
   async function businessView(
@@ -491,35 +538,18 @@ export function createAudioJobService(
       });
     },
     create(actor: { userId: string }, value: unknown, origin?: { source: 'workbench' }) {
-      return track(async () => {
-        const body = closed(value, [
-          'requestId',
-          'modelRef',
-          'voiceRef',
-          'text',
-          'mode',
-          'parameters',
-        ]);
-        const requestId = uuid(body.requestId);
-        const voiceRef = uuid(body.voiceRef);
-        const modelRef = body.modelRef;
-        if (typeof modelRef !== 'string' || body.mode !== 'standard')
-          throw new AudioError(400, 'BODY_INVALID');
-        const text = audioText(body.text);
-        const source = origin?.source ?? 'tool';
-        if (source === 'workbench' && /\{[^{}]*\}/u.test(text))
-          throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_TEXT_MARKER_INVALID');
-        const params = parameterInput(body.parameters, source === 'workbench');
-        const result = await createTts(
-          actor,
-          { requestId, modelRef, voiceRef, text },
-          params,
-          digest('tts', body, params),
-          undefined,
-          source,
-        );
-        return { created: result.created, job: view(result.row) };
-      });
+      const source = origin?.source ?? 'tool';
+      return track(async () => submitTts(actor, decodeAudioCreate(value, source), source));
+    },
+    createJob(
+      actor: { userId: string },
+      input: ReturnType<typeof decodeAudioCreate> & { creationTurnId: string },
+      source: 'workbench',
+    ) {
+      return track(() => submitTts(actor, input, source));
+    },
+    workbenchJobs(owner: string, requestIds: readonly string[] | 'active') {
+      return track(() => readWorkbenchJobs(store, owner, requestIds));
     },
     /** Only application callers can attach context to the original audio history entry. */
     createBusinessAudio(

@@ -1,5 +1,11 @@
 import type { Pool, PoolClient } from 'pg';
 
+/** An application may include the final job write in its own media database transaction. */
+export type AdmissionTransaction<T> = (
+  write: (client: PoolClient) => Promise<T>,
+  signal?: AbortSignal,
+) => Promise<T>;
+
 /** Keep admission locks and writes in a short database transaction. */
 export async function transaction<T>(
   pool: Pool,

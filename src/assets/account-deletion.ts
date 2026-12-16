@@ -8,6 +8,17 @@ export function releaseDeletedAccountHolds(store: AccountDomainStore, owner: str
     const canvasRows = await releaseCanvasAccountRows(client, owner);
     // Children first; deleting a batch must not cascade beyond the per-table batch bound.
     await client.query(
+      `DELETE FROM mio_creation_turns WHERE id IN
+        (SELECT id FROM mio_creation_turns WHERE owner_id=$1 LIMIT 100)`,
+      [owner],
+    );
+    await client.query(
+      `DELETE FROM mio_creation_sessions WHERE id IN
+        (SELECT s.id FROM mio_creation_sessions s WHERE s.owner_id=$1
+          AND NOT EXISTS(SELECT 1 FROM mio_creation_turns t WHERE t.session_id=s.id) LIMIT 100)`,
+      [owner],
+    );
+    await client.query(
       `DELETE FROM mio_personal_uploads WHERE ctid IN
         (SELECT ctid FROM mio_personal_uploads WHERE owner_id=$1 LIMIT 100)`,
       [owner],
@@ -75,6 +86,8 @@ export function releaseDeletedAccountHolds(store: AccountDomainStore, owner: str
         (
           await client.query<{ count: string }>(
             `SELECT (SELECT count(*) FROM mio_asset_holders WHERE owner_id=$1)
+            +(SELECT count(*) FROM mio_creation_turns WHERE owner_id=$1)
+            +(SELECT count(*) FROM mio_creation_sessions WHERE owner_id=$1)
             +(SELECT count(*) FROM mio_asset_history WHERE owner_id=$1)
             +(SELECT count(*) FROM mio_personal_uploads WHERE owner_id=$1)
             +(SELECT count(*) FROM mio_personal_items WHERE owner_id=$1)

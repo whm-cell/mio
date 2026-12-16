@@ -1,3 +1,4 @@
+import type { AdmissionTransaction } from '../transaction.ts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { VideoMaterialReference } from '../../materials/video-references.ts';
@@ -44,6 +45,7 @@ type VideoReferenceTransaction = Parameters<typeof reserveVideoMaterials>[0];
 type WorkbenchVideoAdmission = {
   source: 'workbench';
   certifiedSlots: readonly CertifiedVideoSlot[];
+  persist?: AdmissionTransaction<{ jobId: string; created: boolean }>;
 };
 
 function parseCursor(value: string | undefined): VideoJobCursor | undefined {
@@ -449,6 +451,7 @@ export function createVideoGenerationService(
         routeSnapshot(snapshot),
         signal,
         attached,
+        workbench?.persist,
       );
     } catch (error) {
       // The losing write was stopped, but another admission may have committed its request.

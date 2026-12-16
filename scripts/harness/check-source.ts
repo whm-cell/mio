@@ -581,6 +581,8 @@ export async function checkSource(root: string, files: readonly string[], harnes
         'src/assets/schema.ts',
         'src/assets/storage-schema.ts',
         'src/assets/storage-store.ts',
+        'src/creation-sessions/schema.ts',
+        'src/creation-sessions/store.ts',
         'src/asset-library/schema.ts',
         'src/asset-library/store.ts',
         'src/asset-library/history-store.ts',

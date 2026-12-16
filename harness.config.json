@@ -50,6 +50,7 @@
       "src/drama/storyboard-schema.ts",
       "src/drama/composition-schema.ts",
       "src/asset-library/schema.ts",
+      "src/creation-sessions/schema.ts",
       "src/personal-library/schema.ts",
       "src/assets/storage-schema.ts",
       "src/assets/store.ts",

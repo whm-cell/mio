@@ -81,7 +81,7 @@ import { createAssetStore } from './assets/store.ts';
 import type { AssetStore } from './assets/store.ts';
 import type { AssetObjectStore } from './assets/contracts.ts';
 import { createAudioHandler } from './audio/http.ts';
-import { createAudioJobService } from './audio/jobs/service.ts';
+import { createAudioJobService, readWorkbenchJobs } from './audio/jobs/service.ts';
 import type { AudioJobService } from './audio/jobs/service.ts';
 import { createAudioMediaClient } from './audio/media.ts';
 import { createAssetService } from './assets/service.ts';
@@ -133,6 +133,8 @@ import { createGenerationStore } from './generations/image/store.ts';
 import { createPublicHttpsDownloader } from './integrations/outbound/http.ts';
 import { createGenerationService } from './generations/image/service.ts';
 import type { GenerationService } from './generations/image/service.ts';
+import { createCreationHandler } from './creation-sessions/http.ts';
+import { createCreationService } from './creation-sessions/service.ts';
 import { createGenerationHandler } from './generations/image/http.ts';
 import { createVideoGenerationService } from './generations/video/service.ts';
 import { createVideoGenerationHandler } from './generations/video/http.ts';
@@ -1076,6 +1078,22 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             handler: createGenerationHandler(acquired, auth.identity, authConfig.origins),
           }),
         );
+        const creation = createCreationService(
+          store.pool,
+          acquired,
+          ownedVideoGenerations,
+          audio ?? {
+            workbenchJobs: (owner, ids) =>
+              readWorkbenchJobs(onelinkProviders!.audioStore, owner, ids),
+          },
+          assetLibrary!,
+        );
+        const creationHandler = createCreationHandler(creation, auth.identity, authConfig.origins);
+        for (const path of ['/api/v1/creation/sessions', '/api/v1/creation/turns']) {
+          ctx.effect(() =>
+            ctx.webServer.register({ kind: 'prefix', path, handler: creationHandler }),
+          );
+        }
         const videoHandler = createVideoGenerationHandler(
           ownedVideoGenerations,
           auth.identity,

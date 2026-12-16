@@ -28,6 +28,8 @@ export const accountClosureTables: readonly (readonly [string, string, string?])
   ['mio_asset_thumbnails', 'owner_id'],
   ['mio_asset_derivative_intents', 'owner_id'],
   ['mio_asset_holders', 'owner_id'],
+  ['mio_creation_sessions', 'owner_id'],
+  ['mio_creation_turns', 'owner_id'],
   ['mio_asset_history', 'owner_id'],
   ['mio_asset_name_counters', 'owner_id'],
   ['mio_recycle_batches', 'owner_id'],

@@ -1,3 +1,4 @@
+import type { AdmissionTransaction } from '../transaction.ts';
 import type { Pool, PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
@@ -55,7 +56,7 @@ export interface VideoJobCursor {
   id: string;
 }
 
-function canRecoverResult(
+export function canRecoverResult(
   { state, phase, checkpoint }: Pick<VideoJobRow, 'state' | 'phase' | 'checkpoint'>,
   registered: number[],
 ): boolean {
@@ -188,65 +189,63 @@ export class VideoGenerationStore {
     routeSnapshot: Record<string, unknown>,
     signal?: AbortSignal,
     attached?: readonly VideoMaterialReference[],
+    persist: AdmissionTransaction<{ jobId: string; created: boolean }> = (write, abort) =>
+      transaction(this.pool, write, abort),
   ): Promise<{ jobId: string; created: boolean }> {
-    return transaction(
-      this.pool,
-      async (client) => {
-        await client.query('SELECT pg_advisory_xact_lock($1)', [VIDEO_QUOTA_LOCK]);
-        signal?.throwIfAborted();
-        const existing = await client.query<{ id: string; input_hash: string }>(
-          'SELECT id,input_hash FROM mio_video_jobs WHERE owner_id=$1 AND request_id=$2',
-          [ownerId, request.requestId],
+    return persist(async (client) => {
+      await client.query('SELECT pg_advisory_xact_lock($1)', [VIDEO_QUOTA_LOCK]);
+      signal?.throwIfAborted();
+      const existing = await client.query<{ id: string; input_hash: string }>(
+        'SELECT id,input_hash FROM mio_video_jobs WHERE owner_id=$1 AND request_id=$2',
+        [ownerId, request.requestId],
+      );
+      signal?.throwIfAborted();
+      if (existing.rows[0]) {
+        if (existing.rows[0].input_hash !== inputHash)
+          throw new GenerationError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
+        return { jobId: existing.rows[0].id, created: false };
+      }
+      await capacity(client, ownerId);
+      signal?.throwIfAborted();
+      const jobId = createId();
+      if (attached)
+        await insertAttachedVideoMaterials(client, ownerId, request.requestId, jobId, attached);
+      else if (command.certifiedImages?.length)
+        await attachVideoMaterials(
+          client,
+          ownerId,
+          request.requestId,
+          jobId,
+          command.certifiedImages,
         );
-        signal?.throwIfAborted();
-        if (existing.rows[0]) {
-          if (existing.rows[0].input_hash !== inputHash)
-            throw new GenerationError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
-          return { jobId: existing.rows[0].id, created: false };
-        }
-        await capacity(client, ownerId);
-        signal?.throwIfAborted();
-        const jobId = createId();
-        if (attached)
-          await insertAttachedVideoMaterials(client, ownerId, request.requestId, jobId, attached);
-        else if (command.certifiedImages?.length)
-          await attachVideoMaterials(
-            client,
-            ownerId,
-            request.requestId,
-            jobId,
-            command.certifiedImages,
-          );
-        await client.query(
-          `INSERT INTO mio_video_jobs
+      await client.query(
+        `INSERT INTO mio_video_jobs
           (id,owner_id,request_id,input_hash,command,admitted,route_snapshot,state)
          VALUES($1,$2,$3,$4,$5,$6,$7,'accepted')`,
-          [
-            jobId,
-            ownerId,
-            request.requestId,
-            inputHash,
-            JSON.stringify(command),
-            JSON.stringify(admitted),
-            JSON.stringify(routeSnapshot),
-          ],
-        );
+        [
+          jobId,
+          ownerId,
+          request.requestId,
+          inputHash,
+          JSON.stringify(command),
+          JSON.stringify(admitted),
+          JSON.stringify(routeSnapshot),
+        ],
+      );
+      signal?.throwIfAborted();
+      await client.query(
+        "INSERT INTO mio_video_executions(job_id,phase,snapshot) VALUES($1,'ready',$2)",
+        [jobId, JSON.stringify(snapshot)],
+      );
+      const inputIds = command.inputSnapshot.map((input) => input.assetId);
+      if (inputIds.length) {
         signal?.throwIfAborted();
-        await client.query(
-          "INSERT INTO mio_video_executions(job_id,phase,snapshot) VALUES($1,'ready',$2)",
-          [jobId, JSON.stringify(snapshot)],
-        );
-        const inputIds = command.inputSnapshot.map((input) => input.assetId);
-        if (inputIds.length) {
-          signal?.throwIfAborted();
-          await replaceAssetHolders(client, ownerId, [
-            { type: 'video_input', id: jobId, assetIds: inputIds },
-          ]);
-        }
-        return { jobId, created: true };
-      },
-      signal,
-    );
+        await replaceAssetHolders(client, ownerId, [
+          { type: 'video_input', id: jobId, assetIds: inputIds },
+        ]);
+      }
+      return { jobId, created: true };
+    }, signal);
   }
 
   async get(ownerId: string, jobId: string): Promise<VideoJobView> {

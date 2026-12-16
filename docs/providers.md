@@ -161,6 +161,10 @@ chat、image、video、voice 的平台默认须使用已上架且用途路由就
 
 ## 受控适配声明与实际验证
 
+平台路由只接受[媒体格式注册表](../src/assets/media-formats.ts)中的规范 MIME，列表无重复项。视觉聊天的 `capabilityMetadata.allowedInputImageTypes` 和生图的 `paramSpec.allowedInputImageTypes` 限 JPEG、PNG、WebP。视觉聊天和支持参考图、编辑或扩图的生图声明须非空。纯文本聊天省略此字段，纯文生图填空数组。原生编辑的蒙版独立限定 PNG。视频的 `paramSpec.parameters.allowedInputMedia` 包含 `image`、`video`、`audio` 三个数组，分别与对应类型和数量上限匹配。上限为零时数组为空，否则须非空。声音复刻的 `paramSpec.allowedSampleTypes` 限 MP3、WAV、M4A 且须非空，配音和音色列表不带此字段。
+
+首次切换前完成供应商和管理端迁移，管理端迁移只为缺少格式的模板补值。使用供应商迁移环境执行 `node scripts/service/migrate-input-formats.ts` 预览缺项数，加 `--apply` 按声明版本在同一事务中回填平台路由并记录修订。启停状态、已填的格式及其他配置保持不变。历史可用的图片三种格式、MP4/MOV 和 MP3/WAV 随对应能力保留。缺少整个参数规格的旧版视频展示声明保持不可执行。重跑不产生重复版本。历史审计快照保持原样。缺少必填格式的旧修订无法直接回滚，需补齐格式后重新发布。
+
 发现状态、供应商展示数据、平台路由、用户偏好和实测分别返回。名称、`owned_by` 及描述用于呈现。已上架且启用的路由可在没有个人供应商元数据时显示，路由未就绪时显示 `ADAPTER_PENDING`。协议和参数由核实过的部署声明提供。
 
 元数据不足的模型立即显示 ADAPTER_PENDING。适配解析对同一部署通过受控入口维护平台级原厂路由。未实现或未就绪时返回 `ADAPTER_PENDING`。路由导入登记平台模型，个人发现与实测来自各自的运行链路。

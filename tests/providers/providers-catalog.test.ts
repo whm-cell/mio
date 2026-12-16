@@ -264,15 +264,27 @@ it('requires an explicit visual chat route for bounded image budgets', () => {
       expect(() =>
         validateModelRouteEntry({
           ...entry,
-          capabilityMetadata: { inputModalities: ['text', 'image'], [key]: value },
+          capabilityMetadata: {
+            inputModalities: ['text', 'image'],
+            allowedInputImageTypes: ['image/jpeg', 'image/png', 'image/webp'],
+            [key]: value,
+          },
         }),
       ).toThrow('ROUTE_INVALID');
     expect(
       validateModelRouteEntry({
         ...entry,
-        capabilityMetadata: { inputModalities: ['image', 'text'], [key]: maximum },
+        capabilityMetadata: {
+          inputModalities: ['image', 'text'],
+          allowedInputImageTypes: ['image/jpeg', 'image/png', 'image/webp'],
+          [key]: maximum,
+        },
       }).capabilityMetadata,
-    ).toMatchObject({ inputModalities: ['text', 'image'], [key]: maximum });
+    ).toMatchObject({
+      inputModalities: ['text', 'image'],
+      allowedInputImageTypes: ['image/jpeg', 'image/png', 'image/webp'],
+      [key]: maximum,
+    });
   }
   for (const modalities of [[], ['image'], ['text', 'image', 'image'], ['text', 'audio']])
     expect(() =>

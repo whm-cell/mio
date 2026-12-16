@@ -571,6 +571,7 @@ it('seeds dynamic DB protocol templates once, supports full template CRUD, and n
         capabilityMetadata: {
           maxOutputTokens: 8192,
           inputModalities: ['text', 'image'],
+          allowedInputImageTypes: ['image/jpeg', 'image/png', 'image/webp'],
         },
       },
       uiHints: { recommendedSizes: ['1024x1024'] },

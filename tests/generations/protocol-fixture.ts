@@ -1,3 +1,4 @@
+import { IMAGE_INPUT_TYPES } from '../../src/assets/media-formats.ts';
 import { createImageDecoder } from '../../src/generations/image/decode.ts';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -78,6 +79,7 @@ function makeRoute(
       allowedSizes: null,
       allowCustomDimensions: false,
       maxReferenceImages: 0,
+      allowedInputImageTypes: paramOverrides.maxReferenceImages ? IMAGE_INPUT_TYPES : [],
       allowGenerateReferences: false,
       allowMaskPng: false,
       allowOutpaintGeometry: false,

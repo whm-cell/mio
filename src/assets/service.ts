@@ -1,3 +1,4 @@
+import { canonicalStoredMime, mediaFormat } from './media-formats.ts';
 import { createAvatarOperations } from './avatar.ts';
 import { createOwnerWork } from '../account-deletion/owner-work.ts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
@@ -25,16 +26,6 @@ import type {
 import type { AssetRow, AssetStore } from './store.ts';
 
 const log = createLogger('app', 'assets');
-const playableAudio = new Set([
-  'audio/mpeg',
-  'audio/mp3',
-  'audio/wav',
-  'audio/x-wav',
-  'audio/flac',
-  'audio/mp4',
-  'audio/x-m4a',
-  'audio/m4a',
-]);
 
 function view(row: AssetRow, objects: AssetObjectStore) {
   const rawKey = row.state === 'ready' ? row.raw_key : null;
@@ -49,7 +40,9 @@ function view(row: AssetRow, objects: AssetObjectStore) {
     size: Number(row.size_bytes),
     createdAt: row.created_at.toISOString(),
     ...(rawKey && !hlsObject ? { downloadUrl: objects.downloadUrl(rawKey) } : {}),
-    ...(rawKey && objects.audioPlaybackUrl && playableAudio.has(row.content_type.toLowerCase())
+    ...(rawKey &&
+    objects.audioPlaybackUrl &&
+    mediaFormat(canonicalStoredMime(row.content_type))?.previewMode === 'audio-inline'
       ? { playbackUrl: objects.audioPlaybackUrl(rawKey, row.content_type) }
       : {}),
   };

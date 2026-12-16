@@ -323,7 +323,12 @@ it('manages vertical scene bindings, allows hidden models while keeping C-end bl
   const noReferences = {
     ...imageFixture,
     rawModelId: 'upscale-without-references',
-    paramSpec: { ...imageFixture.paramSpec, maxReferenceImages: 0, allowGenerateReferences: false },
+    paramSpec: {
+      ...imageFixture.paramSpec,
+      maxReferenceImages: 0,
+      allowedInputImageTypes: [],
+      allowGenerateReferences: false,
+    },
   };
   const noTier = {
     ...imageFixture,

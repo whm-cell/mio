@@ -1,3 +1,4 @@
+import { IMAGE_INPUT_TYPES, isFormatList } from '../../assets/media-formats.ts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import {
   IMAGE_GEOMETRY_EDGES,
@@ -14,7 +15,7 @@ import type {
   ImageRouteParamSpec,
 } from '../../generations/image/contracts.ts';
 import type { VideoDriver, VideoMode } from '../../generations/video/contracts.ts';
-import { AUDIO_ROUTES, audioCapabilities, validAudioRoute } from './audio.ts';
+import { AUDIO_ROUTES, routeAudioCapabilities } from './audio.ts';
 import { VOICE_DRIVER, VOICE_OPERATION, VOICE_PATH, validVoiceRoute } from './voices.ts';
 import { validateLiveVideoRoute, validateVideoRouteConfig } from './video-route.ts';
 import {
@@ -200,6 +201,7 @@ function validateChatMetadata(value: unknown): AdaptationCapabilityMetadata {
         'reasoning',
         'streamIdleTimeoutMs',
         'inputModalities',
+        'allowedInputImageTypes',
         'maxRequestImages',
         'maxRequestImageBytes',
         'requestImagePixelBudget',
@@ -249,6 +251,10 @@ function validateChatMetadata(value: unknown): AdaptationCapabilityMetadata {
       new Set(value.inputModalities).size !== value.inputModalities.length)
   )
     invalidRoute();
+  const imageTypes = value.allowedInputImageTypes;
+  if (Array.isArray(value.inputModalities) && value.inputModalities.includes('image')) {
+    if (!isFormatList(imageTypes, IMAGE_INPUT_TYPES, true)) invalidRoute();
+  } else if ('allowedInputImageTypes' in value) invalidRoute();
   for (const [key, maximum] of [
     ['maxRequestImages', 16],
     ['maxRequestImageBytes', 20 * 1024 * 1024],
@@ -271,6 +277,7 @@ function validateChatMetadata(value: unknown): AdaptationCapabilityMetadata {
     ...(cacheRetention !== undefined ? { cacheRetention } : {}),
     ...(reasoning !== undefined ? { reasoning } : {}),
     ...(streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs } : {}),
+    ...(Array.isArray(imageTypes) ? { allowedInputImageTypes: [...imageTypes] } : {}),
     ...(Array.isArray(value.inputModalities)
       ? { inputModalities: value.inputModalities.includes('image') ? ['text', 'image'] : ['text'] }
       : {}),
@@ -415,7 +422,8 @@ export function validateModelRouteEntry(
     value.operation === VOICE_OPERATION
   ) {
     const listing = value.operation === VOICE_OPERATION;
-    if (listing ? !validVoiceRoute(value) : !validAudioRoute(value)) invalidRoute();
+    const capabilities = listing ? undefined : routeAudioCapabilities(value);
+    if (listing ? !validVoiceRoute(value) : !capabilities) invalidRoute();
     const route = listing
       ? { driver: VOICE_DRIVER, path: VOICE_PATH }
       : AUDIO_ROUTES[value.operation === 'audio.tts' ? 'tts' : 'clone'];
@@ -429,7 +437,7 @@ export function validateModelRouteEntry(
       submitPath: route.path,
       editPath: null,
       queryPathTemplate: null,
-      paramSpec: listing ? {} : { ...audioCapabilities(value.paramSpec)! },
+      paramSpec: { ...capabilities },
       requestDefaults: {},
       outputSpec: {},
       capabilityMetadata: {},

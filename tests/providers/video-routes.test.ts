@@ -114,6 +114,51 @@ it('migrates only 26 exact discovered identities with independently validated so
   );
 });
 
+it('requires exact registered media lists for every live video input budget', () => {
+  const seed = legacyVideoRouteEntries(['doubao-seedance-2-0'])[0]!;
+  const formats = { image: ['image/tiff'], video: ['video/quicktime'], audio: ['audio/flac'] };
+  const declare = (patch: Record<string, unknown>) => ({
+    ...seed,
+    paramSpec: {
+      ...seed.paramSpec,
+      parameters: { ...seed.paramSpec.parameters!, allowedInputMedia: formats, ...patch },
+    },
+  });
+  expect(validateModelRouteEntry(declare({})).paramSpec).toMatchObject({
+    parameters: { allowedInputMedia: formats },
+  });
+  for (const patch of [
+    { allowedInputMedia: { ...formats, extra: [] } },
+    { allowedInputMedia: { image: formats.image, audio: formats.audio } },
+    { allowedInputMedia: { ...formats, image: ['image/svg+xml'] } },
+    { allowedInputMedia: { ...formats, video: ['audio/wav'] } },
+    { allowedInputMedia: { ...formats, audio: ['audio/x-wav'] } },
+    { allowedInputMedia: { ...formats, audio: ['audio/wav', 'audio/wav'] } },
+    { allowedInputMedia: { ...formats, image: [] } },
+    { allowedInputMedia: { ...formats, video: [] } },
+    { allowedInputMedia: { ...formats, audio: [] } },
+    { maxImages: 0 },
+    { maxVideos: 0 },
+    { maxAudios: 0 },
+  ]) {
+    const declared = declare(patch);
+    expect(() => validateRouteImportPayload(declared)).toThrow('ROUTE_INVALID');
+    expect(resolveVideoRoute(storedRoute(declared))).toBeUndefined();
+  }
+});
+
+it('retains pre-migration frozen video commands but rejects their reuse as live routes', () => {
+  const seed = legacyVideoRouteEntries(['doubao-seedance-2-0'])[0]!;
+  const parameters = { ...seed.paramSpec.parameters! };
+  delete parameters.allowedInputMedia;
+  const frozen = { ...seed, paramSpec: { ...seed.paramSpec, parameters } };
+  expect(
+    validateVideoRouteConfig({ ...frozen, editPath: null, requestDefaults: {}, outputSpec: {} }),
+  ).toBeDefined();
+  expect(() => validateModelRouteEntry(frozen)).toThrow('ROUTE_INVALID');
+  expect(resolveVideoRoute(storedRoute(frozen))).toBeUndefined();
+});
+
 it.each([
   ['doubao-seedance-1.5-pro', 'full'],
   ['vega-1.5-pro', 'last_frame'],
@@ -201,11 +246,19 @@ it.each([
   'rejects %s %s media limits %j at import and live resolution',
   (model, _mode, limits) => {
     const seed = legacyVideoRouteEntries([model])[0]!;
+    const parameters = { ...seed.paramSpec.parameters!, ...limits };
     const declared = {
       ...seed,
       paramSpec: {
         ...seed.paramSpec,
-        parameters: { ...seed.paramSpec.parameters!, ...limits },
+        parameters: {
+          ...parameters,
+          allowedInputMedia: {
+            image: ['image/png'],
+            video: parameters.maxVideos ? ['video/mp4'] : [],
+            audio: parameters.maxAudios ? ['audio/wav'] : [],
+          },
+        },
       },
     };
     expect(

@@ -1,3 +1,4 @@
+import { IMAGE_INPUT_TYPES } from '../../assets/media-formats.ts';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { createId, isUuidV4 } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
@@ -164,6 +165,10 @@ function adaptOneLinkScene(
   | { route: ImageRouteConfig; options: ImageRequestParameters; operation: ImageOperation }
   | undefined {
   const { driver, paramSpec: spec } = route;
+  // A text-only base route has no reference declaration. These scene-specific
+  // protocols introduce their own source image, independently of text generation.
+  const allowedInputImageTypes =
+    spec.allowedInputImageTypes!.length === 0 ? IMAGE_INPUT_TYPES : spec.allowedInputImageTypes!;
   if (sceneKey === 'image.outpaint' && driver === 'kling-images') {
     return {
       operation: 'outpaint',
@@ -176,6 +181,7 @@ function adaptOneLinkScene(
         requestDefaults: { referenceFormat: 'image' },
         paramSpec: {
           ...spec,
+          allowedInputImageTypes,
           requiresAsync: true,
           supportedOperations: ['outpaint'],
           maxReferenceImages: 1,
@@ -203,7 +209,11 @@ function adaptOneLinkScene(
   if (upscale && isKlingExpandRoute(route, 'onelink')) return undefined;
 
   const operation = sceneKey === 'image.outpaint' ? 'outpaint' : openai ? 'edit' : 'generate';
-  const paramSpec = { ...spec, maxReferenceImages: Math.max(1, spec.maxReferenceImages) };
+  const paramSpec = {
+    ...spec,
+    allowedInputImageTypes,
+    maxReferenceImages: Math.max(1, spec.maxReferenceImages),
+  };
   const requestDefaults = { ...route.requestDefaults };
   if (openai) {
     if (!spec.supportedOperations.includes(operation))

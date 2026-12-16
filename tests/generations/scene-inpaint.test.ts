@@ -50,6 +50,7 @@ const generateOnly = {
     ...gpt.paramSpec,
     supportedOperations: ['generate'],
     maxReferenceImages: 0,
+    allowedInputImageTypes: [],
     allowMaskPng: false,
   },
 };
@@ -619,6 +620,7 @@ it('enables native async per upscale candidate and skips a declaration without i
       paramSpec: {
         ...klingFixture.paramSpec,
         maxReferenceImages: 0,
+        allowedInputImageTypes: [],
         allowGenerateReferences: false,
       },
       requestDefaults: {},
@@ -637,6 +639,7 @@ it('enables native async per upscale candidate and skips a declaration without i
         requiresAsync: false,
         allowedSizes: ['1080p'],
         maxReferenceImages: 0,
+        allowedInputImageTypes: [],
         allowGenerateReferences: false,
       },
     };

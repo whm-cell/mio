@@ -1,3 +1,4 @@
+import type { InputMediaFormats } from '../assets/media-formats.ts';
 import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { ModelValidationIssue } from '@mio/foundation/logging';
@@ -224,6 +225,7 @@ export interface AdaptationCapabilityMetadata {
   cacheRetention?: ChatCacheRetention;
   reasoning?: ChatReasoningCapability;
   streamIdleTimeoutMs?: number;
+  allowedInputImageTypes?: string[];
   inputModalities?: ('text' | 'image')[];
   maxRequestImages?: number;
   maxRequestImageBytes?: number;
@@ -473,6 +475,7 @@ export interface VideoRouteConfig {
 
 /** Exact model declaration. Missing constraints keep legacy V1 routes unavailable. */
 export interface VideoParameterSpec {
+  readonly allowedInputMedia?: InputMediaFormats;
   readonly ratios: readonly string[];
   readonly resolutions: readonly string[];
   readonly durations: readonly number[];

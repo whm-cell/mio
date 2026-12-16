@@ -1,3 +1,4 @@
+import { SAMPLE_INPUT_TYPES, isFormatList } from '../../assets/media-formats.ts';
 import { AUDIO_SAMPLE_BYTES, AUDIO_TEXT_BYTES, AUDIO_TEXT_POINTS } from '../../audio/contracts.ts';
 import type { AudioCapabilities, AudioOperation, AudioRange } from '../../audio/contracts.ts';
 import { workbenchAudioCapabilities } from '../../audio/workbench.ts';
@@ -27,7 +28,7 @@ function range(value: unknown, min: number, max: number, integral = false): valu
     (!integral || [v.min, v.max, v.default].every(Number.isInteger))
   );
 }
-export function audioCapabilities(value: unknown): AudioCapabilities | undefined {
+function audioCapabilities(value: unknown, operation: string): AudioCapabilities | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return;
   const v = value as AudioCapabilities;
   const keys = [
@@ -42,6 +43,10 @@ export function audioCapabilities(value: unknown): AudioCapabilities | undefined
     'sampleMinSeconds',
     'sampleMaxSeconds',
   ];
+  if (operation === 'audio.clone') {
+    if (!isFormatList(v.allowedSampleTypes, SAMPLE_INPUT_TYPES, true)) return;
+    keys.push('allowedSampleTypes');
+  }
   if (
     Object.keys(v).length !== keys.length ||
     keys.some((key) => !Object.hasOwn(v, key)) ||
@@ -71,7 +76,7 @@ export function audioCapabilities(value: unknown): AudioCapabilities | undefined
     return;
   return structuredClone(v);
 }
-function routeAudioCapabilities(v: Record<string, unknown>): AudioCapabilities | undefined {
+export function routeAudioCapabilities(v: Record<string, unknown>): AudioCapabilities | undefined {
   const spec = Object.values(AUDIO_ROUTES).find((r) => r.operation === v.operation);
   return !!spec &&
     v.driver === spec.driver &&
@@ -88,11 +93,8 @@ function routeAudioCapabilities(v: Record<string, unknown>): AudioCapabilities |
           !Array.isArray(v[key]) &&
           Object.keys(v[key] as object).length === 0),
     )
-    ? audioCapabilities(v.paramSpec)
+    ? audioCapabilities(v.paramSpec, spec.operation)
     : undefined;
-}
-export function validAudioRoute(v: Record<string, unknown>): boolean {
-  return routeAudioCapabilities(v) !== undefined;
 }
 export function resolveAudioRoute(row: PlatformRouteRecord, operation: AudioOperation) {
   if (!row.enabled || row.operation !== AUDIO_ROUTES[operation].operation) return;

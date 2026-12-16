@@ -346,6 +346,7 @@ async function startAssetHttpFixture(
         maxImages: Math.min(4, maxInputs),
         maxVideos: 1,
         maxAudios: 1,
+        allowedInputMedia: { image: ['image/png'], video: ['video/mp4'], audio: ['audio/wav'] },
         maxInputs,
         maxSubjects: 0,
         maxSubjectImages: 0,

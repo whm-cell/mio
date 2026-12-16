@@ -109,6 +109,7 @@ beforeAll(async () => {
       capabilityMetadata: {
         ...route.capabilityMetadata,
         inputModalities: ['text', 'image'],
+        allowedInputImageTypes: ['image/jpeg', 'image/png', 'image/webp'],
         maxRequestImages: 1,
       },
     },

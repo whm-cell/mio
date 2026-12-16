@@ -291,9 +291,17 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 ## GET /api/v1/personal-library/upload-policy
 
-当前登录用户可读，不接收查询参数，沿用个人库 Origin 规则。成功返回 200 `{maxBytes:20971520,items:[{contentType,extensions,mediaType,previewMode}]}`。扩展名含点，例如 `[".jpg",".jpeg"]`。预览方式为 `thumbnail`、`direct-image`、`placeholder`、`video-derivative` 或 `audio-inline`，详见[格式注册表](../../src/assets/media-formats.ts)。
+身份：当前登录用户，沿用个人库 Origin 规则。
 
-有效集合由 JPEG、PNG、WebP、MP4、MOV、MP3、WAV 和当前启用的平台路由声明的输入格式取并集。每次创建上传时重新读取，策略缩小不影响已签发上传的完成、已保存原件的预览、下载或删除。未配置供应商时仅返回基础七种格式。供应商读取故障返回 503 `ASSET_UNAVAILABLE`。
+输入：无查询参数。
+
+成功：200 `{maxBytes:20971520,items:[{contentType,extensions,mediaType,previewMode}]}`。扩展名含点，例如 `[".jpg",".jpeg"]`。预览方式为 `thumbnail`、`direct-image`、`placeholder`、`video-derivative` 或 `audio-inline`，详见[格式注册表](../../src/assets/media-formats.ts)。
+
+有效集合由 JPEG、PNG、WebP、MP4、MOV、MP3、WAV 和当前启用的平台路由声明的输入格式取并集。每次创建上传时重新读取，策略缩小不影响已签发上传的完成、已保存原件的预览、下载或删除。未配置供应商时仅返回基础七种格式。
+
+错误：供应商读取故障返回 503 `ASSET_UNAVAILABLE`，其他沿用共同约定。
+
+副作用：无。
 
 ## POST /api/v1/personal-library/uploads
 

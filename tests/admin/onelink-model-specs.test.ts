@@ -774,3 +774,82 @@ it('cancels details and the shared list during service shutdown, without issuing
   expect((await pending).items).toEqual(ids.map((id) => failure(id, 'UPSTREAM_UNAVAILABLE')));
   expect(transport.mock.calls.map(([url]) => url)).not.toContain(detailBase + 'queued');
 });
+
+it('exports and merges an offline formats-only document over authenticated HTTP with strict version checks', async () => {
+  const model = 'image-input-docs';
+  await providers.importRoutes([
+    {
+      ...makeChatRouteFixture(model, 'openai'),
+      capabilityMetadata: {
+        inputModalities: ['text', 'image'],
+        allowedInputImageTypes: ['image/webp'],
+      },
+    },
+  ]);
+  const base = origin + '/api/v1/admin/models/input-formats/';
+  const call = (path: string, body?: unknown, cookie = adminCookie) =>
+    fetch(base + path, {
+      method: body ? 'POST' : 'GET',
+      headers: { cookie, origin, 'content-type': 'application/json' },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+  expect((await call('export', undefined, '')).status).toBe(401);
+  const response = await call('export');
+  expect(response.status).toBe(200);
+  const patch = await response.json();
+  const item = patch.items.find((entry: { rawModelId: string }) => entry.rawModelId === model);
+  expect(item).toEqual({
+    rawModelId: model,
+    operation: 'chat',
+    vendor: 'openai',
+    driver: 'openai-chat',
+    sourceVersion: '2026-11-09',
+    inputFormats: { image: ['image/webp'], video: [], audio: [] },
+  });
+  const changed = { ...item, inputFormats: { ...item.inputFormats, image: ['image/png'] } };
+  const body = { schemaVersion: 1, items: [changed] };
+  for (const invalid of [
+    { ...body, schemaVersion: 2 },
+    { ...body, defaults: [] },
+    { ...body, items: [item, item] },
+    { ...body, items: [] },
+    ...[
+      { apiKey: 'forbidden' },
+      { submitPath: '/unauthorized' },
+      { enabled: false },
+      { source: 'https://example.invalid' },
+      { sourceVersion: 'sk-fake' },
+      { expectedDeclarationVersion: 1 },
+    ].map((extra) => ({ ...body, items: [{ ...changed, ...extra }] })),
+  ])
+    expect((await call('preview', invalid)).status).toBe(400);
+  const malformed = await call('preview', {
+    ...body,
+    items: [{ ...item, inputFormats: { image: 'image/jpeg' } }],
+  });
+  expect((await malformed.json()).items[0]).toMatchObject({
+    status: 'invalid_formats',
+    declarationVersion: 1,
+  });
+  expect((await call('publish', body)).status).toBe(400);
+  const preview = await call('preview', body);
+  expect((await preview.json()).items[0]).toMatchObject({
+    status: 'ready_to_update',
+    declarationVersion: 1,
+    currentFormats: item.inputFormats,
+    nextFormats: changed.inputFormats,
+  });
+  const publish = { ...body, items: [{ ...changed, expectedDeclarationVersion: 1 }] };
+  expect((await call('publish', publish, '')).status).toBe(401);
+  const result = await call('publish', publish);
+  expect(result.status).toBe(200);
+  expect(await result.json()).toMatchObject({ updated: 1, revisions: [{ declarationVersion: 2 }] });
+  const conflict = await call('publish', publish);
+  expect(conflict.status).toBe(409);
+  expect((await conflict.json()).error.code).toBe('ROUTE_REVISION_CONFLICT');
+  expect((await (await call('preview', body)).json()).items[0]).toMatchObject({
+    status: 'unchanged',
+    declarationVersion: 2,
+  });
+  expect(transport).not.toHaveBeenCalled();
+});

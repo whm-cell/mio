@@ -1,8 +1,12 @@
+import { isProviderOperation } from '../providers/contracts.ts';
+import type { InputMediaFormats } from '../assets/media-formats.ts';
+import { isPatchIdentifier, isPatchSource } from './input-format-patch.ts';
+import type { FormatPatchItem } from './input-format-patch.ts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { RequestBodyError, readJsonBody } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
-import { AdminError } from './contracts.ts';
+import { AdminError, isValidRawModelId } from './contracts.ts';
 import type { AdminPrincipal } from './contracts.ts';
 import type { AdminService } from './service.ts';
 import { announcementMethods, handleAnnouncementRequest } from './announcements.ts';
@@ -12,6 +16,7 @@ import { NotificationError } from '../notifications/contracts.ts';
 import type { NotificationService } from '../notifications/service.ts';
 
 const ADMIN_BASE = '/api/v1/admin';
+const FORMAT_PATCH_BYTES = 1024 * 1024;
 const COOKIE_NAME = 'mio.admin_session';
 const SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
 const DEFAULT_BODY_LIMIT = 16_384;
@@ -149,7 +154,97 @@ function assertAllowedQuery(url: URL, allowed: readonly string[]): void {
   }
 }
 
+function invalidFormatsBody(): never {
+  throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
+}
+function formatEntries(
+  value: unknown,
+  limit: number,
+  validModelId: (value: unknown) => value is string,
+) {
+  if (!Array.isArray(value) || value.length < 1 || value.length > limit) invalidFormatsBody();
+  const seen = new Set<string>();
+  return value.map((entry: unknown) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) invalidFormatsBody();
+    const row = entry as Record<string, unknown>;
+    const { rawModelId, operation } = row;
+    if (!validModelId(rawModelId) || !isProviderOperation(operation)) invalidFormatsBody();
+    const key = rawModelId + '\0' + operation;
+    if (seen.has(key)) invalidFormatsBody();
+    seen.add(key);
+    return { row, rawModelId, operation };
+  });
+}
+function readFormatLists(value: unknown): InputMediaFormats | null {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    Object.keys(value).length !== 3
+  )
+    return null;
+  const { image, video, audio } = value as Record<string, unknown>;
+  if (
+    !Array.isArray(image) ||
+    !Array.isArray(video) ||
+    !Array.isArray(audio) ||
+    ![image, video, audio].every((group) => group.every((item) => typeof item === 'string'))
+  )
+    return null;
+  return { image, video, audio };
+}
+function parseFormatPatch(
+  body: Record<string, unknown>,
+  mode: 'publish',
+): (FormatPatchItem & { expectedDeclarationVersion: number })[];
+function parseFormatPatch(body: Record<string, unknown>, mode: 'preview'): FormatPatchItem[];
+function parseFormatPatch(body: Record<string, unknown>, mode: 'preview' | 'publish') {
+  if (body.schemaVersion !== 1) invalidFormatsBody();
+  const fields = [
+    'rawModelId',
+    'operation',
+    'vendor',
+    'driver',
+    'inputFormats',
+    'source',
+    'sourceVersion',
+  ];
+  if (mode === 'publish') fields.push('expectedDeclarationVersion');
+  return formatEntries(body.items, 500, isPatchIdentifier).map(({ row, rawModelId, operation }) => {
+    assertExactKeys(row, fields);
+    const { vendor, driver, source, sourceVersion, expectedDeclarationVersion } = row;
+    if (
+      !isPatchIdentifier(vendor) ||
+      !isPatchIdentifier(driver) ||
+      (source !== undefined && !isPatchSource(source)) ||
+      (sourceVersion !== undefined && !isPatchSource(sourceVersion))
+    )
+      invalidFormatsBody();
+    const item: FormatPatchItem = {
+      rawModelId,
+      operation,
+      vendor,
+      driver,
+      inputFormats: readFormatLists(row.inputFormats),
+      ...(source === undefined ? {} : { source }),
+      ...(sourceVersion === undefined ? {} : { sourceVersion }),
+    };
+    if (mode === 'preview') return item;
+    if (
+      typeof expectedDeclarationVersion !== 'number' ||
+      !Number.isInteger(expectedDeclarationVersion) ||
+      expectedDeclarationVersion < 1 ||
+      expectedDeclarationVersion > 2147483647
+    )
+      invalidFormatsBody();
+    return { ...item, expectedDeclarationVersion };
+  });
+}
 const KNOWN_ROUTES: Record<string, readonly string[]> = {
+  '/models/fetch-input-formats': ['POST'],
+  '/models/input-formats/export': ['GET'],
+  '/models/input-formats/preview': ['POST'],
+  '/models/input-formats/publish': ['POST'],
   '/auth/login': ['POST'],
   '/auth/logout': ['POST'],
   '/auth/me': ['GET'],
@@ -274,6 +369,41 @@ const ROUTE_HANDLERS: Record<string, (ctx: RouteContext) => Promise<void>> = {
   'POST /onelink/discover': async ({ response, service, readAuthJson }) => {
     const { principal, body } = await readAuthJson(['apiKey', 'saveKey']);
     sendJson(response, HTTP_STATUS.OK, await service.discoverOneLink(principal, body));
+  },
+
+  'POST /models/fetch-input-formats': async ({ response, url, service, readAuthJson }) => {
+    assertAllowedQuery(url, []);
+    const { body } = await readAuthJson(['targets'], ROUTE_IMPORT_BODY_LIMIT);
+    const targets = formatEntries(body.targets, 100, isValidRawModelId).map(
+      ({ row, rawModelId, operation }) => {
+        assertExactKeys(row, ['rawModelId', 'operation']);
+        return { rawModelId, operation };
+      },
+    );
+    sendJson(response, HTTP_STATUS.OK, await service.fetchInputFormats(targets));
+  },
+  'GET /models/input-formats/export': async ({ response, url, service, requireAdmin }) => {
+    assertAllowedQuery(url, []);
+    await requireAdmin();
+    sendJson(response, HTTP_STATUS.OK, await service.exportInputFormats());
+  },
+  'POST /models/input-formats/preview': async ({ response, url, service, readAuthJson }) => {
+    assertAllowedQuery(url, []);
+    const { body } = await readAuthJson(['schemaVersion', 'items'], FORMAT_PATCH_BYTES);
+    sendJson(
+      response,
+      HTTP_STATUS.OK,
+      await service.previewInputFormats(parseFormatPatch(body, 'preview')),
+    );
+  },
+  'POST /models/input-formats/publish': async ({ response, url, service, readAuthJson }) => {
+    assertAllowedQuery(url, []);
+    const { body, principal } = await readAuthJson(['schemaVersion', 'items'], FORMAT_PATCH_BYTES);
+    sendJson(
+      response,
+      HTTP_STATUS.OK,
+      await service.publishInputFormats(principal, parseFormatPatch(body, 'publish')),
+    );
   },
 
   'POST /onelink/model-specs': async ({ response, url, service, readAuthJson }) => {

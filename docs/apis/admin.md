@@ -323,6 +323,78 @@
 
 副作用：单次受控向配置的万联注册地址发送 `POST {"clientName":"<clientName>"}`（10 秒超时、32 KiB 响应上限、拒绝重定向、零重试），按结果更新配置表、刷新内存策略快照并写入 `onelink.sso.register` 或脱敏的 `onelink.sso.register_failed`（仅含 `code` 与 `traceId`）审计日志。
 
+## POST /api/v1/admin/models/fetch-input-formats
+
+身份：当前登录管理员。
+
+输入：`{targets:[{rawModelId,operation}]}`。请求不带查询参数，正文最多 65536 字节，1 到 100 个目标，同一 ID 与操作不能重复。厂商和驱动取自已有平台路由，不接收 URL、凭据或请求头覆盖。每批并发上限 4，单次请求 10 秒，单页最多 512 KiB，无重定向或重试。
+
+成功：200 返回 `{items}`，按输入顺序逐项携带 `rawModelId`、`operation` 和以下状态。
+
+- `ok` 携带 `suggestedFormats:{image,video,audio}`、`source`（厂商）、`sourceVersion`（`sha256-` 加页面摘要）、`sourceUrl`、`ignoredUpstreamFormats`、`warnings`。三组数组仅含[路由支持的规范 MIME](../providers.md#受控适配声明与实际验证)。超出平台或执行能力的格式被列入忽略清单，并给出 `UPSTREAM_FORMATS_FILTERED`。
+- `unsupported_vendor` 表示未匹配到路由、无媒体输入或缺少已核实的文档映射。当前支持火山引擎、可灵和 OpenAI 的已映射接口。MiniMax 声音复刻暂未核实稳定机器可读来源，返回该状态。
+- `upstream_unreachable` 表示网络、限流、超时或非成功响应。可在可访问环境确认后以离线补丁导入。
+- `parse_failed` 表示超限、无法解析或缺少必需的输入格式。失败条目携带 `reason`。
+
+错误：400 `ADMIN_INPUT_INVALID` 表示目标或请求结构非法。
+
+副作用：只访问固定官方页面，不自动发布或修改路由。
+
+## GET /api/v1/admin/models/input-formats/export
+
+身份：当前登录管理员。
+
+输入：无查询参数。
+
+成功：200 返回启用及停用的可配置媒体输入声明。
+
+```json
+{
+  "schemaVersion": 1,
+  "items": [
+    {
+      "rawModelId": "gpt-image-2",
+      "operation": "image.generate",
+      "vendor": "openai",
+      "driver": "openai-images",
+      "inputFormats": { "image": ["image/png", "image/jpeg"], "video": [], "audio": [] },
+      "source": "openai",
+      "sourceVersion": "v1"
+    }
+  ]
+}
+```
+
+`source` 和 `sourceVersion` 可选。仅导出与厂商一致的安全标签和日期、版本号或页面摘要。省略的来源在发布时保持原值。禁止携带凭据、路径、上架或启停状态、默认模型与 UUID。
+
+错误：匹配键无法安全导出时返回 400 `ADMIN_INPUT_INVALID`。
+
+副作用：无。
+
+## POST /api/v1/admin/models/input-formats/preview
+
+身份：当前登录管理员。
+
+输入：上面的 v1 补丁，无查询参数。预览和发布请求各限 1 MiB、1 到 500 条，拒绝重复 `(rawModelId,operation)`、未知字段或不安全的标识和来源。按四个键精确匹配。
+
+成功：200 返回 `{items:[{rawModelId,operation,status,declarationVersion,currentFormats,nextFormats}]}`，顺序与请求相同。状态为 `ready_to_update`、`unchanged`、`skipped_not_found`、`skipped_driver_mismatch` 或 `invalid_formats`。版本为当前声明版本，未匹配到 ID 和操作时为 null。`currentFormats` 为已有声明的格式，无则为 null。`nextFormats` 为补丁输入的格式，结构损坏时为 null。
+
+错误：400 `ADMIN_INPUT_INVALID` 表示版本、标识或外层结构非法。
+
+副作用：无。
+
+## POST /api/v1/admin/models/input-formats/publish
+
+身份：当前登录管理员。
+
+输入：将要发布的条目按原结构提交，逐项增加正整数 `expectedDeclarationVersion`，来自预览。不带查询参数。
+
+成功：200 返回 `{total,inserted,updated,unchanged,revisions}`，不创建新路由。
+
+错误：条目缺失、厂商或驱动不匹配、版本冲突整批返回 409 `ROUTE_REVISION_CONFLICT`，非法格式返回 400 `ROUTE_INVALID`。版本和补丁结构非法返回 400 `ADMIN_INPUT_INVALID`。
+
+副作用：仅合并格式和显式提交的来源，保留其余声明。单事务内复核版本并将有变化的声明写入 `mio_provider_model_route_revisions`，无变化不产生新版本。
+
 ## POST /api/v1/admin/models/import
 
 身份：当前登录管理员。

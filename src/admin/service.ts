@@ -1,3 +1,7 @@
+import { exportFormatPatch, previewFormatPatch, publishFormatPatch } from './input-format-patch.ts';
+import type { FormatPatchItem } from './input-format-patch.ts';
+import { fetchInputFormats } from '../integrations/input-formats.ts';
+import type { FormatTarget } from '../integrations/input-formats.ts';
 import { createCreationRetentionSnapshot } from './creation-logs.ts';
 import { createDramaSettingsSnapshot, validateDramaSettingsUpdate } from './drama-settings.ts';
 import { validateMaterialAuthUpdate } from './material-auth-settings.ts';
@@ -49,7 +53,12 @@ import { videoRouteRuntimeAvailable } from '../providers/onelink/video-route.ts'
 import { VOICE_DRIVER } from '../providers/onelink/voices.ts';
 import { findDynamicSceneDefinition } from '../providers/scene-routing.ts';
 import type { ProviderService } from '../providers/service.ts';
-import { AdminError, SMS_BYPASS_CODE_PATTERN, isAuthSmsMode } from './contracts.ts';
+import {
+  AdminError,
+  SMS_BYPASS_CODE_PATTERN,
+  isAuthSmsMode,
+  isValidRawModelId,
+} from './contracts.ts';
 import type {
   AdminAccountView,
   AdminAuthRuntimeDefaults,
@@ -188,15 +197,6 @@ function validateOneLinkSsoUpdate(input: {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
-function isValidRawModelId(value: unknown): value is string {
-  return (
-    typeof value === 'string' &&
-    value.length > 0 &&
-    Buffer.byteLength(value, 'utf8') <= 256 &&
-    !/[\u0000-\u001f\u007f]/.test(value)
-  );
 }
 
 function validateApiKeyFormat(apiKey: unknown): string {
@@ -824,6 +824,35 @@ export function createAdminService(
       } finally {
         activeModelRequests.delete(task);
       }
+    },
+
+    async fetchInputFormats(targets: readonly FormatTarget[]) {
+      assertOpen();
+      const task = store
+        .modelRoutes()
+        .then((rows) => fetchInputFormats(targets, rows, cancellation.signal, transport));
+      activeModelRequests.add(task);
+      try {
+        return { items: await task };
+      } finally {
+        activeModelRequests.delete(task);
+      }
+    },
+
+    async exportInputFormats() {
+      assertOpen();
+      return exportFormatPatch(await store.modelRoutes());
+    },
+    async previewInputFormats(items: readonly FormatPatchItem[]) {
+      assertOpen();
+      return previewFormatPatch(await store.modelRoutes(), items);
+    },
+    async publishInputFormats(
+      principal: AdminPrincipal,
+      items: readonly (FormatPatchItem & { expectedDeclarationVersion: number })[],
+    ) {
+      assertOpen();
+      return publishFormatPatch(await store.modelRoutes(), items, principal, providers);
     },
 
     async fetchOneLinkModelSpecs(input: {

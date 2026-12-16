@@ -3,10 +3,10 @@ import { ONELINK_ORIGIN } from './models.ts';
 import type { ModelTransport } from './models.ts';
 
 const MODELS_PATH = '/api/v1/models';
-const DETAIL_BYTES = 512 * 1024;
+export const DETAIL_BYTES = 512 * 1024;
 const LIST_BYTES = 4 * 1024 * 1024;
 const TIMEOUT_MS = 10_000;
-const MAX_CONCURRENCY = 4;
+export const MAX_CONCURRENCY = 4;
 
 type SpecWarningCode =
   | 'MAX_OUTPUT_MISSING'
@@ -49,21 +49,22 @@ function isObject(value: unknown): value is JsonObject {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-async function requestJson(
-  path: string,
+export async function readModelDocument(
+  url: string,
+  accept: string,
   byteLimit: number,
   cancellation: AbortSignal,
   transport: ModelTransport,
-): Promise<{ status: 'ok'; httpStatus: number; value: JsonObject } | SpecFailure> {
+): Promise<{ status: 'ok'; httpStatus: number; text: string } | SpecFailure> {
   const timeout = AbortSignal.timeout(TIMEOUT_MS);
   const signal = AbortSignal.any([cancellation, timeout]);
   try {
     signal.throwIfAborted();
-    const response = await transport(`${ONELINK_ORIGIN}${path}`, {
+    const response = await transport(url, {
       method: 'GET',
       redirect: 'error',
       signal,
-      headers: { accept: 'application/json' },
+      headers: { accept },
     });
     if (!response.ok || signal.aborted) {
       void response.body?.cancel().catch(() => {});
@@ -97,10 +98,7 @@ async function requestJson(
 
     try {
       const raw = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size));
-      const value: unknown = JSON.parse(raw);
-      return isObject(value)
-        ? { status: 'ok', httpStatus: response.status, value }
-        : INVALID_RESPONSE;
+      return { status: 'ok', httpStatus: response.status, text: raw };
     } catch {
       return INVALID_RESPONSE;
     }
@@ -110,6 +108,31 @@ async function requestJson(
       errorCode:
         timeout.aborted && !cancellation.aborted ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_UNAVAILABLE',
     };
+  }
+}
+
+async function requestJson(
+  path: string,
+  byteLimit: number,
+  cancellation: AbortSignal,
+  transport: ModelTransport,
+): Promise<{ status: 'ok'; httpStatus: number; value: JsonObject } | SpecFailure> {
+  const response = await readModelDocument(
+    `${ONELINK_ORIGIN}${path}`,
+    'application/json',
+    byteLimit,
+    cancellation,
+    transport,
+  );
+  if (response.status === 'failed') return response;
+  try {
+    const value: unknown = JSON.parse(response.text);
+    return isObject(value)
+      ? { status: 'ok', httpStatus: response.httpStatus, value }
+      : INVALID_RESPONSE;
+  } catch (error) {
+    if (error instanceof SyntaxError) return INVALID_RESPONSE;
+    throw error;
   }
 }
 

@@ -1,4 +1,4 @@
-import { mediaWindowFits } from '@mio/compute-contracts';
+import { compositionVideoWindowFits, mediaWindowFits } from '@mio/compute-contracts';
 import type {
   MediaParameters,
   MediaProbe,
@@ -264,8 +264,14 @@ export function prepareJianyingDraft(
     const source = { start: sourceStart, duration: sourceEnd - sourceStart };
     if (source.duration <= 0)
       throw new DramaError(HTTP_STATUS.CONFLICT, 'JIANYING_TIMELINE_INVALID');
-    if (timedSource && !mediaWindowFits(offset, length, resource!.sourceRanges![timedSource]))
-      throw new DramaError(HTTP_STATUS.CONFLICT, 'JIANYING_SOURCE_WINDOW_INVALID');
+    if (timedSource) {
+      const { video, audio } = resource!.sourceRanges!;
+      const fits =
+        timedSource === 'video'
+          ? compositionVideoWindowFits(offset, length, video, audio, resource!.durationSeconds ?? 0)
+          : mediaWindowFits(offset, length, audio);
+      if (!fits) throw new DramaError(HTTP_STATUS.CONFLICT, 'JIANYING_SOURCE_WINDOW_INVALID');
+    }
 
     const refs: string[] = [];
     if (item.kind === 'subtitle') {

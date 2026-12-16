@@ -1340,7 +1340,9 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 成功：202 导出记录，结构同导出 GET。省略 format 时为既有目录 ZIP，含 `draft_content.json`、`draft_meta_info.json` 和 `Resources/`，沿用 `version=360000`、`new_version="114.0.0"`。`format:'jypack'` 使用旧端原生布局和版本，外 ZIP 内含 `.jypack`、`字幕.srt`、`分镜清单.csv`、`导入说明.txt`。内层原生包带相同内容的 `draft_content.json` 和 `draft_info.json`、元信息、`draft_settings`、`Timelines/` 以及相对路径 `materials/` 的实际原件。分镜直出以实际片段占用为字幕时间，清单保留原镜号和画面。编辑工程的 SRT 来自可见字幕轨。外包最多 128 MiB，两个主 JSON 合计最多 2 MiB，时间线最多 4,096 项。
 
-错误：无实际媒体为 409 `JIANYING_MEDIA_REQUIRED`，声明的大小下界超过容量会在探测原件前返回 413 `JIANYING_EXPORT_TOO_LARGE`。工程超出原件源窗口会终止为 `JIANYING_SOURCE_WINDOW_INVALID`，无法验证媒体或所需音轨为 `JIANYING_ASSET_UNAVAILABLE`。
+指定工程时，两种格式均沿用 [成片渲染](compute.md#通用媒体处理) 的视频尾差规则。源窗口须包含真实画面，起点在视频流结束前，按倍速换算的源终点最多超出视频流末尾 150 毫秒（含），且同一文件的实测音频流末尾和容器时长均须覆盖该终点。成片延展末帧，工程包保留原件、倍速和时间线位置，分离原声仍按实际音频流范围校验。
+
+错误：无实际媒体为 409 `JIANYING_MEDIA_REQUIRED`，声明的大小下界超过容量会在探测原件前返回 413 `JIANYING_EXPORT_TOO_LARGE`。工程超出上述允许范围会终止为 `JIANYING_SOURCE_WINDOW_INVALID`，无法验证媒体或所需音轨为 `JIANYING_ASSET_UNAVAILABLE`。
 
 副作用：冻结当前选择，通过同一 owner、原件键和 ETag 的内部原生探测核对媒体几何、各主流时间范围与音轨。已有相符的逐流探测结果可复用。成功时通过 `DRAMA_EXPORT` 持有 ZIP。探测与 ZIP 均不登记 U1。随分集删除的未发布对象走共享 GC。另一个显式新导出可重新探测未确认的原件，同一导出保留原任务身份。
 

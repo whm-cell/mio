@@ -208,6 +208,9 @@ export function sourceEndDuration(range: MediaStreamRange, sourceStartSeconds = 
   return (range.end - sourceStartSeconds) / speed;
 }
 
+const MEDIA_WINDOW_EPSILON_SECONDS = 0.000002;
+const VIDEO_AUDIO_TAIL_MAX_SECONDS = 0.15;
+
 /** Windows use seconds relative to the container start, including lead-in before a stream starts. */
 export function mediaWindowFits(
   start: number,
@@ -216,7 +219,33 @@ export function mediaWindowFits(
 ): range is MediaStreamRange {
   const end = start + duration;
   return (
-    range !== null && !(start >= range.end || end <= range.start || end > range.end + 0.000002)
+    range !== null &&
+    !(start >= range.end || end <= range.start || end > range.end + MEDIA_WINDOW_EPSILON_SECONDS)
+  );
+}
+
+/** A composition may hold its last picture through a short audio tail, in source seconds. */
+export function compositionVideoWindowFits(
+  start: number,
+  duration: number,
+  videoRange: MediaStreamRange | null,
+  audioRange: MediaStreamRange | null,
+  containerDurationSeconds: number,
+): boolean {
+  if (!videoRange) return false;
+  const { start: videoStart, end: videoEnd } = videoRange;
+  if (mediaWindowFits(start, duration, videoRange)) return true;
+  const end = start + duration;
+  return (
+    duration > 0 &&
+    start < videoEnd &&
+    end > videoStart &&
+    end > videoEnd &&
+    end <= videoEnd + (VIDEO_AUDIO_TAIL_MAX_SECONDS + MEDIA_WINDOW_EPSILON_SECONDS) &&
+    audioRange !== null &&
+    end <= audioRange.end + MEDIA_WINDOW_EPSILON_SECONDS &&
+    containerDurationSeconds > 0 &&
+    end <= containerDurationSeconds + MEDIA_WINDOW_EPSILON_SECONDS
   );
 }
 

@@ -71,7 +71,13 @@ MediaJobView 含 `jobId`、`requestId`、`operation`、`profile`、`inputs`、`p
 
 `composition.render` 的音频项可设置 `useSourceEnd:true`。源窗口从保存的 `sourceStartSeconds`（缺省为 0）延续到实测首条音频流末尾。倍速按该源窗口计算片段占用时长，时间轴的 `startSeconds` 保持原值。渲染覆盖该片段的实际结束位置，仍受 3600 秒总时长上限约束。省略该字段时继续按保存的精确源窗口校验。
 
-画面、音频和字幕轨通过 `kind` 与 `index` 标识，轨号为 0–5。各项使用 `track`、`startSeconds` 和 `durationSeconds`。图片放在画面轨并保持首帧。隐藏轨和隐藏项从导出过滤，锁定轨照常导出。画面和字幕各自从低轨号向高轨号叠加，同轨按开始时间稳定排序。画面未覆盖的区间呈现黑底。视频原声和显式音轨参与归一化混音，遮挡画面不关闭原声。可设 `muted` 与增益，原声保留相对画面的音轨起始位置。`sourceStartSeconds` 与 `speed`（0.5–4）决定源窗口，源窗口完全早于所引用流的首帧或超出其实际结束位置时返回 `INPUT_INVALID`。窗口起点早于首帧且包含首帧时，混剪保持前段为黑底，合成在首帧前继续显示下层画面或黑底，音轨保留前导静音。输出帧按同一全局帧时钟量化。`transform` 以画布中心为基准，支持 `contain`、`cover` 及 `manual`，`x`、`y` 为位移，`rotation` 为角度。显式 `manual` 宽高可以非等比，并允许画布边缘裁剪。4K 使用相同的单文件 1 GiB、工作目录 10 GiB 和空闲 2 GiB 预算。
+画面、音频和字幕轨通过 `kind` 与 `index` 标识，轨号为 0–5。各项使用 `track`、`startSeconds` 和 `durationSeconds`。图片放在画面轨并保持首帧。隐藏轨和隐藏项从导出过滤，锁定轨照常导出。画面和字幕各自从低轨号向高轨号叠加，同轨按开始时间稳定排序。画面未覆盖的区间呈现黑底。视频原声和显式音轨参与归一化混音，遮挡画面不关闭原声。可设 `muted` 与增益，原声保留相对画面的音轨起始位置。
+
+`sourceStartSeconds` 与 `speed`（0.5–4）决定源窗口。窗口与所引用的流没有交集或终点超出该流时返回 `INPUT_INVALID`，以下视频尾差除外。窗口起点早于首帧且包含首帧时，混剪保持前段为黑底，合成在首帧前继续显示下层画面或黑底，音轨保留前导静音。
+
+仅 `composition.render` 的视频片段允许延展末帧。源窗口须包含真实画面，起点在视频流结束前，终点超出视频流末尾最多 150 毫秒（含），且同一文件的实测音频流末尾和容器时长均须覆盖该终点。按源时间计算终点（源起点 + 片段时长 × 倍速），裁头、拆分、变速、静音和分离原声均适用。保持时间线不变，独立音轨与 `video.mix` 仍按各自的实际流范围校验。
+
+输出帧按同一全局帧时钟量化。`transform` 以画布中心为基准，支持 `contain`、`cover` 及 `manual`，`x`、`y` 为位移，`rotation` 为角度。显式 `manual` 宽高可以非等比，并允许画布边缘裁剪。4K 使用相同的单文件 1 GiB、工作目录 10 GiB 和空闲 2 GiB 预算。
 
 字幕项提供文本与可选样式；`cues` 每项含 `startSeconds`、`endSeconds` 和 `text`。`font` 为 `sans` 或 `serif`，使用随 B 发布的 Noto CJK。字号 `fontSize`、边距 `margin` 和描边 `outline` 按 1080p 像素设置并随输出高度换算。`color`、`outlineColor`、`background` 为 `#RRGGBB` 或 `#RRGGBBAA`。`alignment` 为 `bottom`、`middle` 或 `top`。字幕烧录和带字幕的口播在 `data.subtitles` 返回原始提示文本和时间。媒体输入、参数与字幕均使用结构化字段。ASS 覆盖、FFmpeg 表达式和路径由 B 生成。
 

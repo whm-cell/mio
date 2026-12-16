@@ -28,6 +28,9 @@ const root = mkdtempSync(join(tmpdir(), 'mio-media-render-'));
 const journal = new Journal(root, 'm4-synthetic', true);
 const red = join(root, 'red.mp4');
 const shortOriginalAudio = join(root, 'short-audio.mov');
+const audioTail = join(root, 'audio-tail.mp4');
+const secondTail = join(root, 'second-tail.mp4');
+const longTail = join(root, 'long-tail.mp4');
 const portrait = join(root, 'portrait.mp4');
 const blue = join(root, 'blue.mp4');
 const image = join(root, 'image.png');
@@ -38,6 +41,30 @@ const frequencies = [513, 637, 781, 907, 1123, 1291];
 const voices = frequencies.map((frequency) => join(root, `sine-${frequency}.wav`));
 
 beforeAll(() => {
+  // A single blue final picture distinguishes a held frame from both black and earlier red frames.
+  for (const [path, length, last, sound] of [
+    [audioTail, 6.04, 144, 6.08],
+    [secondTail, 5.04, 120, 5.088],
+    [longTail, 6.04, 144, 6.24],
+  ] as const) {
+    ffmpeg(
+      '-f',
+      'lavfi',
+      '-i',
+      `color=c=red:s=160x90:r=24:d=${length}`,
+      '-f',
+      'lavfi',
+      '-i',
+      `sine=frequency=440:sample_rate=32000:duration=${sound}`,
+      '-vf',
+      `drawbox=c=blue:t=fill:enable='eq(n,${last})'`,
+      '-c:v',
+      'libx264',
+      '-c:a',
+      'aac',
+      path,
+    );
+  }
   ffmpeg(
     '-f',
     'lavfi',
@@ -350,6 +377,131 @@ describe('M4 real media through the process, journal, and file adapters', () => 
     },
     30000,
   );
+
+  it.each([
+    [audioTail, 6.041667, 6.08],
+    [secondTail, 5.041667, 5.088],
+  ] as const)('measures real H.264 and AAC stream ends in %s', async (file, end, total) => {
+    const timed = renderFixture(root, journal, 'media.probe', { sourceRanges: true }, [file]);
+    const { data } = await executeBasic(timed.command, timed.context());
+    expect(data.probe).toMatchObject({
+      videoCodec: 'h264',
+      audioCodec: 'aac',
+      fps: 24,
+      sampleRate: 32000,
+      durationSeconds: total,
+      sourceRanges: { video: { start: 0, end }, audio: { start: 0, end: total } },
+    });
+  });
+
+  it.each([
+    { source: audioTail, start: 0, speed: 1, duration: 6.08, muted: false },
+    { source: secondTail, start: 4, speed: 1, duration: 1.088, muted: true },
+    { source: audioTail, start: 5, speed: 2, duration: 0.54, muted: false },
+    { source: audioTail, start: 5.5, speed: 0.5, duration: 1.16, muted: false },
+  ])(
+    'renders through the audio tail from $start at $speed x, muted=$muted',
+    async ({ source, start, speed, duration, muted }) => {
+      const setup = renderFixture(
+        root,
+        journal,
+        'composition.render',
+        {
+          resolution: '720p',
+          durationSeconds: duration,
+          tracks: [{ kind: 'video', index: 0 }],
+          items: [{ ...visual(0, 0, 0, duration), sourceStartSeconds: start, speed, muted }],
+        },
+        [source],
+      );
+      const rendered = await renderComposition(setup.command, setup.context());
+      const output = setup.files.path(rendered.files[0]!.name);
+      const frames = Math.ceil(duration * 30);
+      expect(videoPacketTimes(output)).toHaveLength(frames);
+      const last = pixels(output, (frames - 1.5) / 30, 'crop=2:2:640:360');
+      expect(dominantColors(last).blue).toBe(4);
+      const level = tone(audioSamples(output, 0.1, 0.2), 440);
+      if (muted) expect(level).toBe(0);
+      else expect(level).toBeGreaterThan(100);
+      expect(setup.steps.filter(({ id }) => id === 'probe-audio-timing')).toHaveLength(1);
+    },
+    30000,
+  );
+
+  it('holds the last picture when an overlay ends inside the audio tail and reuses the detached audio probe', async () => {
+    const setup = renderFixture(
+      root,
+      journal,
+      'composition.render',
+      {
+        resolution: '720p',
+        durationSeconds: 6.08,
+        tracks: [
+          { kind: 'video', index: 0 },
+          { kind: 'video', index: 1 },
+          { kind: 'audio', index: 0 },
+        ],
+        items: [
+          { ...visual(0, 0, 0, 6.08), muted: true },
+          { ...visual(1, 1, 0, 6.06), kind: 'image' },
+          { kind: 'audio', inputIndex: 0, track: 0, startSeconds: 0, durationSeconds: 6.08 },
+        ],
+      },
+      [audioTail, image],
+    );
+    const rendered = await renderComposition(setup.command, setup.context());
+    const output = setup.files.path(rendered.files[0]!.name);
+    expect(setup.steps.filter(({ id }) => id === 'probe-audio-timing')).toHaveLength(1);
+    expect(setup.steps.find(({ id }) => id === 'composition-slice-1')?.durationSeconds).toBe(
+      1 / 30,
+    );
+    expect(videoPacketTimes(output)).toHaveLength(183);
+    expect(pixel(pixels(output, 6.03, 'crop=2:2:640:360'), 2, 0, 0)[1]).toBeGreaterThan(200);
+    expect(dominantColors(pixels(output, 6.06, 'crop=2:2:640:360')).blue).toBe(4);
+    expect(tone(audioSamples(output, 5.86, 0.2), 440)).toBeGreaterThan(100);
+  }, 30000);
+
+  it('does not probe audio on a strict video hit and rejects unsupported tails before encoding', async () => {
+    const compose = (file: string, start: number, duration: number) =>
+      renderFixture(
+        root,
+        journal,
+        'composition.render',
+        {
+          resolution: '720p',
+          durationSeconds: duration,
+          tracks: [{ kind: 'video', index: 0 }],
+          items: [{ ...visual(0, 0, 0, duration), sourceStartSeconds: start }],
+        },
+        [file],
+      );
+    const strict = compose(audioTail, 0, 0.2);
+    await renderComposition(strict.command, strict.context());
+    expect(strict.steps.some(({ id }) => id.startsWith('probe-audio-'))).toBe(false);
+    for (const setup of [
+      compose(blue, 0, 0.42),
+      compose(longTail, 0, 6.24),
+      compose(audioTail, 6.06, 0.02),
+    ]) {
+      await expect(renderComposition(setup.command, setup.context())).rejects.toMatchObject({
+        code: 'INPUT_INVALID',
+      });
+      expect(setup.steps.every(({ tool }) => tool === 'ffprobe')).toBe(true);
+    }
+    const mix = renderFixture(
+      root,
+      journal,
+      'video.mix',
+      {
+        seed: 1,
+        clips: [{ inputIndex: 0, startSeconds: 0, durationSeconds: 6.08 }],
+      },
+      [audioTail],
+    );
+    await expect(renderMix(mix.command, mix.context())).rejects.toMatchObject({
+      code: 'INPUT_INVALID',
+    });
+  });
 
   it('reports and enforces the independently timed original video and audio windows', async () => {
     const sources = [shortOriginalAudio];

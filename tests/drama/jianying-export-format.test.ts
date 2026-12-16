@@ -347,6 +347,112 @@ describe('Jianying draft archive', () => {
     expect(objects.head).toHaveBeenCalledTimes(2);
   });
 
+  it.each(['directory', 'jypack'] as const)(
+    'preserves covered video tails, edits, detached sound and subtitles in %s',
+    async (format) => {
+      const asset = {
+        ...videoAsset,
+        durationSeconds: 6.08,
+        sourceRanges: { video: { start: 0, end: 6.041667 }, audio: { start: 0, end: 6.08 } },
+      };
+      const draft: JianyingDraft = {
+        ...videoDraft,
+        tracks: [...videoDraft.tracks, { kind: 'audio', index: 0 }, { kind: 'subtitle', index: 0 }],
+        items: [
+          { ...videoItem, durationSeconds: 6.08, muted: true },
+          {
+            ...videoItem,
+            startSeconds: 6.08,
+            sourceStartSeconds: 5,
+            durationSeconds: 0.54,
+            speed: 2,
+          },
+          {
+            ...videoItem,
+            startSeconds: 6.62,
+            sourceStartSeconds: 6,
+            durationSeconds: 0.16,
+            speed: 0.5,
+          },
+          { ...videoItem, kind: 'audio', durationSeconds: 6.08 },
+          { kind: 'subtitle', track: 0, startSeconds: 6, durationSeconds: 0.78, text: '尾部' },
+        ],
+      };
+      const objects = storage();
+      const file = await buildJianyingExport(draft, [asset], objects, signal, identity, format);
+      const outer = openZip(file.bytes);
+      const native = format === 'jypack';
+      const zip = native ? openZip(outer.read('第一集_剪映工程包/第一集.jypack')) : outer;
+      const prefix = native ? '' : '第一集/';
+      const bytes = zip.read(prefix + 'draft_content.json');
+      if (native) expect(zip.read('draft_info.json')).toEqual(bytes);
+      const path = `${native ? 'materials' : 'Resources'}/${asset.assetId}.mp4`;
+      expect(zip.read(prefix + path)).toEqual(video);
+      expect(objects.readMedia).toHaveBeenCalledTimes(1);
+      const full = { start: 0, duration: 6_080_000 };
+      expect(JSON.parse(bytes.toString())).toMatchObject({
+        duration: 6_780_000,
+        materials: {
+          videos: [{ duration: 6_080_000, path }],
+          audios: [{ type: 'video_original_sound', duration: 6_080_000, path }],
+        },
+        tracks: [
+          {
+            type: 'video',
+            segments: [
+              { source_timerange: full, target_timerange: full, speed: 1, volume: 0 },
+              {
+                source_timerange: { start: 5_000_000, duration: 1_080_000 },
+                target_timerange: { start: 6_080_000, duration: 540_000 },
+                speed: 2,
+              },
+              {
+                source_timerange: { start: 6_000_000, duration: 80_000 },
+                target_timerange: { start: 6_620_000, duration: 160_000 },
+                speed: 0.5,
+              },
+            ],
+          },
+          {
+            type: 'audio',
+            segments: [{ source_timerange: full, target_timerange: full, volume: 1 }],
+          },
+          {
+            type: 'text',
+            segments: [{ target_timerange: { start: 6_000_000, duration: 780_000 } }],
+          },
+        ],
+      });
+    },
+  );
+
+  it.each([
+    { videoEnd: 6, audioEnd: null, total: 6.08, start: 0 },
+    { videoEnd: 5.92, audioEnd: 6.08, total: 6.08, start: 0 },
+    { videoEnd: 6, audioEnd: 6.07, total: 6.08, start: 0 },
+    { videoEnd: 6, audioEnd: 6.08, total: 6.07, start: 0 },
+    { videoEnd: 6, audioEnd: 6.08, total: 6.08, start: 6 },
+  ])(
+    'rejects an invalid tail from $start to 6.08 (video $videoEnd, audio $audioEnd, container $total)',
+    async ({ videoEnd, audioEnd, total, start }) => {
+      const asset = {
+        ...videoAsset,
+        durationSeconds: total,
+        hasAudio: audioEnd !== null,
+        sourceRanges: {
+          video: { start: 0, end: videoEnd },
+          audio: audioEnd === null ? null : { start: 0, end: audioEnd },
+        },
+      };
+      const objects = storage();
+      const item = { ...videoItem, sourceStartSeconds: start, durationSeconds: 6.08 - start };
+      await expect(
+        buildJianyingExport({ ...videoDraft, items: [item] }, [asset], objects, signal, identity),
+      ).rejects.toMatchObject({ status: 409, code: 'JIANYING_SOURCE_WINDOW_INVALID' });
+      expect(objects.readMedia).not.toHaveBeenCalled();
+    },
+  );
+
   it('keeps a silent four-second source inside a longer timeline and rejects explicit overrun', async () => {
     const silent = {
       ...videoAsset,

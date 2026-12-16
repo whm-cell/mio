@@ -13,6 +13,7 @@ import type { AdmissionTransaction } from '../generations/transaction.ts';
 import type { GenerationRequest } from '../generations/image/execution.ts';
 import { projectWorkbenchImageParameters } from '../generations/image/contracts.ts';
 import { imageRecoverableSQL } from '../generations/image/store.ts';
+import type { ImageAdmissionResult } from '../generations/image/store.ts';
 import type { VideoJobCommand, VideoCheckpoint } from '../generations/video/execution.ts';
 import { publicVideoParameters } from '../generations/video/business.ts';
 import type { VideoJobView, VideoAssetReference } from '../generations/video/contracts.ts';
@@ -39,8 +40,9 @@ const sessionFields = `id,title,to_char(last_accepted_at AT TIME ZONE 'UTC',
 const turnFields = `t.id,t.session_id AS "sessionId",t.sequence,t.request_id AS "requestId",
   t.media_type AS "mediaType",t.task_id AS "taskId",t.expected_count AS "expectedCount",
   t.input_snapshot AS input,t.created_at AS "createdAt"`;
-const visibleTurns = `FROM mio_creation_turns t JOIN mio_creation_sessions s
-  ON s.id=t.session_id AND s.owner_id=t.owner_id AND s.deleted_at IS NULL`;
+const joinedTurns = `FROM mio_creation_turns t JOIN mio_creation_sessions s
+  ON s.id=t.session_id AND s.owner_id=t.owner_id`;
+const visibleTurns = `${joinedTurns} AND s.deleted_at IS NULL`;
 const activeStates = "('accepted','submitted','processing','materializing','unknown')";
 const activeTasks = `(t.task_id IS NULL OR
   (t.media_type='image' AND EXISTS (SELECT 1 FROM mio_image_jobs i
@@ -110,15 +112,13 @@ async function beginTurn(
 
 async function existing(db: Pool | PoolClient, owner: string, submission: Submission) {
   const { rows } = await db.query<{ task_id: string | null; input_hash: string; deleted: boolean }>(
-    `
-    SELECT t.task_id,t.input_hash,s.deleted_at IS NOT NULL AS deleted
-    FROM mio_creation_turns t JOIN mio_creation_sessions s ON s.id=t.session_id AND s.owner_id=t.owner_id
+    `SELECT t.task_id,t.input_hash,s.deleted_at IS NOT NULL AS deleted ${joinedTurns}
     WHERE t.owner_id=$1 AND t.request_id=$2`,
     [owner, submission.requestId],
   );
   const row = rows[0];
-  if (row && row.input_hash !== submission.hash) throw new HttpError(409, 'IDEMPOTENCY_CONFLICT');
   if (row?.deleted) throw new HttpError(409, 'SESSION_DELETED');
+  if (row && row.input_hash !== submission.hash) throw new HttpError(409, 'IDEMPOTENCY_CONFLICT');
   return row;
 }
 
@@ -249,7 +249,6 @@ export type JobFacts = {
   errors: Record<number, string> | null;
 };
 type Output = {
-  turn_id: string;
   id: string;
   state: HistoryState;
   output_index: number;
@@ -262,7 +261,8 @@ type Output = {
 export function creationStore(pool: Pool) {
   return {
     async facts(owner: string, ids: string[]) {
-      const { rows } = await pool.query<JobFacts>(
+      // A completion can commit between separate reads of job state and sparse history slots.
+      const { rows } = await pool.query<JobFacts & { outputs: Output[] }>(
         `
         SELECT t.id AS turn_id,j.state AS image_state,v.state AS video_state,
           CASE WHEN t.media_type='video' THEN v.error_code
@@ -270,7 +270,13 @@ export function creationStore(pool: Pool) {
           ${imageRecoverableSQL} AS image_recoverable,x.phase,x.checkpoint,
           ARRAY(SELECT output_index FROM mio_video_outputs WHERE job_id=v.id AND phase='registered') AS registered,
           (SELECT jsonb_object_agg(output_index,error_code) FROM mio_video_outputs
-            WHERE job_id=v.id AND error_code IS NOT NULL) AS errors
+            WHERE job_id=v.id AND error_code IS NOT NULL) AS errors,
+          COALESCE((SELECT json_agg(h) FROM (
+            SELECT id,state,output_index,asset_id,width,height,duration_seconds
+            FROM mio_asset_history
+            WHERE owner_id=t.owner_id AND producer_kind=t.media_type
+              AND business_task_id=t.task_id::text AND output_index<t.expected_count
+          ) h),'[]'::json) AS outputs
         ${visibleTurns}
         LEFT JOIN mio_image_jobs j ON t.media_type='image' AND j.id=t.task_id AND j.owner_id=t.owner_id
         LEFT JOIN mio_image_executions e ON e.job_id=j.id
@@ -279,18 +285,14 @@ export function creationStore(pool: Pool) {
         WHERE t.owner_id=$1 AND t.id=ANY($2::uuid[])`,
         [owner, ids],
       );
-      return new Map(rows.map((row) => [row.turn_id, row]));
-    },
-    async outputs(owner: string, ids: string[]) {
-      const { rows } = await pool.query<Output>(
-        `SELECT t.id AS turn_id,h.id,h.state,h.output_index,
-        h.asset_id,h.width,h.height,h.duration_seconds ${visibleTurns}
-        JOIN mio_asset_history h ON h.owner_id=t.owner_id AND h.producer_kind=t.media_type
-          AND h.business_task_id=t.task_id::text AND h.output_index<t.expected_count
-        WHERE t.owner_id=$1 AND t.id=ANY($2::uuid[])`,
-        [owner, ids],
-      );
-      return new Map(rows.map((row) => [row.turn_id + ':' + row.output_index, row]));
+      const facts = new Map<string, JobFacts>();
+      const outputs = new Map<string, Output>();
+      for (const row of rows) {
+        facts.set(row.turn_id, row);
+        for (const output of row.outputs)
+          outputs.set(row.turn_id + ':' + output.output_index, output);
+      }
+      return { facts, outputs };
     },
     async sessions(owner: string, { limit, after }: ReturnType<typeof sessionPage>) {
       const { rows } = await pool.query<{ total: number; items: Session[] }>(
@@ -326,6 +328,14 @@ export function creationStore(pool: Pool) {
       );
       if (!rows[0]) throw new HttpError(404, 'SESSION_NOT_FOUND');
       return rows[0];
+    },
+    async pendingAudioRequests(owner: string, id: string) {
+      const { rows } = await pool.query<{ request_id: string }>(
+        `SELECT t.request_id ${visibleTurns}
+         WHERE t.owner_id=$1 AND t.session_id=$2 AND t.media_type='audio' AND t.task_id IS NULL`,
+        [owner, id],
+      );
+      return rows.map((row) => row.request_id);
     },
     remove(owner: string, id: string, activeAudio: () => Promise<string[]>) {
       return transaction(pool, async (client) => {
@@ -372,15 +382,24 @@ export function creationStore(pool: Pool) {
     },
     async lookup(owner: string, key: { id: string } | { requestId: string; hash?: string }) {
       const byRequest = 'requestId' in key;
-      const { rows } = await pool.query<TurnRow & { input_hash: string }>(
-        `SELECT ${turnFields},t.input_hash ${visibleTurns}
+      const submitted = byRequest && key.hash !== undefined;
+      const { rows } = await pool.query<TurnRow & { input_hash: string; deleted: boolean }>(
+        `SELECT ${turnFields},t.input_hash,s.deleted_at IS NOT NULL AS deleted ${joinedTurns}
         WHERE t.owner_id=$1 AND t.${byRequest ? 'request_id' : 'id'}=$2`,
         [owner, byRequest ? key.requestId : key.id],
       );
       const row = rows[0];
-      if (byRequest && key.hash !== undefined && row?.input_hash !== key.hash)
+      if (!row) {
+        // A direct job may have replayed before the session's persistence callback ran.
+        if (submitted) throw new HttpError(409, 'IDEMPOTENCY_CONFLICT');
+        throw new HttpError(404, 'TURN_NOT_FOUND');
+      }
+      if (row.deleted) {
+        if (submitted) throw new HttpError(409, 'SESSION_DELETED');
+        throw new HttpError(404, 'TURN_NOT_FOUND');
+      }
+      if (submitted && row.input_hash !== key.hash)
         throw new HttpError(409, 'IDEMPOTENCY_CONFLICT');
-      if (!row) throw new HttpError(404, 'TURN_NOT_FOUND');
       return row;
     },
     async session(owner: string, id: string) {
@@ -406,23 +425,24 @@ export function creationStore(pool: Pool) {
     image(
       owner: string,
       request: Extract<Submission, { kind: 'image.generate' }>,
-    ): AdmissionTransaction<string> {
+    ): AdmissionTransaction<ImageAdmissionResult> {
       return (write, signal) =>
         transaction(
           pool,
           async (client) => {
             const position = await beginTurn(client, owner, request, 'image', request.input.prompt);
-            if (position.replay) return position.replay.task_id!;
-            const taskId = await write(client);
+            if (position.replay) return { id: position.replay.task_id!, created: false };
+            const job = await write(client);
+            if (!job.created) throw new HttpError(409, 'IDEMPOTENCY_CONFLICT');
             await insertTurn(
               client,
               owner,
               request,
               position,
               'image',
-              await imageSnapshot(client, owner, taskId),
+              await imageSnapshot(client, owner, job.id),
             );
-            return taskId;
+            return job;
           },
           signal,
         );
@@ -444,6 +464,7 @@ export function creationStore(pool: Pool) {
             );
             if (position.replay) return { jobId: position.replay.task_id!, created: false };
             const job = await write(client);
+            if (!job.created) throw new HttpError(409, 'IDEMPOTENCY_CONFLICT');
             await insertTurn(
               client,
               owner,
@@ -461,9 +482,10 @@ export function creationStore(pool: Pool) {
       return transaction(pool, async (client) => {
         const position = await beginTurn(client, owner, request, 'audio', request.input.text);
         if (position.replay) return null;
+        const { modelRef, voiceRef, text, params } = request.input;
         await insertTurn(client, owner, request, position, 'audio', {
           taskId: null,
-          input: {},
+          input: { modelRef, voiceRef, text, mode: 'standard', parameters: params },
           expectedCount: 1,
           references: [],
         });

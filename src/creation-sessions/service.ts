@@ -18,7 +18,7 @@ function task(row: TurnRow, fact: JobFacts, audio: AudioJob | undefined) {
     if (audio)
       return { state: audio.status, errorCode: audio.errorCode, recoverable: audio.recoverable };
     // There is no provider admission on record yet. Never infer that dispatch is safe.
-    if (row.taskId === null) return { state: 'unknown', errorCode: null };
+    if (row.taskId === null) return { state: 'unknown', errorCode: null, recoverable: false };
   }
   if (fact.image_state)
     return {
@@ -87,10 +87,7 @@ export function createCreationService(
     const owner = actor.userId;
     const turnIds = rows.map((row) => row.id);
     const audioByTurn = await audioFacts(owner, rows);
-    const [facts, outputs] = await Promise.all([
-      store.facts(owner, turnIds),
-      store.outputs(owner, turnIds),
-    ]);
+    const { facts, outputs } = await store.facts(owner, turnIds);
     const ids = new Set<string>();
     const materialIds = new Set<string>();
     for (const row of rows) {
@@ -120,6 +117,10 @@ export function createCreationService(
       const job = task(row, fact, audioByTurn.get(row.id));
       const { id, sessionId, sequence, requestId, mediaType, taskId, expectedCount, createdAt } =
         row;
+      const state =
+        mediaType === 'audio' && job.state === 'ready' && !outputs.has(id + ':0')
+          ? 'materializing'
+          : job.state;
       const cards = Array.from({ length: expectedCount }, (_, index) => {
         const slot = { id: id + ':' + index, index, type: mediaType };
         const history = outputs.get(slot.id);
@@ -127,7 +128,7 @@ export function createCreationService(
           const errorCode = fact.errors?.[index] ?? job.errorCode;
           return {
             ...slot,
-            status: job.state,
+            status: state === 'partial' ? 'failed' : state,
             ...(errorCode ? { errorCode } : {}),
             recoverable: job.recoverable,
           };
@@ -166,7 +167,7 @@ export function createCreationService(
         requestId,
         mediaType,
         taskId,
-        state: job.state,
+        state,
         expectedCount,
         input: references ? { ...row.input, references } : row.input,
         cards,
@@ -176,13 +177,21 @@ export function createCreationService(
   }
 
   async function byRequest(actor: AssetPrincipal, requestId: string, hash?: string) {
-    const row = await store.lookup(actor.userId, {
-      requestId,
-      ...(hash === undefined ? {} : { hash }),
-    });
-    const [turn] = await project(actor, [row]);
-    const session = await store.session(actor.userId, row.sessionId);
-    return { requestId, session, turn };
+    const key = hash === undefined ? { requestId } : { requestId, hash };
+    const row = await store.lookup(actor.userId, key);
+    try {
+      const [turn] = await project(actor, [row]);
+      const session = await store.session(actor.userId, row.sessionId);
+      return { requestId, session, turn };
+    } catch (error) {
+      // Deletion can revoke media access or hide the turn after lookup. Recheck visibility only.
+      if (
+        error instanceof HttpError &&
+        (error.code === 'TURN_NOT_FOUND' || error.code === 'ASSET_UNAVAILABLE')
+      )
+        await store.lookup(actor.userId, key);
+      throw error;
+    }
   }
 
   async function submit(actor: AssetPrincipal, request: Submission) {
@@ -226,7 +235,12 @@ export function createCreationService(
   return {
     sessions: store.sessions,
     rename: store.rename,
-    remove: (owner: string, id: string) => store.remove(owner, id, () => activeAudio(owner)),
+    async remove(owner: string, id: string) {
+      // Reconcile before taking the session lock. The locked check still blocks any new placeholder.
+      const pending = await store.pendingAudioRequests(owner, id);
+      if (pending.length) await store.attachAudio(owner, await audio.workbenchJobs(owner, pending));
+      return store.remove(owner, id, () => activeAudio(owner));
+    },
     async list(actor: AssetPrincipal, id: string, page: ReturnType<typeof turnPage>) {
       const { rows, nextCursor } = await store.list(actor.userId, id, page);
       return { items: await project(actor, rows), nextCursor };

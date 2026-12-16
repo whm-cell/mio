@@ -50,7 +50,12 @@ import type {
   ImageBusinessHistory,
   ImageRouteTarget,
 } from './execution.ts';
-import type { GenerationStore, ImageInputAsset, ImageRequestRecord } from './store.ts';
+import type {
+  GenerationStore,
+  ImageAdmissionResult,
+  ImageInputAsset,
+  ImageRequestRecord,
+} from './store.ts';
 import { GenerationError } from '../errors.ts';
 
 const parameterKinds = {
@@ -601,7 +606,7 @@ export function createGenerationAdmission(
     intent: ImageRequestParameters,
     tool?: { signal: AbortSignal },
     source?: ImageBusinessHistory | 'workbench',
-    persist?: AdmissionTransaction<string>,
+    persist?: AdmissionTransaction<ImageAdmissionResult>,
   ) => {
     const workbench = source === 'workbench';
     const history = workbench ? undefined : source;
@@ -925,7 +930,7 @@ export function createGenerationAdmission(
       };
       tool?.signal.throwIfAborted();
       const hash = httpHash ?? hashParameters(parameters);
-      const id = await store.imageCreate(
+      const { id } = await store.imageCreate(
         actor.userId,
         requestId,
         hash,

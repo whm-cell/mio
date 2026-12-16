@@ -160,7 +160,7 @@ export const ONELINK_FIXTURE_ROUTES: readonly ModelRouteInput[] = [
     paramSpec: {
       supportedOperations: ['generate'],
       requiresAsync: false,
-      maxN: 15,
+      maxN: 4,
       allowExplicitN: true,
       allowedSizes: ['1024x1024', '2K', '4K'],
       allowCustomDimensions: false,
@@ -202,7 +202,7 @@ export const ONELINK_FIXTURE_ROUTES: readonly ModelRouteInput[] = [
     paramSpec: {
       supportedOperations: ['generate'],
       requiresAsync: false,
-      maxN: 15,
+      maxN: 4,
       allowExplicitN: true,
       allowedSizes: ['1024x1024', '2K', '3K', '4K'],
       allowCustomDimensions: false,
@@ -244,7 +244,7 @@ export const ONELINK_FIXTURE_ROUTES: readonly ModelRouteInput[] = [
     paramSpec: {
       supportedOperations: ['generate'],
       requiresAsync: false,
-      maxN: 15,
+      maxN: 1,
       allowExplicitN: true,
       allowedSizes: ['1024x1024', '2K', '3K', '4K'],
       allowCustomDimensions: false,

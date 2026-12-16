@@ -76,7 +76,7 @@ export class ShotMediaStore {
       if (providers && targets.length > 0) {
         const snapshot = await providers.snapshotImage({ userId: ownerId }, input.modelRef);
         const count = 'shotId' in scope ? (targets[0]!.parameters.imageAssetIds?.length ?? 0) : 0;
-        preflightBusinessImageRoute(snapshot, input.parameters, count, { allowGroupSeries: false });
+        preflightBusinessImageRoute(snapshot, input.parameters, count);
       }
       return targets;
     });

@@ -641,8 +641,13 @@ export class GenerationStore {
       });
       const addedOutputs = await this.acceptOutputBatch(client, row, indexed);
       const ref = 'ref' in outcome ? outcome.ref : null;
-      const { state, code } =
-        'ref' in outcome
+      const emptyArkResult =
+        outcome.state === 'partial' &&
+        outputs.length === 0 &&
+        row.command.route.driver === 'volcengine-ark-images';
+      const { state, code } = emptyArkResult
+        ? { state: 'failed', code: 'IMAGE_NO_OUTPUTS' }
+        : 'ref' in outcome
           ? { state: outcome.state, code: null }
           : await settleImageQuery(client, row, outcome, requested);
       await recordGenerationCreationLog(client.query.bind(client), 'image', row.id, state, code);

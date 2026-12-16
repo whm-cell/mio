@@ -455,6 +455,58 @@ it('freezes ordered selected sources, materializes four outputs, and preserves a
   }
 }, 20000);
 
+it('keeps independent Ark draws in one partial canvas batch and preserves their history indexes', async () => {
+  const f = await generationFixture('doubao-seedream-5.0-lite');
+  let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
+  try {
+    const images = await f.start();
+    api = await serveCanvas(f.database.url, f.actor, randomUUID(), false, undefined, images);
+    const { firstCanvasId } = await api.project();
+    const canvas = 'canvases/' + firstCanvasId;
+    const patch = await api.request(canvas, 'PATCH', {
+      requestId: randomUUID(),
+      baseRevision: 0,
+      document: document([node('image', 'image')]),
+    });
+    expect(patch.status).toBe(200);
+    f.transport
+      .mockResolvedValueOnce(Response.json({ data: [{ b64_json: f.bytes.toString('base64') }] }))
+      .mockRejectedValueOnce(new Error('connection lost'));
+    const body = {
+      requestId: randomUUID(),
+      nodeId: 'image',
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      operation: 'image.generate',
+      modelRef: f.asyncModelRef,
+      parameters: { prompt: 'independent portraits', n: 3 },
+    };
+    const accepted = await api.request(canvas + '/executions', 'POST', body);
+    expect(accepted.status, await accepted.clone().text()).toBe(202);
+    const { executionId } = await accepted.json();
+    const read = async () => (await api!.request(canvas + '/executions/' + executionId)).json();
+    await expect.poll(read, { timeout: 7500 }).toMatchObject({
+      status: 'partial',
+      outputs: [{ index: 0 }, { index: 2 }],
+    });
+    const { outputs } = await read();
+    const results = await (await api.request(canvas + '/nodes/image/results')).json();
+    expect(results).toMatchObject({ batches: [{ outputs }] });
+    expect(
+      (await (await api.request(canvas + '/executions', 'POST', body)).json()).executionId,
+    ).toBe(executionId);
+    expect(f.transport).toHaveBeenCalledTimes(3);
+    const { rows } = await f.pool.query(
+      'SELECT output_index FROM mio_asset_history WHERE context_id=$1 ORDER BY output_index',
+      [firstCanvasId],
+    );
+    expect(rows).toEqual([{ output_index: 0 }, { output_index: 2 }]);
+  } finally {
+    await api?.stopExecutions();
+    await f.close();
+  }
+});
+
 it('keeps sparse output indexes, uses the checkpoint recovery path, and does not resend a submission-unknown job', async () => {
   const f = await generationFixture();
   try {

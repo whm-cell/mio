@@ -541,7 +541,7 @@ it('groups four public edit outputs, excludes a tool task and retains ordered di
 }, 20000);
 
 it.each([
-  { driver: 'Ark', declaredMaxN: 15 },
+  { driver: 'Ark', declaredMaxN: 4 },
   { driver: 'Vidu', declaredMaxN: 1 },
   { driver: 'Vidu', declaredMaxN: 2 },
 ] as const)(
@@ -615,7 +615,7 @@ it.each([
       allowedAspectRatios: [],
       allowedSizes: ark ? ['1024x1024', '2K', '3K', '4K'] : ['1080p', '2K', '4K'],
       defaultSize: ark ? '2K' : null,
-      maxN: ark ? 15 : 1,
+      maxN: ark ? 4 : 1,
       maxReferenceImages: ark ? 14 : 7,
       allowedInputImageTypes: ['image/jpeg', 'image/png', 'image/webp'],
     });

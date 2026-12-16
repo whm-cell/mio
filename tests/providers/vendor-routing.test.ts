@@ -26,6 +26,7 @@ import type { ModelRouteInput, ProviderPrincipal } from '../../src/providers/con
 import { checkProviderSchema, providerSchemaSQL } from '../../src/providers/schema.ts';
 import { createProviderService } from '../../src/providers/service.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
+import { generationFixture } from '../generations/fixture.ts';
 import { protocolResponse } from '../onelink/fixture.ts';
 import { providerSqlFixture } from './fixtures/provider-sql-fixture.ts';
 import { authDatabase } from '../support/auth-database.ts';
@@ -40,6 +41,53 @@ import {
 } from './fixtures/onelink-routes-fixture.ts';
 
 afterEach(() => vi.unstubAllGlobals());
+
+it.each([
+  ['Ark empty response', true, [], 'failed', 'IMAGE_NO_OUTPUTS'],
+  ['Ark invalid image bytes', true, [{ b64_json: 'YWJj' }], 'failed', 'IMAGE_NO_OUTPUTS'],
+  ['OpenAI empty response', false, [], 'partial', null],
+] as const)(
+  'settles %s without creating assets or resubmitting',
+  async (_name, ark, data, status, errorCode) => {
+    const f = await generationFixture('doubao-seedream-5.0-lite');
+    try {
+      f.transport.mockImplementation(async () => Response.json({ data }));
+      const service = await f.start();
+      const modelRef = ark ? f.asyncModelRef : f.modelRef;
+      const parameters = { prompt: 'empty result', n: 2 };
+      const requestId = randomUUID();
+      const job = await service.createImage(f.actor, requestId, modelRef, parameters, 'workbench');
+      await vi.waitFor(async () => {
+        const view = await service.getImage(f.actor, job.jobId);
+        expect(['accepted', 'materializing']).not.toContain(view.status);
+      });
+      expect(await service.getImage(f.actor, job.jobId)).toMatchObject({
+        status,
+        errorCode,
+        recoverable: false,
+        assetIds: [],
+        outputs: [],
+      });
+      expect(
+        await service.createImage(f.actor, requestId, modelRef, parameters, 'workbench'),
+      ).toMatchObject({
+        jobId: job.jobId,
+        status,
+      });
+      expect(f.transport).toHaveBeenCalledTimes(ark ? 2 : 1);
+      expect(f.objects.putImage).not.toHaveBeenCalled();
+      expect(
+        (
+          await f.pool.query('SELECT event_kind FROM mio_creation_logs WHERE job_id=$1', [
+            job.jobId,
+          ])
+        ).rows,
+      ).toEqual(ark ? [{ event_kind: 'failed' }] : []);
+    } finally {
+      await f.close();
+    }
+  },
+);
 
 it('imports only matching canonical input formats for text, reference, edit and expansion routes', async () => {
   const { service, pool } = await providerSqlFixture([]);
@@ -525,7 +573,7 @@ describe('OneLink database vendor routing acceptance scenarios (PRD §3.1)', () 
         const imageTransport = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
           imageOutbound.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
           const b64 = Buffer.from(JPEG_BYTES).toString('base64');
-          return Response.json({ data: [{ b64_json: b64 }, { b64_json: b64 }] });
+          return Response.json({ data: [{ b64_json: b64 }] });
         });
         const generationStore = await createGenerationStore(databaseURL);
         const generationService = await createGenerationService(
@@ -625,12 +673,14 @@ describe('OneLink database vendor routing acceptance scenarios (PRD §3.1)', () 
             expect(finalJob.status).toBe('completed');
           });
           expect(finalJob.assetIds).toHaveLength(2);
-          expect(imageOutbound[0]).toMatchObject({
+          const single = {
             model: 'WL-Next-Seedream-X',
+            prompt: 'dual custom frames',
+            size: '2K',
+            response_format: 'b64_json',
             watermark: false,
-            sequential_image_generation: 'auto',
-            sequential_image_generation_options: { max_images: 2 },
-          });
+          };
+          expect(imageOutbound).toEqual([single, single]);
 
           // Completion is committed before verification; drain the active execution first.
           await generationService.close();

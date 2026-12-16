@@ -124,9 +124,7 @@ export class SubjectImageStore {
         if (providers && targets.length > 0) {
           const snapshot = await providers.snapshotImage({ userId: ownerId }, input.modelRef);
           const count = batch ? 0 : (targets[0]!.parameters.imageAssetIds?.length ?? 0);
-          preflightBusinessImageRoute(snapshot, input.parameters, count, {
-            allowGroupSeries: false,
-          });
+          preflightBusinessImageRoute(snapshot, input.parameters, count);
         }
         return this.insert(
           client,

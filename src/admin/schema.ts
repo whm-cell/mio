@@ -151,7 +151,7 @@ const imageRouteTemplatesSeedEntries = [
       paramSpec: {
         supportedOperations: ['generate'],
         requiresAsync: false,
-        maxN: 15,
+        maxN: 4,
         allowExplicitN: true,
         allowedSizes: ['2K', '3K', '4K'],
         resolutionSizeMap: SEEDREAM_5_LITE_RESOLUTION_MAP,
@@ -1459,6 +1459,23 @@ BEGIN
       ON CONFLICT (provider_type, raw_model_id) DO NOTHING;
     END IF;
     INSERT INTO mio_admin_seed_history (seed_key) VALUES ('catalog_backfill_v1');
+  END IF;
+  INSERT INTO mio_admin_seed_history (seed_key) VALUES ('volcengine_ark_independent_draw_max_n_v1')
+    ON CONFLICT DO NOTHING;
+  IF FOUND THEN
+    UPDATE mio_admin_route_templates
+    SET route_template=jsonb_set(route_template,'{paramSpec,maxN}','4'::jsonb,false),
+      updated_at=now()
+    WHERE template_key='seedream-5' AND operation='image.generate' AND driver='volcengine-ark-images'
+      AND updated_by='system-seed' AND route_template#>>'{paramSpec,maxN}'='15';
+    IF to_regclass('mio_provider_model_routes') IS NOT NULL THEN
+      UPDATE mio_provider_model_routes
+      SET param_spec=jsonb_set(param_spec,'{maxN}','4'::jsonb,false),
+        capability_metadata=jsonb_set(capability_metadata,'{image,maxN}','4'::jsonb,false),
+        updated_at=now()
+      WHERE operation='image.generate' AND driver='volcengine-ark-images'
+        AND param_spec#>>'{maxN}'='15';
+    END IF;
   END IF;
 END $$;
 `;

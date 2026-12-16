@@ -558,7 +558,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 - 先按 `requestId` 检查重放。同一请求直接返回原受理结果。新请求完成目标选择后，只有非空目标集才读取一次当前模型快照。执行时仍按图片服务的实际准入和资产检查结算。
 - 单主体、单镜按实际参考图数检查生成或编辑能力及张数上限。批量主体和整集按零张参考图预检公共参数，某个目标的图片超限在该项结算，不阻断其他目标。
 - 预检与执行共用路由的异步、尺寸、比例、质量、背景、审核、输出格式、压缩和用户参数规则。省略尺寸时可按比例补入路由的默认分辨率档位，OpenAI 分辨率矩阵支持 `1:1` 时可补齐省略的比例。显式 `n` 必须是 1 到 `maxN` 的整数，`allowExplicitN=false` 时仅允许显式传 1 并在出站时省略。非法参数返回 400 `IMAGE_INPUT_INVALID`，参考图能力不足或超限返回 409 `IMAGE_OPERATION_UNSUPPORTED`。模型或供应商不可用时透出原错误码。
-- 在这四个入口，方舟图片模型的 `n > 1` 通过数量校验后仍返回 409 `IMAGE_OPERATION_UNSUPPORTED`。独立抽取候选时每次传新的 `requestId` 和当前修订号，设 `n=1` 或省略数量。OpenAI 图片模型按路由能力支持多张。通用 `/api/v1/compute/images` 保留方舟关联组图行为。
+- 单主体、批量主体、单镜和整集生图都按路由 `maxN` 受理多张候选。方舟模型与通用 `/api/v1/compute/images` 一样，按 `n` 次独立单图请求生成，每个目标按原输出索引追加成功的候选。
 
 图片受理冻结主体版本、参考图、参数和每主体内部请求 ID，DRAMA_TASK 保存逐主体进度。出站标记先持久化，重启继续观察已受理的图片请求。缺少原受理回执时标为 unknown。对已知 jobId 使用现有 compute 恢复后，原任务按输出索引挂接新完成的图片；这同样适用于原生异步查询曾失败的子项。恢复只观察原生任务，无自动恢复或第二次生成。批量结算保留其他已成功的候选。版本过期或主体删除时保持 conflicted，已删除主体的迟到历史标记 sourceDeleted。项目复制只复制主体当前定稿候选和参考图，主体单独复制复制现有候选/参考集合，均不新增历史。
 
@@ -782,7 +782,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 成功：202 Task，按冻结的 kind/name/id 顺序逐项受理/结算；空选择成功且零出站。
 
-错误：404 SUBJECT_NOT_FOUND。非空批次的模型参数和组图限制同单主体生成，目标自身的参考图能力在执行时逐项检查。
+错误：404 SUBJECT_NOT_FOUND。非空批次的模型参数与张数限制同单主体生成，目标自身的参考图能力在执行时逐项检查。
 
 副作用：onlyWithoutPrimary 在受理时过滤有定稿主体；单项失败/冲突/未知不抹掉其他成功项，不重发未知生成，不自动定稿。
 
@@ -1075,7 +1075,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 成功：202 Task。生成成功后追加镜头图像候选。
 
-错误：400 SHOT_REFERENCE_INVALID/IMAGE_INPUT_INVALID、404 SHOT_NOT_FOUND/SUBJECT_NOT_FOUND、409 REVISION_CONFLICT/IMAGE_OPERATION_UNSUPPORTED、503 IMAGE_UNAVAILABLE。模型参数和组图限制见主体和分镜生图受理规则。
+错误：400 SHOT_REFERENCE_INVALID/IMAGE_INPUT_INVALID、404 SHOT_NOT_FOUND/SUBJECT_NOT_FOUND、409 REVISION_CONFLICT/IMAGE_OPERATION_UNSUPPORTED、503 IMAGE_UNAVAILABLE。模型参数与张数限制见主体和分镜生图受理规则。
 
 **画面正文和引用**
 
@@ -1095,7 +1095,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 成功：202 Task，结果按镜头出具。
 
-错误：400 SHOT_REFERENCE_INVALID/IMAGE_INPUT_INVALID、404 EPISODE_NOT_FOUND/SUBJECT_NOT_FOUND、409 REVISION_CONFLICT/IMAGE_OPERATION_UNSUPPORTED、503 IMAGE_UNAVAILABLE。非空整集请求执行公共参数和组图预检。
+错误：400 SHOT_REFERENCE_INVALID/IMAGE_INPUT_INVALID、404 EPISODE_NOT_FOUND/SUBJECT_NOT_FOUND、409 REVISION_CONFLICT/IMAGE_OPERATION_UNSUPPORTED、503 IMAGE_UNAVAILABLE。非空整集请求预检公共参数和张数。
 
 副作用：按当前镜头顺序批量冻结。`onlyWithoutFinalImage: true` 只选择图片和视频均未定稿的镜头。正文、引用、生产者、历史和恢复规则同单镜。参考图超限仅影响对应镜头，其他镜头继续执行。恢复一个子项时，其他已结算镜头的候选和结果保持原样。
 

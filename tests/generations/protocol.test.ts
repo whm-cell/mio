@@ -1154,6 +1154,179 @@ describe('Routed vendor image protocols', () => {
     expect(JSON.parse(options?.body as string)).not.toHaveProperty('stream');
   });
 
+  const arkRoute = {
+    ...SEEDREAM_ROUTE,
+    paramSpec: { ...SEEDREAM_ROUTE.paramSpec, maxN: 4 },
+  };
+  const arkInput = { model: 'doubao-seedream-4.5', prompt: 'portraits' };
+
+  it('orders Ark images and safe observations by slot despite out-of-order completion and missing results', async () => {
+    const first = Promise.withResolvers<Response>();
+    const transport = vi
+      .fn<typeof fetch>()
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(new Response(null, { status: 503, headers: { 'x-request-id': key } }))
+      .mockResolvedValueOnce(
+        Response.json(
+          { data: [], usage: { generated_images: 0, output_tokens: 3, total_tokens: -1 } },
+          { headers: { 'x-request-id': 'later' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          data: [{ b64_json: 'ZGVm' }],
+          usage: { generated_images: 1, output_tokens: '4', total_tokens: 6, input_tokens: 2 },
+        }),
+      );
+    const pending = createRoutedImageProtocol(arkRoute, 'generate', transport).submit(
+      { ...arkInput, n: 4 },
+      key,
+    );
+    await vi.waitFor(() => expect(transport).toHaveBeenCalledTimes(4));
+    first.resolve(
+      Response.json(
+        {
+          data: [{ b64_json: 'YWJj' }],
+          usage: { generated_images: 1, output_tokens: 2, total_tokens: 5 },
+        },
+        { headers: { 'x-request-id': 'first' } },
+      ),
+    );
+    expect(await pending).toEqual({
+      state: 'returned',
+      images: [{ base64: 'YWJj' }, null, null, { base64: 'ZGVm' }],
+      observation: { requestId: 'first', generatedImages: 2, outputTokens: 5, totalTokens: 11 },
+    });
+    expect(transport).toHaveBeenCalledTimes(4);
+  });
+
+  it('uses the first Ark rejection by slot and the first safe request ID when all are rejected', async () => {
+    const first = Promise.withResolvers<Response>();
+    const transport = vi
+      .fn<typeof fetch>()
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(
+        new Response(null, { status: 401, headers: { 'x-request-id': 'auth-2' } }),
+      );
+    const pending = createRoutedImageProtocol(arkRoute, 'generate', transport).submit(
+      { ...arkInput, n: 2 },
+      key,
+    );
+    await vi.waitFor(() => expect(transport).toHaveBeenCalledTimes(2));
+    first.resolve(new Response(null, { status: 429, headers: { 'x-request-id': key } }));
+    expect(await pending).toEqual({
+      state: 'rejected',
+      code: 'IMAGE_LIMITED',
+      observation: { requestId: 'auth-2' },
+    });
+    expect(transport).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['server error', async () => new Response(null, { status: 503 })],
+    [
+      'network loss',
+      async () => {
+        throw new Error(key);
+      },
+    ],
+    [
+      'timeout',
+      async () => {
+        throw new DOMException('timeout', 'TimeoutError');
+      },
+    ],
+    ['malformed JSON', async () => new Response('{')],
+    ['non-array', async () => Response.json({ data: {} })],
+    [
+      'multiple images in one POST',
+      async () => Response.json({ data: [{ b64_json: 'YWJj' }, { b64_json: 'ZGVm' }] }),
+    ],
+  ] as const)(
+    'keeps a zero-image Ark batch unknown after %s even with a rejection',
+    async (_name, second) => {
+      const transport = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(
+          new Response(null, { status: 400, headers: { 'x-request-id': 'req-1' } }),
+        )
+        .mockImplementationOnce(second);
+      expect(
+        await createRoutedImageProtocol(arkRoute, 'generate', transport).submit(
+          { ...arkInput, n: 2 },
+          key,
+        ),
+      ).toEqual({
+        state: 'unknown',
+        code: 'IMAGE_SUBMISSION_UNKNOWN',
+        observation: { requestId: 'req-1' },
+      });
+      expect(transport).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('cancels an oversized Ark response stream and keeps that slot unknown without replay', async () => {
+    const chunk = new Uint8Array(1024 * 1024);
+    const cancel = vi.fn();
+    let emitted = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (emitted++ < 131) controller.enqueue(chunk);
+        else controller.close();
+      },
+      cancel,
+    });
+    const transport = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(body));
+    expect(
+      await createRoutedImageProtocol(arkRoute, 'generate', transport).submit(arkInput, key),
+    ).toEqual({ state: 'unknown', code: 'IMAGE_SUBMISSION_UNKNOWN' });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(transport).toHaveBeenCalledOnce();
+  });
+
+  it('distinguishes confirmed empty Ark slots from a rejection and preserves zero usage', async () => {
+    const transport = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ data: [], usage: { generated_images: 0 } }))
+      .mockResolvedValueOnce(Response.json({ data: [null] }))
+      .mockResolvedValueOnce(Response.json({ data: [{ b64_json: 'bad!' }] }))
+      .mockResolvedValueOnce(Response.json({ data: [{ b64_json: 'YWJj' }] }))
+      .mockResolvedValueOnce(Response.json({ data: [] }))
+      .mockResolvedValueOnce(new Response(null, { status: 403 }));
+    const protocol = createRoutedImageProtocol(arkRoute, 'generate', transport);
+    expect(await protocol.submit({ ...arkInput, n: 4 }, 'YWJj')).toEqual({
+      state: 'returned',
+      images: [null, null, null, null],
+      observation: { generatedImages: 0 },
+    });
+    expect(await protocol.submit({ ...arkInput, n: 2 }, key)).toEqual({
+      state: 'rejected',
+      code: 'IMAGE_AUTH',
+    });
+    expect(transport).toHaveBeenCalledTimes(6);
+  });
+
+  it('stops dispatching frozen Ark slots on cancellation and leaves unsent slots unknown', async () => {
+    const controller = new AbortController();
+    const gate = Promise.withResolvers<void>();
+    const transport = vi.fn<typeof fetch>().mockImplementation(async () => {
+      await gate.promise;
+      return new Response(null, { status: 400 });
+    });
+    const route = { ...arkRoute, paramSpec: { ...arkRoute.paramSpec, maxN: 16 } };
+    const pending = createRoutedImageProtocol(route, 'generate', transport).submit(
+      { ...arkInput, n: 16 },
+      key,
+      controller.signal,
+    );
+    await vi.waitFor(() => expect(transport).toHaveBeenCalledTimes(4));
+    controller.abort();
+    gate.resolve();
+    expect(await pending).toEqual({ state: 'unknown', code: 'IMAGE_SUBMISSION_UNKNOWN' });
+    expect(transport).toHaveBeenCalledTimes(4);
+    for (const [, options] of transport.mock.calls) expect(options?.signal?.aborted).toBe(true);
+  });
+
   it('accepts the frozen Ark platform size through injected async submit and query', async () => {
     const route: ImageRouteConfig = {
       ...SEEDREAM_ROUTE,

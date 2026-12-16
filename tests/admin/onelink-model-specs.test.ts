@@ -776,10 +776,13 @@ it('cancels details and the shared list during service shutdown, without issuing
 });
 
 it('exports and merges an offline formats-only document over authenticated HTTP with strict version checks', async () => {
-  const model = 'image-input-docs';
+  const model = 'openai/gpt-4o';
   await providers.importRoutes([
     {
-      ...makeChatRouteFixture(model, 'openai'),
+      ...makeChatRouteFixture(model, 'openai', {
+        source: 'admin-console',
+        sourceVersion: '2026-12-16',
+      }),
       capabilityMetadata: {
         inputModalities: ['text', 'image'],
         allowedInputImageTypes: ['image/webp'],
@@ -803,7 +806,8 @@ it('exports and merges an offline formats-only document over authenticated HTTP 
     operation: 'chat',
     vendor: 'openai',
     driver: 'openai-chat',
-    sourceVersion: '2026-11-09',
+    source: 'admin-console',
+    sourceVersion: '2026-12-16',
     inputFormats: { image: ['image/webp'], video: [], audio: [] },
   });
   const changed = { ...item, inputFormats: { ...item.inputFormats, image: ['image/png'] } };
@@ -818,11 +822,25 @@ it('exports and merges an offline formats-only document over authenticated HTTP 
       { submitPath: '/unauthorized' },
       { enabled: false },
       { source: 'https://example.invalid' },
-      { sourceVersion: 'sk-fake' },
+      { source: 'onelink-v1-models' },
+      { source: 'legacy-complete-discovery' },
+      { source: '   ' },
+      { source: 'x'.repeat(501) },
+      { sourceVersion: 'x'.repeat(201) },
+      { sourceVersion: 'sk-fake\ninvalid' },
+      { vendor: 'openai/vendor' },
+      { driver: 'openai-chat!' },
+      { rawModelId: 'bad\u0000id' },
       { expectedDeclarationVersion: 1 },
     ].map((extra) => ({ ...body, items: [{ ...changed, ...extra }] })),
   ])
     expect((await call('preview', invalid)).status).toBe(400);
+  const labels = await call('preview', {
+    ...body,
+    items: [{ ...changed, source: 'x'.repeat(500), sourceVersion: 'sk-'.padEnd(200, 'a') }],
+  });
+  expect(labels.status).toBe(200);
+  expect((await labels.json()).items[0].status).toBe('ready_to_update');
   const malformed = await call('preview', {
     ...body,
     items: [{ ...item, inputFormats: { image: 'image/jpeg' } }],

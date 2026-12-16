@@ -1,6 +1,7 @@
 import { isProviderOperation } from '../providers/contracts.ts';
 import type { InputMediaFormats } from '../assets/media-formats.ts';
-import { isPatchIdentifier, isPatchSource } from './input-format-patch.ts';
+import { isSafeRouteIdentifier } from '../generations/image/contracts.ts';
+import { isPatchSource } from './input-format-patch.ts';
 import type { FormatPatchItem } from './input-format-patch.ts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -157,18 +158,14 @@ function assertAllowedQuery(url: URL, allowed: readonly string[]): void {
 function invalidFormatsBody(): never {
   throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
 }
-function formatEntries(
-  value: unknown,
-  limit: number,
-  validModelId: (value: unknown) => value is string,
-) {
+function formatEntries(value: unknown, limit: number) {
   if (!Array.isArray(value) || value.length < 1 || value.length > limit) invalidFormatsBody();
   const seen = new Set<string>();
   return value.map((entry: unknown) => {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) invalidFormatsBody();
     const row = entry as Record<string, unknown>;
     const { rawModelId, operation } = row;
-    if (!validModelId(rawModelId) || !isProviderOperation(operation)) invalidFormatsBody();
+    if (!isValidRawModelId(rawModelId) || !isProviderOperation(operation)) invalidFormatsBody();
     const key = rawModelId + '\0' + operation;
     if (seen.has(key)) invalidFormatsBody();
     seen.add(key);
@@ -210,14 +207,14 @@ function parseFormatPatch(body: Record<string, unknown>, mode: 'preview' | 'publ
     'sourceVersion',
   ];
   if (mode === 'publish') fields.push('expectedDeclarationVersion');
-  return formatEntries(body.items, 500, isPatchIdentifier).map(({ row, rawModelId, operation }) => {
+  return formatEntries(body.items, 500).map(({ row, rawModelId, operation }) => {
     assertExactKeys(row, fields);
     const { vendor, driver, source, sourceVersion, expectedDeclarationVersion } = row;
     if (
-      !isPatchIdentifier(vendor) ||
-      !isPatchIdentifier(driver) ||
-      (source !== undefined && !isPatchSource(source)) ||
-      (sourceVersion !== undefined && !isPatchSource(sourceVersion))
+      !isSafeRouteIdentifier(vendor) ||
+      !isSafeRouteIdentifier(driver) ||
+      (source !== undefined && !isPatchSource(source, 'source')) ||
+      (sourceVersion !== undefined && !isPatchSource(sourceVersion, 'sourceVersion'))
     )
       invalidFormatsBody();
     const item: FormatPatchItem = {
@@ -226,8 +223,8 @@ function parseFormatPatch(body: Record<string, unknown>, mode: 'preview' | 'publ
       vendor,
       driver,
       inputFormats: readFormatLists(row.inputFormats),
-      ...(source === undefined ? {} : { source }),
-      ...(sourceVersion === undefined ? {} : { sourceVersion }),
+      ...(source === undefined ? {} : { source: source.trim() }),
+      ...(sourceVersion === undefined ? {} : { sourceVersion: sourceVersion.trim() }),
     };
     if (mode === 'preview') return item;
     if (
@@ -374,12 +371,10 @@ const ROUTE_HANDLERS: Record<string, (ctx: RouteContext) => Promise<void>> = {
   'POST /models/fetch-input-formats': async ({ response, url, service, readAuthJson }) => {
     assertAllowedQuery(url, []);
     const { body } = await readAuthJson(['targets'], ROUTE_IMPORT_BODY_LIMIT);
-    const targets = formatEntries(body.targets, 100, isValidRawModelId).map(
-      ({ row, rawModelId, operation }) => {
-        assertExactKeys(row, ['rawModelId', 'operation']);
-        return { rawModelId, operation };
-      },
-    );
+    const targets = formatEntries(body.targets, 100).map(({ row, rawModelId, operation }) => {
+      assertExactKeys(row, ['rawModelId', 'operation']);
+      return { rawModelId, operation };
+    });
     sendJson(response, HTTP_STATUS.OK, await service.fetchInputFormats(targets));
   },
   'GET /models/input-formats/export': async ({ response, url, service, requireAdmin }) => {

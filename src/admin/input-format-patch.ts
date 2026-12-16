@@ -22,26 +22,18 @@ export interface FormatPatchItem {
   sourceVersion?: string;
 }
 
-const privateValue =
-  /[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|(?:^|[^a-z0-9])(?:sk[-_]|bearer\b|api[-_ ]?key|token\b|secret\b|password\b|authorization\b)/i;
-
-export function isPatchIdentifier(value: unknown): value is string {
+export function isPatchSource(value: unknown, field: 'source' | 'sourceVersion'): value is string {
+  if (typeof value !== 'string' || /[\x00-\x1f\x7f]/.test(value)) return false;
+  const label = value.trim();
   return (
-    typeof value === 'string' &&
-    Buffer.byteLength(value) <= 256 &&
-    /^[\p{L}\p{N}][\p{L}\p{N} ._+():（）-]*$/u.test(value) &&
-    !privateValue.test(value) &&
-    !/^[a-f0-9]{32}$/i.test(value)
-  );
-}
-
-export function isPatchSource(value: unknown): value is string {
-  return (
-    isPatchIdentifier(value) &&
-    value.length <= 128 &&
-    value.trim() === value &&
-    !value.includes(':') &&
-    !['onelink-v1-models', 'legacy-complete-discovery'].includes(value)
+    label.length > 0 &&
+    label.length <= (field === 'source' ? 500 : 200) &&
+    label !== 'onelink-v1-models' &&
+    label !== 'legacy-complete-discovery' &&
+    !label.includes('://') &&
+    !label.startsWith('//') &&
+    // Legacy route sources can point to local directories. Versions are opaque labels.
+    (field === 'sourceVersion' || (!label.startsWith('/') && !label.endsWith('/')))
   );
 }
 
@@ -72,18 +64,14 @@ export function exportFormatPatch(rows: readonly PlatformRouteRecord[]) {
   for (const row of rows) {
     const inputFormats = routeFormats(row);
     if (!inputFormats) continue;
-    if (![row.raw_model_id, row.vendor, row.driver].every(isPatchIdentifier))
-      throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
     items.push({
       rawModelId: row.raw_model_id,
       operation: row.operation,
       vendor: row.vendor,
       driver: row.driver,
       inputFormats,
-      // The existing route source may contain a full URL or private operator notes.
-      ...(isPatchSource(row.source) && row.source === row.vendor ? { source: row.source } : {}),
-      ...(isPatchSource(row.source_version) &&
-      /^(?:sha256-[a-f0-9]{64}|v?\d{1,4}(?:[.-]\d{1,4}){0,3})$/.test(row.source_version)
+      ...(isPatchSource(row.source, 'source') ? { source: row.source } : {}),
+      ...(isPatchSource(row.source_version, 'sourceVersion')
         ? { sourceVersion: row.source_version }
         : {}),
     });

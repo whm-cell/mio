@@ -227,7 +227,11 @@ it('accepts owned original and derived sources and rejects unauthorized, unready
     });
     return { id, response };
   }
-  for (const source of [await asset({}), await asset({ derived: true })]) {
+  const uppercase = await asset({});
+  await observer.query("UPDATE mio_assets SET content_type='IMAGE/PNG' WHERE id=$1", [
+    uppercase.id,
+  ]);
+  for (const source of [await asset({}), await asset({ derived: true }), uppercase]) {
     const { id, response } = await send(source.id);
     expect(response.status, await response.clone().text()).toBe(202);
     await expect

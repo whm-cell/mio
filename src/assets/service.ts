@@ -163,11 +163,8 @@ export function createAssetService(
     signal: AbortSignal,
   ): Promise<MaterialSourceIdentity & VisionSource> => {
     const { id, owner_id, raw_key } = row;
-    if (
-      row.state !== 'ready' ||
-      !raw_key ||
-      !isValidImageAssetObjectKey(id, raw_key, row.content_type)
-    )
+    const contentType = row.content_type.toLowerCase();
+    if (row.state !== 'ready' || !raw_key || !isValidImageAssetObjectKey(id, raw_key, contentType))
       throw new AssetError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
     const size = sourceSize(row, maxBytes);
     const { readImage } = objects;
@@ -201,7 +198,7 @@ export function createAssetService(
         rawEtag: head.etag,
         size,
         assetId: id,
-        contentType: row.content_type as VisionSource['contentType'],
+        contentType: contentType as VisionSource['contentType'],
         data,
         etagDigest,
         sourceDigest,
@@ -338,7 +335,7 @@ export function createAssetService(
         if (
           row.state === 'ready' &&
           allowedInputImageTypes &&
-          !allowedInputImageTypes.includes(row.content_type)
+          !allowedInputImageTypes.includes(row.content_type.toLowerCase())
         )
           throw new AssetError(HTTP_STATUS.BAD_REQUEST, 'ASSET_INPUT_INVALID');
         const {

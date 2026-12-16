@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
-import { legacyVideoRouteEntries } from '../../scripts/service/legacy-video-routes.ts';
+import {
+  LEGACY_VIDEO_SOURCE_VERSION,
+  legacyVideoRouteEntries,
+} from '../../scripts/service/legacy-video-routes.ts';
 import { makeAudioRouteFixture } from '../providers/fixtures/onelink-audio-route.ts';
 import {
   findFixtureRoute,
@@ -18,8 +21,8 @@ async function fixture() {
   await f.service.importRoutes([
     {
       ...makeChatRouteFixture(model, 'openai', {
-        source: 'Bearer synthetic-only',
-        sourceVersion: randomUUID(),
+        source: 'https://example.invalid/private',
+        sourceVersion: 'https://example.invalid/versions/' + randomUUID(),
       }),
       capabilityMetadata: {
         inputModalities: ['text', 'image'],
@@ -62,6 +65,7 @@ it('exports only portable input declarations and previews every item without wri
   });
   expect(image).not.toHaveProperty('source');
   expect(video).not.toHaveProperty('source');
+  expect(video.sourceVersion).toBe(LEGACY_VIDEO_SOURCE_VERSION);
   expect(clone.rawModelId).toBe(voice);
   for (const item of patch.items)
     expect(
@@ -232,11 +236,92 @@ it('rejects the entire batch on a missing, mismatched, stale or invalid target, 
   expect(updated[0]!.inputFormats).toEqual(updated[1]!.inputFormats);
 });
 
-it('fails a non-portable match key rather than dropping it from the export', async () => {
-  const { service, adminService } = await providerSqlFixture([]);
-  await service.importRoutes([makeAudioRouteFixture(randomUUID(), 'audio.clone')]);
-  await expect(adminService.exportInputFormats()).rejects.toMatchObject({
-    status: 400,
-    code: 'ADMIN_INPUT_INVALID',
-  });
+it('round-trips namespaced model IDs and route provenance through an exact seven-field patch', async () => {
+  const { service, adminService, principal, account, providerId } = await providerSqlFixture([]);
+  const labels = [
+    {
+      rawModelId: 'openai/gpt-4o',
+      vendor: 'openai',
+      source: 'admin-console',
+      sourceVersion: '2026-12-16',
+    },
+    {
+      rawModelId: 'deepseek-ai/DeepSeek-V3',
+      vendor: 'deepseek',
+      source: 'volcengine-ark-docs',
+      sourceVersion: 'release:rc+2',
+    },
+  ];
+  await service.importRoutes(
+    labels.map(({ rawModelId, vendor, source, sourceVersion }) => ({
+      ...makeChatRouteFixture(rawModelId, vendor, { source, sourceVersion }),
+      capabilityMetadata: {
+        inputModalities: ['text', 'image'],
+        allowedInputImageTypes: ['image/webp'],
+      },
+    })),
+  );
+  const patch = await adminService.exportInputFormats();
+  expect(patch.schemaVersion).toBe(1);
+  expect(patch.items).toHaveLength(2);
+  for (const label of labels)
+    expect(patch.items).toContainEqual({
+      ...label,
+      operation: 'chat',
+      driver: 'openai-chat',
+      inputFormats: { image: ['image/webp'], video: [], audio: [] },
+    });
+  for (const item of patch.items)
+    expect(Object.keys(item).sort()).toEqual([
+      'driver',
+      'inputFormats',
+      'operation',
+      'rawModelId',
+      'source',
+      'sourceVersion',
+      'vendor',
+    ]);
+  for (const forbidden of [
+    'apiKey',
+    'submitPath',
+    'queryPathTemplate',
+    '/v1/chat/completions',
+    'enabled',
+    'isDefault',
+    'defaultModel',
+    account.id,
+    providerId,
+  ])
+    expect(JSON.stringify(patch)).not.toContain(forbidden);
+  const changed = patch.items.map((item) => ({ ...item, inputFormats: imageOnly }));
+  const preview = await adminService.previewInputFormats(changed);
+  expect(preview.items).toMatchObject(
+    changed.map(({ rawModelId }) => ({
+      rawModelId,
+      status: 'ready_to_update',
+      declarationVersion: 1,
+    })),
+  );
+  const published = await adminService.publishInputFormats(
+    principal,
+    changed.map((item, i) => ({
+      ...item,
+      expectedDeclarationVersion: preview.items[i]!.declarationVersion!,
+    })),
+  );
+  expect(published).toMatchObject({ total: 2, updated: 2, inserted: 0, unchanged: 0 });
+  expect(await adminService.exportInputFormats()).toEqual({ schemaVersion: 1, items: changed });
+  expect((await adminService.previewInputFormats(changed)).items).toMatchObject(
+    changed.map(({ rawModelId }) => ({ rawModelId, status: 'unchanged', declarationVersion: 2 })),
+  );
+});
+
+it('distinguishes an external model ID shaped like a UUID from database identifiers', async () => {
+  const { service, adminService, providerId, account } = await providerSqlFixture([]);
+  const rawModelId = randomUUID();
+  await service.importRoutes([makeAudioRouteFixture(rawModelId, 'audio.clone')]);
+  const patch = await adminService.exportInputFormats();
+  expect(patch.items).toMatchObject([{ rawModelId, operation: 'audio.clone' }]);
+  expect(JSON.stringify(patch)).not.toContain(providerId);
+  expect(JSON.stringify(patch)).not.toContain(account.id);
 });

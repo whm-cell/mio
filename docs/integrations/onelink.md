@@ -28,7 +28,7 @@
 
 ## 管理后台公开模型规格查询
 
-管理员可按已配置路由手动[查询输入格式](../apis/admin.md#post-apiv1adminmodelsfetch-input-formats)。仅请求解析器映射的 `docs.volcengine.com`、`kling.ai`、`developers.openai.com` 固定 HTTPS 页面，不转发管理员会话或供应商凭据。单页 512 KiB、单次 10 秒、每批并发至多 4 个，不跟随重定向。来源摘要只用于标识文档版本。建议须显式发布才生效，离线补丁不包含 URL。
+管理员可按已配置路由手动[查询输入格式](../apis/admin.md#post-apiv1adminmodelsfetch-input-formats)。从解析器映射的 `docs.volcengine.com`、`kling.ai`、`developers.openai.com` 固定 HTTPS 页面读取正文，不转发管理员会话或供应商凭据。单页最多 2 MiB，每批并发至多 4 个。每个目标在 10 秒内最多跟随 3 次同厂商白名单内的 HTTPS 重定向，逐跳检查来源，不重试。来源摘要只用于标识文档版本。建议须显式发布才生效，离线补丁不包含 URL。
 
 管理员经 [规格 API](../apis/admin.md#post-apiv1adminonelinkmodel-specs) 手动获取已有模型的规格建议。查询使用固定 `https://api.onelinkai.cloud`，无需供应商凭据。按精确 ID 编码为单段路径，详情调用 `GET /api/v1/models/{id}`。详情与活跃线路均缺少有效且可预填的窗口时，同一批请求至多补查一次 `GET /api/v1/models?listRequest.getAll=true`，仅使用 `data.models` 中型号 ID 精确匹配的模型级窗口。列表 ID 重复时，仅该型号的补查返回 `UPSTREAM_RESPONSE_INVALID`。有单位疑似录错的窗口交给人工核对。详情及列表分别按 512 KiB 与 4 MiB 流式限界，每次请求最多 10 秒（包括读取响应体），每批在途请求最多 4 个（含列表补查）。沿用管理服务关闭取消信号，拒绝重定向，不重试或跨请求缓存。
 

@@ -1,3 +1,4 @@
+import type { AdmissionTransaction } from '../transaction.ts';
 import { recordGenerationCreationLog } from '../creation-log.ts';
 import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
@@ -101,6 +102,11 @@ async function capacity(client: PoolClient, owner: string): Promise<void> {
 const commandExpires = "to_timestamp((j.command->>'expiresAt')::double precision/1000)";
 const queryDeadline = `LEAST(j.async_deadline,${commandExpires})`;
 const queryWindow = `j.async_deadline>statement_timestamp() AND ${commandExpires}>statement_timestamp()`;
+export const imageRecoverableSQL = `(e.job_id IS NOT NULL AND (
+            j.state='materialization_failed' AND j.active_recovery_seq<2147483647
+            OR j.state IN ('failed','unknown') AND j.upstream_task_id IS NOT NULL
+              AND j.query_attempt<j.async_max_queries AND ${queryWindow}
+          )) IS TRUE`;
 const selection = `SELECT j.id,j.owner_id,j.state,j.error_code,j.command,j.admitted,j.active_recovery_seq,
   j.upstream_task_id,j.query_attempt,j.async_max_queries,j.async_deadline,
   e.phase,e.claim_id,e.snapshot,e.checkpoint
@@ -147,7 +153,7 @@ type NotifyImageSettled = (contextType: string | undefined) => void;
 type WakeCanvas = (downstreamId: string) => Promise<void>;
 
 export class GenerationStore {
-  private readonly pool: Pool;
+  readonly pool: Pool;
   private readonly videos: VideoGenerationStore;
   private readonly notifySettled: NotifyImageSettled | undefined;
   private readonly wakeCanvas: WakeCanvas | undefined;
@@ -255,10 +261,11 @@ export class GenerationStore {
       includeToolDefaults: boolean;
       matches: (previous: ImageRequestRecord) => boolean;
     },
+    persist: AdmissionTransaction<string> = (write) => transaction(this.pool, write),
   ): Promise<string> {
     if (command.ownerId !== owner || command.profile !== command.route?.driver)
       throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'IMAGE_INPUT_INVALID');
-    return transaction(this.pool, async (client) => {
+    return persist(async (client) => {
       await client.query('SELECT pg_advisory_xact_lock($1)', [QUOTA_LOCK]);
       const existing = await findImageRequest(
         client,
@@ -320,11 +327,7 @@ export class GenerationStore {
       }>(
         `SELECT j.id,j.state,CASE WHEN j.state<>'processing' THEN j.error_code END AS error_code,
           COALESCE((j.command#>>'{input,n}')::integer,1) AS requested_count,
-          (e.job_id IS NOT NULL AND (
-            j.state='materialization_failed' AND j.active_recovery_seq<2147483647
-            OR j.state IN ('failed','unknown') AND j.upstream_task_id IS NOT NULL
-              AND j.query_attempt<j.async_max_queries AND ${queryWindow}
-          )) IS TRUE AS recoverable,
+          ${imageRecoverableSQL} AS recoverable,
           COALESCE((
             SELECT jsonb_agg(jsonb_build_object('index',o.output_index,'assetId',o.asset_id)
               ORDER BY o.output_index)

@@ -1,3 +1,4 @@
+import type { AdmissionTransaction } from '../transaction.ts';
 import { IMAGE_INPUT_TYPES } from '../../assets/media-formats.ts';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { createId, isUuidV4 } from '@mio/foundation/identifiers';
@@ -117,6 +118,39 @@ function validateRequest(
     } else if (typeof value !== kind) inputError();
   }
   return replayOnly;
+}
+
+/** Decode the camelCase workbench envelope before the caller checks its request receipt. */
+export function decodeWorkbenchImageParameters(
+  requestId: string,
+  target: string | ImageRouteTarget,
+  value: unknown,
+): ImageRequestParameters {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || 'aspect_ratio' in value)
+    inputError();
+  const { aspectRatio, ...fields } = value as Record<string, unknown>;
+  const parameters = {
+    ...fields,
+    ...(aspectRatio === undefined ? {} : { aspect_ratio: aspectRatio }),
+  } as ImageRequestParameters;
+  const scene = typeof target !== 'string' && target.kind === 'scene' ? target.sceneKey : undefined;
+  const route =
+    typeof target === 'string'
+      ? target
+      : target.kind === 'model'
+        ? target.modelRef
+        : target.sceneKey;
+  if (
+    validateRequest(
+      requestId,
+      route,
+      parameters,
+      scene !== 'image.outpaint',
+      scene === 'image.smart_upscale',
+    )
+  )
+    inputError();
+  return parameters;
 }
 
 function requestHash(
@@ -567,6 +601,7 @@ export function createGenerationAdmission(
     intent: ImageRequestParameters,
     tool?: { signal: AbortSignal },
     source?: ImageBusinessHistory | 'workbench',
+    persist?: AdmissionTransaction<string>,
   ) => {
     const workbench = source === 'workbench';
     const history = workbench ? undefined : source;
@@ -589,13 +624,10 @@ export function createGenerationAdmission(
       workbench && target.kind === 'scene'
         ? { kind: target.kind, sceneKey: target.sceneKey }
         : routeIdentity;
-    const replayOnly = validateRequest(
-      requestId,
-      routeIdentity,
-      intent,
-      workbench && !outpaint,
-      smartUpscale,
-    );
+    // The application transaction receives parameters already decoded at its HTTP boundary.
+    const replayOnly =
+      persist === undefined &&
+      validateRequest(requestId, routeIdentity, intent, workbench && !outpaint, smartUpscale);
     const sceneReferences = smartUpscale || outpaint ? references(intent) : undefined;
     if (sceneReferences && (sceneReferences.ids.length !== 1 || !isUuidV4(sceneReferences.ids[0]!)))
       inputError();
@@ -901,6 +933,7 @@ export function createGenerationAdmission(
         admitted,
         { ...account, credential },
         existingRequest,
+        persist,
       );
       return store.imageGet(actor.userId, id);
     } catch (error) {

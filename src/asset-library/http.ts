@@ -137,7 +137,9 @@ function parseResolve(value: Record<string, unknown>): ResolveInput {
   if (
     Object.keys(value).some(
       (key) =>
-        !['assetIds', 'materialIds', 'canvasId', 'dramaProjectId', 'historyId'].includes(key),
+        !['assetIds', 'materialIds', 'canvasId', 'dramaProjectId', 'historyId', 'turnId'].includes(
+          key,
+        ),
     )
   )
     throw new RequestBodyError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
@@ -145,7 +147,7 @@ function parseResolve(value: Record<string, unknown>): ResolveInput {
   const materialIds = value.materialIds === undefined ? [] : ids(value.materialIds, true);
   if (assetIds.length + materialIds.length === 0 || assetIds.length + materialIds.length > 200)
     throw new RequestBodyError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
-  const contexts = [value.canvasId, value.dramaProjectId, value.historyId].filter(
+  const contexts = [value.canvasId, value.dramaProjectId, value.historyId, value.turnId].filter(
     (id) => id !== undefined,
   );
   if (contexts.length > 1 || contexts.some((id) => typeof id !== 'string' || !isUuidV4(id)))
@@ -155,6 +157,7 @@ function parseResolve(value: Record<string, unknown>): ResolveInput {
     assetIds,
     materialIds,
     ...(value.historyId === undefined ? {} : { historyId: value.historyId as string }),
+    ...(value.turnId === undefined ? {} : { turnId: value.turnId as string }),
     context:
       contextId === undefined
         ? null

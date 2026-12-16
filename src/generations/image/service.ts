@@ -1,3 +1,4 @@
+import type { AdmissionTransaction } from '../transaction.ts';
 import { createOwnerWork } from '../../account-deletion/owner-work.ts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createLogger } from '@mio/foundation/logging';
@@ -169,6 +170,7 @@ export async function createGenerationService(
       target: string | ImageRouteTarget,
       parameters: ImageRequestParameters,
       invocation?: { signal: AbortSignal } | 'workbench',
+      persist?: AdmissionTransaction<string>,
     ) {
       return admit(async () => {
         const job = await create(
@@ -178,6 +180,7 @@ export async function createGenerationService(
           parameters,
           invocation === 'workbench' ? undefined : invocation,
           invocation === 'workbench' ? invocation : undefined,
+          persist,
         );
         setImmediate(pump);
         return job;

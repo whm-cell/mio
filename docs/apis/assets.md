@@ -140,11 +140,13 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 身份：当前登录用户；Cookie 决定归属，客户端上下文 ID 不能单独授予权限。
 
-输入：无查询参数，仅 `{assetIds,materialIds?,canvasId?,dramaProjectId?,historyId?}`。`assetIds` 必填数组（可空），`materialIds` 省略时为空；两数组总数为 1..200，每个数组内的重复 ID 返回 400，ID 均为 UUID v4。三个上下文至多提供一个，且必须为 UUID v4；未知字段和旧参数别名不兼容。
+输入：无查询参数，仅 `{assetIds,materialIds?,canvasId?,dramaProjectId?,historyId?,turnId?}`。`assetIds` 必填数组（可空），`materialIds` 省略时为空。两数组总数为 1..200，每个数组内的重复 ID 返回 400，ID 均为 UUID v4。`canvasId`、`dramaProjectId`、`historyId`、`turnId` 至多提供一个，且必须为 UUID v4。未知字段和旧参数别名不兼容。
 
 成功：200 `{assets,materials}`，分别保持各自输入顺序。可用资产为 `{assetId,available:true,contentType,size,...预览结构}`；缺失、他人、无合法来源、非 ready 或已被 GC 认领的资产一律 `{assetId,available:false}`，不返回归属详情。选材（无上下文）须存在本人的活动历史、活动个人库持有或有效认证素材；只有回收批次或旧 `asset` 引导持有不能用于新选材。以 `canvasId` 或 `dramaProjectId` 重开须存在该账号和该上下文对应的已保存作品持有，即使来源历史已回收或 purged 也可重签；另一张未绑定作品不能借旧 assetId 重开。
 
 工作台重新编辑以 `historyId` 重签本人活动工作台历史实际采用的输入资产，要求该历史与该资产之间存在 `history_input` 持有。其他来源、回收中、已清除、他人或不存在的历史均按输入逐项返回 `{assetId,available:false}`。恢复后可再重签，返回的原 `assetId` 可以重新提交生成。认证素材项仍核对当前归属和有效状态。
+
+工作台会话以 `turnId` 重签该轮次的输入参考。轮次及其未删除的会话均须归当前用户所有，且该轮次须对每项资产有 `creation_turn_input` 持有。仅有输出历史、其他轮次持有、会话已删除、轮次不存在或无权时，仍返回 200 和对应的 `{assetId,available:false}`。删除或恢复单个输出不改变轮次输入的重签权限。
 
 导入原件及项目导出包通过 `dramaProjectId` 重签。项目中保存的 TXT、Markdown、DOCX、PDF 和 XLSX 源文件须匹配源文件持有位置，ZIP 导出包须匹配导出持有位置。两者均使用 300 秒 attachment 地址，`originalUrl` 与 `downloadUrl` 返回同一地址。ZIP 由对应 `DRAMA_EXPORT` 的稳定业务位提供签发权。通用资产 GET 与确认上传入口对已登记的漫剧 ZIP 返回 404。无上下文选材、Canvas 上下文和其它项目无法取得 ZIP 签名。分集删除释放该集的业务位，归档项目仍可为保留的 ZIP 重签。
 

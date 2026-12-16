@@ -105,6 +105,21 @@ export class AssetLibraryStore {
              WHERE source.owner_id=a.owner_id AND source.id=$9 AND source.state='active'
                AND source.context_type='workbench'
            )
+         WHEN $10::uuid[] IS NOT NULL THEN
+           a.content_type ~* '^(image|video|audio)/' AND a.id IN (
+             WITH turns AS (
+               SELECT t.id,t.media_type,t.task_id FROM mio_creation_turns t
+               JOIN mio_creation_sessions s ON s.id=t.session_id AND s.owner_id=t.owner_id
+               WHERE t.owner_id=$1 AND t.id=ANY($10) AND s.deleted_at IS NULL
+             )
+             SELECT r.asset_id FROM turns t JOIN mio_asset_holders r
+               ON r.owner_id=$1 AND r.holder_type='creation_turn_input' AND r.holder_id=t.id::text
+             UNION ALL
+             SELECT output.asset_id FROM turns t JOIN mio_asset_history output
+               ON output.owner_id=$1 AND output.producer_kind=t.media_type
+                 AND output.business_task_id=t.task_id::text
+             WHERE $11::boolean AND output.state='active'
+           )
          WHEN $3::text IS NOT NULL THEN EXISTS(
            SELECT 1 FROM mio_asset_holders r WHERE r.owner_id=a.owner_id AND r.asset_id=a.id AND r.holder_type=$3
              AND (a.content_type ~* '^(image|video|audio)/'
@@ -129,6 +144,8 @@ export class AssetLibraryStore {
         dramaExportMimeType,
         dramaExportHolderPattern,
         input.historyId ?? null,
+        input.turnId === undefined ? input.turnIds : [input.turnId],
+        input.turnIds !== undefined,
       ],
     );
     return rows;

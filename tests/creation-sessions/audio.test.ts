@@ -1,0 +1,262 @@
+import { randomUUID } from 'node:crypto';
+import { expect, it, vi } from 'vitest';
+import { decodeAudioCreate } from '../../src/audio/jobs/service.ts';
+import { creationFixture } from './fixture.ts';
+
+it('removes rejected audio placeholders, including a new empty session, without touching earlier turns', async () => {
+  const f = await creationFixture();
+  const rejected = {
+    kind: 'audio.generate',
+    input: { ...f.audioInput, voiceRef: randomUUID() },
+    requestId: randomUUID(),
+  };
+  const submit = vi.spyOn(f.audio, 'createJob');
+  const first = await f.call('/turns', rejected);
+  expect(first.status).toBe(404);
+  expect(await first.json()).toMatchObject({ error: { code: 'VOICE_NOT_FOUND' } });
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect((await f.pool.query('SELECT id FROM mio_creation_sessions')).rows).toEqual([]);
+  expect((await f.pool.query('SELECT id FROM mio_creation_turns')).rows).toEqual([]);
+  const created = await f.call('/turns', {
+    kind: 'video.generate',
+    requestId: randomUUID(),
+    input: f.videoInput,
+  });
+  expect(created.status).toBe(202);
+  const { session, turn } = await created.json();
+  const failed = await f.call('/turns', { ...rejected, sessionId: session.id });
+  expect(failed.status).toBe(404);
+  expect(await (await f.call('/sessions')).json()).toEqual({
+    items: [session],
+    nextCursor: null,
+    total: 1,
+  });
+  expect(await (await f.call('/sessions/' + session.id + '/turns')).json()).toEqual({
+    items: [turn],
+    nextCursor: null,
+  });
+  expect(f.submitAudio).not.toHaveBeenCalled();
+});
+
+it('reconciles interrupted provider admission by request, then shows media only after outbox delivery', async () => {
+  const f = await creationFixture();
+  expect((await f.pool.query("SELECT to_regclass('mio_audio_jobs') AS audio")).rows).toEqual([
+    { audio: null },
+  ]);
+  expect(
+    (await f.providerPool.query("SELECT to_regclass('mio_creation_turns') AS turns")).rows,
+  ).toEqual([{ turns: null }]);
+  const submit = vi.spyOn(f.audio, 'createJob');
+  const requestId = randomUUID();
+  const body = { kind: 'audio.generate', requestId, input: f.audioInput };
+  await f.pool.query(`
+    CREATE FUNCTION fail_audio_fill() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'response lost before audio link'; END $$;
+    CREATE TRIGGER fail_audio_fill BEFORE UPDATE OF task_id ON mio_creation_turns
+      FOR EACH ROW WHEN (OLD.task_id IS NULL) EXECUTE FUNCTION fail_audio_fill();`);
+  const lost = await f.call('/turns', body);
+  expect(lost.status).toBeGreaterThanOrEqual(500);
+  const { rows } = await f.pool.query(
+    'SELECT id,task_id,session_id FROM mio_creation_turns WHERE request_id=$1',
+    [requestId],
+  );
+  expect(rows).toHaveLength(1);
+  const pending = rows[0];
+  expect(pending.task_id).toBeNull();
+  const jobs = await f.providerPool.query(
+    `SELECT id,input->>'source' AS source FROM mio_audio_jobs WHERE request_id=$1`,
+    [requestId],
+  );
+  expect(jobs.rows).toEqual([{ id: expect.any(String), source: 'workbench' }]);
+  const jobId = jobs.rows[0].id;
+  await f.pool.query('DROP TRIGGER fail_audio_fill ON mio_creation_turns');
+  await vi.waitFor(
+    async () => expect(await f.audio.get(f.actor, jobId)).toMatchObject({ status: 'ready' }),
+    { timeout: 6000 },
+  );
+  const lookup = '/turns/by-request/' + requestId;
+  const found = await f.call(lookup);
+  expect(found.status).toBe(200);
+  const { session, turn } = await found.json();
+  expect(session).toMatchObject({ id: pending.session_id, title: f.audioInput.text });
+  expect(turn).toMatchObject({
+    id: pending.id,
+    sequence: 1,
+    mediaType: 'audio',
+    taskId: jobId,
+    state: 'ready',
+    input: { ...f.audioInput, parameters: { speed: 1, volume: 1, pitch: 0, format: 'wav' } },
+    cards: [{ status: 'ready', type: 'audio', index: 0 }],
+  });
+  expect(turn.cards[0]).not.toHaveProperty('assetId');
+  expect(turn.cards[0]).not.toHaveProperty('audioUrl');
+  const linked = await f.pool.query(
+    'SELECT task_id,input_snapshot FROM mio_creation_turns WHERE request_id=$1',
+    [requestId],
+  );
+  expect(linked.rows).toMatchObject([
+    { task_id: jobId, input_snapshot: { ...f.audioInput, parameters: turn.input.parameters } },
+  ]);
+  expect(JSON.stringify(linked.rows)).not.toMatch(/fixture-upstream|upstreamVoiceId|https?:/);
+  await f.deliver();
+  const watched = await (await f.call('/turns/active?watchTurnIds=' + turn.id)).json();
+  expect(watched).toMatchObject({
+    items: [
+      {
+        taskId: jobId,
+        state: 'ready',
+        cards: [
+          {
+            index: 0,
+            historyId: expect.any(String),
+            assetId: expect.any(String),
+            audioUrl: expect.any(String),
+            durationSeconds: 1.5,
+          },
+        ],
+      },
+    ],
+    nextCursor: null,
+  });
+  const replay = await f.call('/turns', body);
+  expect(replay.status).toBe(202);
+  expect(await replay.json()).toEqual({ requestId, session, turn: watched.items[0] });
+  expect(await (await f.call(lookup)).json()).toEqual({
+    requestId,
+    session,
+    turn: watched.items[0],
+  });
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(f.submitAudio).toHaveBeenCalledTimes(1);
+});
+
+it('locks a pending audio turn against deletion and resolves it through the session read path', async () => {
+  const f = await creationFixture();
+  const create = f.audio.createJob;
+  const release = Promise.withResolvers<void>();
+  const admission = vi.spyOn(f.audio, 'createJob').mockImplementationOnce(async (...args) => {
+    await release.promise;
+    return create(...args);
+  });
+  const body = { kind: 'audio.generate', requestId: randomUUID(), input: f.audioInput };
+  const submitting = f.call('/turns', body);
+  try {
+    await vi.waitFor(() => expect(admission).toHaveBeenCalledTimes(1));
+    const pending = await f.pool.query(
+      'SELECT id,session_id,task_id FROM mio_creation_turns WHERE request_id=$1',
+      [body.requestId],
+    );
+    expect(pending.rows).toEqual([
+      { id: expect.any(String), session_id: expect.any(String), task_id: null },
+    ]);
+    const unresolved = { id: pending.rows[0].id, taskId: null, state: 'unknown' };
+    const duplicate = await f.call('/turns', body);
+    expect(duplicate.status).toBe(202);
+    expect(await duplicate.json()).toMatchObject({ turn: unresolved });
+    expect(await (await f.call('/turns/active')).json()).toMatchObject({ items: [unresolved] });
+    expect(admission).toHaveBeenCalledTimes(1);
+    const removed = await f.call('/sessions/' + pending.rows[0].session_id, {}, 'DELETE');
+    expect(removed.status).toBe(409);
+    expect(await removed.json()).toMatchObject({ error: { code: 'SESSION_HAS_ACTIVE_TASKS' } });
+    expect((await f.providerPool.query('SELECT id FROM mio_audio_jobs')).rows).toHaveLength(0);
+  } finally {
+    release.resolve();
+  }
+  const response = await submitting;
+  expect(response.status).toBe(202);
+  const { turn, session } = await response.json();
+  await f.pool.query("UPDATE mio_creation_turns SET task_id=NULL,input_snapshot='{}' WHERE id=$1", [
+    turn.id,
+  ]);
+  const page = await (await f.call('/sessions/' + session.id + '/turns')).json();
+  expect(page).toMatchObject({
+    items: [{ id: turn.id, taskId: turn.taskId, input: f.audioInput }],
+  });
+  expect(admission).toHaveBeenCalledTimes(1);
+  expect((await f.pool.query('SELECT task_id FROM mio_creation_turns')).rows).toEqual([
+    { task_id: turn.taskId },
+  ]);
+});
+
+it('cannot reconcile a pending turn against a direct workbench TTS request with the same id', async () => {
+  const f = await creationFixture();
+  const requestId = randomUUID();
+  const direct = await f.audio.create(
+    f.actor,
+    { requestId, ...f.audioInput },
+    { source: 'workbench' },
+  );
+  const waiting = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const create = f.audio.createJob;
+  vi.spyOn(f.audio, 'createJob').mockImplementationOnce(async (...args) => {
+    waiting.resolve();
+    await release.promise;
+    return create(...args);
+  });
+  const input = { ...f.audioInput, text: '另一段配音' };
+  const submission = f.call('/turns', { kind: 'audio.generate', requestId, input });
+  try {
+    await waiting.promise;
+    const response = await f.call('/turns/by-request/' + requestId);
+    expect(response.status).toBe(200);
+    const receipt = await response.json();
+    expect(receipt.turn).toMatchObject({ taskId: null, state: 'unknown', input: {} });
+    expect(JSON.stringify(receipt)).not.toContain(direct.job.jobId);
+  } finally {
+    release.resolve();
+  }
+  const refused = await submission;
+  expect(refused.status).toBe(409);
+  expect(await refused.json()).toMatchObject({ error: { code: 'IDEMPOTENCY_CONFLICT' } });
+  expect((await f.pool.query('SELECT id FROM mio_creation_sessions')).rows).toEqual([]);
+  expect((await f.pool.query('SELECT id FROM mio_creation_turns')).rows).toEqual([]);
+  expect((await f.providerPool.query('SELECT id FROM mio_audio_jobs')).rows).toEqual([
+    { id: direct.job.jobId },
+  ]);
+});
+
+it('reads provider state and blocks deletion even when the audio executor is disabled', async () => {
+  const f = await creationFixture('read-only');
+  const requestId = randomUUID(),
+    turnId = randomUUID(),
+    sessionId = randomUUID();
+  const payload = decodeAudioCreate({ ...f.audioInput, requestId }, 'workbench');
+  const { job } = await f.audio.createJob(
+    f.actor,
+    { ...payload, creationTurnId: turnId },
+    'workbench',
+  );
+  await vi.waitFor(async () =>
+    expect(await f.audio.get(f.actor, job.jobId)).toMatchObject({ status: 'ready' }),
+  );
+  await f.providerPool.query(
+    "UPDATE mio_audio_jobs SET status='unknown',error_code='AUDIO_SUBMIT_UNKNOWN' WHERE id=$1",
+    [job.jobId],
+  );
+  await f.pool.query(
+    "INSERT INTO mio_creation_sessions(id,owner_id,title,last_accepted_at) VALUES($1,$2,'配音',now())",
+    [sessionId, f.ownerId],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_creation_turns(id,session_id,sequence,owner_id,request_id,input_hash,media_type,task_id,expected_count,input_snapshot)
+    VALUES($1,$2,1,$3,$4,'existing','audio',$5,1,$6)`,
+    [turnId, sessionId, f.ownerId, requestId, job.jobId, f.audioInput],
+  );
+  expect(await (await f.call('/turns/active')).json()).toMatchObject({
+    items: [{ id: turnId, state: 'unknown', cards: [{ errorCode: 'AUDIO_SUBMIT_UNKNOWN' }] }],
+  });
+  const remove = await f.call('/sessions/' + sessionId, {}, 'DELETE');
+  expect(remove.status).toBe(409);
+  expect(await remove.json()).toMatchObject({ error: { code: 'SESSION_HAS_ACTIVE_TASKS' } });
+  expect(
+    (
+      await f.call('/turns', {
+        requestId: randomUUID(),
+        kind: 'audio.generate',
+        input: f.audioInput,
+      })
+    ).status,
+  ).toBe(503);
+  expect(f.submitAudio).toHaveBeenCalledTimes(1);
+});

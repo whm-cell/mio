@@ -4,6 +4,10 @@ import { accountClosureSchemaSQL } from '../account-deletion/domain-schema.ts';
 import { assetGcSchemaSQL, checkAssetGcSchema } from './gc-schema.ts';
 import { assetLibrarySchemaSQL, checkAssetLibrarySchema } from '../asset-library/schema.ts';
 import {
+  creationSessionSchemaSQL,
+  checkCreationSessionSchema,
+} from '../creation-sessions/schema.ts';
+import {
   personalLibrarySchemaSQL,
   checkPersonalLibrarySchema,
 } from '../personal-library/schema.ts';
@@ -60,12 +64,14 @@ ${accountClosureSchemaSQL([
 ])}
 ${assetGcSchemaSQL}
 ${assetLibrarySchemaSQL}
+${creationSessionSchemaSQL}
 ${personalLibrarySchemaSQL}`;
 
 export async function checkAssetSchema(database: Pick<Pool, 'query'>): Promise<void> {
   await checkStorageSchema(database);
   await checkAssetGcSchema(database);
   await checkAssetLibrarySchema(database);
+  await checkCreationSessionSchema(database);
   await checkPersonalLibrarySchema(database);
   const result = await database.query(
     'SELECT id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,lease_id,lease_until,created_at,expires_at,staging_deleted_at FROM mio_assets LIMIT 0',

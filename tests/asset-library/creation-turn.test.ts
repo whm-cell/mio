@@ -1,0 +1,146 @@
+import { randomUUID } from 'node:crypto';
+import { expect, it } from 'vitest';
+import { accountClosureTables } from '../../src/account-deletion/domain-schema.ts';
+import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
+import { addAssetHolders, handoffAssetBootstrap } from '../../src/asset-library/references.ts';
+import { releaseDeletedAccountHolds } from '../../src/assets/account-deletion.ts';
+import { createMediaAssetGc } from '../../src/assets/gc.ts';
+import { assetSchemaSQL, checkAssetSchema } from '../../src/assets/schema.ts';
+import { libraryFixture } from './fixture.ts';
+
+async function creationFixture() {
+  const f = await libraryFixture();
+  const sessionId = randomUUID();
+  const turnId = randomUUID();
+  const taskId = randomUUID();
+  await f.pool.query(
+    `INSERT INTO mio_creation_sessions(id,owner_id,title,last_accepted_at)
+      VALUES($1,$2,'作品',now()),(gen_random_uuid(),$3,'其他账号',now())`,
+    [sessionId, f.ownerId, f.otherId],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_creation_turns
+       (id,session_id,owner_id,sequence,request_id,input_hash,media_type,task_id,expected_count,input_snapshot)
+      VALUES($1,$2,$3,1,gen_random_uuid(),'one','image',$4,1,'{}')`,
+    [turnId, sessionId, f.ownerId, taskId],
+  );
+  return { ...f, sessionId, turnId, taskId, domain: new AccountDomainStore(f.pool) };
+}
+
+it('checks the session migration at read-only startup and rejects missing fences, keys and indexes', async () => {
+  const f = await creationFixture();
+  await f.pool.query(assetSchemaSQL);
+  await f.transaction(async (client) => {
+    await client.query('SET TRANSACTION READ ONLY');
+    await checkAssetSchema(client);
+  });
+  expect((await f.pool.query('SELECT id FROM mio_creation_turns')).rows).toEqual([
+    { id: f.turnId },
+  ]);
+  await f.pool.query('DROP TRIGGER mio_closed_account_write ON mio_creation_turns');
+  await expect(checkAssetSchema(f.pool)).rejects.toThrow('account closure fences');
+  await f.pool.query(assetSchemaSQL);
+  await f.pool.query('DROP INDEX mio_creation_sessions_page');
+  await expect(checkAssetSchema(f.pool)).rejects.toThrow('missing pagination index');
+  await f.pool.query(assetSchemaSQL);
+  await f.pool.query(
+    'ALTER TABLE mio_creation_turns DROP CONSTRAINT mio_creation_turns_owner_id_request_id_key',
+  );
+  await expect(checkAssetSchema(f.pool)).rejects.toThrow('missing turn identity');
+});
+
+it('fences both tables on closure and drains children in batches of 100 before the parent', async () => {
+  const f = await creationFixture();
+  await f.pool.query(
+    `INSERT INTO mio_creation_turns
+       (id,session_id,owner_id,sequence,request_id,input_hash,media_type,expected_count,input_snapshot)
+      SELECT gen_random_uuid(),$1,$2,i,gen_random_uuid(),'audio','audio',1,'{}'
+        FROM generate_series(2,101) i`,
+    [f.sessionId, f.ownerId],
+  );
+  await f.domain.closeAccount(f.ownerId, new Date());
+  for (const table of ['mio_creation_turns', 'mio_creation_sessions']) {
+    expect(accountClosureTables).toContainEqual([table, 'owner_id']);
+    await expect(
+      f.pool.query(`UPDATE ${table} SET owner_id=owner_id WHERE owner_id=$1`, [f.ownerId]),
+    ).rejects.toThrow('ACCOUNT_DELETED');
+  }
+  expect(await releaseDeletedAccountHolds(f.domain, f.ownerId)).toEqual({
+    done: false,
+    remaining: 2,
+  });
+  expect(await releaseDeletedAccountHolds(f.domain, f.ownerId)).toEqual({
+    done: true,
+    remaining: 0,
+  });
+  expect((await f.pool.query('SELECT owner_id FROM mio_creation_sessions')).rows).toEqual([
+    { owner_id: f.otherId },
+  ]);
+});
+
+it('restricts turnId to held inputs, signs active outputs only for internal projection and ignores stale holds', async () => {
+  const f = await creationFixture();
+  const input = await f.asset();
+  const output = await f.history({ businessTaskId: f.taskId });
+  const unrelated = await f.history({ businessTaskId: f.taskId, producerKind: 'video' });
+  const assetIds = [input, output.input.assetId, unrelated.input.assetId];
+  const path = '/api/v1/assets/resolve';
+  const body = { turnId: f.turnId, assetIds };
+  const unavailable = {
+    assets: assetIds.map((assetId) => ({ assetId, available: false })),
+    materials: [],
+  };
+  for (const invalid of [
+    { turnId: 'bad' },
+    { turnId: null },
+    { turnIds: [f.turnId] },
+    { turn_id: f.turnId },
+    { turnId: f.turnId, historyId: output.historyId },
+    { turnId: f.turnId, canvasId: randomUUID() },
+    { turnId: f.turnId, dramaProjectId: randomUUID() },
+  ]) {
+    const response = await f.call(path, { assetIds, ...invalid });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
+  }
+  expect(await (await f.call(path, body)).json()).toEqual(unavailable);
+  await f.transaction(async (client) => {
+    await addAssetHolders(client, f.ownerId, [
+      { type: 'creation_turn_input', id: f.turnId, assetIds: [input] },
+    ]);
+    await handoffAssetBootstrap(client, f.ownerId, [input], { ownerLocked: true });
+  });
+  const gc = createMediaAssetGc(f.domain, f.objects, [], true);
+  expect(await gc.inspect(f.ownerId, input)).toBeNull();
+  const held = await f.call(path, body);
+  expect(held.status).toBe(200);
+  expect(await held.json()).toMatchObject({
+    assets: [
+      { assetId: input, available: true, originalUrl: expect.stringContaining(input) },
+      ...unavailable.assets.slice(1),
+    ],
+  });
+  expect(await (await f.call(path, body, 'other')).json()).toEqual(unavailable);
+  expect(await (await f.call(path, { ...body, turnId: randomUUID() })).json()).toEqual(unavailable);
+  const page = () =>
+    f.service.resolve(f.actor, { assetIds, materialIds: [], context: null, turnIds: [f.turnId] });
+  expect(await page()).toMatchObject({
+    assets: [{ available: true }, { available: true }, { available: false }],
+  });
+  await f.service.deleteHistory(f.actor, {
+    requestId: randomUUID(),
+    historyIds: [output.historyId],
+  });
+  expect(await page()).toMatchObject({
+    assets: [{ available: true }, { available: false }, { available: false }],
+  });
+  // Leave the holder behind on purpose to verify both readers consult the owning session.
+  await f.pool.query('UPDATE mio_creation_sessions SET deleted_at=now() WHERE id=$1', [
+    f.sessionId,
+  ]);
+  const deleted = await f.call(path, body);
+  expect(deleted.status).toBe(200);
+  expect(await deleted.json()).toEqual(unavailable);
+  expect(await page()).toEqual(unavailable);
+  expect(await gc.inspect(f.ownerId, input)).toMatchObject({ assetId: input });
+});

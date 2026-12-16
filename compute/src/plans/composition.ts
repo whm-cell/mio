@@ -1,4 +1,8 @@
-import { sourceEndDuration } from '@mio/compute-contracts';
+import {
+  compositionVideoWindowFits,
+  mediaWindowFits,
+  sourceEndDuration,
+} from '@mio/compute-contracts';
 import type { MediaCommand, MediaProbe, TimelineItem, TimelineTrack } from '@mio/compute-contracts';
 import { mediaError, primaryStreamRange, probeInput } from './probe.ts';
 import type { MediaStreamRange } from './probe.ts';
@@ -42,6 +46,16 @@ async function resolveClips(
   const tracks = new Map(p.tracks.map((track) => [`${track.kind}:${track.index}`, track]));
   const sources = new Map<number, MediaProbe>();
   const ranges = new Map<string, MediaStreamRange | null>();
+  async function rangeFor(probe: MediaProbe, index: number, stream: 'V' | 'a') {
+    const key = `${stream}:${index}`;
+    let range = ranges.get(key);
+    if (range === undefined) {
+      range = await primaryStreamRange(probe, context, index, stream);
+      ranges.set(key, range);
+    }
+    return range;
+  }
+
   const clips: Clip[] = [];
   for (const item of p.items) {
     const track = tracks.get(`${item.kind === 'image' ? 'video' : item.kind}:${item.track}`)!;
@@ -63,18 +77,23 @@ async function resolveClips(
       const stream = item.kind === 'audio' ? 'a' : 'V';
       if ((stream === 'a' && !probe.hasAudio) || probe.durationSeconds <= 0)
         throw mediaError('INPUT_INVALID');
-      const key = `${stream}:${index}`;
-      let range = ranges.get(key);
-      if (range === undefined) {
-        range = await primaryStreamRange(probe, context, index, stream);
-        ranges.set(key, range);
-      }
+      const range = await rangeFor(probe, index, stream);
       const offset = item.sourceStartSeconds ?? 0;
       const speed = item.speed ?? 1;
-      if (item.useSourceEnd && range !== null) {
-        resolvedItem = { ...item, durationSeconds: sourceEndDuration(range, offset, speed) };
+      if (item.kind === 'audio') {
+        if (item.useSourceEnd && range !== null) {
+          resolvedItem = { ...item, durationSeconds: sourceEndDuration(range, offset, speed) };
+        }
+        checkWindow(offset, resolvedItem.durationSeconds * speed, range);
+      } else {
+        if (!range) throw mediaError('INPUT_INVALID');
+        const length = item.durationSeconds * speed;
+        if (!mediaWindowFits(offset, length, range)) {
+          const audio = probe.hasAudio ? await rangeFor(probe, index, 'a') : null;
+          if (!compositionVideoWindowFits(offset, length, range, audio, probe.durationSeconds))
+            throw mediaError('INPUT_INVALID');
+        }
       }
-      checkWindow(offset, resolvedItem.durationSeconds * speed, range);
       sourceStart = range.start;
     }
     clips.push({ item: resolvedItem, track, probe, sourceStart });

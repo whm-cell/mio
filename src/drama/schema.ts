@@ -186,7 +186,7 @@ export async function checkDramaSchema(database: Pick<Pool, 'query'>): Promise<v
     'SELECT owner_id,project_id,episode_id,subject_id,extraction FROM mio_drama_episode_subjects LIMIT 0',
   );
   await database.query(
-    'SELECT id,owner_id,project_id,subject_id,asset_id,source,display_prompt,task_id,output_index,created_at FROM mio_drama_subject_candidates LIMIT 0',
+    'SELECT id,owner_id,project_id,subject_id,asset_id,source,display_prompt,task_id,output_index,created_at,generation_snapshot FROM mio_drama_subject_candidates LIMIT 0',
   );
   await database.query(
     'SELECT owner_id,project_id,subject_id,asset_id,position,is_primary FROM mio_drama_subject_references LIMIT 0',
@@ -214,7 +214,7 @@ export async function checkDramaSchema(database: Pick<Pool, 'query'>): Promise<v
     'SELECT owner_id,project_id,shot_id,subject_id,position FROM mio_drama_shot_subjects LIMIT 0',
   );
   await database.query(`SELECT id,owner_id,project_id,shot_id,asset_id,media_type,source,display_prompt,
-    task_id,output_index,created_at FROM mio_drama_shot_candidates LIMIT 0`);
+    task_id,output_index,created_at,generation_snapshot FROM mio_drama_shot_candidates LIMIT 0`);
   await database.query(`SELECT id,owner_id,project_id,shot_id,asset_id,task_id,output_index,dialogue_index,
     voice_ref,transcript,duration_ms,speed,dialogue_speed FROM mio_drama_shot_audio_clips LIMIT 0`);
   const fences = await database.query(

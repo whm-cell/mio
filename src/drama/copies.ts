@@ -144,11 +144,12 @@ export class CopyStore {
           references,
           subjectIds,
         );
-        for (const candidate of subjects.candidates)
-          copiedReferences.push({
-            positionId: `subject/${candidate.subjectId}`,
-            assetId: candidate.assetId,
-          });
+        for (const candidate of subjects.candidates) {
+          const positionId = `subject/${candidate.subjectId}`;
+          copiedReferences.push({ positionId, assetId: candidate.assetId });
+          for (const { assetId } of candidate.generation?.references ?? [])
+            copiedReferences.push({ positionId, assetId });
+        }
         for (const reference of subjects.references)
           copiedReferences.push({
             positionId: `subject/${reference.subjectId}`,
@@ -161,6 +162,12 @@ export class CopyStore {
               positionId: `episode/${draft.episodeId}/composition/${draft.id}`,
               assetId,
             });
+        const holds = new Map<string, Set<string>>();
+        for (const { positionId, assetId } of copiedReferences) {
+          const assetIds = holds.get(positionId) ?? new Set<string>();
+          assetIds.add(assetId);
+          holds.set(positionId, assetIds);
+        }
         const snapshot: CopySnapshot & {
           readonly compositions: readonly CopiedComposition[];
           readonly structure: StructureRow | null;
@@ -178,22 +185,18 @@ export class CopyStore {
             id: episodeIds.get(episode.id)!,
             projectId: targetId,
           })),
-          references: copiedReferences,
+          references: [...holds].flatMap(([positionId, ids]) =>
+            Array.from(ids, (assetId) => ({ positionId, assetId })),
+          ),
         };
         // Reserve the frozen media now: editing the source before the worker runs cannot orphan it.
-        const holds = new Map<string, string[]>();
-        for (const reference of snapshot.references) {
-          const assetIds = holds.get(reference.positionId) ?? [];
-          assetIds.push(reference.assetId);
-          holds.set(reference.positionId, assetIds);
-        }
         await replaceAssetHolders(
           client,
           ownerId,
           [...holds].map(([positionId, assetIds]) => ({
             type: businessHolderType({ type: 'drama_project', id: targetId }),
             id: positionId,
-            assetIds,
+            assetIds: [...assetIds],
           })),
         );
         return (

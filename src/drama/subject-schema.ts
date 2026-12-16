@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS mio_drama_subject_candidates (
   FOREIGN KEY(owner_id,project_id,subject_id) REFERENCES mio_drama_subjects(owner_id,project_id,id) ON DELETE CASCADE,
   UNIQUE(subject_id,id), UNIQUE(subject_id,task_id,output_index)
 );
+ALTER TABLE mio_drama_subject_candidates ADD COLUMN IF NOT EXISTS generation_snapshot jsonb;
 CREATE TABLE IF NOT EXISTS mio_drama_subject_references (
   owner_id text NOT NULL, project_id uuid NOT NULL, subject_id uuid NOT NULL,
   asset_id uuid NOT NULL REFERENCES mio_assets(id), position integer NOT NULL CHECK(position>=0),

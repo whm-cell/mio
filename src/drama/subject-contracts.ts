@@ -49,7 +49,23 @@ export interface SubjectQuery {
   readonly kind: SubjectKind | null;
   readonly episodeId: string | null;
 }
+export interface CandidateGenerationSnapshot {
+  readonly modelRef: string;
+  readonly modelName: string;
+  readonly ratio: string | null;
+  readonly resolution: string | null;
+  readonly generationMode?: GenerationMode;
+  readonly completedAt: string;
+  readonly references: readonly {
+    readonly assetId: string;
+    readonly role: 'reference_image' | SubjectKind;
+    readonly name?: string;
+  }[];
+}
+
 export interface CandidateRow {
+  readonly createdAt: string;
+  readonly generation: CandidateGenerationSnapshot | null;
   readonly id: string;
   readonly subjectId: string;
   readonly assetId: string;
@@ -170,6 +186,7 @@ export function candidateEditReplayInput(input: CandidateEditInput) {
   return { ...request, modelRef: routeTarget.modelRef };
 }
 export interface SubjectImageTarget {
+  readonly generationMode?: GenerationMode;
   readonly subjectId: string;
   readonly revision: number;
   readonly projectRevision: number;

@@ -194,8 +194,8 @@ export class SubjectStore {
           throw new DramaError(HTTP_STATUS.CONFLICT, 'MATERIAL_NOT_ACTIVE');
         const target = createId();
         const sources = (
-          await client.query<CandidateRow>(
-            `SELECT id,subject_id AS "subjectId",asset_id AS "assetId",source,display_prompt AS "displayPrompt",task_id AS "taskId",output_index AS "outputIndex"
+          await client.query<Pick<CandidateRow, 'id'>>(
+            `SELECT id
         FROM mio_drama_subject_candidates WHERE subject_id=$1 ORDER BY created_at,id`,
             [id],
           )
@@ -207,17 +207,11 @@ export class SubjectStore {
           extraction: {},
         });
         await client.query(
-          `INSERT INTO mio_drama_subject_candidates(id,owner_id,project_id,subject_id,asset_id,source,display_prompt)
-        SELECT c.id,$1,$2,$3,c."assetId",c.source,c."displayPrompt" FROM jsonb_to_recordset($4::jsonb)
-        c(id uuid,"assetId" uuid,source text,"displayPrompt" text)`,
-          [
-            ownerId,
-            row.projectId,
-            target,
-            JSON.stringify(
-              sources.map((candidate) => ({ ...candidate, id: candidateIds.get(candidate.id)! })),
-            ),
-          ],
+          `INSERT INTO mio_drama_subject_candidates(id,owner_id,project_id,subject_id,asset_id,source,display_prompt,generation_snapshot)
+        SELECT copy.id,$1,$2,$3,c.asset_id,c.source,c.display_prompt,c.generation_snapshot
+        FROM unnest($4::uuid[],$5::uuid[]) AS copy(original_id,id)
+        JOIN mio_drama_subject_candidates c ON c.id=copy.original_id`,
+          [ownerId, row.projectId, target, [...candidateIds.keys()], [...candidateIds.values()]],
         );
         await client.query(
           `INSERT INTO mio_drama_subject_references(owner_id,project_id,subject_id,asset_id,position,is_primary)
@@ -313,7 +307,10 @@ export async function syncSubjectReferences(
 ) {
   const assets = await client.query<{ id: string }>(
     `SELECT asset_id AS id FROM mio_drama_subject_candidates WHERE subject_id=$1
-    UNION SELECT asset_id FROM mio_drama_subject_references WHERE subject_id=$1`,
+    UNION SELECT asset_id FROM mio_drama_subject_references WHERE subject_id=$1
+    UNION SELECT (ref->>'assetId')::uuid FROM mio_drama_subject_candidates c
+      CROSS JOIN LATERAL jsonb_array_elements(c.generation_snapshot->'references') ref
+      WHERE c.subject_id=$1`,
     [id],
   );
   await syncDramaReferences(

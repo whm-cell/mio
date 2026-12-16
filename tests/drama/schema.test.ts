@@ -52,6 +52,12 @@ it('discovers uninstalled drama without DDL and checks migrated columns/fences i
       ).rowCount,
     ).toBe(0);
     await client.query(dramaSchemaSQL);
+    for (const table of ['mio_drama_subject_candidates', 'mio_drama_shot_candidates']) {
+      await client.query('ALTER TABLE ' + table + ' DROP COLUMN generation_snapshot');
+      await expect(checkDramaSchema(client)).rejects.toMatchObject({ code: '42703' });
+      await client.query(dramaSchemaSQL);
+      await checkDramaSchema(client);
+    }
     await client.query('ALTER TABLE mio_drama_operations DROP COLUMN error_code');
     await expect(checkDramaSchema(client)).rejects.toMatchObject({ code: '42703' });
   } finally {

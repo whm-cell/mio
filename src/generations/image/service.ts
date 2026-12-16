@@ -205,6 +205,9 @@ export async function createGenerationService(
         return previous === undefined ? null : store.imageGet(actor.userId, previous.id);
       });
     },
+    getBusinessImage(actor: { readonly userId: string }, id: string) {
+      return admit(() => store.getBusinessImage(actor.userId, id));
+    },
     getImage(actor: { readonly userId: string; readonly sessionId?: string }, id: string) {
       return admit(() => store.imageGet(actor.userId, id));
     },

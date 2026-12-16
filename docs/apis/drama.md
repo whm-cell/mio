@@ -4,7 +4,7 @@
 
 ## 本域共同约定
 
-漫剧与资产同库不同表，使用 `MIO_ASSETS_DATABASE_URL`。配置认证与私有资产后，先显式执行 `pnpm assets:migrate --apply`，再 `pnpm drama:migrate --apply`（本地可用 `pnpm migrate:dev drama --apply`）。迁移以幂等建表/索引安装本域十九张表；启动不建表、不改表、不联网，只发现项目表并检查本域列与销户写入触发器。未安装项目表时不注册漫剧路由；安装不完整则启动失败。D2a 任务需配置现有 BYOK 供应商与 PromptRuntime；对话另需既有对话配置及 `pnpm conversations:migrate --apply`，以安装请求与原生输入消息的持久关联。没有额外开关、连接地址或 Canvas 依赖。
+漫剧与资产同库不同表，使用 `MIO_ASSETS_DATABASE_URL`。配置认证与私有资产后，先显式执行 `pnpm assets:migrate --apply`，再 `pnpm drama:migrate --apply`（本地可用 `pnpm migrate:dev drama --apply`）。已有环境升级候选快照只需执行一次 `pnpm drama:migrate --apply`，为主体和镜头候选增加可空的 `generation_snapshot jsonb`，不回填历史候选。迁移以幂等建表/索引安装本域十九张表；启动不建表、不改表、不联网，只发现项目表并检查本域列与销户写入触发器。未安装项目表时不注册漫剧路由；安装不完整则启动失败。D2a 任务需配置现有 BYOK 供应商与 PromptRuntime；对话另需既有对话配置及 `pnpm conversations:migrate --apply`，以安装请求与原生输入消息的持久关联。没有额外开关、连接地址或 Canvas 依赖。
 
 局部涂抹重绘沿用漫剧显式迁移。迁移为 `mio_drama_tasks` 增加可空 `scene_key`，使 `model_ref` 可空，并用数据库约束要求两列恰有一列填写。重复执行保留存量任务及原模型引用。启动只读检查两列和约束。
 
@@ -95,7 +95,7 @@
 
 错误：源 revision 冲突、归档、幂等冲突等见共同约定。
 
-副作用：事务冻结项目、工作区正文、当前/已发布结构与分集、已登记的全部导入源文件、各集当前分镜版本的完整有序镜头、镜头主体引用及当前采用的图像/视频/配音/草稿槽、主体字段及出现关系、主体当前定稿候选与参考图集合，生成新项目及各业务对象 ID，按稳定位置为新项目建立独立资产持有。主体未定稿候选和在途任务输入不复制；角色绑定保留本地 voiceRef/materialId，不触发外部操作。后台本地短事务创建结构并结算 succeeded，重启可恢复；不复制会话、任务队列、修订历史或物理对象，不新增 U1 历史。结构的 itemId 保留，目标结构与主体 revision 从 1 开始。目标各集的当前分镜以版本 1 保存，源项目的其它分镜版本及持有留在源项目。目标导入源记录重建项目持有并沿用原 assetId。dialogue 工作区复制为 draft。D2b 安装前已受理的复制快照按原有字段完成。正在 editing 的分集降至 storyboarded，排除在途编辑执行。其余九类位置复制/分集重映射接缝继续保留，下游业务表随相应批次接入。若源项目先封存，操作为 failed/PROJECT_ARCHIVED，并释放此次目标预留持有。
+副作用：事务冻结项目、工作区正文、当前/已发布结构与分集、已登记的全部导入源文件、各集当前分镜版本的完整有序镜头、镜头主体引用及当前采用的图像/视频/配音/草稿槽、主体字段及出现关系、主体当前定稿候选与参考图集合，生成新项目及各业务对象 ID，按稳定位置为新项目建立独立资产持有。复制的定稿候选保留图片生成快照，新项目独立持有快照参考图，`taskId` 和 `outputIndex` 置 null。主体未定稿候选和在途任务输入不复制；角色绑定保留本地 voiceRef/materialId，不触发外部操作。后台本地短事务创建结构并结算 succeeded，重启可恢复；不复制会话、任务队列、修订历史或物理对象，不新增 U1 历史。结构的 itemId 保留，目标结构与主体 revision 从 1 开始。目标各集的当前分镜以版本 1 保存，源项目的其它分镜版本及持有留在源项目。目标导入源记录重建项目持有并沿用原 assetId。dialogue 工作区复制为 draft。D2b 安装前已受理的复制快照按原有字段完成。正在 editing 的分集降至 storyboarded，排除在途编辑执行。其余九类位置复制/分集重映射接缝继续保留，下游业务表随相应批次接入。若源项目先封存，操作为 failed/PROJECT_ARCHIVED，并释放此次目标预留持有。
 
 ## GET /api/v1/drama-operations/{operationId}
 
@@ -231,7 +231,7 @@
 
 ### 持有与永久销户
 
-稳定位置相对于项目：`cover`；其余为 `[episode/<episodeId>/]<kind>/<id>`，kind 为 `source | subject | shot-candidate | creation-form | shot-audio | composition | render | export`。主体候选与参考图共同由 `subject/<subjectId>` 的全量集合保护，但存储与查询严格隔离；在途图片输入另由 `subject/<subjectId>/task/<taskId>` 保留至领域任务结算。composition 时间线/素材箱与旧可恢复分镜版本使用各自稳定 id，不覆盖旧持有。业务事务只调用共享资产库引用原语，不自行核验对象大小、记账、去重或物理 GC。归档持续保留全部持有。
+稳定位置相对于项目：`cover`；其余为 `[episode/<episodeId>/]<kind>/<id>`，kind 为 `source | subject | shot-candidate | creation-form | shot-audio | composition | render | export`。主体候选、当前参考图及候选快照中的参考图共同由 `subject/<subjectId>` 持有。镜头候选及快照中的参考图由 `episode/<episodeId>/shot-candidate/<shotId>` 持有。每个位置按资产 ID 去重。保存候选和同步该位置的持有在同一写事务内完成。任务结算按原有规则释放临时的 `/task/<taskId>` 持有。清空参考、取消定稿、删除生成历史不释放候选仍引用的图片。移除候选时只释放该位置已不再使用的资产。composition 时间线/素材箱与旧可恢复分镜版本使用各自稳定 id，不覆盖旧持有。业务事务将各位置的资产 ID 集合交给共享资产库引用原语，对象大小核验、用量去重、记账和物理 GC 由资产库负责。归档持续保留全部持有。
 
 十九张本域表均注册永久销户 INSERT/UPDATE 屏障；清理运行时发现 drama 域，按有界批次删除任务、不可变修订、结构、操作/请求、主体候选/参考/分集关系、无子项主体、镜头主体关联/候选/配音、无子项镜头、无镜头分镜版本及其源文件、分集、工作区、项目和本人风格，并以同事务 receipt 记录 remaining。父行仅在其子行清空后删除，避免级联绕过每表每轮 100 条的批次上限。在 drama 清空后才进入共享持有释放与物理 GC；不能只安装触发器而遗留业务正文。账号清理不扩展任何远端供应商删除授权。参见[永久注销](../auth.md#永久注销与清理)。
 
@@ -539,7 +539,7 @@ GET Task 的 scriptProgress 可能包含 completedEpisodeNumbers、failedEpisode
 
 `Subject={id,projectId,kind,name,description,attributes,displayPrompt,generationMode,voiceRef,materialId,revision,primaryCandidateId}`。kind 为 `character | scene | prop`；name 非空、最多 100 字，同项目同 kind/name 唯一；description/displayPrompt 默认空、各最多 3000 字。attributes 为最多 32 项的字符串字典，键非空且最多 50 字、值最多 1000 字。generationMode 默认为 single，可选 three_view。voiceRef/materialId 默认 null，仅 character 可绑定；绑定分别通过本人可用音色和本人 active 素材查询，绝不触发配音或认证请求。服务端 artStyle/constraint 不在公共 Subject、Task.output、Candidate 或 U1 历史中出现。
 
-`Candidate={id,subjectId,assetId,source,displayPrompt,taskId,outputIndex}`；source 为 generated/edited/project_upload/library_selected。参考图独立成表，不自动变成候选或定稿。所有媒体仅存 assetId、不存 URL。主体写入修改 revision，媒体与引用写入同事务；候选移除不删除历史，删除主图候选仅清空主图。删除主体释放主体媒体位置并把已有上下文历史标为 sourceDeleted，迟到成功结果不重新创建主体或候选。
+`Candidate={id,subjectId,assetId,source,displayPrompt,taskId,outputIndex,createdAt,generation}`；source 为 generated/edited/project_upload/library_selected。参考图独立成表，不自动变成候选或定稿。所有媒体仅存 assetId、不存 URL。主体写入修改 revision，媒体与引用写入同事务；候选移除不删除历史，删除主图候选仅清空主图。删除主体释放主体媒体位置并把已有上下文历史标为 sourceDeleted，迟到成功结果不重新创建主体或候选。
 
 D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.subject_extract@v3`，冻结模型、已解析的项目风格、所选分集原文、已审名册、按 itemId 对应的出场表以及已有主体和别名。历史未出站任务保留原模板版本记录，读取原冻结片段并使用当前两阶段执行链。旧快照未保存已有卡时，按冻结的主体 ID 和版本读取同版卡。整项字段整理使用 `drama.subject_fields@v1`，场景描述单栏使用 `drama.subject_fields@v2`。编辑栏属性使用角色 `role, appearance, personality, age, gender, background`、场景 `sceneType, timeSetting, atmosphere`、道具 `importance`，总计最多 32 项。
 
@@ -632,7 +632,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 错误：409 SUBJECT_NAME_CONFLICT/REVISION_CONFLICT/REQUEST_CONFLICT；其余见共同约定。
 
-副作用：复制字段、绑定、候选和独立参考集合；建立新主体位置引用，不复制任务身份、出现关系或 U1 历史，不物理复制对象。
+副作用：复制字段、绑定、候选和独立参考集合。保留候选的图片生成快照，`taskId` 和 `outputIndex` 置 null。新主体独立持有候选、当前参考图和快照参考图，不复制任务身份、出现关系或 U1 历史，不物理复制对象。
 
 ## PUT /api/v1/drama-episodes/{episodeId}/subjects
 
@@ -680,7 +680,27 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 错误：404 SUBJECT_NOT_FOUND；其余见共同约定。
 
-副作用：只读；不含参考图、URL 或 providerPrompt。
+副作用：只读。`generation.references` 仅返回资产 ID 和业务用途（角色及可选名称）。使用 [资产解析](assets.md#post-apiv1assetsresolve) 传 `dramaProjectId` 和 `assetIds` 重签。候选不含 URL、`providerPrompt`、私有风格词、负向词、凭据、内部路由或执行命令。
+
+### 主体和镜头候选的图片生成快照
+
+`Candidate` 和 `ShotCandidate` 的 `createdAt: string` 是本条候选的创建时间（UTC ISO 8601）。`generation: CandidateGenerationSnapshot | null` 仅在新生图候选（`source=generated`）及其副本上有值。`project_upload`、`library_selected`、`edited`、视频及没有快照的历史记录均返回 null。复制后 `createdAt` 取新候选创建时间，快照的 `completedAt` 保持原值。
+
+`CandidateGenerationSnapshot` 仅包含下表字段。
+
+| 字段             | 类型                           | 取值                                                                                                                                      |
+| ---------------- | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `modelRef`       | string                         | 实际执行的图片模型引用。                                                                                                                  |
+| `modelName`      | string                         | 准入时冻结。OneLink 依次取个人展示名（保留显式空串）、目录标签、原始模型 ID。自定义模型取非空展示名或原始模型 ID。场景绑定取原始模型 ID。 |
+| `ratio`          | string 或 null                 | 图片准入生效的 `aspect_ratio`，未生效或路由不使用时为 null。                                                                              |
+| `resolution`     | string 或 null                 | 图片准入生效的 `size`，未生效时为 null。比例和分辨率均不从输出像素反推。                                                                  |
+| `generationMode` | 可选，`single` 或 `three_view` | 主体取本次指定模式，省略输入时取受理时的主体模式。分镜快照省略该字段。                                                                    |
+| `completedAt`    | string                         | 按任务和原始输出序号取原图资产的 `mio_assets.created_at`（UTC ISO 8601，毫秒精度）。同一事务写入的图片时间相同，生成历史也取该时间。      |
+| `references`     | 数组                           | 按实际模型入参顺序排列的 `{assetId,role,name?}`，各字段均为字符串。同一 assetId 仅保留首次出现的用途。未使用参考图时返回 `[]`。           |
+
+模型改名、移除或删除生成历史均不改变已有快照。部分成功和恢复出图按实际输出的原始序号记录完成时间。
+
+主体按实际 `imageAssetIds` 顺序记录，`role` 为 `reference_image`，省略 `name`。镜头的主体定稿图记录受理时的 `role`（`character`、`scene` 或 `prop`）和主体名 `name`。草稿中实际使用的图片记录 `role=reference_image`，将用途文字去除首尾空白后作为 `name`，为空则省略。
 
 ## POST /api/v1/drama-subjects/{subjectId}/candidates
 
@@ -816,7 +836,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 `dialogues` 为有序 `{speaker,text,subjectId?,voiceRef?,emotion?,speed?}[]`。emotion 为最多 100 字符的情感文本，speed 为 0.5–2.0 的数字，两项可以独立省略。主体提及以 `@[<subjectId>]` 存储，分镜文本、导演卡及对白中的显式提及与项目主体列表一起维护。`creationForm={videoFramePrompt,imagePromptOverride?,videoPromptOverride?,firstFrameAssetId,lastFrameAssetId,references}`，首尾帧分别为图片 ID 或 null，references 是有序 `{assetId,mediaType:'image'|'audio'|'video',role?}[]`。两类手工总词可独立编辑，传 null 清除。首尾帧专用词用 null 表示未设置，允许保存空字符串。U1 同事务校验并同步首尾帧和非主体参考资产的持有。所有可恢复版本各自持有保存的媒体。
 
-`ShotCandidate={id,shotId,assetId,mediaType,source,displayPrompt,taskId,outputIndex}`。来源为 `generated|edited|project_upload|library_selected`，镜头定稿按 assetId 查阅，不保存签名 URL。图片和视频候选可同时保留，定稿时二选一。存量或迁移产生的双定稿仍可读，下一次成功设置定稿时只保留所选类型。`ShotAudioClip={id,shotId,assetId,taskId,outputIndex,dialogueIndex,voiceRef,transcript,durationMs,speed,dialogueSpeed}`。生成与编辑/采纳由 U1 单点登记和签发，历史回收、删除候选与删除镜头的副作用各按本域约定生效。
+`ShotCandidate={id,shotId,assetId,mediaType,source,displayPrompt,taskId,outputIndex,createdAt,generation}`。来源为 `generated|edited|project_upload|library_selected`，镜头定稿按 assetId 查阅，不保存签名 URL。图片和视频候选可同时保留，定稿时二选一。存量或迁移产生的双定稿仍可读，下一次成功设置定稿时只保留所选类型。`ShotAudioClip={id,shotId,assetId,taskId,outputIndex,dialogueIndex,voiceRef,transcript,durationMs,speed,dialogueSpeed}`。生成与编辑/采纳由 U1 单点登记和签发，历史回收、删除候选与删除镜头的副作用各按本域约定生效。
 
 ## GET /api/v1/drama-episodes/{episodeId}/storyboard
 
@@ -926,7 +946,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 错误：404 SHOT_NOT_FOUND、409 REVISION_CONFLICT/STORYBOARD_NOT_CURRENT。
 
-副作用：在原镜之后插入新镜头，分配未用镜号，复制导演卡、当前定稿、配音及草稿槽并建立独立持有。复用原资产，不拷贝物理文件或生成历史。
+副作用：在原镜之后插入新镜头，分配未用镜号，复制导演卡、当前定稿、配音及草稿槽并建立独立持有。定稿候选保留图片生成快照，`taskId` 和 `outputIndex` 置 null。新镜头独立持有快照参考图。复用原资产，不拷贝物理文件或生成历史。
 
 ## PUT /api/v1/drama-episodes/{episodeId}/storyboard/order
 
@@ -995,7 +1015,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 错误：404 SHOT_NOT_FOUND。
 
-副作用：只读候选与定稿位。
+副作用：只读候选与定稿位。`createdAt` 与 `generation` 见[图片生成快照](#主体和镜头候选的图片生成快照)。分镜省略 `generationMode`，参考图按资产 ID 重签。
 
 ## POST /api/v1/drama-shots/{shotId}/candidates
 
@@ -1065,7 +1085,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 - 主体图之后依次取 `creationForm.references` 中 `mediaType=image` 的图片。按 `assetId` 保留首次出现的位置，超限不截断。上一镜尾帧和本镜草稿首尾帧都不会自动带入。正文有定稿图的提及展开为“主体名（参考图1）”等，无图时只写主体名。仅对未在正文标注的剩余图片追加用途说明，例如“参考图2用于色调。”
 - 画风使用目录 `coreDna` 或项目自定义风格。合并空白、忽略大小写后，正文包含画风开头 16 个字符时跳过追加。分镜统一使用目录的 `negativePrompt`，有内容时在末尾写入负向规避。无人场景的 `sceneNegativePrompt` 仅用于主体库场景设定图。
 
-副作用：受理时冻结实际提示词和参考图。历史只接收用户显示词。对已知 jobId 使用现有 compute 恢复后，原任务可挂接异步查询失败子项的新输出。生图和图片编辑受理后只追加候选，修改草稿、切换定稿或并发新增候选均不阻止追加。仅项目归档、镜头删除或原分镜集不再是当前版本时发生版本冲突（`conflicted / REVISION_CONFLICT`）。新增候选推进镜头和分镜的 revision，保留当前草稿及定稿。已删除镜头的迟到历史标记 sourceDeleted。恢复期间仅观察原生任务。
+副作用：受理时冻结实际提示词和参考图。候选与历史的 `displayPrompt` 取本次生效的手工总词或 `imagePrompt`，将其中的 `@[主体 UUID]` 固化为当时的 `@主体名`。后续改名不改变显示词，私有入模词不进入历史。对已知 jobId 使用现有 compute 恢复后，原任务可挂接异步查询失败子项的新输出。生图和图片编辑受理后只追加候选，修改草稿、切换定稿或并发新增候选均不阻止追加。仅项目归档、镜头删除或原分镜集不再是当前版本时发生版本冲突（`conflicted / REVISION_CONFLICT`）。新增候选推进镜头和分镜的 revision，保留当前草稿及定稿。已删除镜头的迟到历史标记 sourceDeleted。恢复期间仅观察原生任务。
 
 ## POST /api/v1/drama-episodes/{episodeId}/image-generations
 

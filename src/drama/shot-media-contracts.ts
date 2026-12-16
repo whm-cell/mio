@@ -6,7 +6,11 @@ import type { ImageBusinessHistory } from '../generations/image/execution.ts';
 import type { DramaImageTaskRoute, TaskRow, RevisionInput } from './script-contracts.ts';
 import type { MediaBusinessContext, MediaBusinessRequest } from '../compute/media/model.ts';
 import type { createMediaService } from '../compute/media/service.ts';
-import type { CandidateEditInput, SubjectImageParameters } from './subject-contracts.ts';
+import type {
+  CandidateEditInput,
+  CandidateGenerationSnapshot,
+  SubjectImageParameters,
+} from './subject-contracts.ts';
 
 export type DramaAudio = Pick<
   AudioJobService,
@@ -40,6 +44,7 @@ interface ShotTarget {
   readonly revision: number;
 }
 export interface ShotImageTarget extends ShotTarget {
+  readonly references?: CandidateGenerationSnapshot['references'];
   readonly kind: 'image';
   readonly requestId: string;
   readonly parameters: ImageRequestParameters;

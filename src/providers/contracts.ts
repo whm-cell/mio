@@ -433,6 +433,7 @@ interface ImageAccountAdmissionSnapshot extends AccountCredentialSnapshot {
 }
 
 interface ImageModelAdmissionSnapshot {
+  readonly modelName: string;
   readonly modelId: string;
   readonly modelKey: string;
   readonly vendor: string;
@@ -449,7 +450,7 @@ export type ImageAdmissionSnapshot = ImageAccountAdmissionSnapshot & ImageModelA
 export interface SceneImageAdmissionSnapshot extends ImageAccountAdmissionSnapshot {
   readonly sceneKey: string;
   readonly bindingRevision: number;
-  readonly candidates: readonly (ImageModelAdmissionSnapshot & {
+  readonly candidates: readonly (Omit<ImageModelAdmissionSnapshot, 'modelName'> & {
     readonly modelRef: string;
     readonly priority: number;
     readonly isFallback: boolean;

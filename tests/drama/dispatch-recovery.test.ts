@@ -104,14 +104,20 @@ async function inFlight(ownerId: string) {
   return rows[0]!.count;
 }
 
-type ImageJob = Awaited<ReturnType<DramaImages['createBusinessImage']>>;
+type ImageJob = Awaited<ReturnType<DramaImages['createBusinessImage']>> &
+  Awaited<ReturnType<DramaImages['getBusinessImage']>>;
 function imageJob(status: ImageJob['status'], assetId?: string) {
   return {
     jobId: randomUUID(),
     status,
     errorCode: null,
-    outputs: assetId === undefined ? [] : [{ index: 0, assetId }],
-  } as ImageJob;
+    requestedCount: 1,
+    recoverable: false,
+    assetIds: assetId === undefined ? [] : [assetId],
+    execution: { modelRef: 'fixture', modelName: 'fixture', ratio: null, resolution: null },
+    outputs:
+      assetId === undefined ? [] : [{ index: 0, assetId, completedAt: '2026-09-23T07:08:26.000Z' }],
+  };
 }
 
 function imagePorts() {
@@ -126,9 +132,13 @@ function imagePorts() {
     byJob.set(job.jobId, job);
     return job;
   });
-  const get = vi.fn<DramaImages['getImage']>(async (_actor, id) => byJob.get(id)!);
+  const get = vi.fn<DramaImages['getBusinessImage']>(async (_actor, id) => byJob.get(id)!);
   const find = vi.fn<DramaImages['findImage']>(async (_actor, id) => byRequest.get(id) ?? null);
-  const ports: DramaImages = { createBusinessImage: create, getImage: get, findImage: find };
+  const ports: DramaImages = {
+    createBusinessImage: create,
+    getBusinessImage: get,
+    findImage: find,
+  };
   return {
     create,
     get,
@@ -269,7 +279,11 @@ it('reads each new admission from the live limit and settles previously admitted
   let concurrency = 2;
   const runner = new SubjectImageRunner(
     f.dramaStore.subjectImages,
-    () => ({ createBusinessImage: ports.create, getImage: ports.get, findImage: ports.find }),
+    () => ({
+      createBusinessImage: ports.create,
+      getBusinessImage: ports.get,
+      findImage: ports.find,
+    }),
     () => concurrency,
   );
   const queries = vi.spyOn(Client.prototype, 'query');
@@ -337,7 +351,11 @@ it('checks a lower subject image limit after waiting for the owner lock', async 
   let concurrency = 2;
   const runner = new SubjectImageRunner(
     f.dramaStore.subjectImages,
-    () => ({ createBusinessImage: ports.create, getImage: ports.get, findImage: ports.find }),
+    () => ({
+      createBusinessImage: ports.create,
+      getBusinessImage: ports.get,
+      findImage: ports.find,
+    }),
     () => concurrency,
   );
   await runner.round();
@@ -1027,7 +1045,11 @@ it.each(['shot_image', 'shot_video'] as const)(
     });
     const find = vi.fn(async () => null as ImageJob | null);
     const get = vi.fn(async () => receipt);
-    const source: DramaImages = { createBusinessImage: create, findImage: find, getImage: get };
+    const source: DramaImages = {
+      createBusinessImage: create,
+      findImage: find,
+      getBusinessImage: get,
+    };
     const round =
       action === 'shot_image'
         ? () => new ShotMediaRunner(f.dramaStore.shotMedia, () => source).round()

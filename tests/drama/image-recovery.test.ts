@@ -169,6 +169,22 @@ function startImage(path: string, baseRevision: number) {
   return api(path, { ...request(), baseRevision, modelRef, parameters: { async: true } });
 }
 
+async function recoveredGeneration(jobId: string) {
+  const { rows } = await f.pool.query<{ created_at: Date }>(
+    `SELECT a.created_at FROM mio_image_outputs o JOIN mio_assets a ON a.id=o.asset_id
+     WHERE o.job_id=$1 AND o.output_index=0`,
+    [jobId],
+  );
+  return {
+    modelRef,
+    modelName: 'image-kling-v3',
+    ratio: null,
+    resolution: null,
+    references: [],
+    completedAt: rows[0]!.created_at.toISOString(),
+  };
+}
+
 async function historyFor(jobId: string) {
   const { rows } = await f.pool.query(
     `SELECT asset_id,output_index,source_deleted,context_type FROM mio_asset_history
@@ -233,6 +249,7 @@ it.each(['unchanged', 'edited'] as const)(
         taskId: accepted.id,
         outputIndex: 0,
         source: 'generated',
+        generation: await recoveredGeneration(jobId),
       }),
     ]);
     const history = await json<{ items: unknown[] }>(await api(path + '/generation-history'));
@@ -303,7 +320,12 @@ it('updates only the recovered target of a partially failed episode image batch'
     await api(`/drama-shots/${second.id}/candidates`),
   );
   expect(secondCandidates.items).toEqual([
-    expect.objectContaining({ assetId, taskId: accepted.id, outputIndex: 0 }),
+    expect.objectContaining({
+      assetId,
+      taskId: accepted.id,
+      outputIndex: 0,
+      generation: await recoveredGeneration(secondJob),
+    }),
   ]);
   expect(attached.output![1]!.candidateIds).toEqual([secondCandidates.items[0]!.id]);
   expect(await historyFor(output![0]!.jobId!)).toHaveLength(1);
@@ -338,6 +360,7 @@ it('attaches the same original job to a failed subject task and produces one U1 
         taskId: accepted.id,
         outputIndex: 0,
         displayPrompt: '蓝色长衫',
+        generation: { ...(await recoveredGeneration(jobId)), generationMode: 'single' },
       }),
     ]);
     expect(attached.output![0]).toMatchObject({ jobId, candidateIds: [candidates.items[0]!.id] });

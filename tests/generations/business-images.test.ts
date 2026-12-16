@@ -13,6 +13,11 @@ it('keeps trusted business prompts private, hashes metadata into replay, and pre
     const service = await f.start();
     const requestId = randomUUID();
     const parameters = { prompt: 'PRIVATE_PROVIDER_PROMPT', n: 1 };
+    await f.pool.query(
+      "UPDATE mio_provider_models SET display_name='我的画图模型' WHERE raw_model_id='gpt-image-2'",
+    );
+    const catalog = await f.provider.catalog(f.actor);
+    expect(catalog.items.find((item) => item.modelRef === f.modelRef)?.name).toBe('我的画图模型');
     const history: ImageBusinessHistory = {
       displayPrompt: '蓝衣角色',
       context: { projectId: randomUUID(), contextType: 'drama_subject', contextId: randomUUID() },
@@ -33,7 +38,29 @@ it('keeps trusted business prompts private, hashes metadata into replay, and pre
     expect(JSON.parse(String(f.transport.mock.calls[0]![1]?.body)).prompt).toBe(parameters.prompt);
     const result = await service.getImage(f.actor, job.jobId);
     expect(JSON.stringify(result)).not.toContain(parameters.prompt);
+    expect(result).not.toHaveProperty('execution');
+    expect(result.outputs).toEqual([{ index: 0, assetId: result.assetIds[0] }]);
     expect(await service.findImage(f.actor, requestId)).toEqual(result);
+    await f.pool.query(
+      "UPDATE mio_provider_models SET display_name='' WHERE raw_model_id='gpt-image-2'",
+    );
+    expect((await f.provider.snapshotImage(f.actor, f.modelRef)).modelName).toBe('');
+    const { rows } = await f.pool.query<{ created_at: Date }>(
+      'SELECT created_at FROM mio_assets WHERE id=$1',
+      [result.assetIds[0]],
+    );
+    expect(await service.getBusinessImage(f.actor, job.jobId)).toEqual({
+      jobId: job.jobId,
+      status: 'completed',
+      errorCode: null,
+      execution: { modelRef: f.modelRef, modelName: '我的画图模型', ratio: null, resolution: null },
+      outputs: [
+        { index: 0, assetId: result.assetIds[0], completedAt: rows[0]!.created_at.toISOString() },
+      ],
+    });
+    await expect(
+      service.getBusinessImage({ userId: randomUUID() }, job.jobId),
+    ).rejects.toMatchObject({ code: 'JOB_NOT_FOUND' });
     expect(
       await service.createBusinessImage(f.actor, requestId, f.modelRef, parameters, history),
     ).toEqual(result);
@@ -55,7 +82,7 @@ it('keeps trusted business prompts private, hashes metadata into replay, and pre
     expect(
       (
         await f.pool.query(
-          `SELECT display_prompt,context_id,source_snapshot FROM mio_asset_history WHERE business_task_id=$1`,
+          `SELECT display_prompt,context_id,source_snapshot,completed_at FROM mio_asset_history WHERE business_task_id=$1`,
           [job.jobId],
         )
       ).rows,
@@ -64,6 +91,7 @@ it('keeps trusted business prompts private, hashes metadata into replay, and pre
         display_prompt: history.displayPrompt,
         context_id: history.context.contextId,
         source_snapshot: history.sourceSnapshot,
+        completed_at: rows[0]!.created_at,
       },
     ]);
     const edit = await service.createBusinessImage(

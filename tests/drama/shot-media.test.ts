@@ -355,6 +355,34 @@ it('skips image and video finals in a batch, freezes subject and explicit refere
     ])
   ).rows[0]!;
   expect(candidate.display_prompt).toBe('');
+  const list = async (shotId: string) => {
+    const response = await f.api(
+      '/api/v1/drama-shots/' + shotId + '/candidates',
+      undefined,
+      f.owner.cookie,
+    );
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  expect(await list(third!.id)).toMatchObject({
+    items: [{ mediaType: 'video', source: 'library_selected', generation: null }],
+  });
+  expect(await list(second!.id)).toMatchObject({
+    items: [
+      {
+        generation: {
+          modelRef,
+          modelName: models[0],
+          ratio: null,
+          resolution: '2K',
+          references: [
+            { assetId: role, role: 'character', name: '阿青' },
+            { assetId: draft, role: 'reference_image' },
+          ],
+        },
+      },
+    ],
+  });
   const result = await f.api(
     `/api/v1/drama-shots/${second!.id}/generation-history`,
     undefined,
@@ -404,6 +432,9 @@ it('skips image and video finals in a batch, freezes subject and explicit refere
     { display_prompt: null, producer_kind: 'image' },
   ]);
 
+  expect(await list(second!.id)).toMatchObject({
+    items: [{ source: 'generated' }, { source: 'edited', generation: null }],
+  });
   const scene = await s.store.findShot(f.pool, owner, first!.id);
   const lost = await s.media.createImages(
     owner,
@@ -426,7 +457,7 @@ it('skips image and video finals in a batch, freezes subject and explicit refere
   const afterLoss = new ShotMediaRunner(s.media, () => ({
     createBusinessImage: interrupted,
     findImage: lookup,
-    getImage: fromProducer.getImage,
+    getBusinessImage: fromProducer.getBusinessImage,
   }));
   const posts = f.imageTransport.mock.calls.length;
   const sync = vi.spyOn(s.store, 'syncCandidates');
@@ -458,6 +489,33 @@ it('skips image and video finals in a batch, freezes subject and explicit refere
   });
   expect(sync).toHaveBeenCalledTimes(1);
   sync.mockRestore();
+  const { rows: receipts } = await f.pool.query(
+    `SELECT o.asset_id,o.output_index,a.created_at FROM mio_image_outputs o
+     JOIN mio_assets a ON a.id=o.asset_id
+     JOIN mio_drama_shot_candidates c ON c.asset_id=o.asset_id WHERE c.task_id=$1 ORDER BY o.output_index`,
+    [lost.id],
+  );
+  expect(receipts).toHaveLength(2);
+  expect(receipts[0].created_at).toEqual(receipts[1].created_at);
+  const generated = (await list(scene.id)).items.filter(
+    (item: { taskId: string }) => item.taskId === lost.id,
+  );
+  expect(generated).toHaveLength(2);
+  for (const row of receipts)
+    expect(generated).toContainEqual(
+      expect.objectContaining({
+        outputIndex: row.output_index,
+        assetId: row.asset_id,
+        generation: {
+          modelRef: gpt,
+          modelName: 'gpt-image-2',
+          ratio: null,
+          resolution: null,
+          completedAt: row.created_at.toISOString(),
+          references: [],
+        },
+      }),
+    );
 });
 
 function audioFixture(...args: Parameters<typeof createAudioJobService>) {

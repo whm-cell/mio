@@ -3,7 +3,7 @@ import type { PoolClient } from 'pg';
 import type { CopySnapshot } from './contracts.ts';
 import type {
   ShotAudioClipRow,
-  ShotCandidateRow,
+  ShotCandidate,
   ShotRow,
   StoryboardSetRow,
 } from './storyboard-contracts.ts';
@@ -20,7 +20,7 @@ import type { ShotIdentity } from './storyboard-references.ts';
 import { syncDramaReferences } from './references.ts';
 
 interface CopiedShotMedia {
-  readonly candidates: readonly ShotCandidateRow[];
+  readonly candidates: readonly ShotCandidate[];
   readonly clips: readonly ShotAudioClipRow[];
 }
 
@@ -40,7 +40,7 @@ export async function copiedShotMedia(
     [finalImageCandidateId, finalVideoCandidateId].filter((id) => id !== null),
   );
   const candidates = (
-    await client.query<ShotCandidateRow>(
+    await client.query<ShotCandidate>(
       `SELECT ${shotCandidateColumns} FROM mio_drama_shot_candidates WHERE id=ANY($1::uuid[])`,
       [selected],
     )
@@ -81,9 +81,9 @@ export async function insertCopiedShotMedia(
   if (media.candidates.length !== 0)
     await client.query(
       `INSERT INTO mio_drama_shot_candidates(id,owner_id,project_id,shot_id,asset_id,media_type,
-        source,display_prompt)
-      SELECT id,$1,$2,"shotId","assetId","mediaType",source,"displayPrompt"
-      FROM jsonb_to_recordset($3::jsonb) AS c(id uuid,"shotId" uuid,"assetId" uuid,"mediaType" text,source text,"displayPrompt" text)`,
+        source,display_prompt,generation_snapshot)
+      SELECT id,$1,$2,"shotId","assetId","mediaType",source,"displayPrompt",generation
+      FROM jsonb_to_recordset($3::jsonb) AS c(id uuid,"shotId" uuid,"assetId" uuid,"mediaType" text,source text,"displayPrompt" text,generation jsonb)`,
       [ownerId, projectId, JSON.stringify(media.candidates)],
     );
   if (media.clips.length !== 0)
@@ -97,12 +97,22 @@ export async function insertCopiedShotMedia(
     );
 }
 
+function shotCandidateAssets(candidates: readonly ShotCandidate[]) {
+  const media = new Map<string, ShotCandidate['mediaType']>();
+  for (const candidate of candidates) {
+    media.set(candidate.assetId, candidate.mediaType);
+    for (const ref of candidate.generation?.references ?? []) media.set(ref.assetId, 'image');
+  }
+  return Array.from(media, ([assetId, mediaType]) => ({ assetId, mediaType }));
+}
+
 export function syncCopiedShotMedia(
   client: PoolClient,
   ownerId: string,
   shot: ShotIdentity,
   media: CopiedShotMedia,
 ): Promise<void> {
+  const assets = shotCandidateAssets(media.candidates);
   return syncDramaReferences(
     client,
     ownerId,
@@ -110,17 +120,14 @@ export function syncCopiedShotMedia(
     [
       {
         position: { kind: 'shot-candidate', id: shot.id, episodeId: shot.episodeId },
-        assetIds: media.candidates.map(({ assetId }) => assetId),
+        assetIds: assets.map(({ assetId }) => assetId),
       },
       {
         position: { kind: 'shot-audio', id: shot.id, episodeId: shot.episodeId },
         assetIds: media.clips.map(({ assetId }) => assetId),
       },
     ],
-    [
-      ...media.candidates.map(({ assetId, mediaType }) => ({ assetId, mediaType })),
-      ...media.clips.map(({ assetId }) => ({ assetId, mediaType: 'audio' as const })),
-    ],
+    [...assets, ...media.clips.map(({ assetId }) => ({ assetId, mediaType: 'audio' as const }))],
   );
 }
 
@@ -177,11 +184,14 @@ export async function snapshotStoryboards(
     for (const { assetId } of creationAssets(shot.creationForm))
       references.push({ positionId, assetId });
   }
-  for (const { shotId, assetId } of media.candidates)
-    references.push({
-      positionId: 'episode/' + episodesByShot.get(shotId) + '/shot-candidate/' + shotId,
-      assetId,
-    });
+  for (const [shotId, candidates] of Map.groupBy(
+    media.candidates,
+    (candidate) => candidate.shotId,
+  )) {
+    const positionId = 'episode/' + episodesByShot.get(shotId) + '/shot-candidate/' + shotId;
+    for (const { assetId } of shotCandidateAssets(candidates))
+      references.push({ positionId, assetId });
+  }
   for (const { shotId, assetId } of media.clips)
     references.push({
       positionId: 'episode/' + episodesByShot.get(shotId) + '/shot-audio/' + shotId,

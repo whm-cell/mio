@@ -145,7 +145,7 @@ it('unsubscribes each reconnect lifetime before backoff and still stops the acti
   const previous = new Set(process.listeners('SIGTERM'));
   const originalArgv = process.argv;
   process.argv = [originalArgv[0]!, 'worker', 'start'];
-  stubWorkerEnvironment();
+  stubWorkerEnvironment({ MIO_COMPUTE_FFMPEG_THREADS: '6' });
   fixture.consumeVideoProbes.mockClear();
   const rounds: ReturnType<typeof Promise.withResolvers<void>>[] = [];
   let stopping: AbortSignal | undefined;
@@ -167,6 +167,14 @@ it('unsubscribes each reconnect lifetime before backoff and still stops the acti
     await vi.waitFor(() => expect(rounds).toHaveLength(1));
     expect(fixture.openJournal).toHaveBeenCalledBefore(fixture.sweep);
     expect(fixture.sweep).toHaveBeenCalledBefore(fixture.runMedia);
+    expect(fixture.runMedia.mock.calls[0]).toMatchObject([
+      expect.objectContaining({ ffmpegThreads: 6 }),
+      expect.anything(),
+      expect.anything(),
+      expect.any(Function),
+      expect.any(AbortSignal),
+      expect.anything(),
+    ]);
     expect(fixture.sweep).toHaveBeenCalledBefore(fixture.runAudio);
     expect(fixture.sweep).toHaveBeenCalledBefore(fixture.connect);
     expect(fixture.slots).toHaveBeenCalledWith({ total: 3, encode: 2, probe: 1 });
@@ -223,6 +231,9 @@ it.each([
   ['MIO_COMPUTE_HARD_MAX_TOTAL', '1'],
   ['MIO_COMPUTE_HARD_MAX_ENCODE', '0'],
   ['MIO_COMPUTE_HARD_MAX_PROBE', '1.5'],
+  ['MIO_COMPUTE_FFMPEG_THREADS', '0'],
+  ['MIO_COMPUTE_FFMPEG_THREADS', '1.5'],
+  ['MIO_COMPUTE_FFMPEG_THREADS', '9007199254740992'],
 ])('rejects %s=%s before connecting to RabbitMQ', async (key, value) => {
   const previous = new Set(process.listeners('SIGTERM'));
   const originalArgv = process.argv;

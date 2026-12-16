@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MEDIA_PROFILE } from '@mio/compute-contracts';
+import { MEDIA_PROFILE, mediaObjectPrefix, parseMediaManifest } from '@mio/compute-contracts';
 import type { MediaCommand, MediaControl, MediaResult } from '@mio/compute-contracts';
 import { Journal } from '../src/adapters/journal.ts';
 import { Broker } from '../src/adapters/rabbitmq.ts';
@@ -15,7 +15,7 @@ import { MediaWorker, reserveMediaProcesses } from '../src/media-worker.ts';
 import type { MediaStore } from '../src/media-worker.ts';
 import type { MediaExecutor } from '../src/media-execution.ts';
 import { ResourceSlots } from '../src/resource-slots.ts';
-import type { MediaFiles } from '../src/adapters/media-files.ts';
+import { MediaFiles } from '../src/adapters/media-files.ts';
 import type { MediaDigest } from '../src/adapters/media-journal.ts';
 import { mediaIdentity } from '../src/adapters/media-journal.ts';
 import { mediaJournalV8Schema } from './media-journal-v8-fixture.ts';
@@ -45,7 +45,7 @@ class Store implements MediaStore {
   unknown = false;
   saveUnknown = true;
   async downloadMedia(_input: unknown, files: MediaFiles, name: string, signal: AbortSignal) {
-    await files.receive(name, Readable.from(this.input), this.input.length, signal);
+    return files.receive(name, Readable.from(this.input), this.input.length, signal);
   }
   async uploadMedia(
     key: string,
@@ -57,11 +57,13 @@ class Store implements MediaStore {
   ) {
     signal.throwIfAborted();
     this.puts.push(key);
+    if (this.objects.has(key)) throw new Error('STORAGE_OBJECT_EXISTS');
     if (!this.unknown || this.saveUnknown) this.objects.set(key, readFileSync(files.path(name)));
     if (this.unknown) {
       this.unknown = false;
       throw new Error('UPLOAD_UNKNOWN');
     }
+    return { etag: '"etag"' };
   }
   async headMedia(key: string) {
     const value = this.objects.get(key);
@@ -83,6 +85,23 @@ const execute: MediaExecutor = async (_command, context) => {
   });
   return { files: [file], data: {} };
 };
+const batchFiles = Array.from({ length: 6 }, (_, i) => ({
+  name: `audio-${i}.wav`,
+  role: 'audio' as const,
+  contentType: 'audio/wav',
+}));
+const batchExecutor: MediaExecutor = async (_command, context) => {
+  for (const file of batchFiles) await context.write(file.name, wav());
+  return { files: batchFiles, data: {} };
+};
+function batchCommand(base: MediaCommand): MediaCommand {
+  const inputs = batchFiles.map(() => {
+    const assetId = randomUUID();
+    return { ...base.inputs[0]!, assetId, key: `mio/raw/${assetId}/${randomUUID()}` };
+  });
+  return { ...base, operation: 'audio.concat', inputs, parameters: {} };
+}
+
 function fixture(executor: MediaExecutor = execute, failed: (error: unknown) => void = () => {}) {
   const directory = mkdtempSync(join(tmpdir(), 'mio-media-worker-'));
   roots.push(directory);
@@ -210,10 +229,33 @@ describe('durable media execution', () => {
   });
   it('uploads each artifact and the manifest last, confirms durable events before ACK, and deduplicates command replay', async () => {
     const { worker, command, store, events, journal, directory } = fixture();
+    const digest = vi.spyOn(MediaFiles.prototype, 'digest');
+    const head = vi.spyOn(store, 'headMedia');
+    const verify = vi.spyOn(store, 'verifyMedia');
+    const log = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
     const ack = vi.fn(() => expect(events.at(-1)?.state).toBe('succeeded'));
     await worker.handle(command, ack);
     expect(ack).toHaveBeenCalledOnce();
     expect(store.puts.map((key) => key.split('/').at(-1))).toEqual(['audio.wav', 'manifest.json']);
+    expect(journal.media.get(command.attemptId)?.inputs['input-0']).toEqual({
+      size: store.input.length,
+      sha256: hash(store.input),
+    });
+    expect(digest.mock.calls.map(([name]) => name)).toEqual(['audio.wav', 'manifest.json']);
+    expect(head.mock.calls.map(([key]) => key)).toEqual(store.puts);
+    expect(verify).not.toHaveBeenCalled();
+    const lines = log.mock.calls
+      .map(([line]) => String(line))
+      .filter((line) => line.includes('MEDIA_UPLOAD_TIMING'));
+    expect(lines).toHaveLength(2);
+    for (const line of lines) {
+      expect(JSON.parse(line)).toMatchObject({
+        putMs: expect.any(Number),
+        headMs: expect.any(Number),
+      });
+      expect(line).not.toContain('verifyGetMs');
+      expect(line).not.toContain(command.jobId);
+    }
     const manifest = JSON.parse(store.objects.get(store.puts.at(-1)!)!.toString());
     expect(manifest.files[0].sha256).toBe(hash(store.objects.get(store.puts[0]!)!));
     expect(journal.media.pending(command.attemptId)).toBeNull();
@@ -261,15 +303,194 @@ describe('durable media execution', () => {
     expect(events.at(-1)?.state).toBe('cancelled');
     expect(ack).toHaveBeenCalledOnce();
   });
+  it('transfers four files at a time and publishes manifest entries in plan order after all HEADs', async () => {
+    const { worker, command, store, journal, events } = fixture(batchExecutor);
+    const inputGate = Promise.withResolvers<void>(),
+      headGate = Promise.withResolvers<void>();
+    const read = store.downloadMedia.bind(store),
+      head = store.headMedia.bind(store);
+    const downloads = vi.spyOn(store, 'downloadMedia').mockImplementation(async (...args) => {
+      await inputGate.promise;
+      return read(...args);
+    });
+    const heads = vi.spyOn(store, 'headMedia').mockImplementation(async (key) => {
+      await headGate.promise;
+      return head(key);
+    });
+    const work = worker.handle(batchCommand(command), () => {});
+    try {
+      await vi.waitFor(() => expect(downloads).toHaveBeenCalledTimes(4));
+      inputGate.resolve();
+      await vi.waitFor(() => expect(heads).toHaveBeenCalledTimes(4));
+      expect(store.puts).toHaveLength(4);
+      expect(
+        Object.values(journal.media.get(command.attemptId)!.uploads).map((u) => u.state),
+      ).toEqual(Array(4).fill('intent'));
+    } finally {
+      inputGate.resolve();
+      headGate.resolve();
+      await work;
+    }
+    expect(events.at(-1)?.state).toBe('succeeded');
+    expect(store.puts.at(-1)).toMatch(/\/manifest\.json$/);
+    expect(
+      parseMediaManifest(store.objects.get(store.puts.at(-1)!)!).files.map((file) => file.name),
+    ).toEqual(batchFiles.map((file) => file.name));
+  });
+
+  it('aborts sibling input streams on the first oversized download and keeps its error', async () => {
+    const { worker, command, store, events } = fixture();
+    const sources: Readable[] = [];
+    vi.spyOn(store, 'downloadMedia').mockImplementation(async (_input, files, name, signal) => {
+      const source =
+        name === 'input-0'
+          ? Readable.from(Buffer.alloc(store.input.length + 1))
+          : new Readable({ read() {} });
+      sources.push(source);
+      return files.receive(name, source, store.input.length, signal);
+    });
+    await worker.handle(batchCommand(command), () => {});
+    expect(events.at(-1)).toMatchObject({ state: 'failed', errorCode: 'INPUT_TOO_LARGE' });
+    expect(sources).toHaveLength(4);
+    expect(sources.every((s) => s.destroyed)).toBe(true);
+    expect(store.puts).toEqual([]);
+  });
+
+  it('aborts in-flight PUTs on the first unknown result and never publishes a partial manifest', async () => {
+    const { worker, command, store, journal, events } = fixture(batchExecutor);
+    let aborted = 0;
+    const put = vi
+      .spyOn(store, 'uploadMedia')
+      .mockImplementation(async (_key, _files, _name, _digest, _type, signal) => {
+        if (put.mock.calls.length === 4) throw new Error('UPLOAD_UNKNOWN');
+        await new Promise<void>((resolve) =>
+          signal.addEventListener('abort', () => resolve(), { once: true }),
+        );
+        aborted++;
+        throw signal.reason;
+      });
+    await worker.handle(command, () => {});
+    expect(events.at(-1)).toMatchObject({ state: 'reconciling', errorCode: 'UPLOAD_UNKNOWN' });
+    expect(put).toHaveBeenCalledTimes(4);
+    expect(aborted).toBe(3);
+    expect(journal.media.get(command.attemptId)!.uploads['manifest.json']).toBeUndefined();
+  });
+
+  it('propagates a sibling journal failure even after a PUT already aborted the batch', async () => {
+    const { worker, command, store, journal } = fixture(batchExecutor);
+    const error = new Error('JOURNAL_MEDIA_WRITE_FAILED');
+    const save = journal.media.saveUpload.bind(journal.media);
+    vi.spyOn(journal.media, 'saveUpload').mockImplementation((attempt, name) => {
+      if (attempt.uploads[name]!.state === 'rejected') throw error;
+      save(attempt, name);
+    });
+    let started = 0;
+    vi.spyOn(store, 'uploadMedia').mockImplementation(
+      async (_key, _files, _name, _digest, _type, signal) => {
+        if (++started === 4) throw new Error('UPLOAD_UNKNOWN');
+        await new Promise<void>((resolve) =>
+          signal.addEventListener('abort', () => resolve(), { once: true }),
+        );
+        throw new Error('STORAGE_WRITE_REJECTED');
+      },
+    );
+    const ack = vi.fn();
+    await expect(worker.handle(command, ack)).rejects.toBe(error);
+    expect(ack).not.toHaveBeenCalled();
+    await expect(worker.handle(command, ack)).rejects.toThrow('WORKER_NOT_READY');
+  });
+
+  it('reconciles unknown siblings without sending more files after a definitive rejection', async () => {
+    const { worker, command, store, journal, events } = fixture(batchExecutor);
+    const put = vi
+      .spyOn(store, 'uploadMedia')
+      .mockImplementation(async (key, _files, _name, _digest, _type, signal) => {
+        if (put.mock.calls.length === 4) throw new Error('STORAGE_WRITE_REJECTED');
+        store.objects.set(key, store.input);
+        await new Promise<void>((resolve) =>
+          signal.addEventListener('abort', () => resolve(), { once: true }),
+        );
+        throw signal.reason;
+      });
+    const verify = vi.spyOn(store, 'verifyMedia');
+    await worker.handle(command, () => {});
+    expect(events.at(-1)).toMatchObject({ state: 'reconciling', errorCode: 'UPLOAD_UNKNOWN' });
+    expect(
+      Object.values(journal.media.get(command.attemptId)!.uploads)
+        .map((u) => u.state)
+        .sort(),
+    ).toEqual(['intent', 'intent', 'intent', 'rejected']);
+    await worker.recover();
+    expect(verify).toHaveBeenCalledTimes(3);
+    expect(put).toHaveBeenCalledTimes(4);
+    expect(events.at(-1)).toMatchObject({ state: 'failed', errorCode: 'EXECUTION_FAILED' });
+  });
+
+  it.each(['etag', 'sizeBytes', 'sha256'] as const)(
+    'rejects a mismatched HEAD %s without GET or manifest',
+    async (field) => {
+      const { worker, command, store, events } = fixture();
+      const head = store.headMedia.bind(store);
+      vi.spyOn(store, 'headMedia').mockImplementation(async (key) => ({
+        ...(await head(key))!,
+        [field]: field === 'sizeBytes' ? 1 : 'different',
+      }));
+      const verify = vi.spyOn(store, 'verifyMedia');
+      await worker.handle(command, () => {});
+      expect(events.at(-1)).toMatchObject({ state: 'reconciling', errorCode: 'OUTPUT_MISMATCH' });
+      expect(verify).not.toHaveBeenCalled();
+      expect(store.puts).toHaveLength(1);
+    },
+  );
+
+  it('requires a full content check after an overwrite conflict even when metadata matches', async () => {
+    const { worker, command, store, events } = fixture(async (_command, ctx) => {
+      await ctx.write('existing.wav', wav());
+      return {
+        files: [{ name: 'existing.wav', role: 'audio', contentType: 'audio/wav' }],
+        data: {},
+      };
+    });
+    const key = mediaObjectPrefix(command.jobId, command.attemptId) + 'existing.wav';
+    const damaged = wav();
+    damaged.writeUInt8(1, damaged.length - 1);
+    store.objects.set(key, damaged);
+    vi.spyOn(store, 'headMedia').mockResolvedValue({
+      sizeBytes: damaged.length,
+      sha256: hash(store.input),
+      etag: '"etag"',
+    });
+    const verify = vi.spyOn(store, 'verifyMedia');
+    const log = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    await worker.handle(command, () => {});
+    expect(verify).toHaveBeenCalledExactlyOnceWith(
+      key,
+      '"etag"',
+      store.input.length,
+      hash(store.input),
+      expect.any(AbortSignal),
+    );
+    expect(store.puts).toEqual([key]);
+    const line = log.mock.calls.find(([value]) => String(value).includes('MEDIA_UPLOAD_TIMING'))!;
+    expect(JSON.parse(String(line[0]))).toMatchObject({
+      putMs: expect.any(Number),
+      headMs: expect.any(Number),
+      verifyGetMs: expect.any(Number),
+    });
+    expect(events.at(-1)).toMatchObject({ state: 'reconciling', errorCode: 'OUTPUT_MISMATCH' });
+  });
+
   it('keeps an ambiguous PUT and files, reconciles it without overwriting and publishes manifest last', async () => {
     const { worker, command, store, journal, events, directory, control } = fixture();
     store.unknown = true;
+    const verify = vi.spyOn(store, 'verifyMedia');
     await worker.handle(command, () => {});
     expect(events.at(-1)).toMatchObject({ state: 'reconciling', errorCode: 'UPLOAD_UNKNOWN' });
     expect(existsSync(join(directory, `media-${command.attemptId}`, 'audio.wav'))).toBe(true);
     expect(store.puts).toHaveLength(1);
     await worker.control(control('recover'), () => {});
     await worker.recover();
+    expect(verify.mock.calls.map(([key]) => key)).toEqual([store.puts[0]]);
     expect(store.puts.map((key) => key.split('/').at(-1))).toEqual(['audio.wav', 'manifest.json']);
     expect(journal.media.get(command.attemptId)!.phase).toBe('succeeded');
   });
@@ -384,100 +605,115 @@ describe('durable media execution', () => {
     expect(journal.media.get(retry.attemptId)!.phase).toBe('reconciling');
     expect(store.puts).toHaveLength(0);
   });
-  it('skips incompatible pre-upgrade ordinary derivative step checkpoints on retry while preserving same-plan tamper detection', async () => {
-    let phase: 'pre-upgrade' | 'post-upgrade-fail' | 'post-upgrade-pass' = 'pre-upgrade';
-    const previewFile = {
-      name: 'preview.mp4',
-      role: 'preview' as const,
-      contentType: 'video/mp4',
-    };
-    const executor: MediaExecutor = async (_command, context) => {
-      const legacyArgs = [
-        '-v',
-        'error',
-        '-i',
-        '@file:input-0',
-        '-c:a',
-        'pcm_s16le',
-        '-f',
-        'wav',
-        '@file:preview.mp4',
-      ];
-      const upgradedArgs = [
-        '-v',
-        'error',
-        '-i',
-        '@file:input-0',
-        '-ac',
-        '1',
-        '-c:a',
-        'pcm_s16le',
-        '-f',
-        'wav',
-        '@file:preview.mp4',
-      ];
-      await context.run({
-        id: 'derivatives-preview',
-        tool: 'ffmpeg',
-        outputs: [previewFile],
-        args: phase === 'pre-upgrade' ? legacyArgs : upgradedArgs,
-      });
-      if (phase !== 'post-upgrade-pass') throw new Error('WORKER_INTERRUPTED');
-      return { files: [previewFile], data: {} };
-    };
-    const { worker, command: base, journal, directory, store, events } = fixture(executor);
-    const attempt1: MediaCommand = {
-      ...base,
-      operation: 'video.derivatives',
-      parameters: { profile: 'ordinary' },
-    };
-    const download = vi.spyOn(store, 'downloadMedia');
-    await worker.handle(attempt1, () => {});
-    expect(events.at(-1)).toMatchObject({ state: 'failed', errorCode: 'WORKER_INTERRUPTED' });
-    // Simulate a pre-upgrade journal row that predates planRevision and wrote old preview args.
-    const legacyRow = journal.media.get(attempt1.attemptId)!;
-    delete legacyRow.planRevision;
-    journal.media.save(legacyRow);
+  it.each([undefined, 'derivatives-ordinary-remux-v1'])(
+    'skips incompatible ordinary checkpoints (%s) while preserving same-plan tamper detection',
+    async (revision) => {
+      let phase: 'pre-upgrade' | 'post-upgrade-fail' | 'post-upgrade-pass' = 'pre-upgrade';
+      const previewFile = {
+        name: 'preview.mp4',
+        role: 'preview' as const,
+        contentType: 'video/mp4',
+      };
+      const executor: MediaExecutor = async (_command, context) => {
+        const legacyArgs = [
+          '-v',
+          'error',
+          '-i',
+          '@file:input-0',
+          '-c:a',
+          'pcm_s16le',
+          '-f',
+          'wav',
+          '@file:preview.mp4',
+        ];
+        const upgradedArgs = [
+          '-v',
+          'error',
+          '-i',
+          '@file:input-0',
+          '-ac',
+          '1',
+          '-c:a',
+          'pcm_s16le',
+          '-f',
+          'wav',
+          '@file:preview.mp4',
+        ];
+        await context.run({
+          id: 'derivatives-preview',
+          tool: 'ffmpeg',
+          outputs: [previewFile],
+          args: phase === 'pre-upgrade' ? legacyArgs : upgradedArgs,
+        });
+        if (phase !== 'post-upgrade-pass') throw new Error('WORKER_INTERRUPTED');
+        return { files: [previewFile], data: {} };
+      };
+      const { worker, command: base, journal, directory, store, events } = fixture(executor);
+      const attempt1: MediaCommand = {
+        ...base,
+        operation: 'video.derivatives',
+        parameters: { profile: 'ordinary' },
+      };
+      const download = vi.spyOn(store, 'downloadMedia');
+      await worker.handle(attempt1, () => {});
+      expect(events.at(-1)).toMatchObject({ state: 'failed', errorCode: 'WORKER_INTERRUPTED' });
+      // Cover both unversioned steps and the remux plan predating combined probing.
+      const legacyRow = journal.media.get(attempt1.attemptId)!;
+      if (revision) legacyRow.planRevision = revision;
+      else delete legacyRow.planRevision;
+      journal.media.save(legacyRow);
 
-    phase = 'post-upgrade-pass';
-    const attempt2: MediaCommand = {
-      ...attempt1,
-      attempt: 2,
-      attemptId: randomUUID(),
-      messageId: randomUUID(),
-    };
-    await worker.handle(attempt2, () => {});
-    expect(events.at(-1)?.state).toBe('succeeded');
-    expect(download).toHaveBeenCalledOnce();
-    const rerun = journal.media.get(attempt2.attemptId)!;
-    expect(rerun.planRevision).toBe('derivatives-ordinary-remux-v1');
-    expect(rerun.steps['derivatives-preview']?.reusedFromAttemptId).toBeUndefined();
+      phase = 'post-upgrade-pass';
+      const attempt2: MediaCommand = {
+        ...attempt1,
+        attempt: 2,
+        attemptId: randomUUID(),
+        messageId: randomUUID(),
+      };
+      // Model a restart while the older Worker was copying checkpoints into attempt 2.
+      const partial = journal.media.accept(attempt2);
+      if (revision) partial.planRevision = revision;
+      else delete partial.planRevision;
+      partial.steps = structuredClone(legacyRow.steps);
+      const destination = new MediaFiles(directory, attempt2.attemptId);
+      await destination.write(
+        previewFile.name,
+        readFileSync(join(directory, `media-${attempt1.attemptId}`, previewFile.name)),
+      );
+      journal.media.save(partial);
+      await worker.handle(attempt2, () => {});
+      expect(events.at(-1)?.state).toBe('succeeded');
+      expect(download).toHaveBeenCalledOnce();
+      const rerun = journal.media.get(attempt2.attemptId)!;
+      expect(rerun.planRevision).toBe('probe-v2');
+      expect(rerun.steps['derivatives-preview']?.reusedFromAttemptId).toBeUndefined();
 
-    // Same-plan retries still detect tampered checkpoint files as OUTPUT_MISMATCH.
-    phase = 'post-upgrade-fail';
-    const job2Attempt1: MediaCommand = {
-      ...attempt1,
-      jobId: randomUUID(),
-      attempt: 1,
-      attemptId: randomUUID(),
-      messageId: randomUUID(),
-    };
-    await worker.handle(job2Attempt1, () => {});
-    expect(events.at(-1)).toMatchObject({ state: 'failed', errorCode: 'WORKER_INTERRUPTED' });
-    writeFileSync(join(directory, `media-${job2Attempt1.attemptId}`, 'preview.mp4'), 'tampered');
-    const putsBeforeTamper = store.puts.length;
-    phase = 'post-upgrade-pass';
-    const job2Attempt2: MediaCommand = {
-      ...job2Attempt1,
-      attempt: 2,
-      attemptId: randomUUID(),
-      messageId: randomUUID(),
-    };
-    await worker.handle(job2Attempt2, () => {});
-    expect(events.at(-1)).toMatchObject({ state: 'reconciling', errorCode: 'OUTPUT_MISMATCH' });
-    expect(journal.media.get(job2Attempt2.attemptId)!.phase).toBe('reconciling');
-    expect(store.puts).toHaveLength(putsBeforeTamper);
-  });
+      // Same-plan retries still detect tampered checkpoint files as OUTPUT_MISMATCH.
+      phase = 'post-upgrade-fail';
+      const job2Attempt1: MediaCommand = {
+        ...attempt1,
+        jobId: randomUUID(),
+        attempt: 1,
+        attemptId: randomUUID(),
+        messageId: randomUUID(),
+      };
+      await worker.handle(job2Attempt1, () => {});
+      expect(events.at(-1)).toMatchObject({ state: 'failed', errorCode: 'WORKER_INTERRUPTED' });
+      writeFileSync(join(directory, `media-${job2Attempt1.attemptId}`, 'preview.mp4'), 'tampered');
+      const putsBeforeTamper = store.puts.length;
+      phase = 'post-upgrade-pass';
+      const job2Attempt2: MediaCommand = {
+        ...job2Attempt1,
+        attempt: 2,
+        attemptId: randomUUID(),
+        messageId: randomUUID(),
+      };
+      await worker.handle(job2Attempt2, () => {});
+      expect(events.at(-1)).toMatchObject({ state: 'reconciling', errorCode: 'OUTPUT_MISMATCH' });
+      expect(journal.media.get(job2Attempt2.attemptId)!.phase).toBe('reconciling');
+      expect(store.puts).toHaveLength(putsBeforeTamper);
+    },
+  );
   it('holds an orphan process slot across cancel/redelivery until an explicit no-PID resolution', async () => {
     const { worker, command, journal, slots, events, control, store } = fixture();
     const attempt = journal.media.accept(command);

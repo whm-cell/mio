@@ -685,6 +685,9 @@ async function registerFiles(
     job.owner_id,
     videoIds,
     derivativesEnabled,
+    job.operation === 'composition.render' && manifest.files.some((file) => file.role === 'poster')
+      ? ['ordinary']
+      : undefined,
   );
   return { intentCreated, images };
 }

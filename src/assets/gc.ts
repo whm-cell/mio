@@ -602,7 +602,7 @@ async function packFiles(
       SELECT jsonb_build_array(jsonb_build_object('assetId',input.id,'key',input.raw_key)) AS needle
       FROM linked l JOIN mio_assets input ON input.id=l.id AND input.owner_id=$1
     ), relevant AS MATERIALIZED (
-      SELECT j.id,j.attempt_id,j.command_id,j.inputs,
+      SELECT j.id,j.attempt_id,j.command_id,j.inputs,j.operation,
         CASE WHEN j.operation='video.derivatives' THEN j.inputs->0->>'assetId' END AS source_id
       FROM mio_media_jobs j WHERE j.owner_id=$1 AND j.state='succeeded'
         AND (j.id=(SELECT job_id FROM mio_media_files WHERE asset_id=$2)
@@ -617,11 +617,14 @@ async function packFiles(
           ORDER BY i.created_at,i.id LIMIT 1
       ) receipt ON true
     ) SELECT f.asset_id AS id,f.object_key AS raw_key,COALESCE(a.state='ready',false) AS ready,
-      j.id AS job_id,j.attempt_id,j.source_id,j.manifest_key,a.id IS NOT NULL AS registered,
+      j.id AS job_id,j.attempt_id,COALESCE(src.asset_id::text,j.source_id) AS source_id,
+      j.manifest_key,a.id IS NOT NULL AS registered,
       ARRAY(SELECT input.id FROM jsonb_array_elements(j.inputs) source JOIN mio_assets input
         ON input.owner_id=$1 AND input.id::text=source->>'assetId' AND input.raw_key=source->>'key'
         WHERE f.asset_id IS NULL AND input.state='ready') AS ready_inputs
       FROM manifests j LEFT JOIN mio_media_files f ON f.job_id=j.id
+      LEFT JOIN mio_media_files src ON j.operation='composition.render' AND f.role='poster'
+        AND src.job_id=j.id AND src.role='primary'
       LEFT JOIN mio_assets a ON a.owner_id=$1 AND a.id=f.asset_id AND a.raw_key=f.object_key
       ORDER BY j.id,f.ordinal,f.asset_id`,
       [ownerId, id],

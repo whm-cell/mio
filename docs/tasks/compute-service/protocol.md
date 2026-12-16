@@ -103,6 +103,10 @@ quorum 的可靠死信转发不能沿用默认 at-most-once：源队列需显式
 
 独立消息的 `version` 为整数 `1`。`media.request` 以 UUID `messageId`、`jobId`、`attemptId`、`attempt` 和 `profile` 绑定快照。`media.control` 以独立 `messageId`、`jobId`、`attemptId` 和 `action` 表达 `cancel` 或 `recover`。`media.result` 带原 `commandId`、任务/尝试身份及状态 `running`、`succeeded`、`failed`、`reconciling` 或 `cancelled`。`running` 只附合法阶段和 0–1 进度；`succeeded` 只附 2 MiB 内的 SHA-256 manifest 描述；`failed`、`reconciling` 只附对应错误枚举。manifest 最多 4096 个对象，`name`、`key`、摘要、长度与 `mio/media/<jobId>/<attemptId>/` 归属都须核对。详细业务边界见[通用媒体处理设计](media-compute.md)。
 
+通用媒体 Worker 启动时读取 `MIO_COMPUTE_FFMPEG_THREADS`，未设置时取 4，值必须为正整数。输入和编码的 `-threads`、`-filter_threads` 与 `-filter_complex_threads` 均使用该值。此配置不参与在线调限，也不限制进程总线程数或 CPU 占用。
+
+B 上传通用媒体产物和 manifest 时携带 `Content-MD5`、`x-cos-meta-sha256` 与禁止覆盖头。首次 PUT 收到 HTTP 200 和有效 ETag 后，用一次 HEAD 核对长度、SHA-256 元数据与该 ETag，三项一致即确认，无需回读。ETag 只关联本次上传的对象。缺少有效回执或核对不符时不得确认。对象已存在或恢复对账时，仍须按 HEAD 的 ETag 条件 GET 全量核验长度与 SHA-256，不能盲目重传。
+
 `media.encode`、`media.probe`、`media.control` 绑定既有命令交换机，`media.result` 绑定既有结果交换机，目标队列分别为 `mio.compute.media.encode`、`mio.compute.media.probe`、`mio.compute.media.control`、`mio.compute.media.results`。每条队列有专属 `.dlq`，死信沿既有方向的 DLX 可靠转发。`media.probe`、`scenes.detect` 和 `audio.waveform` 使用 probe 槽，其余使用 encode 槽。B 的单路转码和音频检测从同一进程内的 `total`、`encode`、`probe` 计数准入，占用保持至收尾，默认与最低部署硬上限为 `2/1/1`。各分类与总上限分别约束。
 
 Worker 控制使用 `worker.limits.command.<instanceId>` 绑定到对应实例的独立命令队列。`worker.telemetry` 结果路由同时承载 `worker.telemetry` 和 `worker.limits.result` 两种消息。两类回报均有 `instanceId`、`bootId`、`bootSequence`、`sequence` 和采样时间；遥测可携带实际执行身份、类别、占槽、待槽、HOLD 和事件。调限命令包含正整数 `revision`、操作者、请求时间和三维上限，回报绑定 `commandId` 及所处理的 `revision`。`applied` 的 `reason` 为 null，`rejected` 的 `reason` 使用枚举。Worker 协议消息以原始 UTF-8 字节计最多 64 KiB。发布与接收仍需 AMQP 身份校验，实例归属由实际接收方与部署身份核对。详见 [RabbitMQ 契约](../../integrations/rabbitmq.md#拓扑与权限)。
@@ -131,4 +135,4 @@ B 每轮在 5 秒内建立消费和发布两条 AMQP 连接、通道及预取设
 
 B 独占持久目录的初始总预算为 10 GiB，所在文件系统至少保留 2 GiB 空闲；计算入场前检查本目录已有占用和剩余空间，运行中持续检查。触及阈值停止新工作，按实际情况终止或等待在途执行，保留 journal 和仍需对账的文件；不能为了腾空间删除已登记 COS 资产或丢失 unknown 证据。这是本机初始护栏，须按实际负载验证，和 RabbitMQ 存储预算分开。
 
-单次 attempt 从取得输入到生成并提交结果按 60 分钟总预算停止新工作；FFmpeg 的输入/编码 `-threads`、`-filter_threads` 与 `-filter_complex_threads` 参数固定为 2，并非进程总线程数或 CPU 硬上限。单次上传对账另有最多 60 分钟预算，SDK 的 60 秒连接或空闲超时不是整个 1 GiB 流传输的总期限。75 分钟 broker ACK 超时为恢复余量。若结果无法确认，保留 journal/outbox 并容许重投，不能把本地超时当作消息或 COS 副作用已取消。正常、超时、断线、重启、重复和异常来源须分别经真实入口验证。
+单路视频转码的每次 attempt 从取得输入到生成并提交结果按 60 分钟总预算停止新工作。该链路 FFmpeg 的输入/编码 `-threads`、`-filter_threads` 与 `-filter_complex_threads` 参数固定为 2，并非进程总线程数或 CPU 硬上限。单次上传对账另有最多 60 分钟预算，SDK 的 60 秒连接或空闲超时不是整个 1 GiB 流传输的总期限。75 分钟 broker ACK 超时为恢复余量。若结果无法确认，保留 journal/outbox 并容许重投，不能把本地超时当作消息或 COS 副作用已取消。正常、超时、断线、重启、重复和异常来源须分别经真实入口验证。

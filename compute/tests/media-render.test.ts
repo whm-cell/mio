@@ -370,6 +370,31 @@ describe('M4 real media through the process, journal, and file adapters', () => 
       );
       const context = fixture.context();
       const output = await renderComposition(fixture.command, context);
+      expect(output.files).toEqual([
+        { name: 'composition.mp4', role: 'primary', contentType: 'video/mp4' },
+        { name: 'poster.jpg', role: 'poster', contentType: 'image/jpeg' },
+      ]);
+      expect(fixture.steps.slice(-3).map((step) => step.id)).toEqual([
+        'probe-render-output',
+        'derivatives-poster',
+        'verify-poster',
+      ]);
+      expect(fixture.steps.at(-2)?.args).toContain('@file:composition.mp4');
+      const poster = await probeFile('poster.jpg', 'measure-poster', context);
+      expect(poster.videoCodec).toBe('mjpeg');
+      expect(Math.max(poster.width!, poster.height!)).toBe(720);
+      const slice = fixture.steps.find((step) => step.id === 'composition-slice-0')!.args.join(' ');
+      if (ratio === 'auto' || ratio === undefined) {
+        expect(slice).toContain(
+          'scale=720:1280,setsar=1,tpad=stop_mode=clone:stop=-1,fps=30:start_time=0:round=up',
+        );
+        expect(slice).not.toMatch(/lavfi|color=|format=rgba|overlay/);
+        expect(slice).toContain('-c:v libx264 -preset fast -pix_fmt yuv420p -bf 0');
+        expect(videoPacketTimes(fixture.files.path('composition.mp4'))).toHaveLength(3);
+      } else {
+        expect(slice).toContain('overlay=');
+        expect(slice).toContain('format=rgba');
+      }
       expect(await probeFile(output.files[0]!.name, 'measure-canvas', context)).toMatchObject({
         width,
         height,
@@ -384,6 +409,7 @@ describe('M4 real media through the process, journal, and file adapters', () => 
   ] as const)('measures real H.264 and AAC stream ends in %s', async (file, end, total) => {
     const timed = renderFixture(root, journal, 'media.probe', { sourceRanges: true }, [file]);
     const { data } = await executeBasic(timed.command, timed.context());
+    expect(timed.steps.map((step) => step.id)).toEqual(['probe-input-0']);
     expect(data.probe).toMatchObject({
       videoCodec: 'h264',
       audioCodec: 'aac',
@@ -423,7 +449,8 @@ describe('M4 real media through the process, journal, and file adapters', () => 
       const level = tone(audioSamples(output, 0.1, 0.2), 440);
       if (muted) expect(level).toBe(0);
       else expect(level).toBeGreaterThan(100);
-      expect(setup.steps.filter(({ id }) => id === 'probe-audio-timing')).toHaveLength(1);
+      expect(setup.steps.filter(({ id }) => id === 'probe-input-0')).toHaveLength(1);
+      expect(setup.steps.filter(({ id }) => /-timing|-packet-end/.test(id))).toEqual([]);
     },
     30000,
   );
@@ -451,7 +478,8 @@ describe('M4 real media through the process, journal, and file adapters', () => 
     );
     const rendered = await renderComposition(setup.command, setup.context());
     const output = setup.files.path(rendered.files[0]!.name);
-    expect(setup.steps.filter(({ id }) => id === 'probe-audio-timing')).toHaveLength(1);
+    expect(setup.steps.filter(({ id }) => id === 'probe-input-0')).toHaveLength(1);
+    expect(setup.steps.filter(({ id }) => /-timing|-packet-end/.test(id))).toEqual([]);
     expect(setup.steps.find(({ id }) => id === 'composition-slice-1')?.durationSeconds).toBe(
       1 / 30,
     );
@@ -501,6 +529,15 @@ describe('M4 real media through the process, journal, and file adapters', () => 
     await expect(renderMix(mix.command, mix.context())).rejects.toMatchObject({
       code: 'INPUT_INVALID',
     });
+  });
+
+  it('falls back to the selected packet stream when a Matroska stream omits its duration', async () => {
+    const source = join(root, 'no-stream-duration.mkv');
+    ffmpeg('-i', red, '-an', '-c:v', 'copy', source);
+    const task = renderFixture(root, journal, 'media.probe', { sourceRanges: true }, [source]);
+    const { data } = await executeBasic(task.command, task.context());
+    expect(task.steps.map((step) => step.id)).toEqual(['probe-input-0', 'probe-video-packet-end']);
+    expect(data.probe?.sourceRanges?.video?.end).toBeCloseTo(2, 2);
   });
 
   it('reports and enforces the independently timed original video and audio windows', async () => {

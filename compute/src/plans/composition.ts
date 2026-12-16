@@ -4,6 +4,7 @@ import {
   sourceEndDuration,
 } from '@mio/compute-contracts';
 import type { MediaCommand, MediaProbe, TimelineItem, TimelineTrack } from '@mio/compute-contracts';
+import { extractPoster } from './derivatives.ts';
 import { mediaError, primaryStreamRange, probeInput } from './probe.ts';
 import type { MediaStreamRange } from './probe.ts';
 import {
@@ -127,14 +128,15 @@ function layerFilter(
   canvas: Canvas,
   first: number,
   input: number,
+  single: boolean,
   args: string[],
 ) {
   const { item } = picture;
   const speed = item.speed ?? 1;
-  let filter = `[${input}:V:0]`;
+  let filter: string;
   let gap = 0;
   if (item.kind === 'image') {
-    filter += 'trim=end_frame=1,setpts=PTS-STARTPTS';
+    filter = 'trim=end_frame=1,setpts=PTS-STARTPTS';
   } else {
     const offset = Math.max(
       0,
@@ -144,14 +146,25 @@ function layerFilter(
     // spanning the in-point can be much older than the nominal frame interval.
     args.push('-ss', offset.toFixed(6), '-noaccurate_seek');
     gap = Math.max(0, (picture.sourceStart - offset) / speed);
-    filter += `setpts=PTS/${speed}`;
+    filter = `setpts=PTS/${speed}`;
   }
   args.push('-i', `@file:input-${item.inputIndex!}`);
   const rect = rectangle(picture, canvas);
   const angle = ((item.transform?.rotation ?? 0) * Math.PI) / 180;
-  filter += `,scale=${rect.width}:${rect.height},setsar=1,format=rgba,tpad=stop_mode=clone:stop=-1,fps=${canvas.fps}:start_time=0:round=up`;
+  const direct =
+    single &&
+    item.kind === 'video' &&
+    (item.transform?.rotation ?? 0) === 0 &&
+    gap === 0 &&
+    rect.width === canvas.width &&
+    rect.height === canvas.height &&
+    rect.x === 0 &&
+    rect.y === 0;
+  filter = `[${direct ? 0 : input}:V:0]${filter},scale=${rect.width}:${rect.height},setsar=1`;
+  if (!direct) filter += ',format=rgba';
+  filter += `,tpad=stop_mode=clone:stop=-1,fps=${canvas.fps}:start_time=0:round=up`;
   if (angle) filter += `,rotate=${angle}:ow=rotw(${angle}):oh=roth(${angle}):c=black@0`;
-  return { filter, rect, gap };
+  return { filter, rect, gap, direct };
 }
 
 async function renderSlice(
@@ -163,26 +176,27 @@ async function renderSlice(
   canvas: Canvas,
 ): Promise<VideoSlice> {
   const { width, height, fps } = canvas;
-  const args = [
-    '-v',
-    'error',
-    '-xerror',
-    '-f',
-    'lavfi',
-    '-i',
-    `color=c=black:s=${width}x${height}:r=${fps}`,
-  ];
-  const filters = ['[0:v]setsar=1[base]'];
+  const args = ['-v', 'error', '-xerror'];
+  const inputs: string[] = [];
+  const prepared = layers.map((picture, i) =>
+    layerFilter(picture, canvas, first, i + 1, layers.length === 1, inputs),
+  );
+  const filters: string[] = [];
   let previous = '[base]';
-  for (const [i, picture] of layers.entries()) {
-    const input = i + 1;
-    const { filter, rect, gap } = layerFilter(picture, canvas, first, input, args);
-    const visibleAt = gap > 0 ? `:enable='gte(t,${gap.toFixed(6)})'` : '';
-    filters.push(
-      `${filter}[layer${input}]`,
-      `${previous}[layer${input}]overlay=x=${rect.x}+(${rect.width}-overlay_w)/2:y=${rect.y}+(${rect.height}-overlay_h)/2:shortest=1${visibleAt}[out${input}]`,
-    );
-    previous = `[out${input}]`;
+  if (prepared[0]?.direct) {
+    filters.push(`${prepared[0].filter}[base]`);
+  } else {
+    args.push('-f', 'lavfi', '-i', `color=c=black:s=${width}x${height}:r=${fps}`);
+    filters.push('[0:v]setsar=1[base]');
+    for (const [i, { filter, rect, gap }] of prepared.entries()) {
+      const input = i + 1;
+      const visibleAt = gap > 0 ? `:enable='gte(t,${gap.toFixed(6)})'` : '';
+      filters.push(
+        `${filter}[layer${input}]`,
+        `${previous}[layer${input}]overlay=x=${rect.x}+(${rect.width}-overlay_w)/2:y=${rect.y}+(${rect.height}-overlay_h)/2:shortest=1${visibleAt}[out${input}]`,
+      );
+      previous = `[out${input}]`;
+    }
   }
   const file = videoOutput(`composition-slice-${index}.mp4`);
   await context.run({
@@ -192,6 +206,7 @@ async function renderSlice(
     outputs: [file],
     args: [
       ...args,
+      ...inputs,
       '-filter_complex',
       filters.join(';'),
       '-map',
@@ -362,5 +377,6 @@ export async function renderComposition(
     { ...canvas, duration, audio: true, tolerance: 1 / canvas.fps + 0.03 },
     context,
   );
-  return { files: [output], data: {} };
+  const poster = await extractPoster(context, output.name, canvas);
+  return { files: [output, poster], data: {} };
 }

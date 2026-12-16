@@ -67,6 +67,7 @@ async function start(): Promise<void> {
   const instances = parseWorkerInstanceIds(process.env.MIO_COMPUTE_WORKER_INSTANCE_IDS);
   const monitored = instances.length > 0 && instances.includes(parseWorkerInstanceId(instance));
   if (instances.length && !monitored) throw new Error('WORKER_INSTANCE_NOT_PROVISIONED');
+  const ffmpegThreads = deploymentMaximum('MIO_COMPUTE_FFMPEG_THREADS', 4);
   const slots = new ResourceSlots({
     total: deploymentMaximum('MIO_COMPUTE_HARD_MAX_TOTAL', WORKER_DEFAULT_LIMITS.total),
     encode: deploymentMaximum('MIO_COMPUTE_HARD_MAX_ENCODE', WORKER_DEFAULT_LIMITS.encode),
@@ -124,7 +125,7 @@ async function start(): Promise<void> {
       )
     : undefined;
   const media = runMediaRuntime(
-    { url, userId: username, expectedUserId: expectedUser, directory },
+    { url, userId: username, expectedUserId: expectedUser, directory, ffmpegThreads },
     store,
     journal,
     executeMedia,

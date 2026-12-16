@@ -95,6 +95,7 @@ export class MediaProcessAdapter {
   readonly #attempt: MediaAttempt;
   readonly #signal: AbortSignal;
   readonly #progress: (stage: string, fraction: number) => void;
+  readonly #ffmpegThreads: number | undefined;
   #running = false;
   constructor(
     files: MediaFiles,
@@ -102,12 +103,14 @@ export class MediaProcessAdapter {
     attempt: MediaAttempt,
     signal: AbortSignal,
     progress: (stage: string, fraction: number) => void,
+    ffmpegThreads?: number,
   ) {
     this.#files = files;
     this.#journal = journal;
     this.#attempt = attempt;
     this.#signal = signal;
     this.#progress = progress;
+    this.#ffmpegThreads = ffmpegThreads;
   }
   async run(step: MediaStep, discoverOutputs?: DiscoverMediaOutputs): Promise<MediaProcessResult> {
     if (this.#running) throw new Error('MEDIA_STEP_CONCURRENT');
@@ -190,6 +193,7 @@ export class MediaProcessAdapter {
       },
       {
         cwd: this.#files.directory,
+        threads: this.#ffmpegThreads,
         capture: Boolean(step.capture),
         ...(step.waveform ? { waveform: step.waveform } : {}),
         ...(step.packetEnd ? { packetEnd: step.packetEnd } : {}),
@@ -232,6 +236,7 @@ export interface ManagedProcessResult {
   packetEndSeconds?: number;
 }
 interface ManagedProcessOptions {
+  threads?: number | undefined;
   cwd?: string;
   capture?: boolean;
   waveform?: NonNullable<MediaStep['waveform']>;
@@ -252,17 +257,19 @@ export async function managedProcess(
 ): Promise<ManagedProcessResult> {
   signal.throwIfAborted();
   if (binary !== 'ffmpeg' && binary !== 'ffprobe') throw new Error('CAPABILITY_UNAVAILABLE');
+  const { threads = 4 } = options;
+  const threadCount = String(threads);
   const normalized: string[] = [];
   for (let index = 0; index < args.length; index++) {
     const arg = args[index]!;
     if (
       ['-threads', '-filter_threads', '-filter_complex_threads'].includes(arg) &&
-      args[index + 1] !== '2'
+      args[index + 1] !== threadCount
     )
       throw new Error('MEDIA_THREADS_INVALID');
     if (arg === '-y' || arg === '-n') continue;
     if (arg === '-i') {
-      normalized.push('-threads', '2');
+      normalized.push('-threads', threadCount);
       if (args[index - 2] !== '-f' || args[index - 1] !== 'lavfi') {
         // Only the fixed lists written by joinVideoSlices opt into concat.
         const renderConcat =
@@ -283,13 +290,13 @@ export async function managedProcess(
           '-hide_banner',
           '-n',
           '-threads',
-          '2',
+          threadCount,
           '-filter_threads',
-          '2',
+          threadCount,
           '-filter_complex_threads',
-          '2',
+          threadCount,
         ]
-      : ['-threads', '2'];
+      : ['-threads', threadCount];
   if (binary === 'ffmpeg' && options.progress)
     prefix.push('-progress', 'pipe:3', '-stats_period', '1');
   const informational = normalized.some((arg) =>
@@ -307,7 +314,7 @@ export async function managedProcess(
   );
   if (binary === 'ffprobe' && !informational) prefix.push(...inputRestriction);
   if (binary === 'ffmpeg' && normalized.length && !informational)
-    normalized.splice(normalized.length - 1, 0, '-threads', '2');
+    normalized.splice(normalized.length - 1, 0, '-threads', threadCount);
   const waveform = options.waveform ? waveformCapture(options.waveform) : undefined;
   const packets = options.packetEnd
     ? videoPacketEndCapture(options.packetEnd.frameSeconds)

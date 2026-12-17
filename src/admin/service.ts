@@ -56,6 +56,7 @@ import type { ProviderService } from '../providers/service.ts';
 import {
   AdminError,
   SMS_BYPASS_CODE_PATTERN,
+  adminErrorFromProvider,
   isAuthSmsMode,
   isValidRawModelId,
 } from './contracts.ts';
@@ -451,15 +452,7 @@ function validateTemplatePayload(input: {
       'template',
     );
   } catch (error) {
-    if (error instanceof ProviderError) {
-      const { status, code, publicMessage } = error;
-      throw new AdminError(
-        status,
-        code,
-        code,
-        publicMessage === undefined ? undefined : { publicMessage },
-      );
-    }
+    if (error instanceof ProviderError) throw adminErrorFromProvider(error);
     throw error;
   }
   const snapshot = serializeRouteInputSnapshot(validated);
@@ -1393,15 +1386,7 @@ export function createAdminService(
           expectedVersions,
         );
       } catch (error) {
-        if (error instanceof ProviderError) {
-          const { status, code, publicMessage } = error;
-          throw new AdminError(
-            status,
-            code,
-            code,
-            publicMessage === undefined ? undefined : { publicMessage },
-          );
-        }
+        if (error instanceof ProviderError) throw adminErrorFromProvider(error);
         throw error;
       }
     },
@@ -1427,7 +1412,7 @@ export function createAdminService(
           input.operation,
         )
         .catch((error: unknown) => {
-          if (error instanceof ProviderError) throw new AdminError(error.status, error.code);
+          if (error instanceof ProviderError) throw adminErrorFromProvider(error);
           throw error;
         });
       if (deleted.length === 0) {
@@ -1472,9 +1457,7 @@ export function createAdminService(
           unchanged: result.unchanged > 0,
         };
       } catch (error) {
-        if (error instanceof ProviderError) {
-          throw new AdminError(error.status, error.code);
-        }
+        if (error instanceof ProviderError) throw adminErrorFromProvider(error);
         throw error;
       }
     },

@@ -13,6 +13,16 @@ import type { DynamicSceneConsumerStatus, DynamicSceneDomain } from '../provider
 
 export class AdminError extends HttpError {}
 
+export function adminErrorFromProvider(error: HttpError): AdminError {
+  const { status, code, publicMessage } = error;
+  return new AdminError(
+    status,
+    code,
+    code,
+    publicMessage === undefined ? undefined : { publicMessage },
+  );
+}
+
 export interface AdminSettingsQuery {
   query<Row extends object>(sql: string, values?: unknown[]): Promise<{ rows: Row[] }>;
 }

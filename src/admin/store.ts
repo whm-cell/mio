@@ -34,7 +34,12 @@ import { checkProviderSchema } from '../providers/schema.ts';
 import type { DynamicSceneDefinition } from '../providers/scene-routing.ts';
 import { deleteProviderRoutes, readPlatformDefaultUsages } from '../providers/store.ts';
 import type { AdminConfig } from './config.ts';
-import { AdminError, SMS_BYPASS_CODE_PATTERN, isAuthSmsMode } from './contracts.ts';
+import {
+  AdminError,
+  SMS_BYPASS_CODE_PATTERN,
+  adminErrorFromProvider,
+  isAuthSmsMode,
+} from './contracts.ts';
 import type {
   AdminAccountView,
   AdminAuditLogRecord,
@@ -480,7 +485,7 @@ export class AdminStore {
         }
       }
       if (error instanceof AdminError) throw error;
-      if (error instanceof ProviderError) throw new AdminError(error.status, error.code);
+      if (error instanceof ProviderError) throw adminErrorFromProvider(error);
       const pgErr = error as { code?: string; constraint?: string } | null;
       if (
         pgErr?.code === '23001' &&

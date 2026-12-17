@@ -39,12 +39,19 @@ export function submissionTask(
   return typeof id === 'string' && TASK_ID.test(id) ? id : undefined;
 }
 
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 function failed(upstreamStatus?: unknown, upstreamErrorCode?: unknown): VideoQueryResult {
+  const code = nonEmptyString(upstreamErrorCode);
   return {
     state: 'failed',
     code: 'VIDEO_UPSTREAM_FAILED',
     ...(typeof upstreamStatus === 'string' ? { upstreamStatus } : {}),
-    ...(typeof upstreamErrorCode === 'string' ? { upstreamErrorCode } : {}),
+    ...(code !== undefined ? { upstreamErrorCode: code } : {}),
   };
 }
 
@@ -136,7 +143,7 @@ function happyhorse(data: Record<string, unknown>, expectedId: string): VideoQue
   if (['PENDING', 'RUNNING', 'QUEUED', 'PROCESSING'].includes(status))
     return { state: 'processing' };
   if (['FAILED', 'CANCELED', 'CANCELLED'].includes(status))
-    return failed(status.toLowerCase(), task.code ?? data.code);
+    return failed(status.toLowerCase(), nonEmptyString(task.code) ?? nonEmptyString(data.code));
   if (status !== 'SUCCEEDED') return statusUnknown;
   return returned([task.video_url]);
 }
@@ -155,7 +162,7 @@ function veo(
     const { status, code } = object(data.error);
     return failed(
       undefined,
-      typeof status === 'string' ? status : Number.isInteger(code) ? String(code) : undefined,
+      nonEmptyString(status) ?? (Number.isInteger(code) ? String(code) : undefined),
     );
   }
   const response = object(data.response);

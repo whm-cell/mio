@@ -979,6 +979,11 @@ describe('bounded OneLink video protocol', () => {
     },
     {
       driver: 'volcengine-ark-videos',
+      response: { id: 'original', status: 'failed', error: { code: ' \t ' } },
+      diagnostics: { upstreamStatus: 'failed' },
+    },
+    {
+      driver: 'volcengine-ark-videos',
       response: { id: 'original', status: 'failed', error: { code: 'Error.' + key } },
       diagnostics: { upstreamStatus: 'failed' },
     },
@@ -1002,9 +1007,22 @@ describe('bounded OneLink video protocol', () => {
       diagnostics: { upstreamStatus: 'cancelled', upstreamErrorCode: 'OuterError' },
     },
     {
+      driver: 'happyhorse-videos',
+      response: {
+        output: { task_id: 'original', task_status: 'FAILED', code: '' },
+        code: ' OuterError ',
+      },
+      diagnostics: { upstreamStatus: 'failed', upstreamErrorCode: 'OuterError' },
+    },
+    {
       driver: 'veo-videos',
       response: { done: true, error: { status: 'NOT_FOUND', code: 5, message: key } },
       diagnostics: { upstreamErrorCode: 'NOT_FOUND' },
+    },
+    {
+      driver: 'veo-videos',
+      response: { done: true, error: { status: '', code: 5 } },
+      diagnostics: { upstreamErrorCode: '5' },
     },
     {
       driver: 'veo-videos',
@@ -1016,7 +1034,7 @@ describe('bounded OneLink video protocol', () => {
     async ({ driver, response, diagnostics }) => {
       const protocol = createVideoProtocol(route(driver), 'fixture-model', transport({}, response));
       const taskId = driver === 'veo-videos' ? 'operations/original' : 'original';
-      expect(await protocol.query(taskId, key, signal)).toEqual({
+      expect(await protocol.query(taskId, key, signal)).toStrictEqual({
         state: 'failed',
         code: 'VIDEO_UPSTREAM_FAILED',
         ...diagnostics,

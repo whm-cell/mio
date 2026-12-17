@@ -9,7 +9,7 @@ import type {
 import { mergeRouteFormats } from '../providers/input-formats.ts';
 import { canonicalRouteComparable } from '../providers/onelink/router.ts';
 import type { ProviderService } from '../providers/service.ts';
-import { AdminError } from './contracts.ts';
+import { AdminError, adminErrorFromProvider } from './contracts.ts';
 import type { AdminPrincipal } from './contracts.ts';
 
 export interface FormatPatchItem {
@@ -170,15 +170,7 @@ export async function publishFormatPatch(
       items.map((item) => item.expectedDeclarationVersion),
     );
   } catch (error) {
-    if (error instanceof ProviderError) {
-      const { status, code, publicMessage } = error;
-      throw new AdminError(
-        status,
-        code,
-        code,
-        publicMessage === undefined ? undefined : { publicMessage },
-      );
-    }
+    if (error instanceof ProviderError) throw adminErrorFromProvider(error);
     throw error;
   }
 }

@@ -728,6 +728,36 @@ it('reports route publication input errors without reflecting submitted values a
   });
 });
 
+it('returns the static video rule when a stored route revision is no longer valid for rollback', async () => {
+  const revisionId = randomUUID();
+  const route = {
+    ...legacyVideoRouteEntries(['doubao-seedance-2-0'])[0]!,
+    rawModelId: 'rollback-' + randomUUID(),
+    submitPath: 'https://private.invalid/retired-video-path',
+  };
+  await pool.query(
+    `INSERT INTO mio_provider_model_route_revisions
+       (id,raw_model_id,operation,declaration_version,action,actor_type,actor_name,after_route)
+     VALUES($1,$2,'video.generate',1,'cli-import','cli','fixture',$3)`,
+    [revisionId, route.rawModelId, route],
+  );
+  const rejected = await requestApi(
+    '/api/v1/admin/routes/rollback',
+    'POST',
+    { revisionId },
+    adminCookie,
+  );
+  expect(rejected.status).toBe(400);
+  const body = await rejected.json();
+  expect(body).toMatchObject({
+    error: {
+      code: 'ROUTE_INVALID',
+      message: 'Video submitPath must match a fixed path for the selected driver.',
+    },
+  });
+  expect(JSON.stringify(body)).not.toContain('private.invalid');
+});
+
 it('enforces platform catalog whitelist on C-end users, previews OneLink candidates without auto-import, and supports full model & route CRUD', async () => {
   // 0. Before importing any models into platform catalog, C-end user sees 0 models!
   const userInitial = (await (

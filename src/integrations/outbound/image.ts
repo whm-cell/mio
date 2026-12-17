@@ -1,4 +1,4 @@
-import { isValidImageRoutePath } from '../../generations/image/contracts.ts';
+import { geminiImageLimits, isValidImageRoutePath } from '../../generations/image/contracts.ts';
 import type { ImageDriver, ImageProviderKind } from '../../generations/image/contracts.ts';
 import type { CustomProviderEndpoint } from '../../providers/contracts.ts';
 import { setCustomProviderAuth } from './auth.ts';
@@ -7,7 +7,7 @@ export const ASYNC_TASK_ID = /^[A-Za-z0-9._:-]{1,256}$/;
 
 export interface ImageRequestTarget {
   readonly providerKind: ImageProviderKind;
-  submitUrl(path: string | null | undefined): string | null;
+  submitUrl(path: string | null | undefined, modelId?: string): string | null;
   queryUrl(template: string | null | undefined, taskId: string): string | null;
   headers(apiKey: string, contentType?: 'application/json'): HeadersInit;
 }
@@ -21,8 +21,13 @@ export function createImageRequestTarget(
   const baseUrl = endpoint?.baseUrl ?? fixedOrigin;
   return {
     providerKind,
-    submitUrl(path) {
-      return isValidImageRoutePath(path, driver, false, providerKind) ? baseUrl + path : null;
+    submitUrl(path, modelId) {
+      if (!isValidImageRoutePath(path, driver, false, providerKind)) return null;
+      if (driver === 'gemini-images') {
+        if (!modelId || !geminiImageLimits(modelId)) return null;
+        return baseUrl + path.replace('{model}', encodeURIComponent(modelId));
+      }
+      return baseUrl + path;
     },
     queryUrl(template, taskId) {
       if (

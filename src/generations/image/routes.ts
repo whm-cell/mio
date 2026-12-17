@@ -1,4 +1,5 @@
 import { IMAGE_INPUT_TYPES, isFormatList } from '../../assets/media-formats.ts';
+import { GEMINI_IMAGE_SUBMIT_PATH, geminiImageLimits } from './gemini.ts';
 
 export const IMAGE_OPERATIONS = ['generate', 'edit', 'outpaint'] as const;
 export const IMAGE_MAX_PROMPT_CHARACTERS = 32_000;
@@ -94,6 +95,7 @@ export const IMAGE_DRIVERS = [
   'volcengine-ark-images',
   'vidu-images',
   'kling-images',
+  'gemini-images',
 ] as const;
 export type ImageDriver = (typeof IMAGE_DRIVERS)[number];
 export type ImageProviderKind = 'onelink' | 'custom';
@@ -107,6 +109,7 @@ export const IMAGE_DRIVER_PATH_PREFIX = {
   'volcengine-ark-images': '/volc/',
   'vidu-images': '/vidu/',
   'kling-images': '/kling/',
+  'gemini-images': '/v1beta/models/',
 } as const satisfies Record<ImageDriver, string>;
 
 const customKlingExpandPath = '/images/editing/expand';
@@ -275,6 +278,8 @@ export function isValidImageRoutePath(
   template = false,
   providerKind: ImageProviderKind = 'onelink',
 ): path is string {
+  if (driver === 'gemini-images')
+    return providerKind === 'onelink' && !template && path === GEMINI_IMAGE_SUBMIT_PATH;
   if (typeof path !== 'string' || path.length < 2 || path.length > 256) return false;
   if (!routePathPattern.test(path) || path.includes('..') || path.includes('//')) return false;
   if (
@@ -556,9 +561,16 @@ export function isKlingExpandRoute(
 export function validateImageRouteConfig(
   value: unknown,
   providerKind: ImageProviderKind = 'onelink',
+  modelId?: string,
 ): value is ImageRouteConfig {
   if (!isRecord(value) || !hasOnlyFields(value, routeFields)) return false;
   if (!isImageDriver(value.driver) || !isSafeRouteIdentifier(value.vendor)) return false;
+  if (
+    providerKind === 'onelink' &&
+    modelId !== undefined &&
+    (value.driver === 'gemini-images') !== Boolean(geminiImageLimits(modelId))
+  )
+    return false;
   if (!isValidImageRoutePath(value.submitPath, value.driver, false, providerKind)) return false;
   if (
     value.editPath !== undefined &&
@@ -602,6 +614,39 @@ export function validateImageRouteConfig(
     paramSpec,
     requestDefaults,
   } = value;
+  if (driver === 'gemini-images') {
+    // A reusable template has no model yet. Validate the specific ceiling again on binding.
+    const limit = geminiImageLimits(modelId ?? 'gemini-3.1-flash-image-preview');
+    return Boolean(
+      limit &&
+      editPath == null &&
+      queryPathTemplate == null &&
+      !requiresAsync &&
+      paramSpec.async === null &&
+      paramSpec.supportedOperations.includes('generate') &&
+      !paramSpec.allowOutpaintGeometry &&
+      !paramSpec.allowMaskPng &&
+      !paramSpec.allowWatermarkOverride &&
+      value.effectiveWatermark == null &&
+      !paramSpec.allowCustomDimensions &&
+      !paramSpec.allowOutputCompression &&
+      !paramSpec.allowUserField &&
+      !paramSpec.allowedQualities.length &&
+      !paramSpec.allowedBackgrounds.length &&
+      !paramSpec.allowedModerations.length &&
+      !paramSpec.allowedOutputFormats.length &&
+      value.outputSpec.fixedOutputFormat === null &&
+      Object.entries(requestDefaults).every(
+        ([field, item]) => field === 'defaultSize' || item == null,
+      ) &&
+      (requestDefaults.defaultSize == null ||
+        limit.allowedSizes.includes(requestDefaults.defaultSize)) &&
+      paramSpec.maxN === 1 &&
+      paramSpec.maxReferenceImages <= limit.maxReferenceImages &&
+      (paramSpec.allowedSizes ?? []).every((size) => limit.allowedSizes.includes(size)) &&
+      paramSpec.allowedAspectRatios.every((ratio) => limit.allowedAspectRatios.includes(ratio)),
+    );
+  }
   const expandPaths = KLING_EXPAND_PATHS[providerKind];
   if (
     driver === 'kling-images' &&
@@ -713,6 +758,12 @@ export function validateImageInputByRoute(input: ImageInput, route: ImageRouteCo
     return false;
   const refs = input.images ?? (input.image ? [input.image] : []);
   if (refs.length > spec.maxReferenceImages) return false;
+  if (
+    route.driver === 'gemini-images' &&
+    (!validateImageRouteConfig(route, 'onelink', input.model) ||
+      refs.some((ref) => !spec.allowedInputImageTypes?.includes(ref.contentType)))
+  )
+    return false;
   if (
     operation === 'generate' &&
     (input.image !== undefined ||

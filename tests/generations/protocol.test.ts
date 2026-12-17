@@ -1697,12 +1697,13 @@ describe('Routed vendor image protocols', () => {
     },
   );
 
-  it('validates all four vendor drivers and fails closed on sync submit for async-only routes', async () => {
+  it('lists the image drivers and fails closed on sync submit for async-only routes', async () => {
     expect(IMAGE_DRIVERS).toEqual([
       'openai-images',
       'volcengine-ark-images',
       'vidu-images',
       'kling-images',
+      'gemini-images',
     ]);
     for (const route of [GPT_ROUTE, SEEDREAM_ROUTE, VIDU_ROUTE, KLING_MINIMAL_ROUTE]) {
       expect(validateImageRouteConfig(route)).toBe(true);

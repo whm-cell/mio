@@ -1,6 +1,7 @@
 import type { ImageInput } from './routes.ts';
 
 export * from './routes.ts';
+export { GEMINI_IMAGE_MODELS, GEMINI_IMAGE_SUBMIT_PATH, geminiImageLimits } from './gemini.ts';
 
 export const SMART_UPSCALE_SIZES = ['2K', '3K', '4K'] as const;
 export type SmartUpscaleSize = (typeof SMART_UPSCALE_SIZES)[number];

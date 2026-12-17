@@ -12,6 +12,7 @@ import type {
 import type { CustomProviderEndpoint } from '../../providers/contracts.ts';
 import { ASYNC_TASK_ID, createImageRequestTarget } from '../outbound/image.ts';
 import { withPublicHttps } from '../outbound/http.ts';
+import { submitGeminiImage } from './gemini/index.ts';
 import { createRoutedKlingImageProtocol } from './kling/index.ts';
 import { ONELINK_ORIGIN } from './models.ts';
 import { submitOpenAiImage } from './openai/index.ts';
@@ -39,6 +40,7 @@ function defaultRouteAsyncFactory(driver: ImageDriver) {
     case 'kling-images':
       return createRoutedKlingImageProtocol;
     case 'openai-images':
+    case 'gemini-images':
     case 'volcengine-ark-images':
       return undefined;
     default: {
@@ -188,6 +190,16 @@ export function createRoutedImageProtocol(
       const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
       if (bounded.aborted) return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
       switch (route.driver) {
+        case 'gemini-images':
+          return submitGeminiImage(
+            route,
+            input,
+            apiKey,
+            bounded,
+            transport,
+            target,
+            read ?? readImage,
+          );
         case 'openai-images':
           return submitOpenAiImage(
             route,

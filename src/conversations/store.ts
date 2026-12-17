@@ -628,17 +628,21 @@ export class ConversationStore {
     if (!rows[0]) throw new ConversationError(HTTP_STATUS.NOT_FOUND, 'CONVERSATION_NOT_FOUND');
     return rows[0];
   }
-  /** Frozen user-authorized clone samples remain references even when absent from tool arguments. */
   async storageAudioSampleIds(owner: string, id: string): Promise<string[]> {
+    return (await this.storageAudioSamples(owner, [id])).get(id) ?? [];
+  }
+  /** Frozen user-authorized clone samples remain references even when absent from tool arguments. */
+  async storageAudioSamples(owner: string, conversationIds: readonly string[]) {
     this.assertActive();
-    const { rows } = await this.pool.query<{ asset_id: string }>(
-      `SELECT DISTINCT r.audio_context#>>'{sample,assetId}' AS asset_id
+    const { rows } = await this.pool.query<{ conversation_id: string; asset_ids: string[] }>(
+      `SELECT r.conversation_id,array_agg(DISTINCT r.audio_context#>>'{sample,assetId}') AS asset_ids
        FROM mio_conversation_requests r JOIN mio_conversations c ON c.id=r.conversation_id
-       WHERE c.owner_id=$1 AND c.id=$2 AND c.archived_at IS NULL
-         AND r.audio_context#>>'{sample,assetId}' IS NOT NULL`,
-      [owner, id],
+       WHERE c.owner_id=$1 AND c.id=ANY($2::uuid[]) AND c.archived_at IS NULL
+         AND r.audio_context#>>'{sample,assetId}' IS NOT NULL
+       GROUP BY r.conversation_id`,
+      [owner, conversationIds],
     );
-    return rows.map((row) => row.asset_id);
+    return new Map(rows.map((row) => [row.conversation_id, row.asset_ids]));
   }
   async snapshot(actor: Principal, id: string): Promise<ConversationSnapshot> {
     this.assertActive();

@@ -82,15 +82,8 @@ export function createConversationService(
       throw error;
     }
   };
-  const readAssetIds = async (owner: string, id: string, nativeId: string) => {
-    if (!engine.retainedAssetIds) throw new Error('CONVERSATION_STORAGE_UNAVAILABLE');
-    const [nativeIds, sampleIds] = await Promise.all([
-      engine.retainedAssetIds(nativeId),
-      store.storageAudioSampleIds(owner, id),
-    ]);
-    if (nativeIds === null) return null;
-    return [...new Set([...nativeIds, ...sampleIds])];
-  };
+  const withSamples = (nativeIds: string[] | null, sampleIds: string[]) =>
+    nativeIds === null ? null : [...new Set([...nativeIds, ...sampleIds])];
   const syncAssetHolds = async (actor: Principal, id: string, nativeId: string) => {
     if (!syncStorageHolders || !engine.retainedAssetIds) return;
     await syncStorageHolders(actor.userId, id, async () => {
@@ -99,7 +92,11 @@ export function createConversationService(
       // A native append can still land after a read while the request is running.
       if (protectStorageHolders && row.active_request)
         throw new Error('CONVERSATION_STORAGE_UNAVAILABLE');
-      const assetIds = await readAssetIds(actor.userId, id, nativeId);
+      const [nativeIds, sampleIds] = await Promise.all([
+        engine.retainedAssetIds!(nativeId),
+        store.storageAudioSampleIds(actor.userId, id),
+      ]);
+      const assetIds = withSamples(nativeIds, sampleIds);
       if (assetIds === null) throw new Error('CONVERSATION_STORAGE_UNAVAILABLE');
       return assetIds;
     });
@@ -499,6 +496,11 @@ export function createConversationService(
       return ownerWork.run(owner, async () => {
         if (!engine.retainedAssetIds) throw new Error('CONVERSATION_STORAGE_UNAVAILABLE');
         const rows = await store.storageConversations(owner);
+        if (!rows.length) return [];
+        const samples = await store.storageAudioSamples(
+          owner,
+          rows.map((row) => row.id),
+        );
         const holders: StorageHolderSnapshot[] = [];
         for (const row of rows) {
           // GC holds the media owner lock and also checks committed prospective holds.
@@ -507,7 +509,10 @@ export function createConversationService(
             holders.push({ type: 'conversation', id: row.id, assetIds: null });
             continue;
           }
-          const assetIds = await readAssetIds(owner, row.id, row.dsh_session_id);
+          const assetIds = withSamples(
+            await engine.retainedAssetIds(row.dsh_session_id),
+            samples.get(row.id) ?? [],
+          );
           if (assetIds === null && row.state !== 'creating')
             throw new Error('CONVERSATION_STORAGE_UNAVAILABLE');
           holders.push({

@@ -44,7 +44,10 @@ export interface GroupRow {
   deleted_at: Date | null;
   sync_expired?: boolean;
 }
-export type CountedGroupRow = GroupRow & { material_count: number };
+export type CountedGroupRow = GroupRow & {
+  material_count: number;
+  cover_materials: GroupView['coverMaterials'];
+};
 export interface MaterialRow {
   id: string;
   owner_id: string;
@@ -102,6 +105,7 @@ export interface GroupView {
   state: GroupState;
   revision: number;
   materialCount: number;
+  coverMaterials: readonly { materialId: string; assetType: MaterialAssetType }[];
   lastSyncedAt: string | null;
   lastSyncStatus: GroupRow['last_sync_status'];
   lastSyncErrorCode: string | null;
@@ -196,6 +200,7 @@ export function groupView(row: CountedGroupRow): GroupView {
     state: row.state,
     revision: row.revision,
     materialCount: row.material_count,
+    coverMaterials: row.cover_materials,
     lastSyncedAt: row.last_synced_at?.toISOString() ?? null,
     lastSyncStatus: expired ? 'failed' : row.last_sync_status,
     lastSyncErrorCode: expired ? MATERIAL_SYNC_LEASE_EXPIRED : row.last_sync_error_code,

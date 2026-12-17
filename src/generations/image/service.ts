@@ -21,7 +21,7 @@ import { cleanCompletedGeneration } from './materialize.ts';
 import type { GenerationTransports, ImageExecutionProvider } from './runner.ts';
 
 const log = createLogger('app', 'generations');
-const NETWORK_CONCURRENCY = 4;
+const NETWORK_CONCURRENCY = 12;
 
 /** The service owns its pool and drains admissions/executions before releasing it. */
 export async function createGenerationService(

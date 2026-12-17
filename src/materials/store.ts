@@ -32,6 +32,15 @@ const syncExpired = `(last_sync_status IS NOT DISTINCT FROM 'running' AND
   (sync_lease_until IS NULL OR sync_lease_until<=statement_timestamp())) AS sync_expired`;
 const groupMaterialCount = `(SELECT count(*)::int FROM mio_materials m
   WHERE m.owner_id=g.owner_id AND m.group_id=g.id AND m.state<>'deleted') AS material_count`;
+const groupCovers = `CROSS JOIN LATERAL (
+  SELECT COALESCE(jsonb_agg(jsonb_build_object('materialId',recent.id,'assetType',recent.asset_type)
+    ORDER BY recent.created_at DESC,recent.id DESC) FILTER (WHERE recent.state='active'),'[]'::jsonb) AS cover_materials
+  FROM (
+    SELECT m.id,m.asset_type,m.state,m.created_at FROM mio_materials m
+    WHERE g.state='ready' AND m.owner_id=g.owner_id AND m.group_id=g.id AND m.state<>'deleted'
+    ORDER BY m.created_at DESC,m.id DESC LIMIT 2
+  ) recent
+) covers`;
 const materialListFields = `id,owner_id,provider_type,group_id,source_asset_id,upstream_asset_id,
   asset_type,name,state,upstream_status,registration_credential_version,last_synced_at,
   next_query_at,error_code,revision,created_at,updated_at,deleted_at`;
@@ -101,7 +110,8 @@ export class MaterialStore {
   async ownedGroupSummary(owner: string, id: string): Promise<CountedGroupRow> {
     const row = (
       await this.pool.query<CountedGroupRow>(
-        `SELECT g.*, ${syncExpired}, ${groupMaterialCount} FROM mio_material_groups g
+        `SELECT g.*, ${syncExpired}, ${groupMaterialCount}, covers.cover_materials
+         FROM mio_material_groups g ${groupCovers}
          WHERE g.owner_id=$1 AND g.id=$2 AND g.state<>'deleted'`,
         [owner, id],
       )
@@ -134,9 +144,13 @@ export class MaterialStore {
     const pageLimit = parameters.push(limit + 1);
     return (
       await this.pool.query<CountedGroupRow>(
-        `SELECT g.*, ${syncExpired}, to_char(g.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_time, ${groupMaterialCount}
-         FROM mio_material_groups g WHERE g.owner_id=$1 AND g.state<>'deleted'${typeFilter}${cursorFilter}
-         ORDER BY g.created_at DESC,g.id DESC LIMIT $${pageLimit}`,
+        `SELECT g.*, ${syncExpired}, to_char(g.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_time,
+           ${groupMaterialCount}, covers.cover_materials
+         FROM (
+           SELECT g.* FROM mio_material_groups g WHERE g.owner_id=$1 AND g.state<>'deleted'${typeFilter}${cursorFilter}
+           ORDER BY g.created_at DESC,g.id DESC LIMIT $${pageLimit}
+         ) g ${groupCovers}
+         ORDER BY g.created_at DESC,g.id DESC`,
         parameters,
       )
     ).rows;

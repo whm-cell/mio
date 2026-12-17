@@ -290,6 +290,27 @@ it('GET runs in a read-only transaction, takes no row lock, avoids asset/holder 
   }
 });
 
+it('holds the owner row throughout the conversation read and releases it after reconciliation', async () => {
+  const image = await asset(40);
+  const contender = await pool.connect();
+  const lock = 'SELECT owner_id FROM mio_storage_usage WHERE owner_id=$1 FOR UPDATE NOWAIT';
+  try {
+    await storage.reconcileOwner(owner, [
+      {
+        type: 'conversation',
+        read: async (id) => {
+          await expect(contender.query(lock, [id])).rejects.toMatchObject({ code: '55P03' });
+          return [{ type: 'conversation', id: 'current', assetIds: [image] }];
+        },
+      },
+    ]);
+    expect((await contender.query(lock, [owner])).rowCount).toBe(1);
+    expect(await storage.usage(owner)).toMatchObject({ objectCount: 1, usedBytes: 40 });
+  } finally {
+    contender.release();
+  }
+});
+
 it('serializes concurrent holder mutations without double counting or premature release', async () => {
   const id = await asset(400);
   await Promise.all(

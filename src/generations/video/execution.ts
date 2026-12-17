@@ -125,6 +125,13 @@ export type VideoMaterializer = (
   freshResult?: boolean,
 ) => Promise<VideoMaterializedOutput>;
 
+/** Only explicit pre-submit media validation failures carry a user-safe reason. */
+export class VideoInputRejected extends Error {
+  constructor(readonly publicMessage: string) {
+    super('VIDEO_INPUT_INVALID');
+  }
+}
+
 export class VideoProtocolRouteInvalid extends Error {
   constructor() {
     super('VIDEO_ROUTE_INVALID');

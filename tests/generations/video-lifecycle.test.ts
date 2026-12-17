@@ -30,6 +30,7 @@ import type {
 } from '../../src/generations/video/execution.ts';
 import {
   VIDEO_EXECUTOR_QUERY_INTERVAL_MS,
+  VideoInputRejected,
   VideoResultUrlExpired,
 } from '../../src/generations/video/execution.ts';
 import type { VideoCreateRequest } from '../../src/generations/video/contracts.ts';
@@ -1280,6 +1281,24 @@ it.each(['rotated', 'disabled', 'asset-changed', 'unchanged', 'legacy', 'legacy-
     }
   },
 );
+
+it('exposes only an explicit media rejection before opening credentials or submitting', async () => {
+  const f = await fixture('frozen');
+  const message = '万相参考视频和生成视频的总时长不能超过 30 秒';
+  const run = f.runner({
+    references: async () => {
+      throw new VideoInputRejected(message);
+    },
+  });
+  await run(await f.next());
+  expect(await f.store.get(f.actor.userId, f.job.jobId)).toMatchObject({
+    state: 'rejected',
+    error: { code: 'VIDEO_INPUT_INVALID', message },
+  });
+  expect(f.provider.snapshotVideo).not.toHaveBeenCalled();
+  expect(f.provider.openImageSnapshot).not.toHaveBeenCalled();
+  expect(f.protocol.submit).not.toHaveBeenCalled();
+});
 
 it('preserves a frozen command validation reason on the rejected job without posting', async () => {
   const f = await fixture();

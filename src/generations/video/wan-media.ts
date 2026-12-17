@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import type { createMediaService } from '../../compute/media/service.ts';
-import type { VideoJobCommand } from './execution.ts';
+import { VideoInputRejected, type VideoJobCommand } from './execution.ts';
 
 type InputProbes = Pick<
   ReturnType<typeof createMediaService>,
@@ -50,7 +50,7 @@ export async function checkWanMedia(
               (r.mediaType === 'audio' ? !probe.hasAudio : !probe.hasVideo),
           )
         )
-          throw new Error('VIDEO_INPUT_INVALID');
+          throw new VideoInputRejected('万相参考素材需要有效时长和对应的音频或视频轨道');
         measured.set(target.assetId, probe.durationSeconds);
       } else if (state === null && !requested.has(target.assetId)) {
         requested.add(target.assetId);
@@ -77,6 +77,8 @@ export async function checkWanMedia(
     else audio += seconds;
   }
   const duration = command.request.parameters.durationSeconds ?? 5;
-  if (video > 15 || audio > 15 || (duration !== -1 && video + duration > 30))
-    throw new Error('VIDEO_INPUT_INVALID');
+  if (video > 15 || audio > 15)
+    throw new VideoInputRejected('万相参考视频和参考音频的总时长各不能超过 15 秒');
+  if (duration !== -1 && video + duration > 30)
+    throw new VideoInputRejected('万相参考视频和生成视频的总时长不能超过 30 秒');
 }

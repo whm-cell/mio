@@ -29,6 +29,7 @@ import {
   isVideoUpstreamTaskId,
   VIDEO_INVALID_OUTPUT_ERRORS,
   VIDEO_MATERIALIZATION_MAX_ATTEMPTS,
+  VideoInputRejected,
   VideoProtocolRouteInvalid,
   VideoResultUrlExpired,
 } from './execution.ts';
@@ -388,15 +389,21 @@ export function createVideoRunner(
       key = providers.openImageSnapshot(row.owner_id, row.snapshot);
     } catch (error) {
       if (stop.aborted) await store.release(row);
+      else if (error instanceof VideoInputRejected)
+        await store.terminal(
+          row,
+          'rejected',
+          'VIDEO_INPUT_INVALID',
+          undefined,
+          error.publicMessage,
+        );
       else
         await store.terminal(
           row,
           'rejected',
           isProviderDispatchPolicyError(error)
             ? error.code
-            : error instanceof Error && error.message === 'VIDEO_INPUT_INVALID'
-              ? 'VIDEO_INPUT_INVALID'
-              : 'VIDEO_INPUT_OR_CREDENTIAL_UNAVAILABLE',
+            : 'VIDEO_INPUT_OR_CREDENTIAL_UNAVAILABLE',
         );
       return;
     }

@@ -311,7 +311,10 @@ it('checks verified per-kind and combined Wan durations, counting repeated slots
   const check = () => checkWanMedia(media, 'owner', 'job', command, signal);
   await expect(check()).resolves.toBeUndefined();
   command.request.parameters.durationSeconds = 16;
-  await expect(check()).rejects.toThrow('VIDEO_INPUT_INVALID');
+  await expect(check()).rejects.toMatchObject({
+    message: 'VIDEO_INPUT_INVALID',
+    publicMessage: '万相参考视频和生成视频的总时长不能超过 30 秒',
+  });
   command.request.parameters.durationSeconds = -1;
   await expect(check()).resolves.toBeUndefined();
   for (const mediaType of ['video', 'audio'] as const) {

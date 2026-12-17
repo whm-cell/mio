@@ -23,6 +23,7 @@ import {
   diagnoseImageScalarParameters,
   canonicalImageRouteConfig,
   canonicalImageValue,
+  geminiImageLimits,
   isImageDriver,
   isKlingExpandRoute,
   isSmartUpscaleSize,
@@ -207,6 +208,7 @@ function referenceOperation(supportsEdit: boolean | null, allowGenerateReference
 
 function adaptOneLinkScene(
   sceneKey: string,
+  modelId: string,
   route: ImageRouteConfig,
   intent: ImageRequestParameters,
 ):
@@ -279,6 +281,8 @@ function adaptOneLinkScene(
   const options = { ...intent };
   if (upscale) {
     const size = intent.size!;
+    if (driver === 'gemini-images' && !geminiImageLimits(modelId)?.allowedSizes.includes(size))
+      return undefined;
     const ratio = intent.aspect_ratio;
     if (!spec.allowedSizes?.includes(size)) {
       // Freeze just this tier even when the declaration already has 32 sizes.
@@ -384,7 +388,7 @@ function references(parameters: ImageRequestParameters, workbench = false, singl
 }
 
 function capability(
-  snapshot: Pick<ImageAdmissionSnapshot, 'route' | 'profile' | 'capabilityMetadata'>,
+  snapshot: Pick<ImageAdmissionSnapshot, 'modelId' | 'route' | 'profile' | 'capabilityMetadata'>,
   parameters: Pick<ImageRequestParameters, 'async' | 'maskAssetId'>,
   requestedOperation: ImageOperation | undefined,
   imageCount: number,
@@ -394,7 +398,7 @@ function capability(
   const route = snapshot.route;
   if (
     !isImageDriver(snapshot.profile) ||
-    !validateImageRouteConfig(route, providerKind) ||
+    !validateImageRouteConfig(route, providerKind, snapshot.modelId) ||
     route.driver !== snapshot.profile
   )
     throw new ProviderError(HTTP_STATUS.CONFLICT, 'ADAPTER_PENDING');
@@ -755,7 +759,12 @@ export function createGenerationAdmission(
             : parameters;
         let operation = requestedOperation;
         if (target.kind === 'scene' && snapshot.providerKind === 'onelink') {
-          const adapted = adaptOneLinkScene(target.sceneKey, original.route, parameters);
+          const adapted = adaptOneLinkScene(
+            target.sceneKey,
+            original.modelId,
+            original.route,
+            parameters,
+          );
           if (!adapted) return [];
           const { route } = adapted;
           candidate = {

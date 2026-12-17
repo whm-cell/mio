@@ -340,10 +340,16 @@ function liveVideoRouteError(route: VideoRouteConfig, model?: string): string | 
     )
       return '万相仅支持规定的画幅、480P/720P/1080P、最多 10 张图及各 5 段音视频，不支持主体分组或错峰。';
     if (
+      parameters.referenceAudioRequiresVisual &&
+      parameters.maxAudios > 0 &&
+      (parameters.maxInputs < 2 || (!parameters.maxImages && !parameters.maxVideos))
+    )
+      return '万相参考音频要求搭配视觉素材时，须允许至少 1 张图片或 1 段视频，且总输入上限至少为 2。';
+    if (
       (supportedModes.includes('full') &&
         !parameters.maxImages &&
         !parameters.maxVideos &&
-        !parameters.maxAudios) ||
+        (parameters.referenceAudioRequiresVisual || !parameters.maxAudios)) ||
       (supportedModes.includes('first_frame') && !parameters.maxImages) ||
       (supportedModes.includes('start_end') &&
         (parameters.maxImages < 2 || parameters.maxInputs < 2)) ||

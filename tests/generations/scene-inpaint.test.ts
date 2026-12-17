@@ -2,6 +2,7 @@ import { createLogger } from '@mio/foundation/logging';
 import { randomUUID } from 'node:crypto';
 import sharp from 'sharp';
 import { expect, it, vi } from 'vitest';
+import { mediaProtocols, mediaTemplateSeeds } from '../../src/admin/media-protocols.ts';
 import { createGenerationAdmission } from '../../src/generations/image/admission.ts';
 import { IMAGE_MAX_MESSAGE_BYTES } from '../../src/generations/image/contracts.ts';
 import type {
@@ -9,6 +10,7 @@ import type {
   ImageBusinessHistory,
 } from '../../src/generations/image/execution.ts';
 import type { ModelRouteInput } from '../../src/providers/contracts.ts';
+import { validateModelRouteEntry } from '../../src/providers/onelink/router.ts';
 import {
   bindImageSceneFixture,
   findFixtureRoute,
@@ -749,6 +751,87 @@ it.each([
     await f.close();
   }
 });
+
+const upscale = { kind: 'scene', sceneKey: 'image.smart_upscale' } as const;
+
+function geminiRoute(rawModelId: string) {
+  const rule = mediaProtocols.find((item) => item.modelIds.includes(rawModelId))!;
+  const seed = mediaTemplateSeeds.find((item) => item.template_key === rule.templateKey)!;
+  return validateModelRouteEntry({ ...seed.route_template, rawModelId });
+}
+
+const flash = geminiRoute('gemini-2.5-flash-image');
+const pro = geminiRoute('gemini-3-pro-image-preview');
+const preview = geminiRoute('gemini-3.1-flash-image-preview');
+
+it.each([
+  { first: gpt, second: flash, size: '3K', expected: [gpt] },
+  { first: gpt, second: pro, size: '3K', expected: [gpt] },
+  { first: pro, second: gpt, size: '3K', expected: [gpt] },
+  { first: gpt, second: preview, size: '3K', expected: [gpt] },
+  { first: pro, second: preview, size: '2K', expected: [pro, preview] },
+])(
+  'freezes only compatible $size candidates for $first.rawModelId then $second.rawModelId',
+  async ({ first, second, size, expected }) => {
+    const f = await generationFixture();
+    try {
+      await configureScene(f, [first, second], upscale.sceneKey);
+      const { assetId } = await f.addImageSource();
+      const admit = createGenerationAdmission(f.store, f.objects.head, () => f.provider);
+      const { jobId } = await admit(
+        f.actor,
+        randomUUID(),
+        upscale,
+        { prompt: 'upscale', imageAssetId: assetId, size },
+        undefined,
+        'workbench',
+      );
+      expect((await storedJob(f, jobId)).command).toMatchObject({
+        input: { model: expected[0]!.rawModelId, size },
+        sceneRouting: {
+          candidateIndex: 0,
+          candidates: expected.map(({ rawModelId }) => ({ modelId: rawModelId, input: { size } })),
+        },
+      });
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+it.each([
+  { model: flash, sizes: ['2K', '3K', '4K'] },
+  { model: pro, sizes: ['3K'] },
+  { model: preview, sizes: ['3K'] },
+])(
+  'rejects unsupported upscale tiers for $model.rawModelId before asset lookup',
+  async ({ model, sizes }) => {
+    const f = await generationFixture();
+    try {
+      await configureScene(f, [model], upscale.sceneKey);
+      const { assetId } = await f.addImageSource();
+      const lookup = vi.spyOn(f.store, 'imageInputs');
+      const admit = createGenerationAdmission(f.store, f.objects.head, () => f.provider);
+      for (const size of sizes) {
+        await expect(
+          admit(
+            f.actor,
+            randomUUID(),
+            upscale,
+            { prompt: 'upscale', imageAssetId: assetId, size },
+            undefined,
+            'workbench',
+          ),
+        ).rejects.toMatchObject({ status: 409, code: 'IMAGE_OPERATION_UNSUPPORTED' });
+      }
+      expect(lookup).not.toHaveBeenCalled();
+      expect(f.objects.head).not.toHaveBeenCalled();
+      expect((await f.pool.query('SELECT id FROM mio_image_jobs')).rows).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  },
+);
 
 it('enables native async per upscale candidate and skips a declaration without its default transport', async () => {
   const f = await generationFixture(undefined, { discover: false });

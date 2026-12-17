@@ -1,11 +1,14 @@
 import { expect, it } from 'vitest';
 import { legacyVideoRouteEntries } from '../../scripts/service/legacy-video-routes.ts';
+import { mediaTemplateSeeds } from '../../src/admin/media-protocols.ts';
+import { legacyVideoInputs } from '../../src/assets/media-formats.ts';
 import {
   resolveVideoRoute,
   validateModelRouteEntry,
   validateRouteImportPayload,
 } from '../../src/providers/onelink/router.ts';
 import {
+  parseLiveVideoRoute,
   validateLiveVideoRoute,
   diagnoseVideoParameters,
   videoCapabilityModes,
@@ -194,6 +197,52 @@ it('requires exact registered media lists for every live video input budget', ()
     expect(resolveVideoRoute(storedRoute(declared))).toBeUndefined();
   }
 });
+
+it.each([
+  { maxImages: 0, maxInputs: 2, referenceAudioRequiresVisual: true, valid: false },
+  { maxImages: 1, maxInputs: 1, referenceAudioRequiresVisual: true, valid: false },
+  { maxImages: 1, maxInputs: 2, referenceAudioRequiresVisual: true, valid: true },
+  { maxImages: 0, maxInputs: 1, referenceAudioRequiresVisual: false, valid: true },
+])(
+  'checks Wan full mode with $maxImages images, one audio, $maxInputs inputs and requiresVisual=$referenceAudioRequiresVisual',
+  ({ maxImages, maxInputs, referenceAudioRequiresVisual, valid }) => {
+    const seed = mediaTemplateSeeds.find(
+      (item) => item.template_key === 'video-wanxiang-3',
+    )!.route_template;
+    const wan = validateVideoRouteConfig({ ...seed, editPath: null })!;
+    const limits = { maxImages, maxVideos: 0, maxAudios: 1, maxInputs };
+    const parameters = {
+      ...wan.paramSpec.parameters!,
+      ...limits,
+      referenceAudioRequiresVisual,
+      allowedInputMedia: legacyVideoInputs(limits),
+    };
+    const declaration = {
+      ...wan,
+      rawModelId: 'wan3.0-video',
+      operation: 'video.generate',
+      classification: 'video',
+      editPath: null,
+      paramSpec: { supportedModes: ['full'], parameters },
+      sourceKind: 'protocol-reference',
+      source: seed.source,
+      sourceVersion: seed.sourceVersion,
+      enabled: true,
+    } as const;
+    const parsed = parseLiveVideoRoute(declaration, declaration.rawModelId);
+    if (valid) {
+      expect(parsed).toMatchObject({ paramSpec: declaration.paramSpec });
+      expect(validateModelRouteEntry(declaration).paramSpec).toEqual(declaration.paramSpec);
+      expect(resolveVideoRoute(storedRoute(declaration))?.route.paramSpec).toEqual(
+        declaration.paramSpec,
+      );
+    } else {
+      expect(parsed).toContain('万相参考音频');
+      expect(() => validateModelRouteEntry(declaration)).toThrow('ROUTE_INVALID');
+      expect(resolveVideoRoute(storedRoute(declaration))).toBeUndefined();
+    }
+  },
+);
 
 it('retains pre-migration frozen video commands but rejects their reuse as live routes', () => {
   const seed = legacyVideoRouteEntries(['doubao-seedance-2-0'])[0]!;

@@ -7,6 +7,7 @@ import { decodeVideoCreateRequest } from '../../src/generations/video/contracts.
 import { createVideoProtocol } from '../../src/integrations/onelink/video/index.ts';
 import { validateModelRouteEntry } from '../../src/providers/onelink/router.ts';
 import {
+  diagnoseVideoParameters,
   validateVideoRouteConfig,
   videoRouteRuntimeAvailable,
 } from '../../src/providers/onelink/video-route.ts';
@@ -157,6 +158,26 @@ it.each([
   });
   expect(transport.mock.calls.map(([, opts]) => opts!.method)).toEqual(['GET', 'GET']);
 });
+it('provides actionable diagnostics before reserving media for either video protocol', () => {
+  const wan = setup('wan3.0-video', {}, {}).route;
+  expect(diagnoseVideoParameters({ mode: 'full', prompt: 'test' }, wan)).toContain('参考素材');
+  expect(
+    diagnoseVideoParameters(
+      {
+        mode: 'video_ref',
+        prompt: 'test',
+        durationSeconds: 30,
+        references: [{ assetId: video, mediaType: 'video' }],
+      },
+      wan,
+    ),
+  ).toContain('30 秒');
+  const digital = setup(avatar, {}, {}).route;
+  expect(
+    diagnoseVideoParameters(decode(avatar, { ...portrait, generateAudio: true }), digital),
+  ).toContain('上传的音频');
+});
+
 it('rejects invalid durations, mixed frames and unregistered model pairs', async () => {
   const model = 'wan3.0-video';
   const { protocol, transport, entry } = setup(model, submitted, { output });

@@ -7,7 +7,7 @@ import {
 } from '../../src/providers/onelink/router.ts';
 import {
   validateLiveVideoRoute,
-  validateVideoParameters,
+  diagnoseVideoParameters,
   videoCapabilityModes,
   videoBusinessCapabilities,
   videoBusinessParameters,
@@ -341,7 +341,7 @@ it.each(['video-kling-v3-omni', 'happyhorse-1.0-video-edit'])(
 it('keeps incomplete V1 declarations visible but rejects their execution parameters', () => {
   const complete = route('doubao-seedance-1.5-pro');
   const legacy = { ...complete, paramSpec: { supportedModes: complete.paramSpec.supportedModes } };
-  expect(validateVideoParameters(input(), legacy)).toBe(false);
+  expect(diagnoseVideoParameters(input(), legacy)).toBe('当前模型不支持所选视频生成模式');
   expect(videoRouteRuntimeAvailable(legacy)).toBe(false);
   expect(videoCapabilityModes(legacy, false)).toEqual(
     legacy.paramSpec.supportedModes.map((mode) => ({ mode, supported: false })),
@@ -386,54 +386,82 @@ it('rejects unknown or malformed route constraints and arbitrary upstream paths'
 
 it('retains Kling 2.5 Turbo restrictions on tail frames and native sound', () => {
   const turbo = route('kling-v2-5-turbo');
-  expect(validateVideoParameters(input({ durationSeconds: 5, resolution: '720p' }), turbo)).toBe(
-    true,
-  );
-  for (const patch of [
-    { mode: 'start_end' as const },
-    { generateAudio: true },
-    { generateAudio: false },
-    { durationSeconds: 6 },
-    { watermark: false },
-    { multiShot: false },
-    { resolution: '4k' },
-  ])
-    expect(validateVideoParameters(input(patch), turbo)).toBe(false);
   expect(
-    validateVideoParameters(
+    diagnoseVideoParameters(input({ durationSeconds: 5, resolution: '720p' }), turbo),
+  ).toBeNull();
+  for (const [patch, reason] of [
+    [{ mode: 'start_end' }, '当前模型不支持所选视频生成模式'],
+    [{ generateAudio: true }, '当前模型不支持生成音频'],
+    [{ generateAudio: false }, '当前模型不支持生成音频'],
+    [{ durationSeconds: 6 }, '当前模型不支持 6 秒时长（可选：5、10 秒）'],
+    [{ watermark: false }, '当前模型不支持自定义水印开关'],
+    [{ multiShot: false }, ''],
+    [{ resolution: '4k' }, '当前模型不支持清晰度 4k（可选：720p、1080p）'],
+    [{ ratio: '4:3' }, '当前模型不支持画面比例 4:3（可选：16:9、9:16、1:1）'],
+  ] as const)
+    expect(diagnoseVideoParameters(input(patch), turbo)).toBe(reason);
+  expect(
+    diagnoseVideoParameters(
       input({ generateAudio: false, durationSeconds: 6 }),
       route('video-kling-v3'),
     ),
-  ).toBe(true);
+  ).toBeNull();
 });
 
 it('keeps Vidu Q2 text and named subjects distinct from Q3 frame modes', () => {
   const q2 = route('video-vidu-q2');
   const subjects = [{ name: 'boat', images: [{ assetId: 'image-a' }] }];
-  expect(validateVideoParameters(input({ durationSeconds: 4, generateAudio: true }), q2)).toBe(
-    true,
-  );
   expect(
-    validateVideoParameters(
+    diagnoseVideoParameters(input({ durationSeconds: 4, generateAudio: true }), q2),
+  ).toBeNull();
+  expect(
+    diagnoseVideoParameters(
       input({ mode: 'reference_subjects', subjects, prompt: '[@boat] sails.', durationSeconds: 8 }),
       q2,
     ),
-  ).toBe(true);
-  expect(validateVideoParameters(input({ mode: 'reference_subjects', subjects }), q2)).toBe(false);
-  for (const patch of [
-    { resolution: '720p' },
-    { watermark: false },
-    { offPeak: false },
-    { mode: 'first_frame' as const },
-    { durationSeconds: 5 },
-  ])
-    expect(validateVideoParameters(input(patch), q2)).toBe(false);
+  ).toBeNull();
+  expect(diagnoseVideoParameters(input({ mode: 'reference_subjects', subjects }), q2)).toBe(
+    '提示词中缺少主体引用标记（[@boat]）',
+  );
+  for (const [patch, reason] of [
+    [{ resolution: '720p' }, '当前模型不支持自定义清晰度'],
+    [{ watermark: false }, '当前模型不支持自定义水印开关'],
+    [{ offPeak: false }, '当前模型不支持错峰模式'],
+    [{ mode: 'first_frame' }, '当前模型不支持所选视频生成模式'],
+    [{ durationSeconds: 5 }, '当前模型不支持 5 秒时长（可选：4、8 秒）'],
+  ] as const)
+    expect(diagnoseVideoParameters(input(patch), q2)).toBe(reason);
   const q3 = route('video-viduq3-pro');
   expect(
-    validateVideoParameters(input({ offPeak: true, generateAudio: true, durationSeconds: 1 }), q3),
-  ).toBe(true);
-  expect(validateVideoParameters(input({ offPeak: true, generateAudio: false }), q3)).toBe(false);
-  expect(validateVideoParameters(input({ mode: 'reference_subjects', subjects }), q3)).toBe(false);
+    diagnoseVideoParameters(input({ offPeak: true, generateAudio: true, durationSeconds: 1 }), q3),
+  ).toBeNull();
+  expect(diagnoseVideoParameters(input({ offPeak: true, generateAudio: false }), q3)).toBe(
+    '开启错峰模式时需同时开启音频生成',
+  );
+  expect(diagnoseVideoParameters(input({ mode: 'reference_subjects', subjects }), q3)).toBe(
+    '当前模型不支持所选视频生成模式',
+  );
+});
+
+it('identifies excess subject slots and oversized individual subject image sets', () => {
+  const q2 = route('video-vidu-q2');
+  const image = { assetId: 'image-a' };
+  const subjects = Array.from({ length: 8 }, (_, index) => ({
+    name: String(index),
+    images: [image],
+  }));
+  expect(diagnoseVideoParameters(input({ mode: 'reference_subjects', subjects }), q2)).toBe(
+    '主体数量超出当前模型上限（最多 7 个）',
+  );
+  expect(
+    diagnoseVideoParameters(
+      input({
+        mode: 'reference_subjects',
+        subjects: [{ name: '主角', images: [image, image, image, image] }],
+      }),
+      q2,
+    ),
+  ).toBe('单个主体参考图数量超出上限（最多 3 张）');
 });
 
 it('counts missing Vidu markers against the private prompt limit and leaves other drivers unchanged', () => {
@@ -452,10 +480,10 @@ it('counts missing Vidu markers against the private prompt limit and leaves othe
   const compiled = videoBusinessParameters(routeQ2, parameters, prompt);
   expect(compiled.prompt).toBe(prompt + suffix);
   expect(videoBusinessParameters(routeQ2, parameters, compiled.prompt)).toEqual(compiled);
-  expect(validateVideoParameters(compiled, routeQ2)).toBe(true);
+  expect(diagnoseVideoParameters(compiled, routeQ2)).toBeNull();
   expect(
-    validateVideoParameters(videoBusinessParameters(routeQ2, parameters, prompt + '🌊'), routeQ2),
-  ).toBe(false);
+    diagnoseVideoParameters(videoBusinessParameters(routeQ2, parameters, prompt + '🌊'), routeQ2),
+  ).toBe('视频提示词共 5001 字，超出当前模型 5000 字上限，请精简后重试');
   for (const model of ['veo-3.1', 'happyhorse-1.0-r2v'])
     expect(videoBusinessParameters(route(model), parameters, prompt).prompt).toBe(prompt);
 });
@@ -467,38 +495,42 @@ it('does not advertise Vidu ratios for modes where validation rejects them', () 
   expect(modes.find(({ mode }) => mode === 'first_frame')?.parameters).toBeDefined();
   expect(modes.find(({ mode }) => mode === 'first_frame')?.parameters).not.toHaveProperty('ratios');
   expect(
-    validateVideoParameters(
+    diagnoseVideoParameters(
       input({ mode: 'first_frame', ratio: '16:9', firstFrame: { assetId: 'image-a' } }),
       q3,
     ),
-  ).toBe(false);
+  ).toBe('当前模型的非文生视频模式不支持自定义画面比例');
 });
 
 it('requires Vega resolution and preserves Seedance family duration and media differences', () => {
   const vega = route('vega-1.5-pro');
-  expect(validateVideoParameters(input(), vega)).toBe(false);
-  expect(validateVideoParameters(input({ resolution: '720p', durationSeconds: 4 }), vega)).toBe(
-    true,
+  expect(diagnoseVideoParameters(input(), vega)).toBe('当前模型需要指定清晰度');
+  expect(
+    diagnoseVideoParameters(input({ resolution: '720p', durationSeconds: 4 }), vega),
+  ).toBeNull();
+  expect(diagnoseVideoParameters(input({ resolution: '4k' }), vega)).toBe(
+    '当前模型不支持清晰度 4k（可选：480p、720p、1080p）',
   );
-  expect(validateVideoParameters(input({ resolution: '4k' }), vega)).toBe(false);
   const mixed = input({ mode: 'full', references: [{ assetId: 'audio-a', mediaType: 'audio' }] });
-  expect(validateVideoParameters(mixed, route('doubao-seedance-2-0'))).toBe(false);
-  expect(validateVideoParameters(mixed, route('doubao-seedance-2-5-260628'))).toBe(true);
+  expect(diagnoseVideoParameters(mixed, route('doubao-seedance-2-0'))).toBe(
+    '当前模型传入参考音频时，必须同时提供至少 1 张参考图或 1 个参考视频',
+  );
+  expect(diagnoseVideoParameters(mixed, route('doubao-seedance-2-5-260628'))).toBeNull();
   expect(
-    validateVideoParameters(input({ durationSeconds: 30 }), route('doubao-seedance-2-5-260628')),
-  ).toBe(true);
+    diagnoseVideoParameters(input({ durationSeconds: 30 }), route('doubao-seedance-2-5-260628')),
+  ).toBeNull();
   expect(
-    validateVideoParameters(input({ durationSeconds: 30 }), route('doubao-seedance-2-0')),
-  ).toBe(false);
+    diagnoseVideoParameters(input({ durationSeconds: 30 }), route('doubao-seedance-2-0')),
+  ).toBe('当前模型不支持 30 秒时长（可选：4、5、6、7、8、9、10、11、12、13、14、15 秒）');
   expect(
-    validateVideoParameters(
+    diagnoseVideoParameters(
       input({
         mode: 'full',
         references: [{ assetId: 'image-a', mediaType: 'image', role: 'system' }],
       }),
       route('doubao-seedance-2-0'),
     ),
-  ).toBe(false);
+  ).toBe('');
 });
 
 it('checks total and per-type media limits without dropping repeated positions', () => {
@@ -507,11 +539,42 @@ it('checks total and per-type media limits without dropping repeated positions',
     assetId: 'same-image',
     mediaType: 'image' as const,
   }));
-  expect(validateVideoParameters(input({ mode: 'full', references }), mixed)).toBe(false);
+  expect(diagnoseVideoParameters(input({ mode: 'full', references }), mixed)).toBe(
+    '参考图片数量（10）超出当前模型上限（最多 9）',
+  );
   expect(
-    validateVideoParameters(input({ mode: 'full', references: references.slice(0, 9) }), mixed),
-  ).toBe(true);
-  expect(validateVideoParameters(input({ prompt: '😀'.repeat(3001) }), mixed)).toBe(false);
+    diagnoseVideoParameters(input({ mode: 'full', references: references.slice(0, 9) }), mixed),
+  ).toBeNull();
+  expect(diagnoseVideoParameters(input({ prompt: '😀'.repeat(3001) }), mixed)).toBe(
+    '视频提示词共 3001 字，超出当前模型 3000 字上限，请精简后重试',
+  );
+});
+
+it('distinguishes audio, video, total and reference-specific duration limits', () => {
+  const model = route('doubao-seedance-2-0');
+  const parameters = model.paramSpec.parameters!;
+  const limits = {
+    ...model,
+    paramSpec: {
+      ...model.paramSpec,
+      parameters: { ...parameters, maxInputs: 9, referenceDurations: [4, 8] },
+    },
+  };
+  const audio = { assetId: 'audio', mediaType: 'audio' as const };
+  const video = { assetId: 'video', mediaType: 'video' as const };
+  const images = Array.from({ length: 9 }, () => ({ assetId: 'image' }));
+  for (const [references, reason] of [
+    [[video, video, video, video], '参考视频数量（4）超出当前模型上限（最多 3）'],
+    [[audio, audio, audio, audio], '参考音频数量（4）超出当前模型上限（最多 3）'],
+    [[...images, audio], '参考素材数量（10）超出当前模型上限（最多 9）'],
+    [[audio, video], '传入参考素材时，当前模型仅支持 4、8 秒时长'],
+  ] as const)
+    expect(
+      diagnoseVideoParameters(
+        input({ mode: 'full', references: [...references], durationSeconds: 5 }),
+        limits,
+      ),
+    ).toBe(reason);
 });
 
 it.each([
@@ -550,29 +613,39 @@ it.each([
         },
       },
     };
-    expect(validateVideoParameters(request, current)).toBe(true);
-    expect(validateVideoParameters({ ...request, prompt: request.prompt + '潮' }, current)).toBe(
-      false,
+    expect(diagnoseVideoParameters(request, current)).toBeNull();
+    expect(diagnoseVideoParameters({ ...request, prompt: request.prompt + '潮' }, current)).toBe(
+      `视频提示词共 ${[...request.prompt].length + 1} 字，超出当前模型 ${[...request.prompt].length} 字上限，请精简后重试`,
     );
   },
 );
 
 it('restricts Veo to eight seconds and HappyHorse editing to its own parameters', () => {
   expect(
-    validateVideoParameters(input({ durationSeconds: 8, resolution: '1080p' }), route('veo-3.1')),
-  ).toBe(true);
-  expect(validateVideoParameters(input({ durationSeconds: 4 }), route('veo-3.1'))).toBe(false);
-  expect(validateVideoParameters(input({ generateAudio: true }), route('veo-3.1'))).toBe(false);
+    diagnoseVideoParameters(input({ durationSeconds: 8, resolution: '1080p' }), route('veo-3.1')),
+  ).toBeNull();
+  expect(diagnoseVideoParameters(input({ durationSeconds: 4 }), route('veo-3.1'))).toBe(
+    '当前模型不支持 4 秒时长（可选：8 秒）',
+  );
+  expect(diagnoseVideoParameters(input({ generateAudio: true }), route('veo-3.1'))).toBe(
+    '当前模型不支持生成音频',
+  );
   const edit = route('happyhorse-1.0-video-edit');
   const request = input({
     mode: 'video_edit',
     references: [{ assetId: 'video-a', mediaType: 'video' }],
     audioSetting: 'origin',
   });
-  expect(validateVideoParameters(request, edit)).toBe(true);
-  expect(validateVideoParameters({ ...request, durationSeconds: 5 }, edit)).toBe(false);
-  expect(validateVideoParameters({ ...request, ratio: '16:9' }, edit)).toBe(false);
-  expect(validateVideoParameters({ ...request, audioSetting: 'invented' }, edit)).toBe(false);
+  expect(diagnoseVideoParameters(request, edit)).toBeNull();
+  expect(diagnoseVideoParameters({ ...request, durationSeconds: 5 }, edit)).toBe(
+    '当前模型不支持自定义时长',
+  );
+  expect(diagnoseVideoParameters({ ...request, ratio: '16:9' }, edit)).toBe(
+    '当前模型不支持自定义画面比例',
+  );
+  expect(diagnoseVideoParameters({ ...request, audioSetting: 'invented' }, edit)).toBe(
+    '当前模型不支持所选音频设置',
+  );
 });
 
 it.each([

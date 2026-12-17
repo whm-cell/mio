@@ -111,7 +111,12 @@ export function createRoutedKlingImageProtocol(
           const bytes = await readImage!(refs[0]!, signal);
           const image = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
           const ratios = await klingExpansionRatios(image, input.geometry!);
-          if (!ratios) return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
+          if (!ratios)
+            return {
+              state: 'rejected',
+              code: 'IMAGE_INPUT_INVALID',
+              publicMessage: '扩图尺寸或比例超出当前模型允许范围，请调整扩图边距',
+            };
           Object.assign(body, { image: image.toString('base64') }, ratios);
         } else {
           const encodedRefs: string[] = [];

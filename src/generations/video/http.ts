@@ -35,8 +35,8 @@ export function createVideoGenerationHandler(
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const requestId = startHttpResponse(response);
     response.setHeader('cache-control', 'no-store');
-    const fail = (status: number, code: string) =>
-      writeApiError(response, status, { code, message: code, requestId }, 'application/json');
+    const fail = (status: number, code: string, message = code) =>
+      writeApiError(response, status, { code, message, requestId }, 'application/json');
     try {
       if (!applyAllowedOrigin(request, response, allowed, fail)) return;
       const url = new URL(request.url ?? '', 'http://mio.invalid');
@@ -135,8 +135,10 @@ export function createVideoGenerationHandler(
         error instanceof MaterialError ||
         error instanceof ProviderError ||
         error instanceof RequestBodyError
-      )
-        return fail(error.status, error.code);
+      ) {
+        const { code, message } = error.toPublicError();
+        return fail(error.status, code, message);
+      }
       return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VIDEO_UNAVAILABLE');
     }
   };

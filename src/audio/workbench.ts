@@ -121,8 +121,13 @@ export function workbenchAudioCapabilities(
   };
 }
 
+export function invalidAudioMarker(): AudioError {
+  return new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_TEXT_MARKER_INVALID', undefined, {
+    publicMessage: '配音文案包含当前模型不支持的标记语法（花括号、停顿或语气词标记），请检查后重试',
+  });
+}
+
 export function checkWorkbenchAudioMarkers(text: string, capabilities: AudioCapabilities): void {
-  const invalid = () => new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_TEXT_MARKER_INVALID');
   const pause = /<#([0-9]{1,2}(?:\.[0-9]{1,2})?)#>/gu;
   let previous = 0;
   for (const match of text.matchAll(pause)) {
@@ -134,7 +139,7 @@ export function checkWorkbenchAudioMarkers(text: string, capabilities: AudioCapa
       spoken.includes('<#') ||
       spoken.includes('#>')
     )
-      throw invalid();
+      throw invalidAudioMarker();
     previous = match.index + match[0].length;
   }
   const remaining = text.slice(previous);
@@ -143,10 +148,10 @@ export function checkWorkbenchAudioMarkers(text: string, capabilities: AudioCapa
     remaining.includes('#>') ||
     (previous !== 0 && !/[^\s\p{P}\p{S}]/u.test(remaining))
   )
-    throw invalid();
+    throw invalidAudioMarker();
   for (const match of text.matchAll(/\(([a-z-]{2,20})\)/gu)) {
     const tag = match[1]!;
     if (interjections.has(tag) && !capabilities.textMarkers?.interjections.includes(tag))
-      throw invalid();
+      throw invalidAudioMarker();
   }
 }

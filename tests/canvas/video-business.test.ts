@@ -458,6 +458,88 @@ it('excludes the displayed video from full mode and keeps explicit, linked and n
   ]);
 });
 
+it('explains a blank video prompt without a linked text node while retaining BODY_INVALID', async () => {
+  const f = await nativeCanvasFixture();
+  const response = await f.api.request(f.executionURL, 'POST', {
+    requestId: randomUUID(),
+    nodeId: 'legacy',
+    operation: 'video.generate',
+    baseRevision: 1,
+    expectedOutputVersion: 0,
+    modelRef,
+    expectedCapabilitiesVersion: capabilities,
+    parameters: { mode: 'text_to_video', prompt: '   ' },
+  });
+  expect(response.status).toBe(400);
+  expect(await response.json()).toMatchObject({
+    error: { code: 'BODY_INVALID', message: '请填写视频提示词或连接包含文本的上游节点' },
+  });
+  expect(f.transport).not.toHaveBeenCalled();
+});
+
+it('reports the wrapped prompt length at synchronous admission and at Seedance dispatch', async () => {
+  const f = await nativeCanvasFixture();
+  const submit = async (length: number, prompt?: string) => {
+    // Generated text can be larger than the 8 KiB manual result request body.
+    await f.pool.query("UPDATE mio_canvas_results SET text_body=repeat('字',$2) WHERE id=$1", [
+      f.words.resultId,
+      length,
+    ]);
+    return f.api.request(f.executionURL, 'POST', {
+      requestId: randomUUID(),
+      nodeId: 'textOnly',
+      operation: 'video.generate',
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      modelRef,
+      expectedCapabilitiesVersion: capabilities,
+      parameters: { mode: 'text_to_video', prompt },
+    });
+  };
+  // The 25 authored characters, two newlines and the words envelope add 69 code points.
+  for (const [source, total] of [
+    [5393, 5462],
+    [6668, 6737],
+  ] as const) {
+    const response = await submit(source, '景'.repeat(25));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      error: {
+        code: 'VIDEO_INPUT_INVALID',
+        message: `视频提示词共 ${total} 字，超出单次最高 5000 字上限（当前所选模型上限可能更低，请精简后重试）`,
+        requestId: response.headers.get('x-request-id'),
+      },
+    });
+  }
+  const tooLarge = await submit(700000);
+  expect(tooLarge.status).toBe(413);
+  expect(await tooLarge.json()).toMatchObject({
+    error: {
+      code: 'CANVAS_EXECUTION_SNAPSHOT_TOO_LARGE',
+      message: '关联的上游文本总大小超出 2MB 上限，请减少连线或精简文本',
+    },
+  });
+  expect((await f.pool.query('SELECT id FROM mio_canvas_executions')).rows).toEqual([]);
+  const accepted = await submit(3500);
+  expect(accepted.status).toBe(202);
+  const { executionId } = await accepted.json();
+  const worker = startCanvasMediaExecutions(f.api.store, f.ports);
+  try {
+    await expect
+      .poll(async () => (await f.api.request(f.executionURL + '/' + executionId)).json(), {
+        timeout: 6000,
+      })
+      .toMatchObject({
+        status: 'failed',
+        errorCode: 'VIDEO_INPUT_INVALID',
+        errorMessage: '视频提示词共 3542 字，超出当前模型 3000 字上限，请精简后重试',
+      });
+  } finally {
+    await worker.close();
+  }
+  expect(f.transport).not.toHaveBeenCalled();
+});
+
 it('omits immutable video source text during admission and rechecks source identity, presence, size and grants', async () => {
   const f = await nativeCanvasFixture();
   const input = {

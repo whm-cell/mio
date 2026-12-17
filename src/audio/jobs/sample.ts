@@ -12,6 +12,12 @@ import type { AudioCapabilities } from '../contracts.ts';
 import type { createAudioMediaClient } from '../media.ts';
 import type { AudioJobRow, AudioSample } from './store.ts';
 
+function invalidSampleFormat(): AudioError {
+  return new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_FORMAT_INVALID', undefined, {
+    publicMessage: '参考音频格式不受当前模型支持，请更换合规音频文件',
+  });
+}
+
 async function sampleMetadata(
   assets: Pick<AssetStore, 'owned'>,
   owner: string,
@@ -31,13 +37,17 @@ async function sampleMetadata(
     !asset.raw_key?.startsWith(prefix) ||
     !isUuidV4(asset.raw_key.slice(prefix.length)) ||
     !Number.isSafeInteger(sizeBytes) ||
-    sizeBytes < 1 ||
-    sizeBytes > Math.min(maxBytes, AUDIO_INSPECTION_LIMITS.sample.maxBytes)
+    sizeBytes < 1
   )
     throw new AudioError(400, 'AUDIO_SAMPLE_INVALID');
+  const limitBytes = Math.min(maxBytes, AUDIO_INSPECTION_LIMITS.sample.maxBytes);
+  if (sizeBytes > limitBytes)
+    throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_INVALID', undefined, {
+      publicMessage: `参考音频文件过大，请控制在 ${Math.floor(limitBytes / 1024 / 1024)}MB 以内`,
+    });
   const extension = mediaExtension(contentType);
   if (!extension || !asset.filename.toLowerCase().endsWith('.' + extension))
-    throw new AudioError(400, 'AUDIO_SAMPLE_FORMAT_INVALID');
+    throw invalidSampleFormat();
   return { key: asset.raw_key, sizeBytes, filename: asset.filename, contentType };
 }
 
@@ -49,8 +59,7 @@ export async function freezeAudioSample(
   capabilities: AudioCapabilities,
 ): Promise<AudioSample> {
   const sample = await sampleMetadata(assets, owner, id, capabilities.sampleMaxBytes);
-  if (!capabilities.allowedSampleTypes!.includes(sample.contentType))
-    throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_FORMAT_INVALID');
+  if (!capabilities.allowedSampleTypes!.includes(sample.contentType)) throw invalidSampleFormat();
   const head = await objects.head(sample.key).catch((error: unknown) => {
     const status = (error as { statusCode?: number } | null)?.statusCode;
     throw status === 404 || status === 412
@@ -88,6 +97,12 @@ export async function inspectCloneSample(
   media: Pick<ReturnType<typeof createAudioMediaClient>, 'inspect'>,
   signal: AbortSignal,
 ): Promise<string> {
+  const minSec = Math.max(10, caps.sampleMinSeconds);
+  const maxSec = Math.min(300, caps.sampleMaxSeconds);
+  const invalidDuration = () =>
+    new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_DURATION_INVALID', undefined, {
+      publicMessage: `参考音频时长需在 ${minSec} 至 ${maxSec} 秒之间`,
+    });
   const info = await media
     .inspect(
       {
@@ -104,18 +119,13 @@ export async function inspectCloneSample(
       if (error instanceof AudioError && error.code === 'AUDIO_INPUT_CHANGED')
         throw new AudioError(HTTP_STATUS.CONFLICT, 'AUDIO_SAMPLE_CHANGED');
       if (error instanceof AudioError && error.code === 'AUDIO_DURATION_INVALID')
-        throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_DURATION_INVALID');
+        throw invalidDuration();
       if (error instanceof AudioError && error.code === 'AUDIO_INPUT_INVALID')
-        throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_FORMAT_INVALID');
+        throw invalidSampleFormat();
       throw error;
     });
-  if (info.format !== mediaExtension(sample.contentType))
-    throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_FORMAT_INVALID');
-  if (
-    info.durationMs < Math.max(10, caps.sampleMinSeconds) * 1000 ||
-    info.durationMs > Math.min(300, caps.sampleMaxSeconds) * 1000
-  )
-    throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_DURATION_INVALID');
+  if (info.format !== mediaExtension(sample.contentType)) throw invalidSampleFormat();
+  if (info.durationMs < minSec * 1000 || info.durationMs > maxSec * 1000) throw invalidDuration();
   return info.sha256;
 }
 

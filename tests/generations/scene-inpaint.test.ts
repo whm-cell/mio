@@ -183,18 +183,34 @@ it('freezes a hidden scene, reads a shared source and mask once, and replays aft
     const jobHistory = history();
     const requestId = randomUUID();
     const input = { ...settings, imageAssetId: source.assetId, maskAssetId: source.assetId };
-    for (const invalid of [
-      { ...settings, imageAssetId: source.assetId },
-      {
-        ...input,
-        operation: 'outpaint',
-        geometry: { left: 16, top: 0, right: 0, bottom: 0 },
-      } as const,
-    ]) {
-      await expect(
-        admit(f.actor, randomUUID(), target, invalid, undefined, jobHistory),
-      ).rejects.toMatchObject({ status: 400, code: 'IMAGE_INPUT_INVALID' });
-    }
+    await expect(
+      admit(
+        f.actor,
+        randomUUID(),
+        target,
+        { ...settings, imageAssetId: source.assetId },
+        undefined,
+        jobHistory,
+      ),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: 'IMAGE_INPUT_INVALID',
+      publicMessage: '局部重绘需要提供编辑蒙版',
+    });
+    await expect(
+      admit(
+        f.actor,
+        randomUUID(),
+        target,
+        {
+          ...input,
+          operation: 'outpaint',
+          geometry: { left: 16, top: 0, right: 0, bottom: 0 },
+        },
+        undefined,
+        jobHistory,
+      ),
+    ).rejects.toMatchObject({ status: 400, code: 'IMAGE_INPUT_INVALID' });
     await expect(
       admit(f.actor, randomUUID(), `onelink:model:${model!.model_key}`, input),
     ).rejects.toMatchObject({
@@ -214,7 +230,11 @@ it('freezes a hidden scene, reads a shared source and mask once, and replays aft
         undefined,
         jobHistory,
       ),
-    ).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+    ).rejects.toMatchObject({
+      status: 404,
+      code: 'ASSET_NOT_FOUND',
+      publicMessage: '局部重绘蒙版必须为 PNG 格式',
+    });
     expect(f.objects.head).not.toHaveBeenCalled();
 
     const inputReads = vi.spyOn(f.store, 'imageInputs');
@@ -293,6 +313,32 @@ it('freezes a hidden scene, reads a shared source and mask once, and replays aft
     expect(await sharp(output).raw().toBuffer()).toEqual(
       Buffer.from([119, 153, 187, 255, 40, 50, 60, 255]),
     );
+  } finally {
+    await f.close();
+  }
+});
+
+it('persists an invalid inpaint mask explanation before submitting to any candidate', async () => {
+  const f = await generationFixture();
+  try {
+    await configureScene(f);
+    const source = await f.addImageSource();
+    const service = await f.start();
+    const job = await service.createBusinessImage(
+      f.actor,
+      randomUUID(),
+      target,
+      { prompt: '局部重绘', imageAssetId: source.assetId, maskAssetId: source.assetId },
+      history(),
+    );
+    await expect
+      .poll(() => service.getImage(f.actor, job.jobId))
+      .toMatchObject({
+        status: 'rejected',
+        errorCode: 'IMAGE_INPUT_INVALID',
+        errorMessage: '编辑蒙版或原图尺寸无效，请重新绘制蒙版后重试',
+      });
+    expect(f.transport).not.toHaveBeenCalled();
   } finally {
     await f.close();
   }

@@ -1,4 +1,5 @@
 import type { CustomProviderEndpoint, VideoRouteConfig } from '../../../providers/contracts.ts';
+import { GenerationError } from '../../../generations/errors.ts';
 import { requireVideoParameters } from '../../../generations/video/business.ts';
 import {
   defaultVideoGenerateAudio,
@@ -115,8 +116,13 @@ export function createVideoProtocol(
           audioDefault,
         );
         submission = videoSubmission(validated, modelId, input, refs, materials, providerKind);
-      } catch {
-        return { state: 'rejected', code: 'VIDEO_INPUT_INVALID' };
+      } catch (error) {
+        const publicMessage = error instanceof GenerationError && error.publicMessage;
+        return {
+          state: 'rejected',
+          code: 'VIDEO_INPUT_INVALID',
+          ...(publicMessage ? { publicMessage } : {}),
+        };
       }
       try {
         signal.throwIfAborted();

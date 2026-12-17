@@ -18,7 +18,7 @@ import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import { submitAudio } from '../../src/integrations/onelink/audio.ts';
 import type { downloadAudio } from '../../src/integrations/onelink/audio.ts';
 import type { AudioJobRow } from '../../src/audio/jobs/store.ts';
-import { AudioError } from '../../src/audio/contracts.ts';
+import { AudioError, audioText } from '../../src/audio/contracts.ts';
 import { VoiceError } from '../../src/audio/voices/contracts.ts';
 import { ProviderError } from '../../src/providers/contracts.ts';
 import { AUDIO_INSPECT_PROFILE } from '@mio/compute-contracts';
@@ -1025,7 +1025,11 @@ it('uses the advertised clone formats for conversation samples and direct jobs b
     expect(tts.parameters).not.toHaveProperty('allowedSampleTypes');
   const sampleAssetId = await f.sample();
   const sample = { assetId: sampleAssetId, authorized: true, name: '声音', auditionText: '试听' };
-  const invalid = { status: 400, code: 'AUDIO_SAMPLE_FORMAT_INVALID' };
+  const invalid = {
+    status: 400,
+    code: 'AUDIO_SAMPLE_FORMAT_INVALID',
+    publicMessage: '参考音频格式不受当前模型支持，请更换合规音频文件',
+  };
   await expect(
     f.jobs.freezeContext(f.actor, { modelRef: f.modelRef, sample }),
   ).rejects.toMatchObject(invalid);
@@ -1083,7 +1087,19 @@ it('checks ownership and rejects undeclared parameters, oversized text and missi
   ).rejects.toBeInstanceOf(AudioError);
   await expect(
     f.jobs.create(f.actor, { ...f.body, text: '字'.repeat(10001) }),
-  ).rejects.toMatchObject({ code: 'AUDIO_TEXT_INVALID' });
+  ).rejects.toMatchObject({
+    code: 'AUDIO_TEXT_INVALID',
+    publicMessage: '配音文案共 10001 字，超出当前模型 10000 字上限，请精简后重试',
+  });
+  await expect(
+    f.jobs.cloneFromTool(f.actor, {
+      ...f.cloneBody(randomUUID()),
+      auditionText: '🎧'.repeat(1001),
+    }),
+  ).rejects.toMatchObject({
+    code: 'AUDIO_TEXT_INVALID',
+    publicMessage: '试听文本共 1001 字，超出当前模型 1000 字上限，请精简后重试',
+  });
   await expect(
     f.jobs.cloneFromTool(f.actor, {
       requestId: randomUUID(),
@@ -1870,11 +1886,90 @@ async function workbenchHttp(f: Awaited<ReturnType<typeof fixture>>, jobs = f.jo
   return { call, cloneInput };
 }
 
+it('distinguishes text, parameter and protocol errors at the authenticated audio endpoint', async () => {
+  const f = await fixture();
+  const { call } = await workbenchHttp(f);
+  for (const [patch, code, message] of [
+    [{ text: '  ' }, 'AUDIO_TEXT_INVALID', '请输入配音文案'],
+    [{ text: '语\u0001音' }, 'AUDIO_TEXT_INVALID', '配音文案包含不支持的控制字符，请清理后重试'],
+    [
+      { parameters: { speed: 3 } },
+      'AUDIO_PARAMETERS_INVALID',
+      '语速超出当前模型允许范围（0.5 ~ 2）',
+    ],
+    [
+      { parameters: { volume: 0 } },
+      'AUDIO_PARAMETERS_INVALID',
+      '音量超出当前模型允许范围（0.01 ~ 10）',
+    ],
+    [
+      { parameters: { pitch: 13 } },
+      'AUDIO_PARAMETERS_INVALID',
+      '音调超出当前模型允许范围（-12 ~ 12）',
+    ],
+    [
+      { parameters: { pitch: 0.5 } },
+      'AUDIO_PARAMETERS_INVALID',
+      '音调需为当前模型允许范围内的整数（-12 ~ 12）',
+    ],
+    [
+      { parameters: { format: 'ogg' } },
+      'AUDIO_FORMAT_INVALID',
+      '当前配音模型不支持输出格式 ogg（可选：wav、mp3）',
+    ],
+    [
+      { parameters: { voiceModify: { pitch: 0 } } },
+      'AUDIO_PARAMETERS_INVALID',
+      '当前配音模型或输出格式不支持音色调节',
+    ],
+    [{ text: true }, 'AUDIO_TEXT_INVALID'],
+    [{ text: '\ud800' }, 'AUDIO_TEXT_INVALID'],
+    [{ parameters: { speed: '3' } }, 'AUDIO_PARAMETERS_INVALID'],
+    [{ parameters: { format: 1 } }, 'AUDIO_FORMAT_INVALID'],
+    [{ parameters: { voiceModify: { unknown: 1 } } }, 'AUDIO_PARAMETERS_INVALID'],
+    [{ parameters: { unknown: true } }, 'BODY_INVALID'],
+    [{ voiceRef: 'bad' }, 'AUDIO_ID_INVALID'],
+  ] as const) {
+    const denied = await call('/jobs', 'POST', { ...f.body, ...patch });
+    expect(denied.status).toBe(400);
+    expect(await denied.json()).toEqual({
+      error: { code, message: message ?? code, requestId: denied.headers.get('x-request-id') },
+    });
+  }
+  expect(() => audioText('中文', 2, 5)).toThrow(
+    expect.objectContaining({
+      code: 'AUDIO_TEXT_INVALID',
+      publicMessage: '配音文案体积超出当前模型上限，请精简后重试',
+    }),
+  );
+  expect(f.submit).not.toHaveBeenCalled();
+});
+
+it('retains the clone sample duration error on a queued job without submitting it', async () => {
+  const f = await fixture();
+  const id = await f.sample();
+  f.inspect.mockRejectedValueOnce(new AudioMediaError('AUDIO_DURATION_INVALID'));
+  const { job } = await f.jobs.cloneFromTool(f.actor, f.cloneBody(id));
+  expect(await f.settled(job.jobId, 'failed')).toMatchObject({
+    errorCode: 'AUDIO_SAMPLE_DURATION_INVALID',
+    errorMessage: '参考音频时长需在 10 至 300 秒之间',
+  });
+  expect(f.submit).not.toHaveBeenCalled();
+});
+
 it('rejects unversioned clone text, metadata bounds and spoofed or oversized samples through HTTP', async () => {
   const f = await fixture();
   const { call, cloneInput } = await workbenchHttp(f);
   const id = await f.sample(Buffer.from('RIFFnot-a-verified-WAV'));
   const request = cloneInput(id);
+  const longName = await call('/voices/clone', 'POST', { ...request, name: '😀'.repeat(101) });
+  expect(longName.status).toBe(400);
+  expect(await longName.json()).toMatchObject({
+    error: {
+      code: 'AUDIO_TEXT_INVALID',
+      message: '音色名称共 101 字，超出当前模型 100 字上限，请精简后重试',
+    },
+  });
   for (const [patch, code] of [
     [{ scriptId: 'S11' }, 'AUDIO_CLONE_SCRIPT_INVALID'],
     [{ scriptVersion: 'recording_zh_v2' }, 'AUDIO_CLONE_SCRIPT_INVALID'],
@@ -1915,7 +2010,12 @@ it('rejects unversioned clone text, metadata bounds and spoofed or oversized sam
   });
   const spoofed = await call('/voices/clone', 'POST', request);
   expect(spoofed.status).toBe(400);
-  expect(await spoofed.json()).toMatchObject({ error: { code: 'AUDIO_SAMPLE_FORMAT_INVALID' } });
+  expect(await spoofed.json()).toMatchObject({
+    error: {
+      code: 'AUDIO_SAMPLE_FORMAT_INVALID',
+      message: '参考音频格式不受当前模型支持，请更换合规音频文件',
+    },
+  });
 
   for (const durationMs of [9999, 300001]) {
     f.inspect.mockImplementationOnce(async (input) => ({
@@ -1925,7 +2025,10 @@ it('rejects unversioned clone text, metadata bounds and spoofed or oversized sam
     const rejected = await call('/voices/clone', 'POST', request);
     expect(rejected.status).toBe(400);
     expect(await rejected.json()).toMatchObject({
-      error: { code: 'AUDIO_SAMPLE_DURATION_INVALID' },
+      error: {
+        code: 'AUDIO_SAMPLE_DURATION_INVALID',
+        message: '参考音频时长需在 10 至 300 秒之间',
+      },
     });
   }
   await assetPool.query('UPDATE mio_assets SET size_bytes=$2 WHERE id=$1', [
@@ -1934,7 +2037,9 @@ it('rejects unversioned clone text, metadata bounds and spoofed or oversized sam
   ]);
   const oversized = await call('/voices/clone', 'POST', request);
   expect(oversized.status).toBe(400);
-  expect(await oversized.json()).toMatchObject({ error: { code: 'AUDIO_SAMPLE_INVALID' } });
+  expect(await oversized.json()).toMatchObject({
+    error: { code: 'AUDIO_SAMPLE_INVALID', message: '参考音频文件过大，请控制在 20MB 以内' },
+  });
   expect(f.submit).not.toHaveBeenCalled();
   expect(
     (await pool.query('SELECT 1 FROM mio_audio_jobs WHERE owner_id=$1', [f.actor.userId])).rowCount,
@@ -2507,18 +2612,28 @@ it('rejects unsupported text markers and effect combinations without altering or
   ]) {
     const denied = await call('/jobs', 'POST', { ...f.body, text });
     expect(denied.status).toBe(400);
-    expect(await denied.json()).toMatchObject({ error: { code: 'AUDIO_TEXT_MARKER_INVALID' } });
+    expect(await denied.json()).toMatchObject({
+      error: {
+        code: 'AUDIO_TEXT_MARKER_INVALID',
+        message: '配音文案包含当前模型不支持的标记语法（花括号、停顿或语气词标记），请检查后重试',
+      },
+    });
   }
-  for (const parameters of [
-    { format: 'wav', voiceModify: { pitch: 0 } },
-    { format: 'mp3', voiceModify: { pitch: 101 } },
-    { format: 'mp3', voiceModify: { pitch: 0.5 } },
-    { format: 'mp3', voiceModify: { soundEffects: 'robotic' } },
-    { format: 'mp3', emotion: 'unverified' },
-  ]) {
+  for (const [parameters, message] of [
+    [{ format: 'wav', voiceModify: { pitch: 0 } }, '当前配音模型或输出格式不支持音色调节'],
+    [{ format: 'mp3', voiceModify: { pitch: 101 } }, '音色调节参数超出当前模型允许范围'],
+    [{ format: 'mp3', voiceModify: { pitch: 0.5 } }, '音色调节参数超出当前模型允许范围'],
+    [
+      { format: 'mp3', voiceModify: { soundEffects: 'robotic' } },
+      '音色调节参数超出当前模型允许范围',
+    ],
+    [{ format: 'mp3', emotion: 'unverified' }, '当前配音模型不支持所选情绪'],
+  ] as const) {
     const denied = await call('/jobs', 'POST', { ...f.body, parameters });
     expect(denied.status).toBe(400);
-    expect(await denied.json()).toMatchObject({ error: { code: 'AUDIO_PARAMETERS_INVALID' } });
+    expect(await denied.json()).toMatchObject({
+      error: { code: 'AUDIO_PARAMETERS_INVALID', message },
+    });
   }
   expect(f.submit).not.toHaveBeenCalled();
   f.inspect.mockImplementationOnce(async (input) => ({

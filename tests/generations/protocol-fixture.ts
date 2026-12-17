@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   imageOutputIndex,
   imageOutputKey,
-  validateImageInputByRoute,
+  diagnoseImageInputByRoute,
   validateImageRouteConfig,
   type ImageAssetRef,
   type ImageDriver,
@@ -164,11 +164,11 @@ export function registerVendorRoutingCases() {
       );
       expect(validateImageRouteConfig(validSeedream5)).toBe(true);
       expect(
-        validateImageInputByRoute(
+        diagnoseImageInputByRoute(
           { model: 'doubao-seedream-5.0-lite', prompt: 'poster', n: 15, size: '2K' },
           validSeedream5,
         ),
-      ).toBe(true);
+      ).toBeNull();
       expect(
         validateImageRouteConfig({ ...validSeedream5, submitPath: '/v1/images/generations' }),
       ).toBe(false);

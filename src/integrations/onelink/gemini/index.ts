@@ -1,6 +1,6 @@
 import {
   imageReferencesWithinBudget,
-  validateImageInputByRoute,
+  diagnoseImageInputByRoute,
 } from '../../../generations/image/contracts.ts';
 import type { ImageInput, ImageRouteConfig } from '../../../generations/image/contracts.ts';
 import type { ImageRequestTarget } from '../../outbound/image.ts';
@@ -104,7 +104,11 @@ export async function submitGeminiImage(
   read?: ReadImage,
 ): Promise<ImageSubmission> {
   const url = target.submitUrl(route.submitPath, input.model);
-  if (!url || !validateImageInputByRoute(input, route) || !imageReferencesWithinBudget(input))
+  if (
+    !url ||
+    diagnoseImageInputByRoute(input, route) !== null ||
+    !imageReferencesWithinBudget(input)
+  )
     return invalid;
   const body = await requestBody(route, input, signal, read).catch(() => undefined);
   if (!body || signal.aborted) return invalid;

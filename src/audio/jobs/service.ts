@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { AudioError, audioText, audioParameters } from '../contracts.ts';
+import { AUDIO_TEXT_BYTES, AudioError, audioText, audioParameters } from '../contracts.ts';
 import type {
   AudioAdmission,
   AudioCapabilities,
@@ -17,7 +17,12 @@ import { ProviderError } from '../../providers/contracts.ts';
 import { VoiceError } from '../voices/contracts.ts';
 import type { VoiceRow } from '../voices/contracts.ts';
 import type { ProviderService } from '../../providers/service.ts';
-import { checkWorkbenchAudioMarkers, cloneMetadata, VOICE_PREVIEW_TEXT } from '../workbench.ts';
+import {
+  checkWorkbenchAudioMarkers,
+  cloneMetadata,
+  invalidAudioMarker,
+  VOICE_PREVIEW_TEXT,
+} from '../workbench.ts';
 import { AssetError } from '../../assets/contracts.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
 import type { AudioBusinessHistory, AudioStore, AudioJobViewRow } from './store.ts';
@@ -107,8 +112,7 @@ export function decodeAudioCreate(value: unknown, source: 'workbench' | 'tool') 
   if (typeof modelRef !== 'string' || body.mode !== 'standard')
     throw new AudioError(400, 'BODY_INVALID');
   const text = audioText(body.text);
-  if (source === 'workbench' && /\{[^{}]*\}/u.test(text))
-    throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_TEXT_MARKER_INVALID');
+  if (source === 'workbench' && /\{[^{}]*\}/u.test(text)) throw invalidAudioMarker();
   const params = parameterInput(body.parameters, source === 'workbench');
   return { requestId, modelRef, voiceRef, text, params, hash: digest('tts', body, params) };
 }
@@ -400,9 +404,12 @@ export function createAudioJobService(
     if (body.sampleAuthorization !== true)
       throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_AUTHORIZATION_REQUIRED');
     if (typeof modelRef !== 'string') throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
-    const name = audioText(body.name, 100, 1000);
+    const name = audioText(body.name, 100, 1000, '音色名称');
     const metadata = source === 'workbench' ? cloneMetadata(body) : undefined;
-    const text = metadata === undefined ? audioText(body.auditionText, 1000) : VOICE_PREVIEW_TEXT;
+    const text =
+      metadata === undefined
+        ? audioText(body.auditionText, 1000, AUDIO_TEXT_BYTES, '试听文本')
+        : VOICE_PREVIEW_TEXT;
     const hash = digest('clone', metadata === undefined ? body : { ...body, ...metadata });
     const reply = async (row: RequestRow, created = false) => {
       if (row.digest !== hash) throw new AudioError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
@@ -428,7 +435,12 @@ export function createAudioJobService(
           throw new AudioError(HTTP_STATUS.TOO_MANY_REQUESTS, 'AUDIO_CONCURRENCY_LIMIT');
         admission = await providers.snapshotAudio(actor, modelRef, 'clone');
         const capabilities = admission.capabilities;
-        audioText(text, Math.min(1000, capabilities.textMaxCodePoints), capabilities.textMaxBytes);
+        audioText(
+          text,
+          Math.min(1000, capabilities.textMaxCodePoints),
+          capabilities.textMaxBytes,
+          '试听文本',
+        );
         sample = await freezeSample(actor.userId, sampleAssetId, capabilities);
         if (
           expectedSampleFingerprint !== undefined &&
@@ -671,8 +683,8 @@ export function createAudioJobService(
           result.sample = {
             assetId,
             authorized: true,
-            name: audioText(sample.name, 100, 1000),
-            auditionText: audioText(sample.auditionText, 1000),
+            name: audioText(sample.name, 100, 1000, '音色名称'),
+            auditionText: audioText(sample.auditionText, 1000, AUDIO_TEXT_BYTES, '试听文本'),
             fingerprint: audioSampleFingerprint(frozen),
           };
         }

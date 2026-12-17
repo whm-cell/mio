@@ -89,6 +89,7 @@ it('rejects granted media consumption before admission and keeps recipient-owned
   const { canvasId } = (await operation()).result;
   const recipient = 'canvases/' + canvasId;
   const draft = await (await bob(recipient)).json();
+  expect(draft.document.records[0]).toMatchObject({ id: 'item-1', props: { assetId: directId } });
   const binds = [
     {
       id: 'image-link',
@@ -117,6 +118,7 @@ it('rejects granted media consumption before admission and keeps recipient-owned
           records: [
             ...draft.document.records,
             node('image-target', 'image'),
+            node('image-saved', 'image', { attached: { assetId: directId } }),
             node('video-linked', 'video'),
             node('video-saved', 'video', { attached: { assetId: directId } }),
             node('video-explicit', 'video'),
@@ -145,8 +147,9 @@ it('rejects granted media consumption before admission and keeps recipient-owned
     });
 
   for (const response of [
-    await execute('item-1', image),
     await execute('image-target', image),
+    await execute('image-saved', { ...image, operation: 'image.edit' }),
+    await execute('item-1', { ...image, parameters: { prompt, imageAssetIds: [directId] } }),
     await execute('owned', {
       ...image,
       operation: 'image.edit',
@@ -198,15 +201,28 @@ it('rejects granted media consumption before admission and keeps recipient-owned
     ).rowCount,
   ).toBe(0);
 
-  const submitted = await execute('owned', image);
-  expect(submitted.status).toBe(202);
-  expect(
-    (
-      await f.pool.query('SELECT prepared FROM mio_canvas_executions WHERE owner_id=$1', [
-        f.otherId,
-      ])
-    ).rows,
-  ).toMatchObject([
-    { prepared: { inputAssetIds: [ownedId], parameters: { imageAssetIds: [ownedId] } } },
-  ]);
+  const admitted = async (nodeId: string, input: object) => {
+    const response = await execute(nodeId, input);
+    expect(response.status, await response.clone().text()).toBe(202);
+    const { executionId } = await response.json();
+    const { rows } = await f.pool.query(
+      'SELECT prepared FROM mio_canvas_executions WHERE owner_id=$1 AND id=$2',
+      [f.otherId, executionId],
+    );
+    return rows[0].prepared;
+  };
+  for (const nodeId of ['item-1', 'owned', 'image-saved']) {
+    const prepared = await admitted(nodeId, image);
+    expect(prepared.operation).toBe('image.generate');
+    expect(prepared.inputAssetIds).toEqual([]);
+    expect(prepared.selectedSlots).toEqual([]);
+    expect(prepared.parameters).toEqual({ operation: 'generate' });
+  }
+  const explicit = await admitted('owned', {
+    ...image,
+    parameters: { prompt, imageAssetId: ownedId },
+  });
+  expect(explicit.inputAssetIds).toEqual([ownedId]);
+  expect(explicit.parameters).toEqual({ operation: 'generate', imageAssetIds: [ownedId] });
+  expect(provider).not.toHaveBeenCalled();
 });

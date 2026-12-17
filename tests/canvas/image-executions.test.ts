@@ -255,6 +255,95 @@ it('preflights outpaint and dispatches only the explicit source and frozen pixel
   }
 }, 15000);
 
+it('never reuses a displayed or selected output on redraw and sends the selected history only downstream', async () => {
+  const f = await generationFixture('doubao-seedream-5.0-lite');
+  let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
+  try {
+    const images = await f.start();
+    api = await serveCanvas(f.database.url, f.actor, randomUUID(), false, undefined, images);
+    const { firstCanvasId } = await api.project();
+    const path = 'canvases/' + firstCanvasId;
+    const { assetId } = await f.addImageSource();
+    await f.pool.query("UPDATE mio_assets SET staging_key='mio/staging/'||id WHERE id=$1", [
+      assetId,
+    ]);
+    const saved = await api.request(path, 'PATCH', {
+      requestId: randomUUID(),
+      baseRevision: 0,
+      document: {
+        ...document([node('source', 'image', { assetId }), node('linked', 'image', { assetId })]),
+        businessBindings: [bound('source', 'linked', 'reference', 0)],
+      },
+    });
+    expect(saved.status, await saved.clone().text()).toBe(200);
+
+    const generate = async (
+      nodeId: string,
+      expectedOutputVersion: number,
+      references: string[],
+      n = 1,
+    ) => {
+      const response = await api!.request(path + '/executions', 'POST', {
+        requestId: randomUUID(),
+        baseRevision: 1,
+        nodeId,
+        expectedOutputVersion,
+        operation: 'image.generate',
+        modelRef: f.asyncModelRef,
+        parameters: { prompt: '海边的小屋', n },
+      });
+      expect(response.status, await response.clone().text()).toBe(202);
+      const { executionId } = await response.json();
+      const { rows } = await f.pool.query(
+        'SELECT prepared FROM mio_canvas_executions WHERE id=$1',
+        [executionId],
+      );
+      const { prepared } = rows[0];
+      expect(prepared.operation).toBe('image.generate');
+      expect(prepared.inputAssetIds).toEqual(references);
+      expect(prepared.parameters).toEqual({
+        operation: 'generate',
+        n,
+        ...(references.length ? { imageAssetIds: references } : {}),
+      });
+      const read = async () => (await api!.request(path + '/executions/' + executionId)).json();
+      await expect.poll(async () => (await read()).status, { timeout: 7000 }).toBe('succeeded');
+      const result = await read();
+      expect(result.outputs).toHaveLength(n);
+      return result;
+    };
+    const select = async (resultId: string, expectedOutputVersion: number) => {
+      const response = await api!.request(path + '/nodes/source/current-result', 'PUT', {
+        requestId: randomUUID(),
+        expectedOutputVersion,
+        resultId,
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        currentResultId: resultId,
+        outputVersion: expectedOutputVersion + 1,
+      });
+    };
+
+    const first = (await generate('source', 0, [])).outputs[0];
+    const second = (await generate('source', 1, [])).outputs[0];
+    await generate('source', 2, []);
+    await select(first.resultId, 3);
+    await generate('source', 4, [], 4);
+
+    await select(second.resultId, 5);
+    for (const version of [0, 1, 2]) {
+      const result = await generate('linked', version, [second.assetId]);
+      expect(result.usedInputs).toEqual([
+        { nodeId: 'source', resultId: second.resultId, outputVersion: 6 },
+      ]);
+    }
+  } finally {
+    await api?.stopExecutions();
+    await f.close();
+  }
+}, 20000);
+
 it('freezes ordered selected sources, materializes four outputs, and preserves a manual selection on late settlement', async () => {
   const f = await generationFixture();
   const gate = Promise.withResolvers<void>();
@@ -704,13 +793,17 @@ it('repaints only the selected pixels of a single canvas image', async () => {
     const path = 'canvases/' + firstCanvasId;
     const source = await f.addImageSource();
     const mask = await f.addImageSource(await canvasMask());
+    const displayed = await f.addImageSource();
     await f.pool.query("UPDATE mio_assets SET staging_key='mio/staging/'||id WHERE owner_id=$1", [
       f.actor.userId,
     ]);
     const updated = await api.request(path, 'PATCH', {
       requestId: randomUUID(),
       baseRevision: 0,
-      document: document([node('paint', 'image', { references: [{ assetId: source.assetId }] })]),
+      document: document([
+        node('paint', 'image', { references: [{ assetId: source.assetId }] }),
+        node('explicit', 'image', { assetId: displayed.assetId }),
+      ]),
     });
     expect(updated.status, await updated.clone().text()).toBe(200);
     const red = await sharp({ create: { width: 3, height: 2, channels: 4, background: '#ff0000' } })
@@ -747,6 +840,31 @@ it('repaints only the selected pixels of a single canvas image', async () => {
     const output = vi.mocked(f.objects.putImage!).mock.calls[0]![1];
     const row = Buffer.from([119, 153, 187, 255, 255, 0, 0, 255, 119, 153, 187, 255]);
     expect(await sharp(output).raw().toBuffer()).toEqual(Buffer.concat([row, row]));
+
+    const edit = await api.request(path + '/executions', 'POST', {
+      requestId: randomUUID(),
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      nodeId: 'explicit',
+      operation: 'image.edit',
+      parameters: { prompt: '消除笔', imageAssetId: source.assetId, maskAssetId: mask.assetId },
+    });
+    expect(edit.status, await edit.clone().text()).toBe(202);
+    const { executionId: editId } = await edit.json();
+    const { rows } = await f.pool.query('SELECT prepared FROM mio_canvas_executions WHERE id=$1', [
+      editId,
+    ]);
+    expect(rows[0].prepared).toMatchObject({
+      operation: 'image.edit',
+      inputAssetIds: [source.assetId, mask.assetId],
+      selectedSlots: [],
+      parameters: { operation: 'edit', imageAssetIds: [source.assetId], maskAssetId: mask.assetId },
+    });
+    await expect
+      .poll(async () => (await api!.request(path + '/executions/' + editId)).json(), {
+        timeout: 7000,
+      })
+      .toMatchObject({ status: 'succeeded' });
   } finally {
     await api?.stopExecutions();
     await f.close();
@@ -1034,7 +1152,7 @@ it('recovers an image with a durable upstream identity through query only', asyn
       expectedOutputVersion: 0,
       operation: 'image.generate',
       modelRef: f.asyncModelRef,
-      parameters: { prompt: '只查询原任务' },
+      parameters: { prompt: '只查询原任务', imageAssetIds: [reference.assetId] },
     });
     expect(response.status).toBe(202);
     const accepted = await response.json();
@@ -1064,6 +1182,9 @@ it('recovers an image with a durable upstream identity through query only', asyn
       expect(recovering.status).toBe(202);
       await expect.poll(async () => (await detail()).status, { timeout: 6000 }).toBe('succeeded');
       expect(f.asyncTransport.submit).toHaveBeenCalledTimes(1);
+      expect(f.asyncTransport.submit.mock.calls[0]![0].images).toMatchObject([
+        { assetId: reference.assetId },
+      ]);
       expect(f.asyncTransport.query).toHaveBeenCalledTimes(2);
       expect(f.asyncTransport.query.mock.calls[1]![2]).toBe('original-upstream-task');
     } finally {

@@ -344,6 +344,69 @@ it.each([{}, { references: [] }])(
   },
 );
 
+it('excludes the displayed video from full mode and keeps explicit, linked and nested inputs', async () => {
+  const f = await nativeCanvasFixture();
+  const displayed = await f.asset(f.ownerId, 'video/mp4');
+  const nested = await f.asset();
+  const explicit = await f.asset();
+  const saved = await f.api.request(f.path, 'PATCH', {
+    requestId: randomUUID(),
+    baseRevision: 1,
+    document: {
+      ...document([
+        node('ordinary', 'image'),
+        node('plain', 'video', { assetId: displayed }),
+        node('mixed', 'video', { assetId: displayed, attached: { assetId: nested } }),
+      ]),
+      businessBindings: [
+        {
+          id: 'link',
+          fromId: 'ordinary',
+          toId: 'mixed',
+          role: 'reference',
+          order: 0,
+          enabled: true,
+        },
+      ],
+    },
+  });
+  expect(saved.status, await saved.clone().text()).toBe(200);
+  const prompt = '海面上的月光';
+  const generate = async (nodeId: string, parameters: object) => {
+    const response = await f.api.request(f.executionURL, 'POST', {
+      requestId: randomUUID(),
+      nodeId,
+      operation: 'video.generate',
+      baseRevision: 2,
+      expectedOutputVersion: 0,
+      modelRef,
+      expectedCapabilitiesVersion: capabilities,
+      parameters: { mode: 'full', prompt, ...parameters },
+    });
+    expect(response.status, await response.clone().text()).toBe(202);
+    const { executionId } = await response.json();
+    const { rows } = await f.pool.query('SELECT prepared FROM mio_canvas_executions WHERE id=$1', [
+      executionId,
+    ]);
+    const { prepared } = rows[0];
+    expect(prepared.operation).toBe('video.generate');
+    return prepared;
+  };
+  const plain = await generate('plain', {});
+  expect(plain.inputAssetIds).toEqual([]);
+  expect(plain.request.parameters).toEqual({ mode: 'full', prompt });
+
+  const mixed = await generate('mixed', {
+    references: [{ assetId: explicit, mediaType: 'image' }],
+  });
+  expect(mixed.inputAssetIds).toEqual([explicit, f.ordinaryId, nested]);
+  expect(mixed.request.parameters.references).toEqual([
+    { assetId: explicit, mediaType: 'image' },
+    { assetId: f.ordinaryId, mediaType: 'image' },
+    { assetId: nested, mediaType: 'image' },
+  ]);
+});
+
 it('omits immutable video source text during admission and rechecks source identity, presence, size and grants', async () => {
   const f = await nativeCanvasFixture();
   const input = {

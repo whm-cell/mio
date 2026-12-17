@@ -34,6 +34,7 @@ import type {
   ShotFinalInput,
   ShotPatchInput,
   ShotRevisionInput,
+  ShotRow,
   StoryboardImportInput,
   StoryboardOrderInput,
   StoryboardRestoreInput,
@@ -315,6 +316,27 @@ export class StoryboardEditor {
           )
         ).rows,
       };
+    });
+  }
+
+  batchCandidates(ownerId: string, shotIds: readonly string[]) {
+    return this.store.db.read(async (client) => {
+      type Summary = Pick<ShotRow, 'revision' | 'finalImageCandidateId' | 'finalVideoCandidateId'>;
+      const { rows } = await client.query<Summary & { id: string }>(
+        `SELECT id,revision,final_image_candidate_id AS "finalImageCandidateId",
+           final_video_candidate_id AS "finalVideoCandidateId"
+         FROM mio_drama_shots WHERE owner_id=$1 AND id=ANY($2::uuid[])`,
+        [ownerId, shotIds],
+      );
+      const shots: Record<string, Summary & { items: ShotCandidate[] }> = {};
+      for (const { id, ...summary } of rows) shots[id] = { ...summary, items: [] };
+      const candidates = await client.query<ShotCandidate>(
+        `SELECT ${shotCandidateColumns} FROM mio_drama_shot_candidates
+         WHERE owner_id=$1 AND shot_id=ANY($2::uuid[]) ORDER BY shot_id,created_at,id`,
+        [ownerId, Object.keys(shots)],
+      );
+      for (const item of candidates.rows) shots[item.shotId]!.items.push(item);
+      return { shots };
     });
   }
 

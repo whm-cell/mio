@@ -511,7 +511,7 @@ export function createMaterialService(
           const row = await store.removeLocal(owner, kind, id, revision);
           // Group tombstones are committed only once all members have been removed.
           return 'group_type' in row
-            ? { group: groupView({ ...row, material_count: 0 }) }
+            ? { group: groupView({ ...row, material_count: 0, cover_materials: [] }) }
             : { material: materialView(row) };
         }
         if (kind === 'group')

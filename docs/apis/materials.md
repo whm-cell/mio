@@ -12,7 +12,9 @@
 
 已登录接口的 `error.message` 和本人认证会话的 `errorMessage` 可返回经脱敏清洗的上游错误说明。仅提取匹配的火山方舟 OpenAPI 信封中的 `ResponseMetadata.Error.Message` 或 OneLink 网关直接拒绝时的 `error.message`。说明按纯文本展示，超过 300 个 Unicode 码点时保留前 300 个并追加省略号“…”。没有可公开的说明时，同步错误的 `message` 回退到 `code`，会话的 `errorMessage` 为 `null`。错误说明可保留供应商附带的请求编号。不得返回完整上游原始响应、密钥、Token、密文、上游资源 ID（`group-*`、`asset-*`）或签名 URL。公开手机回调页仅返回固定脱敏 HTML，不展示上游错误说明。
 
-`GroupView={groupId,type,name,authStatus,state,revision,materialCount,lastSyncedAt,lastSyncStatus,lastSyncErrorCode}`；type 为 real/aigc，authStatus 为 verified/not_applicable，state 为 creating/ready/unknown/deleting/deleted/failed，lastSyncStatus 为 running/succeeded/failed/null。`MaterialView={materialId,groupId,sourceAssetId,assetType,name,state,revision,lastSyncedAt,errorCode,pollAfterMs}`，assetType 为 image 或 video，state 为 registering/processing/active/rejected/unknown/deleting/deleted/failed；remote-only 来源 sourceAssetId 为 null，当前无预览 URL，processing 的 pollAfterMs 为 4000，其他为 0。`OperationView={operationId,kind,state,resultLocalId,errorCode,pollAfterMs}`，kind 只允许 create_group/register_material/delete_material_upstream/delete_group_upstream，state 为 creating/deleting/succeeded/failed/unknown，creating/deleting 的 pollAfterMs 为 3000，其他为 0。unknown 建组或素材登记已保存确切上游 ID 时可通过原 operation 精确复核恢复；无 ID 须人工核对，不能换 requestId 自动重发。
+`GroupView={groupId,type,name,authStatus,state,revision,materialCount,coverMaterials,lastSyncedAt,lastSyncStatus,lastSyncErrorCode}`；type 为 real/aigc，authStatus 为 verified/not_applicable，state 为 creating/ready/unknown/deleting/deleted/failed，lastSyncStatus 为 running/succeeded/failed/null。`MaterialView={materialId,groupId,sourceAssetId,assetType,name,state,revision,lastSyncedAt,errorCode,pollAfterMs}`，assetType 为 image 或 video，state 为 registering/processing/active/rejected/unknown/deleting/deleted/failed；remote-only 来源 sourceAssetId 为 null，当前无预览 URL，processing 的 pollAfterMs 为 4000，其他为 0。`OperationView={operationId,kind,state,resultLocalId,errorCode,pollAfterMs}`，kind 只允许 create_group/register_material/delete_material_upstream/delete_group_upstream，state 为 creating/deleting/succeeded/failed/unknown，creating/deleting 的 pollAfterMs 为 3000，其他为 0。unknown 建组或素材登记已保存确切上游 ID 时可通过原 operation 精确复核恢复；无 ID 须人工核对，不能换 requestId 自动重发。
+
+`coverMaterials` 为只读数组，每项仅含本地 `materialId` 和 `assetType`（`image` 或 `video`）。`ready` 组先按 `created_at DESC, id DESC` 取最近两条未删除素材，再按原顺序保留其中 `active` 的项，不用更早的素材补足。其他组状态均返回 `[]`。`materialCount` 仍统计组内所有未删除素材。
 
 本地 PG 是组归属唯一权威，严禁枚举上游共享组池或按名称认领。非空 `(provider_type,upstream_group_id)` 与 `(provider_type,upstream_asset_id)` 全局唯一，墓碑保留唯一身份。只对本人已知组执行组内同步；凭据轮换保留归属和历史，新出站使用 owner 当前启用且非 rejected 的账号级凭据，不依赖目录或模型。资源 403 不拒绝整个 provider，也不删除资源；仅匹配的 OpenAPI 信封中 HTTP 404 与 `ResourceNotFound` 同时成立才表示上游资源不存在。网关直接返回的 404 按 503 UPSTREAM_REJECTED 处理，不能据此删除本地资源。
 
@@ -44,7 +46,7 @@ Seedance `full` 模式可以按[视频生成 HTTP 契约](compute.md#post-apiv1g
 
 错误：参数或游标非法 400；其余见共同约定。
 
-副作用：只读本地 PG 与素材计数，不解密、不联网，不逐卡同步。
+副作用：在同一条本地 PG 查询中读取分组、素材计数和封面，不解密、不联网，不逐卡同步。
 
 ## GET /api/v1/materials/groups/{id}
 
@@ -56,7 +58,7 @@ Seedance `full` 模式可以按[视频生成 HTTP 契约](compute.md#post-apiv1g
 
 错误：他人或已删除组统一 404 MATERIAL_NOT_FOUND；其余见共同约定。
 
-副作用：只读本人本地组和素材计数，不解密或联网。
+副作用：只读本人本地组、素材计数和封面，不解密或联网。
 
 ## PATCH /api/v1/materials/groups/{id}
 

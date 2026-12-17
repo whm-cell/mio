@@ -1005,6 +1005,18 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 副作用：analyze 只给出方案。确认后的 execute 按每镜分析结果约束字段赋值和清空，省略的字段及未选镜头原样保留。execute 按生成质量门禁检查本次修改的文本，保留必留主体提及。逐镜硬参数检查选定范围，镜数和总时长计入未选及未改镜头，按整集结果验收。硬要求未满足时沿生成端的失败规则处理。版本和分集仍匹配时，同事务更新目标镜头。短时间内尚未结算时以同一 taskId 查询，任务继续单次执行。
 
+## POST /api/v1/drama-shots/candidates/batch
+
+身份：当前登录用户，按镜头归属读取，保留版本及归档可读。
+
+输入：仅接受 `{shotIds:string[]}`，无查询参数。数组非空，每项为小写 UUID v4，去重后最多 100 个。
+
+成功：200 `{shots:Record<string,{revision:number,finalImageCandidateId:string|null,finalVideoCandidateId:string|null,items:ShotCandidate[]}>}`。以镜头 ID 为键，每镜候选按创建时间、ID 升序排列，与单镜 GET 一致。本人无候选的镜头保留 `items:[]`。不存在或属于其他账号的镜头一律省略，全部省略时返回 `{"shots":{}}`。
+
+错误：空数组、元素非法、额外字段或去重后超限返回 400 BODY_INVALID。查询参数返回 400 QUERY_INVALID。
+
+副作用：在同一只读快照内批量查询本人镜头和候选，不修改定稿或修订号。
+
 ## GET /api/v1/drama-shots/{shotId}/candidates
 
 身份：项目所有者，保留版本及归档可读。

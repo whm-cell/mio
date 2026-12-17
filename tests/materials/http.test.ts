@@ -122,6 +122,7 @@ it('enforces Cookie/Origin/JSON/strict fields, owner filtering, pagination and f
   expect(firstPage.status).toBe(200);
   const first = (await firstPage.json()) as Awaited<ReturnType<typeof f.service.groups>>;
   expect(first.items).toEqual([result.group]);
+  expect(first.items[0]!.coverMaterials).toEqual([]);
   expect(JSON.parse(Buffer.from(first.nextCursor!, 'base64url').toString())).toEqual({
     createdAt: '2026-11-20T00:00:00.123456Z',
     id,
@@ -151,6 +152,17 @@ it('enforces Cookie/Origin/JSON/strict fields, owner filtering, pagination and f
   f.add(group.upstream_group_id!);
   expect((await call(`/groups/${id}/sync`, 'POST', {})).status).toBe(200);
   const row = (await f.store.materials(f.actor.userId, id, 20))[0]!;
+  const upstreamCalls = f.transport.mock.calls.length;
+  const groups = (await (await call('/groups')).json()) as Awaited<
+    ReturnType<typeof f.service.groups>
+  >;
+  expect(groups.items.map((item) => item.coverMaterials)).toEqual([
+    [{ materialId: row.id, assetType: 'image' }],
+    [],
+  ]);
+  const other = await call('/groups', 'GET', undefined, { cookie: 'session=other' });
+  expect(await other.json()).toEqual({ items: [], nextCursor: null });
+  expect(f.transport).toHaveBeenCalledTimes(upstreamCalls);
   f.override(async (action) =>
     action === 'GetAsset' ? envelope(action, {}, 403, 'Forbidden') : undefined,
   );

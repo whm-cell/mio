@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { Client } from 'pg';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { registerAssetHistory } from '../../src/asset-library/history.ts';
 import { transaction } from '../../src/generations/transaction.ts';
@@ -49,9 +50,10 @@ const defaults = {
   durationSeconds: 4,
 };
 
-async function projectEpisode() {
+async function projectEpisode(cookie = f.owner.cookie) {
+  const create = (path: string, body: object) => call(path, body, 'POST', cookie);
   const project = await json<ProjectRow>(
-    await call('/api/v1/drama-projects', {
+    await create('/api/v1/drama-projects', {
       ...requestId(),
       name: '分镜场景',
       visualStyle: '水墨',
@@ -62,7 +64,7 @@ async function projectEpisode() {
   );
   const projectPath = '/api/v1/drama-projects/' + project.id;
   const episode = await json<EpisodeRow>(
-    await call(projectPath + '/episodes', {
+    await create(projectPath + '/episodes', {
       ...requestId(),
       episodeNumber: 1,
       title: '第一集',
@@ -78,6 +80,84 @@ type CurrentBoard = {
   shots: (ShotRow & { finalImageAssetId: string | null; finalVideoAssetId: string | null })[];
 };
 const shotPath = (id: string) => '/api/v1/drama-shots/' + id;
+
+it('batches owned candidate lists in two reads, keeping empty shots and omitting foreign and missing IDs', async () => {
+  const { episodePath } = await projectEpisode();
+  const other = await projectEpisode(f.other.cookie);
+  const first = await json<ShotRow>(
+    await call(episodePath + '/shots', { ...requestId(), ...defaults }),
+    201,
+  );
+  const empty = await json<ShotRow>(
+    await call(episodePath + '/shots', {
+      ...requestId(),
+      ...defaults,
+      shotNumber: 2,
+      baseRevision: 1,
+    }),
+    201,
+  );
+  const foreign = await json<ShotRow>(
+    await call(
+      other.episodePath + '/shots',
+      { ...requestId(), ...defaults },
+      'POST',
+      f.other.cookie,
+    ),
+    201,
+  );
+  const path = shotPath(first.id);
+  for (const baseRevision of [1, 2]) {
+    await json(
+      await call(path + '/candidates', {
+        ...requestId(),
+        baseRevision,
+        assetId: await f.asset(),
+        mediaType: 'image',
+        source: 'project_upload',
+      }),
+      201,
+    );
+  }
+  const single = await json<{ items: { id: string }[] }>(await call(path + '/candidates'));
+  await json(
+    await call(
+      path + '/final',
+      {
+        ...requestId(),
+        baseRevision: 3,
+        mediaType: 'image',
+        candidateId: single.items[1]!.id,
+      },
+      'PUT',
+    ),
+  );
+  const expected = {
+    [first.id]: await json(await call(path + '/candidates')),
+    [empty.id]: await json(await call(shotPath(empty.id) + '/candidates')),
+  };
+  const batch = '/api/v1/drama-shots/candidates/batch';
+  const missing = randomUUID();
+  const shotIds = [foreign.id, empty.id, first.id, missing, first.id];
+  const queries = vi.spyOn(Client.prototype, 'query');
+  try {
+    expect(await json(await call(batch, { shotIds }))).toEqual({ shots: expected });
+    const reads = queries.mock.calls
+      .map(([sql]) => String(sql))
+      .filter((sql) => /FROM mio_drama_(shots|shot_candidates)\b/.test(sql));
+    expect(reads).toHaveLength(2);
+    expect(reads[0]).toContain('FROM mio_drama_shots');
+    expect(reads[1]).toContain('FROM mio_drama_shot_candidates');
+  } finally {
+    queries.mockRestore();
+  }
+  expect(
+    await json(await call(batch, { shotIds: [first.id, missing] }, 'POST', f.other.cookie)),
+  ).toEqual({ shots: {} });
+  expect(await json(await call(shotPath(foreign.id) + '/candidates'), 404)).toMatchObject({
+    error: { code: 'SHOT_NOT_FOUND' },
+  });
+});
 
 it('publishes three scripted episodes, selects the project subject, generates a storyboard and reopens it', async () => {
   await runStoryboardMilestone(f);

@@ -106,6 +106,8 @@ import type {
 import { MEDIA_MAX_ITEMS } from '@mio/compute-contracts';
 import type { ShotVideoEditInput, ShotVideoGenerationInput } from './shot-video-contracts.ts';
 
+const MAX_BATCH_CANDIDATE_SHOTS = 100;
+
 function invalid(): never {
   throw new RequestBodyError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
 }
@@ -1576,6 +1578,7 @@ type Kind =
   | 'shot-create'
   | 'shot'
   | 'shot-copy'
+  | 'shot-candidates-batch'
   | 'shot-candidates'
   | 'shot-candidate'
   | 'shot-final'
@@ -1627,6 +1630,8 @@ function storyboardRoute(path: string): Route | undefined {
         ? { kind: 'storyboard-restore', id, childId: source, methods: ['POST'] }
         : { kind: 'storyboard-version', id, childId: source, methods: ['GET'] };
   }
+  if (path === '/api/v1/drama-shots/candidates/batch')
+    return { kind: 'shot-candidates-batch', id: '', methods: ['POST'] };
   const shot = path.match(/^\/api\/v1\/drama-shots\/([^/]+)(?:\/([^/]+)(?:\/([^/]+))?)?$/);
   if (!shot?.[1] || !isUuidV4(shot[1])) return;
   const [, id, action, child] = shot;
@@ -1947,6 +1952,16 @@ async function dispatch(
       const input = revisionInput(body);
       return service.run((store) => store.storyboardEditor.copy(ownerId, id, input));
     }
+    case 'shot-candidates-batch': {
+      keys(body, ['shotIds']);
+      if (!Array.isArray(body.shotIds) || body.shotIds.length === 0) invalid();
+      const ids = new Set<string>();
+      for (const shotId of body.shotIds) {
+        ids.add(uuid(shotId));
+        if (ids.size > MAX_BATCH_CANDIDATE_SHOTS) invalid();
+      }
+      return service.run((store) => store.storyboardEditor.batchCandidates(ownerId, [...ids]));
+    }
     case 'shot-candidates':
       if (method === 'GET')
         return service.run((store) => store.storyboardEditor.candidates(ownerId, id));
@@ -2174,7 +2189,7 @@ export function createDramaHandler(
             ? ['succeeded', 'failed', 'cancelled'].includes((result as { state: string }).state)
               ? HTTP_STATUS.OK
               : HTTP_STATUS.ACCEPTED
-            : selected.kind === 'start-edit'
+            : selected.kind === 'start-edit' || selected.kind === 'shot-candidates-batch'
               ? HTTP_STATUS.OK
               : method === 'POST'
                 ? HTTP_STATUS.CREATED

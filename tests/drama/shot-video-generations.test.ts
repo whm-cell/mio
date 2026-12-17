@@ -1092,6 +1092,47 @@ it('bounds attempts on an archived episode and settles the remaining conflicts n
   }
 });
 
+it('returns the public rejection message on the native video, shot and task without recovery details', async () => {
+  const v = await nativeShotVideoFixture(f);
+  try {
+    const { shots } = await scene(v, async () => [shotFields(1)]);
+    const shot = shots[0]!;
+    const response = await f.api(
+      shotPath(shot.id) + '/video-generations',
+      {
+        requestId: randomUUID(),
+        baseRevision: shot.revision,
+        modelRef: v.modelRef,
+        expectedCapabilitiesVersion: v.capabilitiesVersion,
+        parameters: { mode: 'text_to_video' },
+      },
+      v.owner.cookie,
+    );
+    expect(response.status).toBe(202);
+    const task = (await response.json()) as PublicTask;
+    v.responses.push('failed');
+    await v.advance();
+    await v.advance();
+    const current = await status(v, task);
+    const error = {
+      errorCode: 'VIDEO_UPSTREAM_FAILED',
+      errorMessage: '视频参考素材比例不符合要求',
+    };
+    expect(current).toMatchObject({
+      state: 'failed',
+      ...error,
+      output: [{ status: 'failed', ...error }],
+    });
+    expect(current.output[0]).not.toHaveProperty('recovery');
+    expect((await v.native.get(v.actor, current.output[0]!.jobId!)).error).toEqual({
+      code: error.errorCode,
+      message: error.errorMessage,
+    });
+  } finally {
+    await v.close();
+  }
+});
+
 it('skips video finals, retains partial batch results and never re-submits an unknown native request', async () => {
   const v = await nativeShotVideoFixture(f);
   try {
@@ -1153,18 +1194,32 @@ it('skips video finals, retains partial batch results and never re-submits an un
       state: 'running',
       output: [
         { status: 'processing', candidateIds: [] },
-        { status: 'failed', errorCode: 'VIDEO_UPSTREAM_FAILED' },
+        {
+          status: 'failed',
+          errorCode: 'VIDEO_UPSTREAM_FAILED',
+          errorMessage: '视频参考素材比例不符合要求',
+        },
         { status: 'unknown', errorCode: 'VIDEO_SUBMISSION_UNKNOWN' },
       ],
     });
     await v.advanceNative();
     await v.runner.round();
     const final = await status(v, task);
-    expect(final.state).toBe('unknown');
+    expect(final).toMatchObject({ state: 'unknown', errorMessage: null });
     expect(final.output).toMatchObject([
       { shotId: shots[1]!.id, status: 'succeeded', candidateIds: [expect.any(String)] },
-      { shotId: shots[2]!.id, status: 'failed', errorCode: 'VIDEO_UPSTREAM_FAILED' },
-      { shotId: shots[3]!.id, status: 'unknown', errorCode: 'VIDEO_SUBMISSION_UNKNOWN' },
+      {
+        shotId: shots[2]!.id,
+        status: 'failed',
+        errorCode: 'VIDEO_UPSTREAM_FAILED',
+        errorMessage: '视频参考素材比例不符合要求',
+      },
+      {
+        shotId: shots[3]!.id,
+        status: 'unknown',
+        errorCode: 'VIDEO_SUBMISSION_UNKNOWN',
+        errorMessage: null,
+      },
     ]);
     expect(await (await f.api(route, request, v.owner.cookie)).json()).toMatchObject({
       id: task.id,
@@ -1201,7 +1256,8 @@ it('skips video finals, retains partial batch results and never re-submits an un
     await v.advance();
     expect(await status(v, late)).toMatchObject({
       state: 'conflicted',
-      output: [{ candidateIds: [] }],
+      errorMessage: null,
+      output: [{ candidateIds: [], errorMessage: null }],
     });
     expect(
       (

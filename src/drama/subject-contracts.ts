@@ -200,6 +200,7 @@ export interface SubjectImageResult {
   readonly status: 'pending' | 'processing' | 'succeeded' | 'failed' | 'unknown' | 'conflicted';
   readonly candidateIds: readonly string[];
   readonly errorCode: string | null;
+  readonly errorMessage?: string | null;
 }
 export type SubjectImageTaskRow = Omit<TaskRow, 'action' | 'input' | 'output' | 'modelRef'> &
   DramaImageTaskRoute & {

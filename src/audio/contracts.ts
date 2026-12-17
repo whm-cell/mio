@@ -129,9 +129,10 @@ export function audioParameters(
   for (const key of ['speed', 'volume', 'pitch'] as const) {
     const range = capabilities[key],
       entry = raw[key] === undefined ? range.default : raw[key];
-    if (typeof entry !== 'number' || !Number.isFinite(entry)) invalidParameters();
+    const label = { speed: '语速', volume: '音量', pitch: '音调' }[key];
+    if (typeof entry !== 'number' || !Number.isFinite(entry))
+      invalidParameters(`${label}需要填写有效数字`);
     if (entry < range.min || entry > range.max) {
-      const label = { speed: '语速', volume: '音量', pitch: '音调' }[key];
       invalidParameters(`${label}超出当前模型允许范围（${range.min} ~ ${range.max}）`);
     }
     if (key === 'pitch' && !Number.isInteger(entry))
@@ -147,16 +148,17 @@ export function audioParameters(
     });
   result.format = format as AudioFormat;
   if (raw.emotion !== undefined) {
-    if (typeof raw.emotion !== 'string') invalidParameters();
+    if (typeof raw.emotion !== 'string') invalidParameters('请重新选择配音情绪');
     if (!capabilities.emotions?.includes(raw.emotion))
       invalidParameters('当前配音模型不支持所选情绪');
     result.emotion = raw.emotion;
   }
   if (raw.voiceModify !== undefined) {
     const settings = raw.voiceModify;
-    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) invalidParameters();
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings))
+      invalidParameters('音色调节配置无效，请重新设置');
     const entries = Object.entries(settings);
-    if (!entries.length) invalidParameters();
+    if (!entries.length) invalidParameters('请至少设置一项音色调节参数或关闭音色调节');
     const spec = capabilities.voiceModify?.formats.includes(result.format)
       ? capabilities.voiceModify
       : null;
@@ -165,13 +167,13 @@ export function audioParameters(
     const outOfRange = '音色调节参数超出当前模型允许范围';
     for (const [key, value] of entries) {
       if (key === 'soundEffects') {
-        if (typeof value !== 'string') invalidParameters();
+        if (typeof value !== 'string') invalidParameters('请重新选择音效');
         if (!spec) invalidParameters(unsupported);
         if (!spec.soundEffects.includes(value)) invalidParameters(outOfRange);
         effects.soundEffects = value;
       } else {
         if (key !== 'pitch' && key !== 'intensity' && key !== 'timbre') invalidParameters();
-        if (typeof value !== 'number') invalidParameters();
+        if (typeof value !== 'number') invalidParameters('音色调节参数需要填写整数');
         if (!spec) invalidParameters(unsupported);
         if (!Number.isInteger(value) || value < spec[key].min || value > spec[key].max)
           invalidParameters(outOfRange);

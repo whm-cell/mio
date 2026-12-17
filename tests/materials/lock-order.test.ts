@@ -74,7 +74,14 @@ it('serializes failure and registration completion at accounting before the grou
     ).rows[0]!.pid;
     pending.push(
       observed(
-        failure.store.failOperation(f.actor.userId, op, true, 'UPSTREAM_RESULT_UNKNOWN', remote),
+        failure.store.failOperation(
+          f.actor.userId,
+          op,
+          true,
+          'UPSTREAM_RESULT_UNKNOWN',
+          null,
+          remote,
+        ),
       ),
     );
     const holder = await blockedBy(f, failure.name, pid);
@@ -163,7 +170,7 @@ it.each(['finishCreate', 'failOperation', 'finishDelete'] as const)(
           ? worker.store.finishCreate(f.actor.userId, op, 'group-00000000000001-abcde', null)
           : method === 'finishDelete'
             ? worker.store.finishDelete(f.actor.userId, op)
-            : worker.store.failOperation(f.actor.userId, op, true, 'UPSTREAM_RESULT_UNKNOWN'),
+            : worker.store.failOperation(f.actor.userId, op, true, 'UPSTREAM_RESULT_UNKNOWN', null),
       );
       await blockedBy(f, worker.name, pid);
       // An O-first implementation would fail NOWAIT, establishing the AB-BA edge.

@@ -65,7 +65,15 @@ it.each(['single image', 'mask', 'total references', 'repeated mask'] as const)(
             }),
           });
           expect(response.status).toBe(413);
-          expect(await response.json()).toMatchObject({ error: { code: 'IMAGE_REFERENCE_LIMIT' } });
+          expect(await response.json()).toMatchObject({
+            error: {
+              code: 'IMAGE_REFERENCE_LIMIT',
+              message:
+                kind === 'single image'
+                  ? '单张参考图或蒙版不能超过 16 MiB，请压缩后重试'
+                  : '参考图和蒙版合计不能超过 32 MiB，请减少或压缩图片',
+            },
+          });
         } finally {
           server.closeAllConnections();
           await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -204,6 +212,7 @@ it('finishes historical oversized ready jobs before reads or submission and neve
           expect(await service.getImage(f.actor, job.jobId)).toMatchObject({
             status: 'rejected',
             errorCode: 'IMAGE_REFERENCE_LIMIT',
+            errorMessage: expect.stringContaining('MiB'),
           });
         expect(claim.mock.calls.length).toBeGreaterThan(jobs.length + 1);
       },

@@ -26,6 +26,7 @@ export function voiceView(row: VoiceRow, generationEnabled: boolean) {
     ...(row.source === 'voice_cloning'
       ? {
           cloneStatus: row.clone_status,
+          errorMessage: row.error_message ?? null,
           notes: row.notes,
           errorCode:
             row.error_code && /^[A-Z0-9_]{1,64}$/.test(row.error_code) ? row.error_code : null,

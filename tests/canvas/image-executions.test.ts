@@ -111,6 +111,10 @@ it('upscales only the explicit source while freezing the linked text and output 
       expect(rejected.status).toBe(400);
       expect(await rejected.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
     }
+    const invalidSize = await submit({ ...body, parameters: { ...body.parameters, size: '1K' } });
+    expect(await invalidSize.json()).toMatchObject({
+      error: { code: 'BODY_INVALID', message: '请选择有效的超分档位（2K、3K、4K）' },
+    });
     const wrongVersion = await submit({ ...body, expectedOutputVersion: 1 });
     expect(wrongVersion.status).toBe(409);
     expect(await wrongVersion.json()).toMatchObject({ error: { code: 'OUTPUT_VERSION_CONFLICT' } });
@@ -219,6 +223,33 @@ it('preflights outpaint and dispatches only the explicit source and frozen pixel
       expect(rejected.status).toBe(400);
       expect(await rejected.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
     }
+    for (const [prompt, message] of [
+      [undefined, '请输入图片提示词'],
+      ['  ', '请输入图片提示词'],
+      [123, 'BODY_INVALID'],
+    ] as const) {
+      const response = await submit({ ...body, parameters: { ...body.parameters, prompt } });
+      expect(await response.json()).toMatchObject({ error: { code: 'BODY_INVALID', message } });
+    }
+    const oversized = await submit({
+      ...body,
+      parameters: { ...body.parameters, prompt: '图'.repeat(32001) },
+    });
+    expect(await oversized.json()).toMatchObject({
+      error: { code: 'BODY_TOO_LARGE', message: 'BODY_TOO_LARGE' },
+    });
+    for (const [geometryInput, message] of [
+      [{ ...geometry, left: -1 }, '当前图片模型不支持扩图或扩图边距设置无效'],
+      [{ ...geometry, top: 'bad' }, 'BODY_INVALID'],
+    ] as const) {
+      const invalidGeometry = await submit({
+        ...body,
+        parameters: { ...body.parameters, geometry: geometryInput },
+      });
+      expect(await invalidGeometry.json()).toMatchObject({
+        error: { code: 'BODY_INVALID', message },
+      });
+    }
     const unavailable = await submit(body);
     expect(unavailable.status).toBe(409);
     expect(await unavailable.json()).toMatchObject({ error: { code: 'SCENE_NOT_ENABLED' } });
@@ -277,6 +308,27 @@ it('never reuses a displayed or selected output on redraw and sends the selected
     });
     expect(saved.status, await saved.clone().text()).toBe(200);
 
+    for (const [parameters, message] of [
+      [{ prompt: ' ' }, '请填写图片提示词或连接包含文本的上游节点'],
+      [
+        { prompt: '海边', imageAssetId: assetId, imageAssetIds: [assetId] },
+        '单张参考图和参考图列表只能选择一种输入方式',
+      ],
+      [{ prompt: '海边', imageAssetIds: [assetId, assetId] }, '参考图片不能重复选择同一素材'],
+      [{ prompt: '海边', imageAssetIds: ['invalid'] }, 'BODY_INVALID'],
+    ] as const) {
+      const response = await api.request(path + '/executions', 'POST', {
+        requestId: randomUUID(),
+        baseRevision: 1,
+        nodeId: 'source',
+        expectedOutputVersion: 0,
+        operation: 'image.generate',
+        modelRef: f.asyncModelRef,
+        parameters,
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: { code: 'BODY_INVALID', message } });
+    }
     const generate = async (
       nodeId: string,
       expectedOutputVersion: number,

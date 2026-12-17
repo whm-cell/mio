@@ -138,16 +138,24 @@ export async function readDramaImportFile(
     (kind === 'xlsx_import'
       ? extension !== 'xlsx' || mime !== xlsxType
       : !scriptMimeTypes.get(extension)?.includes(mime))
-  )
+  ) {
+    const publicMessage =
+      kind === 'upload' && extension === 'doc'
+        ? '不支持 .doc 格式，请先转换为 .docx 再上传'
+        : undefined;
     throw new AssetLibraryError(
       HTTP_STATUS.BAD_REQUEST,
       'IMPORT_INVALID',
-      kind === 'upload' && extension === 'doc'
-        ? '不支持 .doc 格式，请先转换为 .docx 再上传'
-        : undefined,
+      publicMessage,
+      publicMessage ? { publicMessage } : undefined,
     );
-  if (file.size > maxBytes)
-    throw new AssetLibraryError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'IMPORT_TOO_LARGE');
+  }
+  if (file.size > maxBytes) {
+    const publicMessage = `导入文件超过 ${maxBytes / 1024 / 1024} MiB`;
+    throw new AssetLibraryError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'IMPORT_TOO_LARGE', publicMessage, {
+      publicMessage,
+    });
+  }
   if (!objects.readMedia)
     throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
   const read = objects.readMedia.bind(objects);

@@ -1,6 +1,7 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
+import { aggregateMedia } from './media-dispatch.ts';
 import type { ExpectedReferenceMedia } from '../asset-library/references.ts';
 import { loadDramaProjectMedia } from '../asset-library/project-files.ts';
 import type {
@@ -10,11 +11,7 @@ import type {
 import { DramaError } from './contracts.ts';
 import { syncDramaReferences } from './references.ts';
 import type { DramaReference } from './references.ts';
-import type {
-  MediaDispatch,
-  ShotMediaScope,
-  VoiceReferenceAssetLookup,
-} from './shot-media-contracts.ts';
+import type { ShotMediaScope, VoiceReferenceAssetLookup } from './shot-media-contracts.ts';
 import { loadShotGenerationScope } from './shot-media-plan.ts';
 import type {
   DramaVideos,
@@ -89,17 +86,6 @@ export async function releaseShotVideoInputs(
   );
 }
 
-export function videoOutcome(
-  results: readonly ShotVideoResult[],
-): Pick<MediaDispatch, 'status' | 'errorCode'> {
-  const order = ['processing', 'pending', 'unknown', 'conflicted', 'failed'] as const;
-  for (const status of order) {
-    const match = results.find((item) => item.status === status);
-    if (match !== undefined) return { status, errorCode: match.errorCode };
-  }
-  return { status: 'succeeded', errorCode: null };
-}
-
 /** Acceptance uses a short local snapshot, remote material observation, and a guarded short commit. */
 export class ShotVideoStore {
   readonly storyboard: StoryboardStore;
@@ -160,6 +146,7 @@ export class ShotVideoStore {
                 candidateIds: [],
                 status: 'pending',
                 errorCode: null,
+                errorMessage: null,
               },
             ] satisfies ShotVideoResult[],
           },
@@ -281,11 +268,11 @@ export class ShotVideoStore {
     plan: ShotVideoPlan,
     results: readonly ShotVideoResult[],
   ) {
-    const outcome = videoOutcome(results);
+    const outcome = aggregateMedia(results);
     const { rows } = await client.query<ShotVideoTaskRow>(
       `INSERT INTO mio_drama_tasks(id,owner_id,project_id,request_id,base_revision,action,item_id,model_ref,
-        template_version,snapshot,credential_snapshot,input,state,output,error_code)
-       VALUES($1,$2,$3,$4,$5,'shot_video',$6,$7,'drama.shot_video@v1','{}','{}',$8,$9,$10,$11) RETURNING ${taskColumns}`,
+        template_version,snapshot,credential_snapshot,input,state,output,error_code,error_message)
+       VALUES($1,$2,$3,$4,$5,'shot_video',$6,$7,'drama.shot_video@v1','{}','{}',$8,$9,$10,$11,$12) RETURNING ${taskColumns}`,
       [
         id,
         ownerId,
@@ -298,6 +285,7 @@ export class ShotVideoStore {
         outcome.status,
         JSON.stringify(results),
         outcome.errorCode,
+        outcome.errorMessage,
       ],
     );
     return taskView(rows[0]!);

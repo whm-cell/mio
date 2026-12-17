@@ -23,7 +23,7 @@ import { IMAGE_GLOBAL_QUOTA, IMAGE_USER_QUOTA } from '../../src/generations/imag
 import { VIDEO_GLOBAL_QUOTA } from '../../src/generations/video/contracts.ts';
 import type { PromptExecution, PromptRuntime } from '../../src/prompts/runner.ts';
 import { dramaFixture } from './fixture.ts';
-import { scriptBlueprint } from './script-plan-fixture.ts';
+import { episodeDraft, scriptBlueprint } from './script-plan-fixture.ts';
 
 let f: Awaited<ReturnType<typeof dramaFixture>>;
 const dispatchLLM = DramaTaskRunner.prototype.round;
@@ -431,13 +431,16 @@ it.each([429, 503, 400, 404, 409, 413, 422])(
   'only returns a rejected %s admission to pending after confirming an empty receipt',
   async (status) => {
     const start = vi.fn(async () => {
-      throw new HttpError(status, 'FIXTURE_ADMISSION');
+      throw new HttpError(status, 'FIXTURE_ADMISSION', 'internal only', {
+        publicMessage: '请减少参考图片',
+      });
     });
     const lookup = vi.fn(async () => null);
     await expect(observeMediaDispatch(start, lookup, 'UNKNOWN')).resolves.toEqual({
       job: null,
       status: status === 429 || status === 503 ? 'pending' : 'failed',
       errorCode: 'FIXTURE_ADMISSION',
+      errorMessage: status === 429 || status === 503 ? null : '请减少参考图片',
     });
     expect(start).toHaveBeenCalledOnce();
     expect(lookup).toHaveBeenCalledOnce();
@@ -466,6 +469,7 @@ it('never converts a failed receipt lookup or an interrupted no-receipt executio
     job: null,
     status: 'unknown',
     errorCode: 'UNKNOWN',
+    errorMessage: null,
   });
 });
 
@@ -509,6 +513,69 @@ async function insertTask(
   return id;
 }
 
+it.each([
+  'script_confirm',
+  'script_resplit',
+  'episode_regenerate',
+  'script_blueprint_refresh',
+  'episode_script_generate',
+  'subject_extract',
+  'subject_fields',
+  'storyboard_generate',
+  'storyboard_rework',
+] as const)(
+  'persists the %s prompt refusal and returns only its public message',
+  async (action) => {
+    const s = await scene();
+    const source = { project: '{}', text: '阿青抵达山城。', instruction: '' };
+    const structure = { ...scriptBlueprint, items: [episodeDraft(1)] };
+    const plan = {
+      script_confirm: source,
+      script_resplit: { ...source, blueprint: scriptBlueprint },
+      episode_regenerate: { ...source, itemIndex: 0, structure },
+      script_blueprint_refresh: { ...source, structure },
+      episode_script_generate: { ...source, episode: s.episode },
+      subject_extract: { subjects: [], chunks: [{ ...source, episodes: [{ id: s.episode.id }] }] },
+      subject_fields: { chunks: [source] },
+      storyboard_generate: { instruction: '', chunks: [source.text] },
+      storyboard_rework: { mode: 'analyze', instruction: '', shots: [{}], chunkEnds: [1] },
+    };
+    const id = await insertTask(s, action, plan[action], null, 'pending', s.episode.id);
+    await f.pool.query('UPDATE mio_drama_tasks SET snapshot=$2 WHERE id=$1', [
+      id,
+      { contextWindow: 32768, maxOutputTokens: 2048 },
+    ]);
+    const errorMessage = '当前模型请求过于频繁';
+    const executeStructuredPrompt = vi.fn(async () => ({
+      status: 'failed',
+      error: 'MODEL_RATE_LIMITED',
+      errorMessage,
+      observations: [],
+    }));
+    const runner = new DramaTaskRunner(
+      f.dramaStore.tasks,
+      { executeStructuredPrompt } as unknown as PromptRuntime,
+      {
+        selectChat: vi.fn(),
+        resolveChat: vi.fn(),
+        snapshotAccount: vi.fn(),
+        openAccountSnapshot: () => 'fixture',
+        assertChatRouteAvailable: vi.fn(),
+      },
+      f.dramaStore.subjectTasks,
+      f.dramaStore.storyboardTasks,
+    );
+    await dispatchLLM.call(runner);
+    expect(await task(s, id)).toMatchObject({
+      state: 'failed',
+      errorCode: 'MODEL_RATE_LIMITED',
+      errorMessage,
+      output: null,
+    });
+    expect(executeStructuredPrompt).toHaveBeenCalledOnce();
+  },
+);
+
 it('selects only the oldest structured task per owner before limiting a round', async () => {
   const busy = await scene();
   const other = await scene();
@@ -521,6 +588,7 @@ it('selects only the oldest structured task per owner before limiting a round', 
   const interrupted = (s: Scene) => insertTask(s, 'script_confirm', {}, null, 'running');
   try {
     const first = await interrupted(busy);
+    await f.pool.query("UPDATE mio_drama_tasks SET error_message='previous' WHERE id=$1", [first]);
     for (let i = 0; i < 20; i++) await interrupted(busy);
     const next = await interrupted(other);
     await dispatchLLM.call(runner);
@@ -531,6 +599,7 @@ it('selects only the oldest structured task per owner before limiting a round', 
       expect(await task(s, id)).toMatchObject({
         state: 'unknown',
         errorCode: 'EXECUTION_INTERRUPTED',
+        errorMessage: null,
       });
     const remaining = await f.pool.query(
       "SELECT id FROM mio_drama_tasks WHERE owner_id=$1 AND state='running'",
@@ -640,9 +709,15 @@ it.each([
   );
   const templateVersion = `drama.${action}@v${action === 'script_confirm' ? 2 : 1}`;
   const id = await insertTask(s, action, plan, null, 'pending', s.episode.id, 1, templateVersion);
+  await f.pool.query("UPDATE mio_drama_tasks SET error_message='previous' WHERE id=$1", [id]);
   executeStructuredPrompt.mockRejectedValueOnce(noRuntime);
   await dispatchLLM.call(runner);
-  expect(await task(s, id)).toMatchObject({ state: 'pending', errorCode: null, observations: [] });
+  expect(await task(s, id)).toMatchObject({
+    state: 'pending',
+    errorCode: null,
+    errorMessage: null,
+    observations: [],
+  });
   expect(executeStructuredPrompt).toHaveBeenCalledTimes(1);
   executeStructuredPrompt
     .mockImplementationOnce(async ({ observe }) => {
@@ -1045,6 +1120,7 @@ it.each(['shot_image', 'shot_video'] as const)(
       jobId: null,
       candidateIds: [],
       errorCode: 'MEDIA_CAPACITY',
+      errorMessage: 'previous',
     };
     const target =
       action === 'shot_image'
@@ -1076,7 +1152,7 @@ it.each(['shot_image', 'shot_video'] as const)(
       shot.revision,
     );
     const receipt = imageJob('processing');
-    const failure = new HttpError(503, 'MEDIA_CAPACITY');
+    const failure = new HttpError(503, 'MEDIA_CAPACITY', undefined, { publicMessage: '稍后再试' });
     const create = vi.fn(async () => {
       throw failure;
     });
@@ -1114,18 +1190,27 @@ it.each(['shot_image', 'shot_video'] as const)(
     try {
       await round();
       expect(await task(s, id)).toMatchObject({
-        output: [{ status: 'pending', jobId: null, errorCode: 'MEDIA_CAPACITY' }],
+        errorMessage: null,
+        output: [
+          { status: 'pending', jobId: null, errorCode: 'MEDIA_CAPACITY', errorMessage: null },
+        ],
       });
       await round();
       expect(await task(s, id)).toMatchObject({
-        output: [{ status: 'pending', jobId: null, errorCode: 'MEDIA_CAPACITY' }],
+        errorMessage: null,
+        output: [
+          { status: 'pending', jobId: null, errorCode: 'MEDIA_CAPACITY', errorMessage: null },
+        ],
       });
       expect(create).toHaveBeenCalledTimes(2);
       find.mockResolvedValueOnce(receipt);
       await round();
       await round();
       expect(await task(s, id)).toMatchObject({
-        output: [{ status: 'processing', jobId: receipt.jobId, errorCode: null }],
+        errorMessage: null,
+        output: [
+          { status: 'processing', jobId: receipt.jobId, errorCode: null, errorMessage: null },
+        ],
       });
       expect(create).toHaveBeenCalledTimes(3);
       expect(find).toHaveBeenCalledTimes(3);
@@ -1145,6 +1230,44 @@ function imageTarget(shot: { id: string; revision: number }) {
     history: {},
   };
 }
+
+it('keeps a definite refusal on both the image edit item and its task', async () => {
+  const s = await scene();
+  const subject = await createSubject(s, '阿青');
+  const shot = await createShot(s);
+  const target = imageTarget(shot);
+  const edit = await insertTask(s, 'shot_image_edit', {
+    episodeId: s.episode.id,
+    setId: shot.setId,
+    targets: [target],
+  });
+  const subjectEdit = await insertTask(s, 'subject_edit', [
+    {
+      ...target,
+      subjectId: subject.id,
+      revision: subject.revision,
+      projectRevision: s.project.revision,
+    },
+  ]);
+  const errorMessage = '当前模型不支持编辑此图';
+  const ports = imagePorts();
+  ports.create.mockRejectedValue(
+    new HttpError(400, 'IMAGE_INPUT_INVALID', 'internal only', { publicMessage: errorMessage }),
+  );
+  await ports.round();
+  await new ShotMediaRunner(f.dramaStore.shotMedia, () => ({
+    createBusinessImage: ports.create,
+    findImage: ports.find,
+    getBusinessImage: ports.get,
+  })).round();
+  for (const id of [subjectEdit, edit]) {
+    expect(await task(s, id)).toMatchObject({
+      state: 'failed',
+      errorMessage,
+      output: [{ status: 'failed', errorCode: 'IMAGE_INPUT_INVALID', errorMessage }],
+    });
+  }
+});
 
 it('shares five shot image slots across an episode and edits and fills only freed slots', async () => {
   const s = await scene();

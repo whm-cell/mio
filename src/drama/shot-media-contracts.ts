@@ -76,6 +76,7 @@ export interface MediaDispatch {
   readonly jobId: string | null;
   readonly status: MediaStatus;
   readonly errorCode: string | null;
+  readonly errorMessage?: string | null;
 }
 export interface ShotImageResult extends MediaDispatch {
   readonly kind: 'image';
@@ -94,6 +95,7 @@ export interface ShotAudioResult {
   readonly shotId: string;
   readonly status: MediaStatus;
   readonly errorCode: string | null;
+  readonly errorMessage?: string | null;
   readonly lines: readonly ShotAudioLineResult[];
 }
 export type ShotMediaResult = ShotImageResult | ShotAudioResult;

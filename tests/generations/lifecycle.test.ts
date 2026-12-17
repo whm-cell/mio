@@ -1074,7 +1074,7 @@ it.each(['materializing', 'materialization_failed'] as const)(
         'png',
       );
       await f.store.checkpoint(row, saved.ref);
-      if (state === 'materialization_failed') await f.store.terminal(row, state, null);
+      if (state === 'materialization_failed') await f.store.terminal(row, state, null, null);
       await f.pool.query(
         "UPDATE mio_image_jobs SET async_deadline=now()-interval '1 second' WHERE id=$1",
         [row.id],
@@ -1424,7 +1424,7 @@ it('adopts an exact historical COS receipt even when its original local file is 
     checkpoint.attemptedKeys[0] = [key];
     const ref = await f.files.save(checkpoint);
     await f.store.checkpoint(row, ref);
-    await f.store.terminal(row, 'materialization_failed', null);
+    await f.store.terminal(row, 'materialization_failed', null, null);
     await fs.unlink(join(f.directory, checkpoint.images[0]!.file));
     const service = await f.start();
     expect((await service.getImage(f.actor, job.jobId)).recoverable).toBe(true);

@@ -29,7 +29,13 @@ import type { AudioBusinessHistory, AudioStore, AudioJobViewRow } from './store.
 import type { submitAudio, downloadAudio } from '../../integrations/onelink/audio.ts';
 import { createAudioExecution } from './execution.ts';
 import type { AudioAssets, AudioInspector, AudioExecutionProvider } from './execution.ts';
-import { audioSampleFingerprint, freezeAudioSample, inspectCloneSample } from './sample.ts';
+import {
+  audioSampleFingerprint,
+  freezeAudioSample,
+  inspectCloneSample,
+  sampleChanged,
+  sampleAuthorizationRequired,
+} from './sample.ts';
 
 const log = createLogger('app', 'audio-jobs');
 
@@ -195,13 +201,14 @@ export async function readWorkbenchJobs(
   const rows = await store.workbenchJobs(owner, requestIds);
   return rows.map((row) => {
     const { modelRef, voiceRef, text, mode, parameters, creationTurnId } = row.input;
-    const { jobId, status, errorCode, recoverable } = view(row);
+    const { jobId, status, errorCode, errorMessage, recoverable } = view(row);
     return {
       requestId: row.request_id,
       turnId: creationTurnId!,
       jobId,
       status,
       errorCode,
+      errorMessage,
       recoverable,
       input: { modelRef, voiceRef, text, mode, parameters },
     };
@@ -402,7 +409,7 @@ export function createAudioJobService(
     const sampleAssetId = uuid(body.sampleAssetId);
     const modelRef = body.modelRef;
     if (body.sampleAuthorization !== true)
-      throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_AUTHORIZATION_REQUIRED');
+      throw sampleAuthorizationRequired(body.sampleAuthorization);
     if (typeof modelRef !== 'string') throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
     const name = audioText(body.name, 100, 1000, '音色名称');
     const metadata = source === 'workbench' ? cloneMetadata(body) : undefined;
@@ -446,7 +453,7 @@ export function createAudioJobService(
           expectedSampleFingerprint !== undefined &&
           expectedSampleFingerprint !== audioSampleFingerprint(sample)
         )
-          throw new AudioError(HTTP_STATUS.CONFLICT, 'AUDIO_SAMPLE_CHANGED');
+          throw sampleChanged();
         if (metadata)
           sample.sha256 = await inspectCloneSample(
             requestId,
@@ -515,7 +522,12 @@ export function createAudioJobService(
       return track(() => providers.ttsModelCatalog(actor));
     },
     listVoices(actor: { userId: string }, query: URLSearchParams) {
-      return track(() => providers.voices.list(actor.userId, query));
+      return track(async () => {
+        const page = await providers.voices.list(actor.userId, query);
+        // Clone diagnostics belong to the owner UI, outside the model tool contract.
+        for (const item of page.items) delete item.errorMessage;
+        return page;
+      });
     },
     resolveVoice(actor: { userId: string }, voiceRef: string) {
       return track(async () => {
@@ -676,8 +688,7 @@ export function createAudioJobService(
         }
         if (raw.sample !== undefined) {
           const sample = closed(raw.sample, ['assetId', 'authorized', 'name', 'auditionText']);
-          if (sample.authorized !== true)
-            throw new AudioError(400, 'AUDIO_SAMPLE_AUTHORIZATION_REQUIRED');
+          if (sample.authorized !== true) throw sampleAuthorizationRequired(sample.authorized);
           const assetId = uuid(sample.assetId);
           const frozen = await freezeSample(actor.userId, assetId, admission.capabilities);
           result.sample = {

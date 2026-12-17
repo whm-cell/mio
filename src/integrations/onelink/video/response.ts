@@ -174,7 +174,7 @@ function dashScope(
   if (['FAILED', 'CANCELED', 'CANCELLED'].includes(status))
     return failed(
       key,
-      task.message ?? data.message,
+      nonEmptyString(task.message) ?? nonEmptyString(data.message),
       status.toLowerCase(),
       nonEmptyString(task.code) ?? nonEmptyString(data.code),
     );

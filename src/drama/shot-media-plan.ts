@@ -363,11 +363,10 @@ export async function planShotAudio(
   );
   if (mismatch !== null) {
     const { shotNumber, speaker } = firstUse.get(mismatch)!;
-    throw new DramaError(
-      HTTP_STATUS.CONFLICT,
-      'SHOT_VOICE_MODEL_MISMATCH',
-      `镜头 ${shotNumber} 中「${speaker}」的音色无法用于所选配音模型，请更换音色或模型。`,
-    );
+    const publicMessage = `镜头 ${shotNumber} 中「${speaker}」的音色无法用于所选配音模型，请更换音色或模型。`;
+    throw new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VOICE_MODEL_MISMATCH', publicMessage, {
+      publicMessage,
+    });
   }
   return targets;
 }

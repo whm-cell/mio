@@ -32,7 +32,10 @@ import {
 } from './document.ts';
 import {
   IMAGE_GEOMETRY_EDGES,
+  diagnoseImageGeometry,
   imagePromptWithinBudget,
+  DUPLICATE_IMAGE_REFERENCE_MESSAGE,
+  SMART_UPSCALE_SIZES,
   isSmartUpscaleSize,
   validImageGeometry,
 } from '../generations/image/contracts.ts';
@@ -344,11 +347,16 @@ function executionInput(body: Body): ExecutionInput {
     if (
       Object.hasOwn(body, 'modelRef') ||
       Object.keys(other).length > 0 ||
-      !isSmartUpscaleSize(size) ||
       (prompt !== undefined && !isStorableText(prompt)) ||
       (aspectRatio !== undefined && !isStorableText(aspectRatio))
     )
       invalidBody();
+    if (!isSmartUpscaleSize(size))
+      invalidBody(
+        typeof size === 'string'
+          ? `请选择有效的超分档位（${SMART_UPSCALE_SIZES.join('、')}）`
+          : undefined,
+      );
     return {
       ...identity,
       operation: body.operation,
@@ -363,14 +371,12 @@ function executionInput(body: Body): ExecutionInput {
   }
   if (body.operation === 'image.outpaint') {
     const { imageAssetId, geometry, prompt, ...other } = parameters;
-    if (
-      Object.hasOwn(body, 'modelRef') ||
-      Object.keys(other).length > 0 ||
-      !validImageGeometry(geometry) ||
-      !isStorableText(prompt) ||
-      !imagePromptWithinBudget(prompt)
-    )
-      invalidBody();
+    if (Object.hasOwn(body, 'modelRef') || Object.keys(other).length > 0) invalidBody();
+    if (!validImageGeometry(geometry)) invalidBody(diagnoseImageGeometry(geometry) ?? undefined);
+    if (prompt === undefined) invalidBody('请输入图片提示词');
+    if (!isStorableText(prompt)) invalidBody();
+    if (!imagePromptWithinBudget(prompt))
+      invalidBody(prompt.trim() ? undefined : '请输入图片提示词');
     return {
       ...identity,
       operation: body.operation,
@@ -424,14 +430,16 @@ function executionInput(body: Body): ExecutionInput {
       Object.keys(geometry).length !== IMAGE_GEOMETRY_EDGES.length ||
       IMAGE_GEOMETRY_EDGES.some((key) => !Number.isInteger((geometry as Body)[key]))
     )
-      invalidBody();
+      invalidBody(diagnoseImageGeometry(geometry) ?? undefined);
   }
-  if (imageAssetId !== undefined && imageAssetIds !== undefined) invalidBody();
+  if (imageAssetId !== undefined && imageAssetIds !== undefined)
+    invalidBody('单张参考图和参考图列表只能选择一种输入方式');
   let references: string[] | undefined;
   if (imageAssetIds !== undefined) {
     if (!Array.isArray(imageAssetIds)) invalidBody();
     references = imageAssetIds.map(uuid);
-    if (new Set(references).size !== references.length) invalidBody();
+    if (new Set(references).size !== references.length)
+      invalidBody(DUPLICATE_IMAGE_REFERENCE_MESSAGE);
   }
   return {
     ...identity,

@@ -34,7 +34,11 @@ beforeAll(async () => {
     queries.push(id);
     await heldQuery.get(id);
     if (!ready.has(id))
-      return Response.json({ code: 0, data: { task_id: id, task_status: 'failed' } });
+      return Response.json({
+        code: 0,
+        message: 'success',
+        data: { task_id: id, task_status: 'failed', task_status_msg: '当前参数无法生成图片' },
+      });
     return Response.json({
       code: 0,
       data: {
@@ -214,10 +218,12 @@ it.each(['unchanged', 'edited'] as const)(
       202,
     );
     const failed = await readTask(project.id, accepted.id, 'failed');
+    expect(failed).toMatchObject({ errorMessage: '当前参数无法生成图片' });
     expect(failed.output).toEqual([
       expect.objectContaining({
         status: 'failed',
         errorCode: 'IMAGE_QUERY_FAILED',
+        errorMessage: '当前参数无法生成图片',
         candidateIds: [],
       }),
     ]);
@@ -236,9 +242,11 @@ it.each(['unchanged', 'edited'] as const)(
       await api(path + '/candidates'),
     );
     expect(candidates.revision).toBe(initial.revision + (change === 'edited' ? 2 : 1));
+    expect(attached).toMatchObject({ errorMessage: null });
     expect(attached.output).toEqual([
       expect.objectContaining({
         status: 'succeeded',
+        errorMessage: null,
         jobId,
         candidateIds: [candidates.items[0]!.id],
       }),
@@ -340,7 +348,11 @@ it('attaches the same original job to a failed subject task and produces one U1 
   const accepted = await json<Task>(await startImage(path + '/generations', subject.revision), 202);
   const { output } = await readTask(project.id, accepted.id, 'failed');
   expect(wake).toHaveBeenCalledWith('dispatch');
-  expect(output![0]).toMatchObject({ errorCode: 'IMAGE_QUERY_FAILED', candidateIds: [] });
+  expect(output![0]).toMatchObject({
+    errorCode: 'IMAGE_QUERY_FAILED',
+    errorMessage: '当前参数无法生成图片',
+    candidateIds: [],
+  });
   const jobId = output![0]!.jobId!;
   const finish = SubjectImageStore.prototype.finishTarget;
   const interrupted = vi

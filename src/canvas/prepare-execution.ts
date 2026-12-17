@@ -191,7 +191,8 @@ export async function prepareImage(
           ...explicit,
         ]),
       ];
-  if (!prompt?.trim() && !sources.some((source) => source.text?.trim())) invalidBody();
+  if (!prompt?.trim() && !sources.some((source) => source.text?.trim()))
+    invalidBody('请填写图片提示词或连接包含文本的上游节点');
   const inputAssetIds = maskAssetId === undefined ? references : [...references, maskAssetId];
   return {
     operation: input.operation,

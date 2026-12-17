@@ -1,10 +1,10 @@
 import type { PoolClient } from 'pg';
 import { createId } from '@mio/foundation/identifiers';
+import { aggregateMedia } from './media-dispatch.ts';
 import { syncShotImageInputs } from './shot-media-plan.ts';
 import { currentMediaShot } from './storyboard-references.ts';
 import { syncShotAudio } from './shot-media.ts';
 import type {
-  MediaDispatch,
   ShotAudioResult,
   ShotAudioTarget,
   ShotImageResult,
@@ -16,16 +16,6 @@ import type { StoryboardStore } from './storyboard-store.ts';
 import type { DramaImages } from './subject-images.ts';
 
 type ImageReceipt = Awaited<ReturnType<DramaImages['getBusinessImage']>>;
-type Outcome = Pick<MediaDispatch, 'status' | 'errorCode'>;
-
-function aggregate(items: readonly Outcome[]): Outcome {
-  const precedence = ['processing', 'pending', 'unknown', 'conflicted', 'failed'] as const;
-  for (const status of precedence) {
-    const item = items.find((value) => value.status === status);
-    if (item !== undefined) return { status, errorCode: item.errorCode };
-  }
-  return { status: 'succeeded', errorCode: null };
-}
 
 function currentShot(
   client: PoolClient,
@@ -63,7 +53,12 @@ export class ShotMediaResults {
         progress,
         index,
         shot === null
-          ? { ...progress[index]!, status: 'conflicted', errorCode: 'REVISION_CONFLICT' }
+          ? {
+              ...progress[index]!,
+              status: 'conflicted',
+              errorCode: 'REVISION_CONFLICT',
+              errorMessage: null,
+            }
           : result,
       );
     });
@@ -123,7 +118,7 @@ export class ShotMediaResults {
       const candidateIds = candidates.map(({ id }) => id);
       const next: ShotImageResult =
         job.outputs.length > 0 && shot === null
-          ? { ...result, status: 'conflicted', errorCode: 'REVISION_CONFLICT' }
+          ? { ...result, status: 'conflicted', errorCode: 'REVISION_CONFLICT', errorMessage: null }
           : { ...result, candidateIds };
       return this.persist(client, task, progress, index, next);
     });
@@ -138,7 +133,7 @@ export class ShotMediaResults {
     result: ShotAudioResult,
   ) {
     return this.storyboards.db.writeOnSession(session, task.ownerId, async (client) => {
-      const outcome = aggregate(result.lines);
+      const outcome = aggregateMedia(result.lines);
       const ready = result.lines.filter((line) => line.status === 'succeeded');
       if (ready.length === 0)
         return this.persist(client, task, progress, index, { ...result, ...outcome });
@@ -148,6 +143,7 @@ export class ShotMediaResults {
           ...result,
           status: 'conflicted',
           errorCode: 'REVISION_CONFLICT',
+          errorMessage: null,
         });
       const clips = ready.map((line) => {
         const input = target.lines[line.dialogueIndex]!;
@@ -193,15 +189,19 @@ export class ShotMediaResults {
   ) {
     const next = Array.from(progress);
     next[index] = result;
-    const outcome = aggregate(next);
+    const outcome = aggregateMedia(next);
     const running = outcome.status === 'pending' || outcome.status === 'processing';
     if (!running) await syncShotImageInputs(client, task, true);
-    await client.query('UPDATE mio_drama_tasks SET state=$2,output=$3,error_code=$4 WHERE id=$1', [
-      task.id,
-      running ? 'running' : outcome.status,
-      JSON.stringify(next),
-      running ? null : outcome.errorCode,
-    ]);
+    await client.query(
+      'UPDATE mio_drama_tasks SET state=$2,output=$3,error_code=$4,error_message=$5 WHERE id=$1',
+      [
+        task.id,
+        running ? 'running' : outcome.status,
+        JSON.stringify(next),
+        running ? null : outcome.errorCode,
+        outcome.errorMessage,
+      ],
+    );
     return next;
   }
 }

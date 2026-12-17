@@ -589,14 +589,14 @@ it('does not read pending, mislabeled or oversized originals', async () => {
   const checks = [
     [pending, 404, 'ASSET_NOT_FOUND'],
     [wrong, 400, 'IMPORT_INVALID'],
-    [large, 413, 'IMPORT_TOO_LARGE'],
+    [large, 413, 'IMPORT_TOO_LARGE', '导入文件超过 16 MiB'],
   ] as const;
   const heads = f.objects.head.mock.calls.length;
   const reads = f.objects.readMedia.mock.calls.length;
-  for (const [assetId, status, code] of checks)
+  for (const [assetId, status, code, message = code] of checks)
     expect(
       await json(await call(route, { requestId: randomUUID(), baseRevision: 1, assetId }), status),
-    ).toMatchObject({ error: { code, message: code } });
+    ).toMatchObject({ error: { code, message } });
   expect(f.objects.head).toHaveBeenCalledTimes(heads);
   expect(f.objects.readMedia).toHaveBeenCalledTimes(reads);
   expect(await json(await call(p.path + '/script'))).toMatchObject({

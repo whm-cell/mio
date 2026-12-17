@@ -265,7 +265,11 @@ ScriptStructure 使用 `mio.drama.structure.v1`，包含 `schema`、`scriptDesig
 - `subjects` 最多 54 项，每项包含 `kind`（`character | scene | prop`）、`name`、`displayRole` 和 `description`。主体名称非空且最多 300 UTF-8 字节，描述最多 16 KiB。非角色的 `displayRole` 为空。
 - `items` 为 1–200 个有序条目，每项包含稳定的 UUIDv4 `itemId`、`title`、`keyPlotPoints`、`characters`、`scenes`、`props`、`cliffhanger`、`summary`、`text`。标题非空且最多 100 字，摘要最多 3000 字，单集正文最多 256 KiB UTF-8。模型生成的 `keyPlotPoints` 原始数组为 1–3 条，提示词优先写两条。每条原始值最多 120 UTF-8 字节，去除首尾空白后按 Unicode 码点计为 2–30 字。校验后按首次出现顺序去重，以顿号连接为 `summary`。生成的 `cliffhanger` 原始值最多 320 UTF-8 字节，去除首尾空白后为 1–80 字，句末标点随语气。主体数组只引用冻结蓝图中同类型的完整名称，每个名称至多出现一次。手工摘要可独立编辑。
 
-`Task={id,projectId,requestId,baseRevision,action,itemId,state,modelRef,templateVersion,output,observations,errorCode,settledRevision}`。action 涵盖 `script_confirm | script_resplit | episode_regenerate | script_blueprint_refresh | episode_script_generate | subject_extract | subject_fields | subject_image | subject_edit | storyboard_generate | storyboard_rework | shot_image | shot_image_edit | shot_audio | shot_video | shot_frame | shot_video_trim`；state 为 `pending | running | succeeded | failed | conflicted | unknown`。不返回入模上下文、路由快照或凭证；数据库仅保留加密凭证信封和去除 apiKey 的路由快照。observations 是现有 PromptRuntime 的出站观测摘要，不包含正文/思考/私有提示词。
+`Task={id,projectId,requestId,baseRevision,action,itemId,state,modelRef,templateVersion,output,observations,errorCode,errorMessage,settledRevision}`。action 涵盖 `script_confirm | script_resplit | episode_regenerate | script_blueprint_refresh | episode_script_generate | subject_extract | subject_fields | subject_image | subject_edit | storyboard_generate | storyboard_rework | shot_image | shot_image_edit | shot_audio | shot_video | shot_frame | shot_video_trim`；state 为 `pending | running | succeeded | failed | conflicted | unknown`。不返回入模上下文、路由快照或凭证；数据库仅保留加密凭证信封和去除 apiKey 的路由快照。observations 是现有 PromptRuntime 的出站观测摘要，不包含正文/思考/私有提示词。
+
+本人任务的 `errorMessage: string | null` 仅在 `failed` 时提供可公开的校验原因或经脱敏的模型拒绝说明。无可用说明、待执行、执行中、未知、冲突、恢复和成功时均为 null。状态判断和重试规则继续使用 `state` 与 `errorCode`。
+
+主体图片、镜头图片、配音和视频的 `output` 子项以及配音的 `lines` 各自保留可选的 `errorMessage`，旧记录可能缺少此字段。批量任务沿用原有状态优先级，任务失败时取决定状态的首个失败子项的说明。其他子项仍可独立成功或失败，展示时优先采用对应子项的说明。抽帧和裁剪沿用计算服务错误码。
 
 结构化任务受理时冻结输入、所选 `modelRef`、去除密钥的 `ChatRuntimeSnapshot` 和 `templateVersion`。新受理任务需要路由显式声明 `maxOutputTokens`，缺失返回 409 `MODEL_MAX_OUTPUT_TOKENS_REQUIRED`。剧本任务使用 `drama.script_confirm@v1`、`drama.script_resplit@v1`、`drama.episode_regenerate@v1`、`drama.script_blueprint_refresh@v1`、`drama.episode_script_generate@v1`。Mio 向 SDK 提交冻结的 `maxOutputTokens` 与模板预算的较小值。蓝图提取、分集正文、单集重写、正式集正文生成与分镜生成的模板预算为 32,768 tokens。蓝图角色审计、分集大纲、长稿片段事实、长稿连续大纲、蓝图更新、主体发现、主体视觉卡、主体字段整理、分镜返工和工作簿补词的预算为 16,384 tokens。规划时从窗口扣除系统与共享输入的估算、单次有效输出预算及 1024 tokens 余量。有修复的模板须为首轮和修复各预留一份有效输出预算。
 
@@ -786,7 +790,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 输入：`{requestId,baseRevision,modelRef,generationMode?,parameters?}`；parameters 沿图片契约支持 async/n/background/moderation/quality/size/aspect_ratio/output_format/output_compression/user，maskAssetId 仅用于模型编辑；prompt/operation/参考图由服务器编译，客户端不可覆盖。
 
-成功：202 Task，action=subject_image；output 为 null 或逐主体 `{subjectId,jobId,status,candidateIds,errorCode}[]`。
+成功：202 Task，action=subject_image；output 为 null 或逐主体 `{subjectId,jobId,status,candidateIds,errorCode,errorMessage?}[]`。
 
 错误：400 IMAGE_INPUT_INVALID、409 IMAGE_OPERATION_UNSUPPORTED/REVISION_CONFLICT/REQUEST_CONFLICT、503 IMAGE_UNAVAILABLE。受理前执行主体和分镜生图的公共预检。执行失败在子项保留底座错误码，其余见共同约定。
 
@@ -1215,7 +1219,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 输入：`{requestId,baseRevision,modelRef,expectedCapabilitiesVersion,parameters,promptOverride?}`。受理时严格校验 baseRevision 与镜头 revision，包括上游素材核验后写入任务前的复核。parameters 至少含 mode，支持 `text_to_video | first_frame | last_frame | start_end | reference_subjects | full`，以及 `ratio,resolution,durationSeconds,generateAudio,audioType,audioSetting,watermark,offPeak` 的可选标量。durationSeconds 若传入须为 4–15 整数秒，可选参数另依所选能力版本校验。非空的本次 `promptOverride` 优先，总词用作正文并继续携带实际引用及台词要求。首帧、尾帧或首尾帧模式使用独立的 `creationForm.videoFramePrompt`，为 null 时沿用 `videoPrompt`，显式空串和原先已存空串保持空帧词。其它模式优先已保存的 `creationForm.videoPromptOverride`，未设置时使用 `videoPrompt`。
 
-成功：202 Task，action 为 shot_video。output 按目标镜头给出 `{shotId,jobId,status,candidateIds,errorCode}`，成功输出追加为视频候选并推进镜头与分镜的 revision，保留当前草稿和定稿。
+成功：202 Task，action 为 shot_video。output 按目标镜头给出 `{shotId,jobId,status,candidateIds,errorCode,errorMessage?}`，成功输出追加为视频候选并推进镜头与分镜的 revision，保留当前草稿和定稿。
 
 错误：400 BODY_INVALID/VIDEO_MODE_UNSUPPORTED/VIDEO_INPUT_INVALID、404 SHOT_NOT_FOUND/MATERIAL_NOT_FOUND、409 REVISION_CONFLICT/SHOT_VIDEO_FRAME_REQUIRED/SHOT_VIDEO_REFERENCES_REQUIRED/VIDEO_CAPABILITIES_STALE/MATERIAL_NOT_ACTIVE。认证核验暂不可用时返回对应上游错误，503 VIDEO_UNAVAILABLE 表示视频服务未挂载。
 

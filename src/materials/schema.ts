@@ -92,6 +92,8 @@ CREATE TABLE IF NOT EXISTS mio_material_operations (
  FOREIGN KEY(owner_id,target_group_id) REFERENCES mio_material_groups(owner_id,id),
  FOREIGN KEY(owner_id,target_material_id) REFERENCES mio_materials(owner_id,id)
 );
+ALTER TABLE mio_material_operations ADD COLUMN IF NOT EXISTS error_message text;
+ALTER TABLE mio_materials ADD COLUMN IF NOT EXISTS error_message text;
 CREATE INDEX IF NOT EXISTS mio_material_operations_recovery ON mio_material_operations(next_query_at,lease_until) WHERE state IN ('creating','deleting','unknown');
 CREATE INDEX IF NOT EXISTS mio_material_operations_active_group ON mio_material_operations(owner_id,target_group_id,kind) WHERE state IN ('creating','deleting','unknown');
 CREATE INDEX IF NOT EXISTS mio_material_operations_active_material ON mio_material_operations(owner_id,target_material_id) WHERE state IN ('creating','deleting','unknown');
@@ -132,10 +134,10 @@ export async function checkMaterialSchema(pool: Pick<Pool, 'query'>): Promise<vo
     'SELECT id,owner_id,provider_type,provider_config_id,upstream_scope,upstream_group_id,group_type,name,auth_status,state,revision,sync_cursor,sync_lease_id,sync_lease_until,last_sync_attempt_at,last_sync_status,last_sync_error_code,last_synced_at,source_session_id,created_at,updated_at,deleted_at FROM mio_material_groups LIMIT 0',
   );
   await pool.query(
-    'SELECT id,owner_id,provider_type,group_id,source_asset_id,upstream_asset_id,asset_type,name,state,upstream_status,raw_snapshot,registration_credential_version,last_synced_at,next_query_at,error_code,revision,created_at,updated_at,deleted_at FROM mio_materials LIMIT 0',
+    'SELECT id,owner_id,provider_type,group_id,source_asset_id,upstream_asset_id,asset_type,name,state,upstream_status,raw_snapshot,registration_credential_version,last_synced_at,next_query_at,error_code,error_message,revision,created_at,updated_at,deleted_at FROM mio_materials LIMIT 0',
   );
   await pool.query(
-    'SELECT id,owner_id,request_id,kind,target_group_id,target_material_id,input_hash,state,provider_config_id,credential_version,protocol_snapshot,upstream_request_id,attempt,lease_id,lease_until,next_query_at,result_local_id,error_code,created_at,updated_at FROM mio_material_operations LIMIT 0',
+    'SELECT id,owner_id,request_id,kind,target_group_id,target_material_id,input_hash,state,provider_config_id,credential_version,protocol_snapshot,upstream_request_id,attempt,lease_id,lease_until,next_query_at,result_local_id,error_code,error_message,created_at,updated_at FROM mio_material_operations LIMIT 0',
   );
   await pool.query(
     'SELECT owner_id,request_id,input_index,material_id,group_id,provider_config_id,upstream_asset_id,upstream_group_id,source_asset_id,video_job_id,state,created_at,asset_type FROM mio_material_references LIMIT 0',

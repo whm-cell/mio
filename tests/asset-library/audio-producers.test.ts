@@ -544,6 +544,7 @@ it('releases cancelled and definitive failed clone pins, while an uncertain subm
         f.row,
         outcome,
         outcome === 'unknown' ? 'AUDIO_SUBMIT_UNKNOWN' : 'AUDIO_UPSTREAM_REJECTED',
+        null,
       );
     await audio.assetOutbox.deliver(receive);
     expect((await holders(f.owner)).some((holder) => holder.holder_type === 'audio_job')).toBe(
@@ -945,7 +946,7 @@ it('protects audio through the providers commit and outbox gap and releases a kn
   );
   expect(await audio.gcAssetIds(ok.owner)).toEqual(expect.arrayContaining([ok.output, ok.sample]));
   expect(await gc.inspect(ok.owner, ok.output)).toBeNull();
-  await audio.defer(failed.row, 'failed', 'AUDIO_OUTPUT_INVALID');
+  await audio.defer(failed.row, 'failed', 'AUDIO_OUTPUT_INVALID', null);
   expect(await audio.gcAssetIds(failed.owner)).toEqual([]);
   expect(await gc.inspect(failed.owner, failed.output)).toMatchObject({ assetId: failed.output });
 });

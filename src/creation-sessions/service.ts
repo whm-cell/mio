@@ -16,14 +16,21 @@ type Preview = Awaited<ReturnType<AssetLibraryService['resolve']>>['assets'][num
 function task(row: TurnRow, fact: JobFacts, audio: AudioJob | undefined) {
   if (row.mediaType === 'audio') {
     if (audio)
-      return { state: audio.status, errorCode: audio.errorCode, recoverable: audio.recoverable };
+      return {
+        state: audio.status,
+        errorCode: audio.errorCode,
+        errorMessage: audio.errorMessage,
+        recoverable: audio.recoverable,
+      };
     // There is no provider admission on record yet. Never infer that dispatch is safe.
-    if (row.taskId === null) return { state: 'unknown', errorCode: null, recoverable: false };
+    if (row.taskId === null)
+      return { state: 'unknown', errorCode: null, errorMessage: null, recoverable: false };
   }
   if (fact.image_state)
     return {
       state: fact.image_state === 'rejected' ? 'failed' : fact.image_state,
       errorCode: fact.error_code,
+      errorMessage: fact.error_message,
       recoverable: fact.image_recoverable,
     };
   if (fact.video_state) {
@@ -31,6 +38,7 @@ function task(row: TurnRow, fact: JobFacts, audio: AudioJob | undefined) {
     return {
       state: fact.video_state === 'rejected' ? 'failed' : fact.video_state,
       errorCode: fact.error_code,
+      errorMessage: fact.error_message,
       recoverable: canRecoverResult({ state: fact.video_state, phase, checkpoint }, registered),
     };
   }
@@ -126,10 +134,12 @@ export function createCreationService(
         const history = outputs.get(slot.id);
         if (!history) {
           const errorCode = fact.errors?.[index] ?? job.errorCode;
+          const errorMessage = state === 'failed' ? job.errorMessage : null;
           return {
             ...slot,
             status: state === 'partial' ? 'failed' : state,
             ...(errorCode ? { errorCode } : {}),
+            ...(errorMessage ? { errorMessage } : {}),
             recoverable: job.recoverable,
           };
         }

@@ -132,6 +132,7 @@ function mediaOutcome(
     downstreamId: job.jobId,
     outputs,
     errorCode: job.errorCode ?? (status === 'failed' ? 'MEDIA_NO_OUTPUTS' : null),
+    errorMessage: null,
     canRecover: job.status === 'reconciling' && job.errorCode !== null && !job.cancelRequested,
     ...noDeadline,
   };

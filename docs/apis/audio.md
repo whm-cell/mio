@@ -50,7 +50,7 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 
 输入：可选 search（最多 100 Unicode 码点）、source（三种封闭来源）、favorite（true/false）、limit（1..100，默认 30）、cursor 及可选 modelRef。拒绝未知、重复查询键、非法引用和游标。搜索将百分号、下划线、反斜线视为字面字符。
 
-成功：200 `{catalog,total,items,nextCursor}`。传自定义 modelRef 时只读对应卡，传 OneLink modelRef 时只读 OneLink；省略时聚合 OneLink 与当前允许且有有效语音模型的自定义卡。total 为当前筛选条件下的完整匹配数，不受分页和 cursor 影响。catalog 为 {status,errorCode,succeededAt,current,stale}，按未筛选的本地 present 音色计算：有记录则 connected/current=true，否则 empty/current=false。errorCode=null、stale=false，OneLink 的 succeededAt 为本地最新更新时间，自定义聚合不伪造刷新时间。items 提供共同音色字段及 favorite、available、createdAt，自定义行另含 manual。克隆音色还返回 `cloneStatus`（`pending`、`ready`、`failed`）、`tags`、可空的 `notes` 与脱敏 `errorCode`。处理中和失败音色保留在列表内，`generationAvailable=false`。墓碑在筛选、计数和分页前排除。按不可变 created_at DESC/id DESC 分页，游标保留微秒。改变过滤条件须丢弃游标。分页表达当前集合，不是并发收藏变化的历史快照。无配置/无音色为 empty 和空列表。
+成功：200 `{catalog,total,items,nextCursor}`。传自定义 modelRef 时只读对应卡，传 OneLink modelRef 时只读 OneLink；省略时聚合 OneLink 与当前允许且有有效语音模型的自定义卡。total 为当前筛选条件下的完整匹配数，不受分页和 cursor 影响。catalog 为 {status,errorCode,succeededAt,current,stale}，按未筛选的本地 present 音色计算：有记录则 connected/current=true，否则 empty/current=false。errorCode=null、stale=false，OneLink 的 succeededAt 为本地最新更新时间，自定义聚合不伪造刷新时间。items 提供共同音色字段及 favorite、available、createdAt，自定义行另含 manual。克隆音色还返回 `cloneStatus`（`pending`、`ready`、`failed`）、`tags`、可空的 `notes`、脱敏 `errorCode` 和 `errorMessage: string | null`。仅失败的本人克隆音色从对应失败任务读取公开说明，其他情况为 `null`，模型工具不返回该字段。处理中和失败音色保留在列表内，`generationAvailable=false`。墓碑在筛选、计数和分页前排除。按不可变 created_at DESC/id DESC 分页，游标保留微秒。改变过滤条件须丢弃游标。分页表达当前集合，不是并发收藏变化的历史快照。无配置/无音色为 empty 和空列表。
 
 错误：共同错误。503 VOICE_UNAVAILABLE。显式 modelRef 的模型不存在、用途不支持、模型或卡片停用分别保留对应的 409 错误；策略封禁为 403 CUSTOM_PROVIDER_DISABLED / CUSTOM_PROVIDER_LOOPBACK_DISABLED。
 

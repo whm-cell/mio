@@ -458,6 +458,7 @@ describe('durable video execution', () => {
         await f.next(),
         'materialization_failed',
         'VIDEO_MATERIALIZATION_FAILED',
+        null,
       );
       const before = await f.durableState();
       const legacy = { videos: before.checkpoint.videos, materializationAttempts: 3 };
@@ -1271,11 +1272,20 @@ it.each(['rotated', 'disabled', 'asset-changed', 'unchanged', 'legacy', 'legacy-
         async_max_queries: null,
         upstream_task_id: null,
       });
+      if (scenario === 'asset-changed')
+        expect(await f.durableState()).toMatchObject({
+          error_message: '参考素材不可用，请重新选择或上传素材后重试',
+        });
+      if (scenario === 'rotated' || scenario === 'disabled')
+        expect(await f.durableState()).toMatchObject({ error_message: null });
       if (scenario === 'legacy-invalid') {
         expect(row.command.inputObjects).toBeUndefined();
         expect(await f.store.get(f.actor.userId, f.job.jobId)).toMatchObject({
           state: 'rejected',
-          error: { code: 'VIDEO_INPUT_OR_CREDENTIAL_UNAVAILABLE' },
+          error: {
+            code: 'VIDEO_INPUT_OR_CREDENTIAL_UNAVAILABLE',
+            message: expect.stringContaining('文件内容与格式不匹配'),
+          },
         });
       }
     }
@@ -1605,7 +1615,7 @@ describe('paid video submission receipt', () => {
         });
       } else {
         const occupying = (await restarted.execution.claim())!;
-        await restarted.execution.terminal(occupying, 'failed', 'FIXTURE_SLOT_RELEASED');
+        await restarted.execution.terminal(occupying, 'failed', 'FIXTURE_SLOT_RELEASED', null);
         await restarted.replay();
         if (scenario === 'lost-volume') expect(await f.durableState()).toEqual(unknown);
         else {
@@ -2991,7 +3001,7 @@ describe('video executor ownership and capacity', () => {
     const f = await fixture();
     const original = await f.next();
     expect(await f.execution.submitting(original)).toBe(true);
-    await f.execution.terminal(original, 'unknown', 'VIDEO_SUBMISSION_UNKNOWN');
+    await f.execution.terminal(original, 'unknown', 'VIDEO_SUBMISSION_UNKNOWN', null);
     await f.pool.query(
       "UPDATE mio_video_executions SET async_deadline=now()-interval '1 second' WHERE job_id=$1",
       [original.id],

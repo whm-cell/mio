@@ -43,7 +43,7 @@ const groupCovers = `CROSS JOIN LATERAL (
 ) covers`;
 const materialListFields = `id,owner_id,provider_type,group_id,source_asset_id,upstream_asset_id,
   asset_type,name,state,upstream_status,registration_credential_version,last_synced_at,
-  next_query_at,error_code,revision,created_at,updated_at,deleted_at`;
+  next_query_at,error_code,error_message,revision,created_at,updated_at,deleted_at`;
 const operationExpired = `(state IN ('creating','deleting') AND lease_until<=clock_timestamp()) AS lease_expired`;
 type ObservedOperation = OperationRow & { lease_expired: boolean | null };
 type Query = Pick<Pool, 'query'> | PoolClient;
@@ -202,13 +202,13 @@ export class MaterialStore {
       if (row.lease_expired) {
         const updated = (
           await client.query<OperationRow>(
-            "UPDATE mio_material_operations SET state='unknown',error_code='UPSTREAM_RESULT_UNKNOWN',lease_id=NULL,lease_until=NULL,updated_at=now() WHERE id=$1 RETURNING *",
+            "UPDATE mio_material_operations SET state='unknown',error_code='UPSTREAM_RESULT_UNKNOWN',error_message=NULL,lease_id=NULL,lease_until=NULL,updated_at=now() WHERE id=$1 RETURNING *",
             [id],
           )
         ).rows[0]!;
         if (row.target_material_id)
           await client.query(
-            "UPDATE mio_materials SET state='unknown',error_code='UPSTREAM_RESULT_UNKNOWN',updated_at=now() WHERE owner_id=$1 AND id=$2 AND state IN ('registering','deleting')",
+            "UPDATE mio_materials SET state='unknown',error_code='UPSTREAM_RESULT_UNKNOWN',error_message=NULL,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state IN ('registering','deleting')",
             [owner, row.target_material_id],
           );
         else if (row.target_group_id)
@@ -359,12 +359,12 @@ export class MaterialStore {
       );
       if (!claim.rowCount) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
       const entity = await client.query(
-        "UPDATE mio_materials SET upstream_asset_id=$3,state='processing',next_query_at=now()+interval '4 seconds',updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='registering' AND group_id=$4",
+        "UPDATE mio_materials SET upstream_asset_id=$3,state='processing',error_message=NULL,next_query_at=now()+interval '4 seconds',updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='registering' AND group_id=$4",
         [owner, op.target_material_id, id, op.target_group_id],
       );
       if (entity.rowCount !== 1) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
       const closed = await client.query(
-        "UPDATE mio_material_operations SET state='succeeded',result_local_id=target_material_id,upstream_request_id=$5,lease_id=NULL,lease_until=NULL,updated_at=now() WHERE owner_id=$1 AND id=$2 AND lease_id=$3 AND input_hash=$4 AND lease_until>clock_timestamp()",
+        "UPDATE mio_material_operations SET state='succeeded',error_message=NULL,result_local_id=target_material_id,upstream_request_id=$5,lease_id=NULL,lease_until=NULL,updated_at=now() WHERE owner_id=$1 AND id=$2 AND lease_id=$3 AND input_hash=$4 AND lease_until>clock_timestamp()",
         [owner, op.id, op.lease_id, op.input_hash, requestId],
       );
       if (closed.rowCount !== 1) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
@@ -449,7 +449,7 @@ export class MaterialStore {
       );
       if (saved.rowCount !== 1) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
       const closed = await client.query(
-        "UPDATE mio_material_operations SET state='succeeded',result_local_id=target_group_id,upstream_request_id=$2,lease_id=NULL,lease_until=NULL,updated_at=now() WHERE owner_id=$1 AND id=$3 AND lease_id=$4 AND input_hash=$5 AND lease_until>clock_timestamp()",
+        "UPDATE mio_material_operations SET state='succeeded',error_message=NULL,result_local_id=target_group_id,upstream_request_id=$2,lease_id=NULL,lease_until=NULL,updated_at=now() WHERE owner_id=$1 AND id=$3 AND lease_id=$4 AND input_hash=$5 AND lease_until>clock_timestamp()",
         [owner, requestId, operation.id, operation.lease_id, operation.input_hash],
       );
       if (closed.rowCount !== 1) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
@@ -461,6 +461,7 @@ export class MaterialStore {
     operation: OperationRow,
     uncertain: boolean,
     code: string,
+    errorMessage: string | null,
     knownCreate?: { id: string; requestId: string | null },
   ): Promise<void> {
     await withMaterialTransaction(this.pool, async (client) => {
@@ -469,7 +470,7 @@ export class MaterialStore {
         await this.group(client, owner, operation.target_group_id, true);
       const row = (
         await client.query<OperationRow>(
-          `UPDATE mio_material_operations SET state=$4,error_code=$5,lease_id=NULL,lease_until=NULL,updated_at=now(),
+          `UPDATE mio_material_operations SET state=$4,error_code=$5,error_message=$9,lease_id=NULL,lease_until=NULL,updated_at=now(),
           protocol_snapshot=CASE WHEN kind IN ('create_group','register_material') AND $6::text IS NOT NULL THEN protocol_snapshot || jsonb_build_object('upstreamId',$6::text) ELSE protocol_snapshot END,
           upstream_request_id=CASE WHEN kind IN ('create_group','register_material') AND $6::text IS NOT NULL THEN $7 ELSE upstream_request_id END
         WHERE owner_id=$1 AND id=$2 AND input_hash=$8 AND ((lease_id=$3 AND state IN ('creating','deleting')) OR
@@ -483,18 +484,20 @@ export class MaterialStore {
             knownCreate?.id ?? null,
             knownCreate?.requestId ?? null,
             operation.input_hash,
+            errorMessage,
           ],
         )
       ).rows[0];
       if (!row) return;
       if (row.target_material_id)
         await client.query(
-          "UPDATE mio_materials SET state=$3,error_code=$4,revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state IN ('registering','deleting')",
+          "UPDATE mio_materials SET state=$3,error_code=$4,error_message=$5,revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state IN ('registering','deleting')",
           [
             owner,
             row.target_material_id,
             uncertain ? 'unknown' : (row.protocol_snapshot.previousState ?? 'failed'),
             code,
+            row.protocol_snapshot.previousState === 'unknown' ? null : errorMessage,
           ],
         );
       if (row.kind === 'register_material')
@@ -622,7 +625,7 @@ export class MaterialStore {
              AS item(id uuid, upstream_id text, asset_type text, name text, state text, upstream_status text, error_code text)
            ), updated AS (
              UPDATE mio_materials m SET asset_type=p.asset_type,name=p.name,state=p.state,upstream_status=p.upstream_status,
-               last_synced_at=now(),revision=m.revision+1,error_code=p.error_code,updated_at=now()
+               last_synced_at=now(),revision=m.revision+1,error_code=p.error_code,error_message=NULL,updated_at=now()
              FROM page p
              WHERE m.owner_id=$1 AND m.group_id=$2 AND m.provider_type='onelink'
                AND m.upstream_asset_id=p.upstream_id AND m.state NOT IN ('deleted','deleting','registering')
@@ -672,7 +675,7 @@ export class MaterialStore {
       const table = kind === 'group' ? 'mio_material_groups' : 'mio_materials';
       return (
         await client.query<GroupRow | MaterialRow>(
-          `UPDATE ${table} SET state='deleted',revision=revision+1,deleted_at=now(),updated_at=now() WHERE owner_id=$1 AND id=$2 RETURNING *`,
+          `UPDATE ${table} SET state='deleted',${kind === 'material' ? 'error_message=NULL,' : ''}revision=revision+1,deleted_at=now(),updated_at=now() WHERE owner_id=$1 AND id=$2 RETURNING *`,
           [owner, id],
         )
       ).rows[0]!;
@@ -802,7 +805,7 @@ export class MaterialStore {
         throw conflict('PROVIDER_UNAVAILABLE');
       const table = kind === 'group' ? 'mio_material_groups' : 'mio_materials';
       await client.query(
-        `UPDATE ${table} SET state='deleting',revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2`,
+        `UPDATE ${table} SET state='deleting',${kind === 'material' ? 'error_message=NULL,' : ''}revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2`,
         [owner, id],
       );
       const updated = (
@@ -845,7 +848,7 @@ export class MaterialStore {
     if (saved.rowCount !== 1) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
     if (confirmed)
       await client.query(
-        `UPDATE mio_materials SET state='deleted',deleted_at=now(),revision=revision+1,updated_at=now()
+        `UPDATE mio_materials SET state='deleted',error_message=NULL,deleted_at=now(),revision=revision+1,updated_at=now()
          WHERE owner_id=$1 AND group_id=$2 AND state<>'deleted'`,
         [owner, id],
       );
@@ -872,13 +875,13 @@ export class MaterialStore {
         await this.tombstoneGroup(client, claim, ['deleting']);
       else {
         const saved = await client.query(
-          "UPDATE mio_materials SET state='deleted',deleted_at=now(),revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='deleting'",
+          "UPDATE mio_materials SET state='deleted',error_message=NULL,deleted_at=now(),revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='deleting'",
           [owner, id],
         );
         if (saved.rowCount !== 1) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
       }
       const closed = await client.query(
-        "UPDATE mio_material_operations SET state='succeeded',result_local_id=$2,upstream_request_id=$6,lease_id=NULL,lease_until=NULL,updated_at=now() WHERE owner_id=$1 AND id=$3 AND lease_id=$4 AND input_hash=$5 AND lease_until>clock_timestamp()",
+        "UPDATE mio_material_operations SET state='succeeded',error_message=NULL,result_local_id=$2,upstream_request_id=$6,lease_id=NULL,lease_until=NULL,updated_at=now() WHERE owner_id=$1 AND id=$3 AND lease_id=$4 AND input_hash=$5 AND lease_until>clock_timestamp()",
         [owner, id, op.id, op.lease_id, op.input_hash, requestId],
       );
       if (closed.rowCount !== 1) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
@@ -954,7 +957,7 @@ export class MaterialStore {
         : { state: 'deleted', errorCode: 'UPSTREAM_RESOURCE_NOT_FOUND' };
       const saved = (
         await client.query<MaterialRow>(
-          `UPDATE mio_materials SET state=$3,name=$4,upstream_status=$5,error_code=$6,asset_type=$7,last_synced_at=now(),revision=revision+1,
+          `UPDATE mio_materials SET state=$3,name=$4,upstream_status=$5,error_code=$6,error_message=NULL,asset_type=$7,last_synced_at=now(),revision=revision+1,
         deleted_at=CASE WHEN $3='deleted' THEN now() ELSE deleted_at END,updated_at=now() WHERE owner_id=$1 AND id=$2 RETURNING *`,
           [
             owner,
@@ -1001,7 +1004,7 @@ export class MaterialStore {
       const lease = createId();
       const claim = (
         await client.query<OperationRow>(
-          `UPDATE mio_material_operations SET lease_id=$3,lease_until=clock_timestamp()+interval '60 seconds',next_query_at=now()+interval '5 seconds'
+          `UPDATE mio_material_operations SET error_message=NULL,lease_id=$3,lease_until=clock_timestamp()+interval '60 seconds',next_query_at=now()+interval '5 seconds'
         WHERE owner_id=$1 AND id=$2 AND state='unknown' AND kind IN ('create_group','register_material','delete_material_upstream','delete_group_upstream')
         AND (kind NOT IN ('create_group','register_material') OR protocol_snapshot->>'upstreamId' IS NOT NULL)
         AND (lease_until IS NULL OR lease_until<=clock_timestamp()) AND (next_query_at IS NULL OR next_query_at<=now()) RETURNING *`,
@@ -1053,7 +1056,7 @@ export class MaterialStore {
           const saved =
             current.kind === 'register_material'
               ? await client.query(
-                  "UPDATE mio_materials SET state=$5,upstream_asset_id=$3,upstream_status=$6,last_synced_at=now(),error_code=$7,asset_type=$8,next_query_at=now()+interval '4 seconds',revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='unknown' AND upstream_asset_id IS NULL AND group_id=$4",
+                  "UPDATE mio_materials SET state=$5,upstream_asset_id=$3,upstream_status=$6,last_synced_at=now(),error_code=$7,error_message=NULL,asset_type=$8,next_query_at=now()+interval '4 seconds',revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='unknown' AND upstream_asset_id IS NULL AND group_id=$4",
                   [
                     owner,
                     id,
@@ -1071,18 +1074,18 @@ export class MaterialStore {
                     [owner, id, current.protocol_snapshot.upstreamId],
                   )
                 : await client.query(
-                    "UPDATE mio_materials SET state='deleted',deleted_at=now(),revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state IN ('unknown','deleting')",
+                    "UPDATE mio_materials SET state='deleted',error_message=NULL,deleted_at=now(),revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state IN ('unknown','deleting')",
                     [owner, id],
                   );
           if (saved.rowCount !== 1) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
         }
         await client.query(
-          "UPDATE mio_material_operations SET state='succeeded',error_code=NULL,result_local_id=$4,lease_id=NULL,lease_until=NULL,updated_at=now() WHERE owner_id=$1 AND id=$2 AND lease_id=$3",
+          "UPDATE mio_material_operations SET state='succeeded',error_message=NULL,error_code=NULL,result_local_id=$4,lease_id=NULL,lease_until=NULL,updated_at=now() WHERE owner_id=$1 AND id=$2 AND lease_id=$3",
           [owner, op.id, op.lease_id, id],
         );
       } else
         await client.query(
-          'UPDATE mio_material_operations SET error_code=$4,lease_id=NULL,lease_until=NULL,updated_at=now() WHERE owner_id=$1 AND id=$2 AND lease_id=$3',
+          'UPDATE mio_material_operations SET error_code=$4,error_message=NULL,lease_id=NULL,lease_until=NULL,updated_at=now() WHERE owner_id=$1 AND id=$2 AND lease_id=$3',
           [owner, op.id, op.lease_id, code ?? 'UPSTREAM_RESULT_UNKNOWN'],
         );
       const released = await client.query(

@@ -668,6 +668,21 @@ it('sends the one-time image prompt, then the saved manual image prompt, then th
     expect(body).not.toHaveProperty('sequential_image_generation');
     return body;
   }
+  const excessive = await f.api(
+    path + '/image-generations',
+    {
+      requestId: randomUUID(),
+      baseRevision: 1,
+      modelRef,
+      parameters: { n: 1 },
+      promptOverride: '图'.repeat(32001),
+    },
+    ownerSession.cookie,
+  );
+  expect(excessive.status).toBe(400);
+  expect(await excessive.json()).toMatchObject({
+    error: { code: 'BODY_INVALID', message: '图片提示词不能超过 32000 字' },
+  });
   const immediate = await submit(
     '本次图像总词 @[' + fan.id + ']与@[' + lamp.id + ']，@[' + letter.id + ']在@[' + fan.id + ']旁',
   );
@@ -954,10 +969,21 @@ it('preflights shot and episode scalars once, replays before lookup and settles 
   await vi.waitFor(
     async () => {
       await round.call(runner);
-      expect((await task(batch)).output).toMatchObject([
-        { shotId: withRefs!.id, status: 'failed', errorCode: 'IMAGE_OPERATION_UNSUPPORTED' },
-        { shotId: plain!.id, status: 'succeeded' },
-      ]);
+      const errorMessage = '参考图片数量（2 张）超出当前模型上限（最多 1 张）';
+      expect(await f.dramaStore.tasks.get(userId, p.id, batch)).toMatchObject({
+        state: 'failed',
+        errorCode: 'IMAGE_OPERATION_UNSUPPORTED',
+        errorMessage,
+        output: [
+          {
+            shotId: withRefs!.id,
+            status: 'failed',
+            errorCode: 'IMAGE_OPERATION_UNSUPPORTED',
+            errorMessage,
+          },
+          { shotId: plain!.id, status: 'succeeded', errorMessage: null },
+        ],
+      });
     },
     { timeout: 7000 },
   );
@@ -1123,6 +1149,17 @@ it('outpaints and repaints the selected shot candidate through the respective pl
   };
   const path = `/api/v1/drama-shots/${shot!.id}`;
   const call = (body: unknown) => f.api(path + '/candidate-edits', body, session.cookie);
+  for (const [patch, message] of [
+    [{ instruction: '  ' }, 'BODY_INVALID'],
+    [
+      { parameters: { geometry: { ...geometry, left: -1 } } },
+      '当前图片模型不支持扩图或扩图边距设置无效',
+    ],
+    [{ parameters: { geometry: { ...geometry, left: '-1' } } }, 'BODY_INVALID'],
+  ] as const) {
+    const response = await call({ ...input, ...patch });
+    expect(await response.json()).toMatchObject({ error: { code: 'BODY_INVALID', message } });
+  }
   for (const invalid of [
     { ...input, modelRef: await model() },
     { ...input, modelRef: null },
@@ -1956,7 +1993,7 @@ async function customSpeech(actor: typeof f.owner) {
       requests.push({ method: request.method, path: request.url, body });
       const result =
         body.text === '这一句失败。'
-          ? { base_resp: { status_code: 1001, status_msg: 'private supplier error' } }
+          ? { base_resp: { status_code: 1001, status_msg: '当前音色不支持所选语言' } }
           : { base_resp: { status_code: 0 }, data: { audio: '494433' } };
       response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(result));
     })();
@@ -2200,17 +2237,32 @@ it('preflights one shared voice once, keeps runtime partial receipts and replays
   };
   const ok = await accept(s.shots[0]!, 'succeeded');
   const partial = await accept(s.shots[1]!, 'failed');
-  expect((await task(partial.accepted.id)).output).toMatchObject([
+  const errorMessage = '当前音色不支持所选语言';
+  const failed = await f.dramaStore.tasks.get(owner, p.id, partial.accepted.id);
+  expect(failed).toMatchObject({
+    state: 'failed',
+    errorCode: 'AUDIO_UPSTREAM_REJECTED',
+    errorMessage,
+  });
+  expect(failed.output).toMatchObject([
     {
       status: 'failed',
+      errorMessage,
       lines: [
         {
           dialogueIndex: 0,
           status: 'succeeded',
+          errorMessage: null,
           clipId: expect.any(String),
           assetId: expect.any(String),
         },
-        { dialogueIndex: 1, status: 'failed', clipId: null, errorCode: 'AUDIO_UPSTREAM_REJECTED' },
+        {
+          dialogueIndex: 1,
+          status: 'failed',
+          clipId: null,
+          errorCode: 'AUDIO_UPSTREAM_REJECTED',
+          errorMessage,
+        },
       ],
     },
   ]);

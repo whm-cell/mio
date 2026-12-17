@@ -345,6 +345,7 @@ export class SubjectTaskStore {
     state: 'succeeded' | 'failed' | 'unknown',
     output: readonly ExtractedSubject[] | null,
     error: string | null,
+    errorMessage: string | null,
   ) {
     const { db } = this.subjects;
     return db.writeOnSession(session, task.ownerId, async (client) => {
@@ -411,13 +412,14 @@ export class SubjectTaskStore {
         }
       }
       await client.query(
-        `UPDATE mio_drama_tasks SET state=$2,output=$3,error_code=$4,settled_revision=$5 WHERE id=$1`,
+        `UPDATE mio_drama_tasks SET state=$2,output=$3,error_code=$4,settled_revision=$5,error_message=$6 WHERE id=$1`,
         [
           task.id,
           finalState,
           result === null ? null : JSON.stringify(subjectTaskOutput(result)),
           error,
           revision,
+          finalState === 'failed' ? errorMessage : null,
         ],
       );
     });

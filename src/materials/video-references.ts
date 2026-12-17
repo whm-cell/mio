@@ -42,8 +42,13 @@ type VideoMaterialSlot = {
   readonly mediaType?: MaterialAssetType;
 };
 const inactive = () => new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_NOT_ACTIVE');
-const unavailable = () =>
-  new MaterialError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'MATERIAL_VERIFICATION_UNAVAILABLE');
+const unavailable = (publicMessage?: string) =>
+  new MaterialError(
+    HTTP_STATUS.SERVICE_UNAVAILABLE,
+    'MATERIAL_VERIFICATION_UNAVAILABLE',
+    undefined,
+    publicMessage ? { publicMessage } : undefined,
+  );
 const referenceSource = `mio_materials m JOIN mio_material_groups g
   ON g.owner_id=m.owner_id AND g.id=m.group_id AND g.provider_type=m.provider_type`;
 const currentReference = `m.owner_id=r.owner_id AND m.id=r.material_id AND m.group_id=r.group_id
@@ -116,8 +121,10 @@ export async function verifyVideoMaterials(
       );
       signal.throwIfAborted();
     } catch (error) {
-      if (error instanceof MaterialUpstreamError && error.code === 'UPSTREAM_RESOURCE_NOT_FOUND')
-        throw inactive();
+      if (error instanceof MaterialUpstreamError) {
+        if (error.code === 'UPSTREAM_RESOURCE_NOT_FOUND') throw inactive();
+        if (!error.uncertain && error.publicMessage) throw unavailable(error.publicMessage);
+      }
       throw unavailable();
     }
     if (

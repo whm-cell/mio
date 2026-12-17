@@ -4,8 +4,8 @@ import { createId } from '@mio/foundation/identifiers';
 import { estimateTokens } from '../prompts/budget.ts';
 import { formatDataBlock } from '../prompts/envelope.ts';
 import type { ChatRuntimeSnapshot } from '../providers/contracts.ts';
-import { isChatRouteAvailabilityFailure } from './prompt-execution.ts';
-import type { DramaPromptResult, DramaPromptRunner } from './prompt-execution.ts';
+import { isChatRouteAvailabilityFailure, taskFailure } from './prompt-execution.ts';
+import type { DramaPromptResult, DramaPromptRunner, TaskFailure } from './prompt-execution.ts';
 import { retainReferencedSubjects } from './script-blueprint-edit.ts';
 import { SCRIPT_EPISODES_INCOMPLETE } from './script-contracts.ts';
 import type { ScriptProgressWriter } from './script-progress.ts';
@@ -46,17 +46,7 @@ import {
 
 const EPISODE_CONCURRENCY = 4;
 
-type TaskFailure =
-  { readonly state: 'pending' } | { readonly state: 'failed' | 'unknown'; readonly error: string };
 type RunStage = DramaPromptRunner['run'];
-
-function taskFailure(
-  result: Exclude<DramaPromptResult<unknown>, { status: 'succeeded' }>,
-): TaskFailure {
-  if (result.status === 'pending') return { state: 'pending' };
-  if (result.status === 'unknown') return { state: 'unknown', error: result.error };
-  return { state: 'failed', error: result.status === 'cancelled' ? 'CANCELLED' : result.error };
-}
 
 function reuseEpisodeIds(
   drafts: readonly EpisodeDraft[],
@@ -137,7 +127,11 @@ async function writeEpisodeDrafts(
   const unexpected = rejections.find(({ reason }) => !admissionUnavailable(reason));
   if (unexpected !== undefined) throw unexpected.reason;
   if (failures.some(({ status }) => status !== 'unknown') || rejections.length > 0)
-    return { state: 'failed', error: SCRIPT_EPISODES_INCOMPLETE } as const;
+    return {
+      state: 'failed',
+      error: SCRIPT_EPISODES_INCOMPLETE,
+      errorMessage: failures.find((result) => result?.status === 'failed')?.errorMessage ?? null,
+    } as const;
   const unknown = failures.find((result) => result?.status === 'unknown');
   if (unknown !== undefined) return taskFailure(unknown);
   return drafts as EpisodeDraft[];

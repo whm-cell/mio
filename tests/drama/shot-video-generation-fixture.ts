@@ -204,6 +204,7 @@ export async function nativeShotVideoFixture(
       return Response.json({
         id,
         status,
+        ...(status === 'failed' ? { error: { message: '视频参考素材比例不符合要求' } } : {}),
         content: { video_url: 'https://supplier.invalid/result.mp4' },
       });
     });

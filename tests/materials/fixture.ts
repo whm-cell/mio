@@ -20,6 +20,7 @@ export function envelope(
   result: unknown = {},
   status = 200,
   code?: string,
+  message?: string,
 ): Response {
   return Response.json(
     {
@@ -28,7 +29,7 @@ export function envelope(
         Version: '2024-01-01',
         Service: 'ark',
         RequestId: randomUUID(),
-        ...(code ? { Error: { Code: code } } : {}),
+        ...(code ? { Error: { Code: code, Message: message } } : {}),
       },
       ...(code ? {} : { Result: result }),
     },

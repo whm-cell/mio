@@ -1093,6 +1093,20 @@ describe('bounded OneLink video protocol', () => {
       }),
     },
     {
+      driver: 'happyhorse-videos',
+      response: (message: string) => ({
+        output: { task_id: 'original', task_status: 'FAILED', message: '  ' },
+        message,
+      }),
+    },
+    {
+      driver: 'wanxiang-videos',
+      response: (message: string) => ({
+        output: { task_id: 'original', task_status: 'FAILED', message: '' },
+        message,
+      }),
+    },
+    {
       driver: 'veo-videos',
       response: (message: string) => ({ done: true, error: { message } }),
     },

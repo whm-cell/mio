@@ -26,6 +26,7 @@ export interface VoiceRow {
   tags: string[];
   notes: string | null;
   error_code: string | null;
+  error_message?: string | null;
   preview_asset_id?: string | null;
   registration_model_key?: string | null;
   generation_available?: boolean;

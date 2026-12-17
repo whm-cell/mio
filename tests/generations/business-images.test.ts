@@ -56,6 +56,7 @@ it('keeps trusted business prompts private, hashes metadata into replay, and pre
       jobId: job.jobId,
       status: 'completed',
       errorCode: null,
+      errorMessage: null,
       execution: { modelRef: f.modelRef, modelName: '我的画图模型', ratio: null, resolution: null },
       outputs: [
         { index: 0, assetId: result.assetIds[0], completedAt: rows[0]!.created_at.toISOString() },

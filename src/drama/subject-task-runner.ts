@@ -2,8 +2,8 @@ import { createLogger, summarizeModelValidationIssues } from '@mio/foundation/lo
 import type { ValidationIssue } from '../prompts/contracts.ts';
 import type { ModelObservation } from '../providers/contracts.ts';
 import { estimateTokens, remainingPromptTokens } from '../prompts/budget.ts';
-import { isChatRouteAvailabilityFailure } from './prompt-execution.ts';
-import type { DramaPromptResult, DramaPromptRunner } from './prompt-execution.ts';
+import { isChatRouteAvailabilityFailure, taskFailure } from './prompt-execution.ts';
+import type { DramaPromptRunner, TaskFailure } from './prompt-execution.ts';
 import type {
   ExtractedSubject,
   SubjectFactFields,
@@ -38,17 +38,7 @@ const CONCURRENCY = 4;
 const CARD_BATCH_SIZE = 8;
 
 type Run = DramaPromptRunner['run'];
-type Failure =
-  { readonly state: 'pending' } | { readonly state: 'failed' | 'unknown'; readonly error: string };
-type Outcome<T> = Failure | { readonly state: 'succeeded'; readonly output: T };
-
-function promptFailure(
-  result: Exclude<DramaPromptResult<unknown>, { status: 'succeeded' }>,
-): Failure {
-  if (result.status === 'pending') return { state: 'pending' };
-  if (result.status === 'unknown') return { state: 'unknown', error: result.error };
-  return { state: 'failed', error: result.status === 'cancelled' ? 'CANCELLED' : result.error };
-}
+type Outcome<T> = TaskFailure | { readonly state: 'succeeded'; readonly output: T };
 
 async function runSubjectBatches<TInput, TOutput>(
   inputs: readonly TInput[],
@@ -56,7 +46,7 @@ async function runSubjectBatches<TInput, TOutput>(
 ): Promise<Outcome<readonly TOutput[]>> {
   let cursor = 0;
   let stop = false;
-  const failures: Failure[] = [];
+  const failures: TaskFailure[] = [];
   const outputs: TOutput[] = [];
   async function worker() {
     while (!stop && cursor < inputs.length) {
@@ -190,7 +180,7 @@ async function discoverSubjects(task: ClaimedSubjectTask, run: Run) {
           true,
         );
         if ('observations' in result && result.observations.length > 0) observed = true;
-        if (result.status !== 'succeeded') return promptFailure(result);
+        if (result.status !== 'succeeded') return taskFailure(result);
         reportFilteredItems(
           task,
           'source:' + (index + 1),
@@ -351,7 +341,7 @@ async function fillSubjectCards(
   }));
   const result = await runSubjectBatches(inputs, async (input, index) => {
     const response = await run(subjectCardsSpec, input, 'cards:' + (index + 1));
-    if (response.status !== 'succeeded') return promptFailure(response);
+    if (response.status !== 'succeeded') return taskFailure(response);
     reportFilteredItems(task, String(index + 1), response.value.issues, response.observations);
     return { state: 'succeeded', output: response.value.output };
   });
@@ -408,7 +398,7 @@ async function executeSubjectFields(
   const spec = subjectFieldsSpec(task.input.field);
   for (const [index, chunk] of task.input.chunks.entries()) {
     const result = await run(spec, chunk, String(index), index === 0);
-    if (result.status !== 'succeeded') return promptFailure(result);
+    if (result.status !== 'succeeded') return taskFailure(result);
     parts.push(result.value);
   }
   if (task.input.field === 'description') {

@@ -360,6 +360,7 @@ export class GenerationStore {
       jobId: string;
       status: string;
       errorCode: string | null;
+      errorMessage: string | null;
       execution: {
         modelRef: string;
         modelName: string;
@@ -370,6 +371,7 @@ export class GenerationStore {
     }>(
       `SELECT j.id AS "jobId", j.state AS status,
         CASE WHEN j.state<>'processing' THEN j.error_code END AS "errorCode",
+        CASE WHEN j.state<>'processing' THEN j.error_message END AS "errorMessage",
         jsonb_build_object('modelRef',j.admitted->>'modelRef','modelName',j.admitted->>'modelName',
           'ratio',j.command#>>'{input,aspect_ratio}','resolution',j.command#>>'{input,size}') AS execution,
         COALESCE((
@@ -479,7 +481,7 @@ export class GenerationStore {
     row: GenerationExecution,
     state: string,
     code: string | null,
-    errorMessage?: string,
+    errorMessage: string | null,
   ): Promise<void> {
     const saved = await transaction(this.pool, async (client) => {
       const changed = await client.query(
@@ -489,7 +491,7 @@ export class GenerationStore {
       if (changed.rowCount) {
         await client.query(
           'UPDATE mio_image_jobs SET state=$2,error_code=$3,error_message=$4,next_query_at=NULL WHERE id=$1',
-          [row.id, state, code, errorMessage ?? null],
+          [row.id, state, code, errorMessage],
         );
         await recordGenerationCreationLog(client.query.bind(client), 'image', row.id, state, code);
       }

@@ -1,3 +1,4 @@
+import { HttpError } from '@mio/foundation/errors';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
@@ -163,6 +164,7 @@ export function createMaterialService(
       !attempted && !(error instanceof MaterialError) && !(error instanceof ProviderError)
         ? 'MATERIAL_UNAVAILABLE'
         : errorCode(error),
+      !uncertain && error instanceof HttpError ? (error.publicMessage ?? null) : null,
       knownCreate,
     );
   };
